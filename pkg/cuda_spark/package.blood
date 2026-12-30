@@ -3,7 +3,7 @@ Package {
     name: "bloodengine.cuda.spark"
     src: "."
     caps: []
-    test_caps: []
+    test_caps: [.Env, .Fs]
     deps: [
         Dep { name: "bloodengine.core" },
     ]

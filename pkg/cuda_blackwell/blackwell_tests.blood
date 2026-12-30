@@ -84,3 +84,34 @@ test "heterogeneous b300 plus rtx pro 6000 node separates tcgen05 and discrete g
     assert BlackwellSku.RtxPro6000.memory_model() == .DiscreteGddr7Pcie
     assert BlackwellSku.RtxPro6000.kernel_isa() == .Sm120aWorkstation
 }
+
+test "b300 and rtx pro 6000 single-stream decode enforces zero-copy mpad8 and fused kernels" {
+    assert blackwell_mpad8_alloc_rows(1) == 8
+    assert blackwell_mpad8_alloc_rows(7) == 8
+    assert blackwell_mpad8_alloc_rows(8) == 8
+    assert blackwell_mpad8_alloc_rows(9) == 16
+
+    let b300_ar = plan_blackwell_decode_dispatch(.DgxStationGb300, BlackwellDecodeShape {
+        q_len: 1,
+        kv_seq_len: 2048,
+        has_mhc: true,
+        has_moe: true,
+    })
+    assert b300_ar.scratch_alloc_rows == 8
+    assert b300_ar.pad_unpad_copies == 0
+    assert b300_ar.use_2kernel_streaming_mhc
+    assert b300_ar.use_single_stream_fused_sdpa_gate
+    assert b300_ar.use_fused_router_topk
+    assert !b300_ar.use_split_k_sdpa
+
+    // Long context on 188-SM RTX PRO 6000 activates Split-K SDPA to saturate all 188 SMs
+    let rtx_long = plan_blackwell_decode_dispatch(.RtxPro6000, BlackwellDecodeShape {
+        q_len: 1,
+        kv_seq_len: 8192,
+        has_mhc: false,
+        has_moe: true,
+    })
+    assert rtx_long.use_split_k_sdpa
+    assert !rtx_long.use_single_stream_fused_sdpa_gate
+    assert rtx_long.use_fused_router_topk
+}

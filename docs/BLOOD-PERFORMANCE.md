@@ -43,11 +43,25 @@ blood profile bloodengine.cli.main --compare baseline
 blood bench --hw --save baseline && blood bench --hw --compare baseline
 ```
 
-## 5. Living Room-for-Improvement Backlog
+## 5. Blood-Specific Speedup Playbook When Porting From C++ / Rust / Swift / Python
 
-- Migrate hot tables (`RequestSlot`, `ExpertSlot`, `PrefixEntry`, `TreeNode`) to `@derive(std.SoA)` and benchmark with `blood bench --hw`.
-- Add `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` test wrappers across every hot decode-step path.
+When porting inference engines, schedulers, quantizers, KV managers, and serving layers into Blood, apply these Blood-native transformations rather than transcribing idioms verbatim:
+
+| Legacy Runtime Overhead Eliminated | Blood-Native Speedup Pattern in `bloodengine` |
+|---|---|
+| **Python GIL / interpreter / pybind11 per-op dispatch (`150–400 us/tok`)** | Compile entire request scheduler, prefix trie, KV page allocator, SpecDec controller, and SSE framer to native machine code via `BLOOD_CPU=native --opt 3 --lto thin`. Cross the C/GPU ABI **once per token/step** with flat POD descriptors instead of per-layer Python/C++ bounces. |
+| **Swift ARC `objc_retain`/`objc_release` & existential witness tables** | Model tensor views, KV page slots, RoCEv2 descriptors, and SSD slab metadata as `@derive(Copy)` value structs in flat contiguous `Vec<T>` arenas — **zero atomic reference counts, zero heap indirection**. |
+| **Heap-allocated LRU maps / `malloc` churn / GC pauses on hot decode** | Use flat index-based intrusive doubly-linked lists (`SsdOldestCachePool` with `u32` `prev`/`next` links + `SSD_SLOT_NONE` sentinel) and enforce **`@budget(max_heap_allocs: 0, max_buffer_copies: 0)`** in tests for every hot decode, scheduler, SpecDec, and SSD eviction step. |
+| **Dynamic vtable dispatch (`virtual` / `dyn Trait`) inside layer loops** | Use exhaustive `match` on compact `@derive(Copy, Eq)` enums (`QuantScheme`, `KvPrecision`, `BackendKind`, `SpecLane`) and `@inline` hot leaves + `@cold` error paths so LLVM devirtualizes and packs hot loops into L1 instruction cache. |
+| **Checked integer overflow branches in inner hashing/bitpacking loops** | Annotate FNV-1a 64-bit checksums, radix hashes, and bit-unpack helpers with `@overflow(wrap)` so inner loops compile to branchless instructions while keeping checked overflow on all control logic. |
+| **Cross-core false sharing on worker/RDMA/SSD counters** | Isolate multi-thread atomics and queue tails with `@align(128)` (matching Apple Silicon 128-byte cache lines and ARM64/x86-64 spatial prefetchers). |
+| **Filesystem metadata storms (`unlink` + `open(O_CREAT)`) on SSD cache eviction** | Pair Blood's O(1) `SsdOldestCachePool` with `native/include/be_ssd_cache.h` in-place 4K-aligned NVMe slab recycling (`pwrite` at offset 0 over `F_NOCACHE` on macOS and `O_DIRECT` + `fadvise(DONTNEED)` on Linux). |
+
+## 6. Living Room-for-Improvement Backlog
+
+- Migrate hot tables (`RequestSlot`, `ExpertSlot`, `PrefixEntry`, `TreeNode`, `SsdOldestCacheSlot`) to `@derive(std.SoA)` and benchmark with `blood bench --hw`.
+- Add `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` test wrappers across every hot decode-step path (done for `BatchScheduler`, `AdaptiveSpecController`, and `SsdOldestCachePool`; extend to `PrefixCachePool`, `SpecialTokenTrie`, and `SsdExpertManager`).
 - Accelerate `SpecialTokenTrie` with a 256-entry root dispatch table + `std.bytes.find_stop_nibble` fast-skipping over non-special bytes.
-- Add `pkg/verify` finite-state model checking for `BatchScheduler`, `PrefixCachePool`, and `SsdExpertManager`.
+- Add `pkg/verify` finite-state model checking for `BatchScheduler`, `PrefixCachePool`, `SsdOldestCachePool`, and `SsdExpertManager`.
 - Wrap native Metal/CUDA/RDMA/`io_uring` handles in `linear struct` flight objects.
 - Wire `--pgo generate` / `--pgo use` profiles from representative 32K–1M context serving traces.

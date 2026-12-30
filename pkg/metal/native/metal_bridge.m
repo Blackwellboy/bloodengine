@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "metal_bridge.h"
+#include "be_ssd_cache.h"
 
 static const char *kBloodEngineMSL =
     "#include <metal_stdlib>\n"
@@ -1501,5 +1502,405 @@ int32_t be_metal_arena_pread_verify(
         out_probe->max_abs_err = (got_hash == expected_fnv1a) ? 0.0 : 1.0;
         out_probe->elapsed_us = mach_elapsed_us(t0, t1);
         return out_probe->status;
+    }
+}
+
+/* ============================================================================
+ * Extended Live Metal 3 / Metal 4 NAX / Hybrid SSM / macOS F_NOCACHE SSD Suite
+ * ============================================================================ */
+static NSString *const kExtMetalMSL =
+    @"#include <metal_stdlib>\n"
+    "#include <metal_simdgroup_matrix>\n"
+    "using namespace metal;\n"
+    "struct M3P { uint M; uint N; uint K; };\n"
+    "kernel void be_ext_m3_half8x8(\n"
+    "    device const half *A [[buffer(0)]], device const half *B [[buffer(1)]],\n"
+    "    device float *C [[buffer(2)]], constant M3P &p [[buffer(3)]],\n"
+    "    uint2 tgid [[threadgroup_position_in_grid]], uint2 tid2 [[thread_position_in_threadgroup]],\n"
+    "    uint sg [[simdgroup_index_in_threadgroup]]) {\n"
+    "    uint tid = tid2.x;\n"
+    "    threadgroup half sA[16][24]; threadgroup half sB[16][24];\n"
+    "    uint bm = tgid.y * 16u, bn = tgid.x * 16u;\n"
+    "    uint sg_r = (sg >> 1u) * 8u, sg_c = (sg & 1u) * 8u;\n"
+    "    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "    for (uint k0 = 0; k0 < p.K; k0 += 16u) {\n"
+    "        for (uint idx = tid; idx < 256u; idx += 128u) {\n"
+    "            uint r = idx >> 4u, c = idx & 15u;\n"
+    "            sA[r][c] = (bm + r < p.M && k0 + c < p.K) ? A[(bm + r) * p.K + k0 + c] : half(0);\n"
+    "            sB[r][c] = (bn + r < p.N && k0 + c < p.K) ? B[(bn + r) * p.K + k0 + c] : half(0);\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        for (uint kk = 0; kk < 16u; kk += 8u) {\n"
+    "            simdgroup_half8x8 ma, mb;\n"
+    "            simdgroup_load(ma, &sA[sg_r][kk], 24);\n"
+    "            simdgroup_load(mb, &sB[sg_c][kk], 24, ulong2(0, 0), true);\n"
+    "            simdgroup_multiply_accumulate(acc, ma, mb, acc);\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    }\n"
+    "    threadgroup float sC[16][16];\n"
+    "    simdgroup_store(acc, &sC[sg_r][sg_c], 16);\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    for (uint idx = tid; idx < 256u; idx += 128u) {\n"
+    "        uint r = idx >> 4u, c = idx & 15u;\n"
+    "        if (bm + r < p.M && bn + c < p.N) C[(bm + r) * p.N + bn + c] = sC[r][c];\n"
+    "    }\n"
+    "}\n"
+    "struct LnP { uint n; float eps; };\n"
+    "kernel void be_ext_layernorm(\n"
+    "    device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],\n"
+    "    device const float *b [[buffer(2)]], device float *out [[buffer(3)]],\n"
+    "    constant LnP &p [[buffer(4)]], uint tid [[thread_position_in_threadgroup]],\n"
+    "    uint tg_size [[threads_per_threadgroup]]) {\n"
+    "    threadgroup float sm[32];\n"
+    "    float s = 0.0f; for (uint i = tid; i < p.n; i += tg_size) s += x[i];\n"
+    "    uint sg = tid / 32u, lane = tid % 32u, ns = (tg_size + 31u) / 32u;\n"
+    "    s = simd_sum(s); if (lane == 0) sm[sg] = s; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    if (sg == 0) { float t = simd_sum((lane < ns) ? sm[lane] : 0.0f); if (lane == 0) sm[0] = t / float(p.n); }\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    float mu = sm[0], var = 0.0f;\n"
+    "    for (uint i = tid; i < p.n; i += tg_size) { float d = x[i] - mu; var = fma(d, d, var); }\n"
+    "    var = simd_sum(var); if (lane == 0) sm[sg] = var; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    if (sg == 0) { float t = simd_sum((lane < ns) ? sm[lane] : 0.0f); if (lane == 0) sm[0] = rsqrt(t / float(p.n) + p.eps); }\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    float inv = sm[0];\n"
+    "    for (uint i = tid; i < p.n; i += tg_size) out[i] = (x[i] - mu) * inv * w[i] + b[i];\n"
+    "}\n"
+    "struct GdnP { uint dk; uint dv; float decay; float beta; };\n"
+    "kernel void be_ext_gdn_step(\n"
+    "    device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],\n"
+    "    device const float *v [[buffer(2)]], device float *state [[buffer(3)]],\n"
+    "    device float *out [[buffer(4)]], constant GdnP &p [[buffer(5)]], uint j [[thread_position_in_grid]]) {\n"
+    "    if (j >= p.dv) return;\n"
+    "    float kv = 0.0f;\n"
+    "    for (uint i = 0; i < p.dk; i++) { float s = state[i * p.dv + j] * p.decay; state[i * p.dv + j] = s; kv = fma(s, k[i], kv); }\n"
+    "    float delta = (v[j] - kv) * p.beta;\n"
+    "    float y = 0.0f;\n"
+    "    for (uint i = 0; i < p.dk; i++) { float s = fma(k[i], delta, state[i * p.dv + j]); state[i * p.dv + j] = s; y = fma(s, q[i], y); }\n"
+    "    out[j] = y;\n"
+    "}\n"
+    "struct ScP { uint H; uint K; };\n"
+    "kernel void be_ext_shortconv_step(\n"
+    "    device const float *b_in [[buffer(0)]], device const float *c_in [[buffer(1)]],\n"
+    "    device const float *x_in [[buffer(2)]], device const float *w [[buffer(3)]],\n"
+    "    device float *st [[buffer(4)]], device float *out [[buffer(5)]],\n"
+    "    constant ScP &p [[buffer(6)]], uint ch [[thread_position_in_grid]]) {\n"
+    "    if (ch >= p.H) return;\n"
+    "    float bx = b_in[ch] * x_in[ch], acc = 0.0f; uint km1 = p.K - 1u;\n"
+    "    for (uint j = 0; j < km1; j++) acc = fma(st[ch * km1 + j], w[ch * p.K + j], acc);\n"
+    "    acc = fma(bx, w[ch * p.K + km1], acc);\n"
+    "    for (uint j = 0; j + 1u < km1; j++) st[ch * km1 + j] = st[ch * km1 + j + 1u];\n"
+    "    if (km1 > 0) st[ch * km1 + (km1 - 1u)] = bx;\n"
+    "    out[ch] = c_in[ch] * acc;\n"
+    "}\n"
+    "struct M2P { uint D; uint N; float a_dec; float dt; float d_skip; };\n"
+    "kernel void be_ext_mamba2_step(\n"
+    "    device const float *x [[buffer(0)]], device const float *B [[buffer(1)]],\n"
+    "    device const float *C [[buffer(2)]], device float *state [[buffer(3)]],\n"
+    "    device float *out [[buffer(4)]], constant M2P &p [[buffer(5)]], uint d [[thread_position_in_grid]]) {\n"
+    "    if (d >= p.D) return;\n"
+    "    float xd = x[d], y = p.d_skip * xd;\n"
+    "    for (uint n = 0; n < p.N; n++) { float s = state[d * p.N + n] * p.a_dec + p.dt * B[n] * xd; state[d * p.N + n] = s; y = fma(C[n], s, y); }\n"
+    "    out[d] = y;\n"
+    "}\n";
+
+static NSString *const kM5NaxMetalMSL =
+    @"#include <metal_stdlib>\n"
+    "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+    "using namespace metal;\n"
+    "using namespace mpp::tensor_ops;\n"
+    "struct NaxP { uint M; uint N; uint K; };\n"
+    "kernel void be_ext_m5_nax_int8(\n"
+    "    device const int8_t *A [[buffer(0)]], device const int8_t *B [[buffer(1)]],\n"
+    "    device int32_t *C [[buffer(2)]], constant NaxP &p [[buffer(3)]],\n"
+    "    uint2 tgid [[threadgroup_position_in_grid]], uint2 tid2 [[thread_position_in_threadgroup]],\n"
+    "    uint sg [[simdgroup_index_in_threadgroup]]) {\n"
+    "    threadgroup int8_t sA[64 * 32]; threadgroup int8_t sB[64 * 32];\n"
+    "    uint tid = tid2.x, bm = tgid.y * 64u, bn = tgid.x * 64u;\n"
+    "    constexpr auto desc = matmul2d_descriptor(16, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);\n"
+    "    matmul2d<desc, execution_simdgroup> op;\n"
+    "    using a_ten = tensor<threadgroup int8_t, extents<int, 32, 16>, tensor_inline>;\n"
+    "    using b_ten = tensor<threadgroup int8_t, extents<int, 32, 64>, tensor_inline>;\n"
+    "    auto ct_c = op.get_destination_cooperative_tensor<a_ten, b_ten, int32_t>();\n"
+    "    for (int i = 0; i < ct_c.get_capacity(); ++i) ct_c[i] = 0;\n"
+    "    uint r = tid >> 1u, c16 = (tid & 1u) * 16u;\n"
+    "    for (uint k0 = 0; k0 < p.K; k0 += 32u) {\n"
+    "        *(threadgroup uint4 *)(sA + r * 32u + c16) = *(device const uint4 *)(A + ulong(bm + r) * p.K + k0 + c16);\n"
+    "        *(threadgroup uint4 *)(sB + r * 32u + c16) = *(device const uint4 *)(B + ulong(bn + r) * p.K + k0 + c16);\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        auto ta = a_ten(sA + sg * 16u * 32u, extents<int, 32, 16>());\n"
+    "        auto tb = b_ten(sB, extents<int, 32, 64>());\n"
+    "        op.run(ta, tb, ct_c);\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    }\n"
+    "    for (int i = 0; i < ct_c.get_capacity(); ++i) {\n"
+    "        if (ct_c.is_valid_element(i)) {\n"
+    "            auto idx = ct_c.get_multidimensional_index(i);\n"
+    "            uint mr = bm + sg * 16u + uint(idx[1]), nc = bn + uint(idx[0]);\n"
+    "            if (mr < p.M && nc < p.N) C[ulong(mr) * p.N + nc] = ct_c[i];\n"
+    "        }\n"
+    "    }\n"
+    "}\n";
+
+int32_t be_metal_ext_op_verify(uint32_t op_id, be_kernel_probe_t *out_probe)
+{
+    if (!out_probe) return BE_ERR_INVALID_ARG;
+    memset(out_probe, 0, sizeof(*out_probe));
+
+    if (op_id == 7u) {
+        /* macOS F_NOCACHE + F_RDAHEAD=0 O(1) Oldest-Cache SSD Eviction & In-Place Slab Recycling */
+        char dir[128];
+        snprintf(dir, sizeof(dir), "/tmp/be_metal_ssd_ev_%d", (int)getpid());
+        uint64_t t0 = mach_absolute_time();
+        be_ssd_cache_t c;
+        if (be_ssd_cache_init(&c, dir, 24576ULL, 8u, 1u) != 0) return BE_ERR_IO_FAILED;
+        uint8_t p1[6000], p2[6000], p3[6000], p4[6000], out[6000];
+        memset(p1, 0x11, sizeof(p1)); memset(p2, 0x22, sizeof(p2));
+        memset(p3, 0x33, sizeof(p3)); memset(p4, 0x44, sizeof(p4));
+        int ok = (be_ssd_cache_put(&c, 100, 0, 10, p1, sizeof(p1), 0) == 0) &&
+                 (be_ssd_cache_put(&c, 150, 0, 12, p2, sizeof(p2), 0) == 0) &&
+                 (be_ssd_cache_put(&c, 200, 100, 20, p3, sizeof(p3), 0) == 0);
+        size_t got = 0; uint32_t toks = 0;
+        ok = ok && (be_ssd_cache_get(&c, 200, out, sizeof(out), &got, &toks) == 0 && got == sizeof(p3) && out[0] == 0x33);
+        ok = ok && (be_ssd_cache_put(&c, 400, 100, 25, p4, sizeof(p4), 0) == 0);
+        ok = ok && (be_ssd_cache_get(&c, 150, out, sizeof(out), &got, &toks) == 1); /* cold oldest evicted */
+        ok = ok && (be_ssd_cache_get(&c, 100, out, sizeof(out), &got, &toks) == 0 && out[0] == 0x11); /* parent kept */
+        ok = ok && (be_ssd_cache_get(&c, 400, out, sizeof(out), &got, &toks) == 0 && out[0] == 0x44);
+        be_ssd_cache_stats_t st; be_ssd_cache_get_stats(&c, &st);
+        ok = ok && (st.evictions >= 1 && st.recycled_slabs >= 1 && st.checksum_rejects == 0 && st.used_bytes <= st.budget_bytes);
+        be_ssd_cache_free(&c);
+        char rm_buf[160];
+        for (uint32_t s = 0; s < 8; ++s) { snprintf(rm_buf, sizeof(rm_buf), "%s/slab_%05u.bkv", dir, s); (void)unlink(rm_buf); }
+        snprintf(rm_buf, sizeof(rm_buf), "%s/manifest.bin", dir); (void)unlink(rm_buf);
+        (void)rmdir(dir);
+        uint64_t t1 = mach_absolute_time();
+        out_probe->status = ok ? BE_OK : BE_ERR_INTERNAL;
+        out_probe->elements = (uint32_t)st.evictions;
+        out_probe->max_abs_err = ok ? 0.0 : 1.0;
+        out_probe->elapsed_us = mach_elapsed_us(t0, t1);
+        return out_probe->status;
+    }
+
+    @autoreleasepool {
+        MetalSingleton *ctx = be_metal_ctx();
+        if (ctx->init_status != BE_OK) { out_probe->status = ctx->init_status; return ctx->init_status; }
+
+        if (op_id == 2u) {
+            /* Hardware M5 Metal 4.0 NAX INT8 x INT8 -> INT32 (skips cleanly on M1-M4 / g17p) */
+            const char *arch = ctx->device.architecture.name.UTF8String;
+            int ends_p = 0;
+            uint32_t gen = parse_apple_gpu_gen(arch, &ends_p);
+            if (gen < 17u || ends_p) { out_probe->status = BE_ERR_UNAVAILABLE; return BE_ERR_UNAVAILABLE; }
+            MTLCompileOptions *opt4 = [[MTLCompileOptions alloc] init];
+            opt4.languageVersion = (MTLLanguageVersion)0x40000;
+            NSError *err = nil;
+            id<MTLLibrary> lib4 = [ctx->device newLibraryWithSource:kM5NaxMetalMSL options:opt4 error:&err];
+            if (!lib4) { out_probe->status = BE_ERR_COMPILE_FAILED; return BE_ERR_COMPILE_FAILED; }
+            id<MTLComputePipelineState> pso = make_pso(ctx->device, lib4, @"be_ext_m5_nax_int8");
+            if (!pso) { out_probe->status = BE_ERR_COMPILE_FAILED; return BE_ERR_COMPILE_FAILED; }
+            const uint32_t M = 64, N = 64, K = 128;
+            id<MTLBuffer> bA = [ctx->device newBufferWithLength:M*K options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bB = [ctx->device newBufferWithLength:N*K options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bC = [ctx->device newBufferWithLength:M*N*4 options:MTLResourceStorageModeShared];
+            int8_t *A = (int8_t *)bA.contents, *B = (int8_t *)bB.contents;
+            for (uint32_t i = 0; i < M*K; ++i) A[i] = (int8_t)((int)(i * 37 % 251) - 125);
+            for (uint32_t i = 0; i < N*K; ++i) B[i] = (int8_t)((int)(i * 53 % 239) - 119);
+            struct { uint32_t M, N, K; } p = { M, N, K };
+            uint64_t t0 = mach_absolute_time();
+            id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:bA offset:0 atIndex:0]; [enc setBuffer:bB offset:0 atIndex:1];
+            [enc setBuffer:bC offset:0 atIndex:2]; [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(N/64, M/64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            uint64_t t1 = mach_absolute_time();
+            const int32_t *C = (const int32_t *)bC.contents;
+            double max_err = 0.0;
+            for (uint32_t m = 0; m < M; ++m) for (uint32_t n = 0; n < N; ++n) {
+                int64_t ref = 0;
+                for (uint32_t k = 0; k < K; ++k) ref += (int64_t)A[m*K+k] * (int64_t)B[n*K+k];
+                double d = fabs((double)C[m*N+n] - (double)ref);
+                if (d > max_err) max_err = d;
+            }
+            out_probe->status = BE_OK;
+            out_probe->elements = M * N;
+            out_probe->max_abs_err = max_err;
+            out_probe->elapsed_us = mach_elapsed_us(t0, t1);
+            return BE_OK;
+        }
+
+        static id<MTLLibrary> ext_lib = nil;
+        static dispatch_once_t ext_once;
+        dispatch_once(&ext_once, ^{
+            NSError *err = nil;
+            ext_lib = [ctx->device newLibraryWithSource:kExtMetalMSL options:[[MTLCompileOptions alloc] init] error:&err];
+        });
+        if (!ext_lib) { out_probe->status = BE_ERR_COMPILE_FAILED; return BE_ERR_COMPILE_FAILED; }
+
+        if (op_id == 1u) {
+            id<MTLComputePipelineState> pso = make_pso(ctx->device, ext_lib, @"be_ext_m3_half8x8");
+            if (!pso) { out_probe->status = BE_ERR_COMPILE_FAILED; return BE_ERR_COMPILE_FAILED; }
+            const uint32_t M = 64, N = 64, K = 128;
+            id<MTLBuffer> bA = [ctx->device newBufferWithLength:M*K*2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bB = [ctx->device newBufferWithLength:N*K*2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bC = [ctx->device newBufferWithLength:M*N*4 options:MTLResourceStorageModeShared];
+            __fp16 *A = (__fp16 *)bA.contents, *B = (__fp16 *)bB.contents;
+            for (uint32_t i = 0; i < M*K; ++i) A[i] = (__fp16)(sinf((float)i * 0.13f) * 0.5f);
+            for (uint32_t i = 0; i < N*K; ++i) B[i] = (__fp16)(cosf((float)i * 0.09f) * 0.5f);
+            struct { uint32_t M, N, K; } p = { M, N, K };
+            uint64_t t0 = mach_absolute_time();
+            id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:bA offset:0 atIndex:0]; [enc setBuffer:bB offset:0 atIndex:1];
+            [enc setBuffer:bC offset:0 atIndex:2]; [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(N/16, M/16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            uint64_t t1 = mach_absolute_time();
+            const float *C = (const float *)bC.contents;
+            double max_err = 0.0;
+            for (uint32_t m = 0; m < M; ++m) for (uint32_t n = 0; n < N; ++n) {
+                double ref = 0.0;
+                for (uint32_t k = 0; k < K; ++k) ref += (double)A[m*K+k] * (double)B[n*K+k];
+                double d = fabs((double)C[m*N+n] - ref);
+                if (d > max_err) max_err = d;
+            }
+            out_probe->status = BE_OK; out_probe->elements = M * N; out_probe->max_abs_err = max_err; out_probe->elapsed_us = mach_elapsed_us(t0, t1);
+            return BE_OK;
+        }
+        if (op_id == 3u) {
+            id<MTLComputePipelineState> pso = make_pso(ctx->device, ext_lib, @"be_ext_layernorm");
+            const uint32_t n = 384;
+            id<MTLBuffer> bx = [ctx->device newBufferWithLength:n*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bw = [ctx->device newBufferWithLength:n*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bb = [ctx->device newBufferWithLength:n*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bo = [ctx->device newBufferWithLength:n*4 options:MTLResourceStorageModeShared];
+            float *x = (float *)bx.contents, *w = (float *)bw.contents, *b = (float *)bb.contents;
+            for (uint32_t i = 0; i < n; ++i) { x[i] = sinf((float)i * 0.17f) * 2.0f; w[i] = 0.8f + 0.01f * (i % 13); b[i] = -0.1f + 0.02f * (i % 7); }
+            struct { uint32_t n; float eps; } p = { n, 1e-12f };
+            uint64_t t0 = mach_absolute_time();
+            id<MTLCommandBuffer> cb = [ctx->queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:bw offset:0 atIndex:1];
+            [enc setBuffer:bb offset:0 atIndex:2]; [enc setBuffer:bo offset:0 atIndex:3]; [enc setBytes:&p length:sizeof(p) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            uint64_t t1 = mach_absolute_time();
+            double mu = 0.0; for (uint32_t i = 0; i < n; ++i) mu += x[i]; mu /= n;
+            double var = 0.0; for (uint32_t i = 0; i < n; ++i) { double d = x[i] - mu; var += d * d; }
+            double inv = 1.0 / sqrt(var / n + 1e-12);
+            const float *o = (const float *)bo.contents;
+            double max_err = 0.0;
+            for (uint32_t i = 0; i < n; ++i) { double ref = (x[i] - mu) * inv * w[i] + b[i]; double d = fabs((double)o[i] - ref); if (d > max_err) max_err = d; }
+            out_probe->status = BE_OK; out_probe->elements = n; out_probe->max_abs_err = max_err; out_probe->elapsed_us = mach_elapsed_us(t0, t1);
+            return BE_OK;
+        }
+        if (op_id == 4u) {
+            id<MTLComputePipelineState> pso = make_pso(ctx->device, ext_lib, @"be_ext_gdn_step");
+            const uint32_t dk = 64, dv = 64;
+            id<MTLBuffer> bq = [ctx->device newBufferWithLength:dk*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bk = [ctx->device newBufferWithLength:dk*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bv = [ctx->device newBufferWithLength:dv*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bs = [ctx->device newBufferWithLength:dk*dv*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bo = [ctx->device newBufferWithLength:dv*4 options:MTLResourceStorageModeShared];
+            float *q = (float *)bq.contents, *k = (float *)bk.contents, *v = (float *)bv.contents, *st = (float *)bs.contents;
+            double ref_st[64 * 64];
+            for (uint32_t i = 0; i < dk; ++i) { q[i] = sinf((float)i * 0.11f) * 0.25f; k[i] = cosf((float)i * 0.07f) * 0.25f; }
+            for (uint32_t j = 0; j < dv; ++j) v[j] = sinf((float)j * 0.19f) * 0.5f;
+            for (uint32_t i = 0; i < dk*dv; ++i) { st[i] = sinf((float)i * 0.03f) * 0.1f; ref_st[i] = st[i]; }
+            struct { uint32_t dk, dv; float decay, beta; } p = { dk, dv, 0.92f, 0.35f };
+            uint64_t t0 = mach_absolute_time();
+            id<MTLCommandBuffer> cb = [ctx->queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:bq offset:0 atIndex:0]; [enc setBuffer:bk offset:0 atIndex:1]; [enc setBuffer:bv offset:0 atIndex:2];
+            [enc setBuffer:bs offset:0 atIndex:3]; [enc setBuffer:bo offset:0 atIndex:4]; [enc setBytes:&p length:sizeof(p) atIndex:5];
+            [enc dispatchThreads:MTLSizeMake(dv, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            uint64_t t1 = mach_absolute_time();
+            const float *o = (const float *)bo.contents;
+            double max_err = 0.0;
+            for (uint32_t j = 0; j < dv; ++j) {
+                double kv = 0.0;
+                for (uint32_t i = 0; i < dk; ++i) { ref_st[i*dv+j] *= 0.92; kv += ref_st[i*dv+j] * k[i]; }
+                double delta = (v[j] - kv) * 0.35;
+                double y = 0.0;
+                for (uint32_t i = 0; i < dk; ++i) { ref_st[i*dv+j] += k[i] * delta; y += ref_st[i*dv+j] * q[i]; }
+                double d = fabs((double)o[j] - y); if (d > max_err) max_err = d;
+            }
+            out_probe->status = BE_OK; out_probe->elements = dv; out_probe->max_abs_err = max_err; out_probe->elapsed_us = mach_elapsed_us(t0, t1);
+            return BE_OK;
+        }
+        if (op_id == 5u) {
+            id<MTLComputePipelineState> pso = make_pso(ctx->device, ext_lib, @"be_ext_shortconv_step");
+            const uint32_t H = 256, K = 3;
+            id<MTLBuffer> bb = [ctx->device newBufferWithLength:H*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bc = [ctx->device newBufferWithLength:H*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bx = [ctx->device newBufferWithLength:H*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bw = [ctx->device newBufferWithLength:H*K*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bs = [ctx->device newBufferWithLength:H*(K-1)*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bo = [ctx->device newBufferWithLength:H*4 options:MTLResourceStorageModeShared];
+            float *b = (float *)bb.contents, *c = (float *)bc.contents, *x = (float *)bx.contents, *w = (float *)bw.contents, *st = (float *)bs.contents;
+            double ref_s[256 * 2];
+            for (uint32_t i = 0; i < H; ++i) { b[i] = sinf(i*0.1f); c[i] = cosf(i*0.2f); x[i] = sinf(i*0.3f); }
+            for (uint32_t i = 0; i < H*K; ++i) w[i] = cosf(i*0.07f) * 0.5f;
+            for (uint32_t i = 0; i < H*(K-1); ++i) { st[i] = sinf(i*0.05f) * 0.3f; ref_s[i] = st[i]; }
+            struct { uint32_t H, K; } p = { H, K };
+            uint64_t t0 = mach_absolute_time();
+            id<MTLCommandBuffer> cb = [ctx->queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:bb offset:0 atIndex:0]; [enc setBuffer:bc offset:0 atIndex:1]; [enc setBuffer:bx offset:0 atIndex:2];
+            [enc setBuffer:bw offset:0 atIndex:3]; [enc setBuffer:bs offset:0 atIndex:4]; [enc setBuffer:bo offset:0 atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:6];
+            [enc dispatchThreads:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            uint64_t t1 = mach_absolute_time();
+            const float *o = (const float *)bo.contents;
+            double max_err = 0.0;
+            for (uint32_t ch = 0; ch < H; ++ch) {
+                double bxv = (double)b[ch] * (double)x[ch];
+                double acc = ref_s[ch*2+0] * w[ch*3+0] + ref_s[ch*2+1] * w[ch*3+1] + bxv * w[ch*3+2];
+                double ref = (double)c[ch] * acc;
+                double d = fabs((double)o[ch] - ref); if (d > max_err) max_err = d;
+            }
+            out_probe->status = BE_OK; out_probe->elements = H; out_probe->max_abs_err = max_err; out_probe->elapsed_us = mach_elapsed_us(t0, t1);
+            return BE_OK;
+        }
+        if (op_id == 6u) {
+            id<MTLComputePipelineState> pso = make_pso(ctx->device, ext_lib, @"be_ext_mamba2_step");
+            const uint32_t D = 128, N = 64;
+            id<MTLBuffer> bx = [ctx->device newBufferWithLength:D*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bB = [ctx->device newBufferWithLength:N*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bC = [ctx->device newBufferWithLength:N*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bs = [ctx->device newBufferWithLength:D*N*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bo = [ctx->device newBufferWithLength:D*4 options:MTLResourceStorageModeShared];
+            float *x = (float *)bx.contents, *B = (float *)bB.contents, *C = (float *)bC.contents, *st = (float *)bs.contents;
+            double ref_s[128 * 64];
+            for (uint32_t i = 0; i < D; ++i) x[i] = sinf(i*0.13f);
+            for (uint32_t i = 0; i < N; ++i) { B[i] = cosf(i*0.17f)*0.2f; C[i] = sinf(i*0.23f)*0.2f; }
+            for (uint32_t i = 0; i < D*N; ++i) { st[i] = sinf(i*0.02f)*0.1f; ref_s[i] = st[i]; }
+            struct { uint32_t D, N; float a_dec, dt, d_skip; } p = { D, N, 0.94f, 0.12f, 0.5f };
+            uint64_t t0 = mach_absolute_time();
+            id<MTLCommandBuffer> cb = [ctx->queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:bB offset:0 atIndex:1]; [enc setBuffer:bC offset:0 atIndex:2];
+            [enc setBuffer:bs offset:0 atIndex:3]; [enc setBuffer:bo offset:0 atIndex:4]; [enc setBytes:&p length:sizeof(p) atIndex:5];
+            [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            uint64_t t1 = mach_absolute_time();
+            const float *o = (const float *)bo.contents;
+            double max_err = 0.0;
+            for (uint32_t d = 0; d < D; ++d) {
+                double y = 0.5 * x[d];
+                for (uint32_t n = 0; n < N; ++n) {
+                    ref_s[d*N+n] = ref_s[d*N+n] * 0.94 + 0.12 * B[n] * x[d];
+                    y += C[n] * ref_s[d*N+n];
+                }
+                double diff = fabs((double)o[d] - y); if (diff > max_err) max_err = diff;
+            }
+            out_probe->status = BE_OK; out_probe->elements = D; out_probe->max_abs_err = max_err; out_probe->elapsed_us = mach_elapsed_us(t0, t1);
+            return BE_OK;
+        }
+        return BE_ERR_INVALID_ARG;
     }
 }

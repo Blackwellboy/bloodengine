@@ -97,6 +97,21 @@ int32_t be_metal_arena_pread_verify(
     be_kernel_probe_t *out_probe
 );
 
+/* Extended Metal 3/4 NAX + Hybrid Family + macOS F_NOCACHE O(1) SSD Eviction Verifiers:
+ *   op_id:
+ *     1 = Metal 3 M1-M4 safe simdgroup_half8x8 -> float8x8 GEMM (BF_MMA == 0, <= 16 KiB TG)
+ *     2 = Metal 4.0 M5 NAX INT8 x INT8 -> INT32 hardware Tensor Core (bit_exact == 0; skips M1-M4)
+ *     3 = LayerNorm (BERT / ViT / SigLIP)
+ *     4 = Gated DeltaNet (GDN, Qwen3.5 / Qwen4) recurrent step
+ *     5 = ShortConv (LFM2 / LFM2.5) gated depthwise conv step
+ *     6 = Mamba-2 SSD recurrent step
+ *     7 = macOS F_NOCACHE O(1) Oldest-Cache SSD Evictor & In-Place Slab Recycling
+ */
+int32_t be_metal_ext_op_verify(
+    uint32_t op_id,
+    be_kernel_probe_t *out_probe
+);
+
 #ifdef __cplusplus
 }
 #endif

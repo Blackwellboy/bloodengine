@@ -1,0 +1,144 @@
+/*
+ * spark_engine.h — Native GB10 Multi-Family LLM / Embedding / Vision Inference Engine ABI.
+ *
+ * Supports:
+ *   - Architectures: BERT/BGE, Llama, Qwen2, Qwen3, Qwen3-MoE, Qwen3.5 (GDN+GQA),
+ *     Gemma-2/3 (1+w norm, GeGLU, SWA, softcap), Muse-Glimmer (gated attn, 4-norm, NoPE+SWA),
+ *     LFM2/2.5 (ShortConv+GQA+MoE), Mamba-2/Falcon-H1, and Vision Towers (ViT/SigLIP/Muse-Vision)
+ *   - Formats: Safetensors (F32, BF16, F16, Lossless BF12, JANG Affine 2..8-bit, JANGH2 H32,
+ *     Block-FP8, NVFP4, W8A16) & Native GGUF (F32, F16, BF16, Q4_0, Q8_0, Q4_K, Q6_K)
+ *   - Default CUDA FP8 E4M3 KV cache (switchable to Lossless BF16 or Compact TQ4)
+ *   - Zero-page-cache O_DIRECT weight & prefix-cache I/O
+ *   - cuBLASLt Tensor Core prefill + CUDA Graph decode + Continuous Batching B=1..16
+ *   - Rule-0 Adaptive SpecDec + Dual-Rail ConnectX-7 RoCEv2 TP=2
+ *
+ * Copyright (c) 2026 Jinho Jang (jjang-ai)
+ * Licensed under the MIT License.
+ */
+#ifndef BLOODENGINE_SPARK_ENGINE_H
+#define BLOODENGINE_SPARK_ENGINE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct be_engine be_engine_t;
+
+typedef enum be_kv_mode_t {
+    BE_KV_FP8_DEFAULT = 0, /* Default CUDA FP8 E4M3 per-32 block KV */
+    BE_KV_BF16        = 1, /* Lossless BF16 KV */
+    BE_KV_TQ4         = 2, /* Compact 4-bit FWHT32 word-packed KV */
+} be_kv_mode_t;
+
+typedef enum be_weight_mode_t {
+    BE_WEIGHT_NATIVE  = 0, /* Use model's native quant/dtype */
+    BE_WEIGHT_BF12    = 1, /* Auto-pack BF16 linear weights into Lossless BF12 (1.5 B/param) */
+} be_weight_mode_t;
+
+typedef struct be_engine_opts_t {
+    const char *model_path;       /* Directory with config.json + *.safetensors, OR a .gguf file */
+    uint32_t    kv_mode;          /* be_kv_mode_t (default 0 = FP8 E4M3) */
+    uint32_t    weight_mode;      /* be_weight_mode_t (default 0 = native, 1 = BF12) */
+    uint32_t    max_seq_len;      /* Max KV context capacity (default 2048) */
+    uint32_t    max_batch_size;   /* Max concurrent batch slots (default 1, up to 16) */
+    uint32_t    use_cuda_graph;   /* 1 = capture M=1 decode CUDA Graph */
+    uint32_t    use_direct_io;    /* 1 = O_DIRECT zero-page-cache weight load */
+    uint32_t    tp_rank;          /* 0 or 1 */
+    uint32_t    tp_world_size;    /* 1 (single Spark) or 2 (dual-rail ConnectX-7 RoCEv2) */
+    uint32_t    roce_port;        /* Bootstrap TCP port for TP=2 */
+    const char *roce_peer_host;   /* Rank 0 peer host for TP=2 */
+    uint32_t    load_vision;      /* 1 = load vision tower if present */
+    const char *ssd_cache_dir;    /* Optional bounded O(1) oldest-cache evicting SSD prefix cache dir */
+    uint32_t    ssd_cache_mb;     /* Disk quota in MiB for ssd_cache_dir (default 512 MiB) */
+} be_engine_opts_t;
+
+typedef struct be_engine_info_t {
+    char     arch_name[64];
+    char     quant_summary[64];
+    uint32_t num_layers;
+    uint32_t hidden_size;
+    uint32_t intermediate_size;
+    uint32_t num_q_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t vocab_size;
+    uint32_t num_experts;
+    uint32_t top_k;
+    uint32_t is_bert;
+    uint32_t has_vision;
+    uint32_t tp_world_size;
+    uint64_t weight_bytes;
+    uint64_t kv_bytes;
+    double   load_ms;
+    double   page_cache_delta_mb; /* Linux /proc/meminfo Cached delta during load */
+} be_engine_info_t;
+
+typedef struct be_gen_stats_t {
+    uint32_t prompt_tokens;
+    uint32_t generated_tokens;
+    uint32_t prefix_hit_tokens;
+    uint32_t spec_draft_tokens;
+    uint32_t spec_accepted_tokens;
+    double   ttft_ms;
+    double   prefill_tok_s;
+    double   decode_tok_s;
+    double   ssd_save_ms;
+    double   ssd_load_ms;
+    uint64_t ssd_evictions;
+    uint64_t ssd_recycled_slabs;
+    double   ssd_used_mb;
+} be_gen_stats_t;
+
+int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **out_eng, be_engine_info_t *out_info);
+void    be_engine_free(be_engine_t *eng);
+
+/* BERT / BGE encoder forward -> CLS + L2 normalized embedding */
+int32_t be_engine_embed(
+    be_engine_t *eng, const int32_t *token_ids, uint32_t seq_len,
+    float *out_embed, uint32_t *out_dim, double *out_ms);
+
+/* Single-step / prefill logits forward (writes vocab_size F32 logits for last token) */
+int32_t be_engine_forward_logits(
+    be_engine_t *eng, const int32_t *token_ids, uint32_t seq_len, uint32_t start_pos,
+    float *out_logits_f32);
+
+/* Reset KV / SSM state for slot 0 */
+int32_t be_engine_reset_state(be_engine_t *eng);
+
+/* Save / Restore Terminal-Wait 4K-aligned O_DIRECT SSD KV prefix cache for slot 0 */
+int32_t be_engine_save_kv_ssd(be_engine_t *eng, const char *path, uint32_t seq_len, double *out_ms);
+int32_t be_engine_load_kv_ssd(be_engine_t *eng, const char *path, uint32_t *out_seq_len, double *out_ms);
+
+/* Greedy autoregressive / N-gram speculative generation */
+int32_t be_engine_generate(
+    be_engine_t *eng,
+    const int32_t *prompt_ids, uint32_t prompt_len,
+    uint32_t max_new_tokens,
+    int32_t eos_token_id,
+    uint32_t enable_ngram_spec,
+    const char *ssd_prefix_path,
+    int32_t *out_tokens, uint32_t *out_len,
+    be_gen_stats_t *out_stats);
+
+/* Continuous Batched Ragged-KV FP8 Decode across B concurrent prompts (B <= 16) */
+int32_t be_engine_bench_batch(
+    be_engine_t *eng,
+    uint32_t batch_size,
+    const int32_t *prompt_ids, uint32_t prompt_len,
+    uint32_t gen_steps,
+    int32_t *out_first_tokens,
+    double *out_agg_tok_s);
+
+/* Vision Tower forward (Muse-Glimmer / SigLIP / ViT) */
+int32_t be_engine_vision_forward(
+    be_engine_t *eng, const float *patch_feats, uint32_t num_patches,
+    float *out_feats, uint32_t *out_dim, double *out_ms);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BLOODENGINE_SPARK_ENGINE_H */

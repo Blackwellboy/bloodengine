@@ -38,3 +38,28 @@ test "openai and anthropic sse framing round-trips valid json" {
     assert anth.ends_with("\n\n")
     assert openai_sse_done() == "data: [DONE]\n\n"
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_trie_probe(trie: SpecialTokenTrie, raw: [u8]) -> u32 {
+    let hits: u32 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        if trie.match_bytes_at(raw, i) is .Some((_, mlen)) {
+            hits += 1
+            i += mlen
+        } else {
+            i += 1
+        }
+    }
+    hits
+}
+
+test "special token trie 256-entry root jump table probes with zero heap allocations" {
+    let trie = SpecialTokenTrie.new()
+    trie.insert("<|im_start|>", 151644)
+    trie.insert("<|im_end|>", 151645)
+    trie.insert("<think>", 151667)
+    let sample = "<|im_start|>user\nplease compute 2+2<think>4<|im_end|>"
+    let raw: [u8] = sample
+    assert zero_alloc_trie_probe(trie, raw) == 3
+}

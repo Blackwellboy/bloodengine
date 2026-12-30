@@ -15,6 +15,8 @@ option(BE_BUILD_SPARK "Build libbloodengine_cuda_spark.so (GB10 sm_121a)" ON)
 option(BE_BUILD_BLACKWELL "Build libbloodengine_cuda_blackwell.so (sm_100a/103a/120a)" ON)
 
 find_library(LIBURING_LIBRARY uring)
+find_library(IBVERBS_LIBRARY ibverbs)
+find_library(CUBLASLT_LIBRARY cublasLt HINTS /usr/local/cuda/lib64 /usr/local/cuda/targets/sbsa-linux/lib)
 
 set(BE_CUDA_COMMON_FLAGS
     -O3
@@ -26,12 +28,16 @@ set(BE_CUDA_COMMON_FLAGS
 if(BE_BUILD_SPARK)
     add_library(bloodengine_cuda_spark SHARED
         spark/spark_backend.cu
+        spark/spark_engine.cu
         spark/spark_io_uring.c
+        spark/spark_roce.cpp
+        spark/spark_roce_kernels.cu
     )
     target_include_directories(bloodengine_cuda_spark PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/../include
         ${CMAKE_CURRENT_SOURCE_DIR}/common
         ${CMAKE_CURRENT_SOURCE_DIR}/spark
+        /usr/local/cuda/include
     )
     set_target_properties(bloodengine_cuda_spark PROPERTIES
         CUDA_ARCHITECTURES "${BE_SPARK_ARCHS}"
@@ -39,10 +45,32 @@ if(BE_BUILD_SPARK)
     target_compile_options(bloodengine_cuda_spark PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
         $<$<COMPILE_LANGUAGE:C>:-O3 -Wall -Wextra>
+        $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra>
     )
     if(LIBURING_LIBRARY)
         target_link_libraries(bloodengine_cuda_spark PRIVATE ${LIBURING_LIBRARY})
     endif()
+    if(IBVERBS_LIBRARY)
+        target_link_libraries(bloodengine_cuda_spark PRIVATE ${IBVERBS_LIBRARY})
+    endif()
+    if(CUBLASLT_LIBRARY)
+        target_link_libraries(bloodengine_cuda_spark PRIVATE ${CUBLASLT_LIBRARY})
+        target_compile_definitions(bloodengine_cuda_spark PRIVATE BE_HAS_CUBLASLT=1)
+    endif()
+
+    add_executable(be_roce_bench spark/spark_roce_bench.cpp)
+    target_link_libraries(be_roce_bench PRIVATE bloodengine_cuda_spark)
+    target_include_directories(be_roce_bench PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/spark
+    )
+
+    add_executable(be_infer_cli spark/be_infer_cli.cpp)
+    target_link_libraries(be_infer_cli PRIVATE bloodengine_cuda_spark)
+    target_include_directories(be_infer_cli PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/spark
+    )
 endif()
 
 if(BE_BUILD_BLACKWELL)

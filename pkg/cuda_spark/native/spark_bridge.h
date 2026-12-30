@@ -1,27 +1,25 @@
+/*
+ * spark_bridge.h — Blood FFI declarations for Engine 2 (DGX Spark GB10 sm_121a/f).
+ *
+ * Copyright (c) 2026 Jinho Jang (jjang-ai)
+ * Licensed under the MIT License.
+ */
 #ifndef BLOODENGINE_SPARK_BRIDGE_H
 #define BLOODENGINE_SPARK_BRIDGE_H
 
 #include "bloodengine_abi.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 int32_t be_spark_probe(be_device_info_t *out_info);
-
 int32_t be_spark_rmsnorm_f32(
-    const float *x,
-    size_t x_len,
-    const float *weight,
-    size_t weight_len,
+    const float *x, size_t x_len,
+    const float *weight, size_t weight_len,
     float eps,
-    float *out,
-    size_t out_len,
-    be_kernel_probe_t *out_probe
-);
-
-#ifdef __cplusplus
-}
-#endif
+    float *out, size_t out_len,
+    be_kernel_probe_t *out_probe);
+int32_t be_spark_verify_op(uint32_t op_kind, be_kernel_probe_t *out_probe);
+int32_t be_spark_verify_quant(uint32_t quant_kind, uint32_t rows, uint32_t cols, be_kernel_probe_t *out_probe);
+int32_t be_spark_verify_dio_arena(
+    const uint8_t *path, size_t path_len, uint64_t expected_fnv1a, be_kernel_probe_t *out_probe);
+int32_t be_spark_bench_roofline(uint32_t bench_kind, be_kernel_probe_t *out_probe);
 
 #endif /* BLOODENGINE_SPARK_BRIDGE_H */

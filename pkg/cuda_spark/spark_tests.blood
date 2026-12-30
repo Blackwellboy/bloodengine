@@ -1,5 +1,14 @@
 namespace bloodengine.cuda.spark
 
+@overflow(wrap)
+priv fn host_fnv1a_64(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for b in bytes {
+        h = (h ^ b.to_u64()) * 1099511628211
+    }
+    h
+}
+
 test "gb10 kernel regime and hardware guard laws" {
     assert select_gb10_regime(1, .DenseBF16) == .StreamingGemvL1NoAlloc
     assert select_gb10_regime(8, .NvFp4) == .StreamingGemvL1NoAlloc
@@ -46,5 +55,82 @@ test "spark probe executes cleanly on any host" {
             assert info.sm_count == 0
             assert info.name == "unavailable"
         }
+    }
+}
+
+@target(os: "linux")
+test "live gb10 spark 29-kernel suite and zero-page-cache o_direct arena" {
+    provide { std.sys.Host, SparkSys } {
+        let info = probe_device()
+        if !info.available {
+            assert info.sm_count == 0
+            return
+        }
+        // Only assert live execution when libbloodengine_cuda_spark.so is built/present
+        let first = verify_op(.RmsNorm) catch {
+            SparkError.Unavailable => { assert info.available; return },
+            e => { assert false; return },
+        }
+        assert first.status == 0
+        assert first.max_abs_err < 1.0e-4
+
+        let ops: Vec<(SparkVerifyOp, f64)> = [
+            (.LayerNorm, 1.0e-4),
+            (.Bf16GemvL1Na, 1.0e-3),
+            (.Bf12LosslessGemv, 1.0e-3),
+            (.Activations, 1.0e-3),
+            (.RopeNeoXYaRN, 1.0e-3),
+            (.Fp8KvSdpaDecode, 0.03),
+            (.Fp8RaggedBatchSdpa, 1.0e-6),
+            (.Tq4KvSdpaDecode, 0.05),
+            (.BidirectionalAttn, 1.0e-4),
+            (.GdnDeltaSsm, 1.0e-4),
+            (.KdaDeltaSsm, 1.0e-4),
+            (.Mamba2Ssd, 1.0e-4),
+            (.ShortConvLfm, 1.0e-4),
+            (.MoeRouters, 1.0e-4),
+            (.NvFp4OmmaSfMma, 1.0e-3),
+            (.MxFp8QmmaSfMma, 1.0e-2),
+            (.SsdEvictODirect, 1.0e-9),
+        ]
+        for item in ops {
+            let p = verify_op(item.0)?
+            assert p.status == 0
+            assert p.max_abs_err < item.1
+        }
+
+        let codecs: Vec<(SparkQuantCodec, u32)> = [
+            (.Affine4G64, 256),
+            (.Affine6G64, 256),
+            (.JangH3H32, 256),
+            (.JangT25H128, 256),
+            (.OcpMxFp4, 256),
+            (.NvidiaNvFp4, 256),
+            (.OcpMxFp8, 256),
+            (.BlockFp8128, 256),
+            (.GgufQ4_0, 256),
+            (.Exl3Mul1H128, 256),
+            (.Bonsai2H1024, 1024),
+            (.W8A16Int8, 256),
+        ]
+        for q in codecs {
+            let p = verify_quant(q.0, 67, q.1)?
+            assert p.status == 0
+            assert p.max_abs_err < 1.0e-3
+        }
+
+        // Real O_DIRECT zero-page-cache arena verification (4096-aligned file -> GPU FNV-1a)
+        let dir = std.r#test.TempDir.with_prefix("bloodengine-spark-dio-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let file_path = dir.join("shard_dio.bin")?
+        let payload: Vec<u8> = Vec.with_capacity(65536)
+        for i in 0..65536u64 {
+            payload.push(((i * 41 + 17) % 251).to_u8())
+        }
+        let expected = host_fnv1a_64(payload)
+        std.sys.Fs.write(file_path, payload)?
+        let dio = verify_dio_arena(file_path, expected)?
+        assert dio.status == 0
+        assert dio.elements == 65536
     }
 }

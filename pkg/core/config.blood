@@ -44,7 +44,7 @@ pub fn arch_from_model_type(model_type: str) -> ArchFamily {
 
         "deepseek_v2" | "deepseek_v3" | "deepseek_v4" | "deepseek_v4_1" | "ergo" | "dots3_note" => .DeepSeekMla,
 
-        "qwen3_5" | "qwen3_5_moe" | "qwen3_next" | "qwen4" | "qwen4_exp" => .HybridGdn,
+        "qwen3_5" | "qwen3_5_moe" | "qwen3_next" | "qwen4" | "qwen4_exp" | "qwen4_moe" => .HybridGdn,
 
         "ling" | "ling_3_2" | "ling_3_3" | "bailing_moe" | "bailing_hybrid" |
         "bailing_moe_v3_vl" | "kimi_k3" | "kimi_linear" => .HybridKda,
@@ -55,7 +55,7 @@ pub fn arch_from_model_type(model_type: str) -> ArchFamily {
 
         "glm5" | "glm5_3" | "glm5_4" | "glm5_next" | "inkling2_loop" => .LoopSparse,
 
-        "hy_v3" | "hunyuan_v1_dense" | "hy4" | "hy4_flash" | "hy4_1" | "ernie5_5" | "ernie55" => .HybridLatentMoe,
+        "hy_v3" | "hunyuan_v1_dense" | "hy4" | "hy4_flash" | "hy4_1" | "hy_v4" | "hy_v4_flash" | "ernie5_5" | "ernie55" => .HybridLatentMoe,
 
         "lfm2" | "lfm2_moe" | "lfm3" | "lfm3_audio" | "step3p5" | "zaya" | "flint" => .LfmHybrid,
 

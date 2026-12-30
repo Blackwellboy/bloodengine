@@ -23,11 +23,25 @@
 
 ## Full Engine Design Laws (Milestones M1–M5)
 
-### 1. Metal 3 + Metal 4 NAX Dual-Path Discipline
-- Every Metal 4 NAX / MPP (`matmul2d`) kernel must ship alongside a verified Metal 3 (`simdgroup_matrix<T, 8, 8>`) path tested under `emulate_no_nax = true`.
-- **Never mix custom MPP NAX dispatches inside per-layer small-batch (`S = 1..16`) decode/verify loops:** interleaving Metal 3 and custom MPP pipelines incurs ~60 µs/layer in hardware pipeline-switch overhead. Use pure Metal 3 (`uint2` + `simdgroup_matrix` + `vec<T,4>`) for `S = 1..16` and reserve custom MPP NAX for prefill (`S >= 32`) and single-shot readout heads.
-- **Bank-conflict-free TG tiles:** Pad `BK = 64` BF16 tiles to `BK_PAD = 72` (`+8` elements) and keep TG SRAM `<= 16 KiB` where possible for `>= 2` resident TGs/core.
-- **Zero dynamic-index register spills & zero dynamic `simd_shuffle`:** Keep per-lane accumulators strictly compile-time unrolled and avoid runtime-indexed `simd_shuffle`.
+### 1. Metal 3 (`M1–M4`) vs Metal 4 NAX (`M5 Max/Ultra`) Architecture & INT8 Acceleration Laws
+
+Apple Silicon spans two fundamentally different matrix architectures that MUST have distinct, silicon-calibrated kernel paths:
+
+- **M5 / M5 Pro / M5 Max / M5 Ultra (`applegpu_g17*`, Metal 4 NAX/MPP — `g17p` excluded!):**
+  - Dedicated **Neural Accelerator (NAX)** units deliver **`~2×` higher `INT8 × INT8 -> INT32` / `UINT2b` TOPS than BF16** (`~51–60.5 TF/s` sustained on M5 Max 40c).
+  - **M5 `INT8 × INT8 -> INT32` NAX Calibration Law:**
+    - **WINNERS (default ON for M5 NAX prefill):** Quantized formats that amortize multiple `BK=64` INT8 MMAs per FP32 rescale win decisively — **`JANGH` (`2.50×`)**, **`GGUF TQ1_0` (`2.5–4.05×`)**, **`GGUF Q8_0` (`2.0–3.0×`)**, **`GGUF Q6_K` (`1.3–2.35×`)**, **`GGUF Q4_K` (`1.15–2.10×`)**, and **`Affine gs=128` / ragged `N`**.
+    - **STAY ON BF16/HALF NAX (opt-in INT8 override):** Formats rescaling every `BK=64` step (e.g., `Affine gs=64` MoE where rescale overhead cancels INT8 ALU savings) or sensitive to INT8 draft-acceptance shifts (`JANGT` where `bn128` BF16/half NAX ties prefill while preserving higher SpecDec acceptance) remain on BF16/half NAX by default.
+  - **1-Pass `SHD` NAX Sparse Attention & 3D-Grid Grouped Projections:** Keep TG SRAM `<= 9–11 KiB` (`16H × 32K × 128D/SG`, single-read Q4 KV in registers, pure-register online softmax) and collapse per-layer grouped matmuls into 3D grids (`960 -> 40` dispatches).
+  - **Never mix custom MPP NAX dispatches inside per-layer small-batch (`S = 1..16`) decode/verify loops:** interleaving Metal 3 and custom MPP pipelines incurs `~60 µs/layer` in hardware pipeline-switch overhead. Use pure Metal 3 (`uint2` + `simdgroup_matrix` + `vec<T,4>`) for `S = 1..16` and reserve custom MPP NAX for prefill (`S >= 32`) and single-shot readout heads.
+- **M1 / M2 / M3 / M4 (`Apple7–Apple9+`, Metal 3 — NO NAX hardware; validated under `emulate_no_nax = true`):**
+  - **Strict Metal 3 AIR Invariants:** Zero `bfloat` MMA (`BF_MMA == 0` — M1 lacks native BF16 MMA; always use `simdgroup_half8x8 -> float8x8`!), zero stack allocas (`ALLOCA_ARRAY == 0`), and `<= 16 KiB` TG SRAM (M1–M2 32 KiB TG SRAM / M3–M4 Dynamic Caching).
+  - **M1–M4 Sorted MoE Prefill:** Double-buffered (`BM=16/32`) and single-buffered (`BM=64`) `simdgroup_half8x8 -> float8x8` kernels with in-register power-of-two dynamic exponent scaling (`1.15–1.60×` faster than scalar fallback!).
+  - **M1–M4 Attention & Sparse Indexer:**
+    - Zero-copy Split-PE (`BD_PE=64`) FlashAttention-2 eliminates padded `d=256` `assemble_k_pe`/`unpad` round-trips on MLA models.
+    - Dedicated `bd=512` `BQ=8/16` FlashAttention-2 (`3.3–6.6×` faster than serial decode prefill on Gemma-4 global attention).
+    - Shared `denseIndexK` cache gives **`13.9×` faster prefill & `16.0×` faster decode** on sparse MLA indexers on M1–M4; keep `64H/TG` `Gathered` F32 `bk16` sparse attention default on M1–M4 (faster than `8H/TG` M3 fused attention).
+  - **Bank-conflict-free TG tiles:** Pad `BK = 64` BF16/FP16 tiles to `BK_PAD = 72` (`+8` elements) and avoid runtime-indexed `simd_shuffle`.
 
 ### 2. Dual-Die UltraFusion Dispatch Collapse
 - On M5 Ultra (80 cores, >1,000 GB/s), naive per-op dispatch hits a `~26 µs` cross-die barrier wall. Collapse serial dispatches to `< 200` per cycle via fused QKV+indexer projections, 2-launch fused shared-expert SwiGLU, 4-launch counting-sort MoE, fused mHC mixers, and pre-cast BF16 quant metadata.

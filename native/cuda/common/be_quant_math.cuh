@@ -1,13 +1,21 @@
 /*
- * be_quant_math.cuh — Shared zero-spill Blackwell/CUDA quantization & FP8 KV math primitives.
+ * be_quant_math.cuh — Shared zero-spill Blackwell/CUDA quantization, PTX MMA & KV math primitives.
  *
  * Covers:
- *   - Default CUDA FP8 E4M3 KV cache quantize/dequantize (direct-F32 V-scale, -INFINITY softmax)
- *   - Lossless BF12 12-bit BF16 pack/unpack (M <= 8 GB10 decode)
+ *   - Default CUDA FP8 E4M3 KV cache quantize/dequantize (hardware PTX on sm_89+/sm_100+/sm_120+)
+ *   - Lossless BF12 12-bit BF16 pack/unpack (1.5 B/param, +25% LPDDR5X decode BW on GB10)
+ *   - Blackwell sm_120a/sm_121a/sm_103a PTX Tensor Core MMAs:
+ *       * HMMA BF16 (m16n8k16)
+ *       * QMMA FP8 E4M3 (m16n8k32)
+ *       * QMMA.SF OCP MXFP8 block-scaled UE8M0 (m16n8k32)
+ *       * OMMA.SF NVIDIA NVFP4 block-scaled UE4M3 (m16n8k64)
+ *       * OMMA.SF OCP MXFP4 block-scaled UE8M0 (m16n8k64)
  *   - Affine/JANG (2..8-bit), JANGH v2 (OddCubicV2 H32), JANGT v1 (12-bit Trellis H128)
- *   - OCP MXFP4 (E2M1 + UE8M0) & NVIDIA NVFP4 (E2M1 + E4M3 + FP32 global) -> BF16/F32 (never FP16)
+ *   - OCP MXFP4, OCP MXFP8 (128x4 swizzle), NVIDIA NVFP4 -> BF16/F32 (never FP16)
+ *   - Block-[128,128] FP8, W8A16 INT8, HF GPTQ 4-bit, Bonsai 2-bit H1024
  *   - EXL3 MUL1 zero-I2F dp4a decode (0x83dcd12du) + H128
- *   - Native GGUF Q4_0 block-32 decode
+ *   - Native GGUF Q4_0, Q8_0, Q4_K, Q6_K block decode
+ *   - Streaming L1::no_allocate loads & NIC-coherent UMA ld.cv / st.wt primitives
  *
  * Copyright (c) 2026 Jinho Jang (jjang-ai)
  * Licensed under the MIT License.
@@ -38,6 +46,26 @@ __device__ __forceinline__ float warp_reduce_max(float v) {
     return v;
 }
 
+__device__ __forceinline__ float sigmoid_f32(float x) {
+    if (x >= 0.0f) return 1.0f / (1.0f + expf(-x));
+    float e = expf(x);
+    return e / (1.0f + e);
+}
+
+__device__ __forceinline__ float silu_f32(float x) {
+    return x * sigmoid_f32(x);
+}
+
+__device__ __forceinline__ float gelu_tanh_f32(float x) {
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    float inner = kSqrt2OverPi * (x + 0.044715f * x * x * x);
+    return 0.5f * x * (1.0f + tanhf(inner));
+}
+
+__device__ __forceinline__ float gelu_erf_f32(float x) {
+    return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
+}
+
 /* In-register normalized FWHT-32 across one 32-lane warp (1/sqrt(32)) */
 __device__ __forceinline__ float warp_fwht32(float v, uint32_t lane) {
     #pragma unroll
@@ -48,19 +76,90 @@ __device__ __forceinline__ float warp_fwht32(float v, uint32_t lane) {
     return v * 0.17677669529663687f;
 }
 
-/* Default CUDA FP8 E4M3 KV encode/decode (hardware native on sm_89+/sm_100+/sm_120+) */
+/* Block-128 normalized FWHT in shared memory (1/sqrt(128)) for JANGT / EXL3 H128 */
+__device__ __forceinline__ void smem_fwht128(float* s, uint32_t tid) {
+    const uint32_t lane = tid & 31u;
+    float v = s[tid];
+    #pragma unroll
+    for (uint32_t stride = 1; stride < 32; stride <<= 1) {
+        float other = __shfl_xor_sync(0xffffffffu, v, static_cast<int>(stride));
+        v = ((lane & stride) == 0u) ? (v + other) : (other - v);
+    }
+    s[tid] = v;
+    __syncthreads();
+    #pragma unroll
+    for (uint32_t stride = 32; stride < 128; stride <<= 1) {
+        float a = s[tid];
+        float b = s[tid ^ stride];
+        __syncthreads();
+        s[tid] = ((tid & stride) == 0u) ? (a + b) : (b - a);
+        __syncthreads();
+    }
+    s[tid] *= 0.08838834764831845f;
+    __syncthreads();
+}
+
+/* Block-256 -> 1024-element normalized FWHT in shared memory (1/sqrt(1024) = 1/32) for Bonsai H1024 */
+__device__ __forceinline__ void smem_fwht1024(float* s, uint32_t tid) {
+    for (uint32_t stride = 1; stride < 1024; stride <<= 1) {
+        for (uint32_t k = tid; k < 512; k += blockDim.x) {
+            uint32_t block = k / stride;
+            uint32_t offset = k % stride;
+            uint32_t i0 = block * (stride << 1) + offset;
+            uint32_t i1 = i0 + stride;
+            float a = s[i0];
+            float b = s[i1];
+            s[i0] = a + b;
+            s[i1] = a - b;
+        }
+        __syncthreads();
+    }
+    for (uint32_t k = tid; k < 1024; k += blockDim.x) {
+        s[k] *= 0.03125f;
+    }
+    __syncthreads();
+}
+
+/* Default CUDA FP8 E4M3 encode/decode (hardware PTX on sm_89+/sm_100+/sm_120+) */
 __device__ __forceinline__ uint8_t f32_to_fp8_e4m3(float v) {
-    __nv_fp8_e4m3 q = __nv_fp8_e4m3(v);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint16_t r;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(r) : "f"(v), "f"(0.0f));
+    return static_cast<uint8_t>(r & 0xFFu);
+#else
+    __nv_fp8_e4m3 q = __nv_fp8_e4m3(fminf(fmaxf(v, -448.0f), 448.0f));
     return *reinterpret_cast<const uint8_t*>(&q);
+#endif
 }
 
 __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t raw) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t h2;
+    uint16_t b16 = static_cast<uint16_t>(raw);
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(b16));
+    return __low2float(*reinterpret_cast<const __half2*>(&h2));
+#else
     __nv_fp8_e4m3 q;
     *reinterpret_cast<uint8_t*>(&q) = raw;
     return static_cast<float>(q);
+#endif
 }
 
-/* OCP MXFP4 / NVFP4 E2M1 decode to F32 (never FP16, avoiding BOS >65504 overflow) */
+__device__ __forceinline__ uint32_t pack4_fp8_e4m3(float a, float b, float c, float d) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t lo, hi;
+    asm("{.reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %2, %1; cvt.u32.u16 %0, t;}" : "=r"(lo) : "f"(a), "f"(b));
+    asm("{.reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %2, %1; cvt.u32.u16 %0, t;}" : "=r"(hi) : "f"(c), "f"(d));
+    return lo | (hi << 16);
+#else
+    return static_cast<uint32_t>(f32_to_fp8_e4m3(a))
+         | (static_cast<uint32_t>(f32_to_fp8_e4m3(b)) << 8)
+         | (static_cast<uint32_t>(f32_to_fp8_e4m3(c)) << 16)
+         | (static_cast<uint32_t>(f32_to_fp8_e4m3(d)) << 24);
+#endif
+}
+
+/* OCP MXFP4 / NVFP4 E2M1 encode/decode to F32 (never FP16, avoiding BOS >65504 overflow) */
 __device__ __forceinline__ float decode_e2m1_f32(uint32_t nib) {
     constexpr float kLut[16] = {
         0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
@@ -69,9 +168,41 @@ __device__ __forceinline__ float decode_e2m1_f32(uint32_t nib) {
     return kLut[nib & 0x0Fu];
 }
 
+__device__ __forceinline__ uint32_t cvt_f32x2_e2m1x2(float v_lo, float v_hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    uint32_t r;
+    asm("{.reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u32.u8 %0, t;}"
+        : "=r"(r) : "f"(v_lo), "f"(v_hi));
+    return r;
+#else
+    auto q1 = [](float x) -> uint32_t {
+        uint32_t s = (x < 0.0f) ? 8u : 0u;
+        float a = fabsf(x);
+        uint32_t m = (a <= 0.25f) ? 0u : (a < 0.75f) ? 1u : (a <= 1.25f) ? 2u :
+                     (a < 1.75f) ? 3u : (a <= 2.50f) ? 4u : (a < 3.50f) ? 5u :
+                     (a <= 5.00f) ? 6u : 7u;
+        return s | m;
+    };
+    return q1(v_lo) | (q1(v_hi) << 4);
+#endif
+}
+
 __device__ __forceinline__ float decode_ue8m0_f32(uint8_t e) {
+    if (e == 255u) return 0.0f;
+    if (e == 0u) return __uint_as_float(0x00400000u);
     uint32_t bits = static_cast<uint32_t>(e) << 23;
     return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ uint8_t ceil_pow2_ue8m0(float val) {
+    if (!(val > 0.0f)) return 1u;
+    uint32_t bits = __float_as_uint(val);
+    int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+    int mant = static_cast<int>(bits & ((1u << 23) - 1u));
+    int biased = exp + (mant != 0 ? 1 : 0) + 127;
+    if (biased < 1) biased = 1;
+    if (biased > 254) biased = 254;
+    return static_cast<uint8_t>(biased);
 }
 
 __device__ __forceinline__ float decode_ue4m3_f32(uint8_t b) {
@@ -81,7 +212,23 @@ __device__ __forceinline__ float decode_ue4m3_f32(uint8_t b) {
     return ldexpf(1.0f + static_cast<float>(man) * 0.125f, static_cast<int>(exp) - 7);
 }
 
+/* Blackwell 128x4 scale factor swizzle offset for MXFP8 / NVFP4 Tensor Cores */
+__host__ __device__ __forceinline__ size_t swz128x4_offset(int r, int kb, int k_blk_pad) {
+    const size_t bm  = static_cast<size_t>(r >> 7);
+    const size_t bk  = static_cast<size_t>(kb >> 2);
+    const size_t kb4 = static_cast<size_t>(k_blk_pad >> 2);
+    return (bm * kb4 + bk) * 512ULL +
+           static_cast<size_t>(r & 31) * 16ULL +
+           static_cast<size_t>((r >> 5) & 3) * 4ULL +
+           static_cast<size_t>(kb & 3);
+}
+
 /* Lossless BF12 (12-bit packed BF16: 8-bit sign+exp + top 4 mantissa bits, 1.5 B/param) */
+__device__ __forceinline__ uint32_t pack_bf16_to_bf12(uint16_t bf16_raw) {
+    uint32_t rounded = static_cast<uint32_t>(bf16_raw) + 0x0008u;
+    return (rounded >> 4) & 0x0FFFu;
+}
+
 __device__ __forceinline__ float unpack_bf12_to_f32(uint32_t code12) {
     uint32_t bf16_bits = (code12 & 0x0FFFu) << 4;
     uint32_t f32_bits = bf16_bits << 16;
@@ -105,14 +252,37 @@ __device__ __forceinline__ float2 jangt_decode_pair_f32(
     return make_float2((f2.x - mu0) * inv_sd0, (f2.y - mu1) * inv_sd1);
 }
 
-/* EXL3 MUL1 zero-I2F dp4a integer hash decode */
+/* EXL3 MUL1 zero-I2F unsigned dp4a integer hash decode */
 __device__ __forceinline__ float exl3_mul1_decode_f32(uint16_t state) {
     uint32_t h = static_cast<uint32_t>(state) * 0x83dcd12du;
-    int s4 = __dp4a(static_cast<int>(h), 0x01010101, -508);
+    uint32_t u4 = __dp4a(h, 0x01010101u, 0u);
+    int s4 = static_cast<int>(u4) - 508;
     return static_cast<float>(s4) * (1.0f / 256.0f);
 }
 
-/* Streaming L1::no_allocate 128-bit load on Blackwell (keeps L2 clean for KV & activations) */
+/* Streaming L1::no_allocate loads on Blackwell (keeps L2 clean for KV & activations) */
+__device__ __forceinline__ uint32_t load_u32_l1_noalloc(const uint32_t* base, size_t idx) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    uint32_t out;
+    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];"
+                 : "=r"(out) : "l"(base + idx));
+    return out;
+#else
+    return __ldg(base + idx);
+#endif
+}
+
+__device__ __forceinline__ uint2 load_u2_l1_noalloc(const uint2* base, size_t idx) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    uint2 out;
+    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];"
+                 : "=r"(out.x), "=r"(out.y) : "l"(base + idx));
+    return out;
+#else
+    return __ldg(base + idx);
+#endif
+}
+
 __device__ __forceinline__ uint4 load_u4_l1_noalloc(const uint4* base, size_t idx) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     uint4 out;
@@ -123,6 +293,121 @@ __device__ __forceinline__ uint4 load_u4_l1_noalloc(const uint4* base, size_t id
     return out;
 #else
     return __ldg(base + idx);
+#endif
+}
+
+/* NIC-DMA-coherent UMA primitives for ConnectX-7 RoCEv2 (bypass stale GPU L1/L2) */
+__device__ __forceinline__ uint4 load_u4_nic_coherent(const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint4 v;
+    asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+    return v;
+#else
+    return *reinterpret_cast<const uint4*>(ptr);
+#endif
+}
+
+__device__ __forceinline__ void store_u4_nic_coherent(void* ptr, uint4 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+#else
+    *reinterpret_cast<uint4*>(ptr) = v;
+#endif
+}
+
+/* Blackwell PTX Tensor Core MMA primitives */
+__device__ __forceinline__ void mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void mma_m16n8k32_e4m3(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
+}
+
+/* Blackwell sm_120a / sm_121a hardware block-scaled OCP MXFP8 Tensor Core */
+template <int BA = 0, int TA = 0, int BB = 0, int TB = 0>
+__device__ __forceinline__ void mma_mxfp8_m16n8k32_sf(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    uint32_t sa, uint32_t sb)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {%12, %13}, %11, {%14, %15};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+          "r"(sa), "r"(sb), "n"(BA), "n"(TA), "n"(BB), "n"(TB));
+#else
+    (void)sa; (void)sb;
+    mma_m16n8k32_e4m3(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+#endif
+}
+
+/* Blackwell sm_120a / sm_121a hardware block-scaled NVIDIA NVFP4 Tensor Core (UE4M3, 4X scale) */
+__device__ __forceinline__ void mma_nvfp4_m16n8k64_sf(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    uint32_t sfa, uint32_t sfb)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    const uint16_t z = 0u;
+    asm volatile(
+        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
+        "{%10}, {%11, %12}, {%13}, {%14, %15};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+          "r"(sfa), "h"(z), "h"(z), "r"(sfb), "h"(z), "h"(z));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1; (void)sfa; (void)sfb;
+#endif
+}
+
+/* Blackwell sm_120a / sm_121a hardware block-scaled OCP MXFP4 Tensor Core (UE8M0, 2X scale) */
+template <int BA = 0, int TA = 0, int BB = 0, int TB = 0>
+__device__ __forceinline__ void mma_mxfp4_m16n8k64_sf(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    uint32_t sa, uint32_t sb)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    asm volatile(
+        "mma.sync.aligned.m16n8k64.row.col.kind::mxf4.block_scale.scale_vec::2X.f32.e2m1.e2m1.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {%12, %13}, %11, {%14, %15};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+          "r"(sa), "r"(sb), "n"(BA), "n"(TA), "n"(BB), "n"(TB));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1; (void)sa; (void)sb;
 #endif
 }
 

@@ -16,8 +16,11 @@ pub enum TokenSegment {
 }
 
 /// Linear-time byte trie for special token recognition (e.g. `<|im_start|>`, `<think>`, `<tool_call>`).
+/// Uses a 256-entry L1-resident root jump table (`root_jump`, 1 KiB) so plain text bytes reject in
+/// one branchless table load without scanning child arrays.
 pub struct SpecialTokenTrie {
     priv nodes: Vec<TrieNode>,
+    priv root_jump: Vec<u32>,
 }
 
 pub fn SpecialTokenTrie.new() -> SpecialTokenTrie {
@@ -26,9 +29,13 @@ pub fn SpecialTokenTrie.new() -> SpecialTokenTrie {
         children_next: [],
         token_id: .None,
     }
-    SpecialTokenTrie { nodes: [root] }
+    SpecialTokenTrie {
+        nodes: [root],
+        root_jump: Vec.filled(256, 0u32),
+    }
 }
 
+@inline
 priv fn find_child(node: TrieNode, b: u8) -> Option<u32> {
     for i in 0..node.children_bytes.len() {
         if node.children_bytes[i] == b {
@@ -47,13 +54,21 @@ pub fn SpecialTokenTrie.insert(mut trie: SpecialTokenTrie, literal: str, token_i
     let cur: u64 = 0
     for i in 0..raw.len() {
         let b = raw[i]
-        let existing = find_child(trie.nodes[cur], b)
+        let existing: Option<u32> = if cur == 0 {
+            let rj = trie.root_jump[b.to_u64()]
+            if rj != 0 { .Some(rj) } else { .None }
+        } else {
+            find_child(trie.nodes[cur], b)
+        }
         match existing {
             .Some(next_idx) => {
                 cur = next_idx.to_u64()
             },
             .None => {
                 let new_idx = trie.nodes.len().to_u32()
+                if cur == 0 {
+                    trie.root_jump[b.to_u64()] = new_idx
+                }
                 trie.nodes[cur].children_bytes.push(b)
                 trie.nodes[cur].children_next.push(new_idx)
                 trie.nodes.push(TrieNode {
@@ -68,16 +83,25 @@ pub fn SpecialTokenTrie.insert(mut trie: SpecialTokenTrie, literal: str, token_i
     trie.nodes[cur].token_id = .Some(token_id)
 }
 
-/// Longest-match special-token probe starting at byte offset `start`.
-/// Slices `input` into `[u8]` once to avoid per-byte SSO storage checks on owned `str`.
-pub fn SpecialTokenTrie.match_at(trie: SpecialTokenTrie, input: str, start: u64) -> Option<(i32, u64)> {
-    let raw: [u8] = input
-    let cur: u64 = 0
-    let best: Option<(i32, u64)> = .None
-    let pos = start
+/// Zero-allocation longest-match probe over a pre-sliced `[u8]` buffer starting at `start`.
+@inline
+pub fn SpecialTokenTrie.match_bytes_at(trie: SpecialTokenTrie, raw: [u8], start: u64) -> Option<(i32, u64)> {
+    if start >= raw.len() {
+        return .None
+    }
+    let first = trie.root_jump[raw[start].to_u64()]
+    if first == 0 {
+        return .None
+    }
+    let cur = first.to_u64()
+    let pos = start + 1
+    let best: Option<(i32, u64)> = if trie.nodes[cur].token_id is .Some(tid) {
+        .Some((tid, 1u64))
+    } else {
+        .None
+    }
     while pos < raw.len() {
-        let b = raw[pos]
-        let next = find_child(trie.nodes[cur], b)
+        let next = find_child(trie.nodes[cur], raw[pos])
         let .Some(next_idx) = next else { break }
         cur = next_idx.to_u64()
         pos += 1
@@ -88,15 +112,28 @@ pub fn SpecialTokenTrie.match_at(trie: SpecialTokenTrie, input: str, start: u64)
     best
 }
 
+/// Longest-match special-token probe starting at byte offset `start`.
+/// Slices `input` into `[u8]` once to avoid per-byte SSO storage checks on owned `str`.
+pub fn SpecialTokenTrie.match_at(trie: SpecialTokenTrie, input: str, start: u64) -> Option<(i32, u64)> {
+    let raw: [u8] = input
+    trie.match_bytes_at(raw, start)
+}
+
 /// Split `input` into plain-text and special-token segments in linear time (longest match wins).
+/// Fast-skips non-special bytes via the 256-entry L1 `root_jump` table.
 pub fn SpecialTokenTrie.split(trie: SpecialTokenTrie, input: str) -> Vec<TokenSegment> {
     let out: Vec<TokenSegment> = []
-    let n = input.len()
+    let raw: [u8] = input
+    let n = raw.len()
     let pos: u64 = 0
     let text_start: u64 = 0
 
     while pos < n {
-        if trie.match_at(input, pos) is .Some((tid, mlen)) {
+        if trie.root_jump[raw[pos].to_u64()] == 0 {
+            pos += 1
+            continue
+        }
+        if trie.match_bytes_at(raw, pos) is .Some((tid, mlen)) {
             if pos > text_start {
                 out.push(.Text { slice: input[text_start..pos].clone() })
             }

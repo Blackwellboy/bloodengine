@@ -80,3 +80,10 @@ int32_t be_metal_arena_pread_verify(
     if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
     return BE_ERR_UNAVAILABLE;
 }
+
+int32_t be_metal_ext_op_verify(uint32_t op_id, be_kernel_probe_t *out_probe)
+{
+    (void)op_id;
+    if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
+    return BE_ERR_UNAVAILABLE;
+}

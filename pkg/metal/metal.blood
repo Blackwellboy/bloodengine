@@ -157,6 +157,10 @@ pub extern service MetalSys {
         expected_fnv1a: u64,
         mut probe: KernelProbe,
     ) -> i32 = "be_metal_arena_pread_verify"
+    fn ext_op_verify(
+        op_id: u32,
+        mut probe: KernelProbe,
+    ) -> i32 = "be_metal_ext_op_verify"
 }
 
 priv fn decode_fixed_utf8(buf: [u8], len: u32) -> str {
@@ -343,6 +347,40 @@ pub fn verify_arena_pread(path: str, expected_fnv1a: u64) -> KernelProbe needs {
     probe
 }
 
+/// Extended Apple Silicon Metal 3 / Metal 4 NAX / Hybrid SSM / macOS Direct SSD ops.
+@derive(Copy, Eq, Show)
+pub enum MetalExtOp {
+    M3SimdHalf8x8,
+    M5NaxInt8,
+    LayerNorm,
+    GdnStep,
+    ShortConvStep,
+    Mamba2Step,
+    SsdEvictFNoCache,
+}
+
+priv fn ext_op_id(op: MetalExtOp) -> u32 {
+    match op {
+        .M3SimdHalf8x8 => 1,
+        .M5NaxInt8 => 2,
+        .LayerNorm => 3,
+        .GdnStep => 4,
+        .ShortConvStep => 5,
+        .Mamba2Step => 6,
+        .SsdEvictFNoCache => 7,
+    }
+}
+
+/// Verify an extended Metal 3 / Metal 4 NAX / Hybrid SSM / macOS F_NOCACHE SSD eviction kernel live.
+pub fn verify_ext_op(op: MetalExtOp) -> KernelProbe needs { MetalSys } fails { MetalError } {
+    let probe = zero_probe()
+    let rc = MetalSys.ext_op_verify(ext_op_id(op), mut probe)
+    if rc != 0 {
+        fail map_status(rc)
+    }
+    probe
+}
+
 /// Map a probed Metal device to its physical roofline profile (honoring `emulate_no_nax`).
 pub fn resolve_metal_profile(info: MetalDeviceInfo, emulate_no_nax: bool) -> bloodengine.core.SiliconProfile {
     if !emulate_no_nax && info.has_nax {
@@ -352,4 +390,51 @@ pub fn resolve_metal_profile(info: MetalDeviceInfo, emulate_no_nax: bool) -> blo
         return bloodengine.core.silicon_profile(.AppleM5Max)
     }
     bloodengine.core.silicon_profile(.AppleMetal3)
+}
+
+/// Apple Silicon prefill matrix engine path separating M5 NAX (`INT8 × INT8 -> INT32` vs `BF16`)
+/// from M1–M4 Metal 3 (`simdgroup_half8x8 -> float8x8`, strictly zero `bfloat` MMA).
+@derive(Copy, Eq, Show)
+pub enum MetalPrefillPath {
+    /// M5 / M5 Max / M5 Ultra Metal 4 NAX `INT8 × INT8 -> INT32` (2x TOPS vs BF16 for formats
+    /// amortizing multiple BK=64 MMAs per FP32 rescale: JANGH, GGUF TQ1/Q8/Q6K/Q4K, Affine gs=128/ragged N).
+    M5NaxInt8,
+    /// M5 / M5 Max / M5 Ultra Metal 4 NAX BF16/half fast path (Affine gs=64 MoE, JANGT bn128, dense BF16).
+    M5NaxBf16,
+    /// M1–M4 Metal 3 `simdgroup_half8x8 -> float8x8` (`BF_MMA == 0`, `ALLOCA_ARRAY == 0`, `<= 16 KiB` TG SRAM).
+    Metal3SimdHalf8x8,
+}
+
+/// Parameters for Apple Silicon M5 NAX vs M1–M4 Metal 3 prefill kernel path selection.
+@derive(Copy, Eq, Show)
+pub struct MetalPrefillQuery {
+    pub has_nax: bool,
+    pub emulate_no_nax: bool,
+    pub scheme: bloodengine.core.QuantScheme,
+    pub tokens: u32,
+    pub n_dim: u32,
+    pub is_moe: bool,
+}
+
+/// Select optimal Apple Silicon prefill matrix engine path honoring silicon physics & M1–M4 invariants.
+pub fn select_metal_prefill_path(q: MetalPrefillQuery) -> MetalPrefillPath {
+    // Never interleave custom MPP NAX inside small-batch S=1..16 decode/verify loops (~60us switch tax)
+    if q.emulate_no_nax || !q.has_nax || q.tokens < 32 {
+        return .Metal3SimdHalf8x8
+    }
+    match q.scheme {
+        .JangH { .. } => .M5NaxInt8,
+        .Gguf { .. } => {
+            if q.tokens >= 64 { .M5NaxInt8 } else { .M5NaxBf16 }
+        },
+        .Affine { group_size, .. } => {
+            // Amortizes BK=64 rescale when gs==128 (or ragged N on dense); keep gs=64 MoE on BF16 NAX!
+            if group_size >= 128 || (!q.is_moe && (q.n_dim % 64 != 0)) {
+                .M5NaxInt8
+            } else {
+                .M5NaxBf16
+            }
+        },
+        _ => .M5NaxBf16,
+    }
 }

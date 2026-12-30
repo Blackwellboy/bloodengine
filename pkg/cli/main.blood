@@ -125,14 +125,101 @@ pub fn format_model_plan(cfg: bloodengine.core.ModelConfig) -> str {
     out
 }
 
+priv fn run_spark_selftest() -> u8 needs {
+    std.sys.Stdio,
+    bloodengine.cuda.spark.SparkSys,
+} fails { std.sys.IoError } {
+    let s = bloodengine.cuda.spark.probe_device()
+    if !s.available {
+        write_line("No live Metal or CUDA Spark GPU on this host.")?
+        return 0u8
+    }
+    write_line("Running live GB10 CUDA Spark kernel suite on ${s.name} (${s.arch}, ${s.sm_count} SMs, ${s.current_clock_mhz}MHz)...")?
+
+    let ops: Vec<(str, bloodengine.cuda.spark.SparkVerifyOp, f64)> = [
+        ("rmsnorm_f32_std+gemma ", .RmsNorm, 1.0e-4),
+        ("layernorm_f32_bert    ", .LayerNorm, 1.0e-4),
+        ("bf16_gemv_l1noalloc   ", .Bf16GemvL1Na, 1.0e-3),
+        ("bf12_lossless_gemv    ", .Bf12LosslessGemv, 1.0e-3),
+        ("activations_4kinds    ", .Activations, 1.0e-3),
+        ("rope_neox_yarn+inter  ", .RopeNeoXYaRN, 1.0e-3),
+        ("fp8_kv_sdpa_s137      ", .Fp8KvSdpaDecode, 0.03),
+        ("fp8_ragged_batch_b8   ", .Fp8RaggedBatchSdpa, 1.0e-6),
+        ("tq4_fwht32_kv_sdpa    ", .Tq4KvSdpaDecode, 0.05),
+        ("bidir_attn_bert_vit   ", .BidirectionalAttn, 1.0e-4),
+        ("gdn_delta_ssm_qwen35  ", .GdnDeltaSsm, 1.0e-4),
+        ("kda_delta_ssm_ling33  ", .KdaDeltaSsm, 1.0e-4),
+        ("mamba2_ssd_nemotron   ", .Mamba2Ssd, 1.0e-4),
+        ("shortconv_lfm25       ", .ShortConvLfm, 1.0e-4),
+        ("moe_routers_sm+sig384 ", .MoeRouters, 1.0e-4),
+        ("nvfp4_omma_sf_tc      ", .NvFp4OmmaSfMma, 1.0e-3),
+        ("mxfp8_qmma_sf_tc      ", .MxFp8QmmaSfMma, 1.0e-2),
+        ("ssd_evict_o1_odirect  ", .SsdEvictODirect, 1.0e-9),
+    ]
+    for item in ops {
+        let p = bloodengine.cuda.spark.verify_op(item.1) catch {
+            e => { write_line("  FAIL ${item.0}: ${e}")?; return 1u8 }
+        }
+        if p.max_abs_err > item.2 {
+            write_line("  FAIL ${item.0}: max_abs_err=${p.max_abs_err} > ${item.2}")?
+            return 1u8
+        }
+        write_line("  PASS ${item.0} | max_abs_err=${p.max_abs_err} | gpu_us=${p.elapsed_us}")?
+    }
+
+    let codecs: Vec<(str, bloodengine.cuda.spark.SparkQuantCodec, u32)> = [
+        ("affine_4b_g64         ", .Affine4G64, 256),
+        ("affine_6b_g64         ", .Affine6G64, 256),
+        ("jangh_3b_h32          ", .JangH3H32, 256),
+        ("jangt_2.5_h128        ", .JangT25H128, 256),
+        ("ocp_mxfp4             ", .OcpMxFp4, 256),
+        ("nvidia_nvfp4          ", .NvidiaNvFp4, 256),
+        ("ocp_mxfp8             ", .OcpMxFp8, 256),
+        ("block_fp8_128x128     ", .BlockFp8128, 256),
+        ("gguf_q4_0             ", .GgufQ4_0, 256),
+        ("exl3_mul1_h128        ", .Exl3Mul1H128, 256),
+        ("bonsai_2b_h1024       ", .Bonsai2H1024, 1024),
+        ("w8a16_int8            ", .W8A16Int8, 256),
+    ]
+    for q in codecs {
+        let p = bloodengine.cuda.spark.verify_quant(q.1, 67, q.2) catch {
+            e => { write_line("  FAIL ${q.0}: ${e}")?; return 1u8 }
+        }
+        if p.max_abs_err > 1.0e-3 {
+            write_line("  FAIL ${q.0}: max_abs_err=${p.max_abs_err}")?
+            return 1u8
+        }
+        write_line("  PASS ${q.0} | rows=67 cols=${q.2} | max_abs_err=${p.max_abs_err} | gpu_us=${p.elapsed_us}")?
+    }
+
+    write_line("Running live GB10 hardware roofline probes (5 iters, post-warmup median)...")?
+    let b_bf16 = bloodengine.cuda.spark.bench_roofline(.Bf16GemvBw) catch {
+        e => { write_line("  FAIL bench bf16: ${e}")?; return 1u8 }
+    }
+    let b_bf12 = bloodengine.cuda.spark.bench_roofline(.Bf12LosslessBw) catch {
+        e => { write_line("  FAIL bench bf12: ${e}")?; return 1u8 }
+    }
+    let b_nvfp4 = bloodengine.cuda.spark.bench_roofline(.NvFp4OmmaTflops) catch {
+        e => { write_line("  FAIL bench nvfp4_tc: ${e}")?; return 1u8 }
+    }
+    let b_mxfp8 = bloodengine.cuda.spark.bench_roofline(.MxFp8QmmaTflops) catch {
+        e => { write_line("  FAIL bench mxfp8_tc: ${e}")?; return 1u8 }
+    }
+    write_line("  BENCH BF16 GEMV L1::no_allocate (4096x14336): ${b_bf16.max_abs_err} GB/s (${b_bf16.elapsed_us} us)")?
+    write_line("  BENCH BF12 Lossless GEMV (4096x14336):        ${b_bf12.max_abs_err} GB/s eff (${b_bf12.elapsed_us} us)")?
+    write_line("  BENCH NVFP4 OMMA.SF TC (1024^3 1-warp/tile):  ${b_nvfp4.max_abs_err} TFLOPS (${b_nvfp4.elapsed_us} us)")?
+    write_line("  BENCH MXFP8 QMMA.SF TC (1024^3 1-warp/tile):  ${b_mxfp8.max_abs_err} TFLOPS (${b_mxfp8.elapsed_us} us)")?
+    0u8
+}
+
 priv fn run_selftest() -> u8 needs {
     std.sys.Stdio,
     bloodengine.metal.MetalSys,
+    bloodengine.cuda.spark.SparkSys,
 } fails { std.sys.IoError } {
     let m = bloodengine.metal.probe_device()
     if !m.available {
-        write_line("No live Metal GPU on this host; run CUDA selftest on Linux with libbloodengine_cuda_*.so.")?
-        return 0u8
+        return run_spark_selftest()?
     }
 
     write_line("Running live Apple Silicon Metal kernel suite on ${m.name} (${m.arch})...")?
@@ -210,6 +297,27 @@ priv fn run_selftest() -> u8 needs {
         e => { write_line("FAIL moe_route: ${e}")?; return 1u8 }
     }
     write_line("  PASS moe_route_sig (384E top-6):     max_abs_err=${moe_p.max_abs_err}, gpu_us=${moe_p.elapsed_us}")?
+
+    let ext_ops: Vec<(str, bloodengine.metal.MetalExtOp)> = [
+        ("m3_half8x8    ", .M3SimdHalf8x8),
+        ("layernorm_f32 ", .LayerNorm),
+        ("gdn_delta_ssm ", .GdnStep),
+        ("shortconv_lfm ", .ShortConvStep),
+        ("mamba2_ssd    ", .Mamba2Step),
+        ("ssd_evict_o1  ", .SsdEvictFNoCache),
+    ]
+    for eitem in ext_ops {
+        let ep = bloodengine.metal.verify_ext_op(eitem.1) catch {
+            e => { write_line("FAIL ${eitem.0}: ${e}")?; return 1u8 }
+        }
+        write_line("  PASS ${eitem.0}                      max_abs_err=${ep.max_abs_err}, gpu_us=${ep.elapsed_us}")?
+    }
+    if m.has_nax {
+        let np = bloodengine.metal.verify_ext_op(.M5NaxInt8) catch {
+            e => { write_line("FAIL m5_nax_int8: ${e}")?; return 1u8 }
+        }
+        write_line("  PASS m5_nax_int8   (64x64x128 MPP):  max_abs_err=${np.max_abs_err}, gpu_us=${np.elapsed_us}")?
+    }
     0u8
 }
 

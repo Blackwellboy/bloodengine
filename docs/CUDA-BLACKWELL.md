@@ -20,6 +20,22 @@
 
 ## Full Engine Design Laws (Milestones M1–M5)
 
+### 2. Extreme Single-Stream Decode Discipline (`sm_103a` B300 / GB300 & `sm_120a` RTX PRO 6000)
+
+On `7.1–8.0 TB/s` HBM3e (`sm_103a`) and `1.8 TB/s` GDDR7 (`sm_120a`), raw Tensor Core `tcgen05` / `mma.sync` GEMMs, routed MoE, and recurrent GDN/KDA execute in `< 4 ms/token` total. At that speed, any uneliminated pad/unpad copy, legacy low-CTA fallback, or unfused micro-kernel immediately dominates `70–80%` of wall-clock latency! **Always profile and crush `M=1` single-stream AR waste FIRST** before layering SpecDec or Native MTP on top:
+
+1. **Zero-Copy `M_PAD=8` Decode Scratch & Logits Allocation (`326 -> 0` copies/token):**
+   - Always allocate decode activation scratch buffers and `logits` with `alloc_rows = max(rows, 8)` (128-byte aligned).
+   - `tcgen05` / `cuBLASLt` `mpad8` GEMMs (`M = 1..8`) read and write directly in-place with **zero `pad_rows` / `unpad_rows` launches** (`M=1..7` pays zero copy tax!).
+2. **2-Kernel 128-bit Streaming BF16 Mega-Fused mHC (`0-ULP M=1 == M=2..=16`):**
+   - Materialized dense BF16 mHC layers MUST run through the 2-kernel 128-bit vectorized streaming kernels (`k_blackwell_hc_down_bot_bf16` + `k_blackwell_hc_up_mix_bf16`) with full SM saturation — NEVER silently falling back to low-CTA legacy dense mHC kernels (which are `6–14×` slower!).
+3. **Single-Stream Fused Q8/FP8 SDPA + Attention Gate (`0-ULP q_len=1 == 2..=16`):**
+   - For single-stream & SpecDec verify (`q_len = 1..16`), dispatch the single-stream 16-lane fused Q8/FP8 SDPA + sigmoid attention-gate kernel (`k_blackwell_fused_sdpa_gate`, `~0.1–0.2 ms`) instead of legacy multi-pass Split-K fallbacks (`~3.4 ms`, `>15×` slower) when context fits fast single-pass latency. Reserve `SPLIT_K=16` for true long-context SM saturation.
+4. **Fused BF16 Router GEMV + Top-K Softmax/Sigmoid (`2x` fewer router launches):**
+   - Fuse the MoE router projection (`H -> E`) and Top-K selection (`Softmax` or `Sigmoid+Bias`) into ONE kernel per layer (`k_blackwell_fused_router_topk_bf16`), cutting router launches in half (`80 -> 40` launches/token on 40-layer MoE models).
+5. **Memory-Model Isolation (`sm_103a` HBM3e + NVLink-C2C vs `sm_120a` Discrete GDDR7/PCIe vs `sm_121a` GB10 UMA):**
+   - Never run UMA-assuming pointers on `sm_120a` discrete GDDR7, and never run `tcgen05`/TMEM PTX on `sm_120a`/`sm_121a`. Keep heterogeneous `sm_103a` + `sm_120a` GPUs in isolated TP/execution pools via `classify_heterogeneous_pool`.
+
 ### 1. Architecture Split: Datacenter `sm_100a`/`sm_103a` vs Workstation `sm_120a`
 - **Datacenter Blackwell (`sm_100a` B200, `sm_103a` B300 / DGX Station GB300):**
   - Unlock `tcgen05` 5th-gen Tensor Core instructions + Tensor Memory (TMEM) + 2-CTA MMA clusters + TMA multicast for native `NVFP4` (`13.5–15 PFLOPS` dense on B300), `MXFP4`, `MXFP8`, and `FP8` prefill and large-batch `B = 16..128` serving.

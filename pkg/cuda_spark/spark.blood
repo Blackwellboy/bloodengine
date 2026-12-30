@@ -31,6 +31,12 @@ pub struct SparkKernelProbe {
     pub elapsed_us: f64,
 }
 
+@derive(Copy, Show)
+pub enum SparkError {
+    Unavailable,
+    DispatchFailed { code: i32 },
+}
+
 /// Safe high-level DGX Spark GB10 device snapshot.
 @derive(Show)
 pub struct SparkDeviceInfo {
@@ -45,18 +51,63 @@ pub struct SparkDeviceInfo {
     pub feature_flags: u64,
 }
 
+/// GB10 live compute, attention, SSM, MoE, and Blackwell PTX MMA verification ops.
+@derive(Copy, Eq, Show)
+pub enum SparkVerifyOp {
+    RmsNorm,
+    LayerNorm,
+    Bf16GemvL1Na,
+    Bf12LosslessGemv,
+    Activations,
+    RopeNeoXYaRN,
+    Fp8KvSdpaDecode,
+    Fp8RaggedBatchSdpa,
+    Tq4KvSdpaDecode,
+    BidirectionalAttn,
+    GdnDeltaSsm,
+    KdaDeltaSsm,
+    Mamba2Ssd,
+    ShortConvLfm,
+    MoeRouters,
+    NvFp4OmmaSfMma,
+    MxFp8QmmaSfMma,
+    SsdEvictODirect,
+}
+
+/// GB10 quantized linear codecs verified vs CPU FP64 at unaligned row counts.
+@derive(Copy, Eq, Show)
+pub enum SparkQuantCodec {
+    Affine4G64,
+    Affine6G64,
+    JangH3H32,
+    JangT25H128,
+    OcpMxFp4,
+    NvidiaNvFp4,
+    OcpMxFp8,
+    BlockFp8128,
+    GgufQ4_0,
+    Exl3Mul1H128,
+    Bonsai2H1024,
+    W8A16Int8,
+}
+
+/// GB10 live roofline microbenchmarks.
+@derive(Copy, Eq, Show)
+pub enum SparkRooflineBench {
+    Bf16GemvBw,
+    Bf12LosslessBw,
+    NvFp4OmmaTflops,
+    MxFp8QmmaTflops,
+}
+
 /// GB10 linear/MoE kernel execution regime selected from token count `M` and format.
 @derive(Copy, Eq, Show)
 pub enum Gb10KernelRegime {
-    /// M <= 8: single-pass L1::no_allocate streaming GEMV (or lossless BF12 for BF16 weights).
     StreamingGemvL1NoAlloc,
-    /// M = 9..16: zero-spill BM=16, BN=64 Tensor Core verify tile closing the SpecDec verify cliff.
     VerifyTileBm16Bn64,
-    /// M >= 16/32: 3-stage cp.async Blackwell PTX MMA (OMMA.SF NVFP4 / QMMA.SF MXFP8 / IMMA INT8 / HMMA BF16).
     PrefillBlackwellMma,
 }
 
-/// Select the GB10 `sm_121a/f` kernel dispatch regime following measured hardware cliffs.
 pub fn select_gb10_regime(tokens: u32, scheme: bloodengine.core.QuantScheme) -> Gb10KernelRegime {
     if tokens <= 8 {
         return .StreamingGemvL1NoAlloc
@@ -74,24 +125,18 @@ pub fn select_gb10_regime(tokens: u32, scheme: bloodengine.core.QuantScheme) -> 
     }
 }
 
-/// GB10 sparse MoE Tensor Core activation rule: gate on average routes per active expert (`>= 4`),
-/// NOT raw token count, to avoid >85% zero-padding waste on 256-384 expert models.
 pub fn gb10_should_use_moe_tc(total_routes: u32, active_experts: u32) -> bool {
     active_experts > 0 && total_routes >= active_experts * 4
 }
 
-/// GB10 selective SMEM carveout rule: `MAX_L1` (128 KiB L1) ONLY when `static_smem <= 1024 B`.
 pub fn gb10_use_max_l1_carveout(static_smem_bytes: u32, dynamic_smem_bytes: u32) -> bool {
     static_smem_bytes <= 1024 && dynamic_smem_bytes == 0
 }
 
-/// GB10 CUDA Graph multi-stream overlap rule: overlap side-streams strictly for `R <= 8`
-/// (CUDA Graphs ignore stream priority and thrash LPDDR5X row buffers at `R >= 16`).
 pub fn gb10_allow_graph_side_stream(verify_rows: u32) -> bool {
     verify_rows <= 8
 }
 
-/// LPDDR5X 4096 B channel-aliasing stride padder: adds +512 B whenever stride is a multiple of 4096 B.
 pub fn gb10_pad_lpddr5x_stride(stride_bytes: u64) -> u64 {
     if stride_bytes > 0 && (stride_bytes % 4096 == 0) {
         return stride_bytes + 512
@@ -99,7 +144,6 @@ pub fn gb10_pad_lpddr5x_stride(stride_bytes: u64) -> u64 {
     stride_bytes
 }
 
-/// Multi-Spark ConnectX-7 RoCEv2 topology plan (1x standalone UMA, 2x dual-rail, 4x switchless 2-hop ring).
 @derive(Copy, Eq, Show)
 pub struct SparkClusterPlan {
     pub nodes: u32,
@@ -136,6 +180,10 @@ pub extern service SparkSys {
         mut out: [f32],
         mut probe: SparkKernelProbe,
     ) -> i32 = "be_spark_rmsnorm_f32"
+    fn verify_op(op_kind: u32, mut probe: SparkKernelProbe) -> i32 = "be_spark_verify_op"
+    fn verify_quant(quant_kind: u32, rows: u32, cols: u32, mut probe: SparkKernelProbe) -> i32 = "be_spark_verify_quant"
+    fn verify_dio_arena(path: [u8], expected_fnv1a: u64, mut probe: SparkKernelProbe) -> i32 = "be_spark_verify_dio_arena"
+    fn bench_roofline(bench_kind: u32, mut probe: SparkKernelProbe) -> i32 = "be_spark_bench_roofline"
 }
 
 priv fn decode_utf8(buf: [u8], len: u32) -> str {
@@ -151,7 +199,16 @@ priv fn decode_utf8(buf: [u8], len: u32) -> str {
     b.into_str_lossy()
 }
 
-/// Probe host for an NVIDIA DGX Spark GB10 (`sm_121a/f`) GPU via runtime CUDA Driver API.
+priv fn zero_probe() -> SparkKernelProbe {
+    SparkKernelProbe { status: 0, elements: 0, max_abs_err: 0.0, elapsed_us: 0.0 }
+}
+
+priv fn check_rc(rc: i32, probe: SparkKernelProbe) -> SparkKernelProbe fails { SparkError } {
+    if rc == -1 { fail SparkError.Unavailable }
+    if rc != 0 { fail SparkError.DispatchFailed { code: rc } }
+    probe
+}
+
 pub fn probe_device() -> SparkDeviceInfo needs { SparkSys } {
     let raw = RawSparkInfo {
         abi_version: 0,
@@ -197,4 +254,68 @@ pub fn probe_device() -> SparkDeviceInfo needs { SparkSys } {
         uma_bytes: raw.vram_bytes,
         feature_flags: raw.feature_flags,
     }
+}
+
+pub fn verify_op(op: SparkVerifyOp) -> SparkKernelProbe needs { SparkSys } fails { SparkError } {
+    let code: u32 = match op {
+        .RmsNorm => 0,
+        .LayerNorm => 1,
+        .Bf16GemvL1Na => 2,
+        .Bf12LosslessGemv => 3,
+        .Activations => 4,
+        .RopeNeoXYaRN => 5,
+        .Fp8KvSdpaDecode => 6,
+        .Fp8RaggedBatchSdpa => 7,
+        .Tq4KvSdpaDecode => 8,
+        .BidirectionalAttn => 9,
+        .GdnDeltaSsm => 10,
+        .KdaDeltaSsm => 11,
+        .Mamba2Ssd => 12,
+        .ShortConvLfm => 13,
+        .MoeRouters => 14,
+        .NvFp4OmmaSfMma => 15,
+        .MxFp8QmmaSfMma => 16,
+        .SsdEvictODirect => 17,
+    }
+    let probe = zero_probe()
+    let rc = SparkSys.verify_op(code, mut probe)
+    check_rc(rc, probe)?
+}
+
+pub fn verify_quant(codec: SparkQuantCodec, rows: u32, cols: u32) -> SparkKernelProbe needs { SparkSys } fails { SparkError } {
+    let code: u32 = match codec {
+        .Affine4G64 => 0,
+        .Affine6G64 => 1,
+        .JangH3H32 => 2,
+        .JangT25H128 => 3,
+        .OcpMxFp4 => 4,
+        .NvidiaNvFp4 => 5,
+        .OcpMxFp8 => 6,
+        .BlockFp8128 => 7,
+        .GgufQ4_0 => 8,
+        .Exl3Mul1H128 => 9,
+        .Bonsai2H1024 => 10,
+        .W8A16Int8 => 11,
+    }
+    let probe = zero_probe()
+    let rc = SparkSys.verify_quant(code, rows, cols, mut probe)
+    check_rc(rc, probe)?
+}
+
+pub fn verify_dio_arena(path: str, expected_fnv1a: u64) -> SparkKernelProbe needs { SparkSys } fails { SparkError } {
+    let probe = zero_probe()
+    let rc = SparkSys.verify_dio_arena(std.bytes.of_str(path), expected_fnv1a, mut probe)
+    check_rc(rc, probe)?
+}
+
+pub fn bench_roofline(kind: SparkRooflineBench) -> SparkKernelProbe needs { SparkSys } fails { SparkError } {
+    let code: u32 = match kind {
+        .Bf16GemvBw => 0,
+        .Bf12LosslessBw => 1,
+        .NvFp4OmmaTflops => 2,
+        .MxFp8QmmaTflops => 3,
+    }
+    let probe = zero_probe()
+    let rc = SparkSys.bench_roofline(code, mut probe)
+    check_rc(rc, probe)?
 }

@@ -287,3 +287,35 @@ test "hot decode scheduler and adaptive specdec step performs zero heap allocati
     assert la.cold_sweep_threshold_pct == 75
     assert la.background_fill_max_qd == 2
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_ssd_evict_cycle(mut pool: SsdOldestCachePool) -> (Option<u32>, SsdPutOutcome) {
+    let hit = pool.touch(200)
+    let out = pool.insert_or_recycle(400, 100, 8192, false)
+    (hit, out)
+}
+
+test "o1 oldest-cache ssd evictor recycles slabs protects parents and runs zero-alloc" {
+    // 24 KiB budget (low watermark 85% = 20.4 KiB), 8 preallocated slots
+    let pool = SsdOldestCachePool.new(24576, 8)
+
+    // Insert parent prefix (key=100, 8 KiB) + cold entry (key=150, 8 KiB) + child of 100 (key=200, 8 KiB)
+    let r1 = pool.insert_or_recycle(100, 0, 8192, false)
+    let r2 = pool.insert_or_recycle(150, 0, 8192, false)
+    let r3 = pool.insert_or_recycle(200, 100, 8192, false)
+    assert r1.ok && r2.ok && r3.ok
+    assert pool.used_bytes == 24576
+    assert pool.tail == r1.slot_id // key 100 is currently oldest
+
+    // Touching child (key=200) MUST promote BOTH child (200) AND parent (100), making cold key=150 the oldest!
+    // Inserting key=400 (8 KiB) MUST evict key=150 (NOT key=100!) and recycle its NVMe slab in-place with 0 allocs!
+    let cycle = zero_alloc_ssd_evict_cycle(mut pool)
+    assert cycle.0 is .Some(_)
+    assert cycle.1.ok
+    assert cycle.1.recycled_existing_slab
+    assert cycle.1.evicted_count >= 1
+    assert cycle.1.slot_id == r2.slot_id // exact in-place slab reuse of evicted oldest slot!
+    assert pool.touch(100) is .Some(_)   // parent prefix survived!
+    assert pool.touch(150) is .None      // cold oldest entry evicted!
+    assert pool.used_bytes <= pool.budget_bytes
+}

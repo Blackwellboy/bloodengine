@@ -24,7 +24,6 @@ typedef CUresult (*fn_cuDeviceGetName)(char *, int, CUdevice);
 typedef CUresult (*fn_cuDeviceTotalMem_v2)(size_t *, CUdevice);
 typedef CUresult (*fn_cuDeviceGetAttribute)(int *, int, CUdevice);
 
-/* Stable CUDA Driver API attribute ordinals */
 #define BE_CU_ATTR_MULTIPROCESSOR_COUNT 16
 #define BE_CU_ATTR_CLOCK_RATE           13
 #define BE_CU_ATTR_INTEGRATED           18
@@ -33,6 +32,26 @@ typedef CUresult (*fn_cuDeviceGetAttribute)(int *, int, CUdevice);
 
 typedef int32_t (*fn_be_cuda_rmsnorm)(
     const float *, size_t, const float *, size_t, float, float *, size_t, be_kernel_probe_t *);
+typedef int32_t (*fn_be_cuda_verify_op)(uint32_t, be_kernel_probe_t *);
+typedef int32_t (*fn_be_cuda_verify_quant)(uint32_t, uint32_t, uint32_t, be_kernel_probe_t *);
+typedef int32_t (*fn_be_cuda_verify_dio)(const uint8_t *, size_t, uint64_t, be_kernel_probe_t *);
+typedef int32_t (*fn_be_cuda_bench)(uint32_t, be_kernel_probe_t *);
+
+static void *g_spark_lib = NULL;
+
+static void *load_spark_lib(void) {
+    if (g_spark_lib) return g_spark_lib;
+    const char *candidates[] = {
+        "libbloodengine_cuda_spark.so",
+        "./native/cuda/build/libbloodengine_cuda_spark.so",
+        "../../native/cuda/build/libbloodengine_cuda_spark.so",
+    };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        void *h = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL);
+        if (h) { g_spark_lib = h; return h; }
+    }
+    return NULL;
+}
 
 static uint64_t linux_host_ram_bytes(void) {
     long pages = sysconf(_SC_PHYS_PAGES);
@@ -57,26 +76,14 @@ int32_t be_spark_probe(be_device_info_t *out_info) {
     fn_cuDeviceTotalMem_v2 p_mem = (fn_cuDeviceTotalMem_v2)dlsym(lib, "cuDeviceTotalMem_v2");
     fn_cuDeviceGetAttribute p_attr = (fn_cuDeviceGetAttribute)dlsym(lib, "cuDeviceGetAttribute");
 
-    if (!p_init || !p_count || !p_get || !p_name || !p_mem || !p_attr) {
-        dlclose(lib);
-        return BE_ERR_UNAVAILABLE;
-    }
-
-    if (p_init(0) != 0) {
+    if (!p_init || !p_count || !p_get || !p_name || !p_mem || !p_attr || p_init(0) != 0) {
         dlclose(lib);
         return BE_ERR_UNAVAILABLE;
     }
     int count = 0;
-    if (p_count(&count) != 0 || count <= 0) {
-        dlclose(lib);
-        return BE_ERR_UNAVAILABLE;
-    }
-
+    if (p_count(&count) != 0 || count <= 0) { dlclose(lib); return BE_ERR_UNAVAILABLE; }
     CUdevice dev = 0;
-    if (p_get(&dev, 0) != 0) {
-        dlclose(lib);
-        return BE_ERR_UNAVAILABLE;
-    }
+    if (p_get(&dev, 0) != 0) { dlclose(lib); return BE_ERR_UNAVAILABLE; }
 
     int major = 0, minor = 0, sms = 0, integrated = 0, clk_khz = 0;
     size_t vram = 0;
@@ -91,7 +98,6 @@ int32_t be_spark_probe(be_device_info_t *out_info) {
     p_attr(&clk_khz, BE_CU_ATTR_CLOCK_RATE, dev);
     dlclose(lib);
 
-    /* DGX Spark GB10 identifies as sm_121 (major==12, minor==1) or integrated Blackwell UMA <= 64 SMs */
     int is_spark = (major == 12 && minor == 1) || (major >= 12 && integrated && sms <= 64);
     out_info->available = is_spark ? 1u : 0u;
     out_info->device_count = (uint32_t)count;
@@ -123,29 +129,68 @@ int32_t be_spark_probe(be_device_info_t *out_info) {
     return is_spark ? BE_OK : BE_ERR_UNAVAILABLE;
 }
 
+static int32_t set_unavail(be_kernel_probe_t *out_probe) {
+    if (out_probe) {
+        memset(out_probe, 0, sizeof(*out_probe));
+        out_probe->status = BE_ERR_UNAVAILABLE;
+    }
+    return BE_ERR_UNAVAILABLE;
+}
+
 int32_t be_spark_rmsnorm_f32(
     const float *x, size_t x_len, const float *weight, size_t weight_len,
     float eps, float *out, size_t out_len, be_kernel_probe_t *out_probe)
 {
-    void *lib = dlopen("libbloodengine_cuda_spark.so", RTLD_LAZY | RTLD_LOCAL);
-    if (!lib) {
-        if (out_probe) {
-            memset(out_probe, 0, sizeof(*out_probe));
-            out_probe->status = BE_ERR_UNAVAILABLE;
-        }
-        return BE_ERR_UNAVAILABLE;
-    }
+    void *lib = load_spark_lib();
+    if (!lib) return set_unavail(out_probe);
     fn_be_cuda_rmsnorm fn = (fn_be_cuda_rmsnorm)dlsym(lib, "be_cuda_spark_rmsnorm_f32");
-    if (!fn) {
-        dlclose(lib);
-        return BE_ERR_UNAVAILABLE;
-    }
-    int32_t rc = fn(x, x_len, weight, weight_len, eps, out, out_len, out_probe);
-    dlclose(lib);
-    return rc;
+    if (!fn) return set_unavail(out_probe);
+    return fn(x, x_len, weight, weight_len, eps, out, out_len, out_probe);
+}
+
+int32_t be_spark_verify_op(uint32_t op_kind, be_kernel_probe_t *out_probe) {
+    void *lib = load_spark_lib();
+    if (!lib) return set_unavail(out_probe);
+    fn_be_cuda_verify_op fn = (fn_be_cuda_verify_op)dlsym(lib, "be_cuda_spark_verify_op");
+    if (!fn) return set_unavail(out_probe);
+    return fn(op_kind, out_probe);
+}
+
+int32_t be_spark_verify_quant(uint32_t quant_kind, uint32_t rows, uint32_t cols, be_kernel_probe_t *out_probe) {
+    void *lib = load_spark_lib();
+    if (!lib) return set_unavail(out_probe);
+    fn_be_cuda_verify_quant fn = (fn_be_cuda_verify_quant)dlsym(lib, "be_cuda_spark_verify_quant");
+    if (!fn) return set_unavail(out_probe);
+    return fn(quant_kind, rows, cols, out_probe);
+}
+
+int32_t be_spark_verify_dio_arena(
+    const uint8_t *path, size_t path_len, uint64_t expected_fnv1a, be_kernel_probe_t *out_probe)
+{
+    void *lib = load_spark_lib();
+    if (!lib) return set_unavail(out_probe);
+    fn_be_cuda_verify_dio fn = (fn_be_cuda_verify_dio)dlsym(lib, "be_cuda_spark_verify_dio_arena");
+    if (!fn) return set_unavail(out_probe);
+    return fn(path, path_len, expected_fnv1a, out_probe);
+}
+
+int32_t be_spark_bench_roofline(uint32_t bench_kind, be_kernel_probe_t *out_probe) {
+    void *lib = load_spark_lib();
+    if (!lib) return set_unavail(out_probe);
+    fn_be_cuda_bench fn = (fn_be_cuda_bench)dlsym(lib, "be_cuda_spark_bench_roofline");
+    if (!fn) return set_unavail(out_probe);
+    return fn(bench_kind, out_probe);
 }
 
 #else
+
+static int32_t set_unavail(be_kernel_probe_t *out_probe) {
+    if (out_probe) {
+        memset(out_probe, 0, sizeof(*out_probe));
+        out_probe->status = BE_ERR_UNAVAILABLE;
+    }
+    return BE_ERR_UNAVAILABLE;
+}
 
 int32_t be_spark_probe(be_device_info_t *out_info) {
     if (!out_info) return BE_ERR_INVALID_ARG;
@@ -161,11 +206,25 @@ int32_t be_spark_rmsnorm_f32(
     float eps, float *out, size_t out_len, be_kernel_probe_t *out_probe)
 {
     (void)x; (void)x_len; (void)weight; (void)weight_len; (void)eps; (void)out; (void)out_len;
-    if (out_probe) {
-        memset(out_probe, 0, sizeof(*out_probe));
-        out_probe->status = BE_ERR_UNAVAILABLE;
-    }
-    return BE_ERR_UNAVAILABLE;
+    return set_unavail(out_probe);
+}
+
+int32_t be_spark_verify_op(uint32_t op_kind, be_kernel_probe_t *out_probe) {
+    (void)op_kind; return set_unavail(out_probe);
+}
+
+int32_t be_spark_verify_quant(uint32_t quant_kind, uint32_t rows, uint32_t cols, be_kernel_probe_t *out_probe) {
+    (void)quant_kind; (void)rows; (void)cols; return set_unavail(out_probe);
+}
+
+int32_t be_spark_verify_dio_arena(
+    const uint8_t *path, size_t path_len, uint64_t expected_fnv1a, be_kernel_probe_t *out_probe)
+{
+    (void)path; (void)path_len; (void)expected_fnv1a; return set_unavail(out_probe);
+}
+
+int32_t be_spark_bench_roofline(uint32_t bench_kind, be_kernel_probe_t *out_probe) {
+    (void)bench_kind; return set_unavail(out_probe);
 }
 
 #endif

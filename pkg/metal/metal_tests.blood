@@ -149,3 +149,52 @@ test "live metal moe routers and zero-copy pread f_nocache arena pass exact veri
         assert arena_p.max_abs_err == 0.0
     }
 }
+
+test "m5 nax int8 vs bf16 and m1-m4 metal3 prefill path selection honors silicon laws" {
+    // M5 NAX INT8 winners: JANGH, GGUF >= 64 tokens, Affine gs=128 or ragged N dense
+    assert select_metal_prefill_path(MetalPrefillQuery { has_nax: true, emulate_no_nax: false, scheme: .JangH { bits: 3, group_size: 32 }, tokens: 128, n_dim: 4096, is_moe: true }) == .M5NaxInt8
+    assert select_metal_prefill_path(MetalPrefillQuery { has_nax: true, emulate_no_nax: false, scheme: .Gguf { type_id: 12 }, tokens: 64, n_dim: 4096, is_moe: false }) == .M5NaxInt8
+    assert select_metal_prefill_path(MetalPrefillQuery { has_nax: true, emulate_no_nax: false, scheme: .Affine { bits: 4, group_size: 128 }, tokens: 128, n_dim: 4096, is_moe: true }) == .M5NaxInt8
+    assert select_metal_prefill_path(MetalPrefillQuery { has_nax: true, emulate_no_nax: false, scheme: .Affine { bits: 4, group_size: 64 }, tokens: 128, n_dim: 3000, is_moe: false }) == .M5NaxInt8
+
+    // M5 NAX BF16 fast paths: Affine gs=64 MoE (per-BK rescale), JANGT bn128, DenseBF16
+    assert select_metal_prefill_path(MetalPrefillQuery { has_nax: true, emulate_no_nax: false, scheme: .Affine { bits: 4, group_size: 64 }, tokens: 128, n_dim: 4096, is_moe: true }) == .M5NaxBf16
+    assert select_metal_prefill_path(MetalPrefillQuery { has_nax: true, emulate_no_nax: false, scheme: .JangT { bits_x10: 25 }, tokens: 128, n_dim: 4096, is_moe: true }) == .M5NaxBf16
+    assert select_metal_prefill_path(MetalPrefillQuery { has_nax: true, emulate_no_nax: false, scheme: .DenseBF16, tokens: 128, n_dim: 4096, is_moe: false }) == .M5NaxBf16
+
+    // Small-batch S < 32 decode/verify NEVER interleaves custom MPP NAX (~60us switch tax)
+    assert select_metal_prefill_path(MetalPrefillQuery { has_nax: true, emulate_no_nax: false, scheme: .JangH { bits: 3, group_size: 32 }, tokens: 8, n_dim: 4096, is_moe: true }) == .Metal3SimdHalf8x8
+
+    // M1-M4 (has_nax=false) or emulate_no_nax=true ALWAYS routes strictly to Metal 3 simdgroup_half8x8
+    assert select_metal_prefill_path(MetalPrefillQuery { has_nax: false, emulate_no_nax: false, scheme: .JangH { bits: 3, group_size: 32 }, tokens: 256, n_dim: 4096, is_moe: true }) == .Metal3SimdHalf8x8
+    assert select_metal_prefill_path(MetalPrefillQuery { has_nax: true, emulate_no_nax: true, scheme: .JangH { bits: 3, group_size: 32 }, tokens: 256, n_dim: 4096, is_moe: true }) == .Metal3SimdHalf8x8
+}
+
+@target(os: "macos")
+test "live metal 3 half8x8 m5 nax int8 hybrid ssm and macos f_nocache o1 ssd evictor pass" {
+    provide { MetalSys } {
+        let info = probe_device()
+        let p_m3 = verify_ext_op(.M3SimdHalf8x8)?
+        assert p_m3.status == 0 && p_m3.max_abs_err < 1.0e-3
+
+        let p_ln = verify_ext_op(.LayerNorm)?
+        assert p_ln.status == 0 && p_ln.max_abs_err < 1.0e-4
+
+        let p_gdn = verify_ext_op(.GdnStep)?
+        assert p_gdn.status == 0 && p_gdn.max_abs_err < 1.0e-4
+
+        let p_sc = verify_ext_op(.ShortConvStep)?
+        assert p_sc.status == 0 && p_sc.max_abs_err < 1.0e-4
+
+        let p_m2 = verify_ext_op(.Mamba2Step)?
+        assert p_m2.status == 0 && p_m2.max_abs_err < 1.0e-4
+
+        let p_ssd = verify_ext_op(.SsdEvictFNoCache)?
+        assert p_ssd.status == 0 && p_ssd.max_abs_err == 0.0
+
+        if info.has_nax {
+            let p_nax = verify_ext_op(.M5NaxInt8)?
+            assert p_nax.status == 0 && p_nax.max_abs_err == 0.0
+        }
+    }
+}
