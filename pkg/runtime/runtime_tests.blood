@@ -258,3 +258,23 @@ test "extreme specdec prewarm sam tree and dual-drafter hysteresis" {
     assert win.len() == 3
     assert win[0] == 0 && win[1] == 2 && win[2] == 3
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_hot_step_kernel(
+    mut ctrl: AdaptiveSpecController,
+    mut sched: BatchScheduler,
+) -> (u32, StepPlan) {
+    let d = ctrl.observe_round(4, 3, 24.0)
+    let plan = sched.plan_next_step()
+    (d, plan)
+}
+
+test "hot decode scheduler and adaptive specdec step performs zero heap allocations" {
+    let ctrl = AdaptiveSpecController.new(.DFlash2, 4, 20.0, .None)
+    let sched = BatchScheduler.new(2048)
+    sched.admit(1, 512, 512, 128)
+    sched.admit(2, 1024, 1024, 256)
+    let res = zero_alloc_hot_step_kernel(mut ctrl, mut sched)
+    assert res.0 >= 4
+    assert res.1.decode_slots == 2
+}

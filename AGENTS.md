@@ -18,6 +18,8 @@ BloodEngine is a native LLM inference engine written in Blood (`v0.0.28+`) with 
 - **Zero-spill CUDA & Metal 3 parity:** Every shipping CUDA kernel must compile with `-Werror=all-warnings` and `0` stack frame / `0` register spills across its target SM architectures. Every Apple Metal 4 NAX kernel must keep a verified Metal 3 (`M1–M4`) path.
 - **Measurement discipline:** Performance claims require `>= 3` probes at fixed conditions, warmup discarded, median reported, and clock-matched thermal-safe A/B comparisons.
 
+- **Blood performance & zero-alloc discipline:** Follow [docs/BLOOD-PERFORMANCE.md](docs/BLOOD-PERFORMANCE.md) (`let raw: [u8] = s` before byte loops, `@budget(max_heap_allocs: 0)` test wrappers on hot paths, `provide { std.mem.Arena }` scratch, `@derive(std.SoA)` for hot tables, `@align(128)` / `CachePadded` atomics, `linear struct` GPU/DMA handles, and `defer keep(buf)` pinning across async FFI).
+
 ## Verification Gate
 
 Run before every commit:

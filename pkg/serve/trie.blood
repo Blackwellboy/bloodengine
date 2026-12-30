@@ -40,12 +40,13 @@ priv fn find_child(node: TrieNode, b: u8) -> Option<u32> {
 
 /// Insert a special token literal and its vocabulary ID into the trie.
 pub fn SpecialTokenTrie.insert(mut trie: SpecialTokenTrie, literal: str, token_id: i32) {
-    if literal.is_empty() {
+    let raw: [u8] = literal
+    if raw.is_empty() {
         return
     }
     let cur: u64 = 0
-    for i in 0..literal.len() {
-        let b = literal.byte(i)
+    for i in 0..raw.len() {
+        let b = raw[i]
         let existing = find_child(trie.nodes[cur], b)
         match existing {
             .Some(next_idx) => {
@@ -68,13 +69,14 @@ pub fn SpecialTokenTrie.insert(mut trie: SpecialTokenTrie, literal: str, token_i
 }
 
 /// Longest-match special-token probe starting at byte offset `start`.
-/// Returns `.Some((token_id, match_byte_len))` if a registered special token matches at `start`.
+/// Slices `input` into `[u8]` once to avoid per-byte SSO storage checks on owned `str`.
 pub fn SpecialTokenTrie.match_at(trie: SpecialTokenTrie, input: str, start: u64) -> Option<(i32, u64)> {
+    let raw: [u8] = input
     let cur: u64 = 0
     let best: Option<(i32, u64)> = .None
     let pos = start
-    while pos < input.len() {
-        let b = input.byte(pos)
+    while pos < raw.len() {
+        let b = raw[pos]
         let next = find_child(trie.nodes[cur], b)
         let .Some(next_idx) = next else { break }
         cur = next_idx.to_u64()
