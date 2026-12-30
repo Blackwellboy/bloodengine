@@ -30,6 +30,156 @@
 
 namespace bloodengine::cuda_math {
 
+/* Programmatic Dependent Launch (PDL, sm_90+ / sm_100a / sm_103a / sm_120a / sm_121a):
+ * Placed as the very first statement of PDL-aware decode kernels so block scheduling overlaps
+ * the predecessor kernel's tail while waiting for prerequisite memory visibility before any read.
+ * No-op when launched normally or on < sm_90; produces bit-identical results with PDL on or off. */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define BE_PDL_ENTRY()                                              \
+    do {                                                            \
+        asm volatile("griddepcontrol.wait;" ::: "memory");          \
+        asm volatile("griddepcontrol.launch_dependents;" ::: );     \
+    } while (0)
+#else
+#define BE_PDL_ENTRY() do {} while (0)
+#endif
+
+template <typename KernelFn, typename... Args>
+inline cudaError_t be_launch_pdl(
+    cudaStream_t stream,
+    dim3 grid,
+    dim3 block,
+    size_t shared_mem_bytes,
+    bool enable_pdl,
+    KernelFn kernel,
+    Args... args)
+{
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = shared_mem_bytes;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr{};
+    if (enable_pdl) {
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+    }
+    return cudaLaunchKernelEx(&cfg, kernel, args...);
+}
+
+/* Exact IEEE F32 -> BF16 round-to-nearest-even (preserves quiet NaN & mantissa carry to Inf) */
+__host__ __device__ __forceinline__ uint16_t f32_to_bf16_bits_rn(float v) {
+#if defined(__CUDA_ARCH__)
+    uint32_t x = __float_as_uint(v);
+#else
+    uint32_t x = 0u;
+    memcpy(&x, &v, sizeof(uint32_t));
+#endif
+    if ((x & 0x7fffffffu) > 0x7f800000u) {
+        return static_cast<uint16_t>((x >> 16) | 0x0040u);
+    }
+    uint32_t hi = x >> 16;
+    uint32_t lo = x & 0xffffu;
+    uint32_t round_up = (lo > 0x8000u || (lo == 0x8000u && (hi & 1u) != 0u)) ? 1u : 0u;
+    return static_cast<uint16_t>(hi + round_up);
+}
+
+__host__ __device__ __forceinline__ __nv_bfloat16 f32_to_bf16_rn_exact(float v) {
+    uint16_t bits = f32_to_bf16_bits_rn(v);
+    __nv_bfloat16 out;
+    memcpy(&out, &bits, sizeof(uint16_t));
+    return out;
+}
+
+__device__ __forceinline__ float bf16_to_f32_exact(__nv_bfloat16 b) {
+    uint16_t bits = *reinterpret_cast<const uint16_t*>(&b);
+    return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+}
+
+__device__ __forceinline__ float round_bf16_f32(float v) {
+    return __uint_as_float(static_cast<uint32_t>(f32_to_bf16_bits_rn(v)) << 16);
+}
+
+__device__ __forceinline__ void unpack_bf16x8_u4(uint4 q, float (&dst)[8]) {
+    dst[0] = __uint_as_float(q.x << 16);
+    dst[1] = __uint_as_float(q.x & 0xffff0000u);
+    dst[2] = __uint_as_float(q.y << 16);
+    dst[3] = __uint_as_float(q.y & 0xffff0000u);
+    dst[4] = __uint_as_float(q.z << 16);
+    dst[5] = __uint_as_float(q.z & 0xffff0000u);
+    dst[6] = __uint_as_float(q.w << 16);
+    dst[7] = __uint_as_float(q.w & 0xffff0000u);
+}
+
+__device__ __forceinline__ uint4 pack_bf16x8_u4(const float (&src)[8]) {
+    uint4 out;
+    out.x = static_cast<uint32_t>(f32_to_bf16_bits_rn(src[0])) |
+            (static_cast<uint32_t>(f32_to_bf16_bits_rn(src[1])) << 16);
+    out.y = static_cast<uint32_t>(f32_to_bf16_bits_rn(src[2])) |
+            (static_cast<uint32_t>(f32_to_bf16_bits_rn(src[3])) << 16);
+    out.z = static_cast<uint32_t>(f32_to_bf16_bits_rn(src[4])) |
+            (static_cast<uint32_t>(f32_to_bf16_bits_rn(src[5])) << 16);
+    out.w = static_cast<uint32_t>(f32_to_bf16_bits_rn(src[6])) |
+            (static_cast<uint32_t>(f32_to_bf16_bits_rn(src[7])) << 16);
+    return out;
+}
+
+/* Zero-stack IEEE F32 sincosf: for |theta| < 48039.0f NVVM folds the range guard and eliminates
+ * libdevice's 28-byte Payne-Hanek local-memory depot frame; extreme angles use register-only reduction
+ * (zero FP64 libdevice slowpath stack frame!). */
+__device__ __forceinline__ void be_sincosf_zerostack(float theta, float* sp, float* cp) {
+    if (fabsf(theta) < 48039.0f) {
+        sincosf(theta, sp, cp);
+        return;
+    }
+    if (!isfinite(theta)) {
+        float qnan = __uint_as_float(0x7fc00000u);
+        *sp = qnan;
+        *cp = qnan;
+        return;
+    }
+    /* Register-only Cody-Waite / double-float two-pi range reduction (0 bytes stack frame!) */
+    double td = static_cast<double>(theta);
+    double q = nearbyint(td * 0.15915494309189533577); /* 1 / (2*pi) */
+    float r = static_cast<float>(td - q * 6.28318530717958647692);
+    __sincosf(r, sp, cp);
+}
+
+/* In-register 1-warp normalized FWHT-128 (4 consecutive floats per lane, 1/sqrt(128), zero SMEM) */
+__device__ __forceinline__ void warp_fwht128(
+    float& v0, float& v1, float& v2, float& v3, uint32_t lane)
+{
+    {
+        float a0 = __fadd_rn(v0, v1), b0 = __fsub_rn(v0, v1);
+        float a1 = __fadd_rn(v2, v3), b1 = __fsub_rn(v2, v3);
+        v0 = a0; v1 = b0; v2 = a1; v3 = b1;
+    }
+    {
+        float a0 = __fadd_rn(v0, v2), b0 = __fsub_rn(v0, v2);
+        float a1 = __fadd_rn(v1, v3), b1 = __fsub_rn(v1, v3);
+        v0 = a0; v1 = a1; v2 = b0; v3 = b1;
+    }
+    #pragma unroll
+    for (uint32_t mask = 1u; mask < 32u; mask <<= 1) {
+        bool hi = (lane & mask) != 0u;
+        float p0 = __shfl_xor_sync(0xffffffffu, v0, static_cast<int>(mask));
+        float p1 = __shfl_xor_sync(0xffffffffu, v1, static_cast<int>(mask));
+        float p2 = __shfl_xor_sync(0xffffffffu, v2, static_cast<int>(mask));
+        float p3 = __shfl_xor_sync(0xffffffffu, v3, static_cast<int>(mask));
+        v0 = hi ? __fsub_rn(p0, v0) : __fadd_rn(v0, p0);
+        v1 = hi ? __fsub_rn(p1, v1) : __fadd_rn(v1, p1);
+        v2 = hi ? __fsub_rn(p2, v2) : __fadd_rn(v2, p2);
+        v3 = hi ? __fsub_rn(p3, v3) : __fadd_rn(v3, p3);
+    }
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    v0 = __fmul_rn(v0, kInvSqrt128);
+    v1 = __fmul_rn(v1, kInvSqrt128);
+    v2 = __fmul_rn(v2, kInvSqrt128);
+    v3 = __fmul_rn(v3, kInvSqrt128);
+}
+
 __device__ __forceinline__ float warp_reduce_sum(float v) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -260,9 +410,9 @@ __device__ __forceinline__ float exl3_mul1_decode_f32(uint16_t state) {
     return static_cast<float>(s4) * (1.0f / 256.0f);
 }
 
-/* Streaming L1::no_allocate loads on Blackwell (keeps L2 clean for KV & activations) */
+/* Streaming L1::no_allocate loads on ALL Blackwell GPUs (sm_100a/sm_103a & sm_120a/sm_121a) */
 __device__ __forceinline__ uint32_t load_u32_l1_noalloc(const uint32_t* base, size_t idx) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     uint32_t out;
     asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];"
                  : "=r"(out) : "l"(base + idx));
@@ -273,7 +423,7 @@ __device__ __forceinline__ uint32_t load_u32_l1_noalloc(const uint32_t* base, si
 }
 
 __device__ __forceinline__ uint2 load_u2_l1_noalloc(const uint2* base, size_t idx) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     uint2 out;
     asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];"
                  : "=r"(out.x), "=r"(out.y) : "l"(base + idx));
@@ -284,7 +434,7 @@ __device__ __forceinline__ uint2 load_u2_l1_noalloc(const uint2* base, size_t id
 }
 
 __device__ __forceinline__ uint4 load_u4_l1_noalloc(const uint4* base, size_t idx) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     uint4 out;
     const void* addr = static_cast<const void*>(base + idx);
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"

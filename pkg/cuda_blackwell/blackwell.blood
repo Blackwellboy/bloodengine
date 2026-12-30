@@ -256,10 +256,14 @@ pub fn blackwell_mpad8_alloc_rows(rows: u32) -> u32 {
 pub struct BlackwellDecodeDispatchPlan {
     pub scratch_alloc_rows: u32,
     pub pad_unpad_copies: u32,
+    pub enable_pdl: bool,
     pub use_2kernel_streaming_mhc: bool,
     pub use_single_stream_fused_sdpa_gate: bool,
+    pub use_8warp_256key_qsa_boundary_match: bool,
     pub use_fused_router_topk: bool,
+    pub use_lockfree_32reg_router: bool,
     pub use_split_k_sdpa: bool,
+    pub graph_invariant_ar_mtp_0ulp: bool,
 }
 
 /// Model architectural flags for single-stream decode dispatch selection.
@@ -269,27 +273,84 @@ pub struct BlackwellDecodeShape {
     pub kv_seq_len: u32,
     pub has_mhc: bool,
     pub has_moe: bool,
+    pub is_capturing_cuda_graph: bool,
+}
+
+/// Routed MoE execution path across B300 (`sm_103a`) and RTX PRO 6000 (`sm_120a`).
+@derive(Copy, Eq, Show)
+pub enum BlackwellMoeDispatchPath {
+    /// Zero-sync single-CTA `tile_cap=8` planner + streaming 128-bit BF16 `gate_up_silu` + `down` +
+    /// deterministic fixed-slot combine (`tokens <= 128`, `routes <= 1024`, `experts <= 2048`).
+    PathAZeroSyncPlan8,
+    /// High-batch / prefill fused 2-stage `cublasGemmGroupedBatchedEx` (`CUDA_R_16BF` output type for
+    /// CUDA 13.3 with `CUBLAS_COMPUTE_32F` accumulation, single `route_starts` readback).
+    PathBGroupedGemmTcgen05,
+    /// High-batch / prefill workstation `sm_120a` tiled MMA grouped MoE.
+    PathBWorkstationTiledMma,
+}
+
+/// Plan zero-sync vs grouped-GEMM routed MoE dispatch on Blackwell.
+pub fn plan_blackwell_routed_moe(
+    sku: BlackwellSku,
+    tokens: u32,
+    top_k: u32,
+    num_experts: u32,
+) -> BlackwellMoeDispatchPath {
+    let routes = tokens * top_k
+    if tokens >= 1 && tokens <= 128 && routes <= 1024 && num_experts <= 2048 {
+        return .PathAZeroSyncPlan8
+    }
+    match sku.kernel_isa() {
+        .Tcgen05Tmem => .PathBGroupedGemmTcgen05,
+        .Sm120aWorkstation => .PathBWorkstationTiledMma,
+    }
+}
+
+/// Gated Delta Net (GDN) execution mode on Blackwell.
+@derive(Copy, Eq, Show)
+pub enum BlackwellGdnPath {
+    /// 4-warp `BV=16` chunked prefill/verify with 16-token cooperative SMEM prefetch & register state.
+    Chunked4WarpBv16,
+    /// Single-token recurrent step (`0-ULP` aligned with `Chunked4WarpBv16`).
+    RecurrentSingleStep,
+}
+
+/// Select GDN kernel path (`0-ULP` aligned between multi-token chunked prefill and single-step decode).
+pub fn plan_blackwell_gdn_dispatch(seq_len: u32) -> BlackwellGdnPath {
+    if seq_len > 1 {
+        return .Chunked4WarpBv16
+    }
+    .RecurrentSingleStep
 }
 
 /// Select optimal single-stream decode / SpecDec verify kernels on `sm_103a` / `sm_120a`.
-/// Enforces zero-copy `M_PAD=8`, 2-kernel 128-bit streaming BF16 mHC, fused SDPA+gate (`q_len=1..16`),
-/// and fused BF16 router+topk (never silently falling back to legacy low-CTA paths!).
+/// Enforces zero-copy `M_PAD=8`, PDL overlap, 2-kernel 128-bit streaming BF16 mHC, 8-warp 256-key-block
+/// fused SDPA+gate (`q_len=1..16`, matching multi-lane QSA across the 2048 boundary), lock-free <=32-reg
+/// multi-CTA router+topk, and Law 7: `is_capturing_cuda_graph` NEVER alters `M=1..=16` kernel selection!
 pub fn plan_blackwell_decode_dispatch(
     sku: BlackwellSku,
     shape: BlackwellDecodeShape,
 ) -> BlackwellDecodeDispatchPlan {
+    // Law 7: deliberately ignore `shape.is_capturing_cuda_graph` when choosing arithmetic kernels so
+    // AR (M=1 captured CUDA Graph) and Native MTP (M=2..=16 eager verify) share 0-ULP reduction trees!
+    let _graph_flag = shape.is_capturing_cuda_graph
     let alloc_rows = blackwell_mpad8_alloc_rows(shape.q_len)
     let long_ctx_splitk = match sku {
         .RtxPro6000 => shape.kv_seq_len >= 4096 && shape.q_len <= 8,
         .DgxStationGb300 | .HgxB300 | .HgxB200 => shape.kv_seq_len >= 8192 && shape.q_len <= 8,
     }
+    let single_sdpa = !long_ctx_splitk && shape.q_len <= 16
     BlackwellDecodeDispatchPlan {
         scratch_alloc_rows: alloc_rows,
         pad_unpad_copies: 0,
+        enable_pdl: true,
         use_2kernel_streaming_mhc: shape.has_mhc,
-        use_single_stream_fused_sdpa_gate: !long_ctx_splitk && shape.q_len <= 16,
+        use_single_stream_fused_sdpa_gate: single_sdpa,
+        use_8warp_256key_qsa_boundary_match: single_sdpa,
         use_fused_router_topk: shape.has_moe,
+        use_lockfree_32reg_router: shape.has_moe,
         use_split_k_sdpa: long_ctx_splitk,
+        graph_invariant_ar_mtp_0ulp: shape.q_len >= 1 && shape.q_len <= 16,
     }
 }
 

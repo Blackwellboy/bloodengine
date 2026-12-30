@@ -280,6 +280,7 @@ static __global__ __launch_bounds__(128, 4) void k_eng_rope_rows(
     uint32_t start_pos, const int32_t* __restrict__ d_start_pos,
     float theta, float scale, uint32_t style)
 {
+    BE_PDL_ENTRY();
     const uint32_t m = blockIdx.y;
     const uint32_t h = blockIdx.x;
     const uint32_t pair = threadIdx.x;
@@ -291,7 +292,7 @@ static __global__ __launch_bounds__(128, 4) void k_eng_rope_rows(
         float inv_freq = powf(theta, -static_cast<float>(2u * p) / static_cast<float>(rope_dim));
         float ang = (static_cast<float>(pos) / scale) * inv_freq;
         float s, c;
-        __sincosf(ang, &s, &c);
+        be_sincosf_zerostack(ang, &s, &c);
         uint32_t i0 = (style == 0u) ? p : (2u * p);
         uint32_t i1 = (style == 0u) ? (p + half_r) : (2u * p + 1u);
         float x0 = xp[i0], x1 = xp[i1];
@@ -825,6 +826,130 @@ static __global__ __launch_bounds__(128, 4) void k_eng_fused_gate_up_act_jang_af
     float rg = warp_reduce_sum(ag);
     float ru = warp_reduce_sum(au);
     if (lane == 0) act_out[static_cast<size_t>(m) * N + row] = apply_mlp_act_scalar(rg, ru, act_kind, clamp_limit);
+}
+
+/* Fused 1-Launch Zero-DRAM-Logits MoE Router GEMV (BF16 / BF12 / F32) + Warp-Parallel Top-K Softmax!
+ * router_fmt: 0 = F32, 1 = BF16, 2 = Lossless BF12 */
+static __global__ __launch_bounds__(256, 4) void k_eng_moe_fused_router_topk(
+    const void* __restrict__ w_router,   /* [E, H] */
+    const float* __restrict__ r_bias,    /* nullable [E] */
+    const float* __restrict__ x,         /* [H] */
+    int32_t* __restrict__ out_ids,       /* [top_k] */
+    float* __restrict__ out_weights,     /* [top_k] */
+    uint32_t E, uint32_t H, uint32_t top_k, uint32_t router_fmt, uint32_t norm_topk)
+{
+    BE_PDL_ENTRY();
+    __shared__ float s_scores[512];
+    __shared__ int32_t s_pid[32];
+    __shared__ float s_pw[32];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+
+    for (uint32_t e = warp; e < E; e += 8u) {
+        float acc = 0.0f;
+        if (router_fmt == 1u && (H & 7u) == 0u) {
+            /* BF16 128-bit streaming L1::no_allocate */
+            const uint4* w4 = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(w_router) + static_cast<size_t>(e) * H);
+            const float4* x4 = reinterpret_cast<const float4*>(x);
+            const uint32_t h8 = H >> 3u;
+            for (uint32_t g = lane; g < h8; g += 32u) {
+                uint4 v = load_u4_l1_noalloc(w4, g);
+                float4 a0 = x4[g * 2u + 0u], a1 = x4[g * 2u + 1u];
+                acc = fmaf(__uint_as_float(v.x << 16),         a0.x, acc);
+                acc = fmaf(__uint_as_float(v.x & 0xFFFF0000u), a0.y, acc);
+                acc = fmaf(__uint_as_float(v.y << 16),         a0.z, acc);
+                acc = fmaf(__uint_as_float(v.y & 0xFFFF0000u), a0.w, acc);
+                acc = fmaf(__uint_as_float(v.z << 16),         a1.x, acc);
+                acc = fmaf(__uint_as_float(v.z & 0xFFFF0000u), a1.y, acc);
+                acc = fmaf(__uint_as_float(v.w << 16),         a1.z, acc);
+                acc = fmaf(__uint_as_float(v.w & 0xFFFF0000u), a1.w, acc);
+            }
+        } else if (router_fmt == 2u && (H & 7u) == 0u) {
+            /* Lossless BF12 12-bit streaming L1::no_allocate */
+            const uint32_t groups = H >> 3u;
+            const uint32_t* wr = reinterpret_cast<const uint32_t*>(w_router) + static_cast<size_t>(e) * (groups * 3u);
+            const float4* x4 = reinterpret_cast<const float4*>(x);
+            for (uint32_t g = lane; g < groups; g += 32u) {
+                uint32_t w0 = load_u32_l1_noalloc(wr, g * 3u + 0u);
+                uint32_t w1 = load_u32_l1_noalloc(wr, g * 3u + 1u);
+                uint32_t w2 = load_u32_l1_noalloc(wr, g * 3u + 2u);
+                float4 a0 = x4[g * 2u + 0u], a1 = x4[g * 2u + 1u];
+                acc = fmaf(unpack_bf12_to_f32(w0),                               a0.x, acc);
+                acc = fmaf(unpack_bf12_to_f32(w0 >> 12),                         a0.y, acc);
+                acc = fmaf(unpack_bf12_to_f32((w0 >> 24) | ((w1 & 0xFu) << 8)),  a0.z, acc);
+                acc = fmaf(unpack_bf12_to_f32(w1 >> 4),                          a0.w, acc);
+                acc = fmaf(unpack_bf12_to_f32(w1 >> 16),                         a1.x, acc);
+                acc = fmaf(unpack_bf12_to_f32((w1 >> 28) | ((w2 & 0xFFu) << 4)), a1.y, acc);
+                acc = fmaf(unpack_bf12_to_f32(w2 >> 8),                          a1.z, acc);
+                acc = fmaf(unpack_bf12_to_f32(w2 >> 20),                         a1.w, acc);
+            }
+        } else {
+            /* F32 router */
+            const float* wr = reinterpret_cast<const float*>(w_router) + static_cast<size_t>(e) * H;
+            for (uint32_t c = lane; c < H; c += 32u) acc = fmaf(wr[c], x[c], acc);
+        }
+        float sum = warp_reduce_sum(acc);
+        if (lane == 0u) s_scores[e] = sum + (r_bias ? r_bias[e] : 0.0f);
+    }
+    __syncthreads();
+
+    if (warp != 0u) return;
+
+    /* Always compute full Softmax over all E experts; norm_topk controls whether top_k weights are renormalized */
+    float mx = -INFINITY;
+    for (uint32_t e = lane; e < E; e += 32u) mx = fmaxf(mx, s_scores[e]);
+    mx = warp_reduce_max(mx);
+    for (uint32_t e = lane; e < E; e += 32u) s_scores[e] = expf(s_scores[e] - mx);
+    __syncwarp();
+    float total = 0.0f;
+    if (lane == 0u) { for (uint32_t e = 0u; e < E; ++e) total += s_scores[e]; }
+    total = __shfl_sync(0xffffffffu, total, 0);
+    const float inv_tot = (total > 0.0f) ? (1.0f / total) : 0.0f;
+    for (uint32_t e = lane; e < E; e += 32u) s_scores[e] *= inv_tot;
+    __syncwarp();
+
+    float last_v = 0.0f;
+    int32_t last_i = -1;
+    for (uint32_t r = 0u; r < top_k; ++r) {
+        float best_v = -INFINITY;
+        int32_t best_i = -1;
+        for (uint32_t e = lane; e < E; e += 32u) {
+            const float v = s_scores[e];
+            if (last_i >= 0 && !(v < last_v || (v == last_v && static_cast<int32_t>(e) > last_i))) continue;
+            if (best_i < 0 || v > best_v) { best_v = v; best_i = static_cast<int32_t>(e); }
+        }
+        #pragma unroll
+        for (uint32_t o = 16u; o != 0u; o >>= 1u) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_v, static_cast<int>(o));
+            const int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, static_cast<int>(o));
+            if (oi >= 0 && (best_i < 0 || ov > best_v || (ov == best_v && oi < best_i))) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0u) {
+            s_pid[r] = best_i;
+            s_pw[r] = (best_i >= 0) ? best_v : 0.0f;
+        }
+        last_v = best_v;
+        last_i = best_i;
+    }
+    __syncwarp();
+
+    if (lane == 0u) {
+        float inv = 1.0f;
+        if (norm_topk != 0u) {
+            float wsum = 0.0f;
+            for (uint32_t r = 0u; r < top_k; ++r) wsum += s_pw[r];
+            inv = (wsum > 0.0f) ? (1.0f / wsum) : 0.0f;
+        }
+        for (uint32_t r = 0u; r < top_k; ++r) {
+            out_ids[r] = s_pid[r];
+            out_weights[r] = s_pw[r] * inv;
+        }
+    }
 }
 
 /* ============================================================================
@@ -1488,11 +1613,13 @@ static __global__ __launch_bounds__(32, 4) void k_eng_sdpa_fp8(
     const float* __restrict__ k_scale,
     const uint8_t* __restrict__ v_cache,
     const float* __restrict__ v_scale,
+    const float* __restrict__ gate,
     float* __restrict__ out,
     uint32_t M, uint32_t start_pos, const int32_t* __restrict__ d_start_pos,
     uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t head_dim,
     uint32_t max_seq, uint32_t slot, float attn_scale, float softcap, uint32_t window)
 {
+    BE_PDL_ENTRY();
     const uint32_t qh = blockIdx.x;
     const uint32_t m  = blockIdx.y;
     const uint32_t lane = threadIdx.x;
@@ -1543,10 +1670,16 @@ static __global__ __launch_bounds__(32, 4) void k_eng_sdpa_fp8(
         m_max = m_new;
     }
     const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    float* op = out + (static_cast<size_t>(m) * num_q_heads + qh) * head_dim;
+    const size_t q_off = (static_cast<size_t>(m) * num_q_heads + qh) * head_dim;
+    float* op = out + q_off;
+    const float* gp = gate ? (gate + q_off) : nullptr;
     #pragma unroll
     for (uint32_t g = 0; g < 8u; g++) {
-        if (g < gph) op[g * 32u + lane] = acc[g] * inv_l;
+        if (g < gph) {
+            float v = acc[g] * inv_l;
+            if (gp) v *= sigmoid_f32(gp[g * 32u + lane]);
+            op[g * 32u + lane] = v;
+        }
     }
 }
 
@@ -1555,11 +1688,13 @@ static __global__ __launch_bounds__(32, 4) void k_eng_sdpa_bf16(
     const float* __restrict__ q,
     const __nv_bfloat16* __restrict__ k_cache,
     const __nv_bfloat16* __restrict__ v_cache,
+    const float* __restrict__ gate,
     float* __restrict__ out,
     uint32_t M, uint32_t start_pos, const int32_t* __restrict__ d_start_pos,
     uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t head_dim,
     uint32_t max_seq, uint32_t slot, float attn_scale, float softcap, uint32_t window)
 {
+    BE_PDL_ENTRY();
     const uint32_t qh = blockIdx.x, m = blockIdx.y, lane = threadIdx.x;
     if (qh >= num_q_heads || m >= M) return;
     const uint32_t q_pos = (d_start_pos ? static_cast<uint32_t>(*d_start_pos) : start_pos) + m;
@@ -1599,10 +1734,16 @@ static __global__ __launch_bounds__(32, 4) void k_eng_sdpa_bf16(
         m_max = m_new;
     }
     const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    float* op = out + (static_cast<size_t>(m) * num_q_heads + qh) * head_dim;
+    const size_t q_off = (static_cast<size_t>(m) * num_q_heads + qh) * head_dim;
+    float* op = out + q_off;
+    const float* gp = gate ? (gate + q_off) : nullptr;
     #pragma unroll
     for (uint32_t g = 0; g < 8u; g++) {
-        if (g < gph) op[g * 32u + lane] = acc[g] * inv_l;
+        if (g < gph) {
+            float v = acc[g] * inv_l;
+            if (gp) v *= sigmoid_f32(gp[g * 32u + lane]);
+            op[g * 32u + lane] = v;
+        }
     }
 }
 
@@ -1613,11 +1754,13 @@ static __global__ __launch_bounds__(32, 4) void k_eng_sdpa_tq4(
     const float* __restrict__ k_scale,
     const uint32_t* __restrict__ v_cache,
     const float* __restrict__ v_scale,
+    const float* __restrict__ gate,
     float* __restrict__ out,
     uint32_t M, uint32_t start_pos, const int32_t* __restrict__ d_start_pos,
     uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t head_dim,
     uint32_t max_seq, uint32_t slot, float attn_scale, float softcap, uint32_t window)
 {
+    BE_PDL_ENTRY();
     const uint32_t qh = blockIdx.x, m = blockIdx.y, lane = threadIdx.x;
     if (qh >= num_q_heads || m >= M) return;
     const uint32_t q_pos = (d_start_pos ? static_cast<uint32_t>(*d_start_pos) : start_pos) + m;
@@ -1666,10 +1809,16 @@ static __global__ __launch_bounds__(32, 4) void k_eng_sdpa_tq4(
         m_max = m_new;
     }
     const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    float* op = out + (static_cast<size_t>(m) * num_q_heads + qh) * head_dim;
+    const size_t q_off = (static_cast<size_t>(m) * num_q_heads + qh) * head_dim;
+    float* op = out + q_off;
+    const float* gp = gate ? (gate + q_off) : nullptr;
     #pragma unroll
     for (uint32_t g = 0; g < 8u; g++) {
-        if (g < gph) op[g * 32u + lane] = warp_fwht32(acc[g] * inv_l, lane);
+        if (g < gph) {
+            float v = warp_fwht32(acc[g] * inv_l, lane);
+            if (gp) v *= sigmoid_f32(gp[g * 32u + lane]);
+            op[g * 32u + lane] = v;
+        }
     }
 }
 

@@ -84,6 +84,7 @@ if(BE_BUILD_SPARK)
     target_compile_options(be_blackwell_verify PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
     )
+    target_link_libraries(be_blackwell_verify PRIVATE ${CMAKE_DL_LIBS})
 endif()
 
 if(BE_BUILD_BLACKWELL)
@@ -101,4 +102,5 @@ if(BE_BUILD_BLACKWELL)
     target_compile_options(bloodengine_cuda_blackwell PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
     )
+    target_link_libraries(bloodengine_cuda_blackwell PRIVATE ${CMAKE_DL_LIBS})
 endif()

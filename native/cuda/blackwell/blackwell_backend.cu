@@ -3,18 +3,43 @@
  * shared library (`libbloodengine_cuda_blackwell.so`).
  *
  * Explicitly supports heterogeneous multi-GPU nodes containing BOTH B300 HBM3e GPUs (sm_103a)
- * and discrete RTX PRO 6000 GDDR7 GPUs (sm_120a) via per-device selection (`device_index`).
+ * and discrete RTX PRO 6000 GDDR7 GPUs (sm_120a) via per-device selection (`device_index`),
+ * and instantiates the full B300 / Workstation Blackwell single-stream AR, Native MTP, Path A/B
+ * Routed MoE, 2-kernel mHC, 8-warp d=64/128/256 gated QSA/SDPA, 4-warp BV=16 GDN, and dynamic
+ * `libcublas` `tcgen05` `M_PAD=8` kernel suite so `ptxas` verifies 0 spills across all targets.
  *
  * Copyright (c) 2026 Jinho Jang (jjang-ai)
  * Licensed under the MIT License.
  */
 #include <cuda_runtime.h>
+#include <dlfcn.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include "bloodengine_abi.h"
 #include "blackwell_kernels.cuh"
+#include "blackwell_tcgen05.cuh"
 #include "../spark/spark_kernels.cuh"
+
+/* Explicit template instantiations for sm_100a / sm_103a / sm_120a fatbin verification */
+namespace bloodengine::blackwell {
+template __global__ void k_blackwell_single_sdpa_gated_8w<BW_KV_FP8_E4M3, 64>(const __grid_constant__ BlackwellSingleSdpa8wDesc);
+template __global__ void k_blackwell_single_sdpa_gated_8w<BW_KV_FP8_E4M3, 128>(const __grid_constant__ BlackwellSingleSdpa8wDesc);
+template __global__ void k_blackwell_single_sdpa_gated_8w<BW_KV_FP8_E4M3, 256>(const __grid_constant__ BlackwellSingleSdpa8wDesc);
+template __global__ void k_blackwell_single_sdpa_gated_8w<BW_KV_Q8_INT8, 64>(const __grid_constant__ BlackwellSingleSdpa8wDesc);
+template __global__ void k_blackwell_single_sdpa_gated_8w<BW_KV_Q8_INT8, 128>(const __grid_constant__ BlackwellSingleSdpa8wDesc);
+template __global__ void k_blackwell_single_sdpa_gated_8w<BW_KV_Q8_INT8, 256>(const __grid_constant__ BlackwellSingleSdpa8wDesc);
+template __global__ void k_blackwell_single_sdpa_gated_8w<BW_KV_BF16, 64>(const __grid_constant__ BlackwellSingleSdpa8wDesc);
+template __global__ void k_blackwell_single_sdpa_gated_8w<BW_KV_BF16, 128>(const __grid_constant__ BlackwellSingleSdpa8wDesc);
+template __global__ void k_blackwell_single_sdpa_gated_8w<BW_KV_BF16, 256>(const __grid_constant__ BlackwellSingleSdpa8wDesc);
+
+template __global__ void k_blackwell_batch_sdpa_gated_8w<BW_KV_FP8_E4M3, 128>(const __grid_constant__ BlackwellBatchSdpa8wDesc);
+template __global__ void k_blackwell_batch_sdpa_gated_8w<BW_KV_FP8_E4M3, 256>(const __grid_constant__ BlackwellBatchSdpa8wDesc);
+template __global__ void k_blackwell_batch_sdpa_gated_8w<BW_KV_Q8_INT8, 128>(const __grid_constant__ BlackwellBatchSdpa8wDesc);
+template __global__ void k_blackwell_batch_sdpa_gated_8w<BW_KV_Q8_INT8, 256>(const __grid_constant__ BlackwellBatchSdpa8wDesc);
+template __global__ void k_blackwell_batch_sdpa_gated_8w<BW_KV_BF16, 128>(const __grid_constant__ BlackwellBatchSdpa8wDesc);
+template __global__ void k_blackwell_batch_sdpa_gated_8w<BW_KV_BF16, 256>(const __grid_constant__ BlackwellBatchSdpa8wDesc);
+} // namespace bloodengine::blackwell
 
 extern "C" int32_t be_cuda_blackwell_rmsnorm_f32(
     const float *x, size_t x_len,

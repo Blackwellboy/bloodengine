@@ -91,18 +91,32 @@ test "b300 and rtx pro 6000 single-stream decode enforces zero-copy mpad8 and fu
     assert blackwell_mpad8_alloc_rows(8) == 8
     assert blackwell_mpad8_alloc_rows(9) == 16
 
-    let b300_ar = plan_blackwell_decode_dispatch(.DgxStationGb300, BlackwellDecodeShape {
+    let b300_ar_graph = plan_blackwell_decode_dispatch(.DgxStationGb300, BlackwellDecodeShape {
         q_len: 1,
-        kv_seq_len: 2048,
+        kv_seq_len: 2053,
         has_mhc: true,
         has_moe: true,
+        is_capturing_cuda_graph: true,
     })
-    assert b300_ar.scratch_alloc_rows == 8
-    assert b300_ar.pad_unpad_copies == 0
-    assert b300_ar.use_2kernel_streaming_mhc
-    assert b300_ar.use_single_stream_fused_sdpa_gate
-    assert b300_ar.use_fused_router_topk
-    assert !b300_ar.use_split_k_sdpa
+    let b300_mtp_eager = plan_blackwell_decode_dispatch(.DgxStationGb300, BlackwellDecodeShape {
+        q_len: 4,
+        kv_seq_len: 2053,
+        has_mhc: true,
+        has_moe: true,
+        is_capturing_cuda_graph: false,
+    })
+    assert b300_ar_graph.scratch_alloc_rows == 8
+    assert b300_mtp_eager.scratch_alloc_rows == 8
+    assert b300_ar_graph.pad_unpad_copies == 0
+    assert b300_ar_graph.enable_pdl
+    assert b300_ar_graph.use_2kernel_streaming_mhc
+    assert b300_ar_graph.use_single_stream_fused_sdpa_gate
+    assert b300_ar_graph.use_8warp_256key_qsa_boundary_match
+    assert b300_ar_graph.use_lockfree_32reg_router
+    assert b300_ar_graph.graph_invariant_ar_mtp_0ulp
+    // Law 7: captured M=1 AR and uncaptured M=4 Native MTP must pick identical kernel families!
+    assert b300_ar_graph == b300_mtp_eager
+    assert !b300_ar_graph.use_split_k_sdpa
 
     // Long context on 188-SM RTX PRO 6000 activates Split-K SDPA to saturate all 188 SMs
     let rtx_long = plan_blackwell_decode_dispatch(.RtxPro6000, BlackwellDecodeShape {
@@ -110,8 +124,26 @@ test "b300 and rtx pro 6000 single-stream decode enforces zero-copy mpad8 and fu
         kv_seq_len: 8192,
         has_mhc: false,
         has_moe: true,
+        is_capturing_cuda_graph: true,
     })
     assert rtx_long.use_split_k_sdpa
     assert !rtx_long.use_single_stream_fused_sdpa_gate
     assert rtx_long.use_fused_router_topk
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn verify_zero_alloc_b300_moe_and_gdn_planners() {
+    // Zero-Sync Path A extends all the way to B=128 x top_k=8 = 1024 routes!
+    assert plan_blackwell_routed_moe(.DgxStationGb300, 1, 8, 256) == .PathAZeroSyncPlan8
+    assert plan_blackwell_routed_moe(.DgxStationGb300, 128, 8, 256) == .PathAZeroSyncPlan8
+    // Beyond 1024 routes / 128 tokens, B300 dispatches CUDA 13.3 BF16-output cublasGemmGroupedBatchedEx
+    assert plan_blackwell_routed_moe(.HgxB300, 129, 8, 256) == .PathBGroupedGemmTcgen05
+    assert plan_blackwell_routed_moe(.RtxPro6000, 129, 8, 256) == .PathBWorkstationTiledMma
+
+    assert plan_blackwell_gdn_dispatch(1) == .RecurrentSingleStep
+    assert plan_blackwell_gdn_dispatch(64) == .Chunked4WarpBv16
+}
+
+test "b300 zero-sync 1024-route moe path a and 4-warp bv16 gdn planners run with zero heap allocs" {
+    verify_zero_alloc_b300_moe_and_gdn_planners()
 }

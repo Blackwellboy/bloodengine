@@ -756,7 +756,8 @@ static bool load_matrix(
     }
 
     out.N = n_loc; out.K = k_loc;
-    if (pw->dtype == "BF16" && weight_mode == BE_WEIGHT_BF12 && (k_loc % 8u) == 0u) {
+    /* Keep narrow router matrices (n_loc <= 512) in full BF16 to preserve exact expert routing */
+    if (pw->dtype == "BF16" && weight_mode == BE_WEIGHT_BF12 && (k_loc % 8u) == 0u && n_loc > 512u) {
         /* Auto-pack BF16 -> Lossless BF12 (1.5 B/param, +35-43% decode BW on GB10!) */
         __nv_bfloat16* d_tmp = nullptr;
         cudaMalloc(&d_tmp, hw.size());
@@ -1162,7 +1163,9 @@ static void forward_causal_internal(
                     e->d_k, M, e->kv_heads_loc, HD, rdim, start_pos, d_start_pos, L.rope_theta, L.rope_scale, 0u);
             }
 
-            /* Append K/V and run SDPA in active KV mode (Default FP8 E4M3 / BF16 / Compact TQ4) */
+            /* Append K/V and run SDPA (+ fused inline sigmoid gate!) in active KV mode */
+            const bool has_agate = L.fused_q_gate || (e->has_attn_gate && L.agate_proj.kind != MAT_NONE);
+            const float* gate_ptr = has_agate ? e->d_agate : nullptr;
             const uint32_t gph = HD >> 5u;
             if (e->opts.kv_mode == BE_KV_FP8_DEFAULT) {
                 k_eng_kv_append_fp8<<<dim3(e->kv_heads_loc * gph, M), 32, 0, e->stream>>>(
@@ -1171,7 +1174,7 @@ static void forward_causal_internal(
                     M, start_pos, d_start_pos, e->kv_heads_loc, HD, max_seq, slot);
                 k_eng_sdpa_fp8<<<dim3(e->q_heads_loc, M), 32, 0, e->stream>>>(
                     e->d_q, reinterpret_cast<const uint8_t*>(L.d_k_cache), L.d_k_scale,
-                    reinterpret_cast<const uint8_t*>(L.d_v_cache), L.d_v_scale, e->d_attn,
+                    reinterpret_cast<const uint8_t*>(L.d_v_cache), L.d_v_scale, gate_ptr, e->d_attn,
                     M, start_pos, d_start_pos, e->q_heads_loc, e->kv_heads_loc, HD,
                     max_seq, slot, attn_scale, e->attn_softcap, L.is_sliding ? L.window : 0u);
             } else if (e->opts.kv_mode == BE_KV_BF16) {
@@ -1182,7 +1185,7 @@ static void forward_causal_internal(
                     M, start_pos, d_start_pos, e->kv_heads_loc, HD, max_seq, slot);
                 k_eng_sdpa_bf16<<<dim3(e->q_heads_loc, M), 32, 0, e->stream>>>(
                     e->d_q, reinterpret_cast<const __nv_bfloat16*>(L.d_k_cache),
-                    reinterpret_cast<const __nv_bfloat16*>(L.d_v_cache), e->d_attn,
+                    reinterpret_cast<const __nv_bfloat16*>(L.d_v_cache), gate_ptr, e->d_attn,
                     M, start_pos, d_start_pos, e->q_heads_loc, e->kv_heads_loc, HD,
                     max_seq, slot, attn_scale, e->attn_softcap, L.is_sliding ? L.window : 0u);
             } else {
@@ -1192,14 +1195,9 @@ static void forward_causal_internal(
                     M, start_pos, d_start_pos, e->kv_heads_loc, HD, max_seq, slot);
                 k_eng_sdpa_tq4<<<dim3(e->q_heads_loc, M), 32, 0, e->stream>>>(
                     e->d_q, reinterpret_cast<const uint32_t*>(L.d_k_cache), L.d_k_scale,
-                    reinterpret_cast<const uint32_t*>(L.d_v_cache), L.d_v_scale, e->d_attn,
+                    reinterpret_cast<const uint32_t*>(L.d_v_cache), L.d_v_scale, gate_ptr, e->d_attn,
                     M, start_pos, d_start_pos, e->q_heads_loc, e->kv_heads_loc, HD,
                     max_seq, slot, attn_scale, e->attn_softcap, L.is_sliding ? L.window : 0u);
-            }
-
-            if (L.fused_q_gate || (e->has_attn_gate && L.agate_proj.kind != MAT_NONE)) {
-                size_t tot = static_cast<size_t>(M) * e->q_heads_loc * HD;
-                k_eng_sigmoid_mul_f32<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, e->stream>>>(e->d_attn, e->d_agate, tot);
             }
             run_linear(e, L.o_proj, e->d_attn, e->d_o, M);
         }
@@ -1224,18 +1222,29 @@ static void forward_causal_internal(
                                       (L.moe_exp_kind == MAT_BF16 || L.moe_exp_kind == MAT_BF12) &&
                                       ((H & 7u) == 0u) && ((L.moe_inter_loc & 7u) == 0u);
             if (gpu_moe_fast) {
-                /* Zero-Host-Sync GPU-Resident Sparse MoE (100% CUDA-Graph-Capturable! 2 launches/layer!) */
+                /* Zero-Host-Sync GPU-Resident Sparse MoE (100% CUDA-Graph-Capturable! 3 launches/layer total!) */
                 uint32_t ei = L.moe_inter_loc;
                 dim3 g_gu((ei + 3u) / 4u, e->info.top_k);
                 uint32_t g_dn = (H + 3u) / 4u;
+                const bool can_fuse_router =
+                    (e->info.num_experts <= 512u) && (e->info.top_k <= 32u) &&
+                    (L.moe_router.kind == MAT_BF16 || L.moe_router.kind == MAT_BF12 || L.moe_router.kind == MAT_F32);
                 for (uint32_t m = 0; m < M; ++m) {
                     const float* xm = e->d_norm + static_cast<size_t>(m) * H;
                     float* ym = e->d_down + static_cast<size_t>(m) * H;
-                    run_linear(e, L.moe_router, xm, e->d_moe_logits, 1u);
-                    k_spark_moe_route<<<1, 256, 0, e->stream>>>(MoeRouteDesc{
-                        e->d_moe_logits, nullptr, e->d_moe_ids, e->d_moe_w,
-                        e->info.num_experts, e->info.top_k, e->moe_norm_topk ? 0u : 2u, 1.0f
-                    });
+                    if (can_fuse_router) {
+                        uint32_t rfmt = (L.moe_router.kind == MAT_BF16) ? 1u : ((L.moe_router.kind == MAT_BF12) ? 2u : 0u);
+                        k_eng_moe_fused_router_topk<<<1, 256, 0, e->stream>>>(
+                            L.moe_router.d_w, L.moe_router.d_bias, xm, e->d_moe_ids, e->d_moe_w,
+                            e->info.num_experts, H, e->info.top_k,
+                            rfmt, e->moe_norm_topk ? 1u : 0u);
+                    } else {
+                        run_linear(e, L.moe_router, xm, e->d_moe_logits, 1u);
+                        k_spark_moe_route<<<1, 256, 0, e->stream>>>(MoeRouteDesc{
+                            e->d_moe_logits, nullptr, e->d_moe_ids, e->d_moe_w,
+                            e->info.num_experts, e->info.top_k, e->moe_norm_topk ? 0u : 2u, 1.0f
+                        });
+                    }
                     if (L.moe_exp_kind == MAT_BF12) {
                         k_eng_moe_fused_gate_up_act_bf12<<<g_gu, 128, 0, e->stream>>>(
                             L.d_exp_gate_w, L.d_exp_up_w, e->d_moe_ids, xm, e->d_act,
