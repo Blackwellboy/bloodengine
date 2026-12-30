@@ -1789,16 +1789,22 @@ __global__ __launch_bounds__(32, 4) void k_blackwell_fp8_sdpa_splitk(
         const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
         const float beta  = expf(score - m_new);
         l_sum = l_sum * alpha + beta;
-        for (uint32_t g = 0u; g < gph; g++) {
-            float vv = fp8_e4m3_to_f32(d.v_fp8[kv_base + g * 32u + lane]) * d.v_scale[s_base + g];
-            acc[g] = acc[g] * alpha + beta * vv;
+        #pragma unroll
+        for (uint32_t g = 0u; g < 8u; g++) {
+            if (g < gph) {
+                float vv = fp8_e4m3_to_f32(d.v_fp8[kv_base + g * 32u + lane]) * d.v_scale[s_base + g];
+                acc[g] = acc[g] * alpha + beta * vv;
+            }
         }
         m_max = m_new;
     }
 
     const size_t slot = static_cast<size_t>(qh) * d.split_k + sk;
     float* po = d.partial_o + slot * d.head_dim;
-    for (uint32_t g = 0u; g < gph; g++) po[g * 32u + lane] = acc[g];
+    #pragma unroll
+    for (uint32_t g = 0u; g < 8u; g++) {
+        if (g < gph) po[g * 32u + lane] = acc[g];
+    }
     if (lane == 0u) {
         d.partial_lse[slot * 2u]      = m_max;
         d.partial_lse[slot * 2u + 1u] = l_sum;

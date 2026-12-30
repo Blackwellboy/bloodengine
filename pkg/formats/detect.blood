@@ -14,8 +14,12 @@ pub fn module_prefix_of(tensor_name: str) -> str {
     let suffixes = [
         ".weight_scale_inv",
         ".weight_scale_2",
+        ".weight_packed",
+        ".weight_shape",
         ".weight_scale",
         ".input_scale",
+        ".tq2_packed",
+        ".tq2_scales",
         ".k_scale",
         ".v_scale",
         ".qweight",
@@ -49,6 +53,8 @@ pub fn detect_module_schemes(entries: [SafetensorEntry]) -> Vec<ModuleScheme> {
     let has_scale_2: Map<str, bool> = Map.new()
     let has_scale_inv: Map<str, bool> = Map.new()
     let has_qweight: Map<str, bool> = Map.new()
+    let has_wpacked: Map<str, bool> = Map.new()
+    let has_tq2: Map<str, bool> = Map.new()
     let main_weights: Vec<(str, str)> = []
 
     for e in entries {
@@ -58,7 +64,13 @@ pub fn detect_module_schemes(entries: [SafetensorEntry]) -> Vec<ModuleScheme> {
         } else if e.name.ends_with(".qweight") {
             has_qweight.insert(p.clone(), true)
             main_weights.push((p, e.dtype_tag.clone()))
-        } else if e.name.ends_with(".scales") || e.name.ends_with(".weight_scale") || e.name.ends_with(".qscales") {
+        } else if e.name.ends_with(".weight_packed") {
+            has_wpacked.insert(p.clone(), true)
+            main_weights.push((p, e.dtype_tag.clone()))
+        } else if e.name.ends_with(".tq2_packed") {
+            has_tq2.insert(p.clone(), true)
+            main_weights.push((p, e.dtype_tag.clone()))
+        } else if e.name.ends_with(".scales") || e.name.ends_with(".weight_scale") || e.name.ends_with(".qscales") || e.name.ends_with(".tq2_scales") {
             has_scales.insert(p, e.dtype_tag.clone())
         } else if e.name.ends_with(".biases") {
             has_biases.insert(p, true)
@@ -90,12 +102,16 @@ pub fn detect_module_schemes(entries: [SafetensorEntry]) -> Vec<ModuleScheme> {
             .Exl3 { bits_x10: 35 }
         } else if has_trellis.contains(prefix) {
             .JangT { bits_x10: 25 }
+        } else if has_tq2.contains(prefix) {
+            .JangH { bits: 2, group_size: 32 }
         } else if has_qbits.contains(prefix) {
             .JangH { bits: 3, group_size: 32 }
         } else if has_scale_2.contains(prefix) {
             .NvFp4
         } else if has_scale_inv.contains(prefix) {
             .BlockFp8
+        } else if has_wpacked.contains(prefix) {
+            .HfPacked { bits: 8, group_size: 128 }
         } else if has_qweight.contains(prefix) {
             .HfPacked { bits: 4, group_size: 128 }
         } else if has_scales.lookup(prefix) is .Some(scale_dt) {
@@ -103,6 +119,8 @@ pub fn detect_module_schemes(entries: [SafetensorEntry]) -> Vec<ModuleScheme> {
                 .Affine { bits: 4, group_size: 64 }
             } else if scale_dt == "U8" && wdtype == "F8_E4M3" {
                 .MxFp8
+            } else if wdtype == "F8_E4M3" {
+                .BlockFp8
             } else if scale_dt == "U8" && wdtype == "U8" {
                 .MxFp4
             } else {

@@ -416,18 +416,22 @@ static __global__ __launch_bounds__(32, 4) void k_spark_fp8_sdpa_decode(
         const float beta = expf(score - m_new);
         l_sum = l_sum * alpha + beta;
 
-        for (uint32_t g = 0; g < gph; g++) {
-            float vs = d.v_scale[s_base + g];
-            float vv = fp8_e4m3_to_f32(d.v_fp8[kv_base + g * 32u + lane]) * vs;
-            acc[g] = acc[g] * alpha + beta * vv;
+        #pragma unroll
+        for (uint32_t g = 0u; g < 8u; g++) {
+            if (g < gph) {
+                float vs = d.v_scale[s_base + g];
+                float vv = fp8_e4m3_to_f32(d.v_fp8[kv_base + g * 32u + lane]) * vs;
+                acc[g] = acc[g] * alpha + beta * vv;
+            }
         }
         m_max = m_new;
     }
 
     const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
     float* op = d.out + static_cast<size_t>(qh) * d.head_dim;
-    for (uint32_t g = 0; g < gph; g++) {
-        op[g * 32u + lane] = acc[g] * inv_l;
+    #pragma unroll
+    for (uint32_t g = 0u; g < 8u; g++) {
+        if (g < gph) op[g * 32u + lane] = acc[g] * inv_l;
     }
 }
 
@@ -487,17 +491,21 @@ static __global__ __launch_bounds__(32, 4) void k_spark_fp8_sdpa_ragged_batch(
         const float beta = expf(score - m_new);
         l_sum = l_sum * alpha + beta;
 
-        for (uint32_t g = 0; g < gph; g++) {
-            float vv = fp8_e4m3_to_f32(d.v_fp8[kv_base + g * 32u + lane]) * d.v_scale[s_base + g];
-            acc[g] = acc[g] * alpha + beta * vv;
+        #pragma unroll
+        for (uint32_t g = 0u; g < 8u; g++) {
+            if (g < gph) {
+                float vv = fp8_e4m3_to_f32(d.v_fp8[kv_base + g * 32u + lane]) * d.v_scale[s_base + g];
+                acc[g] = acc[g] * alpha + beta * vv;
+            }
         }
         m_max = m_new;
     }
 
     const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
     float* op = d.out + (static_cast<size_t>(b) * d.num_q_heads + qh) * d.head_dim;
-    for (uint32_t g = 0; g < gph; g++) {
-        op[g * 32u + lane] = acc[g] * inv_l;
+    #pragma unroll
+    for (uint32_t g = 0u; g < 8u; g++) {
+        if (g < gph) op[g * 32u + lane] = acc[g] * inv_l;
     }
 }
 

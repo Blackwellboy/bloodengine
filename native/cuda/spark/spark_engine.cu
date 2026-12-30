@@ -438,15 +438,20 @@ struct TensorStore {
             for (int d = static_cast<int>(r.dims.size()) - 1; d >= 0; --d) te.shape.push_back(r.dims[d]);
             uint64_t ne = 1;
             for (auto x : te.shape) ne *= x;
-            if (r.gtype == 0)      { te.dtype = "F32";       te.byte_len = ne * 4; }
-            else if (r.gtype == 1) { te.dtype = "F16";       te.byte_len = ne * 2; }
-            else if (r.gtype == 30){ te.dtype = "BF16";      te.byte_len = ne * 2; }
-            else if (r.gtype == 2) { te.dtype = "GGUF_Q4_0"; te.byte_len = (ne / 32) * 18; }
-            else if (r.gtype == 6) { te.dtype = "GGUF_Q5_0"; te.byte_len = (ne / 32) * 22; }
-            else if (r.gtype == 8) { te.dtype = "GGUF_Q8_0"; te.byte_len = (ne / 32) * 34; }
-            else if (r.gtype == 12){ te.dtype = "GGUF_Q4_K"; te.byte_len = (ne / 256) * 144; }
-            else if (r.gtype == 13){ te.dtype = "GGUF_Q5_K"; te.byte_len = (ne / 256) * 176; }
-            else if (r.gtype == 14){ te.dtype = "GGUF_Q6_K"; te.byte_len = (ne / 256) * 210; }
+            if (r.gtype == 0)      { te.dtype = "F32";         te.byte_len = ne * 4; }
+            else if (r.gtype == 1) { te.dtype = "F16";         te.byte_len = ne * 2; }
+            else if (r.gtype == 30){ te.dtype = "BF16";        te.byte_len = ne * 2; }
+            else if (r.gtype == 2) { te.dtype = "GGUF_Q4_0";   te.byte_len = (ne / 32) * 18; }
+            else if (r.gtype == 3) { te.dtype = "GGUF_Q4_1";   te.byte_len = (ne / 32) * 20; }
+            else if (r.gtype == 6) { te.dtype = "GGUF_Q5_0";   te.byte_len = (ne / 32) * 22; }
+            else if (r.gtype == 7) { te.dtype = "GGUF_Q5_1";   te.byte_len = (ne / 32) * 24; }
+            else if (r.gtype == 8) { te.dtype = "GGUF_Q8_0";   te.byte_len = (ne / 32) * 34; }
+            else if (r.gtype == 10){ te.dtype = "GGUF_Q2_K";   te.byte_len = (ne / 256) * 84; }
+            else if (r.gtype == 11){ te.dtype = "GGUF_Q3_K";   te.byte_len = (ne / 256) * 110; }
+            else if (r.gtype == 12){ te.dtype = "GGUF_Q4_K";   te.byte_len = (ne / 256) * 144; }
+            else if (r.gtype == 13){ te.dtype = "GGUF_Q5_K";   te.byte_len = (ne / 256) * 176; }
+            else if (r.gtype == 14){ te.dtype = "GGUF_Q6_K";   te.byte_len = (ne / 256) * 210; }
+            else if (r.gtype == 20){ te.dtype = "GGUF_IQ4_NL"; te.byte_len = (ne / 32) * 18; }
             else continue;
             te.data_off = data_base + r.rel_off;
             map[r.name] = std::move(te);
@@ -477,8 +482,13 @@ enum MatKind {
     MAT_JANG_AFFINE,
     MAT_JANGH2,
     MAT_GGUF_Q4_0,
+    MAT_GGUF_Q4_1,
     MAT_GGUF_Q5_0,
+    MAT_GGUF_Q5_1,
     MAT_GGUF_Q8_0,
+    MAT_GGUF_IQ4_NL,
+    MAT_GGUF_Q2_K,
+    MAT_GGUF_Q3_K,
     MAT_GGUF_Q4_K,
     MAT_GGUF_Q5_K,
     MAT_GGUF_Q6_K,
@@ -530,16 +540,61 @@ static bool load_vec_f32(const TensorStore& ts, const std::string& name, float**
     return true;
 }
 
-/* Load matrix with optional TP=2 sharding (shard_mode: 0=none, 1=col-shard rows, 2=row-shard cols) */
+static inline uint16_t host_f32_to_bf16(float v) {
+    uint32_t u = 0;
+    memcpy(&u, &v, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+static inline float host_elem_to_f32(const uint8_t* raw, const std::string& dtype, size_t idx) {
+    if (dtype == "F32") {
+        float v = 0.0f; memcpy(&v, raw + idx * 4, 4); return v;
+    } else if (dtype == "BF16") {
+        uint16_t b = 0; memcpy(&b, raw + idx * 2, 2);
+        uint32_t u = static_cast<uint32_t>(b) << 16;
+        float v = 0.0f; memcpy(&v, &u, 4); return v;
+    } else {
+        __half h; memcpy(&h, raw + idx * 2, 2);
+        return __half2float(h);
+    }
+}
+
+static bool has_any_matrix(const TensorStore& ts, const std::string& prefix) {
+    return ts.has(prefix + ".weight") || ts.has(prefix + ".qweight") ||
+           ts.has(prefix + ".weight_packed") || ts.has(prefix + ".tq2_packed") || ts.has(prefix);
+}
+
+/* Load matrix with optional TP=2 sharding (shard_mode: 0=none, 1=col-shard rows, 2=row-shard cols)
+ * and optional row sub-slice `sub_r0` (for fused qkv_proj & gate_up_proj across ALL codecs!) */
 static bool load_matrix(
     const TensorStore& ts, const std::string& prefix,
     uint32_t full_N, uint32_t full_K,
     uint32_t shard_mode, uint32_t tp_rank, uint32_t tp_ws,
-    uint32_t weight_mode, BeMatrix& out, uint64_t& total_bytes, bool allow_bias = true)
+    uint32_t weight_mode, BeMatrix& out, uint64_t& total_bytes, bool allow_bias = true,
+    uint32_t sub_r0 = 0)
 {
     uint32_t r0 = 0, n_loc = full_N, c0 = 0, k_loc = full_K;
     if (tp_ws == 2 && shard_mode == 1) { n_loc = full_N / 2; r0 = tp_rank * n_loc; }
     if (tp_ws == 2 && shard_mode == 2) { k_loc = full_K / 2; c0 = tp_rank * k_loc; }
+    const uint32_t base_r = sub_r0 + r0;
+
+    auto attach_optional_bias = [&]() {
+        if (allow_bias && ts.has(prefix + ".bias") && (shard_mode != 2 || tp_rank == 0)) {
+            float* db = nullptr;
+            uint32_t blen = 0;
+            load_vec_f32(ts, prefix + ".bias", &db, &blen, &total_bytes);
+            if (db && (base_r > 0 || n_loc < blen)) {
+                float* dsub = nullptr;
+                cudaMalloc(&dsub, n_loc * 4);
+                cudaMemcpy(dsub, db + base_r, n_loc * 4, cudaMemcpyDeviceToDevice);
+                cudaFree(db);
+                out.d_bias = dsub;
+            } else {
+                out.d_bias = db;
+            }
+        }
+    };
 
     /* 1. Check JANGH2 (tq2_packed + tq2_scales) */
     if (ts.has(prefix + ".tq2_packed")) {
@@ -558,37 +613,39 @@ static bool load_matrix(
             const uint32_t* src = reinterpret_cast<const uint32_t*>(raw.data());
             for (uint32_t r = 0; r < n_loc; ++r) {
                 memcpy(hw.data() + static_cast<size_t>(r) * loc_words,
-                       src + static_cast<size_t>(r0 + r) * full_words + word_off, loc_words * 4);
+                       src + static_cast<size_t>(base_r + r) * full_words + word_off, loc_words * 4);
             }
         } else {
-            uint64_t off = pw->data_off + static_cast<uint64_t>(r0) * full_words * 4;
+            uint64_t off = pw->data_off + static_cast<uint64_t>(base_r) * full_words * 4;
             if (!ts.read_slice(pw->file, off, hw.data(), hw.size() * 4)) return false;
         }
         std::vector<uint16_t> hs(n_loc);
-        if (!ts.read_slice(ps->file, ps->data_off + static_cast<uint64_t>(r0) * 2, hs.data(), n_loc * 2)) return false;
+        if (!ts.read_slice(ps->file, ps->data_off + static_cast<uint64_t>(base_r) * 2, hs.data(), n_loc * 2)) return false;
 
         out.kind = MAT_JANGH2; out.N = n_loc; out.K = k_loc; out.bits = bits; out.gs = 32; out.wpr = loc_words;
         cudaMalloc(&out.d_w, hw.size() * 4); cudaMemcpy(out.d_w, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice);
         cudaMalloc(&out.d_s, hs.size() * 2); cudaMemcpy(out.d_s, hs.data(), hs.size() * 2, cudaMemcpyHostToDevice);
         out.bytes = hw.size() * 4 + hs.size() * 2;
         total_bytes += out.bytes;
+        attach_optional_bias();
         return true;
     }
 
-    /* 2. Check JANG / MLX Affine (.weight U32 + .scales + .biases) */
+    /* 2. Check JANG / MLX Affine (.weight U32 + .scales [BF16/F16/F32] + .biases [BF16/F16/F32]) */
     if (ts.has(prefix + ".scales") && ts.has(prefix + ".biases") && ts.has(prefix + ".weight")) {
         const TensorEntry* pw = ts.get(prefix + ".weight");
         const TensorEntry* ps = ts.get(prefix + ".scales");
         const TensorEntry* pb = ts.get(prefix + ".biases");
         if (!pw || !ps || !pb || pw->dtype != "U32") return false;
-        uint32_t full_words = static_cast<uint32_t>(pw->shape[1]);
-        uint32_t full_g     = static_cast<uint32_t>(ps->shape[1]);
+        uint32_t full_words = static_cast<uint32_t>(pw->shape.back());
+        uint32_t full_g     = static_cast<uint32_t>(ps->shape.back());
         uint32_t bits = (full_words * 32u) / full_K;
         uint32_t gs   = full_K / full_g;
         uint32_t loc_words = (k_loc * bits) / 32u;
         uint32_t word_off  = (c0 * bits) / 32u;
         uint32_t loc_g     = k_loc / gs;
         uint32_t g_off     = c0 / gs;
+        const size_t sb_elem = (ps->dtype == "F32") ? 4u : 2u;
 
         std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * loc_words);
         std::vector<uint16_t> hs(static_cast<size_t>(n_loc) * loc_g);
@@ -600,40 +657,156 @@ static bool load_matrix(
                 !ts.read_tensor_host(prefix + ".scales", rs) ||
                 !ts.read_tensor_host(prefix + ".biases", rb)) return false;
             const uint32_t* sw = reinterpret_cast<const uint32_t*>(rw.data());
-            const uint16_t* ss = reinterpret_cast<const uint16_t*>(rs.data());
-            const uint16_t* sb = reinterpret_cast<const uint16_t*>(rb.data());
             for (uint32_t r = 0; r < n_loc; ++r) {
-                memcpy(hw.data() + static_cast<size_t>(r) * loc_words, sw + static_cast<size_t>(r0 + r) * full_words + word_off, loc_words * 4);
-                memcpy(hs.data() + static_cast<size_t>(r) * loc_g,     ss + static_cast<size_t>(r0 + r) * full_g + g_off, loc_g * 2);
-                memcpy(hb.data() + static_cast<size_t>(r) * loc_g,     sb + static_cast<size_t>(r0 + r) * full_g + g_off, loc_g * 2);
+                memcpy(hw.data() + static_cast<size_t>(r) * loc_words, sw + static_cast<size_t>(base_r + r) * full_words + word_off, loc_words * 4);
+                for (uint32_t g = 0; g < loc_g; ++g) {
+                    size_t si = static_cast<size_t>(base_r + r) * full_g + g_off + g;
+                    hs[static_cast<size_t>(r) * loc_g + g] = (ps->dtype == "BF16")
+                        ? reinterpret_cast<const uint16_t*>(rs.data())[si]
+                        : host_f32_to_bf16(host_elem_to_f32(rs.data(), ps->dtype, si));
+                    hb[static_cast<size_t>(r) * loc_g + g] = (pb->dtype == "BF16")
+                        ? reinterpret_cast<const uint16_t*>(rb.data())[si]
+                        : host_f32_to_bf16(host_elem_to_f32(rb.data(), pb->dtype, si));
+                }
             }
         } else {
-            if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(r0) * full_words * 4, hw.data(), hw.size() * 4)) return false;
-            if (!ts.read_slice(ps->file, ps->data_off + static_cast<uint64_t>(r0) * full_g * 2, hs.data(), hs.size() * 2)) return false;
-            if (!ts.read_slice(pb->file, pb->data_off + static_cast<uint64_t>(r0) * full_g * 2, hb.data(), hb.size() * 2)) return false;
+            if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * full_words * 4, hw.data(), hw.size() * 4)) return false;
+            if (ps->dtype == "BF16" && pb->dtype == "BF16") {
+                if (!ts.read_slice(ps->file, ps->data_off + static_cast<uint64_t>(base_r) * full_g * 2, hs.data(), hs.size() * 2)) return false;
+                if (!ts.read_slice(pb->file, pb->data_off + static_cast<uint64_t>(base_r) * full_g * 2, hb.data(), hb.size() * 2)) return false;
+            } else {
+                std::vector<uint8_t> rs(hs.size() * sb_elem), rb(hb.size() * ((pb->dtype == "F32") ? 4u : 2u));
+                if (!ts.read_slice(ps->file, ps->data_off + static_cast<uint64_t>(base_r) * full_g * sb_elem, rs.data(), rs.size())) return false;
+                if (!ts.read_slice(pb->file, pb->data_off + static_cast<uint64_t>(base_r) * full_g * ((pb->dtype == "F32") ? 4u : 2u), rb.data(), rb.size())) return false;
+                for (size_t i = 0; i < hs.size(); ++i) {
+                    hs[i] = host_f32_to_bf16(host_elem_to_f32(rs.data(), ps->dtype, i));
+                    hb[i] = host_f32_to_bf16(host_elem_to_f32(rb.data(), pb->dtype, i));
+                }
+            }
         }
         out.kind = MAT_JANG_AFFINE; out.N = n_loc; out.K = k_loc; out.bits = bits; out.gs = gs; out.wpr = loc_words;
         cudaMalloc(&out.d_w, hw.size() * 4); cudaMemcpy(out.d_w, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice);
         cudaMalloc(&out.d_s, hs.size() * 2); cudaMemcpy(out.d_s, hs.data(), hs.size() * 2, cudaMemcpyHostToDevice);
         cudaMalloc(&out.d_b, hb.size() * 2); cudaMemcpy(out.d_b, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice);
         out.bytes = hw.size() * 4 + hs.size() * 2 + hb.size() * 2;
-        if (allow_bias && ts.has(prefix + ".bias")) {
-            /* Slice bias if col-sharded, else only rank 0 applies on row-sharded */
-            if (shard_mode != 2 || tp_rank == 0) {
-                float* db = nullptr;
-                load_vec_f32(ts, prefix + ".bias", &db, nullptr, &total_bytes);
-                if (db && shard_mode == 1 && tp_ws == 2) {
-                    float* dsub = nullptr;
-                    cudaMalloc(&dsub, n_loc * 4);
-                    cudaMemcpy(dsub, db + r0, n_loc * 4, cudaMemcpyDeviceToDevice);
-                    cudaFree(db);
-                    out.d_bias = dsub;
-                } else {
-                    out.d_bias = db;
+        total_bytes += out.bytes;
+        attach_optional_bias();
+        return true;
+    }
+
+    /* 2b. Compressed-Tensors W8A16 pack-quantized (.weight_packed I32 [N, K/4] + .weight_scale [N, 1]) */
+    if (ts.has(prefix + ".weight_packed") && ts.has(prefix + ".weight_scale")) {
+        const TensorEntry* pw = ts.get(prefix + ".weight_packed");
+        const TensorEntry* ps = ts.get(prefix + ".weight_scale");
+        if (!pw || !ps || pw->shape.size() < 2) return false;
+        uint32_t full_words = static_cast<uint32_t>(pw->shape[1]);
+        uint32_t bits = (full_words * 32u) / full_K; /* 8-bit symmetric (+128) or 4-bit symmetric (+8) */
+        uint32_t loc_words = (k_loc * bits) / 32u;
+        uint32_t word_off  = (c0 * bits) / 32u;
+        uint32_t gs = ((k_loc % 128u) == 0u) ? 128u : (((k_loc % 64u) == 0u) ? 64u : (((k_loc % 32u) == 0u) ? 32u : 16u));
+        uint32_t loc_g = k_loc / gs;
+        float zp = (bits == 8u) ? 128.0f : 8.0f;
+
+        std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * loc_words);
+        if (shard_mode == 2 && tp_ws == 2) {
+            std::vector<uint8_t> rw;
+            if (!ts.read_tensor_host(prefix + ".weight_packed", rw)) return false;
+            const uint32_t* sw = reinterpret_cast<const uint32_t*>(rw.data());
+            for (uint32_t r = 0; r < n_loc; ++r) {
+                memcpy(hw.data() + static_cast<size_t>(r) * loc_words, sw + static_cast<size_t>(base_r + r) * full_words + word_off, loc_words * 4);
+            }
+        } else {
+            if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * full_words * 4, hw.data(), hw.size() * 4)) return false;
+        }
+        std::vector<uint8_t> rs;
+        if (!ts.read_tensor_host(prefix + ".weight_scale", rs)) return false;
+        uint32_t s_cols = (ps->shape.size() >= 2) ? static_cast<uint32_t>(ps->shape[1]) : 1u;
+        std::vector<uint16_t> hs(static_cast<size_t>(n_loc) * loc_g), hb(static_cast<size_t>(n_loc) * loc_g);
+        for (uint32_t r = 0; r < n_loc; ++r) {
+            for (uint32_t g = 0; g < loc_g; ++g) {
+                uint32_t sc_col = (s_cols > 1u) ? ((c0 + g * gs) * s_cols / full_K) : 0u;
+                float sc = host_elem_to_f32(rs.data(), ps->dtype, static_cast<size_t>(base_r + r) * s_cols + sc_col);
+                hs[static_cast<size_t>(r) * loc_g + g] = host_f32_to_bf16(sc);
+                hb[static_cast<size_t>(r) * loc_g + g] = host_f32_to_bf16(-zp * sc);
+            }
+        }
+        out.kind = MAT_JANG_AFFINE; out.N = n_loc; out.K = k_loc; out.bits = bits; out.gs = gs; out.wpr = loc_words;
+        cudaMalloc(&out.d_w, hw.size() * 4); cudaMemcpy(out.d_w, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice);
+        cudaMalloc(&out.d_s, hs.size() * 2); cudaMemcpy(out.d_s, hs.data(), hs.size() * 2, cudaMemcpyHostToDevice);
+        cudaMalloc(&out.d_b, hb.size() * 2); cudaMemcpy(out.d_b, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice);
+        out.bytes = hw.size() * 4 + hs.size() * 2 + hb.size() * 2;
+        total_bytes += out.bytes;
+        attach_optional_bias();
+        return true;
+    }
+
+    /* 2c. GPTQ-Int4 (.qweight [K/8, N]) & AWQ-Int4 (.qweight [K, N/8]) -> Repack to row-major MAT_JANG_AFFINE! */
+    if (ts.has(prefix + ".qweight") && ts.has(prefix + ".qzeros") && ts.has(prefix + ".scales")) {
+        const TensorEntry* pqw = ts.get(prefix + ".qweight");
+        const TensorEntry* pqz = ts.get(prefix + ".qzeros");
+        const TensorEntry* psc = ts.get(prefix + ".scales");
+        if (!pqw || !pqz || !psc || pqw->shape.size() != 2 || psc->shape.size() != 2) return false;
+        std::vector<uint8_t> rqw, rqz, rsc;
+        if (!ts.read_tensor_host(prefix + ".qweight", rqw) ||
+            !ts.read_tensor_host(prefix + ".qzeros", rqz) ||
+            !ts.read_tensor_host(prefix + ".scales", rsc)) return false;
+        const uint32_t* qw = reinterpret_cast<const uint32_t*>(rqw.data());
+        const uint32_t* qz = reinterpret_cast<const uint32_t*>(rqz.data());
+        const uint32_t tot_N = static_cast<uint32_t>(psc->shape[1]);
+        const uint32_t tot_G = static_cast<uint32_t>(psc->shape[0]);
+        const uint32_t gs = full_K / tot_G;
+        const bool is_awq = (pqw->shape[0] == full_K && pqw->shape[1] * 8ULL == tot_N);
+        constexpr uint32_t kAwqShift[8] = { 0u, 16u, 4u, 20u, 8u, 24u, 12u, 28u };
+
+        const uint32_t loc_words = k_loc / 8u;
+        const uint32_t loc_g = k_loc / gs;
+        const uint32_t g_off = c0 / gs;
+        std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * loc_words, 0u);
+        std::vector<uint16_t> hs(static_cast<size_t>(n_loc) * loc_g);
+        std::vector<uint16_t> hb(static_cast<size_t>(n_loc) * loc_g);
+
+        for (uint32_t r = 0; r < n_loc; ++r) {
+            const uint32_t n = base_r + r;
+            uint32_t* dst_row = hw.data() + static_cast<size_t>(r) * loc_words;
+            if (is_awq) {
+                const uint32_t nw = n >> 3u, nsh = kAwqShift[n & 7u];
+                const uint32_t n_words = tot_N >> 3u;
+                for (uint32_t c = 0; c < k_loc; ++c) {
+                    uint32_t k = c0 + c;
+                    uint32_t q4 = (qw[static_cast<size_t>(k) * n_words + nw] >> nsh) & 0xFu;
+                    dst_row[c >> 3u] |= (q4 << ((c & 7u) * 4u));
+                }
+                for (uint32_t g = 0; g < loc_g; ++g) {
+                    uint32_t fg = g_off + g;
+                    float sc = host_elem_to_f32(rsc.data(), psc->dtype, static_cast<size_t>(fg) * tot_N + n);
+                    uint32_t z = (qz[static_cast<size_t>(fg) * n_words + nw] >> nsh) & 0xFu;
+                    hs[static_cast<size_t>(r) * loc_g + g] = host_f32_to_bf16(sc);
+                    hb[static_cast<size_t>(r) * loc_g + g] = host_f32_to_bf16(-sc * static_cast<float>(z));
+                }
+            } else {
+                const uint32_t nw = n >> 3u, nsh = (n & 7u) * 4u;
+                const uint32_t n_words = tot_N >> 3u;
+                for (uint32_t c = 0; c < k_loc; ++c) {
+                    uint32_t k = c0 + c;
+                    uint32_t q4 = (qw[static_cast<size_t>(k >> 3u) * tot_N + n] >> ((k & 7u) * 4u)) & 0xFu;
+                    dst_row[c >> 3u] |= (q4 << ((c & 7u) * 4u));
+                }
+                for (uint32_t g = 0; g < loc_g; ++g) {
+                    uint32_t fg = g_off + g;
+                    float sc = host_elem_to_f32(rsc.data(), psc->dtype, static_cast<size_t>(fg) * tot_N + n);
+                    uint32_t z = ((qz[static_cast<size_t>(fg) * n_words + nw] >> nsh) + 1u) & 0xFu;
+                    hs[static_cast<size_t>(r) * loc_g + g] = host_f32_to_bf16(sc);
+                    hb[static_cast<size_t>(r) * loc_g + g] = host_f32_to_bf16(-sc * static_cast<float>(z));
                 }
             }
         }
+        out.kind = MAT_JANG_AFFINE; out.N = n_loc; out.K = k_loc; out.bits = 4u; out.gs = gs; out.wpr = loc_words;
+        cudaMalloc(&out.d_w, hw.size() * 4); cudaMemcpy(out.d_w, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice);
+        cudaMalloc(&out.d_s, hs.size() * 2); cudaMemcpy(out.d_s, hs.data(), hs.size() * 2, cudaMemcpyHostToDevice);
+        cudaMalloc(&out.d_b, hb.size() * 2); cudaMemcpy(out.d_b, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice);
+        out.bytes = hw.size() * 4 + hs.size() * 2 + hb.size() * 2;
         total_bytes += out.bytes;
+        attach_optional_bias();
         return true;
     }
 
@@ -642,9 +815,21 @@ static bool load_matrix(
     const TensorEntry* pw = ts.get(wname);
     if (!pw) return false;
 
-    if (pw->dtype == "GGUF_Q4_0" || pw->dtype == "GGUF_Q5_0" || pw->dtype == "GGUF_Q8_0" || pw->dtype == "GGUF_Q4_K" || pw->dtype == "GGUF_Q5_K" || pw->dtype == "GGUF_Q6_K") {
-        size_t qblk = (pw->dtype == "GGUF_Q4_0" || pw->dtype == "GGUF_Q5_0" || pw->dtype == "GGUF_Q8_0") ? 32 : 256;
-        size_t bsz  = (pw->dtype == "GGUF_Q4_0") ? 18 : ((pw->dtype == "GGUF_Q5_0") ? 22 : ((pw->dtype == "GGUF_Q8_0") ? 34 : ((pw->dtype == "GGUF_Q4_K") ? 144 : ((pw->dtype == "GGUF_Q5_K") ? 176 : 210))));
+    if (pw->dtype.rfind("GGUF_", 0) == 0) {
+        size_t qblk = 32, bsz = 18;
+        if (pw->dtype == "GGUF_Q4_0")      { qblk = 32;  bsz = 18;  out.kind = MAT_GGUF_Q4_0; }
+        else if (pw->dtype == "GGUF_Q4_1") { qblk = 32;  bsz = 20;  out.kind = MAT_GGUF_Q4_1; }
+        else if (pw->dtype == "GGUF_Q5_0") { qblk = 32;  bsz = 22;  out.kind = MAT_GGUF_Q5_0; }
+        else if (pw->dtype == "GGUF_Q5_1") { qblk = 32;  bsz = 24;  out.kind = MAT_GGUF_Q5_1; }
+        else if (pw->dtype == "GGUF_Q8_0") { qblk = 32;  bsz = 34;  out.kind = MAT_GGUF_Q8_0; }
+        else if (pw->dtype == "GGUF_IQ4_NL"){qblk = 32;  bsz = 18;  out.kind = MAT_GGUF_IQ4_NL; }
+        else if (pw->dtype == "GGUF_Q2_K") { qblk = 256; bsz = 84;  out.kind = MAT_GGUF_Q2_K; }
+        else if (pw->dtype == "GGUF_Q3_K") { qblk = 256; bsz = 110; out.kind = MAT_GGUF_Q3_K; }
+        else if (pw->dtype == "GGUF_Q4_K") { qblk = 256; bsz = 144; out.kind = MAT_GGUF_Q4_K; }
+        else if (pw->dtype == "GGUF_Q5_K") { qblk = 256; bsz = 176; out.kind = MAT_GGUF_Q5_K; }
+        else if (pw->dtype == "GGUF_Q6_K") { qblk = 256; bsz = 210; out.kind = MAT_GGUF_Q6_K; }
+        else return false;
+
         size_t row_bytes = (full_K / qblk) * bsz;
         std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * (k_loc / qblk) * bsz);
         if (shard_mode == 2 && tp_ws == 2) {
@@ -652,35 +837,15 @@ static bool load_matrix(
             if (!ts.read_tensor_host(wname, all)) return false;
             size_t loc_rb = (k_loc / qblk) * bsz, off_b = (c0 / qblk) * bsz;
             for (uint32_t r = 0; r < n_loc; ++r) {
-                memcpy(hw.data() + static_cast<size_t>(r) * loc_rb, all.data() + static_cast<size_t>(r0 + r) * row_bytes + off_b, loc_rb);
+                memcpy(hw.data() + static_cast<size_t>(r) * loc_rb, all.data() + static_cast<size_t>(base_r + r) * row_bytes + off_b, loc_rb);
             }
         } else {
-            if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(r0) * row_bytes, hw.data(), hw.size())) return false;
+            if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * row_bytes, hw.data(), hw.size())) return false;
         }
-        if (pw->dtype == "GGUF_Q4_0") out.kind = MAT_GGUF_Q4_0;
-        else if (pw->dtype == "GGUF_Q5_0") out.kind = MAT_GGUF_Q5_0;
-        else if (pw->dtype == "GGUF_Q8_0") out.kind = MAT_GGUF_Q8_0;
-        else if (pw->dtype == "GGUF_Q4_K") out.kind = MAT_GGUF_Q4_K;
-        else if (pw->dtype == "GGUF_Q5_K") out.kind = MAT_GGUF_Q5_K;
-        else out.kind = MAT_GGUF_Q6_K;
         out.N = n_loc; out.K = k_loc;
         cudaMalloc(&out.d_w, hw.size()); cudaMemcpy(out.d_w, hw.data(), hw.size(), cudaMemcpyHostToDevice);
         out.bytes = hw.size(); total_bytes += out.bytes;
-        if (allow_bias && ts.has(prefix + ".bias")) {
-            if (shard_mode != 2 || tp_rank == 0) {
-                float* db = nullptr;
-                load_vec_f32(ts, prefix + ".bias", &db, nullptr, &total_bytes);
-                if (db && shard_mode == 1 && tp_ws == 2) {
-                    float* dsub = nullptr;
-                    cudaMalloc(&dsub, n_loc * 4);
-                    cudaMemcpy(dsub, db + r0, n_loc * 4, cudaMemcpyDeviceToDevice);
-                    cudaFree(db);
-                    out.d_bias = dsub;
-                } else {
-                    out.d_bias = db;
-                }
-            }
-        }
+        attach_optional_bias();
         return true;
     }
 
@@ -688,11 +853,12 @@ static bool load_matrix(
         const std::string sname = ts.has(prefix + ".weight_scale_inv") ? (prefix + ".weight_scale_inv") : (prefix + ".weight_scale");
         const TensorEntry* ps = ts.get(sname);
         if (!ps) return false;
+        const uint32_t tot_N = static_cast<uint32_t>(pw->shape[0]);
         uint32_t s_rows = (ps->shape.size() >= 1) ? static_cast<uint32_t>(ps->shape[0]) : 1u;
         uint32_t s_cols = (ps->shape.size() >= 2) ? static_cast<uint32_t>(ps->shape[1]) : 1u;
-        uint32_t blk_n = (s_rows >= full_N) ? 1u : ((full_N + s_rows - 1u) / s_rows);
+        uint32_t blk_n = (s_rows >= tot_N) ? 1u : ((tot_N + s_rows - 1u) / s_rows);
         uint32_t blk_k = (s_cols == 1u) ? full_K : ((full_K + s_cols - 1u) / s_cols);
-        if (blk_n > 1u && blk_n < 128u && (full_N % 128u) == 0u) blk_n = 128u;
+        if (blk_n > 1u && blk_n < 128u && (tot_N % 128u) == 0u) blk_n = 128u;
         if (blk_k > 1u && blk_k < 128u && (full_K % 128u) == 0u) blk_k = 128u;
 
         std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * k_loc);
@@ -700,28 +866,21 @@ static bool load_matrix(
             std::vector<uint8_t> all;
             if (!ts.read_tensor_host(wname, all)) return false;
             for (uint32_t r = 0; r < n_loc; ++r) {
-                memcpy(hw.data() + static_cast<size_t>(r) * k_loc, all.data() + static_cast<size_t>(r0 + r) * full_K + c0, k_loc);
+                memcpy(hw.data() + static_cast<size_t>(r) * k_loc, all.data() + static_cast<size_t>(base_r + r) * full_K + c0, k_loc);
             }
         } else {
-            if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(r0) * full_K, hw.data(), hw.size())) return false;
+            if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * full_K, hw.data(), hw.size())) return false;
         }
         std::vector<uint8_t> sraw;
         if (!ts.read_tensor_host(sname, sraw)) return false;
-        std::vector<float> sf_all(static_cast<size_t>(s_rows) * s_cols);
-        if (ps->dtype == "F32") memcpy(sf_all.data(), sraw.data(), sf_all.size() * 4);
-        else if (ps->dtype == "BF16") {
-            const __nv_bfloat16* sp = reinterpret_cast<const __nv_bfloat16*>(sraw.data());
-            for (size_t i = 0; i < sf_all.size(); ++i) sf_all[i] = __bfloat162float(sp[i]);
-        } else if (ps->dtype == "F16") {
-            const __half* sp = reinterpret_cast<const __half*>(sraw.data());
-            for (size_t i = 0; i < sf_all.size(); ++i) sf_all[i] = __half2float(sp[i]);
-        }
-        uint32_t sr0 = r0 / blk_n, sc0 = c0 / blk_k;
+        uint32_t sr0 = base_r / blk_n, sc0 = c0 / blk_k;
         uint32_t sn_loc = (n_loc + blk_n - 1u) / blk_n, sk_loc = (k_loc + blk_k - 1u) / blk_k;
         std::vector<float> sf_loc(static_cast<size_t>(sn_loc) * sk_loc);
         for (uint32_t r = 0; r < sn_loc; ++r) {
             for (uint32_t c = 0; c < sk_loc; ++c) {
-                sf_loc[static_cast<size_t>(r) * sk_loc + c] = sf_all[static_cast<size_t>(sr0 + r) * s_cols + (sc0 + c)];
+                uint32_t sr_i = std::min(sr0 + r, s_rows - 1u);
+                uint32_t sc_i = std::min(sc0 + c, s_cols - 1u);
+                sf_loc[static_cast<size_t>(r) * sk_loc + c] = host_elem_to_f32(sraw.data(), ps->dtype, static_cast<size_t>(sr_i) * s_cols + sc_i);
             }
         }
         out.kind = MAT_BLOCK_FP8; out.N = n_loc; out.K = k_loc; out.bits = blk_n; out.gs = blk_k;
@@ -729,15 +888,7 @@ static bool load_matrix(
         cudaMalloc(&out.d_s, sf_loc.size() * 4); cudaMemcpy(out.d_s, sf_loc.data(), sf_loc.size() * 4, cudaMemcpyHostToDevice);
         out.bytes = hw.size() + sf_loc.size() * 4;
         total_bytes += out.bytes;
-        if (allow_bias && ts.has(prefix + ".bias") && (shard_mode != 2 || tp_rank == 0)) {
-            float* db = nullptr;
-            load_vec_f32(ts, prefix + ".bias", &db, nullptr, &total_bytes);
-            if (db && shard_mode == 1 && tp_ws == 2) {
-                float* dsub = nullptr; cudaMalloc(&dsub, n_loc * 4);
-                cudaMemcpy(dsub, db + r0, n_loc * 4, cudaMemcpyDeviceToDevice);
-                cudaFree(db); out.d_bias = dsub;
-            } else out.d_bias = db;
-        }
+        attach_optional_bias();
         return true;
     }
 
@@ -749,16 +900,14 @@ static bool load_matrix(
         std::vector<uint8_t> all;
         if (!ts.read_tensor_host(wname, all)) return false;
         for (uint32_t r = 0; r < n_loc; ++r) {
-            memcpy(hw.data() + static_cast<size_t>(r) * loc_rb, all.data() + static_cast<size_t>(r0 + r) * row_bytes + c0 * elem_sz, loc_rb);
+            memcpy(hw.data() + static_cast<size_t>(r) * loc_rb, all.data() + static_cast<size_t>(base_r + r) * row_bytes + c0 * elem_sz, loc_rb);
         }
     } else {
-        if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(r0) * row_bytes, hw.data(), hw.size())) return false;
+        if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * row_bytes, hw.data(), hw.size())) return false;
     }
 
     out.N = n_loc; out.K = k_loc;
-    /* Keep narrow router matrices (n_loc <= 512) in full BF16 to preserve exact expert routing */
     if (pw->dtype == "BF16" && weight_mode == BE_WEIGHT_BF12 && (k_loc % 8u) == 0u && n_loc > 512u) {
-        /* Auto-pack BF16 -> Lossless BF12 (1.5 B/param, +35-43% decode BW on GB10!) */
         __nv_bfloat16* d_tmp = nullptr;
         cudaMalloc(&d_tmp, hw.size());
         cudaMemcpy(d_tmp, hw.data(), hw.size(), cudaMemcpyHostToDevice);
@@ -776,21 +925,7 @@ static bool load_matrix(
         cudaMemcpy(out.d_w, hw.data(), hw.size(), cudaMemcpyHostToDevice);
         out.bytes = hw.size();
     }
-    if (allow_bias && ts.has(prefix + ".bias")) {
-        if (shard_mode != 2 || tp_rank == 0) {
-            float* db = nullptr;
-            load_vec_f32(ts, prefix + ".bias", &db, nullptr, &total_bytes);
-            if (db && shard_mode == 1 && tp_ws == 2) {
-                float* dsub = nullptr;
-                cudaMalloc(&dsub, n_loc * 4);
-                cudaMemcpy(dsub, db + r0, n_loc * 4, cudaMemcpyDeviceToDevice);
-                cudaFree(db);
-                out.d_bias = dsub;
-            } else {
-                out.d_bias = db;
-            }
-        }
-    }
+    attach_optional_bias();
     total_bytes += out.bytes;
     return true;
 }
@@ -805,6 +940,8 @@ struct CausalLayer {
     bool is_sliding = false;
     float rope_theta = 10000.0f;
     float rope_scale = 1.0f;
+    float rope_mscale = 1.0f;
+    float* d_rope_inv_freq = nullptr;
     uint32_t window = 0;
 
     /* Norms */
@@ -834,14 +971,20 @@ struct CausalLayer {
 
     /* Dense MLP or MoE */
     bool is_moe = false;
+    bool moe_use_sigmoid = false;
     BeMatrix gate_proj, up_proj, down_proj;
     BeMatrix moe_router;
+    float* d_expert_bias = nullptr;
     std::vector<BeMatrix> exp_gate, exp_up, exp_down;
     void** d_exp_gate_w = nullptr;
     void** d_exp_up_w = nullptr;
     void** d_exp_down_w = nullptr;
+    /* Contiguous 3D GPU buffers for 4/6/8-bit Quantized Sparse MoE (switch_mlp & packed experts) */
+    uint32_t *d_moe_gate_q = nullptr, *d_moe_up_q = nullptr, *d_moe_down_q = nullptr;
+    uint16_t *d_moe_gate_s = nullptr, *d_moe_up_s = nullptr, *d_moe_down_s = nullptr;
+    uint16_t *d_moe_gate_b = nullptr, *d_moe_up_b = nullptr, *d_moe_down_b = nullptr;
     MatKind moe_exp_kind = MAT_NONE;
-    uint32_t moe_inter_loc = 0;
+    uint32_t moe_inter_loc = 0, moe_bits = 0, moe_gs = 0, moe_gu_wpr = 0, moe_dn_wpr = 0;
 
     /* KV Cache (per-layer, allocated according to kv_mode) */
     void* d_k_cache = nullptr;
@@ -887,9 +1030,12 @@ struct be_engine {
     float rms_eps = 1e-5f;
     float post_norm_eps = 1e-5f;
     float attn_scale_mult = 1.0f;
+    float direct_attn_scale = 0.0f;
+    float residual_mult = 1.0f;
     float attn_softcap = 0.0f;
     float final_softcap = 0.0f;
     float output_mult = 1.0f;
+    bool can_graph_decode = true;
     uint32_t mlp_act = 0; /* 0=SwiGLU, 1=GeGLU, 2=ClampedSwiGLU */
     uint32_t rope_dim = 0;
     uint32_t q_heads_loc = 0, kv_heads_loc = 0, inter_loc = 0;
@@ -919,6 +1065,7 @@ struct be_engine {
     float *d_x = nullptr, *d_norm = nullptr, *d_q = nullptr, *d_k = nullptr, *d_v = nullptr;
     float *d_agate = nullptr, *d_attn = nullptr, *d_o = nullptr;
     float *d_gate = nullptr, *d_up = nullptr, *d_act = nullptr, *d_down = nullptr;
+    float *d_xhad = nullptr;
     float *d_logits = nullptr, *d_moe_logits = nullptr, *d_moe_w = nullptr;
     int32_t *d_moe_ids = nullptr;
     __nv_bfloat16 *d_bf16_x = nullptr, *d_bf16_w = nullptr, *d_bf16_y = nullptr;
@@ -1026,19 +1173,35 @@ static void run_linear(
                 d_x, d_y, M, w.N, w.K, w.bits, w.gs, w.wpr);
             break;
         case MAT_JANGH2:
+            k_eng_fwht32_rows<<<dim3(w.K >> 5u, M), 32, 0, e->stream>>>(d_x, e->d_xhad, M, w.K);
             k_eng_gemv_jangh2<<<grid, 128, 0, e->stream>>>(
                 reinterpret_cast<const uint32_t*>(w.d_w),
                 reinterpret_cast<const __half*>(w.d_s),
-                d_x, d_y, M, w.N, w.K, w.wpr);
+                e->d_xhad, d_y, M, w.N, w.K, w.wpr);
             break;
         case MAT_GGUF_Q4_0:
             k_eng_gemv_gguf_q4_0<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ40*>(w.d_w), d_x, d_y, M, w.N, w.K);
             break;
+        case MAT_GGUF_Q4_1:
+            k_eng_gemv_gguf_q4_1<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ41*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            break;
         case MAT_GGUF_Q5_0:
             k_eng_gemv_gguf_q5_0<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ50*>(w.d_w), d_x, d_y, M, w.N, w.K);
             break;
+        case MAT_GGUF_Q5_1:
+            k_eng_gemv_gguf_q5_1<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ51*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            break;
         case MAT_GGUF_Q8_0:
             k_eng_gemv_gguf_q8_0<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ80*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            break;
+        case MAT_GGUF_IQ4_NL:
+            k_eng_gemv_gguf_iq4_nl<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufIQ4NL*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            break;
+        case MAT_GGUF_Q2_K:
+            k_eng_gemv_gguf_q2_k<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ2K*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            break;
+        case MAT_GGUF_Q3_K:
+            k_eng_gemv_gguf_q3_k<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ3K*>(w.d_w), d_x, d_y, M, w.N, w.K);
             break;
         case MAT_GGUF_Q4_K:
             k_eng_gemv_gguf_q4_k<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ4K*>(w.d_w), d_x, d_y, M, w.N, w.K);
@@ -1072,7 +1235,9 @@ static void forward_causal_internal(
     const uint32_t H = e->info.hidden_size;
     const uint32_t HD = e->info.head_dim;
     const uint32_t max_seq = e->opts.max_seq_len;
-    const float attn_scale = e->attn_scale_mult / sqrtf(static_cast<float>(HD));
+    const float attn_scale = (e->direct_attn_scale > 0.0f)
+        ? e->direct_attn_scale
+        : (e->attn_scale_mult / sqrtf(static_cast<float>(HD)));
 
     /* 1. Embedding lookup */
     if (e->embed_tokens.kind == MAT_JANG_AFFINE) {
@@ -1080,7 +1245,7 @@ static void forward_causal_internal(
             reinterpret_cast<const uint32_t*>(e->embed_tokens.d_w),
             reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_s),
             reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_b),
-            d_ids, e->d_x, M, H, e->embed_tokens.bits, e->embed_tokens.gs, e->embed_tokens.wpr);
+            d_ids, e->d_x, M, H, e->embed_tokens.bits, e->embed_tokens.gs, e->embed_tokens.wpr, e->embed_scale);
     } else if (e->embed_tokens.kind == MAT_GGUF_Q4_0 || e->embed_tokens.kind == MAT_GGUF_Q8_0) {
         /* Host/device fallback: dequantize selected embedding rows using 1-hot or dedicated kernel;
          * for GGUF we keep embed_tokens as F32/BF16/F16 or dequantized F32 on load! */
@@ -1155,12 +1320,14 @@ static void forward_causal_internal(
                         e->d_k, L.d_k_norm, M, e->kv_heads_loc, HD, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
                 }
             }
-            if (L.rope_theta > 0.0f) {
+            if (L.rope_theta > 0.0f || L.d_rope_inv_freq) {
                 uint32_t rdim = e->rope_dim ? e->rope_dim : HD;
                 k_eng_rope_rows<<<dim3(e->q_heads_loc, M), 128, 0, e->stream>>>(
-                    e->d_q, M, e->q_heads_loc, HD, rdim, start_pos, d_start_pos, L.rope_theta, L.rope_scale, 0u);
+                    e->d_q, L.d_rope_inv_freq, M, e->q_heads_loc, HD, rdim, start_pos, d_start_pos,
+                    L.rope_theta, L.rope_scale, L.rope_mscale, 0u);
                 k_eng_rope_rows<<<dim3(e->kv_heads_loc, M), 128, 0, e->stream>>>(
-                    e->d_k, M, e->kv_heads_loc, HD, rdim, start_pos, d_start_pos, L.rope_theta, L.rope_scale, 0u);
+                    e->d_k, L.d_rope_inv_freq, M, e->kv_heads_loc, HD, rdim, start_pos, d_start_pos,
+                    L.rope_theta, L.rope_scale, L.rope_mscale, 0u);
             }
 
             /* Append K/V and run SDPA (+ fused inline sigmoid gate!) in active KV mode */
@@ -1206,22 +1373,24 @@ static void forward_causal_internal(
             be_roce_allreduce_f32(e->roce, e->d_o, static_cast<size_t>(M) * H, e->stream);
         }
 
-        /* Residual #1 + Pre-FF Norm (handles both standard 2-norm & Gemma/Muse 4-norm sandwich!) */
+        /* Residual #1 + Pre-FF Norm (Fused single-pass Add+RMSNorm!) */
         if (e->has_sandwich_norm && L.d_post_attn_norm && L.d_pre_ff_norm) {
             k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_o, L.d_post_attn_norm, e->d_o, M, H, e->post_norm_eps, e->rmsnorm_unit_offset ? 1u : 0u);
-            k_eng_add_f32<<<static_cast<unsigned>((static_cast<size_t>(M) * H + 255) / 256), 256, 0, e->stream>>>(e->d_x, e->d_o, static_cast<size_t>(M) * H);
-            k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_x, L.d_pre_ff_norm, e->d_norm, M, H, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
+            k_eng_add_rmsnorm_rows<<<M, 256, 0, e->stream>>>(
+                e->d_x, e->d_o, L.d_pre_ff_norm, e->d_norm, M, H, e->residual_mult, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
         } else {
-            k_eng_add_f32<<<static_cast<unsigned>((static_cast<size_t>(M) * H + 255) / 256), 256, 0, e->stream>>>(e->d_x, e->d_o, static_cast<size_t>(M) * H);
-            k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_x, L.d_post_attn_norm, e->d_norm, M, H, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
+            k_eng_add_rmsnorm_rows<<<M, 256, 0, e->stream>>>(
+                e->d_x, e->d_o, L.d_post_attn_norm, e->d_norm, M, H, e->residual_mult, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
         }
 
         /* MLP / Sparse MoE */
-        if (L.is_moe && !L.exp_gate.empty()) {
-            const bool gpu_moe_fast = (L.d_exp_gate_w && L.d_exp_up_w && L.d_exp_down_w) &&
-                                      (L.moe_exp_kind == MAT_BF16 || L.moe_exp_kind == MAT_BF12) &&
-                                      ((H & 7u) == 0u) && ((L.moe_inter_loc & 7u) == 0u);
-            if (gpu_moe_fast) {
+        if (L.is_moe) {
+            const bool gpu_moe_dense = (L.d_exp_gate_w && L.d_exp_up_w && L.d_exp_down_w) &&
+                                       (L.moe_exp_kind == MAT_BF16 || L.moe_exp_kind == MAT_BF12) &&
+                                       ((H & 7u) == 0u) && ((L.moe_inter_loc & 7u) == 0u);
+            const bool gpu_moe_affine = (L.d_moe_gate_q && L.d_moe_up_q && L.d_moe_down_q) &&
+                                        (L.moe_exp_kind == MAT_JANG_AFFINE);
+            if (gpu_moe_dense || gpu_moe_affine) {
                 /* Zero-Host-Sync GPU-Resident Sparse MoE (100% CUDA-Graph-Capturable! 3 launches/layer total!) */
                 uint32_t ei = L.moe_inter_loc;
                 dim3 g_gu((ei + 3u) / 4u, e->info.top_k);
@@ -1235,17 +1404,27 @@ static void forward_causal_internal(
                     if (can_fuse_router) {
                         uint32_t rfmt = (L.moe_router.kind == MAT_BF16) ? 1u : ((L.moe_router.kind == MAT_BF12) ? 2u : 0u);
                         k_eng_moe_fused_router_topk<<<1, 256, 0, e->stream>>>(
-                            L.moe_router.d_w, L.moe_router.d_bias, xm, e->d_moe_ids, e->d_moe_w,
+                            L.moe_router.d_w, L.moe_router.d_bias, L.d_expert_bias, xm, e->d_moe_ids, e->d_moe_w,
                             e->info.num_experts, H, e->info.top_k,
-                            rfmt, e->moe_norm_topk ? 1u : 0u);
+                            rfmt, e->moe_norm_topk ? 1u : 0u, L.moe_use_sigmoid ? 1u : 0u);
                     } else {
                         run_linear(e, L.moe_router, xm, e->d_moe_logits, 1u);
                         k_spark_moe_route<<<1, 256, 0, e->stream>>>(MoeRouteDesc{
-                            e->d_moe_logits, nullptr, e->d_moe_ids, e->d_moe_w,
-                            e->info.num_experts, e->info.top_k, e->moe_norm_topk ? 0u : 2u, 1.0f
+                            e->d_moe_logits, L.d_expert_bias, e->d_moe_ids, e->d_moe_w,
+                            e->info.num_experts, e->info.top_k, L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f
                         });
                     }
-                    if (L.moe_exp_kind == MAT_BF12) {
+                    if (gpu_moe_affine) {
+                        k_eng_moe_fused_gate_up_act_affine<<<g_gu, 128, 0, e->stream>>>(
+                            L.d_moe_gate_q, reinterpret_cast<const __nv_bfloat16*>(L.d_moe_gate_s), reinterpret_cast<const __nv_bfloat16*>(L.d_moe_gate_b),
+                            L.d_moe_up_q,   reinterpret_cast<const __nv_bfloat16*>(L.d_moe_up_s),   reinterpret_cast<const __nv_bfloat16*>(L.d_moe_up_b),
+                            e->d_moe_ids, xm, e->d_act, e->info.top_k, ei, H,
+                            L.moe_bits, L.moe_gs, L.moe_gu_wpr, e->mlp_act, 10.0f);
+                        k_eng_moe_down_weighted_affine<<<g_dn, 128, 0, e->stream>>>(
+                            L.d_moe_down_q, reinterpret_cast<const __nv_bfloat16*>(L.d_moe_down_s), reinterpret_cast<const __nv_bfloat16*>(L.d_moe_down_b),
+                            e->d_moe_ids, e->d_moe_w, e->d_act, ym, e->info.top_k, H, ei,
+                            L.moe_bits, L.moe_gs, L.moe_dn_wpr);
+                    } else if (L.moe_exp_kind == MAT_BF12) {
                         k_eng_moe_fused_gate_up_act_bf12<<<g_gu, 128, 0, e->stream>>>(
                             L.d_exp_gate_w, L.d_exp_up_w, e->d_moe_ids, xm, e->d_act,
                             e->info.top_k, ei, H, e->mlp_act, 10.0f);
@@ -1262,15 +1441,15 @@ static void forward_causal_internal(
                     }
                 }
             } else {
-                /* Generic fallback for heterogeneous/quantized MoE experts */
+                /* Generic fallback for heterogeneous MoE experts */
                 cudaMemsetAsync(e->d_down, 0, static_cast<size_t>(M) * H * 4, e->stream);
                 for (uint32_t m = 0; m < M; ++m) {
                     run_linear(e, L.moe_router, e->d_norm + static_cast<size_t>(m) * H, e->d_moe_logits, 1u);
                     k_spark_moe_route<<<1, 256, 0, e->stream>>>(MoeRouteDesc{
-                        e->d_moe_logits, nullptr, e->d_moe_ids, e->d_moe_w,
-                        e->info.num_experts, e->info.top_k, e->moe_norm_topk ? 0u : 2u, 1.0f
+                        e->d_moe_logits, L.d_expert_bias, e->d_moe_ids, e->d_moe_w,
+                        e->info.num_experts, e->info.top_k, L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f
                     });
-                    int32_t h_ids[16]; float h_wts[16];
+                    int32_t h_ids[32]; float h_wts[32];
                     cudaStreamSynchronize(e->stream);
                     cudaMemcpy(h_ids, e->d_moe_ids, e->info.top_k * 4, cudaMemcpyDeviceToHost);
                     cudaMemcpy(h_wts, e->d_moe_w, e->info.top_k * 4, cudaMemcpyDeviceToHost);
@@ -1287,14 +1466,13 @@ static void forward_causal_internal(
                 }
             }
         } else {
-            /* Fused single-pass Gate + Up + Activation on decode (M < 8) -> reads d_norm ONCE,
-             * eliminates d_gate/d_up DRAM traffic & 2 launches/layer (104 launches/tok on 52L)! */
+            /* Fused single-pass Gate + Up + Activation on decode (M < 8) */
             const bool can_fuse = (M < 8u) && (L.gate_proj.kind == L.up_proj.kind) &&
                                   !L.gate_proj.d_bias && !L.up_proj.d_bias &&
                                   (L.gate_proj.N == L.up_proj.N) && (L.gate_proj.K == L.up_proj.K) &&
                                   (L.gate_proj.bits == L.up_proj.bits) && (L.gate_proj.gs == L.up_proj.gs);
+            dim3 fg((L.gate_proj.N + 3u) / 4u, M);
             if (can_fuse && L.gate_proj.kind == MAT_JANG_AFFINE) {
-                dim3 fg((L.gate_proj.N + 3u) / 4u, M);
                 k_eng_fused_gate_up_act_jang_affine<<<fg, 128, 0, e->stream>>>(
                     reinterpret_cast<const uint32_t*>(L.gate_proj.d_w),
                     reinterpret_cast<const __nv_bfloat16*>(L.gate_proj.d_s),
@@ -1304,28 +1482,51 @@ static void forward_causal_internal(
                     reinterpret_cast<const __nv_bfloat16*>(L.up_proj.d_b),
                     e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K,
                     L.gate_proj.bits, L.gate_proj.gs, L.gate_proj.wpr, e->mlp_act, 10.0f);
+            } else if (can_fuse && L.gate_proj.kind == MAT_JANGH2 && (L.gate_proj.K & 31u) == 0u) {
+                k_eng_fwht32_rows<<<dim3(L.gate_proj.K >> 5u, M), 32, 0, e->stream>>>(e->d_norm, e->d_xhad, M, L.gate_proj.K);
+                k_eng_fused_gate_up_act_jangh2<<<fg, 128, 0, e->stream>>>(
+                    reinterpret_cast<const uint32_t*>(L.gate_proj.d_w), reinterpret_cast<const __half*>(L.gate_proj.d_s),
+                    reinterpret_cast<const uint32_t*>(L.up_proj.d_w),   reinterpret_cast<const __half*>(L.up_proj.d_s),
+                    e->d_xhad, e->d_act, M, L.gate_proj.N, L.gate_proj.K, L.gate_proj.wpr, e->mlp_act, 10.0f);
             } else if (can_fuse && L.gate_proj.kind == MAT_BF16 && (L.gate_proj.K & 7u) == 0u) {
-                dim3 fg((L.gate_proj.N + 3u) / 4u, M);
                 k_eng_fused_gate_up_act_bf16<<<fg, 128, 0, e->stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(L.gate_proj.d_w),
                     reinterpret_cast<const __nv_bfloat16*>(L.up_proj.d_w),
                     e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, e->mlp_act, 10.0f);
             } else if (can_fuse && L.gate_proj.kind == MAT_BF12 && (L.gate_proj.K & 7u) == 0u) {
-                dim3 fg((L.gate_proj.N + 3u) / 4u, M);
                 k_eng_fused_gate_up_act_bf12<<<fg, 128, 0, e->stream>>>(
                     reinterpret_cast<const uint32_t*>(L.gate_proj.d_w),
                     reinterpret_cast<const uint32_t*>(L.up_proj.d_w),
                     e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, e->mlp_act, 10.0f);
             } else if (can_fuse && L.gate_proj.kind == MAT_BLOCK_FP8 && (L.gate_proj.K & 15u) == 0u) {
-                dim3 fg((L.gate_proj.N + 3u) / 4u, M);
                 k_eng_fused_gate_up_act_block_fp8<<<fg, 128, 0, e->stream>>>(
                     reinterpret_cast<const uint8_t*>(L.gate_proj.d_w), reinterpret_cast<const float*>(L.gate_proj.d_s),
                     reinterpret_cast<const uint8_t*>(L.up_proj.d_w), reinterpret_cast<const float*>(L.up_proj.d_s),
                     e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, L.gate_proj.bits, L.gate_proj.gs, e->mlp_act, 10.0f);
+            } else if (can_fuse && L.gate_proj.kind == MAT_GGUF_Q4_K) {
+                k_eng_fused_gate_up_act_gguf_q4_k<<<fg, 128, 0, e->stream>>>(
+                    reinterpret_cast<const EngGgufQ4K*>(L.gate_proj.d_w), reinterpret_cast<const EngGgufQ4K*>(L.up_proj.d_w),
+                    e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, e->mlp_act, 10.0f);
+            } else if (can_fuse && L.gate_proj.kind == MAT_GGUF_Q6_K) {
+                k_eng_fused_gate_up_act_gguf_q6_k<<<fg, 128, 0, e->stream>>>(
+                    reinterpret_cast<const EngGgufQ6K*>(L.gate_proj.d_w), reinterpret_cast<const EngGgufQ6K*>(L.up_proj.d_w),
+                    e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, e->mlp_act, 10.0f);
+            } else if (can_fuse && L.gate_proj.kind == MAT_GGUF_IQ4_NL) {
+                k_eng_fused_gate_up_act_gguf_iq4_nl<<<fg, 128, 0, e->stream>>>(
+                    reinterpret_cast<const EngGgufIQ4NL*>(L.gate_proj.d_w), reinterpret_cast<const EngGgufIQ4NL*>(L.up_proj.d_w),
+                    e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, e->mlp_act, 10.0f);
+            } else if (can_fuse && L.gate_proj.kind == MAT_GGUF_Q4_0) {
+                k_eng_fused_gate_up_act_gguf_q4_0<<<fg, 128, 0, e->stream>>>(
+                    reinterpret_cast<const EngGgufQ40*>(L.gate_proj.d_w), reinterpret_cast<const EngGgufQ40*>(L.up_proj.d_w),
+                    e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, e->mlp_act, 10.0f);
+            } else if (can_fuse && L.gate_proj.kind == MAT_GGUF_Q8_0) {
+                k_eng_fused_gate_up_act_gguf_q8_0<<<fg, 128, 0, e->stream>>>(
+                    reinterpret_cast<const EngGgufQ80*>(L.gate_proj.d_w), reinterpret_cast<const EngGgufQ80*>(L.up_proj.d_w),
+                    e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, e->mlp_act, 10.0f);
             } else {
                 run_linear(e, L.gate_proj, e->d_norm, e->d_gate, M);
                 run_linear(e, L.up_proj,   e->d_norm, e->d_up, M);
-                size_t mid = static_cast<size_t>(M) * e->inter_loc;
+                size_t mid = static_cast<size_t>(M) * L.gate_proj.N;
                 k_eng_mlp_act_f32<<<static_cast<unsigned>((mid + 255) / 256), 256, 0, e->stream>>>(
                     e->d_gate, e->d_up, e->d_act, mid, e->mlp_act, 10.0f);
             }
@@ -1340,7 +1541,8 @@ static void forward_causal_internal(
         if (e->has_sandwich_norm && L.d_post_ff_norm) {
             k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_down, L.d_post_ff_norm, e->d_down, M, H, e->post_norm_eps, e->rmsnorm_unit_offset ? 1u : 0u);
         }
-        k_eng_add_f32<<<static_cast<unsigned>((static_cast<size_t>(M) * H + 255) / 256), 256, 0, e->stream>>>(e->d_x, e->d_down, static_cast<size_t>(M) * H);
+        k_eng_add_scaled_f32<<<static_cast<unsigned>((static_cast<size_t>(M) * H + 255) / 256), 256, 0, e->stream>>>(
+            e->d_x, e->d_down, e->residual_mult, static_cast<size_t>(M) * H);
     }
 
     /* 3. Final RMSNorm + LM Head on last row */
@@ -1420,21 +1622,40 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         e->kv_heads_loc = std::max(1u, e->info.num_kv_heads / e->opts.tp_world_size);
         e->inter_loc = e->info.intermediate_size / e->opts.tp_world_size;
 
-        /* Load GGUF embed_tokens (dequant Q4_0/Q5_0/Q8_0/Q4_K/Q5_K/Q6_K -> F32 for fast O(1) gather) */
-        if (emb && (emb->dtype == "GGUF_Q4_0" || emb->dtype == "GGUF_Q5_0" || emb->dtype == "GGUF_Q8_0" || emb->dtype == "GGUF_Q4_K" || emb->dtype == "GGUF_Q5_K" || emb->dtype == "GGUF_Q6_K")) {
+        /* Load GGUF embed_tokens (dequant any GGUF quantized type -> F32 for fast O(1) gather) */
+        if (emb && emb->dtype.rfind("GGUF_", 0) == 0) {
+            static constexpr int8_t kHostIq4Nl[16] = { -127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113 };
             std::vector<uint8_t> raw;
             ts.read_tensor_host("token_embd.weight", raw);
-            std::vector<float> ef32(static_cast<size_t>(e->info.vocab_size) * e->info.hidden_size);
-            if (emb->dtype == "GGUF_Q4_0" || emb->dtype == "GGUF_Q5_0" || emb->dtype == "GGUF_Q8_0") {
-                uint32_t bpr = e->info.hidden_size / 32u;
+            const uint32_t H = e->info.hidden_size;
+            std::vector<float> ef32(static_cast<size_t>(e->info.vocab_size) * H);
+            if (emb->dtype == "GGUF_Q4_0" || emb->dtype == "GGUF_Q4_1" || emb->dtype == "GGUF_Q5_0" ||
+                emb->dtype == "GGUF_Q5_1" || emb->dtype == "GGUF_Q8_0" || emb->dtype == "GGUF_IQ4_NL") {
+                uint32_t bpr = H / 32u;
                 for (uint32_t r = 0; r < e->info.vocab_size; ++r) {
                     for (uint32_t b = 0; b < bpr; ++b) {
+                        size_t base = static_cast<size_t>(r) * H + b * 32u;
                         if (emb->dtype == "GGUF_Q4_0") {
                             const EngGgufQ40* bk = reinterpret_cast<const EngGgufQ40*>(raw.data()) + (size_t)r * bpr + b;
                             __half dh; memcpy(&dh, &bk->d, 2); float sc = __half2float(dh);
                             for (uint32_t j = 0; j < 16; ++j) {
-                                ef32[(size_t)r * e->info.hidden_size + b * 32 + j]      = ((int)(bk->qs[j] & 15u) - 8) * sc;
-                                ef32[(size_t)r * e->info.hidden_size + b * 32 + j + 16] = ((int)(bk->qs[j] >> 4u) - 8) * sc;
+                                ef32[base + j]      = ((int)(bk->qs[j] & 15u) - 8) * sc;
+                                ef32[base + j + 16] = ((int)(bk->qs[j] >> 4u) - 8) * sc;
+                            }
+                        } else if (emb->dtype == "GGUF_IQ4_NL") {
+                            const EngGgufIQ4NL* bk = reinterpret_cast<const EngGgufIQ4NL*>(raw.data()) + (size_t)r * bpr + b;
+                            __half dh; memcpy(&dh, &bk->d, 2); float sc = __half2float(dh);
+                            for (uint32_t j = 0; j < 16; ++j) {
+                                ef32[base + j]      = static_cast<float>(kHostIq4Nl[bk->qs[j] & 15u]) * sc;
+                                ef32[base + j + 16] = static_cast<float>(kHostIq4Nl[bk->qs[j] >> 4u]) * sc;
+                            }
+                        } else if (emb->dtype == "GGUF_Q4_1") {
+                            const EngGgufQ41* bk = reinterpret_cast<const EngGgufQ41*>(raw.data()) + (size_t)r * bpr + b;
+                            __half dh, mh; memcpy(&dh, &bk->d, 2); memcpy(&mh, &bk->m, 2);
+                            float sc = __half2float(dh), mn = __half2float(mh);
+                            for (uint32_t j = 0; j < 16; ++j) {
+                                ef32[base + j]      = (bk->qs[j] & 15u) * sc + mn;
+                                ef32[base + j + 16] = (bk->qs[j] >> 4u) * sc + mn;
                             }
                         } else if (emb->dtype == "GGUF_Q5_0") {
                             const EngGgufQ50* bk = reinterpret_cast<const EngGgufQ50*>(raw.data()) + (size_t)r * bpr + b;
@@ -1443,13 +1664,54 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                             for (uint32_t j = 0; j < 16; ++j) {
                                 uint32_t lo = (bk->qs[j] & 15u) | (((qh >> j) & 1u) << 4u);
                                 uint32_t hi = (bk->qs[j] >> 4u) | (((qh >> (j + 16u)) & 1u) << 4u);
-                                ef32[(size_t)r * e->info.hidden_size + b * 32 + j]      = ((int)lo - 16) * sc;
-                                ef32[(size_t)r * e->info.hidden_size + b * 32 + j + 16] = ((int)hi - 16) * sc;
+                                ef32[base + j]      = ((int)lo - 16) * sc;
+                                ef32[base + j + 16] = ((int)hi - 16) * sc;
+                            }
+                        } else if (emb->dtype == "GGUF_Q5_1") {
+                            const EngGgufQ51* bk = reinterpret_cast<const EngGgufQ51*>(raw.data()) + (size_t)r * bpr + b;
+                            __half dh, mh; memcpy(&dh, &bk->d, 2); memcpy(&mh, &bk->m, 2);
+                            float sc = __half2float(dh), mn = __half2float(mh);
+                            uint32_t qh = 0; memcpy(&qh, bk->qh, 4);
+                            for (uint32_t j = 0; j < 16; ++j) {
+                                uint32_t lo = (bk->qs[j] & 15u) | (((qh >> j) & 1u) << 4u);
+                                uint32_t hi = (bk->qs[j] >> 4u) | (((qh >> (j + 16u)) & 1u) << 4u);
+                                ef32[base + j]      = lo * sc + mn;
+                                ef32[base + j + 16] = hi * sc + mn;
                             }
                         } else {
                             const EngGgufQ80* bk = reinterpret_cast<const EngGgufQ80*>(raw.data()) + (size_t)r * bpr + b;
                             __half dh; memcpy(&dh, &bk->d, 2); float sc = __half2float(dh);
-                            for (uint32_t j = 0; j < 32; ++j) ef32[(size_t)r * e->info.hidden_size + b * 32 + j] = bk->qs[j] * sc;
+                            for (uint32_t j = 0; j < 32; ++j) ef32[base + j] = bk->qs[j] * sc;
+                        }
+                    }
+                }
+            } else if (emb->dtype == "GGUF_Q2_K") {
+                uint32_t bpr = H / 256u;
+                for (uint32_t r = 0; r < e->info.vocab_size; ++r) {
+                    for (uint32_t b = 0; b < bpr; ++b) {
+                        const EngGgufQ2K* bk = reinterpret_cast<const EngGgufQ2K*>(raw.data()) + (size_t)r * bpr + b;
+                        __half dh, dmh; memcpy(&dh, &bk->d, 2); memcpy(&dmh, &bk->dmin, 2);
+                        float d = __half2float(dh), dmin = __half2float(dmh);
+                        for (uint32_t g = 0; g < 2u; ++g) for (uint32_t s = 0; s < 4u; ++s) for (uint32_t l = 0; l < 32u; ++l) {
+                            uint8_t scb = bk->scales[g * 8u + s * 2u + (l >> 4u)];
+                            uint32_t q = (bk->qs[g * 32u + l] >> (2u * s)) & 3u;
+                            ef32[(size_t)r * H + b * 256u + g * 128u + s * 32u + l] = d * (scb & 15u) * q - dmin * (scb >> 4u);
+                        }
+                    }
+                }
+            } else if (emb->dtype == "GGUF_Q3_K") {
+                uint32_t bpr = H / 256u;
+                for (uint32_t r = 0; r < e->info.vocab_size; ++r) {
+                    for (uint32_t b = 0; b < bpr; ++b) {
+                        const EngGgufQ3K* bk = reinterpret_cast<const EngGgufQ3K*>(raw.data()) + (size_t)r * bpr + b;
+                        __half dh; memcpy(&dh, &bk->d, 2); float d = __half2float(dh);
+                        for (uint32_t g = 0; g < 2u; ++g) for (uint32_t s = 0; s < 4u; ++s) for (uint32_t l = 0; l < 32u; ++l) {
+                            uint32_t is = g * 8u + s * 2u + (l >> 4u);
+                            uint32_t low4 = (is < 8u) ? (bk->scales[is] & 15u) : ((bk->scales[is - 8u] >> 4u) & 15u);
+                            uint32_t hi2  = (bk->scales[8u + (is & 3u)] >> (2u * (is >> 2u))) & 3u;
+                            int32_t sc = static_cast<int32_t>(low4 | (hi2 << 4u)) - 32;
+                            int32_t q = static_cast<int32_t>(((bk->qs[g * 32u + l] >> (2u * s)) & 3u) | (((bk->hmask[l] >> (4u * g + s)) & 1u) << 2u)) - 4;
+                            ef32[(size_t)r * H + b * 256u + g * 128u + s * 32u + l] = d * static_cast<float>(sc * q);
                         }
                     }
                 }
@@ -1624,11 +1886,20 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             e->attn_softcap           = static_cast<float>(cfg->get_f64("attn_logit_softcapping", 0.0));
             e->final_softcap          = static_cast<float>(cfg->get_f64("final_logit_softcapping", 0.0));
             e->output_mult            = static_cast<float>(cfg->get_f64("output_multiplier", 1.0));
+            if (cfg->has("embedding_multiplier")) e->embed_scale = static_cast<float>(cfg->get_f64("embedding_multiplier", 1.0));
+            if (cfg->has("attention_multiplier")) e->direct_attn_scale = static_cast<float>(cfg->get_f64("attention_multiplier", 0.0));
+            if (cfg->has("logits_scaling")) {
+                double ls = cfg->get_f64("logits_scaling", 1.0);
+                if (ls > 0.0) e->output_mult = static_cast<float>(1.0 / ls);
+            }
+            if (cfg->has("residual_multiplier")) e->residual_mult = static_cast<float>(cfg->get_f64("residual_multiplier", 1.0));
 
             bool is_muse  = (mt == "muse_glimmer" || mt == "muse_glimmer_text");
             bool is_gemma = (mt == "gemma2" || mt == "gemma3" || mt == "gemma3_text");
             bool is_lfm2  = (mt == "lfm2" || mt == "lfm2_moe");
-            bool is_q35   = (mt == "qwen3_5" || mt == "qwen3_5_text");
+            bool is_q35   = (mt == "qwen3_5" || mt == "qwen3_5_text" || mt == "qwen3_5_moe");
+            const uint32_t num_dense_layers = static_cast<uint32_t>(cfg->get_i64("num_dense_layers", 0));
+            const bool use_expert_bias = cfg->get_bool("use_expert_bias", false);
             if (is_muse)  {
                 e->embed_rmsnorm = true; e->has_sandwich_norm = true; e->has_attn_gate = true; e->has_qk_norm = true;
                 e->rmsnorm_unit_offset = true;
@@ -1655,10 +1926,60 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             }
 
             float base_theta = static_cast<float>(cfg->get_f64("rope_theta", 10000.0));
+            const JVal* rs_obj = cfg->get("rope_scaling");
+            if (!rs_obj || rs_obj->kind != JVal::JObj) rs_obj = cfg->get("rope_parameters");
             if (const JVal* rp = cfg->get("rope_parameters")) {
                 if (rp->has("rope_theta")) base_theta = static_cast<float>(rp->get_f64("rope_theta", base_theta));
                 if (rp->has("partial_rotary_factor") && e->rope_dim == 0) {
                     e->rope_dim = static_cast<uint32_t>(llround(rp->get_f64("partial_rotary_factor", 1.0) * e->info.head_dim));
+                }
+            }
+            const uint32_t eff_rdim = e->rope_dim ? e->rope_dim : e->info.head_dim;
+            const uint32_t half_r = eff_rdim >> 1u;
+            float base_rope_scale = 1.0f;
+            float base_rope_mscale = 1.0f;
+            std::vector<float> custom_inv_freq;
+            if (rs_obj && rs_obj->kind == JVal::JObj) {
+                std::string rtype = rs_obj->get_str("rope_type", rs_obj->get_str("type", ""));
+                if (rtype == "linear") {
+                    base_rope_scale = static_cast<float>(rs_obj->get_f64("factor", 1.0));
+                } else if (rtype == "llama3") {
+                    double factor = rs_obj->get_f64("factor", 8.0);
+                    double low_f  = rs_obj->get_f64("low_freq_factor", 1.0);
+                    double high_f = rs_obj->get_f64("high_freq_factor", 4.0);
+                    double orig   = rs_obj->get_f64("original_max_position_embeddings", 8192.0);
+                    double low_wl = orig / low_f, high_wl = orig / high_f;
+                    custom_inv_freq.resize(half_r);
+                    for (uint32_t p = 0; p < half_r; ++p) {
+                        double inv = std::pow(static_cast<double>(base_theta), -static_cast<double>(2u * p) / static_cast<double>(eff_rdim));
+                        double wl = 2.0 * 3.14159265358979323846 / inv;
+                        if (wl > low_wl) inv /= factor;
+                        else if (wl >= high_wl && high_f != low_f) {
+                            double smooth = (orig / wl - low_f) / (high_f - low_f);
+                            inv = (1.0 - smooth) * (inv / factor) + smooth * inv;
+                        }
+                        custom_inv_freq[p] = static_cast<float>(inv);
+                    }
+                } else if (rtype == "longrope" || rtype == "su") {
+                    double orig = rs_obj->has("original_max_position_embeddings")
+                        ? rs_obj->get_f64("original_max_position_embeddings", 4096.0)
+                        : cfg->get_f64("original_max_position_embeddings", 4096.0);
+                    double maxp = cfg->get_f64("max_position_embeddings", orig);
+                    double factor = rs_obj->has("factor") ? rs_obj->get_f64("factor", maxp / orig) : (maxp / orig);
+                    if (rs_obj->has("attention_factor")) {
+                        base_rope_mscale = static_cast<float>(rs_obj->get_f64("attention_factor", 1.0));
+                    } else if (factor > 1.0 && orig > 1.0) {
+                        base_rope_mscale = static_cast<float>(std::sqrt(1.0 + std::log(factor) / std::log(orig)));
+                    }
+                    const JVal* farr = (e->opts.max_seq_len > static_cast<uint32_t>(orig) && rs_obj->get("long_factor"))
+                        ? rs_obj->get("long_factor") : rs_obj->get("short_factor");
+                    if (farr && farr->kind == JVal::JArr && farr->arr.size() == half_r) {
+                        custom_inv_freq.resize(half_r);
+                        for (uint32_t p = 0; p < half_r; ++p) {
+                            double inv = std::pow(static_cast<double>(base_theta), -static_cast<double>(2u * p) / static_cast<double>(eff_rdim));
+                            custom_inv_freq[p] = static_cast<float>(inv / farr->arr[p].num);
+                        }
+                    }
                 }
             }
             float local_theta = static_cast<float>(cfg->get_f64("rope_local_base_freq", 10000.0));
@@ -1675,8 +1996,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 hpref = ts.has("lm_head.weight") ? "" : "model.language_model.";
             }
 
-            /* Honor actual checkpoint FFN width (e.g. LFM2 `block_auto_adjust_ff_dim`)! */
-            for (const char* probe_ff : { "layers.0.feed_forward.w1.weight", "layers.0.mlp.gate_proj.weight" }) {
+            /* Honor actual checkpoint FFN width (e.g. LFM2 `block_auto_adjust_ff_dim` or fused `gate_up_proj`)! */
+            for (const char* probe_ff : { "layers.0.feed_forward.w1.weight", "layers.0.feed_forward.gate_proj.weight", "layers.0.mlp.gate_proj.weight" }) {
                 if (const TensorEntry* fte = ts.get(mpref + probe_ff)) {
                     if (!fte->shape.empty() && fte->shape[0] > 0) {
                         e->info.intermediate_size = static_cast<uint32_t>(fte->shape[0]);
@@ -1693,7 +2014,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             if (!load_vec_f32(ts, mpref + "norm.weight", &e->d_final_norm, nullptr, &tot_bytes)) {
                 load_vec_f32(ts, mpref + "embedding_norm.weight", &e->d_final_norm, nullptr, &tot_bytes);
             }
-            if (!e->tie_embeddings && ts.has(hpref + "lm_head.weight")) {
+            if (!e->tie_embeddings && has_any_matrix(ts, hpref + "lm_head")) {
                 load_matrix(ts, hpref + "lm_head", e->info.vocab_size, e->info.hidden_size, 0, 0, 1, 0, e->lm_head, tot_bytes, false);
             } else {
                 e->tie_embeddings = true;
@@ -1709,14 +2030,21 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 std::string lp = mpref + "layers." + std::to_string(li);
                 std::string ltype = (lt_arr && li < lt_arr->arr.size()) ? lt_arr->arr[li].str : "full_attention";
                 L.rope_theta = base_theta;
+                L.rope_scale = base_rope_scale;
+                L.rope_mscale = base_rope_mscale;
                 if (lth_arr && li < lth_arr->arr.size()) L.rope_theta = static_cast<float>(lth_arr->arr[li].num);
                 if (ltype == "sliding_attention") {
                     L.is_sliding = true; L.window = swa_win;
                     if (is_gemma) L.rope_theta = local_theta;
-                } else if (ltype == "conv" || ts.has(lp + ".conv.in_proj.weight")) {
+                } else if (ltype == "conv" || has_any_matrix(ts, lp + ".conv.in_proj")) {
                     L.kind = LAYER_SHORTCONV;
-                } else if (ltype == "linear_attention" || ts.has(lp + ".linear_attn.in_proj_qkv.weight")) {
+                } else if (ltype == "linear_attention" || has_any_matrix(ts, lp + ".linear_attn.in_proj_qkv")) {
                     L.kind = LAYER_GDN;
+                }
+                if (L.kind == LAYER_ATTN && !custom_inv_freq.empty() && !(is_gemma && L.is_sliding)) {
+                    cudaMalloc(&L.d_rope_inv_freq, custom_inv_freq.size() * 4);
+                    cudaMemcpy(L.d_rope_inv_freq, custom_inv_freq.data(), custom_inv_freq.size() * 4, cudaMemcpyHostToDevice);
+                    tot_bytes += custom_inv_freq.size() * 4;
                 }
 
                 /* Norms */
@@ -1768,58 +2096,192 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     if (!L.d_k_norm) load_vec_f32(ts, ap + ".k_layernorm.weight", &L.d_k_norm, &kn_len, &tot_bytes);
                     if (qn_len > HD && qn_len == e->info.num_q_heads * HD) L.qk_norm_full_row = true;
                     uint32_t q_out_full = e->info.num_q_heads * HD;
-                    if (const TensorEntry* qte = ts.get(ap + ".q_proj.weight")) {
-                        if (!qte->shape.empty() && qte->shape[0] == static_cast<uint64_t>(q_out_full) * 2ULL) {
-                            L.fused_q_gate = true;
-                            q_out_full *= 2u;
+                    uint32_t kv_out_full = e->info.num_kv_heads * HD;
+                    if (has_any_matrix(ts, ap + ".qkv_proj")) {
+                        /* Fused Phi-3 / Phi-4-mini self_attn.qkv_proj [q_dim + 2*kv_dim, H] */
+                        load_matrix(ts, ap + ".qkv_proj", q_out_full,  H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.q_proj, tot_bytes, true, 0u);
+                        load_matrix(ts, ap + ".qkv_proj", kv_out_full, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.k_proj, tot_bytes, true, q_out_full);
+                        load_matrix(ts, ap + ".qkv_proj", kv_out_full, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.v_proj, tot_bytes, true, q_out_full + kv_out_full);
+                    } else {
+                        if (const TensorEntry* qte = ts.get(ap + ".q_proj.weight")) {
+                            if (!qte->shape.empty() && qte->shape[0] == static_cast<uint64_t>(q_out_full) * 2ULL) {
+                                L.fused_q_gate = true;
+                                q_out_full *= 2u;
+                            }
+                        } else if (const TensorEntry* qqte = ts.get(ap + ".q_proj.scales")) {
+                            if (!qqte->shape.empty() && qqte->shape.back() == static_cast<uint64_t>(q_out_full) * 2ULL && ts.has(ap + ".q_proj.qweight")) {
+                                L.fused_q_gate = true;
+                                q_out_full *= 2u;
+                            }
                         }
+                        load_matrix(ts, ap + ".q_proj", q_out_full,  H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.q_proj, tot_bytes);
+                        load_matrix(ts, ap + ".k_proj", kv_out_full, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.k_proj, tot_bytes);
+                        load_matrix(ts, ap + ".v_proj", kv_out_full, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.v_proj, tot_bytes);
                     }
-                    load_matrix(ts, ap + ".q_proj", q_out_full, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.q_proj, tot_bytes);
-                    load_matrix(ts, ap + ".k_proj", e->info.num_kv_heads * HD, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.k_proj, tot_bytes);
-                    load_matrix(ts, ap + ".v_proj", e->info.num_kv_heads * HD, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.v_proj, tot_bytes);
-                    if (e->has_attn_gate && (ts.has(ap + ".gate_proj.weight") || ts.has(ap + ".gate_proj.tq2_packed"))) {
+                    if (e->has_attn_gate && has_any_matrix(ts, ap + ".gate_proj")) {
                         load_matrix(ts, ap + ".gate_proj", e->info.num_q_heads * HD, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.agate_proj, tot_bytes);
                     }
-                    std::string oname = (ts.has(ap + ".o_proj.weight") || ts.has(ap + ".o_proj.tq2_packed")) ? (ap + ".o_proj") : (ap + ".out_proj");
+                    std::string oname = has_any_matrix(ts, ap + ".o_proj") ? (ap + ".o_proj") : (ap + ".out_proj");
                     load_matrix(ts, oname, H, e->info.num_q_heads * HD, 2, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.o_proj, tot_bytes);
                 }
 
                 /* MLP or Sparse MoE */
-                std::string mp = ts.has(lp + ".feed_forward.w1.weight") ? (lp + ".feed_forward") : (lp + ".mlp");
-                if (e->info.num_experts > 0 && ts.has(mp + ".gate.weight") && ts.has(mp + ".experts.0.gate_proj.weight")) {
+                std::string mp = (has_any_matrix(ts, lp + ".feed_forward.w1") ||
+                                  has_any_matrix(ts, lp + ".feed_forward.gate_proj") ||
+                                  has_any_matrix(ts, lp + ".feed_forward.gate"))
+                                 ? (lp + ".feed_forward") : (lp + ".mlp");
+                const bool layer_is_moe = (e->info.num_experts > 0) && (li >= num_dense_layers) &&
+                                          has_any_matrix(ts, mp + ".gate") &&
+                                          (has_any_matrix(ts, mp + ".experts.0.gate_proj") ||
+                                           has_any_matrix(ts, mp + ".experts.0.w1") ||
+                                           has_any_matrix(ts, mp + ".switch_mlp.gate_proj"));
+                if (layer_is_moe) {
                     L.is_moe = true;
-                    load_matrix(ts, mp + ".gate", e->info.num_experts, H, 0, 0, 1, 0, L.moe_router, tot_bytes, false);
-                    L.exp_gate.resize(e->info.num_experts);
-                    L.exp_up.resize(e->info.num_experts);
-                    L.exp_down.resize(e->info.num_experts);
-                    for (uint32_t ex = 0; ex < e->info.num_experts; ++ex) {
-                        std::string ep = mp + ".experts." + std::to_string(ex);
-                        load_matrix(ts, ep + ".gate_proj", moe_inter, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.exp_gate[ex], tot_bytes, false);
-                        load_matrix(ts, ep + ".up_proj",   moe_inter, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.exp_up[ex], tot_bytes, false);
-                        load_matrix(ts, ep + ".down_proj", H, moe_inter, 2, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.exp_down[ex], tot_bytes, false);
+                    load_matrix(ts, mp + ".gate", e->info.num_experts, H, 0, 0, 1, 0, L.moe_router, tot_bytes, true);
+                    /* Normalize quantized/F16 router -> BF16 so k_eng_moe_fused_router_topk runs in 1 launch! */
+                    if (L.moe_router.kind == MAT_JANG_AFFINE) {
+                        __nv_bfloat16* d_rbf = nullptr;
+                        size_t tot_r = static_cast<size_t>(e->info.num_experts) * H;
+                        cudaMalloc(&d_rbf, tot_r * 2);
+                        k_eng_dequant_affine_to_bf16<<<static_cast<unsigned>((tot_r + 255) / 256), 256>>>(
+                            reinterpret_cast<const uint32_t*>(L.moe_router.d_w),
+                            reinterpret_cast<const __nv_bfloat16*>(L.moe_router.d_s),
+                            reinterpret_cast<const __nv_bfloat16*>(L.moe_router.d_b),
+                            d_rbf, e->info.num_experts, H, L.moe_router.bits, L.moe_router.gs, L.moe_router.wpr);
+                        cudaDeviceSynchronize();
+                        float* keep_bias = L.moe_router.d_bias;
+                        L.moe_router.d_bias = nullptr;
+                        L.moe_router.free_gpu();
+                        L.moe_router.kind = MAT_BF16; L.moe_router.N = e->info.num_experts; L.moe_router.K = H;
+                        L.moe_router.d_w = d_rbf; L.moe_router.d_bias = keep_bias; L.moe_router.bytes = tot_r * 2;
+                    } else if (L.moe_router.kind == MAT_F16) {
+                        std::vector<uint16_t> hf16(static_cast<size_t>(e->info.num_experts) * H);
+                        cudaMemcpy(hf16.data(), L.moe_router.d_w, hf16.size() * 2, cudaMemcpyDeviceToHost);
+                        for (size_t i = 0; i < hf16.size(); ++i) hf16[i] = host_f32_to_bf16(host_elem_to_f32(reinterpret_cast<const uint8_t*>(hf16.data()), "F16", i));
+                        cudaMemcpy(L.moe_router.d_w, hf16.data(), hf16.size() * 2, cudaMemcpyHostToDevice);
+                        L.moe_router.kind = MAT_BF16;
                     }
-                    /* Build device pointer tables for zero-host-sync GPU-resident CUDA-Graph MoE! */
-                    std::vector<void*> hg(e->info.num_experts), hu(e->info.num_experts), hd(e->info.num_experts);
-                    bool uniform = true;
-                    MatKind ek = L.exp_gate[0].kind;
-                    for (uint32_t ex = 0; ex < e->info.num_experts; ++ex) {
-                        hg[ex] = L.exp_gate[ex].d_w; hu[ex] = L.exp_up[ex].d_w; hd[ex] = L.exp_down[ex].d_w;
-                        if (L.exp_gate[ex].kind != ek || L.exp_up[ex].kind != ek || L.exp_down[ex].kind != ek) uniform = false;
+                    if (!load_vec_f32(ts, mp + ".expert_bias", &L.d_expert_bias, nullptr, &tot_bytes)) {
+                        load_vec_f32(ts, mp + ".gate.expert_bias", &L.d_expert_bias, nullptr, &tot_bytes);
                     }
-                    if (uniform && (ek == MAT_BF16 || ek == MAT_BF12)) {
-                        L.moe_exp_kind = ek;
-                        L.moe_inter_loc = L.exp_gate[0].N;
-                        cudaMalloc(&L.d_exp_gate_w, e->info.num_experts * sizeof(void*));
-                        cudaMalloc(&L.d_exp_up_w,   e->info.num_experts * sizeof(void*));
-                        cudaMalloc(&L.d_exp_down_w, e->info.num_experts * sizeof(void*));
-                        cudaMemcpy(L.d_exp_gate_w, hg.data(), e->info.num_experts * sizeof(void*), cudaMemcpyHostToDevice);
-                        cudaMemcpy(L.d_exp_up_w,   hu.data(), e->info.num_experts * sizeof(void*), cudaMemcpyHostToDevice);
-                        cudaMemcpy(L.d_exp_down_w, hd.data(), e->info.num_experts * sizeof(void*), cudaMemcpyHostToDevice);
+                    L.moe_use_sigmoid = use_expert_bias || (L.d_expert_bias != nullptr) || is_lfm2;
+
+                    /* Helper to load a 3D stacked MLX/JANG switch_mlp projection [E, N, words] directly into contiguous 3D GPU arrays */
+                    auto load_switch_proj_3d = [&](const std::string& spref, uint32_t exp_N, uint32_t exp_K,
+                                                   uint32_t** out_q, uint16_t** out_s, uint16_t** out_b,
+                                                   uint32_t& o_bits, uint32_t& o_gs, uint32_t& o_wpr) -> bool {
+                        const TensorEntry* pw = ts.get(spref + ".weight");
+                        const TensorEntry* ps = ts.get(spref + ".scales");
+                        const TensorEntry* pb = ts.get(spref + ".biases");
+                        if (!pw || !ps || !pb || pw->dtype != "U32" || pw->shape.size() != 3) return false;
+                        uint32_t E = static_cast<uint32_t>(pw->shape[0]);
+                        uint32_t wpr = static_cast<uint32_t>(pw->shape[2]);
+                        uint32_t gpr = static_cast<uint32_t>(ps->shape[2]);
+                        o_bits = (wpr * 32u) / exp_K;
+                        o_gs   = exp_K / gpr;
+                        o_wpr  = wpr;
+                        std::vector<uint8_t> rw, rs, rb;
+                        if (!ts.read_tensor_host(spref + ".weight", rw) ||
+                            !ts.read_tensor_host(spref + ".scales", rs) ||
+                            !ts.read_tensor_host(spref + ".biases", rb)) return false;
+                        size_t sg_cnt = static_cast<size_t>(E) * exp_N * gpr;
+                        std::vector<uint16_t> hs(sg_cnt), hb(sg_cnt);
+                        if (ps->dtype == "BF16" && pb->dtype == "BF16") {
+                            memcpy(hs.data(), rs.data(), sg_cnt * 2);
+                            memcpy(hb.data(), rb.data(), sg_cnt * 2);
+                        } else {
+                            for (size_t i = 0; i < sg_cnt; ++i) {
+                                hs[i] = host_f32_to_bf16(host_elem_to_f32(rs.data(), ps->dtype, i));
+                                hb[i] = host_f32_to_bf16(host_elem_to_f32(rb.data(), pb->dtype, i));
+                            }
+                        }
+                        cudaMalloc(out_q, rw.size()); cudaMemcpy(*out_q, rw.data(), rw.size(), cudaMemcpyHostToDevice);
+                        cudaMalloc(out_s, sg_cnt * 2); cudaMemcpy(*out_s, hs.data(), sg_cnt * 2, cudaMemcpyHostToDevice);
+                        cudaMalloc(out_b, sg_cnt * 2); cudaMemcpy(*out_b, hb.data(), sg_cnt * 2, cudaMemcpyHostToDevice);
+                        tot_bytes += rw.size() + sg_cnt * 4;
+                        return true;
+                    };
+
+                    if (ts.has(mp + ".switch_mlp.gate_proj.weight") && ts.has(mp + ".switch_mlp.gate_proj.scales")) {
+                        uint32_t b_u = 0, g_u = 0, w_u = 0, b_d = 0, g_d = 0;
+                        if (load_switch_proj_3d(mp + ".switch_mlp.gate_proj", moe_inter, H, &L.d_moe_gate_q, &L.d_moe_gate_s, &L.d_moe_gate_b, L.moe_bits, L.moe_gs, L.moe_gu_wpr) &&
+                            load_switch_proj_3d(mp + ".switch_mlp.up_proj",   moe_inter, H, &L.d_moe_up_q,   &L.d_moe_up_s,   &L.d_moe_up_b,   b_u, g_u, w_u) &&
+                            load_switch_proj_3d(mp + ".switch_mlp.down_proj", H, moe_inter, &L.d_moe_down_q, &L.d_moe_down_s, &L.d_moe_down_b, b_d, g_d, L.moe_dn_wpr)) {
+                            L.moe_exp_kind = MAT_JANG_AFFINE;
+                            L.moe_inter_loc = moe_inter;
+                        }
+                    } else {
+                        L.exp_gate.resize(e->info.num_experts);
+                        L.exp_up.resize(e->info.num_experts);
+                        L.exp_down.resize(e->info.num_experts);
+                        const bool use_w123 = has_any_matrix(ts, mp + ".experts.0.w1");
+                        for (uint32_t ex = 0; ex < e->info.num_experts; ++ex) {
+                            std::string ep = mp + ".experts." + std::to_string(ex);
+                            load_matrix(ts, ep + (use_w123 ? ".w1" : ".gate_proj"), moe_inter, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.exp_gate[ex], tot_bytes, false);
+                            load_matrix(ts, ep + (use_w123 ? ".w3" : ".up_proj"),   moe_inter, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.exp_up[ex], tot_bytes, false);
+                            load_matrix(ts, ep + (use_w123 ? ".w2" : ".down_proj"), H, moe_inter, 2, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.exp_down[ex], tot_bytes, false);
+                        }
+                        bool uniform = true;
+                        MatKind ek = L.exp_gate[0].kind;
+                        for (uint32_t ex = 0; ex < e->info.num_experts; ++ex) {
+                            if (L.exp_gate[ex].kind != ek || L.exp_up[ex].kind != ek || L.exp_down[ex].kind != ek) uniform = false;
+                        }
+                        if (uniform && (ek == MAT_BF16 || ek == MAT_BF12)) {
+                            std::vector<void*> hg(e->info.num_experts), hu(e->info.num_experts), hd(e->info.num_experts);
+                            for (uint32_t ex = 0; ex < e->info.num_experts; ++ex) {
+                                hg[ex] = L.exp_gate[ex].d_w; hu[ex] = L.exp_up[ex].d_w; hd[ex] = L.exp_down[ex].d_w;
+                            }
+                            L.moe_exp_kind = ek;
+                            L.moe_inter_loc = L.exp_gate[0].N;
+                            cudaMalloc(&L.d_exp_gate_w, e->info.num_experts * sizeof(void*));
+                            cudaMalloc(&L.d_exp_up_w,   e->info.num_experts * sizeof(void*));
+                            cudaMalloc(&L.d_exp_down_w, e->info.num_experts * sizeof(void*));
+                            cudaMemcpy(L.d_exp_gate_w, hg.data(), e->info.num_experts * sizeof(void*), cudaMemcpyHostToDevice);
+                            cudaMemcpy(L.d_exp_up_w,   hu.data(), e->info.num_experts * sizeof(void*), cudaMemcpyHostToDevice);
+                            cudaMemcpy(L.d_exp_down_w, hd.data(), e->info.num_experts * sizeof(void*), cudaMemcpyHostToDevice);
+                        } else if (uniform && ek == MAT_JANG_AFFINE) {
+                            /* Pack per-expert Affine buffers into 1 contiguous 3D GPU array & free individual allocations! */
+                            uint32_t E = e->info.num_experts;
+                            uint32_t ei_loc = L.exp_gate[0].N, h_loc = L.exp_down[0].N;
+                            L.moe_exp_kind = MAT_JANG_AFFINE;
+                            L.moe_inter_loc = ei_loc;
+                            L.moe_bits = L.exp_gate[0].bits;
+                            L.moe_gs   = L.exp_gate[0].gs;
+                            L.moe_gu_wpr = L.exp_gate[0].wpr;
+                            L.moe_dn_wpr = L.exp_down[0].wpr;
+                            size_t gu_wb = static_cast<size_t>(ei_loc) * L.moe_gu_wpr * 4;
+                            size_t gu_sb = static_cast<size_t>(ei_loc) * (L.exp_gate[0].K / L.moe_gs) * 2;
+                            size_t dn_wb = static_cast<size_t>(h_loc)  * L.moe_dn_wpr * 4;
+                            size_t dn_sb = static_cast<size_t>(h_loc)  * (L.exp_down[0].K / L.moe_gs) * 2;
+                            cudaMalloc(&L.d_moe_gate_q, E * gu_wb); cudaMalloc(&L.d_moe_gate_s, E * gu_sb); cudaMalloc(&L.d_moe_gate_b, E * gu_sb);
+                            cudaMalloc(&L.d_moe_up_q,   E * gu_wb); cudaMalloc(&L.d_moe_up_s,   E * gu_sb); cudaMalloc(&L.d_moe_up_b,   E * gu_sb);
+                            cudaMalloc(&L.d_moe_down_q, E * dn_wb); cudaMalloc(&L.d_moe_down_s, E * dn_sb); cudaMalloc(&L.d_moe_down_b, E * dn_sb);
+                            for (uint32_t ex = 0; ex < E; ++ex) {
+                                cudaMemcpy(reinterpret_cast<uint8_t*>(L.d_moe_gate_q) + ex * gu_wb, L.exp_gate[ex].d_w, gu_wb, cudaMemcpyDeviceToDevice);
+                                cudaMemcpy(reinterpret_cast<uint8_t*>(L.d_moe_gate_s) + ex * gu_sb, L.exp_gate[ex].d_s, gu_sb, cudaMemcpyDeviceToDevice);
+                                cudaMemcpy(reinterpret_cast<uint8_t*>(L.d_moe_gate_b) + ex * gu_sb, L.exp_gate[ex].d_b, gu_sb, cudaMemcpyDeviceToDevice);
+                                cudaMemcpy(reinterpret_cast<uint8_t*>(L.d_moe_up_q)   + ex * gu_wb, L.exp_up[ex].d_w,   gu_wb, cudaMemcpyDeviceToDevice);
+                                cudaMemcpy(reinterpret_cast<uint8_t*>(L.d_moe_up_s)   + ex * gu_sb, L.exp_up[ex].d_s,   gu_sb, cudaMemcpyDeviceToDevice);
+                                cudaMemcpy(reinterpret_cast<uint8_t*>(L.d_moe_up_b)   + ex * gu_sb, L.exp_up[ex].d_b,   gu_sb, cudaMemcpyDeviceToDevice);
+                                cudaMemcpy(reinterpret_cast<uint8_t*>(L.d_moe_down_q) + ex * dn_wb, L.exp_down[ex].d_w, dn_wb, cudaMemcpyDeviceToDevice);
+                                cudaMemcpy(reinterpret_cast<uint8_t*>(L.d_moe_down_s) + ex * dn_sb, L.exp_down[ex].d_s, dn_sb, cudaMemcpyDeviceToDevice);
+                                cudaMemcpy(reinterpret_cast<uint8_t*>(L.d_moe_down_b) + ex * dn_sb, L.exp_down[ex].d_b, dn_sb, cudaMemcpyDeviceToDevice);
+                                L.exp_gate[ex].free_gpu(); L.exp_up[ex].free_gpu(); L.exp_down[ex].free_gpu();
+                            }
+                            L.exp_gate.clear(); L.exp_up.clear(); L.exp_down.clear();
+                        } else {
+                            e->can_graph_decode = false;
+                        }
                     }
+                } else if (has_any_matrix(ts, mp + ".gate_up_proj")) {
+                    /* Fused Phi-3 / Phi-4-mini mlp.gate_up_proj [2*I, H] */
+                    load_matrix(ts, mp + ".gate_up_proj", e->info.intermediate_size, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.gate_proj, tot_bytes, false, 0u);
+                    load_matrix(ts, mp + ".gate_up_proj", e->info.intermediate_size, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.up_proj,   tot_bytes, false, e->info.intermediate_size);
+                    load_matrix(ts, mp + ".down_proj",    H, e->info.intermediate_size, 2, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.down_proj, tot_bytes, false);
                 } else {
-                    std::string gn = ts.has(mp + ".w1.weight") ? (mp + ".w1") : (mp + ".gate_proj");
-                    std::string un = ts.has(mp + ".w3.weight") ? (mp + ".w3") : (mp + ".up_proj");
-                    std::string dn = ts.has(mp + ".w2.weight") ? (mp + ".w2") : (mp + ".down_proj");
+                    std::string gn = has_any_matrix(ts, mp + ".w1") ? (mp + ".w1") : (mp + ".gate_proj");
+                    std::string un = has_any_matrix(ts, mp + ".w3") ? (mp + ".w3") : (mp + ".up_proj");
+                    std::string dn = has_any_matrix(ts, mp + ".w2") ? (mp + ".w2") : (mp + ".down_proj");
                     load_matrix(ts, gn, e->info.intermediate_size, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.gate_proj, tot_bytes, false);
                     load_matrix(ts, un, e->info.intermediate_size, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.up_proj, tot_bytes, false);
                     load_matrix(ts, dn, H, e->info.intermediate_size, 2, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.down_proj, tot_bytes, false);
@@ -1856,16 +2318,14 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 }
             }
 
-            /* Summarize quant format from layer 0 */
+            /* Summarize quant format from layers */
             if (!e->layers.empty()) {
-                MatKind k = e->layers[0].is_moe && !e->layers[0].exp_gate.empty()
-                    ? e->layers[0].exp_gate[0].kind : e->layers[0].gate_proj.kind;
-                uint32_t b0 = e->layers[0].is_moe && !e->layers[0].exp_gate.empty()
-                    ? e->layers[0].exp_gate[0].bits : e->layers[0].gate_proj.bits;
-                uint32_t g0 = e->layers[0].is_moe && !e->layers[0].exp_gate.empty()
-                    ? e->layers[0].exp_gate[0].gs : e->layers[0].gate_proj.gs;
+                const CausalLayer& L0 = e->layers.back();
+                MatKind k = L0.is_moe ? L0.moe_exp_kind : L0.gate_proj.kind;
+                uint32_t b0 = L0.is_moe ? L0.moe_bits : L0.gate_proj.bits;
+                uint32_t g0 = L0.is_moe ? L0.moe_gs   : L0.gate_proj.gs;
                 if (k == MAT_JANGH2) snprintf(e->info.quant_summary, 64, "JANGH2 (H32 2-bit)");
-                else if (k == MAT_JANG_AFFINE) snprintf(e->info.quant_summary, 64, "JANG-Affine (%ub g%u)", b0, g0);
+                else if (k == MAT_JANG_AFFINE) snprintf(e->info.quant_summary, 64, "Affine (%ub g%u)", b0, g0);
                 else if (k == MAT_BLOCK_FP8) snprintf(e->info.quant_summary, 64, "Block-FP8 (%ux%u E4M3)", b0, g0);
                 else if (k == MAT_BF12) snprintf(e->info.quant_summary, 64, "Lossless-BF12 (1.5B/p)");
                 else if (k == MAT_BF16) snprintf(e->info.quant_summary, 64, "BF16");
@@ -1909,9 +2369,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     }
 
     /* Allocate Zero-Copy M_PAD=8 Scratch Buffers */
+    uint32_t max_moe_act = 0;
+    for (const auto& L : e->layers) if (L.is_moe) max_moe_act = std::max(max_moe_act, std::max(e->info.top_k, 1u) * L.moe_inter_loc);
     uint32_t max_h = std::max(e->info.hidden_size, e->vis_hidden);
     uint32_t max_q = std::max(std::max(e->q_heads_loc * e->info.head_dim * 2u, 3u * max_h), e->vis_hidden);
-    uint32_t max_i = std::max(std::max(e->inter_loc, e->info.intermediate_size), std::max(e->vis_inter, max_q));
+    uint32_t max_i = std::max(std::max(e->inter_loc, e->info.intermediate_size), std::max(std::max(e->vis_inter, max_q), max_moe_act));
     uint32_t alloc_m = std::max(e->max_m, 8u);
     cudaMalloc(&e->d_tok_in, alloc_m * 4);
     cudaMalloc(&e->d_pos_dev, 4);
@@ -1928,11 +2390,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     cudaMalloc(&e->d_up,    static_cast<size_t>(alloc_m) * max_i * 4);
     cudaMalloc(&e->d_act,   static_cast<size_t>(alloc_m) * max_i * 4);
     cudaMalloc(&e->d_down,  static_cast<size_t>(alloc_m) * max_h * 4);
+    cudaMalloc(&e->d_xhad,  static_cast<size_t>(alloc_m) * std::max(max_h, max_i) * 4);
     cudaMalloc(&e->d_logits, static_cast<size_t>(std::max(e->info.vocab_size, 1u)) * 4);
     if (e->info.num_experts > 0) {
         cudaMalloc(&e->d_moe_logits, e->info.num_experts * 4);
-        cudaMalloc(&e->d_moe_ids, 16 * 4);
-        cudaMalloc(&e->d_moe_w, 16 * 4);
+        cudaMalloc(&e->d_moe_ids, 32 * 4);
+        cudaMalloc(&e->d_moe_w, 32 * 4);
     }
     /* cuBLASLt BF16 prefill scratch (up to 64M elements = 128 MB max weight tile) */
     size_t max_w_elems = static_cast<size_t>(max_i) * max_h;
@@ -1985,9 +2448,14 @@ extern "C" void be_engine_free(be_engine_t *e) {
         for (auto& m : L.exp_gate) m.free_gpu();
         for (auto& m : L.exp_up)   m.free_gpu();
         for (auto& m : L.exp_down) m.free_gpu();
+        if (L.d_rope_inv_freq) cudaFree(L.d_rope_inv_freq);
+        if (L.d_expert_bias) cudaFree(L.d_expert_bias);
         if (L.d_exp_gate_w) cudaFree(L.d_exp_gate_w);
         if (L.d_exp_up_w)   cudaFree(L.d_exp_up_w);
         if (L.d_exp_down_w) cudaFree(L.d_exp_down_w);
+        if (L.d_moe_gate_q) cudaFree(L.d_moe_gate_q); if (L.d_moe_gate_s) cudaFree(L.d_moe_gate_s); if (L.d_moe_gate_b) cudaFree(L.d_moe_gate_b);
+        if (L.d_moe_up_q)   cudaFree(L.d_moe_up_q);   if (L.d_moe_up_s)   cudaFree(L.d_moe_up_s);   if (L.d_moe_up_b)   cudaFree(L.d_moe_up_b);
+        if (L.d_moe_down_q) cudaFree(L.d_moe_down_q); if (L.d_moe_down_s) cudaFree(L.d_moe_down_s); if (L.d_moe_down_b) cudaFree(L.d_moe_down_b);
         if (L.d_k_cache) cudaFree(L.d_k_cache); if (L.d_v_cache) cudaFree(L.d_v_cache);
         if (L.d_k_scale) cudaFree(L.d_k_scale); if (L.d_v_scale) cudaFree(L.d_v_scale);
     }
@@ -2008,6 +2476,7 @@ extern "C" void be_engine_free(be_engine_t *e) {
     cudaFree(e->d_x); cudaFree(e->d_norm); cudaFree(e->d_q); cudaFree(e->d_k); cudaFree(e->d_v);
     cudaFree(e->d_agate); cudaFree(e->d_attn); cudaFree(e->d_o);
     cudaFree(e->d_gate); cudaFree(e->d_up); cudaFree(e->d_act); cudaFree(e->d_down);
+    if (e->d_xhad) cudaFree(e->d_xhad);
     cudaFree(e->d_logits);
     if (e->d_moe_logits) cudaFree(e->d_moe_logits);
     if (e->d_moe_ids) cudaFree(e->d_moe_ids);
@@ -2447,12 +2916,36 @@ extern "C" int32_t be_engine_generate(
             }
         }
     } else {
+        const bool use_graph = e->can_graph_decode && (e->opts.tp_world_size == 1u);
+        if (use_graph) {
+            int32_t p0 = static_cast<int32_t>(pos);
+            cudaMemcpyAsync(e->d_pos_dev, &p0, 4, cudaMemcpyHostToDevice, e->stream);
+        }
         while (gen < max_new_tokens && pos + 1 < e->opts.max_seq_len) {
             if (eos_token_id >= 0 && next_tok == eos_token_id) break;
             cudaMemcpyAsync(e->d_tok_in, &next_tok, 4, cudaMemcpyHostToDevice, e->stream);
-            forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true);
+            if (use_graph) {
+                if (!e->graph_ready) {
+                    cudaStreamSynchronize(e->stream);
+                    if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+                        forward_causal_internal(e, e->d_tok_in, 1u, 0u, e->d_pos_dev, 0u, true);
+                        k_eng_step_pos<<<1, 1, 0, e->stream>>>(e->d_pos_dev);
+                        if (cudaStreamEndCapture(e->stream, &e->decode_graph) == cudaSuccess &&
+                            cudaGraphInstantiate(&e->decode_exec, e->decode_graph, nullptr, nullptr, 0) == cudaSuccess) {
+                            e->graph_ready = true;
+                        }
+                    }
+                }
+                if (e->graph_ready) {
+                    cudaGraphLaunch(e->decode_exec, e->stream);
+                } else {
+                    forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true);
+                }
+            } else {
+                forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true);
+            }
+            cudaMemcpyAsync(&next_tok, e->d_argmax, 4, cudaMemcpyDeviceToHost, e->stream);
             cudaStreamSynchronize(e->stream);
-            cudaMemcpy(&next_tok, e->d_argmax, 4, cudaMemcpyDeviceToHost);
             out_tokens[gen++] = next_tok;
             ++pos;
         }
@@ -2506,7 +2999,7 @@ extern "C" int32_t be_engine_bench_batch(
                 reinterpret_cast<const uint32_t*>(e->embed_tokens.d_w),
                 reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_s),
                 reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_b),
-                e->d_tok_in, e->d_x, B, H, e->embed_tokens.bits, e->embed_tokens.gs, e->embed_tokens.wpr);
+                e->d_tok_in, e->d_x, B, H, e->embed_tokens.bits, e->embed_tokens.gs, e->embed_tokens.wpr, e->embed_scale);
         } else {
             uint32_t dt = (e->embed_tokens.kind == MAT_F32) ? 0u : ((e->embed_tokens.kind == MAT_BF16) ? 1u : 2u);
             k_eng_embed_dense<<<dim3((H + 255) / 256, B), 256, 0, e->stream>>>(
@@ -2541,12 +3034,12 @@ extern "C" int32_t be_engine_bench_batch(
 
             for (uint32_t b = 0; b < B; ++b) {
                 uint32_t p = seq_lens[b];
-                if (L.rope_theta > 0.0f) {
+                if (L.rope_theta > 0.0f || L.d_rope_inv_freq) {
                     uint32_t rdim = e->rope_dim ? e->rope_dim : HD;
                     k_eng_rope_rows<<<dim3(e->q_heads_loc, 1), 128, 0, e->stream>>>(
-                        e->d_q + static_cast<size_t>(b) * e->q_heads_loc * HD, 1u, e->q_heads_loc, HD, rdim, p, nullptr, L.rope_theta, L.rope_scale, 0u);
+                        e->d_q + static_cast<size_t>(b) * e->q_heads_loc * HD, L.d_rope_inv_freq, 1u, e->q_heads_loc, HD, rdim, p, nullptr, L.rope_theta, L.rope_scale, L.rope_mscale, 0u);
                     k_eng_rope_rows<<<dim3(e->kv_heads_loc, 1), 128, 0, e->stream>>>(
-                        e->d_k + static_cast<size_t>(b) * e->kv_heads_loc * HD, 1u, e->kv_heads_loc, HD, rdim, p, nullptr, L.rope_theta, L.rope_scale, 0u);
+                        e->d_k + static_cast<size_t>(b) * e->kv_heads_loc * HD, L.d_rope_inv_freq, 1u, e->kv_heads_loc, HD, rdim, p, nullptr, L.rope_theta, L.rope_scale, L.rope_mscale, 0u);
                 }
                 k_eng_kv_append_fp8<<<dim3(e->kv_heads_loc * gph, 1), 32, 0, e->stream>>>(
                     e->d_k + static_cast<size_t>(b) * e->kv_heads_loc * HD,
