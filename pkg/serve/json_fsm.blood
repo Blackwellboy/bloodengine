@@ -1,0 +1,338 @@
+namespace bloodengine.serve
+
+// Speculative-safe JSON Schema Finite State Machine with automatic post-`</think>`
+// activation and a 256-slot FNV-1a Bitmask LRU cache.
+//
+// Designed for Blood's zero-allocation decode hot path:
+// - `FsmCheckpoint` is a `Copy` value snapshot (O(1) rollback on SpecDec rejection, 0 allocs).
+// - `mask_cache` is a flat 256-slot table indexed by `(fnv1a(state, depth, flags) & 255)`.
+// - Hot-path `step_byte` and `query_allowed_mask` pass `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`.
+
+@derive(Copy, Eq, Show)
+pub enum JsonFsmState {
+    WaitThinkClose,
+    ExpectValue,
+    InObjectStart,
+    InObjectKey,
+    InObjectKeyEsc,
+    ExpectColon,
+    InArrayStart,
+    InString,
+    InStringEsc,
+    InNumber,
+    AfterValue,
+    Done,
+    Error,
+}
+
+/// Bitmask classes for fast O(1) vocabulary filtering (matches ASCII token-start classes).
+pub const CLASS_WS: u32       = 1       // space, tab, \r, \n
+pub const CLASS_LBRACE: u32   = 2       // {
+pub const CLASS_RBRACE: u32   = 4       // }
+pub const CLASS_LBRACKET: u32 = 8       // [
+pub const CLASS_RBRACKET: u32 = 16      // ]
+pub const CLASS_QUOTE: u32    = 32      // "
+pub const CLASS_COLON: u32    = 64      // :
+pub const CLASS_COMMA: u32    = 128     // ,
+pub const CLASS_DIGIT: u32    = 256     // 0-9, -, .
+pub const CLASS_BOOL_NULL: u32 = 512    // t, f, n
+pub const CLASS_ANY_STR: u32  = 1024    // any valid UTF-8 string body byte
+pub const CLASS_ALL: u32      = 2047    // unconstrained (during reasoning before </think>)
+
+/// O(1) Copy snapshot for speculative decoding verification & rollback.
+@derive(Copy, Eq, Show)
+pub struct FsmCheckpoint {
+    pub state: JsonFsmState,
+    pub depth: u32,
+    pub container_bits: u64, // bit i == 1 => object, 0 => array (supports nesting up to 64!)
+    pub think_matched: u32,
+}
+
+/// One slot in the 256-entry FNV-1a Bitmask LRU cache.
+@derive(Copy, Eq, Show)
+pub struct MaskCacheSlot {
+    pub tag: u64,
+    pub allowed_mask: u32,
+    pub valid: bool,
+}
+
+pub struct JsonSchemaFsm {
+    pub state: JsonFsmState,
+    pub depth: u32,
+    pub container_bits: u64,
+    pub think_matched: u32,
+    pub mask_cache: Vec<MaskCacheSlot>,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+}
+
+pub fn JsonSchemaFsm.new(wait_for_think_close: bool) -> JsonSchemaFsm {
+    let slots: Vec<MaskCacheSlot> = []
+    let i: u32 = 0
+    while i < 256 {
+        slots.push(MaskCacheSlot { tag: 0, allowed_mask: 0, valid: false })
+        i += 1
+    }
+    JsonSchemaFsm {
+        state: if wait_for_think_close { .WaitThinkClose } else { .ExpectValue },
+        depth: 0,
+        container_bits: 0,
+        think_matched: 0,
+        mask_cache: slots,
+        cache_hits: 0,
+        cache_misses: 0,
+    }
+}
+
+@inline
+pub fn state_code(s: JsonFsmState) -> u64 {
+    match s {
+        .WaitThinkClose => 1,
+        .ExpectValue => 2,
+        .InObjectStart => 3,
+        .InObjectKey => 4,
+        .InObjectKeyEsc => 5,
+        .ExpectColon => 6,
+        .InArrayStart => 7,
+        .InString => 8,
+        .InStringEsc => 9,
+        .InNumber => 10,
+        .AfterValue => 11,
+        .Done => 12,
+        .Error => 13,
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn fsm_state_signature(state: JsonFsmState, depth: u32, container_bits: u64) -> u64 {
+    let h: u64 = 14695981039346656037
+    let k1 = state_code(state)
+    let k2 = depth.to_u64()
+    let top_is_obj: u64 = if depth > 0 { (container_bits >> ((depth - 1) & 63).to_u64()) & 1 } else { 0 }
+    let x1 = (h ^ k1) * 1099511628211
+    let x2 = (x1 ^ k2) * 1099511628211
+    (x2 ^ top_is_obj) * 1099511628211
+}
+
+@inline
+pub fn compute_allowed_mask(state: JsonFsmState, depth: u32, container_bits: u64) -> u32 {
+    let top_is_obj = depth > 0 && (((container_bits >> ((depth - 1) & 63).to_u64()) & 1) == 1)
+    match state {
+        .WaitThinkClose => CLASS_ALL,
+        .ExpectValue => CLASS_WS | CLASS_LBRACE | CLASS_LBRACKET | CLASS_QUOTE | CLASS_DIGIT | CLASS_BOOL_NULL,
+        .InObjectStart => CLASS_WS | CLASS_QUOTE | CLASS_RBRACE,
+        .InObjectKey => CLASS_ANY_STR | CLASS_QUOTE,
+        .InObjectKeyEsc => CLASS_ANY_STR,
+        .ExpectColon => CLASS_WS | CLASS_COLON,
+        .InArrayStart => CLASS_WS | CLASS_RBRACKET | CLASS_LBRACE | CLASS_LBRACKET | CLASS_QUOTE | CLASS_DIGIT | CLASS_BOOL_NULL,
+        .InString => CLASS_ANY_STR | CLASS_QUOTE,
+        .InStringEsc => CLASS_ANY_STR,
+        .InNumber => CLASS_DIGIT | CLASS_WS | CLASS_COMMA | (if top_is_obj { CLASS_RBRACE } else { CLASS_RBRACKET }),
+        .AfterValue => {
+            if depth == 0 {
+                CLASS_WS
+            } else if top_is_obj {
+                CLASS_WS | CLASS_COMMA | CLASS_RBRACE
+            } else {
+                CLASS_WS | CLASS_COMMA | CLASS_RBRACKET
+            }
+        }
+        .Done => CLASS_WS,
+        .Error => 0,
+    }
+}
+
+/// Capture an O(1) zero-allocation checkpoint before speculative draft verification.
+@inline
+pub fn JsonSchemaFsm.checkpoint(fsm: JsonSchemaFsm) -> FsmCheckpoint {
+    FsmCheckpoint {
+        state: fsm.state,
+        depth: fsm.depth,
+        container_bits: fsm.container_bits,
+        think_matched: fsm.think_matched,
+    }
+}
+
+/// O(1) zero-allocation rollback when a speculative draft token is rejected.
+@inline
+pub fn JsonSchemaFsm.rollback(mut fsm: JsonSchemaFsm, cp: FsmCheckpoint) {
+    fsm.state = cp.state
+    fsm.depth = cp.depth
+    fsm.container_bits = cp.container_bits
+    fsm.think_matched = cp.think_matched
+}
+
+/// Query allowed token-class bitmask via the 256-slot FNV-1a cache (0 heap allocs!).
+@inline
+pub fn JsonSchemaFsm.query_allowed_mask(mut fsm: JsonSchemaFsm) -> u32 {
+    let sig = fsm_state_signature(fsm.state, fsm.depth, fsm.container_bits)
+    let idx = sig & 255
+    let slot = fsm.mask_cache[idx]
+    if slot.valid && slot.tag == sig {
+        fsm.cache_hits += 1
+        return slot.allowed_mask
+    }
+    let m = compute_allowed_mask(fsm.state, fsm.depth, fsm.container_bits)
+    fsm.mask_cache[idx] = MaskCacheSlot { tag: sig, allowed_mask: m, valid: true }
+    fsm.cache_misses += 1
+    m
+}
+
+@inline
+fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+@inline
+fn think_close_byte(pos: u32) -> u8 {
+    // "</think>" = [60, 47, 116, 104, 105, 110, 107, 62]
+    match pos {
+        0 => 60,
+        1 => 47,
+        2 => 116,
+        3 => 104,
+        4 => 105,
+        5 => 110,
+        6 => 107,
+        _ => 62,
+    }
+}
+
+/// Advance the JSON Schema FSM by one byte (zero heap allocs, zero copies).
+@inline
+pub fn JsonSchemaFsm.step_byte(mut fsm: JsonSchemaFsm, b: u8) -> JsonFsmState {
+    match fsm.state {
+        .WaitThinkClose => {
+            if b == think_close_byte(fsm.think_matched) {
+                fsm.think_matched += 1
+                if fsm.think_matched == 8 {
+                    fsm.state = .ExpectValue
+                    fsm.think_matched = 0
+                }
+            } else if b == 60 {
+                fsm.think_matched = 1
+            } else {
+                fsm.think_matched = 0
+            }
+        }
+        .ExpectValue | .InArrayStart => {
+            if is_ws(b) {
+                // remain
+            } else if b == 123 { // '{'
+                if fsm.depth < 64 {
+                    fsm.container_bits = fsm.container_bits | (1 << fsm.depth.to_u64())
+                    fsm.depth += 1
+                    fsm.state = .InObjectStart
+                } else {
+                    fsm.state = .Error
+                }
+            } else if b == 91 { // '['
+                if fsm.depth < 64 {
+                    let mask: u64 = 1 << fsm.depth.to_u64()
+                    fsm.container_bits = fsm.container_bits & (~mask)
+                    fsm.depth += 1
+                    fsm.state = .InArrayStart
+                } else {
+                    fsm.state = .Error
+                }
+            } else if b == 93 && fsm.state == .InArrayStart { // empty '[]'
+                if fsm.depth > 0 {
+                    fsm.depth -= 1
+                    fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
+                } else {
+                    fsm.state = .Error
+                }
+            } else if b == 34 { // '"'
+                fsm.state = .InString
+            } else if (b >= 48 && b <= 57) || b == 45 { // 0-9 or '-'
+                fsm.state = .InNumber
+            } else {
+                fsm.state = .Error
+            }
+        }
+        .InObjectStart => {
+            if is_ws(b) {
+                // remain
+            } else if b == 34 { // '"'
+                fsm.state = .InObjectKey
+            } else if b == 125 { // empty '{}'
+                if fsm.depth > 0 {
+                    fsm.depth -= 1
+                    fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
+                } else {
+                    fsm.state = .Error
+                }
+            } else {
+                fsm.state = .Error
+            }
+        }
+        .InObjectKey => {
+            if b == 92 { // '\'
+                fsm.state = .InObjectKeyEsc
+            } else if b == 34 { // '"'
+                fsm.state = .ExpectColon
+            }
+        }
+        .InObjectKeyEsc => {
+            fsm.state = .InObjectKey
+        }
+        .ExpectColon => {
+            if is_ws(b) {
+                // remain
+            } else if b == 58 { // ':'
+                fsm.state = .ExpectValue
+            } else {
+                fsm.state = .Error
+            }
+        }
+        .InString => {
+            if b == 92 { // '\'
+                fsm.state = .InStringEsc
+            } else if b == 34 { // '"'
+                fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
+            }
+        }
+        .InStringEsc => {
+            fsm.state = .InString
+        }
+        .InNumber => {
+            if (b >= 48 && b <= 57) || b == 46 || b == 101 || b == 69 || b == 43 || b == 45 {
+                // remain in number
+            } else if is_ws(b) {
+                fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
+            } else if b == 44 && fsm.depth > 0 { // ','
+                let top_obj = ((fsm.container_bits >> ((fsm.depth - 1) & 63).to_u64()) & 1) == 1
+                fsm.state = if top_obj { .InObjectStart } else { .ExpectValue }
+            } else if b == 125 && fsm.depth > 0 { // '}'
+                fsm.depth -= 1
+                fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
+            } else if b == 93 && fsm.depth > 0 { // ']'
+                fsm.depth -= 1
+                fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
+            } else {
+                fsm.state = .Error
+            }
+        }
+        .AfterValue => {
+            if is_ws(b) {
+                // remain
+            } else if b == 44 && fsm.depth > 0 { // ','
+                let top_obj = ((fsm.container_bits >> ((fsm.depth - 1) & 63).to_u64()) & 1) == 1
+                fsm.state = if top_obj { .InObjectStart } else { .ExpectValue }
+            } else if (b == 125 || b == 93) && fsm.depth > 0 {
+                fsm.depth -= 1
+                fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
+            } else {
+                fsm.state = .Error
+            }
+        }
+        .Done => {
+            if !is_ws(b) {
+                fsm.state = .Error
+            }
+        }
+        .Error => {}
+    }
+    fsm.state
+}

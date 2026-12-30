@@ -63,3 +63,42 @@ test "special token trie 256-entry root jump table probes with zero heap allocat
     let raw: [u8] = sample
     assert zero_alloc_trie_probe(trie, raw) == 3
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_json_fsm_step(mut fsm: JsonSchemaFsm, raw: [u8]) -> u32 {
+    let mask_sum: u32 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        mask_sum += fsm.query_allowed_mask()
+        let _ = fsm.step_byte(raw[i])
+        i += 1
+    }
+    mask_sum
+}
+
+test "json schema fsm activates after </think>, rolls back specdec in O(1), and hits 256-slot mask lru with zero allocs" {
+    let fsm = JsonSchemaFsm.new(true)
+    assert fsm.query_allowed_mask() == CLASS_ALL
+
+    // Feed reasoning + </think> + structured JSON
+    let think_and_open = "Let me think... </think>{\"city\":"
+    let raw1: [u8] = think_and_open
+    let _ = zero_alloc_json_fsm_step(mut fsm, raw1)
+    assert fsm.state == .ExpectValue
+
+    // SpecDec checkpoint -> try bad draft -> O(1) rollback -> accept valid JSON!
+    let cp = fsm.checkpoint()
+    let bad = "}}"
+    let raw_bad: [u8] = bad
+    let _ = zero_alloc_json_fsm_step(mut fsm, raw_bad)
+    assert fsm.state == .Error
+
+    fsm.rollback(cp)
+    assert fsm.state == .ExpectValue
+
+    let good = "\"Paris\",\"pop\":2161000}"
+    let raw_good: [u8] = good
+    let _ = zero_alloc_json_fsm_step(mut fsm, raw_good)
+    assert fsm.state == .Done
+    assert fsm.cache_hits > 0
+}

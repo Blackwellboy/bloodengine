@@ -171,6 +171,21 @@ pub fn plan_spark_cluster(nodes: u32, enable_dcp: bool) -> SparkClusterPlan {
     }
 }
 
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct SparkInferStats {
+    pub status: i32,
+    pub num_layers: u32,
+    pub hidden_size: u32,
+    pub generated_tokens: u32,
+    pub weight_bytes: u64,
+    pub kv_bytes: u64,
+    pub load_ms: f64,
+    pub ttft_ms: f64,
+    pub decode_tok_s: f64,
+    pub page_cache_delta_mb: f64,
+}
+
 pub extern service SparkSys {
     fn probe(mut info: RawSparkInfo) -> i32 = "be_spark_probe"
     fn rmsnorm_f32(
@@ -184,6 +199,15 @@ pub extern service SparkSys {
     fn verify_quant(quant_kind: u32, rows: u32, cols: u32, mut probe: SparkKernelProbe) -> i32 = "be_spark_verify_quant"
     fn verify_dio_arena(path: [u8], expected_fnv1a: u64, mut probe: SparkKernelProbe) -> i32 = "be_spark_verify_dio_arena"
     fn bench_roofline(bench_kind: u32, mut probe: SparkKernelProbe) -> i32 = "be_spark_bench_roofline"
+    fn run_infer(
+        model_path: [u8],
+        prompt_ids: [i32],
+        max_new_tokens: u32,
+        kv_mode: u32,
+        weight_mode: u32,
+        mut out_tokens: [i32],
+        mut stats: SparkInferStats,
+    ) -> i32 = "be_spark_run_infer"
 }
 
 priv fn decode_utf8(buf: [u8], len: u32) -> str {
@@ -318,4 +342,41 @@ pub fn bench_roofline(kind: SparkRooflineBench) -> SparkKernelProbe needs { Spar
     let probe = zero_probe()
     let rc = SparkSys.bench_roofline(code, mut probe)
     check_rc(rc, probe)?
+}
+
+/// Run end-to-end native LLM inference on Engine 2 (GB10 CUDA Spark) directly from Blood!
+/// `kv_mode`: 0 = FP8 E4M3 default, 1 = BF16 lossless, 2 = TQ4 compact.
+/// `weight_mode`: 0 = native, 1 = auto-pack BF12 lossless (1.5 B/param).
+pub fn run_generate(
+    model_path: str,
+    prompt_ids: [i32],
+    max_new_tokens: u32,
+    kv_mode: u32,
+    weight_mode: u32,
+    mut out_tokens: [i32],
+) -> SparkInferStats needs { SparkSys } fails { SparkError } {
+    let st = SparkInferStats {
+        status: 0,
+        num_layers: 0,
+        hidden_size: 0,
+        generated_tokens: 0,
+        weight_bytes: 0,
+        kv_bytes: 0,
+        load_ms: 0.0,
+        ttft_ms: 0.0,
+        decode_tok_s: 0.0,
+        page_cache_delta_mb: 0.0,
+    }
+    let rc = SparkSys.run_infer(
+        std.bytes.of_str(model_path),
+        prompt_ids,
+        max_new_tokens,
+        kv_mode,
+        weight_mode,
+        mut out_tokens,
+        mut st,
+    )
+    if rc == -1 { fail SparkError.Unavailable }
+    if rc != 0 { fail SparkError.DispatchFailed { code: rc } }
+    st
 }

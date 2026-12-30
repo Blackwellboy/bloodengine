@@ -16,7 +16,7 @@
   - `classify_sku` distinguishing `DgxStationGb300`, `HgxB300`, `HgxB200`, and `RtxPro6000`.
   - `plan_h128_moe_sharding`: Solves the `TP=4` Hadamard-128 divisibility hazard (e.g., `I = 2304 = 18 * 128` cannot split uniformly into `576` without cutting H128 blocks in half!) via exact uneven H128 blocks (`[640, 640, 512, 512]`) OR `HybridTpAttnEpMoe` (`TP=4` attention/shared + `EP=4` routed MoE with zero extra AllReduce).
   - `plan_blackwell_placement`: Cold-first HostMapped / NVLink-C2C placement planner for tight-VRAM configurations (e.g. `1× RTX PRO` 94.5 GiB or `2× RTX PRO` 98.4 GiB/rank) plus Host-RAM Engram/HiCache pinning on 256+ GiB workstations and DGX Station's 496 GB Grace LPDDR5X.
-- **Native CUDA kernel foundation (`native/cuda/blackwell/`):** Multi-arch `sm_100a;sm_103a;sm_120a` zero-spill kernels with compile-time `has_tcgen05_tmem()` dispatch guard.
+- **Native CUDA kernel foundation (`native/cuda/blackwell/`):** Multi-arch `sm_100a;sm_103a;sm_120a` (`libbloodengine_cuda_blackwell.so`, **0 warnings / 0 spill stores / 0 spill loads**) with compile-time `has_tcgen05_tmem()` dispatch guard, plus `be_blackwell_verify` live hardware parity harness verifying `0-ULP M=1 == M=16` invariance across `mpad8_zero_copy`, 2-kernel 128-bit streaming BF16 mega-fused `mHC`, single-stream fused FP8 SDPA + sigmoid attention gate + `SPLIT_K=16` LSE reduction, and fused BF16 router + Top-K (`256` experts).
 
 ## Full Engine Design Laws (Milestones M1–M5)
 

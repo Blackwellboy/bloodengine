@@ -15,10 +15,13 @@
 - **Optional upstream `ml-explore/mlx-c` bridge** (`pkg/metal/native/mlxc_bridge.c` + `pkg/metal/mlxc.blood`) loading `libmlxc.dylib` dynamically via `dlopen` when installed, with clean standalone fallback.
 - **Exact Metal 4 NAX detection:** Enforces `macos >= 26.2 && gpu_gen >= (arch.ends_with("p") ? 18 : 17)` so non-NAX Apple GPUs (M1–M4 and `g17p`) never silently execute invalid NAX dispatches.
 - **Mac Default `Q8_0` (`INT8`) KV Cache:** `be_q8_kv_quantize` + zero-dequant `be_q8_sdpa_decode` verified live against CPU FP64 at odd `seq_len = 137` (`GQA 8:2`, `head_dim = 128`).
-- **Live GPU compute kernels verified against CPU FP64 at unaligned shapes:**
-  - Core ops: `be_rmsnorm_f32`, `be_gemv_f32`, `be_swiglu_f32`, `be_rope_f32` (NeoX + Interleaved + YaRN).
-  - 8 Quantized GEMV codecs: `Affine 4-bit`, `Affine 6-bit`, `JANGH 3-bit H32` (OddCubicV2 + in-register SIMD-32 FWHT), `JANGT 2.5 bpw H128` (12-bit trellis + TG FWHT-128), `OCP MXFP4`, `NVIDIA NVFP4`, `GGUF Q4_0`, `EXL3 MUL1 H128`.
-  - MoE & Zero-Copy I/O: Softmax & DeepSeek Sigmoid+Bias Top-K routers (`384E top-6`), plus zero-copy `open()` + `fcntl(fd, F_NOCACHE, 1)` + `pread()` directly into an `MTLResourceStorageModeShared` unified Metal buffer verified via GPU FNV-1a checksum.
+- **Live GPU compute kernels verified against CPU FP64 at unaligned shapes (21 live Metal kernels):**
+  - Core ops: `be_rmsnorm_f32`, `be_layernorm_f32`, `be_gemv_f32`, `be_swiglu_f32`, `be_rope_f32` (NeoX + Interleaved + YaRN + partial RoPE), GPU argmax (`be_m_argmax_f32`).
+  - Quantized GEMV codecs: MLX-style `qmv_fast` (`2 SGs × 4 rows/SG`, branchless factored SIMD `float4` unpackers, `ctz(gs)` bit-shift, `F16` + `BF16` scales) for `Affine 2/3/4/5/6/8-bit`, `JANGH 3-bit H32`, `JANGT 2.5 bpw H128`, `OCP MXFP4`, `NVIDIA NVFP4`, `EXL3 MUL1 H128`, and native **GGUF `Q4_0`, `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`**.
+  - Hybrid SSM & MoE & Direct I/O: `GDN` (Qwen3.5 Gated DeltaNet + fused Q-gate), `ShortConv` (LFM2/2.5), `Mamba-2 SSD`, Softmax & DeepSeek Sigmoid+Bias Top-K routers (`384E top-6`), Metal 3 `simdgroup_half8x8 -> float8x8` (`BF_MMA=0`), Hardware Metal 4.0 M5 NAX cooperative `execution_simdgroups<8>` (`bit_exact_err=0`, measured live **`52.46 BF16 TFLOPS`** and **`27.62 INT8 TOPS`** on M5 Max 40c), persistent `F_NOCACHE` FD cache (`pread` zero-copy into `MTLResourceStorageModeShared`), and macOS `F_NOCACHE` O(1) oldest-cache SSD evictor (`be_ssd_cache.h`).
+- **Live Multi-Family End-to-End Inference Verified on Apple M5 Max (`Q8_0` INT8 KV default):**
+  - `Nanbeige4.3-33B-JANG_4D` (33B 52L mixed 4/5/6/8-bit, 20.20 GB): **`23.15 tok/s`** (`467.6 GB/s` sustained = `76%` peak BW, `1.56 s` zero-copy `F_NOCACHE` load, `188.5 ms` TTFT).
+  - `Qwen3-0.6B` (`233.2 tok/s`), `SmolLM2-360M` (`307.5 tok/s`), `Gemma-3-1B` (`148.0 tok/s`, clamped `precise::tanh` GeGLU + SWA), `Qwen3.5-0.8B` Hybrid GDN (`185.7 tok/s`), `LFM2-350M` ShortConv (`471.4 tok/s`), and native GGUF `Q4_K_M` (`Q5_0`+`Q4_K`+`Q6_K`, `268.8 tok/s`).
 - **Cross-OS buildability:** Non-macOS hosts link `native/metal_stub.c` cleanly so Linux CI checks and tests the full workspace.
 
 ## Full Engine Design Laws (Milestones M1–M5)

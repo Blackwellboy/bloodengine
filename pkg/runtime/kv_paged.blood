@@ -1,0 +1,264 @@
+namespace bloodengine.runtime
+
+// Zero-allocation Paged KV Block Pool with O(1) Free-List, O(1) Prefix Hash Sharing,
+// and O(1) Intrusive Oldest-Unpinned LRU Eviction.
+//
+// Exploits Blood's flat arena ownership (`Vec<KvPageMeta>` + u32 indices, no ARC/GC):
+// - `acquire_or_evict`, `touch_block`, `release_block`, and `lookup_prefix_block` execute
+//   under `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`.
+// - Ref-counted (`ref_count > 0`) blocks are pinned and skipped cleanly during O(1) eviction.
+// - Reuses block IDs in-place (zero GPU `cudaMalloc`/`newBuffer` churn on continuous batching!).
+
+pub const KV_NULL_IDX: u32 = 4294967295
+pub const KV_HASH_BUCKETS: u32 = 256
+
+@derive(Copy, Eq, Show)
+pub struct KvPageMeta {
+    pub active: bool,
+    pub block_hash: u64,
+    pub parent_hash: u64,
+    pub ref_count: u32,
+    pub token_count: u32,
+    pub last_touch: u64,
+    pub prev_lru: u32,
+    pub next_lru: u32,
+    pub next_free: u32,
+    pub next_hash: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct KvPoolStats {
+    pub total_blocks: u32,
+    pub used_blocks: u32,
+    pub pinned_blocks: u32,
+    pub evictions: u64,
+    pub prefix_hits: u64,
+    pub prefix_misses: u64,
+}
+
+pub struct PagedKvBlockPool {
+    pub blocks: Vec<KvPageMeta>,
+    pub hash_heads: Vec<u32>,
+    pub free_head: u32,
+    pub lru_head: u32, // newest
+    pub lru_tail: u32, // oldest eviction candidate
+    pub capacity: u32,
+    pub used_blocks: u32,
+    pub pinned_blocks: u32,
+    pub tick: u64,
+    pub evictions: u64,
+    pub prefix_hits: u64,
+    pub prefix_misses: u64,
+}
+
+pub fn PagedKvBlockPool.new(capacity: u32) -> PagedKvBlockPool {
+    let blocks: Vec<KvPageMeta> = []
+    let i: u32 = 0
+    while i < capacity {
+        let nxt = if i + 1 < capacity { i + 1 } else { KV_NULL_IDX }
+        blocks.push(KvPageMeta {
+            active: false,
+            block_hash: 0,
+            parent_hash: 0,
+            ref_count: 0,
+            token_count: 0,
+            last_touch: 0,
+            prev_lru: KV_NULL_IDX,
+            next_lru: KV_NULL_IDX,
+            next_free: nxt,
+            next_hash: KV_NULL_IDX,
+        })
+        i += 1
+    }
+    let heads: Vec<u32> = []
+    let b: u32 = 0
+    while b < KV_HASH_BUCKETS {
+        heads.push(KV_NULL_IDX)
+        b += 1
+    }
+    PagedKvBlockPool {
+        blocks: blocks,
+        hash_heads: heads,
+        free_head: if capacity > 0 { 0 } else { KV_NULL_IDX },
+        lru_head: KV_NULL_IDX,
+        lru_tail: KV_NULL_IDX,
+        capacity: capacity,
+        used_blocks: 0,
+        pinned_blocks: 0,
+        tick: 0,
+        evictions: 0,
+        prefix_hits: 0,
+        prefix_misses: 0,
+    }
+}
+
+@inline
+fn kv_unlink_lru(mut pool: PagedKvBlockPool, idx: u32) {
+    let p = pool.blocks[idx.to_u64()].prev_lru
+    let n = pool.blocks[idx.to_u64()].next_lru
+    if p != KV_NULL_IDX {
+        pool.blocks[p.to_u64()].next_lru = n
+    } else if pool.lru_head == idx {
+        pool.lru_head = n
+    }
+    if n != KV_NULL_IDX {
+        pool.blocks[n.to_u64()].prev_lru = p
+    } else if pool.lru_tail == idx {
+        pool.lru_tail = p
+    }
+    pool.blocks[idx.to_u64()].prev_lru = KV_NULL_IDX
+    pool.blocks[idx.to_u64()].next_lru = KV_NULL_IDX
+}
+
+@inline
+fn kv_push_newest(mut pool: PagedKvBlockPool, idx: u32) {
+    pool.blocks[idx.to_u64()].prev_lru = KV_NULL_IDX
+    pool.blocks[idx.to_u64()].next_lru = pool.lru_head
+    if pool.lru_head != KV_NULL_IDX {
+        pool.blocks[pool.lru_head.to_u64()].prev_lru = idx
+    } else {
+        pool.lru_tail = idx
+    }
+    pool.lru_head = idx
+}
+
+@inline
+fn kv_unlink_hash(mut pool: PagedKvBlockPool, idx: u32) {
+    let h = pool.blocks[idx.to_u64()].block_hash
+    if h == 0 {
+        return
+    }
+    let b = h & 255
+    let cur = pool.hash_heads[b]
+    let prev = KV_NULL_IDX
+    while cur != KV_NULL_IDX {
+        if cur == idx {
+            let nxt = pool.blocks[cur.to_u64()].next_hash
+            if prev == KV_NULL_IDX {
+                pool.hash_heads[b] = nxt
+            } else {
+                pool.blocks[prev.to_u64()].next_hash = nxt
+            }
+            pool.blocks[cur.to_u64()].next_hash = KV_NULL_IDX
+            return
+        }
+        prev = cur
+        cur = pool.blocks[cur.to_u64()].next_hash
+    }
+}
+
+@inline
+fn kv_link_hash(mut pool: PagedKvBlockPool, idx: u32, block_hash: u64) {
+    if block_hash == 0 {
+        return
+    }
+    let b = block_hash & 255
+    pool.blocks[idx.to_u64()].next_hash = pool.hash_heads[b]
+    pool.hash_heads[b] = idx
+}
+
+/// O(1) prefix-block lookup with automatic ref-count pinning & LRU refresh (0 heap allocs!).
+@inline
+pub fn PagedKvBlockPool.lookup_and_pin(mut pool: PagedKvBlockPool, block_hash: u64) -> Option<u32> {
+    if block_hash == 0 {
+        pool.prefix_misses += 1
+        return .None
+    }
+    let b = block_hash & 255
+    let cur = pool.hash_heads[b]
+    while cur != KV_NULL_IDX {
+        let blk = pool.blocks[cur.to_u64()]
+        if blk.active && blk.block_hash == block_hash {
+            pool.tick += 1
+            if blk.ref_count == 0 {
+                pool.pinned_blocks += 1
+            }
+            pool.blocks[cur.to_u64()].ref_count += 1
+            pool.blocks[cur.to_u64()].last_touch = pool.tick
+            kv_unlink_lru(mut pool, cur)
+            kv_push_newest(mut pool, cur)
+            pool.prefix_hits += 1
+            return .Some(cur)
+        }
+        cur = blk.next_hash
+    }
+    pool.prefix_misses += 1
+    .None
+}
+
+/// Release a sequence's pin on a KV block (stays cached as an unpinned prefix until evicted!).
+@inline
+pub fn PagedKvBlockPool.release(mut pool: PagedKvBlockPool, idx: u32) {
+    if idx >= pool.capacity {
+        return
+    }
+    let rc = pool.blocks[idx.to_u64()].ref_count
+    if rc > 0 {
+        pool.blocks[idx.to_u64()].ref_count = rc - 1
+        if rc == 1 && pool.pinned_blocks > 0 {
+            pool.pinned_blocks -= 1
+        }
+    }
+}
+
+/// Acquire a physical KV block in O(1): pops free list if available, else evicts the oldest
+/// unpinned (`ref_count == 0`) block from `lru_tail` in-place with zero heap allocations!
+@inline
+pub fn PagedKvBlockPool.acquire_or_evict(
+    mut pool: PagedKvBlockPool,
+    block_hash: u64,
+    parent_hash: u64,
+    token_count: u32,
+) -> Option<u32> {
+    let chosen = KV_NULL_IDX
+    if pool.free_head != KV_NULL_IDX {
+        chosen = pool.free_head
+        pool.free_head = pool.blocks[chosen.to_u64()].next_free
+        pool.used_blocks += 1
+    } else {
+        // Walk from oldest (`lru_tail`) skipping actively pinned blocks (`ref_count > 0`).
+        let cur = pool.lru_tail
+        while cur != KV_NULL_IDX {
+            if pool.blocks[cur.to_u64()].ref_count == 0 {
+                chosen = cur
+                break
+            }
+            cur = pool.blocks[cur.to_u64()].prev_lru
+        }
+        if chosen == KV_NULL_IDX {
+            return .None
+        }
+        kv_unlink_lru(mut pool, chosen)
+        kv_unlink_hash(mut pool, chosen)
+        pool.evictions += 1
+    }
+
+    pool.tick += 1
+    pool.blocks[chosen.to_u64()] = KvPageMeta {
+        active: true,
+        block_hash: block_hash,
+        parent_hash: parent_hash,
+        ref_count: 1,
+        token_count: token_count,
+        last_touch: pool.tick,
+        prev_lru: KV_NULL_IDX,
+        next_lru: KV_NULL_IDX,
+        next_free: KV_NULL_IDX,
+        next_hash: KV_NULL_IDX,
+    }
+    pool.pinned_blocks += 1
+    kv_push_newest(mut pool, chosen)
+    kv_link_hash(mut pool, chosen, block_hash)
+    .Some(chosen)
+}
+
+pub fn PagedKvBlockPool.stats(pool: PagedKvBlockPool) -> KvPoolStats {
+    KvPoolStats {
+        total_blocks: pool.capacity,
+        used_blocks: pool.used_blocks,
+        pinned_blocks: pool.pinned_blocks,
+        evictions: pool.evictions,
+        prefix_hits: pool.prefix_hits,
+        prefix_misses: pool.prefix_misses,
+    }
+}

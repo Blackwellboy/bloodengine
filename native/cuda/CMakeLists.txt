@@ -71,6 +71,19 @@ if(BE_BUILD_SPARK)
         ${CMAKE_CURRENT_SOURCE_DIR}/../include
         ${CMAKE_CURRENT_SOURCE_DIR}/spark
     )
+
+    add_executable(be_blackwell_verify blackwell/blackwell_verify.cu)
+    target_include_directories(be_blackwell_verify PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/common
+        ${CMAKE_CURRENT_SOURCE_DIR}/blackwell
+    )
+    set_target_properties(be_blackwell_verify PROPERTIES
+        CUDA_ARCHITECTURES "${BE_SPARK_ARCHS}"
+    )
+    target_compile_options(be_blackwell_verify PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
+    )
 endif()
 
 if(BE_BUILD_BLACKWELL)

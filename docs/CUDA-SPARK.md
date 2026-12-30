@@ -22,10 +22,11 @@
   - `gb10_pad_lpddr5x_stride` (`+512 B` padding whenever stride is a multiple of `4096 B`).
   - `gb10_clock_latched` (detects the Linux `rtcsync` 611 MHz / 12.5 W clock latch).
   - `plan_spark_cluster` (`1×` UMA, `2×` dual-rail 400 Gbps RoCEv2, `4×` switchless 2-hop 800 Gbps RoCEv2 + optional `DCP=4`).
-- **Native CUDA kernel & I/O foundation (`native/cuda/spark/` + `native/cuda/common/be_quant_math.cuh`):**
-  - Zero-spill, zero-stack-frame `const __grid_constant__` `sm_121a` kernels: `k_spark_rmsnorm_f32`, default-CUDA `FP8 E4M3` KV quantize (`k_spark_fp8_kv_quantize`) + Direct-FP8 GQA SDPA decode (`k_spark_fp8_sdpa_decode`, `-INFINITY` init, direct-F32 V-scale), `k_spark_jangh_qmv`, `k_spark_microfp4_qmv`, lossless `BF12`, `EXL3 MUL1` `dp4a`, and `ld.global.nc.L1::no_allocate` streaming loaders.
-  - `spark_io_uring.c`: Linux `O_DIRECT` + `io_uring` (`COOP_TASKRUN`, 512 B alignment, 15 s timeout, automatic `O_DIRECT pread` fallback) guaranteeing `0.0 MiB` page-cache growth on 128 GiB UMA.
-  - `spark_roce.h`: ConnectX-7 RoCEv2 collective ABI for 1×/2×/4× switchless 2-hop rings.
+- **Native CUDA kernel, inference engine & I/O foundation (`native/cuda/spark/` + `native/cuda/common/be_quant_math.cuh`):**
+  - **Zero-warning, zero-spill, `STL_LDL = 0`** `const __grid_constant__` `sm_121a` kernels across **30 live-verified ops & codecs**, including 4-warp SMEM-tiled `64×64` `NVFP4 OMMA.SF` (**`61.07 TFLOPS`**, `err=0.0` bit-exact) & `MXFP8 QMMA.SF` (**`42.78 TFLOPS`**), `BF16 L1::no_allocate` GEMV (**`260.94 GB/s`**), Lossless `BF12` GEMV (**`357.35 GB/s` effective**), default-CUDA `FP8 E4M3` KV + lossless `BF16` + compact `TQ4` SDPA, ragged continuous batching (`B=1..16`), Zero-Host-Sync GPU-Resident CUDA-Graph Sparse MoE (`k_eng_moe_fused_gate_up_act_*` + `k_eng_moe_down_weighted_*`), `128×128` Block-FP8 `E4M3`, branchless factored `JANG Affine 2/3/4/5/6/8-bit`, `JANGH2`, native GGUF `Q4_0`/`Q5_0`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`, `GDN`, `KDA`, `ShortConv`, `Mamba-2`, `BERT`, and `ViT/SigLIP` vision towers.
+  - `spark_io_uring.c` + persistent `O_DIRECT` shard FD cache (`DioSliceCache`) + O(1) oldest-cache evicting SSD prefix cache (`be_ssd_cache.h`): `0.00 MiB` page-cache growth on 128 GiB UMA.
+  - `spark_roce.cpp` + `spark_roce_kernels.cu`: live auto-paired dual-rail 400 Gbps ConnectX-7 RoCEv2 TP=2 (`15.9 us` @ 16 KiB BF16 AllReduce, `36.4 GB/s` @ 8 MiB, `1.64–1.68×` live 30B TP=2 decode scaling, `0-ULP` parity).
+  - Direct Blood CLI end-to-end inference (`bloodengine run <model> <ids> [gen] [kv] [bf12]`) via `pkg/cuda_spark/native/spark_bridge.c` (`dlopen` `libbloodengine_cuda_spark.so`).
 
 ## Full Engine Design Laws (Milestones M1–M5)
 

@@ -37,6 +37,67 @@ typedef int32_t (*fn_be_cuda_verify_quant)(uint32_t, uint32_t, uint32_t, be_kern
 typedef int32_t (*fn_be_cuda_verify_dio)(const uint8_t *, size_t, uint64_t, be_kernel_probe_t *);
 typedef int32_t (*fn_be_cuda_bench)(uint32_t, be_kernel_probe_t *);
 
+/* Mirrors spark_engine.h ABI for dlopen-based end-to-end Blood CLI inference */
+typedef struct be_eng_opts_abi_t {
+    const char *model_path;
+    uint32_t    kv_mode;
+    uint32_t    weight_mode;
+    uint32_t    max_seq_len;
+    uint32_t    max_batch_size;
+    uint32_t    use_cuda_graph;
+    uint32_t    use_direct_io;
+    uint32_t    tp_rank;
+    uint32_t    tp_world_size;
+    uint32_t    roce_port;
+    const char *roce_peer_host;
+    uint32_t    load_vision;
+    const char *ssd_cache_dir;
+    uint32_t    ssd_cache_mb;
+} be_eng_opts_abi_t;
+
+typedef struct be_eng_info_abi_t {
+    char     arch_name[64];
+    char     quant_summary[64];
+    uint32_t num_layers;
+    uint32_t hidden_size;
+    uint32_t intermediate_size;
+    uint32_t num_q_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t vocab_size;
+    uint32_t num_experts;
+    uint32_t top_k;
+    uint32_t is_bert;
+    uint32_t has_vision;
+    uint32_t tp_world_size;
+    uint64_t weight_bytes;
+    uint64_t kv_bytes;
+    double   load_ms;
+    double   page_cache_delta_mb;
+} be_eng_info_abi_t;
+
+typedef struct be_gen_stats_abi_t {
+    uint32_t prompt_tokens;
+    uint32_t generated_tokens;
+    uint32_t prefix_hit_tokens;
+    uint32_t spec_draft_tokens;
+    uint32_t spec_accepted_tokens;
+    double   ttft_ms;
+    double   prefill_tok_s;
+    double   decode_tok_s;
+    double   ssd_save_ms;
+    double   ssd_load_ms;
+    uint64_t ssd_evictions;
+    uint64_t ssd_recycled_slabs;
+    double   ssd_used_mb;
+} be_gen_stats_abi_t;
+
+typedef int32_t (*fn_be_engine_load)(const be_eng_opts_abi_t *, void **, be_eng_info_abi_t *);
+typedef void    (*fn_be_engine_free)(void *);
+typedef int32_t (*fn_be_engine_generate)(
+    void *, const int32_t *, uint32_t, uint32_t, int32_t, uint32_t, const char *,
+    int32_t *, uint32_t *, be_gen_stats_abi_t *);
+
 static void *g_spark_lib = NULL;
 
 static void *load_spark_lib(void) {
@@ -182,6 +243,71 @@ int32_t be_spark_bench_roofline(uint32_t bench_kind, be_kernel_probe_t *out_prob
     return fn(bench_kind, out_probe);
 }
 
+int32_t be_spark_run_infer(
+    const uint8_t *model_path, size_t model_path_len,
+    const int32_t *prompt_ids, size_t prompt_len,
+    uint32_t max_new_tokens,
+    uint32_t kv_mode,
+    uint32_t weight_mode,
+    int32_t *out_tokens, size_t out_cap,
+    be_spark_infer_stats_t *out_stats)
+{
+    if (!out_stats) return BE_ERR_INVALID_ARG;
+    memset(out_stats, 0, sizeof(*out_stats));
+    if (!model_path || model_path_len == 0 || model_path_len >= 1024 || !prompt_ids || prompt_len == 0) {
+        out_stats->status = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+    void *lib = load_spark_lib();
+    if (!lib) { out_stats->status = BE_ERR_UNAVAILABLE; return BE_ERR_UNAVAILABLE; }
+    fn_be_engine_load p_load = (fn_be_engine_load)dlsym(lib, "be_engine_load");
+    fn_be_engine_free p_free = (fn_be_engine_free)dlsym(lib, "be_engine_free");
+    fn_be_engine_generate p_gen = (fn_be_engine_generate)dlsym(lib, "be_engine_generate");
+    if (!p_load || !p_free || !p_gen) { out_stats->status = BE_ERR_UNAVAILABLE; return BE_ERR_UNAVAILABLE; }
+
+    char path_c[1024];
+    memcpy(path_c, model_path, model_path_len);
+    path_c[model_path_len] = '\0';
+
+    be_eng_opts_abi_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.model_path = path_c;
+    opts.kv_mode = kv_mode;
+    opts.weight_mode = weight_mode;
+    opts.max_seq_len = 2048;
+    opts.max_batch_size = 1;
+    opts.use_cuda_graph = 1;
+    opts.use_direct_io = 1;
+    opts.tp_world_size = 1;
+    opts.tp_rank = 0;
+
+    void *eng = NULL;
+    be_eng_info_abi_t info;
+    memset(&info, 0, sizeof(info));
+    int32_t rc = p_load(&opts, &eng, &info);
+    if (rc != BE_OK || !eng) { out_stats->status = rc; return rc; }
+
+    uint32_t req_gen = max_new_tokens;
+    if ((size_t)req_gen > out_cap) req_gen = (uint32_t)out_cap;
+    uint32_t got_len = 0;
+    be_gen_stats_abi_t gstats;
+    memset(&gstats, 0, sizeof(gstats));
+    rc = p_gen(eng, prompt_ids, (uint32_t)prompt_len, req_gen, -1, 0u, NULL, out_tokens, &got_len, &gstats);
+    p_free(eng);
+
+    out_stats->status = rc;
+    out_stats->num_layers = info.num_layers;
+    out_stats->hidden_size = info.hidden_size;
+    out_stats->generated_tokens = got_len;
+    out_stats->weight_bytes = info.weight_bytes;
+    out_stats->kv_bytes = info.kv_bytes;
+    out_stats->load_ms = info.load_ms;
+    out_stats->ttft_ms = gstats.ttft_ms;
+    out_stats->decode_tok_s = gstats.decode_tok_s;
+    out_stats->page_cache_delta_mb = info.page_cache_delta_mb;
+    return rc;
+}
+
 #else
 
 static int32_t set_unavail(be_kernel_probe_t *out_probe) {
@@ -225,6 +351,24 @@ int32_t be_spark_verify_dio_arena(
 
 int32_t be_spark_bench_roofline(uint32_t bench_kind, be_kernel_probe_t *out_probe) {
     (void)bench_kind; return set_unavail(out_probe);
+}
+
+int32_t be_spark_run_infer(
+    const uint8_t *model_path, size_t model_path_len,
+    const int32_t *prompt_ids, size_t prompt_len,
+    uint32_t max_new_tokens,
+    uint32_t kv_mode,
+    uint32_t weight_mode,
+    int32_t *out_tokens, size_t out_cap,
+    be_spark_infer_stats_t *out_stats)
+{
+    (void)model_path; (void)model_path_len; (void)prompt_ids; (void)prompt_len;
+    (void)max_new_tokens; (void)kv_mode; (void)weight_mode; (void)out_tokens; (void)out_cap;
+    if (out_stats) {
+        memset(out_stats, 0, sizeof(*out_stats));
+        out_stats->status = BE_ERR_UNAVAILABLE;
+    }
+    return BE_ERR_UNAVAILABLE;
 }
 
 #endif

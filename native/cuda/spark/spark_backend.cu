@@ -710,7 +710,7 @@ static int32_t verify_op_nvfp4_omma_sf(be_kernel_probe_t *p) {
 
     const float gscale = 0.25f;
     GpuTimer tm; tm.start();
-    k_spark_nvfp4_mma_gemm<<<dim3((N + 7) / 8, (M + 15) / 16), 32>>>(Nvfp4MmaDesc{
+    k_spark_nvfp4_mma_gemm<<<dim3((N + 63) / 64, (M + 63) / 64), 128>>>(Nvfp4MmaDesc{
         da, dsa, db, dsb, dc, M, N, K, gscale
     });
     double us = 0.0; cudaError_t ce = tm.stop(us);
@@ -757,7 +757,7 @@ static int32_t verify_op_mxfp8_qmma_sf(be_kernel_probe_t *p) {
     cudaMemcpy(dsa, hsa, sa_bytes, cudaMemcpyHostToDevice); cudaMemcpy(dsb, hsb, sb_bytes, cudaMemcpyHostToDevice);
 
     GpuTimer tm; tm.start();
-    k_spark_mxfp8_mma_gemm<<<dim3((N + 7) / 8, (M + 15) / 16), 32>>>(Mxfp8MmaDesc{
+    k_spark_mxfp8_mma_gemm<<<dim3((N + 63) / 64, (M + 63) / 64), 128>>>(Mxfp8MmaDesc{
         da, dsa, db, dsb, dc, M, N, K
     });
     double us = 0.0; cudaError_t ce = tm.stop(us);
@@ -1411,8 +1411,8 @@ extern "C" int32_t be_cuda_spark_bench_roofline(uint32_t bench_kind, be_kernel_p
         out_probe->max_abs_err = eff_gbps;
         return BE_OK;
     } else if (bench_kind == 2 || bench_kind == 3) {
-        /* 2: NVFP4 OMMA.SF Tensor Core (1024x1024x1024); 3: MXFP8 QMMA.SF Tensor Core (1024x1024x1024) */
-        const uint32_t M = 1024, N = 1024, K = 1024;
+        /* 2: NVFP4 OMMA.SF Tensor Core (2048^3 4-warp 64x64 SMEM-tiled); 3: MXFP8 QMMA.SF TC */
+        const uint32_t M = 2048, N = 2048, K = 2048;
         uint8_t *da, *db, *dsa, *dsb; float *dc;
         if (bench_kind == 2) {
             cudaMalloc(&da, M * (K / 2)); cudaMalloc(&db, N * (K / 2));
@@ -1429,9 +1429,9 @@ extern "C" int32_t be_cuda_spark_bench_roofline(uint32_t bench_kind, be_kernel_p
         for (int it = 0; it < kIters; it++) {
             GpuTimer tm; tm.start();
             if (bench_kind == 2) {
-                k_spark_nvfp4_mma_gemm<<<dim3(N / 8, M / 16), 32>>>(Nvfp4MmaDesc{ da, dsa, db, dsb, dc, M, N, K, 1.0f });
+                k_spark_nvfp4_mma_gemm<<<dim3(N / 64, M / 64), 128>>>(Nvfp4MmaDesc{ da, dsa, db, dsb, dc, M, N, K, 1.0f });
             } else {
-                k_spark_mxfp8_mma_gemm<<<dim3(N / 8, M / 16), 32>>>(Mxfp8MmaDesc{ da, dsa, db, dsb, dc, M, N, K });
+                k_spark_mxfp8_mma_gemm<<<dim3(N / 64, M / 64), 128>>>(Mxfp8MmaDesc{ da, dsa, db, dsb, dc, M, N, K });
             }
             tm.stop(times[it]);
         }

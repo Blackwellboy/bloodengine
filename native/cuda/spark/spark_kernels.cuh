@@ -1052,67 +1052,104 @@ struct Nvfp4MmaDesc {
     float global_scale;
 };
 
-static __global__ __launch_bounds__(32, 4) void k_spark_nvfp4_mma_gemm(
+/* 4-Warp SMEM-Tiled 64x64 Blackwell sm_121a NVFP4 OMMA.SF GEMM (8 MMAs/warp/K-step, 8x DRAM reuse!) */
+static __global__ __launch_bounds__(128, 3) void k_spark_nvfp4_mma_gemm(
     const __grid_constant__ Nvfp4MmaDesc d)
 {
-    const uint32_t tile_m = blockIdx.y * 16u;
-    const uint32_t tile_n = blockIdx.x * 8u;
-    const uint32_t lane = threadIdx.x;
-    if (tile_m >= d.M || tile_n >= d.N) return;
+    __shared__ __align__(16) uint8_t  sA[64][32];
+    __shared__ __align__(16) uint8_t  sB[64][32];
+    __shared__ __align__(16) uint32_t sSA[64];
+    __shared__ __align__(16) uint32_t sSB[64];
 
-    const uint32_t g = lane >> 2u;   /* 0..7 */
-    const uint32_t t = lane & 3u;    /* 0..3 */
-    const uint32_t k_half = d.K >> 1u;
+    const uint32_t bm = blockIdx.y * 64u;
+    const uint32_t bn = blockIdx.x * 64u;
+    if (bm >= d.M || bn >= d.N) return;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wm   = warp >> 1u; /* 0..1 (32 rows/warp) */
+    const uint32_t wn   = warp & 1u;  /* 0..1 (32 cols/warp) */
+    const uint32_t g    = lane >> 2u; /* 0..7 */
+    const uint32_t t    = lane & 3u;  /* 0..3 */
+
+    const uint32_t k_half  = d.K >> 1u;
     const uint32_t k_blk16 = d.K >> 4u;
+    const uint32_t lr      = tid >> 1u;        /* 0..63 */
+    const uint32_t lc      = (tid & 1u) << 4u; /* 0 or 16 */
 
-    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
-
-    for (uint32_t k0 = 0; k0 < d.K; k0 += 64u) {
-        const uint32_t r0 = tile_m + g;
-        const uint32_t r1 = tile_m + g + 8u;
-        const uint32_t n0 = tile_n + g;
-        const uint32_t kh = (k0 >> 1u) + t * 4u;
-
-        uint32_t a0 = (r0 < d.M) ? *reinterpret_cast<const uint32_t*>(d.a_fp4 + static_cast<size_t>(r0) * k_half + kh) : 0u;
-        uint32_t a1 = (r1 < d.M) ? *reinterpret_cast<const uint32_t*>(d.a_fp4 + static_cast<size_t>(r1) * k_half + kh) : 0u;
-        uint32_t a2 = (r0 < d.M) ? *reinterpret_cast<const uint32_t*>(d.a_fp4 + static_cast<size_t>(r0) * k_half + kh + 16u) : 0u;
-        uint32_t a3 = (r1 < d.M) ? *reinterpret_cast<const uint32_t*>(d.a_fp4 + static_cast<size_t>(r1) * k_half + kh + 16u) : 0u;
-
-        uint32_t b0 = (n0 < d.N) ? *reinterpret_cast<const uint32_t*>(d.b_fp4 + static_cast<size_t>(n0) * k_half + kh) : 0u;
-        uint32_t b1 = (n0 < d.N) ? *reinterpret_cast<const uint32_t*>(d.b_fp4 + static_cast<size_t>(n0) * k_half + kh + 16u) : 0u;
-
-        /* scale_vec::4X: 4 UE4M3 bytes packed per 32-bit register for k0..k0+63 (4 blocks of 16) */
-        const uint32_t kb = k0 >> 4u;
-        const uint32_t s_row_a = tile_m + (lane & 15u); /* lanes 0..15 carry rows 0..15? Verify exact MMA scale lane mapping! */
-        uint32_t sfa = 0u, sfb = 0u;
-        if ((lane & 3u) < 2u) {
-            uint32_t ra = tile_m + g + ((lane & 1u) ? 8u : 0u);
-            if (ra < d.M) {
-                const uint8_t* sp = d.sa_u8 + static_cast<size_t>(ra) * k_blk16 + kb;
-                sfa = static_cast<uint32_t>(sp[0]) | (static_cast<uint32_t>(sp[1]) << 8) |
-                      (static_cast<uint32_t>(sp[2]) << 16) | (static_cast<uint32_t>(sp[3]) << 24);
-            }
+    float c0[2][4], c1[2][4], c2[2][4], c3[2][4];
+    #pragma unroll
+    for (int ms = 0; ms < 2; ++ms) {
+        #pragma unroll
+        for (int ns = 0; ns < 4; ++ns) {
+            c0[ms][ns] = 0.0f; c1[ms][ns] = 0.0f; c2[ms][ns] = 0.0f; c3[ms][ns] = 0.0f;
         }
-        (void)s_row_a;
-        if (t == 0u && n0 < d.N) {
-            const uint8_t* sp = d.sb_u8 + static_cast<size_t>(n0) * k_blk16 + kb;
-            sfb = static_cast<uint32_t>(sp[0]) | (static_cast<uint32_t>(sp[1]) << 8) |
-                  (static_cast<uint32_t>(sp[2]) << 16) | (static_cast<uint32_t>(sp[3]) << 24);
-        }
-        mma_nvfp4_m16n8k64_sf(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1, sfa, sfb);
     }
 
-    const uint32_t r0 = tile_m + g;
-    const uint32_t r1 = tile_m + g + 8u;
-    const uint32_t c_col0 = tile_n + t * 2u;
-    const uint32_t c_col1 = c_col0 + 1u;
-    if (r0 < d.M && c_col0 < d.N) d.c_out[static_cast<size_t>(r0) * d.N + c_col0] = c0 * d.global_scale;
-    if (r0 < d.M && c_col1 < d.N) d.c_out[static_cast<size_t>(r0) * d.N + c_col1] = c1 * d.global_scale;
-    if (r1 < d.M && c_col0 < d.N) d.c_out[static_cast<size_t>(r1) * d.N + c_col0] = c2 * d.global_scale;
-    if (r1 < d.M && c_col1 < d.N) d.c_out[static_cast<size_t>(r1) * d.N + c_col1] = c3 * d.global_scale;
+    for (uint32_t k0 = 0; k0 < d.K; k0 += 64u) {
+        const uint32_t kh = (k0 >> 1u) + lc;
+        *reinterpret_cast<uint4*>(&sA[lr][lc]) = (bm + lr < d.M)
+            ? *reinterpret_cast<const uint4*>(d.a_fp4 + static_cast<size_t>(bm + lr) * k_half + kh)
+            : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&sB[lr][lc]) = (bn + lr < d.N)
+            ? *reinterpret_cast<const uint4*>(d.b_fp4 + static_cast<size_t>(bn + lr) * k_half + kh)
+            : make_uint4(0u, 0u, 0u, 0u);
+        if (tid < 64u) {
+            const uint32_t kb = k0 >> 4u;
+            if (bm + tid < d.M) {
+                const uint8_t* sp = d.sa_u8 + static_cast<size_t>(bm + tid) * k_blk16 + kb;
+                sSA[tid] = static_cast<uint32_t>(sp[0]) | (static_cast<uint32_t>(sp[1]) << 8) |
+                           (static_cast<uint32_t>(sp[2]) << 16) | (static_cast<uint32_t>(sp[3]) << 24);
+            } else sSA[tid] = 0u;
+            if (bn + tid < d.N) {
+                const uint8_t* sp = d.sb_u8 + static_cast<size_t>(bn + tid) * k_blk16 + kb;
+                sSB[tid] = static_cast<uint32_t>(sp[0]) | (static_cast<uint32_t>(sp[1]) << 8) |
+                           (static_cast<uint32_t>(sp[2]) << 16) | (static_cast<uint32_t>(sp[3]) << 24);
+            } else sSB[tid] = 0u;
+        }
+        __syncthreads();
+
+        uint32_t a0[2], a1[2], a2[2], a3[2], sfa[2];
+        #pragma unroll
+        for (uint32_t ms = 0; ms < 2u; ++ms) {
+            const uint32_t r0 = wm * 32u + ms * 16u + g;
+            const uint32_t r1 = r0 + 8u;
+            a0[ms] = *reinterpret_cast<const uint32_t*>(&sA[r0][t * 4u]);
+            a1[ms] = *reinterpret_cast<const uint32_t*>(&sA[r1][t * 4u]);
+            a2[ms] = *reinterpret_cast<const uint32_t*>(&sA[r0][t * 4u + 16u]);
+            a3[ms] = *reinterpret_cast<const uint32_t*>(&sA[r1][t * 4u + 16u]);
+            sfa[ms] = (t < 2u) ? sSA[wm * 32u + ms * 16u + g + (t ? 8u : 0u)] : 0u;
+        }
+        #pragma unroll
+        for (uint32_t ns = 0; ns < 4u; ++ns) {
+            const uint32_t rn = wn * 32u + ns * 8u + g;
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sB[rn][t * 4u]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sB[rn][t * 4u + 16u]);
+            const uint32_t sfb = (t == 0u) ? sSB[rn] : 0u;
+            mma_nvfp4_m16n8k64_sf(c0[0][ns], c1[0][ns], c2[0][ns], c3[0][ns], a0[0], a1[0], a2[0], a3[0], b0, b1, sfa[0], sfb);
+            mma_nvfp4_m16n8k64_sf(c0[1][ns], c1[1][ns], c2[1][ns], c3[1][ns], a0[1], a1[1], a2[1], a3[1], b0, b1, sfa[1], sfb);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (uint32_t ms = 0; ms < 2u; ++ms) {
+        const uint32_t r0 = bm + wm * 32u + ms * 16u + g;
+        const uint32_t r1 = r0 + 8u;
+        #pragma unroll
+        for (uint32_t ns = 0; ns < 4u; ++ns) {
+            const uint32_t cc0 = bn + wn * 32u + ns * 8u + t * 2u;
+            const uint32_t cc1 = cc0 + 1u;
+            if (r0 < d.M && cc0 < d.N) d.c_out[static_cast<size_t>(r0) * d.N + cc0] = c0[ms][ns] * d.global_scale;
+            if (r0 < d.M && cc1 < d.N) d.c_out[static_cast<size_t>(r0) * d.N + cc1] = c1[ms][ns] * d.global_scale;
+            if (r1 < d.M && cc0 < d.N) d.c_out[static_cast<size_t>(r1) * d.N + cc0] = c2[ms][ns] * d.global_scale;
+            if (r1 < d.M && cc1 < d.N) d.c_out[static_cast<size_t>(r1) * d.N + cc1] = c3[ms][ns] * d.global_scale;
+        }
+    }
 }
 
-/* Blackwell sm_121a Native Hardware Block-Scaled OCP MXFP8 QMMA.SF GEMM */
+/* Blackwell sm_121a Native Hardware Block-Scaled OCP MXFP8 QMMA.SF GEMM (4-Warp 64x64 SMEM-Tiled!) */
 struct Mxfp8MmaDesc {
     const uint8_t* a_fp8;  /* [M, K] E4M3 */
     const uint8_t* sa_u8;  /* [M, K/32] UE8M0 */
@@ -1124,54 +1161,90 @@ struct Mxfp8MmaDesc {
     uint32_t K;            /* multiple of 32 */
 };
 
-static __global__ __launch_bounds__(32, 4) void k_spark_mxfp8_mma_gemm(
+static __global__ __launch_bounds__(128, 3) void k_spark_mxfp8_mma_gemm(
     const __grid_constant__ Mxfp8MmaDesc d)
 {
-    const uint32_t tile_m = blockIdx.y * 16u;
-    const uint32_t tile_n = blockIdx.x * 8u;
-    const uint32_t lane = threadIdx.x;
-    if (tile_m >= d.M || tile_n >= d.N) return;
+    __shared__ __align__(16) uint8_t sA[64][32];
+    __shared__ __align__(16) uint8_t sB[64][32];
+    __shared__ __align__(16) uint8_t sSA[64];
+    __shared__ __align__(16) uint8_t sSB[64];
 
-    const uint32_t g = lane >> 2u;
-    const uint32_t t = lane & 3u;
+    const uint32_t bm = blockIdx.y * 64u;
+    const uint32_t bn = blockIdx.x * 64u;
+    if (bm >= d.M || bn >= d.N) return;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wm   = warp >> 1u;
+    const uint32_t wn   = warp & 1u;
+    const uint32_t g    = lane >> 2u;
+    const uint32_t t    = lane & 3u;
     const uint32_t k_blk = d.K >> 5u;
+    const uint32_t lr    = tid >> 1u;
+    const uint32_t lc    = (tid & 1u) << 4u;
 
-    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
-
-    for (uint32_t k0 = 0; k0 < d.K; k0 += 32u) {
-        const uint32_t r0 = tile_m + g;
-        const uint32_t r1 = tile_m + g + 8u;
-        const uint32_t n0 = tile_n + g;
-        const uint32_t kc = k0 + t * 4u;
-
-        uint32_t a0 = (r0 < d.M) ? *reinterpret_cast<const uint32_t*>(d.a_fp8 + static_cast<size_t>(r0) * d.K + kc) : 0u;
-        uint32_t a1 = (r1 < d.M) ? *reinterpret_cast<const uint32_t*>(d.a_fp8 + static_cast<size_t>(r1) * d.K + kc) : 0u;
-        uint32_t a2 = (r0 < d.M) ? *reinterpret_cast<const uint32_t*>(d.a_fp8 + static_cast<size_t>(r0) * d.K + kc + 16u) : 0u;
-        uint32_t a3 = (r1 < d.M) ? *reinterpret_cast<const uint32_t*>(d.a_fp8 + static_cast<size_t>(r1) * d.K + kc + 16u) : 0u;
-
-        uint32_t b0 = (n0 < d.N) ? *reinterpret_cast<const uint32_t*>(d.b_fp8 + static_cast<size_t>(n0) * d.K + kc) : 0u;
-        uint32_t b1 = (n0 < d.N) ? *reinterpret_cast<const uint32_t*>(d.b_fp8 + static_cast<size_t>(n0) * d.K + kc + 16u) : 0u;
-
-        const uint32_t kb = k0 >> 5u;
-        uint32_t sa = 0x7Fu, sb = 0x7Fu;
-        if (t < 2u) {
-            uint32_t ra = tile_m + g + ((t == 1u) ? 8u : 0u);
-            if (ra < d.M) sa = static_cast<uint32_t>(d.sa_u8[static_cast<size_t>(ra) * k_blk + kb]);
+    float c0[2][4], c1[2][4], c2[2][4], c3[2][4];
+    #pragma unroll
+    for (int ms = 0; ms < 2; ++ms) {
+        #pragma unroll
+        for (int ns = 0; ns < 4; ++ns) {
+            c0[ms][ns] = 0.0f; c1[ms][ns] = 0.0f; c2[ms][ns] = 0.0f; c3[ms][ns] = 0.0f;
         }
-        if (t == 0u && n0 < d.N) {
-            sb = static_cast<uint32_t>(d.sb_u8[static_cast<size_t>(n0) * k_blk + kb]);
-        }
-        mma_mxfp8_m16n8k32_sf<0, 0, 0, 0>(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1, sa, sb);
     }
 
-    const uint32_t r0 = tile_m + g;
-    const uint32_t r1 = tile_m + g + 8u;
-    const uint32_t c_col0 = tile_n + t * 2u;
-    const uint32_t c_col1 = c_col0 + 1u;
-    if (r0 < d.M && c_col0 < d.N) d.c_out[static_cast<size_t>(r0) * d.N + c_col0] = c0;
-    if (r0 < d.M && c_col1 < d.N) d.c_out[static_cast<size_t>(r0) * d.N + c_col1] = c1;
-    if (r1 < d.M && c_col0 < d.N) d.c_out[static_cast<size_t>(r1) * d.N + c_col0] = c2;
-    if (r1 < d.M && c_col1 < d.N) d.c_out[static_cast<size_t>(r1) * d.N + c_col1] = c3;
+    for (uint32_t k0 = 0; k0 < d.K; k0 += 32u) {
+        const uint32_t kc = k0 + lc;
+        *reinterpret_cast<uint4*>(&sA[lr][lc]) = (bm + lr < d.M)
+            ? *reinterpret_cast<const uint4*>(d.a_fp8 + static_cast<size_t>(bm + lr) * d.K + kc)
+            : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&sB[lr][lc]) = (bn + lr < d.N)
+            ? *reinterpret_cast<const uint4*>(d.b_fp8 + static_cast<size_t>(bn + lr) * d.K + kc)
+            : make_uint4(0u, 0u, 0u, 0u);
+        if (tid < 64u) {
+            const uint32_t kb = k0 >> 5u;
+            sSA[tid] = (bm + tid < d.M) ? d.sa_u8[static_cast<size_t>(bm + tid) * k_blk + kb] : 0x7Fu;
+            sSB[tid] = (bn + tid < d.N) ? d.sb_u8[static_cast<size_t>(bn + tid) * k_blk + kb] : 0x7Fu;
+        }
+        __syncthreads();
+
+        uint32_t a0[2], a1[2], a2[2], a3[2], sa[2];
+        #pragma unroll
+        for (uint32_t ms = 0; ms < 2u; ++ms) {
+            const uint32_t r0 = wm * 32u + ms * 16u + g;
+            const uint32_t r1 = r0 + 8u;
+            a0[ms] = *reinterpret_cast<const uint32_t*>(&sA[r0][t * 4u]);
+            a1[ms] = *reinterpret_cast<const uint32_t*>(&sA[r1][t * 4u]);
+            a2[ms] = *reinterpret_cast<const uint32_t*>(&sA[r0][t * 4u + 16u]);
+            a3[ms] = *reinterpret_cast<const uint32_t*>(&sA[r1][t * 4u + 16u]);
+            sa[ms] = (t < 2u) ? static_cast<uint32_t>(sSA[wm * 32u + ms * 16u + g + (t ? 8u : 0u)]) : 0x7Fu;
+        }
+        #pragma unroll
+        for (uint32_t ns = 0; ns < 4u; ++ns) {
+            const uint32_t rn = wn * 32u + ns * 8u + g;
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sB[rn][t * 4u]);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sB[rn][t * 4u + 16u]);
+            const uint32_t sb = (t == 0u) ? static_cast<uint32_t>(sSB[rn]) : 0x7Fu;
+            mma_mxfp8_m16n8k32_sf<0, 0, 0, 0>(c0[0][ns], c1[0][ns], c2[0][ns], c3[0][ns], a0[0], a1[0], a2[0], a3[0], b0, b1, sa[0], sb);
+            mma_mxfp8_m16n8k32_sf<0, 0, 0, 0>(c0[1][ns], c1[1][ns], c2[1][ns], c3[1][ns], a0[1], a1[1], a2[1], a3[1], b0, b1, sa[1], sb);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (uint32_t ms = 0; ms < 2u; ++ms) {
+        const uint32_t r0 = bm + wm * 32u + ms * 16u + g;
+        const uint32_t r1 = r0 + 8u;
+        #pragma unroll
+        for (uint32_t ns = 0; ns < 4u; ++ns) {
+            const uint32_t cc0 = bn + wn * 32u + ns * 8u + t * 2u;
+            const uint32_t cc1 = cc0 + 1u;
+            if (r0 < d.M && cc0 < d.N) d.c_out[static_cast<size_t>(r0) * d.N + cc0] = c0[ms][ns];
+            if (r0 < d.M && cc1 < d.N) d.c_out[static_cast<size_t>(r0) * d.N + cc1] = c1[ms][ns];
+            if (r1 < d.M && cc0 < d.N) d.c_out[static_cast<size_t>(r1) * d.N + cc0] = c2[ms][ns];
+            if (r1 < d.M && cc1 < d.N) d.c_out[static_cast<size_t>(r1) * d.N + cc1] = c3[ms][ns];
+        }
+    }
 }
 
 /* ============================================================================

@@ -59,7 +59,7 @@ test "spark probe executes cleanly on any host" {
 }
 
 @target(os: "linux")
-test "live gb10 spark 29-kernel suite and zero-page-cache o_direct arena" {
+test "live gb10 spark 30-kernel suite and zero-page-cache o_direct arena" {
     provide { std.sys.Host, SparkSys } {
         let info = probe_device()
         if !info.available {

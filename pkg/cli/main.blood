@@ -207,8 +207,8 @@ priv fn run_spark_selftest() -> u8 needs {
     }
     write_line("  BENCH BF16 GEMV L1::no_allocate (4096x14336): ${b_bf16.max_abs_err} GB/s (${b_bf16.elapsed_us} us)")?
     write_line("  BENCH BF12 Lossless GEMV (4096x14336):        ${b_bf12.max_abs_err} GB/s eff (${b_bf12.elapsed_us} us)")?
-    write_line("  BENCH NVFP4 OMMA.SF TC (1024^3 1-warp/tile):  ${b_nvfp4.max_abs_err} TFLOPS (${b_nvfp4.elapsed_us} us)")?
-    write_line("  BENCH MXFP8 QMMA.SF TC (1024^3 1-warp/tile):  ${b_mxfp8.max_abs_err} TFLOPS (${b_mxfp8.elapsed_us} us)")?
+    write_line("  BENCH NVFP4 OMMA.SF TC (2048^3 4-warp SMEM):  ${b_nvfp4.max_abs_err} TFLOPS (${b_nvfp4.elapsed_us} us)")?
+    write_line("  BENCH MXFP8 QMMA.SF TC (2048^3 4-warp SMEM):  ${b_mxfp8.max_abs_err} TFLOPS (${b_mxfp8.elapsed_us} us)")?
     0u8
 }
 
@@ -389,15 +389,91 @@ priv fn run_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
     0u8
 }
 
+priv fn parse_csv_i32(csv: str) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let raw: [u8] = csv
+    let cur: i64 = 0
+    let has_digit = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        if c >= 48 && c <= 57 {
+            cur = cur * 10 + (c - 48).to_i64()
+            has_digit = true
+        } else if c == 44 {
+            if has_digit {
+                out.push(cur.to_i32())
+                cur = 0
+                has_digit = false
+            }
+        }
+        i += 1
+    }
+    if has_digit {
+        out.push(cur.to_i32())
+    }
+    out
+}
+
+priv fn run_native_generate(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio,
+    bloodengine.cuda.spark.SparkSys,
+} fails { std.sys.IoError } {
+    if args.len() < 3 {
+        write_line("usage: bloodengine run <model_dir_or_gguf> <prompt_ids_csv> [max_tokens=24] [fp8|bf16|tq4] [native|bf12]")?
+        return 2u8
+    }
+    let model = args[1]
+    let prompt = parse_csv_i32(args[2])
+    if prompt.is_empty() {
+        write_line("Error: empty prompt token IDs list")?
+        return 2u8
+    }
+    let max_toks: u32 = if args.len() >= 4 {
+        let v = parse_csv_i32(args[3])
+        if v.is_empty() || v[0] <= 0 { 24u32 } else { v[0].to_u32() }
+    } else {
+        24u32
+    }
+    let kv_mode: u32 = if args.len() >= 5 {
+        match args[4] {
+            "bf16" => 1u32,
+            "tq4" => 2u32,
+            _ => 0u32,
+        }
+    } else {
+        0u32
+    }
+    let wt_mode: u32 = if args.len() >= 6 && args[5] == "bf12" { 1u32 } else { 0u32 }
+    let out_toks: Vec<i32> = Vec.filled(max_toks.to_u64(), 0i32)
+    let st = bloodengine.cuda.spark.run_generate(model, prompt, max_toks, kv_mode, wt_mode, mut out_toks) catch {
+        e => {
+            write_line("Native engine run failed: ${e}")?
+            return 1u8
+        }
+    }
+    write_line("BLOOD_NATIVE_RUN layers=${st.num_layers} hidden=${st.hidden_size} wt=${gib_text(st.weight_bytes)} load=${st.load_ms}ms ttft=${st.ttft_ms}ms dec=${st.decode_tok_s} tok/s page_cache_delta=${st.page_cache_delta_mb}MB")?
+    let tok_line = "TOKENS="
+    let k: u32 = 0
+    while k < st.generated_tokens {
+        if k > 0 { tok_line.push(",") }
+        tok_line.push("${out_toks[k.to_u64()]}")
+        k += 1
+    }
+    write_line(tok_line)?
+    0u8
+}
+
 priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("bloodengine — Native LLM inference engine written in Blood")?
     write_line("")?
     write_line("Usage:")?
-    write_line("  bloodengine discover            Probe Metal (+ mlx-c), CUDA Spark (GB10), and all Blackwell GPUs")?
-    write_line("  bloodengine roofline            Print hardware-first physical rooflines for all 3 engines")?
-    write_line("  bloodengine selftest            Run live unaligned GPU quant/INT8-KV/RoPE/MoE parity suite")?
-    write_line("  bloodengine inspect <file>      Inspect safetensors, GGUF, or config.json (KV + sharding plan)")?
-    write_line("  bloodengine plan <config.json>  Print KV cache, sharding, and SpecDec plan for a model config")?
+    write_line("  bloodengine discover                      Probe Metal (+ mlx-c), CUDA Spark (GB10), and all Blackwell GPUs")?
+    write_line("  bloodengine roofline                      Print hardware-first physical rooflines for all 3 engines")?
+    write_line("  bloodengine selftest                      Run live unaligned GPU quant/INT8-KV/RoPE/MoE parity suite")?
+    write_line("  bloodengine run <model> <ids> [n] [kv]    Run native end-to-end GPU inference straight from Blood")?
+    write_line("  bloodengine inspect <file>                Inspect safetensors, GGUF, or config.json (KV + sharding plan)")?
+    write_line("  bloodengine plan <config.json>            Print KV cache, sharding, and SpecDec plan for a model config")?
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
@@ -424,6 +500,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 0u8
             },
             "selftest" => run_selftest()?,
+            "run" => run_native_generate(args)?,
             "inspect" | "plan" => {
                 if args.len() < 2 {
                     write_line("usage: bloodengine ${cmd} <path.safetensors|path.gguf|config.json>")?
