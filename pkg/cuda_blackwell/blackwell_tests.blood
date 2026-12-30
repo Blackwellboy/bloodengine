@@ -1,0 +1,66 @@
+namespace bloodengine.cuda.blackwell
+
+test "tp4 h128 sharding avoids cutting hadamard-128 blocks on 2304 intermediate" {
+    // 2304 / 4 = 576 which is NOT divisible by 128; UnevenH128Tp produces [640, 640, 512, 512]
+    let tp4 = plan_h128_moe_sharding(2304, 384, 4, false)
+    assert tp4.strategy == .UnevenH128Tp
+    assert tp4.h128_aligned
+    assert tp4.rank_inter_widths.len() == 4
+    assert tp4.rank_inter_widths[0] == 640
+    assert tp4.rank_inter_widths[1] == 640
+    assert tp4.rank_inter_widths[2] == 512
+    assert tp4.rank_inter_widths[3] == 512
+    assert (tp4.rank_inter_widths[0] + tp4.rank_inter_widths[1] + tp4.rank_inter_widths[2] + tp4.rank_inter_widths[3]) == 2304
+
+    // Batch-oriented EP4 keeps full 2304 intermediate and assigns 96 experts per rank
+    let ep4 = plan_h128_moe_sharding(2304, 384, 4, true)
+    assert ep4.strategy == .HybridTpAttnEpMoe
+    assert ep4.experts_per_rank == 96
+    assert ep4.rank_inter_widths[0] == 2304
+}
+
+test "blackwell placement plans dgx station gb300 b300 and rtx pro 6000 cleanly" {
+    // 4x RTX PRO 6000 with 50 GiB/GPU: 0 overflow, PCIe P2P, Engram in 512 GiB Host RAM
+    let rtx4 = plan_blackwell_placement(.RtxPro6000, 4, 50, 512, true)
+    assert rtx4.host_mapped_overflow_gib == 0
+    assert rtx4.use_pcie_p2p
+    assert !rtx4.use_nvlink_p2p
+    assert rtx4.engram_in_host_ram
+
+    // 2x RTX PRO 6000 with 98 GiB/GPU: cold-first HostMapped overflow (8 GiB), never refuses
+    let rtx2 = plan_blackwell_placement(.RtxPro6000, 2, 98, 256, true)
+    assert rtx2.host_mapped_overflow_gib == 8
+    assert rtx2.pin_embed_in_host
+    assert rtx2.pin_vision_in_host
+
+    // DGX Station GB300 (252 GB HBM3e + 496 GB Grace LPDDR5X): NVLink-C2C + Engram in coherent host RAM
+    let stn = plan_blackwell_placement(.DgxStationGb300, 1, 210, 496, true)
+    assert stn.host_mapped_overflow_gib == 0
+    assert stn.use_nvlink_p2p
+    assert stn.engram_in_host_ram
+
+    // 8x B300 HGX: NVLink 5.0 P2P, 278 GiB usable HBM3e/GPU
+    let b300 = plan_blackwell_placement(.HgxB300, 8, 120, 1024, true)
+    assert b300.host_mapped_overflow_gib == 0
+    assert b300.use_nvlink_p2p
+
+    // SKU classification
+    assert classify_sku(10, 3, true, 1) == .Some(.DgxStationGb300)
+    assert classify_sku(10, 3, false, 8) == .Some(.HgxB300)
+    assert classify_sku(10, 0, false, 8) == .Some(.HgxB200)
+    assert classify_sku(12, 0, false, 4) == .Some(.RtxPro6000)
+}
+
+test "blackwell probe executes cleanly on any host" {
+    provide { BlackwellSys } {
+        let info = probe_device()
+        assert !info.name.is_empty()
+        if info.available {
+            assert info.sm_count > 0
+            assert info.vram_bytes_per_gpu > 0
+        } else {
+            assert info.sm_count == 0
+            assert info.name == "unavailable"
+        }
+    }
+}

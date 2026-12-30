@@ -1,0 +1,99 @@
+namespace bloodengine.runtime
+
+/// Per-layer native sequence state category.
+/// Each architecture allocates ONLY its native per-layer state (never flattened generic KV).
+@derive(Copy, Eq, Show)
+pub enum LayerStateKind {
+    /// Standard full causal K/V growing on demand.
+    FullKv { num_kv_heads: u32, head_dim: u32 },
+    /// Bounded ring-buffer sliding-window attention K/V.
+    SlidingWindowKv { num_kv_heads: u32, head_dim: u32, window_size: u32 },
+    /// Shares K/V storage from an earlier owner layer (zero allocation).
+    SharedKv { owner_layer: u32 },
+    /// Compressed Multi-Head Latent Attention (MLA) + optional sparse indexer key state.
+    LatentMla { kv_lora_rank: u32, qk_rope_head_dim: u32, sparse_indexer_dim: u32 },
+    /// Recurrent Gated DeltaNet (GDN) or Kimi Delta Attention (KDA) matrix state + conv tail.
+    RecurrentDelta { num_heads: u32, key_dim: u32, val_dim: u32, conv_kernel: u32 },
+    /// Mamba-2 SSM state + short causal convolution tail.
+    RecurrentMamba2 { num_heads: u32, state_dim: u32, head_dim: u32, conv_kernel: u32 },
+}
+
+/// Computes bytes per token (or fixed recurrent state bytes) for one layer.
+pub fn LayerStateKind.state_bytes(kind: LayerStateKind, seq_len: u32, kv_prec: bloodengine.core.KvPrecision) -> u64 {
+    let elem_b = kv_prec.bytes_per_elem()
+    match kind {
+        .FullKv { num_kv_heads, head_dim } => {
+            let elems = 2.0 * seq_len.to_f64() * num_kv_heads.to_f64() * head_dim.to_f64()
+            (elems * elem_b).to_u64()
+        },
+        .SlidingWindowKv { num_kv_heads, head_dim, window_size } => {
+            let stored = if seq_len < window_size { seq_len } else { window_size }
+            let elems = 2.0 * stored.to_f64() * num_kv_heads.to_f64() * head_dim.to_f64()
+            (elems * elem_b).to_u64()
+        },
+        .SharedKv { owner_layer: _ } => 0,
+        .LatentMla { kv_lora_rank, qk_rope_head_dim, sparse_indexer_dim } => {
+            // Single shared latent vector (K==V) + rope key + optional sparse indexer key
+            let per_tok = (kv_lora_rank + qk_rope_head_dim + sparse_indexer_dim).to_f64()
+            (seq_len.to_f64() * per_tok * elem_b).to_u64()
+        },
+        .RecurrentDelta { num_heads, key_dim, val_dim, conv_kernel } => {
+            // Fixed O(1) FP32 matrix state + BF16 conv tail regardless of sequence length
+            let ssm_bytes = num_heads.to_u64() * key_dim.to_u64() * val_dim.to_u64() * 4
+            let conv_bytes = num_heads.to_u64() * key_dim.to_u64() * conv_kernel.to_u64() * 2
+            ssm_bytes + conv_bytes
+        },
+        .RecurrentMamba2 { num_heads, state_dim, head_dim, conv_kernel } => {
+            let ssm_bytes = num_heads.to_u64() * state_dim.to_u64() * head_dim.to_u64() * 4
+            let conv_bytes = num_heads.to_u64() * head_dim.to_u64() * conv_kernel.to_u64() * 2
+            ssm_bytes + conv_bytes
+        },
+    }
+}
+
+/// Sequence-level native state plan across all layers of a model.
+pub struct SeqStatePlan {
+    pub layers: Vec<LayerStateKind>,
+    pub kv_precision: bloodengine.core.KvPrecision,
+    pub page_tokens: u32,
+}
+
+/// Exact committed position and verification rollback watermark.
+/// Invariant: `committed_len <= allocated_capacity` and `buffer_logical_len == committed_len`
+/// even at odd/unaligned token counts (never pad restored logical length to block/page size).
+@derive(Copy, Eq, Show)
+pub struct StateCheckpoint {
+    pub committed_len: u32,
+    pub has_recurrent_snapshot: bool,
+    pub valid: bool,
+}
+
+pub fn SeqStatePlan.total_bytes(plan: SeqStatePlan, seq_len: u32) -> u64 {
+    let total: u64 = 0
+    for layer in plan.layers {
+        total += layer.state_bytes(seq_len, plan.kv_precision)
+    }
+    total
+}
+
+pub fn SeqStatePlan.has_recurrent_layers(plan: SeqStatePlan) -> bool {
+    for layer in plan.layers {
+        match layer {
+            .RecurrentDelta { .. } | .RecurrentMamba2 { .. } => { return true },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Exact rollback verification helper: rolling back from `tentative_len` to `ckpt.committed_len`
+/// requires a recurrent snapshot whenever the architecture contains GDN/KDA/Mamba2 layers.
+pub fn SeqStatePlan.can_rollback_exact(plan: SeqStatePlan, ckpt: StateCheckpoint, tentative_len: u32) -> bool {
+    if !ckpt.valid || ckpt.committed_len > tentative_len {
+        return false
+    }
+    if plan.has_recurrent_layers() && !ckpt.has_recurrent_snapshot {
+        return false
+    }
+    true
+}

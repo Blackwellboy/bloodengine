@@ -1,0 +1,37 @@
+namespace bloodengine.formats
+
+/// Parsed GGUF v2/v3 file header summary.
+@derive(Copy, Eq, Show)
+pub struct GgufHeader {
+    pub version: u32,
+    pub tensor_count: u64,
+    pub kv_count: u64,
+}
+
+/// Parse the 24-byte GGUF magic/version/tensor_count/kv_count header.
+pub fn parse_gguf_header(bytes: [u8]) -> GgufHeader fails { FormatError } {
+    if bytes.len() < 24 {
+        fail .TruncatedHeader
+    }
+    // Magic bytes: "GGUF" (0x47, 0x47, 0x55, 0x46)
+    if bytes[0] != 0x47u8 || bytes[1] != 0x47u8 || bytes[2] != 0x55u8 || bytes[3] != 0x46u8 {
+        fail .InvalidMagic
+    }
+    let version = std.bytes.load_u32_le(bytes, 4)
+    if version < 2 || version > 3 {
+        fail .InvalidMagic
+    }
+    let tensor_count = std.bytes.load_u64_le(bytes, 8)
+    let kv_count = std.bytes.load_u64_le(bytes, 16)
+    GgufHeader {
+        version: version,
+        tensor_count: tensor_count,
+        kv_count: kv_count,
+    }
+}
+
+/// Read a GGUF file header from disk using `std.sys.Fs`.
+pub fn read_gguf_header(path: str) -> GgufHeader needs { std.sys.Fs } fails { std.sys.IoError, FormatError } {
+    let raw = std.sys.Fs.read(path)?
+    parse_gguf_header(raw)?
+}

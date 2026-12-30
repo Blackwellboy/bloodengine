@@ -1,0 +1,40 @@
+namespace bloodengine.serve
+
+test "special token trie performs linear longest-match splitting" {
+    let trie = SpecialTokenTrie.new()
+    trie.insert("<|im_start|>", 151644)
+    trie.insert("<|im_end|>", 151645)
+    trie.insert("<think>", 151667)
+    trie.insert("<think_deep>", 151668)
+
+    let segs = trie.split("<|im_start|>user\nhello<think_deep>ok<|im_end|>")
+    assert segs.len() == 5
+    assert segs[0] == .Special { token_id: 151644, literal: "<|im_start|>" }
+    assert segs[1] == .Text { slice: "user\nhello" }
+    assert segs[2] == .Special { token_id: 151668, literal: "<think_deep>" }
+    assert segs[3] == .Text { slice: "ok" }
+    assert segs[4] == .Special { token_id: 151645, literal: "<|im_end|>" }
+}
+
+test "openai and anthropic sse framing round-trips valid json" {
+    let chunk = OpenAiStreamChunk {
+        id: "chatcmpl-1",
+        object: "chat.completion.chunk",
+        model: "deepseek-v4.1",
+        choices: [
+            OpenAiChoiceDelta {
+                index: 0,
+                delta: OpenAiDelta { role: "assistant", content: "hi", reasoning_content: "" },
+                finish_reason: "",
+            },
+        ],
+    }
+    let frame = format_openai_sse_chunk(chunk)
+    assert frame.starts_with("data: {")
+    assert frame.ends_with("\n\n")
+
+    let anth = format_anthropic_sse_event("content_block_delta", "{\"type\":\"text_delta\"}")
+    assert anth.starts_with("event: content_block_delta\ndata: ")
+    assert anth.ends_with("\n\n")
+    assert openai_sse_done() == "data: [DONE]\n\n"
+}

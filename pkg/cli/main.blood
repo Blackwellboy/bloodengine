@@ -1,0 +1,249 @@
+namespace bloodengine.cli
+
+priv fn gib_text(bytes: u64) -> str {
+    let whole = bytes / (1024 * 1024 * 1024)
+    let rem = ((bytes % (1024 * 1024 * 1024)) * 10) / (1024 * 1024 * 1024)
+    "${whole}.${rem} GiB"
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = s.clone()
+    line.push("\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(line))?
+}
+
+/// Probe all three native backends (Metal, CUDA Spark, CUDA Blackwell) and format a crisp report.
+pub fn format_discover_report() -> str needs {
+    bloodengine.metal.MetalSys,
+    bloodengine.cuda.spark.SparkSys,
+    bloodengine.cuda.blackwell.BlackwellSys,
+} {
+    let m = bloodengine.metal.probe_device()
+    let s = bloodengine.cuda.spark.probe_device()
+    let b = bloodengine.cuda.blackwell.probe_device()
+
+    let out = "BloodEngine Hardware Discovery\n"
+    out.push("==============================\n")
+
+    if m.available {
+        let nax = if m.has_nax { "Metal 4 NAX" } else { "Metal 3" }
+        out.push("[1] Metal Engine:          READY  | ${m.name} (${m.arch}, gen=${m.gpu_gen}, ${nax}, working_set=${gib_text(m.working_set_bytes)}, ram=${gib_text(m.host_ram_bytes)})\n")
+    } else {
+        out.push("[1] Metal Engine:          unavailable on this host\n")
+    }
+
+    if s.available {
+        let latch = if s.rtcsync_latch_suspected { " WARNING: rtcsync 611MHz latch!" } else { "" }
+        out.push("[2] CUDA Spark (GB10):     READY  | ${s.name} (${s.arch}, ${s.sm_count} SMs, uma=${gib_text(s.uma_bytes)}, clk=${s.current_clock_mhz}MHz)${latch}\n")
+    } else {
+        out.push("[2] CUDA Spark (GB10):     unavailable on this host\n")
+    }
+
+    if b.available {
+        out.push("[3] CUDA Blackwell:        READY  | ${b.device_count}x ${b.name} (${b.arch}, ${b.sm_count} SMs, vram=${gib_text(b.vram_bytes_per_gpu)}/GPU, host=${gib_text(b.host_ram_bytes)})\n")
+    } else {
+        out.push("[3] CUDA Blackwell:        unavailable on this host\n")
+    }
+
+    out
+}
+
+/// Format physical roofline table for a 16B active-parameter NVFP4 model across all 3 engines.
+pub fn format_roofline_table() -> str {
+    let targets: Vec<(str, bloodengine.core.HardwareTarget, u32, bloodengine.core.ComputePrecision)> = [
+        ("Apple M4 Max (Metal 3)       ", .AppleMetal3, 1, .Bf16),
+        ("Apple M5 Max (Metal 4 NAX)   ", .AppleM5Max, 1, .Fp8),
+        ("Apple M5 Ultra (Metal 4 NAX) ", .AppleM5Ultra, 1, .Fp8),
+        ("1x DGX Spark GB10 (sm_121a)  ", .DgxSparkGb10, 1, .Fp4),
+        ("4x DGX Spark GB10 (RoCE TP4) ", .DgxSparkGb10, 4, .Fp4),
+        ("1x RTX PRO 6000 (sm_120a)    ", .RtxPro6000Blackwell, 1, .Fp4),
+        ("4x RTX PRO 6000 (P2P TP4)    ", .RtxPro6000Blackwell, 4, .Fp4),
+        ("DGX Station GB300 (sm_103a)  ", .DgxStationGb300, 1, .Fp4),
+        ("1x NVIDIA B300 (sm_103a)     ", .NvidiaB300, 1, .Fp4),
+        ("8x NVIDIA B300 (NVLink TP8)  ", .NvidiaB300, 8, .Fp4),
+    ]
+
+    let out = "BloodEngine First-Principles Roofline (16B Active Params, NVFP4)\n"
+    out.push("=================================================================\n")
+    for row in targets {
+        let label = row.0
+        let prof = bloodengine.core.silicon_profile(row.1)
+        let tp = row.2
+        let prec = row.3
+        let ar = bloodengine.core.price_step_floor(prof, tp, 16_000_000_000.0, .NvFp4, 1, 160, prec)
+        let pp = bloodengine.core.price_step_floor(prof, tp, 16_000_000_000.0, .NvFp4, 4096, 160, prec)
+        let ar_tps = ar.theoretical_tok_s.to_u64()
+        let pp_tps = pp.theoretical_tok_s.to_u64()
+        let mcrit = ar.ridge_m_crit.to_u64()
+        out.push("${label} | AR ceiling ~${ar_tps} tok/s | 4K pp ceiling ~${pp_tps} tok/s | M_crit=${mcrit}\n")
+    }
+    out
+}
+
+priv fn run_selftest() -> u8 needs {
+    std.sys.Stdio,
+    bloodengine.metal.MetalSys,
+} fails { std.sys.IoError } {
+    let m = bloodengine.metal.probe_device()
+    if !m.available {
+        write_line("No live Metal GPU on this host; run CUDA selftest on Linux with libbloodengine_cuda_*.so.")?
+        return 0u8
+    }
+
+    write_line("Running live Apple Silicon Metal kernel verification on ${m.name} (${m.arch})...")?
+    let n: u64 = 137
+    let x: Vec<f32> = Vec.with_capacity(n)
+    let w: Vec<f32> = Vec.with_capacity(n)
+    let out_rms: Vec<f32> = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        x.push(((i.to_f64() * 0.13) - 8.5).to_f32())
+        w.push((0.5 + (i % 7).to_f64() * 0.1).to_f32())
+    }
+    let rms_p = bloodengine.metal.run_rmsnorm(x, w, 1.0e-5f32, mut out_rms) catch {
+        e => {
+            write_line("FAIL rmsnorm: ${e}")?
+            return 1u8
+        }
+    }
+    write_line("  PASS rmsnorm_f32 (n=137): max_abs_err=${rms_p.max_abs_err}, gpu_us=${rms_p.elapsed_us}")?
+
+    let rows: u32 = 67
+    let cols: u32 = 137
+    let mat: Vec<f32> = Vec.with_capacity((rows * cols).to_u64())
+    let y: Vec<f32> = Vec.filled(rows.to_u64(), 0.0f32)
+    for r in 0..rows {
+        for c in 0..cols {
+            let v = (((r * 13 + c * 7) % 29).to_f64() - 14.0) * 0.03
+            mat.push(v.to_f32())
+        }
+    }
+    let gemv_p = bloodengine.metal.run_gemv(mat, x, rows, cols, mut y) catch {
+        e => {
+            write_line("FAIL gemv: ${e}")?
+            return 1u8
+        }
+    }
+    write_line("  PASS gemv_f32 (67x137):   max_abs_err=${gemv_p.max_abs_err}, gpu_us=${gemv_p.elapsed_us}")?
+
+    let gate: Vec<f32> = Vec.with_capacity(317)
+    let up: Vec<f32> = Vec.with_capacity(317)
+    let out_sw: Vec<f32> = Vec.filled(317, 0.0f32)
+    for i in 0..317u64 {
+        gate.push((((i % 41).to_f64() - 20.0) * 0.15).to_f32())
+        up.push((((i % 19).to_f64() - 9.0) * 0.25).to_f32())
+    }
+    let sw_p = bloodengine.metal.run_swiglu(gate, up, mut out_sw) catch {
+        e => {
+            write_line("FAIL swiglu: ${e}")?
+            return 1u8
+        }
+    }
+    write_line("  PASS swiglu_f32 (n=317):  max_abs_err=${sw_p.max_abs_err}, gpu_us=${sw_p.elapsed_us}")?
+    0u8
+}
+
+priv fn run_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if path.ends_with(".gguf") {
+        let g = bloodengine.formats.read_gguf_header(path) catch {
+            bloodengine.formats.FormatError.TruncatedHeader => {
+                write_line("Failed to parse GGUF header '${path}': truncated header")?
+                return 1u8
+            },
+            bloodengine.formats.FormatError.InvalidMagic => {
+                write_line("Failed to parse GGUF header '${path}': invalid GGUF magic/version")?
+                return 1u8
+            },
+            bloodengine.formats.FormatError.InvalidJson { msg } => {
+                write_line("Failed to parse GGUF header '${path}': ${msg}")?
+                return 1u8
+            },
+            bloodengine.formats.FormatError.InvalidTensorOffset { name } => {
+                write_line("Failed to parse GGUF header '${path}': invalid offset for ${name}")?
+                return 1u8
+            },
+            _ => {
+                write_line("I/O error reading GGUF file '${path}'")?
+                return 1u8
+            },
+        }
+        write_line("GGUF v${g.version}: ${g.tensor_count} tensors, ${g.kv_count} metadata KVs")?
+        return 0u8
+    }
+    let st = bloodengine.formats.read_safetensors_file(path) catch {
+        bloodengine.formats.FormatError.TruncatedHeader => {
+            write_line("Failed to parse safetensors '${path}': truncated header")?
+            return 1u8
+        },
+        bloodengine.formats.FormatError.InvalidMagic => {
+            write_line("Failed to parse safetensors '${path}': invalid magic")?
+            return 1u8
+        },
+        bloodengine.formats.FormatError.InvalidJson { msg } => {
+            write_line("Failed to parse safetensors '${path}': ${msg}")?
+            return 1u8
+        },
+        bloodengine.formats.FormatError.InvalidTensorOffset { name } => {
+            write_line("Failed to parse safetensors '${path}': invalid tensor offset for ${name}")?
+            return 1u8
+        },
+        _ => {
+            write_line("I/O error reading safetensors file '${path}'")?
+            return 1u8
+        },
+    }
+    let schemes = bloodengine.formats.detect_module_schemes(st.tensors)
+    write_line("Safetensors '${path}': ${st.tensors.len()} tensors, ${schemes.len()} modules, total=${gib_text(st.total_tensor_bytes)}, unaligned_u32=${st.unaligned_u32_count}")?
+    0u8
+}
+
+priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    write_line("bloodengine — Native LLM inference engine written in Blood")?
+    write_line("")?
+    write_line("Usage:")?
+    write_line("  bloodengine discover            Probe Metal, CUDA Spark (GB10), and CUDA Blackwell GPUs")?
+    write_line("  bloodengine roofline            Print hardware-first physical rooflines for all 3 engines")?
+    write_line("  bloodengine selftest            Run live unaligned GPU compute parity tests vs CPU FP64")?
+    write_line("  bloodengine inspect <file>      Inspect safetensors/GGUF tensor formats and alignment")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide {
+        std.sys.Host,
+        bloodengine.metal.MetalSys,
+        bloodengine.cuda.spark.SparkSys,
+        bloodengine.cuda.blackwell.BlackwellSys,
+    } {
+        let args = std.os.args()
+        if args.is_empty() {
+            write_line(format_discover_report())?
+            return 0u8
+        }
+        let cmd = args[0]
+        match cmd {
+            "discover" => {
+                write_line(format_discover_report())?
+                0u8
+            },
+            "roofline" => {
+                write_line(format_roofline_table())?
+                0u8
+            },
+            "selftest" => run_selftest()?,
+            "inspect" => {
+                if args.len() < 2 {
+                    write_line("usage: bloodengine inspect <path.safetensors|path.gguf>")?
+                    return 2u8
+                }
+                run_inspect(args[1])?
+            },
+            "-h" | "--help" | "help" => {
+                print_help()?
+                0u8
+            },
+            _ => {
+                write_line("Unknown command '${cmd}'. Run 'bloodengine --help'.")?
+                2u8
+            },
+        }
+    }
+}

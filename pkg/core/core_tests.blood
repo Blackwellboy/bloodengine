@@ -1,0 +1,65 @@
+namespace bloodengine.core
+
+test "m5 max vs m5 ultra vs spark vs b300 roofline ordering" {
+    let m5_max = silicon_profile(.AppleM5Max)
+    let m5_ultra = silicon_profile(.AppleM5Ultra)
+    let spark = silicon_profile(.DgxSparkGb10)
+    let rtx6000 = silicon_profile(.RtxPro6000Blackwell)
+    let dgx_station = silicon_profile(.DgxStationGb300)
+    let b300 = silicon_profile(.NvidiaB300)
+
+    assert m5_ultra.eff_bw_gb_s > m5_max.eff_bw_gb_s
+    assert rtx6000.eff_bw_gb_s > spark.eff_bw_gb_s
+    assert dgx_station.eff_bw_gb_s > rtx6000.eff_bw_gb_s
+    assert b300.eff_bw_gb_s >= dgx_station.eff_bw_gb_s
+    assert dgx_station.unified_memory
+    assert !b300.unified_memory
+    assert spark.unified_memory
+}
+
+test "m_crit ridge math matches gb10 nvfp4 and bf16 physics" {
+    let spark = silicon_profile(.DgxSparkGb10)
+    let nvfp4_bpp = QuantScheme.NvFp4.effective_bytes_per_param()
+    let m_crit_fp4 = ridge_point_m_crit(nvfp4_bpp, spark.fp4_tflops, spark.eff_bw_gb_s)
+    // ~0.5625 * 493.7 * 1000 / 470 = ~590 for peak FP4, and > 100
+    assert m_crit_fp4 > 200.0
+
+    let bf16_floor = price_step_floor(spark, 1, 3_000_000_000.0, .DenseBF16, 1, 120, .Bf16)
+    assert bf16_floor.bw_floor_ms > bf16_floor.compute_floor_ms
+    assert bf16_floor.theoretical_tok_s > 30.0 && bf16_floor.theoretical_tok_s < 50.0
+}
+
+test "apple nax guard rejects m4 and g17p and accepts m5 max" {
+    assert !apple_nax_supported(26, 2, 16, false)
+    assert !apple_nax_supported(26, 2, 17, true)
+    assert !apple_nax_supported(26, 1, 17, false)
+    assert apple_nax_supported(26, 2, 17, false)
+    assert apple_nax_supported(27, 0, 18, true)
+}
+
+test "gb10 rtcsync clock latch detector" {
+    assert gb10_clock_latched(611)
+    assert gb10_clock_latched(850)
+    assert !gb10_clock_latched(0)
+    assert !gb10_clock_latched(2450)
+}
+
+test "memory advisory never refuses a load" (seed: u64, mut tape: std.Tape) {
+    let w = tape.pick(500_000_000_000)
+    let kv = tape.pick(64_000_000_000)
+    let avail = tape.pick(256_000_000_000)
+    let adv = evaluate_memory_advisory(w, kv, 1_000_000_000, avail)
+    assert !adv.blocks_load
+    assert adv.estimated_total_bytes == w + kv + 1_000_000_000
+}
+
+test "architecture family detection covers frontier families" {
+    assert arch_from_model_type("deepseek_v4_1") == .DeepSeekMla
+    assert arch_from_model_type("qwen3_5_moe") == .HybridGdn
+    assert arch_from_model_type("ling_3_3") == .HybridKda
+    assert arch_from_model_type("nemotron_h") == .HybridMamba2
+    assert arch_from_model_type("gemma4_unified") == .GemmaHybrid
+    assert arch_from_model_type("glm5_4") == .LoopSparse
+    assert arch_from_model_type("hy4_1") == .HybridLatentMoe
+    assert arch_from_model_type("future_arch_v9") == .Unknown
+}

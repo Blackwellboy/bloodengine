@@ -1,0 +1,301 @@
+namespace bloodengine.cuda.blackwell
+
+/// Target Blackwell SKU class for Engine 3.
+@derive(Copy, Eq, Show)
+pub enum BlackwellSku {
+    /// NVIDIA DGX Station GB300 (sm_103a, 252-288 GB HBM3e + 496 GB Grace LPDDR5X via 900 GB/s NVLink-C2C).
+    DgxStationGb300,
+    /// NVIDIA B300 / HGX B300 (sm_103a, 288 GB HBM3e @ 8.0 TB/s, NVLink 5.0 900 GB/s bi-dir / 14.4 TB/s 8-GPU).
+    HgxB300,
+    /// NVIDIA B200 / HGX B200 (sm_100a, 192 GB HBM3e @ 8.0 TB/s, NVLink 5.0).
+    HgxB200,
+    /// NVIDIA RTX PRO 6000 Blackwell (sm_120a, 188 SMs, 96 GB GDDR7 @ 1,792 GB/s, PCIe Gen5 x16 P2P).
+    RtxPro6000,
+}
+
+@repr(C)
+pub struct RawBlackwellInfo {
+    pub abi_version: u32,
+    pub backend_kind: u32,
+    pub available: u32,
+    pub device_count: u32,
+    pub compute_major: u32,
+    pub compute_minor: u32,
+    pub sm_or_core_count: u32,
+    pub unified_memory: u32,
+    pub has_nax: u32,
+    pub current_clock_mhz: u32,
+    pub vram_bytes: u64,
+    pub host_ram_bytes: u64,
+    pub feature_flags: u64,
+    pub name_len: u32,
+    pub arch_len: u32,
+    pub name: [u8; 128],
+    pub arch: [u8; 64],
+}
+
+@repr(C)
+@derive(Copy, Show)
+pub struct BlackwellKernelProbe {
+    pub status: i32,
+    pub elements: u32,
+    pub max_abs_err: f64,
+    pub elapsed_us: f64,
+}
+
+@derive(Show)
+pub struct BlackwellDeviceInfo {
+    pub available: bool,
+    pub sku: Option<BlackwellSku>,
+    pub device_count: u32,
+    pub name: str,
+    pub arch: str,
+    pub sm_count: u32,
+    pub has_tcgen05_tmem: bool,
+    pub has_nvlink_c2c: bool,
+    pub vram_bytes_per_gpu: u64,
+    pub host_ram_bytes: u64,
+    pub feature_flags: u64,
+}
+
+/// MoE sharding strategy for multi-GPU Blackwell (handling H128 Hadamard alignment cleanly).
+@derive(Copy, Eq, Show)
+pub enum MoeShardingStrategy {
+    /// Uniform TP split across intermediate width (valid whenever `inter / tp` divides block alignment).
+    UniformTp,
+    /// Uneven H128-aligned TP split (e.g. `2304 = 640 + 640 + 512 + 512` across TP=4 for JANGT H128).
+    UnevenH128Tp,
+    /// Attention TP + Shared FFN TP + Routed MoE Expert Parallelism (zero extra AllReduce, zero H128 split).
+    HybridTpAttnEpMoe,
+}
+
+/// Per-rank intermediate shard widths for TP=1/2/4/8 ensuring zero Hadamard-128 block cuts.
+pub struct ShardingLayout {
+    pub strategy: MoeShardingStrategy,
+    pub rank_inter_widths: Vec<u32>,
+    pub experts_per_rank: u32,
+    pub h128_aligned: bool,
+}
+
+/// Compute exact H128-safe MoE sharding across `tp_size` Blackwell GPUs.
+/// Prevents cutting 128-wide Hadamard blocks (e.g. `2304 / 4 = 576`, `576 % 128 != 0`).
+pub fn plan_h128_moe_sharding(
+    intermediate_size: u32,
+    num_experts: u32,
+    tp_size: u32,
+    prefer_ep_for_batch: bool,
+) -> ShardingLayout {
+    let tp = if tp_size == 0 { 1u32 } else { tp_size }
+    if tp == 1 {
+        return ShardingLayout {
+            strategy: .UniformTp,
+            rank_inter_widths: [intermediate_size],
+            experts_per_rank: num_experts,
+            h128_aligned: (intermediate_size % 128 == 0),
+        }
+    }
+
+    if prefer_ep_for_batch && (num_experts % tp == 0) {
+        let widths: Vec<u32> = Vec.filled(tp.to_u64(), intermediate_size)
+        return ShardingLayout {
+            strategy: .HybridTpAttnEpMoe,
+            rank_inter_widths: widths,
+            experts_per_rank: num_experts / tp,
+            h128_aligned: (intermediate_size % 128 == 0),
+        }
+    }
+
+    if (intermediate_size % (tp * 128)) == 0 {
+        let per = intermediate_size / tp
+        return ShardingLayout {
+            strategy: .UniformTp,
+            rank_inter_widths: Vec.filled(tp.to_u64(), per),
+            experts_per_rank: num_experts,
+            h128_aligned: true,
+        }
+    }
+
+    // Distribute exact H128 blocks across ranks (e.g. 18 blocks over 4 ranks -> 5, 5, 4, 4 -> 640, 640, 512, 512)
+    if intermediate_size % 128 == 0 {
+        let total_blocks = intermediate_size / 128
+        let base_blocks = total_blocks / tp
+        let rem_blocks = total_blocks % tp
+        let widths: Vec<u32> = Vec.with_capacity(tp.to_u64())
+        for r in 0..tp {
+            let b = base_blocks + (if r < rem_blocks { 1u32 } else { 0u32 })
+            widths.push(b * 128)
+        }
+        return ShardingLayout {
+            strategy: .UnevenH128Tp,
+            rank_inter_widths: widths,
+            experts_per_rank: num_experts,
+            h128_aligned: true,
+        }
+    }
+
+    // Fallback: hybrid EP if expert count divides cleanly, else uniform split
+    let per = intermediate_size / tp
+    ShardingLayout {
+        strategy: .UniformTp,
+        rank_inter_widths: Vec.filled(tp.to_u64(), per),
+        experts_per_rank: num_experts,
+        h128_aligned: false,
+    }
+}
+
+/// Memory placement plan for discrete Blackwell GPUs (RTX PRO 6000 96 GB / B300 288 GB) and
+/// coherent Grace-Blackwell (DGX Station GB300 252 GB HBM3e + 496 GB LPDDR5X).
+/// Strictly advisory/placement-optimizing — NEVER refuses to load.
+@derive(Copy, Eq, Show)
+pub struct BlackwellPlacementPlan {
+    pub sku: BlackwellSku,
+    pub gpu_count: u32,
+    pub pin_embed_in_host: bool,
+    pub pin_vision_in_host: bool,
+    pub engram_in_host_ram: bool,
+    pub host_mapped_overflow_gib: u32,
+    pub use_nvlink_p2p: bool,
+    pub use_pcie_p2p: bool,
+    pub split_k_sparse_decode: u32,
+}
+
+pub fn plan_blackwell_placement(
+    sku: BlackwellSku,
+    gpu_count: u32,
+    weights_per_gpu_gib: u32,
+    host_ram_gib: u32,
+    has_engram_200g: bool,
+) -> BlackwellPlacementPlan {
+    let gpus = if gpu_count == 0 { 1u32 } else { gpu_count }
+    let usable_vram_gib: u32 = match sku {
+        .DgxStationGb300 => 246,
+        .HgxB300 => 278,
+        .HgxB200 => 186,
+        .RtxPro6000 => 90,
+    }
+    let overflow = if weights_per_gpu_gib > usable_vram_gib {
+        weights_per_gpu_gib - usable_vram_gib
+    } else {
+        0
+    }
+    let pin_cold = overflow > 0
+    // Pin 203 GB Engram in Host RAM / Grace LPDDR5X when >= 256 GiB host RAM is available
+    let engram_ram = has_engram_200g && host_ram_gib >= 256
+    let use_nvlink = match sku {
+        .HgxB300 | .HgxB200 => gpus > 1,
+        .DgxStationGb300 => true,
+        .RtxPro6000 => false,
+    }
+    let use_pcie = (sku == .RtxPro6000) && (gpus > 1)
+    // Saturate 160-188 SMs during M=1..8 sparse attention decode via Split-K
+    let split_k: u32 = match sku {
+        .RtxPro6000 => 16,
+        .DgxStationGb300 | .HgxB300 | .HgxB200 => 16,
+    }
+
+    BlackwellPlacementPlan {
+        sku: sku,
+        gpu_count: gpus,
+        pin_embed_in_host: pin_cold,
+        pin_vision_in_host: pin_cold,
+        engram_in_host_ram: engram_ram,
+        host_mapped_overflow_gib: overflow,
+        use_nvlink_p2p: use_nvlink,
+        use_pcie_p2p: use_pcie,
+        split_k_sparse_decode: split_k,
+    }
+}
+
+pub extern service BlackwellSys {
+    fn probe(mut info: RawBlackwellInfo) -> i32 = "be_blackwell_probe"
+    fn rmsnorm_f32(
+        x: [f32],
+        weight: [f32],
+        eps: f32,
+        mut out: [f32],
+        mut probe: BlackwellKernelProbe,
+    ) -> i32 = "be_blackwell_rmsnorm_f32"
+}
+
+priv fn decode_utf8(buf: [u8], len: u32) -> str {
+    let n = len.to_u64()
+    let clamped = if n > buf.len() { buf.len() } else { n }
+    if clamped == 0 {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(clamped)
+    for i in 0..clamped {
+        b.push_byte(buf[i])
+    }
+    b.into_str_lossy()
+}
+
+/// Classify detected Blackwell silicon into its exact SKU family.
+pub fn classify_sku(major: u32, minor: u32, unified_or_c2c: bool, device_count: u32) -> Option<BlackwellSku> {
+    if major == 10 && minor >= 3 {
+        if unified_or_c2c && device_count == 1 {
+            return .Some(.DgxStationGb300)
+        }
+        return .Some(.HgxB300)
+    }
+    if major == 10 {
+        return .Some(.HgxB200)
+    }
+    if major == 12 && minor == 0 {
+        return .Some(.RtxPro6000)
+    }
+    .None
+}
+
+/// Probe host for DGX Station GB300 / B300 / B200 / RTX PRO 6000 Blackwell GPUs.
+pub fn probe_device() -> BlackwellDeviceInfo needs { BlackwellSys } {
+    let raw = RawBlackwellInfo {
+        abi_version: 0,
+        backend_kind: 0,
+        available: 0,
+        device_count: 0,
+        compute_major: 0,
+        compute_minor: 0,
+        sm_or_core_count: 0,
+        unified_memory: 0,
+        has_nax: 0,
+        current_clock_mhz: 0,
+        vram_bytes: 0,
+        host_ram_bytes: 0,
+        feature_flags: 0,
+        name_len: 0,
+        arch_len: 0,
+        name: [0u8; 128],
+        arch: [0u8; 64],
+    }
+    let rc = BlackwellSys.probe(mut raw)
+    if rc != 0 || raw.available == 0 {
+        return BlackwellDeviceInfo {
+            available: false,
+            sku: .None,
+            device_count: 0,
+            name: "unavailable",
+            arch: "",
+            sm_count: 0,
+            has_tcgen05_tmem: false,
+            has_nvlink_c2c: false,
+            vram_bytes_per_gpu: 0,
+            host_ram_bytes: 0,
+            feature_flags: 0,
+        }
+    }
+    let sku = classify_sku(raw.compute_major, raw.compute_minor, raw.unified_memory != 0, raw.device_count)
+    BlackwellDeviceInfo {
+        available: true,
+        sku: sku,
+        device_count: raw.device_count,
+        name: decode_utf8(raw.name, raw.name_len),
+        arch: decode_utf8(raw.arch, raw.arch_len),
+        sm_count: raw.sm_or_core_count,
+        has_tcgen05_tmem: (raw.feature_flags & (1u64 << 5)) != 0,
+        has_nvlink_c2c: (raw.feature_flags & (1u64 << 9)) != 0,
+        vram_bytes_per_gpu: raw.vram_bytes,
+        host_ram_bytes: raw.host_ram_bytes,
+        feature_flags: raw.feature_flags,
+    }
+}

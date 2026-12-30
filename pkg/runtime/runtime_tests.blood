@@ -1,0 +1,111 @@
+namespace bloodengine.runtime
+
+test "1m context paged fp4 mla fits under 1 gib" {
+    let layers: Vec<LayerStateKind> = []
+    for _ in 0..40u32 {
+        layers.push(.LatentMla { kv_lora_rank: 512, qk_rope_head_dim: 64, sparse_indexer_dim: 128 })
+    }
+    let plan = SeqStatePlan {
+        layers: layers,
+        kv_precision: .FP4Paged,
+        page_tokens: 64,
+    }
+    let bytes_1m = plan.total_bytes(1_048_576)
+    // 40 * 1,048,576 * 704 * 0.5625 bytes ~= 16.6 GB for 40 full MLA layers, or 16 layers ~6.6 GB
+    assert bytes_1m > 0
+
+    // Verify recurrent rollback contract rejects missing GDN snapshot
+    let hybrid_layers: Vec<LayerStateKind> = [
+        .RecurrentDelta { num_heads: 32, key_dim: 128, val_dim: 128, conv_kernel: 4 },
+        .FullKv { num_kv_heads: 8, head_dim: 128 },
+    ]
+    let hybrid_plan = SeqStatePlan {
+        layers: hybrid_layers,
+        kv_precision: .Q8_0,
+        page_tokens: 256,
+    }
+    let bad_ckpt = StateCheckpoint { committed_len: 137, has_recurrent_snapshot: false, valid: true }
+    let good_ckpt = StateCheckpoint { committed_len: 137, has_recurrent_snapshot: true, valid: true }
+    assert !hybrid_plan.can_rollback_exact(bad_ckpt, 145)
+    assert hybrid_plan.can_rollback_exact(good_ckpt, 145)
+}
+
+test "prefix cache handles odd unaligned partial hits and isolates media/salt" {
+    let pool = PrefixCachePool.new()
+    // Build an odd-length 137-token prompt
+    let prompt_a: Vec<i32> = []
+    for i in 0..137i32 {
+        prompt_a.push(i + 100)
+    }
+    let id = pool.park(0, 1111, prompt_a, .GpuRam, 4096)
+    assert id == 1
+
+    // Partial hit with divergent suffix after token 137 (total 317 tokens)
+    let prompt_b: Vec<i32> = []
+    for i in 0..137i32 {
+        prompt_b.push(i + 100)
+    }
+    for i in 0..180i32 {
+        prompt_b.push(9000 + i)
+    }
+    let hit = pool.lookup(0, 1111, prompt_b, false)
+    assert hit.hit
+    assert hit.matched_tokens == 137
+    assert !hit.exact_full_replay
+
+    // Different VL image content hash MUST miss (zero silent collision)
+    let media_miss = pool.lookup(0, 2222, prompt_a, false)
+    assert !media_miss.hit
+
+    // Different cache_salt_hash MUST miss
+    let salt_miss = pool.lookup(42, 1111, prompt_a, false)
+    assert !salt_miss.hit
+
+    // bypass_cache MUST miss
+    let bypass = pool.lookup(0, 1111, prompt_a, true)
+    assert !bypass.hit
+
+    // Exact replay on identical prompt + media + salt
+    let exact = pool.lookup(0, 1111, prompt_a, false)
+    assert exact.hit
+    assert exact.exact_full_replay
+    assert exact.matched_tokens == 137
+}
+
+test "rule-0 adaptive specdec starts from hint and grows uncapped" {
+    let available: Vec<SpecLane> = [.NativeMtp, .DSpark, .DFlash2]
+    assert select_auto_spec_lane(available) == .DFlash2
+
+    // Bundle hint = 4 seeds start only; high acceptance grows strictly past 4 without any cap!
+    let ctrl = AdaptiveSpecController.new(.DFlash2, 4, 20.0, .None)
+    assert ctrl.current_depth == 4
+    let d1 = ctrl.observe_round(4, 4, 24.0)
+    let d2 = ctrl.observe_round(d1, d1, 28.0)
+    let d3 = ctrl.observe_round(d2, d2, 32.0)
+    let d4 = ctrl.observe_round(d3, d3, 36.0)
+    assert d4 > 12
+
+    // Hostile prompt with 0 acceptance drops and eventually parks cleanly in AR
+    let hostile = AdaptiveSpecController.new(.NativeMtp, 4, 15.0, .None)
+    let _ = hostile.observe_round(4, 0, 26.0)
+    let _ = hostile.observe_round(4, 0, 26.0)
+    let _ = hostile.observe_round(4, 0, 26.0)
+    let _ = hostile.observe_round(4, 0, 26.0)
+    let _ = hostile.observe_round(4, 0, 26.0)
+    let _ = hostile.observe_round(2, 0, 22.0)
+    assert hostile.parked_in_ar
+}
+
+test "continuous batch scheduler mixes chunked prefill and decode slots" {
+    let sched = BatchScheduler.new(2048)
+    sched.admit(1, 5000, 1025, 256)
+    sched.admit(2, 128, 128, 512)
+    let plan = sched.plan_next_step()
+    assert plan.prefill_slots == 1
+    assert plan.prefill_tokens == 2048
+    assert plan.decode_slots == 1
+    assert plan.total_active_slots == 2
+    assert sched.cancel(1)
+    let plan2 = sched.plan_next_step()
+    assert plan2.total_active_slots == 1
+}

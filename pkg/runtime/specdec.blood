@@ -1,0 +1,148 @@
+namespace bloodengine.runtime
+
+/// All 6 neural speculative decoding lanes plus lossless Skeleton SAM suffix matching.
+/// Strict auto-detect priority: DFlash2 > DFly2 / DSpark / LiLiCorr > NativeMtp > Eagle3 > SkeletonSam.
+@derive(Copy, Eq, Show)
+pub enum SpecLane {
+    Off,
+    DFlash2,
+    DFly2,
+    DSpark,
+    LiLiCorr,
+    NativeMtp,
+    Eagle3,
+    SkeletonSam,
+}
+
+/// Priority rank (lower is higher priority in `--spec auto`).
+pub fn SpecLane.auto_priority(lane: SpecLane) -> u32 {
+    match lane {
+        .DFlash2 => 1,
+        .DFly2 => 2,
+        .DSpark => 3,
+        .LiLiCorr => 4,
+        .NativeMtp => 5,
+        .Eagle3 => 6,
+        .SkeletonSam => 7,
+        .Off => 99,
+    }
+}
+
+/// Target feature tap convention required by a speculative proposer.
+@derive(Copy, Eq, Show)
+pub enum TapPoint {
+    /// Residual block outputs before final normalization (DFlash2).
+    BlockOutputsPreNorm,
+    /// Layer inputs immediately after embedding/lookup (DeepSeek DSpark).
+    LayerInputsPostLookup,
+    /// Mean over expanded mHC streams before final normalization (GLM/Loop).
+    ExpandedStreamMean,
+    /// Final normalized hidden state (Native MTP / Eagle-3).
+    FinalPostNorm,
+}
+
+/// Select the highest-priority available SpecDec lane from discovered bundle capabilities.
+pub fn select_auto_spec_lane(available: [SpecLane]) -> SpecLane {
+    let chosen: SpecLane = .Off
+    let best_prio: u32 = 99
+    for lane in available {
+        let p = lane.auto_priority()
+        if p < best_prio {
+            best_prio = p
+            chosen = lane
+        }
+    }
+    chosen
+}
+
+/// Rule-0 Adaptive Speculative Decoding Controller.
+///
+/// INVARIANT (Rule 0):
+/// Adaptive ALWAYS governs runtime draft depth / verify width. Bundle stamps
+/// (`seed_depth_hint`) ONLY choose where Adaptive starts; they NEVER cap the ladder.
+/// Only an explicit diagnostic `pinned_depth` (default `.None`) may lock depth.
+@derive(Copy, Show)
+pub struct AdaptiveSpecController {
+    pub lane: SpecLane,
+    pub current_depth: u32,
+    pub ar_step_ms: f64,
+    pub ema_accept_rate: f64,
+    pub parked_in_ar: bool,
+    pub pinned_depth: Option<u32>,
+    pub rounds_observed: u64,
+}
+
+/// Initialize Rule-0 adaptive controller. `seed_depth_hint` seeds starting depth only and never caps it.
+pub fn AdaptiveSpecController.new(
+    lane: SpecLane,
+    seed_depth_hint: u32,
+    ar_step_ms: f64,
+    pinned_depth: Option<u32>,
+) -> AdaptiveSpecController {
+    let start_depth = match pinned_depth {
+        .Some(p) => p,
+        .None => if seed_depth_hint == 0 { 4 } else { seed_depth_hint },
+    }
+    AdaptiveSpecController {
+        lane: lane,
+        current_depth: start_depth,
+        ar_step_ms: if ar_step_ms <= 0.0 { 10.0 } else { ar_step_ms },
+        ema_accept_rate: 0.65,
+        parked_in_ar: lane == .Off,
+        pinned_depth: pinned_depth,
+        rounds_observed: 0,
+    }
+}
+
+/// Update adaptive depth from one observed speculative verification cycle.
+/// Scales up without artificial bundle caps when acceptance & verify throughput beat AR,
+/// scales down smoothly on hostile prompts, and parks cleanly in AR if speculation loses.
+pub fn AdaptiveSpecController.observe_round(
+    mut ctrl: AdaptiveSpecController,
+    drafted: u32,
+    accepted: u32,
+    cycle_ms: f64,
+) -> u32 {
+    ctrl.rounds_observed += 1
+    if ctrl.pinned_depth is .Some(pin) {
+        ctrl.current_depth = pin
+        ctrl.parked_in_ar = pin == 0
+        return pin
+    }
+    if ctrl.lane == .Off || drafted == 0 {
+        ctrl.parked_in_ar = true
+        return 0
+    }
+
+    let emitted = (accepted + 1).to_f64()
+    let ratio = accepted.to_f64() / drafted.to_f64()
+    ctrl.ema_accept_rate = (0.7 * ctrl.ema_accept_rate) + (0.3 * ratio)
+
+    let spec_tok_s = if cycle_ms > 0.0 { (emitted * 1000.0) / cycle_ms } else { 0.0 }
+    let ar_tok_s = if ctrl.ar_step_ms > 0.0 { 1000.0 / ctrl.ar_step_ms } else { 0.0 }
+
+    if spec_tok_s < ar_tok_s * 0.96 && ctrl.ema_accept_rate < 0.15 {
+        if ctrl.current_depth > 2 {
+            ctrl.current_depth = ctrl.current_depth / 2
+            ctrl.parked_in_ar = false
+        } else {
+            ctrl.parked_in_ar = true
+        }
+    } else if ctrl.ema_accept_rate >= 0.80 && spec_tok_s > ar_tok_s * 1.10 {
+        // Uncapped growth governed strictly by live measured acceptance + verify slope
+        let next = if ctrl.current_depth < 4 {
+            ctrl.current_depth + 2
+        } else {
+            ctrl.current_depth + 4
+        }
+        ctrl.current_depth = next
+        ctrl.parked_in_ar = false
+    } else if ctrl.ema_accept_rate < 0.40 && ctrl.current_depth > 2 {
+        ctrl.current_depth -= 1
+        ctrl.parked_in_ar = false
+    } else {
+        ctrl.parked_in_ar = false
+    }
+
+    if ctrl.parked_in_ar { 0 } else { ctrl.current_depth }
+}

@@ -1,0 +1,93 @@
+namespace bloodengine.serve
+
+/// Supported unified HTTP API doors (4-door parity contract).
+@derive(Copy, Eq, Show)
+pub enum ApiDoor {
+    OpenAiChatCompletions,
+    OpenAiResponses,
+    OpenAiCompletions,
+    AnthropicMessages,
+}
+
+/// Reasoning / thinking mode toggle matching OpenAI & Anthropic contracts.
+@derive(Copy, Eq, Show)
+pub enum ThinkingMode {
+    Disabled,
+    Enabled,
+    Adaptive,
+}
+
+/// Structured output constraint kind (activated automatically after `</think>`).
+@derive(Copy, Eq, Show)
+pub enum ResponseFormatKind {
+    Unconstrained,
+    JsonObject,
+    JsonSchemaFsm,
+}
+
+/// Normalized inference request shared across all 4 API doors.
+pub struct NormalizedRequest {
+    pub request_id: u64,
+    pub door: ApiDoor,
+    pub model: str,
+    pub max_tokens: u32,
+    pub temperature: f64,
+    pub top_p: f64,
+    pub top_k: i32,
+    pub min_p: f64,
+    pub repetition_penalty: f64,
+    pub presence_penalty: f64,
+    pub frequency_penalty: f64,
+    pub thinking: ThinkingMode,
+    pub response_format: ResponseFormatKind,
+    pub stream: bool,
+    pub cache_prompt: bool,
+    pub cache_salt_hash: u64,
+}
+
+/// JSON payload for an OpenAI `/v1/chat/completions` streaming SSE delta event.
+@derive(std.Json, Eq, Show)
+pub struct OpenAiDelta {
+    pub role: str = ""
+    pub content: str = ""
+    pub reasoning_content: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpenAiChoiceDelta {
+    pub index: u32
+    pub delta: OpenAiDelta
+    pub finish_reason: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpenAiStreamChunk {
+    pub id: str
+    pub object: str
+    pub model: str
+    pub choices: Vec<OpenAiChoiceDelta>
+}
+
+/// Format an OpenAI SSE `data: ...\n\n` frame cleanly in one pass.
+pub fn format_openai_sse_chunk(chunk: OpenAiStreamChunk) -> str {
+    let payload = std.json.encode(chunk)
+    let out = "data: "
+    out.push(payload)
+    out.push("\n\n")
+    out
+}
+
+/// Format an Anthropic SSE `event: <name>\ndata: <json>\n\n` frame.
+pub fn format_anthropic_sse_event(event_name: str, json_body: str) -> str {
+    let out = "event: "
+    out.push(event_name)
+    out.push("\ndata: ")
+    out.push(json_body)
+    out.push("\n\n")
+    out
+}
+
+/// OpenAI SSE stream termination frame.
+pub fn openai_sse_done() -> str {
+    "data: [DONE]\n\n"
+}

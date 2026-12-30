@@ -1,0 +1,210 @@
+namespace bloodengine.metal
+
+/// C ABI layout matching `be_device_info_t` in `native/include/bloodengine_abi.h`.
+@repr(C)
+pub struct RawDeviceInfo {
+    pub abi_version: u32,
+    pub backend_kind: u32,
+    pub available: u32,
+    pub device_count: u32,
+    pub compute_major: u32,
+    pub compute_minor: u32,
+    pub sm_or_core_count: u32,
+    pub unified_memory: u32,
+    pub has_nax: u32,
+    pub current_clock_mhz: u32,
+    pub vram_bytes: u64,
+    pub host_ram_bytes: u64,
+    pub feature_flags: u64,
+    pub name_len: u32,
+    pub arch_len: u32,
+    pub name: [u8; 128],
+    pub arch: [u8; 64],
+}
+
+/// C ABI layout matching `be_kernel_probe_t`.
+@repr(C)
+@derive(Copy, Show)
+pub struct KernelProbe {
+    pub status: i32,
+    pub elements: u32,
+    pub max_abs_err: f64,
+    pub elapsed_us: f64,
+}
+
+/// Safe high-level Apple Silicon Metal device capability snapshot.
+@derive(Show)
+pub struct MetalDeviceInfo {
+    pub available: bool,
+    pub name: str,
+    pub arch: str,
+    pub gpu_gen: u32,
+    pub unified_memory: bool,
+    pub has_nax: bool,
+    pub working_set_bytes: u64,
+    pub host_ram_bytes: u64,
+    pub feature_flags: u64,
+}
+
+/// Errors returned by the Metal native backend.
+@derive(Copy, Eq, Show)
+pub enum MetalError {
+    Unavailable,
+    InvalidArg,
+    CompileFailed,
+    DispatchFailed,
+    AllocFailed,
+    Internal { code: i32 },
+}
+
+/// Foreign C/Objective-C Metal runtime service.
+pub extern service MetalSys {
+    fn probe(mut info: RawDeviceInfo) -> i32 = "be_metal_probe"
+    fn rmsnorm_f32(
+        x: [f32],
+        weight: [f32],
+        eps: f32,
+        mut out: [f32],
+        mut probe: KernelProbe,
+    ) -> i32 = "be_metal_rmsnorm_f32"
+    fn gemv_f32(
+        w: [f32],
+        x: [f32],
+        rows: u32,
+        cols: u32,
+        mut y: [f32],
+        mut probe: KernelProbe,
+    ) -> i32 = "be_metal_gemv_f32"
+    fn swiglu_f32(
+        gate: [f32],
+        up: [f32],
+        mut out: [f32],
+        mut probe: KernelProbe,
+    ) -> i32 = "be_metal_swiglu_f32"
+}
+
+priv fn decode_fixed_utf8(buf: [u8], len: u32) -> str {
+    let n = len.to_u64()
+    let clamped = if n > buf.len() { buf.len() } else { n }
+    if clamped == 0 {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(clamped)
+    for i in 0..clamped {
+        b.push_byte(buf[i])
+    }
+    b.into_str_lossy()
+}
+
+priv fn map_status(rc: i32) -> MetalError {
+    match rc {
+        -1 => .Unavailable,
+        -2 => .InvalidArg,
+        -4 => .AllocFailed,
+        -5 => .CompileFailed,
+        -6 => .DispatchFailed,
+        _ => .Internal { code: rc },
+    }
+}
+
+priv fn zero_raw_info() -> RawDeviceInfo {
+    RawDeviceInfo {
+        abi_version: 0,
+        backend_kind: 0,
+        available: 0,
+        device_count: 0,
+        compute_major: 0,
+        compute_minor: 0,
+        sm_or_core_count: 0,
+        unified_memory: 0,
+        has_nax: 0,
+        current_clock_mhz: 0,
+        vram_bytes: 0,
+        host_ram_bytes: 0,
+        feature_flags: 0,
+        name_len: 0,
+        arch_len: 0,
+        name: [0u8; 128],
+        arch: [0u8; 64],
+    }
+}
+
+priv fn zero_probe() -> KernelProbe {
+    KernelProbe {
+        status: 0,
+        elements: 0,
+        max_abs_err: 0.0,
+        elapsed_us: 0.0,
+    }
+}
+
+/// Probe the host's Apple Silicon Metal GPU and detect exact Metal 3 vs Metal 4 NAX capabilities.
+pub fn probe_device() -> MetalDeviceInfo needs { MetalSys } {
+    let raw = zero_raw_info()
+    let rc = MetalSys.probe(mut raw)
+    if rc != 0 || raw.available == 0 {
+        return MetalDeviceInfo {
+            available: false,
+            name: "unavailable",
+            arch: "",
+            gpu_gen: 0,
+            unified_memory: false,
+            has_nax: false,
+            working_set_bytes: 0,
+            host_ram_bytes: 0,
+            feature_flags: 0,
+        }
+    }
+    MetalDeviceInfo {
+        available: true,
+        name: decode_fixed_utf8(raw.name, raw.name_len),
+        arch: decode_fixed_utf8(raw.arch, raw.arch_len),
+        gpu_gen: raw.compute_major,
+        unified_memory: raw.unified_memory != 0,
+        has_nax: raw.has_nax != 0,
+        working_set_bytes: raw.vram_bytes,
+        host_ram_bytes: raw.host_ram_bytes,
+        feature_flags: raw.feature_flags,
+    }
+}
+
+/// Dispatch live Metal RMSNorm kernel on Apple Silicon GPU and return CPU-FP64 parity metrics.
+pub fn run_rmsnorm(x: [f32], weight: [f32], eps: f32, mut out: [f32]) -> KernelProbe needs { MetalSys } fails { MetalError } {
+    let probe = zero_probe()
+    let rc = MetalSys.rmsnorm_f32(x, weight, eps, mut out, mut probe)
+    if rc != 0 {
+        fail map_status(rc)
+    }
+    probe
+}
+
+/// Dispatch live Metal SIMD-32 GEMV kernel on Apple Silicon GPU and return CPU-FP64 parity metrics.
+pub fn run_gemv(w: [f32], x: [f32], rows: u32, cols: u32, mut y: [f32]) -> KernelProbe needs { MetalSys } fails { MetalError } {
+    let probe = zero_probe()
+    let rc = MetalSys.gemv_f32(w, x, rows, cols, mut y, mut probe)
+    if rc != 0 {
+        fail map_status(rc)
+    }
+    probe
+}
+
+/// Dispatch live Metal fused SwiGLU kernel on Apple Silicon GPU and return CPU-FP64 parity metrics.
+pub fn run_swiglu(gate: [f32], up: [f32], mut out: [f32]) -> KernelProbe needs { MetalSys } fails { MetalError } {
+    let probe = zero_probe()
+    let rc = MetalSys.swiglu_f32(gate, up, mut out, mut probe)
+    if rc != 0 {
+        fail map_status(rc)
+    }
+    probe
+}
+
+/// Map a probed Metal device to its physical roofline profile (honoring `emulate_no_nax`).
+pub fn resolve_metal_profile(info: MetalDeviceInfo, emulate_no_nax: bool) -> bloodengine.core.SiliconProfile {
+    if !emulate_no_nax && info.has_nax {
+        if info.name.contains("Ultra") || info.arch.ends_with("d") {
+            return bloodengine.core.silicon_profile(.AppleM5Ultra)
+        }
+        return bloodengine.core.silicon_profile(.AppleM5Max)
+    }
+    bloodengine.core.silicon_profile(.AppleMetal3)
+}

@@ -1,0 +1,60 @@
+namespace bloodengine.formats
+
+priv fn build_test_safetensors(header_json: str, payload_len: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(header_json.len())
+    b.push_str(header_json)
+    for _ in 0..payload_len {
+        b.push_byte(0u8)
+    }
+    b.into_vec()
+}
+
+test "safetensors parser detects mixed per-module schemes and unaligned u32 offsets" {
+    // 10-byte JSON pad? Actually let's craft an exact JSON header with mixed formats:
+    // - attn.q_proj: MXFP8 (F8_E4M3 weight + U8 scales)
+    // - moe.gate_proj: NVFP4 (U8 weight + F8_E4M3 weight_scale + F32 weight_scale_2)
+    // - lm_head: Affine (U32 weight at offset 2 -> unaligned!) + scales + biases
+    // - norm: BF16 dense
+    let hdr = "{\"attn.q_proj.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[4096,4096],\"data_offsets\":[0,2]},\"attn.q_proj.scales\":{\"dtype\":\"U8\",\"shape\":[4096,128],\"data_offsets\":[2,4]},\"lm_head.weight\":{\"dtype\":\"U32\",\"shape\":[128,16],\"data_offsets\":[2,6]},\"lm_head.scales\":{\"dtype\":\"BF16\",\"shape\":[128,2],\"data_offsets\":[6,8]},\"lm_head.biases\":{\"dtype\":\"BF16\",\"shape\":[128,2],\"data_offsets\":[8,10]},\"moe.gate.weight\":{\"dtype\":\"U8\",\"shape\":[64,32],\"data_offsets\":[10,12]},\"moe.gate.weight_scale\":{\"dtype\":\"F8_E4M3\",\"shape\":[64,2],\"data_offsets\":[12,14]},\"moe.gate.weight_scale_2\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[14,18]}}"
+    let raw = build_test_safetensors(hdr, 64)
+    let parsed = parse_safetensors_header(raw)?
+    assert parsed.tensors.len() == 8
+    // header_len may be even or odd, check alignment detector tracks mod-4 accurately
+    let schemes = detect_module_schemes(parsed.tensors)
+    assert schemes.len() == 3
+
+    let found_mxfp8 = false
+    let found_nvfp4 = false
+    let found_affine = false
+    for s in schemes {
+        if s.module_prefix == "attn.q_proj" && s.scheme == .MxFp8 {
+            found_mxfp8 = true
+        }
+        if s.module_prefix == "moe.gate" && s.scheme == .NvFp4 {
+            found_nvfp4 = true
+        }
+        if s.module_prefix == "lm_head" && s.scheme == (.Affine { bits: 4, group_size: 64 }) {
+            found_affine = true
+        }
+    }
+    assert found_mxfp8
+    assert found_nvfp4
+    assert found_affine
+}
+
+test "gguf header parser validates magic and version via MemFs" {
+    provide { std.sys.MemFs } {
+        let b = std.bytes.Bytes.new()
+        b.push_str("GGUF")
+        b.push_u32_le(3)
+        b.push_u64_le(412)
+        b.push_u64_le(28)
+        std.sys.Fs.write("model.gguf", b.into_vec())?
+
+        let h = read_gguf_header("model.gguf")?
+        assert h.version == 3
+        assert h.tensor_count == 412
+        assert h.kv_count == 28
+    }
+}

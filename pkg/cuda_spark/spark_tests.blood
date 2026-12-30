@@ -1,0 +1,50 @@
+namespace bloodengine.cuda.spark
+
+test "gb10 kernel regime and hardware guard laws" {
+    assert select_gb10_regime(1, .DenseBF16) == .StreamingGemvL1NoAlloc
+    assert select_gb10_regime(8, .NvFp4) == .StreamingGemvL1NoAlloc
+    assert select_gb10_regime(12, .NvFp4) == .VerifyTileBm16Bn64
+    assert select_gb10_regime(16, .NvFp4) == .PrefillBlackwellMma
+    assert select_gb10_regime(16, .MxFp8) == .VerifyTileBm16Bn64
+    assert select_gb10_regime(32, .MxFp8) == .PrefillBlackwellMma
+
+    assert !gb10_should_use_moe_tc(48, 32)
+    assert gb10_should_use_moe_tc(128, 32)
+
+    assert gb10_use_max_l1_carveout(512, 0)
+    assert !gb10_use_max_l1_carveout(6144, 0)
+    assert !gb10_use_max_l1_carveout(512, 4096)
+
+    assert gb10_allow_graph_side_stream(8)
+    assert !gb10_allow_graph_side_stream(16)
+
+    assert gb10_pad_lpddr5x_stride(4096) == 4608
+    assert gb10_pad_lpddr5x_stride(8192) == 8704
+    assert gb10_pad_lpddr5x_stride(3072) == 3072
+}
+
+test "spark 1x 2x 4x rocev2 ring plans" {
+    let p1 = plan_spark_cluster(1, false)
+    assert p1.tp_size == 1 && p1.roce_rails_per_node == 0
+
+    let p2 = plan_spark_cluster(2, false)
+    assert p2.tp_size == 2 && p2.aggregate_fabric_gbps == 400
+
+    let p4 = plan_spark_cluster(4, true)
+    assert p4.tp_size == 4 && p4.dcp_size == 4 && p4.aggregate_fabric_gbps == 800
+    assert p4.direct_io_align_bytes == 512
+}
+
+test "spark probe executes cleanly on any host" {
+    provide { SparkSys } {
+        let info = probe_device()
+        assert !info.name.is_empty()
+        if info.available {
+            assert info.sm_count > 0
+            assert info.uma_bytes > 0
+        } else {
+            assert info.sm_count == 0
+            assert info.name == "unavailable"
+        }
+    }
+}

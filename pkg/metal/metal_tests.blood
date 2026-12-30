@@ -1,0 +1,65 @@
+namespace bloodengine.metal
+
+@target(os: "macos")
+test "live apple silicon metal probe detects gpu and unified memory" {
+    provide { MetalSys } {
+        let info = probe_device()
+        assert info.available
+        assert !info.name.is_empty()
+        assert info.working_set_bytes > 0
+        assert info.host_ram_bytes > 0
+
+        // Cross-chip verification: emulating NO_NAX forces Metal 3 profile even on M5 Max
+        let m3 = resolve_metal_profile(info, true)
+        assert m3.target == .AppleMetal3
+    }
+}
+
+@target(os: "macos")
+test "live metal rmsnorm gemv and swiglu match cpu fp64 reference at unaligned shapes" {
+    provide { MetalSys } {
+        // Test unaligned odd shapes (137, 67x137, 317) — never only power-of-2 multiples!
+        let n_rms: u64 = 137
+        let x: Vec<f32> = Vec.with_capacity(n_rms)
+        let w: Vec<f32> = Vec.with_capacity(n_rms)
+        let out_rms: Vec<f32> = Vec.filled(n_rms, 0.0f32)
+        for i in 0..n_rms {
+            x.push(((i.to_f64() * 0.13) - 8.5).to_f32())
+            w.push((0.5 + (i % 7).to_f64() * 0.1).to_f32())
+        }
+        let rms_probe = run_rmsnorm(x, w, 1.0e-5f32, mut out_rms)?
+        assert rms_probe.status == 0
+        assert rms_probe.elements == 137
+        assert rms_probe.max_abs_err < 1.0e-4
+
+        // Unaligned 67 x 137 GEMV on real Apple Silicon GPU
+        let rows: u32 = 67
+        let cols: u32 = 137
+        let mat: Vec<f32> = Vec.with_capacity((rows * cols).to_u64())
+        let y: Vec<f32> = Vec.filled(rows.to_u64(), 0.0f32)
+        for r in 0..rows {
+            for c in 0..cols {
+                let v = (((r * 13 + c * 7) % 29).to_f64() - 14.0) * 0.03
+                mat.push(v.to_f32())
+            }
+        }
+        let gemv_probe = run_gemv(mat, x, rows, cols, mut y)?
+        assert gemv_probe.status == 0
+        assert gemv_probe.elements == rows
+        assert gemv_probe.max_abs_err < 1.0e-3
+
+        // Unaligned 317-element fused SwiGLU on real Apple Silicon GPU
+        let n_sw: u64 = 317
+        let gate: Vec<f32> = Vec.with_capacity(n_sw)
+        let up: Vec<f32> = Vec.with_capacity(n_sw)
+        let out_sw: Vec<f32> = Vec.filled(n_sw, 0.0f32)
+        for i in 0..n_sw {
+            gate.push((((i % 41).to_f64() - 20.0) * 0.15).to_f32())
+            up.push((((i % 19).to_f64() - 9.0) * 0.25).to_f32())
+        }
+        let sw_probe = run_swiglu(gate, up, mut out_sw)?
+        assert sw_probe.status == 0
+        assert sw_probe.elements == 317
+        assert sw_probe.max_abs_err < 1.0e-4
+    }
+}

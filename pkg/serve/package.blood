@@ -1,0 +1,11 @@
+/// Serving layer contracts: O(N) SpecialTokenTrie, OpenAI/Responses/Anthropic protocol types, and SSE framing.
+Package {
+    name: "bloodengine.serve"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodengine.core" },
+        Dep { name: "bloodengine.runtime" },
+    ]
+}

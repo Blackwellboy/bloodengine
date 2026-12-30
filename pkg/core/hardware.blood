@@ -1,0 +1,257 @@
+namespace bloodengine.core
+
+/// Physical silicon ceiling profile for hardware-first roofline pricing.
+/// All bandwidth ceilings use achievable effective bandwidth (BW_eff), not spec-sheet pin peaks.
+@derive(Show)
+pub struct SiliconProfile {
+    pub target: HardwareTarget,
+    pub backend: BackendKind,
+    pub compute_units: u32,
+    pub unified_memory: bool,
+    pub vram_gib: f64,
+    pub host_ram_gib: f64,
+    pub peak_bw_gb_s: f64,
+    pub eff_bw_gb_s: f64,
+    pub bf16_tflops: f64,
+    pub fp8_tflops: f64,
+    pub fp4_tflops: f64,
+    pub smem_or_tg_kib: u32,
+    pub l2_or_slc_mib: u32,
+    pub dispatch_barrier_us: f64,
+}
+
+/// Canonical physical hardware profiles across all three BloodEngine target families.
+pub fn silicon_profile(target: HardwareTarget) -> SiliconProfile {
+    match target {
+        .AppleMetal3 => SiliconProfile {
+            target: .AppleMetal3,
+            backend: .Metal,
+            compute_units: 40,
+            unified_memory: true,
+            vram_gib: 128.0,
+            host_ram_gib: 128.0,
+            peak_bw_gb_s: 546.0,
+            eff_bw_gb_s: 450.0,
+            bf16_tflops: 28.0,
+            fp8_tflops: 28.0,
+            fp4_tflops: 28.0,
+            smem_or_tg_kib: 32,
+            l2_or_slc_mib: 48,
+            dispatch_barrier_us: 8.0,
+        },
+        .AppleM5Max => SiliconProfile {
+            target: .AppleM5Max,
+            backend: .Metal,
+            compute_units: 40,
+            unified_memory: true,
+            vram_gib: 128.0,
+            host_ram_gib: 128.0,
+            peak_bw_gb_s: 614.4,
+            eff_bw_gb_s: 504.0,
+            bf16_tflops: 58.0,
+            fp8_tflops: 116.0,
+            fp4_tflops: 116.0,
+            smem_or_tg_kib: 32,
+            l2_or_slc_mib: 64,
+            dispatch_barrier_us: 10.0,
+        },
+        .AppleM5Ultra => SiliconProfile {
+            target: .AppleM5Ultra,
+            backend: .Metal,
+            compute_units: 80,
+            unified_memory: true,
+            vram_gib: 256.0,
+            host_ram_gib: 256.0,
+            peak_bw_gb_s: 1228.8,
+            eff_bw_gb_s: 1000.0,
+            bf16_tflops: 140.0,
+            fp8_tflops: 280.0,
+            fp4_tflops: 280.0,
+            smem_or_tg_kib: 32,
+            l2_or_slc_mib: 128,
+            dispatch_barrier_us: 26.0,
+        },
+        .DgxSparkGb10 => SiliconProfile {
+            target: .DgxSparkGb10,
+            backend: .CudaSpark,
+            compute_units: 48,
+            unified_memory: true,
+            vram_gib: 128.0,
+            host_ram_gib: 128.0,
+            peak_bw_gb_s: 273.1,
+            eff_bw_gb_s: 235.0,
+            bf16_tflops: 124.2,
+            fp8_tflops: 247.1,
+            fp4_tflops: 493.7,
+            smem_or_tg_kib: 99,
+            l2_or_slc_mib: 24,
+            dispatch_barrier_us: 3.0,
+        },
+        .DgxStationGb300 => SiliconProfile {
+            target: .DgxStationGb300,
+            backend: .CudaBlackwell,
+            compute_units: 160,
+            unified_memory: true,
+            vram_gib: 252.0,
+            host_ram_gib: 496.0,
+            peak_bw_gb_s: 7100.0,
+            eff_bw_gb_s: 6100.0,
+            bf16_tflops: 2250.0,
+            fp8_tflops: 4500.0,
+            fp4_tflops: 13500.0,
+            smem_or_tg_kib: 228,
+            l2_or_slc_mib: 128,
+            dispatch_barrier_us: 2.0,
+        },
+        .NvidiaB300 => SiliconProfile {
+            target: .NvidiaB300,
+            backend: .CudaBlackwell,
+            compute_units: 160,
+            unified_memory: false,
+            vram_gib: 288.0,
+            host_ram_gib: 512.0,
+            peak_bw_gb_s: 8000.0,
+            eff_bw_gb_s: 6800.0,
+            bf16_tflops: 2250.0,
+            fp8_tflops: 4500.0,
+            fp4_tflops: 14500.0,
+            smem_or_tg_kib: 228,
+            l2_or_slc_mib: 128,
+            dispatch_barrier_us: 2.0,
+        },
+        .NvidiaB200 => SiliconProfile {
+            target: .NvidiaB200,
+            backend: .CudaBlackwell,
+            compute_units: 148,
+            unified_memory: false,
+            vram_gib: 192.0,
+            host_ram_gib: 512.0,
+            peak_bw_gb_s: 8000.0,
+            eff_bw_gb_s: 6600.0,
+            bf16_tflops: 2250.0,
+            fp8_tflops: 4500.0,
+            fp4_tflops: 9000.0,
+            smem_or_tg_kib: 228,
+            l2_or_slc_mib: 126,
+            dispatch_barrier_us: 2.0,
+        },
+        .RtxPro6000Blackwell => SiliconProfile {
+            target: .RtxPro6000Blackwell,
+            backend: .CudaBlackwell,
+            compute_units: 188,
+            unified_memory: false,
+            vram_gib: 96.0,
+            host_ram_gib: 256.0,
+            peak_bw_gb_s: 1792.0,
+            eff_bw_gb_s: 1540.0,
+            bf16_tflops: 420.0,
+            fp8_tflops: 840.0,
+            fp4_tflops: 1680.0,
+            smem_or_tg_kib: 99,
+            l2_or_slc_mib: 128,
+            dispatch_barrier_us: 2.5,
+        },
+    }
+}
+
+/// First-principles roofline estimate for a single step (decode S=1, verify S=R, or prefill S=chunk).
+@derive(Copy, Show)
+pub struct RooflineFloor {
+    pub active_bytes: f64,
+    pub total_flops: f64,
+    pub bw_floor_ms: f64,
+    pub compute_floor_ms: f64,
+    pub dispatch_floor_ms: f64,
+    pub theoretical_step_ms: f64,
+    pub theoretical_tok_s: f64,
+    pub ridge_m_crit: f64,
+}
+
+/// Exact arithmetic intensity crossover M_crit = (eff_bytes_per_param * TFLOPs * 1000) / (2 * BW_eff).
+/// Below M_crit a linear op is memory-bandwidth bound; above M_crit it is compute bound.
+pub fn ridge_point_m_crit(eff_bytes_per_param: f64, tflops: f64, eff_bw_gb_s: f64) -> f64 {
+    if eff_bw_gb_s <= 0.0 {
+        return 0.0
+    }
+    (eff_bytes_per_param * tflops * 1000.0) / (2.0 * eff_bw_gb_s)
+}
+
+/// Compute precision path for Tensor Core / matrix-unit roofline pricing.
+@derive(Copy, Eq, Show)
+pub enum ComputePrecision {
+    Bf16,
+    Fp8,
+    Fp4,
+}
+
+/// Computes the physical step floor: max(active_bytes / BW_eff, flops / TFLOPs, dispatches * barrier).
+pub fn price_step_floor(
+    profile: SiliconProfile,
+    tp_size: u32,
+    active_params: f64,
+    scheme: QuantScheme,
+    tokens: u32,
+    serial_dispatches: u32,
+    compute_prec: ComputePrecision,
+) -> RooflineFloor {
+    let tp = if tp_size == 0 { 1.0 } else { tp_size.to_f64() }
+    let eff_bpp = scheme.effective_bytes_per_param()
+    let active_bytes = active_params * eff_bpp
+    let total_flops = 2.0 * active_params * tokens.to_f64()
+
+    let cluster_bw_gb_s = profile.eff_bw_gb_s * tp
+    let tc_tflops = match compute_prec {
+        .Fp4 => profile.fp4_tflops * tp,
+        .Fp8 => profile.fp8_tflops * tp,
+        .Bf16 => profile.bf16_tflops * tp,
+    }
+
+    // bytes / (GB/s) -> ns; divide by 1e6 -> ms
+    let bw_floor_ms = if cluster_bw_gb_s > 0.0 {
+        active_bytes / (cluster_bw_gb_s * 1_000_000.0)
+    } else {
+        0.0
+    }
+    // flops / (TFLOPs * 1e12) * 1e3 -> ms = flops / (TFLOPs * 1e9)
+    let compute_floor_ms = if tc_tflops > 0.0 {
+        total_flops / (tc_tflops * 1_000_000_000.0)
+    } else {
+        0.0
+    }
+    let dispatch_floor_ms = (serial_dispatches.to_f64() * profile.dispatch_barrier_us) / 1000.0
+
+    let max_bc = if bw_floor_ms > compute_floor_ms { bw_floor_ms } else { compute_floor_ms }
+    let step_ms = if max_bc > dispatch_floor_ms { max_bc } else { dispatch_floor_ms }
+    let tok_s = if step_ms > 0.0 {
+        (tokens.to_f64() * 1000.0) / step_ms
+    } else {
+        0.0
+    }
+    let m_crit = ridge_point_m_crit(eff_bpp, tc_tflops, cluster_bw_gb_s)
+
+    RooflineFloor {
+        active_bytes: active_bytes,
+        total_flops: total_flops,
+        bw_floor_ms: bw_floor_ms,
+        compute_floor_ms: compute_floor_ms,
+        dispatch_floor_ms: dispatch_floor_ms,
+        theoretical_step_ms: step_ms,
+        theoretical_tok_s: tok_s,
+        ridge_m_crit: m_crit,
+    }
+}
+
+/// Authoritative Apple Silicon Metal 4 NAX capability check.
+/// Rejects M1-M4 (gpu_gen < 17) and `applegpu_g17p` (requires gen >= 18) as well as macOS < 26.2.
+pub fn apple_nax_supported(macos_major: u32, macos_minor: u32, gpu_gen: u32, arch_ends_with_p: bool) -> bool {
+    let os_ok = (macos_major > 26) || (macos_major == 26 && macos_minor >= 2)
+    let min_gen: u32 = if arch_ends_with_p { 18 } else { 17 }
+    os_ok && gpu_gen >= min_gen
+}
+
+/// Authoritative DGX Spark GB10 `rtcsync` clock-latch diagnostic.
+/// A GB10 GPU pinned at 500..850 MHz under active load has tripped the Linux RTC-sync clock latch
+/// and requires AC power removal (not a warm reboot) to clear.
+pub fn gb10_clock_latched(loaded_clock_mhz: u32) -> bool {
+    loaded_clock_mhz > 0 && loaded_clock_mhz <= 900
+}

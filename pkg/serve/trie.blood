@@ -1,0 +1,116 @@
+namespace bloodengine.serve
+
+/// Single trie node for linear-time O(N) special-token scanning.
+/// Eliminates quadratic BPE special-token scan stalls on adversarial/long agent prompts.
+priv struct TrieNode {
+    children_bytes: Vec<u8>,
+    children_next: Vec<u32>,
+    token_id: Option<i32>,
+}
+
+/// Matched segment produced by `SpecialTokenTrie.split`.
+@derive(Eq, Show)
+pub enum TokenSegment {
+    Text { slice: str },
+    Special { token_id: i32, literal: str },
+}
+
+/// Linear-time byte trie for special token recognition (e.g. `<|im_start|>`, `<think>`, `<tool_call>`).
+pub struct SpecialTokenTrie {
+    priv nodes: Vec<TrieNode>,
+}
+
+pub fn SpecialTokenTrie.new() -> SpecialTokenTrie {
+    let root = TrieNode {
+        children_bytes: [],
+        children_next: [],
+        token_id: .None,
+    }
+    SpecialTokenTrie { nodes: [root] }
+}
+
+priv fn find_child(node: TrieNode, b: u8) -> Option<u32> {
+    for i in 0..node.children_bytes.len() {
+        if node.children_bytes[i] == b {
+            return .Some(node.children_next[i])
+        }
+    }
+    .None
+}
+
+/// Insert a special token literal and its vocabulary ID into the trie.
+pub fn SpecialTokenTrie.insert(mut trie: SpecialTokenTrie, literal: str, token_id: i32) {
+    if literal.is_empty() {
+        return
+    }
+    let cur: u64 = 0
+    for i in 0..literal.len() {
+        let b = literal.byte(i)
+        let existing = find_child(trie.nodes[cur], b)
+        match existing {
+            .Some(next_idx) => {
+                cur = next_idx.to_u64()
+            },
+            .None => {
+                let new_idx = trie.nodes.len().to_u32()
+                trie.nodes[cur].children_bytes.push(b)
+                trie.nodes[cur].children_next.push(new_idx)
+                trie.nodes.push(TrieNode {
+                    children_bytes: [],
+                    children_next: [],
+                    token_id: .None,
+                })
+                cur = new_idx.to_u64()
+            },
+        }
+    }
+    trie.nodes[cur].token_id = .Some(token_id)
+}
+
+/// Longest-match special-token probe starting at byte offset `start`.
+/// Returns `.Some((token_id, match_byte_len))` if a registered special token matches at `start`.
+pub fn SpecialTokenTrie.match_at(trie: SpecialTokenTrie, input: str, start: u64) -> Option<(i32, u64)> {
+    let cur: u64 = 0
+    let best: Option<(i32, u64)> = .None
+    let pos = start
+    while pos < input.len() {
+        let b = input.byte(pos)
+        let next = find_child(trie.nodes[cur], b)
+        let .Some(next_idx) = next else { break }
+        cur = next_idx.to_u64()
+        pos += 1
+        if trie.nodes[cur].token_id is .Some(tid) {
+            best = .Some((tid, pos - start))
+        }
+    }
+    best
+}
+
+/// Split `input` into plain-text and special-token segments in linear time (longest match wins).
+pub fn SpecialTokenTrie.split(trie: SpecialTokenTrie, input: str) -> Vec<TokenSegment> {
+    let out: Vec<TokenSegment> = []
+    let n = input.len()
+    let pos: u64 = 0
+    let text_start: u64 = 0
+
+    while pos < n {
+        if trie.match_at(input, pos) is .Some((tid, mlen)) {
+            if pos > text_start {
+                out.push(.Text { slice: input[text_start..pos].clone() })
+            }
+            out.push(.Special {
+                token_id: tid,
+                literal: input[pos..(pos + mlen)].clone(),
+            })
+            pos += mlen
+            text_start = pos
+        } else {
+            pos += 1
+        }
+    }
+
+    if text_start < n {
+        out.push(.Text { slice: input[text_start..n].clone() })
+    }
+    out
+}

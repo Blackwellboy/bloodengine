@@ -1,0 +1,21 @@
+namespace bloodengine.cli
+
+test "discover and roofline reports render cleanly" {
+    provide {
+        bloodengine.metal.MetalSys,
+        bloodengine.cuda.spark.SparkSys,
+        bloodengine.cuda.blackwell.BlackwellSys,
+    } {
+        let disc = format_discover_report()
+        assert disc.contains("Metal Engine")
+        assert disc.contains("CUDA Spark (GB10)")
+        assert disc.contains("CUDA Blackwell")
+
+        let roof = format_roofline_table()
+        assert roof.contains("Apple M5 Max")
+        assert roof.contains("DGX Spark GB10")
+        assert roof.contains("RTX PRO 6000")
+        assert roof.contains("DGX Station GB300")
+        assert roof.contains("NVIDIA B300")
+    }
+}

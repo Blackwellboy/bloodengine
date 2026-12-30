@@ -1,0 +1,10 @@
+/// Native state, prefix caching, Rule-0 adaptive speculative decoding, and continuous batching scheduler.
+Package {
+    name: "bloodengine.runtime"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bloodengine.core" },
+    ]
+}

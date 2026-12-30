@@ -1,0 +1,157 @@
+namespace bloodengine.runtime
+
+/// Storage tier for prefix cache entries (L1 GPU/RAM, Host RAM spill, or Pure-SSD 4K delta).
+@derive(Copy, Eq, Show)
+pub enum CacheTier {
+    GpuRam,
+    HostRam,
+    SsdDirect,
+}
+
+/// One cached prefix entry storing exact token sequence identity, media hash isolation,
+/// namespace salt, and logical (unpadded!) token length.
+pub struct PrefixEntry {
+    pub entry_id: u64,
+    pub cache_salt_hash: u64,
+    pub media_content_hash: u64,
+    pub tokens: Vec<i32>,
+    pub tier: CacheTier,
+    pub byte_size: u64,
+    pub last_touch_tick: u64,
+    pub ref_count: u32,
+}
+
+/// Result of a prefix cache lookup.
+/// Notice `matched_tokens` is the EXACT unaligned logical match (may be odd, e.g. 137 or 4097).
+/// Callers must never round `matched_tokens` up to a page/chunk boundary.
+@derive(Copy, Eq, Show)
+pub struct PrefixMatch {
+    pub hit: bool,
+    pub entry_id: u64,
+    pub matched_tokens: u32,
+    pub exact_full_replay: bool,
+    pub tier: CacheTier,
+}
+
+/// Bounded prefix cache pool supporting exact replay, partial hits at arbitrary odd boundaries,
+/// media-hash isolation (VL prompts with different images never collide), and prompt-salt isolation.
+pub struct PrefixCachePool {
+    pub entries: Vec<PrefixEntry>,
+    pub next_id: u64,
+    pub tick: u64,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+pub fn PrefixCachePool.new() -> PrefixCachePool {
+    PrefixCachePool {
+        entries: [],
+        next_id: 1,
+        tick: 0,
+        hits: 0,
+        misses: 0,
+    }
+}
+
+/// Computes exact longest common token prefix length without any block-size rounding.
+pub fn common_prefix_len(a: [i32], b: [i32]) -> u32 {
+    let limit = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < limit {
+        if a[i] != b[i] {
+            break
+        }
+        i += 1
+    }
+    i.to_u32()
+}
+
+/// Park a completed prompt/turn prefix into the pool.
+pub fn PrefixCachePool.park(
+    mut pool: PrefixCachePool,
+    cache_salt_hash: u64,
+    media_content_hash: u64,
+    tokens: [i32],
+    tier: CacheTier,
+    byte_size: u64,
+) -> u64 {
+    pool.tick += 1
+    let id = pool.next_id
+    pool.next_id += 1
+    let owned_tokens = tokens.to_vec()
+    pool.entries.push(PrefixEntry {
+        entry_id: id,
+        cache_salt_hash: cache_salt_hash,
+        media_content_hash: media_content_hash,
+        tokens: owned_tokens,
+        tier: tier,
+        byte_size: byte_size,
+        last_touch_tick: pool.tick,
+        ref_count: 0,
+    })
+    id
+}
+
+/// Lookup the deepest matching prefix respecting salt isolation, media hash isolation,
+/// and `bypass_cache`. Guarantees `matched_tokens <= prompt.len()` and never over-reports.
+pub fn PrefixCachePool.lookup(
+    mut pool: PrefixCachePool,
+    cache_salt_hash: u64,
+    media_content_hash: u64,
+    prompt: [i32],
+    bypass_cache: bool,
+) -> PrefixMatch {
+    if bypass_cache || prompt.is_empty() {
+        pool.misses += 1
+        return PrefixMatch {
+            hit: false,
+            entry_id: 0,
+            matched_tokens: 0,
+            exact_full_replay: false,
+            tier: .GpuRam,
+        }
+    }
+
+    let best_idx: Option<u64> = .None
+    let best_len: u32 = 0
+    let best_id: u64 = 0
+    let best_tier: CacheTier = .GpuRam
+    let best_exact = false
+
+    for idx in 0..pool.entries.len() {
+        let e = pool.entries[idx]
+        if e.cache_salt_hash != cache_salt_hash || e.media_content_hash != media_content_hash {
+            continue
+        }
+        let shared = common_prefix_len(e.tokens, prompt)
+        if shared > best_len {
+            best_len = shared
+            best_idx = .Some(idx)
+            best_id = e.entry_id
+            best_tier = e.tier
+            best_exact = shared.to_u64() == prompt.len() && e.tokens.len() == prompt.len()
+        }
+    }
+
+    if best_idx is .Some(idx) && best_len > 0 {
+        pool.tick += 1
+        pool.entries[idx].last_touch_tick = pool.tick
+        pool.hits += 1
+        return PrefixMatch {
+            hit: true,
+            entry_id: best_id,
+            matched_tokens: best_len,
+            exact_full_replay: best_exact,
+            tier: best_tier,
+        }
+    }
+
+    pool.misses += 1
+    PrefixMatch {
+        hit: false,
+        entry_id: 0,
+        matched_tokens: 0,
+        exact_full_replay: false,
+        tier: .GpuRam,
+    }
+}

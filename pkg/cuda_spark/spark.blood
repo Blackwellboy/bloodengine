@@ -1,0 +1,200 @@
+namespace bloodengine.cuda.spark
+
+/// C ABI layout matching `be_device_info_t`.
+@repr(C)
+pub struct RawSparkInfo {
+    pub abi_version: u32,
+    pub backend_kind: u32,
+    pub available: u32,
+    pub device_count: u32,
+    pub compute_major: u32,
+    pub compute_minor: u32,
+    pub sm_or_core_count: u32,
+    pub unified_memory: u32,
+    pub has_nax: u32,
+    pub current_clock_mhz: u32,
+    pub vram_bytes: u64,
+    pub host_ram_bytes: u64,
+    pub feature_flags: u64,
+    pub name_len: u32,
+    pub arch_len: u32,
+    pub name: [u8; 128],
+    pub arch: [u8; 64],
+}
+
+@repr(C)
+@derive(Copy, Show)
+pub struct SparkKernelProbe {
+    pub status: i32,
+    pub elements: u32,
+    pub max_abs_err: f64,
+    pub elapsed_us: f64,
+}
+
+/// Safe high-level DGX Spark GB10 device snapshot.
+@derive(Show)
+pub struct SparkDeviceInfo {
+    pub available: bool,
+    pub name: str,
+    pub arch: str,
+    pub sm_count: u32,
+    pub unified_memory: bool,
+    pub current_clock_mhz: u32,
+    pub rtcsync_latch_suspected: bool,
+    pub uma_bytes: u64,
+    pub feature_flags: u64,
+}
+
+/// GB10 linear/MoE kernel execution regime selected from token count `M` and format.
+@derive(Copy, Eq, Show)
+pub enum Gb10KernelRegime {
+    /// M <= 8: single-pass L1::no_allocate streaming GEMV (or lossless BF12 for BF16 weights).
+    StreamingGemvL1NoAlloc,
+    /// M = 9..16: zero-spill BM=16, BN=64 Tensor Core verify tile closing the SpecDec verify cliff.
+    VerifyTileBm16Bn64,
+    /// M >= 16/32: 3-stage cp.async Blackwell PTX MMA (OMMA.SF NVFP4 / QMMA.SF MXFP8 / IMMA INT8 / HMMA BF16).
+    PrefillBlackwellMma,
+}
+
+/// Select the GB10 `sm_121a/f` kernel dispatch regime following measured hardware cliffs.
+pub fn select_gb10_regime(tokens: u32, scheme: bloodengine.core.QuantScheme) -> Gb10KernelRegime {
+    if tokens <= 8 {
+        return .StreamingGemvL1NoAlloc
+    }
+    match scheme {
+        .NvFp4 => {
+            if tokens >= 16 { .PrefillBlackwellMma } else { .VerifyTileBm16Bn64 }
+        },
+        .MxFp4 | .MxFp8 => {
+            if tokens >= 32 { .PrefillBlackwellMma } else { .VerifyTileBm16Bn64 }
+        },
+        _ => {
+            if tokens >= 17 { .PrefillBlackwellMma } else { .VerifyTileBm16Bn64 }
+        },
+    }
+}
+
+/// GB10 sparse MoE Tensor Core activation rule: gate on average routes per active expert (`>= 4`),
+/// NOT raw token count, to avoid >85% zero-padding waste on 256-384 expert models.
+pub fn gb10_should_use_moe_tc(total_routes: u32, active_experts: u32) -> bool {
+    active_experts > 0 && total_routes >= active_experts * 4
+}
+
+/// GB10 selective SMEM carveout rule: `MAX_L1` (128 KiB L1) ONLY when `static_smem <= 1024 B`.
+pub fn gb10_use_max_l1_carveout(static_smem_bytes: u32, dynamic_smem_bytes: u32) -> bool {
+    static_smem_bytes <= 1024 && dynamic_smem_bytes == 0
+}
+
+/// GB10 CUDA Graph multi-stream overlap rule: overlap side-streams strictly for `R <= 8`
+/// (CUDA Graphs ignore stream priority and thrash LPDDR5X row buffers at `R >= 16`).
+pub fn gb10_allow_graph_side_stream(verify_rows: u32) -> bool {
+    verify_rows <= 8
+}
+
+/// LPDDR5X 4096 B channel-aliasing stride padder: adds +512 B whenever stride is a multiple of 4096 B.
+pub fn gb10_pad_lpddr5x_stride(stride_bytes: u64) -> u64 {
+    if stride_bytes > 0 && (stride_bytes % 4096 == 0) {
+        return stride_bytes + 512
+    }
+    stride_bytes
+}
+
+/// Multi-Spark ConnectX-7 RoCEv2 topology plan (1x standalone UMA, 2x dual-rail, 4x switchless 2-hop ring).
+@derive(Copy, Eq, Show)
+pub struct SparkClusterPlan {
+    pub nodes: u32,
+    pub tp_size: u32,
+    pub dcp_size: u32,
+    pub roce_rails_per_node: u32,
+    pub aggregate_fabric_gbps: u32,
+    pub engram_io_uring_rings: u32,
+    pub direct_io_align_bytes: u32,
+}
+
+pub fn plan_spark_cluster(nodes: u32, enable_dcp: bool) -> SparkClusterPlan {
+    let n = if nodes >= 4 { 4u32 } else if nodes >= 2 { 2u32 } else { 1u32 }
+    let rails: u32 = if n == 4 { 4 } else if n == 2 { 2 } else { 0 }
+    let fabric_gbps = rails * 200
+    let dcp = if enable_dcp && n > 1 { n } else { 1 }
+    SparkClusterPlan {
+        nodes: n,
+        tp_size: n,
+        dcp_size: dcp,
+        roce_rails_per_node: rails,
+        aggregate_fabric_gbps: fabric_gbps,
+        engram_io_uring_rings: 8,
+        direct_io_align_bytes: 512,
+    }
+}
+
+pub extern service SparkSys {
+    fn probe(mut info: RawSparkInfo) -> i32 = "be_spark_probe"
+    fn rmsnorm_f32(
+        x: [f32],
+        weight: [f32],
+        eps: f32,
+        mut out: [f32],
+        mut probe: SparkKernelProbe,
+    ) -> i32 = "be_spark_rmsnorm_f32"
+}
+
+priv fn decode_utf8(buf: [u8], len: u32) -> str {
+    let n = len.to_u64()
+    let clamped = if n > buf.len() { buf.len() } else { n }
+    if clamped == 0 {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(clamped)
+    for i in 0..clamped {
+        b.push_byte(buf[i])
+    }
+    b.into_str_lossy()
+}
+
+/// Probe host for an NVIDIA DGX Spark GB10 (`sm_121a/f`) GPU via runtime CUDA Driver API.
+pub fn probe_device() -> SparkDeviceInfo needs { SparkSys } {
+    let raw = RawSparkInfo {
+        abi_version: 0,
+        backend_kind: 0,
+        available: 0,
+        device_count: 0,
+        compute_major: 0,
+        compute_minor: 0,
+        sm_or_core_count: 0,
+        unified_memory: 0,
+        has_nax: 0,
+        current_clock_mhz: 0,
+        vram_bytes: 0,
+        host_ram_bytes: 0,
+        feature_flags: 0,
+        name_len: 0,
+        arch_len: 0,
+        name: [0u8; 128],
+        arch: [0u8; 64],
+    }
+    let rc = SparkSys.probe(mut raw)
+    if rc != 0 || raw.available == 0 {
+        return SparkDeviceInfo {
+            available: false,
+            name: "unavailable",
+            arch: "",
+            sm_count: 0,
+            unified_memory: false,
+            current_clock_mhz: 0,
+            rtcsync_latch_suspected: false,
+            uma_bytes: 0,
+            feature_flags: 0,
+        }
+    }
+    SparkDeviceInfo {
+        available: true,
+        name: decode_utf8(raw.name, raw.name_len),
+        arch: decode_utf8(raw.arch, raw.arch_len),
+        sm_count: raw.sm_or_core_count,
+        unified_memory: raw.unified_memory != 0,
+        current_clock_mhz: raw.current_clock_mhz,
+        rtcsync_latch_suspected: bloodengine.core.gb10_clock_latched(raw.current_clock_mhz),
+        uma_bytes: raw.vram_bytes,
+        feature_flags: raw.feature_flags,
+    }
+}

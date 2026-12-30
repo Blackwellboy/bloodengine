@@ -1,0 +1,39 @@
+# Build artifacts
+/build/
+/dist/
+/target/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.metallib
+*.fatbin
+*.cubin
+*.ptx
+bloodengine
+
+# Blood local caches/stores (if overridden locally)
+.blood-cache/
+.blood-db/
+
+# CMake / CUDA build directories
+native/cuda/build/
+CMakeCache.txt
+CMakeFiles/
+
+# OS & editor junk
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Local env / secrets / model weights
+.env
+.env.*
+*.safetensors
+*.gguf
+*.bin
+*.ds41j

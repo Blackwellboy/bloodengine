@@ -1,0 +1,10 @@
+/// Tensor-driven model format parsing and per-module quantization detection (safetensors, GGUF, JANG/JANGH/JANGHT/MXFP4/NVFP4/FP8/EXL3).
+Package {
+    name: "bloodengine.formats"
+    src: "."
+    caps: [.Fs]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "bloodengine.core" },
+    ]
+}

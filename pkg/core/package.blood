@@ -1,0 +1,8 @@
+/// Core types, hardware physics, roofline pricing, and architecture contracts for BloodEngine.
+Package {
+    name: "bloodengine.core"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: []
+}

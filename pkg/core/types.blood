@@ -1,0 +1,198 @@
+namespace bloodengine.core
+
+/// Target GPU engine backend.
+@derive(Copy, Eq, Show)
+pub enum BackendKind {
+    Metal,
+    CudaSpark,
+    CudaBlackwell,
+}
+
+/// Hardware target profile across the three BloodEngine silicon tiers.
+@derive(Copy, Eq, Show)
+pub enum HardwareTarget {
+    /// Apple Silicon M1–M4 (Metal 3 simdgroup_matrix, no NAX).
+    AppleMetal3,
+    /// Apple Silicon M5 / M5 Pro / M5 Max (Metal 4 NAX/MPP, single die).
+    AppleM5Max,
+    /// Apple Silicon M5 Ultra (Metal 4 NAX/MPP, dual-die UltraFusion).
+    AppleM5Ultra,
+    /// NVIDIA DGX Spark GB10 (sm_121a/sm_121f, 128 GiB LPDDR5X UMA, 48 SMs).
+    DgxSparkGb10,
+    /// NVIDIA DGX Station GB300 (sm_103a, 252-288 GB HBM3e + 496 GB Grace LPDDR5X over NVLink-C2C).
+    DgxStationGb300,
+    /// NVIDIA B300 / HGX B300 (sm_103a, 288 GB HBM3e @ 8.0 TB/s, NVLink 5.0).
+    NvidiaB300,
+    /// NVIDIA B200 (sm_100a, 192 GB HBM3e @ 8.0 TB/s, NVLink 5.0).
+    NvidiaB200,
+    /// NVIDIA RTX PRO 6000 Blackwell (sm_120a, 188 SMs, 96 GB GDDR7 @ 1,792 GB/s).
+    RtxPro6000Blackwell,
+}
+
+/// Activation and raw tensor data types.
+@derive(Copy, Eq, Show)
+pub enum DType {
+    F32,
+    F16,
+    BF16,
+    BF12,
+    FP8E4M3,
+    FP8E5M2,
+    I8,
+    U8,
+    U16,
+    U32,
+    I32,
+    I64,
+    U64,
+    FP4E2M1,
+}
+
+/// Byte width of a single element for standard un-packed types (returns 0 for sub-byte packed formats).
+pub fn DType.element_bytes(dt: DType) -> u64 {
+    match dt {
+        .F32 | .U32 | .I32 => 4,
+        .F16 | .BF16 | .U16 => 2,
+        .FP8E4M3 | .FP8E5M2 | .I8 | .U8 => 1,
+        .I64 | .U64 => 8,
+        .BF12 | .FP4E2M1 => 0,
+    }
+}
+
+/// Per-projection weight quantization scheme resolved directly from tensor payloads.
+@derive(Copy, Eq, Show)
+pub enum QuantScheme {
+    DenseBF16,
+    DenseF16,
+    DenseF32,
+    /// Uniform or per-projection MLX/JANG affine (2..8 bits, group size 32/64/128).
+    Affine { bits: u8, group_size: u32 },
+    /// JANG mixed-precision per-module affine.
+    JangMixed { avg_bits_x10: u16, group_size: u32 },
+    /// JANGH Hadamard-32 cubic codebook.
+    JangH { bits: u8, group_size: u32 },
+    /// JANGT Hadamard-128 trellis quantization.
+    JangT { bits_x10: u16 },
+    /// JANGHT hybrid (JANGT trellis + JANGH cubic + MXFP8 dense).
+    JangHT { avg_bits_x10: u16 },
+    /// JANGTQ / MXTQ microblock turbo-quant.
+    JangTQ { bits: u8 },
+    /// Bonsai 1.75b / 2b Hadamard-1024 affine or packed ternary.
+    Bonsai { bits_x100: u16 },
+    /// OCP MXFP4 (E2M1 + block-32 UE8M0).
+    MxFp4,
+    /// OCP MXFP8 (E4M3 + block-32 UE8M0).
+    MxFp8,
+    /// NVIDIA NVFP4 (E2M1 + block-16 E4M3 + tensor FP32 global scale).
+    NvFp4,
+    /// Block-[128, 128] FP8 E4M3.
+    BlockFp8,
+    /// Native GGUF Q/K/IQ quantized block format.
+    Gguf { type_id: u32 },
+    /// EXL3 Hadamard-128 MUL1 trellis.
+    Exl3 { bits_x10: u16 },
+    /// HF packed GPTQ / AWQ / BitNet / W8A8.
+    HfPacked { bits: u8, group_size: u32 },
+}
+
+/// Effective bytes per weight parameter including scale/bias/codebook metadata overhead.
+pub fn QuantScheme.effective_bytes_per_param(q: QuantScheme) -> f64 {
+    match q {
+        .DenseF32 => 4.0,
+        .DenseBF16 | .DenseF16 => 2.0,
+        .Affine { bits, group_size } => {
+            let gs = if group_size == 0 { 64.0 } else { group_size.to_f64() }
+            (bits.to_f64() / 8.0) + (4.0 / gs)
+        },
+        .JangMixed { avg_bits_x10, group_size } => {
+            let gs = if group_size == 0 { 64.0 } else { group_size.to_f64() }
+            (avg_bits_x10.to_f64() / 80.0) + (4.0 / gs)
+        },
+        .JangH { bits, group_size } => {
+            let gs = if group_size == 0 { 32.0 } else { group_size.to_f64() }
+            (bits.to_f64() / 8.0) + (2.0 / gs)
+        },
+        .JangT { bits_x10 } => (bits_x10.to_f64() / 80.0) + (2.0 / 128.0),
+        .JangHT { avg_bits_x10 } => (avg_bits_x10.to_f64() / 80.0) + (2.0 / 64.0),
+        .JangTQ { bits } => (bits.to_f64() / 8.0) + (2.0 / 32.0),
+        .Bonsai { bits_x100 } => (bits_x100.to_f64() / 800.0) + (2.0 / 128.0),
+        .MxFp4 => 0.5 + (1.0 / 32.0),
+        .MxFp8 => 1.0 + (1.0 / 32.0),
+        .NvFp4 => 0.5 + (1.0 / 16.0),
+        .BlockFp8 => 1.0 + (4.0 / 16384.0),
+        .Gguf { type_id } => {
+            match type_id {
+                2 => 0.5625,
+                8 => 1.0625,
+                12 => 0.5625,
+                14 => 0.8203125,
+                _ => 0.625,
+            }
+        },
+        .Exl3 { bits_x10 } => (bits_x10.to_f64() / 80.0) + (1.0 / 128.0),
+        .HfPacked { bits, group_size } => {
+            let gs = if group_size == 0 { 128.0 } else { group_size.to_f64() }
+            (bits.to_f64() / 8.0) + (3.0 / gs)
+        },
+    }
+}
+
+/// KV cache storage precision.
+@derive(Copy, Eq, Show)
+pub enum KvPrecision {
+    BF16,
+    FP16,
+    FP8E4M3,
+    Q8_0,
+    FP4Paged,
+    TQ4,
+    TQ2,
+}
+
+/// Bytes per stored KV scalar value (approximate effective footprint including scales).
+pub fn KvPrecision.bytes_per_elem(kv: KvPrecision) -> f64 {
+    match kv {
+        .BF16 | .FP16 => 2.0,
+        .FP8E4M3 => 1.03125,
+        .Q8_0 => 1.0625,
+        .FP4Paged => 0.5625,
+        .TQ4 => 0.53125,
+        .TQ2 => 0.28125,
+    }
+}
+
+/// Interconnect fabric connecting multiple GPUs or nodes.
+@derive(Copy, Eq, Show)
+pub enum FabricKind {
+    SingleDevice,
+    /// Apple Thunderbolt 5 RDMA / JACCL.
+    ThunderboltRdma,
+    /// NVIDIA ConnectX-7 200GbE/400GbE switchless RoCEv2 ring (DGX Spark 2x/4x).
+    RoceV2Ring,
+    /// PCIe Gen5 x16 P2P / NCCL (RTX PRO 6000 2x/4x).
+    PcieGen5P2P,
+    /// NVLink-C2C coherent CPU-GPU interconnect (DGX Station GB300, 900 GB/s).
+    NvLinkC2C,
+    /// NVLink 5.0 / NVSwitch (B200/B300/HGX, 900 GB/s bi-dir per chip, 14.4 TB/s 8-GPU).
+    NvLink5Switch,
+}
+
+/// Parallelism and weight placement strategy.
+@derive(Copy, Eq, Show)
+pub struct ParallelPlan {
+    pub tp_size: u32,
+    pub dp_prefill: u32,
+    pub dcp_size: u32,
+    pub ep_size: u32,
+    pub fabric: FabricKind,
+}
+
+pub fn ParallelPlan.single() -> ParallelPlan {
+    ParallelPlan {
+        tp_size: 1,
+        dp_prefill: 1,
+        dcp_size: 1,
+        ep_size: 1,
+        fabric: .SingleDevice,
+    }
+}

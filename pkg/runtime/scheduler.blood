@@ -1,0 +1,118 @@
+namespace bloodengine.runtime
+
+/// Lifecycle state of an active request slot in continuous batching.
+@derive(Copy, Eq, Show)
+pub enum SlotPhase {
+    Prefill,
+    Decode,
+    Finished,
+    Cancelled,
+}
+
+/// Active continuous-batching request slot.
+@derive(Copy, Show)
+pub struct RequestSlot {
+    pub request_id: u64,
+    pub prompt_tokens: u32,
+    pub computed_tokens: u32,
+    pub generated_tokens: u32,
+    pub max_tokens: u32,
+    pub cached_tokens: u32,
+    pub phase: SlotPhase,
+}
+
+/// One lockstep engine execution step planned by the continuous batcher.
+@derive(Copy, Eq, Show)
+pub struct StepPlan {
+    pub prefill_slots: u32,
+    pub prefill_tokens: u32,
+    pub decode_slots: u32,
+    pub total_active_slots: u32,
+}
+
+/// Continuous batching scheduler managing B=1..64 concurrent requests with chunked prefill.
+pub struct BatchScheduler {
+    pub slots: Vec<RequestSlot>,
+    pub prefill_chunk_size: u32,
+    pub steps_planned: u64,
+}
+
+pub fn BatchScheduler.new(prefill_chunk_size: u32) -> BatchScheduler {
+    let chunk = if prefill_chunk_size == 0 { 2048 } else { prefill_chunk_size }
+    BatchScheduler {
+        slots: [],
+        prefill_chunk_size: chunk,
+        steps_planned: 0,
+    }
+}
+
+/// Admit a new request into the batch scheduler (reusing `cached_tokens` from prefix cache).
+pub fn BatchScheduler.admit(
+    mut sched: BatchScheduler,
+    request_id: u64,
+    prompt_tokens: u32,
+    cached_tokens: u32,
+    max_tokens: u32,
+) {
+    let clamped_cached = if cached_tokens > prompt_tokens { prompt_tokens } else { cached_tokens }
+    let initial_phase: SlotPhase = if clamped_cached >= prompt_tokens { .Decode } else { .Prefill }
+    sched.slots.push(RequestSlot {
+        request_id: request_id,
+        prompt_tokens: prompt_tokens,
+        computed_tokens: clamped_cached,
+        generated_tokens: 0,
+        max_tokens: max_tokens,
+        cached_tokens: clamped_cached,
+        phase: initial_phase,
+    })
+}
+
+/// Cancel an active request by ID (returns true if found).
+pub fn BatchScheduler.cancel(mut sched: BatchScheduler, request_id: u64) -> bool {
+    for i in 0..sched.slots.len() {
+        if sched.slots[i].request_id == request_id {
+            sched.slots[i].phase = .Cancelled
+            return true
+        }
+    }
+    false
+}
+
+/// Plan the next chunked-prefill + concurrent-decode step.
+pub fn BatchScheduler.plan_next_step(mut sched: BatchScheduler) -> StepPlan {
+    sched.steps_planned += 1
+    let prefill_slots: u32 = 0
+    let prefill_tokens: u32 = 0
+    let decode_slots: u32 = 0
+    let active: u32 = 0
+    let remaining_budget = sched.prefill_chunk_size
+
+    for slot in sched.slots {
+        match slot.phase {
+            .Prefill => {
+                active += 1
+                if remaining_budget > 0 {
+                    let rem = slot.prompt_tokens - slot.computed_tokens
+                    let take = if rem < remaining_budget { rem } else { remaining_budget }
+                    if take > 0 {
+                        prefill_slots += 1
+                        prefill_tokens += take
+                        remaining_budget -= take
+                    }
+                }
+            },
+            .Decode => {
+                active += 1
+                decode_slots += 1
+            },
+            .Finished | .Cancelled => {},
+        }
+    }
+
+    StepPlan {
+        prefill_slots: prefill_slots,
+        prefill_tokens: prefill_tokens,
+        decode_slots: decode_slots,
+        total_active_slots: active,
+    }
+}

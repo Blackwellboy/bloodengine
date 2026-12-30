@@ -1,0 +1,116 @@
+namespace bloodengine.core
+
+/// Architecture family routing across dense, MoE, MLA, sparse attention, and hybrid SSM models.
+@derive(Copy, Eq, Show)
+pub enum ArchFamily {
+    /// Standard GQA/MHA transformer (Llama, Qwen2/3, Mistral, MiniCPM, Nanbeige, Raptor).
+    DecoderGqa,
+    /// Multi-Head Latent Attention + DeepSeek Sparse Attention / Engram / mHC (DeepSeek-V4.1, Ergo).
+    DeepSeekMla,
+    /// Hybrid Gated DeltaNet + gated/QSA attention (Qwen3.5, Qwen3.8/4, Flash-Next).
+    HybridGdn,
+    /// Hybrid Kimi Delta Attention + CSA/MLA (Ling-3.3, Kimi-K3.1).
+    HybridKda,
+    /// Hybrid Mamba-2 + attention + MoE (Nemotron-H, Jamba, GraniteHybrid).
+    HybridMamba2,
+    /// Sliding-window + global + KV-sharing + PLE (Gemma-3/4, Gemma-3n).
+    GemmaHybrid,
+    /// Loop-layer Dual-Bank SWA + DSA IndexShare (GLM-5.4, Inkling-2).
+    LoopSparse,
+    /// Super-iHC + DSA + SWA + LatentMoE + Engram (Hy4.1-Flash).
+    HybridLatentMoe,
+    /// LFM2/3 short-conv + attention + MoE.
+    LfmHybrid,
+    /// Unrecognized architecture name (tracked cleanly without crashing).
+    Unknown,
+}
+
+/// Resolve an architecture family from HuggingFace `model_type`.
+pub fn arch_from_model_type(model_type: str) -> ArchFamily {
+    match model_type {
+        "llama" | "qwen2" | "qwen3" | "qwen3_moe" | "mistral" | "minicpm" | "nanbeige" | "spark2_5" | "muse_glimmer" => .DecoderGqa,
+        "deepseek_v2" | "deepseek_v3" | "deepseek_v4" | "deepseek_v4_1" | "ergo" => .DeepSeekMla,
+        "qwen3_5" | "qwen3_5_moe" | "qwen3_next" | "qwen4" | "qwen4_exp" => .HybridGdn,
+        "ling" | "ling_3_3" | "bailing_moe" | "bailing_moe_v3_vl" | "kimi_k3" => .HybridKda,
+        "nemotron_h" | "jamba" | "granitemoehybrid" => .HybridMamba2,
+        "gemma2" | "gemma3" | "gemma3_text" | "gemma3n" | "gemma4" | "gemma4_text" | "gemma4_unified" => .GemmaHybrid,
+        "glm5" | "glm5_4" | "glm5_next" | "inkling2_loop" => .LoopSparse,
+        "hy4" | "hy4_flash" | "hy4_1" => .HybridLatentMoe,
+        "lfm2" | "lfm2_moe" | "lfm3" => .LfmHybrid,
+        _ => .Unknown,
+    }
+}
+
+/// Parsed model geometry extracted from `config.json`.
+pub struct ModelConfig {
+    pub model_type: str,
+    pub family: ArchFamily,
+    pub vocab_size: u32,
+    pub hidden_size: u32,
+    pub intermediate_size: u32,
+    pub num_hidden_layers: u32,
+    pub num_attention_heads: u32,
+    pub num_key_value_heads: u32,
+    pub head_dim: u32,
+    pub num_routed_experts: u32,
+    pub num_experts_per_tok: u32,
+    pub moe_intermediate_size: u32,
+    pub max_position_embeddings: u32,
+    pub kv_lora_rank: u32,
+    pub qk_rope_head_dim: u32,
+    pub tie_word_embeddings: bool,
+}
+
+pub fn ModelConfig.is_moe(cfg: ModelConfig) -> bool {
+    cfg.num_routed_experts > 0 && cfg.num_experts_per_tok > 0
+}
+
+pub fn ModelConfig.is_mla(cfg: ModelConfig) -> bool {
+    cfg.kv_lora_rank > 0
+}
+
+/// Advisory memory assessment.
+/// INVARIANT: Memory heuristics may ADVISE or WARN; they may NEVER refuse to load a model.
+@derive(Copy, Eq, Show)
+pub enum MemoryPressure {
+    Comfortable,
+    TightAdvisory,
+    ExceedsEstimateAdvisory,
+}
+
+@derive(Copy, Show)
+pub struct MemoryAdvisory {
+    pub weight_bytes: u64,
+    pub kv_bytes: u64,
+    pub scratch_bytes: u64,
+    pub estimated_total_bytes: u64,
+    pub available_bytes: u64,
+    pub pressure: MemoryPressure,
+    pub blocks_load: bool,
+}
+
+/// Evaluate memory pressure strictly as an advisory signal (`blocks_load` is ALWAYS false).
+pub fn evaluate_memory_advisory(
+    weight_bytes: u64,
+    kv_bytes: u64,
+    scratch_bytes: u64,
+    available_bytes: u64,
+) -> MemoryAdvisory {
+    let total = weight_bytes + kv_bytes + scratch_bytes
+    let pressure: MemoryPressure = if available_bytes == 0 || total <= (available_bytes * 85) / 100 {
+        .Comfortable
+    } else if total <= available_bytes {
+        .TightAdvisory
+    } else {
+        .ExceedsEstimateAdvisory
+    }
+    MemoryAdvisory {
+        weight_bytes: weight_bytes,
+        kv_bytes: kv_bytes,
+        scratch_bytes: scratch_bytes,
+        estimated_total_bytes: total,
+        available_bytes: available_bytes,
+        pressure: pressure,
+        blocks_load: false,
+    }
+}

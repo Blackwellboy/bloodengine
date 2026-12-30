@@ -1,0 +1,145 @@
+namespace bloodengine.formats
+
+/// Format parsing errors.
+@derive(Eq, Show)
+pub enum FormatError {
+    TruncatedHeader,
+    InvalidMagic,
+    InvalidJson { msg: str },
+    InvalidTensorOffset { name: str },
+}
+
+/// One tensor entry parsed from a safetensors file header.
+pub struct SafetensorEntry {
+    pub name: str,
+    pub dtype_tag: str,
+    pub shape: Vec<u64>,
+    pub data_start: u64,
+    pub data_end: u64,
+    pub file_offset: u64,
+}
+
+/// Parsed safetensors header plus zero-copy alignment report.
+pub struct SafetensorsHeader {
+    pub header_len: u64,
+    pub data_base: u64,
+    pub tensors: Vec<SafetensorEntry>,
+    pub unaligned_u32_count: u64,
+    pub total_tensor_bytes: u64,
+}
+
+/// Parse a safetensors binary buffer header (`[u64 LE header_len][UTF-8 JSON header][payload...]`).
+/// Also checks 4-byte alignment of `U32`/`I32`/`F32` tensors so unaligned shards that would trigger
+/// duplicate resident copies on unified-memory Metal/CUDA loaders are surfaced immediately.
+pub fn parse_safetensors_header(bytes: [u8]) -> SafetensorsHeader fails { FormatError } {
+    if bytes.len() < 8 {
+        fail .TruncatedHeader
+    }
+    let header_len = std.bytes.load_u64_le(bytes, 0)
+    if header_len == 0 || header_len > 256_000_000 || 8 + header_len > bytes.len() {
+        fail .TruncatedHeader
+    }
+    let data_base = 8 + header_len
+    let header_slice = bytes[8..data_base]
+
+    let cursor = std.json.Cursor.new(header_slice)
+    let tensors: Vec<SafetensorEntry> = []
+    let unaligned_u32: u64 = 0
+    let total_bytes: u64 = 0
+
+    while true {
+        let next_f = cursor.next_field() catch {
+            e => { fail .InvalidJson { msg: e.format() } }
+        }
+        let .Some(field) = next_f else { break }
+
+        let key = std.text.from_utf8_slice(field.key_raw) catch {
+            _ => { fail .InvalidJson { msg: "non-utf8 tensor key" } }
+        }
+        if key == "__metadata__" {
+            continue
+        }
+
+        let val = field.value
+        let dtype_tag = val.str_or("dtype", "UNKNOWN") catch {
+            e => { fail .InvalidJson { msg: e.format() } }
+        }
+
+        let shape: Vec<u64> = []
+        let shape_opt = val.get_field("shape") catch {
+            e => { fail .InvalidJson { msg: e.format() } }
+        }
+        if shape_opt is .Some(sc) {
+            let sc_cur = sc
+            while true {
+                let elem_opt = sc_cur.next_elem() catch {
+                    e => { fail .InvalidJson { msg: e.format() } }
+                }
+                let .Some(ec) = elem_opt else { break }
+                let dim = ec.as_u64() catch {
+                    e => { fail .InvalidJson { msg: e.format() } }
+                }
+                shape.push(dim)
+            }
+        }
+
+        let offsets_opt = val.get_field("data_offsets") catch {
+            e => { fail .InvalidJson { msg: e.format() } }
+        }
+        let .Some(oc) = offsets_opt else {
+            fail .InvalidTensorOffset { name: key }
+        }
+        let oc_cur = oc
+        let start_opt = oc_cur.next_elem() catch {
+            e => { fail .InvalidJson { msg: e.format() } }
+        }
+        let end_opt = oc_cur.next_elem() catch {
+            e => { fail .InvalidJson { msg: e.format() } }
+        }
+        let .Some(s_cur) = start_opt else {
+            fail .InvalidTensorOffset { name: key }
+        }
+        let .Some(e_cur) = end_opt else {
+            fail .InvalidTensorOffset { name: key }
+        }
+        let start = s_cur.as_u64() catch {
+            e => { fail .InvalidJson { msg: e.format() } }
+        }
+        let end = e_cur.as_u64() catch {
+            e => { fail .InvalidJson { msg: e.format() } }
+        }
+        if end < start {
+            fail .InvalidTensorOffset { name: key }
+        }
+
+        let abs_offset = data_base + start
+        let is_4b = dtype_tag == "U32" || dtype_tag == "I32" || dtype_tag == "F32"
+        if is_4b && (abs_offset % 4 != 0) {
+            unaligned_u32 += 1
+        }
+        total_bytes += (end - start)
+
+        tensors.push(SafetensorEntry {
+            name: key,
+            dtype_tag: dtype_tag,
+            shape: shape,
+            data_start: start,
+            data_end: end,
+            file_offset: abs_offset,
+        })
+    }
+
+    SafetensorsHeader {
+        header_len: header_len,
+        data_base: data_base,
+        tensors: tensors,
+        unaligned_u32_count: unaligned_u32,
+        total_tensor_bytes: total_bytes,
+    }
+}
+
+/// Read and parse a safetensors header directly from disk using Blood's `std.sys.Fs` capability.
+pub fn read_safetensors_file(path: str) -> SafetensorsHeader needs { std.sys.Fs } fails { std.sys.IoError, FormatError } {
+    let raw = std.sys.Fs.read(path)?
+    parse_safetensors_header(raw)?
+}
