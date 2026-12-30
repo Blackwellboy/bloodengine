@@ -69,6 +69,20 @@ pub fn arch_from_model_type(model_type: str) -> ArchFamily {
     }
 }
 
+/// Supported execution modalities across the shared BloodEngine core and GPU backends.
+@derive(Copy, Eq, Show)
+pub enum EngineModality {
+    TextCausal,
+    VisionInput,
+    VideoInput,
+    AudioInput,
+    SpeechOutput,
+    ImageGen,
+    VideoGen,
+    Embeddings,
+    Classification,
+}
+
 /// Checkpoint-declared native KV cache calibration (e.g. ModelOpt FP8 or compressed-tensors).
 @derive(Copy, Eq, Show)
 pub enum NativeKvHint {

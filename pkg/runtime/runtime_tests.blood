@@ -277,4 +277,13 @@ test "hot decode scheduler and adaptive specdec step performs zero heap allocati
     let res = zero_alloc_hot_step_kernel(mut ctrl, mut sched)
     assert res.0 >= 4
     assert res.1.decode_slots == 2
+
+    let tw = TerminalWaitCachePolicy.extreme_default()
+    assert tw.flush_on_tool_pause && tw.delta_4k_blocks && tw.thinking_strip_immune && tw.vl_media_skip_on_hit && tw.quarantine_non_finite
+
+    let la = LookaheadOffloadPolicy.extreme_default()
+    assert la.enable_lookahead_router && la.enable_gpu_resolve_doorbell
+    assert la.doorbell_max_routes == 128
+    assert la.cold_sweep_threshold_pct == 75
+    assert la.background_fill_max_qd == 2
 }

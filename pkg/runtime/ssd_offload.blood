@@ -1,5 +1,53 @@
 namespace bloodengine.runtime
 
+/// Terminal-wait per-tool SSD prefix cache policy (zero streaming stall, 0.0 MiB page-cache bloat).
+@derive(Copy, Eq, Show)
+pub struct TerminalWaitCachePolicy {
+    pub flush_on_tool_pause: bool,
+    pub keep_cache_in_ram_per_agent: bool,
+    pub delta_4k_blocks: bool,
+    pub thinking_strip_immune: bool,
+    pub vl_media_skip_on_hit: bool,
+    pub quarantine_non_finite: bool,
+}
+
+pub fn TerminalWaitCachePolicy.extreme_default() -> TerminalWaitCachePolicy {
+    TerminalWaitCachePolicy {
+        flush_on_tool_pause: true,
+        keep_cache_in_ram_per_agent: true,
+        delta_4k_blocks: true,
+        thinking_strip_immune: true,
+        vl_media_skip_on_hit: true,
+        quarantine_non_finite: true,
+    }
+}
+
+/// Extreme SSD expert offloading & lookahead tuning knobs (Strata-class).
+@derive(Copy, Eq, Show)
+pub struct LookaheadOffloadPolicy {
+    pub enable_lookahead_router: bool,
+    pub enable_gpu_resolve_doorbell: bool,
+    pub doorbell_max_routes: u32,
+    pub cold_sweep_threshold_pct: u32,
+    pub prefill_double_buffer: bool,
+    pub verify_staging_overlap: bool,
+    pub background_fill_max_qd: u32,
+    pub coalesce_read_kib: u32,
+}
+
+pub fn LookaheadOffloadPolicy.extreme_default() -> LookaheadOffloadPolicy {
+    LookaheadOffloadPolicy {
+        enable_lookahead_router: true,
+        enable_gpu_resolve_doorbell: true,
+        doorbell_max_routes: 128,
+        cold_sweep_threshold_pct: 75,
+        prefill_double_buffer: true,
+        verify_staging_overlap: true,
+        background_fill_max_qd: 2,
+        coalesce_read_kib: 512,
+    }
+}
+
 /// Storage tier for an individual routed MoE expert slice.
 @derive(Copy, Eq, Show)
 pub enum ExpertTier {

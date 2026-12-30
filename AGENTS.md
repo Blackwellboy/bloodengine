@@ -19,6 +19,7 @@ BloodEngine is a native LLM inference engine written in Blood (`v0.0.28+`) with 
 - **Measurement discipline:** Performance claims require `>= 3` probes at fixed conditions, warmup discarded, median reported, and clock-matched thermal-safe A/B comparisons.
 
 - **Blood performance & zero-alloc discipline:** Follow [docs/BLOOD-PERFORMANCE.md](docs/BLOOD-PERFORMANCE.md) (`let raw: [u8] = s` before byte loops, `@budget(max_heap_allocs: 0)` test wrappers on hot paths, `provide { std.mem.Arena }` scratch, `@derive(std.SoA)` for hot tables, `@align(128)` / `CachePadded` atomics, `linear struct` GPU/DMA handles, and `defer keep(buf)` pinning across async FFI).
+- **Extreme capabilities contract:** Preserve every requirement in [docs/EXTREME-TRAITS.md](docs/EXTREME-TRAITS.md) — per-tool-call terminal-wait 4K-delta SSD prefix caching, thinking-strip immunity & VL media skip, `B=1..64` continuous batching & batched SpecDec, all 6 SpecDec lanes (`DFlash2`/`DFly2`/`DSpark`/`LiLiCorr`/`MTP`/`Eagle-3` + `SkeletonSam` + zero-ramp prewarm + `Y-Tree` + planar/proxy heads), Strata 3-tier W-TinyLFU/GDSF SSD expert offloading with `LookaheadRouter` & `gpu_resolve`, and full omnimodal scope (VL, timed video, ASR/TTS audio, FLUX/FIBO image gen, Wan/H3 video gen, embedders/classifiers).
 
 ## Verification Gate
 

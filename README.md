@@ -55,6 +55,16 @@ cmake --build native/cuda/build -j
 | **Apple Silicon Metal** (`M1–M5 Ultra`) | **`Q8_0` (`INT8` KV)** | `FP4Paged` for compressed MLA checkpoints; explicit user pins (`BF16`/`FP8`/`TQ4`/`TQ2`) |
 | **NVIDIA CUDA** (`DGX Spark`, `DGX Station GB300`, `B300`, `RTX PRO 6000`) | **`FP8 E4M3`** (Direct-FP8 FlashMMA, `0 B` KV16 scratch) | `FP4Paged` for compressed MLA (`890 B/tok`, `~906 MiB` @ 1M ctx); exact **`BF16`** (`ΔNLL = 0.0`) on `DCP >= 4` looped sparse KV; calibrated native `FP8`; word-packed **`TQ4`** on `CompactAuto` GB10 GQA `>= 16K` |
 
+## Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Layered Blood core + C11 backend ABI
+- [docs/BLOOD-PERFORMANCE.md](docs/BLOOD-PERFORMANCE.md) — Blood `v0.0.28+` speed, RAM, cache, SoA, `@budget`, and async FFI fundamentals
+- [docs/EXTREME-TRAITS.md](docs/EXTREME-TRAITS.md) — Terminal-wait SSD prefix caching, continuous batching, 6-lane SpecDec, Strata lookahead SSD experts, and full omnimodal / image / video generation standards
+- [docs/METAL.md](docs/METAL.md) — Engine 1 (Apple Silicon Metal 3 & Metal 4 NAX + optional `mlx-c`)
+- [docs/CUDA-SPARK.md](docs/CUDA-SPARK.md) — Engine 2 (NVIDIA DGX Spark GB10 `sm_121a/f` + RoCEv2 + `io_uring`)
+- [docs/CUDA-BLACKWELL.md](docs/CUDA-BLACKWELL.md) — Engine 3 (DGX Station GB300 / B300 `sm_103a` & RTX PRO 6000 `sm_120a`)
+- [docs/FORMATS-AND-MODELS.md](docs/FORMATS-AND-MODELS.md) & [docs/SPECDEC-AND-CACHE.md](docs/SPECDEC-AND-CACHE.md) & [docs/ROADMAP.md](docs/ROADMAP.md)
+
 ## License & Notices
 
 MIT License — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
