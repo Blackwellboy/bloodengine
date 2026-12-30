@@ -1,28 +1,29 @@
-/// Engine 1: Apple Silicon Metal 3 & Metal 4 NAX/MPP native FFI backend.
+/// Engine 1: Apple Silicon Metal 3 & Metal 4 NAX/MPP native FFI backend + optional upstream mlx-c bridge.
 Package {
     name: "bloodengine.metal"
     src: "."
     caps: []
-    test_caps: []
+    test_caps: [.Env, .Fs]
     deps: [
         Dep { name: "bloodengine.core" },
     ]
     ffi: Ffi {
-        symbols: ["be_metal_*"]
+        symbols: ["be_metal_*", "be_mlxc_*"]
         common: Link {
             include_dirs: ["native"]
         }
         macos: Link {
-            c_sources: ["native/metal_bridge.m"]
+            c_sources: ["native/metal_bridge.m", "native/mlxc_bridge.c"]
             c_flags: ["-std=c17", "-fobjc-arc", "-Wall", "-Wextra"]
             frameworks: ["Metal", "Foundation"]
         }
         linux: Link {
-            c_sources: ["native/metal_stub.c"]
+            c_sources: ["native/metal_stub.c", "native/mlxc_bridge.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["dl"]
         }
         windows: Link {
-            c_sources: ["native/metal_stub.c"]
+            c_sources: ["native/metal_stub.c", "native/mlxc_bridge.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
         }
     }

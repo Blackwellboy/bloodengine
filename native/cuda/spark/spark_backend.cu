@@ -1,23 +1,23 @@
 /*
- * spark_backend.cu — DGX Spark GB10 (sm_121a/f) shared library entrypoint (`libbloodengine_cuda_spark.so`).
+ * spark_backend.cu — DGX Spark GB10 (sm_121a/f) shared library (`libbloodengine_cuda_spark.so`).
+ *
+ * Exposes zero-spill GB10 compute & default-CUDA FP8 E4M3 KV verification entry points.
  *
  * Copyright (c) 2026 Jinho Jang (jjang-ai)
  * Licensed under the MIT License.
  */
 #include <cuda_runtime.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #include "bloodengine_abi.h"
 #include "spark_kernels.cuh"
 
 extern "C" int32_t be_cuda_spark_rmsnorm_f32(
-    const float *x,
-    size_t x_len,
-    const float *weight,
-    size_t weight_len,
+    const float *x, size_t x_len,
+    const float *weight, size_t weight_len,
     float eps,
-    float *out,
-    size_t out_len,
+    float *out, size_t out_len,
     be_kernel_probe_t *out_probe)
 {
     if (!x || !weight || !out || !out_probe || x_len == 0 || x_len != weight_len || x_len != out_len) {
@@ -31,9 +31,7 @@ extern "C" int32_t be_cuda_spark_rmsnorm_f32(
     if (cudaMalloc(&dx, bytes) != cudaSuccess ||
         cudaMalloc(&dw, bytes) != cudaSuccess ||
         cudaMalloc(&dout, bytes) != cudaSuccess) {
-        cudaFree(dx);
-        cudaFree(dw);
-        cudaFree(dout);
+        cudaFree(dx); cudaFree(dw); cudaFree(dout);
         out_probe->status = BE_ERR_ALLOC_FAILED;
         return BE_ERR_ALLOC_FAILED;
     }
@@ -42,38 +40,27 @@ extern "C" int32_t be_cuda_spark_rmsnorm_f32(
     cudaMemcpy(dw, weight, bytes, cudaMemcpyHostToDevice);
 
     cudaEvent_t ev0, ev1;
-    cudaEventCreate(&ev0);
-    cudaEventCreate(&ev1);
-
+    cudaEventCreate(&ev0); cudaEventCreate(&ev1);
     bloodengine::spark::RmsNormDesc desc{ dx, dw, dout, static_cast<uint32_t>(x_len), eps };
     cudaEventRecord(ev0);
     bloodengine::spark::k_spark_rmsnorm_f32<<<1, 256>>>(desc);
     cudaEventRecord(ev1);
     cudaError_t err = cudaEventSynchronize(ev1);
-
     float elapsed_ms = 0.0f;
     cudaEventElapsedTime(&elapsed_ms, ev0, ev1);
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
+    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
 
     if (err != cudaSuccess) {
-        cudaFree(dx);
-        cudaFree(dw);
-        cudaFree(dout);
+        cudaFree(dx); cudaFree(dw); cudaFree(dout);
         out_probe->status = BE_ERR_DISPATCH_FAILED;
         return BE_ERR_DISPATCH_FAILED;
     }
 
     cudaMemcpy(out, dout, bytes, cudaMemcpyDeviceToHost);
-    cudaFree(dx);
-    cudaFree(dw);
-    cudaFree(dout);
+    cudaFree(dx); cudaFree(dw); cudaFree(dout);
 
     double ss = 0.0;
-    for (size_t i = 0; i < x_len; i++) {
-        double v = static_cast<double>(x[i]);
-        ss += v * v;
-    }
+    for (size_t i = 0; i < x_len; i++) { double v = static_cast<double>(x[i]); ss += v * v; }
     double inv_rms = 1.0 / sqrt(ss / static_cast<double>(x_len) + static_cast<double>(eps));
     double max_err = 0.0;
     for (size_t i = 0; i < x_len; i++) {
@@ -81,6 +68,120 @@ extern "C" int32_t be_cuda_spark_rmsnorm_f32(
         double d = fabs(static_cast<double>(out[i]) - ref);
         if (d > max_err) max_err = d;
     }
+    out_probe->status = BE_OK;
+    out_probe->max_abs_err = max_err;
+    out_probe->elapsed_us = static_cast<double>(elapsed_ms) * 1000.0;
+    return BE_OK;
+}
+
+extern "C" int32_t be_cuda_spark_fp8_kv_sdpa_verify(
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t head_dim,
+    uint32_t seq_len,
+    be_kernel_probe_t *out_probe)
+{
+    if (!out_probe || num_q_heads == 0 || num_kv_heads == 0 || (num_q_heads % num_kv_heads) != 0 ||
+        head_dim == 0 || (head_dim % 32) != 0 || head_dim > 256 || seq_len == 0) {
+        return BE_ERR_INVALID_ARG;
+    }
+    memset(out_probe, 0, sizeof(*out_probe));
+    out_probe->elements = num_q_heads * head_dim;
+
+    size_t q_elems = static_cast<size_t>(num_q_heads) * head_dim;
+    size_t kv_elems = static_cast<size_t>(seq_len) * num_kv_heads * head_dim;
+    size_t kv_groups = kv_elems / 32u;
+
+    float *hq = (float *)malloc(q_elems * sizeof(float));
+    float *hk = (float *)malloc(kv_elems * sizeof(float));
+    float *hv = (float *)malloc(kv_elems * sizeof(float));
+    float *ho = (float *)malloc(q_elems * sizeof(float));
+    if (!hq || !hk || !hv || !ho) { free(hq); free(hk); free(hv); free(ho); return BE_ERR_ALLOC_FAILED; }
+
+    for (size_t i = 0; i < q_elems; i++) hq[i] = sinf((float)i * 0.17f + 0.3f) * 0.5f;
+    for (size_t i = 0; i < kv_elems; i++) {
+        hk[i] = cosf((float)i * 0.11f - 0.2f) * 0.6f;
+        hv[i] = sinf((float)i * 0.07f + 0.5f) * 0.8f;
+    }
+
+    float *dq = nullptr, *dk_f32 = nullptr, *dv_f32 = nullptr, *dks = nullptr, *dvs = nullptr, *dout = nullptr;
+    uint8_t *dk_fp8 = nullptr, *dv_fp8 = nullptr;
+    if (cudaMalloc(&dq, q_elems * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&dk_f32, kv_elems * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&dv_f32, kv_elems * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&dk_fp8, kv_elems) != cudaSuccess ||
+        cudaMalloc(&dv_fp8, kv_elems) != cudaSuccess ||
+        cudaMalloc(&dks, kv_groups * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&dvs, kv_groups * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&dout, q_elems * sizeof(float)) != cudaSuccess) {
+        cudaFree(dq); cudaFree(dk_f32); cudaFree(dv_f32); cudaFree(dk_fp8);
+        cudaFree(dv_fp8); cudaFree(dks); cudaFree(dvs); cudaFree(dout);
+        free(hq); free(hk); free(hv); free(ho);
+        return BE_ERR_ALLOC_FAILED;
+    }
+
+    cudaMemcpy(dq, hq, q_elems * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dk_f32, hk, kv_elems * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dv_f32, hv, kv_elems * sizeof(float), cudaMemcpyHostToDevice);
+
+    cudaEvent_t ev0, ev1;
+    cudaEventCreate(&ev0); cudaEventCreate(&ev1);
+    cudaEventRecord(ev0);
+    bloodengine::spark::k_spark_fp8_kv_quantize<<<static_cast<unsigned>(kv_groups), 32>>>(
+        bloodengine::spark::Fp8KvQuantDesc{ dk_f32, dk_fp8, dks, static_cast<uint32_t>(kv_groups) });
+    bloodengine::spark::k_spark_fp8_kv_quantize<<<static_cast<unsigned>(kv_groups), 32>>>(
+        bloodengine::spark::Fp8KvQuantDesc{ dv_f32, dv_fp8, dvs, static_cast<uint32_t>(kv_groups) });
+    bloodengine::spark::k_spark_fp8_sdpa_decode<<<num_q_heads, 32>>>(
+        bloodengine::spark::Fp8SdpaDesc{
+            dq, dk_fp8, dks, dv_fp8, dvs, dout,
+            num_q_heads, num_kv_heads, head_dim, seq_len, 1.0f / sqrtf((float)head_dim)
+        });
+    cudaEventRecord(ev1);
+    cudaError_t err = cudaEventSynchronize(ev1);
+    float elapsed_ms = 0.0f;
+    cudaEventElapsedTime(&elapsed_ms, ev0, ev1);
+    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+
+    if (err == cudaSuccess) {
+        cudaMemcpy(ho, dout, q_elems * sizeof(float), cudaMemcpyDeviceToHost);
+    }
+    cudaFree(dq); cudaFree(dk_f32); cudaFree(dv_f32); cudaFree(dk_fp8);
+    cudaFree(dv_fp8); cudaFree(dks); cudaFree(dvs); cudaFree(dout);
+
+    if (err != cudaSuccess) {
+        free(hq); free(hk); free(hv); free(ho);
+        out_probe->status = BE_ERR_DISPATCH_FAILED;
+        return BE_ERR_DISPATCH_FAILED;
+    }
+
+    uint32_t gqa = num_q_heads / num_kv_heads;
+    double scale = 1.0 / sqrt((double)head_dim);
+    double max_err = 0.0;
+    double *scores = (double *)malloc(seq_len * sizeof(double));
+    for (uint32_t qh = 0; qh < num_q_heads; qh++) {
+        uint32_t kvh = qh / gqa;
+        double m = -INFINITY;
+        for (uint32_t t = 0; t < seq_len; t++) {
+            double dot = 0.0;
+            const float *qp = hq + (size_t)qh * head_dim;
+            const float *kp = hk + ((size_t)t * num_kv_heads + kvh) * head_dim;
+            for (uint32_t d = 0; d < head_dim; d++) dot += (double)qp[d] * (double)kp[d];
+            scores[t] = dot * scale;
+            if (scores[t] > m) m = scores[t];
+        }
+        double denom = 0.0;
+        for (uint32_t t = 0; t < seq_len; t++) { scores[t] = exp(scores[t] - m); denom += scores[t]; }
+        for (uint32_t d = 0; d < head_dim; d++) {
+            double ref = 0.0;
+            for (uint32_t t = 0; t < seq_len; t++) {
+                const float *vp = hv + ((size_t)t * num_kv_heads + kvh) * head_dim;
+                ref += (scores[t] / denom) * (double)vp[d];
+            }
+            double e = fabs((double)ho[(size_t)qh * head_dim + d] - ref);
+            if (e > max_err) max_err = e;
+        }
+    }
+    free(scores); free(hq); free(hk); free(hv); free(ho);
 
     out_probe->status = BE_OK;
     out_probe->max_abs_err = max_err;

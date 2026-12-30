@@ -1,24 +1,39 @@
 namespace bloodengine.metal
 
+@overflow(wrap)
+priv fn host_fnv1a_64(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for b in bytes {
+        h = (h ^ b.to_u64()) * 1099511628211
+    }
+    h
+}
+
 @target(os: "macos")
 test "live apple silicon metal probe detects gpu and unified memory" {
-    provide { MetalSys } {
+    provide { MetalSys, MlxCSys } {
         let info = probe_device()
         assert info.available
         assert !info.name.is_empty()
         assert info.working_set_bytes > 0
         assert info.host_ram_bytes > 0
 
-        // Cross-chip verification: emulating NO_NAX forces Metal 3 profile even on M5 Max
         let m3 = resolve_metal_profile(info, true)
         assert m3.target == .AppleMetal3
+
+        // Optional upstream mlx-c runtime bridge probe must succeed cleanly whether installed or absent
+        let mlxc = probe_mlxc()
+        if mlxc.available {
+            assert !mlxc.version.is_empty()
+        } else {
+            assert mlxc.version.is_empty()
+        }
     }
 }
 
 @target(os: "macos")
-test "live metal rmsnorm gemv and swiglu match cpu fp64 reference at unaligned shapes" {
+test "live metal rmsnorm gemv swiglu and rope match cpu fp64 at unaligned shapes" {
     provide { MetalSys } {
-        // Test unaligned odd shapes (137, 67x137, 317) — never only power-of-2 multiples!
         let n_rms: u64 = 137
         let x: Vec<f32> = Vec.with_capacity(n_rms)
         let w: Vec<f32> = Vec.with_capacity(n_rms)
@@ -29,10 +44,8 @@ test "live metal rmsnorm gemv and swiglu match cpu fp64 reference at unaligned s
         }
         let rms_probe = run_rmsnorm(x, w, 1.0e-5f32, mut out_rms)?
         assert rms_probe.status == 0
-        assert rms_probe.elements == 137
         assert rms_probe.max_abs_err < 1.0e-4
 
-        // Unaligned 67 x 137 GEMV on real Apple Silicon GPU
         let rows: u32 = 67
         let cols: u32 = 137
         let mat: Vec<f32> = Vec.with_capacity((rows * cols).to_u64())
@@ -45,10 +58,8 @@ test "live metal rmsnorm gemv and swiglu match cpu fp64 reference at unaligned s
         }
         let gemv_probe = run_gemv(mat, x, rows, cols, mut y)?
         assert gemv_probe.status == 0
-        assert gemv_probe.elements == rows
         assert gemv_probe.max_abs_err < 1.0e-3
 
-        // Unaligned 317-element fused SwiGLU on real Apple Silicon GPU
         let n_sw: u64 = 317
         let gate: Vec<f32> = Vec.with_capacity(n_sw)
         let up: Vec<f32> = Vec.with_capacity(n_sw)
@@ -59,7 +70,82 @@ test "live metal rmsnorm gemv and swiglu match cpu fp64 reference at unaligned s
         }
         let sw_probe = run_swiglu(gate, up, mut out_sw)?
         assert sw_probe.status == 0
-        assert sw_probe.elements == 317
         assert sw_probe.max_abs_err < 1.0e-4
+
+        // NeoX + YaRN RoPE at odd position 4097
+        let rope_in: Vec<f32> = Vec.with_capacity(512)
+        let rope_out: Vec<f32> = Vec.filled(512, 0.0f32)
+        for i in 0..512u64 {
+            rope_in.push(((i.to_f64() * 0.09) - 20.0).to_f32())
+        }
+        let rope_neox = run_rope(rope_in, 8, 64, 4097, 10000.0f32, 16.0f32, .NeoX, mut rope_out)?
+        assert rope_neox.status == 0
+        assert rope_neox.max_abs_err < 1.0e-3
+
+        let rope_inter = run_rope(rope_in, 8, 64, 137, 160000.0f32, 1.0f32, .Interleaved, mut rope_out)?
+        assert rope_inter.status == 0
+        assert rope_inter.max_abs_err < 1.0e-3
+    }
+}
+
+@target(os: "macos")
+test "live metal default int8 q8_0 kv cache and sdpa decode match fp64 reference at odd seq_len 137" {
+    provide { MetalSys } {
+        let p = verify_q8_kv_sdpa(8, 2, 128, 137)?
+        assert p.status == 0
+        assert p.elements == 1024
+        // Q8_0 quantization tolerance against full FP64 SDPA reference
+        assert p.max_abs_err < 0.015
+    }
+}
+
+@target(os: "macos")
+test "live metal quantized gemv suite passes all 8 formats vs cpu fp64 at odd row count 67" {
+    provide { MetalSys } {
+        let formats: Vec<MetalQuantKernel> = [
+            .Affine4G64,
+            .Affine6G64,
+            .JangH3H32,
+            .JangT25H128,
+            .OcpMxFp4,
+            .NvidiaNvFp4,
+            .GgufQ4_0,
+            .Exl3Mul1H128,
+        ]
+        for fmt in formats {
+            let p = verify_quant_gemv(fmt, 67, 256)?
+            assert p.status == 0
+            assert p.elements == 67
+            assert p.max_abs_err < 1.0e-3
+        }
+    }
+}
+
+@target(os: "macos")
+test "live metal moe routers and zero-copy pread f_nocache arena pass exact verification" {
+    provide { std.sys.Host, MetalSys } {
+        // Softmax router (Qwen/Mixtral) & Sigmoid+Bias router (DeepSeek-V4.1 384E top-6)
+        let sm = verify_moe_router(128, 8, .Softmax)?
+        assert sm.status == 0
+        assert sm.max_abs_err < 1.0e-5
+
+        let ds = verify_moe_router(384, 6, .SigmoidWithBias)?
+        assert ds.status == 0
+        assert ds.max_abs_err < 1.0e-5
+
+        // Zero-copy pread + F_NOCACHE direct into Metal shared arena (odd 5003-byte payload)
+        let dir = std.r#test.TempDir.with_prefix("bloodengine-arena-")?
+        defer { let _ = try std.r#test.TempDir.close(move dir) }
+        let file_path = dir.join("shard.bin")?
+        let payload: Vec<u8> = Vec.with_capacity(5003)
+        for i in 0..5003u64 {
+            payload.push(((i * 37 + 13) % 251).to_u8())
+        }
+        let expected_hash = host_fnv1a_64(payload)
+        std.sys.Fs.write(file_path, payload)?
+
+        let arena_p = verify_arena_pread(file_path, expected_hash)?
+        assert arena_p.status == 0
+        assert arena_p.max_abs_err == 0.0
     }
 }

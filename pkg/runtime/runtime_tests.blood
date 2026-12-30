@@ -109,3 +109,152 @@ test "continuous batch scheduler mixes chunked prefill and decode slots" {
     let plan2 = sched.plan_next_step()
     assert plan2.total_active_slots == 1
 }
+
+test "kv policy defaults to int8 on mac metal and fp8 or faster lossless on cuda" {
+    let qwen = bloodengine.core.ModelConfig {
+        model_type: "qwen3_5_moe",
+        family: .HybridGdn,
+        vocab_size: 151936,
+        hidden_size: 4096,
+        intermediate_size: 11008,
+        num_hidden_layers: 48,
+        num_attention_heads: 32,
+        num_key_value_heads: 8,
+        head_dim: 128,
+        num_routed_experts: 256,
+        num_experts_per_tok: 8,
+        moe_intermediate_size: 1024,
+        max_position_embeddings: 262144,
+        kv_lora_rank: 0,
+        qk_rope_head_dim: 0,
+        sliding_window: 0,
+        tie_word_embeddings: false,
+        native_kv_hint: .None,
+    }
+    let single = bloodengine.core.ParallelPlan.single()
+
+    // Mac Metal default = INT8 (Q8_0)
+    let mac_kv = select_kv_plan(.Metal, qwen, single, 32768, .Auto)
+    assert mac_kv.precision == .Q8_0
+    assert mac_kv.reason == .MacMetalDefaultInt8
+
+    // CUDA default = FP8 E4M3
+    let spark_kv = select_kv_plan(.CudaSpark, qwen, single, 32768, .Auto)
+    assert spark_kv.precision == .FP8E4M3
+    assert spark_kv.reason == .CudaDefaultFp8
+
+    // CUDA CompactAuto at >=16K on GB10 GQA selects faster word-packed TQ4
+    let spark_tq4 = select_kv_plan(.CudaSpark, qwen, single, 32768, .CompactAuto)
+    assert spark_tq4.precision == .TQ4
+    assert spark_tq4.reason == .CudaLongCtxCompactTq4
+
+    // DeepSeek compressed MLA selects 890 B/tok FP4Paged on both CUDA & Metal
+    let ds = bloodengine.core.ModelConfig {
+        model_type: "deepseek_v4_1",
+        family: .DeepSeekMla,
+        native_kv_hint: .CompressedMlaFp4,
+        kv_lora_rank: 512,
+        ..qwen
+    }
+    let ds_cuda = select_kv_plan(.CudaBlackwell, ds, single, 1048576, .Auto)
+    assert ds_cuda.precision == .FP4Paged
+    assert ds_cuda.reason == .CudaCompressedMlaFp4
+
+    // Looped DCP4 sparse KV selects exact lossless BF16 on CUDA
+    let glm = bloodengine.core.ModelConfig {
+        model_type: "glm5_4",
+        family: .LoopSparse,
+        native_kv_hint: .None,
+        kv_lora_rank: 512,
+        ..qwen
+    }
+    let tp4_dcp4 = bloodengine.core.ParallelPlan {
+        tp_size: 4,
+        dp_prefill: 1,
+        dcp_size: 4,
+        ep_size: 1,
+        fabric: .RoceV2Ring,
+    }
+    let glm_cuda = select_kv_plan(.CudaSpark, glm, tp4_dcp4, 32768, .Auto)
+    assert glm_cuda.precision == .BF16
+    assert glm_cuda.reason == .CudaLosslessDcpBf16
+}
+
+test "strata ssd expert offload uses gdsf eviction and 4k delta prefix hashing" {
+    let mgr = SsdExpertManager.new(2, 1)
+    mgr.register_expert(0, 0, .GpuHot, 16_777_216)
+    mgr.register_expert(0, 1, .GpuHot, 16_777_216)
+    mgr.register_expert(0, 2, .HostRam, 16_777_216)
+    mgr.register_expert(0, 3, .SsdCold, 16_777_216)
+
+    // Warm expert 0 heavily so GDSF protects it over expert 1
+    let _ = mgr.resolve_layer_routes(0, [0u32], 4)
+    let _ = mgr.resolve_layer_routes(0, [0u32], 4)
+    let _ = mgr.resolve_layer_routes(0, [0u32], 4)
+
+    // Cold SSD hit on expert 3 promotes 3 into GpuHot and evicts lower-priority expert 1
+    let st = mgr.resolve_layer_routes(0, [0u32, 3u32], 4)
+    assert st.gpu_hits == 1
+    assert st.ssd_reads == 1
+    assert !st.zero_host_sync
+
+    // Subsequent hit on [0, 3] is 100% GpuHot with zero host sync!
+    let st2 = mgr.resolve_layer_routes(0, [0u32, 3u32], 4)
+    assert st2.gpu_hits == 2
+    assert st2.ssd_reads == 0
+    assert st2.zero_host_sync
+
+    // MFlashKV 4K-block delta hashing detects only mutated tail blocks (odd 5000-byte payload)
+    let buf1: Vec<u8> = Vec.filled(5000, 7u8)
+    let first = plan_4k_delta_blocks(buf1, [])
+    assert first.0.len() == 2
+    assert first.1 == 2
+
+    let parent_hashes: Vec<u64> = [first.0[0].fnv1a_hash, first.0[1].fnv1a_hash]
+    let buf2: Vec<u8> = Vec.filled(5000, 7u8)
+    buf2[4500] = 99u8
+    let second = plan_4k_delta_blocks(buf2, parent_hashes)
+    assert second.0.len() == 2
+    assert second.1 == 1
+}
+
+test "extreme specdec prewarm sam tree and dual-drafter hysteresis" {
+    let prior = CostPrior.from_prewarm(
+        20.0,
+        [
+            PrewarmRung { depth: 3, cycle_ms: 23.0 },
+            PrewarmRung { depth: 7, cycle_ms: 26.0 },
+            PrewarmRung { depth: 11, cycle_ms: 33.0 },
+        ],
+        false,
+    )
+    assert prior.select_seed_depth(0.75) >= 7
+    assert select_dual_drafter(.PrimaryParallel, 3.0) == .PrimaryParallel
+    assert select_dual_drafter(.PrimaryParallel, 2.5) == .SecondaryAutoregressive
+    assert select_dual_drafter(.SecondaryAutoregressive, 3.1) == .SecondaryAutoregressive
+    assert select_dual_drafter(.SecondaryAutoregressive, 3.5) == .PrimaryParallel
+    assert allow_drafter_penalty_alignment(.NativeMtp)
+    assert !allow_drafter_penalty_alignment(.DFlash2)
+    assert select_verify_lm_head_mode(.Affine { bits: 6, group_size: 64 }, 129280) == .PlanarExactRescore
+    assert select_draft_head_mode(.NativeMtp, 129280) == .Proxy2BitTop64Rescore
+
+    // Skeleton SAM finds exact verbatim copy continuation
+    let sam = SkeletonSam.new(16)
+    sam.feed([10, 20, 30, 40, 50, 60, 70, 99, 10, 20, 30, 40])
+    let copy = sam.propose_copy(-1.2, true)
+    assert copy.len() == 4
+    assert copy[0] == 50 && copy[1] == 60 && copy[2] == 70 && copy[3] == 99
+    // High neural confidence suppresses speculative SAM override
+    let guarded = sam.propose_copy(-0.2, true)
+    assert guarded.is_empty()
+
+    // Branching SpecTree ancestor mask + winning-branch compaction
+    let tree = SpecTree.with_root(100)
+    let c1 = tree.add_child(0, 201) ?? 0u32
+    let c2 = tree.add_child(0, 202) ?? 0u32
+    let c3 = tree.add_child(c2, 303) ?? 0u32
+    assert c1 == 1 && c2 == 2 && c3 == 3
+    let win = tree.winning_branch_indices(c3)
+    assert win.len() == 3
+    assert win[0] == 0 && win[1] == 2 && win[2] == 3
+}

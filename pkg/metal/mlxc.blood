@@ -1,0 +1,68 @@
+namespace bloodengine.metal
+
+/// Optional upstream `ml-explore/mlx-c` (MIT) runtime C bridge descriptor.
+@repr(C)
+pub struct RawMlxCInfo {
+    pub available: u32,
+    pub metal_available: u32,
+    pub active_bytes: u64,
+    pub cache_bytes: u64,
+    pub version_len: u32,
+    pub version: [u8; 64],
+}
+
+@derive(Show)
+pub struct MlxCInfo {
+    pub available: bool,
+    pub metal_available: bool,
+    pub version: str,
+    pub active_bytes: u64,
+    pub cache_bytes: u64,
+}
+
+pub extern service MlxCSys {
+    fn probe(mut info: RawMlxCInfo) -> i32 = "be_mlxc_probe"
+    fn set_limits(cache_limit_bytes: u64, wired_limit_bytes: u64) -> i32 = "be_mlxc_set_limits"
+}
+
+priv fn decode_mlxc_ver(buf: [u8], len: u32) -> str {
+    let n = len.to_u64()
+    let clamped = if n > buf.len() { buf.len() } else { n }
+    if clamped == 0 {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(clamped)
+    for i in 0..clamped {
+        b.push_byte(buf[i])
+    }
+    b.into_str_lossy()
+}
+
+/// Probe for optional upstream `libmlxc` (`ml-explore/mlx-c`) on this host.
+pub fn probe_mlxc() -> MlxCInfo needs { MlxCSys } {
+    let raw = RawMlxCInfo {
+        available: 0,
+        metal_available: 0,
+        active_bytes: 0,
+        cache_bytes: 0,
+        version_len: 0,
+        version: [0u8; 64],
+    }
+    let rc = MlxCSys.probe(mut raw)
+    if rc != 0 || raw.available == 0 {
+        return MlxCInfo {
+            available: false,
+            metal_available: false,
+            version: "",
+            active_bytes: 0,
+            cache_bytes: 0,
+        }
+    }
+    MlxCInfo {
+        available: true,
+        metal_available: raw.metal_available != 0,
+        version: decode_mlxc_ver(raw.version, raw.version_len),
+        active_bytes: raw.active_bytes,
+        cache_bytes: raw.cache_bytes,
+    }
+}

@@ -22,7 +22,10 @@
   - `gb10_pad_lpddr5x_stride` (`+512 B` padding whenever stride is a multiple of `4096 B`).
   - `gb10_clock_latched` (detects the Linux `rtcsync` 611 MHz / 12.5 W clock latch).
   - `plan_spark_cluster` (`1×` UMA, `2×` dual-rail 400 Gbps RoCEv2, `4×` switchless 2-hop 800 Gbps RoCEv2 + optional `DCP=4`).
-- **Native CUDA kernel foundation (`native/cuda/spark/`):** Zero-spill, zero-stack-frame `const __grid_constant__` `sm_121a` kernels and `ld.global.nc.L1::no_allocate.v4.f32` streaming loader built via `native/cuda/CMakeLists.txt`.
+- **Native CUDA kernel & I/O foundation (`native/cuda/spark/` + `native/cuda/common/be_quant_math.cuh`):**
+  - Zero-spill, zero-stack-frame `const __grid_constant__` `sm_121a` kernels: `k_spark_rmsnorm_f32`, default-CUDA `FP8 E4M3` KV quantize (`k_spark_fp8_kv_quantize`) + Direct-FP8 GQA SDPA decode (`k_spark_fp8_sdpa_decode`, `-INFINITY` init, direct-F32 V-scale), `k_spark_jangh_qmv`, `k_spark_microfp4_qmv`, lossless `BF12`, `EXL3 MUL1` `dp4a`, and `ld.global.nc.L1::no_allocate` streaming loaders.
+  - `spark_io_uring.c`: Linux `O_DIRECT` + `io_uring` (`COOP_TASKRUN`, 512 B alignment, 15 s timeout, automatic `O_DIRECT pread` fallback) guaranteeing `0.0 MiB` page-cache growth on 128 GiB UMA.
+  - `spark_roce.h`: ConnectX-7 RoCEv2 collective ABI for 1×/2×/4× switchless 2-hop rings.
 
 ## Full Engine Design Laws (Milestones M1–M5)
 

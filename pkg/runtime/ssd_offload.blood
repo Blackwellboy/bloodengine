@@ -1,0 +1,236 @@
+namespace bloodengine.runtime
+
+/// Storage tier for an individual routed MoE expert slice.
+@derive(Copy, Eq, Show)
+pub enum ExpertTier {
+    /// Resident in GPU VRAM / Metal GPU hot set (zero host sync via `gpu_resolve`).
+    GpuHot,
+    /// Resident in pinned Host RAM tier (fast PCIe/C2C/UMA DMA promotion).
+    HostRam,
+    /// Resident on NVMe SSD (`io_uring O_DIRECT` on Linux, `pread F_NOCACHE` on macOS).
+    SsdCold,
+}
+
+/// One tracked expert slot entry with W-TinyLFU frequency + GDSF recency-cost scoring.
+/// Plain LRU thrashes across cyclic MoE layer sweeps; W-TinyLFU + GDSF retains genuinely hot experts.
+@derive(Copy, Show)
+pub struct ExpertSlot {
+    pub layer_id: u32,
+    pub expert_id: u32,
+    pub tier: ExpertTier,
+    pub byte_size: u64,
+    pub freq_count: u32,
+    pub last_tick: u64,
+    pub gdsf_priority: f64,
+    pub pinned: bool,
+}
+
+/// Device-side routing resolution outcome for one layer's routed experts (`SLOT_DOORBELL_MAX = 128`).
+@derive(Copy, Eq, Show)
+pub struct ExpertResolveStats {
+    pub gpu_hits: u32,
+    pub ram_promotions: u32,
+    pub ssd_reads: u32,
+    pub full_layer_sweep: bool,
+    pub zero_host_sync: bool,
+}
+
+/// Strata-class 3-tier SSD MoE expert manager (GPU Hot Set <- Host RAM <- NVMe O_DIRECT/F_NOCACHE).
+pub struct SsdExpertManager {
+    pub slots: Vec<ExpertSlot>,
+    pub gpu_slot_budget: u32,
+    pub ram_slot_budget: u32,
+    pub tick: u64,
+    pub clock_l: f64,
+    pub total_gpu_hits: u64,
+    pub total_ram_hits: u64,
+    pub total_ssd_reads: u64,
+}
+
+pub fn SsdExpertManager.new(gpu_slot_budget: u32, ram_slot_budget: u32) -> SsdExpertManager {
+    SsdExpertManager {
+        slots: [],
+        gpu_slot_budget: gpu_slot_budget,
+        ram_slot_budget: ram_slot_budget,
+        tick: 0,
+        clock_l: 0.0,
+        total_gpu_hits: 0,
+        total_ram_hits: 0,
+        total_ssd_reads: 0,
+    }
+}
+
+/// Register an expert slice in its initial tier.
+pub fn SsdExpertManager.register_expert(
+    mut mgr: SsdExpertManager,
+    layer_id: u32,
+    expert_id: u32,
+    tier: ExpertTier,
+    byte_size: u64,
+) {
+    mgr.slots.push(ExpertSlot {
+        layer_id: layer_id,
+        expert_id: expert_id,
+        tier: tier,
+        byte_size: byte_size,
+        freq_count: 0,
+        last_tick: 0,
+        gdsf_priority: 0.0,
+        pinned: false,
+    })
+}
+
+priv fn count_in_tier(slots: [ExpertSlot], tier: ExpertTier) -> u32 {
+    let n: u32 = 0
+    for s in slots {
+        if s.tier == tier {
+            n += 1
+        }
+    }
+    n
+}
+
+/// GDSF priority = L + freq * (load_cost / size_mib), protecting frequently hit small/medium experts
+/// from cyclic layer eviction.
+priv fn compute_gdsf(clock_l: f64, freq: u32, byte_size: u64) -> f64 {
+    let size_mib = if byte_size < 1_048_576 { 1.0 } else { byte_size.to_f64() / 1_048_576.0 }
+    clock_l + (freq.to_f64() * 10.0) / size_mib
+}
+
+/// Evict the lowest-GDSF-priority unpinned slot from `from_tier` down to `to_tier`.
+priv fn evict_one(mut mgr: SsdExpertManager, from_tier: ExpertTier, to_tier: ExpertTier) -> bool {
+    let victim: Option<u64> = .None
+    let best_prio: f64 = std.f64.INFINITY
+    for i in 0..mgr.slots.len() {
+        let s = mgr.slots[i]
+        if s.tier == from_tier && !s.pinned && s.gdsf_priority < best_prio {
+            best_prio = s.gdsf_priority
+            victim = .Some(i)
+        }
+    }
+    if victim is .Some(idx) {
+        mgr.clock_l = best_prio
+        mgr.slots[idx].tier = to_tier
+        return true
+    }
+    false
+}
+
+/// Resolve a layer's routed expert IDs, promoting RAM/SSD hits into `GpuHot` via W-TinyLFU + GDSF.
+/// Also flags `full_layer_sweep` when `>= 75%` of a layer's experts are cold on SSD (coalescing into
+/// sequential NVMe reads) and `zero_host_sync` when every requested route hits GPU/RAM (`<= 128` routes).
+pub fn SsdExpertManager.resolve_layer_routes(
+    mut mgr: SsdExpertManager,
+    layer_id: u32,
+    routed_experts: [u32],
+    total_layer_experts: u32,
+) -> ExpertResolveStats {
+    mgr.tick += 1
+    let gpu_hits: u32 = 0
+    let ram_promos: u32 = 0
+    let ssd_reads: u32 = 0
+
+    for eid in routed_experts {
+        for i in 0..mgr.slots.len() {
+            if mgr.slots[i].layer_id == layer_id && mgr.slots[i].expert_id == eid {
+                // Aging halving prevents stale frequency saturation (W-TinyLFU decay)
+                let next_freq = if mgr.slots[i].freq_count >= 65535 { 32768u32 } else { mgr.slots[i].freq_count + 1 }
+                mgr.slots[i].freq_count = next_freq
+                mgr.slots[i].last_tick = mgr.tick
+                mgr.slots[i].gdsf_priority = compute_gdsf(mgr.clock_l, next_freq, mgr.slots[i].byte_size)
+
+                match mgr.slots[i].tier {
+                    .GpuHot => {
+                        gpu_hits += 1
+                        mgr.total_gpu_hits += 1
+                    },
+                    .HostRam => {
+                        ram_promos += 1
+                        mgr.total_ram_hits += 1
+                        if mgr.gpu_slot_budget > 0 {
+                            if count_in_tier(mgr.slots, .GpuHot) >= mgr.gpu_slot_budget {
+                                let _ = evict_one(mut mgr, .GpuHot, .HostRam)
+                            }
+                            mgr.slots[i].tier = .GpuHot
+                        }
+                    },
+                    .SsdCold => {
+                        ssd_reads += 1
+                        mgr.total_ssd_reads += 1
+                        if mgr.gpu_slot_budget > 0 {
+                            if count_in_tier(mgr.slots, .GpuHot) >= mgr.gpu_slot_budget {
+                                let target: ExpertTier = if mgr.ram_slot_budget > 0 { .HostRam } else { .SsdCold }
+                                if target == .HostRam && count_in_tier(mgr.slots, .HostRam) >= mgr.ram_slot_budget {
+                                    let _ = evict_one(mut mgr, .HostRam, .SsdCold)
+                                }
+                                let _ = evict_one(mut mgr, .GpuHot, target)
+                            }
+                            mgr.slots[i].tier = .GpuHot
+                        }
+                    },
+                }
+                break
+            }
+        }
+    }
+
+    let sweep = total_layer_experts > 0 && (ssd_reads * 4 >= total_layer_experts * 3)
+    let zero_sync = ssd_reads == 0 && routed_experts.len() <= 128
+
+    ExpertResolveStats {
+        gpu_hits: gpu_hits,
+        ram_promotions: ram_promos,
+        ssd_reads: ssd_reads,
+        full_layer_sweep: sweep,
+        zero_host_sync: zero_sync,
+    }
+}
+
+/// MFlashKV 4K-block delta SSD prefix cache descriptor.
+/// Splits serialized KV/state images into aligned 4096-byte content-addressed blocks so multi-turn
+/// agent sessions write and restore ONLY newly appended delta blocks with zero page-cache bloat.
+@derive(Copy, Eq, Show)
+pub struct SsdDeltaBlock {
+    pub block_index: u32,
+    pub byte_offset: u64,
+    pub valid_bytes: u32,
+    pub fnv1a_hash: u64,
+}
+
+/// Compute FNV-1a 64-bit checksum for atomic SSD cache block verification.
+@overflow(wrap)
+pub fn fnv1a_64(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for b in bytes {
+        h = (h ^ b.to_u64()) * 1099511628211
+    }
+    h
+}
+
+/// Partition a serialized KV state payload into 4096-byte aligned delta blocks and count how many
+/// blocks changed relative to a prior parent checkpoint (`delta_blocks <= total_blocks`).
+pub fn plan_4k_delta_blocks(payload: [u8], parent_hashes: [u64]) -> (Vec<SsdDeltaBlock>, u32) {
+    let block_size: u64 = 4096
+    let blocks: Vec<SsdDeltaBlock> = []
+    let dirty_count: u32 = 0
+    let off: u64 = 0
+    let idx: u32 = 0
+
+    while off < payload.len() {
+        let end = if off + block_size < payload.len() { off + block_size } else { payload.len() }
+        let h = fnv1a_64(payload[off..end])
+        let unchanged = idx.to_u64() < parent_hashes.len() && parent_hashes[idx.to_u64()] == h
+        if !unchanged {
+            dirty_count += 1
+        }
+        blocks.push(SsdDeltaBlock {
+            block_index: idx,
+            byte_offset: off,
+            valid_bytes: (end - off).to_u32(),
+            fnv1a_hash: h,
+        })
+        off = end
+        idx += 1
+    }
+    (blocks, dirty_count)
+}

@@ -1,44 +1,82 @@
 namespace bloodengine.core
 
-/// Architecture family routing across dense, MoE, MLA, sparse attention, and hybrid SSM models.
+/// Architecture family routing covering 35+ frontier dense, MoE, MLA, sparse attention,
+/// hybrid SSM, diffusion, embedding, and multimodal model families.
 @derive(Copy, Eq, Show)
 pub enum ArchFamily {
-    /// Standard GQA/MHA transformer (Llama, Qwen2/3, Mistral, MiniCPM, Nanbeige, Raptor).
+    /// Standard GQA/MHA transformer (Llama, Qwen2/3/3-MoE, Mistral, Mixtral, MiniCPM, Nanbeige, Raptor, Muse, Phi3, Cohere, Olmo, StarCoder, InternLM, Baichuan, Exaone, BitNet, Bonsai).
     DecoderGqa,
-    /// Multi-Head Latent Attention + DeepSeek Sparse Attention / Engram / mHC (DeepSeek-V4.1, Ergo).
+    /// Multi-Head Latent Attention + Sparse CSA2/DSA + mHC + Engram (DeepSeek-V2/V3/V4/V4.1, Ergo, Dots3-Note).
     DeepSeekMla,
-    /// Hybrid Gated DeltaNet + gated/QSA attention (Qwen3.5, Qwen3.8/4, Flash-Next).
+    /// Hybrid Gated DeltaNet + gated/QSA sparse attention + PLE (Qwen3.5, Qwen3-Next, Qwen4/4-Exp).
     HybridGdn,
-    /// Hybrid Kimi Delta Attention + CSA/MLA (Ling-3.3, Kimi-K3.1).
+    /// Hybrid Kimi Delta Attention / GLA + CSA/MLA + MoE (Ling-2.6/3.2/3.3, Bailing, Kimi-K3.1, Kimi-Linear).
     HybridKda,
-    /// Hybrid Mamba-2 + attention + MoE (Nemotron-H, Jamba, GraniteHybrid).
+    /// Hybrid Mamba-2 + attention + MoE (Nemotron-H, Jamba, GraniteHybrid, Falcon-H1).
     HybridMamba2,
-    /// Sliding-window + global + KV-sharing + PLE (Gemma-3/4, Gemma-3n).
+    /// Sliding-window + global + KV-sharing + logit softcap + PLE (Gemma-2/3/3n/4).
     GemmaHybrid,
-    /// Loop-layer Dual-Bank SWA + DSA IndexShare (GLM-5.4, Inkling-2).
+    /// Loop-layer Dual-Bank SWA + DSA IndexShare (GLM-5/5.4, Inkling-2-Loop).
     LoopSparse,
-    /// Super-iHC + DSA + SWA + LatentMoE + Engram (Hy4.1-Flash).
+    /// Super-iHC + DSA + SWA-512 + LatentMoE + Engram (Hy3, Hy4, Hy4.1-Flash, ERNIE-5.5).
     HybridLatentMoe,
-    /// LFM2/3 short-conv + attention + MoE.
+    /// Short causal conv + attention + MoE (LFM2, LFM2-MoE, LFM3, Step-3.5, Zaya, Flint).
     LfmHybrid,
+    /// MiniMax M2/M3 lightning/full attention + routed SwiGLU.
+    MiniMaxMoe,
+    /// Bidirectional encoder / reranker / PII classifier (DeBERTa-v3, BERT, RoBERTa, ModernBERT, Nomic).
+    EncoderBidirectional,
+    /// Seeded block diffusion language model (Diffusion-Gemma).
+    BlockDiffusion,
     /// Unrecognized architecture name (tracked cleanly without crashing).
     Unknown,
 }
 
-/// Resolve an architecture family from HuggingFace `model_type`.
+/// Resolve an architecture family from HuggingFace `model_type` across 40+ model types.
 pub fn arch_from_model_type(model_type: str) -> ArchFamily {
     match model_type {
-        "llama" | "qwen2" | "qwen3" | "qwen3_moe" | "mistral" | "minicpm" | "nanbeige" | "spark2_5" | "muse_glimmer" => .DecoderGqa,
-        "deepseek_v2" | "deepseek_v3" | "deepseek_v4" | "deepseek_v4_1" | "ergo" => .DeepSeekMla,
+        "llama" | "qwen2" | "qwen3" | "qwen3_moe" | "mistral" | "mixtral" | "mistral3" |
+        "minicpm" | "minicpm3" | "nanbeige" | "spark2_5" | "muse_glimmer" | "gpt_oss" |
+        "phi" | "phi3" | "phimoe" | "cohere" | "cohere2" | "olmo2" | "olmo3" | "olmoe" |
+        "smollm3" | "granite" | "granitemoe" | "glm4_moe" | "glm4_moe_lite" |
+        "ernie4_5" | "exaone4" | "baichuan_m1" | "internlm2" | "starcoder2" | "afmoe" |
+        "bitnet" | "bonsai" | "openelm" | "apertus1p5" | "laguna" | "nanochat" | "openpangu_v2" => .DecoderGqa,
+
+        "deepseek_v2" | "deepseek_v3" | "deepseek_v4" | "deepseek_v4_1" | "ergo" | "dots3_note" => .DeepSeekMla,
+
         "qwen3_5" | "qwen3_5_moe" | "qwen3_next" | "qwen4" | "qwen4_exp" => .HybridGdn,
-        "ling" | "ling_3_3" | "bailing_moe" | "bailing_moe_v3_vl" | "kimi_k3" => .HybridKda,
-        "nemotron_h" | "jamba" | "granitemoehybrid" => .HybridMamba2,
+
+        "ling" | "ling_3_2" | "ling_3_3" | "bailing_moe" | "bailing_hybrid" |
+        "bailing_moe_v3_vl" | "kimi_k3" | "kimi_linear" => .HybridKda,
+
+        "nemotron_h" | "nemotron_h_omni" | "jamba" | "jamba_3b" | "granitemoehybrid" | "falcon_h1" => .HybridMamba2,
+
         "gemma2" | "gemma3" | "gemma3_text" | "gemma3n" | "gemma4" | "gemma4_text" | "gemma4_unified" => .GemmaHybrid,
-        "glm5" | "glm5_4" | "glm5_next" | "inkling2_loop" => .LoopSparse,
-        "hy4" | "hy4_flash" | "hy4_1" => .HybridLatentMoe,
-        "lfm2" | "lfm2_moe" | "lfm3" => .LfmHybrid,
+
+        "glm5" | "glm5_3" | "glm5_4" | "glm5_next" | "inkling2_loop" => .LoopSparse,
+
+        "hy_v3" | "hunyuan_v1_dense" | "hy4" | "hy4_flash" | "hy4_1" | "ernie5_5" | "ernie55" => .HybridLatentMoe,
+
+        "lfm2" | "lfm2_moe" | "lfm3" | "lfm3_audio" | "step3p5" | "zaya" | "flint" => .LfmHybrid,
+
+        "minimax" | "minimax_m2" | "minimax_m3" | "minimax_m3_1" => .MiniMaxMoe,
+
+        "deberta" | "deberta-v2" | "bert" | "roberta" | "modernbert" | "nomic_bert" | "distilbert" => .EncoderBidirectional,
+
+        "diffusion_gemma" => .BlockDiffusion,
+
         _ => .Unknown,
     }
+}
+
+/// Checkpoint-declared native KV cache calibration (e.g. ModelOpt FP8 or compressed-tensors).
+@derive(Copy, Eq, Show)
+pub enum NativeKvHint {
+    None,
+    CalibratedFp8Tensor,
+    CalibratedFp8Head,
+    DynamicFp8,
+    CompressedMlaFp4,
 }
 
 /// Parsed model geometry extracted from `config.json`.
@@ -58,7 +96,9 @@ pub struct ModelConfig {
     pub max_position_embeddings: u32,
     pub kv_lora_rank: u32,
     pub qk_rope_head_dim: u32,
+    pub sliding_window: u32,
     pub tie_word_embeddings: bool,
+    pub native_kv_hint: NativeKvHint,
 }
 
 pub fn ModelConfig.is_moe(cfg: ModelConfig) -> bool {
@@ -67,6 +107,13 @@ pub fn ModelConfig.is_moe(cfg: ModelConfig) -> bool {
 
 pub fn ModelConfig.is_mla(cfg: ModelConfig) -> bool {
     cfg.kv_lora_rank > 0
+}
+
+pub fn ModelConfig.has_recurrent_ssm(cfg: ModelConfig) -> bool {
+    match cfg.family {
+        .HybridGdn | .HybridKda | .HybridMamba2 | .LfmHybrid => true,
+        _ => false,
+    }
 }
 
 /// Advisory memory assessment.

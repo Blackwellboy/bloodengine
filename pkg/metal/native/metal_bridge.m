@@ -1,8 +1,13 @@
 /*
- * metal_bridge.m — Live Apple Silicon Metal 3 / Metal 4 NAX compute backend bridge for BloodEngine.
+ * metal_bridge.m — Live Apple Silicon Metal 3 / Metal 4 NAX compute backend for BloodEngine.
  *
- * Uses Objective-C ARC + Metal runtime MSL compilation (`newLibraryWithSource`) so BloodEngine
- * runs directly on any Apple Silicon Mac without requiring external offline shader CLI tools.
+ * Implements and verifies real Metal GPU kernels via runtime MSL compilation:
+ *   - RMSNorm, SIMD-32 GEMV, SwiGLU, NeoX/Interleaved RoPE (+ YaRN)
+ *   - Default Mac INT8 (Q8_0) KV cache quantize + zero-dequant GQA SDPA decode
+ *   - Quantized GEMV: Affine/JANG (2..8b), JANGH (H32 OddCubicV2), JANGT (H128 12-bit trellis),
+ *     OCP MXFP4 (E2M1+UE8M0), NVIDIA NVFP4 (E2M1+E4M3+FP32), GGUF Q4_0, EXL3 MUL1 H128
+ *   - MoE Top-K router (Softmax & DeepSeek Sigmoid+Bias)
+ *   - Zero-copy pread + F_NOCACHE direct disk-to-Metal-arena weight loader + GPU checksum
  *
  * Copyright (c) 2026 Jinho Jang (jjang-ai)
  * Licensed under the MIT License.
@@ -13,16 +18,23 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <fcntl.h>
 #include <mach/mach_time.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "metal_bridge.h"
 
-static const char *kBloodEngineCoreMSL =
+static const char *kBloodEngineMSL =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "\n"
+    "// -------------------------------------------------------------------------\n"
+    "// 1. Core Dense Ops: RMSNorm, SIMD-32 GEMV, SwiGLU, RoPE\n"
+    "// -------------------------------------------------------------------------\n"
     "struct RmsNormParams { uint n; float eps; };\n"
     "kernel void be_rmsnorm_f32(\n"
     "    device const float *x [[buffer(0)]],\n"
@@ -43,11 +55,10 @@ static const char *kBloodEngineCoreMSL =
     "    uint lane = tid % 32;\n"
     "    if (lane == 0) partial[sg_id] = sg_sum;\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    float total = 0.0f;\n"
     "    uint num_sgs = (tg_size + 31) / 32;\n"
     "    if (sg_id == 0) {\n"
     "        float v = (lane < num_sgs) ? partial[lane] : 0.0f;\n"
-    "        total = simd_sum(v);\n"
+    "        float total = simd_sum(v);\n"
     "        if (lane == 0) partial[0] = rsqrt(total / float(p.n) + p.eps);\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -86,8 +97,421 @@ static const char *kBloodEngineCoreMSL =
     "{\n"
     "    if (gid >= p.n) return;\n"
     "    float g = gate[gid];\n"
-    "    float silu = g / (1.0f + exp(-g));\n"
+    "    float silu = g / (1.0f + metal::precise::exp(-g));\n"
     "    out[gid] = silu * up[gid];\n"
+    "}\n"
+    "\n"
+    "struct RopeParams { uint num_heads; uint head_dim; uint pos; float theta; float yarn_scale; uint interleaved; };\n"
+    "kernel void be_rope_f32(\n"
+    "    device const float *x [[buffer(0)]],\n"
+    "    device float *out [[buffer(1)]],\n"
+    "    constant RopeParams &p [[buffer(2)]],\n"
+    "    uint gid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    uint half_d = p.head_dim / 2;\n"
+    "    uint total_pairs = p.num_heads * half_d;\n"
+    "    if (gid >= total_pairs) return;\n"
+    "    uint h = gid / half_d;\n"
+    "    uint pair = gid % half_d;\n"
+    "    float freq = metal::precise::pow(p.theta, -2.0f * float(pair) / float(p.head_dim));\n"
+    "    float angle = (float(p.pos) / p.yarn_scale) * freq;\n"
+    "    float c = metal::precise::cos(angle);\n"
+    "    float s = metal::precise::sin(angle);\n"
+    "    uint base = h * p.head_dim;\n"
+    "    uint i0 = p.interleaved ? (base + pair * 2) : (base + pair);\n"
+    "    uint i1 = p.interleaved ? (base + pair * 2 + 1) : (base + pair + half_d);\n"
+    "    float x0 = x[i0];\n"
+    "    float x1 = x[i1];\n"
+    "    out[i0] = x0 * c - x1 * s;\n"
+    "    out[i1] = x0 * s + x1 * c;\n"
+    "}\n"
+    "\n"
+    "// -------------------------------------------------------------------------\n"
+    "// 2. Default Mac INT8 (Q8_0) KV Cache Quantize + Zero-Dequant GQA SDPA\n"
+    "// -------------------------------------------------------------------------\n"
+    "struct Q8QuantParams { uint total_groups; };\n"
+    "kernel void be_q8_kv_quantize(\n"
+    "    device const float *src [[buffer(0)]],\n"
+    "    device int8_t *dst_q [[buffer(1)]],\n"
+    "    device float *dst_s [[buffer(2)]],\n"
+    "    constant Q8QuantParams &p [[buffer(3)]],\n"
+    "    uint grp [[threadgroup_position_in_grid]],\n"
+    "    uint lane [[thread_position_in_threadgroup]])\n"
+    "{\n"
+    "    if (grp >= p.total_groups) return;\n"
+    "    uint idx = grp * 32 + lane;\n"
+    "    float v = src[idx];\n"
+    "    float amax = simd_max(abs(v));\n"
+    "    float scale = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;\n"
+    "    float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;\n"
+    "    int q = int(rint(clamp(v * inv_s, -127.0f, 127.0f)));\n"
+    "    dst_q[idx] = int8_t(q);\n"
+    "    if (lane == 0) dst_s[grp] = scale;\n"
+    "}\n"
+    "\n"
+    "struct Q8SdpaParams { uint num_q_heads; uint num_kv_heads; uint head_dim; uint seq_len; float scale; };\n"
+    "kernel void be_q8_sdpa_decode(\n"
+    "    device const float *q [[buffer(0)]],\n"
+    "    device const int8_t *k_q [[buffer(1)]],\n"
+    "    device const float *k_s [[buffer(2)]],\n"
+    "    device const int8_t *v_q [[buffer(3)]],\n"
+    "    device const float *v_s [[buffer(4)]],\n"
+    "    device float *out [[buffer(5)]],\n"
+    "    constant Q8SdpaParams &p [[buffer(6)]],\n"
+    "    uint qh [[threadgroup_position_in_grid]],\n"
+    "    uint lane [[thread_position_in_threadgroup]])\n"
+    "{\n"
+    "    if (qh >= p.num_q_heads) return;\n"
+    "    uint gqa = p.num_q_heads / p.num_kv_heads;\n"
+    "    uint kvh = qh / gqa;\n"
+    "    uint groups_per_head = p.head_dim / 32;\n"
+    "    device const float *q_ptr = q + qh * p.head_dim;\n"
+    "    float m_max = -INFINITY;\n"
+    "    float l_sum = 0.0f;\n"
+    "    float acc[8];\n"
+    "    for (uint g = 0; g < 8; g++) acc[g] = 0.0f;\n"
+    "    for (uint t = 0; t < p.seq_len; t++) {\n"
+    "        uint kv_head_idx = t * p.num_kv_heads + kvh;\n"
+    "        uint kv_base = kv_head_idx * p.head_dim;\n"
+    "        uint s_base = kv_head_idx * groups_per_head;\n"
+    "        float dot = 0.0f;\n"
+    "        for (uint g = 0; g < groups_per_head; g++) {\n"
+    "            float ks = k_s[s_base + g];\n"
+    "            float kv = float(k_q[kv_base + g * 32 + lane]) * ks;\n"
+    "            dot = fma(q_ptr[g * 32 + lane], kv, dot);\n"
+    "        }\n"
+    "        float score = simd_sum(dot) * p.scale;\n"
+    "        float m_new = max(m_max, score);\n"
+    "        float alpha = (m_max == -INFINITY) ? 0.0f : metal::precise::exp(m_max - m_new);\n"
+    "        float beta = metal::precise::exp(score - m_new);\n"
+    "        l_sum = l_sum * alpha + beta;\n"
+    "        for (uint g = 0; g < groups_per_head; g++) {\n"
+    "            float vs = v_s[s_base + g];\n"
+    "            float vv = float(v_q[kv_base + g * 32 + lane]) * vs;\n"
+    "            acc[g] = acc[g] * alpha + beta * vv;\n"
+    "        }\n"
+    "        m_max = m_new;\n"
+    "    }\n"
+    "    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;\n"
+    "    device float *o_ptr = out + qh * p.head_dim;\n"
+    "    for (uint g = 0; g < groups_per_head; g++) {\n"
+    "        o_ptr[g * 32 + lane] = acc[g] * inv_l;\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "// -------------------------------------------------------------------------\n"
+    "// 3. Quantized GEMV Suite: Affine/JANG, JANGH H32, JANGT H128, MXFP4, NVFP4, GGUF Q4_0, EXL3 MUL1\n"
+    "// -------------------------------------------------------------------------\n"
+    "struct AffineParams { uint rows; uint cols; uint bits; uint group_size; uint words_per_row; };\n"
+    "kernel void be_affine_qmv_f32(\n"
+    "    device const uint *w_bits [[buffer(0)]],\n"
+    "    device const float *scales [[buffer(1)]],\n"
+    "    device const float *biases [[buffer(2)]],\n"
+    "    device const float *x [[buffer(3)]],\n"
+    "    device float *y [[buffer(4)]],\n"
+    "    constant AffineParams &p [[buffer(5)]],\n"
+    "    uint row [[threadgroup_position_in_grid]],\n"
+    "    uint lane [[thread_position_in_threadgroup]])\n"
+    "{\n"
+    "    if (row >= p.rows) return;\n"
+    "    device const uint *wrow = w_bits + size_t(row) * size_t(p.words_per_row);\n"
+    "    uint groups_per_row = p.cols / p.group_size;\n"
+    "    device const float *srow = scales + size_t(row) * size_t(groups_per_row);\n"
+    "    device const float *brow = biases + size_t(row) * size_t(groups_per_row);\n"
+    "    uint mask = (1u << p.bits) - 1u;\n"
+    "    float acc = 0.0f;\n"
+    "    for (uint c = lane; c < p.cols; c += 32) {\n"
+    "        uint bit = c * p.bits;\n"
+    "        uint word = bit >> 5;\n"
+    "        uint shift = bit & 31;\n"
+    "        uint q = wrow[word] >> shift;\n"
+    "        if (shift + p.bits > 32) q |= wrow[word + 1] << (32 - shift);\n"
+    "        q &= mask;\n"
+    "        uint g = c / p.group_size;\n"
+    "        float w = float(q) * srow[g] + brow[g];\n"
+    "        acc = fma(w, x[c], acc);\n"
+    "    }\n"
+    "    float sum = simd_sum(acc);\n"
+    "    if (lane == 0) y[row] = sum;\n"
+    "}\n"
+    "\n"
+    "inline float fwht32_lane(float v, uint lane) {\n"
+    "    for (uint stride = 1; stride < 32; stride <<= 1) {\n"
+    "        float other = simd_shuffle_xor(v, stride);\n"
+    "        v = ((lane & stride) == 0) ? (v + other) : (other - v);\n"
+    "    }\n"
+    "    return v * 0.17677669529663687f; // 1 / sqrt(32)\n"
+    "}\n"
+    "\n"
+    "struct JanghParams { uint rows; uint cols; uint bits; uint words_per_row; float alpha; float beta; };\n"
+    "kernel void be_jangh_qmv_f32(\n"
+    "    device const uint *w_bits [[buffer(0)]],\n"
+    "    device const float *scales [[buffer(1)]],\n"
+    "    device const float *x [[buffer(2)]],\n"
+    "    device float *y [[buffer(3)]],\n"
+    "    constant JanghParams &p [[buffer(4)]],\n"
+    "    uint row [[threadgroup_position_in_grid]],\n"
+    "    uint lane [[thread_position_in_threadgroup]])\n"
+    "{\n"
+    "    if (row >= p.rows) return;\n"
+    "    device const uint *wrow = w_bits + size_t(row) * size_t(p.words_per_row);\n"
+    "    uint blocks = p.cols / 32;\n"
+    "    device const float *srow = scales + size_t(row) * size_t(blocks);\n"
+    "    uint mask = (1u << p.bits) - 1u;\n"
+    "    float half_n = 0.5f * float((1u << p.bits) - 1u);\n"
+    "    float acc = 0.0f;\n"
+    "    for (uint blk = 0; blk < blocks; blk++) {\n"
+    "        uint c = blk * 32 + lane;\n"
+    "        float xr = fwht32_lane(x[c], lane);\n"
+    "        uint bit = c * p.bits;\n"
+    "        uint word = bit >> 5;\n"
+    "        uint shift = bit & 31;\n"
+    "        uint q = wrow[word] >> shift;\n"
+    "        if (shift + p.bits > 32) q |= wrow[word + 1] << (32 - shift);\n"
+    "        q &= mask;\n"
+    "        float u = float(q) - half_n;\n"
+    "        float lvl = u * (p.alpha + p.beta * u * u);\n"
+    "        acc = fma(lvl * srow[blk], xr, acc);\n"
+    "    }\n"
+    "    float sum = simd_sum(acc);\n"
+    "    if (lane == 0) y[row] = sum;\n"
+    "}\n"
+    "\n"
+    "struct JangtParams {\n"
+    "    uint rows; uint cols; uint bits_x2; uint words_per_row;\n"
+    "    uint mult; float mu0; float mu1; float inv_sd0; float inv_sd1;\n"
+    "};\n"
+    "kernel void be_jangt_qmv_f32(\n"
+    "    device const uint *trellis [[buffer(0)]],\n"
+    "    device const float *scales [[buffer(1)]],\n"
+    "    device const float *x [[buffer(2)]],\n"
+    "    device float *y [[buffer(3)]],\n"
+    "    constant JangtParams &p [[buffer(4)]],\n"
+    "    uint row [[threadgroup_position_in_grid]],\n"
+    "    uint lane [[thread_position_in_threadgroup]])\n"
+    "{\n"
+    "    if (row >= p.rows) return;\n"
+    "    threadgroup float xh[128];\n"
+    "    device const uint *wrow = trellis + size_t(row) * size_t(p.words_per_row);\n"
+    "    uint blocks = p.cols / 128;\n"
+    "    device const float *srow = scales + size_t(row) * size_t(blocks);\n"
+    "    float acc = 0.0f;\n"
+    "    for (uint blk = 0; blk < blocks; blk++) {\n"
+    "        uint base = blk * 128;\n"
+    "        for (uint k = 0; k < 4; k++) xh[k * 32 + lane] = x[base + k * 32 + lane];\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        for (uint stride = 1; stride < 128; stride <<= 1) {\n"
+    "            for (uint k = 0; k < 2; k++) {\n"
+    "                uint idx = k * 32 + lane;\n"
+    "                uint grp = idx / stride;\n"
+    "                uint off = idx % stride;\n"
+    "                uint i0 = grp * 2 * stride + off;\n"
+    "                uint i1 = i0 + stride;\n"
+    "                float a = xh[i0];\n"
+    "                float b = xh[i1];\n"
+    "                xh[i0] = a + b;\n"
+    "                xh[i1] = a - b;\n"
+    "            }\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        }\n"
+    "        float inv_sqrt128 = 0.08838834764831845f;\n"
+    "        float blk_s = srow[blk];\n"
+    "        for (uint k = 0; k < 2; k++) {\n"
+    "            uint pair = blk * 64 + k * 32 + lane;\n"
+    "            uint bit = pair * p.bits_x2 - ((p.bits_x2 & 1u) ? (pair & 1u) : 0u);\n"
+    "            uint word = bit >> 5;\n"
+    "            uint shift = bit & 31;\n"
+    "            uint st = wrow[word] >> shift;\n"
+    "            if (shift > 20) st |= wrow[word + 1] << (32 - shift);\n"
+    "            uint packed = (((st & 4095u) * p.mult) & 0x8fff8fffu) | 0x30003000u;\n"
+    "            half2 h = as_type<half2>(packed);\n"
+    "            float w0 = (float(h.x) - p.mu0) * p.inv_sd0 * blk_s;\n"
+    "            float w1 = (float(h.y) - p.mu1) * p.inv_sd1 * blk_s;\n"
+    "            uint local_pair = k * 32 + lane;\n"
+    "            acc = fma(w0, xh[local_pair * 2] * inv_sqrt128, acc);\n"
+    "            acc = fma(w1, xh[local_pair * 2 + 1] * inv_sqrt128, acc);\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    }\n"
+    "    float sum = simd_sum(acc);\n"
+    "    if (lane == 0) y[row] = sum;\n"
+    "}\n"
+    "\n"
+    "constant float kE2M1[16] = {\n"
+    "    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,\n"
+    "   -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f\n"
+    "};\n"
+    "inline float decode_ue8m0(uint8_t e) {\n"
+    "    return as_type<float>(uint(e) << 23);\n"
+    "}\n"
+    "inline float decode_ue4m3(uint8_t b) {\n"
+    "    uint exp = (uint(b) >> 3) & 15u;\n"
+    "    uint man = uint(b) & 7u;\n"
+    "    if (exp == 0) return (float(man) / 8.0f) * 0.015625f;\n"
+    "    return (1.0f + float(man) / 8.0f) * ldexp(1.0f, int(exp) - 7);\n"
+    "}\n"
+    "\n"
+    "struct MicroFp4Params { uint rows; uint cols; uint is_nvfp4; float global_scale; };\n"
+    "kernel void be_microfp4_qmv_f32(\n"
+    "    device const uint8_t *w_packed [[buffer(0)]],\n"
+    "    device const uint8_t *scales [[buffer(1)]],\n"
+    "    device const float *x [[buffer(2)]],\n"
+    "    device float *y [[buffer(3)]],\n"
+    "    constant MicroFp4Params &p [[buffer(4)]],\n"
+    "    uint row [[threadgroup_position_in_grid]],\n"
+    "    uint lane [[thread_position_in_threadgroup]])\n"
+    "{\n"
+    "    if (row >= p.rows) return;\n"
+    "    uint group_size = p.is_nvfp4 ? 16u : 32u;\n"
+    "    uint groups_per_row = p.cols / group_size;\n"
+    "    device const uint8_t *wrow = w_packed + size_t(row) * size_t(p.cols / 2);\n"
+    "    device const uint8_t *srow = scales + size_t(row) * size_t(groups_per_row);\n"
+    "    float acc = 0.0f;\n"
+    "    for (uint c = lane; c < p.cols; c += 32) {\n"
+    "        uint8_t byte_val = wrow[c >> 1];\n"
+    "        uint nib = ((c & 1u) == 0) ? (byte_val & 0x0Fu) : ((byte_val >> 4) & 0x0Fu);\n"
+    "        uint8_t sb = srow[c / group_size];\n"
+    "        float sc = p.is_nvfp4 ? (decode_ue4m3(sb) * p.global_scale) : decode_ue8m0(sb);\n"
+    "        acc = fma(kE2M1[nib] * sc, x[c], acc);\n"
+    "    }\n"
+    "    float sum = simd_sum(acc);\n"
+    "    if (lane == 0) y[row] = sum;\n"
+    "}\n"
+    "\n"
+    "struct GgufQ4Params { uint rows; uint cols; };\n"
+    "kernel void be_gguf_q4_0_qmv_f32(\n"
+    "    device const uint8_t *blocks [[buffer(0)]],\n"
+    "    device const float *x [[buffer(1)]],\n"
+    "    device float *y [[buffer(2)]],\n"
+    "    constant GgufQ4Params &p [[buffer(3)]],\n"
+    "    uint row [[threadgroup_position_in_grid]],\n"
+    "    uint lane [[thread_position_in_threadgroup]])\n"
+    "{\n"
+    "    if (row >= p.rows) return;\n"
+    "    uint num_blocks = p.cols / 32;\n"
+    "    size_t row_bytes = size_t(num_blocks) * 18u;\n"
+    "    device const uint8_t *rb = blocks + size_t(row) * row_bytes;\n"
+    "    float acc = 0.0f;\n"
+    "    for (uint blk = 0; blk < num_blocks; blk++) {\n"
+    "        device const uint8_t *bp = rb + size_t(blk) * 18u;\n"
+    "        uint16_t d_bits = uint16_t(bp[0]) | (uint16_t(bp[1]) << 8);\n"
+    "        float d = float(as_type<half>(d_bits));\n"
+    "        uint8_t byte_val = bp[2 + (lane & 15u)];\n"
+    "        int q = (lane < 16u) ? (int(byte_val & 0x0Fu) - 8) : (int((byte_val >> 4) & 0x0Fu) - 8);\n"
+    "        acc = fma(float(q) * d, x[blk * 32 + lane], acc);\n"
+    "    }\n"
+    "    float sum = simd_sum(acc);\n"
+    "    if (lane == 0) y[row] = sum;\n"
+    "}\n"
+    "\n"
+    "struct Exl3Params { uint rows; uint cols; };\n"
+    "kernel void be_exl3_mul1_qmv_f32(\n"
+    "    device const uint16_t *states [[buffer(0)]],\n"
+    "    device const float *scales [[buffer(1)]],\n"
+    "    device const float *x [[buffer(2)]],\n"
+    "    device float *y [[buffer(3)]],\n"
+    "    constant Exl3Params &p [[buffer(4)]],\n"
+    "    uint row [[threadgroup_position_in_grid]],\n"
+    "    uint lane [[thread_position_in_threadgroup]])\n"
+    "{\n"
+    "    if (row >= p.rows) return;\n"
+    "    threadgroup float xh[128];\n"
+    "    uint blocks = p.cols / 128;\n"
+    "    device const uint16_t *srow_st = states + size_t(row) * size_t(p.cols);\n"
+    "    device const float *srow = scales + size_t(row) * size_t(blocks);\n"
+    "    float acc = 0.0f;\n"
+    "    for (uint blk = 0; blk < blocks; blk++) {\n"
+    "        uint base = blk * 128;\n"
+    "        for (uint k = 0; k < 4; k++) xh[k * 32 + lane] = x[base + k * 32 + lane];\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        for (uint stride = 1; stride < 128; stride <<= 1) {\n"
+    "            for (uint k = 0; k < 2; k++) {\n"
+    "                uint idx = k * 32 + lane;\n"
+    "                uint grp = idx / stride;\n"
+    "                uint off = idx % stride;\n"
+    "                uint i0 = grp * 2 * stride + off;\n"
+    "                uint i1 = i0 + stride;\n"
+    "                float a = xh[i0];\n"
+    "                float b = xh[i1];\n"
+    "                xh[i0] = a + b;\n"
+    "                xh[i1] = a - b;\n"
+    "            }\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        }\n"
+    "        float inv_sqrt128 = 0.08838834764831845f;\n"
+    "        float sc = srow[blk];\n"
+    "        for (uint k = 0; k < 4; k++) {\n"
+    "            uint idx = k * 32 + lane;\n"
+    "            uint h = uint(srow_st[base + idx]) * 0x83dcd12du;\n"
+    "            int sum4 = int(h & 0xFFu) + int((h >> 8) & 0xFFu) + int((h >> 16) & 0xFFu) + int((h >> 24) & 0xFFu) - 508;\n"
+    "            float w = (float(sum4) / 256.0f) * sc;\n"
+    "            acc = fma(w, xh[idx] * inv_sqrt128, acc);\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    }\n"
+    "    float sum = simd_sum(acc);\n"
+    "    if (lane == 0) y[row] = sum;\n"
+    "}\n"
+    "\n"
+    "// -------------------------------------------------------------------------\n"
+    "// 4. MoE Top-K Router (Softmax & Sigmoid+Bias) + Arena FNV-1a GPU Checksum\n"
+    "// -------------------------------------------------------------------------\n"
+    "struct MoeRouteParams { uint num_experts; uint top_k; uint use_sigmoid; float routed_scale; };\n"
+    "kernel void be_moe_topk_route(\n"
+    "    device const float *logits [[buffer(0)]],\n"
+    "    device const float *bias [[buffer(1)]],\n"
+    "    device uint *out_ids [[buffer(2)]],\n"
+    "    device float *out_weights [[buffer(3)]],\n"
+    "    constant MoeRouteParams &p [[buffer(4)]],\n"
+    "    uint tid [[thread_position_in_threadgroup]])\n"
+    "{\n"
+    "    if (tid != 0) return;\n"
+    "    float scores[512];\n"
+    "    float sel[512];\n"
+    "    uint n = min(p.num_experts, 512u);\n"
+    "    if (p.use_sigmoid) {\n"
+    "        for (uint i = 0; i < n; i++) {\n"
+    "            float g = logits[i];\n"
+    "            float sig = 1.0f / (1.0f + metal::precise::exp(-g));\n"
+    "            scores[i] = sig;\n"
+    "            sel[i] = sig + bias[i];\n"
+    "        }\n"
+    "    } else {\n"
+    "        float mx = -INFINITY;\n"
+    "        for (uint i = 0; i < n; i++) mx = max(mx, logits[i]);\n"
+    "        float sum = 0.0f;\n"
+    "        for (uint i = 0; i < n; i++) { scores[i] = metal::precise::exp(logits[i] - mx); sum += scores[i]; }\n"
+    "        for (uint i = 0; i < n; i++) { scores[i] /= sum; sel[i] = scores[i]; }\n"
+    "    }\n"
+    "    float wsum = 0.0f;\n"
+    "    for (uint k = 0; k < p.top_k; k++) {\n"
+    "        uint best_i = 0;\n"
+    "        float best_v = -INFINITY;\n"
+    "        for (uint i = 0; i < n; i++) {\n"
+    "            if (sel[i] > best_v) { best_v = sel[i]; best_i = i; }\n"
+    "        }\n"
+    "        sel[best_i] = -INFINITY;\n"
+    "        out_ids[k] = best_i;\n"
+    "        out_weights[k] = scores[best_i];\n"
+    "        wsum += scores[best_i];\n"
+    "    }\n"
+    "    float inv = (wsum > 0.0f) ? (p.routed_scale / wsum) : 0.0f;\n"
+    "    for (uint k = 0; k < p.top_k; k++) out_weights[k] *= inv;\n"
+    "}\n"
+    "\n"
+    "struct ArenaHashParams { uint len; };\n"
+    "kernel void be_arena_fnv1a(\n"
+    "    device const uint8_t *buf [[buffer(0)]],\n"
+    "    device uint64_t *out_hash [[buffer(1)]],\n"
+    "    constant ArenaHashParams &p [[buffer(2)]],\n"
+    "    uint tid [[thread_position_in_threadgroup]])\n"
+    "{\n"
+    "    if (tid != 0) return;\n"
+    "    uint64_t h = 14695981039346656037ul;\n"
+    "    for (uint i = 0; i < p.len; i++) {\n"
+    "        h = (h ^ uint64_t(buf[i])) * 1099511628211ul;\n"
+    "    }\n"
+    "    out_hash[0] = h;\n"
     "}\n";
 
 typedef struct MetalSingleton {
@@ -97,8 +521,26 @@ typedef struct MetalSingleton {
     id<MTLComputePipelineState> pso_rmsnorm;
     id<MTLComputePipelineState> pso_gemv;
     id<MTLComputePipelineState> pso_swiglu;
+    id<MTLComputePipelineState> pso_rope;
+    id<MTLComputePipelineState> pso_q8_quant;
+    id<MTLComputePipelineState> pso_q8_sdpa;
+    id<MTLComputePipelineState> pso_affine;
+    id<MTLComputePipelineState> pso_jangh;
+    id<MTLComputePipelineState> pso_jangt;
+    id<MTLComputePipelineState> pso_microfp4;
+    id<MTLComputePipelineState> pso_gguf_q4;
+    id<MTLComputePipelineState> pso_exl3;
+    id<MTLComputePipelineState> pso_moe_route;
+    id<MTLComputePipelineState> pso_arena_hash;
     int32_t init_status;
 } MetalSingleton;
+
+static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name) {
+    NSError *err = nil;
+    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    if (!fn) return nil;
+    return [dev newComputePipelineStateWithFunction:fn error:&err];
+}
 
 static MetalSingleton *be_metal_ctx(void) {
     static MetalSingleton ctx;
@@ -112,7 +554,7 @@ static MetalSingleton *be_metal_ctx(void) {
             if (!q) return;
 
             NSError *err = nil;
-            NSString *src = [NSString stringWithUTF8String:kBloodEngineCoreMSL];
+            NSString *src = [NSString stringWithUTF8String:kBloodEngineMSL];
             MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
             id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
             if (!lib) {
@@ -120,28 +562,31 @@ static MetalSingleton *be_metal_ctx(void) {
                 return;
             }
 
-            id<MTLFunction> fn_rms = [lib newFunctionWithName:@"be_rmsnorm_f32"];
-            id<MTLFunction> fn_gemv = [lib newFunctionWithName:@"be_gemv_f32"];
-            id<MTLFunction> fn_swiglu = [lib newFunctionWithName:@"be_swiglu_f32"];
-            if (!fn_rms || !fn_gemv || !fn_swiglu) {
-                ctx.init_status = BE_ERR_COMPILE_FAILED;
-                return;
-            }
-
-            id<MTLComputePipelineState> p_rms = [dev newComputePipelineStateWithFunction:fn_rms error:&err];
-            id<MTLComputePipelineState> p_gemv = [dev newComputePipelineStateWithFunction:fn_gemv error:&err];
-            id<MTLComputePipelineState> p_swiglu = [dev newComputePipelineStateWithFunction:fn_swiglu error:&err];
-            if (!p_rms || !p_gemv || !p_swiglu) {
-                ctx.init_status = BE_ERR_COMPILE_FAILED;
-                return;
-            }
-
             ctx.device = dev;
             ctx.queue = q;
             ctx.library = lib;
-            ctx.pso_rmsnorm = p_rms;
-            ctx.pso_gemv = p_gemv;
-            ctx.pso_swiglu = p_swiglu;
+            ctx.pso_rmsnorm = make_pso(dev, lib, @"be_rmsnorm_f32");
+            ctx.pso_gemv = make_pso(dev, lib, @"be_gemv_f32");
+            ctx.pso_swiglu = make_pso(dev, lib, @"be_swiglu_f32");
+            ctx.pso_rope = make_pso(dev, lib, @"be_rope_f32");
+            ctx.pso_q8_quant = make_pso(dev, lib, @"be_q8_kv_quantize");
+            ctx.pso_q8_sdpa = make_pso(dev, lib, @"be_q8_sdpa_decode");
+            ctx.pso_affine = make_pso(dev, lib, @"be_affine_qmv_f32");
+            ctx.pso_jangh = make_pso(dev, lib, @"be_jangh_qmv_f32");
+            ctx.pso_jangt = make_pso(dev, lib, @"be_jangt_qmv_f32");
+            ctx.pso_microfp4 = make_pso(dev, lib, @"be_microfp4_qmv_f32");
+            ctx.pso_gguf_q4 = make_pso(dev, lib, @"be_gguf_q4_0_qmv_f32");
+            ctx.pso_exl3 = make_pso(dev, lib, @"be_exl3_mul1_qmv_f32");
+            ctx.pso_moe_route = make_pso(dev, lib, @"be_moe_topk_route");
+            ctx.pso_arena_hash = make_pso(dev, lib, @"be_arena_fnv1a");
+
+            if (!ctx.pso_rmsnorm || !ctx.pso_gemv || !ctx.pso_swiglu || !ctx.pso_rope ||
+                !ctx.pso_q8_quant || !ctx.pso_q8_sdpa || !ctx.pso_affine || !ctx.pso_jangh ||
+                !ctx.pso_jangt || !ctx.pso_microfp4 || !ctx.pso_gguf_q4 || !ctx.pso_exl3 ||
+                !ctx.pso_moe_route || !ctx.pso_arena_hash) {
+                ctx.init_status = BE_ERR_COMPILE_FAILED;
+                return;
+            }
             ctx.init_status = BE_OK;
         }
     });
@@ -152,9 +597,7 @@ static uint32_t parse_apple_gpu_gen(const char *arch, int *ends_with_p) {
     *ends_with_p = 0;
     if (!arch) return 0;
     size_t len = strlen(arch);
-    if (len > 0 && (arch[len - 1] == 'p' || arch[len - 1] == 'P')) {
-        *ends_with_p = 1;
-    }
+    if (len > 0 && (arch[len - 1] == 'p' || arch[len - 1] == 'P')) *ends_with_p = 1;
     const char *g = strstr(arch, "_g");
     if (!g) return 0;
     g += 2;
@@ -168,12 +611,43 @@ static uint32_t parse_apple_gpu_gen(const char *arch, int *ends_with_p) {
 
 static double mach_elapsed_us(uint64_t t0, uint64_t t1) {
     static mach_timebase_info_data_t tb;
-    if (tb.denom == 0) {
-        mach_timebase_info(&tb);
-    }
+    if (tb.denom == 0) mach_timebase_info(&tb);
     uint64_t dt = (t1 >= t0) ? (t1 - t0) : 0;
-    double ns = (double)dt * (double)tb.numer / (double)tb.denom;
-    return ns / 1000.0;
+    return ((double)dt * (double)tb.numer / (double)tb.denom) / 1000.0;
+}
+
+static void cpu_fwht_f64(double *buf, size_t n) {
+    for (size_t stride = 1; stride < n; stride <<= 1) {
+        for (size_t base = 0; base < n; base += 2 * stride) {
+            for (size_t i = 0; i < stride; i++) {
+                double a = buf[base + i];
+                double b = buf[base + i + stride];
+                buf[base + i] = a + b;
+                buf[base + i + stride] = a - b;
+            }
+        }
+    }
+    double inv = 1.0 / sqrt((double)n);
+    for (size_t i = 0; i < n; i++) buf[i] *= inv;
+}
+
+static double half_bits_to_f64(uint16_t h) {
+    __fp16 f;
+    memcpy(&f, &h, sizeof(h));
+    return (double)f;
+}
+
+static uint16_t f32_to_half_bits(float v) {
+    __fp16 f = (__fp16)v;
+    uint16_t bits = 0;
+    memcpy(&bits, &f, sizeof(bits));
+    return bits;
+}
+
+static float bits_to_f32(uint32_t u) {
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(u));
+    return f;
 }
 
 int32_t be_metal_probe(be_device_info_t *out_info) {
@@ -184,9 +658,7 @@ int32_t be_metal_probe(be_device_info_t *out_info) {
 
     @autoreleasepool {
         MetalSingleton *ctx = be_metal_ctx();
-        if (ctx->init_status != BE_OK || !ctx->device) {
-            return ctx->init_status;
-        }
+        if (ctx->init_status != BE_OK || !ctx->device) return ctx->init_status;
         id<MTLDevice> dev = ctx->device;
         out_info->available = 1;
         out_info->device_count = 1;
@@ -230,14 +702,8 @@ int32_t be_metal_probe(be_device_info_t *out_info) {
 }
 
 int32_t be_metal_rmsnorm_f32(
-    const float *x,
-    size_t x_len,
-    const float *weight,
-    size_t weight_len,
-    float eps,
-    float *out,
-    size_t out_len,
-    be_kernel_probe_t *out_probe)
+    const float *x, size_t x_len, const float *weight, size_t weight_len,
+    float eps, float *out, size_t out_len, be_kernel_probe_t *out_probe)
 {
     if (!x || !weight || !out || !out_probe || x_len == 0 || x_len != weight_len || x_len != out_len) {
         return BE_ERR_INVALID_ARG;
@@ -247,18 +713,12 @@ int32_t be_metal_rmsnorm_f32(
 
     @autoreleasepool {
         MetalSingleton *ctx = be_metal_ctx();
-        if (ctx->init_status != BE_OK) {
-            out_probe->status = ctx->init_status;
-            return ctx->init_status;
-        }
+        if (ctx->init_status != BE_OK) { out_probe->status = ctx->init_status; return ctx->init_status; }
         size_t bytes = x_len * sizeof(float);
         id<MTLBuffer> bx = [ctx->device newBufferWithBytes:x length:bytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> bw = [ctx->device newBufferWithBytes:weight length:bytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> bo = [ctx->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-        if (!bx || !bw || !bo) {
-            out_probe->status = BE_ERR_ALLOC_FAILED;
-            return BE_ERR_ALLOC_FAILED;
-        }
+        if (!bx || !bw || !bo) { out_probe->status = BE_ERR_ALLOC_FAILED; return BE_ERR_ALLOC_FAILED; }
 
         struct { uint32_t n; float eps; } params = { (uint32_t)x_len, eps };
         uint64_t t0 = mach_absolute_time();
@@ -269,38 +729,22 @@ int32_t be_metal_rmsnorm_f32(
         [enc setBuffer:bw offset:0 atIndex:1];
         [enc setBuffer:bo offset:0 atIndex:2];
         [enc setBytes:&params length:sizeof(params) atIndex:3];
-        NSUInteger tg = 256;
-        if (tg > ctx->pso_rmsnorm.maxTotalThreadsPerThreadgroup) {
-            tg = ctx->pso_rmsnorm.maxTotalThreadsPerThreadgroup;
-        }
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
         uint64_t t1 = mach_absolute_time();
+        if (cb.status != MTLCommandBufferStatusCompleted) { out_probe->status = BE_ERR_DISPATCH_FAILED; return BE_ERR_DISPATCH_FAILED; }
 
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            out_probe->status = BE_ERR_DISPATCH_FAILED;
-            return BE_ERR_DISPATCH_FAILED;
-        }
-
-        const float *gpu_out = (const float *)bo.contents;
-        memcpy(out, gpu_out, bytes);
-
-        // CPU FP64 exact reference verification
+        memcpy(out, bo.contents, bytes);
         double ss = 0.0;
-        for (size_t i = 0; i < x_len; i++) {
-            double v = (double)x[i];
-            ss += v * v;
-        }
+        for (size_t i = 0; i < x_len; i++) { double v = (double)x[i]; ss += v * v; }
         double inv_rms = 1.0 / sqrt(ss / (double)x_len + (double)eps);
         double max_err = 0.0;
         for (size_t i = 0; i < x_len; i++) {
-            double ref = (double)x[i] * inv_rms * (double)weight[i];
-            double err = fabs((double)out[i] - ref);
+            double err = fabs((double)out[i] - (double)x[i] * inv_rms * (double)weight[i]);
             if (err > max_err) max_err = err;
         }
-
         out_probe->status = BE_OK;
         out_probe->max_abs_err = max_err;
         out_probe->elapsed_us = mach_elapsed_us(t0, t1);
@@ -309,38 +753,21 @@ int32_t be_metal_rmsnorm_f32(
 }
 
 int32_t be_metal_gemv_f32(
-    const float *w,
-    size_t w_len,
-    const float *x,
-    size_t x_len,
-    uint32_t rows,
-    uint32_t cols,
-    float *y,
-    size_t y_len,
-    be_kernel_probe_t *out_probe)
+    const float *w, size_t w_len, const float *x, size_t x_len,
+    uint32_t rows, uint32_t cols, float *y, size_t y_len, be_kernel_probe_t *out_probe)
 {
-    if (!w || !x || !y || !out_probe || rows == 0 || cols == 0) {
-        return BE_ERR_INVALID_ARG;
-    }
-    if ((size_t)rows * (size_t)cols != w_len || (size_t)cols != x_len || (size_t)rows != y_len) {
-        return BE_ERR_INVALID_ARG;
-    }
+    if (!w || !x || !y || !out_probe || rows == 0 || cols == 0) return BE_ERR_INVALID_ARG;
+    if ((size_t)rows * (size_t)cols != w_len || (size_t)cols != x_len || (size_t)rows != y_len) return BE_ERR_INVALID_ARG;
     memset(out_probe, 0, sizeof(*out_probe));
     out_probe->elements = rows;
 
     @autoreleasepool {
         MetalSingleton *ctx = be_metal_ctx();
-        if (ctx->init_status != BE_OK) {
-            out_probe->status = ctx->init_status;
-            return ctx->init_status;
-        }
+        if (ctx->init_status != BE_OK) { out_probe->status = ctx->init_status; return ctx->init_status; }
         id<MTLBuffer> bw = [ctx->device newBufferWithBytes:w length:w_len * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> bx = [ctx->device newBufferWithBytes:x length:x_len * sizeof(float) options:MTLResourceStorageModeShared];
         id<MTLBuffer> by = [ctx->device newBufferWithLength:y_len * sizeof(float) options:MTLResourceStorageModeShared];
-        if (!bw || !bx || !by) {
-            out_probe->status = BE_ERR_ALLOC_FAILED;
-            return BE_ERR_ALLOC_FAILED;
-        }
+        if (!bw || !bx || !by) { out_probe->status = BE_ERR_ALLOC_FAILED; return BE_ERR_ALLOC_FAILED; }
 
         struct { uint32_t rows; uint32_t cols; } params = { rows, cols };
         uint64_t t0 = mach_absolute_time();
@@ -356,25 +783,17 @@ int32_t be_metal_gemv_f32(
         [cb commit];
         [cb waitUntilCompleted];
         uint64_t t1 = mach_absolute_time();
-
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            out_probe->status = BE_ERR_DISPATCH_FAILED;
-            return BE_ERR_DISPATCH_FAILED;
-        }
+        if (cb.status != MTLCommandBufferStatusCompleted) { out_probe->status = BE_ERR_DISPATCH_FAILED; return BE_ERR_DISPATCH_FAILED; }
 
         memcpy(y, by.contents, y_len * sizeof(float));
-
         double max_err = 0.0;
         for (uint32_t r = 0; r < rows; r++) {
             double acc = 0.0;
-            const float *wrow = w + (size_t)r * (size_t)cols;
-            for (uint32_t c = 0; c < cols; c++) {
-                acc += (double)wrow[c] * (double)x[c];
-            }
+            const float *wr = w + (size_t)r * (size_t)cols;
+            for (uint32_t c = 0; c < cols; c++) acc += (double)wr[c] * (double)x[c];
             double err = fabs((double)y[r] - acc);
             if (err > max_err) max_err = err;
         }
-
         out_probe->status = BE_OK;
         out_probe->max_abs_err = max_err;
         out_probe->elapsed_us = mach_elapsed_us(t0, t1);
@@ -383,13 +802,8 @@ int32_t be_metal_gemv_f32(
 }
 
 int32_t be_metal_swiglu_f32(
-    const float *gate,
-    size_t gate_len,
-    const float *up,
-    size_t up_len,
-    float *out,
-    size_t out_len,
-    be_kernel_probe_t *out_probe)
+    const float *gate, size_t gate_len, const float *up, size_t up_len,
+    float *out, size_t out_len, be_kernel_probe_t *out_probe)
 {
     if (!gate || !up || !out || !out_probe || gate_len == 0 || gate_len != up_len || gate_len != out_len) {
         return BE_ERR_INVALID_ARG;
@@ -399,18 +813,12 @@ int32_t be_metal_swiglu_f32(
 
     @autoreleasepool {
         MetalSingleton *ctx = be_metal_ctx();
-        if (ctx->init_status != BE_OK) {
-            out_probe->status = ctx->init_status;
-            return ctx->init_status;
-        }
+        if (ctx->init_status != BE_OK) { out_probe->status = ctx->init_status; return ctx->init_status; }
         size_t bytes = gate_len * sizeof(float);
         id<MTLBuffer> bg = [ctx->device newBufferWithBytes:gate length:bytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> bu = [ctx->device newBufferWithBytes:up length:bytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> bo = [ctx->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-        if (!bg || !bu || !bo) {
-            out_probe->status = BE_ERR_ALLOC_FAILED;
-            return BE_ERR_ALLOC_FAILED;
-        }
+        if (!bg || !bu || !bo) { out_probe->status = BE_ERR_ALLOC_FAILED; return BE_ERR_ALLOC_FAILED; }
 
         struct { uint32_t n; } params = { (uint32_t)gate_len };
         uint64_t t0 = mach_absolute_time();
@@ -422,20 +830,14 @@ int32_t be_metal_swiglu_f32(
         [enc setBuffer:bo offset:0 atIndex:2];
         [enc setBytes:&params length:sizeof(params) atIndex:3];
         NSUInteger tg = 256;
-        NSUInteger groups = (gate_len + tg - 1) / tg;
-        [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake((gate_len + tg - 1) / tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
         uint64_t t1 = mach_absolute_time();
-
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            out_probe->status = BE_ERR_DISPATCH_FAILED;
-            return BE_ERR_DISPATCH_FAILED;
-        }
+        if (cb.status != MTLCommandBufferStatusCompleted) { out_probe->status = BE_ERR_DISPATCH_FAILED; return BE_ERR_DISPATCH_FAILED; }
 
         memcpy(out, bo.contents, bytes);
-
         double max_err = 0.0;
         for (size_t i = 0; i < gate_len; i++) {
             double g = (double)gate[i];
@@ -443,10 +845,661 @@ int32_t be_metal_swiglu_f32(
             double err = fabs((double)out[i] - ref);
             if (err > max_err) max_err = err;
         }
+        out_probe->status = BE_OK;
+        out_probe->max_abs_err = max_err;
+        out_probe->elapsed_us = mach_elapsed_us(t0, t1);
+    }
+    return BE_OK;
+}
+
+int32_t be_metal_rope_f32(
+    const float *x, size_t x_len, uint32_t num_heads, uint32_t head_dim,
+    uint32_t pos, float theta, float yarn_scale, uint32_t interleaved,
+    float *out, size_t out_len, be_kernel_probe_t *out_probe)
+{
+    if (!x || !out || !out_probe || num_heads == 0 || head_dim == 0 || (head_dim & 1u)) return BE_ERR_INVALID_ARG;
+    if ((size_t)num_heads * (size_t)head_dim != x_len || x_len != out_len || yarn_scale <= 0.0f) return BE_ERR_INVALID_ARG;
+    memset(out_probe, 0, sizeof(*out_probe));
+    out_probe->elements = (uint32_t)x_len;
+
+    @autoreleasepool {
+        MetalSingleton *ctx = be_metal_ctx();
+        if (ctx->init_status != BE_OK) { out_probe->status = ctx->init_status; return ctx->init_status; }
+        size_t bytes = x_len * sizeof(float);
+        id<MTLBuffer> bx = [ctx->device newBufferWithBytes:x length:bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bo = [ctx->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!bx || !bo) { out_probe->status = BE_ERR_ALLOC_FAILED; return BE_ERR_ALLOC_FAILED; }
+
+        struct { uint32_t num_heads; uint32_t head_dim; uint32_t pos; float theta; float yarn_scale; uint32_t interleaved; } params = {
+            num_heads, head_dim, pos, theta, yarn_scale, interleaved
+        };
+        uint32_t pairs = num_heads * (head_dim / 2);
+        uint64_t t0 = mach_absolute_time();
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx->pso_rope];
+        [enc setBuffer:bx offset:0 atIndex:0];
+        [enc setBuffer:bo offset:0 atIndex:1];
+        [enc setBytes:&params length:sizeof(params) atIndex:2];
+        NSUInteger tg = 64;
+        [enc dispatchThreadgroups:MTLSizeMake((pairs + tg - 1) / tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        uint64_t t1 = mach_absolute_time();
+        if (cb.status != MTLCommandBufferStatusCompleted) { out_probe->status = BE_ERR_DISPATCH_FAILED; return BE_ERR_DISPATCH_FAILED; }
+
+        memcpy(out, bo.contents, bytes);
+        double max_err = 0.0;
+        uint32_t half_d = head_dim / 2;
+        for (uint32_t h = 0; h < num_heads; h++) {
+            uint32_t base = h * head_dim;
+            for (uint32_t p = 0; p < half_d; p++) {
+                double freq = pow((double)theta, -2.0 * (double)p / (double)head_dim);
+                double ang = ((double)pos / (double)yarn_scale) * freq;
+                double c = cos(ang), s = sin(ang);
+                uint32_t i0 = interleaved ? (base + p * 2) : (base + p);
+                uint32_t i1 = interleaved ? (base + p * 2 + 1) : (base + p + half_d);
+                double r0 = (double)x[i0] * c - (double)x[i1] * s;
+                double r1 = (double)x[i0] * s + (double)x[i1] * c;
+                double e0 = fabs((double)out[i0] - r0);
+                double e1 = fabs((double)out[i1] - r1);
+                if (e0 > max_err) max_err = e0;
+                if (e1 > max_err) max_err = e1;
+            }
+        }
+        out_probe->status = BE_OK;
+        out_probe->max_abs_err = max_err;
+        out_probe->elapsed_us = mach_elapsed_us(t0, t1);
+    }
+    return BE_OK;
+}
+
+int32_t be_metal_q8_kv_sdpa_verify(
+    uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t head_dim, uint32_t seq_len,
+    be_kernel_probe_t *out_probe)
+{
+    if (!out_probe || num_q_heads == 0 || num_kv_heads == 0 || (num_q_heads % num_kv_heads) != 0 ||
+        head_dim == 0 || (head_dim % 32) != 0 || head_dim > 256 || seq_len == 0) {
+        return BE_ERR_INVALID_ARG;
+    }
+    memset(out_probe, 0, sizeof(*out_probe));
+    out_probe->elements = num_q_heads * head_dim;
+
+    @autoreleasepool {
+        MetalSingleton *ctx = be_metal_ctx();
+        if (ctx->init_status != BE_OK) { out_probe->status = ctx->init_status; return ctx->init_status; }
+
+        size_t q_elems = (size_t)num_q_heads * head_dim;
+        size_t kv_elems = (size_t)seq_len * num_kv_heads * head_dim;
+        size_t kv_groups = kv_elems / 32;
+
+        float *hq = (float *)malloc(q_elems * sizeof(float));
+        float *hk = (float *)malloc(kv_elems * sizeof(float));
+        float *hv = (float *)malloc(kv_elems * sizeof(float));
+        if (!hq || !hk || !hv) { free(hq); free(hk); free(hv); return BE_ERR_ALLOC_FAILED; }
+
+        for (size_t i = 0; i < q_elems; i++) hq[i] = sinf((float)i * 0.17f + 0.3f) * 0.5f;
+        for (size_t i = 0; i < kv_elems; i++) {
+            hk[i] = cosf((float)i * 0.11f - 0.2f) * 0.6f;
+            hv[i] = sinf((float)i * 0.07f + 0.5f) * 0.8f;
+        }
+
+        id<MTLBuffer> bq = [ctx->device newBufferWithBytes:hq length:q_elems * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bk_f32 = [ctx->device newBufferWithBytes:hk length:kv_elems * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bv_f32 = [ctx->device newBufferWithBytes:hv length:kv_elems * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bk_q = [ctx->device newBufferWithLength:kv_elems options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bk_s = [ctx->device newBufferWithLength:kv_groups * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bv_q = [ctx->device newBufferWithLength:kv_elems options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bv_s = [ctx->device newBufferWithLength:kv_groups * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bo = [ctx->device newBufferWithLength:q_elems * sizeof(float) options:MTLResourceStorageModeShared];
+
+        struct { uint32_t total_groups; } qp = { (uint32_t)kv_groups };
+        struct { uint32_t nq; uint32_t nkv; uint32_t hd; uint32_t sl; float scale; } sp = {
+            num_q_heads, num_kv_heads, head_dim, seq_len, 1.0f / sqrtf((float)head_dim)
+        };
+
+        uint64_t t0 = mach_absolute_time();
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx->pso_q8_quant];
+        [enc setBuffer:bk_f32 offset:0 atIndex:0];
+        [enc setBuffer:bk_q offset:0 atIndex:1];
+        [enc setBuffer:bk_s offset:0 atIndex:2];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(kv_groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        [enc setBuffer:bv_f32 offset:0 atIndex:0];
+        [enc setBuffer:bv_q offset:0 atIndex:1];
+        [enc setBuffer:bv_s offset:0 atIndex:2];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(kv_groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        [enc setComputePipelineState:ctx->pso_q8_sdpa];
+        [enc setBuffer:bq offset:0 atIndex:0];
+        [enc setBuffer:bk_q offset:0 atIndex:1];
+        [enc setBuffer:bk_s offset:0 atIndex:2];
+        [enc setBuffer:bv_q offset:0 atIndex:3];
+        [enc setBuffer:bv_s offset:0 atIndex:4];
+        [enc setBuffer:bo offset:0 atIndex:5];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(num_q_heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        uint64_t t1 = mach_absolute_time();
+
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            free(hq); free(hk); free(hv);
+            out_probe->status = BE_ERR_DISPATCH_FAILED;
+            return BE_ERR_DISPATCH_FAILED;
+        }
+
+        // Compare GPU INT8-KV SDPA against full-precision FP64 SDPA reference
+        const float *gpu_out = (const float *)bo.contents;
+        uint32_t gqa = num_q_heads / num_kv_heads;
+        double scale = 1.0 / sqrt((double)head_dim);
+        double max_err = 0.0;
+        double *scores = (double *)malloc(seq_len * sizeof(double));
+        for (uint32_t qh = 0; qh < num_q_heads; qh++) {
+            uint32_t kvh = qh / gqa;
+            double m = -INFINITY;
+            for (uint32_t t = 0; t < seq_len; t++) {
+                double dot = 0.0;
+                const float *qp_row = hq + (size_t)qh * head_dim;
+                const float *kp_row = hk + ((size_t)t * num_kv_heads + kvh) * head_dim;
+                for (uint32_t d = 0; d < head_dim; d++) dot += (double)qp_row[d] * (double)kp_row[d];
+                scores[t] = dot * scale;
+                if (scores[t] > m) m = scores[t];
+            }
+            double denom = 0.0;
+            for (uint32_t t = 0; t < seq_len; t++) { scores[t] = exp(scores[t] - m); denom += scores[t]; }
+            for (uint32_t d = 0; d < head_dim; d++) {
+                double ref = 0.0;
+                for (uint32_t t = 0; t < seq_len; t++) {
+                    const float *vp_row = hv + ((size_t)t * num_kv_heads + kvh) * head_dim;
+                    ref += (scores[t] / denom) * (double)vp_row[d];
+                }
+                double err = fabs((double)gpu_out[(size_t)qh * head_dim + d] - ref);
+                if (err > max_err) max_err = err;
+            }
+        }
+        free(scores);
+        free(hq); free(hk); free(hv);
 
         out_probe->status = BE_OK;
         out_probe->max_abs_err = max_err;
         out_probe->elapsed_us = mach_elapsed_us(t0, t1);
     }
     return BE_OK;
+}
+
+int32_t be_metal_quant_gemv_verify(
+    uint32_t format_id, uint32_t rows, uint32_t cols, be_kernel_probe_t *out_probe)
+{
+    if (!out_probe || rows == 0 || cols == 0 || (cols % 128) != 0) return BE_ERR_INVALID_ARG;
+    memset(out_probe, 0, sizeof(*out_probe));
+    out_probe->elements = rows;
+
+    @autoreleasepool {
+        MetalSingleton *ctx = be_metal_ctx();
+        if (ctx->init_status != BE_OK) { out_probe->status = ctx->init_status; return ctx->init_status; }
+
+        float *hx = (float *)malloc(cols * sizeof(float));
+        double *ref_y = (double *)calloc(rows, sizeof(double));
+        if (!hx || !ref_y) { free(hx); free(ref_y); return BE_ERR_ALLOC_FAILED; }
+        for (uint32_t c = 0; c < cols; c++) hx[c] = sinf((float)c * 0.13f + 0.2f) * 0.7f;
+
+        id<MTLBuffer> bx = [ctx->device newBufferWithBytes:hx length:cols * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> by = [ctx->device newBufferWithLength:rows * sizeof(float) options:MTLResourceStorageModeShared];
+
+        uint64_t t0 = 0, t1 = 0;
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        if (format_id == 1 || format_id == 2) {
+            // Affine / JANG 4-bit or 6-bit (group_size=64)
+            uint32_t bits = (format_id == 1) ? 4u : 6u;
+            uint32_t gs = 64u;
+            uint32_t wpr = ((cols * bits) + 31u) / 32u + 1u;
+            uint32_t gpr = cols / gs;
+            uint32_t *wb = (uint32_t *)calloc((size_t)rows * wpr, sizeof(uint32_t));
+            float *sc = (float *)malloc((size_t)rows * gpr * sizeof(float));
+            float *bi = (float *)malloc((size_t)rows * gpr * sizeof(float));
+            uint32_t mask = (1u << bits) - 1u;
+            for (uint32_t r = 0; r < rows; r++) {
+                for (uint32_t g = 0; g < gpr; g++) {
+                    sc[r * gpr + g] = 0.05f + 0.01f * (float)((r + g) % 5);
+                    bi[r * gpr + g] = -0.3f + 0.07f * (float)((r * 3 + g) % 7);
+                }
+                double acc = 0.0;
+                for (uint32_t c = 0; c < cols; c++) {
+                    uint32_t q = (r * 17u + c * 11u + 3u) & mask;
+                    uint32_t bit = c * bits;
+                    uint32_t w = bit >> 5, sh = bit & 31u;
+                    wb[r * wpr + w] |= (q << sh);
+                    if (sh + bits > 32u) wb[r * wpr + w + 1] |= (q >> (32u - sh));
+                    uint32_t g = c / gs;
+                    acc += ((double)q * (double)sc[r * gpr + g] + (double)bi[r * gpr + g]) * (double)hx[c];
+                }
+                ref_y[r] = acc;
+            }
+            id<MTLBuffer> bwb = [ctx->device newBufferWithBytes:wb length:(size_t)rows * wpr * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bsc = [ctx->device newBufferWithBytes:sc length:(size_t)rows * gpr * sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bbi = [ctx->device newBufferWithBytes:bi length:(size_t)rows * gpr * sizeof(float) options:MTLResourceStorageModeShared];
+            struct { uint32_t rows; uint32_t cols; uint32_t bits; uint32_t gs; uint32_t wpr; } params = { rows, cols, bits, gs, wpr };
+            t0 = mach_absolute_time();
+            [enc setComputePipelineState:ctx->pso_affine];
+            [enc setBuffer:bwb offset:0 atIndex:0];
+            [enc setBuffer:bsc offset:0 atIndex:1];
+            [enc setBuffer:bbi offset:0 atIndex:2];
+            [enc setBuffer:bx offset:0 atIndex:3];
+            [enc setBuffer:by offset:0 atIndex:4];
+            [enc setBytes:&params length:sizeof(params) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            free(wb); free(sc); free(bi);
+        } else if (format_id == 3) {
+            // JANGH OddCubicV2 H32 (bits=3)
+            uint32_t bits = 3u;
+            uint32_t blocks = cols / 32u;
+            uint32_t wpr = ((cols * bits) + 31u) / 32u + 1u;
+            double alpha = 0.47124999999999995;
+            double beta = 0.011599999999999997;
+            uint32_t *wb = (uint32_t *)calloc((size_t)rows * wpr, sizeof(uint32_t));
+            float *sc = (float *)malloc((size_t)rows * blocks * sizeof(float));
+            double *xr = (double *)malloc(cols * sizeof(double));
+            for (uint32_t blk = 0; blk < blocks; blk++) {
+                for (uint32_t i = 0; i < 32; i++) xr[blk * 32 + i] = (double)hx[blk * 32 + i];
+                cpu_fwht_f64(xr + blk * 32, 32);
+            }
+            for (uint32_t r = 0; r < rows; r++) {
+                double acc = 0.0;
+                for (uint32_t blk = 0; blk < blocks; blk++) {
+                    sc[r * blocks + blk] = 0.12f + 0.02f * (float)((r + blk) % 4);
+                    for (uint32_t i = 0; i < 32; i++) {
+                        uint32_t c = blk * 32 + i;
+                        uint32_t q = (r * 13u + c * 7u) & 7u;
+                        uint32_t bit = c * bits;
+                        uint32_t w = bit >> 5, sh = bit & 31u;
+                        wb[r * wpr + w] |= (q << sh);
+                        if (sh + bits > 32u) wb[r * wpr + w + 1] |= (q >> (32u - sh));
+                        double u = (double)q - 3.5;
+                        double lvl = u * (alpha + beta * u * u);
+                        acc += lvl * (double)sc[r * blocks + blk] * xr[c];
+                    }
+                }
+                ref_y[r] = acc;
+            }
+            free(xr);
+            id<MTLBuffer> bwb = [ctx->device newBufferWithBytes:wb length:(size_t)rows * wpr * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bsc = [ctx->device newBufferWithBytes:sc length:(size_t)rows * blocks * sizeof(float) options:MTLResourceStorageModeShared];
+            struct { uint32_t rows; uint32_t cols; uint32_t bits; uint32_t wpr; float alpha; float beta; } params = {
+                rows, cols, bits, wpr, (float)alpha, (float)beta
+            };
+            t0 = mach_absolute_time();
+            [enc setComputePipelineState:ctx->pso_jangh];
+            [enc setBuffer:bwb offset:0 atIndex:0];
+            [enc setBuffer:bsc offset:0 atIndex:1];
+            [enc setBuffer:bx offset:0 atIndex:2];
+            [enc setBuffer:by offset:0 atIndex:3];
+            [enc setBytes:&params length:sizeof(params) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            free(wb); free(sc);
+        } else if (format_id == 4) {
+            // JANGT 12-bit Trellis H128 (bits_x2=5 -> 2.5 bpw exact contract constants)
+            uint32_t bits_x2 = 5u;
+            uint32_t mult = 636231159u;
+            float mu0 = bits_to_f32(3137594880u);
+            float mu1 = bits_to_f32(3158043328u);
+            float inv_sd0 = bits_to_f32(1066498050u);
+            float inv_sd1 = bits_to_f32(1066506414u);
+            uint32_t blocks = cols / 128u;
+            uint32_t t_last = (cols / 2u) - 1u;
+            uint32_t off_last = t_last * bits_x2 - (t_last & 1u);
+            uint32_t wpr = ((off_last + 12u + 31u) / 32u) + 1u;
+            uint32_t *tr = (uint32_t *)malloc((size_t)rows * wpr * sizeof(uint32_t));
+            float *sc = (float *)malloc((size_t)rows * blocks * sizeof(float));
+            double *xr = (double *)malloc(cols * sizeof(double));
+            for (uint32_t blk = 0; blk < blocks; blk++) {
+                for (uint32_t i = 0; i < 128; i++) xr[blk * 128 + i] = (double)hx[blk * 128 + i];
+                cpu_fwht_f64(xr + blk * 128, 128);
+            }
+            for (uint32_t r = 0; r < rows; r++) {
+                for (uint32_t w = 0; w < wpr; w++) tr[r * wpr + w] = (r * 2654435761u) ^ (w * 2246822519u);
+                double acc = 0.0;
+                for (uint32_t blk = 0; blk < blocks; blk++) {
+                    sc[r * blocks + blk] = 0.15f + 0.03f * (float)((r + blk) % 3);
+                    for (uint32_t lp = 0; lp < 64; lp++) {
+                        uint32_t pair = blk * 64 + lp;
+                        uint32_t bit = pair * bits_x2 - (pair & 1u);
+                        uint32_t w = bit >> 5, sh = bit & 31u;
+                        uint32_t st = tr[r * wpr + w] >> sh;
+                        if (sh > 20u) st |= tr[r * wpr + w + 1] << (32u - sh);
+                        uint32_t packed = (((st & 4095u) * mult) & 0x8fff8fffu) | 0x30003000u;
+                        double h0 = half_bits_to_f64((uint16_t)(packed & 0xFFFFu));
+                        double h1 = half_bits_to_f64((uint16_t)((packed >> 16) & 0xFFFFu));
+                        double w0 = (h0 - (double)mu0) * (double)inv_sd0 * (double)sc[r * blocks + blk];
+                        double w1 = (h1 - (double)mu1) * (double)inv_sd1 * (double)sc[r * blocks + blk];
+                        acc += w0 * xr[blk * 128 + lp * 2] + w1 * xr[blk * 128 + lp * 2 + 1];
+                    }
+                }
+                ref_y[r] = acc;
+            }
+            free(xr);
+            id<MTLBuffer> btr = [ctx->device newBufferWithBytes:tr length:(size_t)rows * wpr * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bsc = [ctx->device newBufferWithBytes:sc length:(size_t)rows * blocks * sizeof(float) options:MTLResourceStorageModeShared];
+            struct { uint32_t rows; uint32_t cols; uint32_t bits_x2; uint32_t wpr; uint32_t mult; float mu0; float mu1; float inv_sd0; float inv_sd1; } params = {
+                rows, cols, bits_x2, wpr, mult, mu0, mu1, inv_sd0, inv_sd1
+            };
+            t0 = mach_absolute_time();
+            [enc setComputePipelineState:ctx->pso_jangt];
+            [enc setBuffer:btr offset:0 atIndex:0];
+            [enc setBuffer:bsc offset:0 atIndex:1];
+            [enc setBuffer:bx offset:0 atIndex:2];
+            [enc setBuffer:by offset:0 atIndex:3];
+            [enc setBytes:&params length:sizeof(params) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            free(tr); free(sc);
+        } else if (format_id == 5 || format_id == 6) {
+            // OCP MXFP4 (format_id=5, g32 UE8M0) or NVIDIA NVFP4 (format_id=6, g16 E4M3 + FP32 global)
+            static const double kE2M1[16] = {
+                0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+               -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0
+            };
+            uint32_t is_nv = (format_id == 6) ? 1u : 0u;
+            uint32_t gs = is_nv ? 16u : 32u;
+            uint32_t gpr = cols / gs;
+            float gscale = is_nv ? 0.25f : 1.0f;
+            uint8_t *wp = (uint8_t *)malloc((size_t)rows * (cols / 2));
+            uint8_t *sc = (uint8_t *)malloc((size_t)rows * gpr);
+            for (uint32_t r = 0; r < rows; r++) {
+                for (uint32_t g = 0; g < gpr; g++) {
+                    sc[r * gpr + g] = is_nv ? (uint8_t)(0x30u + ((r + g) % 16u)) : (uint8_t)(124u + ((r + g) % 6u));
+                }
+                double acc = 0.0;
+                for (uint32_t c = 0; c < cols; c += 2) {
+                    uint8_t n0 = (uint8_t)((r * 7u + c * 3u) & 0x0Fu);
+                    uint8_t n1 = (uint8_t)((r * 5u + (c + 1u) * 11u) & 0x0Fu);
+                    wp[r * (cols / 2) + (c / 2)] = (uint8_t)(n0 | (n1 << 4));
+                    uint8_t sb0 = sc[r * gpr + (c / gs)];
+                    uint8_t sb1 = sc[r * gpr + ((c + 1u) / gs)];
+                    double s0 = is_nv
+                        ? ((1.0 + (double)(sb0 & 7u) / 8.0) * ldexp(1.0, (int)((sb0 >> 3) & 15u) - 7) * (double)gscale)
+                        : ldexp(1.0, (int)sb0 - 127);
+                    double s1 = is_nv
+                        ? ((1.0 + (double)(sb1 & 7u) / 8.0) * ldexp(1.0, (int)((sb1 >> 3) & 15u) - 7) * (double)gscale)
+                        : ldexp(1.0, (int)sb1 - 127);
+                    acc += kE2M1[n0] * s0 * (double)hx[c] + kE2M1[n1] * s1 * (double)hx[c + 1u];
+                }
+                ref_y[r] = acc;
+            }
+            id<MTLBuffer> bwp = [ctx->device newBufferWithBytes:wp length:(size_t)rows * (cols / 2) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bsc = [ctx->device newBufferWithBytes:sc length:(size_t)rows * gpr options:MTLResourceStorageModeShared];
+            struct { uint32_t rows; uint32_t cols; uint32_t is_nv; float gscale; } params = { rows, cols, is_nv, gscale };
+            t0 = mach_absolute_time();
+            [enc setComputePipelineState:ctx->pso_microfp4];
+            [enc setBuffer:bwp offset:0 atIndex:0];
+            [enc setBuffer:bsc offset:0 atIndex:1];
+            [enc setBuffer:bx offset:0 atIndex:2];
+            [enc setBuffer:by offset:0 atIndex:3];
+            [enc setBytes:&params length:sizeof(params) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            free(wp); free(sc);
+        } else if (format_id == 7) {
+            // Native GGUF Q4_0 (18 bytes per 32 weights)
+            uint32_t nblk = cols / 32u;
+            size_t total_bytes = (size_t)rows * nblk * 18u;
+            uint8_t *blks = (uint8_t *)malloc(total_bytes);
+            for (uint32_t r = 0; r < rows; r++) {
+                double acc = 0.0;
+                for (uint32_t b = 0; b < nblk; b++) {
+                    uint8_t *bp = blks + ((size_t)r * nblk + b) * 18u;
+                    uint16_t dbits = f32_to_half_bits(0.06f + 0.01f * (float)((r + b) % 5));
+                    bp[0] = (uint8_t)(dbits & 0xFFu);
+                    bp[1] = (uint8_t)((dbits >> 8) & 0xFFu);
+                    double d = half_bits_to_f64(dbits);
+                    for (uint32_t j = 0; j < 16; j++) {
+                        uint8_t lo = (uint8_t)((r * 3u + b * 7u + j) & 0x0Fu);
+                        uint8_t hi = (uint8_t)((r * 5u + b * 11u + j + 3u) & 0x0Fu);
+                        bp[2 + j] = (uint8_t)(lo | (hi << 4));
+                        acc += (double)((int)lo - 8) * d * (double)hx[b * 32 + j];
+                        acc += (double)((int)hi - 8) * d * (double)hx[b * 32 + 16 + j];
+                    }
+                }
+                ref_y[r] = acc;
+            }
+            id<MTLBuffer> bblks = [ctx->device newBufferWithBytes:blks length:total_bytes options:MTLResourceStorageModeShared];
+            struct { uint32_t rows; uint32_t cols; } params = { rows, cols };
+            t0 = mach_absolute_time();
+            [enc setComputePipelineState:ctx->pso_gguf_q4];
+            [enc setBuffer:bblks offset:0 atIndex:0];
+            [enc setBuffer:bx offset:0 atIndex:1];
+            [enc setBuffer:by offset:0 atIndex:2];
+            [enc setBytes:&params length:sizeof(params) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            free(blks);
+        } else if (format_id == 8) {
+            // EXL3 MUL1 Trellis H128
+            uint32_t blocks = cols / 128u;
+            uint16_t *st = (uint16_t *)malloc((size_t)rows * cols * sizeof(uint16_t));
+            float *sc = (float *)malloc((size_t)rows * blocks * sizeof(float));
+            double *xr = (double *)malloc(cols * sizeof(double));
+            for (uint32_t blk = 0; blk < blocks; blk++) {
+                for (uint32_t i = 0; i < 128; i++) xr[blk * 128 + i] = (double)hx[blk * 128 + i];
+                cpu_fwht_f64(xr + blk * 128, 128);
+            }
+            for (uint32_t r = 0; r < rows; r++) {
+                double acc = 0.0;
+                for (uint32_t blk = 0; blk < blocks; blk++) {
+                    sc[r * blocks + blk] = 0.2f + 0.04f * (float)((r + blk) % 4);
+                    for (uint32_t i = 0; i < 128; i++) {
+                        uint32_t c = blk * 128 + i;
+                        uint16_t code = (uint16_t)((r * 997u + c * 313u) & 0xFFFFu);
+                        st[r * cols + c] = code;
+                        uint32_t h = (uint32_t)code * 0x83dcd12du;
+                        int s4 = (int)(h & 0xFFu) + (int)((h >> 8) & 0xFFu) + (int)((h >> 16) & 0xFFu) + (int)((h >> 24) & 0xFFu) - 508;
+                        acc += ((double)s4 / 256.0) * (double)sc[r * blocks + blk] * xr[c];
+                    }
+                }
+                ref_y[r] = acc;
+            }
+            free(xr);
+            id<MTLBuffer> bst = [ctx->device newBufferWithBytes:st length:(size_t)rows * cols * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bsc = [ctx->device newBufferWithBytes:sc length:(size_t)rows * blocks * sizeof(float) options:MTLResourceStorageModeShared];
+            struct { uint32_t rows; uint32_t cols; } params = { rows, cols };
+            t0 = mach_absolute_time();
+            [enc setComputePipelineState:ctx->pso_exl3];
+            [enc setBuffer:bst offset:0 atIndex:0];
+            [enc setBuffer:bsc offset:0 atIndex:1];
+            [enc setBuffer:bx offset:0 atIndex:2];
+            [enc setBuffer:by offset:0 atIndex:3];
+            [enc setBytes:&params length:sizeof(params) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            free(st); free(sc);
+        } else {
+            [enc endEncoding];
+            free(hx); free(ref_y);
+            return BE_ERR_INVALID_ARG;
+        }
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        t1 = mach_absolute_time();
+
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            free(hx); free(ref_y);
+            out_probe->status = BE_ERR_DISPATCH_FAILED;
+            return BE_ERR_DISPATCH_FAILED;
+        }
+
+        const float *gy = (const float *)by.contents;
+        double max_err = 0.0;
+        for (uint32_t r = 0; r < rows; r++) {
+            double err = fabs((double)gy[r] - ref_y[r]);
+            if (err > max_err) max_err = err;
+        }
+        free(hx); free(ref_y);
+
+        out_probe->status = BE_OK;
+        out_probe->max_abs_err = max_err;
+        out_probe->elapsed_us = mach_elapsed_us(t0, t1);
+    }
+    return BE_OK;
+}
+
+int32_t be_metal_moe_route_verify(
+    uint32_t num_experts, uint32_t top_k, uint32_t use_sigmoid, be_kernel_probe_t *out_probe)
+{
+    if (!out_probe || num_experts == 0 || num_experts > 512 || top_k == 0 || top_k > num_experts) {
+        return BE_ERR_INVALID_ARG;
+    }
+    memset(out_probe, 0, sizeof(*out_probe));
+    out_probe->elements = top_k;
+
+    @autoreleasepool {
+        MetalSingleton *ctx = be_metal_ctx();
+        if (ctx->init_status != BE_OK) { out_probe->status = ctx->init_status; return ctx->init_status; }
+
+        float *logits = (float *)malloc(num_experts * sizeof(float));
+        float *bias = (float *)malloc(num_experts * sizeof(float));
+        for (uint32_t i = 0; i < num_experts; i++) {
+            logits[i] = sinf((float)i * 0.37f + 0.1f) * 3.0f;
+            bias[i] = cosf((float)i * 0.23f) * 0.15f;
+        }
+        float rscale = use_sigmoid ? 1.5f : 1.0f;
+
+        id<MTLBuffer> bl = [ctx->device newBufferWithBytes:logits length:num_experts * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb = [ctx->device newBufferWithBytes:bias length:num_experts * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bids = [ctx->device newBufferWithLength:top_k * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bw = [ctx->device newBufferWithLength:top_k * sizeof(float) options:MTLResourceStorageModeShared];
+
+        struct { uint32_t n; uint32_t k; uint32_t sig; float rs; } params = { num_experts, top_k, use_sigmoid, rscale };
+        uint64_t t0 = mach_absolute_time();
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx->pso_moe_route];
+        [enc setBuffer:bl offset:0 atIndex:0];
+        [enc setBuffer:bb offset:0 atIndex:1];
+        [enc setBuffer:bids offset:0 atIndex:2];
+        [enc setBuffer:bw offset:0 atIndex:3];
+        [enc setBytes:&params length:sizeof(params) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        uint64_t t1 = mach_absolute_time();
+
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            free(logits); free(bias);
+            out_probe->status = BE_ERR_DISPATCH_FAILED;
+            return BE_ERR_DISPATCH_FAILED;
+        }
+
+        // CPU FP64 reference
+        double scores[512], sel[512];
+        if (use_sigmoid) {
+            for (uint32_t i = 0; i < num_experts; i++) {
+                scores[i] = 1.0 / (1.0 + exp(-(double)logits[i]));
+                sel[i] = scores[i] + (double)bias[i];
+            }
+        } else {
+            double mx = -INFINITY;
+            for (uint32_t i = 0; i < num_experts; i++) if ((double)logits[i] > mx) mx = (double)logits[i];
+            double s = 0.0;
+            for (uint32_t i = 0; i < num_experts; i++) { scores[i] = exp((double)logits[i] - mx); s += scores[i]; }
+            for (uint32_t i = 0; i < num_experts; i++) { scores[i] /= s; sel[i] = scores[i]; }
+        }
+        uint32_t ref_ids[64];
+        double ref_w[64];
+        double wsum = 0.0;
+        for (uint32_t k = 0; k < top_k; k++) {
+            uint32_t bi = 0; double bv = -INFINITY;
+            for (uint32_t i = 0; i < num_experts; i++) if (sel[i] > bv) { bv = sel[i]; bi = i; }
+            sel[bi] = -INFINITY;
+            ref_ids[k] = bi;
+            ref_w[k] = scores[bi];
+            wsum += scores[bi];
+        }
+        for (uint32_t k = 0; k < top_k; k++) ref_w[k] *= ((double)rscale / wsum);
+
+        const uint32_t *gids = (const uint32_t *)bids.contents;
+        const float *gw = (const float *)bw.contents;
+        double max_err = 0.0;
+        for (uint32_t k = 0; k < top_k; k++) {
+            if (gids[k] != ref_ids[k]) max_err = 1.0;
+            double err = fabs((double)gw[k] - ref_w[k]);
+            if (err > max_err) max_err = err;
+        }
+        free(logits); free(bias);
+
+        out_probe->status = BE_OK;
+        out_probe->max_abs_err = max_err;
+        out_probe->elapsed_us = mach_elapsed_us(t0, t1);
+    }
+    return BE_OK;
+}
+
+int32_t be_metal_arena_pread_verify(
+    const uint8_t *path_bytes, size_t path_len, uint64_t expected_fnv1a, be_kernel_probe_t *out_probe)
+{
+    if (!path_bytes || path_len == 0 || path_len >= 1024 || !out_probe) return BE_ERR_INVALID_ARG;
+    memset(out_probe, 0, sizeof(*out_probe));
+
+    char path[1024];
+    memcpy(path, path_bytes, path_len);
+    path[path_len] = '\0';
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { out_probe->status = BE_ERR_IO_FAILED; return BE_ERR_IO_FAILED; }
+    // Zero-page-cache direct arena read (no mmap, no unified memory bloat)
+    (void)fcntl(fd, F_NOCACHE, 1);
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        out_probe->status = BE_ERR_IO_FAILED;
+        return BE_ERR_IO_FAILED;
+    }
+    size_t fsize = (size_t)st.st_size;
+    out_probe->elements = (uint32_t)fsize;
+
+    @autoreleasepool {
+        MetalSingleton *ctx = be_metal_ctx();
+        if (ctx->init_status != BE_OK) { close(fd); out_probe->status = ctx->init_status; return ctx->init_status; }
+
+        id<MTLBuffer> arena = [ctx->device newBufferWithLength:fsize options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bhash = [ctx->device newBufferWithLength:sizeof(uint64_t) options:MTLResourceStorageModeShared];
+        if (!arena || !bhash) { close(fd); out_probe->status = BE_ERR_ALLOC_FAILED; return BE_ERR_ALLOC_FAILED; }
+
+        uint8_t *dst = (uint8_t *)arena.contents;
+        size_t done = 0;
+        while (done < fsize) {
+            ssize_t r = pread(fd, dst + done, fsize - done, (off_t)done);
+            if (r <= 0) { close(fd); out_probe->status = BE_ERR_IO_FAILED; return BE_ERR_IO_FAILED; }
+            done += (size_t)r;
+        }
+        close(fd);
+
+        struct { uint32_t len; } params = { (uint32_t)fsize };
+        uint64_t t0 = mach_absolute_time();
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx->pso_arena_hash];
+        [enc setBuffer:arena offset:0 atIndex:0];
+        [enc setBuffer:bhash offset:0 atIndex:1];
+        [enc setBytes:&params length:sizeof(params) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        uint64_t t1 = mach_absolute_time();
+        if (cb.status != MTLCommandBufferStatusCompleted) { out_probe->status = BE_ERR_DISPATCH_FAILED; return BE_ERR_DISPATCH_FAILED; }
+
+        uint64_t got_hash = *(const uint64_t *)bhash.contents;
+        out_probe->status = (got_hash == expected_fnv1a) ? BE_OK : BE_ERR_INTERNAL;
+        out_probe->max_abs_err = (got_hash == expected_fnv1a) ? 0.0 : 1.0;
+        out_probe->elapsed_us = mach_elapsed_us(t0, t1);
+        return out_probe->status;
+    }
 }

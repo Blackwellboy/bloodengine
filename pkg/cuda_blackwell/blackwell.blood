@@ -9,8 +9,44 @@ pub enum BlackwellSku {
     HgxB300,
     /// NVIDIA B200 / HGX B200 (sm_100a, 192 GB HBM3e @ 8.0 TB/s, NVLink 5.0).
     HgxB200,
-    /// NVIDIA RTX PRO 6000 Blackwell (sm_120a, 188 SMs, 96 GB GDDR7 @ 1,792 GB/s, PCIe Gen5 x16 P2P).
+    /// NVIDIA RTX PRO 6000 Blackwell (sm_120a, 188 SMs, 96 GB discrete GDDR7 @ 1,792 GB/s, PCIe Gen5 x16 P2P).
     RtxPro6000,
+}
+
+/// Memory residency model — strictly distinguishes discrete GDDR7/HBM3e from coherent NVLink-C2C / UMA.
+/// Never run UMA pointer/zero-copy assumptions on discrete RTX PRO 6000 GDDR7!
+@derive(Copy, Eq, Show)
+pub enum BlackwellMemoryModel {
+    /// Coherent HBM3e + Grace LPDDR5X over 900 GB/s NVLink-C2C (DGX Station GB300).
+    CoherentHbm3eNvLinkC2C,
+    /// Discrete HBM3e + explicit pinned host DMA (HGX B300 / B200).
+    DiscreteHbm3e,
+    /// Discrete 96 GB GDDR7 + explicit pinned PCIe Gen5 DMA / HostMapped overflow (RTX PRO 6000).
+    DiscreteGddr7Pcie,
+}
+
+/// Kernel ISA dispatch path selected per physical GPU (supports heterogeneous B300 + RTX PRO hosts!).
+@derive(Copy, Eq, Show)
+pub enum BlackwellKernelIsa {
+    /// Datacenter Blackwell `sm_100a` / `sm_103a`: 5th-gen `tcgen05` + TMEM + 2-CTA cluster MMA.
+    Tcgen05Tmem,
+    /// Workstation Blackwell `sm_120a`: warp-level `OMMA.SF`/`QMMA.SF`/`IMMA`/`HMMA` + Split-K for 188 SMs (NO tcgen05/TMEM).
+    Sm120aWorkstation,
+}
+
+pub fn BlackwellSku.memory_model(sku: BlackwellSku) -> BlackwellMemoryModel {
+    match sku {
+        .DgxStationGb300 => .CoherentHbm3eNvLinkC2C,
+        .HgxB300 | .HgxB200 => .DiscreteHbm3e,
+        .RtxPro6000 => .DiscreteGddr7Pcie,
+    }
+}
+
+pub fn BlackwellSku.kernel_isa(sku: BlackwellSku) -> BlackwellKernelIsa {
+    match sku {
+        .DgxStationGb300 | .HgxB300 | .HgxB200 => .Tcgen05Tmem,
+        .RtxPro6000 => .Sm120aWorkstation,
+    }
 }
 
 @repr(C)
@@ -45,8 +81,11 @@ pub struct BlackwellKernelProbe {
 
 @derive(Show)
 pub struct BlackwellDeviceInfo {
+    pub device_index: u32,
     pub available: bool,
     pub sku: Option<BlackwellSku>,
+    pub memory_model: Option<BlackwellMemoryModel>,
+    pub kernel_isa: Option<BlackwellKernelIsa>,
     pub device_count: u32,
     pub name: str,
     pub arch: str,
@@ -115,7 +154,6 @@ pub fn plan_h128_moe_sharding(
         }
     }
 
-    // Distribute exact H128 blocks across ranks (e.g. 18 blocks over 4 ranks -> 5, 5, 4, 4 -> 640, 640, 512, 512)
     if intermediate_size % 128 == 0 {
         let total_blocks = intermediate_size / 128
         let base_blocks = total_blocks / tp
@@ -133,7 +171,6 @@ pub fn plan_h128_moe_sharding(
         }
     }
 
-    // Fallback: hybrid EP if expert count divides cleanly, else uniform split
     let per = intermediate_size / tp
     ShardingLayout {
         strategy: .UniformTp,
@@ -149,6 +186,8 @@ pub fn plan_h128_moe_sharding(
 @derive(Copy, Eq, Show)
 pub struct BlackwellPlacementPlan {
     pub sku: BlackwellSku,
+    pub memory_model: BlackwellMemoryModel,
+    pub kernel_isa: BlackwellKernelIsa,
     pub gpu_count: u32,
     pub pin_embed_in_host: bool,
     pub pin_vision_in_host: bool,
@@ -179,7 +218,6 @@ pub fn plan_blackwell_placement(
         0
     }
     let pin_cold = overflow > 0
-    // Pin 203 GB Engram in Host RAM / Grace LPDDR5X when >= 256 GiB host RAM is available
     let engram_ram = has_engram_200g && host_ram_gib >= 256
     let use_nvlink = match sku {
         .HgxB300 | .HgxB200 => gpus > 1,
@@ -187,14 +225,12 @@ pub fn plan_blackwell_placement(
         .RtxPro6000 => false,
     }
     let use_pcie = (sku == .RtxPro6000) && (gpus > 1)
-    // Saturate 160-188 SMs during M=1..8 sparse attention decode via Split-K
-    let split_k: u32 = match sku {
-        .RtxPro6000 => 16,
-        .DgxStationGb300 | .HgxB300 | .HgxB200 => 16,
-    }
+    let split_k: u32 = 16
 
     BlackwellPlacementPlan {
         sku: sku,
+        memory_model: sku.memory_model(),
+        kernel_isa: sku.kernel_isa(),
         gpu_count: gpus,
         pin_embed_in_host: pin_cold,
         pin_vision_in_host: pin_cold,
@@ -206,8 +242,40 @@ pub fn plan_blackwell_placement(
     }
 }
 
+/// Heterogeneous multi-GPU host routing summary (e.g. DGX Station carrying BOTH B300 sm_103a
+/// HBM3e and discrete RTX PRO 6000 sm_120a GDDR7 GPUs). Ensures tensor-parallel groups never mix
+/// incompatible ISAs (`tcgen05` vs `sm_120a`) or incompatible memory models unknowingly.
+@derive(Copy, Eq, Show)
+pub struct HeterogeneousPoolSummary {
+    pub total_gpus: u32,
+    pub dc_blackwell_count: u32,
+    pub rtx_pro_count: u32,
+    pub is_heterogeneous: bool,
+    pub require_separate_tp_groups: bool,
+}
+
+pub fn classify_heterogeneous_pool(skus: [BlackwellSku]) -> HeterogeneousPoolSummary {
+    let dc: u32 = 0
+    let rtx: u32 = 0
+    for s in skus {
+        match s.kernel_isa() {
+            .Tcgen05Tmem => { dc += 1 },
+            .Sm120aWorkstation => { rtx += 1 },
+        }
+    }
+    let het = dc > 0 && rtx > 0
+    HeterogeneousPoolSummary {
+        total_gpus: dc + rtx,
+        dc_blackwell_count: dc,
+        rtx_pro_count: rtx,
+        is_heterogeneous: het,
+        require_separate_tp_groups: het,
+    }
+}
+
 pub extern service BlackwellSys {
     fn probe(mut info: RawBlackwellInfo) -> i32 = "be_blackwell_probe"
+    fn probe_index(device_index: u32, mut info: RawBlackwellInfo) -> i32 = "be_blackwell_probe_index"
     fn rmsnorm_f32(
         x: [f32],
         weight: [f32],
@@ -247,9 +315,54 @@ pub fn classify_sku(major: u32, minor: u32, unified_or_c2c: bool, device_count: 
     .None
 }
 
-/// Probe host for DGX Station GB300 / B300 / B200 / RTX PRO 6000 Blackwell GPUs.
-pub fn probe_device() -> BlackwellDeviceInfo needs { BlackwellSys } {
-    let raw = RawBlackwellInfo {
+priv fn parse_device_info(index: u32, rc: i32, raw: RawBlackwellInfo) -> BlackwellDeviceInfo {
+    if rc != 0 || raw.available == 0 {
+        return BlackwellDeviceInfo {
+            device_index: index,
+            available: false,
+            sku: .None,
+            memory_model: .None,
+            kernel_isa: .None,
+            device_count: 0,
+            name: "unavailable",
+            arch: "",
+            sm_count: 0,
+            has_tcgen05_tmem: false,
+            has_nvlink_c2c: false,
+            vram_bytes_per_gpu: 0,
+            host_ram_bytes: 0,
+            feature_flags: 0,
+        }
+    }
+    let sku = classify_sku(raw.compute_major, raw.compute_minor, raw.unified_memory != 0, raw.device_count)
+    let mem_model: Option<BlackwellMemoryModel> = match sku {
+        .Some(s) => .Some(s.memory_model()),
+        .None => .None,
+    }
+    let k_isa: Option<BlackwellKernelIsa> = match sku {
+        .Some(s) => .Some(s.kernel_isa()),
+        .None => .None,
+    }
+    BlackwellDeviceInfo {
+        device_index: index,
+        available: true,
+        sku: sku,
+        memory_model: mem_model,
+        kernel_isa: k_isa,
+        device_count: raw.device_count,
+        name: decode_utf8(raw.name, raw.name_len),
+        arch: decode_utf8(raw.arch, raw.arch_len),
+        sm_count: raw.sm_or_core_count,
+        has_tcgen05_tmem: (raw.feature_flags & (1u64 << 5)) != 0,
+        has_nvlink_c2c: (raw.feature_flags & (1u64 << 9)) != 0,
+        vram_bytes_per_gpu: raw.vram_bytes,
+        host_ram_bytes: raw.host_ram_bytes,
+        feature_flags: raw.feature_flags,
+    }
+}
+
+priv fn zero_raw() -> RawBlackwellInfo {
+    RawBlackwellInfo {
         abi_version: 0,
         backend_kind: 0,
         available: 0,
@@ -268,34 +381,30 @@ pub fn probe_device() -> BlackwellDeviceInfo needs { BlackwellSys } {
         name: [0u8; 128],
         arch: [0u8; 64],
     }
+}
+
+/// Probe primary Blackwell GPU (`device 0`).
+pub fn probe_device() -> BlackwellDeviceInfo needs { BlackwellSys } {
+    let raw = zero_raw()
     let rc = BlackwellSys.probe(mut raw)
-    if rc != 0 || raw.available == 0 {
-        return BlackwellDeviceInfo {
-            available: false,
-            sku: .None,
-            device_count: 0,
-            name: "unavailable",
-            arch: "",
-            sm_count: 0,
-            has_tcgen05_tmem: false,
-            has_nvlink_c2c: false,
-            vram_bytes_per_gpu: 0,
-            host_ram_bytes: 0,
-            feature_flags: 0,
+    parse_device_info(0u32, rc, raw)
+}
+
+/// Probe ALL visible Blackwell GPUs independently (required for heterogeneous B300 + RTX PRO 6000 nodes).
+pub fn probe_all_devices() -> Vec<BlackwellDeviceInfo> needs { BlackwellSys } {
+    let first = probe_device()
+    if !first.available || first.device_count == 0 {
+        return []
+    }
+    let count = if first.device_count > 16 { 16u32 } else { first.device_count }
+    let out: Vec<BlackwellDeviceInfo> = [first]
+    for idx in 1..count {
+        let raw = zero_raw()
+        let rc = BlackwellSys.probe_index(idx, mut raw)
+        let dev = parse_device_info(idx, rc, raw)
+        if dev.available {
+            out.push(dev)
         }
     }
-    let sku = classify_sku(raw.compute_major, raw.compute_minor, raw.unified_memory != 0, raw.device_count)
-    BlackwellDeviceInfo {
-        available: true,
-        sku: sku,
-        device_count: raw.device_count,
-        name: decode_utf8(raw.name, raw.name_len),
-        arch: decode_utf8(raw.arch, raw.arch_len),
-        sm_count: raw.sm_or_core_count,
-        has_tcgen05_tmem: (raw.feature_flags & (1u64 << 5)) != 0,
-        has_nvlink_c2c: (raw.feature_flags & (1u64 << 9)) != 0,
-        vram_bytes_per_gpu: raw.vram_bytes,
-        host_ram_bytes: raw.host_ram_bytes,
-        feature_flags: raw.feature_flags,
-    }
+    out
 }

@@ -8,6 +8,7 @@ extern "C" {
 #endif
 
 int32_t be_blackwell_probe(be_device_info_t *out_info);
+int32_t be_blackwell_probe_index(uint32_t device_index, be_device_info_t *out_info);
 
 int32_t be_blackwell_rmsnorm_f32(
     const float *x,

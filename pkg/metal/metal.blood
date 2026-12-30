@@ -1,6 +1,6 @@
 namespace bloodengine.metal
 
-/// C ABI layout matching `be_device_info_t` in `native/include/bloodengine_abi.h`.
+/// C ABI layout matching `be_device_info_t` in `native/bloodengine_abi.h`.
 @repr(C)
 pub struct RawDeviceInfo {
     pub abi_version: u32,
@@ -46,6 +46,46 @@ pub struct MetalDeviceInfo {
     pub feature_flags: u64,
 }
 
+/// Quantized GEMV format verified directly on Apple Silicon Metal GPU.
+@derive(Copy, Eq, Show)
+pub enum MetalQuantKernel {
+    Affine4G64,
+    Affine6G64,
+    JangH3H32,
+    JangT25H128,
+    OcpMxFp4,
+    NvidiaNvFp4,
+    GgufQ4_0,
+    Exl3Mul1H128,
+}
+
+priv fn quant_format_id(k: MetalQuantKernel) -> u32 {
+    match k {
+        .Affine4G64 => 1,
+        .Affine6G64 => 2,
+        .JangH3H32 => 3,
+        .JangT25H128 => 4,
+        .OcpMxFp4 => 5,
+        .NvidiaNvFp4 => 6,
+        .GgufQ4_0 => 7,
+        .Exl3Mul1H128 => 8,
+    }
+}
+
+/// RoPE layout convention.
+@derive(Copy, Eq, Show)
+pub enum RopeLayout {
+    NeoX,
+    Interleaved,
+}
+
+/// MoE router gating mode.
+@derive(Copy, Eq, Show)
+pub enum MoeRouterMode {
+    Softmax,
+    SigmoidWithBias,
+}
+
 /// Errors returned by the Metal native backend.
 @derive(Copy, Eq, Show)
 pub enum MetalError {
@@ -54,6 +94,7 @@ pub enum MetalError {
     CompileFailed,
     DispatchFailed,
     AllocFailed,
+    IoFailed,
     Internal { code: i32 },
 }
 
@@ -81,6 +122,41 @@ pub extern service MetalSys {
         mut out: [f32],
         mut probe: KernelProbe,
     ) -> i32 = "be_metal_swiglu_f32"
+    fn rope_f32(
+        x: [f32],
+        num_heads: u32,
+        head_dim: u32,
+        pos: u32,
+        theta: f32,
+        yarn_scale: f32,
+        interleaved: u32,
+        mut out: [f32],
+        mut probe: KernelProbe,
+    ) -> i32 = "be_metal_rope_f32"
+    fn q8_kv_sdpa_verify(
+        num_q_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        seq_len: u32,
+        mut probe: KernelProbe,
+    ) -> i32 = "be_metal_q8_kv_sdpa_verify"
+    fn quant_gemv_verify(
+        format_id: u32,
+        rows: u32,
+        cols: u32,
+        mut probe: KernelProbe,
+    ) -> i32 = "be_metal_quant_gemv_verify"
+    fn moe_route_verify(
+        num_experts: u32,
+        top_k: u32,
+        use_sigmoid: u32,
+        mut probe: KernelProbe,
+    ) -> i32 = "be_metal_moe_route_verify"
+    fn arena_pread_verify(
+        path_bytes: [u8],
+        expected_fnv1a: u64,
+        mut probe: KernelProbe,
+    ) -> i32 = "be_metal_arena_pread_verify"
 }
 
 priv fn decode_fixed_utf8(buf: [u8], len: u32) -> str {
@@ -103,6 +179,7 @@ priv fn map_status(rc: i32) -> MetalError {
         -4 => .AllocFailed,
         -5 => .CompileFailed,
         -6 => .DispatchFailed,
+        -8 => .IoFailed,
         _ => .Internal { code: rc },
     }
 }
@@ -192,6 +269,74 @@ pub fn run_gemv(w: [f32], x: [f32], rows: u32, cols: u32, mut y: [f32]) -> Kerne
 pub fn run_swiglu(gate: [f32], up: [f32], mut out: [f32]) -> KernelProbe needs { MetalSys } fails { MetalError } {
     let probe = zero_probe()
     let rc = MetalSys.swiglu_f32(gate, up, mut out, mut probe)
+    if rc != 0 {
+        fail map_status(rc)
+    }
+    probe
+}
+
+/// Dispatch live Metal NeoX/Interleaved RoPE (+ YaRN scale) kernel on Apple Silicon GPU.
+pub fn run_rope(
+    x: [f32],
+    num_heads: u32,
+    head_dim: u32,
+    pos: u32,
+    theta: f32,
+    yarn_scale: f32,
+    layout: RopeLayout,
+    mut out: [f32],
+) -> KernelProbe needs { MetalSys } fails { MetalError } {
+    let probe = zero_probe()
+    let inter: u32 = match layout {
+        .NeoX => 0,
+        .Interleaved => 1,
+    }
+    let rc = MetalSys.rope_f32(x, num_heads, head_dim, pos, theta, yarn_scale, inter, mut out, mut probe)
+    if rc != 0 {
+        fail map_status(rc)
+    }
+    probe
+}
+
+/// Verify Mac default INT8 (Q8_0) KV quantize + zero-dequant GQA SDPA decode on live Metal GPU.
+pub fn verify_q8_kv_sdpa(num_q_heads: u32, num_kv_heads: u32, head_dim: u32, seq_len: u32) -> KernelProbe needs { MetalSys } fails { MetalError } {
+    let probe = zero_probe()
+    let rc = MetalSys.q8_kv_sdpa_verify(num_q_heads, num_kv_heads, head_dim, seq_len, mut probe)
+    if rc != 0 {
+        fail map_status(rc)
+    }
+    probe
+}
+
+/// Verify quantized GEMV kernel (`Affine`, `JANGH`, `JANGT`, `MXFP4`, `NVFP4`, `GGUF Q4_0`, `EXL3`) vs CPU FP64.
+pub fn verify_quant_gemv(kernel: MetalQuantKernel, rows: u32, cols: u32) -> KernelProbe needs { MetalSys } fails { MetalError } {
+    let probe = zero_probe()
+    let rc = MetalSys.quant_gemv_verify(quant_format_id(kernel), rows, cols, mut probe)
+    if rc != 0 {
+        fail map_status(rc)
+    }
+    probe
+}
+
+/// Verify MoE Top-K router (Softmax or DeepSeek Sigmoid+Bias) vs CPU FP64 on live Metal GPU.
+pub fn verify_moe_router(num_experts: u32, top_k: u32, mode: MoeRouterMode) -> KernelProbe needs { MetalSys } fails { MetalError } {
+    let probe = zero_probe()
+    let sig: u32 = match mode {
+        .Softmax => 0,
+        .SigmoidWithBias => 1,
+    }
+    let rc = MetalSys.moe_route_verify(num_experts, top_k, sig, mut probe)
+    if rc != 0 {
+        fail map_status(rc)
+    }
+    probe
+}
+
+/// Verify zero-copy `pread` + `F_NOCACHE` disk-to-Metal-arena load via live GPU FNV-1a checksum.
+pub fn verify_arena_pread(path: str, expected_fnv1a: u64) -> KernelProbe needs { MetalSys } fails { MetalError } {
+    let probe = zero_probe()
+    let path_bytes = std.bytes.of_str(path)
+    let rc = MetalSys.arena_pread_verify(path_bytes, expected_fnv1a, mut probe)
     if rc != 0 {
         fail map_status(rc)
     }

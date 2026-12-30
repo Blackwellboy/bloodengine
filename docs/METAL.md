@@ -12,11 +12,13 @@
 ## Implemented Today (Live-Verified on Apple M5 Max)
 
 - **Native Objective-C + Metal bridge** (`pkg/metal/native/metal_bridge.m`) compiled directly by Blood's FFI pipeline (`frameworks: ["Metal", "Foundation"]`) with runtime MSL compilation (`newLibraryWithSource`).
+- **Optional upstream `ml-explore/mlx-c` bridge** (`pkg/metal/native/mlxc_bridge.c` + `pkg/metal/mlxc.blood`) loading `libmlxc.dylib` dynamically via `dlopen` when installed, with clean standalone fallback.
 - **Exact Metal 4 NAX detection:** Enforces `macos >= 26.2 && gpu_gen >= (arch.ends_with("p") ? 18 : 17)` so non-NAX Apple GPUs (M1–M4 and `g17p`) never silently execute invalid NAX dispatches.
+- **Mac Default `Q8_0` (`INT8`) KV Cache:** `be_q8_kv_quantize` + zero-dequant `be_q8_sdpa_decode` verified live against CPU FP64 at odd `seq_len = 137` (`GQA 8:2`, `head_dim = 128`).
 - **Live GPU compute kernels verified against CPU FP64 at unaligned shapes:**
-  - `be_rmsnorm_f32` (SIMD-32 two-stage reduction)
-  - `be_gemv_f32` (SIMD-32 row-parallel FMA matvec)
-  - `be_swiglu_f32` (fused `silu(gate) * up`)
+  - Core ops: `be_rmsnorm_f32`, `be_gemv_f32`, `be_swiglu_f32`, `be_rope_f32` (NeoX + Interleaved + YaRN).
+  - 8 Quantized GEMV codecs: `Affine 4-bit`, `Affine 6-bit`, `JANGH 3-bit H32` (OddCubicV2 + in-register SIMD-32 FWHT), `JANGT 2.5 bpw H128` (12-bit trellis + TG FWHT-128), `OCP MXFP4`, `NVIDIA NVFP4`, `GGUF Q4_0`, `EXL3 MUL1 H128`.
+  - MoE & Zero-Copy I/O: Softmax & DeepSeek Sigmoid+Bias Top-K routers (`384E top-6`), plus zero-copy `open()` + `fcntl(fd, F_NOCACHE, 1)` + `pread()` directly into an `MTLResourceStorageModeShared` unified Metal buffer verified via GPU FNV-1a checksum.
 - **Cross-OS buildability:** Non-macOS hosts link `native/metal_stub.c` cleanly so Linux CI checks and tests the full workspace.
 
 ## Full Engine Design Laws (Milestones M1–M5)

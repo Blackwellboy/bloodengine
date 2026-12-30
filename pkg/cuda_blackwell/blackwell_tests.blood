@@ -62,5 +62,25 @@ test "blackwell probe executes cleanly on any host" {
             assert info.sm_count == 0
             assert info.name == "unavailable"
         }
+        let all = probe_all_devices()
+        if info.available {
+            assert all.len() >= 1
+        } else {
+            assert all.is_empty()
+        }
     }
+}
+
+test "heterogeneous b300 plus rtx pro 6000 node separates tcgen05 and discrete gddr7 pools" {
+    let pool = classify_heterogeneous_pool([.DgxStationGb300, .RtxPro6000])
+    assert pool.total_gpus == 2
+    assert pool.dc_blackwell_count == 1
+    assert pool.rtx_pro_count == 1
+    assert pool.is_heterogeneous
+    assert pool.require_separate_tp_groups
+
+    assert BlackwellSku.DgxStationGb300.memory_model() == .CoherentHbm3eNvLinkC2C
+    assert BlackwellSku.DgxStationGb300.kernel_isa() == .Tcgen05Tmem
+    assert BlackwellSku.RtxPro6000.memory_model() == .DiscreteGddr7Pcie
+    assert BlackwellSku.RtxPro6000.kernel_isa() == .Sm120aWorkstation
 }

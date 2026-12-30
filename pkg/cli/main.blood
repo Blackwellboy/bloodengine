@@ -12,37 +12,51 @@ priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(std.bytes.of_str(line))?
 }
 
-/// Probe all three native backends (Metal, CUDA Spark, CUDA Blackwell) and format a crisp report.
+/// Probe all three native backends (Metal + optional mlx-c, CUDA Spark, and all Blackwell GPUs).
 pub fn format_discover_report() -> str needs {
     bloodengine.metal.MetalSys,
+    bloodengine.metal.MlxCSys,
     bloodengine.cuda.spark.SparkSys,
     bloodengine.cuda.blackwell.BlackwellSys,
 } {
     let m = bloodengine.metal.probe_device()
+    let mlxc = bloodengine.metal.probe_mlxc()
     let s = bloodengine.cuda.spark.probe_device()
-    let b = bloodengine.cuda.blackwell.probe_device()
+    let bw_devs = bloodengine.cuda.blackwell.probe_all_devices()
 
     let out = "BloodEngine Hardware Discovery\n"
     out.push("==============================\n")
 
     if m.available {
         let nax = if m.has_nax { "Metal 4 NAX" } else { "Metal 3" }
-        out.push("[1] Metal Engine:          READY  | ${m.name} (${m.arch}, gen=${m.gpu_gen}, ${nax}, working_set=${gib_text(m.working_set_bytes)}, ram=${gib_text(m.host_ram_bytes)})\n")
+        let mlx_tag = if mlxc.available { "mlx-c ${mlxc.version}" } else { "mlx-c: not loaded (native Metal standalone)" }
+        out.push("[1] Metal Engine:          READY  | ${m.name} (${m.arch}, gen=${m.gpu_gen}, ${nax}, default_kv=Q8_0 INT8, working_set=${gib_text(m.working_set_bytes)}, ram=${gib_text(m.host_ram_bytes)})\n")
+        out.push("                           MLX-C  | ${mlx_tag}\n")
     } else {
         out.push("[1] Metal Engine:          unavailable on this host\n")
     }
 
     if s.available {
         let latch = if s.rtcsync_latch_suspected { " WARNING: rtcsync 611MHz latch!" } else { "" }
-        out.push("[2] CUDA Spark (GB10):     READY  | ${s.name} (${s.arch}, ${s.sm_count} SMs, uma=${gib_text(s.uma_bytes)}, clk=${s.current_clock_mhz}MHz)${latch}\n")
+        out.push("[2] CUDA Spark (GB10):     READY  | ${s.name} (${s.arch}, ${s.sm_count} SMs, default_kv=FP8 E4M3, uma=${gib_text(s.uma_bytes)}, clk=${s.current_clock_mhz}MHz)${latch}\n")
     } else {
         out.push("[2] CUDA Spark (GB10):     unavailable on this host\n")
     }
 
-    if b.available {
-        out.push("[3] CUDA Blackwell:        READY  | ${b.device_count}x ${b.name} (${b.arch}, ${b.sm_count} SMs, vram=${gib_text(b.vram_bytes_per_gpu)}/GPU, host=${gib_text(b.host_ram_bytes)})\n")
-    } else {
+    if bw_devs.is_empty() {
         out.push("[3] CUDA Blackwell:        unavailable on this host\n")
+    } else {
+        let skus: Vec<bloodengine.cuda.blackwell.BlackwellSku> = []
+        for dev in bw_devs {
+            if dev.sku is .Some(sk) {
+                skus.push(sk)
+            }
+            out.push("[3] CUDA Blackwell [gpu${dev.device_index}]: READY  | ${dev.name} (${dev.arch}, ${dev.sm_count} SMs, default_kv=FP8 E4M3, vram=${gib_text(dev.vram_bytes_per_gpu)}, isa=${dev.kernel_isa}, mem=${dev.memory_model})\n")
+        }
+        let summary = bloodengine.cuda.blackwell.classify_heterogeneous_pool(skus)
+        if summary.is_heterogeneous {
+            out.push("                           NOTE   | Heterogeneous Blackwell pool detected (${summary.dc_blackwell_count}x tcgen05 HBM3e + ${summary.rtx_pro_count}x discrete sm_120a GDDR7 — keep TP groups isolated!)\n")
+        }
     }
 
     out
@@ -80,6 +94,37 @@ pub fn format_roofline_table() -> str {
     out
 }
 
+/// Format backend KV policy, sharding, and SpecDec plan for a parsed ModelConfig.
+pub fn format_model_plan(cfg: bloodengine.core.ModelConfig) -> str {
+    let single = bloodengine.core.ParallelPlan.single()
+    let tp4_dcp4 = bloodengine.core.ParallelPlan {
+        tp_size: 4,
+        dp_prefill: 1,
+        dcp_size: 4,
+        ep_size: 1,
+        fabric: .RoceV2Ring,
+    }
+    let kv_metal = bloodengine.runtime.select_kv_plan(.Metal, cfg, single, 32768, .Auto)
+    let kv_spark = bloodengine.runtime.select_kv_plan(.CudaSpark, cfg, tp4_dcp4, 32768, .Auto)
+    let kv_bw = bloodengine.runtime.select_kv_plan(.CudaBlackwell, cfg, single, 32768, .Auto)
+
+    let out = "BloodEngine Model Execution Plan\n"
+    out.push("================================\n")
+    out.push("Model:   type=${cfg.model_type}, family=${cfg.family}, layers=${cfg.num_hidden_layers}, hidden=${cfg.hidden_size}, vocab=${cfg.vocab_size}\n")
+    out.push("MoE/MLA: moe=${cfg.is_moe()} (${cfg.num_routed_experts}E top-${cfg.num_experts_per_tok}, inter=${cfg.moe_intermediate_size}), mla=${cfg.is_mla()} (kv_lora=${cfg.kv_lora_rank}), ssm=${cfg.has_recurrent_ssm()}\n")
+    out.push("KV Plan [Metal]:          ${kv_metal.precision} (${kv_metal.reason})\n")
+    out.push("KV Plan [CUDA Spark]:     ${kv_spark.precision} (${kv_spark.reason})\n")
+    out.push("KV Plan [CUDA Blackwell]: ${kv_bw.precision} (${kv_bw.reason})\n")
+
+    if cfg.is_moe() && cfg.moe_intermediate_size > 0 {
+        let sh = bloodengine.cuda.blackwell.plan_h128_moe_sharding(cfg.moe_intermediate_size, cfg.num_routed_experts, 4, false)
+        out.push("TP=4 H128 Sharding:       ${sh.strategy} (h128_aligned=${sh.h128_aligned})\n")
+    }
+    let head_mode = bloodengine.runtime.select_verify_lm_head_mode(.Affine { bits: 6, group_size: 64 }, cfg.vocab_size)
+    out.push("SpecDec Verify Head:      ${head_mode} (Rule-0 Adaptive, zero hard depth caps)\n")
+    out
+}
+
 priv fn run_selftest() -> u8 needs {
     std.sys.Stdio,
     bloodengine.metal.MetalSys,
@@ -90,7 +135,7 @@ priv fn run_selftest() -> u8 needs {
         return 0u8
     }
 
-    write_line("Running live Apple Silicon Metal kernel verification on ${m.name} (${m.arch})...")?
+    write_line("Running live Apple Silicon Metal kernel suite on ${m.name} (${m.arch})...")?
     let n: u64 = 137
     let x: Vec<f32> = Vec.with_capacity(n)
     let w: Vec<f32> = Vec.with_capacity(n)
@@ -100,12 +145,9 @@ priv fn run_selftest() -> u8 needs {
         w.push((0.5 + (i % 7).to_f64() * 0.1).to_f32())
     }
     let rms_p = bloodengine.metal.run_rmsnorm(x, w, 1.0e-5f32, mut out_rms) catch {
-        e => {
-            write_line("FAIL rmsnorm: ${e}")?
-            return 1u8
-        }
+        e => { write_line("FAIL rmsnorm: ${e}")?; return 1u8 }
     }
-    write_line("  PASS rmsnorm_f32 (n=137): max_abs_err=${rms_p.max_abs_err}, gpu_us=${rms_p.elapsed_us}")?
+    write_line("  PASS rmsnorm_f32   (n=137):          max_abs_err=${rms_p.max_abs_err}, gpu_us=${rms_p.elapsed_us}")?
 
     let rows: u32 = 67
     let cols: u32 = 137
@@ -118,12 +160,9 @@ priv fn run_selftest() -> u8 needs {
         }
     }
     let gemv_p = bloodengine.metal.run_gemv(mat, x, rows, cols, mut y) catch {
-        e => {
-            write_line("FAIL gemv: ${e}")?
-            return 1u8
-        }
+        e => { write_line("FAIL gemv: ${e}")?; return 1u8 }
     }
-    write_line("  PASS gemv_f32 (67x137):   max_abs_err=${gemv_p.max_abs_err}, gpu_us=${gemv_p.elapsed_us}")?
+    write_line("  PASS gemv_f32      (67x137):         max_abs_err=${gemv_p.max_abs_err}, gpu_us=${gemv_p.elapsed_us}")?
 
     let gate: Vec<f32> = Vec.with_capacity(317)
     let up: Vec<f32> = Vec.with_capacity(317)
@@ -133,16 +172,62 @@ priv fn run_selftest() -> u8 needs {
         up.push((((i % 19).to_f64() - 9.0) * 0.25).to_f32())
     }
     let sw_p = bloodengine.metal.run_swiglu(gate, up, mut out_sw) catch {
-        e => {
-            write_line("FAIL swiglu: ${e}")?
-            return 1u8
-        }
+        e => { write_line("FAIL swiglu: ${e}")?; return 1u8 }
     }
-    write_line("  PASS swiglu_f32 (n=317):  max_abs_err=${sw_p.max_abs_err}, gpu_us=${sw_p.elapsed_us}")?
+    write_line("  PASS swiglu_f32    (n=317):          max_abs_err=${sw_p.max_abs_err}, gpu_us=${sw_p.elapsed_us}")?
+
+    let rope_in: Vec<f32> = Vec.with_capacity(512)
+    let rope_out: Vec<f32> = Vec.filled(512, 0.0f32)
+    for i in 0..512u64 { rope_in.push(((i.to_f64() * 0.09) - 20.0).to_f32()) }
+    let rope_p = bloodengine.metal.run_rope(rope_in, 8, 64, 4097, 10000.0f32, 16.0f32, .NeoX, mut rope_out) catch {
+        e => { write_line("FAIL rope: ${e}")?; return 1u8 }
+    }
+    write_line("  PASS rope_neox     (8x64 pos=4097):  max_abs_err=${rope_p.max_abs_err}, gpu_us=${rope_p.elapsed_us}")?
+
+    let kv_p = bloodengine.metal.verify_q8_kv_sdpa(8, 2, 128, 137) catch {
+        e => { write_line("FAIL q8_kv_sdpa: ${e}")?; return 1u8 }
+    }
+    write_line("  PASS q8_kv_sdpa    (GQA 8:2 S=137):  max_abs_err=${kv_p.max_abs_err}, gpu_us=${kv_p.elapsed_us}")?
+
+    let qlist: Vec<(str, bloodengine.metal.MetalQuantKernel)> = [
+        ("affine_4b_g64 ", .Affine4G64),
+        ("affine_6b_g64 ", .Affine6G64),
+        ("jangh_3b_h32  ", .JangH3H32),
+        ("jangt_2.5_h128", .JangT25H128),
+        ("ocp_mxfp4     ", .OcpMxFp4),
+        ("nvidia_nvfp4  ", .NvidiaNvFp4),
+        ("gguf_q4_0     ", .GgufQ4_0),
+        ("exl3_mul1_h128", .Exl3Mul1H128),
+    ]
+    for qitem in qlist {
+        let qp = bloodengine.metal.verify_quant_gemv(qitem.1, 67, 256) catch {
+            e => { write_line("FAIL ${qitem.0}: ${e}")?; return 1u8 }
+        }
+        write_line("  PASS ${qitem.0}(67x256):         max_abs_err=${qp.max_abs_err}, gpu_us=${qp.elapsed_us}")?
+    }
+
+    let moe_p = bloodengine.metal.verify_moe_router(384, 6, .SigmoidWithBias) catch {
+        e => { write_line("FAIL moe_route: ${e}")?; return 1u8 }
+    }
+    write_line("  PASS moe_route_sig (384E top-6):     max_abs_err=${moe_p.max_abs_err}, gpu_us=${moe_p.elapsed_us}")?
     0u8
 }
 
 priv fn run_inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if path.ends_with(".json") {
+        let cfg = bloodengine.formats.read_model_config_file(path) catch {
+            bloodengine.formats.FormatError.InvalidJson { msg } => {
+                write_line("Failed to parse config JSON '${path}': ${msg}")?
+                return 1u8
+            },
+            _ => {
+                write_line("Failed to read config '${path}'")?
+                return 1u8
+            },
+        }
+        write_line(format_model_plan(cfg))?
+        return 0u8
+    }
     if path.ends_with(".gguf") {
         let g = bloodengine.formats.read_gguf_header(path) catch {
             bloodengine.formats.FormatError.TruncatedHeader => {
@@ -200,16 +285,18 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("bloodengine — Native LLM inference engine written in Blood")?
     write_line("")?
     write_line("Usage:")?
-    write_line("  bloodengine discover            Probe Metal, CUDA Spark (GB10), and CUDA Blackwell GPUs")?
+    write_line("  bloodengine discover            Probe Metal (+ mlx-c), CUDA Spark (GB10), and all Blackwell GPUs")?
     write_line("  bloodengine roofline            Print hardware-first physical rooflines for all 3 engines")?
-    write_line("  bloodengine selftest            Run live unaligned GPU compute parity tests vs CPU FP64")?
-    write_line("  bloodengine inspect <file>      Inspect safetensors/GGUF tensor formats and alignment")?
+    write_line("  bloodengine selftest            Run live unaligned GPU quant/INT8-KV/RoPE/MoE parity suite")?
+    write_line("  bloodengine inspect <file>      Inspect safetensors, GGUF, or config.json (KV + sharding plan)")?
+    write_line("  bloodengine plan <config.json>  Print KV cache, sharding, and SpecDec plan for a model config")?
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide {
         std.sys.Host,
         bloodengine.metal.MetalSys,
+        bloodengine.metal.MlxCSys,
         bloodengine.cuda.spark.SparkSys,
         bloodengine.cuda.blackwell.BlackwellSys,
     } {
@@ -229,9 +316,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 0u8
             },
             "selftest" => run_selftest()?,
-            "inspect" => {
+            "inspect" | "plan" => {
                 if args.len() < 2 {
-                    write_line("usage: bloodengine inspect <path.safetensors|path.gguf>")?
+                    write_line("usage: bloodengine ${cmd} <path.safetensors|path.gguf|config.json>")?
                     return 2u8
                 }
                 run_inspect(args[1])?

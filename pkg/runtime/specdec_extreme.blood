@@ -1,0 +1,260 @@
+namespace bloodengine.runtime
+
+/// Zero-ramp prewarm rung observation captured at proposer load time (`ar_fallback == 0`).
+@derive(Copy, Show)
+pub struct PrewarmRung {
+    pub depth: u32,
+    pub cycle_ms: f64,
+}
+
+/// Load-time calibrated cost prior seeding Rule-0 Adaptive SpecDec on Request #1.
+/// Prevents cold-start AR fallbacks and anchors narrow-width overhead without extrapolating through 0.
+pub struct CostPrior {
+    pub ar_step_ms: f64,
+    pub rungs: Vec<PrewarmRung>,
+    pub ssd_offloaded_target: bool,
+}
+
+pub fn CostPrior.from_prewarm(ar_step_ms: f64, rungs: [PrewarmRung], ssd_offloaded_target: bool) -> CostPrior {
+    CostPrior {
+        ar_step_ms: if ar_step_ms <= 0.0 { 10.0 } else { ar_step_ms },
+        rungs: rungs.to_vec(),
+        ssd_offloaded_target: ssd_offloaded_target,
+    }
+}
+
+/// Predict verify cycle latency (ms) for width `r` from prewarmed rungs or SSD-offload prior
+/// (`0.82 + 0.18 * U(R) / U(1)`). Never extrapolates linearly through `(0, 0.0)`.
+pub fn CostPrior.predict_cycle_ms(prior: CostPrior, depth: u32, unique_experts_ratio: f64) -> f64 {
+    if prior.rungs.is_empty() {
+        if prior.ssd_offloaded_target {
+            let ratio = if unique_experts_ratio < 1.0 { 1.0 } else { unique_experts_ratio }
+            return prior.ar_step_ms * (0.82 + 0.18 * ratio)
+        }
+        return prior.ar_step_ms * (1.0 + 0.05 * depth.to_f64())
+    }
+    let best_ms = prior.rungs[0].cycle_ms
+    let best_dist: u32 = 1_000_000
+    for r in prior.rungs {
+        let dist = if r.depth >= depth { r.depth - depth } else { depth - r.depth }
+        if dist < best_dist {
+            best_dist = dist
+            best_ms = r.cycle_ms
+        }
+    }
+    best_ms
+}
+
+/// Select optimal starting draft width from prewarmed rungs assuming expected acceptance `p_acc`.
+/// Seeds Rule-0 Adaptive only — never caps runtime depth.
+pub fn CostPrior.select_seed_depth(prior: CostPrior, expected_accept: f64) -> u32 {
+    let best_depth: u32 = 4
+    let best_tps: f64 = 0.0
+    for r in prior.rungs {
+        if r.cycle_ms <= 0.0 || r.depth == 0 {
+            continue
+        }
+        let expected_emitted = 1.0 + (r.depth.to_f64() * expected_accept)
+        let tps = (expected_emitted * 1000.0) / r.cycle_ms
+        if tps > best_tps {
+            best_tps = tps
+            best_depth = r.depth
+        }
+    }
+    best_depth
+}
+
+/// Dual-drafter hysteresis controller (`DFlash2` + `NativeMtp`, `[2.9, 3.3]` deadband).
+/// Switches seamlessly between block-parallel and autoregressive drafters without thrashing.
+@derive(Copy, Eq, Show)
+pub enum ActiveDualDrafter {
+    PrimaryParallel,
+    SecondaryAutoregressive,
+}
+
+pub fn select_dual_drafter(current: ActiveDualDrafter, mean_accepted: f64) -> ActiveDualDrafter {
+    match current {
+        .PrimaryParallel => {
+            if mean_accepted < 2.9 { .SecondaryAutoregressive } else { .PrimaryParallel }
+        },
+        .SecondaryAutoregressive => {
+            if mean_accepted > 3.3 { .PrimaryParallel } else { .SecondaryAutoregressive }
+        },
+    }
+}
+
+/// Lossless drafter penalty alignment guard:
+/// Calibrated autoregressive drafters (Native MTP, Eagle-3) gain acceptance from lossless penalty
+/// alignment, whereas shallow parallel `[MASK]` drafters (DFlash2) regress under full-strength penalties.
+pub fn allow_drafter_penalty_alignment(lane: SpecLane) -> bool {
+    match lane {
+        .NativeMtp | .Eagle3 | .DSpark | .DFly2 => true,
+        .DFlash2 | .LiLiCorr | .SkeletonSam | .Off => false,
+    }
+}
+
+/// Exact lossless target/draft LM head screening policy.
+@derive(Copy, Eq, Show)
+pub enum SpecHeadMode {
+    /// Full dense/quantized LM head evaluation.
+    FullExact,
+    /// Lossless Cauchy-Schwarz upper-plane screen (`4+2` Affine-6 / `4+4` Affine-8 / `Dense8` Q8)
+    /// followed by exact rescore of surviving rows (100% 0-ULP bit-exact; rejects lossy Dense4).
+    PlanarExactRescore,
+    /// 2-bit Lloyd-Max Stage-1 + exact top-64 SMEM Stage-2 draft proxy head (V >= 65536).
+    Proxy2BitTop64Rescore,
+    /// Dynamic active-token subset draft head (`base + 8K` FIFO ring).
+    DynamicDraftRing,
+}
+
+pub fn select_verify_lm_head_mode(scheme: bloodengine.core.QuantScheme, vocab_size: u32) -> SpecHeadMode {
+    if vocab_size < 32_768 {
+        return .FullExact
+    }
+    match scheme {
+        .Affine { bits, group_size: _ } if bits == 6 || bits == 8 => .PlanarExactRescore,
+        .DenseBF16 | .DenseF16 | .DenseF32 => .PlanarExactRescore,
+        _ => .FullExact,
+    }
+}
+
+pub fn select_draft_head_mode(lane: SpecLane, vocab_size: u32) -> SpecHeadMode {
+    if vocab_size >= 65_536 && (lane == .NativeMtp || lane == .DSpark || lane == .DFly2) {
+        return .Proxy2BitTop64Rescore
+    }
+    if vocab_size >= 32_768 && lane == .DFlash2 {
+        return .DynamicDraftRing
+    }
+    .FullExact
+}
+
+/// Exact 0-ULP Skeleton SAM / N-Gram Verbatim Copy Matcher (`COPY <= 32` tokens).
+/// Scans prompt + generated history in O(1) amortized hash lookup for verbatim/refactor continuations
+/// while guarding against neural-confidence overrides (`neural_score > -0.65`).
+pub struct SkeletonSam {
+    pub history: Vec<i32>,
+    pub max_copy_len: u32,
+    pub min_ngram: u32,
+    pub max_ngram: u32,
+}
+
+pub fn SkeletonSam.new(max_copy_len: u32) -> SkeletonSam {
+    let cap = if max_copy_len == 0 { 32u32 } else { max_copy_len }
+    SkeletonSam {
+        history: [],
+        max_copy_len: cap,
+        min_ngram: 3,
+        max_ngram: 8,
+    }
+}
+
+pub fn SkeletonSam.feed(mut sam: SkeletonSam, tokens: [i32]) {
+    for t in tokens {
+        sam.history.push(t)
+    }
+}
+
+/// Propose up to `max_copy_len` exact continuation tokens matching the longest recent suffix
+/// in `sam.history` (3..8-gram anchor). Returns empty Vec if neural guard prefers neural draft
+/// (`neural_top_logprob > -0.65`) or no exact anchor exists.
+pub fn SkeletonSam.propose_copy(sam: SkeletonSam, neural_top_logprob: f64, force_neural_guard: bool) -> Vec<i32> {
+    if force_neural_guard && neural_top_logprob > -0.65 {
+        return []
+    }
+    let total = sam.history.len()
+    let min_n = sam.min_ngram.to_u64()
+    if total < min_n + 1 {
+        return []
+    }
+
+    let max_n = if sam.max_ngram.to_u64() < total - 1 { sam.max_ngram.to_u64() } else { total - 1 }
+    let n = max_n
+    while n >= min_n {
+        let suffix_start = total - n
+        // Search backwards for the most recent exact n-gram occurrence before `suffix_start`
+        let pos = suffix_start - 1
+        while true {
+            let matched = for k in 0..n {
+                if sam.history[pos + k] != sam.history[suffix_start + k] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                let copy_start = pos + n
+                let avail = suffix_start - copy_start
+                let take = if avail < sam.max_copy_len.to_u64() { avail } else { sam.max_copy_len.to_u64() }
+                if take > 0 {
+                    let out: Vec<i32> = Vec.with_capacity(take)
+                    for j in 0..take {
+                        out.push(sam.history[copy_start + j])
+                    }
+                    return out
+                }
+            }
+            if pos == 0 {
+                break
+            }
+            pos -= 1
+        }
+        n -= 1
+    }
+    []
+}
+
+/// Branching Speculative Tree (`Y-Tree` / Top-2 Tree Fork, up to 64 nodes) with inline `ancestor_mask`.
+@derive(Copy, Eq, Show)
+pub struct TreeNode {
+    pub token_id: i32,
+    pub parent_idx: i32,
+    pub depth: u32,
+    pub ancestor_mask: u64,
+}
+
+pub struct SpecTree {
+    pub nodes: Vec<TreeNode>,
+}
+
+pub fn SpecTree.with_root(root_token: i32) -> SpecTree {
+    SpecTree {
+        nodes: [TreeNode {
+            token_id: root_token,
+            parent_idx: -1,
+            depth: 0,
+            ancestor_mask: 1u64,
+        }],
+    }
+}
+
+/// Append a child speculative token under `parent_idx` (returns new node index or `.None` if full).
+pub fn SpecTree.add_child(mut tree: SpecTree, parent_idx: u32, token_id: i32) -> Option<u32> {
+    if tree.nodes.len() >= 64 || parent_idx.to_u64() >= tree.nodes.len() {
+        return .None
+    }
+    let idx = tree.nodes.len().to_u32()
+    let parent = tree.nodes[parent_idx.to_u64()]
+    let bit = 1u64 << idx.to_u64()
+    tree.nodes.push(TreeNode {
+        token_id: token_id,
+        parent_idx: parent_idx.to_i32(),
+        depth: parent.depth + 1,
+        ancestor_mask: parent.ancestor_mask | bit,
+    })
+    .Some(idx)
+}
+
+/// Extract the exact winning-branch node indices (root -> accepted leaf) for O(1) KV/SSM compaction.
+pub fn SpecTree.winning_branch_indices(tree: SpecTree, leaf_idx: u32) -> Vec<u32> {
+    if leaf_idx.to_u64() >= tree.nodes.len() {
+        return []
+    }
+    let mask = tree.nodes[leaf_idx.to_u64()].ancestor_mask
+    let out: Vec<u32> = []
+    for i in 0..tree.nodes.len() {
+        if (mask & (1u64 << i)) != 0 {
+            out.push(i.to_u32())
+        }
+    }
+    out
+}
