@@ -2166,6 +2166,365 @@ static __global__ __launch_bounds__(256, 4) void k_eng_dequant_block_fp8_to_bf16
     dst_bf16[idx] = __float2bfloat16_rn(fp8_e4m3_to_f32(w[idx]) * sc);
 }
 
+/* ============================================================================
+ * 2b. NVFP4 & MXFP4 Microscaled FP4 (E2M1 + F8_E4M3/UE8M0), bitsandbytes NF4,
+ *     Prism Hadamard Bonsai (FWHT-512/1024), and DeepSeek MLA Kernels
+ * ============================================================================ */
+
+static __device__ __forceinline__ float fp4_e2m1_to_f32(uint32_t q) {
+    uint32_t m = q & 7u;
+    float v = (m < 4u) ? (0.5f * static_cast<float>(m))
+            : ((m < 6u) ? static_cast<float>(m - 2u)
+            : ((m == 6u) ? 4.0f : 6.0f));
+    return (q & 8u) ? -v : v;
+}
+
+static __device__ __forceinline__ float ue8m0_to_f32(uint32_t c) {
+    uint32_t bits = (c == 0u) ? 0x00400000u : ((c & 0xFFu) << 23u);
+    return __uint_as_float(bits);
+}
+
+static __device__ __forceinline__ float dot_fp4_u32_8(uint32_t word, const float4& a0, const float4& a1, float sc) {
+    float p = 0.0f;
+    p = fmaf(fp4_e2m1_to_f32( word        & 15u), a0.x, p);
+    p = fmaf(fp4_e2m1_to_f32((word >>  4) & 15u), a0.y, p);
+    p = fmaf(fp4_e2m1_to_f32((word >>  8) & 15u), a0.z, p);
+    p = fmaf(fp4_e2m1_to_f32((word >> 12) & 15u), a0.w, p);
+    p = fmaf(fp4_e2m1_to_f32((word >> 16) & 15u), a1.x, p);
+    p = fmaf(fp4_e2m1_to_f32((word >> 20) & 15u), a1.y, p);
+    p = fmaf(fp4_e2m1_to_f32((word >> 24) & 15u), a1.z, p);
+    p = fmaf(fp4_e2m1_to_f32((word >> 28) & 15u), a1.w, p);
+    return p * sc;
+}
+
+static __global__ __launch_bounds__(256, 4) void k_eng_embed_fp4_micro(
+    const uint32_t* __restrict__ w,
+    const uint8_t* __restrict__ scales,
+    const int32_t* __restrict__ ids,
+    float* __restrict__ out,
+    uint32_t M, uint32_t H, uint32_t is_nvfp4, float global_mult, float emb_scale)
+{
+    const uint32_t m = blockIdx.y;
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m >= M || c >= H) return;
+    const size_t tok = static_cast<size_t>(ids[m]);
+    const uint32_t wpr = H >> 3u;
+    const uint32_t gsh = is_nvfp4 ? 4u : 5u;
+    const uint32_t gpr = H >> gsh;
+    uint32_t word = w[tok * wpr + (c >> 3u)];
+    uint32_t q = (word >> ((c & 7u) * 4u)) & 15u;
+    uint8_t sb = scales[tok * gpr + (c >> gsh)];
+    float sc = is_nvfp4 ? (fp8_e4m3_to_f32(sb) * global_mult) : ue8m0_to_f32(sb);
+    out[static_cast<size_t>(m) * H + c] = fp4_e2m1_to_f32(q) * sc * emb_scale;
+}
+
+static __global__ __launch_bounds__(128, 4) void k_eng_gemv_fp4_micro(
+    const uint32_t* __restrict__ w,
+    const uint8_t* __restrict__ scales,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    uint32_t M, uint32_t N, uint32_t K, uint32_t is_nvfp4, float global_mult)
+{
+    const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * 4u + warp, m = blockIdx.y;
+    if (row >= N || m >= M) return;
+    const uint32_t wpr = K >> 3u;
+    const uint32_t gsh = is_nvfp4 ? 4u : 5u;
+    const uint32_t gpr = K >> gsh;
+    const uint32_t* wr = w + static_cast<size_t>(row) * wpr;
+    const uint8_t* sr = scales + static_cast<size_t>(row) * gpr;
+    const float* xr = x + static_cast<size_t>(m) * K;
+    float acc = 0.0f;
+    if ((K & 31u) == 0u && ((reinterpret_cast<uintptr_t>(wr) & 15u) == 0u)) {
+        const uint4* w4p = reinterpret_cast<const uint4*>(wr);
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const uint32_t n4 = K >> 5u;
+        for (uint32_t i4 = lane; i4 < n4; i4 += 32u) {
+            uint4 v = load_u4_l1_noalloc(w4p, i4);
+            float s0, s1;
+            if (is_nvfp4) {
+                s0 = fp8_e4m3_to_f32(__ldg(&sr[i4 * 2u + 0u])) * global_mult;
+                s1 = fp8_e4m3_to_f32(__ldg(&sr[i4 * 2u + 1u])) * global_mult;
+            } else {
+                s0 = s1 = ue8m0_to_f32(__ldg(&sr[i4]));
+            }
+            acc += dot_fp4_u32_8(v.x, x4[i4 * 8u + 0u], x4[i4 * 8u + 1u], s0);
+            acc += dot_fp4_u32_8(v.y, x4[i4 * 8u + 2u], x4[i4 * 8u + 3u], s0);
+            acc += dot_fp4_u32_8(v.z, x4[i4 * 8u + 4u], x4[i4 * 8u + 5u], s1);
+            acc += dot_fp4_u32_8(v.w, x4[i4 * 8u + 6u], x4[i4 * 8u + 7u], s1);
+        }
+    } else {
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        for (uint32_t wi = lane; wi < wpr; wi += 32u) {
+            uint32_t word = load_u32_l1_noalloc(wr, wi);
+            uint32_t g = (wi << 3u) >> gsh;
+            float sc = is_nvfp4 ? (fp8_e4m3_to_f32(__ldg(&sr[g])) * global_mult) : ue8m0_to_f32(__ldg(&sr[g]));
+            acc += dot_fp4_u32_8(word, x4[wi * 2u + 0u], x4[wi * 2u + 1u], sc);
+        }
+    }
+    float sum = warp_reduce_sum(acc);
+    if (lane == 0) y[static_cast<size_t>(m) * N + row] = sum;
+}
+
+static __global__ __launch_bounds__(128, 4) void k_eng_fused_gate_up_act_fp4_micro(
+    const uint32_t* __restrict__ wg, const uint8_t* __restrict__ sg, float gmult_g,
+    const uint32_t* __restrict__ wu, const uint8_t* __restrict__ su, float gmult_u,
+    const float* __restrict__ x, float* __restrict__ act_out,
+    uint32_t M, uint32_t N, uint32_t K, uint32_t is_nvfp4, uint32_t act_kind, float clamp_limit)
+{
+    const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * 4u + warp, m = blockIdx.y;
+    if (row >= N || m >= M) return;
+    const uint32_t wpr = K >> 3u;
+    const uint32_t gsh = is_nvfp4 ? 4u : 5u;
+    const uint32_t gpr = K >> gsh;
+    const uint32_t* wgr = wg + static_cast<size_t>(row) * wpr;
+    const uint32_t* wur = wu + static_cast<size_t>(row) * wpr;
+    const uint8_t* sgr = sg + static_cast<size_t>(row) * gpr;
+    const uint8_t* sur = su + static_cast<size_t>(row) * gpr;
+    const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m) * K);
+    float ag = 0.0f, au = 0.0f;
+    for (uint32_t wi = lane; wi < wpr; wi += 32u) {
+        uint32_t gw = load_u32_l1_noalloc(wgr, wi);
+        uint32_t uw = load_u32_l1_noalloc(wur, wi);
+        uint32_t g = (wi << 3u) >> gsh;
+        float scg = is_nvfp4 ? (fp8_e4m3_to_f32(__ldg(&sgr[g])) * gmult_g) : ue8m0_to_f32(__ldg(&sgr[g]));
+        float scu = is_nvfp4 ? (fp8_e4m3_to_f32(__ldg(&sur[g])) * gmult_u) : ue8m0_to_f32(__ldg(&sur[g]));
+        float4 a0 = x4[wi * 2u + 0u], a1 = x4[wi * 2u + 1u];
+        ag += dot_fp4_u32_8(gw, a0, a1, scg);
+        au += dot_fp4_u32_8(uw, a0, a1, scu);
+    }
+    float rg = warp_reduce_sum(ag), ru = warp_reduce_sum(au);
+    if (lane == 0) act_out[static_cast<size_t>(m) * N + row] = apply_mlp_act_scalar(rg, ru, act_kind, clamp_limit);
+}
+
+static __global__ __launch_bounds__(256, 4) void k_eng_dequant_fp4_micro_to_bf16(
+    const uint32_t* __restrict__ w, const uint8_t* __restrict__ scales,
+    __nv_bfloat16* __restrict__ dst_bf16,
+    uint32_t N, uint32_t K, uint32_t is_nvfp4, float global_mult)
+{
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t tot = static_cast<size_t>(N) * K;
+    if (idx >= tot) return;
+    uint32_t r = static_cast<uint32_t>(idx / K);
+    uint32_t c = static_cast<uint32_t>(idx - static_cast<size_t>(r) * K);
+    uint32_t wpr = K >> 3u, gsh = is_nvfp4 ? 4u : 5u, gpr = K >> gsh;
+    uint32_t word = w[static_cast<size_t>(r) * wpr + (c >> 3u)];
+    uint32_t q = (word >> ((c & 7u) * 4u)) & 15u;
+    uint8_t sb = scales[static_cast<size_t>(r) * gpr + (c >> gsh)];
+    float sc = is_nvfp4 ? (fp8_e4m3_to_f32(sb) * global_mult) : ue8m0_to_f32(sb);
+    dst_bf16[idx] = __float2bfloat16_rn(fp4_e2m1_to_f32(q) * sc);
+}
+
+/* bitsandbytes NF4 / FP4 (packed U32 [N, K/8] + BF16 absmax [N, K/gs] + 16-entry F32 quant_map) */
+static __device__ __forceinline__ float dot_nf4_u32_8(
+    uint32_t word, const float* __restrict__ qmap, const float4& a0, const float4& a1, float sc)
+{
+    float p = 0.0f;
+    p = fmaf(__ldg(&qmap[ word        & 15u]), a0.x, p);
+    p = fmaf(__ldg(&qmap[(word >>  4) & 15u]), a0.y, p);
+    p = fmaf(__ldg(&qmap[(word >>  8) & 15u]), a0.z, p);
+    p = fmaf(__ldg(&qmap[(word >> 12) & 15u]), a0.w, p);
+    p = fmaf(__ldg(&qmap[(word >> 16) & 15u]), a1.x, p);
+    p = fmaf(__ldg(&qmap[(word >> 20) & 15u]), a1.y, p);
+    p = fmaf(__ldg(&qmap[(word >> 24) & 15u]), a1.z, p);
+    p = fmaf(__ldg(&qmap[(word >> 28) & 15u]), a1.w, p);
+    return p * sc;
+}
+
+static __global__ __launch_bounds__(128, 4) void k_eng_gemv_nf4(
+    const uint32_t* __restrict__ w,
+    const __nv_bfloat16* __restrict__ absmax_bf16,
+    const float* __restrict__ qmap,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    uint32_t M, uint32_t N, uint32_t K, uint32_t gs)
+{
+    const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * 4u + warp, m = blockIdx.y;
+    if (row >= N || m >= M) return;
+    const uint32_t wpr = K >> 3u;
+    const uint32_t gsh = static_cast<uint32_t>(__ffs(static_cast<int>(gs)) - 1);
+    const uint32_t gpr = K >> gsh;
+    const uint32_t* wr = w + static_cast<size_t>(row) * wpr;
+    const __nv_bfloat16* sr = absmax_bf16 + static_cast<size_t>(row) * gpr;
+    const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m) * K);
+    float acc = 0.0f;
+    for (uint32_t wi = lane; wi < wpr; wi += 32u) {
+        uint32_t word = load_u32_l1_noalloc(wr, wi);
+        float sc = __bfloat162float(__ldg(&sr[(wi << 3u) >> gsh]));
+        acc += dot_nf4_u32_8(word, qmap, x4[wi * 2u + 0u], x4[wi * 2u + 1u], sc);
+    }
+    float sum = warp_reduce_sum(acc);
+    if (lane == 0) y[static_cast<size_t>(m) * N + row] = sum;
+}
+
+static __global__ __launch_bounds__(128, 4) void k_eng_fused_gate_up_act_nf4(
+    const uint32_t* __restrict__ wg, const __nv_bfloat16* __restrict__ sg, const float* __restrict__ qmg,
+    const uint32_t* __restrict__ wu, const __nv_bfloat16* __restrict__ su, const float* __restrict__ qmu,
+    const float* __restrict__ x, float* __restrict__ act_out,
+    uint32_t M, uint32_t N, uint32_t K, uint32_t gs, uint32_t act_kind, float clamp_limit)
+{
+    const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * 4u + warp, m = blockIdx.y;
+    if (row >= N || m >= M) return;
+    const uint32_t wpr = K >> 3u;
+    const uint32_t gsh = static_cast<uint32_t>(__ffs(static_cast<int>(gs)) - 1);
+    const uint32_t gpr = K >> gsh;
+    const uint32_t* wgr = wg + static_cast<size_t>(row) * wpr;
+    const uint32_t* wur = wu + static_cast<size_t>(row) * wpr;
+    const __nv_bfloat16* sgr = sg + static_cast<size_t>(row) * gpr;
+    const __nv_bfloat16* sur = su + static_cast<size_t>(row) * gpr;
+    const float4* x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m) * K);
+    float ag = 0.0f, au = 0.0f;
+    for (uint32_t wi = lane; wi < wpr; wi += 32u) {
+        uint32_t gw = load_u32_l1_noalloc(wgr, wi);
+        uint32_t uw = load_u32_l1_noalloc(wur, wi);
+        uint32_t g = (wi << 3u) >> gsh;
+        float4 a0 = x4[wi * 2u + 0u], a1 = x4[wi * 2u + 1u];
+        ag += dot_nf4_u32_8(gw, qmg, a0, a1, __bfloat162float(__ldg(&sgr[g])));
+        au += dot_nf4_u32_8(uw, qmu, a0, a1, __bfloat162float(__ldg(&sur[g])));
+    }
+    float rg = warp_reduce_sum(ag), ru = warp_reduce_sum(au);
+    if (lane == 0) act_out[static_cast<size_t>(m) * N + row] = apply_mlp_act_scalar(rg, ru, act_kind, clamp_limit);
+}
+
+static __global__ __launch_bounds__(256, 4) void k_eng_dequant_nf4_to_bf16(
+    const uint32_t* __restrict__ w, const __nv_bfloat16* __restrict__ absmax_bf16,
+    const float* __restrict__ qmap, __nv_bfloat16* __restrict__ dst_bf16,
+    uint32_t N, uint32_t K, uint32_t gs)
+{
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t tot = static_cast<size_t>(N) * K;
+    if (idx >= tot) return;
+    uint32_t r = static_cast<uint32_t>(idx / K);
+    uint32_t c = static_cast<uint32_t>(idx - static_cast<size_t>(r) * K);
+    uint32_t wpr = K >> 3u, gpr = K / gs;
+    uint32_t word = w[static_cast<size_t>(r) * wpr + (c >> 3u)];
+    uint32_t q = (word >> ((c & 7u) * 4u)) & 15u;
+    float sc = __bfloat162float(absmax_bf16[static_cast<size_t>(r) * gpr + (c / gs)]);
+    dst_bf16[idx] = __float2bfloat16_rn(__ldg(&qmap[q]) * sc);
+}
+
+/* Prism Hadamard Bonsai Block FWHT (B in {64, 128, 256, 512, 1024}):
+ * inverse == 0 (Linear forward): out = FWHT_B(x * signs) / sqrt(B)
+ * inverse != 0 (Embedding inv):  out = (FWHT_B(x) / sqrt(B)) * signs */
+static __global__ __launch_bounds__(256, 4) void k_eng_prism_fwht_rows(
+    const float* __restrict__ x,
+    const float* __restrict__ signs,
+    float* __restrict__ out,
+    uint32_t M, uint32_t K, uint32_t blk_sz, uint32_t inverse)
+{
+    __shared__ float s_buf[1024];
+    const uint32_t blk = blockIdx.x, m = blockIdx.y, tid = threadIdx.x;
+    const uint32_t col0 = blk * blk_sz;
+    if (m >= M || col0 >= K) return;
+    const size_t row_off = static_cast<size_t>(m) * K + col0;
+    for (uint32_t i = tid; i < blk_sz; i += blockDim.x) {
+        float v = x[row_off + i];
+        if (inverse == 0u) v *= signs[col0 + i];
+        s_buf[i] = v;
+    }
+    __syncthreads();
+    for (uint32_t h = 1u; h < blk_sz; h <<= 1u) {
+        for (uint32_t idx = tid; idx < (blk_sz >> 1u); idx += blockDim.x) {
+            uint32_t i0 = ((idx / h) * (h << 1u)) + (idx % h);
+            uint32_t i1 = i0 + h;
+            float a = s_buf[i0], b = s_buf[i1];
+            s_buf[i0] = a + b;
+            s_buf[i1] = a - b;
+        }
+        __syncthreads();
+    }
+    const float norm = rsqrtf(static_cast<float>(blk_sz));
+    for (uint32_t i = tid; i < blk_sz; i += blockDim.x) {
+        float v = s_buf[i] * norm;
+        if (inverse != 0u) v *= signs[col0 + i];
+        out[row_off + i] = v;
+    }
+}
+
+/* DeepSeek-V2 / V3 Multi-Head Latent Attention (MLA) helpers:
+ * 1) Interleaved RoPE on trailing `pe_dim` of Q [M, QH, nope_dim + pe_dim] and shared k_pe [M, 1, pe_dim]
+ * 2) Pack kv_full [M, QH, nope_dim + v_dim] + k_pe [M, pe_dim] -> K [M, QH, HD] & V [M, QH, HD]
+ * 3) Slice V output [M, QH, HD] -> [M, QH * v_dim] */
+static __global__ __launch_bounds__(256, 4) void k_eng_rmsnorm_strided(
+    const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ out,
+    uint32_t M, uint32_t H, uint32_t in_stride, float eps)
+{
+    __shared__ float sm[8];
+    const uint32_t row = blockIdx.x, tid = threadIdx.x;
+    const uint32_t warp = tid >> 5u, lane = tid & 31u;
+    if (row >= M) return;
+    const float* xr = x + static_cast<size_t>(row) * in_stride;
+    float* yr = out + static_cast<size_t>(row) * H;
+    float ss = 0.0f;
+    for (uint32_t i = tid; i < H; i += blockDim.x) { float v = xr[i]; ss = fmaf(v, v, ss); }
+    ss = warp_reduce_sum(ss);
+    if (lane == 0u) sm[warp] = ss;
+    __syncthreads();
+    if (warp == 0u) {
+        float t = warp_reduce_sum((lane < (blockDim.x >> 5u)) ? sm[lane] : 0.0f);
+        if (lane == 0u) sm[0] = rsqrtf(t / static_cast<float>(H) + eps);
+    }
+    __syncthreads();
+    const float inv = sm[0];
+    for (uint32_t i = tid; i < H; i += blockDim.x) yr[i] = xr[i] * inv * (w ? w[i] : 1.0f);
+}
+
+static __global__ __launch_bounds__(64, 4) void k_eng_mla_rope_pe(
+    float* __restrict__ x, const float* __restrict__ inv_freqs,
+    uint32_t M, uint32_t num_heads, uint32_t head_stride, uint32_t pe_offset, uint32_t pe_dim,
+    uint32_t start_pos, const int32_t* __restrict__ d_start_pos, float theta, float mscale)
+{
+    const uint32_t h = blockIdx.x, m = blockIdx.y, p = threadIdx.x;
+    const uint32_t half_p = pe_dim >> 1u;
+    if (m >= M || h >= num_heads || p >= half_p) return;
+    const uint32_t pos = (d_start_pos ? static_cast<uint32_t>(*d_start_pos) : start_pos) + m;
+    float* xp = x + (static_cast<size_t>(m) * num_heads + h) * head_stride + pe_offset;
+    float inv = inv_freqs ? inv_freqs[p] : powf(theta, -static_cast<float>(2u * p) / static_cast<float>(pe_dim));
+    float s, c;
+    be_sincosf_zerostack(static_cast<float>(pos) * inv, &s, &c);
+    c *= mscale; s *= mscale;
+    float x0 = xp[2u * p], x1 = xp[2u * p + 1u];
+    xp[2u * p]      = x0 * c - x1 * s;
+    xp[2u * p + 1u] = x0 * s + x1 * c;
+}
+
+static __global__ __launch_bounds__(256, 4) void k_eng_mla_pack_kv(
+    const float* __restrict__ kv_full, /* [M, QH, nope_dim + v_dim] */
+    const float* __restrict__ k_pe,    /* [M, kv_lora_rank + pe_dim], pe at offset kv_lora_rank */
+    float* __restrict__ k_out,         /* [M, QH, HD] where HD = nope_dim + pe_dim */
+    float* __restrict__ v_out,         /* [M, QH, HD] */
+    uint32_t M, uint32_t QH, uint32_t nope_dim, uint32_t pe_dim, uint32_t v_dim, uint32_t kv_lora_rank)
+{
+    const uint32_t HD = nope_dim + pe_dim;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tot = static_cast<size_t>(M) * QH * HD;
+    if (idx >= tot) return;
+    const uint32_t d = static_cast<uint32_t>(idx % HD);
+    const size_t mh = idx / HD;
+    const uint32_t h = static_cast<uint32_t>(mh % QH);
+    const uint32_t m = static_cast<uint32_t>(mh / QH);
+    const float* kv_h = kv_full + (static_cast<size_t>(m) * QH + h) * (nope_dim + v_dim);
+    const float* pe_m = k_pe + static_cast<size_t>(m) * (kv_lora_rank + pe_dim) + kv_lora_rank;
+    k_out[idx] = (d < nope_dim) ? kv_h[d] : pe_m[d - nope_dim];
+    v_out[idx] = (d < v_dim) ? kv_h[nope_dim + d] : 0.0f;
+}
+
+static __global__ __launch_bounds__(256, 4) void k_eng_mla_slice_v(
+    const float* __restrict__ attn_in, /* [M, QH, HD] */
+    float* __restrict__ v_compact,     /* [M, QH * v_dim] */
+    uint32_t M, uint32_t QH, uint32_t HD, uint32_t v_dim)
+{
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tot = static_cast<size_t>(M) * QH * v_dim;
+    if (idx >= tot) return;
+    const uint32_t d = static_cast<uint32_t>(idx % v_dim);
+    const size_t mh = idx / v_dim;
+    v_compact[idx] = attn_in[mh * HD + d];
+}
+
 /* Dequantize JANG Affine / JANGH2 / BF12 / GGUF -> BF16 scratch for cuBLASLt Tensor Core Prefill! */
 static __global__ __launch_bounds__(256, 4) void k_eng_dequant_affine_to_bf16(
     const uint32_t* __restrict__ w,

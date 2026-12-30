@@ -122,3 +122,29 @@ test "detects gptq awq compressed-tensors w8a16 per-channel fp8 jangh2 and switc
         assert gcfg.family == .DecoderGqa
     }
 }
+
+test "detects compressed-tensors nvfp4 mxfp4 bnb-nf4 exl3 torchao qdata and prism bonsai hadamard" {
+    let hdr = "{\"nv.weight_packed\":{\"dtype\":\"U8\",\"shape\":[1024,512],\"data_offsets\":[0,4]},\"nv.weight_scale\":{\"dtype\":\"F8_E4M3\",\"shape\":[1024,64],\"data_offsets\":[4,8]},\"nv.weight_global_scale\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[8,12]},\"mx.weight_packed\":{\"dtype\":\"U8\",\"shape\":[2048,1024],\"data_offsets\":[12,16]},\"mx.weight_scale\":{\"dtype\":\"U8\",\"shape\":[2048,64],\"data_offsets\":[16,20]},\"nf.weight\":{\"dtype\":\"U8\",\"shape\":[4096,1],\"data_offsets\":[20,24]},\"nf.weight.absmax\":{\"dtype\":\"U8\",\"shape\":[128],\"data_offsets\":[24,28]},\"nf.weight.quant_map\":{\"dtype\":\"F32\",\"shape\":[16],\"data_offsets\":[28,32]},\"nf.weight.quant_state.bitsandbytes__nf4\":{\"dtype\":\"U8\",\"shape\":[64],\"data_offsets\":[32,36]},\"ex.trellis\":{\"dtype\":\"I16\",\"shape\":[56,304,64],\"data_offsets\":[36,40]},\"ex.suh\":{\"dtype\":\"F16\",\"shape\":[896],\"data_offsets\":[40,44]},\"ex.svh\":{\"dtype\":\"F16\",\"shape\":[4864],\"data_offsets\":[44,48]},\"ex.mcg\":{\"dtype\":\"I32\",\"shape\":[],\"data_offsets\":[48,52]},\"ao8._weight_qdata\":{\"dtype\":\"I8\",\"shape\":[3072,3072],\"data_offsets\":[52,56]},\"ao8._weight_scale\":{\"dtype\":\"BF16\",\"shape\":[3072,1],\"data_offsets\":[56,60]},\"aof8._weight_qdata\":{\"dtype\":\"F8_E4M3\",\"shape\":[3072,3072],\"data_offsets\":[60,64]},\"aof8._weight_scale\":{\"dtype\":\"F32\",\"shape\":[3072,1],\"data_offsets\":[64,68]},\"bon.weight\":{\"dtype\":\"U32\",\"shape\":[8192,160],\"data_offsets\":[68,72]},\"bon.scales\":{\"dtype\":\"F16\",\"shape\":[8192,20],\"data_offsets\":[72,76]},\"bon.biases\":{\"dtype\":\"F16\",\"shape\":[8192,20],\"data_offsets\":[76,80]},\"bon.signs\":{\"dtype\":\"F32\",\"shape\":[2560],\"data_offsets\":[80,84]}}"
+    let raw = build_test_safetensors(hdr, 96)
+    let parsed = parse_safetensors_header(raw)?
+    let schemes = detect_module_schemes(parsed.tensors)
+    assert schemes.len() == 7
+
+    let ok_nv = false
+    let ok_mx = false
+    let ok_nf = false
+    let ok_ex = false
+    let ok_ao8 = false
+    let ok_aof8 = false
+    let ok_bon = false
+    for s in schemes {
+        if s.module_prefix == "nv" && s.scheme == .NvFp4 { ok_nv = true }
+        if s.module_prefix == "mx" && s.scheme == .MxFp4 { ok_mx = true }
+        if s.module_prefix == "nf" && s.scheme == (.HfPacked { bits: 4, group_size: 64 }) { ok_nf = true }
+        if s.module_prefix == "ex" && s.scheme == (.Exl3 { bits_x10: 40 }) { ok_ex = true }
+        if s.module_prefix == "ao8" && s.scheme == (.HfPacked { bits: 8, group_size: 128 }) { ok_ao8 = true }
+        if s.module_prefix == "aof8" && s.scheme == .BlockFp8 { ok_aof8 = true }
+        if s.module_prefix == "bon" && s.scheme == (.Bonsai { bits_x100: 200 }) { ok_bon = true }
+    }
+    assert ok_nv && ok_mx && ok_nf && ok_ex && ok_ao8 && ok_aof8 && ok_bon
+}

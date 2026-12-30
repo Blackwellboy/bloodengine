@@ -12,8 +12,19 @@ pub struct ModuleScheme {
 /// Extract the module prefix by stripping known weight/companion suffixes.
 pub fn module_prefix_of(tensor_name: str) -> str {
     let suffixes = [
+        ".weight.quant_state.bitsandbytes__nf4",
+        ".weight.quant_state.bitsandbytes__fp4",
+        ".weight.nested_quant_map",
+        ".weight.nested_absmax",
+        ".input_global_scale",
+        ".weight_global_scale",
+        "._weight_zero_point",
+        ".weight.quant_map",
         ".weight_scale_inv",
         ".weight_scale_2",
+        ".weight.absmax",
+        "._weight_qdata",
+        "._weight_scale",
         ".weight_packed",
         ".weight_shape",
         ".weight_scale",
@@ -26,8 +37,13 @@ pub fn module_prefix_of(tensor_name: str) -> str {
         ".qzeros",
         ".g_idx",
         ".trellis",
+        ".signs",
+        ".mul1",
+        ".mcg",
         ".suh",
         ".svh",
+        ".su",
+        ".sv",
         ".qbits",
         ".qscales",
         ".scales",
@@ -51,9 +67,13 @@ pub fn detect_module_schemes(entries: [SafetensorEntry]) -> Vec<ModuleScheme> {
     let has_suh: Map<str, bool> = Map.new()
     let has_qbits: Map<str, bool> = Map.new()
     let has_scale_2: Map<str, bool> = Map.new()
+    let has_global_scale: Map<str, bool> = Map.new()
     let has_scale_inv: Map<str, bool> = Map.new()
     let has_qweight: Map<str, bool> = Map.new()
-    let has_wpacked: Map<str, bool> = Map.new()
+    let has_wpacked: Map<str, str> = Map.new()
+    let has_qdata: Map<str, str> = Map.new()
+    let has_nf4: Map<str, bool> = Map.new()
+    let has_signs: Map<str, bool> = Map.new()
     let has_tq2: Map<str, bool> = Map.new()
     let main_weights: Vec<(str, str)> = []
 
@@ -65,26 +85,35 @@ pub fn detect_module_schemes(entries: [SafetensorEntry]) -> Vec<ModuleScheme> {
             has_qweight.insert(p.clone(), true)
             main_weights.push((p, e.dtype_tag.clone()))
         } else if e.name.ends_with(".weight_packed") {
-            has_wpacked.insert(p.clone(), true)
+            has_wpacked.insert(p.clone(), e.dtype_tag.clone())
+            main_weights.push((p, e.dtype_tag.clone()))
+        } else if e.name.ends_with("._weight_qdata") {
+            has_qdata.insert(p.clone(), e.dtype_tag.clone())
             main_weights.push((p, e.dtype_tag.clone()))
         } else if e.name.ends_with(".tq2_packed") {
             has_tq2.insert(p.clone(), true)
             main_weights.push((p, e.dtype_tag.clone()))
-        } else if e.name.ends_with(".scales") || e.name.ends_with(".weight_scale") || e.name.ends_with(".qscales") || e.name.ends_with(".tq2_scales") {
+        } else if e.name.ends_with(".scales") || e.name.ends_with(".weight_scale") || e.name.ends_with("._weight_scale") || e.name.ends_with(".qscales") || e.name.ends_with(".tq2_scales") {
             has_scales.insert(p, e.dtype_tag.clone())
         } else if e.name.ends_with(".biases") {
             has_biases.insert(p, true)
         } else if e.name.ends_with(".trellis") {
             has_trellis.insert(p.clone(), true)
             main_weights.push((p, e.dtype_tag.clone()))
-        } else if e.name.ends_with(".suh") || e.name.ends_with(".svh") {
+        } else if e.name.ends_with(".suh") || e.name.ends_with(".svh") || e.name.ends_with(".su") || e.name.ends_with(".sv") {
             has_suh.insert(p, true)
         } else if e.name.ends_with(".qbits") {
             has_qbits.insert(p, true)
         } else if e.name.ends_with(".weight_scale_2") {
             has_scale_2.insert(p, true)
+        } else if e.name.ends_with(".weight_global_scale") {
+            has_global_scale.insert(p, true)
         } else if e.name.ends_with(".weight_scale_inv") {
             has_scale_inv.insert(p, true)
+        } else if e.name.ends_with(".weight.absmax") || e.name.ends_with(".weight.quant_map") || e.name.ends_with(".bitsandbytes__nf4") {
+            has_nf4.insert(p, true)
+        } else if e.name.ends_with(".signs") {
+            has_signs.insert(p, true)
         }
     }
 
@@ -99,21 +128,39 @@ pub fn detect_module_schemes(entries: [SafetensorEntry]) -> Vec<ModuleScheme> {
         let _ = seen.insert(prefix.clone())
 
         let scheme: bloodengine.core.QuantScheme = if has_trellis.contains(prefix) && has_suh.contains(prefix) {
-            .Exl3 { bits_x10: 35 }
+            .Exl3 { bits_x10: 40 }
         } else if has_trellis.contains(prefix) {
             .JangT { bits_x10: 25 }
         } else if has_tq2.contains(prefix) {
             .JangH { bits: 2, group_size: 32 }
         } else if has_qbits.contains(prefix) {
             .JangH { bits: 3, group_size: 32 }
-        } else if has_scale_2.contains(prefix) {
+        } else if has_nf4.contains(prefix) {
+            .HfPacked { bits: 4, group_size: 64 }
+        } else if has_scale_2.contains(prefix) || has_global_scale.contains(prefix) {
             .NvFp4
         } else if has_scale_inv.contains(prefix) {
             .BlockFp8
-        } else if has_wpacked.contains(prefix) {
-            .HfPacked { bits: 8, group_size: 128 }
+        } else if has_qdata.lookup(prefix) is .Some(qdt) {
+            if qdt == "F8_E4M3" || qdt == "F8_E5M2" {
+                .BlockFp8
+            } else {
+                .HfPacked { bits: 8, group_size: 128 }
+            }
+        } else if has_wpacked.lookup(prefix) is .Some(wpdt) {
+            if wpdt == "U8" && (has_scales.lookup(prefix) is .Some(sdt)) {
+                if sdt == "F8_E4M3" {
+                    .NvFp4
+                } else {
+                    .MxFp4
+                }
+            } else {
+                .HfPacked { bits: 8, group_size: 128 }
+            }
         } else if has_qweight.contains(prefix) {
             .HfPacked { bits: 4, group_size: 128 }
+        } else if has_signs.contains(prefix) && has_scales.contains(prefix) {
+            .Bonsai { bits_x100: 200 }
         } else if has_scales.lookup(prefix) is .Some(scale_dt) {
             if has_biases.contains(prefix) {
                 .Affine { bits: 4, group_size: 64 }
@@ -121,7 +168,9 @@ pub fn detect_module_schemes(entries: [SafetensorEntry]) -> Vec<ModuleScheme> {
                 .MxFp8
             } else if wdtype == "F8_E4M3" {
                 .BlockFp8
-            } else if scale_dt == "U8" && wdtype == "U8" {
+            } else if scale_dt == "F8_E4M3" && (wdtype == "U8" || wdtype == "U32") {
+                .NvFp4
+            } else if scale_dt == "U8" && (wdtype == "U8" || wdtype == "U32") {
                 .MxFp4
             } else {
                 .Affine { bits: 4, group_size: 64 }

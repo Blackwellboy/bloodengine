@@ -91,3 +91,20 @@ pub fn format_anthropic_sse_event(event_name: str, json_body: str) -> str {
 pub fn openai_sse_done() -> str {
     "data: [DONE]\n\n"
 }
+
+/// Reconcile any visible text suffix that arrived in the same streaming delta
+/// as a rejected tool-call tag so the client and stateful Responses history
+/// never lose the final words preceding the rejected markup.
+pub fn reconcile_visible_suffix_before_rejected_tool(emitted_prefix: str, cleaned_visible: str) -> str {
+    if cleaned_visible.len() > emitted_prefix.len() && cleaned_visible.starts_with(emitted_prefix) {
+        return cleaned_visible[emitted_prefix.len()..cleaned_visible.len()].clone()
+    }
+    ""
+}
+
+/// Validate that a tool-call argument payload is a top-level JSON object `{...}`
+/// (never an array `[...]` or scalar that could be coerced into a fabricated `{}`).
+pub fn is_json_object_tool_args(raw_args: str) -> bool {
+    let t = raw_args.trim()
+    t.len() >= 2 && t.starts_with("{") && t.ends_with("}")
+}

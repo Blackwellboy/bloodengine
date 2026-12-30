@@ -72,6 +72,23 @@ if(BE_BUILD_SPARK)
         ${CMAKE_CURRENT_SOURCE_DIR}/spark
     )
 
+    if(CUBLASLT_LIBRARY)
+        add_executable(be_diffusion_cli spark/spark_diffusion.cu)
+        target_include_directories(be_diffusion_cli PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../include
+            ${CMAKE_CURRENT_SOURCE_DIR}/common
+            ${CMAKE_CURRENT_SOURCE_DIR}/spark
+            /usr/local/cuda/include
+        )
+        set_target_properties(be_diffusion_cli PROPERTIES
+            CUDA_ARCHITECTURES "${BE_SPARK_ARCHS}"
+        )
+        target_compile_options(be_diffusion_cli PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
+        )
+        target_link_libraries(be_diffusion_cli PRIVATE ${CUBLASLT_LIBRARY})
+    endif()
+
     add_executable(be_blackwell_verify blackwell/blackwell_verify.cu)
     target_include_directories(be_blackwell_verify PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../include

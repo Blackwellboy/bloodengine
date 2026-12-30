@@ -102,3 +102,16 @@ test "json schema fsm activates after </think>, rolls back specdec in O(1), and 
     assert fsm.state == .Done
     assert fsm.cache_hits > 0
 }
+
+test "streaming responses reconciles visible suffix before rejected tool call and rejects array tool args" {
+    let suffix = reconcile_visible_suffix_before_rejected_tool(
+        "Based on the",
+        "Based on the screenshot: Completion marker:",
+    )
+    assert suffix == " screenshot: Completion marker:"
+    assert reconcile_visible_suffix_before_rejected_tool("same", "same") == ""
+    assert is_json_object_tool_args("{\"path\":\"/tmp/a\"}")
+    assert is_json_object_tool_args("  {}  ")
+    assert !is_json_object_tool_args("[]")
+    assert !is_json_object_tool_args("\"str\"")
+}
