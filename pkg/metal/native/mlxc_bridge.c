@@ -8,6 +8,7 @@
  * Copyright (c) 2026 Jinho Jang (jjang-ai)
  * Licensed under the MIT License.
  */
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include "metal_bridge.h"
