@@ -141,6 +141,29 @@ struct Ds41Runtime {
     template <class... A> void reset_state(A&&...) {}
     void free_gpu() {}
     bool has_native_spec() const { return false; }
+    template <class... A> bool dspark_step(A&&...) { return false; }
+};
+struct Glm54Runtime {
+    template <class... A> bool load(A&&...) { return false; }
+    template <class... A> bool forward_rows(A&&...) { return false; }
+    template <class... A> void reset_state(A&&...) {}
+    void free_gpu() {}
+    bool has_native_spec() const { return false; }
+    template <class... A> void commit_taps(A&&...) {}
+    template <class... A> uint32_t choose_spec_depth(A&&...) { return 0u; }
+    template <class... A> bool propose_spec(A&&...) { return false; }
+    template <class... A> bool verify_and_commit(A&&...) { return false; }
+};
+struct Kimi31Runtime {
+    template <class... A> bool load(A&&...) { return false; }
+    template <class... A> bool forward_rows(A&&...) { return false; }
+    template <class... A> void reset_state(A&&...) {}
+    void free_gpu() {}
+    bool has_native_spec() const { return false; }
+    template <class... A> bool dflash_propose(A&&...) { return false; }
+    template <class... A> void dflash_commit_taps(A&&...) {}
+    template <class... A> void save_recurrent_state(A&&...) {}
+    template <class... A> void restore_recurrent_state(A&&...) {}
 };
 ''' + stubs + host + extra + r'''
 int main(int argc, char** argv) {

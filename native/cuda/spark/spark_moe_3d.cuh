@@ -61,7 +61,8 @@ enum Moe3DKind : uint32_t {
     MOE3D_JANGT  = 1, /* 1.0/1.5/2.0/2.5/3.0b H128 trellis: jt_packed U32 [E,N,W], jt_scale F32 [E,N], jt_su F32 [K], opt jt_cs F32 [E,K], opt jt_ocol I32 [E,O], opt jt_wout F16 [E,N,O] */
     MOE3D_JANGH2 = 2, /* 2/3/4b H32 OddCubicV2: tq2_packed U32 [E,N,W], tq2_scales F16 [E,N] */
     MOE3D_AFFINE = 3, /* 2/3/4/6/8b unsigned affine: q U32 [E,N,W], s BF16 [E,N,K/gs], b BF16 [E,N,K/gs] */
-    MOE3D_NVFP4  = 4, /* E2M1 U8 [E,N,K/2] + UE4M3 U8 [E,N,K/16] + inv_global_scale F32 [E] (= 1.0f / weight_global_scale) */
+    MOE3D_NVFP4  = 4, /* E2M1 U8 [E,N,K/2] + UE4M3 U8 [E,N,K/16] + global_mult F32 [E] */
+    MOE3D_MXFP8  = 5, /* OCP MXFP8: F8_E4M3 U8 [E,N,K] + UE8M0 U8 [E,N,K/32], group_size=32, scale=exp2(u8-127) */
 };
 
 enum Moe3DRouteKind : uint32_t {
@@ -105,6 +106,7 @@ struct Moe3DProj {
             return ((off_last + 12u + 31u) >> 5u) + 1u;
         }
         if (kind == MOE3D_NVFP4) return (K + 1u) >> 1u;
+        if (kind == MOE3D_MXFP8) return K;
         return (K * bits + 31u) >> 5u;
     }
 
@@ -432,6 +434,28 @@ static __device__ __forceinline__ uint32_t moe3d_ue4m3x2_to_f16x2_hw(uint16_t s2
     return out;
 }
 #endif
+
+static __device__ __forceinline__ float4 moe3d_e4m3x4_to_f4(uint32_t word) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t h0, h1;
+    const uint16_t lo = static_cast<uint16_t>(word & 0xFFFFu);
+    const uint16_t hi = static_cast<uint16_t>(word >> 16u);
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h0) : "h"(lo));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h1) : "h"(hi));
+    __half2 p0, p1;
+    memcpy(&p0, &h0, 4);
+    memcpy(&p1, &h1, 4);
+    const float2 f0 = __half22float2(p0);
+    const float2 f1 = __half22float2(p1);
+    return make_float4(f0.x, f0.y, f1.x, f1.y);
+#else
+    return make_float4(
+        fp8_e4m3_to_f32(static_cast<uint8_t>( word         & 0xFFu)),
+        fp8_e4m3_to_f32(static_cast<uint8_t>((word >>  8u) & 0xFFu)),
+        fp8_e4m3_to_f32(static_cast<uint8_t>((word >> 16u) & 0xFFu)),
+        fp8_e4m3_to_f32(static_cast<uint8_t>((word >> 24u) & 0xFFu)));
+#endif
+}
 
 static __device__ __forceinline__ int moe3d_dp4a_u8s8(uint32_t u, int32_t s, int32_t acc) {
     int out;
@@ -815,6 +839,59 @@ static __device__ __forceinline__ void moe3d_nvfp4_smem_step(
             MOE3D_APPLY_C(C, NVF_SMEM_FOLD);
             #undef NVF_SMEM_FOLD
         }
+    }
+}
+
+/* 3a-2. SMEM-staged OCP MXFP8 step over 1 BK=512 chunk (16 lanes x 32 weights = 1 MXFP8 group/lane, 0-ULP Law-7!) */
+template <int C>
+static __device__ __forceinline__ void moe3d_mxfp8_smem_step(
+    const uint4* __restrict__ w4p, const uint8_t* __restrict__ sr,
+    uint32_t g, uint32_t hw_lane,
+    const float (&s_x)[8][16][36],
+    Moe3DAcc<C>& acc)
+{
+    const uint4 w_lo = load_u4_l1_noalloc(w4p, static_cast<size_t>(g) * 2ULL + 0ULL);
+    const uint4 w_hi = load_u4_l1_noalloc(w4p, static_cast<size_t>(g) * 2ULL + 1ULL);
+    const float sc   = decode_ue8m0_f32(__ldg(&sr[g]));
+    if constexpr (C == 1) {
+        float dg = 0.0f;
+        #pragma unroll
+        for (uint32_t q = 0u; q < 8u; ++q) {
+            const uint32_t word = (q == 0u) ? w_lo.x : ((q == 1u) ? w_lo.y : ((q == 2u) ? w_lo.z : ((q == 3u) ? w_lo.w
+                                : ((q == 4u) ? w_hi.x : ((q == 5u) ? w_hi.y : ((q == 6u) ? w_hi.z : w_hi.w))))));
+            const float4 d = moe3d_e4m3x4_to_f4(word);
+            const float4 a = *reinterpret_cast<const float4*>(&s_x[0][hw_lane][q * 4u]);
+            dg = fmaf(d.x, a.x, dg);
+            dg = fmaf(d.y, a.y, dg);
+            dg = fmaf(d.z, a.z, dg);
+            dg = fmaf(d.w, a.w, dg);
+        }
+        acc.v0 = fmaf(dg, sc, acc.v0);
+    } else {
+        Moe3DAcc<C> dg{};
+        #pragma unroll 1
+        for (uint32_t q = 0u; q < 8u; ++q) {
+            const uint32_t word = (q == 0u) ? w_lo.x : ((q == 1u) ? w_lo.y : ((q == 2u) ? w_lo.z : ((q == 3u) ? w_lo.w
+                                : ((q == 4u) ? w_hi.x : ((q == 5u) ? w_hi.y : ((q == 6u) ? w_hi.z : w_hi.w))))));
+            const float4 d = moe3d_e4m3x4_to_f4(word);
+            const uint32_t col = q * 4u;
+            #define MX8_SMEM_FMA(IDX, VFIELD, OFIELD) \
+                { \
+                    const float4 a = *reinterpret_cast<const float4*>(&s_x[(IDX)][hw_lane][col]); \
+                    float r = dg.VFIELD; \
+                    r = fmaf(d.x, a.x, r); \
+                    r = fmaf(d.y, a.y, r); \
+                    r = fmaf(d.z, a.z, r); \
+                    r = fmaf(d.w, a.w, r); \
+                    dg.VFIELD = r; \
+                }
+            MOE3D_APPLY_C(C, MX8_SMEM_FMA);
+            #undef MX8_SMEM_FMA
+        }
+        #define MX8_SMEM_FOLD(IDX, VFIELD, OFIELD) \
+            acc.VFIELD = fmaf(dg.VFIELD, sc, acc.VFIELD);
+        MOE3D_APPLY_C(C, MX8_SMEM_FOLD);
+        #undef MX8_SMEM_FOLD
     }
 }
 
@@ -1281,6 +1358,20 @@ static __device__ __forceinline__ float moe3d_dot_nvfp4_row(
     return warp_reduce_sum(acc) * inv_gs;
 }
 
+static __device__ __forceinline__ float moe3d_dot_mxfp8_row(
+    const Moe3DProj& p, size_t erow, const float* __restrict__ x, uint32_t lane)
+{
+    const uint32_t gpr  = (p.K + 31u) >> 5u;
+    const uint8_t* wr_b = reinterpret_cast<const uint8_t*>(p.d_w) + erow * p.K;
+    const uint8_t* sr   = reinterpret_cast<const uint8_t*>(p.d_s) + erow * gpr;
+    float acc = 0.0f;
+    for (uint32_t c = lane; c < p.K; c += 32u) {
+        const float sc = decode_ue8m0_f32(__ldg(&sr[c >> 5u]));
+        acc = fmaf(fp8_e4m3_to_f32(__ldg(&wr_b[c])) * sc, x[c], acc);
+    }
+    return warp_reduce_sum(acc);
+}
+
 static __device__ __forceinline__ float moe3d_dot_row_dispatch(
     const Moe3DProj& p, uint32_t local_e, size_t erow,
     const float* __restrict__ x_orig, const float* __restrict__ x_rot, uint32_t lane)
@@ -1291,6 +1382,7 @@ static __device__ __forceinline__ float moe3d_dot_row_dispatch(
         case MOE3D_JANGH2: return moe3d_dot_jangh2_generic_multi<1>(p, erow, x_rot, z, lane).v0;
         case MOE3D_AFFINE: return moe3d_dot_affine_f32_row_multi<1>(p, erow, x_orig, z, lane).v0;
         case MOE3D_NVFP4:  return moe3d_dot_nvfp4_row(p, local_e, erow, x_orig, lane);
+        case MOE3D_MXFP8:  return moe3d_dot_mxfp8_row(p, erow, x_orig, lane);
         default:           return 0.0f;
     }
 }
@@ -1951,6 +2043,233 @@ static __global__ __launch_bounds__(256, 2) void k_moe3d_down_coop_nvfp4(
             if (row < down.N && hw_lane == 0u) moe3d_store_slots_c<4>(dst_out, s_slots, s0, cnt, down.N, row, dv);
         } else {
             const auto dv = moe3d_nvfp4_smem_run<8>(down, local_e, row, hw_lane, tid, act_orig, s_slots, s0, cnt, top_k, true, s_x, s_e2m1, s_ue4m3);
+            if (row < down.N && hw_lane == 0u) moe3d_store_slots_c<8>(dst_out, s_slots, s0, cnt, down.N, row, dv);
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+/* --- 6a-2. Cooperative M=1..16 OCP MXFP8 (256 threads = 16 rows/CTA, SMEM s_x + C=1..8, 0-ULP Law-7!) --- */
+template <int C>
+static __device__ __forceinline__ Moe3DAcc<C> moe3d_mxfp8_smem_run(
+    const Moe3DProj& p, uint32_t local_e, uint32_t row, uint32_t hw_lane, uint32_t tid,
+    const float* __restrict__ x_base, const uint16_t* s_slots, uint32_t s0, uint32_t cnt,
+    uint32_t top_k, bool per_slot, float (&s_x)[8][16][36])
+{
+    const uint32_t gpr  = (p.K + 31u) >> 5u;
+    const uint32_t sr_r = (row < p.N) ? row : (p.N - 1u);
+    const size_t   erow = static_cast<size_t>(local_e) * p.eff_stride_n() + p.row_offset + sr_r;
+    const uint8_t* wr_b = reinterpret_cast<const uint8_t*>(p.d_w) + erow * p.K;
+    const uint8_t* sr   = reinterpret_cast<const uint8_t*>(p.d_s) + erow * gpr;
+    const bool fast_ok  = ((p.K & 31u) == 0u) && ((reinterpret_cast<uintptr_t>(p.d_w) & 15ULL) == 0ULL);
+    Moe3DAcc<C> acc{};
+
+    if (fast_ok) {
+        const uint4* w4p = reinterpret_cast<const uint4*>(wr_b);
+        const uint32_t ng = p.K >> 5u;
+        for (uint32_t k0 = 0u; k0 < p.K; k0 += 512u) {
+            moe3d_coop_load_sx_f32<C, 16u, 32u, 36u>(s_x, x_base, s_slots, s0, cnt, top_k, p.K, k0, per_slot, tid);
+            __syncthreads();
+            const uint32_t g = (k0 >> 5u) + hw_lane;
+            if (row < p.N && g < ng) {
+                moe3d_mxfp8_smem_step<C>(w4p, sr, g, hw_lane, s_x, acc);
+            }
+            __syncthreads();
+        }
+    } else if (row < p.N) {
+        const auto xo = moe3d_build_xoff<C>(s_slots, s0, cnt, top_k, p.K, per_slot);
+        for (uint32_t c = hw_lane; c < p.K; c += 16u) {
+            const float wv = fp8_e4m3_to_f32(__ldg(&wr_b[c])) * decode_ue8m0_f32(__ldg(&sr[c >> 5u]));
+            #define MX8_GF(IDX, VFIELD, OFIELD) \
+                acc.VFIELD = fmaf(wv, (x_base + xo.OFIELD)[c], acc.VFIELD);
+            MOE3D_APPLY_C(C, MX8_GF);
+            #undef MX8_GF
+        }
+    }
+
+    Moe3DAcc<C> res{};
+    if (row < p.N) {
+        #define MX8_RR(IDX, VFIELD, OFIELD) \
+            res.VFIELD = moe3d_hw16_reduce_sum(acc.VFIELD);
+        MOE3D_APPLY_C(C, MX8_RR);
+        #undef MX8_RR
+    }
+    return res;
+}
+
+template <int C>
+static __device__ __forceinline__ void moe3d_mxfp8_gu_smem_run(
+    const Moe3DProj& gate, const Moe3DProj& up, uint32_t local_e, uint32_t row, uint32_t hw_lane, uint32_t tid,
+    const float* __restrict__ x_base, const uint16_t* s_slots, uint32_t s0, uint32_t cnt,
+    uint32_t top_k, float* __restrict__ act_out, uint32_t act_kind, float clamp_limit,
+    float (&s_x)[8][16][36])
+{
+    const uint32_t gpr  = (gate.K + 31u) >> 5u;
+    const uint32_t sr_r = (row < gate.N) ? row : (gate.N - 1u);
+    const size_t erow_g = static_cast<size_t>(local_e) * gate.eff_stride_n() + gate.row_offset + sr_r;
+    const size_t erow_u = static_cast<size_t>(local_e) * up.eff_stride_n()   + up.row_offset   + sr_r;
+    const uint8_t* wgb  = reinterpret_cast<const uint8_t*>(gate.d_w) + erow_g * gate.K;
+    const uint8_t* sgb  = reinterpret_cast<const uint8_t*>(gate.d_s) + erow_g * gpr;
+    const uint8_t* wub  = reinterpret_cast<const uint8_t*>(up.d_w)   + erow_u * up.K;
+    const uint8_t* sub  = reinterpret_cast<const uint8_t*>(up.d_s)   + erow_u * gpr;
+    const bool fast_ok  = ((gate.K & 31u) == 0u)
+                       && ((reinterpret_cast<uintptr_t>(gate.d_w) & 15ULL) == 0ULL)
+                       && ((reinterpret_cast<uintptr_t>(up.d_w)   & 15ULL) == 0ULL);
+    Moe3DAcc<C> ag{}, au{};
+
+    if (fast_ok) {
+        const uint4* w4g = reinterpret_cast<const uint4*>(wgb);
+        const uint4* w4u = reinterpret_cast<const uint4*>(wub);
+        const uint32_t ng = gate.K >> 5u;
+        for (uint32_t k0 = 0u; k0 < gate.K; k0 += 512u) {
+            moe3d_coop_load_sx_f32<C, 16u, 32u, 36u>(s_x, x_base, s_slots, s0, cnt, top_k, gate.K, k0, false, tid);
+            __syncthreads();
+            const uint32_t g = (k0 >> 5u) + hw_lane;
+            if (row < gate.N && g < ng) {
+                moe3d_mxfp8_smem_step<C>(w4g, sgb, g, hw_lane, s_x, ag);
+                moe3d_mxfp8_smem_step<C>(w4u, sub, g, hw_lane, s_x, au);
+            }
+            __syncthreads();
+        }
+    } else if (row < gate.N) {
+        const auto xo = moe3d_build_xoff<C>(s_slots, s0, cnt, top_k, gate.K, false);
+        for (uint32_t c = hw_lane; c < gate.K; c += 16u) {
+            const float wg = fp8_e4m3_to_f32(__ldg(&wgb[c])) * decode_ue8m0_f32(__ldg(&sgb[c >> 5u]));
+            const float wu = fp8_e4m3_to_f32(__ldg(&wub[c])) * decode_ue8m0_f32(__ldg(&sub[c >> 5u]));
+            #define MX8_GG(IDX, VFIELD, OFIELD) \
+                { const float xv = (x_base + xo.OFIELD)[c]; ag.VFIELD = fmaf(wg, xv, ag.VFIELD); au.VFIELD = fmaf(wu, xv, au.VFIELD); }
+            MOE3D_APPLY_C(C, MX8_GG);
+            #undef MX8_GG
+        }
+    }
+
+    if (row < gate.N) {
+        #define MX8_GUST(IDX, VFIELD, OFIELD) \
+            { \
+                const float gv = moe3d_hw16_reduce_sum(ag.VFIELD); \
+                const float uv = moe3d_hw16_reduce_sum(au.VFIELD); \
+                if (hw_lane == 0u && s0 + (IDX) < cnt) { \
+                    const uint32_t ms = s_slots[s0 + (IDX)]; \
+                    act_out[static_cast<size_t>(ms) * gate.N + row] = moe3d_apply_act(gv, uv, act_kind, clamp_limit); \
+                } \
+            }
+        MOE3D_APPLY_C(C, MX8_GUST);
+        #undef MX8_GUST
+    }
+}
+
+static __global__ __launch_bounds__(256, 2) void k_moe3d_gu_coop_mxfp8(
+    Moe3DProj gate, Moe3DProj up,
+    const Moe3DUniqueExp* __restrict__ d_uniq, const uint32_t* __restrict__ d_n_uniq,
+    const int32_t*        __restrict__ top_ids,
+    const float*          __restrict__ x_orig,
+    float*                __restrict__ act_out,
+    uint32_t top_k, uint32_t act_kind, float clamp_limit, uint32_t ep_start, uint32_t ep_end)
+{
+    BE_PDL_ENTRY();
+    __shared__ __align__(16) float s_x[8][16][36];
+    __shared__ uint16_t s_slots[16];
+
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t hw      = tid >> 4u;
+    const uint32_t hw_lane = tid & 15u;
+    const uint32_t row     = blockIdx.x * 16u + hw;
+    const uint32_t u       = blockIdx.y;
+
+    uint32_t local_e = 0u, cnt = 0u;
+    if (d_uniq) {
+        if (u >= *d_n_uniq) { BE_PDL_TAIL(); return; }
+        const Moe3DUniqueExp& ue = d_uniq[u];
+        local_e = ue.local_e;
+        cnt     = ue.count;
+        if (tid < 16u) s_slots[tid] = ue.slots[tid];
+    } else {
+        if (u >= top_k) { BE_PDL_TAIL(); return; }
+        const int32_t gid = top_ids[u];
+        if (gid < static_cast<int32_t>(ep_start) || gid >= static_cast<int32_t>(ep_end)) {
+            if (row < gate.N && hw_lane == 0u) act_out[static_cast<size_t>(u) * gate.N + row] = 0.0f;
+            BE_PDL_TAIL(); return;
+        }
+        local_e = static_cast<uint32_t>(gid) - ep_start;
+        if (local_e >= gate.E || local_e >= up.E) {
+            if (row < gate.N && hw_lane == 0u) act_out[static_cast<size_t>(u) * gate.N + row] = 0.0f;
+            BE_PDL_TAIL(); return;
+        }
+        cnt = 1u;
+        if (tid == 0u) s_slots[0] = static_cast<uint16_t>(u);
+    }
+    __syncthreads();
+
+    for (uint32_t s0 = 0u; s0 < cnt; s0 += 8u) {
+        const uint32_t rem = min(8u, cnt - s0);
+        if (rem == 1u) {
+            moe3d_mxfp8_gu_smem_run<1>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, clamp_limit, s_x);
+        } else if (rem == 2u) {
+            moe3d_mxfp8_gu_smem_run<2>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, clamp_limit, s_x);
+        } else if (rem <= 4u) {
+            moe3d_mxfp8_gu_smem_run<4>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, clamp_limit, s_x);
+        } else {
+            moe3d_mxfp8_gu_smem_run<8>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, clamp_limit, s_x);
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+static __global__ __launch_bounds__(256, 2) void k_moe3d_down_coop_mxfp8(
+    Moe3DProj down,
+    const Moe3DUniqueExp* __restrict__ d_uniq, const uint32_t* __restrict__ d_n_uniq,
+    const int32_t*        __restrict__ top_ids, const float* __restrict__ top_w,
+    const float*          __restrict__ act_orig,
+    float*                __restrict__ dst_out,
+    uint32_t top_k, uint32_t ep_start, uint32_t ep_end)
+{
+    BE_PDL_ENTRY();
+    __shared__ __align__(16) float s_x[8][16][36];
+    __shared__ uint16_t s_slots[16];
+
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t hw      = tid >> 4u;
+    const uint32_t hw_lane = tid & 15u;
+    const uint32_t row     = blockIdx.x * 16u + hw;
+
+    if (!d_uniq) {
+        float tot = 0.0f;
+        for (uint32_t slot = 0u; slot < top_k; ++slot) {
+            const int32_t gid = top_ids[slot];
+            if (gid < static_cast<int32_t>(ep_start) || gid >= static_cast<int32_t>(ep_end)) continue;
+            const uint32_t le = static_cast<uint32_t>(gid) - ep_start;
+            if (le >= down.E) continue;
+            if (tid == 0u) s_slots[0] = static_cast<uint16_t>(slot);
+            __syncthreads();
+            const float dot = moe3d_mxfp8_smem_run<1>(down, le, row, hw_lane, tid, act_orig, s_slots, 0u, 1u, top_k, true, s_x).v0;
+            if (row < down.N && hw_lane == 0u) tot = fmaf(dot, top_w[slot], tot);
+        }
+        if (row < down.N && hw_lane == 0u) dst_out[row] = tot;
+        BE_PDL_TAIL();
+        return;
+    }
+
+    const uint32_t u = blockIdx.y;
+    if (u >= *d_n_uniq) { BE_PDL_TAIL(); return; }
+    const Moe3DUniqueExp& ue = d_uniq[u];
+    const uint32_t local_e = ue.local_e;
+    const uint32_t cnt     = ue.count;
+    if (tid < 16u) s_slots[tid] = ue.slots[tid];
+    __syncthreads();
+
+    for (uint32_t s0 = 0u; s0 < cnt; s0 += 8u) {
+        const uint32_t rem = min(8u, cnt - s0);
+        if (rem == 1u) {
+            const auto dv = moe3d_mxfp8_smem_run<1>(down, local_e, row, hw_lane, tid, act_orig, s_slots, s0, cnt, top_k, true, s_x);
+            if (row < down.N && hw_lane == 0u) moe3d_store_slots_c<1>(dst_out, s_slots, s0, cnt, down.N, row, dv);
+        } else if (rem == 2u) {
+            const auto dv = moe3d_mxfp8_smem_run<2>(down, local_e, row, hw_lane, tid, act_orig, s_slots, s0, cnt, top_k, true, s_x);
+            if (row < down.N && hw_lane == 0u) moe3d_store_slots_c<2>(dst_out, s_slots, s0, cnt, down.N, row, dv);
+        } else if (rem <= 4u) {
+            const auto dv = moe3d_mxfp8_smem_run<4>(down, local_e, row, hw_lane, tid, act_orig, s_slots, s0, cnt, top_k, true, s_x);
+            if (row < down.N && hw_lane == 0u) moe3d_store_slots_c<4>(dst_out, s_slots, s0, cnt, down.N, row, dv);
+        } else {
+            const auto dv = moe3d_mxfp8_smem_run<8>(down, local_e, row, hw_lane, tid, act_orig, s_slots, s0, cnt, top_k, true, s_x);
             if (row < down.N && hw_lane == 0u) moe3d_store_slots_c<8>(dst_out, s_slots, s0, cnt, down.N, row, dv);
         }
     }
@@ -3790,6 +4109,302 @@ static __global__ __launch_bounds__(256, 2) void k_moe3d_grp_single_nvfp4_tc(
     BE_PDL_TAIL();
 }
 
+/* ---- 8a-2. Cooperative sB Decoder & Grouped TC Kernels: OCP MXFP8 (BM=96, BN=64 GU / BN=128 Down) ---- */
+
+static __device__ __forceinline__ void moe3d_tc96_decode_mxfp8_fast(
+    uint16_t (&sB)[64][136], uint32_t r, uint32_t q, uint4 w0, uint4 w1, uint8_t sb)
+{
+    const float sc = decode_ue8m0_f32(sb);
+    auto dec8 = [&](uint32_t a, uint32_t b) -> uint4 {
+        const float4 f0 = moe3d_e4m3x4_to_f4(a);
+        const float4 f1 = moe3d_e4m3x4_to_f4(b);
+        return make_uint4(
+            moe3d_pack_f16x2_u32(f0.x * sc, f0.y * sc),
+            moe3d_pack_f16x2_u32(f0.z * sc, f0.w * sc),
+            moe3d_pack_f16x2_u32(f1.x * sc, f1.y * sc),
+            moe3d_pack_f16x2_u32(f1.z * sc, f1.w * sc));
+    };
+    *reinterpret_cast<uint4*>(&sB[r][q * 32u +  0u]) = dec8(w0.x, w0.y);
+    *reinterpret_cast<uint4*>(&sB[r][q * 32u +  8u]) = dec8(w0.z, w0.w);
+    *reinterpret_cast<uint4*>(&sB[r][q * 32u + 16u]) = dec8(w1.x, w1.y);
+    *reinterpret_cast<uint4*>(&sB[r][q * 32u + 24u]) = dec8(w1.z, w1.w);
+}
+
+static __device__ __forceinline__ void moe3d_tc96_load_sB_mxfp8_slow(
+    uint16_t (&sB)[64][136],
+    const Moe3DProj& proj, uint32_t local_e, uint32_t bn_sub, uint32_t k0, uint32_t r, uint32_t q)
+{
+    const uint32_t col_base = k0 + q * 32u;
+    const uint32_t K = proj.K;
+    if (bn_sub + r >= proj.N || col_base >= K) {
+        #pragma unroll
+        for (uint32_t j = 0u; j < 4u; ++j) *reinterpret_cast<uint4*>(&sB[r][q * 32u + j * 8u]) = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
+    const uint32_t gpr  = (K + 31u) >> 5u;
+    const size_t   erow = static_cast<size_t>(local_e) * proj.eff_stride_n() + proj.row_offset + (bn_sub + r);
+    const uint8_t* wb   = reinterpret_cast<const uint8_t*>(proj.d_w) + erow * K;
+    const uint8_t* sb   = reinterpret_cast<const uint8_t*>(proj.d_s) + erow * gpr;
+    const uint32_t go   = col_base >> 5u;
+    const float    sc   = (go < gpr) ? decode_ue8m0_f32(__ldg(&sb[go])) : 0.0f;
+    #pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        const uint32_t c0 = col_base + j * 8u;
+        auto d2 = [&](uint32_t c) -> uint32_t {
+            const float v0 = (c      < K) ? (fp8_e4m3_to_f32(__ldg(&wb[c]))      * sc) : 0.0f;
+            const float v1 = (c + 1u < K) ? (fp8_e4m3_to_f32(__ldg(&wb[c + 1u])) * sc) : 0.0f;
+            return moe3d_pack_f16x2_u32(v0, v1);
+        };
+        *reinterpret_cast<uint4*>(&sB[r][q * 32u + j * 8u]) =
+            make_uint4(d2(c0 + 0u), d2(c0 + 2u), d2(c0 + 4u), d2(c0 + 6u));
+    }
+}
+
+static __global__ __launch_bounds__(256, 2) void k_moe3d_grp_gu_mxfp8_tc(
+    Moe3DProj gate, Moe3DProj up,
+    const __half*        __restrict__ x_f16,
+    const float*         __restrict__ x_scale,
+    const int32_t*       __restrict__ d_slot_tok,
+    const Moe3DTileDesc* __restrict__ d_tiles,
+    const uint32_t*      __restrict__ d_counters,
+    __half*              __restrict__ d_act_f16,
+    uint32_t act_kind, float clamp_limit, uint32_t do_out_fwht32)
+{
+    BE_PDL_ENTRY();
+    const uint32_t tile_idx = blockIdx.y;
+    const uint32_t bn       = blockIdx.x * 64u;
+    if (tile_idx >= d_counters[0] || bn >= gate.N) { BE_PDL_TAIL(); return; }
+
+    __shared__ __align__(16) union {
+        struct { uint16_t sA[96][136]; uint16_t sB[64][136]; } ab;
+        uint16_t s_act[96][64];
+        float    s_out[96][65];
+    } smem;
+    __shared__ int32_t s_tok[96];
+    __shared__ float   s_xsc[96];
+
+    const Moe3DTileDesc tl = d_tiles[tile_idx];
+    const uint32_t local_e    = tl.local_expert;
+    const uint32_t slot_start = tl.slot_start;
+    const uint32_t m_len      = tl.m_len;
+    const uint32_t tid        = threadIdx.x;
+
+    if (tid < 96u) {
+        const int32_t tok = (tid < m_len) ? d_slot_tok[slot_start + tid] : 0;
+        s_tok[tid] = tok;
+        s_xsc[tid] = (tid < m_len && x_scale) ? x_scale[tok] : 1.0f;
+    }
+    moe3d_tc96_zero_pad_sA(smem.ab.sA, m_len, tid);
+    __syncthreads();
+
+    const uint32_t K   = gate.K;
+    const uint32_t gpr = (K + 31u) >> 5u;
+    const bool fast_w  = ((K & 127u) == 0u)
+                      && ((reinterpret_cast<uintptr_t>(gate.d_w) & 15ULL) == 0ULL)
+                      && ((reinterpret_cast<uintptr_t>(up.d_w)   & 15ULL) == 0ULL)
+                      && ((reinterpret_cast<uintptr_t>(x_f16)    & 15ULL) == 0ULL);
+
+    Moe3DTcAcc24 ag{}, au{};
+    if (fast_w) {
+        const uint64_t pol = moe3d_l2_evict_first_policy();
+        const uint32_t r   = tid >> 2u;
+        const uint32_t q   = tid & 3u;
+        const bool row_ok  = (bn + r < gate.N);
+        const uint32_t sr  = row_ok ? (bn + r) : (gate.N - 1u);
+        const size_t er_g  = static_cast<size_t>(local_e) * gate.eff_stride_n() + gate.row_offset + sr;
+        const size_t er_u  = static_cast<size_t>(local_e) * up.eff_stride_n()   + up.row_offset   + sr;
+        const uint4*   w4g_p = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(gate.d_w) + er_g * K);
+        const uint4*   w4u_p = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(up.d_w)   + er_u * K);
+        const uint8_t* sg_p  = reinterpret_cast<const uint8_t*>(gate.d_s) + er_g * gpr;
+        const uint8_t* su_p  = reinterpret_cast<const uint8_t*>(up.d_s)   + er_u * gpr;
+
+        for (uint32_t k0 = 0u; k0 < K; k0 += 128u) {
+            const Moe3DRegA6 regA = moe3d_tc96_prefetch_sA(x_f16, s_tok, tid, m_len, k0, K, true);
+            const size_t g_idx = static_cast<size_t>(k0 >> 5u) + q;
+            if (row_ok) {
+                const uint4 w0 = moe3d_ld_u4_stream(w4g_p, g_idx * 2ULL + 0ULL, pol);
+                const uint4 w1 = moe3d_ld_u4_stream(w4g_p, g_idx * 2ULL + 1ULL, pol);
+                moe3d_tc96_decode_mxfp8_fast(smem.ab.sB, r, q, w0, w1, __ldg(&sg_p[g_idx]));
+            } else {
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) *reinterpret_cast<uint4*>(&smem.ab.sB[r][q * 32u + j * 8u]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+            moe3d_tc96_store_sA(smem.ab.sA, regA, tid, m_len);
+            __syncthreads();
+            moe3d_tc96_mma_128(smem.ab.sA, smem.ab.sB, m_len, ag);
+            __syncthreads();
+            if (row_ok) {
+                const uint4 w0 = moe3d_ld_u4_stream(w4u_p, g_idx * 2ULL + 0ULL, pol);
+                const uint4 w1 = moe3d_ld_u4_stream(w4u_p, g_idx * 2ULL + 1ULL, pol);
+                moe3d_tc96_decode_mxfp8_fast(smem.ab.sB, r, q, w0, w1, __ldg(&su_p[g_idx]));
+            }
+            __syncthreads();
+            moe3d_tc96_mma_128(smem.ab.sA, smem.ab.sB, m_len, au);
+            if (k0 + 128u < K) __syncthreads();
+        }
+    } else {
+        const uint32_t r = tid >> 2u, q = tid & 3u;
+        for (uint32_t k0 = 0u; k0 < K; k0 += 128u) {
+            moe3d_tc96_load_sA_direct(smem.ab.sA, x_f16, s_tok, tid, m_len, k0, K, false);
+            moe3d_tc96_load_sB_mxfp8_slow(smem.ab.sB, gate, local_e, bn, k0, r, q);
+            __syncthreads();
+            moe3d_tc96_mma_128(smem.ab.sA, smem.ab.sB, m_len, ag);
+            __syncthreads();
+            moe3d_tc96_load_sB_mxfp8_slow(smem.ab.sB, up, local_e, bn, k0, r, q);
+            __syncthreads();
+            moe3d_tc96_mma_128(smem.ab.sA, smem.ab.sB, m_len, au);
+            if (k0 + 128u < K) __syncthreads();
+        }
+    }
+
+    const uint32_t warp   = tid >> 5u;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t m_warp = warp >> 2u;
+    const uint32_t n_base = (warp & 3u) * 16u;
+    const uint32_t g      = lane >> 2u;
+    const uint32_t t      = lane & 3u;
+    moe3d_tc96_scale_acc(ag, s_xsc, m_warp, m_len, g, 1.0f, 1.0f, 1.0f, 1.0f);
+    moe3d_tc96_scale_acc(au, s_xsc, m_warp, m_len, g, 1.0f, 1.0f, 1.0f, 1.0f);
+    moe3d_tc96_gu_epilogue(smem.s_act, smem.s_out, d_act_f16, slot_start, m_len, bn, gate.N,
+                           tid, warp, lane, m_warp, n_base, g, t, ag, au, act_kind, clamp_limit, do_out_fwht32);
+    BE_PDL_TAIL();
+}
+
+template <bool IS_DOWN_SCATTER>
+static __global__ __launch_bounds__(256, 2) void k_moe3d_grp_single_mxfp8_tc(
+    Moe3DProj proj,
+    const __half*        __restrict__ x_f16,
+    const float*         __restrict__ x_scale,
+    const int32_t*       __restrict__ d_slot_tok,
+    const float*         __restrict__ d_slot_wt,
+    const Moe3DTileDesc* __restrict__ d_tiles,
+    const uint32_t*      __restrict__ d_counters,
+    float*               __restrict__ d_out,
+    uint32_t x_per_slot)
+{
+    BE_PDL_ENTRY();
+    const uint32_t tile_idx = blockIdx.y;
+    const uint32_t bn       = IS_DOWN_SCATTER ? (blockIdx.x * 128u) : (blockIdx.x * 64u);
+    if (tile_idx >= d_counters[0] || bn >= proj.N) { BE_PDL_TAIL(); return; }
+
+    __shared__ __align__(16) union {
+        struct { uint16_t sA[96][136]; uint16_t sB[64][136]; } ab;
+        float s_out[96][65];
+    } smem;
+    __shared__ int32_t s_row[96];
+    __shared__ int32_t s_tok[96];
+    __shared__ float   s_wt[96];
+    __shared__ float   s_xsc[96];
+
+    const Moe3DTileDesc tl = d_tiles[tile_idx];
+    const uint32_t local_e    = tl.local_expert;
+    const uint32_t slot_start = tl.slot_start;
+    const uint32_t m_len      = tl.m_len;
+    const uint32_t tid        = threadIdx.x;
+
+    if (tid < 96u) {
+        const int32_t tok = (tid < m_len) ? d_slot_tok[slot_start + tid] : 0;
+        const int32_t rw  = x_per_slot ? static_cast<int32_t>(slot_start + tid) : tok;
+        s_tok[tid] = tok;
+        s_row[tid] = rw;
+        s_wt[tid]  = (tid < m_len) ? d_slot_wt[slot_start + tid] : 0.0f;
+        s_xsc[tid] = (tid < m_len && x_scale) ? x_scale[rw] : 1.0f;
+    }
+    moe3d_tc96_zero_pad_sA(smem.ab.sA, m_len, tid);
+    __syncthreads();
+
+    const uint32_t K   = proj.K;
+    const uint32_t gpr = (K + 31u) >> 5u;
+    const bool fast_w  = ((K & 127u) == 0u)
+                      && ((reinterpret_cast<uintptr_t>(proj.d_w) & 15ULL) == 0ULL)
+                      && ((reinterpret_cast<uintptr_t>(x_f16)    & 15ULL) == 0ULL);
+    const bool has_n1  = IS_DOWN_SCATTER && (bn + 64u < proj.N);
+
+    Moe3DTcAcc24 a0{}, a1{};
+    if (fast_w) {
+        const uint64_t pol = moe3d_l2_evict_first_policy();
+        const uint32_t r   = tid >> 2u;
+        const uint32_t q   = tid & 3u;
+        const bool row0_ok = (bn + r < proj.N);
+        const bool row1_ok = has_n1 && (bn + 64u + r < proj.N);
+        const uint32_t sr0 = row0_ok ? (bn + r)       : (proj.N - 1u);
+        const uint32_t sr1 = row1_ok ? (bn + 64u + r) : (proj.N - 1u);
+        const size_t er0   = static_cast<size_t>(local_e) * proj.eff_stride_n() + proj.row_offset + sr0;
+        const size_t er1   = static_cast<size_t>(local_e) * proj.eff_stride_n() + proj.row_offset + sr1;
+        const uint4*   w4a_p = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(proj.d_w) + er0 * K);
+        const uint4*   w4b_p = reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(proj.d_w) + er1 * K);
+        const uint8_t* sa_p  = reinterpret_cast<const uint8_t*>(proj.d_s) + er0 * gpr;
+        const uint8_t* sb_p  = reinterpret_cast<const uint8_t*>(proj.d_s) + er1 * gpr;
+
+        for (uint32_t k0 = 0u; k0 < K; k0 += 128u) {
+            const Moe3DRegA6 regA = moe3d_tc96_prefetch_sA(x_f16, s_row, tid, m_len, k0, K, true);
+            const size_t g_idx = static_cast<size_t>(k0 >> 5u) + q;
+            if (row0_ok) {
+                const uint4 w0 = moe3d_ld_u4_stream(w4a_p, g_idx * 2ULL + 0ULL, pol);
+                const uint4 w1 = moe3d_ld_u4_stream(w4a_p, g_idx * 2ULL + 1ULL, pol);
+                moe3d_tc96_decode_mxfp8_fast(smem.ab.sB, r, q, w0, w1, __ldg(&sa_p[g_idx]));
+            } else {
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) *reinterpret_cast<uint4*>(&smem.ab.sB[r][q * 32u + j * 8u]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+            moe3d_tc96_store_sA(smem.ab.sA, regA, tid, m_len);
+            __syncthreads();
+            moe3d_tc96_mma_128(smem.ab.sA, smem.ab.sB, m_len, a0);
+            if constexpr (IS_DOWN_SCATTER) {
+                if (has_n1) {
+                    __syncthreads();
+                    if (row1_ok) {
+                        const uint4 w0 = moe3d_ld_u4_stream(w4b_p, g_idx * 2ULL + 0ULL, pol);
+                        const uint4 w1 = moe3d_ld_u4_stream(w4b_p, g_idx * 2ULL + 1ULL, pol);
+                        moe3d_tc96_decode_mxfp8_fast(smem.ab.sB, r, q, w0, w1, __ldg(&sb_p[g_idx]));
+                    } else {
+                        #pragma unroll
+                        for (uint32_t j = 0u; j < 4u; ++j) *reinterpret_cast<uint4*>(&smem.ab.sB[r][q * 32u + j * 8u]) = make_uint4(0u, 0u, 0u, 0u);
+                    }
+                    __syncthreads();
+                    moe3d_tc96_mma_128(smem.ab.sA, smem.ab.sB, m_len, a1);
+                }
+            }
+            if (k0 + 128u < K) __syncthreads();
+        }
+    } else {
+        const uint32_t r = tid >> 2u, q = tid & 3u;
+        for (uint32_t k0 = 0u; k0 < K; k0 += 128u) {
+            moe3d_tc96_load_sA_direct(smem.ab.sA, x_f16, s_row, tid, m_len, k0, K, false);
+            moe3d_tc96_load_sB_mxfp8_slow(smem.ab.sB, proj, local_e, bn, k0, r, q);
+            __syncthreads();
+            moe3d_tc96_mma_128(smem.ab.sA, smem.ab.sB, m_len, a0);
+            if constexpr (IS_DOWN_SCATTER) {
+                if (has_n1) {
+                    __syncthreads();
+                    moe3d_tc96_load_sB_mxfp8_slow(smem.ab.sB, proj, local_e, bn + 64u, k0, r, q);
+                    __syncthreads();
+                    moe3d_tc96_mma_128(smem.ab.sA, smem.ab.sB, m_len, a1);
+                }
+            }
+            if (k0 + 128u < K) __syncthreads();
+        }
+    }
+
+    const uint32_t warp   = tid >> 5u;
+    const uint32_t lane   = tid & 31u;
+    const uint32_t m_warp = warp >> 2u;
+    const uint32_t n_base = (warp & 3u) * 16u;
+    const uint32_t g      = lane >> 2u;
+    const uint32_t t      = lane & 3u;
+    moe3d_tc96_scale_acc(a0, s_xsc, m_warp, m_len, g, 1.0f, 1.0f, 1.0f, 1.0f);
+    moe3d_tc96_single_epilogue<IS_DOWN_SCATTER>(
+        smem.s_out, d_out, s_tok, s_wt, slot_start, m_len, bn, proj.N, warp, lane, m_warp, n_base, g, t, a0);
+    if constexpr (IS_DOWN_SCATTER) {
+        if (has_n1) {
+            moe3d_tc96_scale_acc(a1, s_xsc, m_warp, m_len, g, 1.0f, 1.0f, 1.0f, 1.0f);
+            moe3d_tc96_single_epilogue<true>(
+                smem.s_out, d_out, s_tok, s_wt, slot_start, m_len, bn + 64u, proj.N, warp, lane, m_warp, n_base, g, t, a1);
+        }
+    }
+    BE_PDL_TAIL();
+}
+
 /* ---- 8b. Cooperative sB Decoder & Grouped TC Kernels: JANGH2 (2b/3b/4b, BM=96, BN=64 GU / BN=128 Down) ---- */
 
 static __device__ __forceinline__ void moe3d_tc96_load_sB_jangh2_2b(
@@ -4906,6 +5521,20 @@ static __device__ __forceinline__ void moe3d_dequant_blk128_4elems(
                 if (base + 3u < p.K) v3 = decode_e2m1_f32(byte1 >> 4u) * sc;
             }
         }
+        return;
+    }
+
+    if (p.kind == MOE3D_MXFP8) {
+        const uint32_t gpr  = (p.K + 31u) >> 5u;
+        const uint8_t* wr_b = reinterpret_cast<const uint8_t*>(p.d_w) + erow * p.K;
+        const uint8_t* sr   = reinterpret_cast<const uint8_t*>(p.d_s) + erow * gpr;
+        if (base < p.K) {
+            const float sc = decode_ue8m0_f32(__ldg(&sr[base >> 5u]));
+            v0 = fp8_e4m3_to_f32(__ldg(&wr_b[base + 0u])) * sc;
+            if (base + 1u < p.K) v1 = fp8_e4m3_to_f32(__ldg(&wr_b[base + 1u])) * sc;
+            if (base + 2u < p.K) v2 = fp8_e4m3_to_f32(__ldg(&wr_b[base + 2u])) * sc;
+            if (base + 3u < p.K) v3 = fp8_e4m3_to_f32(__ldg(&wr_b[base + 3u])) * sc;
+        }
     }
 }
 
@@ -5200,6 +5829,12 @@ inline cudaError_t launch_moe3d_forward_m1_16(
                 k_moe3d_gu_coop_nvfp4,
                 gate, up, uniq_ptr, n_u_ptr, sc.d_top_ids, d_x, sc.d_act,
                 top_k, static_cast<uint32_t>(act_kind), clamp_limit, ep_start, eff_ep_end);
+        } else if (gate.kind == MOE3D_MXFP8) {
+            err = be_launch_pdl(
+                stream, dim3((gate.N + 15u) >> 4u, y_grid), dim3(256u), 0, enable_pdl,
+                k_moe3d_gu_coop_mxfp8,
+                gate, up, uniq_ptr, n_u_ptr, sc.d_top_ids, d_x, sc.d_act,
+                top_k, static_cast<uint32_t>(act_kind), clamp_limit, ep_start, eff_ep_end);
         } else if (use_gu_dp4a) {
             if (gate.bits == 4u) {
                 err = be_launch_pdl(
@@ -5308,6 +5943,12 @@ inline cudaError_t launch_moe3d_forward_m1_16(
             err = be_launch_pdl(
                 stream, dim3((down.N + 15u) >> 4u, dn_y), dim3(256u), 0, enable_pdl,
                 k_moe3d_down_coop_nvfp4,
+                down, uniq_ptr, n_u_ptr, sc.d_top_ids, sc.d_top_w, sc.d_act, dn_dst,
+                top_k, ep_start, eff_ep_end);
+        } else if (down.kind == MOE3D_MXFP8) {
+            err = be_launch_pdl(
+                stream, dim3((down.N + 15u) >> 4u, dn_y), dim3(256u), 0, enable_pdl,
+                k_moe3d_down_coop_mxfp8,
                 down, uniq_ptr, n_u_ptr, sc.d_top_ids, sc.d_top_w, sc.d_act, dn_dst,
                 top_k, ep_start, eff_ep_end);
         } else if (use_dn_dp4a) {
@@ -5486,6 +6127,12 @@ inline cudaError_t launch_moe3d_prefill_tc(
                 k_moe3d_grp_gu_nvfp4_tc,
                 gate, up, d_xg_f16, sc.d_pf_x_scale_g, sc.d_pf_slot_tok, sc.d_pf_tiles, sc.d_pf_counters,
                 d_act_f16, static_cast<uint32_t>(act_kind), clamp_limit, do_out_h32);
+        } else if (gate.kind == MOE3D_MXFP8) {
+            err = be_launch_pdl(
+                stream, gu_grid, dim3(256u), 0, enable_pdl,
+                k_moe3d_grp_gu_mxfp8_tc,
+                gate, up, d_xg_f16, sc.d_pf_x_scale_g, sc.d_pf_slot_tok, sc.d_pf_tiles, sc.d_pf_counters,
+                d_act_f16, static_cast<uint32_t>(act_kind), clamp_limit, do_out_h32);
         } else if (gate.kind == MOE3D_JANGH2) {
             err = be_launch_pdl(
                 stream, gu_grid, dim3(256u), 0, enable_pdl,
@@ -5530,6 +6177,10 @@ inline cudaError_t launch_moe3d_prefill_tc(
             if (pr.kind == MOE3D_NVFP4) {
                 return be_launch_pdl(stream, gu_grid, dim3(256u), 0, enable_pdl,
                     k_moe3d_grp_single_nvfp4_tc<false>, pr, x_h, x_sc, sc.d_pf_slot_tok, sc.d_pf_slot_wt,
+                    sc.d_pf_tiles, sc.d_pf_counters, out_f, per_s);
+            } else if (pr.kind == MOE3D_MXFP8) {
+                return be_launch_pdl(stream, gu_grid, dim3(256u), 0, enable_pdl,
+                    k_moe3d_grp_single_mxfp8_tc<false>, pr, x_h, x_sc, sc.d_pf_slot_tok, sc.d_pf_slot_wt,
                     sc.d_pf_tiles, sc.d_pf_counters, out_f, per_s);
             } else if (pr.kind == MOE3D_JANGH2) {
                 return be_launch_pdl(stream, gu_grid, dim3(256u), 0, enable_pdl,
@@ -5583,6 +6234,12 @@ inline cudaError_t launch_moe3d_prefill_tc(
         err = be_launch_pdl(
             stream, dn_grid128, dim3(256u), 0, enable_pdl,
             k_moe3d_grp_single_nvfp4_tc<true>,
+            down, d_down_in_f16, d_down_in_sc, sc.d_pf_slot_tok, sc.d_pf_slot_wt,
+            sc.d_pf_tiles, sc.d_pf_counters, d_y_out, 1u);
+    } else if (down.kind == MOE3D_MXFP8) {
+        err = be_launch_pdl(
+            stream, dn_grid128, dim3(256u), 0, enable_pdl,
+            k_moe3d_grp_single_mxfp8_tc<true>,
             down, d_down_in_f16, d_down_in_sc, sc.d_pf_slot_tok, sc.d_pf_slot_wt,
             sc.d_pf_tiles, sc.d_pf_counters, d_y_out, 1u);
     } else if (down.kind == MOE3D_JANGH2) {

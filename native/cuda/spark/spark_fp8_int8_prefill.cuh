@@ -4139,41 +4139,33 @@ struct SparkFp8PrefillEngine {
             int32_t best_idx = 0;
             const bool do_tune = (n_valid > 1) && (M_pad >= 64u) && tune_w && tune_x && tune_c && tune_stream;
             if (do_tune) {
+                /* Each rank tunes its own local (M, N, K) on tune_stream without touching the
+                 * live async RoCEv2 ring (avoids seq corruption when TP>1 GPU AllReduces are
+                 * in flight on e->stream and supports uneven TP=3 head/shard dimensions). */
                 const int probe_cnt = std::min(n_valid, 16);
-                if (tp_world_size <= 1u || tp_rank == 0u) {
-                    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-                    cudaEventCreate(&ev0); cudaEventCreate(&ev1);
-                    const float alpha = 1.0f, beta = 0.0f;
-                    float best_ms = 1e30f;
-                    for (int hi = 0; hi < probe_cnt; ++hi) {
-                        if (cublasLtMatmul(lt, p.op, &alpha, tune_w, p.lA, tune_x, p.lB, &beta,
-                                           tune_c, p.lC, tune_c, p.lC, &valid_algos[hi], d_ws, ws_bytes, tune_stream) != CUBLAS_STATUS_SUCCESS) {
-                            continue;
-                        }
-                        cudaEventRecord(ev0, tune_stream);
-                        for (int rep = 0; rep < 3; ++rep) {
-                            cublasLtMatmul(lt, p.op, &alpha, tune_w, p.lA, tune_x, p.lB, &beta,
-                                           tune_c, p.lC, tune_c, p.lC, &valid_algos[hi], d_ws, ws_bytes, tune_stream);
-                        }
-                        cudaEventRecord(ev1, tune_stream);
-                        cudaEventSynchronize(ev1);
-                        float ms = 1e30f;
-                        if (cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess && ms < best_ms) {
-                            best_ms = ms;
-                            best_idx = hi;
-                        }
+                cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+                cudaEventCreate(&ev0); cudaEventCreate(&ev1);
+                const float alpha = 1.0f, beta = 0.0f;
+                float best_ms = 1e30f;
+                for (int hi = 0; hi < probe_cnt; ++hi) {
+                    if (cublasLtMatmul(lt, p.op, &alpha, tune_w, p.lA, tune_x, p.lB, &beta,
+                                       tune_c, p.lC, tune_c, p.lC, &valid_algos[hi], d_ws, ws_bytes, tune_stream) != CUBLAS_STATUS_SUCCESS) {
+                        continue;
                     }
-                    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
-                }
-                if (tp_world_size > 1u && roce_comm && roce_bcast_fn) {
-                    uint8_t msg[64]{};
-                    memcpy(msg, &best_idx, sizeof(best_idx));
-                    if (roce_bcast_fn(roce_comm, msg) == 0) {
-                        int32_t synced_idx = 0;
-                        memcpy(&synced_idx, msg, sizeof(synced_idx));
-                        if (synced_idx >= 0 && synced_idx < n_valid) best_idx = synced_idx;
+                    cudaEventRecord(ev0, tune_stream);
+                    for (int rep = 0; rep < 3; ++rep) {
+                        cublasLtMatmul(lt, p.op, &alpha, tune_w, p.lA, tune_x, p.lB, &beta,
+                                       tune_c, p.lC, tune_c, p.lC, &valid_algos[hi], d_ws, ws_bytes, tune_stream);
+                    }
+                    cudaEventRecord(ev1, tune_stream);
+                    cudaEventSynchronize(ev1);
+                    float ms = 1e30f;
+                    if (cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess && ms < best_ms) {
+                        best_ms = ms;
+                        best_idx = hi;
                     }
                 }
+                cudaEventDestroy(ev0); cudaEventDestroy(ev1);
             }
             p.algo  = valid_algos[best_idx];
             p.valid = true;

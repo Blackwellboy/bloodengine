@@ -141,6 +141,37 @@ int32_t be_roce_allreduce_f32_bf16wire_resnorm_q8(
     uint32_t        next_h32,
     void           *cuda_stream);
 
+/* 1-launch zero-CPU-sync PDL mega-fused Decode/Verify/Prefill Collective:
+ *   F32 -> BF16-wire RoCE AllReduce (+ optional sandwich post-norm) + in-place ResidualAdd
+ *   + next-layer RMSNorm (+ optional FWHT-32) -> direct Block-128 FP8 E4M3 (`d_out_fp8_e4m3`)
+ *   + per-128-element F32 scale (`d_out_fp8_g128_sc`, shape [rows, (cols+127)/128])
+ *   + optional F32 `d_out_norm_f32` across TP=2/3/4! */
+int32_t be_roce_allreduce_f32_bf16wire_resnorm_fp8_g128(
+    be_roce_comm_t *comm,
+    const float    *d_local_f32,
+    float          *d_x_res_f32,
+    const float    *d_post_norm_w,
+    const float    *d_next_norm_w,
+    float          *d_out_norm_f32,
+    void           *d_out_fp8_e4m3,
+    float          *d_out_fp8_g128_sc,
+    uint32_t        rows,
+    uint32_t        cols,
+    float           residual_mult,
+    float           post_eps,
+    float           next_eps,
+    uint32_t        unit_offset,
+    uint32_t        next_h32,
+    void           *cuda_stream);
+
+/* Query active cluster topology:
+ *   *out_mode: 0 = TP=1/TP=2 direct, 1 = TP=3 closed ring, 2 = TP=3 switchless open-chain, 3 = TP=4 switchless 2-hop ring
+ *   *out_relay_rank: hub relay rank in TP=3 open-chain mode (0..2), or 0xFFFFFFFFu otherwise */
+int32_t be_roce_get_topology(
+    const be_roce_comm_t *comm,
+    uint32_t             *out_mode,
+    uint32_t             *out_relay_rank);
+
 /* 1-launch zero-CPU-sync PDL mega-fused Prefill Collective:
  *   Reads cuBLASLt BF16 d_c0 + d_sx + d_sw (+ optional bias on rank 0) directly,
  *   packs Block-32 UE8M0 MXFP8 wire (1.94x less wire than BF16, zero F32 d_o/d_down bounce!),

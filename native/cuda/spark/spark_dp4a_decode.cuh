@@ -1809,17 +1809,18 @@ __global__ __launch_bounds__(THREADS, (THREADS == 256) ? 2 : 1) void k_dp4a_affi
                                 const float big = fmaf(kZeroG, scg, __bfloat162float(__ldg(&bg[sbi])));
                                 #pragma unroll
                                 for (int u = 0; u < MB; ++u) {
-                                    int4 x0 = *reinterpret_cast<const int4*>(&smem.xq[u][0][hlane][0]);
-                                    int4 x1 = *reinterpret_cast<const int4*>(&smem.xq[u][1][hlane][0]);
-                                    int4 x2 = *reinterpret_cast<const int4*>(&smem.xq[u][2][hlane][0]);
-                                    int4 x3 = *reinterpret_cast<const int4*>(&smem.xq[u][3][hlane][0]);
-                                    if constexpr (kNeedEoG) {
-                                        x0 = dp4a_i4_to_eo(x0); x1 = dp4a_i4_to_eo(x1);
-                                        x2 = dp4a_i4_to_eo(x2); x3 = dp4a_i4_to_eo(x3);
+                                    int dg = 0;
+                                    #pragma unroll
+                                    for (int qk = 0; qk < 4; ++qk) {
+                                        int4 xv = *reinterpret_cast<const int4*>(&smem.xq[u][qk][hlane][0]);
+                                        if constexpr (kNeedEoG) xv = dp4a_i4_to_eo(xv);
+                                        dg = __dp4a(qg[qk * 4 + 0], xv.x, dg);
+                                        dg = __dp4a(qg[qk * 4 + 1], xv.y, dg);
+                                        dg = __dp4a(qg[qk * 4 + 2], xv.z, dg);
+                                        dg = __dp4a(qg[qk * 4 + 3], xv.w, dg);
                                     }
                                     const float xsc_v  = smem.xsc[u][hlane];
                                     const float xsum_v = smem.xsum[u][hlane];
-                                    const int dg = dp4a_dot64_i8(qg, x0, x1, x2, x3);
                                     ag[r][u] = fmaf(static_cast<float>(dg), scg * xsc_v, fmaf(big, xsum_v, ag[r][u]));
                                 }
                             }
@@ -1838,17 +1839,18 @@ __global__ __launch_bounds__(THREADS, (THREADS == 256) ? 2 : 1) void k_dp4a_affi
                                 const float biu = fmaf(kZeroU, scu, __bfloat162float(__ldg(&bu[sbi])));
                                 #pragma unroll
                                 for (int u = 0; u < MB; ++u) {
-                                    int4 x0 = *reinterpret_cast<const int4*>(&smem.xq[u][0][hlane][0]);
-                                    int4 x1 = *reinterpret_cast<const int4*>(&smem.xq[u][1][hlane][0]);
-                                    int4 x2 = *reinterpret_cast<const int4*>(&smem.xq[u][2][hlane][0]);
-                                    int4 x3 = *reinterpret_cast<const int4*>(&smem.xq[u][3][hlane][0]);
-                                    if constexpr (kNeedEoU) {
-                                        x0 = dp4a_i4_to_eo(x0); x1 = dp4a_i4_to_eo(x1);
-                                        x2 = dp4a_i4_to_eo(x2); x3 = dp4a_i4_to_eo(x3);
+                                    int du = 0;
+                                    #pragma unroll
+                                    for (int qk = 0; qk < 4; ++qk) {
+                                        int4 xv = *reinterpret_cast<const int4*>(&smem.xq[u][qk][hlane][0]);
+                                        if constexpr (kNeedEoU) xv = dp4a_i4_to_eo(xv);
+                                        du = __dp4a(qu[qk * 4 + 0], xv.x, du);
+                                        du = __dp4a(qu[qk * 4 + 1], xv.y, du);
+                                        du = __dp4a(qu[qk * 4 + 2], xv.z, du);
+                                        du = __dp4a(qu[qk * 4 + 3], xv.w, du);
                                     }
                                     const float xsc_v  = smem.xsc[u][hlane];
                                     const float xsum_v = smem.xsum[u][hlane];
-                                    const int du = dp4a_dot64_i8(qu, x0, x1, x2, x3);
                                     au[r][u] = fmaf(static_cast<float>(du), scu * xsc_v, fmaf(biu, xsum_v, au[r][u]));
                                 }
                             }

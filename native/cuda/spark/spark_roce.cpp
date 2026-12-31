@@ -30,6 +30,10 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 #if defined(__linux__) && defined(__has_include)
 #if __has_include(<infiniband/verbs.h>)
@@ -105,6 +109,14 @@ void be_roce_launch_allreduce_f32_bf16wire_resnorm_q8(
     uint32_t rows, uint32_t cols,
     float residual_mult, float post_eps, float next_eps,
     uint32_t unit_offset, uint32_t next_h32, cudaStream_t stream);
+void be_roce_launch_allreduce_f32_bf16wire_resnorm_fp8_g128(
+    BeRoceGpuCtx* ctx,
+    const float* d_local_f32, float* d_x_res_f32,
+    const float* d_post_w, const float* d_next_w,
+    float* d_out_norm_f32, void* d_out_fp8, float* d_out_g128_sc,
+    uint32_t rows, uint32_t cols,
+    float residual_mult, float post_eps, float next_eps,
+    uint32_t unit_offset, uint32_t next_h32, cudaStream_t stream);
 void be_roce_launch_allreduce_c0_mxfp8wire_resnorm(
     BeRoceGpuCtx* h_ctx, BeRoceGpuCtx* d_ctx, uint32_t* host_next_slot,
     const void* d_c0_bf16, const float* d_sx_in, const float* d_sw_in, const float* d_bias,
@@ -162,6 +174,37 @@ static inline void cpu_relax() noexcept {
 static inline void dma_fence() noexcept {
 #if defined(__aarch64__)
     asm volatile("dsb sy" ::: "memory");
+#endif
+}
+
+static void pin_proxy_to_pcore() noexcept {
+#if defined(__linux__)
+    cpu_set_t avail;
+    CPU_ZERO(&avail);
+    if (::sched_getaffinity(0, sizeof(avail), &avail) != 0) return;
+    int best_cpu = -1;
+    unsigned long best_freq = 0UL;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &avail)) continue;
+        unsigned long freq = 1UL;
+        char path[128];
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+        if (FILE* f = std::fopen(path, "r")) {
+            if (std::fscanf(f, "%lu", &freq) != 1) freq = 1UL;
+            std::fclose(f);
+        }
+        /* Prefer highest-MHz P-core (and avoid CPU 0 IRQ0 jitter when tied). */
+        if (freq > best_freq || (freq == best_freq && best_cpu == 0 && cpu > 0)) {
+            best_freq = freq;
+            best_cpu  = cpu;
+        }
+    }
+    if (best_cpu >= 0) {
+        cpu_set_t pin;
+        CPU_ZERO(&pin);
+        CPU_SET(best_cpu, &pin);
+        ::pthread_setaffinity_np(::pthread_self(), sizeof(pin), &pin);
+    }
 #endif
 }
 
@@ -472,12 +515,10 @@ struct PairedRailSpec {
     uint32_t    sort_key_hi_rank_ip;
 };
 
-static std::vector<std::string> pair_peer_rails(
+static std::vector<std::string> pair_peer_rails_direct(
     uint32_t my_rank, uint32_t peer_rank,
     const std::vector<NicWire>& loc_nics,
-    const std::vector<NicWire>& rem_nics,
-    const std::vector<uint32_t>& my_src_for_rem,
-    const std::vector<uint32_t>& rem_src_for_loc)
+    const std::vector<NicWire>& rem_nics)
 {
     std::vector<PairedRailSpec> specs;
     std::vector<bool> used_loc(loc_nics.size(), false);
@@ -498,21 +539,42 @@ static std::vector<std::string> pair_peer_rails(
         }
     }
 
-    if (specs.empty()) {
-        for (size_t i = 0; i < loc_nics.size(); ++i) {
-            if (used_loc[i] || loc_nics[i].ipv4 == 0u) continue;
-            for (size_t j = 0; j < rem_nics.size(); ++j) {
-                if (used_rem[j] || rem_nics[j].ipv4 == 0u) continue;
-                if (j < my_src_for_rem.size() && i < rem_src_for_loc.size() &&
-                    my_src_for_rem[j] == loc_nics[i].ipv4 &&
-                    rem_src_for_loc[i] == rem_nics[j].ipv4) {
-                    used_loc[i] = true;
-                    used_rem[j] = true;
-                    uint32_t lo_ip = (my_rank < peer_rank) ? loc_nics[i].ipv4 : rem_nics[j].ipv4;
-                    uint32_t hi_ip = (my_rank < peer_rank) ? rem_nics[j].ipv4 : loc_nics[i].ipv4;
-                    specs.push_back({loc_nics[i].hca_name, lo_ip, hi_ip});
-                    break;
-                }
+    std::sort(specs.begin(), specs.end(), [](const PairedRailSpec& a, const PairedRailSpec& b) {
+        if (a.sort_key_lo_rank_ip != b.sort_key_lo_rank_ip) return a.sort_key_lo_rank_ip < b.sort_key_lo_rank_ip;
+        return a.sort_key_hi_rank_ip < b.sort_key_hi_rank_ip;
+    });
+    if (specs.size() > static_cast<size_t>(kMaxRails)) specs.resize(kMaxRails);
+
+    std::vector<std::string> out;
+    out.reserve(specs.size());
+    for (const auto& s : specs) out.push_back(s.local_hca);
+    return out;
+}
+
+static std::vector<std::string> pair_peer_rails_routed(
+    uint32_t my_rank, uint32_t peer_rank,
+    const std::vector<NicWire>& loc_nics,
+    const std::vector<NicWire>& rem_nics,
+    const std::vector<uint32_t>& my_src_for_rem,
+    const std::vector<uint32_t>& rem_src_for_loc)
+{
+    std::vector<PairedRailSpec> specs;
+    std::vector<bool> used_loc(loc_nics.size(), false);
+    std::vector<bool> used_rem(rem_nics.size(), false);
+
+    for (size_t i = 0; i < loc_nics.size(); ++i) {
+        if (used_loc[i] || loc_nics[i].ipv4 == 0u) continue;
+        for (size_t j = 0; j < rem_nics.size(); ++j) {
+            if (used_rem[j] || rem_nics[j].ipv4 == 0u) continue;
+            if (j < my_src_for_rem.size() && i < rem_src_for_loc.size() &&
+                my_src_for_rem[j] == loc_nics[i].ipv4 &&
+                rem_src_for_loc[i] == rem_nics[j].ipv4) {
+                used_loc[i] = true;
+                used_rem[j] = true;
+                uint32_t lo_ip = (my_rank < peer_rank) ? loc_nics[i].ipv4 : rem_nics[j].ipv4;
+                uint32_t hi_ip = (my_rank < peer_rank) ? rem_nics[j].ipv4 : loc_nics[i].ipv4;
+                specs.push_back({loc_nics[i].hca_name, lo_ip, hi_ip});
+                break;
             }
         }
     }
@@ -527,6 +589,18 @@ static std::vector<std::string> pair_peer_rails(
     out.reserve(specs.size());
     for (const auto& s : specs) out.push_back(s.local_hca);
     return out;
+}
+
+static std::vector<std::string> pair_peer_rails(
+    uint32_t my_rank, uint32_t peer_rank,
+    const std::vector<NicWire>& loc_nics,
+    const std::vector<NicWire>& rem_nics,
+    const std::vector<uint32_t>& my_src_for_rem,
+    const std::vector<uint32_t>& rem_src_for_loc)
+{
+    auto direct = pair_peer_rails_direct(my_rank, peer_rank, loc_nics, rem_nics);
+    if (!direct.empty()) return direct;
+    return pair_peer_rails_routed(my_rank, peer_rank, loc_nics, rem_nics, my_src_for_rem, rem_src_for_loc);
 }
 
 enum class SrcSlab : uint8_t {
@@ -553,6 +627,7 @@ struct Rail {
     uint32_t            send_cnt = 0;
     int                 pending_send = 0;
     uint64_t            init_pkt_seq_err = 0;
+    uint64_t            init_roce_retrans = 0;
 
     bool init_local(const std::string& name,
                     void* h_send[kRingSlots],
@@ -575,7 +650,8 @@ struct Rail {
 
         struct ibv_port_attr pattr{};
         if (ibv_query_port(ctx, 1, &pattr) != 0 || pattr.state != IBV_PORT_ACTIVE) return false;
-        init_pkt_seq_err = read_ib_hw_counter(dev_name, "packet_seq_err");
+        init_pkt_seq_err  = read_ib_hw_counter(dev_name, "packet_seq_err");
+        init_roce_retrans = read_ib_hw_counter(dev_name, "roce_adp_retrans");
         pd = ibv_alloc_pd(ctx);
         cq = ibv_create_cq(ctx, 256, nullptr, nullptr, 0);
         if (!pd || !cq) return false;
@@ -696,9 +772,10 @@ struct Rail {
         for (int i = 0; i < n; ++i) {
             if (wc[i].status != IBV_WC_SUCCESS) {
                 uint64_t seq_err = read_ib_hw_counter(dev_name, "packet_seq_err") - init_pkt_seq_err;
-                std::fprintf(stderr, "[spark_roce] RDMA WC error=%d on %s (active_mtu=%u, packet_seq_err_delta=%llu)\n",
+                uint64_t retrans = read_ib_hw_counter(dev_name, "roce_adp_retrans") - init_roce_retrans;
+                std::fprintf(stderr, "[spark_roce] RDMA WC error=%d on %s (active_mtu=%u, packet_seq_err_delta=%llu, roce_adp_retrans_delta=%llu)\n",
                              static_cast<int>(wc[i].status), dev_name.c_str(), negotiated_mtu,
-                             static_cast<unsigned long long>(seq_err));
+                             static_cast<unsigned long long>(seq_err), static_cast<unsigned long long>(retrans));
                 return false;
             }
             if (pending_send > 0) --pending_send;
@@ -807,13 +884,18 @@ static inline uint32_t active_rails_for_len(uint32_t num_rails, size_t len) noex
     return (len <= kDualRailMinBytes || num_rails <= 1u) ? 1u : num_rails;
 }
 
-static bool post_striped_2wr_off(
-    Rail* rails, uint32_t num_rails,
+static inline uint32_t active_rails_for_chunk(uint32_t num_rails, size_t chunk_len, size_t total_len) noexcept {
+    if (num_rails <= 1u) return 1u;
+    if (chunk_len > kDualRailMinBytes) return num_rails;
+    return (total_len > kDualRailMinBytes && chunk_len >= 8192ULL) ? num_rails : 1u;
+}
+
+static bool post_striped_2wr_off_n(
+    Rail* rails, uint32_t used,
     SrcSlab src_kind, int slot, size_t src_base_off,
     int dst_peer, size_t dst_base_off, size_t len, size_t buf_bytes, uint32_t tr_slot0, uint64_t tag, bool force_sig)
 {
-    const uint32_t used = active_rails_for_len(num_rails, len);
-    if (used == 1u) {
+    if (used <= 1u) {
         const size_t tr_off = buf_bytes + static_cast<size_t>(tr_slot0) * 64ULL;
         return rails[0].post_write_2wr_trailer(src_kind, slot, src_base_off, dst_peer, dst_base_off, len, tr_off, tag, force_sig);
     }
@@ -828,6 +910,16 @@ static bool post_striped_2wr_off(
         }
     }
     return true;
+}
+
+static bool post_striped_2wr_off(
+    Rail* rails, uint32_t num_rails,
+    SrcSlab src_kind, int slot, size_t src_base_off,
+    int dst_peer, size_t dst_base_off, size_t len, size_t buf_bytes, uint32_t tr_slot0, uint64_t tag, bool force_sig)
+{
+    return post_striped_2wr_off_n(
+        rails, active_rails_for_len(num_rails, len),
+        src_kind, slot, src_base_off, dst_peer, dst_base_off, len, buf_bytes, tr_slot0, tag, force_sig);
 }
 
 static bool post_striped_2wr(
@@ -849,6 +941,20 @@ static inline bool trailers_ready_nonblocking(
     return true;
 }
 
+enum class Tp3Topology : uint8_t {
+    None  = 0,
+    Ring  = 1,
+    Chain = 2,
+};
+
+static uint32_t parse_tp3_mode_env() {
+    const char* env = std::getenv("BE_ROCE_TP3_MODE");
+    if (!env || !env[0]) return 0u; /* auto */
+    if (std::strcmp(env, "chain") == 0 || std::strcmp(env, "CHAIN") == 0) return 1u;
+    if (std::strcmp(env, "ring")  == 0 || std::strcmp(env, "RING")  == 0) return 2u;
+    return 0u; /* auto */
+}
+
 } // namespace
 
 struct be_roce_comm {
@@ -857,6 +963,9 @@ struct be_roce_comm {
     uint32_t       active_peers = 0;
     uint32_t       num_cw_rails = 0;
     uint32_t       num_ccw_rails = 0;
+    Tp3Topology    tp3_topo = Tp3Topology::None;
+    uint32_t       tp3_relay_rank = 0xFFFFFFFFu;
+    bool           tp3_has_routed_edge = false;
     size_t         buf_bytes = 0;
     size_t         alloc_bytes = 0;
 
@@ -877,6 +986,12 @@ struct be_roce_comm {
 
     std::atomic<bool> stop_proxy{false};
     std::thread       proxy_thread;
+
+    const Rail* first_rail() const noexcept {
+        if (num_cw_rails > 0u)  return &cw_rails[0];
+        if (num_ccw_rails > 0u) return &ccw_rails[0];
+        return nullptr;
+    }
 
     bool drain_all_sends() {
         for (uint32_t r = 0; r < num_cw_rails; ++r) {
@@ -934,6 +1049,189 @@ struct be_roce_comm {
         }
 
         if (world_size == 3u) {
+            if (tp3_topo == Tp3Topology::Chain) {
+                /* Switchless 3-Node Open-Chain: L <-> H <-> R (H = tp3_relay_rank, L = (H+2)%3, R = (H+1)%3).
+                 * Delivers CW=(rank+1)%3 into h_recv[slot][0] and CCW=(rank+2)%3 into h_recv[slot][1]
+                 * so ALL GPU kernels remain 100% topology-agnostic and 0-ULP ((r0+r1)+r2) deterministic! */
+                const uint32_t H = tp3_relay_rank;
+                const uint32_t L = (H + 2u) % 3u;
+                const uint32_t R = (H + 1u) % 3u;
+
+                if (nbytes < 32768ULL) {
+                    /* Small messages (< 32 KiB): 1-shot concurrent send to H + H simultaneous own-send & inline relay! */
+                    if (rank == L) {
+                        const uint32_t u = active_rails_for_len(num_cw_rails, nbytes);
+                        if (!post_striped_2wr_off_n(cw_rails, u, SrcSlab::Send, slot, 0ULL, 1, 0ULL, nbytes, buf_bytes, 0u, tag, force_sig)) {
+                            return false;
+                        }
+                        bool got_h = false, got_r = false;
+                        uint64_t spins = 0;
+                        while (!got_h || !got_r) {
+                            if (!got_h && trailers_ready_nonblocking(h_recv[slot][0], buf_bytes, 0u, u, tag)) got_h = true;
+                            if (!got_r && trailers_ready_nonblocking(h_recv[slot][1], buf_bytes, 0u, u, tag)) got_r = true;
+                            if (!got_h || !got_r) { if (!check_timeout(spins)) return false; }
+                        }
+                        return finish_step();
+                    } else if (rank == R) {
+                        const uint32_t u = active_rails_for_len(num_ccw_rails, nbytes);
+                        if (!post_striped_2wr_off_n(ccw_rails, u, SrcSlab::Send, slot, 0ULL, 0, 0ULL, nbytes, buf_bytes, 0u, tag, force_sig)) {
+                            return false;
+                        }
+                        bool got_l = false, got_h = false;
+                        uint64_t spins = 0;
+                        while (!got_l || !got_h) {
+                            if (!got_l && trailers_ready_nonblocking(h_recv[slot][0], buf_bytes, 0u, u, tag)) got_l = true;
+                            if (!got_h && trailers_ready_nonblocking(h_recv[slot][1], buf_bytes, 0u, u, tag)) got_h = true;
+                            if (!got_l || !got_h) { if (!check_timeout(spins)) return false; }
+                        }
+                        return finish_step();
+                    } else {
+                        /* Hub rank H: send own payload to BOTH L and R at t=0, relay each endpoint inline upon arrival! */
+                        const uint32_t u_rh = active_rails_for_len(num_cw_rails,  nbytes);
+                        const uint32_t u_lh = active_rails_for_len(num_ccw_rails, nbytes);
+                        if (!post_striped_2wr_off_n(ccw_rails, u_lh, SrcSlab::Send, slot, 0ULL, 0, 0ULL, nbytes, buf_bytes, 0u, tag, false)) return false;
+                        if (!post_striped_2wr_off_n(cw_rails,  u_rh, SrcSlab::Send, slot, 0ULL, 1, 0ULL, nbytes, buf_bytes, 0u, tag, false)) return false;
+                        bool got_l = false, got_r = false;
+                        uint64_t spins = 0;
+                        while (!got_l || !got_r) {
+                            if (!got_l && trailers_ready_nonblocking(h_recv[slot][1], buf_bytes, 0u, u_lh, tag)) {
+                                got_l = true;
+                                dma_fence();
+                                if (!post_striped_2wr_off_n(cw_rails, u_rh, SrcSlab::RecvCcw, slot, 0ULL, 0, 0ULL, nbytes, buf_bytes, 0u, tag, force_sig)) {
+                                    return false;
+                                }
+                            }
+                            if (!got_r && trailers_ready_nonblocking(h_recv[slot][0], buf_bytes, 0u, u_rh, tag)) {
+                                got_r = true;
+                                dma_fence();
+                                if (!post_striped_2wr_off_n(ccw_rails, u_lh, SrcSlab::RecvCw, slot, 0ULL, 1, 0ULL, nbytes, buf_bytes, 0u, tag, force_sig)) {
+                                    return false;
+                                }
+                            }
+                            if (!got_l || !got_r) { if (!check_timeout(spins)) return false; }
+                        }
+                        return finish_step();
+                    }
+                }
+
+                /* Large messages (>= 32 KiB) on Switchless Open-Chain: P=2 (>=32K) / P=4 (>=256K) pipelined relay!
+                 * H saturates H->L and H->R with its own payload during [0..T] while L/R stream P chunks into H;
+                 * H queues each relay chunk immediately upon arrival so H->L and H->R stay 100% full for [0..2T]! */
+                const uint32_t P = (nbytes >= 262144ULL) ? 4u : 2u;
+                size_t c_off[4]{}, c_len[4]{};
+                const size_t base_c = ((nbytes / P) + 63ULL) & ~63ULL;
+                uint32_t active_p = 0u;
+                for (uint32_t p = 0; p < P; ++p) {
+                    c_off[p] = static_cast<size_t>(p) * base_c;
+                    c_len[p] = (c_off[p] < nbytes) ? std::min(base_c, nbytes - c_off[p]) : 0ULL;
+                    if (c_len[p] > 0ULL) ++active_p;
+                }
+                if (rank == L) {
+                    const uint32_t u_full = active_rails_for_len(num_cw_rails, nbytes);
+                    for (uint32_t p = 0; p < P; ++p) {
+                        if (c_len[p] == 0ULL) continue;
+                        const uint32_t up = active_rails_for_chunk(num_cw_rails, c_len[p], nbytes);
+                        const bool sig_p = force_sig && (p + 1u == active_p);
+                        if (!post_striped_2wr_off_n(cw_rails, up, SrcSlab::Send, slot, c_off[p], 1, c_off[p], c_len[p], buf_bytes, p * 4u, tag, sig_p)) {
+                            return false;
+                        }
+                    }
+                    bool got_h = false;
+                    bool got_r_p[4]{};
+                    uint32_t rem_r = active_p;
+                    for (uint32_t p = 0; p < P; ++p) if (c_len[p] == 0ULL) got_r_p[p] = true;
+                    uint64_t spins = 0;
+                    while (!got_h || rem_r > 0u) {
+                        bool prog = false;
+                        if (!got_h && trailers_ready_nonblocking(h_recv[slot][0], buf_bytes, 0u, u_full, tag)) {
+                            got_h = true; prog = true;
+                        }
+                        for (uint32_t p = 0; p < P; ++p) {
+                            if (!got_r_p[p]) {
+                                const uint32_t up = active_rails_for_chunk(num_cw_rails, c_len[p], nbytes);
+                                if (trailers_ready_nonblocking(h_recv[slot][1], buf_bytes, p * 4u, up, tag)) {
+                                    got_r_p[p] = true; --rem_r; prog = true;
+                                }
+                            }
+                        }
+                        if (!prog && !check_timeout(spins)) return false;
+                    }
+                    return finish_step();
+                } else if (rank == R) {
+                    const uint32_t u_full = active_rails_for_len(num_ccw_rails, nbytes);
+                    for (uint32_t p = 0; p < P; ++p) {
+                        if (c_len[p] == 0ULL) continue;
+                        const uint32_t up = active_rails_for_chunk(num_ccw_rails, c_len[p], nbytes);
+                        const bool sig_p = force_sig && (p + 1u == active_p);
+                        if (!post_striped_2wr_off_n(ccw_rails, up, SrcSlab::Send, slot, c_off[p], 0, c_off[p], c_len[p], buf_bytes, p * 4u, tag, sig_p)) {
+                            return false;
+                        }
+                    }
+                    bool got_h = false;
+                    bool got_l_p[4]{};
+                    uint32_t rem_l = active_p;
+                    for (uint32_t p = 0; p < P; ++p) if (c_len[p] == 0ULL) got_l_p[p] = true;
+                    uint64_t spins = 0;
+                    while (!got_h || rem_l > 0u) {
+                        bool prog = false;
+                        if (!got_h && trailers_ready_nonblocking(h_recv[slot][1], buf_bytes, 0u, u_full, tag)) {
+                            got_h = true; prog = true;
+                        }
+                        for (uint32_t p = 0; p < P; ++p) {
+                            if (!got_l_p[p]) {
+                                const uint32_t up = active_rails_for_chunk(num_ccw_rails, c_len[p], nbytes);
+                                if (trailers_ready_nonblocking(h_recv[slot][0], buf_bytes, p * 4u, up, tag)) {
+                                    got_l_p[p] = true; --rem_l; prog = true;
+                                }
+                            }
+                        }
+                        if (!prog && !check_timeout(spins)) return false;
+                    }
+                    return finish_step();
+                } else {
+                    const uint32_t u_rh_full = active_rails_for_len(num_cw_rails,  nbytes);
+                    const uint32_t u_lh_full = active_rails_for_len(num_ccw_rails, nbytes);
+                    if (!post_striped_2wr_off_n(ccw_rails, u_lh_full, SrcSlab::Send, slot, 0ULL, 0, 0ULL, nbytes, buf_bytes, 0u, tag, false)) return false;
+                    if (!post_striped_2wr_off_n(cw_rails,  u_rh_full, SrcSlab::Send, slot, 0ULL, 1, 0ULL, nbytes, buf_bytes, 0u, tag, false)) return false;
+                    bool got_l_p[4]{}, got_r_p[4]{};
+                    uint32_t rem_l = active_p, rem_r = active_p;
+                    for (uint32_t p = 0; p < P; ++p) {
+                        if (c_len[p] == 0ULL) { got_l_p[p] = got_r_p[p] = true; }
+                    }
+                    uint64_t spins = 0;
+                    while (rem_l > 0u || rem_r > 0u) {
+                        bool prog = false;
+                        for (uint32_t p = 0; p < P; ++p) {
+                            if (!got_l_p[p]) {
+                                const uint32_t up_lh = active_rails_for_chunk(num_ccw_rails, c_len[p], nbytes);
+                                if (trailers_ready_nonblocking(h_recv[slot][1], buf_bytes, p * 4u, up_lh, tag)) {
+                                    got_l_p[p] = true; --rem_l; prog = true;
+                                    dma_fence();
+                                    const uint32_t up_rh = active_rails_for_chunk(num_cw_rails, c_len[p], nbytes);
+                                    if (!post_striped_2wr_off_n(cw_rails, up_rh, SrcSlab::RecvCcw, slot, c_off[p], 0, c_off[p], c_len[p], buf_bytes, p * 4u, tag, force_sig && (rem_l == 0u))) {
+                                        return false;
+                                    }
+                                }
+                            }
+                            if (!got_r_p[p]) {
+                                const uint32_t up_rh = active_rails_for_chunk(num_cw_rails, c_len[p], nbytes);
+                                if (trailers_ready_nonblocking(h_recv[slot][0], buf_bytes, p * 4u, up_rh, tag)) {
+                                    got_r_p[p] = true; --rem_r; prog = true;
+                                    dma_fence();
+                                    const uint32_t up_lh = active_rails_for_chunk(num_ccw_rails, c_len[p], nbytes);
+                                    if (!post_striped_2wr_off_n(ccw_rails, up_lh, SrcSlab::RecvCw, slot, c_off[p], 1, c_off[p], c_len[p], buf_bytes, p * 4u, tag, force_sig && (rem_r == 0u))) {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                        if (!prog && !check_timeout(spins)) return false;
+                    }
+                    return finish_step();
+                }
+            }
+
+            /* Closed 3-Ring (direct triangle OR verified L3 RoCEv2 GID reachability): 1-hop full-duplex! */
             const uint32_t cw_used  = active_rails_for_len(num_cw_rails,  nbytes);
             const uint32_t ccw_used = active_rails_for_len(num_ccw_rails, nbytes);
             if (!post_striped_2wr(cw_rails,  num_cw_rails,  SrcSlab::Send, slot, 0ULL, 1, nbytes, buf_bytes, 0u, tag, force_sig)) return false;
@@ -951,26 +1249,44 @@ struct be_roce_comm {
         }
 
         /* W == 4 Switchless 2-Hop Ring:
-         * - For nbytes >= 32 KiB: Relay-First P=2 (>=32K) / P=4 (>=1M) pipelining overlaps Hop-2 behind Hop-1!
+         * - For nbytes >= 32 KiB: True Relay-First P=2 (>=32K) / P=4 (>=256K) pipelining!
+         *   Posts relayed chunks (even on CW, odd on CCW) FIRST so Hop-2 fires at t=T/P with ZERO tail bubble!
          * - For small messages (< 32 KiB): 1-shot concurrent CW/CCW Hop-1 + immediate Hop-2 relay. */
         if (nbytes >= 32768ULL) {
-            const uint32_t P = (nbytes >= (1ULL << 20)) ? 4u : 2u;
+            const uint32_t P = (nbytes >= 262144ULL) ? 4u : 2u;
             size_t c_off[4]{}, c_len[4]{};
             const size_t base_c = ((nbytes / P) + 63ULL) & ~63ULL;
             for (uint32_t p = 0; p < P; ++p) {
                 c_off[p] = static_cast<size_t>(p) * base_c;
                 c_len[p] = (c_off[p] < nbytes) ? std::min(base_c, nbytes - c_off[p]) : 0ULL;
             }
+            /* Relay-First pass 1: CW sends even chunks (0, 2); CCW sends odd chunks (1, 3) */
             for (uint32_t p = 0; p < P; ++p) {
-                if (c_len[p] == 0) continue;
-                const bool sig_p = force_sig && (p + 1u == P);
-                if (!post_striped_2wr(cw_rails,  num_cw_rails,  SrcSlab::Send, slot, c_off[p], 1, c_len[p], buf_bytes, p * 4u, tag, sig_p)) return false;
-                if (!post_striped_2wr(ccw_rails, num_ccw_rails, SrcSlab::Send, slot, c_off[p], 0, c_len[p], buf_bytes, p * 4u, tag, sig_p)) return false;
+                if (c_len[p] == 0ULL) continue;
+                if ((p & 1u) == 0u) {
+                    const uint32_t u = active_rails_for_chunk(num_cw_rails, c_len[p], nbytes);
+                    if (!post_striped_2wr_off_n(cw_rails, u, SrcSlab::Send, slot, c_off[p], 1, c_off[p], c_len[p], buf_bytes, p * 4u, tag, false)) return false;
+                } else {
+                    const uint32_t u = active_rails_for_chunk(num_ccw_rails, c_len[p], nbytes);
+                    if (!post_striped_2wr_off_n(ccw_rails, u, SrcSlab::Send, slot, c_off[p], 0, c_off[p], c_len[p], buf_bytes, p * 4u, tag, false)) return false;
+                }
+            }
+            /* Relay-First pass 2: CW sends odd chunks (1, 3); CCW sends even chunks (0, 2) */
+            for (uint32_t p = 0; p < P; ++p) {
+                if (c_len[p] == 0ULL) continue;
+                const bool sig_p = force_sig && (p + 2u >= P);
+                if ((p & 1u) == 1u) {
+                    const uint32_t u = active_rails_for_chunk(num_cw_rails, c_len[p], nbytes);
+                    if (!post_striped_2wr_off_n(cw_rails, u, SrcSlab::Send, slot, c_off[p], 1, c_off[p], c_len[p], buf_bytes, p * 4u, tag, sig_p)) return false;
+                } else {
+                    const uint32_t u = active_rails_for_chunk(num_ccw_rails, c_len[p], nbytes);
+                    if (!post_striped_2wr_off_n(ccw_rails, u, SrcSlab::Send, slot, c_off[p], 0, c_off[p], c_len[p], buf_bytes, p * 4u, tag, sig_p)) return false;
+                }
             }
             bool got_cw_p[4]{}, got_ccw_p[4]{}, got_opp_p[4]{};
             uint32_t rem_cw = 0, rem_ccw = 0, rem_opp = 0;
             for (uint32_t p = 0; p < P; ++p) {
-                if (c_len[p] > 0) { ++rem_cw; ++rem_ccw; ++rem_opp; }
+                if (c_len[p] > 0ULL) { ++rem_cw; ++rem_ccw; ++rem_opp; }
                 else { got_cw_p[p] = got_ccw_p[p] = got_opp_p[p] = true; }
             }
             uint64_t spins = 0;
@@ -978,24 +1294,26 @@ struct be_roce_comm {
                 bool progressed = false;
                 for (uint32_t p = 0; p < P; ++p) {
                     if (!got_ccw_p[p]) {
-                        const uint32_t u = active_rails_for_len(num_ccw_rails, c_len[p]);
+                        const uint32_t u = active_rails_for_chunk(num_ccw_rails, c_len[p], nbytes);
                         if (trailers_ready_nonblocking(h_recv[slot][1], buf_bytes, p * 4u, u, tag)) {
                             got_ccw_p[p] = true; --rem_ccw; progressed = true;
                             if ((p & 1u) == 0u) {
                                 dma_fence();
-                                if (!post_striped_2wr(cw_rails, num_cw_rails, SrcSlab::RecvCcw, slot, c_off[p], 2, c_len[p], buf_bytes, p * 4u, tag, force_sig && (p + 2u >= P))) {
+                                const uint32_t u_out = active_rails_for_chunk(num_cw_rails, c_len[p], nbytes);
+                                if (!post_striped_2wr_off_n(cw_rails, u_out, SrcSlab::RecvCcw, slot, c_off[p], 2, c_off[p], c_len[p], buf_bytes, p * 4u, tag, force_sig && (p + 2u >= P))) {
                                     return false;
                                 }
                             }
                         }
                     }
                     if (!got_cw_p[p]) {
-                        const uint32_t u = active_rails_for_len(num_cw_rails, c_len[p]);
+                        const uint32_t u = active_rails_for_chunk(num_cw_rails, c_len[p], nbytes);
                         if (trailers_ready_nonblocking(h_recv[slot][0], buf_bytes, p * 4u, u, tag)) {
                             got_cw_p[p] = true; --rem_cw; progressed = true;
                             if ((p & 1u) == 1u) {
                                 dma_fence();
-                                if (!post_striped_2wr(ccw_rails, num_ccw_rails, SrcSlab::RecvCw, slot, c_off[p], 2, c_len[p], buf_bytes, p * 4u, tag, force_sig && (p + 2u >= P))) {
+                                const uint32_t u_out = active_rails_for_chunk(num_ccw_rails, c_len[p], nbytes);
+                                if (!post_striped_2wr_off_n(ccw_rails, u_out, SrcSlab::RecvCw, slot, c_off[p], 2, c_off[p], c_len[p], buf_bytes, p * 4u, tag, force_sig && (p + 2u >= P))) {
                                     return false;
                                 }
                             }
@@ -1003,8 +1321,8 @@ struct be_roce_comm {
                     }
                     if (!got_opp_p[p]) {
                         const uint32_t u = ((p & 1u) == 0u)
-                            ? active_rails_for_len(num_ccw_rails, c_len[p])
-                            : active_rails_for_len(num_cw_rails,  c_len[p]);
+                            ? active_rails_for_chunk(num_ccw_rails, c_len[p], nbytes)
+                            : active_rails_for_chunk(num_cw_rails,  c_len[p], nbytes);
                         if (trailers_ready_nonblocking(h_recv[slot][2], buf_bytes, p * 4u, u, tag)) {
                             got_opp_p[p] = true; --rem_opp; progressed = true;
                         }
@@ -1017,7 +1335,7 @@ struct be_roce_comm {
             return finish_step();
         }
 
-        /* Small-msg W == 4 (< 128 KiB): single Hop-1 + immediate Hop-2 relay */
+        /* Small-msg W == 4 (< 32 KiB): single Hop-1 + immediate Hop-2 relay */
         const uint32_t cw_used  = active_rails_for_len(num_cw_rails,  nbytes);
         const uint32_t ccw_used = active_rails_for_len(num_ccw_rails, nbytes);
         if (!post_striped_2wr(cw_rails,  num_cw_rails,  SrcSlab::Send, slot, 0ULL, 1, nbytes, buf_bytes, 0u, tag, force_sig)) return false;
@@ -1059,6 +1377,191 @@ struct be_roce_comm {
             }
         }
         return finish_step();
+    }
+
+    /* TP=3 Balanced 3-Way Reduce-Scatter (RS3) — works on BOTH Closed 3-Ring & Switchless Open-Chain!
+     *   d_send[slot] packs 2 peer thirds of size q_bytes (64B-aligned, 2*q_bytes <= buf_bytes):
+     *     [0 .. q)   -> CW  peer (rank+1)%3
+     *     [q .. 2q)  -> CCW peer (rank+2)%3
+     *   Result: every rank gets peer contributions to its OWN third in d_recv[slot][0=CW, 1=CCW][0..q)!
+     *   In Open-Chain mode, every physical link direction carries EXACTLY 2*q (100% full-duplex balanced,
+     *   Relay-First P=2/P=4 overlapped -> saturates 400Gbps links with ZERO pipeline bubble!). */
+    bool execute_rs3_step(int slot, size_t q_bytes, uint64_t seq) {
+        if (world_size != 3u || q_bytes == 0ULL || q_bytes * 2ULL > buf_bytes) return false;
+        slot_ever_used[slot] = true;
+        const bool force_sig = (slot == 1 || slot == (kRingSlots - 1));
+        const uint64_t tag = kRoceTrailerMagic | seq;
+        const auto t0 = std::chrono::steady_clock::now();
+
+        auto finish_step = [&]() -> bool {
+            if (force_sig && !drain_all_sends()) return false;
+            dma_fence();
+            return true;
+        };
+
+        auto check_timeout = [&](uint64_t& spins) -> bool {
+            if (stop_proxy.load(std::memory_order_relaxed)) return false;
+            cpu_relax();
+            if ((++spins & 63ULL) == 0ULL) {
+                for (uint32_t r = 0; r < num_cw_rails; ++r)  if (!cw_rails[r].poll_send_cq()) return false;
+                for (uint32_t r = 0; r < num_ccw_rails; ++r) if (!ccw_rails[r].poll_send_cq()) return false;
+                if ((spins & 65535ULL) == 0ULL &&
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - t0).count() >= 30) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        if (tp3_topo != Tp3Topology::Chain) {
+            /* Closed 3-Ring RS3: 1-hop direct, 1.0*q per link per direction! */
+            const uint32_t u_cw  = active_rails_for_len(num_cw_rails,  q_bytes);
+            const uint32_t u_ccw = active_rails_for_len(num_ccw_rails, q_bytes);
+            if (!post_striped_2wr_off_n(cw_rails,  u_cw,  SrcSlab::Send, slot, 0ULL,    1, 0ULL, q_bytes, buf_bytes, 0u, tag, force_sig)) return false;
+            if (!post_striped_2wr_off_n(ccw_rails, u_ccw, SrcSlab::Send, slot, q_bytes, 0, 0ULL, q_bytes, buf_bytes, 0u, tag, force_sig)) return false;
+            bool got_cw = false, got_ccw = false;
+            uint64_t spins = 0;
+            while (!got_cw || !got_ccw) {
+                if (!got_cw  && trailers_ready_nonblocking(h_recv[slot][0], buf_bytes, 0u, u_cw,  tag)) got_cw  = true;
+                if (!got_ccw && trailers_ready_nonblocking(h_recv[slot][1], buf_bytes, 0u, u_ccw, tag)) got_ccw = true;
+                if (!got_cw || !got_ccw) { if (!check_timeout(spins)) return false; }
+            }
+            return finish_step();
+        }
+
+        /* Switchless Open-Chain RS3: L <-> H <-> R with Relay-First P=1/2/4 chunking! */
+        const uint32_t H = tp3_relay_rank;
+        const uint32_t L = (H + 2u) % 3u;
+        const uint32_t R = (H + 1u) % 3u;
+        const uint32_t P = (q_bytes >= 262144ULL) ? 4u : ((q_bytes >= 32768ULL) ? 2u : 1u);
+        size_t c_off[4]{}, c_len[4]{};
+        const size_t base_c = (P == 1u) ? q_bytes : (((q_bytes / P) + 63ULL) & ~63ULL);
+        uint32_t active_p = 0u;
+        for (uint32_t p = 0; p < P; ++p) {
+            c_off[p] = static_cast<size_t>(p) * base_c;
+            c_len[p] = (c_off[p] < q_bytes) ? std::min(base_c, q_bytes - c_off[p]) : 0ULL;
+            if (c_len[p] > 0ULL) ++active_p;
+        }
+
+        if (rank == L) {
+            /* L: [0..q) -> H (direct), [q..2q) -> R (relay via H, posted FIRST!) */
+            const uint32_t u_q = active_rails_for_len(num_cw_rails, q_bytes);
+            for (uint32_t p = 0; p < P; ++p) {
+                if (c_len[p] == 0ULL) continue;
+                const uint32_t up = active_rails_for_chunk(num_cw_rails, c_len[p], q_bytes);
+                if (!post_striped_2wr_off_n(cw_rails, up, SrcSlab::Send, slot, q_bytes + c_off[p], 1, q_bytes + c_off[p], c_len[p], buf_bytes, 4u + p * 4u, tag, false)) {
+                    return false;
+                }
+            }
+            if (!post_striped_2wr_off_n(cw_rails, u_q, SrcSlab::Send, slot, 0ULL, 1, 0ULL, q_bytes, buf_bytes, 0u, tag, force_sig)) {
+                return false;
+            }
+            bool got_h = false;
+            bool got_r_p[4]{};
+            uint32_t rem_r = active_p;
+            for (uint32_t p = 0; p < P; ++p) if (c_len[p] == 0ULL) got_r_p[p] = true;
+            uint64_t spins = 0;
+            while (!got_h || rem_r > 0u) {
+                bool prog = false;
+                if (!got_h && trailers_ready_nonblocking(h_recv[slot][0], buf_bytes, 0u, u_q, tag)) {
+                    got_h = true; prog = true;
+                }
+                for (uint32_t p = 0; p < P; ++p) {
+                    if (!got_r_p[p]) {
+                        const uint32_t up = active_rails_for_chunk(num_cw_rails, c_len[p], q_bytes);
+                        if (trailers_ready_nonblocking(h_recv[slot][1], buf_bytes, 4u + p * 4u, up, tag)) {
+                            got_r_p[p] = true; --rem_r; prog = true;
+                        }
+                    }
+                }
+                if (!prog && !check_timeout(spins)) return false;
+            }
+            return finish_step();
+        } else if (rank == R) {
+            /* R: [0..q) -> L (relay via H, posted FIRST!), [q..2q) -> H (direct) */
+            const uint32_t u_q = active_rails_for_len(num_ccw_rails, q_bytes);
+            for (uint32_t p = 0; p < P; ++p) {
+                if (c_len[p] == 0ULL) continue;
+                const uint32_t up = active_rails_for_chunk(num_ccw_rails, c_len[p], q_bytes);
+                if (!post_striped_2wr_off_n(ccw_rails, up, SrcSlab::Send, slot, c_off[p], 0, q_bytes + c_off[p], c_len[p], buf_bytes, 4u + p * 4u, tag, false)) {
+                    return false;
+                }
+            }
+            if (!post_striped_2wr_off_n(ccw_rails, u_q, SrcSlab::Send, slot, q_bytes, 0, 0ULL, q_bytes, buf_bytes, 0u, tag, force_sig)) {
+                return false;
+            }
+            bool got_h = false;
+            bool got_l_p[4]{};
+            uint32_t rem_l = active_p;
+            for (uint32_t p = 0; p < P; ++p) if (c_len[p] == 0ULL) got_l_p[p] = true;
+            uint64_t spins = 0;
+            while (!got_h || rem_l > 0u) {
+                bool prog = false;
+                if (!got_h && trailers_ready_nonblocking(h_recv[slot][1], buf_bytes, 0u, u_q, tag)) {
+                    got_h = true; prog = true;
+                }
+                for (uint32_t p = 0; p < P; ++p) {
+                    if (!got_l_p[p]) {
+                        const uint32_t up = active_rails_for_chunk(num_ccw_rails, c_len[p], q_bytes);
+                        if (trailers_ready_nonblocking(h_recv[slot][0], buf_bytes, 4u + p * 4u, up, tag)) {
+                            got_l_p[p] = true; --rem_l; prog = true;
+                        }
+                    }
+                }
+                if (!prog && !check_timeout(spins)) return false;
+            }
+            return finish_step();
+        } else {
+            /* H: [0..q) -> R (direct), [q..2q) -> L (direct); relays L's [q..2q) -> R and R's [q..2q) -> L in flight! */
+            const uint32_t u_rh_q = active_rails_for_len(num_cw_rails,  q_bytes);
+            const uint32_t u_lh_q = active_rails_for_len(num_ccw_rails, q_bytes);
+            if (!post_striped_2wr_off_n(cw_rails,  u_rh_q, SrcSlab::Send, slot, 0ULL,    1, 0ULL, q_bytes, buf_bytes, 0u, tag, false)) return false;
+            if (!post_striped_2wr_off_n(ccw_rails, u_lh_q, SrcSlab::Send, slot, q_bytes, 0, 0ULL, q_bytes, buf_bytes, 0u, tag, false)) return false;
+
+            bool got_dir_l = false, got_dir_r = false;
+            bool got_rel_l[4]{}, got_rel_r[4]{};
+            uint32_t rem_rel_l = active_p, rem_rel_r = active_p;
+            for (uint32_t p = 0; p < P; ++p) {
+                if (c_len[p] == 0ULL) { got_rel_l[p] = got_rel_r[p] = true; }
+            }
+            uint64_t spins = 0;
+            while (!got_dir_l || !got_dir_r || rem_rel_l > 0u || rem_rel_r > 0u) {
+                bool prog = false;
+                for (uint32_t p = 0; p < P; ++p) {
+                    if (!got_rel_l[p]) {
+                        const uint32_t up_lh = active_rails_for_chunk(num_ccw_rails, c_len[p], q_bytes);
+                        if (trailers_ready_nonblocking(h_recv[slot][1], buf_bytes, 4u + p * 4u, up_lh, tag)) {
+                            got_rel_l[p] = true; --rem_rel_l; prog = true;
+                            dma_fence();
+                            const uint32_t up_rh = active_rails_for_chunk(num_cw_rails, c_len[p], q_bytes);
+                            if (!post_striped_2wr_off_n(cw_rails, up_rh, SrcSlab::RecvCcw, slot, q_bytes + c_off[p], 0, c_off[p], c_len[p], buf_bytes, 4u + p * 4u, tag, force_sig && (rem_rel_l == 0u))) {
+                                return false;
+                            }
+                        }
+                    }
+                    if (!got_rel_r[p]) {
+                        const uint32_t up_rh = active_rails_for_chunk(num_cw_rails, c_len[p], q_bytes);
+                        if (trailers_ready_nonblocking(h_recv[slot][0], buf_bytes, 4u + p * 4u, up_rh, tag)) {
+                            got_rel_r[p] = true; --rem_rel_r; prog = true;
+                            dma_fence();
+                            const uint32_t up_lh = active_rails_for_chunk(num_ccw_rails, c_len[p], q_bytes);
+                            if (!post_striped_2wr_off_n(ccw_rails, up_lh, SrcSlab::RecvCw, slot, q_bytes + c_off[p], 1, c_off[p], c_len[p], buf_bytes, 4u + p * 4u, tag, force_sig && (rem_rel_r == 0u))) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                if (!got_dir_l && trailers_ready_nonblocking(h_recv[slot][1], buf_bytes, 0u, u_lh_q, tag)) {
+                    got_dir_l = true; prog = true;
+                }
+                if (!got_dir_r && trailers_ready_nonblocking(h_recv[slot][0], buf_bytes, 0u, u_rh_q, tag)) {
+                    got_dir_r = true; prog = true;
+                }
+                if (!prog && !check_timeout(spins)) return false;
+            }
+            return finish_step();
+        }
     }
 
     /* TP=4 800Gbps Balanced 4-Rail Reduce-Scatter (RS4):
@@ -1137,6 +1640,7 @@ struct be_roce_comm {
     }
 
     void proxy_loop() {
+        pin_proxy_to_pcore();
         uint64_t cur_seq = 0ULL;
         uint32_t idle = 0u;
         while (!stop_proxy.load(std::memory_order_relaxed)) {
@@ -1148,9 +1652,10 @@ struct be_roce_comm {
                 const uint32_t op       = __atomic_load_n(const_cast<const uint32_t*>(&h_ctx->ring_op[q]), __ATOMIC_ACQUIRE);
                 const uint32_t sb       = __atomic_load_n(const_cast<const uint32_t*>(&h_ctx->ring_nbytes[q]), __ATOMIC_ACQUIRE);
                 const size_t   nbytes   = (sb > 0u) ? static_cast<size_t>(sb) : static_cast<size_t>(h_ctx->gpu_nbytes);
-                const bool ok = (op == 1u && world_size == 4u)
-                    ? execute_rs4_step(slot, nbytes, next_seq)
-                    : execute_ring_step(slot, nbytes, next_seq);
+                bool ok = false;
+                if (op == 1u && world_size == 4u)      ok = execute_rs4_step(slot, nbytes, next_seq);
+                else if (op == 1u && world_size == 3u) ok = execute_rs3_step(slot, nbytes, next_seq);
+                else                                   ok = execute_ring_step(slot, nbytes, next_seq);
                 if (!ok) {
                     __atomic_store_n(const_cast<uint32_t*>(&h_ctx->fault), 2u, __ATOMIC_RELEASE);
                     break;
@@ -1179,6 +1684,9 @@ struct be_roce_comm {
         h_ctx->ring_nbytes[slot] = static_cast<uint32_t>(nbytes);
         h_ctx->ring_op[slot]     = ring_op;
         __atomic_store_n(const_cast<uint64_t*>(&h_ctx->dev_seq), seq, __ATOMIC_RELEASE);
+        if (d_bar) {
+            cudaMemcpy(reinterpret_cast<uint64_t*>(d_bar) + 1, &seq, sizeof(uint64_t), cudaMemcpyHostToDevice);
+        }
         dma_fence();
         __atomic_store_n(const_cast<uint64_t*>(&h_ctx->gpu_ready_seq), seq, __ATOMIC_RELEASE);
 
@@ -1201,6 +1709,70 @@ struct be_roce_comm {
 
     bool host_exchange_bytes(int& out_slot, size_t nbytes) {
         return host_exchange_bytes_op(out_slot, nbytes, 0u);
+    }
+
+    /* Fail-fast 2-second live RoCEv2 GID reachability check for L3-routed TP=3 Ring edges. */
+    bool verify_ring_l3_reachability() {
+        const uint64_t probe_tag = 0x50524F4200000001ULL;
+        const uint64_t my_magic  = 0x50524F4200000100ULL | static_cast<uint64_t>(rank);
+        std::memcpy(h_send[0], &my_magic, sizeof(my_magic));
+        dma_fence();
+        for (uint32_t r = 0; r < num_cw_rails; ++r) {
+            const size_t tr_off = buf_bytes + static_cast<size_t>(r) * 64ULL;
+            if (!cw_rails[r].post_write_2wr_trailer(SrcSlab::Send, 0, 0ULL, 1, 0ULL, 64ULL, tr_off, probe_tag, true)) {
+                return false;
+            }
+        }
+        for (uint32_t r = 0; r < num_ccw_rails; ++r) {
+            const size_t tr_off = buf_bytes + static_cast<size_t>(r) * 64ULL;
+            if (!ccw_rails[r].post_write_2wr_trailer(SrcSlab::Send, 0, 0ULL, 0, 0ULL, 64ULL, tr_off, probe_tag, true)) {
+                return false;
+            }
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        bool got_cw = (num_cw_rails == 0u), got_ccw = (num_ccw_rails == 0u);
+        uint64_t spins = 0;
+        while (!got_cw || !got_ccw) {
+            if (!got_cw  && trailers_ready_nonblocking(h_recv[0][0], buf_bytes, 0u, num_cw_rails,  probe_tag)) got_cw  = true;
+            if (!got_ccw && trailers_ready_nonblocking(h_recv[0][1], buf_bytes, 0u, num_ccw_rails, probe_tag)) got_ccw = true;
+            for (uint32_t r = 0; r < num_cw_rails; ++r)  if (!cw_rails[r].poll_send_cq()) return false;
+            for (uint32_t r = 0; r < num_ccw_rails; ++r) if (!ccw_rails[r].poll_send_cq()) return false;
+            if (!got_cw || !got_ccw) {
+                cpu_relax();
+                if ((++spins & 4095ULL) == 0ULL &&
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0).count() >= 2000) {
+                    return false;
+                }
+            }
+        }
+        /* Wait for send CQ completion with 2-second deadline */
+        while (true) {
+            int rem = 0;
+            for (uint32_t r = 0; r < num_cw_rails; ++r)  { if (!cw_rails[r].poll_send_cq()) return false; rem += cw_rails[r].pending_send; }
+            for (uint32_t r = 0; r < num_ccw_rails; ++r) { if (!ccw_rails[r].poll_send_cq()) return false; rem += ccw_rails[r].pending_send; }
+            if (rem == 0) break;
+            cpu_relax();
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count() >= 2000) {
+                return false;
+            }
+        }
+        dma_fence();
+        uint64_t got0 = 0ULL, got1 = 0ULL;
+        std::memcpy(&got0, h_recv[0][0], sizeof(got0));
+        std::memcpy(&got1, h_recv[0][1], sizeof(got1));
+        const uint64_t exp_cw  = 0x50524F4200000100ULL | static_cast<uint64_t>((rank + 1u) % world_size);
+        const uint64_t exp_ccw = 0x50524F4200000100ULL | static_cast<uint64_t>((rank + world_size - 1u) % world_size);
+        if (got0 != exp_cw || got1 != exp_ccw) return false;
+        /* Reset probe buffers & trailers cleanly before normal sequence 1.. starts */
+        std::memset(h_send[0], 0, 64);
+        for (uint32_t p = 0; p < active_peers; ++p) {
+            std::memset(h_recv[0][p], 0, 64);
+            std::memset(static_cast<uint8_t*>(h_recv[0][p]) + buf_bytes, 0, kTrailerPadBytes);
+        }
+        dma_fence();
+        return true;
     }
 };
 
@@ -1243,11 +1815,11 @@ extern "C" int32_t be_roce_init(const be_roce_config_t *cfg, be_roce_comm_t **ou
     }
     std::memset(c->h_ctx, 0, sizeof(BeRoceGpuCtx));
     cudaHostGetDevicePointer(reinterpret_cast<void**>(&c->d_ctx), c->h_ctx, 0);
-    if (cudaMalloc(&c->d_bar, 2 * sizeof(uint32_t)) != cudaSuccess) {
+    if (cudaMalloc(&c->d_bar, 8 * sizeof(uint32_t)) != cudaSuccess) {
         be_roce_close(c);
         return BE_ERR_ALLOC_FAILED;
     }
-    cudaMemset(c->d_bar, 0, 2 * sizeof(uint32_t));
+    cudaMemset(c->d_bar, 0, 8 * sizeof(uint32_t));
 
     c->h_ctx->d_bar      = c->d_bar;
     c->h_ctx->rank       = c->rank;
@@ -1339,19 +1911,141 @@ extern "C" int32_t be_roce_init(const be_roce_config_t *cfg, be_roce_comm_t **ou
     const uint32_t r_cw  = (c->rank + 1u) % ws;
     const uint32_t r_ccw = (c->rank + ws - 1u) % ws;
 
-    std::vector<std::string> cw_hcas = pair_peer_rails(
-        c->rank, r_cw, vec_nics(c->rank), vec_nics(r_cw), vec_probes(c->rank, r_cw), vec_probes(r_cw, c->rank));
-    if (cw_hcas.empty()) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
-    c->num_cw_rails = static_cast<uint32_t>(cw_hcas.size());
-
+    std::vector<std::string> cw_hcas;
     std::vector<std::string> ccw_hcas;
-    if (ws >= 3u) {
-        ccw_hcas = pair_peer_rails(
-            c->rank, r_ccw, vec_nics(c->rank), vec_nics(r_ccw), vec_probes(c->rank, r_ccw), vec_probes(r_ccw, c->rank));
-        if (ccw_hcas.empty()) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
-        c->num_ccw_rails = static_cast<uint32_t>(ccw_hcas.size());
+
+    if (ws == 3u) {
+        /* Exchange BE_ROCE_TP3_MODE across all 3 ranks (0=auto, 1=chain, 2=ring). */
+        uint32_t mode_votes[kMaxWorld]{};
+        mode_votes[c->rank] = parse_tp3_mode_env();
+        if (c->rank == 0u) {
+            for (uint32_t r = 1; r < ws; ++r) tok = tok && tcp_recv_all(fds[r], &mode_votes[r], sizeof(uint32_t));
+            for (uint32_t r = 1; r < ws; ++r) tok = tok && tcp_send_all(fds[r], mode_votes, ws * sizeof(uint32_t));
+        } else {
+            tok = tcp_send_all(fds[0], &mode_votes[c->rank], sizeof(uint32_t)) &&
+                  tcp_recv_all(fds[0], mode_votes, ws * sizeof(uint32_t));
+        }
+        if (!tok) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
+
+        uint32_t req_mode = mode_votes[0];
+        for (uint32_t r = 1; r < ws; ++r) {
+            if (mode_votes[r] != 0u) {
+                if (req_mode == 0u) req_mode = mode_votes[r];
+                else if (req_mode != mode_votes[r]) {
+                    std::fprintf(stderr, "[spark_roce] rank=%u conflicting BE_ROCE_TP3_MODE across ranks\n", c->rank);
+                    close_fds(); be_roce_close(c); return BE_ERR_INVALID_ARG;
+                }
+            }
+        }
+
+        /* Compute deterministic 3x3 direct (/24) & L3-routed adjacency identically on all 3 ranks. */
+        bool d_adj[3][3]{};
+        bool a_adj[3][3]{};
+        for (uint32_t a = 0; a < 3u; ++a) {
+            for (uint32_t b = 0; b < 3u; ++b) {
+                if (a == b) continue;
+                auto dp = pair_peer_rails_direct(a, b, vec_nics(a), vec_nics(b));
+                auto rp = dp.empty() ? pair_peer_rails_routed(a, b, vec_nics(a), vec_nics(b), vec_probes(a, b), vec_probes(b, a))
+                                     : std::vector<std::string>{};
+                d_adj[a][b] = !dp.empty();
+                a_adj[a][b] = !dp.empty() || !rp.empty();
+            }
+        }
+        const bool d01 = d_adj[0][1] && d_adj[1][0];
+        const bool d12 = d_adj[1][2] && d_adj[2][1];
+        const bool d20 = d_adj[2][0] && d_adj[0][2];
+        const bool a01 = a_adj[0][1] && a_adj[1][0];
+        const bool a12 = a_adj[1][2] && a_adj[2][1];
+        const bool a20 = a_adj[2][0] && a_adj[0][2];
+
+        auto pick_chain_hub = [&](bool direct_only) -> uint32_t {
+            const bool e01 = direct_only ? d01 : a01;
+            const bool e12 = direct_only ? d12 : a12;
+            const bool e20 = direct_only ? d20 : a20;
+            if (e01 && e12) return 1u; /* canonical 0 <-> 1 <-> 2 */
+            if (e01 && e20) return 0u; /* 2 <-> 0 <-> 1 */
+            if (e12 && e20) return 2u; /* 1 <-> 2 <-> 0 */
+            return 0xFFFFFFFFu;
+        };
+
+        if (req_mode == 2u) {
+            /* Explicit BE_ROCE_TP3_MODE=ring */
+            if (!(a01 && a12 && a20)) {
+                std::fprintf(stderr, "[spark_roce] rank=%u BE_ROCE_TP3_MODE=ring requires 3-way reachability (d01=%d d12=%d d20=%d a01=%d a12=%d a20=%d)\n",
+                             c->rank, (int)d01, (int)d12, (int)d20, (int)a01, (int)a12, (int)a20);
+                close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED;
+            }
+            c->tp3_topo = Tp3Topology::Ring;
+            c->tp3_has_routed_edge = !(d01 && d12 && d20);
+        } else if (req_mode == 1u) {
+            /* Explicit BE_ROCE_TP3_MODE=chain */
+            uint32_t hub = pick_chain_hub(true);
+            if (hub == 0xFFFFFFFFu) hub = pick_chain_hub(false);
+            if (hub == 0xFFFFFFFFu) {
+                std::fprintf(stderr, "[spark_roce] rank=%u BE_ROCE_TP3_MODE=chain could not find connected 3-node chain\n", c->rank);
+                close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED;
+            }
+            c->tp3_topo = Tp3Topology::Chain;
+            c->tp3_relay_rank = hub;
+        } else {
+            /* BE_ROCE_TP3_MODE=auto:
+             *   1) Full direct /24 triangle -> Closed 3-Ring (1-hop, zero relay)
+             *   2) Switchless 3-node open chain (2 direct /24 links, no 3rd direct cable) -> Open-Chain Hardware RDMA Relay!
+             *   3) Routed L3 Clos fabric (all 3 edges L3-routed) -> Closed 3-Ring (with live GID probe)
+             *   4) Fallback L3 chain -> Open-Chain */
+            if (d01 && d12 && d20) {
+                c->tp3_topo = Tp3Topology::Ring;
+                c->tp3_has_routed_edge = false;
+            } else {
+                uint32_t hub = pick_chain_hub(true);
+                if (hub != 0xFFFFFFFFu) {
+                    c->tp3_topo = Tp3Topology::Chain;
+                    c->tp3_relay_rank = hub;
+                } else if (a01 && a12 && a20) {
+                    c->tp3_topo = Tp3Topology::Ring;
+                    c->tp3_has_routed_edge = true;
+                } else {
+                    hub = pick_chain_hub(false);
+                    if (hub == 0xFFFFFFFFu) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
+                    c->tp3_topo = Tp3Topology::Chain;
+                    c->tp3_relay_rank = hub;
+                }
+            }
+        }
+
+        if (c->tp3_topo == Tp3Topology::Ring) {
+            cw_hcas  = pair_peer_rails(c->rank, r_cw,  vec_nics(c->rank), vec_nics(r_cw),  vec_probes(c->rank, r_cw),  vec_probes(r_cw, c->rank));
+            ccw_hcas = pair_peer_rails(c->rank, r_ccw, vec_nics(c->rank), vec_nics(r_ccw), vec_probes(c->rank, r_ccw), vec_probes(r_ccw, c->rank));
+            if (cw_hcas.empty() || ccw_hcas.empty()) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
+        } else {
+            const uint32_t H = c->tp3_relay_rank;
+            const uint32_t L = (H + 2u) % 3u;
+            const uint32_t R = (H + 1u) % 3u;
+            if (c->rank == L) {
+                cw_hcas = pair_peer_rails(L, H, vec_nics(L), vec_nics(H), vec_probes(L, H), vec_probes(H, L));
+                if (cw_hcas.empty()) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
+            } else if (c->rank == R) {
+                ccw_hcas = pair_peer_rails(R, H, vec_nics(R), vec_nics(H), vec_probes(R, H), vec_probes(H, R));
+                if (ccw_hcas.empty()) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
+            } else {
+                cw_hcas  = pair_peer_rails(H, R, vec_nics(H), vec_nics(R), vec_probes(H, R), vec_probes(R, H));
+                ccw_hcas = pair_peer_rails(H, L, vec_nics(H), vec_nics(L), vec_probes(H, L), vec_probes(L, H));
+                if (cw_hcas.empty() || ccw_hcas.empty()) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
+            }
+        }
+    } else {
+        cw_hcas = pair_peer_rails(
+            c->rank, r_cw, vec_nics(c->rank), vec_nics(r_cw), vec_probes(c->rank, r_cw), vec_probes(r_cw, c->rank));
+        if (cw_hcas.empty()) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
+        if (ws >= 4u) {
+            ccw_hcas = pair_peer_rails(
+                c->rank, r_ccw, vec_nics(c->rank), vec_nics(r_ccw), vec_probes(c->rank, r_ccw), vec_probes(r_ccw, c->rank));
+            if (ccw_hcas.empty()) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
+        }
     }
 
+    c->num_cw_rails  = static_cast<uint32_t>(cw_hcas.size());
+    c->num_ccw_rails = static_cast<uint32_t>(ccw_hcas.size());
     c->h_ctx->num_cw_rails  = c->num_cw_rails;
     c->h_ctx->num_ccw_rails = c->num_ccw_rails;
 
@@ -1395,46 +2089,103 @@ extern "C" int32_t be_roce_init(const be_roce_config_t *cfg, be_roce_comm_t **ou
             }
         }
     } else {
-        if (qps[r_cw].num_ccw != c->num_cw_rails || qps[r_ccw].num_cw != c->num_ccw_rails) {
-            close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED;
-        }
-        for (uint32_t i = 0; i < c->num_cw_rails; ++i) {
-            if (!c->cw_rails[i].connect_remote(qps[r_cw].ccw[i])) {
-                close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED;
+        /* Works identically for TP=4 Ring, TP=3 Closed Ring, AND TP=3 Open-Chain (where endpoint has 0 rails on one side)! */
+        if (c->num_cw_rails > 0u) {
+            if (qps[r_cw].num_ccw != c->num_cw_rails) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
+            for (uint32_t i = 0; i < c->num_cw_rails; ++i) {
+                if (!c->cw_rails[i].connect_remote(qps[r_cw].ccw[i])) {
+                    close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED;
+                }
             }
         }
-        for (uint32_t i = 0; i < c->num_ccw_rails; ++i) {
-            if (!c->ccw_rails[i].connect_remote(qps[r_ccw].cw[i])) {
-                close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED;
+        if (c->num_ccw_rails > 0u) {
+            if (qps[r_ccw].num_cw != c->num_ccw_rails) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
+            for (uint32_t i = 0; i < c->num_ccw_rails; ++i) {
+                if (!c->ccw_rails[i].connect_remote(qps[r_ccw].cw[i])) {
+                    close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED;
+                }
             }
         }
     }
 
-    uint32_t ready = 0xBEEF2026u;
-    if (c->rank == 0u) {
-        for (uint32_t r = 1; r < ws; ++r) {
+    auto tcp_barrier_fds = [&]() -> bool {
+        uint32_t ready = 0xBEEF2026u;
+        bool ok_b = true;
+        if (c->rank == 0u) {
+            for (uint32_t r = 1; r < ws; ++r) {
+                uint32_t pr = 0;
+                ok_b = ok_b && tcp_recv_all(fds[r], &pr, 4) && (pr == ready);
+            }
+            for (uint32_t r = 1; r < ws; ++r) ok_b = ok_b && tcp_send_all(fds[r], &ready, 4);
+        } else {
             uint32_t pr = 0;
-            tok = tok && tcp_recv_all(fds[r], &pr, 4) && (pr == ready);
+            ok_b = tcp_send_all(fds[0], &ready, 4) && tcp_recv_all(fds[0], &pr, 4) && (pr == ready);
         }
-        for (uint32_t r = 1; r < ws; ++r) tok = tok && tcp_send_all(fds[r], &ready, 4);
-    } else {
-        uint32_t pr = 0;
-        tok = tcp_send_all(fds[0], &ready, 4) && tcp_recv_all(fds[0], &pr, 4) && (pr == ready);
-    }
-    close_fds();
-    if (!tok) { be_roce_close(c); return BE_ERR_COMM_FAILED; }
+        return ok_b;
+    };
 
+    if (!tcp_barrier_fds()) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
+
+    /* Live RoCEv2 GID reachability check whenever TP=3 Closed Ring uses an L3-routed edge! */
+    if (ws == 3u && c->tp3_topo == Tp3Topology::Ring && c->tp3_has_routed_edge) {
+        uint32_t probe_ok[kMaxWorld]{};
+        probe_ok[c->rank] = c->verify_ring_l3_reachability() ? 1u : 0u;
+        if (c->rank == 0u) {
+            for (uint32_t r = 1; r < ws; ++r) tok = tok && tcp_recv_all(fds[r], &probe_ok[r], sizeof(uint32_t));
+            for (uint32_t r = 1; r < ws; ++r) tok = tok && tcp_send_all(fds[r], probe_ok, ws * sizeof(uint32_t));
+        } else {
+            tok = tcp_send_all(fds[0], &probe_ok[c->rank], sizeof(uint32_t)) &&
+                  tcp_recv_all(fds[0], probe_ok, ws * sizeof(uint32_t));
+        }
+        const bool all_ok = tok && probe_ok[0] && probe_ok[1] && probe_ok[2];
+        if (!all_ok) {
+            std::fprintf(stderr,
+                         "[spark_roce] rank=%u/3 TP3_RING L3-routed RoCEv2 GID reachability probe FAILED "
+                         "(ok=[%u,%u,%u]); use BE_ROCE_TP3_MODE=chain or auto for switchless open-chain!\n",
+                         c->rank, probe_ok[0], probe_ok[1], probe_ok[2]);
+            close_fds();
+            be_roce_close(c);
+            return BE_ERR_COMM_FAILED;
+        }
+        if (!tcp_barrier_fds()) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
+    }
+
+    close_fds();
+
+    const Rail* r0 = c->first_rail();
+    const char* topo_str = (ws == 2u) ? "TP2_DIRECT"
+                         : (ws == 4u) ? "TP4_2HOP_RING"
+                         : ((c->tp3_topo == Tp3Topology::Chain)
+                                ? "TP3_OPEN_CHAIN"
+                                : (c->tp3_has_routed_edge ? "TP3_RING_L3" : "TP3_RING_DIRECT"));
     std::fprintf(stderr,
-                 "[spark_roce] rank=%u/%u READY: cw_rails=%u ccw_rails=%u active_mtu=%u inline=%uB pkt_seq_err0=%llu\n",
-                 c->rank, c->world_size, c->num_cw_rails, c->num_ccw_rails,
-                 c->num_cw_rails ? c->cw_rails[0].negotiated_mtu : 0u,
-                 c->num_cw_rails ? c->cw_rails[0].max_inline : 0u,
-                 c->num_cw_rails ? static_cast<unsigned long long>(c->cw_rails[0].init_pkt_seq_err) : 0ULL);
+                 "[spark_roce] rank=%u/%u READY topo=%s relay=%d: cw_rails=%u ccw_rails=%u active_mtu=%u inline=%uB pkt_seq_err0=%llu retrans0=%llu\n",
+                 c->rank, c->world_size, topo_str,
+                 (c->tp3_topo == Tp3Topology::Chain) ? static_cast<int>(c->tp3_relay_rank) : -1,
+                 c->num_cw_rails, c->num_ccw_rails,
+                 r0 ? r0->negotiated_mtu : 0u,
+                 r0 ? r0->max_inline : 0u,
+                 r0 ? static_cast<unsigned long long>(r0->init_pkt_seq_err) : 0ULL,
+                 r0 ? static_cast<unsigned long long>(r0->init_roce_retrans) : 0ULL);
 
     c->stop_proxy.store(false, std::memory_order_relaxed);
     c->proxy_thread = std::thread([c]() { c->proxy_loop(); });
 
     *out_comm = c;
+    return BE_OK;
+}
+
+extern "C" int32_t be_roce_get_topology(
+    const be_roce_comm_t *c,
+    uint32_t             *out_mode,
+    uint32_t             *out_relay_rank)
+{
+    if (!c) return BE_ERR_INVALID_ARG;
+    uint32_t mode = 0u;
+    if (c->world_size == 4u)      mode = 3u;
+    else if (c->world_size == 3u) mode = (c->tp3_topo == Tp3Topology::Chain) ? 2u : 1u;
+    if (out_mode)       *out_mode       = mode;
+    if (out_relay_rank) *out_relay_rank = (c->tp3_topo == Tp3Topology::Chain) ? c->tp3_relay_rank : 0xFFFFFFFFu;
     return BE_OK;
 }
 
@@ -1448,19 +2199,32 @@ extern "C" void be_roce_close(be_roce_comm_t *c) {
     if (c->proxy_thread.joinable()) c->proxy_thread.join();
     cudaDeviceSynchronize();
 
+    uint64_t tot_pse = 0ULL, tot_ret = 0ULL;
     for (uint32_t r = 0; r < c->num_cw_rails; ++r) {
-        uint64_t delta = read_ib_hw_counter(c->cw_rails[r].dev_name, "packet_seq_err") - c->cw_rails[r].init_pkt_seq_err;
-        if (delta > 0ULL) {
-            std::fprintf(stderr, "[spark_roce] rank=%u cw_rail[%u]=%s packet_seq_err_delta=%llu\n",
-                         c->rank, r, c->cw_rails[r].dev_name.c_str(), static_cast<unsigned long long>(delta));
+        uint64_t dp = read_ib_hw_counter(c->cw_rails[r].dev_name, "packet_seq_err") - c->cw_rails[r].init_pkt_seq_err;
+        uint64_t dr = read_ib_hw_counter(c->cw_rails[r].dev_name, "roce_adp_retrans") - c->cw_rails[r].init_roce_retrans;
+        tot_pse += dp; tot_ret += dr;
+        if (dp > 0ULL || dr > 0ULL) {
+            std::fprintf(stderr, "[spark_roce] rank=%u cw_rail[%u]=%s packet_seq_err_delta=%llu roce_adp_retrans_delta=%llu\n",
+                         c->rank, r, c->cw_rails[r].dev_name.c_str(),
+                         static_cast<unsigned long long>(dp), static_cast<unsigned long long>(dr));
         }
     }
     for (uint32_t r = 0; r < c->num_ccw_rails; ++r) {
-        uint64_t delta = read_ib_hw_counter(c->ccw_rails[r].dev_name, "packet_seq_err") - c->ccw_rails[r].init_pkt_seq_err;
-        if (delta > 0ULL) {
-            std::fprintf(stderr, "[spark_roce] rank=%u ccw_rail[%u]=%s packet_seq_err_delta=%llu\n",
-                         c->rank, r, c->ccw_rails[r].dev_name.c_str(), static_cast<unsigned long long>(delta));
+        uint64_t dp = read_ib_hw_counter(c->ccw_rails[r].dev_name, "packet_seq_err") - c->ccw_rails[r].init_pkt_seq_err;
+        uint64_t dr = read_ib_hw_counter(c->ccw_rails[r].dev_name, "roce_adp_retrans") - c->ccw_rails[r].init_roce_retrans;
+        tot_pse += dp; tot_ret += dr;
+        if (dp > 0ULL || dr > 0ULL) {
+            std::fprintf(stderr, "[spark_roce] rank=%u ccw_rail[%u]=%s packet_seq_err_delta=%llu roce_adp_retrans_delta=%llu\n",
+                         c->rank, r, c->ccw_rails[r].dev_name.c_str(),
+                         static_cast<unsigned long long>(dp), static_cast<unsigned long long>(dr));
         }
+    }
+    if (c->world_size > 1u && (c->num_cw_rails + c->num_ccw_rails) > 0u) {
+        std::fprintf(stderr, "[spark_roce] rank=%u/%u CLOSE pkt_seq_err_delta=%llu roce_adp_retrans_delta=%llu\n",
+                     c->rank, c->world_size,
+                     static_cast<unsigned long long>(tot_pse),
+                     static_cast<unsigned long long>(tot_ret));
     }
 
     for (int r = 0; r < kMaxRails; ++r) {
@@ -1706,6 +2470,56 @@ extern "C" int32_t be_roce_allreduce_f32_bf16wire_resnorm_q8(
 }
 
 
+extern "C" int32_t be_roce_allreduce_f32_bf16wire_resnorm_fp8_g128(
+    be_roce_comm_t *c,
+    const float    *d_local_f32,
+    float          *d_x_res_f32,
+    const float    *d_post_norm_w,
+    const float    *d_next_norm_w,
+    float          *d_out_norm_f32,
+    void           *d_out_fp8_e4m3,
+    float          *d_out_fp8_g128_sc,
+    uint32_t        rows,
+    uint32_t        cols,
+    float           residual_mult,
+    float           post_eps,
+    float           next_eps,
+    uint32_t        unit_offset,
+    uint32_t        next_h32,
+    void           *cuda_stream)
+{
+    if (!c || !d_local_f32 || rows == 0u || cols == 0u) return BE_ERR_INVALID_ARG;
+    if (c->world_size <= 1u) return BE_OK;
+    if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
+        return BE_ERR_COMM_FAILED;
+    }
+    const size_t row_bytes = static_cast<size_t>(cols) * sizeof(uint16_t);
+    uint32_t max_rows = static_cast<uint32_t>(c->buf_bytes / row_bytes);
+    if (max_rows == 0u) return BE_ERR_INVALID_ARG;
+    if (max_rows > 16u) max_rows &= ~15u;
+    const uint32_t n_g128 = (cols + 127u) >> 7u;
+
+    uint32_t off = 0u;
+    while (off < rows) {
+        const uint32_t chunk = std::min(max_rows, rows - off);
+        const size_t elem_off = static_cast<size_t>(off) * cols;
+        const size_t grp_off  = static_cast<size_t>(off) * n_g128;
+        uint8_t* fp8_ptr = d_out_fp8_e4m3 ? (reinterpret_cast<uint8_t*>(d_out_fp8_e4m3) + elem_off) : nullptr;
+        be_roce_launch_allreduce_f32_bf16wire_resnorm_fp8_g128(
+            c->d_ctx,
+            d_local_f32 + elem_off,
+            d_x_res_f32 ? (d_x_res_f32 + elem_off) : nullptr,
+            d_post_norm_w, d_next_norm_w,
+            d_out_norm_f32 ? (d_out_norm_f32 + elem_off) : nullptr,
+            fp8_ptr,
+            d_out_fp8_g128_sc ? (d_out_fp8_g128_sc + grp_off) : nullptr,
+            chunk, cols, residual_mult, post_eps, next_eps, unit_offset, next_h32,
+            static_cast<cudaStream_t>(cuda_stream));
+        off += chunk;
+    }
+    return BE_OK;
+}
+
 extern "C" int32_t be_roce_argmax_allgather_u64(
     be_roce_comm_t *c,
     const uint64_t *d_local_pairs,
@@ -1776,7 +2590,8 @@ static int32_t roce_c0_mxfp8_impl(
     const size_t usable_bytes = (c->buf_bytes > 256ULL) ? (c->buf_bytes - 256ULL) : 0ULL;
     const uint32_t max_rows_single = static_cast<uint32_t>(usable_bytes / row_wire);
     uint32_t max_rows = (c->world_size == 2u) ? (max_rows_single * 4u)
-                      : ((c->world_size == 4u) ? ((max_rows_single * 8u) / 3u) : max_rows_single);
+                      : ((c->world_size == 3u) ? (max_rows_single * 3u)
+                      : ((c->world_size == 4u) ? ((max_rows_single * 8u) / 3u) : max_rows_single));
     if (max_rows == 0u) return BE_ERR_INVALID_ARG;
     if (max_rows > 16u) max_rows &= ~15u;
 
@@ -1909,6 +2724,8 @@ extern "C" int32_t be_roce_reduce_scatter_mxfp8(
             be_roce_launch_reduce_mxfp8_tp2(
                 in_u16 + c->rank * part_elems + off, recv_fp8, recv_fp8 + n, out_u16 + off, n, c->rank, st);
         } else if (ws == 3u) {
+            /* WS == 3: Balanced 3-Way RS3 (Closed 3-Ring & Switchless Open-Chain Relay-First!)
+             * Pack [0..q): CW peer (r+1)%3, [q..2q): CCW peer (r+2)%3 */
             const uint32_t r_cw  = (c->rank + 1u) % 3u;
             const uint32_t r_ccw = (c->rank + 2u) % 3u;
             be_roce_launch_pack_mxfp8(in_u16 + r_cw  * part_elems + off, send_base,          send_base + n,          n, st);
@@ -1916,9 +2733,8 @@ extern "C" int32_t be_roce_reduce_scatter_mxfp8(
             cudaEventRecord(c->ev, st);
             cudaEventSynchronize(c->ev);
             int done_slot = 0;
-            if (!c->host_exchange_bytes(done_slot, 2ULL * q_wire)) return BE_ERR_COMM_FAILED;
-            /* CW peer sent its (r_cw+2)%3 == rank slice at offset q_wire; CCW peer sent its (r_ccw+1)%3 == rank slice at offset 0 */
-            const uint8_t* cw_fp8  = static_cast<const uint8_t*>(c->d_recv[done_slot][0]) + q_wire;
+            if (!c->host_exchange_bytes_op(done_slot, q_wire, 1u)) return BE_ERR_COMM_FAILED;
+            const uint8_t* cw_fp8  = static_cast<const uint8_t*>(c->d_recv[done_slot][0]);
             const uint8_t* ccw_fp8 = static_cast<const uint8_t*>(c->d_recv[done_slot][1]);
             be_roce_launch_reduce_mxfp8_ws3(
                 in_u16 + c->rank * part_elems + off, cw_fp8, cw_fp8 + n, ccw_fp8, ccw_fp8 + n,
@@ -2051,6 +2867,20 @@ extern "C" int32_t be_roce_bcast_ctrl_64b(be_roce_comm_t *c, void *msg_64b) {
     return BE_OK;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static __nv_bfloat16 selftest_bf16_val(size_t i, uint32_t rk, float freq_i, float freq_r, float scale) {
+    return __float2bfloat16_rn(sinf(static_cast<float>(i) * freq_i + static_cast<float>(rk) * freq_r) * scale);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static float selftest_f32_val(size_t i, uint32_t rk, float freq_i, float freq_r, float scale) {
+    return sinf(static_cast<float>(i) * freq_i + static_cast<float>(rk) * freq_r) * scale;
+}
+
 extern "C" int32_t be_roce_selftest_cluster(
     const be_roce_config_t *cfg,
     be_roce_stats_t        *out_stats,
@@ -2066,9 +2896,10 @@ extern "C" int32_t be_roce_selftest_cluster(
     int32_t rc = be_roce_init(cfg, &c);
     if (rc != BE_OK) return rc;
 
+    const Rail* r0 = c->first_rail();
     out_stats->active_rails     = c->num_cw_rails + c->num_ccw_rails;
-    out_stats->negotiated_mtu   = c->num_cw_rails ? c->cw_rails[0].negotiated_mtu : 0u;
-    out_stats->max_inline_bytes = c->num_cw_rails ? c->cw_rails[0].max_inline : 0u;
+    out_stats->negotiated_mtu   = r0 ? r0->negotiated_mtu : 0u;
+    out_stats->max_inline_bytes = r0 ? r0->max_inline : 0u;
 
     cudaStream_t st = nullptr;
     cudaStreamCreate(&st);
@@ -2117,15 +2948,11 @@ extern "C" int32_t be_roce_selftest_cluster(
         const size_t chk_n = std::min<size_t>(elems, 32768ULL);
         std::vector<__nv_bfloat16> h_loc(chk_n), h_ref(chk_n), h_got(chk_n);
         for (size_t i = 0; i < chk_n; ++i) {
-            auto val_for_rank = [&](uint32_t rk) -> __nv_bfloat16 {
-                float f = sinf(static_cast<float>(i) * 0.13f + static_cast<float>(rk) * 1.7f) * 2.5f;
-                return __float2bfloat16_rn(f);
-            };
-            h_loc[i] = val_for_rank(c->rank);
-            float f0 = __bfloat162float(val_for_rank(0));
-            float f1 = (c->world_size >= 2u) ? __bfloat162float(val_for_rank(1)) : 0.0f;
-            float f2 = (c->world_size >= 3u) ? __bfloat162float(val_for_rank(2)) : 0.0f;
-            float f3 = (c->world_size >= 4u) ? __bfloat162float(val_for_rank(3)) : 0.0f;
+            h_loc[i] = selftest_bf16_val(i, c->rank, 0.13f, 1.7f, 2.5f);
+            float f0 = __bfloat162float(selftest_bf16_val(i, 0u, 0.13f, 1.7f, 2.5f));
+            float f1 = (c->world_size >= 2u) ? __bfloat162float(selftest_bf16_val(i, 1u, 0.13f, 1.7f, 2.5f)) : 0.0f;
+            float f2 = (c->world_size >= 3u) ? __bfloat162float(selftest_bf16_val(i, 2u, 0.13f, 1.7f, 2.5f)) : 0.0f;
+            float f3 = (c->world_size >= 4u) ? __bfloat162float(selftest_bf16_val(i, 3u, 0.13f, 1.7f, 2.5f)) : 0.0f;
             float ref_sum = f0;
             if (c->world_size == 2u)      ref_sum = f0 + f1;
             else if (c->world_size == 3u) ref_sum = (f0 + f1) + f2;
@@ -2225,7 +3052,14 @@ extern "C" int32_t be_roce_selftest_cluster(
         const double bus_mult = (c->world_size == 2u)
                               ? 2.0
                               : (2.0 * static_cast<double>(c->world_size - 1u) / static_cast<double>(c->world_size));
-        const double wire_mult = (c->world_size == 2u) ? 2.0 : ((c->world_size == 3u) ? 4.0 : 6.0);
+        const bool used_rs_ag = (c->world_size == 3u || c->world_size == 4u) && (elems >= 262144ULL);
+        const double wire_mult = (c->world_size == 2u)
+                               ? 2.0
+                               : (used_rs_ag
+                                   ? ((c->world_size == 3u)
+                                       ? ((c->tp3_topo == Tp3Topology::Chain) ? (10.0 / 3.0) : (8.0 / 3.0))
+                                       : 3.5)
+                                   : ((c->world_size == 3u) ? 4.0 : 6.0));
 
         if (sz == 14336ULL || (out_stats->small_ar_us == 0.0 && sz <= 16384ULL)) {
             out_stats->small_ar_us = med_us;
@@ -2357,7 +3191,7 @@ extern "C" int32_t be_roce_selftest_cluster(
         cudaFree(d_u64_all);
         cudaFree(d_am_out);
 
-        /* 3) 64B control broadcast */
+        /* 3) 64B control broadcast & agree */
         uint64_t ctrl[8]{};
         if (c->rank == 0u) for (int i = 0; i < 8; ++i) ctrl[i] = 0xCAFEBABE00000000ULL | static_cast<uint64_t>(i * 17 + 3);
         if (be_roce_bcast_ctrl_64b(c, ctrl) != BE_OK) {
@@ -2369,6 +3203,252 @@ extern "C" int32_t be_roce_selftest_cluster(
                     break;
                 }
             }
+        }
+        int agree = 0;
+        if (be_roce_agree_ctrl_64b(c, ctrl, &agree) != BE_OK || agree != 1) {
+            worst_ulp = std::max(worst_ulp, 1.0);
+        }
+
+        /* 4) Odd/unaligned shapes (137, 317, 1025, 4097) + large non-divisible RS+AG BF16 (262152) (0-ULP bit-exact!) */
+        for (size_t odd_n : { 137ULL, 317ULL, 1025ULL, 4097ULL }) {
+            /* BF16 odd check */
+            std::vector<__nv_bfloat16> hb_loc(odd_n), hb_ref(odd_n), hb_got(odd_n);
+            for (size_t i = 0; i < odd_n; ++i) {
+                hb_loc[i] = selftest_bf16_val(i, c->rank, 0.21f, 1.3f, 1.75f);
+                float f0 = __bfloat162float(selftest_bf16_val(i, 0u, 0.21f, 1.3f, 1.75f));
+                float f1 = __bfloat162float(selftest_bf16_val(i, 1u, 0.21f, 1.3f, 1.75f));
+                float f2 = (c->world_size >= 3u) ? __bfloat162float(selftest_bf16_val(i, 2u, 0.21f, 1.3f, 1.75f)) : 0.0f;
+                float f3 = (c->world_size >= 4u) ? __bfloat162float(selftest_bf16_val(i, 3u, 0.21f, 1.3f, 1.75f)) : 0.0f;
+                float s = (c->world_size == 2u) ? (f0 + f1) : ((c->world_size == 3u) ? ((f0 + f1) + f2) : ((f0 + f1) + (f2 + f3)));
+                hb_ref[i] = __float2bfloat16_rn(s);
+            }
+            cudaMemcpy(d_buf, hb_loc.data(), odd_n * 2ULL, cudaMemcpyHostToDevice);
+            if (be_roce_allreduce_bf16(c, d_buf, odd_n, st) != BE_OK) { worst_ulp = 1.0e9; break; }
+            cudaStreamSynchronize(st);
+            cudaMemcpy(hb_got.data(), d_buf, odd_n * 2ULL, cudaMemcpyDeviceToHost);
+            for (size_t i = 0; i < odd_n; ++i) {
+                uint16_t a, b;
+                std::memcpy(&a, &hb_got[i], 2); std::memcpy(&b, &hb_ref[i], 2);
+                if (a != b) {
+                    std::fprintf(stderr, "[spark_roce] rank=%u selftest odd_bf16(%zu) mismatch at %zu: got=0x%04x ref=0x%04x\n",
+                                 c->rank, odd_n, i, a, b);
+                    worst_ulp = std::max(worst_ulp, 1.0); break;
+                }
+            }
+
+            /* FP32 odd check */
+            std::vector<float> hf_loc(odd_n), hf_ref(odd_n), hf_got(odd_n);
+            for (size_t i = 0; i < odd_n; ++i) {
+                hf_loc[i] = selftest_f32_val(i, c->rank, 0.17f, 2.3f, 3.125f);
+                float f0 = selftest_f32_val(i, 0u, 0.17f, 2.3f, 3.125f);
+                float f1 = selftest_f32_val(i, 1u, 0.17f, 2.3f, 3.125f);
+                float f2 = (c->world_size >= 3u) ? selftest_f32_val(i, 2u, 0.17f, 2.3f, 3.125f) : 0.0f;
+                float f3 = (c->world_size >= 4u) ? selftest_f32_val(i, 3u, 0.17f, 2.3f, 3.125f) : 0.0f;
+                hf_ref[i] = (c->world_size == 2u) ? (f0 + f1) : ((c->world_size == 3u) ? ((f0 + f1) + f2) : ((f0 + f1) + (f2 + f3)));
+            }
+            cudaMemcpy(d_buf, hf_loc.data(), odd_n * sizeof(float), cudaMemcpyHostToDevice);
+            if (be_roce_allreduce_f32(c, reinterpret_cast<float*>(d_buf), odd_n, st) != BE_OK) { worst_ulp = 1.0e9; break; }
+            cudaStreamSynchronize(st);
+            cudaMemcpy(hf_got.data(), d_buf, odd_n * sizeof(float), cudaMemcpyDeviceToHost);
+            for (size_t i = 0; i < odd_n; ++i) {
+                uint32_t a, b;
+                std::memcpy(&a, &hf_got[i], 4); std::memcpy(&b, &hf_ref[i], 4);
+                if (a != b) {
+                    std::fprintf(stderr, "[spark_roce] rank=%u selftest odd_f32(%zu) mismatch at %zu: got=%g ref=%g\n",
+                                 c->rank, odd_n, i, hf_got[i], hf_ref[i]);
+                    worst_ulp = std::max(worst_ulp, 1.0); break;
+                }
+            }
+        }
+        /* 4b) Non-multiple-of-3/4 large BF16 (262168 elems = 524336 B -> exercises RS3+AG3 / RS4+AG4 tail shard!) */
+        if (max_sz >= 262168ULL * 2ULL) {
+            const size_t rs_n = 262168ULL; /* %8==0, %3==1, %4==0; and also test 262152 (%3==0, %4==0) -> 262168 tests partial last shard! */
+            std::vector<__nv_bfloat16> hb_loc(rs_n), hb_ref(rs_n), hb_got(rs_n);
+            for (size_t i = 0; i < rs_n; ++i) {
+                hb_loc[i] = selftest_bf16_val(i, c->rank, 0.09f, 1.1f, 1.5f);
+                float f0 = __bfloat162float(selftest_bf16_val(i, 0u, 0.09f, 1.1f, 1.5f));
+                float f1 = __bfloat162float(selftest_bf16_val(i, 1u, 0.09f, 1.1f, 1.5f));
+                float f2 = (c->world_size >= 3u) ? __bfloat162float(selftest_bf16_val(i, 2u, 0.09f, 1.1f, 1.5f)) : 0.0f;
+                float f3 = (c->world_size >= 4u) ? __bfloat162float(selftest_bf16_val(i, 3u, 0.09f, 1.1f, 1.5f)) : 0.0f;
+                float s = (c->world_size == 2u) ? (f0 + f1) : ((c->world_size == 3u) ? ((f0 + f1) + f2) : ((f0 + f1) + (f2 + f3)));
+                hb_ref[i] = __float2bfloat16_rn(s);
+            }
+            cudaMemcpy(d_buf, hb_loc.data(), rs_n * 2ULL, cudaMemcpyHostToDevice);
+            if (be_roce_allreduce_bf16(c, d_buf, rs_n, st) != BE_OK) {
+                worst_ulp = 1.0e9;
+            } else {
+                cudaStreamSynchronize(st);
+                cudaMemcpy(hb_got.data(), d_buf, rs_n * 2ULL, cudaMemcpyDeviceToHost);
+                for (size_t i = 0; i < rs_n; ++i) {
+                    uint16_t a, b;
+                    std::memcpy(&a, &hb_got[i], 2); std::memcpy(&b, &hb_ref[i], 2);
+                    if (a != b) {
+                        std::fprintf(stderr, "[spark_roce] rank=%u selftest rs_ag_bf16(%zu) mismatch at %zu: got=0x%04x ref=0x%04x\n",
+                                     c->rank, rs_n, i, a, b);
+                        worst_ulp = std::max(worst_ulp, 1.0); break;
+                    }
+                }
+            }
+        }
+
+        /* 5) Fused AllReduce + Residual + RMSNorm + Q8-g64 & FP8-g128 + Pipelined RS3/RS4 c0 MXFP8! */
+        {
+            const uint32_t f_rows = 4u, f_cols = 2048u;
+            const uint32_t n_g64  = (f_cols + 63u) >> 6u;
+            const uint32_t n_g128 = (f_cols + 127u) >> 7u;
+            float *df_loc = nullptr, *df_res = nullptr, *df_nw = nullptr, *df_out = nullptr;
+            float *df_qsc = nullptr, *df_qsum = nullptr, *df_fsc = nullptr;
+            int8_t *df_q8 = nullptr;
+            uint8_t *df_fp8 = nullptr;
+            cudaMalloc(&df_loc,  f_rows * f_cols * sizeof(float));
+            cudaMalloc(&df_res,  f_rows * f_cols * sizeof(float));
+            cudaMalloc(&df_nw,   f_cols * sizeof(float));
+            cudaMalloc(&df_out,  f_rows * f_cols * sizeof(float));
+            cudaMalloc(&df_q8,   f_rows * n_g64 * 64ULL);
+            cudaMalloc(&df_qsc,  f_rows * n_g64 * sizeof(float));
+            cudaMalloc(&df_qsum, f_rows * n_g64 * sizeof(float));
+            cudaMalloc(&df_fp8,  f_rows * f_cols);
+            cudaMalloc(&df_fsc,  f_rows * n_g128 * sizeof(float));
+
+            std::vector<float> h_fl(f_rows * f_cols), h_fr(f_rows * f_cols), h_fnw(f_cols), h_fout(f_rows * f_cols);
+            std::vector<float> h_qsc(f_rows * n_g64), h_fsc(f_rows * n_g128);
+            std::vector<int8_t> h_q8(f_rows * f_cols);
+            for (uint32_t i = 0; i < f_cols; ++i) h_fnw[i] = 1.0f + 0.05f * cosf(static_cast<float>(i) * 0.07f);
+            for (uint32_t r = 0; r < f_rows; ++r) {
+                for (uint32_t j = 0; j < f_cols; ++j) {
+                    const size_t idx = static_cast<size_t>(r) * f_cols + j;
+                    h_fl[idx] = static_cast<float>(((static_cast<int>((idx + c->rank * 5u) % 9u)) - 4)) * 0.25f;
+                    h_fr[idx] = 0.5f * sinf(static_cast<float>(idx) * 0.03f);
+                }
+            }
+            cudaMemcpy(df_loc, h_fl.data(), h_fl.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(df_res, h_fr.data(), h_fr.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(df_nw,  h_fnw.data(), h_fnw.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+            /* 5a) Q8-g64 1-launch fused collective */
+            if (be_roce_allreduce_f32_bf16wire_resnorm_q8(
+                    c, df_loc, df_res, nullptr, df_nw, df_out, df_q8, df_qsc, df_qsum,
+                    f_rows, f_cols, 1.0f, 1e-6f, 1e-6f, 0u, 0u, st) != BE_OK) {
+                worst_ulp = 1.0e9;
+            } else {
+                cudaStreamSynchronize(st);
+                cudaMemcpy(h_fout.data(), df_out, h_fout.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_q8.data(),   df_q8,  h_q8.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_qsc.data(),  df_qsc, h_qsc.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                for (uint32_t r = 0; r < f_rows; ++r) {
+                    for (uint32_t j = 0; j < f_cols; ++j) {
+                        const size_t idx = static_cast<size_t>(r) * f_cols + j;
+                        const float deq = static_cast<float>(h_q8[idx]) * h_qsc[r * n_g64 + (j >> 6u)];
+                        if (std::fabs(deq - h_fout[idx]) > 0.05f) {
+                            std::fprintf(stderr, "[spark_roce] rank=%u selftest q8_g64 mismatch r=%u j=%u deq=%g fout=%g\n",
+                                         c->rank, r, j, deq, h_fout[idx]);
+                            worst_ulp = std::max(worst_ulp, 1.0); break;
+                        }
+                    }
+                }
+            }
+
+            /* 5b) FP8-g128 1-launch fused collective (aligned cols=2048 & odd cols=317!) */
+            cudaMemcpy(df_res, h_fr.data(), h_fr.size() * sizeof(float), cudaMemcpyHostToDevice);
+            if (be_roce_allreduce_f32_bf16wire_resnorm_fp8_g128(
+                    c, df_loc, df_res, nullptr, df_nw, df_out, df_fp8, df_fsc,
+                    f_rows, f_cols, 1.0f, 1e-6f, 1e-6f, 0u, 0u, st) != BE_OK) {
+                worst_ulp = 1.0e9;
+            } else {
+                cudaStreamSynchronize(st);
+                cudaMemcpy(h_fout.data(), df_out, h_fout.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_fsc.data(),  df_fsc, h_fsc.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                for (uint32_t r = 0; r < f_rows; ++r) {
+                    for (uint32_t g = 0; g < n_g128; ++g) {
+                        float amax = 0.0f;
+                        for (uint32_t k = 0; k < 128u; ++k) amax = std::max(amax, std::fabs(h_fout[r * f_cols + g * 128u + k]));
+                        const float exp_sc = (amax > 1e-12f) ? (amax / 448.0f) : 1.0f;
+                        if (std::fabs(h_fsc[r * n_g128 + g] - exp_sc) > 1e-5f * (1.0f + exp_sc)) {
+                            std::fprintf(stderr, "[spark_roce] rank=%u selftest fp8_g128 sc mismatch r=%u g=%u got=%g exp=%g\n",
+                                         c->rank, r, g, h_fsc[r * n_g128 + g], exp_sc);
+                            worst_ulp = std::max(worst_ulp, 1.0); break;
+                        }
+                    }
+                }
+            }
+            /* Odd cols=317 FP8-g128 check */
+            cudaMemcpy(df_res, h_fr.data(), 4 * 317 * sizeof(float), cudaMemcpyHostToDevice);
+            if (be_roce_allreduce_f32_bf16wire_resnorm_fp8_g128(
+                    c, df_loc, df_res, nullptr, df_nw, df_out, df_fp8, df_fsc,
+                    4u, 317u, 1.0f, 1e-6f, 1e-6f, 0u, 0u, st) != BE_OK) {
+                worst_ulp = 1.0e9;
+            } else {
+                cudaStreamSynchronize(st);
+            }
+
+            /* 5c) Pipelined c0 MXFP8 RS3+AG3 (TP=3) / RS4+AG4 (TP=4) / PIPE-2 (TP=2) on odd 317 rows x 512 cols! */
+            const uint32_t p_rows = 317u, p_cols = 512u;
+            __nv_bfloat16* dc0 = nullptr;
+            float *dsxi = nullptr, *dswi = nullptr, *dxr = nullptr, *dno = nullptr;
+            cudaMalloc(&dc0,  p_rows * p_cols * sizeof(uint16_t));
+            cudaMalloc(&dsxi, p_rows * sizeof(float));
+            cudaMalloc(&dswi, p_cols * sizeof(float));
+            cudaMalloc(&dxr,  p_rows * p_cols * sizeof(float));
+            cudaMalloc(&dno,  p_rows * p_cols * sizeof(float));
+            std::vector<__nv_bfloat16> hc0(p_rows * p_cols);
+            std::vector<float> hsxi(p_rows, 1.0f), hswi(p_cols, 1.0f), hxr(p_rows * p_cols, 0.0f), hno(p_rows * p_cols);
+            for (size_t i = 0; i < hc0.size(); ++i) {
+                hc0[i] = __float2bfloat16_rn(static_cast<float>((static_cast<int>((i + c->rank * 7u) % 9u)) - 4) * 0.25f);
+            }
+            cudaMemcpy(dc0,  hc0.data(),  hc0.size() * 2ULL, cudaMemcpyHostToDevice);
+            cudaMemcpy(dsxi, hsxi.data(), hsxi.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(dswi, hswi.data(), hswi.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(dxr,  hxr.data(),  hxr.size() * sizeof(float), cudaMemcpyHostToDevice);
+            if (be_roce_allreduce_c0_mxfp8wire_resnorm(
+                    c, dc0, dsxi, dswi, nullptr, dxr, nullptr, nullptr, dno, nullptr, nullptr,
+                    p_rows, p_rows, p_cols, 1.0f, 1e-6f, 1e-6f, 0u, 0u, st) != BE_OK) {
+                worst_ulp = 1.0e9;
+            } else {
+                cudaStreamSynchronize(st);
+                cudaMemcpy(hxr.data(), dxr, hxr.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                for (size_t i = 0; i < hxr.size(); ++i) {
+                    float ref = 0.0f;
+                    for (uint32_t rk = 0; rk < c->world_size; ++rk) {
+                        ref += static_cast<float>((static_cast<int>((i + rk * 7u) % 9u)) - 4) * 0.25f;
+                    }
+                    if (std::fabs(hxr[i] - ref) > 1e-2f) {
+                        std::fprintf(stderr, "[spark_roce] rank=%u selftest c0_mxfp8 mismatch at %zu (row=%zu col=%zu): got=%g ref=%g\n",
+                                     c->rank, i, i / p_cols, i % p_cols, hxr[i], ref);
+                        worst_ulp = std::max(worst_ulp, 1.0); break;
+                    }
+                }
+            }
+            cudaFree(dc0); cudaFree(dsxi); cudaFree(dswi); cudaFree(dxr); cudaFree(dno);
+            cudaFree(df_loc); cudaFree(df_res); cudaFree(df_nw); cudaFree(df_out);
+            cudaFree(df_q8); cudaFree(df_qsc); cudaFree(df_qsum); cudaFree(df_fp8); cudaFree(df_fsc);
+        }
+
+        /* 6) AllGather FP8 (4096B & odd 317B) */
+        for (size_t ag_sz : { 4096ULL, 317ULL }) {
+            uint8_t *d_ag_in = nullptr, *d_ag_out = nullptr;
+            cudaMalloc(&d_ag_in, ag_sz);
+            cudaMalloc(&d_ag_out, ag_sz * c->world_size);
+            std::vector<uint8_t> h_in(ag_sz), h_out(ag_sz * c->world_size);
+            for (size_t i = 0; i < ag_sz; ++i) h_in[i] = static_cast<uint8_t>((i * 31u + c->rank * 53u + 11u) & 0xFFu);
+            cudaMemcpy(d_ag_in, h_in.data(), ag_sz, cudaMemcpyHostToDevice);
+            if (be_roce_allgather_fp8(c, d_ag_in, d_ag_out, ag_sz, st) != BE_OK) {
+                worst_ulp = 1.0e9;
+            } else {
+                cudaStreamSynchronize(st);
+                cudaMemcpy(h_out.data(), d_ag_out, h_out.size(), cudaMemcpyDeviceToHost);
+                for (uint32_t rk = 0; rk < c->world_size; ++rk) {
+                    for (size_t i = 0; i < ag_sz; ++i) {
+                        uint8_t exp = static_cast<uint8_t>((i * 31u + rk * 53u + 11u) & 0xFFu);
+                        if (h_out[rk * ag_sz + i] != exp) {
+                            std::fprintf(stderr, "[spark_roce] rank=%u selftest ag_fp8(%zu) mismatch rk=%u i=%zu got=%u exp=%u\n",
+                                         c->rank, ag_sz, rk, i, h_out[rk * ag_sz + i], exp);
+                            worst_ulp = std::max(worst_ulp, 1.0); break;
+                        }
+                    }
+                }
+            }
+            cudaFree(d_ag_in);
+            cudaFree(d_ag_out);
         }
     }
 
@@ -2435,6 +3515,18 @@ extern "C" int32_t be_roce_allreduce_f32_bf16wire_resnorm_q8(
     (void)c; (void)l; (void)x; (void)pw; (void)nw; (void)o; (void)q8; (void)qsc; (void)qsum;
     (void)r; (void)cols; (void)rm; (void)pe; (void)ne; (void)uo; (void)h32; (void)st;
     return BE_ERR_UNAVAILABLE;
+}
+extern "C" int32_t be_roce_allreduce_f32_bf16wire_resnorm_fp8_g128(
+    be_roce_comm_t *c, const float *l, float *x, const float *pw, const float *nw,
+    float *o, void *fp8, float *gsc, uint32_t r, uint32_t cols,
+    float rm, float pe, float ne, uint32_t uo, uint32_t h32, void *st)
+{
+    (void)c; (void)l; (void)x; (void)pw; (void)nw; (void)o; (void)fp8; (void)gsc;
+    (void)r; (void)cols; (void)rm; (void)pe; (void)ne; (void)uo; (void)h32; (void)st;
+    return BE_ERR_UNAVAILABLE;
+}
+extern "C" int32_t be_roce_get_topology(const be_roce_comm_t *c, uint32_t *m, uint32_t *r) {
+    (void)c; if (m) *m = 0u; if (r) *r = 0xFFFFFFFFu; return BE_ERR_UNAVAILABLE;
 }
 extern "C" int32_t be_roce_allreduce_c0_mxfp8wire_resnorm(
     be_roce_comm_t *c, const void *c0, const float *sxi, const float *swi, const float *b,

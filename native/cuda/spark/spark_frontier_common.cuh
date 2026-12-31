@@ -22,6 +22,17 @@ using bloodengine::spark::moe3d::Moe3DScratch;
 
 static inline bool frontier_allreduce_f32(be_engine* e, float* d_buf, size_t count, const char* tag) {
     if (!e || !e->roce || e->opts.tp_world_size <= 1u || count == 0u) return true;
+    /* Use 2x-faster BF16 wire (still deterministic rank-ordered FP32 sum) on M >= 17 prefill
+     * while preserving exact FP32 wire on all M <= 16 decode/verify for 0-ULP SpecDec parity. */
+    const size_t h_thresh = static_cast<size_t>(std::max<uint32_t>(e->info.hidden_size, 1024u)) * 16ULL;
+    if (count > h_thresh && e->d_bf16_x && count <= e->bf16_x_cap) {
+        const unsigned blocks = static_cast<unsigned>((count + 255ULL) / 256ULL);
+        k_eng_f32_to_bf16<<<blocks, 256, 0, e->stream>>>(d_buf, e->d_bf16_x, count);
+        if (!check_roce_rc(e, be_roce_allreduce_bf16(e->roce, e->d_bf16_x, count, e->stream), tag)) return false;
+        k_eng_bf16_to_f32<<<blocks, 256, 0, e->stream>>>(e->d_bf16_x, d_buf, count);
+        e->cur_launches += 3u;
+        return true;
+    }
     return check_roce_rc(e, be_roce_allreduce_f32(e->roce, d_buf, count, e->stream), tag);
 }
 
@@ -135,7 +146,8 @@ static bool load_moe3d_stacked_proj(
             else for (size_t i = 0; i < hs.size(); ++i) hs[i] = host_elem_to_f32(rs.data(), ps->dtype, i);
         } else {
             const size_t se = (ps->dtype == "F32") ? 4u : 2u;
-            std::vector<uint32_t> row_w(full_w);
+            std::vector<uint32_t> exp_w;
+            if (w_off != 0u || w_loc != full_w) exp_w.resize(static_cast<size_t>(r_count) * full_w);
             std::vector<uint8_t>  row_s(static_cast<size_t>(r_count) * se);
             for (uint32_t ei = 0; ei < e_count; ++ei) {
                 const uint32_t e_glob = e_start + ei;
@@ -144,17 +156,20 @@ static bool load_moe3d_stacked_proj(
                 for (uint32_t r = 0; r < r_count; ++r) {
                     hs[static_cast<size_t>(ei) * r_count + r] = host_elem_to_f32(row_s.data(), ps->dtype, r);
                 }
+                const uint64_t wb = (static_cast<uint64_t>(e_glob) * n_full + r_start) * full_w * 4ULL;
                 if (w_off == 0u && w_loc == full_w) {
-                    const uint64_t wb = (static_cast<uint64_t>(e_glob) * n_full + r_start) * full_w * 4ULL;
                     ts.read_named(prefix + ".jt_packed", wb,
                                   hw.data() + static_cast<size_t>(ei) * r_count * w_loc,
                                   static_cast<size_t>(r_count) * w_loc * 4ULL);
                 } else {
-                    for (uint32_t r = 0; r < r_count; ++r) {
-                        const uint64_t rb = (static_cast<uint64_t>(e_glob) * n_full + r_start + r) * full_w * 4ULL;
-                        const size_t avail_w = (w_off < full_w) ? std::min<size_t>(w_loc, full_w - w_off) : 0u;
-                        uint32_t* dst = hw.data() + (static_cast<size_t>(ei) * r_count + r) * w_loc;
-                        if (avail_w > 0u) ts.read_named(prefix + ".jt_packed", rb + static_cast<uint64_t>(w_off) * 4ULL, dst, avail_w * 4ULL);
+                    ts.read_named(prefix + ".jt_packed", wb, exp_w.data(), exp_w.size() * 4ULL);
+                    const size_t avail_w = (w_off < full_w) ? std::min<size_t>(w_loc, full_w - w_off) : 0u;
+                    if (avail_w > 0u) {
+                        for (uint32_t r = 0; r < r_count; ++r) {
+                            memcpy(hw.data() + (static_cast<size_t>(ei) * r_count + r) * w_loc,
+                                   exp_w.data() + static_cast<size_t>(r) * full_w + w_off,
+                                   avail_w * 4ULL);
+                        }
                     }
                 }
             }
@@ -258,6 +273,8 @@ static bool load_moe3d_stacked_proj(
             }
         } else {
             std::vector<uint8_t> rs(static_cast<size_t>(r_count) * se);
+            std::vector<uint32_t> exp_w;
+            if (w_off != 0u || w_loc != full_w) exp_w.resize(static_cast<size_t>(r_count) * full_w);
             for (uint32_t ei = 0; ei < e_count; ++ei) {
                 const uint32_t eg = e_start + ei;
                 ts.read_named(prefix + ".tq2_scales", (static_cast<uint64_t>(eg) * n_full + r_start) * se, rs.data(), rs.size());
@@ -266,16 +283,17 @@ static bool load_moe3d_stacked_proj(
                         ? reinterpret_cast<const uint16_t*>(rs.data())[r]
                         : host_f32_to_fp16_bits(host_elem_to_f32(rs.data(), ps->dtype, r));
                 }
+                const uint64_t wb = (static_cast<uint64_t>(eg) * n_full + r_start) * full_w * 4ULL;
                 if (w_off == 0u && w_loc == full_w) {
-                    ts.read_named(prefix + ".tq2_packed", (static_cast<uint64_t>(eg) * n_full + r_start) * full_w * 4ULL,
+                    ts.read_named(prefix + ".tq2_packed", wb,
                                   hw.data() + static_cast<size_t>(ei) * r_count * w_loc,
                                   static_cast<size_t>(r_count) * w_loc * 4ULL);
                 } else {
+                    ts.read_named(prefix + ".tq2_packed", wb, exp_w.data(), exp_w.size() * 4ULL);
                     for (uint32_t r = 0; r < r_count; ++r) {
-                        const uint64_t rb = (static_cast<uint64_t>(eg) * n_full + r_start + r) * full_w * 4ULL + static_cast<uint64_t>(w_off) * 4ULL;
-                        ts.read_named(prefix + ".tq2_packed", rb,
-                                      hw.data() + (static_cast<size_t>(ei) * r_count + r) * w_loc,
-                                      static_cast<size_t>(w_loc) * 4ULL);
+                        memcpy(hw.data() + (static_cast<size_t>(ei) * r_count + r) * w_loc,
+                               exp_w.data() + static_cast<size_t>(r) * full_w + w_off,
+                               static_cast<size_t>(w_loc) * 4ULL);
                     }
                 }
             }
@@ -326,21 +344,36 @@ static bool load_moe3d_stacked_proj(
                 }
             }
         } else {
-            std::vector<uint8_t> rs(static_cast<size_t>(g_loc) * se), rb(static_cast<size_t>(g_loc) * be);
+            std::vector<uint32_t> exp_w;
+            if (w_off != 0u || w_loc != full_w) exp_w.resize(static_cast<size_t>(r_count) * full_w);
+            std::vector<uint8_t> exp_s(static_cast<size_t>(r_count) * full_g * se);
+            std::vector<uint8_t> exp_b(static_cast<size_t>(r_count) * full_g * be);
             for (uint32_t ei = 0; ei < e_count; ++ei) {
                 const uint32_t eg = e_start + ei;
+                const uint64_t row0 = static_cast<uint64_t>(eg) * n_full + r_start;
+                if (w_off == 0u && w_loc == full_w) {
+                    ts.read_named(prefix + ".weight", row0 * full_w * 4ULL,
+                                  hw.data() + static_cast<size_t>(ei) * r_count * w_loc,
+                                  static_cast<size_t>(r_count) * w_loc * 4ULL);
+                } else {
+                    ts.read_named(prefix + ".weight", row0 * full_w * 4ULL, exp_w.data(), exp_w.size() * 4ULL);
+                    for (uint32_t r = 0; r < r_count; ++r) {
+                        memcpy(hw.data() + (static_cast<size_t>(ei) * r_count + r) * w_loc,
+                               exp_w.data() + static_cast<size_t>(r) * full_w + w_off,
+                               static_cast<size_t>(w_loc) * 4ULL);
+                    }
+                }
+                ts.read_named(prefix + ".scales", row0 * full_g * se, exp_s.data(), exp_s.size());
+                ts.read_named(prefix + ".biases", row0 * full_g * be, exp_b.data(), exp_b.size());
                 for (uint32_t r = 0; r < r_count; ++r) {
-                    const uint64_t row_idx = static_cast<uint64_t>(eg) * n_full + r_start + r;
-                    ts.read_named(prefix + ".weight", (row_idx * full_w + w_off) * 4ULL,
-                                  hw.data() + (static_cast<size_t>(ei) * r_count + r) * w_loc, static_cast<size_t>(w_loc) * 4ULL);
-                    ts.read_named(prefix + ".scales", (row_idx * full_g + g_off) * se, rs.data(), rs.size());
-                    ts.read_named(prefix + ".biases", (row_idx * full_g + g_off) * be, rb.data(), rb.size());
                     uint16_t* ds = hs.data() + (static_cast<size_t>(ei) * r_count + r) * g_loc;
                     uint16_t* db = hb.data() + (static_cast<size_t>(ei) * r_count + r) * g_loc;
-                    for (uint32_t g = 0; g < g_loc; ++g) {
-                        ds[g] = (ps->dtype == "BF16") ? reinterpret_cast<const uint16_t*>(rs.data())[g] : host_f32_to_bf16(host_elem_to_f32(rs.data(), ps->dtype, g));
-                        db[g] = (pb->dtype == "BF16") ? reinterpret_cast<const uint16_t*>(rb.data())[g] : host_f32_to_bf16(host_elem_to_f32(rb.data(), pb->dtype, g));
-                    }
+                    const uint8_t* srow = exp_s.data() + (static_cast<size_t>(r) * full_g + g_off) * se;
+                    const uint8_t* brow = exp_b.data() + (static_cast<size_t>(r) * full_g + g_off) * be;
+                    if (ps->dtype == "BF16") memcpy(ds, srow, static_cast<size_t>(g_loc) * 2ULL);
+                    else for (uint32_t g = 0; g < g_loc; ++g) ds[g] = host_f32_to_bf16(host_elem_to_f32(srow, ps->dtype, g));
+                    if (pb->dtype == "BF16") memcpy(db, brow, static_cast<size_t>(g_loc) * 2ULL);
+                    else for (uint32_t g = 0; g < g_loc; ++g) db[g] = host_f32_to_bf16(host_elem_to_f32(brow, pb->dtype, g));
                 }
             }
         }
@@ -412,6 +445,11 @@ static bool load_moe3d_nvfp4_experts(
     std::vector<uint8_t> hw(static_cast<size_t>(e_count) * r_count * k_bytes_loc);
     std::vector<uint8_t> hs(static_cast<size_t>(e_count) * r_count * g_loc);
     std::vector<float>   hinv(e_count, 1.0f);
+    std::vector<uint8_t> exp_w, exp_s;
+    if (c_byte_off != 0u || k_bytes_loc != k_bytes_full) {
+        exp_w.resize(static_cast<size_t>(r_count) * k_bytes_full);
+        exp_s.resize(static_cast<size_t>(r_count) * g_full);
+    }
 
     for (uint32_t ei = 0; ei < e_count; ++ei) {
         const std::string ep = experts_prefix + "." + std::to_string(e_start + ei) + "." + proj_name;
@@ -431,11 +469,15 @@ static bool load_moe3d_nvfp4_experts(
             ts.read_named(ep + ".weight_scale", static_cast<uint64_t>(r_start) * g_full,
                           hs.data() + static_cast<size_t>(ei) * r_count * g_loc, static_cast<size_t>(r_count) * g_loc);
         } else {
+            ts.read_named(ep + ".weight_packed", static_cast<uint64_t>(r_start) * k_bytes_full,
+                          exp_w.data(), exp_w.size());
+            ts.read_named(ep + ".weight_scale", static_cast<uint64_t>(r_start) * g_full,
+                          exp_s.data(), exp_s.size());
             for (uint32_t r = 0; r < r_count; ++r) {
-                ts.read_named(ep + ".weight_packed", static_cast<uint64_t>(r_start + r) * k_bytes_full + c_byte_off,
-                              hw.data() + (static_cast<size_t>(ei) * r_count + r) * k_bytes_loc, k_bytes_loc);
-                ts.read_named(ep + ".weight_scale", static_cast<uint64_t>(r_start + r) * g_full + g_off,
-                              hs.data() + (static_cast<size_t>(ei) * r_count + r) * g_loc, g_loc);
+                memcpy(hw.data() + (static_cast<size_t>(ei) * r_count + r) * k_bytes_loc,
+                       exp_w.data() + static_cast<size_t>(r) * k_bytes_full + c_byte_off, k_bytes_loc);
+                memcpy(hs.data() + (static_cast<size_t>(ei) * r_count + r) * g_loc,
+                       exp_s.data() + static_cast<size_t>(r) * g_full + g_off, g_loc);
             }
         }
     }

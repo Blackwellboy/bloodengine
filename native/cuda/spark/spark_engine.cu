@@ -2043,6 +2043,8 @@ struct Qwen4Runtime;
 struct Hy41Runtime;
 struct Ling33Runtime;
 struct Ds41Runtime;
+struct Glm54Runtime;
+struct Kimi31Runtime;
 
 struct be_engine {
     be_engine_opts_t opts{};
@@ -2166,12 +2168,14 @@ struct be_engine {
     /* Native 5-Layer DFlash2 Block-Diffusion Speculative Drafter */
     bloodengine::spark::dflash2::SparkDFlash2Drafter df2;
 
-    /* Frontier 4-Family Modular Runtimes (1=Qwen4-35B, 2=Hy4.1-Flash, 3=Ling-3.3-Flash, 4=DeepSeek-V4.1-1214) */
+    /* Frontier 6-Family Modular Runtimes (1=Qwen4-35B, 2=Hy4.1-Flash, 3=Ling-3.3-Flash, 4=DeepSeek-V4.1-1214, 5=GLM-5.4, 6=Kimi-K3.1) */
     uint32_t       frontier_kind = 0u;
     Qwen4Runtime*  qwen4_rt      = nullptr;
     Hy41Runtime*   hy41_rt       = nullptr;
     Ling33Runtime* ling33_rt     = nullptr;
     Ds41Runtime*   ds41_rt       = nullptr;
+    Glm54Runtime*  glm54_rt      = nullptr;
+    Kimi31Runtime* kimi31_rt     = nullptr;
 
     /* 0-ULP 8-Band Cauchy-Schwarz Certified Shortlist LM Head (TP=1 & TP=2/3/4 Block-16!) */
     bloodengine::spark::fast::SparkCertifiedLmHead cert_head;
@@ -3559,12 +3563,14 @@ static inline bool launch_gguf_dp4a_linear(
     return true;
 }
 
-/* Frontier 4-Family Modular Runtime Headers (Qwen4-35B, Hy4.1-Flash, Ling-3.3-Flash, DeepSeek-V4.1-1214) */
+/* Frontier 6-Family Modular Runtime Headers (Qwen4-35B, Hy4.1-Flash, Ling-3.3-Flash, DeepSeek-V4.1-1214, GLM-5.4, Kimi-K3.1) */
 #include "spark_frontier_common.cuh"
 #include "spark_frontier_qwen4.cuh"
 #include "spark_frontier_hy41.cuh"
 #include "spark_frontier_ling33.cuh"
 #include "spark_frontier_ds41.cuh"
+#include "spark_frontier_glm54.cuh"
+#include "spark_frontier_kimi31.cuh"
 
 static bool forward_causal_internal(
     be_engine* e, const int32_t* d_ids, uint32_t M,
@@ -3581,6 +3587,10 @@ static bool forward_causal_internal(
             return e->ling33_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 4u && e->ds41_rt) {
             return e->ds41_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
+        } else if (e->frontier_kind == 5u && e->glm54_rt) {
+            return e->glm54_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
+        } else if (e->frontier_kind == 6u && e->kimi31_rt) {
+            return e->kimi31_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         }
         return false;
     }
@@ -5720,6 +5730,16 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             e->can_graph_decode = false;
             e->ds41_rt = new Ds41Runtime();
             if (!e->ds41_rt->load(e, ts, cfg, root_cfg, mpath, false, tot_bytes, kv_tot)) return BE_ERR_IO_FAILED;
+        } else if (mt == "glm_loop" || mt == "glm_loop_text") {
+            e->frontier_kind = 5u;
+            e->can_graph_decode = false;
+            e->glm54_rt = new Glm54Runtime();
+            if (!e->glm54_rt->load(e, ts, cfg, root_cfg, mpath, false, tot_bytes, kv_tot)) return BE_ERR_IO_FAILED;
+        } else if (mt == "kimi_k31" || mt == "kimi_linear" || root_cfg.get_str("model_type", "") == "kimi_k31") {
+            e->frontier_kind = 6u;
+            e->can_graph_decode = false;
+            e->kimi31_rt = new Kimi31Runtime();
+            if (!e->kimi31_rt->load(e, ts, cfg, root_cfg, mpath, false, tot_bytes, kv_tot)) return BE_ERR_IO_FAILED;
         } else if (mt == "bert") {
             e->is_bert = true;
             ts.find_left_out_files("");
@@ -6979,6 +6999,8 @@ extern "C" void be_engine_free(be_engine_t *e) {
     if (e->hy41_rt)   { e->hy41_rt->free_gpu();   delete e->hy41_rt;   e->hy41_rt   = nullptr; }
     if (e->ling33_rt) { e->ling33_rt->free_gpu(); delete e->ling33_rt; e->ling33_rt = nullptr; }
     if (e->ds41_rt)   { e->ds41_rt->free_gpu();   delete e->ds41_rt;   e->ds41_rt   = nullptr; }
+    if (e->glm54_rt)  { e->glm54_rt->free_gpu();  delete e->glm54_rt;  e->glm54_rt  = nullptr; }
+    if (e->kimi31_rt) { e->kimi31_rt->free_gpu(); delete e->kimi31_rt; e->kimi31_rt = nullptr; }
     if (e->roce) be_roce_close(e->roce);
     e->prof_destroy();
     cudaStreamDestroy(e->stream);
@@ -7003,6 +7025,8 @@ extern "C" int32_t be_engine_reset_state(be_engine_t *e) {
     if (e->hy41_rt)   e->hy41_rt->reset_state(e);
     if (e->ling33_rt) e->ling33_rt->reset_state(e);
     if (e->ds41_rt)   e->ds41_rt->reset_state(e);
+    if (e->glm54_rt)  e->glm54_rt->reset_state(e);
+    if (e->kimi31_rt) e->kimi31_rt->reset_state(e);
     cudaStreamSynchronize(e->stream);
     return BE_OK;
 }
@@ -7386,6 +7410,10 @@ extern "C" int32_t be_engine_generate(
         if (!forward_causal_internal(e, e->d_tok_in, chunk, cur, nullptr, 0u, is_last, need_df_chunk, prompt_ids + cur)) return BE_ERR_COMM_FAILED;
         if (e->frontier_kind == 3u && e->ling33_rt && enable_ngram_spec && e->ling33_rt->has_native_spec()) {
             e->ling33_rt->dspark_commit_taps(e, cur, chunk);
+        } else if (e->frontier_kind == 5u && e->glm54_rt && enable_ngram_spec && e->glm54_rt->has_native_spec()) {
+            e->glm54_rt->commit_taps(e, cur, chunk);
+        } else if (e->frontier_kind == 6u && e->kimi31_rt && enable_ngram_spec && e->kimi31_rt->has_native_spec()) {
+            e->kimi31_rt->dflash_commit_taps(e, cur, chunk);
         }
         if (need_df_chunk) {
             df2_commit_taps(e, chunk);
@@ -7727,7 +7755,10 @@ extern "C" int32_t be_engine_generate(
     } else if (enable_ngram_spec != 0u && (
         (e->frontier_kind == 1u && e->qwen4_rt  && e->qwen4_rt->has_native_spec()) ||
         (e->frontier_kind == 2u && e->hy41_rt   && e->hy41_rt->has_native_spec()) ||
-        (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->has_native_spec()))) {
+        (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->has_native_spec()) ||
+        (e->frontier_kind == 4u && e->ds41_rt   && e->ds41_rt->has_native_spec()) ||
+        (e->frontier_kind == 5u && e->glm54_rt  && e->glm54_rt->has_native_spec()) ||
+        (e->frontier_kind == 6u && e->kimi31_rt && e->kimi31_rt->has_native_spec()))) {
         if (e->frontier_kind == 1u && e->qwen4_rt) {
             /* Qwen4 Native 1-Step MTP Speculative Decoding (0-ULP Greedy AR Parity!) */
             while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
@@ -7850,6 +7881,128 @@ extern "C" int32_t be_engine_generate(
                     if (!put_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
                     if (!e->ling33_rt->forward_rows(e, e->d_tok_in, &next_tok, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
                     e->ling33_rt->dspark_commit_taps(e, pos, 1u);
+                    if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+                    ++dec_steps;
+                    out_tokens[gen++] = next_tok;
+                    history.push_back(next_tok);
+                    ++pos;
+                }
+            }
+        } else if (e->frontier_kind == 4u && e->ds41_rt) {
+            /* DeepSeek-V4.1-1214 Native 3-Layer DSpark SpecDec (0-ULP Greedy AR Parity + <0.1ms Zero-Replay Rollback!) */
+            while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
+                if (e->is_eos(next_tok, eos_token_id)) break;
+                int32_t emitted[16]{};
+                uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
+                int32_t bonus = next_tok;
+                const uint32_t max_em = std::min(max_new_tokens - gen, e->opts.max_seq_len - 1u - pos);
+                if (!e->ds41_rt->dspark_step(e, next_tok, pos, max_em, eos_token_id, emitted, n_emit, n_draft, n_acc, bonus))
+                    return BE_ERR_COMM_FAILED;
+                ++dec_steps;
+                st.spec_draft_tokens += n_draft;
+                st.spec_accepted_tokens += n_acc;
+                for (uint32_t k = 0u; k < n_emit && gen < max_new_tokens; ++k) {
+                    out_tokens[gen++] = emitted[k];
+                    history.push_back(emitted[k]);
+                    next_tok = emitted[k];
+                    ++pos;
+                    if (e->is_eos(next_tok, eos_token_id)) break;
+                }
+            }
+        } else if (e->frontier_kind == 5u && e->glm54_rt) {
+            /* GLM-5.4 Native HD=64 DFlash2 SpecDec (0-ULP Greedy AR Parity + Rollback-Free SWA-128 Ring!) */
+            std::vector<int32_t> draft;
+            while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
+                if (e->is_eos(next_tok, eos_token_id)) break;
+                const uint32_t budget = std::min(max_new_tokens - gen, e->opts.max_seq_len - 1u - pos);
+                uint32_t K = e->glm54_rt->choose_spec_depth(budget, e->opts.draft_k);
+                if (e->roce && e->opts.tp_world_size > 1u && e->opts.draft_k == 0u) {
+                    uint32_t ctrl_k[16]{};
+                    ctrl_k[0] = K;
+                    check_roce_rc(e, be_roce_bcast_ctrl_64b(e->roce, ctrl_k), "glm54_k_sync");
+                    if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                    K = ctrl_k[0];
+                }
+                draft.clear();
+                if (K > 0u && e->glm54_rt->propose_spec(e, next_tok, pos, K, draft) && !draft.empty()) {
+                    int32_t emitted[17]{};
+                    uint32_t n_emit = 0u, acc = 0u;
+                    int32_t bonus = next_tok;
+                    st.spec_draft_tokens += static_cast<uint32_t>(draft.size());
+                    if (!e->glm54_rt->verify_and_commit(e, next_tok, pos, draft, eos_token_id, max_new_tokens - gen, emitted, n_emit, acc, bonus))
+                        return BE_ERR_COMM_FAILED;
+                    ++dec_steps;
+                    st.spec_accepted_tokens += acc;
+                    for (uint32_t j = 0u; j < n_emit && gen < max_new_tokens; ++j) {
+                        out_tokens[gen++] = emitted[j];
+                        history.push_back(emitted[j]);
+                    }
+                    pos += acc + 1u;
+                    next_tok = bonus;
+                } else {
+                    if (!put_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+                    if (!e->glm54_rt->forward_rows(e, e->d_tok_in, &next_tok, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
+                    e->glm54_rt->commit_taps(e, pos, 1u);
+                    if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+                    ++dec_steps;
+                    out_tokens[gen++] = next_tok;
+                    history.push_back(next_tok);
+                    ++pos;
+                }
+            }
+        } else if (e->frontier_kind == 6u && e->kimi31_rt) {
+            /* Kimi-K3.1 Native 5L MLA DFlash2 SpecDec (0-ULP Greedy AR Parity + KDA Rollback!) */
+            std::vector<int32_t> draft, verify_in;
+            const uint32_t max_k = (e->opts.draft_k > 0u) ? std::min<uint32_t>(e->opts.draft_k, 4u) : 4u;
+            while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
+                if (e->is_eos(next_tok, eos_token_id)) break;
+                const uint32_t rem_tok = max_new_tokens - gen;
+                const uint32_t ctx_rem = e->opts.max_seq_len - 1u - pos;
+                const uint32_t K = std::min(max_k, (std::min(rem_tok, ctx_rem) > 1u) ? (std::min(rem_tok, ctx_rem) - 1u) : 0u);
+                draft.clear();
+                if (K > 0u && e->kimi31_rt->dflash_propose(e, next_tok, pos, K, draft) && !draft.empty()) {
+                    const uint32_t kd = static_cast<uint32_t>(draft.size());
+                    const uint32_t W  = kd + 1u;
+                    st.spec_draft_tokens += kd;
+                    verify_in.clear();
+                    verify_in.push_back(next_tok);
+                    for (int32_t dt : draft) verify_in.push_back(dt);
+                    e->kimi31_rt->save_recurrent_state(e);
+                    if (!put_tokens(e, verify_in.data(), W)) return BE_ERR_DISPATCH_FAILED;
+                    if (!e->kimi31_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false)) return BE_ERR_COMM_FAILED;
+                    k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
+                        e->d_x, e->d_final_norm, e->d_norm, W, e->info.hidden_size, e->rms_eps, 0u);
+                    run_lm_head_argmax(e, e->d_norm, W);
+                    int32_t preds[17]{};
+                    if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
+                    ++dec_steps;
+                    uint32_t acc = 0u;
+                    int32_t bonus = preds[0];
+                    for (uint32_t j = 0u; j <= kd; ++j) {
+                        int32_t p = preds[j];
+                        if (j < kd && p == draft[j]) {
+                            ++acc;
+                            if (gen < max_new_tokens) { out_tokens[gen++] = p; history.push_back(p); }
+                            if (e->is_eos(p, eos_token_id)) { bonus = p; break; }
+                        } else {
+                            bonus = p;
+                            if (gen < max_new_tokens) { out_tokens[gen++] = p; history.push_back(p); }
+                            break;
+                        }
+                    }
+                    if (acc < kd) {
+                        e->kimi31_rt->restore_recurrent_state(e);
+                        if (!put_tokens(e, verify_in.data(), acc + 1u)) return BE_ERR_DISPATCH_FAILED;
+                        if (!e->kimi31_rt->forward_rows(e, e->d_tok_in, verify_in.data(), acc + 1u, pos, nullptr, false)) return BE_ERR_COMM_FAILED;
+                    }
+                    e->kimi31_rt->dflash_commit_taps(e, pos, acc + 1u);
+                    st.spec_accepted_tokens += acc;
+                    pos += acc + 1u;
+                    next_tok = bonus;
+                } else {
+                    if (!put_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+                    if (!e->kimi31_rt->forward_rows(e, e->d_tok_in, &next_tok, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
+                    e->kimi31_rt->dflash_commit_taps(e, pos, 1u);
                     if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
                     ++dec_steps;
                     out_tokens[gen++] = next_tok;
