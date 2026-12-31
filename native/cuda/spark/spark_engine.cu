@@ -5868,7 +5868,10 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             }
             ts.require(e->embed_tokens.kind != MAT_NONE, "embed_tokens.");
             ts.require(e->d_final_norm != nullptr, mpref + "norm.weight");
-            ts.require(e->tie_embeddings || has_any_matrix(ts, hpref + "lm_head"), "lm_head.");
+            ts.require(e->d_final_norm != nullptr, mpref + "embedding_norm.weight");
+            // The setting can stand outside text_config, and Gemma shares the embeddings without naming it.
+            const bool tied = cfg->get_bool("tie_word_embeddings", root_cfg.get_bool("tie_word_embeddings", is_gemma));
+            ts.require(tied || has_any_matrix(ts, hpref + "lm_head"), "lm_head.");
             if (!e->tie_embeddings && has_any_matrix(ts, hpref + "lm_head")) {
                 const bool shard_lm = (e->opts.tp_world_size > 1u) &&
                     ((e->info.vocab_size % (16u * e->opts.tp_world_size)) == 0u) &&
