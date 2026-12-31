@@ -26,11 +26,14 @@ typedef int (*fn_mlx_get_cache_memory)(size_t *);
 typedef int (*fn_mlx_set_cache_limit)(size_t *, size_t);
 typedef int (*fn_mlx_set_wired_limit)(size_t *, size_t);
 
+static void *g_mlxc_lib = NULL;
+
 static void *be_open_mlxc(void) {
+    if (g_mlxc_lib) return g_mlxc_lib;
     const char *env_path = getenv("BLOODENGINE_MLXC_LIB");
     if (env_path && env_path[0] != '\0') {
         void *h = dlopen(env_path, RTLD_LAZY | RTLD_LOCAL);
-        if (h) return h;
+        if (h) { g_mlxc_lib = h; return h; }
     }
 #if defined(__APPLE__)
     static const char *kCandidates[] = {
@@ -47,7 +50,7 @@ static void *be_open_mlxc(void) {
 #endif
     for (size_t i = 0; i < sizeof(kCandidates) / sizeof(kCandidates[0]); i++) {
         void *h = dlopen(kCandidates[i], RTLD_LAZY | RTLD_LOCAL);
-        if (h) return h;
+        if (h) { g_mlxc_lib = h; return h; }
     }
     return NULL;
 }
@@ -92,7 +95,7 @@ int32_t be_mlxc_probe(be_mlxc_info_t *out_info) {
     if (p_act && p_act(&act) == 0) out_info->active_bytes = (uint64_t)act;
     if (p_cache && p_cache(&cache) == 0) out_info->cache_bytes = (uint64_t)cache;
 
-    dlclose(lib);
+    /* Keep libmlxc handle resident: dlclose on ObjC/Metal dylibs on macOS is unsafe. */
     return BE_OK;
 }
 
@@ -109,7 +112,6 @@ int32_t be_mlxc_set_limits(uint64_t cache_limit_bytes, uint64_t wired_limit_byte
     if (wired_limit_bytes > 0 && p_wl) {
         (void)p_wl(&prev, (size_t)wired_limit_bytes);
     }
-    dlclose(lib);
     return BE_OK;
 }
 

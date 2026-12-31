@@ -11,22 +11,55 @@ pub enum CacheTier {
 pub const PREFIX_SLOT_NONE: u32 = 4294967295u32
 pub const PREFIX_HASH_BUCKETS: u32 = 256u32
 
+/// Exact prompt-end replay anchor saved with a verified prefix entry so an identical
+/// full-prompt hit can emit its anchored first output token without recomputing prefill.
+@derive(Copy, Eq, Show)
+pub struct PromptReplayAnchor {
+    pub has_replay_anchor: bool,
+    pub replay_next_token: i32,
+}
+
+pub fn PromptReplayAnchor.none() -> PromptReplayAnchor {
+    PromptReplayAnchor {
+        has_replay_anchor: false,
+        replay_next_token: -1i32,
+    }
+}
+
+pub fn PromptReplayAnchor.with_token(next_token: i32) -> PromptReplayAnchor {
+    PromptReplayAnchor {
+        has_replay_anchor: true,
+        replay_next_token: next_token,
+    }
+}
+
+/// Pin token protecting an entry (`ref_count > 0`) from eviction across multi-chunk SSD restores.
+@derive(Copy, Eq, Show)
+pub struct RestorePinGuard {
+    pub entry_id: u64,
+    pub active: bool,
+}
+
 /// Dense Structure-of-Arrays (`@derive(std.SoA)`) metadata row for cached prefix entries.
 /// Keeping variable-length `Vec<i32>` token buffers out of the hot metadata columns allows
-/// `PrefixCachePool.lookup` to bucket-filter `(salt, media_hash, first_tok)` in L1D cache
+/// `PrefixCachePool.lookup` and `evict_oldest_unpinned` to scan metadata in L1D cache
 /// under `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`.
 @derive(Copy, Eq, Show, std.SoA)
 pub struct PrefixMeta {
     pub entry_id: u64,
     pub cache_salt_hash: u64,
     pub media_content_hash: u64,
-    pub first_token: i32,
-    pub token_len: u32,
-    pub tier: CacheTier,
     pub byte_size: u64,
     pub last_touch_tick: u64,
+    pub first_token: i32,
+    pub token_len: u32,
     pub ref_count: u32,
     pub next_hash: u32,
+    pub replay_next_token: i32,
+    pub tier: CacheTier,
+    pub bucket_id: u8,
+    pub has_replay_anchor: bool,
+    pub alive: bool,
 }
 
 /// Result of a prefix cache lookup.
@@ -39,18 +72,56 @@ pub struct PrefixMatch {
     pub matched_tokens: u32,
     pub exact_full_replay: bool,
     pub tier: CacheTier,
+    pub has_replay_anchor: bool,
+    pub replay_next_token: i32,
 }
 
-/// O(1) bucketed SoA prefix cache pool supporting exact replay, partial hits at arbitrary odd
-/// boundaries, VL media-hash isolation, and prompt-salt isolation with zero hot-path allocations.
+/// Vectorized `std.simd.f32x8` DiskCache NaN/Inf poison guard (`32 bytes` per SIMD load).
+/// Rejects any KV/SSM state slab containing `NaN`, `+Inf`, or `-Inf` before persistence so a
+/// single divergent numerical fault can never poison future sessions on SSD or in RAM.
+@inline
+pub fn is_finite_f32_slab(data: [f32]) -> bool {
+    let max_v = std.simd.f32x8.splat(std.f32.MAX)
+    let limit = data.len()
+    let i: u64 = 0
+    while i + 8 <= limit {
+        let v = std.simd.f32x8.load_slice(data, i)
+        let not_nan = v == v
+        if !std.simd.boolx8.all(not_nan) {
+            return false
+        }
+        let av = std.simd.f32x8.abs(v)
+        let bounded = av <= max_v
+        if !std.simd.boolx8.all(bounded) {
+            return false
+        }
+        i += 8
+    }
+    while i < limit {
+        if !std.f32.is_finite(data[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// O(1) multi-token-bucketed SoA prefix cache pool supporting exact replay anchors, partial hits
+/// at arbitrary odd boundaries, VL media-hash isolation, prompt-salt isolation, `std.simd.f32x8`
+/// NaN/Inf poison quarantine, `RestorePinGuard` multi-chunk SSD restore protection, and intrusive
+/// zero-leak `free_head` slot recycling (`0` hot-path allocations!).
 pub struct PrefixCachePool {
     pub metas: PrefixMeta.SoA,
     pub token_store: Vec<Vec<i32>>,
     pub hash_heads: Vec<u32>,
+    pub free_head: u32,
+    pub recycled_slots: u64,
     pub next_id: u64,
     pub tick: u64,
     pub hits: u64,
     pub misses: u64,
+    pub poison_rejections: u64,
+    pub evictions: u64,
 }
 
 pub fn PrefixCachePool.new() -> PrefixCachePool {
@@ -58,19 +129,44 @@ pub fn PrefixCachePool.new() -> PrefixCachePool {
         metas: PrefixMeta.SoA.new(),
         token_store: [],
         hash_heads: Vec.filled(PREFIX_HASH_BUCKETS.to_u64(), PREFIX_SLOT_NONE),
+        free_head: PREFIX_SLOT_NONE,
+        recycled_slots: 0u64,
         next_id: 1,
         tick: 0,
         hits: 0,
         misses: 0,
+        poison_rejections: 0,
+        evictions: 0,
     }
 }
 
+/// Multi-token prefix fingerprint over `tokens[0..anchor_len]` (`anchor_len` in `{8, 4, 1}`).
+/// Distributes prompts sharing a common BOS / `<|im_start|>user\n` chat header evenly across all
+/// 256 buckets instead of colliding 100% into a single BOS bucket!
 @inline(always)
 @overflow(wrap)
-priv fn prefix_bucket_index(salt: u64, media: u64, first_tok: i32) -> u64 {
-    let k: u64 = salt ^ (media * 0x9e3779b97f4a7c15u64) ^ (first_tok.to_u32().to_u64() * 0xbf58476d1ce4e5b9u64)
-    let m: u64 = (k ^ (k >> 30)) * 0xbf58476d1ce4e5b9u64
+pub fn prefix_window_bucket(salt: u64, media: u64, tokens: [i32], anchor_len: u64) -> u64 {
+    let take = if anchor_len < tokens.len() { anchor_len } else { tokens.len() }
+    let h: u64 = 14695981039346656037u64 ^ salt ^ (media * 0x9e3779b97f4a7c15u64)
+    let i: u64 = 0u64
+    while i < take {
+        let t = tokens[i].to_u32().to_u64()
+        h = (h ^ (t + (i * 0x517cc1b727220a95u64))) * 1099511628211u64
+        i += 1u64
+    }
+    let m: u64 = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9u64
     ((m ^ (m >> 27)) & 255u64)
+}
+
+@inline(always)
+priv fn entry_anchor_len(token_len: u64) -> u64 {
+    if token_len >= 8u64 {
+        8u64
+    } else if token_len >= 4u64 {
+        4u64
+    } else {
+        1u64
+    }
 }
 
 /// Vectorized `std.simd.i32x8` exact longest common token prefix length (`32 bytes` per SIMD load)
@@ -103,23 +199,58 @@ pub fn common_prefix_len(a: [i32], b: [i32]) -> u32 {
     i.to_u32()
 }
 
-/// Park a completed prompt/turn prefix into the O(1) bucketed SoA pool.
-pub fn PrefixCachePool.park(
+priv fn insert_prefix_entry(
     mut pool: PrefixCachePool,
     cache_salt_hash: u64,
     media_content_hash: u64,
     tokens: [i32],
     tier: CacheTier,
     byte_size: u64,
+    has_replay_anchor: bool,
+    replay_next_token: i32,
 ) -> u64 {
     pool.tick += 1
     let id = pool.next_id
     pool.next_id += 1
-    let slot_idx = pool.metas.len().to_u32()
     let first_tok = if tokens.is_empty() { 0i32 } else { tokens[0] }
-    let bucket = prefix_bucket_index(cache_salt_hash, media_content_hash, first_tok)
+    let anchor = entry_anchor_len(tokens.len())
+    let bucket = prefix_window_bucket(cache_salt_hash, media_content_hash, tokens, anchor)
     let prev_head = pool.hash_heads[bucket]
+    let anchor_tok = if has_replay_anchor { replay_next_token } else { -1i32 }
 
+    // Recycle an evicted slot from the intrusive `free_head` stack before growing `metas`/`token_store`!
+    if pool.free_head != PREFIX_SLOT_NONE {
+        let slot_idx = pool.free_head
+        let s = slot_idx.to_u64()
+        pool.free_head = pool.metas.next_hash[s]
+        pool.recycled_slots += 1u64
+
+        pool.metas.entry_id[s] = id
+        pool.metas.cache_salt_hash[s] = cache_salt_hash
+        pool.metas.media_content_hash[s] = media_content_hash
+        pool.metas.first_token[s] = first_tok
+        pool.metas.token_len[s] = tokens.len().to_u32()
+        pool.metas.tier[s] = tier
+        pool.metas.byte_size[s] = byte_size
+        pool.metas.last_touch_tick[s] = pool.tick
+        pool.metas.ref_count[s] = 0u32
+        pool.metas.next_hash[s] = prev_head
+        pool.metas.bucket_id[s] = bucket.to_u8()
+        pool.metas.has_replay_anchor[s] = has_replay_anchor
+        pool.metas.replay_next_token[s] = anchor_tok
+        pool.metas.alive[s] = true
+
+        pool.token_store[s].clear()
+        let ti: u64 = 0u64
+        while ti < tokens.len() {
+            pool.token_store[s].push(tokens[ti])
+            ti += 1u64
+        }
+        pool.hash_heads[bucket] = slot_idx
+        return id
+    }
+
+    let slot_idx = pool.metas.len().to_u32()
     pool.metas.push(PrefixMeta {
         entry_id: id,
         cache_salt_hash: cache_salt_hash,
@@ -131,14 +262,197 @@ pub fn PrefixCachePool.park(
         last_touch_tick: pool.tick,
         ref_count: 0,
         next_hash: prev_head,
+        bucket_id: bucket.to_u8(),
+        has_replay_anchor: has_replay_anchor,
+        replay_next_token: anchor_tok,
+        alive: true,
     })
     pool.token_store.push(tokens.to_vec())
     pool.hash_heads[bucket] = slot_idx
     id
 }
 
-/// O(1)-bucketed lookup of the deepest matching prefix respecting salt isolation, VL media-hash
-/// isolation, and `bypass_cache`. Executes with zero heap allocations and zero buffer copies!
+/// Park a completed prompt/turn prefix into the O(1) bucketed SoA pool.
+pub fn PrefixCachePool.park(
+    mut pool: PrefixCachePool,
+    cache_salt_hash: u64,
+    media_content_hash: u64,
+    tokens: [i32],
+    tier: CacheTier,
+    byte_size: u64,
+) -> u64 {
+    insert_prefix_entry(
+        mut pool,
+        cache_salt_hash,
+        media_content_hash,
+        tokens,
+        tier,
+        byte_size,
+        false,
+        -1i32,
+    )
+}
+
+/// Park a completed prompt/turn prefix along with an exact `PromptReplayAnchor` token.
+pub fn PrefixCachePool.park_with_anchor(
+    mut pool: PrefixCachePool,
+    cache_salt_hash: u64,
+    media_content_hash: u64,
+    tokens: [i32],
+    tier: CacheTier,
+    byte_size: u64,
+    replay_next_token: i32,
+) -> u64 {
+    insert_prefix_entry(
+        mut pool,
+        cache_salt_hash,
+        media_content_hash,
+        tokens,
+        tier,
+        byte_size,
+        true,
+        replay_next_token,
+    )
+}
+
+/// Verify `kv_slab_f32` via `std.simd.f32x8` `is_finite_f32_slab` before persisting to RAM/DiskCache.
+/// Refuses poisoned (`NaN`/`Inf`) slabs, increments `poison_rejections`, and returns `.None`.
+pub fn PrefixCachePool.park_verified(
+    mut pool: PrefixCachePool,
+    cache_salt_hash: u64,
+    media_content_hash: u64,
+    tokens: [i32],
+    tier: CacheTier,
+    byte_size: u64,
+    kv_slab_f32: [f32],
+    has_replay_anchor: bool,
+    replay_next_token: i32,
+) -> Option<u64> {
+    if !is_finite_f32_slab(kv_slab_f32) {
+        pool.poison_rejections += 1
+        return .None
+    }
+    let id = insert_prefix_entry(
+        mut pool,
+        cache_salt_hash,
+        media_content_hash,
+        tokens,
+        tier,
+        byte_size,
+        has_replay_anchor,
+        replay_next_token,
+    )
+    .Some(id)
+}
+
+/// Increment `ref_count` on `entry_id` so multi-chunk SSD restore cannot race with eviction (`0` allocs).
+@inline
+pub fn PrefixCachePool.pin_entry(mut pool: PrefixCachePool, entry_id: u64) -> bool {
+    let n = pool.metas.len()
+    let i: u64 = 0
+    while i < n {
+        if pool.metas.alive[i] && pool.metas.entry_id[i] == entry_id {
+            pool.metas.ref_count[i] = pool.metas.ref_count[i] + 1u32
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Decrement `ref_count` on `entry_id` once multi-chunk SSD restore completes (`0` allocs).
+@inline
+pub fn PrefixCachePool.unpin_entry(mut pool: PrefixCachePool, entry_id: u64) -> bool {
+    let n = pool.metas.len()
+    let i: u64 = 0
+    while i < n {
+        if pool.metas.alive[i] && pool.metas.entry_id[i] == entry_id {
+            let rc = pool.metas.ref_count[i]
+            if rc == 0u32 {
+                return false
+            }
+            pool.metas.ref_count[i] = rc - 1u32
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Acquire a `RestorePinGuard` protecting `entry_id` during multi-chunk SSD restore.
+@inline
+pub fn PrefixCachePool.acquire_restore_pin(mut pool: PrefixCachePool, entry_id: u64) -> Option<RestorePinGuard> {
+    if pool.pin_entry(entry_id) {
+        return .Some(RestorePinGuard { entry_id: entry_id, active: true })
+    }
+    .None
+}
+
+/// Release an active `RestorePinGuard` (`0` allocs).
+@inline
+pub fn PrefixCachePool.release_restore_pin(mut pool: PrefixCachePool, guard: RestorePinGuard) -> bool {
+    if !guard.active {
+        return false
+    }
+    pool.unpin_entry(guard.entry_id)
+}
+
+/// Evict the oldest unpinned (`alive && ref_count == 0`) prefix entry via an O(N) dense SoA scan,
+/// clearing its `token_store` buffer and pushing the slot onto `free_head` for zero-leak recycling!
+/// Executes with `0` heap allocations!
+@inline
+pub fn PrefixCachePool.evict_oldest_unpinned(mut pool: PrefixCachePool) -> Option<u64> {
+    let n = pool.metas.len()
+    let victim_slot: u64 = n
+    let oldest_tick: u64 = std.u64.MAX
+    let i: u64 = 0
+    while i < n {
+        if pool.metas.alive[i] && pool.metas.ref_count[i] == 0u32 {
+            let t = pool.metas.last_touch_tick[i]
+            if t < oldest_tick {
+                oldest_tick = t
+                victim_slot = i
+            }
+        }
+        i += 1
+    }
+    if victim_slot >= n {
+        return .None
+    }
+
+    let victim_id = pool.metas.entry_id[victim_slot]
+    let bucket = pool.metas.bucket_id[victim_slot].to_u64()
+    let target_u32 = victim_slot.to_u32()
+
+    // Unlink victim_slot from its intrusive hash bucket chain in O(bucket_depth).
+    let cur = pool.hash_heads[bucket]
+    let prev = PREFIX_SLOT_NONE
+    while cur != PREFIX_SLOT_NONE {
+        let cidx = cur.to_u64()
+        let nxt = pool.metas.next_hash[cidx]
+        if cur == target_u32 {
+            if prev == PREFIX_SLOT_NONE {
+                pool.hash_heads[bucket] = nxt
+            } else {
+                pool.metas.next_hash[prev.to_u64()] = nxt
+            }
+            break
+        }
+        prev = cur
+        cur = nxt
+    }
+
+    pool.token_store[victim_slot].clear()
+    pool.metas.alive[victim_slot] = false
+    pool.metas.token_len[victim_slot] = 0u32
+    pool.metas.next_hash[victim_slot] = pool.free_head
+    pool.free_head = target_u32
+    pool.evictions += 1
+    .Some(victim_id)
+}
+
+/// O(1)-bucketed lookup probing up to 3 multi-token prefix tiers (`8`, `4`, `1` tokens) while
+/// respecting salt isolation, VL media-hash isolation, and `bypass_cache` (`0` allocs, `0` copies!).
 @inline
 pub fn PrefixCachePool.lookup(
     mut pool: PrefixCachePool,
@@ -155,12 +469,20 @@ pub fn PrefixCachePool.lookup(
             matched_tokens: 0,
             exact_full_replay: false,
             tier: .GpuRam,
+            has_replay_anchor: false,
+            replay_next_token: -1i32,
         }
     }
 
     let first_tok = prompt[0]
-    let bucket = prefix_bucket_index(cache_salt_hash, media_content_hash, first_tok)
-    let cur = pool.hash_heads[bucket]
+    let plen = prompt.len()
+    let b0 = prefix_window_bucket(cache_salt_hash, media_content_hash, prompt, 8u64)
+    let b1 = if plen >= 4u64 {
+        prefix_window_bucket(cache_salt_hash, media_content_hash, prompt, 4u64)
+    } else {
+        b0
+    }
+    let b2 = prefix_window_bucket(cache_salt_hash, media_content_hash, prompt, 1u64)
 
     let best_idx: u32 = PREFIX_SLOT_NONE
     let best_len: u32 = 0
@@ -168,36 +490,57 @@ pub fn PrefixCachePool.lookup(
     let best_tier: CacheTier = .GpuRam
     let best_exact = false
 
-    while cur != PREFIX_SLOT_NONE {
-        let idx = cur.to_u64()
-        let nxt = pool.metas.next_hash[idx]
-        if pool.metas.first_token[idx] == first_tok
-            && pool.metas.cache_salt_hash[idx] == cache_salt_hash
-            && pool.metas.media_content_hash[idx] == media_content_hash
-        {
-            let shared = common_prefix_len(pool.token_store[idx], prompt)
-            if shared > best_len {
-                best_len = shared
-                best_idx = cur
-                best_id = pool.metas.entry_id[idx]
-                best_tier = pool.metas.tier[idx]
-                let stored_len = pool.metas.token_len[idx].to_u64()
-                best_exact = shared.to_u64() == prompt.len() && stored_len == prompt.len()
+    let pass: u32 = 0u32
+    while pass < 3u32 {
+        let bucket: u64 = if pass == 0u32 {
+            b0
+        } else if pass == 1u32 {
+            b1
+        } else {
+            b2
+        }
+        let skip = (pass == 1u32 && bucket == b0) || (pass == 2u32 && (bucket == b0 || bucket == b1))
+        if !skip {
+            let cur = pool.hash_heads[bucket]
+            while cur != PREFIX_SLOT_NONE {
+                let idx = cur.to_u64()
+                let nxt = pool.metas.next_hash[idx]
+                if pool.metas.alive[idx]
+                    && pool.metas.first_token[idx] == first_tok
+                    && pool.metas.cache_salt_hash[idx] == cache_salt_hash
+                    && pool.metas.media_content_hash[idx] == media_content_hash
+                {
+                    let shared = common_prefix_len(pool.token_store[idx], prompt)
+                    if shared > best_len {
+                        best_len = shared
+                        best_idx = cur
+                        best_id = pool.metas.entry_id[idx]
+                        best_tier = pool.metas.tier[idx]
+                        let stored_len = pool.metas.token_len[idx].to_u64()
+                        best_exact = shared.to_u64() == plen && stored_len == plen
+                    }
+                }
+                cur = nxt
             }
         }
-        cur = nxt
+        pass += 1u32
     }
 
     if best_idx != PREFIX_SLOT_NONE && best_len > 0 {
+        let bidx = best_idx.to_u64()
         pool.tick += 1
-        pool.metas.last_touch_tick[best_idx.to_u64()] = pool.tick
+        pool.metas.last_touch_tick[bidx] = pool.tick
         pool.hits += 1
+        let anchor_ok = best_exact && pool.metas.has_replay_anchor[bidx]
+        let anchor_tok = if anchor_ok { pool.metas.replay_next_token[bidx] } else { -1i32 }
         return PrefixMatch {
             hit: true,
             entry_id: best_id,
             matched_tokens: best_len,
             exact_full_replay: best_exact,
             tier: best_tier,
+            has_replay_anchor: anchor_ok,
+            replay_next_token: anchor_tok,
         }
     }
 
@@ -208,5 +551,7 @@ pub fn PrefixCachePool.lookup(
         matched_tokens: 0,
         exact_full_replay: false,
         tier: .GpuRam,
+        has_replay_anchor: false,
+        replay_next_token: -1i32,
     }
 }

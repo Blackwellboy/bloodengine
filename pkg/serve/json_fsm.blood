@@ -1,51 +1,216 @@
 namespace bloodengine.serve
 
-// Speculative-safe JSON Schema Finite State Machine with automatic post-`</think>`
-// activation and a 256-slot FNV-1a Bitmask LRU cache.
-//
-// Designed for Blood's zero-allocation decode hot path:
-// - `FsmCheckpoint` is a `Copy` value snapshot (O(1) rollback on SpecDec rejection, 0 allocs).
-// - `mask_cache` is a flat 256-slot table indexed by `(fnv1a(state, depth, flags) & 255)`.
-// - Hot-path `step_byte` and `query_allowed_mask` pass `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`.
+// Speculative-safe RFC-8259 & Compiled JSON Schema Finite State Machine with:
+// - Automatic post-`</think>` activation
+// - Strict RFC-8259 number sub-states (`InNumSign`, `InNumZero`, `InNumInt`, `InNumDot`,
+//   `InNumFrac`, `InNumExpStart`, `InNumExpSign`, `InNumExp`) rejecting malformed numbers
+//   (`"..."`, `"--1e++"`, `"01"`, `"-"`, `"1."`, `"1e+"`)
+// - Real Compiled JSON Schema arena enforcement (`SchemaType`: `Any`, `Object`, `Array`,
+//   `String`, `Integer`, `Number`, `Boolean`, `Null`, `AnyOf`; `SchemaProperty` with
+//   `required_mask` & `additionalProperties`; `SchemaEnum` exact byte-prefix bitmasking)
+// - 256-slot FNV-1a Bitmask LRU cache + O(1) 256-bit (`4 x u64`) `FirstByteMask256` filter
+// - Bounded structural whitespace (`ws_run <= 16`)
+// - Scoped `tool_argument_constraints` (`ScopedToolConstraintFsm`)
+// - `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` hot step, mask query, and O(1) rollback!
 
 @derive(Copy, Eq, Show)
 pub enum JsonFsmState {
     WaitThinkClose,
     ExpectValue,
     InObjectStart,
+    ExpectObjectKey,
     InObjectKey,
     InObjectKeyEsc,
     ExpectColon,
     InArrayStart,
     InString,
     InStringEsc,
-    InNumber,
+    InNumSign,
+    InNumZero,
+    InNumInt,
+    InNumDot,
+    InNumFrac,
+    InNumExpStart,
+    InNumExpSign,
+    InNumExp,
+    InLiteral,
     AfterValue,
     Done,
     Error,
 }
 
 /// Bitmask classes for fast O(1) vocabulary filtering (matches ASCII token-start classes).
-pub const CLASS_WS: u32       = 1       // space, tab, \r, \n
-pub const CLASS_LBRACE: u32   = 2       // {
-pub const CLASS_RBRACE: u32   = 4       // }
-pub const CLASS_LBRACKET: u32 = 8       // [
-pub const CLASS_RBRACKET: u32 = 16      // ]
-pub const CLASS_QUOTE: u32    = 32      // "
-pub const CLASS_COLON: u32    = 64      // :
-pub const CLASS_COMMA: u32    = 128     // ,
-pub const CLASS_DIGIT: u32    = 256     // 0-9, -, .
-pub const CLASS_BOOL_NULL: u32 = 512    // t, f, n
-pub const CLASS_ANY_STR: u32  = 1024    // any valid UTF-8 string body byte
-pub const CLASS_ALL: u32      = 2047    // unconstrained (during reasoning before </think>)
+pub const CLASS_WS: u32        = 1       // space, tab, \r, \n
+pub const CLASS_LBRACE: u32    = 2       // {
+pub const CLASS_RBRACE: u32    = 4       // }
+pub const CLASS_LBRACKET: u32  = 8       // [
+pub const CLASS_RBRACKET: u32  = 16      // ]
+pub const CLASS_QUOTE: u32     = 32      // "
+pub const CLASS_COLON: u32     = 64      // :
+pub const CLASS_COMMA: u32     = 128     // ,
+pub const CLASS_DIGIT: u32     = 256     // 0-9, -
+pub const CLASS_BOOL_NULL: u32 = 512     // t, f, n
+pub const CLASS_ANY_STR: u32   = 1024    // any valid UTF-8 string body byte
+pub const CLASS_ALL: u32       = 2047    // unconstrained (during reasoning before </think>)
+
+/// Hard cap on consecutive structural JSON whitespace bytes to prevent constrained infinite-space loops.
+pub const MAX_STRUCTURAL_WS_RUN: u32 = 16u32
+
+/// Exact 256-bit (`4 x u64`) first-byte acceptance bitset for O(1) vocabulary pre-filtering.
+@derive(Copy, Eq, Show)
+pub struct FirstByteMask256 {
+    pub w0: u64,
+    pub w1: u64,
+    pub w2: u64,
+    pub w3: u64,
+}
+
+@inline(always)
+pub fn FirstByteMask256.none() -> FirstByteMask256 {
+    FirstByteMask256 { w0: 0u64, w1: 0u64, w2: 0u64, w3: 0u64 }
+}
+
+@inline(always)
+pub fn FirstByteMask256.all() -> FirstByteMask256 {
+    FirstByteMask256 {
+        w0: std.u64.MAX,
+        w1: std.u64.MAX,
+        w2: std.u64.MAX,
+        w3: std.u64.MAX,
+    }
+}
+
+@inline(always)
+pub fn FirstByteMask256.with_single_byte(b: u8) -> FirstByteMask256 {
+    let bit = 1u64 << (b & 63u8).to_u64()
+    match b >> 6u8 {
+        0u8 => FirstByteMask256 { w0: bit, w1: 0u64, w2: 0u64, w3: 0u64 },
+        1u8 => FirstByteMask256 { w0: 0u64, w1: bit, w2: 0u64, w3: 0u64 },
+        2u8 => FirstByteMask256 { w0: 0u64, w1: 0u64, w2: bit, w3: 0u64 },
+        _ => FirstByteMask256 { w0: 0u64, w1: 0u64, w2: 0u64, w3: bit },
+    }
+}
+
+@inline(always)
+pub fn FirstByteMask256.set_byte(mask: FirstByteMask256, b: u8) -> FirstByteMask256 {
+    let bit = 1u64 << (b & 63u8).to_u64()
+    match b >> 6u8 {
+        0u8 => FirstByteMask256 { w0: mask.w0 | bit, w1: mask.w1, w2: mask.w2, w3: mask.w3 },
+        1u8 => FirstByteMask256 { w0: mask.w0, w1: mask.w1 | bit, w2: mask.w2, w3: mask.w3 },
+        2u8 => FirstByteMask256 { w0: mask.w0, w1: mask.w1, w2: mask.w2 | bit, w3: mask.w3 },
+        _ => FirstByteMask256 { w0: mask.w0, w1: mask.w1, w2: mask.w2, w3: mask.w3 | bit },
+    }
+}
+
+@inline(always)
+pub fn FirstByteMask256.union(a: FirstByteMask256, b: FirstByteMask256) -> FirstByteMask256 {
+    FirstByteMask256 {
+        w0: a.w0 | b.w0,
+        w1: a.w1 | b.w1,
+        w2: a.w2 | b.w2,
+        w3: a.w3 | b.w3,
+    }
+}
+
+/// Branchless O(1) first-byte check (`0` heap allocs, `0` copies).
+@inline(always)
+pub fn FirstByteMask256.allows_byte(mask: FirstByteMask256, b: u8) -> bool {
+    let shift = (b & 63u8).to_u64()
+    let word: u64 = match b >> 6u8 {
+        0u8 => mask.w0,
+        1u8 => mask.w1,
+        2u8 => mask.w2,
+        _ => mask.w3,
+    }
+    ((word >> shift) & 1u64) != 0u64
+}
+
+/// Fast O(1) rejection test on the leading byte of a candidate token piece (`0` allocs).
+@inline(always)
+pub fn FirstByteMask256.allows_token_bytes(mask: FirstByteMask256, tok_bytes: [u8]) -> bool {
+    if tok_bytes.is_empty() {
+        return false
+    }
+    mask.allows_byte(tok_bytes[0])
+}
+
+/// Count how many of the 256 possible first bytes are accepted by `mask`.
+@inline
+pub fn FirstByteMask256.allowed_count(mask: FirstByteMask256) -> u32 {
+    let cnt: u32 = 0u32
+    let b: u32 = 0u32
+    while b < 256u32 {
+        if mask.allows_byte(b.to_u8()) {
+            cnt += 1u32
+        }
+        b += 1u32
+    }
+    cnt
+}
+
+/// Map `CLASS_*` bitmask in O(1) directly to an exact 256-bit `FirstByteMask256` (`0` allocs).
+/// Note: `CLASS_DIGIT` sets `'-'` (45) and `'0'..'9'` (48..=57) — strictly excluding leading `'.'` (46) per RFC-8259!
+@inline(always)
+pub fn first_byte_mask_from_classes(allowed_mask: u32) -> FirstByteMask256 {
+    if allowed_mask == CLASS_ALL {
+        return FirstByteMask256.all()
+    }
+    let w0: u64 = 0u64
+    let w1: u64 = 0u64
+    let w2: u64 = 0u64
+    let w3: u64 = 0u64
+
+    if (allowed_mask & CLASS_WS) != 0u32 {
+        w0 = w0 | (1u64 << 9) | (1u64 << 10) | (1u64 << 13) | (1u64 << 32)
+    }
+    if (allowed_mask & CLASS_LBRACE) != 0u32 {
+        w1 = w1 | (1u64 << 59)
+    }
+    if (allowed_mask & CLASS_RBRACE) != 0u32 {
+        w1 = w1 | (1u64 << 61)
+    }
+    if (allowed_mask & CLASS_LBRACKET) != 0u32 {
+        w1 = w1 | (1u64 << 27)
+    }
+    if (allowed_mask & CLASS_RBRACKET) != 0u32 {
+        w1 = w1 | (1u64 << 29)
+    }
+    if (allowed_mask & CLASS_QUOTE) != 0u32 {
+        w0 = w0 | (1u64 << 34)
+    }
+    if (allowed_mask & CLASS_COLON) != 0u32 {
+        w0 = w0 | (1u64 << 58)
+    }
+    if (allowed_mask & CLASS_COMMA) != 0u32 {
+        w0 = w0 | (1u64 << 44)
+    }
+    if (allowed_mask & CLASS_DIGIT) != 0u32 {
+        // '-'=45 and '0'..'9'=48..=57 (leading '.' is invalid in RFC-8259!)
+        w0 = w0 | (1u64 << 45) | (1023u64 << 48)
+    }
+    if (allowed_mask & CLASS_BOOL_NULL) != 0u32 {
+        // 'f'=102 (38), 'n'=110 (46), 't'=116 (52)
+        w1 = w1 | (1u64 << 38) | (1u64 << 46) | (1u64 << 52)
+    }
+    if (allowed_mask & CLASS_ANY_STR) != 0u32 {
+        w0 = w0 | 0xFFFF_FFFF_0000_0000u64
+        w1 = std.u64.MAX
+        w2 = std.u64.MAX
+        w3 = w3 | 0x001F_FFFF_FFFF_FFFFu64
+    }
+
+    FirstByteMask256 { w0: w0, w1: w1, w2: w2, w3: w3 }
+}
 
 /// O(1) Copy snapshot for speculative decoding verification & rollback.
 @derive(Copy, Eq, Show)
 pub struct FsmCheckpoint {
     pub state: JsonFsmState,
     pub depth: u32,
-    pub container_bits: u64, // bit i == 1 => object, 0 => array (supports nesting up to 64!)
+    pub container_bits: u64,
     pub think_matched: u32,
+    pub ws_run: u32,
+    pub lit_code: u32,
 }
 
 /// One slot in the 256-entry FNV-1a Bitmask LRU cache.
@@ -61,26 +226,49 @@ pub struct JsonSchemaFsm {
     pub depth: u32,
     pub container_bits: u64,
     pub think_matched: u32,
+    pub ws_run: u32,
+    pub lit_code: u32,
+    pub require_root_object: bool,
     pub mask_cache: Vec<MaskCacheSlot>,
     pub cache_hits: u64,
     pub cache_misses: u64,
 }
 
 pub fn JsonSchemaFsm.new(wait_for_think_close: bool) -> JsonSchemaFsm {
-    let slots: Vec<MaskCacheSlot> = []
-    let i: u32 = 0
-    while i < 256 {
-        slots.push(MaskCacheSlot { tag: 0, allowed_mask: 0, valid: false })
-        i += 1
-    }
+    let slots: Vec<MaskCacheSlot> = Vec.filled(
+        256,
+        MaskCacheSlot { tag: 0, allowed_mask: 0, valid: false },
+    )
     JsonSchemaFsm {
         state: if wait_for_think_close { .WaitThinkClose } else { .ExpectValue },
         depth: 0,
         container_bits: 0,
         think_matched: 0,
+        ws_run: 0,
+        lit_code: 0,
+        require_root_object: false,
         mask_cache: slots,
         cache_hits: 0,
         cache_misses: 0,
+    }
+}
+
+pub fn JsonSchemaFsm.new_root_object(wait_for_think_close: bool) -> JsonSchemaFsm {
+    let fsm = JsonSchemaFsm.new(wait_for_think_close)
+    fsm.require_root_object = true
+    fsm
+}
+
+/// True iff the FSM has consumed a complete, syntactically closed root JSON value
+/// (rejects truncated numbers like `"-"`, `"1."`, `"1e"`, `"1e+"` and unclosed containers/strings!).
+@inline
+pub fn JsonSchemaFsm.is_complete(fsm: JsonSchemaFsm) -> bool {
+    if fsm.depth != 0u32 {
+        return false
+    }
+    match fsm.state {
+        .Done | .InNumZero | .InNumInt | .InNumFrac | .InNumExp => true,
+        _ => false,
     }
 }
 
@@ -90,29 +278,88 @@ pub fn state_code(s: JsonFsmState) -> u64 {
         .WaitThinkClose => 1,
         .ExpectValue => 2,
         .InObjectStart => 3,
-        .InObjectKey => 4,
-        .InObjectKeyEsc => 5,
-        .ExpectColon => 6,
-        .InArrayStart => 7,
-        .InString => 8,
-        .InStringEsc => 9,
-        .InNumber => 10,
-        .AfterValue => 11,
-        .Done => 12,
-        .Error => 13,
+        .ExpectObjectKey => 4,
+        .InObjectKey => 5,
+        .InObjectKeyEsc => 6,
+        .ExpectColon => 7,
+        .InArrayStart => 8,
+        .InString => 9,
+        .InStringEsc => 10,
+        .InNumSign => 11,
+        .InNumZero => 12,
+        .InNumInt => 13,
+        .InNumDot => 14,
+        .InNumFrac => 15,
+        .InNumExpStart => 16,
+        .InNumExpSign => 17,
+        .InNumExp => 18,
+        .InLiteral => 19,
+        .AfterValue => 20,
+        .Done => 21,
+        .Error => 22,
     }
 }
 
 @inline
 @overflow(wrap)
-pub fn fsm_state_signature(state: JsonFsmState, depth: u32, container_bits: u64) -> u64 {
-    let h: u64 = 14695981039346656037
+priv fn fsm_state_signature_ex(
+    state: JsonFsmState,
+    depth: u32,
+    container_bits: u64,
+    ws_capped: bool,
+    root_obj_only: bool,
+    lit_code: u32,
+) -> u64 {
+    let h: u64 = 14695981039346656037u64
     let k1 = state_code(state)
     let k2 = depth.to_u64()
     let top_is_obj: u64 = if depth > 0 { (container_bits >> ((depth - 1) & 63).to_u64()) & 1 } else { 0 }
-    let x1 = (h ^ k1) * 1099511628211
-    let x2 = (x1 ^ k2) * 1099511628211
-    (x2 ^ top_is_obj) * 1099511628211
+    let flags: u64 = (if ws_capped { 1u64 } else { 0u64 })
+        | (if root_obj_only && depth == 0 { 2u64 } else { 0u64 })
+        | (lit_code.to_u64() << 2)
+    let x1 = (h ^ k1) * 1099511628211u64
+    let x2 = (x1 ^ k2) * 1099511628211u64
+    let x3 = (x2 ^ top_is_obj) * 1099511628211u64
+    (x3 ^ flags) * 1099511628211u64
+}
+
+@inline
+@overflow(wrap)
+pub fn fsm_state_signature(state: JsonFsmState, depth: u32, container_bits: u64) -> u64 {
+    fsm_state_signature_ex(state, depth, container_bits, false, false, 0u32)
+}
+
+@inline
+priv fn literal_expected_byte(lit_code: u32) -> u8 {
+    match lit_code {
+        17u32 => 114u8,
+        18u32 => 117u8,
+        19u32 => 101u8,
+        33u32 => 97u8,
+        34u32 => 108u8,
+        35u32 => 115u8,
+        36u32 => 101u8,
+        49u32 => 117u8,
+        50u32 => 108u8,
+        51u32 => 108u8,
+        _ => 0u8,
+    }
+}
+
+@inline
+priv fn literal_target_len(kind: u32) -> u32 {
+    if kind == 2u32 { 5u32 } else { 4u32 }
+}
+
+@inline
+priv fn post_number_delim_classes(depth: u32, top_is_obj: bool) -> u32 {
+    if depth == 0u32 {
+        CLASS_WS
+    } else if top_is_obj {
+        CLASS_WS | CLASS_COMMA | CLASS_RBRACE
+    } else {
+        CLASS_WS | CLASS_COMMA | CLASS_RBRACKET
+    }
 }
 
 @inline
@@ -122,22 +369,18 @@ pub fn compute_allowed_mask(state: JsonFsmState, depth: u32, container_bits: u64
         .WaitThinkClose => CLASS_ALL,
         .ExpectValue => CLASS_WS | CLASS_LBRACE | CLASS_LBRACKET | CLASS_QUOTE | CLASS_DIGIT | CLASS_BOOL_NULL,
         .InObjectStart => CLASS_WS | CLASS_QUOTE | CLASS_RBRACE,
+        .ExpectObjectKey => CLASS_WS | CLASS_QUOTE,
         .InObjectKey => CLASS_ANY_STR | CLASS_QUOTE,
         .InObjectKeyEsc => CLASS_ANY_STR,
         .ExpectColon => CLASS_WS | CLASS_COLON,
         .InArrayStart => CLASS_WS | CLASS_RBRACKET | CLASS_LBRACE | CLASS_LBRACKET | CLASS_QUOTE | CLASS_DIGIT | CLASS_BOOL_NULL,
         .InString => CLASS_ANY_STR | CLASS_QUOTE,
         .InStringEsc => CLASS_ANY_STR,
-        .InNumber => CLASS_DIGIT | CLASS_WS | CLASS_COMMA | (if top_is_obj { CLASS_RBRACE } else { CLASS_RBRACKET }),
-        .AfterValue => {
-            if depth == 0 {
-                CLASS_WS
-            } else if top_is_obj {
-                CLASS_WS | CLASS_COMMA | CLASS_RBRACE
-            } else {
-                CLASS_WS | CLASS_COMMA | CLASS_RBRACKET
-            }
-        }
+        .InNumSign | .InNumDot | .InNumExpStart | .InNumExpSign => CLASS_DIGIT,
+        .InNumZero => post_number_delim_classes(depth, top_is_obj),
+        .InNumInt | .InNumFrac | .InNumExp => CLASS_DIGIT | post_number_delim_classes(depth, top_is_obj),
+        .InLiteral => CLASS_BOOL_NULL,
+        .AfterValue => post_number_delim_classes(depth, top_is_obj),
         .Done => CLASS_WS,
         .Error => 0,
     }
@@ -151,6 +394,8 @@ pub fn JsonSchemaFsm.checkpoint(fsm: JsonSchemaFsm) -> FsmCheckpoint {
         depth: fsm.depth,
         container_bits: fsm.container_bits,
         think_matched: fsm.think_matched,
+        ws_run: fsm.ws_run,
+        lit_code: fsm.lit_code,
     }
 }
 
@@ -161,12 +406,23 @@ pub fn JsonSchemaFsm.rollback(mut fsm: JsonSchemaFsm, cp: FsmCheckpoint) {
     fsm.depth = cp.depth
     fsm.container_bits = cp.container_bits
     fsm.think_matched = cp.think_matched
+    fsm.ws_run = cp.ws_run
+    fsm.lit_code = cp.lit_code
 }
 
-/// Query allowed token-class bitmask via the 256-slot FNV-1a cache (0 heap allocs!).
+/// Query allowed token-class bitmask via the 256-slot FNV-1a cache (`0` heap allocs!).
+/// Automatically clears `CLASS_WS` once `ws_run >= 16` (`MAX_STRUCTURAL_WS_RUN`).
 @inline
 pub fn JsonSchemaFsm.query_allowed_mask(mut fsm: JsonSchemaFsm) -> u32 {
-    let sig = fsm_state_signature(fsm.state, fsm.depth, fsm.container_bits)
+    let ws_capped = fsm.state != .WaitThinkClose && fsm.ws_run >= MAX_STRUCTURAL_WS_RUN
+    let sig = fsm_state_signature_ex(
+        fsm.state,
+        fsm.depth,
+        fsm.container_bits,
+        ws_capped,
+        fsm.require_root_object,
+        fsm.lit_code,
+    )
     let idx = sig & 255
     let slot = fsm.mask_cache[idx]
     if slot.valid && slot.tag == sig {
@@ -174,9 +430,84 @@ pub fn JsonSchemaFsm.query_allowed_mask(mut fsm: JsonSchemaFsm) -> u32 {
         return slot.allowed_mask
     }
     let m = compute_allowed_mask(fsm.state, fsm.depth, fsm.container_bits)
+    if fsm.require_root_object && fsm.depth == 0 && fsm.state == .ExpectValue {
+        m = CLASS_WS | CLASS_LBRACE
+    }
+    if ws_capped {
+        m = m & (~CLASS_WS)
+    }
     fsm.mask_cache[idx] = MaskCacheSlot { tag: sig, allowed_mask: m, valid: true }
     fsm.cache_misses += 1
     m
+}
+
+@inline
+priv fn first_byte_mask_for_num_state(
+    state: JsonFsmState,
+    delim_cls: u32,
+    int_only: bool,
+) -> FirstByteMask256 {
+    let digits_0_9 = 1023u64 << 48
+    let dot_bit = 1u64 << 46
+    let plus_minus = (1u64 << 43) | (1u64 << 45)
+    let exp_e = (1u64 << 5) | (1u64 << 37)
+
+    match state {
+        .InNumSign | .InNumDot | .InNumExpSign => {
+            FirstByteMask256 { w0: digits_0_9, w1: 0u64, w2: 0u64, w3: 0u64 }
+        }
+        .InNumExpStart => {
+            FirstByteMask256 { w0: digits_0_9 | plus_minus, w1: 0u64, w2: 0u64, w3: 0u64 }
+        }
+        .InNumZero => {
+            let dm = first_byte_mask_from_classes(delim_cls)
+            if int_only {
+                dm
+            } else {
+                FirstByteMask256 { w0: dm.w0 | dot_bit, w1: dm.w1 | exp_e, w2: dm.w2, w3: dm.w3 }
+            }
+        }
+        .InNumInt => {
+            let dm = first_byte_mask_from_classes(delim_cls)
+            if int_only {
+                FirstByteMask256 { w0: dm.w0 | digits_0_9, w1: dm.w1, w2: dm.w2, w3: dm.w3 }
+            } else {
+                FirstByteMask256 { w0: dm.w0 | digits_0_9 | dot_bit, w1: dm.w1 | exp_e, w2: dm.w2, w3: dm.w3 }
+            }
+        }
+        .InNumFrac => {
+            let dm = first_byte_mask_from_classes(delim_cls)
+            FirstByteMask256 { w0: dm.w0 | digits_0_9, w1: dm.w1 | exp_e, w2: dm.w2, w3: dm.w3 }
+        }
+        .InNumExp => {
+            let dm = first_byte_mask_from_classes(delim_cls)
+            FirstByteMask256 { w0: dm.w0 | digits_0_9, w1: dm.w1, w2: dm.w2, w3: dm.w3 }
+        }
+        _ => FirstByteMask256.none(),
+    }
+}
+
+/// Query the exact 256-bit (`4 x u64`) first-byte acceptance filter in O(1) (`0` heap allocs!).
+@inline
+pub fn JsonSchemaFsm.query_first_byte_mask(mut fsm: JsonSchemaFsm) -> FirstByteMask256 {
+    if fsm.state == .InLiteral {
+        let eb = literal_expected_byte(fsm.lit_code)
+        if eb == 0u8 {
+            return FirstByteMask256.none()
+        }
+        return FirstByteMask256.with_single_byte(eb)
+    }
+    match fsm.state {
+        .InNumSign | .InNumZero | .InNumInt | .InNumDot | .InNumFrac | .InNumExpStart | .InNumExpSign | .InNumExp => {
+            let top_is_obj = fsm.depth > 0 && (((fsm.container_bits >> ((fsm.depth - 1) & 63).to_u64()) & 1) == 1)
+            let dcls = post_number_delim_classes(fsm.depth, top_is_obj)
+            let eff_dcls = if fsm.ws_run >= MAX_STRUCTURAL_WS_RUN { dcls & (~CLASS_WS) } else { dcls }
+            return first_byte_mask_for_num_state(fsm.state, eff_dcls, false)
+        }
+        _ => {}
+    }
+    let cls = fsm.query_allowed_mask()
+    first_byte_mask_from_classes(cls)
 }
 
 @inline
@@ -185,8 +516,12 @@ fn is_ws(b: u8) -> bool {
 }
 
 @inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@inline
 fn think_close_byte(pos: u32) -> u8 {
-    // "</think>" = [60, 47, 116, 104, 105, 110, 107, 62]
     match pos {
         0 => 60,
         1 => 47,
@@ -196,6 +531,48 @@ fn think_close_byte(pos: u32) -> u8 {
         5 => 110,
         6 => 107,
         _ => 62,
+    }
+}
+
+@inline
+priv fn consume_structural_ws(mut fsm: JsonSchemaFsm) -> bool {
+    if fsm.ws_run >= MAX_STRUCTURAL_WS_RUN {
+        fsm.state = .Error
+        return false
+    }
+    fsm.ws_run += 1u32
+    true
+}
+
+@inline
+priv fn finish_completed_number_delim(mut fsm: JsonSchemaFsm, b: u8) {
+    if is_ws(b) {
+        fsm.ws_run = 1u32
+        fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
+    } else if b == 44u8 && fsm.depth > 0 {
+        fsm.ws_run = 0
+        let top_obj = ((fsm.container_bits >> ((fsm.depth - 1) & 63).to_u64()) & 1) == 1
+        fsm.state = if top_obj { .ExpectObjectKey } else { .ExpectValue }
+    } else if b == 125u8 && fsm.depth > 0 {
+        let top_obj = ((fsm.container_bits >> ((fsm.depth - 1) & 63).to_u64()) & 1) == 1
+        if top_obj {
+            fsm.ws_run = 0
+            fsm.depth -= 1
+            fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
+        } else {
+            fsm.state = .Error
+        }
+    } else if b == 93u8 && fsm.depth > 0 {
+        let top_obj = ((fsm.container_bits >> ((fsm.depth - 1) & 63).to_u64()) & 1) == 1
+        if !top_obj {
+            fsm.ws_run = 0
+            fsm.depth -= 1
+            fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
+        } else {
+            fsm.state = .Error
+        }
+    } else {
+        fsm.state = .Error
     }
 }
 
@@ -209,6 +586,7 @@ pub fn JsonSchemaFsm.step_byte(mut fsm: JsonSchemaFsm, b: u8) -> JsonFsmState {
                 if fsm.think_matched == 8 {
                     fsm.state = .ExpectValue
                     fsm.think_matched = 0
+                    fsm.ws_run = 0
                 }
             } else if b == 60 {
                 fsm.think_matched = 1
@@ -218,8 +596,9 @@ pub fn JsonSchemaFsm.step_byte(mut fsm: JsonSchemaFsm, b: u8) -> JsonFsmState {
         }
         .ExpectValue | .InArrayStart => {
             if is_ws(b) {
-                // remain
+                let _ = consume_structural_ws(mut fsm)
             } else if b == 123 { // '{'
+                fsm.ws_run = 0
                 if fsm.depth < 64 {
                     fsm.container_bits = fsm.container_bits | (1 << fsm.depth.to_u64())
                     fsm.depth += 1
@@ -227,7 +606,10 @@ pub fn JsonSchemaFsm.step_byte(mut fsm: JsonSchemaFsm, b: u8) -> JsonFsmState {
                 } else {
                     fsm.state = .Error
                 }
+            } else if fsm.require_root_object && fsm.depth == 0 {
+                fsm.state = .Error
             } else if b == 91 { // '['
+                fsm.ws_run = 0
                 if fsm.depth < 64 {
                     let mask: u64 = 1 << fsm.depth.to_u64()
                     fsm.container_bits = fsm.container_bits & (~mask)
@@ -237,6 +619,7 @@ pub fn JsonSchemaFsm.step_byte(mut fsm: JsonSchemaFsm, b: u8) -> JsonFsmState {
                     fsm.state = .Error
                 }
             } else if b == 93 && fsm.state == .InArrayStart { // empty '[]'
+                fsm.ws_run = 0
                 if fsm.depth > 0 {
                     fsm.depth -= 1
                     fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
@@ -244,19 +627,41 @@ pub fn JsonSchemaFsm.step_byte(mut fsm: JsonSchemaFsm, b: u8) -> JsonFsmState {
                     fsm.state = .Error
                 }
             } else if b == 34 { // '"'
+                fsm.ws_run = 0
                 fsm.state = .InString
-            } else if (b >= 48 && b <= 57) || b == 45 { // 0-9 or '-'
-                fsm.state = .InNumber
+            } else if b == 45u8 { // '-' -> requires digit next!
+                fsm.ws_run = 0
+                fsm.state = .InNumSign
+            } else if b == 48u8 { // '0' -> forbids leading digits '00'/'01'!
+                fsm.ws_run = 0
+                fsm.state = .InNumZero
+            } else if b >= 49u8 && b <= 57u8 { // '1'..'9'
+                fsm.ws_run = 0
+                fsm.state = .InNumInt
+            } else if b == 116u8 {
+                fsm.ws_run = 0
+                fsm.lit_code = 17u32
+                fsm.state = .InLiteral
+            } else if b == 102u8 {
+                fsm.ws_run = 0
+                fsm.lit_code = 33u32
+                fsm.state = .InLiteral
+            } else if b == 110u8 {
+                fsm.ws_run = 0
+                fsm.lit_code = 49u32
+                fsm.state = .InLiteral
             } else {
                 fsm.state = .Error
             }
         }
         .InObjectStart => {
             if is_ws(b) {
-                // remain
-            } else if b == 34 { // '"'
+                let _ = consume_structural_ws(mut fsm)
+            } else if b == 34 {
+                fsm.ws_run = 0
                 fsm.state = .InObjectKey
-            } else if b == 125 { // empty '{}'
+            } else if b == 125 {
+                fsm.ws_run = 0
                 if fsm.depth > 0 {
                     fsm.depth -= 1
                     fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
@@ -267,72 +672,2064 @@ pub fn JsonSchemaFsm.step_byte(mut fsm: JsonSchemaFsm, b: u8) -> JsonFsmState {
                 fsm.state = .Error
             }
         }
+        .ExpectObjectKey => {
+            if is_ws(b) {
+                let _ = consume_structural_ws(mut fsm)
+            } else if b == 34 {
+                fsm.ws_run = 0
+                fsm.state = .InObjectKey
+            } else {
+                fsm.state = .Error
+            }
+        }
         .InObjectKey => {
-            if b == 92 { // '\'
+            if b < 32u8 {
+                fsm.state = .Error
+            } else if b == 92 {
                 fsm.state = .InObjectKeyEsc
-            } else if b == 34 { // '"'
+            } else if b == 34 {
+                fsm.ws_run = 0
                 fsm.state = .ExpectColon
             }
         }
         .InObjectKeyEsc => {
-            fsm.state = .InObjectKey
+            if b < 32u8 {
+                fsm.state = .Error
+            } else {
+                fsm.state = .InObjectKey
+            }
         }
         .ExpectColon => {
             if is_ws(b) {
-                // remain
-            } else if b == 58 { // ':'
+                let _ = consume_structural_ws(mut fsm)
+            } else if b == 58 {
+                fsm.ws_run = 0
                 fsm.state = .ExpectValue
             } else {
                 fsm.state = .Error
             }
         }
         .InString => {
-            if b == 92 { // '\'
+            if b < 32u8 {
+                fsm.state = .Error
+            } else if b == 92 {
                 fsm.state = .InStringEsc
-            } else if b == 34 { // '"'
+            } else if b == 34 {
+                fsm.ws_run = 0
                 fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
             }
         }
         .InStringEsc => {
-            fsm.state = .InString
+            if b < 32u8 {
+                fsm.state = .Error
+            } else {
+                fsm.state = .InString
+            }
         }
-        .InNumber => {
-            if (b >= 48 && b <= 57) || b == 46 || b == 101 || b == 69 || b == 43 || b == 45 {
-                // remain in number
-            } else if is_ws(b) {
-                fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
-            } else if b == 44 && fsm.depth > 0 { // ','
-                let top_obj = ((fsm.container_bits >> ((fsm.depth - 1) & 63).to_u64()) & 1) == 1
-                fsm.state = if top_obj { .InObjectStart } else { .ExpectValue }
-            } else if b == 125 && fsm.depth > 0 { // '}'
-                fsm.depth -= 1
-                fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
-            } else if b == 93 && fsm.depth > 0 { // ']'
-                fsm.depth -= 1
-                fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
+        .InLiteral => {
+            let expected = literal_expected_byte(fsm.lit_code)
+            if expected != 0u8 && b == expected {
+                let kind = fsm.lit_code >> 4
+                let next_pos = (fsm.lit_code & 15u32) + 1u32
+                if next_pos >= literal_target_len(kind) {
+                    fsm.lit_code = 0u32
+                    fsm.ws_run = 0
+                    fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
+                } else {
+                    fsm.lit_code = (kind << 4) | next_pos
+                }
             } else {
                 fsm.state = .Error
             }
         }
+        .InNumSign => {
+            if b == 48u8 {
+                fsm.state = .InNumZero
+            } else if b >= 49u8 && b <= 57u8 {
+                fsm.state = .InNumInt
+            } else {
+                fsm.state = .Error
+            }
+        }
+        .InNumZero => {
+            if b == 46u8 {
+                fsm.state = .InNumDot
+            } else if b == 101u8 || b == 69u8 {
+                fsm.state = .InNumExpStart
+            } else if is_ascii_digit(b) {
+                // Leading zero followed by digit ("00", "01") is invalid RFC-8259!
+                fsm.state = .Error
+            } else {
+                finish_completed_number_delim(mut fsm, b)
+            }
+        }
+        .InNumInt => {
+            if is_ascii_digit(b) {
+                // remain in integer body
+            } else if b == 46u8 {
+                fsm.state = .InNumDot
+            } else if b == 101u8 || b == 69u8 {
+                fsm.state = .InNumExpStart
+            } else {
+                finish_completed_number_delim(mut fsm, b)
+            }
+        }
+        .InNumDot => {
+            if is_ascii_digit(b) {
+                fsm.state = .InNumFrac
+            } else {
+                fsm.state = .Error
+            }
+        }
+        .InNumFrac => {
+            if is_ascii_digit(b) {
+                // remain in fraction body
+            } else if b == 101u8 || b == 69u8 {
+                fsm.state = .InNumExpStart
+            } else {
+                finish_completed_number_delim(mut fsm, b)
+            }
+        }
+        .InNumExpStart => {
+            if b == 43u8 || b == 45u8 {
+                fsm.state = .InNumExpSign
+            } else if is_ascii_digit(b) {
+                fsm.state = .InNumExp
+            } else {
+                fsm.state = .Error
+            }
+        }
+        .InNumExpSign => {
+            if is_ascii_digit(b) {
+                fsm.state = .InNumExp
+            } else {
+                fsm.state = .Error
+            }
+        }
+        .InNumExp => {
+            if is_ascii_digit(b) {
+                // remain in exponent digits
+            } else {
+                finish_completed_number_delim(mut fsm, b)
+            }
+        }
         .AfterValue => {
             if is_ws(b) {
-                // remain
-            } else if b == 44 && fsm.depth > 0 { // ','
+                let _ = consume_structural_ws(mut fsm)
+            } else if b == 44 && fsm.depth > 0 {
+                fsm.ws_run = 0
                 let top_obj = ((fsm.container_bits >> ((fsm.depth - 1) & 63).to_u64()) & 1) == 1
-                fsm.state = if top_obj { .InObjectStart } else { .ExpectValue }
-            } else if (b == 125 || b == 93) && fsm.depth > 0 {
-                fsm.depth -= 1
-                fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
+                fsm.state = if top_obj { .ExpectObjectKey } else { .ExpectValue }
+            } else if b == 125 && fsm.depth > 0 {
+                let top_obj = ((fsm.container_bits >> ((fsm.depth - 1) & 63).to_u64()) & 1) == 1
+                if top_obj {
+                    fsm.ws_run = 0
+                    fsm.depth -= 1
+                    fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
+                } else {
+                    fsm.state = .Error
+                }
+            } else if b == 93 && fsm.depth > 0 {
+                let top_obj = ((fsm.container_bits >> ((fsm.depth - 1) & 63).to_u64()) & 1) == 1
+                if !top_obj {
+                    fsm.ws_run = 0
+                    fsm.depth -= 1
+                    fsm.state = if fsm.depth == 0 { .Done } else { .AfterValue }
+                } else {
+                    fsm.state = .Error
+                }
             } else {
                 fsm.state = .Error
             }
         }
         .Done => {
-            if !is_ws(b) {
+            if is_ws(b) {
+                let _ = consume_structural_ws(mut fsm)
+            } else {
                 fsm.state = .Error
             }
         }
         .Error => {}
     }
     fsm.state
+}
+
+// ============================================================================
+// Compiled JSON Schema Arena & Zero-Allocation Schema-Enforcing FSM
+// ============================================================================
+
+pub const SCHEMA_NODE_ANY: u32 = 0u32
+pub const SCHEMA_NODE_NONE: u32 = 4294967295u32
+pub const COMPILED_FSM_MAX_DEPTH: u32 = 16u32
+
+priv const TYPE_BIT_OBJECT: u32  = 1u32
+priv const TYPE_BIT_ARRAY: u32   = 2u32
+priv const TYPE_BIT_STRING: u32  = 4u32
+priv const TYPE_BIT_INTEGER: u32 = 8u32
+priv const TYPE_BIT_NUMBER: u32  = 16u32
+priv const TYPE_BIT_BOOLEAN: u32 = 32u32
+priv const TYPE_BIT_NULL: u32    = 64u32
+priv const TYPE_BITS_ALL: u32    = 127u32
+
+/// JSON Schema node kind in the flat `CompiledJsonSchema` arena.
+@derive(Copy, Eq, Show)
+pub enum SchemaType {
+    Any,
+    Object,
+    Array,
+    String,
+    Integer,
+    Number,
+    Boolean,
+    Null,
+    AnyOf,
+}
+
+/// Compiled object property descriptor inside `CompiledJsonSchema.properties`.
+@derive(Copy, Eq, Show)
+pub struct SchemaProperty {
+    pub key_hash: u64,
+    pub key_byte_start: u32,
+    pub key_byte_len: u32,
+    pub prop_bit: u64,
+    pub required_bit: u64,
+    pub child_node: u32,
+}
+
+/// High-level string enum value list for ergonomic schema inspection / construction.
+@derive(Eq, Show)
+pub struct SchemaEnum {
+    pub values: Vec<str>,
+}
+
+/// Flat byte-slice descriptor pointing into `CompiledJsonSchema.string_arena` (`0` alloc lookup).
+@derive(Copy, Eq, Show)
+pub struct SchemaByteSpan {
+    pub byte_start: u32,
+    pub byte_len: u32,
+}
+
+/// Flat `@derive(Copy)` compiled JSON Schema node.
+@derive(Copy, Eq, Show)
+pub struct SchemaNode {
+    pub kind: SchemaType,
+    pub prop_start: u32,
+    pub prop_len: u32,
+    pub required_mask: u64,
+    pub additional_properties: bool,
+    pub additional_node: u32,
+    pub items_node: u32,
+    pub enum_start: u32,
+    pub enum_len: u32,
+    pub anyof_start: u32,
+    pub anyof_len: u32,
+}
+
+/// Compiled JSON Schema arena built once at request setup; queried read-only during token decode
+/// with `0` heap allocations and `0` buffer copies!
+pub struct CompiledJsonSchema {
+    pub nodes: Vec<SchemaNode>,
+    pub properties: Vec<SchemaProperty>,
+    pub enum_spans: Vec<SchemaByteSpan>,
+    pub anyof_children: Vec<u32>,
+    pub string_arena: Vec<u8>,
+    pub root_node: u32,
+}
+
+@inline
+@overflow(wrap)
+priv fn fnv1a_bytes(raw: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        h = (h ^ raw[i].to_u64()) * 1099511628211u64
+        i += 1u64
+    }
+    h
+}
+
+@inline
+@overflow(wrap)
+priv fn fnv1a_step(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 1099511628211u64
+}
+
+priv fn make_empty_schema_node(kind: SchemaType) -> SchemaNode {
+    SchemaNode {
+        kind: kind,
+        prop_start: 0u32,
+        prop_len: 0u32,
+        required_mask: 0u64,
+        additional_properties: true,
+        additional_node: SCHEMA_NODE_ANY,
+        items_node: SCHEMA_NODE_ANY,
+        enum_start: 0u32,
+        enum_len: 0u32,
+        anyof_start: 0u32,
+        anyof_len: 0u32,
+    }
+}
+
+priv fn push_arena_bytes(mut arena: Vec<u8>, raw: [u8]) -> SchemaByteSpan {
+    let start = arena.len().to_u32()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        arena.push(raw[i])
+        i += 1u64
+    }
+    SchemaByteSpan {
+        byte_start: start,
+        byte_len: raw.len().to_u32(),
+    }
+}
+
+priv fn raw_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn compile_type_name_kind(tname: str) -> Result<SchemaType, str> {
+    match tname {
+        "object" => .Ok(.Object),
+        "array" => .Ok(.Array),
+        "string" => .Ok(.String),
+        "integer" => .Ok(.Integer),
+        "number" => .Ok(.Number),
+        "boolean" => .Ok(.Boolean),
+        "null" => .Ok(.Null),
+        "any" => .Ok(.Any),
+        _ => .Err("unsupported JSON Schema type '${tname}'"),
+    }
+}
+
+priv fn compile_cursor_node(
+    mut schema: CompiledJsonSchema,
+    cur: std.json.Cursor,
+    specific_kind: Option<SchemaType>,
+) -> Result<u32, str> {
+    let ckind = cur.kind() catch {
+        std.json.Bad { .. } => { return .Err("malformed JSON in schema document") }
+    }
+    if ckind == .Bool {
+        let allow = cur.as_bool() catch {
+            std.json.Bad { .. } => { return .Err("malformed boolean schema") }
+        }
+        if allow {
+            return .Ok(SCHEMA_NODE_ANY)
+        }
+        return .Err("false JSON Schema rejects all instances")
+    }
+    if ckind != .Object {
+        return .Err("JSON Schema node must be a JSON object or boolean")
+    }
+
+    // 1. `anyOf` or `oneOf` union combinator
+    if specific_kind is .None {
+        let anyof_opt = cur.get_field("anyOf") catch {
+            std.json.Bad { .. } => { return .Err("invalid anyOf field") }
+        }
+        let union_opt = if anyof_opt is .None {
+            cur.get_field("oneOf") catch {
+                std.json.Bad { .. } => { return .Err("invalid oneOf field") }
+            }
+        } else {
+            anyof_opt
+        }
+        if union_opt is .Some(arr_cur) {
+            let child_ids: Vec<u32> = []
+            let iter = arr_cur
+            while true {
+                let elem_opt = iter.next_elem() catch {
+                    std.json.Bad { .. } => { return .Err("malformed anyOf array") }
+                }
+                let .Some(ec) = elem_opt else { break }
+                match compile_cursor_node(mut schema, ec, .None) {
+                    .Ok(cid) => {
+                        // Flatten nested AnyOf nodes so runtime dispatch is O(variants)!
+                        if schema.nodes[cid.to_u64()].kind == .AnyOf {
+                            let sub = schema.nodes[cid.to_u64()]
+                            let k: u32 = 0u32
+                            while k < sub.anyof_len {
+                                child_ids.push(schema.anyof_children[(sub.anyof_start + k).to_u64()])
+                                k += 1u32
+                            }
+                        } else {
+                            child_ids.push(cid)
+                        }
+                    },
+                    .Err(e) => { return .Err(e) },
+                }
+            }
+            if child_ids.is_empty() {
+                return .Err("anyOf array must not be empty")
+            }
+            let a_start = schema.anyof_children.len().to_u32()
+            for cid in child_ids {
+                schema.anyof_children.push(cid)
+            }
+            let node_id = schema.nodes.len().to_u32()
+            let nd = make_empty_schema_node(.AnyOf)
+            nd.anyof_start = a_start
+            nd.anyof_len = child_ids.len().to_u32()
+            schema.nodes.push(nd)
+            return .Ok(node_id)
+        }
+    }
+
+    // 2. Resolve `type` field (string, array of strings `["string", "null"]`, or inferred from keywords)
+    let resolved_kind: SchemaType = if specific_kind is .Some(sk) {
+        sk
+    } else {
+        let type_field_opt = cur.get_field("type") catch {
+            std.json.Bad { .. } => { return .Err("invalid type field") }
+        }
+        if type_field_opt is .Some(tcur) {
+            let t_json_kind = tcur.kind() catch {
+                std.json.Bad { .. } => { return .Err("invalid type value") }
+            }
+            if t_json_kind == .Array {
+                let child_ids: Vec<u32> = []
+                let titer = tcur
+                while true {
+                    let elem_opt = titer.next_elem() catch {
+                        std.json.Bad { .. } => { return .Err("invalid type array") }
+                    }
+                    let .Some(tc) = elem_opt else { break }
+                    let tstr = tc.as_str() catch {
+                        std.json.Bad { .. } => { return .Err("type array element must be string") }
+                    }
+                    let sk = match compile_type_name_kind(tstr) {
+                        .Ok(k) => k,
+                        .Err(e) => { return .Err(e) },
+                    }
+                    match compile_cursor_node(mut schema, cur, .Some(sk)) {
+                        .Ok(cid) => { child_ids.push(cid) },
+                        .Err(e) => { return .Err(e) },
+                    }
+                }
+                if child_ids.is_empty() {
+                    return .Err("empty type array in JSON Schema")
+                }
+                let a_start = schema.anyof_children.len().to_u32()
+                for cid in child_ids {
+                    schema.anyof_children.push(cid)
+                }
+                let node_id = schema.nodes.len().to_u32()
+                let nd = make_empty_schema_node(.AnyOf)
+                nd.anyof_start = a_start
+                nd.anyof_len = child_ids.len().to_u32()
+                schema.nodes.push(nd)
+                return .Ok(node_id)
+            }
+            let tname = tcur.as_str() catch {
+                std.json.Bad { .. } => { return .Err("schema type must be string or array") }
+            }
+            match compile_type_name_kind(tname) {
+                .Ok(k) => k,
+                .Err(e) => { return .Err(e) },
+            }
+        } else {
+            let has_props = (cur.get_field("properties") catch { std.json.Bad { .. } => .None }).is_some()
+            let has_items = (cur.get_field("items") catch { std.json.Bad { .. } => .None }).is_some()
+            let has_enum = (cur.get_field("enum") catch { std.json.Bad { .. } => .None }).is_some()
+            if has_props {
+                .Object
+            } else if has_items {
+                .Array
+            } else if has_enum {
+                .String
+            } else {
+                .Any
+            }
+        }
+    }
+
+    match resolved_kind {
+        .Any | .Integer | .Number | .Boolean | .Null => {
+            if resolved_kind == .Any {
+                return .Ok(SCHEMA_NODE_ANY)
+            }
+            let id = schema.nodes.len().to_u32()
+            schema.nodes.push(make_empty_schema_node(resolved_kind))
+            .Ok(id)
+        }
+        .String => {
+            let nd = make_empty_schema_node(.String)
+            let enum_opt = cur.get_field("enum") catch {
+                std.json.Bad { .. } => { return .Err("invalid enum field") }
+            }
+            if enum_opt is .Some(ecur) {
+                let spans: Vec<SchemaByteSpan> = []
+                let eiter = ecur
+                while true {
+                    let item_opt = eiter.next_elem() catch {
+                        std.json.Bad { .. } => { return .Err("malformed enum array") }
+                    }
+                    let .Some(ic) = item_opt else { break }
+                    let raw_tok = ic.raw() catch {
+                        std.json.Bad { .. } => { return .Err("malformed enum element") }
+                    }
+                    // String token raw slice starts and ends with `"` (`34u8`); store interior JSON wire bytes!
+                    if raw_tok.len() >= 2u64 && raw_tok[0] == 34u8 && raw_tok[raw_tok.len() - 1u64] == 34u8 {
+                        let interior = raw_tok[1u64..(raw_tok.len() - 1u64)]
+                        spans.push(push_arena_bytes(mut schema.string_arena, interior))
+                    }
+                }
+                if spans.is_empty() {
+                    return .Err("string enum contains no valid string values")
+                }
+                if spans.len() > 64u64 {
+                    return .Err("string enum exceeds 64-variant inline bitmask limit")
+                }
+                let estart = schema.enum_spans.len().to_u32()
+                for sp in spans {
+                    schema.enum_spans.push(sp)
+                }
+                nd.enum_start = estart
+                nd.enum_len = spans.len().to_u32()
+            }
+            let id = schema.nodes.len().to_u32()
+            schema.nodes.push(nd)
+            .Ok(id)
+        }
+        .Array => {
+            let nd = make_empty_schema_node(.Array)
+            let items_opt = cur.get_field("items") catch {
+                std.json.Bad { .. } => { return .Err("invalid items field") }
+            }
+            if items_opt is .Some(icur) {
+                match compile_cursor_node(mut schema, icur, .None) {
+                    .Ok(child_id) => { nd.items_node = child_id },
+                    .Err(e) => { return .Err(e) },
+                }
+            }
+            let id = schema.nodes.len().to_u32()
+            schema.nodes.push(nd)
+            .Ok(id)
+        }
+        .Object => {
+            let req_raws: Vec<Vec<u8>> = []
+            let req_opt = cur.get_field("required") catch {
+                std.json.Bad { .. } => { return .Err("invalid required field") }
+            }
+            if req_opt is .Some(rcur) {
+                let riter = rcur
+                while true {
+                    let item_opt = riter.next_elem() catch {
+                        std.json.Bad { .. } => { return .Err("malformed required array") }
+                    }
+                    let .Some(ic) = item_opt else { break }
+                    let raw_tok = ic.raw() catch {
+                        std.json.Bad { .. } => { return .Err("malformed required string") }
+                    }
+                    if raw_tok.len() < 2u64 || raw_tok[0] != 34u8 {
+                        return .Err("required entry must be a string")
+                    }
+                    req_raws.push(raw_tok[1u64..(raw_tok.len() - 1u64)].to_vec())
+                }
+            }
+
+            let allow_add = true
+            let add_node = SCHEMA_NODE_ANY
+            let add_opt = cur.get_field("additionalProperties") catch {
+                std.json.Bad { .. } => { return .Err("invalid additionalProperties field") }
+            }
+            if add_opt is .Some(acur) {
+                let ak = acur.kind() catch {
+                    std.json.Bad { .. } => { return .Err("invalid additionalProperties value") }
+                }
+                if ak == .Bool {
+                    allow_add = acur.as_bool() catch {
+                        std.json.Bad { .. } => { return .Err("invalid additionalProperties bool") }
+                    }
+                    if !allow_add {
+                        add_node = SCHEMA_NODE_NONE
+                    }
+                } else if ak == .Object {
+                    allow_add = true
+                    match compile_cursor_node(mut schema, acur, .None) {
+                        .Ok(aid) => { add_node = aid },
+                        .Err(e) => { return .Err(e) },
+                    }
+                }
+            }
+
+            // Compile child property nodes first so `schema.properties` slice for this object is contiguous!
+            let compiled_props: Vec<SchemaProperty> = []
+            let req_covered: Vec<bool> = Vec.filled(req_raws.len(), false)
+            let req_mask: u64 = 0u64
+
+            let props_opt = cur.get_field("properties") catch {
+                std.json.Bad { .. } => { return .Err("invalid properties field") }
+            }
+            if props_opt is .Some(pcur) {
+                let piter = pcur
+                let prop_idx: u32 = 0u32
+                while true {
+                    let f_opt = piter.next_field() catch {
+                        std.json.Bad { .. } => { return .Err("malformed properties object") }
+                    }
+                    let .Some(field) = f_opt else { break }
+                    if prop_idx >= 63u32 {
+                        return .Err("object schema exceeds 63 properties limit")
+                    }
+                    let child_id = match compile_cursor_node(mut schema, field.value, .None) {
+                        .Ok(cid) => cid,
+                        .Err(e) => { return .Err(e) },
+                    }
+                    let span = push_arena_bytes(mut schema.string_arena, field.key_raw)
+                    let khash = fnv1a_bytes(field.key_raw)
+                    let pbit = 1u64 << prop_idx.to_u64()
+                    let is_req = false
+                    let ri: u64 = 0u64
+                    while ri < req_raws.len() {
+                        if raw_slice_eq(req_raws[ri], field.key_raw) {
+                            is_req = true
+                            req_covered[ri] = true
+                        }
+                        ri += 1u64
+                    }
+                    let rbit = if is_req { pbit } else { 0u64 }
+                    req_mask = req_mask | rbit
+                    compiled_props.push(SchemaProperty {
+                        key_hash: khash,
+                        key_byte_start: span.byte_start,
+                        key_byte_len: span.byte_len,
+                        prop_bit: pbit,
+                        required_bit: rbit,
+                        child_node: child_id,
+                    })
+                    prop_idx += 1u32
+                }
+            }
+
+            // Handle any `required` keys not explicitly listed in `properties`.
+            let ri: u64 = 0u64
+            while ri < req_raws.len() {
+                if !req_covered[ri] {
+                    if allow_add && compiled_props.len() < 63u64 {
+                        let pbit = 1u64 << compiled_props.len()
+                        let span = push_arena_bytes(mut schema.string_arena, req_raws[ri])
+                        req_mask = req_mask | pbit
+                        compiled_props.push(SchemaProperty {
+                            key_hash: fnv1a_bytes(req_raws[ri]),
+                            key_byte_start: span.byte_start,
+                            key_byte_len: span.byte_len,
+                            prop_bit: pbit,
+                            required_bit: pbit,
+                            child_node: add_node,
+                        })
+                    } else {
+                        // Required key forbidden by `additionalProperties: false` -> unsatisfiable bit 63!
+                        req_mask = req_mask | (1u64 << 63)
+                    }
+                }
+                ri += 1u64
+            }
+
+            let p_start = schema.properties.len().to_u32()
+            let p_len = compiled_props.len().to_u32()
+            for cp in compiled_props {
+                schema.properties.push(cp)
+            }
+
+            let nd = make_empty_schema_node(.Object)
+            nd.prop_start = p_start
+            nd.prop_len = p_len
+            nd.required_mask = req_mask
+            nd.additional_properties = allow_add
+            nd.additional_node = add_node
+            let id = schema.nodes.len().to_u32()
+            schema.nodes.push(nd)
+            .Ok(id)
+        }
+        .AnyOf => .Err("internal AnyOf dispatch error"),
+    }
+}
+
+/// Compile a standard JSON Schema document (`properties`, `required`, `additionalProperties`,
+/// `items`, `enum`, `type`, `anyOf`/`oneOf`) into a flat zero-alloc-steppable `CompiledJsonSchema`!
+pub fn CompiledJsonSchema.compile(schema_json: str) -> Result<CompiledJsonSchema, str> {
+    let raw: [u8] = schema_json.trim()
+    if raw.is_empty() {
+        return .Err("empty JSON Schema string")
+    }
+    let schema = CompiledJsonSchema {
+        nodes: [make_empty_schema_node(.Any)],
+        properties: [],
+        enum_spans: [],
+        anyof_children: [],
+        string_arena: [],
+        root_node: SCHEMA_NODE_ANY,
+    }
+    let root_cur = std.json.Cursor.new(raw)
+    match compile_cursor_node(mut schema, root_cur, .None) {
+        .Ok(rid) => {
+            schema.root_node = rid
+            .Ok(schema)
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+/// O(1) stack-only checkpoint for speculative decoding rollback on `CompiledJsonSchemaFsm`
+/// (`0` heap allocations, `0` buffer copies; borrows by reference on `rollback`!).
+@derive(Eq, Show)
+pub struct CompiledFsmCheckpoint {
+    pub state: JsonFsmState,
+    pub depth: u32,
+    pub container_bits: u64,
+    pub think_matched: u32,
+    pub ws_run: u32,
+    pub lit_code: u32,
+    pub active_node: u32,
+    pub num_int_only: bool,
+    pub key_pos: u32,
+    pub key_hash: u64,
+    pub active_key_mask: u64,
+    pub str_has_enum: bool,
+    pub str_enum_start: u32,
+    pub str_enum_len: u32,
+    pub str_pos: u32,
+    pub active_enum_mask: u64,
+    pub stack_schema_nodes: [u32; 16],
+    pub stack_seen_req: [u64; 16],
+    pub stack_seen_props: [u64; 16],
+    pub stack_pending_child: [u32; 16],
+}
+
+/// Real Schema-Enforcing JSON FSM executing `step_byte`, `query_allowed_mask`, `query_first_byte_mask`,
+/// `checkpoint`, and `rollback` under `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`!
+pub struct CompiledJsonSchemaFsm {
+    pub state: JsonFsmState,
+    pub depth: u32,
+    pub container_bits: u64,
+    pub think_matched: u32,
+    pub ws_run: u32,
+    pub lit_code: u32,
+    pub active_node: u32,
+    pub num_int_only: bool,
+    pub key_pos: u32,
+    pub key_hash: u64,
+    pub active_key_mask: u64,
+    pub str_has_enum: bool,
+    pub str_enum_start: u32,
+    pub str_enum_len: u32,
+    pub str_pos: u32,
+    pub active_enum_mask: u64,
+    pub stack_schema_nodes: [u32; 16],
+    pub stack_seen_req: [u64; 16],
+    pub stack_seen_props: [u64; 16],
+    pub stack_pending_child: [u32; 16],
+}
+
+pub fn CompiledJsonSchemaFsm.new(schema: CompiledJsonSchema, wait_for_think_close: bool) -> CompiledJsonSchemaFsm {
+    CompiledJsonSchemaFsm {
+        state: if wait_for_think_close { .WaitThinkClose } else { .ExpectValue },
+        depth: 0u32,
+        container_bits: 0u64,
+        think_matched: 0u32,
+        ws_run: 0u32,
+        lit_code: 0u32,
+        active_node: schema.root_node,
+        num_int_only: false,
+        key_pos: 0u32,
+        key_hash: 0u64,
+        active_key_mask: 0u64,
+        str_has_enum: false,
+        str_enum_start: 0u32,
+        str_enum_len: 0u32,
+        str_pos: 0u32,
+        active_enum_mask: 0u64,
+        stack_schema_nodes: [0u32; 16],
+        stack_seen_req: [0u64; 16],
+        stack_seen_props: [0u64; 16],
+        stack_pending_child: [0u32; 16],
+    }
+}
+
+@inline
+pub fn CompiledJsonSchemaFsm.is_complete(fsm: CompiledJsonSchemaFsm) -> bool {
+    if fsm.depth != 0u32 {
+        return false
+    }
+    match fsm.state {
+        .Done | .InNumZero | .InNumInt | .InNumFrac | .InNumExp => true,
+        _ => false,
+    }
+}
+
+@inline
+pub fn CompiledJsonSchemaFsm.checkpoint(fsm: CompiledJsonSchemaFsm) -> CompiledFsmCheckpoint {
+    CompiledFsmCheckpoint {
+        state: fsm.state,
+        depth: fsm.depth,
+        container_bits: fsm.container_bits,
+        think_matched: fsm.think_matched,
+        ws_run: fsm.ws_run,
+        lit_code: fsm.lit_code,
+        active_node: fsm.active_node,
+        num_int_only: fsm.num_int_only,
+        key_pos: fsm.key_pos,
+        key_hash: fsm.key_hash,
+        active_key_mask: fsm.active_key_mask,
+        str_has_enum: fsm.str_has_enum,
+        str_enum_start: fsm.str_enum_start,
+        str_enum_len: fsm.str_enum_len,
+        str_pos: fsm.str_pos,
+        active_enum_mask: fsm.active_enum_mask,
+        stack_schema_nodes: fsm.stack_schema_nodes,
+        stack_seen_req: fsm.stack_seen_req,
+        stack_seen_props: fsm.stack_seen_props,
+        stack_pending_child: fsm.stack_pending_child,
+    }
+}
+
+@inline
+pub fn CompiledJsonSchemaFsm.rollback(mut fsm: CompiledJsonSchemaFsm, cp: CompiledFsmCheckpoint) {
+    fsm.state = cp.state
+    fsm.depth = cp.depth
+    fsm.container_bits = cp.container_bits
+    fsm.think_matched = cp.think_matched
+    fsm.ws_run = cp.ws_run
+    fsm.lit_code = cp.lit_code
+    fsm.active_node = cp.active_node
+    fsm.num_int_only = cp.num_int_only
+    fsm.key_pos = cp.key_pos
+    fsm.key_hash = cp.key_hash
+    fsm.active_key_mask = cp.active_key_mask
+    fsm.str_has_enum = cp.str_has_enum
+    fsm.str_enum_start = cp.str_enum_start
+    fsm.str_enum_len = cp.str_enum_len
+    fsm.str_pos = cp.str_pos
+    fsm.active_enum_mask = cp.active_enum_mask
+    fsm.stack_schema_nodes = cp.stack_schema_nodes
+    fsm.stack_seen_req = cp.stack_seen_req
+    fsm.stack_seen_props = cp.stack_seen_props
+    fsm.stack_pending_child = cp.stack_pending_child
+}
+
+@inline
+priv fn schema_allowed_type_bits(schema: CompiledJsonSchema, node_id: u32) -> u32 {
+    if node_id.to_u64() >= schema.nodes.len() {
+        return TYPE_BITS_ALL
+    }
+    let nd = schema.nodes[node_id.to_u64()]
+    match nd.kind {
+        .Any => TYPE_BITS_ALL,
+        .Object => TYPE_BIT_OBJECT,
+        .Array => TYPE_BIT_ARRAY,
+        .String => TYPE_BIT_STRING,
+        .Integer => TYPE_BIT_INTEGER,
+        .Number => TYPE_BIT_NUMBER,
+        .Boolean => TYPE_BIT_BOOLEAN,
+        .Null => TYPE_BIT_NULL,
+        .AnyOf => {
+            let acc: u32 = 0u32
+            let i: u32 = 0u32
+            while i < nd.anyof_len {
+                let cid = schema.anyof_children[(nd.anyof_start + i).to_u64()]
+                if cid.to_u64() < schema.nodes.len() {
+                    let cnd = schema.nodes[cid.to_u64()]
+                    acc = acc | (match cnd.kind {
+                        .Any => TYPE_BITS_ALL,
+                        .Object => TYPE_BIT_OBJECT,
+                        .Array => TYPE_BIT_ARRAY,
+                        .String => TYPE_BIT_STRING,
+                        .Integer => TYPE_BIT_INTEGER,
+                        .Number => TYPE_BIT_NUMBER,
+                        .Boolean => TYPE_BIT_BOOLEAN,
+                        .Null => TYPE_BIT_NULL,
+                        .AnyOf => TYPE_BITS_ALL,
+                    })
+                }
+                i += 1u32
+            }
+            acc
+        }
+    }
+}
+
+@inline
+priv fn resolve_branch_node_for_kind(schema: CompiledJsonSchema, node_id: u32, target_kind: SchemaType) -> Option<u32> {
+    if node_id.to_u64() >= schema.nodes.len() {
+        return .Some(SCHEMA_NODE_ANY)
+    }
+    let nd = schema.nodes[node_id.to_u64()]
+    if nd.kind == .Any {
+        return .Some(SCHEMA_NODE_ANY)
+    }
+    if nd.kind == target_kind {
+        return .Some(node_id)
+    }
+    if target_kind == .Number && nd.kind == .Integer {
+        return .Some(node_id)
+    }
+    if nd.kind == .AnyOf {
+        let i: u32 = 0u32
+        while i < nd.anyof_len {
+            let cid = schema.anyof_children[(nd.anyof_start + i).to_u64()]
+            if cid.to_u64() < schema.nodes.len() {
+                let ck = schema.nodes[cid.to_u64()].kind
+                if ck == .Any || ck == target_kind {
+                    return .Some(cid)
+                }
+            }
+            i += 1u32
+        }
+    }
+    .None
+}
+
+@inline
+priv fn top_object_satisfied_required(fsm: CompiledJsonSchemaFsm, schema: CompiledJsonSchema) -> bool {
+    if fsm.depth == 0u32 {
+        return true
+    }
+    let d = (fsm.depth - 1u32).to_u64()
+    if d >= 16u64 {
+        return true
+    }
+    let obj_id = fsm.stack_schema_nodes[d].to_u64()
+    if obj_id >= schema.nodes.len() {
+        return true
+    }
+    let req = schema.nodes[obj_id].required_mask
+    (fsm.stack_seen_req[d] & req) == req
+}
+
+@inline
+priv fn top_object_has_unseen_props(fsm: CompiledJsonSchemaFsm, schema: CompiledJsonSchema) -> bool {
+    if fsm.depth == 0u32 {
+        return true
+    }
+    let d = (fsm.depth - 1u32).to_u64()
+    if d >= 16u64 {
+        return true
+    }
+    let obj_id = fsm.stack_schema_nodes[d].to_u64()
+    if obj_id >= schema.nodes.len() {
+        return true
+    }
+    let nd = schema.nodes[obj_id]
+    if nd.additional_properties {
+        return true
+    }
+    if nd.prop_len == 0u32 {
+        return false
+    }
+    let all_mask: u64 = if nd.prop_len >= 64u32 { std.u64.MAX } else { (1u64 << nd.prop_len.to_u64()) - 1u64 }
+    (all_mask & (~fsm.stack_seen_props[d])) != 0u64
+}
+
+@inline
+priv fn post_value_delim_classes_compiled(fsm: CompiledJsonSchemaFsm, schema: CompiledJsonSchema) -> u32 {
+    if fsm.depth == 0u32 {
+        return CLASS_WS
+    }
+    let top_is_obj = ((fsm.container_bits >> ((fsm.depth - 1u32) & 63u32).to_u64()) & 1u64) == 1u64
+    if top_is_obj {
+        let m = CLASS_WS
+        if top_object_has_unseen_props(fsm, schema) {
+            m = m | CLASS_COMMA
+        }
+        if top_object_satisfied_required(fsm, schema) {
+            m = m | CLASS_RBRACE
+        }
+        return m
+    }
+    CLASS_WS | CLASS_COMMA | CLASS_RBRACKET
+}
+
+@inline
+priv fn type_bits_to_class_mask(tbits: u32) -> u32 {
+    let m = CLASS_WS
+    if (tbits & TYPE_BIT_OBJECT) != 0u32 { m = m | CLASS_LBRACE }
+    if (tbits & TYPE_BIT_ARRAY) != 0u32 { m = m | CLASS_LBRACKET }
+    if (tbits & TYPE_BIT_STRING) != 0u32 { m = m | CLASS_QUOTE }
+    if (tbits & (TYPE_BIT_INTEGER | TYPE_BIT_NUMBER)) != 0u32 { m = m | CLASS_DIGIT }
+    if (tbits & (TYPE_BIT_BOOLEAN | TYPE_BIT_NULL)) != 0u32 { m = m | CLASS_BOOL_NULL }
+    m
+}
+
+/// Query `CLASS_*` bitmask under active `CompiledJsonSchema` (`0` heap allocs!).
+@inline
+pub fn CompiledJsonSchemaFsm.query_allowed_mask(fsm: CompiledJsonSchemaFsm, schema: CompiledJsonSchema) -> u32 {
+    if fsm.state == .WaitThinkClose {
+        return CLASS_ALL
+    }
+    let m: u32 = match fsm.state {
+        .WaitThinkClose => CLASS_ALL,
+        .ExpectValue => type_bits_to_class_mask(schema_allowed_type_bits(schema, fsm.active_node)),
+        .InArrayStart => CLASS_RBRACKET | type_bits_to_class_mask(schema_allowed_type_bits(schema, fsm.active_node)),
+        .InObjectStart => {
+            let base = CLASS_WS
+            if top_object_has_unseen_props(fsm, schema) {
+                base = base | CLASS_QUOTE
+            }
+            if top_object_satisfied_required(fsm, schema) {
+                base = base | CLASS_RBRACE
+            }
+            base
+        }
+        .ExpectObjectKey => {
+            if top_object_has_unseen_props(fsm, schema) { CLASS_WS | CLASS_QUOTE } else { 0u32 }
+        }
+        .InObjectKey => CLASS_ANY_STR | CLASS_QUOTE,
+        .InObjectKeyEsc => CLASS_ANY_STR,
+        .ExpectColon => CLASS_WS | CLASS_COLON,
+        .InString => CLASS_ANY_STR | CLASS_QUOTE,
+        .InStringEsc => CLASS_ANY_STR,
+        .InNumSign | .InNumDot | .InNumExpStart | .InNumExpSign => CLASS_DIGIT,
+        .InNumZero | .InNumInt | .InNumFrac | .InNumExp => {
+            CLASS_DIGIT | post_value_delim_classes_compiled(fsm, schema)
+        }
+        .InLiteral => CLASS_BOOL_NULL,
+        .AfterValue => post_value_delim_classes_compiled(fsm, schema),
+        .Done => CLASS_WS,
+        .Error => 0u32,
+    }
+    if fsm.ws_run >= MAX_STRUCTURAL_WS_RUN {
+        return m & (~CLASS_WS)
+    }
+    m
+}
+
+/// Query exact 256-bit (`4 x u64`) first-byte acceptance bitset under `CompiledJsonSchema` (`0` heap allocs!).
+/// Enforces exact `Boolean` (`'t'`/`'f'` only) vs `Null` (`'n'` only), `String { enum }` active prefix bytes,
+/// `Object` `additionalProperties: false` active property key bytes, and `required` closing-brace blocking!
+@inline
+pub fn CompiledJsonSchemaFsm.query_first_byte_mask(
+    fsm: CompiledJsonSchemaFsm,
+    schema: CompiledJsonSchema,
+) -> FirstByteMask256 {
+    if fsm.state == .WaitThinkClose {
+        return FirstByteMask256.all()
+    }
+    if fsm.state == .Error {
+        return FirstByteMask256.none()
+    }
+    if fsm.state == .InLiteral {
+        let eb = literal_expected_byte(fsm.lit_code)
+        if eb == 0u8 {
+            return FirstByteMask256.none()
+        }
+        return FirstByteMask256.with_single_byte(eb)
+    }
+
+    // Exact enum-constrained string byte filter!
+    if (fsm.state == .InString || fsm.state == .InStringEsc) && fsm.str_has_enum {
+        let out = FirstByteMask256.none()
+        let i: u32 = 0u32
+        while i < fsm.str_enum_len {
+            if (fsm.active_enum_mask & (1u64 << i.to_u64())) != 0u64 {
+                let sp = schema.enum_spans[(fsm.str_enum_start + i).to_u64()]
+                if fsm.str_pos < sp.byte_len {
+                    let nb = schema.string_arena[(sp.byte_start + fsm.str_pos).to_u64()]
+                    out = out.set_byte(nb)
+                } else if fsm.str_pos == sp.byte_len && fsm.state == .InString {
+                    out = out.set_byte(34u8)
+                }
+            }
+            i += 1u32
+        }
+        return out
+    }
+
+    // Exact `additionalProperties: false` object key byte filter!
+    if (fsm.state == .InObjectKey || fsm.state == .InObjectKeyEsc) && fsm.depth > 0u32 && fsm.depth <= 16u32 {
+        let d = (fsm.depth - 1u32).to_u64()
+        let obj_id = fsm.stack_schema_nodes[d].to_u64()
+        if obj_id < schema.nodes.len() {
+            let obj_nd = schema.nodes[obj_id]
+            if obj_nd.kind == .Object && !obj_nd.additional_properties {
+                let out = FirstByteMask256.none()
+                let p: u32 = 0u32
+                while p < obj_nd.prop_len {
+                    if (fsm.active_key_mask & (1u64 << p.to_u64())) != 0u64 {
+                        let prop = schema.properties[(obj_nd.prop_start + p).to_u64()]
+                        if fsm.key_pos < prop.key_byte_len {
+                            let nb = schema.string_arena[(prop.key_byte_start + fsm.key_pos).to_u64()]
+                            out = out.set_byte(nb)
+                        } else if fsm.key_pos == prop.key_byte_len && fsm.state == .InObjectKey {
+                            out = out.set_byte(34u8)
+                        }
+                    }
+                    p += 1u32
+                }
+                return out
+            }
+        }
+    }
+
+    // Exact number sub-states (including `Integer` forbidding `.` and `e`/`E`!)
+    match fsm.state {
+        .InNumSign | .InNumZero | .InNumInt | .InNumDot | .InNumFrac | .InNumExpStart | .InNumExpSign | .InNumExp => {
+            let dcls = post_value_delim_classes_compiled(fsm, schema)
+            let eff_dcls = if fsm.ws_run >= MAX_STRUCTURAL_WS_RUN { dcls & (~CLASS_WS) } else { dcls }
+            return first_byte_mask_for_num_state(fsm.state, eff_dcls, fsm.num_int_only)
+        }
+        _ => {}
+    }
+
+    // Exact `ExpectValue` / `InArrayStart` distinguishing `Boolean` ('t','f') from `Null` ('n')!
+    if fsm.state == .ExpectValue || fsm.state == .InArrayStart {
+        let tbits = schema_allowed_type_bits(schema, fsm.active_node)
+        let cls = fsm.query_allowed_mask(schema) & (~CLASS_BOOL_NULL)
+        let m = first_byte_mask_from_classes(cls)
+        if (tbits & TYPE_BIT_BOOLEAN) != 0u32 {
+            m = m.set_byte(116u8).set_byte(102u8)
+        }
+        if (tbits & TYPE_BIT_NULL) != 0u32 {
+            m = m.set_byte(110u8)
+        }
+        return m
+    }
+
+    first_byte_mask_from_classes(fsm.query_allowed_mask(schema))
+}
+
+@inline
+priv fn consume_ws_compiled(mut fsm: CompiledJsonSchemaFsm) -> bool {
+    if fsm.ws_run >= MAX_STRUCTURAL_WS_RUN {
+        fsm.state = .Error
+        return false
+    }
+    fsm.ws_run += 1u32
+    true
+}
+
+@inline
+priv fn begin_object_key_compiled(mut fsm: CompiledJsonSchemaFsm, schema: CompiledJsonSchema) {
+    fsm.ws_run = 0u32
+    fsm.key_pos = 0u32
+    fsm.key_hash = 14695981039346656037u64
+    if fsm.depth > 0u32 && fsm.depth <= 16u32 {
+        let d = (fsm.depth - 1u32).to_u64()
+        let obj_id = fsm.stack_schema_nodes[d].to_u64()
+        if obj_id < schema.nodes.len() {
+            let obj_nd = schema.nodes[obj_id]
+            if obj_nd.kind == .Object {
+                let all_p: u64 = if obj_nd.prop_len == 0u32 {
+                    0u64
+                } else if obj_nd.prop_len >= 64u32 {
+                    std.u64.MAX
+                } else {
+                    (1u64 << obj_nd.prop_len.to_u64()) - 1u64
+                }
+                let avail = all_p & (~fsm.stack_seen_props[d])
+                if !obj_nd.additional_properties && avail == 0u64 {
+                    fsm.state = .Error
+                    return
+                }
+                fsm.active_key_mask = avail
+                fsm.state = .InObjectKey
+                return
+            }
+        }
+    }
+    fsm.active_key_mask = 0u64
+    fsm.state = .InObjectKey
+}
+
+@inline
+priv fn step_key_content_byte(mut fsm: CompiledJsonSchemaFsm, schema: CompiledJsonSchema, b: u8) {
+    fsm.key_hash = fnv1a_step(fsm.key_hash, b)
+    if fsm.depth > 0u32 && fsm.depth <= 16u32 {
+        let d = (fsm.depth - 1u32).to_u64()
+        let obj_id = fsm.stack_schema_nodes[d].to_u64()
+        if obj_id < schema.nodes.len() {
+            let obj_nd = schema.nodes[obj_id]
+            if obj_nd.kind == .Object {
+                let next_mask: u64 = 0u64
+                let p: u32 = 0u32
+                while p < obj_nd.prop_len {
+                    let bit = 1u64 << p.to_u64()
+                    if (fsm.active_key_mask & bit) != 0u64 {
+                        let prop = schema.properties[(obj_nd.prop_start + p).to_u64()]
+                        if fsm.key_pos < prop.key_byte_len
+                            && schema.string_arena[(prop.key_byte_start + fsm.key_pos).to_u64()] == b
+                        {
+                            next_mask = next_mask | bit
+                        }
+                    }
+                    p += 1u32
+                }
+                fsm.active_key_mask = next_mask
+                if !obj_nd.additional_properties && next_mask == 0u64 {
+                    fsm.state = .Error
+                    return
+                }
+            }
+        }
+    }
+    fsm.key_pos += 1u32
+}
+
+@inline
+priv fn finish_object_key_compiled(mut fsm: CompiledJsonSchemaFsm, schema: CompiledJsonSchema) {
+    fsm.ws_run = 0u32
+    if fsm.depth > 0u32 && fsm.depth <= 16u32 {
+        let d = (fsm.depth - 1u32).to_u64()
+        let obj_id = fsm.stack_schema_nodes[d].to_u64()
+        if obj_id < schema.nodes.len() {
+            let obj_nd = schema.nodes[obj_id]
+            if obj_nd.kind == .Object {
+                let matched_idx: u32 = SCHEMA_NODE_NONE
+                let p: u32 = 0u32
+                while p < obj_nd.prop_len {
+                    let bit = 1u64 << p.to_u64()
+                    if (fsm.active_key_mask & bit) != 0u64 {
+                        let prop = schema.properties[(obj_nd.prop_start + p).to_u64()]
+                        if prop.key_byte_len == fsm.key_pos && prop.key_hash == fsm.key_hash {
+                            matched_idx = p
+                            break
+                        }
+                    }
+                    p += 1u32
+                }
+                if matched_idx != SCHEMA_NODE_NONE {
+                    let prop = schema.properties[(obj_nd.prop_start + matched_idx).to_u64()]
+                    if (fsm.stack_seen_props[d] & prop.prop_bit) != 0u64 {
+                        fsm.state = .Error
+                        return
+                    }
+                    fsm.stack_seen_props[d] = fsm.stack_seen_props[d] | prop.prop_bit
+                    fsm.stack_seen_req[d] = fsm.stack_seen_req[d] | prop.required_bit
+                    fsm.stack_pending_child[d] = prop.child_node
+                    fsm.state = .ExpectColon
+                    return
+                }
+                if !obj_nd.additional_properties {
+                    fsm.state = .Error
+                    return
+                }
+                fsm.stack_pending_child[d] = obj_nd.additional_node
+                fsm.state = .ExpectColon
+                return
+            }
+        }
+    }
+    fsm.state = .ExpectColon
+}
+
+@inline
+priv fn step_enum_string_byte(mut fsm: CompiledJsonSchemaFsm, schema: CompiledJsonSchema, b: u8) {
+    if !fsm.str_has_enum {
+        return
+    }
+    let next_mask: u64 = 0u64
+    let i: u32 = 0u32
+    while i < fsm.str_enum_len {
+        let bit = 1u64 << i.to_u64()
+        if (fsm.active_enum_mask & bit) != 0u64 {
+            let sp = schema.enum_spans[(fsm.str_enum_start + i).to_u64()]
+            if fsm.str_pos < sp.byte_len && schema.string_arena[(sp.byte_start + fsm.str_pos).to_u64()] == b {
+                next_mask = next_mask | bit
+            }
+        }
+        i += 1u32
+    }
+    fsm.active_enum_mask = next_mask
+    fsm.str_pos += 1u32
+    if next_mask == 0u64 {
+        fsm.state = .Error
+    }
+}
+
+@inline
+priv fn can_close_enum_string(fsm: CompiledJsonSchemaFsm, schema: CompiledJsonSchema) -> bool {
+    if !fsm.str_has_enum {
+        return true
+    }
+    let i: u32 = 0u32
+    while i < fsm.str_enum_len {
+        let bit = 1u64 << i.to_u64()
+        if (fsm.active_enum_mask & bit) != 0u64 {
+            let sp = schema.enum_spans[(fsm.str_enum_start + i).to_u64()]
+            if sp.byte_len == fsm.str_pos {
+                return true
+            }
+        }
+        i += 1u32
+    }
+    false
+}
+
+@inline
+priv fn finish_number_delim_compiled(
+    mut fsm: CompiledJsonSchemaFsm,
+    schema: CompiledJsonSchema,
+    b: u8,
+) {
+    if is_ws(b) {
+        fsm.ws_run = 1u32
+        fsm.state = if fsm.depth == 0u32 { .Done } else { .AfterValue }
+    } else if b == 44u8 && fsm.depth > 0u32 {
+        fsm.ws_run = 0u32
+        let d = (fsm.depth - 1u32).to_u64()
+        let top_obj = ((fsm.container_bits >> ((fsm.depth - 1u32) & 63u32).to_u64()) & 1u64) == 1u64
+        if top_obj {
+            if !top_object_has_unseen_props(fsm, schema) {
+                fsm.state = .Error
+            } else {
+                fsm.state = .ExpectObjectKey
+            }
+        } else {
+            if d < 16u64 {
+                fsm.active_node = fsm.stack_pending_child[d]
+            }
+            fsm.state = .ExpectValue
+        }
+    } else if b == 125u8 && fsm.depth > 0u32 {
+        let top_obj = ((fsm.container_bits >> ((fsm.depth - 1u32) & 63u32).to_u64()) & 1u64) == 1u64
+        if top_obj && top_object_satisfied_required(fsm, schema) {
+            fsm.ws_run = 0u32
+            fsm.depth -= 1u32
+            fsm.state = if fsm.depth == 0u32 { .Done } else { .AfterValue }
+        } else {
+            fsm.state = .Error
+        }
+    } else if b == 93u8 && fsm.depth > 0u32 {
+        let top_obj = ((fsm.container_bits >> ((fsm.depth - 1u32) & 63u32).to_u64()) & 1u64) == 1u64
+        if !top_obj {
+            fsm.ws_run = 0u32
+            fsm.depth -= 1u32
+            fsm.state = if fsm.depth == 0u32 { .Done } else { .AfterValue }
+        } else {
+            fsm.state = .Error
+        }
+    } else {
+        fsm.state = .Error
+    }
+}
+
+/// Step `CompiledJsonSchemaFsm` by 1 byte, enforcing full compiled JSON Schema + strict RFC-8259
+/// under `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`!
+@inline
+pub fn CompiledJsonSchemaFsm.step_byte(
+    mut fsm: CompiledJsonSchemaFsm,
+    schema: CompiledJsonSchema,
+    b: u8,
+) -> JsonFsmState {
+    match fsm.state {
+        .WaitThinkClose => {
+            if b == think_close_byte(fsm.think_matched) {
+                fsm.think_matched += 1u32
+                if fsm.think_matched == 8u32 {
+                    fsm.state = .ExpectValue
+                    fsm.think_matched = 0u32
+                    fsm.ws_run = 0u32
+                }
+            } else if b == 60u8 {
+                fsm.think_matched = 1u32
+            } else {
+                fsm.think_matched = 0u32
+            }
+        }
+        .ExpectValue | .InArrayStart => {
+            if is_ws(b) {
+                let _ = consume_ws_compiled(mut fsm)
+            } else if b == 93u8 && fsm.state == .InArrayStart {
+                fsm.ws_run = 0u32
+                if fsm.depth > 0u32 {
+                    fsm.depth -= 1u32
+                    fsm.state = if fsm.depth == 0u32 { .Done } else { .AfterValue }
+                } else {
+                    fsm.state = .Error
+                }
+            } else {
+                let tbits = schema_allowed_type_bits(schema, fsm.active_node)
+                if b == 123u8 && (tbits & TYPE_BIT_OBJECT) != 0u32 {
+                    let .Some(obj_node) = resolve_branch_node_for_kind(schema, fsm.active_node, .Object) else {
+                        fsm.state = .Error
+                        return fsm.state
+                    }
+                    if fsm.depth < COMPILED_FSM_MAX_DEPTH {
+                        let d = fsm.depth.to_u64()
+                        fsm.container_bits = fsm.container_bits | (1u64 << d)
+                        fsm.stack_schema_nodes[d] = obj_node
+                        fsm.stack_seen_req[d] = 0u64
+                        fsm.stack_seen_props[d] = 0u64
+                        fsm.stack_pending_child[d] = SCHEMA_NODE_ANY
+                        fsm.depth += 1u32
+                        fsm.ws_run = 0u32
+                        fsm.state = .InObjectStart
+                    } else {
+                        fsm.state = .Error
+                    }
+                } else if b == 91u8 && (tbits & TYPE_BIT_ARRAY) != 0u32 {
+                    let .Some(arr_node) = resolve_branch_node_for_kind(schema, fsm.active_node, .Array) else {
+                        fsm.state = .Error
+                        return fsm.state
+                    }
+                    if fsm.depth < COMPILED_FSM_MAX_DEPTH {
+                        let d = fsm.depth.to_u64()
+                        let item_id = if arr_node.to_u64() < schema.nodes.len() {
+                            schema.nodes[arr_node.to_u64()].items_node
+                        } else {
+                            SCHEMA_NODE_ANY
+                        }
+                        fsm.container_bits = fsm.container_bits & (~(1u64 << d))
+                        fsm.stack_schema_nodes[d] = arr_node
+                        fsm.stack_seen_req[d] = 0u64
+                        fsm.stack_seen_props[d] = 0u64
+                        fsm.stack_pending_child[d] = item_id
+                        fsm.depth += 1u32
+                        fsm.ws_run = 0u32
+                        fsm.active_node = item_id
+                        fsm.state = .InArrayStart
+                    } else {
+                        fsm.state = .Error
+                    }
+                } else if b == 34u8 && (tbits & TYPE_BIT_STRING) != 0u32 {
+                    let .Some(str_node) = resolve_branch_node_for_kind(schema, fsm.active_node, .String) else {
+                        fsm.state = .Error
+                        return fsm.state
+                    }
+                    fsm.ws_run = 0u32
+                    let snd = schema.nodes[str_node.to_u64()]
+                    if snd.kind == .String && snd.enum_len > 0u32 {
+                        fsm.str_has_enum = true
+                        fsm.str_enum_start = snd.enum_start
+                        fsm.str_enum_len = snd.enum_len
+                        fsm.str_pos = 0u32
+                        fsm.active_enum_mask = if snd.enum_len >= 64u32 {
+                            std.u64.MAX
+                        } else {
+                            (1u64 << snd.enum_len.to_u64()) - 1u64
+                        }
+                    } else {
+                        fsm.str_has_enum = false
+                        fsm.str_pos = 0u32
+                        fsm.active_enum_mask = 0u64
+                    }
+                    fsm.state = .InString
+                } else if (b == 45u8 || is_ascii_digit(b)) && (tbits & (TYPE_BIT_INTEGER | TYPE_BIT_NUMBER)) != 0u32 {
+                    fsm.ws_run = 0u32
+                    fsm.num_int_only = (tbits & TYPE_BIT_NUMBER) == 0u32
+                    if b == 45u8 {
+                        fsm.state = .InNumSign
+                    } else if b == 48u8 {
+                        fsm.state = .InNumZero
+                    } else {
+                        fsm.state = .InNumInt
+                    }
+                } else if (b == 116u8 || b == 102u8) && (tbits & TYPE_BIT_BOOLEAN) != 0u32 {
+                    fsm.ws_run = 0u32
+                    fsm.lit_code = if b == 116u8 { 17u32 } else { 33u32 }
+                    fsm.state = .InLiteral
+                } else if b == 110u8 && (tbits & TYPE_BIT_NULL) != 0u32 {
+                    fsm.ws_run = 0u32
+                    fsm.lit_code = 49u32
+                    fsm.state = .InLiteral
+                } else {
+                    fsm.state = .Error
+                }
+            }
+        }
+        .InObjectStart => {
+            if is_ws(b) {
+                let _ = consume_ws_compiled(mut fsm)
+            } else if b == 34u8 {
+                begin_object_key_compiled(mut fsm, schema)
+            } else if b == 125u8 {
+                if fsm.depth > 0u32 && top_object_satisfied_required(fsm, schema) {
+                    fsm.ws_run = 0u32
+                    fsm.depth -= 1u32
+                    fsm.state = if fsm.depth == 0u32 { .Done } else { .AfterValue }
+                } else {
+                    fsm.state = .Error
+                }
+            } else {
+                fsm.state = .Error
+            }
+        }
+        .ExpectObjectKey => {
+            if is_ws(b) {
+                let _ = consume_ws_compiled(mut fsm)
+            } else if b == 34u8 {
+                begin_object_key_compiled(mut fsm, schema)
+            } else {
+                fsm.state = .Error
+            }
+        }
+        .InObjectKey => {
+            if b < 32u8 {
+                fsm.state = .Error
+            } else if b == 34u8 {
+                finish_object_key_compiled(mut fsm, schema)
+            } else if b == 92u8 {
+                step_key_content_byte(mut fsm, schema, b)
+                if fsm.state != .Error {
+                    fsm.state = .InObjectKeyEsc
+                }
+            } else {
+                step_key_content_byte(mut fsm, schema, b)
+            }
+        }
+        .InObjectKeyEsc => {
+            if b < 32u8 {
+                fsm.state = .Error
+            } else {
+                step_key_content_byte(mut fsm, schema, b)
+                if fsm.state != .Error {
+                    fsm.state = .InObjectKey
+                }
+            }
+        }
+        .ExpectColon => {
+            if is_ws(b) {
+                let _ = consume_ws_compiled(mut fsm)
+            } else if b == 58u8 {
+                fsm.ws_run = 0u32
+                if fsm.depth > 0u32 && fsm.depth <= 16u32 {
+                    fsm.active_node = fsm.stack_pending_child[(fsm.depth - 1u32).to_u64()]
+                } else {
+                    fsm.active_node = SCHEMA_NODE_ANY
+                }
+                fsm.state = .ExpectValue
+            } else {
+                fsm.state = .Error
+            }
+        }
+        .InString => {
+            if b < 32u8 {
+                fsm.state = .Error
+            } else if b == 34u8 {
+                if can_close_enum_string(fsm, schema) {
+                    fsm.ws_run = 0u32
+                    fsm.str_has_enum = false
+                    fsm.state = if fsm.depth == 0u32 { .Done } else { .AfterValue }
+                } else {
+                    fsm.state = .Error
+                }
+            } else if b == 92u8 {
+                step_enum_string_byte(mut fsm, schema, b)
+                if fsm.state != .Error {
+                    fsm.state = .InStringEsc
+                }
+            } else {
+                step_enum_string_byte(mut fsm, schema, b)
+            }
+        }
+        .InStringEsc => {
+            if b < 32u8 {
+                fsm.state = .Error
+            } else {
+                step_enum_string_byte(mut fsm, schema, b)
+                if fsm.state != .Error {
+                    fsm.state = .InString
+                }
+            }
+        }
+        .InLiteral => {
+            let expected = literal_expected_byte(fsm.lit_code)
+            if expected != 0u8 && b == expected {
+                let kind = fsm.lit_code >> 4
+                let next_pos = (fsm.lit_code & 15u32) + 1u32
+                if next_pos >= literal_target_len(kind) {
+                    fsm.lit_code = 0u32
+                    fsm.ws_run = 0u32
+                    fsm.state = if fsm.depth == 0u32 { .Done } else { .AfterValue }
+                } else {
+                    fsm.lit_code = (kind << 4) | next_pos
+                }
+            } else {
+                fsm.state = .Error
+            }
+        }
+        .InNumSign => {
+            if b == 48u8 {
+                fsm.state = .InNumZero
+            } else if b >= 49u8 && b <= 57u8 {
+                fsm.state = .InNumInt
+            } else {
+                fsm.state = .Error
+            }
+        }
+        .InNumZero => {
+            if b == 46u8 && !fsm.num_int_only {
+                fsm.state = .InNumDot
+            } else if (b == 101u8 || b == 69u8) && !fsm.num_int_only {
+                fsm.state = .InNumExpStart
+            } else if is_ascii_digit(b) || b == 46u8 || b == 101u8 || b == 69u8 {
+                fsm.state = .Error
+            } else {
+                finish_number_delim_compiled(mut fsm, schema, b)
+            }
+        }
+        .InNumInt => {
+            if is_ascii_digit(b) {
+                // remain in integer body
+            } else if b == 46u8 && !fsm.num_int_only {
+                fsm.state = .InNumDot
+            } else if (b == 101u8 || b == 69u8) && !fsm.num_int_only {
+                fsm.state = .InNumExpStart
+            } else if b == 46u8 || b == 101u8 || b == 69u8 {
+                fsm.state = .Error
+            } else {
+                finish_number_delim_compiled(mut fsm, schema, b)
+            }
+        }
+        .InNumDot => {
+            if is_ascii_digit(b) {
+                fsm.state = .InNumFrac
+            } else {
+                fsm.state = .Error
+            }
+        }
+        .InNumFrac => {
+            if is_ascii_digit(b) {
+                // remain in fraction body
+            } else if b == 101u8 || b == 69u8 {
+                fsm.state = .InNumExpStart
+            } else {
+                finish_number_delim_compiled(mut fsm, schema, b)
+            }
+        }
+        .InNumExpStart => {
+            if b == 43u8 || b == 45u8 {
+                fsm.state = .InNumExpSign
+            } else if is_ascii_digit(b) {
+                fsm.state = .InNumExp
+            } else {
+                fsm.state = .Error
+            }
+        }
+        .InNumExpSign => {
+            if is_ascii_digit(b) {
+                fsm.state = .InNumExp
+            } else {
+                fsm.state = .Error
+            }
+        }
+        .InNumExp => {
+            if is_ascii_digit(b) {
+                // remain in exponent digits
+            } else {
+                finish_number_delim_compiled(mut fsm, schema, b)
+            }
+        }
+        .AfterValue => {
+            if is_ws(b) {
+                let _ = consume_ws_compiled(mut fsm)
+            } else if b == 44u8 && fsm.depth > 0u32 {
+                fsm.ws_run = 0u32
+                let d = (fsm.depth - 1u32).to_u64()
+                let top_obj = ((fsm.container_bits >> ((fsm.depth - 1u32) & 63u32).to_u64()) & 1u64) == 1u64
+                if top_obj {
+                    if !top_object_has_unseen_props(fsm, schema) {
+                        fsm.state = .Error
+                    } else {
+                        fsm.state = .ExpectObjectKey
+                    }
+                } else {
+                    if d < 16u64 {
+                        fsm.active_node = fsm.stack_pending_child[d]
+                    }
+                    fsm.state = .ExpectValue
+                }
+            } else if b == 125u8 && fsm.depth > 0u32 {
+                let top_obj = ((fsm.container_bits >> ((fsm.depth - 1u32) & 63u32).to_u64()) & 1u64) == 1u64
+                if top_obj && top_object_satisfied_required(fsm, schema) {
+                    fsm.ws_run = 0u32
+                    fsm.depth -= 1u32
+                    fsm.state = if fsm.depth == 0u32 { .Done } else { .AfterValue }
+                } else {
+                    fsm.state = .Error
+                }
+            } else if b == 93u8 && fsm.depth > 0u32 {
+                let top_obj = ((fsm.container_bits >> ((fsm.depth - 1u32) & 63u32).to_u64()) & 1u64) == 1u64
+                if !top_obj {
+                    fsm.ws_run = 0u32
+                    fsm.depth -= 1u32
+                    fsm.state = if fsm.depth == 0u32 { .Done } else { .AfterValue }
+                } else {
+                    fsm.state = .Error
+                }
+            } else {
+                fsm.state = .Error
+            }
+        }
+        .Done => {
+            if is_ws(b) {
+                let _ = consume_ws_compiled(mut fsm)
+            } else {
+                fsm.state = .Error
+            }
+        }
+        .Error => {}
+    }
+    fsm.state
+}
+
+/// Validate a complete `[u8]` JSON document against a `CompiledJsonSchema` with `0` heap allocations!
+@inline
+pub fn validate_json_against_compiled_schema(schema: CompiledJsonSchema, json_bytes: [u8]) -> bool {
+    let fsm = CompiledJsonSchemaFsm.new(schema, false)
+    let i: u64 = 0u64
+    while i < json_bytes.len() {
+        if fsm.step_byte(schema, json_bytes[i]) == .Error {
+            return false
+        }
+        i += 1u64
+    }
+    fsm.is_complete()
+}
+
+// ============================================================================
+// Scoped Tool Argument Constraints (`ScopedToolConstraintFsm`)
+// ============================================================================
+
+/// Lifecycle phase of `ScopedToolConstraintFsm`.
+@derive(Copy, Eq, Show)
+pub enum ScopedToolPhase {
+    UnconstrainedText,
+    InsideReasoning,
+    AwaitEnvelopeName,
+    CaptureEnvelopeName,
+    AwaitEnvelopeArgsKey,
+    AwaitEnvelopeArgsColon,
+    CaptureHarmonyName,
+    AwaitHarmonyBody,
+    ActiveJsonArgs,
+}
+
+/// O(1) stack-only speculative checkpoint for `ScopedToolConstraintFsm`
+/// (preserves `ring`, `ring_len`, `cand_name`, and `cand_len` byte-for-byte across SpecDec rollbacks!).
+@derive(Eq, Show)
+pub struct ScopedFsmCheckpoint {
+    pub phase: ScopedToolPhase,
+    pub inner_cp: FsmCheckpoint,
+    pub ring: [u8; 64],
+    pub ring_len: u32,
+    pub cand_name: [u8; 64],
+    pub cand_len: u32,
+    pub activations: u32,
+    pub deactivations: u32,
+}
+
+/// Scoped `tool_argument_constraints` controller:
+/// - Remains completely unconstrained (`CLASS_ALL`) during normal assistant text & `<think>..</think>` reasoning.
+/// - Automatically activates `JsonSchemaFsm` (root JSON object `{...}` + `ws_run <= 16` + `FirstByteMask256`)
+///   upon entering a matching tool's JSON argument body.
+/// - Deactivates cleanly back to unconstrained (`CLASS_ALL`) the instant the root JSON argument object
+///   closes (`depth == 0 && state == .Done`).
+pub struct ScopedToolConstraintFsm {
+    pub phase: ScopedToolPhase,
+    pub inner_fsm: JsonSchemaFsm,
+    pub constrain_all_tools: bool,
+    pub target_tools: Vec<Vec<u8>>,
+    pub ring: [u8; 64],
+    pub ring_len: u32,
+    pub cand_name: [u8; 64],
+    pub cand_len: u32,
+    pub activations: u32,
+    pub deactivations: u32,
+}
+
+pub fn ScopedToolConstraintFsm.new(constrained_tool_names: [str]) -> ScopedToolConstraintFsm {
+    let targets: Vec<Vec<u8>> = []
+    for name in constrained_tool_names {
+        if !name.is_empty() && name != "*" {
+            targets.push(std.bytes.of_str(name))
+        }
+    }
+    let all_tools = constrained_tool_names.is_empty() || (targets.is_empty() && !constrained_tool_names.is_empty())
+    ScopedToolConstraintFsm {
+        phase: .UnconstrainedText,
+        inner_fsm: JsonSchemaFsm.new_root_object(false),
+        constrain_all_tools: all_tools,
+        target_tools: targets,
+        ring: [0u8; 64],
+        ring_len: 0u32,
+        cand_name: [0u8; 64],
+        cand_len: 0u32,
+        activations: 0u32,
+        deactivations: 0u32,
+    }
+}
+
+@inline
+pub fn ScopedToolConstraintFsm.is_active(scoped: ScopedToolConstraintFsm) -> bool {
+    scoped.phase == .ActiveJsonArgs
+}
+
+@inline
+pub fn ScopedToolConstraintFsm.query_allowed_mask(mut scoped: ScopedToolConstraintFsm) -> u32 {
+    if scoped.phase == .ActiveJsonArgs {
+        return scoped.inner_fsm.query_allowed_mask()
+    }
+    CLASS_ALL
+}
+
+@inline
+pub fn ScopedToolConstraintFsm.query_first_byte_mask(mut scoped: ScopedToolConstraintFsm) -> FirstByteMask256 {
+    if scoped.phase == .ActiveJsonArgs {
+        return scoped.inner_fsm.query_first_byte_mask()
+    }
+    FirstByteMask256.all()
+}
+
+@inline
+pub fn ScopedToolConstraintFsm.checkpoint(scoped: ScopedToolConstraintFsm) -> ScopedFsmCheckpoint {
+    ScopedFsmCheckpoint {
+        phase: scoped.phase,
+        inner_cp: scoped.inner_fsm.checkpoint(),
+        ring: scoped.ring,
+        ring_len: scoped.ring_len,
+        cand_name: scoped.cand_name,
+        cand_len: scoped.cand_len,
+        activations: scoped.activations,
+        deactivations: scoped.deactivations,
+    }
+}
+
+@inline
+pub fn ScopedToolConstraintFsm.rollback(mut scoped: ScopedToolConstraintFsm, cp: ScopedFsmCheckpoint) {
+    scoped.phase = cp.phase
+    scoped.inner_fsm.rollback(cp.inner_cp)
+    scoped.ring = cp.ring
+    scoped.ring_len = cp.ring_len
+    scoped.cand_name = cp.cand_name
+    scoped.cand_len = cp.cand_len
+    scoped.activations = cp.activations
+    scoped.deactivations = cp.deactivations
+}
+
+@inline
+priv fn push_ring_byte(mut scoped: ScopedToolConstraintFsm, b: u8) {
+    let cap: u32 = 64u32
+    if scoped.ring_len < cap {
+        scoped.ring[scoped.ring_len.to_u64()] = b
+        scoped.ring_len += 1u32
+    } else {
+        let i: u64 = 1u64
+        while i < 64u64 {
+            scoped.ring[i - 1u64] = scoped.ring[i]
+            i += 1u64
+        }
+        scoped.ring[63u64] = b
+    }
+}
+
+@inline
+priv fn ring_ends_with(scoped: ScopedToolConstraintFsm, pat: str) -> bool {
+    let raw: [u8] = pat
+    let plen = raw.len()
+    let rlen = scoped.ring_len.to_u64()
+    if plen == 0 || rlen < plen {
+        return false
+    }
+    let base = rlen - plen
+    let i: u64 = 0
+    while i < plen {
+        if scoped.ring[base + i] != raw[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@inline
+priv fn cand_tool_matches(scoped: ScopedToolConstraintFsm) -> bool {
+    if scoped.cand_len == 0u32 {
+        return false
+    }
+    if scoped.constrain_all_tools {
+        return true
+    }
+    let clen = scoped.cand_len.to_u64()
+    let t_idx: u64 = 0
+    while t_idx < scoped.target_tools.len() {
+        let target = scoped.target_tools[t_idx]
+        if target.len() == clen {
+            let eq = true
+            let j: u64 = 0
+            while j < clen {
+                if target[j] != scoped.cand_name[j] {
+                    eq = false
+                    break
+                }
+                j += 1
+            }
+            if eq {
+                return true
+            }
+        }
+        t_idx += 1
+    }
+    false
+}
+
+@inline
+priv fn activate_inner_json_fsm(mut scoped: ScopedToolConstraintFsm) {
+    scoped.inner_fsm.state = .ExpectValue
+    scoped.inner_fsm.depth = 0u32
+    scoped.inner_fsm.container_bits = 0u64
+    scoped.inner_fsm.think_matched = 0u32
+    scoped.inner_fsm.ws_run = 0u32
+    scoped.inner_fsm.lit_code = 0u32
+    scoped.inner_fsm.require_root_object = true
+    scoped.phase = .ActiveJsonArgs
+    scoped.activations += 1u32
+}
+
+/// Step `ScopedToolConstraintFsm` by one byte with `0` heap allocations and `0` buffer copies!
+@inline
+pub fn ScopedToolConstraintFsm.step_byte(mut scoped: ScopedToolConstraintFsm, b: u8) -> ScopedToolPhase {
+    if scoped.phase == .ActiveJsonArgs {
+        let st = scoped.inner_fsm.step_byte(b)
+        if scoped.inner_fsm.depth == 0u32 && st == .Done {
+            scoped.phase = .UnconstrainedText
+            scoped.ring_len = 0u32
+            scoped.cand_len = 0u32
+            scoped.deactivations += 1u32
+        }
+        return scoped.phase
+    }
+
+    push_ring_byte(mut scoped, b)
+
+    match scoped.phase {
+        .UnconstrainedText => {
+            if ring_ends_with(scoped, "<think>")
+                || ring_ends_with(scoped, "<seed:think>")
+                || ring_ends_with(scoped, "<|thought|>\n")
+                || ring_ends_with(scoped, "◁think▷")
+                || ring_ends_with(scoped, "<|channel|>analysis<|message|>")
+            {
+                scoped.phase = .InsideReasoning
+            } else if ring_ends_with(scoped, "<tool_call>")
+                || ring_ends_with(scoped, "<|python_tag|>")
+                || ring_ends_with(scoped, "<minimax:tool_call>")
+            {
+                scoped.cand_len = 0u32
+                scoped.phase = .AwaitEnvelopeName
+            } else if ring_ends_with(scoped, "commentary to=functions.") {
+                scoped.cand_len = 0u32
+                scoped.phase = .CaptureHarmonyName
+            }
+        }
+        .InsideReasoning => {
+            if ring_ends_with(scoped, "</think>")
+                || ring_ends_with(scoped, "</seed:think>")
+                || ring_ends_with(scoped, "<|thought|>")
+                || ring_ends_with(scoped, "◁/think▷")
+                || ring_ends_with(scoped, "<|end|>")
+            {
+                scoped.phase = .UnconstrainedText
+                scoped.ring_len = 0u32
+            }
+        }
+        .AwaitEnvelopeName => {
+            if ring_ends_with(scoped, "</tool_call>") {
+                scoped.phase = .UnconstrainedText
+            } else if ring_ends_with(scoped, "\"name\"") {
+                scoped.cand_len = 0u32
+                scoped.phase = .CaptureEnvelopeName
+            }
+        }
+        .CaptureEnvelopeName => {
+            if scoped.cand_len == 0u32 {
+                let rlen = scoped.ring_len.to_u64()
+                if b == 34u8 && rlen >= 2 {
+                    let k = rlen - 2
+                    let saw_colon = false
+                    let steps: u32 = 0u32
+                    while steps < 16u32 {
+                        let rb = scoped.ring[k]
+                        if rb == 58u8 {
+                            saw_colon = true
+                            break
+                        }
+                        if !is_ws(rb) {
+                            break
+                        }
+                        if k == 0 {
+                            break
+                        }
+                        k -= 1
+                        steps += 1u32
+                    }
+                    if saw_colon {
+                        scoped.cand_len = 1_000_000u32
+                    }
+                }
+            } else if scoped.cand_len == 1_000_000u32 {
+                if b == 34u8 {
+                    scoped.cand_len = 0u32
+                    scoped.phase = .UnconstrainedText
+                } else {
+                    scoped.cand_name[0] = b
+                    scoped.cand_len = 1u32
+                }
+            } else if b == 34u8 {
+                if cand_tool_matches(scoped) {
+                    scoped.phase = .AwaitEnvelopeArgsKey
+                } else {
+                    scoped.cand_len = 0u32
+                    scoped.phase = .UnconstrainedText
+                }
+            } else if scoped.cand_len < 64u32 {
+                scoped.cand_name[scoped.cand_len.to_u64()] = b
+                scoped.cand_len += 1u32
+            } else {
+                scoped.cand_len = 0u32
+                scoped.phase = .UnconstrainedText
+            }
+        }
+        .AwaitEnvelopeArgsKey => {
+            if ring_ends_with(scoped, "</tool_call>") {
+                scoped.phase = .UnconstrainedText
+            } else if ring_ends_with(scoped, "\"arguments\"") || ring_ends_with(scoped, "\"parameters\"") {
+                scoped.phase = .AwaitEnvelopeArgsColon
+            }
+        }
+        .AwaitEnvelopeArgsColon => {
+            if b == 58u8 {
+                activate_inner_json_fsm(mut scoped)
+            } else if !is_ws(b) {
+                scoped.phase = .UnconstrainedText
+            }
+        }
+        .CaptureHarmonyName => {
+            if b == 60u8 || is_ws(b) {
+                if cand_tool_matches(scoped) {
+                    scoped.phase = .AwaitHarmonyBody
+                } else {
+                    scoped.cand_len = 0u32
+                    scoped.phase = .UnconstrainedText
+                }
+            } else if scoped.cand_len < 64u32 {
+                scoped.cand_name[scoped.cand_len.to_u64()] = b
+                scoped.cand_len += 1u32
+            } else {
+                scoped.cand_len = 0u32
+                scoped.phase = .UnconstrainedText
+            }
+        }
+        .AwaitHarmonyBody => {
+            if ring_ends_with(scoped, "<|message|>") {
+                activate_inner_json_fsm(mut scoped)
+            } else if b == 123u8 {
+                activate_inner_json_fsm(mut scoped)
+                let _ = scoped.inner_fsm.step_byte(b)
+            }
+        }
+        .ActiveJsonArgs => {}
+    }
+
+    scoped.phase
 }

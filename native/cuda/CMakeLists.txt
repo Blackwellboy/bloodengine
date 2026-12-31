@@ -20,7 +20,6 @@ find_library(CUBLASLT_LIBRARY cublasLt HINTS /usr/local/cuda/lib64 /usr/local/cu
 
 set(BE_CUDA_COMMON_FLAGS
     -O3
-    --use_fast_math
     -Xptxas=-v
     -Werror=all-warnings
 )

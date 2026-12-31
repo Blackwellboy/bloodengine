@@ -31,17 +31,21 @@
 namespace bloodengine::cuda_math {
 
 /* Programmatic Dependent Launch (PDL, sm_90+ / sm_100a / sm_103a / sm_120a / sm_121a):
- * Placed as the very first statement of PDL-aware decode kernels so block scheduling overlaps
- * the predecessor kernel's tail while waiting for prerequisite memory visibility before any read.
- * No-op when launched normally or on < sm_90; produces bit-identical results with PDL on or off. */
+ * BE_PDL_ENTRY() waits for prerequisite memory visibility before any read; BE_PDL_TAIL()
+ * fires griddepcontrol.launch_dependents AFTER final writes so successor CTAs never starve
+ * predecessors on 48-SM GB10 (sm_121a). No-op on < sm_90; bit-identical with PDL on or off. */
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define BE_PDL_ENTRY()                                              \
     do {                                                            \
         asm volatile("griddepcontrol.wait;" ::: "memory");          \
-        asm volatile("griddepcontrol.launch_dependents;" ::: );     \
+    } while (0)
+#define BE_PDL_TAIL()                                               \
+    do {                                                            \
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); \
     } while (0)
 #else
 #define BE_PDL_ENTRY() do {} while (0)
+#define BE_PDL_TAIL()  do {} while (0)
 #endif
 
 template <typename KernelFn, typename... Args>
@@ -309,13 +313,17 @@ __device__ __forceinline__ uint32_t pack4_fp8_e4m3(float a, float b, float c, fl
 #endif
 }
 
-/* OCP MXFP4 / NVFP4 E2M1 encode/decode to F32 (never FP16, avoiding BOS >65504 overflow) */
+/* OCP MXFP4 / NVFP4 E2M1 encode/decode to F32 (pure bitwise IEEE-754: 0 LUT, 0 STL/LDL local-mem spills!) */
 __device__ __forceinline__ float decode_e2m1_f32(uint32_t nib) {
-    constexpr float kLut[16] = {
-        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
-       -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
-    };
-    return kLut[nib & 0x0Fu];
+    const uint32_t q   = nib & 0x0Fu;
+    const uint32_t sgn = (q & 8u) << 28u;
+    const uint32_t mag = q & 7u;
+    const uint32_t e   = mag >> 1u;
+    const uint32_t m   = mag & 1u;
+    const uint32_t bits = (mag == 0u)
+        ? sgn
+        : ((e == 0u) ? (sgn | 0x3F000000u) : (sgn | ((126u + e) << 23u) | (m << 22u)));
+    return __uint_as_float(bits);
 }
 
 __device__ __forceinline__ uint32_t cvt_f32x2_e2m1x2(float v_lo, float v_hi) {

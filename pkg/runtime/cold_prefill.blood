@@ -14,6 +14,35 @@ pub enum ColdPrefillGemmPath {
     Metal3SimdgroupHalf8x8,
 }
 
+/// Hardware-specific roofline prefill compute kernel regime with SLC/L2 cache tiling.
+@derive(Copy, Eq, Show)
+pub enum PrefillComputeMode {
+    /// Row-scaled FP8 cuBLASLt Tensor Core GEMM (`sm_120a`/`sm_121a`/`sm_100a` FP8 & unpacked affine).
+    Fp8RowScaledCublasLt,
+    /// Block-scaled NVFP4/MXFP4 `OMMA.SF` Tensor Core MMA (`sm_120a` RTX PRO 6000 & `sm_121a` GB10 Spark).
+    Nvfp4BlockScaledMma,
+    /// Apple M5 Metal 4 NAX `INT8 x INT8 -> INT32` full-K register-accumulated MPP GEMM.
+    M5NaxInt8FullK,
+    /// Apple M5 Metal 4 NAX `BF16` SLC-chunked GEMM keeping active slabs inside 64/128 MiB SLC.
+    M5NaxBf16SlcChunked,
+    /// Apple M1-M4 Metal 3 `simdgroup_half8x8` 64x64 threadgroup SRAM (`<= 16 KiB`) GEMM.
+    Metal3Simd64x64,
+    /// Datacenter Blackwell (`sm_100a` B200 / `sm_103a` B300 & GB300) `tcgen05.mma` TMEM UMMA GEMM.
+    BlackwellTcgen05,
+}
+
+/// Zero-allocation SLC/L2 cache-resident prefill tile plan computed by `plan_roofline_prefill`.
+@derive(Copy, Eq, Show)
+pub struct RooflinePrefillTilePlan {
+    pub compute_mode: PrefillComputeMode,
+    pub tile_m: u32,
+    pub tile_n: u32,
+    pub tile_k: u32,
+    pub slc_or_l2_chunk_tokens: u32,
+    pub working_set_bytes: u64,
+    pub fits_slc_or_l2: bool,
+}
+
 /// Recurrent SSM / DeltaNet cold-prefill acceleration strategy (`Qwen3.5/4 GDN`, `Ling-3.0/3.3 KDA`, `Nemotron Mamba-2`).
 @derive(Copy, Eq, Show)
 pub enum RecurrentPrefillPath {
@@ -126,5 +155,96 @@ pub fn plan_cold_prefill(
         attention_path: attention_path,
         ssd_double_buffer_sweep: ssd_sweep,
         ssd_coalesce_gap_bytes: if ssd_sweep { 8_388_608u64 } else { 0u64 },
+    }
+}
+
+/// Plan hardware-exact prefill compute mode and SLC/L2 cache-resident chunking
+/// (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)`).
+@inline
+pub fn plan_roofline_prefill(
+    target: bloodengine.core.HardwareTarget,
+    scheme: bloodengine.core.QuantScheme,
+    cold_tokens: u32,
+    hidden_dim: u32,
+    out_dim: u32,
+) -> RooflinePrefillTilePlan {
+    let eff_k = if hidden_dim == 0u32 { 4096u32 } else { hidden_dim }
+    let eff_n = if out_dim == 0u32 { 4096u32 } else { out_dim }
+    let eff_toks = if cold_tokens == 0u32 { 1u32 } else { cold_tokens }
+
+    let compute_mode: PrefillComputeMode = match target {
+        .AppleMetal3 => .Metal3Simd64x64,
+        .AppleM5Max | .AppleM5Ultra => {
+            match scheme {
+                .DenseBF16 | .DenseF16 | .DenseF32 => .M5NaxBf16SlcChunked,
+                _ => .M5NaxInt8FullK,
+            }
+        },
+        .NvidiaB300 | .NvidiaB200 | .DgxStationGb300 => {
+            match scheme {
+                .NvFp4 | .MxFp4 | .MxFp8 | .BlockFp8 => .BlackwellTcgen05,
+                _ => .Fp8RowScaledCublasLt,
+            }
+        },
+        .DgxSparkGb10 | .RtxPro6000Blackwell => {
+            match scheme {
+                .NvFp4 | .MxFp4 => .Nvfp4BlockScaledMma,
+                _ => .Fp8RowScaledCublasLt,
+            }
+        },
+    }
+
+    let tile_m: u32 = match compute_mode {
+        .BlackwellTcgen05 | .Nvfp4BlockScaledMma | .Fp8RowScaledCublasLt => 128u32,
+        .M5NaxInt8FullK | .M5NaxBf16SlcChunked | .Metal3Simd64x64 => 64u32,
+    }
+    let tile_n: u32 = match compute_mode {
+        .BlackwellTcgen05 => 256u32,
+        .Nvfp4BlockScaledMma | .Fp8RowScaledCublasLt => 128u32,
+        .M5NaxInt8FullK | .M5NaxBf16SlcChunked | .Metal3Simd64x64 => 64u32,
+    }
+    let tile_k: u32 = match compute_mode {
+        .M5NaxInt8FullK => eff_k,
+        .M5NaxBf16SlcChunked => if eff_k < 256u32 { eff_k } else { 256u32 },
+        .Metal3Simd64x64 => 32u32,
+        .BlackwellTcgen05 | .Nvfp4BlockScaledMma => 128u32,
+        .Fp8RowScaledCublasLt => 64u32,
+    }
+
+    let l2_slc_mib: u64 = match target {
+        .DgxSparkGb10 => 24u64,
+        .AppleMetal3 => 48u64,
+        .AppleM5Max => 64u64,
+        .NvidiaB200 => 126u64,
+        .AppleM5Ultra | .DgxStationGb300 | .NvidiaB300 | .RtxPro6000Blackwell => 128u64,
+    }
+    // Budget 75% of physical SLC/L2 so input/output BF16 activations + weight tiles stay cache-resident.
+    let cache_budget_bytes = (l2_slc_mib * 1_048_576u64 * 3u64) / 4u64
+    let weight_tile_bytes = (tile_n.to_u64() * tile_k.to_u64() * 2u64)
+    let act_bytes_per_tok = (eff_k.to_u64() + eff_n.to_u64()) * 2u64
+    let avail_for_act = if cache_budget_bytes > weight_tile_bytes {
+        cache_budget_bytes - weight_tile_bytes
+    } else {
+        cache_budget_bytes / 2u64
+    }
+    let raw_max_toks = if act_bytes_per_tok > 0u64 { avail_for_act / act_bytes_per_tok } else { 1024u64 }
+    let aligned_toks: u32 = if raw_max_toks < 64u64 {
+        64u32
+    } else if raw_max_toks > 8192u64 {
+        8192u32
+    } else {
+        ((raw_max_toks / 64u64) * 64u64).to_u32()
+    }
+    let chunk_toks = if eff_toks < aligned_toks { eff_toks } else { aligned_toks }
+    let ws_bytes = weight_tile_bytes + (chunk_toks.to_u64() * act_bytes_per_tok)
+
+    RooflinePrefillTilePlan {
+        compute_mode: compute_mode,
+        tile_m: tile_m,
+        tile_n: tile_n,
+        tile_k: tile_k,
+        slc_or_l2_chunk_tokens: chunk_toks,
+        working_set_bytes: ws_bytes,
+        fits_slc_or_l2: ws_bytes <= (l2_slc_mib * 1_048_576u64),
     }
 }

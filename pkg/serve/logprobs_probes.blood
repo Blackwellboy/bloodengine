@@ -1,0 +1,820 @@
+namespace bloodengine.serve
+
+pub const MAX_TOP_LOGPROBS: u32 = 20u32
+pub const CLAMPED_NONFINITE_LOGPROB_FLOOR: f64 = -1000.0
+
+/// One `(token_id, logprob)` candidate selected by `select_top_logprobs` (`K <= 20`).
+@derive(Copy, Show, std.Json)
+pub struct TopLogprobItem {
+    pub token_id: i32,
+    pub logprob: f64,
+}
+
+/// Unified 4-Door token logprob summary (`OpenAI Chat`, `OpenAI Responses`, `OpenAI Completions`, `Anthropic`).
+@derive(Show, std.Json)
+pub struct DoorTokenLogprob {
+    pub door_tag: str,
+    pub sampled_token_id: i32,
+    pub sampled_logprob: f64,
+    pub top_alternatives: Vec<TopLogprobItem>,
+}
+
+/// Two-pass numerically stable `f64` log-softmax with `std.simd.f32x8` max-scan acceleration
+/// (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)`!).
+///
+/// - Returns `false` if `logits` is empty, `out_logprobs.len() < logits.len()`, or ALL logits are `NaN`/`+-Inf`.
+/// - Individual `-Inf` or `NaN` masked logits are clamped cleanly to a finite negative floor (`<= -1000.0`)
+///   so `exp(clamped) == 0.0` exact in IEEE-754 `f64` and JSON serialization across all 4 API doors never traps!
+pub fn compute_log_softmax_f64(logits: [f32], mut out_logprobs: [f64]) -> bool {
+    let n = logits.len()
+    if n == 0u64 || out_logprobs.len() < n {
+        return false
+    }
+
+    let max_f32_v = std.simd.f32x8.splat(std.f32.MAX)
+    let vec_max = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+    let vec_min = std.simd.f32x8.splat(std.f32.INFINITY)
+    let has_vec_finite = false
+
+    let scalar_max: f32 = std.f32.NEG_INFINITY
+    let scalar_min: f32 = std.f32.INFINITY
+    let has_scalar_finite = false
+    let pos_inf_count: u64 = 0u64
+
+    // Pass 1: find exact max (and min) finite logit using 8-wide SIMD fast path, while tracking `+Inf`!
+    let i: u64 = 0
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(logits, i)
+        let ok_nan = v == v
+        let ok_inf = std.simd.f32x8.abs(v) <= max_f32_v
+        if std.simd.boolx8.all(ok_nan) && std.simd.boolx8.all(ok_inf) {
+            vec_max = std.simd.f32x8.max(vec_max, v)
+            vec_min = std.simd.f32x8.min(vec_min, v)
+            has_vec_finite = true
+        } else {
+            let k: u64 = 0
+            while k < 8u64 {
+                let x = logits[i + k]
+                if x == std.f32.INFINITY {
+                    pos_inf_count += 1u64
+                } else if std.f32.is_finite(x) {
+                    if x > scalar_max { scalar_max = x }
+                    if x < scalar_min { scalar_min = x }
+                    has_scalar_finite = true
+                }
+                k += 1
+            }
+        }
+        i += 8u64
+    }
+    while i < n {
+        let x = logits[i]
+        if x == std.f32.INFINITY {
+            pos_inf_count += 1u64
+        } else if std.f32.is_finite(x) {
+            if x > scalar_max { scalar_max = x }
+            if x < scalar_min { scalar_min = x }
+            has_scalar_finite = true
+        }
+        i += 1
+    }
+
+    // Exact mathematical limit when K >= 1 logits are `+Inf`: uniform 1/K mass across `+Inf` tokens!
+    if pos_inf_count > 0u64 {
+        let inf_lp = -std.f64.ln(pos_inf_count.to_f64())
+        let p: u64 = 0u64
+        while p < n {
+            out_logprobs[p] = if logits[p] == std.f32.INFINITY {
+                inf_lp
+            } else {
+                CLAMPED_NONFINITE_LOGPROB_FLOOR
+            }
+            p += 1u64
+        }
+        return true
+    }
+
+    if !has_vec_finite && !has_scalar_finite {
+        return false
+    }
+
+    let max_f32: f32 = if has_vec_finite && has_scalar_finite {
+        let vm = std.simd.f32x8.reduce_max(vec_max)
+        if vm > scalar_max { vm } else { scalar_max }
+    } else if has_vec_finite {
+        std.simd.f32x8.reduce_max(vec_max)
+    } else {
+        scalar_max
+    }
+
+    let min_f32: f32 = if has_vec_finite && has_scalar_finite {
+        let vn = std.simd.f32x8.reduce_min(vec_min)
+        if vn < scalar_min { vn } else { scalar_min }
+    } else if has_vec_finite {
+        std.simd.f32x8.reduce_min(vec_min)
+    } else {
+        scalar_min
+    }
+
+    let max_val = max_f32.to_f64()
+
+    // Pass 2a: accumulate exact f64 partition sum exp(logit - max_val).
+    let sum_exp: f64 = 0.0
+    let j: u64 = 0
+    while j < n {
+        let x = logits[j]
+        if std.f32.is_finite(x) {
+            sum_exp = sum_exp + std.f64.exp(x.to_f64() - max_val)
+        }
+        j += 1
+    }
+    if sum_exp <= 0.0 || !std.f64.is_finite(sum_exp) {
+        return false
+    }
+
+    let log_z = max_val + std.f64.ln(sum_exp)
+    let min_finite_lp = min_f32.to_f64() - log_z
+    let nonfinite_clamp = if (min_finite_lp - 1000.0) < CLAMPED_NONFINITE_LOGPROB_FLOOR {
+        min_finite_lp - 1000.0
+    } else {
+        CLAMPED_NONFINITE_LOGPROB_FLOOR
+    }
+
+    // Pass 2b: emit exact logprobs and clamp individual NaN/-Inf/+Inf entries cleanly.
+    let m: u64 = 0
+    while m < n {
+        let x = logits[m]
+        if std.f32.is_finite(x) {
+            out_logprobs[m] = x.to_f64() - log_z
+        } else {
+            out_logprobs[m] = nonfinite_clamp
+        }
+        m += 1
+    }
+    true
+}
+
+/// Zero-allocation K-best `top_logprobs` selector (`K <= 20`) via fixed slice insertion sort
+/// (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)`!).
+pub fn select_top_logprobs(
+    logprobs: [f64],
+    k: u32,
+    mut out_top: [TopLogprobItem],
+) -> u32 {
+    let cap_k = if k > MAX_TOP_LOGPROBS { MAX_TOP_LOGPROBS } else { k }
+    let eff_k_u64 = if cap_k.to_u64() < out_top.len() { cap_k.to_u64() } else { out_top.len() }
+    if eff_k_u64 == 0u64 || logprobs.is_empty() {
+        return 0u32
+    }
+
+    let filled: u64 = 0
+    let i: u64 = 0
+    while i < logprobs.len() {
+        let lp = logprobs[i]
+        let tid = i.to_i32()
+        if filled < eff_k_u64 || lp > out_top[filled - 1u64].logprob {
+            let pos = if filled < eff_k_u64 {
+                filled
+            } else {
+                eff_k_u64 - 1u64
+            }
+            if filled < eff_k_u64 {
+                filled += 1u64
+            }
+            while pos > 0u64 && lp > out_top[pos - 1u64].logprob {
+                out_top[pos] = out_top[pos - 1u64]
+                pos -= 1u64
+            }
+            out_top[pos] = TopLogprobItem { token_id: tid, logprob: lp }
+        }
+        i += 1
+    }
+    filled.to_u32()
+}
+
+/// Format a unified 4-Door token logprob record for `sampled_token_id` and `top_k <= 20`.
+pub fn build_door_token_logprob(
+    door: ApiDoor,
+    logprobs: [f64],
+    sampled_token_id: i32,
+    top_k: u32,
+) -> DoorTokenLogprob {
+    let tag = match door {
+        .OpenAiChatCompletions => "chat.completions",
+        .OpenAiResponses => "responses",
+        .OpenAiCompletions => "completions",
+        .AnthropicMessages => "messages",
+    }
+    let sampled_lp = if sampled_token_id >= 0i32 && sampled_token_id.to_u64() < logprobs.len() {
+        logprobs[sampled_token_id.to_u64()]
+    } else {
+        CLAMPED_NONFINITE_LOGPROB_FLOOR
+    }
+    let cap = if top_k > MAX_TOP_LOGPROBS { MAX_TOP_LOGPROBS } else { top_k }
+    let scratch: Vec<TopLogprobItem> = Vec.filled(
+        cap.to_u64(),
+        TopLogprobItem { token_id: 0i32, logprob: CLAMPED_NONFINITE_LOGPROB_FLOOR },
+    )
+    let got = select_top_logprobs(logprobs, cap, mut scratch)
+    DoorTokenLogprob {
+        door_tag: tag,
+        sampled_token_id: sampled_token_id,
+        sampled_logprob: sampled_lp,
+        top_alternatives: scratch.slice(0u64, got.to_u64()),
+    }
+}
+
+/// Read-only probability mass breakdown across next-token semantic classes (`0` allocs, `0` KV/RNG mutation).
+@derive(Copy, Show)
+pub struct NextTokenClassProbe {
+    pub tool_call_mass: f64,
+    pub reasoning_mass: f64,
+    pub eos_mass: f64,
+    pub target_set_mass: f64,
+    pub plain_text_mass: f64,
+}
+
+@inline
+priv fn contains_token_prefix(ids: [i32], limit: u64, tok: i32) -> bool {
+    let i: u64 = 0
+    while i < limit {
+        if ids[i] == tok {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+@inline
+priv fn contains_token_any(ids: [i32], tok: i32) -> bool {
+    contains_token_prefix(ids, ids.len(), tok)
+}
+
+@inline
+priv fn clamp_prob(m: f64) -> f64 {
+    if !std.f64.is_finite(m) || m <= 0.0 {
+        return 0.0
+    }
+    if m >= 1.0 {
+        return 1.0
+    }
+    m
+}
+
+@inline
+priv fn sum_dedup_prob_mass(logprobs: [f64], ids: [i32]) -> f64 {
+    let vlen = logprobs.len()
+    let acc: f64 = 0.0
+    let i: u64 = 0
+    while i < ids.len() {
+        let tid = ids[i]
+        if tid >= 0i32 && tid.to_u64() < vlen && !contains_token_prefix(ids, i, tid) {
+            acc = acc + std.f64.exp(logprobs[tid.to_u64()])
+        }
+        i += 1
+    }
+    clamp_prob(acc)
+}
+
+/// Read-only next-token class probability mass probe (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)`!).
+/// Sums exact `exp(logprob)` across deduplicated `tool_call_start_ids`, `reasoning_start_ids`,
+/// `eos_ids`, and arbitrary `target_ids` without mutating KV state, logits, or RNG.
+pub fn probe_next_token_classes(
+    logprobs: [f64],
+    tool_call_start_ids: [i32],
+    reasoning_start_ids: [i32],
+    eos_ids: [i32],
+    target_ids: [i32],
+) -> NextTokenClassProbe {
+    let tool_m = sum_dedup_prob_mass(logprobs, tool_call_start_ids)
+    let reason_m = sum_dedup_prob_mass(logprobs, reasoning_start_ids)
+    let eos_m = sum_dedup_prob_mass(logprobs, eos_ids)
+    let target_m = sum_dedup_prob_mass(logprobs, target_ids)
+
+    // Compute exact deduplicated union mass of (tool_call U reasoning U eos) so overlapping IDs
+    // are never double-subtracted when computing `plain_text_mass`.
+    let vlen = logprobs.len()
+    let special_union = tool_m
+    let i: u64 = 0
+    while i < reasoning_start_ids.len() {
+        let tid = reasoning_start_ids[i]
+        if tid >= 0i32
+            && tid.to_u64() < vlen
+            && !contains_token_prefix(reasoning_start_ids, i, tid)
+            && !contains_token_any(tool_call_start_ids, tid)
+        {
+            special_union = special_union + std.f64.exp(logprobs[tid.to_u64()])
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < eos_ids.len() {
+        let tid = eos_ids[j]
+        if tid >= 0i32
+            && tid.to_u64() < vlen
+            && !contains_token_prefix(eos_ids, j, tid)
+            && !contains_token_any(tool_call_start_ids, tid)
+            && !contains_token_any(reasoning_start_ids, tid)
+        {
+            special_union = special_union + std.f64.exp(logprobs[tid.to_u64()])
+        }
+        j += 1
+    }
+    let plain_m = clamp_prob(1.0 - clamp_prob(special_union))
+
+    NextTokenClassProbe {
+        tool_call_mass: tool_m,
+        reasoning_mass: reason_m,
+        eos_mass: eos_m,
+        target_set_mass: target_m,
+        plain_text_mass: plain_m,
+    }
+}
+
+pub const DEFAULT_MAX_BOOST_CAP: f64 = 16.0
+
+/// Flat `@derive(Copy)` node inside `ChoiceTrie`.
+/// Outgoing edges live in `ChoiceTrie.edge_tokens[edge_start .. edge_start + edge_len]` sorted
+/// strictly by `token_id` ascending, making the entire radix trie 0-ULP permutation-invariant!
+@derive(Copy, Show)
+pub struct ChoiceTrieNode {
+    pub edge_start: u32,
+    pub edge_len: u32,
+    pub terminal_prior: f64,
+    pub has_terminal_choice: bool,
+    pub static_h: f64,
+    pub subtree_choice_count: u32,
+}
+
+priv struct TempBuildNode {
+    toks: Vec<i32>,
+    kids: Vec<u32>,
+    terminal_prior: f64,
+    has_terminal: bool,
+}
+
+/// Arena-backed permutation-invariant multi-token candidate choice radix trie (`0` allocs per decode step!).
+pub struct ChoiceTrie {
+    pub nodes: Vec<ChoiceTrieNode>,
+    pub edge_tokens: Vec<i32>,
+    pub edge_children: Vec<u32>,
+    pub max_boost_cap: f64,
+}
+
+priv fn sanitize_prior(raw_w: f64, cap: f64) -> f64 {
+    if !std.f64.is_finite(raw_w) || raw_w <= 1.0e-6 {
+        return 1.0e-6
+    }
+    if raw_w > cap {
+        return cap
+    }
+    raw_w
+}
+
+/// Build a canonical, permutation-invariant `ChoiceTrie` once at request setup.
+///
+/// Every node's outgoing edges are maintained sorted by `token_id` ascending AND flattened in
+/// canonical sorted-edge BFS order, so ANY permutation of `(choices, priors)` constructs the
+/// exact bit-for-bit identical `ChoiceTrie` (`0-ULP` float identity!).
+pub fn ChoiceTrie.build(
+    choices: [Vec<i32>],
+    priors: [f64],
+    max_boost_cap: f64,
+) -> ChoiceTrie {
+    let cap = if !std.f64.is_finite(max_boost_cap) || max_boost_cap <= 0.0 {
+        DEFAULT_MAX_BOOST_CAP
+    } else {
+        max_boost_cap
+    }
+
+    let tmp: Vec<TempBuildNode> = [
+        TempBuildNode {
+            toks: [],
+            kids: [],
+            terminal_prior: 0.0,
+            has_terminal: false,
+        },
+    ]
+
+    let c_idx: u64 = 0
+    while c_idx < choices.len() {
+        let seq = choices[c_idx]
+        if !seq.is_empty() {
+            let raw_w = if c_idx < priors.len() { priors[c_idx] } else { 1.0 }
+            let w = sanitize_prior(raw_w, cap)
+            let cur: u64 = 0
+            let s: u64 = 0
+            while s < seq.len() {
+                let tok = seq[s]
+                // Binary/linear locate `tok` in sorted `tmp[cur].toks`
+                let e_len = tmp[cur].toks.len()
+                let pos: u64 = 0
+                let found = false
+                while pos < e_len {
+                    let et = tmp[cur].toks[pos]
+                    if et == tok {
+                        found = true
+                        break
+                    }
+                    if et > tok {
+                        break
+                    }
+                    pos += 1
+                }
+                if found {
+                    cur = tmp[cur].kids[pos].to_u64()
+                } else {
+                    let new_id = tmp.len().to_u32()
+                    tmp[cur].toks.push(tok)
+                    tmp[cur].kids.push(new_id)
+                    // Shift inserted edge left into sorted `pos`
+                    let sh = tmp[cur].toks.len() - 1u64
+                    while sh > pos {
+                        tmp[cur].toks[sh] = tmp[cur].toks[sh - 1u64]
+                        tmp[cur].kids[sh] = tmp[cur].kids[sh - 1u64]
+                        sh -= 1u64
+                    }
+                    tmp[cur].toks[pos] = tok
+                    tmp[cur].kids[pos] = new_id
+                    tmp.push(TempBuildNode {
+                        toks: [],
+                        kids: [],
+                        terminal_prior: 0.0,
+                        has_terminal: false,
+                    })
+                    cur = new_id.to_u64()
+                }
+                s += 1
+            }
+            // Combine duplicate choices additively (clamped by `cap`) so duplicate insertion order is also invariant.
+            let combined = if tmp[cur].has_terminal {
+                sanitize_prior(tmp[cur].terminal_prior + w, cap)
+            } else {
+                w
+            }
+            tmp[cur].terminal_prior = combined
+            tmp[cur].has_terminal = true
+        }
+        c_idx += 1
+    }
+
+    // Canonical BFS remap from root (0) following sorted `toks` so node IDs satisfy `parent < child`
+    // AND are 100% invariant under every permutation of `choices`!
+    let bfs_order: Vec<u32> = [0u32]
+    let old_to_new: Vec<u32> = Vec.filled(tmp.len(), 0u32)
+    let q_head: u64 = 0
+    while q_head < bfs_order.len() {
+        let old_u = bfs_order[q_head].to_u64()
+        let e: u64 = 0
+        while e < tmp[old_u].kids.len() {
+            let old_child = tmp[old_u].kids[e]
+            let new_child = bfs_order.len().to_u32()
+            old_to_new[old_child.to_u64()] = new_child
+            bfs_order.push(old_child)
+            e += 1
+        }
+        q_head += 1
+    }
+
+    let flat_nodes: Vec<ChoiceTrieNode> = Vec.with_capacity(bfs_order.len())
+    let flat_toks: Vec<i32> = []
+    let flat_kids: Vec<u32> = []
+
+    let ni: u64 = 0
+    while ni < bfs_order.len() {
+        let old_u = bfs_order[ni].to_u64()
+        let estart = flat_toks.len().to_u32()
+        let elen = tmp[old_u].toks.len().to_u32()
+        let e: u64 = 0
+        while e < tmp[old_u].toks.len() {
+            flat_toks.push(tmp[old_u].toks[e])
+            flat_kids.push(old_to_new[tmp[old_u].kids[e].to_u64()])
+            e += 1
+        }
+        flat_nodes.push(ChoiceTrieNode {
+            edge_start: estart,
+            edge_len: elen,
+            terminal_prior: tmp[old_u].terminal_prior,
+            has_terminal_choice: tmp[old_u].has_terminal,
+            static_h: 1.0,
+            subtree_choice_count: 0u32,
+        })
+        ni += 1
+    }
+
+    // Topological bottom-up pass (`parent < child`) computing convex subtree-mean `static_h`:
+    // Notice when all choices have uniform prior `w`, `static_h == w` at EVERY node in the trie!
+    let rev = flat_nodes.len()
+    while rev > 0u64 {
+        rev -= 1u64
+        let nd = flat_nodes[rev]
+        let sum_w: f64 = if nd.has_terminal_choice { nd.terminal_prior } else { 0.0 }
+        let cnt: u32 = if nd.has_terminal_choice { 1u32 } else { 0u32 }
+        let es = nd.edge_start.to_u64()
+        let ee = es + nd.edge_len.to_u64()
+        let k = es
+        while k < ee {
+            let child_idx = flat_kids[k].to_u64()
+            let child_nd = flat_nodes[child_idx]
+            sum_w = sum_w + (child_nd.static_h * child_nd.subtree_choice_count.to_f64())
+            cnt += child_nd.subtree_choice_count
+            k += 1u64
+        }
+        flat_nodes[rev].subtree_choice_count = cnt
+        flat_nodes[rev].static_h = if cnt > 0u32 { sum_w / cnt.to_f64() } else { 1.0 }
+    }
+
+    ChoiceTrie {
+        nodes: flat_nodes,
+        edge_tokens: flat_toks,
+        edge_children: flat_kids,
+        max_boost_cap: cap,
+    }
+}
+
+/// O(log(degree)) zero-allocation trie transition from `node_idx` on `token_id`.
+@inline
+pub fn ChoiceTrie.advance(trie: ChoiceTrie, node_idx: u32, token_id: i32) -> Option<u32> {
+    if node_idx.to_u64() >= trie.nodes.len() {
+        return .None
+    }
+    let nd = trie.nodes[node_idx.to_u64()]
+    let lo = nd.edge_start.to_u64()
+    let hi = lo + nd.edge_len.to_u64()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let mt = trie.edge_tokens[mid]
+        if mt == token_id {
+            return .Some(trie.edge_children[mid])
+        }
+        if mt < token_id {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Score a single multi-token sequence `choice_tokens` against flat per-node `[num_nodes * vocab_size]`
+/// logprobs (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)`!).
+@inline
+pub fn ChoiceTrie.score_sequence_logprob(
+    trie: ChoiceTrie,
+    choice_tokens: [i32],
+    flat_node_logprobs: [f64],
+    vocab_size: u32,
+) -> Option<f64> {
+    if choice_tokens.is_empty() || vocab_size == 0u32 {
+        return .None
+    }
+    let v_u64 = vocab_size.to_u64()
+    let cur: u32 = 0u32
+    let total_lp: f64 = 0.0
+    let i: u64 = 0
+    while i < choice_tokens.len() {
+        let tok = choice_tokens[i]
+        if tok < 0i32 || tok.to_u64() >= v_u64 {
+            return .None
+        }
+        let base = cur.to_u64() * v_u64 + tok.to_u64()
+        if base >= flat_node_logprobs.len() {
+            return .None
+        }
+        total_lp = total_lp + flat_node_logprobs[base]
+        let .Some(nxt) = trie.advance(cur, tok) else {
+            return .None
+        }
+        cur = nxt
+        i += 1
+    }
+    .Some(total_lp)
+}
+
+/// Exact bottom-up Doob `h`-transform backward trie spreader across all nodes in `ChoiceTrie`
+/// given per-node logprob distributions `flat_node_logprobs` (`[num_nodes * vocab_size]`),
+/// executing in topological reverse-BFS order with **`0` heap allocations and `0` recursion**!
+///
+/// Satisfies exact telescoping Doob harmonic consistency:
+/// `h(u) = (1 - sum_{t in Edges(u)} P_u(t)) * 1.0 + sum_{t in Edges(u)} P_u(t) * h(child(u, t))`
+/// (or pure conditional normalization on the trie when `allow_off_trie == false`).
+pub fn spread_doob_potentials_backward(
+    trie: ChoiceTrie,
+    flat_node_logprobs: [f64],
+    vocab_size: u32,
+    allow_off_trie: bool,
+    mut out_h: [f64],
+) -> bool {
+    let num_nodes = trie.nodes.len()
+    let v_u64 = vocab_size.to_u64()
+    if num_nodes == 0u64 || out_h.len() < num_nodes || flat_node_logprobs.len() < (num_nodes * v_u64) {
+        return false
+    }
+
+    let u = num_nodes
+    while u > 0u64 {
+        u -= 1u64
+        let nd = trie.nodes[u]
+        if nd.edge_len == 0u32 {
+            out_h[u] = if nd.has_terminal_choice { nd.terminal_prior } else { 1.0 }
+        } else {
+            let row_base = u * v_u64
+            let es = nd.edge_start.to_u64()
+            let ee = es + nd.edge_len.to_u64()
+            let edge_mass: f64 = 0.0
+            let weighted_h: f64 = 0.0
+            let k = es
+            while k < ee {
+                let tok = trie.edge_tokens[k]
+                let child = trie.edge_children[k].to_u64()
+                if tok >= 0i32 && tok.to_u64() < v_u64 {
+                    let p = std.f64.exp(flat_node_logprobs[row_base + tok.to_u64()])
+                    edge_mass = edge_mass + p
+                    weighted_h = weighted_h + (p * out_h[child])
+                }
+                k += 1u64
+            }
+            let h_val: f64 = if allow_off_trie {
+                let rem = if 1.0 > edge_mass { 1.0 - edge_mass } else { 0.0 }
+                let rem_w = if nd.has_terminal_choice { nd.terminal_prior } else { 1.0 }
+                (rem * rem_w) + weighted_h
+            } else if edge_mass > 1.0e-300 {
+                weighted_h / edge_mass
+            } else {
+                nd.static_h
+            }
+            out_h[u] = if h_val > 1.0e-300 { h_val } else { 1.0e-300 }
+        }
+    }
+    true
+}
+
+/// Summary of a single decode-step Doob `h`-transform evaluation at `active_node`.
+@derive(Copy, Show)
+pub struct DoobStepResult {
+    pub active_node: u32,
+    pub edge_count: u32,
+    pub h_node: f64,
+    pub log_h_node: f64,
+    pub off_trie_delta: f64,
+}
+
+@inline
+priv fn clamp_delta(d: f64, max_abs: f64) -> f64 {
+    if d < (-max_abs) {
+        return -max_abs
+    }
+    if d > max_abs {
+        return max_abs
+    }
+    d
+}
+
+/// Compute exact Doob `h`-transform log-logit deltas at `active_node` given current step `logprobs`:
+/// `delta(tok) = clamp(ln(h(child(u, tok))) - ln(h(u)), -max_log_delta, +max_log_delta)`.
+///
+/// If `opt_spread_h` has length `>= trie.nodes.len()`, uses exact backward-spread potentials `opt_spread_h`;
+/// otherwise uses each child's precomputed convex subtree potential `static_h`.
+/// Executes in O(degree(active_node)) with **`0` heap allocations and `0` buffer copies**!
+pub fn compute_doob_step_deltas(
+    trie: ChoiceTrie,
+    active_node: u32,
+    logprobs: [f64],
+    opt_spread_h: [f64],
+    allow_off_trie: bool,
+    max_log_delta: f64,
+    mut out_edge_tokens: [i32],
+    mut out_edge_deltas: [f64],
+) -> DoobStepResult {
+    if active_node.to_u64() >= trie.nodes.len() {
+        return DoobStepResult {
+            active_node: active_node,
+            edge_count: 0u32,
+            h_node: 1.0,
+            log_h_node: 0.0,
+            off_trie_delta: 0.0,
+        }
+    }
+
+    let eff_cap = if max_log_delta > 0.0 && std.f64.is_finite(max_log_delta) { max_log_delta } else { 10.0 }
+    let use_spread = opt_spread_h.len() >= trie.nodes.len()
+    let nd = trie.nodes[active_node.to_u64()]
+    let es = nd.edge_start.to_u64()
+    let ee = es + nd.edge_len.to_u64()
+    let vlen = logprobs.len()
+
+    let edge_mass: f64 = 0.0
+    let weighted_h: f64 = 0.0
+    let k = es
+    while k < ee {
+        let tok = trie.edge_tokens[k]
+        let child = trie.edge_children[k].to_u64()
+        let hc = if use_spread { opt_spread_h[child] } else { trie.nodes[child].static_h }
+        if tok >= 0i32 && tok.to_u64() < vlen {
+            let p = std.f64.exp(logprobs[tok.to_u64()])
+            edge_mass = edge_mass + p
+            weighted_h = weighted_h + (p * hc)
+        }
+        k += 1u64
+    }
+
+    let h_u: f64 = if use_spread && opt_spread_h[active_node.to_u64()] > 1.0e-300 {
+        opt_spread_h[active_node.to_u64()]
+    } else if allow_off_trie {
+        let rem = if 1.0 > edge_mass { 1.0 - edge_mass } else { 0.0 }
+        let rem_w = if nd.has_terminal_choice { nd.terminal_prior } else { 1.0 }
+        let raw_h = (rem * rem_w) + weighted_h
+        if raw_h > 1.0e-300 { raw_h } else { 1.0e-300 }
+    } else if edge_mass > 1.0e-300 {
+        weighted_h / edge_mass
+    } else {
+        nd.static_h
+    }
+
+    let log_h_u = std.f64.ln(h_u)
+    let out_cap = if out_edge_tokens.len() < out_edge_deltas.len() {
+        out_edge_tokens.len()
+    } else {
+        out_edge_deltas.len()
+    }
+    let written: u64 = 0
+    let m = es
+    while m < ee && written < out_cap {
+        let tok = trie.edge_tokens[m]
+        let child = trie.edge_children[m].to_u64()
+        let hc = if use_spread { opt_spread_h[child] } else { trie.nodes[child].static_h }
+        let safe_hc = if hc > 1.0e-300 { hc } else { 1.0e-300 }
+        let raw_d = std.f64.ln(safe_hc) - log_h_u
+        out_edge_tokens[written] = tok
+        out_edge_deltas[written] = clamp_delta(raw_d, eff_cap)
+        written += 1u64
+        m += 1u64
+    }
+
+    let rem_w = if nd.has_terminal_choice { nd.terminal_prior } else { 1.0 }
+    let off_d = clamp_delta(std.f64.ln(rem_w) - log_h_u, eff_cap)
+
+    DoobStepResult {
+        active_node: active_node,
+        edge_count: written.to_u32(),
+        h_node: h_u,
+        log_h_node: log_h_u,
+        off_trie_delta: off_d,
+    }
+}
+
+/// Apply Doob `h`-transform log-logit deltas directly in-place onto `logits` (`0` heap allocs!).
+/// Notice that adding `off_trie_delta` to all tokens and `(edge_delta - off_trie_delta)` to trie
+/// edge tokens produces exact normalized Doob log-probabilities while preserving softmax invariance!
+pub fn apply_doob_choice_prior_in_place(
+    trie: ChoiceTrie,
+    active_node: u32,
+    logprobs: [f64],
+    opt_spread_h: [f64],
+    allow_off_trie: bool,
+    max_log_delta: f64,
+    mut scratch_edge_tokens: [i32],
+    mut scratch_edge_deltas: [f64],
+    mut logits: [f32],
+) -> DoobStepResult {
+    let step = compute_doob_step_deltas(
+        trie,
+        active_node,
+        logprobs,
+        opt_spread_h,
+        allow_off_trie,
+        max_log_delta,
+        mut scratch_edge_tokens,
+        mut scratch_edge_deltas,
+    )
+    if step.edge_count == 0u32 {
+        return step
+    }
+
+    // Shift all finite logits by `off_trie_delta`, then overwrite the `edge_count` trie edges with
+    // their exact `edge_delta` so `logit'[tok] = logit[tok] + delta(tok)` holds everywhere!
+    let off_f32 = step.off_trie_delta.to_f32()
+    let i: u64 = 0
+    while i < logits.len() {
+        if std.f32.is_finite(logits[i]) {
+            logits[i] = logits[i] + off_f32
+        }
+        i += 1
+    }
+
+    let e: u64 = 0
+    let ec = step.edge_count.to_u64()
+    while e < ec {
+        let tok = scratch_edge_tokens[e]
+        if tok >= 0i32 && tok.to_u64() < logits.len() {
+            let idx = tok.to_u64()
+            if std.f32.is_finite(logits[idx]) {
+                logits[idx] = logits[idx] - off_f32 + scratch_edge_deltas[e].to_f32()
+            }
+        }
+        e += 1
+    }
+
+    step
+}

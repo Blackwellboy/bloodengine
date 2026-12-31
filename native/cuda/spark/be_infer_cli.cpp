@@ -31,10 +31,12 @@ static std::vector<int32_t> parse_ids_csv(const char* s) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s --model <path> [--mode gen|embed|vision|batch] [--ids 1,2,3] [--gen 32] [--kv fp8|bf16|tq4] [--bf12] [--graph 0|1] [--dio 0|1] [--spec 0|1] [--ssd-prefix path] [--batch 8] [--tp 2 --rank 0|1 --port 29520 --peer ip]\n", argv[0]);
+        fprintf(stderr, "Usage: %s --model <path> [--mode gen|embed|vision|batch] [--ids 1,2,3] [--prompt-len N] [--gen 32] [--kv fp8|bf16|tq4] [--bf12] [--graph 0|1] [--dio 0|1] [--spec 0|1] [--spec-parity] [--draft-dir path] [--draft-k K] [--engram-dir path] [--profile-ms] [--replay] [--ssd-prefix path] [--batch 8] [--tp 2 --rank 0|1 --port 29520 --peer ip]\n", argv[0]);
         return 2;
     }
     be_engine_opts_t opts{};
+    opts.struct_size = static_cast<uint32_t>(sizeof(be_engine_opts_t));
+    opts.abi_version = BE_SPARK_ENGINE_OPTS_ABI_VERSION;
     opts.kv_mode = BE_KV_FP8_DEFAULT;
     opts.weight_mode = BE_WEIGHT_NATIVE;
     opts.max_seq_len = 2048;
@@ -47,9 +49,12 @@ int main(int argc, char** argv) {
 
     std::string mode = "gen";
     std::string ids_str = "1,15043,29892,920,526,366,29973";
+    uint32_t prompt_len_synth = 0;
     uint32_t gen_n = 32;
     int32_t eos_id = -1;
     uint32_t spec_on = 0;
+    uint32_t spec_parity = 0;
+    uint32_t replay_test = 0;
     std::string ssd_prefix;
     std::string engram_bench_path;
     uint32_t engram_vram = 0;
@@ -62,6 +67,7 @@ int main(int argc, char** argv) {
         if (a == "--model") opts.model_path = next();
         else if (a == "--mode") mode = next();
         else if (a == "--ids") ids_str = next();
+        else if (a == "--prompt-len") prompt_len_synth = static_cast<uint32_t>(atoi(next()));
         else if (a == "--gen") gen_n = static_cast<uint32_t>(atoi(next()));
         else if (a == "--eos") eos_id = atoi(next());
         else if (a == "--kv") {
@@ -74,6 +80,12 @@ int main(int argc, char** argv) {
         else if (a == "--graph") opts.use_cuda_graph = static_cast<uint32_t>(atoi(next()));
         else if (a == "--dio") opts.use_direct_io = static_cast<uint32_t>(atoi(next()));
         else if (a == "--spec") spec_on = static_cast<uint32_t>(atoi(next()));
+        else if (a == "--spec-parity") spec_parity = 1;
+        else if (a == "--draft-dir") opts.draft_path = next();
+        else if (a == "--draft-k") opts.draft_k = static_cast<uint32_t>(atoi(next()));
+        else if (a == "--engram-dir") opts.engram_dir = next();
+        else if (a == "--profile-ms") opts.profile_ms = 1;
+        else if (a == "--replay") replay_test = 1;
         else if (a == "--ssd-prefix") ssd_prefix = next();
         else if (a == "--ssd-cache-dir") opts.ssd_cache_dir = next();
         else if (a == "--ssd-cache-mb") opts.ssd_cache_mb = static_cast<uint32_t>(atoi(next()));
@@ -87,6 +99,9 @@ int main(int argc, char** argv) {
         else if (a == "--selftest-codecs") selftest_codecs = 1;
         else if (a == "--engram-bench") engram_bench_path = next();
         else if (a == "--engram-vram") engram_vram = 1;
+    }
+    if (prompt_len_synth > 0 && opts.max_seq_len < prompt_len_synth + gen_n + 64u) {
+        opts.max_seq_len = prompt_len_synth + gen_n + 64u;
     }
 
     if (selftest_codecs) {
@@ -116,6 +131,23 @@ int main(int argc, char** argv) {
            info.load_ms, info.page_cache_delta_mb);
 
     std::vector<int32_t> ids = parse_ids_csv(ids_str.c_str());
+    if (prompt_len_synth > 0) {
+        std::vector<int32_t> seed = ids;
+        if (seed.empty()) seed = { 100, 1024, 2048, 4096 };
+        const uint32_t vmax = (info.vocab_size > 2048u) ? (info.vocab_size / 2u) : (info.vocab_size > 16u ? info.vocab_size - 8u : 16u);
+        ids.resize(prompt_len_synth);
+        for (uint32_t i = 0; i < prompt_len_synth; ++i) {
+            if (i < seed.size() && static_cast<uint32_t>(seed[i]) < info.vocab_size) {
+                ids[i] = seed[i];
+            } else {
+                /* Deterministic multi-clause token stream with natural N-gram repeats */
+                uint32_t phrase_pos = i % 64u;
+                uint32_t clause_id  = (i / 64u) % 7u;
+                uint32_t h = (phrase_pos * 2654435761u) ^ (clause_id * 40503u) ^ 0x9E37u;
+                ids[i] = static_cast<int32_t>(64u + (h % (vmax > 128u ? (vmax - 128u) : 8u)));
+            }
+        }
+    }
 
     if (mode == "embed") {
         std::vector<float> emb(info.hidden_size);
@@ -160,6 +192,51 @@ int main(int argc, char** argv) {
         printf("TOKENS=");
         for (uint32_t i = 0; i < out_n; ++i) printf("%s%d", i ? "," : "", out[i]);
         printf("\n");
+
+        if (replay_test) {
+            std::vector<int32_t> out2(gen_n + 16);
+            uint32_t out_n2 = 0;
+            be_gen_stats_t gs2{};
+            rc = be_engine_generate(eng, ids.data(), static_cast<uint32_t>(ids.size()), gen_n, eos_id,
+                                    spec_on, ssd_prefix.empty() ? nullptr : ssd_prefix.c_str(),
+                                    out2.data(), &out_n2, &gs2);
+            if (rc != BE_OK) { fprintf(stderr, "replay generate failed rc=%d\n", rc); be_engine_free(eng); return 1; }
+            int32_t first_diff = -1;
+            uint32_t cmp_n = (out_n < out_n2) ? out_n : out_n2;
+            for (uint32_t i = 0; i < cmp_n; ++i) {
+                if (out[i] != out2[i]) { first_diff = static_cast<int32_t>(i); break; }
+            }
+            if (first_diff < 0 && out_n != out_n2) first_diff = static_cast<int32_t>(cmp_n);
+            printf("REPLAY prompt=%u hit=%u gen=%u ttft=%.3fms dec=%.2f tok/s parity=%s diff=%d\n",
+                   gs2.prompt_tokens, gs2.prefix_hit_tokens, gs2.generated_tokens,
+                   gs2.ttft_ms, gs2.decode_tok_s, (first_diff < 0) ? "PASS" : "FAIL", first_diff);
+        }
+
+        if (spec_parity) {
+            const uint32_t alt_spec = spec_on ? 0u : 1u;
+            std::vector<int32_t> out_alt(gen_n + 16);
+            uint32_t out_alt_n = 0;
+            be_gen_stats_t gs_alt{};
+            rc = be_engine_generate(eng, ids.data(), static_cast<uint32_t>(ids.size()), gen_n, eos_id,
+                                    alt_spec, nullptr,
+                                    out_alt.data(), &out_alt_n, &gs_alt);
+            if (rc != BE_OK) { fprintf(stderr, "spec_parity generate failed rc=%d\n", rc); be_engine_free(eng); return 1; }
+            int32_t first_diff = -1;
+            uint32_t cmp_n = (out_n < out_alt_n) ? out_n : out_alt_n;
+            for (uint32_t i = 0; i < cmp_n; ++i) {
+                if (out[i] != out_alt[i]) { first_diff = static_cast<int32_t>(i); break; }
+            }
+            if (first_diff < 0 && out_n != out_alt_n) first_diff = static_cast<int32_t>(cmp_n);
+            const double ar_dps   = spec_on ? gs_alt.decode_tok_s : gs.decode_tok_s;
+            const double spec_dps = spec_on ? gs.decode_tok_s     : gs_alt.decode_tok_s;
+            const uint32_t acc    = spec_on ? gs.spec_accepted_tokens : gs_alt.spec_accepted_tokens;
+            const uint32_t drf    = spec_on ? gs.spec_draft_tokens    : gs_alt.spec_draft_tokens;
+            printf("SPEC_PARITY prompt=%u gen=%u ar_dec=%.2f tok/s spec_dec=%.2f tok/s speedup=%.2fx spec=%u/%u parity=%s diff=%d\n",
+                   gs.prompt_tokens, cmp_n, ar_dps, spec_dps,
+                   (ar_dps > 0.0) ? (spec_dps / ar_dps) : 0.0,
+                   acc, drf, (first_diff < 0) ? "PASS" : "FAIL", first_diff);
+            if (first_diff >= 0) { be_engine_free(eng); return 1; }
+        }
     }
 
     be_engine_free(eng);

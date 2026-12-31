@@ -214,8 +214,22 @@ pub fn parse_gguf_header(bytes: [u8]) -> GgufHeader fails { FormatError } {
     }
 }
 
-/// Read a GGUF file header from disk using `std.sys.Fs`.
+priv fn read_gguf_header_fd(fd: std.os.Fd) -> GgufHeader needs { std.sys.Fs } fails { std.sys.IoError, FormatError } {
+    let hdr24 = std.sys.Fs.read_exact_at(fd, 0u64, 24u64) catch {
+        err => {
+            if err.kind == .UnexpectedEof {
+                fail .TruncatedHeader
+            }
+            fail err
+        }
+    }
+    parse_gguf_header(hdr24)?
+}
+
+/// Read ONLY the 24-byte GGUF header prefix from disk via `pread` (`std.sys.Fs.read_exact_at`),
+/// never loading multi-gigabyte GGUF tensor payloads into host RAM!
 pub fn read_gguf_header(path: str) -> GgufHeader needs { std.sys.Fs } fails { std.sys.IoError, FormatError } {
-    let raw = std.sys.Fs.read(path)?
-    parse_gguf_header(raw)?
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    read_gguf_header_fd(fd)?
 }

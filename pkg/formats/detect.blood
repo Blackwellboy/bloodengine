@@ -10,6 +10,147 @@ pub struct ModuleScheme {
     pub weight_dtype: str,
 }
 
+/// Frontier generation architecture families resolved from model metadata and tensor signatures.
+@derive(Copy, Eq, Show)
+pub enum FrontierModelFamily {
+    /// Tencent Hy-4.1 / Hy-4.1-Flash (Super-iHC + DSA + SWA-512 + LatentMoE).
+    Hy41,
+    /// Ant Ling-3.3 (Kimi Delta Attention KDA + CSA/MLA + routed MoE).
+    Ling33Kda,
+    /// Zhipu GLM-5.4 (Loop-layer Dual-Bank SWA + DSA IndexShare).
+    Glm54,
+    /// OpenBMB MiniCPM-o-5.5 (Omnimodal Vision/Audio/Duplex-Speech + GQA).
+    MiniCpmO55,
+    /// IBM Granite-4.0 Hybrid (Mamba-2 SSD + GQA + shared/routed MLP).
+    Granite4Mamba2,
+    /// Moonshot Kimi-K3.1 (KDA linear delta + MLA + routed MoE).
+    KimiK31,
+    /// DeepSeek-V4 / V4.1 Multi-Head Latent Attention + Sparse DSA + Engram.
+    DeepSeekV4Mla,
+    /// Qwen3.5 / Qwen4 Hybrid Gated DeltaNet + QSA.
+    QwenHybridGdn,
+    /// Gemma-4 Sliding-Window + Global KV-Sharing + PLE.
+    Gemma4Hybrid,
+    /// Standard dense or MoE GQA decoder transformer.
+    StandardTransformer,
+}
+
+/// Map a resolved `FrontierModelFamily` onto the core execution `ArchFamily`.
+pub fn FrontierModelFamily.to_core_arch(family: FrontierModelFamily) -> bloodengine.core.ArchFamily {
+    match family {
+        .Hy41 => .HybridLatentMoe,
+        .Ling33Kda | .KimiK31 => .HybridKda,
+        .Glm54 => .LoopSparse,
+        .MiniCpmO55 | .StandardTransformer => .DecoderGqa,
+        .Granite4Mamba2 => .HybridMamba2,
+        .DeepSeekV4Mla => .DeepSeekMla,
+        .QwenHybridGdn => .HybridGdn,
+        .Gemma4Hybrid => .GemmaHybrid,
+    }
+}
+
+/// Detect frontier model family from `model_type` and `model_id` identifiers.
+pub fn detect_frontier_family_by_id(model_type: str, model_id: str) -> FrontierModelFamily {
+    let mt = std.text.ascii_lower_str(model_type)
+    let mid = std.text.ascii_lower_str(model_id)
+
+    if mt.contains("hy4_1") || mt.contains("hy41") || mt.contains("hy_4_1") || mt.contains("hy_v4")
+        || mid.contains("hy-4.1") || mid.contains("hy4.1") || mid.contains("hy_4_1") || mid.contains("hunyuan-4.1")
+    {
+        return .Hy41
+    }
+    if mt.contains("ling_3_3") || mt.contains("ling33") || mt.contains("bailing_3_3")
+        || mid.contains("ling-3.3") || mid.contains("ling3.3") || mid.contains("ling_3_3")
+    {
+        return .Ling33Kda
+    }
+    if mt.contains("glm5_4") || mt.contains("glm54") || mt.contains("glm_5_4")
+        || mid.contains("glm-5.4") || mid.contains("glm5.4") || mid.contains("glm_5_4")
+    {
+        return .Glm54
+    }
+    if mt.contains("minicpm_o") || mt.contains("minicpmo") || mt.contains("minicpm_o_5_5")
+        || mid.contains("minicpm-o-5.5") || mid.contains("minicpm-o-5") || mid.contains("minicpmo55")
+    {
+        return .MiniCpmO55
+    }
+    if mt.contains("granite4") || mt.contains("granite_4") || mt.contains("granitemoehybrid") || mt.contains("granite_mamba2")
+        || mid.contains("granite-4") || mid.contains("granite4")
+    {
+        return .Granite4Mamba2
+    }
+    if mt.contains("kimi_k3_1") || mt.contains("kimi_k3") || mt.contains("kimik3")
+        || mid.contains("kimi-k3.1") || mid.contains("kimi-k3") || mid.contains("kimik3.1")
+    {
+        return .KimiK31
+    }
+    if mt.contains("deepseek_v4") || mid.contains("deepseek-v4") {
+        return .DeepSeekV4Mla
+    }
+    if mt.contains("qwen3_5") || mt.contains("qwen4") || mid.contains("qwen3.5") || mid.contains("qwen4") {
+        return .QwenHybridGdn
+    }
+    if mt.contains("gemma4") || mid.contains("gemma-4") || mid.contains("gemma4") {
+        return .Gemma4Hybrid
+    }
+    .StandardTransformer
+}
+
+/// Detect frontier model family combining `model_type`/`model_id` with tensor-level structural signatures
+/// so renamed or custom-finetuned checkpoints still route to their exact hybrid/sparse architecture.
+pub fn detect_frontier_family(
+    model_type: str,
+    model_id: str,
+    entries: [SafetensorEntry],
+) -> FrontierModelFamily {
+    let by_id = detect_frontier_family_by_id(model_type, model_id)
+    if by_id != .StandardTransformer {
+        return by_id
+    }
+
+    let has_latent_moe = false
+    let has_super_ihc = false
+    let has_dual_bank_swa = false
+    let has_index_share = false
+    let has_omni_audio_tts = false
+    let has_mamba_conv = false
+    let has_granite_shared_mlp = false
+    let has_kda_proj = false
+    let has_mla_kv_a = false
+
+    for e in entries {
+        if e.name.contains("latent_moe") { has_latent_moe = true }
+        if e.name.contains("super_ihc") { has_super_ihc = true }
+        if e.name.contains("dual_bank_swa") { has_dual_bank_swa = true }
+        if e.name.contains("index_share") { has_index_share = true }
+        if e.name.contains("tts_projector") || e.name.contains("audio_resampler") { has_omni_audio_tts = true }
+        if e.name.contains("mamba.conv1d") || e.name.contains("mamba2.conv1d") { has_mamba_conv = true }
+        if e.name.contains("shared_mlp.input_linear") { has_granite_shared_mlp = true }
+        if e.name.contains("kda_proj") || e.name.contains("kda.a_log") { has_kda_proj = true }
+        if e.name.contains("kv_a_proj_with_mqa") { has_mla_kv_a = true }
+    }
+
+    if has_latent_moe || has_super_ihc {
+        return .Hy41
+    }
+    if has_dual_bank_swa || has_index_share {
+        return .Glm54
+    }
+    if has_omni_audio_tts {
+        return .MiniCpmO55
+    }
+    if has_mamba_conv && has_granite_shared_mlp {
+        return .Granite4Mamba2
+    }
+    if has_kda_proj && has_mla_kv_a {
+        return .KimiK31
+    }
+    if has_kda_proj {
+        return .Ling33Kda
+    }
+    .StandardTransformer
+}
+
 /// Extract the module prefix by stripping known weight/companion suffixes.
 pub fn module_prefix_of(tensor_name: str) -> str {
     let suffixes = [

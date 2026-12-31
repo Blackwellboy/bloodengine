@@ -55,16 +55,23 @@ pub fn select_auto_spec_lane(available: [SpecLane]) -> SpecLane {
     chosen
 }
 
+pub const DEFAULT_MAX_VERIFY_DEPTH: u32 = 32u32
+pub const DEFAULT_AR_COOLDOWN_STEPS: u32 = 32u32
+
 /// Rule-0 Adaptive Speculative Decoding Controller.
 ///
 /// INVARIANT (Rule 0):
 /// Adaptive ALWAYS governs runtime draft depth / verify width. Bundle stamps
 /// (`seed_depth_hint`) ONLY choose where Adaptive starts; they NEVER cap the ladder.
-/// Only an explicit diagnostic `pinned_depth` (default `.None`) may lock depth.
+/// Hardware verify buffers are protected by `max_verify_depth` (default 32), and
+/// `ar_cooldown_steps` periodically re-probes narrow width `2` after parking in AR!
 @derive(Copy, Show)
 pub struct AdaptiveSpecController {
     pub lane: SpecLane,
     pub current_depth: u32,
+    pub max_verify_depth: u32,
+    pub ar_cooldown_steps: u32,
+    pub ar_parked_steps: u32,
     pub ar_step_ms: f64,
     pub ema_accept_rate: f64,
     pub parked_in_ar: bool,
@@ -79,13 +86,17 @@ pub fn AdaptiveSpecController.new(
     ar_step_ms: f64,
     pinned_depth: Option<u32>,
 ) -> AdaptiveSpecController {
-    let start_depth = match pinned_depth {
+    let raw_start = match pinned_depth {
         .Some(p) => p,
         .None => if seed_depth_hint == 0 { 4 } else { seed_depth_hint },
     }
+    let max_d = if raw_start > DEFAULT_MAX_VERIFY_DEPTH { raw_start } else { DEFAULT_MAX_VERIFY_DEPTH }
     AdaptiveSpecController {
         lane: lane,
-        current_depth: start_depth,
+        current_depth: raw_start,
+        max_verify_depth: max_d,
+        ar_cooldown_steps: DEFAULT_AR_COOLDOWN_STEPS,
+        ar_parked_steps: 0u32,
         ar_step_ms: if ar_step_ms <= 0.0 { 10.0 } else { ar_step_ms },
         ema_accept_rate: 0.65,
         parked_in_ar: lane == .Off,
@@ -94,9 +105,10 @@ pub fn AdaptiveSpecController.new(
     }
 }
 
-/// Update adaptive depth from one observed speculative verification cycle.
-/// Scales up without artificial bundle caps when acceptance & verify throughput beat AR,
-/// scales down smoothly on hostile prompts, and parks cleanly in AR if speculation loses.
+/// Update adaptive depth from one observed speculative verification (or AR cooldown) cycle:
+/// - Periodically unparks and re-probes width `2` after `ar_cooldown_steps` in AR mode.
+/// - Shrinks or parks whenever `spec_tok_s < ar_tok_s * 0.96` regardless of `ema_accept_rate`.
+/// - Scales up toward `max_verify_depth` when live acceptance and verify throughput beat AR.
 pub fn AdaptiveSpecController.observe_round(
     mut ctrl: AdaptiveSpecController,
     drafted: u32,
@@ -109,40 +121,67 @@ pub fn AdaptiveSpecController.observe_round(
         ctrl.parked_in_ar = pin == 0
         return pin
     }
-    if ctrl.lane == .Off || drafted == 0 {
+    if ctrl.lane == .Off {
         ctrl.parked_in_ar = true
         return 0
     }
 
-    let emitted = (accepted + 1).to_f64()
-    let ratio = accepted.to_f64() / drafted.to_f64()
+    if ctrl.parked_in_ar {
+        ctrl.ar_parked_steps += 1u32
+        let cd = if ctrl.ar_cooldown_steps == 0u32 { 1u32 } else { ctrl.ar_cooldown_steps }
+        if ctrl.ar_parked_steps >= cd {
+            ctrl.parked_in_ar = false
+            ctrl.ar_parked_steps = 0u32
+            ctrl.current_depth = 2u32
+            ctrl.ema_accept_rate = 0.50
+            return ctrl.current_depth
+        }
+        return 0u32
+    }
+
+    if drafted == 0u32 {
+        ctrl.parked_in_ar = true
+        ctrl.ar_parked_steps = 0u32
+        return 0u32
+    }
+
+    let clamped_acc = if accepted <= drafted { accepted } else { drafted }
+    let emitted = (clamped_acc + 1u32).to_f64()
+    let ratio = clamped_acc.to_f64() / drafted.to_f64()
     ctrl.ema_accept_rate = (0.7 * ctrl.ema_accept_rate) + (0.3 * ratio)
 
     let spec_tok_s = if cycle_ms > 0.0 { (emitted * 1000.0) / cycle_ms } else { 0.0 }
     let ar_tok_s = if ctrl.ar_step_ms > 0.0 { 1000.0 / ctrl.ar_step_ms } else { 0.0 }
 
-    if spec_tok_s < ar_tok_s * 0.96 && ctrl.ema_accept_rate < 0.15 {
-        if ctrl.current_depth > 2 {
-            ctrl.current_depth = ctrl.current_depth / 2
+    // Shrink or park whenever speculation runs slower than 96% of AR throughput, regardless of EMA!
+    if spec_tok_s < ar_tok_s * 0.96 {
+        if ctrl.current_depth > 2u32 {
+            let shrunk = if ctrl.ema_accept_rate < 0.15 {
+                ctrl.current_depth / 2u32
+            } else {
+                ctrl.current_depth - 1u32
+            }
+            ctrl.current_depth = if shrunk < 2u32 { 2u32 } else { shrunk }
             ctrl.parked_in_ar = false
         } else {
             ctrl.parked_in_ar = true
+            ctrl.ar_parked_steps = 0u32
         }
     } else if ctrl.ema_accept_rate >= 0.80 && spec_tok_s > ar_tok_s * 1.10 {
-        // Uncapped growth governed strictly by live measured acceptance + verify slope
-        let next = if ctrl.current_depth < 4 {
-            ctrl.current_depth + 2
+        let next = if ctrl.current_depth < 4u32 {
+            ctrl.current_depth + 2u32
         } else {
-            ctrl.current_depth + 4
+            ctrl.current_depth + 4u32
         }
-        ctrl.current_depth = next
+        let cap = if ctrl.max_verify_depth < 2u32 { DEFAULT_MAX_VERIFY_DEPTH } else { ctrl.max_verify_depth }
+        ctrl.current_depth = if next <= cap { next } else { cap }
         ctrl.parked_in_ar = false
-    } else if ctrl.ema_accept_rate < 0.40 && ctrl.current_depth > 2 {
-        ctrl.current_depth -= 1
+    } else if ctrl.ema_accept_rate < 0.40 && ctrl.current_depth > 2u32 {
+        ctrl.current_depth -= 1u32
         ctrl.parked_in_ar = false
     } else {
         ctrl.parked_in_ar = false
     }
 
-    if ctrl.parked_in_ar { 0 } else { ctrl.current_depth }
+    if ctrl.parked_in_ar { 0u32 } else { ctrl.current_depth }
 }

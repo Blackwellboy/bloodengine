@@ -1,5 +1,7 @@
 /*
- * spark_io_uring.c — Linux io_uring O_DIRECT batch reader with automatic O_DIRECT pread fallback.
+ * spark_io_uring.c — Persistent Linux io_uring O_DIRECT batch reader with STATX_DIOALIGN probing,
+ *                    exact short-read rejection, >1 GiB chunking, and strict IORING_OP_ASYNC_CANCEL
+ *                    + full CQE drain on timeout/error (preventing NVMe DMA use-after-free).
  *
  * Copyright (c) 2026 Jinho Jang (jjang-ai)
  * Licensed under the MIT License.
@@ -9,6 +11,9 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include "bloodengine_abi.h"
 #include "spark_io_uring.h"
@@ -20,6 +25,38 @@
 #endif
 #endif
 
+#define BE_MAX_SINGLE_IO_CHUNK (1ULL << 30) /* 1 GiB cap so unsigned read len never truncates */
+
+struct be_dio_ring {
+#if defined(BE_HAS_LIBURING)
+    struct io_uring ring;
+    uint32_t qd;
+    int initialized;
+    int buffers_registered;
+#else
+    uint32_t qd;
+#endif
+};
+
+uint32_t be_spark_dio_query_align(int fd) {
+#if defined(__linux__) && defined(STATX_DIOALIGN)
+    if (fd >= 0) {
+        struct statx stx;
+        memset(&stx, 0, sizeof(stx));
+        if (statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx) == 0 &&
+            (stx.stx_mask & STATX_DIOALIGN) != 0 &&
+            stx.stx_dio_offset_align > 0 && stx.stx_dio_mem_align > 0) {
+            uint32_t a = stx.stx_dio_offset_align;
+            if (stx.stx_dio_mem_align > a) a = stx.stx_dio_mem_align;
+            if ((a & (a - 1u)) == 0u && a >= 512u && a <= 65536u) return a;
+        }
+    }
+#else
+    (void)fd;
+#endif
+    return BE_SPARK_DIO_ALIGN;
+}
+
 int32_t be_spark_dio_open_readonly(const char *path, int *out_fd) {
     if (!path || !out_fd) return BE_ERR_INVALID_ARG;
     int flags = O_RDONLY;
@@ -27,9 +64,15 @@ int32_t be_spark_dio_open_readonly(const char *path, int *out_fd) {
     flags |= O_DIRECT;
 #endif
     int fd = open(path, flags);
+#if defined(__linux__) && defined(O_DIRECT)
+    if (fd < 0 && (errno == EINVAL || errno == EPERM)) {
+        fd = open(path, O_RDONLY);
+    }
+#endif
     if (fd < 0) return BE_ERR_IO_FAILED;
 #if defined(__APPLE__) && defined(F_NOCACHE)
     (void)fcntl(fd, F_NOCACHE, 1);
+    (void)fcntl(fd, F_RDAHEAD, 0);
 #endif
     *out_fd = fd;
     return BE_OK;
@@ -39,7 +82,116 @@ void be_spark_dio_close(int fd) {
     if (fd >= 0) close(fd);
 }
 
-int32_t be_spark_dio_pread_batch(const be_dio_req_t *reqs, size_t count) {
+#if defined(BE_HAS_LIBURING)
+/* Cancel every in-flight SQE and drain all remaining CQEs before returning to caller.
+ * Prevents NVMe DMA from writing into caller buffers after timeout/error. */
+static void be_uring_cancel_and_drain(struct io_uring *ring, size_t remaining_inflight) {
+    if (!ring || remaining_inflight == 0) return;
+    struct io_uring_sqe *csqe = io_uring_get_sqe(ring);
+    int cancel_submitted = 0;
+    if (csqe) {
+        io_uring_prep_cancel(csqe, 0, IORING_ASYNC_CANCEL_ALL);
+        io_uring_sqe_set_data64(csqe, UINT64_MAX);
+        if (io_uring_submit(ring) > 0) cancel_submitted = 1;
+    }
+    size_t need = remaining_inflight + (cancel_submitted ? 1u : 0u);
+    while (need > 0) {
+        struct io_uring_cqe *cqe = NULL;
+        int wret = io_uring_wait_cqe(ring, &cqe);
+        if (wret == -EINTR) continue;
+        if (wret != 0 || !cqe) break;
+        io_uring_cqe_seen(ring, cqe);
+        need--;
+    }
+}
+#endif
+
+int32_t be_spark_dio_ring_init(uint32_t queue_depth, be_dio_ring_t **out_ring) {
+    if (!out_ring) return BE_ERR_INVALID_ARG;
+    *out_ring = NULL;
+    uint32_t qd = queue_depth ? queue_depth : 64u;
+    if (qd < 4u) qd = 4u;
+    if (qd > 256u) qd = 256u;
+
+    be_dio_ring_t *r = (be_dio_ring_t *)calloc(1, sizeof(*r));
+    if (!r) return BE_ERR_ALLOC_FAILED;
+    r->qd = qd;
+
+#if defined(BE_HAS_LIBURING)
+    struct io_uring_params params;
+    memset(&params, 0, sizeof(params));
+#ifdef IORING_SETUP_COOP_TASKRUN
+    params.flags |= IORING_SETUP_COOP_TASKRUN;
+#endif
+    if (io_uring_queue_init_params(qd, &r->ring, &params) == 0) {
+        r->initialized = 1;
+    }
+#endif
+    *out_ring = r;
+    return BE_OK;
+}
+
+int32_t be_spark_dio_ring_register_buffers(
+    be_dio_ring_t *ring, void *const *bufs, const size_t *lens, uint32_t count)
+{
+    if (!ring || !bufs || !lens || count == 0) return BE_ERR_INVALID_ARG;
+#if defined(BE_HAS_LIBURING)
+    if (!ring->initialized) return BE_OK;
+    if (ring->buffers_registered) {
+        (void)io_uring_unregister_buffers(&ring->ring);
+        ring->buffers_registered = 0;
+    }
+    struct iovec *iovs = (struct iovec *)calloc(count, sizeof(struct iovec));
+    if (!iovs) return BE_ERR_ALLOC_FAILED;
+    for (uint32_t i = 0; i < count; ++i) {
+        iovs[i].iov_base = bufs[i];
+        iovs[i].iov_len = lens[i];
+    }
+    int rc = io_uring_register_buffers(&ring->ring, iovs, count);
+    free(iovs);
+    if (rc == 0) ring->buffers_registered = 1;
+    return (rc == 0) ? BE_OK : BE_ERR_IO_FAILED;
+#else
+    (void)ring; (void)bufs; (void)lens; (void)count;
+    return BE_OK;
+#endif
+}
+
+void be_spark_dio_ring_destroy(be_dio_ring_t *ring) {
+    if (!ring) return;
+#if defined(BE_HAS_LIBURING)
+    if (ring->initialized) {
+        if (ring->buffers_registered) {
+            (void)io_uring_unregister_buffers(&ring->ring);
+            ring->buffers_registered = 0;
+        }
+        io_uring_queue_exit(&ring->ring);
+        ring->initialized = 0;
+    }
+#endif
+    free(ring);
+}
+
+static int32_t be_dio_pread_fallback(const be_dio_req_t *reqs, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        const be_dio_req_t *r = &reqs[i];
+        size_t done = 0;
+        while (done < r->byte_len) {
+            size_t want = r->byte_len - done;
+            if (want > BE_MAX_SINGLE_IO_CHUNK) want = (size_t)BE_MAX_SINGLE_IO_CHUNK;
+            ssize_t n = pread(r->fd, (uint8_t *)r->dst_aligned + done, want, (off_t)(r->file_offset + done));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return BE_ERR_IO_FAILED;
+            }
+            if (n == 0) return BE_ERR_IO_FAILED; /* unexpected EOF / short read */
+            done += (size_t)n;
+        }
+    }
+    return BE_OK;
+}
+
+int32_t be_spark_dio_ring_pread_batch(be_dio_ring_t *ring, const be_dio_req_t *reqs, size_t count) {
     if (!reqs || count == 0) return BE_ERR_INVALID_ARG;
     for (size_t i = 0; i < count; i++) {
         if (reqs[i].fd < 0 || !reqs[i].dst_aligned || reqs[i].byte_len == 0) return BE_ERR_INVALID_ARG;
@@ -51,61 +203,109 @@ int32_t be_spark_dio_pread_batch(const be_dio_req_t *reqs, size_t count) {
     }
 
 #if defined(BE_HAS_LIBURING)
-    struct io_uring ring;
-    struct io_uring_params params;
-    memset(&params, 0, sizeof(params));
-#ifdef IORING_SETUP_COOP_TASKRUN
-    params.flags |= IORING_SETUP_COOP_TASKRUN;
-#endif
-    unsigned qd = (count < 64) ? (unsigned)count : 64u;
-    if (io_uring_queue_init_params(qd, &ring, &params) == 0) {
+    if (ring && ring->initialized) {
+        /* Expand any >1 GiB request into safe <=1 GiB segments so unsigned io_uring len never wraps. */
+        size_t seg_cap = count;
+        for (size_t i = 0; i < count; ++i) {
+            if (reqs[i].byte_len > BE_MAX_SINGLE_IO_CHUNK) {
+                seg_cap += (reqs[i].byte_len - 1u) / BE_MAX_SINGLE_IO_CHUNK;
+            }
+        }
+        be_dio_req_t stack_segs[64];
+        be_dio_req_t *segs = (seg_cap <= 64u)
+            ? stack_segs
+            : (be_dio_req_t *)malloc(seg_cap * sizeof(be_dio_req_t));
+        if (!segs) return BE_ERR_ALLOC_FAILED;
+        size_t n_segs = 0;
+        for (size_t i = 0; i < count; ++i) {
+            size_t off = 0;
+            while (off < reqs[i].byte_len) {
+                size_t len = reqs[i].byte_len - off;
+                if (len > BE_MAX_SINGLE_IO_CHUNK) len = (size_t)BE_MAX_SINGLE_IO_CHUNK;
+                segs[n_segs].fd = reqs[i].fd;
+                segs[n_segs].file_offset = reqs[i].file_offset + off;
+                segs[n_segs].dst_aligned = (uint8_t *)reqs[i].dst_aligned + off;
+                segs[n_segs].byte_len = len;
+                n_segs++;
+                off += len;
+            }
+        }
+
         size_t submitted = 0;
-        while (submitted < count) {
-            size_t chunk = count - submitted;
-            if (chunk > qd) chunk = qd;
+        int32_t status = BE_OK;
+        struct __kernel_timespec ts;
+        ts.tv_sec = BE_SPARK_IO_TIMEOUT_MS / 1000;
+        ts.tv_nsec = (BE_SPARK_IO_TIMEOUT_MS % 1000) * 1000000L;
+
+        while (submitted < n_segs && status == BE_OK) {
+            size_t chunk = n_segs - submitted;
+            if (chunk > ring->qd) chunk = ring->qd;
+            size_t queued = 0;
             for (size_t i = 0; i < chunk; i++) {
-                const be_dio_req_t *r = &reqs[submitted + i];
-                struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
-                if (!sqe) { io_uring_queue_exit(&ring); return BE_ERR_IO_FAILED; }
+                const be_dio_req_t *r = &segs[submitted + i];
+                struct io_uring_sqe *sqe = io_uring_get_sqe(&ring->ring);
+                if (!sqe) break;
                 io_uring_prep_read(sqe, r->fd, r->dst_aligned, (unsigned)r->byte_len, r->file_offset);
                 io_uring_sqe_set_data64(sqe, (uint64_t)(submitted + i));
+                queued++;
             }
-            int sret = io_uring_submit(&ring);
-            if (sret < 0) { io_uring_queue_exit(&ring); return BE_ERR_IO_FAILED; }
+            if (queued == 0) { status = BE_ERR_IO_FAILED; break; }
 
-            struct __kernel_timespec ts;
-            ts.tv_sec = BE_SPARK_IO_TIMEOUT_MS / 1000;
-            ts.tv_nsec = (BE_SPARK_IO_TIMEOUT_MS % 1000) * 1000000L;
-
-            for (size_t i = 0; i < chunk; i++) {
-                struct io_uring_cqe *cqe = NULL;
-                int wret = io_uring_wait_cqe_timeout(&ring, &cqe, &ts);
-                if (wret != 0 || !cqe || cqe->res <= 0) {
-                    if (cqe) io_uring_cqe_seen(&ring, cqe);
-                    io_uring_queue_exit(&ring);
-                    return BE_ERR_IO_FAILED;
+            /* Submit all queued SQEs cleanly even on partial submit returns! */
+            size_t inflight = 0;
+            while (inflight < queued) {
+                int sret = io_uring_submit(&ring->ring);
+                if (sret == -EINTR) continue;
+                if (sret <= 0) {
+                    be_uring_cancel_and_drain(&ring->ring, inflight);
+                    status = BE_ERR_IO_FAILED;
+                    break;
                 }
-                io_uring_cqe_seen(&ring, cqe);
+                inflight += (size_t)sret;
             }
-            submitted += chunk;
-        }
-        io_uring_queue_exit(&ring);
-        return BE_OK;
-    }
-#endif
+            if (status != BE_OK) break;
 
-    /* Fallback: aligned O_DIRECT / F_NOCACHE pread loop */
-    for (size_t i = 0; i < count; i++) {
-        const be_dio_req_t *r = &reqs[i];
-        size_t done = 0;
-        while (done < r->byte_len) {
-            ssize_t n = pread(r->fd, (uint8_t *)r->dst_aligned + done, r->byte_len - done, (off_t)(r->file_offset + done));
-            if (n <= 0) {
-                if (n < 0 && errno == EINTR) continue;
-                return BE_ERR_IO_FAILED;
+            size_t completed = 0;
+            while (completed < inflight) {
+                struct io_uring_cqe *cqe = NULL;
+                int wret = io_uring_wait_cqe_timeout(&ring->ring, &cqe, &ts);
+                if (wret == -EINTR) continue;
+                if (wret != 0 || !cqe) {
+                    if (cqe) { io_uring_cqe_seen(&ring->ring, cqe); completed++; }
+                    be_uring_cancel_and_drain(&ring->ring, inflight - completed);
+                    status = BE_ERR_IO_FAILED;
+                    break;
+                }
+                uint64_t idx = io_uring_cqe_get_data64(cqe);
+                int res = cqe->res;
+                io_uring_cqe_seen(&ring->ring, cqe);
+                completed++;
+                /* Strict exact-length check: reject short reads & negative errnos! */
+                if (idx >= n_segs || res < 0 || (size_t)res != segs[idx].byte_len) {
+                    be_uring_cancel_and_drain(&ring->ring, inflight - completed);
+                    status = BE_ERR_IO_FAILED;
+                    break;
+                }
             }
-            done += (size_t)n;
+            submitted += inflight;
         }
+        if (segs != stack_segs) free(segs);
+        return status;
     }
-    return BE_OK;
+#else
+    (void)ring;
+#endif
+    return be_dio_pread_fallback(reqs, count);
+}
+
+int32_t be_spark_dio_pread_batch(const be_dio_req_t *reqs, size_t count) {
+    if (!reqs || count == 0) return BE_ERR_INVALID_ARG;
+    be_dio_ring_t *ring = NULL;
+    uint32_t qd = (count < 64u) ? (uint32_t)count : 64u;
+    if (be_spark_dio_ring_init(qd, &ring) == BE_OK && ring) {
+        int32_t rc = be_spark_dio_ring_pread_batch(ring, reqs, count);
+        be_spark_dio_ring_destroy(ring);
+        return rc;
+    }
+    return be_dio_pread_fallback(reqs, count);
 }

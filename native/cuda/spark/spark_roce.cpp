@@ -1,10 +1,17 @@
 /*
- * spark_roce.cpp — Dual-rail ConnectX-7 200GbE/400GbE RoCEv2 collective transport for DGX Spark.
+ * spark_roce.cpp — Lock-free 2-WR Trailer-Poll DirectComm ConnectX-7 RoCEv2 Transport
+ *                  for TP=2 (400 Gbps), 3-Node, & Switchless 2-Hop Ring TP=4 (800 Gbps).
  *
- * Automatically discovers active RoCEv2 HCAs, pairs direct rails by matching /24 IPv4 subnets
- * over a brief TCP rendezvous, allocates lock-free Thread Domain RC QPs with 512B/256B inline
- * support, registers pinned CUDA UMA buffers (`cudaHostAllocMapped`), and stripes messages across
- * all paired rails simultaneously with 0-ULP deterministic FP32 rank-ordered reduction.
+ * Features:
+ *   - Automatic active RoCEv2 HCA + IPv4-mapped GID enumeration (`be_roce_autodiscover`),
+ *     direct /24 subnet pairing, and zero-packet POSIX UDP route source-IP discovery for
+ *     L3-routed diagonal RoCEv2 links (zero hardcoded hostnames or IPs).
+ *   - Lock-free chained 2-WR (`IBV_WR_RDMA_WRITE` payload + inline 8B monotonic trailer tag)
+ *     over Thread-Domain RC QPs and 4 rotating NIC-coherent GB10 UMA slabs, with single-rail
+ *     fast path for `<= 16 KiB` decode collectives and multi-rail striping above `16 KiB`.
+ *   - Strict `gpu_ready_seq -> 2-WR RDMA + send-CQ slot-wrap drain + concurrent CW/CCW RX
+ *     trailer poll -> cpu_done_seq` host-proxy handshake with idle backoff (`100M` spins ->
+ *     `usleep(50)`), hardware `packet_seq_err` diagnostics, and deadlock-free teardown.
  *
  * Copyright (c) 2026 Jinho Jang (jjang-ai)
  * Licensed under the MIT License.
@@ -32,15 +39,50 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
+/* Shared mapped GPU <-> Host-Proxy ring control & 4-slot slab table (matches spark_roce_kernels.cu) */
+struct alignas(64) BeRoceGpuCtx {
+    volatile uint64_t gpu_ready_seq;
+    volatile uint64_t dev_seq;
+    volatile uint32_t gpu_slot;
+    volatile uint32_t gpu_nbytes;
+    volatile uint32_t gpu_op;
+    uint32_t          pad_cl0[9];
+
+    volatile uint64_t cpu_done_seq;
+    volatile uint32_t fault;
+    uint32_t          rank;
+    uint32_t          world_size;
+    uint32_t          num_cw_rails;
+    uint32_t          num_ccw_rails;
+    uint32_t          pad_cl1;
+    uint64_t          buf_bytes;
+    uint32_t*         d_bar;
+    uint32_t          pad_cl1b[4];
+
+    void*             d_send[4];
+    void*             d_recv[4][3];
+};
+
 extern "C" {
+void be_roce_launch_allreduce_bf16_zerosync(BeRoceGpuCtx* ctx, void* d_buf, size_t elems, cudaStream_t stream);
+void be_roce_launch_allreduce_f32_zerosync(BeRoceGpuCtx* ctx, float* d_buf, size_t elems, cudaStream_t stream);
+void be_roce_launch_allreduce_rmsnorm_bf16(
+    BeRoceGpuCtx* ctx, const void* d_local, const void* d_extra, void* d_residual,
+    const void* d_norm_w, void* d_out, uint32_t rows, uint32_t cols, float eps, cudaStream_t stream);
+void be_roce_launch_allreduce_rmsnorm_fp8(
+    BeRoceGpuCtx* ctx, const void* d_local, const void* d_extra, void* d_residual,
+    const void* d_norm_w, void* d_out_fp8, void* d_out_scales,
+    uint32_t rows, uint32_t cols, float eps, cudaStream_t stream);
 void be_roce_launch_stage_to_nic(void* dst_nic, const void* src_gpu, size_t nbytes, cudaStream_t stream);
 void be_roce_launch_copy_from_nic(void* dst_gpu, const void* src_nic, size_t nbytes, cudaStream_t stream);
 void be_roce_launch_reduce_bf16_tp2(void* d_buf, const void* h_peer_nic, size_t elems, uint32_t rank, cudaStream_t stream);
@@ -53,13 +95,49 @@ void be_roce_launch_reduce_mxfp8_tp2(const void* local_bf16, const uint8_t* peer
 
 namespace {
 
-constexpr int kMaxRails = 4;
-constexpr int kSlots    = 2;
+constexpr int      kMaxRails         = 4;
+constexpr int      kRingSlots        = 4;
+constexpr int      kMaxPeers         = 3; /* 0 = CW, 1 = CCW, 2 = OPP */
+constexpr int      kMaxWorld         = 4;
+constexpr size_t   kDualRailMinBytes = 16384ULL; /* <= 16 KiB (incl. 14 KiB M=1 decode) uses 1 doorbell! */
+constexpr size_t   kTrailerPadBytes  = 1024ULL;
+constexpr uint64_t kRoceTrailerMagic = 0x5A3C96E100000000ULL;
+constexpr uint32_t kBootstrapMagic   = 0x42455243u; /* 'BERC' */
 
-struct NicInfo {
-    char     dev_name[64];
+static inline void cpu_relax() noexcept {
+#if defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64)
+    __builtin_ia32_pause();
+#endif
+}
+
+static inline void dma_fence() noexcept {
+#if defined(__aarch64__)
+    asm volatile("dsb sy" ::: "memory");
+#endif
+}
+
+static uint64_t read_ib_hw_counter(const std::string& dev_name, const char* counter_name) {
+    char path[256];
+    std::snprintf(path, sizeof(path), "/sys/class/infiniband/%s/ports/1/hw_counters/%s",
+                  dev_name.c_str(), counter_name);
+    FILE* f = std::fopen(path, "r");
+    if (!f) return 0ULL;
+    unsigned long long val = 0ULL;
+    if (std::fscanf(f, "%llu", &val) != 1) val = 0ULL;
+    std::fclose(f);
+    return static_cast<uint64_t>(val);
+}
+
+struct NicWire {
+    char     hca_name[32];
+    char     netdev_name[32];
     uint32_t ipv4;
     uint32_t net24;
+    uint32_t gid_idx;
+    uint32_t active_mtu;
+    uint32_t speed_gbps;
 };
 
 struct QpWire {
@@ -68,16 +146,19 @@ struct QpWire {
     uint16_t lid;
     uint16_t mtu_code;
     uint8_t  gid[16];
-    uint32_t rkey_recv[kSlots];
-    uint64_t raddr_recv[kSlots];
+    uint32_t rkey_recv[kRingSlots][kMaxPeers];
+    uint64_t raddr_recv[kRingSlots][kMaxPeers];
 };
 
 static bool tcp_send_all(int fd, const void* buf, size_t len) {
     const uint8_t* p = static_cast<const uint8_t*>(buf);
     size_t sent = 0;
     while (sent < len) {
-        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
-        if (n <= 0) return false;
+        ssize_t n = ::send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
         sent += static_cast<size_t>(n);
     }
     return true;
@@ -87,111 +168,159 @@ static bool tcp_recv_all(int fd, void* buf, size_t len) {
     uint8_t* p = static_cast<uint8_t*>(buf);
     size_t got = 0;
     while (got < len) {
-        ssize_t n = recv(fd, p + got, len - got, 0);
-        if (n <= 0) return false;
+        ssize_t n = ::recv(fd, p + got, len - got, 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
         got += static_cast<size_t>(n);
     }
     return true;
 }
 
-static int tcp_bootstrap_connect(uint32_t rank, const char* peer_host, uint32_t port) {
-    if (rank == 0) {
-        int srv = socket(AF_INET, SOCK_STREAM, 0);
-        if (srv < 0) return -1;
-        int one = 1;
-        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+static bool tcp_bootstrap_star(
+    uint32_t rank, uint32_t world_size, const char* rank0_host, uint32_t port, int out_fds[kMaxWorld])
+{
+    for (int i = 0; i < kMaxWorld; ++i) out_fds[i] = -1;
+    int one = 1;
+    if (rank == 0u) {
+        int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (srv < 0) return false;
+        ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
         struct sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = INADDR_ANY;
         addr.sin_port = htons(static_cast<uint16_t>(port));
-        if (bind(srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0 || listen(srv, 4) != 0) {
-            close(srv);
-            return -1;
+        if (::bind(srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            ::listen(srv, 8) != 0) {
+            ::close(srv);
+            return false;
         }
-        int cli = accept(srv, nullptr, nullptr);
-        close(srv);
-        if (cli >= 0) setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        return cli;
+        uint32_t joined = 1u;
+        while (joined < world_size) {
+            int cli = ::accept(srv, nullptr, nullptr);
+            if (cli < 0) {
+                if (errno == EINTR) continue;
+                ::close(srv);
+                for (int i = 0; i < kMaxWorld; ++i) if (out_fds[i] >= 0) ::close(out_fds[i]);
+                return false;
+            }
+            ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            uint32_t hdr[2]{};
+            if (!tcp_recv_all(cli, hdr, sizeof(hdr)) || hdr[0] != kBootstrapMagic ||
+                hdr[1] == 0u || hdr[1] >= world_size || out_fds[hdr[1]] >= 0) {
+                ::close(cli);
+                continue;
+            }
+            uint32_t ack = kBootstrapMagic;
+            if (!tcp_send_all(cli, &ack, sizeof(ack))) {
+                ::close(cli);
+                continue;
+            }
+            out_fds[hdr[1]] = cli;
+            ++joined;
+        }
+        ::close(srv);
+        return true;
     } else {
-        if (!peer_host || !peer_host[0]) return -1;
+        if (!rank0_host || !rank0_host[0]) return false;
         struct addrinfo hints{}, *res = nullptr;
         hints.ai_family = AF_INET;
         hints.ai_socktype = SOCK_STREAM;
         char pbuf[16];
-        snprintf(pbuf, sizeof(pbuf), "%u", port);
-        if (getaddrinfo(peer_host, pbuf, &hints, &res) != 0 || !res) return -1;
+        std::snprintf(pbuf, sizeof(pbuf), "%u", port);
+        if (::getaddrinfo(rank0_host, pbuf, &hints, &res) != 0 || !res) return false;
 
         int cli = -1;
-        for (int attempt = 0; attempt < 200; ++attempt) {
-            cli = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-            if (cli >= 0 && connect(cli, res->ai_addr, res->ai_addrlen) == 0) {
-                int one = 1;
-                setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-                break;
+        for (int attempt = 0; attempt < 300; ++attempt) {
+            cli = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+            if (cli >= 0 && ::connect(cli, res->ai_addr, res->ai_addrlen) == 0) {
+                ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                uint32_t hdr[2] = {kBootstrapMagic, rank};
+                uint32_t ack = 0;
+                if (tcp_send_all(cli, hdr, sizeof(hdr)) && tcp_recv_all(cli, &ack, sizeof(ack)) &&
+                    ack == kBootstrapMagic) {
+                    break;
+                }
             }
-            if (cli >= 0) { close(cli); cli = -1; }
-            usleep(50000);
+            if (cli >= 0) { ::close(cli); cli = -1; }
+            ::usleep(50000);
         }
-        freeaddrinfo(res);
-        return cli;
+        ::freeaddrinfo(res);
+        if (cli < 0) return false;
+        out_fds[0] = cli;
+        return true;
     }
 }
 
 static std::string netdev_for_ib(const char* dev) {
     char path[256];
-    snprintf(path, sizeof(path), "/sys/class/infiniband/%s/device/net", dev);
-    DIR* d = opendir(path);
+    std::snprintf(path, sizeof(path), "/sys/class/infiniband/%s/ports/1/gid_attrs/ndevs/0", dev);
+    if (FILE* f = std::fopen(path, "r")) {
+        char buf[64]{};
+        if (std::fgets(buf, sizeof(buf), f)) {
+            std::fclose(f);
+            size_t len = std::strlen(buf);
+            while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' || buf[len - 1] == ' ')) buf[--len] = '\0';
+            if (len > 0) return std::string(buf);
+        } else {
+            std::fclose(f);
+        }
+    }
+    std::snprintf(path, sizeof(path), "/sys/class/infiniband/%s/device/net", dev);
+    DIR* d = ::opendir(path);
     if (!d) return "";
     std::string res;
-    while (struct dirent* e = readdir(d)) {
+    while (struct dirent* e = ::readdir(d)) {
         if (e->d_name[0] != '.') { res = e->d_name; break; }
     }
-    closedir(d);
+    ::closedir(d);
     return res;
 }
 
 static uint32_t ipv4_for_netdev(const std::string& ndev) {
-    if (ndev.empty()) return 0;
+    if (ndev.empty()) return 0u;
     struct ifaddrs* ifa = nullptr;
-    if (getifaddrs(&ifa) != 0 || !ifa) return 0;
-    uint32_t ip = 0;
+    if (::getifaddrs(&ifa) != 0 || !ifa) return 0u;
+    uint32_t ip = 0u;
     for (struct ifaddrs* cur = ifa; cur; cur = cur->ifa_next) {
         if (cur->ifa_addr && cur->ifa_addr->sa_family == AF_INET && ndev == cur->ifa_name) {
             ip = ntohl(reinterpret_cast<struct sockaddr_in*>(cur->ifa_addr)->sin_addr.s_addr);
-            break;
+            if (ip != 0u) break;
         }
     }
-    freeifaddrs(ifa);
+    ::freeifaddrs(ifa);
     return ip;
 }
 
-static std::vector<NicInfo> enumerate_active_nics() {
-    std::vector<NicInfo> out;
-    int n = 0;
-    struct ibv_device** list = ibv_get_device_list(&n);
-    if (!list) return out;
-    for (int i = 0; i < n; ++i) {
-        const char* name = ibv_get_device_name(list[i]);
-        struct ibv_context* ctx = ibv_open_device(list[i]);
-        if (!ctx) continue;
-        struct ibv_port_attr pattr{};
-        if (ibv_query_port(ctx, 1, &pattr) == 0 && pattr.state == IBV_PORT_ACTIVE) {
-            std::string nd = netdev_for_ib(name);
-            uint32_t ip = ipv4_for_netdev(nd);
-            NicInfo info{};
-            snprintf(info.dev_name, sizeof(info.dev_name), "%s", name);
-            info.ipv4 = ip;
-            info.net24 = ip & 0xFFFFFF00u;
-            out.push_back(info);
-        }
-        ibv_close_device(ctx);
+static uint32_t mtu_code_to_bytes(uint16_t code) {
+    switch (static_cast<enum ibv_mtu>(code)) {
+        case IBV_MTU_256:  return 256u;
+        case IBV_MTU_512:  return 512u;
+        case IBV_MTU_1024: return 1024u;
+        case IBV_MTU_2048: return 2048u;
+        case IBV_MTU_4096: return 4096u;
+        default:           return 1024u;
     }
-    ibv_free_device_list(list);
-    std::sort(out.begin(), out.end(), [](const NicInfo& a, const NicInfo& b) {
-        if (a.net24 != b.net24) return a.net24 < b.net24;
-        return strcmp(a.dev_name, b.dev_name) < 0;
-    });
-    return out;
+}
+
+static uint32_t port_speed_gbps(const struct ibv_port_attr& pattr) {
+    int width = 1;
+    switch (pattr.active_width) {
+        case 1:  width = 1; break;
+        case 2:  width = 4; break;
+        case 4:  width = 8; break;
+        case 8:  width = 12; break;
+        case 16: width = 2; break;
+        default: width = 4; break;
+    }
+    double lane_gbps = 25.0;
+    if (pattr.active_speed >= 64)      lane_gbps = 100.0;
+    else if (pattr.active_speed >= 32) lane_gbps = 50.0;
+    else if (pattr.active_speed >= 16) lane_gbps = 25.0;
+    else if (pattr.active_speed >= 8)  lane_gbps = 14.0;
+    else if (pattr.active_speed >= 4)  lane_gbps = 10.0;
+    return static_cast<uint32_t>(lane_gbps * width + 0.5);
 }
 
 static int select_rocev2_gid(struct ibv_context* ctx, int port) {
@@ -205,33 +334,159 @@ static int select_rocev2_gid(struct ibv_context* ctx, int port) {
         for (int b = 0; b < 16; ++b) if (gid.raw[b] != 0) { zero = false; break; }
         if (zero) continue;
         char path[256];
-        snprintf(path, sizeof(path), "/sys/class/infiniband/%s/ports/%d/gid_attrs/types/%d",
-                 ibv_get_device_name(ctx->device), port, i);
+        std::snprintf(path, sizeof(path), "/sys/class/infiniband/%s/ports/%d/gid_attrs/types/%d",
+                      ibv_get_device_name(ctx->device), port, i);
         bool is_v2 = false;
-        if (FILE* f = fopen(path, "r")) {
+        if (FILE* f = std::fopen(path, "r")) {
             char line[64]{};
-            if (fgets(line, sizeof(line), f)) is_v2 = (strstr(line, "v2") != nullptr);
-            fclose(f);
+            if (std::fgets(line, sizeof(line), f)) is_v2 = (std::strstr(line, "v2") != nullptr);
+            std::fclose(f);
         }
-        bool is_v4 = true;
+        bool is_v4 = (gid.raw[10] == 0xFF && gid.raw[11] == 0xFF);
         for (int b = 0; b < 10; ++b) if (gid.raw[b] != 0) is_v4 = false;
-        if (gid.raw[10] != 0xFF || gid.raw[11] != 0xFF) is_v4 = false;
         if (is_v2 && is_v4) return i;
-        if (is_v2) fallback = i;
+        if (is_v2 && fallback == 0) fallback = i;
     }
     return fallback;
 }
 
-static uint32_t mtu_code_to_bytes(uint16_t code) {
-    switch (static_cast<enum ibv_mtu>(code)) {
-        case IBV_MTU_256:  return 256;
-        case IBV_MTU_512:  return 512;
-        case IBV_MTU_1024: return 1024;
-        case IBV_MTU_2048: return 2048;
-        case IBV_MTU_4096: return 4096;
-        default:           return 1024;
+static std::vector<NicWire> enumerate_active_nics(const char* hca_filter_csv = nullptr) {
+    std::vector<std::string> allowed;
+    if (hca_filter_csv && hca_filter_csv[0]) {
+        const char* p = hca_filter_csv;
+        while (*p) {
+            while (*p == ',' || *p == ' ') ++p;
+            const char* e = p;
+            while (*e && *e != ',' && *e != ' ') ++e;
+            if (e > p) allowed.emplace_back(p, static_cast<size_t>(e - p));
+            p = e;
+        }
     }
+    std::vector<NicWire> out;
+    int n = 0;
+    struct ibv_device** list = ibv_get_device_list(&n);
+    if (!list) return out;
+    for (int i = 0; i < n; ++i) {
+        const char* name = ibv_get_device_name(list[i]);
+        if (!allowed.empty()) {
+            bool ok = false;
+            for (const auto& a : allowed) if (a == name) { ok = true; break; }
+            if (!ok) continue;
+        }
+        struct ibv_context* ctx = ibv_open_device(list[i]);
+        if (!ctx) continue;
+        struct ibv_port_attr pattr{};
+        if (ibv_query_port(ctx, 1, &pattr) == 0 && pattr.state == IBV_PORT_ACTIVE) {
+            std::string nd = netdev_for_ib(name);
+            uint32_t ip = ipv4_for_netdev(nd);
+            NicWire info{};
+            std::snprintf(info.hca_name, sizeof(info.hca_name), "%s", name);
+            std::snprintf(info.netdev_name, sizeof(info.netdev_name), "%s", nd.c_str());
+            info.ipv4       = ip;
+            info.net24      = ip & 0xFFFFFF00u;
+            info.gid_idx    = static_cast<uint32_t>(select_rocev2_gid(ctx, 1));
+            info.active_mtu = mtu_code_to_bytes(static_cast<uint16_t>(pattr.active_mtu));
+            info.speed_gbps = port_speed_gbps(pattr);
+            out.push_back(info);
+        }
+        ibv_close_device(ctx);
+    }
+    ibv_free_device_list(list);
+    std::sort(out.begin(), out.end(), [](const NicWire& a, const NicWire& b) {
+        if (a.net24 != b.net24) return a.net24 < b.net24;
+        return std::strcmp(a.hca_name, b.hca_name) < 0;
+    });
+    return out;
 }
+
+static uint32_t probe_route_src_ipv4(uint32_t dst_ip) {
+    if (dst_ip == 0u) return 0u;
+    int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return 0u;
+    struct sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(9);
+    dst.sin_addr.s_addr = htonl(dst_ip);
+    uint32_t src_ip = 0u;
+    if (::connect(fd, reinterpret_cast<struct sockaddr*>(&dst), sizeof(dst)) == 0) {
+        struct sockaddr_in loc{};
+        socklen_t len = sizeof(loc);
+        if (::getsockname(fd, reinterpret_cast<struct sockaddr*>(&loc), &len) == 0) {
+            src_ip = ntohl(loc.sin_addr.s_addr);
+        }
+    }
+    ::close(fd);
+    return src_ip;
+}
+
+struct PairedRailSpec {
+    std::string local_hca;
+    uint32_t    sort_key_lo_rank_ip;
+    uint32_t    sort_key_hi_rank_ip;
+};
+
+static std::vector<std::string> pair_peer_rails(
+    uint32_t my_rank, uint32_t peer_rank,
+    const std::vector<NicWire>& loc_nics,
+    const std::vector<NicWire>& rem_nics,
+    const std::vector<uint32_t>& my_src_for_rem,
+    const std::vector<uint32_t>& rem_src_for_loc)
+{
+    std::vector<PairedRailSpec> specs;
+    std::vector<bool> used_loc(loc_nics.size(), false);
+    std::vector<bool> used_rem(rem_nics.size(), false);
+
+    for (size_t i = 0; i < loc_nics.size(); ++i) {
+        if (loc_nics[i].net24 == 0u) continue;
+        for (size_t j = 0; j < rem_nics.size(); ++j) {
+            if (used_rem[j]) continue;
+            if (loc_nics[i].net24 == rem_nics[j].net24 && loc_nics[i].ipv4 != rem_nics[j].ipv4) {
+                used_loc[i] = true;
+                used_rem[j] = true;
+                uint32_t lo_ip = (my_rank < peer_rank) ? loc_nics[i].ipv4 : rem_nics[j].ipv4;
+                uint32_t hi_ip = (my_rank < peer_rank) ? rem_nics[j].ipv4 : loc_nics[i].ipv4;
+                specs.push_back({loc_nics[i].hca_name, lo_ip, hi_ip});
+                break;
+            }
+        }
+    }
+
+    if (specs.empty()) {
+        for (size_t i = 0; i < loc_nics.size(); ++i) {
+            if (used_loc[i] || loc_nics[i].ipv4 == 0u) continue;
+            for (size_t j = 0; j < rem_nics.size(); ++j) {
+                if (used_rem[j] || rem_nics[j].ipv4 == 0u) continue;
+                if (j < my_src_for_rem.size() && i < rem_src_for_loc.size() &&
+                    my_src_for_rem[j] == loc_nics[i].ipv4 &&
+                    rem_src_for_loc[i] == rem_nics[j].ipv4) {
+                    used_loc[i] = true;
+                    used_rem[j] = true;
+                    uint32_t lo_ip = (my_rank < peer_rank) ? loc_nics[i].ipv4 : rem_nics[j].ipv4;
+                    uint32_t hi_ip = (my_rank < peer_rank) ? rem_nics[j].ipv4 : loc_nics[i].ipv4;
+                    specs.push_back({loc_nics[i].hca_name, lo_ip, hi_ip});
+                    break;
+                }
+            }
+        }
+    }
+
+    std::sort(specs.begin(), specs.end(), [](const PairedRailSpec& a, const PairedRailSpec& b) {
+        if (a.sort_key_lo_rank_ip != b.sort_key_lo_rank_ip) return a.sort_key_lo_rank_ip < b.sort_key_lo_rank_ip;
+        return a.sort_key_hi_rank_ip < b.sort_key_hi_rank_ip;
+    });
+    if (specs.size() > static_cast<size_t>(kMaxRails)) specs.resize(kMaxRails);
+
+    std::vector<std::string> out;
+    out.reserve(specs.size());
+    for (const auto& s : specs) out.push_back(s.local_hca);
+    return out;
+}
+
+enum class SrcSlab : uint8_t {
+    Send    = 0,
+    RecvCw  = 1,
+    RecvCcw = 2,
+};
 
 struct Rail {
     std::string         dev_name;
@@ -241,19 +496,22 @@ struct Rail {
     struct ibv_pd*      parent_pd = nullptr;
     struct ibv_cq*      cq  = nullptr;
     struct ibv_qp*      qp  = nullptr;
-    struct ibv_mr*      mr_send[kSlots]{};
-    struct ibv_mr*      mr_recv[kSlots]{};
+    struct ibv_mr*      mr_send[kRingSlots]{};
+    struct ibv_mr*      mr_recv[kRingSlots][kMaxPeers]{};
     QpWire              local{};
     QpWire              remote{};
     int                 gid_idx = 0;
     uint32_t            max_inline = 256;
-    uint32_t            negotiated_mtu = 1024;
+    uint32_t            negotiated_mtu = 4096;
+    uint32_t            send_cnt = 0;
     int                 pending_send = 0;
-    int                 avail_recv = 0;
-    int                 posted_recvs = 0;
+    uint64_t            init_pkt_seq_err = 0;
 
-    bool init_local(const std::string& name, void* h_send[kSlots], void* h_recv[kSlots],
-                    size_t buf_bytes, uint32_t rank, uint32_t rail_idx)
+    bool init_local(const std::string& name,
+                    void* h_send[kRingSlots],
+                    void* h_recv[kRingSlots][kMaxPeers],
+                    size_t alloc_bytes, uint32_t active_peers,
+                    uint32_t rank, uint32_t salt)
     {
         dev_name = name;
         int n = 0;
@@ -270,6 +528,7 @@ struct Rail {
 
         struct ibv_port_attr pattr{};
         if (ibv_query_port(ctx, 1, &pattr) != 0 || pattr.state != IBV_PORT_ACTIVE) return false;
+        init_pkt_seq_err = read_ib_hw_counter(dev_name, "packet_seq_err");
         pd = ibv_alloc_pd(ctx);
         cq = ibv_create_cq(ctx, 256, nullptr, nullptr, 0);
         if (!pd || !cq) return false;
@@ -285,7 +544,7 @@ struct Rail {
         for (uint32_t inl : {512u, 256u}) {
             struct ibv_qp_init_attr_ex qex{};
             qex.send_cq = cq; qex.recv_cq = cq; qex.qp_type = IBV_QPT_RC;
-            qex.cap.max_send_wr = 128; qex.cap.max_recv_wr = 128;
+            qex.cap.max_send_wr = 128; qex.cap.max_recv_wr = 16;
             qex.cap.max_send_sge = 1;  qex.cap.max_recv_sge = 1;
             qex.cap.max_inline_data = inl;
             qex.comp_mask = IBV_QP_INIT_ATTR_PD;
@@ -296,20 +555,24 @@ struct Rail {
         if (!qp) {
             struct ibv_qp_init_attr qinit{};
             qinit.send_cq = cq; qinit.recv_cq = cq; qinit.qp_type = IBV_QPT_RC;
-            qinit.cap.max_send_wr = 128; qinit.cap.max_recv_wr = 128;
+            qinit.cap.max_send_wr = 128; qinit.cap.max_recv_wr = 16;
             qinit.cap.max_send_sge = 1;  qinit.cap.max_recv_sge = 1;
             qinit.cap.max_inline_data = 256;
             qp = ibv_create_qp(pd, &qinit);
-            max_inline = std::min(256u, qinit.cap.max_inline_data);
+            if (qp) max_inline = std::min(256u, qinit.cap.max_inline_data);
         }
         if (!qp) return false;
 
-        int acc = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
-        for (int s = 0; s < kSlots; ++s) {
-            mr_send[s] = ibv_reg_mr(pd, h_send[s], buf_bytes, acc);
-            mr_recv[s] = ibv_reg_mr(pd, h_recv[s], buf_bytes, acc);
-            if (!mr_send[s] || !mr_recv[s]) return false;
+        const int acc = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
+        for (int s = 0; s < kRingSlots; ++s) {
+            mr_send[s] = ibv_reg_mr(pd, h_send[s], alloc_bytes, acc);
+            if (!mr_send[s]) return false;
+            for (uint32_t p = 0; p < active_peers; ++p) {
+                mr_recv[s][p] = ibv_reg_mr(pd, h_recv[s][p], alloc_bytes, acc);
+                if (!mr_recv[s][p]) return false;
+            }
         }
+
         gid_idx = select_rocev2_gid(ctx, 1);
         union ibv_gid gid{};
         if (ibv_query_gid(ctx, 1, gid_idx, &gid) != 0) return false;
@@ -319,38 +582,28 @@ struct Rail {
         attr.pkey_index = 0;
         attr.port_num = 1;
         attr.qp_access_flags = acc;
-        if (ibv_modify_qp(qp, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) != 0) return false;
+        if (ibv_modify_qp(qp, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) != 0) {
+            return false;
+        }
 
+        const uint32_t ent = static_cast<uint32_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count() ^ (static_cast<uint64_t>(::getpid()) << 9));
         local.qpn = qp->qp_num;
-        local.psn = (0x202600u + rank * 37u + rail_idx * 13u) & 0xFFFFFFu;
+        local.psn = (0x202600u + rank * 41u + salt * 17u + (ent & 0xFFFFu)) & 0xFFFFFFu;
         local.lid = pattr.lid;
         local.mtu_code = static_cast<uint16_t>(pattr.active_mtu);
-        memcpy(local.gid, gid.raw, 16);
-        for (int s = 0; s < kSlots; ++s) {
-            local.rkey_recv[s]  = mr_recv[s]->rkey;
-            local.raddr_recv[s] = reinterpret_cast<uint64_t>(h_recv[s]);
+        std::memcpy(local.gid, gid.raw, 16);
+        for (int s = 0; s < kRingSlots; ++s) {
+            for (uint32_t p = 0; p < active_peers; ++p) {
+                local.rkey_recv[s][p]  = mr_recv[s][p]->rkey;
+                local.raddr_recv[s][p] = reinterpret_cast<uint64_t>(h_recv[s][p]);
+            }
         }
-        return true;
-    }
-
-    bool post_recvs(int count) {
-        struct ibv_recv_wr wrs[32];
-        struct ibv_recv_wr* bad = nullptr;
-        int n = std::min(count, 32);
-        for (int i = 0; i < n; ++i) {
-            memset(&wrs[i], 0, sizeof(wrs[i]));
-            wrs[i].wr_id = 0x2000ULL;
-            wrs[i].next = (i + 1 < n) ? &wrs[i + 1] : nullptr;
-        }
-        if (ibv_post_recv(qp, wrs, &bad) != 0) return false;
-        posted_recvs += n;
         return true;
     }
 
     bool connect_remote(const QpWire& rem) {
         remote = rem;
-        if (!post_recvs(32) || !post_recvs(32)) return false;
-
         struct ibv_qp_attr attr{};
         attr.qp_state = IBV_QPS_RTR;
         uint16_t neg = std::min(local.mtu_code, rem.mtu_code);
@@ -364,62 +617,48 @@ struct Rail {
         attr.ah_attr.port_num = 1;
         attr.ah_attr.grh.sgid_index = static_cast<uint8_t>(gid_idx);
         attr.ah_attr.grh.hop_limit = 64;
-        memcpy(attr.ah_attr.grh.dgid.raw, rem.gid, 16);
-        int rtr_mask = IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU |
-                       IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
-                       IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER;
+        std::memcpy(attr.ah_attr.grh.dgid.raw, rem.gid, 16);
+        const int rtr_mask = IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU |
+                             IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
+                             IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER;
         if (ibv_modify_qp(qp, &attr, rtr_mask) != 0) return false;
 
-        memset(&attr, 0, sizeof(attr));
+        std::memset(&attr, 0, sizeof(attr));
         attr.qp_state = IBV_QPS_RTS;
         attr.timeout = 18;
         attr.retry_cnt = 7;
         attr.rnr_retry = 7;
         attr.sq_psn = local.psn;
         attr.max_rd_atomic = 1;
-        int rts_mask = IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
-                       IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC;
+        const int rts_mask = IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT |
+                             IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC;
         return ibv_modify_qp(qp, &attr, rts_mask) == 0;
     }
 
-    bool poll_once() {
+    bool poll_send_cq() {
         struct ibv_wc wc[16];
         int n = ibv_poll_cq(cq, 16, wc);
         if (n < 0) return false;
         for (int i = 0; i < n; ++i) {
-            if (wc[i].status != IBV_WC_SUCCESS) return false;
-            if (wc[i].wr_id == 0x1000ULL) { if (pending_send > 0) --pending_send; }
-            else if (wc[i].wr_id == 0x2000ULL) { ++avail_recv; --posted_recvs; }
+            if (wc[i].status != IBV_WC_SUCCESS) {
+                uint64_t seq_err = read_ib_hw_counter(dev_name, "packet_seq_err") - init_pkt_seq_err;
+                std::fprintf(stderr, "[spark_roce] RDMA WC error=%d on %s (active_mtu=%u, packet_seq_err_delta=%llu)\n",
+                             static_cast<int>(wc[i].status), dev_name.c_str(), negotiated_mtu,
+                             static_cast<unsigned long long>(seq_err));
+                return false;
+            }
+            if (pending_send > 0) --pending_send;
         }
         return true;
     }
 
-    bool post_write_imm(int slot, size_t off, size_t len, uint32_t imm) {
-        while (pending_send >= 8) { if (!poll_once()) return false; }
-        struct ibv_sge sge{};
-        sge.addr   = reinterpret_cast<uint64_t>(mr_send[slot]->addr) + off;
-        sge.length = static_cast<uint32_t>(len);
-        sge.lkey   = mr_send[slot]->lkey;
-        struct ibv_send_wr wr{}, *bad = nullptr;
-        wr.wr_id = 0x1000ULL;
-        wr.sg_list = &sge;
-        wr.num_sge = 1;
-        wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
-        wr.send_flags = IBV_SEND_SIGNALED;
-        if (len <= max_inline) wr.send_flags |= IBV_SEND_INLINE;
-        wr.imm_data = htonl(imm);
-        wr.wr.rdma.remote_addr = remote.raddr_recv[slot] + off;
-        wr.wr.rdma.rkey        = remote.rkey_recv[slot];
-        if (ibv_post_send(qp, &wr, &bad) != 0) return false;
-        ++pending_send;
-        return true;
-    }
-
-    bool wait_recv_one() {
+    bool drain_sends(const std::atomic<bool>& stop_flag) {
         auto t0 = std::chrono::steady_clock::now();
         uint64_t spins = 0;
-        while (avail_recv == 0) {
-            if (!poll_once()) return false;
+        while (pending_send > 0) {
+            if (stop_flag.load(std::memory_order_relaxed)) return false;
+            if (!poll_send_cq()) return false;
+            cpu_relax();
             if ((++spins & 65535ULL) == 0ULL) {
                 if (std::chrono::duration_cast<std::chrono::seconds>(
                         std::chrono::steady_clock::now() - t0).count() >= 30) {
@@ -427,179 +666,536 @@ struct Rail {
                 }
             }
         }
-        --avail_recv;
-        if (posted_recvs < 32) { if (!post_recvs(32)) return false; }
         return true;
     }
 
-    bool drain_sends() {
-        while (pending_send > 0) { if (!poll_once()) return false; }
+    /* Chained 2-WR Lock-Free RDMA_WRITE (payload) + Inline 8B RDMA_WRITE (monotonic trailer tag) */
+    bool post_write_2wr_trailer(
+        SrcSlab src_kind, int slot, size_t src_off,
+        int dst_peer, size_t dst_off, size_t len,
+        size_t tr_byte_off, uint64_t tr_tag, bool force_signal = false)
+    {
+        while (pending_send >= 8) {
+            if (!poll_send_cq()) return false;
+        }
+        struct ibv_mr* smr = (src_kind == SrcSlab::Send)   ? mr_send[slot]
+                           : (src_kind == SrcSlab::RecvCw) ? mr_recv[slot][0]
+                                                           : mr_recv[slot][1];
+        struct ibv_sge sge[2]{};
+        struct ibv_send_wr wr[2]{}, *bad = nullptr;
+
+        if (len > 0) {
+            sge[0].addr   = reinterpret_cast<uint64_t>(smr->addr) + src_off;
+            sge[0].length = static_cast<uint32_t>(len);
+            sge[0].lkey   = smr->lkey;
+            wr[0].sg_list = &sge[0];
+            wr[0].num_sge = 1;
+        } else {
+            wr[0].sg_list = nullptr;
+            wr[0].num_sge = 0;
+        }
+        wr[0].wr_id = 0x1000ULL;
+        wr[0].opcode = IBV_WR_RDMA_WRITE;
+        wr[0].send_flags = (len <= max_inline) ? static_cast<unsigned int>(IBV_SEND_INLINE) : 0u;
+        wr[0].wr.rdma.remote_addr = remote.raddr_recv[slot][dst_peer] + dst_off;
+        wr[0].wr.rdma.rkey        = remote.rkey_recv[slot][dst_peer];
+        wr[0].next = &wr[1];
+
+        sge[1].addr   = reinterpret_cast<uint64_t>(&tr_tag);
+        sge[1].length = sizeof(uint64_t);
+        sge[1].lkey   = 0;
+        wr[1].wr_id   = 0x1001ULL;
+        wr[1].sg_list = &sge[1];
+        wr[1].num_sge = 1;
+        wr[1].opcode  = IBV_WR_RDMA_WRITE;
+        ++send_cnt;
+        /* Signal at least once per 4-slot wraparound (or when forced) so slot-wrap drain guarantees DMA completion! */
+        const bool sig = force_signal || ((send_cnt & 3u) == 0u);
+        wr[1].send_flags = static_cast<unsigned int>(IBV_SEND_INLINE) |
+                           (sig ? static_cast<unsigned int>(IBV_SEND_SIGNALED) : 0u);
+        wr[1].wr.rdma.remote_addr = remote.raddr_recv[slot][dst_peer] + tr_byte_off;
+        wr[1].wr.rdma.rkey        = remote.rkey_recv[slot][dst_peer];
+        wr[1].next = nullptr;
+
+        if (ibv_post_send(qp, &wr[0], &bad) != 0) return false;
+        if (sig) ++pending_send;
         return true;
     }
 
     void destroy() {
-        if (qp) ibv_destroy_qp(qp);
-        for (int s = 0; s < kSlots; ++s) {
-            if (mr_send[s]) ibv_dereg_mr(mr_send[s]);
-            if (mr_recv[s]) ibv_dereg_mr(mr_recv[s]);
+        if (qp) { ibv_destroy_qp(qp); qp = nullptr; }
+        for (int s = 0; s < kRingSlots; ++s) {
+            if (mr_send[s]) { ibv_dereg_mr(mr_send[s]); mr_send[s] = nullptr; }
+            for (int p = 0; p < kMaxPeers; ++p) {
+                if (mr_recv[s][p]) { ibv_dereg_mr(mr_recv[s][p]); mr_recv[s][p] = nullptr; }
+            }
         }
-        if (cq) ibv_destroy_cq(cq);
-        if (parent_pd) ibv_dealloc_pd(parent_pd);
-        if (td) ibv_dealloc_td(td);
-        if (pd) ibv_dealloc_pd(pd);
-        if (ctx) ibv_close_device(ctx);
-        qp = nullptr; cq = nullptr; parent_pd = nullptr; td = nullptr; pd = nullptr; ctx = nullptr;
+        if (cq) { ibv_destroy_cq(cq); cq = nullptr; }
+        if (parent_pd) { ibv_dealloc_pd(parent_pd); parent_pd = nullptr; }
+        if (td) { ibv_dealloc_td(td); td = nullptr; }
+        if (pd) { ibv_dealloc_pd(pd); pd = nullptr; }
+        if (ctx) { ibv_close_device(ctx); ctx = nullptr; }
     }
 };
+
+static inline uint32_t active_rails_for_len(uint32_t num_rails, size_t len) noexcept {
+    return (len <= kDualRailMinBytes || num_rails <= 1u) ? 1u : num_rails;
+}
+
+static bool post_striped_2wr(
+    Rail* rails, uint32_t num_rails,
+    SrcSlab src_kind, int slot, size_t base_off,
+    int dst_peer, size_t len, size_t buf_bytes, uint32_t tr_slot0, uint64_t tag, bool force_sig)
+{
+    const uint32_t used = active_rails_for_len(num_rails, len);
+    if (used == 1u) {
+        const size_t tr_off = buf_bytes + static_cast<size_t>(tr_slot0) * 64ULL;
+        return rails[0].post_write_2wr_trailer(src_kind, slot, base_off, dst_peer, base_off, len, tr_off, tag, force_sig);
+    }
+    const size_t chunk = ((len / used) + 63ULL) & ~63ULL;
+    for (uint32_t r = 0; r < used; ++r) {
+        const size_t sub_off = static_cast<size_t>(r) * chunk;
+        const size_t sub_len = (sub_off < len) ? std::min(chunk, len - sub_off) : 0ULL;
+        const size_t tr_off  = buf_bytes + static_cast<size_t>(tr_slot0 + r) * 64ULL;
+        if (!rails[r].post_write_2wr_trailer(
+                src_kind, slot, base_off + sub_off, dst_peer, base_off + sub_off, sub_len, tr_off, tag, force_sig)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static inline bool trailers_ready_nonblocking(
+    const void* recv_slab, size_t buf_bytes, uint32_t tr_slot0, uint32_t n_rails, uint64_t expected_tag) noexcept
+{
+    const uint8_t* base = static_cast<const uint8_t*>(recv_slab) + buf_bytes;
+    for (uint32_t r = 0; r < n_rails; ++r) {
+        const uint64_t* tp = reinterpret_cast<const uint64_t*>(base + static_cast<size_t>(tr_slot0 + r) * 64ULL);
+        if (__atomic_load_n(tp, __ATOMIC_ACQUIRE) != expected_tag) return false;
+    }
+    return true;
+}
 
 } // namespace
 
 struct be_roce_comm {
-    uint32_t rank = 0;
-    uint32_t world_size = 1;
-    uint32_t num_rails = 0;
-    size_t   buf_bytes = 0;
-    int      slot = 0;
-    uint32_t seq = 1;
-    void*    h_send[kSlots]{};
-    void*    h_recv[kSlots]{};
-    void*    d_send[kSlots]{};
-    void*    d_recv[kSlots]{};
-    cudaEvent_t ev{};
-    Rail     rails[kMaxRails];
+    uint32_t       rank = 0;
+    uint32_t       world_size = 1;
+    uint32_t       active_peers = 0;
+    uint32_t       num_cw_rails = 0;
+    uint32_t       num_ccw_rails = 0;
+    size_t         buf_bytes = 0;
+    size_t         alloc_bytes = 0;
 
-    bool exchange_bytes(int s, size_t nbytes) {
-        if (world_size <= 1 || num_rails == 0) return true;
-        uint32_t imm = ++seq;
-        if (num_rails == 1 || nbytes < 4096) {
-            if (!rails[0].post_write_imm(s, 0, nbytes, imm)) return false;
-            if (!rails[0].wait_recv_one()) return false;
-            return rails[0].drain_sends();
+    void*          h_send[kRingSlots]{};
+    void*          d_send[kRingSlots]{};
+    void*          h_recv[kRingSlots][kMaxPeers]{};
+    void*          d_recv[kRingSlots][kMaxPeers]{};
+
+    BeRoceGpuCtx*  h_ctx = nullptr;
+    BeRoceGpuCtx*  d_ctx = nullptr;
+    uint32_t*      d_bar = nullptr;
+    cudaEvent_t    ev{};
+
+    Rail           cw_rails[kMaxRails];
+    Rail           ccw_rails[kMaxRails];
+    bool           slot_ever_used[kRingSlots]{false, false, false, false};
+
+    std::atomic<bool> stop_proxy{false};
+    std::thread       proxy_thread;
+
+    bool drain_all_sends() {
+        for (uint32_t r = 0; r < num_cw_rails; ++r) {
+            if (!cw_rails[r].drain_sends(stop_proxy)) return false;
         }
-        /* Stripe across all paired 200GbE ConnectX-7 rails simultaneously! */
-        size_t chunk = ((nbytes / num_rails) + 63ULL) & ~63ULL;
-        uint32_t used = 0;
-        for (uint32_t r = 0; r < num_rails; ++r) {
-            size_t off = r * chunk;
-            if (off >= nbytes) break;
-            size_t len = std::min(chunk, nbytes - off);
-            if (!rails[r].post_write_imm(s, off, len, imm)) return false;
-            ++used;
+        for (uint32_t r = 0; r < num_ccw_rails; ++r) {
+            if (!ccw_rails[r].drain_sends(stop_proxy)) return false;
         }
-        for (uint32_t r = 0; r < used; ++r) {
-            if (!rails[r].wait_recv_one()) return false;
+        return true;
+    }
+
+    /* Executes full lock-free 2-WR RDMA exchange + concurrent CW/CCW RX trailer poll before releasing cpu_done_seq */
+    bool execute_ring_step(int slot, size_t nbytes, uint64_t seq) {
+        /* Drain send CQs on slot wraparound (slot == 0 after first pass) so local CX7 DMA reads of h_send[slot] are 100% done! */
+        if (slot_ever_used[slot] && slot == 0) {
+            if (!drain_all_sends()) return false;
         }
-        for (uint32_t r = 0; r < used; ++r) {
-            if (!rails[r].drain_sends()) return false;
+        slot_ever_used[slot] = true;
+        const bool force_sig = (slot == (kRingSlots - 1));
+        const uint64_t tag = kRoceTrailerMagic | seq;
+        const auto t0 = std::chrono::steady_clock::now();
+
+        auto check_timeout = [&](uint64_t& spins) -> bool {
+            if (stop_proxy.load(std::memory_order_relaxed)) return false;
+            cpu_relax();
+            if ((++spins & 65535ULL) == 0ULL) {
+                for (uint32_t r = 0; r < num_cw_rails; ++r)  if (!cw_rails[r].poll_send_cq()) return false;
+                for (uint32_t r = 0; r < num_ccw_rails; ++r) if (!ccw_rails[r].poll_send_cq()) return false;
+                if (std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - t0).count() >= 30) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        if (world_size == 2u) {
+            const uint32_t cw_used = active_rails_for_len(num_cw_rails, nbytes);
+            if (!post_striped_2wr(cw_rails, num_cw_rails, SrcSlab::Send, slot, 0ULL, 0, nbytes, buf_bytes, 0u, tag, force_sig)) {
+                return false;
+            }
+            uint64_t spins = 0;
+            while (!trailers_ready_nonblocking(h_recv[slot][0], buf_bytes, 0u, cw_used, tag)) {
+                if (!check_timeout(spins)) return false;
+            }
+            dma_fence();
+            return true;
         }
+
+        /* W == 3 or W == 4 Hop 1 */
+        const uint32_t cw_used  = active_rails_for_len(num_cw_rails,  nbytes);
+        const uint32_t ccw_used = active_rails_for_len(num_ccw_rails, nbytes);
+        if (!post_striped_2wr(cw_rails,  num_cw_rails,  SrcSlab::Send, slot, 0ULL, 1, nbytes, buf_bytes, 0u, tag, force_sig)) return false;
+        if (!post_striped_2wr(ccw_rails, num_ccw_rails, SrcSlab::Send, slot, 0ULL, 0, nbytes, buf_bytes, 0u, tag, force_sig)) return false;
+
+        if (world_size == 3u) {
+            /* Poll CW and CCW Hop-1 trailers concurrently in one loop! */
+            bool got_cw = false, got_ccw = false;
+            uint64_t spins = 0;
+            while (!got_cw || !got_ccw) {
+                if (!got_cw  && trailers_ready_nonblocking(h_recv[slot][0], buf_bytes, 0u, cw_used,  tag)) got_cw  = true;
+                if (!got_ccw && trailers_ready_nonblocking(h_recv[slot][1], buf_bytes, 0u, ccw_used, tag)) got_ccw = true;
+                if (!got_cw || !got_ccw) {
+                    if (!check_timeout(spins)) return false;
+                }
+            }
+            dma_fence();
+            return true;
+        }
+
+        /* W == 4 Switchless 2-Hop Ring: poll CW & CCW Hop-1 concurrently and relay Hop-2 immediately as each side arrives! */
+        const size_t s0 = (nbytes >= 128ULL) ? ((nbytes / 2ULL) & ~63ULL) : (nbytes / 2ULL);
+        const size_t s1 = nbytes - s0;
+        const uint32_t h2_ccw = active_rails_for_len(num_ccw_rails, s0);
+        const uint32_t h2_cw  = active_rails_for_len(num_cw_rails,  s1);
+
+        bool got_ccw = false, got_cw = false;
+        uint64_t spins = 0;
+        while (!got_ccw || !got_cw) {
+            if (!got_ccw && trailers_ready_nonblocking(h_recv[slot][1], buf_bytes, 0u, ccw_used, tag)) {
+                got_ccw = true;
+                dma_fence();
+                if (!post_striped_2wr(cw_rails, num_cw_rails, SrcSlab::RecvCcw, slot, 0ULL, 2, s0, buf_bytes, 0u, tag, force_sig)) {
+                    return false;
+                }
+            }
+            if (!got_cw && trailers_ready_nonblocking(h_recv[slot][0], buf_bytes, 0u, cw_used, tag)) {
+                got_cw = true;
+                dma_fence();
+                if (!post_striped_2wr(ccw_rails, num_ccw_rails, SrcSlab::RecvCw, slot, s0, 2, s1, buf_bytes, 4u, tag, force_sig)) {
+                    return false;
+                }
+            }
+            if (!got_ccw || !got_cw) {
+                if (!check_timeout(spins)) return false;
+            }
+        }
+
+        bool got_opp0 = false, got_opp1 = false;
+        while (!got_opp0 || !got_opp1) {
+            if (!got_opp0 && trailers_ready_nonblocking(h_recv[slot][2], buf_bytes, 0u, h2_ccw, tag)) got_opp0 = true;
+            if (!got_opp1 && trailers_ready_nonblocking(h_recv[slot][2], buf_bytes, 4u, h2_cw,  tag)) got_opp1 = true;
+            if (!got_opp0 || !got_opp1) {
+                if (!check_timeout(spins)) return false;
+            }
+        }
+        dma_fence();
+        return true;
+    }
+
+    void proxy_loop() {
+        uint64_t cur_seq = 0ULL;
+        uint32_t idle = 0u;
+        while (!stop_proxy.load(std::memory_order_relaxed)) {
+            const uint64_t rdy = __atomic_load_n(const_cast<const uint64_t*>(&h_ctx->gpu_ready_seq), __ATOMIC_ACQUIRE);
+            if (rdy > cur_seq) {
+                const int    slot   = static_cast<int>(h_ctx->gpu_slot & 3u);
+                const size_t nbytes = static_cast<size_t>(h_ctx->gpu_nbytes);
+                if (!execute_ring_step(slot, nbytes, rdy)) {
+                    __atomic_store_n(const_cast<uint32_t*>(&h_ctx->fault), 2u, __ATOMIC_RELEASE);
+                    break;
+                }
+                cur_seq = rdy;
+                __atomic_store_n(const_cast<uint64_t*>(&h_ctx->cpu_done_seq), cur_seq, __ATOMIC_RELEASE);
+                idle = 0u;
+            } else {
+                /* Spin ~150 ms during active inference (0 wakeup tax between layers), sleep 50 us when genuinely idle */
+                if (++idle > 100000000u) ::usleep(50);
+                else cpu_relax();
+            }
+        }
+    }
+
+    /* Host-driven exchange for MXFP8 RS / FP8 AG / 64B control broadcast (only called after stream sync) */
+    bool host_exchange_bytes(int& out_slot, size_t nbytes) {
+        if (world_size <= 1u) { out_slot = 0; return true; }
+        const uint64_t prev = __atomic_load_n(const_cast<const uint64_t*>(&h_ctx->dev_seq), __ATOMIC_ACQUIRE);
+        const uint64_t seq  = prev + 1ULL;
+        const int      slot = static_cast<int>(prev & 3ULL);
+        h_ctx->gpu_slot   = static_cast<uint32_t>(slot);
+        h_ctx->gpu_nbytes = static_cast<uint32_t>(nbytes);
+        h_ctx->gpu_op     = 1u;
+        __atomic_store_n(const_cast<uint64_t*>(&h_ctx->dev_seq), seq, __ATOMIC_RELEASE);
+        dma_fence();
+        __atomic_store_n(const_cast<uint64_t*>(&h_ctx->gpu_ready_seq), seq, __ATOMIC_RELEASE);
+
+        auto t0 = std::chrono::steady_clock::now();
+        uint64_t spins = 0;
+        while (__atomic_load_n(const_cast<const uint64_t*>(&h_ctx->cpu_done_seq), __ATOMIC_ACQUIRE) < seq) {
+            if (__atomic_load_n(const_cast<const uint32_t*>(&h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) return false;
+            cpu_relax();
+            if ((++spins & 65535ULL) == 0ULL) {
+                if (std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - t0).count() >= 30) {
+                    return false;
+                }
+            }
+        }
+        dma_fence();
+        out_slot = slot;
         return true;
     }
 };
 
+extern "C" int32_t be_roce_autodiscover(be_roce_nic_info_t *out_nics, uint32_t max_nics, uint32_t *out_count) {
+    if (!out_count) return BE_ERR_INVALID_ARG;
+    std::vector<NicWire> nics = enumerate_active_nics(nullptr);
+    *out_count = static_cast<uint32_t>(nics.size());
+    if (out_nics && max_nics > 0u) {
+        const uint32_t n = std::min<uint32_t>(max_nics, static_cast<uint32_t>(nics.size()));
+        for (uint32_t i = 0; i < n; ++i) {
+            std::memset(&out_nics[i], 0, sizeof(out_nics[i]));
+            std::snprintf(out_nics[i].hca_name, sizeof(out_nics[i].hca_name), "%s", nics[i].hca_name);
+            std::snprintf(out_nics[i].netdev_name, sizeof(out_nics[i].netdev_name), "%s", nics[i].netdev_name);
+            out_nics[i].ipv4_addr       = nics[i].ipv4;
+            out_nics[i].ipv4_net24      = nics[i].net24;
+            out_nics[i].gid_index       = nics[i].gid_idx;
+            out_nics[i].active_mtu      = nics[i].active_mtu;
+            out_nics[i].link_speed_gbps = nics[i].speed_gbps;
+        }
+    }
+    return BE_OK;
+}
+
 extern "C" int32_t be_roce_init(const be_roce_config_t *cfg, be_roce_comm_t **out_comm) {
     if (!cfg || !out_comm) return BE_ERR_INVALID_ARG;
     *out_comm = nullptr;
+    const uint32_t ws = cfg->world_size ? cfg->world_size : 1u;
+    if (ws < 1u || ws > 4u || cfg->rank >= ws) return BE_ERR_INVALID_ARG;
+
     auto *c = new be_roce_comm();
-    c->rank = cfg->rank;
-    c->world_size = cfg->world_size ? cfg->world_size : 1u;
-    c->buf_bytes = cfg->max_msg_bytes ? cfg->max_msg_bytes : (16ULL << 20);
-    if (c->world_size == 1) {
+    c->rank        = cfg->rank;
+    c->world_size  = ws;
+    c->buf_bytes   = ((cfg->max_msg_bytes ? cfg->max_msg_bytes : (16ULL << 20)) + 255ULL) & ~255ULL;
+    c->alloc_bytes = c->buf_bytes + kTrailerPadBytes;
+    c->active_peers = (ws == 1u) ? 0u : (ws - 1u);
+
+    if (cudaHostAlloc(reinterpret_cast<void**>(&c->h_ctx), sizeof(BeRoceGpuCtx), cudaHostAllocMapped) != cudaSuccess) {
+        delete c;
+        return BE_ERR_ALLOC_FAILED;
+    }
+    std::memset(c->h_ctx, 0, sizeof(BeRoceGpuCtx));
+    cudaHostGetDevicePointer(reinterpret_cast<void**>(&c->d_ctx), c->h_ctx, 0);
+    if (cudaMalloc(&c->d_bar, 2 * sizeof(uint32_t)) != cudaSuccess) {
+        be_roce_close(c);
+        return BE_ERR_ALLOC_FAILED;
+    }
+    cudaMemset(c->d_bar, 0, 2 * sizeof(uint32_t));
+
+    c->h_ctx->d_bar      = c->d_bar;
+    c->h_ctx->rank       = c->rank;
+    c->h_ctx->world_size = c->world_size;
+    c->h_ctx->buf_bytes  = c->buf_bytes;
+
+    if (ws == 1u) {
         *out_comm = c;
         return BE_OK;
     }
-    if (c->world_size != 2 || c->rank >= 2) {
-        delete c;
-        return BE_ERR_INVALID_ARG;
-    }
 
-    for (int s = 0; s < kSlots; ++s) {
-        if (cudaHostAlloc(&c->h_send[s], c->buf_bytes, cudaHostAllocMapped) != cudaSuccess ||
-            cudaHostAlloc(&c->h_recv[s], c->buf_bytes, cudaHostAllocMapped) != cudaSuccess) {
+    for (int s = 0; s < kRingSlots; ++s) {
+        if (cudaHostAlloc(&c->h_send[s], c->alloc_bytes, cudaHostAllocMapped) != cudaSuccess) {
             be_roce_close(c);
             return BE_ERR_ALLOC_FAILED;
         }
+        std::memset(c->h_send[s], 0, c->alloc_bytes);
         cudaHostGetDevicePointer(&c->d_send[s], c->h_send[s], 0);
-        cudaHostGetDevicePointer(&c->d_recv[s], c->h_recv[s], 0);
+        c->h_ctx->d_send[s] = c->d_send[s];
+        for (uint32_t p = 0; p < c->active_peers; ++p) {
+            if (cudaHostAlloc(&c->h_recv[s][p], c->alloc_bytes, cudaHostAllocMapped) != cudaSuccess) {
+                be_roce_close(c);
+                return BE_ERR_ALLOC_FAILED;
+            }
+            std::memset(c->h_recv[s][p], 0, c->alloc_bytes);
+            cudaHostGetDevicePointer(&c->d_recv[s][p], c->h_recv[s][p], 0);
+            c->h_ctx->d_recv[s][p] = c->d_recv[s][p];
+        }
     }
     cudaEventCreateWithFlags(&c->ev, cudaEventDisableTiming);
 
-    uint32_t port = cfg->bootstrap_port ? cfg->bootstrap_port : 29500u;
-    int sock = tcp_bootstrap_connect(c->rank, cfg->peer_host, port);
-    if (sock < 0) { be_roce_close(c); return BE_ERR_COMM_FAILED; }
-
-    /* Exchange active NIC list and auto-pair every matching /24 ConnectX-7 direct subnet! */
-    std::vector<NicInfo> loc_nics = enumerate_active_nics();
-    uint32_t loc_cnt = static_cast<uint32_t>(loc_nics.size());
-    uint32_t rem_cnt = 0;
-    if (c->rank == 0) {
-        if (!tcp_send_all(sock, &loc_cnt, 4) || (loc_cnt && !tcp_send_all(sock, loc_nics.data(), loc_cnt * sizeof(NicInfo))) ||
-            !tcp_recv_all(sock, &rem_cnt, 4)) { close(sock); be_roce_close(c); return BE_ERR_COMM_FAILED; }
-    } else {
-        if (!tcp_recv_all(sock, &rem_cnt, 4)) { close(sock); be_roce_close(c); return BE_ERR_COMM_FAILED; }
+    const uint32_t port = cfg->bootstrap_port ? cfg->bootstrap_port : 29500u;
+    int fds[kMaxWorld];
+    if (!tcp_bootstrap_star(c->rank, ws, cfg->peer_host, port, fds)) {
+        be_roce_close(c);
+        return BE_ERR_COMM_FAILED;
     }
-    std::vector<NicInfo> rem_nics(rem_cnt);
-    if (c->rank == 0) {
-        if (rem_cnt && !tcp_recv_all(sock, rem_nics.data(), rem_cnt * sizeof(NicInfo))) {
-            close(sock); be_roce_close(c); return BE_ERR_COMM_FAILED;
-        }
+    auto close_fds = [&]() {
+        for (int i = 0; i < kMaxWorld; ++i) if (fds[i] >= 0) { ::close(fds[i]); fds[i] = -1; }
+    };
+
+    constexpr uint32_t kMaxNicsPerNode = 8;
+    struct NodeNicTable {
+        uint32_t count;
+        NicWire  nics[kMaxNicsPerNode];
+    };
+    NodeNicTable tables[kMaxWorld]{};
+    std::vector<NicWire> my_nics = enumerate_active_nics(cfg->verbs_hca_csv);
+    tables[c->rank].count = std::min<uint32_t>(kMaxNicsPerNode, static_cast<uint32_t>(my_nics.size()));
+    for (uint32_t i = 0; i < tables[c->rank].count; ++i) tables[c->rank].nics[i] = my_nics[i];
+
+    bool tok = true;
+    if (c->rank == 0u) {
+        for (uint32_t r = 1; r < ws; ++r) tok = tok && tcp_recv_all(fds[r], &tables[r], sizeof(NodeNicTable));
+        for (uint32_t r = 1; r < ws; ++r) tok = tok && tcp_send_all(fds[r], tables, ws * sizeof(NodeNicTable));
     } else {
-        if (rem_cnt && !tcp_recv_all(sock, rem_nics.data(), rem_cnt * sizeof(NicInfo))) {
-            close(sock); be_roce_close(c); return BE_ERR_COMM_FAILED;
-        }
-        if (!tcp_send_all(sock, &loc_cnt, 4) || (loc_cnt && !tcp_send_all(sock, loc_nics.data(), loc_cnt * sizeof(NicInfo)))) {
-            close(sock); be_roce_close(c); return BE_ERR_COMM_FAILED;
+        tok = tcp_send_all(fds[0], &tables[c->rank], sizeof(NodeNicTable)) &&
+              tcp_recv_all(fds[0], tables, ws * sizeof(NodeNicTable));
+    }
+    if (!tok) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
+
+    struct RouteProbeTable {
+        uint32_t src_ip[kMaxWorld][kMaxNicsPerNode];
+    };
+    RouteProbeTable probes[kMaxWorld]{};
+    for (uint32_t r = 0; r < ws; ++r) {
+        if (r == c->rank) continue;
+        for (uint32_t j = 0; j < tables[r].count; ++j) {
+            probes[c->rank].src_ip[r][j] = probe_route_src_ipv4(tables[r].nics[j].ipv4);
         }
     }
+    if (c->rank == 0u) {
+        for (uint32_t r = 1; r < ws; ++r) tok = tok && tcp_recv_all(fds[r], &probes[r], sizeof(RouteProbeTable));
+        for (uint32_t r = 1; r < ws; ++r) tok = tok && tcp_send_all(fds[r], probes, ws * sizeof(RouteProbeTable));
+    } else {
+        tok = tcp_send_all(fds[0], &probes[c->rank], sizeof(RouteProbeTable)) &&
+              tcp_recv_all(fds[0], probes, ws * sizeof(RouteProbeTable));
+    }
+    if (!tok) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
 
-    std::vector<std::string> paired_local;
-    for (const auto& ln : loc_nics) {
-        if (ln.net24 == 0) continue;
-        for (const auto& rn : rem_nics) {
-            if (rn.net24 == ln.net24 && rn.ipv4 != ln.ipv4) {
-                paired_local.push_back(ln.dev_name);
-                break;
+    auto vec_nics = [&](uint32_t r) {
+        return std::vector<NicWire>(tables[r].nics, tables[r].nics + tables[r].count);
+    };
+    auto vec_probes = [&](uint32_t src_r, uint32_t dst_r) {
+        return std::vector<uint32_t>(
+            probes[src_r].src_ip[dst_r], probes[src_r].src_ip[dst_r] + tables[dst_r].count);
+    };
+
+    const uint32_t r_cw  = (c->rank + 1u) % ws;
+    const uint32_t r_ccw = (c->rank + ws - 1u) % ws;
+
+    std::vector<std::string> cw_hcas = pair_peer_rails(
+        c->rank, r_cw, vec_nics(c->rank), vec_nics(r_cw), vec_probes(c->rank, r_cw), vec_probes(r_cw, c->rank));
+    if (cw_hcas.empty()) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
+    c->num_cw_rails = static_cast<uint32_t>(cw_hcas.size());
+
+    std::vector<std::string> ccw_hcas;
+    if (ws >= 3u) {
+        ccw_hcas = pair_peer_rails(
+            c->rank, r_ccw, vec_nics(c->rank), vec_nics(r_ccw), vec_probes(c->rank, r_ccw), vec_probes(r_ccw, c->rank));
+        if (ccw_hcas.empty()) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
+        c->num_ccw_rails = static_cast<uint32_t>(ccw_hcas.size());
+    }
+
+    c->h_ctx->num_cw_rails  = c->num_cw_rails;
+    c->h_ctx->num_ccw_rails = c->num_ccw_rails;
+
+    struct NodeQpBundle {
+        uint32_t num_cw;
+        uint32_t num_ccw;
+        QpWire   cw[kMaxRails];
+        QpWire   ccw[kMaxRails];
+    };
+    NodeQpBundle qps[kMaxWorld]{};
+    qps[c->rank].num_cw  = c->num_cw_rails;
+    qps[c->rank].num_ccw = c->num_ccw_rails;
+
+    for (uint32_t i = 0; i < c->num_cw_rails; ++i) {
+        if (!c->cw_rails[i].init_local(cw_hcas[i], c->h_send, c->h_recv, c->alloc_bytes, c->active_peers, c->rank, i + 1u)) {
+            close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED;
+        }
+        qps[c->rank].cw[i] = c->cw_rails[i].local;
+    }
+    for (uint32_t i = 0; i < c->num_ccw_rails; ++i) {
+        if (!c->ccw_rails[i].init_local(ccw_hcas[i], c->h_send, c->h_recv, c->alloc_bytes, c->active_peers, c->rank, i + 9u)) {
+            close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED;
+        }
+        qps[c->rank].ccw[i] = c->ccw_rails[i].local;
+    }
+
+    if (c->rank == 0u) {
+        for (uint32_t r = 1; r < ws; ++r) tok = tok && tcp_recv_all(fds[r], &qps[r], sizeof(NodeQpBundle));
+        for (uint32_t r = 1; r < ws; ++r) tok = tok && tcp_send_all(fds[r], qps, ws * sizeof(NodeQpBundle));
+    } else {
+        tok = tcp_send_all(fds[0], &qps[c->rank], sizeof(NodeQpBundle)) &&
+              tcp_recv_all(fds[0], qps, ws * sizeof(NodeQpBundle));
+    }
+    if (!tok) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
+
+    if (ws == 2u) {
+        if (qps[r_cw].num_cw != c->num_cw_rails) { close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED; }
+        for (uint32_t i = 0; i < c->num_cw_rails; ++i) {
+            if (!c->cw_rails[i].connect_remote(qps[r_cw].cw[i])) {
+                close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED;
+            }
+        }
+    } else {
+        if (qps[r_cw].num_ccw != c->num_cw_rails || qps[r_ccw].num_cw != c->num_ccw_rails) {
+            close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED;
+        }
+        for (uint32_t i = 0; i < c->num_cw_rails; ++i) {
+            if (!c->cw_rails[i].connect_remote(qps[r_cw].ccw[i])) {
+                close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED;
+            }
+        }
+        for (uint32_t i = 0; i < c->num_ccw_rails; ++i) {
+            if (!c->ccw_rails[i].connect_remote(qps[r_ccw].cw[i])) {
+                close_fds(); be_roce_close(c); return BE_ERR_COMM_FAILED;
             }
         }
     }
-    if (paired_local.empty()) {
-        close(sock); be_roce_close(c); return BE_ERR_COMM_FAILED;
-    }
-    if (paired_local.size() > static_cast<size_t>(kMaxRails)) paired_local.resize(kMaxRails);
 
-    c->num_rails = static_cast<uint32_t>(paired_local.size());
-    QpWire loc_wires[kMaxRails]{}, rem_wires[kMaxRails]{};
-    for (uint32_t r = 0; r < c->num_rails; ++r) {
-        if (!c->rails[r].init_local(paired_local[r], c->h_send, c->h_recv, c->buf_bytes, c->rank, r)) {
-            close(sock); be_roce_close(c); return BE_ERR_COMM_FAILED;
+    uint32_t ready = 0xBEEF2026u;
+    if (c->rank == 0u) {
+        for (uint32_t r = 1; r < ws; ++r) {
+            uint32_t pr = 0;
+            tok = tok && tcp_recv_all(fds[r], &pr, 4) && (pr == ready);
         }
-        loc_wires[r] = c->rails[r].local;
-    }
-
-    bool xok = false;
-    if (c->rank == 0) {
-        xok = tcp_send_all(sock, loc_wires, c->num_rails * sizeof(QpWire)) &&
-              tcp_recv_all(sock, rem_wires, c->num_rails * sizeof(QpWire));
+        for (uint32_t r = 1; r < ws; ++r) tok = tok && tcp_send_all(fds[r], &ready, 4);
     } else {
-        xok = tcp_recv_all(sock, rem_wires, c->num_rails * sizeof(QpWire)) &&
-              tcp_send_all(sock, loc_wires, c->num_rails * sizeof(QpWire));
+        uint32_t pr = 0;
+        tok = tcp_send_all(fds[0], &ready, 4) && tcp_recv_all(fds[0], &pr, 4) && (pr == ready);
     }
-    if (!xok) { close(sock); be_roce_close(c); return BE_ERR_COMM_FAILED; }
+    close_fds();
+    if (!tok) { be_roce_close(c); return BE_ERR_COMM_FAILED; }
 
-    for (uint32_t r = 0; r < c->num_rails; ++r) {
-        if (!c->rails[r].connect_remote(rem_wires[r])) {
-            close(sock); be_roce_close(c); return BE_ERR_COMM_FAILED;
-        }
-    }
+    std::fprintf(stderr,
+                 "[spark_roce] rank=%u/%u READY: cw_rails=%u ccw_rails=%u active_mtu=%u inline=%uB pkt_seq_err0=%llu\n",
+                 c->rank, c->world_size, c->num_cw_rails, c->num_ccw_rails,
+                 c->num_cw_rails ? c->cw_rails[0].negotiated_mtu : 0u,
+                 c->num_cw_rails ? c->cw_rails[0].max_inline : 0u,
+                 c->num_cw_rails ? static_cast<unsigned long long>(c->cw_rails[0].init_pkt_seq_err) : 0ULL);
 
-    /* Final TCP barrier so both peers are RTS before first RDMA write! */
-    uint32_t ready = 0xBEEF2026u, peer_ready = 0;
-    if (c->rank == 0) {
-        xok = tcp_send_all(sock, &ready, 4) && tcp_recv_all(sock, &peer_ready, 4);
-    } else {
-        xok = tcp_recv_all(sock, &peer_ready, 4) && tcp_send_all(sock, &ready, 4);
-    }
-    close(sock);
-    if (!xok || peer_ready != ready) { be_roce_close(c); return BE_ERR_COMM_FAILED; }
+    c->stop_proxy.store(false, std::memory_order_relaxed);
+    c->proxy_thread = std::thread([c]() { c->proxy_loop(); });
 
     *out_comm = c;
     return BE_OK;
@@ -607,50 +1203,128 @@ extern "C" int32_t be_roce_init(const be_roce_config_t *cfg, be_roce_comm_t **ou
 
 extern "C" void be_roce_close(be_roce_comm_t *c) {
     if (!c) return;
-    for (uint32_t r = 0; r < kMaxRails; ++r) c->rails[r].destroy();
-    if (c->ev) cudaEventDestroy(c->ev);
-    for (int s = 0; s < kSlots; ++s) {
-        if (c->h_send[s]) cudaFreeHost(c->h_send[s]);
-        if (c->h_recv[s]) cudaFreeHost(c->h_recv[s]);
+    /* Signal fault & stop proxy BEFORE cudaDeviceSynchronize() so any waiting GPU kernel exits immediately! */
+    c->stop_proxy.store(true, std::memory_order_relaxed);
+    if (c->h_ctx) {
+        __atomic_store_n(const_cast<uint32_t*>(&c->h_ctx->fault), 1u, __ATOMIC_RELEASE);
     }
+    if (c->proxy_thread.joinable()) c->proxy_thread.join();
+    cudaDeviceSynchronize();
+
+    for (uint32_t r = 0; r < c->num_cw_rails; ++r) {
+        uint64_t delta = read_ib_hw_counter(c->cw_rails[r].dev_name, "packet_seq_err") - c->cw_rails[r].init_pkt_seq_err;
+        if (delta > 0ULL) {
+            std::fprintf(stderr, "[spark_roce] rank=%u cw_rail[%u]=%s packet_seq_err_delta=%llu\n",
+                         c->rank, r, c->cw_rails[r].dev_name.c_str(), static_cast<unsigned long long>(delta));
+        }
+    }
+    for (uint32_t r = 0; r < c->num_ccw_rails; ++r) {
+        uint64_t delta = read_ib_hw_counter(c->ccw_rails[r].dev_name, "packet_seq_err") - c->ccw_rails[r].init_pkt_seq_err;
+        if (delta > 0ULL) {
+            std::fprintf(stderr, "[spark_roce] rank=%u ccw_rail[%u]=%s packet_seq_err_delta=%llu\n",
+                         c->rank, r, c->ccw_rails[r].dev_name.c_str(), static_cast<unsigned long long>(delta));
+        }
+    }
+
+    for (int r = 0; r < kMaxRails; ++r) {
+        c->cw_rails[r].destroy();
+        c->ccw_rails[r].destroy();
+    }
+    if (c->ev) cudaEventDestroy(c->ev);
+    for (int s = 0; s < kRingSlots; ++s) {
+        if (c->h_send[s]) cudaFreeHost(c->h_send[s]);
+        for (int p = 0; p < kMaxPeers; ++p) {
+            if (c->h_recv[s][p]) cudaFreeHost(c->h_recv[s][p]);
+        }
+    }
+    if (c->d_bar) cudaFree(c->d_bar);
+    if (c->h_ctx) cudaFreeHost(c->h_ctx);
     delete c;
 }
 
 extern "C" int32_t be_roce_allreduce_bf16(be_roce_comm_t *c, void *d_buf, size_t elems, void *cuda_stream) {
     if (!c) return BE_ERR_INVALID_ARG;
-    if (c->world_size <= 1 || elems == 0) return BE_OK;
+    if (c->world_size <= 1u || elems == 0) return BE_OK;
     const size_t nbytes = elems * sizeof(uint16_t);
     if (nbytes > c->buf_bytes) return BE_ERR_INVALID_ARG;
-    cudaStream_t st = static_cast<cudaStream_t>(cuda_stream);
-    const int s = c->slot;
-    c->slot ^= 1;
-
-    be_roce_launch_stage_to_nic(c->d_send[s], d_buf, nbytes, st);
-    cudaEventRecord(c->ev, st);
-    cudaEventSynchronize(c->ev);
-
-    if (!c->exchange_bytes(s, nbytes)) return BE_ERR_COMM_FAILED;
-
-    be_roce_launch_reduce_bf16_tp2(d_buf, c->d_recv[s], elems, c->rank, st);
+    if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
+        return BE_ERR_COMM_FAILED;
+    }
+    be_roce_launch_allreduce_bf16_zerosync(c->d_ctx, d_buf, elems, static_cast<cudaStream_t>(cuda_stream));
     return BE_OK;
 }
 
 extern "C" int32_t be_roce_allreduce_f32(be_roce_comm_t *c, float *d_buf, size_t elems, void *cuda_stream) {
     if (!c) return BE_ERR_INVALID_ARG;
-    if (c->world_size <= 1 || elems == 0) return BE_OK;
-    const size_t nbytes = elems * sizeof(float);
-    if (nbytes > c->buf_bytes) return BE_ERR_INVALID_ARG;
-    cudaStream_t st = static_cast<cudaStream_t>(cuda_stream);
-    const int s = c->slot;
-    c->slot ^= 1;
+    if (c->world_size <= 1u || elems == 0) return BE_OK;
+    if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
+        return BE_ERR_COMM_FAILED;
+    }
+    const size_t max_elems = c->buf_bytes / sizeof(float);
+    if (max_elems == 0) return BE_ERR_INVALID_ARG;
+    size_t off = 0;
+    while (off < elems) {
+        const size_t chunk = std::min(max_elems, elems - off);
+        be_roce_launch_allreduce_f32_zerosync(c->d_ctx, d_buf + off, chunk, static_cast<cudaStream_t>(cuda_stream));
+        off += chunk;
+    }
+    return BE_OK;
+}
 
-    be_roce_launch_stage_to_nic(c->d_send[s], d_buf, nbytes, st);
-    cudaEventRecord(c->ev, st);
-    cudaEventSynchronize(c->ev);
+extern "C" int32_t be_roce_allreduce_rmsnorm_bf16(
+    be_roce_comm_t *c,
+    const void     *d_local_bf16,
+    const void     *d_extra_bf16,
+    void           *d_residual_bf16,
+    const void     *d_norm_w_bf16,
+    void           *d_out_bf16,
+    uint32_t        rows,
+    uint32_t        cols,
+    float           eps,
+    void           *cuda_stream)
+{
+    if (!c || !d_local_bf16 || !d_norm_w_bf16 || !d_out_bf16) {
+        return BE_ERR_INVALID_ARG;
+    }
+    if (rows == 0u || cols == 0u) return BE_OK;
+    const size_t nbytes = static_cast<size_t>(rows) * cols * sizeof(uint16_t);
+    if (c->world_size > 1u && nbytes > c->buf_bytes) return BE_ERR_INVALID_ARG;
+    if (c->world_size > 1u &&
+        __atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
+        return BE_ERR_COMM_FAILED;
+    }
+    be_roce_launch_allreduce_rmsnorm_bf16(
+        c->d_ctx, d_local_bf16, d_extra_bf16, d_residual_bf16, d_norm_w_bf16, d_out_bf16,
+        rows, cols, eps, static_cast<cudaStream_t>(cuda_stream));
+    return BE_OK;
+}
 
-    if (!c->exchange_bytes(s, nbytes)) return BE_ERR_COMM_FAILED;
-
-    be_roce_launch_reduce_f32_tp2(d_buf, static_cast<const float*>(c->d_recv[s]), elems, c->rank, st);
+extern "C" int32_t be_roce_allreduce_rmsnorm_fp8(
+    be_roce_comm_t *c,
+    const void     *d_local_bf16,
+    const void     *d_extra_bf16,
+    void           *d_residual_bf16,
+    const void     *d_norm_w_bf16,
+    void           *d_out_fp8_e4m3,
+    void           *d_out_ue8m0_scales,
+    uint32_t        rows,
+    uint32_t        cols,
+    float           eps,
+    void           *cuda_stream)
+{
+    if (!c || !d_local_bf16 || !d_norm_w_bf16 || !d_out_fp8_e4m3 || !d_out_ue8m0_scales || (cols & 31u) != 0u) {
+        return BE_ERR_INVALID_ARG;
+    }
+    if (rows == 0u || cols == 0u) return BE_OK;
+    const size_t nbytes = static_cast<size_t>(rows) * cols * sizeof(uint16_t);
+    if (c->world_size > 1u && nbytes > c->buf_bytes) return BE_ERR_INVALID_ARG;
+    if (c->world_size > 1u &&
+        __atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
+        return BE_ERR_COMM_FAILED;
+    }
+    be_roce_launch_allreduce_rmsnorm_fp8(
+        c->d_ctx, d_local_bf16, d_extra_bf16, d_residual_bf16, d_norm_w_bf16,
+        d_out_fp8_e4m3, d_out_ue8m0_scales, rows, cols, eps, static_cast<cudaStream_t>(cuda_stream));
     return BE_OK;
 }
 
@@ -658,19 +1332,23 @@ extern "C" int32_t be_roce_reduce_scatter_mxfp8(
     be_roce_comm_t *c, const void *d_in_bf16, void *d_out_bf16, size_t total_elems, void *cuda_stream)
 {
     if (!c || (total_elems % 64u) != 0) return BE_ERR_INVALID_ARG;
-    if (c->world_size <= 1) {
-        cudaMemcpyAsync(d_out_bf16, d_in_bf16, total_elems * 2, cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(cuda_stream));
+    cudaStream_t st = static_cast<cudaStream_t>(cuda_stream);
+    if (c->world_size <= 1u) {
+        cudaMemcpyAsync(d_out_bf16, d_in_bf16, total_elems * 2, cudaMemcpyDeviceToDevice, st);
         return BE_OK;
     }
+    if (c->world_size != 2u) return BE_ERR_INVALID_ARG;
     const size_t half = total_elems / 2;
     const size_t groups = half / 32;
     const size_t wire_bytes = ((half + groups + 63ULL) & ~63ULL);
     if (wire_bytes > c->buf_bytes) return BE_ERR_INVALID_ARG;
-    cudaStream_t st = static_cast<cudaStream_t>(cuda_stream);
-    const int s = c->slot;
-    c->slot ^= 1;
 
-    /* Send peer's half quantized to OCP MXFP8 (~2x wire compression!), keep local half in BF16 */
+    /* Drain all in-flight GPU stream/device collectives before reading dev_seq or writing h_send! */
+    cudaDeviceSynchronize();
+    if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
+        return BE_ERR_COMM_FAILED;
+    }
+    const int s = static_cast<int>(__atomic_load_n(const_cast<const uint64_t*>(&c->h_ctx->dev_seq), __ATOMIC_ACQUIRE) & 3ULL);
     const size_t send_off = (c->rank == 0u) ? half : 0u;
     const size_t keep_off = (c->rank == 0u) ? 0u : half;
     const uint16_t* in_u16 = static_cast<const uint16_t*>(d_in_bf16);
@@ -681,9 +1359,10 @@ extern "C" int32_t be_roce_reduce_scatter_mxfp8(
     cudaEventRecord(c->ev, st);
     cudaEventSynchronize(c->ev);
 
-    if (!c->exchange_bytes(s, wire_bytes)) return BE_ERR_COMM_FAILED;
+    int done_slot = 0;
+    if (!c->host_exchange_bytes(done_slot, wire_bytes)) return BE_ERR_COMM_FAILED;
 
-    const uint8_t* recv_fp8 = static_cast<const uint8_t*>(c->d_recv[s]);
+    const uint8_t* recv_fp8 = static_cast<const uint8_t*>(c->d_recv[done_slot][0]);
     const uint8_t* recv_sc  = recv_fp8 + half;
     be_roce_launch_reduce_mxfp8_tp2(in_u16 + keep_off, recv_fp8, recv_sc, d_out_bf16, half, c->rank, st);
     return BE_OK;
@@ -694,135 +1373,299 @@ extern "C" int32_t be_roce_allgather_fp8(
 {
     if (!c || local_bytes > c->buf_bytes) return BE_ERR_INVALID_ARG;
     cudaStream_t st = static_cast<cudaStream_t>(cuda_stream);
-    if (c->world_size <= 1) {
+    if (c->world_size <= 1u) {
         cudaMemcpyAsync(d_out_full, d_in_local, local_bytes, cudaMemcpyDeviceToDevice, st);
         return BE_OK;
     }
-    const int s = c->slot;
-    c->slot ^= 1;
-
+    /* Drain all in-flight GPU stream/device collectives before reading dev_seq or writing h_send! */
+    cudaDeviceSynchronize();
+    if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
+        return BE_ERR_COMM_FAILED;
+    }
+    const int s = static_cast<int>(__atomic_load_n(const_cast<const uint64_t*>(&c->h_ctx->dev_seq), __ATOMIC_ACQUIRE) & 3ULL);
     be_roce_launch_stage_to_nic(c->d_send[s], d_in_local, local_bytes, st);
     cudaEventRecord(c->ev, st);
     cudaEventSynchronize(c->ev);
 
-    if (!c->exchange_bytes(s, local_bytes)) return BE_ERR_COMM_FAILED;
+    int done_slot = 0;
+    if (!c->host_exchange_bytes(done_slot, local_bytes)) return BE_ERR_COMM_FAILED;
 
     uint8_t* out_u8 = static_cast<uint8_t*>(d_out_full);
-    size_t my_off   = c->rank * local_bytes;
-    size_t peer_off = (1u - c->rank) * local_bytes;
-    cudaMemcpyAsync(out_u8 + my_off, d_in_local, local_bytes, cudaMemcpyDeviceToDevice, st);
-    be_roce_launch_copy_from_nic(out_u8 + peer_off, c->d_recv[s], local_bytes, st);
+    cudaMemcpyAsync(out_u8 + c->rank * local_bytes, d_in_local, local_bytes, cudaMemcpyDeviceToDevice, st);
+    const uint32_t ws = c->world_size;
+    be_roce_launch_copy_from_nic(out_u8 + ((c->rank + 1u) % ws) * local_bytes, c->d_recv[done_slot][0], local_bytes, st);
+    if (ws >= 3u) {
+        be_roce_launch_copy_from_nic(out_u8 + ((c->rank + ws - 1u) % ws) * local_bytes, c->d_recv[done_slot][1], local_bytes, st);
+    }
+    if (ws == 4u) {
+        be_roce_launch_copy_from_nic(out_u8 + ((c->rank + 2u) % ws) * local_bytes, c->d_recv[done_slot][2], local_bytes, st);
+    }
     return BE_OK;
 }
 
 extern "C" int32_t be_roce_bcast_ctrl_64b(be_roce_comm_t *c, void *msg_64b) {
     if (!c || !msg_64b) return BE_ERR_INVALID_ARG;
-    if (c->world_size <= 1) return BE_OK;
-    const int s = c->slot;
-    c->slot ^= 1;
-    memcpy(c->h_send[s], msg_64b, 64);
-    if (!c->exchange_bytes(s, 64)) return BE_ERR_COMM_FAILED;
-    if (c->rank != 0u) memcpy(msg_64b, c->h_recv[s], 64);
+    if (c->world_size <= 1u) return BE_OK;
+    /* Drain any asynchronous GPU collectives before accessing dev_seq or h_send[s]! */
+    cudaDeviceSynchronize();
+    if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
+        return BE_ERR_COMM_FAILED;
+    }
+    const int s = static_cast<int>(__atomic_load_n(const_cast<const uint64_t*>(&c->h_ctx->dev_seq), __ATOMIC_ACQUIRE) & 3ULL);
+    std::memcpy(c->h_send[s], msg_64b, 64);
+    dma_fence();
+    int done_slot = 0;
+    if (!c->host_exchange_bytes(done_slot, 64)) return BE_ERR_COMM_FAILED;
+    if (c->rank != 0u) {
+        const uint32_t ws = c->world_size;
+        int peer_idx = 0;
+        if (((c->rank + 1u) % ws) == 0u)           peer_idx = 0;
+        else if (((c->rank + ws - 1u) % ws) == 0u) peer_idx = 1;
+        else                                       peer_idx = 2;
+        std::memcpy(msg_64b, c->h_recv[done_slot][peer_idx], 64);
+    }
     return BE_OK;
 }
 
-extern "C" int32_t be_roce_selftest_tp2(const be_roce_config_t *cfg, be_roce_stats_t *out_stats) {
+extern "C" int32_t be_roce_selftest_cluster(
+    const be_roce_config_t *cfg,
+    be_roce_stats_t        *out_stats,
+    be_roce_bench_point_t  *out_points,
+    uint32_t                max_points,
+    uint32_t               *out_num_points)
+{
     if (!cfg || !out_stats) return BE_ERR_INVALID_ARG;
-    memset(out_stats, 0, sizeof(*out_stats));
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    if (out_num_points) *out_num_points = 0u;
+
     be_roce_comm_t *c = nullptr;
     int32_t rc = be_roce_init(cfg, &c);
     if (rc != BE_OK) return rc;
 
-    out_stats->active_rails = c->num_rails;
-    out_stats->negotiated_mtu = c->num_rails ? c->rails[0].negotiated_mtu : 0u;
-    out_stats->max_inline_bytes = c->num_rails ? c->rails[0].max_inline : 0u;
+    out_stats->active_rails     = c->num_cw_rails + c->num_ccw_rails;
+    out_stats->negotiated_mtu   = c->num_cw_rails ? c->cw_rails[0].negotiated_mtu : 0u;
+    out_stats->max_inline_bytes = c->num_cw_rails ? c->cw_rails[0].max_inline : 0u;
 
     cudaStream_t st = nullptr;
     cudaStreamCreate(&st);
 
-    /* 1. Bit-exact 0-ULP BF16 AllReduce parity test (8192 elems = 16 KiB) */
-    const size_t small_n = 8192;
-    std::vector<__nv_bfloat16> h_loc(small_n), h_ref(small_n), h_out(small_n);
-    for (size_t i = 0; i < small_n; ++i) {
-        __nv_bfloat16 v0 = __float2bfloat16_rn(sinf((float)i * 0.17f) * 3.1f);
-        __nv_bfloat16 v1 = __float2bfloat16_rn(cosf((float)i * 0.11f) * 2.7f);
-        h_loc[i] = (c->rank == 0u) ? v0 : v1;
-        h_ref[i] = __float2bfloat16_rn(__bfloat162float(v0) + __bfloat162float(v1));
-    }
-    __nv_bfloat16 *d_small = nullptr;
-    cudaMalloc(&d_small, small_n * 2);
-    cudaMemcpy(d_small, h_loc.data(), small_n * 2, cudaMemcpyHostToDevice);
-    rc = be_roce_allreduce_bf16(c, d_small, small_n, st);
-    cudaStreamSynchronize(st);
-    cudaMemcpy(h_out.data(), d_small, small_n * 2, cudaMemcpyDeviceToHost);
-
-    double max_err = 0.0;
-    for (size_t i = 0; i < small_n; ++i) {
-        uint16_t a, b;
-        memcpy(&a, &h_out[i], 2);
-        memcpy(&b, &h_ref[i], 2);
-        if (a != b) {
-            double e = fabs((double)__bfloat162float(h_out[i]) - (double)__bfloat162float(h_ref[i]));
-            if (e > max_err) max_err = e;
-            if (max_err == 0.0) max_err = 1.0e-9;
+    const size_t raw_sizes[5] = {
+        4096ULL,
+        14336ULL,
+        65536ULL,
+        1ULL << 20,
+        16ULL << 20
+    };
+    std::vector<size_t> sizes;
+    size_t max_sz = 0ULL;
+    for (size_t sz : raw_sizes) {
+        if (sz <= c->buf_bytes) {
+            sizes.push_back(sz);
+            if (sz > max_sz) max_sz = sz;
         }
     }
-    out_stats->max_ulp_err = max_err;
-
-    /* 2. Small message latency probe (16 KiB BF16 AllReduce, 20 iters, post-warmup median) */
-    std::vector<double> small_us;
-    for (int it = 0; it < 20; ++it) {
-        auto t0 = std::chrono::steady_clock::now();
-        be_roce_allreduce_bf16(c, d_small, small_n, st);
-        cudaStreamSynchronize(st);
-        auto t1 = std::chrono::steady_clock::now();
-        if (it >= 4) small_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+    if (sizes.empty()) {
+        cudaStreamDestroy(st);
+        be_roce_close(c);
+        return BE_ERR_INVALID_ARG;
     }
-    std::sort(small_us.begin(), small_us.end());
-    out_stats->small_ar_us = small_us[small_us.size() / 2];
-    cudaFree(d_small);
 
-    /* 3. Large message dual-rail bandwidth probe (8 MiB BF16 AllReduce + MXFP8 Reduce-Scatter) */
-    const size_t large_n = 4ULL << 20; /* 4M BF16 = 8 MiB */
-    __nv_bfloat16 *d_large = nullptr, *d_rs_out = nullptr;
-    cudaMalloc(&d_large, large_n * 2);
-    cudaMalloc(&d_rs_out, large_n);
-    cudaMemset(d_large, 0x3C, large_n * 2);
+    __nv_bfloat16 *d_buf = nullptr, *d_res = nullptr, *d_out = nullptr, *d_norm_w = nullptr;
+    uint8_t *d_fp8 = nullptr, *d_sc = nullptr;
+    constexpr uint32_t kMaxCols = 7168u;
+    cudaMalloc(&d_buf, max_sz);
+    const size_t fused_cap = std::min<size_t>(max_sz, 1ULL << 20);
+    cudaMalloc(&d_res, fused_cap);
+    cudaMalloc(&d_out, fused_cap);
+    cudaMalloc(&d_fp8, fused_cap / 2);
+    cudaMalloc(&d_sc,  (fused_cap / 64) + 256);
+    cudaMalloc(&d_norm_w, kMaxCols * sizeof(uint16_t));
 
-    std::vector<double> large_s, mxfp8_s;
-    for (int it = 0; it < 10; ++it) {
-        auto t0 = std::chrono::steady_clock::now();
-        be_roce_allreduce_bf16(c, d_large, large_n, st);
+    std::vector<__nv_bfloat16> h_w(kMaxCols);
+    for (uint32_t i = 0; i < kMaxCols; ++i) h_w[i] = __float2bfloat16_rn(1.0f + 0.05f * sinf(static_cast<float>(i)));
+    cudaMemcpy(d_norm_w, h_w.data(), kMaxCols * sizeof(uint16_t), cudaMemcpyHostToDevice);
+
+    double worst_ulp = 0.0;
+    uint32_t n_pts = 0u;
+
+    for (size_t sz : sizes) {
+        const size_t elems = sz / sizeof(uint16_t);
+        const size_t chk_n = std::min<size_t>(elems, 32768ULL);
+        std::vector<__nv_bfloat16> h_loc(chk_n), h_ref(chk_n), h_got(chk_n);
+        for (size_t i = 0; i < chk_n; ++i) {
+            auto val_for_rank = [&](uint32_t rk) -> __nv_bfloat16 {
+                float f = sinf(static_cast<float>(i) * 0.13f + static_cast<float>(rk) * 1.7f) * 2.5f;
+                return __float2bfloat16_rn(f);
+            };
+            h_loc[i] = val_for_rank(c->rank);
+            float f0 = __bfloat162float(val_for_rank(0));
+            float f1 = (c->world_size >= 2u) ? __bfloat162float(val_for_rank(1)) : 0.0f;
+            float f2 = (c->world_size >= 3u) ? __bfloat162float(val_for_rank(2)) : 0.0f;
+            float f3 = (c->world_size >= 4u) ? __bfloat162float(val_for_rank(3)) : 0.0f;
+            float ref_sum = f0;
+            if (c->world_size == 2u)      ref_sum = f0 + f1;
+            else if (c->world_size == 3u) ref_sum = (f0 + f1) + f2;
+            else if (c->world_size == 4u) ref_sum = (f0 + f1) + (f2 + f3);
+            h_ref[i] = __float2bfloat16_rn(ref_sum);
+        }
+        cudaMemset(d_buf, 0, sz);
+        cudaMemcpy(d_buf, h_loc.data(), chk_n * 2, cudaMemcpyHostToDevice);
         cudaStreamSynchronize(st);
-        auto t1 = std::chrono::steady_clock::now();
-        if (it >= 2) large_s.push_back(std::chrono::duration<double>(t1 - t0).count());
-    }
-    std::sort(large_s.begin(), large_s.end());
-    double med_large = large_s[large_s.size() / 2];
-    /* Full-duplex bidirectional bytes transferred across link = 2 * 8 MiB = 16 MiB */
-    out_stats->large_ar_gbps = ((2.0 * static_cast<double>(large_n * 2)) / 1e9) / med_large;
 
-    for (int it = 0; it < 10; ++it) {
-        auto t0 = std::chrono::steady_clock::now();
-        be_roce_reduce_scatter_mxfp8(c, d_large, d_rs_out, large_n, st);
+        if (be_roce_allreduce_bf16(c, d_buf, elems, st) != BE_OK) {
+            worst_ulp = 1.0e9;
+            break;
+        }
         cudaStreamSynchronize(st);
-        auto t1 = std::chrono::steady_clock::now();
-        if (it >= 2) mxfp8_s.push_back(std::chrono::duration<double>(t1 - t0).count());
-    }
-    std::sort(mxfp8_s.begin(), mxfp8_s.end());
-    double med_mx = mxfp8_s[mxfp8_s.size() / 2];
-    /* Effective BF16-equivalent throughput of 8 MiB Reduce-Scatter */
-    out_stats->mxfp8_rs_gbps = ((static_cast<double>(large_n * 2)) / 1e9) / med_mx;
+        cudaMemcpy(h_got.data(), d_buf, chk_n * 2, cudaMemcpyDeviceToHost);
 
-    cudaFree(d_large);
-    cudaFree(d_rs_out);
+        double pt_ulp = 0.0;
+        for (size_t i = 0; i < chk_n; ++i) {
+            uint16_t a, b;
+            std::memcpy(&a, &h_got[i], 2);
+            std::memcpy(&b, &h_ref[i], 2);
+            if (a != b) {
+                double diff = std::fabs(static_cast<double>(__bfloat162float(h_got[i])) -
+                                        static_cast<double>(__bfloat162float(h_ref[i])));
+                if (diff > pt_ulp) pt_ulp = diff;
+                if (pt_ulp == 0.0) pt_ulp = 1.0;
+            }
+        }
+        if (pt_ulp > worst_ulp) worst_ulp = pt_ulp;
+
+        const int warmup  = (sz <= 65536ULL) ? 16 : 4;
+        const int samples = (sz <= 65536ULL) ? 25 : 10;
+        const int batch_k = (sz <= 65536ULL) ? 16 : 4;
+
+        for (int w = 0; w < warmup; ++w) {
+            be_roce_allreduce_bf16(c, d_buf, elems, st);
+        }
+        cudaStreamSynchronize(st);
+
+        std::vector<double> ar_us;
+        ar_us.reserve(samples);
+        for (int it = 0; it < samples; ++it) {
+            auto t0 = std::chrono::steady_clock::now();
+            for (int b = 0; b < batch_k; ++b) {
+                be_roce_allreduce_bf16(c, d_buf, elems, st);
+            }
+            cudaStreamSynchronize(st);
+            auto t1 = std::chrono::steady_clock::now();
+            ar_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() / batch_k);
+        }
+        std::sort(ar_us.begin(), ar_us.end());
+        const double med_us = ar_us[ar_us.size() / 2];
+        const double med_s  = med_us * 1.0e-6;
+
+        double fused_bf16_us = 0.0, fused_fp8_us = 0.0;
+        if (sz <= fused_cap) {
+            uint32_t cols = (sz == 14336ULL) ? 7168u : 2048u;
+            uint32_t rows = static_cast<uint32_t>(elems / cols);
+            if (rows >= 1u) {
+                cudaMemsetAsync(d_res, 0x3C, sz, st);
+                for (int w = 0; w < 8; ++w) {
+                    be_roce_allreduce_rmsnorm_bf16(c, d_buf, nullptr, d_res, d_norm_w, d_out, rows, cols, 1e-6f, st);
+                }
+                cudaStreamSynchronize(st);
+                std::vector<double> f16_v, fp8_v;
+                for (int it = 0; it < 15; ++it) {
+                    auto t0 = std::chrono::steady_clock::now();
+                    for (int b = 0; b < batch_k; ++b) {
+                        be_roce_allreduce_rmsnorm_bf16(c, d_buf, nullptr, d_res, d_norm_w, d_out, rows, cols, 1e-6f, st);
+                    }
+                    cudaStreamSynchronize(st);
+                    auto t1 = std::chrono::steady_clock::now();
+                    f16_v.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() / batch_k);
+                }
+                for (int w = 0; w < 8; ++w) {
+                    be_roce_allreduce_rmsnorm_fp8(c, d_buf, nullptr, d_res, d_norm_w, d_fp8, d_sc, rows, cols, 1e-6f, st);
+                }
+                cudaStreamSynchronize(st);
+                for (int it = 0; it < 15; ++it) {
+                    auto t0 = std::chrono::steady_clock::now();
+                    for (int b = 0; b < batch_k; ++b) {
+                        be_roce_allreduce_rmsnorm_fp8(c, d_buf, nullptr, d_res, d_norm_w, d_fp8, d_sc, rows, cols, 1e-6f, st);
+                    }
+                    cudaStreamSynchronize(st);
+                    auto t1 = std::chrono::steady_clock::now();
+                    fp8_v.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() / batch_k);
+                }
+                std::sort(f16_v.begin(), f16_v.end());
+                std::sort(fp8_v.begin(), fp8_v.end());
+                fused_bf16_us = f16_v[f16_v.size() / 2];
+                fused_fp8_us  = fp8_v[fp8_v.size() / 2];
+            }
+        }
+
+        const double alg_gbps = (static_cast<double>(sz) / 1.0e9) / med_s;
+        const double bus_mult = (c->world_size == 2u)
+                              ? 2.0
+                              : (2.0 * static_cast<double>(c->world_size - 1u) / static_cast<double>(c->world_size));
+        const double wire_mult = (c->world_size == 2u) ? 2.0 : ((c->world_size == 3u) ? 4.0 : 6.0);
+
+        if (sz == 14336ULL || (out_stats->small_ar_us == 0.0 && sz <= 16384ULL)) {
+            out_stats->small_ar_us = med_us;
+        }
+        if (sz >= (1ULL << 20)) {
+            out_stats->large_ar_gbps = alg_gbps * bus_mult;
+        }
+
+        if (out_points && n_pts < max_points) {
+            be_roce_bench_point_t pt{};
+            pt.payload_bytes     = sz;
+            pt.ar_lat_us         = med_us;
+            pt.ar_alg_gbps       = alg_gbps;
+            pt.ar_bus_gbps       = alg_gbps * bus_mult;
+            pt.ar_ring_wire_gbps = alg_gbps * wire_mult;
+            pt.fused_rmsnorm_us  = fused_bf16_us;
+            pt.fused_fp8_us      = fused_fp8_us;
+            pt.max_ulp_err       = pt_ulp;
+            out_points[n_pts++]  = pt;
+        }
+    }
+
+    if (c->world_size == 2u && max_sz >= (2ULL << 20)) {
+        const size_t rs_bytes = std::min<size_t>(max_sz, 8ULL << 20);
+        const size_t rs_elems = rs_bytes / 2;
+        __nv_bfloat16* d_rs_out = nullptr;
+        cudaMalloc(&d_rs_out, rs_bytes / 2);
+        std::vector<double> mx_s;
+        for (int it = 0; it < 8; ++it) {
+            auto t0 = std::chrono::steady_clock::now();
+            be_roce_reduce_scatter_mxfp8(c, d_buf, d_rs_out, rs_elems, st);
+            cudaStreamSynchronize(st);
+            auto t1 = std::chrono::steady_clock::now();
+            if (it >= 2) mx_s.push_back(std::chrono::duration<double>(t1 - t0).count());
+        }
+        std::sort(mx_s.begin(), mx_s.end());
+        out_stats->mxfp8_rs_gbps = (static_cast<double>(rs_bytes) / 1.0e9) / mx_s[mx_s.size() / 2];
+        cudaFree(d_rs_out);
+    }
+
+    const bool faulted = (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u);
+    out_stats->max_ulp_err = faulted ? 1.0e9 : worst_ulp;
+    if (out_num_points) *out_num_points = n_pts;
+
+    cudaFree(d_norm_w);
+    cudaFree(d_sc);
+    cudaFree(d_fp8);
+    cudaFree(d_out);
+    cudaFree(d_res);
+    cudaFree(d_buf);
     cudaStreamDestroy(st);
     be_roce_close(c);
-    return (rc == BE_OK && max_err == 0.0) ? BE_OK : BE_ERR_INTERNAL;
+    return (!faulted && worst_ulp == 0.0) ? BE_OK : BE_ERR_INTERNAL;
+}
+
+extern "C" int32_t be_roce_selftest_tp2(const be_roce_config_t *cfg, be_roce_stats_t *out_stats) {
+    return be_roce_selftest_cluster(cfg, out_stats, nullptr, 0u, nullptr);
 }
 
 #else
 
+extern "C" int32_t be_roce_autodiscover(be_roce_nic_info_t *out_nics, uint32_t max_nics, uint32_t *out_count) {
+    (void)out_nics; (void)max_nics; if (out_count) *out_count = 0u; return BE_ERR_UNAVAILABLE;
+}
 extern "C" int32_t be_roce_init(const be_roce_config_t *cfg, be_roce_comm_t **out_comm) {
     (void)cfg; (void)out_comm; return BE_ERR_UNAVAILABLE;
 }
@@ -832,6 +1675,18 @@ extern "C" int32_t be_roce_allreduce_bf16(be_roce_comm_t *c, void *d_buf, size_t
 }
 extern "C" int32_t be_roce_allreduce_f32(be_roce_comm_t *c, float *d_buf, size_t elems, void *st) {
     (void)c; (void)d_buf; (void)elems; (void)st; return BE_ERR_UNAVAILABLE;
+}
+extern "C" int32_t be_roce_allreduce_rmsnorm_bf16(
+    be_roce_comm_t *c, const void *l, const void *e, void *r, const void *w, void *o,
+    uint32_t rows, uint32_t cols, float eps, void *st) {
+    (void)c; (void)l; (void)e; (void)r; (void)w; (void)o; (void)rows; (void)cols; (void)eps; (void)st;
+    return BE_ERR_UNAVAILABLE;
+}
+extern "C" int32_t be_roce_allreduce_rmsnorm_fp8(
+    be_roce_comm_t *c, const void *l, const void *e, void *r, const void *w, void *o, void *s,
+    uint32_t rows, uint32_t cols, float eps, void *st) {
+    (void)c; (void)l; (void)e; (void)r; (void)w; (void)o; (void)s; (void)rows; (void)cols; (void)eps; (void)st;
+    return BE_ERR_UNAVAILABLE;
 }
 extern "C" int32_t be_roce_reduce_scatter_mxfp8(be_roce_comm_t *c, const void *in, void *out, size_t n, void *st) {
     (void)c; (void)in; (void)out; (void)n; (void)st; return BE_ERR_UNAVAILABLE;
@@ -844,6 +1699,12 @@ extern "C" int32_t be_roce_bcast_ctrl_64b(be_roce_comm_t *c, void *msg) {
 }
 extern "C" int32_t be_roce_selftest_tp2(const be_roce_config_t *cfg, be_roce_stats_t *out_stats) {
     (void)cfg; (void)out_stats; return BE_ERR_UNAVAILABLE;
+}
+extern "C" int32_t be_roce_selftest_cluster(
+    const be_roce_config_t *cfg, be_roce_stats_t *out_stats,
+    be_roce_bench_point_t *out_pts, uint32_t max_pts, uint32_t *out_n) {
+    (void)cfg; (void)out_stats; (void)out_pts; (void)max_pts; if (out_n) *out_n = 0u;
+    return BE_ERR_UNAVAILABLE;
 }
 
 #endif

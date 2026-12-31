@@ -53,6 +53,10 @@ typedef struct be_eng_opts_abi_t {
     uint32_t    load_vision;
     const char *ssd_cache_dir;
     uint32_t    ssd_cache_mb;
+    uint32_t    profile_ms;
+    const char *draft_path;
+    uint32_t    draft_k;
+    const char *engram_dir;
 } be_eng_opts_abi_t;
 
 typedef struct be_eng_info_abi_t {

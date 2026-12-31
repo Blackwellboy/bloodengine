@@ -198,6 +198,18 @@ priv fn adjust_tier_counts(mut mgr: SsdExpertManager, old_tier: ExpertTier, new_
     }
 }
 
+priv fn has_unpinned(mgr: SsdExpertManager, tier: ExpertTier) -> bool {
+    let n = mgr.soa.len()
+    let i: u64 = 0
+    while i < n {
+        if mgr.soa.tier[i] == tier && !mgr.soa.pinned[i] {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
 /// Columnar SoA eviction: sweeps ONLY `soa.tier`, `soa.pinned`, and `soa.gdsf_priority`!
 priv fn evict_one(mut mgr: SsdExpertManager, from_tier: ExpertTier, to_tier: ExpertTier) -> bool {
     let victim: u64 = 18446744073709551615u64
@@ -256,26 +268,40 @@ pub fn SsdExpertManager.resolve_layer_routes(
                     ram_promos += 1
                     mgr.total_ram_hits += 1
                     if mgr.gpu_slot_budget > 0 {
-                        if mgr.gpu_hot_count >= mgr.gpu_slot_budget {
-                            let _ = evict_one(mut mgr, .GpuHot, .HostRam)
+                        let can_promote = if mgr.gpu_hot_count >= mgr.gpu_slot_budget {
+                            evict_one(mut mgr, .GpuHot, .HostRam)
+                        } else {
+                            true
                         }
-                        mgr.soa.tier[idx] = .GpuHot
-                        adjust_tier_counts(mut mgr, .HostRam, .GpuHot)
+                        if can_promote {
+                            mgr.soa.tier[idx] = .GpuHot
+                            adjust_tier_counts(mut mgr, .HostRam, .GpuHot)
+                        }
                     }
                 },
                 .SsdCold => {
                     ssd_reads += 1
                     mgr.total_ssd_reads += 1
                     if mgr.gpu_slot_budget > 0 {
-                        if mgr.gpu_hot_count >= mgr.gpu_slot_budget {
-                            let target: ExpertTier = if mgr.ram_slot_budget > 0 { .HostRam } else { .SsdCold }
-                            if target == .HostRam && mgr.host_ram_count >= mgr.ram_slot_budget {
-                                let _ = evict_one(mut mgr, .HostRam, .SsdCold)
+                        let can_promote = if mgr.gpu_hot_count >= mgr.gpu_slot_budget {
+                            if !has_unpinned(mgr, .GpuHot) {
+                                false
+                            } else {
+                                let target: ExpertTier = if mgr.ram_slot_budget > 0 { .HostRam } else { .SsdCold }
+                                if target == .HostRam && mgr.host_ram_count >= mgr.ram_slot_budget {
+                                    if !evict_one(mut mgr, .HostRam, .SsdCold) {
+                                        target = .SsdCold
+                                    }
+                                }
+                                evict_one(mut mgr, .GpuHot, target)
                             }
-                            let _ = evict_one(mut mgr, .GpuHot, target)
+                        } else {
+                            true
                         }
-                        mgr.soa.tier[idx] = .GpuHot
-                        adjust_tier_counts(mut mgr, .SsdCold, .GpuHot)
+                        if can_promote {
+                            mgr.soa.tier[idx] = .GpuHot
+                            adjust_tier_counts(mut mgr, .SsdCold, .GpuHot)
+                        }
                     }
                 },
             }

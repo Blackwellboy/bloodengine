@@ -23,6 +23,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cublasLt.h>
+#include "be_quant_math.cuh"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -599,7 +600,8 @@ static __global__ __launch_bounds__(64, 8) void k_qwen3_rope(
     float* xp = x + (static_cast<size_t>(m) * nh + h) * hd;
     for (uint32_t p = threadIdx.x; p < half_d; p += 64u) {
         float ang = static_cast<float>(pos) * powf(theta, -static_cast<float>(2u * p) / static_cast<float>(hd));
-        float c = cosf(ang), s = sinf(ang);
+        float s = 0.0f, c = 1.0f;
+        bloodengine::cuda_math::be_sincosf_zerostack(ang, &s, &c);
         float x0 = xp[p], x1 = xp[p + half_d];
         xp[p] = x0 * c - x1 * s;
         xp[p + half_d] = x0 * s + x1 * c;

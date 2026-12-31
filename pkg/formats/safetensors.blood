@@ -138,8 +138,34 @@ pub fn parse_safetensors_header(bytes: [u8]) -> SafetensorsHeader fails { Format
     }
 }
 
-/// Read and parse a safetensors header directly from disk using Blood's `std.sys.Fs` capability.
+priv fn read_safetensors_header_fd(fd: std.os.Fd) -> SafetensorsHeader needs { std.sys.Fs } fails { std.sys.IoError, FormatError } {
+    let prefix8 = std.sys.Fs.read_exact_at(fd, 0u64, 8u64) catch {
+        err => {
+            if err.kind == .UnexpectedEof {
+                fail .TruncatedHeader
+            }
+            fail err
+        }
+    }
+    let header_len = std.bytes.load_u64_le(prefix8, 0u64)
+    if header_len == 0u64 || header_len > 256_000_000u64 {
+        fail .TruncatedHeader
+    }
+    let bounded_hdr = std.sys.Fs.read_exact_at(fd, 0u64, 8u64 + header_len) catch {
+        err => {
+            if err.kind == .UnexpectedEof {
+                fail .TruncatedHeader
+            }
+            fail err
+        }
+    }
+    parse_safetensors_header(bounded_hdr)?
+}
+
+/// Read and parse ONLY the `[8 + header_len]` safetensors header prefix from disk via `pread`
+/// (`std.sys.Fs.read_exact_at`), never reading multi-gigabyte tensor weight payloads into RAM!
 pub fn read_safetensors_file(path: str) -> SafetensorsHeader needs { std.sys.Fs } fails { std.sys.IoError, FormatError } {
-    let raw = std.sys.Fs.read(path)?
-    parse_safetensors_header(raw)?
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    read_safetensors_header_fd(fd)?
 }

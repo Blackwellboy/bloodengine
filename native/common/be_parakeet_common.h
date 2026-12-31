@@ -412,8 +412,19 @@ struct BeAudioSafetensors {
             for (size_t i = 0; i < n; ++i) {
                 uint16_t h = tmp[i];
                 uint32_t s = (h & 0x8000u) << 16u, e = (h >> 10u) & 31u, m = h & 0x3FFu;
-                uint32_t fb = (e == 0u) ? s : ((e == 31u) ? (s | 0x7F800000u | (m << 13u)) : (s | ((e + 112u) << 23u) | (m << 13u)));
-                memcpy(&out[i], &fb, 4);
+                if (e == 0u) {
+                    if (m == 0u) {
+                        memcpy(&out[i], &s, 4);
+                    } else {
+                        float val = ldexpf(static_cast<float>(m), -24);
+                        out[i] = (s != 0u) ? -val : val;
+                    }
+                } else {
+                    uint32_t fb = (e == 31u)
+                        ? (s | 0x7F800000u | (m << 13u))
+                        : (s | ((e + 112u) << 23u) | (m << 13u));
+                    memcpy(&out[i], &fb, 4);
+                }
             }
         }
         return true;
@@ -534,9 +545,8 @@ struct BeParakeetTdtDecoder {
 #endif
     }
 
-    void lstm_step(int l, const float* x, float* h, float* c) const {
+    void lstm_step(int l, const float* x, float* h, float* c, float* gates) const {
         const uint32_t H = pred_h, G = 4u * H;
-        std::vector<float> gates(G);
         for (uint32_t g = 0; g < G; ++g) {
             const float* wxr = &wx[l][static_cast<size_t>(g) * H];
             const float* whr = &wh[l][static_cast<size_t>(g) * H];
@@ -557,14 +567,17 @@ struct BeParakeetTdtDecoder {
     std::vector<uint32_t> decode(const float* enc_proj, uint32_t valid_rows) const {
         std::vector<float> h0(pred_h, 0.0f), c0(pred_h, 0.0f), h1(pred_h, 0.0f), c1(pred_h, 0.0f);
         std::vector<float> pred_proj(joint_h, 0.0f);
+        std::vector<float> inp(pred_h, 0.0f);
+        std::vector<float> gates(4u * pred_h, 0.0f);
 
         auto step_pred = [&](int32_t tok_id) {
-            std::vector<float> inp(pred_h, 0.0f);
             if (tok_id >= 0 && static_cast<uint32_t>(tok_id) < vocab_size) {
                 memcpy(inp.data(), &embed[static_cast<size_t>(tok_id) * pred_h], pred_h * 4);
+            } else {
+                memset(inp.data(), 0, pred_h * 4);
             }
-            lstm_step(0, inp.data(), h0.data(), c0.data());
-            lstm_step(1, h0.data(), h1.data(), c1.data());
+            lstm_step(0, inp.data(), h0.data(), c0.data(), gates.data());
+            lstm_step(1, h0.data(), h1.data(), c1.data(), gates.data());
             for (uint32_t o = 0; o < joint_h; ++o) {
                 const float* wr = &pred_w[static_cast<size_t>(o) * pred_h];
                 pred_proj[o] = pred_b[o] + dot_f32(wr, h1.data(), pred_h);

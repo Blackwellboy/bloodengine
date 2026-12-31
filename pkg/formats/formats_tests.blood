@@ -11,16 +11,10 @@ priv fn build_test_safetensors(header_json: str, payload_len: u64) -> Vec<u8> {
 }
 
 test "safetensors parser detects mixed per-module schemes and unaligned u32 offsets" {
-    // 10-byte JSON pad? Actually let's craft an exact JSON header with mixed formats:
-    // - attn.q_proj: MXFP8 (F8_E4M3 weight + U8 scales)
-    // - moe.gate_proj: NVFP4 (U8 weight + F8_E4M3 weight_scale + F32 weight_scale_2)
-    // - lm_head: Affine (U32 weight at offset 2 -> unaligned!) + scales + biases
-    // - norm: BF16 dense
     let hdr = "{\"attn.q_proj.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[4096,4096],\"data_offsets\":[0,2]},\"attn.q_proj.scales\":{\"dtype\":\"U8\",\"shape\":[4096,128],\"data_offsets\":[2,4]},\"lm_head.weight\":{\"dtype\":\"U32\",\"shape\":[128,16],\"data_offsets\":[2,6]},\"lm_head.scales\":{\"dtype\":\"BF16\",\"shape\":[128,2],\"data_offsets\":[6,8]},\"lm_head.biases\":{\"dtype\":\"BF16\",\"shape\":[128,2],\"data_offsets\":[8,10]},\"moe.gate.weight\":{\"dtype\":\"U8\",\"shape\":[64,32],\"data_offsets\":[10,12]},\"moe.gate.weight_scale\":{\"dtype\":\"F8_E4M3\",\"shape\":[64,2],\"data_offsets\":[12,14]},\"moe.gate.weight_scale_2\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[14,18]}}"
     let raw = build_test_safetensors(hdr, 64)
     let parsed = parse_safetensors_header(raw)?
     assert parsed.tensors.len() == 8
-    // header_len may be even or odd, check alignment detector tracks mod-4 accurately
     let schemes = detect_module_schemes(parsed.tensors)
     assert schemes.len() == 3
 
@@ -173,7 +167,6 @@ test "detects janght mixed jt_packed half-integer exl3 mxtq dynamic gguf and com
     assert gguf_type_from_id(142) == .PQ2_0
     assert gguf_type_from_id(143) == .PTQ1_0
 
-    // Dynamic 2.0 mixed GGUF (IQ1_M experts + Q4_K down + TQ1_0 + BF16 mHC + F32 norms)
     let mix = summarize_dynamic_gguf_mix([
         (29u32, 33_554_432u64),
         (12u32, 8_388_608u64),
@@ -190,4 +183,80 @@ test "detects janght mixed jt_packed half-integer exl3 mxtq dynamic gguf and com
     assert is_compressed_tensors_ignored("lm_head", ["lm_head", "re:.*mlp.gate$"])
     assert is_compressed_tensors_ignored("model.layers.3.mlp.gate", ["lm_head", "re:.*mlp.gate$"])
     assert !is_compressed_tensors_ignored("model.layers.3.mlp.up_proj", ["lm_head", "re:.*mlp.gate$"])
+}
+
+test "detects hy41 frontier family by id and latent_moe super_ihc tensor signature" {
+    assert detect_frontier_family_by_id("hy4_1", "tencent/Hy-4.1-Flash") == .Hy41
+    let hdr = "{\"model.layers.0.latent_moe.down.weight\":{\"dtype\":\"BF16\",\"shape\":[64,64],\"data_offsets\":[0,4]},\"model.layers.0.super_ihc.alpha.weight\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[4,8]}}"
+    let parsed = parse_safetensors_header(build_test_safetensors(hdr, 16))?
+    let fam = detect_frontier_family("", "custom-checkpoint", parsed.tensors)
+    assert fam == .Hy41
+    assert fam.to_core_arch() == .HybridLatentMoe
+}
+
+test "detects ling33kda frontier family by id and kda_proj tensor signature" {
+    assert detect_frontier_family_by_id("ling_3_3", "inclusionAI/Ling-3.3-MoE") == .Ling33Kda
+    let hdr = "{\"model.layers.1.attn.kda_proj.weight\":{\"dtype\":\"BF16\",\"shape\":[64,64],\"data_offsets\":[0,4]}}"
+    let parsed = parse_safetensors_header(build_test_safetensors(hdr, 16))?
+    let fam = detect_frontier_family("", "bailing-custom", parsed.tensors)
+    assert fam == .Ling33Kda
+    assert fam.to_core_arch() == .HybridKda
+}
+
+test "detects glm54 frontier family by id and dual_bank_swa index_share tensor signature" {
+    assert detect_frontier_family_by_id("glm5_4", "THUDM/GLM-5.4") == .Glm54
+    let hdr = "{\"model.layers.2.dual_bank_swa.q.weight\":{\"dtype\":\"BF16\",\"shape\":[64,64],\"data_offsets\":[0,4]},\"model.layers.2.index_share.proj.weight\":{\"dtype\":\"BF16\",\"shape\":[64,64],\"data_offsets\":[4,8]}}"
+    let parsed = parse_safetensors_header(build_test_safetensors(hdr, 16))?
+    let fam = detect_frontier_family("", "loop-sparse-ckpt", parsed.tensors)
+    assert fam == .Glm54
+    assert fam.to_core_arch() == .LoopSparse
+}
+
+test "detects minicpmo55 frontier family by id and omnimodal audio tts tensor signature" {
+    assert detect_frontier_family_by_id("minicpm_o_5_5", "openbmb/MiniCPM-o-5.5") == .MiniCpmO55
+    let hdr = "{\"tts_projector.linear.weight\":{\"dtype\":\"BF16\",\"shape\":[64,64],\"data_offsets\":[0,4]},\"audio_resampler.query.weight\":{\"dtype\":\"BF16\",\"shape\":[64,64],\"data_offsets\":[4,8]}}"
+    let parsed = parse_safetensors_header(build_test_safetensors(hdr, 16))?
+    let fam = detect_frontier_family("", "omni-duplex", parsed.tensors)
+    assert fam == .MiniCpmO55
+    assert fam.to_core_arch() == .DecoderGqa
+}
+
+test "detects granite4mamba2 frontier family by id and mamba2 shared_mlp tensor signature" {
+    assert detect_frontier_family_by_id("granite4", "ibm-granite/granite-4.0-hybrid") == .Granite4Mamba2
+    let hdr = "{\"model.layers.0.mamba.conv1d.weight\":{\"dtype\":\"BF16\",\"shape\":[64,4],\"data_offsets\":[0,4]},\"model.layers.0.shared_mlp.input_linear.weight\":{\"dtype\":\"BF16\",\"shape\":[64,64],\"data_offsets\":[4,8]}}"
+    let parsed = parse_safetensors_header(build_test_safetensors(hdr, 16))?
+    let fam = detect_frontier_family("", "hybrid-enterprise", parsed.tensors)
+    assert fam == .Granite4Mamba2
+    assert fam.to_core_arch() == .HybridMamba2
+}
+
+test "detects kimik31 frontier family by id and kda plus mla tensor signature" {
+    assert detect_frontier_family_by_id("kimi_k3_1", "moonshotai/Kimi-K3.1") == .KimiK31
+    let hdr = "{\"model.layers.0.kda.a_log.weight\":{\"dtype\":\"F32\",\"shape\":[64],\"data_offsets\":[0,4]},\"model.layers.1.self_attn.kv_a_proj_with_mqa.weight\":{\"dtype\":\"BF16\",\"shape\":[64,64],\"data_offsets\":[4,8]}}"
+    let parsed = parse_safetensors_header(build_test_safetensors(hdr, 16))?
+    let fam = detect_frontier_family("", "moonshot-custom", parsed.tensors)
+    assert fam == .KimiK31
+    assert fam.to_core_arch() == .HybridKda
+}
+
+test "regression: read_safetensors_file and read_gguf_header use bounded header-only pread via MemFs" {
+    provide { std.sys.MemFs } {
+        let hdr = "{\"w.weight\":{\"dtype\":\"BF16\",\"shape\":[4096,4096],\"data_offsets\":[0,33554432]}}"
+        // Write ONLY 64 bytes of dummy payload even though tensor metadata declares 32 MiB:
+        // header-only pread reads solely `[8 + header_len]` bytes and succeeds cleanly!
+        let raw_st = build_test_safetensors(hdr, 64u64)
+        std.sys.Fs.write("bounded.safetensors", raw_st)?
+        let parsed_st = read_safetensors_file("bounded.safetensors")?
+        assert parsed_st.tensors.len() == 1u64
+        assert parsed_st.total_tensor_bytes == 33_554_432u64
+
+        // Truncated 4-byte safetensors and 10-byte GGUF files fail cleanly with FormatError.TruncatedHeader!
+        std.sys.Fs.write("short.safetensors", [1u8, 2u8, 3u8, 4u8])?
+        let st_opt: Option<SafetensorsHeader> = try read_safetensors_file("short.safetensors")
+        assert st_opt.is_none()
+
+        std.sys.Fs.write("short.gguf", std.bytes.of_str("GGUF123456"))?
+        let gg_opt: Option<GgufHeader> = try read_gguf_header("short.gguf")
+        assert gg_opt.is_none()
+    }
 }

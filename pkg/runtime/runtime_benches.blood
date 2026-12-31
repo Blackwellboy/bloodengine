@@ -30,6 +30,43 @@ pub fn bench_prefix_cache_o1_simd_lookup(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
+/// Hardware microbenchmark (`blood bench`): `std.simd.f32x8` `is_finite_f32_slab` NaN/Inf DiskCache
+/// poison guard over a 1025-float odd-length KV slab (`4.1 KiB`, `0` heap allocs, `0` copies).
+pub fn bench_diskcache_simd_is_finite_slab(mut b: std.perf.Bencher) -> u64 {
+    let slab: Vec<f32> = Vec.with_capacity(1025)
+    let i: u64 = 0
+    while i < 1025 {
+        slab.push(((i % 97).to_f32() - 48.0f32) * 0.03125f32)
+        i += 1
+    }
+    let acc: u64 = 0
+    while b.step() {
+        if is_finite_f32_slab(slab) {
+            acc += 1u64
+        }
+    }
+    acc
+}
+
+/// Hardware microbenchmark (`blood bench`): `plan_roofline_prefill` + `PlattConfidenceGate` +
+/// `evaluate_y_tree_verify` hot step planners (`0` heap allocs, `0` buffer copies).
+pub fn bench_roofline_prefill_platt_ytree(mut b: std.perf.Bencher) -> u64 {
+    let primary: Vec<i32> = [10, 20, 30, 40, 50, 60]
+    let fork: Vec<i32> = [33, 44, 55]
+    let p_top1: Vec<i32> = [10, 20, 33, 99, 99, 99, 99]
+    let f_top1: Vec<i32> = [44, 55, 77]
+    let committed: Vec<i32> = Vec.filled(8, 0i32)
+    let gate = PlattConfidenceGate.calibrated_default()
+    let acc: u64 = 0
+    while b.step() {
+        let tile = plan_roofline_prefill(.AppleM5Max, .Affine { bits: 4, group_size: 64 }, 4096, 5120, 14336)
+        let cont = gate.should_continue(1.25f32)
+        let yt = evaluate_y_tree_verify(primary, 2u32, fork, p_top1, f_top1, mut committed)
+        acc = acc + tile.slc_or_l2_chunk_tokens.to_u64() + yt.committed_tokens.to_u64() + (if cont { 1u64 } else { 0u64 })
+    }
+    acc
+}
+
 /// Hardware microbenchmark (`blood bench`): O(1) direct-indexed `@derive(std.SoA)` `SsdExpertManager`
 /// resolving top-8 experts across a 256-expert MoE layer (`0` heap allocs, `0` buffer copies).
 pub fn bench_ssd_expert_soa_o1_resolve(mut b: std.perf.Bencher) -> u64 {
@@ -81,7 +118,6 @@ pub fn bench_skeleton_sam_o1_ring_propose(mut b: std.perf.Bencher) -> u64 {
         hist.push((i * 31 + 17) & 8191)
         i += 1
     }
-    // Plant an exact 6-gram anchor from offset 4096 with 16 continuation tokens
     let j: u64 = 0
     while j < 6 {
         hist.push(sam.history.len().to_i32() * 0 + hist[4096 + j])

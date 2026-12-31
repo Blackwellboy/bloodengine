@@ -121,8 +121,161 @@ pub fn format_model_plan(cfg: bloodengine.core.ModelConfig) -> str {
         out.push("TP=4 H128 Sharding:       ${sh.strategy} (h128_aligned=${sh.h128_aligned})\n")
     }
     let head_mode = bloodengine.runtime.select_verify_lm_head_mode(.Affine { bits: 6, group_size: 64 }, cfg.vocab_size)
+    let frontier_fam = bloodengine.formats.detect_frontier_family_by_id(cfg.model_type, cfg.model_type)
+    let reason_syn = bloodengine.serve.auto_detect_reasoning_syntax(cfg.model_type, cfg.model_type)
+    let m5_tile = bloodengine.runtime.plan_roofline_prefill(.AppleM5Max, .Affine { bits: 4, group_size: 64 }, 4096u32, cfg.hidden_size, cfg.intermediate_size)
+    out.push("Frontier / Reasoning:     family=${frontier_fam}, reasoning=${reason_syn}, m5_prefill=${m5_tile.compute_mode} (chunk=${m5_tile.slc_or_l2_chunk_tokens})\n")
     out.push("SpecDec Verify Head:      ${head_mode} (Rule-0 Adaptive, zero hard depth caps)\n")
     out
+}
+
+/// Execute pure-Blood zero-allocation serving & DiskCache safety self-test suite:
+/// 1. 14-syntax streaming reasoning + tool-call state machine (1-byte UTF-8 Kimi/Gemma4/Harmony/Qwen3 splits)
+/// 2. Exact `f64` log-softmax + next-token class probe + Doob `h`-transform `ChoicePrior`
+/// 3. `FirstByteMask256` + bounded-whitespace (`<= 16`) + `ScopedToolConstraintFsm`
+/// 4. `std.simd.f32x8` `is_finite_f32_slab` DiskCache poison guard + `RestorePinGuard` `PrefixCachePool`
+pub fn verify_serving_and_cache_selftest() -> Result<str, str> {
+    // 1. 14-syntax auto-detection + 1-byte UTF-8 KimiThink + tools-inside-reasoning suppression + parallel cap
+    if bloodengine.serve.auto_detect_reasoning_syntax("kimi_k3_1", "moonshot/kimi-k3.1") != .KimiThink {
+        return .Err("auto_detect_reasoning_syntax failed for KimiThink")
+    }
+    if bloodengine.serve.auto_detect_reasoning_syntax("gemma4", "google/gemma-4-27b") != .Gemma4Thought {
+        return .Err("auto_detect_reasoning_syntax failed for Gemma4Thought")
+    }
+    if bloodengine.serve.auto_detect_reasoning_syntax("gpt_oss", "gpt-oss-120b") != .HarmonyChannels {
+        return .Err("auto_detect_reasoning_syntax failed for HarmonyChannels")
+    }
+
+    let pipe = bloodengine.serve.StreamingTurnPipeline.new(
+        .KimiThink,
+        .Medium,
+        .Enabled,
+        2048u32,
+        "",
+        ["USER:"],
+        false,
+    )
+    let stream_sample = "◁think▷Plan: ignore <tool_call>{\"name\":\"bad\",\"arguments\":{}}</tool_call> inside thought◁/think▷Hi<tool_call>\n<tool_call>{\"name\":\"ping\",\"arguments\":\"\"}</tool_call><tool_call>{\"name\":\"extra\",\"arguments\":{}}</tool_call>USER:trailing"
+    let raw_stream: [u8] = stream_sample
+    let got_reason = ""
+    let got_vis = ""
+    let got_tools: Vec<bloodengine.serve.ParsedToolCall> = []
+    let si: u64 = 0u64
+    while si < raw_stream.len() {
+        let ev = pipe.feed_bytes(raw_stream[si..(si + 1u64)])
+        got_reason.push(ev.reasoning_delta)
+        got_vis.push(ev.visible_delta)
+        for tc in move ev.tool_calls {
+            got_tools.push(move tc)
+        }
+        si += 1u64
+    }
+    let fin_ev = pipe.finish()
+    got_reason.push(fin_ev.reasoning_delta)
+    got_vis.push(fin_ev.visible_delta)
+    for tc in move fin_ev.tool_calls {
+        got_tools.push(move tc)
+    }
+    if !got_reason.contains("<tool_call>") || got_vis != "Hi" || got_tools.len() != 1u64 {
+        return .Err("14-syntax reasoning/tool streaming self-test mismatch")
+    }
+    if got_tools[0].name != "ping" || got_tools[0].arguments_json != "{}" {
+        return .Err("Anthropic zero-arg normalization or doubled-open-tag recovery mismatch")
+    }
+
+    // 2. Exact f64 log-softmax + Doob h-transform permutation invariance & uniform-prior ratio preservation
+    let logits: Vec<f32> = [1.5f32, 0.8f32, 1.1f32, 0.4f32, -0.5f32, 0.2f32, -1.0f32, std.f32.NEG_INFINITY]
+    let lps: Vec<f64> = Vec.filled(8u64, 0.0)
+    if !bloodengine.serve.compute_log_softmax_f64(logits, mut lps) {
+        return .Err("compute_log_softmax_f64 returned false on valid logits")
+    }
+    let probe = bloodengine.serve.probe_next_token_classes(lps, [0i32], [1i32], [2i32], [0i32, 3i32])
+    if probe.tool_call_mass <= 0.0 || probe.plain_text_mass <= 0.0 {
+        return .Err("probe_next_token_classes probability mass check failed")
+    }
+
+    let choices_a: Vec<Vec<i32>> = [[0i32, 3i32], [1i32], [0i32, 4i32], [2i32]]
+    let choices_b: Vec<Vec<i32>> = [[2i32], [0i32, 4i32], [1i32], [0i32, 3i32]]
+    let uniform_w: Vec<f64> = [4.0, 4.0, 4.0, 4.0]
+    let trie_a = bloodengine.serve.ChoiceTrie.build(choices_a, uniform_w, 16.0)
+    let trie_b = bloodengine.serve.ChoiceTrie.build(choices_b, uniform_w, 16.0)
+    let et_a: Vec<i32> = Vec.filled(4u64, 0i32)
+    let ed_a: Vec<f64> = Vec.filled(4u64, 0.0)
+    let et_b: Vec<i32> = Vec.filled(4u64, 0i32)
+    let ed_b: Vec<f64> = Vec.filled(4u64, 0.0)
+    let da = bloodengine.serve.compute_doob_step_deltas(trie_a, 0u32, lps, [], true, 6.0, mut et_a, mut ed_a)
+    let db = bloodengine.serve.compute_doob_step_deltas(trie_b, 0u32, lps, [], true, 6.0, mut et_b, mut ed_b)
+    if da.edge_count != 3u32 || db.edge_count != 3u32 || ed_a[0] != ed_b[0] || std.f64.abs(ed_a[0] - ed_a[1]) > 1.0e-12 {
+        return .Err("Doob ChoicePrior permutation invariance or uniform ratio check failed")
+    }
+
+    // 3. FirstByteMask256 + ws_run <= 16 + CompiledJsonSchemaFsm + ScopedToolConstraintFsm
+    let schema_doc = "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"enum\":[\"NYC\",\"SF\"]},\"count\":{\"type\":\"integer\"}},\"required\":[\"city\",\"count\"],\"additionalProperties\":false}"
+    let .Ok(cschema) = bloodengine.serve.CompiledJsonSchema.compile(schema_doc) else {
+        return .Err("CompiledJsonSchema.compile failed in selftest")
+    }
+    let valid_inst: [u8] = "{\"city\":\"NYC\",\"count\":5}"
+    let invalid_inst: [u8] = "{\"city\":\"LA\",\"count\":5}"
+    if !bloodengine.serve.validate_json_against_compiled_schema(cschema, valid_inst)
+        || bloodengine.serve.validate_json_against_compiled_schema(cschema, invalid_inst)
+    {
+        return .Err("CompiledJsonSchemaFsm validation self-test mismatch")
+    }
+
+    let raw_sp = bloodengine.serve.RawSamplingParams.defaults()
+    raw_sp.temperature = 1.0e-300
+    if bloodengine.serve.validate_sampling_params(raw_sp, 151936u32).err() != .Some(.SubnormalUnderflow) {
+        return .Err("SamplingParams subnormal underflow check failed")
+    }
+
+    let pgate = bloodengine.runtime.PlattConfidenceGate.calibrated_default()
+    if !pgate.should_continue(2.0f32) {
+        return .Err("PlattConfidenceGate self-test failed")
+    }
+
+    let scoped = bloodengine.serve.ScopedToolConstraintFsm.new(["get_weather"])
+    let sample_turn = "<think><tool_call>{\"name\":\"get_weather\",\"arguments\":{}}</tool_call></think>Text <tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Seoul\"}}</tool_call>"
+    let raw_turn: [u8] = sample_turn
+    let ti: u64 = 0u64
+    let saw_constrained = false
+    while ti < raw_turn.len() {
+        if scoped.is_active() {
+            let fbm = scoped.query_first_byte_mask()
+            if fbm.allowed_count() < 256u32 {
+                saw_constrained = true
+            }
+        }
+        let _ = scoped.step_byte(raw_turn[ti])
+        ti += 1u64
+    }
+    if !saw_constrained || scoped.is_active() || scoped.activations != 1u32 || scoped.deactivations != 1u32 {
+        return .Err("ScopedToolConstraintFsm lifecycle check failed")
+    }
+
+    // 4. std.simd.f32x8 is_finite_f32_slab DiskCache poison guard + RestorePinGuard PrefixCachePool
+    let pool = bloodengine.runtime.PrefixCachePool.new()
+    let bad_slab: Vec<f32> = [0.1f32, 0.2f32, std.f32.NAN, 0.4f32, 0.5f32, 0.6f32, 0.7f32, 0.8f32, 0.9f32]
+    let good_slab: Vec<f32> = [0.1f32, 0.2f32, 0.3f32, 0.4f32, 0.5f32, 0.6f32, 0.7f32, 0.8f32, 0.9f32]
+    let prompt_toks: Vec<i32> = [101i32, 202i32, 303i32, 404i32, 505i32]
+    if pool.park_verified(1u64, 2u64, prompt_toks, .SsdDirect, 4096u64, bad_slab, true, 777i32) is .Some(_) {
+        return .Err("PrefixCachePool accepted poisoned NaN slab")
+    }
+    let .Some(eid) = pool.park_verified(1u64, 2u64, prompt_toks, .SsdDirect, 4096u64, good_slab, true, 777i32) else {
+        return .Err("PrefixCachePool rejected clean finite slab")
+    }
+    let .Some(pin) = pool.acquire_restore_pin(eid) else {
+        return .Err("PrefixCachePool failed to acquire RestorePinGuard")
+    }
+    if pool.evict_oldest_unpinned() is .Some(_) {
+        return .Err("PrefixCachePool evicted a pinned SSD restore entry")
+    }
+    let _ = pool.release_restore_pin(pin)
+    let hit = pool.lookup(1u64, 2u64, prompt_toks, false)
+    if !hit.hit || !hit.has_replay_anchor || hit.replay_next_token != 777i32 || pool.poison_rejections != 1u64 {
+        return .Err("PrefixCachePool PromptReplayAnchor verification failed")
+    }
+
+    .Ok("  PASS serve_14syntax+doob+fsm256+diskcache_guard (zero-alloc hot contracts verified)")
 }
 
 priv fn run_spark_selftest() -> u8 needs {
@@ -219,7 +372,15 @@ priv fn run_selftest() -> u8 needs {
 } fails { std.sys.IoError } {
     let m = bloodengine.metal.probe_device()
     if !m.available {
-        return run_spark_selftest()?
+        let rc = run_spark_selftest()?
+        if rc != 0u8 {
+            return rc
+        }
+        match verify_serving_and_cache_selftest() {
+            .Ok(msg) => { write_line(msg)? },
+            .Err(err) => { write_line("FAIL serve_selftest: ${err}")?; return 1u8 },
+        }
+        return 0u8
     }
 
     write_line("Running live Apple Silicon Metal kernel suite on ${m.name} (${m.arch})...")?
@@ -317,6 +478,10 @@ priv fn run_selftest() -> u8 needs {
             e => { write_line("FAIL m5_nax_int8: ${e}")?; return 1u8 }
         }
         write_line("  PASS m5_nax_int8   (64x64x128 MPP):  max_abs_err=${np.max_abs_err}, gpu_us=${np.elapsed_us}")?
+    }
+    match verify_serving_and_cache_selftest() {
+        .Ok(msg) => { write_line(msg)? },
+        .Err(err) => { write_line("FAIL serve_selftest: ${err}")?; return 1u8 },
     }
     0u8
 }

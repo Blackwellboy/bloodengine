@@ -1,0 +1,1823 @@
+namespace bloodengine.serve
+
+/// All 14 model-family streaming reasoning / thinking delimiter syntaxes.
+@derive(Copy, Eq, Show)
+pub enum ReasoningSyntax {
+    /// DeepSeek-R1 / V3.1 / V4 / V4.1 (`<think>..</think>`).
+    DeepSeekThink,
+    /// Qwen3 / Qwen3.5 / Qwen4 / QwQ (`<think>..</think>` + implicit-open when prompt ends with `<think>\n`).
+    Qwen3Think,
+    /// GPT-OSS Harmony (`<|channel|>analysis<|message|>..<|end|><|start|>assistant<|channel|>final<|message|>`).
+    HarmonyChannels,
+    /// ByteDance Seed-OSS (`<seed:think>..</seed:think>`).
+    SeedThink,
+    /// Baidu ERNIE-4.5 / X1 / 5.5 (`<think>..</think>`).
+    ErnieThink,
+    /// Tencent HunYuan-T1 / A13B / Hy-4.1 (`<think>..</think>`).
+    HunYuanThink,
+    /// Upstage Solar-Pro-2 / Solar-Reasoning (`<think>..</think>`).
+    SolarThink,
+    /// Xiaomi MiMo (`<think>..</think>`).
+    MiMoThink,
+    /// RedNote dots.llm1 / Dots (`<think>..</think>`).
+    DotsThink,
+    /// Google Gemma-4 (`<|thought|>\n..<|thought|>`).
+    Gemma4Thought,
+    /// Zhipu GLM-4.5 / Z1 / 5 / 5.4 (`<think>..</think>`).
+    GlmThink,
+    /// MiniMax-M1 / M2 / M3 (`<think>..</think>`).
+    MinimaxThink,
+    /// Moonshot Kimi-K2 / K2.5 / K3.1 (`◁think▷..◁/think▷`).
+    KimiThink,
+    /// StepFun Step-3 / Step-3.5 (`<think>..</think>`).
+    Step3Think,
+}
+
+/// Canonical `(open_tag, close_tag)` delimiter pair for each of the 14 reasoning syntaxes.
+pub fn reasoning_delimiters(syntax: ReasoningSyntax) -> (str, str) {
+    match syntax {
+        .DeepSeekThink | .Qwen3Think | .ErnieThink | .HunYuanThink | .SolarThink | .MiMoThink | .DotsThink | .GlmThink | .MinimaxThink | .Step3Think => {
+            ("<think>", "</think>")
+        },
+        .HarmonyChannels => {
+            ("<|channel|>analysis<|message|>", "<|end|><|start|>assistant<|channel|>final<|message|>")
+        },
+        .SeedThink => {
+            ("<seed:think>", "</seed:think>")
+        },
+        .Gemma4Thought => {
+            ("<|thought|>\n", "<|thought|>")
+        },
+        .KimiThink => {
+            ("◁think▷", "◁/think▷")
+        },
+    }
+}
+
+/// Auto-detect the exact `ReasoningSyntax` across all 14 model families from `(arch, model_id)`.
+pub fn auto_detect_reasoning_syntax(arch: str, model_id: str) -> ReasoningSyntax {
+    let a = std.text.ascii_lower_str(arch)
+    let m = std.text.ascii_lower_str(model_id)
+
+    if a.contains("gpt_oss") || a.contains("harmony") || m.contains("gpt-oss") || m.contains("gpt_oss") || m.contains("harmony") {
+        return .HarmonyChannels
+    }
+    if a.contains("seed") || m.contains("seed-oss") || m.contains("seed_oss") || m.contains("seed-thinking") {
+        return .SeedThink
+    }
+    if a.contains("gemma4") || a.contains("gemma_4") || m.contains("gemma-4") || m.contains("gemma4") || m.contains("gemma_4") {
+        return .Gemma4Thought
+    }
+    if a.contains("kimi") || m.contains("kimi") || m.contains("moonshot") {
+        return .KimiThink
+    }
+    if a.contains("ernie") || m.contains("ernie") {
+        return .ErnieThink
+    }
+    if a.contains("hunyuan") || a.contains("hy4") || a.contains("hy_v") || m.contains("hunyuan") || m.contains("hy-4") || m.contains("hy4") {
+        return .HunYuanThink
+    }
+    if a.contains("solar") || m.contains("solar") {
+        return .SolarThink
+    }
+    if a.contains("mimo") || m.contains("mimo") {
+        return .MiMoThink
+    }
+    if a.contains("dots") || m.contains("dots") {
+        return .DotsThink
+    }
+    if a.contains("glm") || m.contains("glm") {
+        return .GlmThink
+    }
+    if a.contains("minimax") || m.contains("minimax") {
+        return .MinimaxThink
+    }
+    if a.contains("step3") || a.contains("step_3") || m.contains("step-3") || m.contains("step3") {
+        return .Step3Think
+    }
+    if a.contains("qwen3") || a.contains("qwen4") || m.contains("qwen3") || m.contains("qwen-3") || m.contains("qwen4") || m.contains("qwq") {
+        return .Qwen3Think
+    }
+    .DeepSeekThink
+}
+
+/// Reasoning effort budget selector (`OpenAI` / `Anthropic` / `Responses` unified effort contract).
+@derive(Copy, Eq, Show)
+pub enum ReasoningEffort {
+    None,
+    Low,
+    Medium,
+    High,
+    XHigh,
+}
+
+/// Compute target reasoning token budget for `effort` given total `max_tokens` (`0` allocs).
+@inline
+pub fn effort_token_budget(effort: ReasoningEffort, max_tokens: u32) -> u32 {
+    if max_tokens == 0u32 {
+        return 0u32
+    }
+    match effort {
+        .None => 0u32,
+        .Low => {
+            let b = ((max_tokens.to_u64() * 20u64) / 100u64).to_u32()
+            if b == 0u32 { 1u32 } else { b }
+        },
+        .Medium => {
+            let b = ((max_tokens.to_u64() * 50u64) / 100u64).to_u32()
+            if b == 0u32 { 1u32 } else { b }
+        },
+        .High => {
+            let b = ((max_tokens.to_u64() * 80u64) / 100u64).to_u32()
+            if b == 0u32 { 1u32 } else { b }
+        },
+        .XHigh => {
+            let b = ((max_tokens.to_u64() * 95u64) / 100u64).to_u32()
+            if b == 0u32 { 1u32 } else { b }
+        },
+    }
+}
+
+/// Detect whether a formatted prompt ends with an unclosed reasoning tag (e.g. Qwen3 `<think>\n`).
+pub fn prompt_has_implicit_think_open(syntax: ReasoningSyntax, prompt_tail: str) -> bool {
+    let trimmed = prompt_tail.trim()
+    let delims = reasoning_delimiters(syntax)
+    let open_clean = delims.0.trim()
+    if !open_clean.is_empty() && trimmed.ends_with(open_clean) {
+        return true
+    }
+    if syntax == .Qwen3Think && (prompt_tail.ends_with("<think>\n") || trimmed.ends_with("<think>")) {
+        return true
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReasoningStreamState {
+    PreThink,
+    InReasoning,
+    PostThink,
+    StoppedBySequence,
+}
+
+/// Streaming delta emitted by `StreamingReasoningParser.feed` / `feed_bytes` / `finish`.
+@derive(Eq, Show)
+pub struct ReasoningDelta {
+    pub reasoning_delta: str,
+    pub visible_delta: str,
+    pub in_reasoning: bool,
+    pub stopped_by_sequence: bool,
+    pub matched_stop: str,
+    pub budget_exhausted: bool,
+}
+
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Compute longest prefix length `<= buf.len()` that ends on a complete UTF-8 codepoint boundary
+/// so arbitrary 1-byte splits of multi-byte UTF-8 (`◁` `[0xE2, 0x97, 0x81]`, emojis, CJK) never
+/// fail `from_utf8_slice` or corrupt codepoints (`0` allocs!).
+@inline
+pub fn valid_utf8_prefix_len(buf: [u8]) -> u64 {
+    let n = buf.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let max_back = if n < 3u64 { n } else { 3u64 }
+    let k: u64 = 1u64
+    while k <= max_back {
+        let b = buf[n - k]
+        if (b & 0x80u8) == 0u8 {
+            return n
+        }
+        if (b & 0xC0u8) == 0x80u8 {
+            k += 1u64
+            continue
+        }
+        if (b & 0xE0u8) == 0xC0u8 {
+            return if k < 2u64 { n - k } else { n }
+        }
+        if (b & 0xF0u8) == 0xE0u8 {
+            return if k < 3u64 { n - k } else { n }
+        }
+        if (b & 0xF8u8) == 0xF0u8 {
+            return n - k
+        }
+        return n
+    }
+    n
+}
+
+@inline
+priv fn find_subslice_from(hay: [u8], needle: [u8], start_at: u64) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0u64 || hay.len() < start_at + nlen {
+        return .None
+    }
+    let first = needle[0]
+    let limit = hay.len() - nlen
+    let i = start_at
+    while i <= limit {
+        if hay[i] == first {
+            let ok = true
+            let j: u64 = 1u64
+            while j < nlen {
+                if hay[i + j] != needle[j] {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Length `L` (`0 <= L < needle.len()`) of the longest suffix of `hay` matching `needle[0..L]` (`0` allocs!).
+@inline
+priv fn longest_suffix_matching_prefix(hay: [u8], needle: [u8]) -> u64 {
+    let nlen = needle.len()
+    let hlen = hay.len()
+    if nlen <= 1u64 || hlen == 0u64 {
+        return 0u64
+    }
+    let max_l = if hlen < (nlen - 1u64) { hlen } else { nlen - 1u64 }
+    let l = max_l
+    while l > 0u64 {
+        let start = hlen - l
+        let ok = true
+        let i: u64 = 0u64
+        while i < l {
+            if hay[start + i] != needle[i] {
+                ok = false
+                break
+            }
+            i += 1u64
+        }
+        if ok {
+            return l
+        }
+        l -= 1u64
+    }
+    0u64
+}
+
+@inline
+priv fn shift_left_in_place(mut v: Vec<u8>, drop_count: u64) {
+    if drop_count == 0u64 {
+        return
+    }
+    let n = v.len()
+    if drop_count >= n {
+        v.clear()
+        return
+    }
+    let rem = n - drop_count
+    let i: u64 = 0u64
+    while i < rem {
+        v[i] = v[drop_count + i]
+        i += 1u64
+    }
+    while v.len() > rem {
+        let _ = v.pop() catch { NotFound { .. } => 0u8 }
+    }
+}
+
+@inline
+priv fn push_slice_bytes(mut dst: Vec<u8>, src: [u8]) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        dst.push(src[i])
+        i += 1u64
+    }
+}
+
+priv fn bytes_to_str_lossless(raw: [u8]) -> str {
+    if raw.is_empty() {
+        return ""
+    }
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { at } => {
+            if at > 0u64 {
+                std.text.from_utf8_slice(raw[0u64..at]) catch {
+                    std.Malformed { .. } => "\u{FFFD}"
+                }
+            } else {
+                "\u{FFFD}"
+            }
+        }
+    }
+}
+
+/// Zero-alloc-fast-path streaming parser for all 14 reasoning syntaxes with:
+/// - `Qwen3Think` (and all 14 syntaxes) implicit-open prompt detection (`<think>\n`)
+/// - Empty-stamp (`<think>\n\n</think>`) suppression when `effort == .None` or `ThinkingMode.Disabled`
+///   (and whitespace-only stamp suppression without emitting empty reasoning chunks)
+/// - Arbitrary 1-byte / multi-byte UTF-8 partial-tag holdback buffer
+/// - Post-`</think>` user `stop` sequence holdback filter (never triggers inside `<think>..</think>`!)
+pub struct StreamingReasoningParser {
+    pub syntax: ReasoningSyntax,
+    pub effort: ReasoningEffort,
+    pub thinking_mode: ThinkingMode,
+    pub token_budget: u32,
+    pub state: ReasoningStreamState,
+    pub open_bytes: Vec<u8>,
+    pub alt_open_bytes: Vec<u8>,
+    pub close_bytes: Vec<u8>,
+    pub alt_close_bytes: Vec<u8>,
+    pub alt_close_keep_suffix: u64,
+    pub stop_bytes: Vec<Vec<u8>>,
+    pub stop_strs: Vec<str>,
+    pub trigger_first_bytes: FirstByteMask256,
+    pub holdback: Vec<u8>,
+    pub pending_think_ws: Vec<u8>,
+    pub saw_non_ws_reasoning: bool,
+    pub suppressed_empty_stamps: u32,
+    pub reasoning_tokens_emitted: u32,
+    pub budget_exhausted: bool,
+    pub matched_stop: str,
+}
+
+priv fn make_single_bit_or(mask: FirstByteMask256, b: u8) -> FirstByteMask256 {
+    let single = FirstByteMask256.with_single_byte(b)
+    FirstByteMask256 {
+        w0: mask.w0 | single.w0,
+        w1: mask.w1 | single.w1,
+        w2: mask.w2 | single.w2,
+        w3: mask.w3 | single.w3,
+    }
+}
+
+pub fn StreamingReasoningParser.new(
+    syntax: ReasoningSyntax,
+    effort: ReasoningEffort,
+    thinking_mode: ThinkingMode,
+    max_tokens: u32,
+    prompt_tail: str,
+    stop_sequences: [str],
+) -> StreamingReasoningParser {
+    let delims = reasoning_delimiters(syntax)
+    let ob = std.bytes.of_str(delims.0)
+    let cb = std.bytes.of_str(delims.1)
+
+    // Gemma4Thought opens on `<|thought|>\n` (11B) or `<|thought|>` (10B) followed by non-`\n`.
+    let alt_ob: Vec<u8> = if syntax == .Gemma4Thought {
+        std.bytes.of_str("<|thought|>")
+    } else {
+        []
+    }
+
+    // HarmonyChannels can transition out of analysis either to `final` (stripped completely)
+    // or directly into `commentary` tool calls (`commentary...` preserved for StreamingToolParser!).
+    let alt_cb: Vec<u8> = if syntax == .HarmonyChannels {
+        std.bytes.of_str("<|end|><|start|>assistant<|channel|>commentary")
+    } else {
+        []
+    }
+    let alt_keep: u64 = if syntax == .HarmonyChannels { 10u64 } else { 0u64 }
+
+    let s_bytes: Vec<Vec<u8>> = []
+    let s_strs: Vec<str> = []
+    let trig = FirstByteMask256.none()
+    if !ob.is_empty() {
+        trig = make_single_bit_or(trig, ob[0])
+    }
+    if !cb.is_empty() {
+        trig = make_single_bit_or(trig, cb[0])
+    }
+    for s in stop_sequences {
+        if !s.is_empty() {
+            let sb = std.bytes.of_str(s)
+            trig = make_single_bit_or(trig, sb[0])
+            s_bytes.push(sb)
+            s_strs.push(s.clone())
+        }
+    }
+
+    let implicit_open = prompt_has_implicit_think_open(syntax, prompt_tail)
+    StreamingReasoningParser {
+        syntax: syntax,
+        effort: effort,
+        thinking_mode: thinking_mode,
+        token_budget: effort_token_budget(effort, max_tokens),
+        state: if implicit_open { .InReasoning } else { .PreThink },
+        open_bytes: ob,
+        alt_open_bytes: alt_ob,
+        close_bytes: cb,
+        alt_close_bytes: alt_cb,
+        alt_close_keep_suffix: alt_keep,
+        stop_bytes: s_bytes,
+        stop_strs: s_strs,
+        trigger_first_bytes: trig,
+        holdback: Vec.with_capacity(256),
+        pending_think_ws: Vec.with_capacity(64),
+        saw_non_ws_reasoning: false,
+        suppressed_empty_stamps: 0u32,
+        reasoning_tokens_emitted: 0u32,
+        budget_exhausted: false,
+        matched_stop: "",
+    }
+}
+
+@inline
+priv fn emit_reasoning_slice(
+    mut parser: StreamingReasoningParser,
+    slice: [u8],
+    mut out_reasoning: Vec<u8>,
+) {
+    if slice.is_empty() {
+        return
+    }
+    let suppress_all = parser.effort == .None || parser.thinking_mode == .Disabled
+    if !parser.saw_non_ws_reasoning {
+        let i: u64 = 0u64
+        while i < slice.len() {
+            if !is_ascii_ws(slice[i]) {
+                parser.saw_non_ws_reasoning = true
+                if !suppress_all {
+                    push_slice_bytes(mut out_reasoning, parser.pending_think_ws)
+                    push_slice_bytes(mut out_reasoning, slice[i..slice.len()])
+                    parser.reasoning_tokens_emitted += 1u32
+                    if parser.token_budget > 0u32 && parser.reasoning_tokens_emitted >= parser.token_budget {
+                        parser.budget_exhausted = true
+                    }
+                }
+                parser.pending_think_ws.clear()
+                return
+            }
+            if !suppress_all && parser.pending_think_ws.len() < 64u64 {
+                parser.pending_think_ws.push(slice[i])
+            }
+            i += 1u64
+        }
+        return
+    }
+    if !suppress_all {
+        push_slice_bytes(mut out_reasoning, slice)
+        parser.reasoning_tokens_emitted += 1u32
+        if parser.token_budget > 0u32 && parser.reasoning_tokens_emitted >= parser.token_budget {
+            parser.budget_exhausted = true
+        }
+    }
+}
+
+@inline
+priv fn find_earliest_stop(parser: StreamingReasoningParser, hay: [u8]) -> Option<(u64, u64)> {
+    let best_pos: u64 = std.u64.MAX
+    let best_idx: u64 = 0u64
+    let found = false
+    let i: u64 = 0u64
+    while i < parser.stop_bytes.len() {
+        if find_subslice_from(hay, parser.stop_bytes[i], 0u64) is .Some(pos) {
+            if !found || pos < best_pos {
+                best_pos = pos
+                best_idx = i
+                found = true
+            }
+        }
+        i += 1u64
+    }
+    if found { .Some((best_pos, best_idx)) } else { .None }
+}
+
+@inline
+priv fn max_stop_holdback(parser: StreamingReasoningParser, hay: [u8]) -> u64 {
+    let max_hb: u64 = 0u64
+    let i: u64 = 0u64
+    while i < parser.stop_bytes.len() {
+        let l = longest_suffix_matching_prefix(hay, parser.stop_bytes[i])
+        if l > max_hb {
+            max_hb = l
+        }
+        i += 1u64
+    }
+    max_hb
+}
+
+/// Zero-allocation hot decode-token fast path (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)`
+/// when `out_reasoning` and `out_visible` have pre-reserved capacity!).
+pub fn StreamingReasoningParser.feed_bytes_into(
+    mut parser: StreamingReasoningParser,
+    chunk: [u8],
+    mut out_reasoning: Vec<u8>,
+    mut out_visible: Vec<u8>,
+) {
+    if parser.state == .StoppedBySequence || chunk.is_empty() {
+        return
+    }
+
+    // Ultra-fast O(chunk.len()) bypass when holdback is empty, UTF-8 ends cleanly, and no byte in
+    // `chunk` can start an open tag, close tag, or user `stop` sequence!
+    if parser.holdback.is_empty() && valid_utf8_prefix_len(chunk) == chunk.len() {
+        let has_trigger = false
+        let i: u64 = 0u64
+        while i < chunk.len() {
+            if parser.trigger_first_bytes.allows_byte(chunk[i]) {
+                has_trigger = true
+                break
+            }
+            i += 1u64
+        }
+        if !has_trigger {
+            if parser.state == .InReasoning {
+                emit_reasoning_slice(mut parser, chunk, mut out_reasoning)
+            } else {
+                push_slice_bytes(mut out_visible, chunk)
+            }
+            return
+        }
+    }
+
+    push_slice_bytes(mut parser.holdback, chunk)
+
+    let keep_looping = true
+    while keep_looping && !parser.holdback.is_empty() {
+        keep_looping = false
+        match parser.state {
+            .StoppedBySequence => {
+                parser.holdback.clear()
+            }
+            .PreThink => {
+                // Check earliest open tag vs earliest user stop sequence in visible PreThink text.
+                let open_hit = find_subslice_from(parser.holdback, parser.open_bytes, 0u64)
+                let open_consume = parser.open_bytes.len()
+                if open_hit is .None && !parser.alt_open_bytes.is_empty() {
+                    if find_subslice_from(parser.holdback, parser.alt_open_bytes, 0u64) is .Some(apos) {
+                        let aend = apos + parser.alt_open_bytes.len()
+                        if aend < parser.holdback.len() && parser.holdback[aend] != 10u8 {
+                            open_hit = .Some(apos)
+                            open_consume = parser.alt_open_bytes.len()
+                        }
+                    }
+                }
+
+                let stop_hit = find_earliest_stop(parser, parser.holdback)
+
+                // If a stop sequence occurs strictly before any `<think>` open tag: stop cleanly!
+                let take_stop = match (stop_hit, open_hit) {
+                    (.Some((sp, _)), .Some(op)) => sp < op,
+                    (.Some(_), .None) => true,
+                    _ => false,
+                }
+
+                if take_stop {
+                    if stop_hit is .Some((sp, sidx)) {
+                        push_slice_bytes(mut out_visible, parser.holdback[0u64..sp])
+                        parser.matched_stop = parser.stop_strs[sidx].clone()
+                        parser.state = .StoppedBySequence
+                        parser.holdback.clear()
+                    }
+                } else if open_hit is .Some(opos) {
+                    push_slice_bytes(mut out_visible, parser.holdback[0u64..opos])
+                    shift_left_in_place(mut parser.holdback, opos + open_consume)
+                    parser.pending_think_ws.clear()
+                    parser.saw_non_ws_reasoning = false
+                    parser.state = .InReasoning
+                    keep_looping = true
+                } else {
+                    let hb_open = longest_suffix_matching_prefix(parser.holdback, parser.open_bytes)
+                    let hb_stop = max_stop_holdback(parser, parser.holdback)
+                    let hb = if hb_open > hb_stop { hb_open } else { hb_stop }
+                    let safe_raw = parser.holdback.len() - hb
+                    let safe_utf8 = valid_utf8_prefix_len(parser.holdback[0u64..safe_raw])
+                    if safe_utf8 > 0u64 {
+                        push_slice_bytes(mut out_visible, parser.holdback[0u64..safe_utf8])
+                        shift_left_in_place(mut parser.holdback, safe_utf8)
+                    }
+                }
+            }
+            .InReasoning => {
+                // User stop sequences NEVER trigger inside `<think>..</think>`!
+                let c1 = find_subslice_from(parser.holdback, parser.close_bytes, 0u64)
+                let c2: Option<u64> = if !parser.alt_close_bytes.is_empty() {
+                    find_subslice_from(parser.holdback, parser.alt_close_bytes, 0u64)
+                } else {
+                    .None
+                }
+
+                let use_alt = match (c1, c2) {
+                    (.Some(p1), .Some(p2)) => p2 < p1,
+                    (.None, .Some(_)) => true,
+                    _ => false,
+                }
+
+                if use_alt {
+                    if c2 is .Some(pos2) {
+                        emit_reasoning_slice(mut parser, parser.holdback[0u64..pos2], mut out_reasoning)
+                        if !parser.saw_non_ws_reasoning {
+                            parser.suppressed_empty_stamps += 1u32
+                        }
+                        parser.pending_think_ws.clear()
+                        let consume = parser.alt_close_bytes.len() - parser.alt_close_keep_suffix
+                        shift_left_in_place(mut parser.holdback, pos2 + consume)
+                        parser.state = .PostThink
+                        keep_looping = true
+                    }
+                } else if c1 is .Some(pos1) {
+                    emit_reasoning_slice(mut parser, parser.holdback[0u64..pos1], mut out_reasoning)
+                    if !parser.saw_non_ws_reasoning {
+                        parser.suppressed_empty_stamps += 1u32
+                    }
+                    parser.pending_think_ws.clear()
+                    shift_left_in_place(mut parser.holdback, pos1 + parser.close_bytes.len())
+                    parser.state = .PostThink
+                    keep_looping = true
+                } else {
+                    let hb1 = longest_suffix_matching_prefix(parser.holdback, parser.close_bytes)
+                    let hb2 = if !parser.alt_close_bytes.is_empty() {
+                        longest_suffix_matching_prefix(parser.holdback, parser.alt_close_bytes)
+                    } else {
+                        0u64
+                    }
+                    let hb = if hb1 > hb2 { hb1 } else { hb2 }
+                    let safe_raw = parser.holdback.len() - hb
+                    let safe_utf8 = valid_utf8_prefix_len(parser.holdback[0u64..safe_raw])
+                    if safe_utf8 > 0u64 {
+                        emit_reasoning_slice(mut parser, parser.holdback[0u64..safe_utf8], mut out_reasoning)
+                        shift_left_in_place(mut parser.holdback, safe_utf8)
+                    }
+                }
+            }
+            .PostThink => {
+                // Post-`</think>` visible stream with exact user `stop` sequence holdback filter!
+                if find_earliest_stop(parser, parser.holdback) is .Some((sp, sidx)) {
+                    push_slice_bytes(mut out_visible, parser.holdback[0u64..sp])
+                    parser.matched_stop = parser.stop_strs[sidx].clone()
+                    parser.state = .StoppedBySequence
+                    parser.holdback.clear()
+                } else {
+                    let hb = max_stop_holdback(parser, parser.holdback)
+                    let safe_raw = parser.holdback.len() - hb
+                    let safe_utf8 = valid_utf8_prefix_len(parser.holdback[0u64..safe_raw])
+                    if safe_utf8 > 0u64 {
+                        push_slice_bytes(mut out_visible, parser.holdback[0u64..safe_utf8])
+                        shift_left_in_place(mut parser.holdback, safe_utf8)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Feed an arbitrary `[u8]` byte chunk (including 1-byte splits across multi-byte UTF-8 tags!).
+pub fn StreamingReasoningParser.feed_bytes(
+    mut parser: StreamingReasoningParser,
+    chunk: [u8],
+) -> ReasoningDelta {
+    let r_buf: Vec<u8> = []
+    let v_buf: Vec<u8> = []
+    parser.feed_bytes_into(chunk, mut r_buf, mut v_buf)
+    ReasoningDelta {
+        reasoning_delta: bytes_to_str_lossless(r_buf),
+        visible_delta: bytes_to_str_lossless(v_buf),
+        in_reasoning: parser.state == .InReasoning,
+        stopped_by_sequence: parser.state == .StoppedBySequence,
+        matched_stop: parser.matched_stop.clone(),
+        budget_exhausted: parser.budget_exhausted && parser.state == .InReasoning,
+    }
+}
+
+/// Feed a `str` token delta into the streaming reasoning parser.
+pub fn StreamingReasoningParser.feed(
+    mut parser: StreamingReasoningParser,
+    chunk: str,
+) -> ReasoningDelta {
+    let raw: [u8] = chunk
+    parser.feed_bytes(raw)
+}
+
+/// Flush any remaining held-back bytes at end-of-stream (`EOS`).
+pub fn StreamingReasoningParser.finish(mut parser: StreamingReasoningParser) -> ReasoningDelta {
+    let r_buf: Vec<u8> = []
+    let v_buf: Vec<u8> = []
+
+    if parser.state != .StoppedBySequence && !parser.holdback.is_empty() {
+        if parser.state == .InReasoning {
+            let safe = valid_utf8_prefix_len(parser.holdback)
+            emit_reasoning_slice(mut parser, parser.holdback[0u64..safe], mut r_buf)
+            parser.pending_think_ws.clear()
+        } else {
+            let safe = valid_utf8_prefix_len(parser.holdback)
+            push_slice_bytes(mut v_buf, parser.holdback[0u64..safe])
+        }
+        parser.holdback.clear()
+    }
+
+    ReasoningDelta {
+        reasoning_delta: bytes_to_str_lossless(r_buf),
+        visible_delta: bytes_to_str_lossless(v_buf),
+        in_reasoning: parser.state == .InReasoning,
+        stopped_by_sequence: parser.state == .StoppedBySequence,
+        matched_stop: parser.matched_stop.clone(),
+        budget_exhausted: parser.budget_exhausted && parser.state == .InReasoning,
+    }
+}
+
+/// Validated, normalized tool invocation produced by `StreamingToolParser`.
+@derive(Eq, Show)
+pub struct ParsedToolCall {
+    pub name: str,
+    pub arguments_json: str,
+}
+
+/// Streaming delta output from `StreamingToolParser`.
+@derive(Eq, Show)
+pub struct ToolParseDelta {
+    pub visible_delta: str,
+    pub tool_calls: Vec<ParsedToolCall>,
+    pub rejected_count: u32,
+    pub suppressed_parallel_count: u32,
+}
+
+@inline
+priv fn opt_find(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch { NotFound { .. } => .None }
+}
+
+@inline
+priv fn opt_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    try { .Some(s.find_from(needle, from)?) } catch { NotFound { .. } => .None }
+}
+
+/// Normalize Anthropic/zero-argument tool payloads (`""` -> `"{}"`) while strictly rejecting
+/// non-object arrays (`"[1,2]"`, `"[]"`) scalars (`"42"`), and truncated/malformed JSON!
+pub fn normalize_and_validate_tool_arguments(raw_args: str) -> Option<str> {
+    let trimmed = raw_args.trim()
+    if trimmed.is_empty() {
+        return .Some("{}")
+    }
+    if is_json_object_tool_args(trimmed) {
+        return .Some(trimmed)
+    }
+    .None
+}
+
+priv fn trim_single_outer_newlines(s: str) -> str {
+    let raw: [u8] = s
+    let a: u64 = 0u64
+    let b = raw.len()
+    if a < b && raw[a] == 13u8 { a += 1u64 }
+    if a < b && raw[a] == 10u8 { a += 1u64 }
+    if b > a && raw[b - 1u64] == 10u8 { b -= 1u64 }
+    if b > a && raw[b - 1u64] == 13u8 { b -= 1u64 }
+    s[a..b].clone()
+}
+
+priv fn encode_xml_param_value_json(val_raw: str) -> str {
+    let t = val_raw.trim()
+    if t == "true" || t == "false" || t == "null" {
+        return t
+    }
+    if !t.is_empty() {
+        let tb: [u8] = t
+        let b0 = tb[0]
+        if b0 == 123u8 || b0 == 91u8 || b0 == 45u8 || (b0 >= 48u8 && b0 <= 57u8) {
+            // Preserve valid complete JSON numbers/arrays/objects; fall back to JSON string otherwise.
+            let cur = std.json.Cursor.new(tb)
+            let ok = true
+            cur.skip_value() catch { std.json.Bad { .. } => { ok = false } }
+            if ok && cur.offset() == tb.len() {
+                return t
+            }
+        }
+    }
+    std.json.encode(val_raw)
+}
+
+priv fn build_json_object_from_kv_pairs(pairs: [(str, str)]) -> str {
+    if pairs.is_empty() {
+        return "{}"
+    }
+    let out = "{"
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(std.json.encode(pairs[i].0))
+        out.push(":")
+        out.push(encode_xml_param_value_json(pairs[i].1))
+        i += 1u64
+    }
+    out.push("}")
+    out
+}
+
+/// Strip doubled/repeated open tags such as `<tool_call>\n<tool_call>{...}` before inner parsing.
+priv fn strip_repeated_open_tags(body: str) -> str {
+    let cur = body.trim()
+    let keep_stripping = true
+    while keep_stripping {
+        keep_stripping = false
+        let prefixes = [
+            "<tool_call>",
+            "<|tool_call|>",
+            "<｜tool▁call▁begin｜>",
+            "<minimax:tool_call>",
+            "<|python_tag|>",
+        ]
+        for p in prefixes {
+            if cur.starts_with(p) {
+                cur = cur[p.len()..cur.len()].trim()
+                keep_stripping = true
+            }
+        }
+    }
+    cur
+}
+
+/// Parse a JSON envelope `{"name": "...", "arguments": {...}|"..."|absent, "parameters": {...}}`.
+priv fn parse_json_tool_envelope(body: str) -> Option<ParsedToolCall> {
+    let t = body.trim()
+    if !t.starts_with("{") || !t.ends_with("}") {
+        return .None
+    }
+    let raw: [u8] = t
+    let root = std.json.Cursor.new(raw)
+
+    let name = root.str_or("name", "") catch { std.json.Bad { .. } => { return .None } }
+    let clean_name = name.trim()
+    if clean_name.is_empty() {
+        return .None
+    }
+
+    let args_opt = root.get_field("arguments") catch { std.json.Bad { .. } => { return .None } }
+    let params_opt = if args_opt is .None {
+        root.get_field("parameters") catch { std.json.Bad { .. } => { return .None } }
+    } else {
+        args_opt
+    }
+
+    let .Some(acur) = params_opt else {
+        // Omitted arguments field normalizes cleanly to `{}` (Anthropic / zero-arg contract)
+        return .Some(ParsedToolCall { name: clean_name, arguments_json: "{}" })
+    }
+
+    // `arguments` can be either an inline JSON value (`{...}`) or a JSON-encoded string (`"{...}"` or `""`).
+    let as_string_opt: Option<str> = try { .Some(acur.as_str()?) } catch { std.json.Bad { .. } => .None }
+    if as_string_opt is .Some(inner_str) {
+        let .Some(norm) = normalize_and_validate_tool_arguments(inner_str) else {
+            return .None
+        }
+        return .Some(ParsedToolCall { name: clean_name, arguments_json: norm })
+    }
+
+    let raw_slice = acur.raw() catch { std.json.Bad { .. } => { return .None } }
+    let raw_str = bytes_to_str_lossless(raw_slice)
+    if raw_str.trim() == "null" {
+        return .Some(ParsedToolCall { name: clean_name, arguments_json: "{}" })
+    }
+    let .Some(norm_obj) = normalize_and_validate_tool_arguments(raw_str) else {
+        return .None
+    }
+    .Some(ParsedToolCall { name: clean_name, arguments_json: norm_obj })
+}
+
+/// Parse Qwen3-Coder XML `<function=name><parameter=k>v</parameter></function>`.
+priv fn parse_qwen3_coder_xml(body: str) -> Option<ParsedToolCall> {
+    let t = body.trim()
+    if !t.starts_with("<function=") {
+        return .None
+    }
+    let gt = t.find(">") catch { NotFound { .. } => { return .None } }
+    let fn_name = t[10u64..gt].trim()
+    if fn_name.is_empty() {
+        return .None
+    }
+    let end_fn = t.find_from("</function>", gt + 1u64) catch { NotFound { .. } => { return .None } }
+    let inner = t[(gt + 1u64)..end_fn]
+    let pairs: Vec<(str, str)> = []
+    let cursor: u64 = 0u64
+    while cursor < inner.len() {
+        let p_open_opt = opt_find_from(inner, "<parameter=", cursor)
+        let .Some(p_open) = p_open_opt else { break }
+        let key_start = p_open + 11u64
+        let p_gt = inner.find_from(">", key_start) catch { NotFound { .. } => { return .None } }
+        let key = inner[key_start..p_gt].trim()
+        if key.is_empty() {
+            return .None
+        }
+        let val_start = p_gt + 1u64
+        let p_close = inner.find_from("</parameter>", val_start) catch { NotFound { .. } => { return .None } }
+        let val = trim_single_outer_newlines(inner[val_start..p_close])
+        pairs.push((key, val))
+        cursor = p_close + 12u64
+    }
+    let args_json = build_json_object_from_kv_pairs(pairs)
+    .Some(ParsedToolCall { name: fn_name, arguments_json: args_json })
+}
+
+/// Parse GLM XML `<tool_call>fn_name\n<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`
+/// or GLM `fn_name\n{...}` body.
+priv fn parse_glm_tool_body(body: str) -> Option<ParsedToolCall> {
+    let t = body.trim()
+    if t.is_empty() || t.starts_with("{") || t.starts_with("<") {
+        return .None
+    }
+    if t.contains("<arg_key>") {
+        let first_tag = t.find("<arg_key>") catch { NotFound { .. } => { return .None } }
+        let fn_name = t[0u64..first_tag].trim()
+        if fn_name.is_empty() {
+            return .None
+        }
+        let pairs: Vec<(str, str)> = []
+        let cur: u64 = first_tag
+        while cur < t.len() {
+            let k_open_opt = opt_find_from(t, "<arg_key>", cur)
+            let .Some(ko) = k_open_opt else { break }
+            let ks = ko + 9u64
+            let kc = t.find_from("</arg_key>", ks) catch { NotFound { .. } => { return .None } }
+            let key = t[ks..kc].trim()
+            let vo = t.find_from("<arg_value>", kc + 10u64) catch { NotFound { .. } => { return .None } }
+            let vs = vo + 11u64
+            let vc = t.find_from("</arg_value>", vs) catch { NotFound { .. } => { return .None } }
+            let val = trim_single_outer_newlines(t[vs..vc])
+            pairs.push((key, val))
+            cur = vc + 12u64
+        }
+        return .Some(ParsedToolCall {
+            name: fn_name,
+            arguments_json: build_json_object_from_kv_pairs(pairs),
+        })
+    }
+
+    // GLM `fn_name\n{"k":"v"}` or zero-arg `fn_name`
+    let nl_opt = opt_find(t, "\n")
+    if nl_opt is .Some(nl) {
+        let fn_name = t[0u64..nl].trim()
+        let rest = t[(nl + 1u64)..t.len()].trim()
+        if !fn_name.is_empty() {
+            let .Some(norm) = normalize_and_validate_tool_arguments(rest) else {
+                return .None
+            }
+            return .Some(ParsedToolCall { name: fn_name, arguments_json: norm })
+        }
+    }
+    .None
+}
+
+priv fn strip_markdown_json_fence(s: str) -> str {
+    let t = s.trim()
+    if t.starts_with("```json") {
+        let inner = t[7u64..t.len()].trim()
+        if inner.ends_with("```") {
+            return inner[0u64..(inner.len() - 3u64)].trim()
+        }
+    } else if t.starts_with("```") {
+        let inner = t[3u64..t.len()].trim()
+        if inner.ends_with("```") {
+            return inner[0u64..(inner.len() - 3u64)].trim()
+        }
+    }
+    t
+}
+
+/// Parse DeepSeek `<｜tool▁call▁begin｜>...<｜tool▁call▁end｜>` body.
+priv fn parse_deepseek_tool_body(raw_body: str) -> Option<ParsedToolCall> {
+    let body = strip_repeated_open_tags(raw_body)
+    if body.starts_with("{") {
+        return parse_json_tool_envelope(body)
+    }
+    let sep = "<｜tool▁sep｜>"
+    let sep_pos = body.find(sep) catch { NotFound { .. } => { return .None } }
+    let head = body[0u64..sep_pos].trim()
+    let tail = body[(sep_pos + sep.len())..body.len()].trim()
+
+    if head == "function" {
+        // Format: `function<｜tool▁sep｜>fn_name\n```json\n{...}\n````
+        let nl_opt = opt_find(tail, "\n")
+        if nl_opt is .Some(nl) {
+            let fn_name = tail[0u64..nl].trim()
+            let args_raw = strip_markdown_json_fence(tail[(nl + 1u64)..tail.len()])
+            if fn_name.is_empty() {
+                return .None
+            }
+            let .Some(norm) = normalize_and_validate_tool_arguments(args_raw) else {
+                return .None
+            }
+            return .Some(ParsedToolCall { name: fn_name, arguments_json: norm })
+        }
+        if !tail.is_empty() {
+            return .Some(ParsedToolCall { name: tail, arguments_json: "{}" })
+        }
+        return .None
+    }
+
+    // Format: `fn_name<｜tool▁sep｜>{...}`
+    if head.is_empty() {
+        return .None
+    }
+    let args_clean = strip_markdown_json_fence(tail)
+    let .Some(norm) = normalize_and_validate_tool_arguments(args_clean) else {
+        return .None
+    }
+    .Some(ParsedToolCall { name: head, arguments_json: norm })
+}
+
+/// Parse MiniMax `<minimax:tool_call>...</minimax:tool_call>` (`<invoke name="...">` XML or JSON).
+priv fn parse_minimax_tool_body(raw_body: str, max_calls: u32) -> (Vec<ParsedToolCall>, u32, u32) {
+    let out: Vec<ParsedToolCall> = []
+    let rejected: u32 = 0u32
+    let suppressed: u32 = 0u32
+    let body = strip_repeated_open_tags(raw_body)
+
+    if body.contains("<invoke") {
+        let cur: u64 = 0u64
+        while cur < body.len() {
+            let inv_opt = opt_find_from(body, "<invoke", cur)
+            let .Some(inv_pos) = inv_opt else { break }
+            let gt_opt = opt_find_from(body, ">", inv_pos + 7u64)
+            let .Some(gt) = gt_opt else {
+                rejected += 1u32
+                break
+            }
+            let close_opt = opt_find_from(body, "</invoke>", gt + 1u64)
+            let .Some(inv_close) = close_opt else {
+                rejected += 1u32
+                break
+            }
+            let header = body[(inv_pos + 7u64)..gt]
+            let nq1_opt = opt_find(header, "name=\"")
+            if nq1_opt is .Some(ns_raw) {
+                let ns = ns_raw + 6u64
+                let ne_opt = opt_find_from(header, "\"", ns)
+                if ne_opt is .Some(ne) {
+                    let fn_name = header[ns..ne].trim()
+                    let inner = body[(gt + 1u64)..inv_close]
+                    let pairs: Vec<(str, str)> = []
+                    let pcur: u64 = 0u64
+                    let ok_params = true
+                    while pcur < inner.len() {
+                        let po_opt = opt_find_from(inner, "<parameter", pcur)
+                        let .Some(po) = po_opt else { break }
+                        let pgt_opt = opt_find_from(inner, ">", po + 10u64)
+                        let .Some(pgt) = pgt_opt else {
+                            ok_params = false
+                            break
+                        }
+                        let pc_opt = opt_find_from(inner, "</parameter>", pgt + 1u64)
+                        let .Some(pc) = pc_opt else {
+                            ok_params = false
+                            break
+                        }
+                        let phdr = inner[(po + 10u64)..pgt]
+                        let pns_opt = opt_find(phdr, "name=\"")
+                        let .Some(pns_raw) = pns_opt else {
+                            ok_params = false
+                            break
+                        }
+                        let pns = pns_raw + 6u64
+                        let pne_opt = opt_find_from(phdr, "\"", pns)
+                        let .Some(pne) = pne_opt else {
+                            ok_params = false
+                            break
+                        }
+                        let pkey = phdr[pns..pne].trim()
+                        let pval = trim_single_outer_newlines(inner[(pgt + 1u64)..pc])
+                        pairs.push((pkey, pval))
+                        pcur = pc + 12u64
+                    }
+                    if ok_params && !fn_name.is_empty() {
+                        if out.len().to_u32() < max_calls {
+                            out.push(ParsedToolCall {
+                                name: fn_name,
+                                arguments_json: build_json_object_from_kv_pairs(pairs),
+                            })
+                        } else {
+                            suppressed += 1u32
+                        }
+                    } else {
+                        rejected += 1u32
+                    }
+                } else {
+                    rejected += 1u32
+                }
+            } else {
+                rejected += 1u32
+            }
+            cur = inv_close + 9u64
+        }
+        return (out, rejected, suppressed)
+    }
+
+    if parse_json_tool_envelope(body) is .Some(call) {
+        if max_calls > 0u32 {
+            out.push(call)
+        } else {
+            suppressed += 1u32
+        }
+    } else {
+        rejected += 1u32
+    }
+    (out, rejected, suppressed)
+}
+
+/// Parse GPT-OSS Harmony `commentary to=functions.<name>[<|constrain|>json][<|message|>]{...}` body.
+priv fn parse_harmony_tool_body(raw_body: str) -> Option<ParsedToolCall> {
+    let t = raw_body.trim()
+    let prefix = "commentary to=functions."
+    let p_pos = t.find(prefix) catch { NotFound { .. } => { return .None } }
+    let after = t[(p_pos + prefix.len())..t.len()]
+    let raw_after: [u8] = after
+    let name_end: u64 = 0u64
+    while name_end < raw_after.len() {
+        let b = raw_after[name_end]
+        if b == 60u8 || is_ascii_ws(b) {
+            break
+        }
+        name_end += 1u64
+    }
+    if name_end == 0u64 {
+        return .None
+    }
+    let fn_name = after[0u64..name_end].trim()
+    let rest = after[name_end..after.len()].trim()
+    let payload = if opt_find(rest, "<|message|>") is .Some(msg_pos) {
+        rest[(msg_pos + 11u64)..rest.len()].trim()
+    } else if rest.starts_with("<|constrain|>json") {
+        rest[17u64..rest.len()].trim()
+    } else {
+        rest
+    }
+    let .Some(norm) = normalize_and_validate_tool_arguments(payload) else {
+        return .None
+    }
+    .Some(ParsedToolCall { name: fn_name, arguments_json: norm })
+}
+
+/// Parse a `<tool_call>...</tool_call>` block (JSON envelope, Qwen3-Coder XML, or GLM `<arg_key>`).
+priv fn parse_standard_tool_block(raw_body: str) -> Option<ParsedToolCall> {
+    let clean = strip_repeated_open_tags(raw_body)
+    if clean.starts_with("<function=") {
+        return parse_qwen3_coder_xml(clean)
+    }
+    if clean.starts_with("{") {
+        return parse_json_tool_envelope(clean)
+    }
+    parse_glm_tool_body(clean)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ActiveToolBlockKind {
+    None,
+    StandardXmlJson,
+    DeepSeekUnicode,
+    GlmPipeTag,
+    Llama3PythonTag,
+    HarmonyCommentary,
+    MiniMaxXml,
+}
+
+/// Streaming tool-call parser supporting all 7 frontier tool-call syntaxes with:
+/// - `parallel_tool_calls: bool` (`false` => caps after 1st valid tool call and suppresses trailing siblings!)
+/// - Anthropic zero-argument normalization (`""` -> `"{}"`) + strict array/truncation rejection
+/// - Doubled-open-tag recovery (`<tool_call>\n<tool_call>{...}</tool_call>`)
+/// - Zero-allocation plain-text fast path (`feed_bytes_fast` under `@budget(max_heap_allocs: 0)`!)
+pub struct StreamingToolParser {
+    pub parallel_tool_calls: bool,
+    pub active_kind: ActiveToolBlockKind,
+    pub capped_after_first: bool,
+    pub emitted_calls: u32,
+    pub rejected_calls: u32,
+    pub suppressed_parallel_calls: u32,
+    pub holdback: Vec<u8>,
+    pub block_buf: Vec<u8>,
+    pub block_scan_cursor: u64,
+    pub pending_capped_ws: Vec<u8>,
+    pub open_tags: Vec<Vec<u8>>,
+    pub open_kinds: Vec<ActiveToolBlockKind>,
+    pub wrapper_strip_tags: Vec<Vec<u8>>,
+}
+
+pub fn StreamingToolParser.new(parallel_tool_calls: bool) -> StreamingToolParser {
+    let opens: Vec<Vec<u8>> = [
+        std.bytes.of_str("<tool_call>"),
+        std.bytes.of_str("<｜tool▁call▁begin｜>"),
+        std.bytes.of_str("<|tool_call|>"),
+        std.bytes.of_str("<|python_tag|>"),
+        std.bytes.of_str("<|start|>assistant<|channel|>commentary to=functions."),
+        std.bytes.of_str("<|channel|>commentary to=functions."),
+        std.bytes.of_str("commentary to=functions."),
+        std.bytes.of_str("<minimax:tool_call>"),
+    ]
+    let kinds: Vec<ActiveToolBlockKind> = [
+        .StandardXmlJson,
+        .DeepSeekUnicode,
+        .GlmPipeTag,
+        .Llama3PythonTag,
+        .HarmonyCommentary,
+        .HarmonyCommentary,
+        .HarmonyCommentary,
+        .MiniMaxXml,
+    ]
+    let wrappers: Vec<Vec<u8>> = [
+        std.bytes.of_str("<｜tool▁calls▁begin｜>"),
+        std.bytes.of_str("<｜tool▁calls▁end｜>"),
+        std.bytes.of_str("<|observation|>"),
+    ]
+    StreamingToolParser {
+        parallel_tool_calls: parallel_tool_calls,
+        active_kind: .None,
+        capped_after_first: false,
+        emitted_calls: 0u32,
+        rejected_calls: 0u32,
+        suppressed_parallel_calls: 0u32,
+        holdback: Vec.with_capacity(512),
+        block_buf: Vec.with_capacity(4096),
+        block_scan_cursor: 0u64,
+        pending_capped_ws: Vec.with_capacity(32),
+        open_tags: opens,
+        open_kinds: kinds,
+        wrapper_strip_tags: wrappers,
+    }
+}
+
+@inline
+priv fn chunk_may_trigger_tool(chunk: [u8]) -> bool {
+    let comm: [u8] = "commentary to=functions."
+    let n = chunk.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = chunk[i]
+        if b == 60u8 {
+            return true
+        }
+        if b == 99u8 {
+            // Only trigger on 'c' if `chunk[i..]` matches `commentary to=functions.` or is a trailing prefix of it!
+            let rem = n - i
+            let check_len = if rem < comm.len() { rem } else { comm.len() }
+            let k: u64 = 1u64
+            let possible = true
+            while k < check_len {
+                if chunk[i + k] != comm[k] {
+                    possible = false
+                    break
+                }
+                k += 1u64
+            }
+            if possible {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+@inline
+priv fn emit_visible_respecting_cap_ws(
+    mut parser: StreamingToolParser,
+    slice: [u8],
+    mut out_visible: Vec<u8>,
+) {
+    if slice.is_empty() {
+        return
+    }
+    if !parser.capped_after_first {
+        push_slice_bytes(mut out_visible, slice)
+        return
+    }
+    // When `capped_after_first` is true, hold pure inter-tool whitespace until we see whether
+    // real post-tool visible words follow (emit!) or another suppressed sibling tool block follows (drop!).
+    let i: u64 = 0u64
+    while i < slice.len() {
+        if !is_ascii_ws(slice[i]) {
+            push_slice_bytes(mut out_visible, parser.pending_capped_ws)
+            parser.pending_capped_ws.clear()
+            push_slice_bytes(mut out_visible, slice[i..slice.len()])
+            return
+        }
+        if parser.pending_capped_ws.len() < 64u64 {
+            parser.pending_capped_ws.push(slice[i])
+        }
+        i += 1u64
+    }
+}
+
+/// Zero-allocation fast path for plain visible text tokens (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)`
+/// when `out_visible` has pre-reserved capacity and `chunk` contains no `<` or `commentary` trigger!).
+@inline
+pub fn StreamingToolParser.feed_bytes_fast(
+    mut parser: StreamingToolParser,
+    chunk: [u8],
+    mut out_visible: Vec<u8>,
+) -> bool {
+    if parser.active_kind != .None || !parser.holdback.is_empty() {
+        return false
+    }
+    if valid_utf8_prefix_len(chunk) != chunk.len() {
+        return false
+    }
+    if chunk_may_trigger_tool(chunk) {
+        return false
+    }
+    emit_visible_respecting_cap_ws(mut parser, chunk, mut out_visible)
+    true
+}
+
+priv fn find_close_for_active(kind: ActiveToolBlockKind, hay: [u8], start_at: u64) -> Option<(u64, u64)> {
+    match kind {
+        .StandardXmlJson => {
+            let c1 = find_subslice_from(hay, std.bytes.of_str("</tool_call>"), start_at)
+            let c2 = find_subslice_from(hay, std.bytes.of_str("<|observation|>"), start_at)
+            match (c1, c2) {
+                (.Some(p1), .Some(p2)) => if p1 <= p2 { .Some((p1, 12u64)) } else { .Some((p2, 15u64)) },
+                (.Some(p1), .None) => .Some((p1, 12u64)),
+                (.None, .Some(p2)) => .Some((p2, 15u64)),
+                _ => .None,
+            }
+        }
+        .DeepSeekUnicode => {
+            let tag = std.bytes.of_str("<｜tool▁call▁end｜>")
+            if find_subslice_from(hay, tag, start_at) is .Some(p) {
+                return .Some((p, tag.len()))
+            }
+            .None
+        }
+        .GlmPipeTag => {
+            let c1 = find_subslice_from(hay, std.bytes.of_str("<|observation|>"), start_at)
+            let c2 = find_subslice_from(hay, std.bytes.of_str("</tool_call>"), start_at)
+            match (c1, c2) {
+                (.Some(p1), .Some(p2)) => if p1 <= p2 { .Some((p1, 15u64)) } else { .Some((p2, 12u64)) },
+                (.Some(p1), .None) => .Some((p1, 15u64)),
+                (.None, .Some(p2)) => .Some((p2, 12u64)),
+                _ => .None,
+            }
+        }
+        .Llama3PythonTag => {
+            let ends = ["<|eom_id|>", "<|eot_id|>", "</|python_tag|>"]
+            let best_p = std.u64.MAX
+            let best_l: u64 = 0u64
+            let hit = false
+            for e in ends {
+                let eb: [u8] = e
+                if find_subslice_from(hay, eb, start_at) is .Some(p) {
+                    if !hit || p < best_p {
+                        best_p = p
+                        best_l = eb.len()
+                        hit = true
+                    }
+                }
+            }
+            if hit { .Some((best_p, best_l)) } else { .None }
+        }
+        .HarmonyCommentary => {
+            let ends = ["<|call|>", "<|end|>"]
+            let best_p = std.u64.MAX
+            let best_l: u64 = 0u64
+            let hit = false
+            for e in ends {
+                let eb: [u8] = e
+                if find_subslice_from(hay, eb, start_at) is .Some(p) {
+                    if !hit || p < best_p {
+                        best_p = p
+                        best_l = eb.len()
+                        hit = true
+                    }
+                }
+            }
+            if hit { .Some((best_p, best_l)) } else { .None }
+        }
+        .MiniMaxXml => {
+            let tag: [u8] = "</minimax:tool_call>"
+            if find_subslice_from(hay, tag, start_at) is .Some(p) {
+                return .Some((p, tag.len()))
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+/// Split Llama3 `<|python_tag|>` payloads ONLY at top-level `;` outside quotes `"..."`, `{...}`, `[...]`, `(...)`
+/// so semicolons inside shell/SQL/Rust/JS string arguments are never corrupted!
+priv fn split_top_level_semicolons(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw: [u8] = s
+    let in_str = false
+    let esc = false
+    let braces: u32 = 0u32
+    let brackets: u32 = 0u32
+    let parens: u32 = 0u32
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if in_str {
+            if esc {
+                esc = false
+            } else if b == 92u8 {
+                esc = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else {
+            if b == 34u8 {
+                in_str = true
+            } else if b == 123u8 {
+                braces += 1u32
+            } else if b == 125u8 && braces > 0u32 {
+                braces -= 1u32
+            } else if b == 91u8 {
+                brackets += 1u32
+            } else if b == 93u8 && brackets > 0u32 {
+                brackets -= 1u32
+            } else if b == 40u8 {
+                parens += 1u32
+            } else if b == 41u8 && parens > 0u32 {
+                parens -= 1u32
+            } else if b == 59u8 && braces == 0u32 && brackets == 0u32 && parens == 0u32 {
+                out.push(s[seg_start..i].clone())
+                seg_start = i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    if seg_start <= raw.len() {
+        out.push(s[seg_start..raw.len()].clone())
+    }
+    out
+}
+
+priv fn dispatch_completed_block(
+    mut parser: StreamingToolParser,
+    kind: ActiveToolBlockKind,
+    raw_bytes: [u8],
+    mut out_calls: Vec<ParsedToolCall>,
+) {
+    if !parser.parallel_tool_calls && parser.emitted_calls >= 1u32 {
+        parser.suppressed_parallel_calls += 1u32
+        parser.capped_after_first = true
+        return
+    }
+
+    let body_str = bytes_to_str_lossless(raw_bytes)
+    if kind == .MiniMaxXml {
+        let cap: u32 = if parser.parallel_tool_calls { 1024u32 } else { 1u32 - parser.emitted_calls }
+        let mm = parse_minimax_tool_body(body_str, cap)
+        for c in move mm.0 {
+            out_calls.push(move c)
+            parser.emitted_calls += 1u32
+        }
+        parser.rejected_calls += mm.1
+        parser.suppressed_parallel_calls += mm.2
+        if !parser.parallel_tool_calls && parser.emitted_calls >= 1u32 {
+            parser.capped_after_first = true
+        }
+        return
+    }
+
+    if kind == .Llama3PythonTag {
+        let clean = strip_repeated_open_tags(body_str)
+        let parts = split_top_level_semicolons(clean)
+        for part in parts {
+            let pt = part.trim()
+            if !pt.is_empty() {
+                if !parser.parallel_tool_calls && parser.emitted_calls >= 1u32 {
+                    parser.suppressed_parallel_calls += 1u32
+                    parser.capped_after_first = true
+                } else if parse_json_tool_envelope(pt) is .Some(call) {
+                    out_calls.push(call)
+                    parser.emitted_calls += 1u32
+                    if !parser.parallel_tool_calls {
+                        parser.capped_after_first = true
+                    }
+                } else {
+                    parser.rejected_calls += 1u32
+                }
+            }
+        }
+        return
+    }
+
+    let parsed: Option<ParsedToolCall> = match kind {
+        .StandardXmlJson | .GlmPipeTag => parse_standard_tool_block(body_str),
+        .DeepSeekUnicode => parse_deepseek_tool_body(body_str),
+        .HarmonyCommentary => {
+            let full = "commentary to=functions."
+            let with_hdr = if body_str.contains(full) {
+                body_str
+            } else {
+                let s = "commentary to=functions."
+                s.push(body_str)
+                s
+            }
+            parse_harmony_tool_body(with_hdr)
+        }
+        _ => .None,
+    }
+
+    if parsed is .Some(call) {
+        out_calls.push(call)
+        parser.emitted_calls += 1u32
+        if !parser.parallel_tool_calls {
+            parser.capped_after_first = true
+        }
+    } else {
+        parser.rejected_calls += 1u32
+    }
+}
+
+/// Feed `[u8]` visible stream bytes into `StreamingToolParser` (supports 1-byte UTF-8 splits!).
+pub fn StreamingToolParser.feed_bytes(
+    mut parser: StreamingToolParser,
+    chunk: [u8],
+) -> ToolParseDelta {
+    let vis_buf: Vec<u8> = []
+    let calls: Vec<ParsedToolCall> = []
+    let rej_before = parser.rejected_calls
+    let sup_before = parser.suppressed_parallel_calls
+
+    if chunk.is_empty() {
+        return ToolParseDelta {
+            visible_delta: "",
+            tool_calls: calls,
+            rejected_count: 0u32,
+            suppressed_parallel_count: 0u32,
+        }
+    }
+
+    if parser.feed_bytes_fast(chunk, mut vis_buf) {
+        return ToolParseDelta {
+            visible_delta: bytes_to_str_lossless(vis_buf),
+            tool_calls: calls,
+            rejected_count: 0u32,
+            suppressed_parallel_count: 0u32,
+        }
+    }
+
+    push_slice_bytes(mut parser.holdback, chunk)
+
+    let keep_looping = true
+    while keep_looping && !parser.holdback.is_empty() {
+        keep_looping = false
+
+        if parser.active_kind == .None {
+            // Strip standalone wrapper tags (`<｜tool▁calls▁begin｜>`, `<｜tool▁calls▁end｜>`, `<|observation|>`)
+            // and locate earliest tool-call open tag.
+            let best_pos = std.u64.MAX
+            let best_len: u64 = 0u64
+            let is_wrapper = false
+            let best_kind: ActiveToolBlockKind = .None
+
+            let oi: u64 = 0u64
+            while oi < parser.open_tags.len() {
+                if find_subslice_from(parser.holdback, parser.open_tags[oi], 0u64) is .Some(pos) {
+                    if pos < best_pos {
+                        best_pos = pos
+                        best_len = parser.open_tags[oi].len()
+                        best_kind = parser.open_kinds[oi]
+                        is_wrapper = false
+                    }
+                }
+                oi += 1u64
+            }
+
+            let wi: u64 = 0u64
+            while wi < parser.wrapper_strip_tags.len() {
+                if find_subslice_from(parser.holdback, parser.wrapper_strip_tags[wi], 0u64) is .Some(pos) {
+                    if pos < best_pos {
+                        best_pos = pos
+                        best_len = parser.wrapper_strip_tags[wi].len()
+                        is_wrapper = true
+                    }
+                }
+                wi += 1u64
+            }
+
+            if best_pos != std.u64.MAX {
+                if best_pos > 0u64 {
+                    emit_visible_respecting_cap_ws(mut parser, parser.holdback[0u64..best_pos], mut vis_buf)
+                }
+                // Drop pure inter-tool whitespace that preceded a sibling tool tag!
+                parser.pending_capped_ws.clear()
+                shift_left_in_place(mut parser.holdback, best_pos + best_len)
+                if !is_wrapper {
+                    parser.active_kind = best_kind
+                    parser.block_buf.clear()
+                    parser.block_scan_cursor = 0u64
+                }
+                keep_looping = true
+            } else {
+                // Compute max partial-prefix holdback across all open & wrapper tags.
+                let max_hb: u64 = 0u64
+                let k: u64 = 0u64
+                while k < parser.open_tags.len() {
+                    let l = longest_suffix_matching_prefix(parser.holdback, parser.open_tags[k])
+                    if l > max_hb { max_hb = l }
+                    k += 1u64
+                }
+                let m: u64 = 0u64
+                while m < parser.wrapper_strip_tags.len() {
+                    let l = longest_suffix_matching_prefix(parser.holdback, parser.wrapper_strip_tags[m])
+                    if l > max_hb { max_hb = l }
+                    m += 1u64
+                }
+                let safe_raw = parser.holdback.len() - max_hb
+                let safe_utf8 = valid_utf8_prefix_len(parser.holdback[0u64..safe_raw])
+                if safe_utf8 > 0u64 {
+                    emit_visible_respecting_cap_ws(mut parser, parser.holdback[0u64..safe_utf8], mut vis_buf)
+                    shift_left_in_place(mut parser.holdback, safe_utf8)
+                }
+            }
+        } else {
+            // Incremental `O(N)` close-tag scan using `block_scan_cursor` (`max(0, prev_len - 24)`):
+            // eliminates quadratic `O(N^2)` rescanning on 60 KB tool call payloads!
+            let prev_len = parser.block_buf.len()
+            let start_scan = if prev_len > 24u64 {
+                let back = prev_len - 24u64
+                if parser.block_scan_cursor < back { parser.block_scan_cursor } else { back }
+            } else {
+                0u64
+            }
+            push_slice_bytes(mut parser.block_buf, parser.holdback)
+            parser.holdback.clear()
+
+            if find_close_for_active(parser.active_kind, parser.block_buf, start_scan) is .Some((cpos, clen)) {
+                let kind = parser.active_kind
+                parser.active_kind = .None
+                let payload = parser.block_buf.slice(0u64, cpos)
+                let rem_start = cpos + clen
+                if rem_start < parser.block_buf.len() {
+                    push_slice_bytes(mut parser.holdback, parser.block_buf[rem_start..parser.block_buf.len()])
+                }
+                parser.block_buf.clear()
+                parser.block_scan_cursor = 0u64
+                dispatch_completed_block(mut parser, kind, payload, mut calls)
+                keep_looping = !parser.holdback.is_empty()
+            } else {
+                parser.block_scan_cursor = if parser.block_buf.len() > 24u64 {
+                    parser.block_buf.len() - 24u64
+                } else {
+                    0u64
+                }
+            }
+        }
+    }
+
+    ToolParseDelta {
+        visible_delta: bytes_to_str_lossless(vis_buf),
+        tool_calls: calls,
+        rejected_count: parser.rejected_calls - rej_before,
+        suppressed_parallel_count: parser.suppressed_parallel_calls - sup_before,
+    }
+}
+
+/// Feed a `str` visible chunk into `StreamingToolParser`.
+pub fn StreamingToolParser.feed(mut parser: StreamingToolParser, chunk: str) -> ToolParseDelta {
+    let raw: [u8] = chunk
+    parser.feed_bytes(raw)
+}
+
+/// Finalize `StreamingToolParser` at EOS:
+/// - Unclosed `<|python_tag|>` and Harmony `commentary` blocks terminate naturally at EOS.
+/// - Unclosed XML blocks (`<tool_call>`, `<minimax:tool_call>`, `<｜tool▁call▁begin｜>`) are
+///   rejected cleanly as truncated markup (never fabricating a fake `{}` tool call!).
+pub fn StreamingToolParser.finish(mut parser: StreamingToolParser) -> ToolParseDelta {
+    let vis_buf: Vec<u8> = []
+    let calls: Vec<ParsedToolCall> = []
+    let rej_before = parser.rejected_calls
+    let sup_before = parser.suppressed_parallel_calls
+
+    if parser.active_kind != .None {
+        push_slice_bytes(mut parser.block_buf, parser.holdback)
+        parser.holdback.clear()
+        let kind = parser.active_kind
+        parser.active_kind = .None
+        if kind == .Llama3PythonTag || kind == .HarmonyCommentary {
+            let payload = parser.block_buf.slice(0u64, parser.block_buf.len())
+            parser.block_buf.clear()
+            dispatch_completed_block(mut parser, kind, payload, mut calls)
+        } else {
+            // Truncated unclosed XML tool block at EOS -> reject!
+            parser.block_buf.clear()
+            parser.rejected_calls += 1u32
+        }
+    } else if !parser.holdback.is_empty() {
+        let safe = valid_utf8_prefix_len(parser.holdback)
+        emit_visible_respecting_cap_ws(mut parser, parser.holdback[0u64..safe], mut vis_buf)
+        parser.holdback.clear()
+    }
+    parser.pending_capped_ws.clear()
+
+    ToolParseDelta {
+        visible_delta: bytes_to_str_lossless(vis_buf),
+        tool_calls: calls,
+        rejected_count: parser.rejected_calls - rej_before,
+        suppressed_parallel_count: parser.suppressed_parallel_calls - sup_before,
+    }
+}
+
+/// Combined streaming output frame from `StreamingTurnPipeline`.
+@derive(Eq, Show)
+pub struct TurnStreamEvent {
+    pub reasoning_delta: str,
+    pub visible_delta: str,
+    pub tool_calls: Vec<ParsedToolCall>,
+    pub stopped_by_sequence: bool,
+    pub matched_stop: str,
+    pub budget_exhausted: bool,
+}
+
+/// End-to-end streaming turn pipeline composing `StreamingReasoningParser` -> `StreamingToolParser`.
+///
+/// Guarantees the **tools-inside-reasoning suppression guard** by construction and routes raw `[u8]`
+/// slices directly through `reasoning.feed_bytes_into` into reusable scratch buffers!
+pub struct StreamingTurnPipeline {
+    pub reasoning: StreamingReasoningParser,
+    pub tools: StreamingToolParser,
+    pub scratch_reasoning: Vec<u8>,
+    pub scratch_visible: Vec<u8>,
+}
+
+pub fn StreamingTurnPipeline.new(
+    syntax: ReasoningSyntax,
+    effort: ReasoningEffort,
+    thinking_mode: ThinkingMode,
+    max_tokens: u32,
+    prompt_tail: str,
+    stop_sequences: [str],
+    parallel_tool_calls: bool,
+) -> StreamingTurnPipeline {
+    StreamingTurnPipeline {
+        reasoning: StreamingReasoningParser.new(
+            syntax,
+            effort,
+            thinking_mode,
+            max_tokens,
+            prompt_tail,
+            stop_sequences,
+        ),
+        tools: StreamingToolParser.new(parallel_tool_calls),
+        scratch_reasoning: Vec.with_capacity(256),
+        scratch_visible: Vec.with_capacity(256),
+    }
+}
+
+pub fn StreamingTurnPipeline.feed_bytes(
+    mut pipe: StreamingTurnPipeline,
+    chunk: [u8],
+) -> TurnStreamEvent {
+    pipe.scratch_reasoning.clear()
+    pipe.scratch_visible.clear()
+    pipe.reasoning.feed_bytes_into(chunk, mut pipe.scratch_reasoning, mut pipe.scratch_visible)
+    let r_str = bytes_to_str_lossless(pipe.scratch_reasoning)
+    let t = if !pipe.scratch_visible.is_empty() {
+        pipe.tools.feed_bytes(pipe.scratch_visible)
+    } else {
+        ToolParseDelta {
+            visible_delta: "",
+            tool_calls: [],
+            rejected_count: 0u32,
+            suppressed_parallel_count: 0u32,
+        }
+    }
+    TurnStreamEvent {
+        reasoning_delta: r_str,
+        visible_delta: t.visible_delta,
+        tool_calls: t.tool_calls,
+        stopped_by_sequence: pipe.reasoning.state == .StoppedBySequence,
+        matched_stop: pipe.reasoning.matched_stop.clone(),
+        budget_exhausted: pipe.reasoning.budget_exhausted && pipe.reasoning.state == .InReasoning,
+    }
+}
+
+pub fn StreamingTurnPipeline.feed(
+    mut pipe: StreamingTurnPipeline,
+    chunk: str,
+) -> TurnStreamEvent {
+    let raw: [u8] = chunk
+    pipe.feed_bytes(raw)
+}
+
+pub fn StreamingTurnPipeline.finish(mut pipe: StreamingTurnPipeline) -> TurnStreamEvent {
+    let r = pipe.reasoning.finish()
+    let calls: Vec<ParsedToolCall> = []
+    let vis = ""
+    if !r.visible_delta.is_empty() {
+        let t1 = pipe.tools.feed(r.visible_delta)
+        vis.push(t1.visible_delta)
+        for c in move t1.tool_calls {
+            calls.push(move c)
+        }
+    }
+    let t2 = pipe.tools.finish()
+    vis.push(t2.visible_delta)
+    for c in move t2.tool_calls {
+        calls.push(move c)
+    }
+    TurnStreamEvent {
+        reasoning_delta: r.reasoning_delta,
+        visible_delta: vis,
+        tool_calls: calls,
+        stopped_by_sequence: r.stopped_by_sequence,
+        matched_stop: r.matched_stop,
+        budget_exhausted: r.budget_exhausted,
+    }
+}

@@ -442,3 +442,334 @@ test "soa o1 prefix cache expert router ring-hash sam engram ticket and cold pre
     let done = complete_engram_prefetch(move ticket)
     assert done.0 == 11 && done.1 == 32768
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_finite_slab_probe(slab: [f32]) -> bool {
+    is_finite_f32_slab(slab)
+}
+
+test "simd is_finite_f32_slab validates odd 137-float slab and rejects nan or inf with zero allocs" {
+    let clean: Vec<f32> = Vec.with_capacity(137)
+    for i in 0..137u64 {
+        clean.push(((i.to_f64() * 0.37) - 25.0).to_f32())
+    }
+    assert zero_alloc_finite_slab_probe(clean)
+
+    // Poison inside 8-wide SIMD body (index 19) with NaN, +Inf, -Inf
+    clean[19] = std.f32.NAN
+    assert !zero_alloc_finite_slab_probe(clean)
+    clean[19] = std.f32.INFINITY
+    assert !zero_alloc_finite_slab_probe(clean)
+    clean[19] = std.f32.NEG_INFINITY
+    assert !zero_alloc_finite_slab_probe(clean)
+    clean[19] = 1.25f32
+    assert zero_alloc_finite_slab_probe(clean)
+
+    // Poison in odd scalar tail (index 136)
+    clean[136] = std.f32.NAN
+    assert !zero_alloc_finite_slab_probe(clean)
+    clean[136] = std.f32.NEG_INFINITY
+    assert !zero_alloc_finite_slab_probe(clean)
+}
+
+test "prefix cache park_verified quarantines non-finite slabs and increments poison_rejections" {
+    let pool = PrefixCachePool.new()
+    let toks: Vec<i32> = [11, 22, 33, 44, 55]
+    let nan_slab: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, std.f32.NAN, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32]
+    let inf_slab: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, std.f32.INFINITY]
+    let ok_slab: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, -9.5f32]
+
+    assert pool.park_verified(9, 99, toks, .SsdDirect, 4096, nan_slab, true, 888) is .None
+    assert pool.park_verified(9, 99, toks, .SsdDirect, 4096, inf_slab, true, 888) is .None
+    assert pool.poison_rejections == 2
+    assert !pool.lookup(9, 99, toks, false).hit
+
+    let ok_id = pool.park_verified(9, 99, toks, .SsdDirect, 4096, ok_slab, true, 888)
+    assert ok_id is .Some(_)
+    assert pool.poison_rejections == 2
+    let m = pool.lookup(9, 99, toks, false)
+    assert m.hit && m.exact_full_replay && m.has_replay_anchor && m.replay_next_token == 888
+}
+
+test "prompt replay anchor activates only on exact full replay and not on partial prefix match" {
+    let pool = PrefixCachePool.new()
+    let base: Vec<i32> = [10, 20, 30, 40, 50]
+    let _ = pool.park_with_anchor(3, 7, base, .GpuRam, 2048, 9001)
+
+    let exact = pool.lookup(3, 7, base, false)
+    assert exact.hit && exact.exact_full_replay
+    assert exact.has_replay_anchor && exact.replay_next_token == 9001
+
+    let longer: Vec<i32> = [10, 20, 30, 40, 50, 60, 70]
+    let partial = pool.lookup(3, 7, longer, false)
+    assert partial.hit && partial.matched_tokens == 5 && !partial.exact_full_replay
+    assert !partial.has_replay_anchor && partial.replay_next_token == -1
+
+    let anchor_none = PromptReplayAnchor.none()
+    let anchor_tok = PromptReplayAnchor.with_token(42)
+    assert !anchor_none.has_replay_anchor
+    assert anchor_tok.has_replay_anchor && anchor_tok.replay_next_token == 42
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_pin_evict_cycle(mut pool: PrefixCachePool, pin_id: u64) -> Option<u64> {
+    let guard_opt = pool.acquire_restore_pin(pin_id)
+    let evicted = pool.evict_oldest_unpinned()
+    if guard_opt is .Some(g) {
+        let _ = pool.release_restore_pin(g)
+    }
+    evicted
+}
+
+test "restore pin guard protects pinned ssd restore entry while evict_oldest_unpinned runs zero-alloc" {
+    let pool = PrefixCachePool.new()
+    let p1: Vec<i32> = [101, 102, 103]
+    let p2: Vec<i32> = [201, 202, 203]
+    let p3: Vec<i32> = [301, 302, 303]
+    let id1 = pool.park(1, 1, p1, .SsdDirect, 4096)
+    let id2 = pool.park(1, 1, p2, .SsdDirect, 4096)
+    let id3 = pool.park(1, 1, p3, .HostRam, 4096)
+    assert id1 == 1 && id2 == 2 && id3 == 3
+
+    // Entry 1 is oldest, but pinning it via RestorePinGuard forces eviction of Entry 2 instead!
+    let ev = zero_alloc_pin_evict_cycle(mut pool, id1)
+    assert ev == .Some(id2)
+    assert pool.evictions == 1
+    assert pool.lookup(1, 1, p1, false).hit
+    assert !pool.lookup(1, 1, p2, false).hit
+    assert pool.lookup(1, 1, p3, false).hit
+}
+
+test "evict_oldest_unpinned refuses eviction when every live entry is pinned" {
+    let pool = PrefixCachePool.new()
+    let id1 = pool.park(0, 0, [1, 2, 3], .SsdDirect, 4096)
+    let id2 = pool.park(0, 0, [4, 5, 6], .SsdDirect, 4096)
+    assert pool.pin_entry(id1)
+    assert pool.pin_entry(id2)
+    assert pool.evict_oldest_unpinned() is .None
+    assert pool.unpin_entry(id1)
+    assert pool.evict_oldest_unpinned() == .Some(id1)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_roofline_prefill_probe(
+    target: bloodengine.core.HardwareTarget,
+    scheme: bloodengine.core.QuantScheme,
+) -> RooflinePrefillTilePlan {
+    plan_roofline_prefill(target, scheme, 4096, 5120, 14336)
+}
+
+test "plan_roofline_prefill selects m5 nax int8 full-k m5 bf16 slc-chunked and metal3 simd64x64 zero-alloc" {
+    let m5_int8 = zero_alloc_roofline_prefill_probe(.AppleM5Max, .Affine { bits: 4, group_size: 64 })
+    assert m5_int8.compute_mode == .M5NaxInt8FullK
+    assert m5_int8.tile_m == 64 && m5_int8.tile_n == 64 && m5_int8.tile_k == 5120
+    assert m5_int8.fits_slc_or_l2
+
+    let m5_bf16 = zero_alloc_roofline_prefill_probe(.AppleM5Ultra, .DenseBF16)
+    assert m5_bf16.compute_mode == .M5NaxBf16SlcChunked
+    assert m5_bf16.tile_k == 256
+    assert m5_bf16.fits_slc_or_l2
+
+    let m3 = zero_alloc_roofline_prefill_probe(.AppleMetal3, .Gguf { type_id: 2 })
+    assert m3.compute_mode == .Metal3Simd64x64
+    assert m3.tile_m == 64 && m3.tile_n == 64 && m3.tile_k == 32
+    assert m3.fits_slc_or_l2
+}
+
+test "plan_roofline_prefill selects blackwell tcgen05 nvfp4 block-scaled mma and fp8 cublaslt zero-alloc" {
+    let b300_fp4 = zero_alloc_roofline_prefill_probe(.NvidiaB300, .NvFp4)
+    assert b300_fp4.compute_mode == .BlackwellTcgen05
+    assert b300_fp4.tile_m == 128 && b300_fp4.tile_n == 256 && b300_fp4.tile_k == 128
+    assert b300_fp4.fits_slc_or_l2
+
+    let gb300_bf16 = zero_alloc_roofline_prefill_probe(.DgxStationGb300, .DenseBF16)
+    assert gb300_bf16.compute_mode == .Fp8RowScaledCublasLt
+    assert gb300_bf16.fits_slc_or_l2
+
+    let spark_fp4 = zero_alloc_roofline_prefill_probe(.DgxSparkGb10, .NvFp4)
+    assert spark_fp4.compute_mode == .Nvfp4BlockScaledMma
+    assert spark_fp4.fits_slc_or_l2
+
+    let rtx_fp8 = zero_alloc_roofline_prefill_probe(.RtxPro6000Blackwell, .MxFp8)
+    assert rtx_fp8.compute_mode == .Fp8RowScaledCublasLt
+    assert rtx_fp8.fits_slc_or_l2
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_platt_probe(margin: f32) -> (f32, bool) {
+    let gate = PlattConfidenceGate.calibrated_default()
+    (platt_accept_prob(margin, gate.a, gate.b), gate.should_continue(margin))
+}
+
+test "platt confidence gate computes monotonic acceptance probability and guards nan or extreme margins zero-alloc" {
+    let low = zero_alloc_platt_probe(0.05f32)
+    let high = zero_alloc_platt_probe(2.50f32)
+    assert high.0 > low.0
+    assert !low.1
+    assert high.1
+
+    let extreme_pos = zero_alloc_platt_probe(5000.0f32)
+    let extreme_neg = zero_alloc_platt_probe(-5000.0f32)
+    let nan_case = zero_alloc_platt_probe(std.f32.NAN)
+    assert std.f32.is_finite(extreme_pos.0) && extreme_pos.1
+    assert std.f32.is_finite(extreme_neg.0) && !extreme_neg.1
+    assert nan_case.0 == 0.0f32 && !nan_case.1
+    assert !should_continue_draft(1.0f32, 1.0f32, 0.0f32, std.f32.NAN)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_y_tree_eval(
+    primary: [i32],
+    fork_step: u32,
+    fork: [i32],
+    p_top1: [i32],
+    f_top1: [i32],
+    mut out: [i32],
+) -> YTreeTop2Fork {
+    evaluate_y_tree_verify(primary, fork_step, fork, p_top1, f_top1, mut out)
+}
+
+test "y-tree top-2 fork verifier accepts full primary chain plus bonus token with zero allocs" {
+    let primary: Vec<i32> = [10, 20, 30, 40]
+    let fork: Vec<i32> = [21, 31]
+    let p_top1: Vec<i32> = [10, 20, 30, 40, 50]
+    let f_top1: Vec<i32> = [31, 99]
+    let out: Vec<i32> = Vec.filled(8, 0i32)
+
+    let res = zero_alloc_y_tree_eval(primary, 1u32, fork, p_top1, f_top1, mut out)
+    assert !res.took_fork
+    assert res.accepted_draft_tokens == 4
+    assert res.committed_tokens == 5
+    assert out[0] == 10 && out[1] == 20 && out[2] == 30 && out[3] == 40 && out[4] == 50
+}
+
+test "y-tree top-2 fork verifier rescues 1st divergence via top-2 fork branch bit-identically" {
+    // Primary drafts [10, 20, 30, 40]; fork at step 1 proposes [22, 33, 44].
+    // Target greedy top1 at step 0 is 10, at step 1 is 22 (matches fork[0]!), then fork continues 33 -> 77 (diverges at fork[2]=44).
+    let primary: Vec<i32> = [10, 20, 30, 40]
+    let fork: Vec<i32> = [22, 33, 44]
+    let p_top1: Vec<i32> = [10, 22, 99, 99, 99]
+    let f_top1: Vec<i32> = [33, 77, 88]
+    let out: Vec<i32> = Vec.filled(8, 0i32)
+
+    let res = zero_alloc_y_tree_eval(primary, 1u32, fork, p_top1, f_top1, mut out)
+    assert res.took_fork
+    assert res.accepted_draft_tokens == 3 // 10 (primary[0]), 22 (fork[0]), 33 (fork[1])
+    assert res.committed_tokens == 4      // + greedy correction 77
+    assert out[0] == 10 && out[1] == 22 && out[2] == 33 && out[3] == 77
+}
+
+test "y-tree top-2 fork verifier emits exact greedy correction when neither primary nor fork matches" {
+    let primary: Vec<i32> = [10, 20, 30]
+    let fork: Vec<i32> = [22, 33]
+    let p_top1: Vec<i32> = [10, 25, 30, 40]
+    let f_top1: Vec<i32> = [33, 44]
+    let out: Vec<i32> = Vec.filled(8, 0i32)
+
+    let res = zero_alloc_y_tree_eval(primary, 1u32, fork, p_top1, f_top1, mut out)
+    assert !res.took_fork
+    assert res.accepted_draft_tokens == 1
+    assert res.committed_tokens == 2
+    assert out[0] == 10 && out[1] == 25
+}
+
+test "regression: prefix cache distributes shared-bos chat prompts across buckets and recycles evicted slots" {
+    let pool = PrefixCachePool.new()
+    // 32 distinct chat prompts all starting with identical 4-token BOS+header [1, 151644, 872, 198]
+    for p in 0..32i32 {
+        let chat: Vec<i32> = [1, 151644, 872, 198, 2000 + p * 13, 3000 + p * 7, 4000 + p, 5000 + p * 3, 6000]
+        let _ = pool.park(0u64, 0u64, chat, .GpuRam, 4096u64)
+    }
+    let non_empty_buckets: u32 = 0u32
+    for b in 0..256u64 {
+        if pool.hash_heads[b] != PREFIX_SLOT_NONE {
+            non_empty_buckets += 1u32
+        }
+    }
+    // Must spread across many buckets (not collide into 1 BOS bucket!)
+    assert non_empty_buckets >= 16u32
+
+    // Evict 16 entries and park 16 new entries -> metas.len() MUST stay at 32 via free_head slot recycling!
+    for _ in 0..16u32 {
+        assert pool.evict_oldest_unpinned() is .Some(_)
+    }
+    let len_before = pool.metas.len()
+    for p in 0..16i32 {
+        let fresh: Vec<i32> = [1, 151644, 872, 198, 9000 + p * 17, 9100 + p, 9200 + p, 9300 + p, 9400]
+        let _ = pool.park(0u64, 0u64, fresh, .GpuRam, 4096u64)
+    }
+    assert pool.metas.len() == len_before
+    assert pool.recycled_slots == 16u64
+}
+
+test "regression: adaptive specdec shrinks on slow verify unparks after ar cooldown and caps at max_verify_depth" {
+    // 1. Slow verify kernel (`cycle_ms = 55 ms` vs `ar_step_ms = 10 ms` -> 72.7 tok/s < 96 tok/s)
+    // EVEN WITH 75% acceptance (`3/4`) MUST shrink and eventually park in AR!
+    let ctrl = AdaptiveSpecController.new(.DFlash2, 4u32, 10.0, .None)
+    ctrl.ar_cooldown_steps = 4u32
+    let d1 = ctrl.observe_round(4u32, 3u32, 55.0)
+    assert d1 == 3u32
+    let d2 = ctrl.observe_round(3u32, 2u32, 45.0)
+    assert d2 == 2u32
+    let d3 = ctrl.observe_round(2u32, 1u32, 35.0)
+    assert d3 == 0u32 && ctrl.parked_in_ar
+
+    // 2. Periodic AR cooldown re-probes width 2 after `ar_cooldown_steps` (4 steps)!
+    assert ctrl.observe_round(0u32, 0u32, 10.0) == 0u32
+    assert ctrl.observe_round(0u32, 0u32, 10.0) == 0u32
+    assert ctrl.observe_round(0u32, 0u32, 10.0) == 0u32
+    let reprobe = ctrl.observe_round(0u32, 0u32, 10.0)
+    assert reprobe == 2u32 && !ctrl.parked_in_ar
+
+    // 3. Growth clamps cleanly at `max_verify_depth`
+    let fast = AdaptiveSpecController.new(.DFlash2, 8u32, 20.0, .None)
+    fast.max_verify_depth = 14u32
+    let _ = fast.observe_round(8u32, 8u32, 22.0)
+    let _ = fast.observe_round(8u32, 8u32, 22.0)
+    let capped = fast.observe_round(12u32, 12u32, 24.0)
+    assert capped == 14u32
+}
+
+test "regression: cost prior factors unique_experts_ratio on rungs and skeleton sam caps collision probes" {
+    let prior = CostPrior.from_prewarm(
+        20.0,
+        [PrewarmRung { depth: 4u32, cycle_ms: 25.0 }],
+        false,
+    )
+    let ms_r1 = prior.predict_cycle_ms(4u32, 1.0)
+    let ms_r3 = prior.predict_cycle_ms(4u32, 3.0)
+    assert ms_r3 > ms_r1
+
+    let fallback_prior = CostPrior.from_prewarm(20.0, [], false)
+    assert fallback_prior.predict_cycle_ms(4u32, 3.0) > fallback_prior.predict_cycle_ms(4u32, 1.0)
+
+    // SkeletonSam collision chain cap (`max_probe_steps = 4`) runs in bounded O(1)
+    let sam = SkeletonSam.new(8u32)
+    sam.max_probe_steps = 4u32
+    for k in 0..40i32 {
+        sam.feed([7, 8, 9, 100 + k])
+    }
+    sam.feed([7, 8, 9])
+    let out: Vec<i32> = Vec.with_capacity(8u64)
+    let n = sam.propose_copy_into(-2.0, true, mut out)
+    assert n <= 8u32
+}
+
+test "regression: ssd expert manager never exceeds gpu_slot_budget when all gpu hot slots are pinned" {
+    let mgr = SsdExpertManager.new(2u32, 1u32)
+    mgr.register_expert(0u32, 0u32, .GpuHot, 4_194_304u64)
+    mgr.register_expert(0u32, 1u32, .GpuHot, 4_194_304u64)
+    mgr.register_expert(0u32, 2u32, .HostRam, 4_194_304u64)
+    mgr.register_expert(0u32, 3u32, .SsdCold, 4_194_304u64)
+
+    // Pin both GpuHot slots!
+    mgr.soa.pinned[0] = true
+    mgr.soa.pinned[1] = true
+
+    let st = mgr.resolve_layer_routes(0u32, [2u32, 3u32], 4u32)
+    assert st.ram_promotions == 1u32 && st.ssd_reads == 1u32
+    // Budget invariant strictly preserved: gpu_hot_count MUST remain 2 (<= gpu_slot_budget)!
+    assert mgr.gpu_hot_count == 2u32
+    assert mgr.soa.tier[2] == .HostRam
+    assert mgr.soa.tier[3] == .SsdCold
+}

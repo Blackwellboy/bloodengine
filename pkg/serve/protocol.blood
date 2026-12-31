@@ -48,8 +48,11 @@ pub struct NormalizedRequest {
 /// JSON payload for an OpenAI `/v1/chat/completions` streaming SSE delta event.
 @derive(std.Json, Eq, Show)
 pub struct OpenAiDelta {
+    @std.Json(omit_empty)
     pub role: str = ""
+    @std.Json(omit_empty)
     pub content: str = ""
+    @std.Json(omit_empty)
     pub reasoning_content: str = ""
 }
 
@@ -57,6 +60,7 @@ pub struct OpenAiDelta {
 pub struct OpenAiChoiceDelta {
     pub index: u32
     pub delta: OpenAiDelta
+    @std.Json(omit_empty)
     pub finish_reason: str = ""
 }
 
@@ -68,8 +72,212 @@ pub struct OpenAiStreamChunk {
     pub choices: Vec<OpenAiChoiceDelta>
 }
 
+/// Token accounting payload emitted in final `stream_options.include_usage` chunk.
+@derive(Copy, std.Json, Eq, Show)
+pub struct OpenAiUsage {
+    pub prompt_tokens: u32
+    pub completion_tokens: u32
+    pub total_tokens: u32
+    pub reasoning_tokens: u32 = 0
+    pub cached_tokens: u32 = 0
+}
+
+/// Final OpenAI streaming usage chunk (`choices: []` per OpenAI `stream_options.include_usage` spec).
+@derive(std.Json, Eq, Show)
+pub struct OpenAiUsageStreamChunk {
+    pub id: str
+    pub object: str
+    pub model: str
+    pub choices: Vec<OpenAiChoiceDelta>
+    pub usage: OpenAiUsage
+}
+
+/// Streaming function call payload inside an OpenAI tool-call delta chunk.
+@derive(std.Json, Eq, Show)
+pub struct OpenAiToolFunctionDelta {
+    pub name: str = ""
+    pub arguments: str = ""
+}
+
+/// Single indexed tool-call entry inside an OpenAI streaming delta.
+@derive(std.Json, Eq, Show)
+pub struct OpenAiToolCallDeltaItem {
+    pub index: u32
+    @std.Json(omit_empty)
+    pub id: str = ""
+    @std.Json(rename: "type")
+    pub call_type: str = "function"
+    pub function: OpenAiToolFunctionDelta
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpenAiToolDeltaBody {
+    pub tool_calls: Vec<OpenAiToolCallDeltaItem>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpenAiToolChoiceDelta {
+    pub index: u32
+    pub delta: OpenAiToolDeltaBody
+    @std.Json(omit_empty)
+    pub finish_reason: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpenAiToolStreamChunk {
+    pub id: str
+    pub object: str
+    pub model: str
+    pub choices: Vec<OpenAiToolChoiceDelta>
+}
+
+/// Build OpenAI chunk-0 framing announcing `role: "assistant"` before content/reasoning/tool deltas.
+pub fn build_openai_role_chunk(id: str, model: str) -> OpenAiStreamChunk {
+    OpenAiStreamChunk {
+        id: id.clone(),
+        object: "chat.completion.chunk",
+        model: model.clone(),
+        choices: [
+            OpenAiChoiceDelta {
+                index: 0u32,
+                delta: OpenAiDelta {
+                    role: "assistant",
+                    content: "",
+                    reasoning_content: "",
+                },
+                finish_reason: "",
+            },
+        ],
+    }
+}
+
+/// Build an OpenAI finish chunk carrying `finish_reason` (`"stop"`, `"length"`, or `"tool_calls"`).
+pub fn build_openai_finish_chunk(id: str, model: str, finish_reason: str) -> OpenAiStreamChunk {
+    OpenAiStreamChunk {
+        id: id.clone(),
+        object: "chat.completion.chunk",
+        model: model.clone(),
+        choices: [
+            OpenAiChoiceDelta {
+                index: 0u32,
+                delta: OpenAiDelta {
+                    role: "",
+                    content: "",
+                    reasoning_content: "",
+                },
+                finish_reason: finish_reason.clone(),
+            },
+        ],
+    }
+}
+
+/// Build the final OpenAI `stream_options.include_usage` chunk (`choices: []` + `usage` totals).
+pub fn build_openai_usage_chunk(
+    id: str,
+    model: str,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    reasoning_tokens: u32,
+    cached_tokens: u32,
+) -> OpenAiUsageStreamChunk {
+    OpenAiUsageStreamChunk {
+        id: id.clone(),
+        object: "chat.completion.chunk",
+        model: model.clone(),
+        choices: [],
+        usage: OpenAiUsage {
+            prompt_tokens: prompt_tokens,
+            completion_tokens: completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+            reasoning_tokens: reasoning_tokens,
+            cached_tokens: cached_tokens,
+        },
+    }
+}
+
+/// Build an OpenAI streaming tool-call delta chunk for `tool_calls[call_index]`.
+pub fn build_openai_tool_call_chunk(
+    id: str,
+    model: str,
+    call_index: u32,
+    call_id: str,
+    fn_name: str,
+    arguments_json: str,
+) -> OpenAiToolStreamChunk {
+    OpenAiToolStreamChunk {
+        id: id.clone(),
+        object: "chat.completion.chunk",
+        model: model.clone(),
+        choices: [
+            OpenAiToolChoiceDelta {
+                index: 0u32,
+                delta: OpenAiToolDeltaBody {
+                    tool_calls: [
+                        OpenAiToolCallDeltaItem {
+                            index: call_index,
+                            id: call_id.clone(),
+                            call_type: "function",
+                            function: OpenAiToolFunctionDelta {
+                                name: fn_name.clone(),
+                                arguments: arguments_json.clone(),
+                            },
+                        },
+                    ],
+                },
+                finish_reason: "",
+            },
+        ],
+    }
+}
+
 /// Format an OpenAI SSE `data: ...\n\n` frame cleanly in one pass.
 pub fn format_openai_sse_chunk(chunk: OpenAiStreamChunk) -> str {
+    let payload = std.json.encode(chunk)
+    let out = "data: "
+    out.push(payload)
+    out.push("\n\n")
+    out
+}
+
+/// Format OpenAI chunk-0 `role: "assistant"` SSE frame.
+pub fn format_openai_role_sse_chunk(id: str, model: str) -> str {
+    format_openai_sse_chunk(build_openai_role_chunk(id, model))
+}
+
+/// Format the final OpenAI `stream_options.include_usage` SSE frame (`choices: []`).
+pub fn format_openai_usage_sse_chunk(
+    id: str,
+    model: str,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    reasoning_tokens: u32,
+    cached_tokens: u32,
+) -> str {
+    let chunk = build_openai_usage_chunk(
+        id,
+        model,
+        prompt_tokens,
+        completion_tokens,
+        reasoning_tokens,
+        cached_tokens,
+    )
+    let payload = std.json.encode(chunk)
+    let out = "data: "
+    out.push(payload)
+    out.push("\n\n")
+    out
+}
+
+/// Format an OpenAI tool-call SSE frame.
+pub fn format_openai_tool_call_sse_chunk(
+    id: str,
+    model: str,
+    call_index: u32,
+    call_id: str,
+    fn_name: str,
+    arguments_json: str,
+) -> str {
+    let chunk = build_openai_tool_call_chunk(id, model, call_index, call_id, fn_name, arguments_json)
     let payload = std.json.encode(chunk)
     let out = "data: "
     out.push(payload)
@@ -102,9 +310,29 @@ pub fn reconcile_visible_suffix_before_rejected_tool(emitted_prefix: str, cleane
     ""
 }
 
-/// Validate that a tool-call argument payload is a top-level JSON object `{...}`
-/// (never an array `[...]` or scalar that could be coerced into a fabricated `{}`).
+/// Validate that a tool-call argument payload is a syntactically valid top-level JSON object `{...}`
+/// (never an array `[...]` or scalar or truncated fragment that could be coerced into `{}`).
 pub fn is_json_object_tool_args(raw_args: str) -> bool {
     let t = raw_args.trim()
-    t.len() >= 2 && t.starts_with("{") && t.ends_with("}")
+    if t.len() < 2 || !t.starts_with("{") || !t.ends_with("}") {
+        return false
+    }
+    let raw: [u8] = t
+    let cur = std.json.Cursor.new(raw)
+    let ok = true
+    cur.skip_value() catch {
+        std.json.Bad { .. } => { ok = false }
+    }
+    if !ok {
+        return false
+    }
+    let idx = cur.offset()
+    while idx < raw.len() {
+        let b = raw[idx]
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            return false
+        }
+        idx += 1
+    }
+    true
 }

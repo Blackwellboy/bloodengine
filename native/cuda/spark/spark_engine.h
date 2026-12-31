@@ -38,7 +38,11 @@ typedef enum be_weight_mode_t {
     BE_WEIGHT_BF12    = 1, /* Auto-pack BF16 linear weights into Lossless BF12 (1.5 B/param) */
 } be_weight_mode_t;
 
+#define BE_SPARK_ENGINE_OPTS_ABI_VERSION 1u
+
 typedef struct be_engine_opts_t {
+    uint32_t    struct_size;      /* sizeof(be_engine_opts_t) for forward/backward ABI safety (0 = current) */
+    uint32_t    abi_version;      /* BE_SPARK_ENGINE_OPTS_ABI_VERSION (1) */
     const char *model_path;       /* Directory with config.json + *.safetensors, OR a .gguf file */
     uint32_t    kv_mode;          /* be_kv_mode_t (default 0 = FP8 E4M3) */
     uint32_t    weight_mode;      /* be_weight_mode_t (default 0 = native, 1 = BF12) */
@@ -53,6 +57,10 @@ typedef struct be_engine_opts_t {
     uint32_t    load_vision;      /* 1 = load vision tower if present */
     const char *ssd_cache_dir;    /* Optional bounded O(1) oldest-cache evicting SSD prefix cache dir */
     uint32_t    ssd_cache_mb;     /* Disk quota in MiB for ssd_cache_dir (default 512 MiB) */
+    uint32_t    profile_ms;       /* 1 = record & print exact per-component GPU event ms breakdown */
+    const char *draft_path;       /* Optional explicit DFlash2 drafter directory (auto-detects <model>/dflash2) */
+    uint32_t    draft_k;          /* Optional max draft tokens K (0 = auto 8..15) */
+    const char *engram_dir;       /* Optional SSD Engram shard directory for conditional memory layers */
 } be_engine_opts_t;
 
 typedef struct be_engine_info_t {

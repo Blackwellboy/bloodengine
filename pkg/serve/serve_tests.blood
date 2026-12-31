@@ -1,5 +1,9 @@
 namespace bloodengine.serve
 
+// ============================================================================
+// Existing foundational tests
+// ============================================================================
+
 test "special token trie performs linear longest-match splitting" {
     let trie = SpecialTokenTrie.new()
     trie.insert("<|im_start|>", 151644)
@@ -80,13 +84,11 @@ test "json schema fsm activates after </think>, rolls back specdec in O(1), and 
     let fsm = JsonSchemaFsm.new(true)
     assert fsm.query_allowed_mask() == CLASS_ALL
 
-    // Feed reasoning + </think> + structured JSON
     let think_and_open = "Let me think... </think>{\"city\":"
     let raw1: [u8] = think_and_open
     let _ = zero_alloc_json_fsm_step(mut fsm, raw1)
     assert fsm.state == .ExpectValue
 
-    // SpecDec checkpoint -> try bad draft -> O(1) rollback -> accept valid JSON!
     let cp = fsm.checkpoint()
     let bad = "}}"
     let raw_bad: [u8] = bad
@@ -114,4 +116,1302 @@ test "streaming responses reconciles visible suffix before rejected tool call an
     assert is_json_object_tool_args("  {}  ")
     assert !is_json_object_tool_args("[]")
     assert !is_json_object_tool_args("\"str\"")
+}
+
+// ============================================================================
+// Deliverable 1: 14 Reasoning Syntaxes & Streaming Tool-Call State Machine
+// ============================================================================
+
+priv fn run_reasoning_1byte(
+    syntax: ReasoningSyntax,
+    effort: ReasoningEffort,
+    mode: ThinkingMode,
+    prompt_tail: str,
+    stops: [str],
+    payload: str,
+) -> (str, str, bool, str) {
+    let p = StreamingReasoningParser.new(syntax, effort, mode, 4096u32, prompt_tail, stops)
+    let raw: [u8] = payload
+    let r = ""
+    let v = ""
+    let stopped = false
+    let mstop = ""
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let d = p.feed_bytes(raw[i..(i + 1u64)])
+        r.push(d.reasoning_delta)
+        v.push(d.visible_delta)
+        if d.stopped_by_sequence {
+            stopped = true
+            mstop = d.matched_stop
+        }
+        i += 1u64
+    }
+    let fin = p.finish()
+    r.push(fin.reasoning_delta)
+    v.push(fin.visible_delta)
+    if fin.stopped_by_sequence {
+        stopped = true
+        mstop = fin.matched_stop
+    }
+    (r, v, stopped, mstop)
+}
+
+test "auto_detect_reasoning_syntax maps all 14 frontier model families accurately" {
+    assert auto_detect_reasoning_syntax("deepseek_v4_1", "deepseek-ai/DeepSeek-V4.1") == .DeepSeekThink
+    assert auto_detect_reasoning_syntax("qwen3_5_moe", "Qwen/Qwen3.5-235B") == .Qwen3Think
+    assert auto_detect_reasoning_syntax("gpt_oss", "openai/gpt-oss-120b") == .HarmonyChannels
+    assert auto_detect_reasoning_syntax("seed_oss", "ByteDance-Seed/Seed-OSS-36B") == .SeedThink
+    assert auto_detect_reasoning_syntax("ernie5_5", "baidu/ERNIE-5.5-Thinking") == .ErnieThink
+    assert auto_detect_reasoning_syntax("hy4_1", "tencent/HunYuan-T1") == .HunYuanThink
+    assert auto_detect_reasoning_syntax("solar", "upstage/Solar-Pro-2") == .SolarThink
+    assert auto_detect_reasoning_syntax("mimo", "XiaomiMiMo/MiMo-7B-RL") == .MiMoThink
+    assert auto_detect_reasoning_syntax("dots3_note", "rednote-hilab/dots.llm1") == .DotsThink
+    assert auto_detect_reasoning_syntax("gemma4", "google/gemma-4-27b-it") == .Gemma4Thought
+    assert auto_detect_reasoning_syntax("glm5_4", "THUDM/GLM-5.4") == .GlmThink
+    assert auto_detect_reasoning_syntax("minimax_m3", "MiniMaxAI/MiniMax-M3") == .MinimaxThink
+    assert auto_detect_reasoning_syntax("kimi_k3", "moonshotai/Kimi-K3.1") == .KimiThink
+    assert auto_detect_reasoning_syntax("step3p5", "stepfun-ai/Step-3.5") == .Step3Think
+}
+
+test "deepseek think streams across 1-byte splits cleanly" {
+    let out = run_reasoning_1byte(.DeepSeekThink, .High, .Enabled, "", [], "<think>derive 6*7=42</think>The answer is 42.")
+    assert out.0 == "derive 6*7=42"
+    assert out.1 == "The answer is 42."
+    assert !out.2
+}
+
+test "qwen3 think supports implicit-open prompt ending with <think> newline" {
+    let out = run_reasoning_1byte(.Qwen3Think, .Medium, .Enabled, "<|im_start|>assistant\n<think>\n", [], "step 1\nstep 2</think>Final output")
+    assert out.0 == "step 1\nstep 2"
+    assert out.1 == "Final output"
+}
+
+test "harmony channels extracts analysis and strips transition into final message across 1-byte splits" {
+    let stream = "<|channel|>analysis<|message|>check invariants<|end|><|start|>assistant<|channel|>final<|message|>All checks green."
+    let out = run_reasoning_1byte(.HarmonyChannels, .High, .Enabled, "", [], stream)
+    assert out.0 == "check invariants"
+    assert out.1 == "All checks green."
+}
+
+test "harmony channels transitions directly from analysis into commentary tool call" {
+    let pipe = StreamingTurnPipeline.new(.HarmonyChannels, .High, .Enabled, 2048u32, "", [], true)
+    let s = "<|channel|>analysis<|message|>need weather<|end|><|start|>assistant<|channel|>commentary to=functions.get_weather<|constrain|>json<|message|>{\"city\":\"Tokyo\"}<|call|>"
+    let raw: [u8] = s
+    let reason = ""
+    let calls: Vec<ParsedToolCall> = []
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let ev = pipe.feed_bytes(raw[i..(i + 1u64)])
+        reason.push(ev.reasoning_delta)
+        for c in move ev.tool_calls { calls.push(move c) }
+        i += 1u64
+    }
+    let fin = pipe.finish()
+    reason.push(fin.reasoning_delta)
+    for c in move fin.tool_calls { calls.push(move c) }
+    assert reason == "need weather"
+    assert calls.len() == 1
+    assert calls[0].name == "get_weather"
+    assert calls[0].arguments_json == "{\"city\":\"Tokyo\"}"
+}
+
+test "seed think parses <seed:think>..</seed:think> across 1-byte splits" {
+    let out = run_reasoning_1byte(.SeedThink, .Medium, .Enabled, "", [], "<seed:think>reflect budget</seed:think>Ready!")
+    assert out.0 == "reflect budget"
+    assert out.1 == "Ready!"
+}
+
+test "gemma4 thought parses symmetric <|thought|> delimiters across 1-byte splits" {
+    let out = run_reasoning_1byte(.Gemma4Thought, .Medium, .Enabled, "", [], "<|thought|>\ncareful math<|thought|>Result = 9")
+    assert out.0 == "careful math"
+    assert out.1 == "Result = 9"
+}
+
+test "kimi think parses multi-byte utf8 triangle delimiters and unicode body across 1-byte splits" {
+    let out = run_reasoning_1byte(.KimiThink, .High, .Enabled, "", [], "◁think▷π ≈ 3.14159, 한글◁/think▷정답: π")
+    assert out.0 == "π ≈ 3.14159, 한글"
+    assert out.1 == "정답: π"
+}
+
+test "ernie hunyuan solar mimo dots glm minimax and step3 syntaxes stream cleanly" {
+    let syntaxes: Vec<ReasoningSyntax> = [
+        .ErnieThink,
+        .HunYuanThink,
+        .SolarThink,
+        .MiMoThink,
+        .DotsThink,
+        .GlmThink,
+        .MinimaxThink,
+        .Step3Think,
+    ]
+    for syn in syntaxes {
+        let out = run_reasoning_1byte(syn, .Low, .Enabled, "", [], "<think>chain</think>ok")
+        assert out.0 == "chain"
+        assert out.1 == "ok"
+    }
+}
+
+test "reasoning effort token budgets scale monotonically from none to xhigh" {
+    assert effort_token_budget(.None, 4096u32) == 0u32
+    assert effort_token_budget(.High, 0u32) == 0u32
+    let b_low = effort_token_budget(.Low, 1000u32)
+    let b_med = effort_token_budget(.Medium, 1000u32)
+    let b_high = effort_token_budget(.High, 1000u32)
+    let b_xhigh = effort_token_budget(.XHigh, 1000u32)
+    assert b_low == 200u32 && b_med == 500u32 && b_high == 800u32 && b_xhigh == 950u32
+    assert effort_token_budget(.Low, 1u32) == 1u32
+}
+
+test "empty stamp <think>\\n\\n</think> is suppressed when effort is none or thinking disabled" {
+    let p_none = StreamingReasoningParser.new(.Qwen3Think, .None, .Enabled, 1024u32, "", [])
+    let d1 = p_none.feed("<think>\n\n</think>Direct answer")
+    let f1 = p_none.finish()
+    assert d1.reasoning_delta == "" && f1.reasoning_delta == ""
+    assert d1.visible_delta == "Direct answer"
+    assert p_none.suppressed_empty_stamps == 1u32
+
+    let p_dis = StreamingReasoningParser.new(.DeepSeekThink, .Medium, .Disabled, 1024u32, "<think>\n", [])
+    let d2 = p_dis.feed("\n\n</think>No reasoning emitted")
+    let f2 = p_dis.finish()
+    assert d2.reasoning_delta == "" && f2.reasoning_delta == ""
+    assert d2.visible_delta == "No reasoning emitted"
+}
+
+test "tools inside reasoning suppression guard keeps tool markup literal inside <think>" {
+    let pipe = StreamingTurnPipeline.new(.DeepSeekThink, .High, .Enabled, 2048u32, "", [], true)
+    let stream = "<think>Do not call <tool_call>{\"name\":\"delete_all\",\"arguments\":{}}</tool_call> yet!</think>Safe text.<tool_call>{\"name\":\"read_status\",\"arguments\":{\"verbose\":true}}</tool_call>"
+    let raw: [u8] = stream
+    let r = ""
+    let v = ""
+    let calls: Vec<ParsedToolCall> = []
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let ev = pipe.feed_bytes(raw[i..(i + 1u64)])
+        r.push(ev.reasoning_delta)
+        v.push(ev.visible_delta)
+        for c in move ev.tool_calls { calls.push(move c) }
+        i += 1u64
+    }
+    let fin = pipe.finish()
+    r.push(fin.reasoning_delta)
+    v.push(fin.visible_delta)
+    for c in move fin.tool_calls { calls.push(move c) }
+
+    assert r.contains("<tool_call>{\"name\":\"delete_all\"")
+    assert v == "Safe text."
+    assert calls.len() == 1
+    assert calls[0].name == "read_status"
+    assert calls[0].arguments_json == "{\"verbose\":true}"
+}
+
+test "post-</think> user stop sequence holdback ignores stop inside reasoning and truncates cleanly after </think>" {
+    let stream = "<think>If I type Observation: here it must NOT stop!</think>Answer: 7. Observation: leaked tail"
+    let out = run_reasoning_1byte(.DeepSeekThink, .High, .Enabled, "", ["Observation:", "USER:"], stream)
+    assert out.0 == "If I type Observation: here it must NOT stop!"
+    assert out.1 == "Answer: 7. "
+    assert out.2
+    assert out.3 == "Observation:"
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_reasoning_fast_feed(
+    mut parser: StreamingReasoningParser,
+    chunk: [u8],
+    mut out_r: Vec<u8>,
+    mut out_v: Vec<u8>,
+) -> u64 {
+    out_r.clear()
+    out_v.clear()
+    parser.feed_bytes_into(chunk, mut out_r, mut out_v)
+    out_r.len() + out_v.len()
+}
+
+test "streaming reasoning parser plain-token fast path executes with zero heap allocations" {
+    let parser = StreamingReasoningParser.new(.Qwen3Think, .High, .Enabled, 2048u32, "<think>\n", ["STOP"])
+    let out_r: Vec<u8> = Vec.with_capacity(64)
+    let out_v: Vec<u8> = Vec.with_capacity(64)
+    let tok: [u8] = " computing matrix eigenvalues"
+    let n = zero_alloc_reasoning_fast_feed(mut parser, tok, mut out_r, mut out_v)
+    assert n == tok.len()
+}
+
+priv fn feed_tool_1byte(parallel: bool, stream: str) -> (str, Vec<ParsedToolCall>, u32, u32) {
+    let tp = StreamingToolParser.new(parallel)
+    let raw: [u8] = stream
+    let vis = ""
+    let calls: Vec<ParsedToolCall> = []
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let d = tp.feed_bytes(raw[i..(i + 1u64)])
+        vis.push(d.visible_delta)
+        for c in move d.tool_calls { calls.push(move c) }
+        i += 1u64
+    }
+    let fin = tp.finish()
+    vis.push(fin.visible_delta)
+    for c in move fin.tool_calls { calls.push(move c) }
+    (vis, calls, tp.rejected_calls, tp.suppressed_parallel_calls)
+}
+
+test "streaming tool parser parses standard <tool_call> json across 1-byte splits" {
+    let res = feed_tool_1byte(true, "Checking: <tool_call>{\"name\":\"get_time\",\"arguments\":{\"tz\":\"UTC\"}}</tool_call>")
+    assert res.0 == "Checking: "
+    assert res.1.len() == 1
+    assert res.1[0].name == "get_time"
+    assert res.1[0].arguments_json == "{\"tz\":\"UTC\"}"
+    assert res.2 == 0u32
+}
+
+test "streaming tool parser parses qwen3-coder xml function and parameter tags" {
+    let xml = "<tool_call><function=edit_file><parameter=path>\nsrc/lib.blood\n</parameter><parameter=line>42</parameter><parameter=apply>true</parameter></function></tool_call>"
+    let res = feed_tool_1byte(true, xml)
+    assert res.1.len() == 1
+    assert res.1[0].name == "edit_file"
+    assert res.1[0].arguments_json == "{\"path\":\"src/lib.blood\",\"line\":42,\"apply\":true}"
+}
+
+test "streaming tool parser parses deepseek unicode tool_call_begin across 1-byte utf8 splits" {
+    let ds = "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>query_db\n```json\n{\"limit\":10}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>"
+    let res = feed_tool_1byte(true, ds)
+    assert res.0 == ""
+    assert res.1.len() == 1
+    assert res.1[0].name == "query_db"
+    assert res.1[0].arguments_json == "{\"limit\":10}"
+}
+
+test "streaming tool parser parses glm arg_key arg_value and <|observation|> terminators" {
+    let glm1 = "<tool_call>web_search\n<arg_key>query</arg_key><arg_value>Blood v0.0.28</arg_value></tool_call><|observation|>"
+    let r1 = feed_tool_1byte(true, glm1)
+    assert r1.0 == ""
+    assert r1.1.len() == 1
+    assert r1.1[0].name == "web_search"
+    assert r1.1[0].arguments_json == "{\"query\":\"Blood v0.0.28\"}"
+
+    let glm2 = "<|tool_call|>list_files\n{\"dir\":\".\"}<|observation|>"
+    let r2 = feed_tool_1byte(true, glm2)
+    assert r2.1.len() == 1
+    assert r2.1[0].name == "list_files"
+    assert r2.1[0].arguments_json == "{\"dir\":\".\"}"
+}
+
+test "streaming tool parser parses llama3 <|python_tag|> with eom_id and eos termination" {
+    let l1 = "<|python_tag|>{\"name\":\"calc\",\"parameters\":{\"expr\":\"2+2\"}}<|eom_id|>"
+    let r1 = feed_tool_1byte(true, l1)
+    assert r1.1.len() == 1
+    assert r1.1[0].name == "calc"
+    assert r1.1[0].arguments_json == "{\"expr\":\"2+2\"}"
+
+    let l2 = "<|python_tag|>{\"name\":\"ping\"}"
+    let r2 = feed_tool_1byte(true, l2)
+    assert r2.1.len() == 1
+    assert r2.1[0].name == "ping"
+    assert r2.1[0].arguments_json == "{}"
+}
+
+test "streaming tool parser parses minimax <minimax:tool_call> invoke xml blocks" {
+    let mm = "<minimax:tool_call><invoke name=\"open_url\"><parameter name=\"url\">https://example.com</parameter></invoke></minimax:tool_call>"
+    let r = feed_tool_1byte(true, mm)
+    assert r.1.len() == 1
+    assert r.1[0].name == "open_url"
+    assert r.1[0].arguments_json == "{\"url\":\"https://example.com\"}"
+}
+
+test "parallel_tool_calls false caps after 1st valid tool call and suppresses trailing sibling blocks" {
+    let two_xml = "Intro <tool_call>{\"name\":\"first\",\"arguments\":{\"a\":1}}</tool_call>\n<tool_call>{\"name\":\"second\",\"arguments\":{\"b\":2}}</tool_call>"
+    let capped = feed_tool_1byte(false, two_xml)
+    assert capped.0 == "Intro "
+    assert capped.1.len() == 1
+    assert capped.1[0].name == "first"
+    assert capped.3 == 1u32
+
+    let uncapped = feed_tool_1byte(true, two_xml)
+    assert uncapped.1.len() == 2
+    assert uncapped.1[1].name == "second"
+
+    // Also verify MiniMax multi-<invoke> sibling cap when parallel_tool_calls == false
+    let two_mm = "<minimax:tool_call><invoke name=\"a\"></invoke><invoke name=\"b\"></invoke></minimax:tool_call>"
+    let mm_cap = feed_tool_1byte(false, two_mm)
+    assert mm_cap.1.len() == 1 && mm_cap.1[0].name == "a" && mm_cap.3 == 1u32
+}
+
+test "anthropic zero-argument normalization turns empty string into {} and rejects arrays or truncated json" {
+    assert normalize_and_validate_tool_arguments("") == .Some("{}")
+    assert normalize_and_validate_tool_arguments("   ") == .Some("{}")
+    assert normalize_and_validate_tool_arguments("{\"x\":1}") == .Some("{\"x\":1}")
+    assert normalize_and_validate_tool_arguments("[1,2]") is .None
+    assert normalize_and_validate_tool_arguments("[]") is .None
+    assert normalize_and_validate_tool_arguments("{\"x\":1") is .None
+    assert normalize_and_validate_tool_arguments("{\"x\":}") is .None
+
+    let ok_empty = feed_tool_1byte(true, "<tool_call>{\"name\":\"noop\",\"arguments\":\"\"}</tool_call>")
+    assert ok_empty.1.len() == 1 && ok_empty.1[0].arguments_json == "{}"
+
+    let bad_arr = feed_tool_1byte(true, "<tool_call>{\"name\":\"bad\",\"arguments\":[1,2]}</tool_call>")
+    assert bad_arr.1.is_empty() && bad_arr.2 == 1u32
+
+    let bad_trunc = feed_tool_1byte(true, "<tool_call>{\"name\":\"trunc\",\"arguments\":{\"a\":1}")
+    assert bad_trunc.1.is_empty() && bad_trunc.2 == 1u32
+}
+
+test "doubled-open-tag recovery salvages <tool_call>\\n<tool_call>{...}</tool_call>" {
+    let glitched = "<tool_call>\n<tool_call>{\"name\":\"recovered\",\"arguments\":{\"ok\":true}}</tool_call>"
+    let res = feed_tool_1byte(true, glitched)
+    assert res.1.len() == 1
+    assert res.1[0].name == "recovered"
+    assert res.1[0].arguments_json == "{\"ok\":true}"
+    assert res.2 == 0u32
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_tool_fast_feed(mut tp: StreamingToolParser, chunk: [u8], mut out_v: Vec<u8>) -> bool {
+    out_v.clear()
+    tp.feed_bytes_fast(chunk, mut out_v)
+}
+
+test "streaming tool parser plain-token fast path executes with zero heap allocations" {
+    let tp = StreamingToolParser.new(true)
+    let out_v: Vec<u8> = Vec.with_capacity(64)
+    let tok: [u8] = " Hello world! No brackets here."
+    assert zero_alloc_tool_fast_feed(mut tp, tok, mut out_v)
+    assert out_v.len() == tok.len()
+}
+
+test "openai chunk-0 assistant role framing and final include_usage empty-choices sse builder" {
+    let role_sse = format_openai_role_sse_chunk("chatcmpl-99", "qwen3.5")
+    assert role_sse.starts_with("data: {")
+    assert role_sse.contains("\"role\":\"assistant\"")
+    assert role_sse.ends_with("\n\n")
+
+    let tool_sse = format_openai_tool_call_sse_chunk("chatcmpl-99", "qwen3.5", 0u32, "call_1", "ping", "{}")
+    assert tool_sse.contains("\"type\":\"function\"")
+    assert tool_sse.contains("\"name\":\"ping\"")
+
+    let fin_chunk = build_openai_finish_chunk("chatcmpl-99", "qwen3.5", "tool_calls")
+    assert fin_chunk.choices[0].finish_reason == "tool_calls"
+
+    let usage_chunk = build_openai_usage_chunk("chatcmpl-99", "qwen3.5", 120u32, 45u32, 30u32, 64u32)
+    assert usage_chunk.choices.is_empty()
+    assert usage_chunk.usage.total_tokens == 165u32
+    let usage_sse = format_openai_usage_sse_chunk("chatcmpl-99", "qwen3.5", 120u32, 45u32, 30u32, 64u32)
+    assert usage_sse.contains("\"choices\":[]")
+    assert usage_sse.contains("\"total_tokens\":165")
+}
+
+// ============================================================================
+// Deliverable 2: Strict HTTP 400 Validator, TailTokenView Penalties & Sampler
+// ============================================================================
+
+test "validate_sampling_params enforces max_completion_tokens precedence over max_tokens" {
+    let p = RawSamplingParams.defaults()
+    p.max_tokens = .Some(256u32)
+    p.max_completion_tokens = .Some(1024u32)
+    let res = validate_sampling_params(p, 151936u32)
+    assert res.is_ok()
+    if res is .Ok(v) {
+        assert v.effective_max_tokens == 1024u32
+        assert !v.greedy
+    }
+}
+
+test "validate_sampling_params catches f64->f32 positive subnormal underflow while allowing exact 0.0 greedy" {
+    let greedy_p = RawSamplingParams.defaults()
+    greedy_p.temperature = 0.0
+    let g_res = validate_sampling_params(greedy_p, 32000u32)
+    assert g_res.is_ok()
+    if g_res is .Ok(gv) {
+        assert gv.greedy && gv.temperature == 0.0f32
+    }
+
+    let underflow_p = RawSamplingParams.defaults()
+    underflow_p.temperature = 1.0e-300
+    let u_res = validate_sampling_params(underflow_p, 32000u32)
+    assert u_res.is_err()
+    if u_res is .Err(e) {
+        assert e == .SubnormalUnderflow
+        assert e.http_status() == 400u16
+    }
+
+    let subnorm_f32_p = RawSamplingParams.defaults()
+    subnorm_f32_p.temperature = 1.0e-41
+    let s_res = validate_sampling_params(subnorm_f32_p, 32000u32)
+    assert s_res.is_err()
+    if s_res is .Err(e2) {
+        assert e2 == .SubnormalUnderflow
+    }
+}
+
+test "validate_sampling_params rejects invalid temperature top_p min_p and top_k with http 400" {
+    let p1 = RawSamplingParams.defaults()
+    p1.temperature = -0.1
+    assert validate_sampling_params(p1, 1000u32).err() == .Some(.InvalidTemperature)
+
+    let p_nan = RawSamplingParams.defaults()
+    p_nan.temperature = std.f64.NAN
+    assert validate_sampling_params(p_nan, 1000u32).err() == .Some(.InvalidTemperature)
+
+    let p2 = RawSamplingParams.defaults()
+    p2.top_p = 0.0
+    assert validate_sampling_params(p2, 1000u32).err() == .Some(.InvalidTopP)
+
+    let p3 = RawSamplingParams.defaults()
+    p3.min_p = 1.01
+    assert validate_sampling_params(p3, 1000u32).err() == .Some(.InvalidMinP)
+
+    let p4 = RawSamplingParams.defaults()
+    p4.top_k = -2i32
+    assert validate_sampling_params(p4, 1000u32).err() == .Some(.InvalidTopK)
+}
+
+test "validate_sampling_params rejects out-of-range presence frequency and repetition penalties" {
+    let p1 = RawSamplingParams.defaults()
+    p1.presence_penalty = 2.01
+    assert validate_sampling_params(p1, 1000u32).err() == .Some(.InvalidPresencePenalty)
+
+    let p2 = RawSamplingParams.defaults()
+    p2.frequency_penalty = -2.5
+    assert validate_sampling_params(p2, 1000u32).err() == .Some(.InvalidFrequencyPenalty)
+
+    let p3 = RawSamplingParams.defaults()
+    p3.repetition_penalty = 0.0
+    assert validate_sampling_params(p3, 1000u32).err() == .Some(.InvalidRepetitionPenalty)
+
+    let p4 = RawSamplingParams.defaults()
+    p4.repetition_penalty = 1.0e-300
+    assert validate_sampling_params(p4, 1000u32).err() == .Some(.SubnormalUnderflow)
+}
+
+test "validate_sampling_params enforces top_logprobs<=20 n==1 max_tokens>0 and logit_bias bounds" {
+    let p1 = RawSamplingParams.defaults()
+    p1.top_logprobs = 21u32
+    assert validate_sampling_params(p1, 1000u32).err() == .Some(.InvalidTopLogprobs)
+
+    let p2 = RawSamplingParams.defaults()
+    p2.n = 2u32
+    assert validate_sampling_params(p2, 1000u32).err() == .Some(.UnsupportedCandidateCountN)
+
+    let p3 = RawSamplingParams.defaults()
+    p3.max_completion_tokens = .Some(0u32)
+    assert validate_sampling_params(p3, 1000u32).err() == .Some(.InvalidMaxTokens)
+
+    let p4 = RawSamplingParams.defaults()
+    p4.logit_bias = [LogitBiasEntry { token_id: 1000i64, bias: 5.0 }]
+    assert validate_sampling_params(p4, 1000u32).err() == .Some(.LogitBiasTokenOutOfRange)
+
+    let p5 = RawSamplingParams.defaults()
+    p5.logit_bias = [LogitBiasEntry { token_id: -1i64, bias: 5.0 }]
+    assert validate_sampling_params(p5, 1000u32).err() == .Some(.LogitBiasTokenOutOfRange)
+
+    let p6 = RawSamplingParams.defaults()
+    p6.logit_bias = [LogitBiasEntry { token_id: 42i64, bias: -100.5 }]
+    assert validate_sampling_params(p6, 1000u32).err() == .Some(.LogitBiasValueOutOfRange)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_penalties_kernel(
+    mut logits: [f32],
+    history: [i32],
+    mut scratch: [u16],
+) {
+    let tv = TailTokenView.window(history.len(), 4u32)
+    let tail = tv.slice(history)
+    apply_penalties_in_place(mut logits, tail, 2.0f32, 0.5f32, 0.25f32, mut scratch)
+}
+
+test "zero-copy tailtokenview and apply_penalties_in_place execute with zero allocs and clean scratch" {
+    let logits: Vec<f32> = [4.0f32, -3.0f32, 1.0f32, 2.0f32, 0.5f32]
+    // Tail window of 4 takes [1, 0, 0, 3] (skipping oldest token 2!)
+    let history: Vec<i32> = [2i32, 1i32, 0i32, 0i32, 3i32]
+    let scratch: Vec<u16> = Vec.filled(5u64, 0u16)
+
+    zero_alloc_penalties_kernel(mut logits, history, mut scratch)
+
+    // Token 2 was outside tail window -> untouched at 1.0!
+    assert logits[2] == 1.0f32
+    // Token 0 appeared twice, positive 4.0 / 2.0 - 0.5 - (0.25 * 2) = 1.0
+    assert std.f32.abs(logits[0] - 1.0f32) < 1.0e-6f32
+    // Token 1 appeared once, negative -3.0 * 2.0 - 0.5 - 0.25 = -6.75
+    assert std.f32.abs(logits[1] - (-6.75f32)) < 1.0e-6f32
+    // Scratch counts restored to all zeros!
+    for c in scratch {
+        assert c == 0u16
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_sample_step(
+    logits: [f32],
+    temp: f32,
+    top_k: i32,
+    top_p: f64,
+    min_p: f64,
+    seed: u64,
+    mut ids: [i32],
+    mut probs: [f64],
+) -> i32 {
+    let rng = SplitMix64.new(seed)
+    sample_token_seeded(logits, temp, top_k, top_p, min_p, mut rng, mut ids, mut probs)
+}
+
+test "seeded splitmix64 sampler is deterministic and enforces min_p top_k top_p with zero allocs" {
+    let logits: Vec<f32> = [1.0f32, 8.0f32, 7.9f32, -5.0f32, 0.2f32, 2.0f32]
+    let ids: Vec<i32> = Vec.filled(6u64, 0i32)
+    let probs: Vec<f64> = Vec.filled(6u64, 0.0)
+
+    // Greedy temperature == 0.0 picks exact argmax (index 1)
+    assert zero_alloc_sample_step(logits, 0.0f32, -1i32, 1.0, 0.0, 42u64, mut ids, mut probs) == 1i32
+
+    // Same seed produces identical sampled sequence; min_p = 0.5 restricts strictly to {1, 2}!
+    let s1 = zero_alloc_sample_step(logits, 0.8f32, 4i32, 0.95, 0.5, 1337u64, mut ids, mut probs)
+    let s2 = zero_alloc_sample_step(logits, 0.8f32, 4i32, 0.95, 0.5, 1337u64, mut ids, mut probs)
+    assert s1 == s2
+    assert s1 == 1i32 || s1 == 2i32
+}
+
+// ============================================================================
+// Deliverable 3: Exact f64 Log-Softmax, Probes & Doob h-Transform ChoicePrior
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_log_softmax_and_topk(
+    logits: [f32],
+    mut out_lps: [f64],
+    mut out_top: [TopLogprobItem],
+    k: u32,
+) -> (bool, u32) {
+    let ok = compute_log_softmax_f64(logits, mut out_lps)
+    let got = select_top_logprobs(out_lps, k, mut out_top)
+    (ok, got)
+}
+
+test "compute_log_softmax_f64 is numerically exact at odd vocab 137 with extreme +-80 logits and zero allocs" {
+    let logits: Vec<f32> = Vec.with_capacity(137u64)
+    for i in 0..137u64 {
+        let v = if i == 73u64 { 85.0f32 } else if i == 19u64 { 84.0f32 } else { -80.0f32 + (i % 11u64).to_f32() }
+        logits.push(v)
+    }
+    let lps: Vec<f64> = Vec.filled(137u64, 0.0)
+    let top: Vec<TopLogprobItem> = Vec.filled(5u64, TopLogprobItem { token_id: 0i32, logprob: 0.0 })
+
+    let res = zero_alloc_log_softmax_and_topk(logits, mut lps, mut top, 5u32)
+    assert res.0 && res.1 == 5u32
+    assert top[0].token_id == 73i32 && top[1].token_id == 19i32
+    assert std.f64.abs((top[0].logprob - top[1].logprob) - 1.0) < 1.0e-6
+
+    let mass: f64 = 0.0
+    for lp in lps {
+        assert std.f64.is_finite(lp)
+        mass = mass + std.f64.exp(lp)
+    }
+    assert std.f64.abs(mass - 1.0) < 1.0e-12
+}
+
+test "compute_log_softmax_f64 clamps individual nan/-inf logits and returns false on all-nonfinite input" {
+    let mixed: Vec<f32> = [2.0f32, std.f32.NEG_INFINITY, std.f32.NAN, 2.0f32]
+    let lps: Vec<f64> = Vec.filled(4u64, 0.0)
+    assert compute_log_softmax_f64(mixed, mut lps)
+    assert std.f64.abs(std.f64.exp(lps[0]) - 0.5) < 1.0e-12
+    assert std.f64.abs(std.f64.exp(lps[3]) - 0.5) < 1.0e-12
+    assert std.f64.is_finite(lps[1]) && std.f64.exp(lps[1]) == 0.0
+    assert std.f64.is_finite(lps[2]) && std.f64.exp(lps[2]) == 0.0
+
+    let all_bad: Vec<f32> = [std.f32.NEG_INFINITY, std.f32.NAN, std.f32.NEG_INFINITY]
+    let bad_out: Vec<f64> = Vec.filled(3u64, 0.0)
+    assert !compute_log_softmax_f64(all_bad, mut bad_out)
+}
+
+test "4-door logprob formatter caps top_k at 20 and encodes valid json across all 4 doors" {
+    let logits: Vec<f32> = Vec.with_capacity(30u64)
+    for i in 0..30u64 {
+        logits.push(i.to_f32() * 0.25f32)
+    }
+    let lps: Vec<f64> = Vec.filled(30u64, 0.0)
+    assert compute_log_softmax_f64(logits, mut lps)
+
+    let d1 = build_door_token_logprob(.OpenAiChatCompletions, lps, 29i32, 25u32)
+    let d2 = build_door_token_logprob(.OpenAiResponses, lps, 29i32, 3u32)
+    let d3 = build_door_token_logprob(.OpenAiCompletions, lps, 29i32, 3u32)
+    let d4 = build_door_token_logprob(.AnthropicMessages, lps, 29i32, 3u32)
+    assert d1.top_alternatives.len() == 20u64
+    assert d1.top_alternatives[0].token_id == 29i32
+    assert d2.door_tag == "responses" && d3.door_tag == "completions" && d4.door_tag == "messages"
+    assert std.json.encode(d2).contains("\"sampled_token_id\":29")
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_class_probe(
+    lps: [f64],
+    tools: [i32],
+    think: [i32],
+    eos: [i32],
+    targets: [i32],
+) -> NextTokenClassProbe {
+    probe_next_token_classes(lps, tools, think, eos, targets)
+}
+
+test "probe_next_token_classes sums deduplicated exact probability mass with zero allocs" {
+    // 4 uniform tokens -> each has exact probability 0.25
+    let logits: Vec<f32> = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let lps: Vec<f64> = Vec.filled(4u64, 0.0)
+    assert compute_log_softmax_f64(logits, mut lps)
+
+    // Pass duplicate IDs [0, 0] to verify deduplication!
+    let p = zero_alloc_class_probe(lps, [0i32, 0i32], [1i32], [2i32], [0i32, 3i32])
+    assert std.f64.abs(p.tool_call_mass - 0.25) < 1.0e-12
+    assert std.f64.abs(p.reasoning_mass - 0.25) < 1.0e-12
+    assert std.f64.abs(p.eos_mass - 0.25) < 1.0e-12
+    assert std.f64.abs(p.target_set_mass - 0.50) < 1.0e-12
+    assert std.f64.abs(p.plain_text_mass - 0.25) < 1.0e-12
+}
+
+test "choice trie and doob h-transform backward spreader are 0-ulp permutation-invariant across choice orders" {
+    // Tokens: 0=" ", 1="Yes", 2="No", 3="yes", 4="no", 5="other"
+    // Order A: [" yes", "Yes", " no", "No"] with distinct priors [2.5, 6.0, 1.5, 9.0]
+    let choices_a: Vec<Vec<i32>> = [[0, 3], [1], [0, 4], [2]]
+    let priors_a: Vec<f64> = [2.5, 6.0, 1.5, 9.0]
+    // Order B (permuted): ["No", " no", "Yes", " yes"] with matching priors [9.0, 1.5, 6.0, 2.5]
+    let choices_b: Vec<Vec<i32>> = [[2], [0, 4], [1], [0, 3]]
+    let priors_b: Vec<f64> = [9.0, 1.5, 6.0, 2.5]
+
+    let trie_a = ChoiceTrie.build(choices_a, priors_a, 16.0)
+    let trie_b = ChoiceTrie.build(choices_b, priors_b, 16.0)
+    assert trie_a.nodes.len() == trie_b.nodes.len()
+
+    let logits: Vec<f32> = [1.2f32, 0.7f32, 0.3f32, 1.9f32, 0.8f32, 0.1f32]
+    let lps: Vec<f64> = Vec.filled(6u64, 0.0)
+    assert compute_log_softmax_f64(logits, mut lps)
+
+    let tok_a: Vec<i32> = Vec.filled(4u64, 0i32)
+    let del_a: Vec<f64> = Vec.filled(4u64, 0.0)
+    let tok_b: Vec<i32> = Vec.filled(4u64, 0i32)
+    let del_b: Vec<f64> = Vec.filled(4u64, 0.0)
+    let sa = compute_doob_step_deltas(trie_a, 0u32, lps, [], true, 8.0, mut tok_a, mut del_a)
+    let sb = compute_doob_step_deltas(trie_b, 0u32, lps, [], true, 8.0, mut tok_b, mut del_b)
+
+    // 0-ULP bit-exact equality!
+    assert sa.edge_count == 3u32 && sb.edge_count == 3u32
+    assert sa.h_node == sb.h_node
+    assert tok_a[0] == tok_b[0] && del_a[0] == del_b[0]
+    assert tok_a[1] == tok_b[1] && del_a[1] == del_b[1]
+    assert tok_a[2] == tok_b[2] && del_a[2] == del_b[2]
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_doob_backward_and_step(
+    trie: ChoiceTrie,
+    flat_lps: [f64],
+    vocab_size: u32,
+    mut spread_h: [f64],
+    mut edge_toks: [i32],
+    mut edge_deltas: [f64],
+) -> (bool, DoobStepResult) {
+    let ok = spread_doob_potentials_backward(trie, flat_lps, vocab_size, true, mut spread_h)
+    let row0 = flat_lps[0u64..vocab_size.to_u64()]
+    let st = compute_doob_step_deltas(trie, 0u32, row0, spread_h, true, 10.0, mut edge_toks, mut edge_deltas)
+    (ok, st)
+}
+
+test "exact doob h-transform backward spreader telescopes multi-token priors and preserves uniform conditional ratios" {
+    // 6-token vocab: 0=" ", 1="Yes", 2="No", 3="yes", 4="no", 5="Let" (off-trie!)
+    // Choices: c0=[" ", "yes"] (2 tokens!), c1=["Yes"] (1 token!), c2=[" ", "no"] (2 tokens!), c3=["No"] (1 token!)
+    // Uniform boosted prior w = 6.0 across all 4 choices!
+    let choices: Vec<Vec<i32>> = [[0, 3], [1], [0, 4], [2]]
+    let uniform_priors: Vec<f64> = [6.0, 6.0, 6.0, 6.0]
+    let trie = ChoiceTrie.build(choices, uniform_priors, 16.0)
+    let num_nodes = trie.nodes.len()
+    let vocab: u64 = 6u64
+
+    // Populate distinct step-0 (root) and step-1 (after " ", where 80% base mass goes to off-trie "Let"!) logprobs:
+    let root_logits: Vec<f32> = [2.0f32, 0.9f32, 0.4f32, -3.0f32, -3.0f32, 1.5f32]
+    let space_logits: Vec<f32> = [-4.0f32, -4.0f32, -4.0f32, 0.5f32, 0.1f32, 2.8f32]
+    let root_lps: Vec<f64> = Vec.filled(vocab, 0.0)
+    let space_lps: Vec<f64> = Vec.filled(vocab, 0.0)
+    assert compute_log_softmax_f64(root_logits, mut root_lps)
+    assert compute_log_softmax_f64(space_logits, mut space_lps)
+
+    let space_node = trie.advance(0u32, 0i32) ?? 999u32
+    assert space_node < num_nodes.to_u32()
+
+    let flat_lps: Vec<f64> = Vec.filled(num_nodes * vocab, 0.0)
+    for n in 0..num_nodes {
+        let src = if n == space_node.to_u64() { space_lps } else { root_lps }
+        for v in 0..vocab {
+            flat_lps[n * vocab + v] = src[v]
+        }
+    }
+
+    let spread_h: Vec<f64> = Vec.filled(num_nodes, 0.0)
+    let et0: Vec<i32> = Vec.filled(4u64, 0i32)
+    let ed0: Vec<f64> = Vec.filled(4u64, 0.0)
+    let res0 = zero_alloc_doob_backward_and_step(trie, flat_lps, 6u32, mut spread_h, mut et0, mut ed0)
+    assert res0.0
+
+    // Base joint logprobs vs Doob-transformed joint logprobs:
+    let base_lp_space_yes = trie.score_sequence_logprob([0, 3], flat_lps, 6u32) ?? -999.0
+    let base_lp_space_no = trie.score_sequence_logprob([0, 4], flat_lps, 6u32) ?? -999.0
+    let base_lp_cap_yes = trie.score_sequence_logprob([1], flat_lps, 6u32) ?? -999.0
+
+    let et1: Vec<i32> = Vec.filled(4u64, 0i32)
+    let ed1: Vec<f64> = Vec.filled(4u64, 0.0)
+    let _ = compute_doob_step_deltas(trie, space_node, space_lps, spread_h, true, 10.0, mut et1, mut ed1)
+
+    // At root: et0 = [0 (" "), 1 ("Yes"), 2 ("No")]; at space_node: et1 = [3 ("yes"), 4 ("no")]
+    let doob_lp_space_yes = base_lp_space_yes + ed0[0] + ed1[0]
+    let doob_lp_space_no = base_lp_space_no + ed0[0] + ed1[1]
+    let doob_lp_cap_yes = base_lp_cap_yes + ed0[1]
+
+    // 1. Exact intra-choice conditional ratio preservation (" yes" vs " no")!
+    assert std.f64.abs((doob_lp_space_yes - doob_lp_space_no) - (base_lp_space_yes - base_lp_space_no)) < 1.0e-12
+    // 2. Exact cross-length ratio preservation (2-token " yes" vs 1-token "Yes")!
+    assert std.f64.abs((doob_lp_space_yes - doob_lp_cap_yes) - (base_lp_space_yes - base_lp_cap_yes)) < 1.0e-12
+    // 3. Exact 6x boost over off-trie token 5 ("Let" at root gets off_trie_delta = -ln(h(root)))!
+    let doob_lp_off = root_lps[5] + res0.1.off_trie_delta
+    let boost_ratio = std.f64.exp((doob_lp_cap_yes - doob_lp_off) - (base_lp_cap_yes - root_lps[5]))
+    assert std.f64.abs(boost_ratio - 6.0) < 1.0e-11
+}
+
+test "doob choice prior caps extreme prior weights at max_boost_cap and clamps max_log_delta in-place" {
+    let trie = ChoiceTrie.build([[1i32], [2i32]], [9999.0, 1.0], 16.0)
+    let c1_idx = (trie.advance(0u32, 1i32) ?? 0u32).to_u64()
+    assert trie.nodes[c1_idx].terminal_prior == 16.0
+
+    let logits: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let lps: Vec<f64> = Vec.filled(4u64, 0.0)
+    assert compute_log_softmax_f64(logits, mut lps)
+    let et: Vec<i32> = Vec.filled(4u64, 0i32)
+    let ed: Vec<f64> = Vec.filled(4u64, 0.0)
+    let _ = apply_doob_choice_prior_in_place(trie, 0u32, lps, [], true, 0.75, mut et, mut ed, mut logits)
+    assert std.f64.abs(ed[0]) <= 0.75 + 1.0e-12
+    assert logits[1] > logits[2]
+}
+
+// ============================================================================
+// Deliverable 4: FirstByteMask256, ws_run <= 16 & ScopedToolConstraintFsm
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_first_byte_vocab_filter(mut fsm: JsonSchemaFsm) -> u32 {
+    let fbm = fsm.query_first_byte_mask()
+    fbm.allowed_count()
+}
+
+test "firstbytemask256 rejects 95%+ of first bytes in structural states and tracks literals with zero allocs" {
+    let fsm = JsonSchemaFsm.new(false)
+    let _ = fsm.step_byte(123u8) // '{' -> InObjectStart
+    let cnt_obj_start = zero_alloc_first_byte_vocab_filter(mut fsm)
+    // Only 4 ws bytes + '"' + '}' = 6 out of 256 bytes allowed (97.6% rejected in O(1)!)
+    assert cnt_obj_start == 6u32
+
+    let key: [u8] = "\"ok\""
+    let _ = zero_alloc_json_fsm_step(mut fsm, key)
+    assert fsm.state == .ExpectColon
+    // Only 4 ws bytes + ':' = 5 out of 256 bytes allowed (98.0% rejected in O(1)!)
+    assert zero_alloc_first_byte_vocab_filter(mut fsm) == 5u32
+
+    let _ = fsm.step_byte(58u8)  // ':'
+    let _ = fsm.step_byte(116u8) // 't' -> InLiteral("true")
+    assert fsm.state == .InLiteral
+    // Only 1 byte ('r' = 114) out of 256 allowed!
+    let fbm_lit = fsm.query_first_byte_mask()
+    assert fbm_lit.allowed_count() == 1u32 && fbm_lit.allows_byte(114u8) && !fbm_lit.allows_byte(97u8)
+
+    let rest: [u8] = "rue}"
+    let _ = zero_alloc_json_fsm_step(mut fsm, rest)
+    assert fsm.state == .Done
+}
+
+test "json schema fsm caps consecutive structural whitespace at <=16 bytes while allowing long spaces in strings" {
+    let fsm = JsonSchemaFsm.new(false)
+    let _ = fsm.step_byte(123u8) // '{'
+    for _ in 0..16u32 {
+        assert (fsm.query_allowed_mask() & CLASS_WS) != 0u32
+        assert fsm.step_byte(32u8) == .InObjectStart
+    }
+    assert fsm.ws_run == 16u32
+    // At ws_run == 16, CLASS_WS MUST be cleared in both query_allowed_mask and FirstByteMask256!
+    assert (fsm.query_allowed_mask() & CLASS_WS) == 0u32
+    assert !fsm.query_first_byte_mask().allows_byte(32u8)
+
+    // SpecDec checkpoint at ws_run=16 -> 17th space fails -> rollback recovers cleanly!
+    let cp = fsm.checkpoint()
+    assert fsm.step_byte(32u8) == .Error
+    fsm.rollback(cp)
+    assert fsm.state == .InObjectStart && fsm.ws_run == 16u32
+
+    // Non-whitespace token resets ws_run to 0, and 24 spaces INSIDE a string literal are allowed!
+    let body: [u8] = "\"msg\":   \"                        \"}"
+    let _ = zero_alloc_json_fsm_step(mut fsm, body)
+    assert fsm.state == .Done
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_scoped_fsm_feed(mut scoped: ScopedToolConstraintFsm, raw: [u8]) -> u32 {
+    let constrained_steps: u32 = 0u32
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if scoped.query_allowed_mask() != CLASS_ALL {
+            constrained_steps += 1u32
+        }
+        let _ = scoped.step_byte(raw[i])
+        i += 1u64
+    }
+    constrained_steps
+}
+
+test "scoped tool constraint fsm ignores reasoning and unmatched tools activates on matching args and deactivates at closing brace zero-alloc" {
+    let scoped = ScopedToolConstraintFsm.new(["get_weather"])
+
+    // 1. Reasoning mentioning get_weather + normal text + unmatched tool `other_fn` -> 0 constrained steps!
+    let pre: [u8] = "<think><tool_call>{\"name\":\"get_weather\",\"arguments\":{}}</tool_call></think>Hello <tool_call>{\"name\":\"other_fn\",\"arguments\":[1,2,3]}</tool_call>"
+    assert zero_alloc_scoped_fsm_feed(mut scoped, pre) == 0u32
+    assert scoped.activations == 0u32 && !scoped.is_active()
+
+    // 2. Matching tool `get_weather` activates right after `"arguments":` and deactivates on closing `}`!
+    let open_match: [u8] = "<tool_call>{\"name\":\"get_weather\",\"arguments\":"
+    let _ = zero_alloc_scoped_fsm_feed(mut scoped, open_match)
+    assert scoped.is_active() && scoped.activations == 1u32
+    // Root object enforced: '[' (91) is rejected by FirstByteMask256, '{' (123) is accepted!
+    let fbm = scoped.query_first_byte_mask()
+    assert fbm.allows_byte(123u8) && !fbm.allows_byte(91u8)
+
+    let args_body: [u8] = "{\"city\":\"Seoul\",\"days\":3}"
+    let c_steps = zero_alloc_scoped_fsm_feed(mut scoped, args_body)
+    assert c_steps == args_body.len().to_u32()
+    // Immediately deactivated when root `{...}` closed (`depth == 0 && state == .Done`)!
+    assert !scoped.is_active() && scoped.deactivations == 1u32
+    assert scoped.query_allowed_mask() == CLASS_ALL
+}
+
+test "scoped tool constraint fsm activates on harmony commentary tool and supports speculative rollback" {
+    let scoped = ScopedToolConstraintFsm.new(["search_docs"])
+    let hdr: [u8] = "commentary to=functions.search_docs<|constrain|>json<|message|>"
+    let _ = zero_alloc_scoped_fsm_feed(mut scoped, hdr)
+    assert scoped.is_active() && scoped.activations == 1u32
+
+    let cp = scoped.checkpoint()
+    let bad_draft: [u8] = "[123]"
+    let _ = zero_alloc_scoped_fsm_feed(mut scoped, bad_draft)
+    assert scoped.inner_fsm.state == .Error
+
+    scoped.rollback(cp)
+    assert scoped.is_active() && scoped.inner_fsm.state == .ExpectValue
+
+    let good_args: [u8] = "{\"q\":\"doob h-transform\"}"
+    let _ = zero_alloc_scoped_fsm_feed(mut scoped, good_args)
+    assert !scoped.is_active() && scoped.deactivations == 1u32
+}
+
+test "end-to-end 4-door streaming turn composes role reasoning tool finish and usage frames" {
+    let frames: Vec<str> = []
+    frames.push(format_openai_role_sse_chunk("chatcmpl-e2e", "kimi-k3.1"))
+
+    let pipe = StreamingTurnPipeline.new(.KimiThink, .High, .Enabled, 4096u32, "", ["STOP"], false)
+    let ev1 = pipe.feed("◁think▷Need weather tool◁/think▷Let me check.")
+    let ev2 = pipe.feed("<tool_call>{\"name\":\"weather\",\"arguments\":{\"city\":\"Busan\"}}</tool_call>")
+    let ev3 = pipe.finish()
+
+    assert ev1.reasoning_delta == "Need weather tool"
+    assert ev1.visible_delta == "Let me check."
+    assert ev2.tool_calls.len() == 1 && ev2.tool_calls[0].name == "weather"
+    assert ev3.tool_calls.is_empty()
+
+    frames.push(format_openai_tool_call_sse_chunk("chatcmpl-e2e", "kimi-k3.1", 0u32, "call_0", ev2.tool_calls[0].name, ev2.tool_calls[0].arguments_json))
+    frames.push(format_openai_sse_chunk(build_openai_finish_chunk("chatcmpl-e2e", "kimi-k3.1", "tool_calls")))
+    frames.push(format_openai_usage_sse_chunk("chatcmpl-e2e", "kimi-k3.1", 80u32, 24u32, 9u32, 64u32))
+    frames.push(openai_sse_done())
+    assert frames.len() == 5u64
+}
+
+// ============================================================================
+// Strict RFC-8259 Number Sub-States & Compiled JSON Schema Arena Enforcement
+// ============================================================================
+
+priv fn check_raw_json_fsm_accepts(text: str) -> bool {
+    let fsm = JsonSchemaFsm.new(false)
+    let raw: [u8] = text
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if fsm.step_byte(raw[i]) == .Error {
+            return false
+        }
+        i += 1u64
+    }
+    fsm.is_complete()
+}
+
+test "strict rfc-8259 number sub-states reject malformed numbers and leading zeros" {
+    // Valid RFC-8259 numbers
+    assert check_raw_json_fsm_accepts("0")
+    assert check_raw_json_fsm_accepts("-0")
+    assert check_raw_json_fsm_accepts("42")
+    assert check_raw_json_fsm_accepts("-123456")
+    assert check_raw_json_fsm_accepts("3.14159")
+    assert check_raw_json_fsm_accepts("-0.0025e-12")
+    assert check_raw_json_fsm_accepts("6.022E+23")
+    assert check_raw_json_fsm_accepts("{\"x\":-0.5,\"y\":1e4}")
+
+    // Malformed numbers that a naive digit/dot/sign character class would falsely accept!
+    assert !check_raw_json_fsm_accepts("...")
+    assert !check_raw_json_fsm_accepts(".5")
+    assert !check_raw_json_fsm_accepts("--1e++")
+    assert !check_raw_json_fsm_accepts("--1")
+    assert !check_raw_json_fsm_accepts("1e++5")
+    assert !check_raw_json_fsm_accepts("1e+-5")
+    assert !check_raw_json_fsm_accepts("01")
+    assert !check_raw_json_fsm_accepts("-01")
+    assert !check_raw_json_fsm_accepts("00")
+    assert !check_raw_json_fsm_accepts("-")
+    assert !check_raw_json_fsm_accepts("1.")
+    assert !check_raw_json_fsm_accepts("1..2")
+    assert !check_raw_json_fsm_accepts("1.e5")
+    assert !check_raw_json_fsm_accepts("1e")
+    assert !check_raw_json_fsm_accepts("1e+")
+    assert !check_raw_json_fsm_accepts("{\"n\":01}")
+    assert !check_raw_json_fsm_accepts("{\"n\":--1e++}")
+    assert !check_raw_json_fsm_accepts("{\"n\":...}")
+    assert !check_raw_json_fsm_accepts("{\"a\":1,}")
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_compiled_schema_validate(schema: CompiledJsonSchema, raw: [u8]) -> bool {
+    validate_json_against_compiled_schema(schema, raw)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_compiled_schema_step_and_mask(
+    mut fsm: CompiledJsonSchemaFsm,
+    schema: CompiledJsonSchema,
+    raw: [u8],
+) -> u32 {
+    let narrow_masks: u32 = 0u32
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let fbm = fsm.query_first_byte_mask(schema)
+        if fbm.allowed_count() < 16u32 {
+            narrow_masks += 1u32
+        }
+        let _ = fsm.step_byte(schema, raw[i])
+        i += 1u64
+    }
+    narrow_masks
+}
+
+test "compiled json schema enforces properties required additionalProperties enum and integer type with zero allocs" {
+    let schema_doc = "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"enum\":[\"NYC\",\"SF\"]},\"count\":{\"type\":\"integer\"}},\"required\":[\"city\",\"count\"],\"additionalProperties\":false}"
+    let compiled_res = CompiledJsonSchema.compile(schema_doc)
+    assert compiled_res.is_ok()
+    let .Ok(schema) = compiled_res else { return }
+
+    // 1. Valid instances (in either property order!) pass with zero heap allocations!
+    let ok1: [u8] = "{\"city\":\"NYC\",\"count\":42}"
+    let ok2: [u8] = "  { \"count\" : -7 , \"city\" : \"SF\" } "
+    let ok3: [u8] = "{\"city\":\"NYC\",\"count\":0}"
+    assert zero_alloc_compiled_schema_validate(schema, ok1)
+    assert zero_alloc_compiled_schema_validate(schema, ok2)
+    assert zero_alloc_compiled_schema_validate(schema, ok3)
+
+    // 2. Non-enum value rejected ("LA", prefix "NY", overlong "NYCX")
+    let bad_enum1: [u8] = "{\"city\":\"LA\",\"count\":42}"
+    let bad_enum2: [u8] = "{\"city\":\"NY\",\"count\":42}"
+    let bad_enum3: [u8] = "{\"city\":\"NYCX\",\"count\":42}"
+    assert !zero_alloc_compiled_schema_validate(schema, bad_enum1)
+    assert !zero_alloc_compiled_schema_validate(schema, bad_enum2)
+    assert !zero_alloc_compiled_schema_validate(schema, bad_enum3)
+
+    // 3. Wrong type rejected (string for integer, float/exponent for integer, number for string)
+    let bad_type1: [u8] = "{\"city\":\"NYC\",\"count\":\"42\"}"
+    let bad_type2: [u8] = "{\"city\":\"NYC\",\"count\":3.14}"
+    let bad_type3: [u8] = "{\"city\":\"NYC\",\"count\":1e3}"
+    let bad_type4: [u8] = "{\"city\":123,\"count\":42}"
+    assert !zero_alloc_compiled_schema_validate(schema, bad_type1)
+    assert !zero_alloc_compiled_schema_validate(schema, bad_type2)
+    assert !zero_alloc_compiled_schema_validate(schema, bad_type3)
+    assert !zero_alloc_compiled_schema_validate(schema, bad_type4)
+
+    // 4. Unknown key rejected (`additionalProperties: false`)
+    let bad_key1: [u8] = "{\"city\":\"NYC\",\"count\":42,\"extra\":1}"
+    let bad_key2: [u8] = "{\"unknown\":\"NYC\",\"count\":42}"
+    assert !zero_alloc_compiled_schema_validate(schema, bad_key1)
+    assert !zero_alloc_compiled_schema_validate(schema, bad_key2)
+
+    // 5. Missing required key & duplicate key rejected
+    let bad_req1: [u8] = "{}"
+    let bad_req2: [u8] = "{\"city\":\"NYC\"}"
+    let bad_req3: [u8] = "{\"count\":42}"
+    let bad_dup: [u8] = "{\"city\":\"NYC\",\"city\":\"SF\",\"count\":42}"
+    assert !zero_alloc_compiled_schema_validate(schema, bad_req1)
+    assert !zero_alloc_compiled_schema_validate(schema, bad_req2)
+    assert !zero_alloc_compiled_schema_validate(schema, bad_req3)
+    assert !zero_alloc_compiled_schema_validate(schema, bad_dup)
+}
+
+test "compiled json schema narrows firstbytemask256 to exact enum prefixes and blocks premature closing brace" {
+    let schema_doc = "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"enum\":[\"NYC\",\"SF\"]},\"count\":{\"type\":\"integer\"}},\"required\":[\"city\",\"count\"],\"additionalProperties\":false}"
+    let .Ok(schema) = CompiledJsonSchema.compile(schema_doc) else {
+        assert false
+        return
+    }
+    let fsm = CompiledJsonSchemaFsm.new(schema, false)
+
+    // Open '{' -> required keys missing, so '}' MUST be blocked by FirstByteMask256!
+    let _ = fsm.step_byte(schema, 123u8)
+    assert !fsm.query_first_byte_mask(schema).allows_byte(125u8)
+
+    // Feed `"city":"` -> right inside enum string, ONLY 'N' (78) and 'S' (83) are allowed!
+    let pfx: [u8] = "\"city\":\""
+    let _ = zero_alloc_compiled_schema_step_and_mask(mut fsm, schema, pfx)
+    let enum_fbm = fsm.query_first_byte_mask(schema)
+    assert enum_fbm.allowed_count() == 2u32
+    assert enum_fbm.allows_byte(78u8) && enum_fbm.allows_byte(83u8) && !enum_fbm.allows_byte(76u8)
+
+    // SpecDec checkpoint -> bad enum draft 'L' -> O(1) rollback -> finish valid "SF"!
+    let cp = fsm.checkpoint()
+    assert fsm.step_byte(schema, 76u8) == .Error
+    fsm.rollback(cp)
+    let rest: [u8] = "SF\",\"count\":19}"
+    let narrow = zero_alloc_compiled_schema_step_and_mask(mut fsm, schema, rest)
+    assert narrow > 0u32 && fsm.is_complete()
+}
+
+test "compiled json schema enforces array items boolean null number and anyof union schemas" {
+    let doc = "{\"type\":\"object\",\"properties\":{\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"gpu\",\"nax\"]}},\"ok\":{\"type\":\"boolean\"},\"ratio\":{\"type\":\"number\"},\"opt\":{\"anyOf\":[{\"type\":\"integer\"},{\"type\":\"null\"}]}},\"required\":[\"tags\",\"ok\",\"opt\"],\"additionalProperties\":false}"
+    let .Ok(schema) = CompiledJsonSchema.compile(doc) else {
+        assert false
+        return
+    }
+
+    let v1: [u8] = "{\"tags\":[\"gpu\",\"nax\"],\"ok\":true,\"ratio\":-0.25e3,\"opt\":null}"
+    let v2: [u8] = "{\"tags\":[],\"ok\":false,\"opt\":99}"
+    assert zero_alloc_compiled_schema_validate(schema, v1)
+    assert zero_alloc_compiled_schema_validate(schema, v2)
+
+    // Invalid array item enum, null for boolean, float for integer|null anyOf
+    let b1: [u8] = "{\"tags\":[\"cpu\"],\"ok\":true,\"opt\":null}"
+    let b2: [u8] = "{\"tags\":[],\"ok\":null,\"opt\":null}"
+    let b3: [u8] = "{\"tags\":[],\"ok\":true,\"opt\":1.5}"
+    assert !zero_alloc_compiled_schema_validate(schema, b1)
+    assert !zero_alloc_compiled_schema_validate(schema, b2)
+    assert !zero_alloc_compiled_schema_validate(schema, b3)
+}
+
+// ============================================================================
+// Forensic Audit P0/P1 Regression Tests (All 8 Audit Findings)
+// ============================================================================
+
+test "regression: sample_token_seeded min-heap finds high-id winning tokens when ws_cap < vocab_size zero-alloc" {
+    // Vocab size = 2048, workspace cap = 8, winning token = 2045 (far past index 8!)
+    let logits: Vec<f32> = Vec.filled(2048u64, 0.0f32)
+    logits[2045] = 40.0f32
+    let ids: Vec<i32> = Vec.filled(8u64, 0i32)
+    let probs: Vec<f64> = Vec.filled(8u64, 0.0)
+
+    let picked = zero_alloc_sample_step(logits, 0.7f32, 4i32, 0.95, 0.0, 99u64, mut ids, mut probs)
+    assert picked == 2045i32
+}
+
+test "regression: json fsm forbids leading dot in ExpectValue and ScopedFsmCheckpoint restores ring and cand_name" {
+    let fsm = JsonSchemaFsm.new(false)
+    let fbm_init = fsm.query_first_byte_mask()
+    // '-' (45) and '0' (48) allowed, '.' (46) strictly forbidden in ExpectValue!
+    assert fbm_init.allows_byte(45u8) && fbm_init.allows_byte(48u8) && !fbm_init.allows_byte(46u8)
+    let _ = fsm.step_byte(48u8) // '0' -> InNumZero
+    // InNumZero clears CLASS_DIGIT in allowed_mask, while FirstByteMask256 allows '.' (46) and 'e' (101)
+    assert (fsm.query_allowed_mask() & CLASS_DIGIT) == 0u32
+    assert fsm.query_first_byte_mask().allows_byte(46u8) && !fsm.query_first_byte_mask().allows_byte(49u8)
+
+    // Mid-tag SpecDec checkpoint & rollback on ScopedToolConstraintFsm!
+    let scoped = ScopedToolConstraintFsm.new(["get_weather"])
+    let prefix: [u8] = "<tool_call>{\"name\":\"get_"
+    let _ = zero_alloc_scoped_fsm_feed(mut scoped, prefix)
+    let cp = scoped.checkpoint()
+
+    // Rejected draft diverges to unmatched tool name "get_time"
+    let bad_draft: [u8] = "time\",\"arguments\":[1,2]}"
+    let _ = zero_alloc_scoped_fsm_feed(mut scoped, bad_draft)
+    assert !scoped.is_active() && scoped.activations == 0u32
+
+    // Rollback MUST restore `ring` and `cand_name` ("get_") so "weather" activates constraint!
+    scoped.rollback(cp)
+    let good_cont: [u8] = "weather\",\"arguments\":{\"city\":\"NYC\"}}"
+    let csteps = zero_alloc_scoped_fsm_feed(mut scoped, good_cont)
+    assert csteps > 0u32 && scoped.activations == 1u32 && scoped.deactivations == 1u32
+}
+
+test "regression: tool parser linear 16kb scan llama3 semicolon-in-code reasoning budget and post-tool visible text" {
+    // 1. 16 KB tool argument streamed in 64-byte chunks (verifies linear block_scan_cursor!)
+    let tp_big = StreamingToolParser.new(true)
+    let big_str = "<tool_call>{\"name\":\"write\",\"arguments\":{\"blob\":\""
+    for _ in 0..512u32 {
+        big_str.push("0123456789abcdef0123456789abcdef")
+    }
+    big_str.push("\"}}</tool_call>")
+    let raw_big: [u8] = big_str
+    let off: u64 = 0u64
+    let big_calls: Vec<ParsedToolCall> = []
+    while off < raw_big.len() {
+        let end = if off + 64u64 < raw_big.len() { off + 64u64 } else { raw_big.len() }
+        let d = tp_big.feed_bytes(raw_big[off..end])
+        for c in move d.tool_calls { big_calls.push(move c) }
+        off = end
+    }
+    assert big_calls.len() == 1u64 && big_calls[0].name == "write"
+
+    // 2. Llama3 <|python_tag|> with semicolons inside shell/SQL string arguments!
+    let llama_code = "<|python_tag|>{\"name\":\"sh\",\"parameters\":{\"cmd\":\"cd /tmp; echo 'a;b'; ls\"}}; {\"name\":\"done\",\"parameters\":{}}<|eom_id|>"
+    let lr = feed_tool_1byte(true, llama_code)
+    assert lr.1.len() == 2u64
+    assert lr.1[0].name == "sh" && lr.1[0].arguments_json.contains("cd /tmp; echo 'a;b'; ls")
+    assert lr.1[1].name == "done"
+
+    // 3. parallel_tool_calls: false suppresses 2nd tool block AND inter-tool newline while keeping real post-tool visible text!
+    let mixed_post = "Before <tool_call>{\"name\":\"one\",\"arguments\":{}}</tool_call>\n<tool_call>{\"name\":\"two\",\"arguments\":{}}</tool_call>After!"
+    let mr = feed_tool_1byte(false, mixed_post)
+    assert mr.1.len() == 1u64 && mr.1[0].name == "one" && mr.3 == 1u32
+    assert mr.0 == "Before After!"
+
+    // 4. Reasoning token_budget exhaustion signal (`Low` of `10` max_tokens -> budget = `2` chunks)
+    let rp = StreamingReasoningParser.new(.DeepSeekThink, .Low, .Enabled, 10u32, "<think>\n", [])
+    let r1 = rp.feed("step one ")
+    assert !r1.budget_exhausted
+    let r2 = rp.feed("step two ")
+    assert r2.budget_exhausted
+    let r3 = rp.feed("</think>visible")
+    assert !r3.budget_exhausted && r3.visible_delta == "visible"
+}
+
+test "regression: compute_log_softmax_f64 handles +Inf forced tokens and protocol omits empty finish_reason" {
+    let single_inf: Vec<f32> = [1.0f32, std.f32.INFINITY, -2.0f32, std.f32.NEG_INFINITY]
+    let lps1: Vec<f64> = Vec.filled(4u64, 0.0)
+    assert compute_log_softmax_f64(single_inf, mut lps1)
+    assert lps1[1] == 0.0
+    assert std.f64.exp(lps1[0]) == 0.0 && std.f64.exp(lps1[2]) == 0.0 && std.f64.exp(lps1[3]) == 0.0
+
+    let dual_inf: Vec<f32> = [std.f32.INFINITY, 5.0f32, std.f32.INFINITY]
+    let lps2: Vec<f64> = Vec.filled(3u64, 0.0)
+    assert compute_log_softmax_f64(dual_inf, mut lps2)
+    assert std.f64.abs(std.f64.exp(lps2[0]) - 0.5) < 1.0e-12
+    assert std.f64.abs(std.f64.exp(lps2[2]) - 0.5) < 1.0e-12
+    assert std.f64.exp(lps2[1]) == 0.0
+
+    // Empty finish_reason omitted on role/tool chunks, present on finish chunk!
+    let role_sse = format_openai_role_sse_chunk("id-1", "m")
+    assert !role_sse.contains("\"finish_reason\"")
+    let fin_sse = format_openai_sse_chunk(build_openai_finish_chunk("id-1", "m", "stop"))
+    assert fin_sse.contains("\"finish_reason\":\"stop\"")
+}
+
+// ============================================================================
+// Sub-Microsecond Serving Hot-Path Benchmarks (`blood bench --samples 5`)
+// ============================================================================
+
+/// Benchmark: Real `CompiledJsonSchemaFsm` enforcing properties, required, enum, and integer (`0` allocs).
+pub fn bench_serve_compiled_json_schema_fsm(mut b: std.perf.Bencher) -> u64 {
+    let doc = "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"enum\":[\"NYC\",\"SF\"]},\"count\":{\"type\":\"integer\"}},\"required\":[\"city\",\"count\"],\"additionalProperties\":false}"
+    let .Ok(schema) = CompiledJsonSchema.compile(doc) else {
+        return 0u64
+    }
+    let inst: [u8] = "{\"city\":\"NYC\",\"count\":42}"
+    let acc: u64 = 0u64
+    while b.step() {
+        if validate_json_against_compiled_schema(schema, inst) {
+            acc += 1u64
+        }
+    }
+    acc
+}
+
+/// Benchmark: `FirstByteMask256` + `JsonSchemaFsm` step & O(1) first-byte filter (`0` allocs).
+pub fn bench_serve_json_fsm_first_byte_mask256(mut b: std.perf.Bencher) -> u64 {
+    let payload: [u8] = "{\"city\":\"Seoul\",\"temp\":21,\"ok\":true}"
+    let acc: u64 = 0u64
+    let fsm = JsonSchemaFsm.new_root_object(false)
+    while b.step() {
+        fsm.state = .ExpectValue
+        fsm.depth = 0u32
+        fsm.container_bits = 0u64
+        fsm.ws_run = 0u32
+        fsm.lit_code = 0u32
+        let i: u64 = 0u64
+        while i < payload.len() {
+            let fbm = fsm.query_first_byte_mask()
+            if fbm.allows_byte(payload[i]) {
+                acc += 1u64
+            }
+            let _ = fsm.step_byte(payload[i])
+            i += 1u64
+        }
+    }
+    acc
+}
+
+/// Benchmark: Sparse O(|tail|) `apply_penalties_in_place` over a 151,936-token vocab (`0` allocs).
+pub fn bench_serve_sparse_tail_penalties_152k(mut b: std.perf.Bencher) -> u64 {
+    let logits: Vec<f32> = Vec.filled(151936u64, 1.25f32)
+    let scratch: Vec<u16> = Vec.filled(151936u64, 0u16)
+    let tail: Vec<i32> = Vec.with_capacity(64u64)
+    for i in 0..64i32 {
+        tail.push((i * 997) % 151936)
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        apply_penalties_in_place(mut logits, tail, 1.05f32, 0.1f32, 0.1f32, mut scratch)
+        acc += 1u64
+    }
+    acc
+}
+
+/// Benchmark: SIMD two-pass `compute_log_softmax_f64` over 1,024 logits (`0` allocs).
+pub fn bench_serve_log_softmax_f64_1024(mut b: std.perf.Bencher) -> u64 {
+    let logits: Vec<f32> = Vec.with_capacity(1024u64)
+    for i in 0..1024u64 {
+        logits.push(((i % 67u64).to_f32() - 33.0f32) * 0.125f32)
+    }
+    let lps: Vec<f64> = Vec.filled(1024u64, 0.0)
+    let acc: u64 = 0u64
+    while b.step() {
+        if compute_log_softmax_f64(logits, mut lps) {
+            acc += 1u64
+        }
+    }
+    acc
+}
+
+/// Benchmark: Read-only `probe_next_token_classes` + `ChoiceTrie` Doob `h`-transform step (`0` allocs).
+pub fn bench_serve_doob_choice_prior_and_class_probe(mut b: std.perf.Bencher) -> u64 {
+    let logits: Vec<f32> = Vec.with_capacity(1024u64)
+    for i in 0..1024u64 {
+        logits.push(((i % 67u64).to_f32() - 33.0f32) * 0.125f32)
+    }
+    let lps: Vec<f64> = Vec.filled(1024u64, 0.0)
+    let _ = compute_log_softmax_f64(logits, mut lps)
+    let trie = ChoiceTrie.build([[10, 21], [11], [10, 22], [12]], [3.0, 3.0, 1.5, 1.5], 16.0)
+    let et: Vec<i32> = Vec.filled(8u64, 0i32)
+    let ed: Vec<f64> = Vec.filled(8u64, 0.0)
+    let acc: u64 = 0u64
+    while b.step() {
+        let pr = probe_next_token_classes(lps, [1i32, 2i32], [3i32], [4i32], [10i32, 11i32])
+        let ds = compute_doob_step_deltas(trie, 0u32, lps, [], true, 6.0, mut et, mut ed)
+        if pr.plain_text_mass > 0.0 {
+            acc += ds.edge_count.to_u64()
+        }
+    }
+    acc
+}
+
+/// Benchmark: Zero-alloc `StreamingReasoningParser.feed_bytes_into` + `StreamingToolParser.feed_bytes_fast` (`0` allocs).
+pub fn bench_serve_streaming_reasoning_and_tool_fastpath(mut b: std.perf.Bencher) -> u64 {
+    let rp = StreamingReasoningParser.new(.Qwen3Think, .High, .Enabled, 4096u32, "<think>\n", ["USER:"])
+    let tp = StreamingToolParser.new(true)
+    let out_r: Vec<u8> = Vec.with_capacity(128u64)
+    let out_v: Vec<u8> = Vec.with_capacity(128u64)
+    let tok: [u8] = " evaluating attention matrix block"
+    let acc: u64 = 0u64
+    while b.step() {
+        out_r.clear()
+        out_v.clear()
+        rp.feed_bytes_into(tok, mut out_r, mut out_v)
+        let _ = tp.feed_bytes_fast(tok, mut out_v)
+        acc += out_r.len() + out_v.len()
+    }
+    acc
 }
