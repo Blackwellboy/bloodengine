@@ -171,13 +171,12 @@ kernel void be_m_mtp_idx_lm_affine(
             uint w0 = wr[o], w1 = wr[o + 1u], w2 = wr[o + 2u];
             uint g = (c << 4u) >> p.gs_shift;
             float sc = mtp_bf16(sr[g]), bi = mtp_bf16(br[g]);
-            uint seg[4] = { w0 & 0xFFFFFFu, (w0 >> 24u) | ((w1 & 0xFFFFu) << 8u), (w1 >> 16u) | ((w2 & 0xFFu) << 16u), w2 >> 8u };
-            #pragma clang loop unroll(full)
-            for (uint j = 0u; j < 4u; ++j) {
-                uint v = seg[j];
-                float4 q(float(v & 0x3Fu), float((v >> 6u) & 0x3Fu), float((v >> 12u) & 0x3Fu), float((v >> 18u) & 0x3Fu));
-                acc += dot(x4[c * 4u + j], fma(q, float4(sc), float4(bi)));
-            }
+            #define MTP_A6(J, V) do { uint vv = (V); float4 q(float(vv & 0x3Fu), float((vv >> 6u) & 0x3Fu), float((vv >> 12u) & 0x3Fu), float((vv >> 18u) & 0x3Fu)); acc += dot(x4[c * 4u + (J)], fma(q, float4(sc), float4(bi))); } while (0)
+            MTP_A6(0u, w0 & 0xFFFFFFu);
+            MTP_A6(1u, (w0 >> 24u) | ((w1 & 0xFFFFu) << 8u));
+            MTP_A6(2u, (w1 >> 16u) | ((w2 & 0xFFu) << 16u));
+            MTP_A6(3u, w2 >> 8u);
+            #undef MTP_A6
         }
     } else {
         for (uint c = lane; c < p.K; c += 32u) {
@@ -215,6 +214,86 @@ kernel void be_m_mtp_idx_lm_bf16(
         acc += dot(x4[c], float4(mtp_bf16(wu.x), mtp_bf16(wu.y), mtp_bf16(wu.z), mtp_bf16(wu.w)));
     }
     float v = simd_sum(acc) * p.scale;
+    if (p.softcap > 0.0f) v = p.softcap * tanh(v / p.softcap);
+    if (lane == 0u) logits[ai] = v;
+}
+
+constant float kMtpFp4[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+   -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+};
+inline float mtp_fp8(uint8_t b) {
+    uint s = (uint(b) & 0x80u) << 24u, e = (uint(b) >> 3u) & 15u, m = uint(b) & 7u;
+    if (e == 15u && m == 7u) return 0.0f;
+    if (e == 0u) return (m == 0u) ? as_type<float>(s) : (as_type<float>(s | 0x3F800000u) * (float(m) * (1.0f / 512.0f)));
+    return as_type<float>(s | ((e + 120u) << 23u) | (m << 20u));
+}
+
+kernel void be_m_mtp_idx_lm_fp4(
+    device const uint *w [[buffer(0)]],
+    device const uint8_t *s [[buffer(1)]],
+    device const float *x [[buffer(2)]],
+    device const int *act_ids [[buffer(3)]],
+    device float *logits [[buffer(4)]],
+    constant MtpIdxLmP &p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint ai = tgid * 4u + sg;
+    if (ai >= p.A) return;
+    uint tok = uint(act_ids[ai]);
+    bool is_nv = (p.bits != 0u);
+    uint gpr = is_nv ? (p.K >> 4u) : (p.K >> 5u);
+    uint n16 = p.K >> 4u;
+    device const uint2 *wr = (device const uint2 *)(w + ulong(tok) * (p.K >> 3u));
+    device const uint8_t *sr = s + ulong(tok) * gpr;
+    device const float4 *x4 = (device const float4 *)x;
+    float acc = 0.0f;
+    for (uint i = lane; i < n16; i += 32u) {
+        uint2 q = wr[i];
+        uint sb = sr[is_nv ? i : (i >> 1u)];
+        float sc = is_nv ? mtp_fp8(uint8_t(sb)) : ((sb == 255u) ? 0.0f : as_type<float>((sb == 0u) ? 0x00400000u : (sb << 23u)));
+        float d = dot(float4(kMtpFp4[q.x&15u], kMtpFp4[(q.x>>4u)&15u], kMtpFp4[(q.x>>8u)&15u], kMtpFp4[(q.x>>12u)&15u]), x4[i*4u])
+                + dot(float4(kMtpFp4[(q.x>>16u)&15u], kMtpFp4[(q.x>>20u)&15u], kMtpFp4[(q.x>>24u)&15u], kMtpFp4[(q.x>>28u)&15u]), x4[i*4u+1u])
+                + dot(float4(kMtpFp4[q.y&15u], kMtpFp4[(q.y>>4u)&15u], kMtpFp4[(q.y>>8u)&15u], kMtpFp4[(q.y>>12u)&15u]), x4[i*4u+2u])
+                + dot(float4(kMtpFp4[(q.y>>16u)&15u], kMtpFp4[(q.y>>20u)&15u], kMtpFp4[(q.y>>24u)&15u], kMtpFp4[(q.y>>28u)&15u]), x4[i*4u+3u]);
+        acc = fma(d, sc, acc);
+    }
+    float v = simd_sum(acc) * p.scale;
+    if (p.softcap > 0.0f) v = p.softcap * tanh(v / p.softcap);
+    if (lane == 0u) logits[ai] = v;
+}
+
+kernel void be_m_mtp_idx_lm_jangh2(
+    device const uint *w [[buffer(0)]],
+    device const uint16_t *s [[buffer(1)]],
+    device const float *x_had [[buffer(2)]], /* pre-FWHT32 x */
+    device const int *act_ids [[buffer(3)]],
+    device float *logits [[buffer(4)]],
+    constant MtpIdxLmP &p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint ai = tgid * 4u + sg;
+    if (ai >= p.A) return;
+    uint tok = uint(act_ids[ai]);
+    uint n16 = p.K >> 4u;
+    device const uint *wr = w + ulong(tok) * p.wpr;
+    device const float4 *x4 = (device const float4 *)x_had;
+    float rsc = float(as_type<half>(s[tok]));
+    float acc = 0.0f;
+    #define MTP_JH2(Q) (((Q)==0u) ? -1.51044375f : (((Q)==1u) ? -0.45283125f : (((Q)==2u) ? 0.45283125f : 1.51044375f)))
+    for (uint i = lane; i < n16; i += 32u) {
+        uint u = wr[i];
+        acc += dot(float4(MTP_JH2(u&3u), MTP_JH2((u>>2u)&3u), MTP_JH2((u>>4u)&3u), MTP_JH2((u>>6u)&3u)), x4[i*4u])
+             + dot(float4(MTP_JH2((u>>8u)&3u), MTP_JH2((u>>10u)&3u), MTP_JH2((u>>12u)&3u), MTP_JH2((u>>14u)&3u)), x4[i*4u+1u])
+             + dot(float4(MTP_JH2((u>>16u)&3u), MTP_JH2((u>>18u)&3u), MTP_JH2((u>>20u)&3u), MTP_JH2((u>>22u)&3u)), x4[i*4u+2u])
+             + dot(float4(MTP_JH2((u>>24u)&3u), MTP_JH2((u>>26u)&3u), MTP_JH2((u>>28u)&3u), MTP_JH2((u>>30u)&3u)), x4[i*4u+3u]);
+    }
+    #undef MTP_JH2
+    float v = simd_sum(acc) * rsc * p.scale;
     if (p.softcap > 0.0f) v = p.softcap * tanh(v / p.softcap);
     if (lane == 0u) logits[ai] = v;
 }
@@ -372,6 +451,8 @@ struct BeMetalNativeMtp {
     id<MTLComputePipelineState> p_copy_f32 = nil;
     id<MTLComputePipelineState> p_idx_lm_aff = nil;
     id<MTLComputePipelineState> p_idx_lm_bf16 = nil;
+    id<MTLComputePipelineState> p_idx_lm_fp4 = nil;
+    id<MTLComputePipelineState> p_idx_lm_jh2 = nil;
     id<MTLComputePipelineState> p_argmax_chain = nil;
 
     BeMtpAdaptiveCtrl ctrl;
@@ -394,6 +475,8 @@ struct BeMetalNativeMtp {
         p_copy_f32     = mk("be_m_mtp_copy_f32");
         p_idx_lm_aff   = mk("be_m_mtp_idx_lm_affine");
         p_idx_lm_bf16  = mk("be_m_mtp_idx_lm_bf16");
+        p_idx_lm_fp4   = mk("be_m_mtp_idx_lm_fp4");
+        p_idx_lm_jh2   = mk("be_m_mtp_idx_lm_jangh2");
         p_argmax_chain = mk("be_m_mtp_argmax_chain");
         return p_rms_grp && p_add_bcast && p_cat2 && p_copy_f32 && p_idx_lm_aff && p_idx_lm_bf16 && p_argmax_chain;
     }
