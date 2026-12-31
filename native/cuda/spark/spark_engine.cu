@@ -487,21 +487,55 @@ struct TensorStore {
         }
     }
 
-    void add_unindexed(const std::map<std::string, TensorEntry>& found) const {
-        for (const auto& kv : found) map.insert(kv);
+    static bool is_weight(const std::string& tensor) {
+        std::string spelling, module;
+        return !projections(tensor, spelling, module).empty();
+    }
+
+    // The matrix or norm that a bias, scale or the like belongs to.
+    static std::string owner_of(const std::string& tensor) {
+        std::string owner = tensor.substr(0, tensor.rfind('.'));
+        if (owner.size() > 7 && !owner.compare(owner.size() - 7, 7, ".weight")) owner.resize(owner.size() - 7); // .weight.absmax
+        return owner;
+    }
+
+    // Scales beside a plain float weight are left over from another form, and so are signs that came with them.
+    bool fits_weight(const std::string& tensor) const {
+        const std::string owner = owner_of(tensor), scales = owner + ".scales";
+        const TensorEntry* weight = get(owner + ".weight");
+        if (!weight || (weight->dtype != "F32" && weight->dtype != "F16" && weight->dtype != "BF16")) return true;
+        if (tensor == owner + ".signs")
+            return std::none_of(unindexed.begin(), unindexed.end(), [&](const auto& files) { return files.count(scales); });
+        // bitsandbytes can pack 4-bit weights into one column of a float type.
+        if (!tensor.compare(0, owner.size() + 8, owner + ".weight.")) return weight->shape.size() != 2 || weight->shape[1] == 1;
+        return tensor != scales && tensor != owner + ".biases";
+    }
+
+    static void report_unindexed(const std::map<std::string, TensorEntry>& found) {
         if (!found.empty()) fprintf(stderr, "Spark: incomplete model.safetensors.index.json, found %s (%zu tensors) by scanning directory\n",
                                     found.begin()->first.c_str(), found.size());
     }
 
-    // Look for one weight that the index leaves out, in old copies last.
+    // Look for one weight that the index leaves out, in old copies last. Its scales can be in another file.
     void find_unindexed(const std::string& prefix) const {
         if (indexed_dir.empty()) return;
         read_unindexed();
         std::map<std::string, TensorEntry> found;
-        for (size_t rank = 0; rank < unindexed.size() && found.empty(); ++rank)
+        size_t own = 0;
+        for (; own < unindexed.size(); ++own) {
+            for (const auto& kv : unindexed[own])
+                if (!kv.first.compare(0, prefix.size(), prefix) && !has(kv.first) && is_weight(kv.first)) found.insert(kv);
+            if (!found.empty()) break;
+        }
+        if (found.empty()) return;
+        map.insert(found.begin(), found.end());
+        for (const size_t rank : {own, size_t(0), size_t(1)})
             for (const auto& kv : unindexed[rank])
-                if (!kv.first.compare(0, prefix.size(), prefix) && !has(kv.first)) found.insert(kv);
-        add_unindexed(found);
+                if (!kv.first.compare(0, prefix.size(), prefix) && !has(kv.first) && !is_weight(kv.first) && fits_weight(kv.first)) {
+                    found.insert(kv);
+                    map.insert(kv);
+                }
+        report_unindexed(found);
     }
 
     // The projection or norm that a tensor holds, under one name for every spelling the loader knows.
@@ -522,7 +556,7 @@ struct TensorStore {
         }
         std::string base = spelling;
         for (const auto& alias : {std::make_pair(".switch_mlp.", ".experts."), std::make_pair(".feed_forward.", ".mlp."),
-                                  std::make_pair(".shared_experts", ".shared_expert")}) {
+                                  std::make_pair(".block_sparse_moe.", ".mlp."), std::make_pair(".shared_experts", ".shared_expert")}) {
             const size_t at = base.find(alias.first);
             if (at != std::string::npos) base.replace(at, strlen(alias.first), alias.second);
         }
@@ -550,20 +584,31 @@ struct TensorStore {
             if (!module.empty()) modules.insert(module);
         };
         for (const auto& kv : map) note(kv.first);
+        std::map<std::string, TensorEntry> added;
+        std::set<std::string> second_forms[2];
         for (size_t rank = 0; rank < 2; ++rank) {
-            std::set<std::string> second_forms;
             for (const auto& kv : unindexed[rank])
                 for (const auto& projection : projections(kv.first, spelling, module)) {
                     auto it = spellings.find(projection);
-                    if (modules.count(module) || (it != spellings.end() && it->second != spelling)) second_forms.insert(module);
+                    if (modules.count(module) || (it != spellings.end() && it->second != spelling)) second_forms[rank].insert(module);
                 }
             std::map<std::string, TensorEntry> found;
             for (const auto& kv : unindexed[rank])
-                if (!kv.first.compare(0, prefix.size(), prefix) && !has(kv.first) &&
-                    !second_forms.count(kv.first.substr(0, kv.first.rfind('.')))) found.insert(kv);
-            add_unindexed(found);
+                if (!kv.first.compare(0, prefix.size(), prefix) && !has(kv.first) && is_weight(kv.first) &&
+                    !second_forms[rank].count(kv.first.substr(0, kv.first.rfind('.')))) found.insert(kv);
+            map.insert(found.begin(), found.end());
+            added.insert(found.begin(), found.end());
             for (const auto& kv : found) note(kv.first);
         }
+        // Biases and scales come after all weights, because they must fit the weight that was chosen.
+        for (size_t rank = 0; rank < 2; ++rank)
+            for (const auto& kv : unindexed[rank])
+                if (!kv.first.compare(0, prefix.size(), prefix) && !has(kv.first) && !is_weight(kv.first) &&
+                    !second_forms[rank].count(owner_of(kv.first)) && fits_weight(kv.first)) {
+                    map.insert(kv);
+                    added.insert(kv);
+                }
+        report_unindexed(added);
     }
 
     static std::set<std::string> list_safetensors(const std::string& dir) {
@@ -6062,8 +6107,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                                   has_any_matrix(ts, lp + ".feed_forward.gate_proj") ||
                                   has_any_matrix(ts, lp + ".feed_forward.gate"))
                                  ? (lp + ".feed_forward") : (lp + ".mlp");
-                // Mixtral files keep the expert block under its original name.
-                if (mt == "mixtral" && has_any_matrix(ts, lp + ".block_sparse_moe.gate")) mp = lp + ".block_sparse_moe";
+                // Mixtral files keep the expert block under its original name. An old copy of it doesn't replace .mlp.
+                if (mt == "mixtral" && !has_any_matrix(ts, mp + ".gate") && has_any_matrix(ts, lp + ".block_sparse_moe.gate")) mp = lp + ".block_sparse_moe";
                 const bool layer_is_moe = (e->info.num_experts > 0) && (li >= num_dense_layers) &&
                                           has_any_matrix(ts, mp + ".gate") &&
                                           (has_any_matrix(ts, mp + ".experts.0.gate_proj") ||
