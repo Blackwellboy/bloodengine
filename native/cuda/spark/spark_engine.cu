@@ -6912,9 +6912,25 @@ extern "C" int32_t be_engine_forward_logits(
     }
     e->roce_fault = false;
     cudaMemcpyAsync(e->d_tok_in, token_ids, seq_len * 4, cudaMemcpyHostToDevice, e->stream);
-    if (!forward_causal_internal(e, e->d_tok_in, seq_len, start_pos, nullptr, 0u, true) || e->roce_fault) return BE_ERR_COMM_FAILED;
+    // The short list finds the best token without computing the other logits.
+    const bool short_list = e->cert_head_ready;
+    e->cert_head_ready = false;
+    const bool ran = forward_causal_internal(e, e->d_tok_in, seq_len, start_pos, nullptr, 0u, true);
+    e->cert_head_ready = short_list;
+    if (!ran || e->roce_fault) return BE_ERR_COMM_FAILED;
     cudaStreamSynchronize(e->stream);
     if (e->roce_fault) return BE_ERR_COMM_FAILED;
+    if (e->lm_head_sharded_b16 && e->opts.tp_world_size > 1u) {
+        // Each rank has every tp_world_size-th block of 16 logits. Put them in place and add the ranks up.
+        std::vector<float> part(e->lm_head.N), all(e->info.vocab_size, 0.0f);
+        cudaMemcpy(part.data(), e->d_logits, part.size() * 4, cudaMemcpyDeviceToHost);
+        for (uint32_t r = 0; r < part.size(); ++r) {
+            all[(((r >> 4u) * e->opts.tp_world_size + e->opts.tp_rank) << 4u) + (r & 15u)] = part[r];
+        }
+        cudaMemcpy(e->d_logits, all.data(), all.size() * 4, cudaMemcpyHostToDevice);
+        if (!e->roce || be_roce_allreduce_f32(e->roce, e->d_logits, all.size(), e->stream) != BE_OK) return BE_ERR_COMM_FAILED;
+        cudaStreamSynchronize(e->stream);
+    }
     cudaMemcpy(out_logits_f32, e->d_logits, e->info.vocab_size * 4, cudaMemcpyDeviceToHost);
     return BE_OK;
 }
