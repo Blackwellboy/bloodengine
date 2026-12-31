@@ -104,7 +104,7 @@ def test_left_out(tmp):
     rest = {k: v for k, v in weights.items() if k != "lm_head.weight"}
     shard(tmp / (name % 1), rest)
     (tmp / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map={k: name % 1 for k in rest})))
-    shard(tmp / "old.safetensors", {"model.layers.0.self_attn.q_proj.scales": [64, 1]})
+    shard(tmp / "old.safetensors", {"model.layers.0.self_attn.q_proj." + n: [64, 1] for n in ("qweight", "scales", "bias")})
     for result in load(tmp, tmp):
         assert result.stdout == "0.25 0.25 -1" and not result.stderr, (result.stdout, result.stderr)
 
@@ -141,8 +141,88 @@ def test_old_forms(tmp):
         assert result.stdout == "0.75 " * 5, (result.stdout, result.stderr)
 
 
+def test_missing_shard(tmp):
+    """The index leaves out shard 2. An old file must not replace indexed or left-out weights."""
+    build_loader(tmp, """
+    const auto& l = e->layers.at(0);
+    for (auto* m : {&l.q_proj, &l.gate_proj, &l.up_proj, &l.down_proj}) printf("%g ", *static_cast<float*>(m->d_w));
+    printf("%g %g %g %g ", *static_cast<float*>(l.o_proj.d_w), *l.d_in_norm, *l.d_post_attn_norm, *e->d_final_norm);
+    printf("%g", l.q_proj.d_bias ? *l.q_proj.d_bias : 0);
+    """)
+    cfg, weights = dense()
+    (tmp / "config.json").write_text(json.dumps(cfg))
+    query, mlp = "model.layers.0.self_attn.q_proj.", "model.layers.0.mlp."
+    names = dict(gate_proj="w1", up_proj="w3", down_proj="w2")
+    rest = {k: v for k, v in weights.items() if not k.startswith(mlp)}
+    short = {**rest, **{mlp + new + ".weight": weights[mlp + old + ".weight"] for old, new in names.items()}}
+    fused = {mlp + "gate_up_proj.weight": [2 * 317, 32]}
+    norm = {"model.norm.weight": [32]}
+    other = {"self_attn.o_proj": "self_attn.out_proj", "input_layernorm": "operator_norm",
+             "post_attention_layernorm": "ffn_norm", "model.norm": "model.embedding_norm"}
+    renamed, usual = {}, {}
+    for k, v in weights.items():
+        new = next((k.replace(a, b) for a, b in other.items() if a in k), k)
+        renamed[new] = v
+        if new != k: usual[k] = v
+    weight, bias = {query + "weight": [64, 32]}, {query + "bias": [64]}
+    no_query = {k: v for k, v in weights.items() if k not in weight}
+    first, second = "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"
+    # The indexed weights, those of shard 2, those of the old file, and the expected bias.
+    for listed, left_out, old, want in (
+            (short, {}, fused, 0),
+            (renamed, {}, usual, 0),
+            (weights, {}, {mlp + "w1.weight": [317, 32], mlp + "w3.weight": [317, 32]}, 0),
+            (weights, {}, {mlp.replace("mlp", "feed_forward") + n + ".weight": [317, 32] for n in names}, 0),
+            (weights, bias, {}, 0.25),
+            (weights, bias, {**bias, **norm}, 0.25),
+            (no_query, weight, {**weight, **norm}, 0),
+            (no_query, weight, weight, 0)):
+        shard(tmp / first, listed)
+        (tmp / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map={k: first for k in listed})))
+        shard(tmp / second, left_out)
+        shard(tmp / "zzz.safetensors", old, 0.75)
+        for result in load(tmp, tmp):
+            assert result.stdout == "0.25 " * 8 + str(want), (list(old), result.stdout, result.stderr)
+
+
+def test_other_parts(tmp):
+    """The index leaves out the embeddings of a BERT model, or the vision part of a language model."""
+    build_loader(tmp, """
+    if (e->is_bert) printf("%g %g %g", *e->d_bert_word, *e->d_bert_pos, *e->d_bert_emb_ln_b);
+    else printf("%u", e->info.has_vision);
+    """, setup="opts.load_vision = 1;")
+    first, second = "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"
+
+    def check(cfg, listed, left_out, want):
+        (tmp / "config.json").write_text(json.dumps(cfg))
+        shard(tmp / first, listed)
+        shard(tmp / second, left_out)
+        (tmp / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map={k: first for k in listed})))
+        for result in load(tmp, tmp):
+            assert result.stdout == want, (result.stdout, result.stderr)
+
+    layer = "encoder.layer.0."
+    encoder = {layer + n + ".weight": d for n, d in {
+        "attention.self.query": [32, 32], "attention.self.key": [32, 32], "attention.self.value": [32, 32],
+        "attention.output.dense": [32, 32], "intermediate.dense": [64, 32], "output.dense": [32, 64]}.items()}
+    embeddings = {"embeddings." + n: d for n, d in {
+        "word_embeddings.weight": [137, 32], "position_embeddings.weight": [64, 32], "token_type_embeddings.weight": [2, 32],
+        "LayerNorm.weight": [32], "LayerNorm.bias": [32]}.items()}
+    check(dict(model_type="bert", num_hidden_layers=1, hidden_size=32, intermediate_size=64, num_attention_heads=2,
+               vocab_size=137), encoder, embeddings, "0.25 0.25 0.25")
+    cfg, weights = dense()
+    tower = "model.vision_tower.layers.0."
+    vision = {tower + n + ".weight": [64, 64] for n in ("attn.q_proj", "attn.k_proj", "attn.v_proj", "attn.proj", "mlp.fc1", "mlp.fc2")}
+    vision.update({tower + "norm1.weight": [64], tower + "norm2.weight": [64], tower + "mlp.fc1.bias": [64]})
+    check(cfg, {k.replace("model.", "language_model.model.", 1): v for k, v in weights.items()}, vision, "1")
+
+
 with TemporaryDirectory() as directory:
     test(Path(directory))
+with TemporaryDirectory() as directory:
+    test_missing_shard(Path(directory))
+with TemporaryDirectory() as directory:
+    test_other_parts(Path(directory))
 with TemporaryDirectory() as directory:
     test_old_forms(Path(directory))
 with TemporaryDirectory() as directory:
