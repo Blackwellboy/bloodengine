@@ -222,6 +222,25 @@ def test_scales(tmp):
             assert result.stdout == want, (list(left_out), list(other), want, result.stdout, result.stderr)
 
 
+def test_packed_floats(tmp):
+    """bitsandbytes can keep 4-bit weights in a float type. Leftovers of that beside a plain weight stay out."""
+    build_loader(tmp, "const auto& q = e->layers.at(0).q_proj; printf(\"%d\", q.kind == MAT_F32 || q.kind == MAT_BF16);")
+    cfg, weights = dense()
+    cfg["quantization_config"] = dict(load_in_4bit=True, bnb_4bit_quant_type="nf4", quant_method="bitsandbytes")
+    (tmp / "config.json").write_text(json.dumps(cfg))
+    query = "model.layers.0.self_attn.q_proj.weight"
+    extra = {query + ".absmax": [16], query + ".quant_map": [16]}
+    packed = {query: [256, 1]}
+    first, second = "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"
+    no_query = {k: v for k, v in weights.items() if k != query}
+    for listed, left_out, plain in (({**weights, **packed}, extra, "0"), (no_query, {**packed, **extra}, "0"), (weights, extra, "1")):
+        shard(tmp / first, listed)
+        shard(tmp / second, left_out)
+        (tmp / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map={k: first for k in listed})))
+        for result in load(tmp, tmp):
+            assert result.stdout == plain, (list(left_out), result.stdout, result.stderr)
+
+
 def test_router_bias(tmp):
     """A router's expert bias in a file that the index leaves out must load. It has its own name."""
     build_loader(tmp, "const auto& l = e->layers.at(0); printf(\"%d %g\", l.is_moe, l.d_expert_bias ? *l.d_expert_bias : -1);")
@@ -290,3 +309,5 @@ with TemporaryDirectory() as directory:
     test_scales(Path(directory))
 with TemporaryDirectory() as directory:
     test_router_bias(Path(directory))
+with TemporaryDirectory() as directory:
+    test_packed_floats(Path(directory))

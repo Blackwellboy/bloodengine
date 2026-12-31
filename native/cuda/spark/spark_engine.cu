@@ -496,7 +496,9 @@ struct TensorStore {
         if (!weight || (weight->dtype != "F32" && weight->dtype != "F16" && weight->dtype != "BF16")) return true;
         if (tensor == owner + ".signs")
             return std::none_of(unindexed.begin(), unindexed.end(), [&](const auto& files) { return files.count(scales); });
-        return tensor != scales && tensor != owner + ".biases" && tensor.compare(0, owner.size() + 8, owner + ".weight.");
+        // bitsandbytes can pack 4-bit weights into one column of a float type.
+        if (!tensor.compare(0, owner.size() + 8, owner + ".weight.")) return weight->shape.size() != 2 || weight->shape[1] == 1;
+        return tensor != scales && tensor != owner + ".biases";
     }
 
     static void report_unindexed(const std::map<std::string, TensorEntry>& found) {
