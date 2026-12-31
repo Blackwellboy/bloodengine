@@ -1228,7 +1228,8 @@ static __global__ __launch_bounds__(256, 4) void k_eng_moe_fused_router_topk(
     const float* __restrict__ x,            /* [H] */
     int32_t* __restrict__ out_ids,          /* [top_k] */
     float* __restrict__ out_weights,        /* [top_k] */
-    uint32_t E, uint32_t H, uint32_t top_k, uint32_t router_fmt, uint32_t norm_topk, uint32_t use_sigmoid)
+    uint32_t E, uint32_t H, uint32_t top_k, uint32_t router_fmt, uint32_t norm_topk, uint32_t use_sigmoid,
+    MoeGroups groups)
 {
     BE_PDL_ENTRY();
     if (E > 512u || top_k > 32u) return;
@@ -1312,6 +1313,8 @@ static __global__ __launch_bounds__(256, 4) void k_eng_moe_fused_router_topk(
         }
         __syncwarp();
     }
+    moe_keep_best_groups(s_scores, E, groups);
+    __syncwarp();
 
     float last_v = 0.0f;
     int32_t last_i = -1;
@@ -4995,7 +4998,7 @@ static __global__ __launch_bounds__(256, 2) void k_eng_moe_route_batch(
     const float* __restrict__ bias,
     int32_t*     __restrict__ out_ids,
     float*       __restrict__ out_w,
-    uint32_t M, uint32_t E, uint32_t top_k, uint32_t use_sigmoid, float route_scale)
+    uint32_t M, uint32_t E, uint32_t top_k, uint32_t use_sigmoid, float route_scale, MoeGroups groups)
 {
     const uint32_t m = blockIdx.x;
     if (m >= M || top_k == 0u || E == 0u || E > 512u) return;
@@ -5034,6 +5037,7 @@ static __global__ __launch_bounds__(256, 2) void k_eng_moe_route_batch(
         }
         __syncthreads();
         const float gmax = s_red[0];
+        __syncthreads(); // s_red is written again below.
         float sm = 0.0f;
         for (uint32_t e = tid; e < E; e += 256u) {
             const float ex = expf(row[e] - gmax);
@@ -5057,6 +5061,10 @@ static __global__ __launch_bounds__(256, 2) void k_eng_moe_route_batch(
             s_prob[e]  = p;
             s_score[e] = p;
         }
+        __syncthreads();
+    }
+    if (groups.count != 0u) {
+        if (warp == 0u) moe_keep_best_groups(s_score, E, groups);
         __syncthreads();
     }
 
