@@ -116,7 +116,9 @@ int32_t be_engine_forward_logits(
 /* Reset KV / SSM state for slot 0 */
 int32_t be_engine_reset_state(be_engine_t *eng);
 
-/* Save / Restore Terminal-Wait 4K-aligned O_DIRECT SSD KV prefix cache for slot 0 */
+/* Save / restore slot 0 for the same local checkpoint, KV mode and TP rank.
+ * Recurrent layers return BE_ERR_UNAVAILABLE. Manual snapshots carry no prompt
+ * identity and must be restored explicitly. Generation checks tokens separately. */
 int32_t be_engine_save_kv_ssd(be_engine_t *eng, const char *path, uint32_t seq_len, double *out_ms);
 int32_t be_engine_load_kv_ssd(be_engine_t *eng, const char *path, uint32_t *out_seq_len, double *out_ms);
 

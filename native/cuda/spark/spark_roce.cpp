@@ -1409,19 +1409,38 @@ extern "C" int32_t be_roce_allgather_fp8(
     return BE_OK;
 }
 
-extern "C" int32_t be_roce_bcast_ctrl_64b(be_roce_comm_t *c, void *msg_64b) {
-    if (!c || !msg_64b) return BE_ERR_INVALID_ARG;
-    if (c->world_size <= 1u) return BE_OK;
+static int32_t exchange_ctrl_64b(be_roce_comm_t *c, const void *msg_64b, int& done_slot) {
     /* Drain any asynchronous GPU collectives before accessing dev_seq or h_send[s]! */
-    cudaDeviceSynchronize();
+    if (cudaDeviceSynchronize() != cudaSuccess) return BE_ERR_COMM_FAILED;
     if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
         return BE_ERR_COMM_FAILED;
     }
     const int s = static_cast<int>(__atomic_load_n(const_cast<const uint64_t*>(&c->h_ctx->dev_seq), __ATOMIC_ACQUIRE) & 3ULL);
     std::memcpy(c->h_send[s], msg_64b, 64);
     dma_fence();
-    int done_slot = 0;
     if (!c->host_exchange_bytes(done_slot, 64)) return BE_ERR_COMM_FAILED;
+    return BE_OK;
+}
+
+extern "C" int32_t be_roce_agree_ctrl_64b(be_roce_comm_t *c, const void *msg_64b, int *agree) {
+    if (!c || !msg_64b || !agree) return BE_ERR_INVALID_ARG;
+    *agree = 1;
+    if (c->world_size <= 1u) return BE_OK;
+    int slot = 0;
+    int32_t rc = exchange_ctrl_64b(c, msg_64b, slot);
+    if (rc != BE_OK) return rc;
+    for (uint32_t peer = 0; peer < c->world_size - 1u; ++peer) {
+        if (std::memcmp(msg_64b, c->h_recv[slot][peer], 64)) *agree = 0;
+    }
+    return BE_OK;
+}
+
+extern "C" int32_t be_roce_bcast_ctrl_64b(be_roce_comm_t *c, void *msg_64b) {
+    if (!c || !msg_64b) return BE_ERR_INVALID_ARG;
+    if (c->world_size <= 1u) return BE_OK;
+    int done_slot = 0;
+    int32_t rc = exchange_ctrl_64b(c, msg_64b, done_slot);
+    if (rc != BE_OK) return rc;
     if (c->rank != 0u) {
         const uint32_t ws = c->world_size;
         int peer_idx = 0;
@@ -1699,6 +1718,9 @@ extern "C" int32_t be_roce_reduce_scatter_mxfp8(be_roce_comm_t *c, const void *i
 }
 extern "C" int32_t be_roce_allgather_fp8(be_roce_comm_t *c, const void *in, void *out, size_t n, void *st) {
     (void)c; (void)in; (void)out; (void)n; (void)st; return BE_ERR_UNAVAILABLE;
+}
+extern "C" int32_t be_roce_agree_ctrl_64b(be_roce_comm_t *c, const void *msg, int *agree) {
+    (void)c; (void)msg; (void)agree; return BE_ERR_UNAVAILABLE;
 }
 extern "C" int32_t be_roce_bcast_ctrl_64b(be_roce_comm_t *c, void *msg) {
     (void)c; (void)msg; return BE_ERR_UNAVAILABLE;
