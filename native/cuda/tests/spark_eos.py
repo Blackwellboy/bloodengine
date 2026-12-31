@@ -19,25 +19,58 @@ def build_cli(tmp):
     host = (tmp / "loader.cpp").read_text().split("int main(")[0]
     gen = engine[engine.index("struct SsdKvHeader"):engine.index('extern "C" int32_t be_engine_bench_batch(')]
     gen = re.sub(r'k_eng_argmax_rows_f32<<<[^;]*;', 'predict(e, gen, W);', gen)
+    gen = gen.replace("rec_guard.init(e);", "add_recurrent_state(e); rec_guard.init(e);")
+    gen = gen.replace("const bool can_graph = ", 'if (getenv("HY41")) { e->frontier_kind = 2; e->hy41_rt = new Hy41Runtime; }\n'
+                      '    if (getenv("LING33")) { e->frontier_kind = 3; e->ling33_rt = new Ling33Runtime; }\n'
+                      '    if (getenv("EXPERTS")) { e->info.num_experts = 1; e->can_graph_decode = true; }\n'
+                      "    const bool can_graph = ")  # Expert models replay their graph in the plain loop.
     gen = re.sub(r'k_eng_\w+<<<[^;]*;', '(void)0;', gen)
+    # The native drafters of Hy4.1 and Ling run on scripted predictions too, behind a prompt of three tokens.
+    host = host.replace("bool has_native_spec() const { return false; }", "bool has_native_spec() const { return true; }")
+    host = host.replace("struct Qwen4Runtime {", "static void predict(be_engine_t* e, unsigned start, unsigned count = 1);\nstruct Qwen4Runtime {")
+    host = host.replace("template <class... A> bool forward_rows(A&&...) { return false; }",
+                        "bool forward_rows(be_engine_t* e, const int32_t*, const int32_t*, unsigned n, unsigned pos, const int32_t*, bool last) "
+                        "{ if (last) predict(e, pos + n - 3); return true; }")
+    host = re.sub(r"template <class... A> bool (dfly|dspark)_propose\(A&&...\) { return false; }",
+                  r"bool \1_propose(be_engine_t*, int32_t, unsigned, unsigned k, std::vector<int32_t>& draft) { draft.assign(k, 7); return true; }", host)
     host += r'''
-static void predict(be_engine_t* e, unsigned start, unsigned count = 1) {
+static void predict(be_engine_t* e, unsigned start, unsigned count) {
     const int32_t ids[] = {9, 7, 5, 3, 0, 12, 13, 14};
     if (start + count > 8) abort();
     memcpy(e->d_argmax, ids + start, count * sizeof(int32_t));
 }
 static bool capturing = false;
+// Fail one token copy, launch or wait from the prompt's upload on, numbered by the environment.
+static cudaError_t step(bool upload = false) {
+    static bool started;
+    static int steps;
+    started |= upload;
+    const char* fail = getenv("FAIL_STEP");
+    if (!fail || !started || ++steps != atoi(fail)) return cudaSuccess;
+    fputs("FAILED STEP", stderr);
+    return cudaErrorUnknown;
+}
+// Give the model one recurrent layer, so rejected drafts are replayed.
+static void add_recurrent_state(be_engine_t* e) {
+    auto& layer = e->layers[0];
+    if (!getenv("RECURRENT") || layer.d_sc_state) return;
+    layer.kind = LAYER_SHORTCONV;
+    layer.sc_k = 2;
+    if (cudaMalloc(&layer.d_sc_state, e->info.hidden_size * 4) != cudaSuccess) abort();
+}
+#undef cudaStreamSynchronize
+#define cudaStreamSynchronize(s) step()
 #define be_engine_reset_state(e) ((e)->df2.loaded = (e)->opts.draft_path != nullptr)
 #undef df2_commit_taps
 #undef df2_propose
 #define df2_commit_taps(...) ((void)0)
 #define df2_propose(e,t,k,draft) draft.assign(k, 7)
 #define run_lm_head_argmax(e,h,W) predict(e, gen, W)
-#define cudaMemcpyAsync(d,s,n,k,t) (memcpy(d,s,n),cudaSuccess)
+#define cudaMemcpyAsync(d,s,n,k,t) (memcpy(d,s,n),step((k)==cudaMemcpyHostToDevice))
 #define cudaStreamBeginCapture(...) (capturing=true,cudaSuccess)
 #define cudaStreamEndCapture(...) (capturing=false,cudaSuccess)
 #define cudaGraphInstantiate(...) cudaSuccess
-#define cudaGraphLaunch(...) (predict(e,gen),cudaSuccess)
+#define cudaGraphLaunch(...) (predict(e,gen),step())
 #define cudaFuncSetAttribute(...) cudaSuccess
 #define run_linear(...) ((void)0)
 #define forward_causal_internal(e,x,n,p,d,s,last,...) \
@@ -129,6 +162,28 @@ class Generation(unittest.TestCase):
         self.assertIn("spec=1/3", output)
         self.check(1, self.cfg, 9, args=args)
         self.check(3, self.cfg, 5, args=args)
+
+    def test_failed_copy(self):
+        # No generation loop may answer after a failed copy, launch or wait.
+        (self.tmp / "config.json").write_text(json.dumps(self.cfg))
+        draft = ("--spec", "1", "--draft-dir", "scripted", "--draft-k", "3")
+        cases = (("RECURRENT", ("--spec", "1"), "2,4,9,7,5,6,2,4"), ("RECURRENT", draft, "2,4,6"),
+                 ("RECURRENT", (*draft, "--gen", "2"), "2,4,6"), ("RECURRENT", (*draft, "--graph", "0"), "2,4,6"),
+                 ("PLAIN", (), "2,4,6"), ("PLAIN", ("--graph", "0"), "2,4,6"), ("EXPERTS", (), "2,4,6"),
+                 ("HY41", ("--spec", "1"), "2,4,6"), ("LING33", ("--spec", "1"), "2,4,6"))
+        for model, args, prompt in cases:
+            env = {**os.environ, model: "1"}
+            cmd = [self.tmp / "cli", "--model", self.tmp, "--ids", prompt, "--gen", "7", "--eos", "-1", *args]
+            clean = subprocess.check_output(cmd, env=env, text=True)
+            self.assertIn("TOKENS=9,7", clean)
+            for step in range(1, 199):
+                result = subprocess.run(cmd, env=dict(env, FAIL_STEP=str(step)), capture_output=True, text=True)
+                if "FAILED STEP" not in result.stderr:
+                    break
+                self.assertNotEqual(result.returncode, 0, f"{model} {args} step {step}")
+                self.assertNotIn("TOKENS=", result.stdout)
+            self.assertGreater(step, 3)
+            self.assertEqual(result.returncode, 0)
 
     def test_replay(self):
         prefix = self.tmp / "prefix"

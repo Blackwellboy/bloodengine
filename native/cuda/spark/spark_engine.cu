@@ -7271,6 +7271,19 @@ extern "C" int32_t be_engine_load_kv_ssd(be_engine_t *e, const char *path, uint3
     return load_prefix(e, path, out_seq_len, out_ms, nullptr, 0);
 }
 
+// Every token and position copy of a generation loop goes through these. The wait also reports
+// a kernel that failed since the last one, so stale predictions never reach the reply.
+static bool put_tokens(be_engine* e, const int32_t* tokens, uint32_t n) {
+    return cudaMemcpyAsync(e->d_tok_in, tokens, n * 4, cudaMemcpyHostToDevice, e->stream) == cudaSuccess;
+}
+static bool put_position(be_engine* e, const int32_t* pos) {
+    return cudaMemcpyAsync(e->d_pos_dev, pos, 4, cudaMemcpyHostToDevice, e->stream) == cudaSuccess;
+}
+static bool get_tokens(be_engine* e, int32_t* tokens, uint32_t n) {
+    const bool copied = cudaMemcpyAsync(tokens, e->d_argmax, n * 4, cudaMemcpyDeviceToHost, e->stream) == cudaSuccess;
+    return cudaStreamSynchronize(e->stream) == cudaSuccess && copied;
+}
+
 extern "C" int32_t be_engine_generate(
     be_engine_t *e,
     const int32_t *prompt_ids, uint32_t prompt_len,
@@ -7358,7 +7371,7 @@ extern "C" int32_t be_engine_generate(
         uint32_t chunk = std::min(rem, e->max_m);
         bool is_last = (rem == chunk);
         const bool need_df_chunk = use_df2 && (cur + chunk + e->df2.sliding_window > prompt_len);
-        cudaMemcpyAsync(e->d_tok_in, prompt_ids + cur, chunk * 4, cudaMemcpyHostToDevice, e->stream);
+        if (!put_tokens(e, prompt_ids + cur, chunk)) return BE_ERR_DISPATCH_FAILED;
         if (!forward_causal_internal(e, e->d_tok_in, chunk, cur, nullptr, 0u, is_last, need_df_chunk, prompt_ids + cur)) return BE_ERR_COMM_FAILED;
         if (e->frontier_kind == 3u && e->ling33_rt && enable_ngram_spec && e->ling33_rt->has_native_spec()) {
             e->ling33_rt->dspark_commit_taps(e, cur, chunk);
@@ -7373,9 +7386,8 @@ extern "C" int32_t be_engine_generate(
         rem -= chunk;
     }
     int32_t next_tok = 0;
-    cudaStreamSynchronize(e->stream);
+    if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
     e->prof_flush_synced();
-    cudaMemcpy(&next_tok, e->d_argmax, 4, cudaMemcpyDeviceToHost);
     if (use_df2) e->df2.note_token(next_tok);
     auto t_pf1 = std::chrono::steady_clock::now();
     st.ttft_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
@@ -7421,9 +7433,10 @@ extern "C" int32_t be_engine_generate(
     if (can_graph && !e->graph_ready) {
         e->h_pos_pin[0] = static_cast<int32_t>(pos);
         e->h_tok_pin[0] = next_tok;
-        cudaMemcpyAsync(e->d_pos_dev, e->h_pos_pin, 4, cudaMemcpyHostToDevice, e->stream);
-        cudaMemcpyAsync(e->d_tok_in,  e->h_tok_pin, 4, cudaMemcpyHostToDevice, e->stream);
-        cudaStreamSynchronize(e->stream);
+        if (!put_position(e, e->h_pos_pin) || !put_tokens(e, e->h_tok_pin, 1u) ||
+            cudaStreamSynchronize(e->stream) != cudaSuccess) {
+            return BE_ERR_DISPATCH_FAILED;
+        }
         uint64_t l0 = e->cur_launches;
         if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
             if (!forward_causal_internal(e, e->d_tok_in, 1u, 0u, e->d_pos_dev, 0u, true)) {
@@ -7433,7 +7446,13 @@ extern "C" int32_t be_engine_generate(
                 return BE_ERR_COMM_FAILED;
             }
             k_eng_step_pos<<<1, 1, 0, e->stream>>>(e->d_pos_dev);
-            cudaMemcpyAsync(e->d_tok_in, e->d_argmax, 4, cudaMemcpyDeviceToDevice, e->stream);
+            // Without this copy every launch would repeat the first token.
+            if (cudaMemcpyAsync(e->d_tok_in, e->d_argmax, 4, cudaMemcpyDeviceToDevice, e->stream) != cudaSuccess) {
+                cudaGraph_t bad_g = nullptr;
+                cudaStreamEndCapture(e->stream, &bad_g);
+                if (bad_g) cudaGraphDestroy(bad_g);
+                return BE_ERR_DISPATCH_FAILED;
+            }
             if (cudaStreamEndCapture(e->stream, &e->decode_graph) == cudaSuccess &&
                 cudaGraphInstantiate(&e->decode_exec, e->decode_graph, nullptr, nullptr, 0) == cudaSuccess) {
                 e->graph_node_launches = (e->cur_launches - l0) + 1u;
@@ -7468,29 +7487,31 @@ extern "C" int32_t be_engine_generate(
                 }
             }
         }
-        void copy(be_engine* eng, bool to_snap) const {
-            if (!d_snap) return;
+        bool copy(be_engine* eng, bool to_snap) const {
+            if (!d_snap) return true;
+            bool ok = true;
             size_t off = 0;
             for (auto& L : eng->layers) {
                 if (L.kind == LAYER_SHORTCONV && L.d_sc_state && L.sc_k > 1u) {
                     size_t nb = static_cast<size_t>(eng->info.hidden_size) * (L.sc_k - 1u) * 4;
-                    if (to_snap) cudaMemcpyAsync(d_snap + off, L.d_sc_state, nb, cudaMemcpyDeviceToDevice, eng->stream);
-                    else         cudaMemcpyAsync(L.d_sc_state, d_snap + off, nb, cudaMemcpyDeviceToDevice, eng->stream);
+                    if (to_snap) ok &= cudaMemcpyAsync(d_snap + off, L.d_sc_state, nb, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess;
+                    else         ok &= cudaMemcpyAsync(L.d_sc_state, d_snap + off, nb, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess;
                     off += nb;
                 } else if (L.kind == LAYER_GDN && L.d_gdn_ssm_st) {
                     uint32_t cdim = L.gdn_hk * L.gdn_dk * 2u + L.gdn_hv * L.gdn_dv;
                     if (L.d_gdn_conv_st && L.gdn_conv_k > 1u) {
                         size_t nb = static_cast<size_t>(cdim) * (L.gdn_conv_k - 1u) * 4;
-                        if (to_snap) cudaMemcpyAsync(d_snap + off, L.d_gdn_conv_st, nb, cudaMemcpyDeviceToDevice, eng->stream);
-                        else         cudaMemcpyAsync(L.d_gdn_conv_st, d_snap + off, nb, cudaMemcpyDeviceToDevice, eng->stream);
+                        if (to_snap) ok &= cudaMemcpyAsync(d_snap + off, L.d_gdn_conv_st, nb, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess;
+                        else         ok &= cudaMemcpyAsync(L.d_gdn_conv_st, d_snap + off, nb, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess;
                         off += nb;
                     }
                     size_t sb = static_cast<size_t>(L.gdn_hv) * L.gdn_dk * L.gdn_dv * 4;
-                    if (to_snap) cudaMemcpyAsync(d_snap + off, L.d_gdn_ssm_st, sb, cudaMemcpyDeviceToDevice, eng->stream);
-                    else         cudaMemcpyAsync(L.d_gdn_ssm_st, d_snap + off, sb, cudaMemcpyDeviceToDevice, eng->stream);
+                    if (to_snap) ok &= cudaMemcpyAsync(d_snap + off, L.d_gdn_ssm_st, sb, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess;
+                    else         ok &= cudaMemcpyAsync(L.d_gdn_ssm_st, d_snap + off, sb, cudaMemcpyDeviceToDevice, eng->stream) == cudaSuccess;
                     off += sb;
                 }
             }
+            return ok;
         }
     };
 
@@ -7500,15 +7521,16 @@ extern "C" int32_t be_engine_generate(
     if (can_graph && e->graph_ready) {
         e->h_pos_pin[0] = static_cast<int32_t>(pos);
         e->h_tok_pin[0] = next_tok;
-        cudaMemcpyAsync(e->d_pos_dev, e->h_pos_pin, 4, cudaMemcpyHostToDevice, e->stream);
-        cudaMemcpyAsync(e->d_tok_in,  e->h_tok_pin, 4, cudaMemcpyHostToDevice, e->stream);
+        if (!put_position(e, e->h_pos_pin) ||
+            !put_tokens(e, e->h_tok_pin, 1u)) {
+            return BE_ERR_DISPATCH_FAILED;
+        }
         while (gen < max_new_tokens && pos + 1 < e->opts.max_seq_len) {
             if (e->is_eos(next_tok, eos_token_id)) break;
-            cudaGraphLaunch(e->decode_exec, e->stream);
+            if (cudaGraphLaunch(e->decode_exec, e->stream) != cudaSuccess) return BE_ERR_DISPATCH_FAILED;
             e->cur_launches += e->graph_node_launches;
             ++dec_steps;
-            cudaMemcpyAsync(e->h_out_pin, e->d_argmax, 4, cudaMemcpyDeviceToHost, e->stream);
-            cudaStreamSynchronize(e->stream);
+            if (!get_tokens(e, e->h_out_pin, 1u)) return BE_ERR_DISPATCH_FAILED;
             next_tok = e->h_out_pin[0];
             out_tokens[gen++] = next_tok;
             ++pos;
@@ -7564,15 +7586,16 @@ extern "C" int32_t be_engine_generate(
                 for (uint32_t j = 0u; j < K; ++j) e->h_tok_pin[j + 1u] = draft[j];
                 e->h_pos_pin[0] = static_cast<int32_t>(pos);
 
-                if (rec_guard.has_rec) rec_guard.copy(e, true);
+                if (rec_guard.has_rec && !rec_guard.copy(e, true)) return BE_ERR_DISPATCH_FAILED;
 
                 const bool can_vgraph = (e->opts.use_cuda_graph != 0) && !e->prof_enabled &&
                                         (e->info.num_experts == 0) && (W >= 2u && W <= 16u);
                 if (can_vgraph && !e->verify_graph_ready[W]) {
                     (void)e->df2.ensure_taps(W);
-                    cudaMemcpyAsync(e->d_pos_dev, e->h_pos_pin, 4, cudaMemcpyHostToDevice, e->stream);
-                    cudaMemcpyAsync(e->d_tok_in,  e->h_tok_pin, W * 4, cudaMemcpyHostToDevice, e->stream);
-                    cudaStreamSynchronize(e->stream);
+                    if (!put_position(e, e->h_pos_pin) || !put_tokens(e, e->h_tok_pin, W) ||
+                        cudaStreamSynchronize(e->stream) != cudaSuccess) {
+                        return BE_ERR_DISPATCH_FAILED;
+                    }
                     const uint64_t l0 = e->cur_launches;
                     if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
                         if (!forward_causal_internal(e, e->d_tok_in, W, 0u, e->d_pos_dev, 0u, false, true)) {
@@ -7606,13 +7629,15 @@ extern "C" int32_t be_engine_generate(
                 }
 
                 if (can_vgraph && e->verify_graph_ready[W]) {
-                    cudaMemcpyAsync(e->d_pos_dev, e->h_pos_pin, 4, cudaMemcpyHostToDevice, e->stream);
-                    cudaMemcpyAsync(e->d_tok_in,  e->h_tok_pin, W * 4, cudaMemcpyHostToDevice, e->stream);
-                    cudaGraphLaunch(e->verify_execs[W], e->stream);
+                    if (!put_position(e, e->h_pos_pin) ||
+                        !put_tokens(e, e->h_tok_pin, W) ||
+                        cudaGraphLaunch(e->verify_execs[W], e->stream) != cudaSuccess) {
+                        return BE_ERR_DISPATCH_FAILED;
+                    }
                     e->cur_launches += e->verify_graph_launches[W];
                 } else {
+                    if (!put_tokens(e, e->h_tok_pin, W)) return BE_ERR_DISPATCH_FAILED;
                     e->prof_in_verify = true;
-                    cudaMemcpyAsync(e->d_tok_in, e->h_tok_pin, W * 4, cudaMemcpyHostToDevice, e->stream);
                     if (!forward_causal_internal(e, e->d_tok_in, W, pos, nullptr, 0u, false, true)) {
                         e->prof_in_verify = false;
                         return BE_ERR_COMM_FAILED;
@@ -7633,8 +7658,7 @@ extern "C" int32_t be_engine_generate(
                     if (e->roce_fault) return BE_ERR_COMM_FAILED;
                 }
                 ++dec_steps;
-                cudaMemcpyAsync(e->h_out_pin, e->d_argmax, W * 4, cudaMemcpyDeviceToHost, e->stream);
-                cudaStreamSynchronize(e->stream);
+                if (!get_tokens(e, e->h_out_pin, W)) return BE_ERR_DISPATCH_FAILED;
                 e->prof_flush_synced();
                 const int32_t* preds = e->h_out_pin;
                 const double verify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
@@ -7659,8 +7683,7 @@ extern "C" int32_t be_engine_generate(
                 }
                 /* Roll back ShortConv / GDN recurrent state on draft rejection and replay accepted + 1 tokens. */
                 if (accepted < K && rec_guard.has_rec) {
-                    rec_guard.copy(e, false);
-                    cudaMemcpyAsync(e->d_tok_in, e->h_tok_pin, (accepted + 1u) * 4, cudaMemcpyHostToDevice, e->stream);
+                    if (!rec_guard.copy(e, false) || !put_tokens(e, e->h_tok_pin, accepted + 1u)) return BE_ERR_DISPATCH_FAILED;
                     if (!forward_causal_internal(e, e->d_tok_in, accepted + 1u, pos, nullptr, 0u, false, true)) {
                         return BE_ERR_COMM_FAILED;
                     }
@@ -7675,13 +7698,12 @@ extern "C" int32_t be_engine_generate(
                 next_tok = bonus;
             } else {
                 auto ta0 = std::chrono::steady_clock::now();
-                cudaMemcpyAsync(e->d_tok_in, &next_tok, 4, cudaMemcpyHostToDevice, e->stream);
+                if (!put_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
                 if (!forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true, true)) return BE_ERR_COMM_FAILED;
                 df2_commit_taps(e, 1u);
                 if (e->roce_fault) return BE_ERR_COMM_FAILED;
                 ++dec_steps;
-                cudaMemcpyAsync(&next_tok, e->d_argmax, 4, cudaMemcpyDeviceToHost, e->stream);
-                cudaStreamSynchronize(e->stream);
+                if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
                 e->prof_flush_synced();
                 const double ar_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
                 e->df2.ctrl.observe_ar(ar_ms);
@@ -7731,12 +7753,11 @@ extern "C" int32_t be_engine_generate(
                     verify_in.clear();
                     verify_in.push_back(next_tok);
                     for (int32_t dt : draft) verify_in.push_back(dt);
-                    cudaMemcpyAsync(e->d_tok_in, verify_in.data(), W * 4, cudaMemcpyHostToDevice, e->stream);
+                    if (!put_tokens(e, verify_in.data(), W)) return BE_ERR_DISPATCH_FAILED;
                     if (!e->hy41_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false)) return BE_ERR_COMM_FAILED;
                     run_lm_head_argmax(e, e->d_x, W);
                     int32_t preds[17]{};
-                    cudaMemcpyAsync(preds, e->d_argmax, W * 4, cudaMemcpyDeviceToHost, e->stream);
-                    cudaStreamSynchronize(e->stream);
+                    if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
                     ++dec_steps;
                     uint32_t acc = 0u;
                     int32_t bonus = preds[0];
@@ -7756,10 +7777,9 @@ extern "C" int32_t be_engine_generate(
                     pos += acc + 1u;
                     next_tok = bonus;
                 } else {
-                    cudaMemcpyAsync(e->d_tok_in, &next_tok, 4, cudaMemcpyHostToDevice, e->stream);
+                    if (!put_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
                     if (!e->hy41_rt->forward_rows(e, e->d_tok_in, &next_tok, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
-                    cudaMemcpyAsync(&next_tok, e->d_argmax, 4, cudaMemcpyDeviceToHost, e->stream);
-                    cudaStreamSynchronize(e->stream);
+                    if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
                     ++dec_steps;
                     out_tokens[gen++] = next_tok;
                     history.push_back(next_tok);
@@ -7784,14 +7804,13 @@ extern "C" int32_t be_engine_generate(
                     verify_in.push_back(next_tok);
                     for (int32_t dt : draft) verify_in.push_back(dt);
                     e->ling33_rt->save_recurrent_state(e);
-                    cudaMemcpyAsync(e->d_tok_in, verify_in.data(), W * 4, cudaMemcpyHostToDevice, e->stream);
+                    if (!put_tokens(e, verify_in.data(), W)) return BE_ERR_DISPATCH_FAILED;
                     if (!e->ling33_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false)) return BE_ERR_COMM_FAILED;
                     k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
                         e->d_x, e->d_final_norm, e->d_norm, W, e->info.hidden_size, e->rms_eps, 0u);
                     run_lm_head_argmax(e, e->d_norm, W);
                     int32_t preds[17]{};
-                    cudaMemcpyAsync(preds, e->d_argmax, W * 4, cudaMemcpyDeviceToHost, e->stream);
-                    cudaStreamSynchronize(e->stream);
+                    if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
                     ++dec_steps;
                     uint32_t acc = 0u;
                     int32_t bonus = preds[0];
@@ -7809,7 +7828,7 @@ extern "C" int32_t be_engine_generate(
                     }
                     if (acc < kd) {
                         e->ling33_rt->restore_recurrent_state(e);
-                        cudaMemcpyAsync(e->d_tok_in, verify_in.data(), (acc + 1u) * 4, cudaMemcpyHostToDevice, e->stream);
+                        if (!put_tokens(e, verify_in.data(), acc + 1u)) return BE_ERR_DISPATCH_FAILED;
                         if (!e->ling33_rt->forward_rows(e, e->d_tok_in, verify_in.data(), acc + 1u, pos, nullptr, false)) return BE_ERR_COMM_FAILED;
                     }
                     e->ling33_rt->dspark_commit_taps(e, pos, acc + 1u);
@@ -7817,11 +7836,10 @@ extern "C" int32_t be_engine_generate(
                     pos += acc + 1u;
                     next_tok = bonus;
                 } else {
-                    cudaMemcpyAsync(e->d_tok_in, &next_tok, 4, cudaMemcpyHostToDevice, e->stream);
+                    if (!put_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
                     if (!e->ling33_rt->forward_rows(e, e->d_tok_in, &next_tok, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
                     e->ling33_rt->dspark_commit_taps(e, pos, 1u);
-                    cudaMemcpyAsync(&next_tok, e->d_argmax, 4, cudaMemcpyDeviceToHost, e->stream);
-                    cudaStreamSynchronize(e->stream);
+                    if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
                     ++dec_steps;
                     out_tokens[gen++] = next_tok;
                     history.push_back(next_tok);
@@ -7836,6 +7854,10 @@ extern "C" int32_t be_engine_generate(
         RecurrentStateGuard rec_guard;
         rec_guard.init(e);
 
+        auto failed_copy = [&]() -> int32_t {
+            e->prof_in_verify = false;
+            return BE_ERR_DISPATCH_FAILED;
+        };
         auto spec_forward = [&](uint32_t rows, uint32_t start, bool logits) {
             if (forward_causal_internal(e, e->d_tok_in, rows, start, nullptr, 0u, logits)) return true;
             e->prof_in_verify = false;
@@ -7877,9 +7899,9 @@ extern "C" int32_t be_engine_generate(
                 verify_in.clear();
                 verify_in.push_back(next_tok);
                 for (auto dt : draft) verify_in.push_back(dt);
-                if (rec_guard.has_rec) rec_guard.copy(e, true);
+                if (rec_guard.has_rec && !rec_guard.copy(e, true)) return BE_ERR_DISPATCH_FAILED;
                 e->prof_in_verify = true;
-                cudaMemcpyAsync(e->d_tok_in, verify_in.data(), W * 4, cudaMemcpyHostToDevice, e->stream);
+                if (!put_tokens(e, verify_in.data(), W)) return failed_copy();
                 if (!spec_forward(W, pos, false)) return BE_ERR_COMM_FAILED;
 
                 /* Single-pass BM=8 LM-Head evaluation across ALL W = K+1 rows at once! */
@@ -7917,8 +7939,7 @@ extern "C" int32_t be_engine_generate(
                 e->prof_in_verify = false;
                 ++dec_steps;
                 int32_t preds[17] = {0};
-                cudaMemcpyAsync(preds, e->d_argmax, W * 4, cudaMemcpyDeviceToHost, e->stream);
-                cudaStreamSynchronize(e->stream);
+                if (!get_tokens(e, preds, W)) return failed_copy();
                 e->prof_flush_synced();
 
                 uint32_t accepted = 0;
@@ -7936,8 +7957,7 @@ extern "C" int32_t be_engine_generate(
                     }
                 }
                 if (accepted < K && rec_guard.has_rec) {
-                    rec_guard.copy(e, false);
-                    cudaMemcpyAsync(e->d_tok_in, verify_in.data(), (accepted + 1u) * 4, cudaMemcpyHostToDevice, e->stream);
+                    if (!rec_guard.copy(e, false) || !put_tokens(e, verify_in.data(), accepted + 1u)) return failed_copy();
                     if (!spec_forward(accepted + 1u, pos, false)) return BE_ERR_COMM_FAILED;
                 }
                 st.spec_accepted_tokens += accepted;
@@ -7953,12 +7973,11 @@ extern "C" int32_t be_engine_generate(
                     consec_zero = 0;
                 }
             } else {
-                cudaMemcpyAsync(e->d_tok_in, &next_tok, 4, cudaMemcpyHostToDevice, e->stream);
+                if (!put_tokens(e, &next_tok, 1u)) return failed_copy();
                 if (!spec_forward(1u, pos, true)) return BE_ERR_COMM_FAILED;
                 ++dec_steps;
-                cudaStreamSynchronize(e->stream);
+                if (!get_tokens(e, &next_tok, 1u)) return failed_copy();
                 e->prof_flush_synced();
-                cudaMemcpy(&next_tok, e->d_argmax, 4, cudaMemcpyDeviceToHost);
                 out_tokens[gen++] = next_tok;
                 history.push_back(next_tok);
                 ++pos;
@@ -7968,14 +7987,14 @@ extern "C" int32_t be_engine_generate(
         const bool use_graph = (e->opts.use_cuda_graph != 0) && e->can_graph_decode && !e->prof_enabled;
         if (use_graph) {
             int32_t p0 = static_cast<int32_t>(pos);
-            cudaMemcpyAsync(e->d_pos_dev, &p0, 4, cudaMemcpyHostToDevice, e->stream);
+            if (!put_position(e, &p0)) return BE_ERR_DISPATCH_FAILED;
         }
         while (gen < max_new_tokens && pos + 1 < e->opts.max_seq_len) {
             if (e->is_eos(next_tok, eos_token_id)) break;
-            cudaMemcpyAsync(e->d_tok_in, &next_tok, 4, cudaMemcpyHostToDevice, e->stream);
+            if (!put_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
             if (use_graph) {
                 if (!e->graph_ready) {
-                    cudaStreamSynchronize(e->stream);
+                    if (cudaStreamSynchronize(e->stream) != cudaSuccess) return BE_ERR_DISPATCH_FAILED;
                     uint64_t l0 = e->cur_launches;
                     if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
                         (void)forward_causal_internal(e, e->d_tok_in, 1u, 0u, e->d_pos_dev, 0u, true); // Single rank only.
@@ -7989,7 +8008,7 @@ extern "C" int32_t be_engine_generate(
                     e->cur_launches = l0;
                 }
                 if (e->graph_ready) {
-                    cudaGraphLaunch(e->decode_exec, e->stream);
+                    if (cudaGraphLaunch(e->decode_exec, e->stream) != cudaSuccess) return BE_ERR_DISPATCH_FAILED;
                     e->cur_launches += e->graph_node_launches;
                 } else {
                     if (!forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true)) return BE_ERR_COMM_FAILED;
@@ -7998,8 +8017,7 @@ extern "C" int32_t be_engine_generate(
                 if (!forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true, false, &next_tok)) return BE_ERR_COMM_FAILED;
             }
             ++dec_steps;
-            cudaMemcpyAsync(&next_tok, e->d_argmax, 4, cudaMemcpyDeviceToHost, e->stream);
-            cudaStreamSynchronize(e->stream);
+            if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
             e->prof_flush_synced();
             out_tokens[gen++] = next_tok;
             ++pos;
