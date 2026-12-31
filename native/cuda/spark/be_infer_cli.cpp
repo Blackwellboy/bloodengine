@@ -31,7 +31,7 @@ static std::vector<int32_t> parse_ids_csv(const char* s) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s --model <path> [--mode gen|embed|vision|batch] [--ids 1,2,3] [--prompt-len N] [--gen 32] [--kv fp8|bf16|tq4] [--bf12] [--graph 0|1] [--dio 0|1] [--spec 0|1] [--spec-parity] [--draft-dir path] [--draft-k K] [--engram-dir path] [--profile-ms] [--replay] [--ssd-prefix path] [--batch 8] [--tp 2 --rank 0|1 --port 29520 --peer ip]\n", argv[0]);
+        fprintf(stderr, "Usage: %s --model <path> [--mode gen|embed|vision|batch] [--ids 1,2,3] [--prompt-len N] [--gen 32] [--eos id|-1] [--kv fp8|bf16|tq4] [--bf12] [--graph 0|1] [--dio 0|1] [--spec 0|1] [--spec-parity] [--draft-dir path] [--draft-k K] [--engram-dir path] [--profile-ms] [--replay] [--ssd-prefix path] [--batch 8] [--tp 2 --rank 0|1 --port 29520 --peer ip]\n", argv[0]);
         return 2;
     }
     be_engine_opts_t opts{};
@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
     std::string ids_str = "1,15043,29892,920,526,366,29973";
     uint32_t prompt_len_synth = 0;
     uint32_t gen_n = 32;
-    int32_t eos_id = -1;
+    int32_t eos_id = BE_EOS_FROM_CONFIG;
     uint32_t spec_on = 0;
     uint32_t spec_parity = 0;
     uint32_t replay_test = 0;
@@ -69,7 +69,10 @@ int main(int argc, char** argv) {
         else if (a == "--ids") ids_str = next();
         else if (a == "--prompt-len") prompt_len_synth = static_cast<uint32_t>(atoi(next()));
         else if (a == "--gen") gen_n = static_cast<uint32_t>(atoi(next()));
-        else if (a == "--eos") eos_id = atoi(next());
+        else if (a == "--eos") {
+            eos_id = atoi(next());
+            if (eos_id < 0) eos_id = -1;
+        }
         else if (a == "--kv") {
             std::string k = next();
             if (k == "bf16") opts.kv_mode = BE_KV_BF16;

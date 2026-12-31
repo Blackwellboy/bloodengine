@@ -12,6 +12,7 @@
 #include "spark_bridge.h"
 
 #if defined(__linux__)
+#include "../../../native/cuda/spark/spark_engine.h"
 #include <dlfcn.h>
 #include <unistd.h>
 
@@ -37,72 +38,12 @@ typedef int32_t (*fn_be_cuda_verify_quant)(uint32_t, uint32_t, uint32_t, be_kern
 typedef int32_t (*fn_be_cuda_verify_dio)(const uint8_t *, size_t, uint64_t, be_kernel_probe_t *);
 typedef int32_t (*fn_be_cuda_bench)(uint32_t, be_kernel_probe_t *);
 
-/* Mirrors spark_engine.h ABI (BE_SPARK_ENGINE_OPTS_ABI_VERSION == 1) for dlopen Blood CLI inference */
-typedef struct be_eng_opts_abi_t {
-    uint32_t    struct_size;
-    uint32_t    abi_version;
-    const char *model_path;
-    uint32_t    kv_mode;
-    uint32_t    weight_mode;
-    uint32_t    max_seq_len;
-    uint32_t    max_batch_size;
-    uint32_t    use_cuda_graph;
-    uint32_t    use_direct_io;
-    uint32_t    tp_rank;
-    uint32_t    tp_world_size;
-    uint32_t    roce_port;
-    const char *roce_peer_host;
-    uint32_t    load_vision;
-    const char *ssd_cache_dir;
-    uint32_t    ssd_cache_mb;
-    uint32_t    profile_ms;
-    const char *draft_path;
-    uint32_t    draft_k;
-    const char *engram_dir;
-} be_eng_opts_abi_t;
-
-typedef struct be_eng_info_abi_t {
-    char     arch_name[64];
-    char     quant_summary[64];
-    uint32_t num_layers;
-    uint32_t hidden_size;
-    uint32_t intermediate_size;
-    uint32_t num_q_heads;
-    uint32_t num_kv_heads;
-    uint32_t head_dim;
-    uint32_t vocab_size;
-    uint32_t num_experts;
-    uint32_t top_k;
-    uint32_t is_bert;
-    uint32_t has_vision;
-    uint32_t tp_world_size;
-    uint64_t weight_bytes;
-    uint64_t kv_bytes;
-    double   load_ms;
-    double   page_cache_delta_mb;
-} be_eng_info_abi_t;
-
-typedef struct be_gen_stats_abi_t {
-    uint32_t prompt_tokens;
-    uint32_t generated_tokens;
-    uint32_t prefix_hit_tokens;
-    uint32_t spec_draft_tokens;
-    uint32_t spec_accepted_tokens;
-    double   ttft_ms;
-    double   prefill_tok_s;
-    double   decode_tok_s;
-    double   ssd_save_ms;
-    double   ssd_load_ms;
-    uint64_t ssd_evictions;
-    uint64_t ssd_recycled_slabs;
-    double   ssd_used_mb;
-} be_gen_stats_abi_t;
-
-typedef int32_t (*fn_be_engine_load)(const be_eng_opts_abi_t *, void **, be_eng_info_abi_t *);
-typedef void    (*fn_be_engine_free)(void *);
+/* Resolve the functions at runtime using the engine's public C types. */
+typedef int32_t (*fn_be_engine_load)(const be_engine_opts_t *, be_engine_t **, be_engine_info_t *);
+typedef void    (*fn_be_engine_free)(be_engine_t *);
 typedef int32_t (*fn_be_engine_generate)(
-    void *, const int32_t *, uint32_t, uint32_t, int32_t, uint32_t, const char *,
-    int32_t *, uint32_t *, be_gen_stats_abi_t *);
+    be_engine_t *, const int32_t *, uint32_t, uint32_t, int32_t, uint32_t, const char *,
+    int32_t *, uint32_t *, be_gen_stats_t *);
 
 static void *g_spark_lib = NULL;
 
@@ -275,10 +216,10 @@ int32_t be_spark_run_infer(
     memcpy(path_c, model_path, model_path_len);
     path_c[model_path_len] = '\0';
 
-    be_eng_opts_abi_t opts;
+    be_engine_opts_t opts;
     memset(&opts, 0, sizeof(opts));
     opts.struct_size = (uint32_t)sizeof(opts);
-    opts.abi_version = 1u;
+    opts.abi_version = BE_SPARK_ENGINE_OPTS_ABI_VERSION;
     opts.model_path = path_c;
     opts.kv_mode = kv_mode;
     opts.weight_mode = weight_mode;
@@ -289,8 +230,8 @@ int32_t be_spark_run_infer(
     opts.tp_world_size = 1;
     opts.tp_rank = 0;
 
-    void *eng = NULL;
-    be_eng_info_abi_t info;
+    be_engine_t *eng = NULL;
+    be_engine_info_t info;
     memset(&info, 0, sizeof(info));
     int32_t rc = p_load(&opts, &eng, &info);
     if (rc != BE_OK || !eng) { out_stats->status = rc; return rc; }
@@ -298,9 +239,10 @@ int32_t be_spark_run_infer(
     uint32_t req_gen = max_new_tokens;
     if ((size_t)req_gen > out_cap) req_gen = (uint32_t)out_cap;
     uint32_t got_len = 0;
-    be_gen_stats_abi_t gstats;
+    be_gen_stats_t gstats;
     memset(&gstats, 0, sizeof(gstats));
-    rc = p_gen(eng, prompt_ids, (uint32_t)prompt_len, req_gen, -1, 0u, NULL, out_tokens, &got_len, &gstats);
+    rc = p_gen(eng, prompt_ids, (uint32_t)prompt_len, req_gen, BE_EOS_FROM_CONFIG,
+               0u, NULL, out_tokens, &got_len, &gstats);
     p_free(eng);
 
     out_stats->status = rc;

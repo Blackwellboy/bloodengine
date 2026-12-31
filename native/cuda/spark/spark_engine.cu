@@ -197,6 +197,24 @@ static bool read_file_text(const std::string& path, std::string& out) {
     return n == out.size();
 }
 
+static std::vector<int32_t> read_eos_ids(const JVal& cfg, uint32_t vocab_size) {
+    std::vector<int32_t> ids;
+    const JVal* eos = cfg.get("eos_token_id");
+    if (!eos) return ids;
+    auto add = [&](const JVal& v) {
+        if (v.kind == JVal::JNum && v.num >= 0 && v.num < vocab_size &&
+            v.num <= INT32_MAX && std::floor(v.num) == v.num) {
+            ids.push_back(static_cast<int32_t>(v.num));
+        }
+    };
+    if (eos->kind == JVal::JArr) {
+        for (const auto& id : eos->arr) add(id);
+    } else {
+        add(*eos);
+    }
+    return ids;
+}
+
 static uint64_t read_cached_kb() {
     FILE* f = fopen("/proc/meminfo", "r");
     if (!f) return 0;
@@ -414,6 +432,9 @@ struct TensorStore {
             if (vtype == 8) gguf_str_kv[key] = sv;
             else if (vtype == 6 || vtype == 12) gguf_f64_kv[key] = fv;
             else if (vtype != 9) {
+                if (vtype == 7 && (key == "tokenizer.ggml.eos_token_id" ||
+                                   key == "tokenizer.ggml.eot_token_id" ||
+                                   key == "tokenizer.ggml.eom_token_id")) continue;
                 gguf_u64_kv[key] = uv;
                 if (key == "general.alignment" && uv > 0) align = uv;
             }
@@ -1571,6 +1592,12 @@ struct be_engine {
     std::unordered_map<LtAlgoKey, bool, LtAlgoKeyHash> lt_algo_ok;
     bloodengine::spark::prefill::SparkFp8PrefillEngine fp8_pf;
 #endif
+
+    std::vector<int32_t> eos_ids;
+    bool is_eos(int32_t token, int32_t eos_id) const {
+        if (eos_id != BE_EOS_FROM_CONFIG) return eos_id >= 0 && token == eos_id;
+        return std::find(eos_ids.begin(), eos_ids.end(), token) != eos_ids.end();
+    }
 
     /* Architectural flags */
     bool is_bert = false;
@@ -3247,6 +3274,13 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         if (e->info.head_dim == 0) e->info.head_dim = e->info.hidden_size / e->info.num_q_heads;
         const TensorEntry* emb = ts.get("token_embd.weight");
         e->info.vocab_size = emb ? static_cast<uint32_t>(emb->shape[0]) : 32000u;
+        for (const char* key : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id",
+                                "tokenizer.ggml.eom_token_id"}) {
+            const auto id = ts.gguf_u64_kv.find(key);
+            if (id != ts.gguf_u64_kv.end() && id->second < e->info.vocab_size && id->second <= INT32_MAX) {
+                e->eos_ids.push_back(static_cast<int32_t>(id->second));
+            }
+        }
         e->rms_eps = ts.gguf_f64_kv.count(arch + ".attention.layer_norm_rms_epsilon")
             ? static_cast<float>(ts.gguf_f64_kv[arch + ".attention.layer_norm_rms_epsilon"]) : 1e-5f;
         float theta = ts.gguf_f64_kv.count(arch + ".rope.freq_base")
@@ -3533,6 +3567,15 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             e->info.num_kv_heads      = static_cast<uint32_t>(cfg->get_i64("num_key_value_heads", e->info.num_q_heads));
             e->info.head_dim          = static_cast<uint32_t>(cfg->get_i64("head_dim", e->info.hidden_size / e->info.num_q_heads));
             e->info.vocab_size        = static_cast<uint32_t>(cfg->get_i64("vocab_size", 32000));
+            std::string generation_text;
+            JVal generation;
+            if (read_file_text(mpath + "/generation_config.json", generation_text) &&
+                parse_json(generation_text, generation)) {
+                e->eos_ids = read_eos_ids(generation, e->info.vocab_size);
+            }
+            if (e->eos_ids.empty()) e->eos_ids = read_eos_ids(*cfg, e->info.vocab_size);
+            if (e->eos_ids.empty() && cfg != &root_cfg) e->eos_ids = read_eos_ids(root_cfg, e->info.vocab_size);
+
             e->info.num_experts       = static_cast<uint32_t>(cfg->get_i64("num_experts", cfg->get_i64("num_local_experts", 0)));
             e->info.top_k             = static_cast<uint32_t>(cfg->get_i64("num_experts_per_tok", 0));
             e->moe_norm_topk          = cfg->get_bool("norm_topk_prob", mt != "olmoe");
@@ -4504,7 +4547,7 @@ extern "C" int32_t be_engine_generate(
     int32_t *out_tokens, uint32_t *out_len,
     be_gen_stats_t *out_stats)
 {
-    if (!e || e->is_bert || !prompt_ids || prompt_len == 0 || !out_tokens || !out_len) return BE_ERR_INVALID_ARG;
+    if (!e || e->is_bert || !prompt_ids || prompt_len == 0 || (!out_tokens && max_new_tokens) || !out_len) return BE_ERR_INVALID_ARG;
     for (uint32_t i = 0; i < prompt_len; ++i) {
         if (prompt_ids[i] < 0 || static_cast<uint32_t>(prompt_ids[i]) >= e->info.vocab_size) return BE_ERR_INVALID_ARG;
     }
@@ -4637,6 +4680,13 @@ extern "C" int32_t be_engine_generate(
         st.ssd_used_mb = static_cast<double>(cs.used_bytes) / (1024.0 * 1024.0);
     }
 
+    // Keep prefill and prefix-cache timing for a zero-token request.
+    if (max_new_tokens == 0) {
+        *out_len = 0;
+        if (out_stats) *out_stats = st;
+        return BE_OK;
+    }
+
     /* 2. Decode (with optional CUDA Graph for M=1 or Rule-0 N-gram SpecDec) */
     std::vector<int32_t> history(prompt_ids, prompt_ids + prompt_len);
     uint32_t gen = 0;
@@ -4673,7 +4723,7 @@ extern "C" int32_t be_engine_generate(
         cudaMemcpyAsync(e->d_pos_dev, &pinit, 4, cudaMemcpyHostToDevice, e->stream);
         cudaMemcpyAsync(e->d_tok_in, &next_tok, 4, cudaMemcpyHostToDevice, e->stream);
         while (gen < max_new_tokens && pos + 1 < e->opts.max_seq_len) {
-            if (eos_token_id >= 0 && next_tok == eos_token_id) break;
+            if (e->is_eos(next_tok, eos_token_id)) break;
             cudaGraphLaunch(e->decode_exec, e->stream);
             e->cur_launches += e->graph_node_launches;
             ++dec_steps;
@@ -4688,7 +4738,7 @@ extern "C" int32_t be_engine_generate(
         std::vector<int32_t> draft;
         std::vector<int32_t> verify_in;
         while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
-            if (eos_token_id >= 0 && next_tok == eos_token_id) break;
+            if (e->is_eos(next_tok, eos_token_id)) break;
             const uint32_t rem_tok = max_new_tokens - gen;
             const uint32_t ctx_rem = e->opts.max_seq_len - 1u - pos;
             const uint32_t budget  = std::min(rem_tok, ctx_rem);
@@ -4762,12 +4812,12 @@ extern "C" int32_t be_engine_generate(
                         ++accepted;
                         e->df2.note_token(pred);
                         if (gen < max_new_tokens) { out_tokens[gen++] = pred; history.push_back(pred); }
-                        if (eos_token_id >= 0 && pred == eos_token_id) { bonus = pred; hit_eos = true; break; }
+                        if (e->is_eos(pred, eos_token_id)) { bonus = pred; hit_eos = true; break; }
                     } else {
                         bonus = pred;
                         e->df2.note_token(pred);
                         if (gen < max_new_tokens) { out_tokens[gen++] = pred; history.push_back(pred); }
-                        if (eos_token_id >= 0 && pred == eos_token_id) hit_eos = true;
+                        if (e->is_eos(pred, eos_token_id)) hit_eos = true;
                         break;
                     }
                 }
@@ -4840,7 +4890,7 @@ extern "C" int32_t be_engine_generate(
         };
 
         while (gen < max_new_tokens && pos + 1 < e->opts.max_seq_len) {
-            if (eos_token_id >= 0 && next_tok == eos_token_id) break;
+            if (e->is_eos(next_tok, eos_token_id)) break;
             std::vector<int32_t> draft;
             if (history.size() >= 4) {
                 int32_t a = history[history.size() - 3], b = history[history.size() - 2], c = history[history.size() - 1];
@@ -4914,7 +4964,7 @@ extern "C" int32_t be_engine_generate(
                     if (j < K && pred == draft[j]) {
                         ++accepted;
                         if (gen < max_new_tokens) { out_tokens[gen++] = pred; history.push_back(pred); }
-                        if (eos_token_id >= 0 && pred == eos_token_id) { bonus = pred; break; }
+                        if (e->is_eos(pred, eos_token_id)) { bonus = pred; break; }
                     } else {
                         bonus = pred;
                         if (gen < max_new_tokens) { out_tokens[gen++] = pred; history.push_back(pred); }
@@ -4958,7 +5008,7 @@ extern "C" int32_t be_engine_generate(
             cudaMemcpyAsync(e->d_pos_dev, &p0, 4, cudaMemcpyHostToDevice, e->stream);
         }
         while (gen < max_new_tokens && pos + 1 < e->opts.max_seq_len) {
-            if (eos_token_id >= 0 && next_tok == eos_token_id) break;
+            if (e->is_eos(next_tok, eos_token_id)) break;
             cudaMemcpyAsync(e->d_tok_in, &next_tok, 4, cudaMemcpyHostToDevice, e->stream);
             if (use_graph) {
                 if (!e->graph_ready) {
