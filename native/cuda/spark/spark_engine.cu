@@ -4482,15 +4482,15 @@ static bool forward_causal_internal(
                     cudaMemcpy(h_ids, e->d_moe_ids, e->info.top_k * 4, cudaMemcpyDeviceToHost);
                     cudaMemcpy(h_wts, e->d_moe_w, e->info.top_k * 4, cudaMemcpyDeviceToHost);
                     bool moe_q8_ready = false;
-                    if (e->info.top_k > 0u && e->d_xq8 && H <= e->xq8_max_k && gguf_dp4a_ok(L.exp_gate[h_ids[0]])) {
-                        bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(
-                            xm, e->d_xq8, e->d_xsc, e->d_xsum, 1u, H, e->stream, true);
-                        e->cur_launches++;
-                        moe_q8_ready = true;
-                    }
                     for (uint32_t k = 0; k < e->info.top_k; ++k) {
                         int32_t eid = h_ids[k];
                         uint32_t ei = L.exp_gate[eid].N;
+                        if (!moe_q8_ready && e->d_xq8 && H <= e->xq8_max_k && gguf_dp4a_ok(L.exp_gate[eid]) && gguf_dp4a_ok(L.exp_up[eid])) {
+                            bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(
+                                xm, e->d_xq8, e->d_xsc, e->d_xsum, 1u, H, e->stream, true);
+                            e->cur_launches++;
+                            moe_q8_ready = true;
+                        }
                         const bool can_fuse_q4k = moe_q8_ready && (e->mlp_act == 0u) && e->d_act_q8 && (ei <= e->act_q8_max_k) &&
                             (L.exp_gate[eid].kind == MAT_GGUF_Q4_K && L.exp_up[eid].kind == MAT_GGUF_Q4_K) &&
                             !L.exp_gate[eid].d_bias && !L.exp_up[eid].d_bias && ((H & 255u) == 0u) && ((ei & 255u) == 0u);
@@ -4512,18 +4512,16 @@ static bool forward_causal_internal(
                             e->cur_launches++;
                             launch_gguf_dp4a_linear(e, L.exp_down[eid], e->d_act_q8, e->d_act_sc, e->d_act_sum, e->d_o, 1u, true);
                         } else {
-                            if (moe_q8_ready && gguf_dp4a_ok(L.exp_gate[eid])) {
+                            if (moe_q8_ready && gguf_dp4a_ok(L.exp_gate[eid]) && gguf_dp4a_ok(L.exp_up[eid])) {
                                 launch_gguf_dp4a_linear(e, L.exp_gate[eid], e->d_xq8, e->d_xsc, e->d_xsum, e->d_gate, 1u, true);
-                            } else {
-                                run_linear(e, L.exp_gate[eid], xm, e->d_gate, 1u);
-                            }
-                            if (moe_q8_ready && gguf_dp4a_ok(L.exp_up[eid])) {
                                 launch_gguf_dp4a_linear(e, L.exp_up[eid], e->d_xq8, e->d_xsc, e->d_xsum, e->d_up, 1u, true);
                             } else {
+                                run_linear(e, L.exp_gate[eid], xm, e->d_gate, 1u);
                                 run_linear(e, L.exp_up[eid], xm, e->d_up, 1u);
                             }
                             k_eng_mlp_act_f32<<<(ei + 255) / 256, 256, 0, e->stream>>>(e->d_gate, e->d_up, e->d_act, ei, e->mlp_act, 10.0f);
                             run_linear(e, L.exp_down[eid], e->d_act, e->d_o, 1u);
+                            moe_q8_ready = false;  // run_linear quantizes its own input into d_xq8
                         }
                         k_eng_scale_f32<<<(H + 255) / 256, 256, 0, e->stream>>>(e->d_o, h_wts[k], H);
                         k_eng_add_f32<<<(H + 255) / 256, 256, 0, e->stream>>>(e->d_down + static_cast<size_t>(m) * H, e->d_o, H);
