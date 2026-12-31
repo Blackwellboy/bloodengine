@@ -2823,7 +2823,8 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
         df2.conv_kernel_size   = static_cast<uint32_t>(dc->get_i64("conv_kernel_size", 0));
         df2.conv_group_size    = static_cast<uint32_t>(dc->get_i64("conv_group_size", 16));
         df2.selector_rank      = static_cast<uint32_t>(dc->get_i64("selector_rank", 0));
-        df2.selector_top_k     = static_cast<uint32_t>(dc->get_i64("selector_top_k", 16));
+        // The proposal keeps 16 candidates per position, so the selector cannot look at more.
+        df2.selector_top_k     = static_cast<uint32_t>(std::clamp<int64_t>(dc->get_i64("selector_top_k", 16), 1, 16));
         df2.output_mult        = static_cast<float>(dc->get_f64("output_multiplier", 1.0));
         df2.final_softcap      = static_cast<float>(dc->get_f64("final_logit_softcapping", 0.0));
         df2.softcap_after_corr = (dc->get_str("selector_softcap_mode", "") == "after_correction");
@@ -2849,6 +2850,12 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
     if (((n_taps * df2.hidden_size) % ws) != 0u) return false;
     for (uint32_t tid : df2.target_layer_ids) {
         if (tid >= e->info.num_layers) return false;
+    }
+    // Every open position of a proposal starts from this token's embedding.
+    if (df2.mask_token_id < 0 || static_cast<uint32_t>(df2.mask_token_id) >= e->info.vocab_size) {
+        fprintf(stderr, "Spark: skipping optional draft, mask_token_id %d is outside the vocabulary of %u\n",
+                df2.mask_token_id, e->info.vocab_size);
+        return false;
     }
     if (df2.conv_kernel_size > 0u && (df2.conv_group_size == 0u || (df2.hidden_size % df2.conv_group_size) != 0u)) {
         return false;
