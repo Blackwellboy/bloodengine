@@ -2359,9 +2359,10 @@ __global__ __launch_bounds__(128, 3) void k_fp8pf_moe_tc_gu_swiglu_e4m3(
     const uint32_t tile_idx = blockIdx.y;
     if (tile_idx >= *d_num_tiles) return;
 
-    __shared__ __align__(16) uint8_t sA[16][36];
-    __shared__ __align__(16) uint8_t sBG[32][36];
-    __shared__ __align__(16) uint8_t sBU[32][36];
+    // Rows are written 8 bytes at a time, so each must start on an 8-byte boundary.
+    __shared__ __align__(16) uint8_t sA[16][40];
+    __shared__ __align__(16) uint8_t sBG[32][40];
+    __shared__ __align__(16) uint8_t sBU[32][40];
     __shared__ float sSBG[32];
     __shared__ float sSBU[32];
     __shared__ int32_t s_tok[16];
@@ -2480,8 +2481,8 @@ __global__ __launch_bounds__(128, 3) void k_fp8pf_moe_tc_down_e4m3(
     const uint32_t tile_idx = blockIdx.y;
     if (tile_idx >= *d_num_tiles) return;
 
-    __shared__ __align__(16) uint8_t sA[16][36];
-    __shared__ __align__(16) uint8_t sBD[32][36];
+    __shared__ __align__(16) uint8_t sA[16][40];
+    __shared__ __align__(16) uint8_t sBD[32][40];
     __shared__ float sSBD[32];
     __shared__ int32_t s_pair[16];
     __shared__ float   s_scale[16];
