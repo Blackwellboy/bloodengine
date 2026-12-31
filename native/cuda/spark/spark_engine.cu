@@ -5537,6 +5537,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         if (!load_vec_f32(ts, "output_norm.weight", &e->d_final_norm, nullptr, &tot_bytes)) {
             load_vec_f32(ts, "token_embd_norm.weight", &e->d_final_norm, nullptr, &tot_bytes);
         }
+        if (e->embed_tokens.kind == MAT_NONE) throw TensorLoadError{"token_embd.weight"};
+        if (!e->d_final_norm) throw TensorLoadError{"output_norm.weight"};
         if (is_gguf_muse && !e->rmsnorm_unit_offset && e->d_final_norm) {
             if (const TensorEntry* on = ts.get("output_norm.weight")) {
                 std::vector<uint8_t> rn;
@@ -6024,6 +6026,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             ts.require(e->embed_tokens.kind != MAT_NONE, "embed_tokens.");
             ts.require(e->d_final_norm != nullptr, mpref + "norm.weight");
             ts.require(e->d_final_norm != nullptr, mpref + "embedding_norm.weight");
+            // Without an index nothing names what is missing.
+            if (e->embed_tokens.kind == MAT_NONE) throw TensorLoadError{mpref + "embed_tokens.weight"};
+            if (!e->d_final_norm) throw TensorLoadError{mpref + "norm.weight"};
             // The setting can stand outside text_config, and Gemma shares the embeddings without naming it.
             const bool tied = cfg->get_bool("tie_word_embeddings", root_cfg.get_bool("tie_word_embeddings", is_gemma));
             ts.require(tied || has_any_matrix(ts, hpref + "lm_head"), "lm_head.");
