@@ -37,8 +37,10 @@ typedef int32_t (*fn_be_cuda_verify_quant)(uint32_t, uint32_t, uint32_t, be_kern
 typedef int32_t (*fn_be_cuda_verify_dio)(const uint8_t *, size_t, uint64_t, be_kernel_probe_t *);
 typedef int32_t (*fn_be_cuda_bench)(uint32_t, be_kernel_probe_t *);
 
-/* Mirrors spark_engine.h ABI for dlopen-based end-to-end Blood CLI inference */
+/* Mirrors spark_engine.h ABI (BE_SPARK_ENGINE_OPTS_ABI_VERSION == 1) for dlopen Blood CLI inference */
 typedef struct be_eng_opts_abi_t {
+    uint32_t    struct_size;
+    uint32_t    abi_version;
     const char *model_path;
     uint32_t    kv_mode;
     uint32_t    weight_mode;
@@ -275,6 +277,8 @@ int32_t be_spark_run_infer(
 
     be_eng_opts_abi_t opts;
     memset(&opts, 0, sizeof(opts));
+    opts.struct_size = (uint32_t)sizeof(opts);
+    opts.abi_version = 1u;
     opts.model_path = path_c;
     opts.kv_mode = kv_mode;
     opts.weight_mode = weight_mode;

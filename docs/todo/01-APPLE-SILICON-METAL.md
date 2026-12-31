@@ -90,3 +90,15 @@
 11. `mmap` weight copies, `F_RDADVISE` on single-file cache restore, or raising `iogpu.wired_limit_mb` inside RAM.
 12. Standalone `S=1` RMSNorm replacement (`1.00×`), scalar `S=1` TG activation staging (`~1.00×`), synchronous JANGTQ retile (`1.07–1.12×` slower), or custom dense `D=512` NAX attention (`0.85–0.92×`).
 13. Omitting `_fragment_layout` from cache digest or lowering trained MoE `top_k`.
+
+---
+
+## Production M1–M5 Crash-Hardening Invariants (Zero Hot-Path Overhead)
+
+Every Apple Silicon kernel, KV cache, drafter, and chat encoder MUST preserve these invariants without adding per-token overhead:
+
+1. **No Dangling References Across Resizable Containers in `Q8_0` KV Append:** Never return `const T&` into a `std::vector` that may reallocate when materializing non-contiguous `K`/`V` temporaries; always use fixed stack `std::optional<T>` / fixed slots (and Blood's ownership model enforces this at compile time).
+2. **Learned Attention Sinks Safe Under Quantized `Q8_0` / `FP8` KV Cache (`GPTOSS`, `MiMo-V2-Flash`):** Never abort/fatal on sink-bearing layers when quantized KV is enabled; either route sink layers to native floating `AttentionSinkKVCache` (accepting BOTH `BF16` and `FP16` on cache restore) or initialize online softmax directly with `m_max = sinks[qh], l_sum = 1.0f` (`0` extra HBM/register cost).
+3. **Exact Surviving-Context Counting on Multi-Turn Thinking-Drop (`DeepSeek-V4` / `developer` turns):** Never compute `context_len = rendered.len - new_msgs.len` (goes negative if `developer` messages in `new_msgs` are dropped before the last user turn); count surviving indices `idx < context_count` directly during the single filter pass.
+4. **Prompt Token-ID Bounds & Non-Empty Validation Before GPU/DFlash2 Dispatch:** Reject empty prompts and any token ID outside `[0, vocab_size)` once at entry (`< 1 µs` CPU, `0.00%` decode overhead) so GPU embed/drafter kernels never dereference OOB rows.
+5. **Zero-Dimension & Validity Pre-Dispatch Guards:** Validate `M > 0 && N > 0 && K > 0` and non-null Metal/CUDA buffers before custom kernel dispatch so malformed/empty tensors fail cleanly instead of faulting the GPU.

@@ -1717,7 +1717,8 @@ __global__ __launch_bounds__(128, (HD_T <= 128 ? 2 : 1)) void k_spark_tc_flash_p
         }
         __syncthreads();
 
-        if (valid_qh && ((vr0 && kt0 < k_hi0 && kt0 + t_cnt > k_lo0) || (vr1 && kt0 < k_hi1 && kt0 + t_cnt > k_lo1))) {
+        const bool lane_active = (vr0 && kt0 < k_hi0 && kt0 + t_cnt > k_lo0) || (vr1 && kt0 < k_hi1 && kt0 + t_cnt > k_lo1);
+        if (valid_qh && __any_sync(0xffffffffu, lane_active)) {
             float sc[KN_CNT][4];
             #pragma unroll
             for (int kn = 0; kn < KN_CNT; ++kn) {

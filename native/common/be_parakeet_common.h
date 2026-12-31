@@ -177,35 +177,41 @@ static inline void be_parakeet_slaney_mel128(
     out_frames = T;
     out_valid_frames = T_valid;
 
-    constexpr double kPi = 3.14159265358979323846;
-    float win[400];
-    for (uint32_t i = 0; i < 400u; ++i) {
-        win[i] = static_cast<float>(0.5 - 0.5 * cos(2.0 * kPi * static_cast<double>(i) / 399.0));
-    }
-
-    /* Slaney Mel Filterbank [128, 257] */
-    auto hz_to_mel = [](double f) -> double {
-        return (f < 1000.0) ? (3.0 * f / 200.0) : (15.0 + 27.0 * log(f / 1000.0) / log(6.4));
-    };
-    auto mel_to_hz = [](double m) -> double {
-        return (m < 15.0) ? (200.0 * m / 3.0) : (1000.0 * pow(6.4, (m - 15.0) / 27.0));
-    };
-    const double m_max = hz_to_mel(8000.0);
-    double edges[130];
-    for (uint32_t i = 0; i < 130u; ++i) edges[i] = mel_to_hz(m_max * static_cast<double>(i) / 129.0);
-
-    std::vector<float> fb(128u * 257u, 0.0f);
-    for (uint32_t b = 0; b < 128u; ++b) {
-        const double el = edges[b], ec = edges[b + 1], er = edges[b + 2];
-        const double enorm = 2.0 / (er - el);
-        for (uint32_t k = 0; k <= 256u; ++k) {
-            const double fk = 16000.0 * static_cast<double>(k) / 512.0;
-            const double up = (ec > el) ? ((fk - el) / (ec - el)) : 0.0;
-            const double dn = (er > ec) ? ((er - fk) / (er - ec)) : 0.0;
-            const double tri = std::max(0.0, std::min(up, dn));
-            fb[b * 257u + k] = static_cast<float>(tri * enorm);
+    /* Cached 400-pt Hann window & 128x257 Slaney Mel Filterbank (computed once per process) */
+    struct MelCache {
+        float win[400];
+        float fb[128u * 257u];
+        MelCache() {
+            constexpr double kPi = 3.14159265358979323846;
+            for (uint32_t i = 0; i < 400u; ++i) {
+                win[i] = static_cast<float>(0.5 - 0.5 * cos(2.0 * kPi * static_cast<double>(i) / 399.0));
+            }
+            auto hz_to_mel = [](double f) -> double {
+                return (f < 1000.0) ? (3.0 * f / 200.0) : (15.0 + 27.0 * log(f / 1000.0) / log(6.4));
+            };
+            auto mel_to_hz = [](double m) -> double {
+                return (m < 15.0) ? (200.0 * m / 3.0) : (1000.0 * pow(6.4, (m - 15.0) / 27.0));
+            };
+            const double m_max = hz_to_mel(8000.0);
+            double edges[130];
+            for (uint32_t i = 0; i < 130u; ++i) edges[i] = mel_to_hz(m_max * static_cast<double>(i) / 129.0);
+            memset(fb, 0, sizeof(fb));
+            for (uint32_t b = 0; b < 128u; ++b) {
+                const double el = edges[b], ec = edges[b + 1], er = edges[b + 2];
+                const double enorm = 2.0 / (er - el);
+                for (uint32_t k = 0; k <= 256u; ++k) {
+                    const double fk = 16000.0 * static_cast<double>(k) / 512.0;
+                    const double up = (ec > el) ? ((fk - el) / (ec - el)) : 0.0;
+                    const double dn = (er > ec) ? ((er - fk) / (er - ec)) : 0.0;
+                    const double tri = std::max(0.0, std::min(up, dn));
+                    fb[b * 257u + k] = static_cast<float>(tri * enorm);
+                }
+            }
         }
-    }
+    };
+    static const MelCache kMel;
+    const float* win = kMel.win;
+    const float* fb = kMel.fb;
 
     out_mel.assign(static_cast<size_t>(T) * 128u, 0.0f);
     const float log_guard = ldexpf(1.0f, -24);

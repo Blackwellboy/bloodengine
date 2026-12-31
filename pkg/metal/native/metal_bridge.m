@@ -1691,13 +1691,18 @@ int32_t be_metal_ext_op_verify(uint32_t op_id, be_kernel_probe_t *out_probe)
             int ends_p = 0;
             uint32_t gen = parse_apple_gpu_gen(arch, &ends_p);
             if (gen < 17u || ends_p) { out_probe->status = BE_ERR_UNAVAILABLE; return BE_ERR_UNAVAILABLE; }
-            MTLCompileOptions *opt4 = [[MTLCompileOptions alloc] init];
-            opt4.languageVersion = (MTLLanguageVersion)0x40000;
-            NSError *err = nil;
-            id<MTLLibrary> lib4 = [ctx->device newLibraryWithSource:kM5NaxMetalMSL options:opt4 error:&err];
-            if (!lib4) { out_probe->status = BE_ERR_COMPILE_FAILED; return BE_ERR_COMPILE_FAILED; }
-            id<MTLComputePipelineState> pso = make_pso(ctx->device, lib4, @"be_ext_m5_nax_int8");
-            if (!pso) { out_probe->status = BE_ERR_COMPILE_FAILED; return BE_ERR_COMPILE_FAILED; }
+            static id<MTLLibrary> nax_lib = nil;
+            static id<MTLComputePipelineState> nax_pso = nil;
+            static dispatch_once_t nax_once;
+            dispatch_once(&nax_once, ^{
+                MTLCompileOptions *opt4 = [[MTLCompileOptions alloc] init];
+                opt4.languageVersion = (MTLLanguageVersion)0x40000;
+                NSError *err = nil;
+                nax_lib = [ctx->device newLibraryWithSource:kM5NaxMetalMSL options:opt4 error:&err];
+                if (nax_lib) nax_pso = make_pso(ctx->device, nax_lib, @"be_ext_m5_nax_int8");
+            });
+            if (!nax_lib || !nax_pso) { out_probe->status = BE_ERR_COMPILE_FAILED; return BE_ERR_COMPILE_FAILED; }
+            id<MTLComputePipelineState> pso = nax_pso;
             const uint32_t M = 64, N = 64, K = 128;
             id<MTLBuffer> bA = [ctx->device newBufferWithLength:M*K options:MTLResourceStorageModeShared];
             id<MTLBuffer> bB = [ctx->device newBufferWithLength:N*K options:MTLResourceStorageModeShared];
@@ -1739,7 +1744,10 @@ int32_t be_metal_ext_op_verify(uint32_t op_id, be_kernel_probe_t *out_probe)
         if (!ext_lib) { out_probe->status = BE_ERR_COMPILE_FAILED; return BE_ERR_COMPILE_FAILED; }
 
         if (op_id == 1u) {
-            id<MTLComputePipelineState> pso = make_pso(ctx->device, ext_lib, @"be_ext_m3_half8x8");
+            static id<MTLComputePipelineState> m3_pso = nil;
+            static dispatch_once_t m3_once;
+            dispatch_once(&m3_once, ^{ m3_pso = make_pso(ctx->device, ext_lib, @"be_ext_m3_half8x8"); });
+            id<MTLComputePipelineState> pso = m3_pso;
             if (!pso) { out_probe->status = BE_ERR_COMPILE_FAILED; return BE_ERR_COMPILE_FAILED; }
             const uint32_t M = 64, N = 64, K = 128;
             id<MTLBuffer> bA = [ctx->device newBufferWithLength:M*K*2 options:MTLResourceStorageModeShared];

@@ -1245,12 +1245,18 @@ extern "C" void be_roce_close(be_roce_comm_t *c) {
 extern "C" int32_t be_roce_allreduce_bf16(be_roce_comm_t *c, void *d_buf, size_t elems, void *cuda_stream) {
     if (!c) return BE_ERR_INVALID_ARG;
     if (c->world_size <= 1u || elems == 0) return BE_OK;
-    const size_t nbytes = elems * sizeof(uint16_t);
-    if (nbytes > c->buf_bytes) return BE_ERR_INVALID_ARG;
     if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
         return BE_ERR_COMM_FAILED;
     }
-    be_roce_launch_allreduce_bf16_zerosync(c->d_ctx, d_buf, elems, static_cast<cudaStream_t>(cuda_stream));
+    const size_t max_elems = (c->buf_bytes / sizeof(uint16_t)) & ~7ULL;
+    if (max_elems == 0) return BE_ERR_INVALID_ARG;
+    uint16_t *p = static_cast<uint16_t*>(d_buf);
+    size_t off = 0;
+    while (off < elems) {
+        const size_t chunk = std::min(max_elems, elems - off);
+        be_roce_launch_allreduce_bf16_zerosync(c->d_ctx, p + off, chunk, static_cast<cudaStream_t>(cuda_stream));
+        off += chunk;
+    }
     return BE_OK;
 }
 

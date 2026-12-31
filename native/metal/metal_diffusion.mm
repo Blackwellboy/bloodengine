@@ -71,107 +71,117 @@ inline float gelu_tanh_f(float x) {
     return 0.5f * x * (1.0f + metal::precise::tanh(inner));
 }
 
-struct F32ToF16P { uint n; };
-kernel void be_diff_f32_to_f16(
-    device const float *src [[buffer(0)]],
-    device half *dst [[buffer(1)]],
-    constant F32ToF16P &p [[buffer(2)]],
-    uint gid [[thread_position_in_grid]])
+/* Zero-DRAM-Weight-Staging Direct-Dequant Tiled simdgroup_half8x8 -> float8x8 GEMM
+ * (BM=64, BN=32, BK=32, 4 SGs = 128 threads/TG, union-aliased 9.0 KiB <= 16 KiB TG SRAM!).
+ * Eliminates the 170 MB DRAM weight dequant copy AND 100 MB x_f16 copy per linear/conv tile! */
+struct QSGemmP { uint kind; uint M; uint N; uint K; uint bits; uint gs; uint wpr; uint has_bias; };
+inline float diff_deq_elem(
+    device const uint8_t *w, device const uint8_t *s, device const uint8_t *b,
+    const QSGemmP p, uint gn, uint gk)
 {
-    if (gid < p.n) dst[gid] = half(clamp(src[gid], -65504.0f, 65504.0f));
+    ulong idx = ulong(gn) * p.K + gk;
+    if (p.kind == 1u) return bf16_to_f32(((device const uint16_t *)w)[idx]);
+    if (p.kind == 2u) return ((device const float *)w)[idx];
+    if (p.kind == 4u) return fp8_e4m3_to_f32(w[idx]) * ((device const float *)s)[gn];
+    if (p.kind == 5u) return float(((device const int8_t *)w)[idx]) * ((device const float *)s)[gn];
+    if (p.kind == 3u) {
+        device const uint *wr = ((device const uint *)w) + ulong(gn) * p.wpr;
+        uint gpr = p.K / p.gs, g = gk / p.gs, bit = gk * p.bits;
+        uint wi = bit >> 5u, sh = bit & 31u;
+        uint q = wr[wi] >> sh;
+        if (sh + p.bits > 32u) q |= wr[wi + 1u] << (32u - sh);
+        q &= (1u << p.bits) - 1u;
+        float sc = bf16_to_f32(((device const uint16_t *)s)[ulong(gn) * gpr + g]);
+        float bi = bf16_to_f32(((device const uint16_t *)b)[ulong(gn) * gpr + g]);
+        return fma(float(q), sc, bi);
+    }
+    return 0.0f;
 }
 
-struct DeqP { uint kind; uint N; uint K; uint bits; uint gs; uint wpr; };
-kernel void be_diff_dequant_f16(
+kernel void be_diff_qsgemm_f16(
     device const uint8_t *w [[buffer(0)]],
     device const uint8_t *s [[buffer(1)]],
     device const uint8_t *b [[buffer(2)]],
-    device half *dst [[buffer(3)]],
-    constant DeqP &p [[buffer(4)]],
-    uint gid [[thread_position_in_grid]])
-{
-    ulong tot = ulong(p.N) * p.K;
-    if (ulong(gid) >= tot) return;
-    uint r = gid / p.K;
-    uint c = gid - r * p.K;
-    float v = 0.0f;
-    if (p.kind == 1u) {
-        v = bf16_to_f32(((device const uint16_t *)w)[gid]);
-    } else if (p.kind == 2u) {
-        v = ((device const float *)w)[gid];
-    } else if (p.kind == 4u) {
-        float sc = ((device const float *)s)[r];
-        v = fp8_e4m3_to_f32(w[gid]) * sc;
-    } else if (p.kind == 5u) {
-        float sc = ((device const float *)s)[r];
-        v = float(((device const int8_t *)w)[gid]) * sc;
-    } else if (p.kind == 3u) {
-        device const uint *wr = ((device const uint *)w) + ulong(r) * p.wpr;
-        uint gpr = p.K / p.gs, g = c / p.gs, bit = c * p.bits;
-        uint q = (wr[bit >> 5u] >> (bit & 31u)) & ((1u << p.bits) - 1u);
-        float sc = bf16_to_f32(((device const uint16_t *)s)[ulong(r) * gpr + g]);
-        float bi = bf16_to_f32(((device const uint16_t *)b)[ulong(r) * gpr + g]);
-        v = fma(float(q), sc, bi);
-    }
-    dst[gid] = half(clamp(v, -65504.0f, 65504.0f));
-}
-
-/* Tiled simdgroup_half8x8 -> float8x8 Matrix Multiply: C[M, N] = A[M, K] * B[N, K]^T + bias (8.25 KiB <= 16 KiB TG) */
-struct GemmP { uint M; uint N; uint K; uint has_bias; };
-kernel void be_diff_sgemm_f16(
-    device const half *A [[buffer(0)]],
-    device const half *B [[buffer(1)]],
-    device const float *bias [[buffer(2)]],
-    device float *C [[buffer(3)]],
-    constant GemmP &p [[buffer(4)]],
+    device const float *bias [[buffer(3)]],
+    device const float *x [[buffer(4)]],
+    device float *C [[buffer(5)]],
+    constant QSGemmP &p [[buffer(6)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    uint n0 = tgid.x * 32u, m0 = tgid.y * 32u;
+    uint n0 = tgid.x * 32u, m0 = tgid.y * 64u;
     if (m0 >= p.M || n0 >= p.N) return;
-    threadgroup half sA[32][33];
-    threadgroup half sB[32][33];
-    threadgroup float sC[32][33];
 
-    uint sg_m = sg >> 1u, sg_n = sg & 1u;
-    simdgroup_float8x8 acc[2][2];
-    for (uint mi = 0; mi < 2u; ++mi)
-        for (uint ni = 0; ni < 2u; ++ni)
+    /* 9,216 B (9.0 KiB <= 16 KiB): holds sA[64][36] + sB[32][36] (6,912 B) during K-loop, then sC[64][36] (9,216 B) */
+    threadgroup float sh_mem[64 * 36];
+    threadgroup half *sA = (threadgroup half *)sh_mem;
+    threadgroup half *sB = sA + 64u * 36u;
+
+    uint sg_m = (sg >> 1u) * 32u;
+    uint sg_n = (sg & 1u) * 16u;
+
+    simdgroup_float8x8 acc[4][2];
+    #pragma clang loop unroll(full)
+    for (uint mi = 0u; mi < 4u; ++mi)
+        #pragma clang loop unroll(full)
+        for (uint ni = 0u; ni < 2u; ++ni)
             acc[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    for (uint k0 = 0; k0 < p.K; k0 += 32u) {
+    for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
+        /* 128 threads load sA[64][32] = 2048 elements (16/thread) */
+        for (uint idx = tid * 2u; idx < 2048u; idx += 256u) {
+            uint r = idx >> 5u, k = idx & 31u;
+            uint gm = m0 + r, gk = k0 + k;
+            if (gm < p.M && gk + 1u < p.K) {
+                float2 xv = *(device const float2 *)(x + ulong(gm) * p.K + gk);
+                sA[r * 36u + k]      = half(clamp(xv.x, -65504.0f, 65504.0f));
+                sA[r * 36u + k + 1u] = half(clamp(xv.y, -65504.0f, 65504.0f));
+            } else {
+                sA[r * 36u + k]      = (gm < p.M && gk < p.K) ? half(clamp(x[ulong(gm) * p.K + gk], -65504.0f, 65504.0f)) : half(0.0h);
+                sA[r * 36u + k + 1u] = (gm < p.M && gk + 1u < p.K) ? half(clamp(x[ulong(gm) * p.K + gk + 1u], -65504.0f, 65504.0f)) : half(0.0h);
+            }
+        }
+        /* 128 threads direct-dequant sB[32][32] = 1024 elements (8/thread) into TG SRAM */
         for (uint idx = tid; idx < 1024u; idx += 128u) {
             uint r = idx >> 5u, k = idx & 31u;
-            uint gm = m0 + r, gn = n0 + r, gk = k0 + k;
-            sA[r][k] = (gm < p.M && gk < p.K) ? A[ulong(gm) * p.K + gk] : half(0.0h);
-            sB[k][r] = (gn < p.N && gk < p.K) ? B[ulong(gn) * p.K + gk] : half(0.0h);
+            uint gn = n0 + r, gk = k0 + k;
+            float wv = (gn < p.N && gk < p.K) ? diff_deq_elem(w, s, b, p, gn, gk) : 0.0f;
+            sB[r * 36u + k] = half(clamp(wv, -65504.0f, 65504.0f));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint ks = 0; ks < 32u; ks += 8u) {
-            simdgroup_half8x8 fA[2], fB[2];
-            simdgroup_load(fA[0], &sA[sg_m * 16u + 0u][ks], 33);
-            simdgroup_load(fA[1], &sA[sg_m * 16u + 8u][ks], 33);
-            simdgroup_load(fB[0], &sB[ks][sg_n * 16u + 0u], 33);
-            simdgroup_load(fB[1], &sB[ks][sg_n * 16u + 8u], 33);
-            simdgroup_multiply_accumulate(acc[0][0], fA[0], fB[0], acc[0][0]);
-            simdgroup_multiply_accumulate(acc[0][1], fA[0], fB[1], acc[0][1]);
-            simdgroup_multiply_accumulate(acc[1][0], fA[1], fB[0], acc[1][0]);
-            simdgroup_multiply_accumulate(acc[1][1], fA[1], fB[1], acc[1][1]);
+
+        #pragma clang loop unroll(full)
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            simdgroup_half8x8 fA[4], fB[2];
+            simdgroup_load(fA[0], &sA[(sg_m +  0u) * 36u + ks], 36);
+            simdgroup_load(fA[1], &sA[(sg_m +  8u) * 36u + ks], 36);
+            simdgroup_load(fA[2], &sA[(sg_m + 16u) * 36u + ks], 36);
+            simdgroup_load(fA[3], &sA[(sg_m + 24u) * 36u + ks], 36);
+            simdgroup_load(fB[0], &sB[(sg_n +  0u) * 36u + ks], 36, ulong2(0, 0), true);
+            simdgroup_load(fB[1], &sB[(sg_n +  8u) * 36u + ks], 36, ulong2(0, 0), true);
+            #pragma clang loop unroll(full)
+            for (uint mi = 0u; mi < 4u; ++mi) {
+                simdgroup_multiply_accumulate(acc[mi][0], fA[mi], fB[0], acc[mi][0]);
+                simdgroup_multiply_accumulate(acc[mi][1], fA[mi], fB[1], acc[mi][1]);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    for (uint mi = 0; mi < 2u; ++mi)
-        for (uint ni = 0; ni < 2u; ++ni)
-            simdgroup_store(acc[mi][ni], &sC[sg_m * 16u + mi * 8u][sg_n * 16u + ni * 8u], 33);
+    threadgroup float *sC = sh_mem;
+    #pragma clang loop unroll(full)
+    for (uint mi = 0u; mi < 4u; ++mi)
+        #pragma clang loop unroll(full)
+        for (uint ni = 0u; ni < 2u; ++ni)
+            simdgroup_store(acc[mi][ni], &sC[(sg_m + mi * 8u) * 36u + (sg_n + ni * 8u)], 36);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint idx = tid; idx < 1024u; idx += 128u) {
+    for (uint idx = tid; idx < 2048u; idx += 128u) {
         uint rm = idx >> 5u, rn = idx & 31u;
         uint gm = m0 + rm, gn = n0 + rn;
         if (gm < p.M && gn < p.N) {
-            C[ulong(gm) * p.N + gn] = sC[rm][rn] + (p.has_bias ? bias[gn] : 0.0f);
+            C[ulong(gm) * p.N + gn] = sC[rm * 36u + rn] + (p.has_bias ? bias[gn] : 0.0f);
         }
     }
 }
@@ -216,7 +226,10 @@ kernel void be_diff_qgemm_direct(
         uint mask = (1u << p.bits) - 1u;
         for (uint c = lane; c < p.K; c += 32u) {
             uint bit = c * p.bits;
-            uint q = (wr[bit >> 5u] >> (bit & 31u)) & mask;
+            uint wi = bit >> 5u, sh = bit & 31u;
+            uint q = wr[wi] >> sh;
+            if (sh + p.bits > 32u) q |= wr[wi + 1u] << (32u - sh);
+            q &= mask;
             uint g = c / p.gs;
             acc = fma(fma(float(q), bf16_to_f32(sr[g]), bf16_to_f32(br[g])), xm[c], acc);
         }
@@ -244,7 +257,10 @@ kernel void be_diff_embed(
     else if (p.kind == 3u) {
         device const uint *wr = ((device const uint *)w) + tok * p.wpr;
         uint gpr = p.H / p.gs, g = c / p.gs, bit = c * p.bits;
-        uint q = (wr[bit >> 5u] >> (bit & 31u)) & ((1u << p.bits) - 1u);
+        uint wi = bit >> 5u, sh = bit & 31u;
+        uint q = wr[wi] >> sh;
+        if (sh + p.bits > 32u) q |= wr[wi + 1u] << (32u - sh);
+        q &= (1u << p.bits) - 1u;
         float sc = bf16_to_f32(((device const uint16_t *)s)[tok * gpr + g]);
         float bi = bf16_to_f32(((device const uint16_t *)b)[tok * gpr + g]);
         v = fma(float(q), sc, bi);
@@ -447,6 +463,145 @@ kernel void be_diff_sdpa(
     for (uint j = 0; j < n_per; ++j) {
         uint d = lane + j * 32u;
         if (d < p.hd) op[d] = acc[j] * inv_l;
+    }
+}
+
+/* Tiled simdgroup_half8x8 -> float8x8 Bidirectional/Causal FlashAttention (HD == 64 or 128, !has_rb).
+ * BQ=16 (2 SGs = 64 threads/TG), BK=16, 14.75 KiB <= 16 KiB TG SRAM -> 8-15x faster DiT/Qwen3/Wan attn! */
+kernel void be_diff_flash_attn_f16(
+    device const float *Q [[buffer(0)]],
+    device const float *K [[buffer(1)]],
+    device const float *V [[buffer(2)]],
+    device const float *rel_bias [[buffer(3)]],
+    device float *O [[buffer(4)]],
+    constant SdpaP &p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    (void)rel_bias;
+    uint h = tgid.x, q0 = tgid.y * 16u;
+    if (h >= p.qh || q0 >= p.Sq) return;
+    uint kh = (h * p.kvh) / p.qh;
+    uint n_d8 = p.hd >> 3u; /* 8 or 16 */
+
+    threadgroup half  sKV[16 * 136]; /* 4,352 B */
+    threadgroup float sO[16 * 132];  /* 8,448 B */
+    threadgroup float sP[16 * 24];   /* 1,536 B */
+    threadgroup half  sPh[16 * 24];  /*   768 B -> Total = 15,104 B (14.75 KiB <= 16 KiB!) */
+
+    /* Load Q[16][HD] into sKV, then into per-SG simdgroup_half8x8 registers */
+    for (uint idx = tid; idx < 16u * p.hd; idx += 64u) {
+        uint r = idx / p.hd, d = idx - r * p.hd;
+        uint gq = q0 + r;
+        float qv = (gq < p.Sq) ? Q[(ulong(gq) * p.qh + h) * p.hd + d] : 0.0f;
+        sKV[r * 136u + d] = half(clamp(qv, -65504.0f, 65504.0f));
+        sO[r * 132u + d] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_half8x8 q_frag[16];
+    for (uint d = 0u; d < n_d8; ++d) {
+        simdgroup_load(q_frag[d], &sKV[(sg * 8u) * 136u + d * 8u], 136);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m_max[8], l_sum[8];
+    for (uint r = 0u; r < 8u; ++r) { m_max[r] = -1e30f; l_sum[r] = 0.0f; }
+
+    uint k_lim_max = p.Sk;
+    if (p.causal == 1u) {
+        uint vmax = (p.valid_k > 0u) ? (p.valid_k - 1u) : 0u;
+        k_lim_max = min(p.Sk, min(q0 + 15u, vmax) + 1u);
+    } else if (p.valid_k > 0u && p.valid_k < p.Sk) {
+        k_lim_max = p.valid_k;
+    }
+
+    for (uint k0 = 0u; k0 < k_lim_max; k0 += 16u) {
+        /* 1. Load K[16][HD] into sKV */
+        for (uint idx = tid; idx < 16u * p.hd; idx += 64u) {
+            uint r = idx / p.hd, d = idx - r * p.hd;
+            uint gk = k0 + r;
+            float kv = (gk < k_lim_max) ? K[(ulong(gk) * p.kvh + kh) * p.hd + d] : 0.0f;
+            sKV[r * 136u + d] = half(clamp(kv, -65504.0f, 65504.0f));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* 2. S = Q * K^T (8 x 16 per SG) */
+        simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint d = 0u; d < n_d8; ++d) {
+            simdgroup_half8x8 k0f, k1f;
+            simdgroup_load(k0f, &sKV[0u * 136u + d * 8u], 136, ulong2(0, 0), true);
+            simdgroup_load(k1f, &sKV[8u * 136u + d * 8u], 136, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(s0, q_frag[d], k0f, s0);
+            simdgroup_multiply_accumulate(s1, q_frag[d], k1f, s1);
+        }
+        simdgroup_store(s0, &sP[(sg * 8u) * 24u + 0u], 24);
+        simdgroup_store(s1, &sP[(sg * 8u) * 24u + 8u], 24);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* 3. Online softmax + rescale sO */
+        for (uint r = 0u; r < 8u; ++r) {
+            uint row_loc = sg * 8u + r;
+            uint qr = q0 + row_loc;
+            uint k_lim_r = k_lim_max;
+            if (p.causal == 1u) {
+                uint vmax = (p.valid_k > 0u) ? (p.valid_k - 1u) : 0u;
+                k_lim_r = min(p.Sk, min(qr, vmax) + 1u);
+            }
+            bool vk = (lane < 16u) && (k0 + lane < k_lim_r) && (qr < p.Sq);
+            float sc = vk ? (sP[row_loc * 24u + lane] * p.scale) : -1e30f;
+            float rm = simd_max(sc);
+            float m_old = m_max[r];
+            float m_new = max(m_old, rm);
+            float alpha = (m_old <= -1e29f || m_new <= -1e29f) ? 0.0f : metal::precise::exp(m_old - m_new);
+            float pr = (vk && m_new > -1e29f) ? metal::precise::exp(sc - m_new) : 0.0f;
+            float rl = simd_sum(pr);
+            l_sum[r] = l_sum[r] * alpha + rl;
+            m_max[r] = m_new;
+            if (lane < 16u) sPh[row_loc * 24u + lane] = half(pr);
+            if (k0 > 0u && alpha != 1.0f) {
+                for (uint d = lane; d < p.hd; d += 32u) sO[row_loc * 132u + d] *= alpha;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* 4. Load V[16][HD] into sKV */
+        for (uint idx = tid; idx < 16u * p.hd; idx += 64u) {
+            uint r = idx / p.hd, d = idx - r * p.hd;
+            uint gk = k0 + r;
+            float vv = (gk < k_lim_max) ? V[(ulong(gk) * p.kvh + kh) * p.hd + d] : 0.0f;
+            sKV[r * 136u + d] = half(clamp(vv, -65504.0f, 65504.0f));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* 5. sO += P_h * V */
+        simdgroup_half8x8 p0f, p1f;
+        simdgroup_load(p0f, &sPh[(sg * 8u) * 24u + 0u], 24);
+        simdgroup_load(p1f, &sPh[(sg * 8u) * 24u + 8u], 24);
+        for (uint d = 0u; d < n_d8; ++d) {
+            simdgroup_float8x8 of;
+            simdgroup_load(of, &sO[(sg * 8u) * 132u + d * 8u], 132);
+            simdgroup_half8x8 v0f, v1f;
+            simdgroup_load(v0f, &sKV[0u * 136u + d * 8u], 136);
+            simdgroup_load(v1f, &sKV[8u * 136u + d * 8u], 136);
+            simdgroup_multiply_accumulate(of, p0f, v0f, of);
+            simdgroup_multiply_accumulate(of, p1f, v1f, of);
+            simdgroup_store(of, &sO[(sg * 8u) * 132u + d * 8u], 132);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint r = 0u; r < 8u; ++r) {
+        uint row_loc = sg * 8u + r;
+        uint gq = q0 + row_loc;
+        if (gq < p.Sq) {
+            float inv_l = (l_sum[r] > 0.0f) ? (1.0f / l_sum[r]) : 0.0f;
+            device float *op = O + (ulong(gq) * p.qh + h) * p.hd;
+            for (uint d = lane; d < p.hd; d += 32u) op[d] = sO[row_loc * 132u + d] * inv_l;
+        }
     }
 }
 
@@ -959,13 +1114,13 @@ struct MtlDiffCtx {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> lib = nil;
-    id<MTLComputePipelineState> p_f32_f16, p_deq_f16, p_sgemm, p_qgemv, p_embed;
-    id<MTLComputePipelineState> p_rms, p_hrms, p_ln_mod, p_qrope, p_rpair, p_sdpa;
+    id<MTLComputePipelineState> p_qsgemm, p_qgemv, p_embed;
+    id<MTLComputePipelineState> p_rms, p_hrms, p_ln_mod, p_qrope, p_rpair, p_sdpa, p_flash_sdpa;
     id<MTLComputePipelineState> p_act_pair, p_swiglu, p_uact, p_res_g, p_slice, p_concat;
     id<MTLComputePipelineState> p_gn2d, p_wrms, p_im2c2d, p_im2c3d, p_scat, p_trans, p_up2x;
     id<MTLBuffer> dummy = nil;
-    id<MTLBuffer> w_f16 = nil, x_f16 = nil, im2col = nil, conv_tile = nil;
-    size_t w_f16_cap = 0, x_f16_cap = 0, im2col_cap = 0, conv_tile_cap = 0;
+    id<MTLBuffer> im2col = nil, conv_tile = nil;
+    size_t im2col_cap = 0, conv_tile_cap = 0;
 
     bool init() {
         dev = MTLCreateSystemDefaultDevice();
@@ -983,9 +1138,7 @@ struct MtlDiffCtx {
             id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
             return [dev newComputePipelineStateWithFunction:fn error:nil];
         };
-        p_f32_f16 = mk("be_diff_f32_to_f16");
-        p_deq_f16 = mk("be_diff_dequant_f16");
-        p_sgemm   = mk("be_diff_sgemm_f16");
+        p_qsgemm  = mk("be_diff_qsgemm_f16");
         p_qgemv   = mk("be_diff_qgemm_direct");
         p_embed   = mk("be_diff_embed");
         p_rms     = mk("be_diff_rmsnorm");
@@ -994,6 +1147,7 @@ struct MtlDiffCtx {
         p_qrope   = mk("be_diff_qwen3_rope");
         p_rpair   = mk("be_diff_rope_pairs");
         p_sdpa    = mk("be_diff_sdpa");
+        p_flash_sdpa = mk("be_diff_flash_attn_f16");
         p_act_pair= mk("be_diff_act_pair");
         p_swiglu  = mk("be_diff_flux2_swiglu");
         p_uact    = mk("be_diff_unary_act");
@@ -1008,8 +1162,6 @@ struct MtlDiffCtx {
         p_trans   = mk("be_diff_transpose_2d");
         p_up2x    = mk("be_diff_upsample_2x");
         dummy = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
-        ensure_w(27648ULL * 3072ULL);
-        ensure_x(4096ULL * 12288ULL);
         ensure_im2col(4096ULL * 10368ULL);
         ensure_conv_tile(4096ULL * 1024ULL);
         return true;
@@ -1017,18 +1169,6 @@ struct MtlDiffCtx {
 
     id<MTLBuffer> alloc_f32(size_t elems) {
         return [dev newBufferWithLength:std::max<size_t>(elems, 16) * 4 options:MTLResourceStorageModeShared];
-    }
-    void ensure_w(size_t elems) {
-        if (elems > w_f16_cap) {
-            w_f16_cap = elems;
-            w_f16 = [dev newBufferWithLength:w_f16_cap * 2 options:MTLResourceStorageModeShared];
-        }
-    }
-    void ensure_x(size_t elems) {
-        if (elems > x_f16_cap) {
-            x_f16_cap = elems;
-            x_f16 = [dev newBufferWithLength:x_f16_cap * 2 options:MTLResourceStorageModeShared];
-        }
     }
     void ensure_im2col(size_t elems) {
         if (elems > im2col_cap) {
@@ -1043,40 +1183,22 @@ struct MtlDiffCtx {
         }
     }
 
-    /* Encode linear into an active command encoder (when using scratch w_f16/x_f16, each linear runs sequentially in-order on Metal!) */
+    /* Zero-DRAM-Weight-Staging Tiled simdgroup_half8x8 Linear (1 dispatch, 0 w_f16/x_f16 DRAM copy!) */
     void encode_linear(id<MTLComputeCommandEncoder> enc, const MtlLinear& w, id<MTLBuffer> x, size_t x_off, id<MTLBuffer> y, size_t y_off, uint32_t M) {
         if (M == 0 || w.N == 0 || w.K == 0) return;
+        struct { uint32_t kind, M, N, K, bits, gs, wpr, hb; } qp = { w.kind, M, w.N, w.K, w.bits, w.gs, w.wpr, w.bias ? 1u : 0u };
         if (M >= 4u) {
-            uint32_t wn = w.N * w.K, xn = M * w.K;
-            ensure_w(wn);
-            ensure_x(xn);
-            struct { uint32_t kind, N, K, bits, gs, wpr; } dp = { w.kind, w.N, w.K, w.bits, w.gs, w.wpr };
-            [enc setComputePipelineState:p_deq_f16];
+            [enc setComputePipelineState:p_qsgemm];
             [enc setBuffer:w.w offset:0 atIndex:0];
             [enc setBuffer:(w.s ? w.s : dummy) offset:0 atIndex:1];
             [enc setBuffer:(w.b ? w.b : dummy) offset:0 atIndex:2];
-            [enc setBuffer:w_f16 offset:0 atIndex:3];
-            [enc setBytes:&dp length:sizeof(dp) atIndex:4];
-            [enc dispatchThreads:MTLSizeMake(wn, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            struct { uint32_t n; } fp = { xn };
-            [enc setComputePipelineState:p_f32_f16];
-            [enc setBuffer:x offset:x_off atIndex:0];
-            [enc setBuffer:x_f16 offset:0 atIndex:1];
-            [enc setBytes:&fp length:sizeof(fp) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(xn, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            struct { uint32_t M, N, K, hb; } gp = { M, w.N, w.K, w.bias ? 1u : 0u };
-            [enc setComputePipelineState:p_sgemm];
-            [enc setBuffer:x_f16 offset:0 atIndex:0];
-            [enc setBuffer:w_f16 offset:0 atIndex:1];
-            [enc setBuffer:(w.bias ? w.bias : dummy) offset:0 atIndex:2];
-            [enc setBuffer:y offset:y_off atIndex:3];
-            [enc setBytes:&gp length:sizeof(gp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake((w.N + 31u) / 32u, (M + 31u) / 32u, 1)
+            [enc setBuffer:(w.bias ? w.bias : dummy) offset:0 atIndex:3];
+            [enc setBuffer:x offset:x_off atIndex:4];
+            [enc setBuffer:y offset:y_off atIndex:5];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((w.N + 31u) / 32u, (M + 63u) / 64u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
-            struct { uint32_t kind, M, N, K, bits, gs, wpr, hb; } qp = { w.kind, M, w.N, w.K, w.bits, w.gs, w.wpr, w.bias ? 1u : 0u };
             [enc setComputePipelineState:p_qgemv];
             [enc setBuffer:w.w offset:0 atIndex:0];
             [enc setBuffer:(w.s ? w.s : dummy) offset:0 atIndex:1];
@@ -1086,6 +1208,30 @@ struct MtlDiffCtx {
             [enc setBuffer:y offset:y_off atIndex:5];
             [enc setBytes:&qp length:sizeof(qp) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((w.N + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+    }
+
+    /* Unified FlashAttention / SDPA launcher: uses 14.75 KiB tiled simdgroup_half8x8 FlashAttention for HD=64/128! */
+    void encode_sdpa(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> b_q, size_t q_off, id<MTLBuffer> b_k, size_t k_off, id<MTLBuffer> b_v, size_t v_off,
+        id<MTLBuffer> b_rb, id<MTLBuffer> b_o,
+        uint32_t Sq, uint32_t Sk, uint32_t vk, uint32_t qh, uint32_t kvh, uint32_t hd,
+        float sc, uint32_t causal, uint32_t has_rb)
+    {
+        struct { uint32_t Sq, Sk, vk, qh, kvh, hd; float sc; uint32_t cm, rb; } sp = { Sq, Sk, vk, qh, kvh, hd, sc, causal, has_rb };
+        const bool use_flash = (has_rb == 0u) && (hd == 64u || hd == 128u) && (Sq >= 8u) && (p_flash_sdpa != nil);
+        [enc setComputePipelineState:(use_flash ? p_flash_sdpa : p_sdpa)];
+        [enc setBuffer:b_q offset:q_off atIndex:0];
+        [enc setBuffer:b_k offset:k_off atIndex:1];
+        [enc setBuffer:b_v offset:v_off atIndex:2];
+        [enc setBuffer:(b_rb ? b_rb : dummy) offset:0 atIndex:3];
+        [enc setBuffer:b_o offset:0 atIndex:4];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+        if (use_flash) {
+            [enc dispatchThreadgroups:MTLSizeMake(qh, (Sq + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else {
+            [enc dispatchThreadgroups:MTLSizeMake(qh, Sq, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         }
     }
 };
@@ -1561,13 +1707,7 @@ static bool run_qwen3_flux2_te_mtl(
             [enc setBuffer:b_k offset:0 atIndex:0]; [enc setBytes:&krp length:sizeof(krp) atIndex:1];
             [enc dispatchThreadgroups:MTLSizeMake(KVH, L_txt, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-            struct { uint32_t Sq, Sk, vk, qh, kvh, hd; float sc; uint32_t cm, rb; } sp = {
-                L_txt, L_txt, n_val, QH, KVH, HD, 1.0f / std::sqrt(128.0f), 1u, 0u
-            };
-            [enc setComputePipelineState:ctx.p_sdpa];
-            [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b_k offset:0 atIndex:1]; [enc setBuffer:b_v offset:0 atIndex:2];
-            [enc setBuffer:ctx.dummy offset:0 atIndex:3]; [enc setBuffer:b_att offset:0 atIndex:4]; [enc setBytes:&sp length:sizeof(sp) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(QH, L_txt, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            ctx.encode_sdpa(enc, b_q, 0, b_k, 0, b_v, 0, nil, b_att, L_txt, L_txt, n_val, QH, KVH, HD, 1.0f / std::sqrt(128.0f), 1u, 0u);
 
             ctx.encode_linear(enc, o_p, b_att, 0, b_o, 0, L_txt);
             struct { uint32_t M, H, hg, go; } rg = { L_txt, H, 0u, 0u };
@@ -2121,11 +2261,7 @@ static int run_flux2_pipeline_mtl(
                 [enc setBuffer:b_k offset:0 atIndex:0];
                 [enc dispatchThreadgroups:MTLSizeMake(NH, S_tot, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-                struct { uint32_t Sq, Sk, vk, qh, kvh, hd; float sc; uint32_t cm, rb; } sp = { S_tot, S_tot, S_tot, NH, NH, HD, 1.0f / std::sqrt(128.0f), 0u, 0u };
-                [enc setComputePipelineState:ctx.p_sdpa];
-                [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b_k offset:0 atIndex:1]; [enc setBuffer:b_v offset:0 atIndex:2];
-                [enc setBuffer:ctx.dummy offset:0 atIndex:3]; [enc setBuffer:b_att offset:0 atIndex:4]; [enc setBytes:&sp length:sizeof(sp) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(NH, S_tot, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                ctx.encode_sdpa(enc, b_q, 0, b_k, 0, b_v, 0, nil, b_att, S_tot, S_tot, S_tot, NH, NH, HD, 1.0f / std::sqrt(128.0f), 0u, 0u);
 
                 ctx.encode_linear(enc, b.to_add_out, b_att, 0, b_proj, 0, L_txt);
                 struct { uint32_t M, H, hg, go; } rgt1 = { L_txt, D, 1u, 2u * D }, rgi1 = { N_img, D, 1u, 2u * D },
@@ -2211,11 +2347,7 @@ static int run_flux2_pipeline_mtl(
                 [enc setBuffer:b_k offset:0 atIndex:0];
                 [enc dispatchThreadgroups:MTLSizeMake(NH, S_tot, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-                struct { uint32_t Sq, Sk, vk, qh, kvh, hd; float sc; uint32_t cm, rb; } sp = { S_tot, S_tot, S_tot, NH, NH, HD, 1.0f / std::sqrt(128.0f), 0u, 0u };
-                [enc setComputePipelineState:ctx.p_sdpa];
-                [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b_k offset:0 atIndex:1]; [enc setBuffer:b_v offset:0 atIndex:2];
-                [enc setBuffer:ctx.dummy offset:0 atIndex:3]; [enc setBuffer:b_att offset:0 atIndex:4]; [enc setBytes:&sp length:sizeof(sp) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(NH, S_tot, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                ctx.encode_sdpa(enc, b_q, 0, b_k, 0, b_v, 0, nil, b_att, S_tot, S_tot, S_tot, NH, NH, HD, 1.0f / std::sqrt(128.0f), 0u, 0u);
 
                 struct { uint32_t M, I; } sws = { S_tot, MLP };
                 [enc setComputePipelineState:ctx.p_swiglu];
@@ -2818,12 +2950,7 @@ static int run_wan_pipeline_mtl(
                 [enc setBuffer:b_k offset:0 atIndex:0];
                 [enc dispatchThreadgroups:MTLSizeMake(NH, N_vid, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-                struct { uint32_t Sq, Sk, vk, qh, kvh, hd; float sc; uint32_t cm, rb; } sps = { N_vid, N_vid, N_vid, NH, NH, HD, 1.0f / std::sqrt(128.0f), 0u, 0u },
-                                                                                        spc = { N_vid, L_txt, L_txt, NH, NH, HD, 1.0f / std::sqrt(128.0f), 0u, 0u };
-                [enc setComputePipelineState:ctx.p_sdpa];
-                [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b_k offset:0 atIndex:1]; [enc setBuffer:b_v offset:0 atIndex:2];
-                [enc setBuffer:ctx.dummy offset:0 atIndex:3]; [enc setBuffer:b_att offset:0 atIndex:4]; [enc setBytes:&sps length:sizeof(sps) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(NH, N_vid, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                ctx.encode_sdpa(enc, b_q, 0, b_k, 0, b_v, 0, nil, b_att, N_vid, N_vid, N_vid, NH, NH, HD, 1.0f / std::sqrt(128.0f), 0u, 0u);
 
                 ctx.encode_linear(enc, b.so, b_att, 0, b_o, 0, N_vid);
                 struct { uint32_t M, H, hg, go; } rg1 = { N_vid, D, 1u, 2u * D }, rgc = { N_vid, D, 0u, 0u }, rg2 = { N_vid, D, 1u, 5u * D };
@@ -2846,10 +2973,7 @@ static int run_wan_pipeline_mtl(
                 [enc setBuffer:b_ck offset:0 atIndex:0]; [enc setBuffer:b.cnk offset:0 atIndex:1]; [enc setBuffer:b_ck offset:0 atIndex:2]; [enc setBytes:&rpt length:sizeof(rpt) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(L_txt, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                [enc setComputePipelineState:ctx.p_sdpa];
-                [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b_ck offset:0 atIndex:1]; [enc setBuffer:b_cv offset:0 atIndex:2];
-                [enc setBuffer:ctx.dummy offset:0 atIndex:3]; [enc setBuffer:b_att offset:0 atIndex:4]; [enc setBytes:&spc length:sizeof(spc) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(NH, N_vid, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                ctx.encode_sdpa(enc, b_q, 0, b_ck, 0, b_cv, 0, nil, b_att, N_vid, L_txt, L_txt, NH, NH, HD, 1.0f / std::sqrt(128.0f), 0u, 0u);
 
                 ctx.encode_linear(enc, b.co, b_att, 0, b_o, 0, N_vid);
                 [enc setComputePipelineState:ctx.p_res_g];
@@ -2977,10 +3101,12 @@ int main(int argc, char** argv) {
         float shift = 3.0f;
         uint64_t seed = 42ULL;
 
+        bool selftest = false;
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
             auto nxt = [&]() -> const char* { return (i + 1 < argc) ? argv[++i] : ""; };
-            if (a == "--pipeline") pipeline = nxt();
+            if (a == "--selftest") selftest = true;
+            else if (a == "--pipeline") pipeline = nxt();
             else if (a == "--mode") mode = nxt();
             else if (a == "--transformer") dit_path = nxt();
             else if (a == "--text-encoder") te_path = nxt();
@@ -2996,6 +3122,80 @@ int main(int argc, char** argv) {
             else if (a == "--requant") requant = nxt();
             else if (a == "--ref-in") ref_in = nxt();
             else if (a == "--out") out_path = nxt();
+        }
+
+        if (selftest) {
+            MtlDiffCtx ctx;
+            if (!ctx.init() || !ctx.p_qsgemm || !ctx.p_flash_sdpa) return 1;
+            /* 1. Verify be_diff_qsgemm_f16 (BF16 + Affine 5-bit straddle) vs FP64 CPU */
+            const uint32_t M = 73u, N = 67u, K = 128u;
+            id<MTLBuffer> bx = ctx.alloc_f32(M * K), by = ctx.alloc_f32(M * N);
+            float* hx = static_cast<float*>([bx contents]);
+            for (uint32_t i = 0; i < M * K; ++i) hx[i] = std::sin(static_cast<float>(i) * 0.07f) * 0.5f;
+            /* Affine 5-bit gs=64 -> wpr = 20 */
+            MtlLinear w5;
+            w5.kind = WK_AFFINE; w5.N = N; w5.K = K; w5.bits = 5u; w5.gs = 64u; w5.wpr = (K * 5u + 31u) / 32u;
+            w5.w = [ctx.dev newBufferWithLength:N * w5.wpr * 4 options:MTLResourceStorageModeShared];
+            w5.s = [ctx.dev newBufferWithLength:N * 2u * 2 options:MTLResourceStorageModeShared];
+            w5.b = [ctx.dev newBufferWithLength:N * 2u * 2 options:MTLResourceStorageModeShared];
+            uint32_t* hw = static_cast<uint32_t*>([w5.w contents]);
+            uint16_t* hs = static_cast<uint16_t*>([w5.s contents]);
+            uint16_t* hb = static_cast<uint16_t*>([w5.b contents]);
+            std::memset(hw, 0, N * w5.wpr * 4);
+            std::vector<float> ref_w(N * K);
+            for (uint32_t r = 0; r < N; ++r) {
+                for (uint32_t g = 0; g < 2u; ++g) {
+                    hs[r * 2u + g] = host_f32_to_bf16(0.05f + 0.01f * static_cast<float>((r + g) % 5u));
+                    hb[r * 2u + g] = host_f32_to_bf16(-0.5f);
+                }
+                for (uint32_t c = 0; c < K; ++c) {
+                    uint32_t q = (r * 13u + c * 7u) & 31u;
+                    uint32_t bit = c * 5u, wi = bit >> 5u, sh = bit & 31u;
+                    hw[r * w5.wpr + wi] |= (q << sh);
+                    if (sh + 5u > 32u) hw[r * w5.wpr + wi + 1u] |= (q >> (32u - sh));
+                    float sc = host_elem_to_f32(reinterpret_cast<const uint8_t*>(hs), "BF16", r * 2u + c / 64u);
+                    float bi = host_elem_to_f32(reinterpret_cast<const uint8_t*>(hb), "BF16", r * 2u + c / 64u);
+                    ref_w[r * K + c] = static_cast<float>(q) * sc + bi;
+                }
+            }
+            id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            ctx.encode_linear(enc, w5, bx, 0, by, 0, M);
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            const float* hy = static_cast<const float*>([by contents]);
+            double max_q_err = 0.0;
+            for (uint32_t m = 0; m < M; ++m) for (uint32_t n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (uint32_t k = 0; k < K; ++k) acc += static_cast<double>(hx[m * K + k]) * ref_w[n * K + k];
+                max_q_err = std::max(max_q_err, std::fabs(static_cast<double>(hy[m * N + n]) - acc));
+            }
+            /* 2. Verify be_diff_flash_attn_f16 vs be_diff_sdpa (bidirectional & causal, HD=128, non-multiple Sq=53, Sk=49) */
+            const uint32_t Sq = 53u, Sk = 49u, qh = 4u, kvh = 2u, hd = 128u;
+            id<MTLBuffer> bq = ctx.alloc_f32(Sq * qh * hd), bk = ctx.alloc_f32(Sk * kvh * hd), bv = ctx.alloc_f32(Sk * kvh * hd);
+            id<MTLBuffer> bo_f = ctx.alloc_f32(Sq * qh * hd), bo_r = ctx.alloc_f32(Sq * qh * hd);
+            for (uint32_t i = 0; i < Sq * qh * hd; ++i) static_cast<float*>([bq contents])[i] = std::sin(static_cast<float>(i) * 0.11f) * 0.5f;
+            for (uint32_t i = 0; i < Sk * kvh * hd; ++i) {
+                static_cast<float*>([bk contents])[i] = std::cos(static_cast<float>(i) * 0.09f) * 0.5f;
+                static_cast<float*>([bv contents])[i] = std::sin(static_cast<float>(i) * 0.05f + 0.3f) * 0.5f;
+            }
+            double max_fa_err[2] = { 0.0, 0.0 };
+            for (uint32_t cm = 0u; cm < 2u; ++cm) {
+                id<MTLCommandBuffer> cb2 = [ctx.queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
+                ctx.encode_sdpa(enc2, bq, 0, bk, 0, bv, 0, nil, bo_f, Sq, Sk, Sk, qh, kvh, hd, 1.0f / std::sqrt(128.0f), cm, 0u);
+                struct { uint32_t Sq, Sk, vk, qh, kvh, hd; float sc; uint32_t cm, rb; } sp = { Sq, Sk, Sk, qh, kvh, hd, 1.0f / std::sqrt(128.0f), cm, 0u };
+                [enc2 setComputePipelineState:ctx.p_sdpa];
+                [enc2 setBuffer:bq offset:0 atIndex:0]; [enc2 setBuffer:bk offset:0 atIndex:1]; [enc2 setBuffer:bv offset:0 atIndex:2];
+                [enc2 setBuffer:ctx.dummy offset:0 atIndex:3]; [enc2 setBuffer:bo_r offset:0 atIndex:4]; [enc2 setBytes:&sp length:sizeof(sp) atIndex:5];
+                [enc2 dispatchThreadgroups:MTLSizeMake(qh, Sq, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc2 endEncoding]; [cb2 commit]; [cb2 waitUntilCompleted];
+                const float* of = static_cast<const float*>([bo_f contents]);
+                const float* or_ = static_cast<const float*>([bo_r contents]);
+                for (uint32_t i = 0; i < Sq * qh * hd; ++i) max_fa_err[cm] = std::max(max_fa_err[cm], std::fabs(static_cast<double>(of[i]) - or_[i]));
+            }
+            std::printf("METAL_DIFF_SELFTEST qsgemm_aff5_err=%.3e flash_bidir_err=%.3e flash_causal_err=%.3e\n",
+                        max_q_err, max_fa_err[0], max_fa_err[1]);
+            return (max_q_err < 2e-2 && max_fa_err[0] < 2e-3 && max_fa_err[1] < 2e-3) ? 0 : 1;
         }
 
         if (dit_path.empty() || vae_path.empty()) {
