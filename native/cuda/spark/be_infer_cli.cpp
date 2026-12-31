@@ -114,6 +114,7 @@ int main(int argc, char** argv) {
     }
 
     if (mode == "vision") opts.load_vision = 1;
+    if (mode == "batch") opts.max_batch_size = batch_b;
     be_engine_t* eng = nullptr;
     be_engine_info_t info{};
     int32_t rc = be_engine_load(&opts, &eng, &info);
@@ -169,12 +170,12 @@ int main(int argc, char** argv) {
         printf("VISION patches=%u dim=%u layers=%u ms=%.2f l2=%.4f first4=%.5f,%.5f,%.5f,%.5f\n",
                np, vdim, info.has_vision, ms, sqrt(l2), pout[0], pout[1], pout[2], pout[3]);
     } else if (mode == "batch") {
-        std::vector<int32_t> firsts(batch_b);
+        std::vector<int32_t> firsts(gen_n ? batch_b : 0u);
         double agg = 0.0;
-        rc = be_engine_bench_batch(eng, batch_b, ids.data(), static_cast<uint32_t>(ids.size()), gen_n, firsts.data(), &agg);
+        rc = be_engine_bench_batch(eng, batch_b, ids.data(), static_cast<uint32_t>(ids.size()), gen_n, firsts.empty() ? nullptr : firsts.data(), &agg);
         if (rc != BE_OK) { fprintf(stderr, "batch failed rc=%d\n", rc); be_engine_free(eng); return 1; }
         printf("BATCH B=%u steps=%u agg_tok_s=%.2f per_stream=%.2f first_toks=", batch_b, gen_n, agg, agg / batch_b);
-        for (uint32_t b = 0; b < batch_b; ++b) printf("%s%d", b ? "," : "", firsts[b]);
+        for (size_t b = 0; b < firsts.size(); ++b) printf("%s%d", b ? "," : "", firsts[b]);
         printf("\n");
     } else {
         std::vector<int32_t> out(gen_n + 16);
