@@ -382,6 +382,18 @@ struct TensorStore {
                 }
                 if (complete) {
                     indexed_dir = dir;
+                    // An index can also leave out a whole shard, model-00002-of-00002 for example.
+                    std::set<std::string> left_out;
+                    for (const auto& name : list_safetensors(dir)) {
+                        if (files.count(name)) continue;
+                        for (const auto& known : files) {
+                            const size_t of = known.rfind("-of-"), number = known.rfind('-', of - 1);
+                            if (of == std::string::npos || of == 0 || number == std::string::npos) continue;
+                            if (name.size() == known.size() && !name.compare(0, number, known, 0, number) &&
+                                !name.compare(of, std::string::npos, known, of, std::string::npos)) left_out.insert(name);
+                        }
+                    }
+                    if (!left_out.empty()) add_unindexed(left_out, "");
                     return true;
                 }
             }
@@ -392,16 +404,33 @@ struct TensorStore {
         return scan_safetensors_dir(dir);
     }
 
-    bool scan_safetensors_dir(const std::string& dir) {
+    // Add tensors that the index doesn't know. Those it does know stay as they are.
+    void add_unindexed(const std::set<std::string>& files, const std::string& prefix) const {
+        TensorStore rest;
+        if (!rest.index_safetensors_files(indexed_dir, files, nullptr)) return;
+        bool added = false;
+        for (const auto& kv : rest.map)
+            if (!kv.first.compare(0, prefix.size(), prefix)) added |= map.emplace(kv).second;
+        if (added) fprintf(stderr, "Spark: incomplete model.safetensors.index.json, scanning directory\n");
+    }
+    void find_unindexed(const std::string& prefix) const {
+        if (!indexed_dir.empty()) add_unindexed(list_safetensors(indexed_dir), prefix);
+    }
+
+    static std::set<std::string> list_safetensors(const std::string& dir) {
         std::set<std::string> files;
         DIR* d = opendir(dir.c_str());
-        if (!d) return false;
+        if (!d) return files;
         while (struct dirent* e = readdir(d)) {
             std::string n = e->d_name;
             if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors") files.insert(n);
         }
         closedir(d);
-        return index_safetensors_files(dir, files, nullptr);
+        return files;
+    }
+
+    bool scan_safetensors_dir(const std::string& dir) {
+        return index_safetensors_files(dir, list_safetensors(dir), nullptr);
     }
 
     bool index_safetensors_files(const std::string& dir, const std::set<std::string>& files,
@@ -825,9 +854,7 @@ static bool load_matrix(
     // A partial index can omit an entire shard. Only rescan on a missing
     // projection and keep all previously indexed tensors in preference to duplicates.
     if (!ts.indexed_dir.empty() && !has_any_matrix(ts, prefix)) {
-        fprintf(stderr, "Spark: incomplete model.safetensors.index.json, scanning directory\n");
-        TensorStore fallback;
-        if (fallback.scan_safetensors_dir(ts.indexed_dir)) ts.map.merge(fallback.map);
+        ts.find_unindexed("");
         ts.indexed_dir.clear();
     }
 
@@ -3929,9 +3956,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             e->inter_loc = e->info.intermediate_size / e->opts.tp_world_size;
 
             load_matrix(ts, mpref + "embed_tokens", e->info.vocab_size, e->info.hidden_size, 0, 0, 1, 0, e->embed_tokens, tot_bytes, false);
+            if (!ts.has(mpref + "norm.weight") && !ts.has(mpref + "embedding_norm.weight")) ts.find_unindexed(mpref + "norm.weight");
             if (!load_vec_f32(ts, mpref + "norm.weight", &e->d_final_norm, nullptr, &tot_bytes)) {
                 load_vec_f32(ts, mpref + "embedding_norm.weight", &e->d_final_norm, nullptr, &tot_bytes);
             }
+            if (!e->tie_embeddings && !has_any_matrix(ts, hpref + "lm_head")) ts.find_unindexed(hpref + "lm_head.");
             if (!e->tie_embeddings && has_any_matrix(ts, hpref + "lm_head")) {
                 load_matrix(ts, hpref + "lm_head", e->info.vocab_size, e->info.hidden_size, 0, 0, 1, 0, e->lm_head, tot_bytes, false);
             } else {
