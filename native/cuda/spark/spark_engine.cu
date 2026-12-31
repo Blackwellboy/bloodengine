@@ -5454,7 +5454,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 L.window = static_cast<uint32_t>(width);
             }
             L.rope_theta = L.is_sliding ? local_theta : theta;
-            L.rope_scale = is_gemma && L.is_sliding ? 1.0f : rope_scale; // Only global layers are stretched.
+            L.rope_scale = arch == "gemma3" && L.is_sliding ? 1.0f : rope_scale; // Gemma 3 stretches only global layers.
             if (!inv_freq.empty()) upload_inv_freq(L, inv_freq);
             if (is_gguf_muse && swa_pat_it != ts.gguf_u64_arr_kv.end() && li < swa_pat_it->second.size()) {
                 if (swa_pat_it->second[li] != 0ULL) {
@@ -5542,7 +5542,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             }
         }
         if (is_gemma)
-            config_hash |= 4u; // Do not reuse KV computed with the old norms, scores or rotations.
+            config_hash |= arch == "gemma2" && rope_scale != 1.0f ? 12u : 4u; // Do not reuse KV computed with the old norms, scores or rotations.
     } else {
         /* Safetensors directory */
         std::string cfg_txt;
@@ -5891,7 +5891,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             // Older Gemma 3 configs give the period of global attention instead of a layer list, or nothing.
             const int64_t gemma3_period = is_gemma3 && (!lt_arr || lt_arr->kind == JVal::JNull) &&
                 swa_win > 0 && swa_win <= UINT32_MAX ? cfg->get_i64("sliding_window_pattern", 6) : 0;
-            if (gemma3_period > 1) config_hash ^= 8u; // Older snapshots used global attention throughout.
+            // Older snapshots used other windows, default values or rotations.
+            if (is_gemma) config_hash ^= 8u;
             const JVal* lth_arr = cfg->get("layer_rope_theta");
             const uint32_t moe_inter = static_cast<uint32_t>(cfg->get_i64("moe_intermediate_size", e->info.intermediate_size));
 
@@ -5906,7 +5907,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 if (lth_arr && li < lth_arr->arr.size()) L.rope_theta = static_cast<float>(lth_arr->arr[li].num);
                 if (ltype == "sliding_attention" || (gemma3_period > 1 && (li + 1) % gemma3_period != 0)) {
                     L.is_sliding = true; L.window = swa_win;
-                    if (is_gemma) { L.rope_theta = local_theta; L.rope_scale = 1.0f; } // Only global layers are stretched.
+                    if (is_gemma3) { L.rope_theta = local_theta; L.rope_scale = 1.0f; } // Only global layers are stretched.
                 } else if (ltype == "conv" || has_any_matrix(ts, lp + ".conv.in_proj")) {
                     L.kind = LAYER_SHORTCONV;
                 } else if (ltype == "linear_attention" || has_any_matrix(ts, lp + ".linear_attn.in_proj_qkv")) {
