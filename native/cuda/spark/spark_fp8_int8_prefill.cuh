@@ -3185,7 +3185,7 @@ __global__ __launch_bounds__(256, 3) void k_fp8pf_moe_topk_batch(
     int32_t*     __restrict__ out_ids,      /* [M, top_k] */
     float*       __restrict__ out_w,        /* [M, top_k] */
     uint32_t M, uint32_t E, uint32_t top_k,
-    uint32_t use_sigmoid, uint32_t norm_topk, uint32_t pre_bias_l1, float route_scale)
+    uint32_t use_sigmoid, uint32_t norm_topk, uint32_t pre_bias_l1, float route_scale, MoeGroups groups)
 {
     PfPdlGuard pdl_guard;
     const uint32_t m = blockIdx.x;
@@ -3233,6 +3233,10 @@ __global__ __launch_bounds__(256, 3) void k_fp8pf_moe_topk_batch(
         }
     }
     __syncthreads();
+    if (groups.count != 0u) {
+        if (warp == 0u) moe_keep_best_groups(s_score, E, groups);
+        __syncthreads();
+    }
 
     int32_t* dst_i = out_ids + static_cast<size_t>(m) * top_k;
     float*   dst_w = out_w   + static_cast<size_t>(m) * top_k;
@@ -4667,7 +4671,7 @@ struct SparkFp8PrefillEngine {
         const float* d_in_f32, float* d_out_f32,
         const float* d_router_logits, const float* d_expert_bias,
         const int32_t* d_pre_ids, const float* d_pre_w,
-        uint32_t use_sigmoid, uint32_t norm_topk, uint32_t pre_bias_l1, float route_scale,
+        uint32_t use_sigmoid, uint32_t norm_topk, uint32_t pre_bias_l1, float route_scale, MoeGroups groups,
         uint32_t exp_kind, uint32_t bits, uint32_t gs, uint32_t gu_wpr, uint32_t dn_wpr,
         const void* const* d_exp_gate_w, const void* const* d_exp_up_w, const void* const* d_exp_down_w,
         const void* d_gate_q, const void* d_gate_s, const void* d_gate_b, const float* d_gate_gm,
@@ -4693,7 +4697,7 @@ struct SparkFp8PrefillEngine {
             if (!d_router_logits) return false;
             k_fp8pf_moe_topk_batch<<<M, 256, 0, stream>>>(
                 d_router_logits, d_expert_bias, d_moe_ids_pf, d_moe_w_pf,
-                M, E, top_k, use_sigmoid, norm_topk, pre_bias_l1, route_scale);
+                M, E, top_k, use_sigmoid, norm_topk, pre_bias_l1, route_scale, groups);
             launches++;
             ids_ptr = d_moe_ids_pf;
             w_ptr   = d_moe_w_pf;

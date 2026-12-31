@@ -1937,6 +1937,7 @@ struct be_engine {
     bool has_attn_gate = false;
     bool has_qk_norm = false;
     bool moe_norm_topk = true;
+    MoeGroups moe_groups;
     float embed_scale = 1.0f;
     float rms_eps = 1e-5f;
     float post_norm_eps = 1e-5f;
@@ -4199,7 +4200,7 @@ static bool forward_causal_internal(
                 k_eng_moe_route_batch<<<M, 256, 0, e->stream>>>(
                     e->d_moe_logits, L.d_expert_bias, e->d_moe_ids, e->d_moe_w,
                     M, e->info.num_experts, e->info.top_k,
-                    L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f);
+                    L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f, e->moe_groups);
                 e->cur_launches++;
                 uint32_t bw_l = 0u;
                 if (be_bw_moe_bf16_forward_f32(
@@ -4218,7 +4219,7 @@ static bool forward_causal_internal(
                 ran_grouped_moe = e->fp8_pf.grouped_moe_prefill(
                     M, e->info.num_experts, e->info.top_k, H, L.moe_inter_loc, H,
                     e->d_norm, e->d_down, e->fp8_pf.d_moe_logits_pf, L.d_expert_bias,
-                    nullptr, nullptr, L.moe_use_sigmoid ? 1u : 0u, e->moe_norm_topk ? 1u : 0u, 0u, 1.0f,
+                    nullptr, nullptr, L.moe_use_sigmoid ? 1u : 0u, e->moe_norm_topk ? 1u : 0u, 0u, 1.0f, e->moe_groups,
                     static_cast<uint32_t>(L.moe_exp_kind), L.moe_bits, L.moe_gs, L.moe_gu_wpr, L.moe_dn_wpr,
                     reinterpret_cast<const void* const*>(L.d_exp_gate_w),
                     reinterpret_cast<const void* const*>(L.d_exp_up_w),
@@ -4247,13 +4248,13 @@ static bool forward_causal_internal(
                         k_eng_moe_fused_router_topk<<<1, 256, 0, e->stream>>>(
                             L.moe_router.d_w, L.moe_router.d_bias, L.d_expert_bias, xm, e->d_moe_ids, e->d_moe_w,
                             e->info.num_experts, H, e->info.top_k,
-                            rfmt, e->moe_norm_topk ? 1u : 0u, L.moe_use_sigmoid ? 1u : 0u);
+                            rfmt, e->moe_norm_topk ? 1u : 0u, L.moe_use_sigmoid ? 1u : 0u, e->moe_groups);
                         e->cur_launches++;
                     } else {
                         run_linear(e, L.moe_router, xm, e->d_moe_logits, 1u);
                         k_spark_moe_route<<<1, 256, 0, e->stream>>>(MoeRouteDesc{
                             e->d_moe_logits, L.d_expert_bias, e->d_moe_ids, e->d_moe_w,
-                            e->info.num_experts, e->info.top_k, L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f
+                            e->info.num_experts, e->info.top_k, L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f, e->moe_groups
                         });
                         e->cur_launches++;
                     }
@@ -4315,7 +4316,7 @@ static bool forward_causal_internal(
                 run_linear(e, L.moe_router, e->d_norm, e->d_moe_grp_logits, M);
                 k_eng_moe_route_batch<<<M, 256, 0, e->stream>>>(
                     e->d_moe_grp_logits, L.d_expert_bias, e->d_moe_grp_ids, e->d_moe_grp_wts,
-                    M, E, K_top, L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f);
+                    M, E, K_top, L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f, e->moe_groups);
                 e->cur_launches++;
                 std::vector<int32_t> h_ids(need_mk);
                 std::vector<float>   h_wts(need_mk);
@@ -4390,13 +4391,13 @@ static bool forward_causal_internal(
                         k_eng_moe_fused_router_topk<<<1, 256, 0, e->stream>>>(
                             L.moe_router.d_w, L.moe_router.d_bias, L.d_expert_bias, xm, e->d_moe_ids, e->d_moe_w,
                             e->info.num_experts, H, e->info.top_k,
-                            rfmt, e->moe_norm_topk ? 1u : 0u, L.moe_use_sigmoid ? 1u : 0u);
+                            rfmt, e->moe_norm_topk ? 1u : 0u, L.moe_use_sigmoid ? 1u : 0u, e->moe_groups);
                         e->cur_launches++;
                     } else {
                         run_linear(e, L.moe_router, xm, e->d_moe_logits, 1u);
                         k_spark_moe_route<<<1, 256, 0, e->stream>>>(MoeRouteDesc{
                             e->d_moe_logits, L.d_expert_bias, e->d_moe_ids, e->d_moe_w,
-                            e->info.num_experts, e->info.top_k, L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f
+                            e->info.num_experts, e->info.top_k, L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f, e->moe_groups
                         });
                         e->cur_launches++;
                     }
@@ -4416,7 +4417,7 @@ static bool forward_causal_internal(
                     run_linear(e, L.moe_router, xm, e->d_moe_logits, 1u);
                     k_spark_moe_route<<<1, 256, 0, e->stream>>>(MoeRouteDesc{
                         e->d_moe_logits, L.d_expert_bias, e->d_moe_ids, e->d_moe_w,
-                        e->info.num_experts, e->info.top_k, L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f
+                        e->info.num_experts, e->info.top_k, L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f, e->moe_groups
                     });
                     int32_t h_ids[32]; float h_wts[32];
                     cudaStreamSynchronize(e->stream);
@@ -5592,6 +5593,21 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             bool is_dsv2  = (mt == "deepseek_v2" || mt == "deepseek_v3");
             if (e->info.num_experts == 0 && cfg->has("n_routed_experts")) {
                 e->info.num_experts = static_cast<uint32_t>(cfg->get_i64("n_routed_experts", 0));
+            }
+            // DeepSeek V3 always limits its choice to the best groups, V2 only when the config asks for it.
+            if (mt == "deepseek_v3" || (mt == "deepseek_v2" && cfg->get_str("topk_method", "greedy") == "group_limited_greedy")) {
+                const bool v3 = mt == "deepseek_v3";
+                const int64_t groups = cfg->get_i64("n_group", v3 ? 8 : 1), keep = cfg->get_i64("topk_group", v3 ? 4 : 1);
+                const int64_t experts = e->info.num_experts;
+                if (experts > 0 && groups > 1 && keep < groups) {
+                    if (groups > 32 || keep < 1 || experts > 512 || experts % groups || keep * (experts / groups) < e->info.top_k) {
+                        fprintf(stderr, "Spark cannot pick %u of %lld experts from %lld of %lld groups\n",
+                                e->info.top_k, (long long)experts, (long long)keep, (long long)groups);
+                        return BE_ERR_UNAVAILABLE;
+                    }
+                    e->moe_groups = { static_cast<uint32_t>(groups), static_cast<uint32_t>(keep), v3 ? 1u : 0u };
+                    config_hash ^= 64u; // Older snapshots picked experts from every group.
+                }
             }
             const uint32_t num_dense_layers = static_cast<uint32_t>(
                 cfg->get_i64("num_dense_layers", cfg->get_i64("first_k_dense_replace", 0)));

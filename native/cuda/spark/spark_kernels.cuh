@@ -1403,6 +1403,38 @@ static __global__ __launch_bounds__(128, 4) void k_spark_mamba2_step(
     d.out[static_cast<size_t>(h) * d.head_dim + p] = y;
 }
 
+/* DeepSeek picks its experts only from the best groups of consecutive experts. */
+struct MoeGroups {
+    uint32_t count = 0;      /* 0 = no groups */
+    uint32_t keep = 0;
+    uint32_t best_two = 0;   /* V3 rates a group by its two best scores, V2 by its best one */
+};
+
+/* Rule out every expert outside the best groups. One full warp calls this, a lane per group. */
+static __device__ __forceinline__ void moe_keep_best_groups(float* s_score, uint32_t E, const MoeGroups g)
+{
+    if (g.count == 0u) return;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t size = E / g.count;
+    float first = -INFINITY, second = -INFINITY;
+    if (lane < g.count) {
+        for (uint32_t e = lane * size; e < (lane + 1u) * size; ++e) {
+            const float v = s_score[e];
+            if (v > first) { second = first; first = v; }
+            else if (v > second) second = v;
+        }
+    }
+    const float mine = (g.best_two && size > 1u) ? first + second : first;
+    uint32_t better = 0u;
+    for (uint32_t o = 0u; o < g.count; ++o) {
+        const float other = __shfl_sync(0xffffffffu, mine, static_cast<int>(o));
+        if (other > mine || (other == mine && o < lane)) ++better;
+    }
+    if (lane < g.count && better >= g.keep) {
+        for (uint32_t e = lane * size; e < (lane + 1u) * size; ++e) s_score[e] = -INFINITY;
+    }
+}
+
 /* MoE Router (Softmax Top-K & DeepSeek/Hy4.1 Sigmoid+Bias Top-K) */
 struct MoeRouteDesc {
     const float* logits;
@@ -1413,6 +1445,7 @@ struct MoeRouteDesc {
     uint32_t top_k;
     uint32_t use_sigmoid;    /* bit 0: 0=Softmax, 1=Sigmoid+Bias; bit 1: 2=skip top-k renorm */
     float route_scale;
+    MoeGroups groups = {};
 };
 
 static __global__ __launch_bounds__(256, 1) void k_spark_moe_route(
@@ -1484,6 +1517,11 @@ static __global__ __launch_bounds__(256, 1) void k_spark_moe_route(
                 s_prob[e] = p;
                 s_score[e] = p;
             }
+            __syncthreads();
+        }
+
+        if (d.groups.count != 0u) {
+            if (tid < 32u) moe_keep_best_groups(s_score, E, d.groups);
             __syncthreads();
         }
 

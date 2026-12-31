@@ -18,6 +18,7 @@ def build_loader(tmp, inspect="", *, extra="", setup="", stubs="", instrument=No
     headers = engine[engine.index('#include "spark_engine.h"'):engine.index("using namespace")]
     headers = re.sub(r'#include "spark.*kernels.cuh"', '', headers)
     structs = re.findall(r'^struct EngGguf.*', kernels, re.M)
+    structs.append(re.search(r'^struct MoeGroups \{.*?^\};', (spark / "spark_kernels.cuh").read_text(), re.M | re.S).group())
     host = engine[engine.index("namespace {"):engine.index("static void run_linear(")]
     host += engine[engine.index('extern "C" int32_t be_engine_load('):
                    engine.index('extern "C" int32_t be_engine_reset_state(')]
