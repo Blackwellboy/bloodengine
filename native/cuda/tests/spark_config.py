@@ -42,10 +42,10 @@ def test(tmp):
     check("gemma2", windows=(4096, 0, 4096), sliding_window=4096, layer_types=None)
     check("gemma2", sliding_window=-1)
     check("gemma2")
-    check("gemma3", sliding_window=137)
+    check("gemma3", eps=1e-6, windows=(137, 137, 137), sliding_window=137)
     check("llama", rope_scaling={"type": "dynamic", "factor": 4}, warning="dynamic")
     check("internlm2", rope_parameters={"rope_type": "dynamic", "factor": 2}, warning="dynamic")
-    check("gemma3", rope_parameters={"full_attention": {"rope_type": "dynamic", "factor": 8}},
+    check("gemma3", eps=1e-6, windows=(4096,) * 3, rope_parameters={"full_attention": {"rope_type": "dynamic", "factor": 8}},
           warning="dynamic")
     check("llama", rope_scaling={"type": "linear", "factor": 3})
 

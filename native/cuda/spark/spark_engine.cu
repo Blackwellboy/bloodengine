@@ -5510,10 +5510,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             e->info.num_layers        = static_cast<uint32_t>(cfg->get_i64("num_hidden_layers", 1));
             e->info.hidden_size       = static_cast<uint32_t>(cfg->get_i64("hidden_size", 1024));
             e->info.intermediate_size = static_cast<uint32_t>(cfg->get_i64("intermediate_size", e->info.hidden_size * 4));
-            e->info.num_q_heads       = static_cast<uint32_t>(cfg->get_i64("num_attention_heads", 16));
-            e->info.num_kv_heads      = static_cast<uint32_t>(cfg->get_i64("num_key_value_heads", e->info.num_q_heads));
-            e->info.head_dim          = static_cast<uint32_t>(cfg->get_i64("head_dim", e->info.hidden_size / e->info.num_q_heads));
-            e->info.vocab_size        = static_cast<uint32_t>(cfg->get_i64("vocab_size", 32000));
+            // Gemma 3 configs leave out every value that equals its default in transformers.
+            const bool is_gemma3 = mt == "gemma3" || mt == "gemma3_text";
+            e->info.num_q_heads       = static_cast<uint32_t>(cfg->get_i64("num_attention_heads", is_gemma3 ? 8 : 16));
+            e->info.num_kv_heads      = static_cast<uint32_t>(cfg->get_i64("num_key_value_heads", is_gemma3 ? 4 : e->info.num_q_heads));
+            e->info.head_dim          = static_cast<uint32_t>(cfg->get_i64("head_dim", is_gemma3 ? 256 : e->info.hidden_size / e->info.num_q_heads));
+            e->info.vocab_size        = static_cast<uint32_t>(cfg->get_i64("vocab_size", is_gemma3 ? 262208 : 32000));
             std::string generation_text;
             JVal generation;
             if (read_file_text(mpath + "/generation_config.json", generation_text) &&
@@ -5529,7 +5531,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             e->num_loops              = static_cast<uint32_t>(std::max<int64_t>(1, cfg->get_i64("num_loops", 1)));
             e->skip_loop_final_norm   = cfg->get_bool("skip_loop_final_norm", false);
             const double layer_eps = cfg->get_f64("layer_norm_eps",
-                cfg->get_f64("layer_norm_epsilon", cfg->get_f64("norm_epsilon", 1e-5)));
+                cfg->get_f64("layer_norm_epsilon", cfg->get_f64("norm_epsilon", is_gemma3 ? 1e-6 : 1e-5)));
             e->rms_eps                = static_cast<float>(cfg->get_f64("rms_norm_eps", cfg->get_f64("norm_eps", layer_eps)));
             e->post_norm_eps          = static_cast<float>(cfg->get_f64("post_norm_eps", e->rms_eps));
             e->tie_embeddings         = cfg->get_bool("tie_word_embeddings", false);
@@ -5612,7 +5614,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 e->attn_scale_mult = sqrtf(static_cast<float>(e->info.head_dim) / static_cast<float>(qpas));
             }
 
-            float base_theta = static_cast<float>(cfg->get_f64("rope_theta", 10000.0));
+            float base_theta = static_cast<float>(cfg->get_f64("rope_theta", is_gemma3 ? 1000000.0 : 10000.0));
             const JVal* rs_obj = cfg->get("rope_scaling");
             if (!rs_obj || rs_obj->kind != JVal::JObj) rs_obj = cfg->get("rope_parameters");
             if (const JVal* rp = cfg->get("rope_parameters")) {
@@ -5708,7 +5710,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 }
             }
             float local_theta = static_cast<float>(cfg->get_f64("rope_local_base_freq", 10000.0));
-            const int64_t swa_win = cfg->get_i64("sliding_window", 0);
+            const int64_t swa_win = cfg->get_i64("sliding_window", is_gemma3 ? 4096 : 0);
 
             /* Prefix detection (`language_model.model.` vs `model.language_model.` vs `model.`) */
             if (!has_any_matrix(ts, "language_model.model.embed_tokens") && !has_any_matrix(ts, "model.language_model.embed_tokens") &&
@@ -5777,6 +5779,10 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             const JVal* lt_arr = cfg->get("layer_types");
             const int64_t gemma2_window = mt == "gemma2" && (!lt_arr || lt_arr->kind == JVal::JNull)
                                         ? cfg->get_i64("sliding_window", 0) : 0;
+            // Older Gemma 3 configs give the period of global attention instead of a layer list, or nothing.
+            const int64_t gemma3_period = is_gemma3 && (!lt_arr || lt_arr->kind == JVal::JNull) &&
+                swa_win > 0 && swa_win <= UINT32_MAX ? cfg->get_i64("sliding_window_pattern", 6) : 0;
+            if (gemma3_period > 1) config_hash ^= 8u; // Older snapshots used global attention throughout.
             const JVal* lth_arr = cfg->get("layer_rope_theta");
             const uint32_t moe_inter = static_cast<uint32_t>(cfg->get_i64("moe_intermediate_size", e->info.intermediate_size));
 
@@ -5789,7 +5795,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 L.rope_scale = base_rope_scale;
                 L.rope_mscale = base_rope_mscale;
                 if (lth_arr && li < lth_arr->arr.size()) L.rope_theta = static_cast<float>(lth_arr->arr[li].num);
-                if (ltype == "sliding_attention") {
+                if (ltype == "sliding_attention" || (gemma3_period > 1 && (li + 1) % gemma3_period != 0)) {
                     L.is_sliding = true; L.window = swa_win;
                     if (is_gemma) { L.rope_theta = local_theta; L.rope_scale = 1.0f; } // Only global layers are stretched.
                 } else if (ltype == "conv" || has_any_matrix(ts, lp + ".conv.in_proj")) {
