@@ -20,6 +20,11 @@ CHECK = r"""
         }
     };
     check("dense", true);
+    // The heads fail to join in the last step.
+    heads = 0;
+    head_fails = B * (steps + 1);
+    assert(be_engine_bench_batch(e, B, ids, 137, steps, first, nullptr) == BE_ERR_COMM_FAILED);
+    head_fails = 0;
     #define CASE(field, value) { auto old = field; field = value; check(#field, false); field = old; }
     CASE(layer.is_moe, true)
     CASE(layer.fused_q_gate, true)
@@ -46,7 +51,8 @@ with TemporaryDirectory() as directory:
     tmp = Path(directory)
     # Every token must come from the shared head, which also joins the parts of several Sparks.
     source = forward_source().replace("#define run_lm_head_argmax(...) ((void)0)",
-                                      "static unsigned heads;\n#define run_lm_head_argmax(...) (++heads)")
+                                      "static unsigned heads, head_fails;\n"
+                                      "#define run_lm_head_argmax(e, ...) ((void)(++heads == head_fails && (e->roce_fault = true)))")
     build_loader(tmp, CHECK, extra=source, setup="opts.tp_world_size=2; opts.max_batch_size=3;")
     cfg, weights = dense()
     cfg.update(num_key_value_heads=2, intermediate_size=318)

@@ -8179,6 +8179,7 @@ extern "C" int32_t be_engine_bench_batch(
         for (uint32_t b = 0; b < B; ++b) {
             k_eng_rmsnorm_rows<<<1, 256, 0, e->stream>>>(e->d_x + static_cast<size_t>(b) * H, e->d_final_norm, e->d_norm, 1u, H, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
             run_lm_head_argmax(e, e->d_norm, 1u); // Also joins a head split over several Sparks.
+            if (e->roce_fault) return BE_ERR_COMM_FAILED;
             cudaStreamSynchronize(e->stream);
             cudaMemcpy(&cur_toks[b], e->d_argmax, 4, cudaMemcpyDeviceToHost);
             seq_lens[b] += 1u;
