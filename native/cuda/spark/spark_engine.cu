@@ -51,6 +51,7 @@
 #include <thread>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -1732,27 +1733,31 @@ static bool load_matrix(
         const uint32_t tot_N = static_cast<uint32_t>(pw->shape[0]);
         uint32_t s_rows = (ps->shape.size() >= 1) ? static_cast<uint32_t>(ps->shape[0]) : 1u;
         uint32_t s_cols = (ps->shape.size() >= 2) ? static_cast<uint32_t>(ps->shape[1]) : 1u;
-        uint32_t blk_n = (s_rows >= tot_N) ? 1u : ((tot_N + s_rows - 1u) / s_rows);
-        uint32_t blk_k = (s_cols == 1u) ? full_K : ((full_K + s_cols - 1u) / s_cols);
-        if (blk_n > 1u && blk_n < 128u && (tot_N % 128u) == 0u) blk_n = 128u;
-        if (blk_k > 1u && blk_k < 128u && (full_K % 128u) == 0u) blk_k = 128u;
+        // Blocks are 128 wide unless the scale count says otherwise. The last one can be partial.
+        auto block = [](uint32_t size, uint32_t scales) {
+            return scales == (size + 127u) / 128u ? 128u : (size + scales - 1u) / scales;
+        };
+        const uint32_t blk_n = (s_rows >= tot_N) ? 1u : block(tot_N, s_rows);
+        const uint32_t blk_k = (s_cols == 1u) ? full_K : block(full_K, s_cols);
+        // A split can start inside a scale block. Use smaller blocks that do line up and repeat the scales.
+        const uint32_t sub_n = s_rows > 1u ? std::gcd(blk_n, is_b16_cyclic ? 16u : base_r) : blk_n;
+        const uint32_t sub_k = (split_k && s_cols > 1u) ? std::gcd(blk_k, k_loc) : blk_k;
+        if (sub_k != blk_k && sub_k % 32u) return false;
 
         std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * k_loc);
         if (!read_rows(pw, full_K, c0, k_loc, hw.data())) return false;
         std::vector<uint8_t> sraw;
         if (!ts.read_tensor_host(sname, sraw)) return false;
-        uint32_t sr0 = base_r / blk_n, sc0 = c0 / blk_k;
-        uint32_t sn_loc = (is_b16_cyclic && blk_n == 1u) ? n_loc : ((n_loc + blk_n - 1u) / blk_n);
-        uint32_t sk_loc = (k_loc + blk_k - 1u) / blk_k;
+        uint32_t sn_loc = (n_loc + sub_n - 1u) / sub_n, sk_loc = (k_loc + sub_k - 1u) / sub_k;
         std::vector<float> sf_loc(static_cast<size_t>(sn_loc) * sk_loc);
         for (uint32_t r = 0; r < sn_loc; ++r) {
-            uint32_t sr_i = (is_b16_cyclic && blk_n == 1u) ? std::min(src_row_for(r), s_rows - 1u) : std::min(sr0 + r, s_rows - 1u);
             for (uint32_t c = 0; c < sk_loc; ++c) {
-                uint32_t sc_i = std::min(sc0 + c, s_cols - 1u);
+                uint32_t sr_i = std::min(src_row_for(r * sub_n) / blk_n, s_rows - 1u);
+                uint32_t sc_i = std::min((c0 + c * sub_k) / blk_k, s_cols - 1u);
                 sf_loc[static_cast<size_t>(r) * sk_loc + c] = host_elem_to_f32(sraw.data(), ps->dtype, static_cast<size_t>(sr_i) * s_cols + sc_i);
             }
         }
-        out.kind = MAT_BLOCK_FP8; out.N = n_loc; out.K = k_loc; out.bits = blk_n; out.gs = blk_k;
+        out.kind = MAT_BLOCK_FP8; out.N = n_loc; out.K = k_loc; out.bits = sub_n; out.gs = sub_k;
         cudaMalloc(&out.d_w, hw.size()); cudaMemcpy(out.d_w, hw.data(), hw.size(), cudaMemcpyHostToDevice);
         cudaMalloc(&out.d_s, sf_loc.size() * 4); cudaMemcpy(out.d_s, sf_loc.data(), sf_loc.size() * 4, cudaMemcpyHostToDevice);
         out.bytes = hw.size() + sf_loc.size() * 4;

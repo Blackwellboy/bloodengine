@@ -52,6 +52,9 @@ def model(tmp, h=512, width=512, inter=12, kv=2, formats=None, experts=0, norm=0
             packed = fmt == "mx8u32"
             put(p+".weight", [n, k//4 if packed else k], "U32" if packed else "F8_E4M3")
             put(p+".scales", [n, k//32], "U8")
+        elif fmt == "b8":
+            put(p+".weight", [n, k], "F8_E4M3")
+            put(p+".weight_scale", [(n+127)//128, (k+127)//128])
         elif fmt == "cti":
             put(p+".weight", [n, k], "I8")
             put(p+".weight_scale", [n, 1])
@@ -110,7 +113,7 @@ static uint32_t code(const BeMatrix& w, size_t r, uint32_t c) {
     return (pair >> (bit%32)) & 4095;
 }
 static bool same(const BeMatrix& a, const BeMatrix& b, uint32_t ws, uint32_t rank, bool rows) {
-    if (a.kind != b.kind || a.bits != b.bits || a.global_mult != b.global_mult ||
+    if (a.kind != b.kind || (a.kind != MAT_BLOCK_FP8 && a.bits != b.bits) || a.global_mult != b.global_mult ||
         a.N != b.N*(rows ? ws : 1) || a.K != b.K*(rows ? 1 : ws)) return false;
     uint32_t r0 = rows ? rank*b.N : 0, c0 = rows ? 0 : rank*b.K;
     if (a.d_bias && ((b.d_bias != nullptr) != (rows || rank == 0))) return false;
@@ -127,10 +130,15 @@ static bool same(const BeMatrix& a, const BeMatrix& b, uint32_t ws, uint32_t ran
         }
         for (uint32_t c=0; c<b.K; ++c) {
             if (code(a,r+r0,c+c0) != code(b,r,c)) return false;
-            if (b.kind == MAT_JANGT || b.kind == MAT_BLOCK_FP8) {
+            if (b.kind == MAT_BLOCK_FP8) {
+                // One scale for every bits x gs block. A split may use smaller blocks.
+                auto scale = [](const BeMatrix& w, uint32_t row, uint32_t col) {
+                    return static_cast<float*>(w.d_s)[size_t(row/w.bits)*((w.K+w.gs-1)/w.gs) + col/w.gs];
+                };
+                if (scale(a,r+r0,c+c0) != scale(b,r,c)) return false;
+            } else if (b.kind == MAT_JANGT) {
                 if (static_cast<float*>(a.d_s)[r+r0] != static_cast<float*>(b.d_s)[r]) return false;
-                if (b.kind == MAT_JANGT && (a.d_signs[c+c0] != b.d_signs[c] ||
-                                            a.d_jt_cs[c+c0] != b.d_jt_cs[c])) return false;
+                if (a.d_signs[c+c0] != b.d_signs[c] || a.d_jt_cs[c+c0] != b.d_jt_cs[c]) return false;
             } else {
                 size_t i = ((r+r0)*a.K+c+c0)/a.gs, j = (r*b.K+c)/b.gs;
                 if (b.kind == MAT_JANG_AFFINE) {
@@ -199,6 +207,8 @@ INSPECT = r"""
                 check(a.d_moe_down_s,b.d_moe_down_s,true,32);
                 check(a.d_moe_down_b,b.d_moe_down_b,true,32);
             }
+            // 576 rows have five scale blocks, the last of them half full.
+            if (a.gate_proj.kind == MAT_BLOCK_FP8 && a.gate_proj.bits > 1) assert(a.gate_proj.bits == 128);
             bool rows = a.is_moe || e->info.hidden_size != 512 || same(a.gate_proj,b.gate_proj,ws,rank,true);
             bool cols = same(a.o_proj,b.o_proj,ws,rank,false);
             if (i == 6 && a.o_proj.kind != MAT_MXFP8) cols = false;
@@ -236,6 +246,10 @@ with TemporaryDirectory() as directory:
         subprocess.run([tmp/"loader", tmp], check=True)
     model(tmp, formats=["jt2", "jt3", "jt4", "jt5", "jt6"])
     subprocess.run([tmp/"loader", tmp, "buffered"], check=True)
+    # 128 x 128 scale blocks. The splits start on a block edge, in its middle, or at a quarter of it.
+    for width, inter in ((384, 384), (512, 512), (512, 576)):
+        model(tmp, width=width, inter=inter, formats=["b8"])
+        subprocess.run([tmp/"loader", tmp, "buffered"], check=True)
     model(tmp, h=128, inter=384, experts=3, formats=["nv"])
     subprocess.run([tmp/"loader", tmp, "buffered"], check=True)
     model(tmp, h=128, inter=128, experts=3, formats=["cti", "aoi"])
@@ -245,7 +259,7 @@ with TemporaryDirectory() as directory:
     for args in [dict(width=128, formats=["mx"], norm=128),
                  dict(inter=160, experts=3, formats=["mx"]), dict(inter=317), dict(kv=3),
                  dict(width=128, formats=["jt"]), dict(width=32, formats=["mx"]),
-                 dict(width=32, formats=["mx8"]), dict(width=16, formats=["aoi"]),
+                 dict(width=32, formats=["mx8"]), dict(width=1184, formats=["b8"]), dict(width=16, formats=["aoi"]),
                  dict(width=16, formats=["cti"])]:
         model(tmp, **args)
         p = subprocess.run([tmp/"loader", tmp, "buffered"], env={"BAD_SPLIT":"1"},
