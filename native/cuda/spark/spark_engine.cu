@@ -1059,8 +1059,7 @@ static bool load_matrix(
             }
         }
         if (out.d_signs == nullptr && ts.has(prefix + ".signs")) {
-            uint32_t slen = 0;
-            load_vec_f32(ts, prefix + ".signs", &out.d_signs, &slen, &total_bytes);
+            load_vec_f32(ts, prefix + ".signs", &out.d_signs, nullptr, &total_bytes, c0, k_loc);
             if (out.had_block == 0u) out.had_block = 512u;
         }
     };
@@ -1204,8 +1203,7 @@ static bool load_matrix(
         cudaMalloc(&out.d_b, hb.size() * 2); cudaMemcpy(out.d_b, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice);
         out.bytes = hw.size() * 4 + hs.size() * 2 + hb.size() * 2;
         if (ts.has(prefix + ".signs")) {
-            uint32_t slen = 0;
-            load_vec_f32(ts, prefix + ".signs", &out.d_signs, &slen, &total_bytes);
+            load_vec_f32(ts, prefix + ".signs", &out.d_signs, nullptr, &total_bytes, c0, k_loc);
             out.had_block = 512u;
         }
         total_bytes += out.bytes;

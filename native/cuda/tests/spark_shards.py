@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from host_loader import build_loader
 
 
-def model(tmp, h=512, width=512, inter=12, kv=2, formats=None, experts=0, norm=0):
+def model(tmp, h=512, width=512, inter=12, kv=2, formats=None, experts=0, norm=0, signs=False):
     formats = formats or ["jt", "nv", "mx", "ct4", "ctnv", "mx8", "mx8u32", "ao8", "aoi", "cti"]
     cfg = dict(model_type="llama", vocab_size=137, hidden_size=h, intermediate_size=inter,
                num_hidden_layers=len(formats), num_attention_heads=4, head_dim=width // 4,
@@ -58,11 +58,18 @@ def model(tmp, h=512, width=512, inter=12, kv=2, formats=None, experts=0, norm=0
         elif fmt == "cti":
             put(p+".weight", [n, k], "I8")
             put(p+".weight_scale", [n, 1])
+        elif fmt == "affine":
+            put(p+".weight", [n, k//4], "U32")
+            put(p+".scales", [n, k//32])
+            put(p+".biases", [n, k//32])
         else:
             put(p+"._weight_qdata", [n, k], "I8" if fmt == "aoi" else "F8_E4M3")
             put(p+"._weight_scale", [n, 1])
             if fmt == "aoi":
                 put(p+"._weight_zero_point", [n], "I8")
+
+        if signs:
+            put(p+".signs", [k])
 
     put("model.embed_tokens.weight", [137, h])
     put("model.norm.weight", [h])
@@ -117,6 +124,8 @@ static bool same(const BeMatrix& a, const BeMatrix& b, uint32_t ws, uint32_t ran
         a.N != b.N*(rows ? ws : 1) || a.K != b.K*(rows ? 1 : ws)) return false;
     uint32_t r0 = rows ? rank*b.N : 0, c0 = rows ? 0 : rank*b.K;
     if (a.d_bias && ((b.d_bias != nullptr) != (rows || rank == 0))) return false;
+    if ((a.d_signs != nullptr) != (b.d_signs != nullptr) ||
+        (a.d_signs && memcmp(a.d_signs+c0, b.d_signs, b.K*sizeof(float)))) return false;
     for (uint32_t r=0; r<b.N; ++r) {
         double ref = 0, local = 0;
         if (b.d_bias && a.d_bias[r+r0] != b.d_bias[r]) return false;
@@ -255,6 +264,9 @@ with TemporaryDirectory() as directory:
     model(tmp, h=128, inter=128, experts=3, formats=["cti", "aoi"])
     subprocess.run([tmp/"loader", tmp, "buffered"], check=True)
     model(tmp, width=128, formats=["mx"], norm=32)
+    subprocess.run([tmp/"loader", tmp, "buffered"], check=True)
+    # Input signs come with affine weights and, through a separate path, with the others.
+    model(tmp, formats=["affine", "nv", "ao8"], signs=True)
     subprocess.run([tmp/"loader", tmp, "buffered"], check=True)
     for args in [dict(width=128, formats=["mx"], norm=128),
                  dict(inter=160, experts=3, formats=["mx"]), dict(inter=317), dict(kv=3),
