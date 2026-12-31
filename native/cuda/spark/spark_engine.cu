@@ -5804,6 +5804,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 }
             }
 
+            // SmolLM3 stores one enable bit per layer. Zero means no rotation.
+            const JVal* rope_mask = mt == "smollm3" ? cfg->get("no_rope_layers") : nullptr;
+            const int64_t nope_interval = mt == "smollm3" && (!rope_mask || rope_mask->kind == JVal::JNull)
+                ? cfg->get_i64("no_rope_layer_interval", 0) : 0;
+            if (rope_mask || nope_interval > 0) config_hash ^= 16u; // Exclude old all-rotary snapshots.
             const JVal* lt_arr = cfg->get("layer_types");
             const int64_t gemma2_window = mt == "gemma2" && (!lt_arr || lt_arr->kind == JVal::JNull)
                                         ? cfg->get_i64("sliding_window", 0) : 0;
@@ -5833,7 +5838,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 } else if (e->mla_kv_lora > 0u && has_any_matrix(ts, lp + ".self_attn.kv_a_proj_with_mqa")) {
                     L.kind = LAYER_MLA;
                 }
-                if ((L.kind == LAYER_ATTN || L.kind == LAYER_MLA) && !custom_inv_freq.empty() && !(is_gemma && L.is_sliding)) {
+                const JVal* bit = rope_mask && li < rope_mask->arr.size() ? &rope_mask->arr[li] : nullptr;
+                if ((bit && ((bit->kind == JVal::JNum && bit->num == 0) || (bit->kind == JVal::JBool && !bit->b))) ||
+                    (nope_interval > 0 && (li + 1) % nope_interval == 0)) {
+                    L.rope_theta = 0.0f; // Both the base and the optional table must be absent.
+                } else if ((L.kind == LAYER_ATTN || L.kind == LAYER_MLA) && !custom_inv_freq.empty() && !(is_gemma && L.is_sliding)) {
                     upload_inv_freq(L, custom_inv_freq);
                 }
 
