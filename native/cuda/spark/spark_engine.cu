@@ -217,7 +217,15 @@ static uint64_t read_cached_kb() {
  * Eliminates thousands of open()/posix_memalign()/close() syscalls during multi-shard model load
  * and keeps Linux /proc/meminfo Cached delta near 0.0 MiB. */
 struct DioSliceCache {
-    struct FdEnt { int fd; bool is_dio; size_t file_sz; };
+    struct FdEnt { int fd; bool is_dio; size_t file_sz; uint64_t version; };
+
+    // Identify the local file we actually opened, including in-place rewrites.
+    static uint64_t file_version(const struct stat& st) {
+        const uint64_t fields[] = { st.st_dev, st.st_ino, uint64_t(st.st_size),
+            uint64_t(st.st_mtim.tv_sec), uint64_t(st.st_mtim.tv_nsec),
+            uint64_t(st.st_ctim.tv_sec), uint64_t(st.st_ctim.tv_nsec) };
+        return be_ssd_fnv1a_64(fields, sizeof(fields));
+    }
     std::unordered_map<std::string, FdEnt> fds;
     void* buf = nullptr;
     size_t buf_cap = 0;
@@ -247,8 +255,8 @@ struct DioSliceCache {
             }
             if (fd < 0) return false;
             struct stat st{};
-            fstat(fd, &st);
-            it = fds.emplace(path, FdEnt{ fd, is_dio, static_cast<size_t>(st.st_size) }).first;
+            uint64_t version = fstat(fd, &st) == 0 ? file_version(st) : 0;
+            it = fds.emplace(path, FdEnt{ fd, is_dio, static_cast<size_t>(st.st_size), version }).first;
         }
         const FdEnt& fe = it->second;
         if (fe.is_dio) {
@@ -1595,6 +1603,7 @@ struct be_engine {
     cudaGraphExec_t decode_exec{};
 
     /* Bounded O(1) Oldest-Cache Evicting SSD Prefix Cache (O_DIRECT + slab recycling) */
+    uint64_t prefix_model = 0;
     bool has_ssd_cache = false;
     be_ssd_cache_t ssd_cache{};
 
@@ -3162,6 +3171,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         if (be_roce_init(&rc, &e->roce) != BE_OK) { be_engine_free(e); return BE_ERR_COMM_FAILED; }
     }
 
+    uint64_t config_hash = 0;
     std::string mpath = opts->model_path;
     TensorStore ts;
     ts.use_dio = (opts->use_direct_io != 0);
@@ -3408,6 +3418,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         }
         if (!ts.index_safetensors_dir(mpath)) { be_engine_free(e); return BE_ERR_IO_FAILED; }
 
+        config_hash = be_ssd_fnv1a_64(cfg_txt.data(), cfg_txt.size());
         const JVal* cfg = root_cfg.has("text_config") ? root_cfg.get("text_config") : &root_cfg;
         std::string mt = cfg->get_str("model_type", root_cfg.get_str("model_type", "llama"));
         snprintf(e->info.arch_name, sizeof(e->info.arch_name), "%s", mt.c_str());
@@ -3998,6 +4009,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             }
 
             /* Propagate Prism Hadamard block size from hadamard.json across all loaded matrices */
+            const uint64_t settings[] = { config_hash, prism_had_blk, e->rmsnorm_unit_offset };
+            config_hash = be_ssd_fnv1a_64(settings, sizeof(settings));
             auto fix_had = [&](BeMatrix& m) { if (m.d_signs) m.had_block = prism_had_blk; };
             fix_had(e->embed_tokens); fix_had(e->lm_head);
             for (auto& L : e->layers) {
@@ -4120,7 +4133,26 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     /* Auto-detect or explicitly load native 5-layer DFlash2 drafter (TP=1, HD=128) */
     (void)df2_load(e, mpath, is_gguf, tot_bytes);
 
-    if (opts->ssd_cache_dir && opts->ssd_cache_dir[0]) {
+    // Bind snapshots to the loaded checkpoint and split without rereading weights.
+    // Recurrent state after prefill cannot represent the saved prompt-minus-one boundary.
+    bool cacheable = !e->layers.empty() && !ts.dio.fds.empty();
+    for (const auto& L : e->layers)
+        if (L.kind != LAYER_ATTN && L.kind != LAYER_MLA) cacheable = false;
+    const uint64_t identity[] = { 2, config_hash, e->opts.weight_mode, e->opts.kv_mode,
+        e->opts.tp_world_size, e->opts.tp_rank, e->kv_heads_loc, e->info.head_dim,
+        e->info.num_layers, e->num_loops };
+    uint64_t model = be_ssd_fnv1a_64(identity, sizeof(identity));
+    for (const auto& entry : ts.dio.fds) {
+        const auto& file = entry.second;
+        struct stat st{};
+        if (!file.version || fstat(file.fd, &st) || file.version != DioSliceCache::file_version(st))
+            cacheable = false;
+        const uint64_t part[] = { be_ssd_fnv1a_64(entry.first.data(), entry.first.size()), file.version };
+        model ^= be_ssd_fnv1a_64(part, sizeof(part));
+    }
+    if (cacheable) e->prefix_model = model;
+
+    if (e->prefix_model && (e->opts.tp_world_size == 1 || e->roce) && opts->ssd_cache_dir && opts->ssd_cache_dir[0]) {
         uint64_t b_bytes = static_cast<uint64_t>(opts->ssd_cache_mb ? opts->ssd_cache_mb : 512u) << 20;
         if (be_ssd_cache_init(&e->ssd_cache, opts->ssd_cache_dir, b_bytes, 256u, opts->use_direct_io) == 0) {
             e->has_ssd_cache = true;
@@ -4334,40 +4366,66 @@ struct SsdKvHeader {
     uint32_t num_layers;
     uint32_t seq_len;
     uint64_t payload_bytes;
-    uint8_t  pad[4096 - 24];
+    uint64_t model;
+    uint64_t tokens;
+    uint64_t checksum;
+    uint8_t  pad[4096 - 48];
 };
+static_assert(sizeof(SsdKvHeader) == 4096);
 
-extern "C" int32_t be_engine_save_kv_ssd(be_engine_t *e, const char *path, uint32_t seq_len, double *out_ms) {
+// Slot 0 of every loop. The device stride includes unused positions and other slots.
+static size_t prefix_bytes(const be_engine* e, uint32_t seq) {
+    if (!e->prefix_model || !seq || seq > e->opts.max_seq_len) return 0;
+    return e->info.kv_bytes / e->opts.max_batch_size / e->opts.max_seq_len * seq;
+}
+
+static bool copy_prefix(be_engine* e, uint32_t seq, uint8_t* host, bool restore) {
+    const size_t kvh = e->kv_heads_loc, hd = e->info.head_dim, gph = hd >> 5u;
+    const size_t data = kvh * (e->opts.kv_mode == BE_KV_FP8_DEFAULT ? hd :
+                              e->opts.kv_mode == BE_KV_BF16 ? hd * 2 : gph * 16);
+    const size_t scales = e->opts.kv_mode == BE_KV_BF16 ? 0 : kvh * gph * 4;
+    for (auto& L : e->layers) {
+        for (uint32_t loop = 0; loop < e->num_loops; ++loop) {
+            const size_t offset = size_t(loop) * e->opts.max_batch_size * e->opts.max_seq_len;
+            auto copy = [&](void* base, size_t stride) {
+                if (!stride) return true;
+                uint8_t* dev = static_cast<uint8_t*>(base) + offset * stride;
+                size_t bytes = seq * stride;
+                auto rc = restore ? cudaMemcpy(dev, host, bytes, cudaMemcpyHostToDevice)
+                                  : cudaMemcpy(host, dev, bytes, cudaMemcpyDeviceToHost);
+                host += bytes;
+                return rc == cudaSuccess;
+            };
+            if (!copy(L.d_k_cache, data) || !copy(L.d_v_cache, data) ||
+                !copy(L.d_k_scale, scales) || !copy(L.d_v_scale, scales)) return false;
+        }
+    }
+    return true;
+}
+
+static int32_t save_prefix(be_engine* e, const char* path, uint32_t seq_len, double* out_ms,
+                           const int32_t* prompt) {
     if (!e || !path || seq_len == 0 || seq_len > e->opts.max_seq_len) return BE_ERR_INVALID_ARG;
     auto t0 = std::chrono::steady_clock::now();
-    const size_t kvh = e->kv_heads_loc, hd = e->info.head_dim, gph = hd >> 5u;
-    size_t per_layer_data = (e->opts.kv_mode == BE_KV_FP8_DEFAULT) ? (seq_len * kvh * hd) :
-                            (e->opts.kv_mode == BE_KV_BF16) ? (seq_len * kvh * hd * 2) : (seq_len * kvh * gph * 16);
-    size_t per_layer_sc   = (e->opts.kv_mode == BE_KV_BF16) ? 0 : (seq_len * kvh * gph * 4);
-    size_t pay = 0;
-    for (auto& L : e->layers) if (L.kind == LAYER_ATTN || L.kind == LAYER_MLA) pay += 2 * (per_layer_data + per_layer_sc);
-    size_t tot_aligned = 4096 + ((pay + 4095ULL) & ~4095ULL);
+    const size_t pay = prefix_bytes(e, seq_len);
+    if (!pay) return BE_ERR_UNAVAILABLE;
+    const size_t tot_aligned = 4096 + be_ssd_align_up(pay);
 
     void* buf = nullptr;
     if (posix_memalign(&buf, 4096, tot_aligned) != 0) return BE_ERR_ALLOC_FAILED;
     memset(buf, 0, tot_aligned);
     SsdKvHeader* hdr = static_cast<SsdKvHeader*>(buf);
-    hdr->magic = 0x42454B56u; /* 'BEKV' */
+    hdr->magic = 0x42454B32u; /* BEK2 */
     hdr->kv_mode = e->opts.kv_mode;
     hdr->num_layers = e->info.num_layers;
     hdr->seq_len = seq_len;
     hdr->payload_bytes = pay;
 
-    uint8_t* p = static_cast<uint8_t*>(buf) + 4096;
-    for (auto& L : e->layers) {
-        if (L.kind != LAYER_ATTN && L.kind != LAYER_MLA) continue;
-        cudaMemcpy(p, L.d_k_cache, per_layer_data, cudaMemcpyDeviceToHost); p += per_layer_data;
-        cudaMemcpy(p, L.d_v_cache, per_layer_data, cudaMemcpyDeviceToHost); p += per_layer_data;
-        if (per_layer_sc) {
-            cudaMemcpy(p, L.d_k_scale, per_layer_sc, cudaMemcpyDeviceToHost); p += per_layer_sc;
-            cudaMemcpy(p, L.d_v_scale, per_layer_sc, cudaMemcpyDeviceToHost); p += per_layer_sc;
-        }
-    }
+    hdr->model = e->prefix_model;
+    hdr->tokens = prompt ? be_ssd_fnv1a_64(prompt, size_t(seq_len) * sizeof(*prompt)) : 0;
+    uint8_t* payload = static_cast<uint8_t*>(buf) + sizeof(*hdr);
+    if (!copy_prefix(e, seq_len, payload, false)) { free(buf); return BE_ERR_IO_FAILED; }
+    hdr->checksum = be_ssd_fnv1a_64(payload, pay);
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT, 0644);
     if (fd < 0) fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) { free(buf); return BE_ERR_IO_FAILED; }
@@ -4383,40 +4441,47 @@ extern "C" int32_t be_engine_save_kv_ssd(be_engine_t *e, const char *path, uint3
     return BE_OK;
 }
 
-extern "C" int32_t be_engine_load_kv_ssd(be_engine_t *e, const char *path, uint32_t *out_seq_len, double *out_ms) {
+extern "C" int32_t be_engine_save_kv_ssd(be_engine_t *e, const char *path, uint32_t seq_len, double *out_ms) {
+    return save_prefix(e, path, seq_len, out_ms, nullptr);
+}
+
+static int32_t load_prefix(be_engine* e, const char* path, uint32_t* out_seq_len, double* out_ms,
+                           const int32_t* prompt, uint32_t prompt_len) {
     if (!e || !path || !out_seq_len) return BE_ERR_INVALID_ARG;
+    *out_seq_len = 0;
+    if (!e->prefix_model) return BE_ERR_UNAVAILABLE;
     auto t0 = std::chrono::steady_clock::now();
     struct stat st{};
     if (stat(path, &st) != 0 || st.st_size < 4096) return BE_ERR_IO_FAILED;
     size_t sz = static_cast<size_t>(st.st_size);
-    size_t aligned = (sz + 4095ULL) & ~4095ULL;
+    if (sz % 4096 || sz > 4096 + be_ssd_align_up(prefix_bytes(e, e->opts.max_seq_len)))
+        return BE_ERR_IO_FAILED;
     void* buf = nullptr;
-    if (posix_memalign(&buf, 4096, aligned) != 0) return BE_ERR_ALLOC_FAILED;
+    if (posix_memalign(&buf, 4096, sz) != 0) return BE_ERR_ALLOC_FAILED;
     if (!read_file_slice_dio(path, 0, buf, sz, true)) { free(buf); return BE_ERR_IO_FAILED; }
     const SsdKvHeader* hdr = static_cast<const SsdKvHeader*>(buf);
-    if (hdr->magic != 0x42454B56u || hdr->kv_mode != e->opts.kv_mode || hdr->num_layers != e->info.num_layers) {
+    const uint32_t seq_len = hdr->seq_len;
+    const size_t pay = prefix_bytes(e, seq_len);
+    if (hdr->magic != 0x42454B32u || hdr->model != e->prefix_model ||
+        hdr->kv_mode != e->opts.kv_mode || hdr->num_layers != e->info.num_layers ||
+        !pay || hdr->payload_bytes != pay || sz != 4096 + be_ssd_align_up(pay) ||
+        (prompt && (!hdr->tokens || seq_len >= prompt_len ||
+                    hdr->tokens != be_ssd_fnv1a_64(prompt, size_t(seq_len) * sizeof(*prompt))))) {
         free(buf); return BE_ERR_ABI_MISMATCH;
     }
-    const uint32_t seq_len = hdr->seq_len;
-    const size_t kvh = e->kv_heads_loc, hd = e->info.head_dim, gph = hd >> 5u;
-    size_t per_layer_data = (e->opts.kv_mode == BE_KV_FP8_DEFAULT) ? (seq_len * kvh * hd) :
-                            (e->opts.kv_mode == BE_KV_BF16) ? (seq_len * kvh * hd * 2) : (seq_len * kvh * gph * 16);
-    size_t per_layer_sc   = (e->opts.kv_mode == BE_KV_BF16) ? 0 : (seq_len * kvh * gph * 4);
-    const uint8_t* p = static_cast<const uint8_t*>(buf) + 4096;
-    for (auto& L : e->layers) {
-        if (L.kind != LAYER_ATTN && L.kind != LAYER_MLA) continue;
-        cudaMemcpy(L.d_k_cache, p, per_layer_data, cudaMemcpyHostToDevice); p += per_layer_data;
-        cudaMemcpy(L.d_v_cache, p, per_layer_data, cudaMemcpyHostToDevice); p += per_layer_data;
-        if (per_layer_sc) {
-            cudaMemcpy(L.d_k_scale, p, per_layer_sc, cudaMemcpyHostToDevice); p += per_layer_sc;
-            cudaMemcpy(L.d_v_scale, p, per_layer_sc, cudaMemcpyHostToDevice); p += per_layer_sc;
-        }
+    uint8_t* payload = static_cast<uint8_t*>(buf) + sizeof(*hdr);
+    if (hdr->checksum != be_ssd_fnv1a_64(payload, pay) || !copy_prefix(e, seq_len, payload, true)) {
+        free(buf); return BE_ERR_IO_FAILED;
     }
     free(buf);
     *out_seq_len = seq_len;
     auto t1 = std::chrono::steady_clock::now();
     if (out_ms) *out_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return BE_OK;
+}
+
+extern "C" int32_t be_engine_load_kv_ssd(be_engine_t *e, const char *path, uint32_t *out_seq_len, double *out_ms) {
+    return load_prefix(e, path, out_seq_len, out_ms, nullptr, 0);
 }
 
 extern "C" int32_t be_engine_generate(
@@ -4441,49 +4506,44 @@ extern "C" int32_t be_engine_generate(
      * 1) Bounded O(1) oldest-cache evicting SSD cache pool (`opts.ssd_cache_dir`), OR
      * 2) Single explicit prefix file (`ssd_prefix_path`). */
     uint32_t start_pos = 0;
+    const uint32_t seq = prompt_len - 1u;
+    const size_t pay = (e->opts.tp_world_size == 1 || e->roce) ? prefix_bytes(e, seq) : 0;
+    const bool use_file = pay && !e->has_ssd_cache && ssd_prefix_path && ssd_prefix_path[0];
     uint64_t pfx_key = 0, parent_key = 0;
-    if (e->has_ssd_cache && prompt_len > 1) {
-        uint64_t h0 = be_ssd_fnv1a_64(e->info.arch_name, strlen(e->info.arch_name)) ^ (static_cast<uint64_t>(e->opts.kv_mode) << 56);
-        pfx_key = h0 ^ be_ssd_fnv1a_64(prompt_ids, static_cast<size_t>(prompt_len - 1u) * 4u);
-        parent_key = (prompt_len > 4) ? (h0 ^ be_ssd_fnv1a_64(prompt_ids, static_cast<size_t>((prompt_len - 1u) / 2u) * 4u)) : 0ULL;
-        const size_t kvh = e->kv_heads_loc, hd = e->info.head_dim, gph = hd >> 5u;
-        uint32_t n_attn = 0;
-        for (const auto& L : e->layers) if (L.kind == LAYER_ATTN || L.kind == LAYER_MLA) ++n_attn;
-        const size_t seq_want = prompt_len - 1u;
-        size_t per_d = (e->opts.kv_mode == BE_KV_FP8_DEFAULT) ? (seq_want * kvh * hd) :
-                       (e->opts.kv_mode == BE_KV_BF16) ? (seq_want * kvh * hd * 2) : (seq_want * kvh * gph * 16);
-        size_t per_s = (e->opts.kv_mode == BE_KV_BF16) ? 0 : (seq_want * kvh * gph * 4);
-        size_t pay_sz = static_cast<size_t>(n_attn) * (2 * per_d + 2 * per_s);
-        if (pay_sz > 0) {
-            std::vector<uint8_t> pay(pay_sz);
-            size_t got_b = 0; uint32_t got_tok = 0;
-            auto tl0 = std::chrono::steady_clock::now();
-            if (be_ssd_cache_get(&e->ssd_cache, pfx_key, pay.data(), pay.size(), &got_b, &got_tok) == 0 &&
-                got_b == pay_sz && got_tok == seq_want) {
-                const uint8_t* p = pay.data();
-                for (auto& L : e->layers) {
-                    if (L.kind != LAYER_ATTN && L.kind != LAYER_MLA) continue;
-                    cudaMemcpy(L.d_k_cache, p, per_d, cudaMemcpyHostToDevice); p += per_d;
-                    cudaMemcpy(L.d_v_cache, p, per_d, cudaMemcpyHostToDevice); p += per_d;
-                    if (per_s) {
-                        cudaMemcpy(L.d_k_scale, p, per_s, cudaMemcpyHostToDevice); p += per_s;
-                        cudaMemcpy(L.d_v_scale, p, per_s, cudaMemcpyHostToDevice); p += per_s;
-                    }
-                }
-                start_pos = got_tok;
-                st.prefix_hit_tokens = got_tok;
-                st.ssd_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
-            }
+    if (pay && e->has_ssd_cache) {
+        auto key = [&](uint32_t n) {
+            return e->prefix_model ^ be_ssd_fnv1a_64(prompt_ids, size_t(n) * sizeof(*prompt_ids));
+        };
+        pfx_key = key(seq);
+        if (prompt_len > 4) parent_key = key(seq / 2);
+        std::vector<uint8_t> buf(pay);
+        size_t bytes = 0;
+        uint32_t tokens = 0;
+        auto t0 = std::chrono::steady_clock::now();
+        if (be_ssd_cache_get(&e->ssd_cache, pfx_key, buf.data(), pay, &bytes, &tokens) == 0 &&
+            bytes == pay && tokens == seq && copy_prefix(e, seq, buf.data(), true)) {
+            start_pos = st.prefix_hit_tokens = seq;
+            st.ssd_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         }
-    } else if (ssd_prefix_path && ssd_prefix_path[0]) {
-        uint32_t restored = 0;
-        double load_ms = 0.0;
-        if (be_engine_load_kv_ssd(e, ssd_prefix_path, &restored, &load_ms) == BE_OK && restored < prompt_len) {
-            start_pos = restored;
-            st.prefix_hit_tokens = restored;
-            st.ssd_load_ms = load_ms;
-        }
+    } else if (use_file) {
+        if (load_prefix(e, ssd_prefix_path, &start_pos, &st.ssd_load_ms, prompt_ids, prompt_len) == BE_OK)
+            st.prefix_hit_tokens = start_pos;
     }
+
+    // Even a rank with no usable cache must participate. Never skip prefill
+    // until all ranks have restored the same boundary for the same request.
+    const auto t_vote = std::chrono::steady_clock::now();
+    if (e->roce) {
+        const uint64_t vote[8] = {start_pos, prompt_len,
+            start_pos ? be_ssd_fnv1a_64(prompt_ids, size_t(prompt_len) * sizeof(*prompt_ids)) : 0};
+        int agree = 0;
+        if (be_roce_agree_ctrl_64b(e->roce, vote, &agree) != BE_OK) {
+            *out_len = 0;
+            return BE_ERR_COMM_FAILED;
+        }
+        if (!agree) start_pos = st.prefix_hit_tokens = 0;
+    }
+    const auto vote_time = std::chrono::steady_clock::now() - t_vote;
 
     /* 1. Prefill */
     const bool use_df2 = (enable_ngram_spec != 0u) && e->df2.loaded && (start_pos == 0u);
@@ -4497,7 +4557,8 @@ extern "C" int32_t be_engine_generate(
         e->df2.note_tokens(prompt_ids, prompt_len);
     }
     e->prof_reset_phase();
-    auto t_pf0 = std::chrono::steady_clock::now();
+    // The exchange between the ranks is part of the wait for the first token.
+    auto t_pf0 = std::chrono::steady_clock::now() - vote_time;
     uint32_t rem = prompt_len - start_pos;
     uint32_t cur = start_pos;
     while (rem > 0) {
@@ -4526,33 +4587,14 @@ extern "C" int32_t be_engine_generate(
     e->prof_print("prefill", st.ttft_ms, 1u);
 
     /* Optional SSD Prefix Save (O(1) oldest-cache evicting pool OR single direct file) */
-    if (e->has_ssd_cache && st.prefix_hit_tokens == 0 && prompt_len > 1) {
-        const size_t kvh = e->kv_heads_loc, hd = e->info.head_dim, gph = hd >> 5u;
-        uint32_t n_attn = 0;
-        for (const auto& L : e->layers) if (L.kind == LAYER_ATTN || L.kind == LAYER_MLA) ++n_attn;
-        const size_t seq_save = prompt_len - 1u;
-        size_t per_d = (e->opts.kv_mode == BE_KV_FP8_DEFAULT) ? (seq_save * kvh * hd) :
-                       (e->opts.kv_mode == BE_KV_BF16) ? (seq_save * kvh * hd * 2) : (seq_save * kvh * gph * 16);
-        size_t per_s = (e->opts.kv_mode == BE_KV_BF16) ? 0 : (seq_save * kvh * gph * 4);
-        size_t pay_sz = static_cast<size_t>(n_attn) * (2 * per_d + 2 * per_s);
-        if (pay_sz > 0) {
-            auto ts0 = std::chrono::steady_clock::now();
-            std::vector<uint8_t> pay(pay_sz);
-            uint8_t* p = pay.data();
-            for (const auto& L : e->layers) {
-                if (L.kind != LAYER_ATTN && L.kind != LAYER_MLA) continue;
-                cudaMemcpy(p, L.d_k_cache, per_d, cudaMemcpyDeviceToHost); p += per_d;
-                cudaMemcpy(p, L.d_v_cache, per_d, cudaMemcpyDeviceToHost); p += per_d;
-                if (per_s) {
-                    cudaMemcpy(p, L.d_k_scale, per_s, cudaMemcpyDeviceToHost); p += per_s;
-                    cudaMemcpy(p, L.d_v_scale, per_s, cudaMemcpyDeviceToHost); p += per_s;
-                }
-            }
-            (void)be_ssd_cache_put(&e->ssd_cache, pfx_key, parent_key, static_cast<uint32_t>(seq_save), pay.data(), pay.size(), 0u);
-            st.ssd_save_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
-        }
-    } else if (ssd_prefix_path && ssd_prefix_path[0] && st.prefix_hit_tokens == 0 && prompt_len > 1) {
-        be_engine_save_kv_ssd(e, ssd_prefix_path, prompt_len - 1u, &st.ssd_save_ms);
+    if (!start_pos && pay && e->has_ssd_cache) {
+        auto t0 = std::chrono::steady_clock::now();
+        std::vector<uint8_t> buf(pay);
+        if (copy_prefix(e, seq, buf.data(), false))
+            (void)be_ssd_cache_put(&e->ssd_cache, pfx_key, parent_key, seq, buf.data(), pay, 0u);
+        st.ssd_save_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    } else if (!start_pos && use_file) {
+        save_prefix(e, ssd_prefix_path, seq, &st.ssd_save_ms, prompt_ids);
     }
     if (e->has_ssd_cache) {
         be_ssd_cache_stats_t cs{};

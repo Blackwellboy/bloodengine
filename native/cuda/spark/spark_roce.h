@@ -100,6 +100,8 @@ int32_t be_roce_reduce_scatter_mxfp8(
     be_roce_comm_t *comm, const void *d_in_bf16, void *d_out_bf16, size_t total_elems, void *cuda_stream);
 int32_t be_roce_allgather_fp8(
     be_roce_comm_t *comm, const void *d_in_local, void *d_out_full, size_t local_bytes, void *cuda_stream);
+/* All ranks receive the same equality result for their 64-byte messages. */
+int32_t be_roce_agree_ctrl_64b(be_roce_comm_t *comm, const void *msg_64b, int *agree);
 int32_t be_roce_bcast_ctrl_64b(be_roce_comm_t *comm, void *msg_64b);
 int32_t be_roce_selftest_tp2(const be_roce_config_t *cfg, be_roce_stats_t *out_stats);
 int32_t be_roce_selftest_cluster(
