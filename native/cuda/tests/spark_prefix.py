@@ -39,20 +39,36 @@ CHECK = r"""
     const uint32_t length = atoi(getenv("LENGTH"));
     uint32_t n = 0;
     be_gen_stats_t stats{};
-    auto& attn = e->layers[0];
-    auto* k = static_cast<uint8_t*>(attn.d_k_cache);
-    // Slot zero of each loop is separated by every batch slot, not by the saved length.
-    size_t stride = size_t(opts.max_seq_len)*opts.max_batch_size*e->kv_heads_loc*e->info.head_dim;
-    if (opts.kv_mode == BE_KV_BF16) stride *= 2;
-    if (opts.kv_mode == BE_KV_TQ4) stride /= 2;
-    if (getenv("SEED")) {
-        k[0] = 71;
-        if (e->num_loops > 1) {
-            k[stride] = 92;
-            static_cast<uint8_t*>(attn.d_v_cache)[stride+7] = 27;
-            if (attn.d_v_scale) attn.d_v_scale[opts.max_seq_len*opts.max_batch_size] = 123;
+    // Give every byte of slot zero its own value in each layer, loop and buffer.
+    // Prints 1 if exactly the first count positions hold them, 0 if all is empty, else 2.
+    auto cache = [&](uint32_t count, bool fill) {
+        const size_t heads = e->kv_heads_loc, dim = e->info.head_dim, scale = heads*(dim/32)*4;
+        const size_t data = opts.kv_mode == BE_KV_BF16 ? heads*dim*2 :
+                            opts.kv_mode == BE_KV_TQ4 ? heads*(dim/32)*16 : heads*dim;
+        bool same = true, empty = true;
+        for (size_t li = 0; li < e->layers.size(); ++li) {
+            auto& L = e->layers[li];
+            if (L.kind != LAYER_ATTN) continue;
+            void* bases[] = {L.d_k_cache, L.d_v_cache, L.d_k_scale, L.d_v_scale};
+            for (size_t b = 0; b < 4; ++b) {
+                auto* p = static_cast<uint8_t*>(bases[b]);
+                if (!p) { assert(b > 1 && opts.kv_mode == BE_KV_BF16); continue; }
+                const size_t stride = b < 2 ? data : scale, slot = opts.max_seq_len*stride;
+                for (size_t loop = 0; loop < e->num_loops; ++loop) {
+                    for (size_t i = 0; i < slot*opts.max_batch_size; ++i) {
+                        uint8_t& got = p[loop*opts.max_batch_size*slot+i];
+                        const uint8_t want = i < count*stride ? 1+(i+i/251*7+li*31+b*57+loop*101)%251 : 0;
+                        if (fill) got = want;
+                        same &= got == want;
+                        empty &= got == 0;
+                    }
+                }
+            }
         }
-    }
+        return empty ? 0 : same ? 1 : 2;
+    };
+    const bool seeded = getenv("SEED") != nullptr;
+    if (seeded) cache(opts.max_seq_len, true);
     int status;
     if (getenv("RECURRENT")) {
         auto& rec = e->layers[1];
@@ -72,11 +88,7 @@ CHECK = r"""
         status = be_engine_generate(e, prompt, length, 1, -1, 0, path, &token, &n, &stats);
         n = stats.prefix_hit_tokens;
     }
-    if (e->num_loops > 1 && k[stride] == 92) {
-        assert(static_cast<uint8_t*>(attn.d_v_cache)[stride+7] == 27);
-        if (attn.d_v_scale) assert(attn.d_v_scale[opts.max_seq_len*opts.max_batch_size] == 123);
-    }
-    printf("%d %u %u %u\n", status, n, k[0], e->num_loops > 1 ? k[stride] : 0);
+    printf("%d %u %d\n", status, n, cache(seeded ? opts.max_seq_len : n, false));
 """
 
 
@@ -133,12 +145,12 @@ def test(tmp):
     for pool in (False, True):
         for kv in range(3):
             opts = dict(kv=kv, pool=pool)
-            check("cold", run(seed=True, **opts), (0,0,71,0))
-            check("hit", run(**opts), (0,136,71,0))
+            check("cold", run(seed=True, **opts), (0,0,1))
+            check("hit", run(**opts), (0,136,1))
             if not pool:
-                check("extension", run(length=317, **opts), (0,136,71,0))
-            check("other model", run(b, **opts), (0,0,0,0))
-            check("changed prompt", run(first=2, **opts), (0,0,0,0))
+                check("extension", run(length=317, **opts), (0,136,1))
+            check("other model", run(b, **opts), (0,0,0))
+            check("changed prompt", run(first=2, **opts), (0,0,0))
         for kind in ("conv", "linear_attention", "loop"):
             path = tmp/kind
             model(path, kind)
@@ -150,22 +162,22 @@ def test(tmp):
                         errors.append(("incomplete recurrent snapshot", probe))
             for kv in range(3 if kind == "loop" else 1):
                 run(path, kv=kv, pool=pool, seed=True)
-                expected = (0,136,71,92) if kind == "loop" else (0,0,0,0)
+                expected = (0,136,1) if kind == "loop" else (0,0,0)
                 check(kind, run(path, kv=kv, pool=pool), expected)
 
     file = tmp/"prefix"
-    check("manual save", run(api="SAVE", seed=True), (0,0,71,0))
-    check("manual hit", run(api="LOAD"), (0,137,71,0))
-    check("unknown prompt", run(length=317), (0,0,0,0))
+    check("manual save", run(api="SAVE", seed=True), (0,0,1))
+    check("manual hit", run(api="LOAD"), (0,137,1))
+    check("unknown prompt", run(length=317), (0,0,0))
     run(api="SAVE", seed=True)
     with (a/"model.safetensors").open("r+b") as f:
         f.seek(-4, 2)
         f.write(struct.pack("<f", 0.75))
-    check("changed weights", run(api="LOAD")[1:], (0,0,0))
+    check("changed weights", run(api="LOAD")[1:], (0,0))
     run(api="SAVE", seed=True, tp=2)
-    check("own rank", run(api="LOAD", tp=2), (0,137,71,0))
-    check("other rank", run(api="LOAD", tp=2, rank=1)[1:], (0,0,0))
-    check("other split", run(api="LOAD")[1:], (0,0,0))
+    check("own rank", run(api="LOAD", tp=2), (0,137,1))
+    check("other rank", run(api="LOAD", tp=2, rank=1)[1:], (0,0))
+    check("other split", run(api="LOAD")[1:], (0,0))
     # Per-rank local files, one shared prompt. A missing or shorter hit must
     # make both ranks start at zero before any forward collective is issued.
     def pair(pool=False, seed=False, length=137, fail=False):
@@ -189,14 +201,14 @@ def test(tmp):
         for proc in procs:
             out, _ = proc.communicate(timeout=15)
             assert proc.returncode == 0
-            status, hit, key, _ = map(int, out.strip().splitlines()[-1].split())
+            status, hit, key = map(int, out.strip().splitlines()[-1].split())
             results.append((status, hit, key))
         return results
 
     for pool in (True, False):
-        check("cold pair", pair(pool, seed=True), [(0,0,71)]*2)
-        check("matching pair", pair(pool), [(0,136,71)]*2)
-    check("extended pair", pair(length=317), [(0,136,71)]*2)
+        check("cold pair", pair(pool, seed=True), [(0,0,1)]*2)
+        check("matching pair", pair(pool), [(0,136,1)]*2)
+    check("extended pair", pair(length=317), [(0,136,1)]*2)
     check("control failure", [r[0] for r in pair(fail=True)], [-7,-7])
     short = (tmp/"file0").read_bytes() if (tmp/"file0").exists() else None
     (tmp/"file1").unlink(missing_ok=True)
@@ -213,7 +225,7 @@ def test(tmp):
                 good[:4096]+bytes([good[4096]^1])+good[4097:]):
         file.write_bytes(bad)
         rc, *out = run(api="LOAD")
-        assert rc != 0 and out == [0,0,0]
+        assert rc != 0 and out == [0,0]
 
 
 with TemporaryDirectory() as directory:
