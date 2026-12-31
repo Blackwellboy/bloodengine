@@ -40,7 +40,7 @@ pub struct RestorePinGuard {
     pub active: bool,
 }
 
-/// Dense Structure-of-Arrays (`@derive(std.SoA)`) metadata row for cached prefix entries.
+/// Dense Structure-of-Arrays (`@derive(std.SoA)`) metadata row for cached prefix entries (<= 64 bytes).
 /// Keeping variable-length `Vec<i32>` token buffers out of the hot metadata columns allows
 /// `PrefixCachePool.lookup` and `evict_oldest_unpinned` to scan metadata in L1D cache
 /// under `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`.
@@ -60,6 +60,19 @@ pub struct PrefixMeta {
     pub bucket_id: u8,
     pub has_replay_anchor: bool,
     pub alive: bool,
+}
+
+/// Compact secondary/tertiary (`4`-token and `1`-token) intrusive hash links kept in a separate
+/// `@derive(std.SoA)` table so `PrefixMeta` stays within a single 64-byte cache line and hot
+/// `>= 8`-token prefix hits never touch short-prefix index columns.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct PrefixShortLinks {
+    pub next_hash4: u32,
+    pub next_hash1: u32,
+    pub bucket4_id: u8,
+    pub bucket1_id: u8,
+    pub in_hash4: bool,
+    pub in_hash1: bool,
 }
 
 /// Result of a prefix cache lookup.
@@ -112,8 +125,11 @@ pub fn is_finite_f32_slab(data: [f32]) -> bool {
 /// zero-leak `free_head` slot recycling (`0` hot-path allocations!).
 pub struct PrefixCachePool {
     pub metas: PrefixMeta.SoA,
+    pub short_links: PrefixShortLinks.SoA,
     pub token_store: Vec<Vec<i32>>,
     pub hash_heads: Vec<u32>,
+    pub hash4_heads: Vec<u32>,
+    pub hash1_heads: Vec<u32>,
     pub free_head: u32,
     pub recycled_slots: u64,
     pub next_id: u64,
@@ -127,8 +143,11 @@ pub struct PrefixCachePool {
 pub fn PrefixCachePool.new() -> PrefixCachePool {
     PrefixCachePool {
         metas: PrefixMeta.SoA.new(),
+        short_links: PrefixShortLinks.SoA.new(),
         token_store: [],
         hash_heads: Vec.filled(PREFIX_HASH_BUCKETS.to_u64(), PREFIX_SLOT_NONE),
+        hash4_heads: Vec.filled(PREFIX_HASH_BUCKETS.to_u64(), PREFIX_SLOT_NONE),
+        hash1_heads: Vec.filled(PREFIX_HASH_BUCKETS.to_u64(), PREFIX_SLOT_NONE),
         free_head: PREFIX_SLOT_NONE,
         recycled_slots: 0u64,
         next_id: 1,
@@ -213,9 +232,24 @@ priv fn insert_prefix_entry(
     let id = pool.next_id
     pool.next_id += 1
     let first_tok = if tokens.is_empty() { 0i32 } else { tokens[0] }
-    let anchor = entry_anchor_len(tokens.len())
+    let tlen = tokens.len()
+    let anchor = entry_anchor_len(tlen)
     let bucket = prefix_window_bucket(cache_salt_hash, media_content_hash, tokens, anchor)
     let prev_head = pool.hash_heads[bucket]
+    let link_hash4 = tlen >= 8u64
+    let link_hash1 = tlen >= 4u64
+    let bucket4: u64 = if link_hash4 {
+        prefix_window_bucket(cache_salt_hash, media_content_hash, tokens, 4u64)
+    } else {
+        0u64
+    }
+    let bucket1: u64 = if link_hash1 {
+        prefix_window_bucket(cache_salt_hash, media_content_hash, tokens, 1u64)
+    } else {
+        0u64
+    }
+    let prev_head4 = if link_hash4 { pool.hash4_heads[bucket4] } else { PREFIX_SLOT_NONE }
+    let prev_head1 = if link_hash1 { pool.hash1_heads[bucket1] } else { PREFIX_SLOT_NONE }
     let anchor_tok = if has_replay_anchor { replay_next_token } else { -1i32 }
 
     // Recycle an evicted slot from the intrusive `free_head` stack before growing `metas`/`token_store`!
@@ -229,7 +263,7 @@ priv fn insert_prefix_entry(
         pool.metas.cache_salt_hash[s] = cache_salt_hash
         pool.metas.media_content_hash[s] = media_content_hash
         pool.metas.first_token[s] = first_tok
-        pool.metas.token_len[s] = tokens.len().to_u32()
+        pool.metas.token_len[s] = tlen.to_u32()
         pool.metas.tier[s] = tier
         pool.metas.byte_size[s] = byte_size
         pool.metas.last_touch_tick[s] = pool.tick
@@ -239,14 +273,26 @@ priv fn insert_prefix_entry(
         pool.metas.has_replay_anchor[s] = has_replay_anchor
         pool.metas.replay_next_token[s] = anchor_tok
         pool.metas.alive[s] = true
+        pool.short_links.next_hash4[s] = prev_head4
+        pool.short_links.next_hash1[s] = prev_head1
+        pool.short_links.bucket4_id[s] = bucket4.to_u8()
+        pool.short_links.bucket1_id[s] = bucket1.to_u8()
+        pool.short_links.in_hash4[s] = link_hash4
+        pool.short_links.in_hash1[s] = link_hash1
 
         pool.token_store[s].clear()
         let ti: u64 = 0u64
-        while ti < tokens.len() {
+        while ti < tlen {
             pool.token_store[s].push(tokens[ti])
             ti += 1u64
         }
         pool.hash_heads[bucket] = slot_idx
+        if link_hash4 {
+            pool.hash4_heads[bucket4] = slot_idx
+        }
+        if link_hash1 {
+            pool.hash1_heads[bucket1] = slot_idx
+        }
         return id
     }
 
@@ -256,7 +302,7 @@ priv fn insert_prefix_entry(
         cache_salt_hash: cache_salt_hash,
         media_content_hash: media_content_hash,
         first_token: first_tok,
-        token_len: tokens.len().to_u32(),
+        token_len: tlen.to_u32(),
         tier: tier,
         byte_size: byte_size,
         last_touch_tick: pool.tick,
@@ -267,8 +313,22 @@ priv fn insert_prefix_entry(
         replay_next_token: anchor_tok,
         alive: true,
     })
+    pool.short_links.push(PrefixShortLinks {
+        next_hash4: prev_head4,
+        next_hash1: prev_head1,
+        bucket4_id: bucket4.to_u8(),
+        bucket1_id: bucket1.to_u8(),
+        in_hash4: link_hash4,
+        in_hash1: link_hash1,
+    })
     pool.token_store.push(tokens.to_vec())
     pool.hash_heads[bucket] = slot_idx
+    if link_hash4 {
+        pool.hash4_heads[bucket4] = slot_idx
+    }
+    if link_hash1 {
+        pool.hash1_heads[bucket1] = slot_idx
+    }
     id
 }
 
@@ -424,7 +484,7 @@ pub fn PrefixCachePool.evict_oldest_unpinned(mut pool: PrefixCachePool) -> Optio
     let bucket = pool.metas.bucket_id[victim_slot].to_u64()
     let target_u32 = victim_slot.to_u32()
 
-    // Unlink victim_slot from its intrusive hash bucket chain in O(bucket_depth).
+    // Unlink victim_slot from its primary intrusive hash bucket chain in O(bucket_depth).
     let cur = pool.hash_heads[bucket]
     let prev = PREFIX_SLOT_NONE
     while cur != PREFIX_SLOT_NONE {
@@ -442,6 +502,52 @@ pub fn PrefixCachePool.evict_oldest_unpinned(mut pool: PrefixCachePool) -> Optio
         cur = nxt
     }
 
+    // Unlink victim_slot from secondary 4-token bucket chain if linked (`token_len >= 8`).
+    if pool.short_links.in_hash4[victim_slot] {
+        let b4 = pool.short_links.bucket4_id[victim_slot].to_u64()
+        let c4 = pool.hash4_heads[b4]
+        let p4 = PREFIX_SLOT_NONE
+        while c4 != PREFIX_SLOT_NONE {
+            let cidx = c4.to_u64()
+            let nxt = pool.short_links.next_hash4[cidx]
+            if c4 == target_u32 {
+                if p4 == PREFIX_SLOT_NONE {
+                    pool.hash4_heads[b4] = nxt
+                } else {
+                    pool.short_links.next_hash4[p4.to_u64()] = nxt
+                }
+                break
+            }
+            p4 = c4
+            c4 = nxt
+        }
+        pool.short_links.in_hash4[victim_slot] = false
+        pool.short_links.next_hash4[victim_slot] = PREFIX_SLOT_NONE
+    }
+
+    // Unlink victim_slot from tertiary 1-token bucket chain if linked (`token_len >= 4`).
+    if pool.short_links.in_hash1[victim_slot] {
+        let b1 = pool.short_links.bucket1_id[victim_slot].to_u64()
+        let c1 = pool.hash1_heads[b1]
+        let p1 = PREFIX_SLOT_NONE
+        while c1 != PREFIX_SLOT_NONE {
+            let cidx = c1.to_u64()
+            let nxt = pool.short_links.next_hash1[cidx]
+            if c1 == target_u32 {
+                if p1 == PREFIX_SLOT_NONE {
+                    pool.hash1_heads[b1] = nxt
+                } else {
+                    pool.short_links.next_hash1[p1.to_u64()] = nxt
+                }
+                break
+            }
+            p1 = c1
+            c1 = nxt
+        }
+        pool.short_links.in_hash1[victim_slot] = false
+        pool.short_links.next_hash1[victim_slot] = PREFIX_SLOT_NONE
+    }
+
     pool.token_store[victim_slot].clear()
     pool.metas.alive[victim_slot] = false
     pool.metas.token_len[victim_slot] = 0u32
@@ -451,8 +557,62 @@ pub fn PrefixCachePool.evict_oldest_unpinned(mut pool: PrefixCachePool) -> Optio
     .Some(victim_id)
 }
 
-/// O(1)-bucketed lookup probing up to 3 multi-token prefix tiers (`8`, `4`, `1` tokens) while
-/// respecting salt isolation, VL media-hash isolation, and `bypass_cache` (`0` allocs, `0` copies!).
+/// Probe one intrusive bucket chain (`tier_kind`: 0 = primary `next_hash`, 1 = `next_hash4`, 2 = `next_hash1`)
+/// updating `(best_idx, best_len, best_id, best_tier, best_exact)` in-place (`0` allocs).
+@inline
+priv fn scan_prefix_chain(
+    pool: PrefixCachePool,
+    head: u32,
+    tier_kind: u32,
+    first_tok: i32,
+    cache_salt_hash: u64,
+    media_content_hash: u64,
+    prompt: [i32],
+    best_idx_in: u32,
+    best_len_in: u32,
+    best_id_in: u64,
+    best_tier_in: CacheTier,
+    best_exact_in: bool,
+) -> (u32, u32, u64, CacheTier, bool) {
+    let best_idx = best_idx_in
+    let best_len = best_len_in
+    let best_id = best_id_in
+    let best_tier = best_tier_in
+    let best_exact = best_exact_in
+    let plen = prompt.len()
+    let cur = head
+    while cur != PREFIX_SLOT_NONE {
+        let idx = cur.to_u64()
+        let nxt = if tier_kind == 0u32 {
+            pool.metas.next_hash[idx]
+        } else if tier_kind == 1u32 {
+            pool.short_links.next_hash4[idx]
+        } else {
+            pool.short_links.next_hash1[idx]
+        }
+        if pool.metas.alive[idx]
+            && pool.metas.first_token[idx] == first_tok
+            && pool.metas.cache_salt_hash[idx] == cache_salt_hash
+            && pool.metas.media_content_hash[idx] == media_content_hash
+        {
+            let shared = common_prefix_len(pool.token_store[idx], prompt)
+            if shared > best_len {
+                best_len = shared
+                best_idx = cur
+                best_id = pool.metas.entry_id[idx]
+                best_tier = pool.metas.tier[idx]
+                let stored_len = pool.metas.token_len[idx].to_u64()
+                best_exact = shared.to_u64() == plen && stored_len == plen
+            }
+        }
+        cur = nxt
+    }
+    (best_idx, best_len, best_id, best_tier, best_exact)
+}
+
+/// O(1)-bucketed multi-tier lookup probing `8`-token, `4`-token, and `1`-token prefix indexes with
+/// exact short-circuiting so `>= 8`-token hits remain single-bucket O(1) while partial prefix hits
+/// of length `1..=7` against `>= 8`-token cached entries are ALWAYS found (`0` allocs, `0` copies!).
 @inline
 pub fn PrefixCachePool.lookup(
     mut pool: PrefixCachePool,
@@ -476,54 +636,113 @@ pub fn PrefixCachePool.lookup(
 
     let first_tok = prompt[0]
     let plen = prompt.len()
-    let b0 = prefix_window_bucket(cache_salt_hash, media_content_hash, prompt, 8u64)
-    let b1 = if plen >= 4u64 {
-        prefix_window_bucket(cache_salt_hash, media_content_hash, prompt, 4u64)
-    } else {
-        b0
-    }
-    let b2 = prefix_window_bucket(cache_salt_hash, media_content_hash, prompt, 1u64)
-
     let best_idx: u32 = PREFIX_SLOT_NONE
-    let best_len: u32 = 0
-    let best_id: u64 = 0
+    let best_len: u32 = 0u32
+    let best_id: u64 = 0u64
     let best_tier: CacheTier = .GpuRam
     let best_exact = false
 
-    let pass: u32 = 0u32
-    while pass < 3u32 {
-        let bucket: u64 = if pass == 0u32 {
-            b0
-        } else if pass == 1u32 {
-            b1
-        } else {
-            b2
-        }
-        let skip = (pass == 1u32 && bucket == b0) || (pass == 2u32 && (bucket == b0 || bucket == b1))
-        if !skip {
-            let cur = pool.hash_heads[bucket]
-            while cur != PREFIX_SLOT_NONE {
-                let idx = cur.to_u64()
-                let nxt = pool.metas.next_hash[idx]
-                if pool.metas.alive[idx]
-                    && pool.metas.first_token[idx] == first_tok
-                    && pool.metas.cache_salt_hash[idx] == cache_salt_hash
-                    && pool.metas.media_content_hash[idx] == media_content_hash
-                {
-                    let shared = common_prefix_len(pool.token_store[idx], prompt)
-                    if shared > best_len {
-                        best_len = shared
-                        best_idx = cur
-                        best_id = pool.metas.entry_id[idx]
-                        best_tier = pool.metas.tier[idx]
-                        let stored_len = pool.metas.token_len[idx].to_u64()
-                        best_exact = shared.to_u64() == plen && stored_len == plen
-                    }
-                }
-                cur = nxt
-            }
-        }
-        pass += 1u32
+    // Pass 0 (fast path): probe 8-token primary bucket if `prompt.len() >= 8`.
+    // Short-circuits immediately when `best_len >= 8` (guaranteed global optimum!).
+    if plen >= 8u64 {
+        let b8 = prefix_window_bucket(cache_salt_hash, media_content_hash, prompt, 8u64)
+        let r0 = scan_prefix_chain(
+            pool,
+            pool.hash_heads[b8],
+            0u32,
+            first_tok,
+            cache_salt_hash,
+            media_content_hash,
+            prompt,
+            best_idx,
+            best_len,
+            best_id,
+            best_tier,
+            best_exact,
+        )
+        best_idx = r0.0
+        best_len = r0.1
+        best_id = r0.2
+        best_tier = r0.3
+        best_exact = r0.4
+    }
+
+    // Pass 1: if no `>= 8`-token match found and `prompt.len() >= 4`, probe BOTH primary 4-token
+    // bucket (`4..=7`-token entries) and secondary `hash4_heads` (`>= 8`-token entries matching `prompt[0..4]`).
+    if best_len < 8u32 && plen >= 4u64 {
+        let b4 = prefix_window_bucket(cache_salt_hash, media_content_hash, prompt, 4u64)
+        let r1a = scan_prefix_chain(
+            pool,
+            pool.hash_heads[b4],
+            0u32,
+            first_tok,
+            cache_salt_hash,
+            media_content_hash,
+            prompt,
+            best_idx,
+            best_len,
+            best_id,
+            best_tier,
+            best_exact,
+        )
+        let r1b = scan_prefix_chain(
+            pool,
+            pool.hash4_heads[b4],
+            1u32,
+            first_tok,
+            cache_salt_hash,
+            media_content_hash,
+            prompt,
+            r1a.0,
+            r1a.1,
+            r1a.2,
+            r1a.3,
+            r1a.4,
+        )
+        best_idx = r1b.0
+        best_len = r1b.1
+        best_id = r1b.2
+        best_tier = r1b.3
+        best_exact = r1b.4
+    }
+
+    // Pass 2: if no `>= 4`-token match found, probe BOTH primary 1-token bucket (`1..=3`-token entries)
+    // and tertiary `hash1_heads` (`>= 4`-token and `>= 8`-token entries sharing `prompt[0]`).
+    if best_len < 4u32 {
+        let b1 = prefix_window_bucket(cache_salt_hash, media_content_hash, prompt, 1u64)
+        let r2a = scan_prefix_chain(
+            pool,
+            pool.hash_heads[b1],
+            0u32,
+            first_tok,
+            cache_salt_hash,
+            media_content_hash,
+            prompt,
+            best_idx,
+            best_len,
+            best_id,
+            best_tier,
+            best_exact,
+        )
+        let r2b = scan_prefix_chain(
+            pool,
+            pool.hash1_heads[b1],
+            2u32,
+            first_tok,
+            cache_salt_hash,
+            media_content_hash,
+            prompt,
+            r2a.0,
+            r2a.1,
+            r2a.2,
+            r2a.3,
+            r2a.4,
+        )
+        best_idx = r2b.0
+        best_len = r2b.1
+        best_id = r2b.2
+        best_tier = r2b.3
+        best_exact = r2b.4
     }
 
     if best_idx != PREFIX_SLOT_NONE && best_len > 0 {

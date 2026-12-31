@@ -9,7 +9,7 @@
  *
  * Coverage:
  *   1. Core ops: RMSNorm (std + Gemma 1+w + BF16 fused residual), LayerNorm, SwiGLU/Clamped/GeGLU/GELU,
- *      Zero-table RoPE (NeoX / Interleaved / YaRN / 3D M-RoPE), BF16 GEMV, Lossless BF12 GEMV
+ *      Zero-table RoPE (NeoX / Interleaved / YaRN / 3D M-RoPE), BF16 GEMV, Compact 12-bit BF12 GEMV
  *   2. Attention & KV: Default FP8 E4M3 SDPA (single, ragged-KV batched B=1..32, Split-K),
  *      Compact TQ4 (FWHT32 4-bit word-packed KV), MLA Compressed KV + CSA2 Top-K, Bidirectional Attn
  *   3. Quantized Linear & Blackwell MMA (14 formats):
@@ -37,7 +37,7 @@ namespace bloodengine::spark {
 using namespace bloodengine::cuda_math;
 
 /* ============================================================================
- * 1. Core Ops: RMSNorm, LayerNorm, Activations, RoPE, GEMV, Lossless BF12
+ * 1. Core Ops: RMSNorm, LayerNorm, Activations, RoPE, GEMV, Compact 12-bit BF12
  * ============================================================================ */
 
 struct RmsNormDesc {
@@ -271,7 +271,7 @@ static __global__ __launch_bounds__(128, 4) void k_spark_gemv_bf16_l1na(
     if (lane == 0) d.y[row] = sum;
 }
 
-/* Lossless BF12 pack (8 BF16 weights -> 3 uint32 = 12 bytes, 1.5 B/param, +25% LPDDR5X BW!) */
+/* Compact lossy 12-bit BF12 pack (8 BF16 weights -> 3 uint32 = 12 bytes, 1.5 B/param, +25% LPDDR5X BW!) */
 struct Bf12PackDesc {
     const __nv_bfloat16* src;
     uint32_t* dst;

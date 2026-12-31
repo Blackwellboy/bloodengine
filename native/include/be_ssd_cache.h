@@ -35,12 +35,18 @@ extern "C" {
 #define BE_SSD_ALIGN        4096u
 #define BE_SSD_HASH_BUCKETS 512u
 #define BE_SSD_HDR_MAGIC    0x31435342u /* 'BSC1' */
+#define BE_SSD_HDR_VERSION  2u
 #define BE_SSD_MAN_MAGIC    0x324D5342u /* 'BSM2' */
+#define BE_SSD_MAN_VERSION  3u
 
 typedef struct be_ssd_slot_meta {
     uint64_t key_hash;
     uint64_t parent_hash;
     uint64_t payload_fnv1a;
+    uint64_t payload_hash2;  /* Independent 64-bit digest (paired with payload_fnv1a = 128-bit check) */
+    uint64_t model_tag;      /* Model/architecture/KV-layout tag verified on lookup */
+    uint64_t token_hash_lo;  /* 128-bit token-prefix verification tag (low 64 bits) */
+    uint64_t token_hash_hi;  /* 128-bit token-prefix verification tag (high 64 bits) */
     uint64_t payload_bytes;
     uint64_t aligned_bytes;
     uint64_t last_tick;
@@ -51,6 +57,7 @@ typedef struct be_ssd_slot_meta {
     uint32_t pinned;
     uint32_t active;
     uint32_t token_count;
+    uint32_t reserved_pad;
 } be_ssd_slot_meta_t;
 
 typedef struct be_ssd_cache_stats {
@@ -96,6 +103,10 @@ typedef struct be_ssd_entry_hdr {
     uint64_t parent_hash;
     uint64_t payload_bytes;
     uint64_t payload_fnv1a;
+    uint64_t payload_hash2;
+    uint64_t model_tag;
+    uint64_t token_hash_lo;
+    uint64_t token_hash_hi;
     uint32_t token_count;
     uint32_t reserved;
 } be_ssd_entry_hdr_t;
@@ -108,6 +119,72 @@ static inline uint64_t be_ssd_fnv1a_64(const void *data, size_t len) {
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+static inline uint64_t be_ssd_rotl64(uint64_t x, unsigned r) {
+    return (x << r) | (x >> (64u - r));
+}
+
+/* Independent 64-bit SplitMix/wyhash-style avalanche digest paired with FNV-1a for 128-bit integrity. */
+static inline uint64_t be_ssd_mix_64(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h1 = 0x9E3779B97F4A7C15ULL ^ (uint64_t)len;
+    uint64_t h2 = 0xBF58476D1CE4E5B9ULL + ((uint64_t)len * 0x94D049BB133111EBULL);
+    size_t i = 0;
+    while (i + 8u <= len) {
+        uint64_t v = 0;
+        memcpy(&v, p + i, 8u);
+        v *= 0xBF58476D1CE4E5B9ULL;
+        v = be_ssd_rotl64(v, 31u);
+        v *= 0x94D049BB133111EBULL;
+        h1 ^= v;
+        h1 = be_ssd_rotl64(h1, 27u) * 5ULL + 0x52DCE729ULL;
+        h2 ^= (v + h1);
+        h2 = be_ssd_rotl64(h2, 33u) * 0xFF51AFD7ED558CCDULL;
+        i += 8u;
+    }
+    if (i < len) {
+        uint64_t tail = 0;
+        for (size_t j = 0; j < len - i; ++j) tail |= ((uint64_t)p[i + j]) << (j * 8u);
+        h1 ^= tail * 0xBF58476D1CE4E5B9ULL;
+        h2 ^= be_ssd_rotl64(tail, 23u) * 0x94D049BB133111EBULL;
+    }
+    uint64_t z = h1 ^ be_ssd_rotl64(h2, 17u) ^ (uint64_t)len;
+    z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31u);
+}
+
+/* Compute collision-resistant 128-bit verification tag over (model_tag, token_count, tokens[0..n-1]). */
+static inline void be_ssd_hash_tokens_128(
+    const int32_t *tokens, size_t n_tokens, uint64_t model_tag,
+    uint64_t *out_lo, uint64_t *out_hi)
+{
+    uint64_t lo = 14695981039346656037ULL ^ model_tag;
+    uint64_t hi = 0xD6E8FEB86659FD93ULL ^ (model_tag * 0x9E3779B97F4A7C15ULL);
+    lo = (lo ^ (uint64_t)n_tokens) * 1099511628211ULL;
+    hi = be_ssd_rotl64(hi ^ ((uint64_t)n_tokens * 0xBF58476D1CE4E5B9ULL), 29u);
+    for (size_t i = 0; i < n_tokens; ++i) {
+        const uint64_t t = (uint64_t)(uint32_t)tokens[i];
+        lo = (lo ^ t) * 1099511628211ULL;
+        uint64_t m = (t + 0x9E3779B97F4A7C15ULL + (uint64_t)i) * 0xBF58476D1CE4E5B9ULL;
+        hi = be_ssd_rotl64(hi ^ m, 31u) * 0x94D049BB133111EBULL + lo;
+    }
+    lo ^= lo >> 33u; lo *= 0xFF51AFD7ED558CCDULL; lo ^= lo >> 33u;
+    hi ^= hi >> 30u; hi *= 0xC4CEB9FE1A85EC53ULL; hi ^= hi >> 31u;
+    if (out_lo) *out_lo = lo;
+    if (out_hi) *out_hi = hi;
+}
+
+/* NaN/Inf guard for restored FP32 KV / scale buffers (bit-exact, immune to -ffast-math). */
+static inline int be_ssd_check_f32_finite(const float *data, size_t count) {
+    if (!data && count > 0) return 0;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t bits = 0;
+        memcpy(&bits, &data[i], sizeof(bits));
+        if ((bits & 0x7F800000u) == 0x7F800000u) return 0;
+    }
+    return 1;
 }
 
 static inline uint32_t be_ssd_hash_bucket(uint64_t key_hash) {
@@ -273,7 +350,7 @@ static inline void be_ssd_save_manifest(const be_ssd_cache_t *c) {
     FILE *f = fopen(tpath, "wb");
     if (!f) return;
     uint32_t hdr[8] = {
-        BE_SSD_MAN_MAGIC, 2u, c->max_slots, c->head,
+        BE_SSD_MAN_MAGIC, BE_SSD_MAN_VERSION, c->max_slots, c->head,
         c->tail, c->active_entries, c->free_head, 0u
     };
     fwrite(hdr, sizeof(uint32_t), 8, f);
@@ -312,23 +389,37 @@ static inline int be_ssd_cache_init(
     if (f) {
         uint32_t hdr[8] = {0};
         if (fread(hdr, sizeof(uint32_t), 8, f) == 8 && hdr[0] == BE_SSD_MAN_MAGIC &&
-            hdr[1] == 2u && hdr[2] == c->max_slots) {
+            hdr[1] == BE_SSD_MAN_VERSION && hdr[2] == c->max_slots) {
             uint64_t ub = 0, tk = 0;
             if (fread(&ub, sizeof(uint64_t), 1, f) == 1 &&
                 fread(&tk, sizeof(uint64_t), 1, f) == 1 &&
                 fread(c->slots, sizeof(be_ssd_slot_meta_t), c->max_slots, f) == c->max_slots) {
-                c->head = hdr[3];
-                c->tail = hdr[4];
-                c->active_entries = hdr[5];
-                c->free_head = hdr[6];
-                c->used_bytes = ub;
-                c->tick = tk;
-                for (uint32_t i = 0; i < c->max_slots; ++i) {
-                    c->slots[i].hash_next = BE_SSD_NONE;
-                    if (c->slots[i].active) be_ssd_hash_insert(c, i);
+                int valid = 1;
+                if (hdr[3] != BE_SSD_NONE && hdr[3] >= c->max_slots) valid = 0;
+                if (hdr[4] != BE_SSD_NONE && hdr[4] >= c->max_slots) valid = 0;
+                if (hdr[6] != BE_SSD_NONE && hdr[6] >= c->max_slots) valid = 0;
+                if (hdr[5] > c->max_slots) valid = 0;
+                for (uint32_t i = 0; valid && i < c->max_slots; ++i) {
+                    if (c->slots[i].prev != BE_SSD_NONE && c->slots[i].prev >= c->max_slots) valid = 0;
+                    if (c->slots[i].next != BE_SSD_NONE && c->slots[i].next >= c->max_slots) valid = 0;
                 }
-                fclose(f);
-                return 0;
+                if (valid) {
+                    c->head = hdr[3];
+                    c->tail = hdr[4];
+                    c->active_entries = hdr[5];
+                    c->free_head = hdr[6];
+                    c->used_bytes = ub;
+                    c->tick = tk;
+                    for (uint32_t i = 0; i < c->max_slots; ++i) {
+                        c->slots[i].slot_id = i;
+                        c->slots[i].pinned = 0u; /* Clear stale pinned flags on cold open so crash cannot wedge eviction */
+                        c->slots[i].hash_next = BE_SSD_NONE;
+                        if (c->slots[i].active) be_ssd_hash_insert(c, i);
+                    }
+                    fclose(f);
+                    return 0;
+                }
+                memset(c->slots, 0, (size_t)c->max_slots * sizeof(be_ssd_slot_meta_t));
             }
         }
         fclose(f);
@@ -358,12 +449,16 @@ static inline void be_ssd_cache_free(be_ssd_cache_t *c) {
     }
 }
 
-/* Store 4K-aligned Direct-I/O payload with O(1) oldest eviction, ftruncate slab hygiene & zero leaks. */
-static inline int be_ssd_cache_put(
+/* Store 4K-aligned Direct-I/O payload with 128-bit digest + model/token-prefix tag verification,
+ * O(1) oldest eviction, ftruncate slab hygiene & zero leaks. */
+static inline int be_ssd_cache_put_tagged(
     be_ssd_cache_t *c,
     uint64_t key_hash,
     uint64_t parent_hash,
     uint32_t token_count,
+    uint64_t model_tag,
+    uint64_t token_hash_lo,
+    uint64_t token_hash_hi,
     const void *payload,
     size_t payload_bytes,
     uint32_t pinned)
@@ -413,11 +508,15 @@ static inline int be_ssd_cache_put(
 
     be_ssd_entry_hdr_t hdr;
     hdr.magic = BE_SSD_HDR_MAGIC;
-    hdr.version = 1u;
+    hdr.version = BE_SSD_HDR_VERSION;
     hdr.key_hash = key_hash;
     hdr.parent_hash = parent_hash;
     hdr.payload_bytes = (uint64_t)payload_bytes;
     hdr.payload_fnv1a = be_ssd_fnv1a_64(payload, payload_bytes);
+    hdr.payload_hash2 = be_ssd_mix_64(payload, payload_bytes);
+    hdr.model_tag = model_tag;
+    hdr.token_hash_lo = token_hash_lo;
+    hdr.token_hash_hi = token_hash_hi;
     hdr.token_count = token_count;
     hdr.reserved = 0u;
     memcpy(abuf, &hdr, sizeof(hdr));
@@ -448,6 +547,10 @@ static inline int be_ssd_cache_put(
     s->key_hash = key_hash;
     s->parent_hash = parent_hash;
     s->payload_fnv1a = hdr.payload_fnv1a;
+    s->payload_hash2 = hdr.payload_hash2;
+    s->model_tag = model_tag;
+    s->token_hash_lo = token_hash_lo;
+    s->token_hash_hi = token_hash_hi;
     s->payload_bytes = (uint64_t)payload_bytes;
     s->aligned_bytes = aligned;
     s->last_tick = c->tick;
@@ -462,9 +565,26 @@ static inline int be_ssd_cache_put(
     return 0;
 }
 
-static inline int be_ssd_cache_get(
+static inline int be_ssd_cache_put(
     be_ssd_cache_t *c,
     uint64_t key_hash,
+    uint64_t parent_hash,
+    uint32_t token_count,
+    const void *payload,
+    size_t payload_bytes,
+    uint32_t pinned)
+{
+    return be_ssd_cache_put_tagged(
+        c, key_hash, parent_hash, token_count, 0ULL, 0ULL, 0ULL, payload, payload_bytes, pinned);
+}
+
+static inline int be_ssd_cache_get_tagged(
+    be_ssd_cache_t *c,
+    uint64_t key_hash,
+    uint64_t expected_model_tag,
+    uint64_t expected_token_hash_lo,
+    uint64_t expected_token_hash_hi,
+    uint32_t expected_token_count,
     void *out_payload,
     size_t max_payload_bytes,
     size_t *out_bytes,
@@ -475,7 +595,19 @@ static inline int be_ssd_cache_get(
     if (idx == BE_SSD_NONE) { c->misses++; return 1; }
 
     be_ssd_slot_meta_t *s = &c->slots[idx];
-    if (s->payload_bytes > max_payload_bytes) { c->misses++; return -2; }
+    if (expected_model_tag != 0ULL && s->model_tag != expected_model_tag) {
+        c->checksum_rejects++; c->misses++; return -4;
+    }
+    if ((expected_token_hash_lo != 0ULL || expected_token_hash_hi != 0ULL) &&
+        (s->token_hash_lo != expected_token_hash_lo || s->token_hash_hi != expected_token_hash_hi)) {
+        c->checksum_rejects++; c->misses++; return -4;
+    }
+    if (expected_token_count != 0u && s->token_count != expected_token_count) {
+        c->checksum_rejects++; c->misses++; return -4;
+    }
+    if (s->payload_bytes > max_payload_bytes || s->aligned_bytes < sizeof(be_ssd_entry_hdr_t) + s->payload_bytes) {
+        c->misses++; return -2;
+    }
 
     void *abuf = be_ssd_ensure_io_buf(c, (size_t)s->aligned_bytes);
     if (!abuf) return -3;
@@ -503,10 +635,21 @@ static inline int be_ssd_cache_get(
     }
     be_ssd_entry_hdr_t hdr;
     memcpy(&hdr, abuf, sizeof(hdr));
+    if (hdr.magic != BE_SSD_HDR_MAGIC || hdr.version != BE_SSD_HDR_VERSION ||
+        hdr.key_hash != key_hash || hdr.payload_bytes != s->payload_bytes ||
+        (expected_model_tag != 0ULL && hdr.model_tag != expected_model_tag) ||
+        ((expected_token_hash_lo != 0ULL || expected_token_hash_hi != 0ULL) &&
+         (hdr.token_hash_lo != expected_token_hash_lo || hdr.token_hash_hi != expected_token_hash_hi)) ||
+        (expected_token_count != 0u && hdr.token_count != expected_token_count)) {
+        c->checksum_rejects++;
+        c->misses++;
+        return -4;
+    }
     const uint8_t *pay = (const uint8_t *)abuf + sizeof(hdr);
-    uint64_t chk = be_ssd_fnv1a_64(pay, (size_t)hdr.payload_bytes);
-    if (hdr.magic != BE_SSD_HDR_MAGIC || hdr.key_hash != key_hash ||
-        hdr.payload_bytes != s->payload_bytes || chk != hdr.payload_fnv1a) {
+    uint64_t chk1 = be_ssd_fnv1a_64(pay, (size_t)hdr.payload_bytes);
+    uint64_t chk2 = be_ssd_mix_64(pay, (size_t)hdr.payload_bytes);
+    if (chk1 != hdr.payload_fnv1a || chk1 != s->payload_fnv1a ||
+        chk2 != hdr.payload_hash2 || chk2 != s->payload_hash2) {
         c->checksum_rejects++;
         c->misses++;
         return -4;
@@ -518,6 +661,18 @@ static inline int be_ssd_cache_get(
     be_ssd_touch_slot(c, idx);
     c->hits++;
     return 0;
+}
+
+static inline int be_ssd_cache_get(
+    be_ssd_cache_t *c,
+    uint64_t key_hash,
+    void *out_payload,
+    size_t max_payload_bytes,
+    size_t *out_bytes,
+    uint32_t *out_token_count)
+{
+    return be_ssd_cache_get_tagged(
+        c, key_hash, 0ULL, 0ULL, 0ULL, 0u, out_payload, max_payload_bytes, out_bytes, out_token_count);
 }
 
 static inline void be_ssd_cache_get_stats(const be_ssd_cache_t *c, be_ssd_cache_stats_t *st) {

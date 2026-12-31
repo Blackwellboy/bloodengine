@@ -3,7 +3,7 @@
  *
  * Covers:
  *   - Default CUDA FP8 E4M3 KV cache quantize/dequantize (hardware PTX on sm_89+/sm_100+/sm_120+)
- *   - Lossless BF12 12-bit BF16 pack/unpack (1.5 B/param, +25% LPDDR5X decode BW on GB10)
+ *   - Compact lossy 12-bit BF12 pack/unpack (1s+8e+3m, RNE-rounded from BF16, 1.5 B/param, +25% LPDDR5X decode BW on GB10)
  *   - Blackwell sm_120a/sm_121a/sm_103a PTX Tensor Core MMAs:
  *       * HMMA BF16 (m16n8k16)
  *       * QMMA FP8 E4M3 (m16n8k32)
@@ -131,8 +131,9 @@ __device__ __forceinline__ uint4 pack_bf16x8_u4(const float (&src)[8]) {
 }
 
 /* Zero-stack IEEE F32 sincosf: for |theta| < 48039.0f NVVM folds the range guard and eliminates
- * libdevice's 28-byte Payne-Hanek local-memory depot frame; extreme angles use register-only reduction
- * (zero FP64 libdevice slowpath stack frame!). */
+ * libdevice's 28-byte Payne-Hanek local-memory depot frame; large angles (|theta| >= 48039.0f) use
+ * exact register-only 3-term FP64 FMA Cody-Waite (< 2^25) and 128-bit Payne-Hanek (>= 2^25 up to
+ * FLT_MAX) + degree-11/10 FP64 Horner polynomial on [-pi/4, pi/4] (0 bytes stack, <= 1 ULP). */
 __device__ __forceinline__ void be_sincosf_zerostack(float theta, float* sp, float* cp) {
     if (fabsf(theta) < 48039.0f) {
         sincosf(theta, sp, cp);
@@ -144,11 +145,68 @@ __device__ __forceinline__ void be_sincosf_zerostack(float theta, float* sp, flo
         *cp = qnan;
         return;
     }
-    /* Register-only Cody-Waite / double-float two-pi range reduction (0 bytes stack frame!) */
-    double td = static_cast<double>(theta);
-    double q = nearbyint(td * 0.15915494309189533577); /* 1 / (2*pi) */
-    float r = static_cast<float>(td - q * 6.28318530717958647692);
-    __sincosf(r, sp, cp);
+    const uint32_t u = __float_as_uint(theta);
+    const bool neg = (u >> 31u) != 0u;
+    const float ax = __uint_as_float(u & 0x7fffffffu);
+    int q = 0;
+    double r = 0.0;
+    if (ax < 33554432.0f) {
+        /* 48039 <= |theta| < 2^25: exact 3-term (159-bit) FP64 FMA Cody-Waite mod pi/2 */
+        const double td = static_cast<double>(ax);
+        const double qd = nearbyint(td * 0x1.45f306dc9c883p-1); /* 2 / pi */
+        q = static_cast<int>(static_cast<int64_t>(qd)) & 3;
+        r = fma(-qd,  0x1.921fb54442d18p+0, td);
+        r = fma(-qd,  0x1.1a62633145c07p-54, r);
+        r = fma(-qd, -0x1.f1976b7ed8fbcp-110, r);
+    } else {
+        /* |theta| >= 2^25 up to FLT_MAX: register-only 128-bit Payne-Hanek (0 bytes local memory) */
+        constexpr uint64_t C0 = 0xa2f9836e4e441529ULL;
+        constexpr uint64_t C1 = 0xfc2757d1f534ddc0ULL;
+        constexpr uint64_t C2 = 0xdb6295993c439041ULL;
+        constexpr uint64_t C3 = 0xfe5163abdebbc561ULL;
+        const uint32_t exp_bits = (u >> 23u) & 0xFFu;
+        const uint64_t m = static_cast<uint64_t>((u & 0x7FFFFFu) | 0x800000u);
+        const int s = static_cast<int>(exp_bits) - 152; /* exp_bits >= 152 => s in [0, 102] */
+        uint64_t w0, w1;
+        if (s == 0) {
+            w0 = C0; w1 = C1;
+        } else if (s < 64) {
+            w0 = (C0 << s) | (C1 >> (64 - s));
+            w1 = (C1 << s) | (C2 >> (64 - s));
+        } else if (s == 64) {
+            w0 = C1; w1 = C2;
+        } else {
+            const int sh = s - 64;
+            w0 = (C1 << sh) | (C2 >> (64 - sh));
+            w1 = (C2 << sh) | (C3 >> (64 - sh));
+        }
+        const uint64_t p_lo = m * w1;
+        const uint64_t p_hi = m * w0 + __umul64hi(m, w1);
+        const uint64_t adj = p_hi + (1ULL << 61);
+        q = static_cast<int>(adj >> 62) & 3;
+        const int64_t sfrac = static_cast<int64_t>(adj & ((1ULL << 62) - 1ULL)) - static_cast<int64_t>(1ULL << 61);
+        const double frac = fma(static_cast<double>(p_lo), 0x1p-126, static_cast<double>(sfrac) * 0x1p-62);
+        r = frac * 0x1.921fb54442d18p+0;
+    }
+    const double r2 = r * r;
+    const double sr_p = fma(r2, fma(r2, fma(r2, fma(r2,
+        -2.5052108385441719e-08, 2.7557319223985891e-06),
+        -1.9841269841269841e-04), 8.3333333333333332e-03),
+        -1.6666666666666666e-01);
+    const double cr_p = fma(r2, fma(r2, fma(r2, fma(r2,
+        -2.7557319223985891e-07, 2.4801587301587302e-05),
+        -1.3888888888888889e-03), 4.1666666666666664e-02),
+        -0.5);
+    const float sr = static_cast<float>(fma(r * r2, sr_p, r));
+    const float cr = static_cast<float>(fma(r2, cr_p, 1.0));
+    float s_out, c_out;
+    if (q == 0)      { s_out =  sr; c_out =  cr; }
+    else if (q == 1) { s_out =  cr; c_out = -sr; }
+    else if (q == 2) { s_out = -sr; c_out = -cr; }
+    else             { s_out = -cr; c_out =  sr; }
+    if (neg) s_out = -s_out;
+    *sp = s_out;
+    *cp = c_out;
 }
 
 /* In-register 1-warp normalized FWHT-128 (4 consecutive floats per lane, 1/sqrt(128), zero SMEM) */
@@ -345,8 +403,9 @@ __device__ __forceinline__ uint32_t cvt_f32x2_e2m1x2(float v_lo, float v_hi) {
 #endif
 }
 
+/* OCP MX v1.0 UE8M0 scale decode: e=0 -> 2^-127 (0x00400000), e=1..254 -> 2^(e-127), e=255 -> qNaN */
 __device__ __forceinline__ float decode_ue8m0_f32(uint8_t e) {
-    if (e == 255u) return 0.0f;
+    if (e == 255u) return __uint_as_float(0x7FC00000u);
     if (e == 0u) return __uint_as_float(0x00400000u);
     uint32_t bits = static_cast<uint32_t>(e) << 23;
     return __uint_as_float(bits);
@@ -381,10 +440,19 @@ __host__ __device__ __forceinline__ size_t swz128x4_offset(int r, int kb, int k_
            static_cast<size_t>(kb & 3);
 }
 
-/* Lossless BF12 (12-bit packed BF16: 8-bit sign+exp + top 4 mantissa bits, 1.5 B/param) */
+/* Compact lossy 12-bit BF12 (1-bit sign + 8-bit exp + 3-bit RNE-rounded mantissa, 1.5 B/param).
+ * Preserves +/-Inf and NaN without wraparound (fixes negative-NaN 0xFFF8..0xFFFF wrap to +0.0f). */
 __device__ __forceinline__ uint32_t pack_bf16_to_bf12(uint16_t bf16_raw) {
-    uint32_t rounded = static_cast<uint32_t>(bf16_raw) + 0x0008u;
-    return (rounded >> 4) & 0x0FFFu;
+    const uint32_t raw = static_cast<uint32_t>(bf16_raw);
+    const uint32_t abs_bf16 = raw & 0x7FFFu;
+    if (abs_bf16 >= 0x7F80u) {
+        if (abs_bf16 > 0x7F80u) {
+            return ((raw & 0x8000u) >> 4) | 0x07FCu; /* canonical quiet NaN preserving sign */
+        }
+        return raw >> 4; /* exact +/-Inf (0x7F8 / 0xFF8) */
+    }
+    const uint32_t rne = (raw + 0x0007u + ((raw >> 4) & 1u)) >> 4;
+    return rne & 0x0FFFu;
 }
 
 __device__ __forceinline__ float unpack_bf12_to_f32(uint32_t code12) {

@@ -1229,7 +1229,7 @@ static __device__ __forceinline__ void dp4a_hw_affine_compute(
  * ============================================================================ */
 
 template <int BITS, int MB, int RPW_HW = 2, bool GS32 = false>
-__global__ __launch_bounds__(256, 2) void k_dp4a_affine_g64(
+__global__ __launch_bounds__(256, (BITS == 8 && MB == 1) ? 1 : 2) void k_dp4a_affine_g64(
     const uint32_t*      __restrict__ w,
     const __nv_bfloat16* __restrict__ scales,
     const __nv_bfloat16* __restrict__ biases,
@@ -1591,7 +1591,7 @@ inline cudaError_t launch_dp4a_affine_qkva_fused_g64(
  * ============================================================================ */
 
 template <int BITS_G, int BITS_U, int MB, int RPW_HW, int THREADS = 256>
-__global__ __launch_bounds__(THREADS, (THREADS == 256 ? 2 : 1)) void k_dp4a_affine_fused_gu_swiglu_g64(
+__global__ __launch_bounds__(THREADS, (THREADS == 256 && MB < 16) ? 2 : 1) void k_dp4a_affine_fused_gu_swiglu_g64(
     const uint32_t*      __restrict__ wg,
     const __nv_bfloat16* __restrict__ sg,
     const __nv_bfloat16* __restrict__ bg,

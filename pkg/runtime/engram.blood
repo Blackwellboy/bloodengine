@@ -146,9 +146,89 @@ pub fn engram_ngram_row(tokens: [i32], pos: u64, ngram_order: u32, num_rows: u64
     }
 }
 
-/// Zero-allocation deduplicated Engram row gather planner for cold prefill & SpecDec verify batches.
-/// Coalesces duplicate N-gram hits inside a prompt/verify chunk (`@budget(0, 0)` when `out_rows` is pre-sized)
-/// and sorts 4K-aligned offsets during SSD `io_uring` submission to eliminate redundant NVMe reads.
+/// Sift down at `start` in a max-heap over `rows[0..end]` for O(N log N) zero-alloc ascending heapsort.
+@inline
+priv fn sift_down_u64_max(mut rows: [u64], start: u64, end: u64) {
+    let root = start
+    while (root * 2u64 + 1u64) < end {
+        let child = root * 2u64 + 1u64
+        let swap_idx = root
+        if rows[child] > rows[swap_idx] {
+            swap_idx = child
+        }
+        if (child + 1u64) < end && rows[child + 1u64] > rows[swap_idx] {
+            swap_idx = child + 1u64
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp = rows[root]
+        rows[root] = rows[swap_idx]
+        rows[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+/// Sort `rows[0..n]` ascending in-place with guaranteed worst-case O(N log N), `0` recursion, `0` allocs.
+@inline
+priv fn sort_u64_asc_in_place(mut rows: [u64], n: u64) {
+    if n <= 1u64 {
+        return
+    }
+    if n <= 32u64 {
+        let i: u64 = 1u64
+        while i < n {
+            let key = rows[i]
+            let j = i
+            while j > 0u64 && rows[j - 1u64] > key {
+                rows[j] = rows[j - 1u64]
+                j -= 1u64
+            }
+            rows[j] = key
+            i += 1u64
+        }
+        return
+    }
+
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_u64_max(mut rows, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp = rows[0]
+        rows[0] = rows[end]
+        rows[end] = tmp
+        sift_down_u64_max(mut rows, 0u64, end)
+    }
+}
+
+/// O(log N) binary search lookup over sorted unique Engram rows produced by `plan_unique_engram_rows`.
+@inline
+pub fn engram_rows_contains(sorted_rows: [u64], target_row: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = sorted_rows.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2u64)
+        let v = sorted_rows[mid]
+        if v == target_row {
+            return true
+        }
+        if v < target_row {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+/// Zero-allocation O(N log N) sorted deduplicated Engram row gather planner for cold prefill &
+/// SpecDec verify batches. Coalesces duplicate N-gram hits inside a prompt/verify chunk
+/// (`@budget(0, 0)` when `out_rows` is pre-sized to `>= count`) and leaves `out_rows` sorted
+/// ascending for sequential 4K-aligned NVMe `io_uring` submission!
 @inline
 pub fn plan_unique_engram_rows(
     tokens: [i32],
@@ -165,20 +245,30 @@ pub fn plan_unique_engram_rows(
     let limit = if start_pos + count <= tokens.len() { start_pos + count } else { tokens.len() }
     let pos = start_pos
     while pos < limit {
-        let r = engram_ngram_row(tokens, pos, ngram_order, num_rows)
-        let dup = false
-        let j: u64 = 0
-        while j < out_rows.len() {
-            if out_rows[j] == r {
-                dup = true
-                break
-            }
-            j += 1
-        }
-        if !dup {
-            out_rows.push(r)
-        }
-        pos += 1
+        out_rows.push(engram_ngram_row(tokens, pos, ngram_order, num_rows))
+        pos += 1u64
     }
-    out_rows.len().to_u32()
+
+    let n = out_rows.len()
+    if n <= 1u64 {
+        return n.to_u32()
+    }
+
+    sort_u64_asc_in_place(mut out_rows, n)
+
+    let write_idx: u64 = 1u64
+    let read_idx: u64 = 1u64
+    while read_idx < n {
+        if out_rows[read_idx] != out_rows[write_idx - 1u64] {
+            out_rows[write_idx] = out_rows[read_idx]
+            write_idx += 1u64
+        }
+        read_idx += 1u64
+    }
+    while out_rows.len() > write_idx {
+        let _ = out_rows.pop() catch {
+            std.NotFound { .. } => { break }
+        }
+    }
+    write_idx.to_u32()
 }

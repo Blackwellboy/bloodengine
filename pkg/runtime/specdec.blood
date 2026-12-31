@@ -57,14 +57,17 @@ pub fn select_auto_spec_lane(available: [SpecLane]) -> SpecLane {
 
 pub const DEFAULT_MAX_VERIFY_DEPTH: u32 = 32u32
 pub const DEFAULT_AR_COOLDOWN_STEPS: u32 = 32u32
+pub const DEFAULT_AR_REFRESH_INTERVAL: u32 = 64u32
 
 /// Rule-0 Adaptive Speculative Decoding Controller.
 ///
 /// INVARIANT (Rule 0):
 /// Adaptive ALWAYS governs runtime draft depth / verify width. Bundle stamps
 /// (`seed_depth_hint`) ONLY choose where Adaptive starts; they NEVER cap the ladder.
-/// Hardware verify buffers are protected by `max_verify_depth` (default 32), and
-/// `ar_cooldown_steps` periodically re-probes narrow width `2` after parking in AR!
+/// Hardware verify buffers are protected by `max_verify_depth` (default 32),
+/// `ar_cooldown_steps` periodically re-probes narrow width `2` after parking in AR,
+/// and `ar_refresh_interval` periodically re-samples `ar_step_ms` so adaptive depth
+/// tracks context-length growth instead of freezing the initial prompt's AR latency!
 @derive(Copy, Show)
 pub struct AdaptiveSpecController {
     pub lane: SpecLane,
@@ -72,6 +75,10 @@ pub struct AdaptiveSpecController {
     pub max_verify_depth: u32,
     pub ar_cooldown_steps: u32,
     pub ar_parked_steps: u32,
+    pub ar_refresh_interval: u32,
+    pub rounds_since_ar_refresh: u32,
+    pub ar_reprobe_pending: bool,
+    pub moderate_gain_streak: u32,
     pub ar_step_ms: f64,
     pub ema_accept_rate: f64,
     pub parked_in_ar: bool,
@@ -97,6 +104,10 @@ pub fn AdaptiveSpecController.new(
         max_verify_depth: max_d,
         ar_cooldown_steps: DEFAULT_AR_COOLDOWN_STEPS,
         ar_parked_steps: 0u32,
+        ar_refresh_interval: DEFAULT_AR_REFRESH_INTERVAL,
+        rounds_since_ar_refresh: 0u32,
+        ar_reprobe_pending: false,
+        moderate_gain_streak: 0u32,
         ar_step_ms: if ar_step_ms <= 0.0 { 10.0 } else { ar_step_ms },
         ema_accept_rate: 0.65,
         parked_in_ar: lane == .Off,
@@ -105,10 +116,29 @@ pub fn AdaptiveSpecController.new(
     }
 }
 
-/// Update adaptive depth from one observed speculative verification (or AR cooldown) cycle:
+/// Refresh `ar_step_ms` from a live autoregressive step latency measurement (`0` allocs).
+@inline
+pub fn AdaptiveSpecController.observe_ar_step(mut ctrl: AdaptiveSpecController, ar_ms: f64) {
+    if ar_ms > 0.0 && std.f64.is_finite(ar_ms) {
+        if ctrl.ar_step_ms <= 0.0 {
+            ctrl.ar_step_ms = ar_ms
+        } else {
+            // Fast-reacting EMA (70% new / 30% prior) damps OS jitter while tracking KV growth cleanly.
+            ctrl.ar_step_ms = (0.30 * ctrl.ar_step_ms) + (0.70 * ar_ms)
+        }
+        ctrl.rounds_since_ar_refresh = 0u32
+        ctrl.ar_reprobe_pending = false
+    }
+}
+
+/// Update adaptive depth from one observed speculative verification (or AR cooldown/calibration) cycle:
+/// - Handles periodic 1-step AR latency calibration (`ar_refresh_interval`) so `ar_step_ms`
+///   tracks context-length KV growth without losing depth or parking in cooldown.
+/// - Refreshes `ar_step_ms` during AR cooldown rounds (`drafted == 0, cycle_ms > 0`).
 /// - Periodically unparks and re-probes width `2` after `ar_cooldown_steps` in AR mode.
 /// - Shrinks or parks whenever `spec_tok_s < ar_tok_s * 0.96` regardless of `ema_accept_rate`.
-/// - Scales up toward `max_verify_depth` when live acceptance and verify throughput beat AR.
+/// - Scales up smoothly for both strong (`>= 80%`) and moderate (`65–79%` with hysteresis)
+///   acceptance streams when live verify throughput beats AR, preventing `depth = 2` traps!
 pub fn AdaptiveSpecController.observe_round(
     mut ctrl: AdaptiveSpecController,
     drafted: u32,
@@ -119,14 +149,32 @@ pub fn AdaptiveSpecController.observe_round(
     if ctrl.pinned_depth is .Some(pin) {
         ctrl.current_depth = pin
         ctrl.parked_in_ar = pin == 0
+        ctrl.ar_reprobe_pending = false
         return pin
     }
     if ctrl.lane == .Off {
         ctrl.parked_in_ar = true
+        ctrl.ar_reprobe_pending = false
         return 0
     }
 
+    // Complete a scheduled 1-step AR baseline calibration without losing depth or entering AR cooldown!
+    if ctrl.ar_reprobe_pending {
+        ctrl.ar_reprobe_pending = false
+        ctrl.rounds_since_ar_refresh = 0u32
+        if drafted == 0u32 {
+            if cycle_ms > 0.0 && std.f64.is_finite(cycle_ms) {
+                ctrl.observe_ar_step(cycle_ms)
+            }
+            return ctrl.current_depth
+        }
+    }
+
     if ctrl.parked_in_ar {
+        if drafted == 0u32 && cycle_ms > 0.0 && std.f64.is_finite(cycle_ms) {
+            ctrl.ar_step_ms = (0.70 * ctrl.ar_step_ms) + (0.30 * cycle_ms)
+            ctrl.rounds_since_ar_refresh = 0u32
+        }
         ctrl.ar_parked_steps += 1u32
         let cd = if ctrl.ar_cooldown_steps == 0u32 { 1u32 } else { ctrl.ar_cooldown_steps }
         if ctrl.ar_parked_steps >= cd {
@@ -134,14 +182,20 @@ pub fn AdaptiveSpecController.observe_round(
             ctrl.ar_parked_steps = 0u32
             ctrl.current_depth = 2u32
             ctrl.ema_accept_rate = 0.50
+            ctrl.moderate_gain_streak = 0u32
             return ctrl.current_depth
         }
         return 0u32
     }
 
     if drafted == 0u32 {
+        if cycle_ms > 0.0 && std.f64.is_finite(cycle_ms) {
+            ctrl.ar_step_ms = (0.70 * ctrl.ar_step_ms) + (0.30 * cycle_ms)
+            ctrl.rounds_since_ar_refresh = 0u32
+        }
         ctrl.parked_in_ar = true
         ctrl.ar_parked_steps = 0u32
+        ctrl.moderate_gain_streak = 0u32
         return 0u32
     }
 
@@ -152,9 +206,11 @@ pub fn AdaptiveSpecController.observe_round(
 
     let spec_tok_s = if cycle_ms > 0.0 { (emitted * 1000.0) / cycle_ms } else { 0.0 }
     let ar_tok_s = if ctrl.ar_step_ms > 0.0 { 1000.0 / ctrl.ar_step_ms } else { 0.0 }
+    let cap = if ctrl.max_verify_depth < 2u32 { DEFAULT_MAX_VERIFY_DEPTH } else { ctrl.max_verify_depth }
 
     // Shrink or park whenever speculation runs slower than 96% of AR throughput, regardless of EMA!
     if spec_tok_s < ar_tok_s * 0.96 {
+        ctrl.moderate_gain_streak = 0u32
         if ctrl.current_depth > 2u32 {
             let shrunk = if ctrl.ema_accept_rate < 0.15 {
                 ctrl.current_depth / 2u32
@@ -168,20 +224,46 @@ pub fn AdaptiveSpecController.observe_round(
             ctrl.ar_parked_steps = 0u32
         }
     } else if ctrl.ema_accept_rate >= 0.80 && spec_tok_s > ar_tok_s * 1.10 {
+        ctrl.moderate_gain_streak = 0u32
         let next = if ctrl.current_depth < 4u32 {
             ctrl.current_depth + 2u32
         } else {
             ctrl.current_depth + 4u32
         }
-        let cap = if ctrl.max_verify_depth < 2u32 { DEFAULT_MAX_VERIFY_DEPTH } else { ctrl.max_verify_depth }
         ctrl.current_depth = if next <= cap { next } else { cap }
         ctrl.parked_in_ar = false
+    } else if ctrl.ema_accept_rate >= 0.64 && spec_tok_s > ar_tok_s * 1.08 {
+        // Moderate acceptance (`65–79%`): advance conservatively after 2-round hysteresis confirmation
+        // so streams with solid speedup are never permanently trapped at `depth = 2`!
+        ctrl.moderate_gain_streak += 1u32
+        if ctrl.moderate_gain_streak >= 2u32 {
+            ctrl.moderate_gain_streak = 0u32
+            let step = if ctrl.current_depth < 4u32 { 2u32 } else { 1u32 }
+            let next = ctrl.current_depth + step
+            ctrl.current_depth = if next <= cap { next } else { cap }
+        }
+        ctrl.parked_in_ar = false
     } else if ctrl.ema_accept_rate < 0.40 && ctrl.current_depth > 2u32 {
+        ctrl.moderate_gain_streak = 0u32
         ctrl.current_depth -= 1u32
         ctrl.parked_in_ar = false
     } else {
+        ctrl.moderate_gain_streak = 0u32
         ctrl.parked_in_ar = false
     }
 
-    if ctrl.parked_in_ar { 0u32 } else { ctrl.current_depth }
+    if ctrl.parked_in_ar {
+        return 0u32
+    }
+
+    // Periodically schedule a 1-step AR latency calibration probe to track context-length growth.
+    if ctrl.ar_refresh_interval > 0u32 {
+        ctrl.rounds_since_ar_refresh += 1u32
+        if ctrl.rounds_since_ar_refresh >= ctrl.ar_refresh_interval {
+            ctrl.ar_reprobe_pending = true
+            return 0u32
+        }
+    }
+
+    ctrl.current_depth
 }

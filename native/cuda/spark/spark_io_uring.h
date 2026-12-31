@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define BE_SPARK_DIO_ALIGN      512u
+#define BE_SPARK_DIO_ALIGN      4096u
 #define BE_SPARK_MAX_RINGS      8u
 #define BE_SPARK_IO_TIMEOUT_MS  15000u
 

@@ -5,7 +5,7 @@
  *   - Architectures: BERT/BGE, Llama, Qwen2, Qwen3, Qwen3-MoE, Qwen3.5 (GDN+GQA),
  *     Gemma-2/3 (1+w norm, GeGLU, SWA, softcap), Muse-Glimmer (gated attn, 4-norm, NoPE+SWA),
  *     LFM2/2.5 (ShortConv+GQA+MoE), Mamba-2/Falcon-H1, and Vision Towers (ViT/SigLIP/Muse-Vision)
- *   - Formats: Safetensors (F32, BF16, F16, Lossless BF12, JANG Affine 2..8-bit, JANGH2 H32,
+ *   - Formats: Safetensors (F32, BF16, F16, Compact BF12, JANG Affine 1..8-bit, JANGH2 H32,
  *     Block-FP8, NVFP4, W8A16) & Native GGUF (F32, F16, BF16, Q4_0, Q8_0, Q4_K, Q6_K)
  *   - Default CUDA FP8 E4M3 KV cache (switchable to Lossless BF16 or Compact TQ4)
  *   - Zero-page-cache O_DIRECT weight & prefix-cache I/O
@@ -35,7 +35,7 @@ typedef enum be_kv_mode_t {
 
 typedef enum be_weight_mode_t {
     BE_WEIGHT_NATIVE  = 0, /* Use model's native quant/dtype */
-    BE_WEIGHT_BF12    = 1, /* Auto-pack BF16 linear weights into Lossless BF12 (1.5 B/param) */
+    BE_WEIGHT_BF12    = 1, /* Auto-pack BF16 linear weights into compact 12-bit lossy BF12 (1.5 B/param) */
 } be_weight_mode_t;
 
 #define BE_SPARK_ENGINE_OPTS_ABI_VERSION 1u

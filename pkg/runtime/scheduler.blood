@@ -30,11 +30,14 @@ pub struct StepPlan {
     pub total_active_slots: u32,
 }
 
-/// Continuous batching scheduler managing B=1..64 concurrent requests with chunked prefill.
+/// Continuous batching scheduler managing B=1..64 concurrent requests with chunked prefill,
+/// lifecycle advancement, and zero-allocation in-place compaction of completed/cancelled slots.
 pub struct BatchScheduler {
     pub slots: Vec<RequestSlot>,
     pub prefill_chunk_size: u32,
     pub steps_planned: u64,
+    pub completed_slots: u64,
+    pub cancelled_slots: u64,
 }
 
 pub fn BatchScheduler.new(prefill_chunk_size: u32) -> BatchScheduler {
@@ -43,10 +46,60 @@ pub fn BatchScheduler.new(prefill_chunk_size: u32) -> BatchScheduler {
         slots: [],
         prefill_chunk_size: chunk,
         steps_planned: 0,
+        completed_slots: 0,
+        cancelled_slots: 0,
     }
 }
 
+/// Remove all `.Finished` and `.Cancelled` slots in-place (preserving FIFO order, `0` heap allocs!).
+/// Returns the number of reclaimed slots.
+@inline
+pub fn BatchScheduler.compact(mut sched: BatchScheduler) -> u32 {
+    let n = sched.slots.len()
+    let write_idx: u64 = 0u64
+    let read_idx: u64 = 0u64
+    let removed: u32 = 0u32
+    while read_idx < n {
+        let ph = sched.slots[read_idx].phase
+        if ph == .Finished {
+            sched.completed_slots += 1u64
+            removed += 1u32
+        } else if ph == .Cancelled {
+            sched.cancelled_slots += 1u64
+            removed += 1u32
+        } else {
+            if write_idx != read_idx {
+                sched.slots[write_idx] = sched.slots[read_idx]
+            }
+            write_idx += 1u64
+        }
+        read_idx += 1u64
+    }
+    while sched.slots.len() > write_idx {
+        let _ = sched.slots.pop() catch {
+            std.NotFound { .. } => { break }
+        }
+    }
+    removed
+}
+
+/// Count currently live (`.Prefill` or `.Decode`) slots.
+@inline
+pub fn BatchScheduler.active_count(sched: BatchScheduler) -> u32 {
+    let active: u32 = 0u32
+    let i: u64 = 0u64
+    while i < sched.slots.len() {
+        let ph = sched.slots[i].phase
+        if ph == .Prefill || ph == .Decode {
+            active += 1u32
+        }
+        i += 1u64
+    }
+    active
+}
+
 /// Admit a new request into the batch scheduler (reusing `cached_tokens` from prefix cache).
+/// Compacts any completed/cancelled slots first so sustained multi-turn traffic never leaks slots.
 pub fn BatchScheduler.admit(
     mut sched: BatchScheduler,
     request_id: u64,
@@ -54,7 +107,12 @@ pub fn BatchScheduler.admit(
     cached_tokens: u32,
     max_tokens: u32,
 ) {
+    let _ = sched.compact()
     let clamped_cached = if cached_tokens > prompt_tokens { prompt_tokens } else { cached_tokens }
+    if clamped_cached >= prompt_tokens && max_tokens == 0u32 {
+        sched.completed_slots += 1u64
+        return
+    }
     let initial_phase: SlotPhase = if clamped_cached >= prompt_tokens { .Decode } else { .Prefill }
     sched.slots.push(RequestSlot {
         request_id: request_id,
@@ -67,47 +125,130 @@ pub fn BatchScheduler.admit(
     })
 }
 
-/// Cancel an active request by ID (returns true if found).
-pub fn BatchScheduler.cancel(mut sched: BatchScheduler, request_id: u64) -> bool {
-    for i in 0..sched.slots.len() {
+/// Mark an active request as finished (e.g. on EOS stop token) and compact immediately (`0` allocs).
+pub fn BatchScheduler.finish(mut sched: BatchScheduler, request_id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < sched.slots.len() {
         if sched.slots[i].request_id == request_id {
-            sched.slots[i].phase = .Cancelled
-            return true
+            let ph = sched.slots[i].phase
+            if ph == .Prefill || ph == .Decode {
+                sched.slots[i].phase = .Finished
+                let _ = sched.compact()
+                return true
+            }
         }
+        i += 1u64
     }
     false
 }
 
-/// Plan the next chunked-prefill + concurrent-decode step.
+/// Advance a `.Decode` slot by `emitted_tokens` (e.g. SpecDec multi-token verification commit),
+/// transitioning to `.Finished` and compacting if `generated_tokens >= max_tokens` (`0` allocs).
+pub fn BatchScheduler.advance_decode(mut sched: BatchScheduler, request_id: u64, emitted_tokens: u32) -> bool {
+    let i: u64 = 0u64
+    while i < sched.slots.len() {
+        if sched.slots[i].request_id == request_id && sched.slots[i].phase == .Decode {
+            let rem = if sched.slots[i].max_tokens > sched.slots[i].generated_tokens {
+                sched.slots[i].max_tokens - sched.slots[i].generated_tokens
+            } else {
+                0u32
+            }
+            let add = if emitted_tokens < rem { emitted_tokens } else { rem }
+            sched.slots[i].generated_tokens = sched.slots[i].generated_tokens + add
+            if sched.slots[i].generated_tokens >= sched.slots[i].max_tokens {
+                sched.slots[i].phase = .Finished
+                let _ = sched.compact()
+            }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Cancel an active request by ID and compact immediately (returns true if found).
+pub fn BatchScheduler.cancel(mut sched: BatchScheduler, request_id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < sched.slots.len() {
+        if sched.slots[i].request_id == request_id {
+            let ph = sched.slots[i].phase
+            if ph != .Cancelled && ph != .Finished {
+                sched.slots[i].phase = .Cancelled
+                let _ = sched.compact()
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Plan and advance the next chunked-prefill + concurrent-decode step, then compact all
+/// `.Finished` and `.Cancelled` slots in-place (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)`!).
 pub fn BatchScheduler.plan_next_step(mut sched: BatchScheduler) -> StepPlan {
-    sched.steps_planned += 1
-    let prefill_slots: u32 = 0
-    let prefill_tokens: u32 = 0
-    let decode_slots: u32 = 0
-    let active: u32 = 0
+    sched.steps_planned += 1u64
+    let prefill_slots: u32 = 0u32
+    let prefill_tokens: u32 = 0u32
+    let decode_slots: u32 = 0u32
+    let active: u32 = 0u32
     let remaining_budget = sched.prefill_chunk_size
 
-    for slot in sched.slots {
-        match slot.phase {
+    let i: u64 = 0u64
+    let n = sched.slots.len()
+    while i < n {
+        match sched.slots[i].phase {
             .Prefill => {
-                active += 1
-                if remaining_budget > 0 {
-                    let rem = slot.prompt_tokens - slot.computed_tokens
-                    let take = if rem < remaining_budget { rem } else { remaining_budget }
-                    if take > 0 {
-                        prefill_slots += 1
-                        prefill_tokens += take
-                        remaining_budget -= take
+                if sched.slots[i].computed_tokens >= sched.slots[i].prompt_tokens {
+                    if sched.slots[i].generated_tokens >= sched.slots[i].max_tokens {
+                        sched.slots[i].phase = .Finished
+                    } else {
+                        sched.slots[i].phase = .Decode
+                        active += 1u32
+                        decode_slots += 1u32
+                        sched.slots[i].generated_tokens += 1u32
+                        if sched.slots[i].generated_tokens >= sched.slots[i].max_tokens {
+                            sched.slots[i].phase = .Finished
+                        }
+                    }
+                } else {
+                    active += 1u32
+                    if remaining_budget > 0u32 {
+                        let rem = sched.slots[i].prompt_tokens - sched.slots[i].computed_tokens
+                        let take = if rem < remaining_budget { rem } else { remaining_budget }
+                        if take > 0u32 {
+                            prefill_slots += 1u32
+                            prefill_tokens += take
+                            remaining_budget -= take
+                            sched.slots[i].computed_tokens += take
+                            if sched.slots[i].computed_tokens >= sched.slots[i].prompt_tokens {
+                                sched.slots[i].phase = if sched.slots[i].generated_tokens >= sched.slots[i].max_tokens {
+                                    .Finished
+                                } else {
+                                    .Decode
+                                }
+                            }
+                        }
                     }
                 }
             },
             .Decode => {
-                active += 1
-                decode_slots += 1
+                if sched.slots[i].generated_tokens >= sched.slots[i].max_tokens {
+                    sched.slots[i].phase = .Finished
+                } else {
+                    active += 1u32
+                    decode_slots += 1u32
+                    sched.slots[i].generated_tokens += 1u32
+                    if sched.slots[i].generated_tokens >= sched.slots[i].max_tokens {
+                        sched.slots[i].phase = .Finished
+                    }
+                }
             },
             .Finished | .Cancelled => {},
         }
+        i += 1u64
     }
+
+    let _ = sched.compact()
 
     StepPlan {
         prefill_slots: prefill_slots,

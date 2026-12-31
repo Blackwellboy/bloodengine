@@ -401,8 +401,8 @@ int main() {
         for (uint32_t g = 0; g < G; ++g) {
             for (uint32_t n = 0; n < N; ++n) {
                 sc_bf[g * N + n] = be_ext_f32_to_bf16_rn(0.02f + 0.001f * (float)n);
-                /* Explicitly cover GPTQ z=16 (stored qzeros nibble = 0xF) on n==15, and AWQ z in 0..15! */
-                uint32_t z_gptq = (n == 15u) ? 16u : (((n + 3u * g + 2u) % 15u) + 1u);
+                /* Explicitly cover GPTQ z=0 wraparound (stored qzeros nibble = 0xF -> (0xF + 1) & 0xF = 0) on n==15, and AWQ z in 0..15! */
+                uint32_t z_gptq = (n == 15u) ? 0u : (((n + 3u * g + 2u) % 15u) + 1u);
                 uint32_t z_awq  = (n + 3u * g + 2u) & 0xFu;
                 raw_z[g * N + n] = (uint8_t)z_gptq;
                 gptq_qz[g * (N / 8u) + (n >> 3u)] |= (((z_gptq - 1u) & 0xFu) << ((n & 7u) * 4u));

@@ -1301,6 +1301,355 @@ test "regression: compute_log_softmax_f64 handles +Inf forced tokens and protoco
 }
 
 // ============================================================================
+// S54 P0 Regression Tests: JSON FSM (Numbers, Escapes, anyOf, WaitThinkClose)
+// & Unbiased Full-Vocab Top-P Overflow Sampling
+// ============================================================================
+
+test "regression: json fsm CLASS_DIGIT and number masks allow dot/exp transitions while rejecting mid-number minus" {
+    // 1. CLASS_DIGIT alone strictly encodes '0'..'9' ONLY (never mid-number '-'!)
+    let digit_fbm = first_byte_mask_from_classes(CLASS_DIGIT)
+    assert digit_fbm.allowed_count() == 10u32
+    assert digit_fbm.allows_byte(48u8) && digit_fbm.allows_byte(57u8)
+    assert !digit_fbm.allows_byte(45u8) && !digit_fbm.allows_byte(46u8) && !digit_fbm.allows_byte(101u8)
+
+    // 2. Verify every number state allows exact RFC-8259 transitions in BOTH query_allowed_mask and FirstByteMask256
+    let fsm = JsonSchemaFsm.new(false)
+    // ExpectValue: '-' and '0'..'9' allowed; '.' and 'e'/'E' forbidden
+    let m_exp = first_byte_mask_from_classes(fsm.query_allowed_mask())
+    assert m_exp.allows_byte(45u8) && m_exp.allows_byte(49u8) && !m_exp.allows_byte(46u8) && !m_exp.allows_byte(101u8)
+
+    // '-' -> InNumSign: digits allowed, second '-' forbidden!
+    assert fsm.step_byte(45u8) == .InNumSign
+    let m_sign = first_byte_mask_from_classes(fsm.query_allowed_mask())
+    assert m_sign.allows_byte(48u8) && !m_sign.allows_byte(45u8) && !m_sign.allows_byte(46u8)
+
+    // '1' -> InNumInt: digits, '.', 'e'/'E' allowed; mid-number '-' forbidden!
+    assert fsm.step_byte(49u8) == .InNumInt
+    let m_int = first_byte_mask_from_classes(fsm.query_allowed_mask())
+    assert m_int.allows_byte(50u8) && m_int.allows_byte(46u8) && m_int.allows_byte(101u8) && m_int.allows_byte(69u8)
+    assert !m_int.allows_byte(45u8) && !m_int.allows_byte(43u8)
+
+    // '.' -> InNumDot: digits ONLY; '-' and '.' forbidden!
+    assert fsm.step_byte(46u8) == .InNumDot
+    let m_dot = first_byte_mask_from_classes(fsm.query_allowed_mask())
+    assert m_dot.allows_byte(53u8) && !m_dot.allows_byte(45u8) && !m_dot.allows_byte(46u8) && !m_dot.allows_byte(101u8)
+
+    // '5' -> InNumFrac: digits and 'e'/'E' allowed; '-' and '.' forbidden!
+    assert fsm.step_byte(53u8) == .InNumFrac
+    let m_frac = first_byte_mask_from_classes(fsm.query_allowed_mask())
+    assert m_frac.allows_byte(54u8) && m_frac.allows_byte(101u8) && m_frac.allows_byte(69u8)
+    assert !m_frac.allows_byte(45u8) && !m_frac.allows_byte(46u8)
+
+    // 'e' -> InNumExpStart: digits, '+', '-' allowed; '.' and 'e' forbidden!
+    assert fsm.step_byte(101u8) == .InNumExpStart
+    let m_es = first_byte_mask_from_classes(fsm.query_allowed_mask())
+    assert m_es.allows_byte(48u8) && m_es.allows_byte(45u8) && m_es.allows_byte(43u8)
+    assert !m_es.allows_byte(46u8) && !m_es.allows_byte(101u8)
+
+    // '-' -> InNumExpSign: digits ONLY; second '-' forbidden!
+    assert fsm.step_byte(45u8) == .InNumExpSign
+    let m_esign = first_byte_mask_from_classes(fsm.query_allowed_mask())
+    assert m_esign.allows_byte(50u8) && !m_esign.allows_byte(45u8) && !m_esign.allows_byte(43u8)
+
+    // '2' -> InNumExp: digits allowed; mid-number '-' forbidden!
+    assert fsm.step_byte(50u8) == .InNumExp
+    let m_exp_body = first_byte_mask_from_classes(fsm.query_allowed_mask())
+    assert m_exp_body.allows_byte(51u8) && !m_exp_body.allows_byte(45u8) && !m_exp_body.allows_byte(46u8)
+    assert fsm.is_complete()
+
+    // 3. Reject mid-number '-' across every position in raw & compiled FSMs
+    assert !check_raw_json_fsm_accepts("1-2")
+    assert !check_raw_json_fsm_accepts("0-1")
+    assert !check_raw_json_fsm_accepts("1.-2")
+    assert !check_raw_json_fsm_accepts("1.2-3")
+    assert !check_raw_json_fsm_accepts("1e2-3")
+    assert !check_raw_json_fsm_accepts("1e--2")
+    assert !check_raw_json_fsm_accepts("1e+-2")
+    assert check_raw_json_fsm_accepts("0e+0")
+    assert check_raw_json_fsm_accepts("-0.5E-3")
+
+    // 4. Compiled Integer schema clears CLASS_NUM_DOT and CLASS_NUM_EXP in query_allowed_mask too!
+    let .Ok(int_schema) = CompiledJsonSchema.compile("{\"type\":\"integer\"}") else {
+        assert false
+        return
+    }
+    let ifsm = CompiledJsonSchemaFsm.new(int_schema, false)
+    assert ifsm.step_byte(int_schema, 48u8) == .InNumZero
+    assert (ifsm.query_allowed_mask(int_schema) & (CLASS_DIGIT | CLASS_MINUS | CLASS_NUM_DOT | CLASS_NUM_EXP)) == 0u32
+    assert !ifsm.query_first_byte_mask(int_schema).allows_byte(46u8)
+}
+
+test "regression: json fsm rejects illegal string and key escapes and validates 4-hex unicode escapes" {
+    // 1. All legal RFC-8259 escapes accepted in strings and object keys
+    assert check_raw_json_fsm_accepts("\"hello \\\" \\\\ \\/ \\b \\f \\n \\r \\t \\u0041 \\uCAFE \\udead\"")
+    assert check_raw_json_fsm_accepts("{\"k\\n\\t\\u0042\":\"v\\r\\\\\"}")
+
+    // 2. Illegal escapes strictly rejected in both string values and object keys!
+    assert !check_raw_json_fsm_accepts("\"\\a\"")
+    assert !check_raw_json_fsm_accepts("\"\\x41\"")
+    assert !check_raw_json_fsm_accepts("\"\\'\"")
+    assert !check_raw_json_fsm_accepts("\"\\0\"")
+    assert !check_raw_json_fsm_accepts("\"\\z\"")
+    assert !check_raw_json_fsm_accepts("\"\\U0041\"")
+    assert !check_raw_json_fsm_accepts("\"\\u\"")
+    assert !check_raw_json_fsm_accepts("\"\\u123\"")
+    assert !check_raw_json_fsm_accepts("\"\\u123g\"")
+    assert !check_raw_json_fsm_accepts("\"\\u1234")
+    assert !check_raw_json_fsm_accepts("{\"bad\\akey\":1}")
+    assert !check_raw_json_fsm_accepts("{\"bad\\x20key\":1}")
+    assert !check_raw_json_fsm_accepts("{\"bad\\u12Z4\":1}")
+
+    // 3. FirstByteMask256 allows EXACTLY 9 escape bytes after '\' and 22 hex digits inside \uXXXX!
+    let fsm = JsonSchemaFsm.new(false)
+    assert fsm.step_byte(34u8) == .InString
+    assert fsm.step_byte(92u8) == .InStringEsc
+    let esc_fbm = fsm.query_first_byte_mask()
+    assert esc_fbm.allowed_count() == 9u32
+    assert esc_fbm.allows_byte(110u8) && esc_fbm.allows_byte(117u8) && !esc_fbm.allows_byte(97u8) && !esc_fbm.allows_byte(120u8)
+
+    assert fsm.step_byte(117u8) == .InStringUniHex
+    let hex_fbm = fsm.query_first_byte_mask()
+    assert hex_fbm.allowed_count() == 22u32
+    assert hex_fbm.allows_byte(48u8) && hex_fbm.allows_byte(65u8) && hex_fbm.allows_byte(102u8)
+    assert !hex_fbm.allows_byte(71u8) && !hex_fbm.allows_byte(103u8) && !hex_fbm.allows_byte(34u8)
+
+    // Mid-\uXXXX SpecDec checkpoint & rollback!
+    assert fsm.step_byte(48u8) == .InStringUniHex
+    assert fsm.step_byte(48u8) == .InStringUniHex
+    let cp = fsm.checkpoint()
+    assert fsm.step_byte(122u8) == .Error // 'z' invalid hex
+    fsm.rollback(cp)
+    assert fsm.step_byte(52u8) == .InStringUniHex
+    assert fsm.step_byte(49u8) == .InString
+    assert fsm.step_byte(34u8) == .Done
+
+    // 4. CompiledJsonSchemaFsm ALSO enforces strict escapes in both strings and object keys!
+    let .Ok(schema) = CompiledJsonSchema.compile("{\"type\":\"object\"}") else {
+        assert false
+        return
+    }
+    let ok_s: [u8] = "{\"a\\n\\u0041\":\"ok\\t\\u00ff\"}"
+    let bad_s1: [u8] = "{\"a\":\"bad\\a\"}"
+    let bad_s2: [u8] = "{\"a\":\"bad\\x41\"}"
+    let bad_s3: [u8] = "{\"a\":\"bad\\u12\"}"
+    let bad_k1: [u8] = "{\"bad\\x00\":1}"
+    assert zero_alloc_compiled_schema_validate(schema, ok_s)
+    assert !zero_alloc_compiled_schema_validate(schema, bad_s1)
+    assert !zero_alloc_compiled_schema_validate(schema, bad_s2)
+    assert !zero_alloc_compiled_schema_validate(schema, bad_s3)
+    assert !zero_alloc_compiled_schema_validate(schema, bad_k1)
+}
+
+test "regression: compiled json schema anyOf retains all same-type object string and array sibling branches zero-alloc" {
+    // 1. Two discriminated `object` schemas in `anyOf` (must NOT drop second object sibling!)
+    let obj_union_doc = "{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"circle\"]},\"r\":{\"type\":\"number\"}},\"required\":[\"kind\",\"r\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"box\"]},\"w\":{\"type\":\"integer\"},\"h\":{\"type\":\"integer\"}},\"required\":[\"kind\",\"w\",\"h\"],\"additionalProperties\":false}]}"
+    let .Ok(obj_union) = CompiledJsonSchema.compile(obj_union_doc) else {
+        assert false
+        return
+    }
+    let c_ok: [u8] = "{\"kind\":\"circle\",\"r\":2.5}"
+    let b_ok: [u8] = "{\"kind\":\"box\",\"w\":3,\"h\":4}"
+    let b_rev_ok: [u8] = "{\"h\":4,\"kind\":\"box\",\"w\":3}"
+    let cross_bad: [u8] = "{\"kind\":\"box\",\"r\":2.5}"
+    let missing_req: [u8] = "{\"kind\":\"box\",\"w\":3}"
+    let float_w_bad: [u8] = "{\"kind\":\"box\",\"w\":3.5,\"h\":4}"
+    assert zero_alloc_compiled_schema_validate(obj_union, c_ok)
+    assert zero_alloc_compiled_schema_validate(obj_union, b_ok)
+    assert zero_alloc_compiled_schema_validate(obj_union, b_rev_ok)
+    assert !zero_alloc_compiled_schema_validate(obj_union, cross_bad)
+    assert !zero_alloc_compiled_schema_validate(obj_union, missing_req)
+    assert !zero_alloc_compiled_schema_validate(obj_union, float_w_bad)
+
+    // Verify FirstByteMask256 unions live object branches AND narrows once disambiguated + rollback!
+    let ufsm = CompiledJsonSchemaFsm.new(obj_union, false)
+    let _ = ufsm.step_byte(obj_union, 123u8) // '{' -> 2 live lanes!
+    assert ufsm.lane_count == 2u32
+    assert !ufsm.query_first_byte_mask(obj_union).allows_byte(125u8) // neither branch satisfied required
+    let pfx: [u8] = "\"kind\":\""
+    let _ = zero_alloc_compiled_schema_step_and_mask(mut ufsm, obj_union, pfx)
+    let kfbm = ufsm.query_first_byte_mask(obj_union)
+    // Exact union of "circle" ('c'=99) and "box" ('b'=98) ONLY!
+    assert kfbm.allowed_count() == 2u32 && kfbm.allows_byte(98u8) && kfbm.allows_byte(99u8)
+    let cp = ufsm.checkpoint()
+    assert ufsm.step_byte(obj_union, 122u8) == .Error
+    ufsm.rollback(cp)
+    assert ufsm.lane_count == 2u32
+    let tail: [u8] = "box\",\"w\":10,\"h\":20}"
+    let _ = zero_alloc_compiled_schema_step_and_mask(mut ufsm, obj_union, tail)
+    assert ufsm.is_complete() && ufsm.lane_count == 1u32
+
+    // 2. Heterogeneous array whose `items` is an `anyOf` of two `object` schemas!
+    let arr_items_doc = "{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"b\":{\"type\":\"string\"}},\"required\":[\"b\"],\"additionalProperties\":false}]}}"
+    let .Ok(arr_items) = CompiledJsonSchema.compile(arr_items_doc) else {
+        assert false
+        return
+    }
+    let arr_ok: [u8] = "[{\"a\":1},{\"b\":\"hi\"},{\"a\":2}]"
+    let arr_bad: [u8] = "[{\"a\":1},{\"c\":true}]"
+    assert zero_alloc_compiled_schema_validate(arr_items, arr_ok)
+    assert !zero_alloc_compiled_schema_validate(arr_items, arr_bad)
+
+    // 3. Two `string` enum schemas in `anyOf` (must retain both sibling enums!) + constrained/unconstrained string union
+    let str_union_doc = "{\"anyOf\":[{\"type\":\"string\",\"enum\":[\"red\",\"green\"]},{\"type\":\"string\",\"enum\":[\"blue\",\"gold\"]}]}"
+    let .Ok(str_union) = CompiledJsonSchema.compile(str_union_doc) else {
+        assert false
+        return
+    }
+    let s_red: [u8] = "\"red\""
+    let s_gold: [u8] = "\"gold\""
+    let s_bad: [u8] = "\"purple\""
+    assert zero_alloc_compiled_schema_validate(str_union, s_red)
+    assert zero_alloc_compiled_schema_validate(str_union, s_gold)
+    assert !zero_alloc_compiled_schema_validate(str_union, s_bad)
+
+    let str_open_doc = "{\"anyOf\":[{\"type\":\"string\",\"enum\":[\"special\"]},{\"type\":\"string\"}]}"
+    let .Ok(str_open) = CompiledJsonSchema.compile(str_open_doc) else {
+        assert false
+        return
+    }
+    let s_any: [u8] = "\"anything_goes\""
+    assert zero_alloc_compiled_schema_validate(str_open, s_any)
+
+    // 4. Two `array` schemas in `anyOf` (`integer[]` vs `string[]` — homogeneous accepted, mixed rejected!)
+    let arr_union_doc = "{\"anyOf\":[{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]}"
+    let .Ok(arr_union) = CompiledJsonSchema.compile(arr_union_doc) else {
+        assert false
+        return
+    }
+    let ints_ok: [u8] = "[1,2,3]"
+    let strs_ok: [u8] = "[\"x\",\"y\"]"
+    let empty_ok: [u8] = "[]"
+    let mixed_bad: [u8] = "[1,\"y\"]"
+    assert zero_alloc_compiled_schema_validate(arr_union, ints_ok)
+    assert zero_alloc_compiled_schema_validate(arr_union, strs_ok)
+    assert zero_alloc_compiled_schema_validate(arr_union, empty_ok)
+    assert !zero_alloc_compiled_schema_validate(arr_union, mixed_bad)
+}
+
+test "regression: json fsm WaitThinkClose supports configurable model close markers with </think> default" {
+    // 1. Unspecified ("") defaults to "</think>"
+    let def_fsm = JsonSchemaFsm.new_with_think_close(true, "")
+    let def_in: [u8] = "reasoning</think>{\"ok\":true}"
+    let _ = zero_alloc_json_fsm_step(mut def_fsm, def_in)
+    assert def_fsm.is_complete()
+
+    // 2. Kimi UTF-8 marker `◁/think▷`: literal `</think>` inside reasoning MUST NOT prematurely activate!
+    let kimi_fsm = JsonSchemaFsm.new_for_reasoning_syntax(true, .KimiThink)
+    let kimi_pre: [u8] = "ignoring </think> tag inside thought ◁/think▷"
+    let _ = zero_alloc_json_fsm_step(mut kimi_fsm, kimi_pre)
+    assert kimi_fsm.state == .ExpectValue
+    let kimi_json: [u8] = "{\"ans\":42}"
+    let _ = zero_alloc_json_fsm_step(mut kimi_fsm, kimi_json)
+    assert kimi_fsm.is_complete()
+
+    // 3. Harmony 52-byte channel transition close marker + SpecDec checkpoint/rollback mid-marker!
+    let harm_fsm = JsonSchemaFsm.new_for_reasoning_syntax(true, .HarmonyChannels)
+    let harm_p1: [u8] = "check </think> <|end|><|start|>assistant"
+    let _ = zero_alloc_json_fsm_step(mut harm_fsm, harm_p1)
+    assert harm_fsm.state == .WaitThinkClose
+    let cp = harm_fsm.checkpoint()
+    let wrong_tail: [u8] = "<|channel|>other"
+    let _ = zero_alloc_json_fsm_step(mut harm_fsm, wrong_tail)
+    assert harm_fsm.state == .WaitThinkClose
+    harm_fsm.rollback(cp)
+    let harm_p2: [u8] = "<|channel|>final<|message|>{\"done\":1}"
+    let _ = zero_alloc_json_fsm_step(mut harm_fsm, harm_p2)
+    assert harm_fsm.is_complete()
+
+    // 4. KMP overlapping prefix test ("aab" inside "aaab{}") on CompiledJsonSchemaFsm!
+    let .Ok(schema) = CompiledJsonSchema.compile("{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"integer\"}},\"required\":[\"v\"],\"additionalProperties\":false}") else {
+        assert false
+        return
+    }
+    let kmp_fsm = CompiledJsonSchemaFsm.new_with_think_close(schema, true, "aab")
+    let kmp_in: [u8] = "aaab{\"v\":7}"
+    let _ = zero_alloc_compiled_schema_step_and_mask(mut kmp_fsm, schema, kmp_in)
+    assert kmp_fsm.is_complete()
+
+    // 5. SeedThink `</seed:think>` on CompiledJsonSchemaFsm!
+    let seed_fsm = CompiledJsonSchemaFsm.new_for_reasoning_syntax(schema, true, .SeedThink)
+    let seed_in: [u8] = "ignore </think> here</seed:think>{\"v\":9}"
+    let _ = zero_alloc_compiled_schema_step_and_mask(mut seed_fsm, schema, seed_in)
+    assert seed_fsm.is_complete()
+}
+
+test "regression: sample_token_seeded preserves full-vocab top-p probability mass when top_k==0 and ws_cap<vocab zero-alloc" {
+    // 1. Uniform 200-token vocab, top_k=0 (disabled), ws_cap=8, top_p=0.50:
+    // Exact nucleus is tokens 0..=99 (100 tokens); MUST sample beyond ws_cap (8..99) and NEVER >= 100!
+    let unif: Vec<f32> = Vec.filled(200u64, 0.0f32)
+    let ids: Vec<i32> = Vec.filled(8u64, 0i32)
+    let probs: Vec<f64> = Vec.filled(8u64, 0.0)
+    let tail_hits: u32 = 0u32
+    let head_hits: u32 = 0u32
+    for s in 1..401u64 {
+        let tok = zero_alloc_sample_step(unif, 1.0f32, 0i32, 0.50, 0.0, s * 7919u64, mut ids, mut probs)
+        assert tok >= 0i32 && tok < 100i32
+        if tok >= 8i32 {
+            tail_hits += 1u32
+        } else {
+            head_hits += 1u32
+        }
+    }
+    // Unbiased expectation: 92% of draws land in 8..99 (out of 400 draws, ~368 tail hits, ~32 head hits)!
+    assert tail_hits > 300u32 && head_hits > 5u32
+
+    // 2. Skewed distribution where top-8 head_mass = 0.52 >= target_mass = 0.50 of TRUE full vocab (1.0):
+    // Token 0 weight = 45, tokens 1..55 weight = 1 each (total weight = 100).
+    // True Top-P 0.50 target = 50.0 -> nucleus is {0..=5} (NOT token 0 alone from buggy 52*0.5=26)!
+    let skewed: Vec<f32> = Vec.filled(56u64, 0.0f32)
+    skewed[0] = std.f64.ln(45.0).to_f32()
+    let non_zero_hits: u32 = 0u32
+    for s in 1..301u64 {
+        let tok = zero_alloc_sample_step(skewed, 1.0f32, 0i32, 0.50, 0.0, s * 104729u64, mut ids, mut probs)
+        assert tok >= 0i32 && tok <= 5i32
+        if tok > 0i32 {
+            non_zero_hits += 1u32
+        }
+    }
+    // 5/50 = 10% of draws (~30 of 300) MUST hit tokens 1..5!
+    assert non_zero_hits >= 10u32
+
+    // 3. Multi-tier logits: tokens 0..4 weight=10 (mass 50), tokens 5..24 weight=2 (mass 40),
+    // tokens 25..124 weight=0.1 (mass 10); total=100, ws_cap=8, top_k=0, top_p=0.80 -> exact nucleus 0..=19!
+    let tiered: Vec<f32> = Vec.filled(125u64, std.f64.ln(0.1).to_f32())
+    for k in 0..5u64 { tiered[k] = std.f64.ln(10.0).to_f32() }
+    for k in 5..25u64 { tiered[k] = std.f64.ln(2.0).to_f32() }
+    let overflow_tier2_hits: u32 = 0u32
+    for s in 1..401u64 {
+        let tok = zero_alloc_sample_step(tiered, 1.0f32, 0i32, 0.80, 0.0, s * 31337u64, mut ids, mut probs)
+        assert tok >= 0i32 && tok <= 19i32
+        if tok >= 8i32 {
+            overflow_tier2_hits += 1u32
+        }
+    }
+    // Tokens 8..19 hold 24/80 = 30% of nucleus mass (~120 of 400 draws)!
+    assert overflow_tier2_hits > 60u32
+
+    // 4. top_k=0, top_p=1.0, ws_cap=8 on 100 uniform tokens samples full tail 8..99!
+    let unif100: Vec<f32> = Vec.filled(100u64, 0.0f32)
+    let full_tail: u32 = 0u32
+    for s in 1..201u64 {
+        let tok = zero_alloc_sample_step(unif100, 1.0f32, 0i32, 1.0, 0.0, s * 65537u64, mut ids, mut probs)
+        assert tok >= 0i32 && tok < 100i32
+        if tok >= 8i32 {
+            full_tail += 1u32
+        }
+    }
+    assert full_tail > 140u32
+
+    // 5. top_k=20 > ws_cap=8 with top_p=0.90 strictly enforces top_k=20 (never >= 20, still hits 8..19)!
+    let topk_tail: u32 = 0u32
+    for s in 1..201u64 {
+        let tok = zero_alloc_sample_step(unif100, 1.0f32, 20i32, 0.90, 0.0, s * 8191u64, mut ids, mut probs)
+        assert tok >= 0i32 && tok < 18i32
+        if tok >= 8i32 {
+            topk_tail += 1u32
+        }
+    }
+    assert topk_tail > 60u32
+}
+
+// ============================================================================
 // Sub-Microsecond Serving Hot-Path Benchmarks (`blood bench --samples 5`)
 // ============================================================================
 

@@ -3949,6 +3949,12 @@ struct SplitKFp8SdpaDesc {
     uint32_t seq_len;
     uint32_t split_k;
     float inv_sqrt_d;
+    /* Optional runtime extensions (default-initialized so legacy callers remain binary/source-compatible) */
+    const int32_t* d_start_pos = nullptr;
+    uint32_t max_seq = 0u;
+    uint32_t slot = 0u;
+    uint32_t window = 0u;
+    float softcap = 0.0f;
 };
 
 __global__ __launch_bounds__(32, 4) void k_blackwell_fp8_sdpa_splitk(
@@ -3958,20 +3964,29 @@ __global__ __launch_bounds__(32, 4) void k_blackwell_fp8_sdpa_splitk(
     const uint32_t qh = blockIdx.x;
     const uint32_t sk = blockIdx.y;
     const uint32_t lane = threadIdx.x;
-    if (qh >= d.num_q_heads || sk >= d.split_k) return;
+    if (qh >= d.num_q_heads || sk >= d.split_k) {
+        BE_PDL_TAIL();
+        return;
+    }
 
-    const uint32_t chunk = (d.seq_len + d.split_k - 1u) / d.split_k;
-    const uint32_t t_start = sk * chunk;
-    const uint32_t t_end = (t_start + chunk < d.seq_len) ? (t_start + chunk) : d.seq_len;
+    const uint32_t max_seq_lim = (d.max_seq > 0u) ? d.max_seq : d.seq_len;
+    const uint32_t raw_seq = d.d_start_pos ? (static_cast<uint32_t>(*d.d_start_pos) + 1u) : d.seq_len;
+    const uint32_t eff_seq = (raw_seq < max_seq_lim) ? raw_seq : max_seq_lim;
+    const uint32_t t0 = (d.window > 0u && eff_seq > d.window) ? (eff_seq - d.window) : 0u;
+    const uint32_t span = eff_seq - t0;
+    const uint32_t chunk = (span + d.split_k - 1u) / d.split_k;
+    const uint32_t t_start = t0 + sk * chunk;
+    const uint32_t t_end = (t_start + chunk < eff_seq) ? (t_start + chunk) : eff_seq;
     const uint32_t kvh = qh / (d.num_q_heads / d.num_kv_heads);
     const uint32_t gph = d.head_dim >> 5u;
     const float* qp = d.q + static_cast<size_t>(qh) * d.head_dim;
+    const size_t slot_off = static_cast<size_t>(d.slot) * max_seq_lim;
 
     float m_max = -INFINITY, l_sum = 0.0f;
     float acc[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
 
     for (uint32_t t = t_start; t < t_end; t++) {
-        const size_t kv_head = static_cast<size_t>(t) * d.num_kv_heads + kvh;
+        const size_t kv_head = (slot_off + t) * d.num_kv_heads + kvh;
         const size_t kv_base = kv_head * d.head_dim;
         const size_t s_base = kv_head * gph;
         float dot = 0.0f;
@@ -3979,7 +3994,8 @@ __global__ __launch_bounds__(32, 4) void k_blackwell_fp8_sdpa_splitk(
             float kv = fp8_e4m3_to_f32(d.k_fp8[kv_base + g * 32u + lane]) * d.k_scale[s_base + g];
             dot = fmaf(qp[g * 32u + lane], kv, dot);
         }
-        const float score = warp_reduce_sum(dot) * d.inv_sqrt_d;
+        float score = warp_reduce_sum(dot) * d.inv_sqrt_d;
+        if (d.softcap > 0.0f) score = d.softcap * tanhf(score / d.softcap);
         const float m_new = fmaxf(m_max, score);
         const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
         const float beta  = expf(score - m_new);
@@ -4004,6 +4020,7 @@ __global__ __launch_bounds__(32, 4) void k_blackwell_fp8_sdpa_splitk(
         d.partial_lse[slot * 2u]      = m_max;
         d.partial_lse[slot * 2u + 1u] = l_sum;
     }
+    BE_PDL_TAIL();
 }
 
 struct SplitKReduceDesc {
@@ -4013,6 +4030,7 @@ struct SplitKReduceDesc {
     uint32_t num_q_heads;
     uint32_t head_dim;
     uint32_t split_k;
+    const float* gate = nullptr;
 };
 
 __global__ __launch_bounds__(32, 4) void k_blackwell_fp8_sdpa_reduce(
@@ -4021,7 +4039,10 @@ __global__ __launch_bounds__(32, 4) void k_blackwell_fp8_sdpa_reduce(
     BE_PDL_ENTRY();
     const uint32_t qh = blockIdx.x;
     const uint32_t lane = threadIdx.x;
-    if (qh >= d.num_q_heads) return;
+    if (qh >= d.num_q_heads) {
+        BE_PDL_TAIL();
+        return;
+    }
 
     const uint32_t gph = d.head_dim >> 5u;
     float m_global = -INFINITY;
@@ -4044,11 +4065,18 @@ __global__ __launch_bounds__(32, 4) void k_blackwell_fp8_sdpa_reduce(
         }
     }
     const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
-    float* op = d.out + static_cast<size_t>(qh) * d.head_dim;
+    const size_t q_off = static_cast<size_t>(qh) * d.head_dim;
+    float* op = d.out + q_off;
+    const float* gp = d.gate ? (d.gate + q_off) : nullptr;
     #pragma unroll
     for (uint32_t g = 0u; g < 8u; g++) {
-        if (g < gph) op[g * 32u + lane] = acc[g] * inv_l;
+        if (g < gph) {
+            float v = acc[g] * inv_l;
+            if (gp) v *= sigmoid_f32(gp[g * 32u + lane]);
+            op[g * 32u + lane] = v;
+        }
     }
+    BE_PDL_TAIL();
 }
 
 /* F32 convenience single-warp fused FP8 SDPA + Sigmoid Gate */
@@ -5412,6 +5440,32 @@ inline void blackwell_launch_bf16_gemv_pdl(
     else                launch_m(std::integral_constant<uint32_t, 16u>{});
 }
 
+inline void blackwell_launch_bf16_gemv_f32io_pdl(
+    cudaStream_t stream, bool enable_pdl, const BlackwellGemvDesc& d)
+{
+    if (d.m == 0u || d.m > 16u || d.n == 0u || d.k == 0u) return;
+    auto launch_m = [&](auto tag) {
+        constexpr uint32_t MAX_M = decltype(tag)::value;
+        if (d.k >= 2048u && d.n <= 384u) {
+            be_launch_pdl(stream, dim3(d.n), dim3(256), 0, enable_pdl,
+                          k_blackwell_bf16_gemv_pdl_kwn<MAX_M, 8u, true>, d);
+        } else if (d.k >= 1024u && d.n <= 768u) {
+            be_launch_pdl(stream, dim3(d.n), dim3(128), 0, enable_pdl,
+                          k_blackwell_bf16_gemv_pdl_kwn<MAX_M, 4u, true>, d);
+        } else if (d.n >= 1024u) {
+            be_launch_pdl(stream, dim3((d.n + 7u) / 8u), dim3(128), 0, enable_pdl,
+                          k_blackwell_bf16_gemv_pdl_kw1<MAX_M, 2u, true>, d);
+        } else {
+            be_launch_pdl(stream, dim3((d.n + 3u) / 4u), dim3(128), 0, enable_pdl,
+                          k_blackwell_bf16_gemv_pdl_kw1<MAX_M, 1u, true>, d);
+        }
+    };
+    if (d.m == 1u)      launch_m(std::integral_constant<uint32_t, 1u>{});
+    else if (d.m <= 4u) launch_m(std::integral_constant<uint32_t, 4u>{});
+    else if (d.m <= 8u) launch_m(std::integral_constant<uint32_t, 8u>{});
+    else                launch_m(std::integral_constant<uint32_t, 16u>{});
+}
+
 inline void blackwell_launch_bf16_gemv_split5_pdl(
     cudaStream_t stream, bool enable_pdl, const BlackwellGemvSplit5Desc& d)
 {
@@ -5502,8 +5556,8 @@ struct BlackwellAffineGemvDesc {
     const uint32_t* w;
     const __nv_bfloat16* scales;
     const __nv_bfloat16* biases;
-    const __nv_bfloat16* x;
-    __nv_bfloat16* out;
+    const void* x;           /* [m, k] BF16 (or F32 when F32_IO=true) */
+    void* out;               /* [m, n] BF16 (or F32 when F32_IO=true) */
     uint32_t m;
     uint32_t n;
     uint32_t k;
@@ -5641,7 +5695,7 @@ __device__ __forceinline__ void bw_affine_dequant_quarter_const(
     wq[7] = bw_affine_dequant_elem_const<BITS, Q, 7u>(words, s, b);
 }
 
-template <uint32_t BITS, uint32_t MAX_M, uint32_t WARPS_PER_CTA, uint32_t ROWS_PER_WARP>
+template <uint32_t BITS, uint32_t MAX_M, uint32_t WARPS_PER_CTA, uint32_t ROWS_PER_WARP, bool F32_IO = false>
 __global__ __launch_bounds__(WARPS_PER_CTA * 32u, (MAX_M <= 4u ? 4 : (MAX_M <= 8u ? 3 : 2)))
 void k_blackwell_affine_gemv_pdl(
     const __grid_constant__ BlackwellAffineGemvDesc d)
@@ -5683,10 +5737,18 @@ void k_blackwell_affine_gemv_pdl(
             const uint32_t q_local = u & 3u;
             #pragma unroll
             for (uint32_t r = 0u; r < MAX_M; ++r) {
-                s_x[r][q_local][c_local] = (r < d.m && u < tile_g8)
-                    ? __ldg(reinterpret_cast<const uint4*>(
-                        d.x + static_cast<size_t>(r) * d.k + (static_cast<size_t>(tile) << 5u) + (static_cast<size_t>(u) << 3u)))
-                    : make_uint4(0u, 0u, 0u, 0u);
+                if constexpr (F32_IO) {
+                    const float* xr = reinterpret_cast<const float*>(d.x) + static_cast<size_t>(r) * d.k;
+                    s_x[r][q_local][c_local] = (r < d.m && u < tile_g8)
+                        ? bw_load_f32x8_tail_as_bf16_u4(xr, (tile << 5u) + (u << 3u), d.k)
+                        : make_uint4(0u, 0u, 0u, 0u);
+                } else {
+                    const __nv_bfloat16* xr = reinterpret_cast<const __nv_bfloat16*>(d.x) + static_cast<size_t>(r) * d.k;
+                    s_x[r][q_local][c_local] = (r < d.m && u < tile_g8)
+                        ? __ldg(reinterpret_cast<const uint4*>(
+                            xr + (static_cast<size_t>(tile) << 5u) + (static_cast<size_t>(u) << 3u)))
+                        : make_uint4(0u, 0u, 0u, 0u);
+                }
             }
         }
         __syncthreads();
@@ -5778,9 +5840,18 @@ void k_blackwell_affine_gemv_pdl(
         float sum1 = 0.0f;
         if constexpr (ROWS_PER_WARP == 2u) sum1 = bw_warp_sum_rn(acc1[r]);
         if (lane == 0u && r < d.m) {
-            d.out[static_cast<size_t>(r) * d.n + col0] = f32_to_bf16_rn_exact(sum0);
-            if constexpr (ROWS_PER_WARP == 2u) {
-                if (has1) d.out[static_cast<size_t>(r) * d.n + col1] = f32_to_bf16_rn_exact(sum1);
+            if constexpr (F32_IO) {
+                float* yo = reinterpret_cast<float*>(d.out) + static_cast<size_t>(r) * d.n;
+                yo[col0] = sum0;
+                if constexpr (ROWS_PER_WARP == 2u) {
+                    if (has1) yo[col1] = sum1;
+                }
+            } else {
+                __nv_bfloat16* yo = reinterpret_cast<__nv_bfloat16*>(d.out) + static_cast<size_t>(r) * d.n;
+                yo[col0] = f32_to_bf16_rn_exact(sum0);
+                if constexpr (ROWS_PER_WARP == 2u) {
+                    if (has1) yo[col1] = f32_to_bf16_rn_exact(sum1);
+                }
             }
         }
     }
@@ -5790,7 +5861,8 @@ void k_blackwell_affine_gemv_pdl(
 /* Law-7 Row-Invariant Compact 4/6/8-Bit Affine GEMV Dispatcher (gs = 32/64/128, 0-ULP M=1 == M=2..=16):
  * On 188-SM RTX PRO 6000 (1,792 GB/s GDDR7), keeps LM head in compact 4/6/8-bit Affine (2.46-3.9x fewer
  * GDDR7 bytes than BF16 across all 4 LM-head calls of a D=3 Native MTP cycle). */
-inline void blackwell_launch_affine_gemv_pdl(
+template <bool F32_IO = false>
+inline void blackwell_launch_affine_gemv_pdl_impl(
     cudaStream_t stream, bool enable_pdl, uint32_t bits, const BlackwellAffineGemvDesc& d)
 {
     if (d.m == 0u || d.m > 16u || d.n == 0u || d.k == 0u || (d.k & 31u) != 0u) return;
@@ -5799,13 +5871,13 @@ inline void blackwell_launch_affine_gemv_pdl(
         constexpr uint32_t MAX_M = decltype(m_tag)::value;
         if (d.n >= 1024u) {
             be_launch_pdl(stream, dim3((d.n + 7u) / 8u), dim3(128u), 0u, enable_pdl,
-                          k_blackwell_affine_gemv_pdl<B, MAX_M, 4u, 2u>, d);
+                          k_blackwell_affine_gemv_pdl<B, MAX_M, 4u, 2u, F32_IO>, d);
         } else if (d.n >= 256u) {
             be_launch_pdl(stream, dim3((d.n + 3u) / 4u), dim3(128u), 0u, enable_pdl,
-                          k_blackwell_affine_gemv_pdl<B, MAX_M, 4u, 1u>, d);
+                          k_blackwell_affine_gemv_pdl<B, MAX_M, 4u, 1u, F32_IO>, d);
         } else {
             be_launch_pdl(stream, dim3(d.n), dim3(32u), 0u, enable_pdl,
-                          k_blackwell_affine_gemv_pdl<B, MAX_M, 1u, 1u>, d);
+                          k_blackwell_affine_gemv_pdl<B, MAX_M, 1u, 1u, F32_IO>, d);
         }
     };
     auto launch_b = [&](auto b_tag) {
@@ -5817,6 +5889,18 @@ inline void blackwell_launch_affine_gemv_pdl(
     if (bits == 4u)      launch_b(std::integral_constant<uint32_t, 4u>{});
     else if (bits == 6u) launch_b(std::integral_constant<uint32_t, 6u>{});
     else if (bits == 8u) launch_b(std::integral_constant<uint32_t, 8u>{});
+}
+
+inline void blackwell_launch_affine_gemv_pdl(
+    cudaStream_t stream, bool enable_pdl, uint32_t bits, const BlackwellAffineGemvDesc& d)
+{
+    blackwell_launch_affine_gemv_pdl_impl<false>(stream, enable_pdl, bits, d);
+}
+
+inline void blackwell_launch_affine_gemv_f32io_pdl(
+    cudaStream_t stream, bool enable_pdl, uint32_t bits, const BlackwellAffineGemvDesc& d)
+{
+    blackwell_launch_affine_gemv_pdl_impl<true>(stream, enable_pdl, bits, d);
 }
 
 /* ---- Wave S52 Zero-Host-Sync GPU-Resident VRAM PLE 64-Bit Hash + Multi-Shard Gather ---- */
@@ -6929,6 +7013,141 @@ __global__ __launch_bounds__(128, 3) void k_blackwell_sm120_nvfp4_gemm(
         }
     }
     BE_PDL_TAIL();
+}
+
+/* ============================================================================
+ * 10. Runtime Integration Bridge Kernels (Zero-Spill PDL F32<->BF16, GDN Pack/Post, MoE Pack)
+ * ============================================================================ */
+__global__ __launch_bounds__(256, 4) void k_bw_f32_to_bf16(
+    const float* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    size_t n)
+{
+    BE_PDL_ENTRY();
+    const size_t i = static_cast<size_t>(blockIdx.x) * 256u + threadIdx.x;
+    if (i < n) dst[i] = f32_to_bf16_rn_exact(__ldg(src + i));
+    BE_PDL_TAIL();
+}
+
+__global__ __launch_bounds__(256, 4) void k_bw_bf16_to_f32(
+    const __nv_bfloat16* __restrict__ src,
+    float* __restrict__ dst,
+    size_t n)
+{
+    BE_PDL_ENTRY();
+    const size_t i = static_cast<size_t>(blockIdx.x) * 256u + threadIdx.x;
+    if (i < n) dst[i] = bf16_to_f32_exact(__ldg(src + i));
+    BE_PDL_TAIL();
+}
+
+struct BlackwellGdnPackInputsDesc {
+    const float* qkv_f32;    /* [m, 2*hk*dk + hv*dv] */
+    const float* a_f32;      /* [m, hv] */
+    const float* b_f32;      /* [m, hv] */
+    const float* dt_bias_f32;/* [hv] */
+    __nv_bfloat16* q_bf16;   /* [m, hk*dk] */
+    __nv_bfloat16* k_bf16;   /* [m, hk*dk] */
+    __nv_bfloat16* v_bf16;   /* [m, hv*dv] */
+    __nv_bfloat16* a_bf16;   /* [m, hv] */
+    __nv_bfloat16* b_bf16;   /* [m, hv] */
+    __nv_bfloat16* dtb_bf16; /* [hv] */
+    uint32_t m;
+    uint32_t q_dim;
+    uint32_t v_dim;
+    uint32_t hv;
+};
+
+__global__ __launch_bounds__(256, 4) void k_bw_gdn_pack_inputs_f32_to_bf16(
+    const __grid_constant__ BlackwellGdnPackInputsDesc d)
+{
+    BE_PDL_ENTRY();
+    const uint32_t tok = blockIdx.y;
+    if (tok >= d.m) { BE_PDL_TAIL(); return; }
+    const uint32_t conv_dim = d.q_dim * 2u + d.v_dim;
+    const float* row = d.qkv_f32 + static_cast<size_t>(tok) * conv_dim;
+    for (uint32_t c = blockIdx.x * 256u + threadIdx.x; c < conv_dim; c += gridDim.x * 256u) {
+        const __nv_bfloat16 bv = f32_to_bf16_rn_exact(__ldg(row + c));
+        if (c < d.q_dim) {
+            d.q_bf16[static_cast<size_t>(tok) * d.q_dim + c] = bv;
+        } else if (c < d.q_dim * 2u) {
+            d.k_bf16[static_cast<size_t>(tok) * d.q_dim + (c - d.q_dim)] = bv;
+        } else {
+            d.v_bf16[static_cast<size_t>(tok) * d.v_dim + (c - d.q_dim * 2u)] = bv;
+        }
+    }
+    if (blockIdx.x == 0u) {
+        for (uint32_t h = threadIdx.x; h < d.hv; h += 256u) {
+            const size_t gi = static_cast<size_t>(tok) * d.hv + h;
+            d.a_bf16[gi] = f32_to_bf16_rn_exact(__ldg(d.a_f32 + gi));
+            d.b_bf16[gi] = f32_to_bf16_rn_exact(__ldg(d.b_f32 + gi));
+            if (tok == 0u) d.dtb_bf16[h] = f32_to_bf16_rn_exact(__ldg(d.dt_bias_f32 + h));
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+struct BlackwellGdnPostNormDesc {
+    const __nv_bfloat16* y_bf16; /* [m, hv, dv] */
+    const float* z_gate;         /* [m, hv * dv] */
+    const float* norm_w;         /* nullable [dv] */
+    float* out_f32;              /* [m, hv * dv] */
+    uint32_t m;
+    uint32_t hv;
+    uint32_t dv;
+    float norm_eps;
+};
+
+__global__ __launch_bounds__(256, 4) void k_bw_gdn_post_rmsnorm_silu_bf16_to_f32(
+    const __grid_constant__ BlackwellGdnPostNormDesc d)
+{
+    BE_PDL_ENTRY();
+    __shared__ float s_red[8];
+    const uint32_t tok = blockIdx.y;
+    const uint32_t h   = blockIdx.x;
+    if (tok >= d.m || h >= d.hv) { BE_PDL_TAIL(); return; }
+    const uint32_t tid = threadIdx.x;
+    const size_t base = (static_cast<size_t>(tok) * d.hv + h) * d.dv;
+    float ss = 0.0f;
+    for (uint32_t c = tid; c < d.dv; c += 256u) {
+        const float yv = bf16_to_f32_exact(__ldg(d.y_bf16 + base + c));
+        ss = fmaf(yv, yv, ss);
+    }
+    ss = bw_block_sum_warps(ss, s_red, 8u);
+    const float inv_rms = rsqrtf(ss / static_cast<float>(d.dv) + d.norm_eps);
+    for (uint32_t c = tid; c < d.dv; c += 256u) {
+        const float yv = bf16_to_f32_exact(__ldg(d.y_bf16 + base + c));
+        const float nw = d.norm_w ? __ldg(d.norm_w + c) : 1.0f;
+        const float zv = __ldg(d.z_gate + base + c);
+        const float silu_z = zv / (1.0f + expf(-zv));
+        d.out_f32[base + c] = (yv * inv_rms * nw) * silu_z;
+    }
+    BE_PDL_TAIL();
+}
+
+__global__ __launch_bounds__(256, 4) void k_bw_pack_moe_experts_bf16(
+    void* const* __restrict__ gate_ptrs,
+    void* const* __restrict__ up_ptrs,
+    void* const* __restrict__ down_ptrs,
+    __nv_bfloat16* __restrict__ dst_gu,   /* [E, 2 * inter, H] */
+    __nv_bfloat16* __restrict__ dst_dn,   /* [E, H, inter] */
+    uint32_t num_experts,
+    uint32_t hidden,
+    uint32_t inter)
+{
+    const uint32_t eid = blockIdx.y;
+    if (eid >= num_experts) return;
+    const size_t n_elem = static_cast<size_t>(inter) * hidden;
+    const __nv_bfloat16* src_g = reinterpret_cast<const __nv_bfloat16*>(gate_ptrs[eid]);
+    const __nv_bfloat16* src_u = reinterpret_cast<const __nv_bfloat16*>(up_ptrs[eid]);
+    const __nv_bfloat16* src_d = reinterpret_cast<const __nv_bfloat16*>(down_ptrs[eid]);
+    __nv_bfloat16* dg = dst_gu + (static_cast<size_t>(eid) * 2ull) * n_elem;
+    __nv_bfloat16* du = dst_gu + (static_cast<size_t>(eid) * 2ull + 1ull) * n_elem;
+    __nv_bfloat16* dd = dst_dn + static_cast<size_t>(eid) * n_elem;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * 256u + threadIdx.x; i < n_elem; i += static_cast<size_t>(gridDim.x) * 256u) {
+        dg[i] = src_g[i];
+        du[i] = src_u[i];
+        dd[i] = src_d[i];
+    }
 }
 
 } // namespace bloodengine::blackwell

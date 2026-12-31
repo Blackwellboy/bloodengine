@@ -920,7 +920,7 @@ __global__ __launch_bounds__(256, 4) void k_fp8pf_compute_affine_row_sw(
     if (lane == 0u) out_sw[wid] = (row_amax > 1e-12f) ? (row_amax * (1.0f / 448.0f)) : 1.0f;
 }
 
-/* 3a. JANG / MLX Affine (2, 3, 4, 5, 6, 8-bit) -> Row-FP8 (128B streaming loads, zero-Pass-1 with precomp_sw!) */
+/* 3a. JANG / MLX Affine (1..8-bit) -> Row-FP8 (128B streaming loads, zero-Pass-1 with precomp_sw!) */
 template <uint32_t BITS>
 __global__ __launch_bounds__(256, 4) void k_fp8pf_dequant_affine(
     const uint32_t*      __restrict__ w,
@@ -1105,6 +1105,24 @@ __global__ __launch_bounds__(256, 4) void k_fp8pf_dequant_affine(
                 pf_st_cs_u4(dst + static_cast<size_t>(c) * 16u, make_uint4(cvt4(raw), cvt4(raw >> 8), cvt4(raw >> 16), cvt4(raw >> 24)));
             }
         }
+    } else if constexpr (BITS == 1u) {
+        for (uint32_t c = lane; c < k_chunks; c += 32u) {
+            const uint32_t g = (c * 16u) / group_size;
+            const float sc = __bfloat162float(__ldg(&sr[g])) * inv_sw;
+            const float bi = __bfloat162float(__ldg(&br[g])) * inv_sw;
+            const uint32_t wi = c >> 1u;
+            const uint32_t sh = (c & 1u) << 4u;
+            const uint32_t raw = (wi < row_words) ? (__ldg(&wr[wi]) >> sh) : 0u;
+            auto cvt4 = [&](uint32_t wv) -> uint32_t {
+                return pf_pack4_fp8(
+                    fmaf(static_cast<float>( wv       & 1u), sc, bi),
+                    fmaf(static_cast<float>((wv >> 1) & 1u), sc, bi),
+                    fmaf(static_cast<float>((wv >> 2) & 1u), sc, bi),
+                    fmaf(static_cast<float>((wv >> 3) & 1u), sc, bi));
+            };
+            pf_st_cs_u4(dst + static_cast<size_t>(c) * 16u,
+                        make_uint4(cvt4(raw), cvt4(raw >> 4), cvt4(raw >> 8), cvt4(raw >> 12)));
+        }
     } else {
         for (uint32_t c = lane; c < k_chunks; c += 32u) {
             const uint32_t g = (c * 16u) / group_size;
@@ -1113,9 +1131,10 @@ __global__ __launch_bounds__(256, 4) void k_fp8pf_dequant_affine(
             const uint32_t bit0 = c * 16u * BITS;
             const uint32_t wi = bit0 >> 5u;
             const uint32_t sh = bit0 & 31u;
-            const uint32_t w0 = __ldg(&wr[wi]);
+            const uint32_t w0 = (wi < row_words)      ? __ldg(&wr[wi])      : 0u;
             const uint32_t w1 = (wi + 1u < row_words) ? __ldg(&wr[wi + 1u]) : 0u;
             const uint32_t w2 = (wi + 2u < row_words) ? __ldg(&wr[wi + 2u]) : 0u;
+            const uint32_t w3 = (wi + 3u < row_words) ? __ldg(&wr[wi + 3u]) : 0u;
             uint32_t outw[4];
             #pragma unroll
             for (int q = 0; q < 4; ++q) {
@@ -1131,8 +1150,12 @@ __global__ __launch_bounds__(256, 4) void k_fp8pf_dequant_affine(
                         const uint32_t b2 = b - 32u;
                         code = w1 >> b2;
                         if (b2 + BITS > 32u) code |= w2 << (32u - b2);
+                    } else if (b < 96u) {
+                        const uint32_t b3 = b - 64u;
+                        code = w2 >> b3;
+                        if (b3 + BITS > 32u) code |= w3 << (32u - b3);
                     } else {
-                        code = w2 >> (b - 64u);
+                        code = w3 >> (b - 96u);
                     }
                     fv[j] = fmaf(static_cast<float>(code & kMask), sc, bi);
                 }
@@ -1212,7 +1235,7 @@ __global__ __launch_bounds__(256, 4) void k_fp8pf_dequant_jangh(
     }
 }
 
-/* 3c. Dense BF16 / F16 / F32 & Lossless BF12 (incl. EXL3 decoded matrices) -> Row-FP8 */
+/* 3c. Dense BF16 / F16 / F32 & Compact BF12 (12-bit lossy, incl. EXL3 decoded matrices) -> Row-FP8 */
 __global__ __launch_bounds__(256, 4) void k_fp8pf_dequant_dense(
     const void*    __restrict__ w,
     __nv_fp8_e4m3* __restrict__ w_fp8,
@@ -4164,6 +4187,7 @@ struct SparkFp8PrefillEngine {
         if ((w.kind == MAT_GGUF_Q4_0 || w.kind == MAT_GGUF_Q4_1 || w.kind == MAT_GGUF_Q5_0 ||
              w.kind == MAT_GGUF_Q5_1 || w.kind == MAT_GGUF_Q8_0 || w.kind == MAT_GGUF_IQ4_NL) && (w.K & 31u) != 0u) return false;
         if (w.kind == MAT_GGUF_EXT && (w.gs == 0u || (w.K % w.gs) != 0u)) return false;
+        if (w.kind == MAT_JANG_AFFINE && (w.bits < 1u || w.bits > 8u || w.gs == 0u || (w.K % w.gs) != 0u || w.wpr == 0u)) return false;
         if (w.kind == MAT_EXL3 && ((w.K & 127u) != 0u || (w.exl3_n_pad & 127u) != 0u || w.N > w.exl3_n_pad || w.bits < 2u || w.bits > 16u)) return false;
         return true;
     }
@@ -4185,7 +4209,7 @@ struct SparkFp8PrefillEngine {
             }
             return;
         }
-        if (w.kind != MAT_JANG_AFFINE || w.gs == 0u) return;
+        if (w.kind != MAT_JANG_AFFINE || w.gs == 0u || w.bits < 1u || w.bits > 8u || (w.K % w.gs) != 0u) return;
         if (cudaMalloc(&w.d_fp8_sw, static_cast<size_t>(w.N) * sizeof(float)) != cudaSuccess) {
             w.d_fp8_sw = nullptr;
             return;
@@ -4195,12 +4219,15 @@ struct SparkFp8PrefillEngine {
         const __nv_bfloat16* sp = reinterpret_cast<const __nv_bfloat16*>(w.d_s);
         const __nv_bfloat16* bp = reinterpret_cast<const __nv_bfloat16*>(w.d_b);
         switch (w.bits) {
+            case 1: k_fp8pf_compute_affine_row_sw<1><<<grid, 256, 0, s>>>(sp, bp, w.d_fp8_sw, w.N, gpr); break;
             case 2: k_fp8pf_compute_affine_row_sw<2><<<grid, 256, 0, s>>>(sp, bp, w.d_fp8_sw, w.N, gpr); break;
             case 3: k_fp8pf_compute_affine_row_sw<3><<<grid, 256, 0, s>>>(sp, bp, w.d_fp8_sw, w.N, gpr); break;
             case 4: k_fp8pf_compute_affine_row_sw<4><<<grid, 256, 0, s>>>(sp, bp, w.d_fp8_sw, w.N, gpr); break;
             case 5: k_fp8pf_compute_affine_row_sw<5><<<grid, 256, 0, s>>>(sp, bp, w.d_fp8_sw, w.N, gpr); break;
             case 6: k_fp8pf_compute_affine_row_sw<6><<<grid, 256, 0, s>>>(sp, bp, w.d_fp8_sw, w.N, gpr); break;
-            default: k_fp8pf_compute_affine_row_sw<8><<<grid, 256, 0, s>>>(sp, bp, w.d_fp8_sw, w.N, gpr); break;
+            case 7: k_fp8pf_compute_affine_row_sw<7><<<grid, 256, 0, s>>>(sp, bp, w.d_fp8_sw, w.N, gpr); break;
+            case 8: k_fp8pf_compute_affine_row_sw<8><<<grid, 256, 0, s>>>(sp, bp, w.d_fp8_sw, w.N, gpr); break;
+            default: cudaFree(w.d_fp8_sw); w.d_fp8_sw = nullptr; break;
         }
     }
 
@@ -4220,12 +4247,15 @@ struct SparkFp8PrefillEngine {
                 const __nv_bfloat16* bp = reinterpret_cast<const __nv_bfloat16*>(w.d_b) + static_cast<size_t>(n0) * gpr;
                 const float* psw = w.d_fp8_sw ? (w.d_fp8_sw + n0) : nullptr;
                 switch (w.bits) {
+                    case 1: k_fp8pf_dequant_affine<1><<<grid, 256, 0, s>>>(wp, sp, bp, psw, dst_w, dst_sw, nc, w.K, w.wpr, w.gs); break;
                     case 2: k_fp8pf_dequant_affine<2><<<grid, 256, 0, s>>>(wp, sp, bp, psw, dst_w, dst_sw, nc, w.K, w.wpr, w.gs); break;
                     case 3: k_fp8pf_dequant_affine<3><<<grid, 256, 0, s>>>(wp, sp, bp, psw, dst_w, dst_sw, nc, w.K, w.wpr, w.gs); break;
                     case 4: k_fp8pf_dequant_affine<4><<<grid, 256, 0, s>>>(wp, sp, bp, psw, dst_w, dst_sw, nc, w.K, w.wpr, w.gs); break;
                     case 5: k_fp8pf_dequant_affine<5><<<grid, 256, 0, s>>>(wp, sp, bp, psw, dst_w, dst_sw, nc, w.K, w.wpr, w.gs); break;
                     case 6: k_fp8pf_dequant_affine<6><<<grid, 256, 0, s>>>(wp, sp, bp, psw, dst_w, dst_sw, nc, w.K, w.wpr, w.gs); break;
-                    default: k_fp8pf_dequant_affine<8><<<grid, 256, 0, s>>>(wp, sp, bp, psw, dst_w, dst_sw, nc, w.K, w.wpr, w.gs); break;
+                    case 7: k_fp8pf_dequant_affine<7><<<grid, 256, 0, s>>>(wp, sp, bp, psw, dst_w, dst_sw, nc, w.K, w.wpr, w.gs); break;
+                    case 8: k_fp8pf_dequant_affine<8><<<grid, 256, 0, s>>>(wp, sp, bp, psw, dst_w, dst_sw, nc, w.K, w.wpr, w.gs); break;
+                    default: break;
                 }
                 break;
             }

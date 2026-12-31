@@ -58,7 +58,7 @@ static double host_ue4m3(uint8_t b) {
 }
 
 static double host_ue8m0(uint8_t e) {
-    if (e == 255u) return 0.0;
+    if (e == 255u) return NAN;
     if (e == 0u) return ldexp(1.0, -127);
     return ldexp(1.0, static_cast<int>(e) - 127);
 }
@@ -242,7 +242,13 @@ static int32_t verify_op_bf16_bf12_gemv(uint32_t is_bf12, be_kernel_probe_t *p) 
             float wf = __bfloat162float(hw[r * cols + c]);
             if (is_bf12) {
                 uint16_t raw = *reinterpret_cast<uint16_t*>(&hw[r * cols + c]);
-                uint32_t c12 = ((static_cast<uint32_t>(raw) + 0x0008u) >> 4) & 0x0FFFu;
+                uint32_t r32 = static_cast<uint32_t>(raw);
+                uint32_t abs_bf = r32 & 0x7FFFu;
+                uint32_t c12 = (abs_bf > 0x7F80u)
+                    ? (((r32 & 0x8000u) >> 4) | 0x07FCu)
+                    : ((abs_bf == 0x7F80u)
+                        ? (r32 >> 4)
+                        : (((r32 + 0x0007u + ((r32 >> 4) & 1u)) >> 4) & 0x0FFFu));
                 uint32_t f32b = (c12 << 4) << 16;
                 memcpy(&wf, &f32b, 4);
             }
@@ -1387,7 +1393,7 @@ extern "C" int32_t be_cuda_spark_bench_roofline(uint32_t bench_kind, be_kernel_p
     double times[kIters];
 
     if (bench_kind == 0 || bench_kind == 1) {
-        /* 0: BF16 L1::no_allocate GEMV (4096 x 14336 = 117.4 MB); 1: Lossless BF12 GEMV (88.1 MB, +25% effective BW!) */
+        /* 0: BF16 L1::no_allocate GEMV (4096 x 14336 = 117.4 MB); 1: Compact 12-bit BF12 GEMV (88.1 MB, +25% effective BW!) */
         const uint32_t R = 4096, C = 14336;
         __nv_bfloat16 *dw = nullptr; float *dx = nullptr, *dy = nullptr; uint32_t *dw12 = nullptr;
         size_t bf16_bytes = static_cast<size_t>(R) * C * 2u;

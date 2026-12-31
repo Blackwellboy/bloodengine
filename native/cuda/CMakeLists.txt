@@ -24,7 +24,65 @@ set(BE_CUDA_COMMON_FLAGS
     -Werror=all-warnings
 )
 
+set(BE_ALL_BLACKWELL_ARCHS "${BE_BLACKWELL_ARCHS}")
 if(BE_BUILD_SPARK)
+    list(APPEND BE_ALL_BLACKWELL_ARCHS ${BE_SPARK_ARCHS})
+endif()
+list(REMOVE_DUPLICATES BE_ALL_BLACKWELL_ARCHS)
+
+if(BE_BUILD_BLACKWELL)
+    add_library(bloodengine_cuda_blackwell SHARED
+        blackwell/blackwell_backend.cu
+    )
+    target_include_directories(bloodengine_cuda_blackwell PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/common
+        ${CMAKE_CURRENT_SOURCE_DIR}/blackwell
+    )
+    set_target_properties(bloodengine_cuda_blackwell PROPERTIES
+        CUDA_ARCHITECTURES "${BE_ALL_BLACKWELL_ARCHS}"
+    )
+    target_compile_options(bloodengine_cuda_blackwell PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
+    )
+    target_link_libraries(bloodengine_cuda_blackwell PRIVATE ${CMAKE_DL_LIBS})
+
+    add_executable(be_blackwell_verify blackwell/blackwell_verify.cu)
+    target_include_directories(be_blackwell_verify PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/common
+        ${CMAKE_CURRENT_SOURCE_DIR}/blackwell
+    )
+    set_target_properties(be_blackwell_verify PROPERTIES
+        CUDA_ARCHITECTURES "${BE_ALL_BLACKWELL_ARCHS}"
+    )
+    target_compile_options(be_blackwell_verify PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
+    )
+    target_link_libraries(be_blackwell_verify PRIVATE ${CMAKE_DL_LIBS})
+elseif(BE_BUILD_SPARK)
+    add_executable(be_blackwell_verify blackwell/blackwell_verify.cu)
+    target_include_directories(be_blackwell_verify PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/common
+        ${CMAKE_CURRENT_SOURCE_DIR}/blackwell
+    )
+    set_target_properties(be_blackwell_verify PROPERTIES
+        CUDA_ARCHITECTURES "${BE_SPARK_ARCHS}"
+    )
+    target_compile_options(be_blackwell_verify PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
+    )
+    target_link_libraries(be_blackwell_verify PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
+if(BE_BUILD_SPARK)
+    if(BE_BUILD_BLACKWELL)
+        set(BE_SPARK_TARGET_ARCHS "${BE_ALL_BLACKWELL_ARCHS}")
+    else()
+        set(BE_SPARK_TARGET_ARCHS "${BE_SPARK_ARCHS}")
+    endif()
+
     add_library(bloodengine_cuda_spark SHARED
         spark/spark_backend.cu
         spark/spark_engine.cu
@@ -40,13 +98,18 @@ if(BE_BUILD_SPARK)
         /usr/local/cuda/include
     )
     set_target_properties(bloodengine_cuda_spark PROPERTIES
-        CUDA_ARCHITECTURES "${BE_SPARK_ARCHS}"
+        CUDA_ARCHITECTURES "${BE_SPARK_TARGET_ARCHS}"
     )
     target_compile_options(bloodengine_cuda_spark PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
         $<$<COMPILE_LANGUAGE:C>:-O3 -Wall -Wextra>
         $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra>
     )
+    if(BE_BUILD_BLACKWELL)
+        target_include_directories(bloodengine_cuda_spark PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/blackwell)
+        target_link_libraries(bloodengine_cuda_spark PRIVATE bloodengine_cuda_blackwell)
+        target_compile_definitions(bloodengine_cuda_spark PRIVATE BE_HAS_BLACKWELL=1)
+    endif()
     if(LIBURING_LIBRARY)
         target_link_libraries(bloodengine_cuda_spark PRIVATE ${LIBURING_LIBRARY})
     endif()
@@ -103,50 +166,4 @@ if(BE_BUILD_SPARK)
     target_compile_options(be_audio_cli PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
     )
-endif()
-
-if(BE_BUILD_BLACKWELL)
-    add_library(bloodengine_cuda_blackwell SHARED
-        blackwell/blackwell_backend.cu
-    )
-    target_include_directories(bloodengine_cuda_blackwell PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/../include
-        ${CMAKE_CURRENT_SOURCE_DIR}/common
-        ${CMAKE_CURRENT_SOURCE_DIR}/blackwell
-    )
-    set_target_properties(bloodengine_cuda_blackwell PROPERTIES
-        CUDA_ARCHITECTURES "${BE_BLACKWELL_ARCHS}"
-    )
-    target_compile_options(bloodengine_cuda_blackwell PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
-    )
-    target_link_libraries(bloodengine_cuda_blackwell PRIVATE ${CMAKE_DL_LIBS})
-
-    add_executable(be_blackwell_verify blackwell/blackwell_verify.cu)
-    target_include_directories(be_blackwell_verify PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../include
-        ${CMAKE_CURRENT_SOURCE_DIR}/common
-        ${CMAKE_CURRENT_SOURCE_DIR}/blackwell
-    )
-    set_target_properties(be_blackwell_verify PROPERTIES
-        CUDA_ARCHITECTURES "${BE_BLACKWELL_ARCHS};${BE_SPARK_ARCHS}"
-    )
-    target_compile_options(be_blackwell_verify PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
-    )
-    target_link_libraries(be_blackwell_verify PRIVATE ${CMAKE_DL_LIBS})
-elseif(BE_BUILD_SPARK)
-    add_executable(be_blackwell_verify blackwell/blackwell_verify.cu)
-    target_include_directories(be_blackwell_verify PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../include
-        ${CMAKE_CURRENT_SOURCE_DIR}/common
-        ${CMAKE_CURRENT_SOURCE_DIR}/blackwell
-    )
-    set_target_properties(be_blackwell_verify PROPERTIES
-        CUDA_ARCHITECTURES "${BE_SPARK_ARCHS}"
-    )
-    target_compile_options(be_blackwell_verify PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
-    )
-    target_link_libraries(be_blackwell_verify PRIVATE ${CMAKE_DL_LIBS})
 endif()

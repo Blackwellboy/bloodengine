@@ -165,8 +165,7 @@ static BE_EXT_HD BE_EXT_FINL uint8_t be_ext_ceil_ue8m0(float amax) {
 }
 
 static BE_EXT_HD BE_EXT_FINL float be_ext_ue8m0_to_f32(uint8_t e) {
-    if (e == 255u) return 0.0f;
-    uint32_t u = (e == 0u) ? 0x00400000u : ((uint32_t)e << 23u);
+    uint32_t u = (e == 255u) ? 0x7FC00000u : ((e == 0u) ? 0x00400000u : ((uint32_t)e << 23u));
     float f = 0.0f;
     memcpy(&f, &u, 4);
     return f;
@@ -771,7 +770,7 @@ static BE_EXT_HD BE_EXT_FINL void be_unpack16_gptq_awq_int8(
         }
     } else {
         uint32_t nsh = (row_n & 7u) * 4u;
-        zp = ((qzeros[(size_t)g * n_words + nw] >> nsh) & 0xFu) + 1u;
+        zp = (((qzeros[(size_t)g * n_words + nw] >> nsh) & 0xFu) + 1u) & 0xFu;
         for (uint32_t j = 0; j < 16u; ++j) {
             uint32_t k = k0 + j;
             uint32_t q4 = (qweight[(size_t)(k >> 3u) * tot_N + row_n] >> ((k & 7u) * 4u)) & 0xFu;

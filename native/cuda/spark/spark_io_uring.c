@@ -33,6 +33,8 @@ struct be_dio_ring {
     uint32_t qd;
     int initialized;
     int buffers_registered;
+    struct iovec *reg_bufs;
+    uint32_t reg_buf_count;
 #else
     uint32_t qd;
 #endif
@@ -83,25 +85,81 @@ void be_spark_dio_close(int fd) {
 }
 
 #if defined(BE_HAS_LIBURING)
+static int be_uring_find_fixed_buf(
+    const be_dio_ring_t *r, const void *ptr, size_t len, uint32_t *out_idx)
+{
+    if (!r || !r->buffers_registered || !r->reg_bufs || !ptr || len == 0) return 0;
+    const uintptr_t p0 = (uintptr_t)ptr;
+    if (p0 > UINTPTR_MAX - len) return 0;
+    const uintptr_t p1 = p0 + len;
+    for (uint32_t i = 0; i < r->reg_buf_count; ++i) {
+        const uintptr_t b0 = (uintptr_t)r->reg_bufs[i].iov_base;
+        const size_t blen = r->reg_bufs[i].iov_len;
+        if (blen == 0 || b0 > UINTPTR_MAX - blen) continue;
+        if (p0 >= b0 && p1 <= b0 + blen) {
+            *out_idx = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void be_uring_teardown_sync(be_dio_ring_t *r) {
+    if (!r) return;
+    if (r->initialized) {
+        /* io_uring_queue_exit closes the ring fd, synchronously cancelling and draining all
+         * kernel-owned DMA requests before returning so caller buffers are never touched again. */
+        io_uring_queue_exit(&r->ring);
+        r->initialized = 0;
+        r->buffers_registered = 0;
+    }
+    free(r->reg_bufs);
+    r->reg_bufs = NULL;
+    r->reg_buf_count = 0;
+}
+
 /* Cancel every in-flight SQE and drain all remaining CQEs before returning to caller.
  * Tracks exact newly-submitted SQEs (including any unsubmitted partial-batch SQEs + cancel SQE)
- * so NVMe DMA can never outlive the call and write into freed caller buffers. */
-static void be_uring_cancel_and_drain(struct io_uring *ring, size_t remaining_inflight) {
-    if (!ring) return;
+ * and synchronously tears down the ring on unrecoverable non-EINTR errors so NVMe DMA can never
+ * outlive the call and write into freed caller buffers. */
+static void be_uring_cancel_and_drain(be_dio_ring_t *r, size_t remaining_inflight) {
+    if (!r || !r->initialized) return;
+    struct io_uring *ring = &r->ring;
     const unsigned pending_sq = io_uring_sq_ready(ring);
     if (remaining_inflight == 0 && pending_sq == 0) return;
+
     struct io_uring_sqe *csqe = io_uring_get_sqe(ring);
+    if (!csqe) {
+        /* SQ full: submit what is queued and reap one CQE to make room for async cancel */
+        int flush_rc = 0;
+        do { flush_rc = io_uring_submit(ring); } while (flush_rc == -EINTR || flush_rc == -EAGAIN || flush_rc == -EBUSY);
+        if (flush_rc > 0) remaining_inflight += (size_t)flush_rc;
+        else if (flush_rc < 0) { be_uring_teardown_sync(r); return; }
+        csqe = io_uring_get_sqe(ring);
+    }
     if (csqe) {
         io_uring_prep_cancel(csqe, 0, IORING_ASYNC_CANCEL_ALL);
         io_uring_sqe_set_data64(csqe, UINT64_MAX);
     }
-    int sret = io_uring_submit(ring);
-    size_t need = remaining_inflight + ((sret > 0) ? (size_t)sret : 0u);
+    int sret = 0;
+    do {
+        sret = io_uring_submit(ring);
+    } while (sret == -EINTR || sret == -EAGAIN || sret == -EBUSY);
+    if (sret < 0) {
+        be_uring_teardown_sync(r);
+        return;
+    }
+    size_t need = remaining_inflight + (size_t)sret;
     while (need > 0) {
         struct io_uring_cqe *cqe = NULL;
         int wret = io_uring_wait_cqe(ring, &cqe);
-        if (wret == -EINTR) continue;
-        if (wret != 0 || !cqe) break;
+        if (wret == -EINTR || wret == -EAGAIN || wret == -EBUSY || wret == -ETIME) continue;
+        if (wret != 0 || !cqe) {
+            /* Fatal ring error while DMA is still in flight: tear down ring synchronously
+             * instead of returning early with caller-buffer DMA use-after-free. */
+            be_uring_teardown_sync(r);
+            return;
+        }
         io_uring_cqe_seen(ring, cqe);
         need--;
     }
@@ -143,6 +201,9 @@ int32_t be_spark_dio_ring_register_buffers(
         (void)io_uring_unregister_buffers(&ring->ring);
         ring->buffers_registered = 0;
     }
+    free(ring->reg_bufs);
+    ring->reg_bufs = NULL;
+    ring->reg_buf_count = 0;
     struct iovec *iovs = (struct iovec *)calloc(count, sizeof(struct iovec));
     if (!iovs) return BE_ERR_ALLOC_FAILED;
     for (uint32_t i = 0; i < count; ++i) {
@@ -150,8 +211,13 @@ int32_t be_spark_dio_ring_register_buffers(
         iovs[i].iov_len = lens[i];
     }
     int rc = io_uring_register_buffers(&ring->ring, iovs, count);
-    free(iovs);
-    if (rc == 0) ring->buffers_registered = 1;
+    if (rc == 0) {
+        ring->buffers_registered = 1;
+        ring->reg_bufs = iovs;
+        ring->reg_buf_count = count;
+    } else {
+        free(iovs);
+    }
     return (rc == 0) ? BE_OK : BE_ERR_IO_FAILED;
 #else
     (void)ring; (void)bufs; (void)lens; (void)count;
@@ -170,6 +236,9 @@ void be_spark_dio_ring_destroy(be_dio_ring_t *ring) {
         io_uring_queue_exit(&ring->ring);
         ring->initialized = 0;
     }
+    free(ring->reg_bufs);
+    ring->reg_bufs = NULL;
+    ring->reg_buf_count = 0;
 #endif
     free(ring);
 }
@@ -195,11 +264,19 @@ static int32_t be_dio_pread_fallback(const be_dio_req_t *reqs, size_t count) {
 
 int32_t be_spark_dio_ring_pread_batch(be_dio_ring_t *ring, const be_dio_req_t *reqs, size_t count) {
     if (!reqs || count == 0) return BE_ERR_INVALID_ARG;
+    int last_fd = -1;
+    uint32_t last_align = BE_SPARK_DIO_ALIGN;
     for (size_t i = 0; i < count; i++) {
         if (reqs[i].fd < 0 || !reqs[i].dst_aligned || reqs[i].byte_len == 0) return BE_ERR_INVALID_ARG;
-        if ((reqs[i].file_offset % BE_SPARK_DIO_ALIGN) != 0 ||
-            (reqs[i].byte_len % BE_SPARK_DIO_ALIGN) != 0 ||
-            (((uintptr_t)reqs[i].dst_aligned) % BE_SPARK_DIO_ALIGN) != 0) {
+        if (reqs[i].fd != last_fd) {
+            last_fd = reqs[i].fd;
+            last_align = be_spark_dio_query_align(last_fd);
+            if (last_align == 0u) last_align = BE_SPARK_DIO_ALIGN;
+        }
+        const size_t align_mask = (size_t)last_align - 1u;
+        if ((reqs[i].file_offset & (uint64_t)align_mask) != 0 ||
+            (reqs[i].byte_len & align_mask) != 0 ||
+            (((uintptr_t)reqs[i].dst_aligned) & (uintptr_t)align_mask) != 0) {
             return BE_ERR_INVALID_ARG;
         }
     }
@@ -247,7 +324,12 @@ int32_t be_spark_dio_ring_pread_batch(be_dio_ring_t *ring, const be_dio_req_t *r
                 const be_dio_req_t *r = &segs[submitted + i];
                 struct io_uring_sqe *sqe = io_uring_get_sqe(&ring->ring);
                 if (!sqe) break;
-                io_uring_prep_read(sqe, r->fd, r->dst_aligned, (unsigned)r->byte_len, r->file_offset);
+                uint32_t buf_idx = 0;
+                if (be_uring_find_fixed_buf(ring, r->dst_aligned, r->byte_len, &buf_idx)) {
+                    io_uring_prep_read_fixed(sqe, r->fd, r->dst_aligned, (unsigned)r->byte_len, r->file_offset, (int)buf_idx);
+                } else {
+                    io_uring_prep_read(sqe, r->fd, r->dst_aligned, (unsigned)r->byte_len, r->file_offset);
+                }
                 io_uring_sqe_set_data64(sqe, (uint64_t)(submitted + i));
                 queued++;
             }
@@ -257,9 +339,9 @@ int32_t be_spark_dio_ring_pread_batch(be_dio_ring_t *ring, const be_dio_req_t *r
             size_t inflight = 0;
             while (inflight < queued) {
                 int sret = io_uring_submit(&ring->ring);
-                if (sret == -EINTR) continue;
+                if (sret == -EINTR || sret == -EAGAIN || sret == -EBUSY) continue;
                 if (sret <= 0) {
-                    be_uring_cancel_and_drain(&ring->ring, inflight);
+                    be_uring_cancel_and_drain(ring, inflight);
                     status = BE_ERR_IO_FAILED;
                     break;
                 }
@@ -274,7 +356,7 @@ int32_t be_spark_dio_ring_pread_batch(be_dio_ring_t *ring, const be_dio_req_t *r
                 if (wret == -EINTR) continue;
                 if (wret != 0 || !cqe) {
                     if (cqe) { io_uring_cqe_seen(&ring->ring, cqe); completed++; }
-                    be_uring_cancel_and_drain(&ring->ring, inflight - completed);
+                    be_uring_cancel_and_drain(ring, inflight - completed);
                     status = BE_ERR_IO_FAILED;
                     break;
                 }
@@ -284,7 +366,7 @@ int32_t be_spark_dio_ring_pread_batch(be_dio_ring_t *ring, const be_dio_req_t *r
                 completed++;
                 /* Strict exact-length check: reject short reads & negative errnos! */
                 if (idx >= n_segs || res < 0 || (size_t)res != segs[idx].byte_len) {
-                    be_uring_cancel_and_drain(&ring->ring, inflight - completed);
+                    be_uring_cancel_and_drain(ring, inflight - completed);
                     status = BE_ERR_IO_FAILED;
                     break;
                 }

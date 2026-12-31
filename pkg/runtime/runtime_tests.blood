@@ -773,3 +773,254 @@ test "regression: ssd expert manager never exceeds gpu_slot_budget when all gpu 
     assert mgr.soa.tier[2] == .HostRam
     assert mgr.soa.tier[3] == .SsdCold
 }
+
+// ============================================================================
+// S54 P0 Regression Tests: Cache 1..=7 Short Prefix Hits, SpecDec 65-79% Ramp
+// & AR Latency Refresh, O(N log N) Engram Dedup, & Continuous Scheduler Compaction
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_short_prefix_lookup(
+    mut pool: PrefixCachePool,
+    salt: u64,
+    media: u64,
+    prompt: [i32],
+) -> PrefixMatch {
+    pool.lookup(salt, media, prompt, false)
+}
+
+test "regression: prefix cache finds partial prefix hits of length 1..=7 against >=8-token cached entries zero-alloc" {
+    let pool = PrefixCachePool.new()
+    // Park a 16-token cached entry (indexed in 8-token primary + 4-token secondary + 1-token tertiary)
+    let cached_a: Vec<i32> = [
+        101, 202, 303, 404, 505, 606, 707, 808,
+        909, 1010, 1111, 1212, 1313, 1414, 1515, 1616,
+    ]
+    let id_a = pool.park(11u64, 22u64, cached_a, .GpuRam, 8192u64)
+
+    // 1. Every exact short prefix length `1..=7` MUST hit `id_a` with exact `matched_tokens == len`!
+    for len in 1..8u64 {
+        let short_q: Vec<i32> = Vec.with_capacity(len)
+        for k in 0..len {
+            short_q.push(cached_a[k])
+        }
+        let m = zero_alloc_short_prefix_lookup(mut pool, 11u64, 22u64, short_q)
+        assert m.hit && m.entry_id == id_a && m.matched_tokens == len.to_u32() && !m.exact_full_replay
+
+        // 2. Long divergent prompts (`len` shared tokens + divergent tail to length 12) MUST ALSO hit!
+        let div_q: Vec<i32> = Vec.with_capacity(12u64)
+        for k in 0..len {
+            div_q.push(cached_a[k])
+        }
+        for k in len..12u64 {
+            div_q.push(70000 + k.to_i32())
+        }
+        let md = zero_alloc_short_prefix_lookup(mut pool, 11u64, 22u64, div_q)
+        assert md.hit && md.entry_id == id_a && md.matched_tokens == len.to_u32() && !md.exact_full_replay
+    }
+
+    // 3. Salt & media isolation MUST still hold on short 1..=7 lookups!
+    assert !zero_alloc_short_prefix_lookup(mut pool, 99u64, 22u64, [101, 202, 303, 404, 505]).hit
+    assert !zero_alloc_short_prefix_lookup(mut pool, 11u64, 99u64, [101, 202]).hit
+
+    // 4. Park a sibling 16-token entry sharing 5 tokens with `cached_a`, evict `cached_a`, verify
+    // unlinking `cached_a` from `hash4_heads`/`hash1_heads` leaves sibling intact and `cached_a` gone!
+    let cached_b: Vec<i32> = [
+        101, 202, 303, 404, 505, 8801, 8802, 8803,
+        8804, 8805, 8806, 8807, 8808, 8809, 8810, 8811,
+    ]
+    let id_b = pool.park(11u64, 22u64, cached_b, .HostRam, 8192u64)
+    assert pool.evict_oldest_unpinned() == .Some(id_a)
+
+    // Lookup for 6 tokens of `cached_a` now falls back cleanly to 5-token match on `cached_b`!
+    let after_ev = zero_alloc_short_prefix_lookup(mut pool, 11u64, 22u64, [101, 202, 303, 404, 505, 606])
+    assert after_ev.hit && after_ev.entry_id == id_b && after_ev.matched_tokens == 5u32
+
+    // Evict `cached_b` too -> all short lookups miss cleanly and slot recycles!
+    assert pool.evict_oldest_unpinned() == .Some(id_b)
+    assert !zero_alloc_short_prefix_lookup(mut pool, 11u64, 22u64, [101, 202, 303, 404, 505]).hit
+    assert !zero_alloc_short_prefix_lookup(mut pool, 11u64, 22u64, [101]).hit
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_specdec_round(
+    mut ctrl: AdaptiveSpecController,
+    drafted: u32,
+    accepted: u32,
+    cycle_ms: f64,
+) -> u32 {
+    ctrl.observe_round(drafted, accepted, cycle_ms)
+}
+
+test "regression: adaptive specdec advances 65-79% streams past depth 2 and refreshes ar_step_ms on context growth" {
+    // 1. 75% alternating stream (`2/2`, `1/2`) starting from `depth = 2, ema = 0.50` (post-AR-cooldown!):
+    // Previously permanently trapped at depth=2 because EMA oscillates in [0.65, 0.77] < 0.80!
+    let ctrl75 = AdaptiveSpecController.new(.DFlash2, 2u32, 10.0, .None)
+    ctrl75.ema_accept_rate = 0.50
+    let d: u32 = 2u32
+    for step in 0..8u32 {
+        let acc = if (step & 1u32) == 0u32 { d } else { d / 2u32 }
+        d = zero_alloc_specdec_round(mut ctrl75, d, acc, 14.0)
+    }
+    assert !ctrl75.parked_in_ar && ctrl75.current_depth > 2u32
+
+    // 2. Steady ~65% acceptance stream starting from `depth = 2, ema = 0.50` also escapes depth=2
+    // when verify throughput beats AR (> 1.08x)!
+    let ctrl65 = AdaptiveSpecController.new(.DFlash2, 2u32, 10.0, .None)
+    ctrl65.ema_accept_rate = 0.50
+    for _ in 0..12u32 {
+        let _ = zero_alloc_specdec_round(mut ctrl65, 20u32, 13u32, 100.0) // 65% acc, 140 tok/s vs 100 tok/s AR!
+    }
+    assert !ctrl65.parked_in_ar && ctrl65.current_depth > 2u32
+
+    // 3. Moderate 70% stream where throughput barely matches AR (`103 tok/s <= 108 tok/s`) stays flat!
+    let flat = AdaptiveSpecController.new(.DFlash2, 2u32, 10.0, .None)
+    flat.ema_accept_rate = 0.70
+    for _ in 0..6u32 {
+        let _ = zero_alloc_specdec_round(mut flat, 10u32, 7u32, 77.5) // 8/0.0775 = 103.2 tok/s
+    }
+    assert flat.current_depth == 2u32
+
+    // 4. Periodic `ar_step_ms` refresh tracks context-length growth (`10ms -> 30ms`) without parking!
+    let grow = AdaptiveSpecController.new(.DFlash2, 4u32, 10.0, .None)
+    grow.ar_refresh_interval = 4u32
+    assert zero_alloc_specdec_round(mut grow, 4u32, 3u32, 18.0) >= 4u32
+    assert zero_alloc_specdec_round(mut grow, 4u32, 3u32, 20.0) >= 4u32
+    assert zero_alloc_specdec_round(mut grow, 4u32, 3u32, 22.0) >= 4u32
+    // 4th round triggers a 1-step AR calibration probe (`0` returned, NOT parked_in_ar!)
+    let probe_sig = zero_alloc_specdec_round(mut grow, 4u32, 3u32, 24.0)
+    assert probe_sig == 0u32 && grow.ar_reprobe_pending && !grow.parked_in_ar
+    let saved_depth = grow.current_depth
+
+    // Engine runs 1 AR step at long-context latency `30.0 ms` -> refreshes `ar_step_ms` and resumes depth!
+    let resumed = zero_alloc_specdec_round(mut grow, 0u32, 0u32, 30.0)
+    assert resumed == saved_depth && !grow.ar_reprobe_pending && !grow.parked_in_ar
+    assert grow.ar_step_ms > 20.0
+
+    // Now a 45ms verify cycle emitting 4 tokens (88.9 tok/s) beats refreshed ~41.7 tok/s AR by >2x!
+    let after_refresh = zero_alloc_specdec_round(mut grow, 4u32, 3u32, 45.0)
+    assert after_refresh >= saved_depth && !grow.parked_in_ar
+
+    // 5. AR cooldown steps also refresh `ar_step_ms` when parked!
+    let parked = AdaptiveSpecController.new(.DFlash2, 2u32, 10.0, .None)
+    parked.ar_cooldown_steps = 3u32
+    assert zero_alloc_specdec_round(mut parked, 2u32, 0u32, 35.0) == 0u32 && parked.parked_in_ar
+    let _ = zero_alloc_specdec_round(mut parked, 0u32, 0u32, 30.0)
+    let _ = zero_alloc_specdec_round(mut parked, 0u32, 0u32, 30.0)
+    assert parked.ar_step_ms > 18.0
+    assert zero_alloc_specdec_round(mut parked, 0u32, 0u32, 30.0) == 2u32 && !parked.parked_in_ar
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_engram_plan_sorted(
+    tokens: [i32],
+    start_pos: u64,
+    count: u64,
+    mut out_rows: Vec<u64>,
+) -> u32 {
+    plan_unique_engram_rows(tokens, start_pos, count, 3u32, 1_048_576u64, mut out_rows)
+}
+
+test "regression: engram plan_unique_engram_rows deduplicates in O(N log N) sorted order with zero allocs" {
+    // 4096-token cold prefill chunk with heavy repeating 16-token periodic motifs + unique suffix!
+    let tokens: Vec<i32> = Vec.with_capacity(4096u64)
+    for i in 0..4096u64 {
+        let tok = if i < 3800u64 {
+            1000i32 + (i % 16u64).to_i32()
+        } else {
+            50000i32 + i.to_i32()
+        }
+        tokens.push(tok)
+    }
+
+    let out_rows: Vec<u64> = Vec.with_capacity(4096u64)
+    let uniq = zero_alloc_engram_plan_sorted(tokens, 0u64, 4096u64, mut out_rows)
+    assert uniq == out_rows.len().to_u32()
+    // Much smaller than 4096 due to 3800-token repeating prefix, larger than 296 due to unique suffix!
+    assert uniq > 290u32 && uniq < 400u32
+
+    // Verify strictly ascending sorted order (no duplicates!)
+    let i: u64 = 1u64
+    while i < out_rows.len() {
+        assert out_rows[i - 1u64] < out_rows[i]
+        i += 1u64
+    }
+
+    // Verify O(log N) binary search finds every single position's row hash!
+    for sample_pos in [0u64, 1u64, 15u64, 1000u64, 3799u64, 3800u64, 4095u64] {
+        let expected = engram_ngram_row(tokens, sample_pos, 3u32, 1_048_576u64)
+        assert engram_rows_contains(out_rows, expected)
+    }
+    assert !engram_rows_contains(out_rows, 9_999_999u64)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_scheduler_step(mut sched: BatchScheduler) -> StepPlan {
+    sched.plan_next_step()
+}
+
+test "regression: continuous batch scheduler advances and compacts finished/cancelled slots under sustained multi-turn batching" {
+    let sched = BatchScheduler.new(1024u32)
+
+    // 1. Single request full lifecycle: 2500 prompt (3 prefill chunks) -> 2 decode steps -> auto-compacted!
+    sched.admit(1u64, 2500u32, 0u32, 2u32)
+    let p1 = zero_alloc_scheduler_step(mut sched)
+    assert p1.prefill_slots == 1u32 && p1.prefill_tokens == 1024u32 && p1.decode_slots == 0u32
+    let p2 = zero_alloc_scheduler_step(mut sched)
+    assert p2.prefill_slots == 1u32 && p2.prefill_tokens == 1024u32 && p2.decode_slots == 0u32
+    let p3 = zero_alloc_scheduler_step(mut sched)
+    assert p3.prefill_slots == 1u32 && p3.prefill_tokens == 452u32 && p3.decode_slots == 0u32
+    // Now automatically in Decode phase!
+    let p4 = zero_alloc_scheduler_step(mut sched)
+    assert p4.prefill_slots == 0u32 && p4.decode_slots == 1u32 && sched.slots.len() == 1u64
+    // Final decode token finishes and compacts out immediately!
+    let p5 = zero_alloc_scheduler_step(mut sched)
+    assert p5.decode_slots == 1u32 && p5.total_active_slots == 1u32
+    assert sched.slots.is_empty() && sched.completed_slots == 1u64
+    let p6 = zero_alloc_scheduler_step(mut sched)
+    assert p6.total_active_slots == 0u32
+
+    // 2. Sustained 200-turn concurrent multi-turn batching with cancels, early EOS finish, and SpecDec advance_decode
+    let sustained = BatchScheduler.new(1024u32)
+    let next_req: u64 = 1u64
+    let max_seen_slots: u64 = 0u64
+    for turn in 0..200u64 {
+        // Admit new request (varying prompt/cached/max_tokens) while up to 8 are concurrently active
+        let prompt_len = 512u32 + ((turn % 4u64).to_u32() * 600u32)
+        let cached_len = if (turn % 3u64) == 0u64 { prompt_len } else { 256u32 }
+        let max_toks = 2u32 + (turn % 5u64).to_u32()
+        sustained.admit(next_req, prompt_len, cached_len, max_toks)
+        if sustained.slots.len() > max_seen_slots {
+            max_seen_slots = sustained.slots.len()
+        }
+        // Cancel every 10th request, early-finish every 13th, SpecDec-advance every 7th
+        if (turn % 10u64) == 9u64 {
+            assert sustained.cancel(next_req)
+        } else if (turn % 13u64) == 12u64 {
+            assert sustained.finish(next_req)
+        } else if (turn % 7u64) == 6u64 && cached_len == prompt_len {
+            let _ = sustained.advance_decode(next_req, 2u32)
+        }
+        next_req += 1u64
+
+        // Run 2 scheduler steps per turn so active batch stays steady without stalling or leaking!
+        let _ = zero_alloc_scheduler_step(mut sustained)
+        let _ = zero_alloc_scheduler_step(mut sustained)
+        if sustained.slots.len() > max_seen_slots {
+            max_seen_slots = sustained.slots.len()
+        }
+    }
+
+    // Drain remaining active requests in bounded steps (must never stall!)
+    let drain_steps: u32 = 0u32
+    while !sustained.slots.is_empty() && drain_steps < 100u32 {
+        let _ = zero_alloc_scheduler_step(mut sustained)
+        drain_steps += 1u32
+    }
+    assert sustained.slots.is_empty()
+    assert sustained.active_count() == 0u32
+    assert max_seen_slots <= 12u64
+    assert sustained.completed_slots + sustained.cancelled_slots == 200u64
+    assert sustained.cancelled_slots == 20u64
+    assert sustained.completed_slots == 180u64
+}
