@@ -5822,6 +5822,7 @@ static bool mtl_build_absorbed_mla_uv(
 #include "metal_mtp.h"
 #include "metal_dspark.h"
 #include "metal_vit.h"
+#include "metal_audio_tower.h"
 #include "metal_dfly2.h"
 
 struct BeBatchRaggedMetaHost {
@@ -5911,7 +5912,9 @@ int main(int argc, char** argv) {
             }
         } latency_guard;
         (void)latency_guard;
-        std::string model_dir, ids_str = "166100,954,7963,323,11698,373", ssd_cache_dir, engram_bench_path, image_path;
+        std::string model_dir, ids_str = "166100,954,7963,323,11698,373", ssd_cache_dir, engram_bench_path, image_path, audio_path;
+        std::string run_mode = "generate";
+        int32_t yes_tok_id = 9693, no_tok_id = 2152;
         std::string kv_mode = "auto", weights_mode = "auto", vision_mode = "auto";
         std::string expert_offload = getenv("BE_EXPERT_OFFLOAD") ? getenv("BE_EXPERT_OFFLOAD") : "auto";
         std::string expert_ssd_dir = getenv("BE_EXPERT_SSD_DIR") ? getenv("BE_EXPERT_SSD_DIR") : "";
@@ -5925,7 +5928,7 @@ int main(int argc, char** argv) {
         uint32_t gen_n = 16, max_seq = 1024, ssd_cache_mb = 512, ram_cache_mb = 1024, prompt_len_arg = 0, prefill_chunk_arg = 0;
         uint32_t multiturn_n = 1, tool_tokens_n = 137, turn_gen_n = 0;
         uint32_t draft_k_arg = 0, max_batch = 1, tp_world = 1, dcp_world = 1, local_rank = 0, port_arg = 29520;
-        bool bench_dual_path = false, selftest_codecs = false, engram_vram = false, spec_on = false, no_chunked_gdn = false, profile_ms = false, vl_cache_test = false;
+        bool bench_dual_path = false, selftest_codecs = false, engram_vram = false, spec_on = false, no_chunked_gdn = false, profile_ms = false, vl_cache_test = false, audio_cache_test = false;
         auto parse_bool_str = [](const char* s, bool def_v) -> bool {
             if (!s || !*s) return def_v;
             if (strcmp(s, "0") == 0 || strcmp(s, "off") == 0 || strcmp(s, "false") == 0 || strcmp(s, "no") == 0) return false;
@@ -5946,6 +5949,10 @@ int main(int argc, char** argv) {
                        "  --weights <mode> (--bf12)      auto|native|bf12|mxfp8|nvfp4\n"
                        "  --vision <auto|on|off>         Multimodal vision tower control\n"
                        "  --image <ppm_path>             Optional P6 RGB image input for native Metal ViT\n"
+                       "  --audio <wav_path>             Optional 16 kHz mono WAV input for Gemma-4 Audio Conformer\n"
+                       "  --audio-cache-test             Run native Metal Gemma-4 Audio + media-hash cache gate\n"
+                       "  --mode <mode>                  generate|embed|rerank|classify (causal LLM decision/embed)\n"
+                       "  --yes-id <id> --no-id <id>     Positive/negative token IDs for --mode rerank (default 9693/2152)\n"
                        "  --vl-cache-test                Run native Metal VL + media-hash prefix-cache isolation gate\n"
                        "  --prefill-chunk <auto|N>       SLC-tiled prefill chunk size (64..2048)\n"
                        "  --expert-offload <mode>        auto|off|ram|ssd (advisory, BE_EXPERT_OFFLOAD)\n"
@@ -5988,6 +5995,11 @@ int main(int argc, char** argv) {
             else if (a == "--bf12") weights_mode = "bf12";
             else if (a == "--vision") vision_mode = has_val() ? nxt() : "on";
             else if (a == "--image") image_path = nxt();
+            else if (a == "--audio") audio_path = nxt();
+            else if (a == "--audio-cache-test") audio_cache_test = true;
+            else if (a == "--mode") run_mode = nxt();
+            else if (a == "--yes-id") yes_tok_id = atoi(nxt());
+            else if (a == "--no-id") no_tok_id = atoi(nxt());
             else if (a == "--vl-cache-test") vl_cache_test = true;
             else if (a == "--prefill-chunk") {
                 const char* v = nxt();
@@ -6927,7 +6939,9 @@ kernel void be_m5_nax_bf16_coop(
         std::vector<MetalLayer> layers;
         BeMetalNativeMtp mtp;
         BeMetalVitEncoder vit;
+        BeMetalAudioTower audio_tower;
         int32_t vis_start_tok = 248053, vis_end_tok = 248054;
+        int32_t audio_start_tok = 256000, audio_end_tok = 256001;
         uint32_t gph = 2;
 
         if (is_gguf) {
@@ -7501,6 +7515,7 @@ kernel void be_m5_nax_bf16_coop(
             uint32_t global_kvh = (uint32_t)cfg->i64("num_global_key_value_heads", KVH);
             bool attn_k_eq_v = cfg->boolean("attention_k_eq_v", false);
             num_kv_shared = (uint32_t)cfg->i64("num_kv_shared_layers", 0);
+            bool use_dw_mlp = cfg->boolean("use_double_wide_mlp", false);
             g4_pli_dim = (uint32_t)cfg->i64("hidden_size_per_layer_input", 0);
             g4_pli_vocab = (uint32_t)cfg->i64("vocab_size_per_layer_input", V);
             if (g4_pli_dim == 0u) g4_pli_vocab = 0u;
@@ -8080,13 +8095,15 @@ kernel void be_m5_nax_bf16_coop(
                                  ? (lp + ".feed_forward")
                                  : (mtl_has_any(ts, lp + ".ffn.gate") || mtl_has_any(ts, lp + ".ffn.gate_proj") ? (lp + ".ffn") : (lp + ".mlp"));
                 const bool g4_has_sw = mtl_has_any(ts, lp + ".switch_mlp.gate_proj");
+                const bool g4_has_sw_glu = mtl_has_any(ts, lp + ".experts.switch_glu.gate_proj");
                 const bool is_g4_pmoe = is_gemma4 && num_experts > 0u &&
-                    (mtl_has_any(ts, lp + ".experts.gate_up_proj") || g4_has_sw) && mtl_has_any(ts, lp + ".router.proj");
+                    (mtl_has_any(ts, lp + ".experts.gate_up_proj") || g4_has_sw || g4_has_sw_glu) && mtl_has_any(ts, lp + ".router.proj");
                 std::string alt_sw = is_mtp_ly ? "" : ("model.layers." + std::to_string(li) + ".mlp.switch_mlp");
-                std::string sw_pref = is_g4_pmoe ? (g4_has_sw ? (lp + ".switch_mlp") : (lp + ".experts"))
+                std::string sw_pref = is_g4_pmoe ? (g4_has_sw_glu ? (lp + ".experts.switch_glu") : (g4_has_sw ? (lp + ".switch_mlp") : (lp + ".experts")))
                                     : (mtl_has_any(ts, mp + ".switch_mlp.gate_proj") ? (mp + ".switch_mlp")
+                                    : (mtl_has_any(ts, mp + ".experts.switch_glu.gate_proj") ? (mp + ".experts.switch_glu")
                                     : (mtl_has_any(ts, mp + ".experts.gate_up_proj") || mtl_has_any(ts, mp + ".experts.gate_proj") ? (mp + ".experts")
-                                    : ((!alt_sw.empty() && mtl_has_any(ts, alt_sw + ".gate_proj")) ? alt_sw : "")));
+                                    : ((!alt_sw.empty() && mtl_has_any(ts, alt_sw + ".gate_proj")) ? alt_sw : ""))));
                 bool layer_moe = is_g4_pmoe || ((num_experts > 0) && (is_mtp_ly || li >= num_dense_layers) && mtl_has_any(ts, mp + ".gate") &&
                                  (!sw_pref.empty() || mtl_has_any(ts, mp + ".experts.0.gate_proj") || mtl_has_any(ts, mp + ".experts.0.w1")));
                 if (layer_moe) {
@@ -8413,6 +8430,32 @@ kernel void be_m5_nax_bf16_coop(
                         tot_bytes += num_experts * (2u * e_wb + 2u * e_sb);
                         load_tq3d(sw_pref + ".down_proj", moe_k, moe_inter, ly.moe_dq, ly.moe_ds_b, ly.moe_dn_bits, ly.moe_dn_wpr);
                         ly.moe_kind = 20; ly.moe_dn_kind = 20; ly.moe_dn_gs = 32u;
+                    } else if (!sw_pref.empty() && ts.count(sw_pref + ".gate_proj.weight") && ts.count(sw_pref + ".gate_proj.scales") && !ts.count(sw_pref + ".gate_proj.biases")) {
+                        /* MLX Unfused 3D MXFP4/NVFP4 experts (Gemma-4-26B-A4B-it-MXFP4 / GPT-OSS-20B-MXFP4): zero-copy 3D load! */
+                        const auto& ts_g = ts.at(sw_pref + ".gate_proj.scales");
+                        const auto& ts_d = ts.at(sw_pref + ".down_proj.scales");
+                        uint32_t gpr_g = (uint32_t)ts_g.shape[2];
+                        uint32_t gs_g  = (gpr_g > 0u) ? (moe_k / gpr_g) : 32u;
+                        uint32_t gpr_d = (uint32_t)ts_d.shape[2];
+                        uint32_t gs_d  = (gpr_d > 0u) ? (moe_inter / gpr_d) : 32u;
+                        bool is_nv_g = (gs_g == 16u || ts_g.dtype == "F8_E4M3");
+                        bool is_nv_d = (gs_d == 16u || ts_d.dtype == "F8_E4M3");
+                        ly.moe_gq   = load_mtl_buf_nocache(dev, ts.at(sw_pref + ".gate_proj.weight"), tot_bytes);
+                        ly.moe_gs_b = load_mtl_buf_nocache(dev, ts_g, tot_bytes);
+                        ly.moe_uq   = load_mtl_buf_nocache(dev, ts.at(sw_pref + ".up_proj.weight"), tot_bytes);
+                        ly.moe_us_b = load_mtl_buf_nocache(dev, ts.at(sw_pref + ".up_proj.scales"), tot_bytes);
+                        ly.moe_dq   = load_mtl_buf_nocache(dev, ts.at(sw_pref + ".down_proj.weight"), tot_bytes);
+                        ly.moe_ds_b = load_mtl_buf_nocache(dev, ts_d, tot_bytes);
+                        ly.moe_g_gm = [dev newBufferWithLength:(size_t)num_experts * 4 options:MTLResourceStorageModeShared];
+                        ly.moe_u_gm = [dev newBufferWithLength:(size_t)num_experts * 4 options:MTLResourceStorageModeShared];
+                        ly.moe_d_gm = [dev newBufferWithLength:(size_t)num_experts * 4 options:MTLResourceStorageModeShared];
+                        float* ggm = (float*)[ly.moe_g_gm contents]; float* ugm = (float*)[ly.moe_u_gm contents]; float* dgm = (float*)[ly.moe_d_gm contents];
+                        for (uint32_t ex = 0u; ex < num_experts; ++ex) { ggm[ex] = 1.0f; ugm[ex] = 1.0f; dgm[ex] = 1.0f; }
+                        ly.moe_kind = 17; ly.moe_dn_kind = 17;
+                        ly.moe_bits = is_nv_g ? 1u : 0u; ly.moe_dn_bits = is_nv_d ? 1u : 0u;
+                        ly.moe_gs = gs_g; ly.moe_dn_gs = gs_d;
+                        ly.moe_gu_wpr = moe_k >> 3u; ly.moe_dn_wpr = moe_inter >> 3u;
+                        tot_bytes += (size_t)num_experts * 12u;
                     } else if (!sw_pref.empty() && ts.count(sw_pref + ".gate_up_proj.weight") && ts.count(sw_pref + ".gate_up_proj.scales") && !ts.count(sw_pref + ".gate_up_proj.biases")) {
                         /* Gemma-4-26B-A4B / Hy4 Fused 3D MXFP4/NVFP4 experts.gate_up_proj [E, 2*I, K/8] + down_proj -> contiguous 3D MXFP4! */
                         const auto& tw = ts.at(sw_pref + ".gate_up_proj.weight");
@@ -8644,16 +8687,18 @@ kernel void be_m5_nax_bf16_coop(
                         }
                     }
                 } else if (mtl_has_any(ts, mp + ".gate_up_proj")) {
-                    load_mtl_matrix(dev, ts, mp + ".gate_up_proj", I, H, ly.gate, tot_bytes, 0u, false);
-                    load_mtl_matrix(dev, ts, mp + ".gate_up_proj", I, H, ly.up,   tot_bytes, I, false);
-                    load_mtl_matrix(dev, ts, mp + ".down_proj",    H, I, ly.down, tot_bytes, 0u, false);
+                    uint32_t ly_I = (!is_mtp_ly && use_dw_mlp && num_kv_shared > 0u && li >= (L - num_kv_shared)) ? (2u * I) : I;
+                    load_mtl_matrix(dev, ts, mp + ".gate_up_proj", ly_I, H, ly.gate, tot_bytes, 0u, false);
+                    load_mtl_matrix(dev, ts, mp + ".gate_up_proj", ly_I, H, ly.up,   tot_bytes, ly_I, false);
+                    load_mtl_matrix(dev, ts, mp + ".down_proj",    H, ly_I, ly.down, tot_bytes, 0u, false);
                 } else {
+                    uint32_t ly_I = (!is_mtp_ly && use_dw_mlp && num_kv_shared > 0u && li >= (L - num_kv_shared)) ? (2u * I) : I;
                     std::string gn = mtl_has_any(ts, mp + ".w1") ? (mp + ".w1") : (mp + ".gate_proj");
                     std::string un = mtl_has_any(ts, mp + ".w3") ? (mp + ".w3") : (mp + ".up_proj");
                     std::string dn = mtl_has_any(ts, mp + ".w2") ? (mp + ".w2") : (mp + ".down_proj");
-                    load_mtl_matrix(dev, ts, gn, I, H, ly.gate, tot_bytes, 0u, false);
-                    load_mtl_matrix(dev, ts, un, I, H, ly.up,   tot_bytes, 0u, false);
-                    load_mtl_matrix(dev, ts, dn, H, I, ly.down, tot_bytes, 0u, false);
+                    load_mtl_matrix(dev, ts, gn, ly_I, H, ly.gate, tot_bytes, 0u, false);
+                    load_mtl_matrix(dev, ts, un, ly_I, H, ly.up,   tot_bytes, 0u, false);
+                    load_mtl_matrix(dev, ts, dn, H, ly_I, ly.down, tot_bytes, 0u, false);
                 }
                 if (!is_mtp_ly && g4_pli_dim > 0u && mtl_has_any(ts, lp + ".per_layer_input_gate")) {
                     load_mtl_matrix(dev, ts, lp + ".per_layer_input_gate", g4_pli_dim, H, ly.g4_pli_gate, tot_bytes, 0u, false);
@@ -8778,6 +8823,90 @@ kernel void be_m5_nax_bf16_coop(
                                         v_load_bf16, v_load_f32, v_read_f32, tot_bytes)) {
                     printf("METAL_VIT_LOADED depth=%u hidden=%u inter=%u heads=%u ps=%u merge=%u out_h=%u img_tok=%d\n",
                            vit.depth, vit.hidden, vit.inter, vit.num_heads, vit.patch_size, vit.merge_size, vit.out_hidden, vit.image_token_id);
+                }
+            }
+            {
+                const JVal* acfg = rcfg.get("audio_config");
+                if (acfg && acfg->string("model_type") == "gemma4_audio") {
+                    uint32_t al  = (uint32_t)acfg->i64("num_hidden_layers", 12);
+                    uint32_t ah  = (uint32_t)acfg->i64("hidden_size", 1024);
+                    uint32_t anh = (uint32_t)acfg->i64("num_attention_heads", 8);
+                    uint32_t ac0 = 128u, ac1 = 32u;
+                    if (const JVal* scc = acfg->get("subsampling_conv_channels")) {
+                        if (scc->arr.size() >= 2u) { ac0 = (uint32_t)scc->arr[0].num; ac1 = (uint32_t)scc->arr[1].num; }
+                    }
+                    uint32_t ack = (uint32_t)acfg->i64("conv_kernel_size", 5);
+                    uint32_t ach = (uint32_t)acfg->i64("attention_chunk_size", 12);
+                    uint32_t acl = (uint32_t)acfg->i64("attention_context_left", 13);
+                    uint32_t acr = (uint32_t)acfg->i64("attention_context_right", 0);
+                    float arw    = (float)acfg->f64("residual_weight", 0.5);
+                    float alcap  = (float)acfg->f64("attention_logit_cap", 50.0);
+                    float aeps   = (float)acfg->f64("rms_norm_eps", 1e-6);
+                    float agclip = (float)acfg->f64("gradient_clipping", 1e10);
+                    bool aclip   = acfg->boolean("use_clipped_linears", true);
+                    uint32_t aop = (uint32_t)acfg->i64("output_proj_dims", 1536);
+                    int32_t atok = (int32_t)rcfg.i64("audio_token_id", 258881);
+                    audio_start_tok = (int32_t)rcfg.i64("boa_token_id", 256000);
+                    audio_end_tok   = (int32_t)rcfg.i64("eoa_token_id", 256001);
+                    auto a_read_f32 = [&](const std::string& nm, std::vector<float>& out) {
+                        auto it = ts.find(nm);
+                        if (it == ts.end()) return;
+                        const TensorInfo& t = it->second;
+                        uint64_t ne = 1; for (auto d : t.shape) ne *= d;
+                        std::vector<uint8_t> raw(t.len);
+                        if (!g_mtl_fds.read_at(t.file, t.off, raw.data(), t.len)) return;
+                        out.resize((size_t)ne);
+                        for (size_t k = 0; k < (size_t)ne; ++k) out[k] = mtl_elem_to_f32(raw.data(), t.dtype, k);
+                    };
+                    auto a_load_half_mat = [&](const std::string& base, uint32_t N, uint32_t K, uint64_t& tb) -> id<MTLBuffer> {
+                        auto wit = ts.find(base + ".weight");
+                        if (wit == ts.end()) return nil;
+                        const TensorInfo& wt = wit->second;
+                        std::vector<uint8_t> wraw(wt.len);
+                        if (!g_mtl_fds.read_at(wt.file, wt.off, wraw.data(), wt.len)) return nil;
+                        id<MTLBuffer> buf = [dev newBufferWithLength:(size_t)N * K * 2u options:MTLResourceStorageModeShared];
+                        uint16_t* dst = (uint16_t*)[buf contents];
+                        auto sit = ts.find(base + ".scales");
+                        auto bit = ts.find(base + ".biases");
+                        if (sit != ts.end() && bit != ts.end() && wt.dtype == "U32" && wt.shape.size() == 2 && sit->second.shape.size() == 2) {
+                            uint32_t wpr = (uint32_t)wt.shape[1];
+                            uint32_t gpr = (uint32_t)sit->second.shape[1];
+                            uint32_t bits = (wpr * 32u) / K;
+                            uint32_t gs = (gpr > 0u) ? (K / gpr) : 64u;
+                            uint32_t mask = (1u << bits) - 1u;
+                            std::vector<float> sc, bi;
+                            a_read_f32(base + ".scales", sc);
+                            a_read_f32(base + ".biases", bi);
+                            const uint32_t* wp = (const uint32_t*)wraw.data();
+                            for (uint32_t r = 0u; r < N; ++r) {
+                                const uint32_t* rw = wp + (size_t)r * wpr;
+                                for (uint32_t c = 0u; c < K; ++c) {
+                                    uint32_t bo = c * bits, wi = bo >> 5u, sh = bo & 31u;
+                                    uint32_t q = (rw[wi] >> sh) & mask;
+                                    if (sh + bits > 32u) q |= (rw[wi + 1u] << (32u - sh)) & mask;
+                                    uint32_t g = c / gs;
+                                    float v = (float)q * sc[(size_t)r * gpr + g] + bi[(size_t)r * gpr + g];
+                                    dst[(size_t)r * K + c] = BeMetalAudioTower::f32_to_f16(v);
+                                }
+                            }
+                        } else if (wt.dtype == "F16") {
+                            memcpy(dst, wraw.data(), std::min<size_t>(wraw.size(), (size_t)N * K * 2u));
+                        } else {
+                            size_t ne = (size_t)N * K;
+                            for (size_t k = 0; k < ne; ++k) dst[k] = BeMetalAudioTower::f32_to_f16(mtl_elem_to_f32(wraw.data(), wt.dtype, k));
+                        }
+                        tb += (size_t)N * K * 2u;
+                        return buf;
+                    };
+                    if (audio_tower.load_gemma4_audio(dev, nax_eng.has_m5_nax, ts,
+                                                      al, ah, anh, ac0, ac1, ack, ach, acl, acr,
+                                                      arw, alcap, aeps, agclip, aclip, aop, H, atok,
+                                                      a_read_f32, a_load_half_mat, tot_bytes)) {
+                        printf("METAL_AUDIO_TOWER_LOADED arch=gemma4_audio layers=%u hidden=%u heads=%u sub=%u,%u out_proj=%u out_h=%u aud_tok=%d nax=%d\n",
+                               audio_tower.num_layers, audio_tower.hidden, audio_tower.num_heads,
+                               audio_tower.sub_c0, audio_tower.sub_c1, audio_tower.output_proj_dims,
+                               audio_tower.out_hidden, audio_tower.audio_token_id, audio_tower.use_nax ? 1 : 0);
+                    }
                 }
             }
         }
@@ -9221,6 +9350,7 @@ kernel void be_m5_qmm_nax_64x64(
             if (ly.kind == 2 && ly.sc_in.N > 0u) { max_q = std::max(max_q, ly.sc_in.N); max_kv = std::max(max_kv, H); }
             if (ly.kind == 3) max_kv = std::max(max_kv, QH * HD);
             if (ly.is_moe) max_moe_i = std::max(max_moe_i, std::max(top_k, 1u) * ly.moe_inter);
+            else if (ly.gate.N > 0u) max_moe_i = std::max(max_moe_i, ly.gate.N);
             if (ly.has_shared_expert) max_moe_i = std::max(max_moe_i, ly.shared_gate.N);
             if (ly.ple.active) max_ple_d = std::max(max_ple_d, ly.ple.ple_dim);
         }
@@ -9434,6 +9564,7 @@ kernel void be_m5_qmm_nax_64x64(
         id<MTLBuffer> b_g4_pli      = (g4_pli_dim > 0u) ? [dev newBufferWithLength:(size_t)max_m * L * g4_pli_dim * 4u options:MTLResourceStorageModeShared] : nil;
         id<MTLBuffer> b_g4_pli_proj = (g4_pli_dim > 0u) ? [dev newBufferWithLength:(size_t)max_m * L * g4_pli_dim * 4u options:MTLResourceStorageModeShared] : nil;
         id<MTLBuffer> b_g4_pli_tmp  = (g4_pli_dim > 0u) ? [dev newBufferWithLength:(size_t)max_m * g4_pli_dim * 4u options:MTLResourceStorageModeShared] : nil;
+        id<MTLBuffer> b_g4_pli_ids  = (g4_pli_dim > 0u && audio_tower.loaded) ? [dev newBufferWithLength:(size_t)max_m * 4u options:MTLResourceStorageModeShared] : nil;
         uint32_t max_moe_slots = std::max(1u, max_m * std::max(top_k, 1u));
         uint32_t max_moe_tiles = ((max_moe_slots + 3u) / 4u) + std::max(num_experts, 1u);
         uint32_t max_moe_inter = 1u;
@@ -9597,7 +9728,7 @@ kernel void be_m5_qmm_nax_64x64(
                    w.kind == 20u && w.had_block == 32u && (w.K & 63u) == 0u && w.K <= max_k_nax &&
                    w.N >= 256u && w.K >= 2048u && !w.signs;
         };
-        const bool allow_fullk_gf_dn = (getenv("BE_NO_FULLK_GF_DOWN") == nullptr || atoi(getenv("BE_NO_FULLK_GF_DOWN")) == 0);
+        const bool allow_fullk_gf_dn = (getenv("BE_FULLK_GF_DOWN") != nullptr && atoi(getenv("BE_FULLK_GF_DOWN")) != 0);
         auto can_fullk_gf = [&](const MetalMatrix& w, uint32_t M, bool allow_row_i8 = true) -> bool {
             if (!allow_fullk_i8 || M < 64u || !nax_eng.has_m5_nax || !nax_eng.p_nax_quant_x_row_i8 ||
                 !nax_eng.p_nax_i8_fullk_coop_2x || !b_nax_xi8 || !b_nax_w || !b_x_row_sc || !b_w_row_sc ||
@@ -9608,7 +9739,7 @@ kernel void be_m5_qmm_nax_64x64(
             if (w.kind == 5u || w.kind == 7u || w.kind == 12u) return ((w.K & 31u) == 0u) && (gf_eng.p_deq_gguf_row_i8[w.kind] != nil);
             if (w.kind == 8u || w.kind == 9u || w.kind == 10u || w.kind == 15u || w.kind == 16u)
                 return ((w.K & 255u) == 0u) && (gf_eng.p_deq_gguf_row_i8[w.kind] != nil);
-            if (w.kind == 19u && (w.bits == 16u || w.bits == 34u || w.bits == 35u))
+            if (w.kind == 19u && (w.bits == 16u || w.bits == 18u || w.bits == 34u || w.bits == 35u))
                 return ((w.K & 255u) == 0u) && (gf_eng.p_deq_gguf_row_i8[19u] != nil);
             return false;
         };
@@ -9879,12 +10010,12 @@ kernel void be_m5_qmm_nax_64x64(
                        (getenv("BE_NO_SG32") == nullptr || atoi(getenv("BE_NO_SG32")) == 0) &&
                        (w.bits == 2u || w.bits == 3u || w.bits == 4u || w.bits == 5u || w.bits == 6u || w.bits == 8u) &&
                        (w.K & 63u) == 0u && (w.gs & 15u) == 0u &&
-                       ((M >= 4u && w.N >= 512u) ||
+                       ((M >= 4u && w.N >= 256u) ||
                         (M >= 2u && w.N >= 1024u && w.N <= 4096u && w.K >= 2048u))) {
-                /* Wave 8D/10D: M5 NAX BM=16 BN=64 BK=64 half x half -> float (2/3/4/5/6/8-bit! Auto-disabled on --spec-parity for strict FP32!) */
+                /* Wave 8D/10D/11E: M5 NAX BM=16 BN=64 BK=64 half x half -> float (2/3/4/5/6/8-bit, N >= 256 w/ split-K=8 for narrow-N verify!) */
                 uint32_t sk = 1u;
-                if (w.N >= 1024u && w.N < 4096u && w.K >= 2048u && b_sk_part != nil && nax_eng.p_sk_reduce != nil) {
-                    uint32_t want_sk = (w.K >= 8192u && w.N <= 2048u) ? 8u : 4u;
+                if (w.N >= 256u && w.N < 4096u && w.K >= 2048u && b_sk_part != nil && nax_eng.p_sk_reduce != nil) {
+                    uint32_t want_sk = ((w.N < 1024u) || (w.K >= 8192u && w.N <= 2048u)) ? 8u : 4u;
                     if ((size_t)want_sk * M * w.N <= (size_t)16u * 64u * 4096u) sk = want_sk;
                 }
                 struct { uint32_t M, N, K, bits, wpr, gsh, sk, cs; } n16p = { M, w.N, w.K, w.bits, w.wpr, gsh, sk, 0u };
@@ -9948,13 +10079,43 @@ kernel void be_m5_qmm_nax_64x64(
                 [enc setBuffer:w.w offset:0 atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
                 [enc setBuffer:y offset:y_off atIndex:2]; [enc setBytes:&h8p length:sizeof(h8p) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake((w.N + 63u) / 64u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            } else if (!nax_eng.has_m5_nax && M >= 64u && w.kind == 7u && (w.K & 31u) == 0u && gf_eng.p_m3_q8_0_h8x8) {
+            } else if (!nax_eng.has_m5_nax && M >= 32u && w.kind == 7u && (w.K & 31u) == 0u && gf_eng.p_m3_q8_0_h8x8) {
                 struct { uint32_t M, N, K, wpr, gsh; } h8p = { M, w.N, w.K, 0u, 0u };
                 [enc setComputePipelineState:gf_eng.p_m3_q8_0_h8x8];
                 [enc setBuffer:w.w offset:0 atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
                 [enc setBuffer:y offset:y_off atIndex:2]; [enc setBytes:&h8p length:sizeof(h8p) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake((w.N + 63u) / 64u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            } else if (!nax_eng.has_m5_nax && M >= 64u && w.kind == 17u && (w.K & 31u) == 0u && gf_eng.p_m3_fp4_h8x8) {
+            } else if (!nax_eng.has_m5_nax && M >= 32u && w.kind == 9u && (w.K & 255u) == 0u && gf_eng.p_m3_q5k_h8x8) {
+                struct { uint32_t M, N, K, wpr, gsh; } h8p = { M, w.N, w.K, 0u, 0u };
+                [enc setComputePipelineState:gf_eng.p_m3_q5k_h8x8];
+                [enc setBuffer:w.w offset:0 atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
+                [enc setBuffer:y offset:y_off atIndex:2]; [enc setBytes:&h8p length:sizeof(h8p) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 63u) / 64u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (!nax_eng.has_m5_nax && M >= 32u && w.kind == 16u && (w.K & 255u) == 0u && gf_eng.p_m3_q3k_h8x8) {
+                struct { uint32_t M, N, K, wpr, gsh; } h8p = { M, w.N, w.K, 0u, 0u };
+                [enc setComputePipelineState:gf_eng.p_m3_q3k_h8x8];
+                [enc setBuffer:w.w offset:0 atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
+                [enc setBuffer:y offset:y_off atIndex:2]; [enc setBytes:&h8p length:sizeof(h8p) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 63u) / 64u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (!nax_eng.has_m5_nax && M >= 32u && w.kind == 15u && (w.K & 255u) == 0u && gf_eng.p_m3_q2k_h8x8) {
+                struct { uint32_t M, N, K, wpr, gsh; } h8p = { M, w.N, w.K, 0u, 0u };
+                [enc setComputePipelineState:gf_eng.p_m3_q2k_h8x8];
+                [enc setBuffer:w.w offset:0 atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
+                [enc setBuffer:y offset:y_off atIndex:2]; [enc setBytes:&h8p length:sizeof(h8p) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 63u) / 64u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (!nax_eng.has_m5_nax && M >= 32u && (w.kind == 12u || w.kind == 5u) && (w.K & 31u) == 0u && gf_eng.p_m3_iq4nl_h8x8) {
+                struct { uint32_t M, N, K, bits, gs, wpr; float gm; uint32_t ak; } fp = { M, w.N, w.K, (w.kind == 12u) ? 1u : 0u, 32u, 0u, 1.0f, 0u };
+                [enc setComputePipelineState:gf_eng.p_m3_iq4nl_h8x8];
+                [enc setBuffer:w.w offset:0 atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
+                [enc setBuffer:y offset:y_off atIndex:2]; [enc setBytes:&fp length:sizeof(fp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 63u) / 64u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (!nax_eng.has_m5_nax && M >= 32u && (w.kind == 11u || w.kind == 22u) && (w.K & 31u) == 0u && gf_eng.p_m3_fp8_h8x8) {
+                struct { uint32_t M, N, K, bits, gs, wpr; float gm; uint32_t ak; } fp = { M, w.N, w.K, w.bits, w.gs, (uint32_t)w.kind, 1.0f, 0u };
+                [enc setComputePipelineState:gf_eng.p_m3_fp8_h8x8];
+                [enc setBuffer:w.w offset:0 atIndex:0]; [enc setBuffer:w.s offset:0 atIndex:1];
+                [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3]; [enc setBytes:&fp length:sizeof(fp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 63u) / 64u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (!nax_eng.has_m5_nax && M >= 32u && w.kind == 17u && (w.K & 31u) == 0u && gf_eng.p_m3_fp4_h8x8) {
                 struct { uint32_t M, N, K, bits, gs, wpr; float gm; uint32_t ak; } fp = { M, w.N, w.K, w.bits, w.gs, w.wpr, w.global_mult, 0u };
                 [enc setComputePipelineState:gf_eng.p_m3_fp4_h8x8];
                 [enc setBuffer:w.w offset:0 atIndex:0]; [enc setBuffer:w.s offset:0 atIndex:1];
@@ -10056,6 +10217,12 @@ kernel void be_m5_qmm_nax_64x64(
                 if (w.bits == 16u && (w.K & 255u) == 0u && gf_eng.p_gemv_iq2xxs_fast) {
                     struct { uint32_t M, N, K, bits, gs, wpr; float gm; uint32_t ak; } fp = { M, w.N, w.K, w.bits, w.gs, w.wpr, 1.0f, 0u };
                     [enc setComputePipelineState:gf_eng.p_gemv_iq2xxs_fast];
+                    [enc setBuffer:w.w offset:0 atIndex:0]; [enc setBuffer:b_iq_grids offset:0 atIndex:1];
+                    [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3]; [enc setBytes:&fp length:sizeof(fp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((w.N + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else if (w.bits == 18u && (w.K & 255u) == 0u && gf_eng.p_gemv_iq3xxs_fast) {
+                    struct { uint32_t M, N, K, bits, gs, wpr; float gm; uint32_t ak; } fp = { M, w.N, w.K, w.bits, w.gs, w.wpr, 1.0f, 0u };
+                    [enc setComputePipelineState:gf_eng.p_gemv_iq3xxs_fast];
                     [enc setBuffer:w.w offset:0 atIndex:0]; [enc setBuffer:b_iq_grids offset:0 atIndex:1];
                     [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3]; [enc setBytes:&fp length:sizeof(fp) atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake((w.N + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -10381,10 +10548,10 @@ kernel void be_m5_qmm_nax_64x64(
                        !spec_parity && !batch_parity &&
                        (getenv("BE_NO_NAX_BM16") == nullptr || atoi(getenv("BE_NO_NAX_BM16")) == 0) &&
                        (getenv("BE_NO_SG32") == nullptr || atoi(getenv("BE_NO_SG32")) == 0) &&
-                       (w.K & 63u) == 0u && w.N >= 1024u) {
+                       (w.K & 63u) == 0u && ((M >= 4u && w.N >= 256u) || w.N >= 1024u)) {
                 uint32_t sk = 1u;
-                if (w.N >= 1024u && w.N < 4096u && w.K >= 2048u && b_sk_part != nil && nax_eng.p_sk_reduce != nil) {
-                    uint32_t want_sk = (w.K >= 8192u && w.N <= 2048u) ? 8u : 4u;
+                if (w.N >= 256u && w.N < 4096u && w.K >= 2048u && b_sk_part != nil && nax_eng.p_sk_reduce != nil) {
+                    uint32_t want_sk = ((w.N < 1024u) || (w.K >= 8192u && w.N <= 2048u)) ? 8u : 4u;
                     if ((size_t)want_sk * M * w.N <= (size_t)16u * 64u * 4096u) sk = want_sk;
                 }
                 struct { uint32_t M, N, K, bits, wpr, gsh, sk, cs; } n16p = { M, w.N, w.K, 16u, 0u, 6u, sk, 0u };
@@ -12784,9 +12951,10 @@ kernel void be_m5_qmm_nax_64x64(
                             [enc setBytes:&ucp length:sizeof(ucp) atIndex:6];
                             [enc dispatchThreads:MTLSizeMake(H, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
                             conc_barrier(enc);
-                        } else if (!nax_eng.has_m5_nax && M >= 17u && ly.moe_kind == 4u && ly.moe_dn_kind == 4u &&
-                                   ly.moe_bits <= 8u && gf_eng.p_m3_moe_gu_aff[ly.moe_bits] &&
-                                   gf_eng.p_m3_moe_dn_aff[ly.moe_dn_bits ? ly.moe_dn_bits : ly.moe_bits] &&
+                        } else if (!nax_eng.has_m5_nax && M >= 17u && (H & 31u) == 0u && (ly.moe_inter & 31u) == 0u &&
+                                   ((ly.moe_kind == 4u && ly.moe_dn_kind == 4u && ly.moe_bits <= 8u && gf_eng.p_m3_moe_gu_aff[ly.moe_bits] &&
+                                     gf_eng.p_m3_moe_dn_aff[ly.moe_dn_bits ? ly.moe_dn_bits : ly.moe_bits]) ||
+                                    (ly.moe_kind == 17u && ly.moe_dn_kind == 17u && gf_eng.p_m3_moe_gu_fp4 && gf_eng.p_m3_moe_dn_fp4)) &&
                                    nax_eng.p_moe_sort_plan && nax_eng.p_moe_unsort_comb && b_moe_stoks && b_moe_sdn) {
                             const uint32_t tot_slots = M * top_k;
                             const uint32_t disp_tiles = ((tot_slots + 31u) / 32u) + num_experts;
@@ -12798,28 +12966,49 @@ kernel void be_m5_qmm_nax_64x64(
                             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
                             conc_barrier(enc);
 
-                            uint32_t gu_gsh = ly.moe_gs ? ctz_gs(ly.moe_gs) : 6u;
-                            struct { uint32_t tk, N, K, wpr, gsh, ak; } m3gu = { top_k, ly.moe_inter, H, ly.moe_gu_wpr, gu_gsh, cur_act };
-                            [enc setComputePipelineState:gf_eng.p_m3_moe_gu_aff[ly.moe_bits]];
-                            [enc setBuffer:ly.moe_gq offset:0 atIndex:0]; [enc setBuffer:ly.moe_gs_b offset:0 atIndex:1]; [enc setBuffer:ly.moe_gb offset:0 atIndex:2];
-                            [enc setBuffer:ly.moe_uq offset:0 atIndex:3]; [enc setBuffer:ly.moe_us_b offset:0 atIndex:4]; [enc setBuffer:ly.moe_ub offset:0 atIndex:5];
-                            [enc setBuffer:b_norm offset:0 atIndex:6]; [enc setBuffer:b_moe_stoks offset:0 atIndex:7];
-                            [enc setBuffer:b_moe_tiles offset:0 atIndex:8]; [enc setBuffer:b_moe_ntiles offset:0 atIndex:9];
-                            [enc setBuffer:b_act offset:0 atIndex:10]; [enc setBytes:&m3gu length:sizeof(m3gu) atIndex:11];
-                            [enc dispatchThreadgroups:MTLSizeMake((ly.moe_inter + 31u) / 32u, disp_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
-                            conc_barrier(enc);
+                            if (ly.moe_kind == 17u) {
+                                struct { uint32_t tk, N, K, wpr, gsh, ak; } m3gu = { top_k, ly.moe_inter, H, (ly.moe_bits != 0u) ? 1u : 0u, 5u, cur_act };
+                                [enc setComputePipelineState:gf_eng.p_m3_moe_gu_fp4];
+                                [enc setBuffer:ly.moe_gq offset:0 atIndex:0]; [enc setBuffer:ly.moe_gs_b offset:0 atIndex:1]; [enc setBuffer:(ly.moe_g_gm ? ly.moe_g_gm : b_dummy) offset:0 atIndex:2];
+                                [enc setBuffer:ly.moe_uq offset:0 atIndex:3]; [enc setBuffer:ly.moe_us_b offset:0 atIndex:4]; [enc setBuffer:(ly.moe_u_gm ? ly.moe_u_gm : b_dummy) offset:0 atIndex:5];
+                                [enc setBuffer:b_norm offset:0 atIndex:6]; [enc setBuffer:b_moe_stoks offset:0 atIndex:7];
+                                [enc setBuffer:b_moe_tiles offset:0 atIndex:8]; [enc setBuffer:b_moe_ntiles offset:0 atIndex:9];
+                                [enc setBuffer:b_act offset:0 atIndex:10]; [enc setBytes:&m3gu length:sizeof(m3gu) atIndex:11];
+                                [enc dispatchThreadgroups:MTLSizeMake((ly.moe_inter + 31u) / 32u, disp_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
+                                conc_barrier(enc);
 
-                            uint32_t d_bits = ly.moe_dn_bits ? ly.moe_dn_bits : ly.moe_bits;
-                            uint32_t d_gs   = ly.moe_dn_gs ? ly.moe_dn_gs : ly.moe_gs;
-                            uint32_t dn_gsh = d_gs ? ctz_gs(d_gs) : 6u;
-                            struct { uint32_t tk, N, K, wpr, gsh, ak; } m3dn = { top_k, H, ly.moe_inter, ly.moe_dn_wpr, dn_gsh, 0u };
-                            [enc setComputePipelineState:gf_eng.p_m3_moe_dn_aff[d_bits]];
-                            [enc setBuffer:ly.moe_dq offset:0 atIndex:0]; [enc setBuffer:ly.moe_ds_b offset:0 atIndex:1]; [enc setBuffer:ly.moe_db offset:0 atIndex:2];
-                            [enc setBuffer:b_act offset:0 atIndex:3]; [enc setBuffer:b_moe_tiles offset:0 atIndex:4];
-                            [enc setBuffer:b_moe_ntiles offset:0 atIndex:5]; [enc setBuffer:b_moe_sdn offset:0 atIndex:6];
-                            [enc setBytes:&m3dn length:sizeof(m3dn) atIndex:7];
-                            [enc dispatchThreadgroups:MTLSizeMake((H + 63u) / 64u, disp_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
-                            conc_barrier(enc);
+                                struct { uint32_t tk, N, K, wpr, gsh, ak; } m3dn = { top_k, H, ly.moe_inter, (ly.moe_dn_bits != 0u) ? 1u : 0u, 5u, 0u };
+                                [enc setComputePipelineState:gf_eng.p_m3_moe_dn_fp4];
+                                [enc setBuffer:ly.moe_dq offset:0 atIndex:0]; [enc setBuffer:ly.moe_ds_b offset:0 atIndex:1]; [enc setBuffer:(ly.moe_d_gm ? ly.moe_d_gm : b_dummy) offset:0 atIndex:2];
+                                [enc setBuffer:b_act offset:0 atIndex:3]; [enc setBuffer:b_moe_tiles offset:0 atIndex:4];
+                                [enc setBuffer:b_moe_ntiles offset:0 atIndex:5]; [enc setBuffer:b_moe_sdn offset:0 atIndex:6];
+                                [enc setBytes:&m3dn length:sizeof(m3dn) atIndex:7];
+                                [enc dispatchThreadgroups:MTLSizeMake((H + 63u) / 64u, disp_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
+                                conc_barrier(enc);
+                            } else {
+                                uint32_t gu_gsh = ly.moe_gs ? ctz_gs(ly.moe_gs) : 6u;
+                                struct { uint32_t tk, N, K, wpr, gsh, ak; } m3gu = { top_k, ly.moe_inter, H, ly.moe_gu_wpr, gu_gsh, cur_act };
+                                [enc setComputePipelineState:gf_eng.p_m3_moe_gu_aff[ly.moe_bits]];
+                                [enc setBuffer:ly.moe_gq offset:0 atIndex:0]; [enc setBuffer:ly.moe_gs_b offset:0 atIndex:1]; [enc setBuffer:ly.moe_gb offset:0 atIndex:2];
+                                [enc setBuffer:ly.moe_uq offset:0 atIndex:3]; [enc setBuffer:ly.moe_us_b offset:0 atIndex:4]; [enc setBuffer:ly.moe_ub offset:0 atIndex:5];
+                                [enc setBuffer:b_norm offset:0 atIndex:6]; [enc setBuffer:b_moe_stoks offset:0 atIndex:7];
+                                [enc setBuffer:b_moe_tiles offset:0 atIndex:8]; [enc setBuffer:b_moe_ntiles offset:0 atIndex:9];
+                                [enc setBuffer:b_act offset:0 atIndex:10]; [enc setBytes:&m3gu length:sizeof(m3gu) atIndex:11];
+                                [enc dispatchThreadgroups:MTLSizeMake((ly.moe_inter + 31u) / 32u, disp_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
+                                conc_barrier(enc);
+
+                                uint32_t d_bits = ly.moe_dn_bits ? ly.moe_dn_bits : ly.moe_bits;
+                                uint32_t d_gs   = ly.moe_dn_gs ? ly.moe_dn_gs : ly.moe_gs;
+                                uint32_t dn_gsh = d_gs ? ctz_gs(d_gs) : 6u;
+                                struct { uint32_t tk, N, K, wpr, gsh, ak; } m3dn = { top_k, H, ly.moe_inter, ly.moe_dn_wpr, dn_gsh, 0u };
+                                [enc setComputePipelineState:gf_eng.p_m3_moe_dn_aff[d_bits]];
+                                [enc setBuffer:ly.moe_dq offset:0 atIndex:0]; [enc setBuffer:ly.moe_ds_b offset:0 atIndex:1]; [enc setBuffer:ly.moe_db offset:0 atIndex:2];
+                                [enc setBuffer:b_act offset:0 atIndex:3]; [enc setBuffer:b_moe_tiles offset:0 atIndex:4];
+                                [enc setBuffer:b_moe_ntiles offset:0 atIndex:5]; [enc setBuffer:b_moe_sdn offset:0 atIndex:6];
+                                [enc setBytes:&m3dn length:sizeof(m3dn) atIndex:7];
+                                [enc dispatchThreadgroups:MTLSizeMake((H + 63u) / 64u, disp_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
+                                conc_barrier(enc);
+                            }
 
                             struct { uint32_t M, H, tk; float rsc; uint32_t hs, hsg; } ucp = { M, H, top_k, 1.0f, 0u, 0u };
                             [enc setComputePipelineState:nax_eng.p_moe_unsort_comb];
@@ -13609,9 +13798,11 @@ kernel void be_m5_qmm_nax_64x64(
                                (moe_k & 31u) == 0u && (ly.moe_inter & 31u) == 0u &&
                                b_moe_ids_bat && b_moe_sdn && nax_eng.p_moe_rt_bat && nax_eng.p_moe_sort_plan && nax_eng.p_moe_unsort_comb &&
                                ((ly.moe_kind == 4u && ly.moe_bits <= 8u && gf_eng.p_m3_moe_gu_aff[ly.moe_bits] != nil && (ly.moe_gs & ((ly.moe_bits == 3u || ly.moe_bits == 5u) ? 31u : 15u)) == 0u) ||
+                                (ly.moe_kind == 17u && gf_eng.p_m3_moe_gu_fp4 != nil) ||
                                 (ly.moe_kind == 20u && ly.moe_bits == 2u && gf_eng.p_m3_moe_gu_jh2 != nil) ||
                                 (ly.moe_kind == 2u && gf_eng.p_m3_moe_gu_bf16 != nil)) &&
                                ((ly.moe_dn_kind == 4u && moe_d_bits <= 8u && gf_eng.p_m3_moe_dn_aff[moe_d_bits] != nil && (moe_d_gs & ((moe_d_bits == 3u || moe_d_bits == 5u) ? 31u : 15u)) == 0u) ||
+                                (ly.moe_dn_kind == 17u && gf_eng.p_m3_moe_dn_fp4 != nil) ||
                                 (ly.moe_dn_kind == 20u && ((moe_d_bits == 2u && gf_eng.p_m3_moe_dn_jh2 != nil) || (moe_d_bits == 3u && gf_eng.p_m3_moe_dn_jh3 != nil))) ||
                                 (ly.moe_dn_kind == 2u && gf_eng.p_m3_moe_dn_bf16 != nil))) {
                         /* Wave 10D: Metal 3 (M1-M4) <= 8 KiB, 0 B Alloca Sorted Grouped Half8x8 MoE (BM=32 -> 4-6x faster M1-M4 prefill!) */
@@ -13677,6 +13868,14 @@ kernel void be_m5_qmm_nax_64x64(
                             [enc setBuffer:moe_x_in offset:0 atIndex:6]; [enc setBuffer:b_moe_stoks offset:0 atIndex:7];
                             [enc setBuffer:b_moe_tiles offset:0 atIndex:8]; [enc setBuffer:b_moe_ntiles offset:0 atIndex:9];
                             [enc setBuffer:b_act offset:0 atIndex:10]; [enc setBytes:&m3gu length:sizeof(m3gu) atIndex:11];
+                        } else if (ly.moe_kind == 17u) {
+                            m3gu.wpr = (ly.moe_bits != 0u) ? 1u : 0u;
+                            [enc setComputePipelineState:gf_eng.p_m3_moe_gu_fp4];
+                            [enc setBuffer:ly.moe_gq offset:0 atIndex:0]; [enc setBuffer:ly.moe_gs_b offset:0 atIndex:1]; [enc setBuffer:(ly.moe_g_gm ? ly.moe_g_gm : b_dummy) offset:0 atIndex:2];
+                            [enc setBuffer:ly.moe_uq offset:0 atIndex:3]; [enc setBuffer:ly.moe_us_b offset:0 atIndex:4]; [enc setBuffer:(ly.moe_u_gm ? ly.moe_u_gm : b_dummy) offset:0 atIndex:5];
+                            [enc setBuffer:moe_x_in offset:0 atIndex:6]; [enc setBuffer:b_moe_stoks offset:0 atIndex:7];
+                            [enc setBuffer:b_moe_tiles offset:0 atIndex:8]; [enc setBuffer:b_moe_ntiles offset:0 atIndex:9];
+                            [enc setBuffer:b_act offset:0 atIndex:10]; [enc setBytes:&m3gu length:sizeof(m3gu) atIndex:11];
                         } else if (ly.moe_kind == 20u) {
                             [enc setComputePipelineState:gf_eng.p_m3_moe_gu_jh2];
                             [enc setBuffer:ly.moe_gq offset:0 atIndex:0]; [enc setBuffer:ly.moe_gs_b offset:0 atIndex:1];
@@ -13708,6 +13907,13 @@ kernel void be_m5_qmm_nax_64x64(
                             [enc setBuffer:b_xhad offset:0 atIndex:2]; [enc setBuffer:b_moe_tiles offset:0 atIndex:3];
                             [enc setBuffer:b_moe_ntiles offset:0 atIndex:4]; [enc setBuffer:b_moe_sdn offset:0 atIndex:5];
                             [enc setBytes:&m3dn length:sizeof(m3dn) atIndex:6];
+                        } else if (ly.moe_dn_kind == 17u) {
+                            m3dn.wpr = (moe_d_bits != 0u) ? 1u : 0u;
+                            [enc setComputePipelineState:gf_eng.p_m3_moe_dn_fp4];
+                            [enc setBuffer:ly.moe_dq offset:0 atIndex:0]; [enc setBuffer:ly.moe_ds_b offset:0 atIndex:1]; [enc setBuffer:(ly.moe_d_gm ? ly.moe_d_gm : b_dummy) offset:0 atIndex:2];
+                            [enc setBuffer:b_act offset:0 atIndex:3]; [enc setBuffer:b_moe_tiles offset:0 atIndex:4];
+                            [enc setBuffer:b_moe_ntiles offset:0 atIndex:5]; [enc setBuffer:b_moe_sdn offset:0 atIndex:6];
+                            [enc setBytes:&m3dn length:sizeof(m3dn) atIndex:7];
                         } else if (ly.moe_dn_kind == 4u) {
                             [enc setComputePipelineState:gf_eng.p_m3_moe_dn_aff[moe_d_bits]];
                             [enc setBuffer:ly.moe_dq offset:0 atIndex:0]; [enc setBuffer:ly.moe_ds_b offset:0 atIndex:1]; [enc setBuffer:ly.moe_db offset:0 atIndex:2];
@@ -14989,7 +15195,9 @@ kernel void be_m5_qmm_nax_64x64(
                               const std::vector<std::pair<id<MTLBuffer>, id<MTLBuffer>>>* pre_blits = nullptr,
                               const BeTreeVerifyMetaHost* tree_meta = nullptr,
                               const BeBatchRaggedMetaHost* batch_meta = nullptr,
-                              uint32_t single_slot = 0u) -> int32_t {
+                              uint32_t single_slot = 0u,
+                              float* out_embed = nullptr,
+                              bool skip_lm_head = false) -> int32_t {
             auto t_step0 = std::chrono::steady_clock::now();
             if (!gpu_ple_hash) {
                 auto t_ple0 = std::chrono::steady_clock::now();
@@ -15102,24 +15310,46 @@ kernel void be_m5_qmm_nax_64x64(
                     vit.cur_vis_cursor += chunk_vis;
                 }
             }
+            uint32_t chunk_aud = 0u;
+            if (audio_tower.loaded && audio_tower.b_aud_emb && audio_tower.cur_aud_tokens > 0u && audio_tower.out_hidden == H && audio_tower.p_scatter && toks != nullptr) {
+                for (uint32_t mi = 0u; mi < M; ++mi) if (toks[mi] == audio_tower.audio_token_id) ++chunk_aud;
+                if (chunk_aud > 0u) {
+                    struct { uint32_t M, H, as, ac; int32_t atok; } asp = { M, H, audio_tower.cur_aud_cursor, audio_tower.cur_aud_tokens, audio_tower.audio_token_id };
+                    [enc setComputePipelineState:audio_tower.p_scatter];
+                    [enc setBuffer:use_id_in offset:use_id_in_off atIndex:0];
+                    [enc setBuffer:audio_tower.b_aud_emb offset:0 atIndex:1];
+                    [enc setBuffer:b_x offset:0 atIndex:2];
+                    [enc setBytes:&asp length:sizeof(asp) atIndex:3];
+                    [enc dispatchThreads:MTLSizeMake(H, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                    conc_barrier(enc);
+                    audio_tower.cur_aud_cursor += chunk_aud;
+                }
+            }
             if (g4_pli_dim > 0u && g4_pli_emb.kind != 0 && b_g4_pli && b_g4_pli_proj && gf_eng.p_scale_f32) {
                 /* Gemma-4 E2B/E4B Per-Layer Input Preparation:
-                 *   emb_pli = embed_tokens_per_layer(toks) * sqrt(g4_pli_dim)
+                 *   emb_pli = embed_tokens_per_layer(toks_masked) * sqrt(g4_pli_dim)
                  *   proj    = rmsnorm(per_layer_model_projection(b_x) * H^-0.5, per_layer_projection_norm)
                  *   b_g4_pli = (emb_pli + proj) * 2^-0.5 */
+                id<MTLBuffer> pli_id_buf = use_id_in;
+                NSUInteger pli_id_off = use_id_in_off;
+                if (chunk_aud > 0u && b_g4_pli_ids != nil && toks != nullptr) {
+                    int32_t* pid = (int32_t*)[b_g4_pli_ids contents];
+                    for (uint32_t mi = 0u; mi < M; ++mi) pid[mi] = (toks[mi] == audio_tower.audio_token_id) ? 0 : toks[mi];
+                    pli_id_buf = b_g4_pli_ids; pli_id_off = 0;
+                }
                 uint32_t pli_tot = L * g4_pli_dim;
                 float pli_emb_sc = sqrtf((float)g4_pli_dim);
                 if (g4_pli_emb.kind == 4) {
                     struct { uint32_t M, H, bits, gs, wpr; float scale; } ep = { M, pli_tot, g4_pli_emb.bits, g4_pli_emb.gs, g4_pli_emb.wpr, pli_emb_sc };
                     [enc setComputePipelineState:p_emb_a];
                     [enc setBuffer:g4_pli_emb.w offset:0 atIndex:0]; [enc setBuffer:g4_pli_emb.s offset:0 atIndex:1]; [enc setBuffer:g4_pli_emb.b offset:0 atIndex:2];
-                    [enc setBuffer:use_id_in offset:use_id_in_off atIndex:3]; [enc setBuffer:b_g4_pli offset:0 atIndex:4]; [enc setBytes:&ep length:sizeof(ep) atIndex:5];
+                    [enc setBuffer:pli_id_buf offset:pli_id_off atIndex:3]; [enc setBuffer:b_g4_pli offset:0 atIndex:4]; [enc setBytes:&ep length:sizeof(ep) atIndex:5];
                     [enc dispatchThreads:MTLSizeMake(pli_tot, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
                 } else {
                     uint32_t dt = (g4_pli_emb.kind == 1) ? 0 : ((g4_pli_emb.kind == 2) ? 1 : 2);
                     struct { uint32_t M, H, dtype; float scale; } ep = { M, pli_tot, dt, pli_emb_sc };
                     [enc setComputePipelineState:p_emb_d];
-                    [enc setBuffer:g4_pli_emb.w offset:0 atIndex:0]; [enc setBuffer:use_id_in offset:use_id_in_off atIndex:1]; [enc setBuffer:b_g4_pli offset:0 atIndex:2];
+                    [enc setBuffer:g4_pli_emb.w offset:0 atIndex:0]; [enc setBuffer:pli_id_buf offset:pli_id_off atIndex:1]; [enc setBuffer:b_g4_pli offset:0 atIndex:2];
                     [enc setBytes:&ep length:sizeof(ep) atIndex:3];
                     [enc dispatchThreads:MTLSizeMake(pli_tot, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
                 }
@@ -15227,6 +15457,8 @@ kernel void be_m5_qmm_nax_64x64(
                 }
             }
 
+            id<MTLBuffer> saved_head_in_buf = nil;
+            NSUInteger saved_head_in_off = 0;
             if (eval_logits) {
                 /* Final Readout (mHC collapse OR RMSNorm) + LM Head on 1 or M rows */
                 uint32_t m_eval = (all_logits && M <= std::max(17u, max_batch)) ? M : 1u;
@@ -15303,22 +15535,26 @@ kernel void be_m5_qmm_nax_64x64(
                     conc_barrier(enc);
                     inv_i8(b_x); pending_res_down = false;
                 }
-                set_pc(PC_LM_HEAD);
-                enc_lin(enc, tie ? emb : head, head_in_buf, head_in_off, b_log, 0, m_eval); cnt_disp();
-                conc_barrier(enc);
-                if (output_mult != 1.0f || final_softcap > 0.0f) {
-                    struct { uint32_t n; float sc, cap; } lpp = { m_eval * V, output_mult, final_softcap };
-                    [enc setComputePipelineState:p_lpost]; [enc setBuffer:b_log offset:0 atIndex:0]; [enc setBytes:&lpp length:sizeof(lpp) atIndex:1];
-                    [enc dispatchThreads:MTLSizeMake(m_eval * V, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                saved_head_in_buf = head_in_buf;
+                saved_head_in_off = head_in_off;
+                if (!skip_lm_head) {
+                    set_pc(PC_LM_HEAD);
+                    enc_lin(enc, tie ? emb : head, head_in_buf, head_in_off, b_log, 0, m_eval); cnt_disp();
                     conc_barrier(enc);
-                }
-                for (uint32_t r = 0; r < m_eval; ++r) {
-                    struct { uint32_t n, kind; } ap = { V, 0u };
-                    [enc setComputePipelineState:p_argmax];
-                    [enc setBuffer:b_log offset:(size_t)r * V * 4 atIndex:0];
-                    [enc setBuffer:(id_out_buf ? id_out_buf : b_argm) offset:(id_out_buf ? (id_out_off + (size_t)r * 4) : ((size_t)r * 4)) atIndex:1];
-                    [enc setBytes:&ap length:sizeof(ap) atIndex:2];
-                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                    if (output_mult != 1.0f || final_softcap > 0.0f) {
+                        struct { uint32_t n; float sc, cap; } lpp = { m_eval * V, output_mult, final_softcap };
+                        [enc setComputePipelineState:p_lpost]; [enc setBuffer:b_log offset:0 atIndex:0]; [enc setBytes:&lpp length:sizeof(lpp) atIndex:1];
+                        [enc dispatchThreads:MTLSizeMake(m_eval * V, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                        conc_barrier(enc);
+                    }
+                    for (uint32_t r = 0; r < m_eval; ++r) {
+                        struct { uint32_t n, kind; } ap = { V, 0u };
+                        [enc setComputePipelineState:p_argmax];
+                        [enc setBuffer:b_log offset:(size_t)r * V * 4 atIndex:0];
+                        [enc setBuffer:(id_out_buf ? id_out_buf : b_argm) offset:(id_out_buf ? (id_out_off + (size_t)r * 4) : ((size_t)r * 4)) atIndex:1];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                    }
                 }
             }
 
@@ -15345,6 +15581,11 @@ kernel void be_m5_qmm_nax_64x64(
             }
 
             if (!eval_logits) return 0;
+            if (out_embed != nullptr && saved_head_in_buf != nil) {
+                const float* hb = (const float*)((const uint8_t*)[saved_head_in_buf contents] + saved_head_in_off);
+                memcpy(out_embed, hb, (size_t)H * sizeof(float));
+            }
+            if (skip_lm_head) return 0;
             uint32_t m_eval = (all_logits && M <= std::max(17u, max_batch)) ? M : 1u;
             const int32_t* res = (const int32_t*)[b_argm contents];
             if (res[m_eval - 1u] == 0) {
@@ -16119,7 +16360,7 @@ kernel void be_m5_qmm_nax_64x64(
          *     with 128-bit collision-resistant token-prefix & model-tag verification! */
         be_ssd_cache_t scache{};
         BeMetalRamPrefixCache ram_cache;
-        const bool use_ram_cache = (prefix_cache_mode == "ram") || (prefix_cache_mode == "auto" && (multiturn_n > 1u || replay_on || !ssd_cache_dir.empty()));
+        const bool use_ram_cache = (prefix_cache_mode == "ram") || (prefix_cache_mode == "auto" && (multiturn_n > 1u || replay_on || vl_cache_test || audio_cache_test || !ssd_cache_dir.empty()));
         const bool want_ssd_cache = !ssd_cache_dir.empty() && (prefix_cache_mode != "off") && (prefix_cache_mode != "ram");
         bool has_scache = false;
         if (use_ram_cache) ram_cache.init(ram_cache_mb);
@@ -16331,6 +16572,7 @@ kernel void be_m5_qmm_nax_64x64(
 
         auto reset_model_state = [&](bool zero_kv = false) {
             vit.cur_vis_cursor = 0u;
+            audio_tower.cur_aud_cursor = 0u;
             for (auto& ly : layers) {
                 if (ly.gdn_cst) memset([ly.gdn_cst contents], 0, [ly.gdn_cst length]);
                 if (ly.gdn_sst) memset([ly.gdn_sst contents], 0, [ly.gdn_sst length]);
@@ -16378,7 +16620,7 @@ kernel void be_m5_qmm_nax_64x64(
         auto lookup_prefix_lcp = [&](const std::vector<int32_t>& seq, uint32_t& out_hit, double& out_load_ms, const char*& out_tier) {
             out_hit = 0u; out_load_ms = 0.0; out_tier = "COLD";
             if (seq.size() <= 1u || (!use_ram_cache && !has_scache)) return;
-            const uint64_t eff_tag = model_tag ^ (vit.cur_media_hash * 0x9E3779B97F4A7C15ULL);
+            const uint64_t eff_tag = model_tag ^ (vit.cur_media_hash * 0x9E3779B97F4A7C15ULL) ^ (audio_tower.cur_media_hash * 0xBF58476D1CE4E5B9ULL);
             auto tl0 = std::chrono::steady_clock::now();
             const BeMetalRamPfxEntry* ram_e = use_ram_cache ? ram_cache.find_lcp(eff_tag, seq.data(), seq.size()) : nullptr;
             uint32_t ram_k = ram_e ? (uint32_t)ram_e->tokens.size() : 0u;
@@ -16428,7 +16670,7 @@ kernel void be_m5_qmm_nax_64x64(
         auto save_prefix_checkpoint = [&](const int32_t* toks, uint32_t n_tok, uint64_t parent_h, double& out_save_ms) -> uint64_t {
             out_save_ms = 0.0;
             if (n_tok == 0u || (!use_ram_cache && !has_scache)) return 0ULL;
-            const uint64_t eff_tag = model_tag ^ (vit.cur_media_hash * 0x9E3779B97F4A7C15ULL);
+            const uint64_t eff_tag = model_tag ^ (vit.cur_media_hash * 0x9E3779B97F4A7C15ULL) ^ (audio_tower.cur_media_hash * 0xBF58476D1CE4E5B9ULL);
             auto ts0 = std::chrono::steady_clock::now();
             uint64_t lo = 0, hi = 0;
             be_ssd_hash_tokens_128(toks, n_tok, eff_tag, &lo, &hi);
@@ -16446,6 +16688,118 @@ kernel void be_m5_qmm_nax_64x64(
             out_save_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
             return k_hash;
         };
+
+        if (audio_cache_test) {
+            if (!audio_tower.loaded) {
+                fprintf(stderr, "METAL_AUDIO_GATE ERROR: no gemma4_audio tower loaded in %s\n", model_dir.c_str());
+                if (has_scache) be_ssd_cache_free(&scache);
+                return 1;
+            }
+            const uint32_t n_samp = 25600u; /* 1.6s @ 16 kHz -> 160 mel frames -> 40 audio soft tokens! */
+            std::vector<float> wavA(n_samp), wavB(n_samp);
+            for (uint32_t i = 0u; i < n_samp; ++i) {
+                float t = (float)i / 16000.0f;
+                float env = 0.5f - 0.5f * cosf(2.0f * (float)M_PI * (float)i / (float)n_samp);
+                wavA[i] = env * (0.40f * sinf(2.0f * (float)M_PI * 220.0f * t) + 0.25f * sinf(2.0f * (float)M_PI * 660.0f * t) + 0.15f * sinf(2.0f * (float)M_PI * 1320.0f * t));
+                wavB[i] = env * (0.35f * sinf(2.0f * (float)M_PI * 440.0f * t) + 0.30f * sinf(2.0f * (float)M_PI * 1100.0f * t) + 0.20f * sinf(2.0f * (float)M_PI * 2400.0f * t));
+            }
+            double enc_a_ms = 0.0, enc_b_ms = 0.0;
+            uint32_t mel_a = 0u, mel_b = 0u;
+            float mean_a = 0.0f, std_a = 0.0f, mean_b = 0.0f, std_b = 0.0f;
+            if (!audio_tower.encode_pcm_16k(dev, queue, wavA, enc_a_ms, mel_a, mean_a, std_a)) {
+                fprintf(stderr, "METAL_AUDIO_GATE wavA encode non-finite\n"); return 1;
+            }
+            uint64_t hash_a = audio_tower.cur_media_hash;
+            std::vector<int32_t> aud_prompt;
+            aud_prompt.push_back(2); /* BOS */
+            if (audio_start_tok >= 0 && (uint32_t)audio_start_tok < V) aud_prompt.push_back(audio_start_tok);
+            for (uint32_t i = 0u; i < audio_tower.cur_aud_tokens; ++i) aud_prompt.push_back(audio_tower.audio_token_id);
+            if (audio_end_tok >= 0 && (uint32_t)audio_end_tok < V) aud_prompt.push_back(audio_end_tok);
+            const int32_t q_tail[6] = { 100, 200, 300, 400, 500, 600 };
+            for (int32_t qt : q_tail) aud_prompt.push_back(qt);
+            auto run_aud_turn = [&](const std::vector<int32_t>& seq, uint32_t& out_hit, const char*& out_tier,
+                                    double& out_ttft_ms, bool save_pfx, std::vector<int32_t>& out_toks) {
+                reset_model_state(true);
+                double lms = 0.0, sms = 0.0;
+                lookup_prefix_lcp(seq, out_hit, lms, out_tier);
+                uint32_t seen_a = 0u;
+                for (uint32_t i = 0u; i < out_hit; ++i) if (seq[i] == audio_tower.audio_token_id) ++seen_a;
+                audio_tower.cur_aud_cursor = seen_a;
+                auto tp0 = std::chrono::steady_clock::now();
+                int32_t t0 = 0;
+                if (save_pfx && out_hit + 1u < seq.size()) {
+                    uint32_t rem = (uint32_t)(seq.size() - 1u - out_hit), cur = out_hit;
+                    while (rem > 0u) {
+                        uint32_t ch = std::min(rem, max_m);
+                        (void)step_multi(seq.data() + cur, ch, cur, false, nullptr, false);
+                        cur += ch; rem -= ch;
+                    }
+                    (void)save_prefix_checkpoint(seq.data(), (uint32_t)(seq.size() - 1u), 0ULL, sms);
+                    t0 = step_multi(seq.data() + seq.size() - 1u, 1u, (uint32_t)(seq.size() - 1u), false, nullptr, true);
+                } else {
+                    uint32_t rem = (uint32_t)(seq.size() - out_hit), cur = out_hit;
+                    while (rem > 0u) {
+                        uint32_t ch = std::min(rem, max_m);
+                        t0 = step_multi(seq.data() + cur, ch, cur, false, nullptr, ch == rem);
+                        cur += ch; rem -= ch;
+                    }
+                }
+                out_ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+                out_toks.clear(); out_toks.push_back(t0);
+                uint32_t p = (uint32_t)seq.size();
+                while (out_toks.size() < gen_n) { t0 = step(&t0, 1u, p++); out_toks.push_back(t0); }
+            };
+            uint32_t hit_a0 = 0, hit_a1 = 0, hit_b0 = 0;
+            const char *tier_a0 = "", *tier_a1 = "", *tier_b0 = "";
+            double ttft_a0 = 0.0, ttft_a1 = 0.0, ttft_b0 = 0.0;
+            std::vector<int32_t> out_a0, out_a1, out_b0;
+            run_aud_turn(aud_prompt, hit_a0, tier_a0, ttft_a0, true,  out_a0);
+            run_aud_turn(aud_prompt, hit_a1, tier_a1, ttft_a1, false, out_a1);
+            bool same_aud_ok = (hit_a1 == aud_prompt.size() - 1u) && (out_a0 == out_a1);
+
+            if (!audio_tower.encode_pcm_16k(dev, queue, wavB, enc_b_ms, mel_b, mean_b, std_b)) {
+                fprintf(stderr, "METAL_AUDIO_GATE wavB encode non-finite\n"); return 1;
+            }
+            uint64_t hash_b = audio_tower.cur_media_hash;
+            run_aud_turn(aud_prompt, hit_b0, tier_b0, ttft_b0, true, out_b0);
+            bool diff_isolated = (hash_a != hash_b) && (hit_b0 == 0u);
+            bool diff_changed  = (out_a0 != out_b0);
+            printf("METAL_AUDIO_GATE enc_a=%.2fms enc_b=%.2fms mel=%u aud_toks=%u mean_a=%.4f std_a=%.4f mean_b=%.4f std_b=%.4f "
+                   "ttft_cold=%.2fms ttft_hit=%.2fms same_aud_hit=%u same_aud_parity=%s diff_aud_isolated=%s diff_aud_out_changed=%s\n",
+                   enc_a_ms, enc_b_ms, mel_a, audio_tower.cur_aud_tokens, mean_a, std_a, mean_b, std_b,
+                   ttft_a0, ttft_a1, hit_a1, same_aud_ok ? "PASS" : "FAIL",
+                   diff_isolated ? "PASS" : "FAIL", diff_changed ? "YES" : "NO");
+            if (has_scache) be_ssd_cache_free(&scache);
+            return (same_aud_ok && diff_isolated && diff_changed) ? 0 : 1;
+        }
+        if (!audio_path.empty()) {
+            if (!audio_tower.loaded) {
+                fprintf(stderr, "METAL_AUDIO ERROR: --audio given but no gemma4_audio tower in %s\n", model_dir.c_str());
+                if (has_scache) be_ssd_cache_free(&scache);
+                return 1;
+            }
+            double a_ms = 0.0; uint32_t a_samp = 0u, a_mel = 0u; float a_mean = 0.0f, a_std = 0.0f;
+            if (!audio_tower.encode_wav_file(dev, queue, audio_path.c_str(), a_ms, a_samp, a_mel, a_mean, a_std)) {
+                fprintf(stderr, "METAL_AUDIO ERROR: failed to decode/encode WAV %s\n", audio_path.c_str());
+                if (has_scache) be_ssd_cache_free(&scache);
+                return 1;
+            }
+            printf("METAL_AUDIO_ENCODED wav=%s samples=%u mel_frames=%u aud_toks=%u ms=%.2f rtfx=%.1f mean=%.4f std=%.4f hash=%016llx\n",
+                   audio_path.c_str(), a_samp, a_mel, audio_tower.cur_aud_tokens, a_ms,
+                   (a_ms > 0.0) ? (((double)a_samp / 16000.0) / (a_ms / 1000.0)) : 0.0,
+                   a_mean, a_std, (unsigned long long)audio_tower.cur_media_hash);
+            bool has_aud_tok = false;
+            for (int32_t t : prompt) if (t == audio_tower.audio_token_id) { has_aud_tok = true; break; }
+            if (!has_aud_tok) {
+                std::vector<int32_t> merged;
+                merged.reserve(prompt.size() + audio_tower.cur_aud_tokens + 2u);
+                if (audio_start_tok >= 0 && (uint32_t)audio_start_tok < V) merged.push_back(audio_start_tok);
+                for (uint32_t i = 0u; i < audio_tower.cur_aud_tokens; ++i) merged.push_back(audio_tower.audio_token_id);
+                if (audio_end_tok >= 0 && (uint32_t)audio_end_tok < V) merged.push_back(audio_end_tok);
+                merged.insert(merged.end(), prompt.begin(), prompt.end());
+                prompt.swap(merged);
+            }
+        }
 
         if (vl_cache_test) {
             if (!vit.loaded) {
@@ -16647,6 +17001,82 @@ kernel void be_m5_qmm_nax_64x64(
             }
             if (has_scache) be_ssd_cache_free(&scache);
             return 0;
+        }
+
+        if (run_mode != "generate") {
+            /* Wave 11C-2: Causal LLM Embedding / Cross-Encoder Reranking / Guardrail Classification across ALL 31+ Codecs! */
+            reset_model_state(true);
+            auto t_m0 = std::chrono::steady_clock::now();
+            std::vector<float> emb_vec(H, 0.0f);
+            const bool is_emb = (run_mode == "embed");
+            uint32_t rem = (uint32_t)prompt.size(), cur = 0u;
+            while (rem > 0u) {
+                uint32_t chunk = std::min(rem, max_m);
+                bool is_last = (chunk == rem);
+                (void)step_multi(prompt.data() + cur, chunk, cur, false, nullptr, is_last,
+                                 nullptr, nil, 0, nil, 0, false, false, false, false,
+                                 nullptr, nullptr, nullptr, 0u,
+                                 (is_last && is_emb) ? emb_vec.data() : nullptr,
+                                 is_last && is_emb);
+                cur += chunk; rem -= chunk;
+            }
+            double mode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_m0).count();
+            if (is_emb) {
+                double n2 = 0.0;
+                uint32_t nfin = 0u;
+                for (uint32_t i = 0u; i < H; ++i) {
+                    if (std::isfinite(emb_vec[i])) { ++nfin; n2 += (double)emb_vec[i] * (double)emb_vec[i]; }
+                }
+                float norm = (float)sqrt(n2);
+                if (norm > 0.0f) for (uint32_t i = 0u; i < H; ++i) emb_vec[i] /= norm;
+                printf("METAL_LLM_EMBED mode=embed prompt=%zu dim=%u ms=%.2f tok_s=%.1f raw_norm=%.6f finite=%u/%u v0=%.6f v1=%.6f v2=%.6f v3=%.6f\n",
+                       prompt.size(), H, mode_ms, (mode_ms > 0.0) ? ((double)prompt.size() / (mode_ms / 1000.0)) : 0.0,
+                       norm, nfin, H,
+                       H > 0 ? emb_vec[0] : 0.0f, H > 1 ? emb_vec[1] : 0.0f,
+                       H > 2 ? emb_vec[2] : 0.0f, H > 3 ? emb_vec[3] : 0.0f);
+                if (has_scache) be_ssd_cache_free(&scache);
+                return (nfin == H && norm > 0.0f) ? 0 : 1;
+            }
+            const float* lf = (const float*)[b_log contents];
+            if (run_mode == "rerank") {
+                if (yes_tok_id < 0 || (uint32_t)yes_tok_id >= V || no_tok_id < 0 || (uint32_t)no_tok_id >= V) {
+                    fprintf(stderr, "METAL_LLM_RERANK invalid yes_id=%d / no_id=%d for V=%u\n", yes_tok_id, no_tok_id, V);
+                    if (has_scache) be_ssd_cache_free(&scache);
+                    return 2;
+                }
+                float yl = lf[yes_tok_id], nl = lf[no_tok_id];
+                double d = (double)yl - (double)nl;
+                double prob = (d >= 0.0) ? (1.0 / (1.0 + exp(-d))) : (exp(d) / (1.0 + exp(d)));
+                printf("METAL_LLM_RERANK mode=rerank prompt=%zu ms=%.2f tok_s=%.1f yes_id=%d no_id=%d yes_logit=%.6f no_logit=%.6f prob=%.6f\n",
+                       prompt.size(), mode_ms, (mode_ms > 0.0) ? ((double)prompt.size() / (mode_ms / 1000.0)) : 0.0,
+                       yes_tok_id, no_tok_id, yl, nl, prob);
+                if (has_scache) be_ssd_cache_free(&scache);
+                return (std::isfinite(yl) && std::isfinite(nl)) ? 0 : 1;
+            }
+            /* --mode classify: top-5 vocabulary probabilities */
+            float mx = -1e30f;
+            for (uint32_t i = 0u; i < V; ++i) if (std::isfinite(lf[i]) && lf[i] > mx) mx = lf[i];
+            double esum = 0.0;
+            for (uint32_t i = 0u; i < V; ++i) if (std::isfinite(lf[i])) esum += exp((double)lf[i] - (double)mx);
+            struct TopP { int32_t id; float logit; };
+            TopP top5[5];
+            for (int k = 0; k < 5; ++k) top5[k] = { -1, -1e30f };
+            for (uint32_t i = 0u; i < V; ++i) {
+                float v = lf[i];
+                if (!std::isfinite(v) || v <= top5[4].logit) continue;
+                int p = 4;
+                while (p > 0 && v > top5[p - 1].logit) { top5[p] = top5[p - 1]; --p; }
+                top5[p] = { (int32_t)i, v };
+            }
+            printf("METAL_LLM_CLASSIFY mode=classify prompt=%zu ms=%.2f tok_s=%.1f",
+                   prompt.size(), mode_ms, (mode_ms > 0.0) ? ((double)prompt.size() / (mode_ms / 1000.0)) : 0.0);
+            for (int k = 0; k < 5; ++k) {
+                double pr = (esum > 0.0 && top5[k].id >= 0) ? (exp((double)top5[k].logit - (double)mx) / esum) : 0.0;
+                printf(" top%d=%d:%.6f", k + 1, top5[k].id, pr);
+            }
+            printf("\n");
+            if (has_scache) be_ssd_cache_free(&scache);
+            return (esum > 0.0 && top5[0].id >= 0) ? 0 : 1;
         }
 
         uint32_t pfx_hit = 0;

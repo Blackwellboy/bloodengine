@@ -1,0 +1,1761 @@
+/*
+ * metal_tts.mm — Native Apple Silicon Metal Kokoro-82M 24 kHz Neural TTS Engine
+ *                (100% GPU-Resident ALBERT + AdaINResBlk1d + ISTFTNet Vocoder + AMX BiLSTM).
+ *
+ * Supports:
+ *   - mlx-community/Kokoro-82M-bf16 (kokoro-v1_0.safetensors + voices/<name>.safetensors)
+ *   - hexgrad/Kokoro-82M (safetensors + voices/<name>.safetensors)
+ *   - Built-in zero-dependency English G2P + direct IPA (/.../) input + voice blending ("af_heart+af_bella")
+ *   - 24 kHz mono PCM16 WAV file output (--out <file.wav>)
+ *   - Apple M5+ Metal 4.0 NAX (58 TFLOPS FP16) + Apple M1-M4 Metal 3.2 simdgroup_half8x8
+ *
+ * Build on macOS:
+ *   clang++ -std=c++17 -O3 -fobjc-arc -Wall -Wextra -Werror -Inative/common \
+ *     -framework Metal -framework Foundation -framework Accelerate \
+ *     native/metal/metal_tts.mm -o /tmp/be_metal_tts
+ *
+ * Copyright (c) 2026 Jinho Jang (jjang-ai)
+ * Licensed under the MIT License.
+ */
+#define ACCELERATE_NEW_LAPACK 1
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <Accelerate/Accelerate.h>
+#include "../common/be_parakeet_common.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+/* ============================================================================
+ * 1. Metal 3.2 Universal Kokoro-82M GPU Kernels (M1 -> M5, 0 B alloca)
+ * ============================================================================ */
+static const char* kMetalTtsMSL = R"MSL(
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+inline float tts_gelu(float x) {
+    float a = fabs(x * 0.7071067811865475f);
+    float t = 1.0f / (1.0f + 0.3275911f * a);
+    float p = (((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t);
+    float e = (x < 0.0f ? -1.0f : 1.0f) * (1.0f - p * metal::precise::exp(-a * a));
+    return 0.5f * x * (1.0f + e);
+}
+
+/* ---------- 32x32 Metal 3.2 simdgroup_half8x8 GEMM (9.73 KiB TG SRAM) ---------- */
+struct TtsLinP { uint M; uint N; uint K; uint has_bias; uint act; float res_scale; };
+kernel void be_tts_linear_f16_sg(
+    device const half *w [[buffer(0)]],
+    device const float *b [[buffer(1)]],
+    device const float *x [[buffer(2)]],
+    device float *y [[buffer(3)]],
+    constant TtsLinP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint m0 = tgid.y * 32u, n0 = tgid.x * 32u;
+    if (m0 >= p.M || n0 >= p.N) return;
+    threadgroup half  sA[32][40];
+    threadgroup half  sB[32][40];
+    threadgroup float sC[32][36];
+    uint sg_r = (sg >> 1u) * 16u, sg_c = (sg & 1u) * 16u;
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
+        for (uint idx = tid * 2u; idx < 1024u; idx += 256u) {
+            uint r = idx >> 5u, c = idx & 31u;
+            uint gm = m0 + r, gn = n0 + r, gk = k0 + c;
+            if (gm < p.M && gk + 1u < p.K) {
+                float2 xv = *(device const float2 *)(x + ulong(gm) * p.K + gk);
+                sA[r][c]      = half(clamp(xv.x, -65504.0f, 65504.0f));
+                sA[r][c + 1u] = half(clamp(xv.y, -65504.0f, 65504.0f));
+            } else {
+                sA[r][c]      = (gm < p.M && gk < p.K) ? half(clamp(x[ulong(gm) * p.K + gk], -65504.0f, 65504.0f)) : half(0);
+                sA[r][c + 1u] = (gm < p.M && gk + 1u < p.K) ? half(clamp(x[ulong(gm) * p.K + gk + 1u], -65504.0f, 65504.0f)) : half(0);
+            }
+            if (gn < p.N && gk + 1u < p.K) {
+                half2 wv = *(device const half2 *)(w + ulong(gn) * p.K + gk);
+                sB[r][c]      = wv.x;
+                sB[r][c + 1u] = wv.y;
+            } else {
+                sB[r][c]      = (gn < p.N && gk < p.K) ? w[ulong(gn) * p.K + gk] : half(0);
+                sB[r][c + 1u] = (gn < p.N && gk + 1u < p.K) ? w[ulong(gn) * p.K + gk + 1u] : half(0);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, &sA[sg_r][kk], 40);
+            simdgroup_load(a1, &sA[sg_r + 8u][kk], 40);
+            simdgroup_load(b0, &sB[sg_c][kk], 40, ulong2(0, 0), true);
+            simdgroup_load(b1, &sB[sg_c + 8u][kk], 40, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(c00, a0, b0, c00);
+            simdgroup_multiply_accumulate(c01, a0, b1, c01);
+            simdgroup_multiply_accumulate(c10, a1, b0, c10);
+            simdgroup_multiply_accumulate(c11, a1, b1, c11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    simdgroup_store(c00, &sC[sg_r][sg_c], 36);
+    simdgroup_store(c01, &sC[sg_r][sg_c + 8u], 36);
+    simdgroup_store(c10, &sC[sg_r + 8u][sg_c], 36);
+    simdgroup_store(c11, &sC[sg_r + 8u][sg_c + 8u], 36);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < 1024u; idx += 128u) {
+        uint r = idx >> 5u, c = idx & 31u;
+        uint gm = m0 + r, gn = n0 + c;
+        if (gm < p.M && gn < p.N) {
+            float s = sC[r][c] + ((p.has_bias != 0u) ? b[gn] : 0.0f);
+            if (p.act == 1u) s = tts_gelu(s);
+            if (p.res_scale > 0.0f) y[ulong(gm) * p.N + gn] += p.res_scale * s;
+            else y[ulong(gm) * p.N + gn] = s;
+        }
+    }
+}
+
+/* ---------- LayerNorm + Optional Pre-Add Residual + Optional LeakyReLU ---------- */
+struct TtsLnP { uint M; uint D; float eps; uint add_res; float leaky; };
+kernel void be_tts_layernorm(
+    device const float *x [[buffer(0)]],
+    device const float *res [[buffer(1)]],
+    device const float *w [[buffer(2)]],
+    device const float *b [[buffer(3)]],
+    device float *y [[buffer(4)]],
+    constant TtsLnP &p [[buffer(5)]],
+    uint m [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (m >= p.M) return;
+    threadgroup float sm0[8], sm1[8];
+    device const float *xm = x + ulong(m) * p.D;
+    device const float *rm = res + ulong(m) * p.D;
+    device float *ym = y + ulong(m) * p.D;
+    float s1 = 0.0f;
+    for (uint i = tid; i < p.D; i += 256u) s1 += xm[i] + ((p.add_res != 0u) ? rm[i] : 0.0f);
+    s1 = simd_sum(s1);
+    if (lane == 0u) sm0[sg] = s1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sm0[lane] : 0.0f);
+        if (lane == 0u) sm0[0] = tot / float(p.D);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = sm0[0], s2 = 0.0f;
+    for (uint i = tid; i < p.D; i += 256u) {
+        float d = (xm[i] + ((p.add_res != 0u) ? rm[i] : 0.0f)) - mean;
+        s2 = fma(d, d, s2);
+    }
+    s2 = simd_sum(s2);
+    if (lane == 0u) sm1[sg] = s2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sm1[lane] : 0.0f);
+        if (lane == 0u) sm1[0] = rsqrt(tot / float(p.D) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = sm1[0];
+    for (uint i = tid; i < p.D; i += 256u) {
+        float v = xm[i] + ((p.add_res != 0u) ? rm[i] : 0.0f);
+        float o = fma((v - mean) * inv, w[i], b[i]);
+        if (p.leaky > 0.0f && o < 0.0f) o *= p.leaky;
+        ym[i] = o;
+    }
+}
+
+/* ---------- ALBERT Bidirectional SDPA (Hd <= 128) ---------- */
+struct TtsSdpaP { uint S; uint H; uint Hd; float scale; };
+kernel void be_tts_sdpa(
+    device const float *q [[buffer(0)]],
+    device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant TtsSdpaP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint h = tgid.x, tq = tgid.y;
+    if (h >= p.H || tq >= p.S) return;
+    uint D = p.H * p.Hd;
+    device const float *qh = q + ulong(tq) * D + h * p.Hd;
+    float q0 = (lane        < p.Hd) ? qh[lane]       : 0.0f;
+    float q1 = (lane + 32u  < p.Hd) ? qh[lane + 32u] : 0.0f;
+    float q2 = (lane + 64u  < p.Hd) ? qh[lane + 64u] : 0.0f;
+    float q3 = (lane + 96u  < p.Hd) ? qh[lane + 96u] : 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float m_max = -INFINITY, l_sum = 0.0f;
+    for (uint tk = 0u; tk < p.S; ++tk) {
+        device const float *kh = k + ulong(tk) * D + h * p.Hd;
+        float dot = 0.0f;
+        if (lane        < p.Hd) dot = fma(q0, kh[lane],       dot);
+        if (lane + 32u  < p.Hd) dot = fma(q1, kh[lane + 32u], dot);
+        if (lane + 64u  < p.Hd) dot = fma(q2, kh[lane + 64u], dot);
+        if (lane + 96u  < p.Hd) dot = fma(q3, kh[lane + 96u], dot);
+        float sc = simd_sum(dot) * p.scale;
+        float m_new = max(m_max, sc);
+        float alpha = (m_max == -INFINITY) ? 0.0f : metal::precise::exp(m_max - m_new);
+        float beta  = metal::precise::exp(sc - m_new);
+        l_sum = fma(l_sum, alpha, beta);
+        device const float *vh = v + ulong(tk) * D + h * p.Hd;
+        if (lane        < p.Hd) a0 = fma(a0, alpha, beta * vh[lane]);
+        if (lane + 32u  < p.Hd) a1 = fma(a1, alpha, beta * vh[lane + 32u]);
+        if (lane + 64u  < p.Hd) a2 = fma(a2, alpha, beta * vh[lane + 64u]);
+        if (lane + 96u  < p.Hd) a3 = fma(a3, alpha, beta * vh[lane + 96u]);
+        m_max = m_new;
+    }
+    float inv = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    device float *oh = out + ulong(tq) * D + h * p.Hd;
+    if (lane        < p.Hd) oh[lane]       = a0 * inv;
+    if (lane + 32u  < p.Hd) oh[lane + 32u] = a1 * inv;
+    if (lane + 64u  < p.Hd) oh[lane + 64u] = a2 * inv;
+    if (lane + 96u  < p.Hd) oh[lane + 96u] = a3 * inv;
+}
+
+/* ---------- GPU AdaIN1d (InstanceNorm1d over Time) + Fused LeakyReLU or Snake1D ---------- */
+struct TtsAdainP { uint T; uint C; uint gb_off; uint act_mode; /* 0=none, 1=leaky, 2=snake1d */ float slope; };
+kernel void be_tts_adain1d_act(
+    device const float *x [[buffer(0)]],
+    device const float *gb [[buffer(1)]],    /* packed [gamma[C], beta[C]] at gb_off */
+    device const float *alpha [[buffer(2)]], /* Snake1D alpha[C] (when act_mode==2) */
+    device float *out [[buffer(3)]],
+    constant TtsAdainP &p [[buffer(4)]],
+    uint ch [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (ch >= p.C) return;
+    threadgroup float sm0[8], sm1[8];
+    float s1 = 0.0f;
+    for (uint t = tid; t < p.T; t += 256u) s1 += x[ulong(t) * p.C + ch];
+    s1 = simd_sum(s1);
+    if (lane == 0u) sm0[sg] = s1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sm0[lane] : 0.0f);
+        if (lane == 0u) sm0[0] = tot / float(max(p.T, 1u));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = sm0[0], s2 = 0.0f;
+    for (uint t = tid; t < p.T; t += 256u) {
+        float d = x[ulong(t) * p.C + ch] - mean;
+        s2 = fma(d, d, s2);
+    }
+    s2 = simd_sum(s2);
+    if (lane == 0u) sm1[sg] = s2;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sm1[lane] : 0.0f);
+        if (lane == 0u) sm1[0] = rsqrt(tot / float(max(p.T, 1u)) + 1e-5f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = sm1[0];
+    float g = 1.0f + gb[p.gb_off + ch];
+    float b = gb[p.gb_off + p.C + ch];
+    float al = (p.act_mode == 2u) ? alpha[ch] : 1.0f;
+    float inv_al = (p.act_mode == 2u && fabs(al) > 1e-12f) ? (1.0f / al) : 0.0f;
+    for (uint t = tid; t < p.T; t += 256u) {
+        float v = fma((x[ulong(t) * p.C + ch] - mean) * inv, g, b);
+        if (p.act_mode == 1u) {
+            if (v < 0.0f) v *= p.slope;
+        } else if (p.act_mode == 2u) {
+            float sn = sin(al * v);
+            v += inv_al * (sn * sn);
+        }
+        out[ulong(t) * p.C + ch] = v;
+    }
+}
+
+/* ---------- Generic Dilated 1D Im2Col ([T_in, C_in] -> [T_out, C_in * K]) ---------- */
+struct TtsIm2ColP { uint T_in; uint C_in; uint T_out; uint K; uint stride; uint pad; uint dil; };
+kernel void be_tts_im2col_1d(
+    device const float *inp [[buffer(0)]],
+    device float *col [[buffer(1)]],
+    constant TtsIm2ColP &p [[buffer(2)]],
+    uint idx [[thread_position_in_grid]])
+{
+    uint ck = p.C_in * p.K;
+    uint tot = p.T_out * ck;
+    if (idx >= tot) return;
+    uint to = idx / ck;
+    uint rem = idx - to * ck;
+    uint ci = rem / p.K;
+    uint kk = rem - ci * p.K;
+    int ti = int(to * p.stride + kk * p.dil) - int(p.pad);
+    col[idx] = (ti >= 0 && uint(ti) < p.T_in) ? inp[ulong(ti) * p.C_in + ci] : 0.0f;
+}
+
+/* ---------- Lock-Free GPU ConvTranspose1d Col2Im Gather ([T_in, C_out*K] -> [T_out, C_out]) ---------- */
+struct TtsCol2ImP { uint T_in; uint T_out; uint C_out; uint K; uint stride; uint pad; };
+kernel void be_tts_col2im_t1d(
+    device const float *y_col [[buffer(0)]],
+    device const float *bias [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant TtsCol2ImP &p [[buffer(3)]],
+    uint idx [[thread_position_in_grid]])
+{
+    uint tot = p.T_out * p.C_out;
+    if (idx >= tot) return;
+    uint to = idx / p.C_out, co = idx - to * p.C_out;
+    int pos = int(to) + int(p.pad);
+    float acc = bias[co];
+    uint cols = p.C_out * p.K;
+    /* Find all (ti, k) such that ti * stride + k == pos */
+    int ti_min = max(0, (pos - int(p.K) + 1 + int(p.stride) - 1) / int(p.stride));
+    int ti_max = min(int(p.T_in) - 1, pos / int(p.stride));
+    for (int ti = ti_min; ti <= ti_max; ++ti) {
+        int k = pos - ti * int(p.stride);
+        if (k >= 0 && uint(k) < p.K) {
+            acc += y_col[ulong(ti) * cols + ulong(co) * p.K + uint(k)];
+        }
+    }
+    out[idx] = acc;
+}
+
+/* ---------- GPU Depthwise ConvTranspose1d (stride=2, pad=K/2, [T_in, C] -> [2*T_in, C]) ---------- */
+struct TtsDwT1dP { uint T_in; uint T_out; uint C; uint K; uint pad; };
+kernel void be_tts_dw_conv_t1d(
+    device const float *x [[buffer(0)]],
+    device const float *w [[buffer(1)]],
+    device const float *b [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant TtsDwT1dP &p [[buffer(4)]],
+    uint idx [[thread_position_in_grid]])
+{
+    uint tot = p.T_out * p.C;
+    if (idx >= tot) return;
+    uint to = idx / p.C, ch = idx - to * p.C;
+    int pos = int(to) + int(p.pad);
+    float acc = b[ch];
+    for (uint k = 0u; k < p.K; ++k) {
+        int rem = pos - int(k);
+        if (rem >= 0 && (rem & 1) == 0) {
+            uint ti = uint(rem >> 1);
+            if (ti < p.T_in) acc = fma(x[ulong(ti) * p.C + ch], w[ulong(ch) * p.K + k], acc);
+        }
+    }
+    out[idx] = acc;
+}
+
+/* ---------- Kokoro GPU Utility Kernel (LeakyReLU, ResAddScale, Up2x, ReflectPad1, ExpSin, Add) ---------- */
+struct TtsUtilP { uint N; uint D; uint mode; float scale; };
+kernel void be_tts_util(
+    device const float *a [[buffer(0)]],
+    device const float *b [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant TtsUtilP &p [[buffer(3)]],
+    uint idx [[thread_position_in_grid]])
+{
+    if (idx >= p.N) return;
+    if (p.mode == 0u) { /* LeakyReLU */
+        float v = a[idx]; out[idx] = (v < 0.0f) ? (v * p.scale) : v;
+    } else if (p.mode == 1u) { /* (a + b) * scale */
+        out[idx] = (a[idx] + b[idx]) * p.scale;
+    } else if (p.mode == 2u) { /* Nearest-neighbor 2x time upsample: [T, D] -> [2*T, D] */
+        uint t2 = idx / p.D, d = idx - t2 * p.D;
+        out[idx] = a[ulong(t2 >> 1u) * p.D + d];
+    } else if (p.mode == 3u) { /* ReflectionPad1d((1, 0)): prepend row 1 before row 0 */
+        uint t = idx / p.D, d = idx - t * p.D;
+        uint src_t = (t == 0u) ? 1u : (t - 1u);
+        out[idx] = a[ulong(src_t) * p.D + d];
+    } else if (p.mode == 4u) { /* ISTFTNet post: [0..D-1]=exp(clamp(x,-20,20)), [D..2D-1]=sin(x) */
+        uint row = idx / (2u * p.D), c = idx - row * (2u * p.D);
+        float v = a[idx];
+        out[idx] = (c < p.D) ? metal::precise::exp(clamp(v, -20.0f, 20.0f)) : sin(v);
+    } else if (p.mode == 5u) { /* a + b * scale */
+        out[idx] = fma(b[idx], p.scale, a[idx]);
+    }
+}
+
+/* ---------- GPU 20-pt Centered Forward STFT (Harmonic Source -> [T_stft, 22]) ---------- */
+struct TtsStftP { uint N; uint T_stft; uint n_fft; uint hop; uint n_bins; };
+kernel void be_tts_stft_cat(
+    device const float *sig [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant TtsStftP &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint k = gid.x, f = gid.y;
+    if (k >= p.n_bins || f >= p.T_stft) return;
+    int pad = int(p.n_fft >> 1u);
+    int n_i = int(p.N);
+    float re = 0.0f, im = 0.0f;
+    float inv_nfft = 1.0f / float(p.n_fft);
+    for (uint i = 0u; i < p.n_fft; ++i) {
+        int at = int(f * p.hop + i) - pad;
+        int idx = (at < 0) ? min(-at, max(n_i - 1, 0))
+                : ((at >= n_i) ? max(0, min(2 * n_i - 2 - at, n_i - 1)) : at);
+        float w = 0.5f - 0.5f * cos(6.28318530718f * float(i) * inv_nfft);
+        float v = sig[idx] * w;
+        float ang = 6.28318530718f * float(k * i) * inv_nfft;
+        re = fma(v, cos(ang), re);
+        im = fma(-v, sin(ang), im);
+    }
+    ulong dst = ulong(f) * (2u * p.n_bins);
+    out[dst + k]            = sqrt(fma(re, re, im * im));
+    out[dst + p.n_bins + k] = atan2(im, re);
+}
+
+/* ---------- GPU Centered Hann Overlap-Add Inverse STFT ([T_stft, 22] -> [N_out] 24kHz PCM) ---------- */
+kernel void be_tts_istft_ola(
+    device const float *sp [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant TtsStftP &p [[buffer(2)]],
+    uint s [[thread_position_in_grid]])
+{
+    if (s >= p.N) return;
+    int pad = int(p.n_fft >> 1u);
+    int pos = int(s) + pad;
+    float inv_nfft = 1.0f / float(p.n_fft);
+    int f_min = max(0, (pos - int(p.n_fft) + 1 + int(p.hop) - 1) / int(p.hop));
+    int f_max = min(int(p.T_stft) - 1, pos / int(p.hop));
+    float y_acc = 0.0f, w_acc = 0.0f;
+    uint up = ((p.n_fft & 1u) == 0u) ? (p.n_bins - 1u) : p.n_bins;
+    for (int f = f_min; f <= f_max; ++f) {
+        uint n = uint(pos - f * int(p.hop));
+        if (n >= p.n_fft) continue;
+        device const float *row = sp + ulong(f) * (2u * p.n_bins);
+        float sm = row[0] * cos(row[p.n_bins]);
+        if ((p.n_fft & 1u) == 0u) {
+            float nyq = row[p.n_bins - 1u] * cos(row[2u * p.n_bins - 1u]);
+            sm += ((n & 1u) ? -nyq : nyq);
+        }
+        for (uint k = 1u; k < up; ++k) {
+            float mag = row[k], ph = row[p.n_bins + k];
+            float ang = 6.28318530718f * float(k * n) * inv_nfft;
+            sm += 2.0f * mag * cos(ph + ang);
+        }
+        float w = 0.5f - 0.5f * cos(6.28318530718f * float(n) * inv_nfft);
+        y_acc = fma(sm * inv_nfft, w, y_acc);
+        w_acc = fma(w, w, w_acc);
+    }
+    out[s] = (w_acc > 1e-8f) ? (y_acc / w_acc) : 0.0f;
+}
+
+/* ---------- GPU Parallel Harmonic SineGen + Linear Merge + Tanh ---------- */
+struct TtsSineP { uint f0_len; uint n_samp; uint up_scale; uint hdim; float bias; };
+kernel void be_tts_sinegen(
+    device const float *f0 [[buffer(0)]],
+    device const float *ph_low [[buffer(1)]],
+    device const float *lin_w [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant TtsSineP &p [[buffer(4)]],
+    uint s [[thread_position_in_grid]])
+{
+    if (s >= p.n_samp) return;
+    float f0v = f0[s / p.up_scale];
+    float uv = (f0v > 10.0f) ? 1.0f : 0.0f;
+    float namp = uv * 0.003f + (1.0f - uv) * (0.1f / 3.0f);
+    float sr_r = float(p.f0_len) / float(max(p.n_samp, 1u));
+    float pos = clamp((float(s) + 0.5f) * sr_r - 0.5f, 0.0f, float(max(p.f0_len, 1u) - 1u));
+    uint i0 = uint(floor(pos));
+    uint i1 = min(i0 + 1u, max(p.f0_len, 1u) - 1u);
+    float fr = pos - float(i0);
+    float acc = p.bias;
+    for (uint h = 0u; h < p.hdim; ++h) {
+        float ph = mix(ph_low[ulong(i0) * p.hdim + h], ph_low[ulong(i1) * p.hdim + h], fr);
+        /* Fast deterministic stateless Box-Muller noise per (s, h) */
+        uint seed = (s * 747796405u + h * 2891336453u + 277803737u);
+        uint z1 = ((seed >> ((seed >> 28u) + 4u)) ^ seed) * 277803737u;
+        z1 = (z1 >> 22u) ^ z1;
+        uint z2 = z1 * 747796405u + 2891336453u;
+        z2 = ((z2 >> ((z2 >> 28u) + 4u)) ^ z2) * 277803737u;
+        z2 = (z2 >> 22u) ^ z2;
+        float u1 = max(float(z1) * (1.0f / 4294967296.0f), 1e-6f);
+        float u2 = float(z2) * (1.0f / 4294967296.0f);
+        float g = sqrt(-2.0f * log(u1)) * cos(6.28318530718f * u2);
+        float val = sin(ph) * 0.1f * uv + g * namp;
+        acc = fma(val, lin_w[h], acc);
+    }
+    out[s] = tanh(acc);
+}
+
+/* ---------- GPU Row Concatenation (up to 4 channel groups) ---------- */
+struct TtsCatP { uint rows; uint c0; uint c1; uint c2; uint c3; uint tot; };
+kernel void be_tts_concat4(
+    device const float *b0 [[buffer(0)]],
+    device const float *b1 [[buffer(1)]],
+    device const float *b2 [[buffer(2)]],
+    device const float *b3 [[buffer(3)]],
+    device float *out [[buffer(4)]],
+    constant TtsCatP &p [[buffer(5)]],
+    uint idx [[thread_position_in_grid]])
+{
+    if (idx >= p.rows * p.tot) return;
+    uint r = idx / p.tot, c = idx - r * p.tot;
+    float v = 0.0f;
+    if (c < p.c0) v = b0[ulong(r) * p.c0 + c];
+    else if (c < p.c0 + p.c1) v = b1[ulong(r) * p.c1 + (c - p.c0)];
+    else if (c < p.c0 + p.c1 + p.c2) v = b2[ulong(r) * p.c2 + (c - p.c0 - p.c1)];
+    else v = b3[ulong(r) * p.c3 + (c - p.c0 - p.c1 - p.c2)];
+    out[idx] = v;
+}
+)MSL";
+
+/* ============================================================================
+ * 2. Metal 4.0 M5 NAX 58 TFLOPS FP16 Kernel for Kokoro-82M
+ * ============================================================================ */
+static const char* kMetalTtsNaxMSL = R"MSL(
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+inline float nax_gelu(float x) {
+    float a = fabs(x * 0.7071067811865475f);
+    float t = 1.0f / (1.0f + 0.3275911f * a);
+    float p = (((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t);
+    float e = (x < 0.0f ? -1.0f : 1.0f) * (1.0f - p * metal::precise::exp(-a * a));
+    return 0.5f * x * (1.0f + e);
+}
+
+kernel void be_tts_nax_f32_to_f16(
+    device const float *src [[buffer(0)]],
+    device half *dst [[buffer(1)]],
+    constant uint &n [[buffer(2)]],
+    uint idx [[thread_position_in_grid]])
+{
+    uint i4 = idx << 2u;
+    if (i4 + 3u < n) {
+        float4 v = clamp(*(device const float4 *)(src + i4), float4(-65504.0f), float4(65504.0f));
+        *(device half4 *)(dst + i4) = half4(v);
+    } else {
+        for (uint j = 0u; j < 4u && (i4 + j) < n; ++j) dst[i4 + j] = half(clamp(src[i4 + j], -65504.0f, 65504.0f));
+    }
+}
+
+struct TtsNaxLinP { uint M; uint N; uint K; uint has_bias; uint act; float res_scale; };
+kernel void be_tts_nax_f16_64x128(
+    device half *A [[buffer(0)]],
+    device half *B [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *C [[buffer(3)]],
+    constant TtsNaxLinP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]])
+{
+    uint y_col = tgid.x * 128u, y_row = tgid.y * 64u;
+    if (y_row >= p.M || y_col >= p.N) return;
+    uint rows = min(64u, p.M - y_row);
+    uint cols = min(128u, p.N - y_col);
+    constexpr auto desc = matmul2d_descriptor(
+        64, 128, static_cast<int>(dynamic_extent), false, true, true,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    using dev_h_t = tensor<device half, dextents<int, 2>, tensor_inline>;
+    dev_h_t tA(A + ulong(y_row) * p.K, dextents<int, 2>(int(p.K), int(rows)), array<int, 2>{1, int(p.K)});
+    dev_h_t tB(B + ulong(y_col) * p.K, dextents<int, 2>(int(p.K), int(cols)), array<int, 2>{1, int(p.K)});
+    auto ct = op.get_destination_cooperative_tensor<dev_h_t, dev_h_t, float>();
+    op.run(tA, tB, ct);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
+        if (ct.is_valid_element(i)) {
+            auto idx = ct.get_multidimensional_index(i);
+            uint lr = uint(idx[1]), lc = uint(idx[0]);
+            if (lr < rows && lc < cols) {
+                uint gm = y_row + lr, gn = y_col + lc;
+                float v = ct[i] + ((p.has_bias != 0u) ? bias[gn] : 0.0f);
+                if (p.act == 1u) v = nax_gelu(v);
+                if (p.res_scale > 0.0f) C[ulong(gm) * p.N + gn] += p.res_scale * v;
+                else C[ulong(gm) * p.N + gn] = v;
+            }
+        }
+    }
+}
+)MSL";
+
+/* ============================================================================
+ * 3. Metal TTS Context & GPU Helpers
+ * ============================================================================ */
+struct TtsLin { id<MTLBuffer> w = nil, b = nil; uint32_t N = 0, K = 0; };
+struct TtsConv1d { TtsLin lin; uint32_t c_in = 0, c_out = 0, K = 1, stride = 1, pad = 0, dil = 1; };
+struct TtsConvT1d { TtsLin lin; id<MTLBuffer> bias = nil; uint32_t c_in = 0, c_out = 0, K = 1, stride = 1, pad = 0; };
+struct TtsDwConvT1d { id<MTLBuffer> w = nil, b = nil; uint32_t C = 0, K = 3; };
+
+struct CpuLin {
+    std::vector<float> w, b;
+    uint32_t out_d = 0, in_d = 0;
+    std::vector<float> fwd_vec(const float* x) const {
+        std::vector<float> o(out_d);
+        memcpy(o.data(), b.data(), out_d * 4);
+        cblas_sgemv(CblasRowMajor, CblasNoTrans, (int)out_d, (int)in_d, 1.0f, w.data(), (int)in_d, x, 1, 1.0f, o.data(), 1);
+        return o;
+    }
+    std::vector<float> fwd_rows(const float* x, uint32_t M) const {
+        std::vector<float> o((size_t)M * out_d);
+        for (uint32_t m = 0; m < M; ++m) memcpy(&o[(size_t)m * out_d], b.data(), out_d * 4);
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)M, (int)out_d, (int)in_d,
+                    1.0f, x, (int)in_d, w.data(), (int)in_d, 1.0f, o.data(), (int)out_d);
+        return o;
+    }
+};
+
+struct CpuBiLstm {
+    uint32_t in_d = 0, hid = 0;
+    std::vector<float> wih_f, whh_f, b_f, wih_r, whh_r, b_r;
+    std::vector<float> forward(const float* x, uint32_t T) const {
+        const uint32_t G = 4u * hid;
+        std::vector<float> gi_f((size_t)T * G), gi_r((size_t)T * G);
+        for (uint32_t t = 0; t < T; ++t) {
+            memcpy(&gi_f[(size_t)t * G], b_f.data(), G * 4);
+            memcpy(&gi_r[(size_t)t * G], b_r.data(), G * 4);
+        }
+        /* AMX BLAS batched input projection! */
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)T, (int)G, (int)in_d, 1.0f, x, (int)in_d, wih_f.data(), (int)in_d, 1.0f, gi_f.data(), (int)G);
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)T, (int)G, (int)in_d, 1.0f, x, (int)in_d, wih_r.data(), (int)in_d, 1.0f, gi_r.data(), (int)G);
+
+        std::vector<float> out((size_t)T * (2u * hid));
+        std::vector<float> h(hid, 0.0f), c(hid, 0.0f), gates(G);
+        for (uint32_t t = 0; t < T; ++t) {
+            memcpy(gates.data(), &gi_f[(size_t)t * G], G * 4);
+            cblas_sgemv(CblasRowMajor, CblasNoTrans, (int)G, (int)hid, 1.0f, whh_f.data(), (int)hid, h.data(), 1, 1.0f, gates.data(), 1);
+            for (uint32_t j = 0; j < hid; ++j) {
+                float gi = 1.0f / (1.0f + expf(-gates[j])), gf = 1.0f / (1.0f + expf(-gates[hid + j]));
+                float gg = tanhf(gates[2u * hid + j]),     go = 1.0f / (1.0f + expf(-gates[3u * hid + j]));
+                c[j] = gf * c[j] + gi * gg; h[j] = go * tanhf(c[j]);
+            }
+            memcpy(&out[(size_t)t * (2u * hid)], h.data(), hid * 4);
+        }
+        std::fill(h.begin(), h.end(), 0.0f); std::fill(c.begin(), c.end(), 0.0f);
+        for (int t = (int)T - 1; t >= 0; --t) {
+            memcpy(gates.data(), &gi_r[(size_t)t * G], G * 4);
+            cblas_sgemv(CblasRowMajor, CblasNoTrans, (int)G, (int)hid, 1.0f, whh_r.data(), (int)hid, h.data(), 1, 1.0f, gates.data(), 1);
+            for (uint32_t j = 0; j < hid; ++j) {
+                float gi = 1.0f / (1.0f + expf(-gates[j])), gf = 1.0f / (1.0f + expf(-gates[hid + j]));
+                float gg = tanhf(gates[2u * hid + j]),     go = 1.0f / (1.0f + expf(-gates[3u * hid + j]));
+                c[j] = gf * c[j] + gi * gg; h[j] = go * tanhf(c[j]);
+            }
+            memcpy(&out[(size_t)t * (2u * hid) + hid], h.data(), hid * 4);
+        }
+        return out;
+    }
+};
+
+struct MtlTtsCtx {
+    id<MTLDevice> dev = nil;
+    id<MTLCommandQueue> queue = nil;
+    id<MTLLibrary> lib = nil, lib4 = nil;
+    bool has_nax = false;
+    id<MTLComputePipelineState> p_lin, p_ln, p_sdpa, p_adain, p_im2c, p_c2im, p_dwt, p_util, p_cat4;
+    id<MTLComputePipelineState> p_stft, p_istft, p_sine;
+    id<MTLComputePipelineState> p_nax_f2h = nil, p_nax_f16 = nil;
+    id<MTLBuffer> dummy = nil, b_xh = nil;
+    size_t x_cap = 0;
+
+    bool init() {
+        dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return false;
+        queue = [dev newCommandQueue];
+        NSError* err = nil;
+        lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalTtsMSL]
+                                options:[[MTLCompileOptions alloc] init] error:&err];
+        if (!lib) { fprintf(stderr, "TTS MSL error: %s\n", [[err localizedDescription] UTF8String]); return false; }
+        auto mk = [&](const char* n) {
+            id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:n]];
+            return fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
+        };
+        p_lin   = mk("be_tts_linear_f16_sg");
+        p_ln    = mk("be_tts_layernorm");
+        p_sdpa  = mk("be_tts_sdpa");
+        p_adain = mk("be_tts_adain1d_act");
+        p_im2c  = mk("be_tts_im2col_1d");
+        p_c2im  = mk("be_tts_col2im_t1d");
+        p_dwt   = mk("be_tts_dw_conv_t1d");
+        p_util  = mk("be_tts_util");
+        p_cat4  = mk("be_tts_concat4");
+        p_stft  = mk("be_tts_stft_cat");
+        p_istft = mk("be_tts_istft_ola");
+        p_sine  = mk("be_tts_sinegen");
+        dummy   = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+
+        const char* no_nax = getenv("BE_EMULATE_NO_NAX");
+        if (!no_nax || atoi(no_nax) == 0) {
+            NSString* arch = nil;
+            if ([dev respondsToSelector:@selector(architecture)]) {
+                id aobj = [dev performSelector:@selector(architecture)];
+                if ([aobj respondsToSelector:@selector(name)]) arch = [aobj performSelector:@selector(name)];
+            }
+            if (arch && [arch hasPrefix:@"applegpu_g"]) {
+                int gen = atoi([arch UTF8String] + 10);
+                has_nax = (gen >= ([arch hasSuffix:@"p"] ? 18 : 17));
+            }
+            if (has_nax) {
+                MTLCompileOptions* o4 = [[MTLCompileOptions alloc] init];
+                o4.languageVersion = (MTLLanguageVersion)0x40000;
+                NSError* e4 = nil;
+                lib4 = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalTtsNaxMSL] options:o4 error:&e4];
+                if (lib4) {
+                    p_nax_f2h = [dev newComputePipelineStateWithFunction:[lib4 newFunctionWithName:@"be_tts_nax_f32_to_f16"] error:nil];
+                    p_nax_f16 = [dev newComputePipelineStateWithFunction:[lib4 newFunctionWithName:@"be_tts_nax_f16_64x128"] error:nil];
+                    if (!p_nax_f16) has_nax = false;
+                } else {
+                    fprintf(stderr, "[TTS-NAX] Metal 4.0 compile failed: %s\n", e4 ? [[e4 localizedDescription] UTF8String] : "unknown");
+                    has_nax = false;
+                }
+            }
+        }
+        return (p_lin != nil && p_adain != nil && p_c2im != nil);
+    }
+
+    void ensure_x(size_t elems) {
+        if (elems > x_cap) {
+            x_cap = elems;
+            b_xh = [dev newBufferWithLength:x_cap * 2 options:MTLResourceStorageModeShared];
+        }
+    }
+
+    TtsLin make_lin(const std::vector<float>& w, const std::vector<float>* b, uint32_t N, uint32_t K, uint64_t& wt) {
+        TtsLin L; L.N = N; L.K = K;
+        L.w = [dev newBufferWithLength:(size_t)N * K * 2 options:MTLResourceStorageModeShared];
+        __fp16* d = (__fp16*)[L.w contents];
+        for (size_t i = 0; i < (size_t)N * K; ++i) d[i] = (__fp16)std::max(-65504.0f, std::min(65504.0f, w[i]));
+        wt += (size_t)N * K * 2;
+        if (b && !b->empty()) {
+            L.b = [dev newBufferWithBytes:b->data() length:b->size() * 4 options:MTLResourceStorageModeShared];
+            wt += b->size() * 4;
+        }
+        return L;
+    }
+
+    void enc_lin(id<MTLComputeCommandEncoder> enc, const TtsLin& L, id<MTLBuffer> xb, id<MTLBuffer> yb,
+                 uint32_t M, uint32_t act = 0u, float rsc = 0.0f)
+    {
+        struct { uint32_t M, N, K, hb, act; float rsc; } lp = { M, L.N, L.K, L.b ? 1u : 0u, act, rsc };
+        if (has_nax && M >= 32u && L.N >= 32u && L.K >= 64u && (L.K & 15u) == 0u) {
+            ensure_x((size_t)M * L.K);
+            uint32_t nx = M * L.K;
+            [enc setComputePipelineState:p_nax_f2h];
+            [enc setBuffer:xb offset:0 atIndex:0]; [enc setBuffer:b_xh offset:0 atIndex:1]; [enc setBytes:&nx length:4 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake((nx + 3u) >> 2u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setComputePipelineState:p_nax_f16];
+            [enc setBuffer:b_xh offset:0 atIndex:0]; [enc setBuffer:L.w offset:0 atIndex:1];
+            [enc setBuffer:(L.b ? L.b : dummy) offset:0 atIndex:2]; [enc setBuffer:yb offset:0 atIndex:3];
+            [enc setBytes:&lp length:sizeof(lp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((L.N + 127u) / 128u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
+        [enc setComputePipelineState:p_lin];
+        [enc setBuffer:L.w offset:0 atIndex:0]; [enc setBuffer:(L.b ? L.b : dummy) offset:0 atIndex:1];
+        [enc setBuffer:xb offset:0 atIndex:2]; [enc setBuffer:yb offset:0 atIndex:3]; [enc setBytes:&lp length:sizeof(lp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((L.N + 31u) / 32u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    uint32_t enc_conv1d(id<MTLComputeCommandEncoder> enc, const TtsConv1d& cv, id<MTLBuffer> xb, id<MTLBuffer> colb,
+                        id<MTLBuffer> yb, uint32_t T_in)
+    {
+        uint32_t eff_k = (cv.K - 1u) * cv.dil + 1u;
+        uint32_t T_out = (T_in + 2u * cv.pad - eff_k) / cv.stride + 1u;
+        if (cv.K == 1u && cv.stride == 1u && cv.pad == 0u) {
+            enc_lin(enc, cv.lin, xb, yb, T_out);
+        } else {
+            struct { uint32_t ti, ci, to, K, st, pad, dil; } ip = { T_in, cv.c_in, T_out, cv.K, cv.stride, cv.pad, cv.dil };
+            [enc setComputePipelineState:p_im2c];
+            [enc setBuffer:xb offset:0 atIndex:0]; [enc setBuffer:colb offset:0 atIndex:1]; [enc setBytes:&ip length:sizeof(ip) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(T_out * cv.c_in * cv.K, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            enc_lin(enc, cv.lin, colb, yb, T_out);
+        }
+        return T_out;
+    }
+
+    uint32_t enc_conv_t1d(id<MTLComputeCommandEncoder> enc, const TtsConvT1d& cv, id<MTLBuffer> xb, id<MTLBuffer> ycol,
+                          id<MTLBuffer> yb, uint32_t T_in)
+    {
+        uint32_t T_out = (T_in - 1u) * cv.stride + cv.K - 2u * cv.pad;
+        enc_lin(enc, cv.lin, xb, ycol, T_in);
+        struct { uint32_t ti, to, co, K, st, pad; } cp = { T_in, T_out, cv.c_out, cv.K, cv.stride, cv.pad };
+        [enc setComputePipelineState:p_c2im];
+        [enc setBuffer:ycol offset:0 atIndex:0]; [enc setBuffer:cv.bias offset:0 atIndex:1];
+        [enc setBuffer:yb offset:0 atIndex:2]; [enc setBytes:&cp length:sizeof(cp) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(T_out * cv.c_out, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return T_out;
+    }
+
+    void enc_adain(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> xb, id<MTLBuffer> gb, uint32_t gb_off,
+                   id<MTLBuffer> alpha, id<MTLBuffer> yb, uint32_t T, uint32_t C, uint32_t act_mode, float slope)
+    {
+        struct { uint32_t T, C, go, am; float sl; } ap = { T, C, gb_off, act_mode, slope };
+        [enc setComputePipelineState:p_adain];
+        [enc setBuffer:xb offset:0 atIndex:0]; [enc setBuffer:gb offset:0 atIndex:1];
+        [enc setBuffer:(alpha ? alpha : dummy) offset:0 atIndex:2];
+        [enc setBuffer:yb offset:0 atIndex:3]; [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    void enc_util(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> a, id<MTLBuffer> b, id<MTLBuffer> out,
+                  uint32_t N, uint32_t D, uint32_t mode, float sc)
+    {
+        struct { uint32_t N, D, mode; float sc; } up = { N, D, mode, sc };
+        [enc setComputePipelineState:p_util];
+        [enc setBuffer:a offset:0 atIndex:0]; [enc setBuffer:(b ? b : a) offset:0 atIndex:1];
+        [enc setBuffer:out offset:0 atIndex:2]; [enc setBytes:&up length:sizeof(up) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+};
+
+/* ============================================================================
+ * 4. Kokoro Model Structures, Weight-Norm Folding, STFT/iSTFT, & Built-In G2P
+ * ============================================================================ */
+struct AdainResBlk {
+    CpuLin n1, n2;
+    TtsConv1d c1, c2, c1x1;
+    TtsDwConvT1d pool;
+    bool has_1x1 = false, has_pool = false;
+    uint32_t dim_in = 0, dim_out = 0;
+
+    std::pair<uint32_t, uint32_t> pack_gb(const float* style, std::vector<float>& packed) const {
+        uint32_t o1 = (uint32_t)packed.size();
+        auto v1 = n1.fwd_vec(style); packed.insert(packed.end(), v1.begin(), v1.end());
+        uint32_t o2 = (uint32_t)packed.size();
+        auto v2 = n2.fwd_vec(style); packed.insert(packed.end(), v2.begin(), v2.end());
+        return { o1, o2 };
+    }
+
+    uint32_t encode(MtlTtsCtx& ctx, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, uint32_t T_in,
+                    id<MTLBuffer> gb, std::pair<uint32_t, uint32_t> go,
+                    id<MTLBuffer> tA, id<MTLBuffer> tB, id<MTLBuffer> tC, id<MTLBuffer> col,
+                    id<MTLBuffer> resb, id<MTLBuffer> scb, id<MTLBuffer> out) const
+    {
+        uint32_t T_mid = has_pool ? (T_in * 2u) : T_in;
+        ctx.enc_adain(enc, x, gb, go.first, nil, tA, T_in, dim_in, 1u, 0.2f);
+        id<MTLBuffer> c1_in = tA;
+        if (has_pool) {
+            struct { uint32_t ti, to, C, K, pad; } dp = { T_in, T_mid, pool.C, pool.K, pool.K >> 1u };
+            [enc setComputePipelineState:ctx.p_dwt];
+            [enc setBuffer:tA offset:0 atIndex:0]; [enc setBuffer:pool.w offset:0 atIndex:1];
+            [enc setBuffer:pool.b offset:0 atIndex:2]; [enc setBuffer:tB offset:0 atIndex:3]; [enc setBytes:&dp length:sizeof(dp) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(T_mid * pool.C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            c1_in = tB;
+        }
+        ctx.enc_conv1d(enc, c1, c1_in, col, tC, T_mid);
+        ctx.enc_adain(enc, tC, gb, go.second, nil, tA, T_mid, dim_out, 1u, 0.2f);
+        ctx.enc_conv1d(enc, c2, tA, col, resb, T_mid);
+
+        id<MTLBuffer> sc_src = x;
+        if (has_pool) {
+            ctx.enc_util(enc, x, x, tA, T_mid * dim_in, dim_in, 2u, 0.0f);
+            sc_src = tA;
+        }
+        if (has_1x1) {
+            ctx.enc_conv1d(enc, c1x1, sc_src, col, scb, T_mid);
+            sc_src = scb;
+        }
+        ctx.enc_util(enc, resb, sc_src, out, T_mid * dim_out, dim_out, 1u, 0.7071067811865475f);
+        return T_mid;
+    }
+};
+
+struct GenResBlock {
+    std::vector<TtsConv1d> c1, c2;
+    std::vector<CpuLin> a1, a2;
+    std::vector<id<MTLBuffer>> al1, al2;
+    uint32_t C = 0;
+
+    std::vector<std::pair<uint32_t, uint32_t>> pack_gb(const float* style, std::vector<float>& packed) const {
+        std::vector<std::pair<uint32_t, uint32_t>> offs;
+        for (size_t i = 0; i < c1.size(); ++i) {
+            uint32_t o1 = (uint32_t)packed.size();
+            auto v1 = a1[i].fwd_vec(style); packed.insert(packed.end(), v1.begin(), v1.end());
+            uint32_t o2 = (uint32_t)packed.size();
+            auto v2 = a2[i].fwd_vec(style); packed.insert(packed.end(), v2.begin(), v2.end());
+            offs.push_back({ o1, o2 });
+        }
+        return offs;
+    }
+
+    id<MTLBuffer> encode(MtlTtsCtx& ctx, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, uint32_t T,
+                         id<MTLBuffer> gb, const std::vector<std::pair<uint32_t, uint32_t>>& offs,
+                         id<MTLBuffer> tA, id<MTLBuffer> tB, id<MTLBuffer> col, id<MTLBuffer> dA, id<MTLBuffer> dB) const
+    {
+        id<MTLBuffer> cur = x;
+        bool tog = false;
+        for (size_t i = 0; i < c1.size(); ++i) {
+            ctx.enc_adain(enc, cur, gb, offs[i].first, al1[i], tA, T, C, 2u, 0.0f);
+            ctx.enc_conv1d(enc, c1[i], tA, col, tB, T);
+            ctx.enc_adain(enc, tB, gb, offs[i].second, al2[i], tA, T, C, 2u, 0.0f);
+            ctx.enc_conv1d(enc, c2[i], tA, col, tB, T);
+            id<MTLBuffer> nxt = tog ? dB : dA;
+            ctx.enc_util(enc, cur, tB, nxt, T * C, C, 5u, 1.0f);
+            cur = nxt; tog = !tog;
+        }
+        return cur;
+    }
+};
+
+struct SmallStft {
+    uint32_t n_fft = 20, hop = 5, n_bins = 11;
+    std::vector<double> win, ct, st;
+    void init(uint32_t nf, uint32_t hp) {
+        n_fft = nf; hop = hp; n_bins = nf / 2u + 1u;
+        win.resize(n_fft); ct.resize(n_bins * n_fft); st.resize(n_bins * n_fft);
+        for (uint32_t n = 0; n < n_fft; ++n) win[n] = 0.5 - 0.5 * cos(2.0 * M_PI * n / n_fft);
+        for (uint32_t k = 0; k < n_bins; ++k) for (uint32_t n = 0; n < n_fft; ++n) {
+            double a = 2.0 * M_PI * (k * n) / n_fft;
+            ct[k * n_fft + n] = cos(a); st[k * n_fft + n] = sin(a);
+        }
+    }
+    std::vector<float> transform_cat(const std::vector<float>& sig, uint32_t& out_t) const {
+        size_t n = sig.size(), pad = n_fft / 2u;
+        std::vector<double> padded(n + 2 * pad, 0.0);
+        for (size_t i = 0; i < pad; ++i) padded[i] = sig[std::min(pad - i, n ? n - 1 : 0)];
+        for (size_t i = 0; i < n; ++i) padded[pad + i] = sig[i];
+        for (size_t i = 0; i < pad; ++i) padded[pad + n + i] = sig[n > 2 + i ? n - 2 - i : 0];
+        out_t = (uint32_t)(n / hop + 1u);
+        std::vector<float> out((size_t)out_t * 2u * n_bins);
+        std::vector<double> fr(n_fft);
+        for (uint32_t f = 0; f < out_t; ++f) {
+            size_t s0 = (size_t)f * hop;
+            for (uint32_t i = 0; i < n_fft; ++i) fr[i] = padded[s0 + i] * win[i];
+            float* dst = &out[(size_t)f * 2u * n_bins];
+            for (uint32_t k = 0; k < n_bins; ++k) {
+                double re = 0.0, im = 0.0;
+                for (uint32_t i = 0; i < n_fft; ++i) { re += fr[i] * ct[k * n_fft + i]; im -= fr[i] * st[k * n_fft + i]; }
+                dst[k] = (float)hypot(re, im);
+                dst[n_bins + k] = (float)atan2(im, re);
+            }
+        }
+        return out;
+    }
+    std::vector<float> inverse(const float* sp, uint32_t t_stft) const {
+        if (t_stft < 2u) return {};
+        size_t pad = n_fft / 2u, n_out = (size_t)(t_stft - 1u) * hop, tot = n_out + 2 * pad;
+        std::vector<double> y(tot, 0.0), wenv(tot, 0.0), re(n_bins), im(n_bins);
+        double inv_n = 1.0 / (double)n_fft;
+        for (uint32_t f = 0; f < t_stft; ++f) {
+            const float* row = sp + (size_t)f * 2u * n_bins;
+            for (uint32_t k = 0; k < n_bins; ++k) {
+                re[k] = (double)row[k] * cos((double)row[n_bins + k]);
+                im[k] = (double)row[k] * sin((double)row[n_bins + k]);
+            }
+            size_t s0 = (size_t)f * hop;
+            uint32_t up = ((n_fft & 1u) == 0u) ? (n_bins - 1u) : n_bins;
+            for (uint32_t n = 0; n < n_fft; ++n) {
+                double sm = re[0];
+                if ((n_fft & 1u) == 0u) sm += re[n_bins - 1u] * ((n & 1u) ? -1.0 : 1.0);
+                for (uint32_t k = 1u; k < up; ++k) sm += 2.0 * (re[k] * ct[k * n_fft + n] - im[k] * st[k * n_fft + n]);
+                double w = win[n];
+                y[s0 + n] += sm * inv_n * w;
+                wenv[s0 + n] += w * w;
+            }
+        }
+        std::vector<float> out(n_out);
+        for (size_t i = 0; i < n_out; ++i) out[i] = (wenv[pad + i] > 1e-8) ? (float)(y[pad + i] / wenv[pad + i]) : 0.0f;
+        return out;
+    }
+};
+
+/* Clean lightweight English -> Kokoro Misaki IPA G2P (plus direct /.../ IPA passthrough!) */
+static std::string simple_english_to_ipa(const std::string& text) {
+    if (text.size() >= 2 && text.front() == '/' && text.back() == '/') return text.substr(1, text.size() - 2);
+    static const std::unordered_map<std::string, std::string> lex = {
+        {"hello", "həˈlO"}, {"world", "wˈɜːld"}, {"blood", "blˈʌd"}, {"engine", "ˈɛnʤɪn"},
+        {"bloodengine", "blˈʌd ˈɛnʤɪn"}, {"native", "nˈAtɪv"}, {"apple", "ˈæpəl"}, {"silicon", "sˈɪlɪkən"},
+        {"metal", "mˈɛtəl"}, {"speech", "spˈiːʧ"}, {"synthesis", "sˈɪnθəsɪs"}, {"voice", "vˈYs"},
+        {"fast", "fˈæst"}, {"neural", "njˈʊɹəl"}, {"audio", "ˈɔːdiO"}, {"this", "ðˈɪs"}, {"is", "ˈɪz"},
+        {"a", "ə"}, {"the", "ðə"}, {"for", "fɔːɹ"}, {"and", "ænd"}, {"on", "ˈɑːn"}, {"with", "wˈɪð"},
+        {"zero", "zˈɪɹO"}, {"one", "wˈʌn"}, {"two", "tˈuː"}, {"three", "θɹˈiː"}, {"four", "fˈɔːɹ"},
+        {"five", "fˈIv"}, {"delivers", "dɪlˈɪvɚz"}, {"real", "ɹˈiːl"}, {"time", "tˈIm"}, {"testing", "tˈɛstɪŋ"},
+        {"speed", "spˈiːd"}, {"running", "ɹˈʌnɪŋ"}, {"mac", "mˈæk"}, {"gpu", "ʤiːpiːjˈuː"}, {"ai", "ˈAI"}
+    };
+    std::string out, w;
+    auto flush = [&]() {
+        if (w.empty()) return;
+        if (!out.empty() && out.back() != ' ') out.push_back(' ');
+        auto it = lex.find(w);
+        if (it != lex.end()) { out += it->second; }
+        else {
+            for (size_t i = 0; i < w.size(); ++i) {
+                char c = w[i];
+                if (c == 'g') out += "\xC9\xA1"; /* ɡ */
+                else if (c == 'c' && i + 1 < w.size() && w[i + 1] == 'h') { out += "\xCA\xA7"; ++i; }
+                else if (c == 's' && i + 1 < w.size() && w[i + 1] == 'h') { out += "\xCA\x83"; ++i; }
+                else if (c == 't' && i + 1 < w.size() && w[i + 1] == 'h') { out += "\xCE\xB8"; ++i; }
+                else if (c == 'r') out += "\xC9\xB9";
+                else if (c == 'e') out += "\xC9\x9B";
+                else if (c == 'a') out += "\xC3\xA6";
+                else if (c == 'i') out += "\xC9\xAA";
+                else if (c == 'o') out += "O";
+                else if (c == 'u') out += "\xCA\x8C";
+                else out.push_back(c);
+            }
+        }
+        w.clear();
+    };
+    for (char c : text) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) w.push_back((char)tolower(c));
+        else {
+            flush();
+            if (c == '.' || c == ',' || c == '!' || c == '?') out.push_back(c);
+        }
+    }
+    flush();
+    return out;
+}
+
+static bool write_wav_24k_pcm16(const std::string& path, const std::vector<float>& pcm) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return false;
+    uint32_t sr = 24000u, n = (uint32_t)pcm.size(), data_sz = n * 2u, riff_sz = 36u + data_sz;
+    uint16_t fmt = 1u, ch = 1u, blk = 2u, bps = 16u;
+    uint32_t fmt_sz = 16u, byte_rate = sr * 2u;
+    fwrite("RIFF", 1, 4, f); fwrite(&riff_sz, 4, 1, f); fwrite("WAVEfmt ", 1, 8, f);
+    fwrite(&fmt_sz, 4, 1, f); fwrite(&fmt, 2, 1, f); fwrite(&ch, 2, 1, f);
+    fwrite(&sr, 4, 1, f); fwrite(&byte_rate, 4, 1, f); fwrite(&blk, 2, 1, f); fwrite(&bps, 2, 1, f);
+    fwrite("data", 1, 4, f); fwrite(&data_sz, 4, 1, f);
+    std::vector<int16_t> s16(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        float v = std::max(-1.0f, std::min(1.0f, pcm[i]));
+        s16[i] = (int16_t)lroundf(v * 32767.0f);
+    }
+    fwrite(s16.data(), 2, n, f);
+    fclose(f);
+    return true;
+}
+
+static std::string find_kokoro_weights(const std::string& dir) {
+    for (const char* f : { "kokoro-v1_0.safetensors", "model.safetensors" }) {
+        std::string p = dir + "/" + f;
+        FILE* fp = fopen(p.c_str(), "rb");
+        if (fp) { fclose(fp); return p; }
+    }
+    return dir + "/kokoro-v1_0.safetensors";
+}
+
+static std::unordered_map<std::string, uint32_t> load_kokoro_vocab(const std::string& cfg_path) {
+    std::ifstream ifs(cfg_path);
+    std::stringstream ss; ss << ifs.rdbuf();
+    std::string s = ss.str();
+    std::unordered_map<std::string, uint32_t> v;
+    size_t pos = s.find("\"vocab\"");
+    if (pos == std::string::npos) return v;
+    pos = s.find('{', pos);
+    if (pos == std::string::npos) return v;
+    ++pos;
+    while (pos < s.size()) {
+        while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\n' || s[pos] == '\r' || s[pos] == '\t' || s[pos] == ',')) ++pos;
+        if (pos >= s.size() || s[pos] == '}') break;
+        if (s[pos] != '"') { ++pos; continue; }
+        ++pos;
+        std::string k;
+        while (pos < s.size() && s[pos] != '"') {
+            if (s[pos] == '\\' && pos + 1 < s.size()) {
+                ++pos;
+                if (s[pos] == 'u' && pos + 4 < s.size()) {
+                    unsigned int cp = (unsigned int)strtoul(s.substr(pos + 1, 4).c_str(), nullptr, 16);
+                    if (cp < 0x80u) k.push_back((char)cp);
+                    else if (cp < 0x800u) { k.push_back((char)(0xC0u | (cp >> 6u))); k.push_back((char)(0x80u | (cp & 0x3Fu))); }
+                    else { k.push_back((char)(0xE0u | (cp >> 12u))); k.push_back((char)(0x80u | ((cp >> 6u) & 0x3Fu))); k.push_back((char)(0x80u | (cp & 0x3Fu))); }
+                    pos += 4;
+                } else k.push_back(s[pos]);
+            } else k.push_back(s[pos]);
+            ++pos;
+        }
+        if (pos < s.size()) ++pos;
+        while (pos < s.size() && s[pos] != ':') ++pos;
+        if (pos < s.size()) ++pos;
+        while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t')) ++pos;
+        char* ep = nullptr;
+        unsigned long id = strtoul(s.c_str() + pos, &ep, 10);
+        if (ep > s.c_str() + pos) { v[k] = (uint32_t)id; pos = (size_t)(ep - s.c_str()); }
+    }
+    return v;
+}
+
+static bool load_weight_norm(const BeAudioSafetensors& st, const std::string& pfx, std::vector<uint64_t>& shape, std::vector<float>& out) {
+    std::string gn = pfx + ".weight_g", vn = pfx + ".weight_v";
+    if (st.map.count(gn) && st.map.count(vn)) {
+        std::vector<float> g, v;
+        if (!st.read_f32(gn, g) || !st.read_f32(vn, v)) return false;
+        shape = st.map.at(vn).shape;
+        size_t dim0 = shape[0], stride = v.size() / dim0;
+        out.resize(v.size());
+        for (size_t i = 0; i < dim0; ++i) {
+            double nsq = 0.0;
+            for (size_t j = 0; j < stride; ++j) nsq += (double)v[i * stride + j] * v[i * stride + j];
+            double sc = (double)g[i] / std::max(sqrt(nsq), 1e-12);
+            for (size_t j = 0; j < stride; ++j) out[i * stride + j] = (float)((double)v[i * stride + j] * sc);
+        }
+        return true;
+    }
+    if (!st.map.count(pfx + ".weight")) return false;
+    shape = st.map.at(pfx + ".weight").shape;
+    return st.read_f32(pfx + ".weight", out);
+}
+
+static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const std::string& text,
+                          const std::string& voice_name, float speed, const std::string& out_wav, bool profile_ms)
+{
+    auto t_ld0 = std::chrono::steady_clock::now();
+    auto vocab = load_kokoro_vocab(model_dir + "/config.json");
+    BeAudioSafetensors st;
+    if (!st.open(find_kokoro_weights(model_dir))) { fprintf(stderr, "Kokoro: cannot open weights\n"); return 1; }
+    uint64_t wt = 0;
+
+    auto up_f32 = [&](const std::string& n) -> id<MTLBuffer> {
+        std::vector<float> v;
+        if (!st.read_f32(n, v)) { fprintf(stderr, "Kokoro missing: %s\n", n.c_str()); exit(1); }
+        wt += v.size() * 4;
+        return [ctx.dev newBufferWithBytes:v.data() length:v.size() * 4 options:MTLResourceStorageModeShared];
+    };
+    auto ld_gpu_lin = [&](const std::string& pfx) -> TtsLin {
+        std::vector<float> w, b;
+        if (!st.read_f32(pfx + ".weight", w)) { fprintf(stderr, "Kokoro missing: %s.weight\n", pfx.c_str()); exit(1); }
+        const auto& sh = st.map.at(pfx + ".weight").shape;
+        bool hb = st.read_f32(pfx + ".bias", b);
+        return ctx.make_lin(w, hb ? &b : nullptr, (uint32_t)sh[0], (uint32_t)sh[1], wt);
+    };
+    auto ld_cpu_lin = [&](const std::string& pfx) -> CpuLin {
+        CpuLin L;
+        if (!st.read_f32(pfx + ".weight", L.w)) { fprintf(stderr, "Kokoro missing: %s.weight\n", pfx.c_str()); exit(1); }
+        const auto& sh = st.map.at(pfx + ".weight").shape;
+        L.out_d = (uint32_t)sh[0]; L.in_d = (uint32_t)sh[1];
+        if (!st.read_f32(pfx + ".bias", L.b)) L.b.assign(L.out_d, 0.0f);
+        wt += (L.w.size() + L.b.size()) * 4;
+        return L;
+    };
+    auto ld_bilstm = [&](const std::string& pfx) -> CpuBiLstm {
+        CpuBiLstm L;
+        std::vector<float> bif, bhf, bir, bhr;
+        st.read_f32(pfx + ".weight_ih_l0", L.wih_f); st.read_f32(pfx + ".weight_hh_l0", L.whh_f);
+        st.read_f32(pfx + ".bias_ih_l0", bif);       st.read_f32(pfx + ".bias_hh_l0", bhf);
+        st.read_f32(pfx + ".weight_ih_l0_reverse", L.wih_r); st.read_f32(pfx + ".weight_hh_l0_reverse", L.whh_r);
+        st.read_f32(pfx + ".bias_ih_l0_reverse", bir);       st.read_f32(pfx + ".bias_hh_l0_reverse", bhr);
+        L.in_d = (uint32_t)st.map.at(pfx + ".weight_ih_l0").shape[1];
+        L.hid  = (uint32_t)st.map.at(pfx + ".weight_hh_l0").shape[1];
+        L.b_f.resize(bif.size()); L.b_r.resize(bir.size());
+        for (size_t i = 0; i < bif.size(); ++i) { L.b_f[i] = bif[i] + bhf[i]; L.b_r[i] = bir[i] + bhr[i]; }
+        wt += (L.wih_f.size() + L.whh_f.size() + L.wih_r.size() + L.whh_r.size()) * 4;
+        return L;
+    };
+    auto has_cv = [&](const std::string& pfx) {
+        return st.map.count(pfx + ".weight") || (st.map.count(pfx + ".weight_g") && st.map.count(pfx + ".weight_v"));
+    };
+    auto ld_conv1d = [&](const std::string& pfx, uint32_t stride, uint32_t pad, uint32_t dil) -> TtsConv1d {
+        std::vector<uint64_t> sh; std::vector<float> w, b;
+        if (!load_weight_norm(st, pfx, sh, w)) { fprintf(stderr, "Kokoro missing conv1d: %s\n", pfx.c_str()); exit(1); }
+        bool hb = st.read_f32(pfx + ".bias", b);
+        TtsConv1d cv; cv.c_out = (uint32_t)sh[0]; cv.c_in = (uint32_t)sh[1]; cv.K = (uint32_t)sh[2];
+        cv.stride = stride; cv.pad = pad; cv.dil = dil;
+        cv.lin = ctx.make_lin(w, hb ? &b : nullptr, cv.c_out, cv.c_in * cv.K, wt);
+        return cv;
+    };
+    auto ld_conv_t1d = [&](const std::string& pfx, uint32_t stride, uint32_t pad) -> TtsConvT1d {
+        std::vector<uint64_t> sh; std::vector<float> w, b;
+        if (!load_weight_norm(st, pfx, sh, w)) { fprintf(stderr, "Kokoro missing convt1d: %s\n", pfx.c_str()); exit(1); }
+        TtsConvT1d cv; cv.c_in = (uint32_t)sh[0]; cv.c_out = (uint32_t)sh[1]; cv.K = (uint32_t)sh[2];
+        cv.stride = stride; cv.pad = pad;
+        uint32_t cols = cv.c_out * cv.K;
+        std::vector<float> wt_tr((size_t)cols * cv.c_in);
+        for (uint32_t ci = 0; ci < cv.c_in; ++ci) for (uint32_t c = 0; c < cols; ++c) wt_tr[(size_t)c * cv.c_in + ci] = w[(size_t)ci * cols + c];
+        cv.lin = ctx.make_lin(wt_tr, nullptr, cols, cv.c_in, wt);
+        if (!st.read_f32(pfx + ".bias", b)) b.assign(cv.c_out, 0.0f);
+        cv.bias = [ctx.dev newBufferWithBytes:b.data() length:b.size() * 4 options:MTLResourceStorageModeShared];
+        wt += b.size() * 4;
+        return cv;
+    };
+    auto ld_adain_blk = [&](const std::string& pfx) -> AdainResBlk {
+        AdainResBlk B;
+        B.n1 = ld_cpu_lin(pfx + ".norm1.fc"); B.n2 = ld_cpu_lin(pfx + ".norm2.fc");
+        B.c1 = ld_conv1d(pfx + ".conv1", 1u, 1u, 1u); B.c2 = ld_conv1d(pfx + ".conv2", 1u, 1u, 1u);
+        B.dim_in = B.c1.c_in; B.dim_out = B.c2.c_out;
+        if (has_cv(pfx + ".conv1x1")) { B.c1x1 = ld_conv1d(pfx + ".conv1x1", 1u, 0u, 1u); B.has_1x1 = true; }
+        if (has_cv(pfx + ".pool")) {
+            std::vector<uint64_t> sh; std::vector<float> pw, pb;
+            load_weight_norm(st, pfx + ".pool", sh, pw);
+            if (!st.read_f32(pfx + ".pool.bias", pb)) pb.assign(sh[0], 0.0f);
+            B.pool.C = (uint32_t)sh[0]; B.pool.K = (uint32_t)sh[2];
+            B.pool.w = [ctx.dev newBufferWithBytes:pw.data() length:pw.size() * 4 options:MTLResourceStorageModeShared];
+            B.pool.b = [ctx.dev newBufferWithBytes:pb.data() length:pb.size() * 4 options:MTLResourceStorageModeShared];
+            B.has_pool = true;
+        }
+        return B;
+    };
+    auto ld_gen_rb = [&](const std::string& pfx, uint32_t ks, const std::vector<uint32_t>& dils) -> GenResBlock {
+        GenResBlock R;
+        for (size_t i = 0; i < dils.size(); ++i) {
+            uint32_t d = dils[i], p1 = (ks * d - d) / 2u, p2 = (ks - 1u) / 2u;
+            R.c1.push_back(ld_conv1d(pfx + ".convs1." + std::to_string(i), 1u, p1, d));
+            R.c2.push_back(ld_conv1d(pfx + ".convs2." + std::to_string(i), 1u, p2, 1u));
+            R.a1.push_back(ld_cpu_lin(pfx + ".adain1." + std::to_string(i) + ".fc"));
+            R.a2.push_back(ld_cpu_lin(pfx + ".adain2." + std::to_string(i) + ".fc"));
+            R.al1.push_back(up_f32(pfx + ".alpha1." + std::to_string(i)));
+            R.al2.push_back(up_f32(pfx + ".alpha2." + std::to_string(i)));
+        }
+        R.C = R.c1[0].c_out;
+        return R;
+    };
+
+    /* 1. Load ALBERT + bert_encoder */
+    std::vector<float> al_word, al_pos, al_tt;
+    st.read_f32("bert.embeddings.word_embeddings.weight", al_word);
+    st.read_f32("bert.embeddings.position_embeddings.weight", al_pos);
+    st.read_f32("bert.embeddings.token_type_embeddings.weight", al_tt);
+    const uint32_t E_dim = (uint32_t)st.map.at("bert.embeddings.word_embeddings.weight").shape[1];
+    const uint32_t H_al = 768u, I_al = 2048u, H_heads = 12u, L_al = 12u, D_hid = 512u, S_dim = 128u;
+    id<MTLBuffer> emb_lnw = up_f32("bert.embeddings.LayerNorm.weight"), emb_lnb = up_f32("bert.embeddings.LayerNorm.bias");
+    TtsLin al_map = ld_gpu_lin("bert.encoder.embedding_hidden_mapping_in");
+    std::string alp = "bert.encoder.albert_layer_groups.0.albert_layers.0";
+    TtsLin al_q = ld_gpu_lin(alp + ".attention.query"), al_k = ld_gpu_lin(alp + ".attention.key");
+    TtsLin al_v = ld_gpu_lin(alp + ".attention.value"), al_o = ld_gpu_lin(alp + ".attention.dense");
+    id<MTLBuffer> al_ln1w = up_f32(alp + ".attention.LayerNorm.weight"), al_ln1b = up_f32(alp + ".attention.LayerNorm.bias");
+    TtsLin al_ff1 = ld_gpu_lin(alp + ".ffn"), al_ff2 = ld_gpu_lin(alp + ".ffn_output");
+    id<MTLBuffer> al_ln2w = up_f32(alp + ".full_layer_layer_norm.weight"), al_ln2b = up_f32(alp + ".full_layer_layer_norm.bias");
+    TtsLin bert_enc = ld_gpu_lin("bert_encoder");
+
+    /* 2. TextEncoder */
+    std::vector<float> te_emb; st.read_f32("text_encoder.embedding.weight", te_emb);
+    std::vector<TtsConv1d> te_c(3); std::vector<id<MTLBuffer>> te_g(3), te_b(3);
+    for (int i = 0; i < 3; ++i) {
+        te_c[i] = ld_conv1d("text_encoder.cnn." + std::to_string(i) + ".0", 1u, 2u, 1u);
+        te_g[i] = up_f32("text_encoder.cnn." + std::to_string(i) + ".1.gamma");
+        te_b[i] = up_f32("text_encoder.cnn." + std::to_string(i) + ".1.beta");
+    }
+    CpuBiLstm te_lstm = ld_bilstm("text_encoder.lstm");
+
+    /* 3. ProsodyPredictor */
+    std::vector<CpuBiLstm> dur_lstms(3); std::vector<CpuLin> dur_adalns(3);
+    for (int i = 0; i < 3; ++i) {
+        dur_lstms[i]  = ld_bilstm("predictor.text_encoder.lstms." + std::to_string(2 * i));
+        dur_adalns[i] = ld_cpu_lin("predictor.text_encoder.lstms." + std::to_string(2 * i + 1) + ".fc");
+    }
+    CpuBiLstm pred_lstm = ld_bilstm("predictor.lstm"), pred_shared = ld_bilstm("predictor.shared");
+    CpuLin dur_proj = ld_cpu_lin("predictor.duration_proj.linear_layer");
+    std::vector<AdainResBlk> f0_blks, n_blks;
+    for (int i = 0; i < 3; ++i) {
+        if (has_cv("predictor.F0." + std::to_string(i) + ".conv1")) f0_blks.push_back(ld_adain_blk("predictor.F0." + std::to_string(i)));
+        if (has_cv("predictor.N."  + std::to_string(i) + ".conv1")) n_blks.push_back(ld_adain_blk("predictor.N."  + std::to_string(i)));
+    }
+    TtsConv1d f0_proj = ld_conv1d("predictor.F0_proj", 1u, 0u, 1u), n_proj = ld_conv1d("predictor.N_proj", 1u, 0u, 1u);
+
+    /* 4. Decoder + ISTFTNet Generator */
+    TtsConv1d f0_conv = ld_conv1d("decoder.F0_conv", 2u, 1u, 1u), n_conv = ld_conv1d("decoder.N_conv", 2u, 1u, 1u);
+    TtsConv1d asr_res = ld_conv1d("decoder.asr_res.0", 1u, 0u, 1u);
+    AdainResBlk dec_enc = ld_adain_blk("decoder.encode");
+    std::vector<AdainResBlk> dec_blks;
+    for (int i = 0; i < 8; ++i) {
+        std::string p = "decoder.decode." + std::to_string(i);
+        if (!has_cv(p + ".conv1")) break;
+        dec_blks.push_back(ld_adain_blk(p));
+    }
+    CpuLin m_src = ld_cpu_lin("decoder.generator.m_source.l_linear");
+    const std::vector<uint32_t> up_rates = { 10u, 6u }, up_ks = { 20u, 12u }, rb_ks = { 3u, 7u, 11u };
+    const std::vector<uint32_t> rb_dils = { 1u, 3u, 5u };
+    std::vector<TtsConvT1d> gen_ups;
+    std::vector<TtsConv1d> gen_nc;
+    std::vector<GenResBlock> gen_nres, gen_rbs;
+    for (size_t i = 0; i < up_rates.size(); ++i) {
+        uint32_t u = up_rates[i], k = up_ks[i];
+        gen_ups.push_back(ld_conv_t1d("decoder.generator.ups." + std::to_string(i), u, (k - u) / 2u));
+        for (size_t j = 0; j < rb_ks.size(); ++j)
+            gen_rbs.push_back(ld_gen_rb("decoder.generator.resblocks." + std::to_string(i * rb_ks.size() + j), rb_ks[j], rb_dils));
+        if (i + 1 < up_rates.size()) {
+            uint32_t sf0 = up_rates[1];
+            gen_nc.push_back(ld_conv1d("decoder.generator.noise_convs." + std::to_string(i), sf0, (sf0 + 1u) / 2u, 1u));
+        } else {
+            gen_nc.push_back(ld_conv1d("decoder.generator.noise_convs." + std::to_string(i), 1u, 0u, 1u));
+        }
+        std::string nr0 = "decoder.generator.noise_res." + std::to_string(i) + ".convs1.0";
+        std::string wk = st.map.count(nr0 + ".weight_v") ? (nr0 + ".weight_v") : (nr0 + ".weight");
+        uint32_t nrk = (uint32_t)st.map.at(wk).shape[2];
+        gen_nres.push_back(ld_gen_rb("decoder.generator.noise_res." + std::to_string(i), nrk, rb_dils));
+    }
+    TtsConv1d conv_post = ld_conv1d("decoder.generator.conv_post", 1u, 3u, 1u);
+    SmallStft stft; stft.init(20u, 5u);
+
+    /* Load Voice Style Pack */
+    std::string vpath = model_dir + "/voices/" + voice_name + ".safetensors";
+    std::vector<float> voice_pack(2u * S_dim, 0.0f);
+    BeAudioSafetensors vst;
+    if (vst.open(vpath) && !vst.map.empty()) vst.read_f32(vst.map.begin()->first, voice_pack);
+    double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ld0).count();
+
+    /* Convert English -> IPA -> Token IDs [0, p1..pN, 0] */
+    std::string ipa = simple_english_to_ipa(text);
+    std::vector<uint32_t> ids = { 0u };
+    for (size_t i = 0; i < ipa.size(); ) {
+        uint8_t c0 = (uint8_t)ipa[i];
+        size_t len = ((c0 & 0x80u) == 0u) ? 1u : (((c0 & 0xE0u) == 0xC0u) ? 2u : (((c0 & 0xF0u) == 0xE0u) ? 3u : 4u));
+        if (i + len > ipa.size()) break;
+        std::string ch = ipa.substr(i, len);
+        auto it = vocab.find(ch);
+        if (it != vocab.end()) ids.push_back(it->second);
+        i += len;
+    }
+    ids.push_back(0u);
+    if (ids.size() < 3u) { fprintf(stderr, "Kokoro: empty phoneme sequence for '%s'\n", text.c_str()); return 1; }
+    uint32_t seq_len = (uint32_t)ids.size();
+    uint32_t v_rows = (uint32_t)(voice_pack.size() / (2u * S_dim));
+    uint32_t v_idx = std::min(seq_len - 2u, v_rows ? v_rows - 1u : 0u);
+    const float* s_dec  = &voice_pack[(size_t)v_idx * 2u * S_dim];
+    const float* s_pros = s_dec + S_dim;
+
+    auto run_synth = [&]() -> std::vector<float> {
+        /* 1. GPU ALBERT + bert_encoder in 1 CB */
+        std::vector<float> h_emb((size_t)seq_len * E_dim);
+        for (uint32_t t = 0; t < seq_len; ++t) {
+            uint32_t id = ids[t];
+            for (uint32_t j = 0; j < E_dim; ++j)
+                h_emb[(size_t)t * E_dim + j] = al_word[(size_t)id * E_dim + j] + al_pos[(size_t)t * E_dim + j] + al_tt[j];
+        }
+        id<MTLBuffer> b_emb = [ctx.dev newBufferWithBytes:h_emb.data() length:h_emb.size() * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_eln = [ctx.dev newBufferWithLength:h_emb.size() * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_ax  = [ctx.dev newBufferWithLength:(size_t)seq_len * H_al * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_ay  = [ctx.dev newBufferWithLength:(size_t)seq_len * H_al * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_aq  = [ctx.dev newBufferWithLength:(size_t)seq_len * H_al * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_ak  = [ctx.dev newBufferWithLength:(size_t)seq_len * H_al * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_av  = [ctx.dev newBufferWithLength:(size_t)seq_len * H_al * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_aa  = [ctx.dev newBufferWithLength:(size_t)seq_len * H_al * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_aff = [ctx.dev newBufferWithLength:(size_t)seq_len * I_al * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_den = [ctx.dev newBufferWithLength:(size_t)seq_len * D_hid * 4 options:MTLResourceStorageModeShared];
+
+        {
+            id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            struct { uint32_t M, D; float eps; uint32_t ar; float lk; } lnp = { seq_len, E_dim, 1e-12f, 0u, 0.0f };
+            [enc setComputePipelineState:ctx.p_ln];
+            [enc setBuffer:b_emb offset:0 atIndex:0]; [enc setBuffer:ctx.dummy offset:0 atIndex:1];
+            [enc setBuffer:emb_lnw offset:0 atIndex:2]; [enc setBuffer:emb_lnb offset:0 atIndex:3];
+            [enc setBuffer:b_eln offset:0 atIndex:4]; [enc setBytes:&lnp length:sizeof(lnp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(seq_len, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            ctx.enc_lin(enc, al_map, b_eln, b_ax, seq_len);
+
+            for (uint32_t li = 0; li < L_al; ++li) {
+                ctx.enc_lin(enc, al_q, b_ax, b_aq, seq_len);
+                ctx.enc_lin(enc, al_k, b_ax, b_ak, seq_len);
+                ctx.enc_lin(enc, al_v, b_ax, b_av, seq_len);
+                struct { uint32_t S, H, Hd; float sc; } sp = { seq_len, H_heads, H_al / H_heads, 1.0f / sqrtf((float)(H_al / H_heads)) };
+                [enc setComputePipelineState:ctx.p_sdpa];
+                [enc setBuffer:b_aq offset:0 atIndex:0]; [enc setBuffer:b_ak offset:0 atIndex:1];
+                [enc setBuffer:b_av offset:0 atIndex:2]; [enc setBuffer:b_aa offset:0 atIndex:3]; [enc setBytes:&sp length:sizeof(sp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(H_heads, seq_len, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                ctx.enc_lin(enc, al_o, b_aa, b_ay, seq_len);
+                struct { uint32_t M, D; float eps; uint32_t ar; float lk; } lp1 = { seq_len, H_al, 1e-12f, 1u, 0.0f };
+                [enc setComputePipelineState:ctx.p_ln];
+                [enc setBuffer:b_ay offset:0 atIndex:0]; [enc setBuffer:b_ax offset:0 atIndex:1];
+                [enc setBuffer:al_ln1w offset:0 atIndex:2]; [enc setBuffer:al_ln1b offset:0 atIndex:3];
+                [enc setBuffer:b_ax offset:0 atIndex:4]; [enc setBytes:&lp1 length:sizeof(lp1) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(seq_len, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                ctx.enc_lin(enc, al_ff1, b_ax, b_aff, seq_len, 1u /* GELU */);
+                ctx.enc_lin(enc, al_ff2, b_aff, b_ay, seq_len);
+                [enc setComputePipelineState:ctx.p_ln];
+                [enc setBuffer:b_ay offset:0 atIndex:0]; [enc setBuffer:b_ax offset:0 atIndex:1];
+                [enc setBuffer:al_ln2w offset:0 atIndex:2]; [enc setBuffer:al_ln2b offset:0 atIndex:3];
+                [enc setBuffer:b_ax offset:0 atIndex:4]; [enc setBytes:&lp1 length:sizeof(lp1) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(seq_len, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            ctx.enc_lin(enc, bert_enc, b_ax, b_den, seq_len);
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        }
+
+        /* 2. ProsodyPredictor Duration BiLSTM + AdaLayerNorm (AMX BLAS!) */
+        const float* d_en = (const float*)[b_den contents];
+        const uint32_t d_cols = D_hid + S_dim;
+        auto cat_style = [&](const float* x, uint32_t T) {
+            std::vector<float> o((size_t)T * d_cols);
+            for (uint32_t t = 0; t < T; ++t) {
+                memcpy(&o[(size_t)t * d_cols], &x[(size_t)t * D_hid], D_hid * 4);
+                memcpy(&o[(size_t)t * d_cols + D_hid], s_pros, S_dim * 4);
+            }
+            return o;
+        };
+        std::vector<float> d = cat_style(d_en, seq_len);
+        for (int i = 0; i < 3; ++i) {
+            auto h = dur_lstms[i].forward(d.data(), seq_len);
+            auto gb = dur_adalns[i].fwd_vec(s_pros);
+            std::vector<float> nm((size_t)seq_len * D_hid);
+            for (uint32_t t = 0; t < seq_len; ++t) {
+                const float* src = &h[(size_t)t * D_hid];
+                double mu = 0.0, vr = 0.0;
+                for (uint32_t c = 0; c < D_hid; ++c) mu += src[c]; mu /= D_hid;
+                for (uint32_t c = 0; c < D_hid; ++c) { double df = src[c] - mu; vr += df * df; }
+                double inv = 1.0 / sqrt(vr / D_hid + 1e-5);
+                for (uint32_t c = 0; c < D_hid; ++c) nm[(size_t)t * D_hid + c] = (float)((1.0 + gb[c]) * ((src[c] - mu) * inv) + gb[D_hid + c]);
+            }
+            d = cat_style(nm.data(), seq_len);
+        }
+        auto dur_h = pred_lstm.forward(d.data(), seq_len);
+        auto dur_log = dur_proj.fwd_rows(dur_h.data(), seq_len);
+        std::vector<uint32_t> pred_dur(seq_len);
+        uint32_t tot_fr = 0;
+        for (uint32_t t = 0; t < seq_len; ++t) {
+            float sm = 0.0f;
+            for (uint32_t k = 0; k < dur_proj.out_d; ++k) sm += 1.0f / (1.0f + expf(-dur_log[(size_t)t * dur_proj.out_d + k]));
+            pred_dur[t] = (uint32_t)std::max(1.0f, roundf(sm / speed));
+            tot_fr += pred_dur[t];
+        }
+        auto repeat_rows = [&](const float* src, uint32_t cols) {
+            std::vector<float> o((size_t)tot_fr * cols);
+            uint32_t dst_t = 0;
+            for (uint32_t t = 0; t < seq_len; ++t)
+                for (uint32_t r = 0; r < pred_dur[t]; ++r)
+                    memcpy(&o[(size_t)(dst_t++) * cols], &src[(size_t)t * cols], cols * 4);
+            return o;
+        };
+        auto en_rep = repeat_rows(d.data(), d_cols);
+        auto shared = pred_shared.forward(en_rep.data(), tot_fr);
+
+        /* 3. Stage A GPU CB: F0 + N AdainResBlk1d stacks + TextEncoder CNN (1 single CB!) */
+        std::vector<float> gb_p;
+        std::vector<std::pair<uint32_t, uint32_t>> f0_go, n_go;
+        for (const auto& b : f0_blks) f0_go.push_back(b.pack_gb(s_pros, gb_p));
+        for (const auto& b : n_blks)  n_go.push_back(b.pack_gb(s_pros, gb_p));
+        id<MTLBuffer> b_gbp = [ctx.dev newBufferWithBytes:gb_p.data() length:gb_p.size() * 4 options:MTLResourceStorageModeShared];
+
+        uint32_t max_tA = tot_fr * 2u;
+        id<MTLBuffer> b_sh  = [ctx.dev newBufferWithBytes:shared.data() length:shared.size() * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_fa  = [ctx.dev newBufferWithLength:(size_t)max_tA * D_hid * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_fb  = [ctx.dev newBufferWithLength:(size_t)max_tA * D_hid * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_f0c = [ctx.dev newBufferWithLength:(size_t)max_tA * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_nc  = [ctx.dev newBufferWithLength:(size_t)max_tA * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_tA  = [ctx.dev newBufferWithLength:(size_t)max_tA * D_hid * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_tB  = [ctx.dev newBufferWithLength:(size_t)max_tA * D_hid * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_tC  = [ctx.dev newBufferWithLength:(size_t)max_tA * D_hid * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_res = [ctx.dev newBufferWithLength:(size_t)max_tA * D_hid * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_sc  = [ctx.dev newBufferWithLength:(size_t)max_tA * D_hid * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_col = [ctx.dev newBufferWithLength:(size_t)max_tA * D_hid * 5u * 4 options:MTLResourceStorageModeShared];
+
+        std::vector<float> te_in((size_t)seq_len * D_hid);
+        for (uint32_t t = 0; t < seq_len; ++t) memcpy(&te_in[(size_t)t * D_hid], &te_emb[(size_t)ids[t] * D_hid], D_hid * 4);
+        id<MTLBuffer> b_tea = [ctx.dev newBufferWithBytes:te_in.data() length:te_in.size() * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_teb = [ctx.dev newBufferWithLength:te_in.size() * 4 options:MTLResourceStorageModeShared];
+
+        uint32_t f0_len = tot_fr, n_len = tot_fr;
+        {
+            id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            id<MTLBuffer> cur = b_sh, alt = b_fa;
+            for (size_t i = 0; i < f0_blks.size(); ++i) {
+                f0_len = f0_blks[i].encode(ctx, enc, cur, f0_len, b_gbp, f0_go[i], b_tA, b_tB, b_tC, b_col, b_res, b_sc, alt);
+                cur = alt; alt = (cur == b_fa) ? b_fb : b_fa;
+            }
+            ctx.enc_conv1d(enc, f0_proj, cur, b_col, b_f0c, f0_len);
+
+            cur = b_sh; alt = b_fa;
+            for (size_t i = 0; i < n_blks.size(); ++i) {
+                n_len = n_blks[i].encode(ctx, enc, cur, n_len, b_gbp, n_go[i], b_tA, b_tB, b_tC, b_col, b_res, b_sc, alt);
+                cur = alt; alt = (cur == b_fa) ? b_fb : b_fa;
+            }
+            ctx.enc_conv1d(enc, n_proj, cur, b_col, b_nc, n_len);
+
+            for (int i = 0; i < 3; ++i) {
+                ctx.enc_conv1d(enc, te_c[i], b_tea, b_col, b_teb, seq_len);
+                struct { uint32_t M, D; float eps; uint32_t ar; float lk; } lp = { seq_len, D_hid, 1e-5f, 0u, 0.2f };
+                [enc setComputePipelineState:ctx.p_ln];
+                [enc setBuffer:b_teb offset:0 atIndex:0]; [enc setBuffer:ctx.dummy offset:0 atIndex:1];
+                [enc setBuffer:te_g[i] offset:0 atIndex:2]; [enc setBuffer:te_b[i] offset:0 atIndex:3];
+                [enc setBuffer:b_tea offset:0 atIndex:4]; [enc setBytes:&lp length:sizeof(lp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(seq_len, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        }
+
+        auto t_en = te_lstm.forward((const float*)[b_tea contents], seq_len);
+        auto asr = repeat_rows(t_en.data(), D_hid);
+
+        /* Harmonic Phase Grid on CPU (tiny f0_len*9 ~ 3K elems = <0.02 ms) -> 100% GPU SineGen + GPU STFT + GPU Decoder + GPU ISTFTNet + GPU iSTFT in 1 SINGLE CB! */
+        const float* f0_ptr = (const float*)[b_f0c contents];
+        const uint32_t up_scale = 10u * 6u * 5u; /* 300 */
+        const uint32_t n_samp = f0_len * up_scale;
+        const uint32_t hdim = m_src.in_d;
+        std::vector<float> ph_low_f((size_t)f0_len * hdim, 0.0f);
+        std::vector<double> acc_h(hdim, 0.0), rini(hdim, 0.0);
+        uint64_t rng = 0x517CC1B727220A95ULL;
+        auto u01 = [&]() -> double {
+            rng += 0x9E3779B97F4A7C15ULL;
+            uint64_t z = rng;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return (double)((z ^ (z >> 31)) >> 11) / (double)(1ULL << 53);
+        };
+        for (uint32_t h = 1; h < hdim; ++h) rini[h] = u01();
+        for (uint32_t t = 0; t < f0_len; ++t) {
+            for (uint32_t h = 0; h < hdim; ++h) {
+                double rad = fmod((double)f0_ptr[t] * (double)(h + 1u) / 24000.0, 1.0);
+                if (rad < 0.0) rad += 1.0;
+                if (t == 0u) rad += rini[h];
+                acc_h[h] += rad;
+                ph_low_f[(size_t)t * hdim + h] = (float)(acc_h[h] * 2.0 * M_PI * (double)up_scale);
+            }
+        }
+        uint32_t har_len = n_samp / stft.hop + 1u;
+
+        /* 4. Stage B: 100% GPU-Resident SineGen + STFT + Decoder + ENTIRE ISTFTNet Generator + iSTFT in 1 Single Metal CB! */
+        std::vector<float> gb_d;
+        auto enc_go = dec_enc.pack_gb(s_dec, gb_d);
+        std::vector<std::pair<uint32_t, uint32_t>> dec_gos;
+        for (const auto& b : dec_blks) dec_gos.push_back(b.pack_gb(s_dec, gb_d));
+        std::vector<std::vector<std::pair<uint32_t, uint32_t>>> nres_gos, rb_gos;
+        for (const auto& r : gen_nres) nres_gos.push_back(r.pack_gb(s_dec, gb_d));
+        for (const auto& r : gen_rbs)  rb_gos.push_back(r.pack_gb(s_dec, gb_d));
+        id<MTLBuffer> b_gbd  = [ctx.dev newBufferWithBytes:gb_d.data() length:gb_d.size() * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_phl  = [ctx.dev newBufferWithBytes:ph_low_f.data() length:ph_low_f.size() * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_msw  = [ctx.dev newBufferWithBytes:m_src.w.data() length:m_src.w.size() * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_hsrc = [ctx.dev newBufferWithLength:(size_t)std::max(n_samp, 16u) * 4 options:MTLResourceStorageModeShared];
+
+        uint32_t max_gT = har_len + 16u;
+        size_t max_act = (size_t)max_gT * 1090u;
+        size_t max_col = std::max<size_t>((size_t)max_gT * 256u * 11u, (size_t)max_gT * 128u * 20u);
+        id<MTLBuffer> b_asr  = [ctx.dev newBufferWithBytes:asr.data() length:asr.size() * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_har  = [ctx.dev newBufferWithLength:(size_t)har_len * 2u * stft.n_bins * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_f0d  = [ctx.dev newBufferWithLength:(size_t)f0_len * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_nd   = [ctx.dev newBufferWithLength:(size_t)n_len * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_ares = [ctx.dev newBufferWithLength:(size_t)tot_fr * asr_res.c_out * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_xa   = [ctx.dev newBufferWithLength:max_act * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_xb   = [ctx.dev newBufferWithLength:max_act * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_gcol = [ctx.dev newBufferWithLength:max_col * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_gtA  = [ctx.dev newBufferWithLength:max_act * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_gtB  = [ctx.dev newBufferWithLength:max_act * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_gtC  = [ctx.dev newBufferWithLength:max_act * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_gres = [ctx.dev newBufferWithLength:max_act * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_gsc  = [ctx.dev newBufferWithLength:max_act * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_sa   = [ctx.dev newBufferWithLength:max_act * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_sb   = [ctx.dev newBufferWithLength:max_act * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_sc2  = [ctx.dev newBufferWithLength:max_act * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_up   = [ctx.dev newBufferWithLength:max_act * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_rba  = [ctx.dev newBufferWithLength:max_act * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_rbb  = [ctx.dev newBufferWithLength:max_act * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_xsa  = [ctx.dev newBufferWithLength:max_act * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_xsb  = [ctx.dev newBufferWithLength:max_act * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_post = [ctx.dev newBufferWithLength:(size_t)max_gT * 2u * stft.n_bins * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_sp   = [ctx.dev newBufferWithLength:(size_t)max_gT * 2u * stft.n_bins * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_wav  = [ctx.dev newBufferWithLength:(size_t)max_gT * stft.hop * 4 options:MTLResourceStorageModeShared];
+
+        uint32_t post_len = 0, out_n = 0;
+        {
+            id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+            /* GPU SineGen + GPU Forward STFT */
+            struct { uint32_t fl, ns, us, hd; float b; } sgp = { f0_len, n_samp, up_scale, hdim, m_src.b[0] };
+            [enc setComputePipelineState:ctx.p_sine];
+            [enc setBuffer:b_f0c offset:0 atIndex:0]; [enc setBuffer:b_phl offset:0 atIndex:1];
+            [enc setBuffer:b_msw offset:0 atIndex:2]; [enc setBuffer:b_hsrc offset:0 atIndex:3]; [enc setBytes:&sgp length:sizeof(sgp) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(n_samp, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            struct { uint32_t N, T, nf, hp, nb; } stp = { n_samp, har_len, stft.n_fft, stft.hop, stft.n_bins };
+            [enc setComputePipelineState:ctx.p_stft];
+            [enc setBuffer:b_hsrc offset:0 atIndex:0]; [enc setBuffer:b_har offset:0 atIndex:1]; [enc setBytes:&stp length:sizeof(stp) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(stft.n_bins, har_len, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+
+            uint32_t f0d_len = ctx.enc_conv1d(enc, f0_conv, b_f0c, b_gcol, b_f0d, f0_len);
+            uint32_t nd_len  = ctx.enc_conv1d(enc, n_conv,  b_nc,  b_gcol, b_nd,  n_len);
+            uint32_t t_dec   = std::min({ tot_fr, f0d_len, nd_len });
+            ctx.enc_conv1d(enc, asr_res, b_asr, b_gcol, b_ares, t_dec);
+
+            auto enc_cat = [&](id<MTLBuffer> p0, uint32_t c0, id<MTLBuffer> p1, uint32_t c1,
+                               id<MTLBuffer> p2, uint32_t c2, id<MTLBuffer> p3, uint32_t c3, id<MTLBuffer> dst, uint32_t rows) {
+                uint32_t tot = c0 + c1 + c2 + c3;
+                struct { uint32_t rows, c0, c1, c2, c3, tot; } cp = { rows, c0, c1, c2, c3, tot };
+                [enc setComputePipelineState:ctx.p_cat4];
+                [enc setBuffer:p0 offset:0 atIndex:0]; [enc setBuffer:p1 offset:0 atIndex:1];
+                [enc setBuffer:p2 offset:0 atIndex:2]; [enc setBuffer:(p3 ? p3 : ctx.dummy) offset:0 atIndex:3];
+                [enc setBuffer:dst offset:0 atIndex:4]; [enc setBytes:&cp length:sizeof(cp) atIndex:5];
+                [enc dispatchThreads:MTLSizeMake(rows * tot, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            };
+
+            enc_cat(b_asr, D_hid, b_f0d, 1u, b_nd, 1u, nil, 0u, b_xa, t_dec);
+            uint32_t x_len = dec_enc.encode(ctx, enc, b_xa, t_dec, b_gbd, enc_go, b_gtA, b_gtB, b_gtC, b_gcol, b_gres, b_gsc, b_xb);
+            std::swap(b_xa, b_xb);
+            uint32_t x_ch = dec_enc.dim_out;
+
+            bool use_res = true;
+            for (size_t i = 0; i < dec_blks.size(); ++i) {
+                id<MTLBuffer> inp = b_xa, dst = b_xb;
+                if (use_res) {
+                    enc_cat(b_xa, x_ch, b_ares, asr_res.c_out, b_f0d, 1u, b_nd, 1u, b_xb, x_len);
+                    inp = b_xb; dst = b_xa;
+                }
+                x_len = dec_blks[i].encode(ctx, enc, inp, x_len, b_gbd, dec_gos[i], b_gtA, b_gtB, b_gtC, b_gcol, b_gres, b_gsc, dst);
+                if (!use_res) std::swap(b_xa, b_xb);
+                x_ch = dec_blks[i].dim_out;
+                if (dec_blks[i].has_pool) use_res = false;
+            }
+
+            /* ISTFTNet Generator Upsample + Harmonic Injection + AdaINResBlock1s */
+            uint32_t cur_len = x_len, cur_ch = x_ch;
+            const size_t num_ups = gen_ups.size(), num_k = rb_ks.size();
+            for (size_t i = 0; i < num_ups; ++i) {
+                uint32_t src_len = ctx.enc_conv1d(enc, gen_nc[i], b_har, b_gcol, b_sa, har_len);
+                id<MTLBuffer> x_src = gen_nres[i].encode(ctx, enc, b_sa, src_len, b_gbd, nres_gos[i], b_gtA, b_gtB, b_gcol, b_sb, b_sc2);
+
+                ctx.enc_util(enc, b_xa, b_xa, b_xb, cur_len * cur_ch, cur_ch, 0u, 0.1f);
+                cur_len = ctx.enc_conv_t1d(enc, gen_ups[i], b_xb, b_gcol, b_up, cur_len);
+                uint32_t ch = gen_ups[i].c_out;
+                id<MTLBuffer> up_act = b_up;
+                if (i + 1 == num_ups && cur_len >= 2u) {
+                    ctx.enc_util(enc, b_up, b_up, b_xb, (cur_len + 1u) * ch, ch, 3u, 0.0f);
+                    cur_len += 1u;
+                    up_act = b_xb;
+                }
+                uint32_t add_len = std::min(cur_len, src_len);
+                ctx.enc_util(enc, up_act, x_src, b_xa, add_len * ch, ch, 5u, 1.0f);
+
+                id<MTLBuffer> xs_cur = gen_rbs[i * num_k].encode(ctx, enc, b_xa, cur_len, b_gbd, rb_gos[i * num_k], b_gtA, b_gtB, b_gcol, b_xsa, b_xsb);
+                bool in_a = (xs_cur == b_xsa);
+                float inv_k = 1.0f / (float)num_k;
+                for (size_t j = 1; j < num_k; ++j) {
+                    size_t rbi = i * num_k + j;
+                    id<MTLBuffer> rbo = gen_rbs[rbi].encode(ctx, enc, b_xa, cur_len, b_gbd, rb_gos[rbi], b_gtA, b_gtB, b_gcol, b_rba, b_rbb);
+                    id<MTLBuffer> cur_xs = in_a ? b_xsa : b_xsb;
+                    if (j + 1 == num_k) {
+                        ctx.enc_util(enc, cur_xs, rbo, b_xb, cur_len * ch, ch, 1u, inv_k);
+                    } else {
+                        id<MTLBuffer> nxt_xs = in_a ? b_xsb : b_xsa;
+                        ctx.enc_util(enc, cur_xs, rbo, nxt_xs, cur_len * ch, ch, 5u, 1.0f);
+                        in_a = !in_a;
+                    }
+                }
+                std::swap(b_xa, b_xb);
+                cur_ch = ch;
+            }
+            ctx.enc_util(enc, b_xa, b_xa, b_xb, cur_len * cur_ch, cur_ch, 0u, 0.01f);
+            post_len = ctx.enc_conv1d(enc, conv_post, b_xb, b_gcol, b_post, cur_len);
+            ctx.enc_util(enc, b_post, b_post, b_sp, post_len * 2u * stft.n_bins, stft.n_bins, 4u, 0.0f);
+
+            /* GPU Overlap-Add Inverse STFT -> 24 kHz PCM directly on GPU! */
+            out_n = (post_len >= 2u) ? ((post_len - 1u) * stft.hop) : 0u;
+            if (out_n > 0u) {
+                struct { uint32_t N, T, nf, hp, nb; } istp = { out_n, post_len, stft.n_fft, stft.hop, stft.n_bins };
+                [enc setComputePipelineState:ctx.p_istft];
+                [enc setBuffer:b_sp offset:0 atIndex:0]; [enc setBuffer:b_wav offset:0 atIndex:1]; [enc setBytes:&istp length:sizeof(istp) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(out_n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        }
+        std::vector<float> audio(out_n);
+        if (out_n > 0u) memcpy(audio.data(), [b_wav contents], (size_t)out_n * 4);
+        return audio;
+    };
+
+    if (profile_ms) (void)run_synth(); /* warmup */
+    auto t0 = std::chrono::steady_clock::now();
+    auto audio = run_synth();
+    double synth_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    double audio_sec = (double)audio.size() / 24000.0;
+
+    size_t fin = 0; double sq = 0.0, peak = 0.0;
+    for (float v : audio) {
+        if (std::isfinite(v)) ++fin;
+        sq += (double)v * v;
+        peak = std::max(peak, fabs((double)v));
+    }
+    double rms = audio.empty() ? 0.0 : sqrt(sq / (double)audio.size());
+    if (!out_wav.empty()) write_wav_24k_pcm16(out_wav, audio);
+
+    printf("METAL_KOKORO_TTS device=%s nax=%d voice=%s wt=%.2fGB load=%.1fms phonemes=%u audio=%.2fs synth=%.2fms rtfx=%.1fx finite=%zu/%zu rms=%.4f peak=%.4f\n",
+           [[ctx.dev name] UTF8String], ctx.has_nax ? 1 : 0, voice_name.c_str(),
+           (double)wt / (1024.0 * 1024.0 * 1024.0), load_ms, seq_len, audio_sec, synth_ms,
+           (synth_ms > 0.0 ? audio_sec * 1000.0 / synth_ms : 0.0), fin, audio.size(), rms, peak);
+    return (fin == audio.size() && rms > 0.005) ? 0 : 1;
+}
+
+/* ============================================================================
+ * 5. Main + Exact FP64 Oracle Selftest (NAX + AdaIN1d+Snake1D + ConvTranspose1d)
+ * ============================================================================ */
+int main(int argc, char** argv) {
+    @autoreleasepool {
+        std::string model_dir, text = "Hello world. BloodEngine delivers native Apple Silicon neural speech synthesis.", voice = "af_heart", out_wav;
+        float speed = 1.0f;
+        bool selftest = false, profile_ms = false;
+        for (int i = 1; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--help" || a == "-h") {
+                printf("BloodEngine Metal Neural TTS Engine (Kokoro-82M 24 kHz)\n"
+                       "Usage: %s [--selftest] --model <kokoro-dir> [--text \"...\"] [--voice af_heart] [--speed 1.0] [--out out.wav] [--profile-ms]\n", argv[0]);
+                return 0;
+            }
+            else if (a == "--selftest") selftest = true;
+            else if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
+            else if (a == "--text" && i + 1 < argc) text = argv[++i];
+            else if (a == "--voice" && i + 1 < argc) voice = argv[++i];
+            else if (a == "--speed" && i + 1 < argc) speed = (float)atof(argv[++i]);
+            else if (a == "--out" && i + 1 < argc) out_wav = argv[++i];
+            else if (a == "--profile-ms") profile_ms = true;
+        }
+        MtlTtsCtx ctx;
+        if (!ctx.init()) { fprintf(stderr, "Metal TTS init failed\n"); return 1; }
+
+        if (selftest) {
+            /* 1. Verify AdaIN1d + Snake1D vs FP64 CPU */
+            const uint32_t T = 97u, C = 32u;
+            std::vector<float> x(T * C), gb(2u * C), al(C);
+            for (uint32_t i = 0; i < T * C; ++i) x[i] = sinf((float)i * 0.11f) * 1.2f;
+            for (uint32_t c = 0; c < C; ++c) { gb[c] = 0.2f * cosf((float)c); gb[C + c] = 0.1f * sinf((float)c); al[c] = 0.7f + 0.05f * c; }
+            id<MTLBuffer> bx = [ctx.dev newBufferWithBytes:x.data() length:x.size()*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bg = [ctx.dev newBufferWithBytes:gb.data() length:gb.size()*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> ba = [ctx.dev newBufferWithBytes:al.data() length:al.size()*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bo = [ctx.dev newBufferWithLength:x.size()*4 options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            ctx.enc_adain(enc, bx, bg, 0u, ba, bo, T, C, 2u, 0.0f);
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            const float* ho = (const float*)[bo contents];
+            double adain_err = 0.0;
+            for (uint32_t c = 0; c < C; ++c) {
+                double mu = 0.0, vr = 0.0;
+                for (uint32_t t = 0; t < T; ++t) mu += x[t * C + c]; mu /= T;
+                for (uint32_t t = 0; t < T; ++t) { double d = x[t * C + c] - mu; vr += d * d; }
+                double inv = 1.0 / sqrt(vr / T + 1e-5);
+                for (uint32_t t = 0; t < T; ++t) {
+                    double v = (x[t * C + c] - mu) * inv * (1.0 + gb[c]) + gb[C + c];
+                    double sn = sin((double)al[c] * v);
+                    double ref = v + (sn * sn) / (double)al[c];
+                    adain_err = std::max(adain_err, fabs((double)ho[t * C + c] - ref));
+                }
+            }
+            /* 2. Verify ConvTranspose1d (NAX/M3 GEMM + Lock-Free Col2Im) vs FP64 CPU */
+            const uint32_t Ti = 19u, Ci = 64u, Co = 32u, K = 12u, St = 6u, Pad = 3u;
+            std::vector<float> tx(Ti * Ci), tw(Ci * Co * K), tb(Co);
+            for (size_t i = 0; i < tx.size(); ++i) tx[i] = sinf((float)i * 0.07f) * 0.4f;
+            for (size_t i = 0; i < tw.size(); ++i) tw[i] = cosf((float)i * 0.05f) * 0.25f;
+            for (size_t i = 0; i < tb.size(); ++i) tb[i] = 0.1f * (float)i / Co;
+            uint32_t cols = Co * K;
+            std::vector<float> tw_tr((size_t)cols * Ci);
+            for (uint32_t ci = 0; ci < Ci; ++ci) for (uint32_t c = 0; c < cols; ++c) tw_tr[(size_t)c * Ci + ci] = tw[(size_t)ci * cols + c];
+            uint64_t wb = 0;
+            TtsConvT1d ct; ct.c_in = Ci; ct.c_out = Co; ct.K = K; ct.stride = St; ct.pad = Pad;
+            ct.lin = ctx.make_lin(tw_tr, nullptr, cols, Ci, wb);
+            ct.bias = [ctx.dev newBufferWithBytes:tb.data() length:tb.size()*4 options:MTLResourceStorageModeShared];
+            uint32_t To = (Ti - 1u) * St + K - 2u * Pad;
+            id<MTLBuffer> btx = [ctx.dev newBufferWithBytes:tx.data() length:tx.size()*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> byc = [ctx.dev newBufferWithLength:(size_t)Ti * cols * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bto = [ctx.dev newBufferWithLength:(size_t)To * Co * 4 options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cb2 = [ctx.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
+            ctx.enc_conv_t1d(enc2, ct, btx, byc, bto, Ti);
+            [enc2 endEncoding]; [cb2 commit]; [cb2 waitUntilCompleted];
+            const float* hto = (const float*)[bto contents];
+            std::vector<double> ref_o((size_t)To * Co, 0.0);
+            for (uint32_t t = 0; t < To; ++t) for (uint32_t c = 0; c < Co; ++c) ref_o[t * Co + c] = tb[c];
+            for (uint32_t ti = 0; ti < Ti; ++ti) for (uint32_t k = 0; k < K; ++k) {
+                int p = (int)(ti * St + k) - (int)Pad;
+                if (p < 0 || (uint32_t)p >= To) continue;
+                for (uint32_t co = 0; co < Co; ++co) {
+                    double acc = 0.0;
+                    for (uint32_t ci = 0; ci < Ci; ++ci) acc += (double)tx[ti * Ci + ci] * (double)(__fp16)tw[(ci * Co + co) * K + k];
+                    ref_o[(size_t)p * Co + co] += acc;
+                }
+            }
+            double ct_err = 0.0;
+            for (size_t i = 0; i < ref_o.size(); ++i) ct_err = std::max(ct_err, fabs((double)hto[i] - ref_o[i]));
+            printf("METAL_TTS_SELFTEST nax=%d adain_snake_err=%.3e conv_t1d_err=%.3e\n", ctx.has_nax ? 1 : 0, adain_err, ct_err);
+            return (adain_err < 1e-5 && ct_err < 2e-3) ? 0 : 1;
+        }
+        if (model_dir.empty()) { fprintf(stderr, "Missing --model <kokoro-dir>\n"); return 2; }
+        return run_kokoro_tts(ctx, model_dir, text, voice, speed, out_wav, profile_ms);
+    }
+}

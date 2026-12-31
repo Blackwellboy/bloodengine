@@ -830,6 +830,543 @@ kernel void be_diff_upsample_2x(
     uint oy = t % H2, bc = t / H2;
     dst[gid] = src[(ulong(bc) * p.H + (oy >> 1u)) * p.W + (ox >> 1u)];
 }
+
+struct Frame3dP { uint C; uint T; uint HW; uint t_idx; };
+kernel void be_diff_extract_frame_3d(
+    device const float *vol [[buffer(0)]],
+    device float *frame [[buffer(1)]],
+    constant Frame3dP &p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.C * p.HW) return;
+    uint c = gid / p.HW, s = gid - c * p.HW;
+    frame[gid] = vol[(ulong(c) * p.T + p.t_idx) * p.HW + s];
+}
+
+kernel void be_diff_insert_frame_3d(
+    device const float *frame [[buffer(0)]],
+    device float *vol [[buffer(1)]],
+    constant Frame3dP &p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.C * p.HW) return;
+    uint c = gid / p.HW, s = gid - c * p.HW;
+    vol[(ulong(c) * p.T + p.t_idx) * p.HW + s] = frame[gid];
+}
+
+struct TimeInterP { uint C; uint T_old; uint T_new; uint HW; };
+kernel void be_diff_time_interleave_3d(
+    device const float *in_vol [[buffer(0)]],
+    device const float *tc_vol [[buffer(1)]],
+    device float *out_vol [[buffer(2)]],
+    constant TimeInterP &p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint tot = p.C * p.T_new * p.HW;
+    if (gid >= tot) return;
+    uint s = gid % p.HW;
+    uint ct = gid / p.HW;
+    uint t = ct % p.T_new;
+    uint c = ct / p.T_new;
+    if (t == 0u) {
+        out_vol[gid] = in_vol[(ulong(c) * p.T_old) * p.HW + s];
+    } else {
+        uint T_rest = p.T_old - 1u;
+        uint tr = (t - 1u) >> 1u;
+        uint is_odd = (t - 1u) & 1u;
+        uint tc_c = is_odd ? (p.C + c) : c;
+        out_vol[gid] = tc_vol[(ulong(tc_c) * T_rest + tr) * p.HW + s];
+    }
+}
+)MSL";
+
+/* ============================================================================
+ * 0B. Apple M5 Metal 4.0 NAX Diffusion & 3D Video Super-Kernels
+ *   - 119 TOPS Full-K INT8xINT8->INT32 (zero-copy on WK_INT8, SLC-tiled on FP8/Affine4/8)
+ *   - 58 TFLOPS Direct BF16xBF16->FP32 cooperative matmul2d
+ *   - 8 KiB TG SRAM NAX FlashAttention D=128 (4 SGs, BM=64, BN=32, strided Q/K/V)
+ * ============================================================================ */
+static const char* kMetalDiffNaxMSL = R"MSL(
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+inline float nax_bf16(uint16_t b) { return as_type<float>(uint(b) << 16u); }
+inline float nax_fp8_e4m3(uint8_t u) {
+    uint sign = (uint(u) >> 7u) & 1u;
+    uint exp = (uint(u) >> 3u) & 0xFu;
+    uint mant = uint(u) & 0x7u;
+    if (exp == 0u) {
+        if (mant == 0u) return sign ? -0.0f : 0.0f;
+        float v = float(mant) * 0.001953125f;
+        return sign ? -v : v;
+    }
+    if (exp == 15u && mant == 7u) return 0.0f;
+    uint f = (sign << 31u) | ((exp + 120u) << 23u) | (mant << 20u);
+    return as_type<float>(f);
+}
+
+struct DiffQuantRowP { uint M; uint K; };
+kernel void be_diff_nax_quant_x_row_i8(
+    device const float *x [[buffer(0)]],
+    device int8_t *xi8 [[buffer(1)]],
+    device float *xsc [[buffer(2)]],
+    constant DiffQuantRowP &p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint m = tgid;
+    if (m >= p.M) return;
+    threadgroup float sm[8];
+    device const float *xr = x + ulong(m) * p.K;
+    device int8_t *dr = xi8 + ulong(m) * p.K;
+    float am = 0.0f;
+    uint k4 = p.K >> 2u;
+    device const float4 *xr4 = (device const float4 *)xr;
+    for (uint i = tid; i < k4; i += 256u) {
+        float4 v = fabs(xr4[i]);
+        am = max(am, max(max(v.x, v.y), max(v.z, v.w)));
+    }
+    for (uint c = (k4 << 2u) + tid; c < p.K; c += 256u) am = max(am, fabs(xr[c]));
+    am = simd_max(am);
+    if (lane == 0u) sm[sg] = am;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float g = simd_max((lane < 8u) ? sm[lane] : 0.0f);
+        if (lane == 0u) sm[0] = g;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float gmax = sm[0];
+    float sc = (gmax > 0.0f) ? (gmax * (1.0f / 127.0f)) : 0.0f;
+    float inv = (gmax > 0.0f) ? (127.0f / gmax) : 0.0f;
+    if (tid == 0u) xsc[m] = sc;
+    device char4 *dr4 = (device char4 *)dr;
+    for (uint i = tid; i < k4; i += 256u) {
+        float4 v = xr4[i] * inv;
+        dr4[i] = char4(
+            int8_t(clamp(int(rint(v.x)), -127, 127)),
+            int8_t(clamp(int(rint(v.y)), -127, 127)),
+            int8_t(clamp(int(rint(v.z)), -127, 127)),
+            int8_t(clamp(int(rint(v.w)), -127, 127)));
+    }
+    for (uint c = (k4 << 2u) + tid; c < p.K; c += 256u) {
+        dr[c] = int8_t(clamp(int(rint(xr[c] * inv)), -127, 127));
+    }
+}
+
+kernel void be_diff_nax_f32_to_bf16(
+    device const float *src [[buffer(0)]],
+    device bfloat *dst [[buffer(1)]],
+    constant uint &n [[buffer(2)]],
+    uint idx [[thread_position_in_grid]])
+{
+    uint i4 = idx << 2u;
+    if (i4 + 3u < n) {
+        float4 v = *(device const float4 *)(src + i4);
+        dst[i4 + 0u] = bfloat(v.x); dst[i4 + 1u] = bfloat(v.y);
+        dst[i4 + 2u] = bfloat(v.z); dst[i4 + 3u] = bfloat(v.w);
+    } else {
+        for (uint j = 0u; j < 4u && (i4 + j) < n; ++j) dst[i4 + j] = bfloat(src[i4 + j]);
+    }
+}
+
+kernel void be_diff_nax_f32_to_f16(
+    device const float *src [[buffer(0)]],
+    device half *dst [[buffer(1)]],
+    constant uint &n [[buffer(2)]],
+    uint idx [[thread_position_in_grid]])
+{
+    uint i4 = idx << 2u;
+    if (i4 + 3u < n) {
+        float4 v = clamp(*(device const float4 *)(src + i4), float4(-65504.0f), float4(65504.0f));
+        *(device half4 *)(dst + i4) = half4(v);
+    } else {
+        for (uint j = 0u; j < 4u && (i4 + j) < n; ++j) dst[i4 + j] = half(clamp(src[i4 + j], -65504.0f, 65504.0f));
+    }
+}
+
+struct DiffDeqRowI8P { uint kind; uint n0; uint nc; uint K; uint bits; uint gs; uint wpr; };
+kernel void be_diff_nax_deq_f16(
+    device const uint8_t *w [[buffer(0)]],
+    device const uint8_t *s [[buffer(1)]],
+    device const uint8_t *b [[buffer(2)]],
+    device half *wf16 [[buffer(3)]],
+    constant DiffDeqRowI8P &p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    /* Vectorized 4-element chunk per thread: 4x higher bandwidth on FP8/AFFINE-4/F32! */
+    uint k4 = p.K >> 2u;
+    uint tot4 = p.nc * k4;
+    if (gid >= tot4) return;
+    uint lr = gid / k4, c4 = gid - lr * k4;
+    uint c0 = c4 << 2u;
+    uint gn = p.n0 + lr;
+    device half *dst = wf16 + ulong(lr) * p.K + c0;
+
+    if (p.kind == 4u) {
+        uchar4 qb = *(device const uchar4 *)(w + ulong(gn) * p.K + c0);
+        float sc = ((device const float *)s)[gn];
+        float4 fv = float4(nax_fp8_e4m3(qb.x), nax_fp8_e4m3(qb.y), nax_fp8_e4m3(qb.z), nax_fp8_e4m3(qb.w)) * sc;
+        *(device half4 *)dst = half4(clamp(fv, float4(-65504.0f), float4(65504.0f)));
+    } else if (p.kind == 3u) {
+        uint gpr = p.K / p.gs;
+        uint g = c0 / p.gs;
+        float sc = nax_bf16(((device const uint16_t *)s)[ulong(gn) * gpr + g]);
+        float bi = nax_bf16(((device const uint16_t *)b)[ulong(gn) * gpr + g]);
+        device const uint *wr = ((device const uint *)w) + ulong(gn) * p.wpr;
+        if (p.bits == 4u) {
+            uint word = wr[c0 >> 3u];
+            uint sh0 = (c0 & 7u) << 2u;
+            uint v16 = (word >> sh0) & 0xFFFFu;
+            float4 qv = float4(float(v16 & 15u), float((v16 >> 4u) & 15u), float((v16 >> 8u) & 15u), float((v16 >> 12u) & 15u));
+            *(device half4 *)dst = half4(clamp(fma(qv, float4(sc), float4(bi)), float4(-65504.0f), float4(65504.0f)));
+        } else {
+            uint mask = (1u << p.bits) - 1u;
+            float4 fv;
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                uint c = c0 + j;
+                uint bit = c * p.bits, wi = bit >> 5u, sh = bit & 31u;
+                uint q = wr[wi] >> sh;
+                if (sh + p.bits > 32u) q |= wr[wi + 1u] << (32u - sh);
+                q &= mask;
+                fv[j] = fma(float(q), sc, bi);
+            }
+            *(device half4 *)dst = half4(clamp(fv, float4(-65504.0f), float4(65504.0f)));
+        }
+    } else if (p.kind == 2u) {
+        float4 fv = *(device const float4 *)(((device const float *)w) + ulong(gn) * p.K + c0);
+        *(device half4 *)dst = half4(clamp(fv, float4(-65504.0f), float4(65504.0f)));
+    }
+}
+
+struct DiffNaxGemmP { uint M; uint nc; uint N; uint n0; uint K; uint has_bias; };
+kernel void be_diff_nax_f16_64x128(
+    device half *A [[buffer(0)]],
+    device half *B [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *C [[buffer(3)]],
+    constant DiffNaxGemmP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]])
+{
+    uint y_col = tgid.x * 128u, y_row = tgid.y * 64u;
+    if (y_row >= p.M || y_col >= p.nc) return;
+    uint rows = min(64u, p.M - y_row);
+    uint cols = min(128u, p.nc - y_col);
+    constexpr auto desc = matmul2d_descriptor(
+        64, 128, static_cast<int>(dynamic_extent), false, true, true,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    using dev_h_t = tensor<device half, dextents<int, 2>, tensor_inline>;
+    dev_h_t tA(A + ulong(y_row) * p.K, dextents<int, 2>(int(p.K), int(rows)), array<int, 2>{1, int(p.K)});
+    dev_h_t tB(B + ulong(y_col) * p.K, dextents<int, 2>(int(p.K), int(cols)), array<int, 2>{1, int(p.K)});
+    auto ct = op.get_destination_cooperative_tensor<dev_h_t, dev_h_t, float>();
+    op.run(tA, tB, ct);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
+        if (ct.is_valid_element(i)) {
+            auto idx = ct.get_multidimensional_index(i);
+            uint lr = uint(idx[1]), lc = uint(idx[0]);
+            if (lr < rows && lc < cols) {
+                uint gm = y_row + lr, gn = p.n0 + y_col + lc;
+                float v = ct[i];
+                if (p.has_bias != 0u) v += bias[gn];
+                C[ulong(gm) * p.N + gn] = v;
+            }
+        }
+    }
+}
+
+kernel void be_diff_nax_deq_row_i8(
+    device const uint8_t *w [[buffer(0)]],
+    device const uint8_t *s [[buffer(1)]],
+    device const uint8_t *b [[buffer(2)]],
+    device int8_t *wi8 [[buffer(3)]],
+    device float *wsc [[buffer(4)]],
+    constant DiffDeqRowI8P &p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint lr = tgid;
+    if (lr >= p.nc) return;
+    uint gn = p.n0 + lr;
+    threadgroup float sm[8];
+    device int8_t *dr = wi8 + ulong(lr) * p.K;
+
+    if (p.kind == 4u) { /* WK_FP8: per-row scale s[gn] */
+        device const uint8_t *wr = w + ulong(gn) * p.K;
+        float row_s = ((device const float *)s)[gn];
+        float am = 0.0f;
+        for (uint c = tid; c < p.K; c += 256u) am = max(am, fabs(nax_fp8_e4m3(wr[c])));
+        am = simd_max(am);
+        if (lane == 0u) sm[sg] = am;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float g = simd_max((lane < 8u) ? sm[lane] : 0.0f);
+            if (lane == 0u) sm[0] = g;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float gmax = sm[0];
+        float sc = (gmax > 0.0f) ? (gmax * (1.0f / 127.0f)) : 0.0f;
+        float inv = (gmax > 0.0f) ? (127.0f / gmax) : 0.0f;
+        if (tid == 0u) wsc[lr] = sc * row_s;
+        for (uint c = tid; c < p.K; c += 256u) {
+            dr[c] = int8_t(clamp(int(rint(nax_fp8_e4m3(wr[c]) * inv)), -127, 127));
+        }
+        return;
+    }
+
+    if (p.kind == 3u) { /* WK_AFFINE (MFLUX-Q4 / MFLUX-Q8) */
+        uint gpr = p.K / p.gs;
+        uint mask = (1u << p.bits) - 1u;
+        device const uint *wr = ((device const uint *)w) + ulong(gn) * p.wpr;
+        device const uint16_t *sr = ((device const uint16_t *)s) + ulong(gn) * gpr;
+        device const uint16_t *br = ((device const uint16_t *)b) + ulong(gn) * gpr;
+        float am = 0.0f;
+        for (uint g = tid; g < gpr; g += 256u) {
+            float sc = nax_bf16(sr[g]), bi = nax_bf16(br[g]);
+            am = max(am, max(fabs(bi), fabs(fma(float(mask), sc, bi))));
+        }
+        am = simd_max(am);
+        if (lane == 0u) sm[sg] = am;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float g = simd_max((lane < 8u) ? sm[lane] : 0.0f);
+            if (lane == 0u) sm[0] = g;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float gmax = sm[0];
+        float sc = (gmax > 0.0f) ? (gmax * (1.0f / 127.0f)) : 0.0f;
+        float inv = (gmax > 0.0f) ? (127.0f / gmax) : 0.0f;
+        if (tid == 0u) wsc[lr] = sc;
+        if (p.bits == 4u) {
+            for (uint wi = tid; wi < p.wpr; wi += 256u) {
+                uint word = wr[wi];
+                uint c0 = wi << 3u;
+                uint g = c0 / p.gs;
+                float gsc = nax_bf16(sr[g]) * inv, gbi = nax_bf16(br[g]) * inv;
+                char4 q0(
+                    int8_t(clamp(int(rint(fma(float( word        & 15u), gsc, gbi))), -127, 127)),
+                    int8_t(clamp(int(rint(fma(float((word >>  4u) & 15u), gsc, gbi))), -127, 127)),
+                    int8_t(clamp(int(rint(fma(float((word >>  8u) & 15u), gsc, gbi))), -127, 127)),
+                    int8_t(clamp(int(rint(fma(float((word >> 12u) & 15u), gsc, gbi))), -127, 127)));
+                char4 q1(
+                    int8_t(clamp(int(rint(fma(float((word >> 16u) & 15u), gsc, gbi))), -127, 127)),
+                    int8_t(clamp(int(rint(fma(float((word >> 20u) & 15u), gsc, gbi))), -127, 127)),
+                    int8_t(clamp(int(rint(fma(float((word >> 24u) & 15u), gsc, gbi))), -127, 127)),
+                    int8_t(clamp(int(rint(fma(float((word >> 28u) & 15u), gsc, gbi))), -127, 127)));
+                *(device char4 *)(dr + c0)      = q0;
+                *(device char4 *)(dr + c0 + 4u) = q1;
+            }
+        } else {
+            for (uint c = tid; c < p.K; c += 256u) {
+                uint bit = c * p.bits, wi = bit >> 5u, sh = bit & 31u;
+                uint q = wr[wi] >> sh;
+                if (sh + p.bits > 32u) q |= wr[wi + 1u] << (32u - sh);
+                q &= mask;
+                uint g = c / p.gs;
+                float wv = fma(float(q), nax_bf16(sr[g]), nax_bf16(br[g]));
+                dr[c] = int8_t(clamp(int(rint(wv * inv)), -127, 127));
+            }
+        }
+    }
+}
+
+kernel void be_diff_nax_i8_fullk_64x128(
+    device int8_t *A [[buffer(0)]],
+    device const float *x_sc [[buffer(1)]],
+    device int8_t *B [[buffer(2)]],
+    device const float *w_sc [[buffer(3)]],
+    device const float *bias [[buffer(4)]],
+    device float *C [[buffer(5)]],
+    constant DiffNaxGemmP &p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]])
+{
+    uint y_col = tgid.x * 128u, y_row = tgid.y * 64u;
+    if (y_row >= p.M || y_col >= p.nc) return;
+    uint rows = min(64u, p.M - y_row);
+    uint cols = min(128u, p.nc - y_col);
+    constexpr auto desc = matmul2d_descriptor(
+        64, 128, static_cast<int>(dynamic_extent), false, true, true,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    using dev_i8_t = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
+    dev_i8_t tA(A + ulong(y_row) * p.K, dextents<int, 2>(int(p.K), int(rows)), array<int, 2>{1, int(p.K)});
+    dev_i8_t tB(B + ulong(y_col) * p.K, dextents<int, 2>(int(p.K), int(cols)), array<int, 2>{1, int(p.K)});
+    auto ct = op.get_destination_cooperative_tensor<dev_i8_t, dev_i8_t, int32_t>();
+    op.run(tA, tB, ct);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
+        if (ct.is_valid_element(i)) {
+            auto idx = ct.get_multidimensional_index(i);
+            uint lr = uint(idx[1]), lc = uint(idx[0]);
+            if (lr < rows && lc < cols) {
+                uint gm = y_row + lr, gn = p.n0 + y_col + lc;
+                float v = float(ct[i]) * (x_sc[gm] * w_sc[y_col + lc]);
+                if (p.has_bias != 0u) v += bias[gn];
+                C[ulong(gm) * p.N + gn] = v;
+            }
+        }
+    }
+}
+
+kernel void be_diff_nax_bf16_64x128(
+    device bfloat *A [[buffer(0)]],
+    device bfloat *B [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *C [[buffer(3)]],
+    constant DiffNaxGemmP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]])
+{
+    uint y_col = tgid.x * 128u, y_row = tgid.y * 64u;
+    if (y_row >= p.M || y_col >= p.nc) return;
+    uint rows = min(64u, p.M - y_row);
+    uint cols = min(128u, p.nc - y_col);
+    constexpr auto desc = matmul2d_descriptor(
+        64, 128, static_cast<int>(dynamic_extent), false, true, true,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    using dev_bf_t = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    dev_bf_t tA(A + ulong(y_row) * p.K, dextents<int, 2>(int(p.K), int(rows)), array<int, 2>{1, int(p.K)});
+    dev_bf_t tB(B + ulong(y_col) * p.K, dextents<int, 2>(int(p.K), int(cols)), array<int, 2>{1, int(p.K)});
+    auto ct = op.get_destination_cooperative_tensor<dev_bf_t, dev_bf_t, float>();
+    op.run(tA, tB, ct);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
+        if (ct.is_valid_element(i)) {
+            auto idx = ct.get_multidimensional_index(i);
+            uint lr = uint(idx[1]), lc = uint(idx[0]);
+            if (lr < rows && lc < cols) {
+                uint gm = y_row + lr, gn = p.n0 + y_col + lc;
+                float v = ct[i];
+                if (p.has_bias != 0u) v += bias[gn];
+                C[ulong(gm) * p.N + gn] = v;
+            }
+        }
+    }
+}
+
+/* 8.0 KiB TG SRAM M5 NAX FlashAttention D=128 (BM=64 = 4 SGs x 16, BN=32, zero Q/K/V transpose!) */
+struct DiffNaxFaP { uint Sq; uint Sk; uint vk; uint qh; uint kvh; float scale; uint causal; };
+kernel void be_diff_nax_fa_d128(
+    device bfloat *Q [[buffer(0)]],
+    device bfloat *K [[buffer(1)]],
+    device bfloat *V [[buffer(2)]],
+    device float *O [[buffer(3)]],
+    constant DiffNaxFaP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint qh = tgid.x;
+    const uint r_base = tgid.y * 64u + sg * 16u;
+    if (qh >= p.qh || r_base >= p.Sq) return;
+    const uint rows = min(16u, p.Sq - r_base);
+    const uint kvh = qh / (p.qh / p.kvh);
+    const int q_stride = int(p.qh * 128u);
+    const int kv_stride = int(p.kvh * 128u);
+
+    /* 4 SGs * (16*32 + 16 + 16 + 16) * 4 B = 8,960 B <= 16 KiB, 0 B alloca! */
+    threadgroup float sS_all[4][16 * 32];
+    threadgroup float sM_all[4][16];
+    threadgroup float sL_all[4][16];
+    threadgroup float sA_all[4][16];
+    threadgroup float *sS = sS_all[sg];
+    threadgroup float *sM = sM_all[sg];
+    threadgroup float *sL = sL_all[sg];
+    threadgroup float *sA = sA_all[sg];
+    threadgroup bfloat *sP = (threadgroup bfloat *)sS;
+
+    constexpr auto desc_qk = matmul2d_descriptor(16, 32, 128, false, true, true, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_pv = matmul2d_descriptor(16, 128, 32, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_qk, metal::execution_simdgroup> op_qk;
+    matmul2d<desc_pv, metal::execution_simdgroup> op_pv;
+
+    using dev_bf_t = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    using tg_p_t   = tensor<threadgroup bfloat, extents<int, 32, 16>, tensor_inline>;
+
+    dev_bf_t tQ(Q + ulong(r_base) * p.qh * 128u + ulong(qh) * 128u,
+                dextents<int, 2>(128, int(rows)), array<int, 2>{1, q_stride});
+    auto ct_s = op_qk.get_destination_cooperative_tensor<dev_bf_t, dev_bf_t, float>();
+    auto ct_o = op_pv.get_destination_cooperative_tensor<tg_p_t, dev_bf_t, float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct_o.get_capacity(); ++i) ct_o[i] = 0.0f;
+
+    if (lane < 16u) { sM[lane] = -INFINITY; sL[lane] = 0.0f; sA[lane] = 1.0f; }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint k_lim = p.causal ? min(p.vk, r_base + rows) : p.vk;
+    for (uint k0 = 0u; k0 < k_lim; k0 += 32u) {
+        uint bk = min(32u, k_lim - k0);
+        dev_bf_t tK(K + ulong(k0) * p.kvh * 128u + ulong(kvh) * 128u,
+                    dextents<int, 2>(128, int(bk)), array<int, 2>{1, kv_stride});
+        op_qk.run(tQ, tK, ct_s);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < ct_s.get_capacity(); ++i) {
+            if (ct_s.is_valid_element(i)) {
+                auto idx = ct_s.get_multidimensional_index(i);
+                uint lr = uint(idx[1]), lc = uint(idx[0]);
+                if (lr < 16u && lc < 32u) sS[lr * 32u + lc] = ct_s[i];
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint r = 0u; r < rows; ++r) {
+            uint gk = k0 + lane;
+            bool ok = (lane < bk) && (!p.causal || gk <= (r_base + r));
+            float scv = ok ? (sS[r * 32u + lane] * p.scale) : -INFINITY;
+            float rmax = simd_max(scv);
+            float m_old = sM[r];
+            float m_new = max(m_old, rmax);
+            float a = (m_old == -INFINITY || m_new == -INFINITY) ? 0.0f : metal::precise::exp(m_old - m_new);
+            float pv = (ok && m_new != -INFINITY) ? metal::precise::exp(scv - m_new) : 0.0f;
+            float rsum = simd_sum(pv);
+            if (lane == 0u) { sL[r] = fma(sL[r], a, rsum); sM[r] = m_new; sA[r] = a; }
+            sS[r * 32u + lane] = pv;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r = 0u; r < 16u; ++r) {
+            float pv = (r < rows && lane < bk) ? sS[r * 32u + lane] : 0.0f;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            sP[r * 32u + lane] = bfloat(pv);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < ct_o.get_capacity(); ++i) {
+            if (ct_o.is_valid_element(i)) {
+                auto idx = ct_o.get_multidimensional_index(i);
+                uint lr = uint(idx[1]);
+                if (lr < rows) ct_o[i] *= sA[lr];
+            }
+        }
+        tg_p_t tP(sP, extents<int, 32, 16>(), array<int, 2>{1, 32});
+        dev_bf_t tV(V + ulong(k0) * p.kvh * 128u + ulong(kvh) * 128u,
+                    dextents<int, 2>(128, int(bk)), array<int, 2>{1, kv_stride});
+        op_pv.run(tP, tV, ct_o);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct_o.get_capacity(); ++i) {
+        if (ct_o.is_valid_element(i)) {
+            auto idx = ct_o.get_multidimensional_index(i);
+            uint lr = uint(idx[1]), lc = uint(idx[0]);
+            if (lr < rows && lc < 128u) {
+                float ls = sL[lr];
+                float inv = (ls > 0.0f) ? (1.0f / ls) : 0.0f;
+                O[(ulong(r_base + lr) * p.qh + qh) * 128u + lc] = ct_o[i] * inv;
+            }
+        }
+    }
+}
 )MSL";
 
 namespace {
@@ -1114,13 +1651,24 @@ struct MtlDiffCtx {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> lib = nil;
+    id<MTLLibrary> lib4 = nil;
+    bool has_m5_nax = false;
     id<MTLComputePipelineState> p_qsgemm, p_qgemv, p_embed;
     id<MTLComputePipelineState> p_rms, p_hrms, p_ln_mod, p_qrope, p_rpair, p_sdpa, p_flash_sdpa;
     id<MTLComputePipelineState> p_act_pair, p_swiglu, p_uact, p_res_g, p_slice, p_concat;
     id<MTLComputePipelineState> p_gn2d, p_wrms, p_im2c2d, p_im2c3d, p_scat, p_trans, p_up2x;
+    id<MTLComputePipelineState> p_ext3d, p_ins3d, p_tint3d;
+    /* Metal 4.0 M5 NAX pipelines */
+    id<MTLComputePipelineState> p_nax_qx = nil, p_nax_f2bf = nil, p_nax_f2f16 = nil;
+    id<MTLComputePipelineState> p_nax_deq_i8 = nil, p_nax_deq_f16 = nil;
+    id<MTLComputePipelineState> p_nax_i8_64x128 = nil, p_nax_bf16_64x128 = nil, p_nax_f16_64x128 = nil, p_nax_fa_d128 = nil;
     id<MTLBuffer> dummy = nil;
     id<MTLBuffer> im2col = nil, conv_tile = nil;
+    id<MTLBuffer> b_nax_xi8 = nil, b_nax_xsc = nil, b_nax_xbf = nil;
+    id<MTLBuffer> b_nax_wi8 = nil, b_nax_wsc = nil, b_nax_wbf = nil;
+    id<MTLBuffer> b_fa_qbf = nil, b_fa_kbf = nil, b_fa_vbf = nil;
     size_t im2col_cap = 0, conv_tile_cap = 0;
+    size_t nax_x_cap = 0, nax_xrow_cap = 0, nax_w_cap = 0, nax_wrow_cap = 0, fa_qkv_cap = 0;
 
     bool init() {
         dev = MTLCreateSystemDefaultDevice();
@@ -1161,9 +1709,57 @@ struct MtlDiffCtx {
         p_scat    = mk("be_diff_scatter_mc_to_cm");
         p_trans   = mk("be_diff_transpose_2d");
         p_up2x    = mk("be_diff_upsample_2x");
+        p_ext3d   = mk("be_diff_extract_frame_3d");
+        p_ins3d   = mk("be_diff_insert_frame_3d");
+        p_tint3d  = mk("be_diff_time_interleave_3d");
         dummy = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
         ensure_im2col(4096ULL * 10368ULL);
         ensure_conv_tile(4096ULL * 1024ULL);
+
+        /* Detect Apple10+ M5 NAX (macOS 26.2+ & Apple M5+, respecting BE_EMULATE_NO_NAX=1) */
+        const char* no_nax = std::getenv("BE_EMULATE_NO_NAX");
+        if (!no_nax || std::atoi(no_nax) == 0) {
+            NSString* arch = nil;
+            if ([dev respondsToSelector:@selector(architecture)]) {
+                id aobj = [dev performSelector:@selector(architecture)];
+                if ([aobj respondsToSelector:@selector(name)]) arch = [aobj performSelector:@selector(name)];
+            }
+            if (arch && [arch hasPrefix:@"applegpu_g"]) {
+                const char* s = [arch UTF8String] + 10;
+                int gen = std::atoi(s);
+                bool ends_p = ([arch hasSuffix:@"p"]);
+                has_m5_nax = (gen >= (ends_p ? 18 : 17));
+            }
+            if (has_m5_nax) {
+                MTLCompileOptions* o4 = [[MTLCompileOptions alloc] init];
+#if defined(__MAC_26_0) || defined(MTLLanguageVersion4_0)
+                o4.languageVersion = (MTLLanguageVersion)0x40000;
+#else
+                o4.languageVersion = (MTLLanguageVersion)0x40000;
+#endif
+                NSError* e4 = nil;
+                lib4 = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalDiffNaxMSL] options:o4 error:&e4];
+                if (lib4) {
+                    auto mk4 = [&](const char* nm) -> id<MTLComputePipelineState> {
+                        id<MTLFunction> fn = [lib4 newFunctionWithName:[NSString stringWithUTF8String:nm]];
+                        return fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
+                    };
+                    p_nax_qx          = mk4("be_diff_nax_quant_x_row_i8");
+                    p_nax_f2bf        = mk4("be_diff_nax_f32_to_bf16");
+                    p_nax_f2f16       = mk4("be_diff_nax_f32_to_f16");
+                    p_nax_deq_i8      = mk4("be_diff_nax_deq_row_i8");
+                    p_nax_deq_f16     = mk4("be_diff_nax_deq_f16");
+                    p_nax_i8_64x128   = mk4("be_diff_nax_i8_fullk_64x128");
+                    p_nax_bf16_64x128 = mk4("be_diff_nax_bf16_64x128");
+                    p_nax_f16_64x128  = mk4("be_diff_nax_f16_64x128");
+                    p_nax_fa_d128     = mk4("be_diff_nax_fa_d128");
+                    if (!p_nax_i8_64x128 || !p_nax_bf16_64x128 || !p_nax_f16_64x128) has_m5_nax = false;
+                } else {
+                    std::fprintf(stderr, "[DIFF-NAX] Metal 4.0 compile failed: %s\n", e4 ? [[e4 localizedDescription] UTF8String] : "unknown");
+                    has_m5_nax = false;
+                }
+            }
+        }
         return true;
     }
 
@@ -1182,10 +1778,117 @@ struct MtlDiffCtx {
             conv_tile = [dev newBufferWithLength:conv_tile_cap * 4 options:MTLResourceStorageModeShared];
         }
     }
+    void ensure_nax_x(size_t elems, size_t rows) {
+        if (elems > nax_x_cap) {
+            nax_x_cap = elems;
+            b_nax_xi8 = [dev newBufferWithLength:nax_x_cap options:MTLResourceStorageModeShared];
+            b_nax_xbf = [dev newBufferWithLength:nax_x_cap * 2 options:MTLResourceStorageModeShared];
+        }
+        if (rows > nax_xrow_cap) {
+            nax_xrow_cap = rows;
+            b_nax_xsc = [dev newBufferWithLength:nax_xrow_cap * 4 options:MTLResourceStorageModeShared];
+        }
+    }
+    void ensure_nax_w(size_t elems, size_t rows) {
+        if (elems > nax_w_cap) {
+            nax_w_cap = elems;
+            b_nax_wi8 = [dev newBufferWithLength:nax_w_cap options:MTLResourceStorageModeShared];
+            b_nax_wbf = [dev newBufferWithLength:nax_w_cap * 2 options:MTLResourceStorageModeShared];
+        }
+        if (rows > nax_wrow_cap) {
+            nax_wrow_cap = rows;
+            b_nax_wsc = [dev newBufferWithLength:nax_wrow_cap * 4 options:MTLResourceStorageModeShared];
+        }
+    }
+    void ensure_fa_qkv(size_t elems) {
+        if (elems > fa_qkv_cap) {
+            fa_qkv_cap = elems;
+            b_fa_qbf = [dev newBufferWithLength:fa_qkv_cap * 2 options:MTLResourceStorageModeShared];
+            b_fa_kbf = [dev newBufferWithLength:fa_qkv_cap * 2 options:MTLResourceStorageModeShared];
+            b_fa_vbf = [dev newBufferWithLength:fa_qkv_cap * 2 options:MTLResourceStorageModeShared];
+        }
+    }
 
-    /* Zero-DRAM-Weight-Staging Tiled simdgroup_half8x8 Linear (1 dispatch, 0 w_f16/x_f16 DRAM copy!) */
+    /* M5 Metal 4.0 NAX 119-TOPS INT8 / 58-TFLOPS BF16 + Metal 3 Tiled simdgroup_half8x8 Linear */
     void encode_linear(id<MTLComputeCommandEncoder> enc, const MtlLinear& w, id<MTLBuffer> x, size_t x_off, id<MTLBuffer> y, size_t y_off, uint32_t M) {
         if (M == 0 || w.N == 0 || w.K == 0) return;
+        if (has_m5_nax && M >= 32u && w.N >= 32u && w.K >= 64u && (w.K & 15u) == 0u) {
+            ensure_nax_x(static_cast<size_t>(M) * w.K, M);
+            if (w.kind == WK_INT8) {
+                /* 119 TOPS Zero-Copy Full-K INT8 x INT8 -> INT32 M5 NAX directly on w.w & w.s! */
+                struct { uint32_t M, K; } qxp = { M, w.K };
+                [enc setComputePipelineState:p_nax_qx];
+                [enc setBuffer:x offset:x_off atIndex:0];
+                [enc setBuffer:b_nax_xi8 offset:0 atIndex:1];
+                [enc setBuffer:b_nax_xsc offset:0 atIndex:2];
+                [enc setBytes:&qxp length:sizeof(qxp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                struct { uint32_t M, nc, N, n0, K, hb; } gp = { M, w.N, w.N, 0u, w.K, w.bias ? 1u : 0u };
+                [enc setComputePipelineState:p_nax_i8_64x128];
+                [enc setBuffer:b_nax_xi8 offset:0 atIndex:0];
+                [enc setBuffer:b_nax_xsc offset:0 atIndex:1];
+                [enc setBuffer:w.w offset:0 atIndex:2];
+                [enc setBuffer:w.s offset:0 atIndex:3];
+                [enc setBuffer:(w.bias ? w.bias : dummy) offset:0 atIndex:4];
+                [enc setBuffer:y offset:y_off atIndex:5];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 127u) / 128u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return;
+            }
+            if (w.kind == WK_BF16) {
+                /* 58 TFLOPS Zero-Copy BF16 x BF16 -> FP32 M5 NAX directly on w.w! */
+                uint32_t nx = M * w.K, nx4 = (nx + 3u) >> 2u;
+                [enc setComputePipelineState:p_nax_f2bf];
+                [enc setBuffer:x offset:x_off atIndex:0];
+                [enc setBuffer:b_nax_xbf offset:0 atIndex:1];
+                [enc setBytes:&nx length:4 atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(nx4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                struct { uint32_t M, nc, N, n0, K, hb; } gp = { M, w.N, w.N, 0u, w.K, w.bias ? 1u : 0u };
+                [enc setComputePipelineState:p_nax_bf16_64x128];
+                [enc setBuffer:b_nax_xbf offset:0 atIndex:0];
+                [enc setBuffer:w.w offset:0 atIndex:1];
+                [enc setBuffer:(w.bias ? w.bias : dummy) offset:0 atIndex:2];
+                [enc setBuffer:y offset:y_off atIndex:3];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 127u) / 128u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return;
+            }
+            if (w.kind == WK_F32 || w.kind == WK_FP8 || w.kind == WK_AFFINE) {
+                /* 58 TFLOPS FP16 (10-bit mantissa = 8x more precise than BF16!) vectorized deq + M5 NAX! */
+                uint32_t nx = M * w.K, nx4 = (nx + 3u) >> 2u;
+                [enc setComputePipelineState:p_nax_f2f16];
+                [enc setBuffer:x offset:x_off atIndex:0];
+                [enc setBuffer:b_nax_xbf offset:0 atIndex:1];
+                [enc setBytes:&nx length:4 atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(nx4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                const uint32_t n_tile = (w.K <= 4096u) ? 4096u : 2048u;
+                ensure_nax_w(static_cast<size_t>(std::min(n_tile, w.N)) * w.K, std::min(n_tile, w.N));
+                for (uint32_t n0 = 0u; n0 < w.N; n0 += n_tile) {
+                    uint32_t nc = std::min(n_tile, w.N - n0);
+                    struct { uint32_t kind, n0, nc, K, bits, gs, wpr; } dp = { w.kind, n0, nc, w.K, w.bits, w.gs, w.wpr };
+                    [enc setComputePipelineState:p_nax_deq_f16];
+                    [enc setBuffer:w.w offset:0 atIndex:0];
+                    [enc setBuffer:(w.s ? w.s : dummy) offset:0 atIndex:1];
+                    [enc setBuffer:(w.b ? w.b : dummy) offset:0 atIndex:2];
+                    [enc setBuffer:b_nax_wbf offset:0 atIndex:3];
+                    [enc setBytes:&dp length:sizeof(dp) atIndex:4];
+                    [enc dispatchThreads:MTLSizeMake(nc * (w.K >> 2u), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    struct { uint32_t M, nc, N, n0, K, hb; } gp = { M, nc, w.N, n0, w.K, w.bias ? 1u : 0u };
+                    [enc setComputePipelineState:p_nax_f16_64x128];
+                    [enc setBuffer:b_nax_xbf offset:0 atIndex:0];
+                    [enc setBuffer:b_nax_wbf offset:0 atIndex:1];
+                    [enc setBuffer:(w.bias ? w.bias : dummy) offset:0 atIndex:2];
+                    [enc setBuffer:y offset:y_off atIndex:3];
+                    [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((nc + 127u) / 128u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                return;
+            }
+        }
         struct { uint32_t kind, M, N, K, bits, gs, wpr, hb; } qp = { w.kind, M, w.N, w.K, w.bits, w.gs, w.wpr, w.bias ? 1u : 0u };
         if (M >= 4u) {
             [enc setComputePipelineState:p_qsgemm];
@@ -1211,7 +1914,7 @@ struct MtlDiffCtx {
         }
     }
 
-    /* Unified FlashAttention / SDPA launcher: uses 14.75 KiB tiled simdgroup_half8x8 FlashAttention for HD=64/128! */
+    /* Unified FlashAttention / SDPA launcher: M5 NAX D=128 (8 KiB TG SRAM) or Metal 3 tiled half8x8 FlashAttention! */
     void encode_sdpa(
         id<MTLComputeCommandEncoder> enc,
         id<MTLBuffer> b_q, size_t q_off, id<MTLBuffer> b_k, size_t k_off, id<MTLBuffer> b_v, size_t v_off,
@@ -1219,6 +1922,27 @@ struct MtlDiffCtx {
         uint32_t Sq, uint32_t Sk, uint32_t vk, uint32_t qh, uint32_t kvh, uint32_t hd,
         float sc, uint32_t causal, uint32_t has_rb)
     {
+        if (has_m5_nax && has_rb == 0u && hd == 128u && Sq >= 64u && vk >= 32u && p_nax_fa_d128 && p_nax_f2bf) {
+            uint32_t nq = Sq * qh * 128u, nkv = Sk * kvh * 128u;
+            ensure_fa_qkv(std::max<size_t>(nq, nkv));
+            [enc setComputePipelineState:p_nax_f2bf];
+            [enc setBuffer:b_q offset:q_off atIndex:0]; [enc setBuffer:b_fa_qbf offset:0 atIndex:1]; [enc setBytes:&nq length:4 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake((nq + 3u) >> 2u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setBuffer:b_k offset:k_off atIndex:0]; [enc setBuffer:b_fa_kbf offset:0 atIndex:1]; [enc setBytes:&nkv length:4 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake((nkv + 3u) >> 2u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setBuffer:b_v offset:v_off atIndex:0]; [enc setBuffer:b_fa_vbf offset:0 atIndex:1]; [enc setBytes:&nkv length:4 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake((nkv + 3u) >> 2u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            struct { uint32_t Sq, Sk, vk, qh, kvh; float scale; uint32_t causal; } fp = { Sq, Sk, vk, qh, kvh, sc, causal };
+            [enc setComputePipelineState:p_nax_fa_d128];
+            [enc setBuffer:b_fa_qbf offset:0 atIndex:0];
+            [enc setBuffer:b_fa_kbf offset:0 atIndex:1];
+            [enc setBuffer:b_fa_vbf offset:0 atIndex:2];
+            [enc setBuffer:b_o offset:0 atIndex:3];
+            [enc setBytes:&fp length:sizeof(fp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(qh, (Sq + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         struct { uint32_t Sq, Sk, vk, qh, kvh, hd; float sc; uint32_t cm, rb; } sp = { Sq, Sk, vk, qh, kvh, hd, sc, causal, has_rb };
         const bool use_flash = (has_rb == 0u) && (hd == 64u || hd == 128u) && (Sq >= 8u) && (p_flash_sdpa != nil);
         [enc setComputePipelineState:(use_flash ? p_flash_sdpa : p_sdpa)];
@@ -1382,8 +2106,8 @@ static bool load_mtl_linear(
             tot_bytes += out.bytes;
             return true;
         }
-        if (requant == "mflux4" || requant == "mflux8") {
-            uint32_t bits = (requant == "mflux4") ? 4u : 8u;
+        if (requant == "mflux4" || requant == "mflux8" || requant == "q4" || requant == "q8") {
+            uint32_t bits = (requant == "mflux4" || requant == "q4") ? 4u : 8u;
             uint32_t gs = 64u, gpr = K / gs, wpr = (K * bits) / 32u;
             float qmax = static_cast<float>((1u << bits) - 1u);
             out.kind = WK_AFFINE; out.bits = bits; out.gs = gs; out.wpr = wpr;
@@ -1965,10 +2689,8 @@ static bool run_mtl_flux2_vae_decode(
         const float* bn_v = b_bnv ? static_cast<const float*>([b_bnv contents]) : nullptr;
 
         uint32_t h = H_img / 8u, w = W_img / 8u, Hp = h / 2u, Wp = w / 2u;
-        size_t max_act = static_cast<size_t>(512) * H_img * W_img;
-        id<MTLBuffer> b_a = ctx.alloc_f32(max_act), b_b = ctx.alloc_f32(max_act);
-        id<MTLBuffer> b_t1 = ctx.alloc_f32(max_act), b_t2 = ctx.alloc_f32(max_act);
-        float* z32 = static_cast<float*>([b_a contents]);
+        /* Exact VAE peak footprint (128*H*W vs old 512*H*W = 4x less RAM) + Tiled 512x512 decode for >512px! */
+        std::vector<float> z_full(static_cast<size_t>(32u) * h * w);
         for (uint32_t py = 0; py < Hp; ++py) {
             for (uint32_t px = 0; px < Wp; ++px) {
                 const float* src = lat_n128.data() + static_cast<size_t>(py * Wp + px) * 128u;
@@ -1977,70 +2699,125 @@ static bool run_mtl_flux2_vae_decode(
                         for (uint32_t dx = 0; dx < 2u; ++dx) {
                             uint32_t c128 = c * 4u + dy * 2u + dx;
                             float m = bn_m ? bn_m[c128] : 0.0f, vr = bn_v ? bn_v[c128] : 1.0f;
-                            z32[(static_cast<size_t>(c) * h + (py * 2u + dy)) * w + (px * 2u + dx)] = src[c128] * std::sqrt(vr + 1e-4f) + m;
+                            z_full[(static_cast<size_t>(c) * h + (py * 2u + dy)) * w + (px * 2u + dx)] = src[c128] * std::sqrt(vr + 1e-4f) + m;
                         }
             }
         }
-
-        {
-            MtlConv2d pq_conv, conv_in;
-            load_mtl_conv2d(ctx.dev, st, "post_quant_conv", pq_conv, tb);
-            load_mtl_conv2d(ctx.dev, st, "decoder.conv_in", conv_in, tb);
-            id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            encode_conv2d(ctx, enc, pq_conv, b_a, b_b, h, w, 0, 0, 0, 0, 1u);
-            encode_conv2d(ctx, enc, conv_in, b_b, b_a, h, w, 1, 1, 1, 1, 1u);
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-        }
-        {
-            MtlFlux2ResBlock rb0, rb1;
-            load_mtl_flux2_resblock(ctx.dev, st, "decoder.mid_block.resnets.0", rb0, tb);
-            run_mtl_flux2_resblock(ctx, rb0, b_a, b_b, b_t1, b_t2, h, w); std::swap(b_a, b_b);
-            run_mtl_flux2_vae_mid_attn(ctx, st, "decoder.mid_block.attentions.0", b_a, h, w, tb);
-            load_mtl_flux2_resblock(ctx.dev, st, "decoder.mid_block.resnets.1", rb1, tb);
-            run_mtl_flux2_resblock(ctx, rb1, b_a, b_b, b_t1, b_t2, h, w); std::swap(b_a, b_b);
-        }
-        for (uint32_t bi = 0; bi < 4u; ++bi) {
-            for (uint32_t ri = 0; ri < 3u; ++ri) {
-                MtlFlux2ResBlock rb;
-                load_mtl_flux2_resblock(ctx.dev, st, "decoder.up_blocks." + std::to_string(bi) + ".resnets." + std::to_string(ri), rb, tb);
-                run_mtl_flux2_resblock(ctx, rb, b_a, b_b, b_t1, b_t2, h, w);
-                std::swap(b_a, b_b);
-            }
-            std::string usp = "decoder.up_blocks." + std::to_string(bi) + ".upsamplers.0.conv";
-            if (st.has(usp + ".weight")) {
-                MtlConv2d us; load_mtl_conv2d(ctx.dev, st, usp, us, tb);
+        auto decode_tile_latent = [&](const float* z_in, uint32_t th, uint32_t tw, std::vector<float>& tile_rgb_hwc) {
+            uint32_t H_t = th * 8u, W_t = tw * 8u;
+            size_t max_act = std::max<size_t>(static_cast<size_t>(512u) * (th * 4u) * (tw * 4u),
+                                              static_cast<size_t>(128u) * H_t * W_t);
+            id<MTLBuffer> b_a = ctx.alloc_f32(max_act), b_b = ctx.alloc_f32(max_act);
+            id<MTLBuffer> b_t1 = ctx.alloc_f32(max_act), b_t2 = ctx.alloc_f32(max_act);
+            std::memcpy([b_a contents], z_in, static_cast<size_t>(32u) * th * tw * 4u);
+            uint32_t ch = th, cw = tw;
+            {
+                MtlConv2d pq_conv, conv_in;
+                load_mtl_conv2d(ctx.dev, st, "post_quant_conv", pq_conv, tb);
+                load_mtl_conv2d(ctx.dev, st, "decoder.conv_in", conv_in, tb);
                 id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                struct { uint32_t BC, H, W; } up = { us.C_in, h, w };
-                [enc setComputePipelineState:ctx.p_up2x];
-                [enc setBuffer:b_a offset:0 atIndex:0]; [enc setBuffer:b_b offset:0 atIndex:1]; [enc setBytes:&up length:sizeof(up) atIndex:2];
-                [enc dispatchThreads:MTLSizeMake(us.C_in * (h * 2u) * (w * 2u), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                h *= 2u; w *= 2u;
-                encode_conv2d(ctx, enc, us, b_b, b_a, h, w, 1, 1, 1, 1, 1u);
+                encode_conv2d(ctx, enc, pq_conv, b_a, b_b, ch, cw, 0, 0, 0, 0, 1u);
+                encode_conv2d(ctx, enc, conv_in, b_b, b_a, ch, cw, 1, 1, 1, 1, 1u);
                 [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
             }
-        }
-        {
-            id<MTLBuffer> cn_w = load_vec_f32_mtl(ctx.dev, st, "decoder.conv_norm_out.weight", tb);
-            id<MTLBuffer> cn_b = load_vec_f32_mtl(ctx.dev, st, "decoder.conv_norm_out.bias", tb);
-            MtlConv2d conv_out; load_mtl_conv2d(ctx.dev, st, "decoder.conv_out", conv_out, tb);
-            id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            struct { uint32_t C, HW, g; float eps; uint32_t s; } gp = { 128u, h * w, 32u, 1e-6f, 1u };
-            [enc setComputePipelineState:ctx.p_gn2d];
-            [enc setBuffer:b_a offset:0 atIndex:0]; [enc setBuffer:cn_w offset:0 atIndex:1]; [enc setBuffer:cn_b offset:0 atIndex:2]; [enc setBuffer:b_b offset:0 atIndex:3];
-            [enc setBytes:&gp length:sizeof(gp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            encode_conv2d(ctx, enc, conv_out, b_b, b_a, h, w, 1, 1, 1, 1, 1u);
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-        }
-
-        const float* chw = static_cast<const float*>([b_a contents]);
-        out_rgb_hwc.resize(static_cast<size_t>(h * w) * 3u);
-        for (uint32_t y = 0; y < h; ++y)
-            for (uint32_t x = 0; x < w; ++x)
-                for (uint32_t c = 0; c < 3u; ++c) {
-                    float v = chw[(static_cast<size_t>(c) * h + y) * w + x] * 0.5f + 0.5f;
-                    out_rgb_hwc[(static_cast<size_t>(y) * w + x) * 3u + c] = std::max(0.0f, std::min(1.0f, v));
+            {
+                MtlFlux2ResBlock rb0, rb1;
+                load_mtl_flux2_resblock(ctx.dev, st, "decoder.mid_block.resnets.0", rb0, tb);
+                run_mtl_flux2_resblock(ctx, rb0, b_a, b_b, b_t1, b_t2, ch, cw); std::swap(b_a, b_b);
+                run_mtl_flux2_vae_mid_attn(ctx, st, "decoder.mid_block.attentions.0", b_a, ch, cw, tb);
+                load_mtl_flux2_resblock(ctx.dev, st, "decoder.mid_block.resnets.1", rb1, tb);
+                run_mtl_flux2_resblock(ctx, rb1, b_a, b_b, b_t1, b_t2, ch, cw); std::swap(b_a, b_b);
+            }
+            for (uint32_t bi = 0; bi < 4u; ++bi) {
+                for (uint32_t ri = 0; ri < 3u; ++ri) {
+                    MtlFlux2ResBlock rb;
+                    load_mtl_flux2_resblock(ctx.dev, st, "decoder.up_blocks." + std::to_string(bi) + ".resnets." + std::to_string(ri), rb, tb);
+                    run_mtl_flux2_resblock(ctx, rb, b_a, b_b, b_t1, b_t2, ch, cw);
+                    std::swap(b_a, b_b);
                 }
+                std::string usp = "decoder.up_blocks." + std::to_string(bi) + ".upsamplers.0.conv";
+                if (st.has(usp + ".weight")) {
+                    MtlConv2d us; load_mtl_conv2d(ctx.dev, st, usp, us, tb);
+                    id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    struct { uint32_t BC, H, W; } up = { us.C_in, ch, cw };
+                    [enc setComputePipelineState:ctx.p_up2x];
+                    [enc setBuffer:b_a offset:0 atIndex:0]; [enc setBuffer:b_b offset:0 atIndex:1]; [enc setBytes:&up length:sizeof(up) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(us.C_in * (ch * 2u) * (cw * 2u), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    ch *= 2u; cw *= 2u;
+                    encode_conv2d(ctx, enc, us, b_b, b_a, ch, cw, 1, 1, 1, 1, 1u);
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                }
+            }
+            {
+                id<MTLBuffer> cn_w = load_vec_f32_mtl(ctx.dev, st, "decoder.conv_norm_out.weight", tb);
+                id<MTLBuffer> cn_b = load_vec_f32_mtl(ctx.dev, st, "decoder.conv_norm_out.bias", tb);
+                MtlConv2d conv_out; load_mtl_conv2d(ctx.dev, st, "decoder.conv_out", conv_out, tb);
+                id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                struct { uint32_t C, HW, g; float eps; uint32_t s; } gp = { 128u, ch * cw, 32u, 1e-6f, 1u };
+                [enc setComputePipelineState:ctx.p_gn2d];
+                [enc setBuffer:b_a offset:0 atIndex:0]; [enc setBuffer:cn_w offset:0 atIndex:1]; [enc setBuffer:cn_b offset:0 atIndex:2]; [enc setBuffer:b_b offset:0 atIndex:3];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                encode_conv2d(ctx, enc, conv_out, b_b, b_a, ch, cw, 1, 1, 1, 1, 1u);
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            }
+            const float* chw = static_cast<const float*>([b_a contents]);
+            tile_rgb_hwc.resize(static_cast<size_t>(ch * cw) * 3u);
+            for (uint32_t y = 0; y < ch; ++y)
+                for (uint32_t x = 0; x < cw; ++x)
+                    for (uint32_t c = 0; c < 3u; ++c) {
+                        float v = chw[(static_cast<size_t>(c) * ch + y) * cw + x] * 0.5f + 0.5f;
+                        tile_rgb_hwc[(static_cast<size_t>(y) * cw + x) * 3u + c] = std::max(0.0f, std::min(1.0f, v));
+                    }
+        };
+
+        if (H_img <= 512u && W_img <= 512u) {
+            decode_tile_latent(z_full.data(), h, w, out_rgb_hwc);
+        } else {
+            /* Seamless 512x512 Tiled VAE Decode (64x64 latent tiles, 8-latent=64px feathering blend -> <512 MiB @ 1024^2!) */
+            const uint32_t tile_lat = 64u, ov_lat = 8u, step_lat = tile_lat - ov_lat;
+            out_rgb_hwc.assign(static_cast<size_t>(H_img * W_img) * 3u, 0.0f);
+            std::vector<float> w_acc(static_cast<size_t>(H_img * W_img), 0.0f);
+            for (uint32_t ty0 = 0u; ty0 < h; ty0 += step_lat) {
+                uint32_t ty1 = std::min(h, ty0 + tile_lat);
+                if (ty1 == h && ty1 > tile_lat) ty0 = h - tile_lat;
+                uint32_t th = ty1 - ty0;
+                for (uint32_t tx0 = 0u; tx0 < w; tx0 += step_lat) {
+                    uint32_t tx1 = std::min(w, tx0 + tile_lat);
+                    if (tx1 == w && tx1 > tile_lat) tx0 = w - tile_lat;
+                    uint32_t tw = tx1 - tx0;
+                    std::vector<float> z_tile(static_cast<size_t>(32u) * th * tw);
+                    for (uint32_t c = 0u; c < 32u; ++c)
+                        for (uint32_t y = 0u; y < th; ++y)
+                            std::memcpy(&z_tile[(static_cast<size_t>(c) * th + y) * tw],
+                                        &z_full[(static_cast<size_t>(c) * h + (ty0 + y)) * w + tx0], tw * 4u);
+                    std::vector<float> t_rgb;
+                    decode_tile_latent(z_tile.data(), th, tw, t_rgb);
+                    uint32_t py0 = ty0 * 8u, px0 = tx0 * 8u, pH = th * 8u, pW = tw * 8u, blend = ov_lat * 8u;
+                    for (uint32_t y = 0u; y < pH; ++y) {
+                        float wy = 1.0f;
+                        if (ty0 > 0u && y < blend) wy = std::min(wy, float(y + 1u) / float(blend + 1u));
+                        if (ty1 < h && (pH - 1u - y) < blend) wy = std::min(wy, float(pH - y) / float(blend + 1u));
+                        for (uint32_t x = 0u; x < pW; ++x) {
+                            float wx = 1.0f;
+                            if (tx0 > 0u && x < blend) wx = std::min(wx, float(x + 1u) / float(blend + 1u));
+                            if (tx1 < w && (pW - 1u - x) < blend) wx = std::min(wx, float(pW - x) / float(blend + 1u));
+                            float ww = wy * wx;
+                            size_t dst_i = static_cast<size_t>(py0 + y) * W_img + (px0 + x);
+                            size_t src_i = static_cast<size_t>(y) * pW + x;
+                            w_acc[dst_i] += ww;
+                            for (uint32_t c = 0u; c < 3u; ++c) out_rgb_hwc[dst_i * 3u + c] += ww * t_rgb[src_i * 3u + c];
+                        }
+                    }
+                    if (tx1 == w) break;
+                }
+                if (ty1 == h) break;
+            }
+            for (size_t i = 0; i < w_acc.size(); ++i) {
+                float inv = (w_acc[i] > 0.0f) ? (1.0f / w_acc[i]) : 1.0f;
+                for (uint32_t c = 0u; c < 3u; ++c) out_rgb_hwc[i * 3u + c] *= inv;
+            }
+        }
         dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return true;
     }
@@ -2646,16 +3423,20 @@ static bool run_mtl_wan_vae3d_decode(
             load_mtl_conv2d(ctx.dev, st, ma + ".to_qkv", qkv_c, tb);
             load_mtl_conv2d(ctx.dev, st, ma + ".proj",   proj_c, tb);
             uint32_t HW = H * W;
-            float* vol = static_cast<float*>([b_a contents]);
             id<MTLBuffer> b_fr = ctx.alloc_f32(static_cast<size_t>(C) * HW);
             id<MTLBuffer> b_fn = ctx.alloc_f32(static_cast<size_t>(C) * HW);
             id<MTLBuffer> b_qkv = ctx.alloc_f32(static_cast<size_t>(3u * C) * HW);
             id<MTLBuffer> b_qkv_t = ctx.alloc_f32(static_cast<size_t>(HW) * 3u * C);
             id<MTLBuffer> b_att = ctx.alloc_f32(static_cast<size_t>(HW) * C);
+            /* Zero-CPU-roundtrip single-CB GPU loop across all T frames! */
+            id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             for (uint32_t t = 0; t < T; ++t) {
-                float* fr = static_cast<float*>([b_fr contents]);
-                for (uint32_t c = 0; c < C; ++c) std::memcpy(&fr[static_cast<size_t>(c) * HW], &vol[(static_cast<size_t>(c) * T + t) * HW], HW * 4);
-                id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                struct { uint32_t C, T, HW, t_idx; } fp = { C, T, HW, t };
+                [enc setComputePipelineState:ctx.p_ext3d];
+                [enc setBuffer:b_a offset:0 atIndex:0]; [enc setBuffer:b_fr offset:0 atIndex:1]; [enc setBytes:&fp length:sizeof(fp) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(C * HW, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
                 struct { uint32_t C, S, s; } wp = { C, HW, 0u };
                 [enc setComputePipelineState:ctx.p_wrms];
                 [enc setBuffer:b_fr offset:0 atIndex:0]; [enc setBuffer:mg offset:0 atIndex:1]; [enc setBuffer:b_fn offset:0 atIndex:2]; [enc setBytes:&wp length:sizeof(wp) atIndex:3];
@@ -2692,9 +3473,12 @@ static bool run_mtl_wan_vae3d_decode(
                 [enc setComputePipelineState:ctx.p_res_g];
                 [enc setBuffer:b_fr offset:0 atIndex:0]; [enc setBuffer:b_qkv offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2]; [enc setBytes:&rg length:sizeof(rg) atIndex:3];
                 [enc dispatchThreads:MTLSizeMake(C * HW, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-                for (uint32_t c = 0; c < C; ++c) std::memcpy(&vol[(static_cast<size_t>(c) * T + t) * HW], &fr[static_cast<size_t>(c) * HW], HW * 4);
+
+                [enc setComputePipelineState:ctx.p_ins3d];
+                [enc setBuffer:b_fr offset:0 atIndex:0]; [enc setBuffer:b_a offset:0 atIndex:1]; [enc setBytes:&fp length:sizeof(fp) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(C * HW, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
         }
         run_mtl_wan_resblock3d(ctx, st, is_diff_vae ? "decoder.mid_block.resnets.1" : "decoder.middle.2", b_a, b_b, b_t1, b_t2, C, T, H, W, tb);
         std::swap(b_a, b_b);
@@ -2715,43 +3499,41 @@ static bool run_mtl_wan_vae3d_decode(
                 std::swap(b_a, b_b);
             } else if (st.has(up + ".resample.1.weight")) {
                 uint32_t HW = H * W;
+                /* Zero-CPU-roundtrip single-CB GPU temporal + spatial 2x upsample! */
                 if (st.has(up + ".time_conv.weight") && T > 1u) {
                     MtlConv3d tc; load_mtl_conv3d(ctx.dev, st, up + ".time_conv", tc, tb);
-                    uint32_t T_rest = T - 1u;
+                    uint32_t T_new = 1u + 2u * (T - 1u);
                     id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                     encode_causal_conv3d(ctx, enc, tc, b_a, b_t1, T, H, W, 0, 0, 1u);
+                    struct { uint32_t C, T_old, T_new, HW; } tip = { C, T, T_new, HW };
+                    [enc setComputePipelineState:ctx.p_tint3d];
+                    [enc setBuffer:b_a offset:0 atIndex:0]; [enc setBuffer:b_t1 offset:0 atIndex:1];
+                    [enc setBuffer:b_b offset:0 atIndex:2]; [enc setBytes:&tip length:sizeof(tip) atIndex:3];
+                    [enc dispatchThreads:MTLSizeMake(C * T_new * HW, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-
-                    uint32_t T_new = 1u + 2u * T_rest;
-                    const float* hin = static_cast<const float*>([b_a contents]);
-                    const float* htc = static_cast<const float*>([b_t1 contents]);
-                    float* hout = static_cast<float*>([b_b contents]);
-                    for (uint32_t c = 0; c < C; ++c) {
-                        std::memcpy(&hout[static_cast<size_t>(c) * T_new * HW], &hin[static_cast<size_t>(c) * T * HW], HW * 4);
-                        for (uint32_t tr = 0; tr < T_rest; ++tr) {
-                            std::memcpy(&hout[(static_cast<size_t>(c) * T_new + 1u + 2u * tr) * HW], &htc[(static_cast<size_t>(c) * T_rest + tr) * HW], HW * 4);
-                            std::memcpy(&hout[(static_cast<size_t>(c) * T_new + 2u + 2u * tr) * HW], &htc[(static_cast<size_t>(C + c) * T_rest + tr) * HW], HW * 4);
-                        }
-                    }
                     T = T_new;
                     std::swap(b_a, b_b);
                 }
                 MtlConv2d rs2d; load_mtl_conv2d(ctx.dev, st, up + ".resample.1", rs2d, tb);
                 uint32_t H2 = H * 2u, W2 = W * 2u, HW2 = H2 * W2, C_out = rs2d.C_out;
-                const float* hin = static_cast<const float*>([b_a contents]);
-                float* hout = static_cast<float*>([b_b contents]);
-                float* ft = static_cast<float*>([b_t1 contents]);
+                id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 for (uint32_t t = 0; t < T; ++t) {
-                    for (uint32_t c = 0; c < C; ++c) std::memcpy(&ft[static_cast<size_t>(c) * HW], &hin[(static_cast<size_t>(c) * T + t) * HW], HW * 4);
-                    id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    struct { uint32_t C, T, HW, t_idx; } ef = { C, T, HW, t }, inf = { C_out, T, HW2, t };
+                    [enc setComputePipelineState:ctx.p_ext3d];
+                    [enc setBuffer:b_a offset:0 atIndex:0]; [enc setBuffer:b_t1 offset:0 atIndex:1]; [enc setBytes:&ef length:sizeof(ef) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(C * HW, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
                     struct { uint32_t BC, H, W; } upp = { C, H, W };
                     [enc setComputePipelineState:ctx.p_up2x];
                     [enc setBuffer:b_t1 offset:0 atIndex:0]; [enc setBuffer:b_t2 offset:0 atIndex:1]; [enc setBytes:&upp length:sizeof(upp) atIndex:2];
                     [enc dispatchThreads:MTLSizeMake(C * HW2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     encode_conv2d(ctx, enc, rs2d, b_t2, b_t1, H2, W2, 1, 1, 1, 1, 1u);
-                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-                    for (uint32_t c = 0; c < C_out; ++c) std::memcpy(&hout[(static_cast<size_t>(c) * T + t) * HW2], &ft[static_cast<size_t>(c) * HW2], HW2 * 4);
+
+                    [enc setComputePipelineState:ctx.p_ins3d];
+                    [enc setBuffer:b_t1 offset:0 atIndex:0]; [enc setBuffer:b_b offset:0 atIndex:1]; [enc setBytes:&inf length:sizeof(inf) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(C_out * HW2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
                 C = C_out; H = H2; W = W2;
                 std::swap(b_a, b_b);
             }
@@ -3203,8 +3985,8 @@ int main(int argc, char** argv) {
                 for (uint32_t k = 0; k < K; ++k) acc += static_cast<double>(hx[m * K + k]) * ref_w[n * K + k];
                 max_q_err = std::max(max_q_err, std::fabs(static_cast<double>(hy[m * N + n]) - acc));
             }
-            /* 2. Verify be_diff_flash_attn_f16 vs be_diff_sdpa (bidirectional & causal, HD=128, non-multiple Sq=53, Sk=49) */
-            const uint32_t Sq = 53u, Sk = 49u, qh = 4u, kvh = 2u, hd = 128u;
+            /* 2. Verify FlashAttention (M5 NAX D=128 at Sq>=64 + Metal 3 half8x8 at Sq<64) vs FP32 SDPA */
+            const uint32_t Sq = 73u, Sk = 69u, qh = 4u, kvh = 2u, hd = 128u;
             id<MTLBuffer> bq = ctx.alloc_f32(Sq * qh * hd), bk = ctx.alloc_f32(Sk * kvh * hd), bv = ctx.alloc_f32(Sk * kvh * hd);
             id<MTLBuffer> bo_f = ctx.alloc_f32(Sq * qh * hd), bo_r = ctx.alloc_f32(Sq * qh * hd);
             for (uint32_t i = 0; i < Sq * qh * hd; ++i) static_cast<float*>([bq contents])[i] = std::sin(static_cast<float>(i) * 0.11f) * 0.5f;
@@ -3227,9 +4009,30 @@ int main(int argc, char** argv) {
                 const float* or_ = static_cast<const float*>([bo_r contents]);
                 for (uint32_t i = 0; i < Sq * qh * hd; ++i) max_fa_err[cm] = std::max(max_fa_err[cm], std::fabs(static_cast<double>(of[i]) - or_[i]));
             }
-            std::printf("METAL_DIFF_SELFTEST qsgemm_aff5_err=%.3e flash_bidir_err=%.3e flash_causal_err=%.3e\n",
-                        max_q_err, max_fa_err[0], max_fa_err[1]);
-            return (max_q_err < 2e-2 && max_fa_err[0] < 2e-3 && max_fa_err[1] < 2e-3) ? 0 : 1;
+            /* 3. Verify WK_INT8 M5 NAX (119 TOPS) / M3 fallback vs FP64 CPU */
+            MtlLinear wi8;
+            wi8.kind = WK_INT8; wi8.N = N; wi8.K = K;
+            wi8.w = [ctx.dev newBufferWithLength:N * K options:MTLResourceStorageModeShared];
+            wi8.s = [ctx.dev newBufferWithLength:N * 4 options:MTLResourceStorageModeShared];
+            int8_t* hwi = static_cast<int8_t*>([wi8.w contents]);
+            float* hsi = static_cast<float*>([wi8.s contents]);
+            for (uint32_t r = 0; r < N; ++r) {
+                hsi[r] = 0.004f + 0.001f * static_cast<float>(r % 5u);
+                for (uint32_t c = 0; c < K; ++c) hwi[r * K + c] = static_cast<int8_t>(((int)(r * 19u + c * 11u) % 251) - 125);
+            }
+            id<MTLCommandBuffer> cb3 = [ctx.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc3 = [cb3 computeCommandEncoder];
+            ctx.encode_linear(enc3, wi8, bx, 0, by, 0, M);
+            [enc3 endEncoding]; [cb3 commit]; [cb3 waitUntilCompleted];
+            double max_i8_err = 0.0;
+            for (uint32_t m = 0; m < M; ++m) for (uint32_t n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (uint32_t k = 0; k < K; ++k) acc += static_cast<double>(hx[m * K + k]) * (static_cast<double>(hwi[n * K + k]) * hsi[n]);
+                max_i8_err = std::max(max_i8_err, std::fabs(static_cast<double>(hy[m * N + n]) - acc));
+            }
+            std::printf("METAL_DIFF_SELFTEST nax=%d qsgemm_aff5_err=%.3e int8_err=%.3e flash_bidir_err=%.3e flash_causal_err=%.3e\n",
+                        ctx.has_m5_nax ? 1 : 0, max_q_err, max_i8_err, max_fa_err[0], max_fa_err[1]);
+            return (max_q_err < 1e-2 && max_i8_err < 4e-2 && max_fa_err[0] < 5e-3 && max_fa_err[1] < 5e-3) ? 0 : 1;
         }
 
         if (dit_path.empty() || vae_path.empty()) {
