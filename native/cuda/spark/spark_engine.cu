@@ -6032,6 +6032,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                                   has_any_matrix(ts, lp + ".feed_forward.gate_proj") ||
                                   has_any_matrix(ts, lp + ".feed_forward.gate"))
                                  ? (lp + ".feed_forward") : (lp + ".mlp");
+                // Mixtral files keep the expert block under its original name.
+                if (mt == "mixtral" && has_any_matrix(ts, lp + ".block_sparse_moe.gate")) mp = lp + ".block_sparse_moe";
                 const bool layer_is_moe = (e->info.num_experts > 0) && (li >= num_dense_layers) &&
                                           has_any_matrix(ts, mp + ".gate") &&
                                           (has_any_matrix(ts, mp + ".experts.0.gate_proj") ||
