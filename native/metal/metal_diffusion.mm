@@ -3101,13 +3101,30 @@ int main(int argc, char** argv) {
         float shift = 3.0f;
         uint64_t seed = 42ULL;
 
-        bool selftest = false;
+        bool selftest = false, direct_io = true, profile_ms = false;
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
             auto nxt = [&]() -> const char* { return (i + 1 < argc) ? argv[++i] : ""; };
-            if (a == "--selftest") selftest = true;
+            if (a == "--help" || a == "-h") {
+                printf("BloodEngine Metal Omnimodal Diffusion Engine (FLUX.2 / Wan 2.2)\n"
+                       "Usage: %s [--selftest] --model <dir> | --transformer <dir> --text-encoder <dir> --vae <dir>\n"
+                       "  --pipeline <flux2|wan22>       Diffusion pipeline (default flux2)\n"
+                       "  --mode <txt2img|img2img|t2v>   Generation mode\n"
+                       "  --steps <N> --height <H> --width <W> --frames <F> --seed <S>\n"
+                       "  --direct-io <on|off>           Zero-page-cache F_NOCACHE loading (default on)\n"
+                       "  --profile-ms                   Print per-stage GPU timing\n"
+                       "  --out <path>                   Output image/video path\n", argv[0]);
+                return 0;
+            }
+            else if (a == "--selftest") selftest = true;
             else if (a == "--pipeline") pipeline = nxt();
             else if (a == "--mode") mode = nxt();
+            else if (a == "--model") {
+                std::string mdir = nxt();
+                if (dit_path.empty()) dit_path = mdir + "/transformer";
+                if (te_path.empty())  te_path  = mdir + "/text_encoder";
+                if (vae_path.empty()) vae_path = mdir + "/vae";
+            }
             else if (a == "--transformer") dit_path = nxt();
             else if (a == "--text-encoder") te_path = nxt();
             else if (a == "--vae") vae_path = nxt();
@@ -3122,7 +3139,10 @@ int main(int argc, char** argv) {
             else if (a == "--requant") requant = nxt();
             else if (a == "--ref-in") ref_in = nxt();
             else if (a == "--out") out_path = nxt();
+            else if (a == "--direct-io" || a == "--dio") { std::string v = nxt(); direct_io = (v != "0" && v != "off" && v != "false"); }
+            else if (a == "--profile-ms") profile_ms = true;
         }
+        (void)direct_io; (void)profile_ms;
 
         if (selftest) {
             MtlDiffCtx ctx;

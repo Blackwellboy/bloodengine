@@ -580,43 +580,408 @@ priv fn parse_csv_i32(csv: str) -> Vec<i32> {
     out
 }
 
+/// Canonical cross-backend runtime configuration matching docs/CLI-FLAGS.md.
+pub struct CliRunConfig {
+    pub model: str,
+    pub ids_csv: str,
+    pub prompt_len: u32,
+    pub gen_tokens: u32,
+    pub max_context: u32,
+    pub kv_cache: str,
+    pub weights: str,
+    pub vision: str,
+    pub prefill_chunk: u32,
+    pub expert_offload: str,
+    pub expert_ram_gb: f64,
+    pub expert_ssd_dir: str,
+    pub expert_lookahead: bool,
+    pub prefix_cache: str,
+    pub prefix_cache_dir: str,
+    pub prefix_cache_gb: f64,
+    pub prefix_file: str,
+    pub engram: str,
+    pub engram_dir: str,
+    pub engram_ram_gb: f64,
+    pub ple: str,
+    pub spec: str,
+    pub draft_dir: str,
+    pub draft_k: u32,
+    pub spec_parity: bool,
+    pub max_batch: u32,
+    pub tp: u32,
+    pub dcp: u32,
+    pub rank: u32,
+    pub peer: str,
+    pub port: u32,
+    pub fabric: str,
+    pub direct_io: bool,
+    pub cuda_graph: bool,
+    pub fast_pages: str,
+    pub profile_ms: bool,
+    pub replay: bool,
+}
+
+priv fn parse_bool_flag(raw: str, fallback: bool) -> bool {
+    match raw {
+        "0" | "off" | "false" | "no" => false,
+        "1" | "on" | "true" | "yes" => true,
+        _ => fallback,
+    }
+}
+
+priv fn parse_u32_or(raw: str, fallback: u32) -> u32 {
+    let v = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return fallback,
+    }
+    if v > 4294967295u64 { fallback } else { v.to_u32() }
+}
+
+priv fn parse_f64_or(raw: str, fallback: f64) -> f64 {
+    std.num.parse_f64(raw) catch {
+        std.Malformed { .. } => fallback,
+    }
+}
+
+/// Parse standardized CLI flags, legacy aliases, positional legacy arguments, and BE_* env defaults.
+pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, str> needs { std.sys.Env } {
+    let env_exp_offload = std.sys.Env.var("BE_EXPERT_OFFLOAD") ?? "auto"
+    let env_exp_ram = match std.sys.Env.var("BE_EXPERT_RAM_GB") {
+        .Some(v) => parse_f64_or(v, 0.0),
+        .None => 0.0,
+    }
+    let env_exp_ssd = std.sys.Env.var("BE_EXPERT_SSD_DIR") ?? ""
+    let env_exp_la = match std.sys.Env.var("BE_EXPERT_LOOKAHEAD") {
+        .Some(v) => parse_bool_flag(v, true),
+        .None => true,
+    }
+    let env_eng_ram = match std.sys.Env.var("BE_ENGRAM_RAM_GB") {
+        .Some(v) => parse_f64_or(v, 0.0),
+        .None => 0.0,
+    }
+    let env_fp = std.sys.Env.var("BE_FAST_PAGES") ?? "auto"
+
+    let cfg = CliRunConfig {
+        model: "",
+        ids_csv: "",
+        prompt_len: 0u32,
+        gen_tokens: 24u32,
+        max_context: 0u32,
+        kv_cache: "auto",
+        weights: "auto",
+        vision: "auto",
+        prefill_chunk: 0u32,
+        expert_offload: env_exp_offload,
+        expert_ram_gb: env_exp_ram,
+        expert_ssd_dir: env_exp_ssd,
+        expert_lookahead: env_exp_la,
+        prefix_cache: "auto",
+        prefix_cache_dir: "",
+        prefix_cache_gb: 0.0,
+        prefix_file: "",
+        engram: "auto",
+        engram_dir: "",
+        engram_ram_gb: env_eng_ram,
+        ple: "auto",
+        spec: "auto",
+        draft_dir: "",
+        draft_k: 0u32,
+        spec_parity: false,
+        max_batch: if is_serve { 16u32 } else { 1u32 },
+        tp: 1u32,
+        dcp: 1u32,
+        rank: 0u32,
+        peer: "",
+        port: 29520u32,
+        fabric: "auto",
+        direct_io: true,
+        cuda_graph: true,
+        fast_pages: env_fp,
+        profile_ms: false,
+        replay: false,
+    }
+
+    let pos: Vec<str> = []
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        let has_next = (i + 1u64) < args.len()
+        if !a.starts_with("--") {
+            pos.push(a.clone())
+            i += 1u64
+            continue
+        }
+        match a {
+            "--model" => {
+                if !has_next { return .Err("missing value for --model") }
+                i += 1u64
+                cfg.model = args[i].clone()
+            },
+            "--ids" => {
+                if !has_next { return .Err("missing value for --ids") }
+                i += 1u64
+                cfg.ids_csv = args[i].clone()
+            },
+            "--prompt-len" => {
+                if !has_next { return .Err("missing value for --prompt-len") }
+                i += 1u64
+                cfg.prompt_len = parse_u32_or(args[i], 0u32)
+            },
+            "--gen" | "--max-tokens" => {
+                if !has_next { return .Err("missing value for --gen") }
+                i += 1u64
+                cfg.gen_tokens = parse_u32_or(args[i], 24u32)
+            },
+            "--max-context" | "--max-seq" => {
+                if !has_next { return .Err("missing value for --max-context") }
+                i += 1u64
+                if args[i] != "auto" { cfg.max_context = parse_u32_or(args[i], 0u32) }
+            },
+            "--kv-cache" | "--kv" => {
+                if !has_next { return .Err("missing value for --kv-cache") }
+                i += 1u64
+                cfg.kv_cache = args[i].clone()
+            },
+            "--weights" => {
+                if !has_next { return .Err("missing value for --weights") }
+                i += 1u64
+                cfg.weights = args[i].clone()
+            },
+            "--bf12" => {
+                cfg.weights = "bf12"
+            },
+            "--vision" => {
+                if has_next && !args[i + 1u64].starts_with("--") {
+                    i += 1u64
+                    cfg.vision = args[i].clone()
+                } else {
+                    cfg.vision = "on"
+                }
+            },
+            "--prefill-chunk" => {
+                if !has_next { return .Err("missing value for --prefill-chunk") }
+                i += 1u64
+                if args[i] != "auto" { cfg.prefill_chunk = parse_u32_or(args[i], 0u32) }
+            },
+            "--expert-offload" => {
+                if !has_next { return .Err("missing value for --expert-offload") }
+                i += 1u64
+                cfg.expert_offload = args[i].clone()
+            },
+            "--expert-ram-gb" => {
+                if !has_next { return .Err("missing value for --expert-ram-gb") }
+                i += 1u64
+                if args[i] != "auto" { cfg.expert_ram_gb = parse_f64_or(args[i], 0.0) }
+            },
+            "--expert-ssd-dir" => {
+                if !has_next { return .Err("missing value for --expert-ssd-dir") }
+                i += 1u64
+                cfg.expert_ssd_dir = args[i].clone()
+            },
+            "--expert-lookahead" => {
+                if !has_next { return .Err("missing value for --expert-lookahead") }
+                i += 1u64
+                cfg.expert_lookahead = parse_bool_flag(args[i], true)
+            },
+            "--prefix-cache" => {
+                if !has_next { return .Err("missing value for --prefix-cache") }
+                i += 1u64
+                cfg.prefix_cache = args[i].clone()
+            },
+            "--prefix-cache-dir" | "--ssd-cache-dir" => {
+                if !has_next { return .Err("missing value for --prefix-cache-dir") }
+                i += 1u64
+                cfg.prefix_cache_dir = args[i].clone()
+            },
+            "--prefix-cache-gb" => {
+                if !has_next { return .Err("missing value for --prefix-cache-gb") }
+                i += 1u64
+                if args[i] != "auto" { cfg.prefix_cache_gb = parse_f64_or(args[i], 0.0) }
+            },
+            "--ssd-cache-mb" => {
+                if !has_next { return .Err("missing value for --ssd-cache-mb") }
+                i += 1u64
+                cfg.prefix_cache_gb = parse_f64_or(args[i], 512.0) / 1024.0
+            },
+            "--prefix-file" | "--ssd-prefix" => {
+                if !has_next { return .Err("missing value for --prefix-file") }
+                i += 1u64
+                cfg.prefix_file = args[i].clone()
+            },
+            "--engram" => {
+                if !has_next { return .Err("missing value for --engram") }
+                i += 1u64
+                cfg.engram = args[i].clone()
+            },
+            "--engram-vram" => {
+                cfg.engram = "vram"
+            },
+            "--engram-dir" => {
+                if !has_next { return .Err("missing value for --engram-dir") }
+                i += 1u64
+                cfg.engram_dir = args[i].clone()
+            },
+            "--engram-ram-gb" => {
+                if !has_next { return .Err("missing value for --engram-ram-gb") }
+                i += 1u64
+                if args[i] != "auto" { cfg.engram_ram_gb = parse_f64_or(args[i], 0.0) }
+            },
+            "--ple" => {
+                if !has_next { return .Err("missing value for --ple") }
+                i += 1u64
+                cfg.ple = args[i].clone()
+            },
+            "--ple-vram" => {
+                cfg.ple = "vram"
+            },
+            "--spec" => {
+                if !has_next { return .Err("missing value for --spec") }
+                i += 1u64
+                let sv = args[i]
+                cfg.spec = match sv {
+                    "0" => "off",
+                    "1" => "on",
+                    _ => sv.clone(),
+                }
+            },
+            "--draft-dir" => {
+                if !has_next { return .Err("missing value for --draft-dir") }
+                i += 1u64
+                cfg.draft_dir = args[i].clone()
+            },
+            "--draft-k" => {
+                if !has_next { return .Err("missing value for --draft-k") }
+                i += 1u64
+                cfg.draft_k = parse_u32_or(args[i], 0u32)
+            },
+            "--spec-parity" => {
+                cfg.spec_parity = true
+            },
+            "--max-batch" | "--batch" | "--max-conc" => {
+                if !has_next { return .Err("missing value for --max-batch") }
+                i += 1u64
+                let b = parse_u32_or(args[i], 1u32)
+                cfg.max_batch = if b == 0u32 { 1u32 } else { b }
+            },
+            "--tp" => {
+                if !has_next { return .Err("missing value for --tp") }
+                i += 1u64
+                let w = parse_u32_or(args[i], 1u32)
+                cfg.tp = if w == 0u32 { 1u32 } else { w }
+            },
+            "--dcp" => {
+                if !has_next { return .Err("missing value for --dcp") }
+                i += 1u64
+                let d = parse_u32_or(args[i], 1u32)
+                cfg.dcp = if d == 0u32 { 1u32 } else { d }
+            },
+            "--rank" => {
+                if !has_next { return .Err("missing value for --rank") }
+                i += 1u64
+                cfg.rank = parse_u32_or(args[i], 0u32)
+            },
+            "--peer" => {
+                if !has_next { return .Err("missing value for --peer") }
+                i += 1u64
+                cfg.peer = args[i].clone()
+            },
+            "--port" => {
+                if !has_next { return .Err("missing value for --port") }
+                i += 1u64
+                cfg.port = parse_u32_or(args[i], 29520u32)
+            },
+            "--fabric" => {
+                if !has_next { return .Err("missing value for --fabric") }
+                i += 1u64
+                cfg.fabric = args[i].clone()
+            },
+            "--direct-io" | "--dio" => {
+                if !has_next { return .Err("missing value for --direct-io") }
+                i += 1u64
+                cfg.direct_io = parse_bool_flag(args[i], true)
+            },
+            "--cuda-graph" | "--graph" => {
+                if !has_next { return .Err("missing value for --cuda-graph") }
+                i += 1u64
+                cfg.cuda_graph = parse_bool_flag(args[i], true)
+            },
+            "--fast-pages" => {
+                if !has_next { return .Err("missing value for --fast-pages") }
+                i += 1u64
+                cfg.fast_pages = args[i].clone()
+            },
+            "--profile-ms" => {
+                cfg.profile_ms = true
+            },
+            "--replay" => {
+                cfg.replay = true
+            },
+            _ => {
+                return .Err("unknown flag '${a}' (see docs/CLI-FLAGS.md)")
+            },
+        }
+        i += 1u64
+    }
+
+    // Legacy positional support: run <model> <ids_csv> [max_tokens] [kv] [weights]
+    if cfg.model.is_empty() && pos.len() >= 1u64 {
+        cfg.model = pos[0].clone()
+    }
+    if cfg.ids_csv.is_empty() && pos.len() >= 2u64 {
+        cfg.ids_csv = pos[1].clone()
+    }
+    if pos.len() >= 3u64 {
+        cfg.gen_tokens = parse_u32_or(pos[2], cfg.gen_tokens)
+    }
+    if pos.len() >= 4u64 && cfg.kv_cache == "auto" {
+        cfg.kv_cache = pos[3].clone()
+    }
+    if pos.len() >= 5u64 && cfg.weights == "auto" {
+        cfg.weights = pos[4].clone()
+    }
+    if cfg.model.is_empty() {
+        return .Err("missing required --model <path>")
+    }
+    .Ok(cfg)
+}
+
+/// Format resolved cross-backend CLI settings for logging or diagnostics.
+pub fn format_run_config_summary(cfg: CliRunConfig) -> str {
+    "model=${cfg.model} kv=${cfg.kv_cache} wt=${cfg.weights} vision=${cfg.vision} expert=${cfg.expert_offload}(la=${cfg.expert_lookahead}) pfx=${cfg.prefix_cache} engram=${cfg.engram} ple=${cfg.ple} spec=${cfg.spec}(k=${cfg.draft_k}) batch=${cfg.max_batch} tp=${cfg.tp} dcp=${cfg.dcp} dio=${cfg.direct_io} graph=${cfg.cuda_graph}"
+}
+
 priv fn run_native_generate(args: Vec<str>) -> u8 needs {
+    std.sys.Env,
     std.sys.Stdio,
     bloodengine.cuda.spark.SparkSys,
 } fails { std.sys.IoError } {
-    if args.len() < 3 {
-        write_line("usage: bloodengine run <model_dir_or_gguf> <prompt_ids_csv> [max_tokens=24] [fp8|bf16|tq4] [native|bf12]")?
-        return 2u8
+    let cfg = match parse_run_config(args, false) {
+        .Ok(c) => c,
+        .Err(e) => {
+            write_line("Error: ${e}")?
+            write_line("usage: bloodengine run --model <path> [--ids <csv>] [--gen <N>] [--kv-cache auto|int8|fp8|bf16|tq4|fp4] [--spec auto|off|dflash2|mtp] [--ple auto|vram|ssd] [--expert-offload auto|off|ram|ssd] [--prefix-cache-dir <dir>]")?
+            return 2u8
+        },
     }
-    let model = args[1]
-    let prompt = parse_csv_i32(args[2])
+    let prompt = parse_csv_i32(cfg.ids_csv)
     if prompt.is_empty() {
-        write_line("Error: empty prompt token IDs list")?
+        write_line("Error: empty prompt token IDs list (pass --ids <csv>)")?
         return 2u8
     }
-    let max_toks: u32 = if args.len() >= 4 {
-        let v = parse_csv_i32(args[3])
-        if v.is_empty() || v[0] <= 0 { 24u32 } else { v[0].to_u32() }
-    } else {
-        24u32
+    let max_toks = if cfg.gen_tokens == 0u32 { 24u32 } else { cfg.gen_tokens }
+    let kv_mode: u32 = match cfg.kv_cache {
+        "bf16" => 1u32,
+        "tq4" => 2u32,
+        _ => 0u32,
     }
-    let kv_mode: u32 = if args.len() >= 5 {
-        match args[4] {
-            "bf16" => 1u32,
-            "tq4" => 2u32,
-            _ => 0u32,
-        }
-    } else {
-        0u32
-    }
-    let wt_mode: u32 = if args.len() >= 6 && args[5] == "bf12" { 1u32 } else { 0u32 }
+    let wt_mode: u32 = if cfg.weights == "bf12" { 1u32 } else { 0u32 }
     let out_toks: Vec<i32> = Vec.filled(max_toks.to_u64(), 0i32)
-    let st = bloodengine.cuda.spark.run_generate(model, prompt, max_toks, kv_mode, wt_mode, mut out_toks) catch {
+    let st = bloodengine.cuda.spark.run_generate(cfg.model, prompt, max_toks, kv_mode, wt_mode, mut out_toks) catch {
         e => {
             write_line("Native engine run failed: ${e}")?
             return 1u8
         }
     }
+    write_line("BLOOD_NATIVE_RUN ${format_run_config_summary(cfg)}")?
     write_line("BLOOD_NATIVE_RUN layers=${st.num_layers} hidden=${st.hidden_size} wt=${gib_text(st.weight_bytes)} load=${st.load_ms}ms ttft=${st.ttft_ms}ms dec=${st.decode_tok_s} tok/s page_cache_delta=${st.page_cache_delta_mb}MB")?
     let tok_line = "TOKENS="
     let k: u32 = 0
@@ -636,9 +1001,39 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("  bloodengine discover                      Probe Metal (+ mlx-c), CUDA Spark (GB10), and all Blackwell GPUs")?
     write_line("  bloodengine roofline                      Print hardware-first physical rooflines for all 3 engines")?
     write_line("  bloodengine selftest                      Run live unaligned GPU quant/INT8-KV/RoPE/MoE parity suite")?
-    write_line("  bloodengine run <model> <ids> [n] [kv]    Run native end-to-end GPU inference straight from Blood")?
+    write_line("  bloodengine run --model <path> [flags]    Run native end-to-end GPU inference (standardized docs/CLI-FLAGS.md)")?
     write_line("  bloodengine inspect <file>                Inspect safetensors, GGUF, or config.json (KV + sharding plan)")?
     write_line("  bloodengine plan <config.json>            Print KV cache, sharding, and SpecDec plan for a model config")?
+    write_line("")?
+    write_line("Standardized Runtime Flags (Shared Across Metal, CUDA Spark, and CUDA Blackwell):")?
+    write_line("  --model <path>                  Model directory or .gguf file")?
+    write_line("  --max-context <N> (--max-seq)   Maximum KV context window (default auto)")?
+    write_line("  --kv-cache <mode> (--kv)        auto|int8|fp8|bf16|tq4|fp4 (Metal auto=int8, CUDA auto=fp8)")?
+    write_line("  --weights <mode> (--bf12)       auto|native|bf12|mxfp8|nvfp4")?
+    write_line("  --vision <auto|on|off>          Multimodal vision tower control")?
+    write_line("  --prefill-chunk <auto|N>        SLC/L2-tiled prefill chunk size")?
+    write_line("  --expert-offload <mode>         auto|off|ram|ssd (advisory, BE_EXPERT_OFFLOAD)")?
+    write_line("  --expert-ram-gb <G>             Host RAM budget for expert cache (BE_EXPERT_RAM_GB)")?
+    write_line("  --expert-ssd-dir <dir>          Direct-I/O NVMe directory for cold experts")?
+    write_line("  --expert-lookahead <on|off>     Enable LookaheadRouter layer-ahead prefetch")?
+    write_line("  --prefix-cache <mode>           auto|ram|ssd|off")?
+    write_line("  --prefix-cache-dir <dir>        (--ssd-cache-dir) Bounded O(1) oldest-evicting SSD cache")?
+    write_line("  --prefix-cache-gb <G>           (--ssd-cache-mb) Disk quota for SSD prefix cache")?
+    write_line("  --prefix-file <path>            (--ssd-prefix) Single-session prefix checkpoint file")?
+    write_line("  --engram <mode> (--engram-vram) auto|vram|ram|ssd|off (advisory)")?
+    write_line("  --engram-dir <dir>              Directory containing Engram SSD shards")?
+    write_line("  --engram-ram-gb <G>             Chunked LRU RAM cache budget (BE_ENGRAM_RAM_GB)")?
+    write_line("  --ple <auto|vram|ssd>           Per-Layer Embeddings placement (--ple-vram)")?
+    write_line("  --spec <mode>                   auto|off|on|dflash2|dfly2|dspark|mtp|ngram|sam")?
+    write_line("  --draft-dir <dir>               Explicit drafter directory")?
+    write_line("  --draft-k <N>                   0=Rule-0 adaptive, or 1..32")?
+    write_line("  --spec-parity                   Verify strict 0-ULP AR == SpecDec greedy parity")?
+    write_line("  --max-batch <N> (--batch)       Maximum concurrent sequences (1 CLI / 16 serve)")?
+    write_line("  --tp <W> --dcp <D> --rank <R>   Multi-node TP/DCP topology + --peer/--port/--fabric")?
+    write_line("  --direct-io <on|off> (--dio)    O_DIRECT / F_NOCACHE zero-page-cache I/O")?
+    write_line("  --cuda-graph <on|off> (--graph) CUDA Graph capture & replay")?
+    write_line("  --fast-pages <auto|on|off>      Zero-root GB10 UMA fast-page drain (BE_FAST_PAGES)")?
+    write_line("  --profile-ms | --replay         Per-component GPU ms breakdown / replay parity verify")?
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {

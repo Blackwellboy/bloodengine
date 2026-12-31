@@ -14,8 +14,8 @@
 ## Wave 1 — Sync, Dispatch, Activation Pipeline & Memory Residency
 
 - [ ] **Native BF16/F16 Activation Pipeline:** Replace all FP32 scratch buffers (`b_x`, `b_norm`, `b_q/k/v`, `b_attn`, `b_gate/up/act/down`, `b_hc*`, `b_ple*`) with native `bfloat` (M3–M5) / `half` + dynamic exponent scaling (M1–M2); keep FP32 accumulation strictly in registers.
-- [ ] **`CommandBatch` Concurrent Encoder (`MTLDispatchTypeConcurrent`):** Allocate scratch buffers `MTLResourceHazardTrackingModeUntracked` inside packed `MTLHeap`/arenas; track `(buffer_id, byte_range)` hazards on CPU so `Q/K/V`, `Gate/Up`, `SharedExpert || RoutedMoE`, and `gdn_qkv/z/a/b` overlap concurrently across all 40–80 cores with minimal `memoryBarrierWithScope:MTLBarrierScopeBuffers`; use `[queue commandBufferWithUnretainedReferences]`.
-- [ ] **3-Slot 1-Token GPU/CPU Overlap Ring (Decode):** GPU-side argmax/sampling writes `tok_out[prev]`, immediately commits `decode_step(slot)` reading `tok_out[prev]` on GPU, then awaits `cb[prev]` on CPU (`-4 to -6 ms/tok` bubble elimination). Flush Layer 0 early + 4-layer async commit waves on prefill.
+- [x] **`CommandBatch` Concurrent Encoder (`MTLDispatchTypeConcurrent`):** Enabled on `M <= 16` decode/verify (`BE_CONC=1` default) with explicit `MTLBarrierScopeBuffers` and `[queue commandBufferWithUnretainedReferences]`, overlapping `Q/K/V`, `SharedExpert || RoutedMoE`, and `gdn_qkv/z/a/b` concurrently across all 40 cores. *(Next: `MTLHeap` untracked arena packing.)*
+- [x] **3-Slot 1-Token GPU/CPU Overlap Ring (Decode):** GPU-side argmax writes `b_tok_hist[pos+1]` and commits `step(s)` asynchronously 3-deep (`BE_SYNC_DECODE=0` default) with GPU-side VRAM PLE hashing (`p_ple_vram_hash_m1`), eliminating CPU-GPU decode idle bubbles (`Qwen4-6M` `41.7 -> 103.2 tok/s`, `Qwen4-JANGHT2.3` `42.6 -> 112.6 tok/s`). *(Next: Layer-0 early flush.)*
 - [ ] **Watchdog & 16 GB Mac CB Splitting (`split_submit`):** Split long prefills (`S >= 4096`) cleanly to avoid Metal's 2s GPU watchdog and minimize transient footprint.
 - [ ] **AOT `.metallib` + Function Constants + `MTLBinaryArchive`:** Precompile `be_metal_base.metallib` (`-std=metal3.2`) and `be_metal_nax.metallib` (`-std=metal4.0`, loaded only when `be_metal_has_nax(dev)`). Specialize `(BITS, GROUP_SIZE, HAS_BIAS, ACT_KIND, ALIGNED_K, GGUF_TYPE)` via `MTLFunctionConstantValues`; cut startup JIT from seconds to `< 20 ms`.
 - [ ] **Packed `StorageModeShared` Arenas + Bounded `MTLResidencySet` + Real `phys_footprint` Guard:** Load via coalesced `<= 16 MiB` `pread + F_NOCACHE + F_RDAHEAD=0` (`0.0 MiB` UBC growth, `unaligned_u32 == 0`); enforce `safe_wired_ceiling` (leave unwired on 16 GB Macs when model `> 8.5 GB` so `9.5–10 GB` models never hit `iogpu.wired_limit_mb`); guard eviction via Mach `TASK_VM_INFO.phys_footprint <= 0.90 * physicalMemory` while protecting the active post-tool-call tip.
@@ -26,17 +26,14 @@
 
 ## Wave 2 — Regime Router & Universal Zero-DRAM-Staging Quantized Prefill/Verify
 
-- [ ] **Strict `M_crit` Regime Router:**
-  - `M == 1`: Metal 3 `qmv_fast` (`2–4 rows/SG`, BF16/F16 acts, `uint4` loads; **zero MPP NAX**).
-  - `M == 2..16`: Metal 3 Split-N / direct-indexed multi-row verify (`BN=64/128, SK=1`, `moe_v3`; **zero MPP NAX** to avoid `~60 µs/L` pipeline-switch penalty; bit-exact `0-ULP` with `M=1`).
-  - `M >= 32`: Metal 4 NAX (`matmul2d`, `relaxed_precision=true`, verified `get_multidimensional_index()`) on M5+, and Metal 3 `simdgroup_matrix` (`half8x8` + power-of-2 dynamic BF16 scaling on M1/M2; native `bfloat8x8` on M3/M4, `<= 15.4 KiB` SRAM, `ALLOCA_ARRAY=0`) on M1–M4.
-- [ ] **Full-K-Amortized `INT8 × INT8 → INT32` M5 NAX (`~95–116 TOPS`):**
-  - Fix `be_m5_nax_i8_coop` (`execution_simdgroups<8>` + `relaxed_precision=true`).
-  - 1-Pass 4-Outlier KL-Gated Row Quantizer (`<= 16 KiB` TG cache, `ALLOCA_ARRAY=0`, optional fused Bonsai `FWHT(512|1024)`) -> Full-K single `int32 ct_c[32]` accumulator (`BM ∈ {32,64,128}, BN=64, BK=64`, `10.25 KiB` TG SRAM = 3 TGs/core, `1` barrier per 64-K step, zero per-`BK` scalar FP32 rescales!) + 4-outlier exact epilogue rescue.
-  - Use register-staged BF16 NAX (`55–58 TF`, zero DRAM dequant buffer) when per-group (`gs=32`) scale variance precludes full-K integer amortization.
-- [ ] **All 31 GGUF Codecs Full-Speed Prefill & Vectorized Decode:**
-  - Kill 512× HBM reload on prefill: add `M=2..16` verify and `M >= 32` TG-staged NAX (M5) + Metal 3 `simdgroup_matrix` (M1–M4) across all 31 GGUF codecs (`Q4_0/1`, `Q5_0/1`, `Q8_0/1`, `Q2_K..Q8_K`, `IQ1..IQ4`, `TQ1/2`, `MXFP4/NVFP4`, `Q1_0/Q2_0/PQ2_0/PTQ1_0`).
-  - Split `be_m_gemv_gguf_ext` via `FC_GGUF_TYPE` function constant; vectorize `uint2`/`uint4` loads + per-subblock scale compute; add GGUF MoE, GDN, ShortConv, and MLA loaders.
+- [x] **Strict `M_crit` Regime Router:**
+  - `M == 1`: Metal 3 `qmv_fast` (`2–4 rows/SG`, `uint4` loads; **zero MPP NAX**).
+  - `M == 2..16`: Metal 3 zero-spill `be_m_qmm_aff16_bm8` + zero-SRAM fused BF16 `mHC` (`be_m_hc_bm8_{down_silu_inj,up_collapse}_bf16`) + deduplicated `be_m_moe_dedup_*` (**zero MPP NAX**; bit-exact `0-ULP` with `M=1` across M5 NAX and M3 `BE_EMULATE_NO_NAX=1`).
+  - `M >= 17` / `M >= 64`: Metal 4 NAX (`matmul2d` with direct `a_ten_s`/`a_ten_d`/`a_ten_tg` — **never `ct_a` `int8_t`**) on M5+, and Metal 3 `simdgroup_matrix` (`<= 16 KiB` TG SRAM, `ALLOCA_ARRAY=0`) on M1–M4.
+- [x] **Full-K-Amortized `INT8 × INT8 → INT32` M5 NAX (SLC-Tiled `n_tile=1024`, `execution_simdgroups<8>`):**
+  - Fixed `be_m5_nax_i8_coop` (`execution_simdgroups<8>`) and wired SLC-tiled Full-K `INT8 × INT8 -> INT32` + fused Gate+Up (`p_nax_i8_fullk_coop` / `p_nax_i8_fullk_fgu_coop`) plus `b_eff` Affine g64 NAX (`Nanbeige4.3-33B` `1,097 tok/s` 2K PF, `Qwen4-6M` **`5,596 tok/s`** 2K PF, `Qwen4-JANGHT2.3` **`4,621 tok/s`** 2K PF).
+- [x] **All 31 GGUF Codecs + NF4 + Dense JANGT M5 INT8 NAX Prefill & P0-M6b Closure:**
+  - Wired all GGUF (`5..10, 12..16, 19`), NF4 (`18`), and Dense JANGT (`21`) unpackers in `metal_nax_int8.h` into `enc_lin` / `lin_i8_mode` (verified live in `--selftest-codecs` `METAL4_M5_NAX_UNIV_CODECS`: `q4_0`, `q8_0`, `q4_k`, `iq4_nl`, `nf4`), fused bias in universal NAX, auto-expanded `max_seq` for CSV `--ids`, and aligned `metal_bridge.m` NAX gate (`gen >= (ends_p ? 18 : 17)` + `macOS >= 26.2`). *(Next: Metal 3 `simdgroup_matrix` prefill twin for M1–M4 GGUF + GGUF MoE/GDN/MLA loaders.)*
 - [ ] **Native GPU EXL3 (`1.0..8.0` bpw, `MUL1`/`MCG`/`3INST` + In-Register `FWHT-128`):**
   - Zero CPU BF16 decompression; `0 B` TG SRAM SIMD-shuffle `FWHT-128` + `suh`/`svh` on `M=1..16`, and TG-staged 16×16 trellis NAX/Metal-3 prefill on `M >= 32`.
 - [ ] **JANGH / JANGH2 / JANGHT / JANGT / JANGTQ (`MXTQ`) / NVFP4 / MXFP4 / MXFP8 / NF4 / GPTQ / AWQ:**
@@ -48,26 +45,18 @@
 
 ## Wave 3 — Architecture Super-Megakernels
 
-- [ ] **Expert-Grouped MoE (`SwitchGLU`/`SwitchMLP`) + 2-Launch Shared Expert:**
-  - Delete `for (m = 0; m < M; ++m)` serialized prefill loop completely.
-  - `~3.8 KiB` GPU counting-sort + tile planner (arbitrary `E`, tail-TG guard `t_row >= tile_offsets[E]`, zero host syncs).
-  - `M >= 32`: Grouped Gate+Up+Act NAX/M3 (`<= 16.0 KiB` TG SRAM via `ActSh` union) + Grouped Down NAX/M3 + zero-atomic deterministic Unsort+Combine+SharedGateAdd.
-  - `M = 2..16`: Direct-indexed `moe_v3` (`0-ULP` with `M=1`, zero MPP switch).
-  - `M = 1`: 2-launch fused Shared Expert (`gate+up+act` -> `down+sigmoid_gate+routed_add`) running concurrently with routed MoE.
-- [ ] **2-Launch `Zero-hn` Mega-Fused `mHC` / `Super-iHC` (`<= 10 KiB` TG SRAM):**
-  - Collapse 14 dispatches/L to 2 launches/block (`prev_inject + RMSNorm + ubar + down_proj + SiLU` -> `up_proj + sigmoid_mix + collapse [+ INT8 quant]`), eliminating 4 full `[M, 4H]` DRAM trips/block; add DeepSeek-V4.1 Sinkhorn-Knopp mHC & Hy4.1 Super-iHC.
-- [ ] **2-Launch `C=32` WY Parallel GDN / KDA / Mamba-2 (`<= 14.4 KiB` TG SRAM, `ALLOCA_ARRAY=0`):**
-  - Delete spilling `be_m_gdn_chunked_wy32` & half-rate FP32 `be_m5_gdn_chunk16_nax`.
-  - Launch 1 (`gdn_wy_prep_32_nax`, `14.375 KiB`): L2-norm Q/K + `simd_prefix_inclusive_sum` + full-rate FP16/BF16 NAX `K@K^T` & `Q@K^T` + 2×2 block-16 algebraic inverse `M = (I+A)^{-1}`.
-  - Launch 2 (`gdn_wy_recur_32_nax`, `14.0 KiB`): 2 barriers/32 tokens, full-rate FP16 NAX MMAs, FP32 `S` in registers, fused RMSNorm+Gate epilogue; exact Metal 3 `half8x8` twin for M1–M4.
-  - In-kernel GPU SpecDec checkpoints for O(1) rollback (zero 64 MB CPU `memcpy`, zero replay forward pass).
-  - Parallel simdgroup `M=1` `gdn_step` / `kda_step` / `mamba2_step` (kill `col==0` serial loops), batched Conv1D + fused `gdn_qkvzab` horizontal linear.
-- [ ] **Attention Megakernels (Q8-KV FlashDecode, Q8-KV FlashAttn, QSA/DSA, Absorbed MLA):**
-  - Collapse QKV + QK-Norm + RoPE (NeoX/Interleaved/YaRN/mRoPE) + Q8-KV append into 2 launches.
-  - Decode/Verify (`L=1..16`): `0 B` TG SRAM, `0`-barrier, `ALLOCA_ARRAY=0` Split-K Multi-Row Q8-KV FlashDecode sharing `char4` K/V reads across `GQA × L` rows (`HD ∈ {64,96,128,192,256,512}`, SWA, softcap, sinks, attn-gate).
-  - Prefill (`S >= 32`): Zero-alloca M5 NAX (`BQ=64, BK=32`, native `bfloat`, causal early-exit, Split-2 `D=256` without 50% `zero_b` waste) + Metal 3 tiled `simdgroup_matrix` twin.
-  - Sparse QSA/DSA: short-prompt bypass (`S <= budget`), `0 B` SRAM indexer scorer + radix Top-K + packed-32 single-pass NAX sparse gather (`<= 16 KiB`).
-  - Absorbed MLA: compressed `[512+64]` latent KV cache (~85× smaller!), absorbed `W_uk`/`W_uv`, union-aliased `K==V` buffer for DeepSeek-V4.1.
+- [x] **Expert-Grouped MoE (`SwitchGLU`/`SwitchMLP`), 2-Launch Shared Expert & Zero-Spill `M=2..16` Verify:**
+  - Deleted `for (m = 0; m < M; ++m)` serialized prefill loop; GPU counting-sort + tile planner + `BM=16/64` grouped NAX (`<= 16 KiB` TG SRAM, deterministic `a_ten_s`/`a_ten_tg`) + zero-atomic Unsort+Combine+SharedGate.
+  - Zero-spill explicit-scalar `be_m_moe_dedup_{gu_aff,dn_aff,gu_jt,dn_jh,gu_jh}` (`rc == 1` fast path, `-25.5%` MoE verify latency) + 0-ULP exact `M=1 == M=2..16` verify parity.
+- [x] **3-Launch Zero-SRAM Fused `mHC` (`M=1` & `M=2..16`) + 2-Launch NAX Prefill `mHC`:**
+  - `p_mega_hc_prep` + `p_hc_m1_{down,up_col}_{bf16,aff8}` (`M=1`) + `p_hc_bm8_{down,up_col}_bf16` (`M=2..16`, `<=36` regs, zero `b_hc_m` DRAM) + `p_nax_hc_up_col_{bf16,aff8}` (`M>=64`). *(Next: Sinkhorn-Knopp mHC & Hy4.1 Super-iHC.)*
+- [x] **2-Launch `C=32` WY Parallel GDN Prefill + Coalesced `M=1` GDN + `0.35 ms` Zero-Re-Forward SpecDec Rollback:**
+  - `p_nax_gdn_wy32_{prep,recur}` + `p_gdn_m1_{conv_qk,recur_vrow,ng}` + `replay_rec_fast` (`0.35 ms` GPU state replay for GDN+PLE rollback, zero 64 MB CPU copy, 100% 0-ULP parity across DFlash2 & Native MTP). *(Next: KDA & Mamba-2 WY twin.)*
+- [x] **Live Metal `DFlash2` (`metal_dflash2.h`) + Single-CB GPU-Chained Native `MTP` (`metal_mtp.h`):**
+  - **DFlash2 (`--spec auto|dflash2`):** Dynamic conv + bigram selector + zero-spill M-tiled 32K indexed LM head (`8.3 KiB`) + Rule-0 adaptive depth (`Qwen4-JANGHT2.3` `135.8 tok/s` code / `127.8–202.6 tok/s` struct, `Qwen4-6M` `111.3–178.5 tok/s`, 100% `diff=-1` parity on M5 NAX & M3-emul).
+  - **Native MTP (`--spec mtp` & `--spec auto` fallback):** Expanded-stream `mHC` MTP (per-stream grouped RMSNorm + auto-detected zero-centered `pre_fc_norm_*` + `fc_hidden`/`fc_embedding` + prompt KV priming + single-CB GPU-chained recursive drafting + 32K indexed LM head + Rule-0 adaptive governor) AND classic `cat2` MTP (`100%` `diff=-1` parity on `Qwen4-6M` `100.3 tok/s` & `Qwen4-JANGHT2.3` `108.3 tok/s`, `120.2 tok/s` M3-emul).
+- [x] **Split-KV `Q8_0` FlashDecode + M5 NAX FlashAttention (`D=64/128/256`) + Hybrid SSD Prefix Cache (`--replay`):**
+  - `p_sdpa_split_{part,merge}` delivers `96.1–106.5 tok/s` at 2K context on `Qwen4-35B` and `23.1 tok/s` on `Nanbeige4.3-33B`; hybrid SSD prefix cache checkpoints full `KV + GDN + ShortConv + PLE` state with `0-diff` `--replay` parity. *(Next: Sparse QSA/DSA indexer & absorbed MLA.)*
 - [ ] **Async NVMe PLE / Engram Prefetch + GPU Gather:**
   - Dedicated background `pread + F_NOCACHE` worker pool coalescing contiguous 4K pages up to 2 MiB overlapped behind layers `0..L_ple-1`; GPU-resident gather (`< 6 µs`) under `--ple-vram` / `--engram-vram`; batched `be_m_ple_gate_scale_batched` + `conv_add` (kill 4-TG serial `M` loop).
 - [ ] **Optional CoreML ANE Concurrent Coprocessor (M1–M5 Max only, auto-disabled on M5 Ultra):**
@@ -90,6 +79,8 @@
 11. `mmap` weight copies, `F_RDADVISE` on single-file cache restore, or raising `iogpu.wired_limit_mb` inside RAM.
 12. Standalone `S=1` RMSNorm replacement (`1.00×`), scalar `S=1` TG activation staging (`~1.00×`), synchronous JANGTQ retile (`1.07–1.12×` slower), or custom dense `D=512` NAX attention (`0.85–0.92×`).
 13. Omitting `_fragment_layout` from cache digest or lowering trained MoE `top_k`.
+14. **Apple M5 Metal 4 `get_left_input_cooperative_tensor<int8_t>` (`ct_a`) + dynamic TG `b_tensor` pointers:** Produces non-deterministic `matmul2d` output on M5 silicon (caught on 3-bit JANGH grouped MoE). Always use direct `tensor<device int8_t>` / `tensor<threadgroup int8_t>` (`a_ten_s`/`a_ten_d`/`a_ten_tg`) with `mode::multiply` and single-buffered static TG pointers (`6.1–9.7 KiB <= 16 KiB`, 100% bit-exact deterministic).
+15. **Preloading 8× `float4` rows (`64+` FP32 live regs) inside `M=2..16` fused `mHC` up-collapse or `sx8` shared-X tiles:** Triggers register spills + 2× occupancy cliff (`+85 ms` regression); keep `<= 36` live registers with L1-streamed `low_in` and single base pointers.
 
 ---
 

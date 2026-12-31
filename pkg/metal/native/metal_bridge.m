@@ -1690,7 +1690,8 @@ int32_t be_metal_ext_op_verify(uint32_t op_id, be_kernel_probe_t *out_probe)
             const char *arch = ctx->device.architecture.name.UTF8String;
             int ends_p = 0;
             uint32_t gen = parse_apple_gpu_gen(arch, &ends_p);
-            if (gen < 17u || ends_p) { out_probe->status = BE_ERR_UNAVAILABLE; return BE_ERR_UNAVAILABLE; }
+            uint32_t min_gen = ends_p ? 18u : 17u;
+            if (gen < min_gen) { out_probe->status = BE_ERR_UNAVAILABLE; return BE_ERR_UNAVAILABLE; }
             static id<MTLLibrary> nax_lib = nil;
             static id<MTLComputePipelineState> nax_pso = nil;
             static dispatch_once_t nax_once;

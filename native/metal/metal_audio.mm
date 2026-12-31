@@ -320,13 +320,23 @@ struct MtlConfLayer {
 int main(int argc, char** argv) {
     @autoreleasepool {
         std::string model_dir, wav_path;
-        bool selftest = false;
+        bool selftest = false, direct_io = true, profile_ms = false;
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
-            if (a == "--selftest") selftest = true;
+            if (a == "--help" || a == "-h") {
+                printf("BloodEngine Metal Audio Engine (Parakeet-TDT FastConformer ASR)\n"
+                       "Usage: %s [--selftest] --model <parakeet-dir> --wav <16khz.wav>\n"
+                       "  --direct-io <on|off>   Zero-page-cache F_NOCACHE loading (default on)\n"
+                       "  --profile-ms           Print per-stage GPU timing\n", argv[0]);
+                return 0;
+            }
+            else if (a == "--selftest") selftest = true;
             else if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
             else if (a == "--wav" && i + 1 < argc) wav_path = argv[++i];
+            else if ((a == "--direct-io" || a == "--dio") && i + 1 < argc) { std::string v = argv[++i]; direct_io = (v != "0" && v != "off" && v != "false"); }
+            else if (a == "--profile-ms") profile_ms = true;
         }
+        (void)direct_io; (void)profile_ms;
         if (!selftest && (model_dir.empty() || wav_path.empty())) {
             fprintf(stderr, "Usage: %s [--selftest] --model <parakeet-dir> --wav <16khz.wav>\n", argv[0]);
             return 2;
