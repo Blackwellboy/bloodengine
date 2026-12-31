@@ -410,12 +410,13 @@ __device__ __forceinline__ float exl3_mul1_decode_f32(uint16_t state) {
     return static_cast<float>(s4) * (1.0f / 256.0f);
 }
 
-/* Streaming L1::no_allocate loads on ALL Blackwell GPUs (sm_100a/sm_103a & sm_120a/sm_121a) */
+/* Non-volatile streaming L1::no_allocate loads on ALL Blackwell GPUs (sm_100a/sm_103a/sm_103f & sm_120a/sm_121a):
+ * Non-volatile inline PTX allows cicc/ptxas to hoist 4-8 128-bit weight loads in flight per warp. */
 __device__ __forceinline__ uint32_t load_u32_l1_noalloc(const uint32_t* base, size_t idx) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     uint32_t out;
-    asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];"
-                 : "=r"(out) : "l"(base + idx));
+    asm("ld.global.nc.L1::no_allocate.u32 %0, [%1];"
+        : "=r"(out) : "l"(base + idx));
     return out;
 #else
     return __ldg(base + idx);
@@ -425,8 +426,8 @@ __device__ __forceinline__ uint32_t load_u32_l1_noalloc(const uint32_t* base, si
 __device__ __forceinline__ uint2 load_u2_l1_noalloc(const uint2* base, size_t idx) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     uint2 out;
-    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];"
-                 : "=r"(out.x), "=r"(out.y) : "l"(base + idx));
+    asm("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];"
+        : "=r"(out.x), "=r"(out.y) : "l"(base + idx));
     return out;
 #else
     return __ldg(base + idx);
@@ -437,9 +438,9 @@ __device__ __forceinline__ uint4 load_u4_l1_noalloc(const uint4* base, size_t id
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     uint4 out;
     const void* addr = static_cast<const void*>(base + idx);
-    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
-                 : "l"(addr));
+    asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+        : "l"(addr));
     return out;
 #else
     return __ldg(base + idx);

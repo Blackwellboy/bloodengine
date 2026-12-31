@@ -3,7 +3,7 @@ namespace bloodengine.cuda.blackwell
 /// Target Blackwell SKU class for Engine 3.
 @derive(Copy, Eq, Show)
 pub enum BlackwellSku {
-    /// NVIDIA DGX Station GB300 (sm_103a, 252-288 GB HBM3e + 496 GB Grace LPDDR5X via 900 GB/s NVLink-C2C).
+    /// NVIDIA DGX Station GB300 (sm_103a/sm_103f, 152 SMs, 252-288 GB HBM3e @ 7.16 TB/s + 496 GB Grace LPDDR5X via 900 GB/s NVLink-C2C).
     DgxStationGb300,
     /// NVIDIA B300 / HGX B300 (sm_103a, 288 GB HBM3e @ 8.0 TB/s, NVLink 5.0 900 GB/s bi-dir / 14.4 TB/s 8-GPU).
     HgxB300,
@@ -251,17 +251,76 @@ pub fn blackwell_mpad8_alloc_rows(rows: u32) -> u32 {
     ((rows + 7) / 8) * 8
 }
 
-/// Single-stream decode kernel discipline for B300 (`sm_103a`) & RTX PRO 6000 (`sm_120a`).
+/// Wave S52 Split-KV factor (`ceil(max_kv_len / 256).clamp(1, 16)`) for single-stream & batched
+/// 8-warp 256-key-block gated SDPA. Inside the kernel, `active_splits = min(n_blks, 16)` depends
+/// exclusively on per-query `kv_len`, guaranteeing `0-ULP q_len=1 == q_len=2..=16` while saturating 152 SMs.
+pub fn blackwell_sdpa_split_kv(max_kv_len: u32) -> u32 {
+    let blks = (max_kv_len + 255) / 256
+    if blks <= 1 {
+        return 1
+    }
+    if blks >= 16 {
+        return 16
+    }
+    blks
+}
+
+/// Wave S52 zero-cuBLAS PDL BF16 / `split5` horizontal multi-output GEMV & prefill tier.
+/// For `m in 1..=16`, tier selection depends EXCLUSIVELY on `(n, k)` (never on `m`) to enforce
+/// Law-7 `0-ULP M=1 == M=2..=16` reduction-tree invariance across AR Graph replay and Native MTP.
+@derive(Copy, Eq, Show)
+pub enum BlackwellGemvTier {
+    /// 4 warps/CTA (`128` threads), `1` output col/warp, `K_TILE=1024` SMEM activation staging.
+    Kw1SmemR1,
+    /// 4 warps/CTA (`128` threads), `2` output cols/warp (`8` cols/CTA), `K_TILE=1024` SMEM staging.
+    Kw1SmemR2,
+    /// 4 warps/CTA (`128` threads), `1` output col/CTA, pairwise 4-warp SMEM tree reduction.
+    Kw4Tree128,
+    /// 8 warps/CTA (`256` threads), `1` output col/CTA, pairwise 8-warp SMEM tree reduction.
+    Kw8Tree256,
+    /// Narrow-N prefill (`m > 16`, `n in 1..=7`): stages `W[0..n, K_TILE=1024]` (`<= 14 KiB`) in SMEM.
+    NarrowNPrefill,
+    /// High-M prefill (`m > 16`, `n >= 8`): `tcgen05` / `cuBLASLt` zero-copy `M_PAD=8` Tensor-Core GEMM.
+    CublasTcgen05Mpad8,
+}
+
+/// Plan Wave S52 BF16 linear / `split5` GEMV tier with strict Law-7 `(n, k)`-only `M=1..=16` invariance.
+pub fn plan_blackwell_bf16_gemv(m: u32, n: u32, k: u32) -> BlackwellGemvTier {
+    if m >= 1 && m <= 16 {
+        if k >= 2048 && n <= 384 {
+            return .Kw8Tree256
+        }
+        if k >= 1024 && n <= 768 {
+            return .Kw4Tree128
+        }
+        if n >= 1024 {
+            return .Kw1SmemR2
+        }
+        return .Kw1SmemR1
+    }
+    if m > 16 && n >= 1 && n <= 7 {
+        return .NarrowNPrefill
+    }
+    .CublasTcgen05Mpad8
+}
+
+/// Single-stream decode & Native MTP launch-collapse plan for GB300 (`sm_103a`/`sm_103f`) & RTX PRO 6000 (`sm_120a`).
 @derive(Copy, Eq, Show)
 pub struct BlackwellDecodeDispatchPlan {
     pub scratch_alloc_rows: u32,
     pub pad_unpad_copies: u32,
     pub enable_pdl: bool,
+    pub use_zero_cublas_pdl_gemv_split5: bool,
     pub use_2kernel_streaming_mhc: bool,
+    pub use_pingpong_mhc_norm_down_bot: bool,
     pub use_single_stream_fused_sdpa_gate: bool,
     pub use_8warp_256key_qsa_boundary_match: bool,
+    pub use_4key_sdpa_prefetch: bool,
+    pub sdpa_split_kv: u32,
     pub use_fused_router_topk: bool,
     pub use_lockfree_32reg_router: bool,
+    pub use_1wave_router_topk_plan8: bool,
+    pub use_fused_moe_down_combine: bool,
     pub use_split_k_sdpa: bool,
     pub graph_invariant_ar_mtp_0ulp: bool,
 }
@@ -309,13 +368,17 @@ pub fn plan_blackwell_routed_moe(
 /// Gated Delta Net (GDN) execution mode on Blackwell.
 @derive(Copy, Eq, Show)
 pub enum BlackwellGdnPath {
+    /// Wave S52 2-phase L2-resident BF16 Tensor-Core (`mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`
+    /// hi/lo split) WY chunked prefill (`gdn_chunk_prep_bf16` across `[n_chunks, B*Hv]` + 1-wave
+    /// `[ceil(Dv/32), B*Hv]` 256-thread `gdn_chunk_scan_bf16`).
+    TwoPhaseTcWyChunkedBf16,
     /// 4-warp `BV=16` chunked prefill/verify with 16-token cooperative SMEM prefetch & register state.
     Chunked4WarpBv16,
     /// Single-token recurrent step (`0-ULP` aligned with `Chunked4WarpBv16`).
     RecurrentSingleStep,
 }
 
-/// Select GDN kernel path (`0-ULP` aligned between multi-token chunked prefill and single-step decode).
+/// Select GDN kernel path (`0-ULP` aligned between multi-token chunked verify and single-step decode).
 pub fn plan_blackwell_gdn_dispatch(seq_len: u32) -> BlackwellGdnPath {
     if seq_len > 1 {
         return .Chunked4WarpBv16
@@ -323,10 +386,68 @@ pub fn plan_blackwell_gdn_dispatch(seq_len: u32) -> BlackwellGdnPath {
     .RecurrentSingleStep
 }
 
+/// Select Wave S52 2-phase L2-resident BF16 Tensor-Core WY chunked GDN prefill vs verify/decode paths.
+pub fn plan_blackwell_gdn_wy_dispatch(sku: BlackwellSku, tokens: u32) -> BlackwellGdnPath {
+    let _isa = sku.kernel_isa()
+    if tokens >= 16 {
+        return .TwoPhaseTcWyChunkedBf16
+    }
+    if tokens > 1 {
+        return .Chunked4WarpBv16
+    }
+    .RecurrentSingleStep
+}
+
+/// Architectural shape & feature flags for Wave S52 prefill hardware-ceiling dispatch selection.
+@derive(Copy, Eq, Show)
+pub struct BlackwellPrefillShape {
+    pub tokens: u32,
+    pub kv_is_q8: bool,
+    pub has_mhc: bool,
+    pub has_gdn: bool,
+    pub has_vram_ple: bool,
+}
+
+/// Wave S52 Prefill Hardware-Ceiling Dispatch Plan (`sm_103a` / `sm_103f` / `sm_120a`).
+@derive(Copy, Eq, Show)
+pub struct BlackwellPrefillDispatchPlan {
+    pub gdn_path: BlackwellGdnPath,
+    pub gdn_prep_chunks: u32,
+    pub dequant_q8_kv_pair_once_per_layer: bool,
+    pub use_256t_uint4_hc_stream_mix: bool,
+    pub use_zero_sync_vram_ple_hash_gather: bool,
+}
+
+/// Plan Wave S52 hardware-ceiling prefill kernels on Blackwell.
+pub fn plan_blackwell_prefill_dispatch(
+    sku: BlackwellSku,
+    shape: BlackwellPrefillShape,
+) -> BlackwellPrefillDispatchPlan {
+    let gdn_path: BlackwellGdnPath = if shape.has_gdn {
+        plan_blackwell_gdn_wy_dispatch(sku, shape.tokens)
+    } else {
+        .RecurrentSingleStep
+    }
+    let chunks = if shape.has_gdn && shape.tokens > 0 {
+        (shape.tokens + 15) / 16
+    } else {
+        0
+    }
+    BlackwellPrefillDispatchPlan {
+        gdn_path: gdn_path,
+        gdn_prep_chunks: chunks,
+        dequant_q8_kv_pair_once_per_layer: shape.kv_is_q8 && shape.tokens > 16,
+        use_256t_uint4_hc_stream_mix: shape.has_mhc && shape.tokens > 16,
+        use_zero_sync_vram_ple_hash_gather: shape.has_vram_ple,
+    }
+}
+
 /// Select optimal single-stream decode / SpecDec verify kernels on `sm_103a` / `sm_120a`.
-/// Enforces zero-copy `M_PAD=8`, PDL overlap, 2-kernel 128-bit streaming BF16 mHC, 8-warp 256-key-block
-/// fused SDPA+gate (`q_len=1..16`, matching multi-lane QSA across the 2048 boundary), lock-free <=32-reg
-/// multi-CTA router+topk, and Law 7: `is_capturing_cuda_graph` NEVER alters `M=1..=16` kernel selection!
+/// Enforces zero-copy `M_PAD=8`, PDL overlap, zero-cuBLAS `split5` multi-row GEMV, ping-pong
+/// zero-barrier `hc_norm_down_bot_bf16` + 8-ch/CTA `hc_up_mix_bf16`, Split-KV + 4-key-prefetch 8-warp
+/// 256-key-block fused SDPA+gate (`q_len=1..16`, matching multi-lane QSA across the 2048 boundary),
+/// 1-wave 256-thread `router_topk_plan8` + 1-launch `moe_down_combine_plan`, and Law 7:
+/// `is_capturing_cuda_graph` NEVER alters `M=1..=16` kernel selection!
 pub fn plan_blackwell_decode_dispatch(
     sku: BlackwellSku,
     shape: BlackwellDecodeShape,
@@ -335,6 +456,7 @@ pub fn plan_blackwell_decode_dispatch(
     // AR (M=1 captured CUDA Graph) and Native MTP (M=2..=16 eager verify) share 0-ULP reduction trees!
     let _graph_flag = shape.is_capturing_cuda_graph
     let alloc_rows = blackwell_mpad8_alloc_rows(shape.q_len)
+    let decode_window = shape.q_len >= 1 && shape.q_len <= 16
     let long_ctx_splitk = match sku {
         .RtxPro6000 => shape.kv_seq_len >= 4096 && shape.q_len <= 8,
         .DgxStationGb300 | .HgxB300 | .HgxB200 => shape.kv_seq_len >= 8192 && shape.q_len <= 8,
@@ -344,13 +466,19 @@ pub fn plan_blackwell_decode_dispatch(
         scratch_alloc_rows: alloc_rows,
         pad_unpad_copies: 0,
         enable_pdl: true,
+        use_zero_cublas_pdl_gemv_split5: decode_window,
         use_2kernel_streaming_mhc: shape.has_mhc,
+        use_pingpong_mhc_norm_down_bot: shape.has_mhc && decode_window,
         use_single_stream_fused_sdpa_gate: single_sdpa,
         use_8warp_256key_qsa_boundary_match: single_sdpa,
+        use_4key_sdpa_prefetch: decode_window,
+        sdpa_split_kv: blackwell_sdpa_split_kv(shape.kv_seq_len),
         use_fused_router_topk: shape.has_moe,
         use_lockfree_32reg_router: shape.has_moe,
+        use_1wave_router_topk_plan8: shape.has_moe && decode_window,
+        use_fused_moe_down_combine: shape.has_moe && decode_window,
         use_split_k_sdpa: long_ctx_splitk,
-        graph_invariant_ar_mtp_0ulp: shape.q_len >= 1 && shape.q_len <= 16,
+        graph_invariant_ar_mtp_0ulp: decode_window,
     }
 }
 
@@ -395,6 +523,90 @@ pub extern service BlackwellSys {
         mut out: [f32],
         mut probe: BlackwellKernelProbe,
     ) -> i32 = "be_blackwell_rmsnorm_f32"
+    fn gemv_split5_verify(
+        device_index: u32,
+        m: u32,
+        total_n: u32,
+        k: u32,
+        mut probe: BlackwellKernelProbe,
+    ) -> i32 = "be_blackwell_gemv_split5_verify"
+    fn decode_collapse_verify(
+        device_index: u32,
+        m: u32,
+        hidden: u32,
+        experts: u32,
+        top_k: u32,
+        mut probe: BlackwellKernelProbe,
+    ) -> i32 = "be_blackwell_decode_collapse_verify"
+    fn gdn_wy_tc_verify(
+        device_index: u32,
+        tokens: u32,
+        key_heads: u32,
+        value_heads: u32,
+        value_dim: u32,
+        mut probe: BlackwellKernelProbe,
+    ) -> i32 = "be_blackwell_gdn_wy_tc_verify"
+    fn ple_vram_verify(
+        device_index: u32,
+        n_tokens: u32,
+        ngram_n: u32,
+        heads: u32,
+        mut probe: BlackwellKernelProbe,
+    ) -> i32 = "be_blackwell_ple_vram_verify"
+}
+
+priv fn zero_probe() -> BlackwellKernelProbe {
+    BlackwellKernelProbe {
+        status: 0,
+        elements: 0,
+        max_abs_err: 0.0,
+        elapsed_us: 0.0,
+    }
+}
+
+/// Run Wave S52 zero-cuBLAS PDL `split5` horizontal multi-output BF16 GEMV self-test (`0-ULP M=1 == M=m` + FP64 ref).
+pub fn verify_gemv_split5(device_index: u32, m: u32, total_n: u32, k: u32) -> BlackwellKernelProbe needs { BlackwellSys } {
+    let p = zero_probe()
+    let _rc = BlackwellSys.gemv_split5_verify(device_index, m, total_n, k, mut p)
+    p
+}
+
+/// Run Wave S52 1-wave `router_topk_plan8` + `moe_gate_up_silu_plan_shared` + 1-launch `moe_down_combine_plan` self-test.
+pub fn verify_decode_collapse(
+    device_index: u32,
+    m: u32,
+    hidden: u32,
+    experts: u32,
+    top_k: u32,
+) -> BlackwellKernelProbe needs { BlackwellSys } {
+    let p = zero_probe()
+    let _rc = BlackwellSys.decode_collapse_verify(device_index, m, hidden, experts, top_k, mut p)
+    p
+}
+
+/// Run Wave S52 2-phase L2-resident BF16 Tensor-Core WY chunked GDN prefill self-test vs CPU FP64 reference.
+pub fn verify_gdn_wy_tc(
+    device_index: u32,
+    tokens: u32,
+    key_heads: u32,
+    value_heads: u32,
+    value_dim: u32,
+) -> BlackwellKernelProbe needs { BlackwellSys } {
+    let p = zero_probe()
+    let _rc = BlackwellSys.gdn_wy_tc_verify(device_index, tokens, key_heads, value_heads, value_dim, mut p)
+    p
+}
+
+/// Run Wave S52 zero-host-sync GPU-resident VRAM PLE 64-bit EOS-segmented hash + multi-shard gather self-test.
+pub fn verify_ple_vram(
+    device_index: u32,
+    n_tokens: u32,
+    ngram_n: u32,
+    heads: u32,
+) -> BlackwellKernelProbe needs { BlackwellSys } {
+    let p = zero_probe()
+    let _rc = BlackwellSys.ple_vram_verify(device_index, n_tokens, ngram_n, heads, mut p)
+    p
 }
 
 priv fn decode_utf8(buf: [u8], len: u32) -> str {
@@ -411,9 +623,12 @@ priv fn decode_utf8(buf: [u8], len: u32) -> str {
 }
 
 /// Classify detected Blackwell silicon into its exact SKU family.
+/// Note: coherent NVLink-C2C `sm_103` is always Grace-Blackwell (`DgxStationGb300`), including
+/// heterogeneous DGX Station nodes carrying an auxiliary PCIe RTX PRO 6000 (`device_count >= 2`).
 pub fn classify_sku(major: u32, minor: u32, unified_or_c2c: bool, device_count: u32) -> Option<BlackwellSku> {
+    let _dc = device_count
     if major == 10 && minor >= 3 {
-        if unified_or_c2c && device_count == 1 {
+        if unified_or_c2c {
             return .Some(.DgxStationGb300)
         }
         return .Some(.HgxB300)

@@ -90,20 +90,6 @@ if(BE_BUILD_SPARK)
         target_link_libraries(be_diffusion_cli PRIVATE ${CUBLASLT_LIBRARY})
     endif()
 
-    add_executable(be_blackwell_verify blackwell/blackwell_verify.cu)
-    target_include_directories(be_blackwell_verify PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../include
-        ${CMAKE_CURRENT_SOURCE_DIR}/common
-        ${CMAKE_CURRENT_SOURCE_DIR}/blackwell
-    )
-    set_target_properties(be_blackwell_verify PROPERTIES
-        CUDA_ARCHITECTURES "${BE_SPARK_ARCHS}"
-    )
-    target_compile_options(be_blackwell_verify PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
-    )
-    target_link_libraries(be_blackwell_verify PRIVATE ${CMAKE_DL_LIBS})
-
     add_executable(be_audio_cli spark/spark_audio.cu)
     target_include_directories(be_audio_cli PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../include
@@ -136,4 +122,32 @@ if(BE_BUILD_BLACKWELL)
         $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
     )
     target_link_libraries(bloodengine_cuda_blackwell PRIVATE ${CMAKE_DL_LIBS})
+
+    add_executable(be_blackwell_verify blackwell/blackwell_verify.cu)
+    target_include_directories(be_blackwell_verify PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/common
+        ${CMAKE_CURRENT_SOURCE_DIR}/blackwell
+    )
+    set_target_properties(be_blackwell_verify PROPERTIES
+        CUDA_ARCHITECTURES "${BE_BLACKWELL_ARCHS};${BE_SPARK_ARCHS}"
+    )
+    target_compile_options(be_blackwell_verify PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
+    )
+    target_link_libraries(be_blackwell_verify PRIVATE ${CMAKE_DL_LIBS})
+elseif(BE_BUILD_SPARK)
+    add_executable(be_blackwell_verify blackwell/blackwell_verify.cu)
+    target_include_directories(be_blackwell_verify PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/common
+        ${CMAKE_CURRENT_SOURCE_DIR}/blackwell
+    )
+    set_target_properties(be_blackwell_verify PROPERTIES
+        CUDA_ARCHITECTURES "${BE_SPARK_ARCHS}"
+    )
+    target_compile_options(be_blackwell_verify PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
+    )
+    target_link_libraries(be_blackwell_verify PRIVATE ${CMAKE_DL_LIBS})
 endif()

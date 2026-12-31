@@ -44,8 +44,9 @@ test "blackwell placement plans dgx station gb300 b300 and rtx pro 6000 cleanly"
     assert b300.host_mapped_overflow_gib == 0
     assert b300.use_nvlink_p2p
 
-    // SKU classification
+    // SKU classification (including heterogeneous 2-GPU DGX Station GB300 + RTX PRO 6000 host)
     assert classify_sku(10, 3, true, 1) == .Some(.DgxStationGb300)
+    assert classify_sku(10, 3, true, 2) == .Some(.DgxStationGb300)
     assert classify_sku(10, 3, false, 8) == .Some(.HgxB300)
     assert classify_sku(10, 0, false, 8) == .Some(.HgxB200)
     assert classify_sku(12, 0, false, 4) == .Some(.RtxPro6000)
@@ -146,4 +147,117 @@ priv fn verify_zero_alloc_b300_moe_and_gdn_planners() {
 
 test "b300 zero-sync 1024-route moe path a and 4-warp bv16 gdn planners run with zero heap allocs" {
     verify_zero_alloc_b300_moe_and_gdn_planners()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn verify_zero_alloc_wave_s52_gb300_planners() {
+    // 1. Split-KV (`ceil(max_kv_len / 256).clamp(1, 16)`) across hard/odd sequence lengths
+    assert blackwell_sdpa_split_kv(0) == 1
+    assert blackwell_sdpa_split_kv(1) == 1
+    assert blackwell_sdpa_split_kv(137) == 1
+    assert blackwell_sdpa_split_kv(256) == 1
+    assert blackwell_sdpa_split_kv(257) == 2
+    assert blackwell_sdpa_split_kv(317) == 2
+    assert blackwell_sdpa_split_kv(1025) == 5
+    assert blackwell_sdpa_split_kv(2053) == 9
+    assert blackwell_sdpa_split_kv(4096) == 16
+    assert blackwell_sdpa_split_kv(4097) == 16
+    assert blackwell_sdpa_split_kv(32768) == 16
+
+    // 2. Law-7 `(n, k)`-only BF16 GEMV & `split5` tier invariance across `M = 1..=16`
+    assert plan_blackwell_bf16_gemv(1, 317, 2048) == .Kw8Tree256
+    assert plan_blackwell_bf16_gemv(4, 317, 2048) == .Kw8Tree256
+    assert plan_blackwell_bf16_gemv(16, 317, 2048) == .Kw8Tree256
+
+    assert plan_blackwell_bf16_gemv(1, 513, 1025) == .Kw4Tree128
+    assert plan_blackwell_bf16_gemv(8, 513, 1025) == .Kw4Tree128
+    assert plan_blackwell_bf16_gemv(16, 513, 1025) == .Kw4Tree128
+
+    assert plan_blackwell_bf16_gemv(1, 6144, 4096) == .Kw1SmemR2
+    assert plan_blackwell_bf16_gemv(4, 6144, 4096) == .Kw1SmemR2
+    assert plan_blackwell_bf16_gemv(16, 6144, 4096) == .Kw1SmemR2
+
+    assert plan_blackwell_bf16_gemv(1, 783, 317) == .Kw1SmemR1
+    assert plan_blackwell_bf16_gemv(16, 783, 317) == .Kw1SmemR1
+
+    // Narrow-N prefill (`m > 16`, `n in 1..=7`) vs cuBLAS tcgen05 M_PAD=8 (`n >= 8`)
+    assert plan_blackwell_bf16_gemv(137, 5, 1025) == .NarrowNPrefill
+    assert plan_blackwell_bf16_gemv(1025, 8, 2048) == .CublasTcgen05Mpad8
+
+    // 3. Wave S52 decode launch collapse flags (0-ULP AR Graph == MTP Eager)
+    let gb300_decode = plan_blackwell_decode_dispatch(.DgxStationGb300, BlackwellDecodeShape {
+        q_len: 1,
+        kv_seq_len: 4097,
+        has_mhc: true,
+        has_moe: true,
+        is_capturing_cuda_graph: true,
+    })
+    assert gb300_decode.use_zero_cublas_pdl_gemv_split5
+    assert gb300_decode.use_pingpong_mhc_norm_down_bot
+    assert gb300_decode.use_4key_sdpa_prefetch
+    assert gb300_decode.sdpa_split_kv == 16
+    assert gb300_decode.use_1wave_router_topk_plan8
+    assert gb300_decode.use_fused_moe_down_combine
+
+    // 4. Wave S52 prefill hardware-ceiling dispatch across hard shapes (137, 317, 1025, 4097)
+    let pf_137 = plan_blackwell_prefill_dispatch(.DgxStationGb300, BlackwellPrefillShape {
+        tokens: 137,
+        kv_is_q8: true,
+        has_mhc: true,
+        has_gdn: true,
+        has_vram_ple: true,
+    })
+    assert pf_137.gdn_path == .TwoPhaseTcWyChunkedBf16
+    assert pf_137.gdn_prep_chunks == 9
+    assert pf_137.dequant_q8_kv_pair_once_per_layer
+    assert pf_137.use_256t_uint4_hc_stream_mix
+    assert pf_137.use_zero_sync_vram_ple_hash_gather
+
+    let pf_4097 = plan_blackwell_prefill_dispatch(.DgxStationGb300, BlackwellPrefillShape {
+        tokens: 4097,
+        kv_is_q8: true,
+        has_mhc: true,
+        has_gdn: true,
+        has_vram_ple: true,
+    })
+    assert pf_4097.gdn_path == .TwoPhaseTcWyChunkedBf16
+    assert pf_4097.gdn_prep_chunks == 257
+
+    let pf_small = plan_blackwell_prefill_dispatch(.DgxStationGb300, BlackwellPrefillShape {
+        tokens: 8,
+        kv_is_q8: true,
+        has_mhc: true,
+        has_gdn: true,
+        has_vram_ple: false,
+    })
+    assert pf_small.gdn_path == .Chunked4WarpBv16
+    assert pf_small.gdn_prep_chunks == 1
+    assert !pf_small.dequant_q8_kv_pair_once_per_layer
+    assert !pf_small.use_256t_uint4_hc_stream_mix
+    assert !pf_small.use_zero_sync_vram_ple_hash_gather
+}
+
+test "wave s52 gb300 decode collapse and prefill ceiling planners run with zero heap allocs" {
+    verify_zero_alloc_wave_s52_gb300_planners()
+}
+
+test "wave s52 blackwell ffi verification entry points execute cleanly on any host" {
+    provide { BlackwellSys } {
+        let p_gemv = verify_gemv_split5(0, 4, 317, 1025)
+        let p_moe  = verify_decode_collapse(0, 4, 317, 64, 4)
+        let p_gdn  = verify_gdn_wy_tc(0, 137, 2, 4, 117)
+        let p_ple  = verify_ple_vram(0, 137, 5, 4)
+
+        assert p_gemv.status == 0 || p_gemv.status == -1
+        assert p_moe.status == 0 || p_moe.status == -1
+        assert p_gdn.status == 0 || p_gdn.status == -1
+        assert p_ple.status == 0 || p_ple.status == -1
+
+        if p_gemv.status == 0 {
+            assert p_gemv.max_abs_err < 0.05
+        }
+        if p_ple.status == 0 {
+            assert p_ple.max_abs_err == 0.0
+        }
+    }
 }

@@ -21,6 +21,40 @@ int32_t be_blackwell_rmsnorm_f32(
     be_kernel_probe_t *out_probe
 );
 
+int32_t be_blackwell_gemv_split5_verify(
+    uint32_t device_index,
+    uint32_t m,
+    uint32_t total_n,
+    uint32_t k,
+    be_kernel_probe_t *out_probe
+);
+
+int32_t be_blackwell_decode_collapse_verify(
+    uint32_t device_index,
+    uint32_t m,
+    uint32_t hidden,
+    uint32_t experts,
+    uint32_t top_k,
+    be_kernel_probe_t *out_probe
+);
+
+int32_t be_blackwell_gdn_wy_tc_verify(
+    uint32_t device_index,
+    uint32_t tokens,
+    uint32_t key_heads,
+    uint32_t value_heads,
+    uint32_t value_dim,
+    be_kernel_probe_t *out_probe
+);
+
+int32_t be_blackwell_ple_vram_verify(
+    uint32_t device_index,
+    uint32_t n_tokens,
+    uint32_t ngram_n,
+    uint32_t heads,
+    be_kernel_probe_t *out_probe
+);
+
 #ifdef __cplusplus
 }
 #endif

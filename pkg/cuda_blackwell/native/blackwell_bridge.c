@@ -1,7 +1,7 @@
 /*
  * blackwell_bridge.c — Runtime-loaded per-device CUDA Driver bridge for homogeneous AND
- * heterogeneous Blackwell nodes (e.g. hosts combining B300/GB300 sm_103a HBM3e GPUs and
- * discrete RTX PRO 6000 sm_120a GDDR7 GPUs).
+ * heterogeneous Blackwell nodes (e.g. hosts combining GB300/B300 sm_103a/sm_103f HBM3e GPUs
+ * and discrete RTX PRO 6000 sm_120a GDDR7 GPUs).
  *
  * Copyright (c) 2026 Jinho Jang (jjang-ai)
  * Licensed under the MIT License.
@@ -33,6 +33,10 @@ typedef CUresult (*fn_cuDeviceCanAccessPeer)(int *, CUdevice, CUdevice);
 
 typedef int32_t (*fn_be_cuda_rmsnorm)(
     const float *, size_t, const float *, size_t, float, float *, size_t, be_kernel_probe_t *);
+typedef int32_t (*fn_be_cuda_u4_probe)(
+    uint32_t, uint32_t, uint32_t, uint32_t, be_kernel_probe_t *);
+typedef int32_t (*fn_be_cuda_u5_probe)(
+    uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, be_kernel_probe_t *);
 
 static uint64_t linux_host_ram_bytes(void) {
     long pages = sysconf(_SC_PHYS_PAGES);
@@ -148,10 +152,76 @@ int32_t be_blackwell_rmsnorm_f32(
         return BE_ERR_UNAVAILABLE;
     }
     fn_be_cuda_rmsnorm fn = (fn_be_cuda_rmsnorm)dlsym(lib, "be_cuda_blackwell_rmsnorm_f32");
-    if (!fn) { dlclose(lib); return BE_ERR_UNAVAILABLE; }
+    if (!fn) {
+        dlclose(lib);
+        if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
+        return BE_ERR_UNAVAILABLE;
+    }
     int32_t rc = fn(x, x_len, weight, weight_len, eps, out, out_len, out_probe);
     dlclose(lib);
     return rc;
+}
+
+static int32_t call_u4_verify(
+    const char *sym, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, be_kernel_probe_t *out_probe)
+{
+    void *lib = dlopen("libbloodengine_cuda_blackwell.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) {
+        if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
+        return BE_ERR_UNAVAILABLE;
+    }
+    fn_be_cuda_u4_probe fn = (fn_be_cuda_u4_probe)dlsym(lib, sym);
+    if (!fn) {
+        dlclose(lib);
+        if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
+        return BE_ERR_UNAVAILABLE;
+    }
+    int32_t rc = fn(a0, a1, a2, a3, out_probe);
+    dlclose(lib);
+    return rc;
+}
+
+static int32_t call_u5_verify(
+    const char *sym, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, be_kernel_probe_t *out_probe)
+{
+    void *lib = dlopen("libbloodengine_cuda_blackwell.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) {
+        if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
+        return BE_ERR_UNAVAILABLE;
+    }
+    fn_be_cuda_u5_probe fn = (fn_be_cuda_u5_probe)dlsym(lib, sym);
+    if (!fn) {
+        dlclose(lib);
+        if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
+        return BE_ERR_UNAVAILABLE;
+    }
+    int32_t rc = fn(a0, a1, a2, a3, a4, out_probe);
+    dlclose(lib);
+    return rc;
+}
+
+int32_t be_blackwell_gemv_split5_verify(
+    uint32_t device_index, uint32_t m, uint32_t total_n, uint32_t k, be_kernel_probe_t *out_probe)
+{
+    return call_u4_verify("be_cuda_blackwell_gemv_split5_verify", device_index, m, total_n, k, out_probe);
+}
+
+int32_t be_blackwell_decode_collapse_verify(
+    uint32_t device_index, uint32_t m, uint32_t hidden, uint32_t experts, uint32_t top_k, be_kernel_probe_t *out_probe)
+{
+    return call_u5_verify("be_cuda_blackwell_decode_collapse_verify", device_index, m, hidden, experts, top_k, out_probe);
+}
+
+int32_t be_blackwell_gdn_wy_tc_verify(
+    uint32_t device_index, uint32_t tokens, uint32_t key_heads, uint32_t value_heads, uint32_t value_dim, be_kernel_probe_t *out_probe)
+{
+    return call_u5_verify("be_cuda_blackwell_gdn_wy_tc_verify", device_index, tokens, key_heads, value_heads, value_dim, out_probe);
+}
+
+int32_t be_blackwell_ple_vram_verify(
+    uint32_t device_index, uint32_t n_tokens, uint32_t ngram_n, uint32_t heads, be_kernel_probe_t *out_probe)
+{
+    return call_u4_verify("be_cuda_blackwell_ple_vram_verify", device_index, n_tokens, ngram_n, heads, out_probe);
 }
 
 #else
@@ -175,6 +245,38 @@ int32_t be_blackwell_rmsnorm_f32(
     float eps, float *out, size_t out_len, be_kernel_probe_t *out_probe)
 {
     (void)x; (void)x_len; (void)weight; (void)weight_len; (void)eps; (void)out; (void)out_len;
+    if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
+    return BE_ERR_UNAVAILABLE;
+}
+
+int32_t be_blackwell_gemv_split5_verify(
+    uint32_t device_index, uint32_t m, uint32_t total_n, uint32_t k, be_kernel_probe_t *out_probe)
+{
+    (void)device_index; (void)m; (void)total_n; (void)k;
+    if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
+    return BE_ERR_UNAVAILABLE;
+}
+
+int32_t be_blackwell_decode_collapse_verify(
+    uint32_t device_index, uint32_t m, uint32_t hidden, uint32_t experts, uint32_t top_k, be_kernel_probe_t *out_probe)
+{
+    (void)device_index; (void)m; (void)hidden; (void)experts; (void)top_k;
+    if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
+    return BE_ERR_UNAVAILABLE;
+}
+
+int32_t be_blackwell_gdn_wy_tc_verify(
+    uint32_t device_index, uint32_t tokens, uint32_t key_heads, uint32_t value_heads, uint32_t value_dim, be_kernel_probe_t *out_probe)
+{
+    (void)device_index; (void)tokens; (void)key_heads; (void)value_heads; (void)value_dim;
+    if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
+    return BE_ERR_UNAVAILABLE;
+}
+
+int32_t be_blackwell_ple_vram_verify(
+    uint32_t device_index, uint32_t n_tokens, uint32_t ngram_n, uint32_t heads, be_kernel_probe_t *out_probe)
+{
+    (void)device_index; (void)n_tokens; (void)ngram_n; (void)heads;
     if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
     return BE_ERR_UNAVAILABLE;
 }
