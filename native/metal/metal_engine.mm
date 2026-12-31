@@ -15915,7 +15915,8 @@ kernel void be_m5_qmm_nax_64x64(
                     save_rec();
                     int32_t picks[16] = {0};
                     auto tv0 = std::chrono::steady_clock::now();
-                    step_multi(batch_toks, 1u + k_draft, pos, true, picks);
+                    /* The fast replay below needs the rows this step keeps for it. */
+                    step_multi(batch_toks, 1u + k_draft, pos, true, picks, true, nullptr, nil, 0, nil, 0, false, false, can_fast_rec_replay);
                     double v_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
                     prof_dec.verify_ms += v_ms;
                     spec_drafted += k_draft;
