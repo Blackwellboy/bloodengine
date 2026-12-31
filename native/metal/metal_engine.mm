@@ -7575,6 +7575,19 @@ kernel void be_m5_nax_bf16_coop(
                     if (is_gemma || is_gemma4) ly.rope_theta = local_theta;
                 }
                 if (is_ricursive && ly.window == 0u) ly.rope_theta = 0.0f;
+                /* SmolLM3 has layers without rotary encoding, given as a list (0 = none) or as every n-th layer. */
+                if (ly.kind == 0 && !is_mtp_ly) {
+                    const JVal* mask = cfg->get("no_rope_layers");
+                    bool no_rope = false;
+                    if (mask && mask->kind == JVal::Arr && !mask->arr.empty()) {
+                        no_rope = li < mask->arr.size() && (mask->arr[li].kind == JVal::Num ? mask->arr[li].num == 0.0
+                                          : (mask->arr[li].kind == JVal::Bool && !mask->arr[li].b));
+                    } else if (mt == "smollm3") {
+                        int64_t every = cfg->i64("no_rope_layer_interval", 4);
+                        no_rope = every > 0 && (li + 1u) % (uint64_t)every == 0u;
+                    }
+                    if (no_rope) ly.rope_theta = 0.0f;
+                }
                 if (!is_mtp_ly && nr_arr && nr_arr->kind == JVal::Arr) {
                     for (const auto& iv : nr_arr->arr) {
                         if ((uint32_t)llround(iv.num) == li) { ly.rope_theta = 0.0f; break; }
