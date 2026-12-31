@@ -2022,19 +2022,26 @@ static void run_linear(
 
 /* RoCEv2 hidden-state AllReduce: BF16 wire collective on prefill (M >= 17, 2x less wire traffic,
  * deterministic rank-ordered FP32 sum) and exact FP32 on M <= 16 decode/verify for 0-ULP parity. */
-static void roce_allreduce_hidden(be_engine* e, float* d_buf, uint32_t M, uint32_t H) {
-    if (!e->roce || e->opts.tp_world_size <= 1u || M == 0u || H == 0u) return;
+static bool roce_allreduce_hidden(be_engine* e, float* d_buf, uint32_t M, uint32_t H) {
+    if (e->opts.tp_world_size <= 1u || M == 0u || H == 0u) return true;
     const size_t elems = static_cast<size_t>(M) * H;
-    if (M >= 17u && e->d_bf16_x && elems <= e->bf16_x_cap) {
+    if (e->roce && M >= 17u && e->d_bf16_x && elems <= e->bf16_x_cap) {
         const unsigned blocks = static_cast<unsigned>((elems + 255ULL) / 256ULL);
         k_eng_f32_to_bf16<<<blocks, 256, 0, e->stream>>>(d_buf, e->d_bf16_x, elems);
-        (void)be_roce_allreduce_bf16(e->roce, e->d_bf16_x, elems, e->stream);
-        k_eng_bf16_to_f32<<<blocks, 256, 0, e->stream>>>(e->d_bf16_x, d_buf, elems);
-        e->cur_launches += 3u;
-    } else {
-        (void)be_roce_allreduce_f32(e->roce, d_buf, elems, e->stream);
+        if (be_roce_allreduce_bf16(e->roce, e->d_bf16_x, elems, e->stream) == BE_OK) {
+            k_eng_bf16_to_f32<<<blocks, 256, 0, e->stream>>>(e->d_bf16_x, d_buf, elems);
+            e->cur_launches += 3u;
+            return true;
+        }
+    } else if (e->roce && be_roce_allreduce_f32(e->roce, d_buf, elems, e->stream) == BE_OK) {
         e->cur_launches++;
+        return true;
     }
+    // Drain outstanding copies before callers release prompt or verification buffers.
+    cudaStreamSynchronize(e->stream);
+    fprintf(stderr, "Spark TP%u rank %u failed to sum %zu projection values\n",
+            e->opts.tp_world_size, e->opts.tp_rank, elems);
+    return false;
 }
 
 /* ============================================================================
@@ -2461,7 +2468,7 @@ static void df2_propose(be_engine* e, int32_t anchor_tok, uint32_t K, std::vecto
 /* ============================================================================
  * 6. Causal Forward Step (Supports ALL Families, KV Modes, CUDA Graph, & TP=2!)
  * ============================================================================ */
-static void forward_causal_internal(
+static bool forward_causal_internal(
     be_engine* e, const int32_t* d_ids, uint32_t M,
     uint32_t start_pos, const int32_t* d_start_pos, uint32_t slot, bool compute_logits,
     bool capture_taps = false)
@@ -2816,9 +2823,9 @@ static void forward_causal_internal(
             }
         }
 
-        if (e->roce && e->opts.tp_world_size > 1) {
-            roce_allreduce_hidden(e, e->d_o, M, H);
-        }
+        // GDN and ShortConv already compute the complete projection on every rank.
+        if ((L.kind == LAYER_ATTN || L.kind == LAYER_MLA) &&
+            !roce_allreduce_hidden(e, e->d_o, M, H)) return false;
 
         /* Residual #1 + Pre-FF Norm (Fused single-pass Add+RMSNorm!) */
         e->prof_mark(be_engine::PB_NORM_HC);
@@ -3066,9 +3073,7 @@ static void forward_causal_internal(
             run_linear(e, L.down_proj, e->d_act, e->d_down, M);
         }
 
-        if (e->roce && e->opts.tp_world_size > 1) {
-            roce_allreduce_hidden(e, e->d_down, M, H);
-        }
+        if (!roce_allreduce_hidden(e, e->d_down, M, H)) return false;
 
         /* Residual #2 */
         e->prof_mark(be_engine::PB_NORM_HC);
@@ -3125,6 +3130,7 @@ static void forward_causal_internal(
         e->cur_launches++;
     }
     e->prof_mark(be_engine::PB_NONE);
+    return true;
 }
 
 /* ============================================================================
@@ -4321,7 +4327,7 @@ extern "C" int32_t be_engine_forward_logits(
         if (token_ids[i] < 0 || static_cast<uint32_t>(token_ids[i]) >= e->info.vocab_size) return BE_ERR_INVALID_ARG;
     }
     cudaMemcpyAsync(e->d_tok_in, token_ids, seq_len * 4, cudaMemcpyHostToDevice, e->stream);
-    forward_causal_internal(e, e->d_tok_in, seq_len, start_pos, nullptr, 0u, true);
+    if (!forward_causal_internal(e, e->d_tok_in, seq_len, start_pos, nullptr, 0u, true)) return BE_ERR_COMM_FAILED;
     cudaStreamSynchronize(e->stream);
     cudaMemcpy(out_logits_f32, e->d_logits, e->info.vocab_size * 4, cudaMemcpyDeviceToHost);
     return BE_OK;
@@ -4433,6 +4439,7 @@ extern "C" int32_t be_engine_generate(
     for (uint32_t i = 0; i < prompt_len; ++i) {
         if (prompt_ids[i] < 0 || static_cast<uint32_t>(prompt_ids[i]) >= e->info.vocab_size) return BE_ERR_INVALID_ARG;
     }
+    *out_len = 0;
     be_gen_stats_t st{};
     st.prompt_tokens = prompt_len;
     be_engine_reset_state(e);
@@ -4505,7 +4512,7 @@ extern "C" int32_t be_engine_generate(
         bool is_last = (rem == chunk);
         const bool need_df_chunk = use_df2 && (cur + chunk + e->df2.sliding_window > prompt_len);
         cudaMemcpyAsync(e->d_tok_in, prompt_ids + cur, chunk * 4, cudaMemcpyHostToDevice, e->stream);
-        forward_causal_internal(e, e->d_tok_in, chunk, cur, nullptr, 0u, is_last, need_df_chunk);
+        if (!forward_causal_internal(e, e->d_tok_in, chunk, cur, nullptr, 0u, is_last, need_df_chunk)) return BE_ERR_COMM_FAILED;
         if (need_df_chunk) {
             df2_commit_taps(e, chunk);
         } else if (use_df2) {
@@ -4648,7 +4655,10 @@ extern "C" int32_t be_engine_generate(
                 for (uint32_t j = 0u; j < K; ++j) verify_in.push_back(draft[j]);
                 e->prof_in_verify = true;
                 cudaMemcpyAsync(e->d_tok_in, verify_in.data(), W * 4, cudaMemcpyHostToDevice, e->stream);
-                forward_causal_internal(e, e->d_tok_in, W, pos, nullptr, 0u, false, true);
+                if (!forward_causal_internal(e, e->d_tok_in, W, pos, nullptr, 0u, false, true)) {
+                    e->prof_in_verify = false;
+                    return BE_ERR_COMM_FAILED;
+                }
 
                 e->prof_mark(be_engine::PB_VERIFY);
                 const uint32_t nloops = std::max(e->num_loops, 1u);
@@ -4706,7 +4716,7 @@ extern "C" int32_t be_engine_generate(
             } else {
                 auto ta0 = std::chrono::steady_clock::now();
                 cudaMemcpyAsync(e->d_tok_in, &next_tok, 4, cudaMemcpyHostToDevice, e->stream);
-                forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true, true);
+                if (!forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true, true)) return BE_ERR_COMM_FAILED;
                 df2_commit_taps(e, 1u);
                 ++dec_steps;
                 cudaMemcpyAsync(&next_tok, e->d_argmax, 4, cudaMemcpyDeviceToHost, e->stream);
@@ -4764,6 +4774,13 @@ extern "C" int32_t be_engine_generate(
             }
         };
 
+        auto spec_forward = [&](uint32_t rows, uint32_t start, bool logits) {
+            if (forward_causal_internal(e, e->d_tok_in, rows, start, nullptr, 0u, logits)) return true;
+            e->prof_in_verify = false;
+            if (d_rec_snap) cudaFree(d_rec_snap);
+            return false;
+        };
+
         while (gen < max_new_tokens && pos + 1 < e->opts.max_seq_len) {
             if (eos_token_id >= 0 && next_tok == eos_token_id) break;
             std::vector<int32_t> draft;
@@ -4802,7 +4819,7 @@ extern "C" int32_t be_engine_generate(
                 if (has_rec) snap_rec(true);
                 e->prof_in_verify = true;
                 cudaMemcpyAsync(e->d_tok_in, verify_in.data(), W * 4, cudaMemcpyHostToDevice, e->stream);
-                forward_causal_internal(e, e->d_tok_in, W, pos, nullptr, 0u, false);
+                if (!spec_forward(W, pos, false)) return BE_ERR_COMM_FAILED;
 
                 /* Single-pass BM=8 LM-Head evaluation across ALL W = K+1 rows at once! */
                 e->prof_mark(be_engine::PB_VERIFY);
@@ -4849,7 +4866,7 @@ extern "C" int32_t be_engine_generate(
                 if (accepted < K && has_rec) {
                     snap_rec(false);
                     cudaMemcpyAsync(e->d_tok_in, verify_in.data(), (accepted + 1u) * 4, cudaMemcpyHostToDevice, e->stream);
-                    forward_causal_internal(e, e->d_tok_in, accepted + 1u, pos, nullptr, 0u, false);
+                    if (!spec_forward(accepted + 1u, pos, false)) return BE_ERR_COMM_FAILED;
                 }
                 st.spec_accepted_tokens += accepted;
                 pos += accepted + 1;
@@ -4865,7 +4882,7 @@ extern "C" int32_t be_engine_generate(
                 }
             } else {
                 cudaMemcpyAsync(e->d_tok_in, &next_tok, 4, cudaMemcpyHostToDevice, e->stream);
-                forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true);
+                if (!spec_forward(1u, pos, true)) return BE_ERR_COMM_FAILED;
                 ++dec_steps;
                 cudaStreamSynchronize(e->stream);
                 e->prof_flush_synced();
@@ -4890,7 +4907,7 @@ extern "C" int32_t be_engine_generate(
                     cudaStreamSynchronize(e->stream);
                     uint64_t l0 = e->cur_launches;
                     if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
-                        forward_causal_internal(e, e->d_tok_in, 1u, 0u, e->d_pos_dev, 0u, true);
+                        (void)forward_causal_internal(e, e->d_tok_in, 1u, 0u, e->d_pos_dev, 0u, true); // Single rank only.
                         k_eng_step_pos<<<1, 1, 0, e->stream>>>(e->d_pos_dev);
                         if (cudaStreamEndCapture(e->stream, &e->decode_graph) == cudaSuccess &&
                             cudaGraphInstantiate(&e->decode_exec, e->decode_graph, nullptr, nullptr, 0) == cudaSuccess) {
@@ -4904,10 +4921,10 @@ extern "C" int32_t be_engine_generate(
                     cudaGraphLaunch(e->decode_exec, e->stream);
                     e->cur_launches += e->graph_node_launches;
                 } else {
-                    forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true);
+                    if (!forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true)) return BE_ERR_COMM_FAILED;
                 }
             } else {
-                forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true);
+                if (!forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true)) return BE_ERR_COMM_FAILED;
             }
             ++dec_steps;
             cudaMemcpyAsync(&next_tok, e->d_argmax, 4, cudaMemcpyDeviceToHost, e->stream);
@@ -4951,7 +4968,7 @@ extern "C" int32_t be_engine_bench_batch(
     for (uint32_t b = 0; b < B; ++b) {
         uint32_t plen = (prompt_len > 3) ? (prompt_len - (b % 3u)) : prompt_len;
         cudaMemcpyAsync(e->d_tok_in, prompt_ids, plen * 4, cudaMemcpyHostToDevice, e->stream);
-        forward_causal_internal(e, e->d_tok_in, plen, 0u, nullptr, b, true);
+        if (!forward_causal_internal(e, e->d_tok_in, plen, 0u, nullptr, b, true)) return BE_ERR_COMM_FAILED;
         cudaStreamSynchronize(e->stream);
         cudaMemcpy(&cur_toks[b], e->d_argmax, 4, cudaMemcpyDeviceToHost);
         seq_lens[b] = plen;
@@ -5026,6 +5043,7 @@ extern "C" int32_t be_engine_bench_batch(
                 k_eng_sigmoid_mul_f32<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, e->stream>>>(e->d_attn, e->d_agate, tot);
             }
             run_linear(e, L.o_proj, e->d_attn, e->d_o, B);
+            if (!roce_allreduce_hidden(e, e->d_o, B, H)) return BE_ERR_COMM_FAILED;
             if (e->has_sandwich_norm && L.d_post_attn_norm && L.d_pre_ff_norm) {
                 k_eng_rmsnorm_rows<<<B, 256, 0, e->stream>>>(e->d_o, L.d_post_attn_norm, e->d_o, B, H, e->post_norm_eps, e->rmsnorm_unit_offset ? 1u : 0u);
                 k_eng_add_f32<<<static_cast<unsigned>((static_cast<size_t>(B) * H + 255) / 256), 256, 0, e->stream>>>(e->d_x, e->d_o, static_cast<size_t>(B) * H);
@@ -5039,6 +5057,7 @@ extern "C" int32_t be_engine_bench_batch(
             size_t mid = static_cast<size_t>(B) * e->inter_loc;
             k_eng_mlp_act_f32<<<static_cast<unsigned>((mid + 255) / 256), 256, 0, e->stream>>>(e->d_gate, e->d_up, e->d_act, mid, e->mlp_act, 10.0f);
             run_linear(e, L.down_proj, e->d_act, e->d_down, B);
+            if (!roce_allreduce_hidden(e, e->d_down, B, H)) return BE_ERR_COMM_FAILED;
             if (e->has_sandwich_norm && L.d_post_ff_norm) {
                 k_eng_rmsnorm_rows<<<B, 256, 0, e->stream>>>(e->d_down, L.d_post_ff_norm, e->d_down, B, H, e->post_norm_eps, e->rmsnorm_unit_offset ? 1u : 0u);
             }
