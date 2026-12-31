@@ -387,6 +387,7 @@ struct TensorEntry {
 };
 
 struct TensorLoadError { std::string name; };
+struct OutOfMemory : TensorLoadError {};
 
 struct TensorStore {
     bool is_gguf = false;
@@ -964,12 +965,12 @@ struct GgufPairedRows {
 /* Load matrix with optional tensor parallel sharding:
  *   shard_mode: 0=none, 1=col-shard rows, 2=row-shard cols, 3=Block-16 cyclic row shard (lm_head!)
  * and optional row sub-slice `sub_r0` (for fused qkv_proj & gate_up_proj across ALL codecs!) */
-static bool load_matrix(
+static bool read_matrix(
     const TensorStore& ts, const std::string& prefix,
     uint32_t full_N, uint32_t full_K,
     uint32_t shard_mode, uint32_t tp_rank, uint32_t tp_ws,
-    uint32_t weight_mode, BeMatrix& out, uint64_t& total_bytes, bool allow_bias = true,
-    uint32_t sub_r0 = 0, GgufPairedRows pairs = {}, uint32_t sub_c0 = 0, uint32_t sub_k_loc = 0)
+    uint32_t weight_mode, BeMatrix& out, uint64_t& total_bytes, bool allow_bias,
+    uint32_t sub_r0, GgufPairedRows pairs, uint32_t sub_c0, uint32_t sub_k_loc)
 {
     uint32_t r0 = 0, n_loc = full_N, c0 = sub_c0, k_loc = (sub_k_loc > 0u) ? sub_k_loc : full_K;
     if (tp_ws > 1u && (shard_mode == 1u || shard_mode == 3u)) {
@@ -1836,6 +1837,19 @@ static bool load_matrix(
     }
     attach_optional_bias();
     total_bytes += out.bytes;
+    return true;
+}
+
+static bool load_matrix(
+    const TensorStore& ts, const std::string& prefix,
+    uint32_t full_N, uint32_t full_K,
+    uint32_t shard_mode, uint32_t tp_rank, uint32_t tp_ws,
+    uint32_t weight_mode, BeMatrix& out, uint64_t& total_bytes, bool allow_bias = true,
+    uint32_t sub_r0 = 0, GgufPairedRows pairs = {}, uint32_t sub_c0 = 0, uint32_t sub_k_loc = 0)
+{
+    if (!read_matrix(ts, prefix, full_N, full_K, shard_mode, tp_rank, tp_ws, weight_mode, out, total_bytes,
+                     allow_bias, sub_r0, pairs, sub_c0, sub_k_loc)) return false;
+    if (!out.d_w) throw OutOfMemory{prefix};
     return true;
 }
 
@@ -6339,6 +6353,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 cudaMemset(L.d_k_scale, 0, grps * 4); cudaMemset(L.d_v_scale, 0, grps * 4);
                 L.kv_layer_bytes = 2 * (grps * 16 + grps * 4);
             }
+            if (L.kv_layer_bytes && (!L.d_k_cache || !L.d_v_cache))
+                throw OutOfMemory{"a context of " + std::to_string(seq) + " tokens"};
             kv_tot += L.kv_layer_bytes;
         }
     }
@@ -6652,6 +6668,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     if (out_info) *out_info = e->info;
     *out_eng = owner.release();
     return BE_OK;
+} catch (const OutOfMemory& error) {
+    fprintf(stderr, "Spark: not enough memory for %s\n", error.name.c_str());
+    return BE_ERR_ALLOC_FAILED;
 } catch (const TensorLoadError& error) {
     fprintf(stderr, "Spark: missing or unreadable tensor %s\n", error.name.c_str());
     return BE_ERR_IO_FAILED;
