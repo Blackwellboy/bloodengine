@@ -8036,6 +8036,18 @@ extern "C" int32_t be_engine_generate(
     return BE_OK;
 }
 
+// The batched decode below knows plain dense attention models only. The rest runs slot by slot.
+static bool batch_decode_covers(const be_engine* e) {
+    if (e->frontier_kind != 0u) return false; // Their layers live in their own runtime.
+    const BeMatrix& emb = e->embed_tokens;
+    if (emb.kind != MAT_JANG_AFFINE && emb.kind != MAT_F32 && emb.kind != MAT_BF16 && emb.kind != MAT_BF12) return false;
+    if (emb.d_signs || e->num_loops > 1u) return false;
+    for (const auto& L : e->layers) {
+        if (L.kind != LAYER_ATTN || L.is_moe || L.fused_q_gate || L.qk_norm_full_row) return false;
+    }
+    return true;
+}
+
 /* Continuous Batched Ragged-KV FP8 Decode (B concurrent slots using const __grid_constant__ SDPA!) */
 extern "C" int32_t be_engine_bench_batch(
     be_engine_t *e,
@@ -8049,6 +8061,14 @@ extern "C" int32_t be_engine_bench_batch(
         !prompt_ids || prompt_len == 0 || prompt_len > e->max_m || prompt_len > e->opts.max_seq_len ||
         gen_steps > e->opts.max_seq_len - prompt_len) {
         return BE_ERR_INVALID_ARG;
+    }
+    if (B > 1u) {
+        bool one_state = e->frontier_kind != 0u; // Qwen4, Hy4.1, Ling 3.3 and DeepSeek V4.1 have no slots.
+        for (const auto& L : e->layers) one_state |= L.kind == LAYER_SHORTCONV || L.kind == LAYER_GDN;
+        if (one_state) {
+            fprintf(stderr, "Spark keeps one state for this model, so it runs with a batch of one\n");
+            return BE_ERR_UNAVAILABLE;
+        }
     }
     for (uint32_t i = 0; i < prompt_len; ++i) {
         if (prompt_ids[i] < 0 || static_cast<uint32_t>(prompt_ids[i]) >= e->info.vocab_size) return BE_ERR_INVALID_ARG;
@@ -8073,8 +8093,19 @@ extern "C" int32_t be_engine_bench_batch(
     }
 
     /* Run B-wide batched decode steps using single-launch ragged-KV FP8 SDPA! */
+    const bool batched = batch_decode_covers(e);
     auto t0 = std::chrono::steady_clock::now();
     for (uint32_t step = 0; step < gen_steps; ++step) {
+        if (!batched) {
+            for (uint32_t b = 0; b < B; ++b) {
+                cudaMemcpyAsync(e->d_tok_in, &cur_toks[b], 4, cudaMemcpyHostToDevice, e->stream);
+                if (!forward_causal_internal(e, e->d_tok_in, 1u, seq_lens[b], nullptr, b, true)) return BE_ERR_COMM_FAILED;
+                cudaStreamSynchronize(e->stream);
+                cudaMemcpy(&cur_toks[b], e->d_argmax, 4, cudaMemcpyDeviceToHost);
+                seq_lens[b] += 1u;
+            }
+            continue;
+        }
         cudaMemcpyAsync(e->d_tok_in, cur_toks.data(), B * 4, cudaMemcpyHostToDevice, e->stream);
         if (e->embed_tokens.kind == MAT_JANG_AFFINE) {
             k_eng_embed_affine<<<dim3((H + 255) / 256, B), 256, 0, e->stream>>>(
@@ -8163,14 +8194,10 @@ extern "C" int32_t be_engine_bench_batch(
             k_eng_add_scaled_f32<<<static_cast<unsigned>((static_cast<size_t>(B) * H + 255) / 256), 256, 0, e->stream>>>(e->d_x, e->d_down, e->residual_mult, static_cast<size_t>(B) * H);
         }
 
-        const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
         for (uint32_t b = 0; b < B; ++b) {
             k_eng_rmsnorm_rows<<<1, 256, 0, e->stream>>>(e->d_x + static_cast<size_t>(b) * H, e->d_final_norm, e->d_norm, 1u, H, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
-            run_linear(e, head, e->d_norm, e->d_logits, 1u, false);
-            if (e->output_mult != 1.0f || e->final_softcap > 0.0f) {
-                k_eng_final_logits_post<<<(e->info.vocab_size + 255) / 256, 256, 0, e->stream>>>(e->d_logits, e->info.vocab_size, e->output_mult, e->final_softcap);
-            }
-            k_eng_argmax_f32<<<1, 256, 0, e->stream>>>(e->d_logits, e->info.vocab_size, e->d_argmax);
+            run_lm_head_argmax(e, e->d_norm, 1u); // Also joins a head split over several Sparks.
+            if (e->roce_fault) return BE_ERR_COMM_FAILED;
             cudaStreamSynchronize(e->stream);
             cudaMemcpy(&cur_toks[b], e->d_argmax, 4, cudaMemcpyDeviceToHost);
             seq_lens[b] += 1u;
