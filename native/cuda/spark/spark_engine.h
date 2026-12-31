@@ -120,7 +120,9 @@ int32_t be_engine_reset_state(be_engine_t *eng);
 int32_t be_engine_save_kv_ssd(be_engine_t *eng, const char *path, uint32_t seq_len, double *out_ms);
 int32_t be_engine_load_kv_ssd(be_engine_t *eng, const char *path, uint32_t *out_seq_len, double *out_ms);
 
-/* Greedy autoregressive / N-gram speculative generation */
+/* Greedy autoregressive / N-gram speculative generation.
+ * Pass a single EOS ID, -1 to disable stopping, or BE_EOS_FROM_CONFIG. */
+#define BE_EOS_FROM_CONFIG (-2)
 int32_t be_engine_generate(
     be_engine_t *eng,
     const int32_t *prompt_ids, uint32_t prompt_len,
