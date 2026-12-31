@@ -397,6 +397,7 @@ struct TensorStore {
     mutable std::string indexed_dir;
     /* Tensors of files that the index leaves out: missing shards, other files, old copies. */
     mutable std::vector<std::unordered_map<std::string, TensorEntry>> unindexed;
+    std::vector<std::string> absent; // Named by the index, but in no file of the directory.
     std::map<std::string, std::string> gguf_str_kv;
     std::map<std::string, uint64_t>    gguf_u64_kv;
     std::map<std::string, double>      gguf_f64_kv;
@@ -448,7 +449,16 @@ struct TensorStore {
             fprintf(stderr, "Spark: stale or invalid model.safetensors.index.json, scanning directory\n");
             map.clear();
         }
-        return scan_safetensors_dir(dir);
+        const bool found = scan_safetensors_dir(dir);
+        if (weights && weights->kind == JVal::JObj)
+            for (const auto& kv : weights->obj)
+                if (!has(kv.first)) absent.push_back(kv.first);
+        return found;
+    }
+    // Stop for a part that did not load although the index names it, as after an interrupted download.
+    void require(bool loaded, const std::string& part) const {
+        for (const auto& name : absent)
+            if (!loaded && name.find(part) != std::string::npos) throw TensorLoadError{name};
     }
 
     // Read the files that the index leaves out. Shards of the indexed set come before other names,
@@ -477,21 +487,55 @@ struct TensorStore {
         }
     }
 
-    void add_unindexed(const std::map<std::string, TensorEntry>& found) const {
-        for (const auto& kv : found) map.insert(kv);
+    static bool is_weight(const std::string& tensor) {
+        std::string spelling, module;
+        return !projections(tensor, spelling, module).empty();
+    }
+
+    // The matrix or norm that a bias, scale or the like belongs to.
+    static std::string owner_of(const std::string& tensor) {
+        std::string owner = tensor.substr(0, tensor.rfind('.'));
+        if (owner.size() > 7 && !owner.compare(owner.size() - 7, 7, ".weight")) owner.resize(owner.size() - 7); // .weight.absmax
+        return owner;
+    }
+
+    // Scales beside a plain float weight are left over from another form, and so are signs that came with them.
+    bool fits_weight(const std::string& tensor) const {
+        const std::string owner = owner_of(tensor), scales = owner + ".scales";
+        const TensorEntry* weight = get(owner + ".weight");
+        if (!weight || (weight->dtype != "F32" && weight->dtype != "F16" && weight->dtype != "BF16")) return true;
+        if (tensor == owner + ".signs")
+            return std::none_of(unindexed.begin(), unindexed.end(), [&](const auto& files) { return files.count(scales); });
+        // bitsandbytes can pack 4-bit weights into one column of a float type.
+        if (!tensor.compare(0, owner.size() + 8, owner + ".weight.")) return weight->shape.size() != 2 || weight->shape[1] == 1;
+        return tensor != scales && tensor != owner + ".biases";
+    }
+
+    static void report_unindexed(const std::map<std::string, TensorEntry>& found) {
         if (!found.empty()) fprintf(stderr, "Spark: incomplete model.safetensors.index.json, found %s (%zu tensors) by scanning directory\n",
                                     found.begin()->first.c_str(), found.size());
     }
 
-    // Look for one weight that the index leaves out, in old copies last.
+    // Look for one weight that the index leaves out, in old copies last. Its scales can be in another file.
     void find_unindexed(const std::string& prefix) const {
         if (indexed_dir.empty()) return;
         read_unindexed();
         std::map<std::string, TensorEntry> found;
-        for (size_t rank = 0; rank < unindexed.size() && found.empty(); ++rank)
+        size_t own = 0;
+        for (; own < unindexed.size(); ++own) {
+            for (const auto& kv : unindexed[own])
+                if (!kv.first.compare(0, prefix.size(), prefix) && !has(kv.first) && is_weight(kv.first)) found.insert(kv);
+            if (!found.empty()) break;
+        }
+        if (found.empty()) return;
+        map.insert(found.begin(), found.end());
+        for (const size_t rank : {own, size_t(0), size_t(1)})
             for (const auto& kv : unindexed[rank])
-                if (!kv.first.compare(0, prefix.size(), prefix) && !has(kv.first)) found.insert(kv);
-        add_unindexed(found);
+                if (!kv.first.compare(0, prefix.size(), prefix) && !has(kv.first) && !is_weight(kv.first) && fits_weight(kv.first)) {
+                    found.insert(kv);
+                    map.insert(kv);
+                }
+        report_unindexed(found);
     }
 
     // The projection or norm that a tensor holds, under one name for every spelling the loader knows.
@@ -512,7 +556,7 @@ struct TensorStore {
         }
         std::string base = spelling;
         for (const auto& alias : {std::make_pair(".switch_mlp.", ".experts."), std::make_pair(".feed_forward.", ".mlp."),
-                                  std::make_pair(".shared_experts", ".shared_expert")}) {
+                                  std::make_pair(".block_sparse_moe.", ".mlp."), std::make_pair(".shared_experts", ".shared_expert")}) {
             const size_t at = base.find(alias.first);
             if (at != std::string::npos) base.replace(at, strlen(alias.first), alias.second);
         }
@@ -540,20 +584,31 @@ struct TensorStore {
             if (!module.empty()) modules.insert(module);
         };
         for (const auto& kv : map) note(kv.first);
+        std::map<std::string, TensorEntry> added;
+        std::set<std::string> second_forms[2];
         for (size_t rank = 0; rank < 2; ++rank) {
-            std::set<std::string> second_forms;
             for (const auto& kv : unindexed[rank])
                 for (const auto& projection : projections(kv.first, spelling, module)) {
                     auto it = spellings.find(projection);
-                    if (modules.count(module) || (it != spellings.end() && it->second != spelling)) second_forms.insert(module);
+                    if (modules.count(module) || (it != spellings.end() && it->second != spelling)) second_forms[rank].insert(module);
                 }
             std::map<std::string, TensorEntry> found;
             for (const auto& kv : unindexed[rank])
-                if (!kv.first.compare(0, prefix.size(), prefix) && !has(kv.first) &&
-                    !second_forms.count(kv.first.substr(0, kv.first.rfind('.')))) found.insert(kv);
-            add_unindexed(found);
+                if (!kv.first.compare(0, prefix.size(), prefix) && !has(kv.first) && is_weight(kv.first) &&
+                    !second_forms[rank].count(kv.first.substr(0, kv.first.rfind('.')))) found.insert(kv);
+            map.insert(found.begin(), found.end());
+            added.insert(found.begin(), found.end());
             for (const auto& kv : found) note(kv.first);
         }
+        // Biases and scales come after all weights, because they must fit the weight that was chosen.
+        for (size_t rank = 0; rank < 2; ++rank)
+            for (const auto& kv : unindexed[rank])
+                if (!kv.first.compare(0, prefix.size(), prefix) && !has(kv.first) && !is_weight(kv.first) &&
+                    !second_forms[rank].count(owner_of(kv.first)) && fits_weight(kv.first)) {
+                    map.insert(kv);
+                    added.insert(kv);
+                }
+        report_unindexed(added);
     }
 
     static std::set<std::string> list_safetensors(const std::string& dir) {
@@ -730,6 +785,10 @@ struct TensorStore {
                     if (be_gguf_ext_geom(r.gtype, &qk, &bsz)) {
                         te.dtype = "GGUF_EXT:" + std::to_string(r.gtype);
                         te.byte_len = (ne / qk) * bsz;
+                    } else if (r.name == "output.weight") {
+                        // Leaving it out would look like tied embeddings.
+                        fprintf(stderr, "Spark cannot read GGUF type %u of output.weight\n", r.gtype);
+                        return false;
                     } else {
                         continue;
                     }
@@ -2061,6 +2120,7 @@ struct be_engine {
     std::vector<CausalLayer> layers;
 
     /* BERT encoder */
+    uint32_t bert_max_pos = 0; /* rows in the position table */
     float *d_bert_word = nullptr, *d_bert_pos = nullptr, *d_bert_type = nullptr;
     float *d_bert_emb_ln_w = nullptr, *d_bert_emb_ln_b = nullptr;
     std::vector<BertLayer> bert_layers;
@@ -2867,7 +2927,8 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
         df2.conv_kernel_size   = static_cast<uint32_t>(dc->get_i64("conv_kernel_size", 0));
         df2.conv_group_size    = static_cast<uint32_t>(dc->get_i64("conv_group_size", 16));
         df2.selector_rank      = static_cast<uint32_t>(dc->get_i64("selector_rank", 0));
-        df2.selector_top_k     = static_cast<uint32_t>(dc->get_i64("selector_top_k", 16));
+        // The proposal keeps 16 candidates per position, so the selector cannot look at more.
+        df2.selector_top_k     = static_cast<uint32_t>(std::clamp<int64_t>(dc->get_i64("selector_top_k", 16), 1, 16));
         df2.output_mult        = static_cast<float>(dc->get_f64("output_multiplier", 1.0));
         df2.final_softcap      = static_cast<float>(dc->get_f64("final_logit_softcapping", 0.0));
         df2.softcap_after_corr = (dc->get_str("selector_softcap_mode", "") == "after_correction");
@@ -2893,6 +2954,12 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
     if (((n_taps * df2.hidden_size) % ws) != 0u) return false;
     for (uint32_t tid : df2.target_layer_ids) {
         if (tid >= e->info.num_layers) return false;
+    }
+    // Every open position of a proposal starts from this token's embedding.
+    if (df2.mask_token_id < 0 || static_cast<uint32_t>(df2.mask_token_id) >= e->info.vocab_size) {
+        fprintf(stderr, "Spark: skipping optional draft, mask_token_id %d is outside the vocabulary of %u\n",
+                df2.mask_token_id, e->info.vocab_size);
+        return false;
     }
     if (df2.conv_kernel_size > 0u && (df2.conv_group_size == 0u || (df2.hidden_size % df2.conv_group_size) != 0u)) {
         return false;
@@ -4547,15 +4614,15 @@ static bool forward_causal_internal(
                     cudaMemcpy(h_ids, e->d_moe_ids, e->info.top_k * 4, cudaMemcpyDeviceToHost);
                     cudaMemcpy(h_wts, e->d_moe_w, e->info.top_k * 4, cudaMemcpyDeviceToHost);
                     bool moe_q8_ready = false;
-                    if (e->info.top_k > 0u && e->d_xq8 && H <= e->xq8_max_k && gguf_dp4a_ok(L.exp_gate[h_ids[0]])) {
-                        bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(
-                            xm, e->d_xq8, e->d_xsc, e->d_xsum, 1u, H, e->stream, true);
-                        e->cur_launches++;
-                        moe_q8_ready = true;
-                    }
                     for (uint32_t k = 0; k < e->info.top_k; ++k) {
                         int32_t eid = h_ids[k];
                         uint32_t ei = L.exp_gate[eid].N;
+                        if (!moe_q8_ready && e->d_xq8 && H <= e->xq8_max_k && gguf_dp4a_ok(L.exp_gate[eid]) && gguf_dp4a_ok(L.exp_up[eid])) {
+                            bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(
+                                xm, e->d_xq8, e->d_xsc, e->d_xsum, 1u, H, e->stream, true);
+                            e->cur_launches++;
+                            moe_q8_ready = true;
+                        }
                         const bool can_fuse_q4k = moe_q8_ready && (e->mlp_act == 0u) && e->d_act_q8 && (ei <= e->act_q8_max_k) &&
                             (L.exp_gate[eid].kind == MAT_GGUF_Q4_K && L.exp_up[eid].kind == MAT_GGUF_Q4_K) &&
                             !L.exp_gate[eid].d_bias && !L.exp_up[eid].d_bias && ((H & 255u) == 0u) && ((ei & 255u) == 0u);
@@ -4577,18 +4644,16 @@ static bool forward_causal_internal(
                             e->cur_launches++;
                             launch_gguf_dp4a_linear(e, L.exp_down[eid], e->d_act_q8, e->d_act_sc, e->d_act_sum, e->d_o, 1u, true);
                         } else {
-                            if (moe_q8_ready && gguf_dp4a_ok(L.exp_gate[eid])) {
+                            if (moe_q8_ready && gguf_dp4a_ok(L.exp_gate[eid]) && gguf_dp4a_ok(L.exp_up[eid])) {
                                 launch_gguf_dp4a_linear(e, L.exp_gate[eid], e->d_xq8, e->d_xsc, e->d_xsum, e->d_gate, 1u, true);
-                            } else {
-                                run_linear(e, L.exp_gate[eid], xm, e->d_gate, 1u);
-                            }
-                            if (moe_q8_ready && gguf_dp4a_ok(L.exp_up[eid])) {
                                 launch_gguf_dp4a_linear(e, L.exp_up[eid], e->d_xq8, e->d_xsc, e->d_xsum, e->d_up, 1u, true);
                             } else {
+                                run_linear(e, L.exp_gate[eid], xm, e->d_gate, 1u);
                                 run_linear(e, L.exp_up[eid], xm, e->d_up, 1u);
                             }
                             k_eng_mlp_act_f32<<<(ei + 255) / 256, 256, 0, e->stream>>>(e->d_gate, e->d_up, e->d_act, ei, e->mlp_act, 10.0f);
                             run_linear(e, L.exp_down[eid], e->d_act, e->d_o, 1u);
+                            moe_q8_ready = false;  // run_linear quantizes its own input into d_xq8
                         }
                         k_eng_scale_f32<<<(H + 255) / 256, 256, 0, e->stream>>>(e->d_o, h_wts[k], H);
                         k_eng_add_f32<<<(H + 255) / 256, 256, 0, e->stream>>>(e->d_down + static_cast<size_t>(m) * H, e->d_o, H);
@@ -5529,7 +5594,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 L.window = static_cast<uint32_t>(width);
             }
             L.rope_theta = L.is_sliding ? local_theta : theta;
-            L.rope_scale = is_gemma && L.is_sliding ? 1.0f : rope_scale; // Only global layers are stretched.
+            L.rope_scale = arch == "gemma3" && L.is_sliding ? 1.0f : rope_scale; // Gemma 3 stretches only global layers.
             if (!inv_freq.empty()) upload_inv_freq(L, inv_freq);
             if (is_gguf_muse && swa_pat_it != ts.gguf_u64_arr_kv.end() && li < swa_pat_it->second.size()) {
                 if (swa_pat_it->second[li] != 0ULL) {
@@ -5617,7 +5682,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             }
         }
             if (is_gemma)
-                config_hash |= 4u; // Do not reuse KV computed with the old norms, scores or rotations.
+                config_hash |= arch == "gemma2" && rope_scale != 1.0f ? 12u : 4u; // Do not reuse KV computed with the old norms, scores or rotations.
         } /* end non-frontier GGUF */
     } else {
         /* Safetensors directory */
@@ -5667,8 +5732,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             e->rms_eps                = static_cast<float>(cfg->get_f64("layer_norm_eps", 1e-12));
             snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "F32");
 
-            load_vec_f32(ts, "embeddings.word_embeddings.weight", &e->d_bert_word, nullptr, &tot_bytes);
-            load_vec_f32(ts, "embeddings.position_embeddings.weight", &e->d_bert_pos, nullptr, &tot_bytes);
+            // The token and position limits come from the tables, so a wrong config cannot widen them.
+            uint32_t word_len = 0, pos_len = 0;
+            load_vec_f32(ts, "embeddings.word_embeddings.weight", &e->d_bert_word, &word_len, &tot_bytes);
+            load_vec_f32(ts, "embeddings.position_embeddings.weight", &e->d_bert_pos, &pos_len, &tot_bytes);
+            e->info.vocab_size = std::min(e->info.vocab_size, word_len / e->info.hidden_size);
+            e->bert_max_pos = pos_len / e->info.hidden_size;
             load_vec_f32(ts, "embeddings.token_type_embeddings.weight", &e->d_bert_type, nullptr, &tot_bytes);
             load_vec_f32(ts, "embeddings.LayerNorm.weight", &e->d_bert_emb_ln_w, nullptr, &tot_bytes);
             load_vec_f32(ts, "embeddings.LayerNorm.bias",   &e->d_bert_emb_ln_b, nullptr, &tot_bytes);
@@ -5952,6 +6021,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             if (!load_vec_f32(ts, mpref + "norm.weight", &e->d_final_norm, nullptr, &tot_bytes)) {
                 load_vec_f32(ts, mpref + "embedding_norm.weight", &e->d_final_norm, nullptr, &tot_bytes);
             }
+            ts.require(e->embed_tokens.kind != MAT_NONE, "embed_tokens.");
+            ts.require(e->d_final_norm != nullptr, mpref + "norm.weight");
+            ts.require(e->d_final_norm != nullptr, mpref + "embedding_norm.weight");
+            // The setting can stand outside text_config, and Gemma shares the embeddings without naming it.
+            const bool tied = cfg->get_bool("tie_word_embeddings", root_cfg.get_bool("tie_word_embeddings", is_gemma));
+            ts.require(tied || has_any_matrix(ts, hpref + "lm_head"), "lm_head.");
             if (!e->tie_embeddings && has_any_matrix(ts, hpref + "lm_head")) {
                 const bool shard_lm = (e->opts.tp_world_size > 1u) &&
                     ((e->info.vocab_size % (16u * e->opts.tp_world_size)) == 0u) &&
@@ -5987,9 +6062,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             // Older Gemma 3 configs give the period of global attention instead of a layer list, or nothing.
             const int64_t gemma3_period = is_gemma3 && (!lt_arr || lt_arr->kind == JVal::JNull) &&
                 swa_win > 0 && swa_win <= UINT32_MAX ? cfg->get_i64("sliding_window_pattern", 6) : 0;
-            if (gemma3_period > 1) config_hash ^= 8u; // Older snapshots used global attention throughout.
+            // Older snapshots used other windows, default values or rotations.
+            if (is_gemma) config_hash ^= 8u;
             const JVal* lth_arr = cfg->get("layer_rope_theta");
             const uint32_t moe_inter = static_cast<uint32_t>(cfg->get_i64("moe_intermediate_size", e->info.intermediate_size));
+            // Older Phi-3 snapshots used global attention throughout.
+            if (mt == "phi3" && (!lt_arr || lt_arr->kind == JVal::JNull) && swa_win > 0 && swa_win <= UINT32_MAX) config_hash ^= 16u;
 
             e->layers.resize(e->info.num_layers);
             for (uint32_t li = 0; li < e->info.num_layers; ++li) {
@@ -6002,7 +6080,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 if (lth_arr && li < lth_arr->arr.size()) L.rope_theta = static_cast<float>(lth_arr->arr[li].num);
                 if (ltype == "sliding_attention" || (gemma3_period > 1 && (li + 1) % gemma3_period != 0)) {
                     L.is_sliding = true; L.window = swa_win;
-                    if (is_gemma) { L.rope_theta = local_theta; L.rope_scale = 1.0f; } // Only global layers are stretched.
+                    if (is_gemma3) { L.rope_theta = local_theta; L.rope_scale = 1.0f; } // Only global layers are stretched.
                 } else if (ltype == "conv" || has_any_matrix(ts, lp + ".conv.in_proj")) {
                     L.kind = LAYER_SHORTCONV;
                 } else if (ltype == "linear_attention" || has_any_matrix(ts, lp + ".linear_attn.in_proj_qkv")) {
@@ -6027,7 +6105,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     L.window = static_cast<uint32_t>(gemma2_window);
                 }
 
-                if ((mt == "mistral" || mt == "mixtral") && (!lt_arr || lt_arr->kind == JVal::JNull) &&
+                if ((mt == "mistral" || mt == "mixtral" || mt == "phi3") && (!lt_arr || lt_arr->kind == JVal::JNull) &&
                     L.kind == LAYER_ATTN && swa_win > 0 && swa_win <= UINT32_MAX) {
                     L.is_sliding = true;
                     L.window = static_cast<uint32_t>(swa_win);
@@ -6140,8 +6218,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                                   has_any_matrix(ts, lp + ".feed_forward.gate_proj") ||
                                   has_any_matrix(ts, lp + ".feed_forward.gate"))
                                  ? (lp + ".feed_forward") : (lp + ".mlp");
-                // Mixtral files keep the expert block under its original name.
-                if (mt == "mixtral" && has_any_matrix(ts, lp + ".block_sparse_moe.gate")) mp = lp + ".block_sparse_moe";
+                // Mixtral files keep the expert block under its original name. An old copy of it doesn't replace .mlp.
+                if (mt == "mixtral" && !has_any_matrix(ts, mp + ".gate") && has_any_matrix(ts, lp + ".block_sparse_moe.gate")) mp = lp + ".block_sparse_moe";
                 const bool layer_is_moe = (e->info.num_experts > 0) && (li >= num_dense_layers) &&
                                           has_any_matrix(ts, mp + ".gate") &&
                                           (has_any_matrix(ts, mp + ".experts.0.gate_proj") ||
@@ -6923,7 +7001,7 @@ extern "C" int32_t be_engine_embed(
     be_engine_t *e, const int32_t *token_ids, uint32_t seq_len,
     float *out_embed, uint32_t *out_dim, double *out_ms)
 {
-    if (!e || !e->is_bert || !token_ids || seq_len == 0 || seq_len > e->max_m || seq_len > e->opts.max_seq_len || !out_embed) return BE_ERR_INVALID_ARG;
+    if (!e || !e->is_bert || !token_ids || seq_len == 0 || seq_len > e->max_m || seq_len > e->opts.max_seq_len || seq_len > e->bert_max_pos || !out_embed) return BE_ERR_INVALID_ARG;
     for (uint32_t i = 0; i < seq_len; ++i) {
         if (token_ids[i] < 0 || static_cast<uint32_t>(token_ids[i]) >= e->info.vocab_size) return BE_ERR_INVALID_ARG;
     }
@@ -7018,9 +7096,25 @@ extern "C" int32_t be_engine_forward_logits(
     }
     e->roce_fault = false;
     cudaMemcpyAsync(e->d_tok_in, token_ids, seq_len * 4, cudaMemcpyHostToDevice, e->stream);
-    if (!forward_causal_internal(e, e->d_tok_in, seq_len, start_pos, nullptr, 0u, true, false, token_ids) || e->roce_fault) return BE_ERR_COMM_FAILED;
+    // The short list finds the best token without computing the other logits.
+    const bool short_list = e->cert_head_ready;
+    e->cert_head_ready = false;
+    const bool ran = forward_causal_internal(e, e->d_tok_in, seq_len, start_pos, nullptr, 0u, true, false, token_ids);
+    e->cert_head_ready = short_list;
+    if (!ran || e->roce_fault) return BE_ERR_COMM_FAILED;
     cudaStreamSynchronize(e->stream);
     if (e->roce_fault) return BE_ERR_COMM_FAILED;
+    if (e->lm_head_sharded_b16 && e->opts.tp_world_size > 1u) {
+        // Each rank has every tp_world_size-th block of 16 logits. Put them in place and add the ranks up.
+        std::vector<float> part(e->lm_head.N), all(e->info.vocab_size, 0.0f);
+        cudaMemcpy(part.data(), e->d_logits, part.size() * 4, cudaMemcpyDeviceToHost);
+        for (uint32_t r = 0; r < part.size(); ++r) {
+            all[(((r >> 4u) * e->opts.tp_world_size + e->opts.tp_rank) << 4u) + (r & 15u)] = part[r];
+        }
+        cudaMemcpy(e->d_logits, all.data(), all.size() * 4, cudaMemcpyHostToDevice);
+        if (!e->roce || be_roce_allreduce_f32(e->roce, e->d_logits, all.size(), e->stream) != BE_OK) return BE_ERR_COMM_FAILED;
+        cudaStreamSynchronize(e->stream);
+    }
     cudaMemcpy(out_logits_f32, e->d_logits, e->info.vocab_size * 4, cudaMemcpyDeviceToHost);
     return BE_OK;
 }

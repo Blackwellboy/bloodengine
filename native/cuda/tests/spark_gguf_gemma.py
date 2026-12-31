@@ -128,30 +128,32 @@ with TemporaryDirectory() as directory:
         assert fallback[7] > 0 and fallback[14:16] == [0, 0]
 
     # Gemma 3 from 4B up stretches only the global layers. Files from before the
-    # local rotary key use 10000 for the local ones.
-    theta = 1000000
-    cfg, weights = dense(7)
-    cfg.update(model_type="gemma3_text", num_attention_heads=1, sliding_window=317, rope_theta=theta,
-               rope_scaling=dict(rope_type="linear", factor=8), layer_types=["sliding_attention"] * 5 +
-               ["full_attention", "sliding_attention"])
-    for i in range(7):
-        for proj in ("q_proj", "o_proj"):
-            weights[f"model.layers.{i}.self_attn.{proj}.weight"] = [32, 32]
-    (tmp / "config.json").write_text(json.dumps(cfg))
-    shard(tmp / "model.safetensors", weights)
-    gguf(path, "gemma3", **{"gemma3.attention.sliding_window": pack("<II", 4, 317),
-                            "gemma3.rope.freq_base": pack("<If", 6, theta),
-                            "gemma3.rope.scaling.type": pack("<IQ6s", 8, 6, b"linear"),
-                            "gemma3.rope.scaling.factor": pack("<If", 6, 8)})
+    # local rotary key use 10000 for the local ones. Gemma 2 stretches all layers.
     errors = []
-    for model in (tmp, path):
-        got = read(model)
+    for arch, period, theta in (("gemma3", 6, 1000000), ("gemma2", 2, 10000)):
+        cfg, weights = dense(7)
+        full = [(i + 1) % period == 0 for i in range(7)]
+        cfg.update(model_type=arch, num_attention_heads=1, sliding_window=317, rope_theta=theta,
+                   rope_scaling=dict(rope_type="linear", factor=8),
+                   layer_types=["full_attention" if f else "sliding_attention" for f in full])
         for i in range(7):
-            base, pos = (theta, 137 / 8) if i == 5 else (10000, 137)
-            want = [0 if i == 5 else 317, base, math.sin(pos / math.sqrt(base))]
-            row = got[9 + 9 * i:12 + 9 * i]
-            if not all(math.isclose(a, b, rel_tol=1e-6) for a, b in zip(row, want)):
-                errors.append((model.name, i, row, want))
+            for proj in ("q_proj", "o_proj"):
+                weights[f"model.layers.{i}.self_attn.{proj}.weight"] = [32, 32]
+        (tmp / "config.json").write_text(json.dumps(cfg))
+        shard(tmp / "model.safetensors", weights)
+        gguf(path, arch, **{arch + ".attention.sliding_window": pack("<II", 4, 317),
+                            arch + ".rope.freq_base": pack("<If", 6, theta),
+                            arch + ".rope.scaling.type": pack("<IQ6s", 8, 6, b"linear"),
+                            arch + ".rope.scaling.factor": pack("<If", 6, 8)})
+        for model in (tmp, path):
+            got = read(model)
+            for i in range(7):
+                base = theta if full[i] else 10000
+                pos = 137 / 8 if full[i] or arch == "gemma2" else 137
+                want = [0 if full[i] else 317, base, math.sin(pos / math.sqrt(base))]
+                row = got[9 + 9 * i:12 + 9 * i]
+                if not all(math.isclose(a, b, rel_tol=1e-6) for a, b in zip(row, want)):
+                    errors.append((arch, model.name, i, row, want))
 
     # Only 27B divides attention scores by another width than the head's.
     # The file has no key for it, so the layer count tells.

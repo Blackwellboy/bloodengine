@@ -138,7 +138,8 @@ static void be_uring_cancel_and_drain(be_dio_ring_t *r, size_t remaining_infligh
         csqe = io_uring_get_sqe(ring);
     }
     if (csqe) {
-        io_uring_prep_cancel(csqe, 0, IORING_ASYNC_CANCEL_ALL);
+        /* Reads carry their index as user data. ANY cancels them all, not only number 0. */
+        io_uring_prep_cancel(csqe, 0, IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL);
         io_uring_sqe_set_data64(csqe, UINT64_MAX);
     }
     int sret = 0;
