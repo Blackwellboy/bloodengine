@@ -397,6 +397,7 @@ struct TensorStore {
     mutable std::string indexed_dir;
     /* Tensors of files that the index leaves out: missing shards, other files, old copies. */
     mutable std::vector<std::unordered_map<std::string, TensorEntry>> unindexed;
+    std::vector<std::string> absent; // Named by the index, but in no file of the directory.
     std::map<std::string, std::string> gguf_str_kv;
     std::map<std::string, uint64_t>    gguf_u64_kv;
     std::map<std::string, double>      gguf_f64_kv;
@@ -448,7 +449,16 @@ struct TensorStore {
             fprintf(stderr, "Spark: stale or invalid model.safetensors.index.json, scanning directory\n");
             map.clear();
         }
-        return scan_safetensors_dir(dir);
+        const bool found = scan_safetensors_dir(dir);
+        if (weights && weights->kind == JVal::JObj)
+            for (const auto& kv : weights->obj)
+                if (!has(kv.first)) absent.push_back(kv.first);
+        return found;
+    }
+    // Stop for a part that did not load although the index names it, as after an interrupted download.
+    void require(bool loaded, const std::string& part) const {
+        for (const auto& name : absent)
+            if (!loaded && name.find(part) != std::string::npos) throw TensorLoadError{name};
     }
 
     // Read the files that the index leaves out. Shards of the indexed set come before other names,
@@ -5856,6 +5866,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             if (!load_vec_f32(ts, mpref + "norm.weight", &e->d_final_norm, nullptr, &tot_bytes)) {
                 load_vec_f32(ts, mpref + "embedding_norm.weight", &e->d_final_norm, nullptr, &tot_bytes);
             }
+            ts.require(e->embed_tokens.kind != MAT_NONE, "embed_tokens.");
+            ts.require(e->d_final_norm != nullptr, mpref + "norm.weight");
+            ts.require(e->tie_embeddings || has_any_matrix(ts, hpref + "lm_head"), "lm_head.");
             if (!e->tie_embeddings && has_any_matrix(ts, hpref + "lm_head")) {
                 const bool shard_lm = (e->opts.tp_world_size > 1u) &&
                     ((e->info.vocab_size % (16u * e->opts.tp_world_size)) == 0u) &&
