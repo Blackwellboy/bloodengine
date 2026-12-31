@@ -9,7 +9,7 @@ pub enum BlackwellSku {
     HgxB300,
     /// NVIDIA B200 / HGX B200 (sm_100a, 192 GB HBM3e @ 8.0 TB/s, NVLink 5.0).
     HgxB200,
-    /// NVIDIA RTX PRO 6000 Blackwell (sm_120a, 188 SMs, 96 GB discrete GDDR7 @ 1,792 GB/s, PCIe Gen5 x16 P2P).
+    /// NVIDIA RTX PRO 6000 Blackwell (sm_120a, 188 SMs, 95.03 GiB visible / 96 GB discrete ECC GDDR7 @ 1,792 GB/s, 128.0 MiB L2, PCIe Gen5 x16 P2P).
     RtxPro6000,
 }
 
@@ -322,6 +322,7 @@ pub struct BlackwellDecodeDispatchPlan {
     pub use_1wave_router_topk_plan8: bool,
     pub use_fused_moe_down_combine: bool,
     pub use_split_k_sdpa: bool,
+    pub keep_compact_affine_lm_head: bool,
     pub graph_invariant_ar_mtp_0ulp: bool,
 }
 
@@ -341,14 +342,18 @@ pub enum BlackwellMoeDispatchPath {
     /// Zero-sync single-CTA `tile_cap=8` planner + streaming 128-bit BF16 `gate_up_silu` + `down` +
     /// deterministic fixed-slot combine (`tokens <= 128`, `routes <= 1024`, `experts <= 2048`).
     PathAZeroSyncPlan8,
+    /// Wave S53 zero-host-sync strided `cublasGemmStridedBatchedEx` (`CUBLAS_COMPUTE_32F`) +
+    /// device-predicated `m16n8k16` BF16 Tensor-Core overflow tail (`routes > 1024`, `experts <= 2048`
+    /// on BOTH `sm_103a` GB300/B300 and `sm_120a` RTX PRO 6000 with zero `route_starts` host sync).
+    PathBStridedZeroSyncTcOverflow,
     /// High-batch / prefill fused 2-stage `cublasGemmGroupedBatchedEx` (`CUDA_R_16BF` output type for
-    /// CUDA 13.3 with `CUBLAS_COMPUTE_32F` accumulation, single `route_starts` readback).
+    /// CUDA 13.3 with `CUBLAS_COMPUTE_32F` accumulation, fallback when `experts > 2048`).
     PathBGroupedGemmTcgen05,
-    /// High-batch / prefill workstation `sm_120a` tiled MMA grouped MoE.
+    /// High-batch / prefill workstation `sm_120a` tiled MMA grouped MoE (`experts > 2048` fallback).
     PathBWorkstationTiledMma,
 }
 
-/// Plan zero-sync vs grouped-GEMM routed MoE dispatch on Blackwell.
+/// Plan zero-sync Path A vs zero-sync strided `cuBLAS` + Tensor-Core overflow Path B routed MoE dispatch on Blackwell.
 pub fn plan_blackwell_routed_moe(
     sku: BlackwellSku,
     tokens: u32,
@@ -358,6 +363,9 @@ pub fn plan_blackwell_routed_moe(
     let routes = tokens * top_k
     if tokens >= 1 && tokens <= 128 && routes <= 1024 && num_experts <= 2048 {
         return .PathAZeroSyncPlan8
+    }
+    if num_experts >= 1 && num_experts <= 2048 {
+        return .PathBStridedZeroSyncTcOverflow
     }
     match sku.kernel_isa() {
         .Tcgen05Tmem => .PathBGroupedGemmTcgen05,
@@ -478,6 +486,7 @@ pub fn plan_blackwell_decode_dispatch(
         use_1wave_router_topk_plan8: shape.has_moe && decode_window,
         use_fused_moe_down_combine: shape.has_moe && decode_window,
         use_split_k_sdpa: long_ctx_splitk,
+        keep_compact_affine_lm_head: sku == .RtxPro6000,
         graph_invariant_ar_mtp_0ulp: decode_window,
     }
 }
@@ -553,6 +562,21 @@ pub extern service BlackwellSys {
         heads: u32,
         mut probe: BlackwellKernelProbe,
     ) -> i32 = "be_blackwell_ple_vram_verify"
+    fn moe_strided_zerosync_verify(
+        device_index: u32,
+        tokens: u32,
+        hidden: u32,
+        experts: u32,
+        top_k: u32,
+        mut probe: BlackwellKernelProbe,
+    ) -> i32 = "be_blackwell_moe_strided_zerosync_verify"
+    fn sm120_blockscale_verify(
+        device_index: u32,
+        m: u32,
+        n: u32,
+        k: u32,
+        mut probe: BlackwellKernelProbe,
+    ) -> i32 = "be_blackwell_sm120_blockscale_verify"
 }
 
 priv fn zero_probe() -> BlackwellKernelProbe {
@@ -609,6 +633,31 @@ pub fn verify_ple_vram(
     p
 }
 
+/// Run Wave S53 zero-host-sync strided `cuBLAS` + `m16n8k16` Tensor-Core overflow MoE prefill self-test.
+pub fn verify_moe_strided_zerosync(
+    device_index: u32,
+    tokens: u32,
+    hidden: u32,
+    experts: u32,
+    top_k: u32,
+) -> BlackwellKernelProbe needs { BlackwellSys } {
+    let p = zero_probe()
+    let _rc = BlackwellSys.moe_strided_zerosync_verify(device_index, tokens, hidden, experts, top_k, mut p)
+    p
+}
+
+/// Run Wave S53 `sm_120a` hardware `MXFP8`/`NVFP4` block-scaled MMA + compact `4`-bit Affine LM-head PDL GEMV self-test.
+pub fn verify_sm120_blockscale(
+    device_index: u32,
+    m: u32,
+    n: u32,
+    k: u32,
+) -> BlackwellKernelProbe needs { BlackwellSys } {
+    let p = zero_probe()
+    let _rc = BlackwellSys.sm120_blockscale_verify(device_index, m, n, k, mut p)
+    p
+}
+
 priv fn decode_utf8(buf: [u8], len: u32) -> str {
     let n = len.to_u64()
     let clamped = if n > buf.len() { buf.len() } else { n }
@@ -622,10 +671,17 @@ priv fn decode_utf8(buf: [u8], len: u32) -> str {
     b.into_str_lossy()
 }
 
-/// Classify detected Blackwell silicon into its exact SKU family.
-/// Note: coherent NVLink-C2C `sm_103` is always Grace-Blackwell (`DgxStationGb300`), including
-/// heterogeneous DGX Station nodes carrying an auxiliary PCIe RTX PRO 6000 (`device_count >= 2`).
-pub fn classify_sku(major: u32, minor: u32, unified_or_c2c: bool, device_count: u32) -> Option<BlackwellSku> {
+/// Classify detected Blackwell silicon into its exact SKU family when VRAM capacity is known (`vram_bytes > 0`)
+/// or unknown (`vram_bytes == 0`).
+/// Distinguishes workstation `>= 48 GiB` `sm_120` (`RtxPro6000`, `95.03 GiB` ECC GDDR7) cleanly from `< 48 GiB`
+/// consumer `sm_120` cards when `vram_bytes > 0`, while coherent NVLink-C2C `sm_103` is always `DgxStationGb300`.
+pub fn classify_sku_with_vram(
+    major: u32,
+    minor: u32,
+    unified_or_c2c: bool,
+    device_count: u32,
+    vram_bytes: u64,
+) -> Option<BlackwellSku> {
     let _dc = device_count
     if major == 10 && minor >= 3 {
         if unified_or_c2c {
@@ -637,9 +693,18 @@ pub fn classify_sku(major: u32, minor: u32, unified_or_c2c: bool, device_count: 
         return .Some(.HgxB200)
     }
     if major == 12 && minor == 0 {
-        return .Some(.RtxPro6000)
+        let min_workstation_vram: u64 = 48u64 * 1024u64 * 1024u64 * 1024u64
+        if vram_bytes == 0u64 || vram_bytes >= min_workstation_vram {
+            return .Some(.RtxPro6000)
+        }
+        return .None
     }
     .None
+}
+
+/// Classify detected Blackwell silicon into its exact SKU family (VRAM-agnostic backward-compatible entry point).
+pub fn classify_sku(major: u32, minor: u32, unified_or_c2c: bool, device_count: u32) -> Option<BlackwellSku> {
+    classify_sku_with_vram(major, minor, unified_or_c2c, device_count, 0u64)
 }
 
 priv fn parse_device_info(index: u32, rc: i32, raw: RawBlackwellInfo) -> BlackwellDeviceInfo {
@@ -661,7 +726,13 @@ priv fn parse_device_info(index: u32, rc: i32, raw: RawBlackwellInfo) -> Blackwe
             feature_flags: 0,
         }
     }
-    let sku = classify_sku(raw.compute_major, raw.compute_minor, raw.unified_memory != 0, raw.device_count)
+    let sku = classify_sku_with_vram(
+        raw.compute_major,
+        raw.compute_minor,
+        raw.unified_memory != 0,
+        raw.device_count,
+        raw.vram_bytes,
+    )
     let mem_model: Option<BlackwellMemoryModel> = match sku {
         .Some(s) => .Some(s.memory_model()),
         .None => .None,

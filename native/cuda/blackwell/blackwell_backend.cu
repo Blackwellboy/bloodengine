@@ -19,6 +19,7 @@
  * Copyright (c) 2026 Jinho Jang (jjang-ai)
  * Licensed under the MIT License.
  */
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <dlfcn.h>
 #include <math.h>
@@ -28,7 +29,6 @@
 #include "bloodengine_abi.h"
 #include "blackwell_kernels.cuh"
 #include "blackwell_tcgen05.cuh"
-#include "../spark/spark_kernels.cuh"
 
 /* Explicit template instantiations for sm_100a / sm_103a / sm_103f / sm_120a ptxas zero-spill audit */
 namespace bloodengine::blackwell {
@@ -237,10 +237,10 @@ extern "C" int32_t be_cuda_blackwell_fp8_splitk_sdpa_verify(
     cudaEvent_t ev0, ev1;
     cudaEventCreate(&ev0); cudaEventCreate(&ev1);
     cudaEventRecord(ev0);
-    bloodengine::spark::k_spark_fp8_kv_quantize<<<static_cast<unsigned>(kv_groups), 32>>>(
-        bloodengine::spark::Fp8KvQuantDesc{ dk_f32, dk_fp8, dks, static_cast<uint32_t>(kv_groups) });
-    bloodengine::spark::k_spark_fp8_kv_quantize<<<static_cast<unsigned>(kv_groups), 32>>>(
-        bloodengine::spark::Fp8KvQuantDesc{ dv_f32, dv_fp8, dvs, static_cast<uint32_t>(kv_groups) });
+    bloodengine::blackwell::k_blackwell_fp8_kv_quantize<<<static_cast<unsigned>(kv_groups), 32>>>(
+        bloodengine::blackwell::BlackwellFp8KvQuantDesc{ dk_f32, dk_fp8, dks, static_cast<uint32_t>(kv_groups) });
+    bloodengine::blackwell::k_blackwell_fp8_kv_quantize<<<static_cast<unsigned>(kv_groups), 32>>>(
+        bloodengine::blackwell::BlackwellFp8KvQuantDesc{ dv_f32, dv_fp8, dvs, static_cast<uint32_t>(kv_groups) });
     dim3 sk_grid(num_q_heads, split_k, 1);
     bloodengine::blackwell::k_blackwell_fp8_sdpa_splitk<<<sk_grid, 32>>>(
         bloodengine::blackwell::SplitKFp8SdpaDesc{
@@ -880,6 +880,370 @@ extern "C" int32_t be_cuda_blackwell_ple_vram_verify(
             }
         }
     }
+    out_probe->status = BE_OK;
+    out_probe->max_abs_err = max_err;
+    out_probe->elapsed_us = static_cast<double>(elapsed_ms) * 1000.0;
+    return BE_OK;
+}
+
+static inline double be_host_fp8_e4m3(uint8_t raw) {
+    __nv_fp8_e4m3 q;
+    memcpy(&q, &raw, 1);
+    return static_cast<double>(static_cast<float>(q));
+}
+
+static inline uint8_t be_host_f32_to_fp8_e4m3(float v) {
+    float c = fminf(fmaxf(v, -448.0f), 448.0f);
+    __nv_fp8_e4m3 q = __nv_fp8_e4m3(c);
+    uint8_t raw = 0;
+    memcpy(&raw, &q, 1);
+    return raw;
+}
+
+static inline double be_host_ue8m0(uint8_t e) {
+    if (e == 255u) return 0.0;
+    if (e == 0u) return ldexp(1.0, -127);
+    return ldexp(1.0, static_cast<int>(e) - 127);
+}
+
+static inline double be_host_e2m1(uint32_t nib) {
+    static const double kLut[16] = {
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+       -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0
+    };
+    return kLut[nib & 15u];
+}
+
+static inline double be_host_ue4m3(uint8_t b) {
+    uint32_t exp = (static_cast<uint32_t>(b) >> 3u) & 15u;
+    uint32_t man = static_cast<uint32_t>(b) & 7u;
+    if (exp == 0u) return (static_cast<double>(man) * 0.125) * 0.015625;
+    return ldexp(1.0 + static_cast<double>(man) * 0.125, static_cast<int>(exp) - 7);
+}
+
+extern "C" int32_t be_cuda_blackwell_moe_strided_zerosync_verify(
+    uint32_t device_index,
+    uint32_t tokens,
+    uint32_t hidden,
+    uint32_t experts,
+    uint32_t top_k,
+    be_kernel_probe_t *out_probe)
+{
+    using namespace bloodengine::blackwell;
+    using namespace bloodengine::cuda_math;
+    if (!out_probe || tokens == 0u || hidden < 8u || experts == 0u || experts > 2048u ||
+        top_k == 0u || top_k > 32u || top_k > experts) {
+        return BE_ERR_INVALID_ARG;
+    }
+    memset(out_probe, 0, sizeof(*out_probe));
+    out_probe->elements = tokens * hidden;
+    if (cudaSetDevice(static_cast<int>(device_index)) != cudaSuccess) {
+        out_probe->status = BE_ERR_UNAVAILABLE;
+        return BE_ERR_UNAVAILABLE;
+    }
+
+    DynamicCublasTcgen05 cublas;
+    if (!cublas.init() || !cublas.has_strided_batched() || !cublas.warmup_for_capture(0)) {
+        out_probe->status = BE_ERR_UNAVAILABLE;
+        return BE_ERR_UNAVAILABLE;
+    }
+
+    const uint32_t inter = ((hidden & 7u) == 0u && hidden >= 16u) ? ((hidden / 2u) & ~7u) : ((hidden + 1u) / 2u);
+    const uint32_t routes = tokens * top_k;
+    std::vector<__nv_bfloat16> hx(static_cast<size_t>(tokens) * hidden);
+    std::vector<__nv_bfloat16> hsh(static_cast<size_t>(tokens) * hidden);
+    std::vector<__nv_bfloat16> hsg(tokens);
+    std::vector<__nv_bfloat16> hwgu(static_cast<size_t>(experts) * 2ull * inter * hidden);
+    std::vector<__nv_bfloat16> hwdn(static_cast<size_t>(experts) * hidden * inter);
+    std::vector<int32_t> hids(routes);
+    std::vector<float> hrw(routes);
+
+    for (size_t i = 0; i < hx.size(); ++i)   hx[i]   = f32_to_bf16_rn_exact(sinf((float)i * 0.021f) * 0.4f);
+    for (size_t i = 0; i < hsh.size(); ++i)  hsh[i]  = f32_to_bf16_rn_exact(cosf((float)i * 0.017f) * 0.15f);
+    for (size_t i = 0; i < hsg.size(); ++i)  hsg[i]  = f32_to_bf16_rn_exact(sinf((float)i * 0.031f) * 0.5f);
+    for (size_t i = 0; i < hwgu.size(); ++i) hwgu[i] = f32_to_bf16_rn_exact(sinf((float)i * 0.007f) * 0.08f);
+    for (size_t i = 0; i < hwdn.size(); ++i) hwdn[i] = f32_to_bf16_rn_exact(cosf((float)i * 0.011f) * 0.08f);
+
+    const uint32_t hot_e = (experts < 4u) ? experts : 4u;
+    for (uint32_t tok = 0; tok < tokens; ++tok) {
+        float wsum = 0.0f;
+        for (uint32_t s = 0; s < top_k; ++s) {
+            uint32_t eid = (s == 0u) ? (tok % hot_e) : ((tok * 13u + s * 7u + hot_e) % experts);
+            hids[tok * top_k + s] = static_cast<int32_t>(eid);
+            float w = 1.0f / static_cast<float>(1u + s);
+            hrw[tok * top_k + s] = w;
+            wsum += w;
+        }
+        for (uint32_t s = 0; s < top_k; ++s) hrw[tok * top_k + s] /= wsum;
+    }
+
+    __nv_bfloat16 *dx = nullptr, *dsh = nullptr, *dsg = nullptr, *dwgu = nullptr, *dwdn = nullptr, *dout = nullptr;
+    int32_t *dids = nullptr;
+    float *drw = nullptr;
+    if (cudaMalloc(&dx, hx.size() * 2) != cudaSuccess ||
+        cudaMalloc(&dsh, hsh.size() * 2) != cudaSuccess ||
+        cudaMalloc(&dsg, hsg.size() * 2) != cudaSuccess ||
+        cudaMalloc(&dwgu, hwgu.size() * 2) != cudaSuccess ||
+        cudaMalloc(&dwdn, hwdn.size() * 2) != cudaSuccess ||
+        cudaMalloc(&dids, hids.size() * 4) != cudaSuccess ||
+        cudaMalloc(&drw, hrw.size() * 4) != cudaSuccess ||
+        cudaMalloc(&dout, hx.size() * 2) != cudaSuccess ||
+        !cublas.prewarm_moe_strided_scratch(tokens, experts, top_k, hidden, inter, 8u)) {
+        cudaFree(dx); cudaFree(dsh); cudaFree(dsg); cudaFree(dwgu); cudaFree(dwdn);
+        cudaFree(dids); cudaFree(drw); cudaFree(dout);
+        out_probe->status = BE_ERR_ALLOC_FAILED;
+        return BE_ERR_ALLOC_FAILED;
+    }
+
+    cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dsh, hsh.data(), hsh.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dsg, hsg.data(), hsg.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dwgu, hwgu.data(), hwgu.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dwdn, hwdn.data(), hwdn.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(drw, hrw.data(), hrw.size() * 4, cudaMemcpyHostToDevice);
+
+    bool ok_warm = cublas.moe_bf16_strided_zerosync(
+        0, dids, drw, dx, dwgu, dwdn, dsh, dsg, dout,
+        tokens, experts, top_k, hidden, inter, 2u, 8u, true);
+    cudaDeviceSynchronize();
+
+    cudaEvent_t ev0, ev1;
+    cudaEventCreate(&ev0); cudaEventCreate(&ev1);
+    cudaEventRecord(ev0);
+    bool ok_run = cublas.moe_bf16_strided_zerosync(
+        0, dids, drw, dx, dwgu, dwdn, dsh, dsg, dout,
+        tokens, experts, top_k, hidden, inter, 2u, 8u, true);
+    cudaEventRecord(ev1);
+    cudaError_t err = cudaEventSynchronize(ev1);
+    float elapsed_ms = 0.0f;
+    cudaEventElapsedTime(&elapsed_ms, ev0, ev1);
+    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+
+    std::vector<__nv_bfloat16> hout(hx.size());
+    if (ok_warm && ok_run && err == cudaSuccess) {
+        cudaMemcpy(hout.data(), dout, hout.size() * 2, cudaMemcpyDeviceToHost);
+    }
+    cudaFree(dx); cudaFree(dsh); cudaFree(dsg); cudaFree(dwgu); cudaFree(dwdn);
+    cudaFree(dids); cudaFree(drw); cudaFree(dout);
+
+    if (!ok_warm || !ok_run || err != cudaSuccess) {
+        out_probe->status = BE_ERR_DISPATCH_FAILED;
+        return BE_ERR_DISPATCH_FAILED;
+    }
+
+    double max_err = 0.0;
+    std::vector<double> mid_ref(inter);
+    const uint32_t stride_tok = (tokens > 32u) ? (tokens / 16u) : 1u;
+    for (uint32_t tok = 0; tok < tokens; tok += stride_tok) {
+        const double g_sig = 1.0 / (1.0 + exp(-(double)be_host_bf16_to_f32(hsg[tok])));
+        std::vector<double> out_ref(hidden);
+        for (uint32_t col = 0; col < hidden; ++col) {
+            out_ref[col] = (double)be_host_bf16_to_f32(hsh[(size_t)tok * hidden + col]) * g_sig;
+        }
+        for (uint32_t s = 0; s < top_k; ++s) {
+            const uint32_t eid = static_cast<uint32_t>(hids[tok * top_k + s]);
+            const double rw = (double)hrw[tok * top_k + s];
+            for (uint32_t r = 0; r < inter; ++r) {
+                double g = 0.0, u = 0.0;
+                const __nv_bfloat16* wg = &hwgu[((size_t)eid * 2ull * inter + r) * hidden];
+                const __nv_bfloat16* wu = &hwgu[((size_t)eid * 2ull * inter + inter + r) * hidden];
+                for (uint32_t c = 0; c < hidden; ++c) {
+                    const double xv = (double)be_host_bf16_to_f32(hx[(size_t)tok * hidden + c]);
+                    g += xv * (double)be_host_bf16_to_f32(wg[c]);
+                    u += xv * (double)be_host_bf16_to_f32(wu[c]);
+                }
+                const double gb = (double)be_host_bf16_to_f32(f32_to_bf16_rn_exact((float)g));
+                const double ub = (double)be_host_bf16_to_f32(f32_to_bf16_rn_exact((float)u));
+                mid_ref[r] = (double)be_host_bf16_to_f32(f32_to_bf16_rn_exact((float)((gb / (1.0 + exp(-gb))) * ub)));
+            }
+            for (uint32_t col = 0; col < hidden; ++col) {
+                const __nv_bfloat16* wd = &hwdn[((size_t)eid * hidden + col) * inter];
+                double dn = 0.0;
+                for (uint32_t r = 0; r < inter; ++r) dn += mid_ref[r] * (double)be_host_bf16_to_f32(wd[r]);
+                out_ref[col] += rw * (double)be_host_bf16_to_f32(f32_to_bf16_rn_exact((float)dn));
+            }
+        }
+        double ref_linf = 1.0;
+        for (uint32_t col = 0; col < hidden; ++col) ref_linf = fmax(ref_linf, fabs(out_ref[col]));
+        for (uint32_t col = 0; col < hidden; ++col) {
+            const double got = (double)be_host_bf16_to_f32(hout[(size_t)tok * hidden + col]);
+            const double e = fabs(got - out_ref[col]) / ref_linf;
+            if (e > max_err) max_err = e;
+        }
+    }
+    out_probe->status = BE_OK;
+    out_probe->max_abs_err = max_err;
+    out_probe->elapsed_us = static_cast<double>(elapsed_ms) * 1000.0;
+    return BE_OK;
+}
+
+extern "C" int32_t be_cuda_blackwell_sm120_blockscale_verify(
+    uint32_t device_index,
+    uint32_t m,
+    uint32_t n,
+    uint32_t k,
+    be_kernel_probe_t *out_probe)
+{
+    using namespace bloodengine::blackwell;
+    using namespace bloodengine::cuda_math;
+    if (!out_probe || m == 0u || n == 0u || k < 64u || (k & 63u) != 0u) {
+        return BE_ERR_INVALID_ARG;
+    }
+    memset(out_probe, 0, sizeof(*out_probe));
+    out_probe->elements = m * n;
+    if (cudaSetDevice(static_cast<int>(device_index)) != cudaSuccess) {
+        out_probe->status = BE_ERR_UNAVAILABLE;
+        return BE_ERR_UNAVAILABLE;
+    }
+
+    const size_t a8_bytes = static_cast<size_t>(m) * k;
+    const size_t b8_bytes = static_cast<size_t>(n) * k;
+    const size_t sa8_bytes = static_cast<size_t>(m) * (k / 32u);
+    const size_t sb8_bytes = static_cast<size_t>(n) * (k / 32u);
+    const size_t a4_bytes = static_cast<size_t>(m) * (k / 2u);
+    const size_t b4_bytes = static_cast<size_t>(n) * (k / 2u);
+    const size_t sa4_bytes = static_cast<size_t>(m) * (k / 16u);
+    const size_t sb4_bytes = static_cast<size_t>(n) * (k / 16u);
+
+    std::vector<uint8_t> ha8(a8_bytes), hb8(b8_bytes), hsa8(sa8_bytes), hsb8(sb8_bytes);
+    std::vector<uint8_t> ha4(a4_bytes), hb4(b4_bytes), hsa4(sa4_bytes), hsb4(sb4_bytes);
+    for (size_t i = 0; i < a8_bytes; ++i) ha8[i] = be_host_f32_to_fp8_e4m3(sinf((float)i * 0.13f) * 1.75f);
+    for (size_t i = 0; i < b8_bytes; ++i) hb8[i] = be_host_f32_to_fp8_e4m3(cosf((float)i * 0.09f) * 1.75f);
+    for (size_t i = 0; i < sa8_bytes; ++i) hsa8[i] = static_cast<uint8_t>(126u + (i % 3u));
+    for (size_t i = 0; i < sb8_bytes; ++i) hsb8[i] = static_cast<uint8_t>(126u + ((i + 1u) % 3u));
+
+    for (size_t i = 0; i < a4_bytes; ++i) ha4[i] = static_cast<uint8_t>(((i * 7u + 3u) & 15u) | (((i * 11u + 5u) & 15u) << 4u));
+    for (size_t i = 0; i < b4_bytes; ++i) hb4[i] = static_cast<uint8_t>(((i * 13u + 1u) & 15u) | (((i * 5u + 9u) & 15u) << 4u));
+    for (size_t i = 0; i < sa4_bytes; ++i) hsa4[i] = static_cast<uint8_t>(((6u + (i % 3u)) << 3u) | (i & 7u));
+    for (size_t i = 0; i < sb4_bytes; ++i) hsb4[i] = static_cast<uint8_t>(((6u + (i % 3u)) << 3u) | ((i * 3u) & 7u));
+
+    uint8_t *da8 = nullptr, *db8 = nullptr, *dsa8 = nullptr, *dsb8 = nullptr;
+    uint8_t *da4 = nullptr, *db4 = nullptr, *dsa4 = nullptr, *dsb4 = nullptr;
+    float *dc8 = nullptr, *dc4 = nullptr;
+    if (cudaMalloc(&da8, a8_bytes) != cudaSuccess ||
+        cudaMalloc(&db8, b8_bytes) != cudaSuccess ||
+        cudaMalloc(&dsa8, sa8_bytes) != cudaSuccess ||
+        cudaMalloc(&dsb8, sb8_bytes) != cudaSuccess ||
+        cudaMalloc(&da4, a4_bytes) != cudaSuccess ||
+        cudaMalloc(&db4, b4_bytes) != cudaSuccess ||
+        cudaMalloc(&dsa4, sa4_bytes) != cudaSuccess ||
+        cudaMalloc(&dsb4, sb4_bytes) != cudaSuccess ||
+        cudaMalloc(&dc8, static_cast<size_t>(m) * n * 4) != cudaSuccess ||
+        cudaMalloc(&dc4, static_cast<size_t>(m) * n * 4) != cudaSuccess) {
+        cudaFree(da8); cudaFree(db8); cudaFree(dsa8); cudaFree(dsb8);
+        cudaFree(da4); cudaFree(db4); cudaFree(dsa4); cudaFree(dsb4);
+        cudaFree(dc8); cudaFree(dc4);
+        out_probe->status = BE_ERR_ALLOC_FAILED;
+        return BE_ERR_ALLOC_FAILED;
+    }
+
+    cudaMemcpy(da8, ha8.data(), a8_bytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(db8, hb8.data(), b8_bytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(dsa8, hsa8.data(), sa8_bytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(dsb8, hsb8.data(), sb8_bytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(da4, ha4.data(), a4_bytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(db4, hb4.data(), b4_bytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(dsa4, hsa4.data(), sa4_bytes, cudaMemcpyHostToDevice);
+    cudaMemcpy(dsb4, hsb4.data(), sb4_bytes, cudaMemcpyHostToDevice);
+
+    const dim3 grid((n + 63u) / 64u, (m + 63u) / 64u, 1u);
+    const float gscale = 0.25f;
+    BlackwellSm120Mxfp8GemmDesc d8{ da8, dsa8, db8, dsb8, dc8, nullptr, m, n, k, 1.0f };
+    BlackwellSm120Nvfp4GemmDesc d4{ da4, dsa4, db4, dsb4, dc4, nullptr, m, n, k, gscale };
+
+    k_blackwell_sm120_mxfp8_gemm<<<grid, 128>>>(d8);
+    k_blackwell_sm120_nvfp4_gemm<<<grid, 128>>>(d4);
+    cudaDeviceSynchronize();
+
+    cudaEvent_t ev0, ev1;
+    cudaEventCreate(&ev0); cudaEventCreate(&ev1);
+    cudaEventRecord(ev0);
+    k_blackwell_sm120_mxfp8_gemm<<<grid, 128>>>(d8);
+    k_blackwell_sm120_nvfp4_gemm<<<grid, 128>>>(d4);
+    cudaEventRecord(ev1);
+    cudaError_t err = cudaEventSynchronize(ev1);
+    float elapsed_ms = 0.0f;
+    cudaEventElapsedTime(&elapsed_ms, ev0, ev1);
+    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+
+    std::vector<float> hc8(static_cast<size_t>(m) * n), hc4(static_cast<size_t>(m) * n);
+    if (err == cudaSuccess) {
+        cudaMemcpy(hc8.data(), dc8, hc8.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hc4.data(), dc4, hc4.size() * 4, cudaMemcpyDeviceToHost);
+    }
+    cudaFree(da8); cudaFree(db8); cudaFree(dsa8); cudaFree(dsb8);
+    cudaFree(da4); cudaFree(db4); cudaFree(dsa4); cudaFree(dsb4);
+    cudaFree(dc8); cudaFree(dc4);
+
+    if (err != cudaSuccess) {
+        out_probe->status = BE_ERR_DISPATCH_FAILED;
+        return BE_ERR_DISPATCH_FAILED;
+    }
+
+    double max_err = 0.0;
+    const uint32_t rm_step = (m > 32u) ? (m / 16u) : 1u;
+    const uint32_t cn_step = (n > 32u) ? (n / 16u) : 1u;
+    for (uint32_t r = 0; r < m; r += rm_step) {
+        for (uint32_t c = 0; c < n; c += cn_step) {
+            double acc8 = 0.0, acc4 = 0.0;
+            for (uint32_t j = 0; j < k; ++j) {
+                double va8 = be_host_fp8_e4m3(ha8[(size_t)r * k + j]) * be_host_ue8m0(hsa8[(size_t)r * (k / 32u) + (j >> 5u)]);
+                double vb8 = be_host_fp8_e4m3(hb8[(size_t)c * k + j]) * be_host_ue8m0(hsb8[(size_t)c * (k / 32u) + (j >> 5u)]);
+                acc8 += va8 * vb8;
+
+                uint8_t ba4 = ha4[(size_t)r * (k / 2u) + (j >> 1u)];
+                uint8_t bb4 = hb4[(size_t)c * (k / 2u) + (j >> 1u)];
+                double va4 = be_host_e2m1((j & 1u) ? (ba4 >> 4u) : (ba4 & 15u)) * be_host_ue4m3(hsa4[(size_t)r * (k / 16u) + (j >> 4u)]);
+                double vb4 = be_host_e2m1((j & 1u) ? (bb4 >> 4u) : (bb4 & 15u)) * be_host_ue4m3(hsb4[(size_t)c * (k / 16u) + (j >> 4u)]);
+                acc4 += va4 * vb4;
+            }
+            double e8 = fabs((double)hc8[(size_t)r * n + c] - acc8);
+            double e4 = fabs((double)hc4[(size_t)r * n + c] - acc4 * (double)gscale);
+            if (e8 > max_err) max_err = e8;
+            if (e4 > max_err) max_err = e4;
+        }
+    }
+
+    const uint32_t m_aff = (m > 16u) ? 16u : ((m < 4u) ? 4u : m);
+    const uint32_t gs = 32u, chunks = k / 32u, gpr = k / gs, wpr = chunks * 4u;
+    std::vector<uint32_t> hqw(static_cast<size_t>(n) * wpr);
+    std::vector<__nv_bfloat16> hsc(static_cast<size_t>(n) * gpr), hbi(static_cast<size_t>(n) * gpr), hax(static_cast<size_t>(m_aff) * k);
+    for (size_t i = 0; i < hqw.size(); ++i) hqw[i] = 0x9E3779B9u ^ static_cast<uint32_t>(i * 2654435761u);
+    for (size_t i = 0; i < hsc.size(); ++i) { hsc[i] = f32_to_bf16_rn_exact(0.015f); hbi[i] = f32_to_bf16_rn_exact(-0.11f); }
+    for (size_t i = 0; i < hax.size(); ++i) hax[i] = f32_to_bf16_rn_exact(sinf((float)i * 0.019f) * 0.4f);
+
+    uint32_t *dqw = nullptr;
+    __nv_bfloat16 *dsc = nullptr, *dbi = nullptr, *dax = nullptr, *dao1 = nullptr, *daoM = nullptr;
+    if (cudaMalloc(&dqw, hqw.size() * 4) != cudaSuccess ||
+        cudaMalloc(&dsc, hsc.size() * 2) != cudaSuccess ||
+        cudaMalloc(&dbi, hbi.size() * 2) != cudaSuccess ||
+        cudaMalloc(&dax, hax.size() * 2) != cudaSuccess ||
+        cudaMalloc(&dao1, static_cast<size_t>(n) * 2) != cudaSuccess ||
+        cudaMalloc(&daoM, static_cast<size_t>(m_aff) * n * 2) != cudaSuccess) {
+        cudaFree(dqw); cudaFree(dsc); cudaFree(dbi); cudaFree(dax); cudaFree(dao1); cudaFree(daoM);
+        out_probe->status = BE_ERR_ALLOC_FAILED;
+        return BE_ERR_ALLOC_FAILED;
+    }
+    cudaMemcpy(dqw, hqw.data(), hqw.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dsc, hsc.data(), hsc.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dbi, hbi.data(), hbi.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dax, hax.data(), hax.size() * 2, cudaMemcpyHostToDevice);
+
+    blackwell_launch_affine_gemv_pdl(0, true, 4u, BlackwellAffineGemvDesc{ dqw, dsc, dbi, dax, dao1, 1u, n, k, gs, chunks, gpr });
+    blackwell_launch_affine_gemv_pdl(0, true, 4u, BlackwellAffineGemvDesc{ dqw, dsc, dbi, dax, daoM, m_aff, n, k, gs, chunks, gpr });
+    cudaError_t err_aff = cudaDeviceSynchronize();
+    std::vector<__nv_bfloat16> hao1(n), haoM(n);
+    if (err_aff == cudaSuccess) {
+        cudaMemcpy(hao1.data(), dao1, n * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(haoM.data(), daoM, n * 2, cudaMemcpyDeviceToHost);
+    }
+    cudaFree(dqw); cudaFree(dsc); cudaFree(dbi); cudaFree(dax); cudaFree(dao1); cudaFree(daoM);
+    if (err_aff != cudaSuccess || memcmp(hao1.data(), haoM.data(), n * 2) != 0) {
+        out_probe->status = BE_ERR_INTERNAL;
+        return BE_ERR_INTERNAL;
+    }
+
     out_probe->status = BE_OK;
     out_probe->max_abs_err = max_err;
     out_probe->elapsed_us = static_cast<double>(elapsed_ms) * 1000.0;

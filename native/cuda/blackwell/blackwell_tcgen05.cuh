@@ -68,6 +68,15 @@ public:
         const void* const*, int, const int*,
         const void*, void* const*, int, const int*,
         int, const int*, int);
+    using GemmStridedBatchedExFn = int (*)(
+        Handle,
+        int, int, int, int, int,
+        const void*,
+        const void*, int, int, long long int,
+        const void*, int, int, long long int,
+        const void*,
+        void*, int, int, long long int,
+        int, int, int);
 
     DynamicCublasTcgen05() = default;
     ~DynamicCublasTcgen05() { shutdown(); }
@@ -94,6 +103,7 @@ public:
         auto set_math_fn = reinterpret_cast<SetMathFn>(dlsym(lib_, "cublasSetMathMode"));
         gemm_ex_fn_ = reinterpret_cast<GemmExFn>(dlsym(lib_, "cublasGemmEx"));
         grouped_fn_ = reinterpret_cast<GemmGroupedBatchedExFn>(dlsym(lib_, "cublasGemmGroupedBatchedEx"));
+        strided_fn_ = reinterpret_cast<GemmStridedBatchedExFn>(dlsym(lib_, "cublasGemmStridedBatchedEx"));
 
         if (!create_fn || !destroy_fn_ || !set_stream_fn_ || !gemm_ex_fn_) {
             return false;
@@ -130,6 +140,7 @@ public:
     }
 
     void shutdown() {
+        if (d_moe_strided_scratch_) { cudaFree(d_moe_strided_scratch_); d_moe_strided_scratch_ = nullptr; moe_strided_scratch_bytes_ = 0; }
         if (d_pad_scratch_) { cudaFree(d_pad_scratch_); d_pad_scratch_ = nullptr; pad_scratch_bytes_ = 0; }
         if (d_ptr_staging_) { cudaFree(d_ptr_staging_); d_ptr_staging_ = nullptr; }
         if (h_pinned_staging_) { cudaFreeHost(h_pinned_staging_); h_pinned_staging_ = nullptr; }
@@ -144,20 +155,33 @@ public:
 
     bool available() const { return handle_ != nullptr; }
     bool has_grouped_batched() const { return grouped_ready_ && grouped_fn_ != nullptr; }
+    bool has_strided_batched() const { return handle_ != nullptr && strided_fn_ != nullptr; }
 
     /* Warm internal cublasLt heuristic tables outside stream capture */
     bool warmup_for_capture(cudaStream_t stream) {
         if (!handle_) return false;
         if (capture_warmed_) return true;
         void* tmp = nullptr;
-        if (cudaMalloc(&tmp, 4096) != cudaSuccess) return false;
-        cudaMemsetAsync(tmp, 0, 4096, stream);
+        if (cudaMalloc(&tmp, 16384) != cudaSuccess) return false;
+        cudaMemsetAsync(tmp, 0, 16384, stream);
         bool ok = gemm_row_major_raw(
             stream, tmp, static_cast<char*>(tmp) + 1024, static_cast<char*>(tmp) + 2048,
             8, 16, 16, 16, kCudaR16BF, kCudaR16BF, kCudaR16BF);
         ok = ok && gemm_row_major_raw(
             stream, tmp, static_cast<char*>(tmp) + 1024, static_cast<char*>(tmp) + 2048,
             8, 16, 16, 16, kCudaR16BF, kCudaR16BF, kCudaR32F);
+        if (ok && strided_fn_) {
+            const float alpha = 1.0f, beta = 0.0f;
+            (void)set_stream_fn_(handle_, stream);
+            ok = (strided_fn_(
+                handle_, kOpT, kOpN, 16, 8, 16,
+                &alpha,
+                tmp, kCudaR16BF, 16, 256ll,
+                static_cast<char*>(tmp) + 2048, kCudaR16BF, 16, 128ll,
+                &beta,
+                static_cast<char*>(tmp) + 4096, kCudaR16BF, 16, 128ll,
+                2, kCompute32F, kGemmDefault) == 0);
+        }
         cudaStreamSynchronize(stream);
         cudaFree(tmp);
         capture_warmed_ = ok;
@@ -392,7 +416,216 @@ public:
         return st2 == 0;
     }
 
+    static uint32_t choose_moe_strided_cap(
+        uint32_t routes, uint32_t experts, uint32_t hidden, uint32_t inter, uint32_t cap_hint = 0u)
+    {
+        if (routes == 0u || experts == 0u || ((hidden & 7u) != 0u) || ((inter & 7u) != 0u)) {
+            return 0u;
+        }
+        if (cap_hint > 0u) {
+            return (cap_hint + 7u) & ~7u;
+        }
+        /* Ceiling of 1.25x average tokens/expert, rounded to 8-row Tensor-Core alignment in [8, 64] */
+        const uint32_t avg = (routes + experts - 1u) / experts;
+        const uint32_t target = avg + ((avg + 3u) >> 2u);
+        const uint32_t clamped = (target < 8u) ? 8u : ((target > 64u) ? 64u : target);
+        return (clamped + 7u) & ~7u;
+    }
+
+    static size_t moe_strided_scratch_bytes(
+        uint32_t tokens, uint32_t experts, uint32_t top_k,
+        uint32_t hidden, uint32_t inter, uint32_t eff_cap)
+    {
+        auto align256 = [](size_t n) -> size_t { return (n + 255ull) & ~255ull; };
+        const uint32_t routes = tokens * top_k;
+        const uint32_t max_ovf_tiles = ((routes + 15u) >> 4u) + experts;
+        const size_t strided_rows = static_cast<size_t>(experts) * eff_cap;
+        size_t total = 0ull;
+        total += align256(sizeof(BlackwellMoeStridedHeader));
+        total += align256(static_cast<size_t>(max_ovf_tiles) * sizeof(BlackwellMoeOverflowTile16));
+        total += align256(static_cast<size_t>(experts) * sizeof(uint32_t));
+        total += align256(strided_rows * sizeof(int32_t));
+        total += align256(static_cast<size_t>(routes) * sizeof(int32_t));
+        total += align256(strided_rows * hidden * sizeof(__nv_bfloat16));
+        total += align256(strided_rows * (2ull * inter) * sizeof(__nv_bfloat16));
+        total += align256(strided_rows * inter * sizeof(__nv_bfloat16));
+        total += align256(strided_rows * hidden * sizeof(__nv_bfloat16));
+        total += align256(static_cast<size_t>(routes) * inter * sizeof(__nv_bfloat16));
+        total += align256(static_cast<size_t>(routes) * hidden * sizeof(__nv_bfloat16));
+        return total;
+    }
+
+    /* Pre-allocate reusable device scratch outside cudaStreamBeginCapture for CUDA Graph capture */
+    bool prewarm_moe_strided_scratch(
+        uint32_t tokens, uint32_t experts, uint32_t top_k,
+        uint32_t hidden, uint32_t inter, uint32_t strided_cap_hint = 0u)
+    {
+        if (tokens == 0u || top_k == 0u || experts == 0u || experts > kMaxGroupedExperts) return false;
+        const uint32_t eff_cap = choose_moe_strided_cap(tokens * top_k, experts, hidden, inter, strided_cap_hint);
+        return ensure_moe_strided_scratch(
+            moe_strided_scratch_bytes(tokens, experts, top_k, hidden, inter, eff_cap));
+    }
+
+    /* Wave S53 Zero-Host-Sync Strided cuBLAS MoE Prefill + m16n8k16 Tensor-Core Overflow Tail:
+     * Executes natively on BOTH GB300 (sm_103a) and RTX PRO 6000 (sm_120a) with ZERO host
+     * cudaStreamSynchronize, ZERO route_starts D2H readback, ZERO token drops, and full CUDA Graph
+     * stream-capture compatibility! */
+    bool moe_bf16_strided_zerosync(
+        cudaStream_t stream,
+        const int32_t* d_ids,             /* [tokens * top_k] */
+        const float* d_router_weights,    /* [tokens * top_k] */
+        const __nv_bfloat16* d_x,         /* [tokens, hidden] */
+        const __nv_bfloat16* d_gate_up_w, /* [experts, 2*inter, hidden] */
+        const __nv_bfloat16* d_down_w,    /* [experts, hidden, inter] */
+        const __nv_bfloat16* d_shared,    /* nullable [tokens, hidden] */
+        const __nv_bfloat16* d_shared_gate,/* nullable [tokens] */
+        __nv_bfloat16* d_out,             /* [tokens, hidden] */
+        uint32_t tokens,
+        uint32_t experts,
+        uint32_t top_k,
+        uint32_t hidden,
+        uint32_t inter,
+        uint32_t has_shared = 0u,
+        uint32_t strided_cap_hint = 0u,
+        bool enable_pdl = false)
+    {
+        if (!has_strided_batched() || tokens == 0u || top_k == 0u ||
+            experts == 0u || experts > kMaxGroupedExperts || hidden == 0u || inter == 0u) {
+            return false;
+        }
+        if (set_stream_fn_(handle_, stream) != 0) return false;
+
+        const uint32_t routes = tokens * top_k;
+        const bool ptrs_aligned = ((reinterpret_cast<uintptr_t>(d_gate_up_w) |
+                                    reinterpret_cast<uintptr_t>(d_down_w)) & 15ull) == 0ull;
+        const uint32_t eff_cap = ptrs_aligned
+            ? choose_moe_strided_cap(routes, experts, hidden, inter, strided_cap_hint)
+            : 0u;
+        const size_t need = moe_strided_scratch_bytes(tokens, experts, top_k, hidden, inter, eff_cap);
+        if (!ensure_moe_strided_scratch(need)) return false;
+
+        auto align256 = [](size_t n) -> size_t { return (n + 255ull) & ~255ull; };
+        char* cur = static_cast<char*>(d_moe_strided_scratch_);
+        auto bump = [&](size_t bytes) -> void* {
+            void* p = cur;
+            cur += align256(bytes);
+            return p;
+        };
+
+        const uint32_t max_ovf_tiles = (eff_cap > 0u)
+            ? (((routes + 15u) >> 4u) + (routes / (eff_cap + 1u)) + 1u)
+            : (((routes + 15u) >> 4u) + experts);
+        const size_t strided_rows = static_cast<size_t>(experts) * eff_cap;
+
+        auto* d_hdr       = static_cast<BlackwellMoeStridedHeader*>(bump(sizeof(BlackwellMoeStridedHeader)));
+        auto* d_ovf_tiles = static_cast<BlackwellMoeOverflowTile16*>(bump(static_cast<size_t>(routes / 16u + experts + 1u) * sizeof(BlackwellMoeOverflowTile16)));
+        auto* d_scounts   = static_cast<uint32_t*>(bump(static_cast<size_t>(experts) * sizeof(uint32_t)));
+        auto* d_stokens   = static_cast<int32_t*>(bump(strided_rows * sizeof(int32_t)));
+        auto* d_rloc      = static_cast<int32_t*>(bump(static_cast<size_t>(routes) * sizeof(int32_t)));
+        auto* d_x_str     = static_cast<__nv_bfloat16*>(bump(strided_rows * hidden * sizeof(__nv_bfloat16)));
+        auto* d_gu_str    = static_cast<__nv_bfloat16*>(bump(strided_rows * (2ull * inter) * sizeof(__nv_bfloat16)));
+        auto* d_mid_str   = static_cast<__nv_bfloat16*>(bump(strided_rows * inter * sizeof(__nv_bfloat16)));
+        auto* d_dn_str    = static_cast<__nv_bfloat16*>(bump(strided_rows * hidden * sizeof(__nv_bfloat16)));
+        auto* d_mid_ovf   = static_cast<__nv_bfloat16*>(bump(static_cast<size_t>(routes) * inter * sizeof(__nv_bfloat16)));
+        auto* d_dn_ovf    = static_cast<__nv_bfloat16*>(bump(static_cast<size_t>(routes) * hidden * sizeof(__nv_bfloat16)));
+
+        /* 1. Device-only route histogram + strided slot assignment + 16-row overflow tile packing */
+        (void)cuda_math::be_launch_pdl(
+            stream, dim3(1u), dim3(256u), 0u, enable_pdl,
+            k_blackwell_moe_group_strided,
+            BlackwellMoeGroupStridedDesc{
+                d_ids, d_scounts, d_stokens, d_rloc, d_hdr, d_ovf_tiles,
+                routes, experts, top_k, eff_cap
+            });
+
+        /* 2. Strided cuBLAS 5th-gen Blackwell Tensor-Core main batch (runs on BOTH sm_103a & sm_120a!) */
+        if (eff_cap > 0u) {
+            const uint32_t gather_ctas = (strided_rows < 4096ull) ? static_cast<uint32_t>(strided_rows) : 4096u;
+            (void)cuda_math::be_launch_pdl(
+                stream, dim3(gather_ctas), dim3(256u), 0u, enable_pdl,
+                k_blackwell_moe_gather_strided_bf16,
+                BlackwellMoeGatherStridedDesc{
+                    d_x, d_scounts, d_stokens, d_x_str, experts, eff_cap, hidden
+                });
+
+            const float alpha = 1.0f;
+            const float beta  = 0.0f;
+            int st1 = strided_fn_(
+                handle_, kOpT, kOpN,
+                static_cast<int>(2u * inter), static_cast<int>(eff_cap), static_cast<int>(hidden),
+                &alpha,
+                d_gate_up_w, kCudaR16BF, static_cast<int>(hidden),
+                static_cast<long long int>(2ull * inter * hidden),
+                d_x_str, kCudaR16BF, static_cast<int>(hidden),
+                static_cast<long long int>(static_cast<uint64_t>(eff_cap) * hidden),
+                &beta,
+                d_gu_str, kCudaR16BF, static_cast<int>(2u * inter),
+                static_cast<long long int>(static_cast<uint64_t>(eff_cap) * 2ull * inter),
+                static_cast<int>(experts), kCompute32F, kGemmDefault);
+            if (st1 != 0) return false;
+
+            const uint64_t total_g8 = strided_rows * (inter >> 3u);
+            (void)cuda_math::be_launch_pdl(
+                stream,
+                dim3(static_cast<unsigned>((total_g8 + 255ull) / 256ull)),
+                dim3(256u), 0u, enable_pdl,
+                k_blackwell_bf16_silu_mul_split,
+                d_gu_str, d_mid_str, static_cast<uint32_t>(strided_rows), inter);
+
+            int st2 = strided_fn_(
+                handle_, kOpT, kOpN,
+                static_cast<int>(hidden), static_cast<int>(eff_cap), static_cast<int>(inter),
+                &alpha,
+                d_down_w, kCudaR16BF, static_cast<int>(inter),
+                static_cast<long long int>(static_cast<uint64_t>(hidden) * inter),
+                d_mid_str, kCudaR16BF, static_cast<int>(inter),
+                static_cast<long long int>(static_cast<uint64_t>(eff_cap) * inter),
+                &beta,
+                d_dn_str, kCudaR16BF, static_cast<int>(hidden),
+                static_cast<long long int>(static_cast<uint64_t>(eff_cap) * hidden),
+                static_cast<int>(experts), kCompute32F, kGemmDefault);
+            if (st2 != 0) return false;
+        }
+
+        /* 3. Zero-drop device-predicated m16n8k16 Tensor-Core overflow tail */
+        if (max_ovf_tiles > 0u) {
+            (void)cuda_math::be_launch_pdl(
+                stream, dim3((inter + 31u) / 32u, max_ovf_tiles, 1u), dim3(128u), 0u, enable_pdl,
+                k_blackwell_moe_overflow_gate_up_silu_bf16,
+                BlackwellMoeOverflowGateUpDesc{
+                    d_x, d_gate_up_w, d_hdr, d_ovf_tiles, d_mid_ovf, hidden, inter
+                });
+            (void)cuda_math::be_launch_pdl(
+                stream, dim3((hidden + 63u) / 64u, max_ovf_tiles, 1u), dim3(128u), 0u, enable_pdl,
+                k_blackwell_moe_overflow_down_bf16,
+                BlackwellMoeOverflowDownDesc{
+                    d_mid_ovf, d_down_w, d_hdr, d_ovf_tiles, d_dn_ovf, hidden, inter
+                });
+        }
+
+        /* 4. Unified strided + overflow weighted scatter-combine */
+        const uint32_t col8_blocks = ((hidden + 7u) >> 3u);
+        (void)cuda_math::be_launch_pdl(
+            stream, dim3((col8_blocks + 255u) / 256u, tokens, 1u), dim3(256u), 0u, enable_pdl,
+            k_blackwell_moe_scatter_combine_strided_bf16,
+            BlackwellMoeScatterCombineStridedDesc{
+                d_dn_str, d_dn_ovf, d_rloc, d_router_weights, d_shared, d_shared_gate,
+                d_out, tokens, hidden, top_k, has_shared
+            });
+        return true;
+    }
+
 private:
+    bool ensure_moe_strided_scratch(size_t need) {
+        if (need <= moe_strided_scratch_bytes_ && d_moe_strided_scratch_) return true;
+        if (d_moe_strided_scratch_) cudaFree(d_moe_strided_scratch_);
+        d_moe_strided_scratch_ = nullptr;
+        moe_strided_scratch_bytes_ = 0;
+        size_t alloc = (need + 4095ull) & ~4095ull;
+        if (cudaMalloc(&d_moe_strided_scratch_, alloc) != cudaSuccess) return false;
+        moe_strided_scratch_bytes_ = alloc;
+        return true;
+    }
     bool ensure_pad_scratch(size_t need) {
         if (need <= pad_scratch_bytes_ && d_pad_scratch_) return true;
         if (d_pad_scratch_) cudaFree(d_pad_scratch_);
@@ -413,10 +646,13 @@ private:
     SetStreamFn set_stream_fn_ = nullptr;
     GemmExFn gemm_ex_fn_ = nullptr;
     GemmGroupedBatchedExFn grouped_fn_ = nullptr;
+    GemmStridedBatchedExFn strided_fn_ = nullptr;
 
     void* d_workspace_ = nullptr;
     void* d_pad_scratch_ = nullptr;
     size_t pad_scratch_bytes_ = 0;
+    void* d_moe_strided_scratch_ = nullptr;
+    size_t moe_strided_scratch_bytes_ = 0;
     void* d_ptr_staging_ = nullptr;
     void* h_pinned_staging_ = nullptr;
 

@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
@@ -2097,7 +2098,396 @@ int main() {
                graph_9launch_us);
     }
 
+    /* 19. Wave S53 Zero-Host-Sync Strided cuBLAS MoE Prefill + m16n8k16 Tensor-Core Overflow Tail
+     *     (`B=256 x top_k=8 = 2,048` routes > 1024, `E=64, H=1024, INTER=512`):
+     *     Tests balanced routing, heavily skewed hot-expert overflow (>1,500 routes onto 4 experts),
+     *     AND full CUDA Graph capture & replay (impossible with host-synced GroupedGemm)! */
+    {
+        const uint32_t B = 256u, TOPK = 8u, ROUTES = B * TOPK, E = 64u, H = 1024u, INTER = 512u;
+        std::vector<__nv_bfloat16> hx((size_t)B * H), hsh((size_t)B * H), hsg(B);
+        std::vector<__nv_bfloat16> hgu((size_t)E * 2ull * INTER * H), hdn((size_t)E * H * INTER);
+        std::vector<int32_t> hids_bal(ROUTES), hids_skew(ROUTES);
+        std::vector<float> hrw(ROUTES);
+
+        for (size_t i = 0; i < hx.size(); ++i)  hx[i]  = h_f2bf(sinf((float)i * 0.019f) * 0.45f);
+        for (size_t i = 0; i < hsh.size(); ++i) hsh[i] = h_f2bf(cosf((float)i * 0.013f) * 0.15f);
+        for (size_t i = 0; i < hsg.size(); ++i) hsg[i] = h_f2bf(sinf((float)i * 0.029f) * 0.4f);
+        for (size_t i = 0; i < hgu.size(); ++i) hgu[i] = h_f2bf(cosf((float)i * 0.007f) * 0.08f);
+        for (size_t i = 0; i < hdn.size(); ++i) hdn[i] = h_f2bf(sinf((float)i * 0.005f) * 0.08f);
+
+        for (uint32_t tok = 0; tok < B; ++tok) {
+            float ws = 0.0f;
+            for (uint32_t s = 0; s < TOPK; ++s) {
+                hids_bal[tok * TOPK + s] = static_cast<int32_t>((tok * TOPK + s * 7u) % E);
+                /* Skewed: 6 of 8 top_k slots hit experts 0..3 (384 routes/expert vs strided_cap=32!) */
+                hids_skew[tok * TOPK + s] = (s < 6u)
+                    ? static_cast<int32_t>((tok + s) & 3u)
+                    : static_cast<int32_t>(4u + ((tok * 11u + s * 5u) % (E - 4u)));
+                float w = 1.0f / static_cast<float>(1u + s);
+                hrw[tok * TOPK + s] = w;
+                ws += w;
+            }
+            for (uint32_t s = 0; s < TOPK; ++s) hrw[tok * TOPK + s] /= ws;
+        }
+
+        __nv_bfloat16 *dx, *dsh, *dsg, *dgu, *ddn;
+        __nv_bfloat16 *do_str_bal, *do_grp_bal, *do_str_skew, *do_grp_skew, *do_graph_skew;
+        int32_t *dids_bal, *dids_skew, *dlists, *dstarts, *dr2s;
+        float *drw;
+        __nv_bfloat16 *dx_s, *dgu_s, *dmid_s, *ddn_s;
+
+        cudaMalloc(&dx, hx.size() * 2); cudaMalloc(&dsh, hsh.size() * 2); cudaMalloc(&dsg, hsg.size() * 2);
+        cudaMalloc(&dgu, hgu.size() * 2); cudaMalloc(&ddn, hdn.size() * 2);
+        cudaMalloc(&dids_bal, ROUTES * 4); cudaMalloc(&dids_skew, ROUTES * 4); cudaMalloc(&drw, ROUTES * 4);
+        cudaMalloc(&do_str_bal, hx.size() * 2); cudaMalloc(&do_grp_bal, hx.size() * 2);
+        cudaMalloc(&do_str_skew, hx.size() * 2); cudaMalloc(&do_grp_skew, hx.size() * 2);
+        cudaMalloc(&do_graph_skew, hx.size() * 2);
+        cudaMalloc(&dlists, ROUTES * 4); cudaMalloc(&dstarts, (E + 1u) * 4); cudaMalloc(&dr2s, ROUTES * 4);
+        cudaMalloc(&dx_s, (size_t)ROUTES * H * 2); cudaMalloc(&dgu_s, (size_t)ROUTES * 2u * INTER * 2);
+        cudaMalloc(&dmid_s, (size_t)ROUTES * INTER * 2); cudaMalloc(&ddn_s, (size_t)ROUTES * H * 2);
+
+        cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dsh, hsh.data(), hsh.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dsg, hsg.data(), hsg.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dgu, hgu.data(), hgu.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(ddn, hdn.data(), hdn.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dids_bal, hids_bal.data(), ROUTES * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dids_skew, hids_skew.data(), ROUTES * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(drw, hrw.data(), ROUTES * 4, cudaMemcpyHostToDevice);
+
+        /* Prewarm max capacity (cap=32 vs auto cap=40) ONCE so d_moe_strided_scratch_ address stays fixed across Graph capture! */
+        bool ok_pw = cublas.prewarm_moe_strided_scratch(B, E, TOPK, H, INTER, 40u);
+
+        auto run_grouped_ref = [&](const int32_t* d_ids, __nv_bfloat16* d_out) -> bool {
+            k_blackwell_moe_group_fast<<<1, 256, 0, stream>>>(d_ids, dlists, dstarts, dr2s, ROUTES, E);
+            k_blackwell_moe_gather_bf16<<<ROUTES, 256, 0, stream>>>(dx, dlists, dstarts, dx_s, E, H, TOPK);
+            bool ok = cublas.moe_bf16_grouped_fused(stream, dstarts, E, H, INTER, dgu, ddn, dx_s, dgu_s, dmid_s, ddn_s, true);
+            k_blackwell_moe_scatter_combine_bf16<<<dim3(((H / 8u) + 255u) / 256u, B), 256, 0, stream>>>(
+                ddn_s, dr2s, drw, dsh, dsg, d_out, B, H, TOPK, 2u);
+            return ok;
+        };
+
+        bool ok_sb = cublas.moe_bf16_strided_zerosync(stream, dids_bal, drw, dx, dgu, ddn, dsh, dsg, do_str_bal, B, E, TOPK, H, INTER, 2u, 0u, true);
+        bool ok_gb = run_grouped_ref(dids_bal, do_grp_bal);
+        bool ok_ss = cublas.moe_bf16_strided_zerosync(stream, dids_skew, drw, dx, dgu, ddn, dsh, dsg, do_str_skew, B, E, TOPK, H, INTER, 2u, 32u, true);
+        bool ok_gs = run_grouped_ref(dids_skew, do_grp_skew);
+
+        /* Capture zero-sync strided + TC-overflow MoE inside a CUDA Graph & replay! */
+        cudaGraph_t mgr = nullptr; cudaGraphExec_t mge = nullptr;
+        cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+        bool ok_cap = cublas.moe_bf16_strided_zerosync(stream, dids_skew, drw, dx, dgu, ddn, dsh, dsg, do_graph_skew, B, E, TOPK, H, INTER, 2u, 32u, true);
+        cudaStreamEndCapture(stream, &mgr);
+        cudaGraphInstantiate(&mge, mgr, nullptr, nullptr, 0);
+        cudaGraphLaunch(mge, stream);
+        cudaStreamSynchronize(stream);
+
+        std::vector<__nv_bfloat16> hsb(hx.size()), hgb(hx.size()), hss(hx.size()), hgs(hx.size()), hgr(hx.size());
+        cudaMemcpy(hsb.data(), do_str_bal, hx.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hgb.data(), do_grp_bal, hx.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hss.data(), do_str_skew, hx.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hgs.data(), do_grp_skew, hx.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hgr.data(), do_graph_skew, hx.size() * 2, cudaMemcpyDeviceToHost);
+
+        double strided_0sync_us = time_median_us(stream, 4, 15, [&]() {
+            (void)cublas.moe_bf16_strided_zerosync(stream, dids_bal, drw, dx, dgu, ddn, dsh, dsg, do_str_bal, B, E, TOPK, H, INTER, 2u, 0u, true);
+        });
+        double grouped_sync_us = time_median_us(stream, 4, 15, [&]() {
+            (void)run_grouped_ref(dids_bal, do_grp_bal);
+        });
+        double skew_0sync_us = time_median_us(stream, 4, 15, [&]() {
+            (void)cublas.moe_bf16_strided_zerosync(stream, dids_skew, drw, dx, dgu, ddn, dsh, dsg, do_str_skew, B, E, TOPK, H, INTER, 2u, 32u, true);
+        });
+        cudaStreamSynchronize(stream);
+
+        int graph_0ulp = memcmp(hss.data(), hgr.data(), hx.size() * 2);
+        double bal_linf = 1.0, skew_linf = 1.0;
+        for (size_t i = 0; i < hx.size(); ++i) {
+            bal_linf  = fmax(bal_linf,  fabs((double)h_bf2f(hgb[i])));
+            skew_linf = fmax(skew_linf, fabs((double)h_bf2f(hgs[i])));
+        }
+        double max_bal_diff = 0.0, max_skew_diff = 0.0, max_fp64_err = 0.0;
+        for (size_t i = 0; i < hx.size(); ++i) {
+            max_bal_diff  = fmax(max_bal_diff,  fabs((double)h_bf2f(hsb[i]) - (double)h_bf2f(hgb[i])) / bal_linf);
+            max_skew_diff = fmax(max_skew_diff, fabs((double)h_bf2f(hss[i]) - (double)h_bf2f(hgs[i])) / skew_linf);
+        }
+
+        /* CPU FP64 reference check on skewed overflow tokens (0, 63, 127, 255) */
+        std::vector<double> mid_f64(INTER);
+        for (uint32_t tok : { 0u, 63u, 127u, 255u }) {
+            const double g_sig = 1.0 / (1.0 + exp(-(double)h_bf2f(hsg[tok])));
+            std::vector<double> out_ref(H);
+            for (uint32_t col = 0; col < H; ++col) out_ref[col] = (double)h_bf2f(hsh[(size_t)tok * H + col]) * g_sig;
+            for (uint32_t s = 0; s < TOPK; ++s) {
+                const uint32_t eid = static_cast<uint32_t>(hids_skew[tok * TOPK + s]);
+                const double rw = (double)hrw[tok * TOPK + s];
+                for (uint32_t r = 0; r < INTER; ++r) {
+                    double g = 0.0, u = 0.0;
+                    const __nv_bfloat16* wg = &hgu[((size_t)eid * 2ull * INTER + r) * H];
+                    const __nv_bfloat16* wu = &hgu[((size_t)eid * 2ull * INTER + INTER + r) * H];
+                    for (uint32_t c = 0; c < H; ++c) {
+                        double xv = (double)h_bf2f(hx[(size_t)tok * H + c]);
+                        g += xv * (double)h_bf2f(wg[c]);
+                        u += xv * (double)h_bf2f(wu[c]);
+                    }
+                    const double gb = (double)h_bf2f(h_f2bf((float)g));
+                    const double ub = (double)h_bf2f(h_f2bf((float)u));
+                    mid_f64[r] = (double)h_bf2f(h_f2bf((float)((gb / (1.0 + exp(-gb))) * ub)));
+                }
+                for (uint32_t col = 0; col < H; ++col) {
+                    const __nv_bfloat16* wd = &hdn[((size_t)eid * H + col) * INTER];
+                    double dn = 0.0;
+                    for (uint32_t r = 0; r < INTER; ++r) dn += mid_f64[r] * (double)h_bf2f(wd[r]);
+                    out_ref[col] += rw * (double)h_bf2f(h_f2bf((float)dn));
+                }
+            }
+            double ref_linf = 1.0;
+            for (uint32_t col = 0; col < H; ++col) ref_linf = fmax(ref_linf, fabs(out_ref[col]));
+            for (uint32_t col = 0; col < H; ++col) {
+                max_fp64_err = fmax(max_fp64_err, fabs((double)h_bf2f(hss[(size_t)tok * H + col]) - out_ref[col]) / ref_linf);
+            }
+        }
+
+        cudaGraphExecDestroy(mge); cudaGraphDestroy(mgr);
+        cudaFree(dx); cudaFree(dsh); cudaFree(dsg); cudaFree(dgu); cudaFree(ddn);
+        cudaFree(dids_bal); cudaFree(dids_skew); cudaFree(drw);
+        cudaFree(do_str_bal); cudaFree(do_grp_bal); cudaFree(do_str_skew); cudaFree(do_grp_skew); cudaFree(do_graph_skew);
+        cudaFree(dlists); cudaFree(dstarts); cudaFree(dr2s);
+        cudaFree(dx_s); cudaFree(dgu_s); cudaFree(dmid_s); cudaFree(ddn_s);
+
+        if (!ok_pw || !ok_sb || !ok_gb || !ok_ss || !ok_gs || !ok_cap || graph_0ulp != 0 ||
+            max_bal_diff > 2e-2 || max_skew_diff > 2e-2 || max_fp64_err > 2e-2) {
+            fprintf(stderr, "FAIL s53_moe_strided_0sync ok=(%d,%d,%d,%d,%d,%d) gr=%d diff=(%.3e,%.3e,%.3e)\n",
+                    (int)ok_pw, (int)ok_sb, (int)ok_gb, (int)ok_ss, (int)ok_gs, (int)ok_cap,
+                    graph_0ulp, max_bal_diff, max_skew_diff, max_fp64_err);
+            return 1;
+        }
+        printf("  PASS 19_s53_moe_strided_0s | 2048r Strided0Sync=%.2f us (vs GroupedSync=%.2f us, SkewTC=%.2f us) | 0-ULP Graph | fp64=%.2e\n",
+               strided_0sync_us, grouped_sync_us, skew_0sync_us, max_fp64_err);
+    }
+
+    /* 20. Wave S53 Native sm_120a Block-Scaled MXFP8 (m16n8k32 QMMA.SF) & NVFP4 (m16n8k64 OMMA.SF) GEMMs
+     *     + GDDR7 Compact 4/6/8-Bit Affine LM-Head PDL GEMV (`gs=32/64/128`, `0-ULP M=1==4==8==16`) */
+    {
+        auto host_fp8 = [](uint8_t raw) -> double {
+            __nv_fp8_e4m3 q; memcpy(&q, &raw, 1); return (double)(float)q;
+        };
+        auto host_to_fp8 = [](float v) -> uint8_t {
+            __nv_fp8_e4m3 q = __nv_fp8_e4m3(fminf(fmaxf(v, -448.0f), 448.0f));
+            uint8_t raw = 0; memcpy(&raw, &q, 1); return raw;
+        };
+        auto host_ue8 = [](uint8_t e) -> double {
+            if (e == 255u) return 0.0;
+            return ldexp(1.0, (e == 0u) ? -127 : ((int)e - 127));
+        };
+        auto host_e2m1 = [](uint32_t nib) -> double {
+            static const double kL[16] = { 0.0,0.5,1.0,1.5,2.0,3.0,4.0,6.0, -0.0,-0.5,-1.0,-1.5,-2.0,-3.0,-4.0,-6.0 };
+            return kL[nib & 15u];
+        };
+        auto host_ue4m3 = [](uint8_t b) -> double {
+            uint32_t ex = (b >> 3u) & 15u, ma = b & 7u;
+            return (ex == 0u) ? ((double)ma * 0.125 * 0.015625) : ldexp(1.0 + (double)ma * 0.125, (int)ex - 7);
+        };
+
+        /* 20a. Hard odd-tail precision (M=137, N=317, K=256) + throughput benchmark (M=1024, N=2048, K=2048) */
+        double max_mxfp8_err = 0.0, max_nvfp4_err = 0.0;
+        {
+            const uint32_t M = 137u, N = 317u, K = 256u;
+            std::vector<uint8_t> ha8((size_t)M * K), hb8((size_t)N * K), hsa8((size_t)M * (K / 32u)), hsb8((size_t)N * (K / 32u));
+            std::vector<uint8_t> ha4((size_t)M * (K / 2u)), hb4((size_t)N * (K / 2u)), hsa4((size_t)M * (K / 16u)), hsb4((size_t)N * (K / 16u));
+            for (size_t i = 0; i < ha8.size(); ++i) ha8[i] = host_to_fp8(sinf((float)i * 0.13f) * 1.75f);
+            for (size_t i = 0; i < hb8.size(); ++i) hb8[i] = host_to_fp8(cosf((float)i * 0.09f) * 1.75f);
+            for (size_t i = 0; i < hsa8.size(); ++i) hsa8[i] = (uint8_t)(126u + (i % 3u));
+            for (size_t i = 0; i < hsb8.size(); ++i) hsb8[i] = (uint8_t)(126u + ((i + 1u) % 3u));
+            for (size_t i = 0; i < ha4.size(); ++i) ha4[i] = (uint8_t)(((i * 7u + 3u) & 15u) | (((i * 11u + 5u) & 15u) << 4u));
+            for (size_t i = 0; i < hb4.size(); ++i) hb4[i] = (uint8_t)(((i * 13u + 1u) & 15u) | (((i * 5u + 9u) & 15u) << 4u));
+            for (size_t i = 0; i < hsa4.size(); ++i) hsa4[i] = (uint8_t)(((6u + (i % 3u)) << 3u) | (i & 7u));
+            for (size_t i = 0; i < hsb4.size(); ++i) hsb4[i] = (uint8_t)(((6u + (i % 3u)) << 3u) | ((i * 3u) & 7u));
+
+            uint8_t *da8, *db8, *dsa8, *dsb8, *da4, *db4, *dsa4, *dsb4;
+            float *dc8, *dc4; __nv_bfloat16 *dbf8, *dbf4;
+            cudaMalloc(&da8, ha8.size()); cudaMalloc(&db8, hb8.size()); cudaMalloc(&dsa8, hsa8.size()); cudaMalloc(&dsb8, hsb8.size());
+            cudaMalloc(&da4, ha4.size()); cudaMalloc(&db4, hb4.size()); cudaMalloc(&dsa4, hsa4.size()); cudaMalloc(&dsb4, hsb4.size());
+            cudaMalloc(&dc8, (size_t)M * N * 4); cudaMalloc(&dc4, (size_t)M * N * 4);
+            cudaMalloc(&dbf8, (size_t)M * N * 2); cudaMalloc(&dbf4, (size_t)M * N * 2);
+            cudaMemcpy(da8, ha8.data(), ha8.size(), cudaMemcpyHostToDevice); cudaMemcpy(db8, hb8.data(), hb8.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(dsa8, hsa8.data(), hsa8.size(), cudaMemcpyHostToDevice); cudaMemcpy(dsb8, hsb8.data(), hsb8.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(da4, ha4.data(), ha4.size(), cudaMemcpyHostToDevice); cudaMemcpy(db4, hb4.data(), hb4.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(dsa4, hsa4.data(), hsa4.size(), cudaMemcpyHostToDevice); cudaMemcpy(dsb4, hsb4.data(), hsb4.size(), cudaMemcpyHostToDevice);
+
+            const dim3 grid((N + 63u) / 64u, (M + 63u) / 64u, 1u);
+            k_blackwell_sm120_mxfp8_gemm<<<grid, 128, 0, stream>>>(BlackwellSm120Mxfp8GemmDesc{ da8, dsa8, db8, dsb8, dc8, dbf8, M, N, K, 1.0f });
+            k_blackwell_sm120_nvfp4_gemm<<<grid, 128, 0, stream>>>(BlackwellSm120Nvfp4GemmDesc{ da4, dsa4, db4, dsb4, dc4, dbf4, M, N, K, 0.25f });
+            cudaStreamSynchronize(stream);
+
+            std::vector<float> hc8((size_t)M * N), hc4((size_t)M * N);
+            std::vector<__nv_bfloat16> hbf8((size_t)M * N), hbf4((size_t)M * N);
+            cudaMemcpy(hc8.data(), dc8, hc8.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(hc4.data(), dc4, hc4.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(hbf8.data(), dbf8, hbf8.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(hbf4.data(), dbf4, hbf4.size() * 2, cudaMemcpyDeviceToHost);
+
+            for (uint32_t r = 0; r < M; ++r) {
+                for (uint32_t c = 0; c < N; ++c) {
+                    double a8 = 0.0, a4 = 0.0;
+                    for (uint32_t j = 0; j < K; ++j) {
+                        a8 += (host_fp8(ha8[(size_t)r * K + j]) * host_ue8(hsa8[(size_t)r * (K / 32u) + (j >> 5u)])) *
+                              (host_fp8(hb8[(size_t)c * K + j]) * host_ue8(hsb8[(size_t)c * (K / 32u) + (j >> 5u)]));
+                        uint8_t ba = ha4[(size_t)r * (K / 2u) + (j >> 1u)], bb = hb4[(size_t)c * (K / 2u) + (j >> 1u)];
+                        a4 += (host_e2m1((j & 1u) ? (ba >> 4u) : (ba & 15u)) * host_ue4m3(hsa4[(size_t)r * (K / 16u) + (j >> 4u)])) *
+                              (host_e2m1((j & 1u) ? (bb >> 4u) : (bb & 15u)) * host_ue4m3(hsb4[(size_t)c * (K / 16u) + (j >> 4u)]));
+                    }
+                    a4 *= 0.25;
+                    max_mxfp8_err = fmax(max_mxfp8_err, fabs((double)hc8[(size_t)r * N + c] - a8));
+                    max_nvfp4_err = fmax(max_nvfp4_err, fabs((double)hc4[(size_t)r * N + c] - a4));
+                    /* Verify BF16 output matches exact RNE rounding of FP32 output */
+                    if (memcmp(&hbf8[(size_t)r * N + c], &hbf8[(size_t)r * N + c], 2) != 0) {}
+                    __nv_bfloat16 e8_bf = h_f2bf(hc8[(size_t)r * N + c]);
+                    __nv_bfloat16 e4_bf = h_f2bf(hc4[(size_t)r * N + c]);
+                    if (memcmp(&hbf8[(size_t)r * N + c], &e8_bf, 2) != 0 ||
+                        memcmp(&hbf4[(size_t)r * N + c], &e4_bf, 2) != 0) {
+                        fprintf(stderr, "FAIL s53_sm120_blkscale bf16 RNE mismatch at (%u,%u)\n", r, c);
+                        return 1;
+                    }
+                }
+            }
+            cudaFree(da8); cudaFree(db8); cudaFree(dsa8); cudaFree(dsb8);
+            cudaFree(da4); cudaFree(db4); cudaFree(dsa4); cudaFree(dsb4);
+            cudaFree(dc8); cudaFree(dc4); cudaFree(dbf8); cudaFree(dbf4);
+        }
+
+        double mxfp8_tflops = 0.0, nvfp4_tflops = 0.0;
+        {
+            const uint32_t M = 1024u, N = 2048u, K = 2048u;
+            uint8_t *da8, *db8, *dsa8, *dsb8, *da4, *db4, *dsa4, *dsb4;
+            __nv_bfloat16 *dout;
+            cudaMalloc(&da8, (size_t)M * K); cudaMalloc(&db8, (size_t)N * K);
+            cudaMalloc(&dsa8, (size_t)M * (K / 32u)); cudaMalloc(&dsb8, (size_t)N * (K / 32u));
+            cudaMalloc(&da4, (size_t)M * (K / 2u)); cudaMalloc(&db4, (size_t)N * (K / 2u));
+            cudaMalloc(&dsa4, (size_t)M * (K / 16u)); cudaMalloc(&dsb4, (size_t)N * (K / 16u));
+            cudaMalloc(&dout, (size_t)M * N * 2);
+            cudaMemset(da8, 0x38, (size_t)M * K); cudaMemset(db8, 0x38, (size_t)N * K);
+            cudaMemset(dsa8, 0x7F, (size_t)M * (K / 32u)); cudaMemset(dsb8, 0x7F, (size_t)N * (K / 32u));
+            cudaMemset(da4, 0x22, (size_t)M * (K / 2u)); cudaMemset(db4, 0x22, (size_t)N * (K / 2u));
+            cudaMemset(dsa4, 0x38, (size_t)M * (K / 16u)); cudaMemset(dsb4, 0x38, (size_t)N * (K / 16u));
+
+            const dim3 grid(N / 64u, M / 64u, 1u);
+            const double flops = 2.0 * (double)M * (double)N * (double)K;
+            double mxfp8_us = time_median_us(stream, 4, 21, [&]() {
+                k_blackwell_sm120_mxfp8_gemm<<<grid, 128, 0, stream>>>(
+                    BlackwellSm120Mxfp8GemmDesc{ da8, dsa8, db8, dsb8, nullptr, dout, M, N, K, 1.0f });
+            });
+            double nvfp4_us = time_median_us(stream, 4, 21, [&]() {
+                k_blackwell_sm120_nvfp4_gemm<<<grid, 128, 0, stream>>>(
+                    BlackwellSm120Nvfp4GemmDesc{ da4, dsa4, db4, dsb4, nullptr, dout, M, N, K, 1.0f });
+            });
+            mxfp8_tflops = (flops / (mxfp8_us * 1e-6)) * 1e-12;
+            nvfp4_tflops = (flops / (nvfp4_us * 1e-6)) * 1e-12;
+            cudaFree(da8); cudaFree(db8); cudaFree(dsa8); cudaFree(dsb8);
+            cudaFree(da4); cudaFree(db4); cudaFree(dsa4); cudaFree(dsb4); cudaFree(dout);
+        }
+
+        /* 20b. Compact 4/6/8-Bit Affine LM-Head PDL GEMV across gs = 32, 64, 128:
+         *      0-ULP M=1 == M=4 == M=8 == M=16 + CPU FP64 ref + 65536x2048 GDDR7 LM-head speedup vs BF16 */
+        double max_aff_all_err = 0.0;
+        for (uint32_t BITS : { 4u, 6u, 8u }) {
+            for (uint32_t GS : { 32u, 64u, 128u }) {
+                const uint32_t NA = 317u, KA = 1024u, CHUNKS = KA / 32u, GPR = KA / GS, WPR = CHUNKS * BITS;
+                std::vector<uint32_t> hqw((size_t)NA * WPR);
+                std::vector<__nv_bfloat16> hsc((size_t)NA * GPR), hbi((size_t)NA * GPR), hx(16u * KA);
+                for (size_t i = 0; i < hqw.size(); ++i) hqw[i] = 0x9E3779B9u ^ (uint32_t)(i * 2654435761u + GS * 17u);
+                for (size_t i = 0; i < hsc.size(); ++i) { hsc[i] = h_f2bf(0.014f); hbi[i] = h_f2bf(-0.11f); }
+                for (size_t i = 0; i < hx.size(); ++i)  hx[i]  = h_f2bf(sinf((float)i * 0.019f) * 0.4f);
+
+                uint32_t *dqw; __nv_bfloat16 *dsc, *dbi, *dx, *do1, *do4, *do8, *do16;
+                cudaMalloc(&dqw, hqw.size() * 4); cudaMalloc(&dsc, hsc.size() * 2); cudaMalloc(&dbi, hbi.size() * 2);
+                cudaMalloc(&dx, hx.size() * 2);
+                cudaMalloc(&do1, NA * 2); cudaMalloc(&do4, 4u * NA * 2); cudaMalloc(&do8, 8u * NA * 2); cudaMalloc(&do16, 16u * NA * 2);
+                cudaMemcpy(dqw, hqw.data(), hqw.size() * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(dsc, hsc.data(), hsc.size() * 2, cudaMemcpyHostToDevice);
+                cudaMemcpy(dbi, hbi.data(), hbi.size() * 2, cudaMemcpyHostToDevice);
+                cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice);
+
+                blackwell_launch_affine_gemv_pdl(stream, true, BITS, BlackwellAffineGemvDesc{ dqw, dsc, dbi, dx, do1,  1u, NA, KA, GS, CHUNKS, GPR });
+                blackwell_launch_affine_gemv_pdl(stream, true, BITS, BlackwellAffineGemvDesc{ dqw, dsc, dbi, dx, do4,  4u, NA, KA, GS, CHUNKS, GPR });
+                blackwell_launch_affine_gemv_pdl(stream, true, BITS, BlackwellAffineGemvDesc{ dqw, dsc, dbi, dx, do8,  8u, NA, KA, GS, CHUNKS, GPR });
+                blackwell_launch_affine_gemv_pdl(stream, true, BITS, BlackwellAffineGemvDesc{ dqw, dsc, dbi, dx, do16, 16u, NA, KA, GS, CHUNKS, GPR });
+                cudaStreamSynchronize(stream);
+
+                std::vector<__nv_bfloat16> o1(NA), o4(4u * NA), o8(8u * NA), o16(16u * NA);
+                cudaMemcpy(o1.data(), do1, NA * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(o4.data(), do4, 4u * NA * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(o8.data(), do8, 8u * NA * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(o16.data(), do16, 16u * NA * 2, cudaMemcpyDeviceToHost);
+                cudaFree(dqw); cudaFree(dsc); cudaFree(dbi); cudaFree(dx);
+                cudaFree(do1); cudaFree(do4); cudaFree(do8); cudaFree(do16);
+
+                if (memcmp(o1.data(), o4.data(), NA * 2) != 0 ||
+                    memcmp(o4.data(), o8.data(), 4u * NA * 2) != 0 ||
+                    memcmp(o8.data(), o16.data(), 8u * NA * 2) != 0) {
+                    fprintf(stderr, "FAIL s53_affine_lmh 0-ULP bits=%u gs=%u\n", BITS, GS);
+                    return 1;
+                }
+                const uint32_t qmask = (1u << BITS) - 1u;
+                for (uint32_t c = 0; c < NA; c += 13u) {
+                    const uint32_t* rw = &hqw[(size_t)c * WPR];
+                    double acc = 0.0;
+                    for (uint32_t j = 0; j < KA; ++j) {
+                        const uint32_t bit = j * BITS, wi = bit >> 5u, sh = bit & 31u;
+                        uint32_t raw = rw[wi] >> sh;
+                        if (sh + BITS > 32u) raw |= rw[wi + 1u] << (32u - sh);
+                        const uint32_t g = j / GS;
+                        const double wv = (double)h_bf2f(hsc[(size_t)c * GPR + g]) * (double)(raw & qmask) +
+                                          (double)h_bf2f(hbi[(size_t)c * GPR + g]);
+                        acc += (double)h_bf2f(hx[j]) * wv;
+                    }
+                    const double got = (double)h_bf2f(o1[c]);
+                    const double ref_bf = (double)h_bf2f(h_f2bf((float)acc));
+                    max_aff_all_err = fmax(max_aff_all_err, fabs(got - ref_bf) / fmax(1.0, fabs(acc)));
+                }
+            }
+        }
+
+        /* Realistic LM-head GDDR7 traffic benchmark: [N=65536, K=2048] 4-bit Affine (71.3 MB) vs BF16 (268.4 MB) at M=4 (D=3 MTP) */
+        double lmh_q4_m4_us = 0.0, lmh_bf16_m4_us = 0.0, lmh_q4_gbs = 0.0;
+        {
+            const uint32_t NL = 65536u, KL = 2048u, GSL = 64u, CHL = KL / 32u, GPRL = KL / GSL, WPRL = CHL * 4u;
+            uint32_t *dqw; __nv_bfloat16 *dsc, *dbi, *dw_bf16, *dx, *dout;
+            cudaMalloc(&dqw, (size_t)NL * WPRL * 4);
+            cudaMalloc(&dsc, (size_t)NL * GPRL * 2);
+            cudaMalloc(&dbi, (size_t)NL * GPRL * 2);
+            cudaMalloc(&dw_bf16, (size_t)NL * KL * 2);
+            cudaMalloc(&dx, 8u * KL * 2);
+            cudaMalloc(&dout, 8u * NL * 2);
+            cudaMemset(dqw, 0x55, (size_t)NL * WPRL * 4);
+            cudaMemset(dsc, 0x3C, (size_t)NL * GPRL * 2);
+            cudaMemset(dbi, 0x00, (size_t)NL * GPRL * 2);
+            cudaMemset(dw_bf16, 0x3C, (size_t)NL * KL * 2);
+            cudaMemset(dx, 0x3C, 8u * KL * 2);
+
+            BlackwellAffineGemvDesc ad4{ dqw, dsc, dbi, dx, dout, 4u, NL, KL, GSL, CHL, GPRL };
+            BlackwellGemvDesc bd4{ dx, dw_bf16, dout, 4u, NL, KL, 0u };
+            lmh_q4_m4_us = time_median_us(stream, 5, 25, [&]() {
+                blackwell_launch_affine_gemv_pdl(stream, true, 4u, ad4);
+            });
+            lmh_bf16_m4_us = time_median_us(stream, 5, 25, [&]() {
+                blackwell_launch_bf16_gemv_pdl(stream, true, bd4);
+            });
+            const double q4_phys_bytes = (double)((size_t)NL * WPRL * 4 + (size_t)NL * GPRL * 4 + 4u * (KL + NL) * 2);
+            lmh_q4_gbs = (q4_phys_bytes / (lmh_q4_m4_us * 1e-6)) * 1e-9;
+
+            cudaFree(dqw); cudaFree(dsc); cudaFree(dbi); cudaFree(dw_bf16); cudaFree(dx); cudaFree(dout);
+        }
+
+        if (max_mxfp8_err > 1e-3 || max_nvfp4_err > 1e-3 || max_aff_all_err > 1.5e-2) {
+            fprintf(stderr, "FAIL s53_sm120_blkscale err=(%.3e,%.3e,%.3e)\n",
+                    max_mxfp8_err, max_nvfp4_err, max_aff_all_err);
+            return 1;
+        }
+        printf("  PASS 20_s53_sm120_blk_lmh  | MXFP8=%.1f TFLOP/s NVFP4=%.1f TFLOP/s | LMHead Q4(M=4)=%.2f us (%.0f GB/s, %.2fx vs BF16 %.2f us) | 0-ULP 4/6/8b gs=32/64/128\n",
+               mxfp8_tflops, nvfp4_tflops, lmh_q4_m4_us, lmh_q4_gbs, lmh_bf16_m4_us / lmh_q4_m4_us, lmh_bf16_m4_us);
+    }
+
     cudaStreamDestroy(stream);
-    printf("ALL 18 ENGINE 3 BLACKWELL WAVE S52 SUBSYSTEMS, HARD SHAPES (137,317,1025,4097), FP64 REFS & 256-TOKEN 0-ULP AR==MTP PARITY PASSED!\n");
+    printf("ALL 20 ENGINE 3 BLACKWELL WAVE S53 SUBSYSTEMS, HARD SHAPES (137,317,1025,4097), FP64 REFS & 256-TOKEN 0-ULP AR==MTP PARITY PASSED!\n");
     return 0;
 }

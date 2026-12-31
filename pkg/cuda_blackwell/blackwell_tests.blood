@@ -137,9 +137,16 @@ priv fn verify_zero_alloc_b300_moe_and_gdn_planners() {
     // Zero-Sync Path A extends all the way to B=128 x top_k=8 = 1024 routes!
     assert plan_blackwell_routed_moe(.DgxStationGb300, 1, 8, 256) == .PathAZeroSyncPlan8
     assert plan_blackwell_routed_moe(.DgxStationGb300, 128, 8, 256) == .PathAZeroSyncPlan8
-    // Beyond 1024 routes / 128 tokens, B300 dispatches CUDA 13.3 BF16-output cublasGemmGroupedBatchedEx
-    assert plan_blackwell_routed_moe(.HgxB300, 129, 8, 256) == .PathBGroupedGemmTcgen05
-    assert plan_blackwell_routed_moe(.RtxPro6000, 129, 8, 256) == .PathBWorkstationTiledMma
+    assert plan_blackwell_routed_moe(.RtxPro6000, 128, 8, 256) == .PathAZeroSyncPlan8
+    // Beyond 1024 routes / 128 tokens (E <= 2048), BOTH GB300/B300 and RTX PRO 6000 dispatch
+    // Wave S53 zero-host-sync strided cuBLAS + m16n8k16 Tensor-Core overflow!
+    assert plan_blackwell_routed_moe(.DgxStationGb300, 129, 8, 256) == .PathBStridedZeroSyncTcOverflow
+    assert plan_blackwell_routed_moe(.HgxB300, 129, 8, 256) == .PathBStridedZeroSyncTcOverflow
+    assert plan_blackwell_routed_moe(.RtxPro6000, 129, 8, 256) == .PathBStridedZeroSyncTcOverflow
+    assert plan_blackwell_routed_moe(.RtxPro6000, 256, 8, 512) == .PathBStridedZeroSyncTcOverflow
+    // Fallback beyond E > 2048 experts
+    assert plan_blackwell_routed_moe(.HgxB300, 129, 8, 4096) == .PathBGroupedGemmTcgen05
+    assert plan_blackwell_routed_moe(.RtxPro6000, 129, 8, 4096) == .PathBWorkstationTiledMma
 
     assert plan_blackwell_gdn_dispatch(1) == .RecurrentSingleStep
     assert plan_blackwell_gdn_dispatch(64) == .Chunked4WarpBv16
@@ -241,23 +248,84 @@ test "wave s52 gb300 decode collapse and prefill ceiling planners run with zero 
     verify_zero_alloc_wave_s52_gb300_planners()
 }
 
-test "wave s52 blackwell ffi verification entry points execute cleanly on any host" {
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn verify_zero_alloc_wave_s53_rtx_pro_6000_planners() {
+    // 1. Live RTX PRO 6000 Blackwell hardware facts (188 SMs, 95.03 GiB ECC GDDR7 @ 1,792 GB/s, 128 MiB L2)
+    let rtx_prof = bloodengine.core.silicon_profile(.RtxPro6000Blackwell)
+    assert rtx_prof.compute_units == 188
+    assert !rtx_prof.unified_memory
+    assert rtx_prof.vram_gib > 95.0 && rtx_prof.vram_gib <= 96.0
+    assert rtx_prof.peak_bw_gb_s == 1792.0
+    assert rtx_prof.l2_or_slc_mib == 128
+
+    // 2. Workstation >= 48 GiB sm_120 (95.03 GiB = 102,036,537,344 B) vs < 48 GiB consumer sm_120
+    assert classify_sku_with_vram(12, 0, false, 1, 102_036_537_344u64) == .Some(.RtxPro6000)
+    assert classify_sku_with_vram(12, 0, false, 2, 48u64 * 1024u64 * 1024u64 * 1024u64) == .Some(.RtxPro6000)
+    assert classify_sku_with_vram(12, 0, false, 1, 32u64 * 1024u64 * 1024u64 * 1024u64) == .None
+    assert classify_sku_with_vram(12, 0, false, 1, 16u64 * 1024u64 * 1024u64 * 1024u64) == .None
+    assert classify_sku_with_vram(12, 0, false, 1, 0u64) == .Some(.RtxPro6000)
+    assert classify_sku(12, 0, false, 1) == .Some(.RtxPro6000)
+
+    // 3. Compact 4/6/8-bit Affine LM head retained on RTX PRO 6000 GDDR7 (saving 2.46-3.9x bytes across D=3 MTP!)
+    //    with strict Law-7 AR(M=1 Graph) == MTP(M=4 Eager) invariance!
+    let rtx_ar = plan_blackwell_decode_dispatch(.RtxPro6000, BlackwellDecodeShape {
+        q_len: 1,
+        kv_seq_len: 2053,
+        has_mhc: true,
+        has_moe: true,
+        is_capturing_cuda_graph: true,
+    })
+    let rtx_mtp = plan_blackwell_decode_dispatch(.RtxPro6000, BlackwellDecodeShape {
+        q_len: 4,
+        kv_seq_len: 2053,
+        has_mhc: true,
+        has_moe: true,
+        is_capturing_cuda_graph: false,
+    })
+    assert rtx_ar == rtx_mtp
+    assert rtx_ar.keep_compact_affine_lm_head
+
+    let gb300_ar = plan_blackwell_decode_dispatch(.DgxStationGb300, BlackwellDecodeShape {
+        q_len: 1,
+        kv_seq_len: 2053,
+        has_mhc: true,
+        has_moe: true,
+        is_capturing_cuda_graph: true,
+    })
+    assert !gb300_ar.keep_compact_affine_lm_head
+}
+
+test "wave s53 rtx pro 6000 vram-aware sku classifier and compact gddr7 lm-head planner run zero-alloc" {
+    verify_zero_alloc_wave_s53_rtx_pro_6000_planners()
+}
+
+test "wave s52 and s53 blackwell ffi verification entry points execute cleanly on any host" {
     provide { BlackwellSys } {
         let p_gemv = verify_gemv_split5(0, 4, 317, 1025)
         let p_moe  = verify_decode_collapse(0, 4, 317, 64, 4)
         let p_gdn  = verify_gdn_wy_tc(0, 137, 2, 4, 117)
         let p_ple  = verify_ple_vram(0, 137, 5, 4)
+        let p_str  = verify_moe_strided_zerosync(0, 64, 256, 16, 4)
+        let p_blk  = verify_sm120_blockscale(0, 69, 133, 128)
 
         assert p_gemv.status == 0 || p_gemv.status == -1
         assert p_moe.status == 0 || p_moe.status == -1
         assert p_gdn.status == 0 || p_gdn.status == -1
         assert p_ple.status == 0 || p_ple.status == -1
+        assert p_str.status == 0 || p_str.status == -1
+        assert p_blk.status == 0 || p_blk.status == -1
 
         if p_gemv.status == 0 {
             assert p_gemv.max_abs_err < 0.05
         }
         if p_ple.status == 0 {
             assert p_ple.max_abs_err == 0.0
+        }
+        if p_str.status == 0 {
+            assert p_str.max_abs_err < 0.05
+        }
+        if p_blk.status == 0 {
+            assert p_blk.max_abs_err < 0.01
         }
     }
 }

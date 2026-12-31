@@ -224,6 +224,18 @@ int32_t be_blackwell_ple_vram_verify(
     return call_u4_verify("be_cuda_blackwell_ple_vram_verify", device_index, n_tokens, ngram_n, heads, out_probe);
 }
 
+int32_t be_blackwell_moe_strided_zerosync_verify(
+    uint32_t device_index, uint32_t tokens, uint32_t hidden, uint32_t experts, uint32_t top_k, be_kernel_probe_t *out_probe)
+{
+    return call_u5_verify("be_cuda_blackwell_moe_strided_zerosync_verify", device_index, tokens, hidden, experts, top_k, out_probe);
+}
+
+int32_t be_blackwell_sm120_blockscale_verify(
+    uint32_t device_index, uint32_t m, uint32_t n, uint32_t k, be_kernel_probe_t *out_probe)
+{
+    return call_u4_verify("be_cuda_blackwell_sm120_blockscale_verify", device_index, m, n, k, out_probe);
+}
+
 #else
 
 int32_t be_blackwell_probe_index(uint32_t device_index, be_device_info_t *out_info) {
@@ -277,6 +289,22 @@ int32_t be_blackwell_ple_vram_verify(
     uint32_t device_index, uint32_t n_tokens, uint32_t ngram_n, uint32_t heads, be_kernel_probe_t *out_probe)
 {
     (void)device_index; (void)n_tokens; (void)ngram_n; (void)heads;
+    if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
+    return BE_ERR_UNAVAILABLE;
+}
+
+int32_t be_blackwell_moe_strided_zerosync_verify(
+    uint32_t device_index, uint32_t tokens, uint32_t hidden, uint32_t experts, uint32_t top_k, be_kernel_probe_t *out_probe)
+{
+    (void)device_index; (void)tokens; (void)hidden; (void)experts; (void)top_k;
+    if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
+    return BE_ERR_UNAVAILABLE;
+}
+
+int32_t be_blackwell_sm120_blockscale_verify(
+    uint32_t device_index, uint32_t m, uint32_t n, uint32_t k, be_kernel_probe_t *out_probe)
+{
+    (void)device_index; (void)m; (void)n; (void)k;
     if (out_probe) { memset(out_probe, 0, sizeof(*out_probe)); out_probe->status = BE_ERR_UNAVAILABLE; }
     return BE_ERR_UNAVAILABLE;
 }

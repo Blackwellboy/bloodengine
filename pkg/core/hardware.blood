@@ -135,21 +135,22 @@ pub fn silicon_profile(target: HardwareTarget) -> SiliconProfile {
             l2_or_slc_mib: 126,
             dispatch_barrier_us: 2.0,
         },
+        // NVIDIA RTX PRO 6000 Blackwell (sm_120a, 188 SMs, 95.03 GiB visible / 96 GB physical ECC GDDR7 @ 1,792 GB/s, 128.0 MiB L2)
         .RtxPro6000Blackwell => SiliconProfile {
             target: .RtxPro6000Blackwell,
             backend: .CudaBlackwell,
             compute_units: 188,
             unified_memory: false,
-            vram_gib: 96.0,
+            vram_gib: 95.03,
             host_ram_gib: 256.0,
             peak_bw_gb_s: 1792.0,
-            eff_bw_gb_s: 1540.0,
+            eff_bw_gb_s: 1580.0,
             bf16_tflops: 420.0,
             fp8_tflops: 840.0,
             fp4_tflops: 1680.0,
             smem_or_tg_kib: 99,
             l2_or_slc_mib: 128,
-            dispatch_barrier_us: 2.5,
+            dispatch_barrier_us: 2.0,
         },
     }
 }

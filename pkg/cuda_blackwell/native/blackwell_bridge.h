@@ -55,6 +55,23 @@ int32_t be_blackwell_ple_vram_verify(
     be_kernel_probe_t *out_probe
 );
 
+int32_t be_blackwell_moe_strided_zerosync_verify(
+    uint32_t device_index,
+    uint32_t tokens,
+    uint32_t hidden,
+    uint32_t experts,
+    uint32_t top_k,
+    be_kernel_probe_t *out_probe
+);
+
+int32_t be_blackwell_sm120_blockscale_verify(
+    uint32_t device_index,
+    uint32_t m,
+    uint32_t n,
+    uint32_t k,
+    be_kernel_probe_t *out_probe
+);
+
 #ifdef __cplusplus
 }
 #endif
