@@ -393,8 +393,8 @@ struct TensorStore {
     mutable DioSliceCache dio;
     mutable std::unordered_map<std::string, TensorEntry> map;
     mutable std::string indexed_dir;
-    mutable std::shared_ptr<TensorStore> unindexed;
-    mutable bool left_out_added = false;
+    /* Tensors of files that the index leaves out: missing shards, other files, old copies. */
+    mutable std::vector<std::unordered_map<std::string, TensorEntry>> unindexed;
     std::map<std::string, std::string> gguf_str_kv;
     std::map<std::string, uint64_t>    gguf_u64_kv;
     std::map<std::string, double>      gguf_f64_kv;
@@ -449,64 +449,109 @@ struct TensorStore {
         return scan_safetensors_dir(dir);
     }
 
-    // Tensors in files that the index may have left out. An unreadable leftover is skipped alone.
-    const std::unordered_map<std::string, TensorEntry>& unindexed_tensors() const {
-        if (!unindexed) {
-            unindexed = std::make_shared<TensorStore>();
-            for (const auto& name : list_safetensors(indexed_dir))
-                if (!unindexed->index_safetensors_files(indexed_dir, {name}, nullptr))
-                    fprintf(stderr, "Spark: cannot read %s, skipping it\n", name.c_str());
+    // Read the files that the index leaves out. Shards of the indexed set come before other names,
+    // and files that repeat an indexed tensor are old copies. An unreadable file is skipped alone.
+    void read_unindexed() const {
+        if (!unindexed.empty()) return;
+        unindexed.resize(3);
+        std::set<std::string> indexed;
+        for (const auto& kv : map) indexed.insert(kv.second.file.substr(indexed_dir.size() + 1));
+        for (const auto& name : list_safetensors(indexed_dir)) {
+            if (indexed.count(name)) continue;
+            TensorStore file;
+            if (!file.index_safetensors_files(indexed_dir, {name}, nullptr)) {
+                fprintf(stderr, "Spark: cannot read %s, skipping it\n", name.c_str());
+                continue;
+            }
+            size_t rank = 1;
+            for (const auto& known : indexed) {
+                const size_t of = known.rfind("-of-"), number = known.rfind('-', of - 1);
+                if (of == std::string::npos || of == 0 || number == std::string::npos) continue;
+                if (name.size() == known.size() && !name.compare(0, number, known, 0, number) &&
+                    !name.compare(of, std::string::npos, known, of, std::string::npos)) rank = 0;
+            }
+            for (const auto& kv : file.map) if (has(kv.first)) { rank = 2; break; }
+            for (const auto& kv : file.map) unindexed[rank][kv.first] = kv.second;
         }
-        return unindexed->map;
     }
 
-    void add_unindexed(const std::vector<std::string>& names) const {
-        for (const auto& name : names) map.emplace(name, unindexed->map.at(name));
-        if (!names.empty()) fprintf(stderr, "Spark: incomplete model.safetensors.index.json, found %s (%zu tensors) by scanning directory\n",
-                                    names[0].c_str(), names.size());
+    void add_unindexed(const std::map<std::string, TensorEntry>& found) const {
+        for (const auto& kv : found) map.insert(kv);
+        if (!found.empty()) fprintf(stderr, "Spark: incomplete model.safetensors.index.json, found %s (%zu tensors) by scanning directory\n",
+                                    found.begin()->first.c_str(), found.size());
     }
 
-    // Look for one weight that the index leaves out.
+    // Look for one weight that the index leaves out, in old copies last.
     void find_unindexed(const std::string& prefix) const {
         if (indexed_dir.empty()) return;
-        std::vector<std::string> names;
-        for (const auto& kv : unindexed_tensors())
-            if (!kv.first.compare(0, prefix.size(), prefix) && !has(kv.first)) names.push_back(kv.first);
-        add_unindexed(names);
+        read_unindexed();
+        std::map<std::string, TensorEntry> found;
+        for (size_t rank = 0; rank < unindexed.size() && found.empty(); ++rank)
+            for (const auto& kv : unindexed[rank])
+                if (!kv.first.compare(0, prefix.size(), prefix) && !has(kv.first)) found.insert(kv);
+        add_unindexed(found);
     }
 
-    // Add whole files that the index leaves out. A file which repeats an indexed tensor
-    // is an old copy, and so is a module that the index has in fused or separate form.
+    // The projection or norm that a tensor holds, under one name for every spelling the loader knows.
+    // `spelling` tells those apart, where a layer's experts count as one. `module` is the full name.
+    static std::vector<std::string> projections(const std::string& tensor, std::string& spelling, std::string& module) {
+        static const char* const codecs[] = {".weight", ".qweight", ".weight_packed", "._weight_qdata", ".trellis", ".tq2_packed", ".jt_packed"};
+        module.clear();
+        for (const char* c : codecs) {
+            const size_t len = strlen(c);
+            if (tensor.size() > len && !tensor.compare(tensor.size() - len, len, c)) { module = tensor.substr(0, tensor.size() - len); break; }
+        }
+        if (module.empty()) return {}; // Biases, scales and the like belong to a weight and never compete with it.
+        spelling = module;
+        const size_t expert = spelling.find(".experts.");
+        if (expert != std::string::npos) {
+            const size_t end = spelling.find('.', expert + 9);
+            if (end != std::string::npos) spelling.erase(expert + 8, end - expert - 8);
+        }
+        std::string base = spelling;
+        for (const auto& alias : {std::make_pair(".switch_mlp.", ".experts."), std::make_pair(".feed_forward.", ".mlp."),
+                                  std::make_pair(".shared_experts", ".shared_expert")}) {
+            const size_t at = base.find(alias.first);
+            if (at != std::string::npos) base.replace(at, strlen(alias.first), alias.second);
+        }
+        const size_t dot = base.rfind('.') + 1;
+        const std::string name = base.substr(dot);
+        base.resize(dot);
+        if (name == "qkv_proj") return {base + "q_proj", base + "k_proj", base + "v_proj"};
+        if (name == "gate_up_proj") return {base + "gate_proj", base + "up_proj"};
+        static const char* const aliases[][2] = {
+            {"w1", "gate_proj"}, {"w2", "down_proj"}, {"w3", "up_proj"}, {"out_proj", "o_proj"},
+            {"operator_norm", "input_layernorm"}, {"ffn_norm", "post_attention_layernorm"}, {"embedding_norm", "norm"}};
+        for (const auto& alias : aliases) if (name == alias[0]) return {base + alias[1]};
+        return {base + name};
+    }
+
+    // Add the files that the index leaves out, but not old copies, and no second form of a projection.
     void find_left_out_files(const std::string& prefix) const {
-        if (indexed_dir.empty() || left_out_added) return;
-        left_out_added = prefix.empty();
-        std::set<std::string> old_files, modules;
-        for (const auto& kv : map) modules.insert(kv.first.substr(0, kv.first.rfind('.')) + ".");
-        for (const auto& name : list_safetensors(indexed_dir)) {
-            TensorStore one;
-            if (!one.index_safetensors_files(indexed_dir, {name}, nullptr)) continue;
-            for (const auto& kv : one.map)
-                if (has(kv.first)) { old_files.insert(indexed_dir + "/" + name); break; }
-        }
-        auto indexed = [&](const std::string& module) {
-            auto it = modules.lower_bound(module);
-            return it != modules.end() && !it->compare(0, module.size(), module);
+        if (indexed_dir.empty()) return;
+        read_unindexed();
+        std::map<std::string, std::string> spellings;
+        std::set<std::string> modules;
+        std::string spelling, module;
+        auto note = [&](const std::string& tensor) {
+            for (const auto& projection : projections(tensor, spelling, module)) spellings[projection] = spelling;
+            if (!module.empty()) modules.insert(module);
         };
-        static const char* const forms[][2] = {
-            {".qkv_proj.", ".q_proj."}, {".qkv_proj.", ".k_proj."}, {".qkv_proj.", ".v_proj."},
-            {".gate_up_proj.", ".gate_proj."}, {".gate_up_proj.", ".up_proj."}, {".switch_mlp.", ".experts."}};
-        std::vector<std::string> names;
-        for (const auto& kv : unindexed_tensors()) {
-            const std::string module = kv.first.substr(0, kv.first.rfind('.')) + ".";
-            bool skip = kv.first.compare(0, prefix.size(), prefix) || old_files.count(kv.second.file) || modules.count(module);
-            for (const auto& form : forms)
-                for (int side = 0; side < 2 && !skip; ++side) {
-                    const size_t at = module.find(form[side]);
-                    skip = at != std::string::npos && indexed(module.substr(0, at) + form[1 - side]);
+        for (const auto& kv : map) note(kv.first);
+        for (size_t rank = 0; rank < 2; ++rank) {
+            std::set<std::string> second_forms;
+            for (const auto& kv : unindexed[rank])
+                for (const auto& projection : projections(kv.first, spelling, module)) {
+                    auto it = spellings.find(projection);
+                    if (modules.count(module) || (it != spellings.end() && it->second != spelling)) second_forms.insert(module);
                 }
-            if (!skip) names.push_back(kv.first);
+            std::map<std::string, TensorEntry> found;
+            for (const auto& kv : unindexed[rank])
+                if (!kv.first.compare(0, prefix.size(), prefix) && !has(kv.first) &&
+                    !second_forms.count(kv.first.substr(0, kv.first.rfind('.')))) found.insert(kv);
+            add_unindexed(found);
+            for (const auto& kv : found) note(kv.first);
         }
-        add_unindexed(names);
     }
 
     static std::set<std::string> list_safetensors(const std::string& dir) {
@@ -5467,6 +5512,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
 
         if (mt == "bert") {
             e->is_bert = true;
+            ts.find_left_out_files("");
             e->info.is_bert = 1;
             e->info.num_layers        = static_cast<uint32_t>(cfg->get_i64("num_hidden_layers", 12));
             e->info.hidden_size       = static_cast<uint32_t>(cfg->get_i64("hidden_size", 384));
@@ -5723,6 +5769,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             }
 
             ts.find_left_out_files(mpref);
+            if (e->opts.load_vision) ts.find_left_out_files("model.vision_tower.");
 
             /* Honor actual checkpoint FFN width (guarded against bitsandbytes [N*K/2, 1] flattened weights!) */
             for (const char* probe_ff : { "layers.0.feed_forward.w1.weight", "layers.0.feed_forward.gate_proj.weight", "layers.0.mlp.gate_proj.weight" }) {
