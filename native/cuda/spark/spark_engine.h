@@ -137,6 +137,12 @@ int32_t be_engine_vision_forward(
     be_engine_t *eng, const float *patch_feats, uint32_t num_patches,
     float *out_feats, uint32_t *out_dim, double *out_ms);
 
+/* GPU vs FP64 CPU Codec & Chunked-WY16 Self-Test (JANGT, JANGH, MXFP8, KDA, GGUF-IQ/TQ, GDN-WY16) */
+int32_t be_engine_selftest_codecs(void);
+
+/* Dual-Mode Engram Conditional Memory Benchmark (--engram-ssd O_DIRECT vs --engram-vram GPU gather) */
+int32_t be_engine_engram_bench(const char *path, uint32_t test_vram);
+
 #ifdef __cplusplus
 }
 #endif

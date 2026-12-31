@@ -20,6 +20,7 @@
 #include "spark_engine.h"
 #include "bloodengine_abi.h"
 #include "be_ssd_cache.h"
+#include "be_engram.h"
 #include "spark_io_uring.h"
 #include "spark_roce.h"
 #include "spark_kernels.cuh"
@@ -453,7 +454,15 @@ struct TensorStore {
             else if (r.gtype == 13){ te.dtype = "GGUF_Q5_K";   te.byte_len = (ne / 256) * 176; }
             else if (r.gtype == 14){ te.dtype = "GGUF_Q6_K";   te.byte_len = (ne / 256) * 210; }
             else if (r.gtype == 20){ te.dtype = "GGUF_IQ4_NL"; te.byte_len = (ne / 32) * 18; }
-            else continue;
+            else {
+                uint32_t qk = 0, bsz = 0;
+                if (be_gguf_ext_geom(r.gtype, &qk, &bsz)) {
+                    te.dtype = "GGUF_EXT:" + std::to_string(r.gtype);
+                    te.byte_len = (ne / qk) * bsz;
+                } else {
+                    continue;
+                }
+            }
             te.data_off = data_base + r.rel_off;
             map[r.name] = std::move(te);
         }
@@ -496,6 +505,9 @@ enum MatKind {
     MAT_BLOCK_FP8,
     MAT_FP4_MICRO, /* bits=1 -> NVFP4 (F8_E4M3 gs=16 + global_mult), bits=0 -> MXFP4 (UE8M0 gs=32) */
     MAT_NF4,       /* bitsandbytes 4-bit NF4 / FP4 (U32 [N, K/8] + BF16 absmax [N, K/gs] + F32[16] qmap) */
+    MAT_GGUF_EXT,  /* bits=gtype, gs=qk, wpr=bsz (all 18 extended IQ/TQ/Microscale/Binary GGUF codecs) */
+    MAT_JANGT,     /* JANGT v1 (.jt_packed U32 + .jt_scale F32 + .jt_su F32 + .jt_ocol I32 + .jt_wout F16 [+ .jt_cs F32]) */
+    MAT_MXFP8,     /* OCP / MLX MXFP8 (F8_E4M3 bytes + UE8M0 block-32 shared exponent) */
 };
 
 struct BeMatrix {
@@ -504,7 +516,10 @@ struct BeMatrix {
     uint32_t bits = 0, gs = 0, wpr = 0;
     float global_mult = 1.0f;
     uint32_t had_block = 0;
-    float* d_signs = nullptr; /* Prism Hadamard Bonsai input/embedding sign vector [K] */
+    float* d_signs = nullptr; /* Prism Hadamard Bonsai input/embedding sign vector [K], or JANGT .jt_su [K] */
+    float* d_jt_cs = nullptr; /* JANGT optional .jt_cs [K] */
+    int32_t* d_jt_ocol = nullptr; /* JANGT .jt_ocol [O] */
+    BeJangtParams jangt_p{};
     void* d_w = nullptr;
     void* d_s = nullptr;
     void* d_b = nullptr;
@@ -516,8 +531,10 @@ struct BeMatrix {
         if (d_s) cudaFree(d_s);
         if (d_b) cudaFree(d_b);
         if (d_signs) cudaFree(d_signs);
+        if (d_jt_cs) cudaFree(d_jt_cs);
+        if (d_jt_ocol) cudaFree(d_jt_ocol);
         if (d_bias) cudaFree(d_bias);
-        d_w = d_s = d_b = nullptr; d_signs = nullptr; d_bias = nullptr; kind = MAT_NONE; bytes = 0;
+        d_w = d_s = d_b = nullptr; d_signs = nullptr; d_jt_cs = nullptr; d_jt_ocol = nullptr; d_bias = nullptr; kind = MAT_NONE; bytes = 0;
     }
 };
 
@@ -570,7 +587,8 @@ static inline float host_elem_to_f32(const uint8_t* raw, const std::string& dtyp
 static bool has_any_matrix(const TensorStore& ts, const std::string& prefix) {
     return ts.has(prefix + ".weight") || ts.has(prefix + ".qweight") ||
            ts.has(prefix + ".weight_packed") || ts.has(prefix + "._weight_qdata") ||
-           ts.has(prefix + ".trellis") || ts.has(prefix + ".tq2_packed") || ts.has(prefix);
+           ts.has(prefix + ".trellis") || ts.has(prefix + ".tq2_packed") ||
+           ts.has(prefix + ".jt_packed") || ts.has(prefix);
 }
 
 static inline float host_fp16_bits_to_f32(uint16_t b) {
@@ -654,10 +672,52 @@ static bool load_matrix(
         std::vector<uint16_t> hs(n_loc);
         if (!ts.read_slice(ps->file, ps->data_off + static_cast<uint64_t>(base_r) * 2, hs.data(), n_loc * 2)) return false;
 
-        out.kind = MAT_JANGH2; out.N = n_loc; out.K = k_loc; out.bits = bits; out.gs = 32; out.wpr = loc_words;
+        out.kind = MAT_JANGH2; out.N = n_loc; out.K = k_loc; out.bits = bits; out.gs = 32; out.wpr = loc_words; out.had_block = 32u;
         cudaMalloc(&out.d_w, hw.size() * 4); cudaMemcpy(out.d_w, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice);
         cudaMalloc(&out.d_s, hs.size() * 2); cudaMemcpy(out.d_s, hs.data(), hs.size() * 2, cudaMemcpyHostToDevice);
         out.bytes = hw.size() * 4 + hs.size() * 2;
+        total_bytes += out.bytes;
+        attach_optional_bias();
+        return true;
+    }
+
+    /* 1b. Check JANGT v1 (.jt_packed U32 + .jt_scale F32 + .jt_su F32 + .jt_ocol I32 + .jt_wout F16 [+ .jt_cs F32]) */
+    if (ts.has(prefix + ".jt_packed") && ts.has(prefix + ".jt_scale") && ts.has(prefix + ".jt_su")) {
+        const TensorEntry* pw = ts.get(prefix + ".jt_packed");
+        const TensorEntry* ps = ts.get(prefix + ".jt_scale");
+        if (!pw || !ps || (k_loc % 128u) != 0u) return false;
+        uint32_t W = static_cast<uint32_t>(pw->shape.back());
+        BeJangtParams jp{};
+        if (!be_jangt_resolve_rate(full_K, W, &jp)) return false;
+        std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * W);
+        if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * W * 4, hw.data(), hw.size() * 4)) return false;
+        std::vector<uint8_t> rs;
+        if (!ts.read_tensor_host(prefix + ".jt_scale", rs)) return false;
+        std::vector<float> hs(n_loc);
+        for (uint32_t r = 0; r < n_loc; ++r) hs[r] = host_elem_to_f32(rs.data(), ps->dtype, base_r + r);
+        load_vec_f32(ts, prefix + ".jt_su", &out.d_signs, nullptr, &total_bytes);
+        if (ts.has(prefix + ".jt_cs")) load_vec_f32(ts, prefix + ".jt_cs", &out.d_jt_cs, nullptr, &total_bytes);
+        uint32_t O = 0;
+        if (ts.has(prefix + ".jt_ocol") && ts.has(prefix + ".jt_wout")) {
+            const TensorEntry* po = ts.get(prefix + ".jt_ocol");
+            const TensorEntry* pwo = ts.get(prefix + ".jt_wout");
+            if (po && pwo && !po->shape.empty()) {
+                O = static_cast<uint32_t>(po->shape.back());
+                std::vector<uint8_t> ro, rwo(static_cast<size_t>(n_loc) * O * 2);
+                if (ts.read_tensor_host(prefix + ".jt_ocol", ro) &&
+                    ts.read_slice(pwo->file, pwo->data_off + static_cast<uint64_t>(base_r) * O * 2, rwo.data(), rwo.size())) {
+                    cudaMalloc(&out.d_jt_ocol, O * 4);
+                    cudaMemcpy(out.d_jt_ocol, ro.data(), O * 4, cudaMemcpyHostToDevice);
+                    cudaMalloc(&out.d_b, rwo.size());
+                    cudaMemcpy(out.d_b, rwo.data(), rwo.size(), cudaMemcpyHostToDevice);
+                    total_bytes += O * 4 + rwo.size();
+                }
+            }
+        }
+        out.kind = MAT_JANGT; out.N = n_loc; out.K = k_loc; out.wpr = W; out.gs = O; out.bits = jp.b2; out.jangt_p = jp;
+        cudaMalloc(&out.d_w, hw.size() * 4); cudaMemcpy(out.d_w, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice);
+        cudaMalloc(&out.d_s, hs.size() * 4); cudaMemcpy(out.d_s, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
+        out.bytes = hw.size() * 4 + hs.size() * 4;
         total_bytes += out.bytes;
         attach_optional_bias();
         return true;
@@ -753,6 +813,22 @@ static bool load_matrix(
                 attach_optional_bias();
                 return true;
             }
+        }
+        /* MLX / OCP MXFP8 (.weight F8_E4M3 or U32 [N, K/4] + .scales U8 [N, K/32] without .biases!) */
+        if (pw && ps && (pw->dtype == "F8_E4M3" || pw->dtype == "U32" || pw->dtype == "U8") &&
+            (ps->dtype == "U8" || ps->dtype == "F8_E8M0") &&
+            (full_K / static_cast<uint32_t>(ps->shape.back())) == 32u &&
+            (pw->dtype == "F8_E4M3" || pw->shape.back() * 4ULL == full_K || pw->shape.back() == full_K)) {
+            uint32_t full_g = full_K / 32u, loc_g = k_loc / 32u;
+            std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * k_loc), hs(static_cast<size_t>(n_loc) * loc_g);
+            if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * full_K, hw.data(), hw.size())) return false;
+            if (!ts.read_slice(ps->file, ps->data_off + static_cast<uint64_t>(base_r) * full_g, hs.data(), hs.size())) return false;
+            out.kind = MAT_MXFP8; out.N = n_loc; out.K = k_loc; out.gs = 32u;
+            cudaMalloc(&out.d_w, hw.size()); cudaMemcpy(out.d_w, hw.data(), hw.size(), cudaMemcpyHostToDevice);
+            cudaMalloc(&out.d_s, hs.size()); cudaMemcpy(out.d_s, hs.data(), hs.size(), cudaMemcpyHostToDevice);
+            out.bytes = hw.size() + hs.size(); total_bytes += out.bytes;
+            attach_optional_bias();
+            return true;
         }
     }
 
@@ -1165,6 +1241,13 @@ static bool load_matrix(
         else if (pw->dtype == "GGUF_Q4_K") { qblk = 256; bsz = 144; out.kind = MAT_GGUF_Q4_K; }
         else if (pw->dtype == "GGUF_Q5_K") { qblk = 256; bsz = 176; out.kind = MAT_GGUF_Q5_K; }
         else if (pw->dtype == "GGUF_Q6_K") { qblk = 256; bsz = 210; out.kind = MAT_GGUF_Q6_K; }
+        else if (pw->dtype.rfind("GGUF_EXT:", 0) == 0) {
+            uint32_t gtype = static_cast<uint32_t>(atoi(pw->dtype.c_str() + 9));
+            uint32_t qk32 = 0, b32 = 0;
+            if (!be_gguf_ext_geom(gtype, &qk32, &b32)) return false;
+            qblk = qk32; bsz = b32; out.kind = MAT_GGUF_EXT;
+            out.bits = gtype; out.gs = qk32; out.wpr = b32;
+        }
         else return false;
 
         size_t row_bytes = (full_K / qblk) * bsz;
@@ -1182,6 +1265,36 @@ static bool load_matrix(
         out.N = n_loc; out.K = k_loc;
         cudaMalloc(&out.d_w, hw.size()); cudaMemcpy(out.d_w, hw.data(), hw.size(), cudaMemcpyHostToDevice);
         out.bytes = hw.size(); total_bytes += out.bytes;
+        attach_optional_bias();
+        return true;
+    }
+
+    /* Compressed-Tensors int-quantized W8A8 / W8A16 (.weight I8 [N, K] + .weight_scale [N, 1] or [1]) */
+    if (pw->dtype == "I8" && ts.has(prefix + ".weight_scale")) {
+        const TensorEntry* ps = ts.get(prefix + ".weight_scale");
+        if (!ps) return false;
+        std::vector<int8_t> ri8(static_cast<size_t>(n_loc) * k_loc);
+        if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * full_K + c0, ri8.data(), ri8.size())) return false;
+        std::vector<uint8_t> rsc;
+        if (!ts.read_tensor_host(prefix + ".weight_scale", rsc)) return false;
+        size_t sc_len = 1; for (auto d : ps->shape) sc_len *= d;
+        uint32_t gs = ((k_loc % 128u) == 0u) ? 128u : (((k_loc % 64u) == 0u) ? 64u : 16u);
+        uint32_t loc_g = k_loc / gs, loc_words = k_loc / 4u;
+        std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * loc_words);
+        uint8_t* du8 = reinterpret_cast<uint8_t*>(hw.data());
+        for (size_t i = 0; i < ri8.size(); ++i) du8[i] = static_cast<uint8_t>(static_cast<int>(ri8[i]) + 128);
+        std::vector<uint16_t> hs(static_cast<size_t>(n_loc) * loc_g), hb(static_cast<size_t>(n_loc) * loc_g);
+        for (uint32_t r = 0; r < n_loc; ++r) {
+            size_t si = (sc_len > 1u) ? std::min<size_t>(base_r + r, sc_len - 1u) : 0u;
+            float sc = host_elem_to_f32(rsc.data(), ps->dtype, si);
+            uint16_t bs = host_f32_to_bf16(sc), bb = host_f32_to_bf16(-128.0f * sc);
+            for (uint32_t g = 0; g < loc_g; ++g) { hs[(size_t)r * loc_g + g] = bs; hb[(size_t)r * loc_g + g] = bb; }
+        }
+        out.kind = MAT_JANG_AFFINE; out.N = n_loc; out.K = k_loc; out.bits = 8u; out.gs = gs; out.wpr = loc_words;
+        cudaMalloc(&out.d_w, hw.size() * 4); cudaMemcpy(out.d_w, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice);
+        cudaMalloc(&out.d_s, hs.size() * 2); cudaMemcpy(out.d_s, hs.data(), hs.size() * 2, cudaMemcpyHostToDevice);
+        cudaMalloc(&out.d_b, hb.size() * 2); cudaMemcpy(out.d_b, hb.data(), hb.size() * 2, cudaMemcpyHostToDevice);
+        out.bytes = hw.size() * 4 + hs.size() * 2 + hb.size() * 2; total_bytes += out.bytes;
         attach_optional_bias();
         return true;
     }
@@ -1382,6 +1495,9 @@ struct be_engine {
     uint32_t q_heads_loc = 0, kv_heads_loc = 0, inter_loc = 0;
     uint32_t mla_q_lora = 0, mla_kv_lora = 0, mla_nope_dim = 0, mla_pe_dim = 0, mla_v_dim = 0;
     float routed_scaling_factor = 1.0f;
+    uint32_t num_loops = 1;
+    bool skip_loop_final_norm = false;
+    BeIqGrids* d_iq_grids = nullptr;
 
     /* Embeddings & head */
     BeMatrix embed_tokens, lm_head;
@@ -1433,7 +1549,7 @@ static void run_linear(
 {
     if (w.kind == MAT_NONE || M == 0) return;
 
-    if (w.d_signs != nullptr && w.had_block >= 64u && (w.K % w.had_block) == 0u) {
+    if (w.d_signs != nullptr && w.kind != MAT_JANGT && w.had_block >= 64u && (w.K % w.had_block) == 0u) {
         k_eng_prism_fwht_rows<<<dim3(w.K / w.had_block, M), 256, 0, e->stream>>>(
             d_x, w.d_signs, e->d_xhad, M, w.K, w.had_block, 0u);
         d_x = e->d_xhad;
@@ -1534,12 +1650,44 @@ static void run_linear(
                 reinterpret_cast<const __nv_bfloat16*>(w.d_b),
                 d_x, d_y, M, w.N, w.K, w.bits, w.gs, w.wpr);
             break;
-        case MAT_JANGH2:
-            k_eng_fwht32_rows<<<dim3(w.K >> 5u, M), 32, 0, e->stream>>>(d_x, e->d_xhad, M, w.K);
-            k_eng_gemv_jangh2<<<grid, 128, 0, e->stream>>>(
+        case MAT_JANGH2: {
+            const float* xin = d_x;
+            if (w.had_block == 32u) {
+                k_eng_fwht32_rows<<<dim3(w.K >> 5u, M), 32, 0, e->stream>>>(d_x, e->d_xhad, M, w.K);
+                xin = e->d_xhad;
+            }
+            if (w.bits == 2u) {
+                k_eng_gemv_jangh2<<<grid, 128, 0, e->stream>>>(
+                    reinterpret_cast<const uint32_t*>(w.d_w),
+                    reinterpret_cast<const __half*>(w.d_s),
+                    xin, d_y, M, w.N, w.K, w.wpr);
+            } else {
+                k_eng_gemv_jangh_any<<<grid, 128, 0, e->stream>>>(
+                    reinterpret_cast<const uint32_t*>(w.d_w),
+                    reinterpret_cast<const __half*>(w.d_s),
+                    xin, d_y, M, w.N, w.K, w.bits, w.wpr);
+            }
+            break;
+        }
+        case MAT_JANGT:
+            k_eng_jangt_rot128<<<dim3(w.K >> 7u, M), 32, 0, e->stream>>>(
+                d_x, w.d_signs, w.d_jt_cs, w.d_jt_ocol, e->d_xhad, M, w.K, w.gs);
+            k_eng_gemv_jangt<<<grid, 128, 0, e->stream>>>(
                 reinterpret_cast<const uint32_t*>(w.d_w),
-                reinterpret_cast<const __half*>(w.d_s),
-                e->d_xhad, d_y, M, w.N, w.K, w.wpr);
+                reinterpret_cast<const float*>(w.d_s),
+                w.d_jt_ocol, reinterpret_cast<const __half*>(w.d_b),
+                d_x, e->d_xhad, d_y, M, w.N, w.K, w.wpr, w.gs, w.jangt_p);
+            break;
+        case MAT_MXFP8:
+            k_eng_gemv_mxfp8<<<grid, 128, 0, e->stream>>>(
+                reinterpret_cast<const uint8_t*>(w.d_w),
+                reinterpret_cast<const uint8_t*>(w.d_s),
+                d_x, d_y, M, w.N, w.K);
+            break;
+        case MAT_GGUF_EXT:
+            k_eng_gemv_gguf_ext<<<grid, 128, 0, e->stream>>>(
+                reinterpret_cast<const uint8_t*>(w.d_w), e->d_iq_grids,
+                d_x, d_y, M, w.N, w.K, w.bits, w.gs, w.wpr);
             break;
         case MAT_GGUF_Q4_0:
             k_eng_gemv_gguf_q4_0<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ40*>(w.d_w), d_x, d_y, M, w.N, w.K);
@@ -1639,9 +1787,21 @@ static void forward_causal_internal(
         k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_x, nullptr, e->d_x, M, H, e->rms_eps, 0u);
     }
 
-    /* 2. Transformer / Hybrid Layers */
+    /* 2. Transformer / Hybrid Layers (Supports Looped GQA num_loops >= 1!) */
+    const uint32_t nloops = std::max(e->num_loops, 1u);
+    for (uint32_t loop_idx = 0; loop_idx < nloops; ++loop_idx) {
     for (uint32_t li = 0; li < e->layers.size(); ++li) {
         CausalLayer& L = e->layers[li];
+        const size_t kv_slots_elems = static_cast<size_t>(e->opts.max_batch_size) * max_seq * e->kv_heads_loc * HD;
+        const size_t kv_slots_grps  = static_cast<size_t>(e->opts.max_batch_size) * max_seq * e->kv_heads_loc * (HD >> 5u);
+        const size_t kv_data_off = static_cast<size_t>(loop_idx) * (
+            (e->opts.kv_mode == BE_KV_FP8_DEFAULT) ? kv_slots_elems :
+            ((e->opts.kv_mode == BE_KV_BF16) ? (kv_slots_elems * 2u) : (kv_slots_grps * 16u)));
+        const size_t kv_sc_off = static_cast<size_t>(loop_idx) * kv_slots_grps;
+        void* lk_cache = L.d_k_cache ? (reinterpret_cast<uint8_t*>(L.d_k_cache) + kv_data_off) : nullptr;
+        void* lv_cache = L.d_v_cache ? (reinterpret_cast<uint8_t*>(L.d_v_cache) + kv_data_off) : nullptr;
+        float* lk_scale = L.d_k_scale ? (L.d_k_scale + kv_sc_off) : nullptr;
+        float* lv_scale = L.d_v_scale ? (L.d_v_scale + kv_sc_off) : nullptr;
         k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_x, L.d_in_norm, e->d_norm, M, H, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
 
         if (L.kind == LAYER_SHORTCONV) {
@@ -1659,13 +1819,19 @@ static void forward_causal_internal(
             run_linear(e, L.gdn_b,   e->d_norm, e->d_v, M);
             k_eng_depthwise_conv1d_silu<<<(conv_dim + 255) / 256, 256, 0, e->stream>>>(
                 e->d_q, L.d_gdn_conv_w, L.d_gdn_conv_st, e->d_gate, M, conv_dim, L.gdn_conv_k);
-            size_t smem = static_cast<size_t>(L.gdn_dk) * L.gdn_dv * sizeof(float);
-            if (smem > 49152) {
-                cudaFuncSetAttribute(k_eng_gdn_rows, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+            if (M >= 16u && L.gdn_dv <= 128u) {
+                k_eng_gdn_chunked_wy16<<<L.gdn_hv, L.gdn_dv, 0, e->stream>>>(
+                    e->d_gate, e->d_agate, e->d_k, e->d_v, L.d_gdn_a_log, L.d_gdn_dt_bias, L.d_gdn_norm_w,
+                    L.d_gdn_ssm_st, e->d_attn, M, L.gdn_hk, L.gdn_hv, L.gdn_dk, L.gdn_dv, e->rms_eps, 0u);
+            } else {
+                size_t smem = static_cast<size_t>(L.gdn_dk) * L.gdn_dv * sizeof(float);
+                if (smem > 49152) {
+                    cudaFuncSetAttribute(k_eng_gdn_rows, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+                }
+                k_eng_gdn_rows<<<L.gdn_hv, L.gdn_dv, smem, e->stream>>>(
+                    e->d_gate, e->d_k, e->d_v, e->d_agate, L.d_gdn_a_log, L.d_gdn_dt_bias, L.d_gdn_norm_w,
+                    L.d_gdn_ssm_st, e->d_attn, M, L.gdn_hk, L.gdn_hv, L.gdn_dk, L.gdn_dv, e->rms_eps);
             }
-            k_eng_gdn_rows<<<L.gdn_hv, L.gdn_dv, smem, e->stream>>>(
-                e->d_gate, e->d_k, e->d_v, e->d_agate, L.d_gdn_a_log, L.d_gdn_dt_bias, L.d_gdn_norm_w,
-                L.d_gdn_ssm_st, e->d_attn, M, L.gdn_hk, L.gdn_hv, L.gdn_dk, L.gdn_dv, e->rms_eps);
             run_linear(e, L.gdn_out, e->d_attn, e->d_o, M);
         } else if (L.kind == LAYER_MLA) {
             /* DeepSeek-V2 / V3 Multi-Head Latent Attention (MLA) */
@@ -1694,33 +1860,33 @@ static void forward_causal_internal(
             const uint32_t gph = HD >> 5u;
             if (e->opts.kv_mode == BE_KV_FP8_DEFAULT) {
                 k_eng_kv_append_fp8<<<dim3(e->kv_heads_loc * gph, M), 32, 0, e->stream>>>(
-                    e->d_k, e->d_v, reinterpret_cast<uint8_t*>(L.d_k_cache), L.d_k_scale,
-                    reinterpret_cast<uint8_t*>(L.d_v_cache), L.d_v_scale,
+                    e->d_k, e->d_v, reinterpret_cast<uint8_t*>(lk_cache), lk_scale,
+                    reinterpret_cast<uint8_t*>(lv_cache), lv_scale,
                     M, start_pos, d_start_pos, e->kv_heads_loc, HD, max_seq, slot);
                 k_eng_sdpa_fp8<<<dim3(e->q_heads_loc, M), 32, 0, e->stream>>>(
-                    e->d_q, reinterpret_cast<const uint8_t*>(L.d_k_cache), L.d_k_scale,
-                    reinterpret_cast<const uint8_t*>(L.d_v_cache), L.d_v_scale, nullptr, e->d_attn,
+                    e->d_q, reinterpret_cast<const uint8_t*>(lk_cache), lk_scale,
+                    reinterpret_cast<const uint8_t*>(lv_cache), lv_scale, nullptr, e->d_attn,
                     M, start_pos, d_start_pos, e->q_heads_loc, e->kv_heads_loc, HD,
                     max_seq, slot, attn_scale, e->attn_softcap, 0u);
             } else if (e->opts.kv_mode == BE_KV_BF16) {
                 uint32_t kv_stride = e->kv_heads_loc * HD;
                 k_eng_kv_append_bf16<<<dim3((kv_stride + 255) / 256, M), 256, 0, e->stream>>>(
-                    e->d_k, e->d_v, reinterpret_cast<__nv_bfloat16*>(L.d_k_cache),
-                    reinterpret_cast<__nv_bfloat16*>(L.d_v_cache),
+                    e->d_k, e->d_v, reinterpret_cast<__nv_bfloat16*>(lk_cache),
+                    reinterpret_cast<__nv_bfloat16*>(lv_cache),
                     M, start_pos, d_start_pos, e->kv_heads_loc, HD, max_seq, slot);
                 k_eng_sdpa_bf16<<<dim3(e->q_heads_loc, M), 32, 0, e->stream>>>(
-                    e->d_q, reinterpret_cast<const __nv_bfloat16*>(L.d_k_cache),
-                    reinterpret_cast<const __nv_bfloat16*>(L.d_v_cache), nullptr, e->d_attn,
+                    e->d_q, reinterpret_cast<const __nv_bfloat16*>(lk_cache),
+                    reinterpret_cast<const __nv_bfloat16*>(lv_cache), nullptr, e->d_attn,
                     M, start_pos, d_start_pos, e->q_heads_loc, e->kv_heads_loc, HD,
                     max_seq, slot, attn_scale, e->attn_softcap, 0u);
             } else {
                 k_eng_kv_append_tq4<<<dim3(e->kv_heads_loc * gph, M), 32, 0, e->stream>>>(
-                    e->d_k, e->d_v, reinterpret_cast<uint32_t*>(L.d_k_cache), L.d_k_scale,
-                    reinterpret_cast<uint32_t*>(L.d_v_cache), L.d_v_scale,
+                    e->d_k, e->d_v, reinterpret_cast<uint32_t*>(lk_cache), lk_scale,
+                    reinterpret_cast<uint32_t*>(lv_cache), lv_scale,
                     M, start_pos, d_start_pos, e->kv_heads_loc, HD, max_seq, slot);
                 k_eng_sdpa_tq4<<<dim3(e->q_heads_loc, M), 32, 0, e->stream>>>(
-                    e->d_q, reinterpret_cast<const uint32_t*>(L.d_k_cache), L.d_k_scale,
-                    reinterpret_cast<const uint32_t*>(L.d_v_cache), L.d_v_scale, nullptr, e->d_attn,
+                    e->d_q, reinterpret_cast<const uint32_t*>(lk_cache), lk_scale,
+                    reinterpret_cast<const uint32_t*>(lv_cache), lv_scale, nullptr, e->d_attn,
                     M, start_pos, d_start_pos, e->q_heads_loc, e->kv_heads_loc, HD,
                     max_seq, slot, attn_scale, e->attn_softcap, 0u);
             }
@@ -1776,33 +1942,33 @@ static void forward_causal_internal(
             const uint32_t gph = HD >> 5u;
             if (e->opts.kv_mode == BE_KV_FP8_DEFAULT) {
                 k_eng_kv_append_fp8<<<dim3(e->kv_heads_loc * gph, M), 32, 0, e->stream>>>(
-                    e->d_k, e->d_v, reinterpret_cast<uint8_t*>(L.d_k_cache), L.d_k_scale,
-                    reinterpret_cast<uint8_t*>(L.d_v_cache), L.d_v_scale,
+                    e->d_k, e->d_v, reinterpret_cast<uint8_t*>(lk_cache), lk_scale,
+                    reinterpret_cast<uint8_t*>(lv_cache), lv_scale,
                     M, start_pos, d_start_pos, e->kv_heads_loc, HD, max_seq, slot);
                 k_eng_sdpa_fp8<<<dim3(e->q_heads_loc, M), 32, 0, e->stream>>>(
-                    e->d_q, reinterpret_cast<const uint8_t*>(L.d_k_cache), L.d_k_scale,
-                    reinterpret_cast<const uint8_t*>(L.d_v_cache), L.d_v_scale, gate_ptr, e->d_attn,
+                    e->d_q, reinterpret_cast<const uint8_t*>(lk_cache), lk_scale,
+                    reinterpret_cast<const uint8_t*>(lv_cache), lv_scale, gate_ptr, e->d_attn,
                     M, start_pos, d_start_pos, e->q_heads_loc, e->kv_heads_loc, HD,
                     max_seq, slot, attn_scale, e->attn_softcap, L.is_sliding ? L.window : 0u);
             } else if (e->opts.kv_mode == BE_KV_BF16) {
                 uint32_t kv_stride = e->kv_heads_loc * HD;
                 k_eng_kv_append_bf16<<<dim3((kv_stride + 255) / 256, M), 256, 0, e->stream>>>(
-                    e->d_k, e->d_v, reinterpret_cast<__nv_bfloat16*>(L.d_k_cache),
-                    reinterpret_cast<__nv_bfloat16*>(L.d_v_cache),
+                    e->d_k, e->d_v, reinterpret_cast<__nv_bfloat16*>(lk_cache),
+                    reinterpret_cast<__nv_bfloat16*>(lv_cache),
                     M, start_pos, d_start_pos, e->kv_heads_loc, HD, max_seq, slot);
                 k_eng_sdpa_bf16<<<dim3(e->q_heads_loc, M), 32, 0, e->stream>>>(
-                    e->d_q, reinterpret_cast<const __nv_bfloat16*>(L.d_k_cache),
-                    reinterpret_cast<const __nv_bfloat16*>(L.d_v_cache), gate_ptr, e->d_attn,
+                    e->d_q, reinterpret_cast<const __nv_bfloat16*>(lk_cache),
+                    reinterpret_cast<const __nv_bfloat16*>(lv_cache), gate_ptr, e->d_attn,
                     M, start_pos, d_start_pos, e->q_heads_loc, e->kv_heads_loc, HD,
                     max_seq, slot, attn_scale, e->attn_softcap, L.is_sliding ? L.window : 0u);
             } else {
                 k_eng_kv_append_tq4<<<dim3(e->kv_heads_loc * gph, M), 32, 0, e->stream>>>(
-                    e->d_k, e->d_v, reinterpret_cast<uint32_t*>(L.d_k_cache), L.d_k_scale,
-                    reinterpret_cast<uint32_t*>(L.d_v_cache), L.d_v_scale,
+                    e->d_k, e->d_v, reinterpret_cast<uint32_t*>(lk_cache), lk_scale,
+                    reinterpret_cast<uint32_t*>(lv_cache), lv_scale,
                     M, start_pos, d_start_pos, e->kv_heads_loc, HD, max_seq, slot);
                 k_eng_sdpa_tq4<<<dim3(e->q_heads_loc, M), 32, 0, e->stream>>>(
-                    e->d_q, reinterpret_cast<const uint32_t*>(L.d_k_cache), L.d_k_scale,
-                    reinterpret_cast<const uint32_t*>(L.d_v_cache), L.d_v_scale, gate_ptr, e->d_attn,
+                    e->d_q, reinterpret_cast<const uint32_t*>(lk_cache), lk_scale,
+                    reinterpret_cast<const uint32_t*>(lv_cache), lv_scale, gate_ptr, e->d_attn,
                     M, start_pos, d_start_pos, e->q_heads_loc, e->kv_heads_loc, HD,
                     max_seq, slot, attn_scale, e->attn_softcap, L.is_sliding ? L.window : 0u);
             }
@@ -1937,7 +2103,7 @@ static void forward_causal_internal(
                     reinterpret_cast<const __nv_bfloat16*>(L.up_proj.d_b),
                     e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K,
                     L.gate_proj.bits, L.gate_proj.gs, L.gate_proj.wpr, e->mlp_act, 10.0f);
-            } else if (can_fuse && L.gate_proj.kind == MAT_JANGH2 && (L.gate_proj.K & 31u) == 0u) {
+            } else if (can_fuse && L.gate_proj.kind == MAT_JANGH2 && L.gate_proj.bits == 2u && L.gate_proj.had_block == 32u && (L.gate_proj.K & 31u) == 0u) {
                 k_eng_fwht32_rows<<<dim3(L.gate_proj.K >> 5u, M), 32, 0, e->stream>>>(e->d_norm, e->d_xhad, M, L.gate_proj.K);
                 k_eng_fused_gate_up_act_jangh2<<<fg, 128, 0, e->stream>>>(
                     reinterpret_cast<const uint32_t*>(L.gate_proj.d_w), reinterpret_cast<const __half*>(L.gate_proj.d_s),
@@ -2009,13 +2175,21 @@ static void forward_causal_internal(
         k_eng_add_scaled_f32<<<static_cast<unsigned>((static_cast<size_t>(M) * H + 255) / 256), 256, 0, e->stream>>>(
             e->d_x, e->d_down, e->residual_mult, static_cast<size_t>(M) * H);
     }
+    if (nloops > 1u && !e->skip_loop_final_norm) {
+        k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_x, e->d_final_norm, e->d_x, M, H, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
+    }
+    } /* end loop_idx */
 
     /* 3. Final RMSNorm + LM Head on last row */
     if (compute_logits) {
         const float* last_x = e->d_x + static_cast<size_t>(M - 1u) * H;
-        k_eng_rmsnorm_rows<<<1, 256, 0, e->stream>>>(last_x, e->d_final_norm, e->d_norm, 1u, H, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
+        const float* head_in = last_x;
+        if (nloops == 1u || e->skip_loop_final_norm) {
+            k_eng_rmsnorm_rows<<<1, 256, 0, e->stream>>>(last_x, e->d_final_norm, e->d_norm, 1u, H, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
+            head_in = e->d_norm;
+        }
         const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
-        run_linear(e, head, e->d_norm, e->d_logits, 1u, false);
+        run_linear(e, head, head_in, e->d_logits, 1u, false);
         if (e->output_mult != 1.0f || e->final_softcap > 0.0f) {
             k_eng_final_logits_post<<<(e->info.vocab_size + 255) / 256, 256, 0, e->stream>>>(
                 e->d_logits, e->info.vocab_size, e->output_mult, e->final_softcap);
@@ -2039,6 +2213,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     if (e->opts.max_batch_size == 0) e->opts.max_batch_size = 1;
     if (e->opts.tp_world_size == 0) e->opts.tp_world_size = 1;
     cudaStreamCreate(&e->stream);
+    cudaMalloc(&e->d_iq_grids, sizeof(BeIqGrids));
+    cudaMemcpy(e->d_iq_grids, &kBeHostIqGrids, sizeof(BeIqGrids), cudaMemcpyHostToDevice);
 #ifdef BE_HAS_CUBLASLT
     cublasLtCreate(&e->lt_handle);
     cudaMalloc(&e->d_lt_ws, 4ULL << 20);
@@ -2229,6 +2405,15 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                         }
                     }
                 }
+            } else if (emb->dtype.rfind("GGUF_EXT:", 0) == 0) {
+                uint32_t gtype = static_cast<uint32_t>(atoi(emb->dtype.c_str() + 9));
+                uint32_t qk32 = 0, b32 = 0;
+                if (be_gguf_ext_geom(gtype, &qk32, &b32) && qk32 > 0) {
+                    size_t rb = (static_cast<size_t>(H) / qk32) * b32;
+                    for (uint32_t r = 0; r < e->info.vocab_size; ++r) {
+                        be_dequant_gguf_ext_row(gtype, raw.data() + static_cast<size_t>(r) * rb, H, &ef32[static_cast<size_t>(r) * H]);
+                    }
+                }
             } else {
                 uint32_t bpr = e->info.hidden_size / 256u;
                 for (uint32_t r = 0; r < e->info.vocab_size; ++r) {
@@ -2344,6 +2529,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             e->info.num_experts       = static_cast<uint32_t>(cfg->get_i64("num_experts", cfg->get_i64("num_local_experts", 0)));
             e->info.top_k             = static_cast<uint32_t>(cfg->get_i64("num_experts_per_tok", 0));
             e->moe_norm_topk          = cfg->get_bool("norm_topk_prob", mt != "olmoe");
+            e->num_loops              = static_cast<uint32_t>(std::max<int64_t>(1, cfg->get_i64("num_loops", 1)));
+            e->skip_loop_final_norm   = cfg->get_bool("skip_loop_final_norm", false);
             e->rms_eps                = static_cast<float>(cfg->get_f64("rms_norm_eps", cfg->get_f64("norm_eps", 1e-5)));
             e->post_norm_eps          = static_cast<float>(cfg->get_f64("post_norm_eps", e->rms_eps));
             e->tie_embeddings         = cfg->get_bool("tie_word_embeddings", false);
@@ -2898,7 +3085,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 MatKind k = L0.is_moe ? L0.moe_exp_kind : L0.gate_proj.kind;
                 uint32_t b0 = L0.is_moe ? L0.moe_bits : L0.gate_proj.bits;
                 uint32_t g0 = L0.is_moe ? L0.moe_gs   : L0.gate_proj.gs;
-                if (k == MAT_JANGH2) snprintf(e->info.quant_summary, 64, "JANGH2 (H32 2-bit)");
+                if (k == MAT_JANGH2) snprintf(e->info.quant_summary, 64, "JANGH (H32 %u-bit)", b0);
+                else if (k == MAT_JANGT) snprintf(e->info.quant_summary, 64, "JANGT (H128 %.1f-bit)", 0.5 * b0);
+                else if (k == MAT_MXFP8) snprintf(e->info.quant_summary, 64, "MXFP8 (E4M3 UE8M0 g32)");
                 else if (k == MAT_JANG_AFFINE) snprintf(e->info.quant_summary, 64, "%sAffine (%ub g%u)", L0.gate_proj.d_signs ? "PrismHadamard-" : "", b0, g0);
                 else if (k == MAT_FP4_MICRO) snprintf(e->info.quant_summary, 64, "%s (E2M1 g%u)", b0 ? "NVFP4" : "MXFP4", g0);
                 else if (k == MAT_NF4) snprintf(e->info.quant_summary, 64, "NF4 (bnb g%u)", g0);
@@ -2919,10 +3108,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         const size_t kvh = e->kv_heads_loc;
         const size_t hd = e->info.head_dim;
         const size_t gph = hd >> 5u;
+        const size_t nloops = std::max(e->num_loops, 1u);
         for (auto& L : e->layers) {
             if (L.kind != LAYER_ATTN && L.kind != LAYER_MLA) continue;
-            size_t elems = slots * seq * kvh * hd;
-            size_t grps  = slots * seq * kvh * gph;
+            size_t elems = nloops * slots * seq * kvh * hd;
+            size_t grps  = nloops * slots * seq * kvh * gph;
             if (e->opts.kv_mode == BE_KV_FP8_DEFAULT) {
                 cudaMalloc(&L.d_k_cache, elems); cudaMalloc(&L.d_v_cache, elems);
                 cudaMalloc(&L.d_k_scale, grps * 4); cudaMalloc(&L.d_v_scale, grps * 4);
@@ -3062,6 +3252,7 @@ extern "C" void be_engine_free(be_engine_t *e) {
     cudaFree(e->d_agate); cudaFree(e->d_attn); cudaFree(e->d_o);
     cudaFree(e->d_gate); cudaFree(e->d_up); cudaFree(e->d_act); cudaFree(e->d_down);
     if (e->d_xhad) cudaFree(e->d_xhad);
+    if (e->d_iq_grids) cudaFree(e->d_iq_grids);
     cudaFree(e->d_logits);
     if (e->d_moe_logits) cudaFree(e->d_moe_logits);
     if (e->d_moe_ids) cudaFree(e->d_moe_ids);
@@ -3678,5 +3869,228 @@ extern "C" int32_t be_engine_bench_batch(
     auto t1 = std::chrono::steady_clock::now();
     double sec = std::chrono::duration<double>(t1 - t0).count();
     if (out_agg_tok_s) *out_agg_tok_s = (sec > 0.0) ? (static_cast<double>(B * gen_steps) / sec) : 0.0;
+    return BE_OK;
+}
+
+extern "C" int32_t be_engine_selftest_codecs(void) {
+    /* 1. JANGT 1.5b (b2=3, K=128, W=6, O=2) GPU vs FP64 CPU reference */
+    const uint32_t K = 128, N = 16, W = 6, O = 2;
+    BeJangtParams jp{};
+    be_jangt_resolve_rate(K, W, &jp);
+    std::vector<uint32_t> h_pk(N * W);
+    std::vector<float> h_sc(N), h_su(K), h_x(K), h_y(N, 0.0f);
+    std::vector<int32_t> h_oc = { 13, 97 };
+    std::vector<uint16_t> h_wo(N * O);
+    for (uint32_t i = 0; i < N * W; ++i) h_pk[i] = 0x9E3779B9u * (i + 1u) ^ (i * 7919u);
+    for (uint32_t r = 0; r < N; ++r) h_sc[r] = 0.05f + 0.01f * static_cast<float>(r);
+    for (uint32_t k = 0; k < K; ++k) { h_su[k] = (k & 1u) ? -1.0f : 1.0f; h_x[k] = sinf(static_cast<float>(k) * 0.17f); }
+    for (uint32_t i = 0; i < N * O; ++i) { __half h = __float2half(0.25f * cosf(static_cast<float>(i))); memcpy(&h_wo[i], &h, 2); }
+
+    uint32_t* d_pk = nullptr; float *d_sc = nullptr, *d_su = nullptr, *d_x = nullptr, *d_xr = nullptr, *d_y = nullptr;
+    int32_t* d_oc = nullptr; __half* d_wo = nullptr;
+    cudaMalloc(&d_pk, N * W * 4); cudaMalloc(&d_sc, N * 4); cudaMalloc(&d_su, K * 4);
+    cudaMalloc(&d_oc, O * 4);     cudaMalloc(&d_wo, N * O * 2);
+    cudaMalloc(&d_x,  K * 4);     cudaMalloc(&d_xr, K * 4); cudaMalloc(&d_y, N * 4);
+    cudaMemcpy(d_pk, h_pk.data(), N * W * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_sc, h_sc.data(), N * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_su, h_su.data(), K * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_oc, h_oc.data(), O * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wo, h_wo.data(), N * O * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_x,  h_x.data(),  K * 4, cudaMemcpyHostToDevice);
+
+    k_eng_jangt_rot128<<<dim3(K / 128u, 1u), 32>>>(d_x, d_su, nullptr, d_oc, d_xr, 1u, K, O);
+    k_eng_gemv_jangt<<<dim3((N + 3u) / 4u, 1u), 128>>>(d_pk, d_sc, d_oc, d_wo, d_x, d_xr, d_y, 1u, N, K, W, O, jp);
+    cudaDeviceSynchronize();
+    cudaMemcpy(h_y.data(), d_y, N * 4, cudaMemcpyDeviceToHost);
+
+    double xr_cpu[128];
+    for (uint32_t k = 0; k < K; ++k) xr_cpu[k] = (k == 13u || k == 97u) ? 0.0 : (static_cast<double>(h_x[k]) * static_cast<double>(h_su[k]));
+    for (uint32_t st = 1; st < 128; st <<= 1) {
+        for (uint32_t i = 0; i < 128; i += (st << 1)) for (uint32_t j = 0; j < st; ++j) {
+            double a = xr_cpu[i + j], b = xr_cpu[i + j + st];
+            xr_cpu[i + j] = a + b; xr_cpu[i + j + st] = a - b;
+        }
+    }
+    for (uint32_t k = 0; k < 128; ++k) xr_cpu[k] *= (1.0 / sqrt(128.0));
+    auto f16_host = [](uint16_t u) -> float { __half h; memcpy(&h, &u, 2); return __half2float(h); };
+    double max_jt_err = 0.0;
+    for (uint32_t r = 0; r < N; ++r) {
+        const uint32_t* wr = h_pk.data() + r * W;
+        double acc = 0.0;
+        for (uint32_t t = 0; t < (K >> 1); ++t) {
+            uint32_t off = t * jp.b2 - ((jp.b2 & 1u) * (t & 1u));
+            uint32_t wi = off >> 5u, sh = off & 31u;
+            uint32_t st = wr[wi] >> sh; if (sh > 20u) st |= wr[wi + 1u] << (32u - sh);
+            uint32_t pr = (((st & 0xFFFu) * jp.mul) & 0x8FFF8FFFu) | 0x30003000u;
+            float a0 = (f16_host(static_cast<uint16_t>(pr & 0xFFFFu)) - jp.mu0) * jp.inv_sd0;
+            float a1 = (f16_host(static_cast<uint16_t>(pr >> 16u)) - jp.mu1) * jp.inv_sd1;
+            acc += static_cast<double>(a0) * xr_cpu[2 * t] + static_cast<double>(a1) * xr_cpu[2 * t + 1];
+        }
+        double ref = acc * static_cast<double>(h_sc[r])
+                   + static_cast<double>(h_x[13]) * static_cast<double>(f16_host(h_wo[r * 2 + 0]))
+                   + static_cast<double>(h_x[97]) * static_cast<double>(f16_host(h_wo[r * 2 + 1]));
+        max_jt_err = std::max(max_jt_err, fabs(static_cast<double>(h_y[r]) - ref));
+    }
+    cudaFree(d_pk); cudaFree(d_sc); cudaFree(d_su); cudaFree(d_oc); cudaFree(d_wo);
+    cudaFree(d_x);  cudaFree(d_xr); cudaFree(d_y);
+
+    /* 2. Parallel Chunked GDN (WY-16, M=40) vs Sequential Recurrent GDN */
+    const uint32_t M_g = 40, hk_g = 2, hv_g = 4, dk_g = 128, dv_g = 128;
+    const uint32_t cdim_g = 2 * hk_g * dk_g + hv_g * dv_g;
+    std::vector<float> hqkv(M_g * cdim_g), hz(M_g * hv_g * dv_g), ha(M_g * hv_g), hb(M_g * hv_g);
+    std::vector<float> hal(hv_g, -1.5f), hdt(hv_g, 0.1f), hnw(dv_g, 1.0f);
+    for (size_t i = 0; i < hqkv.size(); ++i) hqkv[i] = 0.2f * sinf(static_cast<float>(i) * 0.07f);
+    for (size_t i = 0; i < hz.size(); ++i) hz[i] = 0.3f * cosf(static_cast<float>(i) * 0.11f);
+    for (size_t i = 0; i < ha.size(); ++i) { ha[i] = -0.5f + 0.1f * sinf(static_cast<float>(i)); hb[i] = -1.0f + 0.2f * cosf(static_cast<float>(i)); }
+
+    float *dqkv = nullptr, *dz = nullptr, *da = nullptr, *db = nullptr, *dal = nullptr, *ddt = nullptr, *dnw = nullptr;
+    float *ds1 = nullptr, *ds2 = nullptr, *do1 = nullptr, *do2 = nullptr;
+    cudaMalloc(&dqkv, hqkv.size() * 4); cudaMalloc(&dz, hz.size() * 4);
+    cudaMalloc(&da, ha.size() * 4);     cudaMalloc(&db, hb.size() * 4);
+    cudaMalloc(&dal, hv_g * 4); cudaMalloc(&ddt, hv_g * 4); cudaMalloc(&dnw, dv_g * 4);
+    cudaMalloc(&ds1, hv_g * dk_g * dv_g * 4); cudaMalloc(&ds2, hv_g * dk_g * dv_g * 4);
+    cudaMalloc(&do1, hz.size() * 4);          cudaMalloc(&do2, hz.size() * 4);
+    cudaMemcpy(dqkv, hqkv.data(), hqkv.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dz, hz.data(), hz.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(da, ha.data(), ha.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(db, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dal, hal.data(), hv_g * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(ddt, hdt.data(), hv_g * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dnw, hnw.data(), dv_g * 4, cudaMemcpyHostToDevice);
+    cudaMemset(ds1, 0, hv_g * dk_g * dv_g * 4);
+    cudaMemset(ds2, 0, hv_g * dk_g * dv_g * 4);
+
+    size_t smem = static_cast<size_t>(dk_g) * dv_g * 4;
+    if (smem > 49152) cudaFuncSetAttribute(k_eng_gdn_rows, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+    k_eng_gdn_rows<<<hv_g, dv_g, smem>>>(dqkv, da, db, dz, dal, ddt, dnw, ds1, do1, M_g, hk_g, hv_g, dk_g, dv_g, 1e-6f);
+    k_eng_gdn_chunked_wy16<<<hv_g, dv_g>>>(dqkv, dz, da, db, dal, ddt, dnw, ds2, do2, M_g, hk_g, hv_g, dk_g, dv_g, 1e-6f, 0u);
+
+    /* Ensure KDA and 3D MoE JANGT/JANGH are instantiated for ptxas 0-spill verification */
+    if (M_g == 999999u) {
+        k_eng_kda_rows<<<1, 128>>>(dqkv, dqkv, dqkv, dqkv, da, dz, dal, ddt, dnw, ds1, do1, 1u, 1u, 128u, 1e-6f, -5.0f, 1u);
+        k_eng_moe_jangt_rot128<<<1, 32>>>(dqkv, dal, nullptr, nullptr, do1, 1u, 128u, 0u);
+        k_eng_moe_gu_jangt<<<1, 128>>>(nullptr, dal, nullptr, nullptr, nullptr, dal, nullptr, nullptr, nullptr, dqkv, dqkv, dqkv, do1, 1u, 128u, 128u, 6u, 0u, 0u, jp);
+        k_eng_moe_dn_jangh<<<1, 128>>>(nullptr, nullptr, nullptr, dal, dqkv, do1, 1u, 128u, 128u, 2u, 8u);
+    }
+    cudaDeviceSynchronize();
+    std::vector<float> ho1(hz.size()), ho2(hz.size()), hs1(hv_g * dk_g * dv_g), hs2(hv_g * dk_g * dv_g);
+    cudaMemcpy(ho1.data(), do1, ho1.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(ho2.data(), do2, ho2.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hs1.data(), ds1, hs1.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hs2.data(), ds2, hs2.size() * 4, cudaMemcpyDeviceToHost);
+    double max_wy_err = 0.0, max_st_err = 0.0;
+    for (size_t i = 0; i < ho1.size(); ++i) max_wy_err = std::max(max_wy_err, fabs(static_cast<double>(ho1[i]) - static_cast<double>(ho2[i])));
+    for (size_t i = 0; i < hs1.size(); ++i) max_st_err = std::max(max_st_err, fabs(static_cast<double>(hs1[i]) - static_cast<double>(hs2[i])));
+    cudaFree(dqkv); cudaFree(dz); cudaFree(da); cudaFree(db); cudaFree(dal); cudaFree(ddt); cudaFree(dnw);
+    cudaFree(ds1); cudaFree(ds2); cudaFree(do1); cudaFree(do2);
+
+    printf("CUDA_SELFTEST_CODECS jangt_1.5b_err=%.3e gdn_wy16_out_err=%.3e gdn_wy16_state_err=%.3e\n",
+           max_jt_err, max_wy_err, max_st_err);
+    return (max_jt_err < 1e-5 && max_wy_err < 1e-4 && max_st_err < 1e-4) ? BE_OK : BE_ERR_INTERNAL;
+}
+
+extern "C" int32_t be_engine_engram_bench(const char *path, uint32_t test_vram) {
+    BeEngramStore s_ssd;
+    int r0 = s_ssd.init(path, BE_ENGRAM_MODE_SSD);
+    if (r0 != 0) { fprintf(stderr, "Engram SSD init failed rc=%d\n", r0); return BE_ERR_INTERNAL; }
+    const uint32_t M_pf = 128;
+    std::vector<int32_t> qids(M_pf);
+    for (uint32_t i = 0; i < M_pf; ++i) qids[i] = 100 + static_cast<int32_t>((i % 11u) * 17u);
+    std::vector<uint16_t> out_ssd_pf(M_pf * BE_ENGRAM_TOK_DIM, 0);
+    std::vector<uint16_t> out_ssd_d1(BE_ENGRAM_TOK_DIM, 0);
+
+    const double pc0 = be_engram_linux_cached_mb();
+    auto ts0 = std::chrono::steady_clock::now();
+    for (const auto& sh : s_ssd.shards) {
+        if (s_ssd.gather_bf16(sh.layer_id, qids.data(), M_pf, 1, 2, out_ssd_pf.data()) != 0) return BE_ERR_INTERNAL;
+    }
+    double pf_ssd_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+
+    auto td0 = std::chrono::steady_clock::now();
+    if (s_ssd.gather_bf16(s_ssd.shards[0].layer_id, qids.data(), 1u, 1, 2, out_ssd_d1.data()) != 0) return BE_ERR_INTERNAL;
+    double dec_ssd_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - td0).count();
+    const double pc1 = be_engram_linux_cached_mb();
+    const double pc_delta = (pc1 > pc0) ? (pc1 - pc0) : 0.0;
+
+    printf("CUDA_ENGRAM_SSD shards=%u disk=%.3fGiB direct_io=%u res_vram=0.000GiB pf128_all_shards=%.2fms dec1_1shard=%.1fus reads=%llu dedup=%llu page_cache_delta=%.2fMB\n",
+           s_ssd.stats.num_shards,
+           static_cast<double>(s_ssd.stats.total_disk_bytes) / (1024.0 * 1024.0 * 1024.0),
+           s_ssd.shards[0].direct_io ? 1u : 0u,
+           pf_ssd_ms, dec_ssd_us,
+           static_cast<unsigned long long>(s_ssd.stats.ssd_reads_issued),
+           static_cast<unsigned long long>(s_ssd.stats.dedup_page_hits),
+           pc_delta);
+
+    if (test_vram) {
+        /* Stream shard 0 directly into GPU VRAM via O_DIRECT (0 page-cache bloat!) and run k_eng_engram_vram_gather! */
+        const auto& sh0 = s_ssd.shards[0];
+        uint16_t* d_tab = nullptr;
+        const double vpc0 = be_engram_linux_cached_mb();
+        auto tv_ld0 = std::chrono::steady_clock::now();
+        if (cudaMalloc(&d_tab, sh0.file_bytes) != cudaSuccess || !d_tab) {
+            fprintf(stderr, "cudaMalloc %.3f GiB failed for --engram-vram\n", static_cast<double>(sh0.file_bytes) / (1024.0*1024.0*1024.0));
+            return BE_ERR_INTERNAL;
+        }
+        const size_t chunk = 32u * 1024u * 1024u;
+        void* h_stage = nullptr;
+        if (posix_memalign(&h_stage, 4096, chunk) != 0) { cudaFree(d_tab); return BE_ERR_INTERNAL; }
+        uint64_t off = 0;
+        while (off < sh0.file_bytes) {
+            uint64_t rem = sh0.file_bytes - off;
+            size_t want_io = static_cast<size_t>(rem < chunk ? ((rem + 4095ULL) & ~4095ULL) : chunk);
+            size_t copy_b  = static_cast<size_t>(rem < chunk ? rem : chunk);
+            ssize_t got = ::pread(sh0.fd, h_stage, want_io, static_cast<off_t>(off));
+            if (got <= 0) { free(h_stage); cudaFree(d_tab); return BE_ERR_INTERNAL; }
+            cudaMemcpy(reinterpret_cast<uint8_t*>(d_tab) + off, h_stage, copy_b, cudaMemcpyHostToDevice);
+            off += copy_b;
+        }
+        free(h_stage);
+        double preload_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv_ld0).count();
+        const double vpc1 = be_engram_linux_cached_mb();
+        const double vpc_delta = (vpc1 > vpc0) ? (vpc1 - vpc0) : 0.0;
+
+        std::vector<uint64_t> h_rows(M_pf * BE_ENGRAM_NUM_HEADS);
+        for (uint32_t m = 0; m < M_pf; ++m) {
+            int32_t p2 = (m >= 2u) ? qids[m - 2u] : ((m == 1u) ? 2 : 1);
+            int32_t p1 = (m >= 1u) ? qids[m - 1u] : 2;
+            for (uint32_t h = 0; h < BE_ENGRAM_NUM_HEADS; ++h) {
+                h_rows[m * BE_ENGRAM_NUM_HEADS + h] = be_engram_head_row(p2, p1, qids[m], h, sh0.total_rows);
+            }
+        }
+        uint64_t* d_rows = nullptr;
+        uint16_t* d_out  = nullptr;
+        cudaMalloc(&d_rows, h_rows.size() * 8);
+        cudaMalloc(&d_out,  M_pf * BE_ENGRAM_TOK_DIM * 2);
+        cudaMemcpy(d_rows, h_rows.data(), h_rows.size() * 8, cudaMemcpyHostToDevice);
+        /* Warmup */
+        k_eng_engram_vram_gather<<<M_pf * BE_ENGRAM_NUM_HEADS, 96>>>(d_tab, d_rows, d_out, M_pf * BE_ENGRAM_NUM_HEADS);
+        cudaDeviceSynchronize();
+
+        auto tv_pf0 = std::chrono::steady_clock::now();
+        k_eng_engram_vram_gather<<<M_pf * BE_ENGRAM_NUM_HEADS, 96>>>(d_tab, d_rows, d_out, M_pf * BE_ENGRAM_NUM_HEADS);
+        cudaDeviceSynchronize();
+        double pf_vram_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tv_pf0).count();
+
+        auto tv_d0 = std::chrono::steady_clock::now();
+        k_eng_engram_vram_gather<<<BE_ENGRAM_NUM_HEADS, 96>>>(d_tab, d_rows, d_out, BE_ENGRAM_NUM_HEADS);
+        cudaDeviceSynchronize();
+        double dec_vram_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tv_d0).count();
+
+        std::vector<uint16_t> out_vram_d1(BE_ENGRAM_TOK_DIM, 0);
+        cudaMemcpy(out_vram_d1.data(), d_out, BE_ENGRAM_TOK_DIM * 2, cudaMemcpyDeviceToHost);
+        size_t diffs = 0;
+        for (size_t i = 0; i < BE_ENGRAM_TOK_DIM; ++i) if (out_vram_d1[i] != out_ssd_d1[i]) ++diffs;
+
+        printf("CUDA_ENGRAM_VRAM res_vram=%.3fGiB preload=%.1fms (%.2fGiB/s) pf128=%.1fus dec1=%.2fus speedup_dec=%.1fx page_cache_delta=%.2fMB bit_exact_diffs=%zu\n",
+               static_cast<double>(sh0.file_bytes) / (1024.0 * 1024.0 * 1024.0),
+               preload_ms,
+               (static_cast<double>(sh0.file_bytes) / (1024.0 * 1024.0 * 1024.0)) / (preload_ms / 1000.0),
+               pf_vram_us, dec_vram_us,
+               (dec_vram_us > 0.0 ? dec_ssd_us / dec_vram_us : 0.0),
+               vpc_delta, diffs);
+
+        cudaFree(d_rows); cudaFree(d_out); cudaFree(d_tab);
+        if (diffs != 0) return BE_ERR_INTERNAL;
+    }
     return BE_OK;
 }

@@ -8,17 +8,25 @@ pub enum CacheTier {
     SsdDirect,
 }
 
-/// One cached prefix entry storing exact token sequence identity, media hash isolation,
-/// namespace salt, and logical (unpadded!) token length.
-pub struct PrefixEntry {
+pub const PREFIX_SLOT_NONE: u32 = 4294967295u32
+pub const PREFIX_HASH_BUCKETS: u32 = 256u32
+
+/// Dense Structure-of-Arrays (`@derive(std.SoA)`) metadata row for cached prefix entries.
+/// Keeping variable-length `Vec<i32>` token buffers out of the hot metadata columns allows
+/// `PrefixCachePool.lookup` to bucket-filter `(salt, media_hash, first_tok)` in L1D cache
+/// under `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct PrefixMeta {
     pub entry_id: u64,
     pub cache_salt_hash: u64,
     pub media_content_hash: u64,
-    pub tokens: Vec<i32>,
+    pub first_token: i32,
+    pub token_len: u32,
     pub tier: CacheTier,
     pub byte_size: u64,
     pub last_touch_tick: u64,
     pub ref_count: u32,
+    pub next_hash: u32,
 }
 
 /// Result of a prefix cache lookup.
@@ -33,10 +41,12 @@ pub struct PrefixMatch {
     pub tier: CacheTier,
 }
 
-/// Bounded prefix cache pool supporting exact replay, partial hits at arbitrary odd boundaries,
-/// media-hash isolation (VL prompts with different images never collide), and prompt-salt isolation.
+/// O(1) bucketed SoA prefix cache pool supporting exact replay, partial hits at arbitrary odd
+/// boundaries, VL media-hash isolation, and prompt-salt isolation with zero hot-path allocations.
 pub struct PrefixCachePool {
-    pub entries: Vec<PrefixEntry>,
+    pub metas: PrefixMeta.SoA,
+    pub token_store: Vec<Vec<i32>>,
+    pub hash_heads: Vec<u32>,
     pub next_id: u64,
     pub tick: u64,
     pub hits: u64,
@@ -45,7 +55,9 @@ pub struct PrefixCachePool {
 
 pub fn PrefixCachePool.new() -> PrefixCachePool {
     PrefixCachePool {
-        entries: [],
+        metas: PrefixMeta.SoA.new(),
+        token_store: [],
+        hash_heads: Vec.filled(PREFIX_HASH_BUCKETS.to_u64(), PREFIX_SLOT_NONE),
         next_id: 1,
         tick: 0,
         hits: 0,
@@ -53,10 +65,35 @@ pub fn PrefixCachePool.new() -> PrefixCachePool {
     }
 }
 
-/// Computes exact longest common token prefix length without any block-size rounding.
+@inline(always)
+@overflow(wrap)
+priv fn prefix_bucket_index(salt: u64, media: u64, first_tok: i32) -> u64 {
+    let k: u64 = salt ^ (media * 0x9e3779b97f4a7c15u64) ^ (first_tok.to_u32().to_u64() * 0xbf58476d1ce4e5b9u64)
+    let m: u64 = (k ^ (k >> 30)) * 0xbf58476d1ce4e5b9u64
+    ((m ^ (m >> 27)) & 255u64)
+}
+
+/// Vectorized `std.simd.i32x8` exact longest common token prefix length (`32 bytes` per SIMD load)
+/// with scalar tail handling so odd unaligned token lengths (e.g. `137` or `4097`) match bit-identically.
+@inline
 pub fn common_prefix_len(a: [i32], b: [i32]) -> u32 {
     let limit = if a.len() < b.len() { a.len() } else { b.len() }
     let i: u64 = 0
+    while i + 8 <= limit {
+        let va = std.simd.i32x8.load_slice(a, i)
+        let vb = std.simd.i32x8.load_slice(b, i)
+        let eq = va == vb
+        if !std.simd.boolx8.all(eq) {
+            let k: u64 = 0
+            while k < 8 {
+                if a[i + k] != b[i + k] {
+                    return (i + k).to_u32()
+                }
+                k += 1
+            }
+        }
+        i += 8
+    }
     while i < limit {
         if a[i] != b[i] {
             break
@@ -66,7 +103,7 @@ pub fn common_prefix_len(a: [i32], b: [i32]) -> u32 {
     i.to_u32()
 }
 
-/// Park a completed prompt/turn prefix into the pool.
+/// Park a completed prompt/turn prefix into the O(1) bucketed SoA pool.
 pub fn PrefixCachePool.park(
     mut pool: PrefixCachePool,
     cache_salt_hash: u64,
@@ -78,22 +115,31 @@ pub fn PrefixCachePool.park(
     pool.tick += 1
     let id = pool.next_id
     pool.next_id += 1
-    let owned_tokens = tokens.to_vec()
-    pool.entries.push(PrefixEntry {
+    let slot_idx = pool.metas.len().to_u32()
+    let first_tok = if tokens.is_empty() { 0i32 } else { tokens[0] }
+    let bucket = prefix_bucket_index(cache_salt_hash, media_content_hash, first_tok)
+    let prev_head = pool.hash_heads[bucket]
+
+    pool.metas.push(PrefixMeta {
         entry_id: id,
         cache_salt_hash: cache_salt_hash,
         media_content_hash: media_content_hash,
-        tokens: owned_tokens,
+        first_token: first_tok,
+        token_len: tokens.len().to_u32(),
         tier: tier,
         byte_size: byte_size,
         last_touch_tick: pool.tick,
         ref_count: 0,
+        next_hash: prev_head,
     })
+    pool.token_store.push(tokens.to_vec())
+    pool.hash_heads[bucket] = slot_idx
     id
 }
 
-/// Lookup the deepest matching prefix respecting salt isolation, media hash isolation,
-/// and `bypass_cache`. Guarantees `matched_tokens <= prompt.len()` and never over-reports.
+/// O(1)-bucketed lookup of the deepest matching prefix respecting salt isolation, VL media-hash
+/// isolation, and `bypass_cache`. Executes with zero heap allocations and zero buffer copies!
+@inline
 pub fn PrefixCachePool.lookup(
     mut pool: PrefixCachePool,
     cache_salt_hash: u64,
@@ -112,30 +158,39 @@ pub fn PrefixCachePool.lookup(
         }
     }
 
-    let best_idx: Option<u64> = .None
+    let first_tok = prompt[0]
+    let bucket = prefix_bucket_index(cache_salt_hash, media_content_hash, first_tok)
+    let cur = pool.hash_heads[bucket]
+
+    let best_idx: u32 = PREFIX_SLOT_NONE
     let best_len: u32 = 0
     let best_id: u64 = 0
     let best_tier: CacheTier = .GpuRam
     let best_exact = false
 
-    for idx in 0..pool.entries.len() {
-        let e = pool.entries[idx]
-        if e.cache_salt_hash != cache_salt_hash || e.media_content_hash != media_content_hash {
-            continue
+    while cur != PREFIX_SLOT_NONE {
+        let idx = cur.to_u64()
+        let nxt = pool.metas.next_hash[idx]
+        if pool.metas.first_token[idx] == first_tok
+            && pool.metas.cache_salt_hash[idx] == cache_salt_hash
+            && pool.metas.media_content_hash[idx] == media_content_hash
+        {
+            let shared = common_prefix_len(pool.token_store[idx], prompt)
+            if shared > best_len {
+                best_len = shared
+                best_idx = cur
+                best_id = pool.metas.entry_id[idx]
+                best_tier = pool.metas.tier[idx]
+                let stored_len = pool.metas.token_len[idx].to_u64()
+                best_exact = shared.to_u64() == prompt.len() && stored_len == prompt.len()
+            }
         }
-        let shared = common_prefix_len(e.tokens, prompt)
-        if shared > best_len {
-            best_len = shared
-            best_idx = .Some(idx)
-            best_id = e.entry_id
-            best_tier = e.tier
-            best_exact = shared.to_u64() == prompt.len() && e.tokens.len() == prompt.len()
-        }
+        cur = nxt
     }
 
-    if best_idx is .Some(idx) && best_len > 0 {
+    if best_idx != PREFIX_SLOT_NONE && best_len > 0 {
         pool.tick += 1
-        pool.entries[idx].last_touch_tick = pool.tick
+        pool.metas.last_touch_tick[best_idx.to_u64()] = pool.tick
         pool.hits += 1
         return PrefixMatch {
             hit: true,

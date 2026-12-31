@@ -51,6 +51,9 @@ int main(int argc, char** argv) {
     int32_t eos_id = -1;
     uint32_t spec_on = 0;
     std::string ssd_prefix;
+    std::string engram_bench_path;
+    uint32_t engram_vram = 0;
+    uint32_t selftest_codecs = 0;
     uint32_t batch_b = 4;
 
     for (int i = 1; i < argc; ++i) {
@@ -81,6 +84,18 @@ int main(int argc, char** argv) {
         else if (a == "--port") opts.roce_port = static_cast<uint32_t>(atoi(next()));
         else if (a == "--peer") opts.roce_peer_host = next();
         else if (a == "--vision") opts.load_vision = 1;
+        else if (a == "--selftest-codecs") selftest_codecs = 1;
+        else if (a == "--engram-bench") engram_bench_path = next();
+        else if (a == "--engram-vram") engram_vram = 1;
+    }
+
+    if (selftest_codecs) {
+        int32_t st_rc = be_engine_selftest_codecs();
+        if (!opts.model_path && engram_bench_path.empty()) return (st_rc == BE_OK) ? 0 : 1;
+    }
+    if (!engram_bench_path.empty()) {
+        int32_t eb_rc = be_engine_engram_bench(engram_bench_path.c_str(), engram_vram);
+        if (!opts.model_path) return (eb_rc == BE_OK) ? 0 : 1;
     }
 
     if (mode == "vision") opts.load_vision = 1;

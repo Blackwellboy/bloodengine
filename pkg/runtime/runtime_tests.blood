@@ -350,3 +350,95 @@ test "paged kv block pool shares prefixes pins active slots and evicts oldest un
     assert st.evictions == 1
     assert st.prefix_hits == 1
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_soa_prefix_expert_sam_engram_cycle(
+    mut prefix_pool: PrefixCachePool,
+    prompt: [i32],
+    mut expert_mgr: SsdExpertManager,
+    routed: [u32],
+    mut lookahead_buf: Vec<u32>,
+    sam: SkeletonSam,
+    mut sam_buf: Vec<i32>,
+    mut engram_rows: Vec<u64>,
+) -> (PrefixMatch, ExpertResolveStats, u32, u32, u32, ColdPrefillPlan) {
+    let pm = prefix_pool.lookup(7, 42, prompt, false)
+    let es = expert_mgr.resolve_layer_routes(2, routed, 128)
+    let la = expert_mgr.plan_lookahead_prefetch(3, routed, 2, mut lookahead_buf)
+    let sc = sam.propose_copy_into(-1.4, true, mut sam_buf)
+    let er = plan_unique_engram_rows(prompt, 0, 8, 3, 1_048_576, mut engram_rows)
+    let traits = ColdPrefillTraits {
+        has_recurrent_ssm: true,
+        sparse_indexer_budget: 2048,
+        sliding_window: 0,
+        ssd_offloaded_experts: true,
+    }
+    let cp = plan_cold_prefill(.AppleM5Max, .JangHT { avg_bits_x10: 23 }, traits, 4096)
+    (pm, es, la, sc, er, cp)
+}
+
+test "soa o1 prefix cache expert router ring-hash sam engram ticket and cold prefill run zero-alloc" {
+    let prefix_pool = PrefixCachePool.new()
+    let base: Vec<i32> = Vec.with_capacity(261)
+    for i in 0..261i32 {
+        base.push(1000 + i)
+    }
+    let _ = prefix_pool.park(7, 42, base, .GpuRam, 32768)
+
+    let query: Vec<i32> = Vec.with_capacity(300)
+    for i in 0..261i32 {
+        query.push(1000 + i)
+    }
+    for i in 0..39i32 {
+        query.push(5000 + i)
+    }
+
+    let expert_mgr = SsdExpertManager.new(8, 8)
+    for e in 0..16u32 {
+        expert_mgr.register_expert(2, e, if e < 8 { .GpuHot } else { .HostRam }, 2_097_152)
+        expert_mgr.register_expert(3, e, .SsdCold, 2_097_152)
+    }
+    let routed: Vec<u32> = [1, 3, 5, 7]
+    let lookahead_buf: Vec<u32> = Vec.with_capacity(8)
+
+    let sam = SkeletonSam.new(16)
+    sam.feed([1000, 1001, 1002, 1003, 1004, 1005, 888, 999, 1000, 1001, 1002, 1003])
+    let sam_buf: Vec<i32> = Vec.with_capacity(16)
+    let engram_rows: Vec<u64> = Vec.with_capacity(16)
+
+    let res = zero_alloc_soa_prefix_expert_sam_engram_cycle(
+        mut prefix_pool,
+        query,
+        mut expert_mgr,
+        routed,
+        mut lookahead_buf,
+        sam,
+        mut sam_buf,
+        mut engram_rows,
+    )
+    assert res.0.hit && res.0.matched_tokens == 261 && !res.0.exact_full_replay
+    assert res.1.gpu_hits == 4 && res.1.zero_host_sync
+    assert res.2 == 2 && lookahead_buf.len() == 2
+    assert res.3 == 4 && sam_buf[0] == 1004 && sam_buf[1] == 1005 && sam_buf[2] == 888 && sam_buf[3] == 999
+    assert res.4 == 8
+    assert res.5.gemm_path == .Metal4NaxInt8Mpp
+    assert res.5.recurrent_path == (.ParallelChunkedWyatt { chunk_tokens: 128 })
+    assert res.5.attention_path == (.BlockSparseIndexerTopB { budget_tokens: 2048 })
+    assert res.5.ssd_double_buffer_sweep
+
+    // Verify dual-mode Engram residency selection (120.85 GiB Engram pack on 128 GiB Spark vs 288 GiB B300)
+    let engram_120g: u64 = 129_761_705_984
+    let spark_plan = select_engram_plan(.Auto, engram_120g, 25_000_000_000, 137_438_953_472, 137_438_953_472)
+    assert spark_plan.resolved_mode == .SsdDirectAsync
+    assert spark_plan.use_o_direct_or_fnocache
+    assert spark_plan.prefetch_lead_layers == 3
+
+    let b300_vram_plan = select_engram_plan(.VramResident, engram_120g, 25_000_000_000, 309_237_645_312, 532_575_944_704)
+    assert b300_vram_plan.resolved_mode == .VramResident
+    assert b300_vram_plan.resident_bytes == engram_120g
+
+    // Verify linear EngramPrefetchTicket ownership completion
+    let ticket = issue_engram_prefetch(11, 8, 4096)
+    let done = complete_engram_prefetch(move ticket)
+    assert done.0 == 11 && done.1 == 32768
+}

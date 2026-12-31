@@ -42,9 +42,9 @@ pub fn arch_from_model_type(model_type: str) -> ArchFamily {
         "ernie4_5" | "exaone4" | "baichuan_m1" | "internlm2" | "starcoder2" | "afmoe" |
         "bitnet" | "bonsai" | "openelm" | "apertus1p5" | "laguna" | "nanochat" | "openpangu_v2" => .DecoderGqa,
 
-        "deepseek_v2" | "deepseek_v3" | "deepseek_v4" | "deepseek_v4_1" | "ergo" | "dots3_note" => .DeepSeekMla,
+        "deepseek_v2" | "deepseek_v3" | "deepseek_v4" | "deepseek_v4_1" | "deepseek_v41" | "ergo" | "dots3_note" => .DeepSeekMla,
 
-        "qwen3_5" | "qwen3_5_moe" | "qwen3_next" | "qwen4" | "qwen4_exp" | "qwen4_moe" => .HybridGdn,
+        "qwen3_5" | "qwen3_5_moe" | "qwen3_next" | "qwen4" | "qwen4_exp" | "qwen4_moe" | "qwen4_moe_text" | "qwen4_vl" => .HybridGdn,
 
         "ling" | "ling_3_2" | "ling_3_3" | "bailing_moe" | "bailing_hybrid" |
         "bailing_moe_v3_vl" | "kimi_k3" | "kimi_linear" => .HybridKda,
@@ -61,7 +61,8 @@ pub fn arch_from_model_type(model_type: str) -> ArchFamily {
 
         "minimax" | "minimax_m2" | "minimax_m3" | "minimax_m3_1" => .MiniMaxMoe,
 
-        "deberta" | "deberta-v2" | "bert" | "roberta" | "modernbert" | "nomic_bert" | "distilbert" => .EncoderBidirectional,
+        "deberta" | "deberta-v2" | "bert" | "roberta" | "modernbert" | "nomic_bert" | "distilbert" |
+        "parakeet_tdt" | "fastconformer" | "conformer" => .EncoderBidirectional,
 
         "diffusion_gemma" => .BlockDiffusion,
 

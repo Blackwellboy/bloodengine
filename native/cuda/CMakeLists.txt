@@ -35,6 +35,7 @@ if(BE_BUILD_SPARK)
     )
     target_include_directories(bloodengine_cuda_spark PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../common
         ${CMAKE_CURRENT_SOURCE_DIR}/common
         ${CMAKE_CURRENT_SOURCE_DIR}/spark
         /usr/local/cuda/include
@@ -102,6 +103,21 @@ if(BE_BUILD_SPARK)
         $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
     )
     target_link_libraries(be_blackwell_verify PRIVATE ${CMAKE_DL_LIBS})
+
+    add_executable(be_audio_cli spark/spark_audio.cu)
+    target_include_directories(be_audio_cli PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../common
+        ${CMAKE_CURRENT_SOURCE_DIR}/common
+        ${CMAKE_CURRENT_SOURCE_DIR}/spark
+        /usr/local/cuda/include
+    )
+    set_target_properties(be_audio_cli PROPERTIES
+        CUDA_ARCHITECTURES "${BE_SPARK_ARCHS}"
+    )
+    target_compile_options(be_audio_cli PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:${BE_CUDA_COMMON_FLAGS}>
+    )
 endif()
 
 if(BE_BUILD_BLACKWELL)

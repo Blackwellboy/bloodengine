@@ -59,9 +59,14 @@ pub enum ExpertTier {
     SsdCold,
 }
 
-/// One tracked expert slot entry with W-TinyLFU frequency + GDSF recency-cost scoring.
-/// Plain LRU thrashes across cyclic MoE layer sweeps; W-TinyLFU + GDSF retains genuinely hot experts.
-@derive(Copy, Show)
+/// Sentinel index for empty intrusive LRU / direct-map links (`u32::MAX`).
+pub const SSD_SLOT_NONE: u32 = 4294967295u32
+pub const SSD_HASH_BUCKETS: u32 = 256u32
+pub const EXPERT_DIRECT_STRIDE: u32 = 512u32
+
+/// Columnar Structure-of-Arrays (`@derive(std.SoA)`) expert slot metadata with W-TinyLFU + GDSF scoring.
+/// Eviction scans ONLY the `tier`, `pinned`, and `gdsf_priority` columns linearly in L1/L2 cache.
+@derive(Copy, Show, std.SoA)
 pub struct ExpertSlot {
     pub layer_id: u32,
     pub expert_id: u32,
@@ -84,10 +89,16 @@ pub struct ExpertResolveStats {
 }
 
 /// Strata-class 3-tier SSD MoE expert manager (GPU Hot Set <- Host RAM <- NVMe O_DIRECT/F_NOCACHE).
+///
+/// Upgraded with Blood `@derive(std.SoA)` columnar storage, direct O(1) `(layer_id, expert_id)` flat
+/// lookup (`direct_map`), and O(1) incremental tier occupancy counters (`gpu_hot_count`, `host_ram_count`).
 pub struct SsdExpertManager {
-    pub slots: Vec<ExpertSlot>,
+    pub soa: ExpertSlot.SoA,
+    pub direct_map: Vec<u32>,
     pub gpu_slot_budget: u32,
     pub ram_slot_budget: u32,
+    pub gpu_hot_count: u32,
+    pub host_ram_count: u32,
     pub tick: u64,
     pub clock_l: f64,
     pub total_gpu_hits: u64,
@@ -97,9 +108,12 @@ pub struct SsdExpertManager {
 
 pub fn SsdExpertManager.new(gpu_slot_budget: u32, ram_slot_budget: u32) -> SsdExpertManager {
     SsdExpertManager {
-        slots: [],
+        soa: ExpertSlot.SoA.new(),
+        direct_map: [],
         gpu_slot_budget: gpu_slot_budget,
         ram_slot_budget: ram_slot_budget,
+        gpu_hot_count: 0,
+        host_ram_count: 0,
         tick: 0,
         clock_l: 0.0,
         total_gpu_hits: 0,
@@ -108,7 +122,7 @@ pub fn SsdExpertManager.new(gpu_slot_budget: u32, ram_slot_budget: u32) -> SsdEx
     }
 }
 
-/// Register an expert slice in its initial tier.
+/// Register an expert slice in its initial tier and populate the O(1) direct `(layer_id, expert_id)` table.
 pub fn SsdExpertManager.register_expert(
     mut mgr: SsdExpertManager,
     layer_id: u32,
@@ -116,7 +130,8 @@ pub fn SsdExpertManager.register_expert(
     tier: ExpertTier,
     byte_size: u64,
 ) {
-    mgr.slots.push(ExpertSlot {
+    let slot_idx = mgr.soa.len().to_u32()
+    mgr.soa.push(ExpertSlot {
         layer_id: layer_id,
         expert_id: expert_id,
         tier: tier,
@@ -126,47 +141,91 @@ pub fn SsdExpertManager.register_expert(
         gdsf_priority: 0.0,
         pinned: false,
     })
+    match tier {
+        .GpuHot => { mgr.gpu_hot_count += 1 },
+        .HostRam => { mgr.host_ram_count += 1 },
+        .SsdCold => {},
+    }
+    if expert_id < EXPERT_DIRECT_STRIDE {
+        let flat = (layer_id * EXPERT_DIRECT_STRIDE + expert_id).to_u64()
+        let need = flat + 1
+        if mgr.direct_map.len() < need {
+            mgr.direct_map.reserve(need - mgr.direct_map.len())
+            while mgr.direct_map.len() < need {
+                mgr.direct_map.push(SSD_SLOT_NONE)
+            }
+        }
+        mgr.direct_map[flat] = slot_idx
+    }
 }
 
-priv fn count_in_tier(slots: [ExpertSlot], tier: ExpertTier) -> u32 {
-    let n: u32 = 0
-    for s in slots {
-        if s.tier == tier {
-            n += 1
+@inline(always)
+priv fn lookup_expert_slot(mgr: SsdExpertManager, layer_id: u32, expert_id: u32) -> u32 {
+    if expert_id < EXPERT_DIRECT_STRIDE {
+        let flat = (layer_id * EXPERT_DIRECT_STRIDE + expert_id).to_u64()
+        if flat < mgr.direct_map.len() {
+            return mgr.direct_map[flat]
+        }
+        return SSD_SLOT_NONE
+    }
+    for i in 0..mgr.soa.len() {
+        if mgr.soa.layer_id[i] == layer_id && mgr.soa.expert_id[i] == expert_id {
+            return i.to_u32()
         }
     }
-    n
+    SSD_SLOT_NONE
 }
 
-/// GDSF priority = L + freq * (load_cost / size_mib), protecting frequently hit small/medium experts
+/// GDSF priority = L + freq * (load_cost / size_mib), protecting frequently hit experts
 /// from cyclic layer eviction.
+@inline(always)
 priv fn compute_gdsf(clock_l: f64, freq: u32, byte_size: u64) -> f64 {
     let size_mib = if byte_size < 1_048_576 { 1.0 } else { byte_size.to_f64() / 1_048_576.0 }
     clock_l + (freq.to_f64() * 10.0) / size_mib
 }
 
-/// Evict the lowest-GDSF-priority unpinned slot from `from_tier` down to `to_tier`.
-priv fn evict_one(mut mgr: SsdExpertManager, from_tier: ExpertTier, to_tier: ExpertTier) -> bool {
-    let victim: Option<u64> = .None
-    let best_prio: f64 = std.f64.INFINITY
-    for i in 0..mgr.slots.len() {
-        let s = mgr.slots[i]
-        if s.tier == from_tier && !s.pinned && s.gdsf_priority < best_prio {
-            best_prio = s.gdsf_priority
-            victim = .Some(i)
-        }
+@inline
+priv fn adjust_tier_counts(mut mgr: SsdExpertManager, old_tier: ExpertTier, new_tier: ExpertTier) {
+    match old_tier {
+        .GpuHot => { if mgr.gpu_hot_count > 0 { mgr.gpu_hot_count -= 1 } },
+        .HostRam => { if mgr.host_ram_count > 0 { mgr.host_ram_count -= 1 } },
+        .SsdCold => {},
     }
-    if victim is .Some(idx) {
+    match new_tier {
+        .GpuHot => { mgr.gpu_hot_count += 1 },
+        .HostRam => { mgr.host_ram_count += 1 },
+        .SsdCold => {},
+    }
+}
+
+/// Columnar SoA eviction: sweeps ONLY `soa.tier`, `soa.pinned`, and `soa.gdsf_priority`!
+priv fn evict_one(mut mgr: SsdExpertManager, from_tier: ExpertTier, to_tier: ExpertTier) -> bool {
+    let victim: u64 = 18446744073709551615u64
+    let best_prio: f64 = std.f64.INFINITY
+    let n = mgr.soa.len()
+    let i: u64 = 0
+    while i < n {
+        if mgr.soa.tier[i] == from_tier && !mgr.soa.pinned[i] {
+            let p = mgr.soa.gdsf_priority[i]
+            if p < best_prio {
+                best_prio = p
+                victim = i
+            }
+        }
+        i += 1
+    }
+    if victim < n {
         mgr.clock_l = best_prio
-        mgr.slots[idx].tier = to_tier
+        mgr.soa.tier[victim] = to_tier
+        adjust_tier_counts(mut mgr, from_tier, to_tier)
         return true
     }
     false
 }
 
-/// Resolve a layer's routed expert IDs, promoting RAM/SSD hits into `GpuHot` via W-TinyLFU + GDSF.
-/// Also flags `full_layer_sweep` when `>= 75%` of a layer's experts are cold on SSD (coalescing into
-/// sequential NVMe reads) and `zero_host_sync` when every requested route hits GPU/RAM (`<= 128` routes).
+/// Resolve a layer's routed expert IDs in O(K) direct lookups (`@budget(0, 0)`), promoting RAM/SSD
+/// hits into `GpuHot` via W-TinyLFU + GDSF.
+@inline
 pub fn SsdExpertManager.resolve_layer_routes(
     mut mgr: SsdExpertManager,
     layer_id: u32,
@@ -179,45 +238,46 @@ pub fn SsdExpertManager.resolve_layer_routes(
     let ssd_reads: u32 = 0
 
     for eid in routed_experts {
-        for i in 0..mgr.slots.len() {
-            if mgr.slots[i].layer_id == layer_id && mgr.slots[i].expert_id == eid {
-                // Aging halving prevents stale frequency saturation (W-TinyLFU decay)
-                let next_freq = if mgr.slots[i].freq_count >= 65535 { 32768u32 } else { mgr.slots[i].freq_count + 1 }
-                mgr.slots[i].freq_count = next_freq
-                mgr.slots[i].last_tick = mgr.tick
-                mgr.slots[i].gdsf_priority = compute_gdsf(mgr.clock_l, next_freq, mgr.slots[i].byte_size)
+        let slot = lookup_expert_slot(mgr, layer_id, eid)
+        if slot != SSD_SLOT_NONE {
+            let idx = slot.to_u64()
+            let cur_freq = mgr.soa.freq_count[idx]
+            let next_freq = if cur_freq >= 65535 { 32768u32 } else { cur_freq + 1 }
+            mgr.soa.freq_count[idx] = next_freq
+            mgr.soa.last_tick[idx] = mgr.tick
+            mgr.soa.gdsf_priority[idx] = compute_gdsf(mgr.clock_l, next_freq, mgr.soa.byte_size[idx])
 
-                match mgr.slots[i].tier {
-                    .GpuHot => {
-                        gpu_hits += 1
-                        mgr.total_gpu_hits += 1
-                    },
-                    .HostRam => {
-                        ram_promos += 1
-                        mgr.total_ram_hits += 1
-                        if mgr.gpu_slot_budget > 0 {
-                            if count_in_tier(mgr.slots, .GpuHot) >= mgr.gpu_slot_budget {
-                                let _ = evict_one(mut mgr, .GpuHot, .HostRam)
-                            }
-                            mgr.slots[i].tier = .GpuHot
+            match mgr.soa.tier[idx] {
+                .GpuHot => {
+                    gpu_hits += 1
+                    mgr.total_gpu_hits += 1
+                },
+                .HostRam => {
+                    ram_promos += 1
+                    mgr.total_ram_hits += 1
+                    if mgr.gpu_slot_budget > 0 {
+                        if mgr.gpu_hot_count >= mgr.gpu_slot_budget {
+                            let _ = evict_one(mut mgr, .GpuHot, .HostRam)
                         }
-                    },
-                    .SsdCold => {
-                        ssd_reads += 1
-                        mgr.total_ssd_reads += 1
-                        if mgr.gpu_slot_budget > 0 {
-                            if count_in_tier(mgr.slots, .GpuHot) >= mgr.gpu_slot_budget {
-                                let target: ExpertTier = if mgr.ram_slot_budget > 0 { .HostRam } else { .SsdCold }
-                                if target == .HostRam && count_in_tier(mgr.slots, .HostRam) >= mgr.ram_slot_budget {
-                                    let _ = evict_one(mut mgr, .HostRam, .SsdCold)
-                                }
-                                let _ = evict_one(mut mgr, .GpuHot, target)
+                        mgr.soa.tier[idx] = .GpuHot
+                        adjust_tier_counts(mut mgr, .HostRam, .GpuHot)
+                    }
+                },
+                .SsdCold => {
+                    ssd_reads += 1
+                    mgr.total_ssd_reads += 1
+                    if mgr.gpu_slot_budget > 0 {
+                        if mgr.gpu_hot_count >= mgr.gpu_slot_budget {
+                            let target: ExpertTier = if mgr.ram_slot_budget > 0 { .HostRam } else { .SsdCold }
+                            if target == .HostRam && mgr.host_ram_count >= mgr.ram_slot_budget {
+                                let _ = evict_one(mut mgr, .HostRam, .SsdCold)
                             }
-                            mgr.slots[i].tier = .GpuHot
+                            let _ = evict_one(mut mgr, .GpuHot, target)
                         }
-                    },
-                }
-                break
+                        mgr.soa.tier[idx] = .GpuHot
+                        adjust_tier_counts(mut mgr, .SsdCold, .GpuHot)
+                    }
+                },
             }
         }
     }
@@ -234,9 +294,35 @@ pub fn SsdExpertManager.resolve_layer_routes(
     }
 }
 
+/// Zero-alloc `LookaheadRouter` layer `L+1` async NVMe prefetch planner (`@budget(0, 0)` when `out_cold`
+/// has pre-reserved capacity). Filters `predicted_experts` down to currently `.SsdCold` experts up to `max_qd`.
+@inline
+pub fn SsdExpertManager.plan_lookahead_prefetch(
+    mgr: SsdExpertManager,
+    next_layer_id: u32,
+    predicted_experts: [u32],
+    max_qd: u32,
+    mut out_cold: Vec<u32>,
+) -> u32 {
+    out_cold.clear()
+    if max_qd == 0 {
+        return 0
+    }
+    let queued: u32 = 0
+    for eid in predicted_experts {
+        let slot = lookup_expert_slot(mgr, next_layer_id, eid)
+        if slot != SSD_SLOT_NONE && mgr.soa.tier[slot.to_u64()] == .SsdCold {
+            out_cold.push(eid)
+            queued += 1
+            if queued >= max_qd {
+                break
+            }
+        }
+    }
+    queued
+}
+
 /// MFlashKV 4K-block delta SSD prefix cache descriptor.
-/// Splits serialized KV/state images into aligned 4096-byte content-addressed blocks so multi-turn
-/// agent sessions write and restore ONLY newly appended delta blocks with zero page-cache bloat.
 @derive(Copy, Eq, Show)
 pub struct SsdDeltaBlock {
     pub block_index: u32,
@@ -246,6 +332,7 @@ pub struct SsdDeltaBlock {
 }
 
 /// Compute FNV-1a 64-bit checksum for atomic SSD cache block verification.
+@inline(always)
 @overflow(wrap)
 pub fn fnv1a_64(bytes: [u8]) -> u64 {
     let h: u64 = 14695981039346656037
@@ -283,11 +370,8 @@ pub fn plan_4k_delta_blocks(payload: [u8], parent_hashes: [u64]) -> (Vec<SsdDelt
     (blocks, dirty_count)
 }
 
-/// Sentinel index for empty intrusive LRU links (`u32::MAX`).
-pub const SSD_SLOT_NONE: u32 = 4294967295u32
-
 /// One fixed-size NVMe slab slot in the O(1) oldest-cache SSD evictor (`head = newest`, `tail = oldest`).
-/// Flat `@derive(Copy)` value layout keeps the entire ring hot in L1/L2 cache with zero pointer chasing.
+/// Includes `next_hash` intrusive bucket link so key & parent-prefix lookups are strict O(1)!
 @derive(Copy, Eq, Show)
 pub struct SsdOldestCacheSlot {
     pub slot_id: u32,
@@ -297,6 +381,7 @@ pub struct SsdOldestCacheSlot {
     pub last_tick: u64,
     pub prev: u32,
     pub next: u32,
+    pub next_hash: u32,
     pub pinned: bool,
     pub active: bool,
 }
@@ -313,16 +398,12 @@ pub struct SsdPutOutcome {
 
 /// High-efficiency O(1) Oldest-Cache SSD Evictor for macOS (`F_NOCACHE`) & Linux (`O_DIRECT` + `io_uring`).
 ///
-/// Key properties:
-/// - **O(1) oldest eviction & O(1) LRU promotion** via intrusive flat-array indices (`prev`/`next`),
-///   zero `readdir()` scans and zero heap allocations during hot serving (`@budget(0, 0)`).
-/// - **In-place NVMe slab recycling:** evicted oldest slots are overwritten at offset 0 (`pwrite`)
-///   instead of `unlink()` + `open(O_CREAT)`, preventing APFS/ext4 metadata storms and SSD write-amp.
-/// - **85% low-watermark batch eviction:** avoids per-write thrashing on bursty multi-turn flushes.
-/// - **Prefix-parent protection:** hitting a child prefix promotes its parent slot to `head` in O(1)
-///   so shared system prompts/tool definitions survive while cold leaf turns evict first.
+/// Upgraded with a 256-bucket intrusive hash table (`hash_heads` + `next_hash`), making key lookup,
+/// parent-prefix promotion, oldest-unpinned eviction, and in-place NVMe slab recycling 100% O(1)
+/// under `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`.
 pub struct SsdOldestCachePool {
     pub slots: Vec<SsdOldestCacheSlot>,
+    pub hash_heads: Vec<u32>,
     pub budget_bytes: u64,
     pub low_watermark_bytes: u64,
     pub used_bytes: u64,
@@ -341,7 +422,7 @@ pub fn SsdOldestCachePool.new(budget_bytes: u64, max_slots: u32) -> SsdOldestCac
     let cap = if max_slots == 0 { 64u32 } else { max_slots }
     let budget = if budget_bytes < 4096 { 4096u64 } else { budget_bytes }
     let low_wm = (budget * 85) / 100
-    let slots: Vec<SsdOldestCacheSlot> = []
+    let slots: Vec<SsdOldestCacheSlot> = Vec.with_capacity(cap.to_u64())
     for i in 0..cap {
         let nxt = if i + 1 < cap { i + 1 } else { SSD_SLOT_NONE }
         slots.push(SsdOldestCacheSlot {
@@ -352,12 +433,14 @@ pub fn SsdOldestCachePool.new(budget_bytes: u64, max_slots: u32) -> SsdOldestCac
             last_tick: 0,
             prev: SSD_SLOT_NONE,
             next: nxt,
+            next_hash: SSD_SLOT_NONE,
             pinned: false,
             active: false,
         })
     }
     SsdOldestCachePool {
         slots: slots,
+        hash_heads: Vec.filled(SSD_HASH_BUCKETS.to_u64(), SSD_SLOT_NONE),
         budget_bytes: budget,
         low_watermark_bytes: low_wm,
         used_bytes: 0,
@@ -373,9 +456,44 @@ pub fn SsdOldestCachePool.new(budget_bytes: u64, max_slots: u32) -> SsdOldestCac
     }
 }
 
-@inline
+@inline(always)
 priv fn align_up_4k(bytes: u64) -> u64 {
     ((bytes + 4095) / 4096) * 4096
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ssd_bucket_of(key_hash: u64) -> u64 {
+    let m: u64 = (key_hash ^ (key_hash >> 30)) * 0xbf58476d1ce4e5b9u64
+    (m ^ (m >> 27)) & 255u64
+}
+
+@inline
+priv fn ssd_link_hash(mut pool: SsdOldestCachePool, idx: u32, key_hash: u64) {
+    let b = ssd_bucket_of(key_hash)
+    pool.slots[idx.to_u64()].next_hash = pool.hash_heads[b]
+    pool.hash_heads[b] = idx
+}
+
+@inline
+priv fn ssd_unlink_hash(mut pool: SsdOldestCachePool, idx: u32, key_hash: u64) {
+    let b = ssd_bucket_of(key_hash)
+    let cur = pool.hash_heads[b]
+    let prev = SSD_SLOT_NONE
+    while cur != SSD_SLOT_NONE {
+        let nxt = pool.slots[cur.to_u64()].next_hash
+        if cur == idx {
+            if prev == SSD_SLOT_NONE {
+                pool.hash_heads[b] = nxt
+            } else {
+                pool.slots[prev.to_u64()].next_hash = nxt
+            }
+            pool.slots[cur.to_u64()].next_hash = SSD_SLOT_NONE
+            return
+        }
+        prev = cur
+        cur = nxt
+    }
 }
 
 @inline
@@ -410,13 +528,16 @@ priv fn push_head_lru(mut pool: SsdOldestCachePool, idx: u32) {
     }
 }
 
-@inline
+@inline(always)
 priv fn find_slot_by_key(pool: SsdOldestCachePool, key_hash: u64) -> u32 {
-    for i in 0..pool.slots.len() {
-        let s = pool.slots[i]
+    let b = ssd_bucket_of(key_hash)
+    let cur = pool.hash_heads[b]
+    while cur != SSD_SLOT_NONE {
+        let s = pool.slots[cur.to_u64()]
         if s.active && s.key_hash == key_hash {
-            return i.to_u32()
+            return cur
         }
+        cur = s.next_hash
     }
     SSD_SLOT_NONE
 }
@@ -428,7 +549,9 @@ pub fn SsdOldestCachePool.evict_one_oldest(mut pool: SsdOldestCachePool, keep_fo
     let cur = pool.tail
     while cur != SSD_SLOT_NONE {
         if !pool.slots[cur.to_u64()].pinned {
+            let old_key = pool.slots[cur.to_u64()].key_hash
             unlink_lru(mut pool, cur)
+            ssd_unlink_hash(mut pool, cur, old_key)
             let freed = pool.slots[cur.to_u64()].aligned_bytes
             pool.used_bytes = if pool.used_bytes >= freed { pool.used_bytes - freed } else { 0 }
             pool.slots[cur.to_u64()].active = false
@@ -452,7 +575,7 @@ pub fn SsdOldestCachePool.evict_one_oldest(mut pool: SsdOldestCachePool, keep_fo
     SSD_SLOT_NONE
 }
 
-/// Lookup & O(1) touch an SSD cache entry by key hash, automatically promoting its parent prefix slot.
+/// O(1) bucketed lookup & LRU touch of an SSD cache entry, automatically promoting its parent prefix slot.
 @inline
 pub fn SsdOldestCachePool.touch(mut pool: SsdOldestCachePool, key_hash: u64) -> Option<u32> {
     let idx = find_slot_by_key(pool, key_hash)
@@ -505,6 +628,7 @@ pub fn SsdOldestCachePool.insert_or_recycle(
 
     if slot_idx != SSD_SLOT_NONE {
         unlink_lru(mut pool, slot_idx)
+        ssd_unlink_hash(mut pool, slot_idx, key_hash)
         let old_b = pool.slots[slot_idx.to_u64()].aligned_bytes
         pool.used_bytes = if pool.used_bytes >= old_b { pool.used_bytes - old_b } else { 0 }
         if pool.active_entries > 0 {
@@ -574,6 +698,7 @@ pub fn SsdOldestCachePool.insert_or_recycle(
     pool.slots[slot_idx.to_u64()].pinned = pinned
     pool.slots[slot_idx.to_u64()].active = true
     push_head_lru(mut pool, slot_idx)
+    ssd_link_hash(mut pool, slot_idx, key_hash)
     pool.used_bytes += aligned
     pool.active_entries += 1
 

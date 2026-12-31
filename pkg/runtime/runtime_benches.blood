@@ -1,0 +1,110 @@
+namespace bloodengine.runtime
+
+/// Hardware microbenchmark (`blood bench`): O(1) bucketed SoA `PrefixCachePool.lookup` + `std.simd.i32x8`
+/// prefix scanner across 64 cached prefixes and a 257-token odd-length prompt (`0` heap allocs, `0` copies).
+pub fn bench_prefix_cache_o1_simd_lookup(mut b: std.perf.Bencher) -> u64 {
+    let pool = PrefixCachePool.new()
+    let s: u64 = 0
+    while s < 64 {
+        let seq: Vec<i32> = Vec.with_capacity(257)
+        let k: i32 = 0
+        while k < 257 {
+            seq.push((s.to_i32() * 7) + k)
+            k += 1
+        }
+        let _ = pool.park(s % 8, s % 4, seq, .GpuRam, 16384)
+        s += 1
+    }
+    let query: Vec<i32> = Vec.with_capacity(257)
+    let q: i32 = 0
+    while q < 257 {
+        query.push((37 * 7) + q)
+        q += 1
+    }
+
+    let acc: u64 = 0
+    while b.step() {
+        let m = pool.lookup(37 % 8, 37 % 4, query, false)
+        acc = acc + m.matched_tokens.to_u64()
+    }
+    acc
+}
+
+/// Hardware microbenchmark (`blood bench`): O(1) direct-indexed `@derive(std.SoA)` `SsdExpertManager`
+/// resolving top-8 experts across a 256-expert MoE layer (`0` heap allocs, `0` buffer copies).
+pub fn bench_ssd_expert_soa_o1_resolve(mut b: std.perf.Bencher) -> u64 {
+    let mgr = SsdExpertManager.new(64, 64)
+    let e: u32 = 0
+    while e < 256 {
+        let tier: ExpertTier = if e < 64 { .GpuHot } else if e < 128 { .HostRam } else { .SsdCold }
+        mgr.register_expert(3, e, tier, 4_194_304)
+        e += 1
+    }
+    let routed: Vec<u32> = [3, 11, 19, 27, 35, 43, 51, 59]
+    let acc: u64 = 0
+    while b.step() {
+        let st = mgr.resolve_layer_routes(3, routed, 256)
+        acc = acc + st.gpu_hits.to_u64()
+    }
+    acc
+}
+
+/// Hardware microbenchmark (`blood bench`): O(1) 256-bucket `SsdOldestCachePool.touch` including
+/// O(1) parent-prefix LRU promotion (`0` heap allocs, `0` buffer copies).
+pub fn bench_ssd_oldest_evictor_o1_touch(mut b: std.perf.Bencher) -> u64 {
+    let pool = SsdOldestCachePool.new(67_108_864, 512)
+    let i: u64 = 1
+    while i <= 256 {
+        let parent = if i > 1 { i - 1 } else { 0 }
+        let _ = pool.insert_or_recycle(i * 1009, parent * 1009, 8192, false)
+        i += 1
+    }
+    let acc: u64 = 0
+    let k: u64 = 1
+    while b.step() {
+        let key = ((k & 127) + 64) * 1009
+        if pool.touch(key) is .Some(slot) {
+            acc = acc + slot.to_u64() + 1
+        }
+        k += 1
+    }
+    acc
+}
+
+/// Hardware microbenchmark (`blood bench`): O(1) 4096-bucket ring-hash `SkeletonSam.propose_copy_into`
+/// over a 16,384-token prompt/code history (`0` heap allocs, `0` buffer copies).
+pub fn bench_skeleton_sam_o1_ring_propose(mut b: std.perf.Bencher) -> u64 {
+    let sam = SkeletonSam.new(16)
+    let hist: Vec<i32> = Vec.with_capacity(16384)
+    let i: i32 = 0
+    while i < 16370 {
+        hist.push((i * 31 + 17) & 8191)
+        i += 1
+    }
+    // Plant an exact 6-gram anchor from offset 4096 with 16 continuation tokens
+    let j: u64 = 0
+    while j < 6 {
+        hist.push(sam.history.len().to_i32() * 0 + hist[4096 + j])
+        j += 1
+    }
+    sam.feed(hist)
+    let scratch: Vec<i32> = Vec.with_capacity(32)
+    let acc: u64 = 0
+    while b.step() {
+        let n = sam.propose_copy_into(-1.5, true, mut scratch)
+        acc = acc + n.to_u64()
+    }
+    acc
+}
+
+/// Hardware microbenchmark (`blood bench`): `@overflow(wrap)` O(1) Engram 3-gram conditional-memory row hash.
+pub fn bench_engram_ngram_row_hash(mut b: std.perf.Bencher) -> u64 {
+    let toks: Vec<i32> = [101, 4092, 8812, 331, 9912, 42, 7771, 12004]
+    let acc: u64 = 0
+    let pos: u64 = 2
+    while b.step() {
+        acc = acc ^ engram_ngram_row(toks, 2 + (pos & 5), 3, 16_777_216)
+        pos += 1
+    }
+    acc
+}

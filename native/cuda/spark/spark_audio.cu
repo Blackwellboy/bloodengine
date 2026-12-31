@@ -1,0 +1,441 @@
+/*
+ * spark_audio.cu — Native CUDA Parakeet-TDT 0.6B v3 FastConformer-TDT Speech/Audio ASR Engine.
+ *
+ * Implements:
+ *   - 16 kHz Slaney 128-bin pre-emphasized log-mel frontend (be_parakeet_common.h)
+ *   - Zero-spill CUDA 8x Depthwise-Separable Conv2D Subsampling (OHWI k=3 s=2 + Pointwise 1x1)
+ *   - Zero-spill CUDA 24-Layer FastConformer Encoder (Macaron 0.5x FFN, Transformer-XL RelPosMHA
+ *     with zero-copy idx_rel = (T-1) - t_q + t_k, GLU + 9-tap Depthwise Conv1D + BatchNorm1d + SiLU)
+ *   - GPU joint.enc projection + 2-Layer 640-dim LSTM + TDT Duration-Skip Greedy Transducer Decoder
+ *
+ * Copyright (c) 2026 Jinho Jang (jjang-ai)
+ * Licensed under the MIT License.
+ */
+#include "../common/be_parakeet_common.h"
+#include <cuda_runtime.h>
+#include <chrono>
+
+namespace bloodengine::spark::audio {
+
+__device__ __forceinline__ float warp_sum(float v) {
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    return v;
+}
+__device__ __forceinline__ float silu_d(float x) { return x / (1.0f + expf(-x)); }
+__device__ __forceinline__ float sig_d(float x)  { return 1.0f / (1.0f + expf(-x)); }
+
+static __global__ __launch_bounds__(128, 4) void k_a_conv2d_k3s2(
+    const float* __restrict__ inp, const float* __restrict__ w, const float* __restrict__ b,
+    float* __restrict__ out,
+    uint32_t T_in, uint32_t W_in, uint32_t C_in,
+    uint32_t T_out, uint32_t W_out, uint32_t C_out,
+    uint32_t dw, uint32_t do_relu)
+{
+    const uint32_t co = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t wo = blockIdx.y * blockDim.y + threadIdx.y;
+    const uint32_t to = blockIdx.z;
+    if (co >= C_out || wo >= W_out || to >= T_out) return;
+    const int ti0 = static_cast<int>(to * 2u) - 1;
+    const int wi0 = static_cast<int>(wo * 2u) - 1;
+    float acc = b[co];
+    if (dw != 0u) {
+        const float* wc = w + static_cast<size_t>(co) * 9u;
+        for (int kt = 0; kt < 3; ++kt) {
+            int ti = ti0 + kt;
+            if (ti < 0 || static_cast<uint32_t>(ti) >= T_in) continue;
+            for (int kw = 0; kw < 3; ++kw) {
+                int wi = wi0 + kw;
+                if (wi < 0 || static_cast<uint32_t>(wi) >= W_in) continue;
+                acc = fmaf(inp[(static_cast<size_t>(ti) * W_in + static_cast<uint32_t>(wi)) * C_in + co], wc[kt * 3 + kw], acc);
+            }
+        }
+    } else {
+        const float* wc = w + static_cast<size_t>(co) * 9u * C_in;
+        for (int kt = 0; kt < 3; ++kt) {
+            int ti = ti0 + kt;
+            if (ti < 0 || static_cast<uint32_t>(ti) >= T_in) continue;
+            for (int kw = 0; kw < 3; ++kw) {
+                int wi = wi0 + kw;
+                if (wi < 0 || static_cast<uint32_t>(wi) >= W_in) continue;
+                const float* in_px = inp + (static_cast<size_t>(ti) * W_in + static_cast<uint32_t>(wi)) * C_in;
+                const float* w_px  = wc + static_cast<size_t>(kt * 3 + kw) * C_in;
+                for (uint32_t ci = 0; ci < C_in; ++ci) acc = fmaf(in_px[ci], w_px[ci], acc);
+            }
+        }
+    }
+    if (do_relu != 0u && acc < 0.0f) acc = 0.0f;
+    out[(static_cast<size_t>(to) * W_out + wo) * C_out + co] = acc;
+}
+
+static __global__ __launch_bounds__(128, 4) void k_a_pw2d_relu(
+    const float* __restrict__ inp, const float* __restrict__ w, const float* __restrict__ b,
+    float* __restrict__ out,
+    uint32_t T, uint32_t W, uint32_t C, uint32_t transpose_cm)
+{
+    const uint32_t co = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t wi = blockIdx.y * blockDim.y + threadIdx.y;
+    const uint32_t ti = blockIdx.z;
+    if (co >= C || wi >= W || ti >= T) return;
+    const float* in_px = inp + (static_cast<size_t>(ti) * W + wi) * C;
+    const float* wr = w + static_cast<size_t>(co) * C;
+    float acc = b[co];
+    for (uint32_t ci = 0; ci < C; ++ci) acc = fmaf(in_px[ci], wr[ci], acc);
+    if (acc < 0.0f) acc = 0.0f;
+    if (transpose_cm != 0u) out[static_cast<size_t>(ti) * (C * W) + static_cast<size_t>(co) * W + wi] = acc;
+    else out[(static_cast<size_t>(ti) * W + wi) * C + co] = acc;
+}
+
+static __global__ __launch_bounds__(128, 4) void k_a_linear_f32(
+    const float* __restrict__ w, const float* __restrict__ b,
+    const float* __restrict__ x, float* __restrict__ y,
+    uint32_t M, uint32_t N, uint32_t K, uint32_t act, float res_scale)
+{
+    const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * 4u + warp, m0 = blockIdx.y * 8u;
+    if (row >= N || m0 >= M) return;
+    const uint32_t m_max = M - 1u, K4 = K >> 2u;
+    const float4* __restrict__ w4 = reinterpret_cast<const float4*>(w + static_cast<size_t>(row) * K);
+    const float4* __restrict__ x0 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m0 + 0u < m_max ? m0 + 0u : m_max) * K);
+    const float4* __restrict__ x1 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m0 + 1u < m_max ? m0 + 1u : m_max) * K);
+    const float4* __restrict__ x2 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m0 + 2u < m_max ? m0 + 2u : m_max) * K);
+    const float4* __restrict__ x3 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m0 + 3u < m_max ? m0 + 3u : m_max) * K);
+    const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m0 + 4u < m_max ? m0 + 4u : m_max) * K);
+    const float4* __restrict__ x5 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m0 + 5u < m_max ? m0 + 5u : m_max) * K);
+    const float4* __restrict__ x6 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m0 + 6u < m_max ? m0 + 6u : m_max) * K);
+    const float4* __restrict__ x7 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m0 + 7u < m_max ? m0 + 7u : m_max) * K);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (uint32_t c4 = lane; c4 < K4; c4 += 32u) {
+        const float4 wv = w4[c4];
+        const float4 v0 = x0[c4]; a0 = fmaf(wv.x, v0.x, fmaf(wv.y, v0.y, fmaf(wv.z, v0.z, fmaf(wv.w, v0.w, a0))));
+        const float4 v1 = x1[c4]; a1 = fmaf(wv.x, v1.x, fmaf(wv.y, v1.y, fmaf(wv.z, v1.z, fmaf(wv.w, v1.w, a1))));
+        const float4 v2 = x2[c4]; a2 = fmaf(wv.x, v2.x, fmaf(wv.y, v2.y, fmaf(wv.z, v2.z, fmaf(wv.w, v2.w, a2))));
+        const float4 v3 = x3[c4]; a3 = fmaf(wv.x, v3.x, fmaf(wv.y, v3.y, fmaf(wv.z, v3.z, fmaf(wv.w, v3.w, a3))));
+        const float4 v4 = x4[c4]; a4 = fmaf(wv.x, v4.x, fmaf(wv.y, v4.y, fmaf(wv.z, v4.z, fmaf(wv.w, v4.w, a4))));
+        const float4 v5 = x5[c4]; a5 = fmaf(wv.x, v5.x, fmaf(wv.y, v5.y, fmaf(wv.z, v5.z, fmaf(wv.w, v5.w, a5))));
+        const float4 v6 = x6[c4]; a6 = fmaf(wv.x, v6.x, fmaf(wv.y, v6.y, fmaf(wv.z, v6.z, fmaf(wv.w, v6.w, a6))));
+        const float4 v7 = x7[c4]; a7 = fmaf(wv.x, v7.x, fmaf(wv.y, v7.y, fmaf(wv.z, v7.z, fmaf(wv.w, v7.w, a7))));
+    }
+    a0 = warp_sum(a0); a1 = warp_sum(a1); a2 = warp_sum(a2); a3 = warp_sum(a3);
+    a4 = warp_sum(a4); a5 = warp_sum(a5); a6 = warp_sum(a6); a7 = warp_sum(a7);
+    if (lane == 0u) {
+        const float bias = b ? b[row] : 0.0f;
+        auto emit = [&](uint32_t u, float s_in) {
+            if (m0 + u < M) {
+                float s = s_in + bias;
+                if (act == 1u) s = silu_d(s);
+                if (res_scale > 0.0f) y[static_cast<size_t>(m0 + u) * N + row] += res_scale * s;
+                else y[static_cast<size_t>(m0 + u) * N + row] = s;
+            }
+        };
+        emit(0u, a0); emit(1u, a1); emit(2u, a2); emit(3u, a3);
+        emit(4u, a4); emit(5u, a5); emit(6u, a6); emit(7u, a7);
+    }
+}
+
+static __global__ __launch_bounds__(256, 4) void k_a_layernorm(
+    const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b,
+    float* __restrict__ y, uint32_t M, uint32_t D, float eps)
+{
+    const uint32_t m = blockIdx.x, tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u;
+    if (m >= M) return;
+    __shared__ float sm0[8], sm1[8];
+    const float* xm = x + static_cast<size_t>(m) * D;
+    float* ym = y + static_cast<size_t>(m) * D;
+    float s1 = 0.0f;
+    for (uint32_t i = tid; i < D; i += 256u) s1 += xm[i];
+    s1 = warp_sum(s1);
+    if (lane == 0u) sm0[warp] = s1;
+    __syncthreads();
+    if (warp == 0u) {
+        float t = warp_sum((lane < 8u) ? sm0[lane] : 0.0f);
+        if (lane == 0u) sm0[0] = t / static_cast<float>(D);
+    }
+    __syncthreads();
+    const float mean = sm0[0];
+    float s2 = 0.0f;
+    for (uint32_t i = tid; i < D; i += 256u) { float d = xm[i] - mean; s2 = fmaf(d, d, s2); }
+    s2 = warp_sum(s2);
+    if (lane == 0u) sm1[warp] = s2;
+    __syncthreads();
+    if (warp == 0u) {
+        float t = warp_sum((lane < 8u) ? sm1[lane] : 0.0f);
+        if (lane == 0u) sm1[0] = rsqrtf(t / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+    const float inv = sm1[0];
+    for (uint32_t i = tid; i < D; i += 256u) ym[i] = fmaf((xm[i] - mean) * inv, w[i], b[i]);
+}
+
+static __global__ __launch_bounds__(32, 8) void k_a_relpos_sdpa(
+    const float* __restrict__ q, const float* __restrict__ k,
+    const float* __restrict__ v, const float* __restrict__ r,
+    const float* __restrict__ bu, const float* __restrict__ bv,
+    float* __restrict__ out,
+    uint32_t T, uint32_t H, uint32_t Hd, float scale)
+{
+    const uint32_t h = blockIdx.x, tq = blockIdx.y, lane = threadIdx.x & 31u;
+    if (h >= H || tq >= T) return;
+    const uint32_t D = H * Hd;
+    const float* qh = q + static_cast<size_t>(tq) * D + h * Hd;
+    const float* buh = bu + h * Hd, *bvh = bv + h * Hd;
+    const float qu0 = qh[lane] + buh[lane],             qu1 = qh[32u + lane] + buh[32u + lane];
+    const float qu2 = qh[64u + lane] + buh[64u + lane], qu3 = qh[96u + lane] + buh[96u + lane];
+    const float qv0 = qh[lane] + bvh[lane],             qv1 = qh[32u + lane] + bvh[32u + lane];
+    const float qv2 = qh[64u + lane] + bvh[64u + lane], qv3 = qh[96u + lane] + bvh[96u + lane];
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float m_max = -1e30f, l_sum = 0.0f;
+    for (uint32_t tk = 0; tk < T; ++tk) {
+        const uint32_t irel = (T - 1u) - tq + tk;
+        const float* kh = k + static_cast<size_t>(tk) * D + h * Hd;
+        const float* rh = r + static_cast<size_t>(irel) * D + h * Hd;
+        float dot = qu0 * kh[lane] + qu1 * kh[32u + lane] + qu2 * kh[64u + lane] + qu3 * kh[96u + lane]
+                  + qv0 * rh[lane] + qv1 * rh[32u + lane] + qv2 * rh[64u + lane] + qv3 * rh[96u + lane];
+        float sc = warp_sum(dot) * scale;
+        float m_new = fmaxf(m_max, sc);
+        float alpha = (tk == 0u) ? 0.0f : expf(m_max - m_new);
+        float beta  = expf(sc - m_new);
+        l_sum = fmaf(l_sum, alpha, beta);
+        const float* vh = v + static_cast<size_t>(tk) * D + h * Hd;
+        a0 = fmaf(a0, alpha, beta * vh[lane]);
+        a1 = fmaf(a1, alpha, beta * vh[32u + lane]);
+        a2 = fmaf(a2, alpha, beta * vh[64u + lane]);
+        a3 = fmaf(a3, alpha, beta * vh[96u + lane]);
+        m_max = m_new;
+    }
+    const float inv = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    float* oh = out + static_cast<size_t>(tq) * D + h * Hd;
+    oh[lane] = a0 * inv;        oh[32u + lane] = a1 * inv;
+    oh[64u + lane] = a2 * inv;  oh[96u + lane] = a3 * inv;
+}
+
+static __global__ __launch_bounds__(256, 4) void k_a_glu(
+    const float* __restrict__ pw1, float* __restrict__ out, uint32_t T, uint32_t D)
+{
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= T * D) return;
+    const uint32_t t = idx / D, d = idx % D;
+    const size_t base = static_cast<size_t>(t) * (2u * D);
+    out[idx] = pw1[base + d] * sig_d(pw1[base + D + d]);
+}
+
+static __global__ __launch_bounds__(256, 4) void k_a_dwconv_bn_silu(
+    const float* __restrict__ inp, const float* __restrict__ dw_w,
+    const float* __restrict__ bn_sc, const float* __restrict__ bn_sh,
+    float* __restrict__ out, uint32_t T, uint32_t D, uint32_t K)
+{
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (d >= D || t >= T) return;
+    const int pad = static_cast<int>(K >> 1u);
+    const float* wd = dw_w + static_cast<size_t>(d) * K;
+    float acc = 0.0f;
+    for (uint32_t k = 0; k < K; ++k) {
+        int ti = static_cast<int>(t) + static_cast<int>(k) - pad;
+        if (ti >= 0 && static_cast<uint32_t>(ti) < T) acc = fmaf(inp[static_cast<size_t>(ti) * D + d], wd[k], acc);
+    }
+    out[static_cast<size_t>(t) * D + d] = silu_d(fmaf(acc, bn_sc[d], bn_sh[d]));
+}
+
+} // namespace bloodengine::spark::audio
+
+struct CudaConfLayer {
+    float *nff1_w, *nff1_b, *ff1_w1, *ff1_w2;
+    float *natt_w, *natt_b, *q_w, *k_w, *v_w, *pos_w, *o_w, *bu, *bv;
+    float *nconv_w, *nconv_b, *pw1_w, *dw_w, *bn_sc, *bn_sh, *pw2_w;
+    float *nff2_w, *nff2_b, *ff2_w1, *ff2_w2;
+    float *nout_w, *nout_b;
+};
+
+int main(int argc, char** argv) {
+    using namespace bloodengine::spark::audio;
+    std::string model_dir, wav_path;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
+        else if (a == "--wav" && i + 1 < argc) wav_path = argv[++i];
+    }
+    if (model_dir.empty() || wav_path.empty()) {
+        fprintf(stderr, "Usage: %s --model <parakeet-dir> --wav <16khz.wav>\n", argv[0]);
+        return 2;
+    }
+
+    cudaDeviceProp prop{};
+    cudaGetDeviceProperties(&prop, 0);
+
+    auto t_ld0 = std::chrono::steady_clock::now();
+    BeAudioSafetensors st;
+    if (!st.open(model_dir + "/model.safetensors")) { fprintf(stderr, "Cannot open model.safetensors\n"); return 1; }
+    uint64_t wt_bytes = 0;
+    std::vector<void*> allocs;
+    auto up_f32 = [&](const std::string& name) -> float* {
+        std::vector<float> v;
+        if (!st.read_f32(name, v)) { fprintf(stderr, "Missing tensor: %s\n", name.c_str()); exit(1); }
+        float* d = nullptr;
+        cudaMalloc(&d, v.size() * 4);
+        cudaMemcpy(d, v.data(), v.size() * 4, cudaMemcpyHostToDevice);
+        allocs.push_back(d);
+        wt_bytes += v.size() * 4;
+        return d;
+    };
+
+    float *c0_w = up_f32("encoder.pre_encode.conv.0.weight"), *c0_b = up_f32("encoder.pre_encode.conv.0.bias");
+    float *c2_w = up_f32("encoder.pre_encode.conv.2.weight"), *c2_b = up_f32("encoder.pre_encode.conv.2.bias");
+    float *c3_w = up_f32("encoder.pre_encode.conv.3.weight"), *c3_b = up_f32("encoder.pre_encode.conv.3.bias");
+    float *c5_w = up_f32("encoder.pre_encode.conv.5.weight"), *c5_b = up_f32("encoder.pre_encode.conv.5.bias");
+    float *c6_w = up_f32("encoder.pre_encode.conv.6.weight"), *c6_b = up_f32("encoder.pre_encode.conv.6.bias");
+    float *sub_w = up_f32("encoder.pre_encode.out.weight"),   *sub_b = up_f32("encoder.pre_encode.out.bias");
+    float *jenc_w = up_f32("joint.enc.weight"),               *jenc_b = up_f32("joint.enc.bias");
+
+    const uint32_t L = 24, D = 1024, FF = 4096, H = 8, Hd = 128, K_conv = 9, JD = 640;
+    std::vector<CudaConfLayer> layers(L);
+    for (uint32_t i = 0; i < L; ++i) {
+        std::string lp = "encoder.layers." + std::to_string(i);
+        auto& ly = layers[i];
+        ly.nff1_w = up_f32(lp + ".norm_feed_forward1.weight"); ly.nff1_b = up_f32(lp + ".norm_feed_forward1.bias");
+        ly.ff1_w1 = up_f32(lp + ".feed_forward1.linear1.weight"); ly.ff1_w2 = up_f32(lp + ".feed_forward1.linear2.weight");
+        ly.natt_w = up_f32(lp + ".norm_self_att.weight"); ly.natt_b = up_f32(lp + ".norm_self_att.bias");
+        ly.q_w = up_f32(lp + ".self_attn.linear_q.weight"); ly.k_w = up_f32(lp + ".self_attn.linear_k.weight");
+        ly.v_w = up_f32(lp + ".self_attn.linear_v.weight"); ly.pos_w = up_f32(lp + ".self_attn.linear_pos.weight");
+        ly.o_w = up_f32(lp + ".self_attn.linear_out.weight");
+        ly.bu = up_f32(lp + ".self_attn.pos_bias_u"); ly.bv = up_f32(lp + ".self_attn.pos_bias_v");
+        ly.nconv_w = up_f32(lp + ".norm_conv.weight"); ly.nconv_b = up_f32(lp + ".norm_conv.bias");
+        ly.pw1_w = up_f32(lp + ".conv.pointwise_conv1.weight"); ly.dw_w = up_f32(lp + ".conv.depthwise_conv.weight");
+        ly.pw2_w = up_f32(lp + ".conv.pointwise_conv2.weight");
+
+        std::vector<float> bnw, bnb, bnm, bnv, sc(D), sh(D);
+        st.read_f32(lp + ".conv.batch_norm.weight", bnw); st.read_f32(lp + ".conv.batch_norm.bias", bnb);
+        st.read_f32(lp + ".conv.batch_norm.running_mean", bnm); st.read_f32(lp + ".conv.batch_norm.running_var", bnv);
+        for (uint32_t d = 0; d < D; ++d) {
+            float inv = 1.0f / sqrtf(bnv[d] + 1e-5f);
+            sc[d] = bnw[d] * inv;
+            sh[d] = bnb[d] - bnm[d] * sc[d];
+        }
+        cudaMalloc(&ly.bn_sc, D * 4); cudaMemcpy(ly.bn_sc, sc.data(), D * 4, cudaMemcpyHostToDevice); allocs.push_back(ly.bn_sc);
+        cudaMalloc(&ly.bn_sh, D * 4); cudaMemcpy(ly.bn_sh, sh.data(), D * 4, cudaMemcpyHostToDevice); allocs.push_back(ly.bn_sh);
+
+        ly.nff2_w = up_f32(lp + ".norm_feed_forward2.weight"); ly.nff2_b = up_f32(lp + ".norm_feed_forward2.bias");
+        ly.ff2_w1 = up_f32(lp + ".feed_forward2.linear1.weight"); ly.ff2_w2 = up_f32(lp + ".feed_forward2.linear2.weight");
+        ly.nout_w = up_f32(lp + ".norm_out.weight"); ly.nout_b = up_f32(lp + ".norm_out.bias");
+    }
+    BeParakeetTdtDecoder tdt;
+    if (!tdt.load(st)) { fprintf(stderr, "Failed loading TDT decoder\n"); return 1; }
+    auto vocab = be_parakeet_load_vocab(model_dir);
+    double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ld0).count();
+
+    BeWavAudio wav;
+    if (!be_load_wav_16k(wav_path, wav)) { fprintf(stderr, "Failed loading WAV %s\n", wav_path.c_str()); return 1; }
+    double audio_sec = static_cast<double>(wav.pcm.size()) / 16000.0;
+
+    auto t_run0 = std::chrono::steady_clock::now();
+    uint32_t T_mel = 0, T_valid = 0;
+    std::vector<float> mel;
+    be_parakeet_slaney_mel128(wav.pcm, T_mel, T_valid, mel);
+
+    uint32_t T1 = (T_mel + 1u) / 2u, T2 = (T1 + 1u) / 2u, T3 = (T2 + 1u) / 2u;
+    uint32_t valid_sub = (T_valid > 0u) ? ((T_valid - 1u) / 8u + 1u) : T3;
+    if (valid_sub > T3) valid_sub = T3;
+    uint32_t T_rel = 2u * valid_sub - 1u;
+
+    std::vector<float> pos_emb(static_cast<size_t>(T_rel) * D);
+    for (uint32_t r = 0; r < T_rel; ++r) {
+        float pos = static_cast<float>(static_cast<int>(valid_sub) - 1 - static_cast<int>(r));
+        for (uint32_t p = 0; p < (D >> 1u); ++p) {
+            float inv_f = powf(10000.0f, -static_cast<float>(2u * p) / static_cast<float>(D));
+            pos_emb[static_cast<size_t>(r) * D + 2u * p]      = sinf(pos * inv_f);
+            pos_emb[static_cast<size_t>(r) * D + 2u * p + 1u] = cosf(pos * inv_f);
+        }
+    }
+
+    auto d_alloc = [&](size_t bytes) -> float* {
+        float* p = nullptr; cudaMalloc(&p, bytes); allocs.push_back(p); return p;
+    };
+    float *d_mel = d_alloc(mel.size() * 4), *d_pos = d_alloc(pos_emb.size() * 4);
+    cudaMemcpy(d_mel, mel.data(), mel.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_pos, pos_emb.data(), pos_emb.size() * 4, cudaMemcpyHostToDevice);
+    float *d_s1 = d_alloc(static_cast<size_t>(T1) * 64u * 256u * 4);
+    float *d_s2 = d_alloc(static_cast<size_t>(T1) * 64u * 256u * 4);
+    float *d_x = d_alloc(static_cast<size_t>(T3) * D * 4), *d_norm = d_alloc(static_cast<size_t>(T3) * D * 4);
+    float *d_ff = d_alloc(static_cast<size_t>(T3) * FF * 4);
+    float *d_q = d_alloc(static_cast<size_t>(T3) * D * 4), *d_k = d_alloc(static_cast<size_t>(T3) * D * 4);
+    float *d_v = d_alloc(static_cast<size_t>(T3) * D * 4), *d_r = d_alloc(static_cast<size_t>(T_rel) * D * 4);
+    float *d_att = d_alloc(static_cast<size_t>(T3) * D * 4);
+    float *d_jenc = d_alloc(static_cast<size_t>(valid_sub) * JD * 4);
+
+    auto run_c2d = [&](const float* inb, const float* wb, const float* bb, float* outb,
+                       uint32_t ti, uint32_t wi, uint32_t ci, uint32_t to, uint32_t wo, uint32_t co, uint32_t dw, uint32_t rl) {
+        dim3 blk(32, 4, 1);
+        dim3 grd((co + 31u) / 32u, (wo + 3u) / 4u, to);
+        k_a_conv2d_k3s2<<<grd, blk>>>(inb, wb, bb, outb, ti, wi, ci, to, wo, co, dw, rl);
+    };
+    auto run_pw2 = [&](const float* inb, const float* wb, const float* bb, float* outb, uint32_t T, uint32_t W, uint32_t tr) {
+        dim3 blk(32, 4, 1);
+        dim3 grd(256u / 32u, (W + 3u) / 4u, T);
+        k_a_pw2d_relu<<<grd, blk>>>(inb, wb, bb, outb, T, W, 256u, tr);
+    };
+    auto run_lin = [&](const float* wb, const float* bb, const float* xb, float* yb,
+                       uint32_t M, uint32_t N, uint32_t K, uint32_t act, float rsc) {
+        k_a_linear_f32<<<dim3((N + 3u) / 4u, (M + 7u) / 8u, 1u), 128>>>(wb, bb, xb, yb, M, N, K, act, rsc);
+    };
+    auto run_ln = [&](const float* xb, const float* wb, const float* bb, float* yb, uint32_t M) {
+        k_a_layernorm<<<M, 256>>>(xb, wb, bb, yb, M, D, 1e-5f);
+    };
+
+    run_c2d(d_mel, c0_w, c0_b, d_s1, T_mel, 128u, 1u, T1, 64u, 256u, 0u, 1u);
+    run_c2d(d_s1,  c2_w, c2_b, d_s2, T1, 64u, 256u, T2, 32u, 256u, 1u, 0u);
+    run_pw2(d_s2,  c3_w, c3_b, d_s1, T2, 32u, 0u);
+    run_c2d(d_s1,  c5_w, c5_b, d_s2, T2, 32u, 256u, T3, 16u, 256u, 1u, 0u);
+    run_pw2(d_s2,  c6_w, c6_b, d_s1, T3, 16u, 1u);
+    run_lin(sub_w, sub_b, d_s1, d_x, valid_sub, D, 4096u, 0u, 0.0f);
+
+    for (uint32_t li = 0; li < L; ++li) {
+        const auto& ly = layers[li];
+        run_ln(d_x, ly.nff1_w, ly.nff1_b, d_norm, valid_sub);
+        run_lin(ly.ff1_w1, nullptr, d_norm, d_ff, valid_sub, FF, D, 1u, 0.0f);
+        run_lin(ly.ff1_w2, nullptr, d_ff,   d_x,  valid_sub, D, FF, 0u, 0.5f);
+
+        run_ln(d_x, ly.natt_w, ly.natt_b, d_norm, valid_sub);
+        run_lin(ly.q_w,   nullptr, d_norm, d_q, valid_sub, D, D, 0u, 0.0f);
+        run_lin(ly.k_w,   nullptr, d_norm, d_k, valid_sub, D, D, 0u, 0.0f);
+        run_lin(ly.v_w,   nullptr, d_norm, d_v, valid_sub, D, D, 0u, 0.0f);
+        run_lin(ly.pos_w, nullptr, d_pos,  d_r, T_rel,     D, D, 0u, 0.0f);
+        k_a_relpos_sdpa<<<dim3(H, valid_sub, 1u), 32>>>(d_q, d_k, d_v, d_r, ly.bu, ly.bv, d_att, valid_sub, H, Hd, 1.0f / sqrtf(static_cast<float>(Hd)));
+        run_lin(ly.o_w, nullptr, d_att, d_x, valid_sub, D, D, 0u, 1.0f);
+
+        run_ln(d_x, ly.nconv_w, ly.nconv_b, d_norm, valid_sub);
+        run_lin(ly.pw1_w, nullptr, d_norm, d_ff, valid_sub, 2u * D, D, 0u, 0.0f);
+        k_a_glu<<<(valid_sub * D + 255u) / 256u, 256>>>(d_ff, d_q, valid_sub, D);
+        k_a_dwconv_bn_silu<<<dim3((D + 255u) / 256u, valid_sub, 1u), 256>>>(d_q, ly.dw_w, ly.bn_sc, ly.bn_sh, d_att, valid_sub, D, K_conv);
+        run_lin(ly.pw2_w, nullptr, d_att, d_x, valid_sub, D, D, 0u, 1.0f);
+
+        run_ln(d_x, ly.nff2_w, ly.nff2_b, d_norm, valid_sub);
+        run_lin(ly.ff2_w1, nullptr, d_norm, d_ff, valid_sub, FF, D, 1u, 0.0f);
+        run_lin(ly.ff2_w2, nullptr, d_ff,   d_x,  valid_sub, D, FF, 0u, 0.5f);
+        run_ln(d_x, ly.nout_w, ly.nout_b, d_norm, valid_sub);
+        std::swap(d_x, d_norm);
+    }
+
+    run_lin(jenc_w, jenc_b, d_x, d_jenc, valid_sub, JD, D, 0u, 0.0f);
+    cudaDeviceSynchronize();
+    double enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_run0).count();
+
+    auto t_dec0 = std::chrono::steady_clock::now();
+    std::vector<float> h_jenc(static_cast<size_t>(valid_sub) * JD);
+    cudaMemcpy(h_jenc.data(), d_jenc, h_jenc.size() * 4, cudaMemcpyDeviceToHost);
+    auto tok_ids = tdt.decode(h_jenc.data(), valid_sub);
+    double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
+    double tot_ms = enc_ms + dec_ms;
+    std::string text = be_parakeet_detokenize(vocab, tok_ids);
+
+    printf("CUDA_PARAKEET_TDT device=%s wt=%.2fGB load=%.1fms audio=%.2fs mel=%u sub=%u enc=%.2fms tdt=%.2fms total=%.2fms rtfx=%.1fx toks=%zu\n",
+           prop.name, static_cast<double>(wt_bytes) / (1024.0 * 1024.0 * 1024.0), load_ms,
+           audio_sec, T_valid, valid_sub, enc_ms, dec_ms, tot_ms,
+           (tot_ms > 0.0 ? (audio_sec * 1000.0 / tot_ms) : 0.0), tok_ids.size());
+    printf("AUDIO_TOKENS=");
+    for (size_t i = 0; i < tok_ids.size(); ++i) printf("%s%u", i ? "," : "", tok_ids[i]);
+    printf("\nTRANSCRIPT=%s\n", text.c_str());
+
+    for (void* p : allocs) cudaFree(p);
+    return 0;
+}

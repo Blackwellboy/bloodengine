@@ -148,3 +148,46 @@ test "detects compressed-tensors nvfp4 mxfp4 bnb-nf4 exl3 torchao qdata and pris
     }
     assert ok_nv && ok_mx && ok_nf && ok_ex && ok_ao8 && ok_aof8 && ok_bon
 }
+
+test "detects janght mixed jt_packed half-integer exl3 mxtq dynamic gguf and compressed-tensors ignore" {
+    let hdr = "{\"moe.gate.jt_packed\":{\"dtype\":\"U32\",\"shape\":[256,1024,41],\"data_offsets\":[0,4]},\"moe.gate.jt_scale\":{\"dtype\":\"F32\",\"shape\":[256,1024],\"data_offsets\":[4,8]},\"moe.gate.jt_su\":{\"dtype\":\"F32\",\"shape\":[2048],\"data_offsets\":[8,12]},\"moe.gate.jt_ocol\":{\"dtype\":\"I32\",\"shape\":[256,8],\"data_offsets\":[12,16]},\"moe.gate.jt_wout\":{\"dtype\":\"F16\",\"shape\":[256,1024,8],\"data_offsets\":[16,20]},\"ex25.trellis\":{\"dtype\":\"I16\",\"shape\":[128,64,40],\"data_offsets\":[20,24]},\"ex25.suh\":{\"dtype\":\"F16\",\"shape\":[2048],\"data_offsets\":[24,28]},\"ex25.svh\":{\"dtype\":\"F16\",\"shape\":[1024],\"data_offsets\":[28,32]},\"ex25.mul1\":{\"dtype\":\"I32\",\"shape\":[],\"data_offsets\":[32,36]},\"mxtq.tq_packed\":{\"dtype\":\"U32\",\"shape\":[2048,205],\"data_offsets\":[36,40]},\"mxtq.tq_norms\":{\"dtype\":\"F16\",\"shape\":[2048],\"data_offsets\":[40,44]},\"mxtq.tq_bits\":{\"dtype\":\"I32\",\"shape\":[1],\"data_offsets\":[44,48]}}"
+    let raw = build_test_safetensors(hdr, 64)
+    let parsed = parse_safetensors_header(raw)?
+    let schemes = detect_module_schemes(parsed.tensors)
+    assert schemes.len() == 3
+
+    let ok_jt = false
+    let ok_ex25 = false
+    let ok_mxtq = false
+    for s in schemes {
+        if s.module_prefix == "moe.gate" && s.scheme == (.JangT { bits_x10: 25 }) { ok_jt = true }
+        if s.module_prefix == "ex25" && s.scheme == (.Exl3 { bits_x10: 25 }) { ok_ex25 = true }
+        if s.module_prefix == "mxtq" && s.scheme == (.JangTQ { bits: 3 }) { ok_mxtq = true }
+    }
+    assert ok_jt && ok_ex25 && ok_mxtq
+
+    assert gguf_type_from_id(29) == .IQ1_M
+    assert gguf_type_from_id(34) == .TQ1_0
+    assert gguf_type_from_id(35) == .TQ2_0
+    assert gguf_type_from_id(40) == .NVFP4
+    assert gguf_type_from_id(142) == .PQ2_0
+    assert gguf_type_from_id(143) == .PTQ1_0
+
+    // Dynamic 2.0 mixed GGUF (IQ1_M experts + Q4_K down + TQ1_0 + BF16 mHC + F32 norms)
+    let mix = summarize_dynamic_gguf_mix([
+        (29u32, 33_554_432u64),
+        (12u32, 8_388_608u64),
+        (34u32, 4_194_304u64),
+        (30u32, 262_144u64),
+        (0u32, 16_384u64),
+    ])
+    assert mix.is_dynamic_mixed
+    assert mix.distinct_quant_types == 4
+    assert mix.has_iq_codebook
+    assert mix.has_ternary_tq
+    assert mix.effective_bpw > 1.7 && mix.effective_bpw < 3.0
+
+    assert is_compressed_tensors_ignored("lm_head", ["lm_head", "re:.*mlp.gate$"])
+    assert is_compressed_tensors_ignored("model.layers.3.mlp.gate", ["lm_head", "re:.*mlp.gate$"])
+    assert !is_compressed_tensors_ignored("model.layers.3.mlp.up_proj", ["lm_head", "re:.*mlp.gate$"])
+}

@@ -1,0 +1,130 @@
+namespace bloodengine.runtime
+
+/// Hardware-specialized quantized GEMM execution path for cold prefill (`matched_tokens == 0`).
+/// Never materializes full `[N, K]` dense BF16 weights in host/GPU RAM!
+@derive(Copy, Eq, Show)
+pub enum ColdPrefillGemmPath {
+    /// Blackwell `tcgen05` / GB10 `OMMA.SF` & `QMMA.SF` native block-scaled FP4/FP8 Tensor Core GEMM.
+    CudaNativeFp4Fp8Tc,
+    /// CUDA tiled shared-memory on-the-fly unpack -> Tensor Core MMA (Affine, GGUF, EXL3, JANGT/JANGH).
+    CudaTiledSmemUnpackMma,
+    /// Apple M5 Metal 4.0 NAX `INT8 x INT8 -> INT32` / `BF16` neural accelerator GEMM.
+    Metal4NaxInt8Mpp,
+    /// Apple M1-M4 Metal 3 `simdgroup_half8x8 -> float8x8` tiled SRAM (`<= 16 KiB`) quantized GEMM.
+    Metal3SimdgroupHalf8x8,
+}
+
+/// Recurrent SSM / DeltaNet cold-prefill acceleration strategy (`Qwen3.5/4 GDN`, `Ling-3.0/3.3 KDA`, `Nemotron Mamba-2`).
+@derive(Copy, Eq, Show)
+pub enum RecurrentPrefillPath {
+    /// Pure attention model (no recurrent state layers).
+    None,
+    /// Short prompt (`< 32` cold tokens): fused register-resident recurrent scan.
+    FusedShortScan,
+    /// Long cold prefill (`>= 32` tokens): parallel chunked Wyatt/Delta matrix scan (`chunk_tokens = 64` or `128`),
+    /// turning sequential O(S) token barriers into high-arithmetic-intensity Tensor Core / NAX matrix chunks!
+    ParallelChunkedWyatt { chunk_tokens: u32 },
+}
+
+/// Attention cold-prefill acceleration strategy across Dense, `QSA`/`DSA` Sparse Indexer, and `SWA` layers.
+@derive(Copy, Eq, Show)
+pub enum AttentionPrefillPath {
+    /// Causal Flash-Prefill tile (`Br x Bc`) directly emitting target quantized KV (`FP8` CUDA / `Q8_0` Metal).
+    CausalFlashDirectQuantKv { tile_q: u32 },
+    /// Quantized Sparse Attention (`Qwen4 QSA` / `DeepSeek-V4.1 & Hy4 DSA`): when `cold_tokens > indexer_budget`,
+    /// run low-rank FP8/INT8 indexer score + top-`B` block gather so prefill scales as `O(S * B)` instead of `O(S^2)`!
+    BlockSparseIndexerTopB { budget_tokens: u32 },
+    /// Sliding-Window Attention (`Hy4 SWA-512` / `Gemma-3/4` / `GLM-5.4 Dual-Bank SWA`) banded causal Flash-Prefill.
+    BandedSlidingWindow { window_tokens: u32 },
+}
+
+/// Complete zero-allocation cold prefill execution plan.
+@derive(Copy, Eq, Show)
+pub struct ColdPrefillPlan {
+    pub cold_tokens: u32,
+    pub chunk_size: u32,
+    pub gemm_path: ColdPrefillGemmPath,
+    pub recurrent_path: RecurrentPrefillPath,
+    pub attention_path: AttentionPrefillPath,
+    pub ssd_double_buffer_sweep: bool,
+    pub ssd_coalesce_gap_bytes: u64,
+}
+
+/// Model architecture traits driving cold-prefill kernel selection (avoids bare boolean parameter transposition).
+@derive(Copy, Eq, Show)
+pub struct ColdPrefillTraits {
+    pub has_recurrent_ssm: bool,
+    pub sparse_indexer_budget: u32,
+    pub sliding_window: u32,
+    pub ssd_offloaded_experts: bool,
+}
+
+/// Compute the hardware-optimal cold prefill execution plan (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)`).
+@inline
+pub fn plan_cold_prefill(
+    target: bloodengine.core.HardwareTarget,
+    scheme: bloodengine.core.QuantScheme,
+    traits: ColdPrefillTraits,
+    cold_tokens: u32,
+) -> ColdPrefillPlan {
+    let gemm_path: ColdPrefillGemmPath = match target {
+        .AppleM5Max | .AppleM5Ultra => {
+            match scheme {
+                .Affine { bits, group_size: _ } if bits == 8 => .Metal4NaxInt8Mpp,
+                .HfPacked { bits, group_size: _ } if bits == 8 => .Metal4NaxInt8Mpp,
+                .Gguf { type_id } if type_id == 8 || type_id == 24 => .Metal4NaxInt8Mpp,
+                _ => .Metal4NaxInt8Mpp,
+            }
+        },
+        .AppleMetal3 => .Metal3SimdgroupHalf8x8,
+        .DgxSparkGb10 | .DgxStationGb300 | .NvidiaB300 | .NvidiaB200 | .RtxPro6000Blackwell => {
+            match scheme {
+                .NvFp4 | .MxFp4 | .MxFp8 | .BlockFp8 => .CudaNativeFp4Fp8Tc,
+                _ => .CudaTiledSmemUnpackMma,
+            }
+        },
+    }
+
+    let recurrent_path: RecurrentPrefillPath = if !traits.has_recurrent_ssm {
+        .None
+    } else if cold_tokens < 32 {
+        .FusedShortScan
+    } else if cold_tokens >= 512 {
+        .ParallelChunkedWyatt { chunk_tokens: 128 }
+    } else {
+        .ParallelChunkedWyatt { chunk_tokens: 64 }
+    }
+
+    let attention_path: AttentionPrefillPath = if traits.sparse_indexer_budget > 0 && cold_tokens > traits.sparse_indexer_budget {
+        .BlockSparseIndexerTopB { budget_tokens: traits.sparse_indexer_budget }
+    } else if traits.sliding_window > 0 && cold_tokens > traits.sliding_window {
+        .BandedSlidingWindow { window_tokens: traits.sliding_window }
+    } else {
+        let tile_q: u32 = match target {
+            .NvidiaB300 | .NvidiaB200 | .DgxStationGb300 => 128,
+            _ => 64,
+        }
+        .CausalFlashDirectQuantKv { tile_q: tile_q }
+    }
+
+    let chunk_size: u32 = match target {
+        .NvidiaB300 | .NvidiaB200 | .DgxStationGb300 => 8192,
+        .RtxPro6000Blackwell => 4096,
+        .DgxSparkGb10 | .AppleM5Max | .AppleM5Ultra => 2048,
+        .AppleMetal3 => 1024,
+    }
+
+    // On cold prefill with >= 64 tokens across an MoE model, router activations hit nearly 100% of
+    // experts per layer: double-buffer layer L+1 via `8 MiB`-gap coalesced sequential NVMe sweeps!
+    let ssd_sweep = traits.ssd_offloaded_experts && cold_tokens >= 64
+
+    ColdPrefillPlan {
+        cold_tokens: cold_tokens,
+        chunk_size: chunk_size,
+        gemm_path: gemm_path,
+        recurrent_path: recurrent_path,
+        attention_path: attention_path,
+        ssd_double_buffer_sweep: ssd_sweep,
+        ssd_coalesce_gap_bytes: if ssd_sweep { 8_388_608u64 } else { 0u64 },
+    }
+}
