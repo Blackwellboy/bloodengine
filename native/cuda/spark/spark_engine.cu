@@ -385,6 +385,8 @@ struct TensorStore {
     mutable DioSliceCache dio;
     mutable std::unordered_map<std::string, TensorEntry> map;
     mutable std::string indexed_dir;
+    mutable std::shared_ptr<TensorStore> unindexed;
+    mutable bool left_out_added = false;
     std::map<std::string, std::string> gguf_str_kv;
     std::map<std::string, uint64_t>    gguf_u64_kv;
     std::map<std::string, double>      gguf_f64_kv;
@@ -429,18 +431,6 @@ struct TensorStore {
                 }
                 if (complete) {
                     indexed_dir = dir;
-                    // An index can also leave out a whole shard, model-00002-of-00002 for example.
-                    std::set<std::string> left_out;
-                    for (const auto& name : list_safetensors(dir)) {
-                        if (files.count(name)) continue;
-                        for (const auto& known : files) {
-                            const size_t of = known.rfind("-of-"), number = known.rfind('-', of - 1);
-                            if (of == std::string::npos || of == 0 || number == std::string::npos) continue;
-                            if (name.size() == known.size() && !name.compare(0, number, known, 0, number) &&
-                                !name.compare(of, std::string::npos, known, of, std::string::npos)) left_out.insert(name);
-                        }
-                    }
-                    if (!left_out.empty()) add_unindexed(left_out, "");
                     return true;
                 }
             }
@@ -451,17 +441,64 @@ struct TensorStore {
         return scan_safetensors_dir(dir);
     }
 
-    // Add tensors that the index doesn't know. Those it does know stay as they are.
-    void add_unindexed(const std::set<std::string>& files, const std::string& prefix) const {
-        TensorStore rest;
-        if (!rest.index_safetensors_files(indexed_dir, files, nullptr)) return;
-        bool added = false;
-        for (const auto& kv : rest.map)
-            if (!kv.first.compare(0, prefix.size(), prefix)) added |= map.emplace(kv).second;
-        if (added) fprintf(stderr, "Spark: incomplete model.safetensors.index.json, scanning directory\n");
+    // Tensors in files that the index may have left out. An unreadable leftover is skipped alone.
+    const std::unordered_map<std::string, TensorEntry>& unindexed_tensors() const {
+        if (!unindexed) {
+            unindexed = std::make_shared<TensorStore>();
+            for (const auto& name : list_safetensors(indexed_dir))
+                if (!unindexed->index_safetensors_files(indexed_dir, {name}, nullptr))
+                    fprintf(stderr, "Spark: cannot read %s, skipping it\n", name.c_str());
+        }
+        return unindexed->map;
     }
+
+    void add_unindexed(const std::vector<std::string>& names) const {
+        for (const auto& name : names) map.emplace(name, unindexed->map.at(name));
+        if (!names.empty()) fprintf(stderr, "Spark: incomplete model.safetensors.index.json, found %s (%zu tensors) by scanning directory\n",
+                                    names[0].c_str(), names.size());
+    }
+
+    // Look for one weight that the index leaves out.
     void find_unindexed(const std::string& prefix) const {
-        if (!indexed_dir.empty()) add_unindexed(list_safetensors(indexed_dir), prefix);
+        if (indexed_dir.empty()) return;
+        std::vector<std::string> names;
+        for (const auto& kv : unindexed_tensors())
+            if (!kv.first.compare(0, prefix.size(), prefix) && !has(kv.first)) names.push_back(kv.first);
+        add_unindexed(names);
+    }
+
+    // Add whole files that the index leaves out. A file which repeats an indexed tensor
+    // is an old copy, and so is a module that the index has in fused or separate form.
+    void find_left_out_files(const std::string& prefix) const {
+        if (indexed_dir.empty() || left_out_added) return;
+        left_out_added = prefix.empty();
+        std::set<std::string> old_files, modules;
+        for (const auto& kv : map) modules.insert(kv.first.substr(0, kv.first.rfind('.')) + ".");
+        for (const auto& name : list_safetensors(indexed_dir)) {
+            TensorStore one;
+            if (!one.index_safetensors_files(indexed_dir, {name}, nullptr)) continue;
+            for (const auto& kv : one.map)
+                if (has(kv.first)) { old_files.insert(indexed_dir + "/" + name); break; }
+        }
+        auto indexed = [&](const std::string& module) {
+            auto it = modules.lower_bound(module);
+            return it != modules.end() && !it->compare(0, module.size(), module);
+        };
+        static const char* const forms[][2] = {
+            {".qkv_proj.", ".q_proj."}, {".qkv_proj.", ".k_proj."}, {".qkv_proj.", ".v_proj."},
+            {".gate_up_proj.", ".gate_proj."}, {".gate_up_proj.", ".up_proj."}, {".switch_mlp.", ".experts."}};
+        std::vector<std::string> names;
+        for (const auto& kv : unindexed_tensors()) {
+            const std::string module = kv.first.substr(0, kv.first.rfind('.')) + ".";
+            bool skip = kv.first.compare(0, prefix.size(), prefix) || old_files.count(kv.second.file) || modules.count(module);
+            for (const auto& form : forms)
+                for (int side = 0; side < 2 && !skip; ++side) {
+                    const size_t at = module.find(form[side]);
+                    skip = at != std::string::npos && indexed(module.substr(0, at) + form[1 - side]);
+                }
+            if (!skip) names.push_back(kv.first);
+        }
+        add_unindexed(names);
     }
 
     static std::set<std::string> list_safetensors(const std::string& dir) {
@@ -942,8 +979,8 @@ static bool load_matrix(
     // A partial index can omit an entire shard. Only rescan on a missing
     // projection and keep all previously indexed tensors in preference to duplicates.
     if (!ts.indexed_dir.empty() && !has_any_matrix(ts, prefix)) {
-        ts.find_unindexed("");
-        ts.indexed_dir.clear();
+        ts.find_unindexed(prefix + ".");
+        ts.find_left_out_files("");
     }
 
     auto attach_optional_bias = [&]() {
@@ -5455,6 +5492,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             const int64_t swa_win = cfg->get_i64("sliding_window", 0);
 
             /* Prefix detection (`language_model.model.` vs `model.language_model.` vs `model.`) */
+            if (!has_any_matrix(ts, "language_model.model.embed_tokens") && !has_any_matrix(ts, "model.language_model.embed_tokens") &&
+                !has_any_matrix(ts, "model.embed_tokens")) ts.find_left_out_files("");
+            if (!e->tie_embeddings && !has_any_matrix(ts, "lm_head") && !has_any_matrix(ts, "language_model.lm_head") &&
+                !has_any_matrix(ts, "model.language_model.lm_head")) {
+                for (const char* head : { "lm_head.", "language_model.lm_head.", "model.language_model.lm_head." }) ts.find_unindexed(head);
+            }
             std::string mpref = "model.";
             std::string hpref = "";
             if (has_any_matrix(ts, "language_model.model.embed_tokens")) {
@@ -5464,6 +5507,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 mpref = "model.language_model.";
                 hpref = has_any_matrix(ts, "lm_head") ? "" : "model.language_model.";
             }
+
+            ts.find_left_out_files(mpref);
 
             /* Honor actual checkpoint FFN width (guarded against bitsandbytes [N*K/2, 1] flattened weights!) */
             for (const char* probe_ff : { "layers.0.feed_forward.w1.weight", "layers.0.feed_forward.gate_proj.weight", "layers.0.mlp.gate_proj.weight" }) {
@@ -5486,7 +5531,6 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             if (!load_vec_f32(ts, mpref + "norm.weight", &e->d_final_norm, nullptr, &tot_bytes)) {
                 load_vec_f32(ts, mpref + "embedding_norm.weight", &e->d_final_norm, nullptr, &tot_bytes);
             }
-            if (!e->tie_embeddings && !has_any_matrix(ts, hpref + "lm_head")) ts.find_unindexed(hpref + "lm_head.");
             if (!e->tie_embeddings && has_any_matrix(ts, hpref + "lm_head")) {
                 const bool shard_lm = (e->opts.tp_world_size > 1u) &&
                     ((e->info.vocab_size % (16u * e->opts.tp_world_size)) == 0u) &&
@@ -5556,6 +5600,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 }
 
                 /* Norms */
+                if (!ts.has(lp + ".operator_norm.weight") && !ts.has(lp + ".input_layernorm.weight")) ts.find_unindexed(lp + ".input_layernorm.weight");
+                if (!ts.has(lp + ".ffn_norm.weight") && !ts.has(lp + ".post_attention_layernorm.weight")) ts.find_unindexed(lp + ".post_attention_layernorm.weight");
                 if (!load_vec_f32(ts, lp + ".input_layernorm.weight", &L.d_in_norm, nullptr, &tot_bytes)) {
                     load_vec_f32(ts, lp + ".operator_norm.weight", &L.d_in_norm, nullptr, &tot_bytes);
                 }
