@@ -21,7 +21,7 @@ def string(s):
 
 
 def check(tmp, arch="llama", paired=True, paired_bias=True, kind=0, kv=2, h=256,
-          inter=316, worlds=(1, 2), bias=True):
+          inter=316, worlds=(1, 2, 4), bias=True):
     hd, q = 32, 8
     cfg = dict(model_type="llama", vocab_size=137, hidden_size=h, intermediate_size=inter,
                num_hidden_layers=1, num_attention_heads=q, num_key_value_heads=kv,

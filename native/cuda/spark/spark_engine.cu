@@ -46,6 +46,7 @@
 #include <cstring>
 #include <thread>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -320,6 +321,8 @@ struct TensorEntry {
     uint64_t byte_len = 0;
 };
 
+struct TensorLoadError { std::string name; };
+
 struct TensorStore {
     bool is_gguf = false;
     bool use_dio = true;
@@ -496,6 +499,14 @@ struct TensorStore {
         out.resize(e->byte_len);
         return dio.read_slice(e->file, e->data_off, out.data(), e->byte_len, use_dio);
     }
+    void read_named(const std::string& name, uint64_t offset, void* dst, size_t len) const {
+        const TensorEntry* e = get(name);
+        // A short tensor can be followed by another tensor in the same shard.
+        if (!e || offset > e->byte_len || len > e->byte_len - offset ||
+            !dio.read_slice(e->file, e->data_off + offset, dst, len, use_dio)) {
+            throw TensorLoadError{name};
+        }
+    }
     bool read_slice(const std::string& file, uint64_t off, void* dst, size_t len) const {
         return dio.read_slice(file, off, dst, len, use_dio);
     }
@@ -568,13 +579,18 @@ struct BeMatrix {
 
 namespace {
 
-static bool load_vec_f32(const TensorStore& ts, const std::string& name, float** out_d, uint32_t* out_len = nullptr, uint64_t* tot_bytes = nullptr) {
+static bool load_vec_f32(const TensorStore& ts, const std::string& name, float** out_d, uint32_t* out_len = nullptr, uint64_t* tot_bytes = nullptr,
+                         uint32_t start = 0, uint32_t count = 0) {
     const TensorEntry* e = ts.get(name);
     if (!e) { *out_d = nullptr; return false; }
-    std::vector<uint8_t> raw;
-    if (!ts.read_tensor_host(name, raw)) return false;
     uint64_t n = 1;
     for (auto d : e->shape) n *= d;
+    const size_t elem = e->dtype == "F32" ? 4u : 2u;
+    if (start > n || count > n - start) return false;
+    if (count) n = count;
+    if (uint64_t(start) + n > e->byte_len / elem) throw TensorLoadError{name};
+    std::vector<uint8_t> raw(n * elem);
+    ts.read_named(name, uint64_t(start) * elem, raw.data(), raw.size());
     std::vector<float> f32(n);
     if (e->dtype == "F32") {
         memcpy(f32.data(), raw.data(), n * 4);
@@ -690,7 +706,7 @@ struct GgufPairedRows {
     bool bias;
 };
 
-/* Load matrix with optional TP=2 sharding (shard_mode: 0=none, 1=col-shard rows, 2=row-shard cols)
+/* Load matrix with optional tensor parallel sharding (shard_mode: 0=none, 1=col-shard rows, 2=row-shard cols)
  * and optional row sub-slice `sub_r0` (for fused qkv_proj & gate_up_proj across ALL codecs!) */
 static bool load_matrix(
     const TensorStore& ts, const std::string& prefix,
@@ -700,9 +716,30 @@ static bool load_matrix(
     uint32_t sub_r0 = 0, GgufPairedRows pairs = {})
 {
     uint32_t r0 = 0, n_loc = full_N, c0 = 0, k_loc = full_K;
-    if (tp_ws == 2 && shard_mode == 1) { n_loc = full_N / 2; r0 = tp_rank * n_loc; }
-    if (tp_ws == 2 && shard_mode == 2) { k_loc = full_K / 2; c0 = tp_rank * k_loc; }
+    if (shard_mode == 1) { n_loc = full_N / tp_ws; r0 = tp_rank * n_loc; }
+    if (shard_mode == 2) { k_loc = full_K / tp_ws; c0 = tp_rank * k_loc; }
     const uint32_t base_r = sub_r0 + r0;
+    const bool split_k = k_loc != full_K;
+    if (tp_ws > 1 && ((shard_mode == 1 && full_N % tp_ws) ||
+                      (shard_mode == 2 && full_K % tp_ws))) return false;
+
+    // Strides and offsets are bytes in the source tensor. Batch contiguous
+    // reads so a column split needs neither a full host copy nor one I/O per row.
+    auto read_rows = [&](const TensorEntry* t, size_t stride, size_t off, size_t width, void* dst) {
+        if (!stride || off > stride || width > stride - off ||
+            (uint64_t(base_r) + n_loc) > t->byte_len / stride) return false;
+        const uint64_t begin = t->data_off + uint64_t(base_r) * stride;
+        if (stride == width) return ts.dio.read_slice(t->file, begin, dst, size_t(n_loc) * width, ts.use_dio);
+        const size_t batch = std::min<size_t>(n_loc, std::max<size_t>(1, (4u << 20) / stride));
+        std::vector<uint8_t> buf(batch * stride);
+        for (size_t row = 0; row < n_loc; row += batch) {
+            size_t n = std::min<size_t>(batch, n_loc - row);
+            if (!ts.dio.read_slice(t->file, begin + row * stride, buf.data(), n * stride, ts.use_dio)) return false;
+            for (size_t i = 0; i < n; ++i)
+                memcpy(static_cast<uint8_t*>(dst) + (row + i) * width, buf.data() + i * stride + off, width);
+        }
+        return true;
+    };
 
     // The GGUF converter stores rotary pairs next to each other within every Q or K
     // head: row 0, half, 1, half + 1 and so on. Put whole encoded rows back in order.
@@ -757,19 +794,9 @@ static bool load_matrix(
         uint32_t loc_words = (k_loc * bits) / 32u;
         uint32_t word_off  = (c0 * bits) / 32u;
 
+        if (split_k && (k_loc % 32u)) return false;
         std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * loc_words);
-        if (shard_mode == 2 && tp_ws == 2) {
-            std::vector<uint8_t> raw;
-            if (!ts.read_tensor_host(prefix + ".tq2_packed", raw)) return false;
-            const uint32_t* src = reinterpret_cast<const uint32_t*>(raw.data());
-            for (uint32_t r = 0; r < n_loc; ++r) {
-                memcpy(hw.data() + static_cast<size_t>(r) * loc_words,
-                       src + static_cast<size_t>(base_r + r) * full_words + word_off, loc_words * 4);
-            }
-        } else {
-            uint64_t off = pw->data_off + static_cast<uint64_t>(base_r) * full_words * 4;
-            if (!ts.read_slice(pw->file, off, hw.data(), hw.size() * 4)) return false;
-        }
+        if (!read_rows(pw, full_words * 4, word_off * 4, loc_words * 4, hw.data())) return false;
         std::vector<uint16_t> hs(n_loc);
         if (!ts.read_slice(ps->file, ps->data_off + static_cast<uint64_t>(base_r) * 2, hs.data(), n_loc * 2)) return false;
 
@@ -787,26 +814,37 @@ static bool load_matrix(
         const TensorEntry* pw = ts.get(prefix + ".jt_packed");
         const TensorEntry* ps = ts.get(prefix + ".jt_scale");
         if (!pw || !ps || (k_loc % 128u) != 0u) return false;
-        uint32_t W = static_cast<uint32_t>(pw->shape.back());
+        const uint32_t full_w = static_cast<uint32_t>(pw->shape.back());
         BeJangtParams jp{};
-        if (!be_jangt_resolve_rate(full_K, W, &jp)) return false;
+        if (!be_jangt_resolve_rate(full_K, full_w, &jp)) return false;
+        // Each 128-column rotation starts on a word boundary. The last 12-bit
+        // state can overlap the next shard, so keep its lookahead words too.
+        const uint32_t W = be_jangt_words_for_rate(k_loc, jp.b2);
         std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * W);
-        if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * W * 4, hw.data(), hw.size() * 4)) return false;
+        if (!read_rows(pw, full_w * 4, (c0 / 64u) * jp.b2 * 4, W * 4, hw.data())) return false;
         std::vector<uint8_t> rs;
         if (!ts.read_tensor_host(prefix + ".jt_scale", rs)) return false;
         std::vector<float> hs(n_loc);
         for (uint32_t r = 0; r < n_loc; ++r) hs[r] = host_elem_to_f32(rs.data(), ps->dtype, base_r + r);
-        load_vec_f32(ts, prefix + ".jt_su", &out.d_signs, nullptr, &total_bytes);
-        if (ts.has(prefix + ".jt_cs")) load_vec_f32(ts, prefix + ".jt_cs", &out.d_jt_cs, nullptr, &total_bytes);
+        if (!load_vec_f32(ts, prefix + ".jt_su", &out.d_signs, nullptr, &total_bytes, c0, k_loc) ||
+            (ts.has(prefix + ".jt_cs") &&
+             !load_vec_f32(ts, prefix + ".jt_cs", &out.d_jt_cs, nullptr, &total_bytes, c0, k_loc))) return false;
         uint32_t O = 0;
         if (ts.has(prefix + ".jt_ocol") && ts.has(prefix + ".jt_wout")) {
             const TensorEntry* po = ts.get(prefix + ".jt_ocol");
             const TensorEntry* pwo = ts.get(prefix + ".jt_wout");
             if (po && pwo && !po->shape.empty()) {
                 O = static_cast<uint32_t>(po->shape.back());
-                std::vector<uint8_t> ro, rwo(static_cast<size_t>(n_loc) * O * 2);
-                if (ts.read_tensor_host(prefix + ".jt_ocol", ro) &&
-                    ts.read_slice(pwo->file, pwo->data_off + static_cast<uint64_t>(base_r) * O * 2, rwo.data(), rwo.size())) {
+                std::vector<int32_t> ro(O);
+                std::vector<uint8_t> rwo(static_cast<size_t>(n_loc) * O * 2);
+                ts.read_named(prefix + ".jt_ocol", 0, ro.data(), size_t(O) * 4);
+                // Both kernels ignore negative columns. Preserve the [N,O] outlier stride.
+                if (split_k) for (auto& index : ro) {
+                    const uint32_t col = static_cast<uint32_t>(index) - c0;
+                    index = col < k_loc ? static_cast<int32_t>(col) : -1;
+                }
+                if (O) {
+                    ts.read_named(prefix + ".jt_wout", static_cast<uint64_t>(base_r) * O * 2, rwo.data(), rwo.size());
                     cudaMalloc(&out.d_jt_ocol, O * 4);
                     cudaMemcpy(out.d_jt_ocol, ro.data(), O * 4, cudaMemcpyHostToDevice);
                     cudaMalloc(&out.d_b, rwo.size());
@@ -834,6 +872,7 @@ static bool load_matrix(
         uint32_t full_g     = static_cast<uint32_t>(ps->shape.back());
         uint32_t bits = (full_words * 32u) / full_K;
         uint32_t gs   = full_K / full_g;
+        if (split_k && (k_loc % gs || (k_loc * bits) % 32u)) return false;
         uint32_t loc_words = (k_loc * bits) / 32u;
         uint32_t word_off  = (c0 * bits) / 32u;
         uint32_t loc_g     = k_loc / gs;
@@ -844,7 +883,7 @@ static bool load_matrix(
         std::vector<uint16_t> hs(static_cast<size_t>(n_loc) * loc_g);
         std::vector<uint16_t> hb(static_cast<size_t>(n_loc) * loc_g);
 
-        if (shard_mode == 2 && tp_ws == 2) {
+        if (split_k) {
             std::vector<uint8_t> rw, rs, rb;
             if (!ts.read_tensor_host(prefix + ".weight", rw) ||
                 !ts.read_tensor_host(prefix + ".scales", rs) ||
@@ -896,16 +935,20 @@ static bool load_matrix(
     if (ts.has(prefix + ".scales") && !ts.has(prefix + ".biases") && ts.has(prefix + ".weight")) {
         const TensorEntry* pw = ts.get(prefix + ".weight");
         const TensorEntry* ps = ts.get(prefix + ".scales");
-        if (pw && ps && (pw->dtype == "U32" || pw->dtype == "U8") && (ps->dtype == "U8" || ps->dtype == "F8_E4M3")) {
+        if (pw && ps && ((pw->dtype == "U32" && pw->shape.back() * 8 == full_K) ||
+                         (pw->dtype == "U8" && pw->shape.back() * 2 == full_K)) &&
+            (ps->dtype == "U8" || ps->dtype == "F8_E4M3")) {
             uint32_t full_g = static_cast<uint32_t>(ps->shape.back());
+            if (!full_g) return false;
             uint32_t gs = full_K / full_g;
             if (gs == 16u || gs == 32u) {
+                if (split_k && k_loc % gs) return false;
                 const bool is_nvfp4 = (gs == 16u || ps->dtype == "F8_E4M3");
                 const uint32_t loc_words = k_loc / 8u, loc_g = k_loc / gs;
                 std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * loc_words);
                 std::vector<uint8_t>  hs(static_cast<size_t>(n_loc) * loc_g);
-                if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * (full_K / 2u), hw.data(), hw.size() * 4)) return false;
-                if (!ts.read_slice(ps->file, ps->data_off + static_cast<uint64_t>(base_r) * full_g, hs.data(), hs.size())) return false;
+                if (!read_rows(pw, full_K / 2, c0 / 2, k_loc / 2, hw.data())) return false;
+                if (!read_rows(ps, full_g, c0 / gs, loc_g, hs.data())) return false;
                 out.kind = MAT_FP4_MICRO; out.N = n_loc; out.K = k_loc;
                 out.bits = is_nvfp4 ? 1u : 0u; out.gs = gs; out.wpr = loc_words; out.global_mult = 1.0f;
                 cudaMalloc(&out.d_w, hw.size() * 4); cudaMemcpy(out.d_w, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice);
@@ -918,12 +961,14 @@ static bool load_matrix(
         /* MLX / OCP MXFP8 (.weight F8_E4M3 or U32 [N, K/4] + .scales U8 [N, K/32] without .biases!) */
         if (pw && ps && (pw->dtype == "F8_E4M3" || pw->dtype == "U32" || pw->dtype == "U8") &&
             (ps->dtype == "U8" || ps->dtype == "F8_E8M0") &&
-            (full_K / static_cast<uint32_t>(ps->shape.back())) == 32u &&
+            ps->shape.back() * 32u == full_K &&
             (pw->dtype == "F8_E4M3" || pw->shape.back() * 4ULL == full_K || pw->shape.back() == full_K)) {
-            uint32_t full_g = full_K / 32u, loc_g = k_loc / 32u;
+            if (split_k && k_loc % 32u) return false;
+            constexpr uint32_t gs = 32;
+            uint32_t full_g = full_K / gs, loc_g = k_loc / gs;
             std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * k_loc), hs(static_cast<size_t>(n_loc) * loc_g);
-            if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * full_K, hw.data(), hw.size())) return false;
-            if (!ts.read_slice(ps->file, ps->data_off + static_cast<uint64_t>(base_r) * full_g, hs.data(), hs.size())) return false;
+            if (!read_rows(pw, full_K, c0, k_loc, hw.data())) return false;
+            if (!read_rows(ps, full_g, c0 / gs, loc_g, hs.data())) return false;
             out.kind = MAT_MXFP8; out.N = n_loc; out.K = k_loc; out.gs = 32u;
             cudaMalloc(&out.d_w, hw.size()); cudaMemcpy(out.d_w, hw.data(), hw.size(), cudaMemcpyHostToDevice);
             cudaMalloc(&out.d_s, hs.size()); cudaMemcpy(out.d_s, hs.data(), hs.size(), cudaMemcpyHostToDevice);
@@ -942,7 +987,7 @@ static bool load_matrix(
         if (!ts.read_tensor_host(prefix + "._weight_scale", rsc)) return false;
         if (pw->dtype == "F8_E4M3") {
             std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * k_loc);
-            if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * full_K, hw.data(), hw.size())) return false;
+            if (!read_rows(pw, full_K, c0, k_loc, hw.data())) return false;
             std::vector<float> sf(n_loc);
             for (uint32_t r = 0; r < n_loc; ++r) sf[r] = host_elem_to_f32(rsc.data(), ps->dtype, base_r + r);
             out.kind = MAT_BLOCK_FP8; out.N = n_loc; out.K = k_loc; out.bits = 1u; out.gs = k_loc;
@@ -953,7 +998,7 @@ static bool load_matrix(
             return true;
         } else if (pw->dtype == "I8") {
             std::vector<int8_t> raw_i8(static_cast<size_t>(n_loc) * k_loc);
-            if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * full_K, raw_i8.data(), raw_i8.size())) return false;
+            if ((split_k && k_loc % 16u) || !read_rows(pw, full_K, c0, k_loc, raw_i8.data())) return false;
             std::vector<uint8_t> rzp;
             bool has_zp = ts.has(prefix + "._weight_zero_point") && ts.read_tensor_host(prefix + "._weight_zero_point", rzp);
             uint32_t gs = ((k_loc % 128u) == 0u) ? 128u : (((k_loc % 64u) == 0u) ? 64u : 16u);
@@ -1017,6 +1062,7 @@ static bool load_matrix(
             for (size_t b = 0; b < num_blks; ++b) abs_f32[b] = host_elem_to_f32(ra.data(), pa->dtype, b);
         }
         /* Repack bnb [high nibble = even idx, low nibble = odd idx] -> LSB-first U32 [n_loc, k_loc/8] */
+        if (split_k && (k_loc % gs || k_loc % 8u)) return false;
         uint32_t loc_words = k_loc / 8u, loc_g = k_loc / gs, full_g = full_K / gs;
         std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * loc_words, 0u);
         std::vector<uint16_t> hs(static_cast<size_t>(n_loc) * loc_g);
@@ -1183,6 +1229,7 @@ static bool load_matrix(
         if (!pw || !ps || pw->shape.size() < 2) return false;
         const bool is_nvfp4 = (ps->dtype == "F8_E4M3" || ts.has(prefix + ".weight_global_scale") || ts.has(prefix + ".weight_scale_2"));
         const uint32_t gs = is_nvfp4 ? 16u : 32u;
+        if (split_k && k_loc % gs) return false;
         const uint32_t full_g = full_K / gs, loc_g = k_loc / gs, loc_words = k_loc / 8u;
         float gmult = 1.0f;
         if (ts.has(prefix + ".weight_global_scale")) {
@@ -1197,8 +1244,8 @@ static bool load_matrix(
         }
         std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * loc_words);
         std::vector<uint8_t>  hs(static_cast<size_t>(n_loc) * loc_g);
-        if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * (full_K / 2u), hw.data(), hw.size() * 4)) return false;
-        if (!ts.read_slice(ps->file, ps->data_off + static_cast<uint64_t>(base_r) * full_g, hs.data(), hs.size())) return false;
+        if (!read_rows(pw, full_K / 2, c0 / 2, k_loc / 2, hw.data())) return false;
+        if (!read_rows(ps, full_g, c0 / gs, loc_g, hs.data())) return false;
         out.kind = MAT_FP4_MICRO; out.N = n_loc; out.K = k_loc;
         out.bits = is_nvfp4 ? 1u : 0u; out.gs = gs; out.wpr = loc_words; out.global_mult = gmult;
         cudaMalloc(&out.d_w, hw.size() * 4); cudaMemcpy(out.d_w, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice);
@@ -1218,20 +1265,12 @@ static bool load_matrix(
         uint32_t loc_words = (k_loc * bits) / 32u;
         uint32_t word_off  = (c0 * bits) / 32u;
         uint32_t gs = ((k_loc % 128u) == 0u) ? 128u : (((k_loc % 64u) == 0u) ? 64u : (((k_loc % 32u) == 0u) ? 32u : 16u));
+        if (split_k && (k_loc % gs || (k_loc * bits) % 32u)) return false;
         uint32_t loc_g = k_loc / gs;
         float zp = (bits == 8u) ? 128.0f : 8.0f;
 
         std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * loc_words);
-        if (shard_mode == 2 && tp_ws == 2) {
-            std::vector<uint8_t> rw;
-            if (!ts.read_tensor_host(prefix + ".weight_packed", rw)) return false;
-            const uint32_t* sw = reinterpret_cast<const uint32_t*>(rw.data());
-            for (uint32_t r = 0; r < n_loc; ++r) {
-                memcpy(hw.data() + static_cast<size_t>(r) * loc_words, sw + static_cast<size_t>(base_r + r) * full_words + word_off, loc_words * 4);
-            }
-        } else {
-            if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * full_words * 4, hw.data(), hw.size() * 4)) return false;
-        }
+        if (!read_rows(pw, full_words * 4, word_off * 4, loc_words * 4, hw.data())) return false;
         std::vector<uint8_t> rs;
         if (!ts.read_tensor_host(prefix + ".weight_scale", rs)) return false;
         uint32_t s_cols = (ps->shape.size() >= 2) ? static_cast<uint32_t>(ps->shape[1]) : 1u;
@@ -1272,6 +1311,7 @@ static bool load_matrix(
         const bool is_awq = (pqw->shape[0] == full_K && pqw->shape[1] * 8ULL == tot_N);
         constexpr uint32_t kAwqShift[8] = { 0u, 16u, 4u, 20u, 8u, 24u, 12u, 28u };
 
+        if (split_k && (k_loc % gs || k_loc % 8u)) return false;
         const uint32_t loc_words = k_loc / 8u;
         const uint32_t loc_g = k_loc / gs;
         const uint32_t g_off = c0 / gs;
@@ -1351,18 +1391,10 @@ static bool load_matrix(
         }
         else return false;
 
+        if (split_k && (k_loc % qblk)) return false;
         size_t row_bytes = (full_K / qblk) * bsz;
         std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * (k_loc / qblk) * bsz);
-        if (shard_mode == 2 && tp_ws == 2) {
-            std::vector<uint8_t> all;
-            if (!ts.read_tensor_host(wname, all)) return false;
-            size_t loc_rb = (k_loc / qblk) * bsz, off_b = (c0 / qblk) * bsz;
-            for (uint32_t r = 0; r < n_loc; ++r) {
-                memcpy(hw.data() + static_cast<size_t>(r) * loc_rb, all.data() + static_cast<size_t>(base_r + r) * row_bytes + off_b, loc_rb);
-            }
-        } else {
-            if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * row_bytes, hw.data(), hw.size())) return false;
-        }
+        if (!read_rows(pw, row_bytes, (c0 / qblk) * bsz, (k_loc / qblk) * bsz, hw.data())) return false;
         unpair_rows(hw);
         out.N = n_loc; out.K = k_loc;
         cudaMalloc(&out.d_w, hw.size()); cudaMemcpy(out.d_w, hw.data(), hw.size(), cudaMemcpyHostToDevice);
@@ -1376,7 +1408,7 @@ static bool load_matrix(
         const TensorEntry* ps = ts.get(prefix + ".weight_scale");
         if (!ps) return false;
         std::vector<int8_t> ri8(static_cast<size_t>(n_loc) * k_loc);
-        if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * full_K + c0, ri8.data(), ri8.size())) return false;
+        if ((split_k && k_loc % 16u) || !read_rows(pw, full_K, c0, k_loc, ri8.data())) return false;
         std::vector<uint8_t> rsc;
         if (!ts.read_tensor_host(prefix + ".weight_scale", rsc)) return false;
         size_t sc_len = 1; for (auto d : ps->shape) sc_len *= d;
@@ -1414,15 +1446,7 @@ static bool load_matrix(
         if (blk_k > 1u && blk_k < 128u && (full_K % 128u) == 0u) blk_k = 128u;
 
         std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * k_loc);
-        if (shard_mode == 2 && tp_ws == 2) {
-            std::vector<uint8_t> all;
-            if (!ts.read_tensor_host(wname, all)) return false;
-            for (uint32_t r = 0; r < n_loc; ++r) {
-                memcpy(hw.data() + static_cast<size_t>(r) * k_loc, all.data() + static_cast<size_t>(base_r + r) * full_K + c0, k_loc);
-            }
-        } else {
-            if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * full_K, hw.data(), hw.size())) return false;
-        }
+        if (!read_rows(pw, full_K, c0, k_loc, hw.data())) return false;
         std::vector<uint8_t> sraw;
         if (!ts.read_tensor_host(sname, sraw)) return false;
         uint32_t sr0 = base_r / blk_n, sc0 = c0 / blk_k;
@@ -1448,17 +1472,8 @@ static bool load_matrix(
     size_t row_bytes = static_cast<size_t>(full_K) * elem_sz;
     size_t loc_rb = static_cast<size_t>(k_loc) * elem_sz;
     std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * loc_rb);
-    if (shard_mode == 2 && tp_ws == 2) {
-        std::vector<uint8_t> all;
-        if (!ts.read_tensor_host(wname, all)) return false;
-        for (uint32_t r = 0; r < n_loc; ++r) {
-            memcpy(hw.data() + static_cast<size_t>(r) * loc_rb, all.data() + static_cast<size_t>(base_r + r) * row_bytes + c0 * elem_sz, loc_rb);
-        }
-    } else {
-        if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * row_bytes, hw.data(), hw.size())) return false;
-    }
+    if (!read_rows(pw, row_bytes, size_t(c0) * elem_sz, loc_rb, hw.data())) return false;
     unpair_rows(hw);
-
     out.N = n_loc; out.K = k_loc;
     if (pw->dtype == "BF16" && weight_mode == BE_WEIGHT_BF12 && (k_loc % 8u) == 0u && n_loc > 512u) {
         __nv_bfloat16* d_tmp = nullptr;
@@ -3204,13 +3219,14 @@ static void forward_causal_internal(
 /* ============================================================================
  * 7. Public Engine Lifecycle, BERT Embed, Vision Forward, Generation & Batching
  * ============================================================================ */
-extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **out_eng, be_engine_info_t *out_info) {
+extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **out_eng, be_engine_info_t *out_info) try {
     if (!opts || !opts->model_path || !out_eng) return BE_ERR_INVALID_ARG;
     *out_eng = nullptr;
     auto t0 = std::chrono::steady_clock::now();
     uint64_t cached_before = read_cached_kb();
 
-    auto* e = new be_engine();
+    std::unique_ptr<be_engine, decltype(&be_engine_free)> owner(new be_engine(), be_engine_free);
+    auto* e = owner.get();
     e->opts = *opts;
     if (e->opts.max_seq_len == 0) e->opts.max_seq_len = 2048;
     if (e->opts.max_batch_size == 0) e->opts.max_batch_size = 1;
@@ -3224,16 +3240,21 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     cudaMalloc(&e->d_lt_ws, 4ULL << 20);
 #endif
 
-    if (e->opts.tp_world_size == 2) {
+    const uint32_t ws = e->opts.tp_world_size;
+    if ((ws != 1 && ws != 2 && ws != 4) || e->opts.tp_rank >= ws) {
+        fprintf(stderr, "Invalid Spark TP rank %u for world size %u (expected 1, 2 or 4 ranks)\n", e->opts.tp_rank, ws);
+        return BE_ERR_INVALID_ARG;
+    }
+    if (ws > 1) {
         be_roce_config_t rc{};
         rc.rank = e->opts.tp_rank;
-        rc.world_size = 2;
+        rc.world_size = ws;
         rc.mtu_bytes = 4096;
         rc.enable_inline_rdma = 1;
         rc.bootstrap_port = e->opts.roce_port ? e->opts.roce_port : 29520u;
         rc.peer_host = e->opts.roce_peer_host;
         rc.max_msg_bytes = 32ULL << 20;
-        if (be_roce_init(&rc, &e->roce) != BE_OK) { be_engine_free(e); return BE_ERR_COMM_FAILED; }
+        if (be_roce_init(&rc, &e->roce) != BE_OK) { return BE_ERR_COMM_FAILED; }
     }
 
     std::string mpath = opts->model_path;
@@ -3247,9 +3268,32 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         cudaMemcpy(layer.d_rope_inv_freq, inv.data(), bytes, cudaMemcpyHostToDevice);
         tot_bytes += bytes;
     };
+    enum Split { Rows, Columns, KvHeads };
+    auto load_shard = [&](const std::string& name, uint32_t n, uint32_t k, Split split,
+                          BeMatrix& out, bool bias = true, uint32_t sub = 0, GgufPairedRows pairs = {}) {
+        uint32_t parts = ws, rank = e->opts.tp_rank;
+        if (split == KvHeads && e->info.num_kv_heads < ws && e->info.num_kv_heads) {
+            parts = e->info.num_kv_heads;
+            rank /= ws / parts;
+        }
+        const bool ok = load_matrix(ts, name, n, k, split == Columns ? 2 : 1, rank, parts,
+                                    is_gguf ? 0u : e->opts.weight_mode, out, tot_bytes, bias, sub, pairs);
+        if (!ok && ws > 1) {
+            fprintf(stderr, "Spark TP%u cannot split %s [%u,%u] by %s: check weights and group alignment\n",
+                    ws, name.c_str(), n, k, split == Columns ? "columns" : "rows");
+        }
+        if (!ok) throw TensorLoadError{name + ".weight"};
+    };
+    auto valid_heads = [&]() {
+        const uint32_t q = e->info.num_q_heads, kv = e->info.num_kv_heads;
+        if (ws == 1 || (q && kv && q % ws == 0 && q % kv == 0 &&
+                        (kv % ws == 0 || ws % kv == 0))) return true;
+        fprintf(stderr, "Spark TP%u cannot split %u query heads and %u KV heads\n", ws, q, kv);
+        return false;
+    };
 
     if (is_gguf) {
-        if (!ts.index_gguf_file(mpath)) { be_engine_free(e); return BE_ERR_IO_FAILED; }
+        if (!ts.index_gguf_file(mpath)) { return BE_ERR_IO_FAILED; }
         std::string arch = ts.gguf_str_kv["general.architecture"];
         // Only layouts with adjacent rotary pairs in separate attn_q/attn_k tensors.
         // HF Mistral and Mixtral also use "llama". Llama 4, Qwen, Gemma and Phi do not.
@@ -3298,6 +3342,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         }
         if (arch == "gemma2" || arch == "gemma3") { e->rmsnorm_unit_offset = true; e->mlp_act = 1; e->embed_scale = sqrtf((float)e->info.hidden_size); }
 
+        if (!valid_heads()) { return BE_ERR_INVALID_ARG; }
         e->q_heads_loc = e->info.num_q_heads / e->opts.tp_world_size;
         e->kv_heads_loc = std::max(1u, e->info.num_kv_heads / e->opts.tp_world_size);
         e->inter_loc = e->info.intermediate_size / e->opts.tp_world_size;
@@ -3502,22 +3547,22 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             load_vec_f32(ts, lp + ".ffn_norm.weight",  &L.d_post_attn_norm, nullptr, &tot_bytes);
             load_vec_f32(ts, lp + ".attn_q_norm.weight", &L.d_q_norm, nullptr, &tot_bytes);
             load_vec_f32(ts, lp + ".attn_k_norm.weight", &L.d_k_norm, nullptr, &tot_bytes);
-            load_matrix(ts, lp + ".attn_q", e->info.num_q_heads * e->info.head_dim, e->info.hidden_size, 1, e->opts.tp_rank, e->opts.tp_world_size, 0, L.q_proj, tot_bytes, true, 0u, {paired_qk ? e->info.num_q_heads : 0u, paired_bias});
-            load_matrix(ts, lp + ".attn_k", e->info.num_kv_heads * e->info.head_dim, e->info.hidden_size, 1, e->opts.tp_rank, e->opts.tp_world_size, 0, L.k_proj, tot_bytes, true, 0u, {paired_qk ? e->info.num_kv_heads : 0u, paired_bias});
-            load_matrix(ts, lp + ".attn_v", e->info.num_kv_heads * e->info.head_dim, e->info.hidden_size, 1, e->opts.tp_rank, e->opts.tp_world_size, 0, L.v_proj, tot_bytes);
-            load_matrix(ts, lp + ".attn_output", e->info.hidden_size, e->info.num_q_heads * e->info.head_dim, 2, e->opts.tp_rank, e->opts.tp_world_size, 0, L.o_proj, tot_bytes);
-            load_matrix(ts, lp + ".ffn_gate", e->info.intermediate_size, e->info.hidden_size, 1, e->opts.tp_rank, e->opts.tp_world_size, 0, L.gate_proj, tot_bytes);
-            load_matrix(ts, lp + ".ffn_up",   e->info.intermediate_size, e->info.hidden_size, 1, e->opts.tp_rank, e->opts.tp_world_size, 0, L.up_proj, tot_bytes);
-            load_matrix(ts, lp + ".ffn_down", e->info.hidden_size, e->info.intermediate_size, 2, e->opts.tp_rank, e->opts.tp_world_size, 0, L.down_proj, tot_bytes);
+            load_shard(lp + ".attn_q", e->info.num_q_heads * e->info.head_dim, e->info.hidden_size, Rows, L.q_proj, true, 0u, {paired_qk ? e->info.num_q_heads : 0u, paired_bias});
+            load_shard(lp + ".attn_k", e->info.num_kv_heads * e->info.head_dim, e->info.hidden_size, KvHeads, L.k_proj, true, 0u, {paired_qk ? e->info.num_kv_heads : 0u, paired_bias});
+            load_shard(lp + ".attn_v", e->info.num_kv_heads * e->info.head_dim, e->info.hidden_size, KvHeads, L.v_proj);
+            load_shard(lp + ".attn_output", e->info.hidden_size, e->info.num_q_heads * e->info.head_dim, Columns, L.o_proj);
+            load_shard(lp + ".ffn_gate", e->info.intermediate_size, e->info.hidden_size, Rows, L.gate_proj);
+            load_shard(lp + ".ffn_up",   e->info.intermediate_size, e->info.hidden_size, Rows, L.up_proj);
+            load_shard(lp + ".ffn_down", e->info.hidden_size, e->info.intermediate_size, Columns, L.down_proj);
         }
     } else {
         /* Safetensors directory */
         std::string cfg_txt;
         JVal root_cfg;
         if (!read_file_text(mpath + "/config.json", cfg_txt) || !parse_json(cfg_txt, root_cfg)) {
-            be_engine_free(e); return BE_ERR_IO_FAILED;
+            return BE_ERR_IO_FAILED;
         }
-        if (!ts.index_safetensors_dir(mpath)) { be_engine_free(e); return BE_ERR_IO_FAILED; }
+        if (!ts.index_safetensors_dir(mpath)) { return BE_ERR_IO_FAILED; }
 
         const JVal* cfg = root_cfg.has("text_config") ? root_cfg.get("text_config") : &root_cfg;
         std::string mt = cfg->get_str("model_type", root_cfg.get_str("model_type", "llama"));
@@ -3815,6 +3860,10 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     upload_inv_freq(L, custom_inv_freq);
                 }
 
+                if ((L.kind == LAYER_ATTN || L.kind == LAYER_MLA) && !valid_heads()) {
+                    return BE_ERR_INVALID_ARG;
+                }
+
                 /* Norms */
                 if (!load_vec_f32(ts, lp + ".input_layernorm.weight", &L.d_in_norm, nullptr, &tot_bytes)) {
                     load_vec_f32(ts, lp + ".operator_norm.weight", &L.d_in_norm, nullptr, &tot_bytes);
@@ -3861,16 +3910,14 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     if (e->mla_q_lora > 0u && has_any_matrix(ts, ap + ".q_a_proj")) {
                         load_matrix(ts, ap + ".q_a_proj", e->mla_q_lora, H, 0, 0, 1, e->opts.weight_mode, L.q_a_proj, tot_bytes);
                         load_vec_f32(ts, ap + ".q_a_layernorm.weight", &L.d_q_a_norm, nullptr, &tot_bytes);
-                        load_matrix(ts, ap + ".q_b_proj", q_dim, e->mla_q_lora, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.q_b_proj, tot_bytes);
+                        load_shard(ap + ".q_b_proj", q_dim, e->mla_q_lora, Rows, L.q_b_proj);
                     } else {
-                        load_matrix(ts, ap + ".q_proj", q_dim, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.q_proj, tot_bytes);
+                        load_shard(ap + ".q_proj", q_dim, H, Rows, L.q_proj);
                     }
                     load_matrix(ts, ap + ".kv_a_proj_with_mqa", e->mla_kv_lora + e->mla_pe_dim, H, 0, 0, 1, e->opts.weight_mode, L.kv_a_proj, tot_bytes);
                     load_vec_f32(ts, ap + ".kv_a_layernorm.weight", &L.d_kv_a_norm, nullptr, &tot_bytes);
-                    load_matrix(ts, ap + ".kv_b_proj", e->info.num_q_heads * (e->mla_nope_dim + e->mla_v_dim), e->mla_kv_lora,
-                                1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.kv_b_proj, tot_bytes);
-                    load_matrix(ts, ap + ".o_proj", H, e->info.num_q_heads * e->mla_v_dim,
-                                2, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.o_proj, tot_bytes);
+                    load_shard(ap + ".kv_b_proj", e->info.num_q_heads * (e->mla_nope_dim + e->mla_v_dim), e->mla_kv_lora, Rows, L.kv_b_proj);
+                    load_shard(ap + ".o_proj", H, e->info.num_q_heads * e->mla_v_dim, Columns, L.o_proj);
                 } else {
                     std::string ap = lp + ".self_attn";
                     uint32_t qn_len = 0, kn_len = 0;
@@ -3879,13 +3926,18 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     if (!L.d_q_norm) load_vec_f32(ts, ap + ".q_layernorm.weight", &L.d_q_norm, &qn_len, &tot_bytes);
                     if (!L.d_k_norm) load_vec_f32(ts, ap + ".k_layernorm.weight", &L.d_k_norm, &kn_len, &tot_bytes);
                     if (qn_len > HD && qn_len == e->info.num_q_heads * HD) L.qk_norm_full_row = true;
+                    if (ws > 1 && L.qk_norm_full_row) {
+                        fprintf(stderr, "Spark TP%u cannot split %s full-row Q/K normalization across heads\n",
+                                ws, ap.c_str());
+                        return BE_ERR_UNAVAILABLE;
+                    }
                     uint32_t q_out_full = e->info.num_q_heads * HD;
                     uint32_t kv_out_full = e->info.num_kv_heads * HD;
                     if (has_any_matrix(ts, ap + ".qkv_proj")) {
                         /* Fused Phi-3 / Phi-4-mini self_attn.qkv_proj [q_dim + 2*kv_dim, H] */
-                        load_matrix(ts, ap + ".qkv_proj", q_out_full,  H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.q_proj, tot_bytes, true, 0u);
-                        load_matrix(ts, ap + ".qkv_proj", kv_out_full, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.k_proj, tot_bytes, true, q_out_full);
-                        load_matrix(ts, ap + ".qkv_proj", kv_out_full, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.v_proj, tot_bytes, true, q_out_full + kv_out_full);
+                        load_shard(ap + ".qkv_proj", q_out_full,  H, Rows, L.q_proj, true, 0u);
+                        load_shard(ap + ".qkv_proj", kv_out_full, H, KvHeads, L.k_proj, true, q_out_full);
+                        load_shard(ap + ".qkv_proj", kv_out_full, H, KvHeads, L.v_proj, true, q_out_full + kv_out_full);
                     } else {
                         if (const TensorEntry* qte = ts.get(ap + ".q_proj.weight")) {
                             if (!qte->shape.empty() && qte->shape[0] == static_cast<uint64_t>(q_out_full) * 2ULL) {
@@ -3898,15 +3950,16 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                                 q_out_full *= 2u;
                             }
                         }
-                        load_matrix(ts, ap + ".q_proj", q_out_full,  H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.q_proj, tot_bytes);
-                        load_matrix(ts, ap + ".k_proj", kv_out_full, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.k_proj, tot_bytes);
-                        load_matrix(ts, ap + ".v_proj", kv_out_full, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.v_proj, tot_bytes);
+                        load_shard(ap + ".q_proj", q_out_full,  H, Rows, L.q_proj);
+                        load_shard(ap + ".k_proj", kv_out_full, H, KvHeads, L.k_proj);
+                        load_shard(ap + ".v_proj", kv_out_full, H, KvHeads, L.v_proj);
                     }
                     if (e->has_attn_gate && has_any_matrix(ts, ap + ".gate_proj")) {
-                        load_matrix(ts, ap + ".gate_proj", e->info.num_q_heads * HD, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.agate_proj, tot_bytes);
+                        load_shard(ap + ".gate_proj", e->info.num_q_heads * HD, H, Rows, L.agate_proj);
                     }
-                    std::string oname = has_any_matrix(ts, ap + ".o_proj") ? (ap + ".o_proj") : (ap + ".out_proj");
-                    load_matrix(ts, oname, H, e->info.num_q_heads * HD, 2, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.o_proj, tot_bytes);
+                    std::string oname = !has_any_matrix(ts, ap + ".o_proj") && has_any_matrix(ts, ap + ".out_proj")
+                                        ? (ap + ".out_proj") : (ap + ".o_proj");
+                    load_shard(oname, H, e->info.num_q_heads * HD, Columns, L.o_proj);
                 }
 
                 /* MLP or Sparse MoE */
@@ -3958,30 +4011,51 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                             if (!ste->shape.empty() && ste->shape[0] > 0) sh_inter = static_cast<uint32_t>(ste->shape[0]);
                         }
                         L.has_shared_expert = true;
-                        load_matrix(ts, mp + ".shared_experts.gate_proj", sh_inter, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.shared_gate, tot_bytes, false);
-                        load_matrix(ts, mp + ".shared_experts.up_proj",   sh_inter, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.shared_up,   tot_bytes, false);
-                        load_matrix(ts, mp + ".shared_experts.down_proj", H, sh_inter, 2, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.shared_down, tot_bytes, false);
+                        load_shard(mp + ".shared_experts.gate_proj", sh_inter, H, Rows, L.shared_gate, false);
+                        load_shard(mp + ".shared_experts.up_proj",   sh_inter, H, Rows, L.shared_up, false);
+                        load_shard(mp + ".shared_experts.down_proj", H, sh_inter, Columns, L.shared_down, false);
                     }
 
                     /* Helper to load a 3D stacked MLX/JANG switch_mlp projection [E, N, words] directly into contiguous 3D GPU arrays */
-                    auto load_switch_proj_3d = [&](const std::string& spref, uint32_t exp_N, uint32_t exp_K,
+                    auto load_switch_proj_3d = [&](const std::string& spref, uint32_t exp_N, uint32_t exp_K, Split split,
                                                    uint32_t** out_q, uint16_t** out_s, uint16_t** out_b,
                                                    uint32_t& o_bits, uint32_t& o_gs, uint32_t& o_wpr) -> bool {
                         const TensorEntry* pw = ts.get(spref + ".weight");
                         const TensorEntry* ps = ts.get(spref + ".scales");
                         const TensorEntry* pb = ts.get(spref + ".biases");
-                        if (!pw || !ps || !pb || pw->dtype != "U32" || pw->shape.size() != 3) return false;
+                        if (!pw || pw->dtype != "U32" || pw->shape.size() != 3) throw TensorLoadError{spref + ".weight"};
+                        if (!ps || ps->shape.size() != 3 || !ps->shape[2] || !exp_K) throw TensorLoadError{spref + ".scales"};
+                        if (!pb) throw TensorLoadError{spref + ".biases"};
                         uint32_t E = static_cast<uint32_t>(pw->shape[0]);
                         uint32_t wpr = static_cast<uint32_t>(pw->shape[2]);
                         uint32_t gpr = static_cast<uint32_t>(ps->shape[2]);
                         o_bits = (wpr * 32u) / exp_K;
                         o_gs   = exp_K / gpr;
-                        o_wpr  = wpr;
+                        if (ws > 1 && (moe_inter % ws || E != e->info.num_experts ||
+                            (split == Columns && (wpr % ws || gpr % ws)))) return false;
+                        o_wpr = split == Columns ? wpr / ws : wpr;
                         std::vector<uint8_t> rw, rs, rb;
-                        if (!ts.read_tensor_host(spref + ".weight", rw) ||
-                            !ts.read_tensor_host(spref + ".scales", rs) ||
-                            !ts.read_tensor_host(spref + ".biases", rb)) return false;
-                        size_t sg_cnt = static_cast<size_t>(E) * exp_N * gpr;
+                        ts.read_tensor_host(spref + ".weight", rw);
+                        ts.read_tensor_host(spref + ".scales", rs);
+                        ts.read_tensor_host(spref + ".biases", rb);
+                        // Gate/up split each expert's rows. Down splits every row's packed
+                        // words and matching scale/bias groups. Compact in place before upload.
+                        if (ws > 1) {
+                            auto compact = [&](std::vector<uint8_t>& data, size_t stride) {
+                                size_t chunks = E;
+                                if (split == Columns) chunks *= exp_N;
+                                else stride *= exp_N;
+                                if (data.size() != chunks * stride) return false;
+                                size_t local = stride / ws;
+                                for (size_t i = 0; i < chunks; ++i)
+                                    memmove(data.data() + i * local, data.data() + i * stride + e->opts.tp_rank * local, local);
+                                data.resize(chunks * local);
+                                return true;
+                            };
+                            if (!compact(rw, wpr * 4) || !compact(rs, gpr * (ps->dtype == "F32" ? 4 : 2)) ||
+                                !compact(rb, gpr * (pb->dtype == "F32" ? 4 : 2))) return false;
+                        }
+                        size_t sg_cnt = static_cast<size_t>(E) * exp_N * gpr / ws;
                         std::vector<uint16_t> hs(sg_cnt), hb(sg_cnt);
                         if (ps->dtype == "BF16" && pb->dtype == "BF16") {
                             memcpy(hs.data(), rs.data(), sg_cnt * 2);
@@ -4001,11 +4075,16 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
 
                     if (ts.has(mp + ".switch_mlp.gate_proj.weight") && ts.has(mp + ".switch_mlp.gate_proj.scales")) {
                         uint32_t b_u = 0, g_u = 0, w_u = 0, b_d = 0, g_d = 0;
-                        if (load_switch_proj_3d(mp + ".switch_mlp.gate_proj", moe_inter, H, &L.d_moe_gate_q, &L.d_moe_gate_s, &L.d_moe_gate_b, L.moe_bits, L.moe_gs, L.moe_gu_wpr) &&
-                            load_switch_proj_3d(mp + ".switch_mlp.up_proj",   moe_inter, H, &L.d_moe_up_q,   &L.d_moe_up_s,   &L.d_moe_up_b,   b_u, g_u, w_u) &&
-                            load_switch_proj_3d(mp + ".switch_mlp.down_proj", H, moe_inter, &L.d_moe_down_q, &L.d_moe_down_s, &L.d_moe_down_b, b_d, g_d, L.moe_dn_wpr)) {
+                        if (load_switch_proj_3d(mp + ".switch_mlp.gate_proj", moe_inter, H, Rows, &L.d_moe_gate_q, &L.d_moe_gate_s, &L.d_moe_gate_b, L.moe_bits, L.moe_gs, L.moe_gu_wpr) &&
+                            load_switch_proj_3d(mp + ".switch_mlp.up_proj",   moe_inter, H, Rows, &L.d_moe_up_q,   &L.d_moe_up_s,   &L.d_moe_up_b,   b_u, g_u, w_u) &&
+                            load_switch_proj_3d(mp + ".switch_mlp.down_proj", H, moe_inter, Columns, &L.d_moe_down_q, &L.d_moe_down_s, &L.d_moe_down_b, b_d, g_d, L.moe_dn_wpr) &&
+                            (ws == 1 || (b_u == L.moe_bits && b_d == L.moe_bits && g_u == L.moe_gs && g_d == L.moe_gs))) {
                             L.moe_exp_kind = MAT_JANG_AFFINE;
-                            L.moe_inter_loc = moe_inter;
+                            L.moe_inter_loc = moe_inter / ws;
+                        } else if (ws > 1) {
+                            fprintf(stderr, "Spark TP%u cannot split %s.switch_mlp width %u: check packed words and groups\n",
+                                    ws, mp.c_str(), moe_inter);
+                            return BE_ERR_IO_FAILED;
                         }
                     } else {
                         L.exp_gate.resize(e->info.num_experts);
@@ -4014,14 +4093,19 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                         const bool use_w123 = has_any_matrix(ts, mp + ".experts.0.w1");
                         for (uint32_t ex = 0; ex < e->info.num_experts; ++ex) {
                             std::string ep = mp + ".experts." + std::to_string(ex);
-                            load_matrix(ts, ep + (use_w123 ? ".w1" : ".gate_proj"), moe_inter, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.exp_gate[ex], tot_bytes, false);
-                            load_matrix(ts, ep + (use_w123 ? ".w3" : ".up_proj"),   moe_inter, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.exp_up[ex], tot_bytes, false);
-                            load_matrix(ts, ep + (use_w123 ? ".w2" : ".down_proj"), H, moe_inter, 2, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.exp_down[ex], tot_bytes, false);
+                            load_shard(ep + (use_w123 ? ".w1" : ".gate_proj"), moe_inter, H, Rows, L.exp_gate[ex], false);
+                            load_shard(ep + (use_w123 ? ".w3" : ".up_proj"),   moe_inter, H, Rows, L.exp_up[ex], false);
+                            load_shard(ep + (use_w123 ? ".w2" : ".down_proj"), H, moe_inter, Columns, L.exp_down[ex], false);
                         }
                         bool uniform = true;
                         MatKind ek = L.exp_gate[0].kind;
                         for (uint32_t ex = 0; ex < e->info.num_experts; ++ex) {
-                            if (L.exp_gate[ex].kind != ek || L.exp_up[ex].kind != ek || L.exp_down[ex].kind != ek) uniform = false;
+                            // The packed kernels take one bit width and group size for
+                            // all three projections. A local INT8 down row may use smaller groups.
+                            for (const auto* w : {&L.exp_gate[ex], &L.exp_up[ex], &L.exp_down[ex]}) {
+                                if (w->kind != ek || (ek == MAT_JANG_AFFINE &&
+                                    (w->bits != L.exp_gate[0].bits || w->gs != L.exp_gate[0].gs))) uniform = false;
+                            }
                         }
                         if (uniform && (ek == MAT_BF16 || ek == MAT_BF12)) {
                             std::vector<void*> hg(e->info.num_experts), hu(e->info.num_experts), hd(e->info.num_experts);
@@ -4072,16 +4156,16 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     }
                 } else if (has_any_matrix(ts, mp + ".gate_up_proj")) {
                     /* Fused Phi-3 / Phi-4-mini mlp.gate_up_proj [2*I, H] */
-                    load_matrix(ts, mp + ".gate_up_proj", e->info.intermediate_size, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.gate_proj, tot_bytes, false, 0u);
-                    load_matrix(ts, mp + ".gate_up_proj", e->info.intermediate_size, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.up_proj,   tot_bytes, false, e->info.intermediate_size);
-                    load_matrix(ts, mp + ".down_proj",    H, e->info.intermediate_size, 2, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.down_proj, tot_bytes, false);
+                    load_shard(mp + ".gate_up_proj", e->info.intermediate_size, H, Rows, L.gate_proj, false, 0u);
+                    load_shard(mp + ".gate_up_proj", e->info.intermediate_size, H, Rows, L.up_proj, false, e->info.intermediate_size);
+                    load_shard(mp + ".down_proj",    H, e->info.intermediate_size, Columns, L.down_proj, false);
                 } else {
                     std::string gn = has_any_matrix(ts, mp + ".w1") ? (mp + ".w1") : (mp + ".gate_proj");
                     std::string un = has_any_matrix(ts, mp + ".w3") ? (mp + ".w3") : (mp + ".up_proj");
                     std::string dn = has_any_matrix(ts, mp + ".w2") ? (mp + ".w2") : (mp + ".down_proj");
-                    load_matrix(ts, gn, e->info.intermediate_size, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.gate_proj, tot_bytes, false);
-                    load_matrix(ts, un, e->info.intermediate_size, H, 1, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.up_proj, tot_bytes, false);
-                    load_matrix(ts, dn, H, e->info.intermediate_size, 2, e->opts.tp_rank, e->opts.tp_world_size, e->opts.weight_mode, L.down_proj, tot_bytes, false);
+                    load_shard(gn, e->info.intermediate_size, H, Rows, L.gate_proj, false);
+                    load_shard(un, e->info.intermediate_size, H, Rows, L.up_proj, false);
+                    load_shard(dn, H, e->info.intermediate_size, Columns, L.down_proj, false);
                 }
             }
 
@@ -4236,7 +4320,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     cudaMalloc(&e->d_bf16_w, max_w_elems * 2);
 
     /* Auto-detect or explicitly load native 5-layer DFlash2 drafter (TP=1, HD=128) */
-    (void)df2_load(e, mpath, is_gguf, tot_bytes);
+    try {
+        (void)df2_load(e, mpath, is_gguf, tot_bytes);
+    } catch (const TensorLoadError& error) {
+        fprintf(stderr, "Spark: skipping optional draft with unreadable tensor %s\n", error.name.c_str());
+        e->df2.destroy();
+    }
 
     if (opts->ssd_cache_dir && opts->ssd_cache_dir[0]) {
         uint64_t b_bytes = static_cast<uint64_t>(opts->ssd_cache_mb ? opts->ssd_cache_mb : 512u) << 20;
@@ -4255,8 +4344,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         ? (static_cast<double>(cached_after - cached_before) / 1024.0) : 0.0;
 
     if (out_info) *out_info = e->info;
-    *out_eng = e;
+    *out_eng = owner.release();
     return BE_OK;
+} catch (const TensorLoadError& error) {
+    fprintf(stderr, "Spark: missing or unreadable tensor %s\n", error.name.c_str());
+    return BE_ERR_IO_FAILED;
 }
 
 extern "C" void be_engine_free(be_engine_t *e) {
