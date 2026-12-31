@@ -5099,6 +5099,19 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             const float factor = static_cast<float>(ts.gguf_f64_kv[arch + ".rope.scaling.factor"]);
             if (std::isfinite(factor) && factor > 0.0f) rope_scale = factor;
         }
+        if (arch == "granite") {
+            auto scale = [&](const char* suffix, float fallback) {
+                const float v = static_cast<float>(ts.gguf_f64_kv[arch + suffix]);
+                return std::isfinite(v) && v > 0.0f ? v : fallback;
+            };
+            e->embed_scale = scale(".embedding_scale", 1.0f);
+            e->direct_attn_scale = scale(".attention.scale", 0.0f);
+            e->residual_mult = scale(".residual_scale", 1.0f);
+            // Granite stores the same divisor as logits_scaling in config.json.
+            e->output_mult = 1.0f / scale(".logit_scale", 1.0f);
+            if (e->embed_scale != 1.0f || e->direct_attn_scale > 0.0f || e->residual_mult != 1.0f)
+                config_hash |= 8u; // Older KV snapshots used unscaled hidden states.
+        }
         std::vector<float> inv_freq;
         if (arch == "llama") {
             inv_freq = gguf_llama_inv_freq(ts, e->info.head_dim, theta, rope_scale);
@@ -7592,7 +7605,8 @@ extern "C" int32_t be_engine_bench_batch(
     e->roce_fault = false;
     const uint32_t H = e->info.hidden_size, HD = e->info.head_dim;
     const uint32_t max_seq = e->opts.max_seq_len;
-    const float attn_scale = e->attn_scale_mult / sqrtf(static_cast<float>(HD));
+    const float attn_scale = e->direct_attn_scale > 0.0f
+        ? e->direct_attn_scale : e->attn_scale_mult / sqrtf(static_cast<float>(HD));
 
     /* Prefill each slot with slightly ragged prompt lengths (prompt_len - (b % 3)) to verify ragged KV! */
     std::vector<int32_t> cur_toks(B);
@@ -7680,10 +7694,10 @@ extern "C" int32_t be_engine_bench_batch(
             if (!roce_allreduce_hidden(e, e->d_o, B, H)) return BE_ERR_COMM_FAILED;
             if (e->has_sandwich_norm && L.d_post_attn_norm && L.d_pre_ff_norm) {
                 k_eng_rmsnorm_rows<<<B, 256, 0, e->stream>>>(e->d_o, L.d_post_attn_norm, e->d_o, B, H, e->post_norm_eps, e->rmsnorm_unit_offset ? 1u : 0u);
-                k_eng_add_f32<<<static_cast<unsigned>((static_cast<size_t>(B) * H + 255) / 256), 256, 0, e->stream>>>(e->d_x, e->d_o, static_cast<size_t>(B) * H);
+                k_eng_add_scaled_f32<<<static_cast<unsigned>((static_cast<size_t>(B) * H + 255) / 256), 256, 0, e->stream>>>(e->d_x, e->d_o, e->residual_mult, static_cast<size_t>(B) * H);
                 k_eng_rmsnorm_rows<<<B, 256, 0, e->stream>>>(e->d_x, L.d_pre_ff_norm, e->d_norm, B, H, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
             } else {
-                k_eng_add_f32<<<static_cast<unsigned>((static_cast<size_t>(B) * H + 255) / 256), 256, 0, e->stream>>>(e->d_x, e->d_o, static_cast<size_t>(B) * H);
+                k_eng_add_scaled_f32<<<static_cast<unsigned>((static_cast<size_t>(B) * H + 255) / 256), 256, 0, e->stream>>>(e->d_x, e->d_o, e->residual_mult, static_cast<size_t>(B) * H);
                 k_eng_rmsnorm_rows<<<B, 256, 0, e->stream>>>(e->d_x, L.d_post_attn_norm, e->d_norm, B, H, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
             }
             run_linear(e, L.gate_proj, e->d_norm, e->d_gate, B);
@@ -7695,7 +7709,7 @@ extern "C" int32_t be_engine_bench_batch(
             if (e->has_sandwich_norm && L.d_post_ff_norm) {
                 k_eng_rmsnorm_rows<<<B, 256, 0, e->stream>>>(e->d_down, L.d_post_ff_norm, e->d_down, B, H, e->post_norm_eps, e->rmsnorm_unit_offset ? 1u : 0u);
             }
-            k_eng_add_f32<<<static_cast<unsigned>((static_cast<size_t>(B) * H + 255) / 256), 256, 0, e->stream>>>(e->d_x, e->d_down, static_cast<size_t>(B) * H);
+            k_eng_add_scaled_f32<<<static_cast<unsigned>((static_cast<size_t>(B) * H + 255) / 256), 256, 0, e->stream>>>(e->d_x, e->d_down, e->residual_mult, static_cast<size_t>(B) * H);
         }
 
         const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
