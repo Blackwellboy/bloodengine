@@ -7064,6 +7064,30 @@ kernel void be_m5_nax_bf16_coop(
                     for (uint32_t p = 0u; p < half_r; ++p) rip[p] = (float)(pow((double)theta, -(double)(2u * p) / (double)rope_dim) / g_rfac);
                 }
             }
+            /* These converters store the Q and K rows with the two halves of each rotary pair side by side.
+             * The rotary kernels here want all first halves, then all second halves (same list as the Spark loader). */
+            auto is_arch = [&](std::initializer_list<const char*> names) {
+                for (const char* n : names) if (arch == n) return true;
+                return false;
+            };
+            const bool paired_bias = is_arch({ "llama", "mistral3", "granite", "granite_swa", "granitemoe", "granitehybrid",
+                "llama-embed", "arcee", "smollm3", "nanbeige", "cogvlm", "chameleon", "deci", "deepseek", "llada", "eagle3",
+                "nemotron_h", "nemotron_h_moe" });
+            const bool paired_qk = paired_bias || is_arch({ "arctic", "baichuan", "internlm2", "minicpm", "olmo", "xverse",
+                "bailingmoe", "muse-glimmer", "muse_glimmer" });
+            auto split_pairs = [&](id<MTLBuffer> buf, uint32_t heads, size_t row_b) {
+                if (!buf || heads == 0u || (HD & 1u) != 0u) return;
+                uint8_t* rows = (uint8_t*)[buf contents];
+                std::vector<uint8_t> head_rows((size_t)HD * row_b);
+                for (uint32_t h = 0; h < heads; ++h) {
+                    uint8_t* dst = rows + (size_t)h * HD * row_b;
+                    memcpy(head_rows.data(), dst, head_rows.size());
+                    for (uint32_t r = 0; r < HD; ++r) {
+                        const size_t from = (size_t)(r % (HD / 2u)) * 2u + r / (HD / 2u);
+                        memcpy(dst + (size_t)r * row_b, head_rows.data() + from * row_b, row_b);
+                    }
+                }
+            };
             layers.resize(L);
             for (uint32_t li = 0; li < L; ++li) {
                 auto& ly = layers[li]; ly.rope_theta = theta; ly.window = swa_win;
@@ -7144,6 +7168,12 @@ kernel void be_m5_nax_bf16_coop(
                         load_mtl_matrix(dev, ts, lp + ".attn_q", q_rows, H, ly.q, tot_bytes);
                         load_mtl_matrix(dev, ts, lp + ".attn_k", KVH * HD, H, ly.k, tot_bytes);
                         load_mtl_matrix(dev, ts, lp + ".attn_v", KVH * HD, H, ly.v, tot_bytes);
+                        if (paired_qk) {
+                            auto qt = ts.find(lp + ".attn_q.weight"), kt = ts.find(lp + ".attn_k.weight");
+                            if (qt != ts.end()) split_pairs(ly.q.w, q_rows / HD, qt->second.len / q_rows);
+                            if (kt != ts.end()) split_pairs(ly.k.w, KVH, kt->second.len / ((size_t)KVH * HD));
+                            if (paired_bias) { split_pairs(ly.q.bias, QH, 4u); split_pairs(ly.k.bias, KVH, 4u); }
+                        }
                     }
                     load_mtl_matrix(dev, ts, lp + ".attn_output", H, QH * HD, ly.o, tot_bytes);
                     size_t kv_el = (size_t)max_seq * KVH * HD, kv_gr = (size_t)max_seq * KVH * gph;
