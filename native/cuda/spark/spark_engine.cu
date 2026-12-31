@@ -593,6 +593,25 @@ static inline float host_elem_to_f32(const uint8_t* raw, const std::string& dtyp
     }
 }
 
+// Llama 3 GGUF stores a divisor for each rotary pair.
+static std::vector<float> gguf_llama_inv_freq(const TensorStore& ts, uint32_t dim, float theta, float scale) {
+    const auto* t = ts.get("rope_freqs.weight");
+    if (!t || !dim || dim > 256 || dim % 2 || t->shape.size() != 1 || t->shape[0] != dim / 2 ||
+        (t->dtype != "F32" && t->dtype != "F16" && t->dtype != "BF16")) return {};
+
+    // Ignore an unusable optional table as a whole, preserving scalar scaling.
+    std::vector<uint8_t> raw;
+    if (!ts.read_tensor_host("rope_freqs.weight", raw)) return {};
+    std::vector<float> inv(dim / 2);
+    for (size_t p = 0; p < inv.size(); ++p) {
+        const double divisor = host_elem_to_f32(raw.data(), t->dtype, p);
+        if (!std::isfinite(divisor) || divisor <= 0) return {};
+        inv[p] = static_cast<float>(std::pow(double(theta), -2.0 * p / dim) / (divisor * scale));
+        if (!std::isfinite(inv[p]) || inv[p] <= 0) return {};
+    }
+    return inv;
+}
+
 static bool load_vec_bf16(const TensorStore& ts, const std::string& name, __nv_bfloat16** out_d, uint64_t* tot_bytes = nullptr) {
     const TensorEntry* e = ts.get(name);
     if (!e) { *out_d = nullptr; return false; }
@@ -645,6 +664,11 @@ static void host_fwht128_inplace(double* v) {
     }
 }
 
+struct GgufPairedRows {
+    uint32_t heads;
+    bool bias;
+};
+
 /* Load matrix with optional TP=2 sharding (shard_mode: 0=none, 1=col-shard rows, 2=row-shard cols)
  * and optional row sub-slice `sub_r0` (for fused qkv_proj & gate_up_proj across ALL codecs!) */
 static bool load_matrix(
@@ -652,12 +676,27 @@ static bool load_matrix(
     uint32_t full_N, uint32_t full_K,
     uint32_t shard_mode, uint32_t tp_rank, uint32_t tp_ws,
     uint32_t weight_mode, BeMatrix& out, uint64_t& total_bytes, bool allow_bias = true,
-    uint32_t sub_r0 = 0)
+    uint32_t sub_r0 = 0, GgufPairedRows pairs = {})
 {
     uint32_t r0 = 0, n_loc = full_N, c0 = 0, k_loc = full_K;
     if (tp_ws == 2 && shard_mode == 1) { n_loc = full_N / 2; r0 = tp_rank * n_loc; }
     if (tp_ws == 2 && shard_mode == 2) { k_loc = full_K / 2; c0 = tp_rank * k_loc; }
     const uint32_t base_r = sub_r0 + r0;
+
+    // The GGUF converter stores rotary pairs next to each other within every Q or K
+    // head: row 0, half, 1, half + 1 and so on. Put whole encoded rows back in order.
+    const uint32_t paired_dim = pairs.heads ? full_N / pairs.heads : 0u;
+    const bool paired = paired_dim && paired_dim % 2u == 0u && base_r % paired_dim == 0u && n_loc % paired_dim == 0u;
+    auto unpair_rows = [&](std::vector<uint8_t>& rows) {
+        if (!paired || rows.empty()) return;
+        const std::vector<uint8_t> file(rows);
+        const size_t width = rows.size() / n_loc;
+        for (uint32_t r = 0; r < n_loc; ++r) {
+            const uint32_t lane = r % paired_dim;
+            const uint32_t to = r - lane + lane / 2u + (lane % 2u) * (paired_dim / 2u);
+            memcpy(rows.data() + to * width, file.data() + r * width, width);
+        }
+    };
 
     auto attach_optional_bias = [&]() {
         if (allow_bias && ts.has(prefix + ".bias") && (shard_mode != 2 || tp_rank == 0)) {
@@ -672,6 +711,12 @@ static bool load_matrix(
                 out.d_bias = dsub;
             } else {
                 out.d_bias = db;
+            }
+            if (out.d_bias && pairs.bias && paired) {
+                std::vector<uint8_t> hb(static_cast<size_t>(n_loc) * 4);
+                cudaMemcpy(hb.data(), out.d_bias, hb.size(), cudaMemcpyDeviceToHost);
+                unpair_rows(hb);
+                cudaMemcpy(out.d_bias, hb.data(), hb.size(), cudaMemcpyHostToDevice);
             }
         }
         if (out.d_signs == nullptr && ts.has(prefix + ".signs")) {
@@ -1297,6 +1342,7 @@ static bool load_matrix(
         } else {
             if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * row_bytes, hw.data(), hw.size())) return false;
         }
+        unpair_rows(hw);
         out.N = n_loc; out.K = k_loc;
         cudaMalloc(&out.d_w, hw.size()); cudaMemcpy(out.d_w, hw.data(), hw.size(), cudaMemcpyHostToDevice);
         out.bytes = hw.size(); total_bytes += out.bytes;
@@ -1390,6 +1436,7 @@ static bool load_matrix(
     } else {
         if (!ts.read_slice(pw->file, pw->data_off + static_cast<uint64_t>(base_r) * row_bytes, hw.data(), hw.size())) return false;
     }
+    unpair_rows(hw);
 
     out.N = n_loc; out.K = k_loc;
     if (pw->dtype == "BF16" && weight_mode == BE_WEIGHT_BF12 && (k_loc % 8u) == 0u && n_loc > 512u) {
@@ -3167,10 +3214,27 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     ts.use_dio = (opts->use_direct_io != 0);
     bool is_gguf = (mpath.size() > 5 && mpath.substr(mpath.size() - 5) == ".gguf");
     uint64_t tot_bytes = 0;
+    auto upload_inv_freq = [&](CausalLayer& layer, const std::vector<float>& inv) {
+        const size_t bytes = inv.size() * sizeof(float);
+        cudaMalloc(&layer.d_rope_inv_freq, bytes);
+        cudaMemcpy(layer.d_rope_inv_freq, inv.data(), bytes, cudaMemcpyHostToDevice);
+        tot_bytes += bytes;
+    };
 
     if (is_gguf) {
         if (!ts.index_gguf_file(mpath)) { be_engine_free(e); return BE_ERR_IO_FAILED; }
         std::string arch = ts.gguf_str_kv["general.architecture"];
+        // Only layouts with adjacent rotary pairs in separate attn_q/attn_k tensors.
+        // HF Mistral and Mixtral also use "llama". Llama 4, Qwen, Gemma and Phi do not.
+        const bool paired_bias = arch == "llama" || arch == "mistral3" || arch == "granite" ||
+            arch == "granite_swa" || arch == "granitemoe" || arch == "granitehybrid" ||
+            arch == "llama-embed" || arch == "arcee" || arch == "smollm3" || arch == "nanbeige" ||
+            arch == "cogvlm" || arch == "chameleon" || arch == "deci" || arch == "deepseek" ||
+            arch == "llada" || arch == "eagle3" || arch == "nemotron_h" || arch == "nemotron_h_moe";
+        // Some converters reorder only weights, including when unpacking fused QKV.
+        const bool paired_qk = paired_bias || arch == "arctic" || arch == "baichuan" ||
+            arch == "internlm2" || arch == "minicpm" || arch == "olmo" || arch == "xverse" ||
+            arch == "bailingmoe";
         snprintf(e->info.arch_name, sizeof(e->info.arch_name), "gguf:%s", arch.c_str());
         snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "GGUF-native");
         e->info.num_layers        = static_cast<uint32_t>(ts.gguf_u64_kv[arch + ".block_count"]);
@@ -3187,6 +3251,17 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             ? static_cast<float>(ts.gguf_f64_kv[arch + ".attention.layer_norm_rms_epsilon"]) : 1e-5f;
         float theta = ts.gguf_f64_kv.count(arch + ".rope.freq_base")
             ? static_cast<float>(ts.gguf_f64_kv[arch + ".rope.freq_base"]) : 10000.0f;
+        float rope_scale = 1.0f;
+        if (ts.gguf_str_kv[arch + ".rope.scaling.type"] == "linear") {
+            const float factor = static_cast<float>(ts.gguf_f64_kv[arch + ".rope.scaling.factor"]);
+            if (std::isfinite(factor) && factor > 0.0f) rope_scale = factor;
+        }
+        std::vector<float> inv_freq;
+        if (arch == "llama") {
+            inv_freq = gguf_llama_inv_freq(ts, e->info.head_dim, theta, rope_scale);
+            // Fused prefill also divides by rope_scale, while decode uses the table directly.
+            if (!inv_freq.empty()) rope_scale = 1.0f;
+        }
         if (arch == "gemma2" || arch == "gemma3") { e->rmsnorm_unit_offset = true; e->mlp_act = 1; e->embed_scale = sqrtf((float)e->info.hidden_size); }
 
         e->q_heads_loc = e->info.num_q_heads / e->opts.tp_world_size;
@@ -3386,13 +3461,15 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         for (uint32_t li = 0; li < e->info.num_layers; ++li) {
             CausalLayer& L = e->layers[li];
             L.rope_theta = theta;
+            L.rope_scale = rope_scale;
+            if (!inv_freq.empty()) upload_inv_freq(L, inv_freq);
             std::string lp = "blk." + std::to_string(li);
             load_vec_f32(ts, lp + ".attn_norm.weight", &L.d_in_norm, nullptr, &tot_bytes);
             load_vec_f32(ts, lp + ".ffn_norm.weight",  &L.d_post_attn_norm, nullptr, &tot_bytes);
             load_vec_f32(ts, lp + ".attn_q_norm.weight", &L.d_q_norm, nullptr, &tot_bytes);
             load_vec_f32(ts, lp + ".attn_k_norm.weight", &L.d_k_norm, nullptr, &tot_bytes);
-            load_matrix(ts, lp + ".attn_q", e->info.num_q_heads * e->info.head_dim, e->info.hidden_size, 1, e->opts.tp_rank, e->opts.tp_world_size, 0, L.q_proj, tot_bytes);
-            load_matrix(ts, lp + ".attn_k", e->info.num_kv_heads * e->info.head_dim, e->info.hidden_size, 1, e->opts.tp_rank, e->opts.tp_world_size, 0, L.k_proj, tot_bytes);
+            load_matrix(ts, lp + ".attn_q", e->info.num_q_heads * e->info.head_dim, e->info.hidden_size, 1, e->opts.tp_rank, e->opts.tp_world_size, 0, L.q_proj, tot_bytes, true, 0u, {paired_qk ? e->info.num_q_heads : 0u, paired_bias});
+            load_matrix(ts, lp + ".attn_k", e->info.num_kv_heads * e->info.head_dim, e->info.hidden_size, 1, e->opts.tp_rank, e->opts.tp_world_size, 0, L.k_proj, tot_bytes, true, 0u, {paired_qk ? e->info.num_kv_heads : 0u, paired_bias});
             load_matrix(ts, lp + ".attn_v", e->info.num_kv_heads * e->info.head_dim, e->info.hidden_size, 1, e->opts.tp_rank, e->opts.tp_world_size, 0, L.v_proj, tot_bytes);
             load_matrix(ts, lp + ".attn_output", e->info.hidden_size, e->info.num_q_heads * e->info.head_dim, 2, e->opts.tp_rank, e->opts.tp_world_size, 0, L.o_proj, tot_bytes);
             load_matrix(ts, lp + ".ffn_gate", e->info.intermediate_size, e->info.hidden_size, 1, e->opts.tp_rank, e->opts.tp_world_size, 0, L.gate_proj, tot_bytes);
@@ -3692,9 +3769,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     L.kind = LAYER_MLA;
                 }
                 if ((L.kind == LAYER_ATTN || L.kind == LAYER_MLA) && !custom_inv_freq.empty() && !(is_gemma && L.is_sliding)) {
-                    cudaMalloc(&L.d_rope_inv_freq, custom_inv_freq.size() * 4);
-                    cudaMemcpy(L.d_rope_inv_freq, custom_inv_freq.data(), custom_inv_freq.size() * 4, cudaMemcpyHostToDevice);
-                    tot_bytes += custom_inv_freq.size() * 4;
+                    upload_inv_freq(L, custom_inv_freq);
                 }
 
                 /* Norms */
