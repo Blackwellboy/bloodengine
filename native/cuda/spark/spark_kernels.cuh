@@ -449,6 +449,7 @@ struct Fp8RaggedBatchDesc {
     uint32_t head_dim;
     uint32_t max_seq_stride;
     float inv_sqrt_d;
+    float logit_softcap;
     uint32_t window_size; /* 0 = full causal */
     uint32_t seq_lens[32];
     uint32_t slot_ids[32];
@@ -488,7 +489,8 @@ static __global__ __launch_bounds__(32, 4) void k_spark_fp8_sdpa_ragged_batch(
             float kv = fp8_e4m3_to_f32(d.k_fp8[kv_base + g * 32u + lane]) * d.k_scale[s_base + g];
             dot = fmaf(qp[g * 32u + lane], kv, dot);
         }
-        const float score = warp_reduce_sum(dot) * d.inv_sqrt_d;
+        float score = warp_reduce_sum(dot) * d.inv_sqrt_d;
+        if (d.logit_softcap > 0.0f) score = d.logit_softcap * tanhf(score / d.logit_softcap);
         const float m_new = fmaxf(m_max, score);
         const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
         const float beta = expf(score - m_new);

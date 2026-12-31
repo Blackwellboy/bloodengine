@@ -1,4 +1,4 @@
-"""Run Spark's ragged descriptor setup and attention loop on zero-score rows on CPU."""
+"""Run Spark's ragged descriptor setup and attention loop with and without a softcap on CPU."""
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -18,7 +18,7 @@ source = r'''
 #define __launch_bounds__(x,y)
 #define __grid_constant__
 struct { unsigned x, y; } blockIdx, threadIdx;
-// The only FP8 values here are 0 and 1. All dot products are zero.
+// The only FP8 values here are 0 and 1. For nonzero scores only lane zero contributes.
 float fp8_e4m3_to_f32(uint8_t x) { return x == 0x38 ? 1.f : 0.f; }
 float warp_reduce_sum(float x) { return x; }
 ''' + kernel + r'''
@@ -29,10 +29,11 @@ int main() {
     std::vector<uint8_t> k(B * max_seq * HD), v(B * max_seq * HD, 0x38);
     std::vector<float> scales(B * max_seq);
     for (uint32_t i = 0; i < scales.size(); ++i) scales[i] = float(i % max_seq + 1);
-    struct { float *d_q, *d_attn; uint32_t q_heads_loc, kv_heads_loc; } eng{q, out, 1, 1};
+    struct { float *d_q, *d_attn; uint32_t q_heads_loc, kv_heads_loc; float attn_softcap; } eng{q, out, 1, 1, 0};
     auto* e = &eng;
     for (uint32_t width : {137u, 5u, 1u, 317u, 1025u, 4097u}) {
         for (bool local : {false, true}) {
+            e->attn_softcap = local ? 2 : 0;
             struct {
                 uint8_t *d_k_cache, *d_v_cache;
                 float *d_k_scale, *d_v_scale;
@@ -57,6 +58,17 @@ int main() {
                     }
                 }
             }
+            // Two scores, 0 and 4. Cap before softmax, with values 1 and 2.
+            q[0] = 2;
+            k[HD] = 0x38;
+            bd.seq_lens[0] = 2;
+            bd.window_size = 0;
+            blockIdx.y = threadIdx.x = 0;
+            k_spark_fp8_sdpa_ragged_batch(bd);
+            double score = local ? 2 * std::tanh(2.0) : 4;
+            double expected = 1 + 1 / (1 + std::exp(-score));
+            if (!(std::abs(out[0] - expected) < 1e-6)) return 2;
+            q[0] = k[HD] = 0;
         }
     }
 }

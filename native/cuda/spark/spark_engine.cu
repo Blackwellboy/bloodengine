@@ -4863,7 +4863,18 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             // Fused prefill also divides by rope_scale, while decode uses the table directly.
             if (!inv_freq.empty()) rope_scale = 1.0f;
         }
-        if (arch == "gemma2" || arch == "gemma3") { e->rmsnorm_unit_offset = true; e->mlp_act = 1; e->embed_scale = sqrtf((float)e->info.hidden_size); e->has_sandwich_norm = true; }
+        const bool is_gemma = arch == "gemma2" || arch == "gemma3";
+        float local_theta = theta;
+        if (is_gemma) {
+            e->rmsnorm_unit_offset = true; e->mlp_act = 1; e->embed_scale = sqrtf((float)e->info.hidden_size); e->has_sandwich_norm = true;
+            if (arch == "gemma3") {
+                const float swa = static_cast<float>(ts.gguf_f64_kv[arch + ".rope.freq_base_swa"]);
+                local_theta = std::isfinite(swa) && swa > 0.0f ? swa : 10000.0f; // Older files lack the key.
+            }
+            // 27B divides attention scores by hidden/heads. GGUF has no key for that.
+            if (e->info.num_layers == (arch == "gemma2" ? 46u : 62u))
+                e->attn_scale_mult = sqrtf(static_cast<float>(e->info.head_dim) * e->info.num_q_heads / e->info.hidden_size);
+        }
         if (is_gguf_muse) {
             e->embed_rmsnorm = true; e->has_sandwich_norm = true; e->has_attn_gate = true; e->has_qk_norm = true;
             e->post_norm_eps = 1e-8f;
@@ -5128,8 +5139,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 L.is_sliding = true;
                 L.window = static_cast<uint32_t>(width);
             }
-            L.rope_theta = theta;
-            L.rope_scale = rope_scale;
+            L.rope_theta = L.is_sliding ? local_theta : theta;
+            L.rope_scale = is_gemma && L.is_sliding ? 1.0f : rope_scale; // Only global layers are stretched.
             if (!inv_freq.empty()) upload_inv_freq(L, inv_freq);
             if (is_gguf_muse && swa_pat_it != ts.gguf_u64_arr_kv.end() && li < swa_pat_it->second.size()) {
                 if (swa_pat_it->second[li] != 0ULL) {
@@ -5143,6 +5154,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             std::string lp = "blk." + std::to_string(li);
             load_vec_f32(ts, lp + ".attn_norm.weight", &L.d_in_norm, nullptr, &tot_bytes);
             if (ts.has(lp + ".post_attention_norm.weight")) {
+                // Converted Gemma norms already include the unit offset, also in the Q/K and final norms.
+                if (is_gemma) e->rmsnorm_unit_offset = false;
                 load_vec_f32(ts, lp + ".post_attention_norm.weight", &L.d_post_attn_norm, nullptr, &tot_bytes);
                 load_vec_f32(ts, lp + ".ffn_norm.weight",            &L.d_pre_ff_norm, nullptr, &tot_bytes);
                 load_vec_f32(ts, lp + ".post_ffw_norm.weight",       &L.d_post_ff_norm, nullptr, &tot_bytes);
@@ -5200,6 +5213,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 load_shard(lp + ".ffn_down", e->info.hidden_size, e->info.intermediate_size, Columns, L.down_proj);
             }
         }
+        if (is_gemma)
+            config_hash |= 4u; // Do not reuse KV computed with the old norms, scores or rotations.
     } else {
         /* Safetensors directory */
         std::string cfg_txt;
@@ -7170,6 +7185,7 @@ extern "C" int32_t be_engine_bench_batch(
             bd.head_dim = HD;
             bd.max_seq_stride = max_seq;
             bd.inv_sqrt_d = attn_scale;
+            bd.logit_softcap = e->attn_softcap;
             bd.window_size = L.is_sliding ? L.window : 0u;
 
             for (uint32_t b = 0; b < B; ++b) {
