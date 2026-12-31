@@ -217,8 +217,58 @@ def test_other_parts(tmp):
     check(cfg, {k.replace("model.", "language_model.model.", 1): v for k, v in weights.items()}, vision, "1")
 
 
+def test_lost_file(tmp):
+    """The index names a file that never arrived. Stop instead of answering without its weights."""
+    build_loader(tmp)
+    cfg, weights = dense()
+    weights["lm_head.weight"] = weights["model.embed_tokens.weight"]
+    name = "model-%05d-of-00002.safetensors"
+    for lost in (["lm_head.weight"], ["model.norm.weight", "lm_head.weight"], ["model.norm.weight"],
+                 ["model.embed_tokens.weight"]):
+        rest = {k: v for k, v in weights.items() if k not in lost}
+        shard(tmp / (name % 1), rest)
+        mapping = {k: name % (2 if k in lost else 1) for k in weights}
+        (tmp / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map=mapping)))
+        for tied in (False, True):
+            (tmp / "config.json").write_text(json.dumps({**cfg, "tie_word_embeddings": tied}))
+            # A tied model never reads the output layer.
+            needed = [k for k in lost if not (tied and k == "lm_head.weight")]
+            load(tmp, tmp, needed[0] if needed else None)
+            shard(tmp / (name % 2), {k: weights[k] for k in lost})
+            load(tmp, tmp)
+            (tmp / (name % 2)).unlink()
+    # A shared output layer can stay in the index of a repacked model. The setting may be outside
+    # text_config, or missing for Gemma.
+    rest = {k: v for k, v in weights.items() if k != "lm_head.weight"}
+    shard(tmp / (name % 1), rest)
+    mapping = {k: name % (1 if k in rest else 2) for k in weights}
+    (tmp / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map=mapping)))
+    text = {k: v for k, v in cfg.items() if k != "tie_word_embeddings"}
+    for config, lost in ((dict(text_config=text, tie_word_embeddings=True), None),
+                         (dict(text_config=text, tie_word_embeddings=False), "lm_head.weight"),
+                         (dict(text_config={**text, "model_type": "gemma3_text"}), None)):
+        (tmp / "config.json").write_text(json.dumps(config))
+        load(tmp, tmp, lost)
+    # LFM2 calls the final norm embedding_norm.
+    renamed = {k.replace("model.norm", "model.embedding_norm"): v for k, v in weights.items()}
+    shard(tmp / (name % 1), {k: v for k, v in renamed.items() if "embedding_norm" not in k})
+    (tmp / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map={
+        k: name % (2 if "embedding_norm" in k else 1) for k in renamed})))
+    (tmp / "config.json").write_text(json.dumps(cfg))
+    load(tmp, tmp, "model.embedding_norm.weight")
+    # The index of the original can outlive a repack that renamed or merged its files.
+    (tmp / (name % 1)).unlink()
+    shard(tmp / "merged.safetensors", weights)
+    mapping["lm_head.scales"] = name % 2
+    (tmp / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map=mapping)))
+    (tmp / "config.json").write_text(json.dumps({**cfg, "tie_word_embeddings": False}))
+    load(tmp, tmp)
+
+
 with TemporaryDirectory() as directory:
     test(Path(directory))
+with TemporaryDirectory() as directory:
+    test_lost_file(Path(directory))
 with TemporaryDirectory() as directory:
     test_missing_shard(Path(directory))
 with TemporaryDirectory() as directory:
