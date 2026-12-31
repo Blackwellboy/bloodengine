@@ -495,7 +495,10 @@ struct TensorStore {
             if (fread(&vtype, 4, 1, f) != 1) { fclose(f); return false; }
             std::string sv; uint64_t uv = 0; double fv = 0.0;
             if (!gguf_skip_val(f, vtype, (vtype == 8) ? &sv : nullptr, &uv, &fv)) { fclose(f); return false; }
-            if (vtype == 8) gguf_str_kv[key] = sv;
+            // A skipped array or nonstandard pattern must suppress schedule inference.
+            if (key.find(".attention.sliding_window") != std::string::npos && vtype != 4 && vtype != 10) {
+                gguf_u64_kv[key] = UINT64_MAX;
+            } else if (vtype == 8) gguf_str_kv[key] = sv;
             else if (vtype == 6 || vtype == 12) gguf_f64_kv[key] = fv;
             else if (vtype != 9) {
                 if (vtype == 7 && (key == "tokenizer.ggml.eos_token_id" ||
@@ -3616,9 +3619,19 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             e->tie_embeddings = true;
         }
 
+        // Gemma 2 alternates. Gemma 3 uses five local layers then one global.
+        const uint64_t width = ts.gguf_u64_kv[arch + ".attention.sliding_window"];
+        const uint32_t period = arch == "gemma2" ? 2u : arch == "gemma3" ? 6u : 0u;
+        const auto pattern = ts.gguf_u64_kv.find(arch + ".attention.sliding_window_pattern");
+        const bool use_window = width > 0 && width <= UINT32_MAX && (period || arch == "mistral") &&
+            (pattern == ts.gguf_u64_kv.end() || pattern->second == period);
         e->layers.resize(e->info.num_layers);
         for (uint32_t li = 0; li < e->info.num_layers; ++li) {
             CausalLayer& L = e->layers[li];
+            if (use_window && (!period || (li + 1) % period != 0)) {
+                L.is_sliding = true;
+                L.window = static_cast<uint32_t>(width);
+            }
             L.rope_theta = theta;
             L.rope_scale = rope_scale;
             if (!inv_freq.empty()) upload_inv_freq(L, inv_freq);
@@ -3887,7 +3900,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 }
             }
             float local_theta = static_cast<float>(cfg->get_f64("rope_local_base_freq", 10000.0));
-            uint32_t swa_win  = static_cast<uint32_t>(cfg->get_i64("sliding_window", 0));
+            const int64_t swa_win = cfg->get_i64("sliding_window", 0);
 
             /* Prefix detection (`language_model.model.` vs `model.language_model.` vs `model.`) */
             std::string mpref = "model.";
@@ -3973,6 +3986,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 if (gemma2_window > 0 && gemma2_window <= UINT32_MAX && li % 2u == 0 && L.kind == LAYER_ATTN) {
                     L.is_sliding = true;
                     L.window = static_cast<uint32_t>(gemma2_window);
+                }
+
+                if ((mt == "mistral" || mt == "mixtral") && (!lt_arr || lt_arr->kind == JVal::JNull) &&
+                    L.kind == LAYER_ATTN && swa_win > 0 && swa_win <= UINT32_MAX) {
+                    L.is_sliding = true;
+                    L.window = static_cast<uint32_t>(swa_win);
                 }
 
                 /* Norms */
@@ -5369,6 +5388,7 @@ extern "C" int32_t be_engine_bench_batch(
             bd.head_dim = HD;
             bd.max_seq_stride = max_seq;
             bd.inv_sqrt_d = attn_scale;
+            bd.window_size = L.is_sliding ? L.window : 0u;
 
             for (uint32_t b = 0; b < B; ++b) {
                 uint32_t p = seq_lens[b];

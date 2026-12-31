@@ -449,6 +449,7 @@ struct Fp8RaggedBatchDesc {
     uint32_t head_dim;
     uint32_t max_seq_stride;
     float inv_sqrt_d;
+    uint32_t window_size; /* 0 = full causal */
     uint32_t seq_lens[32];
     uint32_t slot_ids[32];
 };
@@ -475,7 +476,9 @@ static __global__ __launch_bounds__(32, 4) void k_spark_fp8_sdpa_ragged_batch(
     #pragma unroll
     for (int g = 0; g < 8; g++) acc[g] = 0.0f;
 
-    for (uint32_t t = 0; t < seq_len; t++) {
+    const uint32_t t_start = (d.window_size > 0u && seq_len > d.window_size)
+        ? (seq_len - d.window_size) : 0u;
+    for (uint32_t t = t_start; t < seq_len; t++) {
         const size_t kv_head = slot_kv_base + static_cast<size_t>(t) * d.num_kv_heads + kvh;
         const size_t kv_base = kv_head * d.head_dim;
         const size_t s_base = kv_head * gph;
