@@ -504,9 +504,10 @@ static inline int be_ssd_cache_get(
     be_ssd_entry_hdr_t hdr;
     memcpy(&hdr, abuf, sizeof(hdr));
     const uint8_t *pay = (const uint8_t *)abuf + sizeof(hdr);
-    uint64_t chk = be_ssd_fnv1a_64(pay, (size_t)hdr.payload_bytes);
+    /* An older manifest can list a shorter entry than the file holds. Compare lengths before hashing. */
     if (hdr.magic != BE_SSD_HDR_MAGIC || hdr.key_hash != key_hash ||
-        hdr.payload_bytes != s->payload_bytes || chk != hdr.payload_fnv1a) {
+        hdr.payload_bytes != s->payload_bytes ||
+        be_ssd_fnv1a_64(pay, (size_t)hdr.payload_bytes) != hdr.payload_fnv1a) {
         c->checksum_rejects++;
         c->misses++;
         return -4;
