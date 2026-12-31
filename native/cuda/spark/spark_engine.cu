@@ -2142,6 +2142,7 @@ static inline bool dp4a_jangh2_ok(const BeMatrix& m) {
 }
 
 static inline bool dp4a_gu_pair_ok(const BeMatrix& g, const BeMatrix& u) {
+    if (g.gs != 64u && g.gs != 128u) return false; // The joined kernel has no groups of 32.
     return ((g.bits == u.bits) && (g.bits == 2u || g.bits == 4u || g.bits == 6u || g.bits == 8u)) ||
            (g.bits == 3u && u.bits == 2u);
 }
