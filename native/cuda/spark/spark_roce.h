@@ -96,10 +96,124 @@ int32_t be_roce_allreduce_rmsnorm_fp8(
     float           eps,
     void           *cuda_stream);
 
+/* 1-launch zero-CPU-sync PDL mega-fused F32 -> BF16-wire RoCE AllReduce (+ optional sandwich post-norm)
+ * + ResidualAdd + optional next-layer RMSNorm -> optional F32 + optional direct Row-Scaled FP8 (+ H32)!
+ * Automatically chunks if rows*cols*2 > comm->buf_bytes; 100% Distributed CUDA Graph safe! */
+int32_t be_roce_allreduce_f32_bf16wire_resnorm(
+    be_roce_comm_t *comm,
+    const float    *d_local_f32,
+    float          *d_x_res_f32,
+    const float    *d_post_norm_w,
+    const float    *d_next_norm_w,
+    float          *d_out_norm_f32,
+    void           *d_out_fp8_e4m3,
+    float          *d_out_sx_f32,
+    uint32_t        rows,
+    uint32_t        rows_pad,
+    uint32_t        cols,
+    float           residual_mult,
+    float           post_eps,
+    float           next_eps,
+    uint32_t        unit_offset,
+    uint32_t        next_h32,
+    void           *cuda_stream);
+
+/* 1-launch zero-CPU-sync PDL mega-fused Decode/Verify Collective:
+ *   F32 -> BF16-wire RoCE AllReduce (+ optional sandwich post-norm) + in-place ResidualAdd
+ *   + next-layer RMSNorm (+ optional FWHT-32) -> direct Q8-g64 (`d_out_q8`, `d_out_qsc`, `d_out_qsum`)
+ *   + optional F32 `d_out_norm_f32`! Kills 104-208 quant/FWHT launches per decode/verify step! */
+int32_t be_roce_allreduce_f32_bf16wire_resnorm_q8(
+    be_roce_comm_t *comm,
+    const float    *d_local_f32,
+    float          *d_x_res_f32,
+    const float    *d_post_norm_w,
+    const float    *d_next_norm_w,
+    float          *d_out_norm_f32,
+    int8_t         *d_out_q8,
+    float          *d_out_qsc,
+    float          *d_out_qsum,
+    uint32_t        rows,
+    uint32_t        cols,
+    float           residual_mult,
+    float           post_eps,
+    float           next_eps,
+    uint32_t        unit_offset,
+    uint32_t        next_h32,
+    void           *cuda_stream);
+
+/* 1-launch zero-CPU-sync PDL mega-fused Prefill Collective:
+ *   Reads cuBLASLt BF16 d_c0 + d_sx + d_sw (+ optional bias on rank 0) directly,
+ *   packs Block-32 UE8M0 MXFP8 wire (1.94x less wire than BF16, zero F32 d_o/d_down bounce!),
+ *   runs 0-ULP rank-ordered RoCE AllReduce + optional sandwich post-norm + in-place F32 ResidualAdd
+ *   + optional next RMSNorm -> direct Row-Scaled FP8 (+ H32, zero d_norm DRAM bounce)! */
+int32_t be_roce_allreduce_c0_mxfp8wire_resnorm(
+    be_roce_comm_t *comm,
+    const void     *d_c0_bf16,
+    const float    *d_sx_in,
+    const float    *d_sw_in,
+    const float    *d_bias,
+    float          *d_x_res_f32,
+    const float    *d_post_norm_w,
+    const float    *d_next_norm_w,
+    float          *d_out_norm_f32,
+    void           *d_out_fp8_e4m3,
+    float          *d_out_sx_f32,
+    uint32_t        rows,
+    uint32_t        rows_pad,
+    uint32_t        cols,
+    float           residual_mult,
+    float           post_eps,
+    float           next_eps,
+    uint32_t        unit_offset,
+    uint32_t        next_h32,
+    void           *cuda_stream);
+
+/* Same as above but reads/updates a BF16 prefill residual stream `d_x_res_bf16` (2x less residual DRAM BW!) */
+int32_t be_roce_allreduce_c0_mxfp8wire_resnorm_bf16x(
+    be_roce_comm_t *comm,
+    const void     *d_c0_bf16,
+    const float    *d_sx_in,
+    const float    *d_sw_in,
+    const float    *d_bias,
+    void           *d_x_res_bf16,
+    const float    *d_post_norm_w,
+    const float    *d_next_norm_w,
+    float          *d_out_norm_f32,
+    void           *d_out_fp8_e4m3,
+    float          *d_out_sx_f32,
+    uint32_t        rows,
+    uint32_t        rows_pad,
+    uint32_t        cols,
+    float           residual_mult,
+    float           post_eps,
+    float           next_eps,
+    uint32_t        unit_offset,
+    uint32_t        next_h32,
+    void           *cuda_stream);
+
+/* 1-launch zero-CPU-sync GPU-direct inline RDMA Argmax AllGather over M <= 16 packed (val_f32, global_id_i32) pairs */
+int32_t be_roce_argmax_allgather_u64(
+    be_roce_comm_t *comm,
+    const uint64_t *d_local_pairs,
+    int32_t        *d_out_argmax,
+    uint32_t        rows,
+    void           *cuda_stream);
+
+/* 1-launch zero-CPU-sync GPU-direct RDMA u64 AllGather into rank-ordered [W, count_u64] (count_u64 <= 256, e.g. DFlash2 top-16) */
+int32_t be_roce_allgather_u64_ring(
+    be_roce_comm_t *comm,
+    const uint64_t *d_local_u64,
+    uint64_t       *d_out_all_u64,
+    uint32_t        count_u64,
+    void           *cuda_stream);
+
 int32_t be_roce_reduce_scatter_mxfp8(
     be_roce_comm_t *comm, const void *d_in_bf16, void *d_out_bf16, size_t total_elems, void *cuda_stream);
 int32_t be_roce_allgather_fp8(
     be_roce_comm_t *comm, const void *d_in_local, void *d_out_full, size_t local_bytes, void *cuda_stream);
+/* 1-launch zero-CPU-sync GPU-direct switchless 1-hop/2-hop ring broadcast (WS=1..4, CUDA-Graph safe, auto-chunked) */
+int32_t be_roce_broadcast_bytes(
+    be_roce_comm_t *comm, void *d_buf, size_t nbytes, uint32_t root_rank, void *cuda_stream);
 /* All ranks receive the same equality result for their 64-byte messages. */
 int32_t be_roce_agree_ctrl_64b(be_roce_comm_t *comm, const void *msg_64b, int *agree);
 int32_t be_roce_bcast_ctrl_64b(be_roce_comm_t *comm, void *msg_64b);

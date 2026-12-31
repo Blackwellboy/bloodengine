@@ -151,13 +151,16 @@ pub struct SparkClusterPlan {
     pub dcp_size: u32,
     pub roce_rails_per_node: u32,
     pub aggregate_fabric_gbps: u32,
+    pub switchless_ring: bool,
+    pub max_ring_hops: u32,
     pub engram_io_uring_rings: u32,
     pub direct_io_align_bytes: u32,
 }
 
 pub fn plan_spark_cluster(nodes: u32, enable_dcp: bool) -> SparkClusterPlan {
-    let n = if nodes >= 4 { 4u32 } else if nodes >= 2 { 2u32 } else { 1u32 }
-    let rails: u32 = if n == 4 { 4 } else if n == 2 { 2 } else { 0 }
+    let n = if nodes >= 4 { 4u32 } else if nodes == 3 { 3u32 } else if nodes == 2 { 2u32 } else { 1u32 }
+    let rails: u32 = if n >= 3 { 4 } else if n == 2 { 2 } else { 0 }
+    let hops: u32 = if n == 4 { 2 } else if n >= 2 { 1 } else { 0 }
     let fabric_gbps = rails * 200
     let dcp = if enable_dcp && n > 1 { n } else { 1 }
     SparkClusterPlan {
@@ -166,9 +169,24 @@ pub fn plan_spark_cluster(nodes: u32, enable_dcp: bool) -> SparkClusterPlan {
         dcp_size: dcp,
         roce_rails_per_node: rails,
         aggregate_fabric_gbps: fabric_gbps,
+        switchless_ring: n >= 2,
+        max_ring_hops: hops,
         engram_io_uring_rings: 8,
         direct_io_align_bytes: 512,
     }
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct SparkRoceStats {
+    pub status: i32,
+    pub active_rails: u32,
+    pub negotiated_mtu: u32,
+    pub max_inline_bytes: u32,
+    pub small_ar_us: f64,
+    pub large_ar_gbps: f64,
+    pub mxfp8_rs_gbps: f64,
+    pub max_ulp_err: f64,
 }
 
 @repr(C)
@@ -199,6 +217,13 @@ pub extern service SparkSys {
     fn verify_quant(quant_kind: u32, rows: u32, cols: u32, mut probe: SparkKernelProbe) -> i32 = "be_spark_verify_quant"
     fn verify_dio_arena(path: [u8], expected_fnv1a: u64, mut probe: SparkKernelProbe) -> i32 = "be_spark_verify_dio_arena"
     fn bench_roofline(bench_kind: u32, mut probe: SparkKernelProbe) -> i32 = "be_spark_bench_roofline"
+    fn roce_selftest(
+        rank: u32,
+        world_size: u32,
+        peer_host: [u8],
+        port: u32,
+        mut stats: SparkRoceStats,
+    ) -> i32 = "be_spark_roce_selftest"
     fn run_infer(
         model_path: [u8],
         prompt_ids: [i32],
@@ -208,6 +233,20 @@ pub extern service SparkSys {
         mut out_tokens: [i32],
         mut stats: SparkInferStats,
     ) -> i32 = "be_spark_run_infer"
+    fn run_infer_cluster(
+        model_path: [u8],
+        prompt_ids: [i32],
+        max_new_tokens: u32,
+        kv_mode: u32,
+        weight_mode: u32,
+        tp_rank: u32,
+        tp_world_size: u32,
+        peer_host: [u8],
+        roce_port: u32,
+        enable_spec: u32,
+        mut out_tokens: [i32],
+        mut stats: SparkInferStats,
+    ) -> i32 = "be_spark_run_infer_cluster"
 }
 
 priv fn decode_utf8(buf: [u8], len: u32) -> str {
@@ -373,6 +412,74 @@ pub fn run_generate(
         max_new_tokens,
         kv_mode,
         weight_mode,
+        mut out_tokens,
+        mut st,
+    )
+    if rc == -1 { fail SparkError.Unavailable }
+    if rc != 0 { fail SparkError.DispatchFailed { code: rc } }
+    st
+}
+
+/// Run the live ConnectX-7 RoCEv2 switchless 1-hop/2-hop ring selftest (`world_size` = 2, 3, or 4).
+pub fn run_roce_selftest(
+    rank: u32,
+    world_size: u32,
+    peer_host: str,
+    port: u32,
+) -> SparkRoceStats needs { SparkSys } fails { SparkError } {
+    let st = SparkRoceStats {
+        status: 0,
+        active_rails: 0,
+        negotiated_mtu: 0,
+        max_inline_bytes: 0,
+        small_ar_us: 0.0,
+        large_ar_gbps: 0.0,
+        mxfp8_rs_gbps: 0.0,
+        max_ulp_err: 0.0,
+    }
+    let rc = SparkSys.roce_selftest(rank, world_size, std.bytes.of_str(peer_host), port, mut st)
+    if rc == -1 { fail SparkError.Unavailable }
+    if rc != 0 { fail SparkError.DispatchFailed { code: rc } }
+    st
+}
+
+/// Run clustered TP=1..4 switchless RoCEv2 inference on Engine 2 (GB10 CUDA Spark) directly from Blood.
+pub fn run_generate_cluster(
+    model_path: str,
+    prompt_ids: [i32],
+    max_new_tokens: u32,
+    kv_mode: u32,
+    weight_mode: u32,
+    tp_rank: u32,
+    tp_world_size: u32,
+    peer_host: str,
+    roce_port: u32,
+    enable_spec: bool,
+    mut out_tokens: [i32],
+) -> SparkInferStats needs { SparkSys } fails { SparkError } {
+    let st = SparkInferStats {
+        status: 0,
+        num_layers: 0,
+        hidden_size: 0,
+        generated_tokens: 0,
+        weight_bytes: 0,
+        kv_bytes: 0,
+        load_ms: 0.0,
+        ttft_ms: 0.0,
+        decode_tok_s: 0.0,
+        page_cache_delta_mb: 0.0,
+    }
+    let rc = SparkSys.run_infer_cluster(
+        std.bytes.of_str(model_path),
+        prompt_ids,
+        max_new_tokens,
+        kv_mode,
+        weight_mode,
+        tp_rank,
+        tp_world_size,
+        std.bytes.of_str(peer_host),
+        roce_port,
+        if enable_spec { 1u32 } else { 0u32 },
         mut out_tokens,
         mut st,
     )

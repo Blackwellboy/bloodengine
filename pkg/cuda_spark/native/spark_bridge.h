@@ -33,13 +33,43 @@ typedef struct be_spark_infer_stats_t {
     double   page_cache_delta_mb;
 } be_spark_infer_stats_t;
 
+typedef struct be_spark_roce_stats_t {
+    int32_t  status;
+    uint32_t active_rails;
+    uint32_t negotiated_mtu;
+    uint32_t max_inline_bytes;
+    double   small_ar_us;
+    double   large_ar_gbps;
+    double   mxfp8_rs_gbps;
+    double   max_ulp_err;
+} be_spark_roce_stats_t;
+
 int32_t be_spark_bench_roofline(uint32_t bench_kind, be_kernel_probe_t *out_probe);
+int32_t be_spark_roce_selftest(
+    uint32_t rank,
+    uint32_t world_size,
+    const uint8_t *peer_host, size_t peer_host_len,
+    uint32_t port,
+    be_spark_roce_stats_t *out_stats);
 int32_t be_spark_run_infer(
     const uint8_t *model_path, size_t model_path_len,
     const int32_t *prompt_ids, size_t prompt_len,
     uint32_t max_new_tokens,
     uint32_t kv_mode,
     uint32_t weight_mode,
+    int32_t *out_tokens, size_t out_cap,
+    be_spark_infer_stats_t *out_stats);
+int32_t be_spark_run_infer_cluster(
+    const uint8_t *model_path, size_t model_path_len,
+    const int32_t *prompt_ids, size_t prompt_len,
+    uint32_t max_new_tokens,
+    uint32_t kv_mode,
+    uint32_t weight_mode,
+    uint32_t tp_rank,
+    uint32_t tp_world_size,
+    const uint8_t *peer_host, size_t peer_host_len,
+    uint32_t roce_port,
+    uint32_t enable_spec,
     int32_t *out_tokens, size_t out_cap,
     be_spark_infer_stats_t *out_stats);
 

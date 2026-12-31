@@ -671,17 +671,23 @@ static __global__ __launch_bounds__(32, 4) void k_spark_bidir_attn_f32(
         float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
         float beta = expf(score - m_new);
         l_sum = l_sum * alpha + beta;
-        for (uint32_t g = 0; g < gph; g++) {
-            uint32_t idx = g * 32u + lane;
-            if (idx < d.head_dim) acc[g] = acc[g] * alpha + beta * vp[idx];
+        #pragma unroll
+        for (int g = 0; g < 8; g++) {
+            if (static_cast<uint32_t>(g) < gph) {
+                uint32_t idx = static_cast<uint32_t>(g) * 32u + lane;
+                if (idx < d.head_dim) acc[g] = acc[g] * alpha + beta * vp[idx];
+            }
         }
         m_max = m_new;
     }
     const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
     float* op = d.out + (static_cast<size_t>(q_pos) * d.num_heads + h) * d.head_dim;
-    for (uint32_t g = 0; g < gph; g++) {
-        uint32_t idx = g * 32u + lane;
-        if (idx < d.head_dim) op[idx] = acc[g] * inv_l;
+    #pragma unroll
+    for (int g = 0; g < 8; g++) {
+        if (static_cast<uint32_t>(g) < gph) {
+            uint32_t idx = static_cast<uint32_t>(g) * 32u + lane;
+            if (idx < d.head_dim) op[idx] = acc[g] * inv_l;
+        }
     }
 }
 
@@ -1412,73 +1418,206 @@ static __global__ __launch_bounds__(256, 1) void k_spark_moe_route(
 {
     __shared__ float s_score[512];
     __shared__ float s_prob[512];
+    __shared__ float s_max[8];
+    __shared__ float s_sum[8];
+    __shared__ float s_wval[8];
+    __shared__ float s_wprob[8];
+    __shared__ int32_t s_widx[8];
+    __shared__ int32_t s_sel_ids[64];
     const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5u;
     const uint32_t E = d.num_experts;
 
-    if (d.use_sigmoid & 1u) {
-        for (uint32_t e = tid; e < E; e += blockDim.x) {
-            float p = sigmoid_f32(d.logits[e]);
-            s_prob[e] = p;
-            s_score[e] = p + (d.bias ? d.bias[e] : 0.0f);
+    if (d.top_k == 0u) return;
+    if (E == 0u) {
+        if (tid == 0u) {
+            for (uint32_t k = 0; k < d.top_k; k++) {
+                d.out_ids[k] = 0;
+                d.out_weights[k] = 0.0f;
+            }
         }
-        __syncthreads();
-    } else {
-        __shared__ float s_max[8];
-        __shared__ float s_sum[8];
-        const uint32_t lane = tid & 31u;
-        const uint32_t warp = tid >> 5u;
+        return;
+    }
+
+    const uint32_t k_lim = (d.top_k < E) ? d.top_k : E;
+
+    if (E <= 512u) {
+        if (d.use_sigmoid & 1u) {
+            for (uint32_t e = tid; e < E; e += blockDim.x) {
+                float p = sigmoid_f32(d.logits[e]);
+                s_prob[e] = p;
+                s_score[e] = p + (d.bias ? d.bias[e] : 0.0f);
+            }
+            __syncthreads();
+        } else {
+            float mx = -INFINITY;
+            for (uint32_t e = tid; e < E; e += blockDim.x) mx = fmaxf(mx, d.logits[e]);
+            mx = warp_reduce_max(mx);
+            if (lane == 0u) s_max[warp] = mx;
+            __syncthreads();
+            if (warp == 0u) {
+                float t = warp_reduce_max((lane < 8u) ? s_max[lane] : -INFINITY);
+                if (lane == 0u) s_max[0] = t;
+            }
+            __syncthreads();
+            const float gmax = s_max[0];
+            float sm = 0.0f;
+            for (uint32_t e = tid; e < E; e += blockDim.x) {
+                float ex = expf(d.logits[e] - gmax);
+                s_prob[e] = ex;
+                sm += ex;
+            }
+            sm = warp_reduce_sum(sm);
+            if (lane == 0u) s_sum[warp] = sm;
+            __syncthreads();
+            if (warp == 0u) {
+                float t = warp_reduce_sum((lane < 8u) ? s_sum[lane] : 0.0f);
+                if (lane == 0u) s_sum[0] = (t > 0.0f) ? (1.0f / t) : 0.0f;
+            }
+            __syncthreads();
+            const float inv_s = s_sum[0];
+            for (uint32_t e = tid; e < E; e += blockDim.x) {
+                float p = s_prob[e] * inv_s;
+                s_prob[e] = p;
+                s_score[e] = p;
+            }
+            __syncthreads();
+        }
+
+        if (tid == 0u) {
+            float wsum = 0.0f;
+            for (uint32_t k = 0; k < k_lim; k++) {
+                int32_t best = -1;
+                float best_v = -INFINITY;
+                for (uint32_t e = 0; e < E; e++) {
+                    float v = s_score[e];
+                    if (v > best_v) { best_v = v; best = static_cast<int32_t>(e); }
+                }
+                if (best >= 0) {
+                    d.out_ids[k] = best;
+                    float w = s_prob[best];
+                    d.out_weights[k] = w;
+                    wsum += w;
+                    s_score[best] = -INFINITY;
+                } else {
+                    d.out_ids[k] = 0;
+                    d.out_weights[k] = 0.0f;
+                }
+            }
+            float norm = (d.use_sigmoid & 2u) ? d.route_scale : ((wsum > 0.0f) ? (d.route_scale / wsum) : 0.0f);
+            for (uint32_t k = 0; k < k_lim; k++) {
+                d.out_weights[k] *= norm;
+            }
+            for (uint32_t k = k_lim; k < d.top_k; k++) {
+                d.out_ids[k] = 0;
+                d.out_weights[k] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    /* Multi-pass parallel Top-K path for E > 512 (zero SMEM overflow, no expert truncation) */
+    float gmax = 0.0f;
+    float inv_s = 1.0f;
+    if ((d.use_sigmoid & 1u) == 0u) {
         float mx = -INFINITY;
         for (uint32_t e = tid; e < E; e += blockDim.x) mx = fmaxf(mx, d.logits[e]);
         mx = warp_reduce_max(mx);
-        if (lane == 0) s_max[warp] = mx;
+        if (lane == 0u) s_max[warp] = mx;
         __syncthreads();
-        if (warp == 0) {
+        if (warp == 0u) {
             float t = warp_reduce_max((lane < 8u) ? s_max[lane] : -INFINITY);
-            if (lane == 0) s_max[0] = t;
+            if (lane == 0u) s_max[0] = t;
         }
         __syncthreads();
-        const float gmax = s_max[0];
+        gmax = s_max[0];
         float sm = 0.0f;
-        for (uint32_t e = tid; e < E; e += blockDim.x) {
-            float ex = expf(d.logits[e] - gmax);
-            s_prob[e] = ex;
-            sm += ex;
-        }
+        for (uint32_t e = tid; e < E; e += blockDim.x) sm += expf(d.logits[e] - gmax);
         sm = warp_reduce_sum(sm);
-        if (lane == 0) s_sum[warp] = sm;
+        if (lane == 0u) s_sum[warp] = sm;
         __syncthreads();
-        if (warp == 0) {
+        if (warp == 0u) {
             float t = warp_reduce_sum((lane < 8u) ? s_sum[lane] : 0.0f);
-            if (lane == 0) s_sum[0] = (t > 0.0f) ? (1.0f / t) : 0.0f;
+            if (lane == 0u) s_sum[0] = (t > 0.0f) ? (1.0f / t) : 0.0f;
         }
         __syncthreads();
-        const float inv_s = s_sum[0];
+        inv_s = s_sum[0];
+    }
+
+    float wsum = 0.0f;
+    for (uint32_t k = 0; k < k_lim; k++) {
+        float bv = -INFINITY;
+        float bp = 0.0f;
+        int32_t bi = INT32_MAX;
         for (uint32_t e = tid; e < E; e += blockDim.x) {
-            float p = s_prob[e] * inv_s;
-            s_prob[e] = p;
-            s_score[e] = p;
+            bool used = false;
+            for (uint32_t p = 0; p < k; p++) {
+                int32_t prev_id = (p < 64u) ? s_sel_ids[p] : d.out_ids[p];
+                if (prev_id == static_cast<int32_t>(e)) { used = true; break; }
+            }
+            if (used) continue;
+            float prob = (d.use_sigmoid & 1u)
+                ? sigmoid_f32(d.logits[e])
+                : (expf(d.logits[e] - gmax) * inv_s);
+            float sc = (d.use_sigmoid & 1u)
+                ? (prob + (d.bias ? d.bias[e] : 0.0f))
+                : prob;
+            int32_t ei = static_cast<int32_t>(e);
+            if (sc > bv || (sc == bv && ei < bi)) {
+                bv = sc;
+                bp = prob;
+                bi = ei;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            float op = __shfl_xor_sync(0xffffffffu, bp, off);
+            int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bp = op; bi = oi; }
+        }
+        if (lane == 0u) {
+            s_wval[warp] = bv;
+            s_wprob[warp] = bp;
+            s_widx[warp] = bi;
+        }
+        __syncthreads();
+        if (warp == 0u) {
+            float wv = (lane < 8u) ? s_wval[lane] : -INFINITY;
+            float wp = (lane < 8u) ? s_wprob[lane] : 0.0f;
+            int32_t wi = (lane < 8u) ? s_widx[lane] : INT32_MAX;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, wv, off);
+                float op = __shfl_xor_sync(0xffffffffu, wp, off);
+                int32_t oi = __shfl_xor_sync(0xffffffffu, wi, off);
+                if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wp = op; wi = oi; }
+            }
+            if (lane == 0u) {
+                if (wi >= 0 && static_cast<uint32_t>(wi) < E && wv > -INFINITY) {
+                    d.out_ids[k] = wi;
+                    d.out_weights[k] = wp;
+                    wsum += wp;
+                    if (k < 64u) s_sel_ids[k] = wi;
+                } else {
+                    d.out_ids[k] = 0;
+                    d.out_weights[k] = 0.0f;
+                    if (k < 64u) s_sel_ids[k] = -1;
+                }
+            }
         }
         __syncthreads();
     }
 
-    if (tid == 0) {
-        float wsum = 0.0f;
-        for (uint32_t k = 0; k < d.top_k; k++) {
-            int32_t best = 0;
-            float best_v = -INFINITY;
-            for (uint32_t e = 0; e < E; e++) {
-                float v = s_score[e];
-                if (v > best_v) { best_v = v; best = static_cast<int32_t>(e); }
-            }
-            d.out_ids[k] = best;
-            float w = s_prob[best];
-            d.out_weights[k] = w;
-            wsum += w;
-            s_score[best] = -INFINITY;
-        }
+    if (tid == 0u) {
         float norm = (d.use_sigmoid & 2u) ? d.route_scale : ((wsum > 0.0f) ? (d.route_scale / wsum) : 0.0f);
-        for (uint32_t k = 0; k < d.top_k; k++) {
+        for (uint32_t k = 0; k < k_lim; k++) {
             d.out_weights[k] *= norm;
+        }
+        for (uint32_t k = k_lim; k < d.top_k; k++) {
+            d.out_ids[k] = 0;
+            d.out_weights[k] = 0.0f;
         }
     }
 }

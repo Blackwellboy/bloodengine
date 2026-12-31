@@ -32,16 +32,19 @@ test "gb10 kernel regime and hardware guard laws" {
     assert gb10_pad_lpddr5x_stride(3072) == 3072
 }
 
-test "spark 1x 2x 4x rocev2 ring plans" {
+test "spark 1x 2x 3x 4x switchless rocev2 ring plans" {
     let p1 = plan_spark_cluster(1, false)
-    assert p1.tp_size == 1 && p1.roce_rails_per_node == 0
+    assert p1.tp_size == 1 && p1.roce_rails_per_node == 0 && !p1.switchless_ring && p1.max_ring_hops == 0
 
     let p2 = plan_spark_cluster(2, false)
-    assert p2.tp_size == 2 && p2.aggregate_fabric_gbps == 400
+    assert p2.tp_size == 2 && p2.aggregate_fabric_gbps == 400 && p2.switchless_ring && p2.max_ring_hops == 1
+
+    let p3 = plan_spark_cluster(3, false)
+    assert p3.tp_size == 3 && p3.aggregate_fabric_gbps == 800 && p3.switchless_ring && p3.max_ring_hops == 1
 
     let p4 = plan_spark_cluster(4, true)
     assert p4.tp_size == 4 && p4.dcp_size == 4 && p4.aggregate_fabric_gbps == 800
-    assert p4.direct_io_align_bytes == 512
+    assert p4.switchless_ring && p4.max_ring_hops == 2 && p4.direct_io_align_bytes == 512
 }
 
 test "spark probe executes cleanly on any host" {

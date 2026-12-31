@@ -1339,8 +1339,17 @@ extern "C" int32_t be_cuda_spark_verify_dio_arena(
     memset(host_buf, 0, aligned);
 
     uint64_t cached_before = read_linux_cached_kb();
-    be_dio_req_t req{ fd, 0, host_buf, aligned };
-    int32_t rc = be_spark_dio_pread_batch(&req, 1);
+    const size_t full_blocks = fsize & ~static_cast<size_t>(4095u);
+    int32_t rc = BE_OK;
+    if (full_blocks > 0) {
+        be_dio_req_t req{ fd, 0, host_buf, full_blocks };
+        rc = be_spark_dio_pread_batch(&req, 1);
+    }
+    if (rc == BE_OK && full_blocks < fsize) {
+        /* Read non-4K tail block via direct pread so strict io_uring exact-length check never rejects EOF tails */
+        ssize_t tn = pread(fd, static_cast<uint8_t*>(host_buf) + full_blocks, 4096u, static_cast<off_t>(full_blocks));
+        if (tn < static_cast<ssize_t>(fsize - full_blocks)) rc = BE_ERR_IO_FAILED;
+    }
     be_spark_dio_close(fd);
     uint64_t cached_after = read_linux_cached_kb();
     if (rc != BE_OK) { free(host_buf); return rc; }

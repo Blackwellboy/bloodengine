@@ -13,6 +13,7 @@
 #include <vector>
 #include "bloodengine_abi.h"
 #include "spark_engine.h"
+#include "spark_roce.h"
 
 static std::vector<int32_t> parse_ids_csv(const char* s) {
     std::vector<int32_t> out;
@@ -29,9 +30,24 @@ static std::vector<int32_t> parse_ids_csv(const char* s) {
     return out;
 }
 
+static bool parse_bool_flag(const char* v) {
+    if (!v || !v[0]) return true;
+    return !(strcmp(v, "0") == 0 || strcmp(v, "off") == 0 || strcmp(v, "false") == 0 || strcmp(v, "no") == 0);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s --model <path> [--mode gen|embed|vision|batch] [--ids 1,2,3] [--prompt-len N] [--gen 32] [--eos id|-1] [--kv fp8|bf16|tq4] [--bf12] [--graph 0|1] [--dio 0|1] [--spec 0|1] [--spec-parity] [--draft-dir path] [--draft-k K] [--engram-dir path] [--profile-ms] [--replay] [--ssd-prefix path] [--batch 8] [--tp 2 --rank 0|1 --port 29520 --peer ip]\n", argv[0]);
+        fprintf(stderr,
+            "Usage: %s --model <path> [--mode gen|embed|vision|batch]\n"
+            "  Context & KV:      [--max-context N] [--kv-cache auto|fp8|bf16|tq4] [--weights auto|native|bf12] [--prefill-chunk N]\n"
+            "  Generation:        [--ids 1,2,3] [--prompt-len N] [--gen|--max-tokens N] [--eos id|-1]\n"
+            "  SpecDec (Rule-0):  [--spec auto|off|on|dflash2|dfly2|dspark|mtp|ngram] [--draft-dir path] [--draft-k N] [--spec-parity]\n"
+            "  Batch & Cluster:   [--max-batch N] [--tp 1|2|3|4] [--dcp 1|2|4] [--rank R] [--peer ip] [--port 29520] [--roce-selftest]\n"
+            "  SSD Prefix Cache:  [--prefix-cache-dir dir] [--prefix-cache-gb G | --prefix-cache-mb M] [--prefix-file path] [--replay]\n"
+            "  Expert Offloading: [--expert-offload auto|off|ram|ssd] [--expert-ram-gb G] [--expert-ssd-dir dir]\n"
+            "  Engram / Vision:   [--engram auto|vram|ram|ssd|off] [--engram-dir dir] [--vision auto|on|off]\n"
+            "  Hardware Controls: [--direct-io on|off] [--cuda-graph on|off] [--fast-pages auto|on|off] [--profile-ms]\n",
+            argv[0]);
         return 2;
     }
     be_engine_opts_t opts{};
@@ -59,6 +75,7 @@ int main(int argc, char** argv) {
     std::string engram_bench_path;
     uint32_t engram_vram = 0;
     uint32_t selftest_codecs = 0;
+    uint32_t roce_selftest = 0;
     uint32_t batch_b = 4;
 
     for (int i = 1; i < argc; ++i) {
@@ -68,43 +85,114 @@ int main(int argc, char** argv) {
         else if (a == "--mode") mode = next();
         else if (a == "--ids") ids_str = next();
         else if (a == "--prompt-len") prompt_len_synth = static_cast<uint32_t>(atoi(next()));
-        else if (a == "--gen") gen_n = static_cast<uint32_t>(atoi(next()));
+        else if (a == "--gen" || a == "--max-tokens") gen_n = static_cast<uint32_t>(atoi(next()));
         else if (a == "--eos") {
             eos_id = atoi(next());
             if (eos_id < 0) eos_id = -1;
         }
-        else if (a == "--kv") {
+        else if (a == "--kv-cache" || a == "--kv") {
             std::string k = next();
             if (k == "bf16") opts.kv_mode = BE_KV_BF16;
             else if (k == "tq4") opts.kv_mode = BE_KV_TQ4;
-            else opts.kv_mode = BE_KV_FP8_DEFAULT;
+            else opts.kv_mode = BE_KV_FP8_DEFAULT; /* auto / fp8 -> CUDA default FP8 E4M3 */
+        }
+        else if (a == "--weights") {
+            std::string w = next();
+            if (w == "bf12") opts.weight_mode = BE_WEIGHT_BF12;
+            else opts.weight_mode = BE_WEIGHT_NATIVE;
         }
         else if (a == "--bf12") opts.weight_mode = BE_WEIGHT_BF12;
-        else if (a == "--graph") opts.use_cuda_graph = static_cast<uint32_t>(atoi(next()));
-        else if (a == "--dio") opts.use_direct_io = static_cast<uint32_t>(atoi(next()));
-        else if (a == "--spec") spec_on = static_cast<uint32_t>(atoi(next()));
+        else if (a == "--cuda-graph" || a == "--graph") opts.use_cuda_graph = parse_bool_flag(next()) ? 1u : 0u;
+        else if (a == "--direct-io" || a == "--dio") opts.use_direct_io = parse_bool_flag(next()) ? 1u : 0u;
+        else if (a == "--fast-pages") {
+            std::string fp = next();
+            setenv("BE_FAST_PAGES", (fp == "0" || fp == "off" || fp == "false") ? "0" : "1", 1);
+        }
+        else if (a == "--prefill-chunk") {
+            std::string pc = next();
+            if (pc != "auto") setenv("BE_PREFILL_CHUNK", pc.c_str(), 1);
+        }
+        else if (a == "--spec") {
+            std::string sp = next();
+            spec_on = (sp == "0" || sp == "off" || sp == "false" || sp == "none") ? 0u : 1u;
+        }
         else if (a == "--spec-parity") spec_parity = 1;
         else if (a == "--draft-dir") opts.draft_path = next();
         else if (a == "--draft-k") opts.draft_k = static_cast<uint32_t>(atoi(next()));
+        else if (a == "--engram") {
+            std::string em = next();
+            if (em == "vram") engram_vram = 1u;
+            setenv("BE_ENGRAM_MODE", em.c_str(), 1);
+        }
         else if (a == "--engram-dir") opts.engram_dir = next();
+        else if (a == "--engram-ram-gb") setenv("BE_ENGRAM_RAM_GB", next(), 1);
+        else if (a == "--ple") setenv("BE_PLE_MODE", next(), 1);
+        else if (a == "--ple-vram") setenv("BE_PLE_MODE", "vram", 1);
+        else if (a == "--fabric") setenv("BE_FABRIC", next(), 1);
+        else if (a == "--expert-offload") setenv("BE_EXPERT_OFFLOAD", next(), 1);
+        else if (a == "--expert-ram-gb") setenv("BE_EXPERT_RAM_GB", next(), 1);
+        else if (a == "--expert-ssd-dir") setenv("BE_EXPERT_SSD_DIR", next(), 1);
+        else if (a == "--expert-lookahead") setenv("BE_EXPERT_LOOKAHEAD", next(), 1);
         else if (a == "--profile-ms") opts.profile_ms = 1;
         else if (a == "--replay") replay_test = 1;
-        else if (a == "--ssd-prefix") ssd_prefix = next();
-        else if (a == "--ssd-cache-dir") opts.ssd_cache_dir = next();
-        else if (a == "--ssd-cache-mb") opts.ssd_cache_mb = static_cast<uint32_t>(atoi(next()));
-        else if (a == "--batch") { batch_b = static_cast<uint32_t>(atoi(next())); opts.max_batch_size = batch_b; }
-        else if (a == "--max-seq") opts.max_seq_len = static_cast<uint32_t>(atoi(next()));
+        else if (a == "--prefix-file" || a == "--ssd-prefix") ssd_prefix = next();
+        else if (a == "--prefix-cache-dir" || a == "--ssd-cache-dir") opts.ssd_cache_dir = next();
+        else if (a == "--prefix-cache-mb" || a == "--ssd-cache-mb") opts.ssd_cache_mb = static_cast<uint32_t>(atoi(next()));
+        else if (a == "--prefix-cache-gb") {
+            double gb = atof(next());
+            if (gb > 0.0) opts.ssd_cache_mb = static_cast<uint32_t>(gb * 1024.0);
+        }
+        else if (a == "--prefix-cache") {
+            std::string pm = next();
+            if (pm == "off") { opts.ssd_cache_dir = nullptr; ssd_prefix.clear(); }
+        }
+        else if (a == "--max-batch" || a == "--batch" || a == "--max-conc") {
+            batch_b = static_cast<uint32_t>(atoi(next()));
+            if (batch_b < 1u) batch_b = 1u;
+            opts.max_batch_size = batch_b;
+        }
+        else if (a == "--max-context" || a == "--max-seq") opts.max_seq_len = static_cast<uint32_t>(atoi(next()));
         else if (a == "--tp") opts.tp_world_size = static_cast<uint32_t>(atoi(next()));
+        else if (a == "--dcp") setenv("BE_DCP_SIZE", next(), 1);
         else if (a == "--rank") opts.tp_rank = static_cast<uint32_t>(atoi(next()));
         else if (a == "--port") opts.roce_port = static_cast<uint32_t>(atoi(next()));
         else if (a == "--peer") opts.roce_peer_host = next();
-        else if (a == "--vision") opts.load_vision = 1;
+        else if (a == "--vision") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') opts.load_vision = parse_bool_flag(next()) ? 1u : 0u;
+            else opts.load_vision = 1u;
+        }
         else if (a == "--selftest-codecs") selftest_codecs = 1;
+        else if (a == "--roce-selftest") roce_selftest = 1;
         else if (a == "--engram-bench") engram_bench_path = next();
         else if (a == "--engram-vram") engram_vram = 1;
     }
     if (prompt_len_synth > 0 && opts.max_seq_len < prompt_len_synth + gen_n + 64u) {
         opts.max_seq_len = prompt_len_synth + gen_n + 64u;
+    }
+
+    if (roce_selftest) {
+        be_roce_config_t rcfg{};
+        rcfg.rank = opts.tp_rank;
+        rcfg.world_size = (opts.tp_world_size >= 2u) ? opts.tp_world_size : 2u;
+        rcfg.mtu_bytes = 4096u;
+        rcfg.enable_inline_rdma = 1u;
+        rcfg.bootstrap_port = opts.roce_port ? opts.roce_port : 29520u;
+        rcfg.peer_host = opts.roce_peer_host;
+        rcfg.max_msg_bytes = 32ULL << 20;
+        be_roce_stats_t rstats{};
+        be_roce_bench_point_t rpts[8]{};
+        uint32_t npts = 0u;
+        int32_t rrc = be_roce_selftest_cluster(&rcfg, &rstats, rpts, 8u, &npts);
+        printf("ROCE_SELFTEST rc=%d rank=%u/%u rails=%u mtu=%u inline=%uB small_ar_us=%.2f large_bus_gbps=%.2f mxfp8_rs_gbps=%.2f max_ulp=%.6g status=%s\n",
+               rrc, rcfg.rank, rcfg.world_size, rstats.active_rails, rstats.negotiated_mtu, rstats.max_inline_bytes,
+               rstats.small_ar_us, rstats.large_ar_gbps, rstats.mxfp8_rs_gbps, rstats.max_ulp_err,
+               (rrc == BE_OK && rstats.max_ulp_err == 0.0) ? "PASS" : "FAIL");
+        for (uint32_t pi = 0; pi < npts; ++pi) {
+            printf("  ROCE_PT bytes=%zu ar_us=%.2f alg_gbps=%.2f bus_gbps=%.2f wire_gbps=%.2f fused_bf16_us=%.2f fused_fp8_us=%.2f ulp=%.6g\n",
+                   rpts[pi].payload_bytes, rpts[pi].ar_lat_us, rpts[pi].ar_alg_gbps, rpts[pi].ar_bus_gbps,
+                   rpts[pi].ar_ring_wire_gbps, rpts[pi].fused_rmsnorm_us, rpts[pi].fused_fp8_us, rpts[pi].max_ulp_err);
+        }
+        if (!opts.model_path && !selftest_codecs && engram_bench_path.empty()) return (rrc == BE_OK) ? 0 : 1;
     }
 
     if (selftest_codecs) {

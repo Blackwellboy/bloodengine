@@ -26,6 +26,9 @@ def build_loader(tmp, inspect="", *, extra="", setup="", stubs="", instrument=No
     state = df[df.index("namespace bloodengine"):df.index("/* ===", df.index("struct Df2TopKCand"))]
     state += df[df.index("class SparkAdaptiveDraftController"):]
     host = host.replace('#include "spark_dflash2.cuh"', state)
+    host = host.replace('#include "spark_fast_verify.cuh"', '')
+    host = host.replace('#include "spark_dp4a_decode.cuh"', '')
+    host = host.replace('#include "spark_exl3_gguf.cuh"', '')
     host = host.replace('extern "C" int32_t be_engine_load(',
                         engine[engine.index("static bool df2_load("):engine.index("static void df2_commit_taps(")]
                         + 'extern "C" int32_t be_engine_load(')
@@ -34,12 +37,46 @@ def build_loader(tmp, inspect="", *, extra="", setup="", stubs="", instrument=No
     source = headers + "\n".join(structs) + r'''
 #include "be_gguf_iq_grids.h"
 #include <type_traits>
-namespace bloodengine::spark {}
+namespace bloodengine::spark {
+namespace dp4a {
+static inline uint32_t dp4a_q8_g64_groups(uint32_t k) { return (k + 63u) >> 6u; }
+static inline void launch_dp4a_rmsnorm_q8_g64(...) {}
+static inline void launch_dp4a_quant_f32_to_q8_g64(...) {}
+static inline void launch_dp4a_affine_qkva_fused_g64(...) {}
+static inline void launch_dp4a_affine_linear_g64(...) {}
+static inline void launch_dp4a_jangh2_linear_g64(...) {}
+static inline void launch_dp4a_affine_fused_gu_swiglu_g64(...) {}
+static inline void launch_dp4a_jangh2_fused_gu_swiglu_h32_q8(...) {}
+}
+namespace gguf_dp4a {
+static inline void launch_gguf_quant_x_q8_g32(...) {}
+static inline void launch_gguf_dp4a_q4_k(...) {}
+static inline void launch_gguf_dp4a_q5_k(...) {}
+static inline void launch_gguf_dp4a_q6_k(...) {}
+static inline void launch_gguf_dp4a_q4_0(...) {}
+static inline void launch_gguf_dp4a_q8_0(...) {}
+static inline void launch_gguf_dp4a_iq4_nl(...) {}
+static inline void launch_gguf_dp4a_fused_gu_swiglu_q4_k(...) {}
+static inline void launch_gguf_dp4a_fused_gu_swiglu_q6_k(...) {}
+}
+namespace fast {
+static inline void launch_fast_jangh2_fused_gu_swiglu_h32_hmma(...) {}
+template <int B> static inline void launch_fast_affine_fused_gu_swiglu_hmma(...) {}
+struct SparkCertifiedLmHead {
+    bool build(...) { return false; }
+    int build_bf16(...) { return 1; }
+    int build_affine(...) { return 1; }
+    void destroy() {}
+};
+}
+}
 namespace bloodengine::cuda_math {}
 #define cudaFreeHost free
 #define cudaHostAlloc(p,n,f) allocate(p,n)
 #define df2_commit_taps(...) abort()
 #define df2_propose(...) abort()
+#define be_fast_page_begin(...) ((void)0)
+#define be_fast_page_end(...) ((void)0)
 using namespace bloodengine::spark;
 #include <cassert>
 template<class T> cudaError_t allocate(T** ptr, size_t bytes) {
@@ -61,10 +98,15 @@ template<class T> cudaError_t allocate(T** ptr, size_t bytes) {
 #define cudaEventElapsedTime(x,y,z) (abort(),cudaSuccess)
 #define cudaStreamSynchronize(x) cudaSuccess
 #define cudaGetLastError() cudaSuccess
+#define cudaDeviceGetAttribute(v,a,d) (*(v)=0, cudaSuccess)
+#define cudaMemGetInfo(f,t) (*(f)=0, *(t)=0, cudaSuccess)
+#define cudaGetDeviceCount(c) (*(c)=0, cudaSuccess)
 static be_roce_config_t comm;
 #define be_roce_init(a,b) (comm = *(a), *(b) = reinterpret_cast<be_roce_comm_t*>(&comm), BE_OK)
 #define be_roce_close(x) ((void)0)
 #define be_roce_agree_ctrl_64b(comm,msg,same) (*(same)=1, BE_OK)
+#define be_roce_bcast_ctrl_64b(comm,msg) BE_OK
+#define be_roce_argmax_allgather_u64(comm,in,out,cnt,st) BE_OK
 ''' + stubs + host + extra + r'''
 int main(int argc, char** argv) {
     be_engine_opts_t opts{};
@@ -107,10 +149,17 @@ def forward_source(launch="(void)0;"):
     host = re.sub(r'(?:bloodengine::spark::dflash2::)?k_\w+(?:<[^;<>]*>)?<<<[^;]*;', launch, host)
     return desc + r"""
 #define run_linear(...) ((void)0)
+#define run_lm_head_argmax(...) ((void)0)
+#define be_launch_pdl(...) ((void)0)
+static constexpr int k_eng_sandwich_res_rmsnorm_q8_g64 = 0;
+#define be_roce_allreduce_f32_bf16wire_resnorm_q8(comm,d,x,pw,nw,on,q8,qs,qm,M,H,rm,pe,ne,uo,h32,st) sum((M >= 17u && e->d_bf16_x) ? static_cast<void*>(e->d_bf16_x) : static_cast<void*>(d), size_t(M)*H)
+#define be_roce_allreduce_f32_bf16wire_resnorm(comm,d,x,pw,nw,on,fp8,sx,M,Mp,H,rm,pe,ne,uo,h32,st) sum((M >= 17u && e->d_bf16_x) ? static_cast<void*>(e->d_bf16_x) : static_cast<void*>(d), size_t(M)*H)
+#define be_roce_allreduce_f32_bf16wire(comm,ptr,size,stream) sum(ptr,size)
+#define be_roce_argmax_allgather_u64(comm,in,out,cnt,st) BE_OK
 #define cudaFuncSetAttribute(...) cudaSuccess
 #define cudaMemcpyAsync(a,b,n,k,s) (memcpy(a,b,n),cudaSuccess)
 #define cudaMemsetAsync(a,b,n,s) memset(a,b,n)
-#define cudaStreamBeginCapture(...) (abort(),cudaSuccess)
+#define cudaStreamBeginCapture(...) cudaErrorNotSupported
 #define cudaStreamEndCapture(...) (abort(),cudaSuccess)
 #define cudaGraphInstantiate(...) (abort(),cudaSuccess)
 #define cudaGraphLaunch(...) (abort(),cudaSuccess)

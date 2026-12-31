@@ -13,6 +13,7 @@
 
 #if defined(__linux__)
 #include "../../../native/cuda/spark/spark_engine.h"
+#include "../../../native/cuda/spark/spark_roce.h"
 #include <dlfcn.h>
 #include <unistd.h>
 
@@ -39,6 +40,8 @@ typedef int32_t (*fn_be_cuda_verify_dio)(const uint8_t *, size_t, uint64_t, be_k
 typedef int32_t (*fn_be_cuda_bench)(uint32_t, be_kernel_probe_t *);
 
 /* Resolve the functions at runtime using the engine's public C types. */
+typedef int32_t (*fn_be_roce_selftest_cluster)(
+    const be_roce_config_t *, be_roce_stats_t *, be_roce_nic_info_t *, uint32_t, uint32_t *);
 typedef int32_t (*fn_be_engine_load)(const be_engine_opts_t *, be_engine_t **, be_engine_info_t *);
 typedef void    (*fn_be_engine_free)(be_engine_t *);
 typedef int32_t (*fn_be_engine_generate)(
@@ -190,18 +193,72 @@ int32_t be_spark_bench_roofline(uint32_t bench_kind, be_kernel_probe_t *out_prob
     return fn(bench_kind, out_probe);
 }
 
-int32_t be_spark_run_infer(
+int32_t be_spark_roce_selftest(
+    uint32_t rank,
+    uint32_t world_size,
+    const uint8_t *peer_host, size_t peer_host_len,
+    uint32_t port,
+    be_spark_roce_stats_t *out_stats)
+{
+    if (!out_stats) return BE_ERR_INVALID_ARG;
+    memset(out_stats, 0, sizeof(*out_stats));
+    if (world_size < 2u || world_size > 4u || rank >= world_size || peer_host_len >= 256u) {
+        out_stats->status = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+    void *lib = load_spark_lib();
+    if (!lib) { out_stats->status = BE_ERR_UNAVAILABLE; return BE_ERR_UNAVAILABLE; }
+    fn_be_roce_selftest_cluster fn = (fn_be_roce_selftest_cluster)dlsym(lib, "be_roce_selftest_cluster");
+    if (!fn) { out_stats->status = BE_ERR_UNAVAILABLE; return BE_ERR_UNAVAILABLE; }
+
+    char peer_c[256];
+    memset(peer_c, 0, sizeof(peer_c));
+    if (peer_host && peer_host_len > 0) {
+        memcpy(peer_c, peer_host, peer_host_len);
+        peer_c[peer_host_len] = '\0';
+    }
+    be_roce_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.rank = rank;
+    cfg.world_size = world_size;
+    cfg.mtu_bytes = 4096u;
+    cfg.enable_inline_rdma = 1u;
+    cfg.bootstrap_port = port ? port : 29520u;
+    cfg.peer_host = peer_c[0] ? peer_c : NULL;
+    cfg.max_msg_bytes = 32ULL << 20;
+
+    be_roce_stats_t st;
+    memset(&st, 0, sizeof(st));
+    int32_t rc = fn(&cfg, &st, NULL, 0u, NULL);
+    out_stats->status = rc;
+    out_stats->active_rails = st.active_rails;
+    out_stats->negotiated_mtu = st.negotiated_mtu;
+    out_stats->max_inline_bytes = st.max_inline_bytes;
+    out_stats->small_ar_us = st.small_ar_us;
+    out_stats->large_ar_gbps = st.large_ar_gbps;
+    out_stats->mxfp8_rs_gbps = st.mxfp8_rs_gbps;
+    out_stats->max_ulp_err = st.max_ulp_err;
+    return rc;
+}
+
+int32_t be_spark_run_infer_cluster(
     const uint8_t *model_path, size_t model_path_len,
     const int32_t *prompt_ids, size_t prompt_len,
     uint32_t max_new_tokens,
     uint32_t kv_mode,
     uint32_t weight_mode,
+    uint32_t tp_rank,
+    uint32_t tp_world_size,
+    const uint8_t *peer_host, size_t peer_host_len,
+    uint32_t roce_port,
+    uint32_t enable_spec,
     int32_t *out_tokens, size_t out_cap,
     be_spark_infer_stats_t *out_stats)
 {
     if (!out_stats) return BE_ERR_INVALID_ARG;
     memset(out_stats, 0, sizeof(*out_stats));
-    if (!model_path || model_path_len == 0 || model_path_len >= 1024 || !prompt_ids || prompt_len == 0) {
+    if (!model_path || model_path_len == 0 || model_path_len >= 1024 ||
+        !prompt_ids || prompt_len == 0 || peer_host_len >= 256u) {
         out_stats->status = BE_ERR_INVALID_ARG;
         return BE_ERR_INVALID_ARG;
     }
@@ -216,6 +273,13 @@ int32_t be_spark_run_infer(
     memcpy(path_c, model_path, model_path_len);
     path_c[model_path_len] = '\0';
 
+    char peer_c[256];
+    memset(peer_c, 0, sizeof(peer_c));
+    if (peer_host && peer_host_len > 0) {
+        memcpy(peer_c, peer_host, peer_host_len);
+        peer_c[peer_host_len] = '\0';
+    }
+
     be_engine_opts_t opts;
     memset(&opts, 0, sizeof(opts));
     opts.struct_size = (uint32_t)sizeof(opts);
@@ -223,12 +287,14 @@ int32_t be_spark_run_infer(
     opts.model_path = path_c;
     opts.kv_mode = kv_mode;
     opts.weight_mode = weight_mode;
-    opts.max_seq_len = 2048;
+    opts.max_seq_len = (prompt_len + max_new_tokens + 64u > 2048u) ? (uint32_t)(prompt_len + max_new_tokens + 64u) : 2048u;
     opts.max_batch_size = 1;
     opts.use_cuda_graph = 1;
     opts.use_direct_io = 1;
-    opts.tp_world_size = 1;
-    opts.tp_rank = 0;
+    opts.tp_world_size = (tp_world_size >= 1u && tp_world_size <= 4u) ? tp_world_size : 1u;
+    opts.tp_rank = (tp_rank < opts.tp_world_size) ? tp_rank : 0u;
+    opts.roce_port = roce_port ? roce_port : 29520u;
+    opts.roce_peer_host = peer_c[0] ? peer_c : NULL;
 
     be_engine_t *eng = NULL;
     be_engine_info_t info;
@@ -242,7 +308,7 @@ int32_t be_spark_run_infer(
     be_gen_stats_t gstats;
     memset(&gstats, 0, sizeof(gstats));
     rc = p_gen(eng, prompt_ids, (uint32_t)prompt_len, req_gen, BE_EOS_FROM_CONFIG,
-               0u, NULL, out_tokens, &got_len, &gstats);
+               enable_spec, NULL, out_tokens, &got_len, &gstats);
     p_free(eng);
 
     out_stats->status = rc;
@@ -256,6 +322,20 @@ int32_t be_spark_run_infer(
     out_stats->decode_tok_s = gstats.decode_tok_s;
     out_stats->page_cache_delta_mb = info.page_cache_delta_mb;
     return rc;
+}
+
+int32_t be_spark_run_infer(
+    const uint8_t *model_path, size_t model_path_len,
+    const int32_t *prompt_ids, size_t prompt_len,
+    uint32_t max_new_tokens,
+    uint32_t kv_mode,
+    uint32_t weight_mode,
+    int32_t *out_tokens, size_t out_cap,
+    be_spark_infer_stats_t *out_stats)
+{
+    return be_spark_run_infer_cluster(
+        model_path, model_path_len, prompt_ids, prompt_len, max_new_tokens,
+        kv_mode, weight_mode, 0u, 1u, NULL, 0u, 29520u, 0u, out_tokens, out_cap, out_stats);
 }
 
 #else
@@ -301,6 +381,46 @@ int32_t be_spark_verify_dio_arena(
 
 int32_t be_spark_bench_roofline(uint32_t bench_kind, be_kernel_probe_t *out_probe) {
     (void)bench_kind; return set_unavail(out_probe);
+}
+
+int32_t be_spark_roce_selftest(
+    uint32_t rank,
+    uint32_t world_size,
+    const uint8_t *peer_host, size_t peer_host_len,
+    uint32_t port,
+    be_spark_roce_stats_t *out_stats)
+{
+    (void)rank; (void)world_size; (void)peer_host; (void)peer_host_len; (void)port;
+    if (out_stats) {
+        memset(out_stats, 0, sizeof(*out_stats));
+        out_stats->status = BE_ERR_UNAVAILABLE;
+    }
+    return BE_ERR_UNAVAILABLE;
+}
+
+int32_t be_spark_run_infer_cluster(
+    const uint8_t *model_path, size_t model_path_len,
+    const int32_t *prompt_ids, size_t prompt_len,
+    uint32_t max_new_tokens,
+    uint32_t kv_mode,
+    uint32_t weight_mode,
+    uint32_t tp_rank,
+    uint32_t tp_world_size,
+    const uint8_t *peer_host, size_t peer_host_len,
+    uint32_t roce_port,
+    uint32_t enable_spec,
+    int32_t *out_tokens, size_t out_cap,
+    be_spark_infer_stats_t *out_stats)
+{
+    (void)model_path; (void)model_path_len; (void)prompt_ids; (void)prompt_len;
+    (void)max_new_tokens; (void)kv_mode; (void)weight_mode;
+    (void)tp_rank; (void)tp_world_size; (void)peer_host; (void)peer_host_len;
+    (void)roce_port; (void)enable_spec; (void)out_tokens; (void)out_cap;
+    if (out_stats) {
+        memset(out_stats, 0, sizeof(*out_stats));
+        out_stats->status = BE_ERR_UNAVAILABLE;
+    }
+    return BE_ERR_UNAVAILABLE;
 }
 
 int32_t be_spark_run_infer(

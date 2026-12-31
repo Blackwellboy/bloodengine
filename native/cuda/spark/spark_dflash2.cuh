@@ -56,19 +56,41 @@ static __device__ __forceinline__ float df2_block_sum_256(float v) {
     return s;
 }
 
-/* Copy target post-layer `d_x [M, H]` into `d_taps [M, n_taps * H]` at tap slot `tap_idx` */
+/* Copy target post-layer `d_x [M, H]` into rank-sliced `d_taps [M, fc_k_loc]` at tap slot `tap_idx` */
 __global__ __launch_bounds__(256, 4) void k_df2_capture_tap_f32(
     const float* __restrict__ d_x,
     float*       __restrict__ d_taps,
-    uint32_t M, uint32_t H, uint32_t tap_idx, uint32_t n_taps)
+    uint32_t M, uint32_t H, uint32_t tap_idx, uint32_t col_lo, uint32_t fc_k_loc)
 {
     BE_PDL_ENTRY();
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t tot = static_cast<size_t>(M) * H;
     if (idx >= tot) return;
-    const uint32_t row = static_cast<uint32_t>(idx / H);
-    const uint32_t col = static_cast<uint32_t>(idx - static_cast<size_t>(row) * H);
-    d_taps[(static_cast<size_t>(row) * n_taps + tap_idx) * H + col] = d_x[idx];
+    const uint32_t row  = static_cast<uint32_t>(idx / H);
+    const uint32_t col  = static_cast<uint32_t>(idx - static_cast<size_t>(row) * H);
+    const uint32_t gcol = tap_idx * H + col;
+    if (gcol >= col_lo && gcol < col_lo + fc_k_loc) {
+        d_taps[static_cast<size_t>(row) * fc_k_loc + (gcol - col_lo)] = d_x[idx];
+    }
+    BE_PDL_TAIL();
+}
+
+__global__ __launch_bounds__(256, 4) void k_df2_capture_tap_bf16(
+    const __nv_bfloat16* __restrict__ d_x,
+    float*               __restrict__ d_taps,
+    uint32_t M, uint32_t H, uint32_t tap_idx, uint32_t col_lo, uint32_t fc_k_loc)
+{
+    BE_PDL_ENTRY();
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tot = static_cast<size_t>(M) * H;
+    if (idx >= tot) return;
+    const uint32_t row  = static_cast<uint32_t>(idx / H);
+    const uint32_t col  = static_cast<uint32_t>(idx - static_cast<size_t>(row) * H);
+    const uint32_t gcol = tap_idx * H + col;
+    if (gcol >= col_lo && gcol < col_lo + fc_k_loc) {
+        d_taps[static_cast<size_t>(row) * fc_k_loc + (gcol - col_lo)] = __bfloat162float(d_x[idx]);
+    }
+    BE_PDL_TAIL();
 }
 
 /* Grouped Dynamic Conv (side = 0: pre-sublayer input conditioning) */
@@ -163,15 +185,16 @@ __global__ __launch_bounds__(32, 8) void k_df2_qknorm_rope_kv_ring(
     __nv_bfloat16* __restrict__ k_cache,    /* [KVH, kv_cap, 128] circular ring */
     __nv_bfloat16* __restrict__ v_cache,    /* [KVH, kv_cap, 128] circular ring */
     uint32_t M, uint32_t q_heads, uint32_t kv_heads, uint32_t kv_cap,
-    uint32_t start_pos, float eps)
+    uint32_t start_pos, float eps, const uint32_t* d_start_pos = nullptr)
 {
     BE_PDL_ENTRY();
     const uint32_t h_idx = blockIdx.x;
     const uint32_t m     = blockIdx.y;
     const uint32_t lane  = threadIdx.x;
-    if (m >= M || h_idx >= q_heads + kv_heads) return;
+    if (m >= M || h_idx >= q_heads + kv_heads) { BE_PDL_TAIL(); return; }
 
-    const float pos_f = static_cast<float>(start_pos + m);
+    const uint32_t sp_val = d_start_pos ? *d_start_pos : start_pos;
+    const float pos_f = static_cast<float>(sp_val + m);
     __shared__ float s_vec[128];
 
     if (h_idx < q_heads) {
@@ -223,7 +246,7 @@ __global__ __launch_bounds__(32, 8) void k_df2_qknorm_rope_kv_ring(
     s_vec[lane + 64u] = k2; s_vec[lane + 96u] = k3;
     __syncwarp();
 
-    const uint32_t ring_slot = (start_pos + m) % kv_cap;
+    const uint32_t ring_slot = (sp_val + m) % kv_cap;
     const size_t dst = (static_cast<size_t>(kh) * kv_cap + ring_slot) * 128ULL;
     #pragma unroll
     for (uint32_t p = 0; p < 2u; ++p) {
@@ -237,6 +260,7 @@ __global__ __launch_bounds__(32, 8) void k_df2_qknorm_rope_kv_ring(
         v_cache[dst + i]       = __float2bfloat16_rn(d_v[kbase + i]);
         v_cache[dst + i + 64u] = __float2bfloat16_rn(d_v[kbase + i + 64u]);
     }
+    BE_PDL_TAIL();
 }
 
 /* Non-Causal SWA-2048 Shared-KV Split-KV GQA Attention for DFlash2 Masked Block Proposal!
@@ -248,7 +272,8 @@ __global__ __launch_bounds__(256, 2) void k_df2_noncausal_splitkv_part_d128(
     const __nv_bfloat16* __restrict__ v_cache,    /* [KVH, kv_cap, 128] */
     float*               __restrict__ split_buf,  /* [(m * QH + qh) * num_splits + sp] * 130 */
     uint32_t M, uint32_t q_heads, uint32_t kv_heads, uint32_t kv_cap,
-    uint32_t block_ctx_len, uint32_t window, float scale, uint32_t num_splits)
+    uint32_t block_ctx_len, uint32_t window, float scale, uint32_t num_splits,
+    const uint32_t* d_block_ctx_len = nullptr)
 {
     BE_PDL_ENTRY();
     constexpr int BKV = 16;
@@ -258,7 +283,7 @@ __global__ __launch_bounds__(256, 2) void k_df2_noncausal_splitkv_part_d128(
     const uint32_t sp  = blockIdx.x;
     const uint32_t kh  = blockIdx.y;
     const uint32_t m0  = blockIdx.z * 2u; /* 2 query tokens x 4 Q-heads = 8 warps/CTA! */
-    if (sp >= num_splits || kh >= kv_heads || m0 >= M) return;
+    if (sp >= num_splits || kh >= kv_heads || m0 >= M) { BE_PDL_TAIL(); return; }
 
     const uint32_t tid  = threadIdx.x;
     const uint32_t warp = tid >> 5u;
@@ -271,7 +296,7 @@ __global__ __launch_bounds__(256, 2) void k_df2_noncausal_splitkv_part_d128(
     const bool valid_w   = (r_sub < 2u) && (row < M) && (h_sub < gqa);
     const uint32_t qh    = kh * gqa + h_sub;
 
-    const int bcl      = static_cast<int>(block_ctx_len);
+    const int bcl      = static_cast<int>(d_block_ctx_len ? *d_block_ctx_len : block_ctx_len);
     const int k_hi     = bcl + static_cast<int>(M);
     const int k_lo_row = (window > 0u) ? min(bcl, max(0, bcl + static_cast<int>(row) + 1 - static_cast<int>(window))) : 0;
     const int cta_k_lo = (window > 0u) ? min(bcl, max(0, bcl + static_cast<int>(m0) + 1 - static_cast<int>(window))) : 0;
@@ -343,6 +368,7 @@ __global__ __launch_bounds__(256, 2) void k_df2_noncausal_splitkv_part_d128(
         dst[2u + lane + 64u] = acc[2];
         dst[2u + lane + 96u] = acc[3];
     }
+    BE_PDL_TAIL();
 }
 
 /* Row-Indexed Shared-X Active-Vocab Draft LM-Head (reads ~33K active rows instead of 202K -> 6x faster draft head!) */
@@ -404,6 +430,54 @@ __global__ __launch_bounds__(256, 2) void k_df2_indexed_lm_head_affine_bm16(
                         if (m < M) {
                             #pragma unroll
                             for (uint32_t j = 0; j < 8u; ++j) acc[m] = fmaf(wv[j], s_x[m][ck + j], acc[m]);
+                        }
+                    }
+                }
+            } else if (bits == 6u && (kc & 15u) == 0u && gs >= 16u) {
+                /* Fast vectorized 6-bit (JANG_6M): 3 x u32 = 16 weights/chunk, 16x faster than bit-by-bit! */
+                for (uint32_t ck = lane * 16u; ck < kc; ck += 512u) {
+                    const uint32_t col = k0 + ck;
+                    const uint32_t wb  = (col >> 4u) * 3u;
+                    const uint32_t w0  = __ldg(&wr[wb + 0u]);
+                    const uint32_t w1  = __ldg(&wr[wb + 1u]);
+                    const uint32_t w2  = __ldg(&wr[wb + 2u]);
+                    const uint32_t g   = col / gs;
+                    const float sc = __bfloat162float(__ldg(&sr[g]));
+                    const float bi = __bfloat162float(__ldg(&br[g]));
+                    const uint32_t qs[16] = {
+                        w0 & 63u, (w0 >> 6) & 63u, (w0 >> 12) & 63u, (w0 >> 18) & 63u,
+                        (w0 >> 24) & 63u, ((w0 >> 30) | ((w1 & 15u) << 2)) & 63u,
+                        (w1 >> 4) & 63u, (w1 >> 10) & 63u, (w1 >> 16) & 63u, (w1 >> 22) & 63u,
+                        ((w1 >> 28) | ((w2 & 3u) << 4)) & 63u, (w2 >> 2) & 63u,
+                        (w2 >> 8) & 63u, (w2 >> 14) & 63u, (w2 >> 20) & 63u, (w2 >> 26) & 63u
+                    };
+                    float wv[16];
+                    #pragma unroll
+                    for (uint32_t j = 0; j < 16u; ++j) wv[j] = fmaf(static_cast<float>(qs[j]), sc, bi);
+                    #pragma unroll
+                    for (uint32_t m = 0; m < 16u; ++m) {
+                        if (m < M) {
+                            #pragma unroll
+                            for (uint32_t j = 0; j < 16u; ++j) acc[m] = fmaf(wv[j], s_x[m][ck + j], acc[m]);
+                        }
+                    }
+                }
+            } else if (bits == 8u && (kc & 3u) == 0u && gs >= 4u) {
+                for (uint32_t ck = lane * 4u; ck < kc; ck += 128u) {
+                    const uint32_t col  = k0 + ck;
+                    const uint32_t word = __ldg(&wr[col >> 2u]);
+                    const uint32_t g    = col / gs;
+                    const float sc = __bfloat162float(__ldg(&sr[g]));
+                    const float bi = __bfloat162float(__ldg(&br[g]));
+                    const float w0 = fmaf(static_cast<float>(word & 255u), sc, bi);
+                    const float w1 = fmaf(static_cast<float>((word >> 8) & 255u), sc, bi);
+                    const float w2 = fmaf(static_cast<float>((word >> 16) & 255u), sc, bi);
+                    const float w3 = fmaf(static_cast<float>((word >> 24) & 255u), sc, bi);
+                    #pragma unroll
+                    for (uint32_t m = 0; m < 16u; ++m) {
+                        if (m < M) {
+                            acc[m] = fmaf(w0, s_x[m][ck + 0u], fmaf(w1, s_x[m][ck + 1u],
+                                     fmaf(w2, s_x[m][ck + 2u], fmaf(w3, s_x[m][ck + 3u], acc[m]))));
                         }
                     }
                 }
@@ -567,23 +641,30 @@ __global__ __launch_bounds__(256, 2) void k_df2_indexed_lm_head_jangh2_bm16(
     }
 }
 
-/* Extract top-16 `(logit, global_vocab_id)` pairs per draft row */
+/* Extract top-16 `(logit, global_vocab_id)` pairs per draft row (supports TP Block-16 sharded lm_head!) */
 __global__ __launch_bounds__(256, 2) void k_df2_extract_top16(
     const float*   __restrict__ logits,
     const int32_t* __restrict__ row_ids, /* nullable when full vocab */
     Df2TopKCand*   __restrict__ top16_out,
-    uint32_t depth, uint32_t num_cols)
+    uint32_t depth, uint32_t num_cols,
+    uint32_t b16_rank = 0u, uint32_t b16_ws = 1u,
+    uint32_t stride_cols = 0u, const uint32_t* d_num_cols = nullptr)
 {
     BE_PDL_ENTRY();
     const uint32_t row = blockIdx.x;
-    if (row >= depth) return;
-    const float* lr = logits + static_cast<size_t>(row) * num_cols;
+    if (row >= depth) { BE_PDL_TAIL(); return; }
+    const uint32_t ncols  = d_num_cols ? *d_num_cols : num_cols;
+    const uint32_t stride = (stride_cols > 0u) ? stride_cols : ncols;
+    const float* lr = logits + static_cast<size_t>(row) * stride;
 
     float t0 = -1e30f, t1 = -1e30f;
     int32_t i0 = -1, i1 = -1;
-    for (uint32_t i = threadIdx.x; i < num_cols; i += 256u) {
+    for (uint32_t i = threadIdx.x; i < ncols; i += 256u) {
         const float lv = lr[i];
-        const int32_t gid = row_ids ? row_ids[i] : static_cast<int32_t>(i);
+        const uint32_t loc = row_ids ? static_cast<uint32_t>(row_ids[i]) : i;
+        const int32_t gid = (b16_ws > 1u)
+            ? static_cast<int32_t>((((loc >> 4u) * b16_ws + b16_rank) << 4u) | (loc & 15u))
+            : static_cast<int32_t>(loc);
         if (lv > t0) { t1 = t0; i1 = i0; t0 = lv; i0 = gid; }
         else if (lv > t1) { t1 = lv; i1 = gid; }
     }
@@ -624,6 +705,48 @@ __global__ __launch_bounds__(256, 2) void k_df2_extract_top16(
         }
         __syncthreads();
     }
+    BE_PDL_TAIL();
+}
+
+/* Merge per-rank top-16 candidates [WS, depth, 16] into exact global top-16 [depth, 16] (1 warp/row!) */
+__global__ __launch_bounds__(64, 2) void k_df2_merge_top16_ranks(
+    const Df2TopKCand* __restrict__ all_top16, /* [WS * depth * 16] */
+    Df2TopKCand*       __restrict__ out_top16, /* [depth * 16] */
+    uint32_t depth, uint32_t ws)
+{
+    BE_PDL_ENTRY();
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x; /* 0..63 (covers up to WS=4 * 16 = 64 cands!) */
+    if (row >= depth) return;
+    __shared__ float   s_v[64];
+    __shared__ int32_t s_id[64];
+    const uint32_t n = ws * 16u;
+    if (tid < n) {
+        const uint32_t rk = tid >> 4u;
+        const uint32_t kk = tid & 15u;
+        const Df2TopKCand c = all_top16[(rk * depth + row) * 16u + kk];
+        s_v[tid]  = (c.id >= 0) ? c.val : -1e30f;
+        s_id[tid] = c.id;
+    } else {
+        s_v[tid]  = -1e30f;
+        s_id[tid] = -1;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        for (uint32_t k = 0; k < 16u; ++k) {
+            float bv = -1e30f; int32_t bi = -1; int best_p = 0;
+            for (uint32_t j = 0; j < n; ++j) {
+                const float vj = s_v[j]; const int32_t ij = s_id[j];
+                if (ij >= 0 && (vj > bv || (vj == bv && (bi < 0 || ij < bi)))) {
+                    bv = vj; bi = ij; best_p = static_cast<int>(j);
+                }
+            }
+            out_top16[row * 16u + k] = Df2TopKCand{ bv, bi };
+            s_v[best_p] = -1e30f;
+            s_id[best_p] = -1;
+        }
+    }
+    BE_PDL_TAIL();
 }
 
 /* Single-block GPU 256-rank Markov Chain Candidate Selector */
@@ -634,7 +757,8 @@ __global__ __launch_bounds__(256, 1) void k_df2_markov_select_greedy(
     const __nv_bfloat16* __restrict__ succ_cb, /* [vocab, rank] nullable */
     int32_t anchor_id, uint32_t depth, uint32_t rank, uint32_t top_k,
     float softcap, uint32_t softcap_after,
-    int32_t* __restrict__ out_ids)
+    int32_t* __restrict__ out_ids,
+    const int32_t* d_anchor_id = nullptr)
 {
     BE_PDL_ENTRY();
     __shared__ float   s_scores[16];
@@ -642,7 +766,7 @@ __global__ __launch_bounds__(256, 1) void k_df2_markov_select_greedy(
     __shared__ float   s_ph[256];
     __shared__ int32_t s_prev;
 
-    if (threadIdx.x == 0u) s_prev = anchor_id;
+    if (threadIdx.x == 0u) s_prev = d_anchor_id ? *d_anchor_id : anchor_id;
     __syncthreads();
 
     const uint32_t lane = threadIdx.x & 31u;
@@ -651,7 +775,7 @@ __global__ __launch_bounds__(256, 1) void k_df2_markov_select_greedy(
     for (uint32_t row = 0; row < depth; ++row) {
         const int32_t prev = s_prev;
         if (sel_h && pred_cb && succ_cb && rank > 0u && threadIdx.x < rank) {
-            const float pv = __bfloat162float(pred_cb[static_cast<size_t>(prev) * rank + threadIdx.x]);
+            const float pv = (prev >= 0) ? __bfloat162float(pred_cb[static_cast<size_t>(prev) * rank + threadIdx.x]) : 0.0f;
             const float hv = sel_h[static_cast<size_t>(row) * rank + threadIdx.x];
             s_ph[threadIdx.x] = pv * hv;
         }
@@ -707,7 +831,9 @@ public:
     void reset(uint32_t max_depth = 15u) {
         max_depth_ = std::max(2u, std::min(15u, max_depth));
         for (int i = 0; i < 16; ++i) {
-            double p0 = std::pow(0.84, static_cast<double>(i + 1));
+            /* Conditional per-position acceptance prior P(accept i | accepted 0..i-1);
+             * choose_depth() multiplies reach *= pj across j=0..k-1! */
+            double p0 = std::max(0.76, 0.92 - 0.01 * static_cast<double>(i));
             pos_acc_[i] = 2.0 * p0;
             pos_obs_[i] = 2.0;
         }
@@ -751,22 +877,39 @@ public:
         if (it == ngram_index_.end()) return 0u;
 
         const int max_gram = std::min(16, n - 1);
-        int best_pos = -1, best_len = 0;
+        int best_pos = -1, best_len = 0, best_avail = 0;
         for (int c = 0; c < it->second.cnt; ++c) {
             const int end_i = it->second.pos[c];
             if (end_i < scan_lo + 4 || end_i >= n - 1) continue;
             if (history[end_i] != history[n - 1] || history[end_i - 1] != history[n - 2] || history[end_i - 2] != history[n - 3]) continue;
             int mlen = 3;
             while (mlen < max_gram && end_i - mlen >= scan_lo && history[end_i - mlen] == history[n - 1 - mlen]) ++mlen;
-            if (mlen >= 5 && mlen > best_len && end_i + 1 < n) {
-                best_len = mlen;
-                best_pos = end_i + 1;
-                if (mlen >= 8) break;
+            const int avail = std::min(static_cast<int>(max_k), n - (end_i + 1));
+            if (mlen >= 5 && avail >= 4) {
+                /* Prefer matches that supply a full max_k continuation (avoid short tail matches that starve verify width!) */
+                const bool better = (best_pos < 0)
+                                 || (avail > best_avail && best_avail < static_cast<int>(max_k))
+                                 || (avail == best_avail && mlen > best_len);
+                if (better) {
+                    best_len   = mlen;
+                    best_pos   = end_i + 1;
+                    best_avail = avail;
+                    if (mlen >= 8 && best_avail >= static_cast<int>(max_k)) break;
+                }
             }
         }
         if (best_pos < 0) return 0u;
         int copy_k = std::min(static_cast<int>(max_k), n - best_pos);
         if (best_len < 6) copy_k = std::min(copy_k, 10);
+        if (copy_k < static_cast<int>(max_k) && copy_k > 0 && best_pos + copy_k == n && best_len >= 6) {
+            /* Periodic continuation (e.g., repeated phrase/code block at tail of history) -> extend cleanly to max_k! */
+            const int period = n - best_pos;
+            out_draft.resize(max_k);
+            for (int j = 0; j < static_cast<int>(max_k); ++j) {
+                out_draft[j] = history[best_pos + (j % period)];
+            }
+            return max_k;
+        }
         if (copy_k < 4) return 0u;
         out_draft.assign(history.begin() + best_pos, history.begin() + best_pos + copy_k);
         return static_cast<uint32_t>(copy_k);
@@ -787,7 +930,7 @@ public:
                 }
             }
         }
-        if (est_ar <= 0.0 || spec_cycles_ < 2u) return std::min(12u, cap);
+        if (est_ar <= 0.0 || spec_cycles_ < 2u) return std::min(15u, cap);
 
         static constexpr uint32_t kLadder[] = { 4u, 6u, 8u, 10u, 12u, 14u, 15u };
         uint32_t best_k = 0u;
@@ -819,11 +962,11 @@ public:
     }
 
     void observe_spec(uint32_t depth, uint32_t accepted, double draft_ms, double verify_ms, bool used_lookup) {
-        ++spec_cycles_;
         if (used_lookup) {
             double frac = static_cast<double>(accepted) / std::max(1u, depth);
             lookup_acc_ema_ = 0.8 * lookup_acc_ema_ + 0.2 * frac;
         } else {
+            ++spec_cycles_;
             constexpr double kDecay = 0.90;
             for (uint32_t j = 0; j < depth && j < 16u; ++j) {
                 if (j < accepted) {
@@ -914,6 +1057,13 @@ struct SparkDFlash2Drafter {
     uint32_t inter_size = 19968;
     uint32_t q_heads = 32;
     uint32_t kv_heads = 8;
+    uint32_t q_heads_loc = 32;
+    uint32_t kv_heads_loc = 8;
+    uint32_t inter_loc = 19968;
+    uint32_t tp_rank = 0;
+    uint32_t tp_ws = 1;
+    uint32_t vocab_loc = 202048;
+    uint32_t fc_k_loc = 33280;
     uint32_t head_dim = 128;
     uint32_t vocab_size = 202048;
     uint32_t sliding_window = 2048;
@@ -945,11 +1095,20 @@ struct SparkDFlash2Drafter {
 
     /* Runtime state & GPU buffers */
     uint32_t       kv_len = 0;
-    uint32_t       commit_chunk = 512;
+    uint32_t       commit_chunk = 2048;
     uint32_t       max_rows = 32;
     uint32_t       tap_cap_rows = 0;
     float*         d_taps = nullptr;     /* [tap_cap_rows, n_taps * H] */
     int32_t*       d_ids = nullptr;      /* [max_rows] */
+    uint32_t*      d_kv_len_dev = nullptr;       /* [1] GPU-resident kv_len for CUDA Graph */
+    int32_t*       d_anchor_dev = nullptr;       /* [1] GPU-resident anchor_tok for CUDA Graph */
+    uint32_t*      d_active_count_dev = nullptr; /* [1] GPU-resident active vocab count for CUDA Graph */
+    uint32_t*      h_meta_pin = nullptr;         /* [4] pinned host staging [kv_len, anchor_tok, active_count] */
+    bool           propose_graph_ready[16][2]{};
+    uint32_t       propose_graph_cap[16][2]{};
+    uint64_t       propose_graph_launches[16][2]{};
+    cudaGraph_t    propose_graphs[16][2]{};
+    cudaGraphExec_t propose_execs[16][2]{};
     float*         d_h = nullptr;        /* [commit_chunk, H] */
     float*         d_x = nullptr;        /* [commit_chunk, H] */
     float*         d_prep = nullptr;     /* [max_rows, H] */
@@ -966,6 +1125,8 @@ struct SparkDFlash2Drafter {
     float*         d_logits = nullptr;   /* [max_rows, vocab_size] */
     float*         d_split_buf = nullptr;/* [max_rows * q_heads * 16 * 130] */
     Df2TopKCand*   d_top16 = nullptr;    /* [max_rows, 16] */
+    Df2TopKCand*   d_top16_all = nullptr;/* [4 * max_rows, 16] for TP>1 RoCE gather */
+    Df2TopKCand*   d_top16_mrg = nullptr;/* [max_rows, 16] merged global top-16 */
     int32_t*       d_out_ids = nullptr;  /* [max_rows] */
     int32_t*       h_ids_pin = nullptr;
     int32_t*       h_out_pin = nullptr;
@@ -982,26 +1143,38 @@ struct SparkDFlash2Drafter {
 
     void reset_kv() { kv_len = 0; }
 
+    inline int32_t global_to_local_b16(int32_t tok) const {
+        if (tok < 0 || static_cast<uint32_t>(tok) >= vocab_size) return -1;
+        if (tp_ws <= 1u) return tok;
+        const uint32_t u  = static_cast<uint32_t>(tok);
+        const uint32_t gb = u >> 4u;
+        if ((gb % tp_ws) != tp_rank) return -1;
+        const uint32_t loc = (gb / tp_ws) * 16u + (u & 15u);
+        return (loc < vocab_loc) ? static_cast<int32_t>(loc) : -1;
+    }
+
     void reset_active_vocab() {
         h_active_rows.clear();
-        h_active_bitmap.assign(vocab_size, 0u);
+        h_active_bitmap.assign(vocab_loc, 0u);
         active_dirty = true;
         auto add_tok = [&](int32_t t) {
-            if (t >= 0 && static_cast<uint32_t>(t) < vocab_size && !h_active_bitmap[t]) {
-                h_active_bitmap[t] = 1u;
-                h_active_rows.push_back(t);
+            const int32_t loc = global_to_local_b16(t);
+            if (loc >= 0 && !h_active_bitmap[loc]) {
+                h_active_bitmap[loc] = 1u;
+                h_active_rows.push_back(loc);
             }
         };
         const uint32_t base_lim = std::min(vocab_size, active_base_vocab);
-        h_active_rows.reserve(base_lim + 2048u);
+        h_active_rows.reserve(base_lim / std::max(1u, tp_ws) + 1024u);
         for (uint32_t t = 0; t < base_lim; ++t) add_tok(static_cast<int32_t>(t));
         for (uint32_t t = 200000u; t < std::min(vocab_size, 200064u); ++t) add_tok(static_cast<int32_t>(t));
     }
 
     void note_token(int32_t tok) {
-        if (tok >= 0 && static_cast<uint32_t>(tok) < vocab_size && !h_active_bitmap[tok]) {
-            h_active_bitmap[tok] = 1u;
-            h_active_rows.push_back(tok);
+        const int32_t loc = global_to_local_b16(tok);
+        if (loc >= 0 && !h_active_bitmap[loc]) {
+            h_active_bitmap[loc] = 1u;
+            h_active_rows.push_back(loc);
             active_dirty = true;
         }
     }
@@ -1011,12 +1184,12 @@ struct SparkDFlash2Drafter {
     }
 
     float* ensure_taps(uint32_t rows) {
-        if (!loaded || target_layer_ids.empty()) return nullptr;
+        if (!loaded || target_layer_ids.empty() || fc_k_loc == 0u) return nullptr;
         if (rows > tap_cap_rows) {
             if (d_taps) cudaFree(d_taps);
             d_taps = nullptr;
             const uint32_t want = std::max(rows, 2048u);
-            if (cudaMalloc(&d_taps, static_cast<size_t>(want) * target_layer_ids.size() * hidden_size * sizeof(float)) != cudaSuccess) {
+            if (cudaMalloc(&d_taps, static_cast<size_t>(want) * fc_k_loc * sizeof(float)) != cudaSuccess) {
                 tap_cap_rows = 0;
                 return nullptr;
             }
@@ -1028,7 +1201,7 @@ struct SparkDFlash2Drafter {
     bool alloc_runtime() {
         auto ck = [](cudaError_t err) -> bool { return err == cudaSuccess; };
         kv_cap = sliding_window + 128u;
-        const size_t kv_elems = static_cast<size_t>(kv_heads) * kv_cap * head_dim;
+        const size_t kv_elems = static_cast<size_t>(kv_heads_loc) * kv_cap * head_dim;
         for (auto& L : layers) {
             if (!ck(cudaMalloc(&L.d_k_cache, kv_elems * sizeof(__nv_bfloat16))) ||
                 !ck(cudaMalloc(&L.d_v_cache, kv_elems * sizeof(__nv_bfloat16)))) return false;
@@ -1041,19 +1214,25 @@ struct SparkDFlash2Drafter {
             !ck(cudaMalloc(&d_prep,      static_cast<size_t>(max_rows) * hidden_size * sizeof(float))) ||
             !ck(cudaMalloc(&d_y,         static_cast<size_t>(max_rows) * hidden_size * sizeof(float))) ||
             !ck(cudaMalloc(&d_delta,     static_cast<size_t>(max_rows) * conv_out * sizeof(float))) ||
-            !ck(cudaMalloc(&d_q,         static_cast<size_t>(max_rows) * q_heads * head_dim * sizeof(float))) ||
-            !ck(cudaMalloc(&d_k,         static_cast<size_t>(commit_chunk) * kv_heads * head_dim * sizeof(float))) ||
-            !ck(cudaMalloc(&d_v,         static_cast<size_t>(commit_chunk) * kv_heads * head_dim * sizeof(float))) ||
-            !ck(cudaMalloc(&d_attn,      static_cast<size_t>(max_rows) * q_heads * head_dim * sizeof(float))) ||
-            !ck(cudaMalloc(&d_gate,      static_cast<size_t>(max_rows) * inter_size * sizeof(float))) ||
-            !ck(cudaMalloc(&d_up,        static_cast<size_t>(max_rows) * inter_size * sizeof(float))) ||
-            !ck(cudaMalloc(&d_act,       static_cast<size_t>(max_rows) * inter_size * sizeof(float))) ||
+            !ck(cudaMalloc(&d_q,         static_cast<size_t>(max_rows) * q_heads_loc * head_dim * sizeof(float))) ||
+            !ck(cudaMalloc(&d_k,         static_cast<size_t>(commit_chunk) * kv_heads_loc * head_dim * sizeof(float))) ||
+            !ck(cudaMalloc(&d_v,         static_cast<size_t>(commit_chunk) * kv_heads_loc * head_dim * sizeof(float))) ||
+            !ck(cudaMalloc(&d_attn,      static_cast<size_t>(max_rows) * q_heads_loc * head_dim * sizeof(float))) ||
+            !ck(cudaMalloc(&d_gate,      static_cast<size_t>(max_rows) * inter_loc * sizeof(float))) ||
+            !ck(cudaMalloc(&d_up,        static_cast<size_t>(max_rows) * inter_loc * sizeof(float))) ||
+            !ck(cudaMalloc(&d_act,       static_cast<size_t>(max_rows) * inter_loc * sizeof(float))) ||
             !ck(cudaMalloc(&d_sel_h,     static_cast<size_t>(max_rows) * std::max(1u, selector_rank) * sizeof(float))) ||
-            !ck(cudaMalloc(&d_logits,    static_cast<size_t>(max_rows) * vocab_size * sizeof(float))) ||
-            !ck(cudaMalloc(&d_split_buf, static_cast<size_t>(max_rows) * q_heads * 16u * 130u * sizeof(float))) ||
+            !ck(cudaMalloc(&d_logits,    static_cast<size_t>(max_rows) * vocab_loc * sizeof(float))) ||
+            !ck(cudaMalloc(&d_split_buf, static_cast<size_t>(max_rows) * q_heads_loc * 16u * 130u * sizeof(float))) ||
             !ck(cudaMalloc(&d_top16,     static_cast<size_t>(max_rows) * 16u * sizeof(Df2TopKCand))) ||
+            !ck(cudaMalloc(&d_top16_all, 4ULL * static_cast<size_t>(max_rows) * 16u * sizeof(Df2TopKCand))) ||
+            !ck(cudaMalloc(&d_top16_mrg, static_cast<size_t>(max_rows) * 16u * sizeof(Df2TopKCand))) ||
             !ck(cudaMalloc(&d_out_ids,   max_rows * sizeof(int32_t))) ||
-            !ck(cudaMalloc(&d_active_rows, vocab_size * sizeof(int32_t))) ||
+            !ck(cudaMalloc(&d_active_rows, vocab_loc * sizeof(int32_t))) ||
+            !ck(cudaMalloc(&d_kv_len_dev, sizeof(uint32_t))) ||
+            !ck(cudaMalloc(&d_anchor_dev, sizeof(int32_t))) ||
+            !ck(cudaMalloc(&d_active_count_dev, sizeof(uint32_t))) ||
+            !ck(cudaHostAlloc(&h_meta_pin, 4u * sizeof(uint32_t), cudaHostAllocDefault)) ||
             !ck(cudaHostAlloc(&h_ids_pin, max_rows * sizeof(int32_t), cudaHostAllocDefault)) ||
             !ck(cudaHostAlloc(&h_out_pin, max_rows * sizeof(int32_t), cudaHostAllocDefault))) return false;
 
@@ -1080,9 +1259,21 @@ struct SparkDFlash2Drafter {
         cf(d_hidden_norm); cf(d_final_norm); cf(d_inv_freq); cf(d_pred_cb); cf(d_succ_cb);
         cf(d_taps); cf(d_ids); cf(d_h); cf(d_x); cf(d_prep); cf(d_y); cf(d_delta);
         cf(d_q); cf(d_k); cf(d_v); cf(d_attn); cf(d_gate); cf(d_up); cf(d_act);
-        cf(d_sel_h); cf(d_logits); cf(d_split_buf); cf(d_top16); cf(d_out_ids); cf(d_active_rows);
+        cf(d_sel_h); cf(d_logits); cf(d_split_buf); cf(d_top16); cf(d_top16_all); cf(d_top16_mrg); cf(d_out_ids); cf(d_active_rows);
+        cf(d_kv_len_dev); cf(d_anchor_dev); cf(d_active_count_dev);
+        if (h_meta_pin) { cudaFreeHost(h_meta_pin); h_meta_pin = nullptr; }
         if (h_ids_pin) { cudaFreeHost(h_ids_pin); h_ids_pin = nullptr; }
         if (h_out_pin) { cudaFreeHost(h_out_pin); h_out_pin = nullptr; }
+        for (int k = 0; k < 16; ++k) {
+            for (int sb = 0; sb < 2; ++sb) {
+                if (propose_graph_ready[k][sb]) {
+                    cudaGraphExecDestroy(propose_execs[k][sb]);
+                    cudaGraphDestroy(propose_graphs[k][sb]);
+                    propose_graph_ready[k][sb] = false;
+                    propose_graph_cap[k][sb] = 0u;
+                }
+            }
+        }
         loaded = false;
         kv_len = 0;
         tap_cap_rows = 0;

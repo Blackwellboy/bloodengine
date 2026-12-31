@@ -32,6 +32,7 @@ static bool capturing = false;
 #undef df2_propose
 #define df2_commit_taps(...) ((void)0)
 #define df2_propose(e,t,k,draft) draft.assign(k, 7)
+#define run_lm_head_argmax(e,h,W) predict(e, gen, W)
 #define cudaMemcpyAsync(d,s,n,k,t) (memcpy(d,s,n),cudaSuccess)
 #define cudaStreamBeginCapture(...) (capturing=true,cudaSuccess)
 #define cudaStreamEndCapture(...) (capturing=false,cudaSuccess)
@@ -47,6 +48,7 @@ static bool capturing = false;
     cli = (spark / "be_infer_cli.cpp").read_text()
     cli = re.sub(r'be_engine_(selftest_codecs|engram_bench|embed|vision_forward|bench_batch)\([^;]*;',
                  '(abort(),1);', cli)
+    cli = re.sub(r'be_roce_selftest_cluster\([^;]*;', '(abort(),1);', cli)
     (tmp / "engine.cpp").write_text(host + gen)
     (tmp / "cli.cpp").write_text(cli)
     includes = [spark, cuda / "common", cuda.parent / "common", cuda.parent / "include",

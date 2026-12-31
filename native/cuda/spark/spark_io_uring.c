@@ -84,17 +84,19 @@ void be_spark_dio_close(int fd) {
 
 #if defined(BE_HAS_LIBURING)
 /* Cancel every in-flight SQE and drain all remaining CQEs before returning to caller.
- * Prevents NVMe DMA from writing into caller buffers after timeout/error. */
+ * Tracks exact newly-submitted SQEs (including any unsubmitted partial-batch SQEs + cancel SQE)
+ * so NVMe DMA can never outlive the call and write into freed caller buffers. */
 static void be_uring_cancel_and_drain(struct io_uring *ring, size_t remaining_inflight) {
-    if (!ring || remaining_inflight == 0) return;
+    if (!ring) return;
+    const unsigned pending_sq = io_uring_sq_ready(ring);
+    if (remaining_inflight == 0 && pending_sq == 0) return;
     struct io_uring_sqe *csqe = io_uring_get_sqe(ring);
-    int cancel_submitted = 0;
     if (csqe) {
         io_uring_prep_cancel(csqe, 0, IORING_ASYNC_CANCEL_ALL);
         io_uring_sqe_set_data64(csqe, UINT64_MAX);
-        if (io_uring_submit(ring) > 0) cancel_submitted = 1;
     }
-    size_t need = remaining_inflight + (cancel_submitted ? 1u : 0u);
+    int sret = io_uring_submit(ring);
+    size_t need = remaining_inflight + ((sret > 0) ? (size_t)sret : 0u);
     while (need > 0) {
         struct io_uring_cqe *cqe = NULL;
         int wret = io_uring_wait_cqe(ring, &cqe);

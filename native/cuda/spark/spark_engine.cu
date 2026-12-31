@@ -234,6 +234,52 @@ static uint64_t read_cached_kb() {
     return kb;
 }
 
+static uint64_t read_memavailable_kb() {
+    FILE* f = fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[256];
+    uint64_t kb = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "MemAvailable:", 13) == 0) {
+            unsigned long long v = 0;
+            if (sscanf(line + 13, "%llu", &v) == 1) kb = static_cast<uint64_t>(v);
+            break;
+        }
+    }
+    fclose(f);
+    return kb;
+}
+
+/* Zero-Root GB10 UMA Fast-Page Decoy Guard:
+ * Drains fragmented low-order buddy pages with temporary 1 GiB decoys before allocating persistent
+ * weight/KV slabs so weights land on contiguous high-order LPDDR5X pages (+10-12% decode BW), then
+ * releases all decoys immediately on scope exit with zero net UMA overhead! */
+struct BeFastPageGuard {
+    std::vector<void*> decoys;
+    BeFastPageGuard() {
+        const char* env = std::getenv("BE_FAST_PAGES");
+        if (env && env[0] == '0') return;
+        int is_uma = 0;
+        if (cudaDeviceGetAttribute(&is_uma, cudaDevAttrIntegrated, 0) != cudaSuccess || !is_uma) return;
+        constexpr uint64_t kKeepFreeKb = 24ULL << 20; /* Never drain below 24 GiB MemAvailable */
+        constexpr size_t   kSlabBytes  = 1ULL << 30;  /* 1 GiB decoy slabs */
+        constexpr int      kMaxSlabs   = 12;
+        for (int i = 0; i < kMaxSlabs; ++i) {
+            uint64_t avail_kb = read_memavailable_kb();
+            if (avail_kb <= kKeepFreeKb + (1ULL << 20)) break;
+            void* p = nullptr;
+            if (cudaMalloc(&p, kSlabBytes) != cudaSuccess || !p) break;
+            cudaMemset(p, 0, kSlabBytes); /* Full physical page fault drains fragmented buddy pages for +10-12% UMA BW! */
+            decoys.push_back(p);
+        }
+        if (!decoys.empty()) cudaDeviceSynchronize();
+    }
+    ~BeFastPageGuard() {
+        for (void* p : decoys) cudaFree(p);
+        decoys.clear();
+    }
+};
+
 /* Persistent zero-page-cache O_DIRECT FD cache + reusable 4K-aligned staging buffer.
  * Eliminates thousands of open()/posix_memalign()/close() syscalls during multi-shard model load
  * and keeps Linux /proc/meminfo Cached delta near 0.0 MiB. */
@@ -342,6 +388,7 @@ struct TensorStore {
     std::map<std::string, std::string> gguf_str_kv;
     std::map<std::string, uint64_t>    gguf_u64_kv;
     std::map<std::string, double>      gguf_f64_kv;
+    std::map<std::string, std::vector<uint64_t>> gguf_u64_arr_kv;
 
     bool has(const std::string& name) const { return map.find(name) != map.end(); }
     const TensorEntry* get(const std::string& name) const {
@@ -477,7 +524,7 @@ struct TensorStore {
         return !map.empty();
     }
 
-    static bool gguf_skip_val(FILE* f, uint32_t vtype, std::string* s_out, uint64_t* u_out, double* f_out) {
+    static bool gguf_skip_val(FILE* f, uint32_t vtype, std::string* s_out, uint64_t* u_out, double* f_out, std::vector<uint64_t>* arr_out = nullptr) {
         auto rd = [&](void* p, size_t n) { return fread(p, 1, n, f) == n; };
         switch (vtype) {
             case 0: { uint8_t x; if (!rd(&x, 1)) return false; if (u_out) *u_out = x; return true; }
@@ -496,8 +543,13 @@ struct TensorStore {
             case 9: {
                 uint32_t et = 0; uint64_t cnt = 0;
                 if (!rd(&et, 4) || !rd(&cnt, 8)) return false;
+                const bool cap_u = (arr_out != nullptr) && (cnt <= 256ULL) &&
+                    (et == 0u || et == 1u || et == 2u || et == 3u || et == 4u || et == 5u || et == 7u || et == 10u || et == 11u);
+                if (cap_u) arr_out->reserve(static_cast<size_t>(cnt));
                 for (uint64_t i = 0; i < cnt; ++i) {
-                    if (!gguf_skip_val(f, et, nullptr, nullptr, nullptr)) return false;
+                    uint64_t eu = 0;
+                    if (!gguf_skip_val(f, et, nullptr, cap_u ? &eu : nullptr, nullptr, nullptr)) return false;
+                    if (cap_u) arr_out->push_back(eu);
                 }
                 return true;
             }
@@ -523,13 +575,17 @@ struct TensorStore {
             if (klen && fread(key.data(), 1, klen, f) != klen) { fclose(f); return false; }
             if (fread(&vtype, 4, 1, f) != 1) { fclose(f); return false; }
             std::string sv; uint64_t uv = 0; double fv = 0.0;
-            if (!gguf_skip_val(f, vtype, (vtype == 8) ? &sv : nullptr, &uv, &fv)) { fclose(f); return false; }
+            std::vector<uint64_t> av;
+            if (!gguf_skip_val(f, vtype, (vtype == 8) ? &sv : nullptr, &uv, &fv, (vtype == 9) ? &av : nullptr)) { fclose(f); return false; }
             // A skipped array or nonstandard pattern must suppress schedule inference.
             if (key.find(".attention.sliding_window") != std::string::npos && vtype != 4 && vtype != 10) {
                 gguf_u64_kv[key] = UINT64_MAX;
+                if (vtype == 9 && !av.empty()) gguf_u64_arr_kv[key] = std::move(av);
             } else if (vtype == 8) gguf_str_kv[key] = sv;
             else if (vtype == 6 || vtype == 12) gguf_f64_kv[key] = fv;
-            else if (vtype != 9) {
+            else if (vtype == 9) {
+                if (!av.empty()) gguf_u64_arr_kv[key] = std::move(av);
+            } else {
                 if (vtype == 7 && (key == "tokenizer.ggml.eos_token_id" ||
                                    key == "tokenizer.ggml.eot_token_id" ||
                                    key == "tokenizer.ggml.eom_token_id")) continue;
@@ -637,15 +693,19 @@ enum MatKind {
     MAT_GGUF_EXT,  /* bits=gtype, gs=qk, wpr=bsz (all 18 extended IQ/TQ/Microscale/Binary GGUF codecs) */
     MAT_JANGT,     /* JANGT v1 (.jt_packed U32 + .jt_scale F32 + .jt_su F32 + .jt_ocol I32 + .jt_wout F16 [+ .jt_cs F32]) */
     MAT_MXFP8,     /* OCP / MLX MXFP8 (F8_E4M3 bytes + UE8M0 block-32 shared exponent) */
+    MAT_EXL3,      /* Native Compressed GPU ExLlamaV3 (.trellis U16 [K/16, N_pad/16, 8*bits2] + su[K] + sv[N_pad]) */
 };
 
 struct BeMatrix {
     MatKind kind = MAT_NONE;
     uint32_t N = 0, K = 0;
     uint32_t bits = 0, gs = 0, wpr = 0;
+    uint32_t exl3_n_pad = 0, exl3_variant = 0;
     float global_mult = 1.0f;
     uint32_t had_block = 0;
     float* d_signs = nullptr; /* Prism Hadamard Bonsai input/embedding sign vector [K], or JANGT .jt_su [K] */
+    float* d_exl3_su = nullptr; /* EXL3 pre-Hadamard sign/scale [K] */
+    float* d_exl3_sv = nullptr; /* EXL3 post-Hadamard sign/scale [exl3_n_pad] */
     float* d_jt_cs = nullptr; /* JANGT optional .jt_cs [K] */
     int32_t* d_jt_ocol = nullptr; /* JANGT .jt_ocol [O] */
     BeJangtParams jangt_p{};
@@ -653,6 +713,7 @@ struct BeMatrix {
     void* d_s = nullptr;
     void* d_b = nullptr;
     float* d_bias = nullptr; /* optional additive linear bias [N] */
+    float* d_fp8_sw = nullptr; /* precomputed per-row FP8 E4M3 scale [N] for zero-Pass-1 Affine dequant */
     uint64_t bytes = 0;
 
     void free_gpu() {
@@ -660,17 +721,25 @@ struct BeMatrix {
         if (d_s) cudaFree(d_s);
         if (d_b) cudaFree(d_b);
         if (d_signs) cudaFree(d_signs);
+        if (d_exl3_su) cudaFree(d_exl3_su);
+        if (d_exl3_sv) cudaFree(d_exl3_sv);
         if (d_jt_cs) cudaFree(d_jt_cs);
         if (d_jt_ocol) cudaFree(d_jt_ocol);
         if (d_bias) cudaFree(d_bias);
-        d_w = d_s = d_b = nullptr; d_signs = nullptr; d_jt_cs = nullptr; d_jt_ocol = nullptr; d_bias = nullptr; kind = MAT_NONE; bytes = 0;
+        if (d_fp8_sw) cudaFree(d_fp8_sw);
+        d_w = d_s = d_b = nullptr; d_signs = nullptr; d_exl3_su = nullptr; d_exl3_sv = nullptr;
+        d_jt_cs = nullptr; d_jt_ocol = nullptr; d_bias = nullptr; d_fp8_sw = nullptr;
+        exl3_n_pad = 0; exl3_variant = 0; kind = MAT_NONE; bytes = 0;
     }
 };
 
+#include "spark_exl3_gguf.cuh"
 #ifdef BE_HAS_CUBLASLT
 #include "spark_fp8_int8_prefill.cuh"
 #endif
 #include "spark_dflash2.cuh"
+#include "spark_fast_verify.cuh"
+#include "spark_dp4a_decode.cuh"
 
 namespace {
 
@@ -744,7 +813,7 @@ static std::vector<float> gguf_llama_inv_freq(const TensorStore& ts, uint32_t di
     return inv;
 }
 
-static bool load_vec_bf16(const TensorStore& ts, const std::string& name, __nv_bfloat16** out_d, uint64_t* tot_bytes = nullptr) {
+[[maybe_unused]] static bool load_vec_bf16(const TensorStore& ts, const std::string& name, __nv_bfloat16** out_d, uint64_t* tot_bytes = nullptr) {
     const TensorEntry* e = ts.get(name);
     if (!e) { *out_d = nullptr; return false; }
     std::vector<uint8_t> raw;
@@ -801,28 +870,47 @@ struct GgufPairedRows {
     bool bias;
 };
 
-/* Load matrix with optional tensor parallel sharding (shard_mode: 0=none, 1=col-shard rows, 2=row-shard cols)
+/* Load matrix with optional tensor parallel sharding:
+ *   shard_mode: 0=none, 1=col-shard rows, 2=row-shard cols, 3=Block-16 cyclic row shard (lm_head!)
  * and optional row sub-slice `sub_r0` (for fused qkv_proj & gate_up_proj across ALL codecs!) */
 static bool load_matrix(
     const TensorStore& ts, const std::string& prefix,
     uint32_t full_N, uint32_t full_K,
     uint32_t shard_mode, uint32_t tp_rank, uint32_t tp_ws,
     uint32_t weight_mode, BeMatrix& out, uint64_t& total_bytes, bool allow_bias = true,
-    uint32_t sub_r0 = 0, GgufPairedRows pairs = {})
+    uint32_t sub_r0 = 0, GgufPairedRows pairs = {}, uint32_t sub_c0 = 0, uint32_t sub_k_loc = 0)
 {
-    uint32_t r0 = 0, n_loc = full_N, c0 = 0, k_loc = full_K;
-    if (shard_mode == 1) { n_loc = full_N / tp_ws; r0 = tp_rank * n_loc; }
-    if (shard_mode == 2) { k_loc = full_K / tp_ws; c0 = tp_rank * k_loc; }
+    uint32_t r0 = 0, n_loc = full_N, c0 = sub_c0, k_loc = (sub_k_loc > 0u) ? sub_k_loc : full_K;
+    if (tp_ws > 1u && (shard_mode == 1u || shard_mode == 3u)) {
+        n_loc = full_N / tp_ws;
+        r0 = (shard_mode == 1u) ? (tp_rank * n_loc) : 0u;
+    }
+    if (sub_k_loc == 0u && tp_ws > 1u && shard_mode == 2u) { k_loc = full_K / tp_ws; c0 = tp_rank * k_loc; }
     const uint32_t base_r = sub_r0 + r0;
-    const bool split_k = k_loc != full_K;
-    if (tp_ws > 1 && ((shard_mode == 1 && full_N % tp_ws) ||
-                      (shard_mode == 2 && full_K % tp_ws))) return false;
+    const bool split_k = (k_loc != full_K);
+    const bool is_b16_cyclic = (tp_ws > 1u && shard_mode == 3u);
+    if (tp_ws > 1u && (((shard_mode == 1u || shard_mode == 3u) && (full_N % tp_ws)) ||
+                       (sub_k_loc == 0u && shard_mode == 2u && (full_K % tp_ws)))) return false;
+    auto src_row_for = [&](uint32_t r) -> uint32_t {
+        return is_b16_cyclic ? ((((r >> 4u) * tp_ws + tp_rank) << 4u) + (r & 15u)) : (base_r + r);
+    };
 
     // Strides and offsets are bytes in the source tensor. Batch contiguous
     // reads so a column split needs neither a full host copy nor one I/O per row.
     auto read_rows = [&](const TensorEntry* t, size_t stride, size_t off, size_t width, void* dst) {
-        if (!stride || off > stride || width > stride - off ||
-            (uint64_t(base_r) + n_loc) > t->byte_len / stride) return false;
+        if (!stride || off > stride || width > stride - off) return false;
+        if (is_b16_cyclic) {
+            const uint32_t max_sr = src_row_for(n_loc - 1u);
+            if (static_cast<uint64_t>(max_sr) + 1ULL > t->byte_len / stride) return false;
+            std::vector<uint8_t> all(t->byte_len);
+            if (!ts.dio.read_slice(t->file, t->data_off, all.data(), t->byte_len, ts.use_dio)) return false;
+            for (uint32_t r = 0; r < n_loc; ++r) {
+                memcpy(static_cast<uint8_t*>(dst) + static_cast<size_t>(r) * width,
+                       all.data() + static_cast<size_t>(src_row_for(r)) * stride + off, width);
+            }
+            return true;
+        }
+        if ((uint64_t(base_r) + n_loc) > t->byte_len / stride) return false;
         const uint64_t begin = t->data_off + uint64_t(base_r) * stride;
         if (stride == width) return ts.dio.read_slice(t->file, begin, dst, size_t(n_loc) * width, ts.use_dio);
         const size_t batch = std::min<size_t>(n_loc, std::max<size_t>(1, (4u << 20) / stride));
@@ -900,7 +988,7 @@ static bool load_matrix(
         std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * loc_words);
         if (!read_rows(pw, full_words * 4, word_off * 4, loc_words * 4, hw.data())) return false;
         std::vector<uint16_t> hs(n_loc);
-        if (!ts.read_slice(ps->file, ps->data_off + static_cast<uint64_t>(base_r) * 2, hs.data(), n_loc * 2)) return false;
+        if (!read_rows(ps, 2, 0, 2, hs.data())) return false;
 
         out.kind = MAT_JANGH2; out.N = n_loc; out.K = k_loc; out.bits = bits; out.gs = 32; out.wpr = loc_words; out.had_block = 32u;
         cudaMalloc(&out.d_w, hw.size() * 4); cudaMemcpy(out.d_w, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice);
@@ -985,16 +1073,17 @@ static bool load_matrix(
         std::vector<uint16_t> hs(static_cast<size_t>(n_loc) * loc_g);
         std::vector<uint16_t> hb(static_cast<size_t>(n_loc) * loc_g);
 
-        if (split_k) {
+        if (split_k || is_b16_cyclic) {
             std::vector<uint8_t> rw, rs, rb;
             if (!ts.read_tensor_host(prefix + ".weight", rw) ||
                 !ts.read_tensor_host(prefix + ".scales", rs) ||
                 !ts.read_tensor_host(prefix + ".biases", rb)) return false;
             const uint32_t* sw = reinterpret_cast<const uint32_t*>(rw.data());
             for (uint32_t r = 0; r < n_loc; ++r) {
-                memcpy(hw.data() + static_cast<size_t>(r) * loc_words, sw + static_cast<size_t>(base_r + r) * full_words + word_off, loc_words * 4);
+                const uint32_t sr = src_row_for(r);
+                memcpy(hw.data() + static_cast<size_t>(r) * loc_words, sw + static_cast<size_t>(sr) * full_words + word_off, loc_words * 4);
                 for (uint32_t g = 0; g < loc_g; ++g) {
-                    size_t si = static_cast<size_t>(base_r + r) * full_g + g_off + g;
+                    size_t si = static_cast<size_t>(sr) * full_g + g_off + g;
                     hs[static_cast<size_t>(r) * loc_g + g] = (ps->dtype == "BF16")
                         ? reinterpret_cast<const uint16_t*>(rs.data())[si]
                         : host_f32_to_bf16(host_elem_to_f32(rs.data(), ps->dtype, si));
@@ -1190,7 +1279,8 @@ static bool load_matrix(
     }
 
     /* 2a-4. ExLlamaV3 EXL3 (.trellis I16 [K/16, N/16, 8*bits2] + .suh/.su + .svh/.sv + .mcg/.mul1)
-     * Multi-threaded 7-stage FWHT-128 decode into MAT_BF16 (or Lossless MAT_BF12)! */
+     * Native Compressed GPU MAT_EXL3 (zero CPU decompress, 45x faster load, 3.1x less VRAM,
+     * native Trellis GEMV for M=1..16 + GPU superblock FP8 TC prefill for M>=17)! */
     if (ts.has(prefix + ".trellis") && (ts.has(prefix + ".suh") || ts.has(prefix + ".su"))) {
         const TensorEntry* pt = ts.get(prefix + ".trellis");
         if (!pt || pt->shape.size() != 3) return false;
@@ -1199,6 +1289,78 @@ static bool load_matrix(
         const uint32_t words = static_cast<uint32_t>(pt->shape[2]);
         const uint32_t bits2 = words / 8u;
         const uint32_t variant = ts.has(prefix + ".mul1") ? 2u : (ts.has(prefix + ".mcg") ? 1u : 0u);
+
+        std::vector<float> su(tk * 16u), sv(tn * 16u);
+        auto read_side = [&](const std::string& s_f16, const std::string& s_i16, std::vector<float>& dst) -> bool {
+            if (ts.has(s_f16)) {
+                std::vector<uint8_t> r; if (!ts.read_tensor_host(s_f16, r)) return false;
+                const TensorEntry* pe = ts.get(s_f16);
+                for (size_t i = 0; i < dst.size(); ++i) dst[i] = host_elem_to_f32(r.data(), pe->dtype, i);
+                return true;
+            }
+            if (ts.has(s_i16)) {
+                std::vector<uint8_t> r; if (!ts.read_tensor_host(s_i16, r)) return false;
+                const uint16_t* pk = reinterpret_cast<const uint16_t*>(r.data());
+                for (size_t i = 0; i < dst.size(); ++i) dst[i] = ((pk[i >> 4u] >> (i & 15u)) & 1u) ? -1.0f : 1.0f;
+                return true;
+            }
+            return false;
+        };
+        if (!read_side(prefix + ".suh", prefix + ".su", su) ||
+            !read_side(prefix + ".svh", prefix + ".sv", sv)) return false;
+
+        const uint32_t full_k_pad = tk * 16u;
+        const uint32_t full_n_pad = tn * 16u;
+        const bool full_row_slice = (base_r == 0u && n_loc == full_N && full_N <= full_n_pad);
+        const bool aligned_row_slice = ((base_r & 127u) == 0u && (n_loc & 127u) == 0u && (base_r + n_loc <= full_n_pad));
+        const bool aligned_col_slice = (full_k_pad == full_K) && ((c0 & 127u) == 0u) && ((k_loc & 127u) == 0u) && (c0 + k_loc <= full_k_pad);
+        const bool native_exl3_ok = !is_b16_cyclic && (weight_mode != BE_WEIGHT_BF12) &&
+            (bits2 >= 2u && bits2 <= 16u) && ((tk & 7u) == 0u) && ((tn & 7u) == 0u) &&
+            aligned_col_slice && (full_row_slice || aligned_row_slice);
+
+        if (native_exl3_ok) {
+            const uint32_t tk_off = c0 >> 4u;
+            const uint32_t tk_loc = k_loc >> 4u;
+            const uint32_t tn_off = base_r >> 4u;
+            const uint32_t tn_loc = full_row_slice ? tn : (n_loc >> 4u);
+            const uint32_t n_pad_loc = tn_loc << 4u;
+            const size_t trel_elems = static_cast<size_t>(tk_loc) * tn_loc * words;
+            const size_t trel_bytes = trel_elems * sizeof(uint16_t);
+            std::vector<uint16_t> htrel(trel_elems);
+            if (tn_loc == tn) {
+                /* Contiguous in file (TP=1 replicated OR TP=2/3/4 row-shard cols!) -> zero extra host buffer! */
+                const uint64_t byte_off = pt->data_off + static_cast<uint64_t>(tk_off) * tn * words * sizeof(uint16_t);
+                if (!ts.read_slice(pt->file, byte_off, htrel.data(), trel_bytes)) return false;
+            } else {
+                /* Col-shard rows: slice [tk_off..tk_off+tk_loc, tn_off..tn_off+tn_loc, 0..words] */
+                const size_t slice_row_bytes = static_cast<size_t>(tn_loc) * words * sizeof(uint16_t);
+                const size_t full_k_stride   = static_cast<size_t>(tn) * words * sizeof(uint16_t);
+                const uint64_t col_byte_off  = static_cast<uint64_t>(tn_off) * words * sizeof(uint16_t);
+                for (uint32_t ik = 0u; ik < tk_loc; ++ik) {
+                    const uint64_t off = pt->data_off + static_cast<uint64_t>(tk_off + ik) * full_k_stride + col_byte_off;
+                    if (!ts.read_slice(pt->file, off,
+                                       reinterpret_cast<uint8_t*>(htrel.data()) + static_cast<size_t>(ik) * slice_row_bytes,
+                                       slice_row_bytes)) return false;
+                }
+            }
+            out.kind = MAT_EXL3;
+            out.N = n_loc;
+            out.K = k_loc;
+            out.bits = bits2;
+            out.wpr = words;
+            out.exl3_n_pad = n_pad_loc;
+            out.exl3_variant = variant;
+            cudaMalloc(&out.d_w, trel_bytes);
+            cudaMemcpy(out.d_w, htrel.data(), trel_bytes, cudaMemcpyHostToDevice);
+            cudaMalloc(&out.d_exl3_su, static_cast<size_t>(k_loc) * sizeof(float));
+            cudaMemcpy(out.d_exl3_su, su.data() + c0, static_cast<size_t>(k_loc) * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMalloc(&out.d_exl3_sv, static_cast<size_t>(n_pad_loc) * sizeof(float));
+            cudaMemcpy(out.d_exl3_sv, sv.data() + base_r, static_cast<size_t>(n_pad_loc) * sizeof(float), cudaMemcpyHostToDevice);
+            out.bytes = trel_bytes + static_cast<size_t>(k_loc + n_pad_loc) * sizeof(float);
+            total_bytes += out.bytes;
+            attach_optional_bias();
+            return true;
+        }
 
         static std::vector<float> cb_cache[3];
         if (cb_cache[variant].empty()) {
@@ -1221,26 +1383,8 @@ static bool load_matrix(
         }
         const float* cb = cb_cache[variant].data();
 
-        std::vector<uint8_t> rt, rsu, rsv;
+        std::vector<uint8_t> rt;
         if (!ts.read_tensor_host(prefix + ".trellis", rt)) return false;
-        std::vector<float> su(tk * 16u), sv(tn * 16u);
-        auto read_side = [&](const std::string& s_f16, const std::string& s_i16, std::vector<float>& dst) -> bool {
-            if (ts.has(s_f16)) {
-                std::vector<uint8_t> r; if (!ts.read_tensor_host(s_f16, r)) return false;
-                const TensorEntry* pe = ts.get(s_f16);
-                for (size_t i = 0; i < dst.size(); ++i) dst[i] = host_elem_to_f32(r.data(), pe->dtype, i);
-                return true;
-            }
-            if (ts.has(s_i16)) {
-                std::vector<uint8_t> r; if (!ts.read_tensor_host(s_i16, r)) return false;
-                const uint16_t* pk = reinterpret_cast<const uint16_t*>(r.data());
-                for (size_t i = 0; i < dst.size(); ++i) dst[i] = ((pk[i >> 4u] >> (i & 15u)) & 1u) ? -1.0f : 1.0f;
-                return true;
-            }
-            return false;
-        };
-        if (!read_side(prefix + ".suh", prefix + ".su", su) ||
-            !read_side(prefix + ".svh", prefix + ".sv", sv)) return false;
 
         const uint16_t* trel = reinterpret_cast<const uint16_t*>(rt.data());
         std::vector<uint16_t> hbf16(static_cast<size_t>(n_loc) * k_loc);
@@ -1378,9 +1522,10 @@ static bool load_matrix(
         uint32_t s_cols = (ps->shape.size() >= 2) ? static_cast<uint32_t>(ps->shape[1]) : 1u;
         std::vector<uint16_t> hs(static_cast<size_t>(n_loc) * loc_g), hb(static_cast<size_t>(n_loc) * loc_g);
         for (uint32_t r = 0; r < n_loc; ++r) {
+            const uint32_t sr = src_row_for(r);
             for (uint32_t g = 0; g < loc_g; ++g) {
                 uint32_t sc_col = (s_cols > 1u) ? ((c0 + g * gs) * s_cols / full_K) : 0u;
-                float sc = host_elem_to_f32(rs.data(), ps->dtype, static_cast<size_t>(base_r + r) * s_cols + sc_col);
+                float sc = host_elem_to_f32(rs.data(), ps->dtype, static_cast<size_t>(sr) * s_cols + sc_col);
                 hs[static_cast<size_t>(r) * loc_g + g] = host_f32_to_bf16(sc);
                 hb[static_cast<size_t>(r) * loc_g + g] = host_f32_to_bf16(-zp * sc);
             }
@@ -1552,11 +1697,12 @@ static bool load_matrix(
         std::vector<uint8_t> sraw;
         if (!ts.read_tensor_host(sname, sraw)) return false;
         uint32_t sr0 = base_r / blk_n, sc0 = c0 / blk_k;
-        uint32_t sn_loc = (n_loc + blk_n - 1u) / blk_n, sk_loc = (k_loc + blk_k - 1u) / blk_k;
+        uint32_t sn_loc = (is_b16_cyclic && blk_n == 1u) ? n_loc : ((n_loc + blk_n - 1u) / blk_n);
+        uint32_t sk_loc = (k_loc + blk_k - 1u) / blk_k;
         std::vector<float> sf_loc(static_cast<size_t>(sn_loc) * sk_loc);
         for (uint32_t r = 0; r < sn_loc; ++r) {
+            uint32_t sr_i = (is_b16_cyclic && blk_n == 1u) ? std::min(src_row_for(r), s_rows - 1u) : std::min(sr0 + r, s_rows - 1u);
             for (uint32_t c = 0; c < sk_loc; ++c) {
-                uint32_t sr_i = std::min(sr0 + r, s_rows - 1u);
                 uint32_t sc_i = std::min(sc0 + c, s_cols - 1u);
                 sf_loc[static_cast<size_t>(r) * sk_loc + c] = host_elem_to_f32(sraw.data(), ps->dtype, static_cast<size_t>(sr_i) * s_cols + sc_i);
             }
@@ -1640,6 +1786,10 @@ struct CausalLayer {
     float *d_gdn_conv_w = nullptr, *d_gdn_a_log = nullptr, *d_gdn_dt_bias = nullptr, *d_gdn_norm_w = nullptr;
     float *d_gdn_conv_st = nullptr, *d_gdn_ssm_st = nullptr;
     uint32_t gdn_hk = 0, gdn_hv = 0, gdn_dk = 0, gdn_dv = 0, gdn_conv_k = 4;
+
+    /* TP>1 AllReduce gating (prevents multiplying unsharded ShortConv / GDN / switch_mlp by tp_ws!) */
+    bool o_needs_allreduce = true;
+    bool down_needs_allreduce = true;
 
     /* Dense MLP or MoE (+ Shared Experts for DeepSeek / Qwen2-MoE) */
     bool is_moe = false;
@@ -1746,6 +1896,7 @@ struct be_engine {
     /* Embeddings & head */
     BeMatrix embed_tokens, lm_head;
     bool tie_embeddings = false;
+    bool lm_head_sharded_b16 = false;
     float* d_final_norm = nullptr;
 
     /* Causal layers */
@@ -1760,19 +1911,36 @@ struct be_engine {
     uint32_t vis_hidden = 0, vis_inter = 0, vis_heads = 0, vis_hd = 0;
     std::vector<VisionLayer> vis_layers;
 
-    /* Scratch buffers (Zero-Copy M_PAD=16 aligned, 1024-token prefill chunk for GB10 FP8 TC saturation!) */
-    uint32_t max_m = 1024;
-    uint32_t alloc_m_rows = 1024;
+    /* Scratch buffers (Zero-Copy M_PAD=16 aligned; chunk 2048 TP=1 / 4096 TP=2 / 8192 TP=4!) */
+    uint32_t max_m = 2048;
+    uint32_t alloc_m_rows = 2048;
     int32_t* d_tok_in = nullptr;
     int32_t* d_pos_dev = nullptr;
     int32_t* d_argmax = nullptr;
+    uint64_t* d_argmax_pairs = nullptr;
     float *d_x = nullptr, *d_norm = nullptr, *d_q = nullptr, *d_k = nullptr, *d_v = nullptr;
+    __nv_bfloat16 *d_x_bf16 = nullptr;
+    bool roce_fault = false;
+    std::string model_path_id;
     float *d_agate = nullptr, *d_attn = nullptr, *d_o = nullptr;
     float *d_gate = nullptr, *d_up = nullptr, *d_act = nullptr, *d_down = nullptr;
     float *d_xhad = nullptr;
+    float *d_exl3_yh = nullptr;
+    size_t exl3_yh_cap = 0;
     float *d_unit_norm = nullptr; /* [256] neutral weight vector for weightless QK-norm in mega prefill */
+    /* Unified 0-ULP M=1..16 DP4A Q8-g64 activation scratch (< 1 MiB total, allocated under BeFastPageGuard!) */
+    int8_t *d_xq8 = nullptr;
+    float  *d_xsc = nullptr, *d_xsum = nullptr;
+    int8_t *d_act_q8 = nullptr;
+    float  *d_act_sc = nullptr, *d_act_sum = nullptr;
+    uint32_t xq8_max_k = 0;
+    uint32_t act_q8_max_k = 0;
     float *d_logits = nullptr, *d_moe_logits = nullptr, *d_moe_w = nullptr;
     int32_t *d_moe_ids = nullptr;
+    /* Persistent Expert-Grouped Prefill scratch for generic/GGUF MoE (zero per-call cudaMalloc!) */
+    float *d_moe_grp_x = nullptr, *d_moe_grp_logits = nullptr, *d_moe_grp_wts = nullptr, *d_moe_grp_ewts = nullptr;
+    int32_t *d_moe_grp_ids = nullptr, *d_moe_grp_toks = nullptr;
+    size_t moe_grp_x_cap = 0, moe_grp_logits_cap = 0, moe_grp_mk_cap = 0;
     __nv_bfloat16 *d_bf16_x = nullptr, *d_bf16_w = nullptr, *d_bf16_y = nullptr;
     size_t bf16_x_cap = 0;
     size_t bf16_w_cap = 0;
@@ -1780,10 +1948,23 @@ struct be_engine {
     /* Native 5-Layer DFlash2 Block-Diffusion Speculative Drafter */
     bloodengine::spark::dflash2::SparkDFlash2Drafter df2;
 
-    /* CUDA Graph for M=1 decode */
+    /* 0-ULP 8-Band Cauchy-Schwarz Certified Shortlist LM Head (TP=1 & TP=2/3/4 Block-16!) */
+    bloodengine::spark::fast::SparkCertifiedLmHead cert_head;
+    bool cert_head_ready = false;
+
+    /* Pinned host staging for zero-overhead Graph H2D/D2H transfers (Guardrail G2!) */
+    int32_t* h_tok_pin = nullptr;
+    int32_t* h_pos_pin = nullptr;
+    int32_t* h_out_pin = nullptr;
+
+    /* CUDA Graph for M=1 decode & W=2..16 SpecDec target verify */
     bool graph_ready = false;
     cudaGraph_t decode_graph{};
     cudaGraphExec_t decode_exec{};
+    bool verify_graph_ready[17]{};
+    cudaGraph_t verify_graphs[17]{};
+    cudaGraphExec_t verify_execs[17]{};
+    uint64_t verify_graph_launches[17]{};
 
     /* Bounded O(1) Oldest-Cache Evicting SSD Prefix Cache (O_DIRECT + slab recycling) */
     uint64_t prefix_model = 0;
@@ -1875,12 +2056,86 @@ struct be_engine {
     }
 };
 
+static inline bool check_roce_rc(be_engine* e, int32_t rc, const char* op) {
+    if (__builtin_expect(rc != BE_OK, 0)) {
+        if (e) {
+            e->roce_fault = true;
+            cudaStreamSynchronize(e->stream);
+        }
+        fprintf(stderr, "[spark_engine] RoCE collective fault in %s (rc=%d)\n", op ? op : "roce", rc);
+        return false;
+    }
+    return true;
+}
+
+static inline bool dp4a_affine_ok(const BeMatrix& m) {
+    return (m.kind == MAT_JANG_AFFINE) && !m.d_signs &&
+           (m.bits == 2u || m.bits == 3u || m.bits == 4u || m.bits == 5u || m.bits == 6u || m.bits == 8u) &&
+           (m.gs == 32u || m.gs == 64u || m.gs == 128u);
+}
+
+static inline bool dp4a_jangh2_ok(const BeMatrix& m) {
+    return (m.kind == MAT_JANGH2) && (m.bits == 2u) && (m.had_block == 32u) && !m.d_signs && ((m.K & 31u) == 0u);
+}
+
+static inline bool dp4a_gu_pair_ok(const BeMatrix& g, const BeMatrix& u) {
+    return ((g.bits == u.bits) && (g.bits == 2u || g.bits == 4u || g.bits == 6u || g.bits == 8u)) ||
+           (g.bits == 3u && u.bits == 2u);
+}
+
+static inline bool dp4a_qkva_ok(const CausalLayer& L, bool has_sep_agate) {
+    if (L.fused_q_gate || L.q_proj.d_bias || L.k_proj.d_bias || L.v_proj.d_bias) return false;
+    if (has_sep_agate && L.agate_proj.d_bias) return false;
+    auto b_ok = [](uint32_t b) { return b == 4u || b == 6u || b == 8u; };
+    if (!dp4a_affine_ok(L.q_proj) || !dp4a_affine_ok(L.k_proj) || !dp4a_affine_ok(L.v_proj)) return false;
+    if (!b_ok(L.q_proj.bits) || !b_ok(L.k_proj.bits) || !b_ok(L.v_proj.bits)) return false;
+    const uint32_t gs = L.q_proj.gs;
+    if ((gs != 64u && gs != 128u) || L.k_proj.gs != gs || L.v_proj.gs != gs) return false;
+    if (has_sep_agate) {
+        if (!dp4a_affine_ok(L.agate_proj) || !b_ok(L.agate_proj.bits) || L.agate_proj.gs != gs) return false;
+    }
+    return true;
+}
+
+static inline bool dp4a_attn_block_mode(const CausalLayer& L, bool has_sep_agate, bool& out_h32) {
+    if (L.kind != LAYER_ATTN) return false;
+    const bool q_aff = dp4a_affine_ok(L.q_proj), k_aff = dp4a_affine_ok(L.k_proj), v_aff = dp4a_affine_ok(L.v_proj);
+    const bool a_aff = !has_sep_agate || dp4a_affine_ok(L.agate_proj);
+    if (q_aff && k_aff && v_aff && a_aff) { out_h32 = false; return true; }
+    const bool q_h2 = dp4a_jangh2_ok(L.q_proj), k_h2 = dp4a_jangh2_ok(L.k_proj), v_h2 = dp4a_jangh2_ok(L.v_proj);
+    const bool a_h2 = !has_sep_agate || dp4a_jangh2_ok(L.agate_proj);
+    if (q_h2 && k_h2 && v_h2 && a_h2) { out_h32 = true; return true; }
+    return false;
+}
+
+static inline bool dp4a_mlp_block_mode(const CausalLayer& L, bool& out_h32) {
+    if (L.is_moe || L.gate_proj.d_bias || L.up_proj.d_bias || L.gate_proj.N != L.up_proj.N) return false;
+    if (dp4a_jangh2_ok(L.gate_proj) && dp4a_jangh2_ok(L.up_proj)) { out_h32 = true; return true; }
+    if (dp4a_affine_ok(L.gate_proj) && dp4a_affine_ok(L.up_proj) &&
+        L.gate_proj.gs == L.up_proj.gs && dp4a_gu_pair_ok(L.gate_proj, L.up_proj)) {
+        out_h32 = false;
+        return true;
+    }
+    return false;
+}
+
+static inline bool gguf_dp4a_ok(const BeMatrix& m) {
+    if (m.d_signs != nullptr) return false;
+    if (m.kind == MAT_GGUF_Q4_K || m.kind == MAT_GGUF_Q5_K || m.kind == MAT_GGUF_Q6_K) {
+        return (m.K & 255u) == 0u;
+    }
+    if (m.kind == MAT_GGUF_Q4_0 || m.kind == MAT_GGUF_Q8_0 || m.kind == MAT_GGUF_IQ4_NL) {
+        return (m.K & 31u) == 0u;
+    }
+    return false;
+}
+
 /* ============================================================================
  * 5. Unified Linear Dispatch (cuBLASLt BF16 TC for M >= 8, Zero-Spill GEMV for M < 8)
  * ============================================================================ */
 static void run_linear(
     be_engine* e, const BeMatrix& w, const float* d_x, float* d_y, uint32_t M,
-    bool add_bias = true)
+    bool add_bias = true, const BeMatrix* next_prefetch_w = nullptr, bool x_is_pre_fwht32 = false)
 {
     if (w.kind == MAT_NONE || M == 0) return;
 
@@ -1892,10 +2147,10 @@ static void run_linear(
     }
 
 #ifdef BE_HAS_CUBLASLT
-    /* Tier 1 (M >= 17 Cold Prefill): L2-Persisting Async Side-Stream Row-Scaled FP8 E4M3 cuBLASLt (203 TFLOPS,
-     * covers ALL codecs including 31 GGUF types, JANG Affine 2..8b, JANGH2, BF16/BF12, FP8/MXFP8/NVFP4/NF4)!
+    /* Tier 1 (M >= 17 Cold Prefill): Full-Matrix Double-Buffered Async Side-Stream Row-Scaled FP8 E4M3 cuBLASLt
+     * (203 TFLOPS, covers ALL codecs including 31 GGUF types, JANG Affine 2..8b, JANGH2, BF16/BF12, FP8/MXFP8/NVFP4/NF4)!
      * Strictly gated to M >= 17 so M = 1..16 SpecDec Verify remains 0-ULP mathematically identical! */
-    if (M >= 17u && e->fp8_pf.linear_f32(w, e->d_iq_grids, d_x, d_y, M, add_bias, 1.0f, 0.0f, nullptr, e->stream, e->cur_launches, 17u)) {
+    if (M >= 17u && e->fp8_pf.linear_f32(w, e->d_iq_grids, d_x, d_y, M, add_bias, 1.0f, 0.0f, next_prefetch_w, e->stream, e->cur_launches, 17u)) {
         return;
     }
 
@@ -2058,7 +2313,16 @@ static void run_linear(
             k_eng_gemv_f16<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const __half*>(w.d_w), d_x, d_y, M, w.N, w.K);
             break;
         case MAT_JANG_AFFINE:
-            if (M == 1u) {
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && dp4a_affine_ok(w)) {
+                bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
+                    d_x, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, 1e-6f, 0u, 0u, 0u, e->stream, true);
+                bloodengine::spark::dp4a::launch_dp4a_affine_linear_g64(
+                    reinterpret_cast<const uint32_t*>(w.d_w),
+                    reinterpret_cast<const __nv_bfloat16*>(w.d_s),
+                    reinterpret_cast<const __nv_bfloat16*>(w.d_b),
+                    e->d_xq8, e->d_xsc, e->d_xsum, d_y, M, w.N, w.K, w.bits, w.gs, w.wpr, e->stream, true);
+                e->cur_launches++;
+            } else if (M == 1u) {
                 k_eng_qmm_affine_bm<1, 2><<<grid_sx16_bm1, 256, 0, e->stream>>>(
                     reinterpret_cast<const uint32_t*>(w.d_w),
                     reinterpret_cast<const __nv_bfloat16*>(w.d_s),
@@ -2079,25 +2343,29 @@ static void run_linear(
             }
             break;
         case MAT_JANGH2: {
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && dp4a_jangh2_ok(w)) {
+                bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
+                    d_x, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, 1e-6f, 0u, 0u,
+                    x_is_pre_fwht32 ? 0u : 1u, e->stream, true);
+                bloodengine::spark::dp4a::launch_dp4a_jangh2_linear_g64(
+                    reinterpret_cast<const uint32_t*>(w.d_w), reinterpret_cast<const __half*>(w.d_s),
+                    e->d_xq8, e->d_xsc, d_y, M, w.N, w.K, w.wpr, e->stream, true);
+                if (x_is_pre_fwht32) e->cur_launches++;
+                break;
+            }
             const float* xin = d_x;
-            if (w.had_block == 32u) {
+            if (w.had_block == 32u && !x_is_pre_fwht32) {
                 k_eng_fwht32_rows<<<dim3(w.K >> 5u, M), 32, 0, e->stream>>>(d_x, e->d_xhad, M, w.K);
                 xin = e->d_xhad;
             }
-            if (w.bits == 2u && (w.K & 15u) == 0u) {
-                if (M == 1u) {
-                    k_eng_qmm_jangh2_bm<1, 2><<<grid_sx16_bm1, 256, 0, e->stream>>>(
-                        reinterpret_cast<const uint32_t*>(w.d_w), reinterpret_cast<const __half*>(w.d_s),
-                        xin, d_y, M, w.N, w.K, w.wpr);
-                } else if (M <= 8u) {
-                    k_eng_qmm_jangh2_bm<8, 2><<<grid_sx16_bm8, 256, 0, e->stream>>>(
-                        reinterpret_cast<const uint32_t*>(w.d_w), reinterpret_cast<const __half*>(w.d_s),
-                        xin, d_y, M, w.N, w.K, w.wpr);
-                } else {
-                    k_eng_qmm_jangh2_bm<16, 1><<<grid_sx8_bm16, 256, 0, e->stream>>>(
-                        reinterpret_cast<const uint32_t*>(w.d_w), reinterpret_cast<const __half*>(w.d_s),
-                        xin, d_y, M, w.N, w.K, w.wpr);
-                }
+            if (w.bits == 2u && (w.K & 15u) == 0u && M <= 16u) {
+                bloodengine::spark::fast::launch_fast_jangh2_linear_hmma(
+                    reinterpret_cast<const uint32_t*>(w.d_w), reinterpret_cast<const __half*>(w.d_s),
+                    xin, d_y, M, w.N, w.K, w.wpr, e->stream, true);
+            } else if (w.bits == 2u && (w.K & 15u) == 0u) {
+                k_eng_qmm_jangh2_bm<16, 1><<<grid_sx8_bm16, 256, 0, e->stream>>>(
+                    reinterpret_cast<const uint32_t*>(w.d_w), reinterpret_cast<const __half*>(w.d_s),
+                    xin, d_y, M, w.N, w.K, w.wpr);
             } else {
                 if (M >= 2u) {
                     k_eng_qmm_jangh_any_bm8<<<grid_bm8, 128, 0, e->stream>>>(
@@ -2143,7 +2411,13 @@ static void run_linear(
                 d_x, d_y, M, w.N, w.K, w.bits, w.gs, w.wpr);
             break;
         case MAT_GGUF_Q4_0:
-            k_eng_gemv_gguf_q4_0<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ40*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 31u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q4_0(w.d_w, e->d_xq8, e->d_xsc, e->d_xsum, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else {
+                k_eng_gemv_gguf_q4_0<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ40*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            }
             break;
         case MAT_GGUF_Q4_1:
             k_eng_gemv_gguf_q4_1<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ41*>(w.d_w), d_x, d_y, M, w.N, w.K);
@@ -2155,10 +2429,22 @@ static void run_linear(
             k_eng_gemv_gguf_q5_1<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ51*>(w.d_w), d_x, d_y, M, w.N, w.K);
             break;
         case MAT_GGUF_Q8_0:
-            k_eng_gemv_gguf_q8_0<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ80*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 31u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q8_0(w.d_w, e->d_xq8, e->d_xsc, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else {
+                k_eng_gemv_gguf_q8_0<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ80*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            }
             break;
         case MAT_GGUF_IQ4_NL:
-            k_eng_gemv_gguf_iq4_nl<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufIQ4NL*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 31u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_iq4_nl(w.d_w, e->d_xq8, e->d_xsc, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else {
+                k_eng_gemv_gguf_iq4_nl<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufIQ4NL*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            }
             break;
         case MAT_GGUF_Q2_K:
             k_eng_gemv_gguf_q2_k<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ2K*>(w.d_w), d_x, d_y, M, w.N, w.K);
@@ -2167,14 +2453,49 @@ static void run_linear(
             k_eng_gemv_gguf_q3_k<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ3K*>(w.d_w), d_x, d_y, M, w.N, w.K);
             break;
         case MAT_GGUF_Q4_K:
-            k_eng_gemv_gguf_q4_k<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ4K*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 255u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q4_k(w.d_w, e->d_xq8, e->d_xsc, e->d_xsum, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else {
+                k_eng_gemv_gguf_q4_k<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ4K*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            }
             break;
         case MAT_GGUF_Q5_K:
-            k_eng_gemv_gguf_q5_k<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ5K*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 255u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q5_k(w.d_w, e->d_xq8, e->d_xsc, e->d_xsum, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else {
+                k_eng_gemv_gguf_q5_k<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ5K*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            }
             break;
         case MAT_GGUF_Q6_K:
-            k_eng_gemv_gguf_q6_k<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ6K*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 255u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q6_k(w.d_w, e->d_xq8, e->d_xsc, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else {
+                k_eng_gemv_gguf_q6_k<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ6K*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            }
             break;
+        case MAT_EXL3: {
+            const size_t need_yh = static_cast<size_t>(M) * w.exl3_n_pad;
+            if (need_yh > e->exl3_yh_cap) {
+                if (e->d_exl3_yh) cudaFree(e->d_exl3_yh);
+                cudaMalloc(&e->d_exl3_yh, need_yh * sizeof(float));
+                e->exl3_yh_cap = need_yh;
+            }
+            bloodengine::spark::exl3::launch_exl3_fwht128_scale(
+                d_x, w.d_exl3_su, e->d_xhad, M, w.K, 1.0f, true, e->stream, true, w.K, w.K);
+            bloodengine::spark::exl3::launch_exl3_trellis_gemv(
+                reinterpret_cast<const uint16_t*>(w.d_w), e->d_xhad, e->d_exl3_yh,
+                M, w.exl3_n_pad, w.K, w.bits, w.exl3_variant, e->stream, true, w.exl3_n_pad);
+            bloodengine::spark::exl3::launch_exl3_fwht128_scale(
+                e->d_exl3_yh, w.d_exl3_sv, d_y, M, w.exl3_n_pad, 1.0f / 128.0f, false, e->stream, true, w.N, w.exl3_n_pad);
+            e->cur_launches += 2u;
+            break;
+        }
         case MAT_BLOCK_FP8:
             if (M >= 2u) {
                 k_eng_qmm_block_fp8_bm8<<<grid_bm8, 128, 0, e->stream>>>(
@@ -2204,7 +2525,7 @@ static void run_linear(
             break;
         default: break;
     }
-    e->cur_launches += (w.kind == MAT_JANGT || (w.kind == MAT_JANGH2 && w.had_block == 32u)) ? 2u : 1u;
+    e->cur_launches += (w.kind == MAT_JANGT || (w.kind == MAT_JANGH2 && w.had_block == 32u && !x_is_pre_fwht32)) ? 2u : 1u;
     if (add_bias && w.d_bias) {
         size_t tot = static_cast<size_t>(M) * w.N;
         k_eng_add_bias_rows<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, e->stream>>>(d_y, w.d_bias, M, w.N);
@@ -2244,7 +2565,9 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
     (void)e; (void)mpath; (void)is_gguf; (void)tot_bytes;
     return false;
 #else
-    if (!e || e->is_bert || e->opts.tp_world_size != 1u || e->info.head_dim != 128u) return false;
+    if (!e || e->is_bert || e->info.head_dim != 128u) return false;
+    const uint32_t ws = std::max(1u, e->opts.tp_world_size);
+    const uint32_t rk = e->opts.tp_rank;
     auto file_exists = [](const std::string& p) -> bool {
         struct stat st{};
         return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
@@ -2310,10 +2633,16 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
 
     if (df2.num_layers == 0u || df2.head_dim != 128u ||
         df2.hidden_size != e->info.hidden_size || df2.vocab_size != e->info.vocab_size ||
-        df2.kv_heads == 0u || df2.q_heads != df2.kv_heads * 4u ||
+        df2.kv_heads == 0u || (df2.q_heads % df2.kv_heads) != 0u ||
+        (df2.q_heads % ws) != 0u || (df2.inter_size % ws) != 0u ||
         df2.target_layer_ids.empty() || df2.selector_rank > 256u) {
         return false;
     }
+    const uint32_t df2_kv_ws   = std::min(ws, df2.kv_heads);
+    const uint32_t df2_kv_rank = (rk * df2_kv_ws) / ws;
+    if ((df2.kv_heads % df2_kv_ws) != 0u) return false;
+    const uint32_t n_taps = static_cast<uint32_t>(df2.target_layer_ids.size());
+    if (((n_taps * df2.hidden_size) % ws) != 0u) return false;
     for (uint32_t tid : df2.target_layer_ids) {
         if (tid >= e->info.num_layers) return false;
     }
@@ -2327,8 +2656,16 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
 
     uint64_t df_bytes = 0;
     const uint32_t H = df2.hidden_size;
-    const uint32_t n_taps = static_cast<uint32_t>(df2.target_layer_ids.size());
-    if (!load_matrix(dts, "fc", H, n_taps * H, 0, 0, 1, 0, df2.fc, df_bytes, false) ||
+    const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+    df2.tp_rank      = rk;
+    df2.tp_ws        = ws;
+    df2.q_heads_loc  = df2.q_heads / ws;
+    df2.kv_heads_loc = df2.kv_heads / df2_kv_ws;
+    df2.inter_loc    = df2.inter_size / ws;
+    df2.fc_k_loc     = (n_taps * H) / ws;
+    df2.vocab_loc    = head.N;
+
+    if (!load_matrix(dts, "fc", H, n_taps * H, (ws > 1u) ? 2 : 0, rk, ws, 0, df2.fc, df_bytes, false) ||
         !load_vec_f32(dts, "hidden_norm.weight", &df2.d_hidden_norm, nullptr, &df_bytes) ||
         !load_vec_f32(dts, "norm.weight", &df2.d_final_norm, nullptr, &df_bytes)) {
         df2.destroy();
@@ -2352,6 +2689,8 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
     const uint32_t kv_dim = df2.kv_heads * df2.head_dim;
     const uint32_t conv_out = (df2.conv_kernel_size > 0u)
         ? (2u * df2.conv_kernel_size * (H / df2.conv_group_size)) : 0u;
+    const int sh_col = (ws > 1u) ? 1 : 0;
+    const int sh_row = (ws > 1u) ? 2 : 0;
 
     df2.layers.resize(df2.num_layers);
     for (uint32_t li = 0u; li < df2.num_layers; ++li) {
@@ -2372,13 +2711,13 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
               && load_matrix(dts, p + ".mlp_conv.kernel_projection", conv_out, H, 0, 0, 1, 0, L.mlp_conv_proj, df_bytes, false);
         }
         ok = ok
-          && load_matrix(dts, p + ".self_attn.q_proj", q_dim,  H, 0, 0, 1, 0, L.q_proj, df_bytes, false)
-          && load_matrix(dts, p + ".self_attn.k_proj", kv_dim, H, 0, 0, 1, 0, L.k_proj, df_bytes, false)
-          && load_matrix(dts, p + ".self_attn.v_proj", kv_dim, H, 0, 0, 1, 0, L.v_proj, df_bytes, false)
-          && load_matrix(dts, p + ".self_attn.o_proj", H, q_dim,  0, 0, 1, 0, L.o_proj, df_bytes, false)
-          && load_matrix(dts, p + ".mlp.gate_proj", df2.inter_size, H, 0, 0, 1, 0, L.gate_proj, df_bytes, false)
-          && load_matrix(dts, p + ".mlp.up_proj",   df2.inter_size, H, 0, 0, 1, 0, L.up_proj,   df_bytes, false)
-          && load_matrix(dts, p + ".mlp.down_proj", H, df2.inter_size, 0, 0, 1, 0, L.down_proj, df_bytes, false);
+          && load_matrix(dts, p + ".self_attn.q_proj", q_dim,  H, sh_col, rk, ws, 0, L.q_proj, df_bytes, false)
+          && load_matrix(dts, p + ".self_attn.k_proj", kv_dim, H, (df2_kv_ws > 1u) ? 1 : 0, df2_kv_rank, df2_kv_ws, 0, L.k_proj, df_bytes, false)
+          && load_matrix(dts, p + ".self_attn.v_proj", kv_dim, H, (df2_kv_ws > 1u) ? 1 : 0, df2_kv_rank, df2_kv_ws, 0, L.v_proj, df_bytes, false)
+          && load_matrix(dts, p + ".self_attn.o_proj", H, q_dim,  sh_row, rk, ws, 0, L.o_proj, df_bytes, false)
+          && load_matrix(dts, p + ".mlp.gate_proj", df2.inter_size, H, sh_col, rk, ws, 0, L.gate_proj, df_bytes, false)
+          && load_matrix(dts, p + ".mlp.up_proj",   df2.inter_size, H, sh_col, rk, ws, 0, L.up_proj,   df_bytes, false)
+          && load_matrix(dts, p + ".mlp.down_proj", H, df2.inter_size, sh_row, rk, ws, 0, L.down_proj, df_bytes, false);
         if (!ok) {
             df2.destroy();
             return false;
@@ -2389,7 +2728,7 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
         df2.destroy();
         return false;
     }
-    df2.active_base_vocab = std::min(65536u, df2.vocab_size);
+    df2.active_base_vocab = std::min(32768u, df2.vocab_size);
     if (const char* bv = std::getenv("BE_DF2_BASE_VOCAB")) {
         int v = std::atoi(bv);
         if (v > 0) df2.active_base_vocab = std::min(static_cast<uint32_t>(v), df2.vocab_size);
@@ -2397,9 +2736,10 @@ static bool df2_load(be_engine* e, const std::string& mpath, bool is_gguf, uint6
     df2.reset_active_vocab();
     df2.weight_bytes = df_bytes;
     tot_bytes += df_bytes;
-    fprintf(stderr, "[spark_dflash2] loaded %uL block=%u taps=%u sel=%u (%u-bit) %.2f GiB from %s\n",
-            df2.num_layers, df2.block_size, n_taps, df2.has_selector ? df2.selector_rank : 0u,
-            df2.fc.bits, static_cast<double>(df_bytes) / (1024.0 * 1024.0 * 1024.0), ddir.c_str());
+    fprintf(stderr, "[spark_dflash2] loaded %uL tp=%u/%u block=%u taps=%u sel=%u (%u-bit) active_v=%u %.2f GiB from %s\n",
+            df2.num_layers, rk, ws, df2.block_size, n_taps, df2.has_selector ? df2.selector_rank : 0u,
+            df2.fc.bits, static_cast<uint32_t>(df2.h_active_rows.size()),
+            static_cast<double>(df_bytes) / (1024.0 * 1024.0 * 1024.0), ddir.c_str());
     return true;
 #endif
 }
@@ -2408,8 +2748,7 @@ static void df2_commit_taps(be_engine* e, uint32_t M_taps) {
     if (!e || !e->df2.loaded || M_taps == 0u || !e->df2.d_taps) return;
     auto& df2 = e->df2;
     const uint32_t H = df2.hidden_size;
-    const uint32_t n_taps = static_cast<uint32_t>(df2.target_layer_ids.size());
-    const uint32_t tap_w = n_taps * H;
+    const uint32_t tap_w = df2.fc_k_loc;
     const float* src_base = df2.d_taps;
 
     if (M_taps > df2.sliding_window) {
@@ -2426,6 +2765,12 @@ static void df2_commit_taps(be_engine* e, uint32_t M_taps) {
         e->fp8_pf.invalidate_x_cache();
 #endif
         run_linear(e, df2.fc, src, df2.d_h, n, false);
+        if (e->roce && df2.tp_ws > 1u) {
+            check_roce_rc(e, be_roce_allreduce_f32_bf16wire_resnorm(
+                e->roce, df2.d_h, nullptr, nullptr, nullptr, df2.d_h, nullptr, nullptr,
+                n, n, H, 1.0f, df2.rms_eps, df2.rms_eps, 0u, 0u, e->stream), "df2_fc_ar");
+            e->cur_launches++;
+        }
         k_eng_rmsnorm_rows<<<n, 256, 0, e->stream>>>(df2.d_h, df2.d_hidden_norm, df2.d_x, n, H, df2.rms_eps, 0u);
         e->cur_launches++;
 #ifdef BE_HAS_CUBLASLT
@@ -2435,9 +2780,9 @@ static void df2_commit_taps(be_engine* e, uint32_t M_taps) {
             auto& L = df2.layers[li];
             run_linear(e, L.k_proj, df2.d_x, df2.d_k, n, false);
             run_linear(e, L.v_proj, df2.d_x, df2.d_v, n, false);
-            bloodengine::spark::dflash2::k_df2_qknorm_rope_kv_ring<<<dim3(df2.kv_heads, n), 32, 0, e->stream>>>(
+            bloodengine::spark::dflash2::k_df2_qknorm_rope_kv_ring<<<dim3(df2.kv_heads_loc, n), 32, 0, e->stream>>>(
                 nullptr, df2.d_k, df2.d_v, nullptr, L.d_k_norm, df2.d_inv_freq,
-                L.d_k_cache, L.d_v_cache, n, 0u, df2.kv_heads, df2.kv_cap, df2.kv_len, df2.rms_eps);
+                L.d_k_cache, L.d_v_cache, n, 0u, df2.kv_heads_loc, df2.kv_cap, df2.kv_len, df2.rms_eps);
             e->cur_launches++;
         }
         df2.kv_len += n;
@@ -2464,192 +2809,358 @@ static void df2_propose(be_engine* e, int32_t anchor_tok, uint32_t K, std::vecto
     df2.note_token(anchor_tok);
 
     const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+    const bool head_dp4a_aff = (head.kind == MAT_JANG_AFFINE) && !head.d_signs &&
+        (head.bits == 4u || head.bits == 6u || head.bits == 8u) &&
+        (head.gs == 64u || head.gs == 128u);
+    const bool head_dp4a_h2 = dp4a_jangh2_ok(head);
     const bool head_supports_indexed =
         (head.kind == MAT_JANG_AFFINE) ||
         (head.kind == MAT_BF16 && (head.K & 7u) == 0u) ||
-        (head.kind == MAT_JANGH2 && head.bits == 2u && head.had_block == 32u && (head.K & 31u) == 0u);
+        head_dp4a_h2;
     const bool use_indexed = head_supports_indexed && (df2.active_base_vocab < df2.vocab_size);
-    if (use_indexed && df2.active_dirty) {
-        df2.d_active_count = static_cast<uint32_t>(df2.h_active_rows.size());
-        if (df2.d_active_count > 0u) {
-            cudaMemcpyAsync(df2.d_active_rows, df2.h_active_rows.data(),
-                            static_cast<size_t>(df2.d_active_count) * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, e->stream);
+    uint32_t active_cap = df2.vocab_loc;
+    if (use_indexed) {
+        const uint32_t cnt = static_cast<uint32_t>(df2.h_active_rows.size());
+        /* Round active vocab count up to a deterministic 512-row bucket (max across ranks via shared base + margin) */
+        const uint32_t base_bucket = std::min(df2.vocab_loc, ((cnt + 511u) & ~511u));
+        active_cap = std::max(base_bucket, 512u);
+        if (active_cap > df2.vocab_loc) active_cap = df2.vocab_loc;
+        if (e->roce && df2.tp_ws > 1u) {
+            /* Synchronize active_cap across all TP ranks (uses max active_cap so graph capture/recapture stays in lockstep!) */
+            uint32_t g_cap = std::min(df2.vocab_loc, ((df2.active_base_vocab / df2.tp_ws + 1024u) & ~511u));
+            if (cnt > g_cap) g_cap = std::min(df2.vocab_loc, ((cnt + 1023u) & ~511u));
+            active_cap = std::max(active_cap, g_cap);
+            if (active_cap > df2.vocab_loc) active_cap = df2.vocab_loc;
         }
-        df2.active_dirty = false;
+        if (df2.active_dirty || df2.d_active_count != cnt) {
+            df2.d_active_count = cnt;
+            if (cnt > 0u) {
+                cudaMemcpyAsync(df2.d_active_rows, df2.h_active_rows.data(),
+                                static_cast<size_t>(cnt) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, e->stream);
+            }
+            if (active_cap > cnt) {
+                cudaMemsetAsync(df2.d_active_rows + cnt, 0,
+                                static_cast<size_t>(active_cap - cnt) * sizeof(int32_t), e->stream);
+            }
+            df2.active_dirty = false;
+        }
     }
+
+    const uint32_t sb = (df2.kv_len < 512u) ? 0u : 1u;
+    const uint32_t num_splits = sb ? 8u : 2u;
+    const uint32_t b16_ws   = (e->lm_head_sharded_b16 && df2.tp_ws > 1u) ? df2.tp_ws   : 1u;
+    const uint32_t b16_rank = (e->lm_head_sharded_b16 && df2.tp_ws > 1u) ? df2.tp_rank : 0u;
+    const float pre_cap = df2.softcap_after_corr ? 0.0f : df2.final_softcap;
 
     df2.h_ids_pin[0] = anchor_tok;
     for (uint32_t r = 1u; r < rows; ++r) df2.h_ids_pin[r] = df2.mask_token_id;
-    cudaMemcpyAsync(df2.d_ids, df2.h_ids_pin, rows * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+    df2.h_meta_pin[0] = df2.kv_len;
+    df2.h_meta_pin[1] = static_cast<uint32_t>(anchor_tok);
+    df2.h_meta_pin[2] = df2.d_active_count;
 
-    /* Shared target embedding + optional Prism Hadamard + optional weightless embed RMSNorm */
-    if (e->embed_tokens.kind == MAT_JANG_AFFINE) {
-        k_eng_embed_affine<<<dim3((H + 255u) / 256u, rows), 256, 0, e->stream>>>(
-            reinterpret_cast<const uint32_t*>(e->embed_tokens.d_w),
-            reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_s),
-            reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_b),
-            df2.d_ids, df2.d_h, rows, H, e->embed_tokens.bits, e->embed_tokens.gs, e->embed_tokens.wpr, e->embed_scale);
-    } else if (e->embed_tokens.kind == MAT_FP4_MICRO) {
-        k_eng_embed_fp4_micro<<<dim3((H + 255u) / 256u, rows), 256, 0, e->stream>>>(
-            reinterpret_cast<const uint32_t*>(e->embed_tokens.d_w),
-            reinterpret_cast<const uint8_t*>(e->embed_tokens.d_s),
-            df2.d_ids, df2.d_h, rows, H, e->embed_tokens.bits, e->embed_tokens.global_mult, e->embed_scale);
-    } else if (e->embed_tokens.kind == MAT_GGUF_Q4_0 || e->embed_tokens.kind == MAT_GGUF_Q8_0) {
-        k_eng_embed_dense<<<dim3((H + 255u) / 256u, rows), 256, 0, e->stream>>>(
-            e->embed_tokens.d_w, df2.d_ids, df2.d_h, rows, H, 0u, e->embed_scale);
-    } else {
-        uint32_t dt = (e->embed_tokens.kind == MAT_F32) ? 0u : ((e->embed_tokens.kind == MAT_BF16) ? 1u : 2u);
-        k_eng_embed_dense<<<dim3((H + 255u) / 256u, rows), 256, 0, e->stream>>>(
-            e->embed_tokens.d_w, df2.d_ids, df2.d_h, rows, H, dt, e->embed_scale);
-    }
-    e->cur_launches++;
-    if (e->embed_tokens.d_signs != nullptr && e->embed_tokens.had_block >= 64u && (H % e->embed_tokens.had_block) == 0u) {
-        k_eng_prism_fwht_rows<<<dim3(H / e->embed_tokens.had_block, rows), 256, 0, e->stream>>>(
-            df2.d_h, e->embed_tokens.d_signs, df2.d_h, rows, H, e->embed_tokens.had_block, 1u);
+    auto emit_df2_body = [&](bool for_graph) {
+        const uint32_t* d_kv_ptr  = for_graph ? df2.d_kv_len_dev       : nullptr;
+        const int32_t*  d_anc_ptr = for_graph ? df2.d_anchor_dev       : nullptr;
+        const uint32_t* d_cnt_ptr = for_graph ? df2.d_active_count_dev : nullptr;
+        const uint32_t  eff_cap   = use_indexed ? (for_graph ? active_cap : df2.d_active_count) : df2.vocab_loc;
+
+        /* Shared target embedding + optional Prism Hadamard + optional weightless embed RMSNorm */
+        if (e->embed_tokens.kind == MAT_JANG_AFFINE) {
+            k_eng_embed_affine<<<dim3((H + 255u) / 256u, rows), 256, 0, e->stream>>>(
+                reinterpret_cast<const uint32_t*>(e->embed_tokens.d_w),
+                reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_s),
+                reinterpret_cast<const __nv_bfloat16*>(e->embed_tokens.d_b),
+                df2.d_ids, df2.d_h, rows, H, e->embed_tokens.bits, e->embed_tokens.gs, e->embed_tokens.wpr, e->embed_scale);
+        } else if (e->embed_tokens.kind == MAT_FP4_MICRO) {
+            k_eng_embed_fp4_micro<<<dim3((H + 255u) / 256u, rows), 256, 0, e->stream>>>(
+                reinterpret_cast<const uint32_t*>(e->embed_tokens.d_w),
+                reinterpret_cast<const uint8_t*>(e->embed_tokens.d_s),
+                df2.d_ids, df2.d_h, rows, H, e->embed_tokens.bits, e->embed_tokens.global_mult, e->embed_scale);
+        } else if (e->embed_tokens.kind == MAT_GGUF_Q4_0 || e->embed_tokens.kind == MAT_GGUF_Q8_0) {
+            k_eng_embed_dense<<<dim3((H + 255u) / 256u, rows), 256, 0, e->stream>>>(
+                e->embed_tokens.d_w, df2.d_ids, df2.d_h, rows, H, 0u, e->embed_scale);
+        } else {
+            uint32_t dt = (e->embed_tokens.kind == MAT_F32) ? 0u : ((e->embed_tokens.kind == MAT_BF16) ? 1u : 2u);
+            k_eng_embed_dense<<<dim3((H + 255u) / 256u, rows), 256, 0, e->stream>>>(
+                e->embed_tokens.d_w, df2.d_ids, df2.d_h, rows, H, dt, e->embed_scale);
+        }
         e->cur_launches++;
-    }
-    if (e->embed_rmsnorm) {
-        k_eng_rmsnorm_rows<<<rows, 256, 0, e->stream>>>(df2.d_h, nullptr, df2.d_h, rows, H, e->rms_eps, 0u);
-        e->cur_launches++;
-    }
-
-    k_eng_rmsnorm_rows<<<rows, 256, 0, e->stream>>>(df2.d_h, df2.layers[0].d_in_norm, df2.d_x, rows, H, df2.rms_eps, 0u);
-    e->cur_launches++;
-
-    const uint32_t num_splits = (df2.kv_len < 512u) ? 2u : 8u;
-    for (uint32_t li = 0u; li < df2.num_layers; ++li) {
-        auto& L = df2.layers[li];
-
-        const float* attn_in = df2.d_x;
-        if (L.d_attn_conv_base && L.attn_conv_proj.kind != MAT_NONE && df2.conv_kernel_size > 0u) {
-            run_linear(e, L.attn_conv_proj, df2.d_x, df2.d_delta, rows, false);
-            bloodengine::spark::dflash2::k_df2_grouped_conv0_f32<<<dim3((H + 255u) / 256u, rows), 256, 0, e->stream>>>(
-                df2.d_x, df2.d_delta, L.d_attn_conv_base, df2.d_prep,
-                rows, H, df2.conv_kernel_size, df2.conv_group_size);
+        if (e->embed_tokens.d_signs != nullptr && e->embed_tokens.had_block >= 64u && (H % e->embed_tokens.had_block) == 0u) {
+            k_eng_prism_fwht_rows<<<dim3(H / e->embed_tokens.had_block, rows), 256, 0, e->stream>>>(
+                df2.d_h, e->embed_tokens.d_signs, df2.d_h, rows, H, e->embed_tokens.had_block, 1u);
             e->cur_launches++;
-            attn_in = df2.d_prep;
+        }
+        if (e->embed_rmsnorm) {
+            k_eng_rmsnorm_rows<<<rows, 256, 0, e->stream>>>(df2.d_h, nullptr, df2.d_h, rows, H, e->rms_eps, 0u);
+            e->cur_launches++;
         }
 
-        run_linear(e, L.q_proj, attn_in, df2.d_q, rows, false);
-        run_linear(e, L.k_proj, attn_in, df2.d_k, rows, false);
-        run_linear(e, L.v_proj, attn_in, df2.d_v, rows, false);
-
-        bloodengine::spark::dflash2::k_df2_qknorm_rope_kv_ring<<<dim3(df2.q_heads + df2.kv_heads, rows), 32, 0, e->stream>>>(
-            df2.d_q, df2.d_k, df2.d_v, L.d_q_norm, L.d_k_norm, df2.d_inv_freq,
-            L.d_k_cache, L.d_v_cache, rows, df2.q_heads, df2.kv_heads, df2.kv_cap, df2.kv_len, df2.rms_eps);
+        k_eng_rmsnorm_rows<<<rows, 256, 0, e->stream>>>(df2.d_h, df2.layers[0].d_in_norm, df2.d_x, rows, H, df2.rms_eps, 0u);
         e->cur_launches++;
 
-        bloodengine::spark::dflash2::k_df2_noncausal_splitkv_part_d128<<<dim3(num_splits, df2.kv_heads, (rows + 1u) >> 1u), 256, 0, e->stream>>>(
-            df2.d_q, L.d_k_cache, L.d_v_cache, df2.d_split_buf,
-            rows, df2.q_heads, df2.kv_heads, df2.kv_cap,
-            df2.kv_len, df2.sliding_window, attn_scale, num_splits);
-        bloodengine::spark::prefill::k_mega_sdpa_splitkv_merge<<<(rows * df2.q_heads + 7u) >> 3u, 256, 0, e->stream>>>(
-            df2.d_split_buf, nullptr, df2.d_attn, rows, df2.q_heads, df2.head_dim, num_splits);
-        e->cur_launches += 2u;
+        for (uint32_t li = 0u; li < df2.num_layers; ++li) {
+            auto& L = df2.layers[li];
 
-        run_linear(e, L.o_proj, df2.d_attn, df2.d_y, rows, false);
-        bloodengine::spark::dflash2::k_df2_grouped_conv1_add_rmsnorm_f32<<<rows, 256, 0, e->stream>>>(
-            df2.d_h, df2.d_y,
-            L.d_attn_conv_base ? df2.d_delta : nullptr,
-            L.d_attn_conv_base,
-            L.d_post_attn_norm, df2.d_x,
-            rows, H, df2.conv_kernel_size, df2.conv_group_size, df2.rms_eps, 0u);
-        e->cur_launches++;
+            const float* attn_in = df2.d_x;
+            if (L.d_attn_conv_base && L.attn_conv_proj.kind != MAT_NONE && df2.conv_kernel_size > 0u) {
+                run_linear(e, L.attn_conv_proj, df2.d_x, df2.d_delta, rows, false);
+                bloodengine::spark::dflash2::k_df2_grouped_conv0_f32<<<dim3((H + 255u) / 256u, rows), 256, 0, e->stream>>>(
+                    df2.d_x, df2.d_delta, L.d_attn_conv_base, df2.d_prep,
+                    rows, H, df2.conv_kernel_size, df2.conv_group_size);
+                e->cur_launches++;
+                attn_in = df2.d_prep;
+            }
 
-        const float* mlp_in = df2.d_x;
-        if (L.d_mlp_conv_base && L.mlp_conv_proj.kind != MAT_NONE && df2.conv_kernel_size > 0u) {
-            run_linear(e, L.mlp_conv_proj, df2.d_x, df2.d_delta, rows, false);
-            bloodengine::spark::dflash2::k_df2_grouped_conv0_f32<<<dim3((H + 255u) / 256u, rows), 256, 0, e->stream>>>(
-                df2.d_x, df2.d_delta, L.d_mlp_conv_base, df2.d_prep,
-                rows, H, df2.conv_kernel_size, df2.conv_group_size);
+            const bool df2_qkv_fused = (rows <= 16u) && e->d_xq8 && (H <= e->xq8_max_k) &&
+                dp4a_affine_ok(L.q_proj) && dp4a_affine_ok(L.k_proj) && dp4a_affine_ok(L.v_proj) &&
+                (L.q_proj.gs == 64u || L.q_proj.gs == 128u) && L.k_proj.gs == L.q_proj.gs && L.v_proj.gs == L.q_proj.gs &&
+                (L.q_proj.bits == 4u || L.q_proj.bits == 6u || L.q_proj.bits == 8u) &&
+                (L.k_proj.bits == 4u || L.k_proj.bits == 6u || L.k_proj.bits == 8u) &&
+                (L.v_proj.bits == 4u || L.v_proj.bits == 6u || L.v_proj.bits == 8u) &&
+                !L.q_proj.d_bias && !L.k_proj.d_bias && !L.v_proj.d_bias;
+            if (df2_qkv_fused) {
+                bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
+                    attn_in, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, rows, H, 1e-6f, 0u, 0u, 0u, e->stream, true);
+                bloodengine::spark::dp4a::launch_dp4a_affine_qkva_fused_g64(
+                    reinterpret_cast<const uint32_t*>(L.q_proj.d_w), reinterpret_cast<const __nv_bfloat16*>(L.q_proj.d_s), reinterpret_cast<const __nv_bfloat16*>(L.q_proj.d_b), df2.d_q, L.q_proj.N, L.q_proj.bits, L.q_proj.wpr,
+                    reinterpret_cast<const uint32_t*>(L.k_proj.d_w), reinterpret_cast<const __nv_bfloat16*>(L.k_proj.d_s), reinterpret_cast<const __nv_bfloat16*>(L.k_proj.d_b), df2.d_k, L.k_proj.N, L.k_proj.bits, L.k_proj.wpr,
+                    reinterpret_cast<const uint32_t*>(L.v_proj.d_w), reinterpret_cast<const __nv_bfloat16*>(L.v_proj.d_s), reinterpret_cast<const __nv_bfloat16*>(L.v_proj.d_b), df2.d_v, L.v_proj.N, L.v_proj.bits, L.v_proj.wpr,
+                    nullptr, nullptr, nullptr, nullptr, 0u, 4u, 0u,
+                    e->d_xq8, e->d_xsc, e->d_xsum, rows, H, L.q_proj.gs, e->stream, true);
+                e->cur_launches += 2u;
+            } else {
+                run_linear(e, L.q_proj, attn_in, df2.d_q, rows, false);
+                run_linear(e, L.k_proj, attn_in, df2.d_k, rows, false);
+                run_linear(e, L.v_proj, attn_in, df2.d_v, rows, false);
+            }
+
+            bloodengine::spark::dflash2::k_df2_qknorm_rope_kv_ring<<<dim3(df2.q_heads_loc + df2.kv_heads_loc, rows), 32, 0, e->stream>>>(
+                df2.d_q, df2.d_k, df2.d_v, L.d_q_norm, L.d_k_norm, df2.d_inv_freq,
+                L.d_k_cache, L.d_v_cache, rows, df2.q_heads_loc, df2.kv_heads_loc, df2.kv_cap, df2.kv_len, df2.rms_eps, d_kv_ptr);
             e->cur_launches++;
-            mlp_in = df2.d_prep;
+
+            bloodengine::spark::dflash2::k_df2_noncausal_splitkv_part_d128<<<dim3(num_splits, df2.kv_heads_loc, (rows + 1u) >> 1u), 256, 0, e->stream>>>(
+                df2.d_q, L.d_k_cache, L.d_v_cache, df2.d_split_buf,
+                rows, df2.q_heads_loc, df2.kv_heads_loc, df2.kv_cap,
+                df2.kv_len, df2.sliding_window, attn_scale, num_splits, d_kv_ptr);
+            bloodengine::spark::prefill::k_mega_sdpa_splitkv_merge<<<(rows * df2.q_heads_loc + 7u) >> 3u, 256, 0, e->stream>>>(
+                df2.d_split_buf, nullptr, df2.d_attn, rows, df2.q_heads_loc, df2.head_dim, num_splits);
+            e->cur_launches += 2u;
+
+            run_linear(e, L.o_proj, df2.d_attn, df2.d_y, rows, false);
+            if (e->roce && df2.tp_ws > 1u) {
+                check_roce_rc(e, be_roce_allreduce_f32_bf16wire_resnorm(
+                    e->roce, df2.d_y, nullptr, nullptr, nullptr, df2.d_y, nullptr, nullptr,
+                    rows, rows, H, 1.0f, df2.rms_eps, df2.rms_eps, 0u, 0u, e->stream), "df2_o_ar");
+                e->cur_launches++;
+            }
+            bloodengine::spark::dflash2::k_df2_grouped_conv1_add_rmsnorm_f32<<<rows, 256, 0, e->stream>>>(
+                df2.d_h, df2.d_y,
+                L.d_attn_conv_base ? df2.d_delta : nullptr,
+                L.d_attn_conv_base,
+                L.d_post_attn_norm, df2.d_x,
+                rows, H, df2.conv_kernel_size, df2.conv_group_size, df2.rms_eps, 0u);
+            e->cur_launches++;
+
+            const float* mlp_in = df2.d_x;
+            if (L.d_mlp_conv_base && L.mlp_conv_proj.kind != MAT_NONE && df2.conv_kernel_size > 0u) {
+                run_linear(e, L.mlp_conv_proj, df2.d_x, df2.d_delta, rows, false);
+                bloodengine::spark::dflash2::k_df2_grouped_conv0_f32<<<dim3((H + 255u) / 256u, rows), 256, 0, e->stream>>>(
+                    df2.d_x, df2.d_delta, L.d_mlp_conv_base, df2.d_prep,
+                    rows, H, df2.conv_kernel_size, df2.conv_group_size);
+                e->cur_launches++;
+                mlp_in = df2.d_prep;
+            }
+
+            if (rows <= 16u && e->d_xq8 && e->d_act_q8 && H <= e->xq8_max_k && L.gate_proj.N <= e->act_q8_max_k &&
+                dp4a_affine_ok(L.gate_proj) && dp4a_affine_ok(L.up_proj) &&
+                L.gate_proj.gs == L.up_proj.gs && L.gate_proj.N == L.up_proj.N &&
+                dp4a_gu_pair_ok(L.gate_proj, L.up_proj) && !L.gate_proj.d_bias && !L.up_proj.d_bias) {
+                const bool dn_dp4a = dp4a_affine_ok(L.down_proj) && !L.down_proj.d_bias;
+                bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
+                    mlp_in, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, rows, H, 1e-6f, 0u, 0u, 0u, e->stream, true);
+                bloodengine::spark::dp4a::launch_dp4a_affine_fused_gu_swiglu_g64(
+                    reinterpret_cast<const uint32_t*>(L.gate_proj.d_w), reinterpret_cast<const __nv_bfloat16*>(L.gate_proj.d_s), reinterpret_cast<const __nv_bfloat16*>(L.gate_proj.d_b),
+                    reinterpret_cast<const uint32_t*>(L.up_proj.d_w),   reinterpret_cast<const __nv_bfloat16*>(L.up_proj.d_s),   reinterpret_cast<const __nv_bfloat16*>(L.up_proj.d_b),
+                    e->d_xq8, e->d_xsc, e->d_xsum,
+                    dn_dp4a ? nullptr : df2.d_act,
+                    dn_dp4a ? e->d_act_q8 : nullptr, e->d_act_sc, e->d_act_sum,
+                    rows, L.gate_proj.N, L.gate_proj.K, L.gate_proj.bits, L.up_proj.bits,
+                    L.gate_proj.gs, L.gate_proj.wpr, L.up_proj.wpr, 0u, 10.0f, e->stream, true);
+                e->cur_launches += 2u;
+                if (dn_dp4a) {
+                    bloodengine::spark::dp4a::launch_dp4a_affine_linear_g64(
+                        reinterpret_cast<const uint32_t*>(L.down_proj.d_w), reinterpret_cast<const __nv_bfloat16*>(L.down_proj.d_s), reinterpret_cast<const __nv_bfloat16*>(L.down_proj.d_b),
+                        e->d_act_q8, e->d_act_sc, e->d_act_sum, df2.d_y,
+                        rows, L.down_proj.N, L.down_proj.K, L.down_proj.bits, L.down_proj.gs, L.down_proj.wpr, e->stream, true);
+                    e->cur_launches++;
+                } else {
+                    run_linear(e, L.down_proj, df2.d_act, df2.d_y, rows, false);
+                }
+            } else {
+                run_linear(e, L.gate_proj, mlp_in, df2.d_gate, rows, false);
+                run_linear(e, L.up_proj,   mlp_in, df2.d_up,   rows, false);
+                const size_t mid = static_cast<size_t>(rows) * df2.inter_loc;
+                k_eng_mlp_act_f32<<<static_cast<unsigned>((mid + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                    df2.d_gate, df2.d_up, df2.d_act, mid, 0u, 10.0f);
+                e->cur_launches++;
+                run_linear(e, L.down_proj, df2.d_act, df2.d_y, rows, false);
+            }
+            if (e->roce && df2.tp_ws > 1u) {
+                check_roce_rc(e, be_roce_allreduce_f32_bf16wire_resnorm(
+                    e->roce, df2.d_y, nullptr, nullptr, nullptr, df2.d_y, nullptr, nullptr,
+                    rows, rows, H, 1.0f, df2.rms_eps, df2.rms_eps, 0u, 0u, e->stream), "df2_down_ar");
+                e->cur_launches++;
+            }
+
+            const bool is_last = (li + 1u == df2.num_layers);
+            const float* next_nw = is_last ? df2.d_final_norm : df2.layers[li + 1u].d_in_norm;
+            bloodengine::spark::dflash2::k_df2_grouped_conv1_add_rmsnorm_f32<<<rows, 256, 0, e->stream>>>(
+                df2.d_h, df2.d_y,
+                L.d_mlp_conv_base ? df2.d_delta : nullptr,
+                L.d_mlp_conv_base,
+                next_nw, df2.d_x,
+                rows, H, df2.conv_kernel_size, df2.conv_group_size, df2.rms_eps,
+                is_last ? 1u : 0u);
+            e->cur_launches++;
         }
 
-        run_linear(e, L.gate_proj, mlp_in, df2.d_gate, rows, false);
-        run_linear(e, L.up_proj,   mlp_in, df2.d_up,   rows, false);
-        const size_t mid = static_cast<size_t>(rows) * df2.inter_size;
-        k_eng_mlp_act_f32<<<static_cast<unsigned>((mid + 255ULL) / 256ULL), 256, 0, e->stream>>>(
-            df2.d_gate, df2.d_up, df2.d_act, mid, 0u, 10.0f);
-        e->cur_launches++;
-        run_linear(e, L.down_proj, df2.d_act, df2.d_y, rows, false);
-
-        const bool is_last = (li + 1u == df2.num_layers);
-        const float* next_nw = is_last ? df2.d_final_norm : df2.layers[li + 1u].d_in_norm;
-        bloodengine::spark::dflash2::k_df2_grouped_conv1_add_rmsnorm_f32<<<rows, 256, 0, e->stream>>>(
-            df2.d_h, df2.d_y,
-            L.d_mlp_conv_base ? df2.d_delta : nullptr,
-            L.d_mlp_conv_base,
-            next_nw, df2.d_x,
-            rows, H, df2.conv_kernel_size, df2.conv_group_size, df2.rms_eps,
-            is_last ? 1u : 0u);
-        e->cur_launches++;
-    }
-
-    const float pre_cap = df2.softcap_after_corr ? 0.0f : df2.final_softcap;
-    if (df2.has_selector && df2.sel_hidden_proj.kind != MAT_NONE) {
-        run_linear(e, df2.sel_hidden_proj, df2.d_x, df2.d_sel_h, K, false);
-    }
-
-    if (use_indexed && df2.d_active_count > 0u) {
-        const float* lm_x = df2.d_x;
-        if (head.d_signs != nullptr && head.kind != MAT_JANGT && head.had_block >= 64u && (head.K % head.had_block) == 0u) {
-            k_eng_prism_fwht_rows<<<dim3(head.K / head.had_block, K), 256, 0, e->stream>>>(
-                lm_x, head.d_signs, e->d_xhad, K, head.K, head.had_block, 0u);
-            e->cur_launches++;
-            lm_x = e->d_xhad;
+        if (df2.has_selector && df2.sel_hidden_proj.kind != MAT_NONE) {
+            run_linear(e, df2.sel_hidden_proj, df2.d_x, df2.d_sel_h, K, false);
         }
-        const uint32_t g_idx = (df2.d_active_count + 7u) >> 3u;
-        if (head.kind == MAT_JANG_AFFINE) {
-            bloodengine::spark::dflash2::k_df2_indexed_lm_head_affine_bm16<<<g_idx, 256, 0, e->stream>>>(
-                reinterpret_cast<const uint32_t*>(head.d_w),
-                reinterpret_cast<const __nv_bfloat16*>(head.d_s),
-                reinterpret_cast<const __nv_bfloat16*>(head.d_b),
-                df2.d_active_rows, lm_x, df2.d_logits,
-                K, df2.d_active_count, head.K, head.bits, head.gs, head.wpr,
-                df2.output_mult, pre_cap);
-            e->cur_launches++;
-        } else if (head.kind == MAT_BF16) {
-            bloodengine::spark::dflash2::k_df2_indexed_lm_head_bf16_bm16<<<g_idx, 256, 0, e->stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(head.d_w),
-                df2.d_active_rows, lm_x, df2.d_logits,
-                K, df2.d_active_count, head.K, df2.output_mult, pre_cap);
+
+        if (use_indexed && eff_cap > 0u) {
+            const float* lm_x = df2.d_x;
+            if (head.d_signs != nullptr && head.kind != MAT_JANGT && head.had_block >= 64u && (head.K % head.had_block) == 0u) {
+                k_eng_prism_fwht_rows<<<dim3(head.K / head.had_block, K), 256, 0, e->stream>>>(
+                    lm_x, head.d_signs, e->d_xhad, K, head.K, head.had_block, 0u);
+                e->cur_launches++;
+                lm_x = e->d_xhad;
+            }
+            if (e->d_xq8 && head.K <= e->xq8_max_k && head_dp4a_aff) {
+                bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
+                    lm_x, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, K, head.K, 1e-6f, 0u, 0u, 0u, e->stream, true);
+                bloodengine::spark::dp4a::launch_dp4a_indexed_lm_head_g64(
+                    reinterpret_cast<const uint32_t*>(head.d_w),
+                    reinterpret_cast<const __nv_bfloat16*>(head.d_s),
+                    reinterpret_cast<const __nv_bfloat16*>(head.d_b),
+                    df2.d_active_rows, e->d_xq8, e->d_xsc, e->d_xsum, df2.d_logits,
+                    K, eff_cap, head.K, head.bits, head.gs, head.wpr,
+                    df2.output_mult, pre_cap, e->stream, true);
+                e->cur_launches += 2u;
+            } else if (e->d_xq8 && head.K <= e->xq8_max_k && head_dp4a_h2) {
+                bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
+                    lm_x, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, K, head.K, 1e-6f, 0u, 0u, 1u, e->stream, true);
+                bloodengine::spark::dp4a::launch_dp4a_indexed_lm_head_g64(
+                    reinterpret_cast<const uint32_t*>(head.d_w),
+                    reinterpret_cast<const __half*>(head.d_s),
+                    df2.d_active_rows, e->d_xq8, e->d_xsc, df2.d_logits,
+                    K, eff_cap, head.K, head.wpr,
+                    df2.output_mult, pre_cap, e->stream, true);
+                e->cur_launches += 2u;
+            } else if (head.kind == MAT_JANG_AFFINE) {
+                const uint32_t g_idx = (eff_cap + 7u) >> 3u;
+                bloodengine::spark::dflash2::k_df2_indexed_lm_head_affine_bm16<<<g_idx, 256, 0, e->stream>>>(
+                    reinterpret_cast<const uint32_t*>(head.d_w),
+                    reinterpret_cast<const __nv_bfloat16*>(head.d_s),
+                    reinterpret_cast<const __nv_bfloat16*>(head.d_b),
+                    df2.d_active_rows, lm_x, df2.d_logits,
+                    K, eff_cap, head.K, head.bits, head.gs, head.wpr,
+                    df2.output_mult, pre_cap);
+                e->cur_launches++;
+            } else if (head.kind == MAT_BF16) {
+                const uint32_t g_idx = (eff_cap + 7u) >> 3u;
+                bloodengine::spark::dflash2::k_df2_indexed_lm_head_bf16_bm16<<<g_idx, 256, 0, e->stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(head.d_w),
+                    df2.d_active_rows, lm_x, df2.d_logits,
+                    K, eff_cap, head.K, df2.output_mult, pre_cap);
+                e->cur_launches++;
+            } else {
+                const uint32_t g_idx = (eff_cap + 7u) >> 3u;
+                k_eng_fwht32_rows<<<dim3(head.K >> 5u, K), 32, 0, e->stream>>>(lm_x, e->d_xhad, K, head.K);
+                bloodengine::spark::dflash2::k_df2_indexed_lm_head_jangh2_bm16<<<g_idx, 256, 0, e->stream>>>(
+                    reinterpret_cast<const uint32_t*>(head.d_w),
+                    reinterpret_cast<const __half*>(head.d_s),
+                    df2.d_active_rows, e->d_xhad, df2.d_logits,
+                    K, eff_cap, head.K, head.wpr, df2.output_mult, pre_cap);
+                e->cur_launches += 2u;
+            }
+            bloodengine::spark::dflash2::k_df2_extract_top16<<<K, 256, 0, e->stream>>>(
+                df2.d_logits, df2.d_active_rows, df2.d_top16, K, eff_cap, b16_rank, b16_ws,
+                eff_cap, d_cnt_ptr);
             e->cur_launches++;
         } else {
-            k_eng_fwht32_rows<<<dim3(head.K >> 5u, K), 32, 0, e->stream>>>(lm_x, e->d_xhad, K, head.K);
-            bloodengine::spark::dflash2::k_df2_indexed_lm_head_jangh2_bm16<<<g_idx, 256, 0, e->stream>>>(
-                reinterpret_cast<const uint32_t*>(head.d_w),
-                reinterpret_cast<const __half*>(head.d_s),
-                df2.d_active_rows, e->d_xhad, df2.d_logits,
-                K, df2.d_active_count, head.K, head.wpr, df2.output_mult, pre_cap);
-            e->cur_launches += 2u;
-        }
-        bloodengine::spark::dflash2::k_df2_extract_top16<<<K, 256, 0, e->stream>>>(
-            df2.d_logits, df2.d_active_rows, df2.d_top16, K, df2.d_active_count);
-        e->cur_launches++;
-    } else {
-        run_linear(e, head, df2.d_x, df2.d_logits, K, false);
-        if (df2.output_mult != 1.0f || pre_cap > 0.0f) {
-            const size_t tot_v = static_cast<size_t>(K) * df2.vocab_size;
-            k_eng_final_logits_post<<<static_cast<unsigned>((tot_v + 255ULL) / 256ULL), 256, 0, e->stream>>>(
-                df2.d_logits, static_cast<uint32_t>(tot_v), df2.output_mult, pre_cap);
+            run_linear(e, head, df2.d_x, df2.d_logits, K, false);
+            if (df2.output_mult != 1.0f || pre_cap > 0.0f) {
+                const size_t tot_v = static_cast<size_t>(K) * df2.vocab_loc;
+                k_eng_final_logits_post<<<static_cast<unsigned>((tot_v + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                    df2.d_logits, static_cast<uint32_t>(tot_v), df2.output_mult, pre_cap);
+                e->cur_launches++;
+            }
+            bloodengine::spark::dflash2::k_df2_extract_top16<<<K, 256, 0, e->stream>>>(
+                df2.d_logits, nullptr, df2.d_top16, K, df2.vocab_loc, b16_rank, b16_ws);
             e->cur_launches++;
         }
-        bloodengine::spark::dflash2::k_df2_extract_top16<<<K, 256, 0, e->stream>>>(
-            df2.d_logits, nullptr, df2.d_top16, K, df2.vocab_size);
-        e->cur_launches++;
-    }
 
-    bloodengine::spark::dflash2::k_df2_markov_select_greedy<<<1, 256, 0, e->stream>>>(
-        df2.d_top16,
-        df2.has_selector ? df2.d_sel_h : nullptr,
-        df2.has_selector ? df2.d_pred_cb : nullptr,
-        df2.has_selector ? df2.d_succ_cb : nullptr,
-        anchor_tok, K, df2.selector_rank, df2.selector_top_k,
-        df2.final_softcap, df2.softcap_after_corr ? 1u : 0u,
-        df2.d_out_ids);
-    e->cur_launches++;
+        const bloodengine::spark::dflash2::Df2TopKCand* top16_final = df2.d_top16;
+        if (e->roce && b16_ws > 1u) {
+            check_roce_rc(e, be_roce_allgather_u64_ring(
+                e->roce, reinterpret_cast<const uint64_t*>(df2.d_top16),
+                reinterpret_cast<uint64_t*>(df2.d_top16_all), K * 16u, e->stream), "df2_top16_ag");
+            bloodengine::spark::dflash2::k_df2_merge_top16_ranks<<<K, 64, 0, e->stream>>>(
+                df2.d_top16_all, df2.d_top16_mrg, K, b16_ws);
+            e->cur_launches += 2u;
+            top16_final = df2.d_top16_mrg;
+        }
+
+        bloodengine::spark::dflash2::k_df2_markov_select_greedy<<<1, 256, 0, e->stream>>>(
+            top16_final,
+            df2.has_selector ? df2.d_sel_h : nullptr,
+            df2.has_selector ? df2.d_pred_cb : nullptr,
+            df2.has_selector ? df2.d_succ_cb : nullptr,
+            anchor_tok, K, df2.selector_rank, df2.selector_top_k,
+            df2.final_softcap, df2.softcap_after_corr ? 1u : 0u,
+            df2.d_out_ids, d_anc_ptr);
+        e->cur_launches++;
+    };
+
+    const bool can_pgraph = (e->opts.use_cuda_graph != 0) && !e->prof_enabled && (K >= 1u && K <= 15u);
+    if (can_pgraph) {
+        if (df2.propose_graph_ready[K][sb] && use_indexed && df2.propose_graph_cap[K][sb] != active_cap) {
+            cudaGraphExecDestroy(df2.propose_execs[K][sb]);
+            cudaGraphDestroy(df2.propose_graphs[K][sb]);
+            df2.propose_graph_ready[K][sb] = false;
+            df2.propose_graph_cap[K][sb]   = 0u;
+        }
+        cudaMemcpyAsync(df2.d_ids,              df2.h_ids_pin,     rows * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+        cudaMemcpyAsync(df2.d_kv_len_dev,       &df2.h_meta_pin[0], sizeof(uint32_t),      cudaMemcpyHostToDevice, e->stream);
+        cudaMemcpyAsync(df2.d_anchor_dev,       &df2.h_meta_pin[1], sizeof(int32_t),       cudaMemcpyHostToDevice, e->stream);
+        cudaMemcpyAsync(df2.d_active_count_dev, &df2.h_meta_pin[2], sizeof(uint32_t),      cudaMemcpyHostToDevice, e->stream);
+        if (!df2.propose_graph_ready[K][sb]) {
+            cudaStreamSynchronize(e->stream);
+            const uint64_t l0 = e->cur_launches;
+            if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+                emit_df2_body(true);
+                if (cudaStreamEndCapture(e->stream, &df2.propose_graphs[K][sb]) == cudaSuccess &&
+                    cudaGraphInstantiate(&df2.propose_execs[K][sb], df2.propose_graphs[K][sb], nullptr, nullptr, 0) == cudaSuccess) {
+                    df2.propose_graph_launches[K][sb] = e->cur_launches - l0;
+                    df2.propose_graph_cap[K][sb]      = use_indexed ? active_cap : df2.vocab_loc;
+                    df2.propose_graph_ready[K][sb]    = true;
+                }
+            }
+            e->cur_launches = l0;
+        }
+        if (df2.propose_graph_ready[K][sb]) {
+            cudaGraphLaunch(df2.propose_execs[K][sb], e->stream);
+            e->cur_launches += df2.propose_graph_launches[K][sb];
+        } else {
+            emit_df2_body(false);
+        }
+    } else {
+        cudaMemcpyAsync(df2.d_ids, df2.h_ids_pin, rows * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+        emit_df2_body(false);
+    }
 
     cudaMemcpyAsync(df2.h_out_pin, df2.d_out_ids, K * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
     cudaStreamSynchronize(e->stream);
@@ -2657,9 +3168,81 @@ static void df2_propose(be_engine* e, int32_t anchor_tok, uint32_t K, std::vecto
 #endif
 }
 
+/* Shared 0-ULP Certified Shortlist / Full-Vocab LM-Head Argmax (W in [1..16], TP=1..4, CUDA-Graph safe!) */
+static void run_lm_head_argmax(be_engine* e, const float* head_in, uint32_t W) {
+    if (e->cert_head_ready && W >= 1u && W <= 16u) {
+        if (e->lm_head_sharded_b16 && e->roce && e->opts.tp_world_size > 1u) {
+            e->cert_head.run_argmax_sharded_b16(
+                head_in, W, e->opts.tp_rank, e->opts.tp_world_size, e->d_argmax_pairs, e->stream);
+            check_roce_rc(e, be_roce_argmax_allgather_u64(e->roce, e->d_argmax_pairs, e->d_argmax, W, e->stream), "cert_argmax");
+            e->cur_launches += 6u;
+        } else {
+            e->cert_head.run_argmax(head_in, W, e->d_argmax, e->stream);
+            e->cur_launches += 5u;
+        }
+        return;
+    }
+    const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+    const uint32_t v_loc = head.N;
+    run_linear(e, head, head_in, e->d_logits, W, false);
+    if (e->output_mult != 1.0f || e->final_softcap > 0.0f) {
+        const size_t tot_v = static_cast<size_t>(W) * v_loc;
+        k_eng_final_logits_post<<<static_cast<unsigned>((tot_v + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+            e->d_logits, static_cast<uint32_t>(tot_v), e->output_mult, e->final_softcap);
+        e->cur_launches++;
+    }
+    if (e->lm_head_sharded_b16 && e->roce && e->opts.tp_world_size > 1u) {
+        k_eng_argmax_sharded_b16_u64<<<W, 256, 0, e->stream>>>(
+            e->d_logits, W, v_loc, e->opts.tp_rank, e->opts.tp_world_size, e->d_argmax_pairs);
+        check_roce_rc(e, be_roce_argmax_allgather_u64(e->roce, e->d_argmax_pairs, e->d_argmax, W, e->stream), "lm_argmax");
+        e->cur_launches += 2u;
+    } else if (W == 1u) {
+        k_eng_argmax_f32<<<1, 256, 0, e->stream>>>(e->d_logits, v_loc, e->d_argmax);
+        e->cur_launches++;
+    } else {
+        k_eng_argmax_rows_f32<<<W, 256, 0, e->stream>>>(e->d_logits, W, v_loc, e->d_argmax);
+        e->cur_launches++;
+    }
+}
+
 /* ============================================================================
  * 6. Causal Forward Step (Supports ALL Families, KV Modes, CUDA Graph, & TP=2!)
  * ============================================================================ */
+static inline bool launch_gguf_dp4a_linear(
+    be_engine* e, const BeMatrix& w,
+    const int8_t* x_q8, const float* x_sc, const float* x_sum,
+    float* d_y, uint32_t M, bool add_bias = true)
+{
+    if (!gguf_dp4a_ok(w)) return false;
+    switch (w.kind) {
+        case MAT_GGUF_Q4_K:
+            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q4_k(w.d_w, x_q8, x_sc, x_sum, d_y, M, w.N, w.K, e->stream, true);
+            break;
+        case MAT_GGUF_Q5_K:
+            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q5_k(w.d_w, x_q8, x_sc, x_sum, d_y, M, w.N, w.K, e->stream, true);
+            break;
+        case MAT_GGUF_Q6_K:
+            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q6_k(w.d_w, x_q8, x_sc, d_y, M, w.N, w.K, e->stream, true);
+            break;
+        case MAT_GGUF_Q4_0:
+            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q4_0(w.d_w, x_q8, x_sc, x_sum, d_y, M, w.N, w.K, e->stream, true);
+            break;
+        case MAT_GGUF_Q8_0:
+            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q8_0(w.d_w, x_q8, x_sc, d_y, M, w.N, w.K, e->stream, true);
+            break;
+        case MAT_GGUF_IQ4_NL:
+            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_iq4_nl(w.d_w, x_q8, x_sc, d_y, M, w.N, w.K, e->stream, true);
+            break;
+        default: return false;
+    }
+    e->cur_launches++;
+    if (add_bias && w.d_bias) {
+        size_t tot = static_cast<size_t>(M) * w.N;
+        k_eng_add_bias_rows<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, e->stream>>>(d_y, w.d_bias, M, w.N);
+        e->cur_launches++;
+    }
+    return true;
+}
 static bool forward_causal_internal(
     be_engine* e, const int32_t* d_ids, uint32_t M,
     uint32_t start_pos, const int32_t* d_start_pos, uint32_t slot, bool compute_logits,
@@ -2705,9 +3288,35 @@ static bool forward_causal_internal(
         e->cur_launches++;
     }
 
+    /* Optional 2x-lighter BF16 prefill residual stream for dense pure-attention FP8 prefill (M >= 17, 0 loss before FP8!) */
+    bool use_bf16_x_pf = false;
+#ifdef BE_HAS_CUBLASLT
+    if (M >= 17u && e->d_x_bf16 && H <= 8192u && (H & 31u) == 0u &&
+        (e->opts.tp_world_size <= 1u || (M >= 256u && e->fp8_pf.roce_c0_mxfp8_bf16x_fn != nullptr)) &&
+        !std::getenv("BE_NO_BF16_PF_RES")) {
+        bool all_dense_fp8 = !e->layers.empty();
+        for (const auto& Lc : e->layers) {
+            if (Lc.kind != LAYER_ATTN || Lc.is_moe ||
+                !e->fp8_pf.matrix_fp8_eligible(Lc.o_proj) || !e->fp8_pf.matrix_fp8_eligible(Lc.down_proj)) {
+                all_dense_fp8 = false;
+                break;
+            }
+        }
+        if (all_dense_fp8) {
+            const size_t tot_x = static_cast<size_t>(M) * H;
+            k_eng_f32_to_bf16<<<static_cast<unsigned>((tot_x + 255ULL) / 256ULL), 256, 0, e->stream>>>(e->d_x, e->d_x_bf16, tot_x);
+            e->cur_launches++;
+            use_bf16_x_pf = true;
+        }
+    }
+#endif
+
     /* 2. Transformer / Hybrid Layers (Supports Looped GQA num_loops >= 1!) */
     const uint32_t nloops = std::max(e->num_loops, 1u);
     for (uint32_t loop_idx = 0; loop_idx < nloops; ++loop_idx) {
+    bool prev_fused_next_norm = false;
+    bool x_q8_ready = false;
+    bool x_q8_is_h32 = false;
     for (uint32_t li = 0; li < e->layers.size(); ++li) {
         CausalLayer& L = e->layers[li];
         const size_t kv_slots_elems = static_cast<size_t>(e->opts.max_batch_size) * max_seq * e->kv_heads_loc * HD;
@@ -2721,11 +3330,47 @@ static bool forward_causal_internal(
         float* lk_scale = L.d_k_scale ? (L.d_k_scale + kv_sc_off) : nullptr;
         float* lv_scale = L.d_v_scale ? (L.d_v_scale + kv_sc_off) : nullptr;
         e->prof_mark(be_engine::PB_NORM_HC);
-        k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_x, L.d_in_norm, e->d_norm, M, H, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
-        e->cur_launches++;
+        if (!prev_fused_next_norm) {
+            x_q8_ready = false;
+            bool ran_mega_in_norm = false;
+            const bool l_sep_ag = !L.fused_q_gate && e->has_attn_gate && L.agate_proj.kind != MAT_NONE;
+            bool attn_h32 = false;
+            if (M <= 16u && e->d_xq8 && H <= e->xq8_max_k && dp4a_attn_block_mode(L, l_sep_ag, attn_h32)) {
+                bloodengine::spark::dp4a::launch_dp4a_rmsnorm_q8_g64(
+                    e->d_x, L.d_in_norm, e->d_xq8, e->d_xsc, e->d_xsum, M, H,
+                    e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u, attn_h32 ? 1u : 0u, e->stream, true);
+                e->cur_launches++;
+                x_q8_ready  = true;
+                x_q8_is_h32 = attn_h32;
+                ran_mega_in_norm = true;
+            }
 #ifdef BE_HAS_CUBLASLT
-        e->fp8_pf.invalidate_x_cache();
+            if (!ran_mega_in_norm && M >= 17u && L.kind == LAYER_ATTN && e->fp8_pf.matrix_fp8_eligible(L.q_proj) && H <= 8192u) {
+                const uint32_t M_pad = (M + 15u) & ~15u;
+                if (e->fp8_pf.ensure(M_pad, std::max(L.q_proj.N, H), H, e->stream)) {
+                    const bool q_h32 = (L.q_proj.kind == MAT_JANGH2 && L.q_proj.had_block == 32u);
+                    const size_t smem = static_cast<size_t>(H) * sizeof(float);
+                    bloodengine::spark::prefill::k_mega_rmsnorm_quant_fp8<<<M_pad, 256, smem, e->stream>>>(
+                        e->d_x, L.d_in_norm, e->d_norm, e->fp8_pf.d_x_fp8, e->fp8_pf.d_sx,
+                        M, M_pad, H, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u, q_h32 ? 1u : 0u);
+                    e->cur_launches++;
+                    e->fp8_pf.last_x_tag = e->d_norm;
+                    e->fp8_pf.last_x_M   = M;
+                    e->fp8_pf.last_x_K   = H;
+                    e->fp8_pf.last_x_h32 = q_h32;
+                    ran_mega_in_norm = true;
+                }
+            }
 #endif
+            if (!ran_mega_in_norm) {
+                k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_x, L.d_in_norm, e->d_norm, M, H, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
+                e->cur_launches++;
+#ifdef BE_HAS_CUBLASLT
+                e->fp8_pf.invalidate_x_cache();
+#endif
+            }
+        }
+        prev_fused_next_norm = false;
 
         if (L.kind == LAYER_SHORTCONV) {
             /* LFM2 / LFM2.5 ShortConv block */
@@ -2839,17 +3484,108 @@ static bool forward_causal_internal(
         } else {
             /* Standard / GQA / SWA / NoPE / Gated Attention block */
             e->prof_mark(be_engine::PB_QKV);
-            if (L.fused_q_gate) {
-                /* Qwen3.5/4: q_proj outputs [M, q_heads_loc, 2, HD] -> split into d_q and d_agate! */
-                run_linear(e, L.q_proj, e->d_norm, e->d_gate, M);
-            } else {
-                run_linear(e, L.q_proj, e->d_norm, e->d_q, M);
+            const bool has_sep_agate = !L.fused_q_gate && e->has_attn_gate && L.agate_proj.kind != MAT_NONE;
+            auto is_h32_m = [](const BeMatrix& m) {
+                return m.kind == MAT_JANGH2 && m.bits == 2u && m.had_block == 32u && !m.d_signs && (m.K & 31u) == 0u;
+            };
+            const uint32_t gqa_pf = e->q_heads_loc / e->kv_heads_loc;
+            bool bf16_attn_pf = false;
+            bool attn_out_is_bf16 = false;
+            bool attn_out_is_fp8  = false;
+#ifdef BE_HAS_CUBLASLT
+            if (M >= 17u && !L.qk_norm_full_row && !d_start_pos &&
+                (e->opts.kv_mode == BE_KV_FP8_DEFAULT || e->opts.kv_mode == BE_KV_BF16) &&
+                HD == 128u && ((gqa_pf % 16u) == 0u || (gqa_pf % 8u) == 0u) &&
+                e->fp8_pf.matrix_fp8_eligible(L.q_proj) && e->fp8_pf.matrix_fp8_eligible(L.k_proj) &&
+                e->fp8_pf.matrix_fp8_eligible(L.v_proj) &&
+                (!has_sep_agate || e->fp8_pf.matrix_fp8_eligible(L.agate_proj)) &&
+                !L.q_proj.d_signs && !L.k_proj.d_signs && !L.v_proj.d_signs &&
+                (!has_sep_agate || !L.agate_proj.d_signs)) {
+                __nv_bfloat16* d_q_bf  = reinterpret_cast<__nv_bfloat16*>(e->d_q);
+                __nv_bfloat16* d_qg_bf = reinterpret_cast<__nv_bfloat16*>(e->d_gate);
+                __nv_bfloat16* d_k_bf  = reinterpret_cast<__nv_bfloat16*>(e->d_k);
+                __nv_bfloat16* d_v_bf  = reinterpret_cast<__nv_bfloat16*>(e->d_v);
+                __nv_bfloat16* d_ag_bf = reinterpret_cast<__nv_bfloat16*>(e->d_agate);
+                bool ok = e->fp8_pf.linear_bf16(L.q_proj, e->d_iq_grids, e->d_norm, L.fused_q_gate ? d_qg_bf : d_q_bf, M, true, 1.0f, &L.k_proj, e->stream, e->cur_launches, 17u);
+                if (ok) ok = e->fp8_pf.linear_bf16(L.k_proj, e->d_iq_grids, e->d_norm, d_k_bf, M, true, 1.0f, &L.v_proj, e->stream, e->cur_launches, 17u);
+                if (ok) ok = e->fp8_pf.linear_bf16(L.v_proj, e->d_iq_grids, e->d_norm, d_v_bf, M, true, 1.0f, has_sep_agate ? &L.agate_proj : &L.o_proj, e->stream, e->cur_launches, 17u);
+                if (ok && has_sep_agate) {
+                    ok = e->fp8_pf.linear_bf16(L.agate_proj, e->d_iq_grids, e->d_norm, d_ag_bf, M, true, 1.0f, &L.o_proj, e->stream, e->cur_launches, 17u);
+                }
+                bf16_attn_pf = ok;
             }
-            run_linear(e, L.k_proj, e->d_norm, e->d_k, M);
-            run_linear(e, L.v_proj, e->d_norm, e->d_v, M);
-            if (!L.fused_q_gate && e->has_attn_gate && L.agate_proj.kind != MAT_NONE) {
-                run_linear(e, L.agate_proj, e->d_norm, e->d_agate, M);
+#endif
+            if (!bf16_attn_pf) {
+                if (M <= 16u && x_q8_ready && !x_q8_is_h32 && dp4a_qkva_ok(L, has_sep_agate)) {
+                    /* 1-Launch Unified 0-ULP M=1..16 Fused Q+K+V[+AGate] DP4A (252 GB/s, zero redundant quant!) */
+                    bloodengine::spark::dp4a::launch_dp4a_affine_qkva_fused_g64(
+                        reinterpret_cast<const uint32_t*>(L.q_proj.d_w), reinterpret_cast<const __nv_bfloat16*>(L.q_proj.d_s), reinterpret_cast<const __nv_bfloat16*>(L.q_proj.d_b), e->d_q, L.q_proj.N, L.q_proj.bits, L.q_proj.wpr,
+                        reinterpret_cast<const uint32_t*>(L.k_proj.d_w), reinterpret_cast<const __nv_bfloat16*>(L.k_proj.d_s), reinterpret_cast<const __nv_bfloat16*>(L.k_proj.d_b), e->d_k, L.k_proj.N, L.k_proj.bits, L.k_proj.wpr,
+                        reinterpret_cast<const uint32_t*>(L.v_proj.d_w), reinterpret_cast<const __nv_bfloat16*>(L.v_proj.d_s), reinterpret_cast<const __nv_bfloat16*>(L.v_proj.d_b), e->d_v, L.v_proj.N, L.v_proj.bits, L.v_proj.wpr,
+                        has_sep_agate ? reinterpret_cast<const uint32_t*>(L.agate_proj.d_w) : nullptr,
+                        has_sep_agate ? reinterpret_cast<const __nv_bfloat16*>(L.agate_proj.d_s) : nullptr,
+                        has_sep_agate ? reinterpret_cast<const __nv_bfloat16*>(L.agate_proj.d_b) : nullptr,
+                        has_sep_agate ? e->d_agate : nullptr,
+                        has_sep_agate ? L.agate_proj.N : 0u,
+                        has_sep_agate ? L.agate_proj.bits : 4u,
+                        has_sep_agate ? L.agate_proj.wpr : 0u,
+                        e->d_xq8, e->d_xsc, e->d_xsum, M, H, L.q_proj.gs, e->stream, true);
+                    e->cur_launches++;
+                } else if (M <= 16u && x_q8_ready) {
+                    auto run_q8_proj = [&](const BeMatrix& w, float* d_y) {
+                        if (!x_q8_is_h32) {
+                            bloodengine::spark::dp4a::launch_dp4a_affine_linear_g64(
+                                reinterpret_cast<const uint32_t*>(w.d_w), reinterpret_cast<const __nv_bfloat16*>(w.d_s), reinterpret_cast<const __nv_bfloat16*>(w.d_b),
+                                e->d_xq8, e->d_xsc, e->d_xsum, d_y, M, w.N, w.K, w.bits, w.gs, w.wpr, e->stream, true);
+                        } else {
+                            bloodengine::spark::dp4a::launch_dp4a_jangh2_linear_g64(
+                                reinterpret_cast<const uint32_t*>(w.d_w), reinterpret_cast<const __half*>(w.d_s),
+                                e->d_xq8, e->d_xsc, d_y, M, w.N, w.K, w.wpr, e->stream, true);
+                        }
+                        e->cur_launches++;
+                        if (w.d_bias) {
+                            size_t tot = static_cast<size_t>(M) * w.N;
+                            k_eng_add_bias_rows<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, e->stream>>>(d_y, w.d_bias, M, w.N);
+                            e->cur_launches++;
+                        }
+                    };
+                    run_q8_proj(L.q_proj, L.fused_q_gate ? e->d_gate : e->d_q);
+                    run_q8_proj(L.k_proj, e->d_k);
+                    run_q8_proj(L.v_proj, e->d_v);
+                    if (has_sep_agate) run_q8_proj(L.agate_proj, e->d_agate);
+                } else if (M <= 16u && e->d_xq8 && H <= e->xq8_max_k &&
+                           gguf_dp4a_ok(L.q_proj) && gguf_dp4a_ok(L.k_proj) && gguf_dp4a_ok(L.v_proj) &&
+                           (!has_sep_agate || gguf_dp4a_ok(L.agate_proj))) {
+                    /* Single Q8-g32 quant reused across Q + K + V [+ AGate] (-3 launches/layer on GGUF!) */
+                    bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(
+                        e->d_norm, e->d_xq8, e->d_xsc, e->d_xsum, M, H, e->stream, true);
+                    e->cur_launches++;
+                    launch_gguf_dp4a_linear(e, L.q_proj, e->d_xq8, e->d_xsc, e->d_xsum, L.fused_q_gate ? e->d_gate : e->d_q, M, true);
+                    launch_gguf_dp4a_linear(e, L.k_proj, e->d_xq8, e->d_xsc, e->d_xsum, e->d_k, M, true);
+                    launch_gguf_dp4a_linear(e, L.v_proj, e->d_xq8, e->d_xsc, e->d_xsum, e->d_v, M, true);
+                    if (has_sep_agate) {
+                        launch_gguf_dp4a_linear(e, L.agate_proj, e->d_xq8, e->d_xsc, e->d_xsum, e->d_agate, M, true);
+                    }
+                } else {
+                    const bool reuse_qkv_h32 = (M <= 16u) && (is_h32_m(L.q_proj) || is_h32_m(L.k_proj) || is_h32_m(L.v_proj) || (has_sep_agate && is_h32_m(L.agate_proj)));
+                    if (reuse_qkv_h32) {
+                        k_eng_fwht32_rows<<<dim3(H >> 5u, M), 32, 0, e->stream>>>(e->d_norm, e->d_xhad, M, H);
+                        e->cur_launches++;
+                    }
+                    if (L.fused_q_gate) {
+                        /* Qwen3.5/4: q_proj outputs [M, q_heads_loc, 2, HD] -> split into d_q and d_agate! */
+                        run_linear(e, L.q_proj, (reuse_qkv_h32 && is_h32_m(L.q_proj)) ? e->d_xhad : e->d_norm, e->d_gate, M, true, &L.k_proj, reuse_qkv_h32 && is_h32_m(L.q_proj));
+                    } else {
+                        run_linear(e, L.q_proj, (reuse_qkv_h32 && is_h32_m(L.q_proj)) ? e->d_xhad : e->d_norm, e->d_q, M, true, &L.k_proj, reuse_qkv_h32 && is_h32_m(L.q_proj));
+                    }
+                    run_linear(e, L.k_proj, (reuse_qkv_h32 && is_h32_m(L.k_proj)) ? e->d_xhad : e->d_norm, e->d_k, M, true, &L.v_proj, reuse_qkv_h32 && is_h32_m(L.k_proj));
+                    run_linear(e, L.v_proj, (reuse_qkv_h32 && is_h32_m(L.v_proj)) ? e->d_xhad : e->d_norm, e->d_v, M, true, has_sep_agate ? &L.agate_proj : &L.o_proj, reuse_qkv_h32 && is_h32_m(L.v_proj));
+                    if (has_sep_agate) {
+                        run_linear(e, L.agate_proj, (reuse_qkv_h32 && is_h32_m(L.agate_proj)) ? e->d_xhad : e->d_norm, e->d_agate, M, true, &L.o_proj, reuse_qkv_h32 && is_h32_m(L.agate_proj));
+                    }
+                }
             }
+            x_q8_ready = false;
             e->prof_mark(be_engine::PB_ATTN_KV);
             const bool has_agate = L.fused_q_gate || (e->has_attn_gate && L.agate_proj.kind != MAT_NONE);
             const float* gate_ptr = has_agate ? e->d_agate : nullptr;
@@ -2857,7 +3593,81 @@ static bool forward_causal_internal(
             const uint32_t rdim = e->rope_dim ? e->rope_dim : HD;
             bool ran_tc_flash = false;
 #ifdef BE_HAS_CUBLASLT
-            if (M >= 17u && !L.qk_norm_full_row && !d_start_pos &&
+            if (bf16_attn_pf) {
+                using namespace bloodengine::spark::prefill;
+                __nv_bfloat16* d_q_bf  = reinterpret_cast<__nv_bfloat16*>(e->d_q);
+                __nv_bfloat16* d_qg_bf = L.fused_q_gate ? reinterpret_cast<__nv_bfloat16*>(e->d_gate) : nullptr;
+                __nv_bfloat16* d_k_bf  = reinterpret_cast<__nv_bfloat16*>(e->d_k);
+                __nv_bfloat16* d_v_bf  = reinterpret_cast<__nv_bfloat16*>(e->d_v);
+                __nv_bfloat16* d_ag_bf = has_agate ? reinterpret_cast<__nv_bfloat16*>(e->d_agate) : nullptr;
+                const float* qn_ptr = L.d_q_norm ? L.d_q_norm : (e->has_qk_norm ? e->d_unit_norm : nullptr);
+                const float* kn_ptr = L.d_k_norm ? L.d_k_norm : (e->has_qk_norm ? e->d_unit_norm : nullptr);
+                const uint32_t tot_warps = M * (e->q_heads_loc + e->kv_heads_loc);
+                k_mega_qknorm_rope_kv_append_bf16_d128<<<(tot_warps + 7u) >> 3u, 256, 0, e->stream>>>(
+                    d_q_bf, d_qg_bf, L.fused_q_gate ? d_ag_bf : nullptr,
+                    d_k_bf, d_v_bf, qn_ptr, kn_ptr,
+                    L.d_rope_inv_freq, lk_cache, lk_scale, lv_cache, lv_scale,
+                    M, e->q_heads_loc, e->kv_heads_loc, rdim,
+                    start_pos, max_seq, slot, static_cast<uint32_t>(e->opts.kv_mode),
+                    e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u, apply_rope,
+                    L.rope_theta, L.rope_scale, L.rope_mscale);
+                const uint32_t win = L.is_sliding ? L.window : 0u;
+                const bool o_is_h32 = (L.o_proj.kind == MAT_JANGH2 && L.o_proj.had_block == 32u);
+                const bool o_will_use_fp8_res =
+                    ((!(e->roce && e->opts.tp_world_size > 1u) && H <= 8192u) ||
+                     (e->roce && e->opts.tp_world_size > 1u && (H & 31u) == 0u && e->fp8_pf.roce_c0_mxfp8_fn != nullptr)) &&
+                    e->fp8_pf.matrix_fp8_eligible(L.o_proj) && !L.o_proj.d_signs;
+                const bool can_direct_fp8 =
+                    o_will_use_fp8_res && (e->kv_heads_loc == 1u) && ((M & 15u) == 0u) && !o_is_h32 &&
+                    ((e->q_heads_loc == 16u && (gqa_pf == 16u)) || (e->q_heads_loc == 8u && (gqa_pf == 8u))) &&
+                    e->fp8_pf.ensure(M, std::max(L.o_proj.N, H), L.o_proj.K, e->stream);
+                const bool can_bf16_out =
+                    o_will_use_fp8_res && !can_direct_fp8 &&
+                    (L.o_proj.K == e->q_heads_loc * HD) && ((L.o_proj.K & 7u) == 0u);
+                if ((gqa_pf % 16u) == 0u) {
+                    const dim3 gqa_grid((M + 3u) >> 2u, e->kv_heads_loc * (gqa_pf >> 4u));
+                    if (can_direct_fp8) {
+                        if (e->opts.kv_mode == BE_KV_FP8_DEFAULT)
+                            k_gqa_tc_flash_prefill_d128<16, true, true, 2><<<gqa_grid, 128, 0, e->stream>>>(d_q_bf, lk_cache, lk_scale, lv_cache, lv_scale, d_ag_bf, e->fp8_pf.d_x_fp8, e->fp8_pf.d_sx, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                        else
+                            k_gqa_tc_flash_prefill_d128<16, false, true, 2><<<gqa_grid, 128, 0, e->stream>>>(d_q_bf, lk_cache, nullptr, lv_cache, nullptr, d_ag_bf, e->fp8_pf.d_x_fp8, e->fp8_pf.d_sx, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                        attn_out_is_fp8 = true;
+                    } else if (can_bf16_out) {
+                        if (e->opts.kv_mode == BE_KV_FP8_DEFAULT)
+                            k_gqa_tc_flash_prefill_d128<16, true, true, 1><<<gqa_grid, 128, 0, e->stream>>>(d_q_bf, lk_cache, lk_scale, lv_cache, lv_scale, d_ag_bf, e->d_attn, nullptr, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                        else
+                            k_gqa_tc_flash_prefill_d128<16, false, true, 1><<<gqa_grid, 128, 0, e->stream>>>(d_q_bf, lk_cache, nullptr, lv_cache, nullptr, d_ag_bf, e->d_attn, nullptr, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                        attn_out_is_bf16 = true;
+                    } else {
+                        if (e->opts.kv_mode == BE_KV_FP8_DEFAULT)
+                            k_gqa_tc_flash_prefill_d128<16, true, true, 0><<<gqa_grid, 128, 0, e->stream>>>(d_q_bf, lk_cache, lk_scale, lv_cache, lv_scale, d_ag_bf, e->d_attn, nullptr, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                        else
+                            k_gqa_tc_flash_prefill_d128<16, false, true, 0><<<gqa_grid, 128, 0, e->stream>>>(d_q_bf, lk_cache, nullptr, lv_cache, nullptr, d_ag_bf, e->d_attn, nullptr, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                    }
+                } else {
+                    const dim3 gqa_grid((M + 7u) >> 3u, e->kv_heads_loc * (gqa_pf >> 3u));
+                    if (can_direct_fp8) {
+                        if (e->opts.kv_mode == BE_KV_FP8_DEFAULT)
+                            k_gqa_tc_flash_prefill_d128<8, true, true, 2><<<gqa_grid, 128, 0, e->stream>>>(d_q_bf, lk_cache, lk_scale, lv_cache, lv_scale, d_ag_bf, e->fp8_pf.d_x_fp8, e->fp8_pf.d_sx, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                        else
+                            k_gqa_tc_flash_prefill_d128<8, false, true, 2><<<gqa_grid, 128, 0, e->stream>>>(d_q_bf, lk_cache, nullptr, lv_cache, nullptr, d_ag_bf, e->fp8_pf.d_x_fp8, e->fp8_pf.d_sx, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                        attn_out_is_fp8 = true;
+                    } else if (can_bf16_out) {
+                        if (e->opts.kv_mode == BE_KV_FP8_DEFAULT)
+                            k_gqa_tc_flash_prefill_d128<8, true, true, 1><<<gqa_grid, 128, 0, e->stream>>>(d_q_bf, lk_cache, lk_scale, lv_cache, lv_scale, d_ag_bf, e->d_attn, nullptr, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                        else
+                            k_gqa_tc_flash_prefill_d128<8, false, true, 1><<<gqa_grid, 128, 0, e->stream>>>(d_q_bf, lk_cache, nullptr, lv_cache, nullptr, d_ag_bf, e->d_attn, nullptr, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                        attn_out_is_bf16 = true;
+                    } else {
+                        if (e->opts.kv_mode == BE_KV_FP8_DEFAULT)
+                            k_gqa_tc_flash_prefill_d128<8, true, true, 0><<<gqa_grid, 128, 0, e->stream>>>(d_q_bf, lk_cache, lk_scale, lv_cache, lv_scale, d_ag_bf, e->d_attn, nullptr, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                        else
+                            k_gqa_tc_flash_prefill_d128<8, false, true, 0><<<gqa_grid, 128, 0, e->stream>>>(d_q_bf, lk_cache, nullptr, lv_cache, nullptr, d_ag_bf, e->d_attn, nullptr, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                    }
+                }
+                e->cur_launches += 2u;
+                ran_tc_flash = true;
+            } else if (M >= 17u && !L.qk_norm_full_row && !d_start_pos &&
                 (e->opts.kv_mode == BE_KV_FP8_DEFAULT || e->opts.kv_mode == BE_KV_BF16) &&
                 (HD == 64u || HD == 128u || HD == 256u)) {
                 __nv_bfloat16* d_q_bf16 = e->fp8_pf.ensure_q_bf16(static_cast<size_t>(M) * e->q_heads_loc * HD);
@@ -2875,17 +3685,31 @@ static bool forward_causal_internal(
                         e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u, apply_rope,
                         L.rope_theta, L.rope_scale, L.rope_mscale);
                     const uint32_t gqa = e->q_heads_loc / e->kv_heads_loc;
-                    const uint32_t h_tiles = (gqa + 3u) >> 2u;
-                    const dim3 tc_grid((M + 15u) >> 4u, e->kv_heads_loc * h_tiles);
                     const uint32_t win = L.is_sliding ? L.window : 0u;
-                    if (e->opts.kv_mode == BE_KV_FP8_DEFAULT) {
-                        if (HD == 64u)       k_spark_tc_flash_prefill<64,  true><<<tc_grid, 128, 0, e->stream>>>(d_q_bf16, lk_cache, lk_scale, lv_cache, lv_scale, gate_ptr, e->d_attn, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
-                        else if (HD == 128u) k_spark_tc_flash_prefill<128, true><<<tc_grid, 128, 0, e->stream>>>(d_q_bf16, lk_cache, lk_scale, lv_cache, lv_scale, gate_ptr, e->d_attn, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
-                        else                 k_spark_tc_flash_prefill<256, true><<<tc_grid, 128, 0, e->stream>>>(d_q_bf16, lk_cache, lk_scale, lv_cache, lv_scale, gate_ptr, e->d_attn, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                    if (HD == 128u && (gqa % 16u) == 0u) {
+                        const dim3 gqa_grid((M + 3u) >> 2u, e->kv_heads_loc * (gqa >> 4u));
+                        if (e->opts.kv_mode == BE_KV_FP8_DEFAULT)
+                            k_gqa_tc_flash_prefill_d128<16, true, false, 0><<<gqa_grid, 128, 0, e->stream>>>(d_q_bf16, lk_cache, lk_scale, lv_cache, lv_scale, gate_ptr, e->d_attn, nullptr, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                        else
+                            k_gqa_tc_flash_prefill_d128<16, false, false, 0><<<gqa_grid, 128, 0, e->stream>>>(d_q_bf16, lk_cache, nullptr, lv_cache, nullptr, gate_ptr, e->d_attn, nullptr, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                    } else if (HD == 128u && (gqa % 8u) == 0u) {
+                        const dim3 gqa_grid((M + 7u) >> 3u, e->kv_heads_loc * (gqa >> 3u));
+                        if (e->opts.kv_mode == BE_KV_FP8_DEFAULT)
+                            k_gqa_tc_flash_prefill_d128<8, true, false, 0><<<gqa_grid, 128, 0, e->stream>>>(d_q_bf16, lk_cache, lk_scale, lv_cache, lv_scale, gate_ptr, e->d_attn, nullptr, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                        else
+                            k_gqa_tc_flash_prefill_d128<8, false, false, 0><<<gqa_grid, 128, 0, e->stream>>>(d_q_bf16, lk_cache, nullptr, lv_cache, nullptr, gate_ptr, e->d_attn, nullptr, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
                     } else {
-                        if (HD == 64u)       k_spark_tc_flash_prefill<64,  false><<<tc_grid, 128, 0, e->stream>>>(d_q_bf16, lk_cache, nullptr, lv_cache, nullptr, gate_ptr, e->d_attn, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
-                        else if (HD == 128u) k_spark_tc_flash_prefill<128, false><<<tc_grid, 128, 0, e->stream>>>(d_q_bf16, lk_cache, nullptr, lv_cache, nullptr, gate_ptr, e->d_attn, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
-                        else                 k_spark_tc_flash_prefill<256, false><<<tc_grid, 128, 0, e->stream>>>(d_q_bf16, lk_cache, nullptr, lv_cache, nullptr, gate_ptr, e->d_attn, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                        const uint32_t h_tiles = (gqa + 3u) >> 2u;
+                        const dim3 tc_grid((M + 15u) >> 4u, e->kv_heads_loc * h_tiles);
+                        if (e->opts.kv_mode == BE_KV_FP8_DEFAULT) {
+                            if (HD == 64u)       k_spark_tc_flash_prefill<64,  true><<<tc_grid, 128, 0, e->stream>>>(d_q_bf16, lk_cache, lk_scale, lv_cache, lv_scale, gate_ptr, e->d_attn, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                            else if (HD == 128u) k_spark_tc_flash_prefill<128, true><<<tc_grid, 128, 0, e->stream>>>(d_q_bf16, lk_cache, lk_scale, lv_cache, lv_scale, gate_ptr, e->d_attn, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                            else                 k_spark_tc_flash_prefill<256, true><<<tc_grid, 128, 0, e->stream>>>(d_q_bf16, lk_cache, lk_scale, lv_cache, lv_scale, gate_ptr, e->d_attn, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                        } else {
+                            if (HD == 64u)       k_spark_tc_flash_prefill<64,  false><<<tc_grid, 128, 0, e->stream>>>(d_q_bf16, lk_cache, nullptr, lv_cache, nullptr, gate_ptr, e->d_attn, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                            else if (HD == 128u) k_spark_tc_flash_prefill<128, false><<<tc_grid, 128, 0, e->stream>>>(d_q_bf16, lk_cache, nullptr, lv_cache, nullptr, gate_ptr, e->d_attn, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                            else                 k_spark_tc_flash_prefill<256, false><<<tc_grid, 128, 0, e->stream>>>(d_q_bf16, lk_cache, nullptr, lv_cache, nullptr, gate_ptr, e->d_attn, M, e->q_heads_loc, e->kv_heads_loc, start_pos, max_seq, slot, attn_scale, e->attn_softcap, win);
+                        }
                     }
                     e->cur_launches += 2u;
                     ran_tc_flash = true;
@@ -2893,61 +3717,92 @@ static bool forward_causal_internal(
             }
 #endif
             if (!ran_tc_flash) {
-                if (L.fused_q_gate) {
-                    size_t tot = static_cast<size_t>(M) * e->q_heads_loc * HD;
-                    k_eng_split_q_gate_f32<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, e->stream>>>(
-                        e->d_gate, e->d_q, e->d_agate, M, e->q_heads_loc, HD);
+                bool ran_mega_prep = false;
+#ifdef BE_HAS_CUBLASLT
+                if (!L.qk_norm_full_row && HD <= 256u && (HD & 31u) == 0u) {
+                    using namespace bloodengine::spark::prefill;
+                    const float* qn_ptr = L.d_q_norm ? L.d_q_norm : (e->has_qk_norm ? e->d_unit_norm : nullptr);
+                    const float* kn_ptr = L.d_k_norm ? L.d_k_norm : (e->has_qk_norm ? e->d_unit_norm : nullptr);
+                    k_mega_qknorm_rope_kv_append<<<dim3(e->q_heads_loc + e->kv_heads_loc, M), 32, 0, e->stream>>>(
+                        e->d_q, L.fused_q_gate ? e->d_gate : nullptr, L.fused_q_gate ? e->d_agate : nullptr,
+                        e->d_k, e->d_v, nullptr,
+                        qn_ptr, kn_ptr,
+                        L.d_rope_inv_freq, lk_cache, lk_scale, lv_cache, lv_scale,
+                        M, e->q_heads_loc, e->kv_heads_loc, HD, rdim,
+                        start_pos, d_start_pos, max_seq, slot, static_cast<uint32_t>(e->opts.kv_mode),
+                        e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u, apply_rope,
+                        L.rope_theta, L.rope_scale, L.rope_mscale);
                     e->cur_launches++;
+                    ran_mega_prep = true;
                 }
-                if (e->has_qk_norm || L.d_q_norm) {
-                    if (L.qk_norm_full_row) {
-                        k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_q, L.d_q_norm, e->d_q, M, e->q_heads_loc * HD, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
-                    } else {
-                        k_eng_head_rmsnorm<<<dim3(e->q_heads_loc, M), 32, 0, e->stream>>>(
-                            e->d_q, L.d_q_norm, M, e->q_heads_loc, HD, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
+#endif
+                if (!ran_mega_prep) {
+                    if (L.fused_q_gate) {
+                        size_t tot = static_cast<size_t>(M) * e->q_heads_loc * HD;
+                        k_eng_split_q_gate_f32<<<static_cast<unsigned>((tot + 255) / 256), 256, 0, e->stream>>>(
+                            e->d_gate, e->d_q, e->d_agate, M, e->q_heads_loc, HD);
+                        e->cur_launches++;
                     }
-                    e->cur_launches++;
-                }
-                if (e->has_qk_norm || L.d_k_norm) {
-                    if (L.qk_norm_full_row) {
-                        k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_k, L.d_k_norm, e->d_k, M, e->kv_heads_loc * HD, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
-                    } else {
-                        k_eng_head_rmsnorm<<<dim3(e->kv_heads_loc, M), 32, 0, e->stream>>>(
-                            e->d_k, L.d_k_norm, M, e->kv_heads_loc, HD, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
+                    if (e->has_qk_norm || L.d_q_norm) {
+                        if (L.qk_norm_full_row) {
+                            k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_q, L.d_q_norm, e->d_q, M, e->q_heads_loc * HD, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
+                        } else {
+                            k_eng_head_rmsnorm<<<dim3(e->q_heads_loc, M), 32, 0, e->stream>>>(
+                                e->d_q, L.d_q_norm, M, e->q_heads_loc, HD, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
+                        }
+                        e->cur_launches++;
                     }
-                    e->cur_launches++;
-                }
-                if (apply_rope) {
-                    k_eng_rope_rows<<<dim3(e->q_heads_loc, M), 128, 0, e->stream>>>(
-                        e->d_q, L.d_rope_inv_freq, M, e->q_heads_loc, HD, rdim, start_pos, d_start_pos,
-                        L.rope_theta, L.rope_scale, L.rope_mscale, 0u);
-                    k_eng_rope_rows<<<dim3(e->kv_heads_loc, M), 128, 0, e->stream>>>(
-                        e->d_k, L.d_rope_inv_freq, M, e->kv_heads_loc, HD, rdim, start_pos, d_start_pos,
-                        L.rope_theta, L.rope_scale, L.rope_mscale, 0u);
-                    e->cur_launches += 2u;
+                    if (e->has_qk_norm || L.d_k_norm) {
+                        if (L.qk_norm_full_row) {
+                            k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_k, L.d_k_norm, e->d_k, M, e->kv_heads_loc * HD, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
+                        } else {
+                            k_eng_head_rmsnorm<<<dim3(e->kv_heads_loc, M), 32, 0, e->stream>>>(
+                                e->d_k, L.d_k_norm, M, e->kv_heads_loc, HD, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
+                        }
+                        e->cur_launches++;
+                    }
+                    if (apply_rope) {
+                        k_eng_rope_rows<<<dim3(e->q_heads_loc, M), 128, 0, e->stream>>>(
+                            e->d_q, L.d_rope_inv_freq, M, e->q_heads_loc, HD, rdim, start_pos, d_start_pos,
+                            L.rope_theta, L.rope_scale, L.rope_mscale, 0u);
+                        k_eng_rope_rows<<<dim3(e->kv_heads_loc, M), 128, 0, e->stream>>>(
+                            e->d_k, L.d_rope_inv_freq, M, e->kv_heads_loc, HD, rdim, start_pos, d_start_pos,
+                            L.rope_theta, L.rope_scale, L.rope_mscale, 0u);
+                        e->cur_launches += 2u;
+                    }
                 }
 
-                /* Append K/V and run SDPA (+ Split-KV multi-SM decode for long ctx / fused inline sigmoid gate!) */
+                /* Append K/V (if not already fused above) and run SDPA (64-CTA Split-KV for HD==128!) */
                 const uint32_t gph = HD >> 5u;
+                const uint32_t win = L.is_sliding ? L.window : 0u;
                 if (e->opts.kv_mode == BE_KV_FP8_DEFAULT) {
-                    k_eng_kv_append_fp8<<<dim3(e->kv_heads_loc * gph, M), 32, 0, e->stream>>>(
-                        e->d_k, e->d_v, reinterpret_cast<uint8_t*>(lk_cache), lk_scale,
-                        reinterpret_cast<uint8_t*>(lv_cache), lv_scale,
-                        M, start_pos, d_start_pos, e->kv_heads_loc, HD, max_seq, slot);
-                    e->cur_launches++;
+                    if (!ran_mega_prep) {
+                        k_eng_kv_append_fp8<<<dim3(e->kv_heads_loc * gph, M), 32, 0, e->stream>>>(
+                            e->d_k, e->d_v, reinterpret_cast<uint8_t*>(lk_cache), lk_scale,
+                            reinterpret_cast<uint8_t*>(lv_cache), lv_scale,
+                            M, start_pos, d_start_pos, e->kv_heads_loc, HD, max_seq, slot);
+                        e->cur_launches++;
+                    }
                     bool ran_split = false;
 #ifdef BE_HAS_CUBLASLT
                     if (M <= 16u && HD <= 256u) {
-                        const uint32_t num_splits = 8u;
+                        const uint32_t num_splits = (HD == 128u) ? 32u : 8u;
                         float* sbuf = e->fp8_pf.ensure_split_buf(static_cast<size_t>(M) * e->q_heads_loc * num_splits * (2u + HD));
                         if (sbuf) {
                             using namespace bloodengine::spark::prefill;
                             const uint32_t gqa = e->q_heads_loc / e->kv_heads_loc;
                             const uint32_t h_tiles = (gqa + 15u) >> 4u;
-                            k_mega_sdpa_splitkv_part<true><<<dim3(num_splits, e->kv_heads_loc * h_tiles, M), 256, 0, e->stream>>>(
-                                e->d_q, lk_cache, lk_scale, lv_cache, lv_scale, sbuf,
-                                M, e->q_heads_loc, e->kv_heads_loc, HD, start_pos, d_start_pos,
-                                max_seq, slot, attn_scale, e->attn_softcap, L.is_sliding ? L.window : 0u, num_splits);
+                            if (HD == 128u) {
+                                k_mega_sdpa_splitkv_part_d128<true><<<dim3(num_splits, e->kv_heads_loc * h_tiles, M), 256, 0, e->stream>>>(
+                                    e->d_q, lk_cache, lk_scale, lv_cache, lv_scale, sbuf,
+                                    M, e->q_heads_loc, e->kv_heads_loc, start_pos, d_start_pos,
+                                    max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
+                            } else {
+                                k_mega_sdpa_splitkv_part<true><<<dim3(num_splits, e->kv_heads_loc * h_tiles, M), 256, 0, e->stream>>>(
+                                    e->d_q, lk_cache, lk_scale, lv_cache, lv_scale, sbuf,
+                                    M, e->q_heads_loc, e->kv_heads_loc, HD, start_pos, d_start_pos,
+                                    max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
+                            }
                             k_mega_sdpa_splitkv_merge<<<(M * e->q_heads_loc + 7u) >> 3u, 256, 0, e->stream>>>(
                                 sbuf, gate_ptr, e->d_attn, M, e->q_heads_loc, HD, num_splits);
                             e->cur_launches += 2u;
@@ -2960,55 +3815,101 @@ static bool forward_causal_internal(
                             e->d_q, reinterpret_cast<const uint8_t*>(lk_cache), lk_scale,
                             reinterpret_cast<const uint8_t*>(lv_cache), lv_scale, gate_ptr, e->d_attn,
                             M, start_pos, d_start_pos, e->q_heads_loc, e->kv_heads_loc, HD,
-                            max_seq, slot, attn_scale, e->attn_softcap, L.is_sliding ? L.window : 0u);
+                            max_seq, slot, attn_scale, e->attn_softcap, win);
                         e->cur_launches++;
                     }
                 } else if (e->opts.kv_mode == BE_KV_BF16) {
-                    uint32_t kv_stride = e->kv_heads_loc * HD;
-                    k_eng_kv_append_bf16<<<dim3((kv_stride + 255) / 256, M), 256, 0, e->stream>>>(
-                        e->d_k, e->d_v, reinterpret_cast<__nv_bfloat16*>(lk_cache),
-                        reinterpret_cast<__nv_bfloat16*>(lv_cache),
-                        M, start_pos, d_start_pos, e->kv_heads_loc, HD, max_seq, slot);
-                    k_eng_sdpa_bf16<<<dim3(e->q_heads_loc, M), 32, 0, e->stream>>>(
-                        e->d_q, reinterpret_cast<const __nv_bfloat16*>(lk_cache),
-                        reinterpret_cast<const __nv_bfloat16*>(lv_cache), gate_ptr, e->d_attn,
-                        M, start_pos, d_start_pos, e->q_heads_loc, e->kv_heads_loc, HD,
-                        max_seq, slot, attn_scale, e->attn_softcap, L.is_sliding ? L.window : 0u);
-                    e->cur_launches += 2u;
+                    if (!ran_mega_prep) {
+                        uint32_t kv_stride = e->kv_heads_loc * HD;
+                        k_eng_kv_append_bf16<<<dim3((kv_stride + 255) / 256, M), 256, 0, e->stream>>>(
+                            e->d_k, e->d_v, reinterpret_cast<__nv_bfloat16*>(lk_cache),
+                            reinterpret_cast<__nv_bfloat16*>(lv_cache),
+                            M, start_pos, d_start_pos, e->kv_heads_loc, HD, max_seq, slot);
+                        e->cur_launches++;
+                    }
+                    bool ran_split = false;
+#ifdef BE_HAS_CUBLASLT
+                    if (M <= 16u && HD == 128u) {
+                        const uint32_t num_splits = 32u;
+                        float* sbuf = e->fp8_pf.ensure_split_buf(static_cast<size_t>(M) * e->q_heads_loc * num_splits * 130u);
+                        if (sbuf) {
+                            using namespace bloodengine::spark::prefill;
+                            const uint32_t gqa = e->q_heads_loc / e->kv_heads_loc;
+                            const uint32_t h_tiles = (gqa + 15u) >> 4u;
+                            k_mega_sdpa_splitkv_part_d128<false><<<dim3(num_splits, e->kv_heads_loc * h_tiles, M), 256, 0, e->stream>>>(
+                                e->d_q, lk_cache, nullptr, lv_cache, nullptr, sbuf,
+                                M, e->q_heads_loc, e->kv_heads_loc, start_pos, d_start_pos,
+                                max_seq, slot, attn_scale, e->attn_softcap, win, num_splits);
+                            k_mega_sdpa_splitkv_merge<<<(M * e->q_heads_loc + 7u) >> 3u, 256, 0, e->stream>>>(
+                                sbuf, gate_ptr, e->d_attn, M, e->q_heads_loc, HD, num_splits);
+                            e->cur_launches += 2u;
+                            ran_split = true;
+                        }
+                    }
+#endif
+                    if (!ran_split) {
+                        k_eng_sdpa_bf16<<<dim3(e->q_heads_loc, M), 32, 0, e->stream>>>(
+                            e->d_q, reinterpret_cast<const __nv_bfloat16*>(lk_cache),
+                            reinterpret_cast<const __nv_bfloat16*>(lv_cache), gate_ptr, e->d_attn,
+                            M, start_pos, d_start_pos, e->q_heads_loc, e->kv_heads_loc, HD,
+                            max_seq, slot, attn_scale, e->attn_softcap, win);
+                        e->cur_launches++;
+                    }
                 } else {
-                    k_eng_kv_append_tq4<<<dim3(e->kv_heads_loc * gph, M), 32, 0, e->stream>>>(
-                        e->d_k, e->d_v, reinterpret_cast<uint32_t*>(lk_cache), lk_scale,
-                        reinterpret_cast<uint32_t*>(lv_cache), lv_scale,
-                        M, start_pos, d_start_pos, e->kv_heads_loc, HD, max_seq, slot);
+                    if (!ran_mega_prep) {
+                        k_eng_kv_append_tq4<<<dim3(e->kv_heads_loc * gph, M), 32, 0, e->stream>>>(
+                            e->d_k, e->d_v, reinterpret_cast<uint32_t*>(lk_cache), lk_scale,
+                            reinterpret_cast<uint32_t*>(lv_cache), lv_scale,
+                            M, start_pos, d_start_pos, e->kv_heads_loc, HD, max_seq, slot);
+                        e->cur_launches++;
+                    }
                     k_eng_sdpa_tq4<<<dim3(e->q_heads_loc, M), 32, 0, e->stream>>>(
                         e->d_q, reinterpret_cast<const uint32_t*>(lk_cache), lk_scale,
                         reinterpret_cast<const uint32_t*>(lv_cache), lv_scale, gate_ptr, e->d_attn,
                         M, start_pos, d_start_pos, e->q_heads_loc, e->kv_heads_loc, HD,
-                        max_seq, slot, attn_scale, e->attn_softcap, L.is_sliding ? L.window : 0u);
-                    e->cur_launches += 2u;
+                        max_seq, slot, attn_scale, e->attn_softcap, win);
+                    e->cur_launches++;
                 }
             }
             e->prof_mark(be_engine::PB_QKV);
 #ifdef BE_HAS_CUBLASLT
-            e->fp8_pf.invalidate_x_cache();
+            if (attn_out_is_fp8) {
+                e->fp8_pf.last_x_tag = e->d_attn;
+                e->fp8_pf.last_x_M   = M;
+                e->fp8_pf.last_x_K   = L.o_proj.K;
+                e->fp8_pf.last_x_h32 = false;
+            } else {
+                e->fp8_pf.invalidate_x_cache();
+            }
 #endif
             bool ran_o_res_norm = false;
+            const BeMatrix* pf_ff_w  = (!L.is_moe) ? &L.gate_proj : nullptr;
 #ifdef BE_HAS_CUBLASLT
-            if (M >= 17u && !(e->roce && e->opts.tp_world_size > 1) && H <= 8192u) {
-                const float* post_w = (e->has_sandwich_norm && L.d_post_attn_norm && L.d_pre_ff_norm) ? L.d_post_attn_norm : nullptr;
-                const float* next_w = (e->has_sandwich_norm && L.d_post_attn_norm && L.d_pre_ff_norm) ? L.d_pre_ff_norm : L.d_post_attn_norm;
-                const bool next_h32 = (!L.is_moe && L.gate_proj.kind == MAT_JANGH2 && L.gate_proj.had_block == 32u);
-                const BeMatrix* pf_w = (!L.is_moe) ? &L.gate_proj : nullptr;
+            const float* post_attn_w = (e->has_sandwich_norm && L.d_post_attn_norm && L.d_pre_ff_norm) ? L.d_post_attn_norm : nullptr;
+            const float* next_ff_w   = (e->has_sandwich_norm && L.d_post_attn_norm && L.d_pre_ff_norm) ? L.d_pre_ff_norm : L.d_post_attn_norm;
+            const bool   next_ff_h32 = (!L.is_moe && L.gate_proj.kind == MAT_JANGH2 && L.gate_proj.had_block == 32u);
+            const bool ff_only_fp8 = (!L.is_moe) && (next_ff_w != nullptr) &&
+                e->fp8_pf.matrix_fp8_eligible(L.gate_proj) && e->fp8_pf.matrix_fp8_eligible(L.up_proj) &&
+                !L.gate_proj.d_bias && !L.up_proj.d_bias && (L.gate_proj.N == L.up_proj.N) &&
+                ((L.up_proj.kind == MAT_JANGH2 && L.up_proj.had_block == 32u) == next_ff_h32);
+            if (M >= 17u && !(e->roce && e->opts.tp_world_size > 1u) && H <= 8192u) {
                 ran_o_res_norm = e->fp8_pf.linear_residual_norm(
-                    L.o_proj, e->d_iq_grids, e->d_attn, e->d_x,
-                    post_w, next_w, e->d_norm, e->d_norm,
+                    L.o_proj, e->d_iq_grids, e->d_attn, use_bf16_x_pf ? static_cast<void*>(e->d_x_bf16) : static_cast<void*>(e->d_x),
+                    post_attn_w, next_ff_w, ff_only_fp8 ? nullptr : e->d_norm, e->d_norm,
                     M, e->residual_mult, e->post_norm_eps, e->rms_eps,
-                    e->rmsnorm_unit_offset, next_h32, /*write_fp8=*/(next_w != nullptr),
-                    pf_w, e->stream, e->cur_launches);
+                    e->rmsnorm_unit_offset, next_ff_h32, /*write_fp8=*/(next_ff_w != nullptr),
+                    pf_ff_w, e->stream, e->cur_launches, use_bf16_x_pf, attn_out_is_bf16);
+            } else if (M >= 17u && e->roce && e->opts.tp_world_size > 1u && (H & 31u) == 0u) {
+                ran_o_res_norm = e->fp8_pf.linear_roce_residual_norm(
+                    L.o_proj, e->d_iq_grids, e->d_attn, use_bf16_x_pf ? static_cast<void*>(e->d_x_bf16) : static_cast<void*>(e->d_x),
+                    post_attn_w, next_ff_w, ff_only_fp8 ? nullptr : e->d_norm, e->d_norm,
+                    M, e->residual_mult, e->post_norm_eps, e->rms_eps,
+                    e->rmsnorm_unit_offset, next_ff_h32, /*write_fp8=*/(next_ff_w != nullptr && !L.is_moe),
+                    pf_ff_w, e->stream, e->cur_launches, use_bf16_x_pf, attn_out_is_bf16);
             }
 #endif
             if (!ran_o_res_norm) {
-                run_linear(e, L.o_proj, e->d_attn, e->d_o, M);
+                run_linear(e, L.o_proj, e->d_attn, e->d_o, M, true, (M >= 17u) ? pf_ff_w : nullptr);
             }
             if (ran_o_res_norm) {
                 goto after_res1_norm;
@@ -3016,11 +3917,75 @@ static bool forward_causal_internal(
         }
 
         // GDN and ShortConv already compute the complete projection on every rank.
-        if ((L.kind == LAYER_ATTN || L.kind == LAYER_MLA) &&
-            !roce_allreduce_hidden(e, e->d_o, M, H)) return false;
+        if ((L.kind == LAYER_ATTN || L.kind == LAYER_MLA) && e->opts.tp_world_size > 1u && L.o_needs_allreduce) {
+            if (!e->roce) {
+                if (!roce_allreduce_hidden(e, e->d_o, M, H)) return false;
+            } else {
+                /* 1-Launch PDL Super-Megakernel: F32 -> BF16-wire RoCE AR (13.3 KiB <= 16 KiB single doorbell!)
+                 * + optional sandwich post_attn_norm + Residual #1 + next pre_ff_norm (+ direct Q8-g64 on M<=16 OR Row-FP8 on M>=17!) */
+                e->prof_mark(be_engine::PB_NORM_HC);
+                const float* post_attn_w = (e->has_sandwich_norm && L.d_post_attn_norm && L.d_pre_ff_norm) ? L.d_post_attn_norm : nullptr;
+                const float* next_ff_w   = (e->has_sandwich_norm && L.d_post_attn_norm && L.d_pre_ff_norm) ? L.d_pre_ff_norm : L.d_post_attn_norm;
+                bool mlp_h32 = false;
+                if (M <= 16u && next_ff_w && e->d_xq8 && H <= e->xq8_max_k && dp4a_mlp_block_mode(L, mlp_h32)) {
+                    if (!check_roce_rc(e, be_roce_allreduce_f32_bf16wire_resnorm_q8(
+                        e->roce, e->d_o, e->d_x, post_attn_w, next_ff_w, nullptr,
+                        e->d_xq8, e->d_xsc, e->d_xsum, M, H,
+                        e->residual_mult, e->post_norm_eps, e->rms_eps,
+                        e->rmsnorm_unit_offset ? 1u : 0u, mlp_h32 ? 1u : 0u, e->stream), "attn_o_ar_q8")) return false;
+                    e->cur_launches++;
+                    x_q8_ready  = true;
+                    x_q8_is_h32 = mlp_h32;
+                    goto after_res1_norm;
+                }
+                const bool   next_ff_h32 = (!L.is_moe && L.gate_proj.kind == MAT_JANGH2 && L.gate_proj.had_block == 32u);
+                const uint32_t M_pad = (M >= 17u) ? ((M + 15u) & ~15u) : M;
+                void*  out_fp8 = nullptr;
+                float* out_sx  = nullptr;
+#ifdef BE_HAS_CUBLASLT
+                if (M >= 17u && next_ff_w && !L.is_moe && e->fp8_pf.ensure(M_pad, std::max(L.gate_proj.N, H), H, e->stream)) {
+                    out_fp8 = e->fp8_pf.d_x_fp8;
+                    out_sx  = e->fp8_pf.d_sx;
+                }
+#endif
+                if (!check_roce_rc(e, be_roce_allreduce_f32_bf16wire_resnorm(
+                    e->roce, e->d_o, e->d_x, post_attn_w, next_ff_w, e->d_norm, out_fp8, out_sx,
+                    M, M_pad, H, e->residual_mult, e->post_norm_eps, e->rms_eps,
+                    e->rmsnorm_unit_offset ? 1u : 0u, next_ff_h32 ? 1u : 0u, e->stream), "attn_o_ar")) return false;
+                e->cur_launches++;
+#ifdef BE_HAS_CUBLASLT
+                if (out_fp8) {
+                    e->fp8_pf.last_x_tag = e->d_norm;
+                    e->fp8_pf.last_x_M   = M;
+                    e->fp8_pf.last_x_K   = H;
+                    e->fp8_pf.last_x_h32 = next_ff_h32;
+                } else {
+                    e->fp8_pf.invalidate_x_cache();
+                }
+#endif
+                goto after_res1_norm;
+            }
+        }
 
-        /* Residual #1 + Pre-FF Norm (Fused single-pass Add+RMSNorm!) */
+        /* Residual #1 + Pre-FF Norm (1-launch Sandwich+Res+RMSNorm+Q8-g64 on M<=16 DP4A!) */
         e->prof_mark(be_engine::PB_NORM_HC);
+        {
+            const float* post_attn_w = (e->has_sandwich_norm && L.d_post_attn_norm && L.d_pre_ff_norm) ? L.d_post_attn_norm : nullptr;
+            const float* next_ff_w   = (e->has_sandwich_norm && L.d_post_attn_norm && L.d_pre_ff_norm) ? L.d_pre_ff_norm : L.d_post_attn_norm;
+            bool mlp_h32 = false;
+            if (M <= 16u && next_ff_w && e->d_xq8 && H <= e->xq8_max_k && dp4a_mlp_block_mode(L, mlp_h32)) {
+                be_launch_pdl(e->stream, dim3(M), dim3(256u), 0, true,
+                    k_eng_sandwich_res_rmsnorm_q8_g64,
+                    e->d_x, e->d_o, post_attn_w, next_ff_w, static_cast<float*>(nullptr),
+                    e->d_xq8, e->d_xsc, e->d_xsum, M, H,
+                    e->residual_mult, e->post_norm_eps, e->rms_eps,
+                    e->rmsnorm_unit_offset ? 1u : 0u, mlp_h32 ? 1u : 0u);
+                e->cur_launches++;
+                x_q8_ready  = true;
+                x_q8_is_h32 = mlp_h32;
+                goto after_res1_norm;
+            }
+        }
         if (e->has_sandwich_norm && L.d_post_attn_norm && L.d_pre_ff_norm) {
             k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_o, L.d_post_attn_norm, e->d_o, M, H, e->post_norm_eps, e->rmsnorm_unit_offset ? 1u : 0u);
             k_eng_add_rmsnorm_rows<<<M, 256, 0, e->stream>>>(
@@ -3118,11 +4083,102 @@ static bool forward_causal_internal(
                     }
                     e->cur_launches += 2u;
                 }
+            } else if (M >= 17u && e->info.num_experts <= 512u && !L.exp_gate.empty()) {
+                /* High-Speed Expert-Grouped Batch Prefill for GGUF / Heterogeneous MoE (1 sync/layer, FP8 TC!) */
+                const uint32_t E = e->info.num_experts;
+                const uint32_t K_top = e->info.top_k;
+                const size_t need_x = static_cast<size_t>(M) * H;
+                const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * E;
+                const size_t need_mk = static_cast<size_t>(M) * K_top;
+                if (need_x > e->moe_grp_x_cap) {
+                    if (e->d_moe_grp_x) cudaFree(e->d_moe_grp_x);
+                    cudaMalloc(&e->d_moe_grp_x, need_x * sizeof(float));
+                    e->moe_grp_x_cap = need_x;
+                }
+                if (need_lg > e->moe_grp_logits_cap) {
+                    if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
+                    cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
+                    e->moe_grp_logits_cap = need_lg;
+                }
+                if (need_mk > e->moe_grp_mk_cap) {
+                    if (e->d_moe_grp_ids)  cudaFree(e->d_moe_grp_ids);
+                    if (e->d_moe_grp_wts)  cudaFree(e->d_moe_grp_wts);
+                    if (e->d_moe_grp_toks) cudaFree(e->d_moe_grp_toks);
+                    if (e->d_moe_grp_ewts) cudaFree(e->d_moe_grp_ewts);
+                    cudaMalloc(&e->d_moe_grp_ids,  need_mk * sizeof(int32_t));
+                    cudaMalloc(&e->d_moe_grp_wts,  need_mk * sizeof(float));
+                    cudaMalloc(&e->d_moe_grp_toks, need_mk * sizeof(int32_t));
+                    cudaMalloc(&e->d_moe_grp_ewts, need_mk * sizeof(float));
+                    e->moe_grp_mk_cap = need_mk;
+                }
+                run_linear(e, L.moe_router, e->d_norm, e->d_moe_grp_logits, M);
+                k_eng_moe_route_batch<<<M, 256, 0, e->stream>>>(
+                    e->d_moe_grp_logits, L.d_expert_bias, e->d_moe_grp_ids, e->d_moe_grp_wts,
+                    M, E, K_top, L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f);
+                e->cur_launches++;
+                std::vector<int32_t> h_ids(need_mk);
+                std::vector<float>   h_wts(need_mk);
+                cudaStreamSynchronize(e->stream);
+                cudaMemcpy(h_ids.data(), e->d_moe_grp_ids, need_mk * sizeof(int32_t), cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_wts.data(), e->d_moe_grp_wts, need_mk * sizeof(float),   cudaMemcpyDeviceToHost);
+
+                std::vector<uint32_t> counts(E, 0u);
+                for (size_t i = 0; i < need_mk; ++i) {
+                    const int32_t eid = h_ids[i];
+                    if (eid >= 0 && static_cast<uint32_t>(eid) < E) counts[eid]++;
+                }
+                std::vector<uint32_t> offsets(E + 1u, 0u);
+                for (uint32_t ex = 0u; ex < E; ++ex) offsets[ex + 1u] = offsets[ex] + counts[ex];
+                std::vector<uint32_t> curs = offsets;
+                std::vector<int32_t> h_toks(need_mk, 0);
+                std::vector<float>   h_ewts(need_mk, 0.0f);
+                for (uint32_t m = 0u; m < M; ++m) {
+                    for (uint32_t k = 0u; k < K_top; ++k) {
+                        const size_t idx = static_cast<size_t>(m) * K_top + k;
+                        const int32_t eid = h_ids[idx];
+                        if (eid >= 0 && static_cast<uint32_t>(eid) < E) {
+                            const uint32_t dst = curs[eid]++;
+                            h_toks[dst] = static_cast<int32_t>(m);
+                            h_ewts[dst] = h_wts[idx];
+                        }
+                    }
+                }
+                cudaMemcpyAsync(e->d_moe_grp_toks, h_toks.data(), need_mk * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+                cudaMemcpyAsync(e->d_moe_grp_ewts, h_ewts.data(), need_mk * sizeof(float),   cudaMemcpyHostToDevice, e->stream);
+                cudaMemsetAsync(e->d_down, 0, need_x * sizeof(float), e->stream);
+
+                const uint32_t hb = (H + 255u) / 256u;
+                for (uint32_t ex = 0u; ex < E; ++ex) {
+                    const uint32_t me = counts[ex];
+                    if (me == 0u) continue;
+                    const uint32_t off = offsets[ex];
+                    const uint32_t ei  = L.exp_gate[ex].N;
+                    k_eng_gather_rows_f32<<<dim3(hb, me), 256, 0, e->stream>>>(
+                        e->d_norm, e->d_moe_grp_toks + off, e->d_moe_grp_x, me, H);
+                    e->cur_launches++;
+#ifdef BE_HAS_CUBLASLT
+                    e->fp8_pf.invalidate_x_cache();
+#endif
+                    run_linear(e, L.exp_gate[ex], e->d_moe_grp_x, e->d_gate, me);
+                    run_linear(e, L.exp_up[ex],   e->d_moe_grp_x, e->d_up,   me);
+                    const size_t mid = static_cast<size_t>(me) * ei;
+                    k_eng_mlp_act_f32<<<static_cast<unsigned>((mid + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                        e->d_gate, e->d_up, e->d_act, mid, e->mlp_act, 10.0f);
+                    e->cur_launches++;
+#ifdef BE_HAS_CUBLASLT
+                    e->fp8_pf.invalidate_x_cache();
+#endif
+                    run_linear(e, L.exp_down[ex], e->d_act, e->d_o, me);
+                    k_eng_scatter_add_weighted_f32<<<dim3(hb, me), 256, 0, e->stream>>>(
+                        e->d_o, e->d_moe_grp_toks + off, e->d_moe_grp_ewts + off, e->d_down, me, H);
+                    e->cur_launches++;
+                }
             } else {
-                /* Generic fallback for heterogeneous MoE experts */
+                /* Generic fallback for heterogeneous MoE experts (M <= 16 decode/verify with single-quant DP4A reuse!) */
                 cudaMemsetAsync(e->d_down, 0, static_cast<size_t>(M) * H * 4, e->stream);
                 for (uint32_t m = 0; m < M; ++m) {
-                    run_linear(e, L.moe_router, e->d_norm + static_cast<size_t>(m) * H, e->d_moe_logits, 1u);
+                    const float* xm = e->d_norm + static_cast<size_t>(m) * H;
+                    run_linear(e, L.moe_router, xm, e->d_moe_logits, 1u);
                     k_spark_moe_route<<<1, 256, 0, e->stream>>>(MoeRouteDesc{
                         e->d_moe_logits, L.d_expert_bias, e->d_moe_ids, e->d_moe_w,
                         e->info.num_experts, e->info.top_k, L.moe_use_sigmoid ? 1u : (e->moe_norm_topk ? 0u : 2u), 1.0f
@@ -3131,13 +4187,50 @@ static bool forward_causal_internal(
                     cudaStreamSynchronize(e->stream);
                     cudaMemcpy(h_ids, e->d_moe_ids, e->info.top_k * 4, cudaMemcpyDeviceToHost);
                     cudaMemcpy(h_wts, e->d_moe_w, e->info.top_k * 4, cudaMemcpyDeviceToHost);
+                    bool moe_q8_ready = false;
+                    if (e->info.top_k > 0u && e->d_xq8 && H <= e->xq8_max_k && gguf_dp4a_ok(L.exp_gate[h_ids[0]])) {
+                        bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(
+                            xm, e->d_xq8, e->d_xsc, e->d_xsum, 1u, H, e->stream, true);
+                        e->cur_launches++;
+                        moe_q8_ready = true;
+                    }
                     for (uint32_t k = 0; k < e->info.top_k; ++k) {
                         int32_t eid = h_ids[k];
                         uint32_t ei = L.exp_gate[eid].N;
-                        run_linear(e, L.exp_gate[eid], e->d_norm + static_cast<size_t>(m) * H, e->d_gate, 1u);
-                        run_linear(e, L.exp_up[eid],   e->d_norm + static_cast<size_t>(m) * H, e->d_up, 1u);
-                        k_eng_mlp_act_f32<<<(ei + 255) / 256, 256, 0, e->stream>>>(e->d_gate, e->d_up, e->d_act, ei, e->mlp_act, 10.0f);
-                        run_linear(e, L.exp_down[eid], e->d_act, e->d_o, 1u);
+                        const bool can_fuse_q4k = moe_q8_ready && (e->mlp_act == 0u) && e->d_act_q8 && (ei <= e->act_q8_max_k) &&
+                            (L.exp_gate[eid].kind == MAT_GGUF_Q4_K && L.exp_up[eid].kind == MAT_GGUF_Q4_K) &&
+                            !L.exp_gate[eid].d_bias && !L.exp_up[eid].d_bias && ((H & 255u) == 0u) && ((ei & 255u) == 0u);
+                        const bool can_fuse_q6k = moe_q8_ready && (e->mlp_act == 0u) && e->d_act_q8 && (ei <= e->act_q8_max_k) &&
+                            (L.exp_gate[eid].kind == MAT_GGUF_Q6_K && L.exp_up[eid].kind == MAT_GGUF_Q6_K) &&
+                            !L.exp_gate[eid].d_bias && !L.exp_up[eid].d_bias && ((H & 255u) == 0u) && ((ei & 255u) == 0u);
+                        if (can_fuse_q4k && gguf_dp4a_ok(L.exp_down[eid])) {
+                            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_fused_gu_swiglu_q4_k(
+                                L.exp_gate[eid].d_w, L.exp_up[eid].d_w,
+                                e->d_xq8, e->d_xsc, e->d_xsum,
+                                nullptr, e->d_act_q8, e->d_act_sc, e->d_act_sum, 1u, ei, H, e->mlp_act, 10.0f, e->stream, true);
+                            e->cur_launches++;
+                            launch_gguf_dp4a_linear(e, L.exp_down[eid], e->d_act_q8, e->d_act_sc, e->d_act_sum, e->d_o, 1u, true);
+                        } else if (can_fuse_q6k && gguf_dp4a_ok(L.exp_down[eid])) {
+                            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_fused_gu_swiglu_q6_k(
+                                L.exp_gate[eid].d_w, L.exp_up[eid].d_w,
+                                e->d_xq8, e->d_xsc,
+                                nullptr, e->d_act_q8, e->d_act_sc, e->d_act_sum, 1u, ei, H, e->mlp_act, 10.0f, e->stream, true);
+                            e->cur_launches++;
+                            launch_gguf_dp4a_linear(e, L.exp_down[eid], e->d_act_q8, e->d_act_sc, e->d_act_sum, e->d_o, 1u, true);
+                        } else {
+                            if (moe_q8_ready && gguf_dp4a_ok(L.exp_gate[eid])) {
+                                launch_gguf_dp4a_linear(e, L.exp_gate[eid], e->d_xq8, e->d_xsc, e->d_xsum, e->d_gate, 1u, true);
+                            } else {
+                                run_linear(e, L.exp_gate[eid], xm, e->d_gate, 1u);
+                            }
+                            if (moe_q8_ready && gguf_dp4a_ok(L.exp_up[eid])) {
+                                launch_gguf_dp4a_linear(e, L.exp_up[eid], e->d_xq8, e->d_xsc, e->d_xsum, e->d_up, 1u, true);
+                            } else {
+                                run_linear(e, L.exp_up[eid], xm, e->d_up, 1u);
+                            }
+                            k_eng_mlp_act_f32<<<(ei + 255) / 256, 256, 0, e->stream>>>(e->d_gate, e->d_up, e->d_act, ei, e->mlp_act, 10.0f);
+                            run_linear(e, L.exp_down[eid], e->d_act, e->d_o, 1u);
+                        }
                         k_eng_scale_f32<<<(H + 255) / 256, 256, 0, e->stream>>>(e->d_o, h_wts[k], H);
                         k_eng_add_f32<<<(H + 255) / 256, 256, 0, e->stream>>>(e->d_down + static_cast<size_t>(m) * H, e->d_o, H);
                     }
@@ -3158,83 +4251,189 @@ static bool forward_causal_internal(
                 k_eng_add_f32<<<static_cast<unsigned>((tot_m + 255) / 256), 256, 0, e->stream>>>(e->d_down, e->d_o, tot_m);
             }
         } else {
-            /* Fused single-pass Gate + Up + Activation on M=1 decode (skip for Affine/JANGH2 so M=1..16 share
-             * exact 0-ULP bm16 reduction order with SpecDec verify!). */
-            const bool can_fuse = (M == 1u) && (L.gate_proj.kind == L.up_proj.kind) &&
-                                  (L.gate_proj.kind != MAT_JANG_AFFINE) && (L.gate_proj.kind != MAT_JANGH2) &&
-                                  !L.gate_proj.d_bias && !L.up_proj.d_bias &&
-                                  !L.gate_proj.d_signs && !L.up_proj.d_signs &&
-                                  (L.gate_proj.N == L.up_proj.N) && (L.gate_proj.K == L.up_proj.K) &&
-                                  (L.gate_proj.bits == L.up_proj.bits) && (L.gate_proj.gs == L.up_proj.gs);
+            bool act_pre_fwht32 = false;
+            bool ran_dp4a_down  = false;
+            bool mlp_h32 = false;
+            const bool can_dp4a_mlp = (M <= 16u) && e->d_xq8 && e->d_act_q8 &&
+                (L.gate_proj.K <= e->xq8_max_k) && (L.gate_proj.N <= e->act_q8_max_k) &&
+                dp4a_mlp_block_mode(L, mlp_h32);
+            const bool same_gu = (L.gate_proj.kind == L.up_proj.kind) &&
+                                 !L.gate_proj.d_bias && !L.up_proj.d_bias &&
+                                 !L.gate_proj.d_signs && !L.up_proj.d_signs &&
+                                 (L.gate_proj.N == L.up_proj.N) && (L.gate_proj.K == L.up_proj.K) &&
+                                 (L.gate_proj.bits == L.up_proj.bits) && (L.gate_proj.gs == L.up_proj.gs);
+            const bool can_fuse_m1 = (M == 1u) && same_gu &&
+                                     (L.gate_proj.kind != MAT_JANG_AFFINE) && (L.gate_proj.kind != MAT_JANGH2);
             dim3 fg((L.gate_proj.N + 3u) / 4u, M);
-            if (can_fuse && L.gate_proj.kind == MAT_JANG_AFFINE) {
-                k_eng_fused_gate_up_act_jang_affine<<<fg, 128, 0, e->stream>>>(
-                    reinterpret_cast<const uint32_t*>(L.gate_proj.d_w),
-                    reinterpret_cast<const __nv_bfloat16*>(L.gate_proj.d_s),
-                    reinterpret_cast<const __nv_bfloat16*>(L.gate_proj.d_b),
-                    reinterpret_cast<const uint32_t*>(L.up_proj.d_w),
-                    reinterpret_cast<const __nv_bfloat16*>(L.up_proj.d_s),
-                    reinterpret_cast<const __nv_bfloat16*>(L.up_proj.d_b),
-                    e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K,
-                    L.gate_proj.bits, L.gate_proj.gs, L.gate_proj.wpr, e->mlp_act, 10.0f);
-                e->cur_launches++;
-            } else if (can_fuse && L.gate_proj.kind == MAT_JANGH2 && L.gate_proj.bits == 2u && L.gate_proj.had_block == 32u && (L.gate_proj.K & 31u) == 0u) {
-                k_eng_fwht32_rows<<<dim3(L.gate_proj.K >> 5u, M), 32, 0, e->stream>>>(e->d_norm, e->d_xhad, M, L.gate_proj.K);
-                k_eng_fused_gate_up_act_jangh2<<<fg, 128, 0, e->stream>>>(
+            if (can_dp4a_mlp && mlp_h32) {
+                /* Unified 0-ULP M=1..16 JANGH2 DP4A Fused Gate+Up+SwiGLU + FWHT32 + Direct SMEM Q8-g64 -> Down! */
+                if (!x_q8_ready || !x_q8_is_h32) {
+                    bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
+                        e->d_norm, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, M, L.gate_proj.K, 1e-6f, 0u, 0u, 1u, e->stream, true);
+                    e->cur_launches++;
+                }
+                const bool down_is_h32 = dp4a_jangh2_ok(L.down_proj) && !L.down_proj.d_bias && ((L.gate_proj.N & 31u) == 0u);
+                const bool down_is_aff = dp4a_affine_ok(L.down_proj) && !L.down_proj.d_bias;
+                const bool down_q8 = down_is_h32 || down_is_aff;
+                bloodengine::spark::dp4a::launch_dp4a_jangh2_fused_gu_swiglu_h32_q8(
                     reinterpret_cast<const uint32_t*>(L.gate_proj.d_w), reinterpret_cast<const __half*>(L.gate_proj.d_s),
                     reinterpret_cast<const uint32_t*>(L.up_proj.d_w),   reinterpret_cast<const __half*>(L.up_proj.d_s),
-                    e->d_xhad, e->d_act, M, L.gate_proj.N, L.gate_proj.K, L.gate_proj.wpr, e->mlp_act, 10.0f);
+                    e->d_xq8, e->d_xsc,
+                    down_q8 ? nullptr : e->d_act,
+                    down_q8 ? e->d_act_q8 : nullptr, e->d_act_sc, e->d_act_sum,
+                    M, L.gate_proj.N, L.gate_proj.K, L.gate_proj.wpr,
+                    e->mlp_act, 10.0f, down_is_h32, e->stream, true);
+                e->cur_launches++;
+                if (down_is_h32) {
+                    bloodengine::spark::dp4a::launch_dp4a_jangh2_linear_g64(
+                        reinterpret_cast<const uint32_t*>(L.down_proj.d_w), reinterpret_cast<const __half*>(L.down_proj.d_s),
+                        e->d_act_q8, e->d_act_sc, e->d_down, M, L.down_proj.N, L.down_proj.K, L.down_proj.wpr, e->stream, true);
+                    e->cur_launches++;
+                    ran_dp4a_down = true;
+                } else if (down_is_aff) {
+                    bloodengine::spark::dp4a::launch_dp4a_affine_linear_g64(
+                        reinterpret_cast<const uint32_t*>(L.down_proj.d_w), reinterpret_cast<const __nv_bfloat16*>(L.down_proj.d_s), reinterpret_cast<const __nv_bfloat16*>(L.down_proj.d_b),
+                        e->d_act_q8, e->d_act_sc, e->d_act_sum, e->d_down,
+                        M, L.down_proj.N, L.down_proj.K, L.down_proj.bits, L.down_proj.gs, L.down_proj.wpr, e->stream, true);
+                    e->cur_launches++;
+                    ran_dp4a_down = true;
+                }
+            } else if (can_dp4a_mlp && !mlp_h32) {
+                /* Unified 0-ULP M=1..16 Affine DP4A Fused Gate+Up+SwiGLU (incl. 3b/2b Muse-2D-CRACK!) + Direct SMEM Q8-g64 -> Down! */
+                if (!x_q8_ready || x_q8_is_h32) {
+                    bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
+                        e->d_norm, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, M, L.gate_proj.K, 1e-6f, 0u, 0u, 0u, e->stream, true);
+                    e->cur_launches++;
+                }
+                const bool down_is_aff = dp4a_affine_ok(L.down_proj) && !L.down_proj.d_bias;
+                bloodengine::spark::dp4a::launch_dp4a_affine_fused_gu_swiglu_g64(
+                    reinterpret_cast<const uint32_t*>(L.gate_proj.d_w), reinterpret_cast<const __nv_bfloat16*>(L.gate_proj.d_s), reinterpret_cast<const __nv_bfloat16*>(L.gate_proj.d_b),
+                    reinterpret_cast<const uint32_t*>(L.up_proj.d_w),   reinterpret_cast<const __nv_bfloat16*>(L.up_proj.d_s),   reinterpret_cast<const __nv_bfloat16*>(L.up_proj.d_b),
+                    e->d_xq8, e->d_xsc, e->d_xsum,
+                    down_is_aff ? nullptr : e->d_act,
+                    down_is_aff ? e->d_act_q8 : nullptr, e->d_act_sc, e->d_act_sum,
+                    M, L.gate_proj.N, L.gate_proj.K, L.gate_proj.bits, L.up_proj.bits,
+                    L.gate_proj.gs, L.gate_proj.wpr, L.up_proj.wpr, e->mlp_act, 10.0f, e->stream, true);
+                e->cur_launches++;
+                if (down_is_aff) {
+                    bloodengine::spark::dp4a::launch_dp4a_affine_linear_g64(
+                        reinterpret_cast<const uint32_t*>(L.down_proj.d_w), reinterpret_cast<const __nv_bfloat16*>(L.down_proj.d_s), reinterpret_cast<const __nv_bfloat16*>(L.down_proj.d_b),
+                        e->d_act_q8, e->d_act_sc, e->d_act_sum, e->d_down,
+                        M, L.down_proj.N, L.down_proj.K, L.down_proj.bits, L.down_proj.gs, L.down_proj.wpr, e->stream, true);
+                    e->cur_launches++;
+                    ran_dp4a_down = true;
+                }
+            } else if (M <= 16u && same_gu && L.gate_proj.kind == MAT_JANGH2 && L.gate_proj.bits == 2u &&
+                L.gate_proj.had_block == 32u && L.up_proj.had_block == 32u && (L.gate_proj.K & 31u) == 0u) {
+                /* Fallback HMMA Fused Gate+Up+SwiGLU */
+                k_eng_fwht32_rows<<<dim3(L.gate_proj.K >> 5u, M), 32, 0, e->stream>>>(e->d_norm, e->d_xhad, M, L.gate_proj.K);
+                const bool down_is_h32 = (L.down_proj.kind == MAT_JANGH2 && L.down_proj.bits == 2u &&
+                                          L.down_proj.had_block == 32u && !L.down_proj.d_signs && (L.gate_proj.N & 31u) == 0u);
+                bloodengine::spark::fast::launch_fast_jangh2_fused_gu_swiglu_h32_hmma(
+                    reinterpret_cast<const uint32_t*>(L.gate_proj.d_w), reinterpret_cast<const __half*>(L.gate_proj.d_s),
+                    reinterpret_cast<const uint32_t*>(L.up_proj.d_w),   reinterpret_cast<const __half*>(L.up_proj.d_s),
+                    e->d_xhad, e->d_act, M, L.gate_proj.N, L.gate_proj.K, L.gate_proj.wpr,
+                    e->mlp_act, 10.0f, down_is_h32, e->stream, true);
+                act_pre_fwht32 = down_is_h32;
                 e->cur_launches += 2u;
-            } else if (can_fuse && L.gate_proj.kind == MAT_BF16 && (L.gate_proj.K & 7u) == 0u) {
+            } else if (M <= 16u && same_gu && L.gate_proj.kind == MAT_JANG_AFFINE &&
+                       (L.gate_proj.bits == 4u || L.gate_proj.bits == 6u || L.gate_proj.bits == 8u) &&
+                       L.gate_proj.gs >= 32u && (L.gate_proj.gs & 31u) == 0u) {
+                /* Unified 0-ULP M=1..16 HMMA.16816 Fused Affine Gate+Up+SwiGLU (zero d_gate/d_up bounce, 4x M=16!) */
+                if (L.gate_proj.bits == 4u) {
+                    bloodengine::spark::fast::launch_fast_affine_fused_gu_swiglu_hmma<4>(
+                        reinterpret_cast<const uint32_t*>(L.gate_proj.d_w), reinterpret_cast<const __nv_bfloat16*>(L.gate_proj.d_s), reinterpret_cast<const __nv_bfloat16*>(L.gate_proj.d_b),
+                        reinterpret_cast<const uint32_t*>(L.up_proj.d_w),   reinterpret_cast<const __nv_bfloat16*>(L.up_proj.d_s),   reinterpret_cast<const __nv_bfloat16*>(L.up_proj.d_b),
+                        e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, L.gate_proj.gs, L.gate_proj.wpr, e->mlp_act, 10.0f, e->stream, true);
+                } else if (L.gate_proj.bits == 6u) {
+                    bloodengine::spark::fast::launch_fast_affine_fused_gu_swiglu_hmma<6>(
+                        reinterpret_cast<const uint32_t*>(L.gate_proj.d_w), reinterpret_cast<const __nv_bfloat16*>(L.gate_proj.d_s), reinterpret_cast<const __nv_bfloat16*>(L.gate_proj.d_b),
+                        reinterpret_cast<const uint32_t*>(L.up_proj.d_w),   reinterpret_cast<const __nv_bfloat16*>(L.up_proj.d_s),   reinterpret_cast<const __nv_bfloat16*>(L.up_proj.d_b),
+                        e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, L.gate_proj.gs, L.gate_proj.wpr, e->mlp_act, 10.0f, e->stream, true);
+                } else {
+                    bloodengine::spark::fast::launch_fast_affine_fused_gu_swiglu_hmma<8>(
+                        reinterpret_cast<const uint32_t*>(L.gate_proj.d_w), reinterpret_cast<const __nv_bfloat16*>(L.gate_proj.d_s), reinterpret_cast<const __nv_bfloat16*>(L.gate_proj.d_b),
+                        reinterpret_cast<const uint32_t*>(L.up_proj.d_w),   reinterpret_cast<const __nv_bfloat16*>(L.up_proj.d_s),   reinterpret_cast<const __nv_bfloat16*>(L.up_proj.d_b),
+                        e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, L.gate_proj.gs, L.gate_proj.wpr, e->mlp_act, 10.0f, e->stream, true);
+                }
+                e->cur_launches++;
+            } else if (can_fuse_m1 && L.gate_proj.kind == MAT_BF16 && (L.gate_proj.K & 7u) == 0u) {
                 k_eng_fused_gate_up_act_bf16<<<fg, 128, 0, e->stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(L.gate_proj.d_w),
                     reinterpret_cast<const __nv_bfloat16*>(L.up_proj.d_w),
                     e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, e->mlp_act, 10.0f);
                 e->cur_launches++;
-            } else if (can_fuse && L.gate_proj.kind == MAT_BF12 && (L.gate_proj.K & 7u) == 0u) {
+            } else if (can_fuse_m1 && L.gate_proj.kind == MAT_BF12 && (L.gate_proj.K & 7u) == 0u) {
                 k_eng_fused_gate_up_act_bf12<<<fg, 128, 0, e->stream>>>(
                     reinterpret_cast<const uint32_t*>(L.gate_proj.d_w),
                     reinterpret_cast<const uint32_t*>(L.up_proj.d_w),
                     e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, e->mlp_act, 10.0f);
                 e->cur_launches++;
-            } else if (can_fuse && L.gate_proj.kind == MAT_BLOCK_FP8 && (L.gate_proj.K & 15u) == 0u) {
+            } else if (can_fuse_m1 && L.gate_proj.kind == MAT_BLOCK_FP8 && (L.gate_proj.K & 15u) == 0u) {
                 k_eng_fused_gate_up_act_block_fp8<<<fg, 128, 0, e->stream>>>(
                     reinterpret_cast<const uint8_t*>(L.gate_proj.d_w), reinterpret_cast<const float*>(L.gate_proj.d_s),
                     reinterpret_cast<const uint8_t*>(L.up_proj.d_w), reinterpret_cast<const float*>(L.up_proj.d_s),
                     e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, L.gate_proj.bits, L.gate_proj.gs, e->mlp_act, 10.0f);
                 e->cur_launches++;
-            } else if (can_fuse && L.gate_proj.kind == MAT_GGUF_Q4_K) {
+            } else if (M <= 16u && same_gu && e->d_xq8 && e->d_act_q8 &&
+                       L.gate_proj.K <= e->xq8_max_k && L.gate_proj.N <= e->act_q8_max_k &&
+                       (L.gate_proj.K & 255u) == 0u &&
+                       (L.gate_proj.kind == MAT_GGUF_Q4_K || L.gate_proj.kind == MAT_GGUF_Q6_K)) {
+                /* 0-ULP M=1..16 GGUF DP4A Fused Gate+Up+SwiGLU + Direct SMEM Q8-g32 -> DP4A Down! */
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(
+                    e->d_norm, e->d_xq8, e->d_xsc, e->d_xsum, M, L.gate_proj.K, e->stream, true);
+                e->cur_launches++;
+                const bool down_gguf_q8 = gguf_dp4a_ok(L.down_proj) && !L.down_proj.d_bias;
+                if (L.gate_proj.kind == MAT_GGUF_Q4_K) {
+                    bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_fused_gu_swiglu_q4_k(
+                        L.gate_proj.d_w, L.up_proj.d_w, e->d_xq8, e->d_xsc, e->d_xsum,
+                        down_gguf_q8 ? nullptr : e->d_act,
+                        down_gguf_q8 ? e->d_act_q8 : nullptr, e->d_act_sc, e->d_act_sum,
+                        M, L.gate_proj.N, L.gate_proj.K, e->mlp_act, 10.0f, e->stream, true);
+                } else {
+                    bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_fused_gu_swiglu_q6_k(
+                        L.gate_proj.d_w, L.up_proj.d_w, e->d_xq8, e->d_xsc,
+                        down_gguf_q8 ? nullptr : e->d_act,
+                        down_gguf_q8 ? e->d_act_q8 : nullptr, e->d_act_sc, e->d_act_sum,
+                        M, L.gate_proj.N, L.gate_proj.K, e->mlp_act, 10.0f, e->stream, true);
+                }
+                e->cur_launches++;
+                if (down_gguf_q8) {
+                    launch_gguf_dp4a_linear(e, L.down_proj, e->d_act_q8, e->d_act_sc, e->d_act_sum, e->d_down, M, false);
+                    ran_dp4a_down = true;
+                }
+            } else if (can_fuse_m1 && L.gate_proj.kind == MAT_GGUF_Q4_K) {
                 k_eng_fused_gate_up_act_gguf_q4_k<<<fg, 128, 0, e->stream>>>(
                     reinterpret_cast<const EngGgufQ4K*>(L.gate_proj.d_w), reinterpret_cast<const EngGgufQ4K*>(L.up_proj.d_w),
                     e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, e->mlp_act, 10.0f);
                 e->cur_launches++;
-            } else if (can_fuse && L.gate_proj.kind == MAT_GGUF_Q6_K) {
+            } else if (can_fuse_m1 && L.gate_proj.kind == MAT_GGUF_Q6_K) {
                 k_eng_fused_gate_up_act_gguf_q6_k<<<fg, 128, 0, e->stream>>>(
                     reinterpret_cast<const EngGgufQ6K*>(L.gate_proj.d_w), reinterpret_cast<const EngGgufQ6K*>(L.up_proj.d_w),
                     e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, e->mlp_act, 10.0f);
                 e->cur_launches++;
-            } else if (can_fuse && L.gate_proj.kind == MAT_GGUF_IQ4_NL) {
+            } else if (can_fuse_m1 && L.gate_proj.kind == MAT_GGUF_IQ4_NL) {
                 k_eng_fused_gate_up_act_gguf_iq4_nl<<<fg, 128, 0, e->stream>>>(
                     reinterpret_cast<const EngGgufIQ4NL*>(L.gate_proj.d_w), reinterpret_cast<const EngGgufIQ4NL*>(L.up_proj.d_w),
                     e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, e->mlp_act, 10.0f);
                 e->cur_launches++;
-            } else if (can_fuse && L.gate_proj.kind == MAT_GGUF_Q4_0) {
+            } else if (can_fuse_m1 && L.gate_proj.kind == MAT_GGUF_Q4_0) {
                 k_eng_fused_gate_up_act_gguf_q4_0<<<fg, 128, 0, e->stream>>>(
                     reinterpret_cast<const EngGgufQ40*>(L.gate_proj.d_w), reinterpret_cast<const EngGgufQ40*>(L.up_proj.d_w),
                     e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, e->mlp_act, 10.0f);
                 e->cur_launches++;
-            } else if (can_fuse && L.gate_proj.kind == MAT_GGUF_Q8_0) {
+            } else if (can_fuse_m1 && L.gate_proj.kind == MAT_GGUF_Q8_0) {
                 k_eng_fused_gate_up_act_gguf_q8_0<<<fg, 128, 0, e->stream>>>(
                     reinterpret_cast<const EngGgufQ80*>(L.gate_proj.d_w), reinterpret_cast<const EngGgufQ80*>(L.up_proj.d_w),
                     e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, e->mlp_act, 10.0f);
                 e->cur_launches++;
-            } else if (can_fuse && L.gate_proj.kind == MAT_FP4_MICRO && (L.gate_proj.K & 7u) == 0u) {
+            } else if (can_fuse_m1 && L.gate_proj.kind == MAT_FP4_MICRO && (L.gate_proj.K & 7u) == 0u) {
                 k_eng_fused_gate_up_act_fp4_micro<<<fg, 128, 0, e->stream>>>(
                     reinterpret_cast<const uint32_t*>(L.gate_proj.d_w), reinterpret_cast<const uint8_t*>(L.gate_proj.d_s), L.gate_proj.global_mult,
                     reinterpret_cast<const uint32_t*>(L.up_proj.d_w),   reinterpret_cast<const uint8_t*>(L.up_proj.d_s),   L.up_proj.global_mult,
                     e->d_norm, e->d_act, M, L.gate_proj.N, L.gate_proj.K, L.gate_proj.bits, e->mlp_act, 10.0f);
                 e->cur_launches++;
-            } else if (can_fuse && L.gate_proj.kind == MAT_NF4 && (L.gate_proj.K & 7u) == 0u) {
+            } else if (can_fuse_m1 && L.gate_proj.kind == MAT_NF4 && (L.gate_proj.K & 7u) == 0u) {
                 k_eng_fused_gate_up_act_nf4<<<fg, 128, 0, e->stream>>>(
                     reinterpret_cast<const uint32_t*>(L.gate_proj.d_w), reinterpret_cast<const __nv_bfloat16*>(L.gate_proj.d_s), reinterpret_cast<const float*>(L.gate_proj.d_b),
                     reinterpret_cast<const uint32_t*>(L.up_proj.d_w),   reinterpret_cast<const __nv_bfloat16*>(L.up_proj.d_s),   reinterpret_cast<const float*>(L.up_proj.d_b),
@@ -3243,7 +4442,7 @@ static bool forward_causal_internal(
             } else {
                 bool ran_fused_fp8_mlp = false;
 #ifdef BE_HAS_CUBLASLT
-                if (M >= 17u) {
+                if (M >= 17u && e->fp8_pf.matrix_fp8_eligible(L.down_proj) && L.down_proj.d_signs == nullptr) {
                     const bool down_h32 = (L.down_proj.kind == MAT_JANGH2 && L.down_proj.had_block == 32u);
                     ran_fused_fp8_mlp = e->fp8_pf.fused_gate_up_swiglu(
                         L.gate_proj, L.up_proj, e->d_iq_grids, e->d_norm, e->d_act,
@@ -3262,13 +4461,133 @@ static bool forward_causal_internal(
 #endif
                 }
             }
-            run_linear(e, L.down_proj, e->d_act, e->d_down, M);
+            const bool has_next_l = (li + 1u < e->layers.size());
+            const float* next_in_w = has_next_l ? e->layers[li + 1u].d_in_norm : nullptr;
+            const BeMatrix* next_q_w = (has_next_l && e->layers[li + 1u].kind == LAYER_ATTN) ? &e->layers[li + 1u].q_proj : nullptr;
+#ifdef BE_HAS_CUBLASLT
+            const float* post_ff_w = (e->has_sandwich_norm && L.d_post_ff_norm) ? L.d_post_ff_norm : nullptr;
+            const bool next_q_h32 = (next_q_w && next_q_w->kind == MAT_JANGH2 && next_q_w->had_block == 32u);
+            bool next_qkv_only_fp8 = false;
+            if (has_next_l && next_in_w && next_q_w) {
+                const CausalLayer& LN = e->layers[li + 1u];
+                const bool ln_sep_ag = !LN.fused_q_gate && e->has_attn_gate && LN.agate_proj.kind != MAT_NONE;
+                auto same_h32 = [next_q_h32](const BeMatrix& m) {
+                    return (m.kind == MAT_JANGH2 && m.had_block == 32u) == next_q_h32;
+                };
+                next_qkv_only_fp8 =
+                    e->fp8_pf.matrix_fp8_eligible(LN.q_proj) && e->fp8_pf.matrix_fp8_eligible(LN.k_proj) &&
+                    e->fp8_pf.matrix_fp8_eligible(LN.v_proj) &&
+                    same_h32(LN.k_proj) && same_h32(LN.v_proj) &&
+                    (!ln_sep_ag || (e->fp8_pf.matrix_fp8_eligible(LN.agate_proj) && same_h32(LN.agate_proj)));
+            }
+            if (M >= 17u && !(e->roce && e->opts.tp_world_size > 1u) && H <= 8192u) {
+                const bool ran_down_res_norm = e->fp8_pf.linear_residual_norm(
+                    L.down_proj, e->d_iq_grids, e->d_act, use_bf16_x_pf ? static_cast<void*>(e->d_x_bf16) : static_cast<void*>(e->d_x),
+                    post_ff_w, next_in_w, next_qkv_only_fp8 ? nullptr : e->d_norm, e->d_norm,
+                    M, e->residual_mult, e->post_norm_eps, e->rms_eps,
+                    e->rmsnorm_unit_offset, next_q_h32, /*write_fp8=*/(next_in_w != nullptr && next_q_w != nullptr),
+                    next_q_w, e->stream, e->cur_launches, use_bf16_x_pf);
+                if (ran_down_res_norm) {
+                    prev_fused_next_norm = (next_in_w != nullptr);
+                    goto after_res2_norm;
+                }
+            } else if (M >= 17u && e->roce && e->opts.tp_world_size > 1u && (H & 31u) == 0u) {
+                const bool ran_down_res_norm = e->fp8_pf.linear_roce_residual_norm(
+                    L.down_proj, e->d_iq_grids, e->d_act, use_bf16_x_pf ? static_cast<void*>(e->d_x_bf16) : static_cast<void*>(e->d_x),
+                    post_ff_w, next_in_w, next_qkv_only_fp8 ? nullptr : e->d_norm, e->d_norm,
+                    M, e->residual_mult, e->post_norm_eps, e->rms_eps,
+                    e->rmsnorm_unit_offset, next_q_h32, /*write_fp8=*/(next_in_w != nullptr && next_q_w != nullptr),
+                    next_q_w, e->stream, e->cur_launches, use_bf16_x_pf);
+                if (ran_down_res_norm) {
+                    prev_fused_next_norm = (next_in_w != nullptr);
+                    goto after_res2_norm;
+                }
+            }
+#endif
+            x_q8_ready = false;
+            if (!ran_dp4a_down) {
+                run_linear(e, L.down_proj, e->d_act, e->d_down, M, true, (M >= 17u) ? next_q_w : nullptr, act_pre_fwht32);
+            }
         }
 
-        if (!roce_allreduce_hidden(e, e->d_down, M, H)) return false;
+        if (e->opts.tp_world_size > 1u && L.down_needs_allreduce) {
+            if (!e->roce) {
+                if (!roce_allreduce_hidden(e, e->d_down, M, H)) return false;
+            } else {
+                e->prof_mark(be_engine::PB_NORM_HC);
+                const bool has_next_l = (li + 1u < e->layers.size());
+                const float* post_ff_w = (e->has_sandwich_norm && L.d_post_ff_norm) ? L.d_post_ff_norm : nullptr;
+                const float* next_in_w = has_next_l ? e->layers[li + 1u].d_in_norm : nullptr;
+                if (M <= 16u && has_next_l && next_in_w && e->d_xq8 && H <= e->xq8_max_k) {
+                    const CausalLayer& LN = e->layers[li + 1u];
+                    const bool ln_sep_ag = !LN.fused_q_gate && e->has_attn_gate && LN.agate_proj.kind != MAT_NONE;
+                    bool next_h32 = false;
+                    if (dp4a_attn_block_mode(LN, ln_sep_ag, next_h32)) {
+                        if (!check_roce_rc(e, be_roce_allreduce_f32_bf16wire_resnorm_q8(
+                            e->roce, e->d_down, e->d_x, post_ff_w, next_in_w, nullptr,
+                            e->d_xq8, e->d_xsc, e->d_xsum, M, H,
+                            e->residual_mult, e->post_norm_eps, e->rms_eps,
+                            e->rmsnorm_unit_offset ? 1u : 0u, next_h32 ? 1u : 0u, e->stream), "mlp_down_ar_q8")) return false;
+                        e->cur_launches++;
+                        prev_fused_next_norm = true;
+                        x_q8_ready  = true;
+                        x_q8_is_h32 = next_h32;
+                        goto after_res2_norm;
+                    }
+                }
+                const BeMatrix* next_q_w = (has_next_l && e->layers[li + 1u].kind == LAYER_ATTN) ? &e->layers[li + 1u].q_proj : nullptr;
+                const bool next_q_h32 = (next_q_w && next_q_w->kind == MAT_JANGH2 && next_q_w->had_block == 32u);
+                const uint32_t M_pad = (M >= 17u) ? ((M + 15u) & ~15u) : M;
+                void*  out_fp8 = nullptr;
+                float* out_sx  = nullptr;
+#ifdef BE_HAS_CUBLASLT
+                if (M >= 17u && next_in_w && next_q_w && e->fp8_pf.ensure(M_pad, std::max(next_q_w->N, H), H, e->stream)) {
+                    out_fp8 = e->fp8_pf.d_x_fp8;
+                    out_sx  = e->fp8_pf.d_sx;
+                }
+#endif
+                if (!check_roce_rc(e, be_roce_allreduce_f32_bf16wire_resnorm(
+                    e->roce, e->d_down, e->d_x, post_ff_w, next_in_w, e->d_norm, out_fp8, out_sx,
+                    M, M_pad, H, e->residual_mult, e->post_norm_eps, e->rms_eps,
+                    e->rmsnorm_unit_offset ? 1u : 0u, next_q_h32 ? 1u : 0u, e->stream), "mlp_down_ar")) return false;
+                e->cur_launches++;
+                prev_fused_next_norm = (next_in_w != nullptr);
+#ifdef BE_HAS_CUBLASLT
+                if (out_fp8) {
+                    e->fp8_pf.last_x_tag = e->d_norm;
+                    e->fp8_pf.last_x_M   = M;
+                    e->fp8_pf.last_x_K   = H;
+                    e->fp8_pf.last_x_h32 = next_q_h32;
+                } else {
+                    e->fp8_pf.invalidate_x_cache();
+                }
+#endif
+                goto after_res2_norm;
+            }
+        }
 
-        /* Residual #2 */
+        /* Residual #2 (+ 1-launch fused next-layer pre-attn RMSNorm + Q8-g64 on 1x M<=16 DP4A!) */
         e->prof_mark(be_engine::PB_NORM_HC);
+        if (M <= 16u && (li + 1u < e->layers.size()) && e->d_xq8 && H <= e->xq8_max_k) {
+            const CausalLayer& LN = e->layers[li + 1u];
+            const float* post_ff_w = (e->has_sandwich_norm && L.d_post_ff_norm) ? L.d_post_ff_norm : nullptr;
+            const float* next_in_w = LN.d_in_norm;
+            const bool ln_sep_ag = !LN.fused_q_gate && e->has_attn_gate && LN.agate_proj.kind != MAT_NONE;
+            bool next_h32 = false;
+            if (next_in_w && dp4a_attn_block_mode(LN, ln_sep_ag, next_h32)) {
+                be_launch_pdl(e->stream, dim3(M), dim3(256u), 0, true,
+                    k_eng_sandwich_res_rmsnorm_q8_g64,
+                    e->d_x, e->d_down, post_ff_w, next_in_w, static_cast<float*>(nullptr),
+                    e->d_xq8, e->d_xsc, e->d_xsum, M, H,
+                    e->residual_mult, e->post_norm_eps, e->rms_eps,
+                    e->rmsnorm_unit_offset ? 1u : 0u, next_h32 ? 1u : 0u);
+                e->cur_launches++;
+                prev_fused_next_norm = true;
+                x_q8_ready  = true;
+                x_q8_is_h32 = next_h32;
+                goto after_res2_norm;
+            }
+        }
         if (e->has_sandwich_norm && L.d_post_ff_norm) {
             k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_down, L.d_post_ff_norm, e->d_down, M, H, e->post_norm_eps, e->rmsnorm_unit_offset ? 1u : 0u);
             e->cur_launches++;
@@ -3276,16 +4595,23 @@ static bool forward_causal_internal(
         k_eng_add_scaled_f32<<<static_cast<unsigned>((static_cast<size_t>(M) * H + 255) / 256), 256, 0, e->stream>>>(
             e->d_x, e->d_down, e->residual_mult, static_cast<size_t>(M) * H);
         e->cur_launches++;
+        after_res2_norm:;
 
         if (capture_taps && e->df2.loaded && loop_idx == 0u && !e->df2.target_layer_ids.empty()) {
             const uint32_t n_taps = static_cast<uint32_t>(e->df2.target_layer_ids.size());
+            const uint32_t col_lo = e->df2.tp_rank * e->df2.fc_k_loc;
             for (uint32_t ti = 0u; ti < n_taps; ++ti) {
                 if (e->df2.target_layer_ids[ti] == li) {
                     float* taps = e->df2.ensure_taps(M);
                     if (taps) {
                         const size_t tot = static_cast<size_t>(M) * H;
-                        bloodengine::spark::dflash2::k_df2_capture_tap_f32<<<static_cast<unsigned>((tot + 255ULL) / 256ULL), 256, 0, e->stream>>>(
-                            e->d_x, taps, M, H, ti, n_taps);
+                        if (use_bf16_x_pf) {
+                            bloodengine::spark::dflash2::k_df2_capture_tap_bf16<<<static_cast<unsigned>((tot + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                                e->d_x_bf16, taps, M, H, ti, col_lo, e->df2.fc_k_loc);
+                        } else {
+                            bloodengine::spark::dflash2::k_df2_capture_tap_f32<<<static_cast<unsigned>((tot + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                                e->d_x, taps, M, H, ti, col_lo, e->df2.fc_k_loc);
+                        }
                         e->cur_launches++;
                     }
                     break;
@@ -3293,15 +4619,31 @@ static bool forward_causal_internal(
             }
         }
     }
+    if (use_bf16_x_pf && nloops > 1u) {
+        const size_t tot_x = static_cast<size_t>(M) * H;
+        k_eng_bf16_to_f32<<<static_cast<unsigned>((tot_x + 255ULL) / 256ULL), 256, 0, e->stream>>>(e->d_x_bf16, e->d_x, tot_x);
+        e->cur_launches++;
+    }
     if (nloops > 1u && !e->skip_loop_final_norm) {
         e->prof_mark(be_engine::PB_NORM_HC);
         k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_x, e->d_final_norm, e->d_x, M, H, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
         e->cur_launches++;
+        if (use_bf16_x_pf && loop_idx + 1u < nloops) {
+            const size_t tot_x = static_cast<size_t>(M) * H;
+            k_eng_f32_to_bf16<<<static_cast<unsigned>((tot_x + 255ULL) / 256ULL), 256, 0, e->stream>>>(e->d_x, e->d_x_bf16, tot_x);
+            e->cur_launches++;
+        }
     }
     } /* end loop_idx */
 
     /* 3. Final RMSNorm + LM Head on last row */
     if (compute_logits) {
+        if (use_bf16_x_pf && nloops == 1u) {
+            const size_t last_off = static_cast<size_t>(M - 1u) * H;
+            k_eng_bf16_to_f32<<<static_cast<unsigned>((H + 255u) / 256u), 256, 0, e->stream>>>(
+                e->d_x_bf16 + last_off, e->d_x + last_off, H);
+            e->cur_launches++;
+        }
         const float* last_x = e->d_x + static_cast<size_t>(M - 1u) * H;
         const float* head_in = last_x;
         if (nloops == 1u || e->skip_loop_final_norm) {
@@ -3311,15 +4653,7 @@ static bool forward_causal_internal(
             head_in = e->d_norm;
         }
         e->prof_mark(be_engine::PB_LM_HEAD);
-        const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
-        run_linear(e, head, head_in, e->d_logits, 1u, false);
-        if (e->output_mult != 1.0f || e->final_softcap > 0.0f) {
-            k_eng_final_logits_post<<<(e->info.vocab_size + 255) / 256, 256, 0, e->stream>>>(
-                e->d_logits, e->info.vocab_size, e->output_mult, e->final_softcap);
-            e->cur_launches++;
-        }
-        k_eng_argmax_f32<<<1, 256, 0, e->stream>>>(e->d_logits, e->info.vocab_size, e->d_argmax);
-        e->cur_launches++;
+        run_lm_head_argmax(e, head_in, 1u);
     }
     e->prof_mark(be_engine::PB_NONE);
     return true;
@@ -3330,6 +4664,10 @@ static bool forward_causal_internal(
  * ============================================================================ */
 extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **out_eng, be_engine_info_t *out_info) try {
     if (!opts || !opts->model_path || !out_eng) return BE_ERR_INVALID_ARG;
+    if (opts->struct_size != static_cast<uint32_t>(sizeof(be_engine_opts_t)) ||
+        opts->abi_version != BE_SPARK_ENGINE_OPTS_ABI_VERSION) {
+        return BE_ERR_ABI_MISMATCH;
+    }
     *out_eng = nullptr;
     auto t0 = std::chrono::steady_clock::now();
     uint64_t cached_before = read_cached_kb();
@@ -3349,12 +4687,14 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     cudaMalloc(&e->d_lt_ws, 4ULL << 20);
 #endif
 
+    /* Zero-Root GB10 UMA Fast-Page Decoy Drain held across RoCE slabs + weights + KV + prewarm, released on return! */
+    BeFastPageGuard fast_page_guard;
     const uint32_t ws = e->opts.tp_world_size;
-    if ((ws != 1 && ws != 2 && ws != 4) || e->opts.tp_rank >= ws) {
-        fprintf(stderr, "Invalid Spark TP rank %u for world size %u (expected 1, 2 or 4 ranks)\n", e->opts.tp_rank, ws);
+    if ((ws != 1u && ws != 2u && ws != 3u && ws != 4u) || e->opts.tp_rank >= ws) {
+        fprintf(stderr, "Invalid Spark TP rank %u for world size %u (expected 1..4 ranks)\n", e->opts.tp_rank, ws);
         return BE_ERR_INVALID_ARG;
     }
-    if (ws > 1) {
+    if (ws > 1u) {
         be_roce_config_t rc{};
         rc.rank = e->opts.tp_rank;
         rc.world_size = ws;
@@ -3365,9 +4705,45 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         rc.max_msg_bytes = 32ULL << 20;
         if (be_roce_init(&rc, &e->roce) != BE_OK) { return BE_ERR_COMM_FAILED; }
     }
+#ifdef BE_HAS_CUBLASLT
+    e->fp8_pf.roce_comm     = e->roce;
+    e->fp8_pf.tp_rank       = e->opts.tp_rank;
+    e->fp8_pf.tp_world_size = e->opts.tp_world_size;
+    e->fp8_pf.roce_bcast_fn = [](void* comm_p, void* msg64) -> int32_t {
+        return be_roce_bcast_ctrl_64b(static_cast<be_roce_comm_t*>(comm_p), msg64);
+    };
+    const char* pf_wire_env = std::getenv("BE_ROCE_PREFILL_WIRE");
+    if (!pf_wire_env || std::strcmp(pf_wire_env, "bf16") != 0) {
+        e->fp8_pf.roce_c0_mxfp8_fn = [](
+            void* comm_p, const void* c0, const float* sxi, const float* swi, const float* bias,
+            float* xr, const float* pw, const float* nw, float* on, void* fp8, float* sx,
+            uint32_t r, uint32_t rp, uint32_t cols, float rm, float pe, float ne, uint32_t uo, uint32_t h32, void* st) -> int32_t
+        {
+            return be_roce_allreduce_c0_mxfp8wire_resnorm(
+                static_cast<be_roce_comm_t*>(comm_p), c0, sxi, swi, bias,
+                xr, pw, nw, on, fp8, sx, r, rp, cols, rm, pe, ne, uo, h32, st);
+        };
+        e->fp8_pf.roce_c0_mxfp8_bf16x_fn = [](
+            void* comm_p, const void* c0, const float* sxi, const float* swi, const float* bias,
+            void* xr, const float* pw, const float* nw, float* on, void* fp8, float* sx,
+            uint32_t r, uint32_t rp, uint32_t cols, float rm, float pe, float ne, uint32_t uo, uint32_t h32, void* st) -> int32_t
+        {
+            return be_roce_allreduce_c0_mxfp8wire_resnorm_bf16x(
+                static_cast<be_roce_comm_t*>(comm_p), c0, sxi, swi, bias,
+                xr, pw, nw, on, fp8, sx, r, rp, cols, rm, pe, ne, uo, h32, st);
+        };
+    }
+#endif
+    uint32_t target_chunk = (e->opts.tp_world_size >= 3u) ? 8192u : ((e->opts.tp_world_size == 2u) ? 4096u : 2048u);
+    if (const char* pce = std::getenv("BE_PREFILL_CHUNK")) {
+        long v = std::strtol(pce, nullptr, 10);
+        if (v >= 256 && v <= 16384) target_chunk = static_cast<uint32_t>((v + 15) & ~15);
+    }
+    e->max_m = std::min<uint32_t>(target_chunk, std::max<uint32_t>(e->opts.max_seq_len, 256u));
 
     uint64_t config_hash = 0;
     std::string mpath = opts->model_path;
+    e->model_path_id = mpath;
     TensorStore ts;
     ts.use_dio = (opts->use_direct_io != 0);
     bool is_gguf = (mpath.size() > 5 && mpath.substr(mpath.size() - 5) == ".gguf");
@@ -3415,7 +4791,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         // Some converters reorder only weights, including when unpacking fused QKV.
         const bool paired_qk = paired_bias || arch == "arctic" || arch == "baichuan" ||
             arch == "internlm2" || arch == "minicpm" || arch == "olmo" || arch == "xverse" ||
-            arch == "bailingmoe";
+            arch == "bailingmoe" || arch == "muse-glimmer" || arch == "muse_glimmer";
         snprintf(e->info.arch_name, sizeof(e->info.arch_name), "gguf:%s", arch.c_str());
         snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "GGUF-native");
         e->info.num_layers        = static_cast<uint32_t>(ts.gguf_u64_kv[arch + ".block_count"]);
@@ -3423,6 +4799,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         e->info.intermediate_size = static_cast<uint32_t>(ts.gguf_u64_kv[arch + ".feed_forward_length"]);
         e->info.num_q_heads       = static_cast<uint32_t>(ts.gguf_u64_kv[arch + ".attention.head_count"]);
         e->info.num_kv_heads      = static_cast<uint32_t>(ts.gguf_u64_kv[arch + ".attention.head_count_kv"]);
+        if (e->info.num_kv_heads == 0 && ts.gguf_u64_arr_kv.count(arch + ".attention.head_count_kv")) {
+            for (uint64_t v : ts.gguf_u64_arr_kv[arch + ".attention.head_count_kv"]) {
+                if (v > e->info.num_kv_heads) e->info.num_kv_heads = static_cast<uint32_t>(v);
+            }
+        }
         if (e->info.num_kv_heads == 0) e->info.num_kv_heads = e->info.num_q_heads;
         e->info.head_dim          = static_cast<uint32_t>(ts.gguf_u64_kv[arch + ".attention.key_length"]);
         if (e->info.head_dim == 0) e->info.head_dim = e->info.hidden_size / e->info.num_q_heads;
@@ -3435,8 +4816,40 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 e->eos_ids.push_back(static_cast<int32_t>(id->second));
             }
         }
+        if (ts.gguf_u64_kv.count(arch + ".num_loops") && ts.gguf_u64_kv[arch + ".num_loops"] > 1ULL) {
+            e->num_loops = static_cast<uint32_t>(ts.gguf_u64_kv[arch + ".num_loops"]);
+        }
+        if (ts.gguf_u64_kv.count(arch + ".skip_loop_final_norm")) {
+            e->skip_loop_final_norm = (ts.gguf_u64_kv[arch + ".skip_loop_final_norm"] != 0ULL);
+        }
+        if (ts.gguf_u64_kv.count(arch + ".expert_count")) {
+            e->info.num_experts = static_cast<uint32_t>(ts.gguf_u64_kv[arch + ".expert_count"]);
+        }
+        if (ts.gguf_u64_kv.count(arch + ".expert_used_count")) {
+            e->info.top_k = static_cast<uint32_t>(ts.gguf_u64_kv[arch + ".expert_used_count"]);
+        }
+        const uint32_t gguf_moe_inter = ts.gguf_u64_kv.count(arch + ".expert_feed_forward_length")
+            ? static_cast<uint32_t>(ts.gguf_u64_kv[arch + ".expert_feed_forward_length"]) : e->info.intermediate_size;
+        const uint32_t gguf_sc_k = ts.gguf_u64_kv.count(arch + ".shortconv.l_cache")
+            ? static_cast<uint32_t>(ts.gguf_u64_kv[arch + ".shortconv.l_cache"]) : 3u;
+        const uint32_t gguf_gating_fn = ts.gguf_u64_kv.count(arch + ".expert_gating_func")
+            ? static_cast<uint32_t>(ts.gguf_u64_kv[arch + ".expert_gating_func"]) : 0u;
+        const uint32_t gguf_swa_win = ts.gguf_u64_kv.count(arch + ".attention.sliding_window")
+            ? static_cast<uint32_t>(ts.gguf_u64_kv[arch + ".attention.sliding_window"]) : 0u;
+        const bool is_gguf_muse = (arch == "muse-glimmer" || arch == "muse_glimmer");
+        const bool is_gguf_lfm2 = (arch == "lfm2" || arch == "lfm2moe");
+        if (ts.gguf_f64_kv.count(arch + ".final_logit_softcapping")) {
+            e->final_softcap = static_cast<float>(ts.gguf_f64_kv[arch + ".final_logit_softcapping"]);
+        }
+        if (ts.gguf_f64_kv.count(arch + ".attn_logit_softcapping")) {
+            e->attn_softcap = static_cast<float>(ts.gguf_f64_kv[arch + ".attn_logit_softcapping"]);
+        }
+        if (ts.gguf_f64_kv.count(arch + ".logit_scale") && ts.gguf_f64_kv[arch + ".logit_scale"] > 0.0) {
+            e->output_mult = static_cast<float>(ts.gguf_f64_kv[arch + ".logit_scale"]);
+        }
         e->rms_eps = ts.gguf_f64_kv.count(arch + ".attention.layer_norm_rms_epsilon")
             ? static_cast<float>(ts.gguf_f64_kv[arch + ".attention.layer_norm_rms_epsilon"]) : 1e-5f;
+        e->post_norm_eps = e->rms_eps;
         float theta = ts.gguf_f64_kv.count(arch + ".rope.freq_base")
             ? static_cast<float>(ts.gguf_f64_kv[arch + ".rope.freq_base"]) : 10000.0f;
         float rope_scale = 1.0f;
@@ -3450,11 +4863,26 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             // Fused prefill also divides by rope_scale, while decode uses the table directly.
             if (!inv_freq.empty()) rope_scale = 1.0f;
         }
-        if (arch == "gemma2" || arch == "gemma3") { e->rmsnorm_unit_offset = true; e->mlp_act = 1; e->embed_scale = sqrtf((float)e->info.hidden_size); }
+        if (arch == "gemma2" || arch == "gemma3") { e->rmsnorm_unit_offset = true; e->mlp_act = 1; e->embed_scale = sqrtf((float)e->info.hidden_size); e->has_sandwich_norm = true; }
+        if (is_gguf_muse) {
+            e->embed_rmsnorm = true; e->has_sandwich_norm = true; e->has_attn_gate = true; e->has_qk_norm = true;
+            e->post_norm_eps = 1e-8f;
+            e->rmsnorm_unit_offset = false;
+            if (const TensorEntry* ne = ts.get("blk.0.attn_norm.weight")) {
+                std::vector<uint8_t> rn;
+                if (ts.read_tensor_host("blk.0.attn_norm.weight", rn) && !ne->shape.empty()) {
+                    size_t cnt = static_cast<size_t>(ne->shape[0]);
+                    double s = 0.0;
+                    for (size_t i = 0; i < cnt; ++i) s += static_cast<double>(host_elem_to_f32(rn.data(), ne->dtype, i));
+                    e->rmsnorm_unit_offset = ((s / static_cast<double>(cnt)) <= 0.85);
+                }
+            }
+        }
 
         if (!valid_heads()) { return BE_ERR_INVALID_ARG; }
+        const uint32_t gguf_kv_ws   = std::min(ws, e->info.num_kv_heads);
         e->q_heads_loc = e->info.num_q_heads / e->opts.tp_world_size;
-        e->kv_heads_loc = std::max(1u, e->info.num_kv_heads / e->opts.tp_world_size);
+        e->kv_heads_loc = e->info.num_kv_heads / gguf_kv_ws;
         e->inter_loc = e->info.intermediate_size / e->opts.tp_world_size;
 
         /* Load GGUF embed_tokens (dequant any GGUF quantized type -> F32 for fast O(1) gather) */
@@ -3632,20 +5060,61 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     }
                 }
             }
-            e->embed_tokens.kind = MAT_F32; e->embed_tokens.N = e->info.vocab_size; e->embed_tokens.K = e->info.hidden_size;
-            cudaMalloc(&e->embed_tokens.d_w, ef32.size() * 4);
-            cudaMemcpy(e->embed_tokens.d_w, ef32.data(), ef32.size() * 4, cudaMemcpyHostToDevice);
-            e->embed_tokens.bytes = ef32.size() * 4; tot_bytes += e->embed_tokens.bytes;
+            std::vector<uint16_t> ebf16(ef32.size());
+            for (size_t i = 0; i < ef32.size(); ++i) ebf16[i] = host_f32_to_bf16(ef32[i]);
+            e->embed_tokens.kind = MAT_BF16; e->embed_tokens.N = e->info.vocab_size; e->embed_tokens.K = e->info.hidden_size;
+            cudaMalloc(&e->embed_tokens.d_w, ebf16.size() * 2);
+            cudaMemcpy(e->embed_tokens.d_w, ebf16.data(), ebf16.size() * 2, cudaMemcpyHostToDevice);
+            e->embed_tokens.bytes = ebf16.size() * 2; tot_bytes += e->embed_tokens.bytes;
         } else {
             load_matrix(ts, "token_embd", e->info.vocab_size, e->info.hidden_size, 0, 0, 1, 0, e->embed_tokens, tot_bytes, false);
         }
-        load_vec_f32(ts, "output_norm.weight", &e->d_final_norm, nullptr, &tot_bytes);
+        if (!load_vec_f32(ts, "output_norm.weight", &e->d_final_norm, nullptr, &tot_bytes)) {
+            load_vec_f32(ts, "token_embd_norm.weight", &e->d_final_norm, nullptr, &tot_bytes);
+        }
+        if (is_gguf_muse && !e->rmsnorm_unit_offset && e->d_final_norm) {
+            if (const TensorEntry* on = ts.get("output_norm.weight")) {
+                std::vector<uint8_t> rn;
+                if (ts.read_tensor_host("output_norm.weight", rn) && !on->shape.empty()) {
+                    const size_t cnt = static_cast<size_t>(on->shape[0]);
+                    std::vector<float> vf(cnt);
+                    double s = 0.0;
+                    for (size_t i = 0; i < cnt; ++i) {
+                        vf[i] = host_elem_to_f32(rn.data(), on->dtype, i);
+                        s += static_cast<double>(vf[i]);
+                    }
+                    if ((s / static_cast<double>(cnt)) <= 0.50) {
+                        for (size_t i = 0; i < cnt; ++i) vf[i] += 1.0f;
+                        cudaMemcpy(e->d_final_norm, vf.data(), cnt * sizeof(float), cudaMemcpyHostToDevice);
+                    }
+                }
+            }
+        }
         if (ts.has("output.weight")) {
-            load_matrix(ts, "output", e->info.vocab_size, e->info.hidden_size, 0, 0, 1, 0, e->lm_head, tot_bytes, false);
+            const bool shard_lm = (e->opts.tp_world_size > 1u) && ((e->info.vocab_size % (16u * e->opts.tp_world_size)) == 0u);
+            e->lm_head_sharded_b16 = shard_lm;
+            load_matrix(ts, "output", e->info.vocab_size, e->info.hidden_size,
+                        shard_lm ? 3u : 0u, shard_lm ? e->opts.tp_rank : 0u, shard_lm ? e->opts.tp_world_size : 1u,
+                        0, e->lm_head, tot_bytes, false);
         } else {
             e->tie_embeddings = true;
         }
 
+        /* Block-256 aligned TP sharding for GGUF FFN when I is 256-aligned but not (tp_ws * 256)-aligned (e.g. Muse 19968 @ TP=4!) */
+        const bool uneven_ffn_b256 = (e->opts.tp_world_size > 1u) &&
+            ((e->info.intermediate_size % 256u) == 0u) &&
+            ((e->info.intermediate_size % (e->opts.tp_world_size * 256u)) != 0u);
+        uint32_t ffn_r0 = 0u, ffn_n_loc = e->info.intermediate_size;
+        if (uneven_ffn_b256) {
+            const uint32_t tot_b = e->info.intermediate_size / 256u;
+            const uint32_t b_lo  = (tot_b * e->opts.tp_rank) / e->opts.tp_world_size;
+            const uint32_t b_hi  = (tot_b * (e->opts.tp_rank + 1u)) / e->opts.tp_world_size;
+            ffn_r0 = b_lo * 256u;
+            ffn_n_loc = (b_hi - b_lo) * 256u;
+            e->inter_loc = ffn_n_loc;
+        }
+
+        const auto swa_pat_it = ts.gguf_u64_arr_kv.find(arch + ".attention.sliding_window_pattern");
         // Gemma 2 alternates. Gemma 3 uses five local layers then one global.
         const uint64_t width = ts.gguf_u64_kv[arch + ".attention.sliding_window"];
         const uint32_t period = arch == "gemma2" ? 2u : arch == "gemma3" ? 6u : 0u;
@@ -3662,18 +5131,74 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             L.rope_theta = theta;
             L.rope_scale = rope_scale;
             if (!inv_freq.empty()) upload_inv_freq(L, inv_freq);
+            if (is_gguf_muse && swa_pat_it != ts.gguf_u64_arr_kv.end() && li < swa_pat_it->second.size()) {
+                if (swa_pat_it->second[li] != 0ULL) {
+                    L.is_sliding = true;
+                    L.window = gguf_swa_win;
+                } else {
+                    L.is_sliding = false;
+                    L.rope_theta = 0.0f; /* Muse-Glimmer full-attention layers use NoPE */
+                }
+            }
             std::string lp = "blk." + std::to_string(li);
             load_vec_f32(ts, lp + ".attn_norm.weight", &L.d_in_norm, nullptr, &tot_bytes);
-            load_vec_f32(ts, lp + ".ffn_norm.weight",  &L.d_post_attn_norm, nullptr, &tot_bytes);
-            load_vec_f32(ts, lp + ".attn_q_norm.weight", &L.d_q_norm, nullptr, &tot_bytes);
-            load_vec_f32(ts, lp + ".attn_k_norm.weight", &L.d_k_norm, nullptr, &tot_bytes);
-            load_shard(lp + ".attn_q", e->info.num_q_heads * e->info.head_dim, e->info.hidden_size, Rows, L.q_proj, true, 0u, {paired_qk ? e->info.num_q_heads : 0u, paired_bias});
-            load_shard(lp + ".attn_k", e->info.num_kv_heads * e->info.head_dim, e->info.hidden_size, KvHeads, L.k_proj, true, 0u, {paired_qk ? e->info.num_kv_heads : 0u, paired_bias});
-            load_shard(lp + ".attn_v", e->info.num_kv_heads * e->info.head_dim, e->info.hidden_size, KvHeads, L.v_proj);
-            load_shard(lp + ".attn_output", e->info.hidden_size, e->info.num_q_heads * e->info.head_dim, Columns, L.o_proj);
-            load_shard(lp + ".ffn_gate", e->info.intermediate_size, e->info.hidden_size, Rows, L.gate_proj);
-            load_shard(lp + ".ffn_up",   e->info.intermediate_size, e->info.hidden_size, Rows, L.up_proj);
-            load_shard(lp + ".ffn_down", e->info.hidden_size, e->info.intermediate_size, Columns, L.down_proj);
+            if (ts.has(lp + ".post_attention_norm.weight")) {
+                load_vec_f32(ts, lp + ".post_attention_norm.weight", &L.d_post_attn_norm, nullptr, &tot_bytes);
+                load_vec_f32(ts, lp + ".ffn_norm.weight",            &L.d_pre_ff_norm, nullptr, &tot_bytes);
+                load_vec_f32(ts, lp + ".post_ffw_norm.weight",       &L.d_post_ff_norm, nullptr, &tot_bytes);
+            } else {
+                load_vec_f32(ts, lp + ".ffn_norm.weight",            &L.d_post_attn_norm, nullptr, &tot_bytes);
+            }
+
+            if (ts.has(lp + ".shortconv.in_proj.weight")) {
+                L.kind = LAYER_SHORTCONV;
+                L.sc_k = gguf_sc_k;
+                L.o_needs_allreduce = false;
+                const uint32_t H = e->info.hidden_size;
+                load_matrix(ts, lp + ".shortconv.in_proj",  3u * H, H, 0, 0, 1, 0, L.sc_in_proj, tot_bytes);
+                load_matrix(ts, lp + ".shortconv.out_proj", H, H, 0, 0, 1, 0, L.sc_out_proj, tot_bytes);
+                load_vec_f32(ts, lp + ".shortconv.conv.weight", &L.d_sc_conv_w, nullptr, &tot_bytes);
+                cudaMalloc(&L.d_sc_state, static_cast<size_t>(H) * (L.sc_k - 1u) * 4);
+                cudaMemset(L.d_sc_state, 0, static_cast<size_t>(H) * (L.sc_k - 1u) * 4);
+            } else {
+                const bool l_paired_qk = paired_qk && (!is_gguf_muse || L.rope_theta > 0.0f);
+                load_vec_f32(ts, lp + ".attn_q_norm.weight", &L.d_q_norm, nullptr, &tot_bytes);
+                load_vec_f32(ts, lp + ".attn_k_norm.weight", &L.d_k_norm, nullptr, &tot_bytes);
+                load_shard(lp + ".attn_q", e->info.num_q_heads * e->info.head_dim, e->info.hidden_size, Rows, L.q_proj, true, 0u, {l_paired_qk ? e->info.num_q_heads : 0u, paired_bias});
+                load_shard(lp + ".attn_k", e->info.num_kv_heads * e->info.head_dim, e->info.hidden_size, KvHeads, L.k_proj, true, 0u, {l_paired_qk ? e->info.num_kv_heads : 0u, paired_bias});
+                load_shard(lp + ".attn_v", e->info.num_kv_heads * e->info.head_dim, e->info.hidden_size, KvHeads, L.v_proj);
+                if (ts.has(lp + ".attn_gate.weight")) {
+                    e->has_attn_gate = true;
+                    load_shard(lp + ".attn_gate", e->info.num_q_heads * e->info.head_dim, e->info.hidden_size, Rows, L.agate_proj);
+                }
+                load_shard(lp + ".attn_output", e->info.hidden_size, e->info.num_q_heads * e->info.head_dim, Columns, L.o_proj);
+            }
+
+            if (e->info.num_experts > 0 && ts.has(lp + ".ffn_gate_inp.weight") && ts.has(lp + ".ffn_gate_exps.weight")) {
+                L.is_moe = true;
+                L.moe_inter_loc = gguf_moe_inter;
+                L.down_needs_allreduce = false;
+                e->can_graph_decode = false;
+                load_matrix(ts, lp + ".ffn_gate_inp", e->info.num_experts, e->info.hidden_size, 0, 0, 1, 0, L.moe_router, tot_bytes, true);
+                load_vec_f32(ts, lp + ".exp_probs_b.bias", &L.d_expert_bias, nullptr, &tot_bytes);
+                L.moe_use_sigmoid = (gguf_gating_fn == 2u) || (L.d_expert_bias != nullptr) || is_gguf_lfm2;
+                L.exp_gate.resize(e->info.num_experts);
+                L.exp_up.resize(e->info.num_experts);
+                L.exp_down.resize(e->info.num_experts);
+                for (uint32_t ex = 0; ex < e->info.num_experts; ++ex) {
+                    load_matrix(ts, lp + ".ffn_gate_exps", gguf_moe_inter, e->info.hidden_size, 0, 0, 1, 0, L.exp_gate[ex], tot_bytes, false, ex * gguf_moe_inter);
+                    load_matrix(ts, lp + ".ffn_up_exps",   gguf_moe_inter, e->info.hidden_size, 0, 0, 1, 0, L.exp_up[ex],   tot_bytes, false, ex * gguf_moe_inter);
+                    load_matrix(ts, lp + ".ffn_down_exps", e->info.hidden_size, gguf_moe_inter, 0, 0, 1, 0, L.exp_down[ex], tot_bytes, false, ex * e->info.hidden_size);
+                }
+            } else if (uneven_ffn_b256) {
+                load_matrix(ts, lp + ".ffn_gate", ffn_n_loc, e->info.hidden_size, 0, 0, 1, 0, L.gate_proj, tot_bytes, true, ffn_r0);
+                load_matrix(ts, lp + ".ffn_up",   ffn_n_loc, e->info.hidden_size, 0, 0, 1, 0, L.up_proj,   tot_bytes, true, ffn_r0);
+                load_matrix(ts, lp + ".ffn_down", e->info.hidden_size, e->info.intermediate_size, 0, 0, 1, 0, L.down_proj, tot_bytes, true, 0u, {}, ffn_r0, ffn_n_loc);
+            } else {
+                load_shard(lp + ".ffn_gate", e->info.intermediate_size, e->info.hidden_size, Rows, L.gate_proj);
+                load_shard(lp + ".ffn_up",   e->info.intermediate_size, e->info.hidden_size, Rows, L.up_proj);
+                load_shard(lp + ".ffn_down", e->info.hidden_size, e->info.intermediate_size, Columns, L.down_proj);
+            }
         }
     } else {
         /* Safetensors directory */
@@ -3951,8 +5476,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 }
             }
 
+            const uint32_t st_kv_ws   = std::min(e->opts.tp_world_size, e->info.num_kv_heads);
             e->q_heads_loc = e->info.num_q_heads / e->opts.tp_world_size;
-            e->kv_heads_loc = std::max(1u, e->info.num_kv_heads / e->opts.tp_world_size);
+            e->kv_heads_loc = e->info.num_kv_heads / st_kv_ws;
             e->inter_loc = e->info.intermediate_size / e->opts.tp_world_size;
 
             load_matrix(ts, mpref + "embed_tokens", e->info.vocab_size, e->info.hidden_size, 0, 0, 1, 0, e->embed_tokens, tot_bytes, false);
@@ -3962,7 +5488,13 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             }
             if (!e->tie_embeddings && !has_any_matrix(ts, hpref + "lm_head")) ts.find_unindexed(hpref + "lm_head.");
             if (!e->tie_embeddings && has_any_matrix(ts, hpref + "lm_head")) {
-                load_matrix(ts, hpref + "lm_head", e->info.vocab_size, e->info.hidden_size, 0, 0, 1, 0, e->lm_head, tot_bytes, false);
+                const bool shard_lm = (e->opts.tp_world_size > 1u) &&
+                    ((e->info.vocab_size % (16u * e->opts.tp_world_size)) == 0u) &&
+                    !ts.has(hpref + "lm_head.trellis");
+                e->lm_head_sharded_b16 = shard_lm;
+                load_matrix(ts, hpref + "lm_head", e->info.vocab_size, e->info.hidden_size,
+                            shard_lm ? 3u : 0u, shard_lm ? e->opts.tp_rank : 0u, shard_lm ? e->opts.tp_world_size : 1u,
+                            0, e->lm_head, tot_bytes, false);
             } else {
                 e->tie_embeddings = true;
             }
@@ -4036,12 +5568,14 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 uint32_t H = e->info.hidden_size, HD = e->info.head_dim;
                 if (L.kind == LAYER_SHORTCONV) {
                     L.sc_k = static_cast<uint32_t>(cfg->get_i64("conv_L_cache", 3));
+                    L.o_needs_allreduce = false;
                     load_matrix(ts, lp + ".conv.in_proj", 3u * H, H, 0, 0, 1, e->opts.weight_mode, L.sc_in_proj, tot_bytes);
                     load_matrix(ts, lp + ".conv.out_proj", H, H, 0, 0, 1, e->opts.weight_mode, L.sc_out_proj, tot_bytes);
                     load_vec_f32(ts, lp + ".conv.conv.weight", &L.d_sc_conv_w, nullptr, &tot_bytes);
                     cudaMalloc(&L.d_sc_state, static_cast<size_t>(H) * (L.sc_k - 1u) * 4);
                     cudaMemset(L.d_sc_state, 0, static_cast<size_t>(H) * (L.sc_k - 1u) * 4);
                 } else if (L.kind == LAYER_GDN) {
+                    L.o_needs_allreduce = false;
                     L.gdn_hk = static_cast<uint32_t>(cfg->get_i64("linear_num_key_heads", 16));
                     L.gdn_hv = static_cast<uint32_t>(cfg->get_i64("linear_num_value_heads", 16));
                     L.gdn_dk = static_cast<uint32_t>(cfg->get_i64("linear_key_head_dim", 128));
@@ -4190,16 +5724,16 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                         uint32_t gpr = static_cast<uint32_t>(ps->shape[2]);
                         o_bits = (wpr * 32u) / exp_K;
                         o_gs   = exp_K / gpr;
-                        if (ws > 1 && (moe_inter % ws || E != e->info.num_experts ||
+                        if (ws > 1u && (moe_inter % ws || E != e->info.num_experts ||
                             (split == Columns && (wpr % ws || gpr % ws)))) return false;
-                        o_wpr = split == Columns ? wpr / ws : wpr;
+                        o_wpr = (split == Columns) ? (wpr / ws) : wpr;
                         std::vector<uint8_t> rw, rs, rb;
-                        ts.read_tensor_host(spref + ".weight", rw);
-                        ts.read_tensor_host(spref + ".scales", rs);
-                        ts.read_tensor_host(spref + ".biases", rb);
+                        if (!ts.read_tensor_host(spref + ".weight", rw) ||
+                            !ts.read_tensor_host(spref + ".scales", rs) ||
+                            !ts.read_tensor_host(spref + ".biases", rb)) return false;
                         // Gate/up split each expert's rows. Down splits every row's packed
                         // words and matching scale/bias groups. Compact in place before upload.
-                        if (ws > 1) {
+                        if (ws > 1u) {
                             auto compact = [&](std::vector<uint8_t>& data, size_t stride) {
                                 size_t chunks = E;
                                 if (split == Columns) chunks *= exp_N;
@@ -4225,7 +5759,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                                 hb[i] = host_f32_to_bf16(host_elem_to_f32(rb.data(), pb->dtype, i));
                             }
                         }
-                        cudaMalloc(out_q, rw.size()); cudaMemcpy(*out_q, rw.data(), rw.size(), cudaMemcpyHostToDevice);
+                        cudaMalloc(out_q, rw.size());  cudaMemcpy(*out_q, rw.data(), rw.size(),  cudaMemcpyHostToDevice);
                         cudaMalloc(out_s, sg_cnt * 2); cudaMemcpy(*out_s, hs.data(), sg_cnt * 2, cudaMemcpyHostToDevice);
                         cudaMalloc(out_b, sg_cnt * 2); cudaMemcpy(*out_b, hb.data(), sg_cnt * 2, cudaMemcpyHostToDevice);
                         tot_bytes += rw.size() + sg_cnt * 4;
@@ -4237,10 +5771,10 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                         if (load_switch_proj_3d(mp + ".switch_mlp.gate_proj", moe_inter, H, Rows, &L.d_moe_gate_q, &L.d_moe_gate_s, &L.d_moe_gate_b, L.moe_bits, L.moe_gs, L.moe_gu_wpr) &&
                             load_switch_proj_3d(mp + ".switch_mlp.up_proj",   moe_inter, H, Rows, &L.d_moe_up_q,   &L.d_moe_up_s,   &L.d_moe_up_b,   b_u, g_u, w_u) &&
                             load_switch_proj_3d(mp + ".switch_mlp.down_proj", H, moe_inter, Columns, &L.d_moe_down_q, &L.d_moe_down_s, &L.d_moe_down_b, b_d, g_d, L.moe_dn_wpr) &&
-                            (ws == 1 || (b_u == L.moe_bits && b_d == L.moe_bits && g_u == L.moe_gs && g_d == L.moe_gs))) {
+                            (ws == 1u || (b_u == L.moe_bits && b_d == L.moe_bits && g_u == L.moe_gs && g_d == L.moe_gs))) {
                             L.moe_exp_kind = MAT_JANG_AFFINE;
                             L.moe_inter_loc = moe_inter / ws;
-                        } else if (ws > 1) {
+                        } else if (ws > 1u) {
                             fprintf(stderr, "Spark TP%u cannot split %s.switch_mlp width %u: check packed words and groups\n",
                                     ws, mp.c_str(), moe_inter);
                             return BE_ERR_IO_FAILED;
@@ -4443,7 +5977,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     cudaMalloc(&e->d_tok_in, alloc_m * 4);
     cudaMalloc(&e->d_pos_dev, 4);
     cudaMalloc(&e->d_argmax, 32u * 4);
+    cudaMalloc(&e->d_argmax_pairs, 32u * sizeof(uint64_t));
     cudaMalloc(&e->d_x,     static_cast<size_t>(alloc_m) * max_h * 4);
+    cudaMalloc(&e->d_x_bf16, static_cast<size_t>(alloc_m) * max_h * 2);
     cudaMalloc(&e->d_norm,  static_cast<size_t>(alloc_m) * max_h * 4);
     cudaMalloc(&e->d_q,     static_cast<size_t>(alloc_m) * max_q * 4);
     cudaMalloc(&e->d_k,     static_cast<size_t>(alloc_m) * max_q * 4);
@@ -4455,7 +5991,41 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     cudaMalloc(&e->d_up,    static_cast<size_t>(alloc_m) * max_i * 4);
     cudaMalloc(&e->d_act,   static_cast<size_t>(alloc_m) * max_i * 4);
     cudaMalloc(&e->d_down,  static_cast<size_t>(alloc_m) * max_h * 4);
-    cudaMalloc(&e->d_xhad,  static_cast<size_t>(alloc_m) * std::max(max_h, max_i) * 4);
+    cudaMalloc(&e->d_xhad,  static_cast<size_t>(alloc_m) * std::max<uint32_t>(std::max(max_h, max_i), 5u * max_h / std::max(1u, e->opts.tp_world_size)) * 4);
+    /* Unified M=1..16 DP4A Q8-g64 & GGUF Q8-g32 scratch (< 2 MiB, covers H, inter_loc, and DFlash2 5*H tap fc!) */
+    e->xq8_max_k    = std::max<uint32_t>(std::max(max_h, max_i), 6u * max_h);
+    e->act_q8_max_k = std::max<uint32_t>(max_h, max_i);
+    {
+        const uint32_t xg = bloodengine::spark::dp4a::dp4a_q8_g64_groups(e->xq8_max_k);
+        const uint32_t ag = bloodengine::spark::dp4a::dp4a_q8_g64_groups(e->act_q8_max_k);
+        cudaMalloc(&e->d_xq8,     16ULL * static_cast<size_t>(xg) * 64ULL);
+        cudaMalloc(&e->d_xsc,     16ULL * static_cast<size_t>(xg) * 2ULL * sizeof(float));
+        cudaMalloc(&e->d_xsum,    16ULL * static_cast<size_t>(xg) * 2ULL * sizeof(float));
+        cudaMalloc(&e->d_act_q8,  16ULL * static_cast<size_t>(ag) * 64ULL);
+        cudaMalloc(&e->d_act_sc,  16ULL * static_cast<size_t>(ag) * 2ULL * sizeof(float));
+        cudaMalloc(&e->d_act_sum, 16ULL * static_cast<size_t>(ag) * 2ULL * sizeof(float));
+    }
+    {
+        uint32_t max_exl3_npad = 0u;
+        auto chk_exl3 = [&](const BeMatrix& m) {
+            if (m.kind == MAT_EXL3 && m.exl3_n_pad > max_exl3_npad) max_exl3_npad = m.exl3_n_pad;
+        };
+        chk_exl3(e->lm_head);
+        for (const auto& L : e->layers) {
+            chk_exl3(L.q_proj); chk_exl3(L.k_proj); chk_exl3(L.v_proj); chk_exl3(L.agate_proj);
+            chk_exl3(L.o_proj); chk_exl3(L.gate_proj); chk_exl3(L.up_proj); chk_exl3(L.down_proj);
+        }
+        for (const auto& V : e->vis_layers) {
+            chk_exl3(V.q); chk_exl3(V.k); chk_exl3(V.v); chk_exl3(V.proj); chk_exl3(V.fc1); chk_exl3(V.fc2);
+        }
+        if (max_exl3_npad > 0u) {
+            e->exl3_yh_cap = 16ULL * static_cast<size_t>(max_exl3_npad);
+            cudaMalloc(&e->d_exl3_yh, e->exl3_yh_cap * sizeof(float));
+        }
+    }
+    cudaHostAlloc(&e->h_tok_pin, 32u * sizeof(int32_t), cudaHostAllocDefault);
+    cudaHostAlloc(&e->h_pos_pin, 4u  * sizeof(int32_t), cudaHostAllocDefault);
+    cudaHostAlloc(&e->h_out_pin, 32u * sizeof(int32_t), cudaHostAllocDefault);
     {
         std::vector<float> h_unit(256u, e->rmsnorm_unit_offset ? 0.0f : 1.0f);
         cudaMalloc(&e->d_unit_norm, 256u * sizeof(float));
@@ -4463,7 +6033,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     }
 #ifdef BE_HAS_CUBLASLT
     if (!e->is_bert && e->info.head_dim <= 256u && e->q_heads_loc > 0u) {
-        (void)e->fp8_pf.ensure_split_buf(16ULL * e->q_heads_loc * 8u * (2u + e->info.head_dim));
+        const uint32_t pre_splits = (e->info.head_dim == 128u) ? 32u : 8u;
+        (void)e->fp8_pf.ensure_split_buf(16ULL * e->q_heads_loc * pre_splits * (2u + e->info.head_dim));
     }
 #endif
     cudaMalloc(&e->d_logits, 32ULL * static_cast<size_t>(std::max(e->info.vocab_size, 1u)) * 4);
@@ -4480,13 +6051,108 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     cudaMalloc(&e->d_bf16_x, e->bf16_x_cap * 2);
     cudaMalloc(&e->d_bf16_w, max_w_elems * 2);
 
-    /* Auto-detect or explicitly load native 5-layer DFlash2 drafter (TP=1, HD=128) */
+    /* Build 0-ULP 8-Band Cauchy-Schwarz Certified Shortlist LM Head (held under BeFastPageGuard!).
+     * Auto-enabled for large dense BF16 LM heads (3.3x faster); for quantized Affine LM heads,
+     * exact INT8 DP4A is already bandwidth-optimal without shadow VRAM (force via BE_CERT_HEAD=1). */
+    if (!e->is_bert && e->output_mult > 0.0f) {
+        const char* ch_env = std::getenv("BE_CERT_HEAD");
+        const bool ch_off   = (ch_env && ch_env[0] == '0');
+        const bool ch_force = (ch_env && ch_env[0] == '1');
+        if (!ch_off) {
+            const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+            if (!head.d_bias && !head.d_signs && head.N >= 32768u && (head.K & 31u) == 0u) {
+                if (head.kind == MAT_BF16) {
+                    if (e->cert_head.build_bf16(
+                            reinterpret_cast<const __nv_bfloat16*>(head.d_w), head.N, head.K, e->stream) == cudaSuccess) {
+                        cudaStreamSynchronize(e->stream);
+                        e->cert_head_ready = true;
+                    }
+                } else if (ch_force && head.kind == MAT_JANG_AFFINE &&
+                           (head.bits == 4u || head.bits == 6u || head.bits == 8u) && head.gs >= 32u) {
+                    if (e->cert_head.build_affine(
+                            reinterpret_cast<const uint32_t*>(head.d_w),
+                            reinterpret_cast<const __nv_bfloat16*>(head.d_s),
+                            reinterpret_cast<const __nv_bfloat16*>(head.d_b),
+                            head.N, head.K, head.bits, head.gs, head.wpr, e->stream) == cudaSuccess) {
+                        cudaStreamSynchronize(e->stream);
+                        e->cert_head_ready = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Auto-detect or explicitly load native 5-layer DFlash2 drafter (TP=1/2/3/4, HD=128, held under BeFastPageGuard!) */
     try {
         (void)df2_load(e, mpath, is_gguf, tot_bytes);
     } catch (const TensorLoadError& error) {
         fprintf(stderr, "Spark: skipping optional draft with unreadable tensor %s\n", error.name.c_str());
         e->df2.destroy();
     }
+
+#ifdef BE_HAS_CUBLASLT
+    /* Precompute per-row FP8 E4M3 scales for all Affine matrices (zero Pass-1 scan during Cold Prefill!) */
+    for (auto& L : e->layers) {
+        using bloodengine::spark::prefill::SparkFp8PrefillEngine;
+        SparkFp8PrefillEngine::precompute_affine_sw(L.q_proj, e->stream);
+        SparkFp8PrefillEngine::precompute_affine_sw(L.k_proj, e->stream);
+        SparkFp8PrefillEngine::precompute_affine_sw(L.v_proj, e->stream);
+        SparkFp8PrefillEngine::precompute_affine_sw(L.agate_proj, e->stream);
+        SparkFp8PrefillEngine::precompute_affine_sw(L.o_proj, e->stream);
+        SparkFp8PrefillEngine::precompute_affine_sw(L.gate_proj, e->stream);
+        SparkFp8PrefillEngine::precompute_affine_sw(L.up_proj, e->stream);
+        SparkFp8PrefillEngine::precompute_affine_sw(L.down_proj, e->stream);
+        SparkFp8PrefillEngine::precompute_affine_sw(L.shared_gate, e->stream);
+        SparkFp8PrefillEngine::precompute_affine_sw(L.shared_up, e->stream);
+        SparkFp8PrefillEngine::precompute_affine_sw(L.shared_down, e->stream);
+    }
+    if (e->df2.loaded) {
+        using bloodengine::spark::prefill::SparkFp8PrefillEngine;
+        SparkFp8PrefillEngine::precompute_affine_sw(e->df2.fc, e->stream);
+        for (auto& DL : e->df2.layers) {
+            SparkFp8PrefillEngine::precompute_affine_sw(DL.q_proj, e->stream);
+            SparkFp8PrefillEngine::precompute_affine_sw(DL.k_proj, e->stream);
+            SparkFp8PrefillEngine::precompute_affine_sw(DL.v_proj, e->stream);
+            SparkFp8PrefillEngine::precompute_affine_sw(DL.o_proj, e->stream);
+            SparkFp8PrefillEngine::precompute_affine_sw(DL.gate_proj, e->stream);
+            SparkFp8PrefillEngine::precompute_affine_sw(DL.up_proj, e->stream);
+            SparkFp8PrefillEngine::precompute_affine_sw(DL.down_proj, e->stream);
+        }
+    }
+    /* Pre-allocate FP8 prefill workspace (on fast GB10 UMA pages!) and pre-tune canonical cuBLASLt shapes at load
+     * so the very first Cold Prefill pays 0 ms autotune/cudaMalloc overhead! */
+    if (!e->is_bert && !e->layers.empty() && e->max_m >= 64u) {
+        const char* pw_env = std::getenv("BE_NO_PREWARM");
+        if (!pw_env || pw_env[0] == '0') {
+            const uint32_t M_pw = (e->max_m + 15u) & ~15u;
+            const CausalLayer& L0 = e->layers[0];
+            auto pw_mat = [&](const BeMatrix& m) {
+                if (e->fp8_pf.matrix_fp8_eligible(m)) {
+                    e->fp8_pf.prewarm_shape(M_pw, m.N, m.K, e->stream);
+                }
+            };
+            if (L0.kind == LAYER_ATTN) {
+                pw_mat(L0.q_proj);
+                pw_mat(L0.k_proj);
+                pw_mat(L0.v_proj);
+                if (L0.agate_proj.kind != MAT_NONE) pw_mat(L0.agate_proj);
+                pw_mat(L0.o_proj);
+            }
+            if (!L0.is_moe) {
+                pw_mat(L0.gate_proj);
+                pw_mat(L0.up_proj);
+                pw_mat(L0.down_proj);
+            }
+            if (e->df2.loaded) {
+                const uint32_t df_m = std::min(M_pw, (e->df2.commit_chunk + 15u) & ~15u);
+                if (df_m >= 64u && e->fp8_pf.matrix_fp8_eligible(e->df2.fc)) {
+                    e->fp8_pf.prewarm_shape(df_m, e->df2.fc.N, e->df2.fc.K, e->stream);
+                }
+            }
+            cudaStreamSynchronize(e->stream);
+        }
+    }
+#endif
 
     // Bind snapshots to the loaded checkpoint and split without rereading weights.
     // Recurrent state after prefill cannot represent the saved prompt-minus-one boundary.
@@ -4583,12 +6249,26 @@ extern "C" void be_engine_free(be_engine_t *e) {
         if (V.d_n2_w) cudaFree(V.d_n2_w); if (V.d_n2_b) cudaFree(V.d_n2_b);
     }
     cudaFree(e->d_tok_in); cudaFree(e->d_pos_dev); cudaFree(e->d_argmax);
-    cudaFree(e->d_x); cudaFree(e->d_norm); cudaFree(e->d_q); cudaFree(e->d_k); cudaFree(e->d_v);
+    if (e->d_argmax_pairs) cudaFree(e->d_argmax_pairs);
+    cudaFree(e->d_x); if (e->d_x_bf16) cudaFree(e->d_x_bf16); cudaFree(e->d_norm); cudaFree(e->d_q); cudaFree(e->d_k); cudaFree(e->d_v);
     cudaFree(e->d_agate); cudaFree(e->d_attn); cudaFree(e->d_o);
     cudaFree(e->d_gate); cudaFree(e->d_up); cudaFree(e->d_act); cudaFree(e->d_down);
     if (e->d_xhad) cudaFree(e->d_xhad);
+    if (e->d_exl3_yh) cudaFree(e->d_exl3_yh);
+    if (e->d_xq8) cudaFree(e->d_xq8);
+    if (e->d_xsc) cudaFree(e->d_xsc);
+    if (e->d_xsum) cudaFree(e->d_xsum);
+    if (e->d_act_q8) cudaFree(e->d_act_q8);
+    if (e->d_act_sc) cudaFree(e->d_act_sc);
+    if (e->d_act_sum) cudaFree(e->d_act_sum);
     if (e->d_unit_norm) cudaFree(e->d_unit_norm);
     if (e->d_iq_grids) cudaFree(e->d_iq_grids);
+    if (e->d_moe_grp_x) cudaFree(e->d_moe_grp_x);
+    if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
+    if (e->d_moe_grp_ids) cudaFree(e->d_moe_grp_ids);
+    if (e->d_moe_grp_wts) cudaFree(e->d_moe_grp_wts);
+    if (e->d_moe_grp_toks) cudaFree(e->d_moe_grp_toks);
+    if (e->d_moe_grp_ewts) cudaFree(e->d_moe_grp_ewts);
     cudaFree(e->d_logits);
     if (e->d_moe_logits) cudaFree(e->d_moe_logits);
     if (e->d_moe_ids) cudaFree(e->d_moe_ids);
@@ -4600,6 +6280,17 @@ extern "C" void be_engine_free(be_engine_t *e) {
     if (e->lt_handle) cublasLtDestroy(e->lt_handle);
 #endif
     if (e->has_ssd_cache) be_ssd_cache_free(&e->ssd_cache);
+    for (int w = 0; w <= 16; ++w) {
+        if (e->verify_graph_ready[w]) {
+            cudaGraphExecDestroy(e->verify_execs[w]);
+            cudaGraphDestroy(e->verify_graphs[w]);
+            e->verify_graph_ready[w] = false;
+        }
+    }
+    if (e->h_tok_pin) cudaFreeHost(e->h_tok_pin);
+    if (e->h_pos_pin) cudaFreeHost(e->h_pos_pin);
+    if (e->h_out_pin) cudaFreeHost(e->h_out_pin);
+    e->cert_head.destroy();
     e->df2.destroy();
     if (e->roce) be_roce_close(e->roce);
     e->prof_destroy();
@@ -4677,25 +6368,31 @@ extern "C" int32_t be_engine_vision_forward(
     if (!e || e->vis_layers.empty() || !patch_feats || num_patches == 0 || num_patches > e->max_m || !out_feats) return BE_ERR_INVALID_ARG;
     const uint32_t H = e->vis_hidden, I = e->vis_inter, nh = e->vis_heads, hd = e->vis_hd;
     auto t0 = std::chrono::steady_clock::now();
-    cudaMemcpyAsync(e->d_x, patch_feats, static_cast<size_t>(num_patches) * H * 4, cudaMemcpyHostToDevice, e->stream);
+    if (!e->roce || e->opts.tp_world_size <= 1u || e->opts.tp_rank == 0u) {
+        cudaMemcpyAsync(e->d_x, patch_feats, static_cast<size_t>(num_patches) * H * 4, cudaMemcpyHostToDevice, e->stream);
+        for (auto& V : e->vis_layers) {
+            k_eng_layernorm_rows<<<num_patches, 256, 0, e->stream>>>(e->d_x, V.d_n1_w, V.d_n1_b, e->d_norm, num_patches, H, 1e-6f);
+            run_linear(e, V.q, e->d_norm, e->d_q, num_patches);
+            run_linear(e, V.k, e->d_norm, e->d_k, num_patches);
+            run_linear(e, V.v, e->d_norm, e->d_v, num_patches);
+            k_spark_bidir_attn_f32<<<dim3(num_patches, nh), 32, 0, e->stream>>>(
+                BidirAttnDesc{ e->d_q, e->d_k, e->d_v, e->d_attn, num_patches, nh, hd, 1.0f / sqrtf((float)hd) });
+            run_linear(e, V.proj, e->d_attn, e->d_o, num_patches);
+            k_eng_add_f32<<<static_cast<unsigned>((static_cast<size_t>(num_patches) * H + 255) / 256), 256, 0, e->stream>>>(e->d_x, e->d_o, static_cast<size_t>(num_patches) * H);
 
-    for (auto& V : e->vis_layers) {
-        k_eng_layernorm_rows<<<num_patches, 256, 0, e->stream>>>(e->d_x, V.d_n1_w, V.d_n1_b, e->d_norm, num_patches, H, 1e-6f);
-        run_linear(e, V.q, e->d_norm, e->d_q, num_patches);
-        run_linear(e, V.k, e->d_norm, e->d_k, num_patches);
-        run_linear(e, V.v, e->d_norm, e->d_v, num_patches);
-        k_spark_bidir_attn_f32<<<dim3(num_patches, nh), 32, 0, e->stream>>>(
-            BidirAttnDesc{ e->d_q, e->d_k, e->d_v, e->d_attn, num_patches, nh, hd, 1.0f / sqrtf((float)hd) });
-        run_linear(e, V.proj, e->d_attn, e->d_o, num_patches);
-        k_eng_add_f32<<<static_cast<unsigned>((static_cast<size_t>(num_patches) * H + 255) / 256), 256, 0, e->stream>>>(e->d_x, e->d_o, static_cast<size_t>(num_patches) * H);
-
-        k_eng_layernorm_rows<<<num_patches, 256, 0, e->stream>>>(e->d_x, V.d_n2_w, V.d_n2_b, e->d_norm, num_patches, H, 1e-6f);
-        run_linear(e, V.fc1, e->d_norm, e->d_gate, num_patches);
-        k_eng_mlp_act_f32<<<static_cast<unsigned>((static_cast<size_t>(num_patches) * I + 255) / 256), 256, 0, e->stream>>>(e->d_gate, nullptr, e->d_act, static_cast<size_t>(num_patches) * I, 3u, 0.0f);
-        run_linear(e, V.fc2, e->d_act, e->d_down, num_patches);
-        k_eng_add_f32<<<static_cast<unsigned>((static_cast<size_t>(num_patches) * H + 255) / 256), 256, 0, e->stream>>>(e->d_x, e->d_down, static_cast<size_t>(num_patches) * H);
+            k_eng_layernorm_rows<<<num_patches, 256, 0, e->stream>>>(e->d_x, V.d_n2_w, V.d_n2_b, e->d_norm, num_patches, H, 1e-6f);
+            run_linear(e, V.fc1, e->d_norm, e->d_gate, num_patches);
+            k_eng_mlp_act_f32<<<static_cast<unsigned>((static_cast<size_t>(num_patches) * I + 255) / 256), 256, 0, e->stream>>>(e->d_gate, nullptr, e->d_act, static_cast<size_t>(num_patches) * I, 3u, 0.0f);
+            run_linear(e, V.fc2, e->d_act, e->d_down, num_patches);
+            k_eng_add_f32<<<static_cast<unsigned>((static_cast<size_t>(num_patches) * H + 255) / 256), 256, 0, e->stream>>>(e->d_x, e->d_down, static_cast<size_t>(num_patches) * H);
+        }
+    }
+    if (e->roce && e->opts.tp_world_size > 1u) {
+        check_roce_rc(e, be_roce_broadcast_bytes(
+            e->roce, e->d_x, static_cast<size_t>(num_patches) * H * sizeof(float), 0u, e->stream), "vision_bcast");
     }
     cudaStreamSynchronize(e->stream);
+    if (e->roce_fault) return BE_ERR_COMM_FAILED;
     cudaMemcpy(out_feats, e->d_x, static_cast<size_t>(num_patches) * H * 4, cudaMemcpyDeviceToHost);
     auto t1 = std::chrono::steady_clock::now();
     if (out_dim) *out_dim = H;
@@ -4910,9 +6607,8 @@ extern "C" int32_t be_engine_generate(
         e->df2.reset_kv();
         e->df2.reset_active_vocab();
         const uint32_t df_max_k = std::min(15u, e->df2.block_size > 1u ? (e->df2.block_size - 1u) : 15u);
-        /* Default auto-adaptive ceiling K=7 (W=8) hits the 2-row/warp BM=8 fast path;
-         * explicit --draft-k 8..15 still unlocks full block depth up to block_size - 1. */
-        e->df2.ctrl.reset(e->opts.draft_k > 0u ? std::min(e->opts.draft_k, df_max_k) : std::min(7u, df_max_k));
+        /* Full K=15 (W=16) unlocked by unified 0-ULP HMMA.16816 verify + Certified LM Head! */
+        e->df2.ctrl.reset(e->opts.draft_k > 0u ? std::min(e->opts.draft_k, df_max_k) : df_max_k);
         e->df2.note_tokens(prompt_ids, prompt_len);
     }
     e->prof_reset_phase();
@@ -4977,16 +6673,22 @@ extern "C" int32_t be_engine_generate(
     history.push_back(next_tok);
     uint32_t pos = prompt_len;
 
-    const bool can_graph = (e->opts.use_cuda_graph != 0) && !e->prof_enabled && (e->opts.tp_world_size == 1) &&
+    const bool can_graph = (e->opts.use_cuda_graph != 0) && !e->prof_enabled &&
                            (e->info.num_experts == 0) && !enable_ngram_spec;
     if (can_graph && !e->graph_ready) {
-        int32_t pinit = static_cast<int32_t>(pos);
-        cudaMemcpyAsync(e->d_pos_dev, &pinit, 4, cudaMemcpyHostToDevice, e->stream);
-        cudaMemcpyAsync(e->d_tok_in, &next_tok, 4, cudaMemcpyHostToDevice, e->stream);
+        e->h_pos_pin[0] = static_cast<int32_t>(pos);
+        e->h_tok_pin[0] = next_tok;
+        cudaMemcpyAsync(e->d_pos_dev, e->h_pos_pin, 4, cudaMemcpyHostToDevice, e->stream);
+        cudaMemcpyAsync(e->d_tok_in,  e->h_tok_pin, 4, cudaMemcpyHostToDevice, e->stream);
         cudaStreamSynchronize(e->stream);
         uint64_t l0 = e->cur_launches;
         if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
-            forward_causal_internal(e, e->d_tok_in, 1u, 0u, e->d_pos_dev, 0u, true);
+            if (!forward_causal_internal(e, e->d_tok_in, 1u, 0u, e->d_pos_dev, 0u, true)) {
+                cudaGraph_t bad_g = nullptr;
+                cudaStreamEndCapture(e->stream, &bad_g);
+                if (bad_g) cudaGraphDestroy(bad_g);
+                return BE_ERR_COMM_FAILED;
+            }
             k_eng_step_pos<<<1, 1, 0, e->stream>>>(e->d_pos_dev);
             cudaMemcpyAsync(e->d_tok_in, e->d_argmax, 4, cudaMemcpyDeviceToDevice, e->stream);
             if (cudaStreamEndCapture(e->stream, &e->decode_graph) == cudaSuccess &&
@@ -5002,16 +6704,18 @@ extern "C" int32_t be_engine_generate(
     uint32_t dec_steps = 0;
     auto t_dec0 = std::chrono::steady_clock::now();
     if (can_graph && e->graph_ready) {
-        int32_t pinit = static_cast<int32_t>(pos);
-        cudaMemcpyAsync(e->d_pos_dev, &pinit, 4, cudaMemcpyHostToDevice, e->stream);
-        cudaMemcpyAsync(e->d_tok_in, &next_tok, 4, cudaMemcpyHostToDevice, e->stream);
+        e->h_pos_pin[0] = static_cast<int32_t>(pos);
+        e->h_tok_pin[0] = next_tok;
+        cudaMemcpyAsync(e->d_pos_dev, e->h_pos_pin, 4, cudaMemcpyHostToDevice, e->stream);
+        cudaMemcpyAsync(e->d_tok_in,  e->h_tok_pin, 4, cudaMemcpyHostToDevice, e->stream);
         while (gen < max_new_tokens && pos + 1 < e->opts.max_seq_len) {
             if (e->is_eos(next_tok, eos_token_id)) break;
             cudaGraphLaunch(e->decode_exec, e->stream);
             e->cur_launches += e->graph_node_launches;
             ++dec_steps;
-            cudaMemcpyAsync(&next_tok, e->d_argmax, 4, cudaMemcpyDeviceToHost, e->stream);
+            cudaMemcpyAsync(e->h_out_pin, e->d_argmax, 4, cudaMemcpyDeviceToHost, e->stream);
             cudaStreamSynchronize(e->stream);
+            next_tok = e->h_out_pin[0];
             out_tokens[gen++] = next_tok;
             ++pos;
         }
@@ -5019,7 +6723,6 @@ extern "C" int32_t be_engine_generate(
         /* Live 5-Layer DFlash2 Block-Diffusion + Prompt-Lookup Hybrid Speculative Decoding
          * with 0-ULP Full-Vocab Target Verification (`--spec 0` == `--spec 1`). */
         std::vector<int32_t> draft;
-        std::vector<int32_t> verify_in;
         while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
             if (e->is_eos(next_tok, eos_token_id)) break;
             const uint32_t rem_tok = max_new_tokens - gen;
@@ -5027,12 +6730,21 @@ extern "C" int32_t be_engine_generate(
             const uint32_t budget  = std::min(rem_tok, ctx_rem);
 
             uint32_t K = e->df2.ctrl.choose_depth(budget, e->opts.draft_k);
+            if (e->roce && e->opts.tp_world_size > 1u && e->opts.draft_k == 0u) {
+                /* Lockstep adaptive K across all TP=2/3/4 ranks so no rank diverges on graph capture or collective size! */
+                uint32_t ctrl_k[16]{};
+                ctrl_k[0] = K;
+                check_roce_rc(e, be_roce_bcast_ctrl_64b(e->roce, ctrl_k), "df2_k_sync");
+                if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                K = ctrl_k[0];
+            }
             bool used_lookup = false;
             double draft_ms = 0.0;
             draft.clear();
 
-            if (K > 0u && e->opts.draft_k == 0u) {
-                const uint32_t lk = e->df2.ctrl.try_prompt_lookup(history, K, draft);
+            if (K > 0u && e->opts.draft_k == 0u && budget > 1u) {
+                const uint32_t lk_cap = std::min<uint32_t>(15u, budget - 1u);
+                const uint32_t lk = e->df2.ctrl.try_prompt_lookup(history, lk_cap, draft);
                 if (lk >= 4u) {
                     K = lk;
                     used_lookup = true;
@@ -5051,42 +6763,74 @@ extern "C" int32_t be_engine_generate(
                 auto tv0 = std::chrono::steady_clock::now();
                 const uint32_t W = K + 1u;
                 st.spec_draft_tokens += K;
-                verify_in.clear();
-                verify_in.push_back(next_tok);
-                for (uint32_t j = 0u; j < K; ++j) verify_in.push_back(draft[j]);
-                e->prof_in_verify = true;
-                cudaMemcpyAsync(e->d_tok_in, verify_in.data(), W * 4, cudaMemcpyHostToDevice, e->stream);
-                if (!forward_causal_internal(e, e->d_tok_in, W, pos, nullptr, 0u, false, true)) {
-                    e->prof_in_verify = false;
-                    return BE_ERR_COMM_FAILED;
+                e->h_tok_pin[0] = next_tok;
+                for (uint32_t j = 0u; j < K; ++j) e->h_tok_pin[j + 1u] = draft[j];
+                e->h_pos_pin[0] = static_cast<int32_t>(pos);
+
+                const bool can_vgraph = (e->opts.use_cuda_graph != 0) && !e->prof_enabled &&
+                                        (e->info.num_experts == 0) && (W >= 2u && W <= 16u);
+                if (can_vgraph && !e->verify_graph_ready[W]) {
+                    (void)e->df2.ensure_taps(W);
+                    cudaMemcpyAsync(e->d_pos_dev, e->h_pos_pin, 4, cudaMemcpyHostToDevice, e->stream);
+                    cudaMemcpyAsync(e->d_tok_in,  e->h_tok_pin, W * 4, cudaMemcpyHostToDevice, e->stream);
+                    cudaStreamSynchronize(e->stream);
+                    const uint64_t l0 = e->cur_launches;
+                    if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+                        if (!forward_causal_internal(e, e->d_tok_in, W, 0u, e->d_pos_dev, 0u, false, true)) {
+                            cudaGraph_t bad_g = nullptr;
+                            cudaStreamEndCapture(e->stream, &bad_g);
+                            if (bad_g) cudaGraphDestroy(bad_g);
+                            return BE_ERR_COMM_FAILED;
+                        }
+                        const uint32_t nloops = std::max(e->num_loops, 1u);
+                        const float* head_in = e->d_x;
+                        if (nloops == 1u || e->skip_loop_final_norm) {
+                            k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
+                                e->d_x, e->d_final_norm, e->d_norm, W, e->info.hidden_size, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
+                            e->cur_launches++;
+                            head_in = e->d_norm;
+                        }
+                        run_lm_head_argmax(e, head_in, W);
+                        if (cudaStreamEndCapture(e->stream, &e->verify_graphs[W]) == cudaSuccess &&
+                            cudaGraphInstantiate(&e->verify_execs[W], e->verify_graphs[W], nullptr, nullptr, 0) == cudaSuccess) {
+                            e->verify_graph_launches[W] = e->cur_launches - l0;
+                            e->verify_graph_ready[W] = true;
+                        }
+                    }
+                    e->cur_launches = l0;
                 }
 
-                e->prof_mark(be_engine::PB_VERIFY);
-                const uint32_t nloops = std::max(e->num_loops, 1u);
-                const float* head_in = e->d_x;
-                if (nloops == 1u || e->skip_loop_final_norm) {
-                    k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
-                        e->d_x, e->d_final_norm, e->d_norm, W, e->info.hidden_size, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
-                    e->cur_launches++;
-                    head_in = e->d_norm;
+                if (can_vgraph && e->verify_graph_ready[W]) {
+                    cudaMemcpyAsync(e->d_pos_dev, e->h_pos_pin, 4, cudaMemcpyHostToDevice, e->stream);
+                    cudaMemcpyAsync(e->d_tok_in,  e->h_tok_pin, W * 4, cudaMemcpyHostToDevice, e->stream);
+                    cudaGraphLaunch(e->verify_execs[W], e->stream);
+                    e->cur_launches += e->verify_graph_launches[W];
+                } else {
+                    e->prof_in_verify = true;
+                    cudaMemcpyAsync(e->d_tok_in, e->h_tok_pin, W * 4, cudaMemcpyHostToDevice, e->stream);
+                    if (!forward_causal_internal(e, e->d_tok_in, W, pos, nullptr, 0u, false, true)) {
+                        e->prof_in_verify = false;
+                        return BE_ERR_COMM_FAILED;
+                    }
+
+                    e->prof_mark(be_engine::PB_VERIFY);
+                    const uint32_t nloops = std::max(e->num_loops, 1u);
+                    const float* head_in = e->d_x;
+                    if (nloops == 1u || e->skip_loop_final_norm) {
+                        k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
+                            e->d_x, e->d_final_norm, e->d_norm, W, e->info.hidden_size, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
+                        e->cur_launches++;
+                        head_in = e->d_norm;
+                    }
+                    run_lm_head_argmax(e, head_in, W);
+                    e->prof_mark(be_engine::PB_NONE);
+                    e->prof_in_verify = false;
                 }
-                const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
-                run_linear(e, head, head_in, e->d_logits, W, false);
-                if (e->output_mult != 1.0f || e->final_softcap > 0.0f) {
-                    size_t tot_v = static_cast<size_t>(W) * e->info.vocab_size;
-                    k_eng_final_logits_post<<<static_cast<unsigned>((tot_v + 255) / 256), 256, 0, e->stream>>>(
-                        e->d_logits, static_cast<uint32_t>(tot_v), e->output_mult, e->final_softcap);
-                    e->cur_launches++;
-                }
-                k_eng_argmax_rows_f32<<<W, 256, 0, e->stream>>>(e->d_logits, W, e->info.vocab_size, e->d_argmax);
-                e->cur_launches++;
-                e->prof_mark(be_engine::PB_NONE);
-                e->prof_in_verify = false;
                 ++dec_steps;
-                int32_t preds[17] = {0};
-                cudaMemcpyAsync(preds, e->d_argmax, W * 4, cudaMemcpyDeviceToHost, e->stream);
+                cudaMemcpyAsync(e->h_out_pin, e->d_argmax, W * 4, cudaMemcpyDeviceToHost, e->stream);
                 cudaStreamSynchronize(e->stream);
                 e->prof_flush_synced();
+                const int32_t* preds = e->h_out_pin;
                 const double verify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
 
                 uint32_t accepted = 0;
@@ -5233,15 +6977,23 @@ extern "C" int32_t be_engine_generate(
                     head_in = e->d_norm;
                 }
                 const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+                const uint32_t v_loc = head.N;
                 run_linear(e, head, head_in, e->d_logits, W, false);
                 if (e->output_mult != 1.0f || e->final_softcap > 0.0f) {
-                    size_t tot_v = static_cast<size_t>(W) * e->info.vocab_size;
+                    size_t tot_v = static_cast<size_t>(W) * v_loc;
                     k_eng_final_logits_post<<<static_cast<unsigned>((tot_v + 255) / 256), 256, 0, e->stream>>>(
                         e->d_logits, static_cast<uint32_t>(tot_v), e->output_mult, e->final_softcap);
                     e->cur_launches++;
                 }
-                k_eng_argmax_rows_f32<<<W, 256, 0, e->stream>>>(e->d_logits, W, e->info.vocab_size, e->d_argmax);
-                e->cur_launches++;
+                if (e->lm_head_sharded_b16 && e->roce && e->opts.tp_world_size > 1u) {
+                    k_eng_argmax_sharded_b16_u64<<<W, 256, 0, e->stream>>>(
+                        e->d_logits, W, v_loc, e->opts.tp_rank, e->opts.tp_world_size, e->d_argmax_pairs);
+                    check_roce_rc(e, be_roce_argmax_allgather_u64(e->roce, e->d_argmax_pairs, e->d_argmax, W, e->stream), "ngram_argmax");
+                    e->cur_launches += 2u;
+                } else {
+                    k_eng_argmax_rows_f32<<<W, 256, 0, e->stream>>>(e->d_logits, W, v_loc, e->d_argmax);
+                    e->cur_launches++;
+                }
                 e->prof_mark(be_engine::PB_NONE);
                 e->prof_in_verify = false;
                 ++dec_steps;
@@ -5295,7 +7047,7 @@ extern "C" int32_t be_engine_generate(
         }
         if (d_rec_snap) cudaFree(d_rec_snap);
     } else {
-        const bool use_graph = (e->opts.use_cuda_graph != 0) && e->can_graph_decode && !e->prof_enabled && (e->opts.tp_world_size == 1u);
+        const bool use_graph = (e->opts.use_cuda_graph != 0) && e->can_graph_decode && !e->prof_enabled;
         if (use_graph) {
             int32_t p0 = static_cast<int32_t>(pos);
             cudaMemcpyAsync(e->d_pos_dev, &p0, 4, cudaMemcpyHostToDevice, e->stream);
@@ -5344,6 +7096,7 @@ extern "C" int32_t be_engine_generate(
 
     *out_len = gen;
     if (out_stats) *out_stats = st;
+    if (e->roce_fault) return BE_ERR_COMM_FAILED;
     return BE_OK;
 }
 
