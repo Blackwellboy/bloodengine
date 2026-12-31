@@ -3461,7 +3461,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             e->moe_norm_topk          = cfg->get_bool("norm_topk_prob", mt != "olmoe");
             e->num_loops              = static_cast<uint32_t>(std::max<int64_t>(1, cfg->get_i64("num_loops", 1)));
             e->skip_loop_final_norm   = cfg->get_bool("skip_loop_final_norm", false);
-            e->rms_eps                = static_cast<float>(cfg->get_f64("rms_norm_eps", cfg->get_f64("norm_eps", 1e-5)));
+            const double layer_eps = cfg->get_f64("layer_norm_eps",
+                cfg->get_f64("layer_norm_epsilon", cfg->get_f64("norm_epsilon", 1e-5)));
+            e->rms_eps                = static_cast<float>(cfg->get_f64("rms_norm_eps", cfg->get_f64("norm_eps", layer_eps)));
             e->post_norm_eps          = static_cast<float>(cfg->get_f64("post_norm_eps", e->rms_eps));
             e->tie_embeddings         = cfg->get_bool("tie_word_embeddings", false);
             e->attn_scale_mult        = static_cast<float>(cfg->get_f64("qk_scale_factor", 1.0));
@@ -3473,6 +3475,16 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             if (cfg->has("logits_scaling")) {
                 double ls = cfg->get_f64("logits_scaling", 1.0);
                 if (ls > 0.0) e->output_mult = static_cast<float>(1.0 / ls);
+            }
+            if (const JVal* scale = cfg->get("logit_scale"); scale && scale->kind != JVal::JNull) {
+                // Cohere scales the logits directly. Granite's logits_scaling is a divisor.
+                if (cfg->has("output_multiplier") || cfg->has("logits_scaling")) {
+                    fprintf(stderr, "Spark: ignoring logit_scale in favor of output_multiplier or logits_scaling\n");
+                } else if ((mt == "cohere" || mt == "cohere2") && scale->kind == JVal::JNum) {
+                    e->output_mult = static_cast<float>(scale->num);
+                } else {
+                    fprintf(stderr, "Spark: unsupported logit_scale for %s, leaving logits unscaled\n", mt.c_str());
+                }
             }
             if (cfg->has("residual_multiplier")) e->residual_mult = static_cast<float>(cfg->get_f64("residual_multiplier", 1.0));
 
@@ -3548,9 +3560,20 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             float base_rope_mscale = 1.0f;
             std::vector<float> custom_inv_freq;
             if (rs_obj && rs_obj->kind == JVal::JObj) {
-                std::string rtype = rs_obj->get_str("rope_type", rs_obj->get_str("type", ""));
+                auto rope_type = [](const JVal& obj) { return obj.get_str("rope_type", obj.get_str("type", "")); };
+                std::string rtype = rope_type(*rs_obj);
+                if (rtype.empty()) {
+                    // rope_parameters may be keyed by attention type.
+                    for (const auto& entry : rs_obj->obj) {
+                        std::string type = rope_type(entry.second);
+                        if (type == "dynamic" || type == "dynamic_ntk") { rtype = type; break; }
+                    }
+                }
                 if (rtype == "linear") {
                     base_rope_scale = static_cast<float>(rs_obj->get_f64("factor", 1.0));
+                } else if (rtype == "dynamic" || rtype == "dynamic_ntk") {
+                    fprintf(stderr, "Spark: dynamic RoPE scaling is unsupported, using unscaled RoPE. "
+                                    "Results beyond the trained context may be incorrect.\n");
                 } else if (rtype == "llama3") {
                     double factor = rs_obj->get_f64("factor", 8.0);
                     double low_f  = rs_obj->get_f64("low_freq_factor", 1.0);
@@ -3669,6 +3692,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             }
 
             const JVal* lt_arr = cfg->get("layer_types");
+            const int64_t gemma2_window = mt == "gemma2" && (!lt_arr || lt_arr->kind == JVal::JNull)
+                                        ? cfg->get_i64("sliding_window", 0) : 0;
             const JVal* lth_arr = cfg->get("layer_rope_theta");
             const uint32_t moe_inter = static_cast<uint32_t>(cfg->get_i64("moe_intermediate_size", e->info.intermediate_size));
 
@@ -3695,6 +3720,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     cudaMalloc(&L.d_rope_inv_freq, custom_inv_freq.size() * 4);
                     cudaMemcpy(L.d_rope_inv_freq, custom_inv_freq.data(), custom_inv_freq.size() * 4, cudaMemcpyHostToDevice);
                     tot_bytes += custom_inv_freq.size() * 4;
+                }
+                // Gemma 2 alternates from layer zero without changing rotary frequencies.
+                if (gemma2_window > 0 && gemma2_window <= UINT32_MAX && li % 2u == 0 && L.kind == LAYER_ATTN) {
+                    L.is_sliding = true;
+                    L.window = static_cast<uint32_t>(gemma2_window);
                 }
 
                 /* Norms */
