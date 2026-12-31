@@ -185,6 +185,43 @@ def test_missing_shard(tmp):
             assert result.stdout == "0.25 " * 8 + str(want), (list(old), result.stdout, result.stderr)
 
 
+def test_scales(tmp):
+    """Scales in a file that the index leaves out load only with a weight that takes them."""
+    build_loader(tmp, """
+    const auto& q = e->layers.at(0).q_proj;
+    printf("%d %d %d", q.kind == MAT_JANG_AFFINE, e->tie_embeddings, e->lm_head.kind == MAT_JANG_AFFINE);
+    """)
+    cfg, weights = dense()
+    cfg.update(tie_word_embeddings=False, quantization=dict(bits=4, group_size=32))
+    (tmp / "config.json").write_text(json.dumps(cfg))
+    head, query = "lm_head.", "model.layers.0.self_attn.q_proj."
+    weights[head + "weight"] = weights["model.embed_tokens.weight"]
+    rows = weights[head + "weight"][0]
+    packed = {head: {head + "weight": [rows, 4]}, query: {query + "weight": [64, 4]}}
+    scales = {head: {head + n: [rows, 1] for n in ("scales", "biases")}, query: {query + n: [64, 1] for n in ("scales", "biases")}}
+    no_head = {k: v for k, v in weights.items() if k != head + "weight"}
+    no_query = {k: v for k, v in weights.items() if k != query + "weight"}
+    first, second = "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"
+    # The indexed weights, those of shard 2, those of another file, and the packed matrix.
+    for listed, left_out, other, is_packed, want in (
+            (weights, scales[query], {}, None, "0 0 0"),
+            (weights, {}, scales[query], None, "0 0 0"),
+            (no_query, scales[query], {query + "weight": [64, 32]}, None, "0 0 0"),
+            ({**weights, **packed[query]}, scales[query], {}, query, "1 0 0"),
+            (no_query, scales[query], packed[query], query, "1 0 0"),
+            (no_head, scales[head], packed[head], head, "0 0 1"),
+            (no_head, packed[head], scales[head], head, "0 0 1"),
+            (no_head, scales[head], {head + "weight": weights[head + "weight"]}, None, "0 0 0")):
+        for name, tensors in ((first, listed), (second, left_out), ("zzz.safetensors", other)):
+            shard(tmp / name, tensors)
+            if is_packed:
+                plain = f'"{is_packed}weight": {{"dtype": "F32"'.encode()
+                (tmp / name).write_bytes((tmp / name).read_bytes().replace(plain, plain.replace(b"F32", b"U32")))
+        (tmp / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map={k: first for k in listed})))
+        for result in load(tmp, tmp):
+            assert result.stdout == want, (list(left_out), list(other), want, result.stdout, result.stderr)
+
+
 def test_other_parts(tmp):
     """The index leaves out the embeddings of a BERT model, or the vision part of a language model."""
     build_loader(tmp, """
@@ -227,3 +264,5 @@ with TemporaryDirectory() as directory:
     test_old_forms(Path(directory))
 with TemporaryDirectory() as directory:
     test_left_out(Path(directory))
+with TemporaryDirectory() as directory:
+    test_scales(Path(directory))
