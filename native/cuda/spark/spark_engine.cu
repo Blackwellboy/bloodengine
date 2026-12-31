@@ -39,6 +39,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -49,6 +50,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <set>
 
 using namespace bloodengine::spark;
 using namespace bloodengine::spark::eng;
@@ -324,7 +326,8 @@ struct TensorStore {
     bool is_gguf = false;
     bool use_dio = true;
     mutable DioSliceCache dio;
-    std::unordered_map<std::string, TensorEntry> map;
+    mutable std::unordered_map<std::string, TensorEntry> map;
+    mutable std::string indexed_dir;
     std::map<std::string, std::string> gguf_str_kv;
     std::map<std::string, uint64_t>    gguf_u64_kv;
     std::map<std::string, double>      gguf_f64_kv;
@@ -336,20 +339,66 @@ struct TensorStore {
     }
 
     bool index_safetensors_dir(const std::string& dir) {
-        std::vector<std::string> files;
+        std::set<std::string> files;
+        const std::string index_path = dir + "/model.safetensors.index.json";
+        struct stat st{};
+        JVal index;
+        const JVal* weights = nullptr;
+        if (lstat(index_path.c_str(), &st) == 0 || errno != ENOENT) {
+            std::string text;
+            if (read_file_text(index_path, text) && parse_json(text, index)) {
+                weights = index.get("weight_map");
+            }
+            if (weights && weights->kind == JVal::JObj) {
+                for (const auto& kv : weights->obj) {
+                    const std::string& name = kv.second.str;
+                    if (kv.second.kind != JVal::JStr || name.empty() || name.front() == '/' ||
+                        ("/" + name + "/").find("/../") != std::string::npos) {
+                        files.clear();
+                        break;
+                    }
+                    files.insert(name);
+                }
+            }
+            if (!files.empty() && index_safetensors_files(dir, files, weights)) {
+                bool complete = true;
+                for (const auto& kv : weights->obj) {
+                    const auto* tensor = get(kv.first);
+                    if (!tensor || tensor->file != dir + "/" + kv.second.str) {
+                        complete = false;
+                        break;
+                    }
+                }
+                if (complete) {
+                    indexed_dir = dir;
+                    return true;
+                }
+            }
+            // Repacked directories can still have a complete set of renamed weights.
+            fprintf(stderr, "Spark: stale or invalid model.safetensors.index.json, scanning directory\n");
+            map.clear();
+        }
+        return scan_safetensors_dir(dir);
+    }
+
+    bool scan_safetensors_dir(const std::string& dir) {
+        std::set<std::string> files;
         DIR* d = opendir(dir.c_str());
         if (!d) return false;
         while (struct dirent* e = readdir(d)) {
             std::string n = e->d_name;
-            if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors") {
-                files.push_back(dir + "/" + n);
-            }
+            if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors") files.insert(n);
         }
         closedir(d);
-        std::sort(files.begin(), files.end());
-        if (files.empty()) return false;
+        return index_safetensors_files(dir, files, nullptr);
+    }
 
-        for (const auto& fp : files) {
+    bool index_safetensors_files(const std::string& dir, const std::set<std::string>& files,
+                                 const JVal* weights) {
+        for (const auto& name : files) {
+            const std::string fp = dir + "/" + name;
+            struct stat st{};
+            if (weights && (stat(fp.c_str(), &st) != 0 || !S_ISREG(st.st_mode))) return false;
             FILE* f = fopen(fp.c_str(), "rb");
             if (!f) return false;
             uint64_t hlen = 0;
@@ -362,6 +411,12 @@ struct TensorStore {
             uint64_t base = 8ULL + hlen;
             for (const auto& kv : hdr.obj) {
                 if (kv.first == "__metadata__" || kv.second.kind != JVal::JObj) continue;
+                // Keep the indexed copy if a later shard repeats this tensor.
+                if (weights) {
+                    const auto* prior = get(kv.first);
+                    const auto* owner = weights->get(kv.first);
+                    if (prior && owner && prior->file == dir + "/" + owner->str) continue;
+                }
                 TensorEntry te;
                 te.file = fp;
                 te.dtype = kv.second.get_str("dtype");
@@ -718,6 +773,15 @@ static bool load_matrix(
             memcpy(rows.data() + to * width, file.data() + r * width, width);
         }
     };
+
+    // A partial index can omit an entire shard. Only rescan on a missing
+    // projection and keep all previously indexed tensors in preference to duplicates.
+    if (!ts.indexed_dir.empty() && !has_any_matrix(ts, prefix)) {
+        fprintf(stderr, "Spark: incomplete model.safetensors.index.json, scanning directory\n");
+        TensorStore fallback;
+        if (fallback.scan_safetensors_dir(ts.indexed_dir)) ts.map.merge(fallback.map);
+        ts.indexed_dir.clear();
+    }
 
     auto attach_optional_bias = [&]() {
         if (allow_bias && ts.has(prefix + ".bias") && (shard_mode != 2 || tp_rank == 0)) {
