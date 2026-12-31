@@ -726,6 +726,10 @@ struct TensorStore {
                 if (be_gguf_ext_geom(r.gtype, &qk, &bsz)) {
                     te.dtype = "GGUF_EXT:" + std::to_string(r.gtype);
                     te.byte_len = (ne / qk) * bsz;
+                } else if (r.name == "output.weight") {
+                    // Leaving it out would look like tied embeddings.
+                    fprintf(stderr, "Spark cannot read GGUF type %u of output.weight\n", r.gtype);
+                    return false;
                 } else {
                     continue;
                 }
