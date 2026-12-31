@@ -1106,7 +1106,7 @@ static bool load_matrix(
         std::vector<uint8_t> rs;
         if (!ts.read_tensor_host(prefix + ".jt_scale", rs)) return false;
         std::vector<float> hs(n_loc);
-        for (uint32_t r = 0; r < n_loc; ++r) hs[r] = host_elem_to_f32(rs.data(), ps->dtype, base_r + r);
+        for (uint32_t r = 0; r < n_loc; ++r) hs[r] = host_elem_to_f32(rs.data(), ps->dtype, src_row_for(r));
         if (!load_vec_f32(ts, prefix + ".jt_su", &out.d_signs, nullptr, &total_bytes, c0, k_loc) ||
             (ts.has(prefix + ".jt_cs") &&
              !load_vec_f32(ts, prefix + ".jt_cs", &out.d_jt_cs, nullptr, &total_bytes, c0, k_loc))) return false;
@@ -1125,7 +1125,7 @@ static bool load_matrix(
                     index = col < k_loc ? static_cast<int32_t>(col) : -1;
                 }
                 if (O) {
-                    ts.read_named(prefix + ".jt_wout", static_cast<uint64_t>(base_r) * O * 2, rwo.data(), rwo.size());
+                    if (!read_rows(pwo, size_t(O) * 2, 0, size_t(O) * 2, rwo.data())) throw TensorLoadError{prefix + ".jt_wout"};
                     cudaMalloc(&out.d_jt_ocol, O * 4);
                     cudaMemcpy(out.d_jt_ocol, ro.data(), O * 4, cudaMemcpyHostToDevice);
                     cudaMalloc(&out.d_b, rwo.size());
@@ -1271,7 +1271,7 @@ static bool load_matrix(
             std::vector<uint8_t> hw(static_cast<size_t>(n_loc) * k_loc);
             if (!read_rows(pw, full_K, c0, k_loc, hw.data())) return false;
             std::vector<float> sf(n_loc);
-            for (uint32_t r = 0; r < n_loc; ++r) sf[r] = host_elem_to_f32(rsc.data(), ps->dtype, base_r + r);
+            for (uint32_t r = 0; r < n_loc; ++r) sf[r] = host_elem_to_f32(rsc.data(), ps->dtype, src_row_for(r));
             out.kind = MAT_BLOCK_FP8; out.N = n_loc; out.K = k_loc; out.bits = 1u; out.gs = k_loc;
             cudaMalloc(&out.d_w, hw.size()); cudaMemcpy(out.d_w, hw.data(), hw.size(), cudaMemcpyHostToDevice);
             cudaMalloc(&out.d_s, sf.size() * 4); cudaMemcpy(out.d_s, sf.data(), sf.size() * 4, cudaMemcpyHostToDevice);
@@ -1290,8 +1290,8 @@ static bool load_matrix(
             for (size_t i = 0; i < raw_i8.size(); ++i) dst_u8[i] = static_cast<uint8_t>(static_cast<int>(raw_i8[i]) + 128);
             std::vector<uint16_t> hs(static_cast<size_t>(n_loc) * loc_g), hb(static_cast<size_t>(n_loc) * loc_g);
             for (uint32_t r = 0; r < n_loc; ++r) {
-                float sc = host_elem_to_f32(rsc.data(), ps->dtype, base_r + r);
-                float zp = has_zp ? static_cast<float>(reinterpret_cast<const int8_t*>(rzp.data())[base_r + r]) : 0.0f;
+                float sc = host_elem_to_f32(rsc.data(), ps->dtype, src_row_for(r));
+                float zp = has_zp ? static_cast<float>(reinterpret_cast<const int8_t*>(rzp.data())[src_row_for(r)]) : 0.0f;
                 uint16_t bs = host_f32_to_bf16(sc), bb = host_f32_to_bf16((-128.0f - zp) * sc);
                 for (uint32_t g = 0; g < loc_g; ++g) { hs[static_cast<size_t>(r) * loc_g + g] = bs; hb[static_cast<size_t>(r) * loc_g + g] = bb; }
             }
@@ -1349,7 +1349,7 @@ static bool load_matrix(
         std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * loc_words, 0u);
         std::vector<uint16_t> hs(static_cast<size_t>(n_loc) * loc_g);
         for (uint32_t r = 0; r < n_loc; ++r) {
-            size_t src_elem0 = static_cast<size_t>(base_r + r) * full_K + c0;
+            size_t src_elem0 = static_cast<size_t>(src_row_for(r)) * full_K + c0;
             uint32_t* drow = hw.data() + static_cast<size_t>(r) * loc_words;
             for (uint32_t c = 0; c < k_loc; c += 2u) {
                 uint8_t byte = rw[(src_elem0 + c) >> 1u];
@@ -1357,7 +1357,7 @@ static bool load_matrix(
                 drow[c >> 3u] |= (q0 << ((c & 7u) * 4u)) | (q1 << (((c + 1u) & 7u) * 4u));
             }
             for (uint32_t g = 0; g < loc_g; ++g) {
-                hs[static_cast<size_t>(r) * loc_g + g] = host_f32_to_bf16(abs_f32[static_cast<size_t>(base_r + r) * full_g + (c0 / gs) + g]);
+                hs[static_cast<size_t>(r) * loc_g + g] = host_f32_to_bf16(abs_f32[static_cast<size_t>(src_row_for(r)) * full_g + (c0 / gs) + g]);
             }
         }
         out.kind = MAT_NF4; out.N = n_loc; out.K = k_loc; out.bits = 4u; out.gs = gs; out.wpr = loc_words;
@@ -1658,7 +1658,7 @@ static bool load_matrix(
         std::vector<uint16_t> hb(static_cast<size_t>(n_loc) * loc_g);
 
         for (uint32_t r = 0; r < n_loc; ++r) {
-            const uint32_t n = base_r + r;
+            const uint32_t n = src_row_for(r);
             uint32_t* dst_row = hw.data() + static_cast<size_t>(r) * loc_words;
             if (is_awq) {
                 const uint32_t nw = n >> 3u, nsh = kAwqShift[n & 7u];
@@ -1757,7 +1757,7 @@ static bool load_matrix(
         for (size_t i = 0; i < ri8.size(); ++i) du8[i] = static_cast<uint8_t>(static_cast<int>(ri8[i]) + 128);
         std::vector<uint16_t> hs(static_cast<size_t>(n_loc) * loc_g), hb(static_cast<size_t>(n_loc) * loc_g);
         for (uint32_t r = 0; r < n_loc; ++r) {
-            size_t si = (sc_len > 1u) ? std::min<size_t>(base_r + r, sc_len - 1u) : 0u;
+            size_t si = (sc_len > 1u) ? std::min<size_t>(src_row_for(r), sc_len - 1u) : 0u;
             float sc = host_elem_to_f32(rsc.data(), ps->dtype, si);
             uint16_t bs = host_f32_to_bf16(sc), bb = host_f32_to_bf16(-128.0f * sc);
             for (uint32_t g = 0; g < loc_g; ++g) { hs[(size_t)r * loc_g + g] = bs; hb[(size_t)r * loc_g + g] = bb; }
