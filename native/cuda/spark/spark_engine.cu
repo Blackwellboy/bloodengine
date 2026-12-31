@@ -2024,6 +2024,7 @@ struct be_engine {
     std::vector<CausalLayer> layers;
 
     /* BERT encoder */
+    uint32_t bert_max_pos = 0; /* rows in the position table */
     float *d_bert_word = nullptr, *d_bert_pos = nullptr, *d_bert_type = nullptr;
     float *d_bert_emb_ln_w = nullptr, *d_bert_emb_ln_b = nullptr;
     std::vector<BertLayer> bert_layers;
@@ -5571,8 +5572,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             e->rms_eps                = static_cast<float>(cfg->get_f64("layer_norm_eps", 1e-12));
             snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "F32");
 
-            load_vec_f32(ts, "embeddings.word_embeddings.weight", &e->d_bert_word, nullptr, &tot_bytes);
-            load_vec_f32(ts, "embeddings.position_embeddings.weight", &e->d_bert_pos, nullptr, &tot_bytes);
+            // The token and position limits come from the tables, so a wrong config cannot widen them.
+            uint32_t word_len = 0, pos_len = 0;
+            load_vec_f32(ts, "embeddings.word_embeddings.weight", &e->d_bert_word, &word_len, &tot_bytes);
+            load_vec_f32(ts, "embeddings.position_embeddings.weight", &e->d_bert_pos, &pos_len, &tot_bytes);
+            e->info.vocab_size = std::min(e->info.vocab_size, word_len / e->info.hidden_size);
+            e->bert_max_pos = pos_len / e->info.hidden_size;
             load_vec_f32(ts, "embeddings.token_type_embeddings.weight", &e->d_bert_type, nullptr, &tot_bytes);
             load_vec_f32(ts, "embeddings.LayerNorm.weight", &e->d_bert_emb_ln_w, nullptr, &tot_bytes);
             load_vec_f32(ts, "embeddings.LayerNorm.bias",   &e->d_bert_emb_ln_b, nullptr, &tot_bytes);
@@ -6817,7 +6822,7 @@ extern "C" int32_t be_engine_embed(
     be_engine_t *e, const int32_t *token_ids, uint32_t seq_len,
     float *out_embed, uint32_t *out_dim, double *out_ms)
 {
-    if (!e || !e->is_bert || !token_ids || seq_len == 0 || seq_len > e->max_m || seq_len > e->opts.max_seq_len || !out_embed) return BE_ERR_INVALID_ARG;
+    if (!e || !e->is_bert || !token_ids || seq_len == 0 || seq_len > e->max_m || seq_len > e->opts.max_seq_len || seq_len > e->bert_max_pos || !out_embed) return BE_ERR_INVALID_ARG;
     for (uint32_t i = 0; i < seq_len; ++i) {
         if (token_ids[i] < 0 || static_cast<uint32_t>(token_ids[i]) >= e->info.vocab_size) return BE_ERR_INVALID_ARG;
     }
