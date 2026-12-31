@@ -6497,6 +6497,12 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         }
     }
 
+    // The 8-bit and 4-bit caches scale groups of 32 values, so they cannot hold the rest of any other head width.
+    if (!e->is_bert && e->frontier_kind == 0u && (e->info.head_dim & 31u) && e->opts.kv_mode != BE_KV_BF16) {
+        fprintf(stderr, "Spark: BF16 cache for heads of %u values, the smaller caches need a multiple of 32\n", e->info.head_dim);
+        e->opts.kv_mode = BE_KV_BF16;
+    }
+
     /* Allocate KV Cache for all causal attention layers */
     if (!e->is_bert && e->frontier_kind == 0u) {
         const size_t slots = e->opts.max_batch_size;
