@@ -668,20 +668,20 @@ static inline bool be_jangt_resolve_rate(uint32_t K, uint32_t W, BeJangtParams* 
     out->b2 = b2;
     if (b2 == 2u) {
         out->mul = 590428815u;
-        out->mu0 = be_u32_bits_as_f32(0x3A2C8000u); out->mu1 = be_u32_bits_as_f32(0x3A085000u);
-        out->inv_sd0 = be_u32_bits_as_f32(0x3F9176BDu); out->inv_sd1 = be_u32_bits_as_f32(0x3F910B8Eu);
+        out->mu0 = be_u32_bits_as_f32(975997952u); out->mu1 = be_u32_bits_as_f32(973625856u);
+        out->inv_sd0 = be_u32_bits_as_f32(1066498029u); out->inv_sd1 = be_u32_bits_as_f32(1066470590u);
     } else if (b2 == 3u) {
         out->mul = 2124823417u;
-        out->mu0 = be_u32_bits_as_f32(0xB90B6000u); out->mu1 = be_u32_bits_as_f32(0x39F2A400u);
-        out->inv_sd0 = be_u32_bits_as_f32(0x3F9176B4u); out->inv_sd1 = be_u32_bits_as_f32(0x3F9088A8u);
+        out->mu0 = be_u32_bits_as_f32(3104522240u); out->mu1 = be_u32_bits_as_f32(972209152u);
+        out->inv_sd0 = be_u32_bits_as_f32(1066498020u); out->inv_sd1 = be_u32_bits_as_f32(1066437080u);
     } else if (b2 == 4u || b2 == 5u) {
         out->mul = 636231159u;
-        out->mu0 = be_u32_bits_as_f32(0xBB040C00u); out->mu1 = be_u32_bits_as_f32(0xBC3BC700u);
-        out->inv_sd0 = be_u32_bits_as_f32(0x3F9176D2u); out->inv_sd1 = be_u32_bits_as_f32(0x3F91977Eu);
+        out->mu0 = be_u32_bits_as_f32(3137594880u); out->mu1 = be_u32_bits_as_f32(3158043328u);
+        out->inv_sd0 = be_u32_bits_as_f32(1066498050u); out->inv_sd1 = be_u32_bits_as_f32(1066506414u);
     } else {
         out->mul = 668265263u;
-        out->mu0 = be_u32_bits_as_f32(0xB8241C00u); out->mu1 = be_u32_bits_as_f32(0x3A999000u);
-        out->inv_sd0 = be_u32_bits_as_f32(0x3F9176B4u); out->inv_sd1 = be_u32_bits_as_f32(0x3F91540Au);
+        out->mu0 = be_u32_bits_as_f32(3089367040u); out->mu1 = be_u32_bits_as_f32(983143936u);
+        out->inv_sd0 = be_u32_bits_as_f32(1066498020u); out->inv_sd1 = be_u32_bits_as_f32(1066489146u);
     }
     return true;
 }

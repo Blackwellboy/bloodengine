@@ -108,6 +108,40 @@ static be_roce_config_t comm;
 #define be_roce_agree_ctrl_64b(comm,msg,same) (*(same)=1, BE_OK)
 #define be_roce_bcast_ctrl_64b(comm,msg) BE_OK
 #define be_roce_argmax_allgather_u64(comm,in,out,cnt,st) BE_OK
+struct Qwen4Runtime {
+    template <class... A> bool load(A&&...) { return false; }
+    template <class... A> bool forward_rows(A&&...) { return false; }
+    template <class... A> void reset_state(A&&...) {}
+    void free_gpu() {}
+    bool has_native_spec() const { return false; }
+    template <class... A> bool generate_mtp_spec(A&&...) { return false; }
+};
+struct Hy41Runtime {
+    template <class... A> bool load(A&&...) { return false; }
+    template <class... A> bool forward_rows(A&&...) { return false; }
+    template <class... A> void reset_state(A&&...) {}
+    void free_gpu() {}
+    bool has_native_spec() const { return false; }
+    template <class... A> bool dfly_propose(A&&...) { return false; }
+};
+struct Ling33Runtime {
+    template <class... A> bool load(A&&...) { return false; }
+    template <class... A> bool forward_rows(A&&...) { return false; }
+    template <class... A> void reset_state(A&&...) {}
+    void free_gpu() {}
+    bool has_native_spec() const { return false; }
+    template <class... A> bool dspark_propose(A&&...) { return false; }
+    template <class... A> void dspark_commit_taps(A&&...) {}
+    template <class... A> void save_recurrent_state(A&&...) {}
+    template <class... A> void restore_recurrent_state(A&&...) {}
+};
+struct Ds41Runtime {
+    template <class... A> bool load(A&&...) { return false; }
+    template <class... A> bool forward_rows(A&&...) { return false; }
+    template <class... A> void reset_state(A&&...) {}
+    void free_gpu() {}
+    bool has_native_spec() const { return false; }
+};
 ''' + stubs + host + extra + r'''
 int main(int argc, char** argv) {
     be_engine_opts_t opts{};
@@ -147,6 +181,7 @@ def forward_source(launch="(void)0;"):
                    engine.index('extern "C" int32_t be_engine_embed(')]
     host += engine[engine.index('extern "C" int32_t be_engine_forward_logits('):
                    engine.index('extern "C" int32_t be_engine_selftest_codecs(')]
+    host = re.sub(r'#include "spark_frontier_[^"]+"', '', host)
     host = re.sub(r'(?:bloodengine::spark::dflash2::)?k_\w+(?:<[^;<>]*>)?<<<[^;]*;', launch, host)
     return desc + r"""
 #define run_linear(...) ((void)0)

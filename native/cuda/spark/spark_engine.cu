@@ -654,84 +654,116 @@ struct TensorStore {
 
     bool index_gguf_file(const std::string& path) {
         is_gguf = true;
-        FILE* f = fopen(path.c_str(), "rb");
-        if (!f) return false;
-        char magic[4]; uint32_t ver = 0; uint64_t n_tensors = 0, n_kv = 0;
-        if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "GGUF", 4) != 0) { fclose(f); return false; }
-        if (fread(&ver, 4, 1, f) != 1 || fread(&n_tensors, 8, 1, f) != 1 || fread(&n_kv, 8, 1, f) != 1) { fclose(f); return false; }
-        uint64_t align = 32;
-        for (uint64_t i = 0; i < n_kv; ++i) {
-            uint64_t klen = 0; uint32_t vtype = 0;
-            if (fread(&klen, 8, 1, f) != 1) { fclose(f); return false; }
-            std::string key(klen, '\0');
-            if (klen && fread(key.data(), 1, klen, f) != klen) { fclose(f); return false; }
-            if (fread(&vtype, 4, 1, f) != 1) { fclose(f); return false; }
-            std::string sv; uint64_t uv = 0; double fv = 0.0;
-            std::vector<uint64_t> av;
-            if (!gguf_skip_val(f, vtype, (vtype == 8) ? &sv : nullptr, &uv, &fv, (vtype == 9) ? &av : nullptr)) { fclose(f); return false; }
-            // A skipped array or nonstandard pattern must suppress schedule inference.
-            if (key.find(".attention.sliding_window") != std::string::npos && vtype != 4 && vtype != 10) {
-                gguf_u64_kv[key] = UINT64_MAX;
-                if (vtype == 9 && !av.empty()) gguf_u64_arr_kv[key] = std::move(av);
-            } else if (vtype == 8) gguf_str_kv[key] = sv;
-            else if (vtype == 6 || vtype == 12) gguf_f64_kv[key] = fv;
-            else if (vtype == 9) {
-                if (!av.empty()) gguf_u64_arr_kv[key] = std::move(av);
-            } else {
-                if (vtype == 7 && (key == "tokenizer.ggml.eos_token_id" ||
-                                   key == "tokenizer.ggml.eot_token_id" ||
-                                   key == "tokenizer.ggml.eom_token_id")) continue;
-                gguf_u64_kv[key] = uv;
+        auto index_one_gguf = [&](const std::string& fpath, bool parse_kv) -> bool {
+            FILE* f = fopen(fpath.c_str(), "rb");
+            if (!f) return false;
+            char magic[4]; uint32_t ver = 0; uint64_t n_tensors = 0, n_kv = 0;
+            if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "GGUF", 4) != 0) { fclose(f); return false; }
+            if (fread(&ver, 4, 1, f) != 1 || fread(&n_tensors, 8, 1, f) != 1 || fread(&n_kv, 8, 1, f) != 1) { fclose(f); return false; }
+            uint64_t align = 32;
+            for (uint64_t i = 0; i < n_kv; ++i) {
+                uint64_t klen = 0; uint32_t vtype = 0;
+                if (fread(&klen, 8, 1, f) != 1) { fclose(f); return false; }
+                std::string key(klen, '\0');
+                if (klen && fread(key.data(), 1, klen, f) != klen) { fclose(f); return false; }
+                if (fread(&vtype, 4, 1, f) != 1) { fclose(f); return false; }
+                std::string sv; uint64_t uv = 0; double fv = 0.0;
+                std::vector<uint64_t> av;
+                if (!gguf_skip_val(f, vtype, (vtype == 8) ? &sv : nullptr, &uv, &fv, (vtype == 9) ? &av : nullptr)) { fclose(f); return false; }
                 if (key == "general.alignment" && uv > 0) align = uv;
-            }
-        }
-        struct RawT { std::string name; std::vector<uint64_t> dims; uint32_t gtype; uint64_t rel_off; };
-        std::vector<RawT> raw(n_tensors);
-        for (uint64_t i = 0; i < n_tensors; ++i) {
-            uint64_t nlen = 0; uint32_t nd = 0;
-            if (fread(&nlen, 8, 1, f) != 1) { fclose(f); return false; }
-            raw[i].name.resize(nlen);
-            if (nlen && fread(raw[i].name.data(), 1, nlen, f) != nlen) { fclose(f); return false; }
-            if (fread(&nd, 4, 1, f) != 1) { fclose(f); return false; }
-            raw[i].dims.resize(nd);
-            for (uint32_t d = 0; d < nd; ++d) { if (fread(&raw[i].dims[d], 8, 1, f) != 1) { fclose(f); return false; } }
-            if (fread(&raw[i].gtype, 4, 1, f) != 1 || fread(&raw[i].rel_off, 8, 1, f) != 1) { fclose(f); return false; }
-        }
-        uint64_t cur = static_cast<uint64_t>(ftell(f));
-        fclose(f);
-        uint64_t data_base = (cur + align - 1ULL) & ~(align - 1ULL);
-        for (const auto& r : raw) {
-            TensorEntry te;
-            te.file = path;
-            /* GGUF stores dims reversed (ne0=K, ne1=N); convert to [N, K] */
-            for (int d = static_cast<int>(r.dims.size()) - 1; d >= 0; --d) te.shape.push_back(r.dims[d]);
-            uint64_t ne = 1;
-            for (auto x : te.shape) ne *= x;
-            if (r.gtype == 0)      { te.dtype = "F32";         te.byte_len = ne * 4; }
-            else if (r.gtype == 1) { te.dtype = "F16";         te.byte_len = ne * 2; }
-            else if (r.gtype == 30){ te.dtype = "BF16";        te.byte_len = ne * 2; }
-            else if (r.gtype == 2) { te.dtype = "GGUF_Q4_0";   te.byte_len = (ne / 32) * 18; }
-            else if (r.gtype == 3) { te.dtype = "GGUF_Q4_1";   te.byte_len = (ne / 32) * 20; }
-            else if (r.gtype == 6) { te.dtype = "GGUF_Q5_0";   te.byte_len = (ne / 32) * 22; }
-            else if (r.gtype == 7) { te.dtype = "GGUF_Q5_1";   te.byte_len = (ne / 32) * 24; }
-            else if (r.gtype == 8) { te.dtype = "GGUF_Q8_0";   te.byte_len = (ne / 32) * 34; }
-            else if (r.gtype == 10){ te.dtype = "GGUF_Q2_K";   te.byte_len = (ne / 256) * 84; }
-            else if (r.gtype == 11){ te.dtype = "GGUF_Q3_K";   te.byte_len = (ne / 256) * 110; }
-            else if (r.gtype == 12){ te.dtype = "GGUF_Q4_K";   te.byte_len = (ne / 256) * 144; }
-            else if (r.gtype == 13){ te.dtype = "GGUF_Q5_K";   te.byte_len = (ne / 256) * 176; }
-            else if (r.gtype == 14){ te.dtype = "GGUF_Q6_K";   te.byte_len = (ne / 256) * 210; }
-            else if (r.gtype == 20){ te.dtype = "GGUF_IQ4_NL"; te.byte_len = (ne / 32) * 18; }
-            else {
-                uint32_t qk = 0, bsz = 0;
-                if (be_gguf_ext_geom(r.gtype, &qk, &bsz)) {
-                    te.dtype = "GGUF_EXT:" + std::to_string(r.gtype);
-                    te.byte_len = (ne / qk) * bsz;
+                if (!parse_kv) continue;
+                // A skipped array or nonstandard pattern must suppress schedule inference.
+                if (key.find(".attention.sliding_window") != std::string::npos && vtype != 4 && vtype != 10) {
+                    gguf_u64_kv[key] = UINT64_MAX;
+                    if (vtype == 9 && !av.empty()) gguf_u64_arr_kv[key] = std::move(av);
+                } else if (vtype == 8) gguf_str_kv[key] = sv;
+                else if (vtype == 6 || vtype == 12) gguf_f64_kv[key] = fv;
+                else if (vtype == 9) {
+                    if (!av.empty()) gguf_u64_arr_kv[key] = std::move(av);
                 } else {
-                    continue;
+                    if (vtype == 7 && (key == "tokenizer.ggml.eos_token_id" ||
+                                       key == "tokenizer.ggml.eot_token_id" ||
+                                       key == "tokenizer.ggml.eom_token_id")) continue;
+                    gguf_u64_kv[key] = uv;
                 }
             }
-            te.data_off = data_base + r.rel_off;
-            map[r.name] = std::move(te);
+            struct RawT { std::string name; std::vector<uint64_t> dims; uint32_t gtype; uint64_t rel_off; };
+            std::vector<RawT> raw(n_tensors);
+            for (uint64_t i = 0; i < n_tensors; ++i) {
+                uint64_t nlen = 0; uint32_t nd = 0;
+                if (fread(&nlen, 8, 1, f) != 1) { fclose(f); return false; }
+                raw[i].name.resize(nlen);
+                if (nlen && fread(raw[i].name.data(), 1, nlen, f) != nlen) { fclose(f); return false; }
+                if (fread(&nd, 4, 1, f) != 1) { fclose(f); return false; }
+                raw[i].dims.resize(nd);
+                for (uint32_t d = 0; d < nd; ++d) { if (fread(&raw[i].dims[d], 8, 1, f) != 1) { fclose(f); return false; } }
+                if (fread(&raw[i].gtype, 4, 1, f) != 1 || fread(&raw[i].rel_off, 8, 1, f) != 1) { fclose(f); return false; }
+            }
+            uint64_t cur = static_cast<uint64_t>(ftell(f));
+            fclose(f);
+            uint64_t data_base = (cur + align - 1ULL) & ~(align - 1ULL);
+            for (const auto& r : raw) {
+                TensorEntry te;
+                te.file = fpath;
+                /* GGUF stores dims reversed (ne0=K, ne1=N); convert to [N, K] */
+                for (int d = static_cast<int>(r.dims.size()) - 1; d >= 0; --d) te.shape.push_back(r.dims[d]);
+                uint64_t ne = 1;
+                for (auto x : te.shape) ne *= x;
+                if (r.gtype == 0)      { te.dtype = "F32";         te.byte_len = ne * 4; }
+                else if (r.gtype == 1) { te.dtype = "F16";         te.byte_len = ne * 2; }
+                else if (r.gtype == 30){ te.dtype = "BF16";        te.byte_len = ne * 2; }
+                else if (r.gtype == 2) { te.dtype = "GGUF_Q4_0";   te.byte_len = (ne / 32) * 18; }
+                else if (r.gtype == 3) { te.dtype = "GGUF_Q4_1";   te.byte_len = (ne / 32) * 20; }
+                else if (r.gtype == 6) { te.dtype = "GGUF_Q5_0";   te.byte_len = (ne / 32) * 22; }
+                else if (r.gtype == 7) { te.dtype = "GGUF_Q5_1";   te.byte_len = (ne / 32) * 24; }
+                else if (r.gtype == 8) { te.dtype = "GGUF_Q8_0";   te.byte_len = (ne / 32) * 34; }
+                else if (r.gtype == 10){ te.dtype = "GGUF_Q2_K";   te.byte_len = (ne / 256) * 84; }
+                else if (r.gtype == 11){ te.dtype = "GGUF_Q3_K";   te.byte_len = (ne / 256) * 110; }
+                else if (r.gtype == 12){ te.dtype = "GGUF_Q4_K";   te.byte_len = (ne / 256) * 144; }
+                else if (r.gtype == 13){ te.dtype = "GGUF_Q5_K";   te.byte_len = (ne / 256) * 176; }
+                else if (r.gtype == 14){ te.dtype = "GGUF_Q6_K";   te.byte_len = (ne / 256) * 210; }
+                else if (r.gtype == 20){ te.dtype = "GGUF_IQ4_NL"; te.byte_len = (ne / 32) * 18; }
+                else if (r.gtype == 26){ te.dtype = "I32";         te.byte_len = ne * 4; }
+                else if (r.gtype == 27){ te.dtype = "I64";         te.byte_len = ne * 8; }
+                else {
+                    uint32_t qk = 0, bsz = 0;
+                    if (be_gguf_ext_geom(r.gtype, &qk, &bsz)) {
+                        te.dtype = "GGUF_EXT:" + std::to_string(r.gtype);
+                        te.byte_len = (ne / qk) * bsz;
+                    } else {
+                        continue;
+                    }
+                }
+                te.data_off = data_base + r.rel_off;
+                map[r.name] = std::move(te);
+            }
+            return true;
+        };
+        if (!index_one_gguf(path, true)) return false;
+        /* Auto-discover multi-shard GGUF siblings (*-00001-of-0000N.gguf) & PLE/MTP sidecars in same dir */
+        const size_t slash = path.rfind('/');
+        const std::string dir = (slash == std::string::npos) ? "." : path.substr(0, slash);
+        const std::string fname = (slash == std::string::npos) ? path : path.substr(slash + 1);
+        const size_t of_pos = fname.rfind("-of-");
+        if (of_pos != std::string::npos && of_pos >= 6 && fname.size() > of_pos + 9 &&
+            fname.substr(fname.size() - 5) == ".gguf") {
+            const size_t dash = fname.rfind('-', of_pos - 1);
+            if (dash != std::string::npos) {
+                const std::string pfx = fname.substr(0, dash + 1);
+                const std::string sfx = fname.substr(of_pos);
+                const int n_shards = atoi(fname.substr(of_pos + 4, 5).c_str());
+                for (int si = 1; si <= n_shards && si <= 64; ++si) {
+                    char buf[16];
+                    snprintf(buf, sizeof(buf), "%05d", si);
+                    std::string sib = dir + "/" + pfx + buf + sfx;
+                    if (sib != path) {
+                        struct stat sst{};
+                        if (stat(sib.c_str(), &sst) == 0 && S_ISREG(sst.st_mode)) {
+                            (void)index_one_gguf(sib, false);
+                        }
+                    }
+                }
+            }
         }
         return !map.empty();
     }
@@ -1948,6 +1980,11 @@ struct VisionLayer {
 
 } // namespace
 
+struct Qwen4Runtime;
+struct Hy41Runtime;
+struct Ling33Runtime;
+struct Ds41Runtime;
+
 struct be_engine {
     be_engine_opts_t opts{};
     be_engine_info_t info{};
@@ -2068,6 +2105,13 @@ struct be_engine {
 
     /* Native 5-Layer DFlash2 Block-Diffusion Speculative Drafter */
     bloodengine::spark::dflash2::SparkDFlash2Drafter df2;
+
+    /* Frontier 4-Family Modular Runtimes (1=Qwen4-35B, 2=Hy4.1-Flash, 3=Ling-3.3-Flash, 4=DeepSeek-V4.1-1214) */
+    uint32_t       frontier_kind = 0u;
+    Qwen4Runtime*  qwen4_rt      = nullptr;
+    Hy41Runtime*   hy41_rt       = nullptr;
+    Ling33Runtime* ling33_rt     = nullptr;
+    Ds41Runtime*   ds41_rt       = nullptr;
 
     /* 0-ULP 8-Band Cauchy-Schwarz Certified Shortlist LM Head (TP=1 & TP=2/3/4 Block-16!) */
     bloodengine::spark::fast::SparkCertifiedLmHead cert_head;
@@ -3447,11 +3491,32 @@ static inline bool launch_gguf_dp4a_linear(
     }
     return true;
 }
+
+/* Frontier 4-Family Modular Runtime Headers (Qwen4-35B, Hy4.1-Flash, Ling-3.3-Flash, DeepSeek-V4.1-1214) */
+#include "spark_frontier_common.cuh"
+#include "spark_frontier_qwen4.cuh"
+#include "spark_frontier_hy41.cuh"
+#include "spark_frontier_ling33.cuh"
+#include "spark_frontier_ds41.cuh"
+
 static bool forward_causal_internal(
     be_engine* e, const int32_t* d_ids, uint32_t M,
     uint32_t start_pos, const int32_t* d_start_pos, uint32_t slot, bool compute_logits,
-    bool capture_taps = false)
+    bool capture_taps = false, const int32_t* h_ids = nullptr)
 {
+    if (e->frontier_kind != 0u) {
+        (void)slot; (void)capture_taps;
+        if (e->frontier_kind == 1u && e->qwen4_rt) {
+            return e->qwen4_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
+        } else if (e->frontier_kind == 2u && e->hy41_rt) {
+            return e->hy41_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
+        } else if (e->frontier_kind == 3u && e->ling33_rt) {
+            return e->ling33_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
+        } else if (e->frontier_kind == 4u && e->ds41_rt) {
+            return e->ds41_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
+        }
+        return false;
+    }
     const uint32_t H = e->info.hidden_size;
     const uint32_t HD = e->info.head_dim;
     const uint32_t max_seq = e->opts.max_seq_len;
@@ -5049,6 +5114,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     ts.use_dio = (opts->use_direct_io != 0);
     bool is_gguf = (mpath.size() > 5 && mpath.substr(mpath.size() - 5) == ".gguf");
     uint64_t tot_bytes = 0;
+    uint64_t kv_tot = 0;
     auto upload_inv_freq = [&](CausalLayer& layer, const std::vector<float>& inv) {
         const size_t bytes = inv.size() * sizeof(float);
         cudaMalloc(&layer.d_rope_inv_freq, bytes);
@@ -5082,6 +5148,15 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     if (is_gguf) {
         if (!ts.index_gguf_file(mpath)) { return BE_ERR_IO_FAILED; }
         std::string arch = ts.gguf_str_kv["general.architecture"];
+        if (arch == "qwen4exp" || arch == "qwen4moe" || arch == "qwen4_moe") {
+            JVal empty_cfg{};
+            e->frontier_kind = 1u;
+            e->can_graph_decode = false;
+            e->qwen4_rt = new Qwen4Runtime();
+            if (!e->qwen4_rt->load(e, ts, nullptr, empty_cfg, mpath, true, tot_bytes, kv_tot)) {
+                return BE_ERR_IO_FAILED;
+            }
+        } else {
         // Only layouts with adjacent rotary pairs in separate attn_q/attn_k tensors.
         // HF Mistral and Mixtral also use "llama". Llama 4, Qwen, Gemma and Phi do not.
         const bool paired_bias = arch == "llama" || arch == "mistral3" || arch == "granite" ||
@@ -5541,8 +5616,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 load_shard(lp + ".ffn_down", e->info.hidden_size, e->info.intermediate_size, Columns, L.down_proj);
             }
         }
-        if (is_gemma)
-            config_hash |= 4u; // Do not reuse KV computed with the old norms, scores or rotations.
+            if (is_gemma)
+                config_hash |= 4u; // Do not reuse KV computed with the old norms, scores or rotations.
+        } /* end non-frontier GGUF */
     } else {
         /* Safetensors directory */
         std::string cfg_txt;
@@ -5557,7 +5633,27 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         std::string mt = cfg->get_str("model_type", root_cfg.get_str("model_type", "llama"));
         snprintf(e->info.arch_name, sizeof(e->info.arch_name), "%s", mt.c_str());
 
-        if (mt == "bert") {
+        if (mt == "qwen4_moe" || mt == "qwen4_moe_text") {
+            e->frontier_kind = 1u;
+            e->can_graph_decode = false;
+            e->qwen4_rt = new Qwen4Runtime();
+            if (!e->qwen4_rt->load(e, ts, cfg, root_cfg, mpath, false, tot_bytes, kv_tot)) return BE_ERR_IO_FAILED;
+        } else if (mt == "hy_v4_flash" || mt == "hy_v4_flash_text") {
+            e->frontier_kind = 2u;
+            e->can_graph_decode = false;
+            e->hy41_rt = new Hy41Runtime();
+            if (!e->hy41_rt->load(e, ts, cfg, root_cfg, mpath, false, tot_bytes, kv_tot)) return BE_ERR_IO_FAILED;
+        } else if (mt == "bailing_moe_v3_vl" || mt == "bailing_moe_v3" || mt == "bailing_moe_v3_text" || mt == "bailing_hybrid") {
+            e->frontier_kind = 3u;
+            e->can_graph_decode = false;
+            e->ling33_rt = new Ling33Runtime();
+            if (!e->ling33_rt->load(e, ts, cfg, root_cfg, mpath, false, tot_bytes, kv_tot)) return BE_ERR_IO_FAILED;
+        } else if (mt == "deepseek_v41" || mt == "deepseek_v41_text") {
+            e->frontier_kind = 4u;
+            e->can_graph_decode = false;
+            e->ds41_rt = new Ds41Runtime();
+            if (!e->ds41_rt->load(e, ts, cfg, root_cfg, mpath, false, tot_bytes, kv_tot)) return BE_ERR_IO_FAILED;
+        } else if (mt == "bert") {
             e->is_bert = true;
             ts.find_left_out_files("");
             e->info.is_bert = 1;
@@ -6324,8 +6420,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     }
 
     /* Allocate KV Cache for all causal attention layers */
-    uint64_t kv_tot = 0;
-    if (!e->is_bert) {
+    if (!e->is_bert && e->frontier_kind == 0u) {
         const size_t slots = e->opts.max_batch_size;
         const size_t seq = e->opts.max_seq_len;
         const size_t kvh = e->kv_heads_loc;
@@ -6416,6 +6511,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         for (const auto& V : e->vis_layers) {
             chk_exl3(V.q); chk_exl3(V.k); chk_exl3(V.v); chk_exl3(V.proj); chk_exl3(V.fc1); chk_exl3(V.fc2);
         }
+        if (e->frontier_kind == 1u && max_exl3_npad < 8192u) max_exl3_npad = 8192u;
         if (max_exl3_npad > 0u) {
             e->exl3_yh_cap = 16ULL * static_cast<size_t>(max_exl3_npad);
             cudaMalloc(&e->d_exl3_yh, e->exl3_yh_cap * sizeof(float));
@@ -6481,11 +6577,13 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     }
 
     /* Auto-detect or explicitly load native 5-layer DFlash2 drafter (TP=1/2/3/4, HD=128, held under BeFastPageGuard!) */
-    try {
-        (void)df2_load(e, mpath, is_gguf, tot_bytes);
-    } catch (const TensorLoadError& error) {
-        fprintf(stderr, "Spark: skipping optional draft with unreadable tensor %s\n", error.name.c_str());
-        e->df2.destroy();
+    if (e->frontier_kind == 0u) {
+        try {
+            (void)df2_load(e, mpath, is_gguf, tot_bytes);
+        } catch (const TensorLoadError& error) {
+            fprintf(stderr, "Spark: skipping optional draft with unreadable tensor %s\n", error.name.c_str());
+            e->df2.destroy();
+        }
     }
 
 #ifdef BE_HAS_CUBLASLT
@@ -6788,6 +6886,10 @@ extern "C" void be_engine_free(be_engine_t *e) {
     if (e->h_out_pin) cudaFreeHost(e->h_out_pin);
     e->cert_head.destroy();
     e->df2.destroy();
+    if (e->qwen4_rt)  { e->qwen4_rt->free_gpu();  delete e->qwen4_rt;  e->qwen4_rt  = nullptr; }
+    if (e->hy41_rt)   { e->hy41_rt->free_gpu();   delete e->hy41_rt;   e->hy41_rt   = nullptr; }
+    if (e->ling33_rt) { e->ling33_rt->free_gpu(); delete e->ling33_rt; e->ling33_rt = nullptr; }
+    if (e->ds41_rt)   { e->ds41_rt->free_gpu();   delete e->ds41_rt;   e->ds41_rt   = nullptr; }
     if (e->roce) be_roce_close(e->roce);
     e->prof_destroy();
     cudaStreamDestroy(e->stream);
@@ -6808,6 +6910,10 @@ extern "C" int32_t be_engine_reset_state(be_engine_t *e) {
         e->df2.reset_kv();
         e->df2.reset_active_vocab();
     }
+    if (e->qwen4_rt)  e->qwen4_rt->reset_state(e);
+    if (e->hy41_rt)   e->hy41_rt->reset_state(e);
+    if (e->ling33_rt) e->ling33_rt->reset_state(e);
+    if (e->ds41_rt)   e->ds41_rt->reset_state(e);
     cudaStreamSynchronize(e->stream);
     return BE_OK;
 }
@@ -6912,7 +7018,7 @@ extern "C" int32_t be_engine_forward_logits(
     }
     e->roce_fault = false;
     cudaMemcpyAsync(e->d_tok_in, token_ids, seq_len * 4, cudaMemcpyHostToDevice, e->stream);
-    if (!forward_causal_internal(e, e->d_tok_in, seq_len, start_pos, nullptr, 0u, true) || e->roce_fault) return BE_ERR_COMM_FAILED;
+    if (!forward_causal_internal(e, e->d_tok_in, seq_len, start_pos, nullptr, 0u, true, false, token_ids) || e->roce_fault) return BE_ERR_COMM_FAILED;
     cudaStreamSynchronize(e->stream);
     if (e->roce_fault) return BE_ERR_COMM_FAILED;
     cudaMemcpy(out_logits_f32, e->d_logits, e->info.vocab_size * 4, cudaMemcpyDeviceToHost);
@@ -7159,7 +7265,10 @@ extern "C" int32_t be_engine_generate(
         bool is_last = (rem == chunk);
         const bool need_df_chunk = use_df2 && (cur + chunk + e->df2.sliding_window > prompt_len);
         cudaMemcpyAsync(e->d_tok_in, prompt_ids + cur, chunk * 4, cudaMemcpyHostToDevice, e->stream);
-        if (!forward_causal_internal(e, e->d_tok_in, chunk, cur, nullptr, 0u, is_last, need_df_chunk)) return BE_ERR_COMM_FAILED;
+        if (!forward_causal_internal(e, e->d_tok_in, chunk, cur, nullptr, 0u, is_last, need_df_chunk, prompt_ids + cur)) return BE_ERR_COMM_FAILED;
+        if (e->frontier_kind == 3u && e->ling33_rt && enable_ngram_spec && e->ling33_rt->has_native_spec()) {
+            e->ling33_rt->dspark_commit_taps(e, cur, chunk);
+        }
         if (need_df_chunk) {
             df2_commit_taps(e, chunk);
             if (e->roce_fault) return BE_ERR_COMM_FAILED;
@@ -7488,7 +7597,145 @@ extern "C" int32_t be_engine_generate(
                 ++pos;
             }
         }
-    } else if (enable_ngram_spec) {
+    } else if (enable_ngram_spec != 0u && (
+        (e->frontier_kind == 1u && e->qwen4_rt  && e->qwen4_rt->has_native_spec()) ||
+        (e->frontier_kind == 2u && e->hy41_rt   && e->hy41_rt->has_native_spec()) ||
+        (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->has_native_spec()))) {
+        if (e->frontier_kind == 1u && e->qwen4_rt) {
+            /* Qwen4 Native 1-Step MTP Speculative Decoding (0-ULP Greedy AR Parity!) */
+            while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
+                if (e->is_eos(next_tok, eos_token_id)) break;
+                int32_t emitted[2] = {0, 0};
+                uint32_t n_emit = 0u;
+                bool accepted = false;
+                if (!e->qwen4_rt->generate_mtp_spec(e, next_tok, pos, emitted, n_emit, accepted)) return BE_ERR_COMM_FAILED;
+                ++dec_steps;
+                st.spec_draft_tokens += 1u;
+                if (accepted) st.spec_accepted_tokens += 1u;
+                for (uint32_t k = 0u; k < n_emit && gen < max_new_tokens; ++k) {
+                    out_tokens[gen++] = emitted[k];
+                    history.push_back(emitted[k]);
+                    next_tok = emitted[k];
+                    ++pos;
+                    if (e->is_eos(next_tok, eos_token_id)) break;
+                }
+            }
+        } else if (e->frontier_kind == 2u && e->hy41_rt) {
+            /* Hy4.1 Native DFly2.1 Speculative Decoding (0-ULP Greedy AR Parity!) */
+            std::vector<int32_t> draft, verify_in;
+            const uint32_t max_k = (e->opts.draft_k > 0u) ? std::min<uint32_t>(e->opts.draft_k, 7u) : 5u;
+            while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
+                if (e->is_eos(next_tok, eos_token_id)) break;
+                const uint32_t rem_tok = max_new_tokens - gen;
+                const uint32_t ctx_rem = e->opts.max_seq_len - 1u - pos;
+                const uint32_t K = std::min(max_k, (std::min(rem_tok, ctx_rem) > 1u) ? (std::min(rem_tok, ctx_rem) - 1u) : 0u);
+                draft.clear();
+                if (K > 0u && e->hy41_rt->dfly_propose(e, next_tok, pos, K, draft) && !draft.empty()) {
+                    const uint32_t kd = static_cast<uint32_t>(draft.size());
+                    const uint32_t W  = kd + 1u;
+                    st.spec_draft_tokens += kd;
+                    verify_in.clear();
+                    verify_in.push_back(next_tok);
+                    for (int32_t dt : draft) verify_in.push_back(dt);
+                    cudaMemcpyAsync(e->d_tok_in, verify_in.data(), W * 4, cudaMemcpyHostToDevice, e->stream);
+                    if (!e->hy41_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false)) return BE_ERR_COMM_FAILED;
+                    run_lm_head_argmax(e, e->d_x, W);
+                    int32_t preds[17]{};
+                    cudaMemcpyAsync(preds, e->d_argmax, W * 4, cudaMemcpyDeviceToHost, e->stream);
+                    cudaStreamSynchronize(e->stream);
+                    ++dec_steps;
+                    uint32_t acc = 0u;
+                    int32_t bonus = preds[0];
+                    for (uint32_t j = 0u; j <= kd; ++j) {
+                        int32_t p = preds[j];
+                        if (j < kd && p == draft[j]) {
+                            ++acc;
+                            if (gen < max_new_tokens) { out_tokens[gen++] = p; history.push_back(p); }
+                            if (e->is_eos(p, eos_token_id)) { bonus = p; break; }
+                        } else {
+                            bonus = p;
+                            if (gen < max_new_tokens) { out_tokens[gen++] = p; history.push_back(p); }
+                            break;
+                        }
+                    }
+                    st.spec_accepted_tokens += acc;
+                    pos += acc + 1u;
+                    next_tok = bonus;
+                } else {
+                    cudaMemcpyAsync(e->d_tok_in, &next_tok, 4, cudaMemcpyHostToDevice, e->stream);
+                    if (!e->hy41_rt->forward_rows(e, e->d_tok_in, &next_tok, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
+                    cudaMemcpyAsync(&next_tok, e->d_argmax, 4, cudaMemcpyDeviceToHost, e->stream);
+                    cudaStreamSynchronize(e->stream);
+                    ++dec_steps;
+                    out_tokens[gen++] = next_tok;
+                    history.push_back(next_tok);
+                    ++pos;
+                }
+            }
+        } else if (e->frontier_kind == 3u && e->ling33_rt) {
+            /* Ling-3.3 Native DSpark Speculative Decoding (0-ULP Greedy AR Parity + KDA Rollback!) */
+            std::vector<int32_t> draft, verify_in;
+            const uint32_t max_k = (e->opts.draft_k > 0u) ? std::min<uint32_t>(e->opts.draft_k, 4u) : 4u;
+            while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
+                if (e->is_eos(next_tok, eos_token_id)) break;
+                const uint32_t rem_tok = max_new_tokens - gen;
+                const uint32_t ctx_rem = e->opts.max_seq_len - 1u - pos;
+                const uint32_t K = std::min(max_k, (std::min(rem_tok, ctx_rem) > 1u) ? (std::min(rem_tok, ctx_rem) - 1u) : 0u);
+                draft.clear();
+                if (K > 0u && e->ling33_rt->dspark_propose(e, next_tok, pos, K, draft) && !draft.empty()) {
+                    const uint32_t kd = static_cast<uint32_t>(draft.size());
+                    const uint32_t W  = kd + 1u;
+                    st.spec_draft_tokens += kd;
+                    verify_in.clear();
+                    verify_in.push_back(next_tok);
+                    for (int32_t dt : draft) verify_in.push_back(dt);
+                    e->ling33_rt->save_recurrent_state(e);
+                    cudaMemcpyAsync(e->d_tok_in, verify_in.data(), W * 4, cudaMemcpyHostToDevice, e->stream);
+                    if (!e->ling33_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false)) return BE_ERR_COMM_FAILED;
+                    k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
+                        e->d_x, e->d_final_norm, e->d_norm, W, e->info.hidden_size, e->rms_eps, 0u);
+                    run_lm_head_argmax(e, e->d_norm, W);
+                    int32_t preds[17]{};
+                    cudaMemcpyAsync(preds, e->d_argmax, W * 4, cudaMemcpyDeviceToHost, e->stream);
+                    cudaStreamSynchronize(e->stream);
+                    ++dec_steps;
+                    uint32_t acc = 0u;
+                    int32_t bonus = preds[0];
+                    for (uint32_t j = 0u; j <= kd; ++j) {
+                        int32_t p = preds[j];
+                        if (j < kd && p == draft[j]) {
+                            ++acc;
+                            if (gen < max_new_tokens) { out_tokens[gen++] = p; history.push_back(p); }
+                            if (e->is_eos(p, eos_token_id)) { bonus = p; break; }
+                        } else {
+                            bonus = p;
+                            if (gen < max_new_tokens) { out_tokens[gen++] = p; history.push_back(p); }
+                            break;
+                        }
+                    }
+                    if (acc < kd) {
+                        e->ling33_rt->restore_recurrent_state(e);
+                        cudaMemcpyAsync(e->d_tok_in, verify_in.data(), (acc + 1u) * 4, cudaMemcpyHostToDevice, e->stream);
+                        if (!e->ling33_rt->forward_rows(e, e->d_tok_in, verify_in.data(), acc + 1u, pos, nullptr, false)) return BE_ERR_COMM_FAILED;
+                    }
+                    e->ling33_rt->dspark_commit_taps(e, pos, acc + 1u);
+                    st.spec_accepted_tokens += acc;
+                    pos += acc + 1u;
+                    next_tok = bonus;
+                } else {
+                    cudaMemcpyAsync(e->d_tok_in, &next_tok, 4, cudaMemcpyHostToDevice, e->stream);
+                    if (!e->ling33_rt->forward_rows(e, e->d_tok_in, &next_tok, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
+                    e->ling33_rt->dspark_commit_taps(e, pos, 1u);
+                    cudaMemcpyAsync(&next_tok, e->d_argmax, 4, cudaMemcpyDeviceToHost, e->stream);
+                    cudaStreamSynchronize(e->stream);
+                    ++dec_steps;
+                    out_tokens[gen++] = next_tok;
+                    history.push_back(next_tok);
+                    ++pos;
+                }
+            }
+        }
+    } else if (enable_ngram_spec && e->frontier_kind == 0u) {
         /* Rule-0 Adaptive O(1) Ring-Hash Self-Speculative Decoding with Single-Pass Shared-X LM-Head Verify & Recurrent Rollback! */
         uint32_t draft_depth = 5, consec_zero = 0;
         std::vector<int32_t> verify_in;
@@ -7654,7 +7901,7 @@ extern "C" int32_t be_engine_generate(
                     if (!forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true)) return BE_ERR_COMM_FAILED;
                 }
             } else {
-                if (!forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true)) return BE_ERR_COMM_FAILED;
+                if (!forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true, false, &next_tok)) return BE_ERR_COMM_FAILED;
             }
             ++dec_steps;
             cudaMemcpyAsync(&next_tok, e->d_argmax, 4, cudaMemcpyDeviceToHost, e->stream);
