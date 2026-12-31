@@ -3683,7 +3683,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 if (lth_arr && li < lth_arr->arr.size()) L.rope_theta = static_cast<float>(lth_arr->arr[li].num);
                 if (ltype == "sliding_attention") {
                     L.is_sliding = true; L.window = swa_win;
-                    if (is_gemma) L.rope_theta = local_theta;
+                    if (is_gemma) { L.rope_theta = local_theta; L.rope_scale = 1.0f; } // Only global layers are stretched.
                 } else if (ltype == "conv" || has_any_matrix(ts, lp + ".conv.in_proj")) {
                     L.kind = LAYER_SHORTCONV;
                 } else if (ltype == "linear_attention" || has_any_matrix(ts, lp + ".linear_attn.in_proj_qkv")) {

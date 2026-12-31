@@ -1,0 +1,217 @@
+"""Run Spark checkpoint loading on a CPU with CUDA headers and no CUDA runtime."""
+import json
+import math
+import os
+from pathlib import Path
+import re
+import struct
+from struct import pack
+import subprocess
+
+
+def build_loader(tmp, inspect="", *, extra="", setup="", stubs="", instrument=None):
+    cuda = Path(__file__).resolve().parents[1]
+    spark = cuda / "spark"
+    engine = (spark / "spark_engine.cu").read_text()
+    kernels = (spark / "spark_engine_kernels.cuh").read_text()
+    # Keep host parsing, tensor reads, weight selection, initialization and cleanup.
+    headers = engine[engine.index('#include "spark_engine.h"'):engine.index("using namespace")]
+    headers = re.sub(r'#include "spark.*kernels.cuh"', '', headers)
+    structs = re.findall(r'^struct EngGguf.*', kernels, re.M)
+    host = engine[engine.index("namespace {"):engine.index("static void run_linear(")]
+    host += engine[engine.index('extern "C" int32_t be_engine_load('):
+                   engine.index('extern "C" int32_t be_engine_reset_state(')]
+    # Keep the draft controller and host state, excluding device kernels.
+    df = (spark / "spark_dflash2.cuh").read_text()
+    state = df[df.index("namespace bloodengine"):df.index("/* ===", df.index("struct Df2TopKCand"))]
+    state += df[df.index("class SparkAdaptiveDraftController"):]
+    host = host.replace('#include "spark_dflash2.cuh"', state)
+    host = host.replace('extern "C" int32_t be_engine_load(',
+                        engine[engine.index("static bool df2_load("):engine.index("static void df2_commit_taps(")]
+                        + 'extern "C" int32_t be_engine_load(')
+    # Fail if a fixture would execute a packing or router conversion kernel.
+    host = re.sub(r'k_(?:spark_bf12_pack|eng_dequant_affine_to_bf16)<<<[^;]*;', 'abort();', host)
+    source = headers + "\n".join(structs) + r'''
+#include "be_gguf_iq_grids.h"
+#include <type_traits>
+namespace bloodengine::spark {}
+namespace bloodengine::cuda_math {}
+#define cudaFreeHost free
+#define cudaHostAlloc(p,n,f) allocate(p,n)
+#define df2_commit_taps(...) abort()
+#define df2_propose(...) abort()
+using namespace bloodengine::spark;
+#include <cassert>
+template<class T> cudaError_t allocate(T** ptr, size_t bytes) {
+    *ptr = static_cast<T*>(calloc(1, bytes));
+    return *ptr ? cudaSuccess : cudaErrorMemoryAllocation;
+}
+#define cudaMalloc allocate
+#define cudaFree free
+#define cudaMemcpy(a,b,n,k) (memcpy(a,b,n),cudaSuccess)
+#define cudaMemset memset
+#define cudaDeviceSynchronize() ((void)0)
+#define cudaStreamCreate(x) ((void)0)
+#define cudaStreamDestroy(x) ((void)0)
+#define cudaGraphExecDestroy(x) abort()
+#define cudaGraphDestroy(x) (abort(),cudaSuccess)
+#define cudaEventCreate(x) abort()
+#define cudaEventDestroy(x) abort()
+#define cudaEventRecord(x,y) abort()
+#define cudaEventElapsedTime(x,y,z) (abort(),cudaSuccess)
+#define cudaStreamSynchronize(x) cudaSuccess
+#define cudaGetLastError() cudaSuccess
+static be_roce_config_t comm;
+#define be_roce_init(a,b) (comm = *(a), *(b) = reinterpret_cast<be_roce_comm_t*>(&comm), BE_OK)
+#define be_roce_close(x) ((void)0)
+#define be_roce_agree_ctrl_64b(comm,msg,same) (*(same)=1, BE_OK)
+''' + stubs + host + extra + r'''
+int main(int argc, char** argv) {
+    be_engine_opts_t opts{};
+    opts.struct_size = sizeof(opts);
+    opts.abi_version = BE_SPARK_ENGINE_OPTS_ABI_VERSION;
+    opts.model_path = argv[1];
+    opts.use_direct_io = argc == 2;
+    opts.use_cuda_graph = 1;
+''' + setup + r'''
+    be_engine* e = nullptr;
+    int rc = be_engine_load(&opts, &e, nullptr);
+    if (rc != BE_OK) return rc == BE_ERR_IO_FAILED && !e ? 1 : 2;
+    if (!e) return 2;
+''' + inspect + r'''
+    be_engine_free(e);
+}
+'''
+    includes = [spark, cuda / "common", cuda.parent / "common", cuda.parent / "include",
+                Path(os.getenv("CUDA_HOME", "/usr/local/cuda")) / "include"]
+    flags = ["-Werror", *("-I" + str(d) for d in includes)]
+    (tmp / "loader.cpp").write_text(instrument(source) if instrument else source)
+    subprocess.run(["cc", *flags, "-c", spark / "spark_io_uring.c", "-o", tmp / "io.o"], check=True)
+    subprocess.run(["c++", "-std=c++17", *flags, tmp / "loader.cpp", tmp / "io.o",
+                    "-o", tmp / "loader"], check=True)
+
+
+def forward_source(launch="(void)0;"):
+    spark = Path(__file__).resolve().parents[1] / "spark"
+    engine = (spark / "spark_engine.cu").read_text()
+    kernels = (spark / "spark_kernels.cuh").read_text()
+    desc = re.search(r"struct Fp8RaggedBatchDesc \{.*?\n\};", kernels, re.S).group()
+    host = engine[engine.rindex("static ", 0, engine.index("roce_allreduce_hidden(")):
+                  engine.index("static bool df2_load(")]
+    host += engine[engine.index(" */", engine.index("6. Causal Forward Step")) + 3:
+                  engine.index('extern "C" int32_t be_engine_load(')]
+    host += engine[engine.index('extern "C" int32_t be_engine_reset_state('):
+                   engine.index('extern "C" int32_t be_engine_embed(')]
+    host += engine[engine.index('extern "C" int32_t be_engine_forward_logits('):
+                   engine.index('extern "C" int32_t be_engine_selftest_codecs(')]
+    host = re.sub(r'(?:bloodengine::spark::dflash2::)?k_\w+(?:<[^;<>]*>)?<<<[^;]*;', launch, host)
+    return desc + r"""
+#define run_linear(...) ((void)0)
+#define cudaFuncSetAttribute(...) cudaSuccess
+#define cudaMemcpyAsync(a,b,n,k,s) (memcpy(a,b,n),cudaSuccess)
+#define cudaMemsetAsync(a,b,n,s) memset(a,b,n)
+#define cudaStreamBeginCapture(...) (abort(),cudaSuccess)
+#define cudaStreamEndCapture(...) (abort(),cudaSuccess)
+#define cudaGraphInstantiate(...) (abort(),cudaSuccess)
+#define cudaGraphLaunch(...) (abort(),cudaSuccess)
+static unsigned calls, fail_at;
+static void* last_sum;
+static size_t elems;
+static int32_t sum(void* ptr, size_t size) {
+    last_sum = ptr;
+    elems = size;
+    return ++calls == fail_at ? BE_ERR_COMM_FAILED : BE_OK;
+}
+#define be_roce_allreduce_bf16(comm,ptr,size,stream) sum(ptr,size)
+#define be_roce_allreduce_f32(comm,ptr,size,stream) sum(ptr,size)
+""" + host
+
+
+def shard(path, shapes, value=0.25, cut=0):
+    header, data = {}, bytearray()
+    for name, shape in shapes.items():
+        start = len(data)
+        scalar = value.get(name, 0) if isinstance(value, dict) else value
+        data.extend(struct.pack("<f", scalar) * math.prod(shape))
+        header[name] = dict(dtype="F32", shape=shape, data_offsets=[start, len(data)])
+    text = json.dumps(header).encode()
+    text += b" " * (-len(text) % 8)
+    path.write_bytes(struct.pack("<Q", len(text)) + text + data[:len(data) - cut])
+
+
+def load(tmp, path, error=None):
+    results = []
+    for args in ([], ["buffered"]):
+        p = subprocess.run([tmp / "loader", path, *args], capture_output=True, text=True)
+        assert p.returncode == (1 if error else 0), (error, p.returncode, p.stderr)
+        if error:
+            assert error in p.stderr, (error, p.stderr)
+        results.append(p)
+    return results
+
+
+def dense(layers=1):
+    cfg = dict(model_type="llama", vocab_size=137, hidden_size=32, intermediate_size=317,
+               num_hidden_layers=layers, num_attention_heads=2, num_key_value_heads=1, head_dim=32,
+               tie_word_embeddings=True)
+    weights = {"model.embed_tokens.weight": [137, 32], "model.norm.weight": [32]}
+    for i in range(layers):
+        p = f"model.layers.{i}."
+        for name, dims in (("input_layernorm", [32]), ("post_attention_layernorm", [32]),
+                           ("self_attn.q_proj", [64, 32]), ("self_attn.k_proj", [32, 32]),
+                           ("self_attn.v_proj", [32, 32]), ("self_attn.o_proj", [32, 64]),
+                           ("mlp.gate_proj", [317, 32]), ("mlp.up_proj", [317, 32]),
+                           ("mlp.down_proj", [32, 317])):
+            weights[p + name + ".weight"] = dims
+    return cfg, weights
+
+
+def gguf(path, arch, *, layers=7, heads=1, rope_freqs=None, norms=None, **metadata):
+    def string(s):
+        return pack("<Q", len(s)) + s.encode()
+
+    fields = {"general.architecture": pack("<I", 8) + string(arch)}
+    for key, value in [("block_count", layers), ("embedding_length", 32), ("feed_forward_length", 317),
+                       ("attention.head_count", 1), ("attention.head_count_kv", 1)]:
+        fields[arch + "." + key] = pack("<II", 4, value)
+    fields.update(metadata)
+
+    tensors = {"token_embd": (32, 137), "output_norm": (32,)}
+    for i in range(layers):
+        for name in ("attn_norm", "ffn_norm", "attn_q", "attn_k", "attn_v", "attn_output",
+                     "ffn_gate", "ffn_up", "ffn_down"):
+            dims = (32,) if name.endswith("norm") else (32, 32)
+            if name in ("attn_q", "attn_k", "attn_v"):
+                dims = (32, 32 * heads)
+            elif name == "attn_output":
+                dims = (32 * heads, 32)
+            if name.startswith("ffn_") and name != "ffn_norm":
+                dims = (317, 32) if name == "ffn_down" else (32, 317)
+            tensors[f"blk.{i}.{name}"] = dims
+    if norms:
+        tensors.update({name: (32,) for name in norms})
+    if rope_freqs is not None:
+        tensors["rope_freqs"] = (len(rope_freqs),)
+    header = pack("<4sIQQ", b"GGUF", 3, len(tensors), len(fields))
+    header += b"".join(string(key) + data for key, data in fields.items())
+    data = bytearray()
+    for name, dims in tensors.items():
+        header += string(name + ".weight") + pack("<I" + len(dims) * "Q" + "IQ", len(dims), *dims, 0, len(data))
+        if name == "rope_freqs":
+            data.extend(pack(f"<{len(rope_freqs)}f", *rope_freqs))
+        else:
+            data.extend(pack("<f", (norms or {}).get(name, 0)) * math.prod(dims))
+    path.write_bytes(header + bytes(-len(header) % 32) + data)
+
+
+if __name__ == "__main__":
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        build_loader(tmp)
+        config, weights = dense()
+        (tmp / "config.json").write_text(json.dumps(config))
+        shard(tmp / "model.safetensors", weights)
+        load(tmp, tmp)
+        gguf(tmp / "test.gguf", "llama")
+        load(tmp, tmp / "test.gguf")
