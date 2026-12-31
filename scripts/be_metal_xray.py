@@ -350,10 +350,28 @@ def cmd_audit(args: argparse.Namespace) -> int:
                         {"index": 0, "type": "uint", "value": 4},
                         {"index": 1, "type": "uint", "value": 2},
                     ],
+                    "be_m_exl3_trellis_gemv_bm8": [
+                        {"index": 0, "type": "uint", "value": 8},
+                        {"index": 1, "type": "uint", "value": 2},
+                    ],
+                    "be_m_exl3_deq_tile_bf16": [
+                        {"index": 0, "type": "uint", "value": 8},
+                        {"index": 1, "type": "uint", "value": 2},
+                    ],
+                    "be_m_exl3_deq_row_i8": [
+                        {"index": 0, "type": "uint", "value": 8},
+                        {"index": 1, "type": "uint", "value": 2},
+                    ],
                     "be_m5_deq_gguf_row_i8": [
                         {"index": 0, "type": "uint", "value": 8},
                     ],
                     "be_m3_qmm_aff_h8x8_32x64": [
+                        {"index": 0, "type": "uint", "value": 4},
+                    ],
+                    "be_m3_moe_gu_aff_h8x8": [
+                        {"index": 0, "type": "uint", "value": 4},
+                    ],
+                    "be_m3_moe_dn_aff_h8x8": [
                         {"index": 0, "type": "uint", "value": 4},
                     ],
                 }

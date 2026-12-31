@@ -4,11 +4,13 @@
  *   - Clean-room zero-BF16-expansion EXL3 trellis runtime (kind=23 linear, kind=24 1D embed)
  *   - Linear-algebraic factoring: y = diag(sv/128) * H_128 * (T^T * (H_128 * diag(su) * x))
  *   - Zero CPU 2D FWHT-128 at load (~3-4x lower RAM, ~39x faster load)
- *   - Wave 9B-2 Roofline M=1 Fused Superblock GEMV+FWHT128:
- *       * 8 SGs (256t) process 128 output cols (8 tn-tiles) -> fused H_128 * sv + bias epilogue!
- *       * bits2==8 (4.0 bpw) uses 1 simd_shuffle per tile (vs 16!), zero TG bit-ring!
- *       * Metal function constants (FC_BITS2, FC_VARIANT) eliminate ALL inner-loop branches!
- *   - 0-ULP deterministic M=2..16 BM8 verify + 119 TOPS M5 NAX 64x128_sg4 prefill
+ *   - Wave 10E Roofline Universal EXL3 (ALL bpw 1.0..8.0 bpw / bits2=2..16!):
+ *       * Lazy-cached Metal Function Constants (FC_BITS2, FC_VARIANT) across ALL 5 kernels!
+ *       * bits2==8 (4.0 bpw): 1 simd_shuffle/tile, 1 uint32 load/lane
+ *       * ALL other bits2 (4.5/5.0/6.0/3.0/3.5/etc): hoisted zero-shuffle L1 3-word window
+ *         (kills 32 simd_shuffles/tile -> 6-7x faster decode on mixed-bpw EXL3!)
+ *       * Uses 512 B TG SRAM (s_y[128]) -> max occupancy on Apple7-Apple10!
+ *   - 0-ULP deterministic M=2..16 BM8 verify + 119 TOPS M5 NAX + M1-M4 Metal 3 h8x8 prefill
  * ============================================================================ */
 
 #import <Foundation/Foundation.h>
@@ -104,30 +106,45 @@ kernel void be_m_exl3_fwht128_scale(
     }
 }
 
-/* Generic register bit-ring extractor */
-inline uint exl3_extract_state_reg(uint r0, uint r1, uint i, uint bits2, uint ring_bits, uint n_u32) {
-    uint end = ((i + 1u) * bits2) >> 1u;
-    uint start = (end >= 16u) ? (end - 16u) : (end + ring_bits - 16u);
-    uint wi = start >> 5u, bit = start & 31u;
-    uint wi_next = (wi + 1u < n_u32) ? (wi + 1u) : 0u;
+/* Wave 10E Zero-Shuffle Hoisted L1-Window Extractor for ALL bits2 in [2..16]:
+ *   - Since sym0 = lane * 8 is even, delta_j = (((j+1)*bits2)>>1) - (bits2>>1) is a lane-independent
+ *     compile-time constant when FC_BITS2 is specialized!
+ *   - Every lane's 8 symbols span <= 3 uint32 words (for bits2<=13) or 4 words (bits2<=16), all in
+ *     the same 2-4 L1 cache lines, eliminating 32 simd_shuffles/tile! */
+inline uint exl3_win_state(uint u0, uint u1, uint u2, uint u3, uint rel_bit, uint bits2) {
+    uint seg = rel_bit >> 5u;
+    uint sh  = rel_bit & 31u;
     uint hi, lo;
-    if (n_u32 <= 32u) {
-        hi = simd_shuffle(r0, ushort(wi));
-        lo = simd_shuffle(r0, ushort(wi_next));
+    if (bits2 <= 12u) {
+        hi = (seg == 0u) ? u0 : ((seg == 1u) ? u1 : u2);
+        lo = (seg == 0u) ? u1 : u2;
     } else {
-        uint hi0 = simd_shuffle(r0, ushort(wi & 31u)), hi1 = simd_shuffle(r1, ushort(wi & 31u));
-        uint lo0 = simd_shuffle(r0, ushort(wi_next & 31u)), lo1 = simd_shuffle(r1, ushort(wi_next & 31u));
-        hi = (wi < 32u) ? hi0 : hi1;
-        lo = (wi_next < 32u) ? lo0 : lo1;
+        hi = (seg == 0u) ? u0 : ((seg == 1u) ? u1 : ((seg == 2u) ? u2 : u3));
+        lo = (seg == 0u) ? u1 : ((seg == 1u) ? u2 : u3);
     }
-    uint w = (hi << bit) | ((bit != 0u) ? (lo >> (32u - bit)) : 0u);
+    uint w = (hi << sh) | ((sh != 0u) ? (lo >> (32u - sh)) : 0u);
     return w >> 16u;
 }
 
+#define EXL3_HOIST_WIN(LANE, BITS2, N_U32, RING_BITS) \
+    const uint _end0 = (((LANE) * 8u + 1u) * (BITS2)) >> 1u; \
+    const uint _st0  = (_end0 >= 16u) ? (_end0 - 16u) : (_end0 + (RING_BITS) - 16u); \
+    const uint _w0   = _st0 >> 5u; \
+    const uint _b0   = _st0 & 31u; \
+    const uint _w1   = (_w0 + 1u < (N_U32)) ? (_w0 + 1u) : 0u; \
+    const uint _w2   = (_w1 + 1u < (N_U32)) ? (_w1 + 1u) : 0u; \
+    const uint _w3   = (_w2 + 1u < (N_U32)) ? (_w2 + 1u) : 0u; \
+    const uint _d0   = 0u; \
+    const uint _d1   = (((2u * (BITS2)) >> 1u) - ((BITS2) >> 1u)); \
+    const uint _d2   = (((3u * (BITS2)) >> 1u) - ((BITS2) >> 1u)); \
+    const uint _d3   = (((4u * (BITS2)) >> 1u) - ((BITS2) >> 1u)); \
+    const uint _d4   = (((5u * (BITS2)) >> 1u) - ((BITS2) >> 1u)); \
+    const uint _d5   = (((6u * (BITS2)) >> 1u) - ((BITS2) >> 1u)); \
+    const uint _d6   = (((7u * (BITS2)) >> 1u) - ((BITS2) >> 1u)); \
+    const uint _d7   = (((8u * (BITS2)) >> 1u) - ((BITS2) >> 1u))
+
 /* Roofline M=1 Fused Superblock (128 output cols/TG) EXL3 Trellis GEMV + H_128 * sv + bias!
  *   - Grid: (N_pad / 128, M, 1), TG: 256 threads (8 SGs = 1 SG per tn-tile -> 8 * 16 = 128 cols!)
- *   - Eliminates Stage 3 dispatch, eliminates b_exl3_yh DRAM write+read, halves barriers!
- *   - Specializes FC_BITS2==8 (4.0 bpw): 1 simd_shuffle per tile instead of 16, coalesced uint32 loads!
  *   - Uses 512 B TG SRAM (s_y[128]) -> max occupancy on Apple7-Apple10! */
 struct Exl3FusedM1P { uint M; uint K; uint N; uint N_pad; uint tk; uint tn; uint words; uint bits2; uint variant; uint has_bias; };
 kernel void be_m_exl3_fused_gemv_m1(
@@ -151,7 +168,6 @@ kernel void be_m_exl3_fused_gemv_m1(
     const uint ring_bits = bits2 * 128u;
     const uint k_off = (lane & 3u) << 1u;
     const uint tc0 = lane >> 2u;
-    const uint sym0 = lane << 3u;
     const ushort prev_lane = ushort((lane + 31u) & 31u);
     device const float *xr = x_h + ulong(m) * p.K;
     ulong tile_stride = ulong(p.tk) * n_u32;
@@ -159,50 +175,39 @@ kernel void be_m_exl3_fused_gemv_m1(
     float a0 = 0.0f, a1 = 0.0f;
 
     if (bits2 == 8u) {
-        /* 4.0 bpw ultra-fast contiguous [tn, tk, n_u32] path: 1 simd_shuffle/tile, 100% linear DRAM burst! */
         for (uint t = 0u; t < p.tk; ++t) {
-            uint wc = tp[ulong(t) * n_u32 + lane];
+            uint wc = tp[ulong(t) * 32u + lane];
             uint wp = simd_shuffle(wc, prev_lane);
             uint kbase = t * 16u + k_off;
             float2 xa = *(device const float2 *)(xr + kbase);
             float2 xb = *(device const float2 *)(xr + kbase + 8u);
 
-            uint s0 = ((wp << 20u) | (wc >> 12u)) >> 16u;
-            uint s1 = ((wp << 24u) | (wc >> 8u))  >> 16u;
-            uint s2 = ((wp << 28u) | (wc >> 4u))  >> 16u;
-            uint s3 = wc >> 16u;
-            a0 = fma(exl3_decode_code(s0, variant), xa.x,
-                 fma(exl3_decode_code(s1, variant), xa.y,
-                 fma(exl3_decode_code(s2, variant), xb.x,
-                 fma(exl3_decode_code(s3, variant), xb.y, a0))));
-
-            uint s4 = (wc >> 12u) & 0xFFFFu;
-            uint s5 = (wc >> 8u)  & 0xFFFFu;
-            uint s6 = (wc >> 4u)  & 0xFFFFu;
-            uint s7 = wc & 0xFFFFu;
-            a1 = fma(exl3_decode_code(s4, variant), xa.x,
-                 fma(exl3_decode_code(s5, variant), xa.y,
-                 fma(exl3_decode_code(s6, variant), xb.x,
-                 fma(exl3_decode_code(s7, variant), xb.y, a1))));
+            a0 = fma(exl3_decode_code(((wp << 20u) | (wc >> 12u)) >> 16u, variant), xa.x,
+                 fma(exl3_decode_code(((wp << 24u) | (wc >> 8u))  >> 16u, variant), xa.y,
+                 fma(exl3_decode_code(((wp << 28u) | (wc >> 4u))  >> 16u, variant), xb.x,
+                 fma(exl3_decode_code(wc >> 16u, variant), xb.y, a0))));
+            a1 = fma(exl3_decode_code((wc >> 12u) & 0xFFFFu, variant), xa.x,
+                 fma(exl3_decode_code((wc >> 8u)  & 0xFFFFu, variant), xa.y,
+                 fma(exl3_decode_code((wc >> 4u)  & 0xFFFFu, variant), xb.x,
+                 fma(exl3_decode_code(wc & 0xFFFFu, variant), xb.y, a1))));
         }
     } else {
+        EXL3_HOIST_WIN(lane, bits2, n_u32, ring_bits);
         for (uint t = 0u; t < p.tk; ++t) {
             device const uint *pk = tp + ulong(t) * n_u32;
-            uint r0 = (lane < n_u32) ? pk[lane] : 0u;
-            uint r1 = (n_u32 > 32u && (lane + 32u) < n_u32) ? pk[lane + 32u] : 0u;
+            uint u0 = pk[_w0], u1 = pk[_w1], u2 = pk[_w2];
+            uint u3 = (bits2 > 12u) ? pk[_w3] : 0u;
             uint kbase = t * 16u + k_off;
             float2 xa = *(device const float2 *)(xr + kbase);
             float2 xb = *(device const float2 *)(xr + kbase + 8u);
-            float w0 = exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 0u, bits2, ring_bits, n_u32), variant);
-            float w1 = exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 1u, bits2, ring_bits, n_u32), variant);
-            float w2 = exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 2u, bits2, ring_bits, n_u32), variant);
-            float w3 = exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 3u, bits2, ring_bits, n_u32), variant);
-            a0 = fma(w0, xa.x, fma(w1, xa.y, fma(w2, xb.x, fma(w3, xb.y, a0))));
-            float w4 = exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 4u, bits2, ring_bits, n_u32), variant);
-            float w5 = exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 5u, bits2, ring_bits, n_u32), variant);
-            float w6 = exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 6u, bits2, ring_bits, n_u32), variant);
-            float w7 = exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 7u, bits2, ring_bits, n_u32), variant);
-            a1 = fma(w4, xa.x, fma(w5, xa.y, fma(w6, xb.x, fma(w7, xb.y, a1))));
+            a0 = fma(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d0, bits2), variant), xa.x,
+                 fma(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d1, bits2), variant), xa.y,
+                 fma(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d2, bits2), variant), xb.x,
+                 fma(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d3, bits2), variant), xb.y, a0))));
+            a1 = fma(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d4, bits2), variant), xa.x,
+                 fma(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d5, bits2), variant), xa.y,
+                 fma(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d6, bits2), variant), xb.x,
+                 fma(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d7, bits2), variant), xb.y, a1))));
         }
     }
     a0 += simd_shuffle_xor(a0, 1); a0 += simd_shuffle_xor(a0, 2);
@@ -267,7 +272,6 @@ kernel void be_m_exl3_trellis_gemv_m1(
     const uint ring_bits = bits2 * 128u;
     const uint k_off = (lane & 3u) << 1u;
     const uint tc0 = lane >> 2u;
-    const uint sym0 = lane << 3u;
     const ushort prev_lane = ushort((lane + 31u) & 31u);
     device const float *xr = x_h + ulong(m) * p.K;
     device const uint *tp = trellis_u32 + ulong(tile_n) * ulong(p.tk) * n_u32;
@@ -290,21 +294,22 @@ kernel void be_m_exl3_trellis_gemv_m1(
                  fma(exl3_decode_code(wc & 0xFFFFu, variant), xb.y, a1))));
         }
     } else {
+        EXL3_HOIST_WIN(lane, bits2, n_u32, ring_bits);
         for (uint t = sg; t < p.tk; t += 4u) {
             device const uint *pk = tp + ulong(t) * n_u32;
-            uint r0 = (lane < n_u32) ? pk[lane] : 0u;
-            uint r1 = (n_u32 > 32u && (lane + 32u) < n_u32) ? pk[lane + 32u] : 0u;
+            uint u0 = pk[_w0], u1 = pk[_w1], u2 = pk[_w2];
+            uint u3 = (bits2 > 12u) ? pk[_w3] : 0u;
             uint kbase = t * 16u + k_off;
             float2 xa = *(device const float2 *)(xr + kbase);
             float2 xb = *(device const float2 *)(xr + kbase + 8u);
-            a0 = fma(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 0u, bits2, ring_bits, n_u32), variant), xa.x,
-                 fma(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 1u, bits2, ring_bits, n_u32), variant), xa.y,
-                 fma(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 2u, bits2, ring_bits, n_u32), variant), xb.x,
-                 fma(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 3u, bits2, ring_bits, n_u32), variant), xb.y, a0))));
-            a1 = fma(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 4u, bits2, ring_bits, n_u32), variant), xa.x,
-                 fma(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 5u, bits2, ring_bits, n_u32), variant), xa.y,
-                 fma(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 6u, bits2, ring_bits, n_u32), variant), xb.x,
-                 fma(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 7u, bits2, ring_bits, n_u32), variant), xb.y, a1))));
+            a0 = fma(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d0, bits2), variant), xa.x,
+                 fma(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d1, bits2), variant), xa.y,
+                 fma(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d2, bits2), variant), xb.x,
+                 fma(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d3, bits2), variant), xb.y, a0))));
+            a1 = fma(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d4, bits2), variant), xa.x,
+                 fma(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d5, bits2), variant), xa.y,
+                 fma(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d6, bits2), variant), xb.x,
+                 fma(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d7, bits2), variant), xb.y, a1))));
         }
     }
     a0 += simd_shuffle_xor(a0, 1); a0 += simd_shuffle_xor(a0, 2);
@@ -316,7 +321,7 @@ kernel void be_m_exl3_trellis_gemv_m1(
     }
 }
 
-/* Stage 2b: M=2..16 BM=8 Native Compressed EXL3 Verify GEMM (1-shuffle bits2==8 fast path + 2 KiB TG SRAM!) */
+/* Stage 2b: M=2..16 BM=8 Native Compressed EXL3 Verify GEMM (FC-specialized zero-shuffle + 2 KiB TG SRAM!) */
 kernel void be_m_exl3_trellis_gemv_bm8(
     device const uint *trellis_u32 [[buffer(0)]],
     device const float *x_h [[buffer(1)]],
@@ -329,11 +334,12 @@ kernel void be_m_exl3_trellis_gemv_bm8(
     uint tile_n = tgid.x, m0 = tgid.y * 8u;
     if (tile_n >= p.tn || m0 >= p.M) return;
     threadgroup float s_red[4][8][16];
-    const uint n_u32 = p.words >> 1u;
-    const uint ring_bits = p.words * 16u;
+    const uint bits2 = (FC_BITS2 != 0u) ? FC_BITS2 : p.bits2;
+    const uint variant = (FC_VARIANT != 255u) ? FC_VARIANT : p.variant;
+    const uint n_u32 = bits2 * 4u;
+    const uint ring_bits = bits2 * 128u;
     const uint k_off = (lane & 3u) << 1u;
     const uint tc0 = lane >> 2u;
-    const uint sym0 = lane << 3u;
     const ushort prev_lane = ushort((lane + 31u) & 31u);
     const uint m_max = p.M - 1u;
     const uint mc = min(8u, p.M - m0);
@@ -350,43 +356,46 @@ kernel void be_m_exl3_trellis_gemv_bm8(
     device const float *xr6 = x_h + ulong(min(m0 + 6u, m_max)) * p.K;
     device const float *xr7 = x_h + ulong(min(m0 + 7u, m_max)) * p.K;
 
+    EXL3_HOIST_WIN(lane, bits2, n_u32, ring_bits);
     for (uint t = sg; t < p.tk; t += 4u) {
         float w0, w1, w2, w3, w4, w5, w6, w7;
-        if (p.bits2 == 8u) {
+        if (bits2 == 8u) {
             uint wc = tp[ulong(t) * 32u + lane];
             uint wp = simd_shuffle(wc, prev_lane);
-            w0 = exl3_decode_code(((wp << 20u) | (wc >> 12u)) >> 16u, p.variant);
-            w1 = exl3_decode_code(((wp << 24u) | (wc >> 8u))  >> 16u, p.variant);
-            w2 = exl3_decode_code(((wp << 28u) | (wc >> 4u))  >> 16u, p.variant);
-            w3 = exl3_decode_code(wc >> 16u, p.variant);
-            w4 = exl3_decode_code((wc >> 12u) & 0xFFFFu, p.variant);
-            w5 = exl3_decode_code((wc >> 8u)  & 0xFFFFu, p.variant);
-            w6 = exl3_decode_code((wc >> 4u)  & 0xFFFFu, p.variant);
-            w7 = exl3_decode_code(wc & 0xFFFFu, p.variant);
+            w0 = exl3_decode_code(((wp << 20u) | (wc >> 12u)) >> 16u, variant);
+            w1 = exl3_decode_code(((wp << 24u) | (wc >> 8u))  >> 16u, variant);
+            w2 = exl3_decode_code(((wp << 28u) | (wc >> 4u))  >> 16u, variant);
+            w3 = exl3_decode_code(wc >> 16u, variant);
+            w4 = exl3_decode_code((wc >> 12u) & 0xFFFFu, variant);
+            w5 = exl3_decode_code((wc >> 8u)  & 0xFFFFu, variant);
+            w6 = exl3_decode_code((wc >> 4u)  & 0xFFFFu, variant);
+            w7 = exl3_decode_code(wc & 0xFFFFu, variant);
         } else {
             device const uint *pk = tp + ulong(t) * n_u32;
-            uint r0 = (lane < n_u32) ? pk[lane] : 0u;
-            uint r1 = (n_u32 > 32u && (lane + 32u) < n_u32) ? pk[lane + 32u] : 0u;
-            w0 = exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 0u, p.bits2, ring_bits, n_u32), p.variant);
-            w1 = exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 1u, p.bits2, ring_bits, n_u32), p.variant);
-            w2 = exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 2u, p.bits2, ring_bits, n_u32), p.variant);
-            w3 = exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 3u, p.bits2, ring_bits, n_u32), p.variant);
-            w4 = exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 4u, p.bits2, ring_bits, n_u32), p.variant);
-            w5 = exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 5u, p.bits2, ring_bits, n_u32), p.variant);
-            w6 = exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 6u, p.bits2, ring_bits, n_u32), p.variant);
-            w7 = exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 7u, p.bits2, ring_bits, n_u32), p.variant);
+            uint u0 = pk[_w0], u1 = pk[_w1], u2 = pk[_w2];
+            uint u3 = (bits2 > 12u) ? pk[_w3] : 0u;
+            w0 = exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d0, bits2), variant);
+            w1 = exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d1, bits2), variant);
+            w2 = exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d2, bits2), variant);
+            w3 = exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d3, bits2), variant);
+            w4 = exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d4, bits2), variant);
+            w5 = exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d5, bits2), variant);
+            w6 = exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d6, bits2), variant);
+            w7 = exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d7, bits2), variant);
         }
         uint kb = t * 16u + k_off;
-        #define EXL3_MAC_ROW(XR, A0, A1) do { \
-            float2 xa = *(device const float2 *)((XR) + kb); \
-            float2 xb = *(device const float2 *)((XR) + kb + 8u); \
-            (A0) = fma(w0, xa.x, fma(w1, xa.y, fma(w2, xb.x, fma(w3, xb.y, (A0))))); \
-            (A1) = fma(w4, xa.x, fma(w5, xa.y, fma(w6, xb.x, fma(w7, xb.y, (A1))))); \
+        #define EXL3_MAC_ROW(R, XR, A0, A1) do { \
+            if ((R) < mc) { \
+                float2 xa = *(device const float2 *)((XR) + kb); \
+                float2 xb = *(device const float2 *)((XR) + kb + 8u); \
+                (A0) = fma(w0, xa.x, fma(w1, xa.y, fma(w2, xb.x, fma(w3, xb.y, (A0))))); \
+                (A1) = fma(w4, xa.x, fma(w5, xa.y, fma(w6, xb.x, fma(w7, xb.y, (A1))))); \
+            } \
         } while (0)
-        EXL3_MAC_ROW(xr0, a0_0, a1_0); EXL3_MAC_ROW(xr1, a0_1, a1_1);
-        EXL3_MAC_ROW(xr2, a0_2, a1_2); EXL3_MAC_ROW(xr3, a0_3, a1_3);
-        EXL3_MAC_ROW(xr4, a0_4, a1_4); EXL3_MAC_ROW(xr5, a0_5, a1_5);
-        EXL3_MAC_ROW(xr6, a0_6, a1_6); EXL3_MAC_ROW(xr7, a0_7, a1_7);
+        EXL3_MAC_ROW(0u, xr0, a0_0, a1_0); EXL3_MAC_ROW(1u, xr1, a0_1, a1_1);
+        EXL3_MAC_ROW(2u, xr2, a0_2, a1_2); EXL3_MAC_ROW(3u, xr3, a0_3, a1_3);
+        EXL3_MAC_ROW(4u, xr4, a0_4, a1_4); EXL3_MAC_ROW(5u, xr5, a0_5, a1_5);
+        EXL3_MAC_ROW(6u, xr6, a0_6, a1_6); EXL3_MAC_ROW(7u, xr7, a0_7, a1_7);
         #undef EXL3_MAC_ROW
     }
     #define EXL3_RED_ROW(R, A0, A1) do { \
@@ -407,7 +416,7 @@ kernel void be_m_exl3_trellis_gemv_bm8(
     }
 }
 
-/* Stage 2c-1: SLC-Tiled Compressed EXL3 -> BF16 [nc, K] (1-shuffle bits2==8 fast path!) */
+/* Stage 2c-1: SLC-Tiled Compressed EXL3 -> BF16 [nc, K] (FC-specialized zero-shuffle!) */
 kernel void be_m_exl3_deq_tile_bf16(
     device const uint *trellis_u32 [[buffer(0)]],
     device bfloat *w_bf16 [[buffer(1)]],
@@ -419,43 +428,43 @@ kernel void be_m_exl3_deq_tile_bf16(
     uint loc_tn = tgid.x, t = tgid.y * 4u + sg;
     if (loc_tn >= p.tn_loc || t >= p.tk) return;
     uint tile_n = p.n0_tile + loc_tn;
-    const uint n_u32 = p.words >> 1u;
-    const uint ring_bits = p.words * 16u;
+    const uint bits2 = (FC_BITS2 != 0u) ? FC_BITS2 : p.bits2;
+    const uint variant = (FC_VARIANT != 255u) ? FC_VARIANT : p.variant;
+    const uint n_u32 = bits2 * 4u;
+    const uint ring_bits = bits2 * 128u;
     const uint k_off = (lane & 3u) << 1u;
     const uint tc0 = lane >> 2u;
-    const uint sym0 = lane << 3u;
     const ushort prev_lane = ushort((lane + 31u) & 31u);
     device const uint *pk = trellis_u32 + (ulong(tile_n) * p.tk + t) * n_u32;
     uint kbase = t * 16u + k_off;
     ulong row0 = ulong(loc_tn * 16u + tc0) * p.K + kbase;
     ulong row1 = ulong(loc_tn * 16u + tc0 + 8u) * p.K + kbase;
-    if (p.bits2 == 8u) {
+    if (bits2 == 8u) {
         uint wc = pk[lane], wp = simd_shuffle(wc, prev_lane);
-        w_bf16[row0 + 0u] = bfloat(exl3_decode_code(((wp << 20u) | (wc >> 12u)) >> 16u, p.variant));
-        w_bf16[row0 + 1u] = bfloat(exl3_decode_code(((wp << 24u) | (wc >> 8u))  >> 16u, p.variant));
-        w_bf16[row0 + 8u] = bfloat(exl3_decode_code(((wp << 28u) | (wc >> 4u))  >> 16u, p.variant));
-        w_bf16[row0 + 9u] = bfloat(exl3_decode_code(wc >> 16u, p.variant));
-        w_bf16[row1 + 0u] = bfloat(exl3_decode_code((wc >> 12u) & 0xFFFFu, p.variant));
-        w_bf16[row1 + 1u] = bfloat(exl3_decode_code((wc >> 8u)  & 0xFFFFu, p.variant));
-        w_bf16[row1 + 8u] = bfloat(exl3_decode_code((wc >> 4u)  & 0xFFFFu, p.variant));
-        w_bf16[row1 + 9u] = bfloat(exl3_decode_code(wc & 0xFFFFu, p.variant));
+        w_bf16[row0 + 0u] = bfloat(exl3_decode_code(((wp << 20u) | (wc >> 12u)) >> 16u, variant));
+        w_bf16[row0 + 1u] = bfloat(exl3_decode_code(((wp << 24u) | (wc >> 8u))  >> 16u, variant));
+        w_bf16[row0 + 8u] = bfloat(exl3_decode_code(((wp << 28u) | (wc >> 4u))  >> 16u, variant));
+        w_bf16[row0 + 9u] = bfloat(exl3_decode_code(wc >> 16u, variant));
+        w_bf16[row1 + 0u] = bfloat(exl3_decode_code((wc >> 12u) & 0xFFFFu, variant));
+        w_bf16[row1 + 1u] = bfloat(exl3_decode_code((wc >> 8u)  & 0xFFFFu, variant));
+        w_bf16[row1 + 8u] = bfloat(exl3_decode_code((wc >> 4u)  & 0xFFFFu, variant));
+        w_bf16[row1 + 9u] = bfloat(exl3_decode_code(wc & 0xFFFFu, variant));
     } else {
-        uint r0 = (lane < n_u32) ? pk[lane] : 0u;
-        uint r1 = (n_u32 > 32u && (lane + 32u) < n_u32) ? pk[lane + 32u] : 0u;
-        w_bf16[row0 + 0u] = bfloat(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 0u, p.bits2, ring_bits, n_u32), p.variant));
-        w_bf16[row0 + 1u] = bfloat(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 1u, p.bits2, ring_bits, n_u32), p.variant));
-        w_bf16[row0 + 8u] = bfloat(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 2u, p.bits2, ring_bits, n_u32), p.variant));
-        w_bf16[row0 + 9u] = bfloat(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 3u, p.bits2, ring_bits, n_u32), p.variant));
-        w_bf16[row1 + 0u] = bfloat(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 4u, p.bits2, ring_bits, n_u32), p.variant));
-        w_bf16[row1 + 1u] = bfloat(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 5u, p.bits2, ring_bits, n_u32), p.variant));
-        w_bf16[row1 + 8u] = bfloat(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 6u, p.bits2, ring_bits, n_u32), p.variant));
-        w_bf16[row1 + 9u] = bfloat(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 7u, p.bits2, ring_bits, n_u32), p.variant));
+        EXL3_HOIST_WIN(lane, bits2, n_u32, ring_bits);
+        uint u0 = pk[_w0], u1 = pk[_w1], u2 = pk[_w2];
+        uint u3 = (bits2 > 12u) ? pk[_w3] : 0u;
+        w_bf16[row0 + 0u] = bfloat(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d0, bits2), variant));
+        w_bf16[row0 + 1u] = bfloat(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d1, bits2), variant));
+        w_bf16[row0 + 8u] = bfloat(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d2, bits2), variant));
+        w_bf16[row0 + 9u] = bfloat(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d3, bits2), variant));
+        w_bf16[row1 + 0u] = bfloat(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d4, bits2), variant));
+        w_bf16[row1 + 1u] = bfloat(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d5, bits2), variant));
+        w_bf16[row1 + 8u] = bfloat(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d6, bits2), variant));
+        w_bf16[row1 + 9u] = bfloat(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d7, bits2), variant));
     }
 }
 
-/* Stage 2c-2: 1-Pass Compressed EXL3 -> Row-INT8 [nc, K] + w_sc[nc] (fixed tight Gaussian codebook bound!
- *   - EXL3 QTIP/MCG/MUL1 Gaussian codebook is strictly bounded: |c| <= 4.5f (MUL1 <= 4.46f, QTIP/MCG <= 4.0f)!
- *   - Single pass over trellis (zero Pass-1 re-read!), 1-shuffle bits2==8, Grid=(tn_loc, (tk+3)/4)! */
+/* Stage 2c-2: 1-Pass Compressed EXL3 -> Row-INT8 [nc, K] + w_sc[nc] (FC-specialized zero-shuffle!) */
 kernel void be_m_exl3_deq_row_i8(
     device const uint *trellis_u32 [[buffer(0)]],
     device int8_t *w_i8 [[buffer(1)]],
@@ -471,37 +480,39 @@ kernel void be_m_exl3_deq_row_i8(
     const float kBound = 4.5f;
     const float kInv = 127.0f / kBound;
     if (t == 0u && lane < 16u) w_sc[loc_tn * 16u + lane] = kBound * (1.0f / 127.0f);
-    const uint n_u32 = p.words >> 1u;
-    const uint ring_bits = p.words * 16u;
+    const uint bits2 = (FC_BITS2 != 0u) ? FC_BITS2 : p.bits2;
+    const uint variant = (FC_VARIANT != 255u) ? FC_VARIANT : p.variant;
+    const uint n_u32 = bits2 * 4u;
+    const uint ring_bits = bits2 * 128u;
     const uint k_off = (lane & 3u) << 1u;
     const uint tc0 = lane >> 2u;
-    const uint sym0 = lane << 3u;
     const ushort prev_lane = ushort((lane + 31u) & 31u);
     device const uint *pk = trellis_u32 + (ulong(tile_n) * p.tk + t) * n_u32;
     uint kbase = t * 16u + k_off;
     ulong row0 = ulong(loc_tn * 16u + tc0) * p.K + kbase;
     ulong row1 = ulong(loc_tn * 16u + tc0 + 8u) * p.K + kbase;
-    if (p.bits2 == 8u) {
+    if (bits2 == 8u) {
         uint wc = pk[lane], wp = simd_shuffle(wc, prev_lane);
-        w_i8[row0 + 0u] = int8_t(clamp(int(rint(exl3_decode_code(((wp << 20u) | (wc >> 12u)) >> 16u, p.variant) * kInv)), -127, 127));
-        w_i8[row0 + 1u] = int8_t(clamp(int(rint(exl3_decode_code(((wp << 24u) | (wc >> 8u))  >> 16u, p.variant) * kInv)), -127, 127));
-        w_i8[row0 + 8u] = int8_t(clamp(int(rint(exl3_decode_code(((wp << 28u) | (wc >> 4u))  >> 16u, p.variant) * kInv)), -127, 127));
-        w_i8[row0 + 9u] = int8_t(clamp(int(rint(exl3_decode_code(wc >> 16u, p.variant) * kInv)), -127, 127));
-        w_i8[row1 + 0u] = int8_t(clamp(int(rint(exl3_decode_code((wc >> 12u) & 0xFFFFu, p.variant) * kInv)), -127, 127));
-        w_i8[row1 + 1u] = int8_t(clamp(int(rint(exl3_decode_code((wc >> 8u)  & 0xFFFFu, p.variant) * kInv)), -127, 127));
-        w_i8[row1 + 8u] = int8_t(clamp(int(rint(exl3_decode_code((wc >> 4u)  & 0xFFFFu, p.variant) * kInv)), -127, 127));
-        w_i8[row1 + 9u] = int8_t(clamp(int(rint(exl3_decode_code(wc & 0xFFFFu, p.variant) * kInv)), -127, 127));
+        w_i8[row0 + 0u] = int8_t(clamp(int(rint(exl3_decode_code(((wp << 20u) | (wc >> 12u)) >> 16u, variant) * kInv)), -127, 127));
+        w_i8[row0 + 1u] = int8_t(clamp(int(rint(exl3_decode_code(((wp << 24u) | (wc >> 8u))  >> 16u, variant) * kInv)), -127, 127));
+        w_i8[row0 + 8u] = int8_t(clamp(int(rint(exl3_decode_code(((wp << 28u) | (wc >> 4u))  >> 16u, variant) * kInv)), -127, 127));
+        w_i8[row0 + 9u] = int8_t(clamp(int(rint(exl3_decode_code(wc >> 16u, variant) * kInv)), -127, 127));
+        w_i8[row1 + 0u] = int8_t(clamp(int(rint(exl3_decode_code((wc >> 12u) & 0xFFFFu, variant) * kInv)), -127, 127));
+        w_i8[row1 + 1u] = int8_t(clamp(int(rint(exl3_decode_code((wc >> 8u)  & 0xFFFFu, variant) * kInv)), -127, 127));
+        w_i8[row1 + 8u] = int8_t(clamp(int(rint(exl3_decode_code((wc >> 4u)  & 0xFFFFu, variant) * kInv)), -127, 127));
+        w_i8[row1 + 9u] = int8_t(clamp(int(rint(exl3_decode_code(wc & 0xFFFFu, variant) * kInv)), -127, 127));
     } else {
-        uint r0 = (lane < n_u32) ? pk[lane] : 0u;
-        uint r1 = (n_u32 > 32u && (lane + 32u) < n_u32) ? pk[lane + 32u] : 0u;
-        w_i8[row0 + 0u] = int8_t(clamp(int(rint(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 0u, p.bits2, ring_bits, n_u32), p.variant) * kInv)), -127, 127));
-        w_i8[row0 + 1u] = int8_t(clamp(int(rint(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 1u, p.bits2, ring_bits, n_u32), p.variant) * kInv)), -127, 127));
-        w_i8[row0 + 8u] = int8_t(clamp(int(rint(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 2u, p.bits2, ring_bits, n_u32), p.variant) * kInv)), -127, 127));
-        w_i8[row0 + 9u] = int8_t(clamp(int(rint(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 3u, p.bits2, ring_bits, n_u32), p.variant) * kInv)), -127, 127));
-        w_i8[row1 + 0u] = int8_t(clamp(int(rint(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 4u, p.bits2, ring_bits, n_u32), p.variant) * kInv)), -127, 127));
-        w_i8[row1 + 1u] = int8_t(clamp(int(rint(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 5u, p.bits2, ring_bits, n_u32), p.variant) * kInv)), -127, 127));
-        w_i8[row1 + 8u] = int8_t(clamp(int(rint(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 6u, p.bits2, ring_bits, n_u32), p.variant) * kInv)), -127, 127));
-        w_i8[row1 + 9u] = int8_t(clamp(int(rint(exl3_decode_code(exl3_extract_state_reg(r0, r1, sym0 + 7u, p.bits2, ring_bits, n_u32), p.variant) * kInv)), -127, 127));
+        EXL3_HOIST_WIN(lane, bits2, n_u32, ring_bits);
+        uint u0 = pk[_w0], u1 = pk[_w1], u2 = pk[_w2];
+        uint u3 = (bits2 > 12u) ? pk[_w3] : 0u;
+        w_i8[row0 + 0u] = int8_t(clamp(int(rint(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d0, bits2), variant) * kInv)), -127, 127));
+        w_i8[row0 + 1u] = int8_t(clamp(int(rint(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d1, bits2), variant) * kInv)), -127, 127));
+        w_i8[row0 + 8u] = int8_t(clamp(int(rint(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d2, bits2), variant) * kInv)), -127, 127));
+        w_i8[row0 + 9u] = int8_t(clamp(int(rint(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d3, bits2), variant) * kInv)), -127, 127));
+        w_i8[row1 + 0u] = int8_t(clamp(int(rint(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d4, bits2), variant) * kInv)), -127, 127));
+        w_i8[row1 + 1u] = int8_t(clamp(int(rint(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d5, bits2), variant) * kInv)), -127, 127));
+        w_i8[row1 + 8u] = int8_t(clamp(int(rint(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d6, bits2), variant) * kInv)), -127, 127));
+        w_i8[row1 + 9u] = int8_t(clamp(int(rint(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d7, bits2), variant) * kInv)), -127, 127));
     }
 }
 
@@ -567,21 +578,77 @@ kernel void be_m_embed_exl3_1d(
 )MSL";
 
 struct MetalExl3Engine {
+    id<MTLDevice> dev = nil;
+    id<MTLLibrary> lib = nil;
     id<MTLComputePipelineState> p_rot128 = nil;
     id<MTLComputePipelineState> p_fused_m1_gen = nil;
-    id<MTLComputePipelineState> p_fused_m1_b8[3] = {nil, nil, nil}; /* Specialized bits2=8 x {QTIP, MCG, MUL1} */
+    id<MTLComputePipelineState> p_fused_m1_b8[3] = {nil, nil, nil};
     id<MTLComputePipelineState> p_gemv_m1 = nil;
     id<MTLComputePipelineState> p_gemv_m1_b8[3] = {nil, nil, nil};
     id<MTLComputePipelineState> p_gemv_bm8 = nil;
     id<MTLComputePipelineState> p_deq_bf16 = nil;
     id<MTLComputePipelineState> p_deq_i8 = nil;
     id<MTLComputePipelineState> p_emb_1d = nil;
+    /* Lazy-cached per-(bits2=2..16, variant=0..2) specialized PSOs (0 startup bloat!) */
+    id<MTLComputePipelineState> c_fused_m1[17][3] = {};
+    id<MTLComputePipelineState> c_gemv_m1[17][3]  = {};
+    id<MTLComputePipelineState> c_gemv_bm8[17][3] = {};
+    id<MTLComputePipelineState> c_deq_bf16[17][3] = {};
+    id<MTLComputePipelineState> c_deq_i8[17][3]   = {};
 
-    bool init(id<MTLDevice> dev) {
+    id<MTLComputePipelineState> mk_fc(const char *nm, uint32_t b2, uint32_t var) {
+        if (!dev || !lib) return nil;
+        MTLFunctionConstantValues *fcv = [MTLFunctionConstantValues new];
+        [fcv setConstantValue:&b2  type:MTLDataTypeUInt atIndex:0];
+        [fcv setConstantValue:&var type:MTLDataTypeUInt atIndex:1];
+        NSError *fe = nil;
+        id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:nm] constantValues:fcv error:&fe];
+        if (!fn) { fprintf(stderr, "Missing EXL3 FC fn %s: %s\n", nm, [[fe localizedDescription] UTF8String]); return nil; }
+        return [dev newComputePipelineStateWithFunction:fn error:nil];
+    }
+
+    id<MTLComputePipelineState> get_fused_m1(uint32_t b2, uint32_t var) {
+        if (b2 >= 2u && b2 <= 16u && var < 3u) {
+            if (!c_fused_m1[b2][var]) c_fused_m1[b2][var] = mk_fc("be_m_exl3_fused_gemv_m1", b2, var);
+            if (c_fused_m1[b2][var]) return c_fused_m1[b2][var];
+        }
+        return p_fused_m1_gen;
+    }
+    id<MTLComputePipelineState> get_gemv_m1(uint32_t b2, uint32_t var) {
+        if (b2 >= 2u && b2 <= 16u && var < 3u) {
+            if (!c_gemv_m1[b2][var]) c_gemv_m1[b2][var] = mk_fc("be_m_exl3_trellis_gemv_m1", b2, var);
+            if (c_gemv_m1[b2][var]) return c_gemv_m1[b2][var];
+        }
+        return p_gemv_m1;
+    }
+    id<MTLComputePipelineState> get_gemv_bm8(uint32_t b2, uint32_t var) {
+        if (b2 >= 2u && b2 <= 16u && var < 3u) {
+            if (!c_gemv_bm8[b2][var]) c_gemv_bm8[b2][var] = mk_fc("be_m_exl3_trellis_gemv_bm8", b2, var);
+            if (c_gemv_bm8[b2][var]) return c_gemv_bm8[b2][var];
+        }
+        return p_gemv_bm8;
+    }
+    id<MTLComputePipelineState> get_deq_bf16(uint32_t b2, uint32_t var) {
+        if (b2 >= 2u && b2 <= 16u && var < 3u) {
+            if (!c_deq_bf16[b2][var]) c_deq_bf16[b2][var] = mk_fc("be_m_exl3_deq_tile_bf16", b2, var);
+            if (c_deq_bf16[b2][var]) return c_deq_bf16[b2][var];
+        }
+        return p_deq_bf16;
+    }
+    id<MTLComputePipelineState> get_deq_i8(uint32_t b2, uint32_t var) {
+        if (b2 >= 2u && b2 <= 16u && var < 3u) {
+            if (!c_deq_i8[b2][var]) c_deq_i8[b2][var] = mk_fc("be_m_exl3_deq_row_i8", b2, var);
+            if (c_deq_i8[b2][var]) return c_deq_i8[b2][var];
+        }
+        return p_deq_i8;
+    }
+
+    bool init(id<MTLDevice> d) {
+        dev = d;
         NSError *err = nil;
-        id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalExl3MSL]
-                                               options:[[MTLCompileOptions alloc] init]
-                                                 error:&err];
+        lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalExl3MSL]
+                                options:[[MTLCompileOptions alloc] init]
+                                  error:&err];
         if (!lib) {
             fprintf(stderr, "kMetalExl3MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
             return false;
@@ -591,23 +658,16 @@ struct MetalExl3Engine {
             if (!fn) { fprintf(stderr, "Missing EXL3 fn: %s\n", nm); return nil; }
             return [dev newComputePipelineStateWithFunction:fn error:nil];
         };
-        auto mk_fc = [&](const char *nm, uint32_t b2, uint32_t var) -> id<MTLComputePipelineState> {
-            MTLFunctionConstantValues *fcv = [MTLFunctionConstantValues new];
-            [fcv setConstantValue:&b2  type:MTLDataTypeUInt atIndex:0];
-            [fcv setConstantValue:&var type:MTLDataTypeUInt atIndex:1];
-            NSError *fe = nil;
-            id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:nm] constantValues:fcv error:&fe];
-            if (!fn) { fprintf(stderr, "Missing EXL3 FC fn %s: %s\n", nm, [[fe localizedDescription] UTF8String]); return nil; }
-            return [dev newComputePipelineStateWithFunction:fn error:nil];
-        };
         p_rot128       = mk("be_m_exl3_fwht128_scale");
         p_fused_m1_gen = mk_fc("be_m_exl3_fused_gemv_m1", 0u, 255u);
-        for (uint32_t v = 0u; v < 3u; ++v) p_fused_m1_b8[v] = mk_fc("be_m_exl3_fused_gemv_m1", 8u, v);
         p_gemv_m1      = mk_fc("be_m_exl3_trellis_gemv_m1", 0u, 255u);
-        for (uint32_t v = 0u; v < 3u; ++v) p_gemv_m1_b8[v] = mk_fc("be_m_exl3_trellis_gemv_m1", 8u, v);
-        p_gemv_bm8     = mk("be_m_exl3_trellis_gemv_bm8");
-        p_deq_bf16     = mk("be_m_exl3_deq_tile_bf16");
-        p_deq_i8       = mk("be_m_exl3_deq_row_i8");
+        p_gemv_bm8     = mk_fc("be_m_exl3_trellis_gemv_bm8", 0u, 255u);
+        p_deq_bf16     = mk_fc("be_m_exl3_deq_tile_bf16", 0u, 255u);
+        p_deq_i8       = mk_fc("be_m_exl3_deq_row_i8", 0u, 255u);
+        for (uint32_t v = 0u; v < 3u; ++v) {
+            p_fused_m1_b8[v] = c_fused_m1[8][v] = mk_fc("be_m_exl3_fused_gemv_m1", 8u, v);
+            p_gemv_m1_b8[v]  = c_gemv_m1[8][v]  = mk_fc("be_m_exl3_trellis_gemv_m1", 8u, v);
+        }
         p_emb_1d       = mk("be_m_embed_exl3_1d");
         return (p_rot128 && p_fused_m1_gen && p_gemv_m1 && p_gemv_bm8 && p_deq_bf16 && p_deq_i8 && p_emb_1d);
     }

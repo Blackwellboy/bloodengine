@@ -2554,11 +2554,12 @@ static void run_mtl_wan_resblock3d(
     uint32_t& C_cur, uint32_t T, uint32_t H, uint32_t W, size_t& tb)
 {
     @autoreleasepool {
+        const bool is_diff = st.has(p + ".conv1.weight");
         MtlConv3d c1, c2, sc;
-        load_mtl_conv3d(ctx.dev, st, p + ".residual.2", c1, tb);
-        load_mtl_conv3d(ctx.dev, st, p + ".residual.6", c2, tb);
-        id<MTLBuffer> g1 = load_vec_f32_mtl(ctx.dev, st, p + ".residual.0.gamma", tb);
-        id<MTLBuffer> g2 = load_vec_f32_mtl(ctx.dev, st, p + ".residual.3.gamma", tb);
+        load_mtl_conv3d(ctx.dev, st, is_diff ? (p + ".conv1") : (p + ".residual.2"), c1, tb);
+        load_mtl_conv3d(ctx.dev, st, is_diff ? (p + ".conv2") : (p + ".residual.6"), c2, tb);
+        id<MTLBuffer> g1 = load_vec_f32_mtl(ctx.dev, st, is_diff ? (p + ".norm1.gamma") : (p + ".residual.0.gamma"), tb);
+        id<MTLBuffer> g2 = load_vec_f32_mtl(ctx.dev, st, is_diff ? (p + ".norm2.gamma") : (p + ".residual.3.gamma"), tb);
         uint32_t S = T * H * W;
 
         id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
@@ -2574,8 +2575,9 @@ static void run_mtl_wan_resblock3d(
         [enc dispatchThreads:MTLSizeMake(S, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         encode_causal_conv3d(ctx, enc, c2, b_t1, b_t2, T, H, W, 1, 1, 0u);
 
-        if (st.has(p + ".shortcut.weight")) {
-            load_mtl_conv3d(ctx.dev, st, p + ".shortcut", sc, tb);
+        const std::string sc_key = is_diff ? (p + ".conv_shortcut") : (p + ".shortcut");
+        if (st.has(sc_key + ".weight")) {
+            load_mtl_conv3d(ctx.dev, st, sc_key, sc, tb);
             encode_causal_conv3d(ctx, enc, sc, b_x, b_y, T, H, W, 0, 0, 0u);
         } else {
             [enc endEncoding];
@@ -2624,23 +2626,25 @@ static bool run_mtl_wan_vae3d_decode(
             for (size_t i = 0; i < THW0; ++i)
                 zu[c * THW0 + i] = lat_cthw[c * THW0 + i] * kWanStd[c] + kWanMean[c];
 
+        const bool is_diff_vae = st.has("decoder.conv_in.weight");
         {
             MtlConv3d conv2, dec_conv1;
-            load_mtl_conv3d(ctx.dev, st, "conv2", conv2, tb);
-            load_mtl_conv3d(ctx.dev, st, "decoder.conv1", dec_conv1, tb);
+            load_mtl_conv3d(ctx.dev, st, is_diff_vae ? "post_quant_conv" : "conv2", conv2, tb);
+            load_mtl_conv3d(ctx.dev, st, is_diff_vae ? "decoder.conv_in" : "decoder.conv1", dec_conv1, tb);
             id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             encode_causal_conv3d(ctx, enc, conv2, b_a, b_b, T, H, W, 0, 0, 0u);
             encode_causal_conv3d(ctx, enc, dec_conv1, b_b, b_a, T, H, W, 1, 1, 0u);
             [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
         }
         uint32_t C = 384u;
-        run_mtl_wan_resblock3d(ctx, st, "decoder.middle.0", b_a, b_b, b_t1, b_t2, C, T, H, W, tb);
+        run_mtl_wan_resblock3d(ctx, st, is_diff_vae ? "decoder.mid_block.resnets.0" : "decoder.middle.0", b_a, b_b, b_t1, b_t2, C, T, H, W, tb);
         std::swap(b_a, b_b);
         {
-            id<MTLBuffer> mg = load_vec_f32_mtl(ctx.dev, st, "decoder.middle.1.norm.gamma", tb);
+            const std::string ma = is_diff_vae ? "decoder.mid_block.attentions.0" : "decoder.middle.1";
+            id<MTLBuffer> mg = load_vec_f32_mtl(ctx.dev, st, ma + ".norm.gamma", tb);
             MtlConv2d qkv_c, proj_c;
-            load_mtl_conv2d(ctx.dev, st, "decoder.middle.1.to_qkv", qkv_c, tb);
-            load_mtl_conv2d(ctx.dev, st, "decoder.middle.1.proj",   proj_c, tb);
+            load_mtl_conv2d(ctx.dev, st, ma + ".to_qkv", qkv_c, tb);
+            load_mtl_conv2d(ctx.dev, st, ma + ".proj",   proj_c, tb);
             uint32_t HW = H * W;
             float* vol = static_cast<float*>([b_a contents]);
             id<MTLBuffer> b_fr = ctx.alloc_f32(static_cast<size_t>(C) * HW);
@@ -2692,12 +2696,21 @@ static bool run_mtl_wan_vae3d_decode(
                 for (uint32_t c = 0; c < C; ++c) std::memcpy(&vol[(static_cast<size_t>(c) * T + t) * HW], &fr[static_cast<size_t>(c) * HW], HW * 4);
             }
         }
-        run_mtl_wan_resblock3d(ctx, st, "decoder.middle.2", b_a, b_b, b_t1, b_t2, C, T, H, W, tb);
+        run_mtl_wan_resblock3d(ctx, st, is_diff_vae ? "decoder.mid_block.resnets.1" : "decoder.middle.2", b_a, b_b, b_t1, b_t2, C, T, H, W, tb);
         std::swap(b_a, b_b);
 
-        for (uint32_t ui = 0; ui < 15u; ++ui) {
-            std::string up = "decoder.upsamples." + std::to_string(ui);
-            if (st.has(up + ".residual.2.weight")) {
+        std::vector<std::string> up_stages;
+        if (is_diff_vae) {
+            for (uint32_t ub = 0; ub < 4u; ++ub) {
+                std::string bp = "decoder.up_blocks." + std::to_string(ub);
+                for (uint32_t ri = 0; ri < 3u; ++ri) up_stages.push_back(bp + ".resnets." + std::to_string(ri));
+                if (st.has(bp + ".upsamplers.0.resample.1.weight")) up_stages.push_back(bp + ".upsamplers.0");
+            }
+        } else {
+            for (uint32_t ui = 0; ui < 15u; ++ui) up_stages.push_back("decoder.upsamples." + std::to_string(ui));
+        }
+        for (const std::string& up : up_stages) {
+            if (st.has(up + ".residual.2.weight") || st.has(up + ".conv1.weight")) {
                 run_mtl_wan_resblock3d(ctx, st, up, b_a, b_b, b_t1, b_t2, C, T, H, W, tb);
                 std::swap(b_a, b_b);
             } else if (st.has(up + ".resample.1.weight")) {
@@ -2746,8 +2759,8 @@ static bool run_mtl_wan_vae3d_decode(
 
         uint32_t S_fin = T * H * W;
         {
-            id<MTLBuffer> hg = load_vec_f32_mtl(ctx.dev, st, "decoder.head.0.gamma", tb);
-            MtlConv3d head_c; load_mtl_conv3d(ctx.dev, st, "decoder.head.2", head_c, tb);
+            id<MTLBuffer> hg = load_vec_f32_mtl(ctx.dev, st, is_diff_vae ? "decoder.norm_out.gamma" : "decoder.head.0.gamma", tb);
+            MtlConv3d head_c; load_mtl_conv3d(ctx.dev, st, is_diff_vae ? "decoder.conv_out" : "decoder.head.2", head_c, tb);
             id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             struct { uint32_t C, S, s; } wp = { C, S_fin, 1u };
             [enc setComputePipelineState:ctx.p_wrms];
@@ -2802,37 +2815,38 @@ static int run_wan_pipeline_mtl(
         auto tl0 = std::chrono::steady_clock::now();
         SafetensorStore st;
         if (!st.index_path(dit_path)) return 1;
+        const bool is_diff_dit = st.has("blocks.0.attn1.to_q.weight");
         MtlLinear patch_emb, t_emb0, t_emb2, t_proj1, txt_emb0, txt_emb2, head_lin;
         id<MTLBuffer> head_mod = nil;
         load_mtl_linear(ctx.dev, st, "patch_embedding", D, 64u, patch_emb, dit_bytes, "none");
-        load_mtl_linear(ctx.dev, st, "time_embedding.0", D, 256u, t_emb0, dit_bytes, "none");
-        load_mtl_linear(ctx.dev, st, "time_embedding.2", D, D,    t_emb2, dit_bytes, "none");
-        load_mtl_linear(ctx.dev, st, "time_projection.1", 6u * D, D, t_proj1, dit_bytes, "none");
-        load_mtl_linear(ctx.dev, st, "text_embedding.0", D, 4096u, txt_emb0, dit_bytes, requant);
-        load_mtl_linear(ctx.dev, st, "text_embedding.2", D, D,     txt_emb2, dit_bytes, requant);
-        load_mtl_linear(ctx.dev, st, "head.head", 64u, D, head_lin, dit_bytes, "none");
-        head_mod = load_vec_f32_mtl(ctx.dev, st, "head.modulation", dit_bytes);
+        load_mtl_linear_alias(ctx.dev, st, "time_embedding.0", "condition_embedder.time_embedder.linear_1", D, 256u, t_emb0, dit_bytes, "none");
+        load_mtl_linear_alias(ctx.dev, st, "time_embedding.2", "condition_embedder.time_embedder.linear_2", D, D,    t_emb2, dit_bytes, "none");
+        load_mtl_linear_alias(ctx.dev, st, "time_projection.1", "condition_embedder.time_proj", 6u * D, D, t_proj1, dit_bytes, "none");
+        load_mtl_linear_alias(ctx.dev, st, "text_embedding.0", "condition_embedder.text_embedder.linear_1", D, 4096u, txt_emb0, dit_bytes, requant);
+        load_mtl_linear_alias(ctx.dev, st, "text_embedding.2", "condition_embedder.text_embedder.linear_2", D, D,     txt_emb2, dit_bytes, requant);
+        load_mtl_linear_alias(ctx.dev, st, "head.head", "proj_out", 64u, D, head_lin, dit_bytes, "none");
+        head_mod = load_vec_f32_mtl(ctx.dev, st, is_diff_dit ? "scale_shift_table" : "head.modulation", dit_bytes);
 
         std::vector<MtlWanBlock> blks(30);
         for (uint32_t i = 0; i < 30u; ++i) {
             std::string bp = "blocks." + std::to_string(i);
-            load_mtl_linear(ctx.dev, st, bp + ".self_attn.q", D, D, blks[i].sq, dit_bytes, requant);
-            load_mtl_linear(ctx.dev, st, bp + ".self_attn.k", D, D, blks[i].sk, dit_bytes, requant);
-            load_mtl_linear(ctx.dev, st, bp + ".self_attn.v", D, D, blks[i].sv, dit_bytes, requant);
-            load_mtl_linear(ctx.dev, st, bp + ".self_attn.o", D, D, blks[i].so, dit_bytes, requant);
-            blks[i].snq  = load_vec_f32_mtl(ctx.dev, st, bp + ".self_attn.norm_q.weight", dit_bytes);
-            blks[i].snk  = load_vec_f32_mtl(ctx.dev, st, bp + ".self_attn.norm_k.weight", dit_bytes);
-            blks[i].n3_w = load_vec_f32_mtl(ctx.dev, st, bp + ".norm3.weight", dit_bytes);
-            blks[i].n3_b = load_vec_f32_mtl(ctx.dev, st, bp + ".norm3.bias", dit_bytes);
-            load_mtl_linear(ctx.dev, st, bp + ".cross_attn.q", D, D, blks[i].cq, dit_bytes, requant);
-            load_mtl_linear(ctx.dev, st, bp + ".cross_attn.k", D, D, blks[i].ck, dit_bytes, requant);
-            load_mtl_linear(ctx.dev, st, bp + ".cross_attn.v", D, D, blks[i].cv, dit_bytes, requant);
-            load_mtl_linear(ctx.dev, st, bp + ".cross_attn.o", D, D, blks[i].co, dit_bytes, requant);
-            blks[i].cnq = load_vec_f32_mtl(ctx.dev, st, bp + ".cross_attn.norm_q.weight", dit_bytes);
-            blks[i].cnk = load_vec_f32_mtl(ctx.dev, st, bp + ".cross_attn.norm_k.weight", dit_bytes);
-            load_mtl_linear(ctx.dev, st, bp + ".ffn.0", FFN, D, blks[i].ffn0, dit_bytes, requant);
-            load_mtl_linear(ctx.dev, st, bp + ".ffn.2", D, FFN, blks[i].ffn2, dit_bytes, requant);
-            blks[i].mod = load_vec_f32_mtl(ctx.dev, st, bp + ".modulation", dit_bytes);
+            load_mtl_linear_alias(ctx.dev, st, bp + ".self_attn.q", bp + ".attn1.to_q", D, D, blks[i].sq, dit_bytes, requant);
+            load_mtl_linear_alias(ctx.dev, st, bp + ".self_attn.k", bp + ".attn1.to_k", D, D, blks[i].sk, dit_bytes, requant);
+            load_mtl_linear_alias(ctx.dev, st, bp + ".self_attn.v", bp + ".attn1.to_v", D, D, blks[i].sv, dit_bytes, requant);
+            load_mtl_linear_alias(ctx.dev, st, bp + ".self_attn.o", bp + ".attn1.to_out.0", D, D, blks[i].so, dit_bytes, requant);
+            blks[i].snq  = load_vec_f32_mtl(ctx.dev, st, bp + (is_diff_dit ? ".attn1.norm_q.weight" : ".self_attn.norm_q.weight"), dit_bytes);
+            blks[i].snk  = load_vec_f32_mtl(ctx.dev, st, bp + (is_diff_dit ? ".attn1.norm_k.weight" : ".self_attn.norm_k.weight"), dit_bytes);
+            blks[i].n3_w = load_vec_f32_mtl(ctx.dev, st, bp + (is_diff_dit ? ".norm2.weight" : ".norm3.weight"), dit_bytes);
+            blks[i].n3_b = load_vec_f32_mtl(ctx.dev, st, bp + (is_diff_dit ? ".norm2.bias" : ".norm3.bias"), dit_bytes);
+            load_mtl_linear_alias(ctx.dev, st, bp + ".cross_attn.q", bp + ".attn2.to_q", D, D, blks[i].cq, dit_bytes, requant);
+            load_mtl_linear_alias(ctx.dev, st, bp + ".cross_attn.k", bp + ".attn2.to_k", D, D, blks[i].ck, dit_bytes, requant);
+            load_mtl_linear_alias(ctx.dev, st, bp + ".cross_attn.v", bp + ".attn2.to_v", D, D, blks[i].cv, dit_bytes, requant);
+            load_mtl_linear_alias(ctx.dev, st, bp + ".cross_attn.o", bp + ".attn2.to_out.0", D, D, blks[i].co, dit_bytes, requant);
+            blks[i].cnq = load_vec_f32_mtl(ctx.dev, st, bp + (is_diff_dit ? ".attn2.norm_q.weight" : ".cross_attn.norm_q.weight"), dit_bytes);
+            blks[i].cnk = load_vec_f32_mtl(ctx.dev, st, bp + (is_diff_dit ? ".attn2.norm_k.weight" : ".cross_attn.norm_k.weight"), dit_bytes);
+            load_mtl_linear_alias(ctx.dev, st, bp + ".ffn.0", bp + ".ffn.net.0.proj", FFN, D, blks[i].ffn0, dit_bytes, requant);
+            load_mtl_linear_alias(ctx.dev, st, bp + ".ffn.2", bp + ".ffn.net.2", D, FFN, blks[i].ffn2, dit_bytes, requant);
+            blks[i].mod = load_vec_f32_mtl(ctx.dev, st, bp + (is_diff_dit ? ".scale_shift_table" : ".modulation"), dit_bytes);
         }
         dit_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
         qlabel = weight_kind_str(blks[0].ffn0.kind, blks[0].ffn0.bits);

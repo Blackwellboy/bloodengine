@@ -1391,23 +1391,29 @@ struct BeMetalDFlash2Drafter {
         if (!jp.pval(rcfg)) return false;
         if (!init_pipelines(dev)) return false;
 
-        hidden_size    = (uint32_t)rcfg.i64("hidden_size", target_H);
+        const JVal* tcfg = (rcfg.get("text_config") && rcfg.get("text_config")->kind == JVal::Obj) ? rcfg.get("text_config") : &rcfg;
+        hidden_size    = (uint32_t)tcfg->i64("hidden_size", rcfg.i64("hidden_size", target_H));
         if (hidden_size != target_H) return false;
-        num_layers     = (uint32_t)rcfg.i64("num_hidden_layers", 5);
-        inter_size     = (uint32_t)rcfg.i64("intermediate_size", hidden_size * 3);
-        q_heads        = (uint32_t)rcfg.i64("num_attention_heads", 16);
-        kv_heads       = (uint32_t)rcfg.i64("num_key_value_heads", 2);
-        head_dim       = (uint32_t)rcfg.i64("head_dim", hidden_size / q_heads);
+        num_layers     = (uint32_t)tcfg->i64("num_hidden_layers", rcfg.i64("num_hidden_layers", 5));
+        inter_size     = (uint32_t)tcfg->i64("intermediate_size", rcfg.i64("intermediate_size", hidden_size * 3));
+        q_heads        = (uint32_t)tcfg->i64("num_attention_heads", rcfg.i64("num_attention_heads", 16));
+        kv_heads       = (uint32_t)tcfg->i64("num_key_value_heads", rcfg.i64("num_key_value_heads", 2));
+        head_dim       = (uint32_t)tcfg->i64("head_dim", rcfg.i64("head_dim", hidden_size / q_heads));
         vocab_size     = target_V;
-        sliding_window = (uint32_t)rcfg.i64("sliding_window", 2048);
-        rms_eps        = (float)rcfg.f64("rms_norm_eps", 1e-6);
-        rope_theta     = (float)rcfg.f64("rope_theta", 10000000.0);
-        block_size     = (uint32_t)rcfg.i64("block_size", 8);
-        bool has_is_causal = (rcfg.get("is_causal") && rcfg.get("is_causal")->kind == JVal::Bool);
-        is_causal = has_is_causal ? rcfg.boolean("is_causal", true) : true;
+        sliding_window = (uint32_t)tcfg->i64("sliding_window", rcfg.i64("sliding_window", 2048));
+        rms_eps        = (float)tcfg->f64("rms_norm_eps", rcfg.f64("rms_norm_eps", 1e-6));
+        rope_theta     = (float)tcfg->f64("rope_theta", rcfg.f64("rope_theta", 10000000.0));
+        if (const JVal* rp = tcfg->get("rope_parameters"); rp && rp->kind == JVal::Obj && rp->get("rope_theta")) {
+            rope_theta = (float)rp->f64("rope_theta", rope_theta);
+        }
+        block_size     = (uint32_t)rcfg.i64("block_size", tcfg->i64("block_size", 8));
+        bool has_is_causal = (tcfg->get("is_causal") && tcfg->get("is_causal")->kind == JVal::Bool) ||
+                             (rcfg.get("is_causal") && rcfg.get("is_causal")->kind == JVal::Bool);
+        is_causal = has_is_causal ? tcfg->boolean("is_causal", rcfg.boolean("is_causal", true)) : true;
         layer_causal.assign(num_layers, is_causal ? 1u : 0u);
         if (!has_is_causal) {
-            if (const JVal* lt = rcfg.get("layer_types"); lt && lt->kind == JVal::Arr) {
+            const JVal* lt = tcfg->get("layer_types") ? tcfg->get("layer_types") : rcfg.get("layer_types");
+            if (lt && lt->kind == JVal::Arr) {
                 for (uint32_t i = 0u; i < num_layers && i < lt->arr.size(); ++i) {
                     layer_causal[i] = (lt->arr[i].str == "sliding_attention") ? 1u : 0u;
                 }
@@ -1415,11 +1421,12 @@ struct BeMetalDFlash2Drafter {
         }
 
         const JVal* dc = rcfg.get("dflash_config");
+        if (!dc || dc->kind != JVal::Obj) dc = rcfg.get("dspark_config");
         if (dc && dc->kind == JVal::Obj) {
             block_size       = (uint32_t)dc->i64("block_size", block_size);
-            mask_token_id    = (int32_t)dc->i64("mask_token_id", mask_token_id);
-            conv_kernel_size = (uint32_t)dc->i64("conv_kernel_size", conv_kernel_size);
-            conv_group_size  = (uint32_t)dc->i64("conv_group_size", conv_group_size);
+            mask_token_id    = (int32_t)dc->i64("mask_token_id", dc->i64("noise_token_id", mask_token_id));
+            conv_kernel_size = (uint32_t)dc->i64("conv_kernel_size", 0);
+            conv_group_size  = (uint32_t)dc->i64("conv_group_size", 16);
             selector_rank    = (uint32_t)dc->i64("selector_rank", selector_rank);
             selector_top_k   = (uint32_t)dc->i64("selector_top_k", selector_top_k);
             output_mult      = (float)dc->f64("output_multiplier", 1.0);
@@ -1430,11 +1437,26 @@ struct BeMetalDFlash2Drafter {
                 target_layer_ids.clear();
                 for (const auto& x : tids->arr) target_layer_ids.push_back((uint32_t)llround(x.num));
             }
+        } else {
+            conv_kernel_size = 0u;
+            mask_token_id = (int32_t)rcfg.i64("mask_token_id", rcfg.i64("noise_token_id", tcfg->i64("mask_token_id", mask_token_id)));
+            if (const JVal* tids = rcfg.get("target_layer_ids"); tids && tids->kind == JVal::Arr) {
+                target_layer_ids.clear();
+                for (const auto& x : tids->arr) target_layer_ids.push_back((uint32_t)llround(x.num));
+            } else if (const JVal* tids2 = tcfg->get("target_layer_ids"); tids2 && tids2->kind == JVal::Arr) {
+                target_layer_ids.clear();
+                for (const auto& x : tids2->arr) target_layer_ids.push_back((uint32_t)llround(x.num));
+            }
         }
         if (target_layer_ids.empty()) return false;
+        /* Handle 1-based target_layer_ids (e.g. Inkling-2-Mini [5, 23, 41, 48] on 48 virtual layers!) */
+        uint32_t max_tid = 0u;
+        for (uint32_t tid_v : target_layer_ids) max_tid = std::max(max_tid, tid_v);
+        bool one_based_taps = (max_tid == target_L && target_L > 0u);
         tap_slot_by_layer.clear();
         for (uint32_t i = 0; i < target_layer_ids.size(); ++i) {
-            if (target_layer_ids[i] < target_L) tap_slot_by_layer[target_layer_ids[i]] = i;
+            uint32_t li_idx = one_based_taps ? (target_layer_ids[i] - 1u) : target_layer_ids[i];
+            if (li_idx < target_L) tap_slot_by_layer[li_idx] = i;
         }
 
         /* Index safetensors in ddir */
@@ -1545,18 +1567,24 @@ struct BeMetalDFlash2Drafter {
         };
         auto q8_bf16_mat = [&](MetalMatrix& m) { q_bf16_mat(m, 8u); };
 
-        load_mtl_matrix(dev, dts, "fc", hidden_size, n_taps * hidden_size, fc, wt, 0u, false);
+        /* Auto-detect tensor prefix (DFlash2 "", Qwen3DSpark "model."/"dspark.", DSparkMiniMax "language_model.model.dspark.") */
+        std::string pfx;
+        for (const char* cand : { "", "model.", "dspark.", "language_model.model.dspark." }) {
+            if (mtl_has_any(dts, std::string(cand) + "fc")) { pfx = cand; break; }
+        }
+        load_mtl_matrix(dev, dts, pfx + "fc", hidden_size, n_taps * hidden_size, fc, wt, 0u, false);
         if (quant_fc_q8) q8_bf16_mat(fc);
-        hidden_norm = load_vec_f32_mtl(dev, dts, "hidden_norm.weight", wt);
-        final_norm  = load_vec_f32_mtl(dev, dts, "norm.weight", wt);
+        hidden_norm = load_vec_f32_mtl(dev, dts, pfx + "hidden_norm.weight", wt);
+        final_norm  = load_vec_f32_mtl(dev, dts, pfx + "norm.weight", wt);
+        if (!final_norm) final_norm = load_vec_f32_mtl(dev, dts, pfx + "final_norm.weight", wt);
         if (!fc.w || !hidden_norm || !final_norm) return false;
 
-        if (mtl_has_any(dts, "candidate_selector.hidden_projection") &&
-            dts.count("candidate_selector.predecessor_codebook") &&
-            dts.count("candidate_selector.successor_codebook")) {
-            load_mtl_matrix(dev, dts, "candidate_selector.hidden_projection", selector_rank, hidden_size, sel_hidden_proj, wt, 0u, false);
-            pred_cb = load_mtl_buf_nocache(dev, dts.at("candidate_selector.predecessor_codebook"), wt);
-            succ_cb = load_mtl_buf_nocache(dev, dts.at("candidate_selector.successor_codebook"), wt);
+        if (mtl_has_any(dts, pfx + "candidate_selector.hidden_projection") &&
+            dts.count(pfx + "candidate_selector.predecessor_codebook") &&
+            dts.count(pfx + "candidate_selector.successor_codebook")) {
+            load_mtl_matrix(dev, dts, pfx + "candidate_selector.hidden_projection", selector_rank, hidden_size, sel_hidden_proj, wt, 0u, false);
+            pred_cb = load_mtl_buf_nocache(dev, dts.at(pfx + "candidate_selector.predecessor_codebook"), wt);
+            succ_cb = load_mtl_buf_nocache(dev, dts.at(pfx + "candidate_selector.successor_codebook"), wt);
             has_selector = (sel_hidden_proj.w && pred_cb && succ_cb);
         }
 
@@ -1566,7 +1594,8 @@ struct BeMetalDFlash2Drafter {
         layers.resize(num_layers);
         for (uint32_t li = 0u; li < num_layers; ++li) {
             auto& L = layers[li];
-            std::string lp = "layers." + std::to_string(li);
+            std::string lp = pfx + "layers." + std::to_string(li);
+            if (dts.count(lp + ".decoder_layer.input_layernorm.weight")) lp += ".decoder_layer";
             L.in_norm        = load_vec_f32_mtl(dev, dts, lp + ".input_layernorm.weight", wt);
             L.post_attn_norm = load_vec_f32_mtl(dev, dts, lp + ".post_attention_layernorm.weight", wt);
             L.q_norm         = load_vec_f32_mtl(dev, dts, lp + ".self_attn.q_norm.weight", wt);

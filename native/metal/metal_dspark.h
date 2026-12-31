@@ -96,11 +96,37 @@ struct BeMetalDSpark {
         std::string dd = draft_dir;
         if (dd.empty()) {
             std::string cand = model_dir + "/dspark";
-            if (FILE* f = fopen((cand + "/dspark.safetensors").c_str(), "rb")) { fclose(f); dd = cand; }
-            else if (FILE* f2 = fopen((cand + "/dspark_config.json").c_str(), "rb")) { fclose(f2); dd = cand; }
+            for (const char* probe : { "/dspark.safetensors", "/dspark_config.json", "/draft-manifest.json", "/config.json" }) {
+                if (FILE* f = fopen((cand + probe).c_str(), "rb")) { fclose(f); dd = cand; break; }
+            }
         }
         if (dd.empty()) return false;
-        /* Index dspark.safetensors (single-file or sharded) */
+        /* Parse draft-manifest.json (ERNIE-5.5 sharded), dspark_config.json, or config.json */
+        for (const char* cfg_fn : { "/draft-manifest.json", "/dspark_config.json", "/config.json" }) {
+            std::string cp = dd + cfg_fn;
+            if (FILE* cf = fopen(cp.c_str(), "rb")) {
+                fseek(cf, 0, SEEK_END); long csz = ftell(cf); fseek(cf, 0, SEEK_SET);
+                if (csz > 0 && csz < (16 << 20)) {
+                    std::string ct(csz, '\0');
+                    if (fread(ct.data(), 1, csz, cf) == (size_t)csz) {
+                        JVal cj; JParser cjp{ ct.data(), ct.size(), 0 };
+                        if (cjp.pval(cj)) {
+                            block_size = (uint32_t)cj.i64("block_size", block_size);
+                            noise_token_id = (int32_t)cj.i64("mask_token", cj.i64("noise_token_id", noise_token_id));
+                            num_experts = (uint32_t)cj.i64("experts", num_experts);
+                            const JVal* fids = cj.get("features") ? cj.get("features") : cj.get("target_layer_ids");
+                            if (fids && fids->kind == JVal::Arr && !fids->arr.empty()) {
+                                target_layer_ids.clear();
+                                for (const auto& x : fids->arr) target_layer_ids.push_back((uint32_t)llround(x.num));
+                            }
+                        }
+                    }
+                }
+                fclose(cf);
+                break;
+            }
+        }
+        /* Index dspark.safetensors (single-file or sharded draft-layer-*.safetensors / model-dspark-*.safetensors) */
         auto idx_sf = [&](const std::string& sp) {
             FILE* f = fopen(sp.c_str(), "rb");
             if (!f) return;
@@ -134,16 +160,23 @@ struct BeMetalDSpark {
             closedir(dp);
         }
         if (dts.empty()) return false;
-        /* Count dspark.layers.0..N */
+        /* Count layers across DSpark schemas: dspark.layers, language_model.model.dspark.layers, model.layers, layers */
         uint32_t nl = 0;
-        while (mtl_has_any(dts, "dspark.layers." + std::to_string(nl) + ".input_layernorm") ||
-               mtl_has_any(dts, "dspark.layers." + std::to_string(nl) + ".self_attn.q_a_proj") ||
-               mtl_has_any(dts, "dspark.layers." + std::to_string(nl) + ".attention.q_a_proj")) ++nl;
+        for (const char* pfx : { "dspark.layers.", "language_model.model.dspark.layers.", "model.layers.", "layers." }) {
+            uint32_t cnt = 0;
+            while (mtl_has_any(dts, std::string(pfx) + std::to_string(cnt) + ".input_layernorm") ||
+                   mtl_has_any(dts, std::string(pfx) + std::to_string(cnt) + ".decoder_layer.input_layernorm") ||
+                   mtl_has_any(dts, std::string(pfx) + std::to_string(cnt) + ".self_attn.q_a_proj") ||
+                   mtl_has_any(dts, std::string(pfx) + std::to_string(cnt) + ".self_attn.q_proj") ||
+                   mtl_has_any(dts, std::string(pfx) + std::to_string(cnt) + ".attention.q_a_proj") ||
+                   mtl_has_any(dts, std::string(pfx) + std::to_string(cnt) + ".block_sparse_moe.gate")) ++cnt;
+            if (cnt > nl) nl = cnt;
+        }
         if (nl == 0u) return false;
         layers.resize(nl);
         loaded = true;
-        printf("METAL_DSPARK_INDEXED dir=%s tensors=%zu layers=%u block=%u markov_rank=%u\n",
-               dd.c_str(), dts.size(), nl, block_size, markov_rank);
+        printf("METAL_DSPARK_INDEXED dir=%s tensors=%zu layers=%u block=%u markov_rank=%u taps=%zu\n",
+               dd.c_str(), dts.size(), nl, block_size, markov_rank, target_layer_ids.size());
         return true;
     }
 };
