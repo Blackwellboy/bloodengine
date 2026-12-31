@@ -5894,6 +5894,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             if (gemma3_period > 1) config_hash ^= 8u; // Older snapshots used global attention throughout.
             const JVal* lth_arr = cfg->get("layer_rope_theta");
             const uint32_t moe_inter = static_cast<uint32_t>(cfg->get_i64("moe_intermediate_size", e->info.intermediate_size));
+            // Older Phi-3 snapshots used global attention throughout.
+            if (mt == "phi3" && (!lt_arr || lt_arr->kind == JVal::JNull) && swa_win > 0 && swa_win <= UINT32_MAX) config_hash ^= 16u;
 
             e->layers.resize(e->info.num_layers);
             for (uint32_t li = 0; li < e->info.num_layers; ++li) {
@@ -5931,7 +5933,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                     L.window = static_cast<uint32_t>(gemma2_window);
                 }
 
-                if ((mt == "mistral" || mt == "mixtral") && (!lt_arr || lt_arr->kind == JVal::JNull) &&
+                if ((mt == "mistral" || mt == "mixtral" || mt == "phi3") && (!lt_arr || lt_arr->kind == JVal::JNull) &&
                     L.kind == LAYER_ATTN && swa_win > 0 && swa_win <= UINT32_MAX) {
                     L.is_sliding = true;
                     L.window = static_cast<uint32_t>(swa_win);

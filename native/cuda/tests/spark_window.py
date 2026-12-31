@@ -28,3 +28,6 @@ with TemporaryDirectory() as directory:
     check("qwen2", 4096, [0, 0])
     check("mistral", 4096, [4096, 4096])
     check("mixtral", 137, [137, 137])
+    check("phi3", 137, [137, 137])
+    check("phi3", 0, [0, 0])
+    check("phi3", 137, [0, 0], layer_types=["full_attention"] * 2)
