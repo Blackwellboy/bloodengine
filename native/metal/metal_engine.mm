@@ -4844,6 +4844,32 @@ struct MetalFdCache {
 };
 static MetalFdCache g_mtl_fds;
 
+/* Names the exact model for saved prompts: its settings plus path, size and time of every weight file. The first number is
+ * the version: raise it when a change to the engine makes older saved prompts wrong. 0 = a file can't be read, don't save. */
+static uint64_t mtl_model_key(const std::string& mt, const std::string& model_dir, bool is_gguf,
+                              const std::unordered_map<std::string, TensorInfo>& ts) {
+    std::string id = "2|" + mt;
+    if (!is_gguf) {
+        for (const char* name : { "/config.json", "/jang_config.json", "/hadamard.json" }) {
+            id += "|";
+            if (FILE* f = fopen((model_dir + name).c_str(), "rb")) {
+                char buf[4096]; size_t n;
+                while ((n = fread(buf, 1, sizeof(buf), f)) > 0) id.append(buf, n);
+                fclose(f);
+            }
+        }
+    }
+    std::map<std::string, bool> files;
+    for (const auto& kv : ts) files[kv.second.file] = true;
+    for (const auto& kv : files) {
+        struct stat st{};
+        if (stat(kv.first.c_str(), &st) != 0) return 0;
+        id += "|" + kv.first + "|" + std::to_string((long long)st.st_size) + "|" + std::to_string((long long)st.st_mtimespec.tv_sec) +
+              "." + std::to_string((long long)st.st_mtimespec.tv_nsec) + "|" + std::to_string((unsigned long long)st.st_ino);
+    }
+    return files.empty() ? 0 : be_ssd_fnv1a_64(id.data(), id.size());
+}
+
 /* Zero-copy pread + F_NOCACHE directly into MTLBuffer(StorageModeShared)! */
 static id<MTLBuffer> load_mtl_buf_nocache(id<MTLDevice> dev, const TensorInfo& t, uint64_t& tot_bytes) {
     if (t.len == 0) return nil;
@@ -15188,11 +15214,11 @@ kernel void be_m5_qmm_nax_64x64(
             }
         };
 
-        if (!ssd_cache_dir.empty() && prompt.size() > 1) {
+        const uint64_t h0 = ssd_cache_dir.empty() ? 0ULL : mtl_model_key(mt, model_dir, is_gguf, ts);
+        if (h0 && prompt.size() > 1) {
             uint64_t b_bytes = (uint64_t)ssd_cache_mb << 20;
             if (be_ssd_cache_init(&scache, ssd_cache_dir.c_str(), b_bytes, 256u, direct_io ? 1u : 0u) == 0) {
                 has_scache = true;
-                uint64_t h0 = be_ssd_fnv1a_64(mt.c_str(), mt.size());
                 pfx_key = h0 ^ be_ssd_fnv1a_64(prompt.data(), (prompt.size() - 1) * 4);
                 parent_key = (prompt.size() > 4) ? (h0 ^ be_ssd_fnv1a_64(prompt.data(), ((prompt.size() - 1) / 2) * 4)) : 0ULL;
                 uint32_t n_attn = 0;
