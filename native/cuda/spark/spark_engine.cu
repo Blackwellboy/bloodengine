@@ -489,12 +489,14 @@ struct TensorStore {
         return owner;
     }
 
-    // A plain float weight takes a bias. Scales and the like beside it are left over from another form.
+    // Scales beside a plain float weight are left over from another form, and so are signs that came with them.
     bool fits_weight(const std::string& tensor) const {
-        const std::string owner = owner_of(tensor);
+        const std::string owner = owner_of(tensor), scales = owner + ".scales";
         const TensorEntry* weight = get(owner + ".weight");
-        return !weight || tensor == owner + ".bias" ||
-               (weight->dtype != "F32" && weight->dtype != "F16" && weight->dtype != "BF16");
+        if (!weight || (weight->dtype != "F32" && weight->dtype != "F16" && weight->dtype != "BF16")) return true;
+        if (tensor == owner + ".signs")
+            return std::none_of(unindexed.begin(), unindexed.end(), [&](const auto& files) { return files.count(scales); });
+        return tensor != scales && tensor != owner + ".biases" && tensor.compare(0, owner.size() + 8, owner + ".weight.");
     }
 
     static void report_unindexed(const std::map<std::string, TensorEntry>& found) {

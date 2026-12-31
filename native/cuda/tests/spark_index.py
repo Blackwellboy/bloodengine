@@ -222,6 +222,28 @@ def test_scales(tmp):
             assert result.stdout == want, (list(left_out), list(other), want, result.stdout, result.stderr)
 
 
+def test_router_bias(tmp):
+    """A router's expert bias in a file that the index leaves out must load. It has its own name."""
+    build_loader(tmp, "const auto& l = e->layers.at(0); printf(\"%d %g\", l.is_moe, l.d_expert_bias ? *l.d_expert_bias : -1);")
+    cfg, weights = dense()
+    cfg.update(model_type="glm4_moe", num_experts=3, num_experts_per_tok=1, scoring_func="sigmoid")
+    (tmp / "config.json").write_text(json.dumps(cfg))
+    mlp = "model.layers.0.mlp."
+    weights = {k: v for k, v in weights.items() if not k.startswith(mlp)}
+    weights[mlp + "gate.weight"] = [3, 32]
+    for i in range(3):
+        for name, dims in (("gate_proj", [317, 32]), ("up_proj", [317, 32]), ("down_proj", [32, 317])):
+            weights[f"{mlp}experts.{i}.{name}.weight"] = dims
+    first, second = "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"
+    for left_out in ({}, {mlp + "gate.weight": [3, 32]}):
+        listed = {k: v for k, v in weights.items() if k not in left_out}
+        shard(tmp / first, listed)
+        shard(tmp / second, {**left_out, mlp + "gate.e_score_correction_bias": [3]}, 0.75)
+        (tmp / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map={k: first for k in listed})))
+        for result in load(tmp, tmp):
+            assert result.stdout == "1 0.75", (list(left_out), result.stdout, result.stderr)
+
+
 def test_other_parts(tmp):
     """The index leaves out the embeddings of a BERT model, or the vision part of a language model."""
     build_loader(tmp, """
@@ -266,3 +288,5 @@ with TemporaryDirectory() as directory:
     test_left_out(Path(directory))
 with TemporaryDirectory() as directory:
     test_scales(Path(directory))
+with TemporaryDirectory() as directory:
+    test_router_bias(Path(directory))
