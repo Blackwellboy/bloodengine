@@ -32,3 +32,12 @@ with TemporaryDirectory() as directory:
         shard(tmp / "model.safetensors", weights, value=values)
         for result in load(tmp, tmp):
             assert list(map(float, result.stdout.split())) == expected, (block, result.stdout, expected)
+    # Converted experts in the index, and an old file that still has the original names.
+    old = tmp / "old.safetensors"
+    (tmp / "model.safetensors.index.json").write_text(json.dumps(dict(weight_map={k: "model.safetensors" for k in weights})))
+    block = "model.layers.0.block_sparse_moe."
+    names = [f"{block}experts.{expert}.{name}.weight" for expert in range(2) for name in ("w1", "w2", "w3")]
+    for left in ([block + "gate.weight"], [block + "gate.weight", *names]):
+        shard(old, {k: [2, 32] if "gate" in k else [32, 317] if "w2" in k else [317, 32] for k in left}, value=9)
+        for result in load(tmp, tmp):
+            assert list(map(float, result.stdout.split())) == expected, (left, result.stdout, expected)
