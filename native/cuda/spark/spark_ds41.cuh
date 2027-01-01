@@ -5757,7 +5757,7 @@ __global__ __launch_bounds__(128, 4) void k_ds41_csa2_score_topk512_mxfp4(
     DS41_PDL_TAIL();
 }
 
-/* Blocks per word for the key search, by the number of keys (timed on a GB10, 1 Jan 2027). */
+/* Blocks per word for the key search, by the number of keys */
 inline int ds41_index_splits(int keys) noexcept {
     if (keys <= kIndexTopK) return 1;
     if (keys <= 2048)       return 4;
