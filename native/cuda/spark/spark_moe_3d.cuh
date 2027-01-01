@@ -50,6 +50,7 @@
 #include "../common/be_quant_math.cuh"
 #include "../../common/be_gguf_iq_grids.h"
 #include "spark_compact_scales_l2_moe.cuh"
+#include "spark_kimi31_situ.cuh"
 
 namespace bloodengine::spark::moe3d {
 
@@ -81,6 +82,13 @@ enum Moe3DActKind : uint32_t {
     ACT_GEGLU            = 1, /* gelu_tanh(g) * u */
     ACT_PRESILU_CLAMP10  = 2, /* Hy4.1 / DS4.1: g=min(g, limit), u=clamp(u, -limit, limit), silu(g)*u */
     ACT_POSTSILU_CLAMP10 = 3, /* Ling-3.3 L64..71: min(silu(g), limit) * clamp(u, -limit, limit) */
+    ACT_SITU             = 4, /* Kimi K3.1 experts */
+};
+
+/* Specialize only the gate/up paths. Other models still pass a single
+ * float clamp and run the original activation without a SiTU branch. */
+struct Moe3DSitu {
+    float beta, linear_beta;
 };
 
 struct Moe3DProj {
@@ -707,6 +715,14 @@ static __device__ __forceinline__ float moe3d_apply_act(
     return s * u;
 }
 
+static __device__ __forceinline__ float moe3d_apply_act(
+    float g, float u, uint32_t /*act_kind*/, Moe3DSitu situ)
+{
+    const float inv_linear = situ.linear_beta > 0.0f ? 1.0f / situ.linear_beta : 0.0f;
+    return bloodengine::spark::kimi31::k31_situ_f32(
+        g, u, situ.beta, 1.0f / situ.beta, situ.linear_beta, inv_linear);
+}
+
 static __device__ __forceinline__ void moe3d_store_bf16x4(
     __nv_bfloat16* __restrict__ dst_row, uint32_t base, uint32_t K,
     float v0, float v1, float v2, float v3)
@@ -852,16 +868,16 @@ static __device__ __forceinline__ void moe3d_save_gv_c(float* gv_smem, const Moe
     if constexpr (C > 7) gv_smem[7] = gv.v7;
 }
 
-template <int C>
+template <int C, class ActParams>
 static __device__ __forceinline__ void moe3d_store_gu_act_c(
     float* __restrict__ act_out, const uint16_t* s_slots, uint32_t s0, uint32_t cnt,
     uint32_t N, uint32_t row, const float* gv_smem, const Moe3DAcc<C>& uv,
-    uint32_t act_kind, float clamp_limit)
+    uint32_t act_kind, ActParams act_params)
 {
     #define ST_GU(IDX, VFIELD, OFIELD) \
         if (s0 + (IDX) < cnt) { \
             const uint32_t ms = s_slots[s0 + (IDX)]; \
-            act_out[static_cast<size_t>(ms) * N + row] = moe3d_apply_act(gv_smem[(IDX)], uv.VFIELD, act_kind, clamp_limit); \
+            act_out[static_cast<size_t>(ms) * N + row] = moe3d_apply_act(gv_smem[(IDX)], uv.VFIELD, act_kind, act_params); \
         }
     MOE3D_APPLY_C(C, ST_GU);
     #undef ST_GU
@@ -2014,11 +2030,11 @@ static __device__ __forceinline__ Moe3DAcc<C> moe3d_nvfp4_smem_run(
 }
 
 /* Fused Gate+Up NVFP4 sharing s_x[C][16][36] ONCE per k0 chunk (16 rows share SMEM x!) */
-template <int C>
+template <int C, class ActParams>
 static __device__ __forceinline__ void moe3d_nvfp4_gu_smem_run(
     const Moe3DProj& gate, const Moe3DProj& up, uint32_t local_e, uint32_t row, uint32_t hw_lane, uint32_t tid,
     const float* __restrict__ x_base, const uint16_t* s_slots, uint32_t s0, uint32_t cnt,
-    uint32_t top_k, float* __restrict__ act_out, uint32_t act_kind, float clamp_limit,
+    uint32_t top_k, float* __restrict__ act_out, uint32_t act_kind, ActParams act_params,
     float (&s_x)[8][16][36], const float (&s_e2m1)[16], const float (&s_ue4m3)[128])
 {
     const uint32_t bpr  = (gate.K + 1u) >> 1u;
@@ -2075,7 +2091,7 @@ static __device__ __forceinline__ void moe3d_nvfp4_gu_smem_run(
                 const float uv = moe3d_hw16_reduce_sum(au.VFIELD) * ig_u; \
                 if (hw_lane == 0u && s0 + (IDX) < cnt) { \
                     const uint32_t ms = s_slots[s0 + (IDX)]; \
-                    act_out[static_cast<size_t>(ms) * gate.N + row] = moe3d_apply_act(gv, uv, act_kind, clamp_limit); \
+                    act_out[static_cast<size_t>(ms) * gate.N + row] = moe3d_apply_act(gv, uv, act_kind, act_params); \
                 } \
             }
         MOE3D_APPLY_C(C, NVF_GUST);
@@ -2083,13 +2099,14 @@ static __device__ __forceinline__ void moe3d_nvfp4_gu_smem_run(
     }
 }
 
+template <class ActParams>
 static __global__ __launch_bounds__(256, 2) void k_moe3d_gu_coop_nvfp4(
     Moe3DProj gate, Moe3DProj up,
     const Moe3DUniqueExp* __restrict__ d_uniq, const uint32_t* __restrict__ d_n_uniq,
     const int32_t*        __restrict__ top_ids,
     const float*          __restrict__ x_orig,
     float*                __restrict__ act_out,
-    uint32_t top_k, uint32_t act_kind, float clamp_limit, uint32_t ep_start, uint32_t ep_end)
+    uint32_t top_k, uint32_t act_kind, ActParams act_params, uint32_t ep_start, uint32_t ep_end)
 {
     BE_PDL_ENTRY();
     __shared__ __align__(16) float s_x[8][16][36];
@@ -2136,13 +2153,13 @@ static __global__ __launch_bounds__(256, 2) void k_moe3d_gu_coop_nvfp4(
         for (uint32_t s0 = 0u; s0 < cnt; s0 += 8u) {
             const uint32_t rem = min(8u, cnt - s0);
             if (rem == 1u) {
-                moe3d_nvfp4_gu_smem_run<1>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, clamp_limit, s_x, s_e2m1, s_ue4m3);
+                moe3d_nvfp4_gu_smem_run<1>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, act_params, s_x, s_e2m1, s_ue4m3);
             } else if (rem == 2u) {
-                moe3d_nvfp4_gu_smem_run<2>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, clamp_limit, s_x, s_e2m1, s_ue4m3);
+                moe3d_nvfp4_gu_smem_run<2>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, act_params, s_x, s_e2m1, s_ue4m3);
             } else if (rem <= 4u) {
-                moe3d_nvfp4_gu_smem_run<4>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, clamp_limit, s_x, s_e2m1, s_ue4m3);
+                moe3d_nvfp4_gu_smem_run<4>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, act_params, s_x, s_e2m1, s_ue4m3);
             } else {
-                moe3d_nvfp4_gu_smem_run<8>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, clamp_limit, s_x, s_e2m1, s_ue4m3);
+                moe3d_nvfp4_gu_smem_run<8>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, act_params, s_x, s_e2m1, s_ue4m3);
             }
         }
     }
@@ -2283,11 +2300,11 @@ static __device__ __forceinline__ Moe3DAcc<C> moe3d_mxfp8_smem_run(
     return res;
 }
 
-template <int C>
+template <int C, class ActParams>
 static __device__ __forceinline__ void moe3d_mxfp8_gu_smem_run(
     const Moe3DProj& gate, const Moe3DProj& up, uint32_t local_e, uint32_t row, uint32_t hw_lane, uint32_t tid,
     const float* __restrict__ x_base, const uint16_t* s_slots, uint32_t s0, uint32_t cnt,
-    uint32_t top_k, float* __restrict__ act_out, uint32_t act_kind, float clamp_limit,
+    uint32_t top_k, float* __restrict__ act_out, uint32_t act_kind, ActParams act_params,
     float (&s_x)[8][16][36])
 {
     const uint32_t gpr     = (gate.K + 31u) >> 5u;
@@ -2369,7 +2386,7 @@ static __device__ __forceinline__ void moe3d_mxfp8_gu_smem_run(
                 const float uv = moe3d_hw16_reduce_sum(au.VFIELD); \
                 if (hw_lane == 0u && s0 + (IDX) < cnt) { \
                     const uint32_t ms = s_slots[s0 + (IDX)]; \
-                    act_out[static_cast<size_t>(ms) * gate.N + row] = moe3d_apply_act(gv, uv, act_kind, clamp_limit); \
+                    act_out[static_cast<size_t>(ms) * gate.N + row] = moe3d_apply_act(gv, uv, act_kind, act_params); \
                 } \
             }
         MOE3D_APPLY_C(C, MX8_GUST);
@@ -2377,13 +2394,14 @@ static __device__ __forceinline__ void moe3d_mxfp8_gu_smem_run(
     }
 }
 
+template <class ActParams>
 static __global__ __launch_bounds__(256, 2) void k_moe3d_gu_coop_mxfp8(
     Moe3DProj gate, Moe3DProj up,
     const Moe3DUniqueExp* __restrict__ d_uniq, const uint32_t* __restrict__ d_n_uniq,
     const int32_t*        __restrict__ top_ids,
     const float*          __restrict__ x_orig,
     float*                __restrict__ act_out,
-    uint32_t top_k, uint32_t act_kind, float clamp_limit, uint32_t ep_start, uint32_t ep_end)
+    uint32_t top_k, uint32_t act_kind, ActParams act_params, uint32_t ep_start, uint32_t ep_end)
 {
     BE_PDL_ENTRY();
     __shared__ __align__(16) float s_x[8][16][36];
@@ -2425,13 +2443,13 @@ static __global__ __launch_bounds__(256, 2) void k_moe3d_gu_coop_mxfp8(
         for (uint32_t s0 = 0u; s0 < cnt; s0 += 8u) {
             const uint32_t rem = min(8u, cnt - s0);
             if (rem == 1u) {
-                moe3d_mxfp8_gu_smem_run<1>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, clamp_limit, s_x);
+                moe3d_mxfp8_gu_smem_run<1>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, act_params, s_x);
             } else if (rem == 2u) {
-                moe3d_mxfp8_gu_smem_run<2>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, clamp_limit, s_x);
+                moe3d_mxfp8_gu_smem_run<2>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, act_params, s_x);
             } else if (rem <= 4u) {
-                moe3d_mxfp8_gu_smem_run<4>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, clamp_limit, s_x);
+                moe3d_mxfp8_gu_smem_run<4>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, act_params, s_x);
             } else {
-                moe3d_mxfp8_gu_smem_run<8>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, clamp_limit, s_x);
+                moe3d_mxfp8_gu_smem_run<8>(gate, up, local_e, row, hw_lane, tid, x_orig, s_slots, s0, cnt, top_k, act_out, act_kind, act_params, s_x);
             }
         }
     }
@@ -2582,7 +2600,7 @@ static __global__ __launch_bounds__(256, 4) void k_moe3d_combine_slots_m16_nslab
 }
 
 /* --- 6b. Cooperative M=1..16 AFFINE DP4A Q8-g64 (128 threads = 8 rows/CTA, 4 CTAs/SM, 0 spills, 0-ULP!) --- */
-template <int BITS>
+template <int BITS, class ActParams>
 static __global__ __launch_bounds__(128, (BITS == 4 ? 3 : 4)) void k_moe3d_gu_coop_affine_dp4a(
     Moe3DProj gate, Moe3DProj up,
     const Moe3DUniqueExp* __restrict__ d_uniq, const uint32_t* __restrict__ d_n_uniq,
@@ -2591,7 +2609,7 @@ static __global__ __launch_bounds__(128, (BITS == 4 ? 3 : 4)) void k_moe3d_gu_co
     const float*          __restrict__ x_sc,
     const float*          __restrict__ x_sum32,
     float*                __restrict__ act_out,
-    uint32_t top_k, uint32_t act_kind, float clamp_limit, uint32_t ep_start, uint32_t ep_end)
+    uint32_t top_k, uint32_t act_kind, ActParams act_params, uint32_t ep_start, uint32_t ep_end)
 {
     BE_PDL_ENTRY();
     __shared__ uint16_t s_slots[16];
@@ -2626,22 +2644,22 @@ static __global__ __launch_bounds__(128, (BITS == 4 ? 3 : 4)) void k_moe3d_gu_co
                         const auto gv = moe3d_dot_aff_q8_direct_multi<1, BITS>(gate, erow_g, hw_lane, x_q8, x_sc, x_sum32, s_rows, s0, cnt);
                         if (hw_lane == 0u) moe3d_save_gv_c<1>(s_gv[hw], gv);
                         const auto uv = moe3d_dot_aff_q8_direct_multi<1, BITS>(up,   erow_u, hw_lane, x_q8, x_sc, x_sum32, s_rows, s0, cnt);
-                        if (hw_lane == 0u) moe3d_store_gu_act_c<1>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[hw], uv, act_kind, clamp_limit);
+                        if (hw_lane == 0u) moe3d_store_gu_act_c<1>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[hw], uv, act_kind, act_params);
                     } else if (rem == 2u) {
                         const auto gv = moe3d_dot_aff_q8_direct_multi<2, BITS>(gate, erow_g, hw_lane, x_q8, x_sc, x_sum32, s_rows, s0, cnt);
                         if (hw_lane == 0u) moe3d_save_gv_c<2>(s_gv[hw], gv);
                         const auto uv = moe3d_dot_aff_q8_direct_multi<2, BITS>(up,   erow_u, hw_lane, x_q8, x_sc, x_sum32, s_rows, s0, cnt);
-                        if (hw_lane == 0u) moe3d_store_gu_act_c<2>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[hw], uv, act_kind, clamp_limit);
+                        if (hw_lane == 0u) moe3d_store_gu_act_c<2>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[hw], uv, act_kind, act_params);
                     } else if (BITS == 8 || rem <= 4u) {
                         const auto gv = moe3d_dot_aff_q8_direct_multi<4, BITS>(gate, erow_g, hw_lane, x_q8, x_sc, x_sum32, s_rows, s0, cnt);
                         if (hw_lane == 0u) moe3d_save_gv_c<4>(s_gv[hw], gv);
                         const auto uv = moe3d_dot_aff_q8_direct_multi<4, BITS>(up,   erow_u, hw_lane, x_q8, x_sc, x_sum32, s_rows, s0, cnt);
-                        if (hw_lane == 0u) moe3d_store_gu_act_c<4>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[hw], uv, act_kind, clamp_limit);
+                        if (hw_lane == 0u) moe3d_store_gu_act_c<4>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[hw], uv, act_kind, act_params);
                     } else if constexpr (BITS != 8) {
                         const auto gv = moe3d_dot_aff_q8_direct_multi<8, BITS>(gate, erow_g, hw_lane, x_q8, x_sc, x_sum32, s_rows, s0, cnt);
                         if (hw_lane == 0u) moe3d_save_gv_c<8>(s_gv[hw], gv);
                         const auto uv = moe3d_dot_aff_q8_direct_multi<8, BITS>(up,   erow_u, hw_lane, x_q8, x_sc, x_sum32, s_rows, s0, cnt);
-                        if (hw_lane == 0u) moe3d_store_gu_act_c<8>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[hw], uv, act_kind, clamp_limit);
+                        if (hw_lane == 0u) moe3d_store_gu_act_c<8>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[hw], uv, act_kind, act_params);
                     }
                 }
             }
@@ -2662,7 +2680,7 @@ static __global__ __launch_bounds__(128, (BITS == 4 ? 3 : 4)) void k_moe3d_gu_co
                     const size_t erow_u = static_cast<size_t>(local_e) * up.eff_stride_n()   + up.row_offset   + row;
                     const float gv = moe3d_dot_aff_q8_direct_multi<1, BITS>(gate, erow_g, hw_lane, x_q8, x_sc, x_sum32, s_rows, 0u, 1u).v0;
                     const float uv = moe3d_dot_aff_q8_direct_multi<1, BITS>(up,   erow_u, hw_lane, x_q8, x_sc, x_sum32, s_rows, 0u, 1u).v0;
-                    if (hw_lane == 0u) act_out[static_cast<size_t>(u) * gate.N + row] = moe3d_apply_act(gv, uv, act_kind, clamp_limit);
+                    if (hw_lane == 0u) act_out[static_cast<size_t>(u) * gate.N + row] = moe3d_apply_act(gv, uv, act_kind, act_params);
                 }
             }
         }
@@ -2742,6 +2760,7 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_down_coop_affine_dp4a(
 }
 
 /* --- 6c. Cooperative M=1..16 JANGT (128 threads = 4 rows/CTA, 4 CTAs/SM, direct-L1 C=1..8, 0 spills, 0-ULP!) --- */
+template <class ActParams>
 static __global__ __launch_bounds__(128, 4) void k_moe3d_gu_coop_jangt(
     Moe3DProj gate, Moe3DProj up,
     const Moe3DUniqueExp* __restrict__ d_uniq, const uint32_t* __restrict__ d_n_uniq,
@@ -2750,7 +2769,7 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_gu_coop_jangt(
     const float*          __restrict__ x_rot_g,
     const float*          __restrict__ x_rot_u,
     float*                __restrict__ act_out,
-    uint32_t top_k, uint32_t act_kind, float clamp_limit, uint32_t ep_start, uint32_t ep_end)
+    uint32_t top_k, uint32_t act_kind, ActParams act_params, uint32_t ep_start, uint32_t ep_end)
 {
     BE_PDL_ENTRY();
     __shared__ uint16_t s_slots[16];
@@ -2804,16 +2823,16 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_gu_coop_jangt(
                         const uint32_t rem = min(8u, cnt - s0);
                         if (rem == 1u) {
                             const auto uv = moe3d_dot_jangt_direct_multi<1>(up, local_e, erow_u, lane, x_orig, xru_f, s_orig_rows, s_slots, s0, cnt);
-                            if (lane == 0u) moe3d_store_gu_act_c<1>(act_out, s_slots, s0, cnt, gate.N, row, &s_gv[warp][s0], uv, act_kind, clamp_limit);
+                            if (lane == 0u) moe3d_store_gu_act_c<1>(act_out, s_slots, s0, cnt, gate.N, row, &s_gv[warp][s0], uv, act_kind, act_params);
                         } else if (rem == 2u) {
                             const auto uv = moe3d_dot_jangt_direct_multi<2>(up, local_e, erow_u, lane, x_orig, xru_f, s_orig_rows, s_slots, s0, cnt);
-                            if (lane == 0u) moe3d_store_gu_act_c<2>(act_out, s_slots, s0, cnt, gate.N, row, &s_gv[warp][s0], uv, act_kind, clamp_limit);
+                            if (lane == 0u) moe3d_store_gu_act_c<2>(act_out, s_slots, s0, cnt, gate.N, row, &s_gv[warp][s0], uv, act_kind, act_params);
                         } else if (rem <= 4u) {
                             const auto uv = moe3d_dot_jangt_direct_multi<4>(up, local_e, erow_u, lane, x_orig, xru_f, s_orig_rows, s_slots, s0, cnt);
-                            if (lane == 0u) moe3d_store_gu_act_c<4>(act_out, s_slots, s0, cnt, gate.N, row, &s_gv[warp][s0], uv, act_kind, clamp_limit);
+                            if (lane == 0u) moe3d_store_gu_act_c<4>(act_out, s_slots, s0, cnt, gate.N, row, &s_gv[warp][s0], uv, act_kind, act_params);
                         } else {
                             const auto uv = moe3d_dot_jangt_direct_multi<8>(up, local_e, erow_u, lane, x_orig, xru_f, s_orig_rows, s_slots, s0, cnt);
-                            if (lane == 0u) moe3d_store_gu_act_c<8>(act_out, s_slots, s0, cnt, gate.N, row, &s_gv[warp][s0], uv, act_kind, clamp_limit);
+                            if (lane == 0u) moe3d_store_gu_act_c<8>(act_out, s_slots, s0, cnt, gate.N, row, &s_gv[warp][s0], uv, act_kind, act_params);
                         }
                     }
                 } else {
@@ -2825,7 +2844,7 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_gu_coop_jangt(
                         const auto gv = moe3d_dot_jangt_generic_multi<1>(gate, local_e, erow_g, x_orig, xo, x_rot_g, xr, lane);
                         if (lane == 0u) moe3d_save_gv_c<1>(&s_gv[warp][0], gv);
                         const auto uv = moe3d_dot_jangt_generic_multi<1>(up,   local_e, erow_u, x_orig, xo, xru,     xr, lane);
-                        if (lane == 0u) moe3d_store_gu_act_c<1>(act_out, s_slots, s0, cnt, gate.N, row, &s_gv[warp][0], uv, act_kind, clamp_limit);
+                        if (lane == 0u) moe3d_store_gu_act_c<1>(act_out, s_slots, s0, cnt, gate.N, row, &s_gv[warp][0], uv, act_kind, act_params);
                     }
                 }
             }
@@ -2853,7 +2872,7 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_gu_coop_jangt(
                         gv = moe3d_dot_jangt_generic_multi<1>(gate, local_e, erow_g, x_orig, xo, x_rot_g, xr, lane).v0;
                         uv = moe3d_dot_jangt_generic_multi<1>(up,   local_e, erow_u, x_orig, xo, xru,     xr, lane).v0;
                     }
-                    if (lane == 0u) act_out[static_cast<size_t>(u) * gate.N + row] = moe3d_apply_act(gv, uv, act_kind, clamp_limit);
+                    if (lane == 0u) act_out[static_cast<size_t>(u) * gate.N + row] = moe3d_apply_act(gv, uv, act_kind, act_params);
                 }
             }
         }
@@ -2946,6 +2965,7 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_down_coop_jangt(
 }
 
 /* --- 6d. Cooperative M=1..16 JANGH2 (128 threads = 4 rows/CTA, 4 CTAs/SM, direct-L1 C=1..8, 0 spills, 0-ULP!) --- */
+template <class ActParams>
 static __global__ __launch_bounds__(128, 4) void k_moe3d_gu_coop_jangh2(
     Moe3DProj gate, Moe3DProj up,
     const Moe3DUniqueExp* __restrict__ d_uniq, const uint32_t* __restrict__ d_n_uniq,
@@ -2953,7 +2973,7 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_gu_coop_jangh2(
     const float*          __restrict__ x_rot_g,
     const float*          __restrict__ x_rot_u,
     float*                __restrict__ act_out,
-    uint32_t top_k, uint32_t act_kind, float clamp_limit, uint32_t ep_start, uint32_t ep_end)
+    uint32_t top_k, uint32_t act_kind, ActParams act_params, uint32_t ep_start, uint32_t ep_end)
 {
     BE_PDL_ENTRY();
     __shared__ uint16_t s_slots[16];
@@ -2992,22 +3012,22 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_gu_coop_jangh2(
                             const auto gv = moe3d_dot_jangh2_2b_direct_multi<1>(gate, erow_g, lane, x_rot_g, s_rows, s0, cnt);
                             if (lane == 0u) moe3d_save_gv_c<1>(s_gv[warp], gv);
                             const auto uv = moe3d_dot_jangh2_2b_direct_multi<1>(up,   erow_u, lane, xru,     s_rows, s0, cnt);
-                            if (lane == 0u) moe3d_store_gu_act_c<1>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[warp], uv, act_kind, clamp_limit);
+                            if (lane == 0u) moe3d_store_gu_act_c<1>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[warp], uv, act_kind, act_params);
                         } else if (rem == 2u) {
                             const auto gv = moe3d_dot_jangh2_2b_direct_multi<2>(gate, erow_g, lane, x_rot_g, s_rows, s0, cnt);
                             if (lane == 0u) moe3d_save_gv_c<2>(s_gv[warp], gv);
                             const auto uv = moe3d_dot_jangh2_2b_direct_multi<2>(up,   erow_u, lane, xru,     s_rows, s0, cnt);
-                            if (lane == 0u) moe3d_store_gu_act_c<2>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[warp], uv, act_kind, clamp_limit);
+                            if (lane == 0u) moe3d_store_gu_act_c<2>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[warp], uv, act_kind, act_params);
                         } else if (rem <= 4u) {
                             const auto gv = moe3d_dot_jangh2_2b_direct_multi<4>(gate, erow_g, lane, x_rot_g, s_rows, s0, cnt);
                             if (lane == 0u) moe3d_save_gv_c<4>(s_gv[warp], gv);
                             const auto uv = moe3d_dot_jangh2_2b_direct_multi<4>(up,   erow_u, lane, xru,     s_rows, s0, cnt);
-                            if (lane == 0u) moe3d_store_gu_act_c<4>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[warp], uv, act_kind, clamp_limit);
+                            if (lane == 0u) moe3d_store_gu_act_c<4>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[warp], uv, act_kind, act_params);
                         } else {
                             const auto gv = moe3d_dot_jangh2_2b_direct_multi<8>(gate, erow_g, lane, x_rot_g, s_rows, s0, cnt);
                             if (lane == 0u) moe3d_save_gv_c<8>(s_gv[warp], gv);
                             const auto uv = moe3d_dot_jangh2_2b_direct_multi<8>(up,   erow_u, lane, xru,     s_rows, s0, cnt);
-                            if (lane == 0u) moe3d_store_gu_act_c<8>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[warp], uv, act_kind, clamp_limit);
+                            if (lane == 0u) moe3d_store_gu_act_c<8>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[warp], uv, act_kind, act_params);
                         }
                     }
                 } else {
@@ -3016,7 +3036,7 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_gu_coop_jangh2(
                         const auto gv = moe3d_dot_jangh2_generic_multi<4>(gate, erow_g, x_rot_g, xr, lane);
                         if (lane == 0u) moe3d_save_gv_c<4>(s_gv[warp], gv);
                         const auto uv = moe3d_dot_jangh2_generic_multi<4>(up,   erow_u, xru,     xr, lane);
-                        if (lane == 0u) moe3d_store_gu_act_c<4>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[warp], uv, act_kind, clamp_limit);
+                        if (lane == 0u) moe3d_store_gu_act_c<4>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[warp], uv, act_kind, act_params);
                     }
                 }
             }
@@ -3044,7 +3064,7 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_gu_coop_jangh2(
                         gv = moe3d_dot_jangh2_generic_multi<1>(gate, erow_g, x_rot_g, xr, lane).v0;
                         uv = moe3d_dot_jangh2_generic_multi<1>(up,   erow_u, xru,     xr, lane).v0;
                     }
-                    if (lane == 0u) act_out[static_cast<size_t>(u) * gate.N + row] = moe3d_apply_act(gv, uv, act_kind, clamp_limit);
+                    if (lane == 0u) act_out[static_cast<size_t>(u) * gate.N + row] = moe3d_apply_act(gv, uv, act_kind, act_params);
                 }
             }
         }
@@ -3136,13 +3156,14 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_down_coop_jangh2(
 }
 
 /* --- 6e. Cooperative M=1..16 AFFINE FP32 fallback (2b/3b/exotic gs, C in {1,2,4}, 0 spills!) --- */
+template <class ActParams>
 static __global__ __launch_bounds__(128, 4) void k_moe3d_gu_coop_affine_f32(
     Moe3DProj gate, Moe3DProj up,
     const Moe3DUniqueExp* __restrict__ d_uniq, const uint32_t* __restrict__ d_n_uniq,
     const int32_t*        __restrict__ top_ids,
     const float*          __restrict__ x_orig,
     float*                __restrict__ act_out,
-    uint32_t top_k, uint32_t act_kind, float clamp_limit, uint32_t ep_start, uint32_t ep_end)
+    uint32_t top_k, uint32_t act_kind, ActParams act_params, uint32_t ep_start, uint32_t ep_end)
 {
     BE_PDL_ENTRY();
     __shared__ uint16_t s_slots[16];
@@ -3190,19 +3211,19 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_gu_coop_affine_f32(
                     const auto gv = moe3d_dot_affine_f32_row_multi<1>(gate, erow_g, x_orig, xo, lane);
                     if (lane == 0u) moe3d_save_gv_c<1>(s_gv[warp], gv);
                     const auto uv = moe3d_dot_affine_f32_row_multi<1>(up,   erow_u, x_orig, xo, lane);
-                    if (lane == 0u) moe3d_store_gu_act_c<1>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[warp], uv, act_kind, clamp_limit);
+                    if (lane == 0u) moe3d_store_gu_act_c<1>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[warp], uv, act_kind, act_params);
                 } else if (rem == 2u) {
                     const auto xo = moe3d_build_xoff<2>(s_slots, s0, cnt, top_k, gate.K, false);
                     const auto gv = moe3d_dot_affine_f32_row_multi<2>(gate, erow_g, x_orig, xo, lane);
                     if (lane == 0u) moe3d_save_gv_c<2>(s_gv[warp], gv);
                     const auto uv = moe3d_dot_affine_f32_row_multi<2>(up,   erow_u, x_orig, xo, lane);
-                    if (lane == 0u) moe3d_store_gu_act_c<2>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[warp], uv, act_kind, clamp_limit);
+                    if (lane == 0u) moe3d_store_gu_act_c<2>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[warp], uv, act_kind, act_params);
                 } else {
                     const auto xo = moe3d_build_xoff<4>(s_slots, s0, cnt, top_k, gate.K, false);
                     const auto gv = moe3d_dot_affine_f32_row_multi<4>(gate, erow_g, x_orig, xo, lane);
                     if (lane == 0u) moe3d_save_gv_c<4>(s_gv[warp], gv);
                     const auto uv = moe3d_dot_affine_f32_row_multi<4>(up,   erow_u, x_orig, xo, lane);
-                    if (lane == 0u) moe3d_store_gu_act_c<4>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[warp], uv, act_kind, clamp_limit);
+                    if (lane == 0u) moe3d_store_gu_act_c<4>(act_out, s_slots, s0, cnt, gate.N, row, s_gv[warp], uv, act_kind, act_params);
                 }
             }
         }
@@ -3540,7 +3561,7 @@ static __global__ __launch_bounds__(128, 8) void k_moe3d_exl3_fwht128_in(
 }
 
 /* M == 1 (Single-Slot per CTA) Fused Stacked 3D EXL3 Gate+Up+FWHT-128+SwiGLU(+optional fused Down su+FWHT-128!) */
-template <uint32_t BITS2_SPEC>
+template <uint32_t BITS2_SPEC, class ActParams>
 static __global__ __launch_bounds__(256, (BITS2_SPEC == 0u || BITS2_SPEC >= 12u) ? 2 : 3)
 void k_moe3d_gu_coop_exl3_m1(
     Moe3DProj gate, Moe3DProj up,
@@ -3551,7 +3572,7 @@ void k_moe3d_gu_coop_exl3_m1(
     const float*   __restrict__ down_su,
     uint32_t       down_su_per_expert,
     float*         __restrict__ act_rot_out,
-    uint32_t top_k, uint32_t act_kind, float clamp_limit,
+    uint32_t top_k, uint32_t act_kind, ActParams act_params,
     uint32_t ep_start, uint32_t ep_end)
 {
     BE_PDL_ENTRY();
@@ -3669,7 +3690,7 @@ void k_moe3d_gu_coop_exl3_m1(
                     const float sc_u = (svu && d < up.N)   ? __ldg(&svu[static_cast<size_t>(local_e) * up.eff_stride_n()   + up.row_offset   + d]) : 1.0f;
                     const float gv   = val * (sc_g * (1.0f / 128.0f));
                     const float uv   = s_mem.fwht[1][ltid] * (sc_u * (1.0f / 128.0f));
-                    act = moe3d_apply_act(gv, uv, act_kind, clamp_limit);
+                    act = moe3d_apply_act(gv, uv, act_kind, act_params);
                     if (d < gate.N && act_out != nullptr) act_out[static_cast<size_t>(ms) * gate.N + d] = act;
                 }
                 if (act_rot_out != nullptr) {
@@ -3846,7 +3867,7 @@ void k_moe3d_gu_coop_exl3_m1(
                     const float sc_u = (svu && d < up.N)   ? __ldg(&svu[static_cast<size_t>(local_e) * up.eff_stride_n()   + up.row_offset   + d]) : 1.0f;
                     const float gv   = val * (sc_g * (1.0f / 128.0f));
                     const float uv   = s_mem.fwht[1][ltid] * (sc_u * (1.0f / 128.0f));
-                    act = moe3d_apply_act(gv, uv, act_kind, clamp_limit);
+                    act = moe3d_apply_act(gv, uv, act_kind, act_params);
                     if (d < gate.N && act_out != nullptr) act_out[static_cast<size_t>(ms) * gate.N + d] = act;
                 }
                 if (act_rot_out != nullptr) {
@@ -3868,7 +3889,7 @@ void k_moe3d_gu_coop_exl3_m1(
 }
 
 /* M = 2..16 Cooperative Weight-Sharing Stacked 3D EXL3 Gate+Up+SwiGLU (512t, chunk C=4, literal 0-ULP Law-7!) */
-template <uint32_t BITS2_SPEC>
+template <uint32_t BITS2_SPEC, class ActParams>
 static __global__ __launch_bounds__(512, (BITS2_SPEC >= 4u && BITS2_SPEC <= 8u) ? 2 : 1)
 void k_moe3d_gu_coop_exl3_mb(
     Moe3DProj gate, Moe3DProj up,
@@ -3880,7 +3901,7 @@ void k_moe3d_gu_coop_exl3_mb(
     const float*          __restrict__ down_su,
     uint32_t              down_su_per_expert,
     float*                __restrict__ act_rot_out,
-    uint32_t top_k, uint32_t act_kind, float clamp_limit)
+    uint32_t top_k, uint32_t act_kind, ActParams act_params)
 {
     BE_PDL_ENTRY();
     const uint32_t tn_base = blockIdx.x << 3u;
@@ -4078,7 +4099,7 @@ void k_moe3d_gu_coop_exl3_mb(
                         const uint32_t sl = s_slots[s0 + u];
                         const float gv = val * (sc_g * (1.0f / 128.0f));
                         const float uv = s_buf.fwht[grp + 1u][ltid] * (sc_u * (1.0f / 128.0f));
-                        act = moe3d_apply_act(gv, uv, act_kind, clamp_limit);
+                        act = moe3d_apply_act(gv, uv, act_kind, act_params);
                         if (d < gate.N && act_out != nullptr) act_out[static_cast<size_t>(sl) * gate.N + d] = act;
                     }
                     if (act_rot_out != nullptr) {
@@ -4276,7 +4297,7 @@ void k_moe3d_gu_coop_exl3_mb(
                         const uint32_t sl = s_slots[s0 + u];
                         const float gv = val * (sc_g * (1.0f / 128.0f));
                         const float uv = s_buf.fwht[grp + 1u][ltid] * (sc_u * (1.0f / 128.0f));
-                        act = moe3d_apply_act(gv, uv, act_kind, clamp_limit);
+                        act = moe3d_apply_act(gv, uv, act_kind, act_params);
                         if (d < gate.N && act_out != nullptr) act_out[static_cast<size_t>(sl) * gate.N + d] = act;
                     }
                     if (act_rot_out != nullptr) {
@@ -4903,6 +4924,7 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_proj_batch(
     BE_PDL_TAIL();
 }
 
+template <class ActParams>
 static __global__ __launch_bounds__(128, 4) void k_moe3d_gu_act_batch(
     Moe3DProj gate, Moe3DProj up,
     const int32_t* __restrict__ top_ids,
@@ -4911,7 +4933,7 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_gu_act_batch(
     const float*   __restrict__ x_rot_u,
     float*         __restrict__ act_out,
     uint32_t M, uint32_t top_k,
-    uint32_t act_kind, float clamp_limit,
+    uint32_t act_kind, ActParams act_params,
     uint32_t ep_start, uint32_t ep_end)
 {
     const uint32_t warp = threadIdx.x >> 5u;
@@ -4938,7 +4960,7 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_gu_act_batch(
                     : ((up.kind == MOE3D_JANGH2 && xru_src) ? (xru_src + static_cast<size_t>(m) * up.K) : xo);
                 const float gv = moe3d_dot_row_dispatch(gate, local_e, erow_g, xo, xrg, lane);
                 const float uv = moe3d_dot_row_dispatch(up,   local_e, erow_u, xo, xru, lane);
-                if (lane == 0u) act_val = moe3d_apply_act(gv, uv, act_kind, clamp_limit);
+                if (lane == 0u) act_val = moe3d_apply_act(gv, uv, act_kind, act_params);
             }
         }
         if (lane == 0u) act_out[static_cast<size_t>(ms) * gate.N + row] = act_val;
@@ -4946,17 +4968,18 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_gu_act_batch(
     BE_PDL_TAIL();
 }
 
+template <class ActParams>
 static __global__ __launch_bounds__(256, 4) void k_moe3d_combine_act_batch(
     const float* __restrict__ gate_in,
     const float* __restrict__ up_in,
     float*       __restrict__ act_out,
     size_t total_elems,
     uint32_t act_kind,
-    float clamp_limit)
+    ActParams act_params)
 {
     const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     BE_PDL_ENTRY();
-    if (idx < total_elems) act_out[idx] = moe3d_apply_act(gate_in[idx], up_in[idx], act_kind, clamp_limit);
+    if (idx < total_elems) act_out[idx] = moe3d_apply_act(gate_in[idx], up_in[idx], act_kind, act_params);
     BE_PDL_TAIL();
 }
 
@@ -5275,12 +5298,13 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_rot128_bf16_slots(
 }
 
 /* Fallback combine-act-to-BF16 ONLY when gate.kind != up.kind */
+template <class ActParams>
 static __global__ __launch_bounds__(128, 4) void k_moe3d_combine_act_to_bf16(
     const float*    __restrict__ gate_f32,
     const float*    __restrict__ up_f32,
     const uint32_t* __restrict__ d_counters,
     __nv_bfloat16*  __restrict__ act_bf16,
-    uint32_t I_loc, uint32_t act_kind, float clamp_limit, uint32_t do_h32)
+    uint32_t I_loc, uint32_t act_kind, ActParams act_params, uint32_t do_h32)
 {
     BE_PDL_ENTRY();
     const uint32_t warp  = threadIdx.x >> 5u;
@@ -5291,7 +5315,7 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_combine_act_to_bf16(
     if (slot < d_counters[1] && c0 < I_loc) {
         const uint32_t c   = c0 + lane;
         const size_t   off = static_cast<size_t>(slot) * I_loc + c;
-        float v = (c < I_loc) ? moe3d_apply_act(gate_f32[off], up_f32[off], act_kind, clamp_limit) : 0.0f;
+        float v = (c < I_loc) ? moe3d_apply_act(gate_f32[off], up_f32[off], act_kind, act_params) : 0.0f;
         if (do_h32) v = warp_fwht32(v, lane);
         if (c < I_loc) act_bf16[off] = __float2bfloat16_rn(v);
     }
@@ -5459,6 +5483,7 @@ static __device__ __forceinline__ void moe3d_tc96_scale_acc(
 }
 
 /* GU Epilogue (BM=96, BN=64): coalesced 128-bit STG.128 cs BF16 via s_act[96][64] OR fused H32 via s_out[96][65]! */
+template <class ActParams>
 static __device__ __forceinline__ void moe3d_tc96_gu_epilogue(
     uint16_t (&s_act)[96][64],
     float    (&s_out)[96][65],
@@ -5466,7 +5491,7 @@ static __device__ __forceinline__ void moe3d_tc96_gu_epilogue(
     uint32_t slot_start, uint32_t m_len, uint32_t bn, uint32_t N,
     uint32_t tid, uint32_t warp, uint32_t lane, uint32_t m_warp, uint32_t n_base, uint32_t g, uint32_t t,
     const Moe3DTcAcc24& ag, const Moe3DTcAcc24& au,
-    uint32_t act_kind, float clamp_limit, uint32_t do_out_fwht32)
+    uint32_t act_kind, ActParams act_params, uint32_t do_out_fwht32)
 {
     const uint32_t m0 = m_warp * 32u;
     const uint32_t m2 = 64u + m_warp * 16u;
@@ -5481,8 +5506,8 @@ static __device__ __forceinline__ void moe3d_tc96_gu_epilogue(
         if (active_w) {
             auto st_p = [&](uint32_t mr, uint32_t lc, float gx0, float ux0, float gx1, float ux1) {
                 if (mr < m_len) {
-                    const float v0 = moe3d_apply_act(gx0, ux0, act_kind, clamp_limit);
-                    const float v1 = moe3d_apply_act(gx1, ux1, act_kind, clamp_limit);
+                    const float v0 = moe3d_apply_act(gx0, ux0, act_kind, act_params);
+                    const float v1 = moe3d_apply_act(gx1, ux1, act_kind, act_params);
                     *reinterpret_cast<uint32_t*>(&s_act[mr][lc]) = pack_bf16x2_u32(v0, v1);
                 }
             };
@@ -5529,8 +5554,8 @@ static __device__ __forceinline__ void moe3d_tc96_gu_epilogue(
         if (active_w) {
             auto st_sm = [&](uint32_t mr, uint32_t lc, float gx0, float ux0, float gx1, float ux1) {
                 if (mr < m_len) {
-                    s_out[mr][lc]      = moe3d_apply_act(gx0, ux0, act_kind, clamp_limit);
-                    s_out[mr][lc + 1u] = moe3d_apply_act(gx1, ux1, act_kind, clamp_limit);
+                    s_out[mr][lc]      = moe3d_apply_act(gx0, ux0, act_kind, act_params);
+                    s_out[mr][lc + 1u] = moe3d_apply_act(gx1, ux1, act_kind, act_params);
                 }
             };
             st_sm(m0 + g,      lc0, ag.c00_0, au.c00_0, ag.c00_1, au.c00_1);
@@ -5757,6 +5782,7 @@ static __device__ __forceinline__ void moe3d_tc96_load_sB_nvfp4_slow(
     *reinterpret_cast<uint4*>(&sB[r][q * 32u + 24u]) = dec(rdu32(bo + 12u), sc1, col_base + 24u);
 }
 
+template <class ActParams>
 static __global__ __launch_bounds__(256, 2) void k_moe3d_grp_gu_nvfp4_tc(
     Moe3DProj gate, Moe3DProj up,
     const __nv_bfloat16* __restrict__ x_bf16,
@@ -5765,7 +5791,7 @@ static __global__ __launch_bounds__(256, 2) void k_moe3d_grp_gu_nvfp4_tc(
     const Moe3DTileDesc* __restrict__ d_tiles,
     const uint32_t*      __restrict__ d_counters,
     __nv_bfloat16*       __restrict__ d_act_bf16,
-    uint32_t act_kind, float clamp_limit, uint32_t do_out_fwht32)
+    uint32_t act_kind, ActParams act_params, uint32_t do_out_fwht32)
 {
     BE_PDL_ENTRY();
     __shared__ __align__(16) union {
@@ -5868,7 +5894,7 @@ static __global__ __launch_bounds__(256, 2) void k_moe3d_grp_gu_nvfp4_tc(
         moe3d_tc96_scale_acc(ag, s_xsc, m_warp, m_len, g, ig_g, ig_g, ig_g, ig_g);
         moe3d_tc96_scale_acc(au, s_xsc, m_warp, m_len, g, ig_u, ig_u, ig_u, ig_u);
         moe3d_tc96_gu_epilogue(smem.s_act, smem.s_out, d_act_bf16, slot_start, m_len, bn, gate.N,
-                               tid, warp, lane, m_warp, n_base, g, t, ag, au, act_kind, clamp_limit, do_out_fwht32);
+                               tid, warp, lane, m_warp, n_base, g, t, ag, au, act_kind, act_params, do_out_fwht32);
     }
     __syncthreads();
     BE_PDL_TAIL();
@@ -6079,6 +6105,7 @@ static __device__ __forceinline__ void moe3d_tc96_load_sB_mxfp8_slow(
     }
 }
 
+template <class ActParams>
 static __global__ __launch_bounds__(256, 2) void k_moe3d_grp_gu_mxfp8_tc(
     Moe3DProj gate, Moe3DProj up,
     const __nv_bfloat16* __restrict__ x_bf16,
@@ -6087,7 +6114,7 @@ static __global__ __launch_bounds__(256, 2) void k_moe3d_grp_gu_mxfp8_tc(
     const Moe3DTileDesc* __restrict__ d_tiles,
     const uint32_t*      __restrict__ d_counters,
     __nv_bfloat16*       __restrict__ d_act_bf16,
-    uint32_t act_kind, float clamp_limit, uint32_t do_out_fwht32)
+    uint32_t act_kind, ActParams act_params, uint32_t do_out_fwht32)
 {
     BE_PDL_ENTRY();
     __shared__ __align__(16) union {
@@ -6203,7 +6230,7 @@ static __global__ __launch_bounds__(256, 2) void k_moe3d_grp_gu_mxfp8_tc(
         moe3d_tc96_scale_acc(ag, s_xsc, m_warp, m_len, g, 1.0f, 1.0f, 1.0f, 1.0f);
         moe3d_tc96_scale_acc(au, s_xsc, m_warp, m_len, g, 1.0f, 1.0f, 1.0f, 1.0f);
         moe3d_tc96_gu_epilogue(smem.s_act, smem.s_out, d_act_bf16, slot_start, m_len, bn, gate.N,
-                               tid, warp, lane, m_warp, n_base, g, t, ag, au, act_kind, clamp_limit, do_out_fwht32);
+                               tid, warp, lane, m_warp, n_base, g, t, ag, au, act_kind, act_params, do_out_fwht32);
     }
     __syncthreads();
     BE_PDL_TAIL();
@@ -6478,6 +6505,7 @@ static __device__ __forceinline__ void moe3d_tc96_load_sB_jangh2_nb(
     }
 }
 
+template <class ActParams>
 static __global__ __launch_bounds__(256, 2) void k_moe3d_grp_gu_jangh2_tc(
     Moe3DProj gate, Moe3DProj up,
     const __nv_bfloat16* __restrict__ x_bf16,
@@ -6486,7 +6514,7 @@ static __global__ __launch_bounds__(256, 2) void k_moe3d_grp_gu_jangh2_tc(
     const Moe3DTileDesc* __restrict__ d_tiles,
     const uint32_t*      __restrict__ d_counters,
     __nv_bfloat16*       __restrict__ d_act_bf16,
-    uint32_t act_kind, float clamp_limit, uint32_t do_out_fwht32)
+    uint32_t act_kind, ActParams act_params, uint32_t do_out_fwht32)
 {
     BE_PDL_ENTRY();
     __shared__ __align__(16) union {
@@ -6577,7 +6605,7 @@ static __global__ __launch_bounds__(256, 2) void k_moe3d_grp_gu_jangh2_tc(
         moe3d_tc96_scale_acc(ag, s_xsc, m_warp, m_len, g, rd_s(sgp, c0, gate.N), rd_s(sgp, c0 + 1u, gate.N), rd_s(sgp, c0 + 8u, gate.N), rd_s(sgp, c0 + 9u, gate.N));
         moe3d_tc96_scale_acc(au, s_xsc, m_warp, m_len, g, rd_s(sup, c0, up.N),   rd_s(sup, c0 + 1u, up.N),   rd_s(sup, c0 + 8u, up.N),   rd_s(sup, c0 + 9u, up.N));
         moe3d_tc96_gu_epilogue(smem.s_act, smem.s_out, d_act_bf16, slot_start, m_len, bn, gate.N,
-                               tid, warp, lane, m_warp, n_base, g, t, ag, au, act_kind, clamp_limit, do_out_fwht32);
+                               tid, warp, lane, m_warp, n_base, g, t, ag, au, act_kind, act_params, do_out_fwht32);
     }
     __syncthreads();
     BE_PDL_TAIL();
@@ -6837,7 +6865,7 @@ static __device__ __forceinline__ void moe3d_tc96_jangt_add_outliers(
     }
 }
 
-template <bool SAME_ROT>
+template <bool SAME_ROT, class ActParams>
 static __global__ __launch_bounds__(256, 2) void k_moe3d_grp_gu_jangt_tc(
     Moe3DProj gate, Moe3DProj up,
     const __nv_bfloat16* __restrict__ x_bf16_g,
@@ -6849,7 +6877,7 @@ static __global__ __launch_bounds__(256, 2) void k_moe3d_grp_gu_jangt_tc(
     const Moe3DTileDesc* __restrict__ d_tiles,
     const uint32_t*      __restrict__ d_counters,
     __nv_bfloat16*       __restrict__ d_act_bf16,
-    uint32_t act_kind, float clamp_limit, uint32_t do_out_fwht32,
+    uint32_t act_kind, ActParams act_params, uint32_t do_out_fwht32,
     uint32_t xg_per_slot, uint32_t xu_per_slot)
 {
     BE_PDL_ENTRY();
@@ -6927,7 +6955,7 @@ static __global__ __launch_bounds__(256, 2) void k_moe3d_grp_gu_jangt_tc(
         moe3d_tc96_jangt_add_outliers<false>(gate, local_e, x_orig_f32, s_tok, m_warp, m_len, bn, n_base, g, t, ag);
         moe3d_tc96_jangt_add_outliers<false>(up,   local_e, x_orig_f32, s_tok, m_warp, m_len, bn, n_base, g, t, au);
         moe3d_tc96_gu_epilogue(smem.s_act, smem.s_out, d_act_bf16, slot_start, m_len, bn, gate.N,
-                               tid, warp, lane, m_warp, n_base, g, t, ag, au, act_kind, clamp_limit, do_out_fwht32);
+                               tid, warp, lane, m_warp, n_base, g, t, ag, au, act_kind, act_params, do_out_fwht32);
     }
     __syncthreads();
     BE_PDL_TAIL();
@@ -7206,7 +7234,7 @@ static __device__ __forceinline__ void moe3d_tc96_load_sB_affine_slow(
     }
 }
 
-template <int BITS_MODE>
+template <int BITS_MODE, class ActParams>
 static __global__ __launch_bounds__(256, 2) void k_moe3d_grp_gu_affine_tc(
     Moe3DProj gate, Moe3DProj up,
     const __nv_bfloat16* __restrict__ x_bf16,
@@ -7215,7 +7243,7 @@ static __global__ __launch_bounds__(256, 2) void k_moe3d_grp_gu_affine_tc(
     const Moe3DTileDesc* __restrict__ d_tiles,
     const uint32_t*      __restrict__ d_counters,
     __nv_bfloat16*       __restrict__ d_act_bf16,
-    uint32_t act_kind, float clamp_limit, uint32_t do_out_fwht32)
+    uint32_t act_kind, ActParams act_params, uint32_t do_out_fwht32)
 {
     BE_PDL_ENTRY();
     __shared__ __align__(16) union {
@@ -7298,7 +7326,7 @@ static __global__ __launch_bounds__(256, 2) void k_moe3d_grp_gu_affine_tc(
         moe3d_tc96_scale_acc(ag, s_xsc, m_warp, m_len, g, 1.0f, 1.0f, 1.0f, 1.0f);
         moe3d_tc96_scale_acc(au, s_xsc, m_warp, m_len, g, 1.0f, 1.0f, 1.0f, 1.0f);
         moe3d_tc96_gu_epilogue(smem.s_act, smem.s_out, d_act_bf16, slot_start, m_len, bn, gate.N,
-                               tid, warp, lane, m_warp, n_base, g, t, ag, au, act_kind, clamp_limit, do_out_fwht32);
+                               tid, warp, lane, m_warp, n_base, g, t, ag, au, act_kind, act_params, do_out_fwht32);
     }
     __syncthreads();
     BE_PDL_TAIL();
@@ -7721,6 +7749,7 @@ inline cudaError_t launch_moe3d_exl3_fwht128_in(
         per_slot_in ? 1u : 0u, proj.exl3_su_per_expert);
 }
 
+template <class ActParams>
 inline cudaError_t launch_moe3d_exl3_gu_swiglu(
     const Moe3DProj&      gate,
     const Moe3DProj&      up,
@@ -7731,7 +7760,7 @@ inline cudaError_t launch_moe3d_exl3_gu_swiglu(
     const float*          d_x_rot_u,
     float*                d_act_out,
     uint32_t M, uint32_t top_k,
-    Moe3DActKind act_kind, float clamp_limit,
+    Moe3DActKind act_kind, ActParams act_params,
     uint32_t ep_start, uint32_t ep_end,
     bool enable_pdl,
     cudaStream_t stream,
@@ -7762,10 +7791,10 @@ inline cudaError_t launch_moe3d_exl3_gu_swiglu(
             constexpr uint32_t B2 = decltype(b2_tag)::value;
             return be_launch_pdl(
                 stream, dim3(n_blk128, top_k), dim3(256u), 0, enable_pdl,
-                k_moe3d_gu_coop_exl3_m1<B2>,
+                k_moe3d_gu_coop_exl3_m1<B2, ActParams>,
                 gate, up, d_top_ids, d_x_rot_g, d_x_rot_u, d_act_out,
                 d_down_su, down_su_per_expert, d_act_rot_out,
-                top_k, static_cast<uint32_t>(act_kind), clamp_limit, ep_start, eff_ep_end);
+                top_k, static_cast<uint32_t>(act_kind), act_params, ep_start, eff_ep_end);
         };
         if (aligned16) {
             if (bits2 == 8u)  return run_m1(std::integral_constant<uint32_t, 8u>{});
@@ -7786,10 +7815,10 @@ inline cudaError_t launch_moe3d_exl3_gu_swiglu(
         constexpr uint32_t B2 = decltype(b2_tag)::value;
         return be_launch_pdl(
             stream, dim3(n_blk128, n_mk), dim3(512u), 0, enable_pdl,
-            k_moe3d_gu_coop_exl3_mb<B2>,
+            k_moe3d_gu_coop_exl3_mb<B2, ActParams>,
             gate, up, d_uniq, d_n_uniq, d_x_rot_g, d_x_rot_u, d_act_out,
             d_down_su, down_su_per_expert, d_act_rot_out,
-            top_k, static_cast<uint32_t>(act_kind), clamp_limit);
+            top_k, static_cast<uint32_t>(act_kind), act_params);
     };
     if (aligned16) {
         if (bits2 == 8u)  return run_mb(std::integral_constant<uint32_t, 8u>{});
@@ -7898,6 +7927,7 @@ inline cudaError_t launch_moe3d_exl3_down_combine(
         M, top_k, down.N, ep_start, eff_ep_end, E_loc);
 }
 
+template <class ActParams>
 inline cudaError_t launch_moe3d_forward_m1_16(
     const Moe3DProj& gate,
     const Moe3DProj& up,
@@ -7915,7 +7945,7 @@ inline cudaError_t launch_moe3d_forward_m1_16(
     uint32_t topk_group,
     float route_scale,
     Moe3DActKind act_kind,
-    float clamp_limit,
+    ActParams act_params,
     uint32_t ep_start,
     uint32_t ep_end,
     bool pre_routed,
@@ -8059,7 +8089,7 @@ inline cudaError_t launch_moe3d_forward_m1_16(
                                   && (down.eff_exl3_k_pad() == gate.eff_exl3_n_pad());
             err = launch_moe3d_exl3_gu_swiglu(
                 gate, up, sc.d_top_ids, uniq_ptr, n_u_ptr, x_rot_g, x_rot_u, sc.d_act,
-                M, top_k, act_kind, clamp_limit, ep_start, eff_ep_end, enable_pdl, stream,
+                M, top_k, act_kind, act_params, ep_start, eff_ep_end, enable_pdl, stream,
                 fuse_dn_rot ? down.d_su : nullptr,
                 fuse_dn_rot ? down.exl3_su_per_expert : 0u,
                 fuse_dn_rot ? sc.d_act_rot : nullptr);
@@ -8067,61 +8097,61 @@ inline cudaError_t launch_moe3d_forward_m1_16(
         } else if (gate.kind == MOE3D_JANGT) {
             err = be_launch_pdl(
                 stream, dim3((gate.N + 3u) >> 2u, y_grid), dim3(128u), 0, enable_pdl,
-                k_moe3d_gu_coop_jangt,
+                k_moe3d_gu_coop_jangt<ActParams>,
                 gate, up, uniq_ptr, n_u_ptr, sc.d_top_ids, d_x, x_rot_g, x_rot_u, sc.d_act,
-                top_k, static_cast<uint32_t>(act_kind), clamp_limit, ep_start, eff_ep_end);
+                top_k, static_cast<uint32_t>(act_kind), act_params, ep_start, eff_ep_end);
         } else if (gate.kind == MOE3D_JANGH2) {
             err = be_launch_pdl(
                 stream, dim3((gate.N + 3u) >> 2u, y_grid), dim3(128u), 0, enable_pdl,
-                k_moe3d_gu_coop_jangh2,
+                k_moe3d_gu_coop_jangh2<ActParams>,
                 gate, up, uniq_ptr, n_u_ptr, sc.d_top_ids, x_rot_g, x_rot_u, sc.d_act,
-                top_k, static_cast<uint32_t>(act_kind), clamp_limit, ep_start, eff_ep_end);
+                top_k, static_cast<uint32_t>(act_kind), act_params, ep_start, eff_ep_end);
         } else if (gate.kind == MOE3D_NVFP4) {
             err = be_launch_pdl(
                 stream, dim3((gate.N + 15u) >> 4u, y_grid), dim3(256u), 0, enable_pdl,
-                k_moe3d_gu_coop_nvfp4,
+                k_moe3d_gu_coop_nvfp4<ActParams>,
                 gate, up, uniq_ptr, n_u_ptr, sc.d_top_ids, d_x, sc.d_act,
-                top_k, static_cast<uint32_t>(act_kind), clamp_limit, ep_start, eff_ep_end);
+                top_k, static_cast<uint32_t>(act_kind), act_params, ep_start, eff_ep_end);
         } else if (gate.kind == MOE3D_MXFP8) {
             err = be_launch_pdl(
                 stream, dim3((gate.N + 15u) >> 4u, y_grid), dim3(256u), 0, enable_pdl,
-                k_moe3d_gu_coop_mxfp8,
+                k_moe3d_gu_coop_mxfp8<ActParams>,
                 gate, up, uniq_ptr, n_u_ptr, sc.d_top_ids, d_x, sc.d_act,
-                top_k, static_cast<uint32_t>(act_kind), clamp_limit, ep_start, eff_ep_end);
+                top_k, static_cast<uint32_t>(act_kind), act_params, ep_start, eff_ep_end);
         } else if (use_gu_dp4a) {
             if (gate.bits == 4u) {
                 err = be_launch_pdl(
                     stream, dim3((gate.N + 7u) >> 3u, y_grid), dim3(128u), 0, enable_pdl,
-                    k_moe3d_gu_coop_affine_dp4a<4>,
+                    k_moe3d_gu_coop_affine_dp4a<4, ActParams>,
                     gate, up, uniq_ptr, n_u_ptr, sc.d_top_ids, sc.d_xq8, sc.d_xsc, sc.d_xsum32, sc.d_act,
-                    top_k, static_cast<uint32_t>(act_kind), clamp_limit, ep_start, eff_ep_end);
+                    top_k, static_cast<uint32_t>(act_kind), act_params, ep_start, eff_ep_end);
             } else if (gate.bits == 6u) {
                 err = be_launch_pdl(
                     stream, dim3((gate.N + 7u) >> 3u, y_grid), dim3(128u), 0, enable_pdl,
-                    k_moe3d_gu_coop_affine_dp4a<6>,
+                    k_moe3d_gu_coop_affine_dp4a<6, ActParams>,
                     gate, up, uniq_ptr, n_u_ptr, sc.d_top_ids, sc.d_xq8, sc.d_xsc, sc.d_xsum32, sc.d_act,
-                    top_k, static_cast<uint32_t>(act_kind), clamp_limit, ep_start, eff_ep_end);
+                    top_k, static_cast<uint32_t>(act_kind), act_params, ep_start, eff_ep_end);
             } else {
                 err = be_launch_pdl(
                     stream, dim3((gate.N + 7u) >> 3u, y_grid), dim3(128u), 0, enable_pdl,
-                    k_moe3d_gu_coop_affine_dp4a<8>,
+                    k_moe3d_gu_coop_affine_dp4a<8, ActParams>,
                     gate, up, uniq_ptr, n_u_ptr, sc.d_top_ids, sc.d_xq8, sc.d_xsc, sc.d_xsum32, sc.d_act,
-                    top_k, static_cast<uint32_t>(act_kind), clamp_limit, ep_start, eff_ep_end);
+                    top_k, static_cast<uint32_t>(act_kind), act_params, ep_start, eff_ep_end);
             }
         } else {
             err = be_launch_pdl(
                 stream, dim3((gate.N + 3u) >> 2u, y_grid), dim3(128u), 0, enable_pdl,
-                k_moe3d_gu_coop_affine_f32,
+                k_moe3d_gu_coop_affine_f32<ActParams>,
                 gate, up, uniq_ptr, n_u_ptr, sc.d_top_ids, d_x, sc.d_act,
-                top_k, static_cast<uint32_t>(act_kind), clamp_limit, ep_start, eff_ep_end);
+                top_k, static_cast<uint32_t>(act_kind), act_params, ep_start, eff_ep_end);
         }
         if (err != cudaSuccess) return err;
     } else if (gate.kind == up.kind) {
         err = be_launch_pdl(
             stream, dim3((gate.N + 3u) >> 2u, n_mk), dim3(128u), 0, enable_pdl,
-            k_moe3d_gu_act_batch,
+            k_moe3d_gu_act_batch<ActParams>,
             gate, up, sc.d_top_ids, d_x, x_rot_g, x_rot_u, sc.d_act,
-            M, top_k, static_cast<uint32_t>(act_kind), clamp_limit, ep_start, eff_ep_end);
+            M, top_k, static_cast<uint32_t>(act_kind), act_params, ep_start, eff_ep_end);
         if (err != cudaSuccess) return err;
     } else {
         if (!sc.d_up_tmp) return cudaErrorInvalidValue;
@@ -8139,8 +8169,8 @@ inline cudaError_t launch_moe3d_forward_m1_16(
         const size_t tot_act = static_cast<size_t>(n_mk) * gate.N;
         err = be_launch_pdl(
             stream, dim3(static_cast<uint32_t>((tot_act + 255ULL) >> 8u)), dim3(256u), 0, enable_pdl,
-            k_moe3d_combine_act_batch,
-            sc.d_act, sc.d_up_tmp, sc.d_act, tot_act, static_cast<uint32_t>(act_kind), clamp_limit);
+            k_moe3d_combine_act_batch<ActParams>,
+            sc.d_act, sc.d_up_tmp, sc.d_act, tot_act, static_cast<uint32_t>(act_kind), act_params);
         if (err != cudaSuccess) return err;
     }
 
@@ -8305,6 +8335,7 @@ inline cudaError_t launch_moe3d_forward_m1_16(
 }
 
 /* Zero-Sync 5-Launch GPU-Native Overflow-Free BF16 Grouped 3D MoE TC Prefill (M >= 17, BM=96, BN=64 GU / BN=128 Down, BK=128) */
+template <class ActParams>
 inline cudaError_t launch_moe3d_prefill_tc(
     const Moe3DProj& gate,
     const Moe3DProj& up,
@@ -8322,7 +8353,7 @@ inline cudaError_t launch_moe3d_prefill_tc(
     uint32_t topk_group,
     float route_scale,
     Moe3DActKind act_kind,
-    float clamp_limit,
+    ActParams act_params,
     uint32_t ep_start,
     uint32_t ep_end,
     bool pre_routed,
@@ -8452,51 +8483,51 @@ inline cudaError_t launch_moe3d_prefill_tc(
         if (gate.kind == MOE3D_NVFP4) {
             err = be_launch_pdl(
                 stream, gu_grid, dim3(256u), 0, enable_pdl,
-                k_moe3d_grp_gu_nvfp4_tc,
+                k_moe3d_grp_gu_nvfp4_tc<ActParams>,
                 gate, up, d_xg_bf16, sc.d_pf_x_scale_g, sc.d_pf_slot_tok, sc.d_pf_tiles, sc.d_pf_counters,
-                d_act_bf16, static_cast<uint32_t>(act_kind), clamp_limit, do_out_h32);
+                d_act_bf16, static_cast<uint32_t>(act_kind), act_params, do_out_h32);
         } else if (gate.kind == MOE3D_MXFP8) {
             err = be_launch_pdl(
                 stream, gu_grid, dim3(256u), 0, enable_pdl,
-                k_moe3d_grp_gu_mxfp8_tc,
+                k_moe3d_grp_gu_mxfp8_tc<ActParams>,
                 gate, up, d_xg_bf16, sc.d_pf_x_scale_g, sc.d_pf_slot_tok, sc.d_pf_tiles, sc.d_pf_counters,
-                d_act_bf16, static_cast<uint32_t>(act_kind), clamp_limit, do_out_h32);
+                d_act_bf16, static_cast<uint32_t>(act_kind), act_params, do_out_h32);
         } else if (gate.kind == MOE3D_JANGH2) {
             err = be_launch_pdl(
                 stream, gu_grid, dim3(256u), 0, enable_pdl,
-                k_moe3d_grp_gu_jangh2_tc,
+                k_moe3d_grp_gu_jangh2_tc<ActParams>,
                 gate, up, d_xg_bf16, sc.d_pf_x_scale_g, sc.d_pf_slot_tok, sc.d_pf_tiles, sc.d_pf_counters,
-                d_act_bf16, static_cast<uint32_t>(act_kind), clamp_limit, do_out_h32);
+                d_act_bf16, static_cast<uint32_t>(act_kind), act_params, do_out_h32);
         } else if (gate.kind == MOE3D_JANGT) {
             if (same_rot) {
                 err = be_launch_pdl(
                     stream, gu_grid, dim3(256u), 0, enable_pdl,
-                    k_moe3d_grp_gu_jangt_tc<true>,
+                    k_moe3d_grp_gu_jangt_tc<true, ActParams>,
                     gate, up, d_xg_bf16, sc.d_pf_x_scale_g, d_xu_bf16, d_xu_sc, d_x,
                     sc.d_pf_slot_tok, sc.d_pf_tiles, sc.d_pf_counters,
-                    d_act_bf16, static_cast<uint32_t>(act_kind), clamp_limit, do_out_h32,
+                    d_act_bf16, static_cast<uint32_t>(act_kind), act_params, do_out_h32,
                     xg_per_slot ? 1u : 0u, xu_per_slot ? 1u : 0u);
             } else {
                 err = be_launch_pdl(
                     stream, gu_grid, dim3(256u), 0, enable_pdl,
-                    k_moe3d_grp_gu_jangt_tc<false>,
+                    k_moe3d_grp_gu_jangt_tc<false, ActParams>,
                     gate, up, d_xg_bf16, sc.d_pf_x_scale_g, d_xu_bf16, d_xu_sc, d_x,
                     sc.d_pf_slot_tok, sc.d_pf_tiles, sc.d_pf_counters,
-                    d_act_bf16, static_cast<uint32_t>(act_kind), clamp_limit, do_out_h32,
+                    d_act_bf16, static_cast<uint32_t>(act_kind), act_params, do_out_h32,
                     xg_per_slot ? 1u : 0u, xu_per_slot ? 1u : 0u);
             }
         } else if (gate.bits == 4u && up.bits == 4u) {
             err = be_launch_pdl(
                 stream, gu_grid, dim3(256u), 0, enable_pdl,
-                k_moe3d_grp_gu_affine_tc<4>,
+                k_moe3d_grp_gu_affine_tc<4, ActParams>,
                 gate, up, d_xg_bf16, sc.d_pf_x_scale_g, sc.d_pf_slot_tok, sc.d_pf_tiles, sc.d_pf_counters,
-                d_act_bf16, static_cast<uint32_t>(act_kind), clamp_limit, do_out_h32);
+                d_act_bf16, static_cast<uint32_t>(act_kind), act_params, do_out_h32);
         } else {
             err = be_launch_pdl(
                 stream, gu_grid, dim3(256u), 0, enable_pdl,
-                k_moe3d_grp_gu_affine_tc<0>,
+                k_moe3d_grp_gu_affine_tc<0, ActParams>,
                 gate, up, d_xg_bf16, sc.d_pf_x_scale_g, sc.d_pf_slot_tok, sc.d_pf_tiles, sc.d_pf_counters,
-                d_act_bf16, static_cast<uint32_t>(act_kind), clamp_limit, do_out_h32);
+                d_act_bf16, static_cast<uint32_t>(act_kind), act_params, do_out_h32);
         }
         if (err != cudaSuccess) return err;
         launches++;
@@ -8533,9 +8564,9 @@ inline cudaError_t launch_moe3d_prefill_tc(
         if (err != cudaSuccess) return err;
         err = be_launch_pdl(
             stream, dim3((n_mk + 3u) >> 2u, (I_loc + 31u) >> 5u), dim3(128u), 0, enable_pdl,
-            k_moe3d_combine_act_to_bf16,
+            k_moe3d_combine_act_to_bf16<ActParams>,
             sc.d_pf_gate_f32, sc.d_pf_up_f32, sc.d_pf_counters, d_act_bf16,
-            I_loc, static_cast<uint32_t>(act_kind), clamp_limit, do_out_h32);
+            I_loc, static_cast<uint32_t>(act_kind), act_params, do_out_h32);
         if (err != cudaSuccess) return err;
         launches += 3u;
     }

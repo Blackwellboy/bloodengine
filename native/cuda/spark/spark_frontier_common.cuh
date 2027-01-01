@@ -590,6 +590,7 @@ static inline bool frontier_pdl_enabled() {
 }
 
 /* Unified 3D MoE Forward for M=1..16 (Law-7 Zero-Spill) AND M>=17 (Expert-Grouped FP8 TC Prefill!) */
+template <class ActParams>
 static void run_moe3d_forward(
     be_engine* e,
     const BeMatrix& router, const float* d_router_bias,
@@ -601,7 +602,7 @@ static void run_moe3d_forward(
     size_t& cap_rg, size_t& cap_ru, size_t& cap_act, size_t& cap_ar, size_t& cap_ut, size_t& cap_ids,
     uint32_t M, uint32_t E_global, uint32_t top_k,
     Moe3DRouteKind route_kind, uint32_t n_group, uint32_t topk_group, float route_scale,
-    Moe3DActKind act_kind, float clamp_limit,
+    Moe3DActKind act_kind, ActParams act_params,
     uint32_t ep_start, uint32_t ep_end)
 {
     const uint32_t K_in  = gate.K;
@@ -628,7 +629,7 @@ static void run_moe3d_forward(
         bloodengine::spark::moe3d::launch_moe3d_forward_m1_16(
             gate, up, down, d_x_in, e->d_moe_grp_logits, d_router_bias, d_y_out, sc,
             M, E_global, top_k, route_kind, n_group, topk_group, route_scale,
-            act_kind, clamp_limit, ep_start, ep_end, /*pre_routed=*/false, /*enable_pdl=*/frontier_pdl_enabled(), e->stream);
+            act_kind, act_params, ep_start, ep_end, /*pre_routed=*/false, /*enable_pdl=*/frontier_pdl_enabled(), e->stream);
         e->cur_launches += (M >= 2u) ? 7u : 5u;
         return;
     }
@@ -649,7 +650,7 @@ static void run_moe3d_forward(
         if (bloodengine::spark::moe3d::launch_moe3d_prefill_tc(
                 gate, up, down, d_x_in, e->d_moe_grp_logits, d_router_bias, d_y_out, sc,
                 M, E_global, top_k, route_kind, n_group, topk_group, route_scale,
-                act_kind, clamp_limit, ep_start, eff_ep_end,
+                act_kind, act_params, ep_start, eff_ep_end,
                 /*pre_routed=*/false, /*enable_pdl=*/frontier_pdl_enabled(), e->stream, &pf_launches) == cudaSuccess)
         {
             e->cur_launches += pf_launches;
@@ -743,7 +744,7 @@ static void run_moe3d_forward(
                 e->d_moe_grp_x + static_cast<size_t>(m0) * K_in,
                 nullptr, nullptr, e->d_o, sc,
                 mc, E_global, 1u, route_kind, n_group, topk_group, 1.0f,
-                act_kind, clamp_limit, ep_start, eff_ep_end, /*pre_routed=*/true, /*enable_pdl=*/frontier_pdl_enabled(), e->stream);
+                act_kind, act_params, ep_start, eff_ep_end, /*pre_routed=*/true, /*enable_pdl=*/frontier_pdl_enabled(), e->stream);
             k_eng_scatter_add_weighted_f32<<<dim3(hb, mc), 256, 0, e->stream>>>(
                 e->d_o, e->d_moe_grp_toks + off + m0, e->d_moe_grp_ewts + off + m0, d_y_out, mc, H_out);
             e->cur_launches += 5u;
