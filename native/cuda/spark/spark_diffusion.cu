@@ -1384,22 +1384,20 @@ static __global__ __launch_bounds__(32, 8) void k_sdpa_general(
             k_lim = valid_k;
         }
 
-        float qv[16];
-        uint32_t n_per = (hd + 31u) >> 5u;
-        for (uint32_t j = 0; j < n_per; ++j) {
-            uint32_t d = lane + j * 32u;
-            qv[j] = (d < hd) ? qp[d] : 0.0f;
+        __shared__ float sqv[512];
+        __shared__ float sacc[512];
+        const uint32_t hd_cap = (hd < 512u) ? hd : 512u;
+        for (uint32_t d = lane; d < hd_cap; d += 32u) {
+            sqv[d] = qp[d];
+            sacc[d] = 0.0f;
         }
-        float acc[16];
-        for (uint32_t j = 0; j < n_per; ++j) acc[j] = 0.0f;
         float m_max = -1e30f, l_sum = 0.0f;
 
         for (uint32_t k = 0; k < k_lim; ++k) {
             const float* kp = K + (static_cast<size_t>(k) * kvh + kh) * hd;
             float dot = 0.0f;
-            for (uint32_t j = 0; j < n_per; ++j) {
-                uint32_t d = lane + j * 32u;
-                if (d < hd) dot = fmaf(qv[j], kp[d], dot);
+            for (uint32_t d = lane; d < hd_cap; d += 32u) {
+                dot = fmaf(sqv[d], kp[d], dot);
             }
             for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
             float score = __shfl_sync(0xFFFFFFFFu, dot, 0) * scale;
@@ -1410,15 +1408,13 @@ static __global__ __launch_bounds__(32, 8) void k_sdpa_general(
             l_sum = l_sum * alpha + p;
             m_max = m_new;
             const float* vp = V + (static_cast<size_t>(k) * kvh + kh) * hd;
-            for (uint32_t j = 0; j < n_per; ++j) {
-                uint32_t d = lane + j * 32u;
-                if (d < hd) acc[j] = acc[j] * alpha + p * vp[d];
+            for (uint32_t d = lane; d < hd_cap; d += 32u) {
+                sacc[d] = fmaf(p, vp[d], sacc[d] * alpha);
             }
         }
         float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-        for (uint32_t j = 0; j < n_per; ++j) {
-            uint32_t d = lane + j * 32u;
-            if (d < hd) op[d] = acc[j] * inv_l;
+        for (uint32_t d = lane; d < hd_cap; d += 32u) {
+            op[d] = sacc[d] * inv_l;
         }
     }
     BE_PDL_TAIL();
