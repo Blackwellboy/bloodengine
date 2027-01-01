@@ -1,11 +1,13 @@
-"""Exercise one loaded dense block on CPU, observing row zero of each launch."""
+"""Exercise one loaded dense block on CPU, following every row of each launch."""
 import json
 import math
 import os
+import re
 from pathlib import Path
 import struct
 import subprocess
 from contextlib import ExitStack
+from functools import cache
 
 from host_loader import build_loader, forward_source
 
@@ -45,21 +47,30 @@ static dim3 blockIdx(0,0), threadIdx(0,0), blockDim(1);
 #define warp_reduce_sum(x) (x)
 #define rsqrtf(x) (1.f / sqrtf(x))
 #define be_sincosf_zerostack(x,s,c) sincosf(x,s,c)
-static void project(const BeMatrix& w, const float* x, float* y) {
+static void project(const BeMatrix& w, const float* x, float* y, unsigned rows) {
     assert(w.kind == MAT_F32);
-    for (unsigned i = 0; i < w.N; ++i) {
+    for (; rows--; x += w.K, y += w.N) for (unsigned i = 0; i < w.N; ++i) {
         double v = w.d_bias ? w.d_bias[i] : 0;
         for (unsigned j = 0; j < w.K; ++j) v += static_cast<float*>(w.d_w)[i*w.K+j] * x[j];
         y[i] = v;
     }
 }
-// Two CPU processes exchange the first row using pipes.
+// Two CPU processes exchange their rows using pipes, in parts that fit a pipe.
 static int join(float* x, unsigned n) {
     float other[256];
-    assert(n <= 256 && write(atoi(getenv("SEND")), x, n*4) == n*4);
-    assert(read(atoi(getenv("RECV")), other, n*4) == n*4);
-    for (unsigned j = 0; j < n; ++j) x[j] += other[j];
+    for (; n; ) {
+        const unsigned part = n < 256 ? n : 256;
+        assert(write(atoi(getenv("SEND")), x, part*4) == part*4);
+        assert(read(atoi(getenv("RECV")), other, part*4) == part*4);
+        for (unsigned j = 0; j < part; ++j) x[j] += other[j];
+        x += part, n -= part;
+    }
     return BE_OK;
+}
+static void embed(const void* table, const int32_t* ids, float* out, unsigned rows, unsigned h, unsigned kind, float scale) {
+    assert(kind == 0);
+    for (unsigned m = 0; m < rows; ++m)
+        for (unsigned i = 0; i < h; ++i) out[m*h+i] = static_cast<const float*>(table)[ids[m]*h+i] * scale;
 }
 """
 kernels = (Path(__file__).resolve().parents[1] / "spark/spark_engine_kernels.cuh").read_text()
@@ -70,50 +81,64 @@ for op in ops:
 
 cpu += r"""
 static int joined(float* d, float* x, const float* post, const float* pre,
-                  float* out, unsigned h, float mult, float pe, float ne, unsigned offset) {
-    join(d,h);
-    if (post) k_eng_rmsnorm_rows(d,post,d,1,h,pe,offset);
-    if (pre) k_eng_add_rmsnorm_rows(x,d,pre,out,1,h,mult,ne,offset);
-    else for (unsigned i=0; i<h; ++i) x[i] += mult*d[i];
+                  float* out, unsigned rows, unsigned h, float mult, float pe, float ne, unsigned offset) {
+    join(d,rows*h);
+    for (blockIdx.x=0; blockIdx.x<rows; ++blockIdx.x) {
+        if (post) k_eng_rmsnorm_rows(d,post,d,rows,h,pe,offset);
+        if (pre) k_eng_add_rmsnorm_rows(x,d,pre,out,rows,h,mult,ne,offset);
+    }
+    blockIdx.x=0;
+    if (!pre) for (unsigned i=0; i<rows*h; ++i) x[i] += mult*d[i];
     return BE_OK;
 }
-#define k_eng_add_scaled_f32(x,d,m,n) do { for (unsigned i=0; i<H; ++i) (x)[i]+=(m)*(d)[i]; } while(0)
-#define k_eng_mlp_act_f32(g,u,a,n,k,c) do { assert((k)==0); for (unsigned i=0; i<e->inter_loc; ++i) \
+#define k_eng_add_scaled_f32(x,d,m,n) do { for (size_t i=0; i<(n); ++i) (x)[i]+=(m)*(d)[i]; } while(0)
+#define k_eng_mlp_act_f32(g,u,a,n,k,c) do { assert((k)==0); for (size_t i=0; i<(n); ++i) \
     (a)[i]=(g)[i]*(u)[i]/(1.f+expf(-(g)[i])); } while(0)
 """
 
 
 def launch(match):
     name, args = match.group().split("<<<", 1)
-    if name in ops + ("k_eng_add_scaled_f32", "k_eng_mlp_act_f32"):
-        return name + args.split(">>>", 1)[1]
+    grid, args = args.split(">>>", 1)
+    if name in ("k_eng_add_scaled_f32", "k_eng_mlp_act_f32"):
+        return name + args
     if name == "k_eng_embed_dense":
-        return "memcpy(e->d_x,e->embed_tokens.d_w,H*4);"
+        return "embed" + args
+    dims = re.match(r"dim3\((.+?), (\w+)\),|(\w+),", grid)
     if name in ("k_eng_sdpa_fp8", "k_spark_fp8_sdpa_ragged_batch"):
-        return "for (unsigned i=0; i<e->q_heads_loc*HD; ++i) e->d_attn[i]=float(int(i%8)-3)/8;"
+        return (f"for (size_t i=0; i<size_t({dims[2]})*e->q_heads_loc*HD; ++i) "
+                "e->d_attn[i]=float(int(i%(e->q_heads_loc*HD)%8)-3)/8;")
+    if name in ops:
+        x, y = (dims[1], dims[2]) if dims[1] else (dims[3], "1")
+        return (f"{{ for (blockIdx.y=0; blockIdx.y<({y}); ++blockIdx.y) for (blockIdx.x=0; blockIdx.x<({x}); ++blockIdx.x) "
+                + name + args + " blockIdx=dim3(0,0); }")
     return "(void)0;"
 
 
 def build(tmp, extra="", trace=launch, inspect=""):
     source = forward_source(trace).replace("#define run_linear(...) ((void)0)",
-                                          "#define run_linear(e,w,x,y,...) project(w,x,y)")
+                                          "#define run_linear(e,w,x,y,rows,...) project(w,x,y,rows)")
     pos = source.index("static bool roce_allreduce_hidden")
     source = source[:pos] + cpu + r"""
 #undef be_roce_allreduce_f32_bf16wire_resnorm
-#define be_roce_allreduce_f32_bf16wire_resnorm(c,d,x,p,w,o,f,s,m,b,h,r,pe,ne,u,a,t) joined(d,x,p,w,o,h,r,pe,ne,u)
+#define be_roce_allreduce_f32_bf16wire_resnorm(c,d,x,p,w,o,f,s,m,b,h,r,pe,ne,u,a,t) joined(d,x,p,w,o,m,h,r,pe,ne,u)
 #undef be_roce_allreduce_f32
-#define be_roce_allreduce_f32(c,x,n,s) join(x,e->info.hidden_size)
+#define be_roce_allreduce_f32(c,x,n,s) join(x,n)
 """ + extra + source[pos:]
     build_loader(tmp, inspect + r"""
     int32_t ids[317] = {};
-    auto show = [&] {
-        for (auto x : {e->d_q, e->d_k, e->d_v, e->d_x})
-            for (int i=0; i<32; ++i) printf("%.9g ",x[i]);
-        puts("");
+    for (int i=0; i<317; ++i) ids[i] = i*7%137;
+    const size_t hd = e->info.head_dim, nq = e->q_heads_loc*hd, nk = e->kv_heads_loc*hd, h = e->info.hidden_size;
+    auto show = [&](unsigned rows) {
+        for (unsigned m=0; m<rows; ++m) {
+            for (auto x : {e->d_q+m*nq, e->d_k+m*nk, e->d_v+m*nk, e->d_x+m*h})
+                for (int i=0; i<32; ++i) printf("%.9g ",x[i]);
+            puts("");
+        }
     };
     auto pass = [&](unsigned m, int pos, bool dynamic=false) {
-        assert(forward_causal_internal(e,ids,m,pos,dynamic?&pos:nullptr,0,true));
-        show();
+        assert(forward_causal_internal(e,ids+pos,m,pos,dynamic?&pos:nullptr,0,true));
+        show(m);
     };
     pass(137,0);
     auto file = std::string(argv[1]) + "/prefix-" + std::to_string(opts.tp_rank);
@@ -125,7 +150,7 @@ def build(tmp, extra="", trace=launch, inspect=""):
     pass(74,63);
     for (unsigned m=1; m<=16; ++m) pass(m,137,true);
     assert(be_engine_bench_batch(e,3,ids,137,1,nullptr,nullptr)==BE_OK);
-    show();
+    show(1);
 """, setup=r"""
     opts.tp_world_size=atoi(getenv("WORLD"));
     opts.tp_rank=atoi(getenv("RANK"));
@@ -135,6 +160,8 @@ def build(tmp, extra="", trace=launch, inspect=""):
 
 
 def compare(tmp, reference, batch_pos=137):
+    reference = cache(reference)
+    passes = [(0,137), (137,1), (0,63), (63,74)] + [(137,m) for m in range(1,17)]
     for world in (1, 2):
         a, b = os.pipe(), os.pipe()
         with ExitStack() as stack:
@@ -157,9 +184,11 @@ def compare(tmp, reference, batch_pos=137):
                         proc.kill()
         for rank, proc in enumerate(procs):
             lines = (tmp/str(rank)).read_text().splitlines()
-            assert proc.returncode == 0 and len(lines) == 21, (world, rank, proc.returncode)
-            for pos, line in zip([0,137,0,63]+[137]*16+[batch_pos], lines):
-                want = reference(rank, world, pos)
+            # The batch ends with the token that the stand-in output head writes, 0.
+            want_rows = [(pos+m, (pos+m)*7%137) for pos, rows in passes for m in range(rows)] + [(batch_pos, 0)]
+            assert proc.returncode == 0 and len(lines) == len(want_rows), (world, rank, proc.returncode, len(lines))
+            for (pos, token), line in zip(want_rows, lines):
+                want = reference(rank, world, pos, token)
                 got = list(map(float, line.split()))
                 assert len(got) == len(want)
                 for i, (x, y) in enumerate(zip(got, want)):

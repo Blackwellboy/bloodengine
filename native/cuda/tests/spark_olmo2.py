@@ -12,9 +12,9 @@ from host_block import build, checkpoint, compare, kernels, launch, linear, rms
 extra = r"""
 static float* wire;
 #undef be_roce_allreduce_bf16
-#define be_roce_allreduce_bf16(c,x,n,s) join(wire,e->info.hidden_size)
+#define be_roce_allreduce_bf16(c,x,n,s) join(wire,n)
 #undef be_roce_allreduce_f32
-#define be_roce_allreduce_f32(c,x,n,s) join(x,(x)==e->d_attn ? 2 : e->info.hidden_size)
+#define be_roce_allreduce_f32(c,x,n,s) join(x,n)
 """
 paired = ("k_eng_qk_squares", "k_eng_qk_scale")
 for op in paired:
@@ -26,8 +26,8 @@ for op in paired:
 def trace(match):
     name, args = match.group().split("<<<", 1)
     if name in paired:
-        return ("{ for (blockIdx.y=0; blockIdx.y<2; ++blockIdx.y) " +
-                name + args.split(">>>", 1)[1] + " blockIdx.y=0; }")
+        return ("{ for (blockIdx.y=0; blockIdx.y<2; ++blockIdx.y) for (blockIdx.x=0; blockIdx.x<M; ++blockIdx.x) " +
+                name + args.split(">>>", 1)[1] + " blockIdx=dim3(0,0); }")
     if name == "k_eng_f32_to_bf16" and "(d_buf," in args:
         return "wire=d_buf;"
     return launch(match)
@@ -62,8 +62,8 @@ def check(tmp, kv, eps=None):
     up = w[p+"mlp.up_proj.weight"] = mat(74)
     down = w[p+"mlp.down_proj.weight"] = mat(128,74)
 
-    def reference(rank, world, pos):
-        x = w["model.embed_tokens.weight"][0]
+    def reference(rank, world, pos, token):
+        x = w["model.embed_tokens.weight"][token]
         result = []
         for name in "qkv":
             row = linear(x, w[a+name+"_proj.weight"])
