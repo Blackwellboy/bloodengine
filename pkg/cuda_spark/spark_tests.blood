@@ -137,3 +137,338 @@ test "live gb10 spark 30-kernel suite and zero-page-cache o_direct arena" {
         assert dio.elements == 65536
     }
 }
+
+test "c abi v2 sizeof layout and zero-stack-overread validation across ffi" {
+    assert std.mem.size_of<RawSparkEngineOptsV2>() == SPARK_OPTS_V2_STRUCT_SIZE.to_u64()
+    assert std.mem.align_of<SparkCounterLine>() == 128u64
+    assert std.mem.size_of<SparkCounterLine>() == 128u64
+    assert std.mem.align_of<SparkTelemetryStats>() == 128u64
+    assert std.mem.size_of<SparkTelemetryStats>() == 512u64
+
+    provide { SparkSys } {
+        let layout = query_abi_v2_layout() catch {
+            _ => { assert false; return },
+        }
+        assert layout.v2_struct_size == SPARK_OPTS_V2_STRUCT_SIZE
+        assert layout.v2_struct_size.to_u64() == std.mem.size_of<RawSparkEngineOptsV2>()
+        assert layout.v2_abi_version == SPARK_ABI_VERSION_V2
+        assert layout.v1_engine_opts_size > 0u32
+        assert layout.v1_engine_opts_abi_version == 1u32
+        assert layout.seed_offset == 8u32
+        assert layout.ssd_cache_dir_offset == 176u32
+        assert layout.peer_addr_offset == 432u32
+
+        // Valid v2 defaults pass C11 validation
+        let good = RawSparkEngineOptsV2.defaults()
+        let _ = good.set_ssd_cache_dir("/nvme/prefix_cache")
+        let _ = good.set_peer_addr("10.10.0.1")
+        good.expert_vram_mb = 1u32
+        good.draft_k_seed = 48u32
+        assert verify_c_opts_v2(good) == 0
+
+        // Truncated/mismatched struct_size or abi_version returns BE_ERR_ABI_MISMATCH (-3) without overread
+        let bad_sz = RawSparkEngineOptsV2.defaults()
+        bad_sz.struct_size = SPARK_OPTS_V2_STRUCT_SIZE - 4u32
+        assert verify_c_opts_v2(bad_sz) == -3
+
+        let bad_ver = RawSparkEngineOptsV2.defaults()
+        bad_ver.abi_version = 1u32
+        assert verify_c_opts_v2(bad_ver) == -3
+
+        // Invalid domain fields return BE_ERR_INVALID_ARG (-2)
+        let bad_tp = RawSparkEngineOptsV2.defaults()
+        bad_tp.tp_world_size = 3u32
+        bad_tp.tp_rank = 3u32
+        assert verify_c_opts_v2(bad_tp) == -2
+
+        let bad_temp = RawSparkEngineOptsV2.defaults()
+        bad_temp.temperature = std.f32.NAN
+        assert verify_c_opts_v2(bad_temp) == -2
+
+        let bad_align = RawSparkEngineOptsV2.defaults()
+        bad_align.engram_dio_align = 1024u32
+        assert verify_c_opts_v2(bad_align) == -2
+
+        let bad_lp = RawSparkEngineOptsV2.defaults()
+        bad_lp.logprobs_top_k = 21u32
+        assert verify_c_opts_v2(bad_lp) == -2
+
+        // run_generate_v2 checks ABI mismatch BEFORE backend availability even on non-Linux hosts
+        let out_toks: Vec<i32> = Vec.filled(8u64, 0i32)
+        let bad_rc: i32 = match try run_generate_v2("/models/test", [1i32, 2i32, 3i32], 8u32, bad_sz, mut out_toks) {
+            .Ok(_) => 0,
+            .Err(SparkError.DispatchFailed { code }) => code,
+            .Err(SparkError.Unavailable) => -1,
+        }
+        assert bad_rc == -3
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn verify_zero_alloc_opts_v2_and_rule0() {
+    let o = RawSparkEngineOptsV2.defaults()
+    assert o.expert_ram_mb == 0u32
+    assert o.kv_mode == SparkKvMode.Fp8E4M3.to_u32()
+    assert o.spec_mode == SparkSpecMode.Auto.to_u32()
+    let ssd_n = o.set_ssd_cache_dir("/nvme/spark_pfx")
+    let peer_n = o.set_peer_addr("192.168.100.1")
+    let draft_n = o.set_draft_dir("/models/dflash2")
+    let eng_n = o.set_engram_dir("/nvme/engram")
+    assert ssd_n == 15u32 && peer_n == 13u32 && draft_n == 15u32 && eng_n == 12u32
+
+    o.ssd_cache_mb = 8192u32
+    o.ram_cache_mb = 2048u32
+    o.engram_in_ram = 1u32
+    o.engram_ram_mb = 4096u32
+    o.engram_dio_align = 4096u32
+    o.expert_offload_mode = SparkExpertOffloadMode.StrataSsd.to_u32()
+    o.expert_vram_mb = 128u32
+    o.expert_ram_mb = 0u32
+    o.expert_lookahead = 1u32
+    o.spec_mode = SparkSpecMode.DFlash2.to_u32()
+    // Rule-0 adaptive: high seed is preserved uncapped!
+    o.draft_k_seed = 48u32
+    o.verify_tree_width = 8u32
+    o.kv_mode = SparkKvMode.Q4.to_u32()
+    o.tp_world_size = 4u32
+    o.tp_rank = 3u32
+    o.port = 0u32
+    o.max_context = 131072u32
+    o.max_batch_size = 64u32
+    o.dcp_size = 4u32
+    o.temperature = 0.6f32
+    o.top_p = 0.95f32
+    o.top_k = 40u32
+    o.min_p = 0.05f32
+    o.repeat_penalty = 1.05f32
+    o.seed = 42u64
+    o.reasoning_budget = 4096u32
+    o.enable_thinking = 1u32
+    o.json_schema_mode = SparkJsonSchemaMode.Tools.to_u32()
+    o.logprobs_top_k = 5u32
+
+    let v = validate_spark_opts_v2(move o) catch {
+        _ => { assert false; return },
+    }
+    assert !v.blocks_load
+    assert v.rule0_adaptive_uncapped
+    assert v.opts.draft_k_seed == 48u32
+    assert v.opts.port == 29520u32
+    assert (v.advisory_warning_bits & ADVISORY_WARN_TINY_EXPERT_VRAM) != 0u32
+    assert (v.advisory_warning_bits & ADVISORY_WARN_UMA_EXPERT_RAM_GUARD) == 0u32
+
+    // Non-zero expert_ram_mb on UMA emits advisory warning without blocking load
+    let o_uma = RawSparkEngineOptsV2.defaults()
+    o_uma.expert_ram_mb = 4096u32
+    o_uma.spec_mode = SparkSpecMode.Off.to_u32()
+    let v_uma = validate_spark_opts_v2(move o_uma) catch {
+        _ => { assert false; return },
+    }
+    assert !v_uma.blocks_load
+    assert !v_uma.rule0_adaptive_uncapped
+    assert (v_uma.advisory_warning_bits & ADVISORY_WARN_UMA_EXPERT_RAM_GUARD) != 0u32
+
+    // Reject ABI mismatch and invalid fields cleanly
+    let o_bad = RawSparkEngineOptsV2.defaults()
+    o_bad.abi_version = 99u32
+    let err_ok = match try validate_spark_opts_v2(move o_bad) {
+        .Err(SparkOptsError.AbiVersionMismatch { got: 99u32, expected: 2u32 }) => true,
+        _ => false,
+    }
+    assert err_ok
+
+    let o_batch = RawSparkEngineOptsV2.defaults()
+    o_batch.max_batch_size = 65u32
+    let batch_err_ok = match try validate_spark_opts_v2(move o_batch) {
+        .Err(SparkOptsError.InvalidBatchSize { batch: 65u32 }) => true,
+        _ => false,
+    }
+    assert batch_err_ok
+}
+
+test "validate_spark_opts_v2 enforces rule-0 uncapped specdec and advisory memory with zero heap allocs" {
+    verify_zero_alloc_opts_v2_and_rule0()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn verify_zero_alloc_cluster_placement_hard_shapes() {
+    let gib: u64 = 1073741824u64
+    let uma_128: u64 = SPARK_GB10_UMA_DEFAULT_BYTES
+
+    // Odd expert count E=137 across TP=1, 2, 3, 4
+    let p1 = plan_spark_cluster_placement(1u32, uma_128, 60u64 * gib, 8u64 * gib, 137u32, .Auto, 0u32, false)
+    assert !p1.blocks_load && p1.cluster.tp_size == 1u32 && p1.experts_per_node == 137u32
+    assert p1.recommended_offload == .Vram && p1.recommended_expert_ram_mb == 0u32
+    assert (p1.advisory_warning_bits & ADVISORY_WARN_ODD_EXPERT_SHARD) == 0u32
+
+    let p2 = plan_spark_cluster_placement(2u32, uma_128, 160u64 * gib, 16u64 * gib, 137u32, .Auto, 0u32, true)
+    assert !p2.blocks_load && p2.cluster.tp_size == 2u32 && p2.cluster.dcp_size == 2u32 && p2.experts_per_node == 69u32
+    assert (p2.advisory_warning_bits & ADVISORY_WARN_ODD_EXPERT_SHARD) != 0u32
+
+    let p3 = plan_spark_cluster_placement(3u32, uma_128, 300u64 * gib, 24u64 * gib, 137u32, .Auto, 0u32, true)
+    assert !p3.blocks_load && p3.cluster.tp_size == 3u32 && p3.experts_per_node == 46u32
+    assert (p3.advisory_warning_bits & ADVISORY_WARN_ODD_EXPERT_SHARD) != 0u32
+
+    let p4 = plan_spark_cluster_placement(4u32, uma_128, 360u64 * gib, 32u64 * gib, 137u32, .Auto, 0u32, true)
+    assert !p4.blocks_load && p4.cluster.tp_size == 4u32 && p4.experts_per_node == 35u32
+    assert p4.recommended_offload == .Vram
+
+    // Frontier MoE E=896 across TP=1..4 (divisible by 1, 2, 4; odd shard warning ONLY on TP=3)
+    let e896_tp3 = plan_spark_cluster_placement(3u32, uma_128, 420u64 * gib, 24u64 * gib, 896u32, .Auto, 0u32, true)
+    assert !e896_tp3.blocks_load && e896_tp3.experts_per_node == 299u32
+    assert e896_tp3.recommended_offload == .StrataSsd
+    assert (e896_tp3.advisory_warning_bits & ADVISORY_WARN_ODD_EXPERT_SHARD) != 0u32
+
+    let e896_tp4 = plan_spark_cluster_placement(4u32, uma_128, 420u64 * gib, 32u64 * gib, 896u32, .Auto, 0u32, true)
+    assert !e896_tp4.blocks_load && e896_tp4.experts_per_node == 224u32
+    assert (e896_tp4.advisory_warning_bits & ADVISORY_WARN_ODD_EXPERT_SHARD) == 0u32
+
+    // Advisory tiny-VRAM warning without refusal (2 GiB UMA with 400 GiB E=896 MoE -> NEVER blocks!)
+    let tiny = plan_spark_cluster_placement(1u32, 2u64 * gib, 400u64 * gib, 2u64 * gib, 896u32, .Auto, 0u32, false)
+    assert !tiny.blocks_load
+    assert tiny.pressure == .ExceedsEstimateAdvisory
+    assert tiny.recommended_offload == .StrataSsd
+    assert (tiny.advisory_warning_bits & ADVISORY_WARN_EXCEEDS_UMA) != 0u32
+    assert (tiny.advisory_warning_bits & ADVISORY_WARN_TINY_EXPERT_VRAM) != 0u32
+
+    // Zero-RAM-explosion UMA budget guard clamps duplicate host-RAM expert cache to 0
+    let guarded = plan_spark_cluster_placement(1u32, uma_128, 100u64 * gib, 12u64 * gib, 896u32, .Auto, 32768u32, false)
+    assert !guarded.blocks_load
+    assert guarded.uma_ram_guard_triggered
+    assert guarded.recommended_expert_ram_mb == 0u32
+    assert (guarded.advisory_warning_bits & ADVISORY_WARN_UMA_EXPERT_RAM_GUARD) != 0u32
+}
+
+test "plan_spark_cluster_placement handles e137 e896 tp1..4 tiny vram and uma ram guard with zero allocs" {
+    verify_zero_alloc_cluster_placement_hard_shapes()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn verify_zero_alloc_prefix_actions_odd_and_rebase64() {
+    let pol = SparkPrefixPolicy { has_ssd_dir: true, use_direct_io: true, prefix_delta_4k: true }
+
+    // Odd prompt 137 tokens: cold miss -> 4K-aligned delta bytes
+    let miss = plan_spark_prefix_action(137u32, 0u32, 512u32, 0u32, 256u32, 4096u32, pol)
+    assert miss.kind == .MissColdPrefill && miss.tier == .RamHot
+    assert miss.matched_tokens == 0u32 && miss.delta_tokens == 137u32
+    assert miss.aligned_delta_bytes == 73728u64 && (miss.aligned_delta_bytes % 4096u64) == 0u64
+
+    // Exact full hit on odd 317 tokens -> zero delta bytes, RAM preferred or SSD when RAM=0
+    let hit_ram = plan_spark_prefix_action(317u32, 317u32, 512u32, 5u32, 128u32, 4096u32, pol)
+    assert hit_ram.kind == .ExactFullReplay && hit_ram.tier == .RamHot
+    assert hit_ram.delta_tokens == 0u32 && hit_ram.aligned_delta_bytes == 0u64 && hit_ram.next_chain_depth == 5u32
+
+    let hit_ssd = plan_spark_prefix_action(317u32, 317u32, 512u32, 5u32, 0u32, 4096u32, pol)
+    assert hit_ssd.kind == .ExactFullReplay && hit_ssd.tier == .SsdDirect4k
+
+    // Partial hit on odd 1025 tokens matching 317 tokens -> 708-token 4K delta append
+    let part = plan_spark_prefix_action(1025u32, 317u32, 512u32, 12u32, 0u32, 4096u32, pol)
+    assert part.kind == .PartialDelta4kAppend && part.tier == .SsdDirect4k
+    assert part.matched_tokens == 317u32 && part.delta_tokens == 708u32
+    assert part.next_chain_depth == 13u32 && !part.should_rebase && part.use_delta_4k
+    assert part.aligned_delta_bytes == 364544u64 && (part.aligned_delta_bytes % 4096u64) == 0u64
+
+    // Depth 62 -> depth 63 stays 4K-delta append; depth 63 -> 64 triggers full rebase!
+    let d62 = plan_spark_prefix_action(4097u32, 1025u32, 1024u32, 62u32, 2u32, 8192u32, pol)
+    assert d62.kind == .PartialDelta4kAppend && !d62.should_rebase && d62.next_chain_depth == 63u32
+    assert d62.tier == .SsdDirect4k
+
+    let rebase64 = plan_spark_prefix_action(4097u32, 1025u32, 1024u32, 63u32, 2u32, 8192u32, pol)
+    assert rebase64.kind == .RebaseFullCheckpoint && rebase64.should_rebase
+    assert rebase64.next_chain_depth == 0u32 && !rebase64.use_delta_4k
+    assert rebase64.tier == .SsdDirect4k
+    assert rebase64.aligned_delta_bytes == 4198400u64 && (rebase64.aligned_delta_bytes % 4096u64) == 0u64
+}
+
+test "plan_spark_prefix_action handles odd lengths partial hits depth-64 rebase and tier routing with zero allocs" {
+    verify_zero_alloc_prefix_actions_odd_and_rebase64()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn verify_zero_alloc_byte_scanner() {
+    let h_none = scan_spark_stop_or_tool_tag("plain streaming decode output 4097 tokens", "STOP!")
+    assert h_none.kind == .None && h_none.match_len == 0u64
+
+    let h_stop = scan_spark_stop_or_tool_tag("hello world USER:trailing", "USER:")
+    assert h_stop.kind == .StopSequence && h_stop.byte_offset == 12u64 && h_stop.match_len == 5u64
+
+    let h_im = scan_spark_stop_or_tool_tag("done<|im_end|>rest", "")
+    assert h_im.kind == .StopSequence && h_im.byte_offset == 4u64 && h_im.match_len == 10u64
+
+    let h_tool = scan_spark_stop_or_tool_tag("call <tool_call>{\"name\":\"ls\"}</tool_call>", "USER:")
+    assert h_tool.kind == .ToolCallOpen && h_tool.byte_offset == 5u64 && h_tool.match_len == 11u64
+
+    let h_tclose = scan_spark_stop_or_tool_tag("{\"a\":1}</tool_call>", "")
+    assert h_tclose.kind == .ToolCallClose && h_tclose.byte_offset == 7u64 && h_tclose.match_len == 12u64
+
+    let h_think = scan_spark_stop_or_tool_tag("pre<think>plan</think>", "")
+    assert h_think.kind == .ThinkOpen && h_think.byte_offset == 3u64 && h_think.match_len == 7u64
+
+    let h_kimi = scan_spark_stop_or_tool_tag("ok◁think▷step◁/think▷", "")
+    assert h_kimi.kind == .ThinkOpen && h_kimi.byte_offset == 2u64 && h_kimi.match_len == 11u64
+
+    let h_kimi_end = scan_spark_stop_or_tool_tag("step◁/think▷done", "")
+    assert h_kimi_end.kind == .ThinkClose && h_kimi_end.byte_offset == 4u64 && h_kimi_end.match_len == 12u64
+}
+
+test "byte-level stop-sequence and tool-tag scanner runs with zero heap allocs" {
+    verify_zero_alloc_byte_scanner()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn verify_zero_alloc_batch_telemetry_and_linear_handles(mut tbl: SparkBatchSlotTable) {
+    // Exercise B=64 SoA continuous batch slot lifecycle with odd lengths 137, 317, 1025, 4097
+    let .Some(s0) = tbl.acquire_slot(1001u64, 137u32, 16u32, 8u32) else { assert false; return }
+    let .Some(s1) = tbl.acquire_slot(1002u64, 317u32, 32u32, 0u32) else { assert false; return }
+    let .Some(s2) = tbl.acquire_slot(1003u64, 1025u32, 64u32, 12u32) else { assert false; return }
+    let .Some(s3) = tbl.acquire_slot(1004u64, 4097u32, 8u32, 4u32) else { assert false; return }
+    assert tbl.active_count == 4u32 && tbl.count_runnable() == 4u32
+
+    assert tbl.advance_slot(s0, 6u32, 10u32)
+    assert tbl.advance_slot(s1, 1u32, 0u32)
+    assert tbl.pause_slot_tool_wait(s2)
+    assert tbl.advance_slot(s3, 8u32, 4u32)
+    assert tbl.count_runnable() == 2u32
+    assert tbl.release_slot(s3)
+    assert tbl.active_count == 3u32
+
+    // Linear SparkSessionPlan retirement path
+    let o_ret = RawSparkEngineOptsV2.defaults()
+    let retired_plan = begin_spark_session(77u64, move o_ret, 32212254720u64, 4294967296u64, 137u32, SPARK_GB10_UMA_DEFAULT_BYTES) catch {
+        _ => { assert false; return },
+    }
+    assert retire_session_plan(move retired_plan) == 77u64
+
+    // Linear SparkSessionPlan -> SparkEngineHandle -> record_step -> release_engine_handle
+    let o_live = RawSparkEngineOptsV2.defaults()
+    o_live.tp_world_size = 2u32
+    o_live.tp_rank = 1u32
+    o_live.draft_k_seed = 15u32
+    let plan = begin_spark_session(88u64, move o_live, 171798691840u64, 8589934592u64, 896u32, SPARK_GB10_UMA_DEFAULT_BYTES) catch {
+        _ => { assert false; return },
+    }
+    let handle = acquire_engine_handle(move plan, 9001u64, 8u32, 64u32)
+    let telemetry = SparkTelemetryStats.new()
+    handle.record_step(mut telemetry, 9u32, 1025u32, 524288u64)
+    handle.record_step(mut telemetry, 15u32, 4097u32, 1048576u64)
+    let receipt = release_engine_handle(move handle)
+    assert receipt.handle_id == 9001u64
+    assert receipt.session_id == 88u64
+    assert receipt.completed_steps == 2u64
+    assert receipt.released_dma_rings == 8u32
+    assert telemetry.decode_steps.total == 2u64
+    assert telemetry.spec_accepted.total == 24u64 && telemetry.spec_accepted.peak == 15u64
+    assert telemetry.prefix_hits.total == 5122u64
+    assert telemetry.strata_ssd_bytes.total == 1572864u64
+
+    assert tbl.release_slot(s0)
+    assert tbl.release_slot(s1)
+    assert tbl.release_slot(s2)
+    assert tbl.active_count == 0u32
+}
+
+test "soa batch slot table align128 telemetry and linear engine handles run with zero heap allocs" {
+    let tbl = SparkBatchSlotTable.new(64u32)
+    assert tbl.capacity == 64u32
+    verify_zero_alloc_batch_telemetry_and_linear_handles(mut tbl)
+}

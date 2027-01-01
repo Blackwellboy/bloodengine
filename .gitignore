@@ -38,5 +38,9 @@ CMakeFiles/
 *.bin
 *.ds41j
 
-# Private internal X-Ray forensics tooling (kept in private wiki)
-scripts/*xray*.py
+# Private internal X-Ray, profiling, and benchmark/audit scripts (NEVER commit publicly!)
+.bloodengine-private/
+private/
+scripts/*xray*
+scripts/*audit*
+*_xray*.py

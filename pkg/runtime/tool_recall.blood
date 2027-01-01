@@ -1,0 +1,1288 @@
+namespace bloodengine.runtime
+
+// Clean-Room Zero-Alloc `ToolRecallCache` & Canonical RFC-8259 JSON Equivalence
+// Preserves KV prefix caches across multi-turn coding-agent conversations when clients
+// re-serialize model-emitted tool-call JSON arguments with reordered object keys, altered
+// whitespace, or equivalent string/number formatting, while refusing recall whenever any
+// semantic value, array element order, or field differs.
+
+pub const TOOL_RECALL_NONE: u32 = 4294967295u32
+pub const TOOL_RECALL_HASH_BUCKETS: u32 = 256u32
+pub const TOOL_RECALL_JSON_MAX_DEPTH: u32 = 64u32
+
+/// Columnar `@derive(std.SoA)` metadata row for bounded LRU/ring `ToolRecallCache` entries.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct ToolRecallEntryRow {
+    pub call_id_hash: u64,
+    pub args_canon_hash_lo: u64,
+    pub args_canon_hash_hi: u64,
+    pub id_offset: u32,
+    pub id_len: u32,
+    pub args_offset: u32,
+    pub args_len: u32,
+    pub prev_lru: u32,
+    pub next_lru: u32,
+    pub next_hash: u32,
+    pub hit_count: u32,
+    pub active: bool,
+}
+
+/// Bounded ring/LRU `ToolRecallCache` with `@derive(std.SoA)` metadata and pre-allocated
+/// contiguous byte rings for `@budget(max_heap_allocs: 0)` hot-path lookups and inserts.
+pub struct ToolRecallCache {
+    pub entries: ToolRecallEntryRow.SoA,
+    pub hash_heads: Vec<u32>,
+    pub id_ring: Vec<u8>,
+    pub args_ring: Vec<u8>,
+    pub id_ring_cap: u32,
+    pub args_ring_cap: u32,
+    pub id_write_pos: u32,
+    pub args_write_pos: u32,
+    pub free_head: u32,
+    pub lru_head: u32,
+    pub lru_tail: u32,
+    pub capacity: u32,
+    pub used_entries: u32,
+    pub hits: u64,
+    pub misses: u64,
+    pub semantic_mismatches: u64,
+    pub evictions: u64,
+}
+
+// ============================================================================
+// Zero-Alloc Canonical RFC-8259 JSON Hash & Equivalence Comparator
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn splitmix64(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15u64
+    let z2 = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    let z3 = (z2 ^ (z2 >> 27)) * 0x94d049bb133111ebu64
+    z3 ^ (z3 >> 31)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix128(lo: u64, hi: u64, v: u64) -> (u64, u64) {
+    let nlo = (lo ^ v) * 1099511628211u64
+    let nhi = splitmix64(hi ^ (v * 0x9e3779b97f4a7c15u64) ^ (nlo >> 29))
+    (nlo, nhi)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_bytes_64(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64 ^ (data.len() * 0x9e3779b97f4a7c15u64)
+    let i: u64 = 0u64
+    while i < data.len() {
+        h = (h ^ data[i].to_u64()) * 1099511628211u64
+        i += 1u64
+    }
+    splitmix64(h)
+}
+
+@inline(always)
+priv fn is_json_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+@inline
+priv fn skip_json_ws(raw: [u8], pos: u64) -> u64 {
+    let i = pos
+    let n = raw.len()
+    while i < n && is_json_ws(raw[i]) {
+        i += 1u64
+    }
+    i
+}
+
+@inline(always)
+priv fn hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_i32()
+    }
+    if b >= 'a' && b <= 'f' {
+        return 10i32 + (b - 'a').to_i32()
+    }
+    if b >= 'A' && b <= 'F' {
+        return 10i32 + (b - 'A').to_i32()
+    }
+    -1i32
+}
+
+@inline
+priv fn parse_hex4(raw: [u8], pos: u64) -> i32 {
+    if pos + 4u64 > raw.len() {
+        return -1i32
+    }
+    let h0 = hex_val(raw[pos])
+    let h1 = hex_val(raw[pos + 1u64])
+    let h2 = hex_val(raw[pos + 2u64])
+    let h3 = hex_val(raw[pos + 3u64])
+    if h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0 {
+        return -1i32
+    }
+    (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+}
+
+@derive(Copy, Eq)
+priv enum JsonStrStep {
+    End,
+    Invalid,
+    Scalar { cp: u32 },
+}
+
+/// Decode next Unicode scalar from a JSON string literal (`pos` starts after opening `"`).
+/// Normalizes all RFC-8259 escapes (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`,
+/// and UTF-16 surrogate pairs) identically to raw UTF-8 scalars with `0` heap allocations!
+@inline
+priv fn next_json_str_scalar(raw: [u8], mut pos: u64) -> JsonStrStep {
+    let n = raw.len()
+    if pos >= n {
+        return .Invalid
+    }
+    let b = raw[pos]
+    if b == '"' {
+        pos += 1u64
+        return .End
+    }
+    if b < 0x20u8 {
+        return .Invalid
+    }
+    if b == '\\' {
+        if pos + 1u64 >= n {
+            return .Invalid
+        }
+        let esc = raw[pos + 1u64]
+        if esc == 'u' {
+            let u1 = parse_hex4(raw, pos + 2u64)
+            if u1 < 0 {
+                return .Invalid
+            }
+            pos += 6u64
+            let c1 = u1.to_u32()
+            if c1 >= 0xD800u32 && c1 <= 0xDBFFu32 {
+                // High surrogate MUST pair with `\uDC00..\uDFFF`
+                if pos + 6u64 > n || raw[pos] != '\\' || raw[pos + 1u64] != 'u' {
+                    return .Invalid
+                }
+                let u2 = parse_hex4(raw, pos + 2u64)
+                if u2 < 0 {
+                    return .Invalid
+                }
+                let c2 = u2.to_u32()
+                if c2 < 0xDC00u32 || c2 > 0xDFFFu32 {
+                    return .Invalid
+                }
+                pos += 6u64
+                let combined = 0x10000u32 + ((c1 - 0xD800u32) << 10) + (c2 - 0xDC00u32)
+                return .Scalar { cp: combined }
+            }
+            if c1 >= 0xDC00u32 && c1 <= 0xDFFFu32 {
+                return .Invalid
+            }
+            return .Scalar { cp: c1 }
+        }
+        let decoded: u32 = match esc {
+            '"' => 0x22u32,
+            '\\' => 0x5Cu32,
+            '/' => 0x2Fu32,
+            'b' => 0x08u32,
+            'f' => 0x0Cu32,
+            'n' => 0x0Au32,
+            'r' => 0x0Du32,
+            't' => 0x09u32,
+            _ => {
+                return .Invalid
+            },
+        }
+        pos += 2u64
+        return .Scalar { cp: decoded }
+    }
+    if b < 0x80u8 {
+        pos += 1u64
+        return .Scalar { cp: b.to_u32() }
+    }
+    // Decode strict UTF-8 multibyte scalar so raw UTF-8 matches `\uXXXX` escapes identically
+    if (b & 0xE0u8) == 0xC0u8 {
+        if pos + 1u64 >= n {
+            return .Invalid
+        }
+        let b1 = raw[pos + 1u64]
+        if (b1 & 0xC0u8) != 0x80u8 {
+            return .Invalid
+        }
+        let cp = ((b & 0x1Fu8).to_u32() << 6) | (b1 & 0x3Fu8).to_u32()
+        if cp < 0x80u32 {
+            return .Invalid
+        }
+        pos += 2u64
+        return .Scalar { cp: cp }
+    }
+    if (b & 0xF0u8) == 0xE0u8 {
+        if pos + 2u64 >= n {
+            return .Invalid
+        }
+        let b1 = raw[pos + 1u64]
+        let b2 = raw[pos + 2u64]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
+            return .Invalid
+        }
+        let cp = ((b & 0x0Fu8).to_u32() << 12) | ((b1 & 0x3Fu8).to_u32() << 6) | (b2 & 0x3Fu8).to_u32()
+        if cp < 0x800u32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+            return .Invalid
+        }
+        pos += 3u64
+        return .Scalar { cp: cp }
+    }
+    if (b & 0xF8u8) == 0xF0u8 {
+        if pos + 3u64 >= n {
+            return .Invalid
+        }
+        let b1 = raw[pos + 1u64]
+        let b2 = raw[pos + 2u64]
+        let b3 = raw[pos + 3u64]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+            return .Invalid
+        }
+        let cp = ((b & 0x07u8).to_u32() << 18)
+            | ((b1 & 0x3Fu8).to_u32() << 12)
+            | ((b2 & 0x3Fu8).to_u32() << 6)
+            | (b3 & 0x3Fu8).to_u32()
+        if cp < 0x10000u32 || cp > 0x10FFFFu32 {
+            return .Invalid
+        }
+        pos += 4u64
+        return .Scalar { cp: cp }
+    }
+    .Invalid
+}
+
+/// Canonical 128-bit hash of a JSON string starting at opening `"` (`pos`).
+/// Returns `(valid, end_pos, hash_lo, hash_hi)`.
+@inline
+@overflow(wrap)
+priv fn json_string_hash(raw: [u8], start: u64) -> (bool, u64, u64, u64) {
+    if start >= raw.len() || raw[start] != '"' {
+        return (false, start, 0u64, 0u64)
+    }
+    let pos = start + 1u64
+    let lo: u64 = 0x517cc1b727220a95u64
+    let hi: u64 = 0x9e3779b97f4a7c15u64
+    let count: u64 = 0u64
+    while true {
+        let step = next_json_str_scalar(raw, mut pos)
+        match step {
+            .End => {
+                let fin = mix128(lo, hi, count ^ 0x53545249u64)
+                return (true, pos, fin.0, fin.1)
+            },
+            .Invalid => {
+                return (false, pos, 0u64, 0u64)
+            },
+            .Scalar { cp } => {
+                let m = mix128(lo, hi, cp.to_u64())
+                lo = m.0
+                hi = m.1
+                count += 1u64
+            },
+        }
+    }
+    (false, pos, 0u64, 0u64)
+}
+
+/// Exact escape-normalized string equality between two JSON strings starting at their opening `"`.
+/// Returns `(equal, end_a, end_b)`.
+@inline
+priv fn json_string_equal(a: [u8], start_a: u64, b: [u8], start_b: u64) -> (bool, u64, u64) {
+    if start_a >= a.len() || start_b >= b.len() || a[start_a] != '"' || b[start_b] != '"' {
+        return (false, start_a, start_b)
+    }
+    let pa = start_a + 1u64
+    let pb = start_b + 1u64
+    while true {
+        let sa = next_json_str_scalar(a, mut pa)
+        let sb = next_json_str_scalar(b, mut pb)
+        match sa {
+            .End => {
+                if sb is .End {
+                    return (true, pa, pb)
+                }
+                return (false, pa, pb)
+            },
+            .Invalid => {
+                return (false, pa, pb)
+            },
+            .Scalar { cp: ca } => {
+                match sb {
+                    .Scalar { cp: cb } if ca == cb => {},
+                    _ => {
+                        return (false, pa, pb)
+                    },
+                }
+            },
+        }
+    }
+    (false, pa, pb)
+}
+
+/// Exact arbitrary-precision canonical descriptor for a validated RFC-8259 JSON number (`0` allocs!).
+@derive(Copy, Eq)
+priv struct JsonNumCanon {
+    pub valid: bool,
+    pub end_pos: u64,
+    pub is_zero: bool,
+    pub negative: bool,
+    pub first_sig: u64,
+    pub last_sig: u64,
+    pub exp10: i64,
+}
+
+@inline
+priv fn parse_json_num_canon(raw: [u8], start: u64) -> JsonNumCanon {
+    let n = raw.len()
+    let i = start
+    if i >= n {
+        return JsonNumCanon { valid: false, end_pos: i, is_zero: true, negative: false, first_sig: 0u64, last_sig: 0u64, exp10: 0i64 }
+    }
+    let neg = false
+    if raw[i] == '-' {
+        neg = true
+        i += 1u64
+    }
+    if i >= n {
+        return JsonNumCanon { valid: false, end_pos: i, is_zero: true, negative: false, first_sig: 0u64, last_sig: 0u64, exp10: 0i64 }
+    }
+
+    let has_sig = false
+    let first_sig: u64 = 0u64
+    let last_sig: u64 = 0u64
+    let first_sig_place: i64 = 0i64
+    let int_digits_after_first: i64 = 0i64
+
+    // Integer part: `0` (no leading zeros!) or `[1-9][0-9]*`
+    if raw[i] == '0' {
+        i += 1u64
+        if i < n && raw[i] >= '0' && raw[i] <= '9' {
+            return JsonNumCanon { valid: false, end_pos: i, is_zero: true, negative: false, first_sig: 0u64, last_sig: 0u64, exp10: 0i64 }
+        }
+    } else if raw[i] >= '1' && raw[i] <= '9' {
+        has_sig = true
+        first_sig = i
+        last_sig = i
+        i += 1u64
+        while i < n && raw[i] >= '0' && raw[i] <= '9' {
+            if raw[i] != '0' {
+                last_sig = i
+            }
+            int_digits_after_first += 1i64
+            i += 1u64
+        }
+        first_sig_place = int_digits_after_first
+    } else {
+        return JsonNumCanon { valid: false, end_pos: i, is_zero: true, negative: false, first_sig: 0u64, last_sig: 0u64, exp10: 0i64 }
+    }
+
+    // Optional fractional part: `.` followed by 1+ digits
+    if i < n && raw[i] == '.' {
+        i += 1u64
+        let frac_start = i
+        let frac_idx: i64 = 0i64
+        while i < n && raw[i] >= '0' && raw[i] <= '9' {
+            frac_idx += 1i64
+            if raw[i] != '0' {
+                if !has_sig {
+                    has_sig = true
+                    first_sig = i
+                    first_sig_place = -frac_idx
+                }
+                last_sig = i
+            }
+            i += 1u64
+        }
+        if i == frac_start {
+            return JsonNumCanon { valid: false, end_pos: i, is_zero: true, negative: false, first_sig: 0u64, last_sig: 0u64, exp10: 0i64 }
+        }
+    }
+
+    // Optional exponent part: `[eE][+-]?[0-9]+`
+    let parsed_exp: i64 = 0i64
+    if i < n && (raw[i] == 'e' || raw[i] == 'E') {
+        i += 1u64
+        let exp_neg = false
+        if i < n && (raw[i] == '+' || raw[i] == '-') {
+            exp_neg = raw[i] == '-'
+            i += 1u64
+        }
+        let exp_start = i
+        while i < n && raw[i] >= '0' && raw[i] <= '9' {
+            if parsed_exp < 1_000_000_000_000i64 {
+                parsed_exp = parsed_exp * 10i64 + (raw[i] - '0').to_i64()
+            }
+            i += 1u64
+        }
+        if i == exp_start {
+            return JsonNumCanon { valid: false, end_pos: i, is_zero: true, negative: false, first_sig: 0u64, last_sig: 0u64, exp10: 0i64 }
+        }
+        if exp_neg {
+            parsed_exp = -parsed_exp
+        }
+    }
+
+    if !has_sig {
+        return JsonNumCanon {
+            valid: true,
+            end_pos: i,
+            is_zero: true,
+            negative: false,
+            first_sig: 0u64,
+            last_sig: 0u64,
+            exp10: 0i64,
+        }
+    }
+    JsonNumCanon {
+        valid: true,
+        end_pos: i,
+        is_zero: false,
+        negative: neg,
+        first_sig: first_sig,
+        last_sig: last_sig,
+        exp10: parsed_exp + first_sig_place,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn json_num_hash(raw: [u8], nc: JsonNumCanon) -> (u64, u64) {
+    let lo: u64 = 0x4e554d4245520001u64
+    let hi: u64 = 0x243f6a8885a308d3u64
+    if nc.is_zero {
+        return mix128(lo, hi, 0u64)
+    }
+    let m1 = mix128(lo, hi, if nc.negative { 1u64 } else { 2u64 })
+    let m2 = mix128(m1.0, m1.1, nc.exp10.to_u64())
+    let cur_lo = m2.0
+    let cur_hi = m2.1
+    let i = nc.first_sig
+    while i <= nc.last_sig {
+        let b = raw[i]
+        if b != '.' {
+            let m = mix128(cur_lo, cur_hi, b.to_u64())
+            cur_lo = m.0
+            cur_hi = m.1
+        }
+        i += 1u64
+    }
+    (cur_lo, cur_hi)
+}
+
+@inline
+priv fn json_num_equal(a: [u8], na: JsonNumCanon, b: [u8], nb: JsonNumCanon) -> bool {
+    if !na.valid || !nb.valid {
+        return false
+    }
+    if na.is_zero && nb.is_zero {
+        return true
+    }
+    if na.is_zero != nb.is_zero || na.negative != nb.negative || na.exp10 != nb.exp10 {
+        return false
+    }
+    let ia = na.first_sig
+    let ib = nb.first_sig
+    while ia <= na.last_sig && ib <= nb.last_sig {
+        if a[ia] == '.' {
+            ia += 1u64
+            continue
+        }
+        if b[ib] == '.' {
+            ib += 1u64
+            continue
+        }
+        if a[ia] != b[ib] {
+            return false
+        }
+        ia += 1u64
+        ib += 1u64
+    }
+    while ia <= na.last_sig && a[ia] == '.' {
+        ia += 1u64
+    }
+    while ib <= nb.last_sig && b[ib] == '.' {
+        ib += 1u64
+    }
+    ia > na.last_sig && ib > nb.last_sig
+}
+
+@inline
+priv fn match_lit(raw: [u8], pos: u64, lit: [u8]) -> bool {
+    if pos + lit.len() > raw.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < lit.len() {
+        if raw[pos + i] != lit[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wrap_fold_arr_elem(lo: u64, hi: u64, elo: u64, ehi: u64, idx: u64) -> (u64, u64) {
+    let m1 = mix128(lo, hi, elo ^ (idx * 0x9e3779b97f4a7c15u64))
+    mix128(m1.0, m1.1, ehi + idx)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wrap_obj_pair_hash(klo: u64, khi: u64, vlo: u64, vhi: u64) -> (u64, u64) {
+    let pair_lo = splitmix64(klo ^ (vlo * 0x9e3779b97f4a7c15u64) ^ (vhi >> 17))
+    let pair_hi = splitmix64(khi ^ (vhi * 0xbf58476d1ce4e5b9u64) ^ (vlo >> 19))
+    (pair_lo, pair_hi)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wrap_add_u64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+/// Recursive-descent bounded-stack canonical JSON value hasher (`depth <= 64`, `0` allocs!).
+/// Object `{...}` hashes are strictly order-independent; array `[...]` hashes are strictly order-sensitive.
+priv fn json_val_hash(raw: [u8], start: u64, depth: u32) -> (bool, u64, u64, u64) {
+    if depth > TOOL_RECALL_JSON_MAX_DEPTH {
+        return (false, start, 0u64, 0u64)
+    }
+    let pos = skip_json_ws(raw, start)
+    let n = raw.len()
+    if pos >= n {
+        return (false, pos, 0u64, 0u64)
+    }
+    let b = raw[pos]
+
+    if b == '"' {
+        return json_string_hash(raw, pos)
+    }
+    if b == 't' {
+        if match_lit(raw, pos, b"true") {
+            return (true, pos + 4u64, 0x7472756500000001u64, 0x9e3779b97f4a7c15u64)
+        }
+        return (false, pos, 0u64, 0u64)
+    }
+    if b == 'f' {
+        if match_lit(raw, pos, b"false") {
+            return (true, pos + 5u64, 0x66616c7365000002u64, 0xbf58476d1ce4e5b9u64)
+        }
+        return (false, pos, 0u64, 0u64)
+    }
+    if b == 'n' {
+        if match_lit(raw, pos, b"null") {
+            return (true, pos + 4u64, 0x6e756c6c00000003u64, 0x94d049bb133111ebu64)
+        }
+        return (false, pos, 0u64, 0u64)
+    }
+    if b == '-' || (b >= '0' && b <= '9') {
+        let nc = parse_json_num_canon(raw, pos)
+        if !nc.valid {
+            return (false, pos, 0u64, 0u64)
+        }
+        let nh = json_num_hash(raw, nc)
+        return (true, nc.end_pos, nh.0, nh.1)
+    }
+    if b == '[' {
+        let p = skip_json_ws(raw, pos + 1u64)
+        let lo: u64 = 0x4152524159000001u64
+        let hi: u64 = 0x517cc1b727220a95u64
+        let count: u64 = 0u64
+        if p < n && raw[p] == ']' {
+            let fin = mix128(lo, hi, 0u64)
+            return (true, p + 1u64, fin.0, fin.1)
+        }
+        while true {
+            let elem = json_val_hash(raw, p, depth + 1u32)
+            if !elem.0 {
+                return (false, elem.1, 0u64, 0u64)
+            }
+            // Sequential index-dependent fold -> strictly order-sensitive for arrays!
+            let m2 = wrap_fold_arr_elem(lo, hi, elem.2, elem.3, count)
+            lo = m2.0
+            hi = m2.1
+            count += 1u64
+            p = skip_json_ws(raw, elem.1)
+            if p >= n {
+                return (false, p, 0u64, 0u64)
+            }
+            if raw[p] == ']' {
+                let fin = mix128(lo, hi, count)
+                return (true, p + 1u64, fin.0, fin.1)
+            }
+            if raw[p] != ',' {
+                return (false, p, 0u64, 0u64)
+            }
+            p = skip_json_ws(raw, p + 1u64)
+        }
+    }
+    if b == '{' {
+        let p = skip_json_ws(raw, pos + 1u64)
+        let sum_lo: u64 = 0u64
+        let sum_hi: u64 = 0u64
+        let xor_lo: u64 = 0u64
+        let xor_hi: u64 = 0u64
+        let count: u64 = 0u64
+        if p < n && raw[p] == '}' {
+            let fin = mix128(0x4f424a4543540001u64, 0x243f6a8885a308d3u64, 0u64)
+            return (true, p + 1u64, fin.0, fin.1)
+        }
+        while true {
+            if p >= n || raw[p] != '"' {
+                return (false, p, 0u64, 0u64)
+            }
+            let kh = json_string_hash(raw, p)
+            if !kh.0 {
+                return (false, kh.1, 0u64, 0u64)
+            }
+            p = skip_json_ws(raw, kh.1)
+            if p >= n || raw[p] != ':' {
+                return (false, p, 0u64, 0u64)
+            }
+            let vh = json_val_hash(raw, p + 1u64, depth + 1u32)
+            if !vh.0 {
+                return (false, vh.1, 0u64, 0u64)
+            }
+            // Commutative pair accumulator (wrapping sum + XOR) -> 100% key-order independent!
+            let ph = wrap_obj_pair_hash(kh.2, kh.3, vh.2, vh.3)
+            sum_lo = wrap_add_u64(sum_lo, ph.0)
+            sum_hi = wrap_add_u64(sum_hi, ph.1)
+            xor_lo ^= ph.0
+            xor_hi ^= ph.1
+            count += 1u64
+
+            p = skip_json_ws(raw, vh.1)
+            if p >= n {
+                return (false, p, 0u64, 0u64)
+            }
+            if raw[p] == '}' {
+                let m1 = mix128(0x4f424a4543540001u64 ^ count, 0x243f6a8885a308d3u64, sum_lo)
+                let m2 = mix128(m1.0, m1.1, sum_hi)
+                let m3 = mix128(m2.0, m2.1, xor_lo)
+                let m4 = mix128(m3.0, m3.1, xor_hi)
+                return (true, p + 1u64, m4.0, m4.1)
+            }
+            if raw[p] != ',' {
+                return (false, p, 0u64, 0u64)
+            }
+            p = skip_json_ws(raw, p + 1u64)
+        }
+    }
+    (false, pos, 0u64, 0u64)
+}
+
+/// Skip and validate one JSON value starting at `start` (`depth <= 64`, `0` allocs).
+priv fn json_skip_value(raw: [u8], start: u64, depth: u32) -> (bool, u64) {
+    let h = json_val_hash(raw, start, depth)
+    (h.0, h.1)
+}
+
+/// Count entries in a validated JSON object starting at `{`, returning `(valid, end_pos, count)`.
+priv fn json_object_count_and_end(raw: [u8], start: u64, depth: u32) -> (bool, u64, u64) {
+    let n = raw.len()
+    if start >= n || raw[start] != '{' || depth > TOOL_RECALL_JSON_MAX_DEPTH {
+        return (false, start, 0u64)
+    }
+    let p = skip_json_ws(raw, start + 1u64)
+    if p < n && raw[p] == '}' {
+        return (true, p + 1u64, 0u64)
+    }
+    let count: u64 = 0u64
+    while true {
+        if p >= n || raw[p] != '"' {
+            return (false, p, 0u64)
+        }
+        let ks = json_string_hash(raw, p)
+        if !ks.0 {
+            return (false, ks.1, 0u64)
+        }
+        p = skip_json_ws(raw, ks.1)
+        if p >= n || raw[p] != ':' {
+            return (false, p, 0u64)
+        }
+        let vs = json_skip_value(raw, p + 1u64, depth + 1u32)
+        if !vs.0 {
+            return (false, vs.1, 0u64)
+        }
+        count += 1u64
+        p = skip_json_ws(raw, vs.1)
+        if p >= n {
+            return (false, p, 0u64)
+        }
+        if raw[p] == '}' {
+            return (true, p + 1u64, count)
+        }
+        if raw[p] != ',' {
+            return (false, p, 0u64)
+        }
+        p = skip_json_ws(raw, p + 1u64)
+    }
+    (false, p, 0u64)
+}
+
+/// Count exact `(key, value)` matches of `(a[ka..], a[va..])` inside object `obj[obj_start..]`.
+priv fn count_object_pair_matches(
+    a: [u8],
+    ka_pos: u64,
+    va_pos: u64,
+    obj: [u8],
+    obj_start: u64,
+    depth: u32,
+) -> (u64, u64, u64) {
+    // Returns `(key_match_count, pair_match_count, first_matched_val_pos)`
+    let n = obj.len()
+    let p = skip_json_ws(obj, obj_start + 1u64)
+    if p < n && obj[p] == '}' {
+        return (0u64, 0u64, 0u64)
+    }
+    let key_hits: u64 = 0u64
+    let pair_hits: u64 = 0u64
+    let first_vpos: u64 = 0u64
+    while true {
+        let kpos = p
+        let keq = json_string_equal(a, ka_pos, obj, kpos)
+        let k_end = if keq.0 {
+            keq.2
+        } else {
+            json_string_hash(obj, kpos).1
+        }
+        p = skip_json_ws(obj, k_end)
+        // `obj` was already syntax-validated by `json_object_count_and_end`, so `:` exists
+        let vpos = skip_json_ws(obj, p + 1u64)
+        let vs = json_skip_value(obj, vpos, depth + 1u32)
+        if keq.0 {
+            if key_hits == 0u64 {
+                first_vpos = vpos
+            }
+            key_hits += 1u64
+            let veq = json_val_equal(a, va_pos, obj, vpos, depth + 1u32)
+            if veq.0 {
+                pair_hits += 1u64
+            }
+        }
+        p = skip_json_ws(obj, vs.1)
+        if p >= n || obj[p] == '}' {
+            break
+        }
+        p = skip_json_ws(obj, p + 1u64)
+    }
+    (key_hits, pair_hits, first_vpos)
+}
+
+/// Bounded-stack recursive-descent canonical JSON value comparator (`depth <= 64`, `0` allocs!).
+/// Returns `(equal, end_a, end_b)`.
+priv fn json_val_equal(
+    a: [u8],
+    start_a: u64,
+    b: [u8],
+    start_b: u64,
+    depth: u32,
+) -> (bool, u64, u64) {
+    if depth > TOOL_RECALL_JSON_MAX_DEPTH {
+        return (false, start_a, start_b)
+    }
+    let pa = skip_json_ws(a, start_a)
+    let pb = skip_json_ws(b, start_b)
+    if pa >= a.len() || pb >= b.len() {
+        return (false, pa, pb)
+    }
+    let ba = a[pa]
+    let bb = b[pb]
+
+    if ba == '"' && bb == '"' {
+        return json_string_equal(a, pa, b, pb)
+    }
+    if ba == 't' && bb == 't' {
+        if match_lit(a, pa, b"true") && match_lit(b, pb, b"true") {
+            return (true, pa + 4u64, pb + 4u64)
+        }
+        return (false, pa, pb)
+    }
+    if ba == 'f' && bb == 'f' {
+        if match_lit(a, pa, b"false") && match_lit(b, pb, b"false") {
+            return (true, pa + 5u64, pb + 5u64)
+        }
+        return (false, pa, pb)
+    }
+    if ba == 'n' && bb == 'n' {
+        if match_lit(a, pa, b"null") && match_lit(b, pb, b"null") {
+            return (true, pa + 4u64, pb + 4u64)
+        }
+        return (false, pa, pb)
+    }
+    if (ba == '-' || (ba >= '0' && ba <= '9')) && (bb == '-' || (bb >= '0' && bb <= '9')) {
+        let na = parse_json_num_canon(a, pa)
+        let nb = parse_json_num_canon(b, pb)
+        if !na.valid || !nb.valid {
+            return (false, pa, pb)
+        }
+        return (json_num_equal(a, na, b, nb), na.end_pos, nb.end_pos)
+    }
+    if ba == '[' && bb == '[' {
+        let ia = skip_json_ws(a, pa + 1u64)
+        let ib = skip_json_ws(b, pb + 1u64)
+        let a_empty = ia < a.len() && a[ia] == ']'
+        let b_empty = ib < b.len() && b[ib] == ']'
+        if a_empty && b_empty {
+            return (true, ia + 1u64, ib + 1u64)
+        }
+        if a_empty != b_empty {
+            return (false, ia, ib)
+        }
+        while true {
+            let eq = json_val_equal(a, ia, b, ib, depth + 1u32)
+            if !eq.0 {
+                return (false, eq.1, eq.2)
+            }
+            ia = skip_json_ws(a, eq.1)
+            ib = skip_json_ws(b, eq.2)
+            if ia >= a.len() || ib >= b.len() {
+                return (false, ia, ib)
+            }
+            if a[ia] == ']' && b[ib] == ']' {
+                return (true, ia + 1u64, ib + 1u64)
+            }
+            if a[ia] != ',' || b[ib] != ',' {
+                return (false, ia, ib)
+            }
+            ia = skip_json_ws(a, ia + 1u64)
+            ib = skip_json_ws(b, ib + 1u64)
+        }
+    }
+    if ba == '{' && bb == '{' {
+        let info_a = json_object_count_and_end(a, pa, depth)
+        if !info_a.0 {
+            return (false, info_a.1, pb)
+        }
+        let info_b = json_object_count_and_end(b, pb, depth)
+        if !info_b.0 || info_a.2 != info_b.2 {
+            return (false, info_a.1, info_b.1)
+        }
+        if info_a.2 == 0u64 {
+            return (true, info_a.1, info_b.1)
+        }
+        // Order-independent exact multiset bijection across object entries!
+        let p = skip_json_ws(a, pa + 1u64)
+        while true {
+            let ka_pos = p
+            let ks = json_string_hash(a, ka_pos)
+            p = skip_json_ws(a, ks.1)
+            let va_pos = skip_json_ws(a, p + 1u64)
+            let vs = json_skip_value(a, va_pos, depth + 1u32)
+
+            let in_b = count_object_pair_matches(a, ka_pos, va_pos, b, pb, depth)
+            if in_b.1 == 0u64 {
+                return (false, info_a.1, info_b.1)
+            }
+            // Fast path when key occurs once in B (99.99% of JSON objects): check uniqueness in A only if needed
+            let in_a = count_object_pair_matches(a, ka_pos, va_pos, a, pa, depth)
+            if in_a.0 != in_b.0 || in_a.1 != in_b.1 {
+                return (false, info_a.1, info_b.1)
+            }
+
+            p = skip_json_ws(a, vs.1)
+            if p >= a.len() || a[p] == '}' {
+                break
+            }
+            p = skip_json_ws(a, p + 1u64)
+        }
+        return (true, info_a.1, info_b.1)
+    }
+    (false, pa, pb)
+}
+
+/// Compute an order-independent (for objects) and order-sensitive (for arrays) canonical 128-bit
+/// JSON hash with `0` heap allocations (`Option.None` on malformed JSON or depth > 64).
+@inline
+pub fn json_canonical_hash(raw: [u8]) -> Option<(u64, u64)> {
+    let res = json_val_hash(raw, 0u64, 0u32)
+    if !res.0 {
+        return .None
+    }
+    let tail = skip_json_ws(raw, res.1)
+    if tail != raw.len() {
+        return .None
+    }
+    .Some((res.2, res.3))
+}
+
+/// Convenience `str` wrapper for `json_canonical_hash` (`let raw: [u8] = s`).
+@inline
+pub fn json_canonical_hash_str(s: str) -> Option<(u64, u64)> {
+    let raw: [u8] = s
+    json_canonical_hash(raw)
+}
+
+/// Zero-allocation bounded-stack semantic JSON equivalence comparator:
+/// - Order-independent for `{...}` object keys (arbitrarily nested up to depth 64)
+/// - Order-sensitive for `[...]` arrays
+/// - Escape-normalized for strings (`\/`, `\uXXXX`, UTF-16 surrogate pairs vs UTF-8)
+/// - Exact arbitrary-precision decimal equality for numbers (`1e2 == 100.0`, `-0 == 0`)
+/// - Returns `false` if either input is malformed JSON.
+@inline
+pub fn json_canonical_equal(a: [u8], b: [u8]) -> bool {
+    let res = json_val_equal(a, 0u64, b, 0u64, 0u32)
+    if !res.0 {
+        return false
+    }
+    skip_json_ws(a, res.1) == a.len() && skip_json_ws(b, res.2) == b.len()
+}
+
+/// Convenience `str` wrapper for `json_canonical_equal` (`let ra: [u8] = a; let rb: [u8] = b`).
+@inline
+pub fn json_canonical_equal_str(a: str, b: str) -> bool {
+    let ra: [u8] = a
+    let rb: [u8] = b
+    json_canonical_equal(ra, rb)
+}
+
+// ============================================================================
+// Bounded Ring/LRU `ToolRecallCache` (`@derive(std.SoA)`, `0` Hot-Path Allocs!)
+// ============================================================================
+
+/// Create a fixed-capacity zero-alloc-hot-path `ToolRecallCache`.
+pub fn ToolRecallCache.new(max_entries: u32, args_arena_bytes: u32) -> ToolRecallCache {
+    let cap = if max_entries == 0u32 { 64u32 } else { max_entries }
+    let id_cap_raw = cap * 64u32
+    let id_cap = if id_cap_raw < 4096u32 { 4096u32 } else { id_cap_raw }
+    let args_cap = if args_arena_bytes < 4096u32 { 4096u32 } else { args_arena_bytes }
+
+    let entries = ToolRecallEntryRow.SoA.new()
+    let i: u32 = 0u32
+    while i < cap {
+        let nxt = if i + 1u32 < cap { i + 1u32 } else { TOOL_RECALL_NONE }
+        entries.push(ToolRecallEntryRow {
+            call_id_hash: 0u64,
+            args_canon_hash_lo: 0u64,
+            args_canon_hash_hi: 0u64,
+            id_offset: 0u32,
+            id_len: 0u32,
+            args_offset: 0u32,
+            args_len: 0u32,
+            prev_lru: TOOL_RECALL_NONE,
+            next_lru: nxt,
+            next_hash: TOOL_RECALL_NONE,
+            hit_count: 0u32,
+            active: false,
+        })
+        i += 1u32
+    }
+
+    ToolRecallCache {
+        entries: entries,
+        hash_heads: Vec.filled(TOOL_RECALL_HASH_BUCKETS.to_u64(), TOOL_RECALL_NONE),
+        id_ring: Vec.filled(id_cap.to_u64(), 0u8),
+        args_ring: Vec.filled(args_cap.to_u64(), 0u8),
+        id_ring_cap: id_cap,
+        args_ring_cap: args_cap,
+        id_write_pos: 0u32,
+        args_write_pos: 0u32,
+        free_head: 0u32,
+        lru_head: TOOL_RECALL_NONE,
+        lru_tail: TOOL_RECALL_NONE,
+        capacity: cap,
+        used_entries: 0u32,
+        hits: 0u64,
+        misses: 0u64,
+        semantic_mismatches: 0u64,
+        evictions: 0u64,
+    }
+}
+
+@inline
+priv fn recall_unlink_lru(mut cache: ToolRecallCache, idx: u32) {
+    let u = idx.to_u64()
+    let p = cache.entries.prev_lru[u]
+    let n = cache.entries.next_lru[u]
+    if p != TOOL_RECALL_NONE {
+        cache.entries.next_lru[p.to_u64()] = n
+    } else if cache.lru_head == idx {
+        cache.lru_head = n
+    }
+    if n != TOOL_RECALL_NONE {
+        cache.entries.prev_lru[n.to_u64()] = p
+    } else if cache.lru_tail == idx {
+        cache.lru_tail = p
+    }
+    cache.entries.prev_lru[u] = TOOL_RECALL_NONE
+    cache.entries.next_lru[u] = TOOL_RECALL_NONE
+}
+
+@inline
+priv fn recall_push_mru(mut cache: ToolRecallCache, idx: u32) {
+    let u = idx.to_u64()
+    cache.entries.prev_lru[u] = TOOL_RECALL_NONE
+    cache.entries.next_lru[u] = cache.lru_head
+    if cache.lru_head != TOOL_RECALL_NONE {
+        cache.entries.prev_lru[cache.lru_head.to_u64()] = idx
+    } else {
+        cache.lru_tail = idx
+    }
+    cache.lru_head = idx
+}
+
+@inline
+priv fn recall_unlink_hash(mut cache: ToolRecallCache, idx: u32) {
+    let b = cache.entries.call_id_hash[idx.to_u64()] & 255u64
+    let cur = cache.hash_heads[b]
+    let prev = TOOL_RECALL_NONE
+    while cur != TOOL_RECALL_NONE {
+        let cu = cur.to_u64()
+        let nxt = cache.entries.next_hash[cu]
+        if cur == idx {
+            if prev == TOOL_RECALL_NONE {
+                cache.hash_heads[b] = nxt
+            } else {
+                cache.entries.next_hash[prev.to_u64()] = nxt
+            }
+            cache.entries.next_hash[cu] = TOOL_RECALL_NONE
+            return
+        }
+        prev = cur
+        cur = nxt
+    }
+}
+
+@inline
+priv fn recall_retire_slot(mut cache: ToolRecallCache, idx: u32, count_as_eviction: bool) {
+    let u = idx.to_u64()
+    if !cache.entries.active[u] {
+        return
+    }
+    recall_unlink_hash(mut cache, idx)
+    recall_unlink_lru(mut cache, idx)
+    cache.entries.active[u] = false
+    cache.entries.next_lru[u] = cache.free_head
+    cache.free_head = idx
+    if cache.used_entries > 0u32 {
+        cache.used_entries -= 1u32
+    }
+    if count_as_eviction {
+        cache.evictions += 1u64
+    }
+}
+
+@inline
+priv fn ranges_overlap(a_start: u32, a_len: u32, b_start: u32, b_len: u32) -> bool {
+    if a_len == 0u32 || b_len == 0u32 {
+        return false
+    }
+    let a_end = a_start + a_len
+    let b_end = b_start + b_len
+    a_start < b_end && b_start < a_end
+}
+
+@inline
+priv fn find_slot_by_call_id(cache: ToolRecallCache, call_id: [u8], cid_hash: u64) -> u32 {
+    let b = cid_hash & 255u64
+    let cur = cache.hash_heads[b]
+    while cur != TOOL_RECALL_NONE {
+        let cu = cur.to_u64()
+        if cache.entries.active[cu]
+            && cache.entries.call_id_hash[cu] == cid_hash
+            && cache.entries.id_len[cu].to_u64() == call_id.len()
+        {
+            let ioff = cache.entries.id_offset[cu].to_u64()
+            if std.bytes.cmp(cache.id_ring[ioff..ioff + call_id.len()], call_id) == .Equal {
+                return cur
+            }
+        }
+        cur = cache.entries.next_hash[cu]
+    }
+    TOOL_RECALL_NONE
+}
+
+/// Record the exact raw byte string emitted by the model for `call_id` (`@budget(max_heap_allocs: 0)`!).
+/// Returns `true` if cached, or `false` if `raw_args` is invalid JSON or exceeds arena capacity.
+@inline
+pub fn ToolRecallCache.record_emission(
+    mut cache: ToolRecallCache,
+    call_id: [u8],
+    raw_args: [u8],
+) -> bool {
+    if call_id.is_empty()
+        || call_id.len() > cache.id_ring_cap.to_u64()
+        || raw_args.len() > cache.args_ring_cap.to_u64()
+    {
+        return false
+    }
+    let .Some(canon_hash) = json_canonical_hash(raw_args) else {
+        return false
+    }
+    let cid_hash = hash_bytes_64(call_id)
+
+    // Replace existing entry for the same `call_id` cleanly
+    let existing = find_slot_by_call_id(cache, call_id, cid_hash)
+    if existing != TOOL_RECALL_NONE {
+        recall_retire_slot(mut cache, existing, false)
+    }
+
+    // Reserve contiguous region in `id_ring`, evicting any active entry overwritten by wrap-around
+    let id_len = call_id.len().to_u32()
+    if cache.id_write_pos + id_len > cache.id_ring_cap {
+        cache.id_write_pos = 0u32
+    }
+    let id_off = cache.id_write_pos
+    let s: u32 = 0u32
+    while s < cache.capacity {
+        let su = s.to_u64()
+        if cache.entries.active[su]
+            && ranges_overlap(id_off, id_len, cache.entries.id_offset[su], cache.entries.id_len[su])
+        {
+            recall_retire_slot(mut cache, s, true)
+        }
+        s += 1u32
+    }
+
+    // Reserve contiguous region in `args_ring`, evicting any active entry overwritten by wrap-around
+    let args_len = raw_args.len().to_u32()
+    if cache.args_write_pos + args_len > cache.args_ring_cap {
+        cache.args_write_pos = 0u32
+    }
+    let args_off = cache.args_write_pos
+    let a: u32 = 0u32
+    while a < cache.capacity {
+        let au = a.to_u64()
+        if cache.entries.active[au]
+            && ranges_overlap(args_off, args_len, cache.entries.args_offset[au], cache.entries.args_len[au])
+        {
+            recall_retire_slot(mut cache, a, true)
+        }
+        a += 1u32
+    }
+
+    // Acquire a slot from free-list, or evict LRU tail if full
+    let slot = if cache.free_head != TOOL_RECALL_NONE {
+        let f = cache.free_head
+        cache.free_head = cache.entries.next_lru[f.to_u64()]
+        f
+    } else if cache.lru_tail != TOOL_RECALL_NONE {
+        let victim = cache.lru_tail
+        recall_retire_slot(mut cache, victim, true)
+        let f = cache.free_head
+        cache.free_head = cache.entries.next_lru[f.to_u64()]
+        f
+    } else {
+        return false
+    }
+
+    // Copy raw bytes in-place into pre-allocated rings (`0` heap allocations!)
+    let i: u64 = 0u64
+    while i < call_id.len() {
+        cache.id_ring[id_off.to_u64() + i] = call_id[i]
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < raw_args.len() {
+        cache.args_ring[args_off.to_u64() + j] = raw_args[j]
+        j += 1u64
+    }
+    cache.id_write_pos = id_off + id_len
+    cache.args_write_pos = args_off + args_len
+
+    let su = slot.to_u64()
+    cache.entries.call_id_hash[su] = cid_hash
+    cache.entries.args_canon_hash_lo[su] = canon_hash.0
+    cache.entries.args_canon_hash_hi[su] = canon_hash.1
+    cache.entries.id_offset[su] = id_off
+    cache.entries.id_len[su] = id_len
+    cache.entries.args_offset[su] = args_off
+    cache.entries.args_len[su] = args_len
+    cache.entries.hit_count[su] = 0u32
+    cache.entries.active[su] = true
+
+    // Link into hash bucket and MRU head
+    let bucket = cid_hash & 255u64
+    cache.entries.next_hash[su] = cache.hash_heads[bucket]
+    cache.hash_heads[bucket] = slot
+    recall_push_mru(mut cache, slot)
+    cache.used_entries += 1u32
+    true
+}
+
+/// Convenience `str` wrapper for `record_emission` (`let cid: [u8] = call_id; let rargs: [u8] = raw_args`).
+@inline
+pub fn ToolRecallCache.record_emission_str(
+    mut cache: ToolRecallCache,
+    call_id: str,
+    raw_args: str,
+) -> bool {
+    let cid: [u8] = call_id
+    let rargs: [u8] = raw_args
+    cache.record_emission(cid, rargs)
+}
+
+/// Recall the original model-emitted byte slice for `call_id` ONLY when `incoming_args` parses
+/// to a semantically identical RFC-8259 JSON value (`@budget(max_heap_allocs: 0)`!).
+/// Returns `.None` if unknown, malformed, or if any value/array order/field differs so the
+/// client's edited string is preserved verbatim.
+@inline
+pub fn ToolRecallCache.recall_original_bytes(
+    mut cache: ToolRecallCache,
+    call_id: [u8],
+    incoming_args: [u8],
+) -> Option<[u8]> from { cache } {
+    if call_id.is_empty() {
+        cache.misses += 1u64
+        return .None
+    }
+    let cid_hash = hash_bytes_64(call_id)
+    let slot = find_slot_by_call_id(cache, call_id, cid_hash)
+    if slot == TOOL_RECALL_NONE {
+        cache.misses += 1u64
+        return .None
+    }
+
+    let .Some(in_hash) = json_canonical_hash(incoming_args) else {
+        cache.semantic_mismatches += 1u64
+        return .None
+    }
+    let su = slot.to_u64()
+    if in_hash.0 != cache.entries.args_canon_hash_lo[su]
+        || in_hash.1 != cache.entries.args_canon_hash_hi[su]
+    {
+        cache.semantic_mismatches += 1u64
+        return .None
+    }
+
+    let aoff = cache.entries.args_offset[su].to_u64()
+    let alen = cache.entries.args_len[su].to_u64()
+    if !json_canonical_equal(cache.args_ring[aoff..aoff + alen], incoming_args) {
+        cache.semantic_mismatches += 1u64
+        return .None
+    }
+
+    // Semantic match verified! Promote to MRU and return zero-copy borrowed byte slice.
+    recall_unlink_lru(mut cache, slot)
+    recall_push_mru(mut cache, slot)
+    cache.entries.hit_count[su] = cache.entries.hit_count[su] + 1u32
+    cache.hits += 1u64
+    .Some(cache.args_ring[aoff..aoff + alen])
+}
+
+/// Convenience `str` wrapper for `recall_original_bytes` (`let cid: [u8] = call_id; let iargs: [u8] = incoming_args`).
+@inline
+pub fn ToolRecallCache.recall_original_str_bytes(
+    mut cache: ToolRecallCache,
+    call_id: str,
+    incoming_args: str,
+) -> Option<[u8]> from { cache } {
+    let cid: [u8] = call_id
+    let iargs: [u8] = incoming_args
+    cache.recall_original_bytes(cid, iargs)
+}
+
+/// Number of currently live cached tool-call emissions.
+@inline
+pub fn ToolRecallCache.len(cache: ToolRecallCache) -> u32 {
+    cache.used_entries
+}
