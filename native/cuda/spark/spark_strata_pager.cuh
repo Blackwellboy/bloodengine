@@ -45,6 +45,9 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#if defined(__linux__)
+#  include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -1352,6 +1355,7 @@ public:
 
         const int32_t file_idx = static_cast<int32_t>(shards_.size());
         shards_.push_back(std::move(sh));
+        init_shard_cached_mb_ = measure_shards_page_cache_mb();
         if (file_idx == 0) {
             telemetry_.dio_align         = shards_[0].dio_align;
             telemetry_.direct_io_enabled = shards_[0].direct_io;
@@ -1586,7 +1590,7 @@ public:
                     if (a_len > slot_stride_bytes_) continue;
                     if (uring_.queue_read_sqe(
                             sh.fd, a_off, static_cast<uint32_t>(a_len),
-                            staging_slot_ptr(stg_base + w), static_cast<uint64_t>(queued))) {
+                            staging_slot_ptr(stg_base + w), URING_TAG_WARM | static_cast<uint64_t>(queued))) {
                         q_widx[queued] = w;
                         q_pad[queued]  = pad;
                         q_len[queued]  = ext.byte_length;
@@ -1598,7 +1602,14 @@ public:
                         telemetry_.uring_batches++;
                         uint32_t reaped = 0u;
                         while (reaped < queued) {
-                            const bool ok = uring_.reap_completions(true, [&](uint64_t tag, int32_t cres) {
+                            const bool ok = uring_.reap_completions(true, [&](uint64_t raw_tag, int32_t cres) {
+                                const uint64_t domain = raw_tag & URING_TAG_MASK;
+                                const uint64_t tag    = raw_tag & URING_IDX_MASK;
+                                if (domain == URING_TAG_PREFETCH) {
+                                    this->finish_uring_cqe(raw_tag, cres);
+                                    return;
+                                }
+                                if (domain != URING_TAG_WARM) return;
                                 ++reaped;
                                 if (tag >= queued) return;
                                 const uint32_t w   = q_widx[tag];
@@ -1773,9 +1784,7 @@ public:
 
         for (uint32_t s : scratch_ready_stg_) {
             StagingSlot& st = staging_slots_[s];
-            telemetry_.nvme_read_bytes += st.bytes_read;
-            st.reads_issued = 0u;
-            st.bytes_read   = 0u;
+            account_prefetch_slot_io(st);
 
             if (!st.io_ok || st.expert_idx >= experts_per_layer_ || !scratch_unique_seen_[st.expert_idx]) {
                 set_staging_state(s, StagingState::FREE);
@@ -1801,7 +1810,6 @@ public:
                 guard_eviction_against_compute_stream(compute_stream);
             }
 
-            telemetry_.nvme_logical_bytes += desc.total_bytes;
             copy_staging_to_gpu_slot(s, static_cast<uint32_t>(slot_idx), desc.total_bytes);
             res.h2d_transfers++;
             set_host_slot_entry_tracked(layer_idx, st.expert_idx, slot_idx);
@@ -2122,13 +2130,67 @@ private:
         return false;
     }
 
+    void account_prefetch_slot_io(StagingSlot& st) noexcept {
+        if (st.bytes_read > 0u) {
+            telemetry_.nvme_read_bytes += st.bytes_read;
+            if (st.io_ok && st.desc.total_bytes > 0u) {
+                telemetry_.nvme_logical_bytes += st.desc.total_bytes;
+            }
+        }
+        st.reads_issued = 0u;
+        st.bytes_read   = 0u;
+    }
+
+    double measure_shards_page_cache_mb() const noexcept {
+#if defined(__linux__)
+        if (!shards_.empty()) {
+            const long ps = ::sysconf(_SC_PAGESIZE);
+            const size_t page_sz = (ps > 0) ? static_cast<size_t>(ps) : 4096u;
+            uint64_t resident_bytes = 0u;
+            bool all_checked = true;
+            for (const auto& sh : shards_) {
+                if (sh.fd < 0 || sh.file_bytes == 0u) continue;
+                const size_t len = static_cast<size_t>(sh.file_bytes);
+                void* map_ptr = ::mmap(nullptr, len, PROT_READ, MAP_SHARED, sh.fd, 0);
+                if (map_ptr == MAP_FAILED) {
+                    all_checked = false;
+                    break;
+                }
+                const size_t npages = (len + page_sz - 1u) / page_sz;
+                std::vector<unsigned char> vec(npages, 0u);
+                if (::mincore(map_ptr, len, vec.data()) == 0) {
+                    uint64_t res_pages = 0u;
+                    for (size_t p = 0u; p < npages; ++p) {
+                        if ((vec[p] & 1u) != 0u) ++res_pages;
+                    }
+                    resident_bytes += res_pages * static_cast<uint64_t>(page_sz);
+                } else {
+                    all_checked = false;
+                }
+                (void)::munmap(map_ptr, len);
+                if (!all_checked) break;
+            }
+            if (all_checked) {
+                return static_cast<double>(resident_bytes) / (1024.0 * 1024.0);
+            }
+        }
+#endif
+        return be_strata_linux_cached_mb();
+    }
+
     void refresh_telemetry() noexcept {
         telemetry_.read_amp = (telemetry_.nvme_logical_bytes > 0u)
             ? (static_cast<double>(telemetry_.nvme_read_bytes) /
                static_cast<double>(telemetry_.nvme_logical_bytes))
             : 1.0;
-        const double cur = be_strata_linux_cached_mb();
-        telemetry_.page_cache_delta_mb = (cur > init_cached_mb_) ? (cur - init_cached_mb_) : 0.0;
+        if (!shards_.empty()) {
+            const double cur = measure_shards_page_cache_mb();
+            telemetry_.page_cache_delta_mb =
+                (cur > init_shard_cached_mb_) ? (cur - init_shard_cached_mb_) : 0.0;
+        } else {
+            const double cur = be_strata_linux_cached_mb();
+            telemetry_.page_cache_delta_mb = (cur > init_cached_mb_) ? (cur - init_cached_mb_) : 0.0;
+        }
         telemetry_.ram_tier_bytes      = 0u; /* Strict GB10 UMA invariant */
     }
 
@@ -2378,8 +2440,7 @@ private:
         for (uint32_t s = 0u; s < num_staging_slots_; ++s) {
             if (staging_slots_[s].state == StagingState::READY_PREFETCH &&
                 staging_slots_[s].layer_idx < target_layer) {
-                telemetry_.nvme_read_bytes += staging_slots_[s].bytes_read;
-                staging_slots_[s].bytes_read = 0u;
+                account_prefetch_slot_io(staging_slots_[s]);
                 staging_slots_[s].state      = StagingState::FREE;
                 return static_cast<int32_t>(s);
             }
@@ -2411,16 +2472,14 @@ private:
                 for (uint32_t s = 0u; s < num_staging_slots_; ++s) {
                     if (staging_slots_[s].state == StagingState::READY_PREFETCH &&
                         staging_slots_[s].layer_idx != current_layer + 1u) {
-                        telemetry_.nvme_read_bytes += staging_slots_[s].bytes_read;
-                        staging_slots_[s].bytes_read = 0u;
+                        account_prefetch_slot_io(staging_slots_[s]);
                         staging_slots_[s].state      = StagingState::RESERVED_DEMAND;
                         return static_cast<int32_t>(s);
                     }
                 }
                 for (uint32_t s = 0u; s < num_staging_slots_; ++s) {
                     if (staging_slots_[s].state == StagingState::READY_PREFETCH) {
-                        telemetry_.nvme_read_bytes += staging_slots_[s].bytes_read;
-                        staging_slots_[s].bytes_read = 0u;
+                        account_prefetch_slot_io(staging_slots_[s]);
                         staging_slots_[s].state      = StagingState::RESERVED_DEMAND;
                         return static_cast<int32_t>(s);
                     }
@@ -2442,8 +2501,7 @@ private:
             for (uint32_t s = 0u; s < num_staging_slots_; ++s) {
                 if (staging_slots_[s].state != StagingState::RESERVED_DEMAND) {
                     if (staging_slots_[s].state == StagingState::READY_PREFETCH) {
-                        telemetry_.nvme_read_bytes += staging_slots_[s].bytes_read;
-                        staging_slots_[s].bytes_read = 0u;
+                        account_prefetch_slot_io(staging_slots_[s]);
                     }
                     staging_slots_[s].state = StagingState::RESERVED_DEMAND;
                     return static_cast<int32_t>(s);
@@ -2501,7 +2559,7 @@ private:
                     if (a_len > slot_stride_bytes_) continue;
                     if (uring_.queue_read_sqe(
                             sh.fd, a_off, static_cast<uint32_t>(a_len),
-                            staging_slot_ptr(wave_stg[w]), static_cast<uint64_t>(queued))) {
+                            staging_slot_ptr(wave_stg[w]), URING_TAG_DEMAND | static_cast<uint64_t>(queued))) {
                         q_widx[queued] = w;
                         q_pad[queued]  = pad;
                         q_len[queued]  = ext.byte_length;
@@ -2513,7 +2571,14 @@ private:
                         telemetry_.uring_batches++;
                         uint32_t reaped = 0u;
                         while (reaped < queued) {
-                            const bool ok = uring_.reap_completions(true, [&](uint64_t tag, int32_t cres) {
+                            const bool ok = uring_.reap_completions(true, [&](uint64_t raw_tag, int32_t cres) {
+                                const uint64_t domain = raw_tag & URING_TAG_MASK;
+                                const uint64_t tag    = raw_tag & URING_IDX_MASK;
+                                if (domain == URING_TAG_PREFETCH) {
+                                    this->finish_uring_cqe(raw_tag, cres);
+                                    return;
+                                }
+                                if (domain != URING_TAG_DEMAND) return;
                                 ++reaped;
                                 if (tag >= queued) return;
                                 const uint32_t w   = q_widx[tag];
@@ -2704,7 +2769,7 @@ private:
                         if (uring_.queue_read_sqe(
                                 sh.fd, a_off, static_cast<uint32_t>(a_len),
                                 staging_slot_ptr(static_cast<uint32_t>(sidx)),
-                                static_cast<uint64_t>(sidx))) {
+                                URING_TAG_PREFETCH | static_cast<uint64_t>(sidx))) {
                             uring_slots[uring_queued++] = static_cast<uint32_t>(sidx);
                             continue;
                         }
@@ -2771,6 +2836,19 @@ private:
                     }
                 }
                 if (!pending) break;
+                if (uring_.inflight_ops == 0u) {
+                    (void)uring_.reap_completions(false, [this](uint64_t tag, int32_t res) {
+                        this->finish_uring_cqe(tag, res);
+                    });
+                    std::lock_guard<std::mutex> lk(worker_mu_);
+                    for (auto& st : staging_slots_) {
+                        if (st.state == StagingState::IN_FLIGHT_URING && st.layer_idx == layer_idx) {
+                            st.io_ok = false;
+                            st.state = StagingState::FREE;
+                        }
+                    }
+                    break;
+                }
                 const bool ok = uring_.reap_completions(true, [this](uint64_t tag, int32_t res) {
                     this->finish_uring_cqe(tag, res);
                 });
@@ -2798,8 +2876,16 @@ private:
         }
     }
 
+    static constexpr uint64_t URING_TAG_MASK     = (3ULL << 62u);
+    static constexpr uint64_t URING_IDX_MASK     = 0xFFFFFFFFULL;
+    static constexpr uint64_t URING_TAG_PREFETCH = (1ULL << 62u);
+    static constexpr uint64_t URING_TAG_DEMAND   = (2ULL << 62u);
+    static constexpr uint64_t URING_TAG_WARM     = (3ULL << 62u);
+
 #if defined(BE_STRATA_HAS_RAW_URING)
-    void finish_uring_cqe(uint64_t tag, int32_t res) noexcept {
+    void finish_uring_cqe(uint64_t raw_tag, int32_t res) noexcept {
+        if ((raw_tag & URING_TAG_MASK) != URING_TAG_PREFETCH) return;
+        const uint64_t tag = raw_tag & URING_IDX_MASK;
         if (tag >= staging_slots_.size()) return;
         StagingSlot& st = staging_slots_[static_cast<size_t>(tag)];
         if (st.state != StagingState::IN_FLIGHT_URING) return;
@@ -2920,8 +3006,9 @@ private:
     uint32_t                              num_vram_slots_      = 0u;
     uint32_t                              num_staging_slots_   = 0u;
     uint32_t                              slot_stride_bytes_   = BE_STRATA_PAGE_ALIGN;
-    bool                                  use_cuda_device_     = false;
-    double                                init_cached_mb_      = 0.0;
+    bool                                  use_cuda_device_      = false;
+    double                                init_cached_mb_       = 0.0;
+    double                                init_shard_cached_mb_ = 0.0;
 
     BeStrataBudgetPlan                    budget_plan_{};
     BeStrataPolicy                        evict_policy_{};
