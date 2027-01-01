@@ -234,7 +234,7 @@ priv fn verify_zero_alloc_opts_v2_and_rule0() {
     o.tp_rank = 3u32
     o.port = 0u32
     o.max_context = 131072u32
-    o.max_batch_size = 64u32
+    o.max_batch_size = 128u32
     o.dcp_size = 4u32
     o.temperature = 0.6f32
     o.top_p = 0.95f32
@@ -277,10 +277,18 @@ priv fn verify_zero_alloc_opts_v2_and_rule0() {
     }
     assert err_ok
 
+    // Odd high batch B=65 succeeds cleanly under B=1..128 support
+    let o_odd65 = RawSparkEngineOptsV2.defaults()
+    o_odd65.max_batch_size = 65u32
+    let v_odd65 = validate_spark_opts_v2(move o_odd65) catch {
+        _ => { assert false; return },
+    }
+    assert v_odd65.opts.max_batch_size == 65u32
+
     let o_batch = RawSparkEngineOptsV2.defaults()
-    o_batch.max_batch_size = 65u32
+    o_batch.max_batch_size = 129u32
     let batch_err_ok = match try validate_spark_opts_v2(move o_batch) {
-        .Err(SparkOptsError.InvalidBatchSize { batch: 65u32 }) => true,
+        .Err(SparkOptsError.InvalidBatchSize { batch: 129u32 }) => true,
         _ => false,
     }
     assert batch_err_ok

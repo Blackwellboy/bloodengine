@@ -275,6 +275,51 @@ test "build_spark_runtime_config_v2 configures fp8 kv, strata zero-ram uma, 4k s
     })
     assert custom.max_context == 131072u32 && custom.max_batch == 64u32
     assert custom.kv_mode == BE_KV_MODE_TQ4
+
+    // High-batch B=128 + vision_on=true + odd B=65 ragged descriptor validation
+    let b128_cfg = build_spark_runtime_config_v2(SparkRuntimeConfigParams {
+        max_context: 65536u32,
+        max_batch: 128u32,
+        kv_mode: BE_KV_MODE_FP4,
+        spec_mode: BE_SPEC_MODE_DSPARK,
+        vision_on: true,
+    })
+    assert b128_cfg.max_batch == 128u32 && b128_cfg.kv_mode == BE_KV_MODE_FP4
+    assert b128_cfg.spec_mode == BE_SPEC_MODE_DSPARK
+    assert (b128_cfg.flags & BE_CFG_FLAG_VISION_ON) != 0u32
+
+    let b128_desc = BeSparkBatchRaggedDescV2 {
+        abi_version: BLOODENGINE_ABI_V2,
+        active_slots: 128u32,
+        prefill_slots: 3u32,
+        decode_slots: 125u32,
+        total_prefill_tokens: 317u32,
+        greedy_t0_slots: 64u32,
+        vl_prefill_slots: 1u32,
+        flags: BE_STEP_FLAG_OVERLAP_RING,
+        request_ids_ptr: 0x10000u64,
+        kv_page_starts_ptr: 0x20000u64,
+        kv_page_counts_ptr: 0x30000u64,
+        rng_states_ptr: 0x40000u64,
+    }
+    validate_spark_batch_desc_v2(b128_desc, 128u32) catch {
+        _ => { assert false; return },
+    }
+    let over_desc = BeSparkBatchRaggedDescV2 {
+        abi_version: BLOODENGINE_ABI_V2,
+        active_slots: 129u32,
+        prefill_slots: 0u32,
+        decode_slots: 129u32,
+        total_prefill_tokens: 0u32,
+        greedy_t0_slots: 129u32,
+        vl_prefill_slots: 0u32,
+        flags: BE_STEP_FLAG_OVERLAP_RING,
+        request_ids_ptr: 0u64,
+        kv_page_starts_ptr: 0u64,
+        kv_page_counts_ptr: 0u64,
+        rng_states_ptr: 0u64,
+    }
+    assert (try validate_spark_batch_desc_v2(over_desc, 128u32)) is .Err(.ExceedsMaxBatch { active: 129u32, max_batch: 128u32 })
     // RAM offload with ram_bytes=0 on GB10 UMA safely promotes to Strata SSD offload with 0 RAM duplication
     assert custom.expert_offload_mode == BE_EXPERT_OFFLOAD_SSD
     assert custom.expert_offload_pct == 80u32

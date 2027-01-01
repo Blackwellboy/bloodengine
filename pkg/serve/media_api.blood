@@ -3264,3 +3264,222 @@ pub fn handle_apply_chat_template(mut state: HttpServerState, req: HttpRequest) 
     body.push("]}")
     media_json_resp(200u16, body)
 }
+
+// ============================================================================
+// DeepSeek-V4.1-1214 Native Vision (`image_token_id: 129264`) Grid Planner,
+// Delimited Span Expander & Multi-Turn Media-Digest Prefix Skip
+// ============================================================================
+
+/// DeepSeek-V4.1-1214 image placeholder token ID (`<｜deepseek_image｜>` / `<|image|>`).
+pub const DS41_IMAGE_TOKEN_ID: i32 = 129264i32
+pub const DS41_IMAGE_PLACEHOLDER_STR: str = "<｜deepseek_image｜>"
+pub const DS41_VISION_PATCH_SIZE: u32 = 14u32
+pub const DS41_VISION_DOWNSAMPLE: u32 = 3u32
+pub const DS41_VISION_MIN_PIXELS: u64 = 295_936u64
+pub const DS41_VISION_MAX_IMAGE_TOKENS: u32 = 1024u32
+pub const DS41_VISION_MAX_VIT_DIM: u32 = 3072u32
+pub const DS41_VISION_MAX_PATCHES: u32 = 16_384u32
+pub const DS41_VISION_MAX_IMAGE_DIM: u32 = 16_384u32
+pub const DS41_VISION_MAX_IMAGE_PIXELS: u64 = 32_000_000u64
+
+/// Exact DeepSeek-V4.1-1214 dynamic resolution grid plan (`0` heap allocs).
+@derive(Copy, Eq, Show)
+pub struct Ds41VisionGridPlan {
+    pub vit_h: u32,
+    pub vit_w: u32,
+    pub llm_h: u32,
+    pub llm_w: u32,
+    pub best_h: u32,
+    pub best_w: u32,
+    pub num_patches: u32,
+    pub span_len: u32,
+}
+
+/// Expanded image token span bound to a chronological attachment and media digest.
+@derive(Copy, Eq, Show)
+pub struct Ds41ExpandedImageSpan {
+    pub attachment_idx: u32,
+    pub span_start: u32,
+    pub span_len: u32,
+    pub media_digest_fnv: u64,
+    pub skipped_by_prefix_cache: bool,
+}
+
+/// Result of expanding `DS41_IMAGE_TOKEN_ID` placeholders in a rendered DeepSeek-V4.1 prompt.
+@derive(Eq, Show)
+pub struct Ds41VisionPromptExpansion {
+    pub expanded_ids: Vec<i32>,
+    pub spans: Vec<Ds41ExpandedImageSpan>,
+    pub total_image_tokens: u32,
+    pub skipped_spans: u32,
+    pub encode_spans: u32,
+}
+
+@inline
+priv fn ds41_span_tokens(llm_h: u32, llm_w: u32) -> u32 {
+    let t = llm_h.to_u64() * (llm_w.to_u64() + 1u64) + 2u64
+    if t > std.u32.MAX.to_u64() { std.u32.MAX } else { t.to_u32() }
+}
+
+/// Plan exact DeepSeek-V4.1-1214 dynamic vision grid (`min_pixels=295936`, `max_image_tokens=1024`,
+/// `patch_size=14`, `downsample=3`, `span_len = llm_h * (llm_w + 1) + 2`) with `0` heap allocs.
+pub fn plan_ds41_vision_grid(orig_w: u32, orig_h: u32) -> Option<Ds41VisionGridPlan> {
+    if orig_w == 0u32 || orig_h == 0u32 || orig_w > DS41_VISION_MAX_IMAGE_DIM || orig_h > DS41_VISION_MAX_IMAGE_DIM {
+        return .None
+    }
+    let pixels = orig_w.to_u64() * orig_h.to_u64()
+    if pixels == 0u64 || pixels > DS41_VISION_MAX_IMAGE_PIXELS {
+        return .None
+    }
+
+    let w = orig_w.to_f64()
+    let h = orig_h.to_f64()
+    if pixels < DS41_VISION_MIN_PIXELS {
+        let ratio = std.f64.sqrt(DS41_VISION_MIN_PIXELS.to_f64() / pixels.to_f64())
+        let wu_raw = (w * ratio).to_u64()
+        let hu_raw = (h * ratio).to_u64()
+        let wu = if wu_raw < 1u64 { 1u64 } else { wu_raw }
+        let hu = if hu_raw < 1u64 { 1u64 } else { hu_raw }
+        w = wu.to_f64()
+        h = hu.to_f64()
+    }
+
+    let p_f = DS41_VISION_PATCH_SIZE.to_f64()
+    let best_w = std.f64.ceil(w / p_f).to_u32() * DS41_VISION_PATCH_SIZE
+    let best_h = std.f64.ceil(h / p_f).to_u32() * DS41_VISION_PATCH_SIZE
+    let vit_h = best_h / DS41_VISION_PATCH_SIZE
+    let vit_w = best_w / DS41_VISION_PATCH_SIZE
+    let llm_h = (vit_h + DS41_VISION_DOWNSAMPLE - 1u32) / DS41_VISION_DOWNSAMPLE
+    let llm_w = (vit_w + DS41_VISION_DOWNSAMPLE - 1u32) / DS41_VISION_DOWNSAMPLE
+
+    if ds41_span_tokens(llm_h, llm_w) > DS41_VISION_MAX_IMAGE_TOKENS {
+        let ratio = h / w
+        let max_n = DS41_VISION_MAX_IMAGE_TOKENS.to_f64()
+        let max_w_f = std.f64.sqrt((max_n - 2.0) / ratio + 0.25) - 0.5
+        let max_h_f = max_w_f * ratio
+        let cell = DS41_VISION_PATCH_SIZE * DS41_VISION_DOWNSAMPLE
+        if max_w_f < 1.0 {
+            best_h = ((DS41_VISION_MAX_IMAGE_TOKENS - 2u32) / 2u32) * cell
+            best_w = cell
+        } else if max_h_f < 1.0 {
+            best_h = cell
+            best_w = (DS41_VISION_MAX_IMAGE_TOKENS - 3u32) * cell
+        } else {
+            let bw_s = (std.f64.floor(max_w_f) * cell.to_f64()) / w
+            let bh_s = (std.f64.floor(max_h_f) * cell.to_f64()) / h
+            let beta = std.f64.min(bw_s, bh_s)
+            let vh_raw = std.f64.floor((h * beta) / p_f).to_u32()
+            let vw_raw = std.f64.floor((w * beta) / p_f).to_u32()
+            let vh = if vh_raw < 1u32 { 1u32 } else { vh_raw }
+            let vw = if vw_raw < 1u32 { 1u32 } else { vw_raw }
+            best_h = vh * DS41_VISION_PATCH_SIZE
+            best_w = vw * DS41_VISION_PATCH_SIZE
+        }
+        vit_h = best_h / DS41_VISION_PATCH_SIZE
+        vit_w = best_w / DS41_VISION_PATCH_SIZE
+        llm_h = (vit_h + DS41_VISION_DOWNSAMPLE - 1u32) / DS41_VISION_DOWNSAMPLE
+        llm_w = (vit_w + DS41_VISION_DOWNSAMPLE - 1u32) / DS41_VISION_DOWNSAMPLE
+    }
+
+    let span = ds41_span_tokens(llm_h, llm_w)
+    let npat = vit_h.to_u64() * vit_w.to_u64()
+    if vit_h == 0u32 || vit_w == 0u32 || vit_h > DS41_VISION_MAX_VIT_DIM || vit_w > DS41_VISION_MAX_VIT_DIM
+        || npat == 0u64 || npat > DS41_VISION_MAX_PATCHES.to_u64() || span > DS41_VISION_MAX_IMAGE_TOKENS
+    {
+        return .None
+    }
+
+    .Some(Ds41VisionGridPlan {
+        vit_h: vit_h,
+        vit_w: vit_w,
+        llm_h: llm_h,
+        llm_w: llm_w,
+        best_h: best_h,
+        best_w: best_w,
+        num_patches: npat.to_u32(),
+        span_len: span,
+    })
+}
+
+/// Zero-allocation hot-path prefix-cache skip evaluator for DeepSeek-V4.1 image spans:
+/// returns `(skipped_spans, encode_spans)` given `cached_prefix_tokens` (`@budget(max_heap_allocs: 0)`!).
+@inline
+pub fn count_ds41_prefix_cache_skipped_spans(
+    spans: [Ds41ExpandedImageSpan],
+    cached_prefix_tokens: u32,
+) -> (u32, u32) {
+    let skipped: u32 = 0u32
+    let encode: u32 = 0u32
+    let i: u64 = 0u64
+    while i < spans.len() {
+        let sp = spans[i]
+        let end_pos = sp.span_start.to_u64() + sp.span_len.to_u64()
+        if end_pos <= cached_prefix_tokens.to_u64() {
+            skipped += 1u32
+        } else {
+            encode += 1u32
+        }
+        i += 1u64
+    }
+    (skipped, encode)
+}
+
+/// Expand each `DS41_IMAGE_TOKEN_ID` (`129264`) placeholder token into `span_lens[k]` consecutive
+/// `129264` tokens (`[image_start] + ([img]*w + [image_newline])*h + [image_end]`) and mark every
+/// span completely inside `cached_prefix_tokens` as `skipped_by_prefix_cache = true`!
+pub fn expand_ds41_image_token_spans(
+    prompt_ids: [i32],
+    span_lens: [u32],
+    media_digests: [u64],
+    cached_prefix_tokens: u32,
+) -> Ds41VisionPromptExpansion {
+    let extra: u64 = 0u64
+    let si: u64 = 0u64
+    while si < span_lens.len() {
+        extra += span_lens[si].to_u64()
+        si += 1u64
+    }
+    let out_ids: Vec<i32> = Vec.with_capacity(prompt_ids.len() + extra)
+    let spans: Vec<Ds41ExpandedImageSpan> = Vec.with_capacity(span_lens.len())
+    let img_idx: u64 = 0u64
+    let total_img_toks: u32 = 0u32
+    let skipped: u32 = 0u32
+    let to_encode: u32 = 0u32
+
+    let i: u64 = 0u64
+    while i < prompt_ids.len() {
+        let tid = prompt_ids[i]
+        if tid == DS41_IMAGE_TOKEN_ID && img_idx < span_lens.len() {
+            let slen = span_lens[img_idx]
+            let sstart = out_ids.len().to_u32()
+            let dig = if img_idx < media_digests.len() { media_digests[img_idx] } else { 0u64 }
+            let skip_hit = (sstart.to_u64() + slen.to_u64()) <= cached_prefix_tokens.to_u64()
+            let k: u32 = 0u32
+            while k < slen {
+                out_ids.push(DS41_IMAGE_TOKEN_ID)
+                k += 1u32
+            }
+            spans.push(Ds41ExpandedImageSpan {
+                attachment_idx: img_idx.to_u32(),
+                span_start: sstart,
+                span_len: slen,
+                media_digest_fnv: dig,
+                skipped_by_prefix_cache: skip_hit,
+            })
+            total_img_toks += slen
+            if skip_hit { skipped += 1u32 } else { to_encode += 1u32 }
+            img_idx += 1u64
+        } else {
+            out_ids.push(tid)
+        }
+        i += 1u64
+    }
+
+    Ds41VisionPromptExpansion {
+        expanded_ids: out_ids,
+        spans: spans,
+        total_image_tokens: total_img_toks,
+        skipped_spans: skipped,
+        encode_spans: to_encode,
+    }
+}

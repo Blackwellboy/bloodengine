@@ -1228,7 +1228,7 @@ pub fn SparkEngineV2Handle.decode_batch_v2(
     mut out_tokens: [i32],
 ) -> Option<BeSparkSessionStepOutV2> needs { SparkV2Sys } fails { SparkError } {
     let n = session_ids.len()
-    if h.raw == 0u64 || n == 0u64 || n > 64u64 || last_tokens.len() < n || out_tokens.len() < n {
+    if h.raw == 0u64 || n == 0u64 || n > SPARK_MAX_BATCH_SLOTS.to_u64() || last_tokens.len() < n || out_tokens.len() < n {
         fail .DispatchFailed { code: -2i32 }
     }
     let stats = BeSparkSessionStepOutV2.zero()
@@ -1261,7 +1261,7 @@ pub fn SparkEngineV2Handle.decode_batch_sampled_v2(
     mut out_tokens: [i32],
 ) -> Option<BeSparkSessionStepOutV2> needs { SparkV2Sys } fails { SparkError } {
     let n = session_ids.len()
-    if h.raw == 0u64 || n == 0u64 || n > 64u64
+    if h.raw == 0u64 || n == 0u64 || n > SPARK_MAX_BATCH_SLOTS.to_u64()
         || last_tokens.len() < n || slot_params.len() < n || out_tokens.len() < n
     {
         fail .DispatchFailed { code: -2i32 }

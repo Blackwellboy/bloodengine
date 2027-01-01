@@ -80,7 +80,7 @@ int32_t be_spark_validate_opts_v2(const be_spark_engine_opts_v2 *opts) {
     if (opts->tp_world_size < 1u || opts->tp_world_size > 4u || opts->tp_rank >= opts->tp_world_size) {
         return BE_ERR_INVALID_ARG;
     }
-    if (opts->max_batch_size < 1u || opts->max_batch_size > 64u) return BE_ERR_INVALID_ARG;
+    if (opts->max_batch_size < 1u || opts->max_batch_size > 128u) return BE_ERR_INVALID_ARG;
     if (opts->engram_dio_align != 0u && opts->engram_dio_align != 512u && opts->engram_dio_align != 4096u) {
         return BE_ERR_INVALID_ARG;
     }
@@ -518,7 +518,7 @@ int32_t be_spark_run_infer_v2(
         if (req_seq < base_seq) req_seq = base_seq;
         if (req_seq > (size_t)UINT32_MAX) req_seq = (size_t)UINT32_MAX;
         opts.max_seq_len = (uint32_t)req_seq;
-        opts.max_batch_size = (opts_v2->max_batch_size <= 16u) ? opts_v2->max_batch_size : 16u;
+        opts.max_batch_size = (opts_v2->max_batch_size <= 128u) ? opts_v2->max_batch_size : 128u;
         opts.use_cuda_graph = opts_v2->use_cuda_graph ? 1u : 0u;
         opts.use_direct_io = opts_v2->use_direct_io ? 1u : 0u;
         opts.tp_world_size = opts_v2->tp_world_size;

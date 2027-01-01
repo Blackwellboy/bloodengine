@@ -16,7 +16,7 @@ pub const SLOT_FLAG_SPECDEC_ACTIVE: u16 = 4u16
 pub const SLOT_FLAG_HAS_FSM: u16 = 8u16
 pub const BATCH_NO_FSM: u32 = 4294967295u32
 pub const BATCH_NO_RECURRENT: u32 = 4294967295u32
-pub const MAX_PREALLOC_BATCH_SLOTS: u64 = 64u64
+pub const MAX_PREALLOC_BATCH_SLOTS: u64 = 128u64
 
 /// Execution regime of `BatchScheduler` across single-stream solo decode and ragged multi-slot batching.
 @derive(Copy, Eq, Show)

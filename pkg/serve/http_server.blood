@@ -84,6 +84,9 @@ pub struct HttpServerConfig {
     pub abort_on_visible_repetition: bool = false,
 }
 
+/// Maximum concurrent continuous-batching slots supported by `ConcurrentBatchServerLoop` (`B = 1..128`).
+pub const MAX_CONCURRENT_BATCH_SLOTS: u32 = 128u32
+
 /// Maximum accepted tokens requested per live `LiveEngineCmd.Decode` speculative burst.
 pub const LIVE_SPECDEC_MAX_BURST_TOKENS: u32 = 16u32
 
@@ -13034,9 +13037,9 @@ pub fn ConcurrentBatchServerLoop.from_listener(
             fail e
         },
     }
-    let eff_slots = if max_slots == 0u32 { 16u32 } else if max_slots > 16u32 { 16u32 } else { max_slots }
+    let eff_slots = if max_slots == 0u32 { 16u32 } else if max_slots > MAX_CONCURRENT_BATCH_SLOTS { MAX_CONCURRENT_BATCH_SLOTS } else { max_slots }
     let scaled_peers = eff_slots * 4u32
-    let eff_tcp_peers = if scaled_peers < 64u32 { 64u32 } else if scaled_peers > 256u32 { 256u32 } else { scaled_peers }
+    let eff_tcp_peers = if scaled_peers < 64u32 { 64u32 } else if scaled_peers > 512u32 { 512u32 } else { scaled_peers }
     let eff_ka = if max_keepalive_requests == 0u32 { 64u32 } else { max_keepalive_requests }
     let eff_idle_ms = if keepalive_idle_timeout_ms == 0u64 { 30_000u64 } else { keepalive_idle_timeout_ms }
     let default_bind = if is_loopback { std.sys.SocketAddr.localhost(bound_port) } else { std.sys.SocketAddr.unspecified(bound_port) }

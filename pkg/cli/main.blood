@@ -3007,7 +3007,8 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
         has_image_gen: cfg.smoke || !cfg.diffusion_bin.is_empty(),
         has_video_gen: cfg.smoke || !cfg.diffusion_bin.is_empty(),
         has_decisions: cfg.smoke || !cfg.decision_bin.is_empty(),
-        max_batch_slots: if cfg.max_batch == 0u32 { 16u32 } else if cfg.max_batch > 16u32 { 16u32 } else { cfg.max_batch },
+        max_batch_slots: if cfg.max_batch == 0u32 { 16u32 } else if cfg.max_batch > 128u32 { 128u32 } else { cfg.max_batch },
+        engine_batch_slots: if cfg.max_batch == 0u32 { 16u32 } else if cfg.max_batch > 128u32 { 128u32 } else { cfg.max_batch },
         allow_stub_placeholders: cfg.smoke,
     })
 

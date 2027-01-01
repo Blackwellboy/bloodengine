@@ -125,3 +125,143 @@ test "a picture in the leading system text is counted for the turns after it" {
         assert r.turn_cumulative_media_counts == [1u32, 1u32, 1u32]
     }
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn verify_ds41_vision_zero_alloc_hot_path(spans: [Ds41ExpandedImageSpan]) {
+    let .Some(g1) = plan_ds41_vision_grid(513u32, 389u32) else { assert false; return }
+    assert g1.span_len <= DS41_VISION_MAX_IMAGE_TOKENS && g1.span_len == g1.llm_h * (g1.llm_w + 1u32) + 2u32
+    let .Some(g2) = plan_ds41_vision_grid(137u32, 1025u32) else { assert false; return }
+    assert g2.span_len <= DS41_VISION_MAX_IMAGE_TOKENS && g2.vit_h > g2.vit_w
+    let .Some(g3) = plan_ds41_vision_grid(1920u32, 1080u32) else { assert false; return }
+    assert g3.span_len <= DS41_VISION_MAX_IMAGE_TOKENS && g3.vit_w > g3.vit_h
+    assert plan_ds41_vision_grid(0u32, 100u32).is_none()
+
+    let (sk0, enc0) = count_ds41_prefix_cache_skipped_spans(spans, 0u32)
+    assert sk0 == 0u32 && enc0 == 2u32
+    let (sk1, enc1) = count_ds41_prefix_cache_skipped_spans(spans, 120u32)
+    assert sk1 == 1u32 && enc1 == 1u32
+    let (sk2, enc2) = count_ds41_prefix_cache_skipped_spans(spans, 500u32)
+    assert sk2 == 2u32 && enc2 == 0u32
+}
+
+test "wave27a2: deepseek-v4.1 vision grid, 129264 span expansion, multi-turn media-digest prefix skip across Chat, Messages, and Responses" {
+    // 1. OpenAI /v1/chat/completions (`image_url`), Anthropic /v1/messages (`image` base64),
+    //    and OpenAI /v1/responses (`input_image`) all render `<｜deepseek_image｜>` and preserve chronological digests!
+    let img_a = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+    let img_b = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg=="
+
+    let chat_turn1 = "{\"model\":\"deepseek-v4.1\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"${img_a}\"}},{\"type\":\"text\",\"text\":\"Describe A\"}]}]}"
+    let chat_turn2 = "{\"model\":\"deepseek-v4.1\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"${img_a}\"}},{\"type\":\"text\",\"text\":\"Describe A\"}]},{\"role\":\"assistant\",\"content\":\"It is A.\"},{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"${img_b}\"}},{\"type\":\"text\",\"text\":\"Compare with B\"}]}]}"
+    let anth_req = "{\"model\":\"deepseek-v4.1\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=\"}},{\"type\":\"text\",\"text\":\"Describe A\"}]}]}"
+    let resp_req = "{\"model\":\"deepseek-v4.1\",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"${img_a}\"},{\"type\":\"input_text\",\"text\":\"Describe A\"}]}]}"
+
+    let st = HttpServerState.new(HttpServerConfig { model_arch: "deepseek_v41", model_id: "deepseek-v4.1", has_vision: true })
+    let .Ok(p_chat1) = extract_inference_request(st, std.bytes.of_str(chat_turn1), false) else { assert false; return }
+    let .Ok(p_chat2) = extract_inference_request(st, std.bytes.of_str(chat_turn2), false) else { assert false; return }
+    let .Ok(p_anth)  = extract_inference_request(st, std.bytes.of_str(anth_req), false) else { assert false; return }
+    let .Ok(p_resp)  = extract_inference_request(st, std.bytes.of_str(resp_req), false) else { assert false; return }
+
+    assert p_chat1.multimodal.image_count == 1u32
+    assert p_chat2.multimodal.image_count == 2u32
+    assert p_anth.multimodal.image_count == 1u32
+    assert p_resp.multimodal.image_count == 1u32
+    // Turn 2's Turn-1 prefix digest matches Turn 1's combined digest bit-for-bit across Chat, Messages, and Responses!
+    assert p_chat2.multimodal.prefix_digests[0] == p_chat1.multimodal.combined_media_hash
+    assert p_anth.multimodal.combined_media_hash == p_chat1.multimodal.combined_media_hash
+    assert p_resp.multimodal.combined_media_hash == p_chat1.multimodal.combined_media_hash
+    assert p_chat2.multimodal.combined_media_hash != p_chat1.multimodal.combined_media_hash
+
+    // Rendered DeepSeek-V4.1 prompts contain `<｜deepseek_image｜>` across all 3 doors
+    let plan1 = prepare_rendered_prompt_plan(mut st, p_chat1, "deepseek-v4.1")
+    let plan2 = prepare_rendered_prompt_plan(mut st, p_chat2, "deepseek-v4.1")
+    let plan_anth = prepare_rendered_prompt_plan(mut st, p_anth, "deepseek-v4.1")
+    let plan_resp = prepare_rendered_prompt_plan(mut st, p_resp, "deepseek-v4.1")
+    assert plan1.rendered_prompt.contains(DS41_IMAGE_PLACEHOLDER_STR)
+    assert plan_anth.rendered_prompt == plan1.rendered_prompt
+    assert plan_resp.rendered_prompt == plan1.rendered_prompt
+    // Turn 2's fallback boundary keys include Turn 1's exact pre-assistant prefix key with img_a's media digest!
+    assert !plan2.pre_final_user_key_hex.is_empty()
+
+    // 2. Expand `DS41_IMAGE_TOKEN_ID` (129264) placeholders -> verify Turn 2 prefix-cache hit skips img_a and encodes only img_b!
+    let .Some(g_a) = plan_ds41_vision_grid(513u32, 389u32) else { assert false; return }
+    let .Some(g_b) = plan_ds41_vision_grid(137u32, 1025u32) else { assert false; return }
+    let base_ids: Vec<i32> = [0i32, 10i32, DS41_IMAGE_TOKEN_ID, 20i32, 21i32, 22i32, DS41_IMAGE_TOKEN_ID, 30i32]
+    let lens: Vec<u32> = [g_a.span_len, g_b.span_len]
+    let digs: Vec<u64> = [p_chat2.multimodal.prefix_digests[0], p_chat2.multimodal.combined_media_hash]
+
+    let turn1_exp = expand_ds41_image_token_spans(base_ids, lens, digs, 0u32)
+    assert turn1_exp.spans.len() == 2u64
+    assert turn1_exp.skipped_spans == 0u32 && turn1_exp.encode_spans == 2u32
+    assert turn1_exp.total_image_tokens == g_a.span_len + g_b.span_len
+    assert turn1_exp.expanded_ids.len().to_u32() == 6u32 + g_a.span_len + g_b.span_len
+
+    let turn1_prefix_end = turn1_exp.spans[0].span_start + turn1_exp.spans[0].span_len + 2u32
+    let turn2_exp = expand_ds41_image_token_spans(base_ids, lens, digs, turn1_prefix_end)
+    assert turn2_exp.skipped_spans == 1u32 && turn2_exp.encode_spans == 1u32
+    assert turn2_exp.spans[0].skipped_by_prefix_cache
+    assert !turn2_exp.spans[1].skipped_by_prefix_cache
+
+    // 3. Zero-alloc hot-path check on grid planner & skip counter
+    let test_spans: Vec<Ds41ExpandedImageSpan> = [
+        Ds41ExpandedImageSpan { attachment_idx: 0u32, span_start: 4u32, span_len: 92u32, media_digest_fnv: 1u64, skipped_by_prefix_cache: false },
+        Ds41ExpandedImageSpan { attachment_idx: 1u32, span_start: 140u32, span_len: 110u32, media_digest_fnv: 2u64, skipped_by_prefix_cache: false },
+    ]
+    verify_ds41_vision_zero_alloc_hot_path(test_spans)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn verify_b128_scheduler_zero_alloc_step(mut sched: bloodengine.runtime.BatchScheduler) {
+    let plan = sched.plan_next_step()
+    assert plan.total_active_slots == 128u32
+    assert plan.decode_slots == 128u32
+    assert plan.greedy_t0_decode_slots == 64u32
+}
+
+test "wave27a2: continuous batching B=128 scheduling (mixed text+VL, greedy+sampled) and ConcurrentBatchServerLoop cap=128" {
+    assert bloodengine.runtime.MAX_PREALLOC_BATCH_SLOTS == 128u64
+    assert MAX_CONCURRENT_BATCH_SLOTS == 128u32
+
+    let sched = bloodengine.runtime.BatchScheduler.new(2048u32)
+    let i: u32 = 0u32
+    while i < 128u32 {
+        let fl: u16 = (if (i & 1u32) == 0u32 { bloodengine.runtime.SLOT_FLAG_GREEDY_T0 } else { 0u16 })
+            | (if (i % 7u32) == 0u32 { bloodengine.runtime.SLOT_FLAG_IS_VL } else { 0u16 })
+        sched.admit_spec(bloodengine.runtime.BatchAdmitSpec {
+            request_id: (i + 1u32).to_u64(),
+            prompt_tokens: 137u32,
+            cached_tokens: 137u32,
+            max_tokens: 64u32,
+            flags: fl,
+            rng_seed: 1000u64 + i.to_u64(),
+            kv_slot_id: i,
+            kv_page_start: i * 16u32,
+            kv_page_count: 9u32,
+        })
+        i += 1u32
+    }
+    assert sched.active_count() == 128u32
+    verify_b128_scheduler_zero_alloc_step(mut sched)
+
+    // Drain all 128 slots cleanly with 0 leaks
+    let f: u32 = 0u32
+    while f < 128u32 {
+        assert sched.finish((f + 1u32).to_u64())
+        f += 1u32
+    }
+    assert sched.active_count() == 0u32 && sched.completed_slots == 128u64
+
+    // Verify ConcurrentBatchServerLoop accepts max_batch_slots=128 without clamping to 16!
+    provide { std.sys.Net.Live } {
+        let srv = ConcurrentBatchServerLoop.bind(HttpServerConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            model_id: "deepseek-v4.1-b128",
+            model_arch: "deepseek_v41",
+            max_batch_slots: 128u32,
+            engine_batch_slots: 128u32,
+        })?
+        assert srv.max_slots == 128u32
+        assert srv.max_tcp_peers == 512u32
+        srv.close()
+    }
+}
