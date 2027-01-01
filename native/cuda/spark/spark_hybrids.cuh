@@ -1944,6 +1944,7 @@ __global__ __launch_bounds__(128, 4) void k_hybrid_moe_router_topk_megakernel(
     __syncthreads();
 
     const float tot_l1 = s_wval[0] + s_wval[1] + s_wval[2] + s_wval[3];
+    __syncthreads();
     const float pre_scale = (pre_bias_l1_mode != 0) ? (route_scale / (tot_l1 + 1e-20f)) : 1.0f;
 
     float chosen_sum = 0.0f;

@@ -1572,6 +1572,7 @@ static __global__ __launch_bounds__(256, 2) void k_moe3d_route_batch(
         }
         __syncthreads();
         const float gmax = s_red[0];
+        __syncthreads();
 
         float sm = 0.0f;
         for (uint32_t e = tid; e < E; e += 256u) {

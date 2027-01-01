@@ -274,6 +274,7 @@ static __global__ __launch_bounds__(256, 3) void k_eng_sandwich_res_rmsnorm_q8_g
         }
         __syncthreads();
         inv_o = sm[0];
+        __syncthreads();
     }
 
     float ss_x = 0.0f;
