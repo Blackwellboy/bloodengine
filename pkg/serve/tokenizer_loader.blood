@@ -1,6 +1,6 @@
 namespace bloodengine.serve
 
-/// HuggingFace `tokenizer.json` normalizer classification.
+/// HuggingFace `tokenizer.json` normalizer classification (supports full chained `Sequence`).
 @derive(Eq, Show)
 pub enum TokenizerNormalizerKind {
     None,
@@ -8,17 +8,53 @@ pub enum TokenizerNormalizerKind {
     Nfkc,
     Lowercase,
     Strip,
+    StripOptions { left: bool, right: bool },
+    StripAccents,
     Prepend { prefix: str },
     Replace { pattern: str, content: str },
+    ReplaceWhitespaceRun { content: str },
+    Sequence { steps: Vec<TokenizerNormalizerKind> },
 }
 
-/// HuggingFace `tokenizer.json` pre-tokenizer classification.
+/// HuggingFace `Split` / `Punctuation` delimiter retention behavior.
+@derive(Copy, Eq, Show)
+pub enum TokenizerSplitBehavior {
+    Isolated,
+    Removed,
+    MergedWithPrevious,
+    MergedWithNext,
+    Contiguous,
+}
+
+/// Native UTF-8-aware pre-tokenizer regex & literal pattern classification covering
+/// GPT-2, GPT-4 `cl100k`, `o200k`, Llama-3/4, Qwen2-4, DeepSeek-V2-V4, GLM-4/5, Kimi, and Hy4.
+@derive(Eq, Show)
+pub enum TokenizerSplitPattern {
+    Cl100kLlama3,
+    Qwen2IndividualDigit,
+    O200k,
+    Gpt2,
+    WhitespaceRun,
+    NewlineRun,
+    DigitRuns3,
+    DigitIndividual,
+    PunctuationRun,
+    Literal { needle: str },
+}
+
+/// HuggingFace `tokenizer.json` pre-tokenizer classification (supports full chained `Sequence`).
 @derive(Eq, Show)
 pub enum TokenizerPreTokenizerKind {
     None,
     ByteLevel { add_prefix_space: bool },
+    ByteLevelEx { add_prefix_space: bool, use_regex: bool },
     Metaspace { replacement: str },
+    MetaspaceEx { replacement: str, add_prefix_space: bool, prepend_first_only: bool, split: bool },
     SplitWhitespace,
+    Split { pattern: TokenizerSplitPattern, behavior: TokenizerSplitBehavior, invert: bool },
+    Digits { individual_digits: bool },
+    Punctuation { behavior: TokenizerSplitBehavior },
+    Sequence { steps: Vec<TokenizerPreTokenizerKind> },
 }
 
 /// HuggingFace `tokenizer.json` decoder classification selecting 1-grapheme `IncrementalByteLevelState`
@@ -41,9 +77,18 @@ pub enum TokenizerLoadError {
     IoFailed { msg: str },
 }
 
+/// Maximum byte window per unbroken BPE word sub-chunk to guarantee strict `O(N)` encoding
+/// even on pathological multi-megabyte unbroken non-space inputs.
+pub const MAX_BPE_WORD_WINDOW_BYTES: u64 = 256u64
+
+/// Maximum byte window per Unigram Viterbi sub-chunk to guarantee bounded `O(N)` DP runtime.
+pub const MAX_UNIGRAM_WINDOW_BYTES: u64 = 2048u64
+
 /// Native Blood HuggingFace `tokenizer.json` runtime combining:
 /// - 16 B/cycle ARM64 NEON `SpecialTokenTrie` (`std.bytes.find_stop_nibble`)
-/// - 4-way `std.simd.u64x4` SoA `BpeMergeTable` with `ignore_merges` (`vmlx-swift#686`)
+/// - 4-way `std.simd.u64x4` SoA `BpeMergeTable` with `ignore_merges` + Unigram Viterbi DP
+/// - Native UTF-8-aware HF regex `Split` / `Digits` / `Punctuation` / `Sequence` pre-tokenizers
+/// - Multi-EOS `eos_token_ids` loaded from `tokenizer.json` + `config.json` + `generation_config.json`
 /// - Fail-closed `IncrementalBPEPrefixCache` (delimiter parity + 8-entry LRU)
 /// - O(1) dense `id_to_vocab` + `byte_to_token_id` direct lookup tables
 pub struct LoadedTokenizer {
@@ -57,11 +102,17 @@ pub struct LoadedTokenizer {
     pub unk_id: Option<i32>,
     pub bos_id: Option<i32>,
     pub eos_id: Option<i32>,
+    pub eos_token_ids: Vec<i32>,
     pub ignore_merges: bool,
     pub normalizer: TokenizerNormalizerKind,
     pub pre_tokenizer: TokenizerPreTokenizerKind,
     pub decoder: TokenizerDecoderKind,
     pub clean_up_tokenization_spaces: bool,
+    pub strip_leading_metaspace: bool,
+    pub uses_byte_level_vocab: bool,
+    pub is_unigram: bool,
+    pub unigram_scores: Vec<f32>,
+    pub max_unigram_piece_bytes: u64,
     pub byte_to_unicode: Vec<str>,
     pub byte_to_token_id: Vec<i32>,
     pub prefix_cache: IncrementalBPEPrefixCache,
@@ -118,34 +169,310 @@ priv fn ensure_id_slot(mut id_to_vocab: Vec<str>, id: i32, token: str) {
     id_to_vocab[idx] = token.clone()
 }
 
+priv fn ensure_score_slot(mut scores: Vec<f32>, id: i32, score: f32) {
+    if id < 0i32 {
+        return
+    }
+    let idx = id.to_u64()
+    if idx >= scores.len() {
+        let need = idx + 1u64
+        scores.reserve(need - scores.len())
+        while scores.len() < need {
+            scores.push(-100.0f32)
+        }
+    }
+    scores[idx] = score
+}
+
+priv fn parse_split_behavior_str(s: str) -> TokenizerSplitBehavior {
+    match s {
+        "Removed" => .Removed,
+        "MergedWithPrevious" => .MergedWithPrevious,
+        "MergedWithNext" => .MergedWithNext,
+        "Contiguous" => .Contiguous,
+        _ => .Isolated,
+    }
+}
+
+priv fn classify_hf_split_regex(rx: str) -> TokenizerSplitPattern {
+    if rx.is_empty() {
+        return .WhitespaceRun
+    }
+    // `o200k` family (`[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]` + `[\p{Ll}\p{M}]`)
+    if rx.contains("\\p{Lu}") && rx.contains("\\p{Ll}") {
+        return .O200k
+    }
+    // Contractions / word+number+punct regexes (Llama-3, cl100k, Qwen2/3/4, DeepSeek, GLM, Kimi, Hy4)
+    let has_letters = rx.contains("\\p{L}")
+    let has_contractions = rx.contains("'s") || rx.contains("'re") || rx.contains("'ve") || rx.contains("'ll")
+    if has_letters || has_contractions {
+        if rx.contains("{1,3}") || rx.contains("{1, 3}") {
+            return .Cl100kLlama3
+        }
+        if rx.contains("\\p{N}+") || rx.contains("[0-9]+") {
+            if rx.contains("[^\\r\\n\\p{L}\\p{N}]") {
+                return .Cl100kLlama3
+            }
+            return .Gpt2
+        }
+        if rx.contains("\\p{N}") || rx.contains("[0-9]") {
+            return .Qwen2IndividualDigit
+        }
+        if rx.contains("[^\\r\\n\\p{L}\\p{N}]") {
+            return .Cl100kLlama3
+        }
+        return .Gpt2
+    }
+    // Dedicated digit splitters (`\p{N}{1,3}` or `\p{N}` or `[0-9]`)
+    if rx.contains("\\p{N}{1,3}") || rx.contains("[0-9]{1,3}") || rx.contains("\\d{1,3}") {
+        return .DigitRuns3
+    }
+    if rx == "\\p{N}" || rx == "[0-9]" || rx == "\\d" {
+        return .DigitIndividual
+    }
+    // Dedicated newline splitters
+    if (rx.contains("\\r") || rx.contains("\\n")) && !rx.contains("\\p{") && !rx.contains("\\S") {
+        return .NewlineRun
+    }
+    // Dedicated punctuation splitters
+    if rx.contains("\\p{P}") || rx.contains("\\p{S}") {
+        return .PunctuationRun
+    }
+    // Whitespace fallback
+    .WhitespaceRun
+}
+
 priv fn parse_normalizer_cursor(cur: std.json.Cursor) -> TokenizerNormalizerKind fails { std.json.Bad } {
+    if cur.kind()? == .Null {
+        return .None
+    }
     let kind = cur.str_or("type", "")?
     match kind {
         "NFC" => .Nfc,
         "NFKC" => .Nfkc,
         "Lowercase" => .Lowercase,
-        "Strip" => .Strip,
+        "StripAccents" => .StripAccents,
+        "Strip" => {
+            let sl = cur.bool_or("strip_left", true)?
+            let sr = cur.bool_or("strip_right", true)?
+            if sl && sr {
+                .Strip
+            } else if !sl && !sr {
+                .None
+            } else {
+                .StripOptions { left: sl, right: sr }
+            }
+        },
         "Prepend" => {
             let pfx = cur.str_or("prepend", "")?
-            .Prepend { prefix: pfx }
+            if pfx.is_empty() { .None } else { .Prepend { prefix: pfx } }
         },
         "Replace" => {
             let content = cur.str_or("content", "")?
-            let pat_str = match cur.opt_field("pattern")? {
-                .Some(pc) => pc.str_or("String", "")?,
-                .None => "",
+            if cur.opt_field("pattern")? is .Some(pc) {
+                let pk = pc.kind()?
+                if pk == .Str {
+                    let ps = pc.as_str()?
+                    return .Replace { pattern: ps, content: content }
+                }
+                if pk == .Object {
+                    if pc.opt_str("String")? is .Some(lit) {
+                        return .Replace { pattern: lit, content: content }
+                    }
+                    if pc.opt_str("Regex")? is .Some(rx) {
+                        if rx == "\\s+" || rx == " +" || rx == "[ \\t]+" {
+                            return .ReplaceWhitespaceRun { content: content }
+                        }
+                        if rx == " " {
+                            return .Replace { pattern: " ", content: content }
+                        }
+                    }
+                }
             }
-            .Replace { pattern: pat_str, content: content }
+            .None
+        },
+        "BertNormalizer" => {
+            let steps: Vec<TokenizerNormalizerKind> = []
+            if cur.bool_or("strip_accents", false)? {
+                steps.push(.StripAccents)
+            }
+            if cur.bool_or("lowercase", true)? {
+                steps.push(.Lowercase)
+            }
+            if steps.is_empty() {
+                .None
+            } else if steps.len() == 1u64 {
+                steps[0].clone()
+            } else {
+                .Sequence { steps: steps }
+            }
         },
         "Sequence" => {
+            let steps: Vec<TokenizerNormalizerKind> = []
             if cur.opt_field("normalizers")? is .Some(arr) {
                 let it = arr
                 while true {
                     let .Some(ec) = it.next_elem()? else { break }
                     let sub = parse_normalizer_cursor(ec)?
-                    if sub != .None {
-                        return sub
+                    match sub {
+                        .None => {},
+                        .Sequence { steps: sub_steps } => {
+                            for st in sub_steps {
+                                steps.push(st.clone())
+                            }
+                        },
+                        _ => {
+                            steps.push(sub)
+                        },
                     }
+                }
+            }
+            if steps.is_empty() {
+                .None
+            } else if steps.len() == 1u64 {
+                steps[0].clone()
+            } else {
+                .Sequence { steps: steps }
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_pre_tokenizer_cursor(cur: std.json.Cursor) -> TokenizerPreTokenizerKind fails { std.json.Bad } {
+    if cur.kind()? == .Null {
+        return .None
+    }
+    let kind = cur.str_or("type", "")?
+    match kind {
+        "ByteLevel" => {
+            let add_sp = cur.bool_or("add_prefix_space", false)?
+            if cur.opt_field("use_regex")? is .Some(urc) {
+                if urc.kind()? == .Bool {
+                    let ur = urc.as_bool()?
+                    if !ur {
+                        return .ByteLevelEx { add_prefix_space: add_sp, use_regex: false }
+                    }
+                }
+            }
+            .ByteLevel { add_prefix_space: add_sp }
+        },
+        "Metaspace" => {
+            let rep = cur.str_or("replacement", "▁")?
+            let has_scheme = cur.opt_field("prepend_scheme")?.is_some()
+            let has_add_sp = cur.opt_field("add_prefix_space")?.is_some()
+            let has_split = cur.opt_field("split")?.is_some()
+            if !has_scheme && !has_add_sp && !has_split {
+                return .Metaspace { replacement: rep }
+            }
+            let add_sp = cur.bool_or("add_prefix_space", true)?
+            let scheme = cur.str_or("prepend_scheme", "")?
+            let do_split = cur.bool_or("split", true)?
+            let eff_add = if scheme == "never" { false } else if scheme == "always" || scheme == "first" { true } else { add_sp }
+            let first_only = scheme == "first"
+            .MetaspaceEx {
+                replacement: rep,
+                add_prefix_space: eff_add,
+                prepend_first_only: first_only,
+                split: do_split,
+            }
+        },
+        "Whitespace" | "WhitespaceSplit" => .SplitWhitespace,
+        "Digits" => {
+            let indiv = cur.bool_or("individual_digits", false)?
+            .Digits { individual_digits: indiv }
+        },
+        "Punctuation" => {
+            let beh = parse_split_behavior_str(cur.str_or("behavior", "Isolated")?)
+            .Punctuation { behavior: beh }
+        },
+        "BertPreTokenizer" => {
+            .Sequence {
+                steps: [
+                    .SplitWhitespace,
+                    .Punctuation { behavior: .Isolated },
+                ],
+            }
+        },
+        "Split" => {
+            let beh = parse_split_behavior_str(cur.str_or("behavior", "Isolated")?)
+            let inv = cur.bool_or("invert", false)?
+            let pat: TokenizerSplitPattern = match cur.opt_field("pattern")? {
+                .Some(pc) => {
+                    let pk = pc.kind()?
+                    if pk == .Str {
+                        .Literal { needle: pc.as_str()? }
+                    } else if pk == .Object {
+                        if pc.opt_str("String")? is .Some(lit) {
+                            .Literal { needle: lit }
+                        } else if pc.opt_str("Regex")? is .Some(rx) {
+                            classify_hf_split_regex(rx)
+                        } else {
+                            .WhitespaceRun
+                        }
+                    } else {
+                        .WhitespaceRun
+                    }
+                },
+                .None => .WhitespaceRun,
+            }
+            .Split { pattern: pat, behavior: beh, invert: inv }
+        },
+        "Sequence" => {
+            let steps: Vec<TokenizerPreTokenizerKind> = []
+            if cur.opt_field("pretokenizers")? is .Some(arr) {
+                let it = arr
+                while true {
+                    let .Some(ec) = it.next_elem()? else { break }
+                    let sub = parse_pre_tokenizer_cursor(ec)?
+                    match sub {
+                        .None => {},
+                        .Sequence { steps: sub_steps } => {
+                            for st in sub_steps {
+                                steps.push(st.clone())
+                            }
+                        },
+                        _ => {
+                            steps.push(sub)
+                        },
+                    }
+                }
+            }
+            if steps.is_empty() {
+                .None
+            } else if steps.len() == 1u64 {
+                steps[0].clone()
+            } else {
+                .Sequence { steps: steps }
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn pre_tokenizer_uses_byte_level(pt: TokenizerPreTokenizerKind) -> bool {
+    match pt {
+        .ByteLevel { .. } | .ByteLevelEx { .. } => true,
+        .Sequence { steps } => {
+            for st in steps {
+                if pre_tokenizer_uses_byte_level(st) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn pre_tokenizer_metaspace_replacement(pt: TokenizerPreTokenizerKind) -> Option<(str, bool)> {
+    match pt {
+        .Metaspace { replacement } => .Some((replacement.clone(), true)),
+        .MetaspaceEx { replacement, add_prefix_space, .. } => .Some((replacement.clone(), add_prefix_space)),
+        .Sequence { steps } => {
+            for st in steps {
+                if pre_tokenizer_metaspace_replacement(st) is .Some(found) {
+                    return .Some(found)
                 }
             }
             .None
@@ -154,73 +481,88 @@ priv fn parse_normalizer_cursor(cur: std.json.Cursor) -> TokenizerNormalizerKind
     }
 }
 
-priv fn parse_pre_tokenizer_cursor(cur: std.json.Cursor) -> TokenizerPreTokenizerKind fails { std.json.Bad } {
-    let kind = cur.str_or("type", "")?
-    match kind {
-        "ByteLevel" => {
-            let add_sp = cur.bool_or("add_prefix_space", false)?
-            .ByteLevel { add_prefix_space: add_sp }
-        },
-        "Metaspace" => {
-            let rep = cur.str_or("replacement", "▁")?
-            .Metaspace { replacement: rep }
-        },
-        "Whitespace" | "WhitespaceSplit" | "Split" => .SplitWhitespace,
-        "Sequence" => {
-            let fallback: TokenizerPreTokenizerKind = .None
-            if cur.opt_field("pretokenizers")? is .Some(arr) {
-                let it = arr
-                while true {
-                    let .Some(ec) = it.next_elem()? else { break }
-                    let sub = parse_pre_tokenizer_cursor(ec)?
-                    match sub {
-                        .ByteLevel { .. } | .Metaspace { .. } => { return sub },
-                        .SplitWhitespace => { fallback = sub },
-                        .None => {},
-                    }
+priv fn normalizer_has_metaspace_prepend(norm: TokenizerNormalizerKind) -> bool {
+    match norm {
+        .Prepend { prefix } => prefix == "▁" || prefix == " ",
+        .Sequence { steps } => {
+            for st in steps {
+                if normalizer_has_metaspace_prepend(st) {
+                    return true
                 }
             }
-            fallback
+            false
         },
-        _ => .None,
+        _ => false,
     }
 }
 
-priv fn parse_decoder_cursor(cur: std.json.Cursor) -> TokenizerDecoderKind fails { std.json.Bad } {
+priv fn parse_decoder_cursor(cur: std.json.Cursor) -> (TokenizerDecoderKind, Option<bool>) fails { std.json.Bad } {
+    if cur.kind()? == .Null {
+        return (.Plain, .None)
+    }
     let kind = cur.str_or("type", "")?
     match kind {
-        "ByteLevel" => .ByteLevel,
+        "ByteLevel" => (.ByteLevel, .Some(false)),
         "Metaspace" => {
             let rep = cur.str_or("replacement", "▁")?
-            .Metaspace { replacement: rep }
+            let add_sp = cur.bool_or("add_prefix_space", true)?
+            let scheme = cur.str_or("prepend_scheme", "")?
+            let strip_lead = if scheme == "never" { false } else if scheme == "always" || scheme == "first" { true } else { add_sp }
+            (.Metaspace { replacement: rep }, .Some(strip_lead))
         },
-        "ByteFallback" => .ByteFallback,
-        "WordPiece" => .WordPiece,
+        "Replace" => {
+            let content = cur.str_or("content", "")?
+            if content == " " {
+                if cur.opt_field("pattern")? is .Some(pc) {
+                    if pc.opt_str("String")? is .Some(ps) {
+                        if !ps.is_empty() {
+                            return (.Metaspace { replacement: ps }, .None)
+                        }
+                    }
+                }
+            }
+            (.Plain, .None)
+        },
+        "Strip" => {
+            let c = cur.str_or("content", " ")?
+            let start_n = cur.i64_or("start", 0i64)?
+            if c == " " && start_n > 0i64 {
+                return (.Plain, .Some(true))
+            }
+            (.Plain, .None)
+        },
+        "ByteFallback" => (.ByteFallback, .None),
+        "WordPiece" => (.WordPiece, .Some(false)),
         "Sequence" => {
             let saw_byte_fallback = false
             let meta_rep = ""
+            let strip_opt: Option<bool> = .None
             if cur.opt_field("decoders")? is .Some(arr) {
                 let it = arr
                 while true {
                     let .Some(ec) = it.next_elem()? else { break }
-                    match parse_decoder_cursor(ec)? {
-                        .ByteLevel => { return .ByteLevel },
+                    let sub = parse_decoder_cursor(ec)?
+                    if sub.1 is .Some(sv) {
+                        strip_opt = .Some(sv)
+                    }
+                    match sub.0 {
+                        .ByteLevel => { return (.ByteLevel, .Some(false)) },
                         .ByteFallback => { saw_byte_fallback = true },
                         .Metaspace { replacement } => { meta_rep = replacement },
-                        .WordPiece => { return .WordPiece },
+                        .WordPiece => { return (.WordPiece, .Some(false)) },
                         .Plain => {},
                     }
                 }
             }
             if !meta_rep.is_empty() {
-                return .Metaspace { replacement: meta_rep }
+                return (.Metaspace { replacement: meta_rep }, strip_opt)
             }
             if saw_byte_fallback {
-                return .ByteFallback
+                return (.ByteFallback, strip_opt)
             }
-            .Plain
+            (.Plain, strip_opt)
         },
-        _ => .Plain,
+        _ => (.Plain, .None),
     }
 }
 
@@ -236,8 +578,203 @@ priv fn split_merge_pair_str(entry: str) -> Option<(str, str)> {
     .None
 }
 
+priv fn is_canonical_eos_literal(content: str) -> bool {
+    content == "</s>"
+        || content == "<|endoftext|>"
+        || content == "<|im_end|>"
+        || content == "<|eot_id|>"
+        || content == "<eos>"
+        || content == "<｜end▁of▁sentence｜>"
+        || content == "<end_of_turn>"
+        || content == "<|return|>"
+        || content == "<|end_message|>"
+}
+
+priv fn is_canonical_bos_literal(content: str) -> bool {
+    content == "<s>"
+        || content == "<|begin_of_text|>"
+        || content == "<bos>"
+        || content == "<｜begin▁of▁sentence｜>"
+}
+
+/// Register an EOS token ID on `LoadedTokenizer` (deduplicated in `eos_token_ids`, populating `eos_id` if unset).
+pub fn LoadedTokenizer.add_eos_id(mut tok: LoadedTokenizer, id: i32) {
+    if id < 0i32 {
+        return
+    }
+    if !tok.eos_token_ids.contains(id) {
+        tok.eos_token_ids.push(id)
+    }
+    if tok.eos_id is .None {
+        tok.eos_id = .Some(id)
+    }
+}
+
+/// True iff `id` is any configured EOS token ID for this tokenizer (`tokenizer.json` + `config.json` + `generation_config.json`).
+@inline
+pub fn LoadedTokenizer.is_eos_token(tok: LoadedTokenizer, id: i32) -> bool {
+    if id < 0i32 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < tok.eos_token_ids.len() {
+        if tok.eos_token_ids[i] == id {
+            return true
+        }
+        i += 1u64
+    }
+    if tok.eos_id is .Some(eid) {
+        return eid == id
+    }
+    false
+}
+
+/// Borrow the full slice of configured EOS token IDs (`0` allocs).
+@inline
+pub fn LoadedTokenizer.eos_ids(tok: LoadedTokenizer) -> [i32] {
+    tok.eos_token_ids
+}
+
+priv fn merge_eos_field_cursor(mut tok: LoadedTokenizer, cur: std.json.Cursor, promote_primary: bool) {
+    let k = cur.kind() catch { std.json.Bad { .. } => .Null }
+    if k == .Number {
+        let v64 = cur.as_i64() catch { std.json.Bad { .. } => -1i64 }
+        if v64 >= 0i64 {
+            let id = v64.to_i32()
+            if promote_primary {
+                tok.eos_id = .Some(id)
+            }
+            tok.add_eos_id(id)
+        }
+    } else if k == .Array {
+        let it = cur
+        let first = true
+        while true {
+            let .Some(ec) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+            if (ec.kind() catch { std.json.Bad { .. } => .Null }) == .Number {
+                let v64 = ec.as_i64() catch { std.json.Bad { .. } => -1i64 }
+                if v64 >= 0i64 {
+                    let id = v64.to_i32()
+                    if first && promote_primary {
+                        tok.eos_id = .Some(id)
+                        first = false
+                    }
+                    tok.add_eos_id(id)
+                }
+            } else if (ec.kind() catch { std.json.Bad { .. } => .Null }) == .Str {
+                if (try ec.as_str()) is .Ok(s) {
+                    if !s.is_empty() {
+                        if tok.vocab_to_id.lookup(s) is .Some(id) {
+                            if first && promote_primary {
+                                tok.eos_id = .Some(id)
+                                first = false
+                            }
+                            tok.add_eos_id(id)
+                        }
+                    }
+                }
+            }
+        }
+    } else if k == .Str {
+        if (try cur.as_str()) is .Ok(s) {
+            if !s.is_empty() {
+                if tok.vocab_to_id.lookup(s) is .Some(id) {
+                    if promote_primary {
+                        tok.eos_id = .Some(id)
+                    }
+                    tok.add_eos_id(id)
+                }
+            }
+        }
+    }
+}
+
+/// Merge `eos_token_id` (scalar int, int array, or nested `text_config.eos_token_id`) and `bos_token_id`
+/// from a `config.json` or `generation_config.json` payload into `tok`.
+pub fn LoadedTokenizer.merge_eos_config_json(mut tok: LoadedTokenizer, raw: [u8]) {
+    if raw.is_empty() {
+        return
+    }
+    let root = std.json.Cursor.new(raw)
+    if (root.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return
+    }
+    let promote = tok.eos_id is .None
+    if (root.opt_field("eos_token_id") catch { std.json.Bad { .. } => .None }) is .Some(ec) {
+        merge_eos_field_cursor(mut tok, ec, promote)
+    }
+    if (root.opt_field("text_config") catch { std.json.Bad { .. } => .None }) is .Some(tc) {
+        if (tc.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+            if (tc.opt_field("eos_token_id") catch { std.json.Bad { .. } => .None }) is .Some(tec) {
+                merge_eos_field_cursor(mut tok, tec, tok.eos_id is .None)
+            }
+        }
+    }
+    if tok.bos_id is .None {
+        if (root.opt_field("bos_token_id") catch { std.json.Bad { .. } => .None }) is .Some(bc) {
+            if (bc.kind() catch { std.json.Bad { .. } => .Null }) == .Number {
+                let b64 = bc.as_i64() catch { std.json.Bad { .. } => -1i64 }
+                if b64 >= 0i64 {
+                    tok.bos_id = .Some(b64.to_i32())
+                }
+            }
+        }
+    }
+}
+
+priv fn extract_added_token_str_or_obj(cur: std.json.Cursor) -> Option<str> {
+    let k = cur.kind() catch { std.json.Bad { .. } => .Null }
+    if k == .Str {
+        if (try cur.as_str()) is .Ok(s) {
+            return .Some(s)
+        }
+        return .None
+    }
+    if k == .Object {
+        if (try cur.opt_str("content")) is .Ok(opt_s) {
+            return opt_s
+        }
+        return .None
+    }
+    .None
+}
+
+/// Merge `eos_token` / `bos_token` / `clean_up_tokenization_spaces` from sibling `tokenizer_config.json`.
+pub fn LoadedTokenizer.merge_tokenizer_config_json(mut tok: LoadedTokenizer, raw: [u8]) {
+    if raw.is_empty() {
+        return
+    }
+    let root = std.json.Cursor.new(raw)
+    if (root.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return
+    }
+    if (root.opt_field("eos_token") catch { std.json.Bad { .. } => .None }) is .Some(ec) {
+        if extract_added_token_str_or_obj(ec) is .Some(es) {
+            if !es.is_empty() {
+                if tok.vocab_to_id.lookup(es) is .Some(id) {
+                    tok.add_eos_id(id)
+                }
+            }
+        }
+    }
+    if tok.bos_id is .None {
+        if (root.opt_field("bos_token") catch { std.json.Bad { .. } => .None }) is .Some(bc) {
+            if extract_added_token_str_or_obj(bc) is .Some(bs) {
+                if !bs.is_empty() {
+                    if tok.vocab_to_id.lookup(bs) is .Some(id) {
+                        tok.bos_id = .Some(id)
+                    }
+                }
+            }
+        }
+    }
+    if (root.opt_field("eos_token_id") catch { std.json.Bad { .. } => .None }) is .Some(eic) {
+        merge_eos_field_cursor(mut tok, eic, tok.eos_id is .None)
+    }
+}
+
 /// Parse a HuggingFace `tokenizer.json` payload directly into Blood's zero-alloc SIMD BPE merge
-/// table (`BpeMergeTable`), 16 B/cycle NEON `SpecialTokenTrie`, and streaming detokenizer config.
+/// table (`BpeMergeTable`) or Unigram Viterbi table, 16 B/cycle NEON `SpecialTokenTrie`, and streaming detokenizer config.
 pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadError> {
     let root = std.json.Cursor.new(raw)
     let root_kind = root.kind() catch {
@@ -254,11 +791,15 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
         return .Err(.MissingVocab)
     }
 
+    let model_type = if (try model_cur.opt_str("type")) is .Ok(.Some(mt)) { mt } else { "" }
     let ignore_merges = model_cur.bool_or("ignore_merges", false) catch {
         std.json.Bad { .. } => false
     }
     let unk_tok_opt = model_cur.opt_str("unk_token") catch {
         std.json.Bad { .. } => { return .Err(.InvalidJson { msg: "malformed model.unk_token" }) }
+    }
+    let unk_id_num_opt = model_cur.opt_i64("unk_id") catch {
+        std.json.Bad { .. } => .None
     }
 
     let vocab_opt = model_cur.opt_field("vocab") catch {
@@ -270,22 +811,71 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
 
     let vocab_to_id: Map<str, i32> = Map.new()
     let id_to_vocab: Vec<str> = Vec.with_capacity(256u64)
-    let v_it = vocab_cur
-    while true {
-        let f_opt = v_it.next_field() catch {
-            std.json.Bad { .. } => { return .Err(.InvalidJson { msg: "malformed vocab entry" }) }
-        }
-        let .Some(field) = f_opt else { break }
-        let tok_name = field.key_str() catch {
-            std.json.Bad { .. } => { return .Err(.InvalidJson { msg: "malformed vocab key" }) }
-        }
-        let tok_id_i64 = field.value.as_i64() catch {
-            std.json.Bad { .. } => { return .Err(.InvalidJson { msg: "vocab id must be integer" }) }
-        }
-        let tok_id = tok_id_i64.to_i32()
-        vocab_to_id.insert(tok_name.clone(), tok_id)
-        ensure_id_slot(mut id_to_vocab, tok_id, tok_name)
+    let unigram_scores: Vec<f32> = []
+    let max_unigram_piece_bytes: u64 = 0u64
+    let is_unigram = model_type == "Unigram"
+
+    let vocab_json_kind = vocab_cur.kind() catch {
+        std.json.Bad { .. } => { return .Err(.InvalidJson { msg: "malformed model.vocab value" }) }
     }
+
+    if vocab_json_kind == .Object {
+        let v_it = vocab_cur
+        while true {
+            let f_opt = v_it.next_field() catch {
+                std.json.Bad { .. } => { return .Err(.InvalidJson { msg: "malformed vocab entry" }) }
+            }
+            let .Some(field) = f_opt else { break }
+            let tok_name = field.key_str() catch {
+                std.json.Bad { .. } => { return .Err(.InvalidJson { msg: "malformed vocab key" }) }
+            }
+            let tok_id_i64 = field.value.as_i64() catch {
+                std.json.Bad { .. } => { return .Err(.InvalidJson { msg: "vocab id must be integer" }) }
+            }
+            let tok_id = tok_id_i64.to_i32()
+            vocab_to_id.insert(tok_name.clone(), tok_id)
+            ensure_id_slot(mut id_to_vocab, tok_id, tok_name)
+        }
+    } else if vocab_json_kind == .Array {
+        // HuggingFace Unigram array vocab format: `[["<unk>", 0.0], ["▁the", -1.2], ...]`
+        is_unigram = true
+        let arr_it = vocab_cur
+        let next_id: i32 = 0i32
+        while true {
+            let elem_opt = arr_it.next_elem() catch {
+                std.json.Bad { .. } => { return .Err(.InvalidJson { msg: "malformed unigram vocab array" }) }
+            }
+            let .Some(pair_cur) = elem_opt else { break }
+            let pk = pair_cur.kind() catch {
+                std.json.Bad { .. } => { return .Err(.InvalidJson { msg: "malformed unigram vocab entry" }) }
+            }
+            if pk != .Array {
+                return .Err(.InvalidJson { msg: "unigram vocab entry must be [token, score] array" })
+            }
+            let pit = pair_cur
+            let c0_opt = pit.next_elem() catch { std.json.Bad { .. } => .None }
+            let c1_opt = pit.next_elem() catch { std.json.Bad { .. } => .None }
+            let (.Some(c0), .Some(c1)) = (c0_opt, c1_opt) else {
+                return .Err(.InvalidJson { msg: "unigram vocab entry requires [token, score]" })
+            }
+            let tok_name = c0.as_str() catch {
+                std.json.Bad { .. } => { return .Err(.InvalidJson { msg: "unigram vocab[0] must be string" }) }
+            }
+            let score_f64 = c1.as_f64() catch {
+                std.json.Bad { .. } => { return .Err(.InvalidJson { msg: "unigram vocab[1] must be numeric score" }) }
+            }
+            if tok_name.len() > max_unigram_piece_bytes {
+                max_unigram_piece_bytes = tok_name.len()
+            }
+            vocab_to_id.insert(tok_name.clone(), next_id)
+            ensure_id_slot(mut id_to_vocab, next_id, tok_name)
+            ensure_score_slot(mut unigram_scores, next_id, score_f64.to_f32())
+            next_id += 1i32
+        }
+    } else {
+        return .Err(.InvalidJson { msg: "model.vocab must be an object or Unigram array" })
+    }
+
     if vocab_to_id.is_empty() {
         return .Err(.MissingVocab)
     }
@@ -297,6 +887,7 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
     let added_special_tokens: Vec<(str, i32)> = []
     let bos_id: Option<i32> = .None
     let eos_id: Option<i32> = .None
+    let eos_token_ids: Vec<i32> = []
 
     if (root.opt_field("added_tokens") catch { std.json.Bad { .. } => .None }) is .Some(at_arr) {
         let a_it = at_arr
@@ -312,16 +903,27 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
                         let tid = tid64.to_i32()
                         vocab_to_id.insert(content.clone(), tid)
                         ensure_id_slot(mut id_to_vocab, tid, content)
+                        if is_unigram {
+                            if content.len() > max_unigram_piece_bytes {
+                                max_unigram_piece_bytes = content.len()
+                            }
+                            if tid >= 0i32 && tid.to_u64() >= unigram_scores.len() {
+                                ensure_score_slot(mut unigram_scores, tid, 0.0f32)
+                            }
+                        }
                         special_trie.insert(content, tid)
                         added_token_ids.insert(tid, content.clone())
                         if is_special {
                             special_token_ids.insert(tid, content.clone())
                             added_special_tokens.push((content.clone(), tid))
-                            if content == "<s>" || content == "<|begin_of_text|>" || content == "<bos>" || content == "<｜begin▁of▁sentence｜>" {
+                            if is_canonical_bos_literal(content) {
                                 bos_id = .Some(tid)
                             }
-                            if content == "</s>" || content == "<|endoftext|>" || content == "<|im_end|>" || content == "<|eot_id|>" || content == "<eos>" || content == "<｜end▁of▁sentence｜>" || content == "<end_of_turn>" || content == "<|return|>" || content == "<|end_message|>" {
+                            if is_canonical_eos_literal(content) {
                                 eos_id = .Some(tid)
+                                if !eos_token_ids.contains(tid) {
+                                    eos_token_ids.push(tid)
+                                }
                             }
                         }
                     }
@@ -330,51 +932,68 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
         }
     }
 
+    // Also inspect Unigram base vocab for standard `</s>` / `<eos>` / `<|endoftext|>` when `added_tokens` was omitted.
+    if eos_token_ids.is_empty() {
+        let std_eos_names = ["</s>", "<|endoftext|>", "<|im_end|>", "<|eot_id|>", "<eos>", "<end_of_turn>", "<｜end▁of▁sentence｜>"]
+        for ename in std_eos_names {
+            if vocab_to_id.lookup(ename) is .Some(etid) {
+                if !eos_token_ids.contains(etid) {
+                    eos_token_ids.push(etid)
+                }
+                if eos_id is .None {
+                    eos_id = .Some(etid)
+                }
+            }
+        }
+    }
+
     // Parse `model.merges` (supports BOTH string `"a b"` AND HF v0.20+ array `["a", "b"]`!)
     let merge_pairs: Vec<(i32, i32, i32)> = []
     if (model_cur.opt_field("merges") catch { std.json.Bad { .. } => .None }) is .Some(m_arr) {
-        let m_it = m_arr
-        while true {
-            let elem_opt = m_it.next_elem() catch {
-                std.json.Bad { .. } => { return .Err(.InvalidJson { msg: "malformed merges array" }) }
-            }
-            let .Some(mc) = elem_opt else { break }
-            let mk = mc.kind() catch {
-                std.json.Bad { .. } => { return .Err(.InvalidJson { msg: "invalid merge element" }) }
-            }
-            let left_s = ""
-            let right_s = ""
-            if mk == .Str {
-                let raw_m = mc.as_str() catch {
-                    std.json.Bad { .. } => { return .Err(.InvalidMerge { entry: "invalid merge string" }) }
+        if (m_arr.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+            let m_it = m_arr
+            while true {
+                let elem_opt = m_it.next_elem() catch {
+                    std.json.Bad { .. } => { return .Err(.InvalidJson { msg: "malformed merges array" }) }
                 }
-                let .Some(sp) = split_merge_pair_str(raw_m) else {
-                    return .Err(.InvalidMerge { entry: raw_m })
+                let .Some(mc) = elem_opt else { break }
+                let mk = mc.kind() catch {
+                    std.json.Bad { .. } => { return .Err(.InvalidJson { msg: "invalid merge element" }) }
                 }
-                left_s = sp.0
-                right_s = sp.1
-            } else if mk == .Array {
-                let pair_it = mc
-                let e0 = pair_it.next_elem() catch { std.json.Bad { .. } => .None }
-                let e1 = pair_it.next_elem() catch { std.json.Bad { .. } => .None }
-                let (.Some(c0), .Some(c1)) = (e0, e1) else {
-                    return .Err(.InvalidMerge { entry: "array merge missing pair" })
+                let left_s = ""
+                let right_s = ""
+                if mk == .Str {
+                    let raw_m = mc.as_str() catch {
+                        std.json.Bad { .. } => { return .Err(.InvalidMerge { entry: "invalid merge string" }) }
+                    }
+                    let .Some(sp) = split_merge_pair_str(raw_m) else {
+                        return .Err(.InvalidMerge { entry: raw_m })
+                    }
+                    left_s = sp.0
+                    right_s = sp.1
+                } else if mk == .Array {
+                    let pair_it = mc
+                    let e0 = pair_it.next_elem() catch { std.json.Bad { .. } => .None }
+                    let e1 = pair_it.next_elem() catch { std.json.Bad { .. } => .None }
+                    let (.Some(c0), .Some(c1)) = (e0, e1) else {
+                        return .Err(.InvalidMerge { entry: "array merge missing pair" })
+                    }
+                    left_s = c0.as_str() catch {
+                        std.json.Bad { .. } => { return .Err(.InvalidMerge { entry: "invalid merge pair[0]" }) }
+                    }
+                    right_s = c1.as_str() catch {
+                        std.json.Bad { .. } => { return .Err(.InvalidMerge { entry: "invalid merge pair[1]" }) }
+                    }
+                } else {
+                    return .Err(.InvalidMerge { entry: "unsupported merge element type" })
                 }
-                left_s = c0.as_str() catch {
-                    std.json.Bad { .. } => { return .Err(.InvalidMerge { entry: "invalid merge pair[0]" }) }
-                }
-                right_s = c1.as_str() catch {
-                    std.json.Bad { .. } => { return .Err(.InvalidMerge { entry: "invalid merge pair[1]" }) }
-                }
-            } else {
-                return .Err(.InvalidMerge { entry: "unsupported merge element type" })
-            }
-            let combined = left_s.clone()
-            combined.push(right_s)
-            if vocab_to_id.lookup(left_s) is .Some(lid) {
-                if vocab_to_id.lookup(right_s) is .Some(rid) {
-                    if vocab_to_id.lookup(combined) is .Some(mid) {
-                        merge_pairs.push((lid, rid, mid))
+                let combined = left_s.clone()
+                combined.push(right_s)
+                if vocab_to_id.lookup(left_s) is .Some(lid) {
+                    if vocab_to_id.lookup(right_s) is .Some(rid) {
+                        if vocab_to_id.lookup(combined) is .Some(mid) {
+                            merge_pairs.push((lid, rid, mid))
+                        }
                     }
                 }
             }
@@ -396,14 +1015,34 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
         .Some(pc) => parse_pre_tokenizer_cursor(pc) catch { std.json.Bad { .. } => .None },
         .None => .None,
     }
-    let decoder: TokenizerDecoderKind = match root.opt_field("decoder") catch { std.json.Bad { .. } => .None } {
-        .Some(dc) => parse_decoder_cursor(dc) catch { std.json.Bad { .. } => .Plain },
-        .None => match pre_tokenizer {
-            .ByteLevel { .. } => .ByteLevel,
-            .Metaspace { replacement } => .Metaspace { replacement: replacement.clone() },
-            _ => .Plain,
+
+    let dec_parsed: (TokenizerDecoderKind, Option<bool>) = match root.opt_field("decoder") catch { std.json.Bad { .. } => .None } {
+        .Some(dc) => parse_decoder_cursor(dc) catch { std.json.Bad { .. } => (.Plain, .None) },
+        .None => {
+            if pre_tokenizer_uses_byte_level(pre_tokenizer) {
+                (.ByteLevel, .Some(false))
+            } else if pre_tokenizer_metaspace_replacement(pre_tokenizer) is .Some((rep, add_sp)) {
+                (.Metaspace { replacement: rep }, .Some(add_sp))
+            } else if normalizer_has_metaspace_prepend(normalizer) {
+                (.Metaspace { replacement: "▁" }, .Some(true))
+            } else {
+                (.Plain, .None)
+            }
         },
     }
+    let decoder = dec_parsed.0
+    let strip_leading_metaspace = match dec_parsed.1 {
+        .Some(sv) => sv,
+        .None => {
+            if pre_tokenizer_metaspace_replacement(pre_tokenizer) is .Some((_, add_sp)) {
+                add_sp
+            } else {
+                true
+            }
+        },
+    }
+
+    let uses_byte_level_vocab = pre_tokenizer_uses_byte_level(pre_tokenizer) || decoder == .ByteLevel
 
     let byte_to_unicode = build_byte_level_unicode_table()
     let byte_to_token_id: Vec<i32> = Vec.filled(256u64, -1i32)
@@ -415,9 +1054,18 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
         bi += 1u64
     }
 
-    let unk_id: Option<i32> = match unk_tok_opt {
-        .Some(ut) if !ut.is_empty() => vocab_to_id.lookup(ut),
-        _ => vocab_to_id.lookup("<unk>"),
+    let unk_id: Option<i32> = match unk_id_num_opt {
+        .Some(uid64) => {
+            if uid64 >= 0i64 && uid64.to_u64() < id_to_vocab.len() {
+                .Some(uid64.to_i32())
+            } else {
+                vocab_to_id.lookup("<unk>")
+            }
+        },
+        .None => match unk_tok_opt {
+            .Some(ut) if !ut.is_empty() => vocab_to_id.lookup(ut),
+            _ => vocab_to_id.lookup("<unk>"),
+        },
     }
 
     let clean_up = match decoder {
@@ -425,7 +1073,7 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
         _ => true,
     }
 
-    .Ok(LoadedTokenizer {
+    let loaded = LoadedTokenizer {
         vocab_to_id: vocab_to_id,
         id_to_vocab: id_to_vocab,
         merges: merges,
@@ -436,23 +1084,57 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
         unk_id: unk_id,
         bos_id: bos_id,
         eos_id: eos_id,
+        eos_token_ids: eos_token_ids,
         ignore_merges: ignore_merges,
         normalizer: normalizer,
         pre_tokenizer: pre_tokenizer,
         decoder: decoder,
         clean_up_tokenization_spaces: clean_up,
+        strip_leading_metaspace: strip_leading_metaspace,
+        uses_byte_level_vocab: uses_byte_level_vocab,
+        is_unigram: is_unigram,
+        unigram_scores: unigram_scores,
+        max_unigram_piece_bytes: max_unigram_piece_bytes,
         byte_to_unicode: byte_to_unicode,
         byte_to_token_id: byte_to_token_id,
         prefix_cache: IncrementalBPEPrefixCache.new(262_144u64),
-    })
+    }
+    loaded.merge_eos_config_json(raw)
+    .Ok(loaded)
 }
 
-/// Load and parse a HuggingFace `tokenizer.json` file from disk.
+/// Load and parse a HuggingFace `tokenizer.json` file from disk, automatically merging multi-EOS
+/// `eos_token_id` definitions from sibling `config.json`, `generation_config.json`, and `tokenizer_config.json`!
 pub fn load_tokenizer_json_file(path: str) -> Result<LoadedTokenizer, TokenizerLoadError> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read(path) catch {
         e => { return .Err(.IoFailed { msg: "${e}" }) }
     }
-    parse_tokenizer_json(raw)
+    let .Ok(tok) = parse_tokenizer_json(raw) else {
+        return parse_tokenizer_json(raw)
+    }
+    if (try std.path.parent(path)) is .Ok(parent_dir) {
+        if !parent_dir.is_empty() {
+            let gen_cfg = std.path.join(parent_dir, "generation_config.json")
+            if (std.sys.Fs.exists(gen_cfg) ?? false) {
+                if (try std.sys.Fs.read(gen_cfg)) is .Ok(gen_raw) {
+                    tok.merge_eos_config_json(gen_raw)
+                }
+            }
+            let model_cfg = std.path.join(parent_dir, "config.json")
+            if (std.sys.Fs.exists(model_cfg) ?? false) {
+                if (try std.sys.Fs.read(model_cfg)) is .Ok(cfg_raw) {
+                    tok.merge_eos_config_json(cfg_raw)
+                }
+            }
+            let tok_cfg = std.path.join(parent_dir, "tokenizer_config.json")
+            if (std.sys.Fs.exists(tok_cfg) ?? false) {
+                if (try std.sys.Fs.read(tok_cfg)) is .Ok(tcfg_raw) {
+                    tok.merge_tokenizer_config_json(tcfg_raw)
+                }
+            }
+        }
+    }
+    .Ok(tok)
 }
 
 /// Exact round-tripping vocabulary check (`id != unk_id && id_to_token(id) == token`).
@@ -481,21 +1163,235 @@ pub fn LoadedTokenizer.id_to_token(tok: LoadedTokenizer, id: i32) -> Option<str>
     if s.is_empty() { .None } else { .Some(s.clone()) }
 }
 
+// ============================================================================
+// UTF-8-Safe Chained Normalizers (Zero Mid-Scalar Byte Slicing!)
+// ============================================================================
+
+@inline
+priv fn lowercase_unicode_scalar(cp: u32) -> u32 {
+    if cp >= 0x41u32 && cp <= 0x5Au32 {
+        return cp + 32u32
+    }
+    if (cp >= 0xC0u32 && cp <= 0xD6u32) || (cp >= 0xD8u32 && cp <= 0xDEu32) {
+        return cp + 32u32
+    }
+    if cp >= 0x0100u32 && cp <= 0x012Eu32 && (cp & 1u32) == 0u32 {
+        return cp + 1u32
+    }
+    if cp >= 0x0391u32 && cp <= 0x03A9u32 && cp != 0x03A2u32 {
+        return cp + 32u32
+    }
+    if cp >= 0x0410u32 && cp <= 0x042Fu32 {
+        return cp + 32u32
+    }
+    if cp >= 0xFF21u32 && cp <= 0xFF3Au32 {
+        return cp + 32u32
+    }
+    cp
+}
+
+/// Canonical Latin-1 NFD `(base, combining_mark)` -> NFC precomposed scalar (`0` if no composition).
+@inline
+priv fn try_compose_nfc_pair(base: u32, mark: u32) -> u32 {
+    if mark == 0x0300u32 { // grave
+        if base == 0x41u32 { return 0xC0u32 }
+        if base == 0x45u32 { return 0xC8u32 }
+        if base == 0x49u32 { return 0xCCu32 }
+        if base == 0x4Fu32 { return 0xD2u32 }
+        if base == 0x55u32 { return 0xD9u32 }
+        if base == 0x61u32 { return 0xE0u32 }
+        if base == 0x65u32 { return 0xE8u32 }
+        if base == 0x69u32 { return 0xECu32 }
+        if base == 0x6Fu32 { return 0xF2u32 }
+        if base == 0x75u32 { return 0xF9u32 }
+    } else if mark == 0x0301u32 { // acute
+        if base == 0x41u32 { return 0xC1u32 }
+        if base == 0x45u32 { return 0xC9u32 }
+        if base == 0x49u32 { return 0xCDu32 }
+        if base == 0x4Fu32 { return 0xD3u32 }
+        if base == 0x55u32 { return 0xDAu32 }
+        if base == 0x59u32 { return 0xDDu32 }
+        if base == 0x61u32 { return 0xE1u32 }
+        if base == 0x65u32 { return 0xE9u32 }
+        if base == 0x69u32 { return 0xEDu32 }
+        if base == 0x6Fu32 { return 0xF3u32 }
+        if base == 0x75u32 { return 0xFAu32 }
+        if base == 0x79u32 { return 0xFDu32 }
+    } else if mark == 0x0302u32 { // circumflex
+        if base == 0x41u32 { return 0xC2u32 }
+        if base == 0x45u32 { return 0xCAu32 }
+        if base == 0x49u32 { return 0xCEu32 }
+        if base == 0x4Fu32 { return 0xD4u32 }
+        if base == 0x55u32 { return 0xDBu32 }
+        if base == 0x61u32 { return 0xE2u32 }
+        if base == 0x65u32 { return 0xEAu32 }
+        if base == 0x69u32 { return 0xEEu32 }
+        if base == 0x6Fu32 { return 0xF4u32 }
+        if base == 0x75u32 { return 0xFBu32 }
+    } else if mark == 0x0303u32 { // tilde
+        if base == 0x41u32 { return 0xC3u32 }
+        if base == 0x4Eu32 { return 0xD1u32 }
+        if base == 0x4Fu32 { return 0xD5u32 }
+        if base == 0x61u32 { return 0xE3u32 }
+        if base == 0x6Eu32 { return 0xF1u32 }
+        if base == 0x6Fu32 { return 0xF5u32 }
+    } else if mark == 0x0308u32 { // diaeresis
+        if base == 0x41u32 { return 0xC4u32 }
+        if base == 0x45u32 { return 0xCBu32 }
+        if base == 0x49u32 { return 0xCFu32 }
+        if base == 0x4Fu32 { return 0xD6u32 }
+        if base == 0x55u32 { return 0xDCu32 }
+        if base == 0x61u32 { return 0xE4u32 }
+        if base == 0x65u32 { return 0xEBu32 }
+        if base == 0x69u32 { return 0xEFu32 }
+        if base == 0x6Fu32 { return 0xF6u32 }
+        if base == 0x75u32 { return 0xFCu32 }
+        if base == 0x79u32 { return 0xFFu32 }
+    } else if mark == 0x030Au32 { // ring above
+        if base == 0x41u32 { return 0xC5u32 }
+        if base == 0x61u32 { return 0xE5u32 }
+    } else if mark == 0x0327u32 { // cedilla
+        if base == 0x43u32 { return 0xC7u32 }
+        if base == 0x63u32 { return 0xE7u32 }
+    }
+    0u32
+}
+
+priv fn normalize_nfc_fast(text: str, compat_nfkc: bool) -> str {
+    let raw: [u8] = text
+    let all_ascii = true
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] >= 0x80u8 {
+            all_ascii = false
+            break
+        }
+        i += 1u64
+    }
+    if all_ascii {
+        return text.clone()
+    }
+
+    let scalars: Vec<u32> = Vec.with_capacity(raw.len())
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let dec = decode_utf8_scalar_at(raw, pos)
+        let cp = dec.0
+        if compat_nfkc {
+            if cp == 0x00A0u32 || cp == 0x3000u32 {
+                cp = 0x20u32
+            } else if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+                cp = cp - 0xFEE0u32
+            }
+        }
+        if !scalars.is_empty() && cp >= 0x0300u32 && cp <= 0x036Fu32 {
+            let prev = scalars[scalars.len() - 1u64]
+            let composed = try_compose_nfc_pair(prev, cp)
+            if composed != 0u32 {
+                scalars[scalars.len() - 1u64] = composed
+                pos += dec.1
+                continue
+            }
+        }
+        scalars.push(cp)
+        pos += dec.1
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for sc in scalars {
+        encode_utf8_scalar_into(sc, mut out)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn strip_unicode_edges(text: str, strip_left: bool, strip_right: bool) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let raw: [u8] = text
+    let n = raw.len()
+    let start: u64 = 0u64
+    if strip_left {
+        while start < n {
+            let dec = decode_utf8_scalar_at(raw, start)
+            if !is_unicode_whitespace(dec.0) {
+                break
+            }
+            start += dec.1
+        }
+    }
+    if start >= n {
+        return ""
+    }
+    let end = n
+    if strip_right {
+        // Scan forward collecting scalar starts to peel trailing Unicode whitespace safely.
+        let last_non_ws_end = start
+        let p = start
+        while p < n {
+            let dec = decode_utf8_scalar_at(raw, p)
+            p += dec.1
+            if !is_unicode_whitespace(dec.0) {
+                last_non_ws_end = p
+            }
+        }
+        end = last_non_ws_end
+    }
+    if start >= end {
+        return ""
+    }
+    text[start..end].clone()
+}
+
 priv fn apply_normalizer(norm: TokenizerNormalizerKind, text: str) -> str {
     match norm {
+        .None => text.clone(),
+        .Nfc => normalize_nfc_fast(text, false),
+        .Nfkc => normalize_nfc_fast(text, true),
         .Lowercase => {
             let raw: [u8] = text
             let out: Vec<u8> = Vec.with_capacity(raw.len())
-            for b in raw {
-                if b >= 65u8 && b <= 90u8 {
-                    out.push(b + 32u8)
+            let pos: u64 = 0u64
+            while pos < raw.len() {
+                let b = raw[pos]
+                if b <= 0x7Fu8 {
+                    if b >= 65u8 && b <= 90u8 {
+                        out.push(b + 32u8)
+                    } else {
+                        out.push(b)
+                    }
+                    pos += 1u64
                 } else {
-                    out.push(b)
+                    let dec = decode_utf8_scalar_at(raw, pos)
+                    encode_utf8_scalar_into(lowercase_unicode_scalar(dec.0), mut out)
+                    pos += dec.1
                 }
             }
             std.text.from_utf8_lossy(out)
         },
+        .Strip => strip_unicode_edges(text, true, true),
+        .StripOptions { left, right } => strip_unicode_edges(text, left, right),
+        .StripAccents => {
+            let raw: [u8] = text
+            let out: Vec<u8> = Vec.with_capacity(raw.len())
+            let pos: u64 = 0u64
+            while pos < raw.len() {
+                let dec = decode_utf8_scalar_at(raw, pos)
+                if !is_unicode_mark(dec.0) {
+                    let k: u64 = 0u64
+                    while k < dec.1 {
+                        out.push(raw[pos + k])
+                        k += 1u64
+                    }
+                }
+                pos += dec.1
+            }
+            std.text.from_utf8_lossy(out)
+        },
         .Prepend { prefix } => {
+            if text.is_empty() {
+                return ""
+            }
             let out = prefix.clone()
             out.push(text)
             out
@@ -504,9 +1400,10 @@ priv fn apply_normalizer(norm: TokenizerNormalizerKind, text: str) -> str {
             if pattern.is_empty() {
                 return text.clone()
             }
-            let out = ""
             let raw: [u8] = text
             let pat_b: [u8] = pattern
+            let cnt_b: [u8] = content
+            let out: Vec<u8> = Vec.with_capacity(raw.len() + 16u64)
             let pos: u64 = 0u64
             while pos < raw.len() {
                 let matched = (pos + pat_b.len()) <= raw.len()
@@ -521,93 +1418,835 @@ priv fn apply_normalizer(norm: TokenizerNormalizerKind, text: str) -> str {
                     }
                 }
                 if matched {
-                    out.push(content)
+                    let c: u64 = 0u64
+                    while c < cnt_b.len() {
+                        out.push(cnt_b[c])
+                        c += 1u64
+                    }
                     pos += pat_b.len()
                 } else {
-                    out.push(text[pos..(pos + 1u64)])
-                    pos += 1u64
+                    // Advance by full UTF-8 scalar (`1..=4` bytes) — NEVER mid-scalar `text[pos..pos+1]`!
+                    let dec = decode_utf8_scalar_at(raw, pos)
+                    let step = if dec.1 == 0u64 { 1u64 } else { dec.1 }
+                    let s: u64 = 0u64
+                    while s < step && (pos + s) < raw.len() {
+                        out.push(raw[pos + s])
+                        s += 1u64
+                    }
+                    pos += step
                 }
             }
-            out
+            std.text.from_utf8_lossy(out)
         },
-        _ => text.clone(),
+        .ReplaceWhitespaceRun { content } => {
+            let raw: [u8] = text
+            let cnt_b: [u8] = content
+            let out: Vec<u8> = Vec.with_capacity(raw.len())
+            let pos: u64 = 0u64
+            let in_ws = false
+            while pos < raw.len() {
+                let dec = decode_utf8_scalar_at(raw, pos)
+                if is_unicode_whitespace(dec.0) {
+                    if !in_ws {
+                        let c: u64 = 0u64
+                        while c < cnt_b.len() {
+                            out.push(cnt_b[c])
+                            c += 1u64
+                        }
+                        in_ws = true
+                    }
+                } else {
+                    in_ws = false
+                    let s: u64 = 0u64
+                    while s < dec.1 {
+                        out.push(raw[pos + s])
+                        s += 1u64
+                    }
+                }
+                pos += dec.1
+            }
+            std.text.from_utf8_lossy(out)
+        },
+        .Sequence { steps } => {
+            let cur = text.clone()
+            for st in steps {
+                cur = apply_normalizer(st, cur)
+            }
+            cur
+        },
     }
 }
 
-/// Split plain text into pre-tokenized word chunks (`" world"` stays attached for ByteLevel BPE!).
-priv fn pretokenize_chunks(kind: TokenizerPreTokenizerKind, text: str) -> Vec<str> {
-    let chunks: Vec<str> = []
-    if text.is_empty() {
-        return chunks
+// ============================================================================
+// Native UTF-8-Aware HF Pre-Tokenizer Scanners
+// ============================================================================
+
+@inline
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Match `'s|'t|'re|'ve|'m|'ll|'d` starting at `raw[pos]` (`case_insensitive = true` for `cl100k`/Llama3/Qwen/o200k).
+/// Returns matched byte length (`2` or `3`), or `0` if not a contraction.
+@inline
+priv fn match_english_contraction_at(raw: [u8], pos: u64, case_insensitive: bool) -> u64 {
+    let n = raw.len()
+    if pos + 2u64 > n || raw[pos] != 39u8 {
+        return 0u64
     }
-    match kind {
-        .Metaspace { replacement } => {
-            let raw: [u8] = text
-            let cur = replacement.clone()
-            let i: u64 = 0u64
-            while i < raw.len() {
-                if raw[i] == 32u8 {
-                    if !cur.is_empty() {
-                        chunks.push(cur)
+    let c1 = if case_insensitive { ascii_lower_byte(raw[pos + 1u64]) } else { raw[pos + 1u64] }
+    if pos + 3u64 <= n {
+        let c2 = if case_insensitive { ascii_lower_byte(raw[pos + 2u64]) } else { raw[pos + 2u64] }
+        if (c1 == 114u8 && c2 == 101u8) // 're
+            || (c1 == 118u8 && c2 == 101u8) // 've
+            || (c1 == 108u8 && c2 == 108u8) // 'll
+        {
+            return 3u64
+        }
+    }
+    if c1 == 115u8 || c1 == 116u8 || c1 == 109u8 || c1 == 100u8 {
+        return 2u64
+    }
+    0u64
+}
+
+/// Scan `\s*[\r\n]+|\s+(?!\S)|\s+` (or GPT-2 `\s+(?!\S)|\s+` when `split_newlines == false`)
+/// starting at whitespace position `pos`, reproducing PCRE/Oniguruma `\s+(?!\S)` 1-char backtracking!
+@inline
+priv fn scan_hf_whitespace_branch(raw: [u8], pos: u64, split_newlines: bool) -> u64 {
+    let n = raw.len()
+    let cur = pos
+    let ws_count: u64 = 0u64
+    let prev_ws_end = pos
+    let last_nl_end: u64 = 0u64
+
+    while cur < n {
+        let dec = decode_utf8_scalar_at(raw, cur)
+        if !is_unicode_whitespace(dec.0) {
+            break
+        }
+        prev_ws_end = cur
+        cur += dec.1
+        ws_count += 1u64
+        if is_unicode_newline(dec.0) {
+            last_nl_end = cur
+        }
+    }
+
+    if split_newlines && last_nl_end > pos {
+        return last_nl_end
+    }
+    // `\s+(?!\S)`: at end-of-segment, emit the entire trailing whitespace run;
+    // before `\S` with `>= 2` whitespace chars, backtrack 1 scalar so the final space attaches to the next word!
+    if cur >= n {
+        return cur
+    }
+    if ws_count >= 2u64 && prev_ws_end > pos {
+        return prev_ws_end
+    }
+    cur
+}
+
+/// Native UTF-8 scanner for `cl100k` / Llama-3 / DeepSeek / GLM (`max_digits = 3`) and
+/// Qwen2 / Qwen3 / Qwen4 (`max_digits = 1`):
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,max_digits}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+priv fn scan_cl100k_or_qwen_into(text: str, max_digits: u64, mut out: Vec<str>) {
+    let raw: [u8] = text
+    let n = raw.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        // 1. `(?i:'s|'t|'re|'ve|'m|'ll|'d)`
+        let clen = match_english_contraction_at(raw, pos, true)
+        if clen > 0u64 {
+            out.push(text[pos..(pos + clen)].clone())
+            pos += clen
+            continue
+        }
+
+        let dec0 = decode_utf8_scalar_at(raw, pos)
+        let cp0 = dec0.0
+        let len0 = dec0.1
+
+        // 2. `[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+`
+        if is_unicode_letter_or_mark(cp0) {
+            let end = pos + len0
+            while end < n {
+                let d = decode_utf8_scalar_at(raw, end)
+                if !is_unicode_letter_or_mark(d.0) {
+                    break
+                }
+                end += d.1
+            }
+            out.push(text[pos..end].clone())
+            pos = end
+            continue
+        }
+        if !is_unicode_newline(cp0) && !is_unicode_number(cp0) && (pos + len0) < n {
+            let dec1 = decode_utf8_scalar_at(raw, pos + len0)
+            if is_unicode_letter_or_mark(dec1.0) {
+                let end = pos + len0 + dec1.1
+                while end < n {
+                    let d = decode_utf8_scalar_at(raw, end)
+                    if !is_unicode_letter_or_mark(d.0) {
+                        break
                     }
-                    cur = replacement.clone()
+                    end += d.1
+                }
+                out.push(text[pos..end].clone())
+                pos = end
+                continue
+            }
+        }
+
+        // 3. `\p{N}{1,max_digits}` (`1..3` for Llama-3/cl100k/DeepSeek, `1` for Qwen2/3/4)
+        if is_unicode_number(cp0) {
+            let end = pos + len0
+            let count: u64 = 1u64
+            while count < max_digits && end < n {
+                let d = decode_utf8_scalar_at(raw, end)
+                if !is_unicode_number(d.0) {
+                    break
+                }
+                end += d.1
+                count += 1u64
+            }
+            out.push(text[pos..end].clone())
+            pos = end
+            continue
+        }
+
+        // 4. ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+        let p_start = if cp0 == 32u32 && (pos + 1u64) < n { pos + 1u64 } else { pos }
+        if p_start < n {
+            let dp = decode_utf8_scalar_at(raw, p_start)
+            if !is_unicode_whitespace(dp.0) && !is_unicode_letter_or_mark(dp.0) && !is_unicode_number(dp.0) {
+                let end = p_start + dp.1
+                while end < n {
+                    let d = decode_utf8_scalar_at(raw, end)
+                    if is_unicode_whitespace(d.0) || is_unicode_letter_or_mark(d.0) || is_unicode_number(d.0) {
+                        break
+                    }
+                    end += d.1
+                }
+                while end < n {
+                    let d = decode_utf8_scalar_at(raw, end)
+                    if !is_unicode_newline(d.0) {
+                        break
+                    }
+                    end += d.1
+                }
+                out.push(text[pos..end].clone())
+                pos = end
+                continue
+            }
+        }
+
+        // 5 & 6 & 7. `\s*[\r\n]+|\s+(?!\S)|\s+`
+        if is_unicode_whitespace(cp0) {
+            let end = scan_hf_whitespace_branch(raw, pos, true)
+            out.push(text[pos..end].clone())
+            pos = end
+            continue
+        }
+
+        // Fallback single scalar guarantee (strict forward progress on UTF-8 boundary!)
+        out.push(text[pos..(pos + len0)].clone())
+        pos += len0
+    }
+}
+
+/// Native UTF-8 scanner for GPT-2 / RoBERTa ByteLevel regex:
+/// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
+priv fn scan_gpt2_regex_into(text: str, mut out: Vec<str>) {
+    let raw: [u8] = text
+    let n = raw.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let clen = match_english_contraction_at(raw, pos, false)
+        if clen > 0u64 {
+            out.push(text[pos..(pos + clen)].clone())
+            pos += clen
+            continue
+        }
+
+        let dec0 = decode_utf8_scalar_at(raw, pos)
+        let cp0 = dec0.0
+        let len0 = dec0.1
+        let after_sp = if cp0 == 32u32 && (pos + 1u64) < n { pos + 1u64 } else { pos }
+
+        if after_sp < n {
+            let d1 = decode_utf8_scalar_at(raw, after_sp)
+            if is_unicode_letter_or_mark(d1.0) {
+                let end = after_sp + d1.1
+                while end < n {
+                    let d = decode_utf8_scalar_at(raw, end)
+                    if !is_unicode_letter_or_mark(d.0) {
+                        break
+                    }
+                    end += d.1
+                }
+                out.push(text[pos..end].clone())
+                pos = end
+                continue
+            }
+            if is_unicode_number(d1.0) {
+                let end = after_sp + d1.1
+                while end < n {
+                    let d = decode_utf8_scalar_at(raw, end)
+                    if !is_unicode_number(d.0) {
+                        break
+                    }
+                    end += d.1
+                }
+                out.push(text[pos..end].clone())
+                pos = end
+                continue
+            }
+            if !is_unicode_whitespace(d1.0) {
+                let end = after_sp + d1.1
+                while end < n {
+                    let d = decode_utf8_scalar_at(raw, end)
+                    if is_unicode_whitespace(d.0) || is_unicode_letter_or_mark(d.0) || is_unicode_number(d.0) {
+                        break
+                    }
+                    end += d.1
+                }
+                out.push(text[pos..end].clone())
+                pos = end
+                continue
+            }
+        }
+
+        if is_unicode_whitespace(cp0) {
+            let end = scan_hf_whitespace_branch(raw, pos, false)
+            out.push(text[pos..end].clone())
+            pos = end
+            continue
+        }
+
+        out.push(text[pos..(pos + len0)].clone())
+        pos += len0
+    }
+}
+
+/// Native UTF-8 scanner for `o200k` (GPT-4o / Kimi / modern CamelCase + attached-contraction regex).
+priv fn scan_o200k_regex_into(text: str, mut out: Vec<str>) {
+    let raw: [u8] = text
+    let n = raw.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let dec0 = decode_utf8_scalar_at(raw, pos)
+        let cp0 = dec0.0
+        let len0 = dec0.1
+
+        // Optional leading `[^\r\n\p{L}\p{N}]` before a letter run
+        let word_start = if is_unicode_letter_or_mark(cp0) {
+            pos
+        } else if !is_unicode_newline(cp0) && !is_unicode_number(cp0) && (pos + len0) < n {
+            let d1 = decode_utf8_scalar_at(raw, pos + len0)
+            if is_unicode_letter_or_mark(d1.0) { pos + len0 } else { n }
+        } else {
+            n
+        }
+
+        if word_start < n {
+            // Branch 1: `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?`
+            // Branch 2: `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?`
+            let cur = word_start
+            let non_lower_cnt: u64 = 0u64
+            while cur < n {
+                let d = decode_utf8_scalar_at(raw, cur)
+                if is_unicode_letter_or_mark(d.0) && !is_unicode_lower_letter(d.0) {
+                    non_lower_cnt += 1u64
+                    cur += d.1
                 } else {
-                    cur.push(text[i..(i + 1u64)])
+                    break
+                }
+            }
+            let lower_cnt: u64 = 0u64
+            while cur < n {
+                let d = decode_utf8_scalar_at(raw, cur)
+                if is_unicode_lower_letter(d.0) || is_unicode_mark(d.0) {
+                    lower_cnt += 1u64
+                    cur += d.1
+                } else {
+                    break
+                }
+            }
+            if lower_cnt > 0u64 || non_lower_cnt > 0u64 {
+                let clen = match_english_contraction_at(raw, cur, true)
+                cur += clen
+                out.push(text[pos..cur].clone())
+                pos = cur
+                continue
+            }
+        }
+
+        // Branch 3: `\p{N}{1,3}`
+        if is_unicode_number(cp0) {
+            let end = pos + len0
+            let cnt: u64 = 1u64
+            while cnt < 3u64 && end < n {
+                let d = decode_utf8_scalar_at(raw, end)
+                if !is_unicode_number(d.0) {
+                    break
+                }
+                end += d.1
+                cnt += 1u64
+            }
+            out.push(text[pos..end].clone())
+            pos = end
+            continue
+        }
+
+        // Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+        let p_start = if cp0 == 32u32 && (pos + 1u64) < n { pos + 1u64 } else { pos }
+        if p_start < n {
+            let dp = decode_utf8_scalar_at(raw, p_start)
+            if !is_unicode_whitespace(dp.0) && !is_unicode_letter_or_mark(dp.0) && !is_unicode_number(dp.0) {
+                let end = p_start + dp.1
+                while end < n {
+                    let d = decode_utf8_scalar_at(raw, end)
+                    if is_unicode_whitespace(d.0) || is_unicode_letter_or_mark(d.0) || is_unicode_number(d.0) {
+                        break
+                    }
+                    end += d.1
+                }
+                while end < n {
+                    let d = decode_utf8_scalar_at(raw, end)
+                    if !is_unicode_newline(d.0) && d.0 != 47u32 {
+                        break
+                    }
+                    end += d.1
+                }
+                out.push(text[pos..end].clone())
+                pos = end
+                continue
+            }
+        }
+
+        // Branch 5..7: `\s*[\r\n]+|\s+(?!\S)|\s+`
+        if is_unicode_whitespace(cp0) {
+            let end = scan_hf_whitespace_branch(raw, pos, true)
+            out.push(text[pos..end].clone())
+            pos = end
+            continue
+        }
+
+        out.push(text[pos..(pos + len0)].clone())
+        pos += len0
+    }
+}
+
+/// Apply `TokenizerSplitBehavior` (`Isolated`, `Removed`, `MergedWithPrevious`, `MergedWithNext`, `Contiguous`)
+/// + optional `invert` over `(start, end, is_match)` byte-range spans of `text`.
+priv fn emit_spans_with_behavior(
+    text: str,
+    spans: [(u64, u64, bool)],
+    behavior: TokenizerSplitBehavior,
+    invert: bool,
+    mut out: Vec<str>,
+) {
+    if spans.is_empty() {
+        return
+    }
+    match behavior {
+        .Isolated => {
+            for sp in spans {
+                if sp.1 > sp.0 {
+                    out.push(text[sp.0..sp.1].clone())
+                }
+            }
+        },
+        .Removed => {
+            for sp in spans {
+                let m = if invert { !sp.2 } else { sp.2 }
+                if !m && sp.1 > sp.0 {
+                    out.push(text[sp.0..sp.1].clone())
+                }
+            }
+        },
+        .Contiguous => {
+            let cur_s = spans[0].0
+            let cur_e = spans[0].1
+            let cur_m = if invert { !spans[0].2 } else { spans[0].2 }
+            let i: u64 = 1u64
+            while i < spans.len() {
+                let sp = spans[i]
+                let m = if invert { !sp.2 } else { sp.2 }
+                if m && cur_m {
+                    cur_e = sp.1
+                } else {
+                    if cur_e > cur_s {
+                        out.push(text[cur_s..cur_e].clone())
+                    }
+                    cur_s = sp.0
+                    cur_e = sp.1
+                    cur_m = m
                 }
                 i += 1u64
             }
-            if !cur.is_empty() {
-                chunks.push(cur)
+            if cur_e > cur_s {
+                out.push(text[cur_s..cur_e].clone())
             }
-            chunks
         },
-        .ByteLevel { add_prefix_space } => {
-            let src = if add_prefix_space && !text.starts_with(" ") {
-                let s = " "
-                s.push(text)
-                s
-            } else {
-                text
+        .MergedWithPrevious => {
+            let acc_s: u64 = 0u64
+            let acc_e: u64 = 0u64
+            let has_acc = false
+            for sp in spans {
+                if sp.1 <= sp.0 {
+                    continue
+                }
+                let m = if invert { !sp.2 } else { sp.2 }
+                if m {
+                    if has_acc {
+                        acc_e = sp.1
+                        out.push(text[acc_s..acc_e].clone())
+                        has_acc = false
+                    } else {
+                        out.push(text[sp.0..sp.1].clone())
+                    }
+                } else {
+                    if has_acc && acc_e > acc_s {
+                        out.push(text[acc_s..acc_e].clone())
+                    }
+                    acc_s = sp.0
+                    acc_e = sp.1
+                    has_acc = true
+                }
             }
-            let raw: [u8] = src
-            let n = raw.len()
-            let pos: u64 = 0u64
-            while pos < n {
-                let start = pos
-                if raw[pos] == 32u8 {
-                    pos += 1u64
-                }
-                while pos < n && raw[pos] != 32u8 && raw[pos] != 10u8 {
-                    pos += 1u64
-                }
-                if pos == start {
-                    pos += 1u64
-                }
-                chunks.push(src[start..pos].clone())
+            if has_acc && acc_e > acc_s {
+                out.push(text[acc_s..acc_e].clone())
             }
-            chunks
         },
-        .SplitWhitespace => {
-            let raw: [u8] = text
-            let n = raw.len()
-            let pos: u64 = 0u64
-            while pos < n {
-                while pos < n && (raw[pos] == 32u8 || raw[pos] == 9u8 || raw[pos] == 10u8) {
-                    pos += 1u64
+        .MergedWithNext => {
+            let pending_s: u64 = 0u64
+            let pending_e: u64 = 0u64
+            let has_pending = false
+            for sp in spans {
+                if sp.1 <= sp.0 {
+                    continue
                 }
-                let start = pos
-                while pos < n && raw[pos] != 32u8 && raw[pos] != 9u8 && raw[pos] != 10u8 {
-                    pos += 1u64
-                }
-                if pos > start {
-                    chunks.push(text[start..pos].clone())
+                let m = if invert { !sp.2 } else { sp.2 }
+                if m {
+                    if has_pending {
+                        out.push(text[pending_s..pending_e].clone())
+                    }
+                    pending_s = sp.0
+                    pending_e = sp.1
+                    has_pending = true
+                } else if has_pending {
+                    out.push(text[pending_s..sp.1].clone())
+                    has_pending = false
+                } else {
+                    out.push(text[sp.0..sp.1].clone())
                 }
             }
-            chunks
+            if has_pending && pending_e > pending_s {
+                out.push(text[pending_s..pending_e].clone())
+            }
         },
-        .None => {
-            chunks.push(text.clone())
-            chunks
+    }
+}
+
+priv fn split_by_predicate_spans(
+    text: str,
+    max_match_scalars: u64,
+    pred: |u32| -> bool,
+) -> Vec<(u64, u64, bool)> {
+    let spans: Vec<(u64, u64, bool)> = []
+    let raw: [u8] = text
+    let n = raw.len()
+    let pos: u64 = 0u64
+    let gap_start: u64 = 0u64
+    while pos < n {
+        let dec = decode_utf8_scalar_at(raw, pos)
+        if pred(dec.0) {
+            if pos > gap_start {
+                spans.push((gap_start, pos, false))
+            }
+            let m_end = pos + dec.1
+            let cnt: u64 = 1u64
+            while cnt < max_match_scalars && m_end < n {
+                let d2 = decode_utf8_scalar_at(raw, m_end)
+                if !pred(d2.0) {
+                    break
+                }
+                m_end += d2.1
+                cnt += 1u64
+            }
+            spans.push((pos, m_end, true))
+            pos = m_end
+            gap_start = pos
+        } else {
+            pos += dec.1
+        }
+    }
+    if gap_start < n {
+        spans.push((gap_start, n, false))
+    }
+    spans
+}
+
+priv fn pretokenize_metaspace_into(
+    replacement: str,
+    add_prefix_space: bool,
+    do_split: bool,
+    is_first_chunk: bool,
+    prepend_first_only: bool,
+    text: str,
+    mut out: Vec<str>,
+) {
+    if text.is_empty() {
+        return
+    }
+    let raw: [u8] = text
+    let rep_b: [u8] = replacement
+    let transformed: Vec<u8> = Vec.with_capacity(raw.len() + rep_b.len() * 4u64)
+
+    let should_prepend = add_prefix_space
+        && (!prepend_first_only || is_first_chunk)
+        && raw[0] != 32u8
+        && !text.starts_with(replacement)
+    if should_prepend {
+        for rb in rep_b {
+            transformed.push(rb)
+        }
+    }
+
+    // Replace `' '` (`0x20`) with `replacement` while copying multi-byte UTF-8 scalars intact!
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        if raw[pos] == 32u8 {
+            for rb in rep_b {
+                transformed.push(rb)
+            }
+            pos += 1u64
+        } else {
+            let dec = decode_utf8_scalar_at(raw, pos)
+            let step = if dec.1 == 0u64 { 1u64 } else { dec.1 }
+            let k: u64 = 0u64
+            while k < step && (pos + k) < raw.len() {
+                transformed.push(raw[pos + k])
+                k += 1u64
+            }
+            pos += step
+        }
+    }
+
+    let full = std.text.from_utf8_lossy(transformed)
+    if !do_split || rep_b.is_empty() {
+        out.push(full)
+        return
+    }
+
+    // Split before each `replacement` marker (`"▁word"` stays attached at the start of each chunk!)
+    let fraw: [u8] = full
+    let fn_len = fraw.len()
+    let rlen = rep_b.len()
+    let chunk_start: u64 = 0u64
+    let scan: u64 = 0u64
+    while scan < fn_len {
+        let is_rep = (scan + rlen) <= fn_len
+        if is_rep {
+            let k: u64 = 0u64
+            while k < rlen {
+                if fraw[scan + k] != rep_b[k] {
+                    is_rep = false
+                    break
+                }
+                k += 1u64
+            }
+        }
+        if is_rep {
+            if scan > chunk_start {
+                out.push(full[chunk_start..scan].clone())
+                chunk_start = scan
+            }
+            scan += rlen
+        } else {
+            let dec = decode_utf8_scalar_at(fraw, scan)
+            scan += if dec.1 == 0u64 { 1u64 } else { dec.1 }
+        }
+    }
+    if chunk_start < fn_len {
+        out.push(full[chunk_start..fn_len].clone())
+    }
+}
+
+priv fn apply_single_pretokenizer_step(
+    kind: TokenizerPreTokenizerKind,
+    input_chunks: [str],
+) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(input_chunks.len() * 2u64)
+    let ci: u64 = 0u64
+    while ci < input_chunks.len() {
+        let text = input_chunks[ci]
+        if text.is_empty() {
+            ci += 1u64
+            continue
+        }
+        match kind {
+            .None => {
+                out.push(text.clone())
+            },
+            .Metaspace { replacement } => {
+                pretokenize_metaspace_into(replacement, true, true, ci == 0u64, false, text, mut out)
+            },
+            .MetaspaceEx { replacement, add_prefix_space, prepend_first_only, split } => {
+                pretokenize_metaspace_into(replacement, add_prefix_space, split, ci == 0u64, prepend_first_only, text, mut out)
+            },
+            .ByteLevel { add_prefix_space } => {
+                let src = if add_prefix_space && ci == 0u64 && !text.starts_with(" ") {
+                    let s = " "
+                    s.push(text)
+                    s
+                } else {
+                    text
+                }
+                scan_gpt2_regex_into(src, mut out)
+            },
+            .ByteLevelEx { add_prefix_space, use_regex } => {
+                let src = if add_prefix_space && ci == 0u64 && !text.starts_with(" ") {
+                    let s = " "
+                    s.push(text)
+                    s
+                } else {
+                    text
+                }
+                if use_regex {
+                    scan_gpt2_regex_into(src, mut out)
+                } else {
+                    out.push(src.clone())
+                }
+            },
+            .SplitWhitespace => {
+                let spans = split_by_predicate_spans(text, std.u64.MAX, |cp| is_unicode_whitespace(cp))
+                emit_spans_with_behavior(text, spans, .Removed, false, mut out)
+            },
+            .Digits { individual_digits } => {
+                let max_d = if individual_digits { 1u64 } else { std.u64.MAX }
+                let spans = split_by_predicate_spans(text, max_d, |cp| is_unicode_number(cp))
+                emit_spans_with_behavior(text, spans, .Isolated, false, mut out)
+            },
+            .Punctuation { behavior } => {
+                let spans = split_by_predicate_spans(text, 1u64, |cp| is_unicode_punct_or_symbol(cp))
+                emit_spans_with_behavior(text, spans, behavior, false, mut out)
+            },
+            .Split { pattern, behavior, invert } => {
+                match pattern {
+                    .Cl100kLlama3 => {
+                        if behavior == .Isolated && !invert {
+                            scan_cl100k_or_qwen_into(text, 3u64, mut out)
+                        } else {
+                            let tmp: Vec<str> = []
+                            scan_cl100k_or_qwen_into(text, 3u64, mut tmp)
+                            for t in move tmp { out.push(move t) }
+                        }
+                    },
+                    .Qwen2IndividualDigit => {
+                        scan_cl100k_or_qwen_into(text, 1u64, mut out)
+                    },
+                    .O200k => {
+                        scan_o200k_regex_into(text, mut out)
+                    },
+                    .Gpt2 => {
+                        scan_gpt2_regex_into(text, mut out)
+                    },
+                    .WhitespaceRun => {
+                        let spans = split_by_predicate_spans(text, std.u64.MAX, |cp| is_unicode_whitespace(cp))
+                        emit_spans_with_behavior(text, spans, behavior, invert, mut out)
+                    },
+                    .NewlineRun => {
+                        let spans = split_by_predicate_spans(text, std.u64.MAX, |cp| is_unicode_newline(cp))
+                        emit_spans_with_behavior(text, spans, behavior, invert, mut out)
+                    },
+                    .DigitRuns3 => {
+                        let spans = split_by_predicate_spans(text, 3u64, |cp| is_unicode_number(cp))
+                        emit_spans_with_behavior(text, spans, behavior, invert, mut out)
+                    },
+                    .DigitIndividual => {
+                        let spans = split_by_predicate_spans(text, 1u64, |cp| is_unicode_number(cp))
+                        emit_spans_with_behavior(text, spans, behavior, invert, mut out)
+                    },
+                    .PunctuationRun => {
+                        let spans = split_by_predicate_spans(text, std.u64.MAX, |cp| is_unicode_punct_or_symbol(cp))
+                        emit_spans_with_behavior(text, spans, behavior, invert, mut out)
+                    },
+                    .Literal { needle } => {
+                        if needle.is_empty() {
+                            out.push(text.clone())
+                        } else {
+                            let spans: Vec<(u64, u64, bool)> = []
+                            let raw: [u8] = text
+                            let nb: [u8] = needle
+                            let n = raw.len()
+                            let pos: u64 = 0u64
+                            let gap_s: u64 = 0u64
+                            while pos < n {
+                                let matched = (pos + nb.len()) <= n
+                                if matched {
+                                    let k: u64 = 0u64
+                                    while k < nb.len() {
+                                        if raw[pos + k] != nb[k] {
+                                            matched = false
+                                            break
+                                        }
+                                        k += 1u64
+                                    }
+                                }
+                                if matched {
+                                    if pos > gap_s {
+                                        spans.push((gap_s, pos, false))
+                                    }
+                                    spans.push((pos, pos + nb.len(), true))
+                                    pos += nb.len()
+                                    gap_s = pos
+                                } else {
+                                    let dec = decode_utf8_scalar_at(raw, pos)
+                                    pos += if dec.1 == 0u64 { 1u64 } else { dec.1 }
+                                }
+                            }
+                            if gap_s < n {
+                                spans.push((gap_s, n, false))
+                            }
+                            emit_spans_with_behavior(text, spans, behavior, invert, mut out)
+                        }
+                    },
+                }
+            },
+            .Sequence { steps } => {
+                let cur: Vec<str> = [text.clone()]
+                for st in steps {
+                    cur = apply_single_pretokenizer_step(st, cur)
+                }
+                for c in move cur {
+                    out.push(move c)
+                }
+            },
+        }
+        ci += 1u64
+    }
+    out
+}
+
+/// Split plain text into pre-tokenized word chunks executing the full HF pre-tokenizer pipeline.
+priv fn pretokenize_chunks(kind: TokenizerPreTokenizerKind, text: str) -> Vec<str> {
+    if text.is_empty() {
+        return []
+    }
+    match kind {
+        .Sequence { steps } => {
+            let cur: Vec<str> = [text.clone()]
+            for st in steps {
+                cur = apply_single_pretokenizer_step(st, cur)
+            }
+            cur
+        },
+        _ => {
+            let seed: Vec<str> = [text.clone()]
+            apply_single_pretokenizer_step(kind, seed)
         },
     }
 }
@@ -621,7 +2260,142 @@ priv fn hex_upper_byte_token(b: u8) -> str {
     std.text.from_utf8_lossy(bytes)
 }
 
-priv fn encode_chunk_into(
+/// Viterbi maximum-likelihood Unigram chunk encoder (`model.type == "Unigram"`).
+priv fn encode_unigram_window_into(
+    tok: LoadedTokenizer,
+    chunk: str,
+    mut out_ids: Vec<i32>,
+) {
+    let raw: [u8] = chunk
+    let n = raw.len()
+    if n == 0u64 {
+        return
+    }
+    let max_piece = if tok.max_unigram_piece_bytes > 0u64 { tok.max_unigram_piece_bytes } else { 64u64 }
+    let best_score: Vec<f64> = Vec.filled(n + 1u64, std.f64.NEG_INFINITY)
+    let best_prev: Vec<u64> = Vec.filled(n + 1u64, 0u64)
+    let best_tok: Vec<i32> = Vec.filled(n + 1u64, -1i32)
+    best_score[0] = 0.0
+
+    let unk_val = tok.unk_id ?? -1i32
+    let pos: u64 = 0u64
+    while pos < n {
+        let dec0 = decode_utf8_scalar_at(raw, pos)
+        let step0 = if dec0.1 == 0u64 { 1u64 } else { dec0.1 }
+        if best_score[pos] > std.f64.NEG_INFINITY {
+            let base_sc = best_score[pos]
+            let end = pos + step0
+            let limit = if (pos + max_piece) < n { pos + max_piece } else { n }
+            let matched_single = false
+            while true {
+                let piece = if tok.uses_byte_level_vocab {
+                    let s = ""
+                    let bi = pos
+                    while bi < end {
+                        s.push(tok.byte_to_unicode[raw[bi].to_u64()])
+                        bi += 1u64
+                    }
+                    s
+                } else {
+                    chunk[pos..end].clone()
+                }
+                if tok.vocab_to_id.lookup(piece) is .Some(tid) {
+                    if tid != unk_val || end == (pos + step0) {
+                        let tsc = if tid >= 0i32 && tid.to_u64() < tok.unigram_scores.len() {
+                            tok.unigram_scores[tid.to_u64()].to_f64()
+                        } else {
+                            -10.0
+                        }
+                        let cand_sc = base_sc + tsc
+                        if cand_sc > best_score[end] {
+                            best_score[end] = cand_sc
+                            best_prev[end] = pos
+                            best_tok[end] = tid
+                        }
+                        if end == (pos + step0) {
+                            matched_single = true
+                        }
+                    }
+                }
+                if end >= limit {
+                    break
+                }
+                let dn = decode_utf8_scalar_at(raw, end)
+                let st = if dn.1 == 0u64 { 1u64 } else { dn.1 }
+                if end + st > limit {
+                    break
+                }
+                end += st
+            }
+            if !matched_single && best_tok[pos + step0] == -1i32 {
+                let fb_sc = base_sc - 50.0
+                if fb_sc > best_score[pos + step0] {
+                    best_score[pos + step0] = fb_sc
+                    best_prev[pos + step0] = pos
+                    best_tok[pos + step0] = -2i32
+                }
+            }
+        }
+        pos += step0
+    }
+
+    // Backtrack optimal path `n -> 0`
+    let rev_spans: Vec<(u64, u64, i32)> = []
+    let cur = n
+    while cur > 0u64 {
+        let tid = best_tok[cur]
+        if tid == -1i32 {
+            // Unreachable defensive fallback
+            rev_spans.push((0u64, cur, -2i32))
+            break
+        }
+        let prev = best_prev[cur]
+        rev_spans.push((prev, cur, tid))
+        if prev >= cur {
+            break
+        }
+        cur = prev
+    }
+
+    let ri = rev_spans.len()
+    let prev_was_unk = false
+    while ri > 0u64 {
+        ri -= 1u64
+        let sp = rev_spans[ri]
+        if sp.2 >= 0i32 {
+            out_ids.push(sp.2)
+            prev_was_unk = (tok.unk_id == .Some(sp.2))
+        } else {
+            // Expand unknown UTF-8 scalar via `<0xXX>` byte fallback or `unk_id`
+            let k = sp.0
+            let used_byte_fb = true
+            let fb_ids: Vec<i32> = []
+            while k < sp.1 {
+                let btok = hex_upper_byte_token(raw[k])
+                if tok.vocab_to_id.lookup(btok) is .Some(btid) {
+                    fb_ids.push(btid)
+                } else {
+                    used_byte_fb = false
+                    break
+                }
+                k += 1u64
+            }
+            if used_byte_fb && !fb_ids.is_empty() {
+                for bid in fb_ids {
+                    out_ids.push(bid)
+                }
+                prev_was_unk = false
+            } else if tok.unk_id is .Some(uid) {
+                if !prev_was_unk {
+                    out_ids.push(uid)
+                    prev_was_unk = true
+                }
+            }
+        }
+    }
+}
+
+priv fn encode_bounded_bpe_window_into(
     tok: LoadedTokenizer,
     chunk: str,
     mut out_ids: Vec<i32>,
@@ -632,15 +2406,12 @@ priv fn encode_chunk_into(
 ) {
     sc_init.clear()
     let raw: [u8] = chunk
-    let is_byte_level = match tok.pre_tokenizer {
-        .ByteLevel { .. } => true,
-        _ => tok.decoder == .ByteLevel,
-    }
-
     let whole_word_key = ""
-    if is_byte_level {
+    if tok.uses_byte_level_vocab {
         for b in raw {
-            whole_word_key.push(tok.byte_to_unicode[b.to_u64()])
+            if tok.ignore_merges {
+                whole_word_key.push(tok.byte_to_unicode[b.to_u64()])
+            }
             let bid = tok.byte_to_token_id[b.to_u64()]
             if bid >= 0i32 {
                 sc_init.push(bid)
@@ -649,11 +2420,13 @@ priv fn encode_chunk_into(
             }
         }
     } else {
-        whole_word_key = chunk.clone()
+        if tok.ignore_merges {
+            whole_word_key = chunk.clone()
+        }
         let pos: u64 = 0u64
         while pos < raw.len() {
-            let need = utf8_expected_seq_len(raw[pos])
-            let step = if need == 0u64 || (pos + need) > raw.len() { 1u64 } else { need }
+            let dec = decode_utf8_scalar_at(raw, pos)
+            let step = if dec.1 == 0u64 { 1u64 } else { dec.1 }
             let piece = chunk[pos..(pos + step)]
             if tok.vocab_to_id.lookup(piece) is .Some(tid) {
                 sc_init.push(tid)
@@ -674,7 +2447,7 @@ priv fn encode_chunk_into(
         }
     }
 
-    let exact_whole = tok.vocab_to_id.lookup(whole_word_key)
+    let exact_whole: Option<i32> = if tok.ignore_merges { tok.vocab_to_id.lookup(whole_word_key) } else { .None }
     let emitted = tok.merges.encode_word_into(
         sc_init,
         exact_whole,
@@ -689,8 +2462,87 @@ priv fn encode_chunk_into(
     }
 }
 
+/// Slice long unbroken chunks at clean UTF-8 scalar boundaries (`<= window_cap` bytes per window)
+/// so BPE and Unigram encoding remain strictly `O(N)` linear time on arbitrary mega-runs!
+priv fn encode_chunk_into(
+    tok: LoadedTokenizer,
+    chunk: str,
+    mut out_ids: Vec<i32>,
+    mut sc_init: Vec<i32>,
+    mut sc_word_out: Vec<i32>,
+    mut sc_ranks: Vec<u32>,
+    mut sc_merged: Vec<i32>,
+) {
+    if chunk.is_empty() {
+        return
+    }
+    if tok.is_unigram && tok.merges.len == 0u64 {
+        if chunk.len() <= MAX_UNIGRAM_WINDOW_BYTES {
+            encode_unigram_window_into(tok, chunk, mut out_ids)
+            return
+        }
+        let raw: [u8] = chunk
+        let start: u64 = 0u64
+        while start < raw.len() {
+            let target = if (start + MAX_UNIGRAM_WINDOW_BYTES) < raw.len() {
+                chunk.floor_char_boundary(start + MAX_UNIGRAM_WINDOW_BYTES)
+            } else {
+                raw.len()
+            }
+            let end = if target > start {
+                target
+            } else {
+                let d = decode_utf8_scalar_at(raw, start)
+                start + (if d.1 == 0u64 { 1u64 } else { d.1 })
+            }
+            encode_unigram_window_into(tok, chunk[start..end], mut out_ids)
+            start = end
+        }
+        return
+    }
+
+    if chunk.len() <= MAX_BPE_WORD_WINDOW_BYTES {
+        encode_bounded_bpe_window_into(
+            tok,
+            chunk,
+            mut out_ids,
+            mut sc_init,
+            mut sc_word_out,
+            mut sc_ranks,
+            mut sc_merged,
+        )
+        return
+    }
+
+    let raw: [u8] = chunk
+    let start: u64 = 0u64
+    while start < raw.len() {
+        let target = if (start + MAX_BPE_WORD_WINDOW_BYTES) < raw.len() {
+            chunk.floor_char_boundary(start + MAX_BPE_WORD_WINDOW_BYTES)
+        } else {
+            raw.len()
+        }
+        let end = if target > start {
+            target
+        } else {
+            let d = decode_utf8_scalar_at(raw, start)
+            start + (if d.1 == 0u64 { 1u64 } else { d.1 })
+        }
+        encode_bounded_bpe_window_into(
+            tok,
+            chunk[start..end],
+            mut out_ids,
+            mut sc_init,
+            mut sc_word_out,
+            mut sc_ranks,
+            mut sc_merged,
+        )
+        start = end
+    }
+}
+
 /// Encode `text` directly into `out_ids` using 16 B/cycle NEON `SpecialTokenTrie.split` +
-/// 4-way SIMD `BpeMergeTable.encode_word_into` (honoring `ignore_merges`!).
+/// 4-way SIMD `BpeMergeTable.encode_word_into` / Unigram Viterbi DP (honoring `ignore_merges`!).
 pub fn LoadedTokenizer.encode_into(
     tok: LoadedTokenizer,
     text: str,
@@ -830,10 +2682,14 @@ pub fn TokenizerStreamDecoder.for_tokenizer(tok: LoadedTokenizer) -> TokenizerSt
     }
 }
 
+/// Decode an active token window for non-ByteLevel (`Metaspace` / `ByteFallback` / `WordPiece` / `Plain`)
+/// tokenizers. Strips the leading Metaspace `▁` ONLY at the start of the stream (`at_stream_start == true`
+/// and `tok.strip_leading_metaspace == true`), NEVER on rolling `PrefixDiffStreamingDetokenizer` window resets!
 priv fn decode_non_bytelevel_window(
     tok: LoadedTokenizer,
     window_ids: [i32],
     skip_special: bool,
+    at_stream_start: bool,
     is_eof: bool,
 ) -> str {
     let bytes: Vec<u8> = Vec.with_capacity(window_ids.len() * 4u64)
@@ -842,6 +2698,9 @@ priv fn decode_non_bytelevel_window(
         _ => "▁",
     }
     let rep_b: [u8] = meta_rep
+    let can_strip_initial = at_stream_start && tok.strip_leading_metaspace
+    let consumed_stream_head = false
+
     for tid in window_ids {
         if skip_special && tok.special_token_ids.lookup(tid).is_some() {
             continue
@@ -849,6 +2708,16 @@ priv fn decode_non_bytelevel_window(
         let .Some(piece) = tok.id_to_token(tid) else { continue }
         if parse_hex_byte_fallback_token(piece) is .Some(fb) {
             bytes.push(fb)
+            consumed_stream_head = true
+            continue
+        }
+        if tok.decoder == .WordPiece && piece.starts_with("##") && !bytes.is_empty() {
+            let sub = piece[2u64..piece.len()]
+            let sb: [u8] = sub
+            for b in sb {
+                bytes.push(b)
+            }
+            consumed_stream_head = true
             continue
         }
         let pr: [u8] = piece
@@ -866,12 +2735,16 @@ priv fn decode_non_bytelevel_window(
                 }
             }
             if is_rep {
-                if !bytes.is_empty() {
+                if can_strip_initial && !consumed_stream_head && bytes.is_empty() {
+                    consumed_stream_head = true
+                } else {
                     bytes.push(32u8)
+                    consumed_stream_head = true
                 }
                 pos += rep_b.len()
             } else {
                 bytes.push(pr[pos])
+                consumed_stream_head = true
                 pos += 1u64
             }
         }
@@ -906,7 +2779,8 @@ pub fn TokenizerStreamDecoder.decode_stream_delta(
         }
         return dec.byte_state.feed_piece(ByteLevelDecodingPiece.from_byte_level_token(piece))
     }
-    dec.prefix_diff.step_with(token_id, piece, |win| decode_non_bytelevel_window(tok, win, skip_special_tokens, false))
+    let at_start = dec.prefix_diff.at_stream_start()
+    dec.prefix_diff.step_with(token_id, piece, |win| decode_non_bytelevel_window(tok, win, skip_special_tokens, at_start, false))
 }
 
 /// Flush any remaining held grapheme/tail characters at EOS or `max_tokens` termination.
@@ -918,5 +2792,6 @@ pub fn TokenizerStreamDecoder.flush(
         return dec.byte_state.flush()
     }
     let skip_sp = dec.last_skip_special
-    dec.prefix_diff.flush_with(|win| decode_non_bytelevel_window(tok, win, skip_sp, true))
+    let at_start = dec.prefix_diff.at_stream_start()
+    dec.prefix_diff.flush_with(|win| decode_non_bytelevel_window(tok, win, skip_sp, at_start, true))
 }

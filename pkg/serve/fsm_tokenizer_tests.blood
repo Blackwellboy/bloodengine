@@ -1,0 +1,779 @@
+namespace bloodengine.serve
+
+// ============================================================================
+// Wave 18D: JSON Schema `$ref` / 256-Bitset FSM & HF Regex / Unigram / Multi-EOS Tokenizer Tests
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_w18d_validate(schema: CompiledJsonSchema, raw: [u8]) -> bool {
+    validate_json_against_compiled_schema(schema, raw)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_w18d_step_slice(
+    mut fsm: CompiledJsonSchemaFsm,
+    schema: CompiledJsonSchema,
+    raw: [u8],
+) -> JsonFsmState {
+    let last_st: JsonFsmState = .ExpectValue
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let _ = fsm.query_first_byte_mask(schema)
+        let st = fsm.step_byte(schema, raw[i])
+        if st == .Error {
+            return .Error
+        }
+        last_st = st
+        i += 1u64
+    }
+    last_st
+}
+
+priv fn push_dec_u32_padded3(mut out: str, n: u32) {
+    if n < 10u32 {
+        out.push("00")
+    } else if n < 100u32 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, n.to_u64())
+}
+
+priv fn byte_level_encode_test_str(bl_table: [str], s: str) -> str {
+    let raw: [u8] = s
+    let out = ""
+    let i: u64 = 0u64
+    while i < raw.len() {
+        out.push(bl_table[raw[i].to_u64()])
+        i += 1u64
+    }
+    out
+}
+
+test "w18d json_fsm: 100-property object schema crosses 64-bit word boundaries zero-alloc with checkpoint rollback" {
+    let schema_str = "{\"type\":\"object\",\"properties\":{"
+    let req_str = "\"required\":["
+    let i: u32 = 0u32
+    while i < 100u32 {
+        if i > 0u32 {
+            schema_str.push(",")
+            req_str.push(",")
+        }
+        schema_str.push("\"prop_")
+        std.text.push_u64(mut schema_str, i.to_u64())
+        let rem = i % 3u32
+        if rem == 0u32 {
+            schema_str.push("\":{\"type\":\"integer\"}")
+        } else if rem == 1u32 {
+            schema_str.push("\":{\"type\":\"string\"}")
+        } else {
+            schema_str.push("\":{\"type\":\"boolean\"}")
+        }
+        req_str.push("\"prop_")
+        std.text.push_u64(mut req_str, i.to_u64())
+        req_str.push("\"")
+        i += 1u32
+    }
+    schema_str.push("},")
+    schema_str.push(req_str)
+    schema_str.push("],\"additionalProperties\":false}")
+
+    let .Ok(schema) = CompiledJsonSchema.compile(schema_str) else {
+        assert false
+        return
+    }
+    assert schema.max_overflow_prop_words == 0u32
+
+    // Build valid 100-property JSON in reverse key order (99 down to 0) to stress cross-word BitSet256 tracking!
+    let rev_json = "{"
+    let k: u32 = 100u32
+    while k > 0u32 {
+        let idx = k - 1u32
+        if k < 100u32 {
+            rev_json.push(",")
+        }
+        rev_json.push("\"prop_")
+        std.text.push_u64(mut rev_json, idx.to_u64())
+        rev_json.push("\":")
+        let rem = idx % 3u32
+        if rem == 0u32 {
+            std.text.push_u64(mut rev_json, idx.to_u64())
+        } else if rem == 1u32 {
+            rev_json.push("\"val\"")
+        } else {
+            rev_json.push("true")
+        }
+        k -= 1u32
+    }
+    rev_json.push("}")
+    let rev_raw: [u8] = rev_json
+    assert zero_alloc_w18d_validate(schema, rev_raw)
+
+    // Step 0..98 -> property 99 (word 1, bit 35) still missing, so '}' (125u8) MUST be blocked!
+    let prefix99 = "{"
+    let p: u32 = 0u32
+    while p < 99u32 {
+        if p > 0u32 {
+            prefix99.push(",")
+        }
+        prefix99.push("\"prop_")
+        std.text.push_u64(mut prefix99, p.to_u64())
+        prefix99.push("\":")
+        let rem = p % 3u32
+        if rem == 0u32 {
+            std.text.push_u64(mut prefix99, p.to_u64())
+        } else if rem == 1u32 {
+            prefix99.push("\"ok\"")
+        } else {
+            prefix99.push("false")
+        }
+        p += 1u32
+    }
+    let fsm = CompiledJsonSchemaFsm.new(schema, false)
+    let p99_raw: [u8] = prefix99
+    assert zero_alloc_w18d_step_slice(mut fsm, schema, p99_raw) == .AfterValue
+    let fbm_before_last = fsm.query_first_byte_mask(schema)
+    assert !fbm_before_last.allows_byte(125u8) && fbm_before_last.allows_byte(44u8)
+
+    // SpecDec checkpoint -> draft unknown 101st property -> Error -> rollback -> finish prop_99 -> Done!
+    let cp = fsm.checkpoint()
+    let bad_extra: [u8] = ",\"prop_100\":1}"
+    assert zero_alloc_w18d_step_slice(mut fsm, schema, bad_extra) == .Error
+    fsm.rollback(cp)
+    let finish_last: [u8] = ",\"prop_99\":99}"
+    assert zero_alloc_w18d_step_slice(mut fsm, schema, finish_last) == .Done
+    assert fsm.is_complete()
+
+    // Missing prop_63 (last bit of word 0), missing prop_64 (first bit of word 1), or duplicate prop_70 must fail!
+    let miss_99 = prefix99.clone()
+    miss_99.push("}")
+    let miss_99_raw: [u8] = miss_99
+    assert !zero_alloc_w18d_validate(schema, miss_99_raw)
+
+    let dup_json = prefix99.clone()
+    dup_json.push(",\"prop_70\":\"dup\",\"prop_99\":99}")
+    let dup_raw: [u8] = dup_json
+    assert !zero_alloc_w18d_validate(schema, dup_raw)
+}
+
+test "w18d json_fsm: 270-property object schema exercises >256 overflow property slab" {
+    let schema_str = "{\"type\":\"object\",\"properties\":{"
+    let i: u32 = 0u32
+    while i < 270u32 {
+        if i > 0u32 {
+            schema_str.push(",")
+        }
+        schema_str.push("\"p_")
+        std.text.push_u64(mut schema_str, i.to_u64())
+        schema_str.push("\":{\"type\":\"integer\"}")
+        i += 1u32
+    }
+    schema_str.push("},\"required\":[\"p_0\",\"p_64\",\"p_255\",\"p_256\",\"p_269\"],\"additionalProperties\":false}")
+
+    let .Ok(schema) = CompiledJsonSchema.compile(schema_str) else {
+        assert false
+        return
+    }
+    assert schema.max_overflow_prop_words == 1u32
+
+    let ok_raw: [u8] = "{\"p_269\":1,\"p_256\":2,\"p_255\":3,\"p_64\":4,\"p_0\":5,\"p_260\":9}"
+    let miss_256: [u8] = "{\"p_269\":1,\"p_255\":3,\"p_64\":4,\"p_0\":5}"
+    let miss_269: [u8] = "{\"p_256\":2,\"p_255\":3,\"p_64\":4,\"p_0\":5}"
+    let dup_269: [u8] = "{\"p_269\":1,\"p_269\":2,\"p_256\":2,\"p_255\":3,\"p_64\":4,\"p_0\":5}"
+    let unk_270: [u8] = "{\"p_269\":1,\"p_256\":2,\"p_255\":3,\"p_64\":4,\"p_0\":5,\"p_270\":1}"
+
+    assert validate_json_against_compiled_schema(schema, ok_raw)
+    assert !validate_json_against_compiled_schema(schema, miss_256)
+    assert !validate_json_against_compiled_schema(schema, miss_269)
+    assert !validate_json_against_compiled_schema(schema, dup_269)
+    assert !validate_json_against_compiled_schema(schema, unk_270)
+}
+
+test "w18d json_fsm: 150-variant and 300-variant string enum schemas narrow FirstByteMask256 zero-alloc" {
+    // 1. 150-variant enum (single BitSet256 node -> 0 heap allocs!)
+    let s150 = "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"enum\":["
+    let i: u32 = 0u32
+    while i < 150u32 {
+        if i > 0u32 {
+            s150.push(",")
+        }
+        s150.push("\"variant_")
+        push_dec_u32_padded3(mut s150, i)
+        s150.push("\"")
+        i += 1u32
+    }
+    s150.push("]}},\"required\":[\"code\"],\"additionalProperties\":false}")
+
+    let .Ok(schema150) = CompiledJsonSchema.compile(s150) else {
+        assert false
+        return
+    }
+    let ok_000: [u8] = "{\"code\":\"variant_000\"}"
+    let ok_063: [u8] = "{\"code\":\"variant_063\"}"
+    let ok_064: [u8] = "{\"code\":\"variant_064\"}"
+    let ok_128: [u8] = "{\"code\":\"variant_128\"}"
+    let ok_149: [u8] = "{\"code\":\"variant_149\"}"
+    let bad_150: [u8] = "{\"code\":\"variant_150\"}"
+    let bad_short: [u8] = "{\"code\":\"variant_14\"}"
+    let bad_long: [u8] = "{\"code\":\"variant_1490\"}"
+
+    assert zero_alloc_w18d_validate(schema150, ok_000)
+    assert zero_alloc_w18d_validate(schema150, ok_063)
+    assert zero_alloc_w18d_validate(schema150, ok_064)
+    assert zero_alloc_w18d_validate(schema150, ok_128)
+    assert zero_alloc_w18d_validate(schema150, ok_149)
+    assert !zero_alloc_w18d_validate(schema150, bad_150)
+    assert !zero_alloc_w18d_validate(schema150, bad_short)
+    assert !zero_alloc_w18d_validate(schema150, bad_long)
+
+    // Verify prefix mask narrowing after `{"code":"variant_14` -> only '0'..'9' (10 bytes!) allowed!
+    let fsm = CompiledJsonSchemaFsm.new(schema150, false)
+    let pfx: [u8] = "{\"code\":\"variant_14"
+    assert zero_alloc_w18d_step_slice(mut fsm, schema150, pfx) == .InString
+    let fbm = fsm.query_first_byte_mask(schema150)
+    assert fbm.allowed_count() == 10u32 && fbm.allows_byte(48u8) && fbm.allows_byte(57u8) && !fbm.allows_byte(34u8)
+
+    // 2. 300-variant enum (partitioned across 2 x <=256 `.AnyOf` lanes -> still 0 heap allocs!)
+    let s300 = "{\"type\":\"string\",\"enum\":["
+    let j: u32 = 0u32
+    while j < 300u32 {
+        if j > 0u32 {
+            s300.push(",")
+        }
+        s300.push("\"tok_")
+        push_dec_u32_padded3(mut s300, j)
+        s300.push("\"")
+        j += 1u32
+    }
+    s300.push("]}")
+    let .Ok(schema300) = CompiledJsonSchema.compile(s300) else {
+        assert false
+        return
+    }
+    let t000: [u8] = "\"tok_000\""
+    let t255: [u8] = "\"tok_255\""
+    let t256: [u8] = "\"tok_256\""
+    let t299: [u8] = "\"tok_299\""
+    let t300: [u8] = "\"tok_300\""
+    assert zero_alloc_w18d_validate(schema300, t000)
+    assert zero_alloc_w18d_validate(schema300, t255)
+    assert zero_alloc_w18d_validate(schema300, t256)
+    assert zero_alloc_w18d_validate(schema300, t299)
+    assert !zero_alloc_w18d_validate(schema300, t300)
+}
+
+test "w18d json_fsm: local $ref/$defs/definitions resolver with RFC-6901 ~1/~0/%20 unescaping and sibling constraints" {
+    let schema_doc = "{\"$$defs\":{\"a/b~c~1d e\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"}},\"required\":[\"host\"]}},\"definitions\":{\"Tag\":{\"type\":\"string\",\"enum\":[\"prod\",\"staging\"]}},\"type\":\"object\",\"properties\":{\"endpoint\":{\"$$ref\":\"#/$$defs/a~1b~0c~01d%20e\",\"properties\":{\"port\":{\"type\":\"integer\"}},\"required\":[\"port\"],\"additionalProperties\":false},\"tag\":{\"$$ref\":\"#/definitions/Tag\",\"nullable\":true}},\"required\":[\"endpoint\",\"tag\"],\"additionalProperties\":false}"
+
+    let .Ok(schema) = CompiledJsonSchema.compile(schema_doc) else {
+        assert false
+        return
+    }
+
+    let ok1: [u8] = "{\"endpoint\":{\"host\":\"db.local\",\"port\":5432},\"tag\":\"prod\"}"
+    let ok2: [u8] = "{\"endpoint\":{\"port\":443,\"host\":\"api.local\"},\"tag\":null}"
+    let bad_missing_base: [u8] = "{\"endpoint\":{\"port\":5432},\"tag\":\"prod\"}"
+    let bad_missing_sibling: [u8] = "{\"endpoint\":{\"host\":\"db.local\"},\"tag\":\"prod\"}"
+    let bad_extra_prop: [u8] = "{\"endpoint\":{\"host\":\"db.local\",\"port\":5432,\"x\":1},\"tag\":\"prod\"}"
+    let bad_tag: [u8] = "{\"endpoint\":{\"host\":\"db.local\",\"port\":5432},\"tag\":\"dev\"}"
+
+    assert zero_alloc_w18d_validate(schema, ok1)
+    assert zero_alloc_w18d_validate(schema, ok2)
+    assert !zero_alloc_w18d_validate(schema, bad_missing_base)
+    assert !zero_alloc_w18d_validate(schema, bad_missing_sibling)
+    assert !zero_alloc_w18d_validate(schema, bad_extra_prop)
+    assert !zero_alloc_w18d_validate(schema, bad_tag)
+}
+
+test "w18d json_fsm: productive recursive $defs schemas validate linked lists and trees zero-alloc" {
+    // 1. Recursive linked-list Node { val: int, next: Node | null }
+    let list_doc = "{\"$$defs\":{\"Node\":{\"type\":\"object\",\"properties\":{\"val\":{\"type\":\"integer\"},\"next\":{\"anyOf\":[{\"$$ref\":\"#/$$defs/Node\"},{\"type\":\"null\"}]}},\"required\":[\"val\",\"next\"],\"additionalProperties\":false}},\"$$ref\":\"#/$$defs/Node\"}"
+    let .Ok(list_schema) = CompiledJsonSchema.compile(list_doc) else {
+        assert false
+        return
+    }
+    let list_ok1: [u8] = "{\"val\":1,\"next\":null}"
+    let list_ok3: [u8] = "{\"val\":1,\"next\":{\"val\":2,\"next\":{\"val\":3,\"next\":null}}}"
+    let list_bad_leaf: [u8] = "{\"val\":1,\"next\":{\"val\":\"oops\",\"next\":null}}"
+    let list_bad_miss: [u8] = "{\"val\":1,\"next\":{\"val\":2}}"
+    assert zero_alloc_w18d_validate(list_schema, list_ok1)
+    assert zero_alloc_w18d_validate(list_schema, list_ok3)
+    assert !zero_alloc_w18d_validate(list_schema, list_bad_leaf)
+    assert !zero_alloc_w18d_validate(list_schema, list_bad_miss)
+
+    // 2. Recursive N-ary Tree { name: str, children: [Tree] }
+    let tree_doc = "{\"$$defs\":{\"Tree\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"children\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/$$defs/Tree\"}}},\"required\":[\"name\",\"children\"],\"additionalProperties\":false}},\"$$ref\":\"#/$$defs/Tree\"}"
+    let .Ok(tree_schema) = CompiledJsonSchema.compile(tree_doc) else {
+        assert false
+        return
+    }
+    let tree_ok: [u8] = "{\"name\":\"root\",\"children\":[{\"name\":\"a\",\"children\":[]},{\"name\":\"b\",\"children\":[{\"name\":\"c\",\"children\":[]}]}]}"
+    let tree_bad: [u8] = "{\"name\":\"root\",\"children\":[{\"name\":\"a\",\"children\":[123]}]}"
+    assert zero_alloc_w18d_validate(tree_schema, tree_ok)
+    assert !zero_alloc_w18d_validate(tree_schema, tree_bad)
+}
+
+test "w18d json_fsm: cycle and budget guard cleanly rejects direct mutual combinator and external $ref" {
+    let self_cycle = "{\"$$defs\":{\"A\":{\"$$ref\":\"#/$$defs/A\"}},\"$$ref\":\"#/$$defs/A\"}"
+    let mutual_cycle = "{\"$$defs\":{\"A\":{\"$$ref\":\"#/$$defs/B\"},\"B\":{\"$$ref\":\"#/$$defs/A\"}},\"$$ref\":\"#/$$defs/A\"}"
+    let comb_cycle = "{\"$$defs\":{\"A\":{\"anyOf\":[{\"$$ref\":\"#/$$defs/B\"},{\"type\":\"string\"}]},\"B\":{\"allOf\":[{\"$$ref\":\"#/$$defs/A\"}]}},\"$$ref\":\"#/$$defs/A\"}"
+    let root_cycle = "{\"$$ref\":\"#\"}"
+    let ext_ref = "{\"$$ref\":\"https://example.com/schema.json\"}"
+    let missing_ref = "{\"$$ref\":\"#/$$defs/DoesNotExist\"}"
+
+    assert CompiledJsonSchema.compile(self_cycle).is_err()
+    assert CompiledJsonSchema.compile(mutual_cycle).is_err()
+    assert CompiledJsonSchema.compile(comb_cycle).is_err()
+    assert CompiledJsonSchema.compile(root_cycle).is_err()
+    assert CompiledJsonSchema.compile(ext_ref).is_err()
+    assert CompiledJsonSchema.compile(missing_ref).is_err()
+}
+
+test "w18d json_fsm: allOf merger const values nullable unions and inferred array minItems/maxItems" {
+    // 1. `allOf` merging multiple `$ref` objects + intersecting string enum + narrowing number & integer -> integer
+    let allof_doc = "{\"$$defs\":{\"Ident\":{\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]},\"Audit\":{\"properties\":{\"seq\":{\"allOf\":[{\"type\":\"number\"},{\"type\":\"integer\"}]},\"role\":{\"allOf\":[{\"type\":\"string\",\"enum\":[\"admin\",\"user\",\"guest\"]},{\"type\":\"string\",\"enum\":[\"user\",\"guest\",\"bot\"]}]}}}},\"allOf\":[{\"$$ref\":\"#/$$defs/Ident\"},{\"$$ref\":\"#/$$defs/Audit\"},{\"required\":[\"seq\",\"role\"],\"additionalProperties\":false}]}"
+    let .Ok(allof_schema) = CompiledJsonSchema.compile(allof_doc) else {
+        assert false
+        return
+    }
+    let ao_ok: [u8] = "{\"id\":\"u1\",\"seq\":7,\"role\":\"user\"}"
+    let ao_bad_float: [u8] = "{\"id\":\"u1\",\"seq\":7.5,\"role\":\"user\"}"
+    let ao_bad_enum1: [u8] = "{\"id\":\"u1\",\"seq\":7,\"role\":\"admin\"}"
+    let ao_bad_enum2: [u8] = "{\"id\":\"u1\",\"seq\":7,\"role\":\"bot\"}"
+    let ao_bad_miss: [u8] = "{\"id\":\"u1\",\"seq\":7}"
+    assert zero_alloc_w18d_validate(allof_schema, ao_ok)
+    assert !zero_alloc_w18d_validate(allof_schema, ao_bad_float)
+    assert !zero_alloc_w18d_validate(allof_schema, ao_bad_enum1)
+    assert !zero_alloc_w18d_validate(allof_schema, ao_bad_enum2)
+    assert !zero_alloc_w18d_validate(allof_schema, ao_bad_miss)
+
+    // 2. `const` across string, integer, boolean, null + `type: ["string", "null"]` union
+    let const_doc = "{\"properties\":{\"v\":{\"const\":\"2.0\"},\"code\":{\"const\":42},\"ok\":{\"const\":true},\"nil\":{\"const\":null},\"note\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"v\",\"code\",\"ok\",\"nil\",\"note\"],\"additionalProperties\":false}"
+    let .Ok(const_schema) = CompiledJsonSchema.compile(const_doc) else {
+        assert false
+        return
+    }
+    let c_ok1: [u8] = "{\"v\":\"2.0\",\"code\":42,\"ok\":true,\"nil\":null,\"note\":\"hi\"}"
+    let c_ok2: [u8] = "{\"v\":\"2.0\",\"code\":42,\"ok\":true,\"nil\":null,\"note\":null}"
+    let c_bad_int: [u8] = "{\"v\":\"2.0\",\"code\":43,\"ok\":true,\"nil\":null,\"note\":null}"
+    let c_bad_float: [u8] = "{\"v\":\"2.0\",\"code\":42.0,\"ok\":true,\"nil\":null,\"note\":null}"
+    let c_bad_bool: [u8] = "{\"v\":\"2.0\",\"code\":42,\"ok\":false,\"nil\":null,\"note\":null}"
+    assert zero_alloc_w18d_validate(const_schema, c_ok1)
+    assert zero_alloc_w18d_validate(const_schema, c_ok2)
+    assert !zero_alloc_w18d_validate(const_schema, c_bad_int)
+    assert !zero_alloc_w18d_validate(const_schema, c_bad_float)
+    assert !zero_alloc_w18d_validate(const_schema, c_bad_bool)
+
+    // 3. Array `minItems` / `maxItems` with omitted `"type": "array"` (inferred from `items`/`minItems`/`maxItems`!)
+    let arr_doc = "{\"items\":{\"type\":\"integer\"},\"minItems\":2,\"maxItems\":3}"
+    let .Ok(arr_schema) = CompiledJsonSchema.compile(arr_doc) else {
+        assert false
+        return
+    }
+    let a0: [u8] = "[]"
+    let a1: [u8] = "[10]"
+    let a2: [u8] = "[10, 20]"
+    let a3: [u8] = "[10, 20, 30]"
+    let a4: [u8] = "[10, 20, 30, 40]"
+    assert !zero_alloc_w18d_validate(arr_schema, a0)
+    assert !zero_alloc_w18d_validate(arr_schema, a1)
+    assert zero_alloc_w18d_validate(arr_schema, a2)
+    assert zero_alloc_w18d_validate(arr_schema, a3)
+    assert !zero_alloc_w18d_validate(arr_schema, a4)
+
+    // Verify FirstByteMask256 blocks `]` (93u8) at 1 item (< minItems) and blocks `,` (44u8) at 3 items (== maxItems)!
+    let afsm = CompiledJsonSchemaFsm.new(arr_schema, false)
+    let p1: [u8] = "[10"
+    assert zero_alloc_w18d_step_slice(mut afsm, arr_schema, p1) == .InNumInt
+    assert !afsm.query_first_byte_mask(arr_schema).allows_byte(93u8)
+    assert afsm.query_first_byte_mask(arr_schema).allows_byte(44u8)
+    let p3: [u8] = ",20,30"
+    assert zero_alloc_w18d_step_slice(mut afsm, arr_schema, p3) == .InNumInt
+    assert afsm.query_first_byte_mask(arr_schema).allows_byte(93u8)
+    assert !afsm.query_first_byte_mask(arr_schema).allows_byte(44u8)
+
+    // Empty-only array (`maxItems: 0`) and invalid `minItems > maxItems`
+    let .Ok(empty_arr_schema) = CompiledJsonSchema.compile("{\"maxItems\":0}") else {
+        assert false
+        return
+    }
+    let non_empty: [u8] = "[1]"
+    assert zero_alloc_w18d_validate(empty_arr_schema, a0)
+    assert !zero_alloc_w18d_validate(empty_arr_schema, non_empty)
+    assert CompiledJsonSchema.compile("{\"minItems\":4,\"maxItems\":2}").is_err()
+}
+
+test "w18d json_fsm: escaped unicode surrogate emoji and empty property keys normalize identically on schema and wire" {
+    // Schema uses escaped keys: empty `""`, `a"b\c/d`, `\u00e9` (é), surrogate `\ud83d\udd11` (🔑), and escaped string enum!
+    let schema_doc = "{\"type\":\"object\",\"properties\":{\"\":{\"type\":\"integer\"},\"a\\\"b\\\\c/d\":{\"type\":\"boolean\"},\"caf\\u00e9\":{\"type\":\"string\",\"enum\":[\"a\\nb\",\"🚀\",\"q\\\"/s\"]},\"\\ud83d\\udd11\":{\"type\":\"integer\"}},\"required\":[\"\",\"a\\\"b\\\\c/d\",\"café\",\"🔑\"],\"additionalProperties\":false}"
+    let .Ok(schema) = CompiledJsonSchema.compile(schema_doc) else {
+        assert false
+        return
+    }
+
+    // 1. Raw UTF-8 on wire (`"café"`, `"🔑"`, `"🚀"`) + `\/` escaped slash on key & enum!
+    let wire_raw_utf8: [u8] = "{\"\":0,\"a\\\"b\\\\c\\/d\":true,\"café\":\"🚀\",\"🔑\":7}"
+    // 2. `\uXXXX` + UTF-16 surrogate pair escapes on wire (`"caf\u00E9"`, `"\uD83D\uDD11"`, `"\uD83D\uDE80"`)!
+    let wire_escaped: [u8] = "{\"\":-5,\"a\\\"b\\\\c/d\":false,\"caf\\u00E9\":\"\\uD83D\\uDE80\",\"\\uD83D\\uDD11\":99}"
+    let wire_enum_nl: [u8] = "{\"\":1,\"a\\\"b\\\\c/d\":true,\"café\":\"a\\nb\",\"🔑\":2}"
+    let wire_enum_qs: [u8] = "{\"\":1,\"a\\\"b\\\\c/d\":true,\"café\":\"q\\\"\\/s\",\"🔑\":2}"
+
+    assert zero_alloc_w18d_validate(schema, wire_raw_utf8)
+    assert zero_alloc_w18d_validate(schema, wire_escaped)
+    assert zero_alloc_w18d_validate(schema, wire_enum_nl)
+    assert zero_alloc_w18d_validate(schema, wire_enum_qs)
+
+    // Missing empty key `""` or duplicate `"café"` + `"caf\u00e9"` MUST be rejected!
+    let miss_empty: [u8] = "{\"a\\\"b\\\\c/d\":true,\"café\":\"🚀\",\"🔑\":7}"
+    let dup_unicode_key: [u8] = "{\"\":0,\"a\\\"b\\\\c/d\":true,\"café\":\"🚀\",\"caf\\u00e9\":\"🚀\",\"🔑\":7}"
+    assert !zero_alloc_w18d_validate(schema, miss_empty)
+    assert !zero_alloc_w18d_validate(schema, dup_unicode_key)
+}
+
+test "w18d json_fsm: duplicate declared keys under additionalProperties true undeclared required trailing commas and <=2 newline cap" {
+    // 1. `additionalProperties: {"type": "integer"}` + `required` key `"must_extra"` not in `properties`!
+    let add_doc = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\",\"must_extra\"],\"additionalProperties\":{\"type\":\"integer\"}}"
+    let .Ok(add_schema) = CompiledJsonSchema.compile(add_doc) else {
+        assert false
+        return
+    }
+    let add_ok: [u8] = "{\"id\":\"abc\",\"must_extra\":10,\"other_1\":20,\"other_2\":30}"
+    let add_miss_req: [u8] = "{\"id\":\"abc\",\"other_1\":20}"
+    let add_bad_type: [u8] = "{\"id\":\"abc\",\"must_extra\":\"wrong\"}"
+    let add_dup_decl: [u8] = "{\"id\":\"abc\",\"must_extra\":10,\"id\":\"def\"}"
+    assert zero_alloc_w18d_validate(add_schema, add_ok)
+    assert !zero_alloc_w18d_validate(add_schema, add_miss_req)
+    assert !zero_alloc_w18d_validate(add_schema, add_bad_type)
+    assert !zero_alloc_w18d_validate(add_schema, add_dup_decl)
+
+    // `required` key not in `properties` when `additionalProperties: false` is unsatisfiable!
+    let .Ok(unsat_schema) = CompiledJsonSchema.compile("{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\",\"ghost\"],\"additionalProperties\":false}") else {
+        assert false
+        return
+    }
+    let unsat_try: [u8] = "{\"id\":\"abc\"}"
+    assert !zero_alloc_w18d_validate(unsat_schema, unsat_try)
+
+    // 2. Trailing commas never accept in either `JsonSchemaFsm` or `CompiledJsonSchemaFsm`!
+    let .Ok(any_obj) = CompiledJsonSchema.compile("{\"type\":\"object\"}") else {
+        assert false
+        return
+    }
+    let trail_obj: [u8] = "{\"a\":1,}"
+    let trail_root: [u8] = "{\"a\":1},"
+    assert !zero_alloc_w18d_validate(any_obj, trail_obj)
+    assert !zero_alloc_w18d_validate(any_obj, trail_root)
+
+    // 3. Structural consecutive newline cap `<= 2` (blocks 3+ blank lines while allowing pretty-printing & string newlines!)
+    let nl_schema_doc = "{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"}},\"required\":[\"msg\",\"n\"],\"additionalProperties\":false}"
+    let .Ok(nl_schema) = CompiledJsonSchema.compile(nl_schema_doc) else {
+        assert false
+        return
+    }
+    let pretty_2nl: [u8] = "{\n\n  \"msg\": \"a\\n\\n\\n\\nb\",\n\n  \"n\": 1\n\n}"
+    let stall_3nl: [u8] = "{\n\n\n\"msg\":\"hi\",\"n\":1}"
+    let stall_spaced_3nl: [u8] = "{\n  \n  \n\"msg\":\"hi\",\"n\":1}"
+
+    assert zero_alloc_w18d_validate(nl_schema, pretty_2nl)
+    assert !zero_alloc_w18d_validate(nl_schema, stall_3nl)
+    assert !zero_alloc_w18d_validate(nl_schema, stall_spaced_3nl)
+
+    // Verify `FirstByteMask256` clears `\n` (10u8) after 2 newlines while keeping space `' '` (32u8) & `'"'` (34u8)!
+    let raw_fsm = JsonSchemaFsm.new(false)
+    let _ = raw_fsm.step_byte(123u8) // '{'
+    let _ = raw_fsm.step_byte(10u8)  // '\n' #1
+    let _ = raw_fsm.step_byte(10u8)  // '\n' #2
+    let raw_fbm = raw_fsm.query_first_byte_mask()
+    assert !raw_fbm.allows_byte(10u8) && raw_fbm.allows_byte(32u8) && raw_fbm.allows_byte(34u8)
+    assert raw_fsm.step_byte(10u8) == .Error
+
+    let cfsm = CompiledJsonSchemaFsm.new(nl_schema, false)
+    let _ = cfsm.step_byte(nl_schema, 123u8)
+    let _ = cfsm.step_byte(nl_schema, 10u8)
+    let _ = cfsm.step_byte(nl_schema, 10u8)
+    let c_fbm = cfsm.query_first_byte_mask(nl_schema)
+    assert !c_fbm.allows_byte(10u8) && c_fbm.allows_byte(32u8) && c_fbm.allows_byte(34u8)
+}
+
+// ============================================================================
+// Part B: HF Regex Split Pre-Tokenizers, Chained UTF-8 Normalizers, Metaspace, Unigram & Multi-EOS
+// ============================================================================
+
+test "w18d tokenizer: Llama-3/cl100k regex Split + ByteLevel Sequence handles contractions 1..3 digits and indentation backtracking" {
+    let tok_json = "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{\"don\":1,\"'t\":2,\"ĠI\":3,\"'M\":4,\"Ġwe\":5,\"'ll\":6,\"123\":7,\"456\":8,\"7\":9,\"ĠĠĠ\":10,\"Ġdef\":11,\"Ġfoo\":12,\"():čĊ\":13,\"ĠĠĠĠĠĠĠ\":14,\"Ġreturn\":15,\"Ġ\":16,\"42\":17},\"merges\":[]},\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+|\\\\p{N}{1,3}| ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+\"},\"behavior\":\"Isolated\",\"invert\":false},{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false}]},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else {
+        assert false
+        return
+    }
+
+    // 1. Case-insensitive contractions (`don't I'M we'll`)
+    let c_ids = tok.encode("don't I'M we'll")
+    assert c_ids == [1i32, 2i32, 3i32, 4i32, 5i32, 6i32]
+    assert tok.decode_all(c_ids, true) == "don't I'M we'll"
+
+    // 2. 1..3 digit runs (`1234567` -> `123`, `456`, `7`)
+    let d_ids = tok.encode("1234567")
+    assert d_ids == [7i32, 8i32, 9i32]
+    assert tok.decode_all(d_ids, true) == "1234567"
+
+    // 3. Python indentation `\s+(?!\S)` 1-scalar backtracking + `\r\n` (`    def foo():\r\n        return 42`)
+    // 4 spaces before `def` -> 3 spaces (`ĠĠĠ`) + ` def` (`Ġdef`); 8 spaces before `return` -> 7 spaces (`ĠĠĠĠĠĠĠ`) + ` return` (`Ġreturn`)!
+    let py_src = "    def foo():\r\n        return 42"
+    let py_ids = tok.encode(py_src)
+    assert py_ids == [10i32, 11i32, 12i32, 13i32, 14i32, 15i32, 16i32, 17i32]
+    assert tok.decode_all(py_ids, true) == py_src
+}
+
+test "w18d tokenizer: Qwen2 single-digit Split o200k CamelCase Digits and Split behavior modes" {
+    // 1. Qwen2 regex (`\p{N}` single digit + `[^\r\n\p{L}\p{N}]?\p{L}+` + ` ?[^\s\p{L}\p{N}]+`)
+    // splits `"v2026 你好，世界！"` into `["v", "2", "0", "2", "6", " 你好", "，世界", "！"]`!
+    let bl = build_byte_level_unicode_table()
+    let bl_nihao = std.json.encode(byte_level_encode_test_str(bl, " 你好"))
+    let bl_comma_shijie = std.json.encode(byte_level_encode_test_str(bl, "，世界"))
+    let bl_bang = std.json.encode(byte_level_encode_test_str(bl, "！"))
+    let qwen_json = "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{\"v\":1,\"2\":2,\"0\":3,\"6\":4,${bl_nihao}:5,${bl_comma_shijie}:6,${bl_bang}:7},\"merges\":[]},\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+|\\\\p{N}| ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+\"},\"behavior\":\"Isolated\",\"invert\":false},{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false}]},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(qtok) = parse_tokenizer_json(qwen_json) else {
+        assert false
+        return
+    }
+    let q_ids = qtok.encode("v2026 你好，世界！")
+    assert q_ids == [1i32, 2i32, 3i32, 2i32, 4i32, 5i32, 6i32, 7i32]
+    assert qtok.decode_all(q_ids, true) == "v2026 你好，世界！"
+
+    // 2. `o200k` regex splits `CamelCase` into `["Camel", "Case"]` while keeping `"don't"` attached as one match!
+    let o200k_json = "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{\"Camel\":1,\"Case\":2,\"Ġdon't\":3},\"merges\":[]},\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\"[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?[\\\\p{Lu}\\\\p{Lt}\\\\p{Lm}\\\\p{Lo}\\\\p{M}]*[\\\\p{Ll}\\\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\\\p{N}{1,3}| ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n/]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+\"},\"behavior\":\"Isolated\",\"invert\":false},{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false}]},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(otok) = parse_tokenizer_json(o200k_json) else {
+        assert false
+        return
+    }
+    assert otok.encode("CamelCase don't") == [1i32, 2i32, 3i32]
+
+    // 3. `Digits` pre-tokenizer (`individual_digits: false`) + literal `Split` (`MergedWithPrevious`)
+    let dig_json = "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{\"item-\":1,\"4097\":2,\"ok\":3},\"merges\":[]},\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"String\":\"-\"},\"behavior\":\"MergedWithPrevious\",\"invert\":false},{\"type\":\"Digits\",\"individual_digits\":false}]},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(dtok) = parse_tokenizer_json(dig_json) else {
+        assert false
+        return
+    }
+    assert dtok.encode("item-4097ok") == [1i32, 2i32, 3i32]
+}
+
+test "w18d tokenizer: chained Sequence normalizers execute all steps on CJK Hangul and 4-byte emoji without mid-UTF8 slicing" {
+    let norm_json = "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{\"▁café\":1,\"▁你好，世界！\":2,\"▁한글\":3,\"▁🚀🔥\":4},\"merges\":[]},\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"NFC\"},{\"type\":\"Strip\",\"strip_left\":true,\"strip_right\":true},{\"type\":\"Lowercase\"},{\"type\":\"Prepend\",\"prepend\":\"▁\"},{\"type\":\"Replace\",\"pattern\":{\"String\":\" \"},\"content\":\"▁\"}]},\"pre_tokenizer\":{\"type\":\"Split\",\"pattern\":{\"String\":\"▁\"},\"behavior\":\"MergedWithNext\",\"invert\":false},\"decoder\":{\"type\":\"Metaspace\",\"replacement\":\"▁\",\"add_prefix_space\":true}}"
+    let .Ok(tok) = parse_tokenizer_json(norm_json) else {
+        assert false
+        return
+    }
+
+    // Input has leading/trailing spaces (Strip), uppercase ASCII + accented É (Lowercase), and multi-byte CJK/Hangul/4-byte emoji!
+    let ids = tok.encode("   CAFÉ 你好，世界！ 한글 🚀🔥   ")
+    assert ids == [1i32, 2i32, 3i32, 4i32]
+    assert tok.decode_all(ids, true) == "café 你好，世界！ 한글 🚀🔥"
+}
+
+test "w18d tokenizer: Metaspace streaming detokenizer strips leading space once and preserves spaces across 137-token rolling window" {
+    // Test HF Llama-2 / SentencePiece `Sequence` decoder (`ByteFallback` + `Replace("▁", " ")` + `Strip(start: 1)`)!
+    let sp_json = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"▁alpha\":1,\"▁beta\":2,\"▁你好\":3,\"▁omega\":4,\"<0xF0>\":5,\"<0x9F>\":6,\"<0x9A>\":7,\"<0x80>\":8},\"merges\":[]},\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"Prepend\",\"prepend\":\"▁\"},{\"type\":\"Replace\",\"pattern\":{\"String\":\" \"},\"content\":\"▁\"}]},\"decoder\":{\"type\":\"Sequence\",\"decoders\":[{\"type\":\"ByteFallback\"},{\"type\":\"Replace\",\"pattern\":{\"String\":\"▁\"},\"content\":\" \"},{\"type\":\"Strip\",\"content\":\" \",\"start\":1,\"stop\":0}]}}"
+    let .Ok(tok) = parse_tokenizer_json(sp_json) else {
+        assert false
+        return
+    }
+    assert tok.strip_leading_metaspace
+
+    // Build an odd 137-token stream (forcing multiple `PrefixDiffStreamingDetokenizer` rolling window compactions!)
+    let ids: Vec<i32> = Vec.with_capacity(137u64)
+    let expected = ""
+    let step: u32 = 0u32
+    while ids.len() < 137u64 {
+        let m = step % 5u32
+        if m == 0u32 {
+            ids.push(1i32)
+            if expected.is_empty() { expected.push("alpha") } else { expected.push(" alpha") }
+        } else if m == 1u32 {
+            ids.push(2i32)
+            expected.push(" beta")
+        } else if m == 2u32 {
+            ids.push(3i32)
+            expected.push(" 你好")
+        } else if m == 3u32 && ids.len() + 4u64 <= 137u64 {
+            ids.push(5i32)
+            ids.push(6i32)
+            ids.push(7i32)
+            ids.push(8i32)
+            expected.push("🚀")
+        } else {
+            ids.push(4i32)
+            expected.push(" omega")
+        }
+        step += 1u32
+    }
+    assert ids.len() == 137u64
+
+    let sdec = TokenizerStreamDecoder.for_tokenizer(tok)
+    assert !sdec.use_byte_level
+    let streamed = ""
+    for tid in ids {
+        streamed.push(sdec.decode_stream_delta(tok, tid, true))
+    }
+    streamed.push(sdec.flush(tok))
+
+    assert streamed == expected
+    assert tok.decode_all(ids, true) == expected
+}
+
+test "w18d tokenizer: Unigram JSON array vocab Viterbi segmentation and multi-EOS loading from sibling bundle configs" {
+    // 1. Unigram array vocab `[["piece", score], ...]` with Viterbi optimal likelihood + `<0xXX>` byte fallback!
+    let uni_json = "{\"model\":{\"type\":\"Unigram\",\"unk_id\":0,\"vocab\":[[\"<unk>\",0.0],[\"▁\",-2.0],[\"▁un\",-3.0],[\"i\",-3.0],[\"gram\",-3.0],[\"▁uni\",-1.1],[\"▁unigram\",-1.5],[\"s\",-1.2],[\"<0xF0>\",-5.0],[\"<0x9F>\",-5.0],[\"<0x94>\",-5.0],[\"<0xA5>\",-5.0]]},\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"▁\"},\"decoder\":{\"type\":\"Sequence\",\"decoders\":[{\"type\":\"ByteFallback\"},{\"type\":\"Metaspace\",\"replacement\":\"▁\"}]}}"
+    let .Ok(utok) = parse_tokenizer_json(uni_json) else {
+        assert false
+        return
+    }
+    assert utok.is_unigram && utok.unk_id == .Some(0i32)
+
+    // Viterbi DP: `"▁unigram"` (-1.5) + `"s"` (-1.2) = -2.7 > `"▁uni"` (-1.1) + `"gram"` (-3.0) + `"s"` (-1.2) = -5.3!
+    let u_ids = utok.encode("unigrams🔥")
+    assert u_ids == [6i32, 7i32, 8i32, 9i32, 10i32, 11i32]
+    assert utok.decode_all(u_ids, true) == "unigrams🔥"
+
+    // 2. Multi-EOS array loading from `tokenizer.json` + `config.json` (`text_config.eos_token_id`) + `generation_config.json` + `tokenizer_config.json`!
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.make_dir_all("bundle")
+        let bundle_tok = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":1},\"merges\":[]},\"added_tokens\":[{\"id\":128000,\"content\":\"<|begin_of_text|>\",\"special\":true},{\"id\":128001,\"content\":\"<|end_of_text|>\",\"special\":true},{\"id\":128008,\"content\":\"<|eom_id|>\",\"special\":true},{\"id\":128009,\"content\":\"<|eot_id|>\",\"special\":true}]}"
+        let bundle_cfg = "{\"bos_token_id\":128000,\"text_config\":{\"eos_token_id\":[128001,128008]}}"
+        let bundle_gen = "{\"eos_token_id\":[128001,128008,128009],\"temperature\":0.6}"
+        let bundle_tcfg = "{\"eos_token\":{\"content\":\"<|eot_id|>\"}}"
+
+        let _ = try std.sys.Fs.write("bundle/tokenizer.json", std.bytes.of_str(bundle_tok))
+        let _ = try std.sys.Fs.write("bundle/config.json", std.bytes.of_str(bundle_cfg))
+        let _ = try std.sys.Fs.write("bundle/generation_config.json", std.bytes.of_str(bundle_gen))
+        let _ = try std.sys.Fs.write("bundle/tokenizer_config.json", std.bytes.of_str(bundle_tcfg))
+
+        let .Ok(btok) = load_tokenizer_json_file("bundle/tokenizer.json") else {
+            assert false
+            return
+        }
+        assert btok.bos_id == .Some(128000i32)
+        assert btok.eos_id is .Some(_)
+        assert btok.is_eos_token(128001i32)
+        assert btok.is_eos_token(128008i32)
+        assert btok.is_eos_token(128009i32)
+        assert !btok.is_eos_token(128000i32)
+        assert !btok.is_eos_token(1i32)
+        assert btok.eos_ids().len() == 3u64
+    }
+}
+
+test "w18d tokenizer: O(N) BPE windowing encodes 16411-byte unbroken non-space mega-run rapidly with exact UTF-8 round-trip" {
+    let bl_table = build_byte_level_unicode_table()
+    let vocab_json = "{\"model\":{\"type\":\"BPE\",\"vocab\":{"
+    let b: u64 = 0u64
+    while b < 256u64 {
+        if b > 0u64 {
+            vocab_json.push(",")
+        }
+        let piece_quoted = std.json.encode(bl_table[b])
+        vocab_json.push(piece_quoted)
+        vocab_json.push(":")
+        std.text.push_u64(mut vocab_json, b)
+        b += 1u64
+    }
+    vocab_json.push(",\"ab\":256,\"abc\":257,\"abcd\":258},\"merges\":[\"a b\",\"ab c\",\"abc d\"]},\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}")
+
+    let .Ok(tok) = parse_tokenizer_json(vocab_json) else {
+        assert false
+        return
+    }
+
+    // Build an odd, unaligned 16,411-byte unbroken non-space string mixing ASCII + 2/3/4-byte UTF-8 (`abcdé漢🚀`)!
+    // `"abcdé漢🚀"` = 4 + 2 + 3 + 4 = 13 bytes; 1262 * 13 + 5 ("abcd!") = 16,411 bytes!
+    let mega = ""
+    let r: u32 = 0u32
+    while r < 1262u32 {
+        mega.push("abcdé漢🚀")
+        r += 1u32
+    }
+    mega.push("abcd!")
+    assert mega.len() == 16411u64
+
+    let ids = tok.encode(mega)
+    // Each of the 1,262 `"abcdé漢🚀"` repeats merges `"abcd"` -> 1 token + 9 UTF-8 bytes = 10 tokens, plus `"abcd"` + `"!"` = 12,622 tokens!
+    assert ids.len() == 12622u64
+    assert tok.decode_all(ids, true) == mega
+}
+
+test "w18d json_fsm: state-budget guard blocks exponential DAG blowup and WaitThinkClose works zero-alloc with $ref" {
+    // 1. Exponential diamond DAG (`D0 -> 2 x D1 -> 4 x D2 -> ... -> 2^16 x D16`) where sibling constraints
+    // prevent `$ref` memo reuse; compiler MUST hit node/step budget and return clean `.Err` without hanging!
+    let dag = "{\"$$defs\":{"
+    let lvl: u32 = 0u32
+    while lvl < 16u32 {
+        if lvl > 0u32 {
+            dag.push(",")
+        }
+        dag.push("\"D")
+        std.text.push_u64(mut dag, lvl.to_u64())
+        dag.push("\":{\"type\":\"object\",\"properties\":{\"l\":{\"$$ref\":\"#/$$defs/D")
+        std.text.push_u64(mut dag, (lvl + 1u32).to_u64())
+        dag.push("\",\"additionalProperties\":false},\"r\":{\"$$ref\":\"#/$$defs/D")
+        std.text.push_u64(mut dag, (lvl + 1u32).to_u64())
+        dag.push("\",\"additionalProperties\":true}}}")
+        lvl += 1u32
+    }
+    dag.push(",\"D16\":{\"type\":\"integer\"}},\"$$ref\":\"#/$$defs/D0\"}")
+    assert CompiledJsonSchema.compile(dag).is_err()
+
+    // 2. Array trailing comma `[1, 2,]` rejected + `WaitThinkClose` (`</think>`) + `$ref` zero-alloc!
+    let .Ok(arr_s) = CompiledJsonSchema.compile("{\"$$defs\":{\"Item\":{\"type\":\"integer\"}},\"type\":\"array\",\"items\":{\"$$ref\":\"#/$$defs/Item\"}}") else {
+        assert false
+        return
+    }
+    let bad_arr_trail: [u8] = "[1, 2,]"
+    assert !zero_alloc_w18d_validate(arr_s, bad_arr_trail)
+
+    let tfsm = CompiledJsonSchemaFsm.new(arr_s, true)
+    let think_stream: [u8] = "<think>drafting {\"not_an_array\": true} and [1,]</think>[10, 20, 30]"
+    assert zero_alloc_w18d_step_slice(mut tfsm, arr_s, think_stream) == .Done
+    assert tfsm.is_complete()
+}
+
+test "w18d tokenizer: Split behaviors Isolated Removed MergedWithPrevious MergedWithNext and Digits individual_digits true" {
+    // 1. `Removed` delimiter behavior
+    let rem_json = "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{\"alpha\":1,\"beta\":2,\"gamma\":3},\"merges\":[]},\"pre_tokenizer\":{\"type\":\"Split\",\"pattern\":{\"String\":\"|\"},\"behavior\":\"Removed\",\"invert\":false},\"decoder\":{\"type\":\"Plain\"}}"
+    let .Ok(rem_tok) = parse_tokenizer_json(rem_json) else { assert false; return }
+    assert rem_tok.encode("alpha|beta||gamma") == [1i32, 2i32, 3i32]
+
+    // 2. `Isolated` delimiter behavior + `Digits(individual_digits: true)`
+    let iso_json = "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{\"id\":1,\":\":2,\"9\":3,\"0\":4,\"7\":5},\"merges\":[]},\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"String\":\":\"},\"behavior\":\"Isolated\",\"invert\":false},{\"type\":\"Digits\",\"individual_digits\":true}]},\"decoder\":{\"type\":\"Plain\"}}"
+    let .Ok(iso_tok) = parse_tokenizer_json(iso_json) else { assert false; return }
+    assert iso_tok.encode("id:907") == [1i32, 2i32, 3i32, 4i32, 5i32]
+
+    // 3. `MergedWithPrevious` vs `MergedWithNext`
+    let mprev_json = "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{\"a/\":1,\"b/\":2,\"c\":3},\"merges\":[]},\"pre_tokenizer\":{\"type\":\"Split\",\"pattern\":{\"String\":\"/\"},\"behavior\":\"MergedWithPrevious\",\"invert\":false},\"decoder\":{\"type\":\"Plain\"}}"
+    let .Ok(mprev_tok) = parse_tokenizer_json(mprev_json) else { assert false; return }
+    assert mprev_tok.encode("a/b/c") == [1i32, 2i32, 3i32]
+
+    let mnext_json = "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{\"a\":1,\"/b\":2,\"/c\":3},\"merges\":[]},\"pre_tokenizer\":{\"type\":\"Split\",\"pattern\":{\"String\":\"/\"},\"behavior\":\"MergedWithNext\",\"invert\":false},\"decoder\":{\"type\":\"Plain\"}}"
+    let .Ok(mnext_tok) = parse_tokenizer_json(mnext_json) else { assert false; return }
+    assert mnext_tok.encode("a/b/c") == [1i32, 2i32, 3i32]
+}
+
+test "w18d tokenizer: multi-byte Replace normalizer and Metaspace prepend_scheme never preserve Hiragana Katakana Hangul and ZWJ emoji" {
+    let mp_json = "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{\"▁こんにちは\":1,\"▁カタカナ\":2,\"▁한글\":3,\"▁👨‍👩‍👧‍👦\":4},\"merges\":[]},\"normalizer\":{\"type\":\"Replace\",\"pattern\":{\"String\":\"｜\"},\"content\":\"▁\"},\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"▁\",\"prepend_scheme\":\"never\",\"split\":true},\"decoder\":{\"type\":\"Metaspace\",\"replacement\":\"▁\",\"prepend_scheme\":\"never\"}}"
+    let .Ok(tok) = parse_tokenizer_json(mp_json) else {
+        assert false
+        return
+    }
+    assert !tok.strip_leading_metaspace
+
+    let ids = tok.encode("｜こんにちは｜カタカナ｜한글｜👨‍👩‍👧‍👦")
+    assert ids == [1i32, 2i32, 3i32, 4i32]
+    // With `prepend_scheme: "never"`, leading `▁` on token 0 IS a genuine space and must NOT be stripped!
+    let expected = " こんにちは カタカナ 한글 👨‍👩‍👧‍👦"
+    assert tok.decode_all(ids, true) == expected
+
+    let sdec = TokenizerStreamDecoder.for_tokenizer(tok)
+    let streamed = ""
+    for tid in ids {
+        streamed.push(sdec.decode_stream_delta(tok, tid, true))
+    }
+    streamed.push(sdec.flush(tok))
+    assert streamed == expected
+}
