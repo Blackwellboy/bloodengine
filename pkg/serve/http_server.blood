@@ -430,7 +430,7 @@ pub fn HttpServerState.new(move config: HttpServerConfig) -> HttpServerState {
         total_tokens_generated: 0u64,
         prefix_cache_hits: 0u64,
         prefix_cache_misses: 0u64,
-        specdec_accept_rate: 0.78,
+        specdec_accept_rate: 0.0,
         downloads: [],
         framer: SseFramer.with_capacity(4096u64),
         render_memo: RenderMemoCache.new(32u32),
@@ -5239,7 +5239,7 @@ priv fn partition_prefix_cache_key(
     media_digest: u64,
 ) -> (str, u64) {
     let base_hex = sha256_hex_raw(raw_bytes)
-    let part = "${base_hex}|m=${model}|grp=${cache_group}|sess=${session_key}|media=${media_digest}"
+    let part = "${base_hex}|m=${model}|grp=${cache_group}|sess=${session_key}|media=${media_digest}|v=2"
     let part_raw = std.bytes.of_str(part)
     (sha256_hex_raw(part_raw), bloodengine.runtime.fnv1a_64(part_raw))
 }
@@ -5446,7 +5446,12 @@ priv fn clone_chat_message_full(m: ChatMessage) -> ChatMessage {
     }
 }
 
+/// The key under which this turn's state is saved: the conversation as the next turn will render it. Empty when the
+/// prompt's tokens don't come back there, such as an empty thinking block that only the running turn has: the next
+/// turn would go on from a state that read other words.
 priv fn compute_post_reply_save_key(
+    state: HttpServerState,
+    prompt_ids: [i32],
     plan: PreparedPromptPlan,
     parsed: ParsedInferenceRequest,
     model: str,
@@ -5488,6 +5493,10 @@ priv fn compute_post_reply_save_key(
         eff_tools,
         plan.render_opts,
     )
+    let next_ids = encode_prompt_ids_with_bos(state, post_rendered)
+    if next_ids.len() < prompt_ids.len() || !tokens_match_prefix(next_ids, prompt_ids, prompt_ids.len().to_u32()) {
+        return ""
+    }
     let (post_hex, _) = partition_prefix_cache_key(
         std.bytes.of_str(post_rendered),
         model,
@@ -6435,7 +6444,7 @@ priv fn execute_live_turn_seeded_with(
             kv_bytes,
         )
         let post_save_key = if !parsed.messages.is_empty() && (emitted_tokens > 0u32 || !vis_text.is_empty() || !tool_calls.is_empty()) {
-            compute_post_reply_save_key(plan, parsed, model, vis_text, reason_text, tool_calls)
+            compute_post_reply_save_key(state, prompt_ids, plan, parsed, model, vis_text, reason_text, tool_calls)
         } else {
             plan.full_prompt_key_hex.clone()
         }
@@ -10970,7 +10979,7 @@ priv fn try_stream_live_tcp_request(
         )
         let eff_reason_for_save = if pipe.reasoning.provisional_reasoning_cleared { "" } else { reason_text.clone() }
         let post_save_key = if !parsed.messages.is_empty() && (emitted_tokens > 0u32 || !vis_text.is_empty() || !tool_calls.is_empty()) {
-            compute_post_reply_save_key(plan, parsed, model, vis_text, eff_reason_for_save, tool_calls)
+            compute_post_reply_save_key(state, prompt_ids, plan, parsed, model, vis_text, eff_reason_for_save, tool_calls)
         } else {
             plan.full_prompt_key_hex.clone()
         }
@@ -12156,7 +12165,7 @@ priv fn finalize_batch_stream_slot(
             )
             let eff_reason_for_save = if rt.pipe.reasoning.provisional_reasoning_cleared { "" } else { rt.reason_text.clone() }
             let post_save_key = if !rt.parsed.messages.is_empty() && (rt.emitted_tokens > 0u32 || !rt.vis_text.is_empty() || !rt.tool_calls.is_empty()) {
-                compute_post_reply_save_key(rt.plan, rt.parsed, rt.model, rt.vis_text, eff_reason_for_save, rt.tool_calls)
+                compute_post_reply_save_key(state, rt.prompt_ids, rt.plan, rt.parsed, rt.model, rt.vis_text, eff_reason_for_save, rt.tool_calls)
             } else {
                 rt.plan.full_prompt_key_hex.clone()
             }

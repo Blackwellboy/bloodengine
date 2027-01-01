@@ -1622,6 +1622,39 @@ test "w24b_sampled_batch_unsupported_falls_back_to_pr89_greedy_batch_plus_warm_d
     }
 }
 
+/// One whole reply with thinking off. Returns how often the turn's state was saved under a key.
+priv fn saves_after_one_turn(arch: str, template: str) -> u32 {
+    let saves: u32 = 0u32
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"h\":1,\"A\":2,\"B\":3,\"t\":4},\"merges\":[]},\"added_tokens\":[{\"id\":98,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return 99u32 }
+    let st = HttpServerState.new(HttpServerConfig { model_id: "one-turn", model_arch: arch.clone(), chat_template: template.clone(), max_context: 4096u32, prefix_cache_mode: "ssd" })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2110u64)
+    let r = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"h\"}],\"enable_thinking\":false,\"max_tokens\":2,\"temperature\":0}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32], stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => { saves += 1u32; .SavePrefix { stats: LiveStepTelemetry.zero() } },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            _ => .Reset { code: 0i32 },
+        }
+    }
+    assert r.status == 200u16
+    saves
+}
+
+test "a turn is saved by key only when the next turn starts with the same tokens" {
+    // Plain ChatML: the next turn repeats this prompt word for word.
+    assert saves_after_one_turn("qwen2", "<|im_start|>") == 1u32
+    // Qwen3 with thinking off reads an empty thinking block that the next turn's history leaves out.
+    assert saves_after_one_turn("qwen3", "<|im_start|>assistant <think>") == 0u32
+}
+
 test "w24b_metal_fused_decode_next_logprobs_streams_sse_without_eval_logits_and_falls_back" {
     let tok_json = "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\",\"vocab\":{\"<eos>\":0,\"Hi\":1,\"!\":2,\"A\":3,\"B\":4},\"merges\":[]},\"added_tokens\":[{\"id\":0,\"content\":\"<eos>\",\"special\":true}]}"
     let .Ok(tok) = parse_tokenizer_json(std.bytes.of_str(tok_json)) else { assert false; return }

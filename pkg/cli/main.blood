@@ -1728,6 +1728,31 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
     0u8
 }
 
+/// The engine's own error code travels to the client's error text, so a failed step never reads `status=0`.
+priv fn metal_error_status(e: bloodengine.metal.MetalError) -> i32 {
+    match e {
+        .Unavailable => -1i32,
+        .InvalidArg => -2i32,
+        .AllocFailed => -4i32,
+        .CompileFailed => -5i32,
+        .DispatchFailed => -6i32,
+        .IoFailed => -8i32,
+        .Internal { code } => code,
+    }
+}
+
+priv fn failed_step_telemetry(e: bloodengine.metal.MetalError) -> bloodengine.serve.LiveStepTelemetry {
+    let st = bloodengine.serve.LiveStepTelemetry.zero()
+    st.status_code = metal_error_status(e)
+    st
+}
+
+test "a failed engine step keeps its error code" {
+    assert failed_step_telemetry(.InvalidArg).status_code == -2i32
+    assert failed_step_telemetry(.AllocFailed).status_code == -4i32
+    assert failed_step_telemetry(.Internal { code: -10i32 }).status_code == -10i32
+}
+
 priv fn dispatch_metal_v2_serve_cmd(
     cmd: bloodengine.serve.LiveEngineCmd,
 ) -> bloodengine.serve.LiveEngineReply needs { bloodengine.metal.MetalSys, bloodengine.metal.MetalV2Sys } {
@@ -1756,11 +1781,11 @@ priv fn dispatch_metal_v2_serve_cmd(
                         },
                     },
                 },
-                .Err(_) => .Prefill {
+                .Err(e) => .Prefill {
                     res: bloodengine.serve.LivePrefillResult {
                         ok: false,
                         first_token: -1i32,
-                        stats: bloodengine.serve.LiveStepTelemetry.zero(),
+                        stats: failed_step_telemetry(e),
                     },
                 },
             }
@@ -1890,11 +1915,11 @@ priv fn dispatch_metal_v2_serve_cmd(
                         },
                     }
                 },
-                .Err(_) => .Decode {
+                .Err(e) => .Decode {
                     res: bloodengine.serve.LiveDecodeResult {
                         ok: false,
                         tokens: [],
-                        stats: bloodengine.serve.LiveStepTelemetry.zero(),
+                        stats: failed_step_telemetry(e),
                     },
                 },
             }
@@ -1953,11 +1978,11 @@ priv fn dispatch_metal_v2_serve_cmd(
                         },
                     },
                 },
-                .Err(_) => .LoadPrefix {
+                .Err(e) => .LoadPrefix {
                     res: bloodengine.serve.LivePrefixLoadResult {
                         hit: false,
                         restored_tokens: 0u32,
-                        stats: bloodengine.serve.LiveStepTelemetry.zero(),
+                        stats: failed_step_telemetry(e),
                     },
                 },
             }
@@ -1995,12 +2020,12 @@ priv fn dispatch_metal_v2_serve_cmd(
                     },
                 },
                 .Ok(.None) => .Logits { res: bloodengine.serve.LiveLogitsResult.unsupported() },
-                .Err(_) => .Logits {
+                .Err(e) => .Logits {
                     res: bloodengine.serve.LiveLogitsResult {
                         supported: true,
                         ok: false,
                         logits: [],
-                        stats: bloodengine.serve.LiveStepTelemetry.zero(),
+                        stats: failed_step_telemetry(e),
                     },
                 },
             }
@@ -2053,12 +2078,12 @@ priv fn dispatch_metal_v2_serve_cmd(
                         },
                     },
                     .Ok(.None) => .DecodeBatch { res: bloodengine.serve.LiveDecodeBatchResult.unsupported() },
-                    .Err(_) => .DecodeBatch {
+                    .Err(e) => .DecodeBatch {
                         res: bloodengine.serve.LiveDecodeBatchResult {
                             supported: true,
                             ok: false,
                             tokens: [],
-                            stats: bloodengine.serve.LiveStepTelemetry.zero(),
+                            stats: failed_step_telemetry(e),
                             sampled_supported: true,
                         },
                     },
@@ -2085,12 +2110,12 @@ priv fn dispatch_metal_v2_serve_cmd(
                         },
                     },
                     .Ok(.None) => .DecodeBatch { res: bloodengine.serve.LiveDecodeBatchResult.unsupported() },
-                    .Err(_) => .DecodeBatch {
+                    .Err(e) => .DecodeBatch {
                         res: bloodengine.serve.LiveDecodeBatchResult {
                             supported: true,
                             ok: false,
                             tokens: [],
-                            stats: bloodengine.serve.LiveStepTelemetry.zero(),
+                            stats: failed_step_telemetry(e),
                         },
                     },
                 }
