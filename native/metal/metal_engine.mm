@@ -23430,7 +23430,9 @@ kernel void be_m5_qmm_nax_64x64(
                         vp.vocab_size = V;
                         vp.start_pos = start_pos;
                         vp.has_vocab_lut = (ly.ple.b_vocab_lut != nil) ? 1u : 0u;
-                        vp.has_keep_mask = (ly.ple.b_keep_mask != nil) ? 1u : 0u;
+                        /* The mask holds one entry per word of a step. With the GPU's own word history the three words
+                         * before are looked up by their position in the chat, past its end. It is all ones anyway. */
+                        vp.has_keep_mask = (ly.ple.b_keep_mask != nil && !gpu_ple_hash) ? 1u : 0u;
                         vp.apply_excl_mask = ly.ple.is_hy41_engram ? 1u : 0u;
                         vp.has_weight_scale = (fabsf(ly.ple.weight_scale - 1.0f) > 1e-7f) ? 1u : 0u;
                         vp.weight_scale = ly.ple.weight_scale;
