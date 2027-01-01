@@ -57,6 +57,8 @@ STUBS = r"""
 #undef be_roce_agree_ctrl_64b
 #undef be_roce_bcast_ctrl_64b
 
+namespace bloodengine { namespace spark { namespace qwen4 { struct PleHistoryState { int32_t prev2 = 0, prev1 = 0; }; }}}
+
 static bool g_roce_proxy_fault = false;
 static int g_drop_phase = 0; // 0=none, 1=propose, 2=verify, 3=ar
 
@@ -162,7 +164,19 @@ struct Qwen4Runtime {
     void free_gpu() { loaded = false; }
     bool has_native_spec() const { return loaded && mtp.loaded; }
     bool snapshot_state(be_engine*) { return true; }
-    bool restore_state(be_engine*) { return true; }
+    bool restore_state(be_engine*) { if (snap_valid) last_h4_pos = snap_last_h4_pos; return true; }
+
+    // BE_QWEN4_ZERO_REPLAY=1: a rejected guess takes the state saved after the first row.
+    struct { bool active = false; bloodengine::spark::qwen4::PleHistoryState hist; bool sync_hist_from_gpu(cudaStream_t) { return true; } } ple;
+    std::vector<Layer> layers;
+    bool verify_capture_row0 = false, zero_replay_supported = true, snap_valid = false;
+    bool snap_has_prev_h4 = false, snap_mtp_prev_was_chunk = false;
+    int32_t snap_mtp_last_anchor = -1;
+    uint32_t zero_replay_idx_block_size = 4u, snap_last_h4_pos = 0u, snap_mtp_last_pos = 0u, snap_mtp_kv_len = 0u;
+    std::vector<uint32_t> snap_idx_pooled, snap_mtp_idx_pooled;
+    bloodengine::spark::qwen4::PleHistoryState snap_ple_hist;
+    static bool q4_zero_replay_enabled() { return getenv("BE_QWEN4_ZERO_REPLAY") != nullptr; }
+    bool ensure_snapshot_memory() { return true; }
 
     bool run_mtp_rows(be_engine*, const float*, const int32_t*, uint32_t, uint32_t, bool) {
         if (g_drop_phase == 1) g_roce_proxy_fault = true;
@@ -171,6 +185,7 @@ struct Qwen4Runtime {
     bool forward_rows(be_engine* e, const int32_t*, const int32_t*, uint32_t M,
                       uint32_t start_pos, const int32_t*, bool compute_logits) {
         if (start_pos > 0u && g_drop_phase == 2 && M == 2u) g_roce_proxy_fault = true;
+        last_h4_pos = start_pos + M - 1u;
         if (start_pos > 0u && g_drop_phase == 3 && M == 1u) g_roce_proxy_fault = true;
         if (compute_logits && e->d_argmax) e->d_argmax[0] = 5;
         return true;
@@ -428,8 +443,10 @@ def test(tmp):
     make_model(mp)
 
     models = ((1, "qwen4"), (2, "hy41"), (3, "ling33"), (4, "ds41"), (5, "glm54"), (6, "kimi31"))
-    for fk, name in models:
+    for fk, name, zero_replay in [(k, n, False) for k, n in models] + [(1, "qwen4, no replay", True)]:
         def run(phase, max_new=4, **extra):
+            if zero_replay:
+                extra["BE_QWEN4_ZERO_REPLAY"] = "1"
             env = dict(os.environ, FK=str(fk), DROP_PHASE=str(phase), MAX_NEW=str(max_new), **extra)
             p = subprocess.run([tmp / "loader", mp], env=env, capture_output=True, text=True)
             assert p.returncode == 0, f"{name} phase={phase} crashed: {p.stderr}"

@@ -3908,7 +3908,9 @@ __global__ __launch_bounds__(512, 1) void k_q4_gdn_conv_step_small_m(
     uint32_t conv_k,
     float norm_eps,
     uint32_t z_sigmoid,
-    uint32_t tiled_v)
+    uint32_t tiled_v,
+    float* __restrict__ conv_st_row0 = nullptr,
+    float* __restrict__ state_row0 = nullptr)
 {
     BE_PDL_ENTRY();
     __shared__ float s_q[128];
@@ -4054,6 +4056,25 @@ __global__ __launch_bounds__(512, 1) void k_q4_gdn_conv_step_small_m(
             const float gv      = (z_sigmoid != 0u) ? detail::sigmoid_f32(zv) : detail::silu_f32(zv);
             out[oidx] = (s_v[vi][col] * inv_rms * nw) * gv;
         }
+        if (m == 0u && M > 1u) {
+            if (conv_st_row0 != nullptr) {
+                float* cs0 = conv_st_row0 + static_cast<size_t>(ch) * km1;
+                for (uint32_t k = 0u; k < km1; ++k) {
+                    cs0[k] = cs[k];
+                }
+            }
+            if (state_row0 != nullptr) {
+                float* g_S0 = state_row0 + static_cast<size_t>(hv) * (128u * 128u);
+                #pragma unroll
+                for (uint32_t u = 0u; u < 32u; ++u) {
+                    g_S0[(j0 + u) * 128u + col] = rS0[u];
+                }
+                #pragma unroll
+                for (uint32_t u = 0u; u < 32u; ++u) {
+                    g_S0[(j0 + 32u + u) * 128u + col] = rS1[u];
+                }
+            }
+        }
         if (m + 1u < M) __syncthreads();
     }
 
@@ -4091,7 +4112,9 @@ inline cudaError_t launch_q4_gdn_conv_step_small_m(
     float norm_eps = kQwen4RmsEps,
     uint32_t z_sigmoid = 1u,
     uint32_t tiled_v = 0u,
-    cudaStream_t stream = nullptr)
+    cudaStream_t stream = nullptr,
+    float* conv_st_row0 = nullptr,
+    float* state_row0 = nullptr)
 {
     if (M == 0u) return cudaSuccess;
     if (M == 1u) {
@@ -4106,7 +4129,7 @@ inline cudaError_t launch_q4_gdn_conv_step_small_m(
         stream, dim3(H_k), dim3(512u), 0u, true,
         k_q4_gdn_conv_step_small_m,
         qkv_raw, conv_w, conv_st, a_proj, b_proj, z_gate, A_log, dt_bias, norm_w, state, out,
-        M, H_k, H_v, D_k, D_v, conv_k, norm_eps, z_sigmoid, tiled_v);
+        M, H_k, H_v, D_k, D_v, conv_k, norm_eps, z_sigmoid, tiled_v, conv_st_row0, state_row0);
 }
 
 /* Fused `in_proj_a` + `in_proj_b` (BF16 or F16, M=1..16 multi-row weight reuse, 64 rows -> 64 CTAs).
@@ -7273,7 +7296,8 @@ __global__ __launch_bounds__(256, 4) void k_q4_ple_apply(
     uint32_t conv_k,
     uint32_t dilation,
     float eps,
-    uint32_t unit_offset)
+    uint32_t unit_offset,
+    float* __restrict__ conv_st_row0 = nullptr)
 {
     BE_PDL_ENTRY();
     __shared__ float sm0[8];
@@ -7376,6 +7400,12 @@ __global__ __launch_bounds__(256, 4) void k_q4_ple_apply(
                 }
                 if (hist_len > 0u) {
                     conv_st[static_cast<size_t>(hist_len - 1u) * C + ch] = ud;
+                    if (m == 0u && M > 1u && conv_st_row0 != nullptr) {
+                        for (uint32_t hidx = 0u; hidx < hist_len; ++hidx) {
+                            conv_st_row0[static_cast<size_t>(hidx) * C + ch] =
+                                conv_st[static_cast<size_t>(hidx) * C + ch];
+                        }
+                    }
                 }
 
                 h[hbase + d] += gd + detail::silu_f32(cacc);
@@ -7402,14 +7432,15 @@ inline cudaError_t launch_q4_ple_apply(
     uint32_t dilation = kQwen4PleDilation,
     float eps = kQwen4RmsEps,
     uint32_t unit_offset = 0u,
-    cudaStream_t stream = nullptr)
+    cudaStream_t stream = nullptr,
+    float* conv_st_row0 = nullptr)
 {
     if (M == 0u || D == 0u || hc_count == 0u) return cudaSuccess;
     return q4_launch_pdl(
         stream, dim3(hc_count), dim3(256u), 0u, true,
         k_q4_ple_apply,
         e_kv_k, e_v, h, norm_key, norm_query, norm_conv, conv_w, conv_st,
-        M, D, hc_count, conv_k, dilation, eps, unit_offset);
+        M, D, hc_count, conv_k, dilation, eps, unit_offset, conv_st_row0);
 }
 
 /* Optional Parallel Batched PLE Prefill Trio (strict single-exit PDL launched via `q4_launch_pdl`):
