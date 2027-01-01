@@ -36,6 +36,8 @@
 
 #include "spark_ds41.cuh"
 #include "spark_frontier_common.cuh"
+#include "spark_engram_fp8_fused.cuh"
+#include "spark_int4_mla_kv.cuh"
 
 #include <atomic>
 #include <condition_variable>
@@ -391,8 +393,19 @@ struct Ds41EngramShardDesc {
     uint32_t dio_align  = 4096u;
 };
 
+static inline bool ds41_parse_bool_env(const char* name, bool default_val) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || !v[0]) return default_val;
+    if (strcmp(v, "0") == 0 || strcmp(v, "off") == 0 || strcmp(v, "OFF") == 0 ||
+        strcmp(v, "false") == 0 || strcmp(v, "FALSE") == 0 || strcmp(v, "no") == 0) {
+        return false;
+    }
+    return true;
+}
+
 struct Ds41EngramJobSpec {
     int            fmt           = 0; /* 1=packed4k, 2=safetensors_fp8, 3=raw_bf16 */
+    uint32_t       layer_shard_id = 0u; /* 0=L1, 1=L14 */
     uint64_t       total_rows    = 0;
     uint32_t       page_bytes    = 4096u;
     uint32_t       row_bytes     = 264u;
@@ -412,12 +425,22 @@ struct Ds41EngramJobSpec {
     uint32_t       tp_rank       = 0;
     uint32_t       tp_ws         = 1;
     uint8_t*       dst_buf       = nullptr; /* [M * 6336] packed OR [M * 12288] raw_bf16 */
-    bool           packed_layout = true;    /* true: [M, 6336] FP8+UE8M0; false: [M, 12288] BF16 */
+    uint8_t*       dst_fp8_raw   = nullptr; /* [M * 6144] packed FP8-E4M3 when raw_fp8_mode */
+    float*         dst_scales_raw = nullptr;/* [M * 24]   FP32 row scales when raw_fp8_mode */
+    bool           packed_layout = true;    /* true: [M, 6336] FP8+UE8M0; false: raw_bf16 */
+    bool           raw_fp8_mode  = false;   /* true: fmt==3 stages packed FP8+F32 scales */
+    bloodengine::spark::engram_fp8::BeEngramFp8LruCache* fp8_cache = nullptr;
+    bloodengine::spark::engram_fp8::BeNvmeKeepalive*     keepalive = nullptr;
 };
 
 struct Ds41EngramAsyncPool {
     static constexpr int    kNumWorkers    = 4;
     static constexpr size_t kWorkerSlabSz  = 2ULL * 1024ULL * 1024ULL; /* 2 MiB per worker = 8 MiB total */
+
+    struct MissRec {
+        size_t   slot;
+        uint64_t row_idx;
+    };
 
     struct Worker {
         std::thread   thr;
@@ -427,6 +450,7 @@ struct Ds41EngramAsyncPool {
         std::vector<SparkUringReadReq>  reqs;
         std::vector<int32_t>            res;
         std::vector<uint32_t>           copy_pidx;
+        std::vector<MissRec>            misses;
     };
 
     Worker                  workers[kNumWorkers]{};
@@ -440,6 +464,9 @@ struct Ds41EngramAsyncPool {
     bool                    job_inflight    = false;
     bool                    job_ok          = true;
     Ds41EngramJobSpec       cur_job{};
+
+    Ds41EngramAsyncPool() = default;
+    ~Ds41EngramAsyncPool() { destroy(); }
 
     static inline void push_aligned(
         std::vector<Ds41EngramPageCopy>& out, int fd, uint32_t align,
@@ -462,8 +489,15 @@ struct Ds41EngramAsyncPool {
 
     static bool run_worker_slice(Worker& wk, const Ds41EngramJobSpec& job, size_t s_lo, size_t s_hi) {
         if (s_lo >= s_hi) return true;
+        using bloodengine::spark::engram_fp8::BeEngramFp8LruCache;
+        using bloodengine::spark::engram_fp8::BeEngramScaleKind;
         constexpr size_t kPackedTokStride = static_cast<size_t>(kEngramInDim) + static_cast<size_t>(kEngramInDim >> 5); /* 6336 */
         constexpr size_t kRawRowBytes     = static_cast<size_t>(kEngramHeadDim) * sizeof(uint16_t);                    /* 512 */
+        constexpr uint32_t kPackedRow264  = static_cast<uint32_t>(kEngramHeadDim) + 8u;                                /* 264 */
+
+        const bool use_cache = (job.fp8_cache != nullptr && !job.fp8_cache->is_bypass_mode());
+        const bool raw_fp8   = (!job.packed_layout && job.raw_fp8_mode &&
+                                job.dst_fp8_raw != nullptr && job.dst_scales_raw != nullptr);
 
         /* Zero worker's disjoint output bytes so invalid/other-rank slots decode as exact 0.0f */
         for (size_t s = s_lo; s < s_hi; ++s) {
@@ -472,18 +506,24 @@ struct Ds41EngramAsyncPool {
             if (job.packed_layout) {
                 memset(job.dst_buf + m * kPackedTokStride + h * kEngramHeadDim, 0, kEngramHeadDim);
                 memset(job.dst_buf + m * kPackedTokStride + kEngramInDim + h * 8u, 0, 8u);
+            } else if (raw_fp8) {
+                memset(job.dst_fp8_raw + s * kEngramHeadDim, 0, kEngramHeadDim);
+                job.dst_scales_raw[s] = 0.0f;
             } else {
                 memset(job.dst_buf + s * kRawRowBytes, 0, kRawRowBytes);
             }
         }
 
         wk.copies.clear();
+        wk.misses.clear();
         wk.copies.reserve((s_hi - s_lo) * 3u);
+        wk.misses.reserve(s_hi - s_lo);
         uint32_t block_align = 4096u;
 
         if (job.fmt == 1) {
             /* PACKED4K_SHARD (264B rows inside 4096B pages) */
             block_align = (job.num_packed_shards > 0u) ? job.packed_shards[0].dio_align : 4096u;
+            const bool cache_p264 = use_cache && (job.fp8_cache->row_dim() == kPackedRow264);
             for (size_t s = s_lo; s < s_hi; ++s) {
                 const int64_t r = job.rows[s];
                 if (r < 0 || static_cast<uint64_t>(r) >= job.total_rows) continue;
@@ -493,12 +533,22 @@ struct Ds41EngramAsyncPool {
                 for (size_t pi = 0u; pi < job.num_packed_shards; ++pi) {
                     const auto& ps = job.packed_shards[pi];
                     if (ur >= ps.start_row && ur < ps.end_row) {
+                        const uint32_t dst_w = static_cast<uint32_t>(m * kPackedTokStride + h * kEngramHeadDim);
+                        const uint32_t dst_s = static_cast<uint32_t>(m * kPackedTokStride + kEngramInDim + h * 8u);
+                        if (cache_p264) {
+                            uint8_t row264[kPackedRow264];
+                            const uint64_t key = BeEngramFp8LruCache::make_row_key(job.layer_shard_id, ur);
+                            if (job.fp8_cache->lookup(key, row264, nullptr)) {
+                                memcpy(job.dst_buf + dst_w, row264,                   kEngramHeadDim);
+                                memcpy(job.dst_buf + dst_s, row264 + kEngramHeadDim, 8u);
+                                break;
+                            }
+                            wk.misses.push_back(MissRec{s, ur});
+                        }
                         const uint64_t lrow = ur - ps.start_row;
                         const uint64_t pidx = lrow / job.rows_per_page;
                         const uint64_t in_r = lrow % job.rows_per_page;
                         const uint64_t boff = pidx * job.page_bytes + in_r * job.row_bytes;
-                        const uint32_t dst_w = static_cast<uint32_t>(m * kPackedTokStride + h * kEngramHeadDim);
-                        const uint32_t dst_s = static_cast<uint32_t>(m * kPackedTokStride + kEngramInDim + h * 8u);
                         push_aligned(wk.copies, ps.fd, ps.dio_align, boff,        256u, dst_w);
                         push_aligned(wk.copies, ps.fd, ps.dio_align, boff + 256u, 8u,   dst_s);
                         break;
@@ -507,8 +557,9 @@ struct Ds41EngramAsyncPool {
             }
         } else if (job.fmt == 2) {
             /* SAFETENSORS_FP8 (256B weight + 8B UE8M0 scale -> 512B STATX_DIOALIGN!) */
-            const bool shard_tp = (job.tp_ws > 1u);
-            const int  s_fd_eff = (job.s_fd >= 0) ? job.s_fd : job.w_fd;
+            const bool shard_tp   = (job.tp_ws > 1u);
+            const int  s_fd_eff   = (job.s_fd >= 0) ? job.s_fd : job.w_fd;
+            const bool cache_p264 = use_cache && (job.fp8_cache->row_dim() == kPackedRow264);
             block_align = std::max<uint32_t>(job.w_dio_align, job.s_dio_align);
             for (size_t s = s_lo; s < s_hi; ++s) {
                 if (shard_tp && (static_cast<uint32_t>(s % job.tp_ws) != job.tp_rank)) continue;
@@ -519,17 +570,41 @@ struct Ds41EngramAsyncPool {
                 const size_t h = s - m * kEngramRowsPerTok;
                 const uint32_t dst_w = static_cast<uint32_t>(m * kPackedTokStride + h * kEngramHeadDim);
                 const uint32_t dst_s = static_cast<uint32_t>(m * kPackedTokStride + kEngramInDim + h * 8u);
+                if (cache_p264) {
+                    uint8_t row264[kPackedRow264];
+                    const uint64_t key = BeEngramFp8LruCache::make_row_key(job.layer_shard_id, ur);
+                    if (job.fp8_cache->lookup(key, row264, nullptr)) {
+                        memcpy(job.dst_buf + dst_w, row264,                   kEngramHeadDim);
+                        memcpy(job.dst_buf + dst_s, row264 + kEngramHeadDim, 8u);
+                        continue;
+                    }
+                    wk.misses.push_back(MissRec{s, ur});
+                }
                 push_aligned(wk.copies, job.w_fd,   block_align, job.w_data_off + ur * 256ULL, 256u, dst_w);
                 push_aligned(wk.copies, s_fd_eff,   block_align, job.s_data_off + ur * 8ULL,   8u,   dst_s);
             }
         } else if (job.fmt == 3) {
-            /* RAW_BF16 (512B rows) */
+            /* RAW_BF16 (512B rows; optional Wave 15C packed FP8 LRU cache + FP8 H2D staging) */
             block_align = job.raw_dio_align;
+            const bool cache_r256 = raw_fp8 && use_cache &&
+                                    (job.fp8_cache->row_dim() == static_cast<uint32_t>(kEngramHeadDim));
             for (size_t s = s_lo; s < s_hi; ++s) {
                 const int64_t r = job.rows[s];
                 if (r < 0 || static_cast<uint64_t>(r) >= job.total_rows) continue;
+                const uint64_t ur = static_cast<uint64_t>(r);
+                if (cache_r256) {
+                    const uint64_t key = BeEngramFp8LruCache::make_row_key(job.layer_shard_id, ur);
+                    float sc = 0.0f;
+                    if (job.fp8_cache->lookup(key, job.dst_fp8_raw + s * kEngramHeadDim, &sc)) {
+                        job.dst_scales_raw[s] = sc;
+                        continue;
+                    }
+                }
+                if (raw_fp8) {
+                    wk.misses.push_back(MissRec{s, ur});
+                }
                 push_aligned(wk.copies, job.raw_fd, block_align,
-                             static_cast<uint64_t>(r) * kRawRowBytes,
+                             ur * kRawRowBytes,
                              static_cast<uint32_t>(kRawRowBytes),
                              static_cast<uint32_t>(s * kRawRowBytes));
             }
@@ -584,6 +659,40 @@ struct Ds41EngramAsyncPool {
                 memcpy(job.dst_buf + cp.dst_off,
                        wk.slab + static_cast<size_t>(pslot) * block_align + cp.src_off,
                        cp.copy_len);
+            }
+        }
+
+        if (job.keepalive != nullptr) {
+            job.keepalive->notify_activity();
+        }
+
+        /* Populate Wave 15C packed FP8 LRU cache on misses (0-ULP verbatim 264B for fmt 1/2;
+         * BF16->FP8+F32 quantize+insert for fmt 3 raw_fp8_mode). */
+        if (job.packed_layout && use_cache && job.fp8_cache->row_dim() == kPackedRow264) {
+            for (const MissRec& mr : wk.misses) {
+                const size_t m = mr.slot / kEngramRowsPerTok;
+                const size_t h = mr.slot - m * kEngramRowsPerTok;
+                const uint32_t dst_w = static_cast<uint32_t>(m * kPackedTokStride + h * kEngramHeadDim);
+                const uint32_t dst_s = static_cast<uint32_t>(m * kPackedTokStride + kEngramInDim + h * 8u);
+                uint8_t row264[kPackedRow264];
+                memcpy(row264,                   job.dst_buf + dst_w, kEngramHeadDim);
+                memcpy(row264 + kEngramHeadDim, job.dst_buf + dst_s, 8u);
+                const uint64_t key = BeEngramFp8LruCache::make_row_key(job.layer_shard_id, mr.row_idx);
+                job.fp8_cache->insert_packed(key, row264, 1.0f);
+            }
+        } else if (raw_fp8) {
+            const bool cache_r256 = use_cache &&
+                                    (job.fp8_cache->row_dim() == static_cast<uint32_t>(kEngramHeadDim));
+            for (const MissRec& mr : wk.misses) {
+                const uint16_t* bf16_row = reinterpret_cast<const uint16_t*>(job.dst_buf + mr.slot * kRawRowBytes);
+                uint8_t* dst_fp8 = job.dst_fp8_raw + mr.slot * kEngramHeadDim;
+                if (cache_r256) {
+                    const uint64_t key = BeEngramFp8LruCache::make_row_key(job.layer_shard_id, mr.row_idx);
+                    job.dst_scales_raw[mr.slot] = job.fp8_cache->insert_from_bf16(key, bf16_row, dst_fp8);
+                } else {
+                    job.dst_scales_raw[mr.slot] = bloodengine::spark::engram_fp8::be_engram_quantize_row_bf16(
+                        bf16_row, static_cast<uint32_t>(kEngramHeadDim), BeEngramScaleKind::FP32, dst_fp8);
+                }
             }
         }
         return true;
@@ -679,6 +788,7 @@ struct Ds41EngramAsyncPool {
             workers[w].reqs.clear();
             workers[w].res.clear();
             workers[w].copy_pidx.clear();
+            workers[w].misses.clear();
         }
     }
 };
@@ -1137,6 +1247,604 @@ static __global__ __launch_bounds__(256, 4) void k_ds41_rt_engram_vram_gather(
         out[static_cast<size_t>(slot) * kEngramHeadDim + d] = v;
     }
     DS41_PDL_TAIL();
+}
+
+/* Wave 15C: Unpack [n_slots, 256] FP8-E4M3 + [n_slots] FP32 row scales -> [n_slots, 256] BF16.
+ * Grid: dim3(n_slots), Block: 64 (4 coalesced bytes/thread, zero SMEM, zero __half2, strict PDL). */
+static __global__ __launch_bounds__(64, 8) void k_ds41_rt_engram_fp8_rowscale_to_bf16(
+    const uint8_t* __restrict__ fp8_rows,   /* [n_slots, 256] */
+    const float*   __restrict__ row_scales, /* [n_slots] */
+    __nv_bfloat16* __restrict__ out_bf16,   /* [n_slots, 256] */
+    uint32_t n_slots)
+{
+    BE_PDL_ENTRY();
+    const uint32_t slot = blockIdx.x;
+    const uint32_t t    = threadIdx.x;
+    if (slot < n_slots && t < 64u) {
+        const float sc = __ldg(row_scales + slot);
+        const uint32_t pack4 = __ldg(
+            reinterpret_cast<const uint32_t*>(fp8_rows + static_cast<size_t>(slot) * kEngramHeadDim) + t);
+        const float2 p01 = bloodengine::spark::engram_fp8::dev_fp8_e4m3x2_to_f32x2(
+            static_cast<uint16_t>(pack4 & 0xFFFFu));
+        const float2 p23 = bloodengine::spark::engram_fp8::dev_fp8_e4m3x2_to_f32x2(
+            static_cast<uint16_t>(pack4 >> 16u));
+        uint2 out2;
+        out2.x = ds41_pack_bf16x2(__float2bfloat16(p01.x * sc), __float2bfloat16(p01.y * sc));
+        out2.y = ds41_pack_bf16x2(__float2bfloat16(p23.x * sc), __float2bfloat16(p23.y * sc));
+        reinterpret_cast<uint2*>(out_bf16 + static_cast<size_t>(slot) * kEngramHeadDim)[t] = out2;
+    }
+    __syncthreads();
+    BE_PDL_TAIL();
+}
+
+static __device__ __forceinline__ void ds41_rt_engram_accum_u32(
+    uint32_t hu, uint32_t ku, uint32_t qu, uint32_t wu,
+    float& h_sq, float& k_sq, float& dot)
+{
+    const float h0 = __uint_as_float(hu << 16);
+    const float h1 = __uint_as_float(hu & 0xffff0000u);
+    const float k0 = __uint_as_float(ku << 16);
+    const float k1 = __uint_as_float(ku & 0xffff0000u);
+    const float w0 = __uint_as_float(qu << 16)         * __uint_as_float(wu << 16);
+    const float w1 = __uint_as_float(qu & 0xffff0000u) * __uint_as_float(wu & 0xffff0000u);
+    h_sq = fmaf(h0, h0, fmaf(h1, h1, h_sq));
+    k_sq = fmaf(k0, k0, fmaf(k1, k1, k_sq));
+    dot  = fmaf(h0 * w0, k0, fmaf(h1 * w1, k1, dot));
+}
+
+static __device__ __forceinline__ void ds41_rt_engram_upd4(
+    uint4* dst4, int i, float gate,
+    float v0, float v1, float v2, float v3,
+    float v4, float v5, float v6, float v7)
+{
+    const uint4 hv = dst4[i];
+    uint4 ov;
+    ov.x = ds41_pack_bf16x2(
+        __float2bfloat16(fmaf(gate, v0, __uint_as_float(hv.x << 16))),
+        __float2bfloat16(fmaf(gate, v1, __uint_as_float(hv.x & 0xffff0000u))));
+    ov.y = ds41_pack_bf16x2(
+        __float2bfloat16(fmaf(gate, v2, __uint_as_float(hv.y << 16))),
+        __float2bfloat16(fmaf(gate, v3, __uint_as_float(hv.y & 0xffff0000u))));
+    ov.z = ds41_pack_bf16x2(
+        __float2bfloat16(fmaf(gate, v4, __uint_as_float(hv.z << 16))),
+        __float2bfloat16(fmaf(gate, v5, __uint_as_float(hv.z & 0xffff0000u))));
+    ov.w = ds41_pack_bf16x2(
+        __float2bfloat16(fmaf(gate, v6, __uint_as_float(hv.w << 16))),
+        __float2bfloat16(fmaf(gate, v7, __uint_as_float(hv.w & 0xffff0000u))));
+    dst4[i] = ov;
+}
+
+/* Wave 15C: Merged 384-Thread (4 streams x 3 warps) Single-CTA-Per-Token PDL DS4.1 Engram Gate
+ * + Residual Add. Exact DS4.1 FP64-RMS signed-sqrt-sigmoid math via `be_apply_gate_act`, 4x fewer
+ * CTAs, and 1x single-read of `val[m, 0..D-1]` shared across all 4 mHC streams (0 spills, 0 stack).
+ * Grid: dim3(M), Block: 384. */
+static __global__ __launch_bounds__(384, 2) void k_ds41_rt_engram_merged_4stream_gate_pdl(
+    const __nv_bfloat16* __restrict__ kv_proj, /* [M, 5, D] (k0..k3, val) */
+    __nv_bfloat16*       __restrict__ h4,      /* [M, 4, D] updated in-place */
+    const __nv_bfloat16* __restrict__ q_w,     /* [4, D] */
+    const __nv_bfloat16* __restrict__ k_w,     /* [4, D] */
+    const uint8_t*       __restrict__ is_img,  /* nullable [M]: nonzero => skip token */
+    int M, int D,
+    const Ds41GraphStepMeta* __restrict__ d_meta)
+{
+    BE_PDL_ENTRY();
+    __shared__ float s_red[4][3][3]; /* 144 B: 4 streams x 3 warps x {h_sq, k_sq, dot} */
+    __shared__ float s_gate[4];      /*  16 B: 4 stream gates */
+
+    const int m = static_cast<int>(blockIdx.x);
+    const bool skip_img = (m < M) && (is_img != nullptr) &&
+                          (d_meta == nullptr || d_meta->any_img != 0) && (is_img[m] != 0u);
+    if (m < M && D > 0 && !skip_img) {
+        const uint32_t tid   = threadIdx.x;        /* 0..383 */
+        const uint32_t s     = tid / 96u;          /* 0..3 */
+        const uint32_t ltid  = tid - s * 96u;      /* 0..95 */
+        const uint32_t lwarp = ltid >> 5u;         /* 0..2 */
+        const uint32_t lane  = ltid & 31u;         /* 0..31 */
+
+        __nv_bfloat16*       hm = h4      + static_cast<size_t>(m) * (static_cast<size_t>(kHcMult) * D);
+        const __nv_bfloat16* hs = hm      + static_cast<size_t>(s) * D;
+        const __nv_bfloat16* ks = kv_proj + (static_cast<size_t>(m) * 5u + s) * D;
+        const __nv_bfloat16* qw = q_w     + static_cast<size_t>(s) * D;
+        const __nv_bfloat16* kw = k_w     + static_cast<size_t>(s) * D;
+
+        float h_sq = 0.0f, k_sq = 0.0f, dot = 0.0f;
+        if ((D & 7) == 0) {
+            const int D8 = D >> 3;
+            const uint4* hs4 = reinterpret_cast<const uint4*>(hs);
+            const uint4* ks4 = reinterpret_cast<const uint4*>(ks);
+            const uint4* qw4 = reinterpret_cast<const uint4*>(qw);
+            const uint4* kw4 = reinterpret_cast<const uint4*>(kw);
+            for (int i = static_cast<int>(ltid); i < D8; i += 96) {
+                const uint4 hv = __ldg(hs4 + i);
+                const uint4 kv = __ldg(ks4 + i);
+                const uint4 qv = __ldg(qw4 + i);
+                const uint4 wv = __ldg(kw4 + i);
+                ds41_rt_engram_accum_u32(hv.x, kv.x, qv.x, wv.x, h_sq, k_sq, dot);
+                ds41_rt_engram_accum_u32(hv.y, kv.y, qv.y, wv.y, h_sq, k_sq, dot);
+                ds41_rt_engram_accum_u32(hv.z, kv.z, qv.z, wv.z, h_sq, k_sq, dot);
+                ds41_rt_engram_accum_u32(hv.w, kv.w, qv.w, wv.w, h_sq, k_sq, dot);
+            }
+        } else {
+            for (int d = static_cast<int>(ltid); d < D; d += 96) {
+                const float hv = __bfloat162float(__ldg(hs + d));
+                const float kv = __bfloat162float(__ldg(ks + d));
+                const float qv = __bfloat162float(__ldg(qw + d));
+                const float wv = __bfloat162float(__ldg(kw + d));
+                h_sq = fmaf(hv, hv, h_sq);
+                k_sq = fmaf(kv, kv, k_sq);
+                dot  = fmaf(hv * qv, kv * wv, dot);
+            }
+        }
+
+        h_sq = ds41_warp_sum_f32(h_sq);
+        k_sq = ds41_warp_sum_f32(k_sq);
+        dot  = ds41_warp_sum_f32(dot);
+        if (lane == 0u) {
+            s_red[s][lwarp][0] = h_sq;
+            s_red[s][lwarp][1] = k_sq;
+            s_red[s][lwarp][2] = dot;
+        }
+        __syncthreads();
+
+        if (tid < 4u) {
+            const float th = (s_red[tid][0][0] + s_red[tid][1][0]) + s_red[tid][2][0];
+            const float tk = (s_red[tid][0][1] + s_red[tid][1][1]) + s_red[tid][2][1];
+            const float td = (s_red[tid][0][2] + s_red[tid][1][2]) + s_red[tid][2][2];
+            const double inv_rms_h = 1.0 / sqrt(static_cast<double>(th) / static_cast<double>(D) + static_cast<double>(kRmsEps));
+            const double inv_rms_k = 1.0 / sqrt(static_cast<double>(tk) / static_cast<double>(D) + static_cast<double>(kRmsEps));
+            const double d_sc_d    = static_cast<double>(td) * (inv_rms_h * inv_rms_k) / sqrt(static_cast<double>(D));
+            s_gate[tid] = bloodengine::spark::engram_fp8::be_apply_gate_act(
+                static_cast<float>(d_sc_d),
+                bloodengine::spark::engram_fp8::BeEngramGateAct::SIGNED_SQRT_SIGMOID);
+        }
+        __syncthreads();
+
+        const float g0 = s_gate[0];
+        const float g1 = s_gate[1];
+        const float g2 = s_gate[2];
+        const float g3 = s_gate[3];
+        const __nv_bfloat16* val = kv_proj + (static_cast<size_t>(m) * 5u + 4u) * D;
+
+        if ((D & 7) == 0) {
+            const int D8 = D >> 3;
+            const uint4* val4 = reinterpret_cast<const uint4*>(val);
+            uint4* h0_4 = reinterpret_cast<uint4*>(hm + static_cast<size_t>(0) * D);
+            uint4* h1_4 = reinterpret_cast<uint4*>(hm + static_cast<size_t>(1) * D);
+            uint4* h2_4 = reinterpret_cast<uint4*>(hm + static_cast<size_t>(2) * D);
+            uint4* h3_4 = reinterpret_cast<uint4*>(hm + static_cast<size_t>(3) * D);
+            for (int i = static_cast<int>(tid); i < D8; i += 384) {
+                const uint4 vv = __ldg(val4 + i);
+                const float v0 = __uint_as_float(vv.x << 16);
+                const float v1 = __uint_as_float(vv.x & 0xffff0000u);
+                const float v2 = __uint_as_float(vv.y << 16);
+                const float v3 = __uint_as_float(vv.y & 0xffff0000u);
+                const float v4 = __uint_as_float(vv.z << 16);
+                const float v5 = __uint_as_float(vv.z & 0xffff0000u);
+                const float v6 = __uint_as_float(vv.w << 16);
+                const float v7 = __uint_as_float(vv.w & 0xffff0000u);
+                ds41_rt_engram_upd4(h0_4, i, g0, v0, v1, v2, v3, v4, v5, v6, v7);
+                ds41_rt_engram_upd4(h1_4, i, g1, v0, v1, v2, v3, v4, v5, v6, v7);
+                ds41_rt_engram_upd4(h2_4, i, g2, v0, v1, v2, v3, v4, v5, v6, v7);
+                ds41_rt_engram_upd4(h3_4, i, g3, v0, v1, v2, v3, v4, v5, v6, v7);
+            }
+        } else {
+            for (int d = static_cast<int>(tid); d < D; d += 384) {
+                const float vv = __bfloat162float(__ldg(val + d));
+                hm[static_cast<size_t>(0) * D + d] = __float2bfloat16(fmaf(g0, vv, __bfloat162float(hm[static_cast<size_t>(0) * D + d])));
+                hm[static_cast<size_t>(1) * D + d] = __float2bfloat16(fmaf(g1, vv, __bfloat162float(hm[static_cast<size_t>(1) * D + d])));
+                hm[static_cast<size_t>(2) * D + d] = __float2bfloat16(fmaf(g2, vv, __bfloat162float(hm[static_cast<size_t>(2) * D + d])));
+                hm[static_cast<size_t>(3) * D + d] = __float2bfloat16(fmaf(g3, vv, __bfloat162float(hm[static_cast<size_t>(3) * D + d])));
+            }
+        }
+    }
+    __syncthreads();
+    BE_PDL_TAIL();
+}
+
+/* Wave 15A: DS4.1 Ratio=2 / Ratio=1 KV Compressor -> FP32 Stage + Slot IDs + 68B FP4 Indexer Keys.
+ * Feeds directly into `bloodengine::spark::int4_mla_kv::launch_mla_wht_mse_int4_kv_write` (WHT-H128).
+ * Strict single-exit PDL, 0 spills, 0 stack, CUDA-Graph safe via `d_meta`. Grid: dim3(max_nout), Block: 256. */
+template <int RATIO>
+static __global__ __launch_bounds__(256, 4) void k_ds41_rt_kv_compress_stage_int4_f32(
+    const __nv_bfloat16* __restrict__ ckv_in,            /* [M, 512] */
+    const __nv_bfloat16* __restrict__ cgate_in,          /* [M, 512] (RATIO==2 only) */
+    const float*         __restrict__ carry_ckv,         /* nullable [512] */
+    const float*         __restrict__ carry_cgate,       /* nullable [512] */
+    const __nv_bfloat16* __restrict__ comp_norm,         /* [512] */
+    const __nv_bfloat16* __restrict__ idx_wk,            /* nullable [128, 512] */
+    const __nv_bfloat16* __restrict__ idx_k_norm,        /* nullable [128] */
+    const float*         __restrict__ yarn_inv_freq,     /* [32] */
+    float*               __restrict__ out_ckv_stage_f32, /* [max_nout, 512] */
+    int32_t*             __restrict__ out_slot_ids,      /* [max_nout] */
+    uint8_t*             __restrict__ out_ik_fp4,        /* nullable [cap, 68] pool base */
+    int comp_start, int has_carry, int n_out, int max_nout,
+    const Ds41GraphStepMeta* __restrict__ d_meta,
+    int kv_src_idx)
+{
+    BE_PDL_ENTRY();
+    __shared__ float s_kv[kHeadDim];
+    __shared__ float s_ik[kIndexHeadDim];
+    __shared__ float s_w[8];
+
+    const bool use_meta = (d_meta != nullptr && kv_src_idx >= 0);
+    const int eff_cs    = use_meta ? d_meta->kv_comp_start[kv_src_idx] : comp_start;
+    const int eff_hc    = use_meta ? d_meta->kv_in_carry[kv_src_idx]   : has_carry;
+    const int eff_nout  = use_meta ? d_meta->kv_n_out[kv_src_idx]      : n_out;
+    const int o         = static_cast<int>(blockIdx.x);
+    const int tid       = static_cast<int>(threadIdx.x);
+
+    if (o < max_nout && tid == 0) {
+        out_slot_ids[o] = (o < eff_nout) ? (eff_cs + o) : -1;
+    }
+
+    if (o < eff_nout) {
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+
+        float sq_kv = 0.0f;
+        if constexpr (RATIO == 2) {
+            for (int d = tid; d < kHeadDim; d += 256) {
+                float ka, sa, kb, sb;
+                if (eff_hc != 0 && o == 0) {
+                    ka = carry_ckv[d];
+                    sa = carry_cgate[d];
+                    kb = __bfloat162float(ckv_in[d]);
+                    sb = __bfloat162float(cgate_in[d]);
+                } else {
+                    const int ma = (eff_hc != 0) ? (2 * o - 1) : (2 * o);
+                    const int mb = ma + 1;
+                    ka = __bfloat162float(ckv_in[static_cast<size_t>(ma) * kHeadDim + d]);
+                    sa = __bfloat162float(cgate_in[static_cast<size_t>(ma) * kHeadDim + d]);
+                    kb = __bfloat162float(ckv_in[static_cast<size_t>(mb) * kHeadDim + d]);
+                    sb = __bfloat162float(cgate_in[static_cast<size_t>(mb) * kHeadDim + d]);
+                }
+                const float mx  = fmaxf(sa, sb);
+                const float ea  = expf(sa - mx);
+                const float eb  = expf(sb - mx);
+                const float inv = 1.0f / (ea + eb);
+                const float pooled = __bfloat162float(__float2bfloat16((ka * ea + kb * eb) * inv));
+                s_kv[d] = pooled;
+                sq_kv = fmaf(pooled, pooled, sq_kv);
+            }
+        } else {
+            (void)cgate_in;
+            (void)carry_ckv;
+            (void)carry_cgate;
+            (void)eff_hc;
+            const __nv_bfloat16* src = ckv_in + static_cast<size_t>(o) * kHeadDim;
+            for (int d = tid; d < kHeadDim; d += 256) {
+                const float v = __bfloat162float(src[d]);
+                s_kv[d] = v;
+                sq_kv = fmaf(v, v, sq_kv);
+            }
+        }
+
+        /* 1. RMSNorm(comp_norm, 1e-20f) */
+        sq_kv = ds41_warp_sum_f32(sq_kv);
+        if (lane == 0) s_w[warp] = sq_kv;
+        __syncthreads();
+        if (warp == 0) {
+            const float tot = ds41_warp_sum_f32((lane < 8) ? s_w[lane] : 0.0f);
+            if (lane == 0) s_w[0] = rsqrtf(tot / static_cast<float>(kHeadDim) + kRmsEps);
+        }
+        __syncthreads();
+        const float rsq_kv = s_w[0];
+        for (int d = tid; d < kHeadDim; d += 256) {
+            s_kv[d] = __bfloat162float(__float2bfloat16(
+                s_kv[d] * rsq_kv * __bfloat162float(__ldg(comp_norm + d))));
+        }
+        __syncthreads();
+
+        /* 2. Indexer Key projection from PRE-RoPE comp_latent */
+        const bool do_ik = (idx_wk != nullptr) && (out_ik_fp4 != nullptr);
+        if (do_ik) {
+            const int h_base = warp * 16;
+            for (int r = 0; r < 16; ++r) {
+                const int h = h_base + r;
+                const uint4* wp = reinterpret_cast<const uint4*>(
+                    idx_wk + static_cast<size_t>(h) * kHeadDim) + lane * 2;
+                const uint4 w0 = __ldg(wp + 0);
+                const uint4 w1 = __ldg(wp + 1);
+                const int d0 = lane * 16;
+                float acc = 0.0f;
+                acc = fmaf(s_kv[d0 +  0], __uint_as_float(w0.x << 16),         acc);
+                acc = fmaf(s_kv[d0 +  1], __uint_as_float(w0.x & 0xffff0000u), acc);
+                acc = fmaf(s_kv[d0 +  2], __uint_as_float(w0.y << 16),         acc);
+                acc = fmaf(s_kv[d0 +  3], __uint_as_float(w0.y & 0xffff0000u), acc);
+                acc = fmaf(s_kv[d0 +  4], __uint_as_float(w0.z << 16),         acc);
+                acc = fmaf(s_kv[d0 +  5], __uint_as_float(w0.z & 0xffff0000u), acc);
+                acc = fmaf(s_kv[d0 +  6], __uint_as_float(w0.w << 16),         acc);
+                acc = fmaf(s_kv[d0 +  7], __uint_as_float(w0.w & 0xffff0000u), acc);
+                acc = fmaf(s_kv[d0 +  8], __uint_as_float(w1.x << 16),         acc);
+                acc = fmaf(s_kv[d0 +  9], __uint_as_float(w1.x & 0xffff0000u), acc);
+                acc = fmaf(s_kv[d0 + 10], __uint_as_float(w1.y << 16),         acc);
+                acc = fmaf(s_kv[d0 + 11], __uint_as_float(w1.y & 0xffff0000u), acc);
+                acc = fmaf(s_kv[d0 + 12], __uint_as_float(w1.z << 16),         acc);
+                acc = fmaf(s_kv[d0 + 13], __uint_as_float(w1.z & 0xffff0000u), acc);
+                acc = fmaf(s_kv[d0 + 14], __uint_as_float(w1.w << 16),         acc);
+                acc = fmaf(s_kv[d0 + 15], __uint_as_float(w1.w & 0xffff0000u), acc);
+                acc = ds41_warp_sum_f32(acc);
+                if (lane == 0) {
+                    s_ik[h] = __bfloat162float(__float2bfloat16(acc));
+                }
+            }
+            __syncthreads();
+
+            if (idx_k_norm != nullptr) {
+                float sq_ik = (tid < kIndexHeadDim) ? (s_ik[tid] * s_ik[tid]) : 0.0f;
+                sq_ik = ds41_warp_sum_f32(sq_ik);
+                if (lane == 0) s_w[warp] = sq_ik;
+                __syncthreads();
+                if (warp == 0) {
+                    const float tot = ds41_warp_sum_f32((lane < 4) ? s_w[lane] : 0.0f);
+                    if (lane == 0) s_w[0] = rsqrtf(tot / static_cast<float>(kIndexHeadDim) + kRmsEps);
+                }
+                __syncthreads();
+                if (tid < kIndexHeadDim) {
+                    s_ik[tid] = __bfloat162float(__float2bfloat16(
+                        s_ik[tid] * s_w[0] * __bfloat162float(__ldg(idx_k_norm + tid))));
+                }
+                __syncthreads();
+            }
+        }
+
+        /* 3. Trailing-64 YaRN RoPE at rope_pos = (eff_cs + o) * RATIO */
+        const int dst_slot = eff_cs + o;
+        const int rope_pos = dst_slot * RATIO;
+        if (tid < kRopeHalfDim) {
+            const double ang = static_cast<double>(rope_pos) * static_cast<double>(yarn_inv_freq[tid]);
+            double sd = 0.0, cd = 0.0;
+            ds41_sincos_exact_nostack(ang, &sd, &cd);
+            const float cos_v = static_cast<float>(cd);
+            const float sin_v = static_cast<float>(sd);
+            {
+                const int j = (kHeadDim - kQkRopeHeadDim) + tid * 2;
+                const float a = s_kv[j], b = s_kv[j + 1];
+                s_kv[j]     = a * cos_v - b * sin_v;
+                s_kv[j + 1] = a * sin_v + b * cos_v;
+            }
+            if (do_ik) {
+                const int j = (kIndexHeadDim - kQkRopeHeadDim) + tid * 2;
+                const float a = s_ik[j], b = s_ik[j + 1];
+                s_ik[j]     = a * cos_v - b * sin_v;
+                s_ik[j + 1] = a * sin_v + b * cos_v;
+            }
+        }
+        __syncthreads();
+
+        /* 4. Emit staged FP32 compressed latent for `launch_mla_wht_mse_int4_kv_write` */
+        float* dst_f32 = out_ckv_stage_f32 + static_cast<size_t>(o) * kHeadDim;
+        dst_f32[tid]       = s_kv[tid];
+        dst_f32[tid + 256] = s_kv[tid + 256];
+
+        /* 5. Emit 68B FP4 E2M1 + UE8M0 indexer key at pool slot `dst_slot` */
+        if (do_ik && tid >= 32 && tid < 36) {
+            uint8_t* ik_dst = out_ik_fp4 + static_cast<size_t>(dst_slot) * kIndexKeyBytes;
+            const int g = tid - 32;
+            float amax = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(s_ik[g * 32 + i]));
+            const uint8_t sc_u8 = ds41_ceil_pow2_u8(fmaxf(amax, 6e-38f) * (1.0f / 6.0f));
+            const float   inv_s = __uint_as_float(static_cast<uint32_t>(254u - sc_u8) << 23);
+            ik_dst[64 + g] = sc_u8;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const uint32_t lo = ds41_e2m1_encode(fminf(fmaxf(s_ik[g * 32 + i * 2 + 0] * inv_s, -6.0f), 6.0f));
+                const uint32_t hi = ds41_e2m1_encode(fminf(fmaxf(s_ik[g * 32 + i * 2 + 1] * inv_s, -6.0f), 6.0f));
+                ik_dst[g * 16 + i] = static_cast<uint8_t>(lo | (hi << 4));
+            }
+        }
+    }
+    __syncthreads();
+    BE_PDL_TAIL();
+}
+
+/* Wave 15A: Exact Joint SWA-128 + Virtual `attn_sink` + Compressed INT4 MLA Log-Sum-Exp Merge
+ * + Fused Inverse Trailing-64 RoPE (-sin). Combines `launch_mla_int4_splitkv`'s normalized
+ * output `comp_o_f32` and per-split `(split_m, split_l)` with lossless BF16 SWA-128 and virtual
+ * zero-V sink in a single exact unified softmax!
+ * Grid: dim3(H_loc, chunk_M), Block: 256. Strict single-exit PDL, 0 spills, 0 stack, Law-7 0-ULP! */
+static __global__ __launch_bounds__(256, 4) void k_ds41_rt_int4_joint_swa_merge_invrope(
+    const __nv_bfloat16* __restrict__ q_bf16,      /* [batch_M, H_loc, 512] */
+    const __nv_bfloat16* __restrict__ kv_swa,      /* [128, 512] ring */
+    const __nv_bfloat16* __restrict__ kv_swa_cur,  /* [batch_M, 512] current batch K=V */
+    const float*         __restrict__ attn_sink,   /* [H_loc] */
+    const float*         __restrict__ inv_freq,    /* nullable [32] */
+    const float*         __restrict__ comp_o_f32,  /* [chunk_M, H_loc, 512] */
+    const float*         __restrict__ split_m,     /* [chunk_M, H_loc, n_splits] */
+    const float*         __restrict__ split_l,     /* [chunk_M, H_loc, n_splits] */
+    __nv_bfloat16*       __restrict__ out_bf16,    /* [batch_M, H_loc, 512] */
+    int batch_start_pos, int batch_M, int m_offset, int chunk_M, int H_loc, int n_splits,
+    const Ds41GraphStepMeta* __restrict__ d_meta)
+{
+    BE_PDL_ENTRY();
+    constexpr int BK = 16;
+    union alignas(16) SwaBuf {
+        __nv_bfloat16 k[BK][kHeadDim]; /* 16,384 B */
+        float         out[kHeadDim];   /*  2,048 B (reused in epilogue) */
+    };
+    __shared__ SwaBuf  s_buf;
+    __shared__ float   s_wsum[BK][8];  /*    512 B */
+    __shared__ float   s_w[BK];        /*     64 B */
+    __shared__ uint8_t s_valid[BK];    /*     16 B */
+    __shared__ float   s_alpha;
+    __shared__ float   s_mmax;
+    __shared__ float   s_lsum;
+    __shared__ float   s_swa_scale;
+    __shared__ float   s_comp_scale;
+
+    const int h     = static_cast<int>(blockIdx.x);
+    const int m_loc = static_cast<int>(blockIdx.y);
+    if (h < H_loc && m_loc < chunk_M) {
+        const int tid      = static_cast<int>(threadIdx.x);
+        const int warp     = tid >> 5;
+        const int lane     = tid & 31;
+        const int eff_sp   = (d_meta != nullptr) ? d_meta->start_pos : batch_start_pos;
+        const int m_global = m_offset + m_loc;
+        const int q_pos    = eff_sp + m_global;
+
+        const __nv_bfloat16* q_mh = q_bf16 + (static_cast<size_t>(m_global) * H_loc + h) * kHeadDim;
+        const float q0 = __bfloat162float(__ldg(q_mh + tid));
+        const float q1 = __bfloat162float(__ldg(q_mh + tid + 256));
+
+        float o0 = 0.0f;
+        float o1 = 0.0f;
+        if (tid == 0) {
+            s_mmax = attn_sink[h];
+            s_lsum = 1.0f;
+        }
+        __syncthreads();
+
+        /* 1. SWA-128 window [max(0, q_pos - 127) .. q_pos] + virtual zero-V sink */
+        if (kv_swa != nullptr && q_pos >= 0) {
+            const int win_lo  = (q_pos >= kSwaWindow) ? (q_pos - kSwaWindow + 1) : 0;
+            const int win_cnt = q_pos - win_lo + 1;
+            for (int wb = 0; wb < win_cnt; wb += BK) {
+                if (tid < BK) s_valid[tid] = (wb + tid < win_cnt) ? 1u : 0u;
+                #pragma unroll
+                for (int k = 0; k < BK; ++k) {
+                    if (wb + k < win_cnt) {
+                        const int kp = win_lo + wb + k;
+                        const __nv_bfloat16* src =
+                            (kv_swa_cur != nullptr && kp >= eff_sp && kp < eff_sp + batch_M)
+                                ? (kv_swa_cur + static_cast<size_t>(kp - eff_sp) * kHeadDim)
+                                : (kv_swa + static_cast<size_t>(kp & (kSwaWindow - 1)) * kHeadDim);
+                        s_buf.k[k][tid]       = __ldg(src + tid);
+                        s_buf.k[k][tid + 256] = __ldg(src + tid + 256);
+                    }
+                }
+                __syncthreads();
+
+                #pragma unroll
+                for (int k = 0; k < BK; ++k) {
+                    if (s_valid[k] != 0u) {
+                        const float k0 = __bfloat162float(s_buf.k[k][tid]);
+                        const float k1 = __bfloat162float(s_buf.k[k][tid + 256]);
+                        const float p  = ds41_warp_sum_f32(fmaf(q0, k0, q1 * k1));
+                        if (lane == 0) s_wsum[k][warp] = p;
+                    }
+                }
+                __syncthreads();
+
+                if (warp == 0) {
+                    float sc = -3.4e38f;
+                    const bool vld = (lane < BK) && (s_valid[lane] != 0u);
+                    if (vld) {
+                        const float dot =
+                            ((s_wsum[lane][0] + s_wsum[lane][1]) + (s_wsum[lane][2] + s_wsum[lane][3])) +
+                            ((s_wsum[lane][4] + s_wsum[lane][5]) + (s_wsum[lane][6] + s_wsum[lane][7]));
+                        sc = dot * kSmScale;
+                    }
+                    const float prev_max = s_mmax;
+                    float nm = fmaxf(prev_max, sc);
+                    nm = fmaxf(nm, __shfl_xor_sync(0xffffffffu, nm, 8));
+                    nm = fmaxf(nm, __shfl_xor_sync(0xffffffffu, nm, 4));
+                    nm = fmaxf(nm, __shfl_xor_sync(0xffffffffu, nm, 2));
+                    nm = fmaxf(nm, __shfl_xor_sync(0xffffffffu, nm, 1));
+
+                    const float w = vld ? expf(sc - nm) : 0.0f;
+                    if (lane < BK) s_w[lane] = w;
+                    float se = (lane < BK) ? w : 0.0f;
+                    se += __shfl_xor_sync(0xffffffffu, se, 8);
+                    se += __shfl_xor_sync(0xffffffffu, se, 4);
+                    se += __shfl_xor_sync(0xffffffffu, se, 2);
+                    se += __shfl_xor_sync(0xffffffffu, se, 1);
+                    if (lane == 0) {
+                        const float al = expf(prev_max - nm);
+                        s_alpha = al;
+                        s_mmax  = nm;
+                        s_lsum  = fmaf(s_lsum, al, se);
+                    }
+                }
+                __syncthreads();
+
+                const float al = s_alpha;
+                o0 *= al;
+                o1 *= al;
+                #pragma unroll
+                for (int k = 0; k < BK; ++k) {
+                    if (s_valid[k] != 0u) {
+                        const float wk = s_w[k];
+                        o0 = fmaf(wk, __bfloat162float(s_buf.k[k][tid]),       o0);
+                        o1 = fmaf(wk, __bfloat162float(s_buf.k[k][tid + 256]), o1);
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
+        /* 2. Exact Log-Sum-Exp merge with Wave 15A INT4 compressed Top-512 split-KV stats */
+        const size_t mh_chunk = static_cast<size_t>(m_loc) * H_loc + h;
+        const size_t sp_base  = mh_chunk * n_splits;
+        if (tid == 0) {
+            float m_comp   = -3.402823466e+38f;
+            bool  has_comp = false;
+            for (int sp = 0; sp < n_splits; ++sp) {
+                if (split_l[sp_base + sp] > 0.0f) {
+                    const float ms = split_m[sp_base + sp];
+                    m_comp   = has_comp ? fmaxf(m_comp, ms) : ms;
+                    has_comp = true;
+                }
+            }
+            float l_comp = 0.0f;
+            if (has_comp) {
+                for (int sp = 0; sp < n_splits; ++sp) {
+                    const float ls = split_l[sp_base + sp];
+                    if (ls > 0.0f) {
+                        l_comp = fmaf(ls, expf(split_m[sp_base + sp] - m_comp), l_comp);
+                    }
+                }
+            }
+            if (has_comp && l_comp > 0.0f) {
+                const float m_all  = fmaxf(s_mmax, m_comp);
+                const float a_swa  = expf(s_mmax - m_all);
+                const float a_comp = expf(m_comp - m_all);
+                const float w_comp = l_comp * a_comp;
+                const float l_all  = fmaf(s_lsum, a_swa, w_comp);
+                const float inv_l  = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+                s_swa_scale  = a_swa * inv_l;
+                s_comp_scale = w_comp * inv_l;
+            } else {
+                const float inv_l = (s_lsum > 0.0f) ? (1.0f / s_lsum) : 0.0f;
+                s_swa_scale  = inv_l;
+                s_comp_scale = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        const float* comp_o = comp_o_f32 + mh_chunk * kHeadDim;
+        float r0 = o0 * s_swa_scale;
+        float r1 = o1 * s_swa_scale;
+        if (s_comp_scale > 0.0f) {
+            r0 = fmaf(s_comp_scale, __ldg(comp_o + tid),       r0);
+            r1 = fmaf(s_comp_scale, __ldg(comp_o + tid + 256), r1);
+        }
+
+        /* 3. Fused exact inverse trailing-64 RoPE (-sin) on dims [448..511] */
+        s_buf.out[tid]       = r0;
+        s_buf.out[tid + 256] = r1;
+        __syncthreads();
+
+        if (inv_freq != nullptr && tid < kRopeHalfDim) {
+            const double ang = static_cast<double>(q_pos) * static_cast<double>(inv_freq[tid]);
+            double sd = 0.0, cd = 0.0;
+            ds41_sincos_exact_nostack(ang, &sd, &cd);
+            const float cos_v = static_cast<float>(cd);
+            const float sin_v = -static_cast<float>(sd); /* inverse RoPE (-sin) */
+            const int   j     = (kHeadDim - kQkRopeHeadDim) + tid * 2;
+            const float a     = s_buf.out[j];
+            const float b     = s_buf.out[j + 1];
+            s_buf.out[j]     = a * cos_v - b * sin_v;
+            s_buf.out[j + 1] = a * sin_v + b * cos_v;
+        }
+        __syncthreads();
+
+        __nv_bfloat16* omh = out_bf16 + (static_cast<size_t>(m_global) * H_loc + h) * kHeadDim;
+        omh[tid]       = __float2bfloat16(s_buf.out[tid]);
+        omh[tid + 256] = __float2bfloat16(s_buf.out[tid + 256]);
+    }
+    __syncthreads();
+    BE_PDL_TAIL();
 }
 
 /* ============================================================================
@@ -1884,11 +2592,12 @@ struct Ds41Runtime {
         __nv_bfloat16* d_idx_wk_bf16     = nullptr; /* [128, 512] */
         __nv_bfloat16* d_idx_k_norm_bf16 = nullptr; /* [128] */
 
-        /* Compressed KV & Indexer Key pools (either BF16 or compact FP4) */
-        __nv_bfloat16* d_kv_bf16 = nullptr; /* [cap, 512] */
-        uint8_t*       d_kv_fp4  = nullptr; /* [cap, 288] */
-        __nv_bfloat16* d_ik_bf16 = nullptr; /* [cap, 128] */
-        uint8_t*       d_ik_fp4  = nullptr; /* [cap, 68] */
+        /* Compressed KV & Indexer Key pools (BF16, compact FP4, or Wave 15A WHT+MSE INT4) */
+        __nv_bfloat16*                                  d_kv_bf16 = nullptr; /* [cap, 512] = 1024 B/row */
+        uint8_t*                                        d_kv_fp4  = nullptr; /* [cap, 288] =  288 B/row */
+        bloodengine::spark::int4_mla_kv::MlaInt4CkvRow* d_kv_int4 = nullptr; /* [cap]      =  288 B/row */
+        __nv_bfloat16*                                  d_ik_bf16 = nullptr; /* [cap, 128] =  256 B/row */
+        uint8_t*                                        d_ik_fp4  = nullptr; /* [cap, 68]  =   68 B/row */
 
         /* Ratio=2 odd-token carry buffer */
         float*   d_carry_ckv   = nullptr; /* [512] */
@@ -1973,6 +2682,10 @@ struct Ds41Runtime {
     };
 
     struct EngramLayer {
+        EngramLayer() = default;
+        EngramLayer(const EngramLayer&) = delete;
+        EngramLayer& operator=(const EngramLayer&) = delete;
+
         int            layer_id   = 0;
         EngramFormat   fmt        = ENGRAM_FMT_NONE;
         int64_t        mults[4]{};
@@ -2005,6 +2718,8 @@ struct Ds41Runtime {
         uint64_t       file_bytes  = 0;
         uint64_t       total_rows  = 0;
         __nv_bfloat16* d_table_vram = nullptr; /* optional resident VRAM table (raw BF16) */
+        /* Wave 15C bounded packed FP8 LRU cache (SSD mode only; bypass when ceiling == 0) */
+        bloodengine::spark::engram_fp8::BeEngramFp8LruCache fp8_cache{};
     };
 
     /* CUDA Graph Keys & Bundles (3-Subgraph for SSD Engram; 1-Graph for VRAM/No-Engram) */
@@ -2095,8 +2810,9 @@ struct Ds41Runtime {
     uint32_t max_seq_len  = 2048;
     float    rms_eps      = bloodengine::spark::ds41::kRmsEps;
     float    routed_scale = bloodengine::spark::ds41::kRoutedScale;
-    bool     use_bf16_kv  = false;
-    bool     loaded       = false;
+    bool     use_bf16_kv     = false;
+    bool     use_int4_mla_kv = false; /* Wave 15A WHT-H128 + MSE INT4 MLA KV (BE_MLA_KV_INT4=1 / --kv tq4) */
+    bool     loaded          = false;
     bool     use_ds41_graphs    = true;
     bool     graph_in_prof      = false;
     bool     mq64_smem_set      = false;
@@ -2113,9 +2829,10 @@ struct Ds41Runtime {
     KvPool             kv_pools[bloodengine::spark::ds41::kNumKvSources]{};
     std::vector<Layer> layers{};
 
-    /* Engram Conditional Memory (L=1, 14) with 4-worker 512B Async io_uring Pool */
+    /* Engram Conditional Memory (L=1, 14) with 4-worker 512B Async io_uring Pool + Wave 15C FP8 Cache & Keepalive */
     bool                 engram_active    = false;
     bool                 engram_vram_mode = false;
+    bool                 engram_fused_fp8 = false;
     std::vector<int32_t> engram_token_map{};
     int64_t              engram_pad_id    = bloodengine::spark::ds41::kEngramPadTokenId;
     int32_t              engram_hist_prev3[3]{
@@ -2124,12 +2841,15 @@ struct Ds41Runtime {
         bloodengine::spark::ds41::kEngramPadTokenId
     };
     bloodengine::spark::ds41_rt::Ds41EngramAsyncPool engram_pool{};
-    EngramLayer engram_layers[bloodengine::spark::ds41::kNumEngramLayers]{};
+    bloodengine::spark::engram_fp8::BeNvmeKeepalive  engram_keepalive{};
+    EngramLayer engram_layers[bloodengine::spark::ds41::kNumEngramLayers];
 
     /* Pinned Host Staging & Sync Events for Zero-Stall Async Engram + CUDA Graph Launch */
     uint32_t       eng_pin_m_cap       = 0;
     uint8_t*       h_eng_packed_pin[2]{nullptr, nullptr}; /* [M, 6336] */
     uint16_t*      h_eng_bf16_pin[2]{nullptr, nullptr};   /* [M, 6144] */
+    uint8_t*       h_eng_fp8_pin[2]{nullptr, nullptr};    /* [M * 24, 256] Wave 15C raw_bf16 FP8 staging */
+    float*         h_eng_scales_pin[2]{nullptr, nullptr}; /* [M * 24]      Wave 15C raw_bf16 FP32 scales */
     int64_t*       h_eng_rows_pin[2]{nullptr, nullptr};   /* [M, 24] */
     cudaEvent_t    ev_eng_h2d_done[2]{nullptr, nullptr};
     bool           eng_h2d_pending[2]{false, false};
@@ -2201,13 +2921,28 @@ struct Ds41Runtime {
     float*   d_wo_a_grp_x_f32 = nullptr; /* [M_cap, o_group_in] */
     float*   d_wo_a_grp_y_f32 = nullptr; /* [M_cap, o_lora] */
 
-    uint32_t       eng_m_cap     = 0;
+    uint32_t       eng_m_cap        = 0;
     int64_t*       d_eng_rows[2]{nullptr, nullptr}; /* [M_cap, 24] per Engram layer (VRAM 1-Graph safe!) */
-    uint8_t*       d_eng_packed  = nullptr;         /* [M_cap, 6336] direct packed FP8+UE8M0 */
-    __nv_bfloat16* d_eng_in_bf16 = nullptr;         /* [M_cap, 6144] */
-    float*         d_eng_in_f32  = nullptr;         /* [M_cap, 6144] */
-    float*         d_eng_kv_f32  = nullptr;         /* [M_cap, 25600] */
-    __nv_bfloat16* d_eng_kv_bf16 = nullptr;         /* [M_cap, 25600] */
+    uint8_t*       d_eng_packed     = nullptr;      /* [M_cap, 6336] direct packed FP8+UE8M0 */
+    uint8_t*       d_eng_fp8_raw    = nullptr;      /* [M_cap * 24, 256] Wave 15C raw_bf16 FP8 staging */
+    float*         d_eng_scales_raw = nullptr;      /* [M_cap * 24]      Wave 15C raw_bf16 FP32 scales */
+    __nv_bfloat16* d_eng_in_bf16    = nullptr;      /* [M_cap, 6144] */
+    float*         d_eng_in_f32     = nullptr;      /* [M_cap, 6144] */
+    float*         d_eng_kv_f32     = nullptr;      /* [M_cap, 25600] */
+    __nv_bfloat16* d_eng_kv_bf16    = nullptr;      /* [M_cap, 25600] */
+
+    /* Wave 15A WHT-H128 + MSE INT4 MLA KV Scratch (allocated only when use_int4_mla_kv) */
+    static constexpr uint32_t kInt4MlaChunkM = 16u;
+    static constexpr uint32_t kInt4MlaSplits = 8u;
+    uint32_t int4_mla_m_cap       = 0;
+    bool     int4_mla_sdpa_alloc  = false;
+    float*   d_int4_ckv_stage_f32 = nullptr; /* [int4_mla_m_cap, 512] */
+    int32_t* d_int4_slot_ids      = nullptr; /* [int4_mla_m_cap] */
+    float*   d_int4_q_f32         = nullptr; /* [kInt4MlaChunkM, H_loc, 512] */
+    float*   d_int4_o_f32         = nullptr; /* [kInt4MlaChunkM, H_loc, 512] */
+    float*   d_int4_split_o       = nullptr; /* [kInt4MlaChunkM, H_loc, kInt4MlaSplits, 512] */
+    float*   d_int4_split_m       = nullptr; /* [kInt4MlaChunkM, H_loc, kInt4MlaSplits] */
+    float*   d_int4_split_l       = nullptr; /* [kInt4MlaChunkM, H_loc, kInt4MlaSplits] */
 
     uint32_t is_img_m_cap = 0;
     uint8_t* d_is_img     = nullptr; /* [M_cap] */
@@ -2487,28 +3222,34 @@ struct Ds41Runtime {
             for (int i = 0; i < 2; ++i) {
                 if (d_eng_rows[i]) { cudaFree(d_eng_rows[i]); d_eng_rows[i] = nullptr; }
             }
-            if (d_eng_packed)  { cudaFree(d_eng_packed);  d_eng_packed  = nullptr; }
-            if (d_eng_in_bf16) { cudaFree(d_eng_in_bf16); d_eng_in_bf16 = nullptr; }
-            if (d_eng_in_f32)  { cudaFree(d_eng_in_f32);  d_eng_in_f32  = nullptr; }
-            if (d_eng_kv_f32)  { cudaFree(d_eng_kv_f32);  d_eng_kv_f32  = nullptr; }
-            if (d_eng_kv_bf16) { cudaFree(d_eng_kv_bf16); d_eng_kv_bf16 = nullptr; }
+            if (d_eng_packed)     { cudaFree(d_eng_packed);     d_eng_packed     = nullptr; }
+            if (d_eng_fp8_raw)    { cudaFree(d_eng_fp8_raw);    d_eng_fp8_raw    = nullptr; }
+            if (d_eng_scales_raw) { cudaFree(d_eng_scales_raw); d_eng_scales_raw = nullptr; }
+            if (d_eng_in_bf16)    { cudaFree(d_eng_in_bf16);    d_eng_in_bf16    = nullptr; }
+            if (d_eng_in_f32)     { cudaFree(d_eng_in_f32);     d_eng_in_f32     = nullptr; }
+            if (d_eng_kv_f32)     { cudaFree(d_eng_kv_f32);     d_eng_kv_f32     = nullptr; }
+            if (d_eng_kv_bf16)    { cudaFree(d_eng_kv_bf16);    d_eng_kv_bf16    = nullptr; }
             eng_m_cap = 0;
             const size_t kv_out = static_cast<size_t>(5u) * hidden_size;
-            if (cudaMalloc(&d_eng_rows[0], static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramRowsPerTok * sizeof(int64_t)) != cudaSuccess ||
-                cudaMalloc(&d_eng_rows[1], static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramRowsPerTok * sizeof(int64_t)) != cudaSuccess ||
-                cudaMalloc(&d_eng_packed,  static_cast<size_t>(m_pad) * kPackedTokStride) != cudaSuccess ||
-                cudaMalloc(&d_eng_in_bf16, static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramInDim * sizeof(__nv_bfloat16)) != cudaSuccess ||
-                cudaMalloc(&d_eng_in_f32,  static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramInDim * sizeof(float)) != cudaSuccess ||
-                cudaMalloc(&d_eng_kv_f32,  static_cast<size_t>(m_pad) * kv_out * sizeof(float)) != cudaSuccess ||
-                cudaMalloc(&d_eng_kv_bf16, static_cast<size_t>(m_pad) * kv_out * sizeof(__nv_bfloat16)) != cudaSuccess) {
+            if (cudaMalloc(&d_eng_rows[0],    static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramRowsPerTok * sizeof(int64_t)) != cudaSuccess ||
+                cudaMalloc(&d_eng_rows[1],    static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramRowsPerTok * sizeof(int64_t)) != cudaSuccess ||
+                cudaMalloc(&d_eng_packed,     static_cast<size_t>(m_pad) * kPackedTokStride) != cudaSuccess ||
+                cudaMalloc(&d_eng_fp8_raw,    static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramInDim) != cudaSuccess ||
+                cudaMalloc(&d_eng_scales_raw, static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramRowsPerTok * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_eng_in_bf16,    static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramInDim * sizeof(__nv_bfloat16)) != cudaSuccess ||
+                cudaMalloc(&d_eng_in_f32,     static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramInDim * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_eng_kv_f32,     static_cast<size_t>(m_pad) * kv_out * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_eng_kv_bf16,    static_cast<size_t>(m_pad) * kv_out * sizeof(__nv_bfloat16)) != cudaSuccess) {
                 for (int i = 0; i < 2; ++i) {
                     if (d_eng_rows[i]) { cudaFree(d_eng_rows[i]); d_eng_rows[i] = nullptr; }
                 }
-                if (d_eng_packed)  { cudaFree(d_eng_packed);  d_eng_packed  = nullptr; }
-                if (d_eng_in_bf16) { cudaFree(d_eng_in_bf16); d_eng_in_bf16 = nullptr; }
-                if (d_eng_in_f32)  { cudaFree(d_eng_in_f32);  d_eng_in_f32  = nullptr; }
-                if (d_eng_kv_f32)  { cudaFree(d_eng_kv_f32);  d_eng_kv_f32  = nullptr; }
-                if (d_eng_kv_bf16) { cudaFree(d_eng_kv_bf16); d_eng_kv_bf16 = nullptr; }
+                if (d_eng_packed)     { cudaFree(d_eng_packed);     d_eng_packed     = nullptr; }
+                if (d_eng_fp8_raw)    { cudaFree(d_eng_fp8_raw);    d_eng_fp8_raw    = nullptr; }
+                if (d_eng_scales_raw) { cudaFree(d_eng_scales_raw); d_eng_scales_raw = nullptr; }
+                if (d_eng_in_bf16)    { cudaFree(d_eng_in_bf16);    d_eng_in_bf16    = nullptr; }
+                if (d_eng_in_f32)     { cudaFree(d_eng_in_f32);     d_eng_in_f32     = nullptr; }
+                if (d_eng_kv_f32)     { cudaFree(d_eng_kv_f32);     d_eng_kv_f32     = nullptr; }
+                if (d_eng_kv_bf16)    { cudaFree(d_eng_kv_bf16);    d_eng_kv_bf16    = nullptr; }
                 return false;
             }
             eng_m_cap = m_pad;
@@ -2522,13 +3263,24 @@ struct Ds41Runtime {
                 }
                 if (h_eng_packed_pin[i]) { cudaFreeHost(h_eng_packed_pin[i]); h_eng_packed_pin[i] = nullptr; }
                 if (h_eng_bf16_pin[i])   { cudaFreeHost(h_eng_bf16_pin[i]);   h_eng_bf16_pin[i]   = nullptr; }
+                if (h_eng_fp8_pin[i])    { cudaFreeHost(h_eng_fp8_pin[i]);    h_eng_fp8_pin[i]    = nullptr; }
+                if (h_eng_scales_pin[i]) { cudaFreeHost(h_eng_scales_pin[i]); h_eng_scales_pin[i] = nullptr; }
                 if (h_eng_rows_pin[i])   { cudaFreeHost(h_eng_rows_pin[i]);   h_eng_rows_pin[i]   = nullptr; }
             }
             eng_pin_m_cap = 0;
             for (int i = 0; i < 2; ++i) {
                 if (cudaHostAlloc(&h_eng_packed_pin[i], static_cast<size_t>(m_pad) * kPackedTokStride, cudaHostAllocDefault) != cudaSuccess ||
                     cudaHostAlloc(&h_eng_bf16_pin[i],   static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramInDim * sizeof(uint16_t), cudaHostAllocDefault) != cudaSuccess ||
+                    cudaHostAlloc(&h_eng_fp8_pin[i],    static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramInDim, cudaHostAllocDefault) != cudaSuccess ||
+                    cudaHostAlloc(&h_eng_scales_pin[i], static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramRowsPerTok * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
                     cudaHostAlloc(&h_eng_rows_pin[i],   static_cast<size_t>(m_pad) * bloodengine::spark::ds41::kEngramRowsPerTok * sizeof(int64_t), cudaHostAllocDefault) != cudaSuccess) {
+                    for (int j = 0; j < 2; ++j) {
+                        if (h_eng_packed_pin[j]) { cudaFreeHost(h_eng_packed_pin[j]); h_eng_packed_pin[j] = nullptr; }
+                        if (h_eng_bf16_pin[j])   { cudaFreeHost(h_eng_bf16_pin[j]);   h_eng_bf16_pin[j]   = nullptr; }
+                        if (h_eng_fp8_pin[j])    { cudaFreeHost(h_eng_fp8_pin[j]);    h_eng_fp8_pin[j]    = nullptr; }
+                        if (h_eng_scales_pin[j]) { cudaFreeHost(h_eng_scales_pin[j]); h_eng_scales_pin[j] = nullptr; }
+                        if (h_eng_rows_pin[j])   { cudaFreeHost(h_eng_rows_pin[j]);   h_eng_rows_pin[j]   = nullptr; }
+                    }
                     return false;
                 }
                 if (!ev_eng_h2d_done[i]) {
@@ -2536,6 +3288,45 @@ struct Ds41Runtime {
                 }
             }
             eng_pin_m_cap = m_pad;
+        }
+        return true;
+    }
+
+    bool ensure_int4_mla_scratch(uint32_t M) {
+        using namespace bloodengine::spark::ds41;
+        using namespace bloodengine::spark::int4_mla_kv;
+        const uint32_t m_stage = (std::max<uint32_t>(M, kInt4MlaChunkM) + 15u) & ~15u;
+        if (!int4_mla_sdpa_alloc || d_int4_q_f32 == nullptr) {
+            destroy_graphs();
+            auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+            cf(d_int4_q_f32); cf(d_int4_o_f32);
+            cf(d_int4_split_o); cf(d_int4_split_m); cf(d_int4_split_l);
+            int4_mla_sdpa_alloc = false;
+            const MlaSplitKvScratchLayout lay = mla_int4_splitkv_scratch_layout(kInt4MlaChunkM, h_loc, kInt4MlaSplits);
+            const size_t qo_elems = static_cast<size_t>(kInt4MlaChunkM) * h_loc * kHeadDim;
+            if (cudaMalloc(&d_int4_q_f32,   qo_elems * sizeof(float))           != cudaSuccess ||
+                cudaMalloc(&d_int4_o_f32,   qo_elems * sizeof(float))           != cudaSuccess ||
+                cudaMalloc(&d_int4_split_o, lay.split_o_floats * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_int4_split_m, lay.split_m_floats * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_int4_split_l, lay.split_l_floats * sizeof(float)) != cudaSuccess) {
+                cf(d_int4_q_f32); cf(d_int4_o_f32);
+                cf(d_int4_split_o); cf(d_int4_split_m); cf(d_int4_split_l);
+                return false;
+            }
+            int4_mla_sdpa_alloc = true;
+        }
+        if (m_stage > int4_mla_m_cap || d_int4_ckv_stage_f32 == nullptr) {
+            destroy_graphs();
+            if (d_int4_ckv_stage_f32) { cudaFree(d_int4_ckv_stage_f32); d_int4_ckv_stage_f32 = nullptr; }
+            if (d_int4_slot_ids)      { cudaFree(d_int4_slot_ids);      d_int4_slot_ids      = nullptr; }
+            int4_mla_m_cap = 0;
+            if (cudaMalloc(&d_int4_ckv_stage_f32, static_cast<size_t>(m_stage) * kHeadDim * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_int4_slot_ids,      static_cast<size_t>(m_stage) * sizeof(int32_t)) != cudaSuccess) {
+                if (d_int4_ckv_stage_f32) { cudaFree(d_int4_ckv_stage_f32); d_int4_ckv_stage_f32 = nullptr; }
+                if (d_int4_slot_ids)      { cudaFree(d_int4_slot_ids);      d_int4_slot_ids      = nullptr; }
+                return false;
+            }
+            int4_mla_m_cap = m_stage;
         }
         return true;
     }
@@ -2667,7 +3458,11 @@ struct Ds41Runtime {
         cf(d_l20_cand_blocks); cf(d_l20_cand_counts);
         cf(d_wo_a_grp_x_f32); cf(d_wo_a_grp_y_f32);
         cf(d_eng_rows[0]); cf(d_eng_rows[1]); cf(d_eng_packed);
+        cf(d_eng_fp8_raw); cf(d_eng_scales_raw);
         cf(d_eng_in_bf16); cf(d_eng_in_f32); cf(d_eng_kv_f32); cf(d_eng_kv_bf16);
+        cf(d_int4_ckv_stage_f32); cf(d_int4_slot_ids);
+        cf(d_int4_q_f32); cf(d_int4_o_f32);
+        cf(d_int4_split_o); cf(d_int4_split_m); cf(d_int4_split_l);
         cf(d_is_img);
         cf(d_split_o); cf(d_split_m); cf(d_split_l);
         cf(d_jmoe_grp_exp); cf(d_jmoe_grp_cnt); cf(d_jmoe_grp_slots);
@@ -2681,6 +3476,8 @@ struct Ds41Runtime {
         cf(d_jmoe_pf_x_fp8); cf(d_jmoe_pf_x_sc); cf(d_jmoe_pf_x_sc_u8);
         cf(d_jmoe_pf_mid_fp8); cf(d_jmoe_pf_mid_sc); cf(d_jmoe_pf_mid_sc_u8);
         scratch_m_cap = l20_cand_m_cap = wo_a_grp_m_cap = eng_m_cap = is_img_m_cap = splitk_m_cap = 0;
+        int4_mla_m_cap = 0;
+        int4_mla_sdpa_alloc = false;
         jmoe_m_cap = jmoe_pf_m_cap = 0;
     }
 
@@ -2692,17 +3489,22 @@ struct Ds41Runtime {
      *   3. Legacy raw 512B BF16 `engram_L{1,14}.bin`
      * ======================================================================== */
     void close_engram() {
+        /* Strictly ordered teardown: stop workers first, then NVMe keepalive, then destroy caches & close FDs! */
         engram_pool.destroy();
+        engram_keepalive.stop();
         for (int i = 0; i < 2; ++i) {
             if (ev_eng_h2d_done[i])  { cudaEventDestroy(ev_eng_h2d_done[i]); ev_eng_h2d_done[i]  = nullptr; }
             if (h_eng_packed_pin[i]) { cudaFreeHost(h_eng_packed_pin[i]);    h_eng_packed_pin[i] = nullptr; }
             if (h_eng_bf16_pin[i])   { cudaFreeHost(h_eng_bf16_pin[i]);      h_eng_bf16_pin[i]   = nullptr; }
+            if (h_eng_fp8_pin[i])    { cudaFreeHost(h_eng_fp8_pin[i]);       h_eng_fp8_pin[i]    = nullptr; }
+            if (h_eng_scales_pin[i]) { cudaFreeHost(h_eng_scales_pin[i]);    h_eng_scales_pin[i] = nullptr; }
             if (h_eng_rows_pin[i])   { cudaFreeHost(h_eng_rows_pin[i]);      h_eng_rows_pin[i]   = nullptr; }
             eng_h2d_pending[i] = false;
         }
         eng_pin_m_cap = 0;
         for (int i = 0; i < bloodengine::spark::ds41::kNumEngramLayers; ++i) {
             auto& el = engram_layers[i];
+            el.fp8_cache.destroy();
             if (el.d_k_w_bf16)   { cudaFree(el.d_k_w_bf16);   el.d_k_w_bf16   = nullptr; }
             if (el.d_q_w_bf16)   { cudaFree(el.d_q_w_bf16);   el.d_q_w_bf16   = nullptr; }
             if (el.d_wkv_sc_swz) { cudaFree(el.d_wkv_sc_swz); el.d_wkv_sc_swz = nullptr; }
@@ -2723,8 +3525,9 @@ struct Ds41Runtime {
             el.w_data_off = el.s_data_off = el.file_bytes = el.total_rows = 0;
         }
         engram_token_map.clear();
-        engram_active = false;
+        engram_active    = false;
         engram_vram_mode = false;
+        engram_fused_fp8 = false;
     }
 
     void try_load_engram(
@@ -3093,17 +3896,79 @@ struct Ds41Runtime {
         }
 
         engram_active = true;
+
+        /* Wave 15C: Bounded packed FP8 LRU cache per SSD Engram layer (default 2048 MiB/layer = 4096 MiB total;
+         * BE_ENGRAM_FP8_CACHE_MB=0 disables for A/B comparison) + NVMe ASPM/L1.2 keepalive worker. */
+        const bool is_vram_res = engram_is_vram_resident();
+        size_t cache_mb_per_layer = 2048u;
+        if (const char* mb_s = std::getenv("BE_ENGRAM_FP8_CACHE_MB")) {
+            char* endp = nullptr;
+            const long long parsed = std::strtoll(mb_s, &endp, 10);
+            if (endp != mb_s && parsed >= 0) {
+                cache_mb_per_layer = static_cast<size_t>(parsed);
+            }
+        }
+        const bool prefault_cache = ds41_parse_bool_env("BE_ENGRAM_FP8_CACHE_PREFAULT", false);
+        const bool want_keepalive = ds41_parse_bool_env("BE_ENGRAM_NVME_KEEPALIVE", true);
+
+        const bool any_dio = (plan.fmt == ENGRAM_FMT_PACKED4K_SHARD)
+            ? (!engram_layers[0].packed_shards.empty() && engram_layers[0].packed_shards[0].direct_io)
+            : ((plan.fmt == ENGRAM_FMT_SAFETENSORS_FP8) ? engram_layers[0].w_dio : engram_layers[0].direct_io);
+        const uint32_t eff_align = (plan.fmt == ENGRAM_FMT_PACKED4K_SHARD)
+            ? (!engram_layers[0].packed_shards.empty() ? engram_layers[0].packed_shards[0].dio_align : 4096u)
+            : ((plan.fmt == ENGRAM_FMT_SAFETENSORS_FP8) ? engram_layers[0].w_dio_align : engram_layers[0].dio_align);
+
+        if (!is_vram_res) {
+            if (cache_mb_per_layer > 0u) {
+                using bloodengine::spark::engram_fp8::BeEngramFp8CacheConfig;
+                using bloodengine::spark::engram_fp8::BeEngramScaleKind;
+                for (int i = 0; i < kNumEngramLayers; ++i) {
+                    auto& el = engram_layers[i];
+                    BeEngramFp8CacheConfig ccfg{};
+                    ccfg.max_bytes     = cache_mb_per_layer << 20u;
+                    ccfg.dio_align     = eff_align;
+                    ccfg.prefault_slab = prefault_cache;
+                    if (el.fmt == ENGRAM_FMT_RAW_BF16) {
+                        ccfg.row_dim    = static_cast<uint32_t>(kEngramHeadDim);      /* 256B FP8 + 4B FP32 scale */
+                        ccfg.scale_kind = BeEngramScaleKind::FP32;
+                    } else {
+                        ccfg.row_dim    = static_cast<uint32_t>(kEngramHeadDim) + 8u; /* exact 256B FP8 + 8B UE8M0 */
+                        ccfg.scale_kind = BeEngramScaleKind::BF16;
+                    }
+                    (void)el.fp8_cache.init(ccfg); /* advisory: never refuses load */
+                }
+            }
+            if (want_keepalive) {
+                int ka_fd = (plan.fmt == ENGRAM_FMT_PACKED4K_SHARD)
+                    ? (!engram_layers[0].packed_shards.empty() ? engram_layers[0].packed_shards[0].fd : -1)
+                    : ((plan.fmt == ENGRAM_FMT_SAFETENSORS_FP8) ? engram_layers[0].w_fd : engram_layers[0].fd);
+                if (ka_fd < 0 && kNumEngramLayers > 1) {
+                    ka_fd = (plan.fmt == ENGRAM_FMT_PACKED4K_SHARD)
+                        ? (!engram_layers[1].packed_shards.empty() ? engram_layers[1].packed_shards[0].fd : -1)
+                        : ((plan.fmt == ENGRAM_FMT_SAFETENSORS_FP8) ? engram_layers[1].w_fd : engram_layers[1].fd);
+                }
+                if (ka_fd >= 0) {
+                    (void)engram_keepalive.start_fd(
+                        ka_fd, any_dio,
+                        bloodengine::spark::engram_fp8::kDefaultKeepaliveIntervalMs,
+                        eff_align);
+                }
+            }
+        }
+        const bool fp8_cache_active = (!is_vram_res) &&
+            (engram_layers[0].fp8_cache.capacity() > 0u || engram_layers[1].fp8_cache.capacity() > 0u);
+        engram_fused_fp8 = ds41_parse_bool_env("BE_ENGRAM_FUSED_FP8", fp8_cache_active);
+
         if (tp_rank == 0u) {
             const char* fmt_s = (plan.fmt == ENGRAM_FMT_PACKED4K_SHARD) ? "packed4k_tp"
                               : (plan.fmt == ENGRAM_FMT_SAFETENSORS_FP8) ? "safetensors_fp8"
-                              : ((engram_layers[0].d_table_vram && engram_layers[1].d_table_vram) ? "raw_bf16_vram" : "raw_bf16_ssd");
-            const bool any_dio = (plan.fmt == ENGRAM_FMT_PACKED4K_SHARD)
-                ? (!engram_layers[0].packed_shards.empty() && engram_layers[0].packed_shards[0].direct_io)
-                : ((plan.fmt == ENGRAM_FMT_SAFETENSORS_FP8) ? engram_layers[0].w_dio : engram_layers[0].direct_io);
-            const uint32_t eff_align = (plan.fmt == ENGRAM_FMT_PACKED4K_SHARD)
-                ? (!engram_layers[0].packed_shards.empty() ? engram_layers[0].packed_shards[0].dio_align : 4096u)
-                : ((plan.fmt == ENGRAM_FMT_SAFETENSORS_FP8) ? engram_layers[0].w_dio_align : engram_layers[0].dio_align);
-            fprintf(stderr, "[ds41] Engram ACTIVE (L1/L14) fmt=%s dir=%s rows=(%llu,%llu) dio=%u(align=%uB) async_uring=%u(workers=%d,qd=%u,fixed=%u)\n",
+                              : (is_vram_res ? "raw_bf16_vram" : "raw_bf16_ssd");
+            const double cache_mb_tot = static_cast<double>(
+                engram_layers[0].fp8_cache.total_slab_bytes() + engram_layers[1].fp8_cache.total_slab_bytes()) /
+                (1024.0 * 1024.0);
+            fprintf(stderr,
+                    "[ds41] Engram ACTIVE (L1/L14) fmt=%s dir=%s rows=(%llu,%llu) dio=%u(align=%uB) "
+                    "async_uring=%u(workers=%d,qd=%u,fixed=%u) fp8_cache=%.1fMB(slots=%u+%u) keepalive=%u fused_fp8=%u\n",
                     fmt_s, plan.dir.c_str(),
                     static_cast<unsigned long long>(engram_layers[0].total_rows),
                     static_cast<unsigned long long>(engram_layers[1].total_rows),
@@ -3111,12 +3976,17 @@ struct Ds41Runtime {
                     engram_pool.workers[0].uring.ready ? 1u : 0u,
                     Ds41EngramAsyncPool::kNumWorkers,
                     engram_pool.workers[0].uring.qd,
-                    engram_pool.workers[0].uring.fixed_buf_registered ? 1u : 0u);
+                    engram_pool.workers[0].uring.fixed_buf_registered ? 1u : 0u,
+                    cache_mb_tot,
+                    engram_layers[0].fp8_cache.capacity(),
+                    engram_layers[1].fp8_cache.capacity(),
+                    engram_keepalive.is_running() ? 1u : 0u,
+                    engram_fused_fp8 ? 1u : 0u);
         }
     }
 
     /* ========================================================================
-     * Wave 10D Async 4-Worker 512B Engram Prefetch + GPU-Only Graph-Safe Apply
+     * Wave 10D/15C Async 4-Worker 512B Engram Prefetch + Packed FP8 LRU Cache
      * ======================================================================== */
     void submit_engram_prefetch_host(int eidx, const int32_t* tok_host, uint32_t M) {
         using namespace bloodengine::spark::ds41;
@@ -3140,29 +4010,35 @@ struct Ds41Runtime {
         if (engram_is_vram_resident()) return;
 
         Ds41EngramJobSpec job{};
-        job.fmt           = static_cast<int>(el.fmt);
-        job.total_rows    = el.total_rows;
-        job.page_bytes    = el.page_bytes;
-        job.row_bytes     = el.row_bytes;
-        job.rows_per_page = el.rows_per_page;
-        job.w_fd          = el.w_fd;
-        job.s_fd          = el.s_fd;
-        job.w_data_off    = el.w_data_off;
-        job.s_data_off    = el.s_data_off;
-        job.w_dio_align   = el.w_dio_align;
-        job.s_dio_align   = el.s_dio_align;
-        job.raw_fd        = el.fd;
-        job.raw_dio_align = el.dio_align;
-        job.packed_shards = el.packed_descs.empty() ? nullptr : el.packed_descs.data();
+        job.fmt            = static_cast<int>(el.fmt);
+        job.layer_shard_id = static_cast<uint32_t>(eidx);
+        job.total_rows     = el.total_rows;
+        job.page_bytes     = el.page_bytes;
+        job.row_bytes      = el.row_bytes;
+        job.rows_per_page  = el.rows_per_page;
+        job.w_fd           = el.w_fd;
+        job.s_fd           = el.s_fd;
+        job.w_data_off     = el.w_data_off;
+        job.s_data_off     = el.s_data_off;
+        job.w_dio_align    = el.w_dio_align;
+        job.s_dio_align    = el.s_dio_align;
+        job.raw_fd         = el.fd;
+        job.raw_dio_align  = el.dio_align;
+        job.packed_shards  = el.packed_descs.empty() ? nullptr : el.packed_descs.data();
         job.num_packed_shards = el.packed_descs.size();
-        job.rows          = h_eng_rows_pin[eidx];
-        job.M             = M;
-        job.tp_rank       = tp_rank;
-        job.tp_ws         = tp_ws;
-        job.packed_layout = (el.fmt != ENGRAM_FMT_RAW_BF16);
-        job.dst_buf       = job.packed_layout
-                          ? h_eng_packed_pin[eidx]
-                          : reinterpret_cast<uint8_t*>(h_eng_bf16_pin[eidx]);
+        job.rows           = h_eng_rows_pin[eidx];
+        job.M              = M;
+        job.tp_rank        = tp_rank;
+        job.tp_ws          = tp_ws;
+        job.packed_layout  = (el.fmt != ENGRAM_FMT_RAW_BF16);
+        job.raw_fp8_mode   = (!job.packed_layout) && engram_fused_fp8;
+        job.dst_buf        = job.packed_layout
+                           ? h_eng_packed_pin[eidx]
+                           : reinterpret_cast<uint8_t*>(h_eng_bf16_pin[eidx]);
+        job.dst_fp8_raw    = job.raw_fp8_mode ? h_eng_fp8_pin[eidx]    : nullptr;
+        job.dst_scales_raw = job.raw_fp8_mode ? h_eng_scales_pin[eidx] : nullptr;
+        job.fp8_cache      = el.fp8_cache.is_bypass_mode() ? nullptr : &el.fp8_cache;
+        job.keepalive      = engram_keepalive.is_running() ? &engram_keepalive : nullptr;
         engram_pool.submit_prefetch(job);
     }
 
@@ -3178,6 +4054,14 @@ struct Ds41Runtime {
             constexpr size_t kPackedTokStride = static_cast<size_t>(kEngramInDim) + static_cast<size_t>(kEngramInDim >> 5);
             cudaMemcpyAsync(d_eng_packed, h_eng_packed_pin[eidx],
                             static_cast<size_t>(M) * kPackedTokStride,
+                            cudaMemcpyHostToDevice, e->stream);
+        } else if (engram_fused_fp8) {
+            /* Wave 15C: 1.97x smaller H2D transfer (6,240 B/tok FP8+scale vs 12,288 B/tok BF16!) */
+            cudaMemcpyAsync(d_eng_fp8_raw, h_eng_fp8_pin[eidx],
+                            static_cast<size_t>(M) * kEngramInDim,
+                            cudaMemcpyHostToDevice, e->stream);
+            cudaMemcpyAsync(d_eng_scales_raw, h_eng_scales_pin[eidx],
+                            static_cast<size_t>(M) * kEngramRowsPerTok * sizeof(float),
                             cudaMemcpyHostToDevice, e->stream);
         } else {
             cudaMemcpyAsync(d_eng_in_bf16, h_eng_bf16_pin[eidx],
@@ -3283,6 +4167,14 @@ struct Ds41Runtime {
                     el.d_table_vram, d_eng_rows[eidx], d_eng_in_bf16,
                     static_cast<uint32_t>(n_slots), el.total_rows);
                 e->cur_launches++;
+            } else if (el.fmt == ENGRAM_FMT_RAW_BF16 && engram_fused_fp8) {
+                if (bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(static_cast<unsigned>(n_slots)), dim3(64u), 0u, /*enable_pdl=*/true,
+                        k_ds41_rt_engram_fp8_rowscale_to_bf16,
+                        d_eng_fp8_raw, d_eng_scales_raw, d_eng_in_bf16, static_cast<uint32_t>(n_slots)) != cudaSuccess) {
+                    return false;
+                }
+                e->cur_launches++;
             } else if (is_packed_fmt) {
                 k_ds41_engram_packed_to_bf16<<<static_cast<unsigned>((in_elems + 255ULL) / 256ULL), 256, 0, e->stream>>>(
                     d_eng_packed, d_eng_in_bf16, static_cast<int>(M));
@@ -3336,9 +4228,20 @@ struct Ds41Runtime {
             }
         }
 
-        k_ds41_engram_gate_add_4stream<<<dim3(static_cast<unsigned>(kHcMult), M), 256, 0, e->stream>>>(
-            d_eng_kv_bf16, d_h4, el.d_q_w_bf16, el.d_k_w_bf16,
-            d_is_img_eff, static_cast<int>(M), static_cast<int>(hidden_size), d_meta_eff);
+        if (engram_fused_fp8) {
+            if (bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(M), dim3(bloodengine::spark::engram_fp8::kMergedBlockThreads),
+                    0u, /*enable_pdl=*/true,
+                    k_ds41_rt_engram_merged_4stream_gate_pdl,
+                    d_eng_kv_bf16, d_h4, el.d_q_w_bf16, el.d_k_w_bf16,
+                    d_is_img_eff, static_cast<int>(M), static_cast<int>(hidden_size), d_meta_eff) != cudaSuccess) {
+                return false;
+            }
+        } else {
+            k_ds41_engram_gate_add_4stream<<<dim3(static_cast<unsigned>(kHcMult), M), 256, 0, e->stream>>>(
+                d_eng_kv_bf16, d_h4, el.d_q_w_bf16, el.d_k_w_bf16,
+                d_is_img_eff, static_cast<int>(M), static_cast<int>(hidden_size), d_meta_eff);
+        }
         e->cur_launches++;
         return true;
     }
@@ -3894,7 +4797,123 @@ struct Ds41Runtime {
         if (L.is_kv_src && L.kv_src >= 0 && L.kv_src < kNumKvSources) {
             KvPool& kp = kv_pools[L.kv_src];
             const int s = L.kv_src;
-            if (kp.ratio == 2) {
+            if (use_int4_mla_kv && kp.d_kv_int4 != nullptr) {
+                using namespace bloodengine::spark::int4_mla_kv;
+                if (kp.ratio == 2) {
+                    if (d_meta_eff != nullptr) {
+                        const uint32_t max_nout = (M + 1u) / 2u;
+                        if (bloodengine::cuda_math::be_launch_pdl(
+                                e->stream, dim3(max_nout), dim3(256u), 0u, /*enable_pdl=*/true,
+                                k_ds41_rt_kv_compress_stage_int4_f32<2>,
+                                d_ckv_bf16, d_cgate_bf16,
+                                kp.d_carry_ckv, kp.d_carry_cgate,
+                                kp.d_comp_norm_bf16, kp.d_idx_wk_bf16, kp.d_idx_k_norm_bf16,
+                                d_yarn_inv_freq,
+                                d_int4_ckv_stage_f32, d_int4_slot_ids, kp.d_ik_fp4,
+                                0, 0, static_cast<int>(max_nout), static_cast<int>(max_nout),
+                                d_meta_eff, s) != cudaSuccess) {
+                            return false;
+                        }
+                        if (launch_mla_wht_mse_int4_kv_write(
+                                d_int4_ckv_stage_f32, nullptr, kp.d_kv_int4, nullptr, nullptr,
+                                d_int4_slot_ids, nullptr, max_nout, 0u, nullptr, 0u,
+                                MlaWhtBlockSize::H128, MlaKpeFormat::BF16,
+                                static_cast<uint32_t>(kHeadDim), kMlaQkRopeDim,
+                                e->stream, /*enable_pdl=*/true) != cudaSuccess) {
+                            return false;
+                        }
+                        k_ds41_kv_save_ratio2_carry<<<1, 256, 0, e->stream>>>(
+                            d_ckv_bf16, d_cgate_bf16,
+                            kp.d_carry_ckv, kp.d_carry_cgate, kp.d_carry_pos,
+                            static_cast<int>(eff_start_pos), static_cast<int>(M), d_meta_eff, s);
+                        e->cur_launches += 3u;
+                    } else {
+                        const int comp_start   = meta_host.kv_comp_start[s];
+                        const int in_has_carry = meta_host.kv_in_carry[s];
+                        const int n_out        = meta_host.kv_n_out[s];
+                        if (n_out > 0) {
+                            if (bloodengine::cuda_math::be_launch_pdl(
+                                    e->stream, dim3(static_cast<unsigned>(n_out)), dim3(256u), 0u, /*enable_pdl=*/true,
+                                    k_ds41_rt_kv_compress_stage_int4_f32<2>,
+                                    d_ckv_bf16, d_cgate_bf16,
+                                    kp.d_carry_ckv, kp.d_carry_cgate,
+                                    kp.d_comp_norm_bf16, kp.d_idx_wk_bf16, kp.d_idx_k_norm_bf16,
+                                    d_yarn_inv_freq,
+                                    d_int4_ckv_stage_f32, d_int4_slot_ids, kp.d_ik_fp4,
+                                    comp_start, in_has_carry, n_out, n_out,
+                                    static_cast<const Ds41GraphStepMeta*>(nullptr), -1) != cudaSuccess) {
+                                return false;
+                            }
+                            if (launch_mla_wht_mse_int4_kv_write(
+                                    d_int4_ckv_stage_f32, nullptr, kp.d_kv_int4, nullptr, nullptr,
+                                    d_int4_slot_ids, nullptr, static_cast<uint32_t>(n_out), 0u, nullptr, 0u,
+                                    MlaWhtBlockSize::H128, MlaKpeFormat::BF16,
+                                    static_cast<uint32_t>(kHeadDim), kMlaQkRopeDim,
+                                    e->stream, /*enable_pdl=*/true) != cudaSuccess) {
+                                return false;
+                            }
+                            e->cur_launches += 2u;
+                        }
+                        if (meta_host.kv_out_carry[s] != 0) {
+                            k_ds41_kv_save_ratio2_carry<<<1, 256, 0, e->stream>>>(
+                                d_ckv_bf16, d_cgate_bf16,
+                                kp.d_carry_ckv, kp.d_carry_cgate, kp.d_carry_pos,
+                                static_cast<int>(eff_start_pos), static_cast<int>(M), nullptr, -1);
+                            e->cur_launches++;
+                        }
+                    }
+                } else {
+                    if (d_meta_eff != nullptr) {
+                        if (bloodengine::cuda_math::be_launch_pdl(
+                                e->stream, dim3(M), dim3(256u), 0u, /*enable_pdl=*/true,
+                                k_ds41_rt_kv_compress_stage_int4_f32<1>,
+                                d_ckv_bf16, static_cast<const __nv_bfloat16*>(nullptr),
+                                static_cast<const float*>(nullptr), static_cast<const float*>(nullptr),
+                                kp.d_comp_norm_bf16, kp.d_idx_wk_bf16, kp.d_idx_k_norm_bf16,
+                                d_yarn_inv_freq,
+                                d_int4_ckv_stage_f32, d_int4_slot_ids, kp.d_ik_fp4,
+                                0, 0, static_cast<int>(M), static_cast<int>(M),
+                                d_meta_eff, s) != cudaSuccess) {
+                            return false;
+                        }
+                        if (launch_mla_wht_mse_int4_kv_write(
+                                d_int4_ckv_stage_f32, nullptr, kp.d_kv_int4, nullptr, nullptr,
+                                d_int4_slot_ids, nullptr, M, 0u, nullptr, 0u,
+                                MlaWhtBlockSize::H128, MlaKpeFormat::BF16,
+                                static_cast<uint32_t>(kHeadDim), kMlaQkRopeDim,
+                                e->stream, /*enable_pdl=*/true) != cudaSuccess) {
+                            return false;
+                        }
+                        e->cur_launches += 2u;
+                    } else {
+                        const int comp_start = meta_host.kv_comp_start[s];
+                        const int n_out      = meta_host.kv_n_out[s];
+                        if (n_out > 0) {
+                            if (bloodengine::cuda_math::be_launch_pdl(
+                                    e->stream, dim3(static_cast<unsigned>(n_out)), dim3(256u), 0u, /*enable_pdl=*/true,
+                                    k_ds41_rt_kv_compress_stage_int4_f32<1>,
+                                    d_ckv_bf16, static_cast<const __nv_bfloat16*>(nullptr),
+                                    static_cast<const float*>(nullptr), static_cast<const float*>(nullptr),
+                                    kp.d_comp_norm_bf16, kp.d_idx_wk_bf16, kp.d_idx_k_norm_bf16,
+                                    d_yarn_inv_freq,
+                                    d_int4_ckv_stage_f32, d_int4_slot_ids, kp.d_ik_fp4,
+                                    comp_start, 0, n_out, n_out,
+                                    static_cast<const Ds41GraphStepMeta*>(nullptr), -1) != cudaSuccess) {
+                                return false;
+                            }
+                            if (launch_mla_wht_mse_int4_kv_write(
+                                    d_int4_ckv_stage_f32, nullptr, kp.d_kv_int4, nullptr, nullptr,
+                                    d_int4_slot_ids, nullptr, static_cast<uint32_t>(n_out), 0u, nullptr, 0u,
+                                    MlaWhtBlockSize::H128, MlaKpeFormat::BF16,
+                                    static_cast<uint32_t>(kHeadDim), kMlaQkRopeDim,
+                                    e->stream, /*enable_pdl=*/true) != cudaSuccess) {
+                                return false;
+                            }
+                            e->cur_launches += 2u;
+                        }
+                    }
+                }
+            } else if (kp.ratio == 2) {
                 if (d_meta_eff != nullptr) {
                     const uint32_t max_nout = (M + 1u) / 2u;
                     k_ds41_kv_compress_ratio2<<<max_nout, 256, 0, e->stream>>>(
@@ -4007,7 +5026,68 @@ struct Ds41Runtime {
         /* A5. Joint SWA-128 + Top-512 SDPA + Virtual Sink + Fused InvRoPE (+ direct MXFP8 out on M<=8!) */
         const bool fast_wo_ab_mx = (ds41_is_fast_mxfp8(L.wo_a) && ds41_is_fast_mxfp8(L.wo_b));
         bool sdpa_wrote_mxfp8 = false;
-        if (M <= 8u && (h_loc & 15u) == 0u && d_split_o != nullptr) {
+        if (use_int4_mla_kv && active_kp != nullptr && active_kp->d_kv_int4 != nullptr) {
+            /* Wave 15A: Pipelined prmt.b32 + fmaf WHT-H128 INT4 Split-KV + Joint SWA-128/Sink + InvRoPE.
+             * Chunked at <= kInt4MlaChunkM (16) with fixed kInt4MlaSplits (8) for bounded ~20 MiB
+             * scratch and strict Law-7 0-ULP M=1 == M=2..16 == prefill parity! */
+            using namespace bloodengine::spark::int4_mla_kv;
+            for (uint32_t m0 = 0u; m0 < M; m0 += kInt4MlaChunkM) {
+                const uint32_t mc      = std::min<uint32_t>(kInt4MlaChunkM, M - m0);
+                const size_t   q_elems = static_cast<size_t>(mc) * h_loc * kHeadDim;
+                const __nv_bfloat16* q_chunk = d_q_bf16 + static_cast<size_t>(m0) * h_loc * kHeadDim;
+                k_eng_bf16_to_f32<<<static_cast<unsigned>((q_elems + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                    q_chunk, d_int4_q_f32, q_elems);
+                e->cur_launches++;
+
+                const int32_t* d_sp_chunk = (d_meta_eff != nullptr && m0 == 0u)
+                    ? &d_meta_eff->start_pos
+                    : nullptr;
+                if (launch_mla_int4_splitkv(
+                        d_int4_q_f32,
+                        nullptr,
+                        active_kp->d_kv_int4,
+                        nullptr,
+                        nullptr,
+                        nullptr,
+                        d_topk_idx + static_cast<size_t>(m0) * kIndexTopK,
+                        d_int4_split_o,
+                        d_int4_split_m,
+                        d_int4_split_l,
+                        d_int4_o_f32,
+                        mc,
+                        h_loc,
+                        kInt4MlaSplits,
+                        eff_start_pos + m0,
+                        d_sp_chunk,
+                        0u,
+                        static_cast<uint32_t>(kIndexTopK),
+                        0u,
+                        1u,
+                        false,
+                        kSmScale,
+                        MlaWhtBlockSize::H128,
+                        MlaKpeFormat::BF16,
+                        kMlaQkRopeDim,
+                        e->stream,
+                        /*enable_pdl=*/true) != cudaSuccess) {
+                    return false;
+                }
+                e->cur_launches += 2u;
+
+                if (bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(h_loc, mc), dim3(256u), 0u, /*enable_pdl=*/true,
+                        k_ds41_rt_int4_joint_swa_merge_invrope,
+                        d_q_bf16, L.d_swa_ring, d_kv_bf16, L.d_attn_sink, layer_inv_freq,
+                        d_int4_o_f32, d_int4_split_m, d_int4_split_l, d_attn_out_bf16,
+                        static_cast<int>(eff_start_pos), static_cast<int>(M),
+                        static_cast<int>(m0), static_cast<int>(mc),
+                        static_cast<int>(h_loc), static_cast<int>(kInt4MlaSplits),
+                        d_meta_eff) != cudaSuccess) {
+                    return false;
+                }
+                e->cur_launches++;
+            }
+        } else if (M <= 8u && (h_loc & 15u) == 0u && d_split_o != nullptr) {
             int swa_sp = 4, comp_sp = 16;
             ds41_splitk_counts(static_cast<int>(h_loc), swa_sp, comp_sp);
             const int n_splits = swa_sp + comp_sp;
@@ -5323,8 +6403,16 @@ struct Ds41Runtime {
                                              cfg->get_i64("intermediate_size", kMoeInterSize)));
         rms_eps      = static_cast<float>(cfg->get_f64("rms_norm_eps", cfg->get_f64("norm_eps", kRmsEps)));
         routed_scale = static_cast<float>(cfg->get_f64("routed_scaling_factor", kRoutedScale));
-        max_seq_len  = std::max<uint32_t>(e->opts.max_seq_len, 256u);
-        use_bf16_kv  = (e->opts.kv_mode == BE_KV_BF16);
+        max_seq_len     = std::max<uint32_t>(e->opts.max_seq_len, 256u);
+        {
+            const char* int4_kv_env = std::getenv("BE_MLA_KV_INT4");
+            if (int4_kv_env && int4_kv_env[0]) {
+                use_int4_mla_kv = ds41_parse_bool_env("BE_MLA_KV_INT4", false);
+            } else {
+                use_int4_mla_kv = (e->opts.kv_mode == BE_KV_TQ4);
+            }
+        }
+        use_bf16_kv     = (!use_int4_mla_kv) && (e->opts.kv_mode == BE_KV_BF16);
 
         if (num_layers == 0u || head_dim != static_cast<uint32_t>(kHeadDim) ||
             (num_heads % tp_ws) != 0u || (o_groups % tp_ws) != 0u || (num_heads % o_groups) != 0u) {
@@ -5473,7 +6561,18 @@ struct Ds41Runtime {
             kp.has_carry    = 0u;
             if (kp.source_layer >= static_cast<int>(num_layers)) continue;
 
-            if (use_bf16_kv) {
+            if (use_int4_mla_kv) {
+                const size_t kv_b = static_cast<size_t>(kp.cap) * sizeof(bloodengine::spark::int4_mla_kv::MlaInt4CkvRow);
+                const size_t ik_b = static_cast<size_t>(kp.cap) * kIndexKeyBytes;
+                if (cudaMalloc(&kp.d_kv_int4, kv_b) != cudaSuccess ||
+                    cudaMalloc(&kp.d_ik_fp4,  ik_b) != cudaSuccess) {
+                    free_gpu();
+                    return false;
+                }
+                cudaMemset(kp.d_kv_int4, 0, kv_b);
+                cudaMemset(kp.d_ik_fp4,  0, ik_b);
+                kv_tot += kv_b + ik_b;
+            } else if (use_bf16_kv) {
                 const size_t kv_b = static_cast<size_t>(kp.cap) * kHeadDim * sizeof(__nv_bfloat16);
                 const size_t ik_b = static_cast<size_t>(kp.cap) * kIndexHeadDim * sizeof(__nv_bfloat16);
                 if (cudaMalloc(&kp.d_kv_bf16, kv_b) != cudaSuccess ||
@@ -6028,24 +7127,32 @@ struct Ds41Runtime {
                                : (L0.wq_b.kind == MAT_JANGH2)? "JANGH2"
                                : (L0.wq_b.kind == MAT_JANG_AFFINE) ? "Affine" : "Mixed";
             const char* dsp_sfx = dspark_loaded ? "+DSpark" : "";
+            const char* kv_sfx  = use_int4_mla_kv ? "+INT4_WHT" : "";
             if (L0.exp_gate.kind == bloodengine::spark::moe3d::MOE3D_JANGT) {
                 snprintf(e->info.quant_summary, sizeof(e->info.quant_summary),
-                         "DS4.1-JANGT(%.1fb)+%s%s%s", 0.5 * static_cast<double>(L0.exp_gate.bits),
-                         attn_q, engram_active ? "+Engram" : "", dsp_sfx);
+                         "DS4.1-JANGT(%.1fb)+%s%s%s%s", 0.5 * static_cast<double>(L0.exp_gate.bits),
+                         attn_q, engram_active ? "+Engram" : "", dsp_sfx, kv_sfx);
             } else if (L0.exp_gate.kind == bloodengine::spark::moe3d::MOE3D_JANGH2) {
                 snprintf(e->info.quant_summary, sizeof(e->info.quant_summary),
-                         "DS4.1-JANGH2(%ub)+%s%s%s", L0.exp_gate.bits,
-                         attn_q, engram_active ? "+Engram" : "", dsp_sfx);
+                         "DS4.1-JANGH2(%ub)+%s%s%s%s", L0.exp_gate.bits,
+                         attn_q, engram_active ? "+Engram" : "", dsp_sfx, kv_sfx);
             } else if (L0.exp_gate.kind == bloodengine::spark::moe3d::MOE3D_NVFP4) {
                 snprintf(e->info.quant_summary, sizeof(e->info.quant_summary),
-                         "DS4.1-NVFP4+%s%s%s", attn_q, engram_active ? "+Engram" : "", dsp_sfx);
+                         "DS4.1-NVFP4+%s%s%s%s", attn_q, engram_active ? "+Engram" : "", dsp_sfx, kv_sfx);
             } else if (L0.exp_gate.kind == bloodengine::spark::moe3d::MOE3D_AFFINE) {
                 snprintf(e->info.quant_summary, sizeof(e->info.quant_summary),
-                         "DS4.1-Affine(%ub)+%s%s%s", L0.exp_gate.bits,
-                         attn_q, engram_active ? "+Engram" : "", dsp_sfx);
+                         "DS4.1-Affine(%ub)+%s%s%s%s", L0.exp_gate.bits,
+                         attn_q, engram_active ? "+Engram" : "", dsp_sfx, kv_sfx);
             } else {
-                snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "DS4.1-%s%s", attn_q, dsp_sfx);
+                snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "DS4.1-%s%s%s", attn_q, dsp_sfx, kv_sfx);
             }
+        }
+        if (tp_rank == 0u) {
+            const char* kv_tag = use_int4_mla_kv ? "INT4_WHT" : (use_bf16_kv ? "BF16" : "FP4");
+            fprintf(stderr, "[ds41] LOADED L=%u H=%u/%u kv=%s kv_mb=%.1f max_seq=%u engram=%u dspark=%u\n",
+                    num_layers, h_loc, num_heads, kv_tag,
+                    static_cast<double>(kv_tot) / (1024.0 * 1024.0),
+                    max_seq_len, engram_active ? 1u : 0u, dspark_loaded ? 1u : 0u);
         }
 
         cudaStreamSynchronize(e->stream);
@@ -6122,6 +7229,7 @@ struct Ds41Runtime {
             kp.comp_wgate.free_gpu();
             if (kp.d_kv_bf16)     { cudaFree(kp.d_kv_bf16);     kp.d_kv_bf16     = nullptr; }
             if (kp.d_kv_fp4)      { cudaFree(kp.d_kv_fp4);      kp.d_kv_fp4      = nullptr; }
+            if (kp.d_kv_int4)     { cudaFree(kp.d_kv_int4);     kp.d_kv_int4     = nullptr; }
             if (kp.d_ik_bf16)     { cudaFree(kp.d_ik_bf16);     kp.d_ik_bf16     = nullptr; }
             if (kp.d_ik_fp4)      { cudaFree(kp.d_ik_fp4);      kp.d_ik_fp4      = nullptr; }
             if (kp.d_carry_ckv)   { cudaFree(kp.d_carry_ckv);   kp.d_carry_ckv   = nullptr; }
@@ -6272,6 +7380,9 @@ struct Ds41Runtime {
         if (!ensure_scratch(alloc_m)) return false;
         if (M <= 8u && (h_loc & 15u) == 0u) {
             if (!ensure_splitk_scratch(alloc_m)) return false;
+        }
+        if (use_int4_mla_kv) {
+            if (!ensure_int4_mla_scratch(alloc_m)) return false;
         }
         if (engram_active) {
             if (!ensure_engram_scratch(alloc_m)) return false;
