@@ -347,6 +347,66 @@ int32_t be_engine_v2_reset_session(
 /* Exact macOS `task_vm_info.phys_footprint` (bytes) for unified-memory telemetry. */
 uint64_t be_process_phys_footprint_bytes(void);
 
+/* ============================================================================
+ * Append-Only Optional C ABI v2 Extensions (Backwards-Compatible via dlsym)
+ *
+ * Existing native engine libraries that do not yet export these optional symbols
+ * continue working unchanged; bridge wrappers return BE_ERR_UNSUPPORTED (-10).
+ * ============================================================================ */
+
+#ifndef BE_ERR_UNSUPPORTED
+#define BE_ERR_UNSUPPORTED (-10)
+#endif
+
+/*
+ * Evaluate raw next-token FP32 logits for `session_id` after feeding `token_id`
+ * without running native-side sampling, enabling Blood's full composable sampler
+ * (`DRY`/`XTC`/`TFS`/`typical_p`/split-history penalties), `CompiledJsonSchemaFsm`
+ * masking, exact `f64` `logprobs`/`top_logprobs`, and live `/v1/probes`.
+ */
+int32_t be_engine_v2_eval_logits(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    int32_t token_id,
+    float *out_logits_f32,
+    uint32_t vocab_cap,
+    uint32_t *out_vocab_len,
+    be_session_step_out_v2_t *out_stats
+);
+
+/*
+ * Single-crossing batched multi-slot decode step for concurrent HTTP batching
+ * (`slot_count` in 1..64). Callers fall back cleanly per slot on BE_ERR_UNSUPPORTED.
+ */
+int32_t be_engine_v2_decode_batch_v2(
+    be_engine_v2_t *engine,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    int32_t *out_tokens,
+    be_session_step_out_v2_t *out_stats
+);
+
+/* Dynamic-dispatch bridge wrappers exported by metal_bridge.m / metal_stub.c */
+int32_t be_metal_v2_eval_logits(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t token_id,
+    float *out_logits_f32,
+    uint32_t vocab_cap,
+    uint32_t *out_vocab_len,
+    be_session_step_out_v2_t *out_stats
+);
+
+int32_t be_metal_v2_decode_batch_v2(
+    uint64_t handle,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    int32_t *out_tokens,
+    be_session_step_out_v2_t *out_stats
+);
+
 #ifdef __cplusplus
 }
 #endif

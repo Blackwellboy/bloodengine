@@ -134,6 +134,7 @@ pub fn release_app_nap_lease(move lease: AppNapLease) -> u64 {
 // ============================================================================
 
 pub const BLOODENGINE_ABI_V2: u32 = 2u32
+pub const BE_ERR_UNSUPPORTED: i32 = -10i32
 
 pub const BE_KV_MODE_AUTO: u32 = 0u32
 pub const BE_KV_MODE_INT8: u32 = 1u32
@@ -381,6 +382,23 @@ pub extern service MetalV2Sys {
         mut out_plan: BeStepPlanV2,
         mut out_result: BeStepResultV2,
     ) -> i32 = "be_metal_v2_await_step"
+    fn v2_eval_logits(
+        handle: u64,
+        session_id: u64,
+        token_id: i32,
+        @ptr mut out_logits_f32: [f32],
+        vocab_cap: u32,
+        mut out_vocab_len: u32,
+        mut out_stats: BeSessionStepOutV2,
+    ) -> i32 = "be_metal_v2_eval_logits"
+    fn v2_decode_batch_v2(
+        handle: u64,
+        slot_count: u32,
+        @ptr session_ids: [u64],
+        @ptr last_tokens: [i32],
+        @ptr mut out_tokens: [i32],
+        mut out_stats: BeSessionStepOutV2,
+    ) -> i32 = "be_metal_v2_decode_batch_v2"
 }
 
 /// Acquire a REAL macOS `NSProcessInfo` (`NSActivityUserInitiated | NSActivityLatencyCritical`)
@@ -644,6 +662,71 @@ pub fn MetalEngineV2Handle.await_step(
         fail map_status(rc)
     }
     (plan, res)
+}
+
+/// Evaluate raw next-token FP32 logits across the optional C ABI v2 extension
+/// (`be_engine_v2_eval_logits`). Returns `.None` gracefully when the loaded native library
+/// does not export this symbol (`BE_ERR_UNSUPPORTED`).
+pub fn MetalEngineV2Handle.eval_logits(
+    h: MetalEngineV2Handle,
+    session_id: u64,
+    token_id: i32,
+    mut out_logits: [f32],
+) -> Option<(u32, BeSessionStepOutV2)> needs { MetalV2Sys } fails { MetalError } {
+    if h.raw == 0u64 || out_logits.is_empty() {
+        fail .InvalidArg
+    }
+    let vocab_cap = out_logits.len().to_u32()
+    let out_vocab_len: u32 = 0u32
+    let stats = BeSessionStepOutV2.zero()
+    let rc = MetalV2Sys.v2_eval_logits(
+        h.raw,
+        session_id,
+        token_id,
+        mut out_logits,
+        vocab_cap,
+        mut out_vocab_len,
+        mut stats,
+    )
+    if rc == BE_ERR_UNSUPPORTED {
+        return .None
+    }
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+    let clamped = if out_vocab_len > vocab_cap { vocab_cap } else { out_vocab_len }
+    .Some((clamped, stats))
+}
+
+/// Run a single-crossing multi-slot batched decode step across the optional C ABI v2 extension
+/// (`be_engine_v2_decode_batch_v2`). Returns `.None` gracefully when the loaded native library
+/// does not export this symbol (`BE_ERR_UNSUPPORTED`), allowing clean per-slot fallback.
+pub fn MetalEngineV2Handle.decode_batch_v2(
+    h: MetalEngineV2Handle,
+    session_ids: [u64],
+    last_tokens: [i32],
+    mut out_tokens: [i32],
+) -> Option<BeSessionStepOutV2> needs { MetalV2Sys } fails { MetalError } {
+    let n = session_ids.len()
+    if h.raw == 0u64 || n == 0u64 || n > 64u64 || last_tokens.len() < n || out_tokens.len() < n {
+        fail .InvalidArg
+    }
+    let stats = BeSessionStepOutV2.zero()
+    let rc = MetalV2Sys.v2_decode_batch_v2(
+        h.raw,
+        n.to_u32(),
+        session_ids,
+        last_tokens,
+        mut out_tokens,
+        mut stats,
+    )
+    if rc == BE_ERR_UNSUPPORTED {
+        return .None
+    }
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+    .Some(stats)
 }
 
 /// Destroy the native C ABI v2 Metal engine instance.

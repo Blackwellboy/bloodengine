@@ -584,6 +584,7 @@ priv fn parse_csv_i32(csv: str) -> Vec<i32> {
 pub struct CliRunConfig {
     pub model: str,
     pub ids_csv: str,
+    pub prompt_text: str = "",
     pub prompt_len: u32,
     pub gen_tokens: u32,
     pub max_context: u32,
@@ -836,6 +837,11 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 if !has_next { return .Err("missing value for --ids") }
                 i += 1u64
                 cfg.ids_csv = args[i].clone()
+            },
+            "--prompt" => {
+                if !has_next { return .Err("missing value for --prompt") }
+                i += 1u64
+                cfg.prompt_text = args[i].clone()
             },
             "--prompt-len" => {
                 if !has_next { return .Err("missing value for --prompt-len") }
@@ -1364,10 +1370,73 @@ priv fn build_metal_v2_paths(cfg: CliRunConfig) -> bloodengine.metal.MetalV2Path
     }
 }
 
+priv fn cli_path_ends_with_gguf(p: str) -> bool {
+    std.text.ascii_lower_str(p.trim()).ends_with(".gguf")
+}
+
+/// Auto-load a `LoadedTokenizer` (and optional GGUF `general.architecture`) from either:
+/// 1. A standalone `.gguf` file via `bloodengine.formats.read_gguf_tokenizer_metadata` + `to_hf_tokenizer_json`
+/// 2. A model directory containing `tokenizer.json` via `load_tokenizer_for_model_dir`
+/// 3. A model directory WITHOUT `tokenizer.json` containing a `.gguf` file!
+priv fn load_cli_tokenizer_from_model_path(
+    model_path: str,
+) -> Option<(bloodengine.serve.LoadedTokenizer, str)> needs { std.sys.Fs } {
+    if model_path.is_empty() || model_path == "bloodengine-default" {
+        return .None
+    }
+    if !(std.sys.Fs.exists(model_path) ?? false) {
+        return .None
+    }
+    if cli_path_ends_with_gguf(model_path) {
+        let gtok_opt: Option<bloodengine.formats.GgufEmbeddedTokenizer> = try bloodengine.formats.read_gguf_tokenizer_metadata(model_path)
+        if gtok_opt is .Some(gtok) {
+            let arch = gtok.architecture.clone()
+            let hf_json = bloodengine.formats.to_hf_tokenizer_json(gtok)
+            if bloodengine.serve.parse_tokenizer_json(std.bytes.of_str(hf_json)) is .Ok(tok) {
+                return .Some((move tok, arch))
+            }
+        }
+        return .None
+    }
+
+    let tok_path = std.path.join(model_path, "tokenizer.json")
+    if std.sys.Fs.exists(tok_path) ?? false {
+        if bloodengine.serve.load_tokenizer_for_model_dir(model_path) is .Ok(tok) {
+            return .Some((move tok, ""))
+        }
+    }
+
+    // Directory without `tokenizer.json`: locate first `.gguf` deterministically and extract embedded tokenizer!
+    let entries = std.sys.Fs.list(model_path) catch {
+        std.sys.IoError { .. } => { return .None }
+    }
+    let ggufs: Vec<str> = []
+    for ent in entries {
+        if cli_path_ends_with_gguf(ent.name) {
+            ggufs.push(ent.name.clone())
+        }
+    }
+    if ggufs.is_empty() {
+        return .None
+    }
+    ggufs.sort()
+    let gguf_full = std.path.join(model_path, ggufs[0])
+    let gtok_opt: Option<bloodengine.formats.GgufEmbeddedTokenizer> = try bloodengine.formats.read_gguf_tokenizer_metadata(gguf_full)
+    if gtok_opt is .Some(gtok) {
+        let arch = gtok.architecture.clone()
+        let hf_json = bloodengine.formats.to_hf_tokenizer_json(gtok)
+        if bloodengine.serve.parse_tokenizer_json(std.bytes.of_str(hf_json)) is .Ok(tok) {
+            return .Some((move tok, arch))
+        }
+    }
+    .None
+}
+
 priv fn run_metal_v2_generate(
     cfg: CliRunConfig,
     prompt: [i32],
     max_toks: u32,
+    tok_opt: Option<bloodengine.serve.LoadedTokenizer>,
 ) -> u8 needs {
     std.sys.Stdio,
     bloodengine.metal.MetalV2Sys,
@@ -1456,6 +1525,10 @@ priv fn run_metal_v2_generate(
         ti += 1u64
     }
     write_line(tok_line)?
+    if tok_opt is .Some(tok) {
+        let decoded = tok.decode_all(out_toks, true)
+        write_line("TEXT=${decoded}")?
+    }
     0u8
 }
 
@@ -1547,6 +1620,7 @@ pub fn build_spark_opts_v2_from_cli(cfg: CliRunConfig) -> bloodengine.cuda.spark
 
 priv fn run_native_generate(args: Vec<str>) -> u8 needs {
     std.sys.Env,
+    std.sys.Fs,
     std.sys.Stdio,
     bloodengine.metal.MetalSys,
     bloodengine.metal.MetalV2Sys,
@@ -1556,13 +1630,31 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
         .Ok(c) => c,
         .Err(e) => {
             write_line("Error: ${e}")?
-            write_line("usage: bloodengine run --model <path> [--ids <csv>] [--gen <N>] [--kv-cache auto|int8|fp8|bf16|int4|tq4|fp4] [--spec auto|off|dflash2|mtp] [--ple auto|vram|ssd] [--expert-offload auto|off|ram|ssd|nvme] [--prefix-cache-dir <dir>]")?
+            write_line("usage: bloodengine run --model <path> [--ids <csv> | --prompt <text>] [--gen <N>] [--kv-cache auto|int8|fp8|bf16|int4|tq4|fp4] [--spec auto|off|dflash2|mtp] [--ple auto|vram|ssd] [--expert-offload auto|off|ram|ssd|nvme] [--prefix-cache-dir <dir>]")?
             return 2u8
         },
     }
+    // Auto-attach tokenizer from standalone `.gguf` or model directory (zero external tokenizer.json needed!)
+    let tok_loaded: Option<bloodengine.serve.LoadedTokenizer> = match load_cli_tokenizer_from_model_path(cfg.model) {
+        .Some((tok, _)) => .Some(move tok),
+        .None => .None,
+    }
     let prompt = parse_csv_i32(cfg.ids_csv)
+    if prompt.is_empty() && !cfg.prompt_text.is_empty() {
+        if tok_loaded is .Some(tok) {
+            let enc = tok.encode(cfg.prompt_text)
+            if tok.add_bos_token {
+                if tok.bos_id is .Some(bid) {
+                    if enc.is_empty() || enc[0] != bid {
+                        prompt.push(bid)
+                    }
+                }
+            }
+            for id in enc { prompt.push(id) }
+        }
+    }
     if prompt.is_empty() {
-        write_line("Error: empty prompt token IDs list (pass --ids <csv>)")?
+        write_line("Error: empty prompt token IDs list (pass --ids <csv> or --prompt <text> with a model carrying a tokenizer or .gguf)")?
         return 2u8
     }
     let max_toks = if cfg.gen_tokens == 0u32 { 24u32 } else { cfg.gen_tokens }
@@ -1577,7 +1669,7 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
     }
     if try_v2_bridge {
         if bloodengine.metal.load_engine_v2_lib(cfg.metal_dylib) {
-            return run_metal_v2_generate(cfg, prompt, max_toks)?
+            return run_metal_v2_generate(cfg, prompt, max_toks, tok_loaded)?
         }
         if explicit_lib || cfg.backend == "metal" || (cfg.backend == "auto" && m.available) {
             if explicit_lib {
@@ -1616,6 +1708,10 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
         k += 1
     }
     write_line(tok_line)?
+    if tok_loaded is .Some(tok) {
+        let decoded = tok.decode_all(out_toks.slice(0u64, st.generated_tokens.to_u64()), true)
+        write_line("TEXT=${decoded}")?
+    }
     0u8
 }
 
@@ -1781,6 +1877,76 @@ priv fn dispatch_metal_v2_serve_cmd(
             }
         },
         .PhysFootprint => .Footprint { bytes: bloodengine.metal.query_phys_footprint_bytes() },
+        .EvalLogits { engine_handle, session_id, token_id, vocab_cap } => {
+            let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
+            let cap = if vocab_cap == 0u32 { 65536u32 } else if vocab_cap > 524288u32 { 524288u32 } else { vocab_cap }
+            let buf: Vec<f32> = Vec.filled(cap.to_u64(), 0.0f32)
+            match try h.eval_logits(session_id, token_id, mut buf) {
+                .Ok(.Some((vlen, st))) => .Logits {
+                    res: bloodengine.serve.LiveLogitsResult {
+                        supported: true,
+                        ok: true,
+                        logits: buf.slice(0u64, vlen.to_u64()),
+                        stats: bloodengine.serve.LiveStepTelemetry {
+                            emitted_count: st.emitted_count,
+                            specdec_accepted: st.specdec_accepted,
+                            prefix_hit_tokens: st.prefix_hit_tokens,
+                            status_code: st.status_code,
+                            ttft_or_step_us: st.ttft_or_step_us,
+                            phys_footprint_bytes: st.phys_footprint_bytes,
+                            kv_bytes_resident: st.kv_bytes_resident,
+                            ssd_read_bytes: st.ssd_read_bytes,
+                            ssd_write_bytes: st.ssd_write_bytes,
+                            total_tokens_in_ctx: st.total_tokens_in_ctx,
+                        },
+                    },
+                },
+                .Ok(.None) => .Logits { res: bloodengine.serve.LiveLogitsResult.unsupported() },
+                .Err(_) => .Logits {
+                    res: bloodengine.serve.LiveLogitsResult {
+                        supported: true,
+                        ok: false,
+                        logits: [],
+                        stats: bloodengine.serve.LiveStepTelemetry.zero(),
+                    },
+                },
+            }
+        },
+        .DecodeBatch { engine_handle, session_ids, last_tokens } => {
+            let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
+            let n = session_ids.len()
+            let out_toks: Vec<i32> = Vec.filled(n, 0i32)
+            match try h.decode_batch_v2(session_ids, last_tokens, mut out_toks) {
+                .Ok(.Some(st)) => .DecodeBatch {
+                    res: bloodengine.serve.LiveDecodeBatchResult {
+                        supported: true,
+                        ok: true,
+                        tokens: out_toks,
+                        stats: bloodengine.serve.LiveStepTelemetry {
+                            emitted_count: st.emitted_count,
+                            specdec_accepted: st.specdec_accepted,
+                            prefix_hit_tokens: st.prefix_hit_tokens,
+                            status_code: st.status_code,
+                            ttft_or_step_us: st.ttft_or_step_us,
+                            phys_footprint_bytes: st.phys_footprint_bytes,
+                            kv_bytes_resident: st.kv_bytes_resident,
+                            ssd_read_bytes: st.ssd_read_bytes,
+                            ssd_write_bytes: st.ssd_write_bytes,
+                            total_tokens_in_ctx: st.total_tokens_in_ctx,
+                        },
+                    },
+                },
+                .Ok(.None) => .DecodeBatch { res: bloodengine.serve.LiveDecodeBatchResult.unsupported() },
+                .Err(_) => .DecodeBatch {
+                    res: bloodengine.serve.LiveDecodeBatchResult {
+                        supported: true,
+                        ok: false,
+                        tokens: [],
+                        stats: bloodengine.serve.LiveStepTelemetry.zero(),
+                    },
+                },
+            }
+        },
     }
 }
 
@@ -2410,7 +2576,7 @@ pub fn dispatch_native_media_cmd(
             }
             let mode = match task {
                 "pii" => "token_classify",
-                "score" => "rerank",
+                "score" | "rerank" => "rerank",
                 _ => "classify",
             }
             let eff_m = eff_media_model(model, cfg.model)
@@ -2512,6 +2678,8 @@ priv fn disabled_live_engine_cmd(
         },
         .ResetSession { .. } => .Reset { code: 0i32 },
         .PhysFootprint => .Footprint { bytes: 0u64 },
+        .EvalLogits { .. } => .Logits { res: bloodengine.serve.LiveLogitsResult.unsupported() },
+        .DecodeBatch { .. } => .DecodeBatch { res: bloodengine.serve.LiveDecodeBatchResult.unsupported() },
     }
 }
 
@@ -2604,6 +2772,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
         ram_cache_mb: if cfg.prefix_cache == "pure-ssd" { 0u32 } else if cfg.ram_cache_mb > 0u32 { cfg.ram_cache_mb } else { 512u32 },
         ssd_cache_mb: ssd_mb,
         model_arch: model_arch,
+        max_batch_slots: if cfg.max_batch == 0u32 { 16u32 } else if cfg.max_batch > 16u32 { 16u32 } else { cfg.max_batch },
     })
 
     if cfg.smoke {
@@ -2655,13 +2824,20 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
         return 0u8
     }
 
-    // Attempt to load `<model>/tokenizer.json` if present
+    // Auto-attach tokenizer (HF `tokenizer.json` OR standalone `.gguf` embedded tokenizer via `bloodengine.formats`)
+    // AND load `<model>/generation_config.json` into `BundleSamplingDefaults` when present!
     if !cfg.model.is_empty() && cfg.model != "bloodengine-default" {
-        let tok_path = std.path.join(cfg.model, "tokenizer.json")
-        if std.sys.Fs.exists(tok_path) ?? false {
-            if bloodengine.serve.load_tokenizer_json_file(tok_path) is .Ok(tok) {
-                state.attach_tokenizer(move tok)
+        if !cli_path_ends_with_gguf(cfg.model) {
+            let gen_cfg_path = std.path.join(cfg.model, "generation_config.json")
+            if std.sys.Fs.exists(gen_cfg_path) ?? false {
+                let _ = state.load_generation_config_file(gen_cfg_path)
             }
+        }
+        if load_cli_tokenizer_from_model_path(cfg.model) is .Some((tok, gguf_arch)) {
+            if state.config.model_arch.is_empty() && !gguf_arch.is_empty() {
+                state.config.model_arch = gguf_arch
+            }
+            state.attach_tokenizer(move tok)
         }
     }
 

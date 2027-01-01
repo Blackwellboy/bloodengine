@@ -2008,6 +2008,8 @@ typedef int32_t  (*fn_be_v2_save_prefix_ssd)(be_engine_v2_t *, uint64_t, const c
 typedef int32_t  (*fn_be_v2_load_prefix_ssd)(be_engine_v2_t *, uint64_t, const char *, uint32_t *, be_session_step_out_v2_t *);
 typedef int32_t  (*fn_be_v2_reset_session)(be_engine_v2_t *, uint64_t);
 typedef uint64_t (*fn_be_v2_phys_footprint)(void);
+typedef int32_t  (*fn_be_v2_eval_logits)(be_engine_v2_t *, uint64_t, int32_t, float *, uint32_t, uint32_t *, be_session_step_out_v2_t *);
+typedef int32_t  (*fn_be_v2_decode_batch_v2)(be_engine_v2_t *, uint32_t, const uint64_t *, const int32_t *, int32_t *, be_session_step_out_v2_t *);
 
 typedef struct BeMetalV2Api {
     void *dylib_handle;
@@ -2024,6 +2026,8 @@ typedef struct BeMetalV2Api {
     fn_be_v2_load_prefix_ssd load_prefix_ssd;
     fn_be_v2_reset_session reset_session;
     fn_be_v2_phys_footprint phys_footprint;
+    fn_be_v2_eval_logits eval_logits;
+    fn_be_v2_decode_batch_v2 decode_batch_v2;
 } BeMetalV2Api;
 
 #define BE_V2_MAX_HANDLES 64u
@@ -2071,6 +2075,8 @@ static int32_t try_bind_v2_dylib_locked(const char *path) {
     g_v2_api.load_prefix_ssd = (fn_be_v2_load_prefix_ssd)dlsym(h, "be_engine_v2_load_prefix_ssd");
     g_v2_api.reset_session = (fn_be_v2_reset_session)dlsym(h, "be_engine_v2_reset_session");
     g_v2_api.phys_footprint = (fn_be_v2_phys_footprint)dlsym(h, "be_process_phys_footprint_bytes");
+    g_v2_api.eval_logits = (fn_be_v2_eval_logits)dlsym(h, "be_engine_v2_eval_logits");
+    g_v2_api.decode_batch_v2 = (fn_be_v2_decode_batch_v2)dlsym(h, "be_engine_v2_decode_batch_v2");
     return BE_OK;
 }
 
@@ -2426,4 +2432,76 @@ int32_t be_metal_v2_await_step(
     if (!eng) return BE_ERR_INVALID_ARG;
     if (!fn) return BE_ERR_UNAVAILABLE;
     return fn(eng, ticket, out_plan, out_result);
+}
+
+int32_t be_metal_v2_eval_logits(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t token_id,
+    float *out_logits_f32,
+    uint32_t vocab_cap,
+    uint32_t *out_vocab_len,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_vocab_len) *out_vocab_len = 0u;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!out_logits_f32 || vocab_cap == 0u || !out_vocab_len) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_eval_logits fn = g_v2_api.eval_logits;
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (!eng) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+    if (!fn) {
+        if (out_stats) out_stats->status_code = BE_ERR_UNSUPPORTED;
+        return BE_ERR_UNSUPPORTED;
+    }
+
+    int32_t rc = fn(eng, session_id, token_id, out_logits_f32, vocab_cap, out_vocab_len, out_stats);
+    if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
+        out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
+    }
+    return rc;
+}
+
+int32_t be_metal_v2_decode_batch_v2(
+    uint64_t handle,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    int32_t *out_tokens,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (slot_count == 0u || slot_count > 64u || !session_ids || !last_tokens || !out_tokens) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_decode_batch_v2 fn = g_v2_api.decode_batch_v2;
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (!eng) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+    if (!fn) {
+        if (out_stats) out_stats->status_code = BE_ERR_UNSUPPORTED;
+        return BE_ERR_UNSUPPORTED;
+    }
+
+    int32_t rc = fn(eng, slot_count, session_ids, last_tokens, out_tokens, out_stats);
+    if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
+        out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
+    }
+    return rc;
 }
