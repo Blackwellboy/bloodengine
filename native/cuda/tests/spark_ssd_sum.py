@@ -86,6 +86,26 @@ int main(int argc, char** argv) {
     assert(be_ssd_block_get_iov(&c, 7, 9, back, 2) == -4);
     assert(be_ssd_block_put_iov(&c, 7, 9, out, 3) == 0 && be_ssd_block_get_iov(&c, 7, 9, back, 2) == 0 && c.block_writes == 2);
     assert(be_ssd_block_put_iov(&c, 7, 9, out, 3) == 0 && c.block_writes == 2);
+    /* A block that was cut short, in its header or later, is not complete: the next save replaces it. Compressed ones too. */
+    for (size_t i = 0; i + 1 < big; i += 2) { a[i + 1] = (uint8_t)(0x3e | (a[i + 1] & 1)); } /* numbers of similar size, which pack well */
+    static const long cuts_at[] = {24, 4096, 1100000, -1}; /* -1: only the last page is missing */
+    uint64_t writes = c.block_writes;
+    for (uint32_t flags = 0; flags <= BE_SSD_FLAG_EXPSPLIT_F16; ++flags) {
+        const uint64_t id = 20 + flags;
+        struct stat st;
+        be_ssd_block_path(&c, id, path, sizeof(path));
+        assert(be_ssd_block_put_iov_flags(&c, id, 9, out, 3, flags) == 0 && c.block_writes == ++writes && stat(path, &st) == 0);
+        const long full = (long)st.st_size;
+        assert(!flags || full < (long)big);
+        assert(be_ssd_block_put_iov_flags(&c, id, 9, out, 3, flags) == 0 && c.block_writes == writes);
+        for (size_t k = 0; k < sizeof(cuts_at) / sizeof(*cuts_at); ++k) {
+            memset(b, 0, big);
+            assert(truncate(path, cuts_at[k] < 0 ? full - 4096 : cuts_at[k]) == 0);
+            assert(be_ssd_block_get_iov(&c, id, 9, back, 2) != 0);
+            assert(be_ssd_block_put_iov_flags(&c, id, 9, out, 3, flags) == 0 && c.block_writes == ++writes);
+            assert(be_ssd_block_get_iov(&c, id, 9, back, 2) == 0 && !memcmp(a, b, big));
+        }
+    }
     free(a); free(b);
     be_ssd_cache_free(&c);
 }

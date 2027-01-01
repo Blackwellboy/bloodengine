@@ -2395,6 +2395,30 @@ static inline int be_ssd_cache_get_iov(
     return 0;
 }
 
+/* Does this block file have a header of this version and all of its payload? Reads headers only, not the payload. */
+static inline int be_ssd_block_is_complete(FILE *f, uint64_t payload_bytes) {
+    be_ssd_blk_hdr_t bh;
+    if (fread(&bh, sizeof(bh), 1, f) != 1 || bh.magic != BE_SSD_BLK_MAGIC || bh.version != BE_SSD_BLK_VERSION ||
+        bh.payload_bytes != payload_bytes || bh.reserved > UINT32_MAX || !be_ssd_valid_codec_flags((uint32_t)bh.reserved)) {
+        return 0;
+    }
+    uint64_t end = sizeof(bh);
+    if (bh.reserved == BE_SSD_FLAG_NONE) {
+        end += payload_bytes;
+    } else { /* compressed: the length of each frame is in its own header */
+        for (uint64_t raw = 0u; raw < payload_bytes;) {
+            be_ssd_expsplit_frame_hdr_t fh;
+            if (fseek(f, (long)end, SEEK_SET) != 0 || fread(&fh, sizeof(fh), 1, f) != 1 ||
+                fh.magic != BE_SSD_EXPSPLIT_FRAME_MAGIC || fh.raw_bytes == 0u) {
+                return 0;
+            }
+            raw += fh.raw_bytes;
+            end += sizeof(fh) + (uint64_t)fh.packed_bytes;
+        }
+    }
+    return fseek(f, 0, SEEK_END) == 0 && (uint64_t)ftell(f) >= end;
+}
+
 /* MFlashKV Content-Addressed Immutable 4K-Token Block Delta Put with optional NEON exponent-split flags. */
 static inline int be_ssd_block_put_iov_flags(
     be_ssd_cache_t *c, uint64_t block_hash, uint64_t model_tag,
@@ -2403,16 +2427,16 @@ static inline int be_ssd_block_put_iov_flags(
     if (!c || !iovs || n_iovs == 0u || !be_ssd_valid_codec_flags(flags)) return -1;
     char bpath[592];
     be_ssd_block_path(c, block_hash, bpath, sizeof(bpath));
-    FILE *old = fopen(bpath, "rb");
-    if (old) {
-        uint32_t head[2] = { 0u, 0u };
-        const int same = fread(head, sizeof(head), 1, old) == 1 && head[0] == BE_SSD_BLK_MAGIC && head[1] == BE_SSD_BLK_VERSION;
-        fclose(old);
-        if (same) return 0; /* Content-addressed deduplication: already persisted on SSD! */
-    }
     size_t payload_bytes = 0u;
     for (size_t i = 0u; i < n_iovs; ++i) payload_bytes += iovs[i].len;
     if (payload_bytes == 0u) return -1;
+    /* Content-addressed deduplication: a complete block of this version is already on the SSD. One that was cut short is replaced. */
+    FILE *old = fopen(bpath, "rb");
+    if (old) {
+        const int same = be_ssd_block_is_complete(old, (uint64_t)payload_bytes);
+        fclose(old);
+        if (same) return 0;
+    }
     uint8_t *bounce = (uint8_t *)be_ssd_get_bounce(c);
     if (!bounce) return -4;
 
