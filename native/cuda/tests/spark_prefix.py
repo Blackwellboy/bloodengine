@@ -210,9 +210,9 @@ def test(tmp):
     for pool in (True, False):
         check("cold pair", pair(pool, seed=True), [(0,0,1)]*2)
         check("matching pair", pair(pool), [(0,136,1)]*2)
+    short = (tmp/"file0").read_bytes() if (tmp/"file0").exists() else None
     check("extended pair", pair(length=317), [(0,136,1)]*2)
     check("control failure", [r[0] for r in pair(fail=True)], [-7,-7])
-    short = (tmp/"file0").read_bytes() if (tmp/"file0").exists() else None
     (tmp/"file1").unlink(missing_ok=True)
     check("one miss", [r[:2] for r in pair(length=317)], [(0,0)]*2)
     if short:
