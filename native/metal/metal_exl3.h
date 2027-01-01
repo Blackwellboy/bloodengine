@@ -2615,6 +2615,7 @@ kernel void be_m_exl3_moe_down_reduce_m8(
 
     for (uint k_base = 0u; k_base < p.top_k; k_base += 8u) {
         const uint k_end = min(p.top_k, k_base + 8u);
+        const uint nu_bank = (k_base >> 3u) & 1u;
         if (sg == 0u && lane == 0u) {
             uint nu = 0u;
             for (uint r = 0u; r < mc; ++r) {
@@ -2636,11 +2637,11 @@ kernel void be_m_exl3_moe_down_reduce_m8(
                     }
                 }
             }
-            s_n_uniq[0] = nu;
+            s_n_uniq[nu_bank] = nu;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const uint nu = s_n_uniq[0];
+        const uint nu = s_n_uniq[nu_bank];
         for (uint u = 0u; u < nu; ++u) {
             const uint eid = s_eids[u];
             const uint mask = s_rmask[u];

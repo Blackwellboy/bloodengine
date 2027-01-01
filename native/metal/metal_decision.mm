@@ -3604,7 +3604,7 @@ static int run_decision_model(MtlDecCtx& ctx, const std::string& model_dir, cons
                               const std::string& ids_spec, const std::string& batch_lens_spec,
                               uint32_t batch_n, uint32_t seq_len, uint32_t iters,
                               const std::string& attn_mode_cli, uint32_t prefix_len_cli, float max_unk_cli,
-                              uint32_t matryoshka_dim, bool colbert_mode, bool force_varlen, float pad_floor,
+                              uint32_t matryoshka_dim, bool colbert_mode, bool force_varlen, bool no_varlen, float pad_floor,
                               const std::string& dump_out_path)
 {
     auto t0 = std::chrono::steady_clock::now();
@@ -3915,7 +3915,7 @@ static int run_decision_model(MtlDecCtx& ctx, const std::string& model_dir, cons
     const bool varlen_eligible = (!is_deberta && mode != "token_classify" &&
                                   (attn_mode == DEC_ATTN_BIDIR || attn_mode == DEC_ATTN_CAUSAL) &&
                                   prefix_len_cli == 0u);
-    const bool use_varlen = varlen_eligible && (force_varlen || is_ragged || !blens_cli.empty() || colbert_mode);
+    const bool use_varlen = !no_varlen && varlen_eligible && (force_varlen || is_ragged || !blens_cli.empty() || colbert_mode);
     const uint32_t M = use_varlen ? vpack.total_toks : (B * S);
     const uint32_t M_padded = B * S;
     uint32_t QDim = H * Hd, KvDim = Hkv * Hd;
@@ -5375,7 +5375,7 @@ int main(int argc, char** argv) {
         uint32_t batch = 1, seq_len = 128, iters = 10, prefix_len = 0, matryoshka_dim = 0;
         int cli_bits = -1, cli_gs = -1;
         float max_unk = -1.0f, pad_floor = -1e9f;
-        bool selftest = false, metal_aot_on = true, profile_ms = false, colbert_mode = false, force_varlen = false;
+        bool selftest = false, metal_aot_on = true, profile_ms = false, colbert_mode = false, force_varlen = false, no_varlen = false;
         auto parse_bool_str = [](const std::string& v) -> bool {
             return (v != "0" && v != "off" && v != "OFF" && v != "false" && v != "FALSE" && v != "no");
         };
@@ -5386,7 +5386,7 @@ int main(int argc, char** argv) {
                        "Usage: %s [--selftest] --model <dir> [--mode classify|token_classify|rerank|embed|decision|box|packed|joint_schema]\n"
                        "          [--attn-mode auto|bidir|causal|prefix_bidir|prefix_bidir_full|packed] [--prefix-len N]\n"
                        "          [--max-unk-fraction F] [--quant f16|int8] [--quant-mode M --bits B --group-size G]\n"
-                       "          [--batch B] [--seq S] [--batch-lens l0,l1,...] [--varlen] [--pad-floor -1e9]\n"
+                       "          [--batch B] [--seq S] [--batch-lens l0,l1,...] [--varlen|--no-varlen] [--pad-floor -1e9]\n"
                        "          [--matryoshka-dim D] [--colbert] [--ids \"...\"] [--metal-aot <on|off>] [--profile-ms] [--dump-out <f32.bin>]\n", argv[0]);
                 return 0;
             }
@@ -5403,7 +5403,8 @@ int main(int argc, char** argv) {
             else if (a == "--group-size" && i + 1 < argc) cli_gs = atoi(argv[++i]);
             else if (a == "--ids" && i + 1 < argc) ids_spec = argv[++i];
             else if (a == "--batch-lens" && i + 1 < argc) batch_lens_spec = argv[++i];
-            else if (a == "--varlen") force_varlen = true;
+            else if (a == "--varlen") { force_varlen = true; no_varlen = false; }
+            else if (a == "--no-varlen") { no_varlen = true; force_varlen = false; }
             else if (a == "--matryoshka-dim" && i + 1 < argc) matryoshka_dim = (uint32_t)atoi(argv[++i]);
             else if (a == "--colbert") colbert_mode = true;
             else if (a == "--batch" && i + 1 < argc) batch = (uint32_t)atoi(argv[++i]);
@@ -5434,6 +5435,6 @@ int main(int argc, char** argv) {
         if (model_dir.empty()) { fprintf(stderr, "Missing --model <dir>\n"); return 2; }
         return run_decision_model(ctx, model_dir, mode, ids_spec, batch_lens_spec, batch, seq_len, iters,
                                   attn_mode, prefix_len, max_unk, matryoshka_dim, colbert_mode,
-                                  force_varlen, pad_floor, dump_out);
+                                  force_varlen, no_varlen, pad_floor, dump_out);
     }
 }

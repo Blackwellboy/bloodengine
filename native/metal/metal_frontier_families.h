@@ -839,8 +839,8 @@ kernel void be_ff_inkling2_loop_blend(
     uint sg [[simdgroup_index_in_threadgroup]])
 {
     if (m >= p.M || p.D == 0u) return;
-    threadgroup float sm0[8];
-    threadgroup float sm1[8];
+    threadgroup float sm0[24]; /* 3 banks x 8 SGs: 0..7=mode0/max_p, 8..15=sum_p, 16..23=kl */
+    threadgroup float sm1[16]; /* 2 banks x 8 SGs: 0..7=mode0/max_c, 8..15=sum_c */
     threadgroup float sm2[8];
     device const float *hp = h_prev + ulong(m) * p.D;
     device const float *hc = h_cur + ulong(m) * p.D;
@@ -900,20 +900,19 @@ kernel void be_ff_inkling2_loop_blend(
             sc += metal::precise::exp(hc[d] - max_c);
         }
         sp = simd_sum(sp); sc = simd_sum(sc);
-        threadgroup_barrier(mem_flags::mem_threadgroup); /* all have read max_p, max_c */
-        if (lane == 0u) { sm0[sg] = sp; sm1[sg] = sc; }
+        if (lane == 0u) { sm0[8u + sg] = sp; sm1[8u + sg] = sc; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
-            float tsp = simd_sum((lane < 8u) ? sm0[lane] : 0.0f);
-            float tsc = simd_sum((lane < 8u) ? sm1[lane] : 0.0f);
+            float tsp = simd_sum((lane < 8u) ? sm0[8u + lane] : 0.0f);
+            float tsc = simd_sum((lane < 8u) ? sm1[8u + lane] : 0.0f);
             if (lane == 0u) {
-                sm0[0] = max_p + metal::precise::log(max(tsp, 1e-30f));
-                sm1[0] = max_c + metal::precise::log(max(tsc, 1e-30f));
+                sm0[8] = max_p + metal::precise::log(max(tsp, 1e-30f));
+                sm1[8] = max_c + metal::precise::log(max(tsc, 1e-30f));
                 sm2[0] = 1.0f / max(tsc, 1e-30f); /* max_prob = exp(max_c - lse_c) = 1 / tsc */
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float lse_p = sm0[0], lse_c = sm1[0], max_prob = sm2[0];
+        float lse_p = sm0[8], lse_c = sm1[8], max_prob = sm2[0];
 
         /* Pass 3: KL(p_cur || p_prev) = sum p_cur * (log_p_cur - log_p_prev) */
         float kl = 0.0f;
@@ -924,21 +923,20 @@ kernel void be_ff_inkling2_loop_blend(
             kl = fma(pc, lpc - lpp, kl);
         }
         kl = simd_sum(kl);
-        threadgroup_barrier(mem_flags::mem_threadgroup); /* all have read lse_p, lse_c */
-        if (lane == 0u) sm0[sg] = kl;
+        if (lane == 0u) sm0[16u + sg] = kl;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
-            float tkl = max(0.0f, simd_sum((lane < 8u) ? sm0[lane] : 0.0f));
+            float tkl = max(0.0f, simd_sum((lane < 8u) ? sm0[16u + lane] : 0.0f));
             if (lane == 0u) {
                 metrics[ulong(m) * 2u + 0u] = tkl;
                 metrics[ulong(m) * 2u + 1u] = max_prob;
                 uint ex = (tkl <= p.l1_or_kl_thresh && max_prob >= p.conf_or_rel_thresh) ? 1u : 0u;
                 exit_mask[m] = ex;
-                sm0[0] = float(ex);
+                sm0[16] = float(ex);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        converged = (sm0[0] > 0.5f) ? 1u : 0u;
+        converged = (sm0[16] > 0.5f) ? 1u : 0u;
     }
 
     float w_cur = (converged != 0u && p.freeze_on_exit != 0u) ? 1.0f : p.blend_alpha;
@@ -1964,8 +1962,8 @@ kernel void be_ff_raptor_router_plan(
 
     threadgroup float sProb[512];  /* 2,048 B */
     threadgroup float sSel[512];   /* 2,048 B */
-    threadgroup float sRed[4];     /* 16 B */
-    threadgroup uint  sIdx[4];     /* 16 B -> total 4,128 B */
+    threadgroup float sRed[16];    /* 64 B: 4 banks x 4 SGs (0=gate/topk, 4=max, 8=sum) */
+    threadgroup uint  sIdx[4];     /* 16 B -> total 4,176 B */
 
     /* 1. Compute shared_gate_scale[m] = sigmoid(dot(hidden[m], shared_gate_w) + gate_bias) */
     device const float *hm = hidden + ulong(m) * p.H;
@@ -1991,15 +1989,14 @@ kernel void be_ff_raptor_router_plan(
         float lmax = -INFINITY;
         for (uint e = tid; e < p.E; e += 128u) lmax = max(lmax, row[e]);
         lmax = simd_max(lmax);
-        threadgroup_barrier(mem_flags::mem_threadgroup); /* simdgroup 0 has read the gate sums */
-        if (lane == 0u) sRed[sg] = lmax;
+        if (lane == 0u) sRed[4u + sg] = lmax;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
-            float bm = simd_max((lane < 4u) ? sRed[lane] : -INFINITY);
-            if (lane == 0u) sRed[0] = bm;
+            float bm = simd_max((lane < 4u) ? sRed[4u + lane] : -INFINITY);
+            if (lane == 0u) sRed[4] = bm;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float rmax = sRed[0];
+        float rmax = sRed[4];
         float esum = 0.0f;
         for (uint e = tid; e < p.E; e += 128u) {
             float ev = metal::precise::exp(row[e] - rmax);
@@ -2007,15 +2004,14 @@ kernel void be_ff_raptor_router_plan(
             esum += ev;
         }
         esum = simd_sum(esum);
-        threadgroup_barrier(mem_flags::mem_threadgroup); /* all have read rmax */
-        if (lane == 0u) sRed[sg] = esum;
+        if (lane == 0u) sRed[8u + sg] = esum;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
-            float ts = simd_sum((lane < 4u) ? sRed[lane] : 0.0f);
-            if (lane == 0u) sRed[0] = (ts > 0.0f) ? (1.0f / ts) : 0.0f;
+            float ts = simd_sum((lane < 4u) ? sRed[8u + lane] : 0.0f);
+            if (lane == 0u) sRed[8] = (ts > 0.0f) ? (1.0f / ts) : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float inv_s = sRed[0];
+        float inv_s = sRed[8];
         for (uint e = tid; e < p.E; e += 128u) {
             float pv = sProb[e] * inv_s;
             sProb[e] = pv;

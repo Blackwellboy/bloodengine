@@ -541,7 +541,7 @@ kernel void be_a_sdpa_decode(
     }
 }
 
-/* ---------- Tiled Metal 3.2 simdgroup_half8x8 FlashAttention D=64 (BM=16, BN=32, 5.56 KiB GOLD TG SRAM) ----------
+/* ---------- Tiled Metal 3.2 simdgroup_half8x8 FlashAttention Hd<=64 (BM=16, BN=32, 5.56 KiB GOLD TG SRAM) ----------
  * Register-Q + Register-O + Aliased sKV/sS/sOut = 5,696 B (<= 8 KiB GOLD 4 TG/c, 0 BC, 0 B alloca)! */
 kernel void be_a_flash_sdpa_d64(
     device const float *q [[buffer(0)]],
@@ -555,9 +555,10 @@ kernel void be_a_flash_sdpa_d64(
     uint sg [[simdgroup_index_in_threadgroup]])
 {
     uint h = tgid.x, q0 = tgid.y * 16u;
-    if (h >= p.Hq || q0 >= p.Sq) return;
+    uint hd = p.Hd;
+    if (h >= p.Hq || q0 >= p.Sq || hd == 0u || hd > 64u) return;
     uint kvh = h / (p.Hq / p.Hkv);
-    uint Dq = p.Hq * 64u, Dkv = p.Hkv * 64u;
+    uint Dq = p.Hq * hd, Dkv = p.Hkv * hd;
     uint rows = min(16u, p.Sq - q0);
 
     /* 5,696 B total (5.56 KiB <= 8 KiB GOLD 4 TG/c, 0 BC, 0 B alloca):
@@ -570,7 +571,7 @@ kernel void be_a_flash_sdpa_d64(
 
     for (uint i = tid; i < 16u * 64u; i += 64u) {
         uint r = i >> 6u, d = i & 63u;
-        float qv = (r < rows) ? q[ulong(q0 + r) * Dq + h * 64u + d] : 0.0f;
+        float qv = (r < rows && d < hd) ? q[ulong(q0 + r) * Dq + h * hd + d] : 0.0f;
         sKV[r * 68u + d] = half(clamp(qv * p.scale, -65504.0f, 65504.0f));
     }
     if (tid < 16u) { sM[tid] = -INFINITY; sL[tid] = 0.0f; sA[tid] = 1.0f; }
@@ -604,7 +605,7 @@ kernel void be_a_flash_sdpa_d64(
         uint bk = min(32u, k_lim - k0);
         for (uint i = tid; i < 32u * 64u; i += 64u) {
             uint r = i >> 6u, d = i & 63u;
-            float kv = (r < bk) ? k[ulong(k0 + r) * Dkv + kvh * 64u + d] : 0.0f;
+            float kv = (r < bk && d < hd) ? k[ulong(k0 + r) * Dkv + kvh * hd + d] : 0.0f;
             sKV[r * 68u + d] = half(clamp(kv, -65504.0f, 65504.0f));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -676,7 +677,7 @@ kernel void be_a_flash_sdpa_d64(
 
         for (uint i = tid; i < 32u * 64u; i += 64u) {
             uint r = i >> 6u, d = i & 63u;
-            float vv = (r < bk) ? v[ulong(k0 + r) * Dkv + kvh * 64u + d] : 0.0f;
+            float vv = (r < bk && d < hd) ? v[ulong(k0 + r) * Dkv + kvh * hd + d] : 0.0f;
             sKV[r * 68u + d] = half(clamp(vv, -65504.0f, 65504.0f));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -708,9 +709,9 @@ kernel void be_a_flash_sdpa_d64(
         uint r = r0 + rr;
         if (r < rows) {
             float inv = (sL[r] > 0.0f) ? (1.0f / sL[r]) : 0.0f;
-            device float *op = out + ulong(q0 + r) * Dq + h * 64u;
-            op[lane]       = sOut[r * 68u + lane]       * inv;
-            op[lane + 32u] = sOut[r * 68u + lane + 32u] * inv;
+            device float *op = out + ulong(q0 + r) * Dq + h * hd;
+            if (lane       < hd) op[lane]       = sOut[r * 68u + lane]       * inv;
+            if (lane + 32u < hd) op[lane + 32u] = sOut[r * 68u + lane + 32u] * inv;
         }
     }
 }
@@ -1049,7 +1050,7 @@ kernel void be_a_sdpa_batched(
     if (lane + 96u  < p.Hd) oh[lane + 96u] = a3 * inv;
 }
 
-/* ---------- Batched Multi-Window FlashAttention D=64 (5,696 B GOLD TG SRAM, 0 BC, 0 B alloca) ---------- */
+/* ---------- Batched Multi-Window FlashAttention Hd<=64 (5,696 B GOLD TG SRAM, 0 BC, 0 B alloca) ---------- */
 kernel void be_a_flash_sdpa_d64_batched(
     device const float *q [[buffer(0)]],
     device const float *k [[buffer(1)]],
@@ -1062,9 +1063,10 @@ kernel void be_a_flash_sdpa_d64_batched(
     uint sg [[simdgroup_index_in_threadgroup]])
 {
     uint h = tgid.x, q0 = tgid.y * 16u, bi = tgid.z;
-    if (h >= p.Hq || q0 >= p.Sq || bi >= p.B) return;
+    uint hd = p.Hd;
+    if (h >= p.Hq || q0 >= p.Sq || bi >= p.B || hd == 0u || hd > 64u) return;
     uint kvh = h / (p.Hq / p.Hkv);
-    uint Dq = p.Hq * 64u, Dkv = p.Hkv * 64u;
+    uint Dq = p.Hq * hd, Dkv = p.Hkv * hd;
     uint rows = min(16u, p.Sq - q0);
     device const float *q_b = q + ulong(bi) * p.Sq * Dq;
     device const float *k_b = k + ulong(bi) * p.Sk * Dkv;
@@ -1079,7 +1081,7 @@ kernel void be_a_flash_sdpa_d64_batched(
 
     for (uint i = tid; i < 16u * 64u; i += 64u) {
         uint r = i >> 6u, d = i & 63u;
-        float qv = (r < rows) ? q_b[ulong(q0 + r) * Dq + h * 64u + d] : 0.0f;
+        float qv = (r < rows && d < hd) ? q_b[ulong(q0 + r) * Dq + h * hd + d] : 0.0f;
         sKV[r * 68u + d] = half(clamp(qv * p.scale, -65504.0f, 65504.0f));
     }
     if (tid < 16u) { sM[tid] = -INFINITY; sL[tid] = 0.0f; sA[tid] = 1.0f; }
@@ -1111,7 +1113,7 @@ kernel void be_a_flash_sdpa_d64_batched(
         uint bk = min(32u, k_lim - k0);
         for (uint i = tid; i < 32u * 64u; i += 64u) {
             uint r = i >> 6u, d = i & 63u;
-            float kv = (r < bk) ? k_b[ulong(k0 + r) * Dkv + kvh * 64u + d] : 0.0f;
+            float kv = (r < bk && d < hd) ? k_b[ulong(k0 + r) * Dkv + kvh * hd + d] : 0.0f;
             sKV[r * 68u + d] = half(clamp(kv, -65504.0f, 65504.0f));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1178,7 +1180,7 @@ kernel void be_a_flash_sdpa_d64_batched(
 
         for (uint i = tid; i < 32u * 64u; i += 64u) {
             uint r = i >> 6u, d = i & 63u;
-            float vv = (r < bk) ? v_b[ulong(k0 + r) * Dkv + kvh * 64u + d] : 0.0f;
+            float vv = (r < bk && d < hd) ? v_b[ulong(k0 + r) * Dkv + kvh * hd + d] : 0.0f;
             sKV[r * 68u + d] = half(clamp(vv, -65504.0f, 65504.0f));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1209,9 +1211,9 @@ kernel void be_a_flash_sdpa_d64_batched(
         uint r = r0 + rr;
         if (r < rows) {
             float inv = (sL[r] > 0.0f) ? (1.0f / sL[r]) : 0.0f;
-            device float *op = o_b + ulong(q0 + r) * Dq + h * 64u;
-            op[lane]       = sOut[r * 68u + lane]       * inv;
-            op[lane + 32u] = sOut[r * 68u + lane + 32u] * inv;
+            device float *op = o_b + ulong(q0 + r) * Dq + h * hd;
+            if (lane       < hd) op[lane]       = sOut[r * 68u + lane]       * inv;
+            if (lane + 32u < hd) op[lane + 32u] = sOut[r * 68u + lane + 32u] * inv;
         }
     }
 }
@@ -3272,7 +3274,7 @@ static int run_whisper(MtlAudioCtx& ctx, const std::string& model_dir, const std
             struct { uint32_t B, Sq, Sk, Hq, Hkv, Hd; float sc; uint32_t cm, qoff; } sp = {
                 bw, S_enc, S_enc, H_enc, H_enc, Hd, 1.0f / sqrtf((float)Hd), 0u, 0u
             };
-            if (Hd == 64u && S_enc >= 32u && ctx.p_flash64_b) {
+            if (Hd <= 64u && S_enc >= 32u && ctx.p_flash64_b) {
                 [enc setComputePipelineState:ctx.p_flash64_b];
                 [enc setBuffer:b_eq offset:0 atIndex:0]; [enc setBuffer:b_ek offset:0 atIndex:1];
                 [enc setBuffer:b_ev offset:0 atIndex:2]; [enc setBuffer:b_eatt offset:0 atIndex:3]; [enc setBytes:&sp length:sizeof(sp) atIndex:4];
@@ -3665,10 +3667,17 @@ static int run_moonshine(MtlAudioCtx& ctx, const std::string& model_dir, const s
                     struct { uint32_t B, Sq, Sk, Hq, Hkv, Hd; float sc; uint32_t cm, qoff; } sp = {
                         bw, T3, T3, H, H, Hd, 1.0f / sqrtf((float)Hd), 0u, 0u
                     };
-                    [enc setComputePipelineState:ctx.p_sdpa_b];
-                    [enc setBuffer:b_eq offset:0 atIndex:0]; [enc setBuffer:b_ek offset:0 atIndex:1];
-                    [enc setBuffer:b_ev offset:0 atIndex:2]; [enc setBuffer:b_eatt offset:0 atIndex:3]; [enc setBytes:&sp length:sizeof(sp) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(H, T3, bw) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    if (Hd <= 64u && T3 >= 32u && ctx.p_flash64_b) {
+                        [enc setComputePipelineState:ctx.p_flash64_b];
+                        [enc setBuffer:b_eq offset:0 atIndex:0]; [enc setBuffer:b_ek offset:0 atIndex:1];
+                        [enc setBuffer:b_ev offset:0 atIndex:2]; [enc setBuffer:b_eatt offset:0 atIndex:3]; [enc setBytes:&sp length:sizeof(sp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake(H, (T3 + 15u) / 16u, bw) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    } else {
+                        [enc setComputePipelineState:ctx.p_sdpa_b];
+                        [enc setBuffer:b_eq offset:0 atIndex:0]; [enc setBuffer:b_ek offset:0 atIndex:1];
+                        [enc setBuffer:b_ev offset:0 atIndex:2]; [enc setBuffer:b_eatt offset:0 atIndex:3]; [enc setBytes:&sp length:sizeof(sp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake(H, T3, bw) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    }
                     ctx.enc_lin(enc, el[i].o, b_eatt, 0, b_enc, 0, bw * T3, 0u, 1.0f);
 
                     ctx.enc_ln(enc, b_enc, el[i].ln2w, el[i].ln2b, b_en, bw * T3, D);
@@ -4041,6 +4050,47 @@ int main(int argc, char** argv) {
                     const float* or_ = (const float*)[bo_r contents];
                     for (size_t i = 0; i < hq.size(); ++i) {
                         flash64_err = std::max(flash64_err, fabs((double)of[i] - (double)or_[i]));
+                    }
+                }
+            }
+
+            /* Moonshine Hd=52 batched FlashAttention parity check (p_flash64_b vs scalar p_sdpa_b) */
+            double flash52_err = 0.0, flash52_causal_err = 0.0;
+            if (ctx.p_flash64_b && ctx.p_sdpa_b) {
+                const uint32_t B52 = 3u, Sq = 69u, Sk = 67u, Hq = 8u, Hkv = 8u, Hd = 52u;
+                std::vector<float> hq((size_t)B52 * Sq * Hq * Hd), hk((size_t)B52 * Sk * Hkv * Hd), hv((size_t)B52 * Sk * Hkv * Hd);
+                for (size_t i = 0; i < hq.size(); ++i) hq[i] = sinf((float)i * 0.073f + 0.1f) * 0.45f;
+                for (size_t i = 0; i < hk.size(); ++i) {
+                    hk[i] = cosf((float)i * 0.061f - 0.2f) * 0.45f;
+                    hv[i] = sinf((float)i * 0.047f + 0.4f) * 0.45f;
+                }
+                id<MTLBuffer> bq = [ctx.dev newBufferWithBytes:hq.data() length:hq.size() * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bk = [ctx.dev newBufferWithBytes:hk.data() length:hk.size() * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bv = [ctx.dev newBufferWithBytes:hv.data() length:hv.size() * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bo_f = [ctx.dev newBufferWithLength:hq.size() * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bo_r = [ctx.dev newBufferWithLength:hq.size() * 4 options:MTLResourceStorageModeShared];
+                for (uint32_t causal = 0u; causal <= 1u; ++causal) {
+                    struct { uint32_t B, Sq, Sk, Hq, Hkv, Hd; float sc; uint32_t cm, qoff; } sp = {
+                        B52, Sq, Sk, Hq, Hkv, Hd, 1.0f / sqrtf((float)Hd), causal, 0u
+                    };
+                    id<MTLCommandBuffer> cbf = [ctx.queue commandBuffer];
+                    id<MTLComputeCommandEncoder> encf = [cbf computeCommandEncoder];
+                    [encf setComputePipelineState:ctx.p_flash64_b];
+                    [encf setBuffer:bq offset:0 atIndex:0]; [encf setBuffer:bk offset:0 atIndex:1];
+                    [encf setBuffer:bv offset:0 atIndex:2]; [encf setBuffer:bo_f offset:0 atIndex:3];
+                    [encf setBytes:&sp length:sizeof(sp) atIndex:4];
+                    [encf dispatchThreadgroups:MTLSizeMake(Hq, (Sq + 15u) / 16u, B52) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [encf setComputePipelineState:ctx.p_sdpa_b];
+                    [encf setBuffer:bq offset:0 atIndex:0]; [encf setBuffer:bk offset:0 atIndex:1];
+                    [encf setBuffer:bv offset:0 atIndex:2]; [encf setBuffer:bo_r offset:0 atIndex:3];
+                    [encf setBytes:&sp length:sizeof(sp) atIndex:4];
+                    [encf dispatchThreadgroups:MTLSizeMake(Hq, Sq, B52) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    [encf endEncoding]; [cbf commit]; [cbf waitUntilCompleted];
+                    const float* of = (const float*)[bo_f contents];
+                    const float* or_ = (const float*)[bo_r contents];
+                    double& dst_err = (causal == 0u) ? flash52_err : flash52_causal_err;
+                    for (size_t i = 0; i < hq.size(); ++i) {
+                        dst_err = std::max(dst_err, fabs((double)of[i] - (double)or_[i]));
                     }
                 }
             }
@@ -4546,13 +4596,13 @@ int main(int argc, char** argv) {
             double lim_o = (qm == AQ_Q4) ? 1e-2 : ((qm == AQ_INT8) ? 1e-3 : 5e-4);
             bool ok = (gemm_err < lim_m && gemv_err < lim_v && moon_gemm_err < lim_m * 1.5 &&
                        moon_gemv_err < lim_v * 1.5 && outlier_err < lim_o && flash64_err < 3e-3 &&
-                       sdpa_dec_err < 1e-5 && win_ok && pcm_ok && pcm_err < 1e-4 &&
-                       batch4_ok && vad_ok && ts_ok);
+                       flash52_err < 1e-4 && flash52_causal_err < 3e-3 && sdpa_dec_err < 1e-5 &&
+                       win_ok && pcm_ok && pcm_err < 1e-4 && batch4_ok && vad_ok && ts_ok);
             printf("METAL_AUDIO_SELFTEST nax=%d q=%s gemm_err=%.3e gemv_gelu_err=%.3e moon_gemm_err=%.3e moon_gemv_err=%.3e "
-                   "outlier_err=%.3e flash64_err=%.3e sdpa_dec_err=%.3e win_ok=%d pcm_multich_err=%.3e pcm_ok=%d "
+                   "outlier_err=%.3e flash64_err=%.3e flash52_err=%.3e flash52_causal_err=%.3e sdpa_dec_err=%.3e win_ok=%d pcm_multich_err=%.3e pcm_ok=%d "
                    "batch4_err=%.3e batch4_abba_x=%.2fx batch4_rtfx=%.0fx batch4_ok=%d vad_ok=%d ts_ok=%d PASS=%d\n",
                    ctx.has_nax ? 1 : 0, audio_quant_name(ctx.qmode),
-                   gemm_err, gemv_err, moon_gemm_err, moon_gemv_err, outlier_err, flash64_err, sdpa_dec_err,
+                   gemm_err, gemv_err, moon_gemm_err, moon_gemv_err, outlier_err, flash64_err, flash52_err, flash52_causal_err, sdpa_dec_err,
                    win_ok ? 1 : 0, pcm_err, pcm_ok ? 1 : 0,
                    batch4_err, batch4_abba_x, batch4_rtfx, batch4_ok ? 1 : 0, vad_ok ? 1 : 0, ts_ok ? 1 : 0, ok ? 1 : 0);
             return ok ? 0 : 1;

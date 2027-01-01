@@ -239,8 +239,8 @@ kernel void be_m_dfly2_coupled_verify(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float sm[8];
-    threadgroup float sm_v[8];
+    threadgroup float sm[16];   /* 2 banks x 8 SGs: 0..7=max_t, 8..15=sum_t */
+    threadgroup float sm_v[24]; /* 3 banks x 8 SGs: 0..7=max_d/greedy, 8..15=sum_d, 16..23=residual */
     threadgroup int   sm_i[8];
     threadgroup uint  s_accepted;
     threadgroup uint  s_stopped;
@@ -305,17 +305,16 @@ kernel void be_m_dfly2_coupled_verify(
             if (k < p.K) sum_d += metal::precise::exp(dl[v] * inv_t - max_d);
         }
         float st = simd_sum(sum_t), sd = simd_sum(sum_d);
-        threadgroup_barrier(mem_flags::mem_threadgroup); /* all have read max_t, max_d */
-        if (lane == 0u) { sm[sg] = st; sm_v[sg] = sd; }
+        if (lane == 0u) { sm[8u + sg] = st; sm_v[8u + sg] = sd; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
-            float gt = simd_sum((lane < 8u) ? sm[lane] : 0.0f);
-            float gd = simd_sum((lane < 8u) ? sm_v[lane] : 0.0f);
-            if (lane == 0u) { sm[0] = gt; sm_v[0] = gd; }
+            float gt = simd_sum((lane < 8u) ? sm[8u + lane] : 0.0f);
+            float gd = simd_sum((lane < 8u) ? sm_v[8u + lane] : 0.0f);
+            if (lane == 0u) { sm[8] = gt; sm_v[8] = gd; }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float inv_zt = (sm[0] > 0.0f) ? (1.0f / sm[0]) : 0.0f;
-        float inv_zd = (sm_v[0] > 0.0f) ? (1.0f / sm_v[0]) : 0.0f;
+        float inv_zt = (sm[8] > 0.0f) ? (1.0f / sm[8]) : 0.0f;
+        float inv_zd = (sm_v[8] > 0.0f) ? (1.0f / sm_v[8]) : 0.0f;
 
         uint r_acc = dfly2_pcg_u32(p.seed_lo ^ (p.step_base + k), p.seed_hi, 0xA5A5u + k);
         float u_acc = (float(r_acc >> 8u) + 0.5f) * (1.0f / 16777216.0f);
@@ -350,11 +349,10 @@ kernel void be_m_dfly2_coupled_verify(
             float ov = simd_shuffle_down(best_g, off); int oi = simd_shuffle_down(best_id, off);
             if (ov > best_g || (ov == best_g && oi < best_id)) { best_g = ov; best_id = oi; }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup); /* all have read inv_zd */
-        if (lane == 0u) { sm_v[sg] = best_g; sm_i[sg] = best_id; }
+        if (lane == 0u) { sm_v[16u + sg] = best_g; sm_i[sg] = best_id; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
-            float tv = (lane < 8u) ? sm_v[lane] : -1e30f;
+            float tv = (lane < 8u) ? sm_v[16u + lane] : -1e30f;
             int   ti = (lane < 8u) ? sm_i[lane] : 0;
             for (uint off = 4u; off > 0u; off >>= 1u) {
                 float ov = simd_shuffle_down(tv, off); int oi = simd_shuffle_down(ti, off);

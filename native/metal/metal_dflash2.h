@@ -879,8 +879,8 @@ kernel void be_m_df2_markov_tree_select(
     threadgroup float f_prob[96];
     threadgroup uint  f_cnt;
 
-    threadgroup int   s_exp_node;
-    threadgroup uint  s_done;
+    threadgroup int   s_exp_node[2]; /* 2-bank ping-pong across loop iters (zero-barrier WAR-free) */
+    threadgroup uint  s_done[2];
 
     uint max_n = min(p.max_nodes, 32u);
     if (tid == 0u) {
@@ -892,14 +892,17 @@ kernel void be_m_df2_markov_tree_select(
         t_topk[0] = 0u;
         t_prob[0] = 1.0f;
         f_cnt = 0u;
-        s_exp_node = 0;
-        s_done = (max_n <= 1u || p.depth == 0u) ? 1u : 0u;
+        s_exp_node[0] = 0;
+        s_exp_node[1] = -1;
+        s_done[0] = (max_n <= 1u || p.depth == 0u) ? 1u : 0u;
+        s_done[1] = 0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint iter = 0u; iter < 32u; ++iter) {
-        if (s_done != 0u) break;
-        int u = s_exp_node;
+        uint cur = iter & 1u, nxt = cur ^ 1u;
+        if (s_done[cur] != 0u) break;
+        int u = s_exp_node[cur];
         if (u >= 0 && t_dep[uint(u)] < p.depth) {
             uint row = t_dep[uint(u)];
             if (p.use_edges != 0u) {
@@ -985,7 +988,8 @@ kernel void be_m_df2_markov_tree_select(
 
         if (tid == 0u) {
             if (t_cnt >= max_n || f_cnt == 0u) {
-                s_done = 1u;
+                s_done[nxt] = 1u;
+                s_exp_node[nxt] = -1;
             } else {
                 float bp = -1.0f; int bi = -1;
                 for (uint i = 0u; i < f_cnt; ++i) {
@@ -994,7 +998,8 @@ kernel void be_m_df2_markov_tree_select(
                     }
                 }
                 if (bi < 0) {
-                    s_done = 1u;
+                    s_done[nxt] = 1u;
+                    s_exp_node[nxt] = -1;
                 } else {
                     uint idx = t_cnt++;
                     int par = f_par[uint(bi)];
@@ -1012,8 +1017,8 @@ kernel void be_m_df2_markov_tree_select(
                         f_topk[uint(bi)] = f_topk[last];
                         f_prob[uint(bi)] = f_prob[last];
                     }
-                    s_exp_node = int(idx);
-                    if (t_cnt >= max_n) s_done = 1u;
+                    s_exp_node[nxt] = int(idx);
+                    s_done[nxt] = (t_cnt >= max_n) ? 1u : 0u;
                 }
             }
         }
@@ -2100,13 +2105,15 @@ kernel void be_spec_exact_reject_sample(
     threadgroup float s_rv[128];
     threadgroup float sh_f[8];
     threadgroup uint  sh_u[8];
-    threadgroup uint  s_ctrl[4]; /* 0=accepted, 1=emitted, 2=reject_pos, 3=stopped */
+    threadgroup uint  s_ctrl[5]; /* 0=accepted, 1=emitted, 2=reject_pos, 3..4=ping-pong stopped */
 
-    if (tid == 0u) { s_ctrl[0] = 0u; s_ctrl[1] = 0u; s_ctrl[2] = p.K; s_ctrl[3] = 0u; }
+    if (tid == 0u) { s_ctrl[0] = 0u; s_ctrl[1] = 0u; s_ctrl[2] = p.K; s_ctrl[3] = 0u; s_ctrl[4] = 0u; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint pos = 0u; pos <= p.K; ++pos) {
-        if (s_ctrl[3] != 0u) break;
+        uint stop_cur = 3u + (pos & 1u);
+        uint stop_nxt = 3u + ((pos + 1u) & 1u);
+        if (s_ctrl[stop_cur] != 0u) break;
 
         /* 1. Greedy limit (temperature <= 0): exact 0-ULP argmax match! */
         if (p.temperature <= 0.0f) {
@@ -2115,11 +2122,12 @@ kernel void be_spec_exact_reject_sample(
                 if (pos < p.K && draft_ids[pos] == t_tok) {
                     out_tokens[pos] = t_tok;
                     s_ctrl[0] = pos + 1u;
+                    s_ctrl[stop_nxt] = 0u;
                 } else {
                     out_tokens[pos] = t_tok;
                     s_ctrl[1] = pos + 1u;
                     s_ctrl[2] = pos;
-                    s_ctrl[3] = 1u;
+                    s_ctrl[stop_nxt] = 1u;
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2148,7 +2156,7 @@ kernel void be_spec_exact_reject_sample(
                     out_tokens[pos] = chosen;
                     s_ctrl[1] = pos + 1u;
                     s_ctrl[2] = pos;
-                    s_ctrl[3] = 1u;
+                    s_ctrl[stop_nxt] = 1u;
                 }
             } else {
                 /* Uncertified bonus draw using u_res via exact full-vocab CDF */
@@ -2197,7 +2205,7 @@ kernel void be_spec_exact_reject_sample(
                     out_tokens[pos] = chosen;
                     s_ctrl[1] = pos + 1u;
                     s_ctrl[2] = pos;
-                    s_ctrl[3] = 1u;
+                    s_ctrl[stop_nxt] = 1u;
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2236,6 +2244,7 @@ kernel void be_spec_exact_reject_sample(
                 if (tid == 0u) {
                     out_tokens[pos] = x;
                     s_ctrl[0] = pos + 1u;
+                    s_ctrl[stop_nxt] = 0u;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 continue;
@@ -2275,7 +2284,7 @@ kernel void be_spec_exact_reject_sample(
                 out_tokens[pos] = chosen;
                 s_ctrl[1] = pos + 1u;
                 s_ctrl[2] = pos;
-                s_ctrl[3] = 1u;
+                s_ctrl[stop_nxt] = 1u;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             break;
@@ -2342,7 +2351,7 @@ kernel void be_spec_exact_reject_sample(
             float z_r = be_spec_tg256_sum(zr_l, sh_f, lane, sg);
 
             if (x >= 0 && uint(x) < p.V && u_acc * qx <= px) {
-                if (tid == 0u) { out_tokens[pos] = x; s_ctrl[0] = pos + 1u; }
+                if (tid == 0u) { out_tokens[pos] = x; s_ctrl[0] = pos + 1u; s_ctrl[stop_nxt] = 0u; }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 continue;
             }
@@ -2414,7 +2423,7 @@ kernel void be_spec_exact_reject_sample(
                 out_tokens[pos] = chosen;
                 s_ctrl[1] = pos + 1u;
                 s_ctrl[2] = pos;
-                s_ctrl[3] = 1u;
+                s_ctrl[stop_nxt] = 1u;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             break;

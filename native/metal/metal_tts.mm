@@ -1518,17 +1518,30 @@ static std::string simple_english_to_ipa(const std::string& text) {
         auto it = lex.find(w);
         if (it != lex.end()) { out += it->second; }
         else {
-            for (size_t i = 0; i < w.size(); ++i) {
+            auto has_vowel = [](const std::string& s, size_t n) -> bool {
+                for (size_t k = 0; k < n; ++k) {
+                    char ch = s[k];
+                    if (ch == 'a' || ch == 'e' || ch == 'i' || ch == 'o' || ch == 'u' || ch == 'y') return true;
+                }
+                return false;
+            };
+            const bool has_ed_suffix = (w.size() >= 4u &&
+                                        w[w.size() - 2u] == 'e' && w[w.size() - 1u] == 'd' &&
+                                        w[w.size() - 3u] != 'e' &&
+                                        has_vowel(w, w.size() - 2u));
+            const size_t stem_len = has_ed_suffix ? (w.size() - 2u) : w.size();
+            const size_t w_start = out.size();
+            for (size_t i = 0; i < stem_len; ++i) {
                 char c = w[i];
-                if (c == 'c' && i + 1 < w.size() && w[i + 1] == 'h') { out += "\xCA\xA7"; ++i; }
-                else if (c == 'c' && i + 1 < w.size() && w[i + 1] == 'k') { out.push_back('k'); ++i; }
-                else if (c == 's' && i + 1 < w.size() && w[i + 1] == 'h') { out += "\xCA\x83"; ++i; }
-                else if (c == 't' && i + 1 < w.size() && w[i + 1] == 'h') { out += "\xCE\xB8"; ++i; }
-                else if (c == 'n' && i + 1 < w.size() && w[i + 1] == 'g') { out += "\xC5\x8B"; ++i; }
-                else if (c == 'p' && i + 1 < w.size() && w[i + 1] == 'h') { out += "f"; ++i; }
-                else if (c == 'q' && i + 1 < w.size() && w[i + 1] == 'u') { out += "kw"; ++i; }
-                else if (c == 'o' && i + 1 < w.size() && w[i + 1] == 'o') { out += "u\xCB\x90"; ++i; }
-                else if (c == 'e' && i + 1 < w.size() && w[i + 1] == 'e') { out += "i\xCB\x90"; ++i; }
+                if (c == 'c' && i + 1 < stem_len && w[i + 1] == 'h') { out += "\xCA\xA7"; ++i; }
+                else if (c == 'c' && i + 1 < stem_len && w[i + 1] == 'k') { out.push_back('k'); ++i; }
+                else if (c == 's' && i + 1 < stem_len && w[i + 1] == 'h') { out += "\xCA\x83"; ++i; }
+                else if (c == 't' && i + 1 < stem_len && w[i + 1] == 'h') { out += "\xCE\xB8"; ++i; }
+                else if (c == 'n' && i + 1 < stem_len && w[i + 1] == 'g') { out += "\xC5\x8B"; ++i; }
+                else if (c == 'p' && i + 1 < stem_len && w[i + 1] == 'h') { out += "f"; ++i; }
+                else if (c == 'q' && i + 1 < stem_len && w[i + 1] == 'u') { out += "kw"; ++i; }
+                else if (c == 'o' && i + 1 < stem_len && w[i + 1] == 'o') { out += "u\xCB\x90"; ++i; }
+                else if (c == 'e' && i + 1 < stem_len && w[i + 1] == 'e') { out += "i\xCB\x90"; ++i; }
                 else if (c == 'g') out += "\xC9\xA1"; /* ɡ */
                 else if (c == 'r') out += "\xC9\xB9";
                 else if (c == 'e') out += "\xC9\x9B";
@@ -1541,6 +1554,22 @@ static std::string simple_english_to_ipa(const std::string& text) {
                     out.push_back((nxt == 'e' || nxt == 'i' || nxt == 'y') ? 's' : 'k');
                 }
                 else out.push_back(c);
+            }
+            if (has_ed_suffix && out.size() > w_start) {
+                const size_t slen = out.size() - w_start;
+                const char last = out.back();
+                auto ends_utf8 = [&](const char* seq, size_t n) -> bool {
+                    return slen >= n && out.compare(out.size() - n, n, seq, n) == 0;
+                };
+                if (last == 't' || last == 'd') {
+                    out += "\xC9\xAA""d"; /* /ɪd/ after alveolar stops /t, d/ */
+                } else if (last == 'p' || last == 'k' || last == 'f' || last == 's' || last == 'x' ||
+                           ends_utf8("\xCA\x83", 2u) || /* ʃ */
+                           ends_utf8("\xCA\xA7", 2u))   /* ʧ */ {
+                    out.push_back('t'); /* voiceless /t/ after voiceless obstruents /p,k,f,s,ʃ,tʃ/ */
+                } else {
+                    out.push_back('d'); /* voiced /d/ otherwise */
+                }
             }
         }
         w.clear();
@@ -3573,6 +3602,9 @@ int main(int argc, char** argv) {
             /* 8. Verify English orthographic 'c' G2P mapping + Multi-Lang G2P (EN/KO/JA-Kana/ZH-Pinyin/ES/FR/DE) */
             std::string ipa_c_main = simple_english_to_ipa("calm crossed city back");
             std::string ipa_c_more = simple_english_to_ipa("center cycle cat church");
+            std::string ipa_ed_t   = simple_english_to_ipa("chased a walked helped kissed watched washed");
+            std::string ipa_ed_id  = simple_english_to_ipa("wanted needed started");
+            std::string ipa_ed_d   = simple_english_to_ipa("played called moved red shed");
             bool g2p_c_ok = (ipa_c_main.find('c') == std::string::npos &&
                              ipa_c_more.find('c') == std::string::npos &&
                              ipa_c_main.find("k\xC3\xA6lm") != std::string::npos &&
@@ -3583,7 +3615,22 @@ int main(int argc, char** argv) {
                              ipa_c_more.find("s\xC9\x9Bnt") == 0u &&
                              ipa_c_more.find("sykl") != std::string::npos &&
                              ipa_c_more.find("k\xC3\xA6t") != std::string::npos &&
-                             ipa_c_more.find("\xCA\xA7") != std::string::npos);
+                             ipa_c_more.find("\xCA\xA7") != std::string::npos &&
+                             ipa_ed_t.find("\xCA\xA7\xC3\xA6st \xC9\x99") != std::string::npos &&
+                             ipa_ed_t.find("w\xC3\xA6lkt") != std::string::npos &&
+                             ipa_ed_t.find("h\xC9\x9Blpt") != std::string::npos &&
+                             ipa_ed_t.find("k\xC9\xAAsst") != std::string::npos &&
+                             ipa_ed_t.find("w\xC3\xA6t\xCA\xA7t") != std::string::npos &&
+                             ipa_ed_t.find("w\xC3\xA6\xCA\x83t") != std::string::npos &&
+                             ipa_ed_t.find("\xC9\x9B""d") == std::string::npos &&
+                             ipa_ed_id.find("w\xC3\xA6nt\xC9\xAA""d") != std::string::npos &&
+                             ipa_ed_id.find("ni\xCB\x90""d\xC9\xAA""d") != std::string::npos &&
+                             ipa_ed_id.find("st\xC3\xA6\xC9\xB9t\xC9\xAA""d") != std::string::npos &&
+                             ipa_ed_d.find("pl\xC3\xA6yd") != std::string::npos &&
+                             ipa_ed_d.find("k\xC3\xA6lld") != std::string::npos &&
+                             ipa_ed_d.find("mOvd") != std::string::npos &&
+                             ipa_ed_d.find("\xC9\xB9\xC9\x9B""d") != std::string::npos &&
+                             ipa_ed_d.find("\xCA\x83\xC9\x9B""d") != std::string::npos);
 
             std::string ipa_zh_py  = g2p_to_ipa("ni3 hao3 zhong1 wen2 n\xC7\x90 h\xC7\x8Eo", "zh");
             std::string ipa_ja_ext = g2p_to_ipa("ぎゃく じゃんけん ファイト パーティー", "ja");
