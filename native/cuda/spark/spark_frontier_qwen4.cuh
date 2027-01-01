@@ -1867,6 +1867,7 @@ struct Qwen4Runtime {
         uint32_t        sig_ple_preloaded = 0u;
         uint32_t        sig_kv_mode       = 0u;
         uint32_t        sig_cert_head     = 0u;
+        uint32_t        sig_capture_row0  = 0u;
     };
     /* [M: 1..16][compute_logits: 0..1][sparse: 0..1][mtp_prime: 0=none, 1=intra, 2=prev+intra] */
     Q4GraphSlot bb_graphs[17][2][2][3]{};
@@ -1897,6 +1898,7 @@ struct Qwen4Runtime {
         g.sig_ple_preloaded = 0u;
         g.sig_kv_mode       = 0u;
         g.sig_cert_head     = 0u;
+        g.sig_capture_row0  = 0u;
     }
 
     uint32_t graph_scratch_rows = 16u; // preallocated for both graph families
@@ -2315,7 +2317,7 @@ struct Qwen4Runtime {
     /* Layer-1 PLE gather + projections + dilated causal conv1d + residual add onto d_h_cur */
     bool run_ple(be_engine* e, const int32_t* d_ids, const int32_t* h_ids,
                  float* d_h_cur, uint32_t M, const int32_t* d_start_pos = nullptr,
-                 bool ple_emb_preloaded = false) {
+                 bool ple_emb_preloaded = false, float* ple_conv_row0 = nullptr) {
         using namespace bloodengine::spark::qwen4;
         if (!ple.active || M == 0u) return true;
         e->prof_mark(be_engine::PB_ENGRAM_PLE);
@@ -2417,7 +2419,7 @@ struct Qwen4Runtime {
                 ple.d_norm_key, ple.d_norm_query, ple.d_norm_conv,
                 ple.d_conv_w, ple.d_conv_st,
                 M, H, hc_count, ple.conv_k, ple.ngram_size, eps,
-                trunk_plus1 ? 1u : 0u, e->stream);
+                trunk_plus1 ? 1u : 0u, e->stream, ple_conv_row0);
             e->cur_launches++;
         } else {
             launch_q4_ple_apply_batched(
@@ -2445,7 +2447,9 @@ struct Qwen4Runtime {
         uint32_t start_pos,
         const int32_t* d_start_pos,
         bool is_mtp_layer,
-        int force_sparse = -1)
+        int force_sparse = -1,
+        float* gdn_conv_row0 = nullptr,
+        float* gdn_ssm_row0 = nullptr)
     {
         using namespace bloodengine::spark::qwen4;
         const bool norm_p1 = is_mtp_layer ? mtp.layer_plus1 : trunk_plus1;
@@ -2508,7 +2512,8 @@ struct Qwen4Runtime {
                     L.d_gdn_a_log, L.d_gdn_dt_bias, L.d_gdn_norm_w,
                     L.d_gdn_ssm_st, d_bank3,
                     M, gdn_hk, gdn_hv, gdn_dk, gdn_dv, gdn_conv_k, eps,
-                    /*z_sigmoid=*/1u, gdn_tiled_v, e->stream);
+                    /*z_sigmoid=*/1u, gdn_tiled_v, e->stream,
+                    gdn_conv_row0, gdn_ssm_row0);
                 e->cur_launches++;
             } else {
                 k_eng_depthwise_conv1d_silu<<<(gdn_conv_dim + 255u) / 256u, 256, 0, e->stream>>>(
@@ -5253,6 +5258,9 @@ struct Qwen4Runtime {
         /* 11. Persistent d_last_h4 + populate e->info & engine metadata! */
         cudaMalloc(&d_last_h4, static_cast<size_t>(hc_flat) * sizeof(float));
         cudaMemset(d_last_h4, 0, static_cast<size_t>(hc_flat) * sizeof(float));
+        zero_replay_supported = (gdn_hv == 2u * gdn_hk && gdn_dk == 128u && gdn_dv == 128u &&
+                                 gdn_conv_k >= 2u && gdn_conv_k <= 8u && idx_block_size > 0u);
+        zero_replay_idx_block_size = (idx_block_size > 0u) ? idx_block_size : 4u;
 
         snprintf(e->info.arch_name, sizeof(e->info.arch_name), "%s", arch_str.c_str());
         if (!layers.empty()) {
@@ -5391,13 +5399,20 @@ struct Qwen4Runtime {
         bool compute_logits,
         int force_sparse,
         bool ple_preloaded,
-        uint32_t mtp_mode)
+        uint32_t mtp_mode,
+        bool capture_row0 = false)
     {
         using namespace bloodengine::spark::qwen4;
         if (!embed_rows(e, d_ids, nullptr, M, d_x_blk)) return false;
 
         launch_q4_tile_embed_4stream(d_x_blk, d_h, M, H, hc_count, e->stream);
         e->cur_launches++;
+
+        const size_t gdn_cb = (gdn_conv_k > 1u)
+            ? (static_cast<size_t>(gdn_conv_dim) * (gdn_conv_k - 1u) * sizeof(float)) : 0u;
+        const size_t gdn_sb = static_cast<size_t>(gdn_hv) * gdn_dk * gdn_dv * sizeof(float);
+        const bool cap0 = capture_row0 && (M == 2u);
+        size_t gdn_idx = 0u;
 
         float* d_h_cur     = d_h;
         float* d_h_alt_ptr = d_h_alt;
@@ -5411,10 +5426,25 @@ struct Qwen4Runtime {
                     e->cur_launches++;
                     pending_inj = false;
                 }
-                if (!run_ple(e, d_ids, nullptr, d_h_cur, M, d_start_pos, ple_preloaded)) return false;
+                float* ple_r0 = (cap0 && ple.conv_k > 1u) ? d_snap_ple_conv : nullptr;
+                if (!run_ple(e, d_ids, nullptr, d_h_cur, M, d_start_pos, ple_preloaded, ple_r0)) return false;
+            }
+            float* gdn_c0 = nullptr;
+            float* gdn_s0 = nullptr;
+            if (!layers[li].is_qsa) {
+                if (cap0) {
+                    if (gdn_cb > 0u && d_snap_gdn_conv) {
+                        gdn_c0 = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_snap_gdn_conv) + gdn_idx * gdn_cb);
+                    }
+                    if (gdn_sb > 0u && d_snap_gdn_ssm) {
+                        gdn_s0 = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_snap_gdn_ssm) + gdn_idx * gdn_sb);
+                    }
+                }
+                ++gdn_idx;
             }
             if (!run_layer(e, layers[li], d_h_cur, d_h_alt_ptr, d_inj_cur, d_inj_alt_p,
-                           pending_inj, M, start_pos, d_start_pos, false, force_sparse)) return false;
+                           pending_inj, M, start_pos, d_start_pos, false, force_sparse,
+                           gdn_c0, gdn_s0)) return false;
         }
 
         const bool fuse_final_m1 = compute_logits && (M == 1u) && hc_block_mega_ok(hc_final, false);
@@ -5439,6 +5469,10 @@ struct Qwen4Runtime {
             if (!run_mtp_rows_dev(e, d_h_cur, d_ids + 1u, M - 1u, start_pos, d_start_pos, force_sparse, false)) return false;
         }
 
+        if (cap0 && d_snap_last_h4 != nullptr) {
+            cudaMemcpyAsync(d_snap_last_h4, d_h_cur,
+                            static_cast<size_t>(hc_flat) * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+        }
         cudaMemcpyAsync(d_last_h4, d_h_cur + static_cast<size_t>(M - 1u) * hc_flat,
                         static_cast<size_t>(hc_flat) * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
 
@@ -5561,11 +5595,14 @@ struct Qwen4Runtime {
 
             if (graph_ok && !bb_graphs[M][lg][sp][mp].failed) {
                 Q4GraphSlot& g = bb_graphs[M][lg][sp][mp];
+                const bool cap0 = verify_capture_row0 && (M == 2u) && zero_replay_supported;
                 const uint32_t sig_ple = ple_pre ? 1u : 0u;
                 const uint32_t sig_kv  = e->opts.kv_mode;
                 const uint32_t sig_ch  = (compute_logits && e->cert_head_ready) ? 1u : 0u;
+                const uint32_t sig_r0  = cap0 ? 1u : 0u;
                 if (g.ready && (g.sig_d_ids != d_ids || g.sig_ple_preloaded != sig_ple ||
-                                g.sig_kv_mode != sig_kv || g.sig_cert_head != sig_ch)) {
+                                g.sig_kv_mode != sig_kv || g.sig_cert_head != sig_ch ||
+                                g.sig_capture_row0 != sig_r0)) {
                     destroy_q4_graph_slot(g);
                 }
 
@@ -5579,7 +5616,7 @@ struct Qwen4Runtime {
                 if (g.warmup == 0u) {
                     ran_ok = forward_rows_graph_body(
                         e, d_ids, M, start_pos, &d_graph_pos[0], &d_graph_pos[1],
-                        compute_logits, static_cast<int>(sp), ple_pre, mp);
+                        compute_logits, static_cast<int>(sp), ple_pre, mp, cap0);
                     if (ran_ok) g.warmup = 1u;
                 } else if (!g.ready) {
                     const auto tg0 = std::chrono::steady_clock::now();
@@ -5588,7 +5625,7 @@ struct Qwen4Runtime {
                     if (cap_ok) {
                         cap_ok = forward_rows_graph_body(
                             e, d_ids, M, start_pos, &d_graph_pos[0], &d_graph_pos[1],
-                            compute_logits, static_cast<int>(sp), ple_pre, mp);
+                            compute_logits, static_cast<int>(sp), ple_pre, mp, cap0);
                         cudaGraph_t gr = nullptr;
                         const cudaError_t e_end = cudaStreamEndCapture(e->stream, &gr);
                         if (cap_ok && e_end == cudaSuccess && gr != nullptr) {
@@ -5601,6 +5638,7 @@ struct Qwen4Runtime {
                                 g.sig_ple_preloaded = sig_ple;
                                 g.sig_kv_mode       = sig_kv;
                                 g.sig_cert_head     = sig_ch;
+                                g.sig_capture_row0  = sig_r0;
                                 g.ready             = true;
                             } else {
                                 cudaGraphDestroy(gr);
@@ -5621,7 +5659,7 @@ struct Qwen4Runtime {
                         g.failed = true;
                         ran_ok = forward_rows_graph_body(
                             e, d_ids, M, start_pos, &d_graph_pos[0], &d_graph_pos[1],
-                            compute_logits, static_cast<int>(sp), ple_pre, mp);
+                            compute_logits, static_cast<int>(sp), ple_pre, mp, cap0);
                     }
                 } else {
                     ran_ok = (cudaGraphLaunch(g.exec, e->stream) == cudaSuccess);
@@ -5679,6 +5717,12 @@ struct Qwen4Runtime {
         e->cur_launches++;
 
         /* 2. Run all 40 Trunk Layers with ping-pong fused inject_add (flush before Layer-1 PLE!) */
+        const size_t gdn_cb = (gdn_conv_k > 1u)
+            ? (static_cast<size_t>(gdn_conv_dim) * (gdn_conv_k - 1u) * sizeof(float)) : 0u;
+        const size_t gdn_sb = static_cast<size_t>(gdn_hv) * gdn_dk * gdn_dv * sizeof(float);
+        const bool cap0 = verify_capture_row0 && (M == 2u) && zero_replay_supported;
+        size_t gdn_idx = 0u;
+
         float* d_h_cur     = d_h;
         float* d_h_alt_ptr = d_h_alt;
         float* d_inj_cur   = d_inj_pre;
@@ -5692,10 +5736,25 @@ struct Qwen4Runtime {
                     e->cur_launches++;
                     pending_inj = false;
                 }
-                if (!run_ple(e, d_ids, h_ids, d_h_cur, M, d_start_pos)) return false;
+                float* ple_r0 = (cap0 && ple.conv_k > 1u) ? d_snap_ple_conv : nullptr;
+                if (!run_ple(e, d_ids, h_ids, d_h_cur, M, d_start_pos, false, ple_r0)) return false;
+            }
+            float* gdn_c0 = nullptr;
+            float* gdn_s0 = nullptr;
+            if (!layers[li].is_qsa) {
+                if (cap0) {
+                    if (gdn_cb > 0u && d_snap_gdn_conv) {
+                        gdn_c0 = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_snap_gdn_conv) + gdn_idx * gdn_cb);
+                    }
+                    if (gdn_sb > 0u && d_snap_gdn_ssm) {
+                        gdn_s0 = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_snap_gdn_ssm) + gdn_idx * gdn_sb);
+                    }
+                }
+                ++gdn_idx;
             }
             if (!run_layer(e, layers[li], d_h_cur, d_h_alt_ptr, d_inj_cur, d_inj_alt_p,
-                           pending_inj, M, start_pos, d_start_pos, false)) return false;
+                           pending_inj, M, start_pos, d_start_pos, false, -1,
+                           gdn_c0, gdn_s0)) return false;
         }
 
         /* 3 & 4. Fuse final Layer-39 inject_add directly into hc_final for M=1 decode (saves 1 launch!),
@@ -5756,11 +5815,19 @@ struct Qwen4Runtime {
                 }
                 mtp.prev_was_chunk = (M > 1u || !compute_logits);
             }
+            if (cap0 && d_snap_last_h4 != nullptr) {
+                cudaMemcpyAsync(d_snap_last_h4, d_h_cur,
+                                static_cast<size_t>(hc_flat) * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+            }
             cudaMemcpyAsync(d_last_h4, d_h_cur + static_cast<size_t>(M - 1u) * hc_flat,
                             static_cast<size_t>(hc_flat) * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
             last_h4_pos = start_pos + M - 1u;
             has_prev_h4 = true;
         } else {
+            if (cap0 && d_snap_last_h4 != nullptr) {
+                cudaMemcpyAsync(d_snap_last_h4, d_h_cur,
+                                static_cast<size_t>(hc_flat) * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+            }
             cudaMemcpyAsync(d_last_h4, d_h_cur + static_cast<size_t>(M - 1u) * hc_flat,
                             static_cast<size_t>(hc_flat) * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
         }
@@ -5931,6 +5998,15 @@ struct Qwen4Runtime {
     }
 
     /* Snapshot / Restore ALL recurrent state (PLE hist + PLE conv_st + 30x GDN conv_st/ssm_st + QSA indexer pool + MTP cursor) */
+    bool     verify_capture_row0        = false;
+    bool     zero_replay_supported      = false;
+    uint32_t zero_replay_idx_block_size = 4u;
+
+    static bool q4_zero_replay_enabled() {
+        const char* v = getenv("BE_QWEN4_ZERO_REPLAY");
+        return (v != nullptr && v[0] == '1');
+    }
+
     void free_snap_gpu() {
         if (d_snap_ple_conv) { cudaFree(d_snap_ple_conv); d_snap_ple_conv = nullptr; }
         if (d_snap_gdn_conv) { cudaFree(d_snap_gdn_conv); d_snap_gdn_conv = nullptr; }
@@ -6116,14 +6192,54 @@ struct Qwen4Runtime {
             return true;
         }
 
-        if (!snapshot_state(e)) return false;
+        // The two-row and one-row attention paths must select the same mode.
+        const bool use_zero_replay = q4_zero_replay_enabled() && zero_replay_supported &&
+            pos != 2050u && pos > 0u && has_prev_h4 && last_h4_pos + 1u == pos && mtp.kv_len <= pos;
+        bloodengine::spark::qwen4::PleHistoryState post0_ple_hist{};
+        if (use_zero_replay) {
+            if (!ensure_snapshot_memory()) return false;
+            // A one-row replay primes KV but does not issue a new proposal.
+            // Retain the pre-proposal tags and the compute_logits=false marker.
+            snap_mtp_last_anchor    = mtp.last_anchor;
+            snap_mtp_last_pos       = mtp.last_pos;
+            snap_mtp_prev_was_chunk = true;
+            if (ple.active) {
+                if (!ple.sync_hist_from_gpu(e->stream)) return false;
+                post0_ple_hist.prev2 = ple.hist.prev1;
+                post0_ple_hist.prev1 = anchor_tok;
+            }
+        } else {
+            if (!snapshot_state(e)) return false;
+        }
+
         int32_t draft_tok = 0;
         if (!mtp_propose_one(e, anchor_tok, pos, draft_tok)) return false;
+
+        if (use_zero_replay) {
+            snap_ple_hist           = post0_ple_hist;
+            snap_last_h4_pos        = pos;
+            snap_has_prev_h4        = true;
+            snap_mtp_kv_len         = mtp.kv_len;
+            const uint32_t blk_sz   = (zero_replay_idx_block_size > 0u) ? zero_replay_idx_block_size : 4u;
+            const uint32_t post0_blk = (pos + 1u) / blk_sz;
+            snap_idx_pooled.resize(layers.size(), 0u);
+            for (size_t li = 0u; li < layers.size(); ++li) {
+                if (layers[li].is_qsa) snap_idx_pooled[li] = post0_blk;
+            }
+            snap_mtp_idx_pooled.resize(mtp.layers.size(), 0u);
+            for (size_t mi = 0u; mi < mtp.layers.size(); ++mi) {
+                snap_mtp_idx_pooled[mi] = mtp.layers[mi].idx_pooled_done;
+            }
+            snap_valid = true;
+        }
 
         const int32_t verify_ids[2] = { anchor_tok, draft_tok };
         if (cudaMemcpyAsync(e->d_tok_in, verify_ids, 2u * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) != cudaSuccess) return false;
         e->prof_in_verify = true;
-        if (!forward_rows(e, e->d_tok_in, verify_ids, 2u, pos, nullptr, false)) {
+        verify_capture_row0 = use_zero_replay;
+        const bool fwd_ok = forward_rows(e, e->d_tok_in, verify_ids, 2u, pos, nullptr, false);
+        verify_capture_row0 = false;
+        if (!fwd_ok) {
             e->prof_in_verify = false;
             return false;
         }
@@ -6145,10 +6261,12 @@ struct Qwen4Runtime {
             return true;
         }
 
-        /* Rejected: restore pre-verify recurrent state & replay 1 token so GDN/PLE/MTP remain 0-ULP exact! */
+        /* Rejected: restore recurrent state; zero-replay mode already captured exact post-row-0 state! */
         if (!restore_state(e)) return false;
-        if (cudaMemcpyAsync(e->d_tok_in, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) != cudaSuccess) return false;
-        if (!forward_rows(e, e->d_tok_in, &anchor_tok, 1u, pos, nullptr, false)) return false;
+        if (!use_zero_replay) {
+            if (cudaMemcpyAsync(e->d_tok_in, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) != cudaSuccess) return false;
+            if (!forward_rows(e, e->d_tok_in, &anchor_tok, 1u, pos, nullptr, false)) return false;
+        }
         out_toks[0]  = preds[0];
         out_count    = 1u;
         out_accepted = false;
