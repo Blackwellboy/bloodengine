@@ -337,7 +337,7 @@ kernel void be_m_mega_postnorm_res_rms_qi8(
     uint sg [[simdgroup_index_in_threadgroup]])
 {
     if (row >= p.M) return;
-    threadgroup float sm[8];
+    threadgroup float sm[24]; /* 8 per pass: a slow simdgroup may still read the last result */
     device float *xr = x + ulong(row) * p.H;
     device const float *dr = delta + ulong(row) * p.H;
     const uint h4 = p.H >> 2u;
@@ -382,14 +382,14 @@ kernel void be_m_mega_postnorm_res_rms_qi8(
         }
     }
     ss_x = simd_sum(ss_x);
-    if (lane == 0u) sm[sg] = ss_x;
+    if (lane == 0u) sm[8u + sg] = ss_x;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
-        float t = simd_sum((lane < 8u) ? sm[lane] : 0.0f);
-        if (lane == 0u) sm[0] = rsqrt(t / float(p.H) + p.eps);
+        float t = simd_sum((lane < 8u) ? sm[8u + lane] : 0.0f);
+        if (lane == 0u) sm[8] = rsqrt(t / float(p.H) + p.eps);
     }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-    const float inv_x = sm[0];
+    const float inv_x = sm[8];
     device float *yr = y_f32 + ulong(row) * p.H;
     device int8_t *qr = y_i8 + ulong(row) * p.H;
 
@@ -437,14 +437,14 @@ kernel void be_m_mega_postnorm_res_rms_qi8(
             am = max(am, max(max(av.x, av.y), max(av.z, av.w)));
         }
         am = simd_max(am);
-        if (lane == 0u) sm[sg] = am;
+        if (lane == 0u) sm[16u + sg] = am;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
-            float t = simd_max((lane < 8u) ? sm[lane] : 0.0f);
-            if (lane == 0u) { sm[0] = (t > 0.0f) ? (127.0f / t) : 0.0f; row_sc[row] = (t > 0.0f) ? (t * (1.0f / 127.0f)) : 0.0f; }
+            float t = simd_max((lane < 8u) ? sm[16u + lane] : 0.0f);
+            if (lane == 0u) { sm[16] = (t > 0.0f) ? (127.0f / t) : 0.0f; row_sc[row] = (t > 0.0f) ? (t * (1.0f / 127.0f)) : 0.0f; }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float inv = sm[0];
+        float inv = sm[16];
         device char4 *d4 = (device char4 *)qr;
         for (uint i = tid; i < h4; i += 256u) {
             uint c = i << 2u;
