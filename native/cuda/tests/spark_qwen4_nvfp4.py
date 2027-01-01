@@ -12,6 +12,7 @@ spark = Path(__file__).resolve().parents[1] / "spark"
 common = (spark / "spark_frontier_common.cuh").read_text()
 moe = (spark / "spark_moe_3d.cuh").read_text()
 qwen4 = (spark / "spark_qwen4.cuh").read_text()
+loader = (spark / "spark_frontier_qwen4.cuh").read_text()
 
 
 def cut(text, start, end):
@@ -31,6 +32,7 @@ struct Moe3DProj {
 }
 using bloodengine::spark::moe3d::Moe3DProj;
 """ + cut(common, helper, "\n}\n")
+    + cut(loader, "static inline bool q4_has_stacked_experts(", "\n}\n")
     + "#include <limits>\n" + cut(qwen4, "inline float host_fp8_e4m3_to_f32(", "\n}\n"))
 
 INSPECT = r"""
@@ -64,7 +66,20 @@ INSPECT = r"""
     // A plain 8-bit float weight isn't NVFP4.
     Moe3DProj none{};
     assert(!load_moe3d_nvfp4_experts(ts, "plain.experts", "gate_proj", 0, 1, 6, 0, 6, 64, 0, 64, none, total));
-    // Stacked experts: gate rows, then up rows.
+    // The same names with INT4, INT8 or MXFP4 inside aren't NVFP4 either: load_matrix reads those.
+    for (const char* kind : {"int4", "int8", "mxfp4"}) {
+        const std::string top = std::string(kind) + ".experts";
+        assert(!load_moe3d_nvfp4_experts(ts, top, "gate_proj", 0, 1, 6, 0, 6, 64, 0, 64, none, total));
+        BeMatrix m{};
+        assert(load_matrix(ts, top + ".0.gate_proj", 6, 64, 0, 0, 1, 0, m, total, false));
+        assert(kind[0] == 'm' ? m.kind == MAT_FP4_MICRO && m.bits == 0 : m.kind == MAT_JANG_AFFINE);
+    }
+    // Packed NVFP4 whose scales are marked as plain bytes stays NVFP4.
+    assert(load_moe3d_nvfp4_experts(ts, "bytes.experts", "gate_proj", 0, 1, 6, 0, 6, 64, 0, 64, none, total));
+    // Stacked experts, with and without ".weight", but only dense and with the right shape.
+    assert(q4_has_stacked_experts(ts, "stack.experts", 3, 6, 64) && q4_has_stacked_experts(ts, "bare.experts", 3, 6, 64));
+    assert(!q4_has_stacked_experts(ts, "stack.experts", 3, 12, 64) && !q4_has_stacked_experts(ts, "new.experts", 3, 6, 64));
+    // Gate rows, then up rows.
     for (uint32_t x = 0; x < 3; ++x) {
         BeMatrix gate{}, up{}, down{};
         assert(load_matrix(ts, "stack.experts.gate_up_proj", 6, 64, 0, 0, 1, 0, gate, total, false, x*12));
@@ -99,9 +114,18 @@ def write(path):
         put(f"old.experts.{x}.gate_proj.weight_global_scale", "F32", [1], struct.pack("<f", 4/(x+1)))
     put("plain.experts.0.gate_proj.weight", "F8_E4M3", [6, 64], bytes(6*64))
     put("plain.experts.0.gate_proj.weight_scale", "F32", [1], struct.pack("<f", 1))
+    for kind, dtype, wide, scales in (("int4", "I32", 8, 1), ("int8", "I32", 16, 1), ("mxfp4", "U8", 32, 2)):
+        p = f"{kind}.experts.0.gate_proj"
+        size = {"I32": 4, "U8": 1}[dtype]
+        put(p+".weight_packed", dtype, [6, wide], bytes(6*wide*size))
+        put(p+".weight_scale", "U8" if kind == "mxfp4" else "F32", [6, scales], bytes(6*scales*(1 if kind == "mxfp4" else 4)))
+    put("bytes.experts.0.gate_proj.weight_packed", "U8", [6, 32], bytes(6*32))
+    put("bytes.experts.0.gate_proj.weight_scale", "U8", [6, 4], bytes(6*4))
+    put("bytes.experts.0.gate_proj.weight_global_scale", "F32", [1], struct.pack("<f", 4))
     for name, shape in (("gate_up_proj", [3, 12, 64]), ("down_proj", [3, 64, 6])):
         n = math.prod(shape)
-        put(f"stack.experts.{name}.weight", "F32", shape, struct.pack(f"<{n}f", *range(n)))
+        for full in f"stack.experts.{name}.weight", f"bare.experts.{name}":
+            put(full, "F32", shape, struct.pack(f"<{n}f", *range(n)))
     text = json.dumps(header).encode()
     text += b" " * (-len(text) % 8)
     path.write_bytes(struct.pack("<Q", len(text)) + text + data)

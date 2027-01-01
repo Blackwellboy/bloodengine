@@ -499,9 +499,12 @@ static bool load_moe3d_nvfp4_experts(
         const TensorEntry* pw = ts.get(ep + wname);
         const TensorEntry* ps = ts.get(ep + ".weight_scale");
         if (!pw || !ps) return false;
-        if (modelopt && (pw->dtype != "U8" || ps->dtype != "F8_E4M3" ||
-                         pw->shape != std::vector<uint64_t>{ n_full, k_bytes_full } ||
-                         ps->shape != std::vector<uint64_t>{ n_full, g_full })) return false;
+        /* Other formats use the same names (INT4, INT8, MXFP4): leave those to their own loaders, as load_matrix does. */
+        const bool nv_scale = ps->dtype == "F8_E4M3" || (!modelopt && ps->dtype == "U8" &&
+            (ts.has(ep + ".weight_global_scale") || ts.has(ep + ".weight_scale_2")));
+        if (!nv_scale || pw->dtype != "U8" ||
+            pw->shape != std::vector<uint64_t>{ n_full, k_bytes_full } ||
+            ps->shape != std::vector<uint64_t>{ n_full, g_full }) return false;
         if (const TensorEntry* pgs = ts.get(ep + ".weight_global_scale")) {
             std::vector<uint8_t> rgs;
             if (ts.read_tensor_host(ep + ".weight_global_scale", rgs) && !rgs.empty()) {

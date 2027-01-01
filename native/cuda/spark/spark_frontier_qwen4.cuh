@@ -286,6 +286,17 @@ static inline bool q4_find_matrix(
     return false;
 }
 
+/* All experts stacked in one dense tensor each, with or without ".weight" at the end:
+ * gate_up_proj [E, 2*I, H] (gate rows first) and down_proj [E, H, I]. */
+static inline bool q4_has_stacked_experts(const TensorStore& ts, const std::string& experts, uint64_t E, uint64_t I, uint64_t H) {
+    const TensorEntry* gu = ts.get(experts + ".gate_up_proj");
+    const TensorEntry* dn = ts.get(experts + ".down_proj");
+    if (!gu) gu = ts.get(experts + ".gate_up_proj.weight");
+    if (!dn) dn = ts.get(experts + ".down_proj.weight");
+    return gu && dn && gu->shape == std::vector<uint64_t>{ E, 2ull * I, H } && dn->shape == std::vector<uint64_t>{ E, H, I } &&
+           gu->dtype == dn->dtype && (gu->dtype == "BF16" || gu->dtype == "F16" || gu->dtype == "F32");
+}
+
 static inline bool q4_tensor_mean(const TensorStore& ts, const std::string& name, double& out_mean) {
     const TensorEntry* te = ts.get(name);
     if (!te || (te->dtype != "F32" && te->dtype != "BF16" && te->dtype != "F16")) return false;
@@ -3749,16 +3760,9 @@ struct Qwen4Runtime {
                     ly.moe_gate3d.free_gpu(); ly.moe_up3d.free_gpu(); ly.moe_down3d.free_gpu();
                     /* Fallback: Per-expert MoE (EXL3 / HF non-stacked) */
                     const TensorStore* ex_ts = nullptr; std::string probe_ep;
-                    /* Original HF layout: all experts stacked in one dense tensor,
-                     * gate_up_proj [E, 2*I, H] (gate rows first) and down_proj [E, H, I]. */
-                    bool stacked = false;
-                    if (q4_find_matrix(m_ts, s_ts, { mp + ".experts.gate_up_proj" }, &ex_ts, probe_ep)) {
-                        const TensorEntry* gu = ex_ts->get(mp + ".experts.gate_up_proj");
-                        const TensorEntry* dn = ex_ts->get(mp + ".experts.down_proj");
-                        stacked = gu && dn && gu->shape == std::vector<uint64_t>{ E, 2ull * moe_inter, H } &&
-                                  dn->shape == std::vector<uint64_t>{ E, H, moe_inter } &&
-                                  gu->dtype == dn->dtype && (gu->dtype == "BF16" || gu->dtype == "F16" || gu->dtype == "F32");
-                    }
+                    /* Original HF layout: all experts stacked in one dense tensor. */
+                    const bool stacked = q4_find_matrix(m_ts, s_ts, { mp + ".experts.gate_up_proj" }, &ex_ts, probe_ep) &&
+                                         q4_has_stacked_experts(*ex_ts, mp + ".experts", E, moe_inter, H);
                     if (!stacked && !q4_find_matrix(m_ts, s_ts, { mp + ".experts.0.gate_proj", mp + ".experts.0.w1" }, &ex_ts, probe_ep)) {
                         fprintf(stderr, "[qwen4] missing MoE experts in %s\n", mp.c_str());
                         return false;
