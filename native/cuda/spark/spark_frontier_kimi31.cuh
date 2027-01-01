@@ -595,10 +595,9 @@ static inline std::string k31_basename(const std::string& p) {
 }
 
 static inline void k31_invalidate_fp8_x(be_engine* e) {
+    if (e) e->bf16_x_last_ptr = nullptr;
 #ifdef BE_HAS_CUBLASLT
     if (e) e->fp8_pf.invalidate_x_cache();
-#else
-    (void)e;
 #endif
 }
 
@@ -818,27 +817,28 @@ static inline bool k31_load_linear_slice(
     return true;
 }
 
-/* Helper: run tiled BF16 Tensor-Core GEMM via e->lt_handle for Q8/Q6/Ragged-JANGT on M >= 17. */
+/* Helper: run tiled BF16 Tensor-Core GEMM via e->lt_handle for Q8/Q6/Ragged-JANGT on M >= 16.
+ * Supports arbitrary M_rows (no M_pad required -> safe for !y_has_mpad!) and arbitrary N_full/nc. */
 #ifdef BE_HAS_CUBLASLT
 static inline bool k31_run_cublaslt_bf16_tile(
     be_engine* e,
     const __nv_bfloat16* w_tile_bf16, /* [nc, K] row-major -> col-major [K, nc] */
-    const __nv_bfloat16* x_pad_bf16,  /* [M_pad, K] row-major -> col-major [K, M_pad] */
-    float* d_y_row0,                  /* [M_pad, N_full] row-major */
-    uint32_t M_pad, uint32_t N_full, uint32_t n0, uint32_t nc, uint32_t K)
+    const __nv_bfloat16* x_bf16,      /* [M_rows, K] row-major -> col-major [K, M_rows] */
+    float* d_y_row0,                  /* [M_rows, N_full] row-major */
+    uint32_t M_rows, uint32_t N_full, uint32_t n0, uint32_t nc, uint32_t K)
 {
-    if (!e || !e->lt_handle || nc == 0u || (K & 7u) != 0u || (N_full & 7u) != 0u) return false;
+    if (!e || !e->lt_handle || M_rows == 0u || nc == 0u || (K & 7u) != 0u) return false;
     cublasLtMatmulDesc_t opDesc = nullptr;
     cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
     cublasOperation_t transA = CUBLAS_OP_T, transB = CUBLAS_OP_N;
     cublasLtMatmulDescCreate(&opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
     cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &transA, sizeof(transA));
     cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &transB, sizeof(transB));
-    cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_16BF, K, nc,    K);
-    cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_16BF, K, M_pad, K);
-    cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_32F,  nc, M_pad, N_full);
+    cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_16BF, K, nc,     K);
+    cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_16BF, K, M_rows, K);
+    cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_32F,  nc, M_rows, N_full);
 
-    const be_engine::LtAlgoKey lkey{ M_pad, nc, N_full, K };
+    const be_engine::LtAlgoKey lkey{ M_rows, nc, N_full, K };
     auto ok_it = e->lt_algo_ok.find(lkey);
     bool has_algo = false;
     cublasLtMatmulAlgo_t algo{};
@@ -863,7 +863,7 @@ static inline bool k31_run_cublaslt_bf16_tile(
 
     const float alpha = 1.0f, beta = 0.0f;
     const cublasStatus_t st = has_algo ? cublasLtMatmul(
-        e->lt_handle, opDesc, &alpha, w_tile_bf16, aDesc, x_pad_bf16, bDesc,
+        e->lt_handle, opDesc, &alpha, w_tile_bf16, aDesc, x_bf16, bDesc,
         &beta, d_y_row0 + n0, cDesc, d_y_row0 + n0, cDesc, &algo, e->d_lt_ws, 4ULL << 20, e->stream)
         : CUBLAS_STATUS_NOT_SUPPORTED;
     if (st == CUBLAS_STATUS_SUCCESS) e->cur_launches++;
@@ -875,7 +875,11 @@ static inline bool k31_run_cublaslt_bf16_tile(
 }
 #endif
 
-/* Unified Linear Dispatch (0-ULP Law-7 on M <= 16; Tensor Core prefill on M >= 17!). */
+/* Unified Linear Dispatch:
+ *   - M = 1..15 (Decode & SpecDec Verify): exact 0-ULP Law-7 LDG128NA PDL GEMV (NEVER touches M=1..8 latency!).
+ *   - M >= 16   (Prefill / Batched Verify): L2-resident tiled LDG128NA dequant-to-BF16 + cuBLASLt BF16 TC GEMM
+ *               with sibling-projection d_bf16_x caching and automatic M-chunking for large K (12288/33792/43008)
+ *               and exact M-row output for !y_has_mpad! */
 static inline void k31_run_linear(
     be_engine* e,
     const K31Linear& w,
@@ -891,31 +895,71 @@ static inline void k31_run_linear(
         return;
     }
 
+    const bool use_pdl = frontier_pdl_enabled();
     bool ran_tc = false;
 #ifdef BE_HAS_CUBLASLT
-    const uint32_t M_pad = (M + 15u) & ~15u;
-    if (M >= 17u && y_has_mpad && e->lt_handle && e->d_bf16_x && e->d_bf16_w &&
-        M_pad <= e->alloc_m_rows &&
-        static_cast<size_t>(M_pad) * w.K <= e->bf16_x_cap &&
+    if (!e->exact_prefill_parity && M >= 16u && e->lt_handle && e->d_bf16_x && e->d_bf16_w &&
+        (w.K & 7u) == 0u &&
         static_cast<size_t>(w.K) * 16ULL <= e->bf16_w_cap &&
-        (w.K & 7u) == 0u && (w.N & 7u) == 0u) {
-        k_eng_f32_to_bf16_pad<<<M_pad, 256, 0, e->stream>>>(d_x, e->d_bf16_x, M, M_pad, w.K);
-        e->cur_launches++;
-        uint32_t max_rows_cap = static_cast<uint32_t>(e->bf16_w_cap / w.K) & ~15u;
-        uint32_t n_tile = std::min<uint32_t>(1536u, max_rows_cap);
-        if (n_tile < 16u) n_tile = max_rows_cap;
-        bool all_ok = (n_tile >= 8u);
-        for (uint32_t n0 = 0u; all_ok && n0 < w.N; n0 += n_tile) {
-            const uint32_t nc = std::min<uint32_t>(n_tile, w.N - n0);
-            if (w.kind == K31Linear::KIND_Q8) {
-                k_k31_q8_dequant_bf16<<<dim3((w.K + 255u) / 256u, nc), 256, 0, e->stream>>>(
-                    w.d_q8_w, w.d_q8_s, e->d_bf16_w, n0, nc, w.K);
-            } else {
-                k_k31_q6_dequant_bf16<<<dim3(((w.K >> 2u) + 255u) / 256u, nc), 256, 0, e->stream>>>(
-                    w.d_q6_p, w.d_q6_s, w.d_q6_b, e->d_bf16_w, n0, nc, w.K);
+        static_cast<size_t>(w.K) <= e->bf16_x_cap) {
+        const uint32_t max_m_by_x = static_cast<uint32_t>(e->bf16_x_cap / w.K);
+        const uint32_t M_pad_all  = (M + 15u) & ~15u;
+        const bool can_single_pad = y_has_mpad && (M_pad_all <= e->alloc_m_rows) && (M_pad_all <= max_m_by_x);
+        uint32_t m_chunk = can_single_pad ? M : std::min<uint32_t>(M, max_m_by_x);
+        if (m_chunk < M && m_chunk >= 16u) m_chunk &= ~15u;
+
+        /* L2-cache-resident BF16 weight tile: <= 16 MiB (8M BF16 elems) so dequant -> TC hits GB10 24 MiB L2! */
+        uint32_t max_rows_cap = static_cast<uint32_t>(e->bf16_w_cap / w.K);
+        if (max_rows_cap >= 16u) max_rows_cap &= ~15u;
+        uint32_t n_tile = max_rows_cap;
+        if (w.N <= max_rows_cap && static_cast<size_t>(w.N) * w.K <= (10ULL << 20)) {
+            n_tile = w.N;
+        } else {
+            uint32_t l2_rows = static_cast<uint32_t>((8ULL << 20) / w.K);
+            if (l2_rows >= 64u) l2_rows &= ~63u;
+            else if (l2_rows >= 16u) l2_rows &= ~15u;
+            l2_rows = std::clamp<uint32_t>(l2_rows, 16u, 2048u);
+            n_tile = std::min<uint32_t>(l2_rows, max_rows_cap);
+        }
+        if (n_tile == 0u) n_tile = std::min<uint32_t>(w.N, static_cast<uint32_t>(e->bf16_w_cap / w.K));
+
+        bool all_ok = (m_chunk > 0u) && (n_tile > 0u);
+        for (uint32_t m0 = 0u; all_ok && m0 < M; m0 += m_chunk) {
+            const uint32_t mc = std::min<uint32_t>(m_chunk, M - m0);
+            const uint32_t m_lt = (can_single_pad && m0 == 0u && mc == M) ? M_pad_all : mc;
+            const bool single_full = (m0 == 0u && mc == M);
+            const bool x_cache_hit = single_full &&
+                                     (e->bf16_x_last_ptr == d_x) &&
+                                     (e->bf16_x_last_m == m_lt) &&
+                                     (e->bf16_x_last_k == w.K);
+            if (!x_cache_hit) {
+                k31_pdl_launch(e->stream, dim3(m_lt), dim3(256u), use_pdl,
+                               k_k31_f32_to_bf16_rows,
+                               d_x + static_cast<size_t>(m0) * w.K, e->d_bf16_x, mc, m_lt, w.K);
+                e->cur_launches++;
+                if (single_full) {
+                    e->bf16_x_last_ptr = d_x;
+                    e->bf16_x_last_m   = m_lt;
+                    e->bf16_x_last_k   = w.K;
+                } else {
+                    e->bf16_x_last_ptr = nullptr;
+                }
             }
-            e->cur_launches++;
-            all_ok = k31_run_cublaslt_bf16_tile(e, e->d_bf16_w, e->d_bf16_x, d_y, M_pad, w.N, n0, nc, w.K);
+            float* d_y_chunk = d_y + static_cast<size_t>(m0) * w.N;
+            for (uint32_t n0 = 0u; all_ok && n0 < w.N; n0 += n_tile) {
+                const uint32_t nc = std::min<uint32_t>(n_tile, w.N - n0);
+                if (w.kind == K31Linear::KIND_Q8) {
+                    k31_pdl_launch(e->stream, k31_q8_dequant_grid(nc, w.K), dim3(256u), use_pdl,
+                                   k_k31_q8_dequant_bf16,
+                                   w.d_q8_w, w.d_q8_s, e->d_bf16_w, n0, nc, w.K, 0u);
+                } else {
+                    k31_pdl_launch(e->stream, k31_q6_dequant_grid(nc, w.K), dim3(128u), use_pdl,
+                                   k_k31_q6_dequant_bf16,
+                                   w.d_q6_p, w.d_q6_s, w.d_q6_b, e->d_bf16_w, n0, nc, w.K, 0u);
+                }
+                e->cur_launches++;
+                all_ok = k31_run_cublaslt_bf16_tile(e, e->d_bf16_w, e->d_bf16_x, d_y_chunk, m_lt, w.N, n0, nc, w.K);
+            }
         }
         ran_tc = all_ok;
     }
@@ -925,11 +969,13 @@ static inline void k31_run_linear(
 
     if (!ran_tc) {
         if (w.kind == K31Linear::KIND_Q8) {
-            k_k31_q8_gemv<<<dim3((w.N + 3u) / 4u, M), 128, 0, e->stream>>>(
-                w.d_q8_w, w.d_q8_s, d_x, d_y, M, w.N, w.K);
+            k31_pdl_launch(e->stream, dim3((w.N + 3u) / 4u, M), dim3(128u), use_pdl,
+                           k_k31_q8_gemv,
+                           w.d_q8_w, w.d_q8_s, d_x, d_y, M, w.N, w.K);
         } else {
-            k_k31_q6_gemv<<<dim3((w.N + 3u) / 4u, M), 128, 0, e->stream>>>(
-                w.d_q6_p, w.d_q6_s, w.d_q6_b, d_x, d_y, M, w.N, w.K);
+            k31_pdl_launch(e->stream, dim3((w.N + 3u) / 4u, M), dim3(128u), use_pdl,
+                           k_k31_q6_gemv,
+                           w.d_q6_p, w.d_q6_s, w.d_q6_b, d_x, d_y, M, w.N, w.K);
         }
         e->cur_launches++;
     }
@@ -979,10 +1025,10 @@ static inline bool k31_dequant_kv_b_to_kc_vc_bf16(
         }
         bool ok = true;
         if (lin.kind == K31Linear::KIND_Q8) {
-            k_k31_q8_dequant_bf16<<<dim3((K + 255u) / 256u, N), 256, 0, stream>>>(
+            k_k31_q8_dequant_bf16<<<k31_q8_dequant_grid(N, K), 256, 0, stream>>>(
                 lin.d_q8_w, lin.d_q8_s, d_tmp, 0u, N, K);
         } else if (lin.kind == K31Linear::KIND_Q6) {
-            k_k31_q6_dequant_bf16<<<dim3(((K >> 2u) + 255u) / 256u, N), 256, 0, stream>>>(
+            k_k31_q6_dequant_bf16<<<k31_q6_dequant_grid(N, K), 128, 0, stream>>>(
                 lin.d_q6_p, lin.d_q6_s, lin.d_q6_b, d_tmp, 0u, N, K);
         } else {
             const BeMatrix& m = lin.be;
@@ -3411,6 +3457,7 @@ struct Kimi31Runtime {
                     const float*   d_ewt   = d_rj_exp_wts  + beg + c0;
 
                     /* 3a. Gather x * w13_inv_su -> FWHT128 -> BF16 [M_pad_e, K_lat] */
+                    e->bf16_x_last_ptr = nullptr;
                     k_k31rt_gather_invsu_fwht128_bf16_pad<<<M_pad_e, 256, 0, e->stream>>>(
                         d_lat_x, d_etok, w13_isu, e->d_bf16_x, rc, M_pad_e, rm.K_lat);
                     e->cur_launches++;

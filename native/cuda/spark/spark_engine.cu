@@ -1452,25 +1452,41 @@ static bool read_matrix(
         }
     };
 
-    /* 1. Check JANGH2 (tq2_packed + tq2_scales) */
+    /* 1. Check JANGH2 (tq2_packed + tq2_scales; supports standard 2D/1D and rank-3/rank-2 leading singleton [1, N, words] / [1, N]) */
     if (ts.has(prefix + ".tq2_packed")) {
         const TensorEntry* pw = ts.get(prefix + ".tq2_packed");
         const TensorEntry* ps = ts.get(prefix + ".tq2_scales");
-        if (!pw || !ps || pw->shape.size() < 2 || ps->shape.empty()) return false;
+        if (!pw || !ps) return false;
+        const bool pw_r2    = (pw->shape.size() == 2);
+        const bool pw_r3_s1 = (pw->shape.size() == 3 && pw->shape[0] == 1);
+        const bool ps_r1    = (ps->shape.size() == 1);
+        const bool ps_r2_s1 = (ps->shape.size() == 2 && ps->shape[0] == 1);
+        if ((!pw_r2 && !pw_r3_s1) || (!ps_r1 && !ps_r2_s1)) return false;
+        const uint64_t pw_rows = pw_r3_s1 ? pw->shape[1] : pw->shape[0];
+        const uint64_t ps_rows = ps_r2_s1 ? ps->shape[1] : ps->shape[0];
         const uint64_t need_rows = is_b16_cyclic ? (static_cast<uint64_t>(src_row_for(n_loc - 1u)) + 1ULL)
                                                  : (static_cast<uint64_t>(base_r) + n_loc);
-        if (pw->shape[0] < need_rows || ps->shape[0] < need_rows) return false;
+        if (pw_rows < need_rows || ps_rows < need_rows) return false;
         uint32_t full_words = static_cast<uint32_t>(pw->shape.back());
         uint32_t bits = (full_words * 32u) / full_K;
         if (bits == 0u || bits > 8u || static_cast<uint64_t>(full_words) * 32ULL != static_cast<uint64_t>(full_K) * bits) return false;
         uint32_t loc_words = (k_loc * bits) / 32u;
         uint32_t word_off  = (c0 * bits) / 32u;
 
-        if (split_k && (k_loc % 32u)) return false;
+        if (split_k && ((k_loc % 32u) || (c0 % 32u))) return false;
         std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * loc_words);
         if (!read_rows(pw, full_words * 4, word_off * 4, loc_words * 4, hw.data())) return false;
         std::vector<uint16_t> hs(n_loc);
-        if (!read_rows(ps, 2, 0, 2, hs.data())) return false;
+        if (ps->dtype == "F16") {
+            if (!read_rows(ps, 2, 0, 2, hs.data())) return false;
+        } else {
+            const size_t sesz = (ps->dtype == "F32") ? 4u : 2u;
+            std::vector<uint8_t> rs(static_cast<size_t>(n_loc) * sesz);
+            if (!read_rows(ps, sesz, 0, sesz, rs.data())) return false;
+            for (uint32_t r = 0; r < n_loc; ++r) {
+                hs[r] = host_f32_to_fp16_bits(host_elem_to_f32(rs.data(), ps->dtype, r));
+            }
+        }
 
         out.kind = MAT_JANGH2; out.N = n_loc; out.K = k_loc; out.bits = bits; out.gs = 32; out.wpr = loc_words; out.had_block = 32u;
         cudaMalloc(&out.d_w, hw.size() * 4); cudaMemcpy(out.d_w, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice);
@@ -2411,9 +2427,12 @@ struct BertLayer {
 };
 
 struct VisionLayer {
-    BeMatrix q, k, v, proj, fc1, fc2;
+    BeMatrix q, k, v, proj, fc1, up, fc2;
     float *d_n1_w = nullptr, *d_n1_b = nullptr;
     float *d_n2_w = nullptr, *d_n2_b = nullptr;
+    bool n1_is_rms = false;
+    bool n2_is_rms = false;
+    bool is_swiglu = false;
 };
 
 } // namespace
@@ -3082,6 +3101,7 @@ struct be_engine {
 
     /* Vision tower */
     uint32_t vis_hidden = 0, vis_inter = 0, vis_heads = 0, vis_hd = 0;
+    float vis_norm_eps = 1e-6f;
     std::vector<VisionLayer> vis_layers;
 
     /* Scratch buffers (Zero-Copy M_PAD=16 aligned; chunk 2048 TP=1 / 4096 TP=2 / 8192 TP=4!) */
@@ -3117,6 +3137,9 @@ struct be_engine {
     __nv_bfloat16 *d_bf16_x = nullptr, *d_bf16_w = nullptr, *d_bf16_y = nullptr;
     size_t bf16_x_cap = 0;
     size_t bf16_w_cap = 0;
+    const float* bf16_x_last_ptr = nullptr;
+    uint32_t bf16_x_last_m = 0u;
+    uint32_t bf16_x_last_k = 0u;
 
     /* Native 5-Layer DFlash2 Block-Diffusion Speculative Drafter */
     bloodengine::spark::dflash2::SparkDFlash2Drafter df2;
@@ -3505,11 +3528,12 @@ static void run_linear(
         (w.kind == MAT_BF16 || (static_cast<size_t>(w.K) * 16u <= e->bf16_w_cap));
     if (lt_eligible && e->lt_handle) {
         const float* x_for_lt = d_x;
-        if (w.kind == MAT_JANGH2 && w.had_block == 32u) {
+        if (w.kind == MAT_JANGH2 && w.had_block == 32u && !x_is_pre_fwht32) {
             k_eng_fwht32_rows<<<dim3(w.K >> 5u, M), 32, 0, e->stream>>>(d_x, e->d_xhad, M, w.K);
             e->cur_launches++;
             x_for_lt = e->d_xhad;
         }
+        e->bf16_x_last_ptr = nullptr;
         k_eng_f32_to_bf16_pad<<<M_pad, 256, 0, e->stream>>>(x_for_lt, e->d_bf16_x, M, M_pad, w.K);
         e->cur_launches++;
 
@@ -3901,6 +3925,7 @@ static bool roce_allreduce_hidden(be_engine* e, float* d_buf, uint32_t M, uint32
     if (e->opts.tp_world_size <= 1u || M == 0u || H == 0u) return true;
     const size_t elems = static_cast<size_t>(M) * H;
     if (e->roce && M >= 17u && e->d_bf16_x && elems <= e->bf16_x_cap) {
+        e->bf16_x_last_ptr = nullptr;
         const unsigned blocks = static_cast<unsigned>((elems + 255ULL) / 256ULL);
         k_eng_f32_to_bf16<<<blocks, 256, 0, e->stream>>>(d_buf, e->d_bf16_x, elems);
         if (be_roce_allreduce_bf16(e->roce, e->d_bf16_x, elems, e->stream) == BE_OK) {
@@ -5021,7 +5046,7 @@ static bool forward_causal_internal(
     /* Optional 2x-lighter BF16 prefill residual stream for dense pure-attention FP8 prefill (M >= 17, 0 loss before FP8!) */
     bool use_bf16_x_pf = false;
 #ifdef BE_HAS_CUBLASLT
-    if (M >= 17u && !e->post_norm_only && e->d_x_bf16 && H <= 8192u && (H & 31u) == 0u &&
+    if (!e->exact_prefill_parity && M >= 17u && !e->post_norm_only && e->d_x_bf16 && H <= 8192u && (H & 31u) == 0u &&
         (e->opts.tp_world_size <= 1u || (M >= 256u && e->fp8_pf.roce_c0_mxfp8_bf16x_fn != nullptr)) &&
         !std::getenv("BE_NO_BF16_PF_RES")) {
         bool all_dense_fp8 = !e->layers.empty();
@@ -5075,7 +5100,7 @@ static bool forward_causal_internal(
                 ran_mega_in_norm = true;
             }
 #ifdef BE_HAS_CUBLASLT
-            if (!ran_mega_in_norm && M >= 17u && L.kind == LAYER_ATTN && e->fp8_pf.matrix_fp8_eligible(L.q_proj) && H <= 8192u) {
+            if (!ran_mega_in_norm && !e->exact_prefill_parity && M >= 17u && L.kind == LAYER_ATTN && e->fp8_pf.matrix_fp8_eligible(L.q_proj) && H <= 8192u) {
                 const uint32_t M_pad = (M + 15u) & ~15u;
                 if (e->fp8_pf.ensure(M_pad, std::max(L.q_proj.N, H), H, e->stream)) {
                     const bool q_h32 = (L.q_proj.kind == MAT_JANGH2 && L.q_proj.had_block == 32u);
@@ -5255,7 +5280,7 @@ static bool forward_causal_internal(
             bool attn_out_is_bf16 = false;
             bool attn_out_is_fp8  = false;
 #ifdef BE_HAS_CUBLASLT
-            if (M >= 17u && !L.qk_norm_full_row && !L.interleaved_rope && !d_start_pos &&
+            if (!e->exact_prefill_parity && M >= 17u && !L.qk_norm_full_row && !L.interleaved_rope && !d_start_pos &&
                 (e->opts.kv_mode == BE_KV_FP8_DEFAULT || e->opts.kv_mode == BE_KV_BF16) &&
                 HD == 128u && ((gqa_pf % 16u) == 0u || (gqa_pf % 8u) == 0u) &&
                 e->fp8_pf.matrix_fp8_eligible(L.q_proj) && e->fp8_pf.matrix_fp8_eligible(L.k_proj) &&
@@ -5434,7 +5459,7 @@ static bool forward_causal_internal(
                 }
                 e->cur_launches += 2u;
                 ran_tc_flash = true;
-            } else if (M >= 17u && !L.qk_norm_full_row && !L.interleaved_rope && !d_start_pos &&
+            } else if (!e->exact_prefill_parity && M >= 17u && !L.qk_norm_full_row && !L.interleaved_rope && !d_start_pos &&
                 (e->opts.kv_mode == BE_KV_FP8_DEFAULT || e->opts.kv_mode == BE_KV_BF16) &&
                 (HD == 64u || HD == 128u || HD == 256u)) {
                 __nv_bfloat16* d_q_bf16 = e->fp8_pf.ensure_q_bf16(static_cast<size_t>(M) * e->q_heads_loc * HD);
@@ -5723,14 +5748,14 @@ static bool forward_causal_internal(
                 e->fp8_pf.matrix_fp8_eligible(L.gate_proj) && e->fp8_pf.matrix_fp8_eligible(L.up_proj) &&
                 !L.gate_proj.d_bias && !L.up_proj.d_bias && (L.gate_proj.N == L.up_proj.N) &&
                 ((L.up_proj.kind == MAT_JANGH2 && L.up_proj.had_block == 32u) == next_ff_h32);
-            if (M >= 17u && !(e->roce && e->opts.tp_world_size > 1u) && H <= 8192u) {
+            if (!e->exact_prefill_parity && M >= 17u && !(e->roce && e->opts.tp_world_size > 1u) && H <= 8192u) {
                 ran_o_res_norm = e->fp8_pf.linear_residual_norm(
                     L.o_proj, e->d_iq_grids, e->d_attn, use_bf16_x_pf ? static_cast<void*>(e->d_x_bf16) : static_cast<void*>(e->d_x),
                     post_attn_w, next_ff_w, ff_only_fp8 ? nullptr : e->d_norm, e->d_norm,
                     M, e->residual_mult, e->post_norm_eps, e->rms_eps,
                     e->rmsnorm_unit_offset, next_ff_h32, /*write_fp8=*/(next_ff_w != nullptr),
                     pf_ff_w, e->stream, e->cur_launches, use_bf16_x_pf, attn_out_is_bf16);
-            } else if (M >= 17u && e->roce && e->opts.tp_world_size > 1u && (H & 31u) == 0u) {
+            } else if (!e->exact_prefill_parity && M >= 17u && e->roce && e->opts.tp_world_size > 1u && (H & 31u) == 0u) {
                 ran_o_res_norm = e->fp8_pf.linear_roce_residual_norm(
                     L.o_proj, e->d_iq_grids, e->d_attn, use_bf16_x_pf ? static_cast<void*>(e->d_x_bf16) : static_cast<void*>(e->d_x),
                     post_attn_w, next_ff_w, ff_only_fp8 ? nullptr : e->d_norm, e->d_norm,
@@ -6502,7 +6527,7 @@ static bool forward_causal_internal(
             } else {
                 bool ran_fused_fp8_mlp = false;
 #ifdef BE_HAS_CUBLASLT
-                if (M >= 17u && e->fp8_pf.matrix_fp8_eligible(L.down_proj) && L.down_proj.d_signs == nullptr) {
+                if (!e->exact_prefill_parity && M >= 17u && e->fp8_pf.matrix_fp8_eligible(L.down_proj) && L.down_proj.d_signs == nullptr) {
                     const bool down_h32 = (L.down_proj.kind == MAT_JANGH2 && L.down_proj.had_block == 32u);
                     ran_fused_fp8_mlp = e->fp8_pf.fused_gate_up_swiglu(
                         L.gate_proj, L.up_proj, e->d_iq_grids, e->d_norm, e->d_act,
@@ -6540,7 +6565,7 @@ static bool forward_causal_internal(
                     same_h32(LN.k_proj) && same_h32(LN.v_proj) &&
                     (!ln_sep_ag || (e->fp8_pf.matrix_fp8_eligible(LN.agate_proj) && same_h32(LN.agate_proj)));
             }
-            if (M >= 17u && !(e->roce && e->opts.tp_world_size > 1u) && H <= 8192u) {
+            if (!e->exact_prefill_parity && M >= 17u && !(e->roce && e->opts.tp_world_size > 1u) && H <= 8192u) {
                 const bool ran_down_res_norm = e->fp8_pf.linear_residual_norm(
                     L.down_proj, e->d_iq_grids, e->d_act, use_bf16_x_pf ? static_cast<void*>(e->d_x_bf16) : static_cast<void*>(e->d_x),
                     post_ff_w, next_in_w, next_qkv_only_fp8 ? nullptr : e->d_norm, e->d_norm,
@@ -6551,7 +6576,7 @@ static bool forward_causal_internal(
                     prev_fused_next_norm = (next_in_w != nullptr);
                     goto after_res2_norm;
                 }
-            } else if (M >= 17u && e->roce && e->opts.tp_world_size > 1u && (H & 31u) == 0u) {
+            } else if (!e->exact_prefill_parity && M >= 17u && e->roce && e->opts.tp_world_size > 1u && (H & 31u) == 0u) {
                 const bool ran_down_res_norm = e->fp8_pf.linear_roce_residual_norm(
                     L.down_proj, e->d_iq_grids, e->d_act, use_bf16_x_pf ? static_cast<void*>(e->d_x_bf16) : static_cast<void*>(e->d_x),
                     post_ff_w, next_in_w, next_qkv_only_fp8 ? nullptr : e->d_norm, e->d_norm,
@@ -7769,7 +7794,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             }
 
             ts.find_left_out_files(mpref);
-            if (e->opts.load_vision) ts.find_left_out_files("model.vision_tower.");
+            if (e->opts.load_vision) {
+                ts.find_left_out_files("model.vision_tower.");
+                ts.find_left_out_files("visual.");
+                ts.find_left_out_files("model.visual.");
+            }
 
             /* Honor actual checkpoint FFN width (guarded against bitsandbytes [N*K/2, 1] flattened weights!) */
             for (const char* probe_ff : { "layers.0.feed_forward.w1.weight", "layers.0.feed_forward.gate_proj.weight", "layers.0.mlp.gate_proj.weight" }) {
@@ -8290,36 +8319,6 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 }
             }
 
-            /* Optional Vision Tower (e.g. Muse-Glimmer / SigLIP inside same checkpoint!) */
-            if (e->opts.load_vision && ts.has("model.vision_tower.layers.0.attn.q_proj.weight")) {
-                const TensorEntry* n1 = ts.get("model.vision_tower.layers.0.norm1.weight");
-                const TensorEntry* fc1b = ts.get("model.vision_tower.layers.0.mlp.fc1.bias");
-                if (n1 && fc1b) {
-                    e->vis_hidden = static_cast<uint32_t>(n1->shape[0]);
-                    e->vis_inter  = static_cast<uint32_t>(fc1b->shape[0]);
-                    e->vis_hd     = 64;
-                    e->vis_heads  = e->vis_hidden / e->vis_hd;
-                    uint32_t n_vis = 0;
-                    while (ts.has("model.vision_tower.layers." + std::to_string(n_vis) + ".norm1.weight")) ++n_vis;
-                    e->vis_layers.resize(n_vis);
-                    for (uint32_t vl = 0; vl < n_vis; ++vl) {
-                        VisionLayer& V = e->vis_layers[vl];
-                        std::string vp = "model.vision_tower.layers." + std::to_string(vl);
-                        load_vec_f32(ts, vp + ".norm1.weight", &V.d_n1_w, nullptr, &tot_bytes);
-                        load_vec_f32(ts, vp + ".norm1.bias",   &V.d_n1_b, nullptr, &tot_bytes);
-                        load_vec_f32(ts, vp + ".norm2.weight", &V.d_n2_w, nullptr, &tot_bytes);
-                        load_vec_f32(ts, vp + ".norm2.bias",   &V.d_n2_b, nullptr, &tot_bytes);
-                        load_matrix(ts, vp + ".attn.q_proj", e->vis_hidden, e->vis_hidden, 0, 0, 1, 0, V.q, tot_bytes);
-                        load_matrix(ts, vp + ".attn.k_proj", e->vis_hidden, e->vis_hidden, 0, 0, 1, 0, V.k, tot_bytes);
-                        load_matrix(ts, vp + ".attn.v_proj", e->vis_hidden, e->vis_hidden, 0, 0, 1, 0, V.v, tot_bytes);
-                        load_matrix(ts, vp + ".attn.proj",   e->vis_hidden, e->vis_hidden, 0, 0, 1, 0, V.proj, tot_bytes);
-                        load_matrix(ts, vp + ".mlp.fc1",     e->vis_inter,  e->vis_hidden, 0, 0, 1, 0, V.fc1, tot_bytes);
-                        load_matrix(ts, vp + ".mlp.fc2",     e->vis_hidden, e->vis_inter,  0, 0, 1, 0, V.fc2, tot_bytes);
-                    }
-                    e->info.has_vision = n_vis;
-                }
-            }
-
             /* Propagate Prism Hadamard block size from hadamard.json across all loaded matrices */
             const uint64_t settings[] = { config_hash, prism_had_blk, e->rmsnorm_unit_offset };
             config_hash = be_ssd_fnv1a_64(settings, sizeof(settings));
@@ -8351,6 +8350,163 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 else if (k == MAT_BF16) snprintf(e->info.quant_summary, 64, "BF16");
                 else if (k == MAT_F16)  snprintf(e->info.quant_summary, 64, "F16");
                 else snprintf(e->info.quant_summary, 64, "F32");
+            }
+        }
+
+        /* Universal Vision Tower Loader: supports `model.vision_tower.layers.*` (Muse-Glimmer / SigLIP),
+         * `visual.blocks.*` (Qwen2.5-VL / Qwen3-VL / Hy4.1 ViT), and `model.visual.blocks.*` across
+         * fused `attn.qkv` or separate `attn.{q,k,v}_proj`, RMSNorm or LayerNorm (optional `.bias`),
+         * and `mlp.{fc1,fc2}` / `mlp.{linear_fc1,linear_fc2}` / SwiGLU `mlp.{gate_proj,up_proj,down_proj}`. */
+        if (e->opts.load_vision && !e->is_bert && e->vis_layers.empty()) {
+            ts.find_left_out_files("model.vision_tower.");
+            ts.find_left_out_files("visual.");
+            ts.find_left_out_files("model.visual.");
+
+            static const char* const kVisPrefixes[] = {
+                "model.vision_tower.layers.",
+                "visual.blocks.",
+                "model.visual.blocks.",
+            };
+            std::string vis_pfx;
+            for (const char* cand : kVisPrefixes) {
+                const std::string p0 = std::string(cand) + "0";
+                if (ts.has(p0 + ".norm1.weight") &&
+                    (has_any_matrix(ts, p0 + ".attn.qkv") || has_any_matrix(ts, p0 + ".attn.q_proj"))) {
+                    vis_pfx = cand;
+                    break;
+                }
+            }
+            if (!vis_pfx.empty()) {
+                auto probe_vis_rows = [&](const std::string& mp) -> uint32_t {
+                    static const char* const kSfx[] = {
+                        ".weight", ".tq2_packed", ".jt_packed", ".weight_packed", "._weight_qdata", ".bias"
+                    };
+                    for (const char* sfx : kSfx) {
+                        if (const TensorEntry* te = ts.get(mp + sfx)) {
+                            if (std::string(sfx) == ".tq2_packed" && te->shape.size() == 3 && te->shape[0] == 1 && te->shape[1] > 0) {
+                                return static_cast<uint32_t>(te->shape[1]);
+                            }
+                            if (!te->shape.empty() && te->shape[0] > 0) {
+                                return static_cast<uint32_t>(te->shape[0]);
+                            }
+                        }
+                    }
+                    if (const TensorEntry* psc = ts.get(mp + ".scales")) {
+                        if (ts.has(mp + ".qweight") && psc->shape.size() == 2 && psc->shape[1] > 0) {
+                            return static_cast<uint32_t>(psc->shape[1]);
+                        }
+                    }
+                    return 0u;
+                };
+
+                const std::string p0 = vis_pfx + "0";
+                const TensorEntry* n1 = ts.get(p0 + ".norm1.weight");
+                const JVal* vcfg = (root_cfg.has("vision_config") && root_cfg.get("vision_config")->kind == JVal::JObj)
+                                 ? root_cfg.get("vision_config") : nullptr;
+                uint32_t vh = (n1 && !n1->shape.empty()) ? static_cast<uint32_t>(n1->shape[0]) : 0u;
+                uint32_t vi = 0u;
+                if (has_any_matrix(ts, p0 + ".mlp.gate_proj"))        vi = probe_vis_rows(p0 + ".mlp.gate_proj");
+                else if (has_any_matrix(ts, p0 + ".mlp.linear_fc1"))  vi = probe_vis_rows(p0 + ".mlp.linear_fc1");
+                else if (has_any_matrix(ts, p0 + ".mlp.fc1"))         vi = probe_vis_rows(p0 + ".mlp.fc1");
+                if (vi == 0u && vcfg) vi = static_cast<uint32_t>(vcfg->get_i64("intermediate_size", 0));
+
+                if (vh > 0u && vi > 0u) {
+                    uint32_t vheads = 0u, vhd = 0u;
+                    if (vcfg) {
+                        const int64_t ch = vcfg->get_i64("num_heads", vcfg->get_i64("num_attention_heads", 0));
+                        if (ch > 0 && (vh % static_cast<uint32_t>(ch)) == 0u && (vh / static_cast<uint32_t>(ch)) <= 256u) {
+                            vheads = static_cast<uint32_t>(ch);
+                            vhd    = vh / vheads;
+                        }
+                    }
+                    if (vheads == 0u) {
+                        if (vh >= 64u && (vh % 64u) == 0u)      { vhd = 64u; vheads = vh / 64u; }
+                        else if (vh >= 32u && (vh % 32u) == 0u) { vhd = 32u; vheads = vh / 32u; }
+                        else if (vh <= 256u)                    { vhd = vh;  vheads = 1u; }
+                        else {
+                            vhd = 16u;
+                            while (vhd > 1u && (vh % vhd) != 0u) --vhd;
+                            vheads = vh / vhd;
+                        }
+                    }
+                    float veps = 1e-6f;
+                    if (vcfg) {
+                        veps = static_cast<float>(vcfg->get_f64("layer_norm_eps",
+                               vcfg->get_f64("rms_norm_eps", vcfg->get_f64("norm_eps", 1e-6))));
+                    }
+
+                    uint32_t n_vis = 0u;
+                    while (ts.has(vis_pfx + std::to_string(n_vis) + ".norm1.weight")) ++n_vis;
+                    std::vector<VisionLayer> loaded_vis(n_vis);
+                    bool vis_ok = (n_vis > 0u);
+                    for (uint32_t vl = 0u; vis_ok && vl < n_vis; ++vl) {
+                        VisionLayer& V = loaded_vis[vl];
+                        const std::string vp = vis_pfx + std::to_string(vl);
+                        vis_ok &= load_vec_f32(ts, vp + ".norm1.weight", &V.d_n1_w, nullptr, &tot_bytes);
+                        if (ts.has(vp + ".norm1.bias")) {
+                            vis_ok &= load_vec_f32(ts, vp + ".norm1.bias", &V.d_n1_b, nullptr, &tot_bytes);
+                            V.n1_is_rms = false;
+                        } else {
+                            V.n1_is_rms = true;
+                        }
+                        vis_ok &= load_vec_f32(ts, vp + ".norm2.weight", &V.d_n2_w, nullptr, &tot_bytes);
+                        if (ts.has(vp + ".norm2.bias")) {
+                            vis_ok &= load_vec_f32(ts, vp + ".norm2.bias", &V.d_n2_b, nullptr, &tot_bytes);
+                            V.n2_is_rms = false;
+                        } else {
+                            V.n2_is_rms = true;
+                        }
+
+                        if (has_any_matrix(ts, vp + ".attn.qkv")) {
+                            vis_ok &= load_matrix(ts, vp + ".attn.qkv", vh, vh, 0, 0, 1, 0, V.q, tot_bytes, true, 0u);
+                            vis_ok &= load_matrix(ts, vp + ".attn.qkv", vh, vh, 0, 0, 1, 0, V.k, tot_bytes, true, vh);
+                            vis_ok &= load_matrix(ts, vp + ".attn.qkv", vh, vh, 0, 0, 1, 0, V.v, tot_bytes, true, 2u * vh);
+                        } else {
+                            vis_ok &= load_matrix(ts, vp + ".attn.q_proj", vh, vh, 0, 0, 1, 0, V.q, tot_bytes);
+                            vis_ok &= load_matrix(ts, vp + ".attn.k_proj", vh, vh, 0, 0, 1, 0, V.k, tot_bytes);
+                            vis_ok &= load_matrix(ts, vp + ".attn.v_proj", vh, vh, 0, 0, 1, 0, V.v, tot_bytes);
+                        }
+                        const std::string ap_out = has_any_matrix(ts, vp + ".attn.proj") ? (vp + ".attn.proj")
+                                                 : (has_any_matrix(ts, vp + ".attn.o_proj") ? (vp + ".attn.o_proj") : (vp + ".attn.out_proj"));
+                        vis_ok &= load_matrix(ts, ap_out, vh, vh, 0, 0, 1, 0, V.proj, tot_bytes);
+
+                        if (has_any_matrix(ts, vp + ".mlp.gate_proj") &&
+                            has_any_matrix(ts, vp + ".mlp.up_proj") &&
+                            has_any_matrix(ts, vp + ".mlp.down_proj")) {
+                            V.is_swiglu = true;
+                            vis_ok &= load_matrix(ts, vp + ".mlp.gate_proj", vi, vh, 0, 0, 1, 0, V.fc1, tot_bytes);
+                            vis_ok &= load_matrix(ts, vp + ".mlp.up_proj",   vi, vh, 0, 0, 1, 0, V.up,  tot_bytes);
+                            vis_ok &= load_matrix(ts, vp + ".mlp.down_proj", vh, vi, 0, 0, 1, 0, V.fc2, tot_bytes);
+                        } else if (has_any_matrix(ts, vp + ".mlp.linear_fc1") &&
+                                   has_any_matrix(ts, vp + ".mlp.linear_fc2")) {
+                            V.is_swiglu = false;
+                            vis_ok &= load_matrix(ts, vp + ".mlp.linear_fc1", vi, vh, 0, 0, 1, 0, V.fc1, tot_bytes);
+                            vis_ok &= load_matrix(ts, vp + ".mlp.linear_fc2", vh, vi, 0, 0, 1, 0, V.fc2, tot_bytes);
+                        } else {
+                            V.is_swiglu = false;
+                            vis_ok &= load_matrix(ts, vp + ".mlp.fc1", vi, vh, 0, 0, 1, 0, V.fc1, tot_bytes);
+                            vis_ok &= load_matrix(ts, vp + ".mlp.fc2", vh, vi, 0, 0, 1, 0, V.fc2, tot_bytes);
+                        }
+                    }
+                    if (vis_ok) {
+                        e->vis_hidden   = vh;
+                        e->vis_inter    = vi;
+                        e->vis_heads    = vheads;
+                        e->vis_hd       = vhd;
+                        e->vis_norm_eps = veps;
+                        e->vis_layers   = std::move(loaded_vis);
+                        e->info.has_vision = n_vis;
+                    } else {
+                        for (auto& V : loaded_vis) {
+                            V.q.free_gpu(); V.k.free_gpu(); V.v.free_gpu(); V.proj.free_gpu();
+                            V.fc1.free_gpu(); V.up.free_gpu(); V.fc2.free_gpu();
+                            if (V.d_n1_w) cudaFree(V.d_n1_w);
+                            if (V.d_n1_b) cudaFree(V.d_n1_b);
+                            if (V.d_n2_w) cudaFree(V.d_n2_w);
+                            if (V.d_n2_b) cudaFree(V.d_n2_b);
+                        }
+                    }
+                }
             }
         }
     }
@@ -8427,7 +8583,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     uint32_t max_h = std::max(e->info.hidden_size, e->vis_hidden);
     uint32_t max_q = std::max(std::max(e->q_heads_loc * e->info.head_dim * 2u, 3u * max_h), std::max(e->vis_hidden, max_mla));
     uint32_t max_i = (e->frontier_kind >= 5u)
-        ? std::max(std::max(e->inter_loc, max_h), max_moe_act)
+        ? std::max(std::max(e->inter_loc, std::max(max_h, e->vis_inter)), max_moe_act)
         : std::max(std::max(e->inter_loc, e->info.intermediate_size), std::max(std::max(e->vis_inter, max_q), max_moe_act));
     uint32_t alloc_m = (std::max(e->max_m, 17u) + 15u) & ~15u;
     e->alloc_m_rows = alloc_m;
@@ -8437,7 +8593,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     alloc_scratch(&e->d_argmax_pairs, 32u * sizeof(uint64_t));
     alloc_scratch(&e->d_x,     static_cast<size_t>(alloc_m) * max_h * 4);
     alloc_scratch(&e->d_norm,  static_cast<size_t>(alloc_m) * max_h * 4);
-    if (e->frontier_kind < 5u) {
+    if (e->frontier_kind < 5u || !e->vis_layers.empty()) {
         alloc_scratch(&e->d_x_bf16, static_cast<size_t>(alloc_m) * max_h * 2);
         alloc_scratch(&e->d_q,     static_cast<size_t>(alloc_m) * max_q * 4);
         alloc_scratch(&e->d_k,     static_cast<size_t>(alloc_m) * max_q * 4);
@@ -8475,7 +8631,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             chk_exl3(L.o_proj); chk_exl3(L.gate_proj); chk_exl3(L.up_proj); chk_exl3(L.down_proj);
         }
         for (const auto& V : e->vis_layers) {
-            chk_exl3(V.q); chk_exl3(V.k); chk_exl3(V.v); chk_exl3(V.proj); chk_exl3(V.fc1); chk_exl3(V.fc2);
+            chk_exl3(V.q); chk_exl3(V.k); chk_exl3(V.v); chk_exl3(V.proj); chk_exl3(V.fc1); chk_exl3(V.up); chk_exl3(V.fc2);
         }
         if (e->frontier_kind == 1u && max_exl3_npad < 8192u) max_exl3_npad = 8192u;
         if (max_exl3_npad > 0u) {
@@ -9077,7 +9233,7 @@ extern "C" void be_engine_free(be_engine_t *e) {
         if (BL.d_out_ln_w) cudaFree(BL.d_out_ln_w); if (BL.d_out_ln_b) cudaFree(BL.d_out_ln_b);
     }
     for (auto& V : e->vis_layers) {
-        V.q.free_gpu(); V.k.free_gpu(); V.v.free_gpu(); V.proj.free_gpu(); V.fc1.free_gpu(); V.fc2.free_gpu();
+        V.q.free_gpu(); V.k.free_gpu(); V.v.free_gpu(); V.proj.free_gpu(); V.fc1.free_gpu(); V.up.free_gpu(); V.fc2.free_gpu();
         if (V.d_n1_w) cudaFree(V.d_n1_w); if (V.d_n1_b) cudaFree(V.d_n1_b);
         if (V.d_n2_w) cudaFree(V.d_n2_w); if (V.d_n2_b) cudaFree(V.d_n2_b);
     }
@@ -9323,22 +9479,49 @@ extern "C" int32_t be_engine_vision_forward(
     if (!e || e->vis_layers.empty() || !patch_feats || num_patches == 0 || num_patches > e->max_m || !out_feats) return BE_ERR_INVALID_ARG;
     e->roce_fault = false;
     const uint32_t H = e->vis_hidden, I = e->vis_inter, nh = e->vis_heads, hd = e->vis_hd;
+    const float eps = e->vis_norm_eps;
     auto t0 = std::chrono::steady_clock::now();
     if (!e->roce || e->opts.tp_world_size <= 1u || e->opts.tp_rank == 0u) {
         cudaMemcpyAsync(e->d_x, patch_feats, static_cast<size_t>(num_patches) * H * 4, cudaMemcpyHostToDevice, e->stream);
         for (auto& V : e->vis_layers) {
-            k_eng_layernorm_rows<<<num_patches, 256, 0, e->stream>>>(e->d_x, V.d_n1_w, V.d_n1_b, e->d_norm, num_patches, H, 1e-6f);
+            if (V.n1_is_rms) {
+                k_eng_rmsnorm_rows<<<num_patches, 256, 0, e->stream>>>(e->d_x, V.d_n1_w, e->d_norm, num_patches, H, eps, 0u);
+            } else {
+                k_eng_layernorm_rows<<<num_patches, 256, 0, e->stream>>>(e->d_x, V.d_n1_w, V.d_n1_b, e->d_norm, num_patches, H, eps);
+            }
+#ifdef BE_HAS_CUBLASLT
+            e->fp8_pf.invalidate_x_cache();
+#endif
             run_linear(e, V.q, e->d_norm, e->d_q, num_patches);
             run_linear(e, V.k, e->d_norm, e->d_k, num_patches);
             run_linear(e, V.v, e->d_norm, e->d_v, num_patches);
             k_spark_bidir_attn_f32<<<dim3(num_patches, nh), 32, 0, e->stream>>>(
                 BidirAttnDesc{ e->d_q, e->d_k, e->d_v, e->d_attn, num_patches, nh, hd, 1.0f / sqrtf((float)hd) });
+#ifdef BE_HAS_CUBLASLT
+            e->fp8_pf.invalidate_x_cache();
+#endif
             run_linear(e, V.proj, e->d_attn, e->d_o, num_patches);
             k_eng_add_f32<<<static_cast<unsigned>((static_cast<size_t>(num_patches) * H + 255) / 256), 256, 0, e->stream>>>(e->d_x, e->d_o, static_cast<size_t>(num_patches) * H);
 
-            k_eng_layernorm_rows<<<num_patches, 256, 0, e->stream>>>(e->d_x, V.d_n2_w, V.d_n2_b, e->d_norm, num_patches, H, 1e-6f);
-            run_linear(e, V.fc1, e->d_norm, e->d_gate, num_patches);
-            k_eng_mlp_act_f32<<<static_cast<unsigned>((static_cast<size_t>(num_patches) * I + 255) / 256), 256, 0, e->stream>>>(e->d_gate, nullptr, e->d_act, static_cast<size_t>(num_patches) * I, 3u, 0.0f);
+            if (V.n2_is_rms) {
+                k_eng_rmsnorm_rows<<<num_patches, 256, 0, e->stream>>>(e->d_x, V.d_n2_w, e->d_norm, num_patches, H, eps, 0u);
+            } else {
+                k_eng_layernorm_rows<<<num_patches, 256, 0, e->stream>>>(e->d_x, V.d_n2_w, V.d_n2_b, e->d_norm, num_patches, H, eps);
+            }
+#ifdef BE_HAS_CUBLASLT
+            e->fp8_pf.invalidate_x_cache();
+#endif
+            if (V.is_swiglu) {
+                run_linear(e, V.fc1, e->d_norm, e->d_gate, num_patches);
+                run_linear(e, V.up,  e->d_norm, e->d_up,   num_patches);
+                k_eng_mlp_act_f32<<<static_cast<unsigned>((static_cast<size_t>(num_patches) * I + 255) / 256), 256, 0, e->stream>>>(e->d_gate, e->d_up, e->d_act, static_cast<size_t>(num_patches) * I, 0u, 0.0f);
+            } else {
+                run_linear(e, V.fc1, e->d_norm, e->d_gate, num_patches);
+                k_eng_mlp_act_f32<<<static_cast<unsigned>((static_cast<size_t>(num_patches) * I + 255) / 256), 256, 0, e->stream>>>(e->d_gate, nullptr, e->d_act, static_cast<size_t>(num_patches) * I, 3u, 0.0f);
+            }
+#ifdef BE_HAS_CUBLASLT
+            e->fp8_pf.invalidate_x_cache();
+#endif
             run_linear(e, V.fc2, e->d_act, e->d_down, num_patches);
             k_eng_add_f32<<<static_cast<unsigned>((static_cast<size_t>(num_patches) * H + 255) / 256), 256, 0, e->stream>>>(e->d_x, e->d_down, static_cast<size_t>(num_patches) * H);
         }

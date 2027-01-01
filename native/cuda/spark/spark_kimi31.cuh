@@ -233,7 +233,7 @@ __host__ inline void k31_build_yarn_inv_freq(
  * ============================================================================ */
 
 static __device__ __forceinline__ uint4 k31_ld_stream_u4(const void* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint4 r;
     asm("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
         : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
@@ -245,7 +245,7 @@ static __device__ __forceinline__ uint4 k31_ld_stream_u4(const void* p) {
 }
 
 static __device__ __forceinline__ float4 k31_ld_stream_f4(const void* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     float4 r;
     asm("ld.global.nc.L1::no_allocate.v4.f32 {%0,%1,%2,%3}, [%4];"
         : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
@@ -257,7 +257,7 @@ static __device__ __forceinline__ float4 k31_ld_stream_f4(const void* p) {
 }
 
 static __device__ __forceinline__ uint32_t k31_ld_stream_u32(const void* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint32_t r;
     asm("ld.global.nc.L1::no_allocate.u32 %0, [%1];"
         : "=r"(r) : "l"(p));
@@ -2043,31 +2043,87 @@ void k_k31_q8_gemv(
     BE_PDL_TAIL();
 }
 
-/* 4B. Symmetric Per-Row Q8 -> BF16 Dequant (for cuBLASLt Tensor Core Prefill M >= 17).
- *     Grid: dim3((K + 255) / 256, N_tile), Block: 256. */
+/* Launch grid helpers for vectorized LDG128NA Q8 / Q6 -> BF16 dequant kernels */
+static __host__ inline dim3 k31_q8_dequant_grid(uint32_t N_rows, uint32_t K) noexcept {
+    const uint32_t k16 = (K + 15u) >> 4u;
+    return dim3((k16 + 255u) >> 8u, N_rows);
+}
+
+static __host__ inline dim3 k31_q6_dequant_grid(uint32_t N_rows, uint32_t K) noexcept {
+    const uint32_t n_grp = K >> 6u; /* 32 groups = 2048 weights per 128-thread CTA (4 warps x 8 groups) */
+    return dim3((n_grp + 31u) >> 5u, N_rows);
+}
+
+/* 4B. Vectorized LDG128NA Symmetric Per-Row Q8 -> BF16 Dequant (for cuBLASLt Tensor Core Prefill M >= 16).
+ *     Each thread decodes 16 I8 weights via 1x LDG128NA (`k31_ld_stream_u4`) and writes 16 BF16s via 2x STG128.
+ *     Optional N_pad > N_tile zero-fills padded rows [N_tile..N_pad). Grid: k31_q8_dequant_grid(N_eff, K), Block: 256. */
 __global__ __launch_bounds__(256, 4)
 void k_k31_q8_dequant_bf16(
     const int8_t*  __restrict__ w_q8,
     const __half*  __restrict__ w_scale,
     __nv_bfloat16* __restrict__ out_bf16,
-    uint32_t row0, uint32_t N_tile, uint32_t K)
+    uint32_t row0, uint32_t N_tile, uint32_t K,
+    uint32_t N_pad = 0u)
 {
     BE_PDL_ENTRY();
     const uint32_t r = blockIdx.y;
-    const uint32_t c = blockIdx.x * 256u + threadIdx.x;
-    if (r < N_tile && c < K) {
-        const uint32_t gr = row0 + r;
-        const float sc = __half2float(__ldg(&w_scale[gr]));
-        const float w  = static_cast<float>(__ldg(&w_q8[static_cast<size_t>(gr) * K + c])) * sc;
-        out_bf16[static_cast<size_t>(r) * K + c] = __float2bfloat16_rn(w);
+    const uint32_t eff_n = (N_pad > N_tile) ? N_pad : N_tile;
+    const uint32_t c0 = (blockIdx.x * 256u + threadIdx.x) << 4u;
+    if (r < eff_n && c0 < K) {
+        __nv_bfloat16* dr = out_bf16 + static_cast<size_t>(r) * K + c0;
+        const bool full16 = (c0 + 16u <= K);
+        const bool dst_a16 = full16 && ((reinterpret_cast<uintptr_t>(dr) & 15ULL) == 0ULL);
+        if (r >= N_tile) {
+            if (dst_a16) {
+                uint4* d4 = reinterpret_cast<uint4*>(dr);
+                d4[0] = make_uint4(0u, 0u, 0u, 0u);
+                d4[1] = make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                uint16_t* d1 = reinterpret_cast<uint16_t*>(dr);
+                const uint32_t rem = (K - c0 < 16u) ? (K - c0) : 16u;
+                for (uint32_t i = 0u; i < rem; ++i) d1[i] = 0u;
+            }
+        } else {
+            const uint32_t gr = row0 + r;
+            const float sc = __half2float(__ldg(&w_scale[gr]));
+            const int8_t* wr = w_q8 + static_cast<size_t>(gr) * K + c0;
+            const bool src_a16 = full16 && ((reinterpret_cast<uintptr_t>(wr) & 15ULL) == 0ULL);
+            if (src_a16 && dst_a16) {
+                const uint4 wv = k31_ld_stream_u4(wr);
+                auto pack4 = [&](uint32_t word) -> uint2 {
+                    const __nv_bfloat162 p0 = __floats2bfloat162_rn(
+                        static_cast<float>(static_cast<int8_t>( word         & 0xFFu)) * sc,
+                        static_cast<float>(static_cast<int8_t>((word >>  8u) & 0xFFu)) * sc);
+                    const __nv_bfloat162 p1 = __floats2bfloat162_rn(
+                        static_cast<float>(static_cast<int8_t>((word >> 16u) & 0xFFu)) * sc,
+                        static_cast<float>(static_cast<int8_t>((word >> 24u) & 0xFFu)) * sc);
+                    uint32_t u0, u1;
+                    memcpy(&u0, &p0, 4);
+                    memcpy(&u1, &p1, 4);
+                    return make_uint2(u0, u1);
+                };
+                const uint2 q0 = pack4(wv.x);
+                const uint2 q1 = pack4(wv.y);
+                const uint2 q2 = pack4(wv.z);
+                const uint2 q3 = pack4(wv.w);
+                uint4* d4 = reinterpret_cast<uint4*>(dr);
+                d4[0] = make_uint4(q0.x, q0.y, q1.x, q1.y);
+                d4[1] = make_uint4(q2.x, q2.y, q3.x, q3.y);
+            } else {
+                const uint32_t rem = (K - c0 < 16u) ? (K - c0) : 16u;
+                for (uint32_t i = 0u; i < rem; ++i) {
+                    dr[i] = __float2bfloat16_rn(static_cast<float>(__ldg(&wr[i])) * sc);
+                }
+            }
+        }
     }
     BE_PDL_TAIL();
 }
 
 /* 4C. Group-64 Packed Q6 GEMV (U8 3B/4w + F16 scale + F16 bias, FP32 I/O).
- *     Exact packing: b0, b1, b2 -> q0 = b0 & 0x3F, q1 = (b0>>6)|((b1&0xF)<<2),
- *                                  q2 = (b1>>4)|((b2&0x3)<<4), q3 = b2>>2.
- *     Grid: dim3((N + 3) / 4, M), Block: 128 (4 warps = 4 rows/CTA). Requires K % 64 == 0. Law-7! */
+ *     100% unit-stride LDG128NA (`k31_ld_stream_u4`) into 1.5 KiB warp SMEM -> bank-conflict-free
+ *     96-bit (w0, w1, w2) 16-weight unpack + factored `sc * sum(q*x) + bi * sum(x)` (0 spills!).
+ *     Grid: dim3((N + 3) / 4, M), Block: 128 (4 warps = 4 rows/CTA). Requires K % 64 == 0. Law-7 0-ULP! */
 __global__ __launch_bounds__(128, 4)
 void k_k31_q6_gemv(
     const uint8_t* __restrict__ q6_packed, /* [N, 3*K/4] */
@@ -2078,6 +2134,7 @@ void k_k31_q6_gemv(
     uint32_t M, uint32_t N, uint32_t K)
 {
     BE_PDL_ENTRY();
+    __shared__ uint32_t sm_p[4][96]; /* 1.5 KiB total: 8 Q6 groups (384 B = 96 u32 = 24 uint4) per warp */
     const uint32_t warp = threadIdx.x >> 5u;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t row  = blockIdx.x * 4u + warp;
@@ -2089,26 +2146,86 @@ void k_k31_q6_gemv(
         const __half*  sr  = q6_scale  + static_cast<size_t>(row) * n_grp;
         const __half*  br  = q6_bias   + static_cast<size_t>(row) * n_grp;
         const float*   xr  = x_in      + static_cast<size_t>(m) * K;
-        const uint32_t n_q4 = K >> 2u; /* 4 weights per 3 bytes */
+        const bool aligned16 = ((reinterpret_cast<uintptr_t>(pr) & 15ULL) == 0ULL) &&
+                               ((reinterpret_cast<uintptr_t>(xr) & 15ULL) == 0ULL);
 
         float acc = 0.0f;
-        for (uint32_t q = lane; q < n_q4; q += 32u) {
-            const uint32_t grp = q >> 4u; /* 16 quads = 64 weights per group */
-            const float sc = __half2float(__ldg(&sr[grp]));
-            const float bi = __half2float(__ldg(&br[grp]));
-            const uint32_t bo = q * 3u;
-            const uint32_t b0 = __ldg(&pr[bo + 0u]);
-            const uint32_t b1 = __ldg(&pr[bo + 1u]);
-            const uint32_t b2 = __ldg(&pr[bo + 2u]);
-            const float q0 = static_cast<float>(b0 & 0x3Fu);
-            const float q1 = static_cast<float>(((b0 >> 6u) & 0x03u) | ((b1 & 0x0Fu) << 2u));
-            const float q2 = static_cast<float>(((b1 >> 4u) & 0x0Fu) | ((b2 & 0x03u) << 4u));
-            const float q3 = static_cast<float>((b2 >> 2u) & 0x3Fu);
-            const float4 xv = *reinterpret_cast<const float4*>(xr + (q << 2u));
-            acc = fmaf(fmaf(q0, sc, bi), xv.x, acc);
-            acc = fmaf(fmaf(q1, sc, bi), xv.y, acc);
-            acc = fmaf(fmaf(q2, sc, bi), xv.z, acc);
-            acc = fmaf(fmaf(q3, sc, bi), xv.w, acc);
+        if (aligned16) {
+            const uint4* pr4 = reinterpret_cast<const uint4*>(pr);
+            uint32_t* sw = sm_p[warp];
+            for (uint32_t g0 = 0u; g0 < n_grp; g0 += 8u) {
+                const uint32_t rem_g = (n_grp - g0 < 8u) ? (n_grp - g0) : 8u;
+                const uint32_t n_u4  = rem_g * 3u;
+                if (lane < n_u4) {
+                    const uint4 v = k31_ld_stream_u4(pr4 + static_cast<size_t>(g0) * 3u + lane);
+                    sw[lane * 4u + 0u] = v.x;
+                    sw[lane * 4u + 1u] = v.y;
+                    sw[lane * 4u + 2u] = v.z;
+                    sw[lane * 4u + 3u] = v.w;
+                }
+                __syncwarp();
+                if (lane < rem_g * 4u) {
+                    const uint32_t g  = g0 + (lane >> 2u);
+                    const float    sc = __half2float(__ldg(&sr[g]));
+                    const float    bi = __half2float(__ldg(&br[g]));
+                    const uint32_t w0 = sw[lane * 3u + 0u];
+                    const uint32_t w1 = sw[lane * 3u + 1u];
+                    const uint32_t w2 = sw[lane * 3u + 2u];
+                    const uint32_t xb = (g0 << 6u) + (lane << 4u);
+                    const float4 x0 = *reinterpret_cast<const float4*>(xr + xb +  0u);
+                    const float4 x1 = *reinterpret_cast<const float4*>(xr + xb +  4u);
+                    const float4 x2 = *reinterpret_cast<const float4*>(xr + xb +  8u);
+                    const float4 x3 = *reinterpret_cast<const float4*>(xr + xb + 12u);
+
+                    float qdot = 0.0f;
+                    qdot = fmaf(static_cast<float>((w0 >>  0u) & 0x3Fu), x0.x, qdot);
+                    qdot = fmaf(static_cast<float>((w0 >>  6u) & 0x3Fu), x0.y, qdot);
+                    qdot = fmaf(static_cast<float>((w0 >> 12u) & 0x3Fu), x0.z, qdot);
+                    qdot = fmaf(static_cast<float>((w0 >> 18u) & 0x3Fu), x0.w, qdot);
+
+                    qdot = fmaf(static_cast<float>((w0 >> 24u) & 0x3Fu), x1.x, qdot);
+                    qdot = fmaf(static_cast<float>(((w0 >> 30u) | (w1 << 2u)) & 0x3Fu), x1.y, qdot);
+                    qdot = fmaf(static_cast<float>((w1 >>  4u) & 0x3Fu), x1.z, qdot);
+                    qdot = fmaf(static_cast<float>((w1 >> 10u) & 0x3Fu), x1.w, qdot);
+
+                    qdot = fmaf(static_cast<float>((w1 >> 16u) & 0x3Fu), x2.x, qdot);
+                    qdot = fmaf(static_cast<float>((w1 >> 22u) & 0x3Fu), x2.y, qdot);
+                    qdot = fmaf(static_cast<float>(((w1 >> 28u) | (w2 << 4u)) & 0x3Fu), x2.z, qdot);
+                    qdot = fmaf(static_cast<float>((w2 >>  2u) & 0x3Fu), x2.w, qdot);
+
+                    qdot = fmaf(static_cast<float>((w2 >>  8u) & 0x3Fu), x3.x, qdot);
+                    qdot = fmaf(static_cast<float>((w2 >> 14u) & 0x3Fu), x3.y, qdot);
+                    qdot = fmaf(static_cast<float>((w2 >> 20u) & 0x3Fu), x3.z, qdot);
+                    qdot = fmaf(static_cast<float>((w2 >> 26u) & 0x3Fu), x3.w, qdot);
+
+                    const float xsum = ((x0.x + x0.y) + (x0.z + x0.w))
+                                     + ((x1.x + x1.y) + (x1.z + x1.w))
+                                     + ((x2.x + x2.y) + (x2.z + x2.w))
+                                     + ((x3.x + x3.y) + (x3.z + x3.w));
+                    acc = fmaf(qdot, sc, fmaf(xsum, bi, acc));
+                }
+                __syncwarp();
+            }
+        } else {
+            const uint32_t n_q4 = K >> 2u;
+            for (uint32_t q = lane; q < n_q4; q += 32u) {
+                const uint32_t grp = q >> 4u;
+                const float sc = __half2float(__ldg(&sr[grp]));
+                const float bi = __half2float(__ldg(&br[grp]));
+                const uint32_t bo = q * 3u;
+                const uint32_t b0 = __ldg(&pr[bo + 0u]);
+                const uint32_t b1 = __ldg(&pr[bo + 1u]);
+                const uint32_t b2 = __ldg(&pr[bo + 2u]);
+                const float q0 = static_cast<float>(b0 & 0x3Fu);
+                const float q1 = static_cast<float>(((b0 >> 6u) & 0x03u) | ((b1 & 0x0Fu) << 2u));
+                const float q2 = static_cast<float>(((b1 >> 4u) & 0x0Fu) | ((b2 & 0x03u) << 4u));
+                const float q3 = static_cast<float>((b2 >> 2u) & 0x3Fu);
+                const float* xp = xr + (q << 2u);
+                acc = fmaf(fmaf(q0, sc, bi), xp[0], acc);
+                acc = fmaf(fmaf(q1, sc, bi), xp[1], acc);
+                acc = fmaf(fmaf(q2, sc, bi), xp[2], acc);
+                acc = fmaf(fmaf(q3, sc, bi), xp[3], acc);
+            }
         }
         const float dot = k31_warp_sum(acc);
         if (lane == 0u) {
@@ -2118,40 +2235,168 @@ void k_k31_q6_gemv(
     BE_PDL_TAIL();
 }
 
-/* 4D. Group-64 Packed Q6 -> BF16 Dequant (for cuBLASLt Tensor Core Prefill M >= 17).
- *     Grid: dim3((K/4 + 255) / 256, N_tile), Block: 256. */
-__global__ __launch_bounds__(256, 4)
+/* 4D. Vectorized LDG128NA Group-64 Packed Q6 -> BF16 Dequant (for cuBLASLt Tensor Core Prefill M >= 16).
+ *     4 warps/CTA = 32 Q6 groups (2048 weights) per CTA; 100% unit-stride LDG128NA into 1.5 KiB SMEM,
+ *     bank-conflict-free 96-bit unpack -> 2x STG128 BF16 stores per lane. Zero spills, strict PDL!
+ *     Grid: k31_q6_dequant_grid(N_eff, K), Block: 128. */
+__global__ __launch_bounds__(128, 4)
 void k_k31_q6_dequant_bf16(
     const uint8_t* __restrict__ q6_packed,
     const __half*  __restrict__ q6_scale,
     const __half*  __restrict__ q6_bias,
     __nv_bfloat16* __restrict__ out_bf16,
-    uint32_t row0, uint32_t N_tile, uint32_t K)
+    uint32_t row0, uint32_t N_tile, uint32_t K,
+    uint32_t N_pad = 0u)
 {
     BE_PDL_ENTRY();
-    const uint32_t r = blockIdx.y;
-    const uint32_t q = blockIdx.x * 256u + threadIdx.x;
-    const uint32_t n_q4 = K >> 2u;
-    if (r < N_tile && q < n_q4 && (K & 63u) == 0u) {
-        const uint32_t gr        = row0 + r;
-        const uint32_t n_grp     = K >> 6u;
-        const uint32_t row_bytes = (K * 3u) >> 2u;
-        const uint32_t grp       = q >> 4u;
-        const float sc = __half2float(__ldg(&q6_scale[static_cast<size_t>(gr) * n_grp + grp]));
-        const float bi = __half2float(__ldg(&q6_bias [static_cast<size_t>(gr) * n_grp + grp]));
-        const uint8_t* pr = q6_packed + static_cast<size_t>(gr) * row_bytes + q * 3u;
-        const uint32_t b0 = __ldg(&pr[0]);
-        const uint32_t b1 = __ldg(&pr[1]);
-        const uint32_t b2 = __ldg(&pr[2]);
-        const float w0 = fmaf(static_cast<float>(b0 & 0x3Fu), sc, bi);
-        const float w1 = fmaf(static_cast<float>(((b0 >> 6u) & 0x03u) | ((b1 & 0x0Fu) << 2u)), sc, bi);
-        const float w2 = fmaf(static_cast<float>(((b1 >> 4u) & 0x0Fu) | ((b2 & 0x03u) << 4u)), sc, bi);
-        const float w3 = fmaf(static_cast<float>((b2 >> 2u) & 0x3Fu), sc, bi);
-        __nv_bfloat16* dst = out_bf16 + static_cast<size_t>(r) * K + (q << 2u);
-        dst[0] = __float2bfloat16_rn(w0);
-        dst[1] = __float2bfloat16_rn(w1);
-        dst[2] = __float2bfloat16_rn(w2);
-        dst[3] = __float2bfloat16_rn(w3);
+    __shared__ uint32_t sm_p[4][96]; /* 1.5 KiB total: 8 Q6 groups per warp */
+    const uint32_t r     = blockIdx.y;
+    const uint32_t eff_n = (N_pad > N_tile) ? N_pad : N_tile;
+    const uint32_t warp  = threadIdx.x >> 5u;
+    const uint32_t lane  = threadIdx.x & 31u;
+    const uint32_t n_grp = K >> 6u;
+    const uint32_t g0    = (blockIdx.x * 4u + warp) * 8u;
+    if (r < eff_n && g0 < n_grp && (K & 63u) == 0u) {
+        const uint32_t rem_g = (n_grp - g0 < 8u) ? (n_grp - g0) : 8u;
+        __nv_bfloat16* dr_row = out_bf16 + static_cast<size_t>(r) * K;
+        if (r >= N_tile) {
+            if (lane < rem_g * 4u) {
+                uint4* d4 = reinterpret_cast<uint4*>(dr_row + (g0 << 6u) + (lane << 4u));
+                d4[0] = make_uint4(0u, 0u, 0u, 0u);
+                d4[1] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        } else {
+            const uint32_t gr        = row0 + r;
+            const uint32_t row_bytes = (K * 3u) >> 2u;
+            const uint8_t* pr        = q6_packed + static_cast<size_t>(gr) * row_bytes;
+            const __half*  sr        = q6_scale  + static_cast<size_t>(gr) * n_grp;
+            const __half*  br        = q6_bias   + static_cast<size_t>(gr) * n_grp;
+            const bool aligned16     = ((reinterpret_cast<uintptr_t>(pr) & 15ULL) == 0ULL) &&
+                                       ((reinterpret_cast<uintptr_t>(dr_row) & 15ULL) == 0ULL);
+            if (aligned16) {
+                uint32_t* sw = sm_p[warp];
+                if (lane < rem_g * 3u) {
+                    const uint4 v = k31_ld_stream_u4(reinterpret_cast<const uint4*>(pr) + static_cast<size_t>(g0) * 3u + lane);
+                    sw[lane * 4u + 0u] = v.x;
+                    sw[lane * 4u + 1u] = v.y;
+                    sw[lane * 4u + 2u] = v.z;
+                    sw[lane * 4u + 3u] = v.w;
+                }
+                __syncwarp();
+                if (lane < rem_g * 4u) {
+                    const uint32_t g  = g0 + (lane >> 2u);
+                    const float    sc = __half2float(__ldg(&sr[g]));
+                    const float    bi = __half2float(__ldg(&br[g]));
+                    const uint32_t w0 = sw[lane * 3u + 0u];
+                    const uint32_t w1 = sw[lane * 3u + 1u];
+                    const uint32_t w2 = sw[lane * 3u + 2u];
+                    auto pk = [&](uint32_t qa, uint32_t qb) -> uint32_t {
+                        const __nv_bfloat162 p = __floats2bfloat162_rn(
+                            fmaf(static_cast<float>(qa), sc, bi),
+                            fmaf(static_cast<float>(qb), sc, bi));
+                        uint32_t u;
+                        memcpy(&u, &p, 4);
+                        return u;
+                    };
+                    const uint32_t o0 = pk((w0 >>  0u) & 0x3Fu, (w0 >>  6u) & 0x3Fu);
+                    const uint32_t o1 = pk((w0 >> 12u) & 0x3Fu, (w0 >> 18u) & 0x3Fu);
+                    const uint32_t o2 = pk((w0 >> 24u) & 0x3Fu, ((w0 >> 30u) | (w1 << 2u)) & 0x3Fu);
+                    const uint32_t o3 = pk((w1 >>  4u) & 0x3Fu, (w1 >> 10u) & 0x3Fu);
+                    const uint32_t o4 = pk((w1 >> 16u) & 0x3Fu, (w1 >> 22u) & 0x3Fu);
+                    const uint32_t o5 = pk(((w1 >> 28u) | (w2 << 4u)) & 0x3Fu, (w2 >> 2u) & 0x3Fu);
+                    const uint32_t o6 = pk((w2 >>  8u) & 0x3Fu, (w2 >> 14u) & 0x3Fu);
+                    const uint32_t o7 = pk((w2 >> 20u) & 0x3Fu, (w2 >> 26u) & 0x3Fu);
+                    uint4* d4 = reinterpret_cast<uint4*>(dr_row + (g0 << 6u) + (lane << 4u));
+                    d4[0] = make_uint4(o0, o1, o2, o3);
+                    d4[1] = make_uint4(o4, o5, o6, o7);
+                }
+                __syncwarp();
+            } else {
+                const uint32_t q_beg = g0 << 4u;
+                const uint32_t q_end = q_beg + (rem_g << 4u);
+                for (uint32_t q = q_beg + lane; q < q_end; q += 32u) {
+                    const uint32_t grp = q >> 4u;
+                    const float sc = __half2float(__ldg(&sr[grp]));
+                    const float bi = __half2float(__ldg(&br[grp]));
+                    const uint8_t* qp = pr + q * 3u;
+                    const uint32_t b0 = __ldg(&qp[0]);
+                    const uint32_t b1 = __ldg(&qp[1]);
+                    const uint32_t b2 = __ldg(&qp[2]);
+                    __nv_bfloat16* dst = dr_row + (q << 2u);
+                    dst[0] = __float2bfloat16_rn(fmaf(static_cast<float>(b0 & 0x3Fu), sc, bi));
+                    dst[1] = __float2bfloat16_rn(fmaf(static_cast<float>(((b0 >> 6u) & 0x03u) | ((b1 & 0x0Fu) << 2u)), sc, bi));
+                    dst[2] = __float2bfloat16_rn(fmaf(static_cast<float>(((b1 >> 4u) & 0x0Fu) | ((b2 & 0x03u) << 4u)), sc, bi));
+                    dst[3] = __float2bfloat16_rn(fmaf(static_cast<float>((b2 >> 2u) & 0x3Fu), sc, bi));
+                }
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+/* 4D-2. Vectorized PDL-Clean F32 -> BF16 Row Converter (supports exact M or padded M_pad rows).
+ *       Grid: M_out blocks, Block: 256. 0 spills, strict PDL! */
+__global__ __launch_bounds__(256, 4)
+void k_k31_f32_to_bf16_rows(
+    const float*   __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    uint32_t M_src, uint32_t M_out, uint32_t K)
+{
+    BE_PDL_ENTRY();
+    const uint32_t row = blockIdx.x;
+    if (row < M_out) {
+        __nv_bfloat16* dr = dst + static_cast<size_t>(row) * K;
+        const bool a16 = ((K & 7u) == 0u) && ((reinterpret_cast<uintptr_t>(dr) & 15ULL) == 0ULL);
+        if (row >= M_src) {
+            if (a16) {
+                uint4* d4 = reinterpret_cast<uint4*>(dr);
+                const uint32_t k8 = K >> 3u;
+                for (uint32_t i = threadIdx.x; i < k8; i += 256u) d4[i] = make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                uint16_t* d1 = reinterpret_cast<uint16_t*>(dr);
+                for (uint32_t i = threadIdx.x; i < K; i += 256u) d1[i] = 0u;
+            }
+        } else {
+            const float* sr = src + static_cast<size_t>(row) * K;
+            if (a16 && ((reinterpret_cast<uintptr_t>(sr) & 15ULL) == 0ULL)) {
+                const float4* s4 = reinterpret_cast<const float4*>(sr);
+                uint4* d4 = reinterpret_cast<uint4*>(dr);
+                const uint32_t k8 = K >> 3u;
+                for (uint32_t i = threadIdx.x; i < k8; i += 256u) {
+                    const float4 v0 = s4[i * 2u + 0u];
+                    const float4 v1 = s4[i * 2u + 1u];
+                    const __nv_bfloat162 p0 = __floats2bfloat162_rn(v0.x, v0.y);
+                    const __nv_bfloat162 p1 = __floats2bfloat162_rn(v0.z, v0.w);
+                    const __nv_bfloat162 p2 = __floats2bfloat162_rn(v1.x, v1.y);
+                    const __nv_bfloat162 p3 = __floats2bfloat162_rn(v1.z, v1.w);
+                    uint32_t u0, u1, u2, u3;
+                    memcpy(&u0, &p0, 4); memcpy(&u1, &p1, 4);
+                    memcpy(&u2, &p2, 4); memcpy(&u3, &p3, 4);
+                    d4[i] = make_uint4(u0, u1, u2, u3);
+                }
+            } else {
+                for (uint32_t i = threadIdx.x; i < K; i += 256u) {
+                    dr[i] = __float2bfloat16_rn(sr[i]);
+                }
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+/* 4D-3. Strip padded columns [M, nc_pad] -> [M, nc] into dst[:, n0..n0+nc) (odd-N TC GEMM helper).
+ *       Grid: dim3((nc + 255) / 256, M), Block: 256. 0 spills, strict PDL! */
+__global__ __launch_bounds__(256, 4)
+void k_k31_strip_pad_cols_f32(
+    const float* __restrict__ src, /* [M, nc_pad] */
+    float*       __restrict__ dst, /* [M, N_full] */
+    uint32_t M, uint32_t N_full, uint32_t n0, uint32_t nc, uint32_t nc_pad)
+{
+    BE_PDL_ENTRY();
+    const uint32_t m = blockIdx.y;
+    const uint32_t c = blockIdx.x * 256u + threadIdx.x;
+    if (m < M && c < nc) {
+        dst[static_cast<size_t>(m) * N_full + n0 + c] = src[static_cast<size_t>(m) * nc_pad + c];
     }
     BE_PDL_TAIL();
 }
