@@ -41,6 +41,7 @@
 
 #include "spark_ling33.cuh"
 #include "spark_frontier_common.cuh"
+#include "spark_strata_pager.cuh"
 #if defined(__linux__)
 #include <malloc.h>
 #endif
@@ -364,10 +365,499 @@ static inline void l33_add_fp8_pb128_proj(
     d.s        = reinterpret_cast<const float*>(m.d_s);
     d.y        = y;
     d.N        = m.N;
-    d.row_base = mp.total_N;
+    d.row_base = mp.fp8_total_N;
     d.blk_n    = m.bits;
     d.blk_k    = m.gs;
+    mp.fp8_total_N += m.N;
+    mp.total_N     += m.N;
+}
+
+static inline bool l33_is_bf16_nobias(const BeMatrix& m) {
+    return (m.kind == MAT_BF16) && (m.d_w != nullptr) && (m.d_bias == nullptr) &&
+           (m.d_signs == nullptr) && (m.N > 0u);
+}
+
+static inline bool l33_is_nvfp4_nobias(const BeMatrix& m) {
+    return (m.kind == MAT_FP4_MICRO) && (m.d_w != nullptr) && (m.d_s != nullptr) &&
+           (m.d_bias == nullptr) && (m.d_signs == nullptr) && (m.N > 0u);
+}
+
+static inline bool l33_is_mxfp8_nobias(const BeMatrix& m) {
+    return (m.kind == MAT_MXFP8) && (m.d_w != nullptr) && (m.d_s != nullptr) &&
+           (m.d_bias == nullptr) && (m.d_signs == nullptr) && (m.N > 0u);
+}
+
+static inline bool l33_is_jangh2_nobias(const BeMatrix& m) {
+    return (m.kind == MAT_JANGH2) && (m.bits == 2u) && (m.d_w != nullptr) && (m.d_s != nullptr) &&
+           (m.d_bias == nullptr) && (m.d_signs == nullptr) && (m.N > 0u);
+}
+
+static inline bool l33_is_jangt_nobias(const BeMatrix& m) {
+    return (m.kind == MAT_JANGT) && (m.d_w != nullptr) && (m.d_s != nullptr) &&
+           (m.d_bias == nullptr) && (m.N > 0u) && ((m.K & 127u) == 0u);
+}
+
+static inline bool l33_is_affine_any_nobias(const BeMatrix& m) {
+    return (m.kind == MAT_JANG_AFFINE) && (m.d_w != nullptr) && (m.d_s != nullptr) && (m.d_b != nullptr) &&
+           (m.d_bias == nullptr) && (m.d_signs == nullptr) && (m.N > 0u) && (m.gs > 0u) &&
+           (m.bits == 2u || m.bits == 4u || m.bits == 6u || m.bits == 8u);
+}
+
+static inline void l33_add_kda6_aff8_proj(
+    bloodengine::spark::ling33::L33Kda6Affine8Bf16Params& mp, const BeMatrix& m, float* y)
+{
+    auto& d = mp.a[mp.num_affine++];
+    d.w        = reinterpret_cast<const uint32_t*>(m.d_w);
+    d.s        = reinterpret_cast<const __nv_bfloat16*>(m.d_s);
+    d.b        = reinterpret_cast<const __nv_bfloat16*>(m.d_b);
+    d.y        = y;
+    d.N        = m.N;
+    d.row_base = mp.affine_total_N;
+    mp.affine_total_N += m.N;
+    mp.total_N        += m.N;
+}
+
+template <typename ParamsT>
+static inline void l33_add_kda6_bf16_tail(ParamsT& mp, const BeMatrix& m, float* y) {
+    uint32_t bf_base = 0u;
+    for (uint32_t i = 0u; i < mp.num_bf16; ++i) bf_base += mp.bf[i].N;
+    auto& d = mp.bf[mp.num_bf16++];
+    d.w        = reinterpret_cast<const __nv_bfloat16*>(m.d_w);
+    d.y        = y;
+    d.N        = m.N;
+    d.row_base = bf_base;
     mp.total_N += m.N;
+}
+
+static inline void l33_add_kda6_bf16_proj(
+    bloodengine::spark::ling33::L33Kda6Bf16Params& mp, const BeMatrix& m, float* y)
+{
+    auto& d = mp.p[mp.num_proj++];
+    d.w        = reinterpret_cast<const __nv_bfloat16*>(m.d_w);
+    d.y        = y;
+    d.N        = m.N;
+    d.row_base = mp.total_N;
+    mp.total_N += m.N;
+}
+
+static inline void l33_add_kda6_nvfp4_proj(
+    bloodengine::spark::ling33::L33Kda6Nvfp4Params& mp, const BeMatrix& m, float* y)
+{
+    auto& d = mp.p[mp.num_proj++];
+    d.w           = reinterpret_cast<const uint8_t*>(m.d_w);
+    d.s           = reinterpret_cast<const uint8_t*>(m.d_s);
+    d.y           = y;
+    d.N           = m.N;
+    d.row_base    = mp.primary_total_N;
+    d.is_nvfp4    = m.bits;
+    d.global_mult = m.global_mult;
+    mp.primary_total_N += m.N;
+    mp.total_N         += m.N;
+}
+
+static inline void l33_add_kda6_mxfp8_proj(
+    bloodengine::spark::ling33::L33Kda6Mxfp8Params& mp, const BeMatrix& m, float* y)
+{
+    auto& d = mp.p[mp.num_proj++];
+    d.w        = reinterpret_cast<const uint8_t*>(m.d_w);
+    d.s        = reinterpret_cast<const uint8_t*>(m.d_s);
+    d.y        = y;
+    d.N        = m.N;
+    d.row_base = mp.primary_total_N;
+    mp.primary_total_N += m.N;
+    mp.total_N         += m.N;
+}
+
+static inline void l33_add_kda6_jangh2_proj(
+    bloodengine::spark::ling33::L33Kda6Jangh2Params& mp, const BeMatrix& m, float* y)
+{
+    auto& d = mp.p[mp.num_proj++];
+    d.w        = reinterpret_cast<const uint32_t*>(m.d_w);
+    d.s_f16    = reinterpret_cast<const uint16_t*>(m.d_s);
+    d.y        = y;
+    d.N        = m.N;
+    d.row_base = mp.primary_total_N;
+    d.wpr      = m.wpr;
+    mp.primary_total_N += m.N;
+    mp.total_N         += m.N;
+}
+
+static inline void l33_add_kda6_jangt_proj(
+    bloodengine::spark::ling33::L33Kda6JangtParams& mp, const BeMatrix& m, const float* x_rot, float* y)
+{
+    auto& d = mp.p[mp.num_proj++];
+    d.jt_packed   = reinterpret_cast<const uint32_t*>(m.d_w);
+    d.jt_scale    = reinterpret_cast<const float*>(m.d_s);
+    d.jt_ocol     = m.d_jt_ocol;
+    d.jt_wout_f16 = reinterpret_cast<const uint16_t*>(m.d_b);
+    d.x_rot       = x_rot;
+    d.y           = y;
+    d.N           = m.N;
+    d.row_base    = mp.primary_total_N;
+    d.W           = m.wpr;
+    d.O           = m.gs;
+    d.jp.mul      = m.jangt_p.mul;
+    d.jp.b2       = m.jangt_p.b2;
+    d.jp.mu0      = m.jangt_p.mu0;
+    d.jp.inv_sd0  = m.jangt_p.inv_sd0;
+    d.jp.mu1      = m.jangt_p.mu1;
+    d.jp.inv_sd1  = m.jangt_p.inv_sd1;
+    mp.primary_total_N += m.N;
+    mp.total_N         += m.N;
+}
+
+static inline void l33_add_kda6_aff_any_proj(
+    bloodengine::spark::ling33::L33Kda6AffineAnyParams& mp, const BeMatrix& m, float* y)
+{
+    auto& d = mp.p[mp.num_proj++];
+    d.w        = reinterpret_cast<const uint32_t*>(m.d_w);
+    d.s        = reinterpret_cast<const __nv_bfloat16*>(m.d_s);
+    d.b        = reinterpret_cast<const __nv_bfloat16*>(m.d_b);
+    d.y        = y;
+    d.N        = m.N;
+    d.row_base = mp.primary_total_N;
+    d.bits     = m.bits;
+    d.gs       = m.gs;
+    d.wpr      = m.wpr;
+    mp.primary_total_N += m.N;
+    mp.total_N         += m.N;
+}
+
+struct L33PendingStrataLayer {
+    uint32_t backbone_layer = 0u;
+    uint32_t strata_layer   = 0u;
+    bloodengine::spark::ling33::L33StrataSlotLayout layout{};
+    std::vector<BeStrataExpertDesc> descs;
+};
+
+/* Probe a Ling-3.3 MoE layer's safetensors extents for direct O_DIRECT / io_uring Strata offloading
+ * (0 bytes VRAM slab allocated during load; supports ModelOpt NVFP4, CT NVFP4, MXFP8, BF16, Affine). */
+static inline bool l33_strata_probe_layer_experts(
+    const TensorStore& ts,
+    const std::string& mp,
+    const std::string& exp_base,
+    bool is_stacked_3d,
+    bool is_fused_gu,
+    uint32_t e_start, uint32_t e_count,
+    uint32_t moe_inter, uint32_t H,
+    uint32_t strata_layer_idx,
+    std::unordered_map<std::string, uint32_t>& shard_map,
+    std::vector<std::string>& shard_paths,
+    bloodengine::spark::ling33::L33StrataSlotLayout& out_layout,
+    std::vector<BeStrataExpertDesc>& out_descs)
+{
+    using namespace bloodengine::spark::ling33;
+    out_layout = L33StrataSlotLayout{};
+    out_descs.clear();
+    if (ts.is_gguf || e_count == 0u || moe_inter == 0u || H == 0u) return false;
+
+    auto get_file_idx = [&](const std::string& path) -> uint32_t {
+        auto it = shard_map.find(path);
+        if (it != shard_map.end()) return it->second;
+        const uint32_t idx = static_cast<uint32_t>(shard_paths.size());
+        shard_map.emplace(path, idx);
+        shard_paths.push_back(path);
+        return idx;
+    };
+
+    const std::string ep0 = mp + ".experts." + std::to_string(e_start);
+
+    /* Case 1: Per-expert ModelOpt NVFP4 (.weight U8 + .weight_scale F8_E4M3 + optional .weight_scale_2 F32) */
+    const TensorEntry* gw0 = ts.get(ep0 + ".gate_proj.weight");
+    const TensorEntry* gs0 = ts.get(ep0 + ".gate_proj.weight_scale");
+    if (gw0 && gs0 && gw0->dtype == "U8" && gw0->shape.size() == 2 && gs0->shape.size() == 2 &&
+        gw0->shape[0] == moe_inter && gw0->shape[1] * 2ULL == H &&
+        gs0->shape[0] == moe_inter && gs0->shape[1] * 16ULL == H) {
+        out_descs.resize(e_count);
+        for (uint32_t ei = 0u; ei < e_count; ++ei) {
+            const std::string ep = mp + ".experts." + std::to_string(e_start + ei);
+            const TensorEntry* gw  = ts.get(ep + ".gate_proj.weight");
+            const TensorEntry* gs  = ts.get(ep + ".gate_proj.weight_scale");
+            const TensorEntry* gs2 = ts.get(ep + ".gate_proj.weight_scale_2");
+            const TensorEntry* uw  = ts.get(ep + ".up_proj.weight");
+            const TensorEntry* us  = ts.get(ep + ".up_proj.weight_scale");
+            const TensorEntry* us2 = ts.get(ep + ".up_proj.weight_scale_2");
+            const TensorEntry* dw  = ts.get(ep + ".down_proj.weight");
+            const TensorEntry* ds  = ts.get(ep + ".down_proj.weight_scale");
+            const TensorEntry* ds2 = ts.get(ep + ".down_proj.weight_scale_2");
+            if (!gw || !gs || !uw || !us || !dw || !ds) return false;
+            if ((gs2 && (gs2->dtype != "F32" || gs2->byte_len != 4ULL)) ||
+                (us2 && (us2->dtype != "F32" || us2->byte_len != 4ULL)) ||
+                (ds2 && (ds2->dtype != "F32" || ds2->byte_len != 4ULL))) {
+                return false;
+            }
+            BeStrataExpertDesc& d = out_descs[ei];
+            d.layer_idx  = strata_layer_idx;
+            d.expert_idx = ei;
+            d.codec      = BeStrataCodec::NVFP4;
+            d.flags      = BE_STRATA_FLAG_MULTI_TENSOR;
+            uint32_t ogw = 0u, ogs = 0u, ogb = kL33StrataNoOffset;
+            uint32_t ouw = 0u, ous = 0u, oub = kL33StrataNoOffset;
+            uint32_t odw = 0u, ods = 0u, odb = kL33StrataNoOffset;
+            auto push_te = [&](const TensorEntry* te, BeStrataTensorRole role, uint32_t& off_out) -> bool {
+                const uint32_t off = be_strata_align_up_u32(d.total_bytes, 16u);
+                if (!d.add_extent(get_file_idx(te->file), te->data_off, te->byte_len, role, BeStrataCodec::NVFP4, 4u, 16u)) return false;
+                off_out = off;
+                return true;
+            };
+            if (!push_te(gw, BeStrataTensorRole::GATE_WEIGHT, ogw) ||
+                !push_te(gs, BeStrataTensorRole::GATE_SCALES, ogs) ||
+                (gs2 && !push_te(gs2, BeStrataTensorRole::SCALE2, ogb)) ||
+                !push_te(uw, BeStrataTensorRole::UP_WEIGHT,   ouw) ||
+                !push_te(us, BeStrataTensorRole::UP_SCALES,   ous) ||
+                (us2 && !push_te(us2, BeStrataTensorRole::SCALE2, oub)) ||
+                !push_te(dw, BeStrataTensorRole::DOWN_WEIGHT, odw) ||
+                !push_te(ds, BeStrataTensorRole::DOWN_SCALES, ods) ||
+                (ds2 && !push_te(ds2, BeStrataTensorRole::SCALE2, odb))) {
+                return false;
+            }
+            if (ei == 0u) {
+                out_layout.codec = kL33StrataCodecNvfp4;
+                out_layout.I_loc = moe_inter; out_layout.H = H;
+                out_layout.invert_global_scale = 0u;
+                out_layout.off_gw = ogw; out_layout.off_gs = ogs; out_layout.off_gb = ogb;
+                out_layout.off_uw = ouw; out_layout.off_us = ous; out_layout.off_ub = oub;
+                out_layout.off_dw = odw; out_layout.off_ds = ods; out_layout.off_db = odb;
+            } else if (ogw != out_layout.off_gw || ogs != out_layout.off_gs || ogb != out_layout.off_gb ||
+                       ouw != out_layout.off_uw || ous != out_layout.off_us || oub != out_layout.off_ub ||
+                       odw != out_layout.off_dw || ods != out_layout.off_ds || odb != out_layout.off_db) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /* Case 2: Per-expert Compressed-Tensors NVFP4 (.weight_packed U8 + .weight_scale + optional .weight_global_scale F32) */
+    const TensorEntry* gwp0 = ts.get(ep0 + ".gate_proj.weight_packed");
+    if (gwp0 && gs0 && gwp0->dtype == "U8" && gwp0->shape.size() == 2 && gs0->shape.size() == 2 &&
+        gwp0->shape[0] == moe_inter && gwp0->shape[1] * 2ULL == H &&
+        gs0->shape[0] == moe_inter && gs0->shape[1] * 16ULL == H) {
+        out_descs.resize(e_count);
+        for (uint32_t ei = 0u; ei < e_count; ++ei) {
+            const std::string ep = mp + ".experts." + std::to_string(e_start + ei);
+            const TensorEntry* gw  = ts.get(ep + ".gate_proj.weight_packed");
+            const TensorEntry* gs  = ts.get(ep + ".gate_proj.weight_scale");
+            const TensorEntry* gs2 = ts.get(ep + ".gate_proj.weight_global_scale");
+            const TensorEntry* uw  = ts.get(ep + ".up_proj.weight_packed");
+            const TensorEntry* us  = ts.get(ep + ".up_proj.weight_scale");
+            const TensorEntry* us2 = ts.get(ep + ".up_proj.weight_global_scale");
+            const TensorEntry* dw  = ts.get(ep + ".down_proj.weight_packed");
+            const TensorEntry* ds  = ts.get(ep + ".down_proj.weight_scale");
+            const TensorEntry* ds2 = ts.get(ep + ".down_proj.weight_global_scale");
+            if (!gw || !gs || !uw || !us || !dw || !ds) return false;
+            if ((gs2 && (gs2->dtype != "F32" || gs2->byte_len != 4ULL)) ||
+                (us2 && (us2->dtype != "F32" || us2->byte_len != 4ULL)) ||
+                (ds2 && (ds2->dtype != "F32" || ds2->byte_len != 4ULL))) {
+                return false;
+            }
+            BeStrataExpertDesc& d = out_descs[ei];
+            d.layer_idx  = strata_layer_idx;
+            d.expert_idx = ei;
+            d.codec      = BeStrataCodec::NVFP4;
+            d.flags      = BE_STRATA_FLAG_MULTI_TENSOR;
+            uint32_t ogw = 0u, ogs = 0u, ogb = kL33StrataNoOffset;
+            uint32_t ouw = 0u, ous = 0u, oub = kL33StrataNoOffset;
+            uint32_t odw = 0u, ods = 0u, odb = kL33StrataNoOffset;
+            auto push_te = [&](const TensorEntry* te, BeStrataTensorRole role, uint32_t& off_out) -> bool {
+                const uint32_t off = be_strata_align_up_u32(d.total_bytes, 16u);
+                if (!d.add_extent(get_file_idx(te->file), te->data_off, te->byte_len, role, BeStrataCodec::NVFP4, 4u, 16u)) return false;
+                off_out = off;
+                return true;
+            };
+            if (!push_te(gw, BeStrataTensorRole::GATE_WEIGHT, ogw) ||
+                !push_te(gs, BeStrataTensorRole::GATE_SCALES, ogs) ||
+                (gs2 && !push_te(gs2, BeStrataTensorRole::SCALE2, ogb)) ||
+                !push_te(uw, BeStrataTensorRole::UP_WEIGHT,   ouw) ||
+                !push_te(us, BeStrataTensorRole::UP_SCALES,   ous) ||
+                (us2 && !push_te(us2, BeStrataTensorRole::SCALE2, oub)) ||
+                !push_te(dw, BeStrataTensorRole::DOWN_WEIGHT, odw) ||
+                !push_te(ds, BeStrataTensorRole::DOWN_SCALES, ods) ||
+                (ds2 && !push_te(ds2, BeStrataTensorRole::SCALE2, odb))) {
+                return false;
+            }
+            if (ei == 0u) {
+                out_layout.codec = kL33StrataCodecNvfp4;
+                out_layout.I_loc = moe_inter; out_layout.H = H;
+                out_layout.invert_global_scale = 1u;
+                out_layout.off_gw = ogw; out_layout.off_gs = ogs; out_layout.off_gb = ogb;
+                out_layout.off_uw = ouw; out_layout.off_us = ous; out_layout.off_ub = oub;
+                out_layout.off_dw = odw; out_layout.off_ds = ods; out_layout.off_db = odb;
+            } else if (ogw != out_layout.off_gw || ogs != out_layout.off_gs || ogb != out_layout.off_gb ||
+                       ouw != out_layout.off_uw || ous != out_layout.off_us || oub != out_layout.off_ub ||
+                       odw != out_layout.off_dw || ods != out_layout.off_ds || odb != out_layout.off_db) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /* Case 3: Per-expert OCP MXFP8 (.weight F8_E4M3 + .weight_scale_inv/.weight_scale/.scales U8/F8_E8M0) */
+    const std::string mx_sfx = ts.has(ep0 + ".gate_proj.weight_scale_inv") ? ".weight_scale_inv"
+                             : (ts.has(ep0 + ".gate_proj.weight_scale") ? ".weight_scale"
+                             : (ts.has(ep0 + ".gate_proj.scales") ? ".scales" : ""));
+    if (gw0 && !mx_sfx.empty() && gw0->dtype == "F8_E4M3" && gw0->shape.size() == 2 &&
+        gw0->shape[0] == moe_inter && gw0->shape[1] == H) {
+        const TensorEntry* mxs0 = ts.get(ep0 + ".gate_proj" + mx_sfx);
+        if (mxs0 && (mxs0->dtype == "U8" || mxs0->dtype == "F8_E8M0") && mxs0->shape.size() == 2 &&
+            mxs0->shape[0] == moe_inter && mxs0->shape[1] * 32ULL == H) {
+            out_descs.resize(e_count);
+            for (uint32_t ei = 0u; ei < e_count; ++ei) {
+                const std::string ep = mp + ".experts." + std::to_string(e_start + ei);
+                const TensorEntry* gw = ts.get(ep + ".gate_proj.weight");
+                const TensorEntry* gs = ts.get(ep + ".gate_proj" + mx_sfx);
+                const TensorEntry* uw = ts.get(ep + ".up_proj.weight");
+                const TensorEntry* us = ts.get(ep + ".up_proj" + mx_sfx);
+                const TensorEntry* dw = ts.get(ep + ".down_proj.weight");
+                const TensorEntry* ds = ts.get(ep + ".down_proj" + mx_sfx);
+                if (!gw || !gs || !uw || !us || !dw || !ds) return false;
+                BeStrataExpertDesc& d = out_descs[ei];
+                d.layer_idx  = strata_layer_idx;
+                d.expert_idx = ei;
+                d.codec      = BeStrataCodec::MXFP8;
+                d.flags      = BE_STRATA_FLAG_MULTI_TENSOR;
+                uint32_t ogw = 0u, ogs = 0u, ouw = 0u, ous = 0u, odw = 0u, ods = 0u;
+                auto push_te = [&](const TensorEntry* te, BeStrataTensorRole role, uint32_t& off_out) -> bool {
+                    const uint32_t off = be_strata_align_up_u32(d.total_bytes, 16u);
+                    if (!d.add_extent(get_file_idx(te->file), te->data_off, te->byte_len, role, BeStrataCodec::MXFP8, 8u, 16u)) return false;
+                    off_out = off;
+                    return true;
+                };
+                if (!push_te(gw, BeStrataTensorRole::GATE_WEIGHT, ogw) ||
+                    !push_te(gs, BeStrataTensorRole::GATE_SCALES, ogs) ||
+                    !push_te(uw, BeStrataTensorRole::UP_WEIGHT,   ouw) ||
+                    !push_te(us, BeStrataTensorRole::UP_SCALES,   ous) ||
+                    !push_te(dw, BeStrataTensorRole::DOWN_WEIGHT, odw) ||
+                    !push_te(ds, BeStrataTensorRole::DOWN_SCALES, ods)) {
+                    return false;
+                }
+                if (ei == 0u) {
+                    out_layout.codec = kL33StrataCodecMxfp8;
+                    out_layout.I_loc = moe_inter; out_layout.H = H;
+                    out_layout.off_gw = ogw; out_layout.off_gs = ogs; out_layout.off_gb = kL33StrataNoOffset;
+                    out_layout.off_uw = ouw; out_layout.off_us = ous; out_layout.off_ub = kL33StrataNoOffset;
+                    out_layout.off_dw = odw; out_layout.off_ds = ods; out_layout.off_db = kL33StrataNoOffset;
+                } else if (ogw != out_layout.off_gw || ogs != out_layout.off_gs ||
+                           ouw != out_layout.off_uw || ous != out_layout.off_us ||
+                           odw != out_layout.off_dw || ods != out_layout.off_ds) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    /* Case 4: Stacked-3D Affine (.weight U32 + .scales BF16 + .biases BF16) */
+    if (is_stacked_3d && !is_fused_gu) {
+        const TensorEntry* gw = ts.get(exp_base + ".gate_proj.weight");
+        const TensorEntry* gs = ts.get(exp_base + ".gate_proj.scales");
+        const TensorEntry* gb = ts.get(exp_base + ".gate_proj.biases");
+        const TensorEntry* uw = ts.get(exp_base + ".up_proj.weight");
+        const TensorEntry* us = ts.get(exp_base + ".up_proj.scales");
+        const TensorEntry* ub = ts.get(exp_base + ".up_proj.biases");
+        const TensorEntry* dw = ts.get(exp_base + ".down_proj.weight");
+        const TensorEntry* ds = ts.get(exp_base + ".down_proj.scales");
+        const TensorEntry* db = ts.get(exp_base + ".down_proj.biases");
+        if (gw && gs && gb && uw && us && ub && dw && ds && db &&
+            gw->dtype == "U32" && gs->dtype == "BF16" && gb->dtype == "BF16" &&
+            uw->dtype == "U32" && dw->dtype == "U32" &&
+            gw->shape.size() == 3 && gs->shape.size() == 3 && dw->shape.size() == 3 &&
+            gw->shape[1] == moe_inter && dw->shape[1] == H) {
+            const uint32_t wpr_gu = static_cast<uint32_t>(gw->shape[2]);
+            const uint32_t gpr_gu = static_cast<uint32_t>(gs->shape[2]);
+            const uint32_t wpr_dn = static_cast<uint32_t>(dw->shape[2]);
+            const uint32_t gpr_dn = static_cast<uint32_t>(ds->shape[2]);
+            const uint32_t bits   = (wpr_gu * 32u) / H;
+            const uint32_t gsz    = (gpr_gu > 0u) ? (H / gpr_gu) : 0u;
+            if ((bits == 2u || bits == 4u || bits == 6u || bits == 8u) &&
+                gsz >= 32u && (H % gsz) == 0u && (moe_inter % gsz) == 0u &&
+                (wpr_dn * 32u == moe_inter * bits) && (gpr_dn == moe_inter / gsz)) {
+                const uint64_t gu_wb = static_cast<uint64_t>(moe_inter) * wpr_gu * 4ULL;
+                const uint64_t gu_sb = static_cast<uint64_t>(moe_inter) * gpr_gu * 2ULL;
+                const uint64_t dn_wb = static_cast<uint64_t>(H) * wpr_dn * 4ULL;
+                const uint64_t dn_sb = static_cast<uint64_t>(H) * gpr_dn * 2ULL;
+                const uint32_t fgw = get_file_idx(gw->file), fgs = get_file_idx(gs->file), fgb = get_file_idx(gb->file);
+                const uint32_t fuw = get_file_idx(uw->file), fus = get_file_idx(us->file), fub = get_file_idx(ub->file);
+                const uint32_t fdw = get_file_idx(dw->file), fds = get_file_idx(ds->file), fdb = get_file_idx(db->file);
+                out_descs.resize(e_count);
+                for (uint32_t ei = 0u; ei < e_count; ++ei) {
+                    const uint64_t eg = static_cast<uint64_t>(e_start + ei);
+                    BeStrataExpertDesc& d = out_descs[ei];
+                    d.layer_idx  = strata_layer_idx;
+                    d.expert_idx = ei;
+                    d.codec      = BeStrataCodec::AFFINE;
+                    d.flags      = BE_STRATA_FLAG_MULTI_TENSOR;
+                    uint32_t ogw = 0u, ogs = 0u, ogb = 0u, ouw = 0u, ous = 0u, oub = 0u, odw = 0u, ods = 0u, odb = 0u;
+                    auto push_sl = [&](uint32_t fidx, uint64_t base_off, uint64_t bytes, BeStrataTensorRole role, uint32_t& off_out) -> bool {
+                        const uint32_t off = be_strata_align_up_u32(d.total_bytes, 16u);
+                        if (!d.add_extent(fidx, base_off + eg * bytes, bytes, role, BeStrataCodec::AFFINE, static_cast<uint16_t>(bits), 16u)) return false;
+                        off_out = off;
+                        return true;
+                    };
+                    if (!push_sl(fgw, gw->data_off, gu_wb, BeStrataTensorRole::GATE_WEIGHT, ogw) ||
+                        !push_sl(fgs, gs->data_off, gu_sb, BeStrataTensorRole::GATE_SCALES, ogs) ||
+                        !push_sl(fgb, gb->data_off, gu_sb, BeStrataTensorRole::GATE_BIASES, ogb) ||
+                        !push_sl(fuw, uw->data_off, gu_wb, BeStrataTensorRole::UP_WEIGHT,   ouw) ||
+                        !push_sl(fus, us->data_off, gu_sb, BeStrataTensorRole::UP_SCALES,   ous) ||
+                        !push_sl(fub, ub->data_off, gu_sb, BeStrataTensorRole::UP_BIASES,   oub) ||
+                        !push_sl(fdw, dw->data_off, dn_wb, BeStrataTensorRole::DOWN_WEIGHT, odw) ||
+                        !push_sl(fds, ds->data_off, dn_sb, BeStrataTensorRole::DOWN_SCALES, ods) ||
+                        !push_sl(fdb, db->data_off, dn_sb, BeStrataTensorRole::DOWN_BIASES, odb)) {
+                        return false;
+                    }
+                    if (ei == 0u) {
+                        out_layout.codec  = kL33StrataCodecAffine;
+                        out_layout.I_loc  = moe_inter; out_layout.H = H;
+                        out_layout.bits   = bits; out_layout.gs = gsz;
+                        out_layout.wpr_gu = wpr_gu; out_layout.wpr_dn = wpr_dn;
+                        out_layout.off_gw = ogw; out_layout.off_gs = ogs; out_layout.off_gb = ogb;
+                        out_layout.off_uw = ouw; out_layout.off_us = ous; out_layout.off_ub = oub;
+                        out_layout.off_dw = odw; out_layout.off_ds = ods; out_layout.off_db = odb;
+                    }
+                }
+                return true;
+            }
+        }
+    }
+
+    /* Case 5: Per-expert OR Stacked-3D BF16 */
+    if (gw0 && gw0->dtype == "BF16" && gw0->shape.size() == 2 &&
+        gw0->shape[0] == moe_inter && gw0->shape[1] == H && !ts.has(ep0 + ".gate_proj.scales")) {
+        out_descs.resize(e_count);
+        for (uint32_t ei = 0u; ei < e_count; ++ei) {
+            const std::string ep = mp + ".experts." + std::to_string(e_start + ei);
+            const TensorEntry* gw = ts.get(ep + ".gate_proj.weight");
+            const TensorEntry* uw = ts.get(ep + ".up_proj.weight");
+            const TensorEntry* dw = ts.get(ep + ".down_proj.weight");
+            if (!gw || !uw || !dw || gw->dtype != "BF16" || uw->dtype != "BF16" || dw->dtype != "BF16") return false;
+            BeStrataExpertDesc& d = out_descs[ei];
+            d.layer_idx  = strata_layer_idx;
+            d.expert_idx = ei;
+            d.codec      = BeStrataCodec::BF16;
+            d.flags      = BE_STRATA_FLAG_MULTI_TENSOR;
+            uint32_t ogw = 0u, ouw = 0u, odw = 0u;
+            auto push_te = [&](const TensorEntry* te, BeStrataTensorRole role, uint32_t& off_out) -> bool {
+                const uint32_t off = be_strata_align_up_u32(d.total_bytes, 16u);
+                if (!d.add_extent(get_file_idx(te->file), te->data_off, te->byte_len, role, BeStrataCodec::BF16, 16u, 16u)) return false;
+                off_out = off;
+                return true;
+            };
+            if (!push_te(gw, BeStrataTensorRole::GATE_WEIGHT, ogw) ||
+                !push_te(uw, BeStrataTensorRole::UP_WEIGHT,   ouw) ||
+                !push_te(dw, BeStrataTensorRole::DOWN_WEIGHT, odw)) {
+                return false;
+            }
+            if (ei == 0u) {
+                out_layout.codec = kL33StrataCodecBf16;
+                out_layout.I_loc = moe_inter; out_layout.H = H;
+                out_layout.off_gw = ogw; out_layout.off_gs = kL33StrataNoOffset; out_layout.off_gb = kL33StrataNoOffset;
+                out_layout.off_uw = ouw; out_layout.off_us = kL33StrataNoOffset; out_layout.off_ub = kL33StrataNoOffset;
+                out_layout.off_dw = odw; out_layout.off_ds = kL33StrataNoOffset; out_layout.off_db = kL33StrataNoOffset;
+            }
+        }
+        return true;
+    }
+
+    return false;
 }
 
 /* Exact Block-Aligned TP=1/2/3/4 Partitioning:
@@ -1450,6 +1940,9 @@ struct Ling33Runtime {
         bloodengine::spark::moe3d::Moe3DProj moe_gate, moe_up, moe_down;
         bloodengine::spark::ling33_rt::L33Bf16MoeProj moe_gate_bf16, moe_up_bf16, moe_down_bf16;
         uint32_t ep_start = 0u, ep_end = 0u;
+        bool     strata_offloaded = false;
+        uint32_t strata_layer_idx = 0u;
+        bloodengine::spark::ling33::L33StrataSlotLayout strata_layout{};
         BeMatrix shared_gate, shared_up, shared_down;
     };
 
@@ -1539,6 +2032,24 @@ struct Ling33Runtime {
     /* MoE 3D scratch */
     bloodengine::spark::moe3d::Moe3DScratch moe_sc{};
     size_t moe_cap_rg = 0u, moe_cap_ru = 0u, moe_cap_act = 0u, moe_cap_ar = 0u, moe_cap_ut = 0u, moe_cap_ids = 0u;
+
+    /* Opt-In Live Strata NVMe Expert Offloading (`BE_EXPERT_OFFLOAD=ssd`, `0 B` UMA RAM tier!) */
+    bool     strata_enabled       = false;
+    uint32_t strata_lookahead     = 2u;
+    uint32_t strata_num_layers    = 0u;
+    uint32_t strata_e_loc         = 0u;
+    bool     strata_prefill_dirty = false;
+    bloodengine::spark::strata_gpu::SparkStrataGpuPool strata_pool;
+    std::vector<uint32_t> strata_prefill_hist;
+    int32_t* h_strata_top_ids     = nullptr;
+    size_t   h_strata_top_cap     = 0u;
+    std::vector<uint32_t> strata_eids_tmp;
+    const uint8_t** h_strata_ptrs_ep = nullptr;
+    const uint8_t** d_strata_ptrs_ep = nullptr;
+    size_t   strata_ep_ptrs_cap   = 0u;
+
+    /* Lazy advisory Certified Shortlist LM Head trigger */
+    bool cert_head_checked = false;
 
     /* Optional recurrent snapshot buffer for SpecDec verify rollback (lazy-allocated on first save) */
     uint8_t* d_rec_snap = nullptr;
@@ -1898,7 +2409,7 @@ struct Ling33Runtime {
 
     bool ensure_work(uint32_t M_pad) {
         using namespace bloodengine::spark::ling33;
-        const size_t kda_row = 6ULL * dim_loc + H_loc + 256ULL;
+        const size_t kda_row = 6ULL * dim_loc + H_loc + 2ULL * H + 512ULL;
         const size_t mla_row = static_cast<size_t>(q_lora)
                              + static_cast<size_t>(H_loc) * kMlaQkHead
                              + static_cast<size_t>(H_loc) * kMlaKvLora
@@ -1915,6 +2426,196 @@ struct Ling33Runtime {
         if (d_work) { cudaFree(d_work); d_work = nullptr; work_cap_floats = 0u; }
         if (cudaMalloc(&d_work, need * sizeof(float)) != cudaSuccess) return false;
         work_cap_floats = need;
+        return true;
+    }
+
+    /* Advisory 0-ULP SparkCertifiedLmHead builder for Ling-3.3 dense BF16 (down to N>=4096)
+     * and headroom-checked 8-bit Affine lm_head (>= 1.5 GiB free UMA). Never refuses/fails run! */
+    void ensure_l33_cert_head(be_engine* e) {
+        using namespace bloodengine::spark::ling33_rt;
+        if (cert_head_checked || !e || e->cert_head_ready || e->output_mult <= 0.0f) return;
+        cert_head_checked = true;
+        const char* ch_env = std::getenv("BE_CERT_HEAD");
+        if (ch_env && ch_env[0] == '0') return;
+        const bool ch_force = (ch_env && ch_env[0] == '1');
+        const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+        if (head.d_w == nullptr || head.d_bias != nullptr || head.d_signs != nullptr ||
+            head.N == 0u || (head.K & 31u) != 0u) {
+            return;
+        }
+        if (head.kind == MAT_BF16 && head.N >= 4096u) {
+            if (e->cert_head.build_bf16(
+                    reinterpret_cast<const __nv_bfloat16*>(head.d_w), head.N, head.K, e->stream) == cudaSuccess) {
+                cudaStreamSynchronize(e->stream);
+                e->cert_head_ready = true;
+            }
+        } else if (head.kind == MAT_JANG_AFFINE && head.bits == 8u && head.N >= 32768u &&
+                   head.d_s != nullptr && head.d_b != nullptr &&
+                   head.gs >= 32u && (head.gs & (head.gs - 1u)) == 0u) {
+            const uint64_t avail_b = l33_host_avail_bytes();
+            if (ch_force || avail_b == 0ULL || avail_b >= (1536ULL << 20)) {
+                if (e->cert_head.build_affine(
+                        reinterpret_cast<const uint32_t*>(head.d_w),
+                        reinterpret_cast<const __nv_bfloat16*>(head.d_s),
+                        reinterpret_cast<const __nv_bfloat16*>(head.d_b),
+                        head.N, head.K, head.bits, head.gs, head.wpr, e->stream) == cudaSuccess) {
+                    cudaStreamSynchronize(e->stream);
+                    e->cert_head_ready = true;
+                }
+            }
+        }
+    }
+
+    bool ensure_strata_host_top_ids(size_t n_mk) {
+        if (n_mk <= h_strata_top_cap && h_strata_top_ids != nullptr) return true;
+        if (h_strata_top_ids) { cudaFreeHost(h_strata_top_ids); h_strata_top_ids = nullptr; h_strata_top_cap = 0u; }
+        const size_t cap = std::max<size_t>(n_mk, 256ULL);
+        if (cudaHostAlloc(&h_strata_top_ids, cap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return false;
+        h_strata_top_cap = cap;
+        return true;
+    }
+
+    bool ensure_strata_ep_ptrs(size_t n_mk) {
+        if (n_mk <= strata_ep_ptrs_cap && h_strata_ptrs_ep && d_strata_ptrs_ep) return true;
+        if (h_strata_ptrs_ep) { cudaFreeHost(h_strata_ptrs_ep); h_strata_ptrs_ep = nullptr; }
+        if (d_strata_ptrs_ep) { cudaFree(d_strata_ptrs_ep);     d_strata_ptrs_ep = nullptr; }
+        strata_ep_ptrs_cap = 0u;
+        const size_t cap = std::max<size_t>(n_mk, 256ULL);
+        if (cudaHostAlloc(&h_strata_ptrs_ep, cap * sizeof(const uint8_t*), cudaHostAllocDefault) != cudaSuccess ||
+            cudaMalloc(&d_strata_ptrs_ep, cap * sizeof(const uint8_t*)) != cudaSuccess) {
+            if (h_strata_ptrs_ep) { cudaFreeHost(h_strata_ptrs_ep); h_strata_ptrs_ep = nullptr; }
+            if (d_strata_ptrs_ep) { cudaFree(d_strata_ptrs_ep);     d_strata_ptrs_ep = nullptr; }
+            return false;
+        }
+        strata_ep_ptrs_cap = cap;
+        return true;
+    }
+
+    /* Live SparkStrataGpuPool MoE Layer Execution (Prefill Histogram Warmup + L+1/L+2 Lookahead
+     * + Tiny-Budget Microbatching + 0-ULP GPU Slot-Indirect Execution!). */
+    bool run_strata_moe_layer(be_engine* e, Layer& L, uint32_t M) {
+        using namespace bloodengine::spark::ling33;
+        using namespace bloodengine::spark::moe3d;
+        using namespace bloodengine::spark::strata_gpu;
+
+        const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * moe_num_experts;
+        if (need_lg > e->moe_grp_logits_cap) {
+            if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
+            if (cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float)) != cudaSuccess) {
+                e->d_moe_grp_logits = nullptr;
+                e->moe_grp_logits_cap = 0u;
+                return false;
+            }
+            e->moe_grp_logits_cap = need_lg;
+        }
+        run_linear(e, L.moe_router, e->d_norm, e->d_moe_grp_logits, M, true);
+
+        frontier_ensure_moe3d_scratch(
+            e, moe_sc, moe_cap_rg, moe_cap_ru, moe_cap_act, moe_cap_ar, moe_cap_ut, moe_cap_ids,
+            M, moe_top_k, H, L.strata_layout.I_loc, false, false, false, false);
+
+        k_moe3d_route_batch<<<M, 256, 0, e->stream>>>(
+            e->d_moe_grp_logits, L.d_expert_bias, moe_sc.d_top_ids, moe_sc.d_top_w,
+            M, moe_num_experts, moe_top_k,
+            static_cast<uint32_t>(ROUTE_SIGMOID_GROUP_TOPK), moe_n_group, moe_topk_group, moe_route_scale);
+        e->cur_launches++;
+
+        const size_t total_mk = static_cast<size_t>(M) * moe_top_k;
+        if (!ensure_strata_host_top_ids(total_mk)) return false;
+        cudaMemcpyAsync(h_strata_top_ids, moe_sc.d_top_ids, total_mk * sizeof(int32_t),
+                        cudaMemcpyDeviceToHost, e->stream);
+        cudaStreamSynchronize(e->stream);
+
+        /* Record prefill routing histograms -> warm_from_prefill before decode token 0! */
+        if (M > 1u) {
+            const size_t hist_base = static_cast<size_t>(L.strata_layer_idx) * strata_e_loc;
+            for (size_t i = 0u; i < total_mk; ++i) {
+                const int32_t gid = h_strata_top_ids[i];
+                if (gid >= static_cast<int32_t>(L.ep_start) && gid < static_cast<int32_t>(L.ep_end)) {
+                    const uint32_t le = static_cast<uint32_t>(gid) - L.ep_start;
+                    if (hist_base + le < strata_prefill_hist.size()) {
+                        strata_prefill_hist[hist_base + le]++;
+                        strata_prefill_dirty = true;
+                    }
+                }
+            }
+        } else if (strata_prefill_dirty) {
+            (void)strata_pool.warm_from_prefill(strata_prefill_hist, e->stream);
+            std::fill(strata_prefill_hist.begin(), strata_prefill_hist.end(), 0u);
+            strata_prefill_dirty = false;
+        }
+
+        const bool full_local = (L.ep_start == 0u && L.ep_end == moe_num_experts);
+        uint32_t m0 = 0u;
+        while (m0 < M) {
+            uint32_t mc = M - m0;
+            while (mc >= 1u) {
+                const size_t sub_mk = static_cast<size_t>(mc) * moe_top_k;
+                strata_eids_tmp.clear();
+                strata_eids_tmp.reserve(sub_mk);
+                bool any_remote = false;
+                for (size_t i = 0u; i < sub_mk; ++i) {
+                    const int32_t gid = h_strata_top_ids[static_cast<size_t>(m0) * moe_top_k + i];
+                    if (gid >= static_cast<int32_t>(L.ep_start) && gid < static_cast<int32_t>(L.ep_end)) {
+                        strata_eids_tmp.push_back(static_cast<uint32_t>(gid) - L.ep_start);
+                    } else {
+                        any_remote = true;
+                    }
+                }
+                if (strata_eids_tmp.empty()) {
+                    cudaMemsetAsync(e->d_down + static_cast<size_t>(m0) * H, 0,
+                                    static_cast<size_t>(mc) * H * sizeof(float), e->stream);
+                    break;
+                }
+                const SparkStrataResolveResult rr = strata_pool.resolve_layer_batch(
+                    L.strata_layer_idx,
+                    strata_eids_tmp.data(),
+                    full_local ? mc : 1u,
+                    full_local ? moe_top_k : static_cast<uint32_t>(strata_eids_tmp.size()),
+                    e->stream);
+                if (rr.status == -10 && mc > 1u) {
+                    /* Tiny advisory VRAM budget: split batch cleanly into smaller token microbatches! */
+                    mc = std::max<uint32_t>(1u, mc >> 1u);
+                    continue;
+                }
+                if (rr.status != 0 || rr.d_active_ptrs == nullptr) return false;
+
+                const uint8_t* const* d_ptrs = rr.d_active_ptrs;
+                if (any_remote) {
+                    if (!ensure_strata_ep_ptrs(sub_mk)) return false;
+                    const int32_t* h_st = strata_pool.host_slot_table();
+                    const uint8_t* d_pool_base = strata_pool.device_slot_pool();
+                    const uint32_t stride_b = strata_pool.telemetry().slot_stride_bytes;
+                    const size_t lbase = static_cast<size_t>(L.strata_layer_idx) * strata_e_loc;
+                    for (size_t i = 0u; i < sub_mk; ++i) {
+                        const int32_t gid = h_strata_top_ids[static_cast<size_t>(m0) * moe_top_k + i];
+                        if (gid >= static_cast<int32_t>(L.ep_start) && gid < static_cast<int32_t>(L.ep_end)) {
+                            const int32_t slot = h_st[lbase + (static_cast<uint32_t>(gid) - L.ep_start)];
+                            h_strata_ptrs_ep[i] = (slot >= 0) ? (d_pool_base + static_cast<size_t>(slot) * stride_b) : nullptr;
+                        } else {
+                            h_strata_ptrs_ep[i] = nullptr;
+                        }
+                    }
+                    cudaMemcpyAsync(d_strata_ptrs_ep, h_strata_ptrs_ep, sub_mk * sizeof(const uint8_t*),
+                                    cudaMemcpyHostToDevice, e->stream);
+                    d_ptrs = d_strata_ptrs_ep;
+                }
+
+                launch_l33_strata_moe_gu_act_pdl(
+                    L.strata_layout, d_ptrs,
+                    e->d_norm + static_cast<size_t>(m0) * H,
+                    moe_sc.d_act, mc, moe_top_k, L.swiglu_limit, e->stream, true);
+                launch_l33_strata_moe_down_combine_pdl(
+                    L.strata_layout, d_ptrs,
+                    moe_sc.d_top_w + static_cast<size_t>(m0) * moe_top_k,
+                    moe_sc.d_act,
+                    e->d_down + static_cast<size_t>(m0) * H,
+                    mc, moe_top_k, 0u, e->stream, true);
+                e->cur_launches += 2u;
+                break;
+            }
+            m0 += mc;
+        }
         return true;
     }
 
@@ -2897,6 +3598,22 @@ struct Ling33Runtime {
         uint32_t cnt_nvfp4_layers = 0u;
         bool     has_fp8_pb_attn  = false;
 
+        /* Opt-in Strata NVMe Expert Offloading (BE_EXPERT_OFFLOAD=ssd, BE_EXPERT_VRAM_MB=..., BE_EXPERT_LOOKAHEAD=2) */
+        bool want_strata_offload = false;
+        strata_lookahead = 2u;
+        if (const char* eo = std::getenv("BE_EXPERT_OFFLOAD")) {
+            if (eo[0] != '\0' && std::strcmp(eo, "0") != 0 && std::strcmp(eo, "off") != 0 && std::strcmp(eo, "none") != 0) {
+                want_strata_offload = true;
+            }
+        }
+        if (const char* la = std::getenv("BE_EXPERT_LOOKAHEAD")) {
+            const int v = std::atoi(la);
+            strata_lookahead = (v <= 0) ? 0u : ((v >= 2) ? 2u : 1u);
+        }
+        std::unordered_map<std::string, uint32_t> strata_shard_map;
+        std::vector<std::string> strata_shard_paths;
+        std::vector<L33PendingStrataLayer> pending_strata;
+
         layers.resize(num_layers);
         for (uint32_t li = 0u; li < num_layers; ++li) {
             Layer& L = layers[li];
@@ -3173,7 +3890,7 @@ struct Ling33Runtime {
                  *   - Stacked 3D JANGT / JANGH2 / Affine: TP=2 H128-aligned I_loc=640; TP=3/4 EP whole-expert! */
                 uint32_t e0 = 0u, ec = moe_num_experts, r0 = 0u, rc = moe_inter, c0 = 0u, cc = moe_inter;
                 if (tp_ws > 1u) {
-                    const bool tp_h128_ok = is_stacked_3d && (tp_ws == 2u) &&
+                    const bool tp_h128_ok = !want_strata_offload && is_stacked_3d && (tp_ws == 2u) &&
                                             ((moe_inter % tp_ws) == 0u) && (((moe_inter / tp_ws) % 128u) == 0u);
                     if (tp_h128_ok) {
                         rc = moe_inter / tp_ws;
@@ -3187,7 +3904,24 @@ struct Ling33Runtime {
                 L.ep_end   = e0 + ec;
 
                 bool exp_ok = false;
-                if (is_fused_gu) {
+                if (want_strata_offload && r0 == 0u && rc == moe_inter && c0 == 0u && cc == moe_inter) {
+                    L33PendingStrataLayer pl{};
+                    pl.backbone_layer = li;
+                    pl.strata_layer   = static_cast<uint32_t>(pending_strata.size());
+                    if (l33_strata_probe_layer_experts(
+                            ts, mp, exp_base, is_stacked_3d, is_fused_gu,
+                            e0, ec, moe_inter, H, pl.strata_layer,
+                            strata_shard_map, strata_shard_paths, pl.layout, pl.descs)) {
+                        L.strata_offloaded = true;
+                        L.strata_layer_idx = pl.strata_layer;
+                        L.strata_layout    = pl.layout;
+                        if (pl.layout.codec == kL33StrataCodecMxfp8) ++cnt_mxfp8_layers;
+                        else if (pl.layout.codec == kL33StrataCodecNvfp4) ++cnt_nvfp4_layers;
+                        pending_strata.push_back(std::move(pl));
+                        exp_ok = true;
+                    }
+                }
+                if (!exp_ok && is_fused_gu) {
                     exp_ok = load_moe3d_fused_gu(ts, exp_base + ".gate_up_proj", e0, ec, moe_inter, r0, rc, H,
                                                  L.moe_gate, L.moe_up, L.shared_gu_3d, tot_bytes)
                           && load_moe3d_stacked_proj(ts, exp_base + ".down_proj", e0, ec, H, 0u, H, moe_inter, c0, cc,
@@ -3274,6 +4008,81 @@ struct Ling33Runtime {
             }
         }
 
+        /* Initialize fixed-ceiling SparkStrataGpuPool if any MoE layers were registered for SSD offload */
+        if (!pending_strata.empty()) {
+            using namespace bloodengine::spark::strata_gpu;
+            uint32_t max_exp_b = BE_STRATA_PAGE_ALIGN;
+            uint64_t tot_exp_b = 0ULL;
+            const uint32_t e_loc_s = static_cast<uint32_t>(pending_strata[0].descs.size());
+            for (const auto& pl : pending_strata) {
+                for (const auto& d : pl.descs) {
+                    if (d.total_bytes > max_exp_b) max_exp_b = d.total_bytes;
+                    tot_exp_b += d.total_bytes;
+                }
+            }
+            uint64_t vram_budget_b = 0ULL;
+            if (const char* vm_env = std::getenv("BE_EXPERT_VRAM_MB")) {
+                const long long mb = std::atoll(vm_env);
+                if (mb > 0LL) vram_budget_b = static_cast<uint64_t>(mb) << 20u;
+            } else {
+                const uint64_t avail_b = l33_host_avail_bytes();
+                vram_budget_b = (avail_b > (4ULL << 30)) ? ((avail_b - (4ULL << 30)) / 2ULL) : (512ULL << 20u);
+            }
+            SparkStrataGpuConfig scfg{};
+            scfg.num_layers            = static_cast<uint32_t>(pending_strata.size());
+            scfg.experts_per_layer     = e_loc_s;
+            scfg.top_k                 = moe_top_k;
+            scfg.max_batch_tokens      = 16u;
+            scfg.max_expert_bytes      = max_exp_b;
+            scfg.total_expert_bytes    = tot_exp_b;
+            scfg.vram_budget_bytes     = vram_budget_b;
+            scfg.opt_in_ram_bytes      = 0ULL; /* Strict GB10 UMA discipline: 0 B UMA RAM tier! */
+            scfg.is_uma                = true;
+            scfg.allow_ram_on_uma      = false;
+            scfg.global_shared_pool    = true;
+            scfg.enable_async_prefetch = (strata_lookahead > 0u);
+            scfg.enable_pdl            = true;
+
+            if (strata_pool.init(scfg) != 0) {
+                fprintf(stderr, "[spark_ling33] SparkStrataGpuPool init failed\n");
+                free_gpu();
+                return false;
+            }
+            for (const auto& spath : strata_shard_paths) {
+                if (strata_pool.register_shard_file(spath.c_str()) < 0) {
+                    fprintf(stderr, "[spark_ling33] Strata failed to open shard %s\n", spath.c_str());
+                    free_gpu();
+                    return false;
+                }
+            }
+            for (const auto& pl : pending_strata) {
+                for (const auto& d : pl.descs) {
+                    if (!strata_pool.register_expert(d)) {
+                        fprintf(stderr, "[spark_ling33] Strata failed to register (L=%u, E=%u)\n", d.layer_idx, d.expert_idx);
+                        free_gpu();
+                        return false;
+                    }
+                }
+            }
+            strata_enabled       = true;
+            strata_num_layers    = static_cast<uint32_t>(pending_strata.size());
+            strata_e_loc         = e_loc_s;
+            strata_prefill_hist.assign(static_cast<size_t>(strata_num_layers) * strata_e_loc, 0u);
+            strata_prefill_dirty = false;
+            const SparkStrataGpuTelemetry st = strata_pool.telemetry();
+            tot_bytes += st.vram_pool_bytes;
+            if (tp_rank == 0u) {
+                fprintf(stderr,
+                        "[spark_ling33] Strata SSD offload active: %u MoE layers x %u experts (%.2f GiB cold), "
+                        "VRAM pool=%u slots (%.1f MiB), ram_tier=%llu B, io_uring=%u, O_DIRECT=%u, lookahead=L+%u\n",
+                        strata_num_layers, strata_e_loc,
+                        static_cast<double>(tot_exp_b) / (1024.0 * 1024.0 * 1024.0),
+                        st.num_vram_slots, static_cast<double>(st.vram_pool_bytes) / (1024.0 * 1024.0),
+                        static_cast<unsigned long long>(st.ram_tier_bytes),
+                        st.uring_enabled ? 1u : 0u, st.direct_io_enabled ? 1u : 0u, strata_lookahead);
+            }
+        }
+
         /* Summarize MoE quantization format */
         if (cnt_mxfp8_layers > 0u && cnt_nvfp4_layers > 0u) {
             snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "%sMXFP8(%uL)+NVFP4(%uL)",
@@ -3312,6 +4121,9 @@ struct Ling33Runtime {
             free_dspark_gpu();
         }
 
+        /* 5. Build advisory 0-ULP SparkCertifiedLmHead during load (zero TTFT cost on prefill!) */
+        ensure_l33_cert_head(e);
+
         return true;
     }
 
@@ -3349,6 +4161,8 @@ struct Ling33Runtime {
         float* d_kda_g = bump(pk, static_cast<size_t>(M_pad) * dim_loc);
         float* d_kda_y = bump(pk, static_cast<size_t>(M_pad) * dim_loc);
         float* d_kda_b = bump(pk, static_cast<size_t>(M_pad) * H_loc);
+        float* d_kda_aux0 = bump(pk, static_cast<size_t>(M_pad) * H);
+        float* d_kda_aux1 = bump(pk, static_cast<size_t>(M_pad) * H);
 
         float* pm = d_work;
         float* d_mla_q_a      = bump(pm, static_cast<size_t>(M_pad) * q_lora);
@@ -3373,81 +4187,305 @@ struct Ling33Runtime {
         l33_embed_lookup(e, d_ids, e->d_x, M, H);
         l33_invalidate_fp8_x(e);
 
+        const bool can_q8_h = (M <= 16u && e->d_xq8 != nullptr && H <= e->xq8_max_k && (H & 63u) == 0u);
+        auto layer_wants_q8 = [&](const Layer& Lx) -> bool {
+            if (!can_q8_h) return false;
+            if (!Lx.is_mla) {
+                const bool direct_fg = (Lx.kda_f_a_proj.kind == MAT_NONE && Lx.kda_g_a_proj.kind == MAT_NONE);
+                if (direct_fg && Lx.kda_q_i4.valid() && Lx.kda_k_i4.valid() && Lx.kda_v_i4.valid() && Lx.kda_g_i4.valid()) {
+                    return true;
+                }
+                const BeMatrix& pf = (Lx.kda_f_a_proj.kind != MAT_NONE) ? Lx.kda_f_a_proj : Lx.kda_f_proj;
+                const BeMatrix& pg = (Lx.kda_g_a_proj.kind != MAT_NONE) ? Lx.kda_g_a_proj : Lx.kda_g_proj;
+                return l33_is_affine8_g64(Lx.kda_q_proj) && l33_is_affine8_g64(Lx.kda_k_proj) &&
+                       l33_is_affine8_g64(Lx.kda_v_proj) && l33_is_affine8_g64(pf) && l33_is_affine8_g64(pg);
+            }
+            return l33_is_affine8_g64(Lx.mla_q_a_proj) && l33_is_affine8_g64(Lx.mla_kv_a_proj);
+        };
+        auto layer_wants_h32 = [&](const Layer& Lx) -> bool {
+            if (M > 16u || Lx.is_mla || (H & 31u) != 0u) return false;
+            const BeMatrix& pf = (Lx.kda_f_a_proj.kind != MAT_NONE) ? Lx.kda_f_a_proj : Lx.kda_f_proj;
+            const BeMatrix& pg = (Lx.kda_g_a_proj.kind != MAT_NONE) ? Lx.kda_g_a_proj : Lx.kda_g_proj;
+            return l33_is_jangh2_nobias(Lx.kda_q_proj) && l33_is_jangh2_nobias(Lx.kda_k_proj) &&
+                   l33_is_jangh2_nobias(Lx.kda_v_proj) && l33_is_jangh2_nobias(pf) && l33_is_jangh2_nobias(pg);
+        };
+
+        bool pre_norm_ready = false;
+        bool pre_q8_ready   = false;
+        bool pre_h32_ready  = false;
+
         /* 2. 72-Layer Hybrid Forward (63 KDA + 9 CSA-MLA; L0..3 Dense + L4..71 MoE) */
         for (uint32_t li = 0u; li < num_layers; ++li) {
             Layer& L = layers[li];
 
-            /* Pre-attention RMSNorm -> e->d_norm [M, H] */
-            e->prof_mark(be_engine::PB_NORM_HC);
-            k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(e->d_x, L.d_in_norm, e->d_norm, M, H, rms_eps, 0u);
-            e->cur_launches++;
+            /* Pre-attention RMSNorm (+ fused Q8-g64 or FWHT-32 when not already fused with prev Residual #2!) */
+            if (!pre_norm_ready) {
+                e->prof_mark(be_engine::PB_NORM_HC);
+                if (layer_wants_q8(L)) {
+                    launch_l33_rmsnorm_q8_g64_pdl(
+                        e->d_x, nullptr, L.d_in_norm, e->d_norm,
+                        e->d_xq8, e->d_xsc, e->d_xsum, M, H, rms_eps, e->stream, true);
+                    pre_q8_ready = true;
+                } else if (layer_wants_h32(L)) {
+                    launch_l33_rmsnorm_fwht32_pdl(
+                        e->d_x, nullptr, L.d_in_norm, e->d_norm, d_kda_aux0, M, H, rms_eps, e->stream, true);
+                    pre_h32_ready = true;
+                } else {
+                    launch_l33_rmsnorm_q8_g64_pdl(
+                        e->d_x, nullptr, L.d_in_norm, e->d_norm,
+                        nullptr, nullptr, nullptr, M, H, rms_eps, e->stream, true);
+                }
+                e->cur_launches++;
+            }
+            pre_norm_ready = false;
             l33_invalidate_fp8_x(e);
 
             if (!L.is_mla) {
-                /* ---- KDA Block ---- */
+                /* ---- KDA Block (6-Projection Fused PDL Megakernel across ALL Codecs!) ---- */
                 e->prof_mark(be_engine::PB_QKV);
-                const bool kda_direct_fg = (L.kda_f_a_proj.kind == MAT_NONE && L.kda_g_a_proj.kind == MAT_NONE);
-                const bool can_q8_h = (M <= 16u && e->d_xq8 != nullptr && H <= e->xq8_max_k && (H & 63u) == 0u);
+                const bool has_fa = (L.kda_f_a_proj.kind != MAT_NONE);
+                const bool has_ga = (L.kda_g_a_proj.kind != MAT_NONE);
+                const bool kda_direct_fg = (!has_fa && !has_ga);
+                const BeMatrix& mat_f = has_fa ? L.kda_f_a_proj : L.kda_f_proj;
+                const BeMatrix& mat_g = has_ga ? L.kda_g_a_proj : L.kda_g_proj;
+                float* const dst_f    = has_fa ? d_kda_aux0 : d_kda_f;
+                float* const dst_g    = has_ga ? d_kda_aux1 : d_kda_g;
+
                 const bool use_kda_i4 = (can_q8_h && kda_direct_fg &&
                                          L.kda_q_i4.valid() && L.kda_k_i4.valid() && L.kda_v_i4.valid() && L.kda_g_i4.valid());
-                const bool use_kda_fused8 = (!use_kda_i4 && can_q8_h && kda_direct_fg &&
+                const bool use_kda_fused8 = (!use_kda_i4 && can_q8_h &&
                                              l33_is_affine8_g64(L.kda_q_proj) && l33_is_affine8_g64(L.kda_k_proj) &&
-                                             l33_is_affine8_g64(L.kda_v_proj) && l33_is_affine8_g64(L.kda_f_proj) &&
-                                             l33_is_affine8_g64(L.kda_g_proj));
-                const bool use_kda_fp8_pb = (!use_kda_i4 && !use_kda_fused8 && M <= 16u && kda_direct_fg &&
+                                             l33_is_affine8_g64(L.kda_v_proj) && l33_is_affine8_g64(mat_f) &&
+                                             l33_is_affine8_g64(mat_g));
+                const bool use_kda_fp8_pb = (!use_kda_i4 && !use_kda_fused8 && M <= 16u &&
                                              l33_is_block_fp8(L.kda_q_proj) && l33_is_block_fp8(L.kda_k_proj) &&
-                                             l33_is_block_fp8(L.kda_v_proj) && l33_is_block_fp8(L.kda_f_proj) &&
-                                             l33_is_block_fp8(L.kda_g_proj));
+                                             l33_is_block_fp8(L.kda_v_proj) && l33_is_block_fp8(mat_f) &&
+                                             l33_is_block_fp8(mat_g));
+                const bool use_kda_bf16 = (!use_kda_i4 && !use_kda_fused8 && !use_kda_fp8_pb && M <= 16u &&
+                                           l33_is_bf16_nobias(L.kda_q_proj) && l33_is_bf16_nobias(L.kda_k_proj) &&
+                                           l33_is_bf16_nobias(L.kda_v_proj) && l33_is_bf16_nobias(mat_f) &&
+                                           l33_is_bf16_nobias(mat_g));
+                const bool use_kda_nvfp4 = (!use_kda_i4 && !use_kda_fused8 && !use_kda_fp8_pb && !use_kda_bf16 && M <= 16u &&
+                                            l33_is_nvfp4_nobias(L.kda_q_proj) && l33_is_nvfp4_nobias(L.kda_k_proj) &&
+                                            l33_is_nvfp4_nobias(L.kda_v_proj) && l33_is_nvfp4_nobias(mat_f) &&
+                                            l33_is_nvfp4_nobias(mat_g));
+                const bool use_kda_mxfp8 = (!use_kda_i4 && !use_kda_fused8 && !use_kda_fp8_pb && !use_kda_bf16 && !use_kda_nvfp4 && M <= 16u &&
+                                            l33_is_mxfp8_nobias(L.kda_q_proj) && l33_is_mxfp8_nobias(L.kda_k_proj) &&
+                                            l33_is_mxfp8_nobias(L.kda_v_proj) && l33_is_mxfp8_nobias(mat_f) &&
+                                            l33_is_mxfp8_nobias(mat_g));
+                const bool use_kda_jangh2 = (!use_kda_i4 && !use_kda_fused8 && !use_kda_fp8_pb && !use_kda_bf16 && !use_kda_nvfp4 && !use_kda_mxfp8 && M <= 16u &&
+                                             (H & 31u) == 0u &&
+                                             l33_is_jangh2_nobias(L.kda_q_proj) && l33_is_jangh2_nobias(L.kda_k_proj) &&
+                                             l33_is_jangh2_nobias(L.kda_v_proj) && l33_is_jangh2_nobias(mat_f) &&
+                                             l33_is_jangh2_nobias(mat_g));
+                const bool use_kda_jangt = (!use_kda_i4 && !use_kda_fused8 && !use_kda_fp8_pb && !use_kda_bf16 && !use_kda_nvfp4 && !use_kda_mxfp8 && !use_kda_jangh2 &&
+                                            M <= 16u && kda_direct_fg && e->d_xhad != nullptr && (dim_loc >= 2u * H) &&
+                                            l33_is_jangt_nobias(L.kda_q_proj) && l33_is_jangt_nobias(L.kda_k_proj) &&
+                                            l33_is_jangt_nobias(L.kda_v_proj) && l33_is_jangt_nobias(mat_f) &&
+                                            l33_is_jangt_nobias(mat_g));
+                const bool use_kda_aff_any = (!use_kda_i4 && !use_kda_fused8 && !use_kda_fp8_pb && !use_kda_bf16 && !use_kda_nvfp4 && !use_kda_mxfp8 && !use_kda_jangh2 && !use_kda_jangt &&
+                                              M <= 16u &&
+                                              l33_is_affine_any_nobias(L.kda_q_proj) && l33_is_affine_any_nobias(L.kda_k_proj) &&
+                                              l33_is_affine_any_nobias(L.kda_v_proj) && l33_is_affine_any_nobias(mat_f) &&
+                                              l33_is_affine_any_nobias(mat_g));
+
+                bool b_fused_done = false;
+                bool fg_fused_stage1 = false;
 
                 if (use_kda_i4) {
-                    bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
-                        e->d_norm, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, M, H, 1e-6f, 0u, 0u, 0u, e->stream, true);
+                    if (!pre_q8_ready) {
+                        bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
+                            e->d_norm, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, M, H, 1e-6f, 0u, 0u, 0u, e->stream, true);
+                        e->cur_launches++;
+                    }
                     l33_run_i4_q8(L.kda_q_i4, e->d_xq8, e->d_xsc, d_kda_q, M, e->stream);
                     l33_run_i4_q8(L.kda_k_i4, e->d_xq8, e->d_xsc, d_kda_k, M, e->stream);
                     l33_run_i4_q8(L.kda_v_i4, e->d_xq8, e->d_xsc, d_kda_v, M, e->stream);
                     if (L.kda_f_i4.valid()) {
                         l33_run_i4_q8(L.kda_f_i4, e->d_xq8, e->d_xsc, d_kda_f, M, e->stream);
                     } else if (l33_is_affine8_g64(L.kda_f_proj)) {
-                        L33Affine8MultiParams mf{};
-                        l33_add_affine8_proj(mf, L.kda_f_proj, d_kda_f);
-                        launch_l33_affine8_g64_multi_q8(mf, e->d_xq8, e->d_xsc, e->d_xsum, M, H, e->stream);
+                        L33Kda6Affine8Bf16Params mf{};
+                        l33_add_kda6_aff8_proj(mf, L.kda_f_proj, d_kda_f);
+                        if (l33_is_bf16_nobias(L.kda_b_proj)) {
+                            l33_add_kda6_bf16_tail(mf, L.kda_b_proj, d_kda_b);
+                            b_fused_done = true;
+                        }
+                        launch_l33_kda6_affine8_bf16_pdl(mf, e->d_xq8, e->d_xsc, e->d_xsum, e->d_norm, M, H, e->stream, true);
                     } else {
                         run_linear(e, L.kda_f_proj, e->d_norm, d_kda_f, M, true);
                     }
                     l33_run_i4_q8(L.kda_g_i4, e->d_xq8, e->d_xsc, d_kda_g, M, e->stream);
-                    e->cur_launches += 6u;
-                    run_linear(e, L.kda_b_proj, e->d_norm, d_kda_b, M, true);
+                    e->cur_launches += 5u;
+                    if (!b_fused_done) run_linear(e, L.kda_b_proj, e->d_norm, d_kda_b, M, true);
                 } else if (use_kda_fused8) {
-                    /* Single Q8-g64 quant + single fused 5-matrix streaming DP4A launch (saves 9 launches/layer!) */
-                    bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
-                        e->d_norm, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, M, H, 1e-6f, 0u, 0u, 0u, e->stream, true);
-                    L33Affine8MultiParams mp{};
-                    l33_add_affine8_proj(mp, L.kda_q_proj, d_kda_q);
-                    l33_add_affine8_proj(mp, L.kda_k_proj, d_kda_k);
-                    l33_add_affine8_proj(mp, L.kda_v_proj, d_kda_v);
-                    l33_add_affine8_proj(mp, L.kda_f_proj, d_kda_f);
-                    l33_add_affine8_proj(mp, L.kda_g_proj, d_kda_g);
-                    launch_l33_affine8_g64_multi_q8(mp, e->d_xq8, e->d_xsc, e->d_xsum, M, H, e->stream);
-                    e->cur_launches += 2u;
-                    run_linear(e, L.kda_b_proj, e->d_norm, d_kda_b, M, true);
+                    /* ONE single zero-SMEM PDL 6-proj launch [q,k,v,f/f_a,g/g_a,b] (Affine8 + BF16 tail!) */
+                    if (!pre_q8_ready) {
+                        bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
+                            e->d_norm, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, M, H, 1e-6f, 0u, 0u, 0u, e->stream, true);
+                        e->cur_launches++;
+                    }
+                    L33Kda6Affine8Bf16Params mp{};
+                    l33_add_kda6_aff8_proj(mp, L.kda_q_proj, d_kda_q);
+                    l33_add_kda6_aff8_proj(mp, L.kda_k_proj, d_kda_k);
+                    l33_add_kda6_aff8_proj(mp, L.kda_v_proj, d_kda_v);
+                    l33_add_kda6_aff8_proj(mp, mat_f,        dst_f);
+                    l33_add_kda6_aff8_proj(mp, mat_g,        dst_g);
+                    if (l33_is_affine8_g64(L.kda_b_proj)) {
+                        l33_add_kda6_aff8_proj(mp, L.kda_b_proj, d_kda_b);
+                        b_fused_done = true;
+                    } else if (l33_is_bf16_nobias(L.kda_b_proj)) {
+                        l33_add_kda6_bf16_tail(mp, L.kda_b_proj, d_kda_b);
+                        b_fused_done = true;
+                    }
+                    launch_l33_kda6_affine8_bf16_pdl(mp, e->d_xq8, e->d_xsc, e->d_xsum, e->d_norm, M, H, e->stream, true);
+                    e->cur_launches += 1u;
+                    fg_fused_stage1 = true;
                 } else if (use_kda_fp8_pb) {
-                    /* Single fused 5-projection 128-bit streaming FP8_PB_WO launch (saves 252 launches/step!) */
+                    /* ONE single zero-SMEM PDL 6-proj launch [q,k,v,f/f_a,g/g_a,b] (Block-FP8 + BF16 tail!) */
                     L33Fp8Pb128MultiParams mp{};
                     l33_add_fp8_pb128_proj(mp, L.kda_q_proj, d_kda_q);
                     l33_add_fp8_pb128_proj(mp, L.kda_k_proj, d_kda_k);
                     l33_add_fp8_pb128_proj(mp, L.kda_v_proj, d_kda_v);
-                    l33_add_fp8_pb128_proj(mp, L.kda_f_proj, d_kda_f);
-                    l33_add_fp8_pb128_proj(mp, L.kda_g_proj, d_kda_g);
-                    launch_l33_fp8_pb128_multi(mp, e->d_norm, M, H, e->stream);
+                    l33_add_fp8_pb128_proj(mp, mat_f,        dst_f);
+                    l33_add_fp8_pb128_proj(mp, mat_g,        dst_g);
+                    if (l33_is_block_fp8(L.kda_b_proj)) {
+                        l33_add_fp8_pb128_proj(mp, L.kda_b_proj, d_kda_b);
+                        b_fused_done = true;
+                    } else if (l33_is_bf16_nobias(L.kda_b_proj)) {
+                        l33_add_kda6_bf16_tail(mp, L.kda_b_proj, d_kda_b);
+                        b_fused_done = true;
+                    }
+                    launch_l33_fp8_pb128_multi(mp, e->d_norm, M, H, e->stream, true);
                     e->cur_launches += 1u;
-                    run_linear(e, L.kda_b_proj, e->d_norm, d_kda_b, M, true);
+                    fg_fused_stage1 = true;
+                } else if (use_kda_bf16) {
+                    L33Kda6Bf16Params mp{};
+                    l33_add_kda6_bf16_proj(mp, L.kda_q_proj, d_kda_q);
+                    l33_add_kda6_bf16_proj(mp, L.kda_k_proj, d_kda_k);
+                    l33_add_kda6_bf16_proj(mp, L.kda_v_proj, d_kda_v);
+                    l33_add_kda6_bf16_proj(mp, mat_f,        dst_f);
+                    l33_add_kda6_bf16_proj(mp, mat_g,        dst_g);
+                    if (l33_is_bf16_nobias(L.kda_b_proj)) {
+                        l33_add_kda6_bf16_proj(mp, L.kda_b_proj, d_kda_b);
+                        b_fused_done = true;
+                    }
+                    launch_l33_kda6_bf16_pdl(mp, e->d_norm, M, H, e->stream, true);
+                    e->cur_launches += 1u;
+                    fg_fused_stage1 = true;
+                } else if (use_kda_nvfp4) {
+                    L33Kda6Nvfp4Params mp{};
+                    l33_add_kda6_nvfp4_proj(mp, L.kda_q_proj, d_kda_q);
+                    l33_add_kda6_nvfp4_proj(mp, L.kda_k_proj, d_kda_k);
+                    l33_add_kda6_nvfp4_proj(mp, L.kda_v_proj, d_kda_v);
+                    l33_add_kda6_nvfp4_proj(mp, mat_f,        dst_f);
+                    l33_add_kda6_nvfp4_proj(mp, mat_g,        dst_g);
+                    if (l33_is_nvfp4_nobias(L.kda_b_proj)) {
+                        l33_add_kda6_nvfp4_proj(mp, L.kda_b_proj, d_kda_b);
+                        b_fused_done = true;
+                    } else if (l33_is_bf16_nobias(L.kda_b_proj)) {
+                        l33_add_kda6_bf16_tail(mp, L.kda_b_proj, d_kda_b);
+                        b_fused_done = true;
+                    }
+                    launch_l33_kda6_nvfp4_pdl(mp, e->d_norm, M, H, e->stream, true);
+                    e->cur_launches += 1u;
+                    fg_fused_stage1 = true;
+                } else if (use_kda_mxfp8) {
+                    L33Kda6Mxfp8Params mp{};
+                    l33_add_kda6_mxfp8_proj(mp, L.kda_q_proj, d_kda_q);
+                    l33_add_kda6_mxfp8_proj(mp, L.kda_k_proj, d_kda_k);
+                    l33_add_kda6_mxfp8_proj(mp, L.kda_v_proj, d_kda_v);
+                    l33_add_kda6_mxfp8_proj(mp, mat_f,        dst_f);
+                    l33_add_kda6_mxfp8_proj(mp, mat_g,        dst_g);
+                    if (l33_is_mxfp8_nobias(L.kda_b_proj)) {
+                        l33_add_kda6_mxfp8_proj(mp, L.kda_b_proj, d_kda_b);
+                        b_fused_done = true;
+                    } else if (l33_is_bf16_nobias(L.kda_b_proj)) {
+                        l33_add_kda6_bf16_tail(mp, L.kda_b_proj, d_kda_b);
+                        b_fused_done = true;
+                    }
+                    launch_l33_kda6_mxfp8_pdl(mp, e->d_norm, M, H, e->stream, true);
+                    e->cur_launches += 1u;
+                    fg_fused_stage1 = true;
+                } else if (use_kda_jangh2) {
+                    float* x_had_buf = has_fa ? e->d_xhad : d_kda_aux0;
+                    if (!pre_h32_ready || x_had_buf != d_kda_aux0) {
+                        launch_l33_rmsnorm_fwht32_pdl(
+                            e->d_x, nullptr, L.d_in_norm, nullptr, x_had_buf, M, H, rms_eps, e->stream, true);
+                        e->cur_launches += 1u;
+                    }
+                    L33Kda6Jangh2Params mp{};
+                    l33_add_kda6_jangh2_proj(mp, L.kda_q_proj, d_kda_q);
+                    l33_add_kda6_jangh2_proj(mp, L.kda_k_proj, d_kda_k);
+                    l33_add_kda6_jangh2_proj(mp, L.kda_v_proj, d_kda_v);
+                    l33_add_kda6_jangh2_proj(mp, mat_f,        dst_f);
+                    l33_add_kda6_jangh2_proj(mp, mat_g,        dst_g);
+                    if (l33_is_jangh2_nobias(L.kda_b_proj)) {
+                        l33_add_kda6_jangh2_proj(mp, L.kda_b_proj, d_kda_b);
+                        b_fused_done = true;
+                    } else if (l33_is_bf16_nobias(L.kda_b_proj)) {
+                        l33_add_kda6_bf16_tail(mp, L.kda_b_proj, d_kda_b);
+                        b_fused_done = true;
+                    }
+                    launch_l33_kda6_jangh2_pdl(mp, x_had_buf, e->d_norm, M, H, e->stream, true);
+                    e->cur_launches += 1u;
+                    fg_fused_stage1 = true;
+                } else if (use_kda_jangt) {
+                    const BeMatrix* jms[5] = { &L.kda_q_proj, &L.kda_k_proj, &L.kda_v_proj, &mat_f, &mat_g };
+                    float* jdsts[5]        = { d_kda_q, d_kda_k, d_kda_v, dst_f, dst_g };
+                    float* jbufs[5]        = { e->d_xhad, d_kda_aux0, d_kda_aux1, d_kda_y, d_kda_y + static_cast<size_t>(M_pad) * H };
+                    const float* jrots[5]{};
+                    L33Kda6JangtParams mp{};
+                    for (int ji = 0; ji < 5; ++ji) {
+                        int match = -1;
+                        for (int pj = 0; pj < ji; ++pj) {
+                            if (jms[ji]->d_signs == jms[pj]->d_signs && jms[ji]->d_jt_cs == jms[pj]->d_jt_cs &&
+                                jms[ji]->d_jt_ocol == jms[pj]->d_jt_ocol && jms[ji]->gs == jms[pj]->gs) {
+                                match = pj;
+                                break;
+                            }
+                        }
+                        if (match >= 0) {
+                            jrots[ji] = jrots[match];
+                        } else {
+                            k_eng_jangt_rot128<<<dim3(H >> 7u, M), 32, 0, e->stream>>>(
+                                e->d_norm, jms[ji]->d_signs, jms[ji]->d_jt_cs, jms[ji]->d_jt_ocol,
+                                jbufs[ji], M, H, jms[ji]->gs);
+                            e->cur_launches++;
+                            jrots[ji] = jbufs[ji];
+                        }
+                        l33_add_kda6_jangt_proj(mp, *jms[ji], jrots[ji], jdsts[ji]);
+                    }
+                    if (l33_is_bf16_nobias(L.kda_b_proj)) {
+                        l33_add_kda6_bf16_tail(mp, L.kda_b_proj, d_kda_b);
+                        b_fused_done = true;
+                    }
+                    launch_l33_kda6_jangt_pdl(mp, e->d_norm, M, H, e->stream, true);
+                    e->cur_launches += 1u;
+                    fg_fused_stage1 = true;
+                } else if (use_kda_aff_any) {
+                    L33Kda6AffineAnyParams mp{};
+                    l33_add_kda6_aff_any_proj(mp, L.kda_q_proj, d_kda_q);
+                    l33_add_kda6_aff_any_proj(mp, L.kda_k_proj, d_kda_k);
+                    l33_add_kda6_aff_any_proj(mp, L.kda_v_proj, d_kda_v);
+                    l33_add_kda6_aff_any_proj(mp, mat_f,        dst_f);
+                    l33_add_kda6_aff_any_proj(mp, mat_g,        dst_g);
+                    if (l33_is_affine_any_nobias(L.kda_b_proj)) {
+                        l33_add_kda6_aff_any_proj(mp, L.kda_b_proj, d_kda_b);
+                        b_fused_done = true;
+                    } else if (l33_is_bf16_nobias(L.kda_b_proj)) {
+                        l33_add_kda6_bf16_tail(mp, L.kda_b_proj, d_kda_b);
+                        b_fused_done = true;
+                    }
+                    launch_l33_kda6_affine_any_pdl(mp, e->d_norm, M, H, e->stream, true);
+                    e->cur_launches += 1u;
+                    fg_fused_stage1 = true;
                 } else {
-                    const BeMatrix* pf_after_v = (L.kda_f_a_proj.kind != MAT_NONE) ? &L.kda_f_a_proj : &L.kda_f_proj;
-                    const BeMatrix* pf_after_f = (L.kda_g_a_proj.kind != MAT_NONE) ? &L.kda_g_a_proj : &L.kda_g_proj;
+                    const BeMatrix* pf_after_v = has_fa ? &L.kda_f_a_proj : &L.kda_f_proj;
+                    const BeMatrix* pf_after_f = has_ga ? &L.kda_g_a_proj : &L.kda_g_proj;
                     run_linear(e, L.kda_q_proj, e->d_norm, d_kda_q, M, true, &L.kda_k_proj);
                     run_linear(e, L.kda_k_proj, e->d_norm, d_kda_k, M, true, &L.kda_v_proj);
                     run_linear(e, L.kda_v_proj, e->d_norm, d_kda_v, M, true, pf_after_v);
-                    if (L.kda_f_a_proj.kind != MAT_NONE) {
+                    if (has_fa) {
                         run_linear(e, L.kda_f_a_proj, e->d_norm, e->d_gate, M, true);
                         l33_invalidate_fp8_x(e);
                         run_linear(e, L.kda_f_proj, e->d_gate, d_kda_f, M, true);
@@ -3455,7 +4493,7 @@ struct Ling33Runtime {
                     } else {
                         run_linear(e, L.kda_f_proj, e->d_norm, d_kda_f, M, true, pf_after_f);
                     }
-                    if (L.kda_g_a_proj.kind != MAT_NONE) {
+                    if (has_ga) {
                         run_linear(e, L.kda_g_a_proj, e->d_norm, e->d_gate, M, true);
                         l33_invalidate_fp8_x(e);
                         run_linear(e, L.kda_g_proj, e->d_gate, d_kda_g, M, true);
@@ -3464,27 +4502,42 @@ struct Ling33Runtime {
                         run_linear(e, L.kda_g_proj, e->d_norm, d_kda_g, M, true, &L.kda_b_proj);
                     }
                     run_linear(e, L.kda_b_proj, e->d_norm, d_kda_b, M, true);
+                    b_fused_done = true;
                 }
+                if (fg_fused_stage1) {
+                    if (!b_fused_done) run_linear(e, L.kda_b_proj, e->d_norm, d_kda_b, M, true);
+                    if (has_fa) {
+                        l33_invalidate_fp8_x(e);
+                        run_linear(e, L.kda_f_proj, d_kda_aux0, d_kda_f, M, true);
+                    }
+                    if (has_ga) {
+                        l33_invalidate_fp8_x(e);
+                        run_linear(e, L.kda_g_proj, d_kda_aux1, d_kda_g, M, true);
+                    }
+                }
+                pre_q8_ready  = false;
+                pre_h32_ready = false;
 
                 e->prof_mark(be_engine::PB_SSM_GDN);
-                const uint32_t c_grid = (dim_loc + 255u) / 256u;
                 const bool do_snap = record_step_snap && (M >= 2u) && (M <= step_snap_cap + 1u) && (L.d_ssm_snap != nullptr);
-                k_l33_conv1d_silu_k4_qkv<<<dim3(c_grid, 3u), 256, 0, e->stream>>>(
+                launch_l33_conv1d_silu_k4_qkv(
                     d_kda_q, L.d_q_conv_w, L.d_q_conv_st, L.d_q_conv_b,
                     d_kda_k, L.d_k_conv_w, L.d_k_conv_st, L.d_k_conv_b,
                     d_kda_v, L.d_v_conv_w, L.d_v_conv_st, L.d_v_conv_b,
                     M, dim_loc,
                     do_snap ? L.d_q_conv_snap : nullptr,
                     do_snap ? L.d_k_conv_snap : nullptr,
-                    do_snap ? L.d_v_conv_snap : nullptr);
+                    do_snap ? L.d_v_conv_snap : nullptr,
+                    e->stream, true);
                 e->cur_launches++;
 
                 if (M <= 16u) {
-                    k_l33_kda_decode_vsplit<<<dim3(4u, H_loc), 128, 0, e->stream>>>(
+                    launch_l33_kda_decode_vsplit(
                         d_kda_q, d_kda_k, d_kda_v, d_kda_f, d_kda_b,
                         L.d_a_log, L.d_dt_bias, L.d_ssm_st, d_kda_y,
                         M, H_loc, kda_lower_bound, nullptr,
-                        do_snap ? L.d_ssm_snap : nullptr);
+                        do_snap ? L.d_ssm_snap : nullptr,
+                        e->stream, true);
                     e->cur_launches++;
                 } else if (!graph_mode && ensure_kda_tc_ws()) {
                     /* 2-Phase Ozaki-HiLo BF16 TC WY-16 KDA Prefill (L2-resident 128-tok stripes!) */
@@ -3513,9 +4566,9 @@ struct Ling33Runtime {
                                              (dim_loc & 63u) == 0u &&
                                              (L.kda_o_i4.valid() || l33_is_affine8_g64(L.kda_o_proj)));
                 if (o_can_fused_q8) {
-                    k_l33_kda_gated_rmsnorm_q8<<<dim3(H_loc, M), 128, 0, e->stream>>>(
+                    launch_l33_kda_gated_rmsnorm_q8(
                         d_kda_y, d_kda_g, L.d_o_norm, nullptr,
-                        e->d_xq8, e->d_xsc, e->d_xsum, M, H_loc, rms_eps, L.o_norm_stride);
+                        e->d_xq8, e->d_xsc, e->d_xsum, M, H_loc, rms_eps, L.o_norm_stride, e->stream, true);
                     e->cur_launches++;
                     e->prof_mark(be_engine::PB_QKV);
                     if (L.kda_o_i4.valid()) {
@@ -3523,19 +4576,19 @@ struct Ling33Runtime {
                     } else {
                         L33Affine8MultiParams mo{};
                         l33_add_affine8_proj(mo, L.kda_o_proj, e->d_o);
-                        launch_l33_affine8_g64_multi_q8(mo, e->d_xq8, e->d_xsc, e->d_xsum, M, dim_loc, e->stream);
+                        launch_l33_affine8_g64_multi_q8(mo, e->d_xq8, e->d_xsc, e->d_xsum, M, dim_loc, e->stream, true);
                     }
                     e->cur_launches++;
                 } else {
-                    k_l33_kda_gated_rmsnorm<<<dim3(H_loc, M), 128, 0, e->stream>>>(
-                        d_kda_y, d_kda_g, L.d_o_norm, d_kda_y, M, H_loc, rms_eps, L.o_norm_stride);
+                    launch_l33_kda_gated_rmsnorm(
+                        d_kda_y, d_kda_g, L.d_o_norm, d_kda_y, M, H_loc, rms_eps, L.o_norm_stride, e->stream, true);
                     e->cur_launches++;
                     e->prof_mark(be_engine::PB_QKV);
                     l33_invalidate_fp8_x(e);
                     if (M <= 16u && l33_is_block_fp8(L.kda_o_proj)) {
                         L33Fp8Pb128MultiParams mo{};
                         l33_add_fp8_pb128_proj(mo, L.kda_o_proj, e->d_o);
-                        launch_l33_fp8_pb128_multi(mo, d_kda_y, M, dim_loc, e->stream);
+                        launch_l33_fp8_pb128_multi(mo, d_kda_y, M, dim_loc, e->stream, true);
                         e->cur_launches++;
                     } else {
                         run_linear(e, L.kda_o_proj, d_kda_y, e->d_o, M, true);
@@ -3545,26 +4598,37 @@ struct Ling33Runtime {
             } else {
                 /* ---- CSA-MLA Block ---- */
                 e->prof_mark(be_engine::PB_QKV);
-                const bool mla_fused8 = (M <= 16u && e->d_xq8 != nullptr && H <= e->xq8_max_k && (H & 63u) == 0u &&
+                const bool mla_fused8 = (can_q8_h &&
                                          l33_is_affine8_g64(L.mla_q_a_proj) && l33_is_affine8_g64(L.mla_kv_a_proj));
                 const bool mla_fp8_pb = (!mla_fused8 && M <= 16u &&
                                          l33_is_block_fp8(L.mla_q_a_proj) && l33_is_block_fp8(L.mla_kv_a_proj));
                 if (mla_fused8) {
-                    bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
-                        e->d_norm, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, M, H, 1e-6f, 0u, 0u, 0u, e->stream, true);
-                    L33Affine8MultiParams mp{};
-                    l33_add_affine8_proj(mp, L.mla_q_a_proj,  d_mla_q_a);
-                    l33_add_affine8_proj(mp, L.mla_kv_a_proj, d_mla_kv_a);
-                    const bool g_in  = (L.mla_g_proj.kind != MAT_NONE && l33_is_affine8_g64(L.mla_g_proj));
-                    const bool wk_in = (L.has_indexer && l33_is_affine8_g64(L.idx_wk));
-                    const bool wg_in = (L.has_indexer && l33_is_affine8_g64(L.idx_wk_gate));
-                    const bool wp_in = (L.has_indexer && may_need_csa && l33_is_affine8_g64(L.idx_weights_proj));
-                    if (g_in)  l33_add_affine8_proj(mp, L.mla_g_proj,       d_mla_g);
-                    if (wk_in) l33_add_affine8_proj(mp, L.idx_wk,           d_csa_wk);
-                    if (wg_in) l33_add_affine8_proj(mp, L.idx_wk_gate,      d_csa_wkg);
-                    if (wp_in) l33_add_affine8_proj(mp, L.idx_weights_proj, d_csa_idx_w);
-                    launch_l33_affine8_g64_multi_q8(mp, e->d_xq8, e->d_xsc, e->d_xsum, M, H, e->stream);
-                    e->cur_launches += 2u;
+                    if (!pre_q8_ready) {
+                        bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
+                            e->d_norm, nullptr, e->d_xq8, e->d_xsc, e->d_xsum, M, H, 1e-6f, 0u, 0u, 0u, e->stream, true);
+                        e->cur_launches++;
+                    }
+                    L33Kda6Affine8Bf16Params mp{};
+                    l33_add_kda6_aff8_proj(mp, L.mla_q_a_proj,  d_mla_q_a);
+                    l33_add_kda6_aff8_proj(mp, L.mla_kv_a_proj, d_mla_kv_a);
+                    bool g_in = false, wk_in = false, wg_in = false, wp_in = false;
+                    auto try_add = [&](const BeMatrix& m, float* y, bool& flag) {
+                        if (l33_is_affine8_g64(m) && mp.num_affine < 6u) {
+                            l33_add_kda6_aff8_proj(mp, m, y);
+                            flag = true;
+                        } else if (l33_is_bf16_nobias(m) && mp.num_bf16 < 2u) {
+                            l33_add_kda6_bf16_tail(mp, m, y);
+                            flag = true;
+                        }
+                    };
+                    if (L.mla_g_proj.kind != MAT_NONE) try_add(L.mla_g_proj, d_mla_g, g_in);
+                    if (L.has_indexer) {
+                        try_add(L.idx_wk,      d_csa_wk,  wk_in);
+                        try_add(L.idx_wk_gate, d_csa_wkg, wg_in);
+                        if (may_need_csa) try_add(L.idx_weights_proj, d_csa_idx_w, wp_in);
+                    }
+                    launch_l33_kda6_affine8_bf16_pdl(mp, e->d_xq8, e->d_xsc, e->d_xsum, e->d_norm, M, H, e->stream, true);
+                    e->cur_launches += 1u;
                     if (L.mla_g_proj.kind != MAT_NONE && !g_in) run_linear(e, L.mla_g_proj, e->d_norm, d_mla_g, M, true);
                     if (L.has_indexer && !wk_in) run_linear(e, L.idx_wk, e->d_norm, d_csa_wk, M, true);
                     if (L.has_indexer && !wg_in) run_linear(e, L.idx_wk_gate, e->d_norm, d_csa_wkg, M, true);
@@ -3573,15 +4637,23 @@ struct Ling33Runtime {
                     L33Fp8Pb128MultiParams mp{};
                     l33_add_fp8_pb128_proj(mp, L.mla_q_a_proj,  d_mla_q_a);
                     l33_add_fp8_pb128_proj(mp, L.mla_kv_a_proj, d_mla_kv_a);
-                    const bool g_in  = (L.mla_g_proj.kind != MAT_NONE && l33_is_block_fp8(L.mla_g_proj));
-                    const bool wk_in = (L.has_indexer && l33_is_block_fp8(L.idx_wk));
-                    const bool wg_in = (L.has_indexer && l33_is_block_fp8(L.idx_wk_gate));
-                    const bool wp_in = (L.has_indexer && may_need_csa && l33_is_block_fp8(L.idx_weights_proj));
-                    if (g_in)  l33_add_fp8_pb128_proj(mp, L.mla_g_proj,       d_mla_g);
-                    if (wk_in) l33_add_fp8_pb128_proj(mp, L.idx_wk,           d_csa_wk);
-                    if (wg_in) l33_add_fp8_pb128_proj(mp, L.idx_wk_gate,      d_csa_wkg);
-                    if (wp_in) l33_add_fp8_pb128_proj(mp, L.idx_weights_proj, d_csa_idx_w);
-                    launch_l33_fp8_pb128_multi(mp, e->d_norm, M, H, e->stream);
+                    bool g_in = false, wk_in = false, wg_in = false, wp_in = false;
+                    auto try_add = [&](const BeMatrix& m, float* y, bool& flag) {
+                        if (l33_is_block_fp8(m) && mp.num_proj < 6u) {
+                            l33_add_fp8_pb128_proj(mp, m, y);
+                            flag = true;
+                        } else if (l33_is_bf16_nobias(m) && mp.num_bf16 < 2u) {
+                            l33_add_kda6_bf16_tail(mp, m, y);
+                            flag = true;
+                        }
+                    };
+                    if (L.mla_g_proj.kind != MAT_NONE) try_add(L.mla_g_proj, d_mla_g, g_in);
+                    if (L.has_indexer) {
+                        try_add(L.idx_wk,      d_csa_wk,  wk_in);
+                        try_add(L.idx_wk_gate, d_csa_wkg, wg_in);
+                        if (may_need_csa) try_add(L.idx_weights_proj, d_csa_idx_w, wp_in);
+                    }
+                    launch_l33_fp8_pb128_multi(mp, e->d_norm, M, H, e->stream, true);
                     e->cur_launches += 1u;
                     if (L.mla_g_proj.kind != MAT_NONE && !g_in) run_linear(e, L.mla_g_proj, e->d_norm, d_mla_g, M, true);
                     if (L.has_indexer && !wk_in) run_linear(e, L.idx_wk, e->d_norm, d_csa_wk, M, true);
@@ -3602,6 +4674,8 @@ struct Ling33Runtime {
                         }
                     }
                 }
+                pre_q8_ready  = false;
+                pre_h32_ready = false;
 
                 k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(d_mla_q_a, L.d_q_a_norm, d_mla_q_a, M, q_lora, rms_eps, 0u);
                 k_eng_rmsnorm_strided<<<M, 256, 0, e->stream>>>(
@@ -3848,7 +4922,9 @@ struct Ling33Runtime {
             } else {
                 /* L4..71 Sparse MoE: 512E top-8 (8G/4G scale=2.5) + 1 Shared Expert */
                 const Moe3DActKind act_k = (L.swiglu_limit > 0.0f) ? ACT_POSTSILU_CLAMP10 : ACT_SWIGLU;
-                if (!L.moe_is_bf16) {
+                if (L.strata_offloaded) {
+                    if (!run_strata_moe_layer(e, L, M)) return false;
+                } else if (!L.moe_is_bf16) {
                     run_moe3d_forward(
                         e, L.moe_router, L.d_expert_bias,
                         L.moe_gate, L.moe_up, L.moe_down,
@@ -3941,9 +5017,33 @@ struct Ling33Runtime {
                 if (!frontier_allreduce_f32(e, e->d_down, static_cast<size_t>(M) * H, "l33_moe_ar")) return false;
             }
 
-            /* Residual #2 */
+            /* Residual #2 (+ fused Next-Layer Pre-Attention RMSNorm & Q8/FWHT-32 when li+1 < num_layers!) */
             e->prof_mark(be_engine::PB_NORM_HC);
-            {
+            if (li + 1u < num_layers) {
+                const Layer& L_next = layers[li + 1u];
+                if (layer_wants_q8(L_next)) {
+                    launch_l33_rmsnorm_q8_g64_pdl(
+                        e->d_x, e->d_down, L_next.d_in_norm, e->d_norm,
+                        e->d_xq8, e->d_xsc, e->d_xsum, M, H, rms_eps, e->stream, true);
+                    pre_norm_ready = true;
+                    pre_q8_ready   = true;
+                    pre_h32_ready  = false;
+                } else if (layer_wants_h32(L_next)) {
+                    launch_l33_rmsnorm_fwht32_pdl(
+                        e->d_x, e->d_down, L_next.d_in_norm, e->d_norm, d_kda_aux0, M, H, rms_eps, e->stream, true);
+                    pre_norm_ready = true;
+                    pre_q8_ready   = false;
+                    pre_h32_ready  = true;
+                } else {
+                    launch_l33_rmsnorm_q8_g64_pdl(
+                        e->d_x, e->d_down, L_next.d_in_norm, e->d_norm,
+                        nullptr, nullptr, nullptr, M, H, rms_eps, e->stream, true);
+                    pre_norm_ready = true;
+                    pre_q8_ready   = false;
+                    pre_h32_ready  = false;
+                }
+                e->cur_launches++;
+            } else {
                 const size_t tot_h = static_cast<size_t>(M) * H;
                 k_eng_add_f32<<<static_cast<unsigned>((tot_h + 255ULL) / 256ULL), 256, 0, e->stream>>>(
                     e->d_x, e->d_down, tot_h);
@@ -3988,6 +5088,7 @@ struct Ling33Runtime {
     {
         using namespace bloodengine::spark::ling33_rt;
         if (!e || !loaded || !d_ids || M == 0u) return false;
+        ensure_l33_cert_head(e);
 
         /* Zero-Replay Fast Path: if spark_engine.cu just called restore_recurrent_state() + replay(acc+1)
          * on a prefix of the verify block we ALREADY snapshotted per-step, apply step (acc) in 1.1ms
@@ -4028,7 +5129,7 @@ struct Ling33Runtime {
         };
 
         const char* ng_env = std::getenv("BE_L33_NO_GRAPH");
-        const bool graph_allowed = (e->opts.use_cuda_graph != 0) && !e->prof_enabled &&
+        const bool graph_allowed = (e->opts.use_cuda_graph != 0) && !e->prof_enabled && !strata_enabled &&
                                    !(ng_env && ng_env[0] == '1') &&
                                    (d_start_pos == nullptr) && (M >= 1u && M <= kL33MaxGraphM) &&
                                    (d_graph_pos != nullptr) && (h_l33_pin != nullptr);
@@ -4795,12 +5896,30 @@ struct Ling33Runtime {
         dsp_kv_len = 0u;
         last_tap_M = 0u;
         step_snap_armed = step_snap_valid = step_snap_restored = false;
+        if (strata_enabled) {
+            std::fill(strata_prefill_hist.begin(), strata_prefill_hist.end(), 0u);
+            strata_prefill_dirty = false;
+        }
         if (dspark_loaded) spec_ctrl.reset(dsp_block_size);
     }
 
     void free_gpu() {
         destroy_bb_graphs();
         free_dspark_gpu();
+        if (strata_enabled) {
+            strata_pool.close();
+            strata_enabled       = false;
+            strata_num_layers    = 0u;
+            strata_e_loc         = 0u;
+            strata_prefill_dirty = false;
+            strata_prefill_hist.clear();
+            strata_eids_tmp.clear();
+        }
+        if (h_strata_top_ids) { cudaFreeHost(h_strata_top_ids); h_strata_top_ids = nullptr; h_strata_top_cap = 0u; }
+        if (h_strata_ptrs_ep) { cudaFreeHost(h_strata_ptrs_ep); h_strata_ptrs_ep = nullptr; }
+        if (d_strata_ptrs_ep) { cudaFree(d_strata_ptrs_ep);     d_strata_ptrs_ep = nullptr; }
+        strata_ep_ptrs_cap = 0u;
+        cert_head_checked  = false;
         if (d_step_snap) { cudaFree(d_step_snap); d_step_snap = nullptr; step_snap_bytes = 0u; step_snap_cap = 0u; step_snap_tried = false; }
         step_snap_armed = step_snap_valid = step_snap_restored = false;
         if (d_graph_pos) { cudaFree(d_graph_pos); d_graph_pos = nullptr; }

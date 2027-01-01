@@ -132,6 +132,233 @@ __global__ __launch_bounds__(256, 4) void k_hy41_silu_inplace(float* __restrict_
     }
 }
 
+static __device__ __forceinline__ float hy41rt_warp_sum(float v) {
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, m);
+    return v;
+}
+
+static __device__ __forceinline__ float hy41rt_warp_max(float v) {
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, m));
+    return v;
+}
+
+static __device__ __forceinline__ float hy41rt_sigmoid(float x) {
+    if (x >= 0.0f) return 1.0f / (1.0f + expf(-x));
+    const float e = expf(x);
+    return e / (1.0f + e);
+}
+
+static __device__ __forceinline__ void hy41rt_quant_blk32_store(
+    float v, int8_t* dst_i8, float* dst_sc, int32_t* dst_sum,
+    uint32_t k, uint32_t kb, uint32_t lane)
+{
+    const float am  = hy41rt_warp_max(fabsf(v));
+    const float sc  = (am > 1e-8f) ? (am * (1.0f / 127.0f)) : 0.0f;
+    const float isc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    const int   q   = (sc > 0.0f) ? max(-127, min(127, __float2int_rn(v * isc))) : 0;
+    dst_i8[k] = static_cast<int8_t>(q);
+    int s = q;
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, m);
+    if (lane == 0u) {
+        dst_sc[kb]  = sc;
+        dst_sum[kb] = s;
+    }
+}
+
+/* Strict Single-Exit PDL Fused RMSNorm + INT8-g32 Quantize+Sum (exact match to k_eng_rmsnorm_rows + k_hy41_quant_x_f32_to_i8_sum!). */
+__global__ __launch_bounds__(256, 4) void k_hy41rt_rmsnorm_quant_i8_sum_pdl(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float*       __restrict__ y_out, /* nullable [M, K] */
+    int8_t*      __restrict__ x_i8,  /* [M, K] */
+    float*       __restrict__ x_sc,  /* [M, K/32] */
+    int32_t*     __restrict__ x_sum, /* [M, K/32] */
+    uint32_t M, uint32_t K, float eps)
+{
+    BE_PDL_ENTRY();
+    __shared__ float sm[8];
+    const uint32_t row = blockIdx.x;
+    if (row < M && K > 0u) {
+        const uint32_t tid  = threadIdx.x;
+        const uint32_t warp = tid >> 5u;
+        const uint32_t lane = tid & 31u;
+        const float* xr = x + static_cast<size_t>(row) * K;
+        float* yr = y_out ? (y_out + static_cast<size_t>(row) * K) : nullptr;
+        float ss = 0.0f;
+        for (uint32_t i = tid; i < K; i += 256u) {
+            const float v = xr[i];
+            ss = fmaf(v, v, ss);
+        }
+        ss = hy41rt_warp_sum(ss);
+        if (lane == 0u) sm[warp] = ss;
+        __syncthreads();
+        if (warp == 0u) {
+            const float t = hy41rt_warp_sum((lane < 8u) ? sm[lane] : 0.0f);
+            if (lane == 0u) sm[0] = rsqrtf(t / static_cast<float>(K) + eps);
+        }
+        __syncthreads();
+        const float inv = sm[0];
+        const uint32_t k_blk = K >> 5u;
+        int8_t*  dxi = x_i8  + static_cast<size_t>(row) * K;
+        float*   dxs = x_sc  + static_cast<size_t>(row) * k_blk;
+        int32_t* dxu = x_sum + static_cast<size_t>(row) * k_blk;
+        for (uint32_t kb = warp; kb < k_blk; kb += 8u) {
+            const uint32_t k = (kb << 5u) + lane;
+            const float wi = w ? __ldg(&w[k]) : 1.0f;
+            const float v  = xr[k] * inv * wi;
+            if (yr != nullptr) yr[k] = v;
+            hy41rt_quant_blk32_store(v, dxi, dxs, dxu, k, kb, lane);
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+/* Strict Single-Exit PDL 4-in-1 DFly2.1 Sublayer Transition:
+ *   Optional post_norm(branch, post_w) + Residual Add (h += branch) + Next RMSNorm(h, next_w) ->
+ *   Optional FP32 y_out + Optional INT8-g32 Quantize+Sum! Collapses 4 launches -> 1 launch! */
+__global__ __launch_bounds__(256, 4) void k_hy41rt_res_rmsnorm_quant_i8_sum_pdl(
+    float*       __restrict__ h_io,    /* [M, D] updated in-place */
+    const float* __restrict__ branch,  /* [M, D] */
+    const float* __restrict__ post_w,  /* nullable [D] post_proj_norm or post_mlp_norm */
+    const float* __restrict__ next_w,  /* nullable [D] next sublayer RMSNorm weight */
+    float*       __restrict__ y_out,   /* nullable [M, D] FP32 normalized output */
+    int8_t*      __restrict__ x_i8,    /* nullable [M, D] INT8-g32 output */
+    float*       __restrict__ x_sc,    /* nullable [M, D/32] */
+    int32_t*     __restrict__ x_sum,   /* nullable [M, D/32] */
+    uint32_t M, uint32_t D, float eps)
+{
+    BE_PDL_ENTRY();
+    __shared__ float sm[8];
+    const uint32_t row = blockIdx.x;
+    if (row < M && D > 0u) {
+        const uint32_t tid  = threadIdx.x;
+        const uint32_t warp = tid >> 5u;
+        const uint32_t lane = tid & 31u;
+        float*       hr = h_io   + static_cast<size_t>(row) * D;
+        const float* br = branch + static_cast<size_t>(row) * D;
+
+        float inv_post = 1.0f;
+        if (post_w != nullptr) {
+            float ss_p = 0.0f;
+            for (uint32_t i = tid; i < D; i += 256u) {
+                const float b = br[i];
+                ss_p = fmaf(b, b, ss_p);
+            }
+            ss_p = hy41rt_warp_sum(ss_p);
+            if (lane == 0u) sm[warp] = ss_p;
+            __syncthreads();
+            if (warp == 0u) {
+                const float t = hy41rt_warp_sum((lane < 8u) ? sm[lane] : 0.0f);
+                if (lane == 0u) sm[0] = rsqrtf(t / static_cast<float>(D) + eps);
+            }
+            __syncthreads();
+            inv_post = sm[0];
+            __syncthreads();
+        }
+
+        float ss_h = 0.0f;
+        if (post_w != nullptr) {
+            for (uint32_t i = tid; i < D; i += 256u) {
+                const float bn = br[i] * inv_post * __ldg(&post_w[i]);
+                const float hv = hr[i] + bn;
+                hr[i] = hv;
+                if (next_w != nullptr) ss_h = fmaf(hv, hv, ss_h);
+            }
+        } else {
+            for (uint32_t i = tid; i < D; i += 256u) {
+                const float hv = hr[i] + br[i];
+                hr[i] = hv;
+                if (next_w != nullptr) ss_h = fmaf(hv, hv, ss_h);
+            }
+        }
+
+        if (next_w != nullptr) {
+            ss_h = hy41rt_warp_sum(ss_h);
+            if (lane == 0u) sm[warp] = ss_h;
+            __syncthreads();
+            if (warp == 0u) {
+                const float t = hy41rt_warp_sum((lane < 8u) ? sm[lane] : 0.0f);
+                if (lane == 0u) sm[0] = rsqrtf(t / static_cast<float>(D) + eps);
+            }
+            __syncthreads();
+            const float inv_n = sm[0];
+            float* yr = y_out ? (y_out + static_cast<size_t>(row) * D) : nullptr;
+            if (x_i8 != nullptr && x_sc != nullptr && x_sum != nullptr) {
+                const uint32_t k_blk = D >> 5u;
+                int8_t*  dxi = x_i8  + static_cast<size_t>(row) * D;
+                float*   dxs = x_sc  + static_cast<size_t>(row) * k_blk;
+                int32_t* dxu = x_sum + static_cast<size_t>(row) * k_blk;
+                for (uint32_t kb = warp; kb < k_blk; kb += 8u) {
+                    const uint32_t k = (kb << 5u) + lane;
+                    const float v = hr[k] * inv_n * __ldg(&next_w[k]);
+                    if (yr != nullptr) yr[k] = v;
+                    hy41rt_quant_blk32_store(v, dxi, dxs, dxu, k, kb, lane);
+                }
+            } else if (yr != nullptr) {
+                for (uint32_t i = tid; i < D; i += 256u) {
+                    yr[i] = hr[i] * inv_n * __ldg(&next_w[i]);
+                }
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+/* Strict Single-Exit PDL Fused Interleaved SwiGLU + INT8-g32 Quantize+Sum (eliminates 5 launches + DRAM roundtrip!) */
+__global__ __launch_bounds__(256, 4) void k_hy41rt_swiglu_interleaved_quant_i8_sum_pdl(
+    const float* __restrict__ gu,    /* [M, 2*inter] */
+    int8_t*      __restrict__ x_i8,  /* [M, inter] */
+    float*       __restrict__ x_sc,  /* [M, inter/32] */
+    int32_t*     __restrict__ x_sum, /* [M, inter/32] */
+    uint32_t M, uint32_t inter)
+{
+    BE_PDL_ENTRY();
+    const uint32_t row = blockIdx.x;
+    if (row < M && inter > 0u) {
+        const uint32_t warp  = threadIdx.x >> 5u;
+        const uint32_t lane  = threadIdx.x & 31u;
+        const uint32_t k_blk = inter >> 5u;
+        const float*   gr    = gu    + static_cast<size_t>(row) * (2ULL * inter);
+        int8_t*        dxi   = x_i8  + static_cast<size_t>(row) * inter;
+        float*         dxs   = x_sc  + static_cast<size_t>(row) * k_blk;
+        int32_t*       dxu   = x_sum + static_cast<size_t>(row) * k_blk;
+        for (uint32_t kb = warp; kb < k_blk; kb += 8u) {
+            const uint32_t k = (kb << 5u) + lane;
+            const float g = gr[k];
+            const float u = gr[inter + k];
+            const float v = (g * hy41rt_sigmoid(g)) * u;
+            hy41rt_quant_blk32_store(v, dxi, dxs, dxu, k, kb, lane);
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+/* Strict Single-Exit PDL Fused 1D Add + SwiGLU + INT8-g32 Quantize+Sum (for DFly2.1 logit_correction down_i4!) */
+__global__ __launch_bounds__(256, 4) void k_hy41rt_add_swiglu_quant_i8_sum_pdl(
+    const float* __restrict__ e_gu,  /* [2*inter] */
+    const float* __restrict__ h_gu,  /* [2*inter] */
+    int8_t*      __restrict__ x_i8,  /* [inter] */
+    float*       __restrict__ x_sc,  /* [inter/32] */
+    int32_t*     __restrict__ x_sum, /* [inter/32] */
+    uint32_t inter)
+{
+    BE_PDL_ENTRY();
+    const uint32_t warp  = threadIdx.x >> 5u;
+    const uint32_t lane  = threadIdx.x & 31u;
+    const uint32_t k_blk = inter >> 5u;
+    for (uint32_t kb = warp; kb < k_blk; kb += 8u) {
+        const uint32_t k = (kb << 5u) + lane;
+        const float g = e_gu[k]         + h_gu[k];
+        const float u = e_gu[inter + k] + h_gu[inter + k];
+        const float v = (g * hy41rt_sigmoid(g)) * u;
+        hy41rt_quant_blk32_store(v, x_i8, x_sc, x_sum, k, kb, lane);
+    }
+    BE_PDL_TAIL();
+}
+
 } // namespace bloodengine::spark::hy41_rt
 
 /* ============================================================================
@@ -1772,10 +1999,11 @@ struct Hy41Runtime {
         cudaMalloc(&dfly.d_lc_bound,   4ULL * sizeof(float));
         cudaMalloc(&dfly.d_lc_cta_val, 256ULL * sizeof(float));
         cudaMalloc(&dfly.d_lc_cta_idx, 256ULL * sizeof(int32_t));
-        cudaMalloc(&dfly.d_draft_out,  W_max * sizeof(int32_t));
-        cudaHostAlloc(&dfly.h_draft_out_pin, W_max * sizeof(int32_t), cudaHostAllocDefault);
-        cudaHostAlloc(&dfly.h_conf_pin,      W_max * sizeof(float),   cudaHostAllocDefault);
-        cudaMalloc(&dfly.d_conf_p,     bloodengine::spark::hy41::kDflyMaxDraft * sizeof(float));
+        /* Contiguous 64B packed [draft_ids[8] | conf_p[8]] for 1-DMA D2H readback in dfly_propose() */
+        cudaMalloc(&dfly.d_draft_out,  16ULL * sizeof(int32_t));
+        dfly.d_conf_p = dfly.d_draft_out ? reinterpret_cast<float*>(dfly.d_draft_out + 8u) : nullptr;
+        cudaHostAlloc(&dfly.h_draft_out_pin, 16ULL * sizeof(int32_t), cudaHostAllocDefault);
+        dfly.h_conf_pin = dfly.h_draft_out_pin ? reinterpret_cast<float*>(dfly.h_draft_out_pin + 8u) : nullptr;
         for (uint32_t s = 0u; s < 5u; ++s) {
             cudaMalloc(&dfly.d_last_topk[s], 16ULL * bloodengine::spark::hy41::kIdxTopK * sizeof(int32_t));
         }
@@ -3972,6 +4200,101 @@ struct Hy41Runtime {
             dfly.enable_sam = (std::atoi(sm) != 0);
         }
 
+        /* Helper: dequant any supported BeMatrix codec (BF16, JANG Affine, MXFP8, Block-FP8, FP4_MICRO,
+         * NF4, BF12) to temporary GPU BF16 -> pack into fast INT4-g32 DP4A & immediately free temp + originals! */
+        auto materialize_bf16 = [&](const BeMatrix& m, __nv_bfloat16*& d_owned, const __nv_bfloat16*& out_p) -> bool {
+            d_owned = nullptr;
+            out_p   = nullptr;
+            if (!m.d_w || m.d_bias != nullptr || m.d_signs != nullptr || m.N == 0u || (m.K & 31u) != 0u) return false;
+            if (m.kind == MAT_BF16) {
+                out_p = reinterpret_cast<const __nv_bfloat16*>(m.d_w);
+                return true;
+            }
+            const bool can_deq =
+                (m.kind == MAT_JANG_AFFINE && m.d_s != nullptr && m.d_b != nullptr && m.gs > 0u) ||
+                (m.kind == MAT_MXFP8 && m.d_s != nullptr) ||
+                (m.kind == MAT_BLOCK_FP8 && m.d_s != nullptr && m.bits > 0u && m.gs > 0u) ||
+                (m.kind == MAT_FP4_MICRO && m.d_s != nullptr) ||
+                (m.kind == MAT_NF4 && m.d_s != nullptr && m.d_b != nullptr && m.gs > 0u) ||
+                (m.kind == MAT_BF12 && (m.K & 7u) == 0u);
+            if (!can_deq) return false;
+            const size_t elems = static_cast<size_t>(m.N) * m.K;
+            if (cudaMalloc(&d_owned, elems * sizeof(__nv_bfloat16)) != cudaSuccess || !d_owned) {
+                d_owned = nullptr;
+                return false;
+            }
+            if (m.kind == MAT_JANG_AFFINE) {
+                const bool vec8 = (m.bits == 4u || m.bits == 2u || m.bits == 8u) && ((m.K & 7u) == 0u) && ((m.gs & 7u) == 0u);
+                const size_t tot = vec8 ? (static_cast<size_t>(m.N) * (m.K >> 3u)) : elems;
+                k_eng_dequant_affine_to_bf16<<<static_cast<unsigned>((tot + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                    reinterpret_cast<const uint32_t*>(m.d_w),
+                    reinterpret_cast<const __nv_bfloat16*>(m.d_s),
+                    reinterpret_cast<const __nv_bfloat16*>(m.d_b),
+                    d_owned, m.N, m.K, m.bits, m.gs, m.wpr);
+            } else if (m.kind == MAT_MXFP8) {
+                k_eng_dequant_mxfp8_to_bf16<<<static_cast<unsigned>((elems + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                    reinterpret_cast<const uint8_t*>(m.d_w), reinterpret_cast<const uint8_t*>(m.d_s),
+                    d_owned, m.N, m.K);
+            } else if (m.kind == MAT_BLOCK_FP8) {
+                k_eng_dequant_block_fp8_to_bf16<<<static_cast<unsigned>((elems + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                    reinterpret_cast<const uint8_t*>(m.d_w), reinterpret_cast<const float*>(m.d_s),
+                    d_owned, m.N, m.K, m.bits, m.gs, 0u);
+            } else if (m.kind == MAT_FP4_MICRO) {
+                k_eng_dequant_fp4_micro_to_bf16<<<static_cast<unsigned>((elems + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                    reinterpret_cast<const uint32_t*>(m.d_w), reinterpret_cast<const uint8_t*>(m.d_s),
+                    d_owned, m.N, m.K, m.bits, m.global_mult);
+            } else if (m.kind == MAT_NF4) {
+                k_eng_dequant_nf4_to_bf16<<<static_cast<unsigned>((elems + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                    reinterpret_cast<const uint32_t*>(m.d_w),
+                    reinterpret_cast<const __nv_bfloat16*>(m.d_s),
+                    reinterpret_cast<const float*>(m.d_b), d_owned, m.N, m.K, m.gs);
+            } else if (m.kind == MAT_BF12) {
+                const size_t tot_g = static_cast<size_t>(m.N) * (m.K >> 3u);
+                k_eng_dequant_bf12_to_bf16<<<static_cast<unsigned>((tot_g + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                    reinterpret_cast<const uint32_t*>(m.d_w), d_owned, m.N, m.K);
+            }
+            out_p = d_owned;
+            return true;
+        };
+
+        auto pack_dfly_i4 = [&](BeMatrix* const* mats, uint32_t np, uint32_t K_full, uint32_t k_off, uint32_t k_loc,
+                                hy::Hy41Int4G32Weight& out, bool free_orig) -> bool {
+            if (!use_dfly_i4 || np == 0u || np > 3u) return false;
+            __nv_bfloat16* owned[3] = {nullptr, nullptr, nullptr};
+            const __nv_bfloat16* sp[3] = {nullptr, nullptr, nullptr};
+            uint32_t sn[3] = {0u, 0u, 0u};
+            bool ok = true;
+            for (uint32_t i = 0u; i < np; ++i) {
+                if (!mats[i] || mats[i]->K != K_full || !materialize_bf16(*mats[i], owned[i], sp[i])) {
+                    ok = false;
+                    break;
+                }
+                sn[i] = mats[i]->N;
+            }
+            if (ok) {
+                ok = hy::build_hy41_int4g32_concat_gpu(sp, sn, np, K_full, k_off, k_loc, out, e->stream);
+                cudaStreamSynchronize(e->stream);
+            }
+            for (uint32_t i = 0u; i < np; ++i) {
+                if (owned[i]) cudaFree(owned[i]);
+            }
+            if (!ok) {
+                out.free_gpu();
+                return false;
+            }
+            const uint64_t i4_b = static_cast<uint64_t>(out.N) * (out.K >> 1u) +
+                                  static_cast<uint64_t>(out.N) * (out.K >> 5u) * sizeof(__half);
+            tot_bytes += i4_b;
+            if (free_orig) {
+                for (uint32_t i = 0u; i < np; ++i) {
+                    const uint64_t ob = mats[i]->bytes;
+                    mats[i]->free_gpu();
+                    tot_bytes = (tot_bytes >= ob) ? (tot_bytes - ob) : 0ULL;
+                }
+            }
+            return true;
+        };
+
         /* 1. `mtp_fusion` (`enorm`, `hnorm`, `eh_proj [D, 2*D]`, `gate0..2`) */
         std::string fp;
         for (const std::string& cand : {dl_pfx + "mtp_fusion", mpref + "mtp_fusion", mpref + "dfly_mtp_fusion",
@@ -4005,13 +4328,9 @@ struct Hy41Runtime {
                 const bool g2 = load_vec_f32_broadcast(ts, {fp + ".gate2", fp + ".gate2.weight", fp + ".gates.2",
                                                             fp + ".alpha_2"}, hidden_size, &dfly.d_gate2, tot_bytes);
                 dfly.fuse012 = (g1 && g2);
-                if (use_dfly_i4 && dfly.eh_proj.kind == MAT_BF16 && dfly.eh_proj.d_w && !dfly.eh_proj.d_bias) {
-                    const __nv_bfloat16* sp[1] = {reinterpret_cast<const __nv_bfloat16*>(dfly.eh_proj.d_w)};
-                    const uint32_t       sn[1] = {dfly.eh_proj.N};
-                    if (hy::build_hy41_int4g32_concat_gpu(sp, sn, 1u, dfly.eh_proj.K, 0u, dfly.eh_proj.K, dfly.eh_proj_i4, e->stream)) {
-                        cudaStreamSynchronize(e->stream);
-                        dfly.eh_proj.free_gpu();
-                    }
+                if (use_dfly_i4) {
+                    BeMatrix* mp[1] = {&dfly.eh_proj};
+                    (void)pack_dfly_i4(mp, 1u, dfly.eh_proj.K, 0u, dfly.eh_proj.K, dfly.eh_proj_i4, true);
                 }
             }
         }
@@ -4084,59 +4403,28 @@ struct Hy41Runtime {
             (void)load_vec_f32_any(ts, {dmp + ".post_fc2_norm.weight", dlp + ".post_fc2_norm.weight"},
                                    &DL.d_post_mlp_norm, nullptr, &tot_bytes);
 
-            /* Wave 6B: Quantize BF16 DFly2.1 layer projections to INT4-g32 DP4A & free BF16 originals! */
+            /* Wave 6B / 18G: Quantize ANY-codec (BF16 / JANG Affine / MXFP8 / FP8 / NVFP4) DFly2.1 layer
+             * projections to fast INT4-g32 DP4A & immediately free originals (2x less DRAM + fused qkvl/gu)! */
             if (use_dfly_i4) {
-                if (DL.q_a_proj.kind == MAT_BF16 && DL.kv_a_proj.kind == MAT_BF16 &&
-                    !DL.q_a_proj.d_bias && !DL.kv_a_proj.d_bias &&
-                    (!DL.has_linear_gate || (DL.linear_gate.kind == MAT_BF16 && !DL.linear_gate.d_bias))) {
-                    const __nv_bfloat16* sp[3] = {
-                        reinterpret_cast<const __nv_bfloat16*>(DL.q_a_proj.d_w),
-                        reinterpret_cast<const __nv_bfloat16*>(DL.kv_a_proj.d_w),
-                        DL.has_linear_gate ? reinterpret_cast<const __nv_bfloat16*>(DL.linear_gate.d_w) : nullptr
-                    };
-                    const uint32_t sn[3] = {DL.q_a_proj.N, DL.kv_a_proj.N, DL.has_linear_gate ? DL.linear_gate.N : 0u};
-                    const uint32_t np = DL.has_linear_gate ? 3u : 2u;
-                    if (hy::build_hy41_int4g32_concat_gpu(sp, sn, np, hidden_size, 0u, hidden_size, DL.qkvl_i4, e->stream)) {
-                        cudaStreamSynchronize(e->stream);
-                        DL.q_a_proj.free_gpu(); DL.kv_a_proj.free_gpu();
-                        if (DL.has_linear_gate) DL.linear_gate.free_gpu();
-                    }
+                {
+                    BeMatrix* mp[3] = {&DL.q_a_proj, &DL.kv_a_proj, DL.has_linear_gate ? &DL.linear_gate : nullptr};
+                    (void)pack_dfly_i4(mp, DL.has_linear_gate ? 3u : 2u, hidden_size, 0u, hidden_size, DL.qkvl_i4, true);
                 }
-                if (DL.q_b_proj.kind == MAT_BF16 && !DL.q_b_proj.d_bias) {
-                    const __nv_bfloat16* sp[1] = {reinterpret_cast<const __nv_bfloat16*>(DL.q_b_proj.d_w)};
-                    const uint32_t       sn[1] = {DL.q_b_proj.N};
-                    if (hy::build_hy41_int4g32_concat_gpu(sp, sn, 1u, DL.q_b_proj.K, 0u, DL.q_b_proj.K, DL.q_b_i4, e->stream)) {
-                        cudaStreamSynchronize(e->stream);
-                        DL.q_b_proj.free_gpu();
-                    }
+                {
+                    BeMatrix* mp[1] = {&DL.q_b_proj};
+                    (void)pack_dfly_i4(mp, 1u, DL.q_b_proj.K, 0u, DL.q_b_proj.K, DL.q_b_i4, true);
                 }
-                if (DL.o_proj.kind == MAT_BF16 && !DL.o_proj.d_bias) {
-                    const __nv_bfloat16* sp[1] = {reinterpret_cast<const __nv_bfloat16*>(DL.o_proj.d_w)};
-                    const uint32_t       sn[1] = {DL.o_proj.N};
-                    if (hy::build_hy41_int4g32_concat_gpu(sp, sn, 1u, DL.o_proj.K, 0u, DL.o_proj.K, DL.o_proj_i4, e->stream)) {
-                        cudaStreamSynchronize(e->stream);
-                        DL.o_proj.free_gpu();
-                    }
+                {
+                    BeMatrix* mp[1] = {&DL.o_proj};
+                    (void)pack_dfly_i4(mp, 1u, DL.o_proj.K, 0u, DL.o_proj.K, DL.o_proj_i4, true);
                 }
-                if (DL.gate_proj.kind == MAT_BF16 && DL.up_proj.kind == MAT_BF16 &&
-                    !DL.gate_proj.d_bias && !DL.up_proj.d_bias) {
-                    const __nv_bfloat16* sp[2] = {
-                        reinterpret_cast<const __nv_bfloat16*>(DL.gate_proj.d_w),
-                        reinterpret_cast<const __nv_bfloat16*>(DL.up_proj.d_w)
-                    };
-                    const uint32_t sn[2] = {DL.gate_proj.N, DL.up_proj.N};
-                    if (hy::build_hy41_int4g32_concat_gpu(sp, sn, 2u, hidden_size, 0u, hidden_size, DL.gu_i4, e->stream)) {
-                        cudaStreamSynchronize(e->stream);
-                        DL.gate_proj.free_gpu(); DL.up_proj.free_gpu();
-                    }
+                {
+                    BeMatrix* mp[2] = {&DL.gate_proj, &DL.up_proj};
+                    (void)pack_dfly_i4(mp, 2u, hidden_size, 0u, hidden_size, DL.gu_i4, true);
                 }
-                if (DL.down_proj.kind == MAT_BF16 && !DL.down_proj.d_bias) {
-                    const __nv_bfloat16* sp[1] = {reinterpret_cast<const __nv_bfloat16*>(DL.down_proj.d_w)};
-                    const uint32_t       sn[1] = {DL.down_proj.N};
-                    if (hy::build_hy41_int4g32_concat_gpu(sp, sn, 1u, DL.down_proj.K, 0u, DL.down_proj.K, DL.dn_i4, e->stream)) {
-                        cudaStreamSynchronize(e->stream);
-                        DL.down_proj.free_gpu();
-                    }
+                {
+                    BeMatrix* mp[1] = {&DL.down_proj};
+                    (void)pack_dfly_i4(mp, 1u, DL.down_proj.K, 0u, DL.down_proj.K, DL.dn_i4, true);
                 }
             }
         }
@@ -4239,34 +4527,23 @@ struct Hy41Runtime {
                             tot_bytes += static_cast<size_t>(vn) * sizeof(float);
                         }
                     }
-                    /* Quantize BF16 lc_gate_proj, lc_up_proj & lc_down_proj -> Wave 6B INT4-g32 (3.6x less DRAM!) or FP8-g32 */
+                    /* Quantize ANY-codec lc_gate_proj, lc_up_proj & lc_down_proj -> INT4-g32 (3.6x less DRAM!) or FP8-g32 */
                     if (dfly.lc_is_swiglu && dfly.lc_has_vocab &&
-                        dfly.lc_gate_proj.kind == MAT_BF16 && dfly.lc_up_proj.kind == MAT_BF16 &&
                         !dfly.lc_gate_proj.d_bias && !dfly.lc_up_proj.d_bias &&
                         ((hidden_size & 31u) == 0u) && dfly.d_lc_out_row_l2 != nullptr) {
                         bool lc_i4_ok = false;
-                        if (use_dfly_i4 && dfly.lc_down_proj.kind == MAT_BF16 && !dfly.lc_down_proj.d_bias &&
-                            ((dfly.lc_inter & 31u) == 0u)) {
-                            const __nv_bfloat16* gu_p[2] = {
-                                reinterpret_cast<const __nv_bfloat16*>(dfly.lc_gate_proj.d_w),
-                                reinterpret_cast<const __nv_bfloat16*>(dfly.lc_up_proj.d_w)
-                            };
-                            const uint32_t gu_n[2] = {dfly.lc_inter, dfly.lc_inter};
-                            const __nv_bfloat16* dn_p[1] = {reinterpret_cast<const __nv_bfloat16*>(dfly.lc_down_proj.d_w)};
-                            const uint32_t dn_n[1] = {dfly.lc_rank};
-                            if (hy::build_hy41_int4g32_concat_gpu(gu_p, gu_n, 2u, 2u * hidden_size, 0u, hidden_size, dfly.lc_gu_h_i4, e->stream) &&
-                                hy::build_hy41_int4g32_concat_gpu(gu_p, gu_n, 2u, 2u * hidden_size, hidden_size, hidden_size, dfly.lc_gu_e_i4, e->stream) &&
-                                hy::build_hy41_int4g32_concat_gpu(dn_p, dn_n, 1u, dfly.lc_inter, 0u, dfly.lc_inter, dfly.lc_down_i4, e->stream)) {
-                                cudaStreamSynchronize(e->stream);
-                                dfly.lc_gate_proj.free_gpu();
-                                dfly.lc_up_proj.free_gpu();
-                                dfly.lc_down_proj.free_gpu();
+                        if (use_dfly_i4 && !dfly.lc_down_proj.d_bias && ((dfly.lc_inter & 31u) == 0u)) {
+                            BeMatrix* gu_m[2] = {&dfly.lc_gate_proj, &dfly.lc_up_proj};
+                            BeMatrix* dn_m[1] = {&dfly.lc_down_proj};
+                            if (pack_dfly_i4(gu_m, 2u, 2u * hidden_size, 0u, hidden_size, dfly.lc_gu_h_i4, false) &&
+                                pack_dfly_i4(gu_m, 2u, 2u * hidden_size, hidden_size, hidden_size, dfly.lc_gu_e_i4, true) &&
+                                pack_dfly_i4(dn_m, 1u, dfly.lc_inter, 0u, dfly.lc_inter, dfly.lc_down_i4, true)) {
                                 lc_i4_ok = true;
                             } else {
                                 dfly.lc_gu_h_i4.free_gpu(); dfly.lc_gu_e_i4.free_gpu(); dfly.lc_down_i4.free_gpu();
                             }
                         }
-                        if (!lc_i4_ok) {
+                        if (!lc_i4_ok && dfly.lc_gate_proj.kind == MAT_BF16 && dfly.lc_up_proj.kind == MAT_BF16) {
                             const size_t elems = static_cast<size_t>(dfly.lc_inter) * 2ULL * hidden_size;
                             const size_t sc_b  = (elems >> 5u) * sizeof(__nv_bfloat16);
                             if (cudaMalloc(&dfly.d_lc_gate_fp8, elems) == cudaSuccess &&
@@ -4294,44 +4571,38 @@ struct Hy41Runtime {
             }
         }
 
-        /* 4b. Draft-only INT4-g32 (or FP8-g32) LM Head copy for BF16 lm_head (3.6x less DRAM; target verify stays BF16 0-ULP!) */
-        {
-            const char* bf_lm_env  = std::getenv("BE_DFLY_BF16_LM");
-            const char* fp8_lm_env = std::getenv("BE_DFLY_LM_FP8");
-            const bool want_q_lm   = !(bf_lm_env && bf_lm_env[0] == '1');
-            const bool force_fp8   = (fp8_lm_env && fp8_lm_env[0] == '1');
-            const BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
-            if (want_q_lm && head.kind == MAT_BF16 && !head.d_bias && head.d_w != nullptr &&
-                head.K == hidden_size && ((hidden_size & 31u) == 0u) && head.N > 0u) {
-                bool built_i4_lm = false;
-                if (use_dfly_i4 && !force_fp8) {
-                    const __nv_bfloat16* hp[1] = {reinterpret_cast<const __nv_bfloat16*>(head.d_w)};
-                    const uint32_t       hn[1] = {head.N};
-                    if (hy::build_hy41_int4g32_concat_gpu(hp, hn, 1u, head.K, 0u, head.K, dfly.lm_head_i4, e->stream)) {
-                        cudaStreamSynchronize(e->stream);
-                        tot_bytes += static_cast<size_t>(head.N) * (head.K >> 1u) +
-                                     static_cast<size_t>(head.N) * (head.K >> 5u) * sizeof(__half);
-                        built_i4_lm = true;
+            /* 4b. Draft-only INT4-g32 (or FP8-g32) LM Head copy (supports BF16 & quantized heads; target verify stays untouched 0-ULP!) */
+            {
+                const char* bf_lm_env  = std::getenv("BE_DFLY_BF16_LM");
+                const char* fp8_lm_env = std::getenv("BE_DFLY_LM_FP8");
+                const bool want_q_lm   = !(bf_lm_env && bf_lm_env[0] == '1');
+                const bool force_fp8   = (fp8_lm_env && fp8_lm_env[0] == '1');
+                BeMatrix& head = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+                if (want_q_lm && !head.d_bias && head.d_w != nullptr &&
+                    head.K == hidden_size && ((hidden_size & 31u) == 0u) && head.N > 0u) {
+                    bool built_i4_lm = false;
+                    if (use_dfly_i4 && !force_fp8) {
+                        BeMatrix* hm[1] = {&head};
+                        built_i4_lm = pack_dfly_i4(hm, 1u, head.K, 0u, head.K, dfly.lm_head_i4, false);
                     }
-                }
-                if (!built_i4_lm && ((hidden_size & 511u) == 0u)) {
-                    const size_t elems = static_cast<size_t>(head.N) * head.K;
-                    const size_t sc_b  = (elems >> 5u) * sizeof(__nv_bfloat16);
-                    if (cudaMalloc(&dfly.d_lm_fp8, elems) == cudaSuccess &&
-                        cudaMalloc(&dfly.d_lm_sc,  sc_b)  == cudaSuccess) {
-                        hy::launch_hy41_quant_bf16_to_fp8_g32(
-                            reinterpret_cast<const __nv_bfloat16*>(head.d_w),
-                            dfly.d_lm_fp8, dfly.d_lm_sc, elems, e->stream);
-                        cudaStreamSynchronize(e->stream);
-                        dfly.lm_fp8_n = head.N;
-                        tot_bytes += elems + sc_b;
-                    } else {
-                        if (dfly.d_lm_fp8) { cudaFree(dfly.d_lm_fp8); dfly.d_lm_fp8 = nullptr; }
-                        if (dfly.d_lm_sc)  { cudaFree(dfly.d_lm_sc);  dfly.d_lm_sc  = nullptr; }
+                    if (!built_i4_lm && head.kind == MAT_BF16 && ((hidden_size & 511u) == 0u)) {
+                        const size_t elems = static_cast<size_t>(head.N) * head.K;
+                        const size_t sc_b  = (elems >> 5u) * sizeof(__nv_bfloat16);
+                        if (cudaMalloc(&dfly.d_lm_fp8, elems) == cudaSuccess &&
+                            cudaMalloc(&dfly.d_lm_sc,  sc_b)  == cudaSuccess) {
+                            hy::launch_hy41_quant_bf16_to_fp8_g32(
+                                reinterpret_cast<const __nv_bfloat16*>(head.d_w),
+                                dfly.d_lm_fp8, dfly.d_lm_sc, elems, e->stream);
+                            cudaStreamSynchronize(e->stream);
+                            dfly.lm_fp8_n = head.N;
+                            tot_bytes += elems + sc_b;
+                        } else {
+                            if (dfly.d_lm_fp8) { cudaFree(dfly.d_lm_fp8); dfly.d_lm_fp8 = nullptr; }
+                            if (dfly.d_lm_sc)  { cudaFree(dfly.d_lm_sc);  dfly.d_lm_sc  = nullptr; }
+                        }
                     }
                 }
             }
-        }
 
         /* 5. Optional `confidence_head` (`model.dfly_layers.confidence_head.*` FIRST!) */
         for (const std::string& cp : {dl_pfx + "confidence_head",
@@ -6596,8 +6867,10 @@ struct Hy41Runtime {
         /* 3. 5 Inline Zero-KV MLA + Dense MLP Layers sharing target DSA KV/topk `{25,29,33,37,41}` */
         const uint32_t kv_stride = hy::kIdxTopK + W;
         const float* const dfly_fn_w = dfly.d_final_norm ? dfly.d_final_norm : e->d_final_norm;
-        bool dfly_in_norm_ready = false;
+        bool dfly_in_norm_ready    = false;
+        bool dfly_in_i8_ready      = false;
         bool dfly_final_norm_ready = false;
+        bool dfly_final_i8_ready   = false;
         for (uint32_t dl = 0u; dl < dfly.num_layers; ++dl) {
             const DflyLayer& DL = dfly.layers[dl];
             const uint32_t   tl = dfly.target_layers[dl];
@@ -6610,13 +6883,20 @@ struct Hy41Runtime {
             bool blk_kv_done      = false;
 
             if (DL.qkvl_i4.valid()) {
-                if (!dfly_in_norm_ready) {
-                    k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(dfly.d_h, DL.d_in_norm, dfly.d_xnorm, W, D, rms_eps, 0u);
+                bool qkvl_i8_done = dfly_in_i8_ready;
+                if (!dfly_in_norm_ready && !qkvl_i8_done) {
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(W), dim3(256u), 0, true,
+                        bloodengine::spark::hy41_rt::k_hy41rt_rmsnorm_quant_i8_sum_pdl,
+                        dfly.d_h, DL.d_in_norm, static_cast<float*>(nullptr),
+                        dfly.i4_sc.d_x_i8, dfly.i4_sc.d_x_sc, dfly.i4_sc.d_x_sum, W, D, rms_eps);
                     e->cur_launches++;
+                    qkvl_i8_done = true;
                 }
                 dfly_in_norm_ready = false;
+                dfly_in_i8_ready   = false;
                 e->cur_launches += hy::launch_hy41_int4g32_linear(
-                    dfly.d_xnorm, DL.qkvl_i4, dfly.d_qkvl, dfly.i4_sc, W, e->stream);
+                    dfly.d_xnorm, DL.qkvl_i4, dfly.d_qkvl, dfly.i4_sc, W, e->stream, qkvl_i8_done);
                 hy::k_hy41_split_qkvl_norm_rope_cache<<<W, 256, 0, e->stream>>>(
                     dfly.d_qkvl, DL.d_q_a_norm, DL.d_kv_a_norm, d_inv_freq_dsa, dfly.d_q_a,
                     dfly.d_blk_ckv_scratch, nullptr, dfly.d_blk_kpe_scratch, nullptr,
@@ -6742,9 +7022,10 @@ struct Hy41Runtime {
                 run_linear(e, DL.o_proj, dfly.d_attn_out, dfly.d_branch, W, true);
             }
 
-            /* Wave 10E: 1-Launch Fused BF16-wire RoCE AllReduce + post_proj_norm + ResidualAdd + post_attn_norm! */
+            /* Wave 10E / 18G: 1-Launch Fused post_proj_norm + ResidualAdd + post_attn_norm (+ INT8-g32 Quant!) */
             const bool fuse_o_next = (DL.gu_i4.valid() && DL.dn_i4.valid());
             bool mlp_norm_ready = false;
+            bool mlp_i8_ready   = false;
             if (e->roce && tp_ws > 1u) {
                 if (!check_roce_rc(e, be_roce_allreduce_f32_bf16wire_resnorm(
                         e->roce, dfly.d_branch, dfly.d_h, DL.d_post_proj_norm,
@@ -6757,28 +7038,55 @@ struct Hy41Runtime {
                 mlp_norm_ready = fuse_o_next;
             } else {
                 if (!frontier_allreduce_f32(e, dfly.d_branch, static_cast<size_t>(W) * D, "hy41_dfly_o_ar")) return false;
-                if (DL.d_post_proj_norm) {
-                    k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(dfly.d_branch, DL.d_post_proj_norm, dfly.d_branch, W, D, rms_eps, 0u);
+                if (fuse_o_next) {
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(W), dim3(256u), 0, true,
+                        bloodengine::spark::hy41_rt::k_hy41rt_res_rmsnorm_quant_i8_sum_pdl,
+                        dfly.d_h, dfly.d_branch, DL.d_post_proj_norm, DL.d_post_attn_norm,
+                        static_cast<float*>(nullptr),
+                        dfly.i4_sc.d_x_i8, dfly.i4_sc.d_x_sc, dfly.i4_sc.d_x_sum, W, D, rms_eps);
+                    e->cur_launches++;
+                    mlp_norm_ready = true;
+                    mlp_i8_ready   = true;
+                } else {
+                    if (DL.d_post_proj_norm) {
+                        k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(dfly.d_branch, DL.d_post_proj_norm, dfly.d_branch, W, D, rms_eps, 0u);
+                        e->cur_launches++;
+                    }
+                    k_eng_add_f32<<<static_cast<unsigned>((static_cast<size_t>(W) * D + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                        dfly.d_h, dfly.d_branch, static_cast<size_t>(W) * D);
                     e->cur_launches++;
                 }
-                k_eng_add_f32<<<static_cast<unsigned>((static_cast<size_t>(W) * D + 255ULL) / 256ULL), 256, 0, e->stream>>>(
-                    dfly.d_h, dfly.d_branch, static_cast<size_t>(W) * D);
-                e->cur_launches++;
             }
 
-            /* Dense MLP (Wave 6B INT4-g32 DP4A vs DP4A Affine vs generic) */
+            /* Dense MLP (Wave 6B / 18G Fused INT4-g32 DP4A vs DP4A Affine vs generic) */
             if (DL.gu_i4.valid() && DL.dn_i4.valid()) {
-                if (!mlp_norm_ready) {
-                    k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(dfly.d_h, DL.d_post_attn_norm, dfly.d_xnorm, W, D, rms_eps, 0u);
+                if (!mlp_norm_ready && !mlp_i8_ready) {
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(W), dim3(256u), 0, true,
+                        bloodengine::spark::hy41_rt::k_hy41rt_rmsnorm_quant_i8_sum_pdl,
+                        dfly.d_h, DL.d_post_attn_norm, static_cast<float*>(nullptr),
+                        dfly.i4_sc.d_x_i8, dfly.i4_sc.d_x_sc, dfly.i4_sc.d_x_sum, W, D, rms_eps);
                     e->cur_launches++;
+                    mlp_i8_ready = true;
                 }
                 e->cur_launches += hy::launch_hy41_int4g32_linear(
-                    dfly.d_xnorm, DL.gu_i4, dfly.d_mlp_gu, dfly.i4_sc, W, e->stream);
-                hy::k_hy41_swiglu_interleaved_rows<<<dim3((DL.inter_loc + 255u) / 256u, W), 256, 0, e->stream>>>(
-                    dfly.d_mlp_gu, dfly.d_mlp_act, W, DL.inter_loc);
-                e->cur_launches++;
-                e->cur_launches += hy::launch_hy41_int4g32_linear(
-                    dfly.d_mlp_act, DL.dn_i4, dfly.d_branch, dfly.i4_sc, W, e->stream);
+                    dfly.d_xnorm, DL.gu_i4, dfly.d_mlp_gu, dfly.i4_sc, W, e->stream, mlp_i8_ready);
+                if ((DL.inter_loc & 31u) == 0u) {
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(W), dim3(256u), 0, true,
+                        bloodengine::spark::hy41_rt::k_hy41rt_swiglu_interleaved_quant_i8_sum_pdl,
+                        dfly.d_mlp_gu, dfly.i4_sc.d_x_i8, dfly.i4_sc.d_x_sc, dfly.i4_sc.d_x_sum, W, DL.inter_loc);
+                    e->cur_launches++;
+                    e->cur_launches += hy::launch_hy41_int4g32_linear(
+                        dfly.d_mlp_act, DL.dn_i4, dfly.d_branch, dfly.i4_sc, W, e->stream, true);
+                } else {
+                    hy::k_hy41_swiglu_interleaved_rows<<<dim3((DL.inter_loc + 255u) / 256u, W), 256, 0, e->stream>>>(
+                        dfly.d_mlp_gu, dfly.d_mlp_act, W, DL.inter_loc);
+                    e->cur_launches++;
+                    e->cur_launches += hy::launch_hy41_int4g32_linear(
+                        dfly.d_mlp_act, DL.dn_i4, dfly.d_branch, dfly.i4_sc, W, e->stream);
+                }
             } else if (e->d_xq8 && e->d_act_q8 && (D <= e->xq8_max_k) &&
                        (DL.inter_loc <= e->act_q8_max_k) && gu_dp4a_ok(DL.gate_proj, DL.up_proj)) {
                 const bool dn_dp4a = dp4a_affine_ok(DL.down_proj) && !DL.down_proj.d_bias;
@@ -6833,13 +7141,39 @@ struct Hy41Runtime {
                 else         dfly_in_norm_ready = (next_nw != nullptr);
             } else {
                 if (!frontier_allreduce_f32(e, dfly.d_branch, static_cast<size_t>(W) * D, "hy41_dfly_down_ar")) return false;
-                if (DL.d_post_mlp_norm) {
-                    k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(dfly.d_branch, DL.d_post_mlp_norm, dfly.d_branch, W, D, rms_eps, 0u);
+                const bool last_dl = (dl + 1u == dfly.num_layers);
+                if (!last_dl && dfly.layers[dl + 1u].qkvl_i4.valid()) {
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(W), dim3(256u), 0, true,
+                        bloodengine::spark::hy41_rt::k_hy41rt_res_rmsnorm_quant_i8_sum_pdl,
+                        dfly.d_h, dfly.d_branch, DL.d_post_mlp_norm, dfly.layers[dl + 1u].d_in_norm,
+                        static_cast<float*>(nullptr),
+                        dfly.i4_sc.d_x_i8, dfly.i4_sc.d_x_sc, dfly.i4_sc.d_x_sum, W, D, rms_eps);
+                    e->cur_launches++;
+                    dfly_in_norm_ready = true;
+                    dfly_in_i8_ready   = true;
+                } else if (last_dl) {
+                    const BeMatrix& head_chk = e->tie_embeddings ? e->embed_tokens : e->lm_head;
+                    const bool want_lm_i8 = dfly.has_lc && dfly.lm_head_i4.valid() && dfly.lm_head_i4.N == head_chk.N;
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(W), dim3(256u), 0, true,
+                        bloodengine::spark::hy41_rt::k_hy41rt_res_rmsnorm_quant_i8_sum_pdl,
+                        dfly.d_h, dfly.d_branch, DL.d_post_mlp_norm, dfly_fn_w,
+                        dfly.d_h_norm,
+                        want_lm_i8 ? dfly.i4_sc.d_x_i8 : static_cast<int8_t*>(nullptr),
+                        dfly.i4_sc.d_x_sc, dfly.i4_sc.d_x_sum, W, D, rms_eps);
+                    e->cur_launches++;
+                    dfly_final_norm_ready = true;
+                    dfly_final_i8_ready   = want_lm_i8;
+                } else {
+                    if (DL.d_post_mlp_norm) {
+                        k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(dfly.d_branch, DL.d_post_mlp_norm, dfly.d_branch, W, D, rms_eps, 0u);
+                        e->cur_launches++;
+                    }
+                    k_eng_add_f32<<<static_cast<unsigned>((static_cast<size_t>(W) * D + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                        dfly.d_h, dfly.d_branch, static_cast<size_t>(W) * D);
                     e->cur_launches++;
                 }
-                k_eng_add_f32<<<static_cast<unsigned>((static_cast<size_t>(W) * D + 255ULL) / 256ULL), 256, 0, e->stream>>>(
-                    dfly.d_h, dfly.d_branch, static_cast<size_t>(W) * D);
-                e->cur_launches++;
             }
         }
 
@@ -6868,7 +7202,7 @@ struct Hy41Runtime {
         const uint32_t v_loc = head.N;
         if (dfly.lm_head_i4.valid() && dfly.lm_head_i4.N == v_loc) {
             e->cur_launches += hy::launch_hy41_int4g32_linear(
-                dfly.d_h_norm, dfly.lm_head_i4, e->d_logits, dfly.i4_sc, W, e->stream);
+                dfly.d_h_norm, dfly.lm_head_i4, e->d_logits, dfly.i4_sc, W, e->stream, dfly_final_i8_ready);
         } else if (dfly.d_lm_fp8 != nullptr && dfly.lm_fp8_n == v_loc && W <= 8u) {
             hy::launch_hy41_gemv_fp8_g32_m8(
                 dfly.d_h_norm, dfly.d_lm_fp8, dfly.d_lm_sc, e->d_logits, W, v_loc, D, e->stream);
@@ -6882,24 +7216,32 @@ struct Hy41Runtime {
         const bool use_fp8_lc = (dfly.d_lc_gate_fp8 != nullptr && dfly.d_lc_up_fp8 != nullptr);
         const bool sharded_lm = (e->lm_head_sharded_b16 && e->roce && tp_ws > 1u);
 
-        k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(dfly.d_h_norm, dfly.d_lc_hnorm, dfly.d_lc_h_normed, W, D, rms_eps, 0u);
-        e->cur_launches++;
         if (use_i4_lc) {
+            bloodengine::cuda_math::be_launch_pdl(
+                e->stream, dim3(W), dim3(256u), 0, true,
+                bloodengine::spark::hy41_rt::k_hy41rt_rmsnorm_quant_i8_sum_pdl,
+                dfly.d_h_norm, dfly.d_lc_hnorm, static_cast<float*>(nullptr),
+                dfly.i4_sc.d_x_i8, dfly.i4_sc.d_x_sc, dfly.i4_sc.d_x_sum, W, D, rms_eps);
+            e->cur_launches++;
             e->cur_launches += hy::launch_hy41_int4g32_linear(
-                dfly.d_lc_h_normed, dfly.lc_gu_h_i4, dfly.d_lc_h_gu, dfly.i4_sc, W, e->stream);
-        } else if (use_fp8_lc) {
-            hy::launch_hy41_dfly_lc_h_proj_fp8(
-                dfly.d_lc_h_normed, dfly.d_lc_gate_fp8, dfly.d_lc_gate_sc,
-                dfly.d_lc_up_fp8, dfly.d_lc_up_sc,
-                dfly.d_lc_h_gate, dfly.d_lc_h_up, W, dfly.lc_inter, D, e->stream);
-            e->cur_launches++;
+                dfly.d_lc_h_normed, dfly.lc_gu_h_i4, dfly.d_lc_h_gu, dfly.i4_sc, W, e->stream, true);
         } else {
-            hy::launch_hy41_dfly_lc_h_proj_bf16(
-                dfly.d_lc_h_normed,
-                reinterpret_cast<const __nv_bfloat16*>(dfly.lc_gate_proj.d_w),
-                reinterpret_cast<const __nv_bfloat16*>(dfly.lc_up_proj.d_w),
-                dfly.d_lc_h_gate, dfly.d_lc_h_up, W, dfly.lc_inter, D, e->stream);
+            k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(dfly.d_h_norm, dfly.d_lc_hnorm, dfly.d_lc_h_normed, W, D, rms_eps, 0u);
             e->cur_launches++;
+            if (use_fp8_lc) {
+                hy::launch_hy41_dfly_lc_h_proj_fp8(
+                    dfly.d_lc_h_normed, dfly.d_lc_gate_fp8, dfly.d_lc_gate_sc,
+                    dfly.d_lc_up_fp8, dfly.d_lc_up_sc,
+                    dfly.d_lc_h_gate, dfly.d_lc_h_up, W, dfly.lc_inter, D, e->stream);
+                e->cur_launches++;
+            } else {
+                hy::launch_hy41_dfly_lc_h_proj_bf16(
+                    dfly.d_lc_h_normed,
+                    reinterpret_cast<const __nv_bfloat16*>(dfly.lc_gate_proj.d_w),
+                    reinterpret_cast<const __nv_bfloat16*>(dfly.lc_up_proj.d_w),
+                    dfly.d_lc_h_gate, dfly.d_lc_h_up, W, dfly.lc_inter, D, e->stream);
+                e->cur_launches++;
+            }
         }
 
         cudaMemcpyAsync(dfly.d_prev_id, dfly.d_ids, sizeof(int32_t), cudaMemcpyDeviceToDevice, e->stream);
@@ -6907,19 +7249,36 @@ struct Hy41Runtime {
         for (uint32_t s = 0u; s < W; ++s) {
             const float* h_slot = dfly.d_h_norm + static_cast<size_t>(s) * D;
             embed_lookup(e, dfly.d_prev_id, dfly.d_prev_emb, 1u);
-            k_eng_rmsnorm_rows<<<1, 256, 0, e->stream>>>(dfly.d_prev_emb, dfly.d_lc_enorm, dfly.d_prev_emb_n, 1u, D, rms_eps, 0u);
-            e->cur_launches++;
 
             if (use_i4_lc) {
-                e->cur_launches += hy::launch_hy41_int4g32_linear(
-                    dfly.d_prev_emb_n, dfly.lc_gu_e_i4, dfly.d_lc_e_gu, dfly.i4_sc, 1u, e->stream);
-                hy::k_hy41_add_swiglu_1d_f32<<<(dfly.lc_inter + 255u) / 256u, 256, 0, e->stream>>>(
-                    dfly.d_lc_e_gu, dfly.d_lc_h_gu + static_cast<size_t>(s) * 2ULL * dfly.lc_inter,
-                    dfly.d_lc_mid, dfly.lc_inter);
+                bloodengine::cuda_math::be_launch_pdl(
+                    e->stream, dim3(1u), dim3(256u), 0, true,
+                    bloodengine::spark::hy41_rt::k_hy41rt_rmsnorm_quant_i8_sum_pdl,
+                    dfly.d_prev_emb, dfly.d_lc_enorm, static_cast<float*>(nullptr),
+                    dfly.i4_sc.d_x_i8, dfly.i4_sc.d_x_sc, dfly.i4_sc.d_x_sum, 1u, D, rms_eps);
                 e->cur_launches++;
                 e->cur_launches += hy::launch_hy41_int4g32_linear(
-                    dfly.d_lc_mid, dfly.lc_down_i4, dfly.d_lc_feat, dfly.i4_sc, 1u, e->stream);
+                    dfly.d_prev_emb_n, dfly.lc_gu_e_i4, dfly.d_lc_e_gu, dfly.i4_sc, 1u, e->stream, true);
+                if ((dfly.lc_inter & 31u) == 0u) {
+                    bloodengine::cuda_math::be_launch_pdl(
+                        e->stream, dim3(1u), dim3(256u), 0, true,
+                        bloodengine::spark::hy41_rt::k_hy41rt_add_swiglu_quant_i8_sum_pdl,
+                        dfly.d_lc_e_gu, dfly.d_lc_h_gu + static_cast<size_t>(s) * 2ULL * dfly.lc_inter,
+                        dfly.i4_sc.d_x_i8, dfly.i4_sc.d_x_sc, dfly.i4_sc.d_x_sum, dfly.lc_inter);
+                    e->cur_launches++;
+                    e->cur_launches += hy::launch_hy41_int4g32_linear(
+                        dfly.d_lc_mid, dfly.lc_down_i4, dfly.d_lc_feat, dfly.i4_sc, 1u, e->stream, true);
+                } else {
+                    hy::k_hy41_add_swiglu_1d_f32<<<(dfly.lc_inter + 255u) / 256u, 256, 0, e->stream>>>(
+                        dfly.d_lc_e_gu, dfly.d_lc_h_gu + static_cast<size_t>(s) * 2ULL * dfly.lc_inter,
+                        dfly.d_lc_mid, dfly.lc_inter);
+                    e->cur_launches++;
+                    e->cur_launches += hy::launch_hy41_int4g32_linear(
+                        dfly.d_lc_mid, dfly.lc_down_i4, dfly.d_lc_feat, dfly.i4_sc, 1u, e->stream);
+                }
             } else {
+                k_eng_rmsnorm_rows<<<1, 256, 0, e->stream>>>(dfly.d_prev_emb, dfly.d_lc_enorm, dfly.d_prev_emb_n, 1u, D, rms_eps, 0u);
+                e->cur_launches++;
                 if (use_fp8_lc) {
                     hy::launch_hy41_dfly_lc_e_add_swiglu_fp8(
                         dfly.d_prev_emb_n, dfly.d_lc_gate_fp8, dfly.d_lc_gate_sc,
@@ -7121,12 +7480,12 @@ struct Hy41Runtime {
             }
             e->prof_mark(be_engine::PB_NONE);
 
-            cudaMemcpyAsync(dfly.h_draft_out_pin, dfly.d_draft_out, static_cast<size_t>(W) * sizeof(int32_t),
+            /* Single coalesced 64B D2H DMA returning both draft_ids[0..W-1] and conf_p[0..W-1]! */
+            const size_t d2h_bytes = run_conf
+                ? ((8ULL + static_cast<size_t>(W)) * sizeof(int32_t))
+                : (static_cast<size_t>(W) * sizeof(int32_t));
+            cudaMemcpyAsync(dfly.h_draft_out_pin, dfly.d_draft_out, d2h_bytes,
                             cudaMemcpyDeviceToHost, e->stream);
-            if (run_conf) {
-                cudaMemcpyAsync(dfly.h_conf_pin, dfly.d_conf_p, static_cast<size_t>(W) * sizeof(float),
-                                cudaMemcpyDeviceToHost, e->stream);
-            }
             cudaStreamSynchronize(e->stream);
             e->prof_flush_synced();
 
@@ -7329,9 +7688,9 @@ struct Hy41Runtime {
         freep(dfly.d_lc_h_gate); freep(dfly.d_lc_h_up); freep(dfly.d_prev_emb_n);
         freep(dfly.d_lc_bound); freep(dfly.d_lc_cta_val); freep(dfly.d_lc_cta_idx);
         freep(dfly.d_draft_out);
+        dfly.d_conf_p = nullptr;
         if (dfly.h_draft_out_pin) { cudaFreeHost(dfly.h_draft_out_pin); dfly.h_draft_out_pin = nullptr; }
-        if (dfly.h_conf_pin)      { cudaFreeHost(dfly.h_conf_pin);      dfly.h_conf_pin      = nullptr; }
-        freep(dfly.d_conf_p);
+        dfly.h_conf_pin = nullptr;
         dfly.loaded = false; dfly.has_fusion = false; dfly.fuse012 = false;
         dfly.has_lc = false; dfly.has_conf = false; dfly.num_layers = 0u;
     }
