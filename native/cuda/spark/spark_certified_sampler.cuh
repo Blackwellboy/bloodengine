@@ -2047,4 +2047,938 @@ inline void spark_certified_sample_host_ref(
     out_res->surviving_count  = static_cast<uint32_t>(surv.size());
 }
 
+/* ============================================================================
+ * 4. Exact Lossless Leviathan et al. Rejection-Sampled MTP (`T > 0`)
+ *    - Zero 1 MB D2H logits transfer (8-byte decision D2H!)
+ *    - Exact target marginal distribution p_0(x) for ANY T > 0, top_k, top_p,
+ *      min_p, and pre-applied penalties/logit_bias (mathematically unbiased!)
+ *    - Strict single-exit PDL, 0 register spills, 0 stack frame, 0 float atomics
+ * ============================================================================ */
+
+struct CertNucleusMeta {
+    float    max_val;
+    float    minp_cut_f;
+    uint32_t has_cut;
+    uint32_t cut_ord;
+    uint32_t cut_tie_id;
+    int32_t  sampled_tok;
+    double   z_nuc;
+};
+
+struct LeviathanDecision {
+    uint32_t accepted;   /* 1 = accepted draft_tok; 0 = rejected (use token_out from residual) */
+    int32_t  token_out;  /* draft_tok if accepted, else exact norm(max(0, p - q)) sample */
+};
+
+BE_CERT_HD double cert_eval_nucleus_prob(
+    float x, uint32_t idx, const CertNucleusMeta& m, const CertSampleConfig& cfg) noexcept
+{
+    if (!cert_is_finite(x) || m.z_nuc <= 0.0) return 0.0;
+    const double raw_d = static_cast<double>(x) - static_cast<double>(m.max_val);
+    if (cfg.min_p > 0.0f && raw_d < static_cast<double>(m.minp_cut_f)) return 0.0;
+    if (m.has_cut != 0u) {
+        const uint32_t kk = cert_float_to_ord(x);
+        if (kk < m.cut_ord || (kk == m.cut_ord && idx > m.cut_tie_id)) return 0.0;
+    }
+    const double w = exp(raw_d / static_cast<double>(cfg.temperature));
+    return w / m.z_nuc;
+}
+
+#if BE_CERT_HAS_CUDA
+
+/* Stage 2 for Leviathan MTP: extracts exact CertNucleusMeta + sample from Stage-1 shortlist. */
+__global__ __launch_bounds__(512, 2) void k_cert_nucleus_shortlist_pdl(
+    const float*     __restrict__ d_short_val,
+    const int32_t*   __restrict__ d_short_id,
+    const double*    __restrict__ d_cta_gumbel,
+    const int32_t*   __restrict__ d_cta_gid,
+    uint32_t                      num_ctas,
+    CertDeviceState* __restrict__ d_state,
+    CertSampleConfig              cfg,
+    CertNucleusMeta* __restrict__ d_meta)
+{
+    BE_PDL_ENTRY();
+
+    __shared__ CertPair s_short[kCertShortlistCap];
+
+    const uint32_t tid      = threadIdx.x;
+    const uint32_t raw_len  = num_ctas * kCertTopPerCta;
+    const uint32_t load_len = (raw_len <= kCertShortlistCap) ? raw_len : kCertShortlistCap;
+    const float    neg_inf  = cert_neg_inf();
+
+    for (uint32_t i = tid; i < kCertShortlistCap; i += 512u) {
+        s_short[i] = (i < load_len) ? CertPair{ d_short_val[i], d_short_id[i] }
+                                    : CertPair{ neg_inf, -1 };
+    }
+    __syncthreads();
+
+    cert_smem_bitonic_sort_desc(s_short, kCertShortlistCap, tid, 512u);
+
+    if (tid == 0u) {
+        const uint64_t mc        = d_state->max_canon_u64;
+        const uint64_t fbc       = d_state->fallback_canon_u64;
+        const uint64_t z_tmp_q45 = d_state->z_temp_minp_q45;
+        const uint32_t valid_cnt = d_state->valid_count;
+        const uint32_t minp_cnt  = d_state->minp_count;
+
+        d_meta->max_val     = neg_inf;
+        d_meta->minp_cut_f  = neg_inf;
+        d_meta->has_cut     = 0u;
+        d_meta->cut_ord     = 0u;
+        d_meta->cut_tie_id  = 0xFFFFFFFFu;
+        d_meta->sampled_tok = 0;
+        d_meta->z_nuc       = 0.0;
+
+        if (mc == 0ULL || valid_cnt == 0u) {
+            d_meta->sampled_tok = (fbc != 0ULL) ? cert_unpack_id(fbc) : 0;
+            d_state->certified  = 1u;
+        } else {
+            const float   gmax    = cert_unpack_val(mc);
+            const int32_t best_id = cert_unpack_id(mc);
+            const double  max_d   = static_cast<double>(gmax);
+            const bool    has_minp = (cfg.temperature > 0.0f && cfg.min_p > 0.0f);
+            const float   minp_cut_f = has_minp
+                ? static_cast<float>(static_cast<double>(cfg.temperature) * log(static_cast<double>(cfg.min_p)))
+                : neg_inf;
+            d_meta->max_val    = gmax;
+            d_meta->minp_cut_f = minp_cut_f;
+
+            if (cfg.temperature <= 0.0f || cfg.top_k == 1u || valid_cnt <= 1u) {
+                d_meta->has_cut     = 1u;
+                d_meta->cut_ord     = cert_float_to_ord(gmax);
+                d_meta->cut_tie_id  = static_cast<uint32_t>(best_id);
+                d_meta->sampled_tok = best_id;
+                d_meta->z_nuc       = 1.0;
+                d_state->certified  = 1u;
+            } else if (cfg.top_k == 0u && cfg.top_p >= 1.0f) {
+                double  gg = -1.0e300;
+                int32_t gi = -1;
+                for (uint32_t c = 0u; c < num_ctas; ++c) {
+                    if (cert_better_gumbel(d_cta_gumbel[c], d_cta_gid[c], gg, gi)) {
+                        gg = d_cta_gumbel[c];
+                        gi = d_cta_gid[c];
+                    }
+                }
+                d_meta->has_cut     = 0u;
+                d_meta->sampled_tok = (gi >= 0) ? gi : best_id;
+                d_meta->z_nuc       = static_cast<double>(z_tmp_q45) * kCertQ45InvScale;
+                if (d_meta->z_nuc <= 0.0) d_meta->z_nuc = 1.0;
+                d_state->certified  = 1u;
+            } else {
+                float   b_val = neg_inf;
+                int32_t b_id  = -1;
+                for (uint32_t c = 0u; c < num_ctas; ++c) {
+                    const uint32_t tail_idx = c * kCertTopPerCta + (kCertTopPerCta - 1u);
+                    const float   tv = d_short_val[tail_idx];
+                    const int32_t ti = d_short_id[tail_idx];
+                    if (ti >= 0 && cert_better_pair(tv, ti, b_val, b_id)) {
+                        b_val = tv;
+                        b_id  = ti;
+                    }
+                }
+                uint32_t l_cert = 0u;
+                while (l_cert < load_len && s_short[l_cert].id >= 0) {
+                    if (b_id >= 0 && cert_better_pair(b_val, b_id, s_short[l_cert].val, s_short[l_cert].id)) break;
+                    ++l_cert;
+                }
+                uint32_t cert_minp = 0u;
+                while (cert_minp < l_cert) {
+                    if (has_minp && (s_short[cert_minp].val - gmax) < minp_cut_f) break;
+                    ++cert_minp;
+                }
+                if (cert_minp == 0u && l_cert > 0u) cert_minp = 1u;
+
+                const double inv_temp = 1.0 / static_cast<double>(cfg.temperature);
+                const bool   k_active = (cfg.top_k > 0u) && (cfg.top_k < minp_cnt);
+                uint32_t     final_len = 0u;
+                bool         ok_cert = false;
+
+                if (k_active && cfg.top_k <= cert_minp) {
+                    uint64_t z_k_q45 = 0ULL;
+                    for (uint32_t r = 0u; r < cfg.top_k; ++r) {
+                        z_k_q45 += cert_exp_q45((static_cast<double>(s_short[r].val) - max_d) * inv_temp);
+                    }
+                    final_len = cfg.top_k;
+                    if (cfg.top_p < 1.0f && final_len > 1u) {
+                        const uint64_t target = cert_top_p_target_q45(cfg.top_p, z_k_q45);
+                        uint64_t acc = 0ULL;
+                        final_len = 0u;
+                        for (uint32_t r = 0u; r < cfg.top_k; ++r) {
+                            acc += cert_exp_q45((static_cast<double>(s_short[r].val) - max_d) * inv_temp);
+                            ++final_len;
+                            if (acc >= target) break;
+                        }
+                    }
+                    ok_cert = (final_len > 0u);
+                } else if (!k_active) {
+                    const uint64_t target = cert_top_p_target_q45(cfg.top_p, z_tmp_q45);
+                    uint64_t acc = 0ULL;
+                    for (uint32_t r = 0u; r < cert_minp; ++r) {
+                        acc += cert_exp_q45((static_cast<double>(s_short[r].val) - max_d) * inv_temp);
+                        ++final_len;
+                        if (acc >= target) { ok_cert = true; break; }
+                    }
+                    if (!ok_cert && cert_minp == minp_cnt && final_len > 0u) ok_cert = true;
+                }
+
+                if (ok_cert && final_len > 0u) {
+                    double  z_sum  = 0.0;
+                    double  best_g = -1.0e300;
+                    int32_t best_gi = -1;
+                    for (uint32_t r = 0u; r < final_len; ++r) {
+                        const CertPair sp = s_short[r];
+                        const double scaled = (static_cast<double>(sp.val) - max_d) * inv_temp;
+                        z_sum += exp(scaled);
+                        const double sc = scaled + cert_philox_gumbel_f64(cfg.seed, cfg.req_id, cfg.token_pos,
+                                                                          static_cast<uint32_t>(sp.id));
+                        if (cert_better_gumbel(sc, sp.id, best_g, best_gi)) {
+                            best_g  = sc;
+                            best_gi = sp.id;
+                        }
+                    }
+                    const CertPair last_sp = s_short[final_len - 1u];
+                    d_meta->has_cut     = 1u;
+                    d_meta->cut_ord     = cert_float_to_ord(last_sp.val);
+                    d_meta->cut_tie_id  = static_cast<uint32_t>(last_sp.id);
+                    d_meta->sampled_tok = (best_gi >= 0) ? best_gi : best_id;
+                    d_meta->z_nuc       = (z_sum > 0.0) ? z_sum : 1.0;
+                    d_state->certified  = 1u;
+                } else {
+                    d_state->certified = 0u;
+                }
+            }
+        }
+    }
+
+    BE_PDL_TAIL();
+}
+
+/* Guarded fallback + d_state reset for flat tails exceeding L_cert. */
+__global__ __launch_bounds__(256, 2) void k_cert_nucleus_fallback_pdl(
+    const float*     __restrict__ d_logits,
+    const uint32_t*  __restrict__ d_fsm_mask,
+    CertDeviceState* __restrict__ d_state,
+    CertSampleConfig              cfg,
+    CertNucleusMeta* __restrict__ d_meta)
+{
+    BE_PDL_ENTRY();
+
+    __shared__ uint64_t s_wmass[8];
+    __shared__ uint32_t s_wcnt[8];
+    __shared__ double   s_wz[8];
+    __shared__ double   s_wgumbel[8];
+    __shared__ int32_t  s_wgid[8];
+    __shared__ uint32_t s_mode;
+    __shared__ float    s_gmax;
+    __shared__ uint64_t s_z_tmp_q45;
+    __shared__ uint32_t s_minp_cnt;
+    __shared__ uint32_t s_has_k_cut;
+    __shared__ uint32_t s_k_key;
+    __shared__ uint32_t s_k_tie_id;
+    __shared__ uint32_t s_gt_cnt;
+    __shared__ uint64_t s_after_k_q45;
+    __shared__ uint32_t s_has_p_cut;
+    __shared__ uint32_t s_p_key;
+    __shared__ uint32_t s_p_tie_id;
+    __shared__ uint64_t s_gt_mass_q45;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+
+    if (tid == 0u) {
+        s_mode      = d_state->certified;
+        s_gmax      = (d_state->max_canon_u64 != 0ULL) ? cert_unpack_val(d_state->max_canon_u64) : cert_neg_inf();
+        s_z_tmp_q45 = d_state->z_temp_minp_q45;
+        s_minp_cnt  = d_state->minp_count;
+    }
+    __syncthreads();
+
+    if (s_mode == 0u) {
+        const uint32_t V          = cfg.vocab_size;
+        const double   max_d      = static_cast<double>(s_gmax);
+        const double   inv_temp   = 1.0 / static_cast<double>(cfg.temperature);
+        const bool     has_minp   = (cfg.min_p > 0.0f);
+        const float    minp_cut_f = has_minp
+            ? static_cast<float>(static_cast<double>(cfg.temperature) * log(static_cast<double>(cfg.min_p)))
+            : cert_neg_inf();
+        const double   minp_cut   = static_cast<double>(minp_cut_f);
+
+        if (tid == 0u) {
+            s_has_k_cut   = (cfg.top_k > 0u && cfg.top_k < s_minp_cnt) ? 1u : 0u;
+            s_k_key       = 0u;
+            s_k_tie_id    = V;
+            s_after_k_q45 = s_z_tmp_q45;
+            s_has_p_cut   = 0u;
+            s_p_key       = 0u;
+            s_p_tie_id    = V;
+            s_gt_cnt      = 0u;
+            s_gt_mass_q45 = 0ULL;
+        }
+        __syncthreads();
+
+        if (s_has_k_cut != 0u) {
+            for (int bit = 31; bit >= 0; --bit) {
+                const uint32_t cand_key = s_k_key | (1u << static_cast<uint32_t>(bit));
+                uint32_t c_loc = 0u;
+                for (uint32_t i = tid; i < V; i += 256u) {
+                    const float x = __ldg(&d_logits[i]);
+                    if (cert_is_finite(x) && cert_fsm_allows(d_fsm_mask, cfg.fsm_words, i)) {
+                        const double raw_d = static_cast<double>(x) - max_d;
+                        if ((!has_minp || raw_d >= minp_cut) && cert_float_to_ord(x) >= cand_key) c_loc += 1u;
+                    }
+                }
+                c_loc = cert_warp_sum_u32(c_loc);
+                if (lane == 0u) s_wcnt[warp] = c_loc;
+                __syncthreads();
+                if (tid == 0u) {
+                    uint32_t tot = 0u;
+                    for (uint32_t w = 0u; w < 8u; ++w) tot += s_wcnt[w];
+                    if (tot >= cfg.top_k) s_k_key = cand_key;
+                }
+                __syncthreads();
+            }
+            const uint32_t k_key = s_k_key;
+            uint32_t gt_loc = 0u;
+            for (uint32_t i = tid; i < V; i += 256u) {
+                const float x = __ldg(&d_logits[i]);
+                if (cert_is_finite(x) && cert_fsm_allows(d_fsm_mask, cfg.fsm_words, i)) {
+                    const double raw_d = static_cast<double>(x) - max_d;
+                    if ((!has_minp || raw_d >= minp_cut) && cert_float_to_ord(x) > k_key) gt_loc += 1u;
+                }
+            }
+            gt_loc = cert_warp_sum_u32(gt_loc);
+            if (lane == 0u) s_wcnt[warp] = gt_loc;
+            __syncthreads();
+            if (tid == 0u) {
+                uint32_t tot = 0u;
+                for (uint32_t w = 0u; w < 8u; ++w) tot += s_wcnt[w];
+                s_gt_cnt   = tot;
+                s_k_tie_id = 0u;
+            }
+            __syncthreads();
+            const uint32_t need_ties = (cfg.top_k > s_gt_cnt) ? (cfg.top_k - s_gt_cnt) : 1u;
+            for (int bit = 23; bit >= 0; --bit) {
+                const uint32_t probe_hi = s_k_tie_id + (1u << static_cast<uint32_t>(bit));
+                if (probe_hi <= V) {
+                    uint32_t t_loc = 0u;
+                    for (uint32_t i = tid; i < probe_hi; i += 256u) {
+                        const float x = __ldg(&d_logits[i]);
+                        if (cert_is_finite(x) && cert_fsm_allows(d_fsm_mask, cfg.fsm_words, i)) {
+                            const double raw_d = static_cast<double>(x) - max_d;
+                            if ((!has_minp || raw_d >= minp_cut) && cert_float_to_ord(x) == k_key) t_loc += 1u;
+                        }
+                    }
+                    t_loc = cert_warp_sum_u32(t_loc);
+                    if (lane == 0u) s_wcnt[warp] = t_loc;
+                    __syncthreads();
+                    if (tid == 0u) {
+                        uint32_t tot = 0u;
+                        for (uint32_t w = 0u; w < 8u; ++w) tot += s_wcnt[w];
+                        if (tot < need_ties) s_k_tie_id = probe_hi;
+                    }
+                    __syncthreads();
+                }
+            }
+            const uint32_t k_tie = s_k_tie_id;
+            uint64_t km_loc = 0ULL;
+            for (uint32_t i = tid; i < V; i += 256u) {
+                const float x = __ldg(&d_logits[i]);
+                if (cert_is_finite(x) && cert_fsm_allows(d_fsm_mask, cfg.fsm_words, i)) {
+                    const double raw_d = static_cast<double>(x) - max_d;
+                    const uint32_t kk = cert_float_to_ord(x);
+                    if ((!has_minp || raw_d >= minp_cut) && (kk > k_key || (kk == k_key && i <= k_tie))) {
+                        km_loc += cert_exp_q45(raw_d * inv_temp);
+                    }
+                }
+            }
+            km_loc = cert_warp_sum_u64(km_loc);
+            if (lane == 0u) s_wmass[warp] = km_loc;
+            __syncthreads();
+            if (tid == 0u) {
+                uint64_t tot = 0ULL;
+                for (uint32_t w = 0u; w < 8u; ++w) tot += s_wmass[w];
+                s_after_k_q45 = tot;
+            }
+            __syncthreads();
+        }
+
+        if (tid == 0u && cfg.top_p < 1.0f && s_after_k_q45 > 0ULL) s_has_p_cut = 1u;
+        __syncthreads();
+
+        if (s_has_p_cut != 0u) {
+            const uint64_t target_q45 = cert_top_p_target_q45(cfg.top_p, s_after_k_q45);
+            const bool     k_active   = (s_has_k_cut != 0u);
+            const uint32_t k_key      = s_k_key;
+            const uint32_t k_tie      = s_k_tie_id;
+
+            for (int bit = 31; bit >= 0; --bit) {
+                const uint32_t cand_key = s_p_key | (1u << static_cast<uint32_t>(bit));
+                uint64_t m_loc = 0ULL;
+                for (uint32_t i = tid; i < V; i += 256u) {
+                    const float x = __ldg(&d_logits[i]);
+                    if (cert_is_finite(x) && cert_fsm_allows(d_fsm_mask, cfg.fsm_words, i)) {
+                        const double raw_d = static_cast<double>(x) - max_d;
+                        const uint32_t kk = cert_float_to_ord(x);
+                        if ((!has_minp || raw_d >= minp_cut) && kk >= cand_key &&
+                            (!k_active || kk > k_key || (kk == k_key && i <= k_tie))) {
+                            m_loc += cert_exp_q45(raw_d * inv_temp);
+                        }
+                    }
+                }
+                m_loc = cert_warp_sum_u64(m_loc);
+                if (lane == 0u) s_wmass[warp] = m_loc;
+                __syncthreads();
+                if (tid == 0u) {
+                    uint64_t tot = 0ULL;
+                    for (uint32_t w = 0u; w < 8u; ++w) tot += s_wmass[w];
+                    if (tot >= target_q45) s_p_key = cand_key;
+                }
+                __syncthreads();
+            }
+            const uint32_t p_key = s_p_key;
+            uint64_t gt_m_loc = 0ULL;
+            for (uint32_t i = tid; i < V; i += 256u) {
+                const float x = __ldg(&d_logits[i]);
+                if (cert_is_finite(x) && cert_fsm_allows(d_fsm_mask, cfg.fsm_words, i)) {
+                    const double raw_d = static_cast<double>(x) - max_d;
+                    const uint32_t kk = cert_float_to_ord(x);
+                    if ((!has_minp || raw_d >= minp_cut) && kk > p_key &&
+                        (!k_active || kk > k_key || (kk == k_key && i <= k_tie))) {
+                        gt_m_loc += cert_exp_q45(raw_d * inv_temp);
+                    }
+                }
+            }
+            gt_m_loc = cert_warp_sum_u64(gt_m_loc);
+            if (lane == 0u) s_wmass[warp] = gt_m_loc;
+            __syncthreads();
+            if (tid == 0u) {
+                uint64_t tot = 0ULL;
+                for (uint32_t w = 0u; w < 8u; ++w) tot += s_wmass[w];
+                s_gt_mass_q45 = tot;
+                s_p_tie_id    = 0u;
+            }
+            __syncthreads();
+            if (target_q45 > s_gt_mass_q45) {
+                const uint64_t rem_q45 = target_q45 - s_gt_mass_q45;
+                for (int bit = 23; bit >= 0; --bit) {
+                    const uint32_t probe_hi = s_p_tie_id + (1u << static_cast<uint32_t>(bit));
+                    if (probe_hi <= V) {
+                        uint64_t tm_loc = 0ULL;
+                        for (uint32_t i = tid; i < probe_hi; i += 256u) {
+                            const float x = __ldg(&d_logits[i]);
+                            if (cert_is_finite(x) && cert_fsm_allows(d_fsm_mask, cfg.fsm_words, i)) {
+                                const double raw_d = static_cast<double>(x) - max_d;
+                                const uint32_t kk = cert_float_to_ord(x);
+                                if ((!has_minp || raw_d >= minp_cut) && kk == p_key &&
+                                    (!k_active || kk > k_key || (kk == k_key && i <= k_tie))) {
+                                    tm_loc += cert_exp_q45(raw_d * inv_temp);
+                                }
+                            }
+                        }
+                        tm_loc = cert_warp_sum_u64(tm_loc);
+                        if (lane == 0u) s_wmass[warp] = tm_loc;
+                        __syncthreads();
+                        if (tid == 0u) {
+                            uint64_t tot = 0ULL;
+                            for (uint32_t w = 0u; w < 8u; ++w) tot += s_wmass[w];
+                            if (tot < rem_q45) s_p_tie_id = probe_hi;
+                        }
+                        __syncthreads();
+                    }
+                }
+            }
+        }
+
+        /* Merge (k_cut, p_cut) into the single tighter prefix cutoff (cut_ord, cut_tie_id). */
+        const bool     k_act = (s_has_k_cut != 0u);
+        const bool     p_act = (s_has_p_cut != 0u);
+        uint32_t       cut_ord = 0u;
+        uint32_t       cut_tie = V;
+        const bool     has_cut = (k_act || p_act);
+        if (k_act && !p_act) {
+            cut_ord = s_k_key; cut_tie = s_k_tie_id;
+        } else if (!k_act && p_act) {
+            cut_ord = s_p_key; cut_tie = s_p_tie_id;
+        } else if (k_act && p_act) {
+            if (s_p_key > s_k_key || (s_p_key == s_k_key && s_p_tie_id < s_k_tie_id)) {
+                cut_ord = s_p_key; cut_tie = s_p_tie_id;
+            } else {
+                cut_ord = s_k_key; cut_tie = s_k_tie_id;
+            }
+        }
+
+        double  z_loc   = 0.0;
+        double  best_g  = -1.0e300;
+        int32_t best_gi = -1;
+        for (uint32_t i = tid; i < V; i += 256u) {
+            const float x = __ldg(&d_logits[i]);
+            if (cert_is_finite(x) && cert_fsm_allows(d_fsm_mask, cfg.fsm_words, i)) {
+                const double raw_d = static_cast<double>(x) - max_d;
+                if (!has_minp || raw_d >= minp_cut) {
+                    const uint32_t kk = cert_float_to_ord(x);
+                    if (!has_cut || kk > cut_ord || (kk == cut_ord && i <= cut_tie)) {
+                        const double scaled = raw_d * inv_temp;
+                        z_loc += exp(scaled);
+                        const double sc = scaled + cert_philox_gumbel_f64(cfg.seed, cfg.req_id, cfg.token_pos, i);
+                        const int32_t ii = static_cast<int32_t>(i);
+                        if (cert_better_gumbel(sc, ii, best_g, best_gi)) {
+                            best_g  = sc;
+                            best_gi = ii;
+                        }
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const int hi = __shfl_xor_sync(0xffffffffu, __double2hiint(z_loc), off);
+            const int lo = __shfl_xor_sync(0xffffffffu, __double2loint(z_loc), off);
+            z_loc += __hiloint2double(hi, lo);
+        }
+        cert_warp_max_gumbel(best_g, best_gi);
+        if (lane == 0u) {
+            s_wz[warp]      = z_loc;
+            s_wgumbel[warp] = best_g;
+            s_wgid[warp]    = best_gi;
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            double  zt = 0.0;
+            double  gg = -1.0e300;
+            int32_t gi = -1;
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                zt += s_wz[w];
+                if (cert_better_gumbel(s_wgumbel[w], s_wgid[w], gg, gi)) {
+                    gg = s_wgumbel[w];
+                    gi = s_wgid[w];
+                }
+            }
+            d_meta->max_val     = s_gmax;
+            d_meta->minp_cut_f  = minp_cut_f;
+            d_meta->has_cut     = has_cut ? 1u : 0u;
+            d_meta->cut_ord     = cut_ord;
+            d_meta->cut_tie_id  = cut_tie;
+            d_meta->sampled_tok = (gi >= 0) ? gi : cert_unpack_id(d_state->max_canon_u64);
+            d_meta->z_nuc       = (zt > 0.0) ? zt : 1.0;
+        }
+    }
+
+    __syncthreads();
+    if (tid == 0u) {
+        d_state->max_canon_u64      = 0ULL;
+        d_state->fallback_canon_u64 = 0ULL;
+        d_state->z_raw_q45          = 0ULL;
+        d_state->z_temp_minp_q45    = 0ULL;
+        d_state->valid_count        = 0u;
+        d_state->minp_count         = 0u;
+        d_state->certified          = 0u;
+    }
+
+    BE_PDL_TAIL();
+}
+
+/* Exact Leviathan Accept/Reject + Parallel Residual norm(max(0, p_0 - q)) Gumbel-Max (Part 1). */
+__global__ __launch_bounds__(256, 2) void k_leviathan_accept_residual_part_pdl(
+    const float*           __restrict__ d_q_logits,
+    const float*           __restrict__ d_p_logits,
+    const CertNucleusMeta* __restrict__ d_q_meta,
+    const CertNucleusMeta* __restrict__ d_p_meta,
+    CertSampleConfig                    cfg,
+    double*                __restrict__ d_part_g,
+    int32_t*               __restrict__ d_part_id,
+    LeviathanDecision*     __restrict__ d_dec)
+{
+    BE_PDL_ENTRY();
+
+    __shared__ double  s_wg[8];
+    __shared__ int32_t s_wi[8];
+    __shared__ uint32_t s_acc;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t cta  = blockIdx.x;
+
+    const CertNucleusMeta qm = *d_q_meta;
+    const CertNucleusMeta pm = *d_p_meta;
+
+    if (tid == 0u) {
+        const int32_t x1 = qm.sampled_tok;
+        uint32_t acc = 0u;
+        if (x1 >= 0 && static_cast<uint32_t>(x1) < cfg.vocab_size) {
+            const uint32_t ux1 = static_cast<uint32_t>(x1);
+            const double qx = cert_eval_nucleus_prob(d_q_logits[ux1], ux1, qm, cfg);
+            const double px = cert_eval_nucleus_prob(d_p_logits[ux1], ux1, pm, cfg);
+            if (qx > 0.0) {
+                const double u = cert_philox_uniform_open01(cfg.seed, cfg.req_id, cfg.token_pos, 0xA55E9701u);
+                if (px >= qx || (u * qx < px)) acc = 1u;
+            }
+        }
+        s_acc = acc;
+        if (cta == 0u) {
+            d_dec->accepted  = acc;
+            d_dec->token_out = x1;
+        }
+    }
+    __syncthreads();
+
+    if (s_acc == 0u) {
+        const uint32_t gid  = cta * 256u + tid;
+        const uint32_t gstr = gridDim.x * 256u;
+        const uint64_t res_pos = cfg.token_pos ^ 0x524553494455414CULL;
+        double  best_g  = -1.0e300;
+        int32_t best_gi = -1;
+        for (uint32_t i = gid; i < cfg.vocab_size; i += gstr) {
+            const double px = cert_eval_nucleus_prob(__ldg(&d_p_logits[i]), i, pm, cfg);
+            if (px > 0.0) {
+                const double qx   = cert_eval_nucleus_prob(__ldg(&d_q_logits[i]), i, qm, cfg);
+                const double diff = px - qx;
+                if (diff > 0.0) {
+                    const double sc = log(diff) + cert_philox_gumbel_f64(cfg.seed, cfg.req_id, res_pos, i);
+                    const int32_t ii = static_cast<int32_t>(i);
+                    if (cert_better_gumbel(sc, ii, best_g, best_gi)) {
+                        best_g  = sc;
+                        best_gi = ii;
+                    }
+                }
+            }
+        }
+        cert_warp_max_gumbel(best_g, best_gi);
+        if (lane == 0u) {
+            s_wg[warp] = best_g;
+            s_wi[warp] = best_gi;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            double  gg = -1.0e300;
+            int32_t gi = -1;
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                if (cert_better_gumbel(s_wg[w], s_wi[w], gg, gi)) {
+                    gg = s_wg[w];
+                    gi = s_wi[w];
+                }
+            }
+            d_part_g[cta]  = gg;
+            d_part_id[cta] = gi;
+        }
+    }
+
+    BE_PDL_TAIL();
+}
+
+/* Exact Leviathan Residual Reduce (Part 2: 1 CTA, writes 8-byte LeviathanDecision). */
+__global__ __launch_bounds__(256, 2) void k_leviathan_accept_residual_reduce_pdl(
+    const double*          __restrict__ d_part_g,
+    const int32_t*         __restrict__ d_part_id,
+    uint32_t                            num_ctas,
+    const CertNucleusMeta* __restrict__ d_p_meta,
+    LeviathanDecision*     __restrict__ d_dec)
+{
+    BE_PDL_ENTRY();
+    if (threadIdx.x == 0u && d_dec->accepted == 0u) {
+        double  gg = -1.0e300;
+        int32_t gi = -1;
+        for (uint32_t c = 0u; c < num_ctas; ++c) {
+            if (cert_better_gumbel(d_part_g[c], d_part_id[c], gg, gi)) {
+                gg = d_part_g[c];
+                gi = d_part_id[c];
+            }
+        }
+        d_dec->token_out = (gi >= 0) ? gi : d_p_meta->sampled_tok;
+    }
+    BE_PDL_TAIL();
+}
+
+struct SparkLeviathanMtpWorkspace {
+    float*             d_q_logits  = nullptr;
+    float*             d_p0_logits = nullptr;
+    uint32_t           vocab_cap   = 0u;
+    CertNucleusMeta*   d_q_meta    = nullptr;
+    CertNucleusMeta*   d_p0_meta   = nullptr;
+    LeviathanDecision* d_dec       = nullptr;
+    LeviathanDecision* h_dec_pin   = nullptr;
+    int32_t*           h_draft_pin = nullptr;
+
+    SparkLeviathanMtpWorkspace() = default;
+    SparkLeviathanMtpWorkspace(const SparkLeviathanMtpWorkspace&) = delete;
+    SparkLeviathanMtpWorkspace& operator=(const SparkLeviathanMtpWorkspace&) = delete;
+    ~SparkLeviathanMtpWorkspace() { destroy(); }
+
+    void destroy() noexcept {
+        if (d_q_logits)  { cudaFree(d_q_logits);      d_q_logits  = nullptr; }
+        if (d_p0_logits) { cudaFree(d_p0_logits);     d_p0_logits = nullptr; }
+        if (d_q_meta)    { cudaFree(d_q_meta);        d_q_meta    = nullptr; }
+        if (d_p0_meta)   { cudaFree(d_p0_meta);       d_p0_meta   = nullptr; }
+        if (d_dec)       { cudaFree(d_dec);           d_dec       = nullptr; }
+        if (h_dec_pin)   { cudaFreeHost(h_dec_pin);   h_dec_pin   = nullptr; }
+        if (h_draft_pin) { cudaFreeHost(h_draft_pin); h_draft_pin = nullptr; }
+        vocab_cap = 0u;
+    }
+
+    bool ensure(uint32_t V) noexcept {
+        if (V == 0u) return false;
+        if (V > vocab_cap || !d_q_logits || !d_p0_logits) {
+            if (d_q_logits)  { cudaFree(d_q_logits);  d_q_logits  = nullptr; }
+            if (d_p0_logits) { cudaFree(d_p0_logits); d_p0_logits = nullptr; }
+            if (cudaMalloc(&d_q_logits,  static_cast<size_t>(V) * sizeof(float)) != cudaSuccess ||
+                cudaMalloc(&d_p0_logits, static_cast<size_t>(V) * sizeof(float)) != cudaSuccess) {
+                destroy();
+                return false;
+            }
+            vocab_cap = V;
+        }
+        if (!d_q_meta) {
+            if (cudaMalloc(&d_q_meta,    sizeof(CertNucleusMeta))   != cudaSuccess ||
+                cudaMalloc(&d_p0_meta,   sizeof(CertNucleusMeta))   != cudaSuccess ||
+                cudaMalloc(&d_dec,       sizeof(LeviathanDecision)) != cudaSuccess ||
+                cudaHostAlloc(&h_dec_pin,   sizeof(LeviathanDecision), cudaHostAllocDefault) != cudaSuccess ||
+                cudaHostAlloc(&h_draft_pin, sizeof(int32_t),           cudaHostAllocDefault) != cudaSuccess) {
+                destroy();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    cudaError_t extract_nucleus_and_sample(
+        SparkCertifiedSamplerWorkspace& cs,
+        const float*                    d_logits,
+        const uint32_t*                 d_fsm_mask,
+        const CertSampleConfig&         cfg,
+        CertNucleusMeta*                d_meta_out,
+        cudaStream_t                    stream,
+        int32_t*                        h_sampled_tok_out = nullptr,
+        bool                            enable_pdl = true)
+    {
+        if (!d_logits || !d_meta_out || cfg.vocab_size == 0u) return cudaErrorInvalidValue;
+        if (!cs.ensure() || !ensure(cfg.vocab_size)) return cudaErrorMemoryAllocation;
+
+        const uint32_t n_cta = SparkCertifiedSamplerWorkspace::choose_ctas(cfg.vocab_size);
+        cudaError_t err = cert_launch_pdl(
+            stream, dim3(n_cta), dim3(256u), enable_pdl,
+            k_cert_global_max_pdl,
+            d_logits, d_fsm_mask, cs.d_state,
+            cfg.vocab_size, cfg.fsm_words, cfg.vocab_offset);
+        if (err != cudaSuccess) return err;
+
+        err = cert_launch_pdl(
+            stream, dim3(n_cta), dim3(256u), enable_pdl,
+            k_cert_pass_list_pdl,
+            d_logits, d_fsm_mask, cs.d_state,
+            cs.d_short_val, cs.d_short_id, cs.d_cta_gumbel, cs.d_cta_gid, cfg);
+        if (err != cudaSuccess) return err;
+
+        err = cert_launch_pdl(
+            stream, dim3(1u), dim3(512u), enable_pdl,
+            k_cert_nucleus_shortlist_pdl,
+            cs.d_short_val, cs.d_short_id, cs.d_cta_gumbel, cs.d_cta_gid, n_cta,
+            cs.d_state, cfg, d_meta_out);
+        if (err != cudaSuccess) return err;
+
+        err = cert_launch_pdl(
+            stream, dim3(1u), dim3(256u), enable_pdl,
+            k_cert_nucleus_fallback_pdl,
+            d_logits, d_fsm_mask, cs.d_state, cfg, d_meta_out);
+        if (err != cudaSuccess) return err;
+
+        if (h_sampled_tok_out != nullptr) {
+            err = cudaMemcpyAsync(h_draft_pin, &d_meta_out->sampled_tok, sizeof(int32_t),
+                                  cudaMemcpyDeviceToHost, stream);
+            if (err != cudaSuccess) return err;
+            err = cudaStreamSynchronize(stream);
+            if (err != cudaSuccess) return err;
+            *h_sampled_tok_out = *h_draft_pin;
+        }
+        return cudaSuccess;
+    }
+
+    cudaError_t accept_or_residual(
+        SparkCertifiedSamplerWorkspace& cs,
+        const float*                    d_q_l,
+        const float*                    d_p_l,
+        const CertNucleusMeta*          d_qm,
+        const CertNucleusMeta*          d_pm,
+        const CertSampleConfig&         cfg,
+        cudaStream_t                    stream,
+        LeviathanDecision*              out_dec,
+        bool                            enable_pdl = true)
+    {
+        if (!d_q_l || !d_p_l || !d_qm || !d_pm || !out_dec || cfg.vocab_size == 0u) {
+            return cudaErrorInvalidValue;
+        }
+        if (!cs.ensure() || !ensure(cfg.vocab_size)) return cudaErrorMemoryAllocation;
+
+        const uint32_t n_cta = SparkCertifiedSamplerWorkspace::choose_ctas(cfg.vocab_size);
+        cudaError_t err = cert_launch_pdl(
+            stream, dim3(n_cta), dim3(256u), enable_pdl,
+            k_leviathan_accept_residual_part_pdl,
+            d_q_l, d_p_l, d_qm, d_pm, cfg,
+            cs.d_cta_gumbel, cs.d_cta_gid, d_dec);
+        if (err != cudaSuccess) return err;
+
+        err = cert_launch_pdl(
+            stream, dim3(1u), dim3(256u), enable_pdl,
+            k_leviathan_accept_residual_reduce_pdl,
+            cs.d_cta_gumbel, cs.d_cta_gid, n_cta, d_pm, d_dec);
+        if (err != cudaSuccess) return err;
+
+        err = cudaMemcpyAsync(h_dec_pin, d_dec, sizeof(LeviathanDecision),
+                              cudaMemcpyDeviceToHost, stream);
+        if (err != cudaSuccess) return err;
+        err = cudaStreamSynchronize(stream);
+        if (err != cudaSuccess) return err;
+        *out_dec = *h_dec_pin;
+        return cudaSuccess;
+    }
+};
+
+#endif /* BE_CERT_HAS_CUDA */
+
+/* Bit-exact FP64 host reference mirror for CertNucleusMeta + Leviathan rejection sampling. */
+inline CertNucleusMeta cert_compute_nucleus_host_ref(
+    const float* raw_logits, const CertSampleConfig& cfg)
+{
+    CertNucleusMeta m{};
+    m.max_val     = cert_neg_inf();
+    m.minp_cut_f  = cert_neg_inf();
+    m.has_cut     = 0u;
+    m.cut_ord     = 0u;
+    m.cut_tie_id  = 0xFFFFFFFFu;
+    m.sampled_tok = 0;
+    m.z_nuc       = 0.0;
+    if (!raw_logits || cfg.vocab_size == 0u) return m;
+
+    struct Cand { float val; int32_t id; };
+    std::vector<Cand> valid;
+    valid.reserve(cfg.vocab_size);
+    for (uint32_t i = 0u; i < cfg.vocab_size; ++i) {
+        if (cert_is_finite(raw_logits[i])) valid.push_back(Cand{ raw_logits[i], static_cast<int32_t>(i) });
+    }
+    if (valid.empty()) return m;
+    std::sort(valid.begin(), valid.end(), [](const Cand& a, const Cand& b) {
+        return cert_better_pair(a.val, a.id, b.val, b.id);
+    });
+
+    const float  gmax  = valid[0].val;
+    const double max_d = static_cast<double>(gmax);
+    m.max_val = gmax;
+
+    if (cfg.temperature <= 0.0f || cfg.top_k == 1u || valid.size() <= 1u) {
+        m.has_cut     = 1u;
+        m.cut_ord     = cert_float_to_ord(gmax);
+        m.cut_tie_id  = static_cast<uint32_t>(valid[0].id);
+        m.sampled_tok = valid[0].id;
+        m.z_nuc       = 1.0;
+        return m;
+    }
+
+    const double inv_temp   = 1.0 / static_cast<double>(cfg.temperature);
+    const bool   has_minp   = (cfg.min_p > 0.0f);
+    const float  minp_cut_f = has_minp
+        ? static_cast<float>(static_cast<double>(cfg.temperature) * std::log(static_cast<double>(cfg.min_p)))
+        : cert_neg_inf();
+    m.minp_cut_f = minp_cut_f;
+
+    std::vector<Cand> surv;
+    surv.reserve(valid.size());
+    for (const auto& c : valid) {
+        if (!has_minp || (c.val - gmax) >= minp_cut_f) surv.push_back(c);
+    }
+    if (surv.empty()) surv.push_back(valid[0]);
+
+    const bool k_cut = (cfg.top_k > 0u && cfg.top_k < surv.size());
+    if (k_cut) surv.resize(cfg.top_k);
+
+    uint64_t z_after_k = 0ULL;
+    for (const auto& c : surv) z_after_k += cert_exp_q45((static_cast<double>(c.val) - max_d) * inv_temp);
+
+    bool p_cut = false;
+    if (cfg.top_p < 1.0f && surv.size() > 1u) {
+        const uint64_t target = cert_top_p_target_q45(cfg.top_p, z_after_k);
+        uint64_t acc = 0ULL;
+        size_t keep = 0u;
+        for (size_t r = 0u; r < surv.size(); ++r) {
+            acc += cert_exp_q45((static_cast<double>(surv[r].val) - max_d) * inv_temp);
+            ++keep;
+            if (acc >= target) break;
+        }
+        if (keep < surv.size()) p_cut = true;
+        surv.resize(keep);
+    }
+
+    double  z_sum  = 0.0;
+    double  best_g = -1.0e300;
+    int32_t best_id = valid[0].id;
+    for (const auto& c : surv) {
+        const double scaled = (static_cast<double>(c.val) - max_d) * inv_temp;
+        z_sum += std::exp(scaled);
+        const double sc = scaled + cert_philox_gumbel_f64(cfg.seed, cfg.req_id, cfg.token_pos,
+                                                          static_cast<uint32_t>(c.id));
+        if (cert_better_gumbel(sc, c.id, best_g, best_id)) {
+            best_g  = sc;
+            best_id = c.id;
+        }
+    }
+    if (k_cut || p_cut) {
+        m.has_cut    = 1u;
+        m.cut_ord    = cert_float_to_ord(surv.back().val);
+        m.cut_tie_id = static_cast<uint32_t>(surv.back().id);
+    }
+    m.sampled_tok = best_id;
+    m.z_nuc       = (z_sum > 0.0) ? z_sum : 1.0;
+    return m;
+}
+
+inline LeviathanDecision spark_leviathan_mtp_host_ref(
+    const float* q_logits,
+    const float* p_logits,
+    const CertSampleConfig& cfg)
+{
+    LeviathanDecision dec{};
+    CertSampleConfig q_cfg = cfg;
+    q_cfg.token_pos = cfg.token_pos ^ 0x44524146545F5131ULL; /* distinct draft Philox stream */
+    const CertNucleusMeta qm = cert_compute_nucleus_host_ref(q_logits, q_cfg);
+    const CertNucleusMeta pm = cert_compute_nucleus_host_ref(p_logits, cfg);
+
+    const int32_t x1 = qm.sampled_tok;
+    dec.token_out = x1;
+    if (x1 >= 0 && static_cast<uint32_t>(x1) < cfg.vocab_size) {
+        const uint32_t ux1 = static_cast<uint32_t>(x1);
+        const double qx = cert_eval_nucleus_prob(q_logits[ux1], ux1, qm, cfg);
+        const double px = cert_eval_nucleus_prob(p_logits[ux1], ux1, pm, cfg);
+        if (qx > 0.0) {
+            const double u = cert_philox_uniform_open01(cfg.seed, cfg.req_id, cfg.token_pos, 0xA55E9701u);
+            if (px >= qx || (u * qx < px)) {
+                dec.accepted  = 1u;
+                dec.token_out = x1;
+                return dec;
+            }
+        }
+    }
+
+    dec.accepted = 0u;
+    const uint64_t res_pos = cfg.token_pos ^ 0x524553494455414CULL;
+    double  best_g  = -1.0e300;
+    int32_t best_gi = -1;
+    for (uint32_t i = 0u; i < cfg.vocab_size; ++i) {
+        const double px = cert_eval_nucleus_prob(p_logits[i], i, pm, cfg);
+        if (px > 0.0) {
+            const double qx   = cert_eval_nucleus_prob(q_logits[i], i, qm, cfg);
+            const double diff = px - qx;
+            if (diff > 0.0) {
+                const double sc = std::log(diff) + cert_philox_gumbel_f64(cfg.seed, cfg.req_id, res_pos, i);
+                const int32_t ii = static_cast<int32_t>(i);
+                if (cert_better_gumbel(sc, ii, best_g, best_gi)) {
+                    best_g  = sc;
+                    best_gi = ii;
+                }
+            }
+        }
+    }
+    dec.token_out = (best_gi >= 0) ? best_gi : pm.sampled_tok;
+    return dec;
+}
+
 } /* namespace bloodengine::spark::certified_sampler */

@@ -2813,14 +2813,15 @@ struct Kimi31Runtime {
     int32_t*        d_graph_pos      = nullptr; /* [1] */
     int32_t*        d_df2_commit_pos = nullptr; /* [1] */
     int32_t*        h_k31_pin        = nullptr; /* [36] pinned staging: [0]=bb_pos, [1..15]=df2_in, [16..31]=df2_out, [32]=df2_commit_pos */
-    /* Keyed by [M][lg][sn]: lg in {0=no_logits, 1=last_row_argmax}, sn in {0=no_snap, 1=rec_snap} */
-    cudaGraph_t     bb_graphs[kK31MaxGraphM + 1u][2][2]{};
-    cudaGraphExec_t bb_execs[kK31MaxGraphM + 1u][2][2]{};
-    uint64_t        bb_graph_launches[kK31MaxGraphM + 1u][2][2]{};
-    const int32_t*  bb_graph_ids_ptr[kK31MaxGraphM + 1u][2][2]{};
-    uint32_t        bb_graph_hits[kK31MaxGraphM + 1u][2][2]{};
-    bool            bb_graph_ready[kK31MaxGraphM + 1u][2][2]{};
-    uint8_t         bb_graph_cert_head[kK31MaxGraphM + 1u][2][2]{};
+    /* Keyed by [M][lg][sn]: lg in {0=no_logits, 1=greedy_last, 2=full_logits}, sn in {0=no_snap, 1=rec_snap} */
+    static constexpr int kLgVariants = 3;
+    cudaGraph_t     bb_graphs[kK31MaxGraphM + 1u][kLgVariants][2]{};
+    cudaGraphExec_t bb_execs[kK31MaxGraphM + 1u][kLgVariants][2]{};
+    uint64_t        bb_graph_launches[kK31MaxGraphM + 1u][kLgVariants][2]{};
+    const int32_t*  bb_graph_ids_ptr[kK31MaxGraphM + 1u][kLgVariants][2]{};
+    uint32_t        bb_graph_hits[kK31MaxGraphM + 1u][kLgVariants][2]{};
+    bool            bb_graph_ready[kK31MaxGraphM + 1u][kLgVariants][2]{};
+    uint8_t         bb_graph_cert_head[kK31MaxGraphM + 1u][kLgVariants][2]{};
     uint32_t        graph_scratch_rows = kK31MaxGraphM;
 
     /* Dynamic-Pos CUDA Graphs for DFlash2 Commit Taps (M=1..16) */
@@ -2982,7 +2983,7 @@ struct Kimi31Runtime {
 
     void destroy_bb_graphs() {
         for (uint32_t m = 0u; m <= kK31MaxGraphM; ++m) {
-            for (int lg = 0; lg < 2; ++lg) {
+            for (int lg = 0; lg < kLgVariants; ++lg) {
                 for (int sn = 0; sn < 2; ++sn) {
                     if (bb_execs[m][lg][sn])  { cudaGraphExecDestroy(bb_execs[m][lg][sn]); bb_execs[m][lg][sn] = nullptr; }
                     if (bb_graphs[m][lg][sn]) { cudaGraphDestroy(bb_graphs[m][lg][sn]);    bb_graphs[m][lg][sn] = nullptr; }
@@ -5696,10 +5697,10 @@ struct Kimi31Runtime {
                                    (d_graph_pos != nullptr) && (h_k31_pin != nullptr);
 
         if (graph_allowed) {
-            const int lg = compute_logits ? 1 : 0;
+            const int lg = !compute_logits ? 0 : (e->need_all_logits ? 2 : 1);
             const int sn = rec_snap ? 1 : 0;
-            const uint8_t cur_ch = (lg > 0 && e->cert_head_ready) ? 1u : 0u;
-            const uint32_t min_hits = ((M == 1u && lg == 1) || (M >= 2u && lg == 0)) ? 1u : 5u;
+            const uint8_t cur_ch = (lg == 1 && e->cert_head_ready) ? 1u : 0u;
+            const uint32_t min_hits = ((M == 1u && lg >= 1) || (M >= 2u && lg == 0)) ? 1u : 5u;
             if (bb_graph_ready[M][lg][sn] &&
                 (bb_graph_ids_ptr[M][lg][sn] != d_ids || bb_graph_cert_head[M][lg][sn] != cur_ch)) {
                 cudaGraphExecDestroy(bb_execs[M][lg][sn]); bb_execs[M][lg][sn] = nullptr;

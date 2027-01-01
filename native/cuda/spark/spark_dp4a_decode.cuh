@@ -427,10 +427,13 @@ static __device__ __forceinline__ void unpack_4b_x8_eo_i8(uint32_t w, int32_t& s
 }
 
 static __device__ __forceinline__ int32_t unpack_3b_x4_i8(uint32_t v12) {
-    const uint32_t sel = (v12 & 0x007u)
-                       | ((v12 & 0x038u) << 1u)
-                       | ((v12 & 0x1C0u) << 2u)
-                       | ((v12 & 0xE00u) << 3u);
+    /* Bit-parallel 4x3b -> 4-nibble PRMT selector:
+     *   lo2 = (a + 8b) + 8b = a | (b << 4)
+     *   hi2 = ((64c + 512d) + 512d) << 2 = (c << 8) | (d << 12)
+     * Exact across all 4096 12-bit values and invariant to upper bits [12..31]. */
+    const uint32_t lo2 = (v12 & 0x03Fu) + (v12 & 0x038u);
+    const uint32_t hi2 = (v12 & 0xFC0u) + (v12 & 0xE00u);
+    const uint32_t sel = lo2 + (hi2 << 2u);
     return static_cast<int32_t>(__byte_perm(0xFFFEFDFCu, 0x03020100u, sel));
 }
 
@@ -733,31 +736,86 @@ static __device__ __forceinline__ void load_unpack_hw16_g64_3b(
 {
     uint32_t w0, w1, w2, w3, w4, w5;
     if constexpr (MODE == 1 || MODE == 2) {
-        const uint2* wp = reinterpret_cast<const uint2*>(wr);
-        const size_t b2 = static_cast<size_t>(g0) * 3ULL;
-        uint2 a0, a1, a2;
-        if constexpr (MODE == 1) {
-            a0 = dp4a_ld_stream_u2(wp, b2 +  0ULL + h);
-            a1 = dp4a_ld_stream_u2(wp, b2 + 16ULL + h);
-            a2 = dp4a_ld_stream_u2(wp, b2 + 32ULL + h);
+        const bool full16_u4 = ((wpr & 3u) == 0u) &&
+                               ((reinterpret_cast<uintptr_t>(wr) & 15ULL) == 0ULL) &&
+                               (MODE == 1 || (g0 + 16u <= n_g64_f));
+        if (full16_u4) {
+            /* 100% coalesced 256B + 128B LDG.128 (24 uint4s = 96 u32 = 16 groups) + 12-shuffle disjoint transpose! */
+            const uint4* wp4 = reinterpret_cast<const uint4*>(wr);
+            const size_t b4  = (static_cast<size_t>(g0) >> 1u) * 3ULL;
+            const uint4  a0  = dp4a_ld_stream_u4(wp4, b4 + h);
+            const uint4  a1  = (h < 8u) ? dp4a_ld_stream_u4(wp4, b4 + 16ULL + h) : make_uint4(0u, 0u, 0u, 0u);
+
+            const bool lo0 = ((h % 3u) == 0u);
+            const uint32_t p0x = lo0 ? a0.x : a0.z;
+            const uint32_t p0y = lo0 ? a0.y : a0.w;
+            const bool lo1 = (((h + 16u) % 3u) == 0u);
+            const uint32_t p1x = lo1 ? a1.x : a1.z;
+            const uint32_t p1y = lo1 ? a1.y : a1.w;
+
+            const uint32_t qA = (h * 3u) >> 1u;
+            const uint32_t qB = qA + 1u;
+            const uint32_t q3 = (h & 1u) ? qB : qA;
+
+            const int srcA = static_cast<int>(hw_base | (qA & 15u));
+            const int srcB = static_cast<int>(hw_base | (qB & 15u));
+            const int src3 = static_cast<int>(hw_base | (q3 & 15u));
+
+            const uint32_t az0x = __shfl_sync(0xffffffffu, a0.z, srcA);
+            const uint32_t az0y = __shfl_sync(0xffffffffu, a0.w, srcA);
+            const uint32_t az1x = __shfl_sync(0xffffffffu, a1.z, srcA);
+            const uint32_t az1y = __shfl_sync(0xffffffffu, a1.w, srcA);
+            const uint32_t az_x = (qA < 16u) ? az0x : az1x;
+            const uint32_t az_y = (qA < 16u) ? az0y : az1y;
+
+            const uint32_t bx0x = __shfl_sync(0xffffffffu, a0.x, srcB);
+            const uint32_t bx0y = __shfl_sync(0xffffffffu, a0.y, srcB);
+            const uint32_t bx1x = __shfl_sync(0xffffffffu, a1.x, srcB);
+            const uint32_t bx1y = __shfl_sync(0xffffffffu, a1.y, srcB);
+            const uint32_t bx_x = (qB < 16u) ? bx0x : bx1x;
+            const uint32_t bx_y = (qB < 16u) ? bx0y : bx1y;
+
+            const uint32_t c30x = __shfl_sync(0xffffffffu, p0x, src3);
+            const uint32_t c30y = __shfl_sync(0xffffffffu, p0y, src3);
+            const uint32_t c31x = __shfl_sync(0xffffffffu, p1x, src3);
+            const uint32_t c31y = __shfl_sync(0xffffffffu, p1y, src3);
+            const uint32_t c3_x = (q3 < 16u) ? c30x : c31x;
+            const uint32_t c3_y = (q3 < 16u) ? c30y : c31y;
+
+            const bool odd_h = ((h & 1u) != 0u);
+            w0 = odd_h ? az_x : c3_x;
+            w1 = odd_h ? az_y : c3_y;
+            w2 = odd_h ? bx_x : az_x;
+            w3 = odd_h ? bx_y : az_y;
+            w4 = odd_h ? c3_x : bx_x;
+            w5 = odd_h ? c3_y : bx_y;
         } else {
-            const size_t lim = static_cast<size_t>(n_g64_f) * 3ULL;
-            a0 = (b2 +  0ULL + h < lim) ? dp4a_ld_stream_u2(wp, b2 +  0ULL + h) : make_uint2(0u, 0u);
-            a1 = (b2 + 16ULL + h < lim) ? dp4a_ld_stream_u2(wp, b2 + 16ULL + h) : make_uint2(0u, 0u);
-            a2 = (b2 + 32ULL + h < lim) ? dp4a_ld_stream_u2(wp, b2 + 32ULL + h) : make_uint2(0u, 0u);
+            const uint2* wp = reinterpret_cast<const uint2*>(wr);
+            const size_t b2 = static_cast<size_t>(g0) * 3ULL;
+            uint2 a0, a1, a2;
+            if constexpr (MODE == 1) {
+                a0 = dp4a_ld_stream_u2(wp, b2 +  0ULL + h);
+                a1 = dp4a_ld_stream_u2(wp, b2 + 16ULL + h);
+                a2 = dp4a_ld_stream_u2(wp, b2 + 32ULL + h);
+            } else {
+                const size_t lim = static_cast<size_t>(n_g64_f) * 3ULL;
+                a0 = (b2 +  0ULL + h < lim) ? dp4a_ld_stream_u2(wp, b2 +  0ULL + h) : make_uint2(0u, 0u);
+                a1 = (b2 + 16ULL + h < lim) ? dp4a_ld_stream_u2(wp, b2 + 16ULL + h) : make_uint2(0u, 0u);
+                a2 = (b2 + 32ULL + h < lim) ? dp4a_ld_stream_u2(wp, b2 + 32ULL + h) : make_uint2(0u, 0u);
+            }
+            auto pick_u2 = [&](uint32_t idx) -> uint2 {
+                const int src = static_cast<int>(hw_base | (idx & 15u));
+                const uint32_t p = idx >> 4u;
+                const uint2 r0 = { __shfl_sync(0xffffffffu, a0.x, src), __shfl_sync(0xffffffffu, a0.y, src) };
+                const uint2 r1 = { __shfl_sync(0xffffffffu, a1.x, src), __shfl_sync(0xffffffffu, a1.y, src) };
+                const uint2 r2 = { __shfl_sync(0xffffffffu, a2.x, src), __shfl_sync(0xffffffffu, a2.y, src) };
+                return (p == 0u) ? r0 : ((p == 1u) ? r1 : r2);
+            };
+            const uint2 u0 = pick_u2(h * 3u + 0u);
+            const uint2 u1 = pick_u2(h * 3u + 1u);
+            const uint2 u2 = pick_u2(h * 3u + 2u);
+            w0 = u0.x; w1 = u0.y; w2 = u1.x; w3 = u1.y; w4 = u2.x; w5 = u2.y;
         }
-        auto pick_u2 = [&](uint32_t idx) -> uint2 {
-            const int src = static_cast<int>(hw_base | (idx & 15u));
-            const uint32_t p = idx >> 4u;
-            const uint2 r0 = { __shfl_sync(0xffffffffu, a0.x, src), __shfl_sync(0xffffffffu, a0.y, src) };
-            const uint2 r1 = { __shfl_sync(0xffffffffu, a1.x, src), __shfl_sync(0xffffffffu, a1.y, src) };
-            const uint2 r2 = { __shfl_sync(0xffffffffu, a2.x, src), __shfl_sync(0xffffffffu, a2.y, src) };
-            return (p == 0u) ? r0 : ((p == 1u) ? r1 : r2);
-        };
-        const uint2 u0 = pick_u2(h * 3u + 0u);
-        const uint2 u1 = pick_u2(h * 3u + 1u);
-        const uint2 u2 = pick_u2(h * 3u + 2u);
-        w0 = u0.x; w1 = u0.y; w2 = u1.x; w3 = u1.y; w4 = u2.x; w5 = u2.y;
     } else {
         const uint32_t bw = g * 6u;
         w0 = (bw + 0u < wpr) ? dp4a_ld_stream_u32(wr, bw + 0u) : 0u;
@@ -769,19 +827,19 @@ static __device__ __forceinline__ void load_unpack_hw16_g64_3b(
     }
     q[ 0] = unpack_3b_x4_i8(w0);
     q[ 1] = unpack_3b_x4_i8(w0 >> 12u);
-    q[ 2] = unpack_3b_x4_i8((w0 >> 24u) | (w1 << 8u));
+    q[ 2] = unpack_3b_x4_i8(__funnelshift_r(w0, w1, 24u));
     q[ 3] = unpack_3b_x4_i8(w1 >> 4u);
     q[ 4] = unpack_3b_x4_i8(w1 >> 16u);
-    q[ 5] = unpack_3b_x4_i8((w1 >> 28u) | (w2 << 4u));
+    q[ 5] = unpack_3b_x4_i8(__funnelshift_r(w1, w2, 28u));
     q[ 6] = unpack_3b_x4_i8(w2 >> 8u);
     q[ 7] = unpack_3b_x4_i8(w2 >> 20u);
 
     q[ 8] = unpack_3b_x4_i8(w3);
     q[ 9] = unpack_3b_x4_i8(w3 >> 12u);
-    q[10] = unpack_3b_x4_i8((w3 >> 24u) | (w4 << 8u));
+    q[10] = unpack_3b_x4_i8(__funnelshift_r(w3, w4, 24u));
     q[11] = unpack_3b_x4_i8(w4 >> 4u);
     q[12] = unpack_3b_x4_i8(w4 >> 16u);
-    q[13] = unpack_3b_x4_i8((w4 >> 28u) | (w5 << 4u));
+    q[13] = unpack_3b_x4_i8(__funnelshift_r(w4, w5, 28u));
     q[14] = unpack_3b_x4_i8(w5 >> 8u);
     q[15] = unpack_3b_x4_i8(w5 >> 20u);
 }
@@ -1482,7 +1540,11 @@ __global__ __launch_bounds__(256, 2) void k_dp4a_affine_qkva_hetero_g64(
 
     float acc[RPW_HW][MB];
     if constexpr (MB == 1) {
-        if (bits == 4u) {
+        if (bits == 2u) {
+            dp4a_hw_affine_compute<2, 1, RPW_HW, false, 1>(desc.w[seg], desc.s[seg], desc.b[seg], x_q8, x_sc, x_sum, nullptr, w_rows, M, K, gs, wpr, tid, hlane, acc);
+        } else if (bits == 3u) {
+            dp4a_hw_affine_compute<3, 1, RPW_HW, false, 1>(desc.w[seg], desc.s[seg], desc.b[seg], x_q8, x_sc, x_sum, nullptr, w_rows, M, K, gs, wpr, tid, hlane, acc);
+        } else if (bits == 4u) {
             dp4a_hw_affine_compute<4, 1, RPW_HW, false, 2>(desc.w[seg], desc.s[seg], desc.b[seg], x_q8, x_sc, x_sum, nullptr, w_rows, M, K, gs, wpr, tid, hlane, acc);
         } else if (bits == 6u) {
             dp4a_hw_affine_compute<6, 1, RPW_HW, false, 2>(desc.w[seg], desc.s[seg], desc.b[seg], x_q8, x_sc, x_sum, nullptr, w_rows, M, K, gs, wpr, tid, hlane, acc);
@@ -1491,7 +1553,11 @@ __global__ __launch_bounds__(256, 2) void k_dp4a_affine_qkva_hetero_g64(
         }
     } else {
         __shared__ __align__(16) Dp4aHwSmem<MB> smem;
-        if (bits == 4u) {
+        if (bits == 2u) {
+            dp4a_hw_affine_compute<2, MB, RPW_HW, false>(desc.w[seg], desc.s[seg], desc.b[seg], x_q8, x_sc, x_sum, &smem, w_rows, M, K, gs, wpr, tid, hlane, acc);
+        } else if (bits == 3u) {
+            dp4a_hw_affine_compute<3, MB, RPW_HW, false>(desc.w[seg], desc.s[seg], desc.b[seg], x_q8, x_sc, x_sum, &smem, w_rows, M, K, gs, wpr, tid, hlane, acc);
+        } else if (bits == 4u) {
             dp4a_hw_affine_compute<4, MB, RPW_HW, false>(desc.w[seg], desc.s[seg], desc.b[seg], x_q8, x_sc, x_sum, &smem, w_rows, M, K, gs, wpr, tid, hlane, acc);
         } else if (bits == 6u) {
             dp4a_hw_affine_compute<6, MB, RPW_HW, false>(desc.w[seg], desc.s[seg], desc.b[seg], x_q8, x_sc, x_sum, &smem, w_rows, M, K, gs, wpr, tid, hlane, acc);
@@ -1535,7 +1601,7 @@ inline cudaError_t launch_dp4a_affine_qkva_fused_g64(
     bool enable_pdl = true)
 {
     if (M == 0u || M > 16u || K == 0u || (gs != 64u && gs != 128u)) return cudaErrorInvalidValue;
-    auto ok_bits = [](uint32_t b, uint32_t n) { return n == 0u || b == 4u || b == 6u || b == 8u; };
+    auto ok_bits = [](uint32_t b, uint32_t n) { return n == 0u || b == 2u || b == 3u || b == 4u || b == 6u || b == 8u; };
     if (!ok_bits(bits_q, N_q) || !ok_bits(bits_k, N_k) || !ok_bits(bits_v, N_v) || !ok_bits(bits_ag, N_ag)) {
         return cudaErrorInvalidValue;
     }
@@ -1565,6 +1631,12 @@ inline cudaError_t launch_dp4a_affine_qkva_fused_g64(
     auto launch_for_mb = [&](auto mb_tag) -> cudaError_t {
         constexpr int MB = decltype(mb_tag)::value;
         if (homog) {
+            if (bits_q == 2u)
+                return be_launch_pdl(stream, dim3(tot_blks), dim3(256u), 0, enable_pdl,
+                                     k_dp4a_affine_qkva_homog_g64<2, MB, 2>, desc, x_q8, x_sc, x_sum, M, K, gs);
+            if (bits_q == 3u)
+                return be_launch_pdl(stream, dim3(tot_blks), dim3(256u), 0, enable_pdl,
+                                     k_dp4a_affine_qkva_homog_g64<3, MB, 2>, desc, x_q8, x_sc, x_sum, M, K, gs);
             if (bits_q == 4u)
                 return be_launch_pdl(stream, dim3(tot_blks), dim3(256u), 0, enable_pdl,
                                      k_dp4a_affine_qkva_homog_g64<4, MB, 2>, desc, x_q8, x_sc, x_sum, M, K, gs);
@@ -1608,8 +1680,8 @@ __global__ __launch_bounds__(THREADS, (THREADS == 256) ? 2 : 1) void k_dp4a_affi
     uint32_t M, uint32_t N, uint32_t K, uint32_t gs, uint32_t wpr_g, uint32_t wpr_u,
     uint32_t act_kind, float clamp_limit)
 {
-    static_assert((BITS_G == BITS_U) || (BITS_G == 3 && BITS_U == 2),
-                  "Supported (BITS_G, BITS_U): (2,2), (3,2), (4,4), (6,6), (8,8)");
+    static_assert((BITS_G == BITS_U) || (BITS_G == 3 && BITS_U == 2) || (BITS_G == 2 && BITS_U == 3),
+                  "Supported (BITS_G, BITS_U): (2,2), (3,2), (2,3), (3,3), (4,4), (6,6), (8,8)");
     BE_PDL_ENTRY();
     constexpr bool     kSameEO  = (Dp4aBitsInfo<BITS_G>::kUseEO == Dp4aBitsInfo<BITS_U>::kUseEO);
     constexpr bool     kSmemEO  = kSameEO ? Dp4aBitsInfo<BITS_G>::kUseEO : false;
@@ -2011,6 +2083,10 @@ inline cudaError_t launch_dp4a_affine_fused_gu_swiglu_g64(
         return launch_dp4a_affine_fused_gu_swiglu_g64<2, 2>(wg, sg, bg, wu, su, bu, x_q8, x_sc, x_sum, act_f32, act_q8, act_sc, act_sum, M, N, K, gs, wpr_g, wpr_u, act_kind, clamp_limit, stream, enable_pdl);
     if (bits_g == 3u && bits_u == 2u)
         return launch_dp4a_affine_fused_gu_swiglu_g64<3, 2>(wg, sg, bg, wu, su, bu, x_q8, x_sc, x_sum, act_f32, act_q8, act_sc, act_sum, M, N, K, gs, wpr_g, wpr_u, act_kind, clamp_limit, stream, enable_pdl);
+    if (bits_g == 2u && bits_u == 3u)
+        return launch_dp4a_affine_fused_gu_swiglu_g64<2, 3>(wg, sg, bg, wu, su, bu, x_q8, x_sc, x_sum, act_f32, act_q8, act_sc, act_sum, M, N, K, gs, wpr_g, wpr_u, act_kind, clamp_limit, stream, enable_pdl);
+    if (bits_g == 3u && bits_u == 3u)
+        return launch_dp4a_affine_fused_gu_swiglu_g64<3, 3>(wg, sg, bg, wu, su, bu, x_q8, x_sc, x_sum, act_f32, act_q8, act_sc, act_sum, M, N, K, gs, wpr_g, wpr_u, act_kind, clamp_limit, stream, enable_pdl);
     return cudaErrorInvalidValue;
 }
 

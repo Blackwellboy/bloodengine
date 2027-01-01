@@ -142,7 +142,7 @@ with TemporaryDirectory() as directory:
     solo = []
     for u in range(4):
         lines, log = run("qwen4_moe", 1, str(u))
-        assert lines[0] == "slots 1" and "one slot" not in log
+        assert lines[0] == "slots 1" and "active decode slot" not in log
         solo.append(lines[1].split())
         assert len(solo[-1]) == 64
 
@@ -154,7 +154,7 @@ with TemporaryDirectory() as directory:
             assert len(want) == len(got)
             for j, pair in enumerate(zip(want, got)):
                 assert pair[0] == pair[1], (u + 1, j + 1, pair)
-        assert group[0] == "slots 1" and "one slot" in warning
+        assert group[0] == "slots 1" and "active decode slot" in warning
 
     for model in ("hy_v4_flash", "bailing_moe_v3", "deepseek_v41", "glm_loop", "kimi_k31", "mistral5"):
         assert run(model, 3)[0] == ["slots 1"], model

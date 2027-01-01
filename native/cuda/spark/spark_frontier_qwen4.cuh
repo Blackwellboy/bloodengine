@@ -2153,10 +2153,12 @@ struct Qwen4Runtime {
         uint32_t        sig_cert_head     = 0u;
         uint32_t        sig_capture_row0  = 0u;
     };
-    /* [M: 1..16][compute_logits: 0..1][sparse: 0..1][mtp_prime: 0=none, 1=intra, 2=prev+intra] */
-    Q4GraphSlot bb_graphs[17][2][2][3]{};
-    /* [sparse: 0..1][cert_head: 0..1] */
-    Q4GraphSlot mtp_graphs[2][2]{};
+    /* [M: 1..16][lg_key: 0=no_logits, 1=greedy_argmax, 2=full_logits][sparse: 0..1][mtp_prime: 0=none, 1=intra, 2=prev+intra] */
+    static constexpr uint32_t kQ4LgVariants = 3u;
+    Q4GraphSlot bb_graphs[17][kQ4LgVariants][2][3]{};
+    /* [sparse: 0..1][head_mode: 0=full_argmax, 1=cert_head, 2=full_logits_no_proxy] */
+    static constexpr uint32_t kQ4MtpHeadVariants = 3u;
+    Q4GraphSlot mtp_graphs[2][kQ4MtpHeadVariants]{};
     int32_t*    d_graph_pos            = nullptr; /* [2]: [0]=trunk_start_pos, [1]=mtp_prev_pos */
     int32_t*    h_graph_pos_pin        = nullptr; /* [4] pinned staging: [0]=pos, [1]=mtp_pos, [2]=mtp_tok, [3]=draft_out */
     bool        q4_graph_eligible      = false;
@@ -2190,12 +2192,12 @@ struct Qwen4Runtime {
 
     void invalidate_q4_graph_slots() {
         for (uint32_t m = 0u; m < 17u; ++m)
-            for (uint32_t lg = 0u; lg < 2u; ++lg)
+            for (uint32_t lg = 0u; lg < kQ4LgVariants; ++lg)
                 for (uint32_t sp = 0u; sp < 2u; ++sp)
                     for (uint32_t mp = 0u; mp < 3u; ++mp)
                         destroy_q4_graph_slot(bb_graphs[m][lg][sp][mp]);
         for (uint32_t sp = 0u; sp < 2u; ++sp)
-            for (uint32_t ch = 0u; ch < 2u; ++ch)
+            for (uint32_t ch = 0u; ch < kQ4MtpHeadVariants; ++ch)
                 destroy_q4_graph_slot(mtp_graphs[sp][ch]);
     }
 
@@ -5257,11 +5259,18 @@ struct Qwen4Runtime {
 
                 const char* ple_env = std::getenv("BE_PLE_MODE");
                 const char* ple_vram_env = std::getenv("BE_PLE_VRAM");
-                const bool want_vram =
+                const bool explicit_vram =
                     (ple_env != nullptr && (
                         std::strcmp(ple_env, "vram") == 0 || std::strcmp(ple_env, "VRAM") == 0 ||
                         std::strcmp(ple_env, "ram")  == 0 || std::strcmp(ple_env, "RAM")  == 0)) ||
                     (ple_vram_env != nullptr && ple_vram_env[0] == '1');
+                const bool explicit_ssd =
+                    (ple_env != nullptr && (
+                        std::strcmp(ple_env, "ssd") == 0 || std::strcmp(ple_env, "SSD") == 0 ||
+                        std::strcmp(ple_env, "off") == 0 || std::strcmp(ple_env, "OFF") == 0 ||
+                        std::strcmp(ple_env, "0")   == 0));
+                const bool ple_mode_is_auto = !explicit_vram && !explicit_ssd;
+                bool want_vram = explicit_vram;
 
                 /* Discover PLE embedding shards (128-shard Affine/Dense OR EXL3 sidecar trellis OR GGUF single/sharded table) */
                 struct RawPleShard {
@@ -5448,11 +5457,48 @@ struct Qwen4Runtime {
 
                 /* Build VRAM or O_DIRECT SSD descriptors (F8_E4M3 tables are always gathered from the SSD) */
                 const bool have_raw_bin = !raw_ple_bin_path.empty() && raw_ple_bin_rows > 0u;
-                bool vram_eligible = want_vram && (!raw_shards.empty() || have_raw_bin);
+                bool vram_format_ok = (!raw_shards.empty() || have_raw_bin);
+                uint64_t ple_table_bytes = 0ULL;
+                if (have_raw_bin) {
+                    ple_table_bytes = raw_ple_bin_rows * static_cast<uint64_t>(ple.head_dim) *
+                                      ((raw_ple_bin_wdt == 0u) ? 4ULL : 2ULL);
+                }
                 for (size_t si = 0u; si < raw_shards.size(); ++si) {
                     const auto& rs = raw_shards[si];
-                    if ((rs.fmt != 0u && rs.fmt != 1u) || !ple.fp8_scales[si].empty()) { vram_eligible = false; break; }
+                    if ((rs.fmt != 0u && rs.fmt != 1u) || !ple.fp8_scales[si].empty()) {
+                        vram_format_ok = false;
+                        break;
+                    }
+                    if (!have_raw_bin) {
+                        if (const TensorEntry* pw = rs.store->get(rs.w_name)) ple_table_bytes += pw->byte_len;
+                        if (rs.fmt == 1u) {
+                            if (const TensorEntry* ps = rs.store->get(rs.s_name)) ple_table_bytes += ps->byte_len;
+                            if (const TensorEntry* pb = rs.store->get(rs.b_name)) ple_table_bytes += pb->byte_len;
+                        }
+                    }
                 }
+                if (!want_vram && ple_mode_is_auto && vram_format_ok && ple_table_bytes > 0ULL) {
+                    const uint64_t avail_b = read_memavailable_kb() * 1024ULL;
+                    bool auto_pin = be_engram_should_auto_pin_vram(ple_table_bytes, avail_b);
+                    if (e->roce && ws > 1u) {
+                        uint8_t vote[64]{};
+                        vote[0] = auto_pin ? 1u : 0u;
+                        int agree = 0;
+                        if (be_roce_agree_ctrl_64b(e->roce, vote, &agree) != BE_OK || !agree) {
+                            auto_pin = false;
+                        }
+                    }
+                    if (auto_pin) {
+                        want_vram = true;
+                        if (rank == 0u) {
+                            fprintf(stderr,
+                                    "[qwen4] --ple auto: pinning %.2f GiB PLE table to VRAM (%.2f GiB MemAvailable, 8.0 GiB headroom)\n",
+                                    static_cast<double>(ple_table_bytes) / (1024.0 * 1024.0 * 1024.0),
+                                    static_cast<double>(avail_b) / (1024.0 * 1024.0 * 1024.0));
+                        }
+                    }
+                }
+                bool vram_eligible = want_vram && vram_format_ok;
 
                 if (ok_pk && ok_pv && ok_nk && ok_nq && ok_nc && ok_cw &&
                     (!raw_shards.empty() || have_raw_bin) && ple.mults.size() >= 3u && !ple.sizes.empty()) {
@@ -6201,7 +6247,7 @@ struct Qwen4Runtime {
             M >= 1u && M <= 16u && M <= e->alloc_m_rows)
         {
             const uint32_t sp = (start_pos + M > 2051u) ? 1u : 0u;
-            const uint32_t lg = compute_logits ? 1u : 0u;
+            const uint32_t lg = !compute_logits ? 0u : (e->need_all_logits ? 2u : 1u);
             const bool ple_pre = ple.active && !ple.vram_mode;
             const bool ple_vram_ok = !ple.active || ple_pre ||
                 (ple.vram_mode && ple.d_vram_shards != nullptr && ple.d_ple_hist != nullptr);
@@ -6267,7 +6313,7 @@ struct Qwen4Runtime {
                 const bool cap0 = verify_capture_row0 && (M == 2u) && zero_replay_supported;
                 const uint32_t sig_ple = ple_pre ? 1u : 0u;
                 const uint32_t sig_kv  = e->opts.kv_mode;
-                const uint32_t sig_ch  = (compute_logits && e->cert_head_ready) ? 1u : 0u;
+                const uint32_t sig_ch  = (compute_logits && !e->need_all_logits && e->cert_head_ready) ? 1u : 0u;
                 const uint32_t sig_r0  = cap0 ? 1u : 0u;
                 if (g.ready && (g.sig_d_ids != d_ids || g.sig_ple_preloaded != sig_ple ||
                                 g.sig_kv_mode != sig_kv || g.sig_cert_head != sig_ch ||
@@ -6545,7 +6591,7 @@ struct Qwen4Runtime {
         mtp.engaged = true;
 
         const uint32_t sp = (mtp_pos + 1u > 2051u) ? 1u : 0u;
-        const uint32_t ch = e->cert_head_ready ? 1u : 0u;
+        const uint32_t ch = e->need_all_logits ? 2u : (e->cert_head_ready ? 1u : 0u);
         bool idx_pool_cont = true;
         const uint32_t req_blk = mtp_pos / idx_block_size;
         for (const auto& ML : mtp.layers) {
@@ -7578,6 +7624,330 @@ struct Qwen4Runtime {
             spine_prop, plan.num_nodes, out_win.accepted_drafts,
             out_win.won_via_branch, draft_ms, ver_ms);
         return true;
+    }
+
+    /* Native 1-Step MTP Full-Logits Proposal (CUDA-Graphed via mtp_graphs[sp][2], zero D2H sync!):
+     * Populates e->d_logits[0..V-1] with exact MTP draft logits for lossless Leviathan T > 0 sampling. */
+    bool mtp_propose_logits(be_engine* e, int32_t anchor_tok, uint32_t pos) {
+        if (!loaded || !mtp.loaded || !e || !has_prev_h4) return false;
+        const uint32_t mtp_pos = (pos > 0u && pos == last_h4_pos + 1u) ? last_h4_pos : pos;
+        if (mtp_pos >= max_seq) return false;
+
+        e->prof_mark(be_engine::PB_DRAFT);
+        mtp.engaged = true;
+
+        const bool saved_cert = e->cert_head_ready;
+        e->cert_head_ready = false;
+        e->need_all_logits = true;
+
+        const uint32_t sp = (mtp_pos + 1u > 2051u) ? 1u : 0u;
+        constexpr uint32_t ch = 2u; /* dedicated full-logits slot (no proxy2, no cert_head) */
+        bool idx_pool_cont = true;
+        const uint32_t req_blk = mtp_pos / idx_block_size;
+        for (const auto& ML : mtp.layers) {
+            if (ML.is_qsa && ML.has_indexer && ML.idx_pooled_done < req_blk) {
+                idx_pool_cont = false;
+                break;
+            }
+        }
+        const bool use_graph = q4_mtp_graph_eligible && q4_graph_prealloc_done &&
+                               (e->opts.use_cuda_graph != 0) && !e->prof_enabled &&
+                               !q4_internal_graph_disabled() && idx_pool_cont &&
+                               !mtp_graphs[sp][ch].failed;
+
+        bool ran_ok = true;
+        if (use_graph) {
+            if (!ensure_exl3_yh_for_graph(e)) {
+                e->cert_head_ready = saved_cert;
+                e->need_all_logits = false;
+                return false;
+            }
+            const bool emb_pre = exl3_emb.active;
+            if (emb_pre && !ensure_mtp_scratch(1u)) {
+                e->cert_head_ready = saved_cert;
+                e->need_all_logits = false;
+                return false;
+            }
+
+            Q4GraphSlot& g = mtp_graphs[sp][ch];
+            if (g.ready && g.sig_kv_mode != e->opts.kv_mode) {
+                destroy_q4_graph_slot(g);
+            }
+            if (emb_pre && !embed_rows(e, d_mtp_ids, &anchor_tok, 1u, d_mtp_emb)) {
+                e->cert_head_ready = saved_cert;
+                e->need_all_logits = false;
+                return false;
+            }
+            h_graph_pos_pin[1] = static_cast<int32_t>(mtp_pos);
+            h_graph_pos_pin[2] = anchor_tok;
+            cudaMemcpyAsync(&d_graph_pos[1], &h_graph_pos_pin[1], sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+            cudaMemcpyAsync(d_mtp_ids,       &h_graph_pos_pin[2], sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+
+            auto emit_mtp_logits = [&]() -> bool {
+                if (!run_mtp_rows_dev(e, d_last_h4, d_mtp_ids, 1u, mtp_pos, &d_graph_pos[1], static_cast<int>(sp), true,
+                                      emb_pre ? d_mtp_emb : nullptr)) {
+                    return false;
+                }
+                run_lm_head_argmax(e, e->d_norm, 1u);
+                return true;
+            };
+
+            if (g.warmup == 0u) {
+                ran_ok = emit_mtp_logits();
+                if (ran_ok) g.warmup = 1u;
+            } else if (!g.ready) {
+                const auto tg0 = std::chrono::steady_clock::now();
+                const uint64_t l0 = e->cur_launches;
+                bool cap_ok = (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+                if (cap_ok) {
+                    cap_ok = emit_mtp_logits();
+                    cudaGraph_t gr = nullptr;
+                    const cudaError_t e_end = cudaStreamEndCapture(e->stream, &gr);
+                    if (cap_ok && e_end == cudaSuccess && gr != nullptr) {
+                        cudaGraphExec_t ex = nullptr;
+                        if (cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0) == cudaSuccess && ex != nullptr) {
+                            g.graph       = gr;
+                            g.exec        = ex;
+                            g.launches    = e->cur_launches - l0;
+                            g.sig_kv_mode = e->opts.kv_mode;
+                            g.ready       = true;
+                        } else {
+                            cudaGraphDestroy(gr);
+                            cap_ok = false;
+                        }
+                    } else {
+                        if (gr) cudaGraphDestroy(gr);
+                        cap_ok = false;
+                    }
+                }
+                e->cur_launches = l0;
+                e->graph_record_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tg0).count();
+                if (g.ready) {
+                    ran_ok = (cudaGraphLaunch(g.exec, e->stream) == cudaSuccess);
+                    e->cur_launches += g.launches;
+                } else {
+                    g.failed = true;
+                    ran_ok = emit_mtp_logits();
+                }
+            } else {
+                ran_ok = (cudaGraphLaunch(g.exec, e->stream) == cudaSuccess);
+                e->cur_launches += g.launches;
+            }
+            if (ran_ok) {
+                mtp.kv_len = mtp_pos + 1u;
+                const uint32_t new_blk = (mtp_pos + 1u) / idx_block_size;
+                for (auto& ML : mtp.layers) {
+                    if (ML.is_qsa && ML.has_indexer) ML.idx_pooled_done = new_blk;
+                }
+            }
+        } else {
+            ran_ok = run_mtp_rows(e, d_last_h4, &anchor_tok, 1u, mtp_pos, true);
+            if (ran_ok) run_lm_head_argmax(e, e->d_norm, 1u);
+        }
+
+        e->cert_head_ready = saved_cert;
+        e->need_all_logits = false;
+        e->prof_mark(be_engine::PB_NONE);
+        if (!ran_ok || e->roce_fault) return false;
+        mtp.last_anchor = anchor_tok;
+        mtp.last_pos    = mtp_pos;
+        return true;
+    }
+
+    /* Lossless Leviathan et al. Rejection-Sampled 1-Step Native MTP for T > 0 (`top_k`, `top_p`,
+     * `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `logit_bias`).
+     * 100% on-GPU (zero 1 MB logits D2H, mathematically exact marginal distribution p_0(x))! */
+    bool generate_mtp_spec_sampled(
+        be_engine* e,
+        int32_t anchor_tok,
+        uint32_t pos,
+        const be_sampling_desc_v2_t* sampling,
+        const int32_t* fallback_gen_hist,
+        uint32_t fallback_gen_len,
+        int32_t out_toks[2],
+        uint32_t& out_count,
+        bool& out_accepted)
+    {
+        out_count = 0u;
+        out_accepted = false;
+#if !defined(__CUDACC__)
+        (void)e; (void)anchor_tok; (void)pos; (void)sampling;
+        (void)fallback_gen_hist; (void)fallback_gen_len; (void)out_toks;
+        return false;
+#else
+        using namespace bloodengine::spark::sampling;
+        using namespace bloodengine::spark::certified_sampler;
+        if (!loaded || !mtp.loaded || !e || !sampling || !has_prev_h4 || pos + 2u >= max_seq) return false;
+        if (!e->leviathan_mtp.ensure(V) || !e->cert_sampler.ensure()) return false;
+
+        const SparkGpuSampleParams sp = make_sample_params(V, sampling, static_cast<uint64_t>(pos));
+        if (sp.temperature <= 0.0f || sp.top_k == 1u) return false;
+
+        const bool use_zero_replay = q4_zero_replay_enabled() && zero_replay_supported &&
+            pos != 2050u && pos > 0u && has_prev_h4 && last_h4_pos + 1u == pos && mtp.kv_len <= pos;
+        bloodengine::spark::qwen4::PleHistoryState post0_ple_hist{};
+        if (use_zero_replay) {
+            if (!ensure_snapshot_memory()) return false;
+            snap_mtp_last_anchor    = mtp.last_anchor;
+            snap_mtp_last_pos       = mtp.last_pos;
+            snap_mtp_prev_was_chunk = true;
+            if (ple.active) {
+                if (!ple.sync_hist_from_gpu(e->stream)) return false;
+                post0_ple_hist.prev2 = ple.hist.prev1;
+                post0_ple_hist.prev1 = anchor_tok;
+            }
+        } else {
+            if (!snapshot_state(e)) return false;
+        }
+
+        /* 1. MTP 1-step full draft logits -> apply penalties/bias -> sample x_1 ~ q(x) on GPU */
+        if (!mtp_propose_logits(e, anchor_tok, pos)) return false;
+        const float* d_q_eff = nullptr;
+        if (!spark_prepare_penalized_logits_gpu(
+                e, e->d_logits, V, sampling, fallback_gen_hist, fallback_gen_len,
+                e->leviathan_mtp.d_q_logits, &d_q_eff, nullptr, nullptr, true)) {
+            return false;
+        }
+
+        CertSampleConfig p0_cfg{};
+        p0_cfg.vocab_size     = V;
+        p0_cfg.fsm_words      = 0u;
+        p0_cfg.temperature    = sp.temperature;
+        p0_cfg.top_p          = sp.top_p;
+        p0_cfg.top_k          = sp.top_k;
+        p0_cfg.min_p          = sp.min_p;
+        p0_cfg.top_logprobs_k = 0u;
+        p0_cfg.vocab_offset   = 0u;
+        p0_cfg.seed           = sp.rng_seed;
+        p0_cfg.req_id         = 0ULL;
+        p0_cfg.token_pos      = static_cast<uint64_t>(pos);
+
+        CertSampleConfig q_cfg = p0_cfg;
+        q_cfg.token_pos = static_cast<uint64_t>(pos) ^ 0x44524146545F5131ULL;
+
+        int32_t draft_tok = 0;
+        if (e->leviathan_mtp.extract_nucleus_and_sample(
+                e->cert_sampler, d_q_eff, nullptr, q_cfg,
+                e->leviathan_mtp.d_q_meta, e->stream, &draft_tok, true) != cudaSuccess) {
+            return false;
+        }
+        if (draft_tok < 0 || static_cast<uint32_t>(draft_tok) >= V) return false;
+
+        if (use_zero_replay) {
+            snap_ple_hist           = post0_ple_hist;
+            snap_last_h4_pos        = pos;
+            snap_has_prev_h4        = true;
+            snap_mtp_kv_len         = mtp.kv_len;
+            const uint32_t blk_sz   = (zero_replay_idx_block_size > 0u) ? zero_replay_idx_block_size : 4u;
+            const uint32_t post0_blk = (pos + 1u) / blk_sz;
+            snap_idx_pooled.resize(layers.size(), 0u);
+            for (size_t li = 0u; li < layers.size(); ++li) {
+                if (layers[li].is_qsa) snap_idx_pooled[li] = post0_blk;
+            }
+            snap_mtp_idx_pooled.resize(mtp.layers.size(), 0u);
+            for (size_t mi = 0u; mi < mtp.layers.size(); ++mi) {
+                snap_mtp_idx_pooled[mi] = mtp.layers[mi].idx_pooled_done;
+            }
+            snap_valid = true;
+        }
+
+        /* 2. Parallel W=2 Target Verify (CUDA-Graphed bb_graphs[2][0][sp][mp]) + W=2 Full LM Head */
+        const int32_t verify_ids[2] = { anchor_tok, draft_tok };
+        if (cudaMemcpyAsync(e->d_tok_in, verify_ids, 2u * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) != cudaSuccess) {
+            return false;
+        }
+        e->prof_in_verify = true;
+        verify_capture_row0 = use_zero_replay;
+        const bool fwd_ok = forward_rows(e, e->d_tok_in, verify_ids, 2u, pos, nullptr, false);
+        verify_capture_row0 = false;
+        if (!fwd_ok) {
+            e->prof_in_verify = false;
+            return false;
+        }
+        e->prof_mark(be_engine::PB_VERIFY);
+        const bool saved_cert = e->cert_head_ready;
+        e->cert_head_ready = false;
+        e->need_all_logits = true;
+        run_lm_head_argmax(e, e->d_norm, 2u);
+        e->cert_head_ready = saved_cert;
+        e->need_all_logits = false;
+        e->prof_mark(be_engine::PB_NONE);
+        e->prof_in_verify = false;
+        if (e->roce_fault) return false;
+
+        /* 3. Row-0 Target Nucleus + Exact Leviathan Accept/Reject + Residual norm(max(0, p_0 - q)) on GPU */
+        const float* d_p0_eff = nullptr;
+        if (!spark_prepare_penalized_logits_gpu(
+                e, e->d_logits, V, sampling, fallback_gen_hist, fallback_gen_len,
+                e->leviathan_mtp.d_p0_logits, &d_p0_eff, nullptr, nullptr, true)) {
+            return false;
+        }
+        if (e->leviathan_mtp.extract_nucleus_and_sample(
+                e->cert_sampler, d_p0_eff, nullptr, p0_cfg,
+                e->leviathan_mtp.d_p0_meta, e->stream, nullptr, true) != cudaSuccess) {
+            return false;
+        }
+        LeviathanDecision dec{};
+        if (e->leviathan_mtp.accept_or_residual(
+                e->cert_sampler, d_q_eff, d_p0_eff,
+                e->leviathan_mtp.d_q_meta, e->leviathan_mtp.d_p0_meta,
+                p0_cfg, e->stream, &dec, true) != cudaSuccess) {
+            return false;
+        }
+
+        if (dec.accepted != 0u) {
+            /* Accepted x_1! Sample bonus token from row 1 (`e->d_logits + V`) with exact updated penalty history! */
+            const int32_t* base_hist = (sampling->gen_history_ptr != 0ULL && sampling->gen_history_len > 0u)
+                ? reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(sampling->gen_history_ptr))
+                : fallback_gen_hist;
+            const uint32_t base_len = (sampling->gen_history_ptr != 0ULL && sampling->gen_history_len > 0u)
+                ? sampling->gen_history_len
+                : fallback_gen_len;
+            const bool has_pen = ((sp.repetition_penalty != 1.0f && sp.repetition_penalty > 0.0f) ||
+                                  sp.frequency_penalty != 0.0f || sp.presence_penalty != 0.0f);
+            be_sampling_desc_v2_t bonus_desc = *sampling;
+            const int32_t* bonus_hist = base_hist;
+            uint32_t bonus_hist_len = base_len;
+            if (has_pen) {
+                e->leviathan_bonus_hist_scratch.clear();
+                if (base_hist && base_len > 0u) {
+                    e->leviathan_bonus_hist_scratch.assign(base_hist, base_hist + base_len);
+                }
+                e->leviathan_bonus_hist_scratch.push_back(draft_tok);
+                bonus_hist = e->leviathan_bonus_hist_scratch.data();
+                bonus_hist_len = static_cast<uint32_t>(e->leviathan_bonus_hist_scratch.size());
+                bonus_desc.gen_history_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bonus_hist));
+                bonus_desc.gen_history_len = bonus_hist_len;
+            }
+
+            SparkGpuSampleResult bres{};
+            if (spark_enqueue_gpu_sample(
+                    e, e->d_logits + static_cast<size_t>(V), V, &bonus_desc,
+                    bonus_hist, bonus_hist_len, static_cast<uint64_t>(pos + 1u),
+                    &bres, /*sync_out=*/true, /*enable_pdl=*/true) != cudaSuccess) {
+                return false;
+            }
+            out_toks[0]  = draft_tok;
+            out_toks[1]  = bres.sampled_token_id;
+            out_count    = 2u;
+            out_accepted = true;
+            return true;
+        }
+
+        /* Rejected: restore exact post-row-0 recurrent state and emit exact residual sample! */
+        if (!restore_state(e)) return false;
+        if (!use_zero_replay) {
+            if (cudaMemcpyAsync(e->d_tok_in, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) != cudaSuccess) {
+                return false;
+            }
+            if (!forward_rows(e, e->d_tok_in, &anchor_tok, 1u, pos, nullptr, false)) return false;
+        }
+        out_toks[0]  = dec.token_out;
+        out_count    = 1u;
+        out_accepted = false;
+        return !e->roce_fault;
+#endif
     }
 
     void free_gpu() {

@@ -5022,8 +5022,10 @@ struct Hy41Runtime {
             const double v = std::strtod(env_ram_gb, &endp);
             if (endp != env_ram_gb && std::isfinite(v) && v >= 0.0) req_ram_gb = v;
         }
+        const bool mode_is_auto = !mode_is_vram && !mode_is_ram && !mode_is_ssd && (req_ram_gb < 0.0);
         const bool is_tp1 = (!e->roce || tp_ws <= 1u);
-        const bool want_vram = mode_is_vram || (is_tp1 && (mode_is_ram || req_ram_gb > 0.0));
+        bool want_vram = mode_is_vram || (is_tp1 && (mode_is_ram || req_ram_gb > 0.0));
+        bool auto_pinned_vram = false;
 
         /* Parse `engram_layer_head_vocab_sizes` ("2","12","22","32") from cfg or root_cfg */
         const JVal* vh_map = cfg ? cfg->get("engram_layer_head_vocab_sizes") : nullptr;
@@ -5164,7 +5166,48 @@ struct Hy41Runtime {
             }
             if (d_loc) cudaFree(d_loc);
             if (d_all) cudaFree(d_all);
+        }
 
+        uint64_t total_local_engram_bytes = 0ULL;
+        for (uint32_t s = 0u; s < hy::kNumEngramLayers; ++s) {
+            if (local_opened[s]) total_local_engram_bytes += engram[s].reader.data_bytes;
+        }
+        if (!want_vram && mode_is_auto && total_local_engram_bytes > 0ULL) {
+            if (is_tp1) {
+                const uint64_t avail_b = read_memavailable_kb() * 1024ULL;
+                if (be_engram_should_auto_pin_vram(total_local_engram_bytes, avail_b)) {
+                    want_vram = true;
+                    auto_pinned_vram = true;
+                    if (tp_rank == 0u) {
+                        fprintf(stderr,
+                                "[Hy41] --engram auto: pinning %.2f GiB Engram tables to VRAM (%.2f GiB MemAvailable, 8.0 GiB headroom)\n",
+                                static_cast<double>(total_local_engram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                                static_cast<double>(avail_b) / (1024.0 * 1024.0 * 1024.0));
+                    }
+                }
+            } else if (tp_ws <= 4u) {
+                bool all_have_local = (local_disk_mask != 0u);
+                uint32_t min_mib = all_avail_mib[0];
+                for (uint32_t r = 0u; r < tp_ws; ++r) {
+                    if (all_disk_masks[r] != local_disk_mask) all_have_local = false;
+                    if (all_avail_mib[r] < min_mib) min_mib = all_avail_mib[r];
+                }
+                const uint64_t min_avail_b = static_cast<uint64_t>(min_mib) << 20u;
+                if (all_have_local && be_engram_should_auto_pin_vram(total_local_engram_bytes, min_avail_b)) {
+                    want_vram = true;
+                    auto_pinned_vram = true;
+                    if (tp_rank == 0u) {
+                        fprintf(stderr,
+                                "[Hy41] --engram auto: pinning %.2f GiB Engram tables to VRAM across TP=%u (min %.2f GiB MemAvailable, 8.0 GiB headroom)\n",
+                                static_cast<double>(total_local_engram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                                tp_ws,
+                                static_cast<double>(min_avail_b) / (1024.0 * 1024.0 * 1024.0));
+                    }
+                }
+            }
+        }
+
+        if (e->roce && tp_ws > 1u && tp_ws <= 4u) {
             /* Assign deterministic cluster ownership [0, 1, 0, 1] on TP=2 and [0, 1, 2, 3] on TP=4! */
             for (uint32_t s = 0u; s < hy::kNumEngramLayers; ++s) {
                 if (want_vram) {
@@ -5191,7 +5234,8 @@ struct Hy41Runtime {
         uint64_t rem_vram_budget = 0ULL;
         const bool has_explicit_ram_gb = (req_ram_gb > 0.0);
         if (want_vram && !mode_is_ssd) {
-            const double safe_avail_gib = (avail_gib_pre > 6.0) ? (avail_gib_pre - 6.0) : 0.0;
+            const double headroom_gib = auto_pinned_vram ? 8.0 : 6.0;
+            const double safe_avail_gib = (avail_gib_pre > headroom_gib) ? (avail_gib_pre - headroom_gib) : 0.0;
             const uint64_t safe_cap_b = (avail_gib_pre > 0.0)
                 ? static_cast<uint64_t>(safe_avail_gib * 1024.0 * 1024.0 * 1024.0)
                 : UINT64_MAX;
@@ -8271,9 +8315,9 @@ struct Hy41Runtime {
             const TargetGraphKey gkey{
                 M,
                 g_sparse ? uint8_t(1) : uint8_t(0),
-                compute_logits ? uint8_t(1) : uint8_t(0),
+                compute_logits ? (e->need_all_logits ? uint8_t(2) : uint8_t(1)) : uint8_t(0),
                 ssd_engram_mask,
-                (compute_logits && e->cert_head_ready) ? uint8_t(1) : uint8_t(0)
+                (compute_logits && !e->need_all_logits && e->cert_head_ready) ? uint8_t(1) : uint8_t(0)
             };
             auto it = target_graphs.find(gkey);
             bool capture_ok = (it != target_graphs.end());

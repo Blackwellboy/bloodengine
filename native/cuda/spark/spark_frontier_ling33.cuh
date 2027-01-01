@@ -2563,16 +2563,17 @@ struct Ling33Runtime {
     bool banks_checked = false;
     bool skip_draft = false;
 
-    // Graphs capture both the input and output addresses. Keep plain and verify
-    // graphs separate for each possible input bank.
+    // Graphs capture both the input and output addresses. Keep plain, greedy,
+    // full-logits (`need_all_logits`), and verify graphs separate per state bank.
     static constexpr int kStateVariants = 4;
-    cudaGraph_t     bb_graphs[kL33MaxGraphM + 1u][3][kStateVariants]{};
-    cudaGraphExec_t bb_execs[kL33MaxGraphM + 1u][3][kStateVariants]{};
-    uint64_t        bb_graph_launches[kL33MaxGraphM + 1u][3][kStateVariants]{};
-    const int32_t*  bb_graph_ids_ptr[kL33MaxGraphM + 1u][3][kStateVariants]{};
-    uint32_t        bb_graph_hits[kL33MaxGraphM + 1u][3][kStateVariants]{};
-    bool            bb_graph_ready[kL33MaxGraphM + 1u][3][kStateVariants]{};
-    uint8_t         bb_graph_cert_head[kL33MaxGraphM + 1u][3][kStateVariants]{};
+    static constexpr int kLgVariants    = 4; /* 0=no_logits, 1=greedy_last, 2=all_rows_argmax, 3=full_logits */
+    cudaGraph_t     bb_graphs[kL33MaxGraphM + 1u][kLgVariants][kStateVariants]{};
+    cudaGraphExec_t bb_execs[kL33MaxGraphM + 1u][kLgVariants][kStateVariants]{};
+    uint64_t        bb_graph_launches[kL33MaxGraphM + 1u][kLgVariants][kStateVariants]{};
+    const int32_t*  bb_graph_ids_ptr[kL33MaxGraphM + 1u][kLgVariants][kStateVariants]{};
+    uint32_t        bb_graph_hits[kL33MaxGraphM + 1u][kLgVariants][kStateVariants]{};
+    bool            bb_graph_ready[kL33MaxGraphM + 1u][kLgVariants][kStateVariants]{};
+    uint8_t         bb_graph_cert_head[kL33MaxGraphM + 1u][kLgVariants][kStateVariants]{};
     uint32_t        graph_scratch_rows = kL33MaxGraphM;
 
     cudaGraph_t     dsp_graphs[kDspMaxGraphK + 1u]{};
@@ -2590,7 +2591,7 @@ struct Ling33Runtime {
 
     void destroy_bb_graphs() {
         for (uint32_t m = 0u; m <= kL33MaxGraphM; ++m) {
-            for (int lg = 0; lg < 3; ++lg) {
+            for (int lg = 0; lg < kLgVariants; ++lg) {
                 for (int sn = 0; sn < kStateVariants; ++sn) {
                     if (bb_execs[m][lg][sn])  { cudaGraphExecDestroy(bb_execs[m][lg][sn]); bb_execs[m][lg][sn] = nullptr; }
                     if (bb_graphs[m][lg][sn]) { cudaGraphDestroy(bb_graphs[m][lg][sn]);    bb_graphs[m][lg][sn] = nullptr; }
@@ -6212,9 +6213,9 @@ struct Ling33Runtime {
                                    (d_graph_pos != nullptr) && (h_l33_pin != nullptr);
 
         if (graph_allowed) {
-            const int lg   = all_rows_argmax ? 2 : (compute_logits ? 1 : 0);
+            const int lg   = all_rows_argmax ? 2 : (!compute_logits ? 0 : (e->need_all_logits ? 3 : 1));
             const int snap = (second_bank ? 2 : 0) + (rec_snap ? 1 : 0);
-            const uint8_t cur_ch = (lg > 0 && e->cert_head_ready) ? 1u : 0u;
+            const uint8_t cur_ch = (lg > 0 && !e->need_all_logits && e->cert_head_ready) ? 1u : 0u;
             constexpr uint32_t min_hits = 1u;
             if (bb_graph_ready[M][lg][snap] &&
                 (bb_graph_ids_ptr[M][lg][snap] != d_ids || bb_graph_cert_head[M][lg][snap] != cur_ch)) {

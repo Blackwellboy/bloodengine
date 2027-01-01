@@ -996,4 +996,52 @@ static inline int be_engram_pin_ram(
     return store->pin_ram(ram_budget_bytes, max_shards);
 }
 
+/* Advisory Linux /proc/meminfo MemAvailable parser & auto-VRAM pinning heuristic
+ * (`--ple auto` / `--engram auto`): pins tables into VRAM when `table_bytes + headroom <= MemAvailable`
+ * (default 8 GiB headroom on UMA systems like 128 GB DGX Spark). Advisory only — never refuses loads. */
+static constexpr uint64_t BE_ENGRAM_AUTO_VRAM_HEADROOM_BYTES = (8ULL << 30);
+
+static inline uint64_t be_engram_parse_memavailable_kb(const char* meminfo_text) {
+    if (!meminfo_text) return 0ULL;
+    const char* p = meminfo_text;
+    while (*p != '\0') {
+        if (strncmp(p, "MemAvailable:", 13) == 0) {
+            unsigned long long kb = 0ULL;
+            if (sscanf(p + 13, " %llu", &kb) == 1) {
+                return static_cast<uint64_t>(kb);
+            }
+            return 0ULL;
+        }
+        const char* nl = strchr(p, '\n');
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return 0ULL;
+}
+
+static inline uint64_t be_engram_linux_memavailable_bytes(void) {
+#if defined(__linux__)
+    FILE* f = fopen("/proc/meminfo", "r");
+    if (!f) return 0ULL;
+    char buf[4096];
+    const size_t n = fread(buf, 1u, sizeof(buf) - 1u, f);
+    fclose(f);
+    buf[n] = '\0';
+    const uint64_t kb = be_engram_parse_memavailable_kb(buf);
+    return kb * 1024ULL;
+#else
+    return 0ULL;
+#endif
+}
+
+static inline bool be_engram_should_auto_pin_vram(
+    uint64_t table_bytes,
+    uint64_t mem_avail_bytes,
+    uint64_t headroom_bytes = BE_ENGRAM_AUTO_VRAM_HEADROOM_BYTES
+) {
+    if (table_bytes == 0ULL || mem_avail_bytes == 0ULL) return false;
+    if (mem_avail_bytes <= headroom_bytes) return false;
+    return table_bytes <= (mem_avail_bytes - headroom_bytes);
+}
+
 #endif /* BLOODENGINE_ENGRAM_H */

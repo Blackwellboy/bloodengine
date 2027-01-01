@@ -4201,8 +4201,11 @@ struct be_engine {
     bloodengine::spark::sampling::SparkGpuSamplerWorkspace gpu_sampler;
     SparkFastExactSamplerWorkspace fast_sampler;
     bloodengine::spark::certified_sampler::SparkCertifiedSamplerWorkspace cert_sampler;
+    bloodengine::spark::certified_sampler::SparkLeviathanMtpWorkspace leviathan_mtp;
     bloodengine::spark::hybrids::SparkGdnWy64Scratch gdn_wy64_sc;
 #endif
+    bool logged_tpos_spec_bypass = false;
+    std::vector<int32_t> leviathan_bonus_hist_scratch;
     float* d_logits_full_tp = nullptr;
     uint32_t logits_full_tp_cap = 0u;
     int32_t* h_batch_tok_pin = nullptr;
@@ -4388,14 +4391,15 @@ static inline bool dp4a_jangh2_ok(const BeMatrix& m) {
 
 static inline bool dp4a_gu_pair_ok(const BeMatrix& g, const BeMatrix& u) {
     if (g.gs != 64u && g.gs != 128u) return false; // The joined kernel has no groups of 32.
-    return ((g.bits == u.bits) && (g.bits == 2u || g.bits == 4u || g.bits == 6u || g.bits == 8u)) ||
-           (g.bits == 3u && u.bits == 2u);
+    return ((g.bits == u.bits) && (g.bits == 2u || g.bits == 3u || g.bits == 4u || g.bits == 6u || g.bits == 8u)) ||
+           (g.bits == 3u && u.bits == 2u) ||
+           (g.bits == 2u && u.bits == 3u);
 }
 
 static inline bool dp4a_qkva_ok(const CausalLayer& L, bool has_sep_agate) {
     if (L.fused_q_gate || L.q_proj.d_bias || L.k_proj.d_bias || L.v_proj.d_bias) return false;
     if (has_sep_agate && L.agate_proj.d_bias) return false;
-    auto b_ok = [](uint32_t b) { return b == 4u || b == 6u || b == 8u; };
+    auto b_ok = [](uint32_t b) { return b == 2u || b == 3u || b == 4u || b == 6u || b == 8u; };
     if (!dp4a_affine_ok(L.q_proj) || !dp4a_affine_ok(L.k_proj) || !dp4a_affine_ok(L.v_proj)) return false;
     if (!b_ok(L.q_proj.bits) || !b_ok(L.k_proj.bits) || !b_ok(L.v_proj.bits)) return false;
     const uint32_t gs = L.q_proj.gs;
@@ -5671,6 +5675,234 @@ static void run_lm_head_argmax(be_engine* e, const float* head_in, uint32_t W) {
 /* ============================================================================
  * 6. Causal Forward Step (Supports ALL Families, KV Modes, CUDA Graph, & TP=2!)
  * ============================================================================ */
+/* Unified On-GPU Certified Sampler & Leviathan Sampled-MTP Helpers:
+ *   Routes all eligible T > 0 / top_k / top_p / min_p / penalty / FSM
+ *   requests through 4-kernel (or 6-kernel with penalties) SparkCertifiedSampler
+ *   with 4-byte d_tok_out D2H when logprobs aren't requested! */
+static inline bool spark_cert_sampler_enabled() noexcept {
+    static const bool en = []() {
+        const char* v = std::getenv("BE_CERT_SAMPLER");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return en;
+}
+
+static inline bool spark_sampled_mtp_eligible(const be_sampling_desc_v2_t* desc) noexcept {
+    if (!desc) return false;
+    if (bloodengine::spark::sampling::sampling_is_unconstrained_greedy(desc)) return false;
+    if (!bloodengine::spark::sampling::samp_is_finite_f32(desc->temperature) || desc->temperature <= 0.0f) return false;
+    if (desc->top_k == 1u) return false;
+    if (bloodengine::spark::sampling::samp_is_finite_f32(desc->top_a) && desc->top_a > 0.0f) return false;
+    if (desc->want_logprobs != 0u || desc->top_logprobs > 0u) return false;
+    if (desc->fsm_bitmask_words > 0u && desc->fsm_bitmask_ptr != 0ULL) return false;
+    return true;
+}
+
+#if defined(__CUDACC__)
+static inline bool spark_prepare_penalized_logits_gpu(
+    be_engine* e,
+    const float* d_src_logits,
+    uint32_t vocab_size,
+    const be_sampling_desc_v2_t* desc,
+    const int32_t* fallback_gen_hist,
+    uint32_t fallback_gen_len,
+    float* d_dst_override,
+    const float** out_d_logits,
+    const uint32_t** out_d_fsm,
+    uint32_t* out_fsm_words,
+    bool enable_pdl = true)
+{
+    using namespace bloodengine::spark::sampling;
+    if (!e || !d_src_logits || vocab_size == 0u || !out_d_logits) return false;
+
+    auto& ws = e->gpu_sampler;
+    const SparkGpuSampleParams p = make_sample_params(vocab_size, desc, 0ULL);
+
+    const uint32_t* h_fsm = (desc && desc->fsm_bitmask_ptr != 0ULL && desc->fsm_bitmask_words > 0u)
+        ? reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(desc->fsm_bitmask_ptr))
+        : nullptr;
+    const uint32_t fsm_words = h_fsm ? std::min<uint32_t>(desc->fsm_bitmask_words, (vocab_size + 31u) >> 5u) : 0u;
+
+    const int32_t* h_hist = (desc && desc->gen_history_ptr != 0ULL && desc->gen_history_len > 0u)
+        ? reinterpret_cast<const int32_t*>(static_cast<uintptr_t>(desc->gen_history_ptr))
+        : fallback_gen_hist;
+    const uint32_t hist_len = (desc && desc->gen_history_ptr != 0ULL && desc->gen_history_len > 0u)
+        ? desc->gen_history_len
+        : fallback_gen_len;
+    const bool need_hist = (h_hist != nullptr && hist_len > 0u) &&
+                           ((p.repetition_penalty != 1.0f && p.repetition_penalty > 0.0f) ||
+                            p.frequency_penalty != 0.0f || p.presence_penalty != 0.0f);
+
+    const be_logit_bias_entry_v2_t* raw_biases =
+        (desc && desc->logit_bias_ptr != 0ULL && desc->logit_bias_len > 0u)
+        ? reinterpret_cast<const be_logit_bias_entry_v2_t*>(static_cast<uintptr_t>(desc->logit_bias_ptr))
+        : nullptr;
+    canonicalize_logit_biases(raw_biases, raw_biases ? desc->logit_bias_len : 0u, vocab_size, ws.host_bias_scratch);
+    const uint32_t bias_len = static_cast<uint32_t>(ws.host_bias_scratch.size());
+    const bool need_mod = need_hist || (bias_len > 0u);
+
+    if (h_fsm || need_mod || d_dst_override != nullptr) {
+        if (!ws.ensure(vocab_size, fsm_words, need_hist ? hist_len : 0u, bias_len, e->stream)) return false;
+    }
+    if (h_fsm && fsm_words > 0u) {
+        if (cudaMemcpyAsync(ws.d_fsm_bitmask, h_fsm, static_cast<size_t>(fsm_words) * sizeof(uint32_t),
+                            cudaMemcpyHostToDevice, e->stream) != cudaSuccess) {
+            return false;
+        }
+    }
+    if (out_d_fsm)     *out_d_fsm     = (h_fsm && fsm_words > 0u) ? ws.d_fsm_bitmask : nullptr;
+    if (out_fsm_words) *out_fsm_words = (h_fsm && fsm_words > 0u) ? fsm_words : 0u;
+
+    if (!need_mod) {
+        if (d_dst_override != nullptr && d_dst_override != d_src_logits) {
+            if (cudaMemcpyAsync(d_dst_override, d_src_logits, static_cast<size_t>(vocab_size) * sizeof(float),
+                                cudaMemcpyDeviceToDevice, e->stream) != cudaSuccess) {
+                return false;
+            }
+            *out_d_logits = d_dst_override;
+        } else {
+            *out_d_logits = d_src_logits;
+        }
+        return true;
+    }
+
+    if (need_hist) {
+        if (cudaMemcpyAsync(ws.d_gen_history, h_hist, static_cast<size_t>(hist_len) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, e->stream) != cudaSuccess) {
+            return false;
+        }
+    }
+    if (bias_len > 0u) {
+        if (cudaMemcpyAsync(ws.d_biases, ws.host_bias_scratch.data(),
+                            static_cast<size_t>(bias_len) * sizeof(be_logit_bias_entry_v2_t),
+                            cudaMemcpyHostToDevice, e->stream) != cudaSuccess) {
+            return false;
+        }
+    }
+
+    float* d_work = d_dst_override ? d_dst_override : ws.d_work_logits;
+    const uint32_t copy_ctas = std::min<uint32_t>(128u, std::max<uint32_t>(1u, (vocab_size + 1023u) >> 10u));
+    if (samp_launch_pdl(
+            e->stream, dim3(copy_ctas), dim3(256u), enable_pdl, k_spark_samp_copy_mask,
+            d_src_logits, (h_fsm && fsm_words > 0u) ? ws.d_fsm_bitmask : static_cast<const uint32_t*>(nullptr),
+            d_work, ws.d_unmasked_max_val, ws.d_unmasked_max_id, vocab_size, fsm_words) != cudaSuccess) {
+        return false;
+    }
+    if (samp_launch_pdl(
+            e->stream, dim3(1u), dim3(256u), enable_pdl, k_spark_samp_penalties_bias,
+            d_work, ws.d_gen_counts,
+            need_hist ? ws.d_gen_history : static_cast<const int32_t*>(nullptr), need_hist ? hist_len : 0u,
+            p.repetition_penalty, p.frequency_penalty, p.presence_penalty,
+            (bias_len > 0u) ? ws.d_biases : static_cast<const be_logit_bias_entry_v2_t*>(nullptr), bias_len,
+            (h_fsm && fsm_words > 0u) ? ws.d_fsm_bitmask : static_cast<const uint32_t*>(nullptr), fsm_words, vocab_size) != cudaSuccess) {
+        return false;
+    }
+    *out_d_logits = d_work;
+    return true;
+}
+
+static inline cudaError_t spark_enqueue_gpu_sample(
+    be_engine* e,
+    const float* d_src_logits,
+    uint32_t vocab_size,
+    const be_sampling_desc_v2_t* desc,
+    const int32_t* fallback_gen_hist,
+    uint32_t fallback_gen_len,
+    uint64_t step_pos,
+    bloodengine::spark::sampling::SparkGpuSampleResult* out_res,
+    bool sync_out,
+    bool enable_pdl,
+    const int32_t** out_d_tok_ptr = nullptr,
+    const float** out_d_lp_ptr = nullptr,
+    const be_token_logprob_v2_t** out_d_top_ptr = nullptr)
+{
+    using namespace bloodengine::spark::sampling;
+    using namespace bloodengine::spark::certified_sampler;
+    static_assert(sizeof(BeTopLogprob) == sizeof(be_token_logprob_v2_t), "top_logprob POD layout must match");
+
+    const SparkGpuSampleParams p = make_sample_params(vocab_size, desc, step_pos);
+    const bool use_cert = spark_cert_sampler_enabled() && (p.top_a <= 0.0f);
+    if (!use_cert) {
+        const cudaError_t rc = e->fast_sampler.enqueue_sample(
+            e->gpu_sampler, d_src_logits, vocab_size, desc,
+            fallback_gen_hist, fallback_gen_len, step_pos,
+            e->stream, out_res, sync_out, enable_pdl);
+        if (rc == cudaSuccess) {
+            if (out_d_tok_ptr) *out_d_tok_ptr = &e->gpu_sampler.d_result->sampled_token_id;
+            if (out_d_lp_ptr)  *out_d_lp_ptr  = &e->gpu_sampler.d_result->sampled_logprob;
+            if (out_d_top_ptr) *out_d_top_ptr = e->gpu_sampler.d_result->top_logprobs;
+        }
+        return rc;
+    }
+
+    const float*    d_eff_logits = nullptr;
+    const uint32_t* d_fsm        = nullptr;
+    uint32_t        fsm_words    = 0u;
+    if (!spark_prepare_penalized_logits_gpu(
+            e, d_src_logits, vocab_size, desc, fallback_gen_hist, fallback_gen_len,
+            nullptr, &d_eff_logits, &d_fsm, &fsm_words, enable_pdl)) {
+        return cudaErrorMemoryAllocation;
+    }
+
+    CertSampleConfig ccfg{};
+    ccfg.vocab_size     = vocab_size;
+    ccfg.fsm_words      = fsm_words;
+    ccfg.temperature    = p.temperature;
+    ccfg.top_p          = p.top_p;
+    ccfg.top_k          = p.top_k;
+    ccfg.min_p          = p.min_p;
+    ccfg.top_logprobs_k = p.top_logprobs;
+    ccfg.vocab_offset   = 0u;
+    ccfg.seed           = p.rng_seed;
+    ccfg.req_id         = 0ULL;
+    ccfg.token_pos      = step_pos;
+
+    const bool want_lp = (p.want_logprobs != 0u || p.top_logprobs > 0u);
+    const cudaError_t err = e->cert_sampler.enqueue_sample(
+        d_eff_logits, d_fsm, ccfg, e->stream, nullptr, /*sync_stream=*/false, enable_pdl);
+    if (err != cudaSuccess) return err;
+
+    if (out_d_tok_ptr) *out_d_tok_ptr = &e->cert_sampler.d_result->sampled_token_id;
+    if (out_d_lp_ptr)  *out_d_lp_ptr  = &e->cert_sampler.d_result->sampled_logprob;
+    if (out_d_top_ptr) *out_d_top_ptr = reinterpret_cast<const be_token_logprob_v2_t*>(e->cert_sampler.d_result->top_logprobs);
+
+    if (sync_out && out_res != nullptr) {
+        if (!want_lp) {
+            /* Ultra-lean 4-byte D2H path (0 extra logprobs bytes copied!) */
+            cudaError_t cerr = cudaMemcpyAsync(
+                &e->cert_sampler.h_result_pin->sampled_token_id,
+                &e->cert_sampler.d_result->sampled_token_id,
+                sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
+            if (cerr != cudaSuccess) return cerr;
+            cerr = cudaStreamSynchronize(e->stream);
+            if (cerr != cudaSuccess) return cerr;
+            std::memset(out_res, 0, sizeof(*out_res));
+            out_res->sampled_token_id     = e->cert_sampler.h_result_pin->sampled_token_id;
+            out_res->sampled_logprob      = 0.0f;
+            out_res->top_count            = 0u;
+            out_res->surviving_candidates = 1u;
+        } else {
+            cudaError_t cerr = cudaMemcpyAsync(
+                e->cert_sampler.h_result_pin, e->cert_sampler.d_result,
+                sizeof(CertSampleResult), cudaMemcpyDeviceToHost, e->stream);
+            if (cerr != cudaSuccess) return cerr;
+            cerr = cudaStreamSynchronize(e->stream);
+            if (cerr != cudaSuccess) return cerr;
+            const CertSampleResult& cr = *e->cert_sampler.h_result_pin;
+            std::memset(out_res, 0, sizeof(*out_res));
+            out_res->sampled_token_id     = cr.sampled_token_id;
+            out_res->sampled_logprob      = cr.sampled_logprob;
+            out_res->top_count            = std::min<uint32_t>(cr.top_count, kSparkSampMaxTopLogprobs);
+            out_res->surviving_candidates = cr.surviving_count;
+            for (uint32_t r = 0u; r < out_res->top_count; ++r) {
+                out_res->top_logprobs[r].token_id = cr.top_logprobs[r].token_id;
+                out_res->top_logprobs[r].logprob  = cr.top_logprobs[r].logprob;
+            }
+        }
+    }
+    return cudaSuccess;
+}
+#endif
 static inline bool launch_gguf_dp4a_linear(
     be_engine* e, const BeMatrix& w,
     const int8_t* x_q8, const float* x_sc, const float* x_sum,
@@ -9771,8 +10003,8 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
     }
 
     if (be_engine_max_batch_slots(e) < e->opts.max_batch_size && e->frontier_kind != 0u) {
-        fprintf(stderr, "Spark: %s has one slot. Requested %u. Finish or cancel each reply before starting the next.\n",
-                e->info.arch_name, e->opts.max_batch_size);
+        fprintf(stderr, "[serve] %s uses %u active decode slot (requested max_batch=%u); concurrent requests queue cleanly\n",
+                e->info.arch_name, be_engine_max_batch_slots(e), e->opts.max_batch_size);
     }
 
     // The 8-bit and 4-bit caches scale groups of 32 values, so they cannot hold the rest of any other head width.
@@ -9963,8 +10195,9 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                            (head.bits == 4u || head.bits == 6u || head.bits == 8u) &&
                            head.gs >= 32u && (head.gs & (head.gs - 1u)) == 0u) {
                     const uint64_t avail_b = read_memavailable_kb() * 1024ULL;
-                    const bool auto_aff = (head.bits == 8u || (e->frontier_kind == 3u && head.bits == 6u)) &&
-                                          (avail_b == 0ULL || avail_b >= (4ULL << 30));
+                    const bool auto_aff =
+                        (head.bits == 8u && (avail_b == 0ULL || avail_b >= (4ULL << 30))) ||
+                        (head.bits == 6u && (avail_b == 0ULL || avail_b >= ((e->frontier_kind == 3u) ? (4ULL << 30) : (6ULL << 30))));
                     if (ch_force || auto_aff) {
                         if (e->cert_head.build_affine(
                                 reinterpret_cast<const uint32_t*>(head.d_w),
@@ -10616,6 +10849,7 @@ extern "C" void be_engine_free(be_engine_t *e) {
     e->gpu_sampler.destroy();
     e->fast_sampler.destroy();
     e->cert_sampler.destroy();
+    e->leviathan_mtp.destroy();
     e->gdn_wy64_sc.free_all();
 #endif
     e->cert_head.destroy();
@@ -15329,10 +15563,10 @@ static bool spark_forward_and_sample_slot(
         d_src_logits = e->d_logits_full_tp;
     }
 
-    if (e->fast_sampler.enqueue_sample(
-            e->gpu_sampler, d_src_logits, e->info.vocab_size, sampling,
+    if (spark_enqueue_gpu_sample(
+            e, d_src_logits, e->info.vocab_size, sampling,
             fallback_gen_hist, fallback_gen_len, step_pos,
-            e->stream, out_res, sync_out, true) != cudaSuccess) {
+            out_res, sync_out, true) != cudaSuccess) {
         return false;
     }
     if (sync_out) {
@@ -15852,6 +16086,45 @@ extern "C" int32_t be_engine_decode_sampled_slot(
 
     e->roce_fault = false;
     if (!check_roce_synced(e, "decode_sampled_slot_entry")) return BE_ERR_COMM_FAILED;
+
+    /* Wave 27B: Lossless Leviathan et al. Rejection-Sampled Native MTP at T > 0 (Qwen4)! */
+    if (slot_idx == 0u && !greedy_unconstrained && enable_spec != 0u && max_burst >= 2u &&
+        e->frontier_kind == 1u && e->qwen4_rt && e->qwen4_rt->has_native_spec() &&
+        !e->roce && e->opts.tp_world_size <= 1u && pos + 2u < e->opts.max_seq_len) {
+        if (spark_sampled_mtp_eligible(sampling)) {
+            if (!e->step_frontier_checked) {
+                if (!prepare_frontier_rollback(e, &e->step_frontier_ok)) return BE_ERR_COMM_FAILED;
+                e->step_frontier_checked = true;
+            }
+            if (e->step_frontier_ok) {
+                int32_t emitted[2] = { 0, 0 };
+                uint32_t n_emit = 0u;
+                bool accepted = false;
+                if (e->qwen4_rt->generate_mtp_spec_sampled(
+                        e, cur_token, pos, sampling,
+                        fallback_gen_hist, fallback_gen_len,
+                        emitted, n_emit, accepted)) {
+                    if (n_emit > max_burst) n_emit = max_burst;
+                    if (n_emit > 0u) {
+                        for (uint32_t k = 0u; k < n_emit; ++k) {
+                            out_tokens[k] = emitted[k];
+                            e->step_history.push_back(emitted[k]);
+                        }
+                        *out_count = n_emit;
+                        if (out_drafted)  *out_drafted  = 1u;
+                        if (out_accepted) *out_accepted = accepted ? 1u : 0u;
+                        return BE_OK;
+                    }
+                }
+            }
+        } else if (!e->logged_tpos_spec_bypass) {
+            fprintf(stderr,
+                    "[serve] %s T>0 request uses constraints (FSM/logprobs/top_a) incompatible with MTP SpecDec; running CUDA-graphed GPU-sampled AR\n",
+                    e->info.arch_name);
+            e->logged_tpos_spec_bypass = true;
+        }
+    }
+
     if (!put_tokens(e, &cur_token, 1u)) return BE_ERR_DISPATCH_FAILED;
 
     bloodengine::spark::sampling::SparkGpuSampleResult sres{};
@@ -16052,31 +16325,35 @@ extern "C" int32_t be_engine_step_multi_slot_async(
                             d_src_logits = e->d_logits_full_tp;
                         }
                         const uint64_t step_pos = static_cast<uint64_t>(r.start_pos);
-                        if (e->fast_sampler.enqueue_sample(
-                                e->gpu_sampler, d_src_logits, e->info.vocab_size, eff_samps[b],
+                        const int32_t* d_tok_p = nullptr;
+                        const float*   d_lp_p  = nullptr;
+                        const be_token_logprob_v2_t* d_top_p = nullptr;
+                        if (spark_enqueue_gpu_sample(
+                                e, d_src_logits, e->info.vocab_size, eff_samps[b],
                                 r.gen_hist, r.gen_hist_len, step_pos,
-                                e->stream, nullptr, /*sync_stream=*/false, /*enable_pdl=*/true) != cudaSuccess) {
+                                nullptr, /*sync_out=*/false, /*enable_pdl=*/true,
+                                &d_tok_p, &d_lp_p, &d_top_p) != cudaSuccess) {
                             return BE_ERR_DISPATCH_FAILED;
                         }
-                        if (cudaMemcpyAsync(&out_tokens_pinned[b], &e->gpu_sampler.d_result->sampled_token_id,
+                        if (cudaMemcpyAsync(&out_tokens_pinned[b], d_tok_p,
                                             sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
                             return BE_ERR_DISPATCH_FAILED;
                         }
                         if (out_logprobs_pinned) {
-                            if (cudaMemcpyAsync(&out_logprobs_pinned[b], &e->gpu_sampler.d_result->sampled_logprob,
+                            if (cudaMemcpyAsync(&out_logprobs_pinned[b], d_lp_p,
                                                 sizeof(float), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
                                 return BE_ERR_DISPATCH_FAILED;
                             }
                         }
                         if (eff_samps[b] && eff_samps[b]->want_logprobs != 0u && eff_samps[b]->out_sampled_logprobs_ptr != 0ULL) {
                             float* dst_lp = reinterpret_cast<float*>(static_cast<uintptr_t>(eff_samps[b]->out_sampled_logprobs_ptr));
-                            (void)cudaMemcpyAsync(dst_lp, &e->gpu_sampler.d_result->sampled_logprob,
+                            (void)cudaMemcpyAsync(dst_lp, d_lp_p,
                                                   sizeof(float), cudaMemcpyDeviceToHost, e->stream);
                         }
                         if (eff_samps[b] && eff_samps[b]->top_logprobs > 0u && eff_samps[b]->out_top_logprobs_ptr != 0ULL) {
                             const uint32_t k = std::min<uint32_t>(eff_samps[b]->top_logprobs, BE_MAX_TOP_LOGPROBS_V2);
                             auto* dst_top = reinterpret_cast<be_token_logprob_v2_t*>(static_cast<uintptr_t>(eff_samps[b]->out_top_logprobs_ptr));
-                            (void)cudaMemcpyAsync(dst_top, e->gpu_sampler.d_result->top_logprobs,
+                            (void)cudaMemcpyAsync(dst_top, d_top_p,
                                                   static_cast<size_t>(k) * sizeof(be_token_logprob_v2_t),
                                                   cudaMemcpyDeviceToHost, e->stream);
                         }
@@ -16167,31 +16444,35 @@ extern "C" int32_t be_engine_step_multi_slot_async(
                 }
                 d_src_logits = e->d_logits_full_tp;
             }
-            if (e->fast_sampler.enqueue_sample(
-                    e->gpu_sampler, d_src_logits, e->info.vocab_size, eff_samp,
+            const int32_t* d_tok_p = nullptr;
+            const float*   d_lp_p  = nullptr;
+            const be_token_logprob_v2_t* d_top_p = nullptr;
+            if (spark_enqueue_gpu_sample(
+                    e, d_src_logits, e->info.vocab_size, eff_samp,
                     r.gen_hist, r.gen_hist_len, step_pos,
-                    e->stream, nullptr, /*sync_stream=*/false, /*enable_pdl=*/true) != cudaSuccess) {
+                    nullptr, /*sync_out=*/false, /*enable_pdl=*/true,
+                    &d_tok_p, &d_lp_p, &d_top_p) != cudaSuccess) {
                 return BE_ERR_DISPATCH_FAILED;
             }
-            if (cudaMemcpyAsync(&out_tokens_pinned[b], &e->gpu_sampler.d_result->sampled_token_id,
+            if (cudaMemcpyAsync(&out_tokens_pinned[b], d_tok_p,
                                 sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
                 return BE_ERR_DISPATCH_FAILED;
             }
             if (out_logprobs_pinned) {
-                if (cudaMemcpyAsync(&out_logprobs_pinned[b], &e->gpu_sampler.d_result->sampled_logprob,
+                if (cudaMemcpyAsync(&out_logprobs_pinned[b], d_lp_p,
                                     sizeof(float), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) {
                     return BE_ERR_DISPATCH_FAILED;
                 }
             }
             if (eff_samp && eff_samp->want_logprobs != 0u && eff_samp->out_sampled_logprobs_ptr != 0ULL) {
                 float* dst_lp = reinterpret_cast<float*>(static_cast<uintptr_t>(eff_samp->out_sampled_logprobs_ptr));
-                (void)cudaMemcpyAsync(dst_lp, &e->gpu_sampler.d_result->sampled_logprob,
+                (void)cudaMemcpyAsync(dst_lp, d_lp_p,
                                       sizeof(float), cudaMemcpyDeviceToHost, e->stream);
             }
             if (eff_samp && eff_samp->top_logprobs > 0u && eff_samp->out_top_logprobs_ptr != 0ULL) {
                 const uint32_t k = std::min<uint32_t>(eff_samp->top_logprobs, BE_MAX_TOP_LOGPROBS_V2);
                 auto* dst_top = reinterpret_cast<be_token_logprob_v2_t*>(static_cast<uintptr_t>(eff_samp->out_top_logprobs_ptr));
-                (void)cudaMemcpyAsync(dst_top, e->gpu_sampler.d_result->top_logprobs,
+                (void)cudaMemcpyAsync(dst_top, d_top_p,
                                       static_cast<size_t>(k) * sizeof(be_token_logprob_v2_t),
                                       cudaMemcpyDeviceToHost, e->stream);
             }

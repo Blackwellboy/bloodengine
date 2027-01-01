@@ -4488,11 +4488,34 @@ struct SparkFp8PrefillEngine {
 
     /* A tuning call may fail without harm, but its error stays pending, and the next launch helper that checks
      * cudaGetLastError() after its first kernel would take it for its own and skip the kernels that follow. */
+    static bool fp8_pf_debug_enabled() {
+        const char* dbg = std::getenv("BE_DEBUG");
+        return (dbg != nullptr && dbg[0] == '1' && dbg[1] == '\0');
+    }
+
     static bool optional_call(cudaError_t rc, const char* what) {
         if (rc == cudaSuccess) return true;
         fprintf(stderr, "[fp8_pf] %s not available: %s\n", what, cudaGetErrorString(rc));
         (void)cudaGetLastError();
         return false;
+    }
+
+    static bool optional_call_silent(cudaError_t rc, const char* what) {
+        if (rc == cudaSuccess) return true;
+        if (fp8_pf_debug_enabled()) {
+            fprintf(stderr, "[fp8_pf] %s not available: %s\n", what, cudaGetErrorString(rc));
+        }
+        (void)cudaGetLastError();
+        return false;
+    }
+
+    /* Clamps persisting L2 request to hardware max_l2 & max_win; returns 0 when unavailable (max_l2 <= 0). */
+    static size_t choose_persisting_l2_bytes(size_t requested_bytes, int max_l2, int max_win) {
+        if (requested_bytes == 0u || max_l2 <= 0) return 0u;
+        if (max_l2 < (4 << 20)) return 0u;
+        size_t persist_b = std::min<size_t>(requested_bytes, static_cast<size_t>(max_l2));
+        if (max_win > 0) persist_b = std::min<size_t>(persist_b, static_cast<size_t>(max_win));
+        return persist_b;
     }
 
     void init_once() {
@@ -4578,21 +4601,33 @@ struct SparkFp8PrefillEngine {
          * evicts weight tiles and decode activations from L2; normal LRU policy is strictly faster. */
         const char* penv = std::getenv("BE_L2_PERSIST");
         if (!penv || penv[0] != '1') return;
-        int max_persist = 0, max_win = 0;
-        if (optional_call(cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, 0), "max persisting L2") &&
-            max_persist >= (4 << 20)) {
-            (void)cudaDeviceGetAttribute(&max_win, cudaDevAttrMaxAccessPolicyWindowSize, 0);
-            size_t persist_b = std::min<size_t>(cap_x, static_cast<size_t>(max_persist));
-            if (max_win > 0) persist_b = std::min<size_t>(persist_b, static_cast<size_t>(max_win));
-            if (optional_call(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, persist_b), "persisting L2")) {
-                cudaStreamAttrValue attr{};
-                attr.accessPolicyWindow.base_ptr  = d_x_fp8;
-                attr.accessPolicyWindow.num_bytes = persist_b;
-                attr.accessPolicyWindow.hitRatio  = 1.0f;
-                attr.accessPolicyWindow.hitProp   = cudaAccessPropertyPersisting;
-                attr.accessPolicyWindow.missProp  = cudaAccessPropertyNormal;
-                optional_call(cudaStreamSetAttribute(main_stream, cudaStreamAttributeAccessPolicyWindow, &attr), "persisting L2 window");
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            dev = 0;
+        }
+        int max_l2 = 0, max_win = 0;
+        if (!optional_call_silent(cudaDeviceGetAttribute(&max_l2, cudaDevAttrMaxPersistingL2CacheSize, dev), "max persisting L2") ||
+            max_l2 <= 0) {
+            if (max_l2 <= 0 && fp8_pf_debug_enabled()) {
+                fprintf(stderr, "[fp8_pf] persisting L2 unsupported on dev %d (max_l2=%d); skipping\n", dev, max_l2);
             }
+            return;
+        }
+        if (cudaDeviceGetAttribute(&max_win, cudaDevAttrMaxAccessPolicyWindowSize, dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            max_win = 0;
+        }
+        const size_t persist_b = choose_persisting_l2_bytes(cap_x, max_l2, max_win);
+        if (persist_b == 0u) return;
+        if (optional_call_silent(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, persist_b), "persisting L2")) {
+            cudaStreamAttrValue attr{};
+            attr.accessPolicyWindow.base_ptr  = d_x_fp8;
+            attr.accessPolicyWindow.num_bytes = persist_b;
+            attr.accessPolicyWindow.hitRatio  = 1.0f;
+            attr.accessPolicyWindow.hitProp   = cudaAccessPropertyPersisting;
+            attr.accessPolicyWindow.missProp  = cudaAccessPropertyNormal;
+            optional_call_silent(cudaStreamSetAttribute(main_stream, cudaStreamAttributeAccessPolicyWindow, &attr), "persisting L2 window");
         }
     }
 

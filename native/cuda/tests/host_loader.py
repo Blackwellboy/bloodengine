@@ -117,6 +117,7 @@ struct Qwen4Runtime {
     bool has_native_spec() const { return false; }
     template <class... A> bool prepare_spec_rollback(A&&...) { return true; }
     template <class... A> bool generate_mtp_spec(A&&...) { return false; }
+    template <class... A> bool generate_mtp_spec_sampled(A&&...) { return false; }
 };
 struct Hy41Runtime {
     template <class... A> bool load(A&&...) { return false; }

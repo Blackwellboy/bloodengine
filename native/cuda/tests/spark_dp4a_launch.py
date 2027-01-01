@@ -50,7 +50,7 @@ CHECK = r"""
             }
         }
     }
-    assert(joined == 5 * 2 * 4);  // five pairs of bits, groups of 64 and 128, four row counts
+    assert(joined == 7 * 2 * 4);  // seven pairs of bits ((2,2),(3,2),(2,3),(3,3),(4,4),(6,6),(8,8)), groups of 64 and 128, four row counts
 """
 
 with TemporaryDirectory() as directory:

@@ -522,7 +522,7 @@ struct SessionRecord {
     std::vector<be_logit_bias_entry_v2_t> owned_biases;
     std::vector<uint32_t>                 owned_fsm_bitmask;
 
-    /* SpecDec FIFO burst ring buffer (active only when unconstrained greedy on slot 0). */
+    /* SpecDec FIFO burst ring buffer (active on slot 0 for greedy SpecDec and lossless Leviathan T > 0 MTP). */
     int32_t  burst_buf[kSparkBurstBufCap]{};
     uint32_t burst_head = 0u;
     uint32_t burst_tail = 0u;
@@ -531,6 +531,8 @@ struct SessionRecord {
     uint32_t burst_drafted_total  = 0u;
     uint64_t spec_drafted  = 0ULL;
     uint64_t spec_accepted = 0ULL;
+    bool     burst_is_sampled     = false;
+    be_sampling_desc_v2_t burst_samp_sig{};
     bool     greedy_session_ready = false;
     bool     append_blocked       = false;
 
@@ -540,6 +542,7 @@ struct SessionRecord {
         burst_base_pos = emitted_pos;
         burst_accepted_count = 0u;
         burst_drafted_total = 0u;
+        burst_is_sampled = false;
     }
 
     uint32_t burst_available() const noexcept {
@@ -1235,7 +1238,7 @@ static int32_t decode_session_locked(
 
     if (unconstrained_greedy) {
         /* 1. Fast FIFO burst-buffer pop (0 GPU calls) when lookahead tokens are already verified. */
-        if (rec.burst_available() > 0u && last_token == rec.last_token) {
+        if (!rec.burst_is_sampled && rec.burst_available() > 0u && last_token == rec.last_token) {
             const uint32_t avail = rec.burst_available();
             const uint32_t emit_n = std::min<uint32_t>(max_out_tokens, avail);
             for (uint32_t i = 0u; i < emit_n; ++i) {
@@ -1332,49 +1335,140 @@ static int32_t decode_session_locked(
         }
     } else {
         /* GPU-sampled (`T > 0`, penalties, bias, FSM bitmask, logprobs) or multi-slot (`slot_idx > 0`):
-         * Zero 1 MB D2H logits copy — executes entirely on GPU via `be_engine_decode_sampled_slot`! */
-        if (rec.kv_pos > rec.emitted_pos) {
-            if (engine->is_recurrent_arch) {
-                rec.append_blocked = true;
-                rec.clear_burst();
-                if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-                return BE_ERR_INVALID_ARG;
+         * Zero 1 MB D2H logits copy — executes entirely on GPU via `be_engine_decode_sampled_slot`!
+         * On live Qwen4 slot 0 with SpecDec enabled, runs lossless Leviathan rejection-sampled MTP! */
+        auto samp_burst_matches = [&](const be_sampling_desc_v2_t *a, const be_sampling_desc_v2_t &b) -> bool {
+            if (!a) return false;
+            return a->temperature == b.temperature &&
+                   a->top_p == b.top_p &&
+                   a->top_k == b.top_k &&
+                   a->min_p == b.min_p &&
+                   a->top_a == b.top_a &&
+                   a->repetition_penalty == b.repetition_penalty &&
+                   a->frequency_penalty == b.frequency_penalty &&
+                   a->presence_penalty == b.presence_penalty &&
+                   a->rng_seed == b.rng_seed &&
+                   a->want_logprobs == b.want_logprobs &&
+                   a->top_logprobs == b.top_logprobs &&
+                   a->fsm_bitmask_words == b.fsm_bitmask_words &&
+                   a->logit_bias_len == b.logit_bias_len;
+        };
+        const bool is_qwen4_arch =
+            (std::strncmp(engine->info.arch_name, "qwen4", 5) == 0);
+        const bool sampled_mtp_ok =
+            engine->has_verified_pool && engine->spec_enabled &&
+            (rec.slot_idx == 0u) && is_qwen4_arch &&
+            (eff_samp != nullptr) &&
+            std::isfinite(eff_samp->temperature) && (eff_samp->temperature > 0.0f) &&
+            (eff_samp->top_k != 1u) &&
+            (!std::isfinite(eff_samp->top_a) || eff_samp->top_a <= 0.0f) &&
+            (eff_samp->want_logprobs == 0u) && (eff_samp->top_logprobs == 0u) &&
+            (eff_samp->fsm_bitmask_words == 0u || eff_samp->fsm_bitmask_ptr == 0ULL);
+
+        if (sampled_mtp_ok && rec.burst_is_sampled && rec.burst_available() > 0u &&
+            last_token == rec.last_token && samp_burst_matches(eff_samp, rec.burst_samp_sig)) {
+            const uint32_t avail = rec.burst_available();
+            const uint32_t emit_n = std::min<uint32_t>(max_out_tokens, avail);
+            for (uint32_t i = 0u; i < emit_n; ++i) {
+                out_tokens[i] = rec.burst_buf[rec.burst_head + i];
             }
-            rec.kv_pos = rec.emitted_pos;
-        }
-        rec.clear_burst();
-        rec.greedy_session_ready = false;
+            if (rec.burst_head < rec.burst_accepted_count) {
+                spec_acc_out = std::min<uint32_t>(emit_n, rec.burst_accepted_count - rec.burst_head);
+            }
+            commit_emitted_to_session_history(last_token, out_tokens, emit_n);
+            rec.burst_head += emit_n;
+            rec.emitted_pos += emit_n;
+            rec.last_token = out_tokens[emit_n - 1u];
+            if (rec.burst_head == rec.burst_tail) {
+                rec.clear_burst();
+            }
+            emitted_count = emit_n;
+            engine->last_emitted_token = rec.last_token;
+        } else {
+            if (rec.kv_pos > rec.emitted_pos) {
+                if (engine->is_recurrent_arch) {
+                    rec.append_blocked = true;
+                    rec.clear_burst();
+                    if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+                    return BE_ERR_INVALID_ARG;
+                }
+                rec.kv_pos = rec.emitted_pos;
+            }
+            rec.clear_burst();
+            rec.greedy_session_ready = false;
 
-        int32_t next_tok = -1;
-        uint32_t step_count = 0u;
-        const int32_t rc = be_engine_decode_sampled_slot(
-            engine->eng,
-            rec.slot_idx,
-            last_token,
-            rec.emitted_pos,
-            0u,
-            1u,
-            eff_samp,
-            rec.gen_only_tokens.data(),
-            static_cast<uint32_t>(rec.gen_only_tokens.size()),
-            &next_tok,
-            &step_count,
-            nullptr,
-            nullptr);
-        if (rc != BE_OK || step_count == 0u) {
-            const int32_t err = (rc != BE_OK) ? rc : BE_ERR_DISPATCH_FAILED;
-            if (out_stats) out_stats->status_code = err;
-            return err;
-        }
+            const uint32_t ctx_rem = engine->max_seq_len - rec.emitted_pos;
+            const uint32_t use_spec = (sampled_mtp_ok && ctx_rem >= 2u) ? 1u : 0u;
+            const uint32_t req_burst = use_spec ? std::min<uint32_t>(2u, ctx_rem) : 1u;
 
-        out_tokens[0] = next_tok;
-        commit_emitted_to_session_history(last_token, out_tokens, 1u);
-        emitted_count = 1u;
-        spec_acc_out = 0u;
-        rec.emitted_pos += 1u;
-        rec.kv_pos = rec.emitted_pos;
-        rec.last_token = next_tok;
-        engine->last_emitted_token = next_tok;
+            int32_t step_toks[kSparkBurstBufCap]{};
+            uint32_t step_count = 0u;
+            uint32_t step_drafted = 0u;
+            uint32_t step_accepted = 0u;
+            const int32_t rc = be_engine_decode_sampled_slot(
+                engine->eng,
+                rec.slot_idx,
+                last_token,
+                rec.emitted_pos,
+                use_spec,
+                req_burst,
+                eff_samp,
+                rec.gen_only_tokens.data(),
+                static_cast<uint32_t>(rec.gen_only_tokens.size()),
+                step_toks,
+                &step_count,
+                &step_drafted,
+                &step_accepted);
+            if (rc != BE_OK || step_count == 0u || step_count > kSparkBurstBufCap) {
+                const int32_t err = (rc != BE_OK) ? rc : BE_ERR_DISPATCH_FAILED;
+                if (out_stats) out_stats->status_code = err;
+                return err;
+            }
+
+            if (step_count > 1u && eff_samp != nullptr) {
+                rec.burst_base_pos = rec.emitted_pos;
+                for (uint32_t i = 0u; i < step_count; ++i) {
+                    rec.burst_buf[i] = step_toks[i];
+                }
+                rec.burst_head = 0u;
+                rec.burst_tail = step_count;
+                rec.burst_drafted_total = step_drafted;
+                rec.burst_accepted_count = std::min<uint32_t>(step_accepted, step_count);
+                rec.burst_is_sampled = true;
+                rec.burst_samp_sig = *eff_samp;
+                rec.kv_pos = rec.emitted_pos + step_count;
+                rec.spec_drafted += static_cast<uint64_t>(step_drafted);
+                rec.spec_accepted += static_cast<uint64_t>(step_accepted);
+                engine->total_spec_drafted += static_cast<uint64_t>(step_drafted);
+                engine->total_spec_accepted += static_cast<uint64_t>(step_accepted);
+
+                const uint32_t emit_n = std::min<uint32_t>(max_out_tokens, step_count);
+                for (uint32_t i = 0u; i < emit_n; ++i) {
+                    out_tokens[i] = rec.burst_buf[i];
+                }
+                spec_acc_out = std::min<uint32_t>(emit_n, rec.burst_accepted_count);
+                commit_emitted_to_session_history(last_token, out_tokens, emit_n);
+                rec.burst_head = emit_n;
+                rec.emitted_pos += emit_n;
+                rec.last_token = out_tokens[emit_n - 1u];
+                if (rec.burst_head == rec.burst_tail) {
+                    rec.clear_burst();
+                }
+                emitted_count = emit_n;
+                engine->last_emitted_token = rec.last_token;
+            } else {
+                out_tokens[0] = step_toks[0];
+                commit_emitted_to_session_history(last_token, out_tokens, 1u);
+                emitted_count = 1u;
+                spec_acc_out = 0u;
+                rec.spec_drafted += static_cast<uint64_t>(step_drafted);
+                engine->total_spec_drafted += static_cast<uint64_t>(step_drafted);
+                rec.emitted_pos += 1u;
+                rec.kv_pos = rec.emitted_pos;
+                rec.last_token = step_toks[0];
+                engine->last_emitted_token = step_toks[0];
+            }
+        }
     }
 
     const auto t1 = std::chrono::steady_clock::now();
