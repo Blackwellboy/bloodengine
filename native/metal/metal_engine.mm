@@ -31125,7 +31125,7 @@ kernel void be_m5_qmm_nax_64x64(
                         auto sit = (max_batch > 1u && sid != 0ULL) ? v2_sessions.find(sid) : v2_sessions.end();
                         if (sit != v2_sessions.end() && sit->second.slot_id > 0u) {
                             auto& st = sit->second;
-                            if (!v2_bridge->out_tokens || v2_bridge->max_out_tokens == 0u || st.pos + 2u >= max_seq) {
+                            if (!v2_bridge->out_tokens || v2_bridge->max_out_tokens == 0u || st.pos + 1u >= max_seq) {
                                 rc = BE_ERR_INVALID_ARG;
                             } else {
                                 sample_temp = v2_bridge->temperature;
@@ -31150,7 +31150,7 @@ kernel void be_m5_qmm_nax_64x64(
                                 v2_bridge->out_stats.kv_bytes_resident = kv_bytes;
                                 v2_bridge->out_stats.total_tokens_in_ctx = st.pos;
                             }
-                        } else if (!v2_bridge->out_tokens || v2_bridge->max_out_tokens == 0u || v2_sess_pos + 2u >= max_seq) {
+                        } else if (!v2_bridge->out_tokens || v2_bridge->max_out_tokens == 0u || v2_sess_pos + 1u >= max_seq) {
                             rc = BE_ERR_INVALID_ARG;
                         } else {
                             sample_temp = v2_bridge->temperature;
