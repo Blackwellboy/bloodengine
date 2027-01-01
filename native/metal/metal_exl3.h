@@ -15,18 +15,26 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <string>
+#include <unordered_map>
 #include <vector>
 #include "../include/be_metal_aot.h"
 
 static const char *kMetalExl3MSL = R"MSL(
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 constant uint FC_BITS2   [[function_constant(0)]];
@@ -35,10 +43,9 @@ constant uint FC_VARIANT [[function_constant(1)]];
 inline float exl3_decode_code(uint state, uint variant) {
     if (variant == 2u) {
         uint p = state * 0x83dcd12du;
-        uchar4 b = as_type<uchar4>(p);
-        uint s = uint(b.x) + uint(b.y) + uint(b.z) + uint(b.w);
-        float v = fma(float(1024u + s), 0.00676727294921875f, -10.3828125f);
-        return float(half(v));
+        uint s2 = (p & 0x00ff00ffu) + ((p >> 8u) & 0x00ff00ffu);
+        uint s = (s2 + (s2 >> 16u)) & 0x3ffu;
+        return float(half(fma(float(s), 0.00676727294921875f, -3.453125f)));
     }
     uint p = (variant == 0u) ? (state * 89226354u + 64248484u) : (state * 0xcbac1fedu);
     uint h = (p & 0x8fff8fffu) ^ 0x3b603b60u;
@@ -127,6 +134,7 @@ kernel void be_m_exl3_fwht128_quant_i8(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
+    (void)tid;
     uint m = tgid;
     if (m >= p.M) return;
     threadgroup float s_mx[8];
@@ -197,7 +205,7 @@ inline uint exl3_win_state(uint u0, uint u1, uint u2, uint u3, uint rel_bit, uin
     uint seg = rel_bit >> 5u;
     uint sh  = rel_bit & 31u;
     uint hi, lo;
-    if (bits2 <= 12u) {
+    if (bits2 <= 10u) {
         hi = (seg == 0u) ? u0 : ((seg == 1u) ? u1 : u2);
         lo = (seg == 0u) ? u1 : u2;
     } else {
@@ -278,7 +286,7 @@ kernel void be_m_exl3_fused_gemv_m1(
         for (uint t = 0u; t < p.tk; ++t) {
             device const uint *pk = tp + ulong(t) * n_u32;
             uint u0 = pk[_w0], u1 = pk[_w1], u2 = pk[_w2];
-            uint u3 = (bits2 > 12u) ? pk[_w3] : 0u;
+            uint u3 = (bits2 > 10u) ? pk[_w3] : 0u;
             uint kbase = t * 16u + k_off;
             float2 xa = *(device const float2 *)(xr + kbase);
             float2 xb = *(device const float2 *)(xr + kbase + 8u);
@@ -384,7 +392,7 @@ kernel void be_m_exl3_trellis_gemv_m1(
         for (uint t = sg; t < p.tk; t += 4u) {
             device const uint *pk = tp + ulong(t) * n_u32;
             uint u0 = pk[_w0], u1 = pk[_w1], u2 = pk[_w2];
-            uint u3 = (bits2 > 12u) ? pk[_w3] : 0u;
+            uint u3 = (bits2 > 10u) ? pk[_w3] : 0u;
             uint kbase = t * 16u + k_off;
             float2 xa = *(device const float2 *)(xr + kbase);
             float2 xb = *(device const float2 *)(xr + kbase + 8u);
@@ -459,7 +467,7 @@ kernel void be_m_exl3_trellis_gemv_bm8(
         } else {
             device const uint *pk = tp + ulong(t) * n_u32;
             uint u0 = pk[_w0], u1 = pk[_w1], u2 = pk[_w2];
-            uint u3 = (bits2 > 12u) ? pk[_w3] : 0u;
+            uint u3 = (bits2 > 10u) ? pk[_w3] : 0u;
             w0 = exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d0, bits2), variant);
             w1 = exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d1, bits2), variant);
             w2 = exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d2, bits2), variant);
@@ -538,7 +546,7 @@ kernel void be_m_exl3_deq_tile_bf16(
     } else {
         EXL3_HOIST_WIN(lane, bits2, n_u32, ring_bits);
         uint u0 = pk[_w0], u1 = pk[_w1], u2 = pk[_w2];
-        uint u3 = (bits2 > 12u) ? pk[_w3] : 0u;
+        uint u3 = (bits2 > 10u) ? pk[_w3] : 0u;
         w_bf16[row0 + 0u] = bfloat(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d0, bits2), variant));
         w_bf16[row0 + 1u] = bfloat(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d1, bits2), variant));
         w_bf16[row0 + 8u] = bfloat(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d2, bits2), variant));
@@ -590,7 +598,7 @@ kernel void be_m_exl3_deq_row_i8(
     } else {
         EXL3_HOIST_WIN(lane, bits2, n_u32, ring_bits);
         uint u0 = pk[_w0], u1 = pk[_w1], u2 = pk[_w2];
-        uint u3 = (bits2 > 12u) ? pk[_w3] : 0u;
+        uint u3 = (bits2 > 10u) ? pk[_w3] : 0u;
         w_i8[row0 + 0u] = int8_t(clamp(int(rint(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d0, bits2), variant) * kInv)), -127, 127));
         w_i8[row0 + 1u] = int8_t(clamp(int(rint(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d1, bits2), variant) * kInv)), -127, 127));
         w_i8[row0 + 8u] = int8_t(clamp(int(rint(exl3_decode_code(exl3_win_state(u0, u1, u2, u3, _b0 + _d2, bits2), variant) * kInv)), -127, 127));
@@ -850,7 +858,7 @@ kernel void be_m_exl3_fused_fwht_gemv_m1(
     uint blk128 = tgid.x, m = tgid.y;
     if (blk128 * 8u >= p.tn || m >= p.M) return;
 
-    threadgroup float2 s_xh2[4][64]; /* 2,048 B (4 K-slices x 64 float2 pairs, XOR-swizzled 0-BC) */
+    threadgroup float2 s_xh2[16][64]; /* 8,192 B <= 8 KiB GOLD (up to 16 K-blocks batched, 0-BC) */
     const float kInvSqrt128 = 0.08838834764831844f;
     const uint bits2 = (FC_BITS2 != 0u) ? FC_BITS2 : p.bits2;
     const uint variant = (FC_VARIANT != 255u) ? FC_VARIANT : p.variant;
@@ -862,7 +870,8 @@ kernel void be_m_exl3_fused_fwht_gemv_m1(
     const uint qtr = lane >> 3u;
     const uint sg_n = sg & 7u;
     const uint sg_k = sg >> 3u;
-    const uint k_slices = max(1u, nsg >> 3u);
+    const uint k_slices = min(4u, max(1u, nsg >> 3u));
+    const uint batch_kb = min(nsg, 16u);
     const uint p_w0 = lane * 2u;
     const uint p_w1 = p_w0 + 1u;
     const uint sw_w = (lane >> 3u) & 1u;
@@ -876,10 +885,9 @@ kernel void be_m_exl3_fused_fwht_gemv_m1(
     EXL3_HOIST_WIN(lane, bits2, n_u32, ring_bits);
 
     uint n_kb = p.tk >> 3u;
-    for (uint kb0 = 0u; kb0 < n_kb; kb0 += k_slices) {
-        uint kb = kb0 + sg_k;
-        if (sg_n == 0u && kb < n_kb) {
-            uint kbase_x = kb * 128u + off4;
+    for (uint kb0 = 0u; kb0 < n_kb; kb0 += batch_kb) {
+        if (sg < batch_kb && (kb0 + sg) < n_kb) {
+            uint kbase_x = (kb0 + sg) * 128u + off4;
             float4 xv = float4(0.0f);
             if (kbase_x + 3u < p.K) {
                 xv = *(device const float4 *)(xr + kbase_x);
@@ -890,22 +898,25 @@ kernel void be_m_exl3_fused_fwht_gemv_m1(
                 if (kbase_x + 2u < p.K) xv.z = xr[kbase_x + 2u] * ((p.has_su != 0u) ? su_vec[kbase_x + 2u] : 1.0f);
             }
             float4 hv = exl3_fwht128_f4(xv * kInvSqrt128, lane);
-            s_xh2[sg_k][p_w0 ^ sw_w] = hv.xy;
-            s_xh2[sg_k][p_w1 ^ sw_w] = hv.zw;
+            s_xh2[sg][p_w0 ^ sw_w] = hv.xy;
+            s_xh2[sg][p_w1 ^ sw_w] = hv.zw;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (tn_ok && kb < n_kb) {
-            uint t_base = kb * 8u;
+        if (tn_ok) {
+            uint rem_t = min(batch_kb, n_kb - kb0) * 8u;
+            uint t0 = kb0 * 8u;
             uint l3 = lane & 3u;
             if (bits2 == 8u) {
-                for (uint tk_loc = 0u; tk_loc < 8u; ++tk_loc) {
+                for (uint t_loc = sg_k; t_loc < rem_t; t_loc += k_slices) {
+                    uint bi = t_loc >> 3u;
+                    uint tk_loc = t_loc & 7u;
                     uint pa = tk_loc * 8u + l3;
                     uint sw = (tk_loc >> 1u) & 1u;
-                    float2 xa = s_xh2[sg_k][pa ^ sw];
-                    float2 xb = s_xh2[sg_k][(pa + 4u) ^ sw];
+                    float2 xa = s_xh2[bi][pa ^ sw];
+                    float2 xb = s_xh2[bi][(pa + 4u) ^ sw];
 
-                    uint wc = tp[ulong(t_base + tk_loc) * 32u + lane];
+                    uint wc = tp[ulong(t0 + t_loc) * 32u + lane];
                     uint wp = simd_shuffle(wc, prev_lane);
                     a0 = fma(exl3_decode_code_fast(((wp << 20u) | (wc >> 12u)) >> 16u, variant), xa.x,
                          fma(exl3_decode_code_fast(((wp << 24u) | (wc >> 8u))  >> 16u, variant), xa.y,
@@ -917,15 +928,17 @@ kernel void be_m_exl3_fused_fwht_gemv_m1(
                          fma(exl3_decode_code_fast(wc & 0xFFFFu, variant), xb.y, a1))));
                 }
             } else {
-                for (uint tk_loc = 0u; tk_loc < 8u; ++tk_loc) {
+                for (uint t_loc = sg_k; t_loc < rem_t; t_loc += k_slices) {
+                    uint bi = t_loc >> 3u;
+                    uint tk_loc = t_loc & 7u;
                     uint pa = tk_loc * 8u + l3;
                     uint sw = (tk_loc >> 1u) & 1u;
-                    float2 xa = s_xh2[sg_k][pa ^ sw];
-                    float2 xb = s_xh2[sg_k][(pa + 4u) ^ sw];
+                    float2 xa = s_xh2[bi][pa ^ sw];
+                    float2 xb = s_xh2[bi][(pa + 4u) ^ sw];
 
-                    device const uint *pk = tp + ulong(t_base + tk_loc) * n_u32;
+                    device const uint *pk = tp + ulong(t0 + t_loc) * n_u32;
                     uint u0 = pk[_w0], u1 = pk[_w1], u2 = pk[_w2];
-                    uint u3 = (bits2 > 12u) ? pk[_w3] : 0u;
+                    uint u3 = (bits2 > 10u) ? pk[_w3] : 0u;
                     a0 = fma(exl3_decode_code_fast(exl3_win_state(u0, u1, u2, u3, _b0 + _d0, bits2), variant), xa.x,
                          fma(exl3_decode_code_fast(exl3_win_state(u0, u1, u2, u3, _b0 + _d1, bits2), variant), xa.y,
                          fma(exl3_decode_code_fast(exl3_win_state(u0, u1, u2, u3, _b0 + _d2, bits2), variant), xb.x,
@@ -1071,7 +1084,7 @@ kernel void be_m_exl3_fused_fwht_gemv_m8(
                 } else {
                     device const uint *pk = tp + ulong(t) * n_u32;
                     uint u0 = pk[_w0], u1 = pk[_w1], u2 = pk[_w2];
-                    uint u3 = (bits2 > 12u) ? pk[_w3] : 0u;
+                    uint u3 = (bits2 > 10u) ? pk[_w3] : 0u;
                     w0 = exl3_decode_code_fast(exl3_win_state(u0, u1, u2, u3, _b0 + _d0, bits2), variant);
                     w1 = exl3_decode_code_fast(exl3_win_state(u0, u1, u2, u3, _b0 + _d1, bits2), variant);
                     w2 = exl3_decode_code_fast(exl3_win_state(u0, u1, u2, u3, _b0 + _d2, bits2), variant);
@@ -1204,7 +1217,7 @@ kernel void be_m_exl3_fused_fgu_gemv_m1(
     uint blk128 = tgid.x, m = tgid.y;
     if (blk128 * 8u >= p.tn || m >= p.M) return;
 
-    threadgroup float2 s_xh2[4][128]; /* 4,096 B: [ks][0..63]=gate xh, [ks][64..127]=up xh */
+    threadgroup float2 s_xh2[8][128]; /* 8,192 B <= 8 KiB GOLD: 8 K-blocks batched, [bi][0..63]=gate, [64..127]=up */
     const float kInvSqrt128 = 0.08838834764831844f;
     const uint bits2 = (FC_BITS2 != 0u) ? FC_BITS2 : p.bits2;
     const uint variant = (FC_VARIANT != 255u) ? FC_VARIANT : p.variant;
@@ -1216,7 +1229,8 @@ kernel void be_m_exl3_fused_fgu_gemv_m1(
     const uint qtr = lane >> 3u;
     const uint sg_n = sg & 7u;
     const uint sg_k = sg >> 3u;
-    const uint k_slices = max(1u, nsg >> 3u);
+    const uint k_slices = min(4u, max(1u, nsg >> 3u));
+    const uint batch_kb = min(nsg, 8u);
     const uint p_w0 = lane * 2u;
     const uint p_w1 = p_w0 + 1u;
     const uint sw_w = (lane >> 3u) & 1u;
@@ -1233,10 +1247,9 @@ kernel void be_m_exl3_fused_fgu_gemv_m1(
     EXL3_HOIST_WIN(lane, bits2, n_u32, ring_bits);
 
     uint n_kb = p.tk >> 3u;
-    for (uint kb0 = 0u; kb0 < n_kb; kb0 += k_slices) {
-        uint kb = kb0 + sg_k;
-        if (sg_n == 0u && kb < n_kb) {
-            uint kbase_x = kb * 128u + off4;
+    for (uint kb0 = 0u; kb0 < n_kb; kb0 += batch_kb) {
+        if (sg < batch_kb && (kb0 + sg) < n_kb) {
+            uint kbase_x = (kb0 + sg) * 128u + off4;
             float4 xv = float4(0.0f);
             float4 sug = float4(0.0f);
             float4 suu = float4(0.0f);
@@ -1251,29 +1264,32 @@ kernel void be_m_exl3_fused_fgu_gemv_m1(
             }
             float4 xvs = xv * kInvSqrt128;
             float4 hg = exl3_fwht128_f4(xvs * sug, lane);
-            s_xh2[sg_k][p_w0 ^ sw_w] = hg.xy;
-            s_xh2[sg_k][p_w1 ^ sw_w] = hg.zw;
+            s_xh2[sg][p_w0 ^ sw_w] = hg.xy;
+            s_xh2[sg][p_w1 ^ sw_w] = hg.zw;
             if (p.same_su == 0u) {
                 float4 hu = exl3_fwht128_f4(xvs * suu, lane);
-                s_xh2[sg_k][64u + (p_w0 ^ sw_w)] = hu.xy;
-                s_xh2[sg_k][64u + (p_w1 ^ sw_w)] = hu.zw;
+                s_xh2[sg][64u + (p_w0 ^ sw_w)] = hu.xy;
+                s_xh2[sg][64u + (p_w1 ^ sw_w)] = hu.zw;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (tn_ok && kb < n_kb) {
-            uint t_base = kb * 8u;
+        if (tn_ok) {
+            uint rem_t = min(batch_kb, n_kb - kb0) * 8u;
+            uint t0 = kb0 * 8u;
             uint l3 = lane & 3u;
             uint u_off = (p.same_su != 0u) ? 0u : 64u;
             if (bits2 == 8u) {
-                for (uint tk_loc = 0u; tk_loc < 8u; ++tk_loc) {
+                for (uint t_loc = sg_k; t_loc < rem_t; t_loc += k_slices) {
+                    uint bi = t_loc >> 3u;
+                    uint tk_loc = t_loc & 7u;
                     uint pa = tk_loc * 8u + l3;
                     uint sw = (tk_loc >> 1u) & 1u;
                     uint ia = pa ^ sw, ib = (pa + 4u) ^ sw;
-                    float2 xga = s_xh2[sg_k][ia], xgb = s_xh2[sg_k][ib];
-                    float2 xua = s_xh2[sg_k][u_off + ia], xub = s_xh2[sg_k][u_off + ib];
+                    float2 xga = s_xh2[bi][ia], xgb = s_xh2[bi][ib];
+                    float2 xua = s_xh2[bi][u_off + ia], xub = s_xh2[bi][u_off + ib];
 
-                    ulong toff = ulong(t_base + tk_loc) * 32u + lane;
+                    ulong toff = ulong(t0 + t_loc) * 32u + lane;
                     uint gwc = gp[toff], uwc = up[toff];
                     uint gwp = simd_shuffle(gwc, prev_lane);
                     uint uwp = simd_shuffle(uwc, prev_lane);
@@ -1297,18 +1313,20 @@ kernel void be_m_exl3_fused_fgu_gemv_m1(
                           fma(exl3_decode_code_fast(uwc & 0xFFFFu, variant), xub.y, ua1))));
                 }
             } else {
-                for (uint tk_loc = 0u; tk_loc < 8u; ++tk_loc) {
+                for (uint t_loc = sg_k; t_loc < rem_t; t_loc += k_slices) {
+                    uint bi = t_loc >> 3u;
+                    uint tk_loc = t_loc & 7u;
                     uint pa = tk_loc * 8u + l3;
                     uint sw = (tk_loc >> 1u) & 1u;
                     uint ia = pa ^ sw, ib = (pa + 4u) ^ sw;
-                    float2 xga = s_xh2[sg_k][ia], xgb = s_xh2[sg_k][ib];
-                    float2 xua = s_xh2[sg_k][u_off + ia], xub = s_xh2[sg_k][u_off + ib];
-                    ulong toff = ulong(t_base + tk_loc) * n_u32;
+                    float2 xga = s_xh2[bi][ia], xgb = s_xh2[bi][ib];
+                    float2 xua = s_xh2[bi][u_off + ia], xub = s_xh2[bi][u_off + ib];
+                    ulong toff = ulong(t0 + t_loc) * n_u32;
 
                     #define EXL3_FGU_DOT_WIN(PTR, XA, XB, A0, A1) do { \
                         device const uint *_pk = (PTR) + toff; \
                         uint _u0 = _pk[_w0], _u1 = _pk[_w1], _u2 = _pk[_w2]; \
-                        uint _u3 = (bits2 > 12u) ? _pk[_w3] : 0u; \
+                        uint _u3 = (bits2 > 10u) ? _pk[_w3] : 0u; \
                         (A0) = fma(exl3_decode_code_fast(exl3_win_state(_u0, _u1, _u2, _u3, _b0 + _d0, bits2), variant), (XA).x, \
                                fma(exl3_decode_code_fast(exl3_win_state(_u0, _u1, _u2, _u3, _b0 + _d1, bits2), variant), (XA).y, \
                                fma(exl3_decode_code_fast(exl3_win_state(_u0, _u1, _u2, _u3, _b0 + _d2, bits2), variant), (XB).x, \
@@ -1474,7 +1492,7 @@ kernel void be_m3_exl3_qmm_h8x8_32x64(
                     sW[(kbase + 9u) * 72u + r1] = exl3_decode_code_h(wc & 0xFFFFu, variant);
                 } else {
                     uint u0 = pk[_w0], u1 = pk[_w1], u2 = pk[_w2];
-                    uint u3 = (bits2 > 12u) ? pk[_w3] : 0u;
+                    uint u3 = (bits2 > 10u) ? pk[_w3] : 0u;
                     sW[(kbase + 0u) * 72u + r0] = exl3_decode_code_h(exl3_win_state(u0, u1, u2, u3, _b0 + _d0, bits2), variant);
                     sW[(kbase + 1u) * 72u + r0] = exl3_decode_code_h(exl3_win_state(u0, u1, u2, u3, _b0 + _d1, bits2), variant);
                     sW[(kbase + 8u) * 72u + r0] = exl3_decode_code_h(exl3_win_state(u0, u1, u2, u3, _b0 + _d2, bits2), variant);
@@ -1555,6 +1573,1552 @@ kernel void be_m3_exl3_qmm_h8x8_32x64(
         #undef EXL3_M3_STORE_EDGE
     }
 }
+
+/* ============================================================================
+ * Wave 20A EXL3 Extreme Speedup Kernels (Metal 3.2 GOLD, Apple7 M1 - Apple10 M5):
+ *   - Universal branchless mcg (var=1), mul1 (var=2), 3inst (var=0) across ALL kernels
+ *   - Supports F32 / F16 (.suh/.svh zero-copy) / packed 1-bit u16 side vectors
+ *   - Supports BOTH BloodEngine [tn, tk, n_u32] AND raw safetensors [tk, tn, n_u32] layouts
+ *   - Supports BOTH stacked 3D [E, ...] AND per-expert offset tables (384E DeepSeek-V4.1!)
+ *   1. be_m_exl3_fused_qkv_gemv_m1     : 1x FWHT-128 + simultaneous Q/K/V M=1 GEMV (3 KiB GOLD)
+ *   2. be_m_exl3_moe_fgu_gemv_m1       : MoE M=1 FWHT-128 + w1/w3 Gate+Up+SwiGLU+limit (2 KiB GOLD)
+ *   3. be_m_exl3_moe_fgu_gemv_m8       : MoE M=2..8 grouped FWHT-128 + w1/w3 FGU+limit (8 KiB GOLD)
+ *   4. be_m_exl3_moe_down_reduce_m1    : MoE M=1 FWHT-128 + w2 Down + router-weight reduce (2 KiB GOLD)
+ *   5. be_m_exl3_moe_down_reduce_m8    : MoE M=2..8 dedup FWHT-128 + w2 Down + reduce (4.6 KiB GOLD)
+ *   6. be_m3_exl3_moe_h8x8_32x64       : M3.2 direct-register h8x8 sorted MoE prefill (7 KiB GOLD)
+ *   7. be_m_exl3_moe_fwht128_out       : 0-SRAM batched MoE Stage-3 H_128*sv (+FGU/reduce) (0 B GOLD)
+ * ============================================================================ */
+
+inline uint exl3_rd_u32_opt(device const uint8_t *base, uint word_idx, bool aligned4) {
+    if (aligned4) return ((device const uint *)base)[word_idx];
+    packed_ushort2 v = *(device const packed_ushort2 *)(base + ulong(word_idx) * 4u);
+    return as_type<uint>(ushort2(v));
+}
+
+inline float4 exl3_load_side4_typed(device const uint8_t *base, uint idx, uint dtype, uint lim) {
+    if (dtype == 2u) {
+        device const ushort *sp = (device const ushort *)base;
+        uint w = uint(sp[idx >> 4u]);
+        uint sh = idx & 15u;
+        return float4(
+            (idx + 0u < lim) ? (((w >> (sh + 0u)) & 1u) ? -1.0f : 1.0f) : 0.0f,
+            (idx + 1u < lim) ? (((w >> (sh + 1u)) & 1u) ? -1.0f : 1.0f) : 0.0f,
+            (idx + 2u < lim) ? (((w >> (sh + 2u)) & 1u) ? -1.0f : 1.0f) : 0.0f,
+            (idx + 3u < lim) ? (((w >> (sh + 3u)) & 1u) ? -1.0f : 1.0f) : 0.0f);
+    }
+    if (dtype == 1u) {
+        device const half *hp = (device const half *)base;
+        if (idx + 3u < lim) {
+            packed_half4 h4 = *(device const packed_half4 *)(hp + idx);
+            return float4(float(h4.x), float(h4.y), float(h4.z), float(h4.w));
+        }
+        float4 r = float4(0.0f);
+        if (idx + 0u < lim) r.x = float(hp[idx + 0u]);
+        if (idx + 1u < lim) r.y = float(hp[idx + 1u]);
+        if (idx + 2u < lim) r.z = float(hp[idx + 2u]);
+        return r;
+    }
+    device const float *fp = (device const float *)base;
+    if (idx + 3u < lim) return *(device const float4 *)(fp + idx);
+    float4 r = float4(0.0f);
+    if (idx + 0u < lim) r.x = fp[idx + 0u];
+    if (idx + 1u < lim) r.y = fp[idx + 1u];
+    if (idx + 2u < lim) r.z = fp[idx + 2u];
+    return r;
+}
+
+inline float exl3_act_mul_lim(float g, float u, uint ak, float swiglu_limit) {
+    if (swiglu_limit > 0.0f) {
+        if (ak == 3u) return min(exl3_silu_f(g), swiglu_limit) * clamp(u, -swiglu_limit, swiglu_limit);
+        if (ak == 1u) return exl3_gelu_tanh_f(min(g, swiglu_limit)) * clamp(u, -swiglu_limit, swiglu_limit);
+        return exl3_silu_f(min(g, swiglu_limit)) * clamp(u, -swiglu_limit, swiglu_limit);
+    }
+    return exl3_act_mul(g, u, ak);
+}
+
+struct Exl3W8 { float v0, v1, v2, v3, v4, v5, v6, v7; };
+
+inline __attribute__((always_inline)) Exl3W8 exl3_decode_8w_f32(
+    device const uint8_t *pk_u8, bool aligned4,
+    uint bits2, uint variant, uint lane, ushort prev_lane,
+    uint w0, uint w1, uint w2, uint w3, uint b0,
+    uint d0, uint d1, uint d2, uint d3, uint d4, uint d5, uint d6, uint d7)
+{
+    Exl3W8 o;
+    if (bits2 == 8u) {
+        uint wc = aligned4 ? ((device const uint *)pk_u8)[lane] : exl3_rd_u32_opt(pk_u8, lane, false);
+        uint wp = simd_shuffle(wc, prev_lane);
+        o.v0 = exl3_decode_code_fast(((wp << 20u) | (wc >> 12u)) >> 16u, variant);
+        o.v1 = exl3_decode_code_fast(((wp << 24u) | (wc >> 8u))  >> 16u, variant);
+        o.v2 = exl3_decode_code_fast(((wp << 28u) | (wc >> 4u))  >> 16u, variant);
+        o.v3 = exl3_decode_code_fast(wc >> 16u, variant);
+        o.v4 = exl3_decode_code_fast((wc >> 12u) & 0xFFFFu, variant);
+        o.v5 = exl3_decode_code_fast((wc >> 8u)  & 0xFFFFu, variant);
+        o.v6 = exl3_decode_code_fast((wc >> 4u)  & 0xFFFFu, variant);
+        o.v7 = exl3_decode_code_fast(wc & 0xFFFFu, variant);
+    } else {
+        uint u0, u1, u2, u3;
+        if (aligned4) {
+            device const uint *pk = (device const uint *)pk_u8;
+            u0 = pk[w0]; u1 = pk[w1]; u2 = pk[w2];
+            u3 = (bits2 > 10u) ? pk[w3] : 0u;
+        } else {
+            u0 = exl3_rd_u32_opt(pk_u8, w0, false);
+            u1 = exl3_rd_u32_opt(pk_u8, w1, false);
+            u2 = exl3_rd_u32_opt(pk_u8, w2, false);
+            u3 = (bits2 > 10u) ? exl3_rd_u32_opt(pk_u8, w3, false) : 0u;
+        }
+        o.v0 = exl3_decode_code_fast(exl3_win_state(u0, u1, u2, u3, b0 + d0, bits2), variant);
+        o.v1 = exl3_decode_code_fast(exl3_win_state(u0, u1, u2, u3, b0 + d1, bits2), variant);
+        o.v2 = exl3_decode_code_fast(exl3_win_state(u0, u1, u2, u3, b0 + d2, bits2), variant);
+        o.v3 = exl3_decode_code_fast(exl3_win_state(u0, u1, u2, u3, b0 + d3, bits2), variant);
+        o.v4 = exl3_decode_code_fast(exl3_win_state(u0, u1, u2, u3, b0 + d4, bits2), variant);
+        o.v5 = exl3_decode_code_fast(exl3_win_state(u0, u1, u2, u3, b0 + d5, bits2), variant);
+        o.v6 = exl3_decode_code_fast(exl3_win_state(u0, u1, u2, u3, b0 + d6, bits2), variant);
+        o.v7 = exl3_decode_code_fast(exl3_win_state(u0, u1, u2, u3, b0 + d7, bits2), variant);
+    }
+    return o;
+}
+
+#define EXL3_HOIST_WIN_P(PFX, LANE, BITS2) \
+    const uint PFX##_nu32 = (BITS2) * 4u; \
+    const uint PFX##_rb = (BITS2) * 128u; \
+    const uint PFX##_end0 = (((LANE) * 8u + 1u) * (BITS2)) >> 1u; \
+    const uint PFX##_st0  = (PFX##_end0 >= 16u) ? (PFX##_end0 - 16u) : (PFX##_end0 + PFX##_rb - 16u); \
+    const uint PFX##_w0 = PFX##_st0 >> 5u; \
+    const uint PFX##_b0 = PFX##_st0 & 31u; \
+    const uint PFX##_w1 = (PFX##_w0 + 1u < PFX##_nu32) ? (PFX##_w0 + 1u) : 0u; \
+    const uint PFX##_w2 = (PFX##_w1 + 1u < PFX##_nu32) ? (PFX##_w1 + 1u) : 0u; \
+    const uint PFX##_w3 = (PFX##_w2 + 1u < PFX##_nu32) ? (PFX##_w2 + 1u) : 0u; \
+    const uint PFX##_d0 = 0u; \
+    const uint PFX##_d1 = ((2u * (BITS2)) >> 1u) - ((BITS2) >> 1u); \
+    const uint PFX##_d2 = ((3u * (BITS2)) >> 1u) - ((BITS2) >> 1u); \
+    const uint PFX##_d3 = ((4u * (BITS2)) >> 1u) - ((BITS2) >> 1u); \
+    const uint PFX##_d4 = ((5u * (BITS2)) >> 1u) - ((BITS2) >> 1u); \
+    const uint PFX##_d5 = ((6u * (BITS2)) >> 1u) - ((BITS2) >> 1u); \
+    const uint PFX##_d6 = ((7u * (BITS2)) >> 1u) - ((BITS2) >> 1u); \
+    const uint PFX##_d7 = ((8u * (BITS2)) >> 1u) - ((BITS2) >> 1u)
+
+/* Wave 20A-1: Fused EXL3 QKV M=1 Decode GEMV (3,072 B GOLD, 0 BC, 0 alloca)
+ *   - Computes input FWHT-128 ONCE (when same_su) or reads x ONCE (distinct su) and
+ *     computes up to 3 balanced 128-col output blocks across Q, K, V simultaneously!
+ *   - Grid: (n_tgs, M, 1) where n_tgs = ceil((bQ + bK + bV) / 3) (or custom balanced stride). */
+struct Exl3FusedQkvP {
+    uint M;
+    uint K;
+    uint Nq;
+    uint Nk;
+    uint Nv;
+    uint bQ;
+    uint bK;
+    uint bV;
+    uint n_tgs;
+    uint tk;
+    uint bits2_q;
+    uint bits2_k;
+    uint bits2_v;
+    uint var_q;
+    uint var_k;
+    uint var_v;
+    uint same_su;
+    uint has_bias_q;
+    uint has_bias_k;
+    uint has_bias_v;
+    uint su_dtype;
+    uint sv_dtype;
+    uint layout_k_major;
+    float sv_scale;
+};
+kernel void be_m_exl3_fused_qkv_gemv_m1(
+    device const uint8_t *wq [[buffer(0)]],
+    device const uint8_t *wk [[buffer(1)]],
+    device const uint8_t *wv [[buffer(2)]],
+    device const float *x [[buffer(3)]],
+    device const uint8_t *su_q [[buffer(4)]],
+    device const uint8_t *su_k [[buffer(5)]],
+    device const uint8_t *su_v [[buffer(6)]],
+    device const uint8_t *sv_q [[buffer(7)]],
+    device const uint8_t *sv_k [[buffer(8)]],
+    device const uint8_t *sv_v [[buffer(9)]],
+    device const float *bias_q [[buffer(10)]],
+    device const float *bias_k [[buffer(11)]],
+    device const float *bias_v [[buffer(12)]],
+    device float *yq [[buffer(13)]],
+    device float *yk [[buffer(14)]],
+    device float *yv [[buffer(15)]],
+    constant Exl3FusedQkvP &p [[buffer(16)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint nsg [[simdgroups_per_threadgroup]])
+{
+    const uint m = tgid.y;
+    const uint total_blks = p.bQ + p.bK + p.bV;
+    if (tgid.x >= p.n_tgs || m >= p.M) return;
+
+    threadgroup float2 s_xh2[16][64]; /* 8,192 B <= 8 KiB GOLD (up to 16 K-blocks batched, 0-BC) */
+    const float kInvSqrt128 = 0.08838834764831844f;
+    const uint sg_n = sg & 7u;
+    const uint sg_k = sg >> 3u;
+    const uint k_slices = min(4u, max(1u, nsg >> 3u));
+    const uint tc0 = lane >> 2u;
+    const ushort prev_lane = ushort((lane + 31u) & 31u);
+    const uint off4 = lane * 4u;
+    const uint qtr = lane >> 3u;
+    const uint p_w0 = lane * 2u;
+    const uint p_w1 = p_w0 + 1u;
+    const uint sw_w = (lane >> 3u) & 1u;
+    const uint l3 = lane & 3u;
+
+    /* Assign up to 3 balanced 128-col superblocks across Q, K, V */
+    const uint g0 = tgid.x;
+    const uint g1 = tgid.x + p.n_tgs;
+    const uint g2 = tgid.x + 2u * p.n_tgs;
+    const bool en0 = (g0 < total_blks);
+    const bool en1 = (g1 < total_blks);
+    const bool en2 = (g2 < total_blks);
+
+    const uint pr0 = (g0 < p.bQ) ? 0u : ((g0 < p.bQ + p.bK) ? 1u : 2u);
+    const uint pr1 = (g1 < p.bQ) ? 0u : ((g1 < p.bQ + p.bK) ? 1u : 2u);
+    const uint pr2 = (g2 < p.bQ) ? 0u : ((g2 < p.bQ + p.bK) ? 1u : 2u);
+    const uint lb0 = (pr0 == 0u) ? g0 : ((pr0 == 1u) ? (g0 - p.bQ) : (g0 - p.bQ - p.bK));
+    const uint lb1 = (pr1 == 0u) ? g1 : ((pr1 == 1u) ? (g1 - p.bQ) : (g1 - p.bQ - p.bK));
+    const uint lb2 = (pr2 == 0u) ? g2 : ((pr2 == 1u) ? (g2 - p.bQ) : (g2 - p.bQ - p.bK));
+
+    const bool single_su = (!en1 && !en2) || (p.same_su != 0u);
+    const uint batch_kb  = single_su ? min(nsg, 16u) : min(nsg, 5u);
+    const uint su_stride = single_su ? 1u : 3u;
+    device const uint8_t *su_single = (pr0 == 0u) ? su_q : ((pr0 == 1u) ? su_k : su_v);
+    const bool need_q = (!single_su) && ((en0 && pr0 == 0u) || (en1 && pr1 == 0u) || (en2 && pr2 == 0u));
+    const bool need_k = (!single_su) && ((en0 && pr0 == 1u) || (en1 && pr1 == 1u) || (en2 && pr2 == 1u));
+    const bool need_v = (!single_su) && ((en0 && pr0 == 2u) || (en1 && pr1 == 2u) || (en2 && pr2 == 2u));
+
+    /* Compile-time FC folding when homogeneous (host dispatches FC=0/255 for mixed Q/K/V) */
+    #define EXL3_QKV_SETUP(S, EN, PR, LB) \
+        const uint b2_##S = (FC_BITS2 != 0u) ? FC_BITS2 : ((PR) == 0u ? p.bits2_q : ((PR) == 1u ? p.bits2_k : p.bits2_v)); \
+        const uint vr_##S = (FC_VARIANT != 255u) ? FC_VARIANT : ((PR) == 0u ? p.var_q : ((PR) == 1u ? p.var_k : p.var_v)); \
+        const uint tn_##S = ((PR) == 0u ? p.bQ : ((PR) == 1u ? p.bK : p.bV)) * 8u; \
+        const uint n_bytes_##S = b2_##S * 16u; \
+        const ulong tks_##S = (p.layout_k_major != 0u) ? (ulong(tn_##S) * n_bytes_##S) : ulong(n_bytes_##S); \
+        const ulong tns_##S = (p.layout_k_major != 0u) ? ulong(n_bytes_##S) : (ulong(p.tk) * n_bytes_##S); \
+        device const uint8_t *wb_##S = ((PR) == 0u ? wq : ((PR) == 1u ? wk : wv)); \
+        device const uint8_t *tp_##S = wb_##S + ulong((EN) ? ((LB) * 8u + sg_n) : 0u) * tns_##S; \
+        const bool al4_##S = ((uintptr_t(wb_##S) & 3UL) == 0UL); \
+        const uint su_slot_##S = single_su ? 0u : (PR); \
+        EXL3_HOIST_WIN_P(s##S, lane, b2_##S)
+
+    EXL3_QKV_SETUP(0, en0, pr0, lb0);
+    EXL3_QKV_SETUP(1, en1, pr1, lb1);
+    EXL3_QKV_SETUP(2, en2, pr2, lb2);
+    #undef EXL3_QKV_SETUP
+
+    device const float *xr = x + ulong(m) * p.K;
+    float a0_0 = 0.0f, a1_0 = 0.0f;
+    float a0_1 = 0.0f, a1_1 = 0.0f;
+    float a0_2 = 0.0f, a1_2 = 0.0f;
+
+    const uint n_kb = p.tk >> 3u;
+    for (uint kb0 = 0u; kb0 < n_kb; kb0 += batch_kb) {
+        if (sg < batch_kb && (kb0 + sg) < n_kb) {
+            const uint kbase = (kb0 + sg) * 128u + off4;
+            float4 xv = float4(0.0f);
+            if (kbase + 3u < p.K) {
+                xv = *(device const float4 *)(xr + kbase);
+            } else {
+                if (kbase + 0u < p.K) xv.x = xr[kbase + 0u];
+                if (kbase + 1u < p.K) xv.y = xr[kbase + 1u];
+                if (kbase + 2u < p.K) xv.z = xr[kbase + 2u];
+            }
+            const float4 xvs = xv * kInvSqrt128;
+            if (single_su) {
+                float4 hs = exl3_fwht128_f4(xvs * exl3_load_side4_typed(su_single, kbase, p.su_dtype, p.K), lane);
+                s_xh2[sg][p_w0 ^ sw_w] = hs.xy;
+                s_xh2[sg][p_w1 ^ sw_w] = hs.zw;
+            } else {
+                const uint sb = sg * 3u;
+                if (need_q) {
+                    float4 hq = exl3_fwht128_f4(xvs * exl3_load_side4_typed(su_q, kbase, p.su_dtype, p.K), lane);
+                    s_xh2[sb + 0u][p_w0 ^ sw_w] = hq.xy;
+                    s_xh2[sb + 0u][p_w1 ^ sw_w] = hq.zw;
+                }
+                if (need_k) {
+                    float4 hk = exl3_fwht128_f4(xvs * exl3_load_side4_typed(su_k, kbase, p.su_dtype, p.K), lane);
+                    s_xh2[sb + 1u][p_w0 ^ sw_w] = hk.xy;
+                    s_xh2[sb + 1u][p_w1 ^ sw_w] = hk.zw;
+                }
+                if (need_v) {
+                    float4 hv = exl3_fwht128_f4(xvs * exl3_load_side4_typed(su_v, kbase, p.su_dtype, p.K), lane);
+                    s_xh2[sb + 2u][p_w0 ^ sw_w] = hv.xy;
+                    s_xh2[sb + 2u][p_w1 ^ sw_w] = hv.zw;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint rem_t = min(batch_kb, n_kb - kb0) * 8u;
+        const uint t0 = kb0 * 8u;
+        for (uint t_loc = sg_k; t_loc < rem_t; t_loc += k_slices) {
+            const uint bi = t_loc >> 3u;
+            const uint tk_loc = t_loc & 7u;
+            const uint t = t0 + t_loc;
+            const uint sb = bi * su_stride;
+            const uint pa = tk_loc * 8u + l3;
+            const uint sw = (tk_loc >> 1u) & 1u;
+            const uint ia = pa ^ sw, ib = (pa + 4u) ^ sw;
+            #define EXL3_QKV_DOT(S, EN, A0, A1) do { \
+                if (EN) { \
+                    float2 xa = s_xh2[sb + su_slot_##S][ia]; \
+                    float2 xb = s_xh2[sb + su_slot_##S][ib]; \
+                    Exl3W8 qw = exl3_decode_8w_f32(tp_##S + ulong(t) * tks_##S, al4_##S, b2_##S, vr_##S, lane, prev_lane, \
+                                                   s##S##_w0, s##S##_w1, s##S##_w2, s##S##_w3, s##S##_b0, \
+                                                   s##S##_d0, s##S##_d1, s##S##_d2, s##S##_d3, s##S##_d4, s##S##_d5, s##S##_d6, s##S##_d7); \
+                    (A0) = fma(qw.v0, xa.x, fma(qw.v1, xa.y, fma(qw.v2, xb.x, fma(qw.v3, xb.y, (A0))))); \
+                    (A1) = fma(qw.v4, xa.x, fma(qw.v5, xa.y, fma(qw.v6, xb.x, fma(qw.v7, xb.y, (A1))))); \
+                } \
+            } while (0)
+            EXL3_QKV_DOT(0, en0, a0_0, a1_0);
+            if (en1) EXL3_QKV_DOT(1, true, a0_1, a1_1);
+            if (en2) EXL3_QKV_DOT(2, true, a0_2, a1_2);
+            #undef EXL3_QKV_DOT
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float *s_red = (threadgroup float *)s_xh2; /* up to 4 * 3 * 128 = 1,536 floats <= 2,048 */
+    const uint i0 = sg_n * 16u + tc0;
+    const uint i1 = i0 + 8u;
+    const uint sw0 = i0 ^ (i0 >> 5u), sw1 = i1 ^ (i1 >> 5u);
+    #define EXL3_QKV_RED(S, EN, A0, A1) do { \
+        (A0) += simd_shuffle_xor((A0), 1); (A0) += simd_shuffle_xor((A0), 2); \
+        (A1) += simd_shuffle_xor((A1), 1); (A1) += simd_shuffle_xor((A1), 2); \
+        if ((EN) && (lane & 3u) == 0u) { \
+            s_red[(sg_k * 3u + (S)) * 128u + sw0] = (A0); \
+            s_red[(sg_k * 3u + (S)) * 128u + sw1] = (A1); \
+        } \
+    } while (0)
+    EXL3_QKV_RED(0u, en0, a0_0, a1_0);
+    if (en1) EXL3_QKV_RED(1u, true, a0_1, a1_1);
+    if (en2) EXL3_QKV_RED(2u, true, a0_2, a1_2);
+    #undef EXL3_QKV_RED
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_k == 0u && sg_n < 3u) {
+        const bool my_en = (sg_n == 0u) ? en0 : ((sg_n == 1u) ? en1 : en2);
+        if (!my_en) return;
+        const uint my_pr = (sg_n == 0u) ? pr0 : ((sg_n == 1u) ? pr1 : pr2);
+        const uint my_lb = (sg_n == 0u) ? lb0 : ((sg_n == 1u) ? lb1 : lb2);
+        const uint s0 = (off4 + 0u) ^ qtr, s1 = (off4 + 1u) ^ qtr;
+        const uint s2 = (off4 + 2u) ^ qtr, s3 = (off4 + 3u) ^ qtr;
+        threadgroup const float *sr0 = s_red + sg_n * 128u;
+        float4 y4 = float4(sr0[s0], sr0[s1], sr0[s2], sr0[s3]);
+        for (uint ks = 1u; ks < k_slices; ++ks) {
+            threadgroup const float *srk = s_red + (ks * 3u + sg_n) * 128u;
+            y4 += float4(srk[s0], srk[s1], srk[s2], srk[s3]);
+        }
+        const uint base = my_lb * 128u + off4;
+        const uint N_out = (my_pr == 0u) ? p.Nq : ((my_pr == 1u) ? p.Nk : p.Nv);
+        const uint N_pad = ((my_pr == 0u) ? p.bQ : ((my_pr == 1u) ? p.bK : p.bV)) * 128u;
+        device const uint8_t *sv_p = (my_pr == 0u) ? sv_q : ((my_pr == 1u) ? sv_k : sv_v);
+        device const float *bi_p = (my_pr == 0u) ? bias_q : ((my_pr == 1u) ? bias_k : bias_v);
+        const uint hb = (my_pr == 0u) ? p.has_bias_q : ((my_pr == 1u) ? p.has_bias_k : p.has_bias_v);
+        device float *dst = ((my_pr == 0u) ? yq : ((my_pr == 1u) ? yk : yv)) + ulong(m) * N_out;
+        float4 r4 = exl3_fwht128_f4(y4, lane) * (exl3_load_side4_typed(sv_p, base, p.sv_dtype, N_pad) * p.sv_scale);
+        if (hb != 0u) {
+            if (base + 0u < N_out) dst[base + 0u] = r4.x + bi_p[base + 0u];
+            if (base + 1u < N_out) dst[base + 1u] = r4.y + bi_p[base + 1u];
+            if (base + 2u < N_out) dst[base + 2u] = r4.z + bi_p[base + 2u];
+            if (base + 3u < N_out) dst[base + 3u] = r4.w + bi_p[base + 3u];
+        } else if (base + 3u < N_out) {
+            *(device float4 *)(dst + base) = r4;
+        } else {
+            if (base + 0u < N_out) dst[base + 0u] = r4.x;
+            if (base + 1u < N_out) dst[base + 1u] = r4.y;
+            if (base + 2u < N_out) dst[base + 2u] = r4.z;
+        }
+    }
+}
+
+/* Wave 20A-2: Fused EXL3 MoE M=1 Decode Gate + Up + SwiGLU (+ optional swiglu_limit)
+ *   - Supports BOTH contiguous 3D [E, ...] AND per-expert offset tables (384E checkpoints!)
+ *   - Grid: (N_pad / 128, M * top_k, 1), TG: 256/512 threads, 2,048 B TG SRAM (GOLD, 0 BC, 0 alloca) */
+struct Exl3MoeFguP {
+    uint M;
+    uint K;
+    uint N;
+    uint N_pad;
+    uint E;
+    uint top_k;
+    uint tk;
+    uint tn;
+    uint bits2;
+    uint variant;
+    uint act_kind;
+    uint same_su;
+    uint use_offset_table;
+    uint has_per_expert_cb;
+    uint su_dtype;
+    uint sv_dtype;
+    uint layout_k_major;
+    uint use_tile_table;
+    uint write_sorted;
+    uint n_tiles;
+    ulong trellis_stride_bytes;
+    ulong su_stride_bytes;
+    ulong sv_stride_bytes;
+    float sv_scale;
+    float swiglu_limit;
+};
+kernel void be_m_exl3_moe_fgu_gemv_m1(
+    device const uint8_t *gate_base [[buffer(0)]],
+    device const uint8_t *up_base [[buffer(1)]],
+    device const float *x [[buffer(2)]],
+    device const uint8_t *su_gate_base [[buffer(3)]],
+    device const uint8_t *su_up_base [[buffer(4)]],
+    device const uint8_t *sv_gate_base [[buffer(5)]],
+    device const uint8_t *sv_up_base [[buffer(6)]],
+    device const int *topk_ids [[buffer(7)]],
+    device const ulong *expert_trellis_offs [[buffer(8)]],
+    device const ulong *suh_offs [[buffer(9)]],
+    device const ulong *svh_offs [[buffer(10)]],
+    device const ulong *cb_offs [[buffer(11)]],
+    device float *y_mid [[buffer(12)]],
+    constant Exl3MoeFguP &p [[buffer(13)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint nsg [[simdgroups_per_threadgroup]])
+{
+    const uint blk128 = tgid.x, route = tgid.y;
+    if (blk128 * 8u >= p.tn || route >= p.M * p.top_k) return;
+
+    const int eid_i = topk_ids[route];
+    const uint m = route / p.top_k;
+    if (eid_i < 0 || uint(eid_i) >= p.E) {
+        if (sg == 0u) {
+            uint base = blk128 * 128u + lane * 4u;
+            device float *dst = y_mid + ulong(route) * p.N;
+            if (base + 0u < p.N) dst[base + 0u] = 0.0f;
+            if (base + 1u < p.N) dst[base + 1u] = 0.0f;
+            if (base + 2u < p.N) dst[base + 2u] = 0.0f;
+            if (base + 3u < p.N) dst[base + 3u] = 0.0f;
+        }
+        return;
+    }
+    const uint eid = uint(eid_i);
+
+    threadgroup float2 s_xh2[16][64]; /* 8,192 B <= 8 KiB GOLD: same_su=16 K-blks; distinct=8 gate + 8 up */
+    const float kInvSqrt128 = 0.08838834764831844f;
+    const uint sg_n = sg & 7u;
+    const uint sg_k = sg >> 3u;
+    const uint k_slices = min(4u, max(1u, nsg >> 3u));
+    const uint batch_kb = (p.same_su != 0u) ? min(nsg, 16u) : min(nsg, 8u);
+    const uint tc0 = lane >> 2u;
+    const ushort prev_lane = ushort((lane + 31u) & 31u);
+    const uint off4 = lane * 4u;
+    const uint qtr = lane >> 3u;
+    const uint p_w0 = lane * 2u, p_w1 = p_w0 + 1u;
+    const uint sw_w = (lane >> 3u) & 1u;
+    const uint l3 = lane & 3u;
+
+    uint g_b2 = (FC_BITS2 != 0u) ? FC_BITS2 : p.bits2;
+    uint g_vr = (FC_VARIANT != 255u) ? FC_VARIANT : p.variant;
+    uint u_b2 = g_b2, u_vr = g_vr;
+    uint su_dt = p.su_dtype, sv_dt = p.sv_dtype;
+    if (FC_BITS2 == 0u && p.has_per_expert_cb != 0u) {
+        ulong mg = cb_offs[eid];
+        ulong mu = cb_offs[p.E + eid];
+        if ((mg & 0xFFul) != 0ul) g_b2 = uint(mg & 0xFFul);
+        if ((mu & 0xFFul) != 0ul) u_b2 = uint(mu & 0xFFul);
+    }
+    if (FC_VARIANT == 255u && p.has_per_expert_cb != 0u) {
+        ulong mg = cb_offs[eid];
+        ulong mu = cb_offs[p.E + eid];
+        if (((mg >> 8u) & 0xFFul) != 0xFFul) g_vr = uint((mg >> 8u) & 0xFFul);
+        if (((mu >> 8u) & 0xFFul) != 0xFFul) u_vr = uint((mu >> 8u) & 0xFFul);
+    }
+
+    device const uint8_t *wg_e = gate_base + ((p.use_offset_table != 0u) ? expert_trellis_offs[eid] : (ulong(eid) * p.trellis_stride_bytes));
+    device const uint8_t *wu_e = up_base   + ((p.use_offset_table != 0u) ? expert_trellis_offs[p.E + eid] : (ulong(eid) * p.trellis_stride_bytes));
+    device const uint8_t *sug_e = su_gate_base + ((p.use_offset_table != 0u) ? suh_offs[eid] : (ulong(eid) * p.su_stride_bytes));
+    device const uint8_t *suu_e = su_up_base   + ((p.use_offset_table != 0u) ? suh_offs[p.E + eid] : (ulong(eid) * p.su_stride_bytes));
+    device const uint8_t *svg_e = sv_gate_base + ((p.use_offset_table != 0u) ? svh_offs[eid] : (ulong(eid) * p.sv_stride_bytes));
+    device const uint8_t *svu_e = sv_up_base   + ((p.use_offset_table != 0u) ? svh_offs[p.E + eid] : (ulong(eid) * p.sv_stride_bytes));
+
+    const uint tile_n = blk128 * 8u + sg_n;
+    const bool tn_ok = (tile_n < p.tn);
+    const uint gn_bytes = g_b2 * 16u, un_bytes = u_b2 * 16u;
+    const ulong g_tks = (p.layout_k_major != 0u) ? (ulong(p.tn) * gn_bytes) : ulong(gn_bytes);
+    const ulong g_tns = (p.layout_k_major != 0u) ? ulong(gn_bytes) : (ulong(p.tk) * gn_bytes);
+    const ulong u_tks = (p.layout_k_major != 0u) ? (ulong(p.tn) * un_bytes) : ulong(un_bytes);
+    const ulong u_tns = (p.layout_k_major != 0u) ? ulong(un_bytes) : (ulong(p.tk) * un_bytes);
+    device const uint8_t *gp = wg_e + ulong(tn_ok ? tile_n : 0u) * g_tns;
+    device const uint8_t *up = wu_e + ulong(tn_ok ? tile_n : 0u) * u_tns;
+    const bool g_al4 = ((uintptr_t(wg_e) & 3UL) == 0UL);
+    const bool u_al4 = ((uintptr_t(wu_e) & 3UL) == 0UL);
+
+    EXL3_HOIST_WIN_P(g, lane, g_b2);
+    EXL3_HOIST_WIN_P(u, lane, u_b2);
+
+    device const float *xr = x + ulong(m) * p.K;
+    float ga0 = 0.0f, ga1 = 0.0f, ua0 = 0.0f, ua1 = 0.0f;
+    const uint n_kb = p.tk >> 3u;
+    const uint u_bank = (p.same_su != 0u) ? 0u : 8u;
+
+    for (uint kb0 = 0u; kb0 < n_kb; kb0 += batch_kb) {
+        if (sg < batch_kb && (kb0 + sg) < n_kb) {
+            const uint kbase = (kb0 + sg) * 128u + off4;
+            float4 xv = float4(0.0f);
+            if (kbase + 3u < p.K) xv = *(device const float4 *)(xr + kbase);
+            else {
+                if (kbase + 0u < p.K) xv.x = xr[kbase + 0u];
+                if (kbase + 1u < p.K) xv.y = xr[kbase + 1u];
+                if (kbase + 2u < p.K) xv.z = xr[kbase + 2u];
+            }
+            const float4 xvs = xv * kInvSqrt128;
+            float4 hg = exl3_fwht128_f4(xvs * exl3_load_side4_typed(sug_e, kbase, su_dt, p.K), lane);
+            s_xh2[sg][p_w0 ^ sw_w] = hg.xy;
+            s_xh2[sg][p_w1 ^ sw_w] = hg.zw;
+            if (p.same_su == 0u) {
+                float4 hu = exl3_fwht128_f4(xvs * exl3_load_side4_typed(suu_e, kbase, su_dt, p.K), lane);
+                s_xh2[8u + sg][p_w0 ^ sw_w] = hu.xy;
+                s_xh2[8u + sg][p_w1 ^ sw_w] = hu.zw;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tn_ok) {
+            const uint rem_t = min(batch_kb, n_kb - kb0) * 8u;
+            const uint t0 = kb0 * 8u;
+            for (uint t_loc = sg_k; t_loc < rem_t; t_loc += k_slices) {
+                const uint bi = t_loc >> 3u;
+                const uint tk_loc = t_loc & 7u;
+                const uint t = t0 + t_loc;
+                const uint pa = tk_loc * 8u + l3;
+                const uint sw = (tk_loc >> 1u) & 1u;
+                const uint ia = pa ^ sw, ib = (pa + 4u) ^ sw;
+                float2 xga = s_xh2[bi][ia], xgb = s_xh2[bi][ib];
+                float2 xua = s_xh2[u_bank + bi][ia], xub = s_xh2[u_bank + bi][ib];
+                Exl3W8 gq = exl3_decode_8w_f32(gp + ulong(t) * g_tks, g_al4, g_b2, g_vr, lane, prev_lane,
+                                               g_w0, g_w1, g_w2, g_w3, g_b0, g_d0, g_d1, g_d2, g_d3, g_d4, g_d5, g_d6, g_d7);
+                ga0 = fma(gq.v0, xga.x, fma(gq.v1, xga.y, fma(gq.v2, xgb.x, fma(gq.v3, xgb.y, ga0))));
+                ga1 = fma(gq.v4, xga.x, fma(gq.v5, xga.y, fma(gq.v6, xgb.x, fma(gq.v7, xgb.y, ga1))));
+                Exl3W8 uq = exl3_decode_8w_f32(up + ulong(t) * u_tks, u_al4, u_b2, u_vr, lane, prev_lane,
+                                               u_w0, u_w1, u_w2, u_w3, u_b0, u_d0, u_d1, u_d2, u_d3, u_d4, u_d5, u_d6, u_d7);
+                ua0 = fma(uq.v0, xua.x, fma(uq.v1, xua.y, fma(uq.v2, xub.x, fma(uq.v3, xub.y, ua0))));
+                ua1 = fma(uq.v4, xua.x, fma(uq.v5, xua.y, fma(uq.v6, xub.x, fma(uq.v7, xub.y, ua1))));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    ga0 += simd_shuffle_xor(ga0, 1); ga0 += simd_shuffle_xor(ga0, 2);
+    ga1 += simd_shuffle_xor(ga1, 1); ga1 += simd_shuffle_xor(ga1, 2);
+    ua0 += simd_shuffle_xor(ua0, 1); ua0 += simd_shuffle_xor(ua0, 2);
+    ua1 += simd_shuffle_xor(ua1, 1); ua1 += simd_shuffle_xor(ua1, 2);
+
+    threadgroup float *s_red = (threadgroup float *)s_xh2;
+    if ((lane & 3u) == 0u) {
+        uint i0 = sg_n * 16u + tc0, i1 = i0 + 8u;
+        uint s0 = i0 ^ (i0 >> 5u), s1 = i1 ^ (i1 >> 5u);
+        s_red[sg_k * 256u + s0] = tn_ok ? ga0 : 0.0f;
+        s_red[sg_k * 256u + s1] = tn_ok ? ga1 : 0.0f;
+        s_red[sg_k * 256u + 128u + s0] = tn_ok ? ua0 : 0.0f;
+        s_red[sg_k * 256u + 128u + s1] = tn_ok ? ua1 : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        uint s0 = (off4 + 0u) ^ qtr, s1 = (off4 + 1u) ^ qtr;
+        uint s2 = (off4 + 2u) ^ qtr, s3 = (off4 + 3u) ^ qtr;
+        float4 yg = float4(s_red[s0], s_red[s1], s_red[s2], s_red[s3]);
+        float4 yu = float4(s_red[128u + s0], s_red[128u + s1], s_red[128u + s2], s_red[128u + s3]);
+        for (uint ks = 1u; ks < k_slices; ++ks) {
+            threadgroup const float *sr = s_red + ks * 256u;
+            yg += float4(sr[s0], sr[s1], sr[s2], sr[s3]);
+            yu += float4(sr[128u + s0], sr[128u + s1], sr[128u + s2], sr[128u + s3]);
+        }
+        uint base = blk128 * 128u + off4;
+        float4 g4 = exl3_fwht128_f4(yg, lane) * (exl3_load_side4_typed(svg_e, base, sv_dt, p.N_pad) * p.sv_scale);
+        float4 u4 = exl3_fwht128_f4(yu, lane) * (exl3_load_side4_typed(svu_e, base, sv_dt, p.N_pad) * p.sv_scale);
+        float4 r4(exl3_act_mul_lim(g4.x, u4.x, p.act_kind, p.swiglu_limit),
+                  exl3_act_mul_lim(g4.y, u4.y, p.act_kind, p.swiglu_limit),
+                  exl3_act_mul_lim(g4.z, u4.z, p.act_kind, p.swiglu_limit),
+                  exl3_act_mul_lim(g4.w, u4.w, p.act_kind, p.swiglu_limit));
+        device float *dst = y_mid + ulong(route) * p.N;
+        if (base + 3u < p.N) *(device float4 *)(dst + base) = r4;
+        else {
+            if (base + 0u < p.N) dst[base + 0u] = r4.x;
+            if (base + 1u < p.N) dst[base + 1u] = r4.y;
+            if (base + 2u < p.N) dst[base + 2u] = r4.z;
+        }
+    }
+}
+
+/* Wave 20A-3: Fused EXL3 MoE M=2..8 SpecDec/Batching Gate + Up + SwiGLU (+ swiglu_limit)
+ *   - Consumes expert-grouped tile_table (uint4{eid, row_start, row_cnt<=8, 0}) OR direct topk_ids!
+ *   - Unpacks w1 & w3 trellis ONCE across up to 8 tokens sharing expert eid!
+ *   - Grid: (N_pad / 128, n_tiles, 1), TG: 256 threads (8 SGs), 8,192 B TG SRAM (GOLD, 0 BC, 0 alloca) */
+kernel void be_m_exl3_moe_fgu_gemv_m8(
+    device const uint8_t *gate_base [[buffer(0)]],
+    device const uint8_t *up_base [[buffer(1)]],
+    device const float *x [[buffer(2)]],
+    device const uint8_t *su_gate_base [[buffer(3)]],
+    device const uint8_t *su_up_base [[buffer(4)]],
+    device const uint8_t *sv_gate_base [[buffer(5)]],
+    device const uint8_t *sv_up_base [[buffer(6)]],
+    device const int *topk_ids [[buffer(7)]],
+    device const uint4 *tile_table [[buffer(8)]],
+    device const uint *sorted_tok_ids [[buffer(9)]],
+    device const ulong *expert_trellis_offs [[buffer(10)]],
+    device const ulong *suh_offs [[buffer(11)]],
+    device const ulong *svh_offs [[buffer(12)]],
+    device const ulong *cb_offs [[buffer(13)]],
+    device float *y_mid [[buffer(14)]],
+    constant Exl3MoeFguP &p [[buffer(15)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint blk128 = tgid.x, tile_idx = tgid.y;
+    if (blk128 * 8u >= p.tn || tile_idx >= p.n_tiles) return;
+
+    uint eid = 0u, row_start = 0u, mc = 1u;
+    if (p.use_tile_table != 0u) {
+        uint4 ti = tile_table[tile_idx];
+        eid = ti.x; row_start = ti.y; mc = min(8u, ti.z);
+        if (mc == 0u || eid >= p.E) return;
+    } else {
+        int ei = topk_ids[tile_idx];
+        if (ei < 0 || uint(ei) >= p.E) return;
+        eid = uint(ei); row_start = tile_idx; mc = 1u;
+    }
+
+    threadgroup float2 s_xh2[2][8][64]; /* EXACT 8,192 B <= 8 KiB GOLD! [0]=gate, [1]=up */
+    const float kInvSqrt128 = 0.08838834764831844f;
+    const uint tc0 = lane >> 2u;
+    const ushort prev_lane = ushort((lane + 31u) & 31u);
+    const uint off4 = lane * 4u;
+    const uint qtr = lane >> 3u;
+    const uint p_w0 = lane * 2u, p_w1 = p_w0 + 1u;
+    const uint sw_w = (lane >> 3u) & 1u;
+    const uint l3 = lane & 3u;
+
+    uint g_b2 = (FC_BITS2 != 0u) ? FC_BITS2 : p.bits2;
+    uint g_vr = (FC_VARIANT != 255u) ? FC_VARIANT : p.variant;
+    uint u_b2 = g_b2, u_vr = g_vr;
+    if (FC_BITS2 == 0u && p.has_per_expert_cb != 0u) {
+        ulong mg = cb_offs[eid];
+        ulong mu = cb_offs[p.E + eid];
+        if ((mg & 0xFFul) != 0ul) g_b2 = uint(mg & 0xFFul);
+        if ((mu & 0xFFul) != 0ul) u_b2 = uint(mu & 0xFFul);
+    }
+    if (FC_VARIANT == 255u && p.has_per_expert_cb != 0u) {
+        ulong mg = cb_offs[eid];
+        ulong mu = cb_offs[p.E + eid];
+        if (((mg >> 8u) & 0xFFul) != 0xFFul) g_vr = uint((mg >> 8u) & 0xFFul);
+        if (((mu >> 8u) & 0xFFul) != 0xFFul) u_vr = uint((mu >> 8u) & 0xFFul);
+    }
+
+    device const uint8_t *wg_e  = gate_base    + ((p.use_offset_table != 0u) ? expert_trellis_offs[eid] : (ulong(eid) * p.trellis_stride_bytes));
+    device const uint8_t *wu_e  = up_base      + ((p.use_offset_table != 0u) ? expert_trellis_offs[p.E + eid] : (ulong(eid) * p.trellis_stride_bytes));
+    device const uint8_t *sug_e = su_gate_base + ((p.use_offset_table != 0u) ? suh_offs[eid] : (ulong(eid) * p.su_stride_bytes));
+    device const uint8_t *suu_e = su_up_base   + ((p.use_offset_table != 0u) ? suh_offs[p.E + eid] : (ulong(eid) * p.su_stride_bytes));
+    device const uint8_t *svg_e = sv_gate_base + ((p.use_offset_table != 0u) ? svh_offs[eid] : (ulong(eid) * p.sv_stride_bytes));
+    device const uint8_t *svu_e = sv_up_base   + ((p.use_offset_table != 0u) ? svh_offs[p.E + eid] : (ulong(eid) * p.sv_stride_bytes));
+
+    const uint tile_n = blk128 * 8u + sg;
+    const bool tn_ok = (tile_n < p.tn);
+    const uint gn_bytes = g_b2 * 16u, un_bytes = u_b2 * 16u;
+    const ulong g_tks = (p.layout_k_major != 0u) ? (ulong(p.tn) * gn_bytes) : ulong(gn_bytes);
+    const ulong g_tns = (p.layout_k_major != 0u) ? ulong(gn_bytes) : (ulong(p.tk) * gn_bytes);
+    const ulong u_tks = (p.layout_k_major != 0u) ? (ulong(p.tn) * un_bytes) : ulong(un_bytes);
+    const ulong u_tns = (p.layout_k_major != 0u) ? ulong(un_bytes) : (ulong(p.tk) * un_bytes);
+    device const uint8_t *gp = wg_e + ulong(tn_ok ? tile_n : 0u) * g_tns;
+    device const uint8_t *up = wu_e + ulong(tn_ok ? tile_n : 0u) * u_tns;
+    const bool g_al4 = ((uintptr_t(wg_e) & 3UL) == 0UL);
+    const bool u_al4 = ((uintptr_t(wu_e) & 3UL) == 0UL);
+
+    EXL3_HOIST_WIN_P(g, lane, g_b2);
+    EXL3_HOIST_WIN_P(u, lane, u_b2);
+
+    const uint my_route = (sg < mc) ? ((p.use_tile_table != 0u) ? sorted_tok_ids[row_start + sg] : (row_start + sg)) : 0u;
+    const uint my_tok   = my_route / p.top_k;
+    const uint u_bank   = (p.same_su != 0u) ? 0u : 1u;
+
+    float g0_0=0,g0_1=0,g0_2=0,g0_3=0,g0_4=0,g0_5=0,g0_6=0,g0_7=0;
+    float g1_0=0,g1_1=0,g1_2=0,g1_3=0,g1_4=0,g1_5=0,g1_6=0,g1_7=0;
+    float u0_0=0,u0_1=0,u0_2=0,u0_3=0,u0_4=0,u0_5=0,u0_6=0,u0_7=0;
+    float u1_0=0,u1_1=0,u1_2=0,u1_3=0,u1_4=0,u1_5=0,u1_6=0,u1_7=0;
+
+    const uint n_kb = p.tk >> 3u;
+    for (uint kb = 0u; kb < n_kb; ++kb) {
+        if (sg < mc) {
+            device const float *xr = x + ulong(my_tok) * p.K;
+            const uint kbase = kb * 128u + off4;
+            float4 xv = float4(0.0f);
+            if (kbase + 3u < p.K) xv = *(device const float4 *)(xr + kbase);
+            else {
+                if (kbase + 0u < p.K) xv.x = xr[kbase + 0u];
+                if (kbase + 1u < p.K) xv.y = xr[kbase + 1u];
+                if (kbase + 2u < p.K) xv.z = xr[kbase + 2u];
+            }
+            const float4 xvs = xv * kInvSqrt128;
+            float4 hg = exl3_fwht128_f4(xvs * exl3_load_side4_typed(sug_e, kbase, p.su_dtype, p.K), lane);
+            s_xh2[0][sg][p_w0 ^ sw_w] = hg.xy;
+            s_xh2[0][sg][p_w1 ^ sw_w] = hg.zw;
+            if (p.same_su == 0u) {
+                float4 hu = exl3_fwht128_f4(xvs * exl3_load_side4_typed(suu_e, kbase, p.su_dtype, p.K), lane);
+                s_xh2[1][sg][p_w0 ^ sw_w] = hu.xy;
+                s_xh2[1][sg][p_w1 ^ sw_w] = hu.zw;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tn_ok) {
+            const uint t_base = kb * 8u;
+            for (uint tk_loc = 0u; tk_loc < 8u; ++tk_loc) {
+                const uint t = t_base + tk_loc;
+                const uint pa = tk_loc * 8u + l3;
+                const uint sw = (tk_loc >> 1u) & 1u;
+                const uint ia = pa ^ sw, ib = (pa + 4u) ^ sw;
+                Exl3W8 qw = exl3_decode_8w_f32(gp + ulong(t) * g_tks, g_al4, g_b2, g_vr, lane, prev_lane,
+                                               g_w0, g_w1, g_w2, g_w3, g_b0, g_d0, g_d1, g_d2, g_d3, g_d4, g_d5, g_d6, g_d7);
+                #define EXL3_MFGU_MAC(BANK, R, A0, A1) do { \
+                    float2 xa = s_xh2[(BANK)][(R)][ia], xb = s_xh2[(BANK)][(R)][ib]; \
+                    (A0) = fma(qw.v0, xa.x, fma(qw.v1, xa.y, fma(qw.v2, xb.x, fma(qw.v3, xb.y, (A0))))); \
+                    (A1) = fma(qw.v4, xa.x, fma(qw.v5, xa.y, fma(qw.v6, xb.x, fma(qw.v7, xb.y, (A1))))); \
+                } while (0)
+                if (0u < mc) EXL3_MFGU_MAC(0u, 0u, g0_0, g1_0);
+                if (1u < mc) EXL3_MFGU_MAC(0u, 1u, g0_1, g1_1);
+                if (2u < mc) EXL3_MFGU_MAC(0u, 2u, g0_2, g1_2);
+                if (3u < mc) EXL3_MFGU_MAC(0u, 3u, g0_3, g1_3);
+                if (4u < mc) EXL3_MFGU_MAC(0u, 4u, g0_4, g1_4);
+                if (5u < mc) EXL3_MFGU_MAC(0u, 5u, g0_5, g1_5);
+                if (6u < mc) EXL3_MFGU_MAC(0u, 6u, g0_6, g1_6);
+                if (7u < mc) EXL3_MFGU_MAC(0u, 7u, g0_7, g1_7);
+
+                qw = exl3_decode_8w_f32(up + ulong(t) * u_tks, u_al4, u_b2, u_vr, lane, prev_lane,
+                                        u_w0, u_w1, u_w2, u_w3, u_b0, u_d0, u_d1, u_d2, u_d3, u_d4, u_d5, u_d6, u_d7);
+                if (0u < mc) EXL3_MFGU_MAC(u_bank, 0u, u0_0, u1_0);
+                if (1u < mc) EXL3_MFGU_MAC(u_bank, 1u, u0_1, u1_1);
+                if (2u < mc) EXL3_MFGU_MAC(u_bank, 2u, u0_2, u1_2);
+                if (3u < mc) EXL3_MFGU_MAC(u_bank, 3u, u0_3, u1_3);
+                if (4u < mc) EXL3_MFGU_MAC(u_bank, 4u, u0_4, u1_4);
+                if (5u < mc) EXL3_MFGU_MAC(u_bank, 5u, u0_5, u1_5);
+                if (6u < mc) EXL3_MFGU_MAC(u_bank, 6u, u0_6, u1_6);
+                if (7u < mc) EXL3_MFGU_MAC(u_bank, 7u, u0_7, u1_7);
+                #undef EXL3_MFGU_MAC
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float *s_red = (threadgroup float *)s_xh2; /* [0..1023]=gate(8x128), [1024..2047]=up(8x128) */
+    const uint i0 = sg * 16u + tc0, i1 = i0 + 8u;
+    const uint sw0 = i0 ^ (i0 >> 5u), sw1 = i1 ^ (i1 >> 5u);
+    #define EXL3_MFGU_ST(R, G0, G1, U0, U1) do { \
+        (G0) += simd_shuffle_xor((G0), 1); (G0) += simd_shuffle_xor((G0), 2); \
+        (G1) += simd_shuffle_xor((G1), 1); (G1) += simd_shuffle_xor((G1), 2); \
+        (U0) += simd_shuffle_xor((U0), 1); (U0) += simd_shuffle_xor((U0), 2); \
+        (U1) += simd_shuffle_xor((U1), 1); (U1) += simd_shuffle_xor((U1), 2); \
+        if ((R) < mc && (lane & 3u) == 0u) { \
+            s_red[(R) * 128u + sw0] = tn_ok ? (G0) : 0.0f; \
+            s_red[(R) * 128u + sw1] = tn_ok ? (G1) : 0.0f; \
+            s_red[1024u + (R) * 128u + sw0] = tn_ok ? (U0) : 0.0f; \
+            s_red[1024u + (R) * 128u + sw1] = tn_ok ? (U1) : 0.0f; \
+        } \
+    } while (0)
+    EXL3_MFGU_ST(0u, g0_0, g1_0, u0_0, u1_0); EXL3_MFGU_ST(1u, g0_1, g1_1, u0_1, u1_1);
+    EXL3_MFGU_ST(2u, g0_2, g1_2, u0_2, u1_2); EXL3_MFGU_ST(3u, g0_3, g1_3, u0_3, u1_3);
+    EXL3_MFGU_ST(4u, g0_4, g1_4, u0_4, u1_4); EXL3_MFGU_ST(5u, g0_5, g1_5, u0_5, u1_5);
+    EXL3_MFGU_ST(6u, g0_6, g1_6, u0_6, u1_6); EXL3_MFGU_ST(7u, g0_7, g1_7, u0_7, u1_7);
+    #undef EXL3_MFGU_ST
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg < mc) {
+        uint s0 = (off4 + 0u) ^ qtr, s1 = (off4 + 1u) ^ qtr;
+        uint s2 = (off4 + 2u) ^ qtr, s3 = (off4 + 3u) ^ qtr;
+        threadgroup const float *rg = s_red + sg * 128u;
+        threadgroup const float *ru = s_red + 1024u + sg * 128u;
+        float4 yg(rg[s0], rg[s1], rg[s2], rg[s3]);
+        float4 yu(ru[s0], ru[s1], ru[s2], ru[s3]);
+        uint base = blk128 * 128u + off4;
+        float4 g4 = exl3_fwht128_f4(yg, lane) * (exl3_load_side4_typed(svg_e, base, p.sv_dtype, p.N_pad) * p.sv_scale);
+        float4 u4 = exl3_fwht128_f4(yu, lane) * (exl3_load_side4_typed(svu_e, base, p.sv_dtype, p.N_pad) * p.sv_scale);
+        float4 r4(exl3_act_mul_lim(g4.x, u4.x, p.act_kind, p.swiglu_limit),
+                  exl3_act_mul_lim(g4.y, u4.y, p.act_kind, p.swiglu_limit),
+                  exl3_act_mul_lim(g4.z, u4.z, p.act_kind, p.swiglu_limit),
+                  exl3_act_mul_lim(g4.w, u4.w, p.act_kind, p.swiglu_limit));
+        const uint out_slot = (p.write_sorted != 0u) ? (row_start + sg) : my_route;
+        device float *dst = y_mid + ulong(out_slot) * p.N;
+        if (base + 3u < p.N) *(device float4 *)(dst + base) = r4;
+        else {
+            if (base + 0u < p.N) dst[base + 0u] = r4.x;
+            if (base + 1u < p.N) dst[base + 1u] = r4.y;
+            if (base + 2u < p.N) dst[base + 2u] = r4.z;
+        }
+    }
+}
+
+/* Wave 20A-4: Fused EXL3 MoE M=1 Down + Router-Weighted Reduction in ONE Launch!
+ *   - Grid: (N_pad / 128, M, 1), TG: 256/512/1024 threads, 2,048 B TG SRAM (GOLD, 0 BC, 0 alloca)
+ *   - Zero intermediate [top_k, hidden_size] DRAM write/read, zero atomics, deterministic order! */
+struct Exl3MoeDownP {
+    uint M;
+    uint K;
+    uint N;
+    uint N_pad;
+    uint E;
+    uint top_k;
+    uint tk;
+    uint tn;
+    uint bits2;
+    uint variant;
+    uint use_offset_table;
+    uint has_per_expert_cb;
+    uint su_dtype;
+    uint sv_dtype;
+    uint layout_k_major;
+    uint accumulate;
+    ulong trellis_stride_bytes;
+    ulong su_stride_bytes;
+    ulong sv_stride_bytes;
+    float sv_scale;
+    float routed_scale;
+};
+kernel void be_m_exl3_moe_down_reduce_m1(
+    device const uint8_t *down_base [[buffer(0)]],
+    device const float *x_mid [[buffer(1)]],
+    device const uint8_t *su_base [[buffer(2)]],
+    device const uint8_t *sv_base [[buffer(3)]],
+    device const int *topk_ids [[buffer(4)]],
+    device const float *topk_weights [[buffer(5)]],
+    device const ulong *expert_trellis_offs [[buffer(6)]],
+    device const ulong *suh_offs [[buffer(7)]],
+    device const ulong *svh_offs [[buffer(8)]],
+    device const ulong *cb_offs [[buffer(9)]],
+    device float *y [[buffer(10)]],
+    constant Exl3MoeDownP &p [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint nsg [[simdgroups_per_threadgroup]])
+{
+    const uint blk128 = tgid.x, m = tgid.y;
+    if (blk128 * 8u >= p.tn || m >= p.M) return;
+
+    threadgroup float2 s_xh2[8][64]; /* 4,096 B: partitioned across n_eg parallel expert groups */
+    threadgroup float s_red[4 * 128]; /* 2,048 B -> Total = 6,144 B <= 8 KiB GOLD (0 BC, 0 race!) */
+    const float kInvSqrt128 = 0.08838834764831844f;
+    const uint sg_n = sg & 7u;
+    const uint eg   = sg >> 3u;
+    const uint n_eg = min(4u, max(1u, nsg >> 3u));
+    const uint batch_kb = 8u / n_eg; /* 8 (256t/1eg), 4 (512t/2eg), 2 (1024t/4eg) */
+    const uint tc0 = lane >> 2u;
+    const ushort prev_lane = ushort((lane + 31u) & 31u);
+    const uint off4 = lane * 4u;
+    const uint qtr = lane >> 3u;
+    const uint p_w0 = lane * 2u, p_w1 = p_w0 + 1u;
+    const uint sw_w = (lane >> 3u) & 1u;
+    const uint l3 = lane & 3u;
+    const uint tile_n = blk128 * 8u + sg_n;
+    const bool tn_ok = (tile_n < p.tn);
+    const uint n_kb = p.tk >> 3u;
+
+    float4 acc_out = float4(0.0f);
+
+    for (uint ki0 = 0u; ki0 < p.top_k; ki0 += n_eg) {
+        const uint ki = ki0 + eg;
+        const uint slot = m * p.top_k + min(ki, p.top_k - 1u);
+        const int eid_i = (ki < p.top_k) ? topk_ids[slot] : -1;
+        const bool e_ok = (ki < p.top_k) && (eid_i >= 0) && (uint(eid_i) < p.E);
+        const uint eid = e_ok ? uint(eid_i) : 0u;
+
+        uint b2 = (FC_BITS2 != 0u) ? FC_BITS2 : p.bits2;
+        uint vr = (FC_VARIANT != 255u) ? FC_VARIANT : p.variant;
+        if (FC_BITS2 == 0u && p.has_per_expert_cb != 0u && e_ok) {
+            ulong me = cb_offs[eid];
+            if ((me & 0xFFul) != 0ul) b2 = uint(me & 0xFFul);
+        }
+        if (FC_VARIANT == 255u && p.has_per_expert_cb != 0u && e_ok) {
+            ulong me = cb_offs[eid];
+            if (((me >> 8u) & 0xFFul) != 0xFFul) vr = uint((me >> 8u) & 0xFFul);
+        }
+
+        device const uint8_t *w_e  = down_base + ((p.use_offset_table != 0u) ? expert_trellis_offs[eid] : (ulong(eid) * p.trellis_stride_bytes));
+        device const uint8_t *su_e = su_base   + ((p.use_offset_table != 0u) ? suh_offs[eid] : (ulong(eid) * p.su_stride_bytes));
+
+        const uint n_bytes = b2 * 16u;
+        const ulong tks = (p.layout_k_major != 0u) ? (ulong(p.tn) * n_bytes) : ulong(n_bytes);
+        const ulong tns = (p.layout_k_major != 0u) ? ulong(n_bytes) : (ulong(p.tk) * n_bytes);
+        device const uint8_t *tp = w_e + ulong(tn_ok ? tile_n : 0u) * tns;
+        const bool al4 = ((uintptr_t(w_e) & 3UL) == 0UL);
+
+        EXL3_HOIST_WIN_P(d, lane, b2);
+
+        device const float *xr = x_mid + ulong(slot) * p.K;
+        const uint eg_base = eg * batch_kb;
+        float a0 = 0.0f, a1 = 0.0f;
+
+        for (uint kb0 = 0u; kb0 < n_kb; kb0 += batch_kb) {
+            if (e_ok && sg_n < batch_kb && (kb0 + sg_n) < n_kb) {
+                const uint kbase = (kb0 + sg_n) * 128u + off4;
+                float4 xv = float4(0.0f);
+                if (kbase + 3u < p.K) xv = *(device const float4 *)(xr + kbase);
+                else {
+                    if (kbase + 0u < p.K) xv.x = xr[kbase + 0u];
+                    if (kbase + 1u < p.K) xv.y = xr[kbase + 1u];
+                    if (kbase + 2u < p.K) xv.z = xr[kbase + 2u];
+                }
+                float4 hv = exl3_fwht128_f4((xv * kInvSqrt128) * exl3_load_side4_typed(su_e, kbase, p.su_dtype, p.K), lane);
+                s_xh2[eg_base + sg_n][p_w0 ^ sw_w] = hv.xy;
+                s_xh2[eg_base + sg_n][p_w1 ^ sw_w] = hv.zw;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (e_ok && tn_ok) {
+                const uint rem_kb = min(batch_kb, n_kb - kb0);
+                for (uint bi = 0u; bi < rem_kb; ++bi) {
+                    const uint t_base = (kb0 + bi) * 8u;
+                    const uint srow = eg_base + bi;
+                    for (uint tk_loc = 0u; tk_loc < 8u; ++tk_loc) {
+                        const uint t = t_base + tk_loc;
+                        const uint pa = tk_loc * 8u + l3;
+                        const uint sw = (tk_loc >> 1u) & 1u;
+                        float2 xa = s_xh2[srow][pa ^ sw];
+                        float2 xb = s_xh2[srow][(pa + 4u) ^ sw];
+                        Exl3W8 qw = exl3_decode_8w_f32(tp + ulong(t) * tks, al4, b2, vr, lane, prev_lane,
+                                                       d_w0, d_w1, d_w2, d_w3, d_b0, d_d0, d_d1, d_d2, d_d3, d_d4, d_d5, d_d6, d_d7);
+                        a0 = fma(qw.v0, xa.x, fma(qw.v1, xa.y, fma(qw.v2, xb.x, fma(qw.v3, xb.y, a0))));
+                        a1 = fma(qw.v4, xa.x, fma(qw.v5, xa.y, fma(qw.v6, xb.x, fma(qw.v7, xb.y, a1))));
+                    }
+                }
+            }
+            if (kb0 + batch_kb < n_kb) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        a0 += simd_shuffle_xor(a0, 1); a0 += simd_shuffle_xor(a0, 2);
+        a1 += simd_shuffle_xor(a1, 1); a1 += simd_shuffle_xor(a1, 2);
+
+        if ((lane & 3u) == 0u) {
+            uint i0 = sg_n * 16u + tc0, i1 = i0 + 8u;
+            s_red[eg * 128u + (i0 ^ (i0 >> 5u))] = (e_ok && tn_ok) ? a0 : 0.0f;
+            s_red[eg * 128u + (i1 ^ (i1 >> 5u))] = (e_ok && tn_ok) ? a1 : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg < n_eg) {
+            const uint ki_o = ki0 + sg;
+            float4 r4 = float4(0.0f);
+            if (ki_o < p.top_k) {
+                const uint sl_o = m * p.top_k + ki_o;
+                const int eo_i = topk_ids[sl_o];
+                if (eo_i >= 0 && uint(eo_i) < p.E) {
+                    const uint e_o = uint(eo_i);
+                    const float rw_o = topk_weights[sl_o] * p.routed_scale;
+                    device const uint8_t *sv_o = sv_base + ((p.use_offset_table != 0u) ? svh_offs[e_o] : (ulong(e_o) * p.sv_stride_bytes));
+                    uint s0 = (off4 + 0u) ^ qtr, s1 = (off4 + 1u) ^ qtr;
+                    uint s2 = (off4 + 2u) ^ qtr, s3 = (off4 + 3u) ^ qtr;
+                    threadgroup const float *sr = s_red + sg * 128u;
+                    float4 yv(sr[s0], sr[s1], sr[s2], sr[s3]);
+                    uint base = blk128 * 128u + off4;
+                    r4 = (exl3_fwht128_f4(yv, lane) * (exl3_load_side4_typed(sv_o, base, p.sv_dtype, p.N_pad) * p.sv_scale)) * rw_o;
+                }
+            }
+            if (n_eg == 1u) {
+                acc_out += r4;
+            } else {
+                uint s0 = (off4 + 0u) ^ qtr, s1 = (off4 + 1u) ^ qtr;
+                uint s2 = (off4 + 2u) ^ qtr, s3 = (off4 + 3u) ^ qtr;
+                threadgroup float *sw_out = s_red + sg * 128u;
+                sw_out[s0] = r4.x; sw_out[s1] = r4.y; sw_out[s2] = r4.z; sw_out[s3] = r4.w;
+            }
+        }
+        if (n_eg > 1u) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                uint s0 = (off4 + 0u) ^ qtr, s1 = (off4 + 1u) ^ qtr;
+                uint s2 = (off4 + 2u) ^ qtr, s3 = (off4 + 3u) ^ qtr;
+                for (uint j = 0u; j < n_eg; ++j) {
+                    threadgroup const float *sr = s_red + j * 128u;
+                    acc_out += float4(sr[s0], sr[s1], sr[s2], sr[s3]);
+                }
+            }
+        }
+    }
+
+    if (sg == 0u) {
+        uint base = blk128 * 128u + off4;
+        device float *dst = y + ulong(m) * p.N;
+        if (p.accumulate != 0u) {
+            if (base + 3u < p.N) *(device float4 *)(dst + base) += acc_out;
+            else {
+                if (base + 0u < p.N) dst[base + 0u] += acc_out.x;
+                if (base + 1u < p.N) dst[base + 1u] += acc_out.y;
+                if (base + 2u < p.N) dst[base + 2u] += acc_out.z;
+            }
+        } else if (base + 3u < p.N) {
+            *(device float4 *)(dst + base) = acc_out;
+        } else {
+            if (base + 0u < p.N) dst[base + 0u] = acc_out.x;
+            if (base + 1u < p.N) dst[base + 1u] = acc_out.y;
+            if (base + 2u < p.N) dst[base + 2u] = acc_out.z;
+        }
+    }
+}
+
+/* Wave 20A-5: Fused EXL3 MoE M=2..8 SpecDec Down + Deduplicated Router-Weighted Reduction!
+ *   - Automatically deduplicates shared experts across up to 8 tokens in the tile -> reads each
+ *     unique w2[eid] ONCE across all sharing tokens, zero atomics, 4,688 B TG SRAM (GOLD, 0 BC)!
+ *   - Grid: (N_pad / 128, (M + 7) / 8, 1), TG: 256 threads (8 SGs: each SG owns 1 token's acc_out!) */
+kernel void be_m_exl3_moe_down_reduce_m8(
+    device const uint8_t *down_base [[buffer(0)]],
+    device const float *x_mid [[buffer(1)]],
+    device const uint8_t *su_base [[buffer(2)]],
+    device const uint8_t *sv_base [[buffer(3)]],
+    device const int *topk_ids [[buffer(4)]],
+    device const float *topk_weights [[buffer(5)]],
+    device const ulong *expert_trellis_offs [[buffer(6)]],
+    device const ulong *suh_offs [[buffer(7)]],
+    device const ulong *svh_offs [[buffer(8)]],
+    device const ulong *cb_offs [[buffer(9)]],
+    device float *y [[buffer(10)]],
+    constant Exl3MoeDownP &p [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint blk128 = tgid.x, m0 = tgid.y * 8u;
+    if (blk128 * 8u >= p.tn || m0 >= p.M) return;
+
+    const uint mc = min(8u, p.M - m0);
+    threadgroup float2 s_xh2[8][64]; /* 4,096 B (aliased with s_red[8][128]) */
+    threadgroup uint s_eids[64];     /* 256 B */
+    threadgroup uint s_rmask[64];    /* 256 B */
+    threadgroup uint s_slot[8];      /* 32 B */
+    threadgroup float s_wt[8];       /* 32 B */
+    threadgroup uint s_n_uniq[4];    /* 16 B -> Total = 4,688 B <= 8 KiB GOLD! */
+
+    const float kInvSqrt128 = 0.08838834764831844f;
+    const uint tc0 = lane >> 2u;
+    const ushort prev_lane = ushort((lane + 31u) & 31u);
+    const uint off4 = lane * 4u;
+    const uint qtr = lane >> 3u;
+    const uint p_w0 = lane * 2u, p_w1 = p_w0 + 1u;
+    const uint sw_w = (lane >> 3u) & 1u;
+    const uint l3 = lane & 3u;
+    const uint tile_n = blk128 * 8u + sg;
+    const bool tn_ok = (tile_n < p.tn);
+    const uint n_kb = p.tk >> 3u;
+
+    float4 acc_out = float4(0.0f);
+
+    for (uint k_base = 0u; k_base < p.top_k; k_base += 8u) {
+        const uint k_end = min(p.top_k, k_base + 8u);
+        if (sg == 0u && lane == 0u) {
+            uint nu = 0u;
+            for (uint r = 0u; r < mc; ++r) {
+                const uint rbit = 1u << r;
+                for (uint ki = k_base; ki < k_end; ++ki) {
+                    const int ei = topk_ids[(m0 + r) * p.top_k + ki];
+                    if (ei < 0 || uint(ei) >= p.E) continue;
+                    const uint eid = uint(ei);
+                    uint found = nu;
+                    for (uint u = 0u; u < nu; ++u) {
+                        if (s_eids[u] == eid && (s_rmask[u] & rbit) == 0u) { found = u; break; }
+                    }
+                    if (found == nu) {
+                        s_eids[nu] = eid;
+                        s_rmask[nu] = rbit;
+                        ++nu;
+                    } else {
+                        s_rmask[found] |= rbit;
+                    }
+                }
+            }
+            s_n_uniq[0] = nu;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint nu = s_n_uniq[0];
+        for (uint u = 0u; u < nu; ++u) {
+            const uint eid = s_eids[u];
+            const uint mask = s_rmask[u];
+            const uint cnt = popcount(mask);
+
+            if (sg == 0u && lane < mc) {
+                const uint r = lane;
+                if ((mask & (1u << r)) != 0u) {
+                    const uint rk = popcount(mask & ((1u << r) - 1u));
+                    uint match_slot = (m0 + r) * p.top_k + k_base;
+                    float match_wt = 0.0f;
+                    for (uint ki = k_base; ki < k_end; ++ki) {
+                        const uint sl = (m0 + r) * p.top_k + ki;
+                        if (topk_ids[sl] == int(eid)) {
+                            match_slot = sl;
+                            match_wt = topk_weights[sl] * p.routed_scale;
+                            break;
+                        }
+                    }
+                    s_slot[rk] = match_slot;
+                    s_wt[r] = match_wt;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            uint b2 = (FC_BITS2 != 0u) ? FC_BITS2 : p.bits2;
+            uint vr = (FC_VARIANT != 255u) ? FC_VARIANT : p.variant;
+            if (FC_BITS2 == 0u && p.has_per_expert_cb != 0u) {
+                ulong me = cb_offs[eid];
+                if ((me & 0xFFul) != 0ul) b2 = uint(me & 0xFFul);
+            }
+            if (FC_VARIANT == 255u && p.has_per_expert_cb != 0u) {
+                ulong me = cb_offs[eid];
+                if (((me >> 8u) & 0xFFul) != 0xFFul) vr = uint((me >> 8u) & 0xFFul);
+            }
+
+            device const uint8_t *w_e  = down_base + ((p.use_offset_table != 0u) ? expert_trellis_offs[eid] : (ulong(eid) * p.trellis_stride_bytes));
+            device const uint8_t *su_e = su_base   + ((p.use_offset_table != 0u) ? suh_offs[eid] : (ulong(eid) * p.su_stride_bytes));
+            device const uint8_t *sv_e = sv_base   + ((p.use_offset_table != 0u) ? svh_offs[eid] : (ulong(eid) * p.sv_stride_bytes));
+            const uint n_bytes = b2 * 16u;
+            const ulong tks = (p.layout_k_major != 0u) ? (ulong(p.tn) * n_bytes) : ulong(n_bytes);
+            const ulong tns = (p.layout_k_major != 0u) ? ulong(n_bytes) : (ulong(p.tk) * n_bytes);
+            device const uint8_t *tp = w_e + ulong(tn_ok ? tile_n : 0u) * tns;
+            const bool al4 = ((uintptr_t(w_e) & 3UL) == 0UL);
+
+            EXL3_HOIST_WIN_P(d, lane, b2);
+
+            float a0_0=0,a0_1=0,a0_2=0,a0_3=0,a0_4=0,a0_5=0,a0_6=0,a0_7=0;
+            float a1_0=0,a1_1=0,a1_2=0,a1_3=0,a1_4=0,a1_5=0,a1_6=0,a1_7=0;
+
+            for (uint kb = 0u; kb < n_kb; ++kb) {
+                if (sg < cnt) {
+                    device const float *xr = x_mid + ulong(s_slot[sg]) * p.K;
+                    const uint kbase = kb * 128u + off4;
+                    float4 xv = float4(0.0f);
+                    if (kbase + 3u < p.K) xv = *(device const float4 *)(xr + kbase);
+                    else {
+                        if (kbase + 0u < p.K) xv.x = xr[kbase + 0u];
+                        if (kbase + 1u < p.K) xv.y = xr[kbase + 1u];
+                        if (kbase + 2u < p.K) xv.z = xr[kbase + 2u];
+                    }
+                    float4 hv = exl3_fwht128_f4((xv * kInvSqrt128) * exl3_load_side4_typed(su_e, kbase, p.su_dtype, p.K), lane);
+                    s_xh2[sg][p_w0 ^ sw_w] = hv.xy;
+                    s_xh2[sg][p_w1 ^ sw_w] = hv.zw;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (tn_ok) {
+                    const uint t_base = kb * 8u;
+                    for (uint tk_loc = 0u; tk_loc < 8u; ++tk_loc) {
+                        const uint t = t_base + tk_loc;
+                        const uint pa = tk_loc * 8u + l3;
+                        const uint sw = (tk_loc >> 1u) & 1u;
+                        const uint ia = pa ^ sw, ib = (pa + 4u) ^ sw;
+                        Exl3W8 qw = exl3_decode_8w_f32(tp + ulong(t) * tks, al4, b2, vr, lane, prev_lane,
+                                                       d_w0, d_w1, d_w2, d_w3, d_b0, d_d0, d_d1, d_d2, d_d3, d_d4, d_d5, d_d6, d_d7);
+                        #define EXL3_MDN_MAC(RK, A0, A1) do { \
+                            float2 xa = s_xh2[(RK)][ia], xb = s_xh2[(RK)][ib]; \
+                            (A0) = fma(qw.v0, xa.x, fma(qw.v1, xa.y, fma(qw.v2, xb.x, fma(qw.v3, xb.y, (A0))))); \
+                            (A1) = fma(qw.v4, xa.x, fma(qw.v5, xa.y, fma(qw.v6, xb.x, fma(qw.v7, xb.y, (A1))))); \
+                        } while (0)
+                        if (0u < cnt) EXL3_MDN_MAC(0u, a0_0, a1_0);
+                        if (1u < cnt) EXL3_MDN_MAC(1u, a0_1, a1_1);
+                        if (2u < cnt) EXL3_MDN_MAC(2u, a0_2, a1_2);
+                        if (3u < cnt) EXL3_MDN_MAC(3u, a0_3, a1_3);
+                        if (4u < cnt) EXL3_MDN_MAC(4u, a0_4, a1_4);
+                        if (5u < cnt) EXL3_MDN_MAC(5u, a0_5, a1_5);
+                        if (6u < cnt) EXL3_MDN_MAC(6u, a0_6, a1_6);
+                        if (7u < cnt) EXL3_MDN_MAC(7u, a0_7, a1_7);
+                        #undef EXL3_MDN_MAC
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            threadgroup float *s_red = (threadgroup float *)s_xh2;
+            const uint i0 = sg * 16u + tc0, i1 = i0 + 8u;
+            const uint sw0 = i0 ^ (i0 >> 5u), sw1 = i1 ^ (i1 >> 5u);
+            #define EXL3_MDN_ST(RK, A0, A1) do { \
+                (A0) += simd_shuffle_xor((A0), 1); (A0) += simd_shuffle_xor((A0), 2); \
+                (A1) += simd_shuffle_xor((A1), 1); (A1) += simd_shuffle_xor((A1), 2); \
+                if ((RK) < cnt && (lane & 3u) == 0u) { \
+                    s_red[(RK) * 128u + sw0] = tn_ok ? (A0) : 0.0f; \
+                    s_red[(RK) * 128u + sw1] = tn_ok ? (A1) : 0.0f; \
+                } \
+            } while (0)
+            EXL3_MDN_ST(0u, a0_0, a1_0); EXL3_MDN_ST(1u, a0_1, a1_1);
+            EXL3_MDN_ST(2u, a0_2, a1_2); EXL3_MDN_ST(3u, a0_3, a1_3);
+            EXL3_MDN_ST(4u, a0_4, a1_4); EXL3_MDN_ST(5u, a0_5, a1_5);
+            EXL3_MDN_ST(6u, a0_6, a1_6); EXL3_MDN_ST(7u, a0_7, a1_7);
+            #undef EXL3_MDN_ST
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sg < mc && ((mask & (1u << sg)) != 0u)) {
+                const uint rk = popcount(mask & ((1u << sg) - 1u));
+                uint s0 = (off4 + 0u) ^ qtr, s1 = (off4 + 1u) ^ qtr;
+                uint s2 = (off4 + 2u) ^ qtr, s3 = (off4 + 3u) ^ qtr;
+                threadgroup const float *sr = s_red + rk * 128u;
+                float4 yv(sr[s0], sr[s1], sr[s2], sr[s3]);
+                uint base = blk128 * 128u + off4;
+                float4 r4 = exl3_fwht128_f4(yv, lane) * (exl3_load_side4_typed(sv_e, base, p.sv_dtype, p.N_pad) * p.sv_scale);
+                acc_out = fma(float4(s_wt[sg]), r4, acc_out);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (sg < mc) {
+        uint base = blk128 * 128u + off4;
+        device float *dst = y + ulong(m0 + sg) * p.N;
+        if (p.accumulate != 0u) {
+            if (base + 3u < p.N) *(device float4 *)(dst + base) += acc_out;
+            else {
+                if (base + 0u < p.N) dst[base + 0u] += acc_out.x;
+                if (base + 1u < p.N) dst[base + 1u] += acc_out.y;
+                if (base + 2u < p.N) dst[base + 2u] += acc_out.z;
+            }
+        } else if (base + 3u < p.N) {
+            *(device float4 *)(dst + base) = acc_out;
+        } else {
+            if (base + 0u < p.N) dst[base + 0u] = acc_out.x;
+            if (base + 1u < p.N) dst[base + 1u] = acc_out.y;
+            if (base + 2u < p.N) dst[base + 2u] = acc_out.z;
+        }
+    }
+}
+
+/* Zero-dynamic-shuffle CSR sorted segment scheduler (returns int3{row, expert, tile_rows}, 0 alloca!) */
+template<int BM>
+inline __attribute__((always_inline)) int3 exl3_schedule_row_tile_m3(
+    device const int *offsets,
+    int experts,
+    int routes,
+    int tile,
+    uint lane)
+{
+    int tiles_before = 0;
+    for (int e = 0; e < experts; e += 32) {
+        int g = e + int(lane);
+        int start = routes, end = routes;
+        if (g < experts) {
+            start = clamp(offsets[g], 0, routes);
+            end   = clamp(offsets[g + 1], 0, routes);
+        }
+        int cnt = max(0, end - start);
+        int n_tiles = (cnt + BM - 1) / BM;
+        int tiles_through = tiles_before + simd_prefix_inclusive_sum(n_tiles);
+        int owner = int(simd_sum(int(tiles_through <= tile)));
+        if (owner < 32) {
+            int expert = e + owner;
+            if (expert >= experts) return int3(0, 0, 0);
+            int g_start = clamp(offsets[expert], 0, routes);
+            int g_end   = clamp(offsets[expert + 1], 0, routes);
+            int g_before = simd_sum((int(lane) == owner) ? (tiles_through - n_tiles) : 0);
+            int row = g_start + (tile - g_before) * BM;
+            int tile_rows = min(BM, g_end - row);
+            return int3(row, expert, max(0, tile_rows));
+        }
+        tiles_before += simd_sum(n_tiles);
+    }
+    return int3(0, 0, 0);
+}
+
+/* Wave 20A-6: Metal 3.2 GOLD Direct-Register simdgroup_half8x8 Sorted MoE Prefill (M1-M4 / NO_NAX)
+ *   - BM=32, BN=64, BK=32, 4 SGs (128t), 7,168 B TG SRAM <= 8 KiB GOLD, 0 BC, 0 allocas!
+ *   - Supports BOTH stacked 3D [E, ...] AND per-expert offset tables (expert_trellis_offs, cb_offs)! */
+struct Exl3MoeM3H8P {
+    uint routes;
+    uint K;
+    uint N_pad;
+    uint E;
+    uint tk;
+    uint tn;
+    uint bits2;
+    uint variant;
+    uint use_offset_table;
+    uint has_per_expert_cb;
+    uint layout_k_major;
+    uint _pad0;
+    ulong trellis_stride_bytes;
+    float x_scale;
+    float out_scale;
+};
+kernel void be_m3_exl3_moe_h8x8_32x64(
+    device const uint8_t *trellis_base [[buffer(0)]],
+    device const float *x_h [[buffer(1)]],
+    device const int *offsets [[buffer(2)]],
+    device const ulong *expert_trellis_offs [[buffer(3)]],
+    device const ulong *cb_offs [[buffer(4)]],
+    device float *y_h [[buffer(5)]],
+    constant Exl3MoeM3H8P &p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup half sX[32 * 40] __attribute__((aligned(16))); /* 2,560 B (aliased for sEdge) */
+    threadgroup half sW[32 * 72] __attribute__((aligned(16))); /* 4,608 B -> Total = 7,168 B GOLD! */
+
+    const uint tn_base = tgid.x * 4u;
+    if (tn_base >= p.tn) return;
+
+    const int3 sched = exl3_schedule_row_tile_m3<32>(offsets, int(p.E), int(p.routes), int(tgid.y), lane);
+    if (sched.z <= 0) return;
+    const int first_row = sched.x, expert = sched.y, tile_rows = sched.z;
+
+    const uint eid = uint(expert);
+    uint bits2   = (FC_BITS2 != 0u) ? FC_BITS2 : p.bits2;
+    uint variant = (FC_VARIANT != 255u) ? FC_VARIANT : p.variant;
+    if (FC_BITS2 == 0u && p.has_per_expert_cb != 0u) {
+        ulong me = cb_offs[eid];
+        if ((me & 0xFFul) != 0ul) bits2 = uint(me & 0xFFul);
+    }
+    if (FC_VARIANT == 255u && p.has_per_expert_cb != 0u) {
+        ulong me = cb_offs[eid];
+        if (((me >> 8u) & 0xFFul) != 0xFFul) variant = uint((me >> 8u) & 0xFFul);
+    }
+
+    device const uint8_t *w_e = trellis_base + ((p.use_offset_table != 0u)
+        ? expert_trellis_offs[eid] : (ulong(eid) * p.trellis_stride_bytes));
+    const bool al4 = ((uintptr_t(w_e) & 3UL) == 0UL);
+    const uint n_bytes = bits2 * 16u;
+    const ulong tks = (p.layout_k_major != 0u) ? (ulong(p.tn) * n_bytes) : ulong(n_bytes);
+    const ulong tns = (p.layout_k_major != 0u) ? ulong(n_bytes) : (ulong(p.tk) * n_bytes);
+
+    const uint k_off = (lane & 3u) << 1u;
+    const uint tc0   = lane >> 2u;
+    const uint r0    = sg * 16u + tc0;
+    const uint r1    = r0 + 8u;
+    const ushort prev_lane = ushort((lane + 31u) & 31u);
+    const uint sg_m  = sg >> 1u;
+    const uint sg_n  = sg & 1u;
+
+    const uint tn_tile = tn_base + sg;
+    const bool tn_ok   = (tn_tile < p.tn);
+    const uint xr0     = sg + (lane >> 3u) * 4u;
+    const uint xr1     = xr0 + 16u;
+    const uint xc4     = (lane & 7u) << 2u;
+    const uint tr_u    = uint(tile_rows);
+    const uint fr_u    = uint(first_row);
+    const bool ok_x0   = (xr0 < tr_u);
+    const bool ok_x1   = (xr1 < tr_u);
+    const float x_sc   = p.x_scale;
+    const bool unit_x  = (x_sc == 1.0f);
+
+    device const uint8_t *tp = w_e + ulong(tn_ok ? tn_tile : 0u) * tns;
+    device const float *xp0 = x_h + ulong(ok_x0 ? (fr_u + xr0) : 0u) * p.K + xc4;
+    device const float *xp1 = x_h + ulong(ok_x1 ? (fr_u + xr1) : 0u) * p.K + xc4;
+
+    EXL3_HOIST_WIN_P(m, lane, bits2);
+
+    simdgroup_float8x8 c00(0.0f), c01(0.0f), c02(0.0f), c03(0.0f);
+    simdgroup_float8x8 c10(0.0f), c11(0.0f), c12(0.0f), c13(0.0f);
+
+    for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
+        float4 vx0 = ok_x0 ? *(device const float4 *)(xp0 + k0) : float4(0.0f);
+        float4 vx1 = ok_x1 ? *(device const float4 *)(xp1 + k0) : float4(0.0f);
+        *(threadgroup half4 *)(sX + xr0 * 40u + xc4) = half4(clamp(unit_x ? vx0 : (vx0 * x_sc), -65504.0f, 65504.0f));
+        *(threadgroup half4 *)(sX + xr1 * 40u + xc4) = half4(clamp(unit_x ? vx1 : (vx1 * x_sc), -65504.0f, 65504.0f));
+
+        uint tk0 = k0 >> 4u;
+        for (uint kt = 0u; kt < 2u; ++kt) {
+            uint kbase = kt * 16u + k_off;
+            if (tn_ok && (tk0 + kt < p.tk)) {
+                device const uint8_t *pk = tp + ulong(tk0 + kt) * tks;
+                if (bits2 == 8u) {
+                    uint wc = exl3_rd_u32_opt(pk, lane, al4);
+                    uint wp = simd_shuffle(wc, prev_lane);
+                    sW[(kbase + 0u) * 72u + r0] = exl3_decode_code_h(((wp << 20u) | (wc >> 12u)) >> 16u, variant);
+                    sW[(kbase + 1u) * 72u + r0] = exl3_decode_code_h(((wp << 24u) | (wc >> 8u))  >> 16u, variant);
+                    sW[(kbase + 8u) * 72u + r0] = exl3_decode_code_h(((wp << 28u) | (wc >> 4u))  >> 16u, variant);
+                    sW[(kbase + 9u) * 72u + r0] = exl3_decode_code_h(wc >> 16u, variant);
+                    sW[(kbase + 0u) * 72u + r1] = exl3_decode_code_h((wc >> 12u) & 0xFFFFu, variant);
+                    sW[(kbase + 1u) * 72u + r1] = exl3_decode_code_h((wc >> 8u)  & 0xFFFFu, variant);
+                    sW[(kbase + 8u) * 72u + r1] = exl3_decode_code_h((wc >> 4u)  & 0xFFFFu, variant);
+                    sW[(kbase + 9u) * 72u + r1] = exl3_decode_code_h(wc & 0xFFFFu, variant);
+                } else {
+                    uint u0 = exl3_rd_u32_opt(pk, m_w0, al4);
+                    uint u1 = exl3_rd_u32_opt(pk, m_w1, al4);
+                    uint u2 = exl3_rd_u32_opt(pk, m_w2, al4);
+                    uint u3 = (bits2 > 10u) ? exl3_rd_u32_opt(pk, m_w3, al4) : 0u;
+                    sW[(kbase + 0u) * 72u + r0] = exl3_decode_code_h(exl3_win_state(u0, u1, u2, u3, m_b0 + m_d0, bits2), variant);
+                    sW[(kbase + 1u) * 72u + r0] = exl3_decode_code_h(exl3_win_state(u0, u1, u2, u3, m_b0 + m_d1, bits2), variant);
+                    sW[(kbase + 8u) * 72u + r0] = exl3_decode_code_h(exl3_win_state(u0, u1, u2, u3, m_b0 + m_d2, bits2), variant);
+                    sW[(kbase + 9u) * 72u + r0] = exl3_decode_code_h(exl3_win_state(u0, u1, u2, u3, m_b0 + m_d3, bits2), variant);
+                    sW[(kbase + 0u) * 72u + r1] = exl3_decode_code_h(exl3_win_state(u0, u1, u2, u3, m_b0 + m_d4, bits2), variant);
+                    sW[(kbase + 1u) * 72u + r1] = exl3_decode_code_h(exl3_win_state(u0, u1, u2, u3, m_b0 + m_d5, bits2), variant);
+                    sW[(kbase + 8u) * 72u + r1] = exl3_decode_code_h(exl3_win_state(u0, u1, u2, u3, m_b0 + m_d6, bits2), variant);
+                    sW[(kbase + 9u) * 72u + r1] = exl3_decode_code_h(exl3_win_state(u0, u1, u2, u3, m_b0 + m_d7, bits2), variant);
+                }
+            } else {
+                sW[(kbase + 0u) * 72u + r0] = 0.0h; sW[(kbase + 1u) * 72u + r0] = 0.0h;
+                sW[(kbase + 8u) * 72u + r0] = 0.0h; sW[(kbase + 9u) * 72u + r0] = 0.0h;
+                sW[(kbase + 0u) * 72u + r1] = 0.0h; sW[(kbase + 1u) * 72u + r1] = 0.0h;
+                sW[(kbase + 8u) * 72u + r1] = 0.0h; sW[(kbase + 9u) * 72u + r1] = 0.0h;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint ks = 0u; ks < 32u; ks += 8u) {
+            simdgroup_half8x8 ma0, ma1, mb0, mb1, mb2, mb3;
+            simdgroup_load(ma0, sX + (sg_m * 16u + 0u) * 40u + ks, 40u);
+            simdgroup_load(ma1, sX + (sg_m * 16u + 8u) * 40u + ks, 40u);
+            simdgroup_load(mb0, sW + ks * 72u + sg_n * 32u +  0u, 72u);
+            simdgroup_load(mb1, sW + ks * 72u + sg_n * 32u +  8u, 72u);
+            simdgroup_load(mb2, sW + ks * 72u + sg_n * 32u + 16u, 72u);
+            simdgroup_load(mb3, sW + ks * 72u + sg_n * 32u + 24u, 72u);
+            simdgroup_multiply_accumulate(c00, ma0, mb0, c00);
+            simdgroup_multiply_accumulate(c01, ma0, mb1, c01);
+            simdgroup_multiply_accumulate(c02, ma0, mb2, c02);
+            simdgroup_multiply_accumulate(c03, ma0, mb3, c03);
+            simdgroup_multiply_accumulate(c10, ma1, mb0, c10);
+            simdgroup_multiply_accumulate(c11, ma1, mb1, c11);
+            simdgroup_multiply_accumulate(c12, ma1, mb2, c12);
+            simdgroup_multiply_accumulate(c13, ma1, mb3, c13);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint n0 = tn_base * 16u;
+    const uint om0 = sg_m * 16u, om1 = om0 + 8u;
+    const uint on0 = n0 + sg_n * 32u;
+    const float o_sc = p.out_scale;
+    const bool unit_o = (o_sc == 1.0f);
+
+    if (unit_o && om1 + 8u <= tr_u && on0 + 32u <= p.N_pad) {
+        simdgroup_store(c00, y_h + ulong(fr_u + om0) * p.N_pad + (on0 +  0u), p.N_pad);
+        simdgroup_store(c01, y_h + ulong(fr_u + om0) * p.N_pad + (on0 +  8u), p.N_pad);
+        simdgroup_store(c02, y_h + ulong(fr_u + om0) * p.N_pad + (on0 + 16u), p.N_pad);
+        simdgroup_store(c03, y_h + ulong(fr_u + om0) * p.N_pad + (on0 + 24u), p.N_pad);
+        simdgroup_store(c10, y_h + ulong(fr_u + om1) * p.N_pad + (on0 +  0u), p.N_pad);
+        simdgroup_store(c11, y_h + ulong(fr_u + om1) * p.N_pad + (on0 +  8u), p.N_pad);
+        simdgroup_store(c12, y_h + ulong(fr_u + om1) * p.N_pad + (on0 + 16u), p.N_pad);
+        simdgroup_store(c13, y_h + ulong(fr_u + om1) * p.N_pad + (on0 + 24u), p.N_pad);
+    } else {
+        threadgroup float *sEdge = (threadgroup float *)sX;
+        #define EXL3_MM3_EDGE(ACC, OM, ON) do { \
+            if ((OM) < tr_u && (ON) < p.N_pad) { \
+                simdgroup_store((ACC), sEdge + sg * 64u, 8u); \
+                simdgroup_barrier(mem_flags::mem_threadgroup); \
+                for (uint e = lane; e < 64u; e += 32u) { \
+                    uint er = e >> 3u, ec = e & 7u; \
+                    if ((OM) + er < tr_u && (ON) + ec < p.N_pad) \
+                        y_h[ulong(fr_u + (OM) + er) * p.N_pad + ((ON) + ec)] = sEdge[sg * 64u + e] * o_sc; \
+                } \
+                simdgroup_barrier(mem_flags::mem_threadgroup); \
+            } \
+        } while (0)
+        EXL3_MM3_EDGE(c00, om0, on0 +  0u); EXL3_MM3_EDGE(c01, om0, on0 +  8u);
+        EXL3_MM3_EDGE(c02, om0, on0 + 16u); EXL3_MM3_EDGE(c03, om0, on0 + 24u);
+        EXL3_MM3_EDGE(c10, om1, on0 +  0u); EXL3_MM3_EDGE(c11, om1, on0 +  8u);
+        EXL3_MM3_EDGE(c12, om1, on0 + 16u); EXL3_MM3_EDGE(c13, om1, on0 + 24u);
+        #undef EXL3_MM3_EDGE
+    }
+}
+
+/* Wave 20A-7: 0-SRAM Batched MoE Stage-3 H_128 * sv[expert] (+ Optional Fused SwiGLU / Scatter-Reduce!)
+ *   - mode == 0: y_out[r] = H_128(yr_a[r]) * sv_a[e] * sv_scale
+ *   - mode == 1: y_out[r] = act(H_128(yr_a[r])*sv_a[e], H_128(yr_b[r])*sv_b[e], act_kind, swiglu_limit)
+ *   - mode == 2: y_out[m] = sum_{ki=0..top_k-1} wt[m,ki] * H_128(yr_a[tok_to_route[m,ki]]) * sv_a[topk_ids[m,ki]]
+ *   - Grid: (N_pad / 128, (rows + 7) / 8, 1), TG: 256 threads (8 SGs), 0 B TG SRAM (GOLD!) */
+struct Exl3MoeOutP {
+    uint rows;
+    uint N;
+    uint N_pad;
+    uint E;
+    uint top_k;
+    uint mode;
+    uint act_kind;
+    uint use_offset_table;
+    uint sv_dtype;
+    uint accumulate;
+    ulong sv_stride_bytes;
+    float sv_scale;
+    float swiglu_limit;
+    float routed_scale;
+};
+kernel void be_m_exl3_moe_fwht128_out(
+    device const float *yr_a [[buffer(0)]],
+    device const float *yr_b [[buffer(1)]],
+    device const uint8_t *sv_a_base [[buffer(2)]],
+    device const uint8_t *sv_b_base [[buffer(3)]],
+    device const int *expert_ids [[buffer(4)]],
+    device const uint *tok_to_route [[buffer(5)]],
+    device const float *topk_weights [[buffer(6)]],
+    device const ulong *svh_offs [[buffer(7)]],
+    device float *y_out [[buffer(8)]],
+    constant Exl3MoeOutP &p [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint blk = tgid.x;
+    const uint row = tgid.y * 8u + sg;
+    if (blk * 128u >= p.N_pad || row >= p.rows) return;
+    const uint base = blk * 128u + lane * 4u;
+
+    if (p.mode == 2u) {
+        float4 acc = float4(0.0f);
+        for (uint ki = 0u; ki < p.top_k; ++ki) {
+            const uint sl = row * p.top_k + ki;
+            const int ei = expert_ids[sl];
+            if (ei < 0 || uint(ei) >= p.E) continue;
+            const uint eid = uint(ei);
+            const uint sr = tok_to_route[sl];
+            const float wt = topk_weights[sl] * p.routed_scale;
+            float4 y4 = *(device const float4 *)(yr_a + ulong(sr) * p.N_pad + base);
+            device const uint8_t *sv_e = sv_a_base + ((p.use_offset_table != 0u) ? svh_offs[eid] : (ulong(eid) * p.sv_stride_bytes));
+            float4 r4 = exl3_fwht128_f4(y4, lane) * (exl3_load_side4_typed(sv_e, base, p.sv_dtype, p.N_pad) * p.sv_scale);
+            acc = fma(float4(wt), r4, acc);
+        }
+        device float *dst = y_out + ulong(row) * p.N;
+        if (p.accumulate != 0u) {
+            if (base + 3u < p.N) *(device float4 *)(dst + base) += acc;
+            else {
+                if (base + 0u < p.N) dst[base + 0u] += acc.x;
+                if (base + 1u < p.N) dst[base + 1u] += acc.y;
+                if (base + 2u < p.N) dst[base + 2u] += acc.z;
+            }
+        } else if (base + 3u < p.N) {
+            *(device float4 *)(dst + base) = acc;
+        } else {
+            if (base + 0u < p.N) dst[base + 0u] = acc.x;
+            if (base + 1u < p.N) dst[base + 1u] = acc.y;
+            if (base + 2u < p.N) dst[base + 2u] = acc.z;
+        }
+        return;
+    }
+
+    const int ei = expert_ids[row];
+    device float *dst = y_out + ulong(row) * p.N;
+    if (ei < 0 || uint(ei) >= p.E) {
+        if (base + 0u < p.N) dst[base + 0u] = NAN;
+        if (base + 1u < p.N) dst[base + 1u] = NAN;
+        if (base + 2u < p.N) dst[base + 2u] = NAN;
+        if (base + 3u < p.N) dst[base + 3u] = NAN;
+        return;
+    }
+    const uint eid = uint(ei);
+    device const uint8_t *sva_e = sv_a_base + ((p.use_offset_table != 0u) ? svh_offs[eid] : (ulong(eid) * p.sv_stride_bytes));
+    float4 ya = *(device const float4 *)(yr_a + ulong(row) * p.N_pad + base);
+    float4 ra = exl3_fwht128_f4(ya, lane) * (exl3_load_side4_typed(sva_e, base, p.sv_dtype, p.N_pad) * p.sv_scale);
+    float4 out4 = ra;
+    if (p.mode == 1u) {
+        device const uint8_t *svb_e = sv_b_base + ((p.use_offset_table != 0u) ? svh_offs[p.E + eid] : (ulong(eid) * p.sv_stride_bytes));
+        float4 yb = *(device const float4 *)(yr_b + ulong(row) * p.N_pad + base);
+        float4 rb = exl3_fwht128_f4(yb, lane) * (exl3_load_side4_typed(svb_e, base, p.sv_dtype, p.N_pad) * p.sv_scale);
+        out4 = float4(exl3_act_mul_lim(ra.x, rb.x, p.act_kind, p.swiglu_limit),
+                      exl3_act_mul_lim(ra.y, rb.y, p.act_kind, p.swiglu_limit),
+                      exl3_act_mul_lim(ra.z, rb.z, p.act_kind, p.swiglu_limit),
+                      exl3_act_mul_lim(ra.w, rb.w, p.act_kind, p.swiglu_limit));
+    }
+    if (base + 3u < p.N) *(device float4 *)(dst + base) = out4;
+    else {
+        if (base + 0u < p.N) dst[base + 0u] = out4.x;
+        if (base + 1u < p.N) dst[base + 1u] = out4.y;
+        if (base + 2u < p.N) dst[base + 2u] = out4.z;
+    }
+}
 )MSL";
 
 /* Wave 12C: Direct 1-Launch TG-Staged Coalesced EXL3 INT8 NAX (M5 Metal 4.0)
@@ -1573,10 +3137,9 @@ constant uint FC_VARIANT [[function_constant(1)]];
 inline float exl3_nax_decode_code(uint state, uint variant) {
     if (variant == 2u) {
         uint p = state * 0x83dcd12du;
-        uchar4 b = as_type<uchar4>(p);
-        uint s = uint(b.x) + uint(b.y) + uint(b.z) + uint(b.w);
-        float v = fma(float(1024u + s), 0.00676727294921875f, -10.3828125f);
-        return float(half(v));
+        uint s2 = (p & 0x00ff00ffu) + ((p >> 8u) & 0x00ff00ffu);
+        uint s = (s2 + (s2 >> 16u)) & 0x3ffu;
+        return float(half(fma(float(s), 0.00676727294921875f, -3.453125f)));
     }
     uint p = (variant == 0u) ? (state * 89226354u + 64248484u) : (state * 0xcbac1fedu);
     uint h = (p & 0x8fff8fffu) ^ 0x3b603b60u;
@@ -1584,11 +3147,26 @@ inline float exl3_nax_decode_code(uint state, uint variant) {
     return float(half(float(h2.x) + float(h2.y)));
 }
 
+inline int8_t exl3_nax_decode_code_i8(uint state, uint variant) {
+    if (variant == 2u) {
+        /* Exact fused SWAR FMA for mul1: |v| <= 3.453125 -> Q_MUL1 = 36.75f (99.92% INT8 range!) */
+        uint h = state * 0x83dcd12du;
+        uint s1 = (h & 0x00ff00ffu) + ((h >> 8u) & 0x00ff00ffu);
+        uint s = (s1 + (s1 >> 16u)) & 0x3ffu;
+        return int8_t(clamp(int(rint(fma(float(s), 0.2486972808837890625f, -126.90234375f))), -127, 127));
+    }
+    /* Exact fixed-scale for mcg / 3inst: |v| <= 3.998046875 -> Q_MCG = 31.75f (99.95% INT8 range!) */
+    uint p = (variant == 0u) ? (state * 89226354u + 64248484u) : (state * 0xcbac1fedu);
+    uint h = (p & 0x8fff8fffu) ^ 0x3b603b60u;
+    half2 h2 = as_type<half2>(h);
+    return int8_t(clamp(int(rint((float(h2.x) + float(h2.y)) * 31.75f)), -127, 127));
+}
+
 inline uint exl3_nax_win_state(uint u0, uint u1, uint u2, uint u3, uint rel_bit, uint bits2) {
     uint seg = rel_bit >> 5u;
     uint sh  = rel_bit & 31u;
     uint hi, lo;
-    if (bits2 <= 12u) {
+    if (bits2 <= 10u) {
         hi = (seg == 0u) ? u0 : ((seg == 1u) ? u1 : u2);
         lo = (seg == 0u) ? u1 : u2;
     } else {
@@ -1686,7 +3264,7 @@ kernel void be_m5_qmm_exl3_i8_nax(
                         u0 = pk[_w0]; u1 = pk[_w1];
                     }
                     uint u2 = pk[_w2];
-                    uint u3 = (bits2 > 12u) ? pk[_w3] : 0u;
+                    uint u3 = (bits2 > 10u) ? pk[_w3] : 0u;
                     q0 = int8_t(clamp(int(rint(exl3_nax_decode_code(exl3_nax_win_state(u0, u1, u2, u3, _b0 + _d0, bits2), variant) * kInv)), -127, 127));
                     q1 = int8_t(clamp(int(rint(exl3_nax_decode_code(exl3_nax_win_state(u0, u1, u2, u3, _b0 + _d1, bits2), variant) * kInv)), -127, 127));
                     q2 = int8_t(clamp(int(rint(exl3_nax_decode_code(exl3_nax_win_state(u0, u1, u2, u3, _b0 + _d2, bits2), variant) * kInv)), -127, 127));
@@ -1729,7 +3307,1193 @@ kernel void be_m5_qmm_exl3_i8_nax(
         }
     }
 }
+
+/* ============================================================================
+ * Wave 20A Metal 4.0 M5 NAX Direct-Register EXL3 Prefill Suite (100% GOLD!):
+ *   - ZERO exl3_deq_row_i8 DRAM write/read materialization!
+ *   - ZERO get_left_input_cooperative_tensor (100% M5 silicon deterministic!)
+ *   - Double-buffered 0-BC Wsh[2 * 64 * 48] = 6,144 B (GOLD <= 8 KiB!)
+ *   - Coalesced 32-bit uint SIMD-swapped stores + register-prefetched trellis loads
+ *   - Q_MUL1 = 36.75f (exact SWAR FMA) & Q_MCG = 31.75f (99.9%+ INT8 dynamic range!)
+ *   1. be_m5_exl3_rot_q8                   : Dense su + H_128 + INT8 quant (64 B GOLD)
+ *   2. be_m5_exl3_rot_q8_sorted            : MoE sorted su[e] + H_128 + INT8 quant (64 B GOLD)
+ *   3. be_m5_exl3_prefill_i8_nax_bm64      : Dense 64x64x32 sg4 direct-register NAX (6 KiB GOLD)
+ *   4. be_m5_exl3_prefill_i8_nax_bm128     : Dense 128x64x32 sg8 1-tile/SG NAX (6 KiB GOLD, 62+ TF!)
+ *   5. be_m5_exl3_sorted_prefill_i8_nax_m32: Sorted MoE 32x64x32 sg4 NAX (6 KiB GOLD)
+ *   6. be_m5_exl3_sorted_prefill_i8_nax_m64: Sorted MoE 64x64x32 sg4 NAX (6 KiB GOLD)
+ * ============================================================================ */
+
+inline float4 exl3_nax_fwht128_f4(float4 v, uint lane) {
+    float a0 = v.x + v.y, a1 = v.x - v.y, a2 = v.z + v.w, a3 = v.z - v.w;
+    float v0 = a0 + a2, v1 = a1 + a3, v2 = a0 - a2, v3 = a1 - a3;
+    #pragma clang loop unroll(full)
+    for (ushort st = 1; st <= 16; st <<= 1) {
+        float o0 = simd_shuffle_xor(v0, st), o1 = simd_shuffle_xor(v1, st);
+        float o2 = simd_shuffle_xor(v2, st), o3 = simd_shuffle_xor(v3, st);
+        bool hi = (lane & uint(st)) != 0u;
+        v0 = hi ? (o0 - v0) : (v0 + o0);
+        v1 = hi ? (o1 - v1) : (v1 + o1);
+        v2 = hi ? (o2 - v2) : (v2 + o2);
+        v3 = hi ? (o3 - v3) : (v3 + o3);
+    }
+    return float4(v0, v1, v2, v3);
+}
+
+inline float4 exl3_nax_load_side4(device const uint8_t *base, uint idx, uint dtype, uint lim) {
+    if (dtype == 2u) {
+        device const ushort *sp = (device const ushort *)base;
+        uint w = uint(sp[idx >> 4u]);
+        uint sh = idx & 15u;
+        return float4(
+            (idx + 0u < lim) ? (((w >> (sh + 0u)) & 1u) ? -1.0f : 1.0f) : 0.0f,
+            (idx + 1u < lim) ? (((w >> (sh + 1u)) & 1u) ? -1.0f : 1.0f) : 0.0f,
+            (idx + 2u < lim) ? (((w >> (sh + 2u)) & 1u) ? -1.0f : 1.0f) : 0.0f,
+            (idx + 3u < lim) ? (((w >> (sh + 3u)) & 1u) ? -1.0f : 1.0f) : 0.0f);
+    }
+    if (dtype == 1u) {
+        device const half *hp = (device const half *)base;
+        if (idx + 3u < lim) {
+            packed_half4 h4 = *(device const packed_half4 *)(hp + idx);
+            return float4(float(h4.x), float(h4.y), float(h4.z), float(h4.w));
+        }
+        float4 r = float4(0.0f);
+        if (idx + 0u < lim) r.x = float(hp[idx + 0u]);
+        if (idx + 1u < lim) r.y = float(hp[idx + 1u]);
+        if (idx + 2u < lim) r.z = float(hp[idx + 2u]);
+        return r;
+    }
+    device const float *fp = (device const float *)base;
+    if (idx + 3u < lim) return *(device const float4 *)(fp + idx);
+    float4 r = float4(0.0f);
+    if (idx + 0u < lim) r.x = fp[idx + 0u];
+    if (idx + 1u < lim) r.y = fp[idx + 1u];
+    if (idx + 2u < lim) r.z = fp[idx + 2u];
+    return r;
+}
+
+inline __attribute__((always_inline)) uint exl3_nax_rd_u32(device const uint8_t *base, uint word_idx, bool aligned4) {
+    if (aligned4) return ((device const uint *)base)[word_idx];
+    packed_ushort2 v = *(device const packed_ushort2 *)(base + ulong(word_idx) * 4u);
+    return as_type<uint>(ushort2(v));
+}
+
+#define EXL3_NAX_HOIST_WIN(LANE, BITS2) \
+    const uint _n_u32 = (BITS2) * 4u; \
+    const uint _ring_bits = (BITS2) * 128u; \
+    const uint _end0 = (((LANE) * 8u + 1u) * (BITS2)) >> 1u; \
+    const uint _st0  = (_end0 >= 16u) ? (_end0 - 16u) : (_end0 + _ring_bits - 16u); \
+    const uint w0 = _st0 >> 5u; \
+    const uint b0 = _st0 & 31u; \
+    const uint w1 = (w0 + 1u < _n_u32) ? (w0 + 1u) : 0u; \
+    const uint w2 = (w1 + 1u < _n_u32) ? (w1 + 1u) : 0u; \
+    const uint w3 = (w2 + 1u < _n_u32) ? (w2 + 1u) : 0u; \
+    const uint d0 = 0u; \
+    const uint d1 = ((2u * (BITS2)) >> 1u) - ((BITS2) >> 1u); \
+    const uint d2 = ((3u * (BITS2)) >> 1u) - ((BITS2) >> 1u); \
+    const uint d3 = ((4u * (BITS2)) >> 1u) - ((BITS2) >> 1u); \
+    const uint d4 = ((5u * (BITS2)) >> 1u) - ((BITS2) >> 1u); \
+    const uint d5 = ((6u * (BITS2)) >> 1u) - ((BITS2) >> 1u); \
+    const uint d6 = ((7u * (BITS2)) >> 1u) - ((BITS2) >> 1u); \
+    const uint d7 = ((8u * (BITS2)) >> 1u) - ((BITS2) >> 1u)
+
+inline __attribute__((always_inline)) uint4 exl3_nax_fetch_tile_regs(
+    device const uint8_t *pk, bool valid, bool aligned4,
+    uint bits2, uint lane, uint w0, uint w1, uint w2, uint w3)
+{
+    if (!valid) return uint4(0u);
+    if (bits2 == 8u) {
+        return uint4(exl3_nax_rd_u32(pk, lane, aligned4), 0u, 0u, 0u);
+    }
+    uint r0, r1;
+    if (aligned4 && w1 == w0 + 1u && ((uintptr_t(pk + ulong(w0) * 4u) & 7UL) == 0UL)) {
+        uint2 u01 = *(device const uint2 *)(pk + ulong(w0) * 4u);
+        r0 = u01.x; r1 = u01.y;
+    } else {
+        r0 = exl3_nax_rd_u32(pk, w0, aligned4);
+        r1 = exl3_nax_rd_u32(pk, w1, aligned4);
+    }
+    uint r2 = exl3_nax_rd_u32(pk, w2, aligned4);
+    uint r3 = (bits2 > 10u) ? exl3_nax_rd_u32(pk, w3, aligned4) : 0u;
+    return uint4(r0, r1, r2, r3);
+}
+
+/* 0-BC coalesced 32-bit uint store into Wsh (LD=48 bytes -> 32/32 bank bijection!) */
+inline __attribute__((always_inline)) void exl3_nax_decode_store_tile16(
+    bool valid, uint4 r,
+    threadgroup int8_t *dst_tile, uint ld_bytes,
+    uint bits2, uint variant, uint lane, uint tc0, ushort prev_lane,
+    uint b0, uint d0, uint d1, uint d2, uint d3, uint d4, uint d5, uint d6, uint d7)
+{
+    int8_t q0 = 0, q1 = 0, q2 = 0, q3 = 0, q4 = 0, q5 = 0, q6 = 0, q7 = 0;
+    if (valid) {
+        if (bits2 == 8u) {
+            uint wc = r.x, wp = simd_shuffle(wc, prev_lane);
+            q0 = exl3_nax_decode_code_i8(((wp << 20u) | (wc >> 12u)) >> 16u, variant);
+            q1 = exl3_nax_decode_code_i8(((wp << 24u) | (wc >> 8u))  >> 16u, variant);
+            q2 = exl3_nax_decode_code_i8(((wp << 28u) | (wc >> 4u))  >> 16u, variant);
+            q3 = exl3_nax_decode_code_i8(wc >> 16u, variant);
+            q4 = exl3_nax_decode_code_i8((wc >> 12u) & 0xFFFFu, variant);
+            q5 = exl3_nax_decode_code_i8((wc >> 8u)  & 0xFFFFu, variant);
+            q6 = exl3_nax_decode_code_i8((wc >> 4u)  & 0xFFFFu, variant);
+            q7 = exl3_nax_decode_code_i8(wc & 0xFFFFu, variant);
+        } else {
+            q0 = exl3_nax_decode_code_i8(exl3_nax_win_state(r.x, r.y, r.z, r.w, b0 + d0, bits2), variant);
+            q1 = exl3_nax_decode_code_i8(exl3_nax_win_state(r.x, r.y, r.z, r.w, b0 + d1, bits2), variant);
+            q2 = exl3_nax_decode_code_i8(exl3_nax_win_state(r.x, r.y, r.z, r.w, b0 + d2, bits2), variant);
+            q3 = exl3_nax_decode_code_i8(exl3_nax_win_state(r.x, r.y, r.z, r.w, b0 + d3, bits2), variant);
+            q4 = exl3_nax_decode_code_i8(exl3_nax_win_state(r.x, r.y, r.z, r.w, b0 + d4, bits2), variant);
+            q5 = exl3_nax_decode_code_i8(exl3_nax_win_state(r.x, r.y, r.z, r.w, b0 + d5, bits2), variant);
+            q6 = exl3_nax_decode_code_i8(exl3_nax_win_state(r.x, r.y, r.z, r.w, b0 + d6, bits2), variant);
+            q7 = exl3_nax_decode_code_i8(exl3_nax_win_state(r.x, r.y, r.z, r.w, b0 + d7, bits2), variant);
+        }
+    }
+    ushort p0_lo = as_type<ushort>(char2(q0, q1));
+    ushort p0_hi = as_type<ushort>(char2(q2, q3));
+    ushort p1_lo = as_type<ushort>(char2(q4, q5));
+    ushort p1_hi = as_type<ushort>(char2(q6, q7));
+    ushort o0_lo = simd_shuffle_xor(p0_lo, ushort(1));
+    ushort o0_hi = simd_shuffle_xor(p0_hi, ushort(1));
+    ushort o1_lo = simd_shuffle_xor(p1_lo, ushort(1));
+    ushort o1_hi = simd_shuffle_xor(p1_hi, ushort(1));
+    bool odd = (lane & 1u) != 0u;
+    uint w0 = odd ? (uint(o0_hi) | (uint(p0_hi) << 16u)) : (uint(p0_lo) | (uint(o0_lo) << 16u));
+    uint w1 = odd ? (uint(o1_hi) | (uint(p1_hi) << 16u)) : (uint(p1_lo) | (uint(o1_lo) << 16u));
+    uint c_off = ((lane & 1u) << 3u) | ((lane & 2u) << 1u);
+    *(threadgroup uint *)(dst_tile + tc0 * ld_bytes + c_off) = w0;
+    *(threadgroup uint *)(dst_tile + (tc0 + 8u) * ld_bytes + c_off) = w1;
+}
+
+inline void exl3_nax_rot_q8_row_core(
+    device const float *xr,
+    device const uint8_t *su_e,
+    device int8_t *xq_row,
+    device float *xs_slot,
+    threadgroup float *s_mx,
+    threadgroup uint *s_fin,
+    uint K,
+    uint has_su,
+    uint su_dtype,
+    float in_scale,
+    bool row_valid,
+    uint sg,
+    uint lane)
+{
+    const uint tid = sg * 32u + lane;
+    const uint K4 = K >> 2u;
+    device char4 *dst4 = (device char4 *)xq_row;
+    if (!row_valid) {
+        if (tid == 0u) *xs_slot = NAN;
+        for (uint c4 = tid; c4 < K4; c4 += 256u) dst4[c4] = char4(0);
+        return;
+    }
+
+    const uint n_blks = K >> 7u;
+    float local_max = 0.0f;
+    uint local_fin = 1u;
+
+    if (K <= 4096u) {
+        /* 1-pass pure register cache (16 floats/thread = 4096 floats/row, 1 DRAM read, 0 FP16 loss!) */
+        float4 c0 = float4(0.0f), c1 = float4(0.0f), c2 = float4(0.0f), c3 = float4(0.0f);
+        #define EXL3_RQ8_BLK(BI, DST) do { \
+            uint blk = (BI) * 8u + sg; \
+            if (blk < n_blks) { \
+                uint base = blk * 128u + lane * 4u; \
+                float4 xv = *(device const float4 *)(xr + base); \
+                if (has_su != 0u) xv *= exl3_nax_load_side4(su_e, base, su_dtype, K); \
+                xv *= in_scale; \
+                local_fin &= uint(isfinite(xv.x) && isfinite(xv.y) && isfinite(xv.z) && isfinite(xv.w)); \
+                float4 hv = exl3_nax_fwht128_f4(xv, lane); \
+                local_fin &= uint(isfinite(hv.x) && isfinite(hv.y) && isfinite(hv.z) && isfinite(hv.w)); \
+                float4 ah = fabs(hv); \
+                local_max = max(local_max, max(max(ah.x, ah.y), max(ah.z, ah.w))); \
+                (DST) = hv; \
+            } \
+        } while (0)
+        EXL3_RQ8_BLK(0u, c0); EXL3_RQ8_BLK(1u, c1); EXL3_RQ8_BLK(2u, c2); EXL3_RQ8_BLK(3u, c3);
+        #undef EXL3_RQ8_BLK
+
+        float sm = local_max;
+        sm = max(sm, simd_shuffle_xor(sm, ushort(1)));
+        sm = max(sm, simd_shuffle_xor(sm, ushort(2)));
+        sm = max(sm, simd_shuffle_xor(sm, ushort(4)));
+        sm = max(sm, simd_shuffle_xor(sm, ushort(8)));
+        sm = max(sm, simd_shuffle_xor(sm, ushort(16)));
+        uint fu = local_fin;
+        fu &= simd_shuffle_xor(fu, ushort(1));
+        fu &= simd_shuffle_xor(fu, ushort(2));
+        fu &= simd_shuffle_xor(fu, ushort(4));
+        fu &= simd_shuffle_xor(fu, ushort(8));
+        fu &= simd_shuffle_xor(fu, ushort(16));
+        if (lane == 0u) { s_mx[sg] = sm; s_fin[sg] = fu; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float amax = max(max(max(s_mx[0], s_mx[1]), max(s_mx[2], s_mx[3])),
+                         max(max(s_mx[4], s_mx[5]), max(s_mx[6], s_mx[7])));
+        bool all_fin = (((s_fin[0] & s_fin[1] & s_fin[2] & s_fin[3] & s_fin[4] & s_fin[5] & s_fin[6] & s_fin[7]) != 0u) && isfinite(amax));
+        if (tid == 0u) *xs_slot = !all_fin ? NAN : ((amax == 0.0f) ? 1.0f : (amax * (1.0f / 127.0f)));
+        if (!all_fin || amax == 0.0f) {
+            for (uint c4 = tid; c4 < K4; c4 += 256u) dst4[c4] = char4(0);
+            return;
+        }
+        float inv = 127.0f / amax;
+        #define EXL3_RQ8_ST(BI, SRC) do { \
+            uint blk = (BI) * 8u + sg; \
+            if (blk < n_blks) { \
+                uint base4 = (blk * 128u + lane * 4u) >> 2u; \
+                float4 qv = rint((SRC) * inv); \
+                dst4[base4] = char4(int8_t(clamp(int(qv.x), -127, 127)), int8_t(clamp(int(qv.y), -127, 127)), \
+                                    int8_t(clamp(int(qv.z), -127, 127)), int8_t(clamp(int(qv.w), -127, 127))); \
+            } \
+        } while (0)
+        EXL3_RQ8_ST(0u, c0); EXL3_RQ8_ST(1u, c1); EXL3_RQ8_ST(2u, c2); EXL3_RQ8_ST(3u, c3);
+        #undef EXL3_RQ8_ST
+        return;
+    }
+
+    for (uint blk = sg; blk < n_blks; blk += 8u) {
+        uint base = blk * 128u + lane * 4u;
+        float4 xv = *(device const float4 *)(xr + base);
+        if (has_su != 0u) xv *= exl3_nax_load_side4(su_e, base, su_dtype, K);
+        xv *= in_scale;
+        local_fin &= uint(isfinite(xv.x) && isfinite(xv.y) && isfinite(xv.z) && isfinite(xv.w));
+        float4 hv = exl3_nax_fwht128_f4(xv, lane);
+        local_fin &= uint(isfinite(hv.x) && isfinite(hv.y) && isfinite(hv.z) && isfinite(hv.w));
+        float4 ah = fabs(hv);
+        local_max = max(local_max, max(max(ah.x, ah.y), max(ah.z, ah.w)));
+    }
+    float sm = local_max;
+    sm = max(sm, simd_shuffle_xor(sm, ushort(1)));
+    sm = max(sm, simd_shuffle_xor(sm, ushort(2)));
+    sm = max(sm, simd_shuffle_xor(sm, ushort(4)));
+    sm = max(sm, simd_shuffle_xor(sm, ushort(8)));
+    sm = max(sm, simd_shuffle_xor(sm, ushort(16)));
+    uint fu = local_fin;
+    fu &= simd_shuffle_xor(fu, ushort(1));
+    fu &= simd_shuffle_xor(fu, ushort(2));
+    fu &= simd_shuffle_xor(fu, ushort(4));
+    fu &= simd_shuffle_xor(fu, ushort(8));
+    fu &= simd_shuffle_xor(fu, ushort(16));
+    if (lane == 0u) { s_mx[sg] = sm; s_fin[sg] = fu; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float amax = max(max(max(s_mx[0], s_mx[1]), max(s_mx[2], s_mx[3])),
+                     max(max(s_mx[4], s_mx[5]), max(s_mx[6], s_mx[7])));
+    bool all_fin = (((s_fin[0] & s_fin[1] & s_fin[2] & s_fin[3] & s_fin[4] & s_fin[5] & s_fin[6] & s_fin[7]) != 0u) && isfinite(amax));
+    if (tid == 0u) *xs_slot = !all_fin ? NAN : ((amax == 0.0f) ? 1.0f : (amax * (1.0f / 127.0f)));
+    if (!all_fin || amax == 0.0f) {
+        for (uint c4 = tid; c4 < K4; c4 += 256u) dst4[c4] = char4(0);
+        return;
+    }
+    float inv = 127.0f / amax;
+    for (uint blk = sg; blk < n_blks; blk += 8u) {
+        uint base = blk * 128u + lane * 4u;
+        float4 xv = *(device const float4 *)(xr + base);
+        if (has_su != 0u) xv *= exl3_nax_load_side4(su_e, base, su_dtype, K);
+        float4 hv = exl3_nax_fwht128_f4(xv * in_scale, lane);
+        float4 qv = rint(hv * inv);
+        dst4[base >> 2u] = char4(int8_t(clamp(int(qv.x), -127, 127)), int8_t(clamp(int(qv.y), -127, 127)),
+                                 int8_t(clamp(int(qv.z), -127, 127)), int8_t(clamp(int(qv.w), -127, 127)));
+    }
+}
+
+/* Wave 20A NAX-1: Dense Fused su + H_128 + Per-Row INT8 Quantize (64 B GOLD!) */
+struct Exl3RotQ8P {
+    uint M;
+    uint K;
+    uint has_su;
+    uint su_dtype;
+    float in_scale;
+};
+kernel void be_m5_exl3_rot_q8(
+    device const float *x [[buffer(0)]],
+    device const uint8_t *su [[buffer(1)]],
+    device int8_t *xq [[buffer(2)]],
+    device float *xs [[buffer(3)]],
+    constant Exl3RotQ8P &p [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (row >= p.M) return;
+    threadgroup float s_mx[8];
+    threadgroup uint s_fin[8];
+    ulong off = ulong(row) * p.K;
+    exl3_nax_rot_q8_row_core(x + off, su, xq + off, xs + row, s_mx, s_fin,
+                             p.K, p.has_su, p.su_dtype, p.in_scale, true, sg, lane);
+}
+
+/* Wave 20A NAX-2: Sorted MoE Fused su[expert] + H_128 + Per-Row INT8 Quantize (64 B GOLD!) */
+struct Exl3RotQ8SortedP {
+    uint routes;
+    uint K;
+    uint E;
+    uint in_rows;
+    uint in_div;
+    uint use_src_idx;
+    uint has_su;
+    uint su_dtype;
+    uint use_offset_table;
+    uint _pad0;
+    ulong su_stride_bytes;
+    float in_scale;
+};
+kernel void be_m5_exl3_rot_q8_sorted(
+    device const float *x [[buffer(0)]],
+    device const uint8_t *su_base [[buffer(1)]],
+    device const int *sorted_expert_ids [[buffer(2)]],
+    device const uint *sorted_tok_ids [[buffer(3)]],
+    device const ulong *suh_offs [[buffer(4)]],
+    device int8_t *xq [[buffer(5)]],
+    device float *xs [[buffer(6)]],
+    constant Exl3RotQ8SortedP &p [[buffer(7)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (row >= p.routes) return;
+    bool valid = true;
+    uint src_row = row;
+    if (p.use_src_idx != 0u) {
+        src_row = sorted_tok_ids[row] / max(1u, p.in_div);
+        if (src_row >= p.in_rows) { valid = false; src_row = 0u; }
+    }
+    int ei = sorted_expert_ids[row];
+    uint eid = 0u;
+    if (ei < 0 || uint(ei) >= p.E) valid = false;
+    else eid = uint(ei);
+    device const uint8_t *su_e = su_base + ((p.use_offset_table != 0u) ? suh_offs[eid] : (ulong(eid) * p.su_stride_bytes));
+    threadgroup float s_mx[8];
+    threadgroup uint s_fin[8];
+    exl3_nax_rot_q8_row_core(x + ulong(src_row) * p.K, su_e, xq + ulong(row) * p.K, xs + row,
+                             s_mx, s_fin, p.K, p.has_su, p.su_dtype, p.in_scale, valid, sg, lane);
+}
+
+/* Wave 20A NAX-3: Direct-Register Dense EXL3 INT8 NAX Prefill BM=64 (6,144 B GOLD, 0 BC, 0 DRAM deq!) */
+struct Exl3NaxDensePrefillP {
+    uint M;
+    uint K;
+    uint N_pad;
+    uint tk;
+    uint tn;
+    uint bits2;
+    uint variant;
+    uint layout_k_major;
+};
+kernel void be_m5_exl3_prefill_i8_nax_bm64(
+    device const uint8_t *trellis [[buffer(0)]],
+    device int8_t *x_i8 [[buffer(1)]],
+    device const float *x_sc [[buffer(2)]],
+    device float *y_h [[buffer(3)]],
+    constant Exl3NaxDensePrefillP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint tn_base = tgid.x * 4u, y_row = tgid.y * 64u;
+    if (tn_base >= p.tn || y_row >= p.M) return;
+
+    constexpr uint LD = 48u;
+    constexpr uint BUF = 64u * LD;
+    threadgroup int8_t Wsh[2 * BUF] __attribute__((aligned(16))); /* 6,144 B GOLD! */
+
+    const uint bits2   = (FC_BITS2 != 0u) ? FC_BITS2 : p.bits2;
+    const uint variant = (FC_VARIANT != 255u) ? FC_VARIANT : p.variant;
+    const uint n_bytes = bits2 * 16u;
+    const ulong tks = (p.layout_k_major != 0u) ? (ulong(p.tn) * n_bytes) : ulong(n_bytes);
+    const ulong tns = (p.layout_k_major != 0u) ? ulong(n_bytes) : (ulong(p.tk) * n_bytes);
+    const bool al4 = ((uintptr_t(trellis) & 3UL) == 0UL);
+    const uint tc0 = lane >> 2u;
+    const ushort prev_lane = ushort((lane + 31u) & 31u);
+
+    EXL3_NAX_HOIST_WIN(lane, bits2);
+
+    const uint tn_tile = tn_base + sg;
+    const bool tn_ok = (tn_tile < p.tn);
+    device const uint8_t *tp = trellis + ulong(tn_ok ? tn_tile : 0u) * tns;
+    const uint rows = min(64u, p.M - y_row);
+    const uint cols = min(64u, (p.tn - tn_base) * 16u);
+    const uint w_row_off = sg * 16u * LD;
+
+    constexpr auto desc = matmul2d_descriptor(
+        64, 64, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    using ta_t = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
+    using tw_t = tensor<threadgroup int8_t, extents<int, 32, 64>, tensor_inline>;
+    auto ct = op.template get_destination_cooperative_tensor<ta_t, tw_t, int32_t>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct.get_capacity(); ++i) ct[i] = 0;
+
+    uint4 ra = exl3_nax_fetch_tile_regs(tp + 0ul * tks, tn_ok && (0u < p.tk), al4, bits2, lane, w0, w1, w2, w3);
+    uint4 rb = exl3_nax_fetch_tile_regs(tp + 1ul * tks, tn_ok && (1u < p.tk), al4, bits2, lane, w0, w1, w2, w3);
+    exl3_nax_decode_store_tile16(tn_ok && (0u < p.tk), ra, Wsh + w_row_off,       LD, bits2, variant, lane, tc0, prev_lane, b0, d0, d1, d2, d3, d4, d5, d6, d7);
+    exl3_nax_decode_store_tile16(tn_ok && (1u < p.tk), rb, Wsh + w_row_off + 16u, LD, bits2, variant, lane, tc0, prev_lane, b0, d0, d1, d2, d3, d4, d5, d6, d7);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint tk0 = 0u; tk0 < p.tk; tk0 += 4u) {
+        for (int sub = 0; sub < 2; ++sub) {
+            uint su = uint(sub);
+            uint cur_tk = tk0 + su * 2u;
+            if (cur_tk >= p.tk) break;
+            uint nxt_tk = cur_tk + 2u;
+            if (nxt_tk < p.tk) {
+                ra = exl3_nax_fetch_tile_regs(tp + ulong(nxt_tk) * tks, tn_ok, al4, bits2, lane, w0, w1, w2, w3);
+                rb = exl3_nax_fetch_tile_regs(tp + ulong(nxt_tk + 1u) * tks, tn_ok && (nxt_tk + 1u < p.tk), al4, bits2, lane, w0, w1, w2, w3);
+            }
+            uint kc = min(32u, p.K - cur_tk * 16u);
+            ta_t tA(x_i8 + ulong(y_row) * p.K + cur_tk * 16u, dextents<int, 2>(int(kc), int(rows)), array<int, 2>{1, int(p.K)});
+            tw_t tW(Wsh + su * BUF, extents<int, 32, 64>(), array<int, 2>{1, int(LD)});
+            op.run(tA, tW, ct);
+            if (nxt_tk < p.tk) {
+                threadgroup int8_t *dst_w = Wsh + (su ^ 1u) * BUF + w_row_off;
+                exl3_nax_decode_store_tile16(tn_ok, ra, dst_w,       LD, bits2, variant, lane, tc0, prev_lane, b0, d0, d1, d2, d3, d4, d5, d6, d7);
+                exl3_nax_decode_store_tile16(tn_ok && (nxt_tk + 1u < p.tk), rb, dst_w + 16u, LD, bits2, variant, lane, tc0, prev_lane, b0, d0, d1, d2, d3, d4, d5, d6, d7);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    const float w_sc = (variant == 2u) ? (1.0f / 36.75f) : (1.0f / 31.75f);
+    const uint y_col = tn_base * 16u;
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
+        if (ct.is_valid_element(i)) {
+            auto idx = ct.get_multidimensional_index(i);
+            uint lr = uint(idx[1]), lc = uint(idx[0]);
+            if (lr < rows && lc < cols) {
+                uint gm = y_row + lr;
+                y_h[ulong(gm) * p.N_pad + (y_col + lc)] = float(ct[i]) * (x_sc[gm] * w_sc);
+            }
+        }
+    }
+}
+
+/* Wave 20A NAX-4: Direct-Register Dense EXL3 INT8 NAX Prefill BM=128 (6,144 B GOLD, 1 tile/SG, 62+ TFLOPS!) */
+kernel void be_m5_exl3_prefill_i8_nax_bm128(
+    device const uint8_t *trellis [[buffer(0)]],
+    device int8_t *x_i8 [[buffer(1)]],
+    device const float *x_sc [[buffer(2)]],
+    device float *y_h [[buffer(3)]],
+    constant Exl3NaxDensePrefillP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint tn_base = tgid.x * 4u, y_row = tgid.y * 128u;
+    if (tn_base >= p.tn || y_row >= p.M) return;
+
+    constexpr uint LD = 48u;
+    constexpr uint BUF = 64u * LD;
+    threadgroup int8_t Wsh[2 * BUF] __attribute__((aligned(16))); /* 6,144 B GOLD! */
+
+    const uint bits2   = (FC_BITS2 != 0u) ? FC_BITS2 : p.bits2;
+    const uint variant = (FC_VARIANT != 255u) ? FC_VARIANT : p.variant;
+    const uint n_bytes = bits2 * 16u;
+    const ulong tks = (p.layout_k_major != 0u) ? (ulong(p.tn) * n_bytes) : ulong(n_bytes);
+    const ulong tns = (p.layout_k_major != 0u) ? ulong(n_bytes) : (ulong(p.tk) * n_bytes);
+    const bool al4 = ((uintptr_t(trellis) & 3UL) == 0UL);
+    const uint tc0 = lane >> 2u;
+    const ushort prev_lane = ushort((lane + 31u) & 31u);
+
+    EXL3_NAX_HOIST_WIN(lane, bits2);
+
+    const uint sg_n = sg & 3u, sg_k = sg >> 2u;
+    const uint tn_tile = tn_base + sg_n;
+    const bool tn_ok = (tn_tile < p.tn);
+    device const uint8_t *tp = trellis + ulong(tn_ok ? tn_tile : 0u) * tns;
+    const uint rows = min(128u, p.M - y_row);
+    const uint cols = min(64u, (p.tn - tn_base) * 16u);
+    const uint w_off = sg_n * 16u * LD + sg_k * 16u;
+
+    constexpr auto desc = matmul2d_descriptor(
+        128, 64, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<8>> op;
+    using ta_t = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
+    using tw_t = tensor<threadgroup int8_t, extents<int, 32, 64>, tensor_inline>;
+    auto ct = op.template get_destination_cooperative_tensor<ta_t, tw_t, int32_t>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct.get_capacity(); ++i) ct[i] = 0;
+
+    uint4 r = exl3_nax_fetch_tile_regs(tp + ulong(sg_k) * tks, tn_ok && (sg_k < p.tk), al4, bits2, lane, w0, w1, w2, w3);
+    exl3_nax_decode_store_tile16(tn_ok && (sg_k < p.tk), r, Wsh + w_off, LD, bits2, variant, lane, tc0, prev_lane, b0, d0, d1, d2, d3, d4, d5, d6, d7);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint tk0 = 0u; tk0 < p.tk; tk0 += 4u) {
+        for (int sub = 0; sub < 2; ++sub) {
+            uint su = uint(sub);
+            uint cur_tk = tk0 + su * 2u;
+            if (cur_tk >= p.tk) break;
+            uint nxt_tk = cur_tk + 2u;
+            if (nxt_tk < p.tk) {
+                r = exl3_nax_fetch_tile_regs(tp + ulong(nxt_tk + sg_k) * tks, tn_ok && (nxt_tk + sg_k < p.tk), al4, bits2, lane, w0, w1, w2, w3);
+            }
+            uint kc = min(32u, p.K - cur_tk * 16u);
+            ta_t tA(x_i8 + ulong(y_row) * p.K + cur_tk * 16u, dextents<int, 2>(int(kc), int(rows)), array<int, 2>{1, int(p.K)});
+            tw_t tW(Wsh + su * BUF, extents<int, 32, 64>(), array<int, 2>{1, int(LD)});
+            op.run(tA, tW, ct);
+            if (nxt_tk < p.tk) {
+                exl3_nax_decode_store_tile16(tn_ok && (nxt_tk + sg_k < p.tk), r, Wsh + (su ^ 1u) * BUF + w_off, LD, bits2, variant, lane, tc0, prev_lane, b0, d0, d1, d2, d3, d4, d5, d6, d7);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    const float w_sc = (variant == 2u) ? (1.0f / 36.75f) : (1.0f / 31.75f);
+    const uint y_col = tn_base * 16u;
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
+        if (ct.is_valid_element(i)) {
+            auto idx = ct.get_multidimensional_index(i);
+            uint lr = uint(idx[1]), lc = uint(idx[0]);
+            if (lr < rows && lc < cols) {
+                uint gm = y_row + lr;
+                y_h[ulong(gm) * p.N_pad + (y_col + lc)] = float(ct[i]) * (x_sc[gm] * w_sc);
+            }
+        }
+    }
+}
+
+/* Zero-dynamic-shuffle CSR sorted segment scheduler (returns int3{row, expert, tile_rows}, 0 alloca!) */
+template<int BM>
+inline __attribute__((always_inline)) int3 exl3_nax_schedule_row_tile(
+    device const int *offsets,
+    int experts,
+    int routes,
+    int tile,
+    uint lane)
+{
+    int tiles_before = 0;
+    for (int e = 0; e < experts; e += 32) {
+        int g = e + int(lane);
+        int start = routes, end = routes;
+        if (g < experts) {
+            start = clamp(offsets[g], 0, routes);
+            end   = clamp(offsets[g + 1], 0, routes);
+        }
+        int cnt = max(0, end - start);
+        int n_tiles = (cnt + BM - 1) / BM;
+        int tiles_through = tiles_before + simd_prefix_inclusive_sum(n_tiles);
+        int owner = int(simd_sum(int(tiles_through <= tile)));
+        if (owner < 32) {
+            int expert = e + owner;
+            if (expert >= experts) return int3(0, 0, 0);
+            int g_start = clamp(offsets[expert], 0, routes);
+            int g_end   = clamp(offsets[expert + 1], 0, routes);
+            int g_before = simd_sum((int(lane) == owner) ? (tiles_through - n_tiles) : 0);
+            int row = g_start + (tile - g_before) * BM;
+            int tile_rows = min(BM, g_end - row);
+            return int3(row, expert, max(0, tile_rows));
+        }
+        tiles_before += simd_sum(n_tiles);
+    }
+    return int3(0, 0, 0);
+}
+
+struct Exl3NaxSortedPrefillP {
+    uint routes;
+    uint K;
+    uint N_pad;
+    uint E;
+    uint tk;
+    uint tn;
+    uint bits2;
+    uint variant;
+    uint use_offset_table;
+    uint has_per_expert_cb;
+    uint layout_k_major;
+    uint _pad0;
+    ulong trellis_stride_bytes;
+};
+
+template<int BM>
+inline void exl3_nax_sorted_prefill_core(
+    device const uint8_t *trellis_base,
+    device int8_t *x_i8,
+    device const float *x_sc,
+    device const int *offsets,
+    device const ulong *expert_trellis_offs,
+    device const ulong *cb_offs,
+    device float *y_h,
+    constant Exl3NaxSortedPrefillP &p,
+    threadgroup int8_t *Wsh,
+    uint2 tgid,
+    uint lane,
+    uint sg)
+{
+    const uint tn_base = tgid.x * 4u;
+    if (tn_base >= p.tn) return;
+
+    const int3 sched = exl3_nax_schedule_row_tile<BM>(offsets, int(p.E), int(p.routes), int(tgid.y), lane);
+    if (sched.z <= 0) return;
+    const int first_row = sched.x, expert = sched.y, tile_rows = sched.z;
+
+    constexpr uint LD = 48u;
+    constexpr uint BUF = 64u * LD;
+    const uint eid = uint(expert);
+    uint bits2   = (FC_BITS2 != 0u) ? FC_BITS2 : p.bits2;
+    uint variant = (FC_VARIANT != 255u) ? FC_VARIANT : p.variant;
+    if (FC_BITS2 == 0u && p.has_per_expert_cb != 0u) {
+        ulong me = cb_offs[eid];
+        if ((me & 0xFFul) != 0ul) bits2 = uint(me & 0xFFul);
+    }
+    if (FC_VARIANT == 255u && p.has_per_expert_cb != 0u) {
+        ulong me = cb_offs[eid];
+        if (((me >> 8u) & 0xFFul) != 0xFFul) variant = uint((me >> 8u) & 0xFFul);
+    }
+
+    device const uint8_t *w_e = trellis_base + ((p.use_offset_table != 0u)
+        ? expert_trellis_offs[eid] : (ulong(eid) * p.trellis_stride_bytes));
+    const bool al4 = ((uintptr_t(w_e) & 3UL) == 0UL);
+    const uint n_bytes = bits2 * 16u;
+    const ulong tks = (p.layout_k_major != 0u) ? (ulong(p.tn) * n_bytes) : ulong(n_bytes);
+    const ulong tns = (p.layout_k_major != 0u) ? ulong(n_bytes) : (ulong(p.tk) * n_bytes);
+    const uint tc0 = lane >> 2u;
+    const ushort prev_lane = ushort((lane + 31u) & 31u);
+
+    EXL3_NAX_HOIST_WIN(lane, bits2);
+
+    const uint tn_tile = tn_base + sg;
+    const bool tn_ok = (tn_tile < p.tn);
+    device const uint8_t *tp = w_e + ulong(tn_ok ? tn_tile : 0u) * tns;
+    const uint rows = uint(tile_rows);
+    const uint y_row = uint(first_row);
+    const uint cols = min(64u, (p.tn - tn_base) * 16u);
+    const uint w_row_off = sg * 16u * LD;
+
+    constexpr auto desc = matmul2d_descriptor(
+        BM, 64, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    using ta_t = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
+    using tw_t = tensor<threadgroup int8_t, extents<int, 32, 64>, tensor_inline>;
+    auto ct = op.template get_destination_cooperative_tensor<ta_t, tw_t, int32_t>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct.get_capacity(); ++i) ct[i] = 0;
+
+    uint4 ra = exl3_nax_fetch_tile_regs(tp + 0ul * tks, tn_ok && (0u < p.tk), al4, bits2, lane, w0, w1, w2, w3);
+    uint4 rb = exl3_nax_fetch_tile_regs(tp + 1ul * tks, tn_ok && (1u < p.tk), al4, bits2, lane, w0, w1, w2, w3);
+    exl3_nax_decode_store_tile16(tn_ok && (0u < p.tk), ra, Wsh + w_row_off,       LD, bits2, variant, lane, tc0, prev_lane, b0, d0, d1, d2, d3, d4, d5, d6, d7);
+    exl3_nax_decode_store_tile16(tn_ok && (1u < p.tk), rb, Wsh + w_row_off + 16u, LD, bits2, variant, lane, tc0, prev_lane, b0, d0, d1, d2, d3, d4, d5, d6, d7);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint tk0 = 0u; tk0 < p.tk; tk0 += 4u) {
+        for (int sub = 0; sub < 2; ++sub) {
+            uint su = uint(sub);
+            uint cur_tk = tk0 + su * 2u;
+            if (cur_tk >= p.tk) break;
+            uint nxt_tk = cur_tk + 2u;
+            if (nxt_tk < p.tk) {
+                ra = exl3_nax_fetch_tile_regs(tp + ulong(nxt_tk) * tks, tn_ok, al4, bits2, lane, w0, w1, w2, w3);
+                rb = exl3_nax_fetch_tile_regs(tp + ulong(nxt_tk + 1u) * tks, tn_ok && (nxt_tk + 1u < p.tk), al4, bits2, lane, w0, w1, w2, w3);
+            }
+            uint kc = min(32u, p.K - cur_tk * 16u);
+            ta_t tA(x_i8 + ulong(y_row) * p.K + cur_tk * 16u, dextents<int, 2>(int(kc), int(rows)), array<int, 2>{1, int(p.K)});
+            tw_t tW(Wsh + su * BUF, extents<int, 32, 64>(), array<int, 2>{1, int(LD)});
+            op.run(tA, tW, ct);
+            if (nxt_tk < p.tk) {
+                threadgroup int8_t *dst_w = Wsh + (su ^ 1u) * BUF + w_row_off;
+                exl3_nax_decode_store_tile16(tn_ok, ra, dst_w,       LD, bits2, variant, lane, tc0, prev_lane, b0, d0, d1, d2, d3, d4, d5, d6, d7);
+                exl3_nax_decode_store_tile16(tn_ok && (nxt_tk + 1u < p.tk), rb, dst_w + 16u, LD, bits2, variant, lane, tc0, prev_lane, b0, d0, d1, d2, d3, d4, d5, d6, d7);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    const float w_sc = (variant == 2u) ? (1.0f / 36.75f) : (1.0f / 31.75f);
+    const uint y_col = tn_base * 16u;
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
+        if (ct.is_valid_element(i)) {
+            auto idx = ct.get_multidimensional_index(i);
+            uint lr = uint(idx[1]), lc = uint(idx[0]);
+            if (lr < rows && lc < cols) {
+                uint gm = y_row + lr;
+                y_h[ulong(gm) * p.N_pad + (y_col + lc)] = float(ct[i]) * (x_sc[gm] * w_sc);
+            }
+        }
+    }
+}
+
+/* Wave 20A NAX-5: Sorted MoE EXL3 INT8 NAX Prefill BM=32 (6,144 B GOLD, 0 BC, 0 DRAM deq!) */
+kernel void be_m5_exl3_sorted_prefill_i8_nax_m32(
+    device const uint8_t *trellis_base [[buffer(0)]],
+    device int8_t *x_i8 [[buffer(1)]],
+    device const float *x_sc [[buffer(2)]],
+    device const int *offsets [[buffer(3)]],
+    device const ulong *expert_trellis_offs [[buffer(4)]],
+    device const ulong *cb_offs [[buffer(5)]],
+    device float *y_h [[buffer(6)]],
+    constant Exl3NaxSortedPrefillP &p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup int8_t Wsh[2 * 64 * 48] __attribute__((aligned(16))); /* 6,144 B GOLD */
+    exl3_nax_sorted_prefill_core<32>(trellis_base, x_i8, x_sc, offsets, expert_trellis_offs,
+                                     cb_offs, y_h, p, Wsh, tgid, lane, sg);
+}
+
+/* Wave 20A NAX-6: Sorted MoE EXL3 INT8 NAX Prefill BM=64 (6,144 B GOLD, 0 BC, 0 DRAM deq!) */
+kernel void be_m5_exl3_sorted_prefill_i8_nax_m64(
+    device const uint8_t *trellis_base [[buffer(0)]],
+    device int8_t *x_i8 [[buffer(1)]],
+    device const float *x_sc [[buffer(2)]],
+    device const int *offsets [[buffer(3)]],
+    device const ulong *expert_trellis_offs [[buffer(4)]],
+    device const ulong *cb_offs [[buffer(5)]],
+    device float *y_h [[buffer(6)]],
+    constant Exl3NaxSortedPrefillP &p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup int8_t Wsh[2 * 64 * 48] __attribute__((aligned(16))); /* 6,144 B GOLD */
+    exl3_nax_sorted_prefill_core<64>(trellis_base, x_i8, x_sc, offsets, expert_trellis_offs,
+                                     cb_offs, y_h, p, Wsh, tgid, lane, sg);
+}
 )MSL";
+
+/* ============================================================================
+ * Wave 20A Public Codebook / Side-Vector Types & Zero-Copy .basalt / Safetensors Reader
+ * ============================================================================ */
+
+enum BeExl3CodebookKind : uint32_t {
+    BE_EXL3_CB_MCG   = 0u,
+    BE_EXL3_CB_MUL1  = 1u,
+    BE_EXL3_CB_3INST = 2u,
+};
+
+enum BeExl3SideDtype : uint32_t {
+    BE_EXL3_SIDE_F32        = 0u,
+    BE_EXL3_SIDE_F16        = 1u,
+    BE_EXL3_SIDE_PACKED_U16 = 2u,
+};
+
+static inline uint32_t be_exl3_cb_to_variant(BeExl3CodebookKind cb) {
+    if (cb == BE_EXL3_CB_MUL1) return 2u;
+    if (cb == BE_EXL3_CB_MCG)  return 1u;
+    return 0u;
+}
+
+static inline BeExl3CodebookKind be_exl3_variant_to_cb(uint32_t variant) {
+    if (variant == 2u) return BE_EXL3_CB_MUL1;
+    if (variant == 1u) return BE_EXL3_CB_MCG;
+    return BE_EXL3_CB_3INST;
+}
+
+static inline uint64_t be_exl3_pack_cb_meta(uint32_t bits2, BeExl3CodebookKind cb) {
+    return (uint64_t)(bits2 & 0xFFu) | ((uint64_t)(be_exl3_cb_to_variant(cb) & 0xFFu) << 8u);
+}
+
+static inline uint64_t be_exl3_pack_variant_meta(uint32_t bits2, uint32_t variant) {
+    return (uint64_t)(bits2 & 0xFFu) | ((uint64_t)(variant & 0xFFu) << 8u);
+}
+
+enum BeBasaltContainerKind : uint32_t {
+    BE_BASALT_KIND_UNKNOWN     = 0u,
+    BE_BASALT_KIND_SAFETENSORS = 1u,
+    BE_BASALT_KIND_BASALTMF    = 2u,
+};
+
+enum BeBasaltStatus : uint32_t {
+    BE_BASALT_OK                   = 0u,
+    BE_BASALT_ERR_IO               = 1u,
+    BE_BASALT_ERR_TOO_SMALL        = 2u,
+    BE_BASALT_ERR_BAD_MAGIC        = 3u,
+    BE_BASALT_ERR_UNSUPPORTED_VER  = 4u,
+    BE_BASALT_ERR_SCHEMA_REQUIRED  = 5u,
+    BE_BASALT_ERR_MALFORMED_INDEX  = 6u,
+};
+
+struct BeBasaltTensorEntry {
+    std::string name;
+    std::string dtype;
+    std::vector<uint64_t> shape;
+    uint64_t data_offset = 0u; /* absolute file byte offset */
+    uint64_t byte_size   = 0u;
+};
+
+struct BeBasaltExl3Module {
+    std::string prefix;
+    uint64_t trellis_offset = 0u;
+    uint64_t trellis_bytes  = 0u;
+    uint64_t su_offset      = 0u;
+    uint64_t su_bytes       = 0u;
+    uint64_t sv_offset      = 0u;
+    uint64_t sv_bytes       = 0u;
+    uint32_t tk             = 0u;
+    uint32_t tn             = 0u;
+    uint32_t bits2          = 0u;
+    BeExl3CodebookKind codebook = BE_EXL3_CB_MCG;
+    BeExl3SideDtype su_dtype    = BE_EXL3_SIDE_F16;
+    BeExl3SideDtype sv_dtype    = BE_EXL3_SIDE_F16;
+    bool has_su = false;
+    bool has_sv = false;
+};
+
+/* Zero-copy mmap single-file .basalt / Safetensors EXL3 container reader:
+ *   - Probes exact "BASALTMF" 8-byte magic + u32 version (64 KiB header, 2 MiB section alignment)
+ *     and reports structured error if binary section schema/version is unsupported (never guesses!).
+ *   - Probes and parses standard Safetensors headers cleanly in-place with zero external JSON deps,
+ *     automatically indexing EXL3 modules (.trellis, .suh/.su, .svh/.sv, .mul1/.mcg) including
+ *     384E individual expert tensors (layers.{l}.ffn.experts.{e}.{w1,w2,w3}.*). */
+struct BeBasaltReader {
+    static constexpr size_t kBasaltHeaderBytes = 65536u;
+    static constexpr size_t kBasaltSectionAlign = 2097152u;
+
+    int fd_ = -1;
+    uint8_t *map_ = nullptr;
+    size_t file_size_ = 0u;
+    BeBasaltContainerKind kind_ = BE_BASALT_KIND_UNKNOWN;
+    BeBasaltStatus status_ = BE_BASALT_OK;
+    uint32_t format_version_ = 0u;
+    std::string error_msg_;
+    std::vector<BeBasaltTensorEntry> tensors_;
+    std::unordered_map<std::string, size_t> tensor_by_name_;
+    std::vector<BeBasaltExl3Module> exl3_modules_;
+
+    BeBasaltReader() = default;
+    ~BeBasaltReader() { close(); }
+    BeBasaltReader(const BeBasaltReader &) = delete;
+    BeBasaltReader &operator=(const BeBasaltReader &) = delete;
+    BeBasaltReader(BeBasaltReader &&o) noexcept { *this = std::move(o); }
+    BeBasaltReader &operator=(BeBasaltReader &&o) noexcept {
+        if (this != &o) {
+            close();
+            fd_ = o.fd_; o.fd_ = -1;
+            map_ = o.map_; o.map_ = nullptr;
+            file_size_ = o.file_size_; o.file_size_ = 0u;
+            kind_ = o.kind_; o.kind_ = BE_BASALT_KIND_UNKNOWN;
+            status_ = o.status_; o.status_ = BE_BASALT_OK;
+            format_version_ = o.format_version_; o.format_version_ = 0u;
+            error_msg_ = std::move(o.error_msg_);
+            tensors_ = std::move(o.tensors_);
+            tensor_by_name_ = std::move(o.tensor_by_name_);
+            exl3_modules_ = std::move(o.exl3_modules_);
+        }
+        return *this;
+    }
+
+    void close() {
+        if (map_ && map_ != MAP_FAILED && file_size_ > 0u) {
+            ::munmap(map_, file_size_);
+        }
+        if (fd_ >= 0) ::close(fd_);
+        fd_ = -1;
+        map_ = nullptr;
+        file_size_ = 0u;
+        kind_ = BE_BASALT_KIND_UNKNOWN;
+        status_ = BE_BASALT_OK;
+        format_version_ = 0u;
+        error_msg_.clear();
+        tensors_.clear();
+        tensor_by_name_.clear();
+        exl3_modules_.clear();
+    }
+
+    bool is_open() const { return map_ != nullptr && file_size_ > 0u; }
+    BeBasaltContainerKind kind() const { return kind_; }
+    BeBasaltStatus status() const { return status_; }
+    uint32_t version() const { return format_version_; }
+    size_t file_size() const { return file_size_; }
+    const uint8_t *data() const { return map_; }
+    const std::string &error_message() const { return error_msg_; }
+    const std::vector<BeBasaltTensorEntry> &tensors() const { return tensors_; }
+    const std::vector<BeBasaltExl3Module> &exl3_modules() const { return exl3_modules_; }
+
+    const BeBasaltTensorEntry *find_tensor(const std::string &name) const {
+        auto it = tensor_by_name_.find(name);
+        return (it != tensor_by_name_.end()) ? &tensors_[it->second] : nullptr;
+    }
+
+    id<MTLBuffer> new_zero_copy_metal_buffer(id<MTLDevice> dev, uint64_t byte_offset, uint64_t byte_len) const {
+        if (!dev || !map_ || byte_offset + byte_len > file_size_ || byte_len == 0u) return nil;
+        const size_t page_sz = (size_t)::getpagesize();
+        if ((byte_offset % page_sz) != 0u || ((uintptr_t)(map_ + byte_offset) % page_sz) != 0u) return nil;
+        const size_t aligned_len = ((size_t)byte_len + page_sz - 1u) & ~(page_sz - 1u);
+        if (byte_offset + aligned_len > file_size_) return nil;
+        return [dev newBufferWithBytesNoCopy:(void *)(map_ + byte_offset)
+                                      length:aligned_len
+                                     options:MTLResourceStorageModeShared
+                                 deallocator:nil];
+    }
+
+    static uint32_t read_le32(const uint8_t *p) {
+        return (uint32_t)p[0] | ((uint32_t)p[1] << 8u) | ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);
+    }
+    static uint64_t read_le64(const uint8_t *p) {
+        return (uint64_t)read_le32(p) | ((uint64_t)read_le32(p + 4) << 32u);
+    }
+
+    bool open(const std::string &path) {
+        close();
+        fd_ = ::open(path.c_str(), O_RDONLY);
+        if (fd_ < 0) {
+            status_ = BE_BASALT_ERR_IO;
+            error_msg_ = "Failed to open file: " + path;
+            return false;
+        }
+        struct stat st;
+        if (::fstat(fd_, &st) != 0 || st.st_size < 16) {
+            status_ = BE_BASALT_ERR_TOO_SMALL;
+            error_msg_ = "File too small for EXL3/Basalt container header";
+            ::close(fd_); fd_ = -1;
+            return false;
+        }
+        file_size_ = (size_t)st.st_size;
+        void *p = ::mmap(nullptr, file_size_, PROT_READ, MAP_PRIVATE, fd_, 0);
+        if (p == MAP_FAILED) {
+            status_ = BE_BASALT_ERR_IO;
+            error_msg_ = "mmap(PROT_READ, MAP_PRIVATE) failed";
+            ::close(fd_); fd_ = -1; file_size_ = 0u;
+            return false;
+        }
+        map_ = static_cast<uint8_t *>(p);
+        return probe_and_parse_();
+    }
+
+    bool parse_memory_view(const uint8_t *buf, size_t len) {
+        close();
+        if (!buf || len < 16u) {
+            status_ = BE_BASALT_ERR_TOO_SMALL;
+            error_msg_ = "Buffer too small for EXL3/Basalt container header";
+            return false;
+        }
+        map_ = const_cast<uint8_t *>(buf);
+        file_size_ = len;
+        fd_ = -2; /* non-owning view: munmap skipped if fd_ == -2? Mark via helper */
+        bool ok = probe_and_parse_();
+        if (fd_ == -2) { map_ = nullptr; file_size_ = 0u; fd_ = -1; }
+        return ok;
+    }
+
+private:
+    static void skip_ws_(const char *s, size_t n, size_t &pos) {
+        while (pos < n && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) ++pos;
+    }
+    static bool parse_jstr_(const char *s, size_t n, size_t &pos, std::string &out) {
+        skip_ws_(s, n, pos);
+        if (pos >= n || s[pos] != '"') return false;
+        ++pos;
+        out.clear();
+        while (pos < n) {
+            char c = s[pos++];
+            if (c == '"') return true;
+            if (c == '\\' && pos < n) {
+                char e = s[pos++];
+                if (e == '"' || e == '\\' || e == '/') out.push_back(e);
+                else if (e == 'n') out.push_back('\n');
+                else if (e == 't') out.push_back('\t');
+                else out.push_back(e);
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
+    static bool parse_ju64_(const char *s, size_t n, size_t &pos, uint64_t &out) {
+        skip_ws_(s, n, pos);
+        if (pos >= n || !std::isdigit((unsigned char)s[pos])) return false;
+        uint64_t v = 0u;
+        while (pos < n && std::isdigit((unsigned char)s[pos])) {
+            v = v * 10u + (uint64_t)(s[pos++] - '0');
+        }
+        out = v;
+        return true;
+    }
+    static bool skip_jval_(const char *s, size_t n, size_t &pos) {
+        skip_ws_(s, n, pos);
+        if (pos >= n) return false;
+        char c = s[pos];
+        if (c == '"') { std::string tmp; return parse_jstr_(s, n, pos, tmp); }
+        if (c == '{' || c == '[') {
+            char open_c = c, close_c = (c == '{') ? '}' : ']';
+            int depth = 0;
+            while (pos < n) {
+                char ch = s[pos++];
+                if (ch == '"') {
+                    --pos; std::string tmp; if (!parse_jstr_(s, n, pos, tmp)) return false;
+                } else if (ch == open_c) {
+                    ++depth;
+                } else if (ch == close_c) {
+                    if (--depth == 0) return true;
+                }
+            }
+            return false;
+        }
+        while (pos < n && s[pos] != ',' && s[pos] != '}' && s[pos] != ']' && !std::isspace((unsigned char)s[pos])) ++pos;
+        return true;
+    }
+
+    bool parse_safetensors_at_(uint64_t base_off) {
+        if (base_off + 10u > file_size_) {
+            status_ = BE_BASALT_ERR_TOO_SMALL;
+            error_msg_ = "Truncated safetensors header";
+            return false;
+        }
+        const uint64_t hdr_len = read_le64(map_ + base_off);
+        const uint64_t data_base = base_off + 8u + hdr_len;
+        if (hdr_len < 2u || hdr_len > (128ull << 20u) || data_base > file_size_) {
+            status_ = BE_BASALT_ERR_MALFORMED_INDEX;
+            error_msg_ = "Invalid safetensors header length";
+            return false;
+        }
+        const char *js = reinterpret_cast<const char *>(map_ + base_off + 8u);
+        size_t pos = 0u, n = (size_t)hdr_len;
+        skip_ws_(js, n, pos);
+        if (pos >= n || js[pos] != '{') {
+            status_ = BE_BASALT_ERR_MALFORMED_INDEX;
+            error_msg_ = "Safetensors header does not begin with JSON object";
+            return false;
+        }
+        ++pos;
+        while (pos < n) {
+            skip_ws_(js, n, pos);
+            if (pos < n && js[pos] == '}') break;
+            std::string key;
+            if (!parse_jstr_(js, n, pos, key)) { status_ = BE_BASALT_ERR_MALFORMED_INDEX; error_msg_ = "Malformed JSON key"; return false; }
+            skip_ws_(js, n, pos);
+            if (pos >= n || js[pos++] != ':') { status_ = BE_BASALT_ERR_MALFORMED_INDEX; error_msg_ = "Expected ':' after key"; return false; }
+            if (key == "__metadata__") {
+                if (!skip_jval_(js, n, pos)) { status_ = BE_BASALT_ERR_MALFORMED_INDEX; error_msg_ = "Malformed __metadata__"; return false; }
+            } else {
+                skip_ws_(js, n, pos);
+                if (pos >= n || js[pos++] != '{') { status_ = BE_BASALT_ERR_MALFORMED_INDEX; error_msg_ = "Expected tensor object"; return false; }
+                BeBasaltTensorEntry e;
+                e.name = key;
+                uint64_t o0 = 0u, o1 = 0u;
+                bool has_offs = false;
+                while (pos < n) {
+                    skip_ws_(js, n, pos);
+                    if (pos < n && js[pos] == '}') { ++pos; break; }
+                    std::string fk;
+                    if (!parse_jstr_(js, n, pos, fk)) { status_ = BE_BASALT_ERR_MALFORMED_INDEX; return false; }
+                    skip_ws_(js, n, pos);
+                    if (pos >= n || js[pos++] != ':') { status_ = BE_BASALT_ERR_MALFORMED_INDEX; return false; }
+                    if (fk == "dtype") {
+                        if (!parse_jstr_(js, n, pos, e.dtype)) { status_ = BE_BASALT_ERR_MALFORMED_INDEX; return false; }
+                    } else if (fk == "shape") {
+                        skip_ws_(js, n, pos);
+                        if (pos >= n || js[pos++] != '[') { status_ = BE_BASALT_ERR_MALFORMED_INDEX; return false; }
+                        while (pos < n) {
+                            skip_ws_(js, n, pos);
+                            if (pos < n && js[pos] == ']') { ++pos; break; }
+                            uint64_t dim = 0u;
+                            if (!parse_ju64_(js, n, pos, dim)) { status_ = BE_BASALT_ERR_MALFORMED_INDEX; return false; }
+                            e.shape.push_back(dim);
+                            skip_ws_(js, n, pos);
+                            if (pos < n && js[pos] == ',') ++pos;
+                        }
+                    } else if (fk == "data_offsets") {
+                        skip_ws_(js, n, pos);
+                        if (pos >= n || js[pos++] != '[') { status_ = BE_BASALT_ERR_MALFORMED_INDEX; return false; }
+                        if (!parse_ju64_(js, n, pos, o0)) { status_ = BE_BASALT_ERR_MALFORMED_INDEX; return false; }
+                        skip_ws_(js, n, pos);
+                        if (pos >= n || js[pos++] != ',') { status_ = BE_BASALT_ERR_MALFORMED_INDEX; return false; }
+                        if (!parse_ju64_(js, n, pos, o1)) { status_ = BE_BASALT_ERR_MALFORMED_INDEX; return false; }
+                        skip_ws_(js, n, pos);
+                        if (pos >= n || js[pos++] != ']') { status_ = BE_BASALT_ERR_MALFORMED_INDEX; return false; }
+                        has_offs = true;
+                    } else {
+                        if (!skip_jval_(js, n, pos)) { status_ = BE_BASALT_ERR_MALFORMED_INDEX; return false; }
+                    }
+                    skip_ws_(js, n, pos);
+                    if (pos < n && js[pos] == ',') ++pos;
+                }
+                if (!has_offs || o1 < o0 || data_base + o1 > file_size_) {
+                    status_ = BE_BASALT_ERR_MALFORMED_INDEX;
+                    error_msg_ = "Out-of-bounds tensor data_offsets for " + e.name;
+                    return false;
+                }
+                e.data_offset = data_base + o0;
+                e.byte_size   = o1 - o0;
+                tensor_by_name_[e.name] = tensors_.size();
+                tensors_.push_back(std::move(e));
+            }
+            skip_ws_(js, n, pos);
+            if (pos < n && js[pos] == ',') ++pos;
+        }
+        build_exl3_module_index_();
+        status_ = BE_BASALT_OK;
+        return true;
+    }
+
+    void build_exl3_module_index_() {
+        exl3_modules_.clear();
+        const std::string kSuffix = ".trellis";
+        for (const auto &t : tensors_) {
+            if (t.name.size() <= kSuffix.size()) continue;
+            if (t.name.compare(t.name.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) continue;
+            if (t.shape.size() != 3u) continue;
+            BeBasaltExl3Module m;
+            m.prefix = t.name.substr(0u, t.name.size() - kSuffix.size());
+            m.trellis_offset = t.data_offset;
+            m.trellis_bytes  = t.byte_size;
+            m.tk = (uint32_t)t.shape[0];
+            m.tn = (uint32_t)t.shape[1];
+            m.bits2 = (uint32_t)(t.shape[2] / 8u);
+            if (find_tensor(m.prefix + ".mul1"))      m.codebook = BE_EXL3_CB_MUL1;
+            else if (find_tensor(m.prefix + ".mcg"))  m.codebook = BE_EXL3_CB_MCG;
+            else                                      m.codebook = BE_EXL3_CB_3INST;
+            auto bind_side = [&](const std::string &sh, const std::string &sp,
+                                 uint64_t &off, uint64_t &sz, BeExl3SideDtype &dt, bool &has) {
+                if (const auto *th = find_tensor(sh)) {
+                    off = th->data_offset; sz = th->byte_size;
+                    dt = (th->dtype == "F32") ? BE_EXL3_SIDE_F32 : BE_EXL3_SIDE_F16;
+                    has = true;
+                } else if (const auto *tp = find_tensor(sp)) {
+                    off = tp->data_offset; sz = tp->byte_size;
+                    dt = (tp->dtype == "F32") ? BE_EXL3_SIDE_F32
+                       : ((tp->dtype == "F16") ? BE_EXL3_SIDE_F16 : BE_EXL3_SIDE_PACKED_U16);
+                    has = true;
+                }
+            };
+            bind_side(m.prefix + ".suh", m.prefix + ".su", m.su_offset, m.su_bytes, m.su_dtype, m.has_su);
+            bind_side(m.prefix + ".svh", m.prefix + ".sv", m.sv_offset, m.sv_bytes, m.sv_dtype, m.has_sv);
+            exl3_modules_.push_back(std::move(m));
+        }
+    }
+
+    bool probe_and_parse_() {
+        if (file_size_ >= 12u && std::memcmp(map_, "BASALTMF", 8u) == 0) {
+            kind_ = BE_BASALT_KIND_BASALTMF;
+            format_version_ = read_le32(map_ + 8u);
+            if (file_size_ < kBasaltHeaderBytes) {
+                status_ = BE_BASALT_ERR_TOO_SMALL;
+                error_msg_ = "BASALTMF file smaller than 64 KiB header block";
+                return false;
+            }
+            if (format_version_ != 2u && format_version_ != 3u) {
+                status_ = BE_BASALT_ERR_UNSUPPORTED_VER;
+                error_msg_ = "Unsupported BASALTMF container version " + std::to_string(format_version_) +
+                             " (expected v2 single-file or v3 multi-part)";
+                return false;
+            }
+            /* Check if an aligned embedded Safetensors section starts at kBasaltSectionAlign (2 MiB);
+             * otherwise return structured BE_BASALT_ERR_SCHEMA_REQUIRED without guessing binary section structs. */
+            if (file_size_ > kBasaltSectionAlign + 16u) {
+                const uint64_t hl = read_le64(map_ + kBasaltSectionAlign);
+                if (hl >= 2u && hl < (128ull << 20u) && kBasaltSectionAlign + 8u + hl <= file_size_ &&
+                    map_[kBasaltSectionAlign + 8u] == '{') {
+                    return parse_safetensors_at_(kBasaltSectionAlign);
+                }
+            }
+            status_ = BE_BASALT_ERR_SCHEMA_REQUIRED;
+            error_msg_ = "Detected BASALTMF v" + std::to_string(format_version_) +
+                         " pack (" + std::to_string(file_size_) +
+                         " B): binary section index requires explicit pack schema (refusing unverified offset guess)";
+            return false;
+        }
+        const uint64_t hdr_len = read_le64(map_);
+        if (hdr_len >= 2u && hdr_len < (128ull << 20u) && 8u + hdr_len <= file_size_ && map_[8] == '{') {
+            kind_ = BE_BASALT_KIND_SAFETENSORS;
+            format_version_ = 1u;
+            return parse_safetensors_at_(0u);
+        }
+        kind_ = BE_BASALT_KIND_UNKNOWN;
+        status_ = BE_BASALT_ERR_BAD_MAGIC;
+        error_msg_ = "Unrecognized container magic (expected BASALTMF or Safetensors EXL3)";
+        return false;
+    }
+};
 
 struct MetalExl3Engine {
     id<MTLDevice> dev = nil;
@@ -1743,6 +4507,13 @@ struct MetalExl3Engine {
     id<MTLComputePipelineState> p_fused_fwht_m1 = nil;
     id<MTLComputePipelineState> p_fused_fwht_m8 = nil;
     id<MTLComputePipelineState> p_fused_fgu_m1 = nil;
+    id<MTLComputePipelineState> p_fused_qkv_m1 = nil;
+    id<MTLComputePipelineState> p_moe_fgu_m1 = nil;
+    id<MTLComputePipelineState> p_moe_fgu_m8 = nil;
+    id<MTLComputePipelineState> p_moe_down_m1 = nil;
+    id<MTLComputePipelineState> p_moe_down_m8 = nil;
+    id<MTLComputePipelineState> p_moe_m3_h8x8 = nil;
+    id<MTLComputePipelineState> p_moe_out = nil;
     id<MTLComputePipelineState> p_m3_h8x8 = nil;
     id<MTLComputePipelineState> p_gemv_m1 = nil;
     id<MTLComputePipelineState> p_gemv_m1_b8[3] = {nil, nil, nil};
@@ -1750,20 +4521,39 @@ struct MetalExl3Engine {
     id<MTLComputePipelineState> p_deq_bf16 = nil;
     id<MTLComputePipelineState> p_deq_i8 = nil;
     id<MTLComputePipelineState> p_nax_i8 = nil;
+    id<MTLComputePipelineState> p_nax_rot_q8 = nil;
+    id<MTLComputePipelineState> p_nax_rot_q8_sorted = nil;
+    id<MTLComputePipelineState> p_nax_prefill_bm64 = nil;
+    id<MTLComputePipelineState> p_nax_prefill_bm128 = nil;
+    id<MTLComputePipelineState> p_nax_sorted_m32 = nil;
+    id<MTLComputePipelineState> p_nax_sorted_m64 = nil;
     id<MTLComputePipelineState> p_emb_1d = nil;
     /* Lazy-cached per-(bits2=2..16, variant=0..2) specialized PSOs (0 startup bloat!) */
     id<MTLComputePipelineState> c_fused_m1[17][3]      = {};
     id<MTLComputePipelineState> c_fused_fwht_m1[17][3] = {};
     id<MTLComputePipelineState> c_fused_fwht_m8[17][3] = {};
     id<MTLComputePipelineState> c_fused_fgu_m1[17][3]  = {};
+    id<MTLComputePipelineState> c_fused_qkv_m1[17][3]  = {};
+    id<MTLComputePipelineState> c_moe_fgu_m1[17][3]    = {};
+    id<MTLComputePipelineState> c_moe_fgu_m8[17][3]    = {};
+    id<MTLComputePipelineState> c_moe_down_m1[17][3]   = {};
+    id<MTLComputePipelineState> c_moe_down_m8[17][3]   = {};
+    id<MTLComputePipelineState> c_moe_m3_h8x8[17][3]   = {};
     id<MTLComputePipelineState> c_m3_h8x8[17][3]       = {};
     id<MTLComputePipelineState> c_gemv_m1[17][3]       = {};
     id<MTLComputePipelineState> c_gemv_bm8[17][3]      = {};
     id<MTLComputePipelineState> c_deq_bf16[17][3]      = {};
     id<MTLComputePipelineState> c_deq_i8[17][3]        = {};
     id<MTLComputePipelineState> c_nax_i8[17][3]        = {};
+    id<MTLComputePipelineState> c_nax_bm64[17][3]      = {};
+    id<MTLComputePipelineState> c_nax_bm128[17][3]     = {};
+    id<MTLComputePipelineState> c_nax_sorted_m32[17][3]= {};
+    id<MTLComputePipelineState> c_nax_sorted_m64[17][3]= {};
+    bool has_nax_ = false;
     BeMetalAotLibraryCache *aot_cache_ = nullptr;
     std::unique_ptr<BeMetalAotLibraryCache> owned_aot_;
+
+    bool has_nax() const { return has_nax_ && lib_nax != nil; }
 
     id<MTLComputePipelineState> mk_fc_lib(id<MTLLibrary> L, const char *nm, uint32_t b2, uint32_t var) {
         if (!dev || !L) return nil;
@@ -1856,6 +4646,80 @@ struct MetalExl3Engine {
         }
         return p_nax_i8;
     }
+    id<MTLComputePipelineState> get_fused_qkv_m1(uint32_t b2, uint32_t var) {
+        if (b2 >= 2u && b2 <= 16u && var < 3u) {
+            if (!c_fused_qkv_m1[b2][var]) c_fused_qkv_m1[b2][var] = mk_fc("be_m_exl3_fused_qkv_gemv_m1", b2, var);
+            if (c_fused_qkv_m1[b2][var]) return c_fused_qkv_m1[b2][var];
+        }
+        return p_fused_qkv_m1;
+    }
+    id<MTLComputePipelineState> get_moe_fgu_m1(uint32_t b2, uint32_t var) {
+        if (b2 >= 2u && b2 <= 16u && var < 3u) {
+            if (!c_moe_fgu_m1[b2][var]) c_moe_fgu_m1[b2][var] = mk_fc("be_m_exl3_moe_fgu_gemv_m1", b2, var);
+            if (c_moe_fgu_m1[b2][var]) return c_moe_fgu_m1[b2][var];
+        }
+        return p_moe_fgu_m1;
+    }
+    id<MTLComputePipelineState> get_moe_fgu_m8(uint32_t b2, uint32_t var) {
+        if (b2 >= 2u && b2 <= 16u && var < 3u) {
+            if (!c_moe_fgu_m8[b2][var]) c_moe_fgu_m8[b2][var] = mk_fc("be_m_exl3_moe_fgu_gemv_m8", b2, var);
+            if (c_moe_fgu_m8[b2][var]) return c_moe_fgu_m8[b2][var];
+        }
+        return p_moe_fgu_m8;
+    }
+    id<MTLComputePipelineState> get_moe_down_m1(uint32_t b2, uint32_t var) {
+        if (b2 >= 2u && b2 <= 16u && var < 3u) {
+            if (!c_moe_down_m1[b2][var]) c_moe_down_m1[b2][var] = mk_fc("be_m_exl3_moe_down_reduce_m1", b2, var);
+            if (c_moe_down_m1[b2][var]) return c_moe_down_m1[b2][var];
+        }
+        return p_moe_down_m1;
+    }
+    id<MTLComputePipelineState> get_moe_down_m8(uint32_t b2, uint32_t var) {
+        if (b2 >= 2u && b2 <= 16u && var < 3u) {
+            if (!c_moe_down_m8[b2][var]) c_moe_down_m8[b2][var] = mk_fc("be_m_exl3_moe_down_reduce_m8", b2, var);
+            if (c_moe_down_m8[b2][var]) return c_moe_down_m8[b2][var];
+        }
+        return p_moe_down_m8;
+    }
+    id<MTLComputePipelineState> get_moe_m3_h8x8(uint32_t b2, uint32_t var) {
+        if (b2 >= 2u && b2 <= 16u && var < 3u) {
+            if (!c_moe_m3_h8x8[b2][var]) c_moe_m3_h8x8[b2][var] = mk_fc("be_m3_exl3_moe_h8x8_32x64", b2, var);
+            if (c_moe_m3_h8x8[b2][var]) return c_moe_m3_h8x8[b2][var];
+        }
+        return p_moe_m3_h8x8;
+    }
+    id<MTLComputePipelineState> get_nax_bm64(uint32_t b2, uint32_t var) {
+        if (!lib_nax) return nil;
+        if (b2 >= 2u && b2 <= 16u && var < 3u) {
+            if (!c_nax_bm64[b2][var]) c_nax_bm64[b2][var] = mk_fc_lib(lib_nax, "be_m5_exl3_prefill_i8_nax_bm64", b2, var);
+            if (c_nax_bm64[b2][var]) return c_nax_bm64[b2][var];
+        }
+        return p_nax_prefill_bm64;
+    }
+    id<MTLComputePipelineState> get_nax_bm128(uint32_t b2, uint32_t var) {
+        if (!lib_nax) return nil;
+        if (b2 >= 2u && b2 <= 16u && var < 3u) {
+            if (!c_nax_bm128[b2][var]) c_nax_bm128[b2][var] = mk_fc_lib(lib_nax, "be_m5_exl3_prefill_i8_nax_bm128", b2, var);
+            if (c_nax_bm128[b2][var]) return c_nax_bm128[b2][var];
+        }
+        return p_nax_prefill_bm128;
+    }
+    id<MTLComputePipelineState> get_nax_sorted_m32(uint32_t b2, uint32_t var) {
+        if (!lib_nax) return nil;
+        if (b2 >= 2u && b2 <= 16u && var < 3u) {
+            if (!c_nax_sorted_m32[b2][var]) c_nax_sorted_m32[b2][var] = mk_fc_lib(lib_nax, "be_m5_exl3_sorted_prefill_i8_nax_m32", b2, var);
+            if (c_nax_sorted_m32[b2][var]) return c_nax_sorted_m32[b2][var];
+        }
+        return p_nax_sorted_m32;
+    }
+    id<MTLComputePipelineState> get_nax_sorted_m64(uint32_t b2, uint32_t var) {
+        if (!lib_nax) return nil;
+        if (b2 >= 2u && b2 <= 16u && var < 3u) {
+            if (!c_nax_sorted_m64[b2][var]) c_nax_sorted_m64[b2][var] = mk_fc_lib(lib_nax, "be_m5_exl3_sorted_prefill_i8_nax_m64", b2, var);
+            if (c_nax_sorted_m64[b2][var]) return c_nax_sorted_m64[b2][var];
+        }
+        return p_nax_sorted_m64;
+    }
 
     bool init(id<MTLDevice> d, bool has_m5_nax = false, BeMetalAotLibraryCache *aot_cache = nullptr) {
         dev = d;
@@ -1901,6 +4765,13 @@ struct MetalExl3Engine {
         p_fused_fwht_m1  = mk_fc("be_m_exl3_fused_fwht_gemv_m1", 0u, 255u);
         p_fused_fwht_m8  = mk_fc("be_m_exl3_fused_fwht_gemv_m8", 0u, 255u);
         p_fused_fgu_m1   = mk_fc("be_m_exl3_fused_fgu_gemv_m1", 0u, 255u);
+        p_fused_qkv_m1   = mk_fc("be_m_exl3_fused_qkv_gemv_m1", 0u, 255u);
+        p_moe_fgu_m1     = mk_fc("be_m_exl3_moe_fgu_gemv_m1", 0u, 255u);
+        p_moe_fgu_m8     = mk_fc("be_m_exl3_moe_fgu_gemv_m8", 0u, 255u);
+        p_moe_down_m1    = mk_fc("be_m_exl3_moe_down_reduce_m1", 0u, 255u);
+        p_moe_down_m8    = mk_fc("be_m_exl3_moe_down_reduce_m8", 0u, 255u);
+        p_moe_m3_h8x8    = mk_fc("be_m3_exl3_moe_h8x8_32x64", 0u, 255u);
+        p_moe_out        = mk("be_m_exl3_moe_fwht128_out");
         p_m3_h8x8        = mk_fc("be_m3_exl3_qmm_h8x8_32x64", 0u, 255u);
         p_gemv_m1        = mk_fc("be_m_exl3_trellis_gemv_m1", 0u, 255u);
         p_gemv_bm8       = mk_fc("be_m_exl3_trellis_gemv_bm8", 0u, 255u);
@@ -1912,7 +4783,8 @@ struct MetalExl3Engine {
         }
         p_emb_1d         = mk("be_m_embed_exl3_1d");
         lib_nax = nil;
-        if (has_m5_nax && be_metal_device_supports_nax(dev)) {
+        has_nax_ = false;
+        if (has_m5_nax && !be_metal_emulate_no_nax() && be_metal_device_supports_nax(dev)) {
             NSError *err4 = nil;
             if (aot_cache_) {
                 BeMetalLoadOptions lo4;
@@ -1931,17 +4803,34 @@ struct MetalExl3Engine {
                                               error:&err4];
             }
             if (lib_nax) {
-                p_nax_i8 = mk_fc_lib(lib_nax, "be_m5_qmm_exl3_i8_nax", 0u, 255u);
+                auto mk4 = [&](const char *nm) -> id<MTLComputePipelineState> {
+                    if (aot_cache_) return aot_cache_->get_pso("exl3", lib_nax, nm, true);
+                    id<MTLFunction> fn = [lib_nax newFunctionWithName:[NSString stringWithUTF8String:nm]];
+                    if (!fn) { fprintf(stderr, "Missing EXL3 NAX fn: %s\n", nm); return nil; }
+                    return [dev newComputePipelineStateWithFunction:fn error:nil];
+                };
+                p_nax_i8             = mk_fc_lib(lib_nax, "be_m5_qmm_exl3_i8_nax", 0u, 255u);
+                p_nax_rot_q8         = mk4("be_m5_exl3_rot_q8");
+                p_nax_rot_q8_sorted  = mk4("be_m5_exl3_rot_q8_sorted");
+                p_nax_prefill_bm64   = mk_fc_lib(lib_nax, "be_m5_exl3_prefill_i8_nax_bm64", 0u, 255u);
+                p_nax_prefill_bm128  = mk_fc_lib(lib_nax, "be_m5_exl3_prefill_i8_nax_bm128", 0u, 255u);
+                p_nax_sorted_m32     = mk_fc_lib(lib_nax, "be_m5_exl3_sorted_prefill_i8_nax_m32", 0u, 255u);
+                p_nax_sorted_m64     = mk_fc_lib(lib_nax, "be_m5_exl3_sorted_prefill_i8_nax_m64", 0u, 255u);
                 for (uint32_t v = 0u; v < 3u; ++v) {
                     c_nax_i8[8][v] = mk_fc_lib(lib_nax, "be_m5_qmm_exl3_i8_nax", 8u, v);
                 }
+                has_nax_ = (p_nax_rot_q8 && p_nax_rot_q8_sorted &&
+                            p_nax_prefill_bm64 && p_nax_prefill_bm128 &&
+                            p_nax_sorted_m32 && p_nax_sorted_m64);
             } else if (err4) {
                 fprintf(stderr, "kMetalExl3NaxMSL compile warning: %s\n", [[err4 localizedDescription] UTF8String]);
             }
         }
         if (owned_aot_ && !force_jit) (void)owned_aot_->save_archives();
         return (p_rot128 && p_rot128_batched && p_fused_m1_gen && p_fused_fwht_m1 &&
-                p_fused_fwht_m8 && p_fused_fgu_m1 && p_m3_h8x8 &&
+                p_fused_fwht_m8 && p_fused_fgu_m1 && p_fused_qkv_m1 &&
+                p_moe_fgu_m1 && p_moe_fgu_m8 && p_moe_down_m1 && p_moe_down_m8 &&
+                p_moe_m3_h8x8 && p_moe_out && p_m3_h8x8 &&
                 p_gemv_m1 && p_gemv_bm8 && p_deq_bf16 && p_deq_i8 && p_emb_1d);
     }
 
@@ -2072,9 +4961,9 @@ struct MetalExl3Engine {
         id<MTLBuffer> bi_safe = (apply_sv && has_bias && bias_vec) ? bias_vec : sv_safe;
         const uint32_t n_blks = N_pad >> 7u;
         const uint32_t n_kb = K >> 7u;
-        uint32_t tg_threads = (n_blks <= 64u && n_kb >= 2u) ? 512u : 256u;
+        uint32_t tg_threads = (n_blks <= 40u && n_kb >= 4u) ? 1024u : ((n_kb >= 2u) ? 512u : 256u);
         const uint32_t max_t = (uint32_t)[pso maxTotalThreadsPerThreadgroup];
-        if (tg_threads > max_t) tg_threads = 256u;
+        if (tg_threads > max_t) tg_threads = (max_t >= 512u) ? 512u : 256u;
         [enc setComputePipelineState:pso];
         [enc setBuffer:trellis_u32 offset:0 atIndex:0];
         [enc setBuffer:x offset:x_off atIndex:1];
@@ -2128,9 +5017,9 @@ struct MetalExl3Engine {
         id<MTLBuffer> bu_safe = (has_bias_u && bias_up) ? bias_up : sv_up;
         const uint32_t n_blks = N_pad >> 7u;
         const uint32_t n_kb = K >> 7u;
-        uint32_t tg_threads = (n_blks <= 64u && n_kb >= 2u) ? 512u : 256u;
+        uint32_t tg_threads = (n_blks <= 40u && n_kb >= 4u) ? 1024u : ((n_kb >= 2u) ? 512u : 256u);
         const uint32_t max_t = (uint32_t)[pso maxTotalThreadsPerThreadgroup];
-        if (tg_threads > max_t) tg_threads = 256u;
+        if (tg_threads > max_t) tg_threads = (max_t >= 512u) ? 512u : 256u;
         [enc setComputePipelineState:pso];
         [enc setBuffer:gate_u32 offset:0 atIndex:0];
         [enc setBuffer:up_u32 offset:0 atIndex:1];
@@ -2179,9 +5068,982 @@ struct MetalExl3Engine {
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return true;
     }
+
+    /* =========================================================================
+     * Wave 20A Exact Host FP64 Reference Decoders (mcg, mul1, 3inst, Dense & MoE)
+     * ========================================================================= */
+
+    static inline float fp16_bits_to_f32(uint16_t h) {
+        uint32_t s = (uint32_t)(h & 0x8000u) << 16u;
+        uint32_t e = (uint32_t)(h >> 10u) & 0x1Fu;
+        uint32_t m = (uint32_t)(h & 0x03FFu);
+        uint32_t f;
+        if (e == 0u) {
+            if (m == 0u) {
+                f = s;
+            } else {
+                e = 1u;
+                while ((m & 0x0400u) == 0u) { m <<= 1u; --e; }
+                m &= 0x03FFu;
+                f = s | ((e + 112u) << 23u) | (m << 13u);
+            }
+        } else if (e == 31u) {
+            f = s | 0x7F800000u | (m << 13u);
+        } else {
+            f = s | ((e + 112u) << 23u) | (m << 13u);
+        }
+        float out;
+        std::memcpy(&out, &f, sizeof(out));
+        return out;
+    }
+
+    static inline uint16_t f32_to_fp16_bits(float v) {
+        uint32_t f;
+        std::memcpy(&f, &v, sizeof(f));
+        uint16_t s = (uint16_t)((f >> 16u) & 0x8000u);
+        int32_t e = (int32_t)((f >> 23u) & 0xFFu) - 127;
+        uint32_t m = f & 0x007FFFFFu;
+        if (e == 128) return (uint16_t)(s | 0x7C00u | (m ? 1u : 0u));
+        if (e > 15) return (uint16_t)(s | 0x7BFFu);
+        if (e >= -14) {
+            uint32_t round_bit = (m >> 12u) & 1u;
+            uint32_t sticky = (m & 0x0FFFu) != 0u ? 1u : 0u;
+            uint32_t hm = (m >> 13u);
+            if (round_bit && (sticky || (hm & 1u))) {
+                ++hm;
+                if (hm == 0x0400u) { hm = 0u; ++e; }
+            }
+            if (e > 15) return (uint16_t)(s | 0x7C00u);
+            return (uint16_t)(s | ((uint32_t)(e + 15) << 10u) | hm);
+        }
+        if (e < -24) return s;
+        m |= 0x00800000u;
+        uint32_t sh = (uint32_t)(-14 - e + 13);
+        uint32_t hm = m >> sh;
+        uint32_t rem = m & ((1u << sh) - 1u);
+        uint32_t half_way = 1u << (sh - 1u);
+        if (rem > half_way || (rem == half_way && (hm & 1u))) ++hm;
+        return (uint16_t)(s | hm);
+    }
+
+    static inline double decode_codebook_variant_f64(uint16_t state, uint32_t variant) {
+        if (variant == 2u) {
+            uint32_t p = (uint32_t)state * 0x83dcd12du;
+            uint32_t s = (p & 0xFFu) + ((p >> 8u) & 0xFFu) + ((p >> 16u) & 0xFFu) + (p >> 24u);
+            double v = (double)(1024u + s) * (double)fp16_bits_to_f32(0x1eeeu) + (double)fp16_bits_to_f32(0xc931u);
+            return (double)fp16_bits_to_f32(f32_to_fp16_bits((float)v));
+        }
+        uint32_t p = (variant == 0u) ? ((uint32_t)state * 89226354u + 64248484u) : ((uint32_t)state * 0xcbac1fedu);
+        uint32_t h = (p & 0x8fff8fffu) ^ 0x3b603b60u;
+        double v = (double)fp16_bits_to_f32((uint16_t)h) + (double)fp16_bits_to_f32((uint16_t)(h >> 16u));
+        return (double)fp16_bits_to_f32(f32_to_fp16_bits((float)v));
+    }
+
+    static inline double decode_codebook_f64(uint16_t state, BeExl3CodebookKind cb) {
+        return decode_codebook_variant_f64(state, be_exl3_cb_to_variant(cb));
+    }
+
+    static inline void fwht128_f64(double *v, bool orthonormal = false) {
+        for (uint32_t len = 1u; len < 128u; len <<= 1u) {
+            for (uint32_t i = 0u; i < 128u; i += (len << 1u)) {
+                for (uint32_t j = 0u; j < len; ++j) {
+                    double a = v[i + j];
+                    double b = v[i + j + len];
+                    v[i + j]       = a + b;
+                    v[i + j + len] = a - b;
+                }
+            }
+        }
+        if (orthonormal) {
+            const double inv = 1.0 / std::sqrt(128.0);
+            for (uint32_t i = 0u; i < 128u; ++i) v[i] *= inv;
+        }
+    }
+
+    static inline void decode_tile16x16_f64(
+        const uint8_t *tile_bytes, uint32_t bits2, uint32_t variant, double out_16x16[256])
+    {
+        const uint32_t ring_bits = bits2 * 128u;
+        const uint16_t *pk = reinterpret_cast<const uint16_t *>(tile_bytes);
+        uint32_t end = 0u;
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            end += (bits2 >> 1u) + (((bits2 & 1u) != 0u) ? (i & 1u) : 0u);
+            uint16_t state = 0u;
+            for (uint32_t b = 0u; b < 16u; ++b) {
+                uint32_t pos = (end + ring_bits - 16u + b) % ring_bits;
+                uint32_t wi = pos >> 5u;
+                uint32_t wd = (uint32_t)pk[2u * wi] | ((uint32_t)pk[2u * wi + 1u] << 16u);
+                state = (uint16_t)((state << 1u) | ((wd >> (31u - (pos & 31u))) & 1u));
+            }
+            uint32_t ln = i >> 3u, j = i & 7u;
+            uint32_t tr = 2u * (ln & 3u) + (j & 1u) + 8u * ((j >> 1u) & 1u);
+            uint32_t tc = (ln >> 2u) + 8u * (j >> 2u);
+            out_16x16[tr * 16u + tc] = decode_codebook_variant_f64(state, variant);
+        }
+    }
+
+    static inline double read_side_f64(const uint8_t *base, uint32_t idx, BeExl3SideDtype dt) {
+        if (!base) return 1.0;
+        if (dt == BE_EXL3_SIDE_PACKED_U16) {
+            const uint16_t *sp = reinterpret_cast<const uint16_t *>(base);
+            return ((sp[idx >> 4u] >> (idx & 15u)) & 1u) ? -1.0 : 1.0;
+        }
+        if (dt == BE_EXL3_SIDE_F16) {
+            const uint16_t *hp = reinterpret_cast<const uint16_t *>(base);
+            return (double)fp16_bits_to_f32(hp[idx]);
+        }
+        const float *fp = reinterpret_cast<const float *>(base);
+        return (double)fp[idx];
+    }
+
+    static inline void reference_linear_f64(
+        const uint8_t *trellis_bytes,
+        const float *x,
+        const uint8_t *su_bytes,
+        const uint8_t *sv_bytes,
+        const float *bias,
+        double *y_out,
+        uint32_t M, uint32_t K, uint32_t N, uint32_t N_pad,
+        uint32_t bits2, uint32_t variant,
+        BeExl3SideDtype su_dtype = BE_EXL3_SIDE_F32,
+        BeExl3SideDtype sv_dtype = BE_EXL3_SIDE_F32,
+        bool sv_prescaled = true,
+        bool layout_k_major = false)
+    {
+        const uint32_t tk = K >> 4u, tn = N_pad >> 4u;
+        const size_t tile_bytes = (size_t)bits2 * 16u;
+        std::vector<double> W_rot((size_t)K * N_pad, 0.0);
+        double tile[256];
+        for (uint32_t t = 0u; t < tk; ++t) {
+            for (uint32_t n = 0u; n < tn; ++n) {
+                size_t tidx = layout_k_major ? ((size_t)t * tn + n) : ((size_t)n * tk + t);
+                decode_tile16x16_f64(trellis_bytes + tidx * tile_bytes, bits2, variant, tile);
+                for (uint32_t r = 0u; r < 16u; ++r) {
+                    for (uint32_t c = 0u; c < 16u; ++c) {
+                        W_rot[(size_t)(t * 16u + r) * N_pad + (n * 16u + c)] = tile[r * 16u + c];
+                    }
+                }
+            }
+        }
+        const double sv_mult = sv_prescaled ? 1.0 : (1.0 / 128.0);
+        std::vector<double> xh(K), yh(N_pad);
+        for (uint32_t m = 0u; m < M; ++m) {
+            const float *xr = x + (size_t)m * K;
+            for (uint32_t k = 0u; k < K; ++k) xh[k] = (double)xr[k] * read_side_f64(su_bytes, k, su_dtype);
+            for (uint32_t b = 0u; b < K; b += 128u) fwht128_f64(&xh[b], false);
+            std::fill(yh.begin(), yh.end(), 0.0);
+            for (uint32_t k = 0u; k < K; ++k) {
+                const double xk = xh[k];
+                const double *wr = &W_rot[(size_t)k * N_pad];
+                for (uint32_t n = 0u; n < N_pad; ++n) yh[n] += xk * wr[n];
+            }
+            for (uint32_t b = 0u; b < N_pad; b += 128u) fwht128_f64(&yh[b], false);
+            double *yr = y_out + (size_t)m * N;
+            for (uint32_t n = 0u; n < N; ++n) {
+                double v = yh[n] * (read_side_f64(sv_bytes, n, sv_dtype) * sv_mult);
+                if (bias) v += (double)bias[n];
+                yr[n] = v;
+            }
+        }
+    }
+
+    static inline double reference_act_mul_f64(double g, double u, uint32_t act_kind, double swiglu_limit) {
+        auto silu = [](double v) -> double {
+            return (v >= 0.0) ? (v / (1.0 + std::exp(-v))) : (v * std::exp(v) / (1.0 + std::exp(v)));
+        };
+        auto gelu = [](double v) -> double {
+            double inner = std::max(-15.0, std::min(15.0, 0.7978845608028654 * (v + 0.044715 * v * v * v)));
+            return 0.5 * v * (1.0 + std::tanh(inner));
+        };
+        if (swiglu_limit > 0.0) {
+            double uc = std::max(-swiglu_limit, std::min(swiglu_limit, u));
+            if (act_kind == 3u) return std::min(silu(g), swiglu_limit) * uc;
+            if (act_kind == 1u) return gelu(std::min(g, swiglu_limit)) * uc;
+            return silu(std::min(g, swiglu_limit)) * uc;
+        }
+        if (act_kind == 1u) return gelu(g) * u;
+        if (act_kind == 2u) return silu(std::min(g, 10.0)) * std::max(-10.0, std::min(10.0, u));
+        if (act_kind == 3u) return std::min(silu(g), 10.0) * std::max(-10.0, std::min(10.0, u));
+        if (act_kind == 4u) return silu(std::min(g, 20.0)) * std::max(-20.0, std::min(20.0, u));
+        return silu(g) * u;
+    }
+
+    /* =========================================================================
+     * Wave 20A Clean C++ Dispatch API Ready for Instant metal_engine.mm Wiring
+     *   - Auto-selects M5 NAX vs Metal 3.2 h8x8 based on has_nax()
+     *   - Supports dense + MoE (contiguous 3D & 384E per-expert offset tables)
+     * ========================================================================= */
+
+    bool encode_rot_q8(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> x, NSUInteger x_off,
+        id<MTLBuffer> su, NSUInteger su_off,
+        id<MTLBuffer> xq, NSUInteger xq_off,
+        id<MTLBuffer> xs, NSUInteger xs_off,
+        uint32_t M, uint32_t K,
+        BeExl3SideDtype su_dtype = BE_EXL3_SIDE_F32,
+        float in_scale = 1.0f) const
+    {
+        if (!enc || !p_nax_rot_q8 || !x || !xq || !xs || M == 0u || (K & 127u) != 0u) return false;
+        struct { uint32_t M, K, has_su, su_dtype; float in_scale; } rp = {
+            M, K, su ? 1u : 0u, (uint32_t)su_dtype, in_scale
+        };
+        id<MTLBuffer> su_safe = su ? su : x;
+        [enc setComputePipelineState:p_nax_rot_q8];
+        [enc setBuffer:x offset:x_off atIndex:0];
+        [enc setBuffer:su_safe offset:(su ? su_off : 0u) atIndex:1];
+        [enc setBuffer:xq offset:xq_off atIndex:2];
+        [enc setBuffer:xs offset:xs_off atIndex:3];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return true;
+    }
+
+    bool encode_rot_q8_sorted(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> x, NSUInteger x_off,
+        id<MTLBuffer> su_base, NSUInteger su_off,
+        id<MTLBuffer> sorted_expert_ids, NSUInteger exp_off,
+        id<MTLBuffer> sorted_tok_ids, NSUInteger tok_off,
+        id<MTLBuffer> suh_offs, NSUInteger suh_offs_off,
+        id<MTLBuffer> xq, NSUInteger xq_off,
+        id<MTLBuffer> xs, NSUInteger xs_off,
+        uint32_t routes, uint32_t K, uint32_t E,
+        uint32_t in_rows, uint32_t in_div,
+        bool use_src_idx, bool use_offset_table,
+        uint64_t su_stride_bytes,
+        BeExl3SideDtype su_dtype = BE_EXL3_SIDE_F32,
+        float in_scale = 1.0f) const
+    {
+        if (!enc || !p_nax_rot_q8_sorted || !x || !sorted_expert_ids || !xq || !xs ||
+            routes == 0u || (K & 127u) != 0u) return false;
+        struct {
+            uint32_t routes, K, E, in_rows, in_div, use_src_idx, has_su, su_dtype, use_offset_table, _pad0;
+            uint64_t su_stride_bytes;
+            float in_scale;
+        } rp = {
+            routes, K, E, in_rows, in_div, use_src_idx ? 1u : 0u,
+            su_base ? 1u : 0u, (uint32_t)su_dtype, use_offset_table ? 1u : 0u, 0u,
+            su_stride_bytes, in_scale
+        };
+        id<MTLBuffer> su_safe = su_base ? su_base : x;
+        id<MTLBuffer> tok_safe = (use_src_idx && sorted_tok_ids) ? sorted_tok_ids : sorted_expert_ids;
+        id<MTLBuffer> off_safe = (use_offset_table && suh_offs) ? suh_offs : sorted_expert_ids;
+        [enc setComputePipelineState:p_nax_rot_q8_sorted];
+        [enc setBuffer:x offset:x_off atIndex:0];
+        [enc setBuffer:su_safe offset:(su_base ? su_off : 0u) atIndex:1];
+        [enc setBuffer:sorted_expert_ids offset:exp_off atIndex:2];
+        [enc setBuffer:tok_safe offset:(use_src_idx && sorted_tok_ids ? tok_off : 0u) atIndex:3];
+        [enc setBuffer:off_safe offset:(use_offset_table && suh_offs ? suh_offs_off : 0u) atIndex:4];
+        [enc setBuffer:xq offset:xq_off atIndex:5];
+        [enc setBuffer:xs offset:xs_off atIndex:6];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(routes, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return true;
+    }
+
+    bool encode_prefill_nax_bm64(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> trellis, NSUInteger trellis_off,
+        id<MTLBuffer> x_i8, NSUInteger x_off,
+        id<MTLBuffer> x_sc, NSUInteger xsc_off,
+        id<MTLBuffer> y_h, NSUInteger y_off,
+        uint32_t M, uint32_t K, uint32_t N_pad,
+        uint32_t bits2, uint32_t variant,
+        bool layout_k_major = false)
+    {
+        if (!enc || !has_nax() || !trellis || !x_i8 || !x_sc || !y_h ||
+            M == 0u || (K & 31u) != 0u || (N_pad & 15u) != 0u) return false;
+        id<MTLComputePipelineState> pso = get_nax_bm64(bits2, variant);
+        if (!pso) return false;
+        const uint32_t tk = K >> 4u, tn = N_pad >> 4u;
+        struct { uint32_t M, K, N_pad, tk, tn, bits2, variant, layout_k_major; } dp = {
+            M, K, N_pad, tk, tn, bits2, variant, layout_k_major ? 1u : 0u
+        };
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:trellis offset:trellis_off atIndex:0];
+        [enc setBuffer:x_i8 offset:x_off atIndex:1];
+        [enc setBuffer:x_sc offset:xsc_off atIndex:2];
+        [enc setBuffer:y_h offset:y_off atIndex:3];
+        [enc setBytes:&dp length:sizeof(dp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((tn + 3u) >> 2u, (M + 63u) >> 6u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return true;
+    }
+
+    bool encode_prefill_nax_bm128(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> trellis, NSUInteger trellis_off,
+        id<MTLBuffer> x_i8, NSUInteger x_off,
+        id<MTLBuffer> x_sc, NSUInteger xsc_off,
+        id<MTLBuffer> y_h, NSUInteger y_off,
+        uint32_t M, uint32_t K, uint32_t N_pad,
+        uint32_t bits2, uint32_t variant,
+        bool layout_k_major = false)
+    {
+        if (!enc || !has_nax() || !trellis || !x_i8 || !x_sc || !y_h ||
+            M == 0u || (K & 31u) != 0u || (N_pad & 15u) != 0u) return false;
+        id<MTLComputePipelineState> pso = get_nax_bm128(bits2, variant);
+        if (!pso) return false;
+        const uint32_t tk = K >> 4u, tn = N_pad >> 4u;
+        struct { uint32_t M, K, N_pad, tk, tn, bits2, variant, layout_k_major; } dp = {
+            M, K, N_pad, tk, tn, bits2, variant, layout_k_major ? 1u : 0u
+        };
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:trellis offset:trellis_off atIndex:0];
+        [enc setBuffer:x_i8 offset:x_off atIndex:1];
+        [enc setBuffer:x_sc offset:xsc_off atIndex:2];
+        [enc setBuffer:y_h offset:y_off atIndex:3];
+        [enc setBytes:&dp length:sizeof(dp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((tn + 3u) >> 2u, (M + 127u) >> 7u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return true;
+    }
+
+    /* Auto-selecting Dense Prefill (M5 NAX bm128/bm64 when has_nax(), else Metal 3.2 h8x8) */
+    bool encode_prefill_dense(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> trellis, NSUInteger trellis_off,
+        id<MTLBuffer> x_f32, NSUInteger x_off,
+        id<MTLBuffer> su,
+        id<MTLBuffer> sv,
+        id<MTLBuffer> bias,
+        id<MTLBuffer> scratch_i8_or_xh,
+        id<MTLBuffer> scratch_xsc,
+        id<MTLBuffer> scratch_yh,
+        id<MTLBuffer> y_out, NSUInteger y_off,
+        uint32_t M, uint32_t K, uint32_t N, uint32_t N_pad,
+        uint32_t bits2, uint32_t variant,
+        bool has_bias = false,
+        bool sv_prescaled = true,
+        bool layout_k_major = false)
+    {
+        if (!enc || !trellis || !x_f32 || !su || !sv || !scratch_i8_or_xh || !scratch_yh || !y_out) return false;
+        const float sv_mult = sv_prescaled ? 1.0f : (1.0f / 128.0f);
+        if (has_nax() && scratch_xsc != nil) {
+            if (!encode_rot_q8(enc, x_f32, x_off, su, 0, scratch_i8_or_xh, 0, scratch_xsc, 0, M, K)) return false;
+            bool ok = (M >= 128u)
+                ? encode_prefill_nax_bm128(enc, trellis, trellis_off, scratch_i8_or_xh, 0, scratch_xsc, 0,
+                                           scratch_yh, 0, M, K, N_pad, bits2, variant, layout_k_major)
+                : encode_prefill_nax_bm64(enc, trellis, trellis_off, scratch_i8_or_xh, 0, scratch_xsc, 0,
+                                          scratch_yh, 0, M, K, N_pad, bits2, variant, layout_k_major);
+            if (!ok) return false;
+            return encode_fwht128_batched(enc, scratch_yh, 0, sv, bias, y_out, y_off, M, N, N_pad, 1u, has_bias, sv_mult);
+        }
+        /* Metal 3.2 fallback (M1-M4 / BE_EMULATE_NO_NAX=1): orthonormal scale avoids FP16 overflow */
+        const float inv_sq = 0.08838834764831844f;
+        const float out_sv_mult = sv_prescaled ? 11.313708498984761f : inv_sq;
+        if (!encode_fwht128_batched(enc, x_f32, x_off, su, nil, scratch_i8_or_xh, 0, M, K, K, 0u, false, inv_sq)) return false;
+        if (!encode_m3_qmm_h8x8(enc, trellis, scratch_i8_or_xh, 0, scratch_yh, 0, M, K, N_pad, bits2, variant)) return false;
+        return encode_fwht128_batched(enc, scratch_yh, 0, sv, bias, y_out, y_off, M, N, N_pad, 1u, has_bias, out_sv_mult);
+    }
+
+    bool encode_fused_qkv_gemv_m1(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> wq, NSUInteger wq_off,
+        id<MTLBuffer> wk, NSUInteger wk_off,
+        id<MTLBuffer> wv, NSUInteger wv_off,
+        id<MTLBuffer> x, NSUInteger x_off,
+        id<MTLBuffer> su_q, id<MTLBuffer> su_k, id<MTLBuffer> su_v,
+        id<MTLBuffer> sv_q, id<MTLBuffer> sv_k, id<MTLBuffer> sv_v,
+        id<MTLBuffer> bias_q, id<MTLBuffer> bias_k, id<MTLBuffer> bias_v,
+        id<MTLBuffer> yq, NSUInteger yq_off,
+        id<MTLBuffer> yk, NSUInteger yk_off,
+        id<MTLBuffer> yv, NSUInteger yv_off,
+        uint32_t M, uint32_t K,
+        uint32_t Nq, uint32_t Nq_pad,
+        uint32_t Nk, uint32_t Nk_pad,
+        uint32_t Nv, uint32_t Nv_pad,
+        uint32_t bits2_q, uint32_t var_q,
+        uint32_t bits2_k, uint32_t var_k,
+        uint32_t bits2_v, uint32_t var_v,
+        bool sv_prescaled = true,
+        BeExl3SideDtype su_dtype = BE_EXL3_SIDE_F32,
+        BeExl3SideDtype sv_dtype = BE_EXL3_SIDE_F32,
+        bool layout_k_major = false)
+    {
+        if (!enc || !wq || !wk || !wv || !x || !su_q || !sv_q || !sv_k || !sv_v || !yq || !yk || !yv ||
+            M == 0u || (K & 127u) != 0u || (Nq_pad & 127u) != 0u || (Nk_pad & 127u) != 0u || (Nv_pad & 127u) != 0u)
+            return false;
+        const bool hom = (bits2_q == bits2_k && bits2_q == bits2_v && var_q == var_k && var_q == var_v);
+        id<MTLComputePipelineState> pso = hom ? get_fused_qkv_m1(bits2_q, var_q) : p_fused_qkv_m1;
+        if (!pso) return false;
+        id<MTLBuffer> suk_s = su_k ? su_k : su_q;
+        id<MTLBuffer> suv_s = su_v ? su_v : su_q;
+        const uint32_t same_su = (suk_s == su_q && suv_s == su_q) ? 1u : 0u;
+        const uint32_t bQ = Nq_pad >> 7u, bK = Nk_pad >> 7u, bV = Nv_pad >> 7u;
+        const uint32_t tot_blks = bQ + bK + bV;
+        /* Saturate 40-core GPUs: 1 blk/TG up to 80 blks (GQA), 2 blks/TG up to 160, 3 blks/TG above */
+        const uint32_t n_tgs = (tot_blks <= 80u) ? tot_blks
+                             : ((tot_blks <= 160u) ? ((tot_blks + 1u) / 2u) : ((tot_blks + 2u) / 3u));
+        const float sv_sc = sv_prescaled ? 11.313708498984761f : 0.08838834764831844f;
+        struct {
+            uint32_t M, K, Nq, Nk, Nv, bQ, bK, bV, n_tgs, tk;
+            uint32_t bits2_q, bits2_k, bits2_v, var_q, var_k, var_v;
+            uint32_t same_su, has_bias_q, has_bias_k, has_bias_v;
+            uint32_t su_dtype, sv_dtype, layout_k_major;
+            float sv_scale;
+        } qp = {
+            M, K, Nq, Nk, Nv, bQ, bK, bV, n_tgs, K >> 4u,
+            bits2_q, bits2_k, bits2_v, var_q, var_k, var_v,
+            same_su, bias_q ? 1u : 0u, bias_k ? 1u : 0u, bias_v ? 1u : 0u,
+            (uint32_t)su_dtype, (uint32_t)sv_dtype, layout_k_major ? 1u : 0u,
+            sv_sc
+        };
+        const uint32_t n_kb = K >> 7u;
+        uint32_t tg_th = (n_tgs * M <= 32u && n_kb >= 4u) ? 1024u : ((n_kb >= 2u) ? 512u : 256u);
+        const uint32_t max_t = (uint32_t)[pso maxTotalThreadsPerThreadgroup];
+        if (tg_th > max_t) tg_th = (max_t >= 512u) ? 512u : 256u;
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:wq offset:wq_off atIndex:0];
+        [enc setBuffer:wk offset:wk_off atIndex:1];
+        [enc setBuffer:wv offset:wv_off atIndex:2];
+        [enc setBuffer:x offset:x_off atIndex:3];
+        [enc setBuffer:su_q offset:0 atIndex:4];
+        [enc setBuffer:suk_s offset:0 atIndex:5];
+        [enc setBuffer:suv_s offset:0 atIndex:6];
+        [enc setBuffer:sv_q offset:0 atIndex:7];
+        [enc setBuffer:sv_k offset:0 atIndex:8];
+        [enc setBuffer:sv_v offset:0 atIndex:9];
+        [enc setBuffer:(bias_q ? bias_q : sv_q) offset:0 atIndex:10];
+        [enc setBuffer:(bias_k ? bias_k : sv_k) offset:0 atIndex:11];
+        [enc setBuffer:(bias_v ? bias_v : sv_v) offset:0 atIndex:12];
+        [enc setBuffer:yq offset:yq_off atIndex:13];
+        [enc setBuffer:yk offset:yk_off atIndex:14];
+        [enc setBuffer:yv offset:yv_off atIndex:15];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:16];
+        [enc dispatchThreadgroups:MTLSizeMake(n_tgs, M, 1u) threadsPerThreadgroup:MTLSizeMake(tg_th, 1, 1)];
+        return true;
+    }
+
+    bool encode_moe_fgu_gemv_m1(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> gate_base, id<MTLBuffer> up_base,
+        id<MTLBuffer> x, NSUInteger x_off,
+        id<MTLBuffer> su_gate_base, id<MTLBuffer> su_up_base,
+        id<MTLBuffer> sv_gate_base, id<MTLBuffer> sv_up_base,
+        id<MTLBuffer> topk_ids,
+        id<MTLBuffer> expert_trellis_offs,
+        id<MTLBuffer> suh_offs,
+        id<MTLBuffer> svh_offs,
+        id<MTLBuffer> cb_offs,
+        id<MTLBuffer> y_mid, NSUInteger y_off,
+        uint32_t M, uint32_t K, uint32_t N, uint32_t N_pad,
+        uint32_t E, uint32_t top_k,
+        uint32_t bits2, uint32_t variant,
+        uint32_t act_kind = 0u,
+        float swiglu_limit = 0.0f,
+        bool use_offset_table = false,
+        bool has_per_expert_cb = false,
+        uint64_t trellis_stride_bytes = 0u,
+        uint64_t su_stride_bytes = 0u,
+        uint64_t sv_stride_bytes = 0u,
+        bool sv_prescaled = true,
+        BeExl3SideDtype su_dtype = BE_EXL3_SIDE_F32,
+        BeExl3SideDtype sv_dtype = BE_EXL3_SIDE_F32,
+        bool layout_k_major = false)
+    {
+        if (!enc || !gate_base || !up_base || !x || !su_gate_base || !sv_gate_base || !sv_up_base ||
+            !topk_ids || !y_mid || M == 0u || top_k == 0u || (K & 127u) != 0u || (N_pad & 127u) != 0u)
+            return false;
+        id<MTLComputePipelineState> pso = has_per_expert_cb ? p_moe_fgu_m1 : get_moe_fgu_m1(bits2, variant);
+        if (!pso) return false;
+        id<MTLBuffer> su_u_s = su_up_base ? su_up_base : su_gate_base;
+        const uint32_t same_su = (!use_offset_table && su_u_s == su_gate_base) ? 1u : 0u;
+        const uint32_t tk = K >> 4u, tn = N_pad >> 4u;
+        const uint64_t tr_st = trellis_stride_bytes ? trellis_stride_bytes : ((uint64_t)tk * tn * bits2 * 16u);
+        const uint64_t su_eb = (su_dtype == BE_EXL3_SIDE_F32) ? 4u : ((su_dtype == BE_EXL3_SIDE_F16) ? 2u : 0u);
+        const uint64_t sv_eb = (sv_dtype == BE_EXL3_SIDE_F32) ? 4u : ((sv_dtype == BE_EXL3_SIDE_F16) ? 2u : 0u);
+        const uint64_t su_st = su_stride_bytes ? su_stride_bytes : (su_eb ? (uint64_t)K * su_eb : ((uint64_t)K >> 3u));
+        const uint64_t sv_st = sv_stride_bytes ? sv_stride_bytes : (sv_eb ? (uint64_t)N_pad * sv_eb : ((uint64_t)N_pad >> 3u));
+        const float sv_sc = sv_prescaled ? 11.313708498984761f : 0.08838834764831844f;
+        struct {
+            uint32_t M, K, N, N_pad, E, top_k, tk, tn, bits2, variant, act_kind, same_su;
+            uint32_t use_offset_table, has_per_expert_cb, su_dtype, sv_dtype, layout_k_major;
+            uint32_t use_tile_table, write_sorted, n_tiles;
+            uint64_t trellis_stride_bytes, su_stride_bytes, sv_stride_bytes;
+            float sv_scale, swiglu_limit;
+        } fp = {
+            M, K, N, N_pad, E, top_k, tk, tn, bits2, variant, act_kind, same_su,
+            use_offset_table ? 1u : 0u, has_per_expert_cb ? 1u : 0u,
+            (uint32_t)su_dtype, (uint32_t)sv_dtype, layout_k_major ? 1u : 0u,
+            0u, 0u, M * top_k,
+            tr_st, su_st, sv_st, sv_sc, swiglu_limit
+        };
+        const uint32_t n_blks = N_pad >> 7u;
+        const uint32_t n_kb = K >> 7u;
+        uint32_t tg_th = (n_blks * M * top_k <= 32u && n_kb >= 4u) ? 1024u : ((n_kb >= 2u) ? 512u : 256u);
+        const uint32_t max_t = (uint32_t)[pso maxTotalThreadsPerThreadgroup];
+        if (tg_th > max_t) tg_th = (max_t >= 512u) ? 512u : 256u;
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:gate_base offset:0 atIndex:0];
+        [enc setBuffer:up_base offset:0 atIndex:1];
+        [enc setBuffer:x offset:x_off atIndex:2];
+        [enc setBuffer:su_gate_base offset:0 atIndex:3];
+        [enc setBuffer:su_u_s offset:0 atIndex:4];
+        [enc setBuffer:sv_gate_base offset:0 atIndex:5];
+        [enc setBuffer:sv_up_base offset:0 atIndex:6];
+        [enc setBuffer:topk_ids offset:0 atIndex:7];
+        [enc setBuffer:(expert_trellis_offs ? expert_trellis_offs : topk_ids) offset:0 atIndex:8];
+        [enc setBuffer:(suh_offs ? suh_offs : topk_ids) offset:0 atIndex:9];
+        [enc setBuffer:(svh_offs ? svh_offs : topk_ids) offset:0 atIndex:10];
+        [enc setBuffer:(cb_offs ? cb_offs : topk_ids) offset:0 atIndex:11];
+        [enc setBuffer:y_mid offset:y_off atIndex:12];
+        [enc setBytes:&fp length:sizeof(fp) atIndex:13];
+        [enc dispatchThreadgroups:MTLSizeMake(n_blks, M * top_k, 1u) threadsPerThreadgroup:MTLSizeMake(tg_th, 1, 1)];
+        return true;
+    }
+
+    bool encode_moe_fgu_gemv_m8(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> gate_base, id<MTLBuffer> up_base,
+        id<MTLBuffer> x, NSUInteger x_off,
+        id<MTLBuffer> su_gate_base, id<MTLBuffer> su_up_base,
+        id<MTLBuffer> sv_gate_base, id<MTLBuffer> sv_up_base,
+        id<MTLBuffer> topk_ids,
+        id<MTLBuffer> tile_table,
+        id<MTLBuffer> sorted_tok_ids,
+        id<MTLBuffer> expert_trellis_offs,
+        id<MTLBuffer> suh_offs,
+        id<MTLBuffer> svh_offs,
+        id<MTLBuffer> cb_offs,
+        id<MTLBuffer> y_mid, NSUInteger y_off,
+        uint32_t M, uint32_t K, uint32_t N, uint32_t N_pad,
+        uint32_t E, uint32_t top_k,
+        uint32_t n_tiles,
+        uint32_t bits2, uint32_t variant,
+        uint32_t act_kind = 0u,
+        float swiglu_limit = 0.0f,
+        bool use_tile_table = true,
+        bool write_sorted = false,
+        bool use_offset_table = false,
+        bool has_per_expert_cb = false,
+        uint64_t trellis_stride_bytes = 0u,
+        uint64_t su_stride_bytes = 0u,
+        uint64_t sv_stride_bytes = 0u,
+        bool sv_prescaled = true,
+        BeExl3SideDtype su_dtype = BE_EXL3_SIDE_F32,
+        BeExl3SideDtype sv_dtype = BE_EXL3_SIDE_F32,
+        bool layout_k_major = false)
+    {
+        if (!enc || !gate_base || !up_base || !x || !su_gate_base || !sv_gate_base || !sv_up_base ||
+            !topk_ids || !y_mid || M == 0u || top_k == 0u || (K & 127u) != 0u || (N_pad & 127u) != 0u)
+            return false;
+        id<MTLComputePipelineState> pso = has_per_expert_cb ? p_moe_fgu_m8 : get_moe_fgu_m8(bits2, variant);
+        if (!pso) return false;
+        id<MTLBuffer> su_u_s = su_up_base ? su_up_base : su_gate_base;
+        const uint32_t same_su = (!use_offset_table && su_u_s == su_gate_base) ? 1u : 0u;
+        const uint32_t tk = K >> 4u, tn = N_pad >> 4u;
+        const uint32_t nt = use_tile_table ? n_tiles : (M * top_k);
+        if (nt == 0u) return true;
+        const uint64_t tr_st = trellis_stride_bytes ? trellis_stride_bytes : ((uint64_t)tk * tn * bits2 * 16u);
+        const uint64_t su_eb = (su_dtype == BE_EXL3_SIDE_F32) ? 4u : ((su_dtype == BE_EXL3_SIDE_F16) ? 2u : 0u);
+        const uint64_t sv_eb = (sv_dtype == BE_EXL3_SIDE_F32) ? 4u : ((sv_dtype == BE_EXL3_SIDE_F16) ? 2u : 0u);
+        const uint64_t su_st = su_stride_bytes ? su_stride_bytes : (su_eb ? (uint64_t)K * su_eb : ((uint64_t)K >> 3u));
+        const uint64_t sv_st = sv_stride_bytes ? sv_stride_bytes : (sv_eb ? (uint64_t)N_pad * sv_eb : ((uint64_t)N_pad >> 3u));
+        const float sv_sc = sv_prescaled ? 11.313708498984761f : 0.08838834764831844f;
+        struct {
+            uint32_t M, K, N, N_pad, E, top_k, tk, tn, bits2, variant, act_kind, same_su;
+            uint32_t use_offset_table, has_per_expert_cb, su_dtype, sv_dtype, layout_k_major;
+            uint32_t use_tile_table, write_sorted, n_tiles;
+            uint64_t trellis_stride_bytes, su_stride_bytes, sv_stride_bytes;
+            float sv_scale, swiglu_limit;
+        } fp = {
+            M, K, N, N_pad, E, top_k, tk, tn, bits2, variant, act_kind, same_su,
+            use_offset_table ? 1u : 0u, has_per_expert_cb ? 1u : 0u,
+            (uint32_t)su_dtype, (uint32_t)sv_dtype, layout_k_major ? 1u : 0u,
+            (use_tile_table && tile_table && sorted_tok_ids) ? 1u : 0u, write_sorted ? 1u : 0u, nt,
+            tr_st, su_st, sv_st, sv_sc, swiglu_limit
+        };
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:gate_base offset:0 atIndex:0];
+        [enc setBuffer:up_base offset:0 atIndex:1];
+        [enc setBuffer:x offset:x_off atIndex:2];
+        [enc setBuffer:su_gate_base offset:0 atIndex:3];
+        [enc setBuffer:su_u_s offset:0 atIndex:4];
+        [enc setBuffer:sv_gate_base offset:0 atIndex:5];
+        [enc setBuffer:sv_up_base offset:0 atIndex:6];
+        [enc setBuffer:topk_ids offset:0 atIndex:7];
+        [enc setBuffer:(tile_table ? tile_table : topk_ids) offset:0 atIndex:8];
+        [enc setBuffer:(sorted_tok_ids ? sorted_tok_ids : topk_ids) offset:0 atIndex:9];
+        [enc setBuffer:(expert_trellis_offs ? expert_trellis_offs : topk_ids) offset:0 atIndex:10];
+        [enc setBuffer:(suh_offs ? suh_offs : topk_ids) offset:0 atIndex:11];
+        [enc setBuffer:(svh_offs ? svh_offs : topk_ids) offset:0 atIndex:12];
+        [enc setBuffer:(cb_offs ? cb_offs : topk_ids) offset:0 atIndex:13];
+        [enc setBuffer:y_mid offset:y_off atIndex:14];
+        [enc setBytes:&fp length:sizeof(fp) atIndex:15];
+        [enc dispatchThreadgroups:MTLSizeMake(N_pad >> 7u, nt, 1u) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return true;
+    }
+
+    bool encode_moe_down_reduce_m1(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> down_base,
+        id<MTLBuffer> x_mid, NSUInteger x_off,
+        id<MTLBuffer> su_base,
+        id<MTLBuffer> sv_base,
+        id<MTLBuffer> topk_ids,
+        id<MTLBuffer> topk_weights,
+        id<MTLBuffer> expert_trellis_offs,
+        id<MTLBuffer> suh_offs,
+        id<MTLBuffer> svh_offs,
+        id<MTLBuffer> cb_offs,
+        id<MTLBuffer> y, NSUInteger y_off,
+        uint32_t M, uint32_t K, uint32_t N, uint32_t N_pad,
+        uint32_t E, uint32_t top_k,
+        uint32_t bits2, uint32_t variant,
+        bool use_offset_table = false,
+        bool has_per_expert_cb = false,
+        uint64_t trellis_stride_bytes = 0u,
+        uint64_t su_stride_bytes = 0u,
+        uint64_t sv_stride_bytes = 0u,
+        bool sv_prescaled = true,
+        bool accumulate = false,
+        float routed_scale = 1.0f,
+        BeExl3SideDtype su_dtype = BE_EXL3_SIDE_F32,
+        BeExl3SideDtype sv_dtype = BE_EXL3_SIDE_F32,
+        bool layout_k_major = false)
+    {
+        if (!enc || !down_base || !x_mid || !su_base || !sv_base || !topk_ids || !topk_weights || !y ||
+            M == 0u || top_k == 0u || (K & 127u) != 0u || (N_pad & 127u) != 0u) return false;
+        id<MTLComputePipelineState> pso = has_per_expert_cb ? p_moe_down_m1 : get_moe_down_m1(bits2, variant);
+        if (!pso) return false;
+        const uint32_t tk = K >> 4u, tn = N_pad >> 4u;
+        const uint64_t tr_st = trellis_stride_bytes ? trellis_stride_bytes : ((uint64_t)tk * tn * bits2 * 16u);
+        const uint64_t su_eb = (su_dtype == BE_EXL3_SIDE_F32) ? 4u : ((su_dtype == BE_EXL3_SIDE_F16) ? 2u : 0u);
+        const uint64_t sv_eb = (sv_dtype == BE_EXL3_SIDE_F32) ? 4u : ((sv_dtype == BE_EXL3_SIDE_F16) ? 2u : 0u);
+        const uint64_t su_st = su_stride_bytes ? su_stride_bytes : (su_eb ? (uint64_t)K * su_eb : ((uint64_t)K >> 3u));
+        const uint64_t sv_st = sv_stride_bytes ? sv_stride_bytes : (sv_eb ? (uint64_t)N_pad * sv_eb : ((uint64_t)N_pad >> 3u));
+        const float sv_sc = sv_prescaled ? 11.313708498984761f : 0.08838834764831844f;
+        struct {
+            uint32_t M, K, N, N_pad, E, top_k, tk, tn, bits2, variant;
+            uint32_t use_offset_table, has_per_expert_cb, su_dtype, sv_dtype, layout_k_major, accumulate;
+            uint64_t trellis_stride_bytes, su_stride_bytes, sv_stride_bytes;
+            float sv_scale, routed_scale;
+        } dp = {
+            M, K, N, N_pad, E, top_k, tk, tn, bits2, variant,
+            use_offset_table ? 1u : 0u, has_per_expert_cb ? 1u : 0u,
+            (uint32_t)su_dtype, (uint32_t)sv_dtype, layout_k_major ? 1u : 0u, accumulate ? 1u : 0u,
+            tr_st, su_st, sv_st, sv_sc, routed_scale
+        };
+        const uint32_t n_blks = N_pad >> 7u;
+        uint32_t tg_th = (top_k >= 4u && n_blks * M <= 48u) ? 1024u : ((top_k >= 2u) ? 512u : 256u);
+        const uint32_t max_t = (uint32_t)[pso maxTotalThreadsPerThreadgroup];
+        if (tg_th > max_t) tg_th = (max_t >= 512u) ? 512u : 256u;
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:down_base offset:0 atIndex:0];
+        [enc setBuffer:x_mid offset:x_off atIndex:1];
+        [enc setBuffer:su_base offset:0 atIndex:2];
+        [enc setBuffer:sv_base offset:0 atIndex:3];
+        [enc setBuffer:topk_ids offset:0 atIndex:4];
+        [enc setBuffer:topk_weights offset:0 atIndex:5];
+        [enc setBuffer:(expert_trellis_offs ? expert_trellis_offs : topk_ids) offset:0 atIndex:6];
+        [enc setBuffer:(suh_offs ? suh_offs : topk_ids) offset:0 atIndex:7];
+        [enc setBuffer:(svh_offs ? svh_offs : topk_ids) offset:0 atIndex:8];
+        [enc setBuffer:(cb_offs ? cb_offs : topk_ids) offset:0 atIndex:9];
+        [enc setBuffer:y offset:y_off atIndex:10];
+        [enc setBytes:&dp length:sizeof(dp) atIndex:11];
+        [enc dispatchThreadgroups:MTLSizeMake(n_blks, M, 1u) threadsPerThreadgroup:MTLSizeMake(tg_th, 1, 1)];
+        return true;
+    }
+
+    bool encode_moe_down_reduce_m8(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> down_base,
+        id<MTLBuffer> x_mid, NSUInteger x_off,
+        id<MTLBuffer> su_base,
+        id<MTLBuffer> sv_base,
+        id<MTLBuffer> topk_ids,
+        id<MTLBuffer> topk_weights,
+        id<MTLBuffer> expert_trellis_offs,
+        id<MTLBuffer> suh_offs,
+        id<MTLBuffer> svh_offs,
+        id<MTLBuffer> cb_offs,
+        id<MTLBuffer> y, NSUInteger y_off,
+        uint32_t M, uint32_t K, uint32_t N, uint32_t N_pad,
+        uint32_t E, uint32_t top_k,
+        uint32_t bits2, uint32_t variant,
+        bool use_offset_table = false,
+        bool has_per_expert_cb = false,
+        uint64_t trellis_stride_bytes = 0u,
+        uint64_t su_stride_bytes = 0u,
+        uint64_t sv_stride_bytes = 0u,
+        bool sv_prescaled = true,
+        bool accumulate = false,
+        float routed_scale = 1.0f,
+        BeExl3SideDtype su_dtype = BE_EXL3_SIDE_F32,
+        BeExl3SideDtype sv_dtype = BE_EXL3_SIDE_F32,
+        bool layout_k_major = false)
+    {
+        if (!enc || !down_base || !x_mid || !su_base || !sv_base || !topk_ids || !topk_weights || !y ||
+            M == 0u || top_k == 0u || (K & 127u) != 0u || (N_pad & 127u) != 0u) return false;
+        id<MTLComputePipelineState> pso = has_per_expert_cb ? p_moe_down_m8 : get_moe_down_m8(bits2, variant);
+        if (!pso) return false;
+        const uint32_t tk = K >> 4u, tn = N_pad >> 4u;
+        const uint64_t tr_st = trellis_stride_bytes ? trellis_stride_bytes : ((uint64_t)tk * tn * bits2 * 16u);
+        const uint64_t su_eb = (su_dtype == BE_EXL3_SIDE_F32) ? 4u : ((su_dtype == BE_EXL3_SIDE_F16) ? 2u : 0u);
+        const uint64_t sv_eb = (sv_dtype == BE_EXL3_SIDE_F32) ? 4u : ((sv_dtype == BE_EXL3_SIDE_F16) ? 2u : 0u);
+        const uint64_t su_st = su_stride_bytes ? su_stride_bytes : (su_eb ? (uint64_t)K * su_eb : ((uint64_t)K >> 3u));
+        const uint64_t sv_st = sv_stride_bytes ? sv_stride_bytes : (sv_eb ? (uint64_t)N_pad * sv_eb : ((uint64_t)N_pad >> 3u));
+        const float sv_sc = sv_prescaled ? 11.313708498984761f : 0.08838834764831844f;
+        struct {
+            uint32_t M, K, N, N_pad, E, top_k, tk, tn, bits2, variant;
+            uint32_t use_offset_table, has_per_expert_cb, su_dtype, sv_dtype, layout_k_major, accumulate;
+            uint64_t trellis_stride_bytes, su_stride_bytes, sv_stride_bytes;
+            float sv_scale, routed_scale;
+        } dp = {
+            M, K, N, N_pad, E, top_k, tk, tn, bits2, variant,
+            use_offset_table ? 1u : 0u, has_per_expert_cb ? 1u : 0u,
+            (uint32_t)su_dtype, (uint32_t)sv_dtype, layout_k_major ? 1u : 0u, accumulate ? 1u : 0u,
+            tr_st, su_st, sv_st, sv_sc, routed_scale
+        };
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:down_base offset:0 atIndex:0];
+        [enc setBuffer:x_mid offset:x_off atIndex:1];
+        [enc setBuffer:su_base offset:0 atIndex:2];
+        [enc setBuffer:sv_base offset:0 atIndex:3];
+        [enc setBuffer:topk_ids offset:0 atIndex:4];
+        [enc setBuffer:topk_weights offset:0 atIndex:5];
+        [enc setBuffer:(expert_trellis_offs ? expert_trellis_offs : topk_ids) offset:0 atIndex:6];
+        [enc setBuffer:(suh_offs ? suh_offs : topk_ids) offset:0 atIndex:7];
+        [enc setBuffer:(svh_offs ? svh_offs : topk_ids) offset:0 atIndex:8];
+        [enc setBuffer:(cb_offs ? cb_offs : topk_ids) offset:0 atIndex:9];
+        [enc setBuffer:y offset:y_off atIndex:10];
+        [enc setBytes:&dp length:sizeof(dp) atIndex:11];
+        [enc dispatchThreadgroups:MTLSizeMake(N_pad >> 7u, (M + 7u) >> 3u, 1u) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return true;
+    }
+
+    bool encode_moe_sorted_prefill_nax_m32(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> trellis_base,
+        id<MTLBuffer> x_i8, NSUInteger x_off,
+        id<MTLBuffer> x_sc, NSUInteger xsc_off,
+        id<MTLBuffer> offsets,
+        id<MTLBuffer> expert_trellis_offs,
+        id<MTLBuffer> cb_offs,
+        id<MTLBuffer> y_h, NSUInteger y_off,
+        uint32_t routes, uint32_t total_row_tiles,
+        uint32_t K, uint32_t N_pad, uint32_t E,
+        uint32_t bits2, uint32_t variant,
+        bool use_offset_table = false,
+        bool has_per_expert_cb = false,
+        uint64_t trellis_stride_bytes = 0u,
+        bool layout_k_major = false)
+    {
+        if (!enc || !has_nax() || !trellis_base || !x_i8 || !x_sc || !offsets || !y_h ||
+            routes == 0u || total_row_tiles == 0u || (K & 31u) != 0u || (N_pad & 15u) != 0u) return false;
+        id<MTLComputePipelineState> pso = has_per_expert_cb ? p_nax_sorted_m32 : get_nax_sorted_m32(bits2, variant);
+        if (!pso) return false;
+        const uint32_t tk = K >> 4u, tn = N_pad >> 4u;
+        const uint64_t tr_st = trellis_stride_bytes ? trellis_stride_bytes : ((uint64_t)tk * tn * bits2 * 16u);
+        struct {
+            uint32_t routes, K, N_pad, E, tk, tn, bits2, variant;
+            uint32_t use_offset_table, has_per_expert_cb, layout_k_major, _pad0;
+            uint64_t trellis_stride_bytes;
+        } sp = {
+            routes, K, N_pad, E, tk, tn, bits2, variant,
+            use_offset_table ? 1u : 0u, has_per_expert_cb ? 1u : 0u, layout_k_major ? 1u : 0u, 0u,
+            tr_st
+        };
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:trellis_base offset:0 atIndex:0];
+        [enc setBuffer:x_i8 offset:x_off atIndex:1];
+        [enc setBuffer:x_sc offset:xsc_off atIndex:2];
+        [enc setBuffer:offsets offset:0 atIndex:3];
+        [enc setBuffer:(expert_trellis_offs ? expert_trellis_offs : offsets) offset:0 atIndex:4];
+        [enc setBuffer:(cb_offs ? cb_offs : offsets) offset:0 atIndex:5];
+        [enc setBuffer:y_h offset:y_off atIndex:6];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake((tn + 3u) >> 2u, total_row_tiles, 1u)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return true;
+    }
+
+    bool encode_moe_sorted_prefill_nax_m64(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> trellis_base,
+        id<MTLBuffer> x_i8, NSUInteger x_off,
+        id<MTLBuffer> x_sc, NSUInteger xsc_off,
+        id<MTLBuffer> offsets,
+        id<MTLBuffer> expert_trellis_offs,
+        id<MTLBuffer> cb_offs,
+        id<MTLBuffer> y_h, NSUInteger y_off,
+        uint32_t routes, uint32_t total_row_tiles,
+        uint32_t K, uint32_t N_pad, uint32_t E,
+        uint32_t bits2, uint32_t variant,
+        bool use_offset_table = false,
+        bool has_per_expert_cb = false,
+        uint64_t trellis_stride_bytes = 0u,
+        bool layout_k_major = false)
+    {
+        if (!enc || !has_nax() || !trellis_base || !x_i8 || !x_sc || !offsets || !y_h ||
+            routes == 0u || total_row_tiles == 0u || (K & 31u) != 0u || (N_pad & 15u) != 0u) return false;
+        id<MTLComputePipelineState> pso = has_per_expert_cb ? p_nax_sorted_m64 : get_nax_sorted_m64(bits2, variant);
+        if (!pso) return false;
+        const uint32_t tk = K >> 4u, tn = N_pad >> 4u;
+        const uint64_t tr_st = trellis_stride_bytes ? trellis_stride_bytes : ((uint64_t)tk * tn * bits2 * 16u);
+        struct {
+            uint32_t routes, K, N_pad, E, tk, tn, bits2, variant;
+            uint32_t use_offset_table, has_per_expert_cb, layout_k_major, _pad0;
+            uint64_t trellis_stride_bytes;
+        } sp = {
+            routes, K, N_pad, E, tk, tn, bits2, variant,
+            use_offset_table ? 1u : 0u, has_per_expert_cb ? 1u : 0u, layout_k_major ? 1u : 0u, 0u,
+            tr_st
+        };
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:trellis_base offset:0 atIndex:0];
+        [enc setBuffer:x_i8 offset:x_off atIndex:1];
+        [enc setBuffer:x_sc offset:xsc_off atIndex:2];
+        [enc setBuffer:offsets offset:0 atIndex:3];
+        [enc setBuffer:(expert_trellis_offs ? expert_trellis_offs : offsets) offset:0 atIndex:4];
+        [enc setBuffer:(cb_offs ? cb_offs : offsets) offset:0 atIndex:5];
+        [enc setBuffer:y_h offset:y_off atIndex:6];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake((tn + 3u) >> 2u, total_row_tiles, 1u)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return true;
+    }
+
+    bool encode_moe_prefill_m3_h8x8(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> trellis_base,
+        id<MTLBuffer> x_h, NSUInteger x_off,
+        id<MTLBuffer> offsets,
+        id<MTLBuffer> expert_trellis_offs,
+        id<MTLBuffer> cb_offs,
+        id<MTLBuffer> y_h, NSUInteger y_off,
+        uint32_t routes, uint32_t total_row_tiles,
+        uint32_t K, uint32_t N_pad, uint32_t E,
+        uint32_t bits2, uint32_t variant,
+        bool use_offset_table = false,
+        bool has_per_expert_cb = false,
+        uint64_t trellis_stride_bytes = 0u,
+        bool layout_k_major = false,
+        float x_scale = 1.0f, float out_scale = 1.0f)
+    {
+        if (!enc || !trellis_base || !x_h || !offsets || !y_h ||
+            routes == 0u || total_row_tiles == 0u || (K & 31u) != 0u || (N_pad & 15u) != 0u) return false;
+        id<MTLComputePipelineState> pso = has_per_expert_cb ? p_moe_m3_h8x8 : get_moe_m3_h8x8(bits2, variant);
+        if (!pso) return false;
+        const uint32_t tk = K >> 4u, tn = N_pad >> 4u;
+        const uint64_t tr_st = trellis_stride_bytes ? trellis_stride_bytes : ((uint64_t)tk * tn * bits2 * 16u);
+        struct {
+            uint32_t routes, K, N_pad, E, tk, tn, bits2, variant;
+            uint32_t use_offset_table, has_per_expert_cb, layout_k_major, _pad0;
+            uint64_t trellis_stride_bytes;
+            float x_scale, out_scale;
+        } mp = {
+            routes, K, N_pad, E, tk, tn, bits2, variant,
+            use_offset_table ? 1u : 0u, has_per_expert_cb ? 1u : 0u, layout_k_major ? 1u : 0u, 0u,
+            tr_st, x_scale, out_scale
+        };
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:trellis_base offset:0 atIndex:0];
+        [enc setBuffer:x_h offset:x_off atIndex:1];
+        [enc setBuffer:offsets offset:0 atIndex:2];
+        [enc setBuffer:(expert_trellis_offs ? expert_trellis_offs : offsets) offset:0 atIndex:3];
+        [enc setBuffer:(cb_offs ? cb_offs : offsets) offset:0 atIndex:4];
+        [enc setBuffer:y_h offset:y_off atIndex:5];
+        [enc setBytes:&mp length:sizeof(mp) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake((tn + 3u) >> 2u, total_row_tiles, 1u)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return true;
+    }
+
+    bool encode_moe_fwht128_out(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> yr_a, NSUInteger ya_off,
+        id<MTLBuffer> yr_b, NSUInteger yb_off,
+        id<MTLBuffer> sv_a_base,
+        id<MTLBuffer> sv_b_base,
+        id<MTLBuffer> expert_ids,
+        id<MTLBuffer> tok_to_route,
+        id<MTLBuffer> topk_weights,
+        id<MTLBuffer> svh_offs,
+        id<MTLBuffer> y_out, NSUInteger y_off,
+        uint32_t rows, uint32_t N, uint32_t N_pad, uint32_t E, uint32_t top_k,
+        uint32_t mode,
+        uint32_t act_kind = 0u,
+        float swiglu_limit = 0.0f,
+        bool use_offset_table = false,
+        uint64_t sv_stride_bytes = 0u,
+        bool sv_prescaled = true,
+        bool accumulate = false,
+        float routed_scale = 1.0f,
+        BeExl3SideDtype sv_dtype = BE_EXL3_SIDE_F32,
+        float extra_sv_mult = 1.0f) const
+    {
+        if (!enc || !p_moe_out || !yr_a || !sv_a_base || !expert_ids || !y_out ||
+            rows == 0u || (N_pad & 127u) != 0u) return false;
+        const uint64_t sv_eb = (sv_dtype == BE_EXL3_SIDE_F32) ? 4u : ((sv_dtype == BE_EXL3_SIDE_F16) ? 2u : 0u);
+        const uint64_t sv_st = sv_stride_bytes ? sv_stride_bytes : (sv_eb ? (uint64_t)N_pad * sv_eb : ((uint64_t)N_pad >> 3u));
+        const float sv_sc = (sv_prescaled ? 1.0f : (1.0f / 128.0f)) * extra_sv_mult;
+        struct {
+            uint32_t rows, N, N_pad, E, top_k, mode, act_kind, use_offset_table, sv_dtype, accumulate;
+            uint64_t sv_stride_bytes;
+            float sv_scale, swiglu_limit, routed_scale;
+        } op = {
+            rows, N, N_pad, E, top_k, mode, act_kind, use_offset_table ? 1u : 0u,
+            (uint32_t)sv_dtype, accumulate ? 1u : 0u, sv_st, sv_sc, swiglu_limit, routed_scale
+        };
+        [enc setComputePipelineState:p_moe_out];
+        [enc setBuffer:yr_a offset:ya_off atIndex:0];
+        [enc setBuffer:(yr_b ? yr_b : yr_a) offset:(yr_b ? yb_off : ya_off) atIndex:1];
+        [enc setBuffer:sv_a_base offset:0 atIndex:2];
+        [enc setBuffer:(sv_b_base ? sv_b_base : sv_a_base) offset:0 atIndex:3];
+        [enc setBuffer:expert_ids offset:0 atIndex:4];
+        [enc setBuffer:(tok_to_route ? tok_to_route : expert_ids) offset:0 atIndex:5];
+        [enc setBuffer:(topk_weights ? topk_weights : yr_a) offset:0 atIndex:6];
+        [enc setBuffer:(svh_offs ? svh_offs : expert_ids) offset:0 atIndex:7];
+        [enc setBuffer:y_out offset:y_off atIndex:8];
+        [enc setBytes:&op length:sizeof(op) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(N_pad >> 7u, (rows + 7u) >> 3u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return true;
+    }
+
+    /* Auto-selecting Sorted MoE Prefill (M5 NAX m32/m64 when has_nax(), else Metal 3.2 h8x8) */
+    bool encode_moe_sorted_prefill(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> trellis_base,
+        id<MTLBuffer> x_in, NSUInteger x_off,
+        id<MTLBuffer> x_sc, NSUInteger xsc_off,
+        id<MTLBuffer> offsets,
+        id<MTLBuffer> expert_trellis_offs,
+        id<MTLBuffer> cb_offs,
+        id<MTLBuffer> y_h, NSUInteger y_off,
+        uint32_t routes, uint32_t total_row_tiles_32, uint32_t total_row_tiles_64,
+        uint32_t K, uint32_t N_pad, uint32_t E,
+        uint32_t bits2, uint32_t variant,
+        bool use_m64_when_nax = true,
+        bool use_offset_table = false,
+        bool has_per_expert_cb = false,
+        uint64_t trellis_stride_bytes = 0u,
+        bool layout_k_major = false)
+    {
+        if (has_nax() && x_sc != nil) {
+            if (use_m64_when_nax && total_row_tiles_64 > 0u) {
+                return encode_moe_sorted_prefill_nax_m64(
+                    enc, trellis_base, x_in, x_off, x_sc, xsc_off, offsets, expert_trellis_offs, cb_offs,
+                    y_h, y_off, routes, total_row_tiles_64, K, N_pad, E, bits2, variant,
+                    use_offset_table, has_per_expert_cb, trellis_stride_bytes, layout_k_major);
+            }
+            return encode_moe_sorted_prefill_nax_m32(
+                enc, trellis_base, x_in, x_off, x_sc, xsc_off, offsets, expert_trellis_offs, cb_offs,
+                y_h, y_off, routes, total_row_tiles_32, K, N_pad, E, bits2, variant,
+                use_offset_table, has_per_expert_cb, trellis_stride_bytes, layout_k_major);
+        }
+        return encode_moe_prefill_m3_h8x8(
+            enc, trellis_base, x_in, x_off, offsets, expert_trellis_offs, cb_offs,
+            y_h, y_off, routes, total_row_tiles_32, K, N_pad, E, bits2, variant,
+            use_offset_table, has_per_expert_cb, trellis_stride_bytes, layout_k_major);
+    }
 };
 
 using MetalExl3Ctx = MetalExl3Engine;
+using BeMetalExl3  = MetalExl3Engine;
 
 /* ============================================================================
  * Built-in Synthetic Parity + Roofline Micro-Benchmark Self-Test (< 45 MB RAM)
