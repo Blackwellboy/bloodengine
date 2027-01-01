@@ -1888,12 +1888,29 @@ static const char* weight_kind_str(WeightKind k, uint32_t bits) {
     return "F32";
 }
 
+/* Read a raw [H_ref, W_ref, 3] float image and keep its top left [H_img, W_img] part (see fit_image_size). */
+static bool read_ref_image(const std::string& path, uint32_t H_ref, uint32_t W_ref, uint32_t H_img, uint32_t W_img,
+                           std::vector<float>& rgb) {
+    const size_t row = static_cast<size_t>(W_ref) * 3u, keep = static_cast<size_t>(W_img) * 3u;
+    std::vector<float> in(row * H_ref);
+    FILE* f = std::fopen(path.c_str(), "rb");
+    const bool whole = f && std::fread(in.data(), sizeof(float), in.size(), f) == in.size() && std::fgetc(f) == EOF;
+    if (f) std::fclose(f);
+    if (!whole) {
+        std::fprintf(stderr, "Reference image %s is not a raw float RGB file of %ux%u\n", path.c_str(), W_ref, H_ref);
+        return false;
+    }
+    rgb.resize(keep * H_img);
+    for (uint32_t y = 0; y < H_img; ++y) std::copy_n(in.data() + y * row, keep, rgb.data() + y * keep);
+    return true;
+}
+
 static int run_flux2_pipeline(
     DiffGpuCtx& ctx, const std::string& mode, const std::string& dit_path,
     const std::string& te_path, const std::string& vae_path,
     const std::vector<int32_t>& tok_ids, uint32_t L_txt, uint32_t H_img, uint32_t W_img,
     uint32_t steps, uint64_t seed, const std::string& requant,
-    const std::string& ref_in, const std::string& out_path)
+    const std::string& ref_in, uint32_t H_ref, uint32_t W_ref, const std::string& out_path)
 {
     const uint32_t D = 3072u, NH = 24u, HD = 128u, MLP = 9216u;
     const uint32_t Hp = H_img / 16u, Wp = W_img / 16u, N_tgt = Hp * Wp;
@@ -1904,16 +1921,9 @@ static int run_flux2_pipeline(
     std::vector<float> ref_lat_n128;
     double vae_enc_ms = 0.0;
     if (is_edit) {
-        bool loaded_file = false;
         if (!ref_in.empty() && ref_in != "circle") {
-            FILE* rf = std::fopen(ref_in.c_str(), "rb");
-            if (rf) {
-                size_t got = std::fread(ref_rgb.data(), 4, ref_rgb.size(), rf);
-                std::fclose(rf);
-                loaded_file = (got == ref_rgb.size());
-            }
-        }
-        if (!loaded_file) {
+            if (!read_ref_image(ref_in, H_ref, W_ref, H_img, W_img, ref_rgb)) return 2;
+        } else {
             /* Deterministic crisp cyan disk on dark navy background for edit delta verification */
             float cy = H_img * 0.5f, cx = W_img * 0.5f, rad = std::min(H_img, W_img) * 0.28f;
             for (uint32_t y = 0; y < H_img; ++y) {
@@ -2927,12 +2937,13 @@ int main(int argc, char** argv) {
         if (txt_len == 0u) txt_len = 64u;
         if (height == 0u)  height = 256u;
         if (width == 0u)   width = 256u;
+        const uint32_t ref_h = height, ref_w = width; /* the reference image has the size that was asked for */
         if (!fit_image_size(height, width)) return 2;
         if (ids.empty()) {
             /* Default ChatML Qwen3 prompt: "<|im_start|>user\nA glowing golden sun over mountain peaks<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n" */
             ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271 };
         }
-        return run_flux2_pipeline(ctx, mode, dit_path, te_path, vae_path, ids, txt_len, height, width, steps, seed, requant, ref_in, out_path);
+        return run_flux2_pipeline(ctx, mode, dit_path, te_path, vae_path, ids, txt_len, height, width, steps, seed, requant, ref_in, ref_h, ref_w, out_path);
     } else if (pipeline == "wan") {
         if (txt_len == 0u) txt_len = 128u;
         if (height == 0u)  height = 128u;

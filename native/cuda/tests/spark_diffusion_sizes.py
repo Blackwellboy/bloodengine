@@ -19,6 +19,7 @@ MAIN = r"""
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <string>
 #include <vector>
 struct dim3 { uint32_t x, y; dim3(uint32_t a, uint32_t b) : x(a), y(b) {} };
 static uint32_t base_c, launches;
@@ -51,9 +52,21 @@ int main() {
     assert(fit(1080, 1920, 1072, 1920) && fit(1032, 1039, 1024, 1024));
     uint32_t h = 15, w = 512;
     assert(!fit_image_size(h, w));
+    // The reference image has the size that was asked for: keep its top left part, never use another picture.
+    h = 33, w = 50;
+    std::vector<float> ref(33 * 50 * 3), rgb;
+    for (size_t i = 0; i < ref.size(); ++i) ref[i] = float(i);
+    auto save = [&](size_t n) { FILE* f = fopen("ref.raw", "wb"); fwrite(ref.data(), 4, n, f); fclose(f); };
+    save(ref.size());
+    assert(fit_image_size(h, w) && h == 32 && w == 48 && read_ref_image("ref.raw", 33, 50, h, w, rgb) && rgb.size() == 32 * 48 * 3);
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w * 3; ++x) assert(rgb[y * w * 3 + x] == float(y * 150 + x));
+    assert(!read_ref_image("ref.raw", h, w, h, w, rgb) && !read_ref_image("missing.raw", 33, 50, h, w, rgb));
+    save(ref.size() - 1);
+    assert(!read_ref_image("ref.raw", 33, 50, h, w, rgb));
 }
 """
-code = function("void run_vae_sdpa") + function("bool fit_image_size")
+code = function("void run_vae_sdpa") + function("bool fit_image_size") + function("bool read_ref_image")
 code, launches = re.subn(r"k_sdpa_general<<<(dim3\([^)]*\)), 32u>>>\(", r"launch(\1, ", code)
 assert launches == 1
 # Both VAE middle blocks go through the helper, and both pipelines check their size.
@@ -63,5 +76,5 @@ with TemporaryDirectory() as directory:
     tmp = Path(directory)
     (tmp / "main.cpp").write_text(MAIN.replace("@CODE@", code))
     subprocess.run(["g++", "-std=c++17", "-fsanitize=address,undefined", tmp / "main.cpp", "-o", tmp / "main"], check=True)
-    subprocess.run([tmp / "main"], check=True)
+    subprocess.run([tmp / "main"], cwd=tmp, check=True)
 print("image sizes and VAE attention: ok")
