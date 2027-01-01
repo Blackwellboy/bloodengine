@@ -10,28 +10,80 @@ pub struct ModuleScheme {
     pub weight_dtype: str,
 }
 
-/// Frontier generation architecture families resolved from model metadata and tensor signatures.
+/// Complete 33-family frontier architecture classification resolved from `model_type`, `model_id`,
+/// and structural tensor signatures across dense/MoE LLMs, hybrid SSM/GDN/KDA/MLA decoders,
+/// omnimodal audio/vision/speech towers, DiT image/video generators, and encoder classifiers.
 @derive(Copy, Eq, Show)
 pub enum FrontierModelFamily {
-    /// Tencent Hy-4.1 / Hy-4.1-Flash (Super-iHC + DSA + SWA-512 + LatentMoE).
+    /// Tencent Hy-4.1 / Hy-4.1-Flash (Super-iHC + DSA + SWA-512 + LatentMoE + Engram).
     Hy41,
-    /// Ant Ling-3.3 (Kimi Delta Attention KDA + CSA/MLA + routed MoE).
+    /// Ant Ling-3.3 / Bailing (Kimi Delta Attention KDA / GLA + CSA/MLA + routed MoE).
     Ling33Kda,
-    /// Zhipu GLM-5.4 (Loop-layer Dual-Bank SWA + DSA IndexShare).
+    /// Zhipu GLM-5 / GLM-5.4 / GLM-5-Next (Loop-layer Dual-Bank SWA + DSA IndexShare + NextN MTP).
     Glm54,
-    /// OpenBMB MiniCPM-o-5.5 (Omnimodal Vision/Audio/Duplex-Speech + GQA).
+    /// OpenBMB MiniCPM-o-5.5 / MiniCPM-V (Omnimodal Vision/Audio/Duplex-Speech + GQA + DSpark).
     MiniCpmO55,
-    /// IBM Granite-4.0 Hybrid (Mamba-2 SSD + GQA + shared/routed MLP).
+    /// IBM Granite-4.0 / GraniteMoEHybrid (Mamba-2 SSD + GQA + shared/routed MLP).
     Granite4Mamba2,
-    /// Moonshot Kimi-K3.1 (KDA linear delta + MLA + routed MoE).
+    /// Moonshot Kimi-K2 / Kimi-K3.1 (KDA linear delta + MLA + routed MoE).
     KimiK31,
-    /// DeepSeek-V4 / V4.1 Multi-Head Latent Attention + Sparse DSA + Engram.
+    /// DeepSeek-V3 / V4 / V4.1 Multi-Head Latent Attention + Sparse DSA + Engram.
     DeepSeekV4Mla,
-    /// Qwen3.5 / Qwen4 Hybrid Gated DeltaNet + QSA.
+    /// Qwen3.5 / Qwen4 Hybrid Gated DeltaNet + QSA + mHC + PLE.
     QwenHybridGdn,
-    /// Gemma-4 Sliding-Window + Global KV-Sharing + PLE.
+    /// Gemma-4 Sliding-Window + Global KV-Sharing + PLE + Omnimodal.
     Gemma4Hybrid,
-    /// Standard dense or MoE GQA decoder transformer.
+    /// Cohere Command-R / Command-A (`cohere` / `cohere2`: parallel_residual, LayerNorm, QK-norm, logit_scale, SWA).
+    CohereCommandR,
+    /// StepFun Step-3 / Step-3.5 & AI21 Jamba (`step3`, `step3_5`, `jamba`: Hybrid Mamba SSM + Attention + MoE).
+    StepJambaHybrid,
+    /// TII Falcon-H1 (`falcon_h1`: parallel Mamba-2 SSD + GQA hybrid head).
+    FalconH1Hybrid,
+    /// NVIDIA Nemotron-H / Nemotron-3 (`nemotron_h`: Mamba-2 SSD + ReLU^2 + GQA).
+    NemotronHMamba2,
+    /// OpenAI GPT-OSS (`gpt_oss`: learned attention sinks + MXFP4 routed MoE + SWA).
+    GptOssSinks,
+    /// Ergo (`ergo`: MLA + ReLU^2 dense/MoE).
+    ErgoRelu2Mla,
+    /// Inkling-2 (`inkling2` / `inkling2_loop`: LoopCD + TemporalWindow recurrent injection).
+    Inkling2Loop,
+    /// Raptor (`raptor`: SWA + Shared-Gate MoE router).
+    RaptorSwaMoe,
+    /// Xiaomi MiMo-V2 / MiMo-V2-Flash (`mimo_v2_flash`: virtual attention sinks + SWA + MTP).
+    MimoV2Sinks,
+    /// MiniMax-M2 / M2.5 / M3 (`minimax_m3`: MSA chunked lightning + full attention + MoE).
+    MiniMaxM3Msa,
+    /// Liquid LFM2 / LFM2.5 / LFM3 (`lfm2_moe` / `lfm3`: short causal conv + GQA + MoE).
+    LfmShortConv,
+    /// Bonsai / BitNet (`bonsai`: Ternary-26 1.58b/2b Hadamard-1024 + ViT).
+    BonsaiTernary,
+    /// Muse / Glimmer (`muse_glimmer`: JANGH/EXL3 + QK-Norm GQA).
+    MuseGlimmer,
+    /// FLUX.1 / FLUX.2 DiT flow-matching image generator (`flux_dit`).
+    FluxDit,
+    /// Z-Image / Lumina Next-DiT image generator (`zimage_dit`).
+    ZImageDit,
+    /// Ideogram-4 text-layout DiT generator (`ideogram4_dit`).
+    Ideogram4Dit,
+    /// Qwen-Image-Edit multimodal editing DiT (`qwen_image_edit`).
+    QwenImageEdit,
+    /// ERNIE-Image text-to-image DiT (`ernie_image`).
+    ErnieImage,
+    /// Wan2.1 / Wan2.2 3D causal spatiotemporal video DiT (`wan_video_3d`).
+    WanVideo3d,
+    /// Whisper encoder-decoder speech recognition (`whisper_stt`).
+    WhisperStt,
+    /// NVIDIA Parakeet-TDT FastConformer + TDT ASR (`parakeet_tdt`).
+    ParakeetTdt,
+    /// UsefulSensors Moonshine RoPE encoder-decoder STT (`moonshine_stt`).
+    MoonshineStt,
+    /// Kokoro StyleTTS2-ISTFT low-latency TTS (`kokoro_tts`).
+    KokoroTts,
+    /// ModernBERT / DeBERTa / AI-Guard bidirectional encoder & PII classifier.
+    EncoderDecision,
+    /// Vision Transformer (`vit_vision` / SigLIP / Pixtral / Qwen-ViT).
+    VitVision,
+    /// Standard dense or MoE GQA decoder transformer (Llama, Qwen2/3, Mistral/Mixtral, Phi-3/4, OLMoE, InternLM, SmolLM).
     StandardTransformer,
 }
 
@@ -40,58 +92,176 @@ pub fn FrontierModelFamily.to_core_arch(family: FrontierModelFamily) -> bloodeng
     match family {
         .Hy41 => .HybridLatentMoe,
         .Ling33Kda | .KimiK31 => .HybridKda,
-        .Glm54 => .LoopSparse,
-        .MiniCpmO55 | .StandardTransformer => .DecoderGqa,
-        .Granite4Mamba2 => .HybridMamba2,
-        .DeepSeekV4Mla => .DeepSeekMla,
+        .Glm54 | .Inkling2Loop => .LoopSparse,
+        .Granite4Mamba2 | .StepJambaHybrid | .FalconH1Hybrid | .NemotronHMamba2 => .HybridMamba2,
+        .DeepSeekV4Mla | .ErgoRelu2Mla => .DeepSeekMla,
         .QwenHybridGdn => .HybridGdn,
         .Gemma4Hybrid => .GemmaHybrid,
+        .MiniMaxM3Msa => .MiniMaxMoe,
+        .LfmShortConv => .LfmHybrid,
+        .EncoderDecision | .ParakeetTdt => .EncoderBidirectional,
+        .MiniCpmO55 | .CohereCommandR | .GptOssSinks | .RaptorSwaMoe | .MimoV2Sinks
+        | .BonsaiTernary | .MuseGlimmer | .FluxDit | .ZImageDit | .Ideogram4Dit
+        | .QwenImageEdit | .ErnieImage | .WanVideo3d | .WhisperStt | .MoonshineStt
+        | .KokoroTts | .VitVision | .StandardTransformer => .DecoderGqa,
     }
 }
 
-/// Detect frontier model family from `model_type` and `model_id` identifiers.
+/// Detect frontier model family from `model_type` and `model_id` identifiers across all 33+ families.
 pub fn detect_frontier_family_by_id(model_type: str, model_id: str) -> FrontierModelFamily {
-    let mt = std.text.ascii_lower_str(model_type)
-    let mid = std.text.ascii_lower_str(model_id)
+    let mt = std.text.ascii_lower_str(model_type.trim())
+    let mid = std.text.ascii_lower_str(model_id.trim())
 
     if mt.contains("hy4_1") || mt.contains("hy41") || mt.contains("hy_4_1") || mt.contains("hy_v4")
+        || mt == "hy4" || mt == "hy4_flash"
         || mid.contains("hy-4.1") || mid.contains("hy4.1") || mid.contains("hy_4_1") || mid.contains("hunyuan-4.1")
     {
         return .Hy41
     }
-    if mt.contains("ling_3_3") || mt.contains("ling33") || mt.contains("bailing_3_3")
+    if mt.contains("ling_3_3") || mt.contains("ling33") || mt.contains("ling_3_2")
+        || mt.contains("bailing_3_3") || mt.contains("bailing_moe") || mt.contains("bailing_hybrid")
         || mid.contains("ling-3.3") || mid.contains("ling3.3") || mid.contains("ling_3_3")
     {
         return .Ling33Kda
     }
-    if mt.contains("glm5_4") || mt.contains("glm54") || mt.contains("glm_5_4")
-        || mid.contains("glm-5.4") || mid.contains("glm5.4") || mid.contains("glm_5_4")
+    if mt.contains("glm5") || mt.contains("glm_5")
+        || mid.contains("glm-5") || mid.contains("glm5") || mid.contains("glm_5")
     {
         return .Glm54
     }
-    if mt.contains("minicpm_o") || mt.contains("minicpmo") || mt.contains("minicpm_o_5_5")
-        || mid.contains("minicpm-o-5.5") || mid.contains("minicpm-o-5") || mid.contains("minicpmo55")
+    if mt.contains("inkling2") || mt.contains("inkling_2")
+        || mid.contains("inkling-2") || mid.contains("inkling2")
+    {
+        return .Inkling2Loop
+    }
+    if mt.contains("minicpm_o") || mt.contains("minicpmo") || mt.contains("minicpmv") || mt.contains("minicpm_v")
+        || mid.contains("minicpm-o") || mid.contains("minicpmo") || mid.contains("minicpm-v")
     {
         return .MiniCpmO55
     }
-    if mt.contains("granite4") || mt.contains("granite_4") || mt.contains("granitemoehybrid") || mt.contains("granite_mamba2")
-        || mid.contains("granite-4") || mid.contains("granite4")
+    // Separate Falcon-H1 vs Nemotron-H vs Granite-4 / GraniteMoEHybrid cleanly!
+    if mt.contains("falcon_h1") || mt.contains("falconh1")
+        || mid.contains("falcon-h1") || mid.contains("falcon_h1")
+    {
+        return .FalconH1Hybrid
+    }
+    if mt.contains("nemotron_h") || mt.contains("nemotronh") || mt.contains("nemotron_3")
+        || mid.contains("nemotron-h") || mid.contains("nemotron_h") || mid.contains("nemotron-3")
+    {
+        return .NemotronHMamba2
+    }
+    if mt.contains("granite4") || mt.contains("granite_4") || mt.contains("granitemoehybrid")
+        || mt.contains("granite_moe_hybrid") || mt.contains("granite_mamba2")
+        || mid.contains("granite-4") || mid.contains("granite4") || mid.contains("granite-moe-hybrid")
     {
         return .Granite4Mamba2
     }
-    if mt.contains("kimi_k3_1") || mt.contains("kimi_k3") || mt.contains("kimik3")
-        || mid.contains("kimi-k3.1") || mid.contains("kimi-k3") || mid.contains("kimik3.1")
+    // Step-3 / Step-3.5 / Jamba Hybrid Mamba+Attention
+    if mt == "step3" || mt.contains("step3_5") || mt.contains("step3p5") || mt.contains("step_3")
+        || mt.contains("jamba")
+        || mid.contains("step-3") || mid.contains("step3") || mid.contains("step_3") || mid.contains("jamba")
+    {
+        return .StepJambaHybrid
+    }
+    // Cohere / Cohere2 (Command-R / Command-A, parallel_residual, LayerNorm, QK-norm, logit_scale, SWA)
+    if mt == "cohere" || mt == "cohere2" || mt.contains("cohere") || mt.contains("command_r") || mt.contains("command_a")
+        || mid.contains("cohere") || mid.contains("command-r") || mid.contains("command-a") || mid.contains("aya-expanse")
+    {
+        return .CohereCommandR
+    }
+    if mt.contains("kimi_k3") || mt.contains("kimik3") || mt.contains("kimi_k2") || mt.contains("kimi_linear")
+        || mid.contains("kimi-k3") || mid.contains("kimik3") || mid.contains("kimi-k2")
     {
         return .KimiK31
     }
-    if mt.contains("deepseek_v4") || mid.contains("deepseek-v4") {
+    if mt == "ergo" || mt.starts_with("ergo_")
+        || mid.contains("/ergo-") || mid.starts_with("ergo-") || mid == "ergo"
+    {
+        return .ErgoRelu2Mla
+    }
+    if mt.contains("deepseek_v4") || mt.contains("deepseek_v3") || mt.contains("deepseek_v2")
+        || mid.contains("deepseek-v4") || mid.contains("deepseek-v3") || mid.contains("deepseek-v2")
+    {
         return .DeepSeekV4Mla
     }
-    if mt.contains("qwen3_5") || mt.contains("qwen4") || mid.contains("qwen3.5") || mid.contains("qwen4") {
+    if mt.contains("qwen3_5") || mt.contains("qwen3_next") || mt.contains("qwen4")
+        || mid.contains("qwen3.5") || mid.contains("qwen3-next") || mid.contains("qwen4")
+    {
         return .QwenHybridGdn
     }
-    if mt.contains("gemma4") || mid.contains("gemma-4") || mid.contains("gemma4") {
+    if mt.contains("gemma4") || mt.contains("gemma_4")
+        || mid.contains("gemma-4") || mid.contains("gemma4")
+    {
         return .Gemma4Hybrid
+    }
+    if mt.contains("gpt_oss") || mt.contains("gptoss")
+        || mid.contains("gpt-oss") || mid.contains("gpt_oss")
+    {
+        return .GptOssSinks
+    }
+    if mt.contains("mimo_v2") || mt == "mimo" || mt.starts_with("mimo_")
+        || mid.contains("mimo-v2") || mid.contains("mimo_v2")
+    {
+        return .MimoV2Sinks
+    }
+    if mt.contains("raptor") || mid.contains("raptor") {
+        return .RaptorSwaMoe
+    }
+    if mt.contains("minimax") || mid.contains("minimax-m2") || mid.contains("minimax-m3") || mid.contains("minimax_m") {
+        return .MiniMaxM3Msa
+    }
+    if mt.contains("lfm2") || mt.contains("lfm3") || mid.contains("lfm2") || mid.contains("lfm3") {
+        return .LfmShortConv
+    }
+    if mt.contains("bonsai") || mt == "bitnet" || mid.contains("bonsai") {
+        return .BonsaiTernary
+    }
+    if mt.contains("muse_glimmer") || mt == "muse" || mt == "glimmer"
+        || mid.contains("muse-glimmer") || mid.contains("muse_glimmer")
+    {
+        return .MuseGlimmer
+    }
+    // Diffusion, speech, audio, vision, and decision encoder families across the 33-family matrix
+    if mt.contains("qwen_image_edit") || mid.contains("qwen-image-edit") {
+        return .QwenImageEdit
+    }
+    if mt.contains("ernie_image") || mid.contains("ernie-image") {
+        return .ErnieImage
+    }
+    if mt.contains("ideogram") || mid.contains("ideogram") {
+        return .Ideogram4Dit
+    }
+    if mt.contains("zimage") || mt.contains("z_image") || mid.contains("z-image") {
+        return .ZImageDit
+    }
+    if mt.contains("wan_video") || mt == "wan" || mt.starts_with("wan2") || mid.contains("wan2.1") || mid.contains("wan2.2") {
+        return .WanVideo3d
+    }
+    if mt.contains("flux") || mid.contains("flux.1") || mid.contains("flux.2") || mid.contains("flux-") {
+        return .FluxDit
+    }
+    if mt.contains("parakeet") || mt.contains("fastconformer") || mid.contains("parakeet-tdt") {
+        return .ParakeetTdt
+    }
+    if mt.contains("moonshine") || mid.contains("moonshine") {
+        return .MoonshineStt
+    }
+    if mt.contains("whisper") || mid.contains("whisper") {
+        return .WhisperStt
+    }
+    if mt.contains("kokoro") || mid.contains("kokoro") {
+        return .KokoroTts
+    }
+    if mt.contains("modernbert") || mt.contains("deberta") || mt == "bert" || mt == "roberta"
+        || mt.contains("nomic_bert") || mt.contains("aiguard")
+        || mid.contains("modernbert") || mid.contains("deberta") || mid.contains("aiguard")
+    {
+        return .EncoderDecision
+    }
+    if mt == "vit" || mt.contains("vit_vision") || mt.contains("siglip")
+        || mid.contains("siglip")
+    {
+        return .VitVision
     }
     .StandardTransformer
 }
@@ -115,19 +285,39 @@ pub fn detect_frontier_family(
     let has_omni_audio_tts = false
     let has_mamba_conv = false
     let has_granite_shared_mlp = false
+    let has_falcon_h1_parallel = false
+    let has_nemotron_relu2 = false
     let has_kda_proj = false
     let has_mla_kv_a = false
+    let has_inkling_loop = false
+    let has_attn_sinks = false
+    let has_mxfp4_experts = false
+    let has_cohere_qknorm_ln = false
+    let has_minimax_lightning = false
+    let has_bonsai_signs = false
 
     for e in entries {
         if e.name.contains("latent_moe") { has_latent_moe = true }
         if e.name.contains("super_ihc") { has_super_ihc = true }
         if e.name.contains("dual_bank_swa") { has_dual_bank_swa = true }
         if e.name.contains("index_share") { has_index_share = true }
-        if e.name.contains("tts_projector") || e.name.contains("audio_resampler") { has_omni_audio_tts = true }
+        if e.name.contains("tts_projector") || e.name.contains("audio_resampler") || e.name.contains("vpm.embeddings") {
+            has_omni_audio_tts = true
+        }
         if e.name.contains("mamba.conv1d") || e.name.contains("mamba2.conv1d") { has_mamba_conv = true }
         if e.name.contains("shared_mlp.input_linear") { has_granite_shared_mlp = true }
+        if e.name.contains("mamba.in_proj") && e.name.contains("layers") { has_falcon_h1_parallel = true }
+        if e.name.contains("mixer.up_proj") || e.name.contains("backbone.layers.0.mixer") { has_nemotron_relu2 = true }
         if e.name.contains("kda_proj") || e.name.contains("kda.a_log") { has_kda_proj = true }
         if e.name.contains("kv_a_proj_with_mqa") { has_mla_kv_a = true }
+        if e.name.contains("loop_inject") || e.name.contains("temporal_window") { has_inkling_loop = true }
+        if e.name.ends_with(".sinks") || e.name.contains(".attn.sinks") || e.name.contains(".self_attn.sinks") {
+            has_attn_sinks = true
+        }
+        if e.name.contains("mlp.experts.gate_up_proj_blocks") { has_mxfp4_experts = true }
+        if e.name.contains("q_norm") && e.name.contains("input_layernorm.bias") { has_cohere_qknorm_ln = true }
+        if e.name.contains("lightning_attn") || e.name.contains("minimax_msa") { has_minimax_lightning = true }
+        if e.name.ends_with(".signs") { has_bonsai_signs = true }
     }
 
     if has_latent_moe || has_super_ihc {
@@ -136,17 +326,47 @@ pub fn detect_frontier_family(
     if has_dual_bank_swa || has_index_share {
         return .Glm54
     }
+    if has_inkling_loop {
+        return .Inkling2Loop
+    }
     if has_omni_audio_tts {
         return .MiniCpmO55
     }
     if has_mamba_conv && has_granite_shared_mlp {
         return .Granite4Mamba2
     }
+    if has_mamba_conv && has_nemotron_relu2 {
+        return .NemotronHMamba2
+    }
+    if has_mamba_conv && has_falcon_h1_parallel {
+        return .FalconH1Hybrid
+    }
+    if has_mamba_conv {
+        return .StepJambaHybrid
+    }
     if has_kda_proj && has_mla_kv_a {
         return .KimiK31
     }
     if has_kda_proj {
         return .Ling33Kda
+    }
+    if has_mla_kv_a {
+        return .DeepSeekV4Mla
+    }
+    if has_attn_sinks && has_mxfp4_experts {
+        return .GptOssSinks
+    }
+    if has_attn_sinks {
+        return .MimoV2Sinks
+    }
+    if has_minimax_lightning {
+        return .MiniMaxM3Msa
+    }
+    if has_cohere_qknorm_ln {
+        return .CohereCommandR
+    }
+    if has_bonsai_signs {
+        return .BonsaiTernary
     }
     .StandardTransformer
 }

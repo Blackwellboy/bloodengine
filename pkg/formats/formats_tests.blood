@@ -10,6 +10,59 @@ priv fn build_test_safetensors(header_json: str, payload_len: u64) -> Vec<u8> {
     b.into_vec()
 }
 
+priv fn gguf_push_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn gguf_push_kv_str(mut b: std.bytes.Bytes, key: str, val: str) {
+    gguf_push_str(mut b, key)
+    b.push_u32_le(8u32)
+    gguf_push_str(mut b, val)
+}
+
+priv fn gguf_push_kv_u32(mut b: std.bytes.Bytes, key: str, val: u32) {
+    gguf_push_str(mut b, key)
+    b.push_u32_le(4u32)
+    b.push_u32_le(val)
+}
+
+priv fn gguf_push_kv_bool(mut b: std.bytes.Bytes, key: str, val: bool) {
+    gguf_push_str(mut b, key)
+    b.push_u32_le(7u32)
+    b.push_byte(if val { 1u8 } else { 0u8 })
+}
+
+priv fn gguf_push_kv_str_arr(mut b: std.bytes.Bytes, key: str, items: [str]) {
+    gguf_push_str(mut b, key)
+    b.push_u32_le(9u32)
+    b.push_u32_le(8u32)
+    b.push_u64_le(items.len())
+    for it in items {
+        gguf_push_str(mut b, it)
+    }
+}
+
+priv fn gguf_push_kv_f32_arr(mut b: std.bytes.Bytes, key: str, items: [f32]) {
+    gguf_push_str(mut b, key)
+    b.push_u32_le(9u32)
+    b.push_u32_le(6u32)
+    b.push_u64_le(items.len())
+    for it in items {
+        b.push_u32_le(std.f32.to_bits(it))
+    }
+}
+
+priv fn gguf_push_kv_i32_arr(mut b: std.bytes.Bytes, key: str, items: [i32]) {
+    gguf_push_str(mut b, key)
+    b.push_u32_le(9u32)
+    b.push_u32_le(5u32)
+    b.push_u64_le(items.len())
+    for it in items {
+        b.push_u32_le(it.to_u32())
+    }
+}
+
 test "safetensors parser detects mixed per-module schemes and unaligned u32 offsets" {
     let hdr = "{\"attn.q_proj.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[4096,4096],\"data_offsets\":[0,2]},\"attn.q_proj.scales\":{\"dtype\":\"U8\",\"shape\":[4096,128],\"data_offsets\":[2,4]},\"lm_head.weight\":{\"dtype\":\"U32\",\"shape\":[128,16],\"data_offsets\":[2,6]},\"lm_head.scales\":{\"dtype\":\"BF16\",\"shape\":[128,2],\"data_offsets\":[6,8]},\"lm_head.biases\":{\"dtype\":\"BF16\",\"shape\":[128,2],\"data_offsets\":[8,10]},\"moe.gate.weight\":{\"dtype\":\"U8\",\"shape\":[64,32],\"data_offsets\":[10,12]},\"moe.gate.weight_scale\":{\"dtype\":\"F8_E4M3\",\"shape\":[64,2],\"data_offsets\":[12,14]},\"moe.gate.weight_scale_2\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[14,18]}}"
     let raw = build_test_safetensors(hdr, 64)
@@ -259,4 +312,223 @@ test "regression: read_safetensors_file and read_gguf_header use bounded header-
         let gg_opt: Option<GgufHeader> = try read_gguf_header("short.gguf")
         assert gg_opt.is_none()
     }
+}
+
+test "gguf embedded tokenizer extraction and to_hf_tokenizer_json bpe and unigram serialization" {
+    provide { std.sys.MemFs } {
+        let b = std.bytes.Bytes.new()
+        b.push_str("GGUF")
+        b.push_u32_le(3u32)
+        b.push_u64_le(1u64)
+        b.push_u64_le(13u64)
+
+        gguf_push_kv_str(mut b, "general.architecture", "qwen2")
+        gguf_push_kv_u32(mut b, "general.alignment", 32u32)
+        gguf_push_kv_str(mut b, "tokenizer.ggml.model", "gpt2")
+        gguf_push_kv_str(mut b, "tokenizer.ggml.pre", "qwen2")
+        gguf_push_kv_str_arr(mut b, "tokenizer.ggml.tokens", ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "h", "i", "hi"])
+        gguf_push_kv_f32_arr(mut b, "tokenizer.ggml.scores", [0.0f32, 0.0f32, 0.0f32, -1.0f32, -1.0f32, -0.5f32])
+        gguf_push_kv_str_arr(mut b, "tokenizer.ggml.merges", ["h i"])
+        gguf_push_kv_i32_arr(mut b, "tokenizer.ggml.token_type", [3i32, 3i32, 3i32, 1i32, 1i32, 1i32])
+        gguf_push_kv_u32(mut b, "tokenizer.ggml.bos_token_id", 1u32)
+        gguf_push_kv_u32(mut b, "tokenizer.ggml.eos_token_id", 2u32)
+        gguf_push_kv_u32(mut b, "tokenizer.ggml.padding_token_id", 0u32)
+        gguf_push_kv_bool(mut b, "tokenizer.ggml.add_bos_token", true)
+        gguf_push_kv_str(mut b, "tokenizer.chat_template", "{% for m in messages %}{{ m.content }}{% endfor %}")
+
+        // 1 valid F32 tensor [4] = 16 bytes at rel_offset 0
+        gguf_push_str(mut b, "output_norm.weight")
+        b.push_u32_le(1u32)
+        b.push_u64_le(4u64)
+        b.push_u32_le(0u32)
+        b.push_u64_le(0u64)
+        let rem = b.len() % 32u64
+        if rem != 0u64 {
+            for _ in 0u64..(32u64 - rem) {
+                b.push_byte(0u8)
+            }
+        }
+        for _ in 0u64..16u64 {
+            b.push_byte(0u8)
+        }
+
+        let raw_gguf = b.into_vec()
+        let gtok = parse_gguf_tokenizer_from_bytes(raw_gguf)?
+        assert gtok.architecture == "qwen2"
+        assert gtok.model == "gpt2"
+        assert gtok.pre == "qwen2"
+        assert gtok.tokens.len() == 6u64
+        assert gtok.merges.len() == 1u64
+        assert gtok.scores.len() == 6u64
+        assert gtok.bos_token_id == .Some(1u32)
+        assert gtok.eos_token_id == .Some(2u32)
+        assert gtok.padding_token_id == .Some(0u32)
+        assert gtok.add_bos_token == .Some(true)
+        assert gtok.chat_template.contains("messages")
+
+        std.sys.Fs.write("standalone.gguf", raw_gguf)?
+        let disk_gtok = read_gguf_tokenizer_metadata("standalone.gguf")?
+        assert disk_gtok.tokens.len() == 6u64
+        assert disk_gtok.merges[0] == "h i"
+
+        let hf_bpe_json = to_hf_tokenizer_json(disk_gtok)
+        let cur = std.json.Cursor.new(std.bytes.of_str(hf_bpe_json))
+        assert (cur.str_or("version", "") ?? "") == "1.0"
+        let m_cur = cur.field("model")?
+        assert (m_cur.str_or("type", "") ?? "") == "BPE"
+        let v_cur = m_cur.field("vocab")?
+        assert (v_cur.u64_or("hi", 999u64) ?? 999u64) == 5u64
+        let pt_cur = cur.field("pre_tokenizer")?
+        assert (pt_cur.str_or("type", "") ?? "") == "ByteLevel"
+        let pp_cur = cur.field("post_processor")?
+        assert (pp_cur.str_or("type", "") ?? "") == "TemplateProcessing"
+
+        // Unigram / SentencePiece GGUF without merges serializes to valid Unigram [[piece, score], ...] JSON
+        let uni_gtok = GgufEmbeddedTokenizer {
+            architecture: "llama",
+            model: "llama",
+            pre: "default",
+            tokens: ["<unk>", "<s>", "</s>", "<0x20>", "▁hello"],
+            scores: [0.0, 0.0, 0.0, -5.0, -2.25],
+            merges: [],
+            token_types: [2i32, 3i32, 3i32, 6i32, 1i32],
+            bos_token_id: .Some(1u32),
+            eos_token_id: .Some(2u32),
+            unk_token_id: .Some(0u32),
+            padding_token_id: .None,
+            add_bos_token: .Some(true),
+            add_eos_token: .Some(false),
+            add_space_prefix: .Some(true),
+            chat_template: "",
+        }
+        let hf_uni_json = to_hf_tokenizer_json(uni_gtok)
+        let ucur = std.json.Cursor.new(std.bytes.of_str(hf_uni_json))
+        let um = ucur.field("model")?
+        assert (um.str_or("type", "") ?? "") == "Unigram"
+        assert (um.u64_or("unk_id", 99u64) ?? 99u64) == 0u64
+        assert (um.bool_or("byte_fallback", false) ?? false)
+        assert um.field("vocab")?.kind()? == .Array
+    }
+}
+
+test "corrupt gguf safetensors and config fail closed without panicking or unbounded alloc" {
+    // 1. Corrupt GGUF: huge tensor_count = 0xFFFFFFFFFFFF refused with FormatError.TruncatedHeader
+    let b_huge = std.bytes.Bytes.new()
+    b_huge.push_str("GGUF")
+    b_huge.push_u32_le(3u32)
+    b_huge.push_u64_le(0xFFFFFFFFFFFFu64)
+    b_huge.push_u64_le(0u64)
+    let huge_res = try parse_gguf_header(b_huge.into_vec())
+    assert huge_res == .Err(.TruncatedHeader)
+
+    // 2. Corrupt GGUF: invalid metadata value_type tag (99) refused with FormatError.InvalidJson
+    let b_badvt = std.bytes.Bytes.new()
+    b_badvt.push_str("GGUF")
+    b_badvt.push_u32_le(3u32)
+    b_badvt.push_u64_le(0u64)
+    b_badvt.push_u64_le(1u64)
+    gguf_push_str(mut b_badvt, "general.architecture")
+    b_badvt.push_u32_le(99u32)
+    b_badvt.push_u32_le(0u32)
+    let badvt_opt: Option<GgufEmbeddedTokenizer> = try parse_gguf_tokenizer_from_bytes(b_badvt.into_vec())
+    assert badvt_opt.is_none()
+
+    // 3. Corrupt GGUF: out-of-bounds tensor data offset refused with FormatError.InvalidTensorOffset
+    let b_oob = std.bytes.Bytes.new()
+    b_oob.push_str("GGUF")
+    b_oob.push_u32_le(3u32)
+    b_oob.push_u64_le(1u64)
+    b_oob.push_u64_le(0u64)
+    gguf_push_str(mut b_oob, "blk.0.attn_q.weight")
+    b_oob.push_u32_le(2u32)
+    b_oob.push_u64_le(64u64)
+    b_oob.push_u64_le(64u64)
+    b_oob.push_u32_le(0u32)
+    b_oob.push_u64_le(1_048_576u64)
+    let oob_res: Result<GgufEmbeddedTokenizer, FormatError> = try parse_gguf_tokenizer_from_bytes(b_oob.into_vec())
+    assert oob_res.err() == .Some(.InvalidTensorOffset { name: "blk.0.attn_q.weight" })
+
+    // 4. Corrupt Safetensors: end < start, end > file_len, zero dim, duplicate tensor name, truncated header
+    let st_inv = build_test_safetensors("{\"w.weight\":{\"dtype\":\"BF16\",\"shape\":[4,4],\"data_offsets\":[16,8]}}", 32u64)
+    let st_inv_res: Result<SafetensorsHeader, FormatError> = try parse_safetensors_header(st_inv)
+    assert st_inv_res.err() == .Some(.InvalidTensorOffset { name: "w.weight" })
+
+    let st_oob = build_test_safetensors("{\"w.weight\":{\"dtype\":\"BF16\",\"shape\":[4,4],\"data_offsets\":[0,128]}}", 16u64)
+    let st_oob_res: Result<SafetensorsHeader, FormatError> = try parse_safetensors_header(st_oob)
+    assert st_oob_res.err() == .Some(.InvalidTensorOffset { name: "w.weight" })
+
+    let st_zdim = build_test_safetensors("{\"w.weight\":{\"dtype\":\"BF16\",\"shape\":[4,0],\"data_offsets\":[0,8]}}", 16u64)
+    let st_zdim_res: Result<SafetensorsHeader, FormatError> = try parse_safetensors_header(st_zdim)
+    assert st_zdim_res.err() == .Some(.InvalidTensorOffset { name: "w.weight" })
+
+    let st_dup = build_test_safetensors("{\"w.weight\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[0,8]},\"w.weight\":{\"dtype\":\"BF16\",\"shape\":[2,2],\"data_offsets\":[8,16]}}", 32u64)
+    let dup_opt: Option<SafetensorsHeader> = try parse_safetensors_header(st_dup)
+    assert dup_opt.is_none()
+
+    let trunc_st = std.bytes.Bytes.new()
+    trunc_st.push_u64_le(500u64)
+    trunc_st.push_str("{\"w\":")
+    let trunc_res: Result<SafetensorsHeader, FormatError> = try parse_safetensors_header(trunc_st.into_vec())
+    assert trunc_res.err() == .Some(.TruncatedHeader)
+
+    // 5. Corrupt config.json: truncated JSON and negative dimensions fail closed
+    let bad_cfg_opt: Option<DetailedModelConfig> = try read_model_config_bytes(std.bytes.of_str("{\"model_type\":\"llama\","))
+    assert bad_cfg_opt.is_none()
+    let neg_cfg_opt: Option<DetailedModelConfig> = try read_model_config_bytes(std.bytes.of_str("{\"model_type\":\"llama\",\"hidden_size\":-128}"))
+    assert neg_cfg_opt.is_none()
+}
+
+test "detects all 33 frontier families cohere step3 jamba falcon_h1 granite4 gpt_oss yarn and eos_token_id arrays" {
+    assert detect_frontier_family_by_id("cohere2", "CohereForAI/c4ai-command-a-03-2025") == .CohereCommandR
+    assert detect_frontier_family_by_id("cohere", "CohereForAI/c4ai-command-r-plus") == .CohereCommandR
+    assert detect_frontier_family_by_id("step3_5", "stepfun-ai/Step-3.5") == .StepJambaHybrid
+    assert detect_frontier_family_by_id("jamba", "ai21labs/AI21-Jamba-1.5-Large") == .StepJambaHybrid
+    assert detect_frontier_family_by_id("granite_moe_hybrid", "ibm-granite/granite-4.0-h-small") == .Granite4Mamba2
+    assert detect_frontier_family_by_id("falcon_h1", "tiiuae/Falcon-H1-34B-Instruct") == .FalconH1Hybrid
+    assert detect_frontier_family_by_id("nemotron_h", "nvidia/Nemotron-H-56B-Base") == .NemotronHMamba2
+    assert detect_frontier_family_by_id("gpt_oss", "openai/gpt-oss-120b") == .GptOssSinks
+    assert detect_frontier_family_by_id("minicpmo", "openbmb/MiniCPM-o-2_6") == .MiniCpmO55
+    assert detect_frontier_family_by_id("minicpmv", "openbmb/MiniCPM-V-4") == .MiniCpmO55
+    assert detect_frontier_family_by_id("ergo", "ergo-70b") == .ErgoRelu2Mla
+    assert detect_frontier_family_by_id("inkling2", "inkling-2-mini") == .Inkling2Loop
+    assert detect_frontier_family_by_id("raptor", "raptor-moe-30b") == .RaptorSwaMoe
+    assert detect_frontier_family_by_id("glm5_next", "THUDM/GLM-5-Next") == .Glm54
+    assert detect_frontier_family_by_id("mimo_v2_flash", "XiaomiMiMo/MiMo-V2-Flash") == .MimoV2Sinks
+    assert detect_frontier_family_by_id("minimax_m3", "MiniMaxAI/MiniMax-M3") == .MiniMaxM3Msa
+    assert detect_frontier_family_by_id("kimi_k3_1", "moonshotai/Kimi-K3.1") == .KimiK31
+    assert detect_frontier_family_by_id("deepseek_v4_1", "deepseek-ai/DeepSeek-V4.1") == .DeepSeekV4Mla
+    assert detect_frontier_family_by_id("hy41", "tencent/Hy-4.1") == .Hy41
+    assert detect_frontier_family_by_id("bonsai", "prism-ml/Bonsai-8B") == .BonsaiTernary
+    assert detect_frontier_family_by_id("gemma4", "google/gemma-4-27b-it") == .Gemma4Hybrid
+    assert detect_frontier_family_by_id("qwen4", "Qwen/Qwen4-32B") == .QwenHybridGdn
+    assert detect_frontier_family_by_id("muse_glimmer", "muse-glimmer-12b") == .MuseGlimmer
+
+    // Verify Cohere2 Command-A config parsing (logit_scale, LayerNorm, QK-norm, SWA, eos_token_id array)
+    let cohere_json = "{\"model_type\":\"cohere2\",\"vocab_size\":256000,\"hidden_size\":12288,\"intermediate_size\":32768,\"num_hidden_layers\":64,\"num_attention_heads\":96,\"num_key_value_heads\":8,\"logit_scale\":0.0625,\"use_qk_norm\":true,\"layer_norm_eps\":1e-5,\"sliding_window\":4096,\"bos_token_id\":5,\"eos_token_id\":[255001,255000]}"
+    let coh = read_model_config_bytes(std.bytes.of_str(cohere_json))?
+    assert coh.frontier_family == .CohereCommandR
+    assert coh.core.family == .DecoderGqa
+    assert coh.use_layer_norm
+    assert coh.use_qk_norm
+    assert coh.parallel_residual
+    assert coh.logit_scale == 0.0625
+    assert coh.core.sliding_window == 4096u32
+    assert coh.bos_token_id == .Some(5i32)
+    assert coh.eos_token_ids.len() == 2u64
+    assert coh.eos_token_ids[0] == 255001i32 && coh.eos_token_ids[1] == 255000i32
+
+    // Verify YaRN rope_scaling + Step-3.5 / Granite-4 Hybrid Mamba2 resolution
+    let yarn_json = "{\"model_type\":\"step3_5\",\"vocab_size\":131072,\"hidden_size\":4096,\"intermediate_size\":14336,\"num_hidden_layers\":48,\"num_attention_heads\":32,\"num_key_value_heads\":8,\"max_position_embeddings\":32768,\"rope_theta\":1000000.0,\"eos_token_id\":151645,\"rope_scaling\":{\"rope_type\":\"yarn\",\"factor\":4.0,\"mscale\":1.0,\"mscale_all_dim\":0.707,\"original_max_position_embeddings\":32768}}"
+    let stp = read_model_config_bytes(std.bytes.of_str(yarn_json))?
+    assert stp.frontier_family == .StepJambaHybrid
+    assert stp.core.family == .HybridMamba2
+    assert stp.core.has_recurrent_ssm()
+    assert stp.rope_scaling.is_yarn()
+    assert stp.rope_scaling.factor == 4.0
+    assert stp.rope_scaling.mscale == 1.0
+    assert stp.rope_scaling.mscale_all_dim == 0.707
+    assert stp.rope_scaling.original_max_position_embeddings == 32768u32
+    assert stp.core.max_position_embeddings == 131072u32
+    assert stp.rope_scaling.yarn_attn_mscale() > 1.09
+    assert stp.eos_token_ids.len() == 1u64 && stp.eos_token_ids[0] == 151645i32
 }

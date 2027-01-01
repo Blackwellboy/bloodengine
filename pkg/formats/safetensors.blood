@@ -28,24 +28,52 @@ pub struct SafetensorsHeader {
     pub total_tensor_bytes: u64,
 }
 
-/// Parse a safetensors binary buffer header (`[u64 LE header_len][UTF-8 JSON header][payload...]`).
-/// Also checks 4-byte alignment of `U32`/`I32`/`F32` tensors so unaligned shards that would trigger
-/// duplicate resident copies on unified-memory Metal/CUDA loaders are surfaced immediately.
-pub fn parse_safetensors_header(bytes: [u8]) -> SafetensorsHeader fails { FormatError } {
-    if bytes.len() < 8 {
+priv fn parse_safetensors_offset_u64(cur: std.json.Cursor, tensor_name: str) -> u64 fails { FormatError } {
+    let u_opt: Option<u64> = try cur.as_u64()
+    if u_opt is .Some(v) {
+        return v
+    }
+    let i_opt: Option<i64> = try cur.as_i64()
+    if i_opt is .Some(iv) {
+        if iv < 0i64 {
+            fail .InvalidTensorOffset { name: tensor_name.clone() }
+        }
+        return iv.to_u64()
+    }
+    fail .InvalidJson { msg: "safetensors data_offsets element must be an integer" }
+}
+
+priv fn parse_safetensors_header_with_limit(
+    bytes: [u8],
+    payload_limit_opt: Option<u64>,
+) -> SafetensorsHeader fails { FormatError } {
+    if bytes.len() < 8u64 {
         fail .TruncatedHeader
     }
-    let header_len = std.bytes.load_u64_le(bytes, 0)
-    if header_len == 0 || header_len > 256_000_000 || 8 + header_len > bytes.len() {
+    let header_len = std.bytes.load_u64_le(bytes, 0u64)
+    if header_len == 0u64 || header_len > 256_000_000u64 || header_len > bytes.len() - 8u64 {
         fail .TruncatedHeader
     }
-    let data_base = 8 + header_len
-    let header_slice = bytes[8..data_base]
+    let data_base = 8u64 + header_len
+    let header_slice = bytes[8u64..data_base]
+
+    // Validate complete JSON object syntax up front so truncated or trailing garbage fails closed.
+    let syntax_cur = std.json.Cursor.new(header_slice)
+    let root_kind = syntax_cur.kind() catch {
+        e => { fail .InvalidJson { msg: e.format() } }
+    }
+    if root_kind != .Object {
+        fail .InvalidJson { msg: "safetensors header root must be a JSON object" }
+    }
+    syntax_cur.skip_value() catch {
+        e => { fail .InvalidJson { msg: e.format() } }
+    }
 
     let cursor = std.json.Cursor.new(header_slice)
+    let seen_names: Set<str> = Set.new()
     let tensors: Vec<SafetensorEntry> = []
-    let unaligned_u32: u64 = 0
-    let total_bytes: u64 = 0
+    let unaligned_u32: u64 = 0u64
+    let total_bytes: u64 = 0u64
 
     while true {
         let next_f = cursor.next_field() catch {
@@ -54,39 +82,95 @@ pub fn parse_safetensors_header(bytes: [u8]) -> SafetensorsHeader fails { Format
         let .Some(field) = next_f else { break }
 
         let key = std.text.from_utf8_slice(field.key_raw) catch {
-            _ => { fail .InvalidJson { msg: "non-utf8 tensor key" } }
+            std.Malformed { .. } => { fail .InvalidJson { msg: "non-utf8 tensor key" } }
         }
         if key == "__metadata__" {
+            let mk = field.value.kind() catch {
+                e => { fail .InvalidJson { msg: e.format() } }
+            }
+            if mk != .Object {
+                fail .InvalidJson { msg: "__metadata__ must be a JSON object" }
+            }
             continue
+        }
+        if key.is_empty() {
+            fail .InvalidJson { msg: "empty safetensors tensor name" }
+        }
+        if !seen_names.insert(key.clone()) {
+            fail .InvalidJson { msg: "duplicate safetensors tensor name" }
         }
 
         let val = field.value
-        let dtype_tag = val.str_or("dtype", "UNKNOWN") catch {
+        let vk = val.kind() catch {
             e => { fail .InvalidJson { msg: e.format() } }
+        }
+        if vk != .Object {
+            fail .InvalidJson { msg: "safetensors tensor entry must be a JSON object" }
+        }
+
+        let dtype_opt = val.opt_str("dtype") catch {
+            e => { fail .InvalidJson { msg: e.format() } }
+        }
+        let .Some(dtype_tag) = dtype_opt else {
+            fail .InvalidJson { msg: "missing tensor dtype" }
+        }
+        if dtype_tag.is_empty() {
+            fail .InvalidJson { msg: "empty tensor dtype" }
         }
 
         let shape: Vec<u64> = []
         let shape_opt = val.get_field("shape") catch {
             e => { fail .InvalidJson { msg: e.format() } }
         }
-        if shape_opt is .Some(sc) {
-            let sc_cur = sc
-            while true {
-                let elem_opt = sc_cur.next_elem() catch {
-                    e => { fail .InvalidJson { msg: e.format() } }
-                }
-                let .Some(ec) = elem_opt else { break }
-                let dim = ec.as_u64() catch {
-                    e => { fail .InvalidJson { msg: e.format() } }
-                }
-                shape.push(dim)
+        let .Some(sc) = shape_opt else {
+            fail .InvalidJson { msg: "missing tensor shape" }
+        }
+        let sc_kind = sc.kind() catch {
+            e => { fail .InvalidJson { msg: e.format() } }
+        }
+        if sc_kind != .Array {
+            fail .InvalidJson { msg: "tensor shape must be an array" }
+        }
+        let sc_cur = sc
+        let elem_prod: u64 = 1u64
+        while true {
+            let elem_opt = sc_cur.next_elem() catch {
+                e => { fail .InvalidJson { msg: e.format() } }
             }
+            let .Some(ec) = elem_opt else { break }
+            let u_dim_opt: Option<u64> = try ec.as_u64()
+            let dim = match u_dim_opt {
+                .Some(d) => {
+                    if d == 0u64 {
+                        fail .InvalidTensorOffset { name: key }
+                    }
+                    d
+                },
+                .None => {
+                    let i_dim_opt: Option<i64> = try ec.as_i64()
+                    if i_dim_opt is .Some(_) {
+                        fail .InvalidTensorOffset { name: key }
+                    }
+                    fail .InvalidJson { msg: "tensor shape dimension must be an integer" }
+                },
+            }
+            if elem_prod > std.u64.MAX / dim {
+                fail .InvalidTensorOffset { name: key }
+            }
+            elem_prod = elem_prod * dim
+            shape.push(dim)
         }
 
         let offsets_opt = val.get_field("data_offsets") catch {
             e => { fail .InvalidJson { msg: e.format() } }
         }
         let .Some(oc) = offsets_opt else {
+            fail .InvalidTensorOffset { name: key }
+        }
+        let oc_kind = oc.kind() catch {
+            e => { fail .InvalidJson { msg: e.format() } }
+        }
+        if oc_kind != .Array {
             fail .InvalidTensorOffset { name: key }
         }
         let oc_cur = oc
@@ -96,28 +180,42 @@ pub fn parse_safetensors_header(bytes: [u8]) -> SafetensorsHeader fails { Format
         let end_opt = oc_cur.next_elem() catch {
             e => { fail .InvalidJson { msg: e.format() } }
         }
+        let extra_opt = oc_cur.next_elem() catch {
+            e => { fail .InvalidJson { msg: e.format() } }
+        }
+        if extra_opt.is_some() {
+            fail .InvalidTensorOffset { name: key }
+        }
         let .Some(s_cur) = start_opt else {
             fail .InvalidTensorOffset { name: key }
         }
         let .Some(e_cur) = end_opt else {
             fail .InvalidTensorOffset { name: key }
         }
-        let start = s_cur.as_u64() catch {
-            e => { fail .InvalidJson { msg: e.format() } }
-        }
-        let end = e_cur.as_u64() catch {
-            e => { fail .InvalidJson { msg: e.format() } }
-        }
+        let start = parse_safetensors_offset_u64(s_cur, key)?
+        let end = parse_safetensors_offset_u64(e_cur, key)?
         if end < start {
             fail .InvalidTensorOffset { name: key }
+        }
+        if start > std.u64.MAX - data_base || end > std.u64.MAX - data_base {
+            fail .InvalidTensorOffset { name: key }
+        }
+        if payload_limit_opt is .Some(file_limit) {
+            if data_base > file_limit || end > file_limit - data_base {
+                fail .InvalidTensorOffset { name: key }
+            }
         }
 
         let abs_offset = data_base + start
         let is_4b = dtype_tag == "U32" || dtype_tag == "I32" || dtype_tag == "F32"
-        if is_4b && (abs_offset % 4 != 0) {
-            unaligned_u32 += 1
+        if is_4b && (abs_offset % 4u64 != 0u64) {
+            unaligned_u32 += 1u64
         }
-        total_bytes += (end - start)
+        let span = end - start
+        if total_bytes > std.u64.MAX - span {
+            fail .InvalidTensorOffset { name: key }
+        }
+        total_bytes += span
 
         tensors.push(SafetensorEntry {
             name: key,
@@ -138,7 +236,23 @@ pub fn parse_safetensors_header(bytes: [u8]) -> SafetensorsHeader fails { Format
     }
 }
 
-priv fn read_safetensors_header_fd(fd: std.os.Fd) -> SafetensorsHeader needs { std.sys.Fs } fails { std.sys.IoError, FormatError } {
+/// Parse a safetensors binary buffer (`[u64 LE header_len][UTF-8 JSON header][payload...]`),
+/// failing closed on truncated headers, duplicate tensor names, non-positive dimensions,
+/// inverted ranges (`end < start`), or out-of-buffer offsets (`data_base + end > bytes.len()`).
+/// Also checks 4-byte alignment of `U32`/`I32`/`F32` tensors so unaligned shards that would trigger
+/// duplicate resident copies on unified-memory Metal/CUDA loaders are surfaced immediately.
+pub fn parse_safetensors_header(bytes: [u8]) -> SafetensorsHeader fails { FormatError } {
+    parse_safetensors_header_with_limit(bytes, .Some(bytes.len()))?
+}
+
+priv fn read_safetensors_header_fd(
+    fd: std.os.Fd,
+    enforce_file_bounds: bool,
+) -> SafetensorsHeader needs { std.sys.Fs } fails { std.sys.IoError, FormatError } {
+    let file_size = std.sys.Fs.size(fd)?
+    if file_size < 8u64 {
+        fail .TruncatedHeader
+    }
     let prefix8 = std.sys.Fs.read_exact_at(fd, 0u64, 8u64) catch {
         err => {
             if err.kind == .UnexpectedEof {
@@ -148,7 +262,7 @@ priv fn read_safetensors_header_fd(fd: std.os.Fd) -> SafetensorsHeader needs { s
         }
     }
     let header_len = std.bytes.load_u64_le(prefix8, 0u64)
-    if header_len == 0u64 || header_len > 256_000_000u64 {
+    if header_len == 0u64 || header_len > 256_000_000u64 || header_len > file_size - 8u64 {
         fail .TruncatedHeader
     }
     let bounded_hdr = std.sys.Fs.read_exact_at(fd, 0u64, 8u64 + header_len) catch {
@@ -159,7 +273,8 @@ priv fn read_safetensors_header_fd(fd: std.os.Fd) -> SafetensorsHeader needs { s
             fail err
         }
     }
-    parse_safetensors_header(bounded_hdr)?
+    let limit_opt: Option<u64> = if enforce_file_bounds { .Some(file_size) } else { .None }
+    parse_safetensors_header_with_limit(bounded_hdr, limit_opt)?
 }
 
 /// Read and parse ONLY the `[8 + header_len]` safetensors header prefix from disk via `pread`
@@ -167,5 +282,13 @@ priv fn read_safetensors_header_fd(fd: std.os.Fd) -> SafetensorsHeader needs { s
 pub fn read_safetensors_file(path: str) -> SafetensorsHeader needs { std.sys.Fs } fails { std.sys.IoError, FormatError } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer { std.sys.Fs.close_quiet(move fd) }
-    read_safetensors_header_fd(fd)?
+    read_safetensors_header_fd(fd, false)?
+}
+
+/// Read the `[8 + header_len]` safetensors header prefix from disk via `pread` AND verify that
+/// every tensor's `[data_base + start .. data_base + end]` fits within the on-disk file size.
+pub fn read_safetensors_file_checked(path: str) -> SafetensorsHeader needs { std.sys.Fs } fails { std.sys.IoError, FormatError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    read_safetensors_header_fd(fd, true)?
 }
