@@ -4072,6 +4072,112 @@ __global__ __launch_bounds__(256, 4) void k_spark_roce_bcast_bytes_zerosync(
     BE_PDL_TAIL();
 }
 
+/* 1-Launch Zero-CPU-Sync GPU-Direct Switchless Ring AllGather (WS=2, 3, 4, CUDA-Graph safe!) */
+template <int WS>
+__global__ __launch_bounds__(256, 4) void k_spark_roce_allgather_bytes_zerosync(
+    BeRoceGpuCtx*  __restrict__ ctx,
+    const uint8_t* __restrict__ d_in_local,
+    uint8_t*       __restrict__ d_out_full,
+    uint32_t chunk_bytes,
+    uint64_t dst_off,
+    uint64_t rank_stride)
+{
+    BE_PDL_ENTRY();
+    __shared__ RoceCtaCtx s_cta;
+    roce_cta_begin(ctx, s_cta);
+    const uint32_t rank   = s_cta.rank;
+    const uint32_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const bool src_v16 = ((chunk_bytes & 15u) == 0u) && ((reinterpret_cast<uintptr_t>(d_in_local) & 15ULL) == 0ULL);
+    const bool dst_v16 = ((chunk_bytes & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(d_out_full) & 15ULL) == 0ULL) &&
+                         ((rank_stride & 15ULL) == 0ULL) && ((dst_off & 15ULL) == 0ULL);
+
+    /* Stage local slice to NIC send slab (and self-copy into d_out_full[rank] if non-aliasing). */
+    uint8_t* self_dst = d_out_full + static_cast<uint64_t>(rank) * rank_stride + dst_off;
+    const bool do_self = (self_dst != d_in_local);
+    if (src_v16) {
+        const uint32_t n4 = chunk_bytes >> 4u;
+        const uint4* src4 = reinterpret_cast<const uint4*>(d_in_local);
+        uint4* send4 = reinterpret_cast<uint4*>(s_cta.d_send);
+        if (do_self && dst_v16) {
+            uint4* sd4 = reinterpret_cast<uint4*>(self_dst);
+            for (uint32_t i = tid; i < n4; i += stride) {
+                const uint4 v = src4[i];
+                store_u4_nic_coherent(send4 + i, v);
+                sd4[i] = v;
+            }
+        } else {
+            for (uint32_t i = tid; i < n4; i += stride) {
+                store_u4_nic_coherent(send4 + i, src4[i]);
+            }
+            if (do_self) {
+                for (uint32_t i = tid; i < chunk_bytes; i += stride) self_dst[i] = d_in_local[i];
+            }
+        }
+    } else {
+        uint8_t* send = reinterpret_cast<uint8_t*>(s_cta.d_send);
+        for (uint32_t i = tid; i < chunk_bytes; i += stride) {
+            const uint8_t v = d_in_local[i];
+            st_wt_u8(send + i, v);
+            if (do_self) self_dst[i] = v;
+        }
+    }
+
+    coop_barrier_and_roce_xchg(ctx, s_cta, gridDim.x, chunk_bytes);
+    if (s_cta.fault != 0u) {
+        BE_PDL_TAIL();
+        return;
+    }
+
+    const uint32_t r_cw = (rank + 1u) % static_cast<uint32_t>(WS);
+    uint8_t* dst_cw = d_out_full + static_cast<uint64_t>(r_cw) * rank_stride + dst_off;
+    if (dst_v16) {
+        const uint32_t n4 = chunk_bytes >> 4u;
+        const uint4* src_cw = reinterpret_cast<const uint4*>(s_cta.d_recv[0]);
+        uint4* d_cw = reinterpret_cast<uint4*>(dst_cw);
+        if constexpr (WS == 2) {
+            for (uint32_t i = tid; i < n4; i += stride) d_cw[i] = load_u4_nic_coherent(src_cw + i);
+        } else if constexpr (WS == 3) {
+            const uint32_t r_ccw = (rank + 2u) % 3u;
+            const uint4* src_ccw = reinterpret_cast<const uint4*>(s_cta.d_recv[1]);
+            uint4* d_ccw = reinterpret_cast<uint4*>(d_out_full + static_cast<uint64_t>(r_ccw) * rank_stride + dst_off);
+            for (uint32_t i = tid; i < n4; i += stride) {
+                d_cw[i]  = load_u4_nic_coherent(src_cw  + i);
+                d_ccw[i] = load_u4_nic_coherent(src_ccw + i);
+            }
+        } else {
+            const uint32_t r_ccw = (rank + 3u) & 3u;
+            const uint32_t r_opp = (rank + 2u) & 3u;
+            const uint4* src_ccw = reinterpret_cast<const uint4*>(s_cta.d_recv[1]);
+            const uint4* src_opp = reinterpret_cast<const uint4*>(s_cta.d_recv[2]);
+            uint4* d_ccw = reinterpret_cast<uint4*>(d_out_full + static_cast<uint64_t>(r_ccw) * rank_stride + dst_off);
+            uint4* d_opp = reinterpret_cast<uint4*>(d_out_full + static_cast<uint64_t>(r_opp) * rank_stride + dst_off);
+            for (uint32_t i = tid; i < n4; i += stride) {
+                d_cw[i]  = load_u4_nic_coherent(src_cw  + i);
+                d_ccw[i] = load_u4_nic_coherent(src_ccw + i);
+                d_opp[i] = load_u4_nic_coherent(src_opp + i);
+            }
+        }
+    } else {
+        const uint8_t* src_cw = reinterpret_cast<const uint8_t*>(s_cta.d_recv[0]);
+        for (uint32_t i = tid; i < chunk_bytes; i += stride) dst_cw[i] = ld_cv_u8(src_cw + i);
+        if constexpr (WS >= 3) {
+            const uint32_t r_ccw = (rank + static_cast<uint32_t>(WS - 1)) % static_cast<uint32_t>(WS);
+            const uint8_t* src_ccw = reinterpret_cast<const uint8_t*>(s_cta.d_recv[1]);
+            uint8_t* dst_ccw = d_out_full + static_cast<uint64_t>(r_ccw) * rank_stride + dst_off;
+            for (uint32_t i = tid; i < chunk_bytes; i += stride) dst_ccw[i] = ld_cv_u8(src_ccw + i);
+        }
+        if constexpr (WS == 4) {
+            const uint32_t r_opp = (rank + 2u) & 3u;
+            const uint8_t* src_opp = reinterpret_cast<const uint8_t*>(s_cta.d_recv[2]);
+            uint8_t* dst_opp = d_out_full + static_cast<uint64_t>(r_opp) * rank_stride + dst_off;
+            for (uint32_t i = tid; i < chunk_bytes; i += stride) dst_opp[i] = ld_cv_u8(src_opp + i);
+        }
+    }
+    BE_PDL_TAIL();
+}
+
 extern "C" {
 
 void be_roce_launch_reduce_mxfp8_ws3(
@@ -4119,6 +4225,30 @@ void be_roce_launch_bcast_bytes_zerosync(
     } else if (ctx->world_size == 4u) {
         const uint32_t grid = safe_coop_grid_for(k_spark_roce_bcast_bytes_zerosync<4>, want);
         be_launch_pdl(stream, dim3(grid), dim3(256), 0, true, k_spark_roce_bcast_bytes_zerosync<4>, ctx, p, nbytes, root_rank);
+    }
+}
+
+void be_roce_launch_allgather_bytes_zerosync(
+    BeRoceGpuCtx* ctx, const void* d_in_local, void* d_out_full,
+    uint32_t chunk_bytes, uint64_t dst_off, uint64_t rank_stride, cudaStream_t stream)
+{
+    if (!ctx || !d_in_local || !d_out_full || chunk_bytes == 0u) return;
+    const uint32_t n_u4 = (chunk_bytes + 15u) >> 4u;
+    const uint32_t want = (chunk_bytes <= 16384u) ? 1u : ((n_u4 + 255u) >> 8u);
+    const auto* pin = reinterpret_cast<const uint8_t*>(d_in_local);
+    auto* pout = reinterpret_cast<uint8_t*>(d_out_full);
+    if (ctx->world_size == 2u) {
+        const uint32_t grid = safe_coop_grid_for(k_spark_roce_allgather_bytes_zerosync<2>, want);
+        be_launch_pdl(stream, dim3(grid), dim3(256), 0, false, k_spark_roce_allgather_bytes_zerosync<2>,
+                      ctx, pin, pout, chunk_bytes, dst_off, rank_stride);
+    } else if (ctx->world_size == 3u) {
+        const uint32_t grid = safe_coop_grid_for(k_spark_roce_allgather_bytes_zerosync<3>, want);
+        be_launch_pdl(stream, dim3(grid), dim3(256), 0, false, k_spark_roce_allgather_bytes_zerosync<3>,
+                      ctx, pin, pout, chunk_bytes, dst_off, rank_stride);
+    } else if (ctx->world_size == 4u) {
+        const uint32_t grid = safe_coop_grid_for(k_spark_roce_allgather_bytes_zerosync<4>, want);
+        be_launch_pdl(stream, dim3(grid), dim3(256), 0, false, k_spark_roce_allgather_bytes_zerosync<4>,
+                      ctx, pin, pout, chunk_bytes, dst_off, rank_stride);
     }
 }
 

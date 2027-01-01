@@ -23,6 +23,7 @@ static std::string detect_diffusion_pipeline(const std::string& dit_path) {
         if (cls.find("Flux3") != std::string::npos) return "flux3";
         if (cls.find("ZImage") != std::string::npos) return "zimage";
         if (cls.find("Ideogram") != std::string::npos) return "ideogram4";
+        if (cls.find("QwenImage21") != std::string::npos) return "qwen_image21";
         if (cls.find("QwenImage") != std::string::npos) return "qwen_image";
         if (cls.find("Ernie") != std::string::npos) return "ernie_image";
         if (cls.find("Flux2") != std::string::npos) return "flux2";
@@ -34,11 +35,13 @@ static std::string detect_diffusion_pipeline(const std::string& dit_path) {
     if (st.has("all_x_embedder.2-1.weight") || st.has("noise_refiner.0.attention.to_q.weight")) return "zimage";
     if (st.has("early_stream_modulations.image.linear.weight") || st.has("mode_blocks.image.0.attn.to_q.weight")) return "flux3";
     if (st.has("llm_cond_proj.weight") || st.has("embed_image_indicator.weight")) return "ideogram4";
+    if (st.has("modulation.layers.1.weight") && (st.has("txt_in.in_layer.weight") || st.has("transformer_blocks.0.img_mlp.gate_layer.weight"))) return "qwen_image21";
     if (st.has("transformer_blocks.0.img_mod_linear.weight") || (st.has("img_in.weight") && st.has("txt_norm.weight"))) return "qwen_image";
     if (st.has("layers.0.adaLN_sa_ln.weight") || (st.has("final_norm.linear.weight") && st.has("text_proj.weight"))) return "ernie_image";
     if (st.has("single_transformer_blocks.0.proj_mlp.weight")) return "flux1";
     if (st.has("double_stream_modulation_img.linear.weight") || st.has("single_transformer_blocks.0.attn.to_qkv_mlp_proj.weight")) return "flux2";
-    if (st.has("blocks.0.self_attn.q.weight") || st.has("blocks.0.attn1.to_q.weight")) return "wan";
+    if (st.has("blocks.0.self_attn.q.weight") || st.has("blocks.0.attn1.to_q.weight") ||
+        st.has("model.diffusion_model.blocks.0.self_attn.q.weight") || st.has("model.diffusion_model.blocks.0.attn1.to_q.weight")) return "wan";
     return "flux2";
 }
 
@@ -2975,6 +2978,582 @@ static int run_ernie_image_pipeline_mtl(
     if (!run_mtl_flux2_vae_decode(ctx, vae_path, lat, H_img, W_img, out_rgb, vae_dec_ms)) return 1;
     bool ok = false;
     print_image_stats_and_save("ernie_image", "txt2img", qlabel, W_img, H_img, steps, dit_bytes,
+                               te_ms, dit_load_ms, dit_ms, 0.0, vae_dec_ms,
+                               out_rgb, out_path, psnr_ref, 0.0, ctx.has_m5_nax, ctx.force_nax_fp16, ok);
+    return ok ? 0 : 2;
+}
+
+/* ============================================================================
+ * K. Pipeline 8: Qwen-Image-2.1 / Qwen-Image-2.1-Turbo
+ *    (32 Single-Stream Blocks D=4096, 32x128, SwiGLU FFN=12288, Shared Global
+ *     Scale-Only AdaLN + tanh Gate, Causal Text Prefix KV Cache, Centered 3D
+ *     Pairwise RoPE [16,56,56], Qwen3-VL-8B TE, AutoencoderKLQwenImage21 64-ch)
+ * ============================================================================ */
+static bool run_mtl_qwen21_vae_decode(
+    MtlDiffCtx& ctx, const std::string& vae_path, const std::vector<float>& lat_n64,
+    uint32_t H_img, uint32_t W_img, std::vector<float>& out_rgb_hwc, double& dec_ms)
+{
+    static const float kQ21Mean[64] = {
+        0.5126f, 0.7721f, -0.0631f, 1.3506f, -0.7855f, -2.1025f, -0.3458f, 1.3722f,
+        1.8873f, -1.7177f, -0.6510f, 0.2732f, 0.7562f, -0.6163f, -1.0277f, 3.8363f,
+        2.0210f, 0.0472f, 0.9320f, 2.0087f, 2.4954f, -0.1391f, -1.4249f, 1.8464f,
+        -0.5236f, 1.2826f, 3.7046f, -1.3035f, 2.7286f, -1.4518f, -1.9036f, -1.9955f,
+        -0.0342f, -1.0265f, -0.7636f, 3.0555f, 0.0746f, -3.0751f, -0.1076f, 1.7376f,
+        -1.0914f, -1.9435f, -0.2784f, -1.3680f, 0.4809f, -0.4433f, 0.3764f, 0.5729f,
+        -2.0595f, 1.0960f, -1.3260f, -2.0211f, -5.0179f, 0.5275f, 4.0162f, 1.8505f,
+        0.3026f, 1.9373f, 1.4937f, 0.2632f, 0.5547f, -1.7121f, -0.1562f, 0.0304f
+    };
+    static const float kQ21Std[64] = {
+        3.2001f, 3.2936f, 3.4321f, 3.0091f, 3.1061f, 4.0379f, 4.0705f, 3.7910f,
+        3.0785f, 3.6500f, 3.9308f, 3.0904f, 2.8778f, 3.7675f, 3.7320f, 5.0756f,
+        3.2864f, 4.0397f, 3.1317f, 4.0443f, 2.9249f, 3.9454f, 3.0988f, 4.2489f,
+        3.4896f, 3.8513f, 3.9323f, 3.4719f, 3.7498f, 4.2830f, 3.5694f, 4.2467f,
+        3.9037f, 3.2947f, 5.0770f, 3.5075f, 3.2700f, 3.4767f, 2.8063f, 5.1125f,
+        3.5327f, 4.7833f, 3.1286f, 4.1819f, 3.8527f, 3.8312f, 3.5605f, 4.3875f,
+        3.9624f, 4.0168f, 3.5643f, 4.0550f, 5.5614f, 4.2963f, 4.4080f, 3.4959f,
+        3.8747f, 3.7608f, 3.5735f, 3.1490f, 3.7662f, 3.6746f, 3.4563f, 3.8161f
+    };
+    @autoreleasepool {
+        auto t0 = std::chrono::steady_clock::now();
+        SafetensorStore st;
+        if (!st.index_path(vae_path)) return false;
+        size_t tb = 0;
+
+        float lmean[64], lstd[64];
+        std::memcpy(lmean, kQ21Mean, sizeof(lmean));
+        std::memcpy(lstd, kQ21Std, sizeof(lstd));
+        JVal vcfg;
+        if (read_json_file(vae_path + "/config.json", vcfg)) {
+            if (const JVal* mv = vcfg.get("latents_mean"); mv && mv->kind == JVal::Arr && mv->arr.size() >= 64u)
+                for (uint32_t c = 0; c < 64u; ++c) lmean[c] = static_cast<float>(mv->arr[c].num);
+            if (const JVal* sv = vcfg.get("latents_std"); sv && sv->kind == JVal::Arr && sv->arr.size() >= 64u)
+                for (uint32_t c = 0; c < 64u; ++c) lstd[c] = static_cast<float>(sv->arr[c].num);
+        }
+
+        const uint32_t H_lat = H_img / 16u, W_lat = W_img / 16u;
+        std::vector<float> z_full(static_cast<size_t>(64u) * H_lat * W_lat);
+        for (uint32_t y = 0; y < H_lat; ++y)
+            for (uint32_t x = 0; x < W_lat; ++x) {
+                const float* src = lat_n64.data() + static_cast<size_t>(y * W_lat + x) * 64u;
+                for (uint32_t c = 0; c < 64u; ++c)
+                    z_full[(static_cast<size_t>(c) * H_lat + y) * W_lat + x] = src[c] * lstd[c] + lmean[c];
+            }
+
+        auto run_res2d = [&](const std::string& p, id<MTLBuffer> bx, id<MTLBuffer> by,
+                             id<MTLBuffer> bt1, id<MTLBuffer> bt2, uint32_t& C_cur, uint32_t h, uint32_t w) {
+            @autoreleasepool {
+                id<MTLBuffer> g1 = load_vec_f32_alias_mtl(ctx.dev, st, p + ".norm1.gamma", p + ".norm1.weight", tb);
+                id<MTLBuffer> g2 = load_vec_f32_alias_mtl(ctx.dev, st, p + ".norm2.gamma", p + ".norm2.weight", tb);
+                MtlConv2d c1, c2, sc;
+                load_mtl_conv2d(ctx.dev, st, p + ".conv1", c1, tb);
+                load_mtl_conv2d(ctx.dev, st, p + ".conv2", c2, tb);
+                bool has_sc = has_conv2d_key(st, p + ".conv_shortcut");
+                if (has_sc) load_mtl_conv2d(ctx.dev, st, p + ".conv_shortcut", sc, tb);
+
+                uint32_t hw = h * w;
+                id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                struct { uint32_t C, S, s; } wp1 = { c1.C_in, hw, 1u }, wp2 = { c2.C_in, hw, 1u };
+                [enc setComputePipelineState:ctx.p_wrms];
+                [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:g1 offset:0 atIndex:1]; [enc setBuffer:bt1 offset:0 atIndex:2]; [enc setBytes:&wp1 length:sizeof(wp1) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(hw, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                encode_conv2d(ctx, enc, c1, bt1, bt2, h, w, 1, 1, 1, 1, 1u);
+
+                [enc setComputePipelineState:ctx.p_wrms];
+                [enc setBuffer:bt2 offset:0 atIndex:0]; [enc setBuffer:g2 offset:0 atIndex:1]; [enc setBuffer:bt1 offset:0 atIndex:2]; [enc setBytes:&wp2 length:sizeof(wp2) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(hw, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                encode_conv2d(ctx, enc, c2, bt1, bt2, h, w, 1, 1, 1, 1, 1u);
+
+                if (has_sc) {
+                    encode_conv2d(ctx, enc, sc, bx, by, h, w, 0, 0, 0, 0, 1u);
+                } else {
+                    [enc endEncoding];
+                    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                    [bl copyFromBuffer:bx sourceOffset:0 toBuffer:by destinationOffset:0 size:static_cast<size_t>(c2.C_out) * hw * 4u];
+                    [bl endEncoding];
+                    enc = [cb computeCommandEncoder];
+                }
+                struct { uint32_t M, H, hg, go, ut, gs; float al; } rg = { c2.C_out, hw, 0u, 0u, 0u, 0u, 1.0f };
+                [enc setComputePipelineState:ctx.p_res_g];
+                [enc setBuffer:by offset:0 atIndex:0]; [enc setBuffer:bt2 offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2]; [enc setBytes:&rg length:sizeof(rg) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(c2.C_out * hw, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                C_cur = c2.C_out;
+            }
+        };
+
+        auto decode_tile_2d = [&](const float* z_in, uint32_t th, uint32_t tw, std::vector<float>& tile_rgb) {
+            uint32_t H_t = th * 16u, W_t = tw * 16u;
+            /* Max activation size across stages: 288 * H_t * W_t (up_blocks.3 out -> up_blocks.4 in) */
+            size_t max_act = std::max<size_t>(static_cast<size_t>(288u) * H_t * W_t, static_cast<size_t>(1152u) * (th * 4u) * (tw * 4u));
+            id<MTLBuffer> b_a = ctx.alloc_f32(max_act), b_b = ctx.alloc_f32(max_act);
+            id<MTLBuffer> b_t1 = ctx.alloc_f32(max_act), b_t2 = ctx.alloc_f32(max_act);
+            id<MTLBuffer> b_orig = ctx.alloc_f32(max_act);
+            std::memcpy([b_a contents], z_in, static_cast<size_t>(64u) * th * tw * 4u);
+
+            uint32_t h = th, w = tw, C = 1152u;
+            {
+                MtlConv2d pqc, cin;
+                load_mtl_conv2d(ctx.dev, st, "post_quant_conv", pqc, tb);
+                load_mtl_conv2d(ctx.dev, st, "decoder.conv_in", cin, tb);
+                C = cin.C_out;
+                id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                encode_conv2d(ctx, enc, pqc, b_a, b_b, h, w, 0, 0, 0, 0, 1u);
+                encode_conv2d(ctx, enc, cin, b_b, b_a, h, w, 1, 1, 1, 1, 1u);
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            }
+            /* Mid block: resnet0 -> single-head ChannelNorm+QKV attention -> resnet1 */
+            run_res2d("decoder.mid_block.resnets.0", b_a, b_b, b_t1, b_t2, C, h, w);
+            std::swap(b_a, b_b);
+            run_mtl_wan_mid_attn3d(ctx, st, "decoder.mid_block.attentions.0", b_a, C, 1u, h, w, tb);
+            run_res2d("decoder.mid_block.resnets.1", b_a, b_b, b_t1, b_t2, C, h, w);
+            std::swap(b_a, b_b);
+
+            /* 5 Residual UpBlocks: temporal_upsample = [true, true, true, false, false] */
+            static const uint32_t kFt[5] = { 2u, 2u, 2u, 1u, 1u };
+            for (uint32_t bi = 0; bi < 5u; ++bi) {
+                std::string bp = "decoder.up_blocks." + std::to_string(bi);
+                uint32_t C_in_blk = C;
+                bool has_up = has_conv2d_key(st, bp + ".upsampler.resample.1");
+                if (has_up) {
+                    id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+                    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                    [bl copyFromBuffer:b_a sourceOffset:0 toBuffer:b_orig destinationOffset:0 size:static_cast<size_t>(C_in_blk) * h * w * 4u];
+                    [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                }
+                for (uint32_t ri = 0; ri < 3u; ++ri) {
+                    run_res2d(bp + ".resnets." + std::to_string(ri), b_a, b_b, b_t1, b_t2, C, h, w);
+                    std::swap(b_a, b_b);
+                }
+                if (has_up) {
+                    MtlConv2d us; load_mtl_conv2d(ctx.dev, st, bp + ".upsampler.resample.1", us, tb);
+                    uint32_t h2 = h * 2u, w2 = w * 2u;
+                    id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    struct { uint32_t BC, H, W; } upp = { us.C_in, h, w };
+                    [enc setComputePipelineState:ctx.p_up2x];
+                    [enc setBuffer:b_a offset:0 atIndex:0]; [enc setBuffer:b_b offset:0 atIndex:1]; [enc setBytes:&upp length:sizeof(upp) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(us.C_in * h2 * w2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    encode_conv2d(ctx, enc, us, b_b, b_a, h2, w2, 1, 1, 1, 1, 1u);
+
+                    uint32_t ft = kFt[bi];
+                    uint32_t repeats = (us.C_out * ft * 4u) / C_in_blk;
+                    struct { uint32_t ci, co, H, W, ft, rep; } dp = { C_in_blk, us.C_out, h, w, ft, repeats };
+                    [enc setComputePipelineState:ctx.p_q21_dup];
+                    [enc setBuffer:b_orig offset:0 atIndex:0]; [enc setBuffer:b_a offset:0 atIndex:1]; [enc setBytes:&dp length:sizeof(dp) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(us.C_out * h2 * w2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    C = us.C_out; h = h2; w = w2;
+                }
+            }
+            {
+                id<MTLBuffer> ng = load_vec_f32_alias_mtl(ctx.dev, st, "decoder.norm_out.gamma", "decoder.norm_out.weight", tb);
+                MtlConv2d cout; load_mtl_conv2d(ctx.dev, st, "decoder.conv_out", cout, tb);
+                uint32_t hw = h * w;
+                id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                struct { uint32_t C, S, s; } wp = { C, hw, 1u };
+                [enc setComputePipelineState:ctx.p_wrms];
+                [enc setBuffer:b_a offset:0 atIndex:0]; [enc setBuffer:ng offset:0 atIndex:1]; [enc setBuffer:b_b offset:0 atIndex:2]; [enc setBytes:&wp length:sizeof(wp) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(hw, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                encode_conv2d(ctx, enc, cout, b_b, b_a, h, w, 1, 1, 1, 1, 1u);
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            }
+            const float* chw = static_cast<const float*>([b_a contents]);
+            size_t hw = static_cast<size_t>(h) * w;
+            tile_rgb.resize(hw * 3u);
+            for (size_t i = 0; i < hw; ++i)
+                for (uint32_t c = 0; c < 3u; ++c)
+                    tile_rgb[i * 3u + c] = std::max(-1.0f, std::min(1.0f, chw[static_cast<size_t>(c) * hw + i])) * 0.5f + 0.5f;
+        };
+
+        if (H_img <= 512u && W_img <= 512u) {
+            decode_tile_2d(z_full.data(), H_lat, W_lat, out_rgb_hwc);
+        } else {
+            const uint32_t tile_lat = 32u, ov_lat = 4u, step_lat = tile_lat - ov_lat;
+            out_rgb_hwc.assign(static_cast<size_t>(H_img) * W_img * 3u, 0.0f);
+            std::vector<float> w_acc(static_cast<size_t>(H_img) * W_img, 0.0f);
+            for (uint32_t ty0 = 0u; ty0 < H_lat; ty0 += step_lat) {
+                uint32_t ty1 = std::min(H_lat, ty0 + tile_lat);
+                if (ty1 == H_lat && ty1 > tile_lat) ty0 = H_lat - tile_lat;
+                uint32_t th = ty1 - ty0;
+                for (uint32_t tx0 = 0u; tx0 < W_lat; tx0 += step_lat) {
+                    uint32_t tx1 = std::min(W_lat, tx0 + tile_lat);
+                    if (tx1 == W_lat && tx1 > tile_lat) tx0 = W_lat - tile_lat;
+                    uint32_t tw = tx1 - tx0;
+                    std::vector<float> z_tile(static_cast<size_t>(64u) * th * tw);
+                    for (uint32_t c = 0u; c < 64u; ++c)
+                        for (uint32_t y = 0u; y < th; ++y)
+                            std::memcpy(&z_tile[(static_cast<size_t>(c) * th + y) * tw],
+                                        &z_full[(static_cast<size_t>(c) * H_lat + (ty0 + y)) * W_lat + tx0], tw * 4u);
+                    std::vector<float> t_rgb;
+                    decode_tile_2d(z_tile.data(), th, tw, t_rgb);
+                    uint32_t py0 = ty0 * 16u, px0 = tx0 * 16u, pH = th * 16u, pW = tw * 16u, blend = ov_lat * 16u;
+                    for (uint32_t y = 0u; y < pH; ++y) {
+                        float wy = 1.0f;
+                        if (ty0 > 0u && y < blend) wy = std::min(wy, cosine_feather(y, blend));
+                        if (ty1 < H_lat && (pH - 1u - y) < blend) wy = std::min(wy, cosine_feather(pH - 1u - y, blend));
+                        for (uint32_t x = 0u; x < pW; ++x) {
+                            float wx = 1.0f;
+                            if (tx0 > 0u && x < blend) wx = std::min(wx, cosine_feather(x, blend));
+                            if (tx1 < W_lat && (pW - 1u - x) < blend) wx = std::min(wx, cosine_feather(pW - 1u - x, blend));
+                            float ww = wy * wx;
+                            size_t di = static_cast<size_t>(py0 + y) * W_img + (px0 + x);
+                            size_t si = static_cast<size_t>(y) * pW + x;
+                            w_acc[di] += ww;
+                            for (uint32_t c = 0u; c < 3u; ++c) out_rgb_hwc[di * 3u + c] += ww * t_rgb[si * 3u + c];
+                        }
+                    }
+                    if (tx1 == W_lat) break;
+                }
+                if (ty1 == H_lat) break;
+            }
+            for (size_t i = 0; i < w_acc.size(); ++i) {
+                float inv = (w_acc[i] > 0.0f) ? (1.0f / w_acc[i]) : 1.0f;
+                for (uint32_t c = 0u; c < 3u; ++c) out_rgb_hwc[i * 3u + c] *= inv;
+            }
+        }
+        dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    }
+}
+
+struct MtlQwen21Block {
+    MtlLinear to_q, to_k, to_v, to_out, gate_layer, proj, mlp_out;
+    id<MTLBuffer> nq = nil, nk = nil;
+};
+
+static int run_qwen_image21_pipeline_mtl(
+    MtlDiffCtx& ctx, const std::string& dit_path, const std::string& te_path, const std::string& vae_path,
+    const std::vector<int32_t>& tok_ids, uint32_t L_txt, uint32_t H_img, uint32_t W_img,
+    uint32_t steps, uint64_t seed, const std::string& requant,
+    const std::string& out_path, const std::string& psnr_ref)
+{
+    const uint32_t D = 4096u, NH = 32u, HD = 128u, FFN = 12288u, TXT_D = 4096u;
+    const uint32_t Hp = H_img / 16u, Wp = W_img / 16u, N_img = Hp * Wp, S_tot = L_txt + N_img;
+
+    /* Qwen3-VL-8B text stack (36L, H=4096, I=12288, QH=32, KVH=8, HD=128, rope_theta=5e6, final norm).
+     * Keep causal LLM text encoder on NAX-FP16 to preserve massive-activation outlier precision (<15 ms delta). */
+    MtlCausalTeCfg te_cfg;
+    te_cfg.V = 151936u; te_cfg.H = TXT_D; te_cfg.I = 12288u; te_cfg.QH = 32u; te_cfg.KVH = 8u; te_cfg.HD = 128u; te_cfg.L = 36u;
+    te_cfg.rope_theta = 5000000.0f; te_cfg.rms_eps = 1e-6f; te_cfg.apply_final_norm = true;
+    id<MTLBuffer> b_txt_raw = ctx.alloc_f32(static_cast<size_t>(L_txt) * TXT_D);
+    uint32_t te_dim = TXT_D;
+    double te_ms = 0.0;
+    {
+        bool prev_fp16 = ctx.force_nax_fp16;
+        ctx.force_nax_fp16 = true;
+        bool ok_te = run_causal_decoder_te_mtl(ctx, te_path, te_cfg, tok_ids, L_txt, b_txt_raw, te_dim, te_ms);
+        ctx.force_nax_fp16 = prev_fp16;
+        if (!ok_te) return 1;
+    }
+
+    DetRng rng(seed);
+    std::vector<float> lat_n64(static_cast<size_t>(N_img) * 64u);
+    rng.fill_randn(lat_n64.data(), lat_n64.size());
+
+    double dit_load_ms = 0.0, dit_ms = 0.0;
+    size_t dit_bytes = 0;
+    const char* qlabel = "MFLUX-Q6";
+
+    @autoreleasepool {
+        auto tl0 = std::chrono::steady_clock::now();
+        SafetensorStore st;
+        if (!st.index_path(dit_path)) return 1;
+
+        MtlLinear img_in, txt_in1, txt_in2, t1, t2, mod_lin, norm_out_lin, proj_out;
+        /* Qwen21ZeroCenterRMSNorm: effective scale = weight + 1.0 */
+        id<MTLBuffer> txt_norm = load_vec_f32_mtl(ctx.dev, st, "txt_in.text_norm.weight", dit_bytes);
+        if (txt_norm) {
+            float* p = static_cast<float*>([txt_norm contents]);
+            for (uint32_t c = 0; c < TXT_D; ++c) p[c] += 1.0f;
+        }
+        load_mtl_linear(ctx.dev, st, "txt_in.in_layer",  D, TXT_D, txt_in1, dit_bytes, requant, false);
+        load_mtl_linear(ctx.dev, st, "txt_in.out_layer", D, D,     txt_in2, dit_bytes, requant, false);
+        load_mtl_linear(ctx.dev, st, "img_in",           D, 64u,   img_in,  dit_bytes, requant, false);
+        load_mtl_linear(ctx.dev, st, "time_text_embed.timestep_embedder.linear_1", D, 256u, t1, dit_bytes, "none", false);
+        load_mtl_linear(ctx.dev, st, "time_text_embed.timestep_embedder.linear_2", D, D,    t2, dit_bytes, "none", false);
+        load_mtl_linear_alias(ctx.dev, st, "modulation.layers.1", "modulation.1", 4u * D, D, mod_lin, dit_bytes, "none", false);
+        load_mtl_linear(ctx.dev, st, "norm_out.linear",  D, D,   norm_out_lin, dit_bytes, "none", false);
+        load_mtl_linear(ctx.dev, st, "proj_out",         64u, D, proj_out,     dit_bytes, "none", false);
+
+        uint32_t n_blks = std::max(1u, count_indexed_blocks(st, "transformer_blocks.", ".attn.to_q", 64u));
+        std::vector<MtlQwen21Block> blks(n_blks);
+        for (uint32_t i = 0; i < n_blks; ++i) {
+            std::string bp = "transformer_blocks." + std::to_string(i);
+            load_mtl_linear(ctx.dev, st, bp + ".attn.to_q",     D, D, blks[i].to_q,   dit_bytes, requant, false);
+            load_mtl_linear(ctx.dev, st, bp + ".attn.to_k",     D, D, blks[i].to_k,   dit_bytes, requant, false);
+            load_mtl_linear(ctx.dev, st, bp + ".attn.to_v",     D, D, blks[i].to_v,   dit_bytes, requant, false);
+            load_mtl_linear(ctx.dev, st, bp + ".attn.to_out.0", D, D, blks[i].to_out, dit_bytes, requant, false);
+            blks[i].nq = load_vec_f32_mtl(ctx.dev, st, bp + ".attn.norm_q.weight", dit_bytes);
+            blks[i].nk = load_vec_f32_mtl(ctx.dev, st, bp + ".attn.norm_k.weight", dit_bytes);
+            load_mtl_linear(ctx.dev, st, bp + ".img_mlp.gate_layer", FFN, D,   blks[i].gate_layer, dit_bytes, requant, false);
+            load_mtl_linear(ctx.dev, st, bp + ".img_mlp.proj",       FFN, D,   blks[i].proj,       dit_bytes, requant, false);
+            load_mtl_linear(ctx.dev, st, bp + ".img_mlp.out",        D,   FFN, blks[i].mlp_out,    dit_bytes, requant, false);
+        }
+        dit_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
+        qlabel = weight_kind_str(blks[0].gate_layer.kind, blks[0].gate_layer.bits);
+
+        /* Qwen21 3D Pairwise RoPE [16, 56, 56], theta=10000:
+         *   text l in [0..L_txt-1]: (l, l, l)
+         *   image (y, x):           (L_txt, y - (Hp - Hp/2), x - (Wp - Wp/2)) */
+        int32_t y_start = -static_cast<int32_t>(Hp - Hp / 2u);
+        int32_t x_start = -static_cast<int32_t>(Wp - Wp / 2u);
+        std::vector<std::vector<float>> coords_t(L_txt, std::vector<float>(3, 0.0f));
+        for (uint32_t l = 0; l < L_txt; ++l) coords_t[l] = { static_cast<float>(l), static_cast<float>(l), static_cast<float>(l) };
+        std::vector<std::vector<float>> coords_i(N_img, std::vector<float>(3, 0.0f));
+        for (uint32_t y = 0; y < Hp; ++y)
+            for (uint32_t x = 0; x < Wp; ++x)
+                coords_i[y * Wp + x] = { static_cast<float>(L_txt), static_cast<float>(y_start + static_cast<int32_t>(y)), static_cast<float>(x_start + static_cast<int32_t>(x)) };
+        std::vector<float> hc_t, hs_t, hc_i, hs_i;
+        host_build_nd_rope(coords_t, { 16u, 56u, 56u }, 10000.0, hc_t, hs_t);
+        host_build_nd_rope(coords_i, { 16u, 56u, 56u }, 10000.0, hc_i, hs_i);
+        id<MTLBuffer> b_cos_t = [ctx.dev newBufferWithBytes:hc_t.data() length:hc_t.size() * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_sin_t = [ctx.dev newBufferWithBytes:hs_t.data() length:hs_t.size() * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_cos_i = [ctx.dev newBufferWithBytes:hc_i.data() length:hc_i.size() * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_sin_i = [ctx.dev newBufferWithBytes:hs_i.data() length:hs_i.size() * 4 options:MTLResourceStorageModeShared];
+
+        /* Read Turbo sample_sigmas from parent model_index.json if available */
+        std::vector<float> grid;
+        {
+            size_t sl = dit_path.find_last_of('/');
+            std::string root = (sl == std::string::npos) ? "." : dit_path.substr(0, sl);
+            JVal mi;
+            if (read_json_file(root + "/model_index.json", mi)) {
+                if (const JVal* ss = mi.get("sample_sigmas"); ss && ss->kind == JVal::Arr && !ss->arr.empty())
+                    for (const auto& v : ss->arr) grid.push_back(static_cast<float>(v.num));
+            }
+        }
+        std::vector<float> sigmas(steps + 1u);
+        if (!grid.empty()) {
+            if (steps == grid.size()) {
+                for (uint32_t i = 0; i < steps; ++i) sigmas[i] = grid[i];
+            } else {
+                for (uint32_t i = 0; i < steps; ++i) {
+                    double u = (steps == 1u) ? 0.0 : (static_cast<double>(i) * static_cast<double>(grid.size() - 1u) / static_cast<double>(steps - 1u));
+                    size_t i0 = static_cast<size_t>(std::floor(u)), i1 = std::min(grid.size() - 1u, i0 + 1u);
+                    double f = u - static_cast<double>(i0);
+                    sigmas[i] = static_cast<float>(grid[i0] * (1.0 - f) + grid[i1] * f);
+                }
+            }
+        } else {
+            for (uint32_t i = 0; i < steps; ++i) sigmas[i] = 1.0f - static_cast<float>(i) / static_cast<float>(steps);
+        }
+        sigmas[steps] = 0.0f;
+
+        /* Pre-allocate scratch & per-block cached Text Prefix K/V (causal_condition: t=0, invariant across steps!) */
+        uint32_t M_max = std::max(L_txt, N_img);
+        id<MTLBuffer> b_lat_in = ctx.alloc_f32(static_cast<size_t>(N_img) * 64u);
+        id<MTLBuffer> b_x      = ctx.alloc_f32(static_cast<size_t>(M_max) * D);
+        id<MTLBuffer> b_n      = ctx.alloc_f32(static_cast<size_t>(M_max) * D);
+        id<MTLBuffer> b_q      = ctx.alloc_f32(static_cast<size_t>(M_max) * D);
+        id<MTLBuffer> b_k      = ctx.alloc_f32(static_cast<size_t>(S_tot) * D);
+        id<MTLBuffer> b_v      = ctx.alloc_f32(static_cast<size_t>(S_tot) * D);
+        id<MTLBuffer> b_att    = ctx.alloc_f32(static_cast<size_t>(M_max) * D);
+        id<MTLBuffer> b_o      = ctx.alloc_f32(static_cast<size_t>(M_max) * D);
+        id<MTLBuffer> b_g      = ctx.alloc_f32(static_cast<size_t>(M_max) * FFN);
+        id<MTLBuffer> b_u      = ctx.alloc_f32(static_cast<size_t>(M_max) * FFN);
+        id<MTLBuffer> b_t256   = ctx.alloc_f32(256u), b_tmp = ctx.alloc_f32(D), b_temb = ctx.alloc_f32(D);
+        id<MTLBuffer> b_mod    = ctx.alloc_f32(5u * D); /* [scale1, gate1, scale2, gate2, zeros(D)] */
+        id<MTLBuffer> b_mo     = ctx.alloc_f32(2u * D); /* [scale_out, zeros(D)] */
+        id<MTLBuffer> b_vout   = ctx.alloc_f32(static_cast<size_t>(N_img) * 64u);
+        std::memset([b_mod contents], 0, 5u * D * 4u);
+        std::memset([b_mo contents],  0, 2u * D * 4u);
+
+        std::vector<id<MTLBuffer>> txt_k_cache(n_blks), txt_v_cache(n_blks);
+        for (uint32_t i = 0; i < n_blks; ++i) {
+            txt_k_cache[i] = ctx.alloc_f32(static_cast<size_t>(L_txt) * D);
+            txt_v_cache[i] = ctx.alloc_f32(static_cast<size_t>(L_txt) * D);
+        }
+
+        auto td0 = std::chrono::steady_clock::now();
+
+        /* 1. Compute Text Prefix K/V Cache ONCE at t = 0 (causal attention over text only;
+         *    use NAX-FP16 for the one-shot L_txt prefix to preserve conditioning outlier fidelity). */
+        {
+            bool prev_fp16 = ctx.force_nax_fp16;
+            ctx.force_nax_fp16 = true;
+            host_timestep_sinusoidal(0.0f, 256u, static_cast<float*>([b_t256 contents]), false, false);
+            id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            struct { uint32_t n, k; } uas = { D, 0u }, uag = { L_txt * D, 1u };
+            ctx.encode_linear(enc, t1, b_t256, 0, b_tmp, 0, 1u);
+            [enc setComputePipelineState:ctx.p_uact]; [enc setBuffer:b_tmp offset:0 atIndex:0]; [enc setBytes:&uas length:sizeof(uas) atIndex:1];
+            [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            ctx.encode_linear(enc, t2, b_tmp, 0, b_temb, 0, 1u);
+            [enc setComputePipelineState:ctx.p_uact]; [enc setBuffer:b_temb offset:0 atIndex:0]; [enc setBytes:&uas length:sizeof(uas) atIndex:1];
+            [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            ctx.encode_linear(enc, mod_lin, b_temb, 0, b_mod, 0, 1u);
+
+            struct { uint32_t M, H; float eps; uint32_t hw; } rpt = { L_txt, TXT_D, 1e-6f, 1u };
+            [enc setComputePipelineState:ctx.p_rms];
+            [enc setBuffer:b_txt_raw offset:0 atIndex:0]; [enc setBuffer:txt_norm offset:0 atIndex:1]; [enc setBuffer:b_n offset:0 atIndex:2]; [enc setBytes:&rpt length:sizeof(rpt) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(L_txt, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            ctx.encode_linear(enc, txt_in1, b_n, 0, b_o, 0, L_txt);
+            [enc setComputePipelineState:ctx.p_uact]; [enc setBuffer:b_o offset:0 atIndex:0]; [enc setBytes:&uag length:sizeof(uag) atIndex:1];
+            [enc dispatchThreads:MTLSizeMake(L_txt * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            ctx.encode_linear(enc, txt_in2, b_o, 0, b_x, 0, L_txt);
+
+            for (uint32_t bi = 0; bi < n_blks; ++bi) {
+                const auto& b = blks[bi];
+                struct { uint32_t M, H; float eps; uint32_t wb, hm, sco, sho, ms; }
+                    ln1 = { L_txt, D, 1e-6f, 0u, 1u, 0u,      4u * D, 0u },
+                    ln2 = { L_txt, D, 1e-6f, 0u, 1u, 2u * D,  4u * D, 0u };
+                [enc setComputePipelineState:ctx.p_ln_mod];
+                [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:ctx.dummy offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2];
+                [enc setBuffer:b_mod offset:0 atIndex:3]; [enc setBuffer:b_n offset:0 atIndex:4]; [enc setBytes:&ln1 length:sizeof(ln1) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(L_txt, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                ctx.encode_linear(enc, b.to_q, b_n, 0, b_q, 0, L_txt);
+                ctx.encode_linear(enc, b.to_k, b_n, 0, txt_k_cache[bi], 0, L_txt);
+                ctx.encode_linear(enc, b.to_v, b_n, 0, txt_v_cache[bi], 0, L_txt);
+
+                struct { uint32_t M, nh, hd; float eps; } hr = { L_txt, NH, HD, 1e-6f };
+                [enc setComputePipelineState:ctx.p_hrms];
+                [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b.nq offset:0 atIndex:1]; [enc setBytes:&hr length:sizeof(hr) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(NH, L_txt, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc setBuffer:txt_k_cache[bi] offset:0 atIndex:0]; [enc setBuffer:b.nk offset:0 atIndex:1]; [enc setBytes:&hr length:sizeof(hr) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(NH, L_txt, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                struct { uint32_t S, nh, hd; } rpp = { L_txt, NH, HD };
+                [enc setComputePipelineState:ctx.p_rpair];
+                [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b_cos_t offset:0 atIndex:1]; [enc setBuffer:b_sin_t offset:0 atIndex:2]; [enc setBytes:&rpp length:sizeof(rpp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(NH, L_txt, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc setBuffer:txt_k_cache[bi] offset:0 atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(NH, L_txt, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+                ctx.encode_sdpa(enc, b_q, 0, txt_k_cache[bi], 0, txt_v_cache[bi], 0, nil, b_att, L_txt, L_txt, L_txt, NH, NH, HD, 1.0f / std::sqrt(128.0f), 1u, 0u);
+                ctx.encode_linear(enc, b.to_out, b_att, 0, b_o, 0, L_txt);
+
+                struct { uint32_t M, H, hg, go, ut, gs; float al; }
+                    rg1 = { L_txt, D, 1u, D,      1u, 0u, 1.0f },
+                    rg2 = { L_txt, D, 1u, 3u * D, 1u, 0u, 1.0f };
+                [enc setComputePipelineState:ctx.p_res_g];
+                [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:b_o offset:0 atIndex:1]; [enc setBuffer:b_mod offset:0 atIndex:2]; [enc setBytes:&rg1 length:sizeof(rg1) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(L_txt * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:ctx.p_ln_mod];
+                [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:ctx.dummy offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2];
+                [enc setBuffer:b_mod offset:0 atIndex:3]; [enc setBuffer:b_n offset:0 atIndex:4]; [enc setBytes:&ln2 length:sizeof(ln2) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(L_txt, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                ctx.encode_linear(enc, b.gate_layer, b_n, 0, b_g, 0, L_txt);
+                ctx.encode_linear(enc, b.proj,       b_n, 0, b_u, 0, L_txt);
+                struct { uint32_t n, k; } ap = { L_txt * FFN, 0u };
+                [enc setComputePipelineState:ctx.p_act_pair];
+                [enc setBuffer:b_g offset:0 atIndex:0]; [enc setBuffer:b_u offset:0 atIndex:1]; [enc setBuffer:b_g offset:0 atIndex:2]; [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(L_txt * FFN, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                ctx.encode_linear(enc, b.mlp_out, b_g, 0, b_o, 0, L_txt);
+                [enc setComputePipelineState:ctx.p_res_g];
+                [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:b_o offset:0 atIndex:1]; [enc setBuffer:b_mod offset:0 atIndex:2]; [enc setBytes:&rg2 length:sizeof(rg2) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(L_txt * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            ctx.force_nax_fp16 = prev_fp16;
+        }
+
+        /* 2. Denoising Loop over Image Tokens Only (reusing cached Text K/V!) */
+        const size_t txt_kv_bytes = static_cast<size_t>(L_txt) * D * 4u;
+        for (uint32_t st_i = 0; st_i < steps; ++st_i) {
+            float sig = sigmas[st_i], sig_nxt = sigmas[st_i + 1u];
+            host_timestep_sinusoidal(sig * 1000.0f, 256u, static_cast<float*>([b_t256 contents]), false, false);
+            std::memcpy([b_lat_in contents], lat_n64.data(), lat_n64.size() * 4u);
+
+            id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            struct { uint32_t n, k; } uas = { D, 0u };
+            ctx.encode_linear(enc, t1, b_t256, 0, b_tmp, 0, 1u);
+            [enc setComputePipelineState:ctx.p_uact]; [enc setBuffer:b_tmp offset:0 atIndex:0]; [enc setBytes:&uas length:sizeof(uas) atIndex:1];
+            [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            ctx.encode_linear(enc, t2, b_tmp, 0, b_temb, 0, 1u);
+            [enc setComputePipelineState:ctx.p_uact]; [enc setBuffer:b_temb offset:0 atIndex:0]; [enc setBytes:&uas length:sizeof(uas) atIndex:1];
+            [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            ctx.encode_linear(enc, mod_lin, b_temb, 0, b_mod, 0, 1u);
+            ctx.encode_linear(enc, img_in, b_lat_in, 0, b_x, 0, N_img);
+
+            for (uint32_t bi = 0; bi < n_blks; ++bi) {
+                const auto& b = blks[bi];
+                struct { uint32_t M, H; float eps; uint32_t wb, hm, sco, sho, ms; }
+                    ln1 = { N_img, D, 1e-6f, 0u, 1u, 0u,     4u * D, 0u },
+                    ln2 = { N_img, D, 1e-6f, 0u, 1u, 2u * D, 4u * D, 0u };
+                [enc setComputePipelineState:ctx.p_ln_mod];
+                [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:ctx.dummy offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2];
+                [enc setBuffer:b_mod offset:0 atIndex:3]; [enc setBuffer:b_n offset:0 atIndex:4]; [enc setBytes:&ln1 length:sizeof(ln1) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(N_img, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                ctx.encode_linear(enc, b.to_q, b_n, 0, b_q, 0, N_img);
+                ctx.encode_linear(enc, b.to_k, b_n, 0, b_k, txt_kv_bytes, N_img);
+                ctx.encode_linear(enc, b.to_v, b_n, 0, b_v, txt_kv_bytes, N_img);
+
+                struct { uint32_t M, nh, hd; float eps; } hr = { N_img, NH, HD, 1e-6f };
+                [enc setComputePipelineState:ctx.p_hrms];
+                [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b.nq offset:0 atIndex:1]; [enc setBytes:&hr length:sizeof(hr) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(NH, N_img, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc setBuffer:b_k offset:txt_kv_bytes atIndex:0]; [enc setBuffer:b.nk offset:0 atIndex:1]; [enc setBytes:&hr length:sizeof(hr) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(NH, N_img, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                struct { uint32_t S, nh, hd; } rpp = { N_img, NH, HD };
+                [enc setComputePipelineState:ctx.p_rpair];
+                [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b_cos_i offset:0 atIndex:1]; [enc setBuffer:b_sin_i offset:0 atIndex:2]; [enc setBytes:&rpp length:sizeof(rpp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(NH, N_img, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc setBuffer:b_k offset:txt_kv_bytes atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(NH, N_img, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+                [enc endEncoding];
+                id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+                [bl copyFromBuffer:txt_k_cache[bi] sourceOffset:0 toBuffer:b_k destinationOffset:0 size:txt_kv_bytes];
+                [bl copyFromBuffer:txt_v_cache[bi] sourceOffset:0 toBuffer:b_v destinationOffset:0 size:txt_kv_bytes];
+                [bl endEncoding];
+                enc = [cb computeCommandEncoder];
+
+                ctx.encode_sdpa(enc, b_q, 0, b_k, 0, b_v, 0, nil, b_att, N_img, S_tot, S_tot, NH, NH, HD, 1.0f / std::sqrt(128.0f), 0u, 0u);
+                ctx.encode_linear(enc, b.to_out, b_att, 0, b_o, 0, N_img);
+
+                struct { uint32_t M, H, hg, go, ut, gs; float al; }
+                    rg1 = { N_img, D, 1u, D,      1u, 0u, 1.0f },
+                    rg2 = { N_img, D, 1u, 3u * D, 1u, 0u, 1.0f };
+                [enc setComputePipelineState:ctx.p_res_g];
+                [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:b_o offset:0 atIndex:1]; [enc setBuffer:b_mod offset:0 atIndex:2]; [enc setBytes:&rg1 length:sizeof(rg1) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(N_img * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:ctx.p_ln_mod];
+                [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:ctx.dummy offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2];
+                [enc setBuffer:b_mod offset:0 atIndex:3]; [enc setBuffer:b_n offset:0 atIndex:4]; [enc setBytes:&ln2 length:sizeof(ln2) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(N_img, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                ctx.encode_linear(enc, b.gate_layer, b_n, 0, b_g, 0, N_img);
+                ctx.encode_linear(enc, b.proj,       b_n, 0, b_u, 0, N_img);
+                struct { uint32_t n, k; } ap = { N_img * FFN, 0u };
+                [enc setComputePipelineState:ctx.p_act_pair];
+                [enc setBuffer:b_g offset:0 atIndex:0]; [enc setBuffer:b_u offset:0 atIndex:1]; [enc setBuffer:b_g offset:0 atIndex:2]; [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(N_img * FFN, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                ctx.encode_linear(enc, b.mlp_out, b_g, 0, b_o, 0, N_img);
+                [enc setComputePipelineState:ctx.p_res_g];
+                [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:b_o offset:0 atIndex:1]; [enc setBuffer:b_mod offset:0 atIndex:2]; [enc setBytes:&rg2 length:sizeof(rg2) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(N_img * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            /* norm_out: scale = norm_out.linear(SiLU(temb)) (b_temb already has SiLU applied!) */
+            ctx.encode_linear(enc, norm_out_lin, b_temb, 0, b_mo, 0, 1u);
+            struct { uint32_t M, H; float eps; uint32_t wb, hm, sco, sho, ms; } lno = { N_img, D, 1e-6f, 0u, 1u, 0u, D, 0u };
+            [enc setComputePipelineState:ctx.p_ln_mod];
+            [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:ctx.dummy offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2];
+            [enc setBuffer:b_mo offset:0 atIndex:3]; [enc setBuffer:b_n offset:0 atIndex:4]; [enc setBytes:&lno length:sizeof(lno) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(N_img, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            ctx.encode_linear(enc, proj_out, b_n, 0, b_vout, 0, N_img);
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+            const float* vp = static_cast<const float*>([b_vout contents]);
+            float dt = sig_nxt - sig;
+            for (size_t i = 0; i < lat_n64.size(); ++i) lat_n64[i] += dt * vp[i];
+        }
+        dit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+    }
+
+    std::vector<float> out_rgb;
+    double vae_dec_ms = 0.0;
+    if (!run_mtl_qwen21_vae_decode(ctx, vae_path, lat_n64, H_img, W_img, out_rgb, vae_dec_ms)) return 1;
+    bool ok = false;
+    print_image_stats_and_save("qwen_image21", "txt2img", qlabel, W_img, H_img, steps, dit_bytes,
                                te_ms, dit_load_ms, dit_ms, 0.0, vae_dec_ms,
                                out_rgb, out_path, psnr_ref, 0.0, ctx.has_m5_nax, ctx.force_nax_fp16, ok);
     return ok ? 0 : 2;

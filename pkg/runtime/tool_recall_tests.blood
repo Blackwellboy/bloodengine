@@ -1,0 +1,198 @@
+namespace bloodengine.runtime
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_tool_recall_hot_path(
+    mut cache: ToolRecallCache,
+    call_id: [u8],
+    reordered_args: [u8],
+    mutated_args: [u8],
+    expected_original: [u8],
+) -> (bool, bool, bool, bool) {
+    let h1 = json_canonical_hash(expected_original)
+    let h2 = json_canonical_hash(reordered_args)
+    let eq_ok = json_canonical_equal(expected_original, reordered_args)
+    let hit = cache.recall_original_bytes(call_id, reordered_args)
+    let hit_exact = match hit {
+        .Some(orig) => std.bytes.cmp(orig, expected_original) == .Equal,
+        .None => false,
+    }
+    let miss = cache.recall_original_bytes(call_id, mutated_args)
+    (h1 == h2 && h1.is_some(), eq_ok, hit_exact, miss.is_none())
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_record_and_recall(
+    mut cache: ToolRecallCache,
+    call_id: [u8],
+    emitted: [u8],
+    reordered: [u8],
+) -> bool {
+    let ok = cache.record_emission(call_id, emitted)
+    let recalled = cache.recall_original_bytes(call_id, reordered)
+    ok && match recalled {
+        .Some(b) => std.bytes.cmp(b, emitted) == .Equal,
+        .None => false,
+    }
+}
+
+test "tool_recall: reordered object keys recall exact original bytes while modified values miss" {
+    let cache = ToolRecallCache.new(16u32, 16384u32)
+    let emitted = "{\"path\":\"src/main.blood\",\"line\":42,\"content\":\"fn main() {}\\n\",\"create\":true}"
+    let reordered = "{\n  \"content\": \"fn main() {}\\n\",\n  \"create\": true,\n  \"line\": 42,\n  \"path\": \"src/main.blood\"\n}"
+    let modified_val = "{\"content\":\"fn main() {}\\n\",\"create\":false,\"line\":42,\"path\":\"src/main.blood\"}"
+    let extra_field = "{\"content\":\"fn main() {}\\n\",\"create\":true,\"line\":42,\"path\":\"src/main.blood\",\"extra\":1}"
+
+    assert cache.record_emission_str("call_001", emitted)
+    assert cache.len() == 1u32
+
+    // Reordered keys + whitespace reformatted -> recalls EXACT original model-emitted byte slice!
+    let hit = cache.recall_original_str_bytes("call_001", reordered)
+    let emitted_raw: [u8] = emitted
+    assert hit is .Some(orig) && std.bytes.cmp(orig, emitted_raw) == .Equal
+    assert cache.hits == 1u64
+
+    // Modified boolean value -> MUST return `.None` so client's edited string is preserved verbatim!
+    assert cache.recall_original_str_bytes("call_001", modified_val).is_none()
+    // Extra key -> MUST return `.None`!
+    assert cache.recall_original_str_bytes("call_001", extra_field).is_none()
+    // Unknown call_id -> MUST return `.None`!
+    assert cache.recall_original_str_bytes("call_999", reordered).is_none()
+    assert cache.semantic_mismatches == 2u64 && cache.misses == 1u64
+}
+
+test "tool_recall: nested object order independence vs strict array order sensitivity" {
+    let a = "{\"meta\":{\"z\":1,\"a\":[{\"k2\":true,\"k1\":null},10,20]},\"tags\":[\"fast\",\"safe\"]}"
+    let b_same = "{\"tags\":[\"fast\",\"safe\"],\"meta\":{\"a\":[{\"k1\":null,\"k2\":true},10,20],\"z\":1}}"
+    let c_arr_swapped = "{\"tags\":[\"safe\",\"fast\"],\"meta\":{\"a\":[{\"k1\":null,\"k2\":true},10,20],\"z\":1}}"
+    let d_nested_arr_swapped = "{\"tags\":[\"fast\",\"safe\"],\"meta\":{\"a\":[20,10,{\"k1\":null,\"k2\":true}],\"z\":1}}"
+
+    assert json_canonical_equal_str(a, b_same)
+    assert json_canonical_hash_str(a) == json_canonical_hash_str(b_same)
+
+    // Array order MUST matter at both top-level and nested arrays!
+    assert !json_canonical_equal_str(a, c_arr_swapped)
+    assert json_canonical_hash_str(a) != json_canonical_hash_str(c_arr_swapped)
+    assert !json_canonical_equal_str(a, d_nested_arr_swapped)
+    assert json_canonical_hash_str(a) != json_canonical_hash_str(d_nested_arr_swapped)
+
+    let cache = ToolRecallCache.new(8u32, 8192u32)
+    assert cache.record_emission_str("call_nested", a)
+    let a_raw: [u8] = a
+    let r_hit = cache.recall_original_str_bytes("call_nested", b_same)
+    assert r_hit is .Some(orig) && std.bytes.cmp(orig, a_raw) == .Equal
+    assert cache.recall_original_str_bytes("call_nested", c_arr_swapped).is_none()
+    assert cache.recall_original_str_bytes("call_nested", d_nested_arr_swapped).is_none()
+}
+
+test "tool_recall: string escape normalization, exact decimal canonicalization, and malformed JSON rejection" {
+    // Escaped slash, \uXXXX ASCII, \u000a vs \n, and UTF-16 surrogate pair vs raw UTF-8 emoji!
+    let s1 = "{\"p\":\"a\\/b\",\"u\":\"\\u0041\\u000a\",\"e\":\"\\uD83D\\uDE00\"}"
+    let s2 = "{\"e\":\"😀\",\"u\":\"A\\n\",\"p\":\"a/b\"}"
+    assert json_canonical_equal_str(s1, s2)
+    assert json_canonical_hash_str(s1) == json_canonical_hash_str(s2)
+
+    // Exact arbitrary-precision decimal number normalization (`1e2 == 100.0`, `-0 == 0`, >2^53 precision!)
+    let n1 = "{\"a\":100,\"b\":-0.0,\"c\":1.50,\"d\":0.01e4,\"big\":9007199254740993}"
+    let n2 = "{\"big\":9007199254740993,\"d\":100.0,\"c\":15e-1,\"b\":0,\"a\":1e+2}"
+    let n_diff_big = "{\"big\":9007199254740992,\"d\":100.0,\"c\":15e-1,\"b\":0,\"a\":1e+2}"
+    assert json_canonical_equal_str(n1, n2)
+    assert json_canonical_hash_str(n1) == json_canonical_hash_str(n2)
+    assert !json_canonical_equal_str(n1, n_diff_big)
+
+    // String `"1"` != number `1`
+    assert !json_canonical_equal_str("{\"x\":\"1\"}", "{\"x\":1}")
+
+    // Malformed JSON MUST be rejected cleanly (`false` / `.None`)
+    assert json_canonical_hash_str("{bad}").is_none()
+    assert json_canonical_hash_str("{\"x\":01}").is_none()
+    assert json_canonical_hash_str("{\"x\":1} trailing").is_none()
+    assert json_canonical_hash_str("{\"x\":\"\\uD800\"}").is_none()
+    assert !json_canonical_equal_str("{bad}", "{bad}")
+}
+
+test "tool_recall: bounded ring/LRU eviction preserves hot entries and never corrupts arena" {
+    let cache = ToolRecallCache.new(3u32, 4096u32)
+    assert cache.record_emission_str("id_1", "{\"k\":1,\"v\":\"one\"}")
+    assert cache.record_emission_str("id_2", "{\"k\":2,\"v\":\"two\"}")
+    assert cache.record_emission_str("id_3", "{\"k\":3,\"v\":\"three\"}")
+    assert cache.len() == 3u32
+
+    // Touch `id_1` to promote it to MRU -> `id_2` is now the oldest LRU victim!
+    let hit1 = cache.recall_original_str_bytes("id_1", "{\"v\":\"one\",\"k\":1}")
+    assert hit1.is_some()
+
+    // Insert `id_4` -> evicts `id_2`, keeps `id_1`, `id_3`, `id_4` intact!
+    assert cache.record_emission_str("id_4", "{\"k\":4,\"v\":\"four\"}")
+    assert cache.len() == 3u32 && cache.evictions >= 1u64
+    assert cache.recall_original_str_bytes("id_2", "{\"k\":2,\"v\":\"two\"}").is_none()
+    assert cache.recall_original_str_bytes("id_1", "{\"v\":\"one\",\"k\":1}").is_some()
+    assert cache.recall_original_str_bytes("id_3", "{\"v\":\"three\",\"k\":3}").is_some()
+    assert cache.recall_original_str_bytes("id_4", "{\"v\":\"four\",\"k\":4}").is_some()
+}
+
+test "tool_recall: mathematical @budget(max_heap_allocs: 0, max_buffer_copies: 0) proof on hot insert and lookup" {
+    let cache = ToolRecallCache.new(16u32, 16384u32)
+    let cid: [u8] = "toolu_01ABC"
+    let orig: [u8] = "{\"cmd\":\"blood test\",\"cwd\":\"/workspace\",\"timeout\":30}"
+    let reordered: [u8] = "{\"timeout\": 30, \"cwd\": \"/workspace\", \"cmd\": \"blood test\"}"
+    let mutated: [u8] = "{\"timeout\": 60, \"cwd\": \"/workspace\", \"cmd\": \"blood test\"}"
+
+    // Prove ZERO heap allocations on `record_emission` + `recall_original_bytes`!
+    assert zero_alloc_record_and_recall(mut cache, cid, orig, reordered)
+
+    // Prove ZERO heap allocations on `json_canonical_hash`, `json_canonical_equal`, hit & miss!
+    let res = zero_alloc_tool_recall_hot_path(mut cache, cid, reordered, mutated, orig)
+    assert res.0 && res.1 && res.2 && res.3
+}
+
+test "tool_recall: duplicate keys, empty containers, depth bound > 64, and args_ring wrap-around" {
+    // Empty containers with varied whitespace
+    assert json_canonical_equal_str("{}", "{ \n\t }")
+    assert json_canonical_equal_str("[]", "[ \r\n ]")
+    assert !json_canonical_equal_str("{}", "[]")
+
+    // Duplicate object keys handled accurately (no false positives!)
+    assert !json_canonical_equal_str("{\"a\":1,\"a\":2}", "{\"a\":1,\"b\":2}")
+    assert json_canonical_equal_str("{\"a\":1,\"a\":2}", "{\"a\":2,\"a\":1}")
+
+    // Depth > 64 rejected cleanly without stack overflow
+    let deep: Vec<u8> = Vec.with_capacity(200u64)
+    let d: u32 = 0u32
+    while d < 70u32 {
+        deep.push('[')
+        d += 1u32
+    }
+    let d2: u32 = 0u32
+    while d2 < 70u32 {
+        deep.push(']')
+        d2 += 1u32
+    }
+    assert json_canonical_hash(deep).is_none()
+    assert !json_canonical_equal(deep, deep)
+
+    // Args-ring wrap-around cleanly evicts overwritten entry and keeps new entry intact!
+    let ring_cache = ToolRecallCache.new(8u32, 4096u32)
+    let big_a: Vec<u8> = Vec.with_capacity(3000u64)
+    big_a.push_bytes(b"{\"k\":\"")
+    let i: u32 = 0u32
+    while i < 2500u32 {
+        big_a.push('a')
+        i += 1u32
+    }
+    big_a.push_bytes(b"\"}")
+    let big_b: Vec<u8> = Vec.with_capacity(3000u64)
+    big_b.push_bytes(b"{\"k\":\"")
+    let j: u32 = 0u32
+    while j < 2500u32 {
+        big_b.push('b')
+        j += 1u32
+    }
+    big_b.push_bytes(b"\"}")
+
+    assert ring_cache.record_emission(b"wrap_1", big_a)
+    assert ring_cache.record_emission(b"wrap_2", big_b)
+    // `wrap_2` wrapped `args_ring` to offset 0 and cleanly evicted `wrap_1`!
+    assert ring_cache.recall_original_bytes(b"wrap_1", big_a).is_none()
+    let w2 = ring_cache.recall_original_bytes(b"wrap_2", big_b)
+    assert w2 is .Some(orig2) && std.bytes.cmp(orig2, big_b) == .Equal
+}

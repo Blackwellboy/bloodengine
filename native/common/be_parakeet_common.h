@@ -69,6 +69,8 @@ static inline bool be_load_wav_16k(const std::string& path, BeWavAudio& out) {
             memcpy(&channels, buf.data() + pos + 2, 2);
             memcpy(&sr, buf.data() + pos + 4, 4);
             memcpy(&bits_per_sample, buf.data() + pos + 14, 2);
+            /* WAVE_FORMAT_EXTENSIBLE: the real tag opens the SubFormat GUID. */
+            if (audio_fmt == 0xFFFEu && csz >= 40) memcpy(&audio_fmt, buf.data() + pos + 24, 2);
         } else if (memcmp(&cid, "data", 4) == 0) {
             data_ptr = buf.data() + pos;
             data_bytes = csz;

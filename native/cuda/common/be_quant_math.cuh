@@ -93,7 +93,7 @@ __host__ __device__ __forceinline__ uint16_t f32_to_bf16_bits_rn(float v) {
 __host__ __device__ __forceinline__ __nv_bfloat16 f32_to_bf16_rn_exact(float v) {
     uint16_t bits = f32_to_bf16_bits_rn(v);
     __nv_bfloat16 out;
-    memcpy(&out, &bits, sizeof(uint16_t));
+    memcpy(static_cast<void*>(&out), &bits, sizeof(uint16_t));
     return out;
 }
 
@@ -344,17 +344,67 @@ __device__ __forceinline__ uint8_t f32_to_fp8_e4m3(float v) {
 #endif
 }
 
+/* Hardware-accelerated FP32x2 -> BF16x2 pack (full +-3.38e38 dynamic range; immune to 65,504 FP16 BOS overflow) */
+__device__ __forceinline__ uint32_t pack_bf16x2_u32(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t bits;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(bits) : "f"(a), "f"(b));
+    return bits;
+#else
+    __nv_bfloat162 p = __floats2bfloat162_rn(a, b);
+    uint32_t bits;
+    memcpy(&bits, &p, sizeof(uint32_t));
+    return bits;
+#endif
+}
+
+/* Bare FP8 E4M3 (bounded in [-448, 448], exact in binary16) unpacked directly to IEEE FP32
+ * without any __half2 intermediate or FP16 arithmetic, preventing 65,504 BOS-spike overflows
+ * when subsequently scaled by attention-sink / row scale factors! */
 __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t raw) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     uint32_t h2;
     uint16_t b16 = static_cast<uint16_t>(raw);
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(b16));
-    return __low2float(*reinterpret_cast<const __half2*>(&h2));
+    uint16_t lo = static_cast<uint16_t>(h2 & 0xFFFFu);
+    __half h;
+    memcpy(&h, &lo, sizeof(uint16_t));
+    return __half2float(h);
 #else
     __nv_fp8_e4m3 q;
-    *reinterpret_cast<uint8_t*>(&q) = raw;
+    memcpy(&q, &raw, sizeof(uint8_t));
     return static_cast<float>(q);
 #endif
+}
+
+/* Dual E4M3 unpack directly to IEEE float2 (zero __half2 reinterpret / zero FP16 arithmetic) */
+__device__ __forceinline__ float2 fp8_e4m3x2_to_f32x2(uint16_t raw2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t h2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(raw2));
+    uint16_t lo = static_cast<uint16_t>(h2 & 0xFFFFu);
+    uint16_t hi = static_cast<uint16_t>(h2 >> 16u);
+    __half h0, h1;
+    memcpy(&h0, &lo, sizeof(uint16_t));
+    memcpy(&h1, &hi, sizeof(uint16_t));
+    return make_float2(__half2float(h0), __half2float(h1));
+#else
+    uint8_t b0 = static_cast<uint8_t>(raw2 & 0xFFu);
+    uint8_t b1 = static_cast<uint8_t>(raw2 >> 8u);
+    __nv_fp8_e4m3 q0, q1;
+    memcpy(&q0, &b0, sizeof(uint8_t));
+    memcpy(&q1, &b1, sizeof(uint8_t));
+    return make_float2(static_cast<float>(q0), static_cast<float>(q1));
+#endif
+}
+
+/* BOS-safe E4M3x2 -> __nv_bfloat162 unpack (exact for all E4M3 codes, +-3.38e38 range) */
+__device__ __forceinline__ __nv_bfloat162 fp8_e4m3x2_to_bf16x2(uint16_t raw2) {
+    float2 f = fp8_e4m3x2_to_f32x2(raw2);
+    uint32_t bits = pack_bf16x2_u32(f.x, f.y);
+    __nv_bfloat162 out;
+    memcpy(&out, &bits, sizeof(uint32_t));
+    return out;
 }
 
 __device__ __forceinline__ uint32_t pack4_fp8_e4m3(float a, float b, float c, float d) {
@@ -382,6 +432,16 @@ __device__ __forceinline__ float decode_e2m1_f32(uint32_t nib) {
         ? sgn
         : ((e == 0u) ? (sgn | 0x3F000000u) : (sgn | ((126u + e) << 23u) | (m << 22u)));
     return __uint_as_float(bits);
+}
+
+/* BOS-safe E2M1x2 -> __nv_bfloat162 unpack (exact for all 16 E2M1 codes, +-3.38e38 range, 0 LUT/spills) */
+__device__ __forceinline__ __nv_bfloat162 e2m1x2_to_bf16x2(uint8_t raw) {
+    float f0 = decode_e2m1_f32(static_cast<uint32_t>(raw) & 0x0Fu);
+    float f1 = decode_e2m1_f32((static_cast<uint32_t>(raw) >> 4u) & 0x0Fu);
+    uint32_t bits = pack_bf16x2_u32(f0, f1);
+    __nv_bfloat162 out;
+    memcpy(&out, &bits, sizeof(uint32_t));
+    return out;
 }
 
 __device__ __forceinline__ uint32_t cvt_f32x2_e2m1x2(float v_lo, float v_hi) {
@@ -468,22 +528,26 @@ __device__ __forceinline__ float jangh_level_f32(uint32_t q, uint32_t bits, floa
     return u * (alpha + beta * u * u);
 }
 
-/* JANGT v1 12-bit trellis state pair decode (exact half2 lattice) */
+/* JANGT v1 12-bit trellis state pair decode (binary16 lattice -> immediate IEEE FP32 float2) */
 __device__ __forceinline__ float2 jangt_decode_pair_f32(
     uint32_t state12, uint32_t mult, float mu0, float mu1, float inv_sd0, float inv_sd1)
 {
     uint32_t packed = (((state12 & 4095u) * mult) & 0x8fff8fffu) | 0x30003000u;
-    __half2 h2 = *reinterpret_cast<const __half2*>(&packed);
-    float2 f2 = __half22float2(h2);
-    return make_float2((f2.x - mu0) * inv_sd0, (f2.y - mu1) * inv_sd1);
+    uint16_t lo = static_cast<uint16_t>(packed & 0xFFFFu);
+    uint16_t hi = static_cast<uint16_t>(packed >> 16u);
+    __half h0, h1;
+    memcpy(&h0, &lo, sizeof(uint16_t));
+    memcpy(&h1, &hi, sizeof(uint16_t));
+    return make_float2((__half2float(h0) - mu0) * inv_sd0, (__half2float(h1) - mu1) * inv_sd1);
 }
 
-/* EXL3 MUL1 zero-I2F unsigned dp4a integer hash decode */
+/* EXL3 MUL1 true zero-I2F unsigned dp4a + IEEE-754 mantissa-OR hash decode (0-ULP exact for all 65536 states) */
 __device__ __forceinline__ float exl3_mul1_decode_f32(uint16_t state) {
     uint32_t h = static_cast<uint32_t>(state) * 0x83dcd12du;
     uint32_t u4 = __dp4a(h, 0x01010101u, 0u);
-    int s4 = static_cast<int>(u4) - 508;
-    return static_cast<float>(s4) * (1.0f / 256.0f);
+    /* u4 in [0, 1020]: 0x4B000000 | u4 == (float)(8388608 + u4) with 0 I2F;
+     * (8388608 + u4 - 8389116) / 256 == (u4 - 508) / 256 bit-exact in FP32. */
+    return fmaf(__uint_as_float(0x4B000000u | u4), 1.0f / 256.0f, -8389116.0f / 256.0f);
 }
 
 /* Non-volatile streaming L1::no_allocate loads on ALL Blackwell GPUs (sm_100a/sm_103a/sm_103f & sm_120a/sm_121a):

@@ -7,12 +7,90 @@
  * Copyright (c) 2026 Jinho Jang (jjang-ai)
  * Licensed under the MIT License.
  */
+#include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include "spark_bridge.h"
+#include "../../../native/cuda/spark/spark_engine.h"
+
+/* Compile-time ABI layout verification shared across C11 and Blood @repr(C) */
+_Static_assert(sizeof(be_spark_engine_opts_v2) == 1072u,
+               "be_spark_engine_opts_v2 size must stay 1072 bytes (zero implicit padding)");
+_Static_assert(offsetof(be_spark_engine_opts_v2, struct_size) == 0u,
+               "be_spark_engine_opts_v2.struct_size must be at offset 0");
+_Static_assert(offsetof(be_spark_engine_opts_v2, abi_version) == 4u,
+               "be_spark_engine_opts_v2.abi_version must be at offset 4");
+_Static_assert(offsetof(be_spark_engine_opts_v2, seed) == 8u,
+               "be_spark_engine_opts_v2.seed must be 8-byte aligned at offset 8");
+_Static_assert(offsetof(be_spark_engine_opts_v2, ssd_cache_dir) == 176u,
+               "be_spark_engine_opts_v2.ssd_cache_dir must be at offset 176");
+_Static_assert(offsetof(be_spark_engine_opts_v2, peer_addr) == 432u,
+               "be_spark_engine_opts_v2.peer_addr must be at offset 432");
+_Static_assert(offsetof(be_engine_opts_t, struct_size) == 0u,
+               "be_engine_opts_t.struct_size must be at offset 0");
+_Static_assert(offsetof(be_engine_opts_t, abi_version) == 4u,
+               "be_engine_opts_t.abi_version must be at offset 4");
+
+int32_t be_spark_abi_v2_layout(be_spark_abi_v2_layout_t *out_layout) {
+    if (!out_layout) return BE_ERR_INVALID_ARG;
+    memset(out_layout, 0, sizeof(*out_layout));
+    out_layout->v2_struct_size = (uint32_t)sizeof(be_spark_engine_opts_v2);
+    out_layout->v2_abi_version = BLOODENGINE_ABI_VERSION_V2;
+    out_layout->v1_engine_opts_size = (uint32_t)sizeof(be_engine_opts_t);
+    out_layout->v1_engine_opts_abi_version = BE_SPARK_ENGINE_OPTS_ABI_VERSION;
+    out_layout->seed_offset = (uint32_t)offsetof(be_spark_engine_opts_v2, seed);
+    out_layout->ssd_cache_dir_offset = (uint32_t)offsetof(be_spark_engine_opts_v2, ssd_cache_dir);
+    out_layout->peer_addr_offset = (uint32_t)offsetof(be_spark_engine_opts_v2, peer_addr);
+    out_layout->reserved = 0u;
+    return BE_OK;
+}
+
+int32_t be_spark_validate_opts_v2(const be_spark_engine_opts_v2 *opts) {
+    if (!opts) return BE_ERR_INVALID_ARG;
+
+    /* Read ONLY the 8-byte ABI header first so a truncated/older caller struct NEVER over-reads the stack. */
+    uint32_t hdr_size = 0u;
+    uint32_t hdr_ver = 0u;
+    const uint8_t *raw = (const uint8_t *)opts;
+    memcpy(&hdr_size, raw + offsetof(be_spark_engine_opts_v2, struct_size), sizeof(hdr_size));
+    memcpy(&hdr_ver, raw + offsetof(be_spark_engine_opts_v2, abi_version), sizeof(hdr_ver));
+    if (hdr_size != (uint32_t)sizeof(be_spark_engine_opts_v2) || hdr_ver != BLOODENGINE_ABI_VERSION_V2) {
+        return BE_ERR_ABI_MISMATCH;
+    }
+
+    if (opts->reserved0 != 0u) return BE_ERR_INVALID_ARG;
+    if (opts->ssd_cache_dir_len >= BE_SPARK_PATH_CAP ||
+        opts->peer_addr_len >= BE_SPARK_PEER_CAP ||
+        opts->draft_dir_len >= BE_SPARK_PATH_CAP ||
+        opts->engram_dir_len >= BE_SPARK_PATH_CAP) {
+        return BE_ERR_INVALID_ARG;
+    }
+    if (opts->kv_mode > (uint32_t)BE_KV_V2_Q4) return BE_ERR_INVALID_ARG;
+    if (opts->weight_mode > 1u) return BE_ERR_INVALID_ARG;
+    if (opts->expert_offload_mode > (uint32_t)BE_SPARK_EXPERT_OFFLOAD_STRATA_SSD) return BE_ERR_INVALID_ARG;
+    if (opts->spec_mode > (uint32_t)BE_SPEC_NGRAM) return BE_ERR_INVALID_ARG;
+    if (opts->json_schema_mode > (uint32_t)BE_JSON_SCHEMA_TOOLS) return BE_ERR_INVALID_ARG;
+    if (opts->tp_world_size < 1u || opts->tp_world_size > 4u || opts->tp_rank >= opts->tp_world_size) {
+        return BE_ERR_INVALID_ARG;
+    }
+    if (opts->max_batch_size < 1u || opts->max_batch_size > 64u) return BE_ERR_INVALID_ARG;
+    if (opts->engram_dio_align != 0u && opts->engram_dio_align != 512u && opts->engram_dio_align != 4096u) {
+        return BE_ERR_INVALID_ARG;
+    }
+    if (opts->verify_tree_width == 0u || opts->verify_tree_width > 64u) return BE_ERR_INVALID_ARG;
+    if (!isfinite(opts->temperature) || opts->temperature < 0.0f) return BE_ERR_INVALID_ARG;
+    if (!isfinite(opts->top_p) || opts->top_p <= 0.0f || opts->top_p > 1.0f) return BE_ERR_INVALID_ARG;
+    if (!isfinite(opts->min_p) || opts->min_p < 0.0f || opts->min_p > 1.0f) return BE_ERR_INVALID_ARG;
+    if (!isfinite(opts->repeat_penalty) || opts->repeat_penalty < 1.0f) return BE_ERR_INVALID_ARG;
+    if (opts->logprobs_top_k > 20u) return BE_ERR_INVALID_ARG;
+
+    /* Advisory memory fields (expert_vram_mb, expert_ram_mb, ssd_cache_mb, ram_cache_mb, engram_ram_mb)
+     * and Rule-0 adaptive draft_k_seed are NEVER rejected here. */
+    return BE_OK;
+}
 
 #if defined(__linux__)
-#include "../../../native/cuda/spark/spark_engine.h"
 #include "../../../native/cuda/spark/spark_roce.h"
 #include <dlfcn.h>
 #include <unistd.h>
@@ -41,8 +119,10 @@ typedef int32_t (*fn_be_cuda_bench)(uint32_t, be_kernel_probe_t *);
 
 /* Resolve the functions at runtime using the engine's public C types. */
 typedef int32_t (*fn_be_roce_selftest_cluster)(
-    const be_roce_config_t *, be_roce_stats_t *, be_roce_nic_info_t *, uint32_t, uint32_t *);
+    const be_roce_config_t *, be_roce_stats_t *, be_roce_bench_point_t *, uint32_t, uint32_t *);
 typedef int32_t (*fn_be_engine_load)(const be_engine_opts_t *, be_engine_t **, be_engine_info_t *);
+typedef int32_t (*fn_be_engine_load_v2)(
+    const be_spark_engine_opts_v2 *, const char *, be_engine_t **, be_engine_info_t *);
 typedef void    (*fn_be_engine_free)(be_engine_t *);
 typedef int32_t (*fn_be_engine_generate)(
     be_engine_t *, const int32_t *, uint32_t, uint32_t, int32_t, uint32_t, const char *,
@@ -258,7 +338,8 @@ int32_t be_spark_run_infer_cluster(
     if (!out_stats) return BE_ERR_INVALID_ARG;
     memset(out_stats, 0, sizeof(*out_stats));
     if (!model_path || model_path_len == 0 || model_path_len >= 1024 ||
-        !prompt_ids || prompt_len == 0 || peer_host_len >= 256u) {
+        !prompt_ids || prompt_len == 0 || (!peer_host && peer_host_len > 0) ||
+        peer_host_len >= 256u || (!out_tokens && out_cap > 0)) {
         out_stats->status = BE_ERR_INVALID_ARG;
         return BE_ERR_INVALID_ARG;
     }
@@ -287,7 +368,10 @@ int32_t be_spark_run_infer_cluster(
     opts.model_path = path_c;
     opts.kv_mode = kv_mode;
     opts.weight_mode = weight_mode;
-    opts.max_seq_len = (prompt_len + max_new_tokens + 64u > 2048u) ? (uint32_t)(prompt_len + max_new_tokens + 64u) : 2048u;
+    size_t min_seq = prompt_len + (size_t)max_new_tokens + 64u;
+    if (min_seq < 2048u) min_seq = 2048u;
+    if (min_seq > (size_t)UINT32_MAX) min_seq = (size_t)UINT32_MAX;
+    opts.max_seq_len = (uint32_t)min_seq;
     opts.max_batch_size = 1;
     opts.use_cuda_graph = 1;
     opts.use_direct_io = 1;
@@ -336,6 +420,130 @@ int32_t be_spark_run_infer(
     return be_spark_run_infer_cluster(
         model_path, model_path_len, prompt_ids, prompt_len, max_new_tokens,
         kv_mode, weight_mode, 0u, 1u, NULL, 0u, 29520u, 0u, out_tokens, out_cap, out_stats);
+}
+
+static void copy_c_field(char *dst, size_t dst_cap, const uint8_t *src, uint32_t len) {
+    memset(dst, 0, dst_cap);
+    if (!src || len == 0u || dst_cap == 0u) return;
+    size_t n = (size_t)len;
+    if (n >= dst_cap) n = dst_cap - 1u;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+int32_t be_spark_run_infer_v2(
+    const uint8_t *model_path, size_t model_path_len,
+    const int32_t *prompt_ids, size_t prompt_len,
+    uint32_t max_new_tokens,
+    const be_spark_engine_opts_v2 *opts_v2,
+    int32_t *out_tokens, size_t out_cap,
+    be_spark_infer_stats_t *out_stats)
+{
+    if (!out_stats) return BE_ERR_INVALID_ARG;
+    memset(out_stats, 0, sizeof(*out_stats));
+
+    int32_t vrc = be_spark_validate_opts_v2(opts_v2);
+    if (vrc != BE_OK) {
+        out_stats->status = vrc;
+        return vrc;
+    }
+    if (!model_path || model_path_len == 0 || model_path_len >= 1024 ||
+        !prompt_ids || prompt_len == 0 || (!out_tokens && out_cap > 0)) {
+        out_stats->status = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    void *lib = load_spark_lib();
+    if (!lib) { out_stats->status = BE_ERR_UNAVAILABLE; return BE_ERR_UNAVAILABLE; }
+    fn_be_engine_load_v2 p_load_v2 = (fn_be_engine_load_v2)dlsym(lib, "be_engine_load_v2");
+    fn_be_engine_load p_load = (fn_be_engine_load)dlsym(lib, "be_engine_load");
+    fn_be_engine_free p_free = (fn_be_engine_free)dlsym(lib, "be_engine_free");
+    fn_be_engine_generate p_gen = (fn_be_engine_generate)dlsym(lib, "be_engine_generate");
+    if ((!p_load_v2 && !p_load) || !p_free || !p_gen) {
+        out_stats->status = BE_ERR_UNAVAILABLE;
+        return BE_ERR_UNAVAILABLE;
+    }
+
+    char path_c[1024];
+    memcpy(path_c, model_path, model_path_len);
+    path_c[model_path_len] = '\0';
+
+    be_engine_t *eng = NULL;
+    be_engine_info_t info;
+    memset(&info, 0, sizeof(info));
+    int32_t rc = BE_ERR_UNAVAILABLE;
+
+    if (p_load_v2) {
+        rc = p_load_v2(opts_v2, path_c, &eng, &info);
+    } else {
+        char peer_c[BE_SPARK_PEER_CAP];
+        char ssd_c[BE_SPARK_PATH_CAP];
+        char draft_c[BE_SPARK_PATH_CAP];
+        char engram_c[BE_SPARK_PATH_CAP];
+        copy_c_field(peer_c, sizeof(peer_c), opts_v2->peer_addr, opts_v2->peer_addr_len);
+        copy_c_field(ssd_c, sizeof(ssd_c), opts_v2->ssd_cache_dir, opts_v2->ssd_cache_dir_len);
+        copy_c_field(draft_c, sizeof(draft_c), opts_v2->draft_dir, opts_v2->draft_dir_len);
+        copy_c_field(engram_c, sizeof(engram_c), opts_v2->engram_dir, opts_v2->engram_dir_len);
+
+        be_engine_opts_t opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.struct_size = (uint32_t)sizeof(opts);
+        opts.abi_version = BE_SPARK_ENGINE_OPTS_ABI_VERSION;
+        opts.model_path = path_c;
+        if (opts_v2->kv_mode == (uint32_t)BE_KV_V2_BF16) {
+            opts.kv_mode = BE_KV_BF16;
+        } else if (opts_v2->kv_mode == (uint32_t)BE_KV_V2_Q4) {
+            opts.kv_mode = BE_KV_TQ4;
+        } else {
+            opts.kv_mode = BE_KV_FP8_DEFAULT;
+        }
+        opts.weight_mode = (opts_v2->weight_mode == 1u) ? BE_WEIGHT_BF12 : BE_WEIGHT_NATIVE;
+        size_t req_seq = prompt_len + (size_t)max_new_tokens + 64u;
+        size_t base_seq = (opts_v2->max_context > 0u) ? (size_t)opts_v2->max_context : 2048u;
+        if (req_seq < base_seq) req_seq = base_seq;
+        if (req_seq > (size_t)UINT32_MAX) req_seq = (size_t)UINT32_MAX;
+        opts.max_seq_len = (uint32_t)req_seq;
+        opts.max_batch_size = (opts_v2->max_batch_size <= 16u) ? opts_v2->max_batch_size : 16u;
+        opts.use_cuda_graph = opts_v2->use_cuda_graph ? 1u : 0u;
+        opts.use_direct_io = opts_v2->use_direct_io ? 1u : 0u;
+        opts.tp_world_size = opts_v2->tp_world_size;
+        opts.tp_rank = opts_v2->tp_rank;
+        opts.roce_port = opts_v2->port ? opts_v2->port : 29520u;
+        opts.roce_peer_host = peer_c[0] ? peer_c : NULL;
+        opts.load_vision = opts_v2->load_vision ? 1u : 0u;
+        opts.ssd_cache_dir = ssd_c[0] ? ssd_c : NULL;
+        opts.ssd_cache_mb = opts_v2->ssd_cache_mb;
+        opts.profile_ms = opts_v2->profile_ms ? 1u : 0u;
+        opts.draft_path = draft_c[0] ? draft_c : NULL;
+        opts.draft_k = opts_v2->draft_k_seed;
+        opts.engram_dir = engram_c[0] ? engram_c : NULL;
+
+        rc = p_load(&opts, &eng, &info);
+    }
+
+    if (rc != BE_OK || !eng) { out_stats->status = rc; return rc; }
+
+    uint32_t req_gen = max_new_tokens;
+    if ((size_t)req_gen > out_cap) req_gen = (uint32_t)out_cap;
+    uint32_t got_len = 0;
+    be_gen_stats_t gstats;
+    memset(&gstats, 0, sizeof(gstats));
+    uint32_t enable_spec = (opts_v2->spec_mode != (uint32_t)BE_SPEC_OFF) ? 1u : 0u;
+    rc = p_gen(eng, prompt_ids, (uint32_t)prompt_len, req_gen, BE_EOS_FROM_CONFIG,
+               enable_spec, NULL, out_tokens, &got_len, &gstats);
+    p_free(eng);
+
+    out_stats->status = rc;
+    out_stats->num_layers = info.num_layers;
+    out_stats->hidden_size = info.hidden_size;
+    out_stats->generated_tokens = got_len;
+    out_stats->weight_bytes = info.weight_bytes;
+    out_stats->kv_bytes = info.kv_bytes;
+    out_stats->load_ms = info.load_ms;
+    out_stats->ttft_ms = gstats.ttft_ms;
+    out_stats->decode_tok_s = gstats.decode_tok_s;
+    out_stats->page_cache_delta_mb = info.page_cache_delta_mb;
+    return rc;
 }
 
 #else
@@ -438,6 +646,32 @@ int32_t be_spark_run_infer(
         memset(out_stats, 0, sizeof(*out_stats));
         out_stats->status = BE_ERR_UNAVAILABLE;
     }
+    return BE_ERR_UNAVAILABLE;
+}
+
+int32_t be_spark_run_infer_v2(
+    const uint8_t *model_path, size_t model_path_len,
+    const int32_t *prompt_ids, size_t prompt_len,
+    uint32_t max_new_tokens,
+    const be_spark_engine_opts_v2 *opts_v2,
+    int32_t *out_tokens, size_t out_cap,
+    be_spark_infer_stats_t *out_stats)
+{
+    (void)max_new_tokens;
+    if (!out_stats) return BE_ERR_INVALID_ARG;
+    memset(out_stats, 0, sizeof(*out_stats));
+
+    int32_t vrc = be_spark_validate_opts_v2(opts_v2);
+    if (vrc != BE_OK) {
+        out_stats->status = vrc;
+        return vrc;
+    }
+    if (!model_path || model_path_len == 0 || model_path_len >= 1024 ||
+        !prompt_ids || prompt_len == 0 || (!out_tokens && out_cap > 0)) {
+        out_stats->status = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+    out_stats->status = BE_ERR_UNAVAILABLE;
     return BE_ERR_UNAVAILABLE;
 }
 

@@ -10,6 +10,8 @@
  */
 #pragma once
 
+#include <atomic>
+#include <thread>
 #include "spark_moe_3d.cuh"
 
 namespace {
@@ -34,6 +36,44 @@ static inline bool frontier_allreduce_f32(be_engine* e, float* d_buf, size_t cou
         return true;
     }
     return check_roce_rc(e, be_roce_allreduce_f32(e->roce, d_buf, count, e->stream), tag);
+}
+
+/* Thread-safe 8-worker parallel expert loader helper (each worker owns a private DioSliceCache). */
+template <typename Fn>
+static inline bool frontier_parallel_experts(uint32_t e_count, bool use_dio, Fn&& fn) {
+    const uint32_t n_th = std::min<uint32_t>(8u, std::max<uint32_t>(1u, e_count));
+    if (n_th <= 1u) {
+        DioSliceCache local_dio;
+        for (uint32_t ei = 0u; ei < e_count; ++ei) {
+            if (!fn(ei, local_dio, use_dio)) return false;
+        }
+        return true;
+    }
+    std::atomic<uint32_t> next_ei{0u};
+    std::atomic<int> failed{0};
+    auto worker = [&]() {
+        DioSliceCache local_dio;
+        while (failed.load(std::memory_order_relaxed) == 0) {
+            const uint32_t ei = next_ei.fetch_add(1u, std::memory_order_relaxed);
+            if (ei >= e_count) break;
+            if (!fn(ei, local_dio, use_dio)) {
+                failed.store(1, std::memory_order_relaxed);
+                break;
+            }
+        }
+    };
+    std::vector<std::thread> ths;
+    ths.reserve(n_th);
+    for (uint32_t t = 0u; t < n_th; ++t) ths.emplace_back(worker);
+    for (auto& th : ths) th.join();
+    return failed.load(std::memory_order_relaxed) == 0;
+}
+
+static inline bool frontier_dio_read_entry(
+    DioSliceCache& dio, bool use_dio, const TensorEntry* te, uint64_t off, void* dst, size_t len)
+{
+    if (!te || off > te->byte_len || len > te->byte_len - off) return false;
+    return dio.read_slice(te->file, te->data_off + off, dst, len, use_dio);
 }
 
 /* Host-side FP8 E4M3 -> F32 helper for NVFP4 loader if needed */

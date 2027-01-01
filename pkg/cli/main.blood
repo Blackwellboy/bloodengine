@@ -631,6 +631,20 @@ pub struct CliRunConfig {
     pub allow_non_loopback: bool,
     pub smoke: bool,
     pub max_requests: u64,
+    pub prefix_delta_4k: bool,
+    pub engram_dio_align: u32,
+    pub expert_vram_mb: u32,
+    pub verify_tree_width: u32,
+    pub temperature: f64,
+    pub top_p: f64,
+    pub top_k: u32,
+    pub min_p: f64,
+    pub repeat_penalty: f64,
+    pub seed: u64,
+    pub reasoning_budget: u32,
+    pub enable_thinking: bool,
+    pub json_schema_mode: str,
+    pub logprobs_top_k: u32,
 }
 
 priv fn parse_bool_flag(raw: str, fallback: bool) -> bool {
@@ -646,6 +660,12 @@ priv fn parse_u32_or(raw: str, fallback: u32) -> u32 {
         std.Malformed { .. } | std.Overflow { .. } => return fallback,
     }
     if v > 4294967295u64 { fallback } else { v.to_u32() }
+}
+
+priv fn parse_u64_or(raw: str, fallback: u64) -> u64 {
+    std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fallback,
+    }
 }
 
 priv fn parse_f64_or(raw: str, fallback: f64) -> f64 {
@@ -723,6 +743,20 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
         allow_non_loopback: false,
         smoke: false,
         max_requests: 0u64,
+        prefix_delta_4k: true,
+        engram_dio_align: 512u32,
+        expert_vram_mb: 0u32,
+        verify_tree_width: 1u32,
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: 0u32,
+        min_p: 0.0,
+        repeat_penalty: 1.0,
+        seed: 0u64,
+        reasoning_budget: 0u32,
+        enable_thinking: true,
+        json_schema_mode: "off",
+        logprobs_top_k: 0u32,
     }
 
     let pos: Vec<str> = []
@@ -803,6 +837,24 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 i += 1u64
                 if args[i] != "auto" { cfg.expert_ram_gb = parse_f64_or(args[i], 0.0) }
             },
+            "--expert-ram-mb" => {
+                if !has_next { return .Err("missing value for --expert-ram-mb") }
+                i += 1u64
+                if args[i] != "auto" { cfg.expert_ram_gb = parse_f64_or(args[i], 0.0) / 1024.0 }
+            },
+            "--expert-vram-mb" => {
+                if !has_next { return .Err("missing value for --expert-vram-mb") }
+                i += 1u64
+                if args[i] != "auto" { cfg.expert_vram_mb = parse_u32_or(args[i], 0u32) }
+            },
+            "--expert-vram-gb" => {
+                if !has_next { return .Err("missing value for --expert-vram-gb") }
+                i += 1u64
+                if args[i] != "auto" {
+                    let gb = parse_f64_or(args[i], 0.0)
+                    cfg.expert_vram_mb = if gb > 0.0 { (gb * 1024.0).to_u32() } else { 0u32 }
+                }
+            },
             "--expert-ssd-dir" => {
                 if !has_next { return .Err("missing value for --expert-ssd-dir") }
                 i += 1u64
@@ -833,10 +885,20 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 i += 1u64
                 cfg.ram_cache_mb = parse_u32_or(args[i], 0u32)
             },
-            "--ssd-cache-mb" => {
+            "--ssd-cache-mb" | "--prefix-cache-mb" => {
                 if !has_next { return .Err("missing value for --ssd-cache-mb") }
                 i += 1u64
                 cfg.prefix_cache_gb = parse_f64_or(args[i], 512.0) / 1024.0
+            },
+            "--ram-cache-mb" | "--prefix-ram-mb" => {
+                if !has_next { return .Err("missing value for --ram-cache-mb") }
+                i += 1u64
+                cfg.ram_cache_mb = parse_u32_or(args[i], 0u32)
+            },
+            "--prefix-delta-4k" => {
+                if !has_next { return .Err("missing value for --prefix-delta-4k") }
+                i += 1u64
+                cfg.prefix_delta_4k = parse_bool_flag(args[i], true)
             },
             "--prefix-file" | "--ssd-prefix" => {
                 if !has_next { return .Err("missing value for --prefix-file") }
@@ -854,6 +916,9 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
             "--engram-ssd" => {
                 cfg.engram = "ssd"
             },
+            "--engram-in-ram" => {
+                cfg.engram = "ram"
+            },
             "--engram-dir" => {
                 if !has_next { return .Err("missing value for --engram-dir") }
                 i += 1u64
@@ -863,6 +928,16 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 if !has_next { return .Err("missing value for --engram-ram-gb") }
                 i += 1u64
                 if args[i] != "auto" { cfg.engram_ram_gb = parse_f64_or(args[i], 0.0) }
+            },
+            "--engram-ram-mb" => {
+                if !has_next { return .Err("missing value for --engram-ram-mb") }
+                i += 1u64
+                if args[i] != "auto" { cfg.engram_ram_gb = parse_f64_or(args[i], 0.0) / 1024.0 }
+            },
+            "--engram-dio-align" => {
+                if !has_next { return .Err("missing value for --engram-dio-align") }
+                i += 1u64
+                cfg.engram_dio_align = parse_u32_or(args[i], 512u32)
             },
             "--ple" => {
                 if !has_next { return .Err("missing value for --ple") }
@@ -891,6 +966,11 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 if !has_next { return .Err("missing value for --draft-k") }
                 i += 1u64
                 cfg.draft_k = parse_u32_or(args[i], 0u32)
+            },
+            "--verify-tree-width" => {
+                if !has_next { return .Err("missing value for --verify-tree-width") }
+                i += 1u64
+                cfg.verify_tree_width = parse_u32_or(args[i], 1u32)
             },
             "--spec-parity" => {
                 cfg.spec_parity = true
@@ -1004,6 +1084,56 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 cfg.max_requests = std.num.parse_u64(args[i]) catch {
                     std.Malformed { .. } | std.Overflow { .. } => 0u64
                 }
+            },
+            "--temperature" | "--temp" => {
+                if !has_next { return .Err("missing value for --temperature") }
+                i += 1u64
+                cfg.temperature = parse_f64_or(args[i], 0.0)
+            },
+            "--top-p" => {
+                if !has_next { return .Err("missing value for --top-p") }
+                i += 1u64
+                cfg.top_p = parse_f64_or(args[i], 1.0)
+            },
+            "--top-k" => {
+                if !has_next { return .Err("missing value for --top-k") }
+                i += 1u64
+                cfg.top_k = parse_u32_or(args[i], 0u32)
+            },
+            "--min-p" => {
+                if !has_next { return .Err("missing value for --min-p") }
+                i += 1u64
+                cfg.min_p = parse_f64_or(args[i], 0.0)
+            },
+            "--repeat-penalty" => {
+                if !has_next { return .Err("missing value for --repeat-penalty") }
+                i += 1u64
+                cfg.repeat_penalty = parse_f64_or(args[i], 1.0)
+            },
+            "--seed" => {
+                if !has_next { return .Err("missing value for --seed") }
+                i += 1u64
+                cfg.seed = parse_u64_or(args[i], 0u64)
+            },
+            "--reasoning-budget" => {
+                if !has_next { return .Err("missing value for --reasoning-budget") }
+                i += 1u64
+                cfg.reasoning_budget = parse_u32_or(args[i], 0u32)
+            },
+            "--enable-thinking" | "--thinking" => {
+                if !has_next { return .Err("missing value for --enable-thinking") }
+                i += 1u64
+                cfg.enable_thinking = parse_bool_flag(args[i], true)
+            },
+            "--json-schema-mode" | "--json-schema" => {
+                if !has_next { return .Err("missing value for --json-schema-mode") }
+                i += 1u64
+                cfg.json_schema_mode = args[i].clone()
+            },
+            "--logprobs-top-k" | "--logprobs" => {
+                if !has_next { return .Err("missing value for --logprobs-top-k") }
+                i += 1u64
+                cfg.logprobs_top_k = parse_u32_or(args[i], 0u32)
             },
             _ => {
                 return .Err("unknown flag '${a}' (see docs/CLI-FLAGS.md)")
@@ -1234,6 +1364,88 @@ priv fn run_metal_v2_generate(
     0u8
 }
 
+/// Lower a parsed `CliRunConfig` into the C ABI v2 `RawSparkEngineOptsV2` without dropping any flag.
+pub fn build_spark_opts_v2_from_cli(cfg: CliRunConfig) -> bloodengine.cuda.spark.RawSparkEngineOptsV2 {
+    let opts = bloodengine.cuda.spark.RawSparkEngineOptsV2.defaults()
+    opts.seed = cfg.seed
+    opts.ssd_cache_mb = if cfg.prefix_cache == "off" {
+        0u32
+    } else if cfg.prefix_cache_gb > 0.0 {
+        (cfg.prefix_cache_gb * 1024.0).to_u32()
+    } else {
+        512u32
+    }
+    opts.ram_cache_mb = cfg.ram_cache_mb
+    opts.use_direct_io = if cfg.direct_io { 1u32 } else { 0u32 }
+    opts.prefix_delta_4k = if cfg.prefix_delta_4k { 1u32 } else { 0u32 }
+    opts.engram_in_ram = if cfg.engram == "ram" || cfg.engram == "vram" { 1u32 } else { 0u32 }
+    opts.engram_ram_mb = if cfg.engram_ram_gb > 0.0 { (cfg.engram_ram_gb * 1024.0).to_u32() } else { 0u32 }
+    opts.engram_dio_align = cfg.engram_dio_align
+    opts.expert_offload_mode = match cfg.expert_offload {
+        "off" | "vram" => 1u32,
+        "ssd" | "strata_ssd" => 2u32,
+        _ => 0u32,
+    }
+    opts.expert_vram_mb = cfg.expert_vram_mb
+    opts.expert_ram_mb = if cfg.expert_ram_gb > 0.0 { (cfg.expert_ram_gb * 1024.0).to_u32() } else { 0u32 }
+    opts.expert_lookahead = if cfg.expert_lookahead { 1u32 } else { 0u32 }
+    opts.spec_mode = match cfg.spec {
+        "off" | "0" | "none" => 0u32,
+        "dflash2" => 2u32,
+        "dfly2" => 3u32,
+        "dspark" => 4u32,
+        "mtp" => 5u32,
+        "ngram" => 6u32,
+        _ => 1u32,
+    }
+    opts.draft_k_seed = cfg.draft_k
+    opts.verify_tree_width = cfg.verify_tree_width
+    opts.kv_mode = match cfg.kv_cache {
+        "bf16" => 1u32,
+        "int8" | "q8" => 2u32,
+        "q4" | "tq4" | "fp4" => 3u32,
+        _ => 0u32,
+    }
+    opts.weight_mode = if cfg.weights == "bf12" { 1u32 } else { 0u32 }
+    opts.tp_world_size = cfg.tp
+    opts.tp_rank = cfg.rank
+    opts.port = cfg.port
+    opts.max_context = cfg.max_context
+    opts.max_batch_size = cfg.max_batch
+    opts.use_cuda_graph = if cfg.cuda_graph { 1u32 } else { 0u32 }
+    opts.prefill_chunk = cfg.prefill_chunk
+    opts.dcp_size = cfg.dcp
+    opts.temperature = cfg.temperature.to_f32()
+    opts.top_p = cfg.top_p.to_f32()
+    opts.top_k = cfg.top_k
+    opts.min_p = cfg.min_p.to_f32()
+    opts.repeat_penalty = cfg.repeat_penalty.to_f32()
+    opts.reasoning_budget = cfg.reasoning_budget
+    opts.enable_thinking = if cfg.enable_thinking { 1u32 } else { 0u32 }
+    opts.json_schema_mode = match cfg.json_schema_mode {
+        "strict" => 1u32,
+        "tools" => 2u32,
+        _ => 0u32,
+    }
+    opts.logprobs_top_k = cfg.logprobs_top_k
+    opts.load_vision = if cfg.vision == "on" { 1u32 } else { 0u32 }
+    opts.profile_ms = if cfg.profile_ms { 1u32 } else { 0u32 }
+
+    if cfg.prefix_cache != "off" && !cfg.prefix_cache_dir.is_empty() {
+        let _ = opts.set_ssd_cache_dir(cfg.prefix_cache_dir)
+    }
+    if !cfg.peer.is_empty() {
+        let _ = opts.set_peer_addr(cfg.peer)
+    }
+    if !cfg.draft_dir.is_empty() {
+        let _ = opts.set_draft_dir(cfg.draft_dir)
+    }
+    if !cfg.engram_dir.is_empty() {
+        let _ = opts.set_engram_dir(cfg.engram_dir)
+    }
+    opts
+}
+
 priv fn run_native_generate(args: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
@@ -1269,15 +1481,16 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
         }
     }
 
-    // Fallback to CUDA Spark (GB10) on Linux / DGX Spark
-    let kv_mode: u32 = match cfg.kv_cache {
-        "bf16" => 1u32,
-        "tq4" => 2u32,
-        _ => 0u32,
+    // Fallback to CUDA Spark (GB10) on Linux / DGX Spark via validated Spark C ABI v2 options
+    let raw_opts = build_spark_opts_v2_from_cli(cfg)
+    let validated = bloodengine.cuda.spark.validate_spark_opts_v2(move raw_opts) catch {
+        e => {
+            write_line("Invalid Spark v2 configuration: ${e}")?
+            return 2u8
+        }
     }
-    let wt_mode: u32 = if cfg.weights == "bf12" { 1u32 } else { 0u32 }
     let out_toks: Vec<i32> = Vec.filled(max_toks.to_u64(), 0i32)
-    let st = bloodengine.cuda.spark.run_generate(cfg.model, prompt, max_toks, kv_mode, wt_mode, mut out_toks) catch {
+    let st = bloodengine.cuda.spark.run_generate_v2(cfg.model, prompt, max_toks, validated.opts, mut out_toks) catch {
         e => {
             write_line("Native engine run failed: ${e}")?
             return 1u8

@@ -3,15 +3,16 @@
  *                  (Parakeet-TDT 0.6B v3 + OpenAI Whisper + Moonshine Variable-Length).
  *
  * Accelerators:
- *   - Apple M5+ Metal 4.0 NAX (be_a_nax_f16_64x128 58 TFLOPS, be_a_nax_i8_64x128 119 TOPS)
- *     with fused bias + SiLU/GELU + residual epilogue and zero CPU roundtrips
+ *   - Apple M5+ Metal 4.0 NAX (be_a_nax_f16_64x128 58 TFLOPS) with fused bias + SiLU/GELU + residual epilogue
+ *     and group-wise symmetric INT8 (gs=64/32) / affine Q4 (gs=64/32) dequant -> FP16 NAX (zero outlier collapse)
  *   - Apple M1-M4 Metal 3.2 simdgroup_half8x8 32x32 GEMM (<= 9.7 KiB TG SRAM, 0 B alloca)
- *   - Full-BW M=1 FP16 GEMV (be_a_gemv_f16) for Whisper & Moonshine autoregressive decoding
+ *   - Full-BW M=1..4 FP16, Group-Wise INT8 (gs=64/32), and Affine Q4 GEMV for Whisper & Moonshine decoding
+ *   - Dual-target AOT .metallib + persistent MTLBinaryArchive PSO cache (< 5 ms warm startup)
  *   - 100% GPU-resident Conv1D (Whisper/Moonshine), fused Tanh+GroupNorm1 (Moonshine),
  *     interleaved Partial RoPE (Moonshine), RelPosMHA (Parakeet), and Cached Cross/Causal SDPA
  *
  * Build on macOS:
- *   clang++ -std=c++17 -O3 -fobjc-arc -Wall -Wextra -I../common \
+ *   clang++ -std=c++17 -O3 -fobjc-arc -Wall -Wextra -Werror -I../common \
  *     -framework Metal -framework Foundation -framework Accelerate \
  *     native/metal/metal_audio.mm -o /tmp/be_metal_audio
  *
@@ -22,6 +23,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <Accelerate/Accelerate.h>
+#include "../include/be_metal_aot.h"
 #include "../common/be_parakeet_common.h"
 
 #include <chrono>
@@ -474,6 +476,80 @@ kernel void be_a_sdpa_general(
     if (lane + 96u  < p.Hd) oh[lane + 96u] = a3 * inv;
 }
 
+/* ---------- 8-Simdgroup Split-K Decode SDPA (Sq=1, long Sk like Whisper 1500 cross-attn; 4.16 KiB TG SRAM) ---------- */
+kernel void be_a_sdpa_decode(
+    device const float *q [[buffer(0)]],
+    device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant SdpaP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint h = tgid.x, tq = tgid.y;
+    if (h >= p.Hq || tq >= p.Sq) return;
+    uint kvh = h / (p.Hq / p.Hkv);
+    uint Dq = p.Hq * p.Hd, Dkv = p.Hkv * p.Hd;
+    device const float *qh = q + ulong(tq) * Dq + h * p.Hd;
+    float q0 = (lane        < p.Hd) ? qh[lane]        : 0.0f;
+    float q1 = (lane + 32u  < p.Hd) ? qh[lane + 32u]  : 0.0f;
+    float q2 = (lane + 64u  < p.Hd) ? qh[lane + 64u]  : 0.0f;
+    float q3 = (lane + 96u  < p.Hd) ? qh[lane + 96u]  : 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float m_max = -INFINITY, l_sum = 0.0f;
+    uint k_lim = p.causal ? min(p.Sk, p.q_pos_off + tq + 1u) : p.Sk;
+    for (uint tk = sg; tk < k_lim; tk += 8u) {
+        device const float *kh = k + ulong(tk) * Dkv + kvh * p.Hd;
+        float dot = 0.0f;
+        if (lane        < p.Hd) dot = fma(q0, kh[lane],       dot);
+        if (lane + 32u  < p.Hd) dot = fma(q1, kh[lane + 32u], dot);
+        if (lane + 64u  < p.Hd) dot = fma(q2, kh[lane + 64u], dot);
+        if (lane + 96u  < p.Hd) dot = fma(q3, kh[lane + 96u], dot);
+        float sc = simd_sum(dot) * p.scale;
+        float m_new = max(m_max, sc);
+        float alpha = (m_max == -INFINITY) ? 0.0f : metal::precise::exp(m_max - m_new);
+        float beta  = metal::precise::exp(sc - m_new);
+        l_sum = fma(l_sum, alpha, beta);
+        device const float *vh = v + ulong(tk) * Dkv + kvh * p.Hd;
+        if (lane        < p.Hd) a0 = fma(a0, alpha, beta * vh[lane]);
+        if (lane + 32u  < p.Hd) a1 = fma(a1, alpha, beta * vh[lane + 32u]);
+        if (lane + 64u  < p.Hd) a2 = fma(a2, alpha, beta * vh[lane + 64u]);
+        if (lane + 96u  < p.Hd) a3 = fma(a3, alpha, beta * vh[lane + 96u]);
+        m_max = m_new;
+    }
+    threadgroup float sm_m[8];
+    threadgroup float sm_l[8];
+    threadgroup float sm_o[8][128];
+    if (lane == 0u) { sm_m[sg] = m_max; sm_l[sg] = l_sum; }
+    if (lane        < p.Hd) sm_o[sg][lane]       = a0;
+    if (lane + 32u  < p.Hd) sm_o[sg][lane + 32u] = a1;
+    if (lane + 64u  < p.Hd) sm_o[sg][lane + 64u] = a2;
+    if (lane + 96u  < p.Hd) sm_o[sg][lane + 96u] = a3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float gm = -INFINITY;
+        for (uint s = 0u; s < 8u; ++s) gm = max(gm, sm_m[s]);
+        float gl = 0.0f, o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) {
+            if (sm_l[s] > 0.0f && gm != -INFINITY) {
+                float w = metal::precise::exp(sm_m[s] - gm);
+                gl = fma(sm_l[s], w, gl);
+                if (lane        < p.Hd) o0 = fma(sm_o[s][lane],       w, o0);
+                if (lane + 32u  < p.Hd) o1 = fma(sm_o[s][lane + 32u], w, o1);
+                if (lane + 64u  < p.Hd) o2 = fma(sm_o[s][lane + 64u], w, o2);
+                if (lane + 96u  < p.Hd) o3 = fma(sm_o[s][lane + 96u], w, o3);
+            }
+        }
+        float inv = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+        device float *oh = out + ulong(tq) * Dq + h * p.Hd;
+        if (lane        < p.Hd) oh[lane]       = o0 * inv;
+        if (lane + 32u  < p.Hd) oh[lane + 32u] = o1 * inv;
+        if (lane + 64u  < p.Hd) oh[lane + 64u] = o2 * inv;
+        if (lane + 96u  < p.Hd) oh[lane + 96u] = o3 * inv;
+    }
+}
+
 /* ---------- Tiled Metal 3.2 simdgroup_half8x8 FlashAttention D=64 (BM=16, BN=32, 9.2 KiB TG SRAM) ----------
  * 4-6x faster Whisper/Moonshine encoder attention across M1-M5! */
 kernel void be_a_flash_sdpa_d64(
@@ -718,14 +794,15 @@ kernel void be_a_dwconv_bn_silu(
     out[ulong(t) * p.D + d] = silu_f(fma(acc, bn_scale[d], bn_shift[d]));
 }
 
-/* ---------- Full-Bandwidth M=1..4 INT8 Per-Row GEMV (4 SGs x 2 rows = 8 rows/TG, 0 B alloca) ---------- */
+/* ---------- Full-Bandwidth M=1..4 Group-Wise Symmetric INT8 GEMV (gs=64/32, 4 SGs x 2 rows = 8 rows/TG, 0 B alloca) ---------- */
+struct Q4LinP { uint M; uint N; uint K; uint gs; uint has_bias; uint act; float res_scale; };
 kernel void be_a_gemv_i8(
     device const int8_t *w [[buffer(0)]],
     device const float *w_sc [[buffer(1)]],
     device const float *b [[buffer(2)]],
     device const float *x [[buffer(3)]],
     device float *y [[buffer(4)]],
-    constant LinP &p [[buffer(5)]],
+    constant Q4LinP &p [[buffer(5)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
@@ -733,39 +810,45 @@ kernel void be_a_gemv_i8(
     uint m = tgid.y;
     uint n = tgid.x * 8u + sg * 2u;
     if (m >= p.M || n >= p.N) return;
+    uint n1 = (n + 1u < p.N) ? (n + 1u) : n;
+    uint gs_shift = ctz(p.gs);
+    uint ng = p.K >> gs_shift;
     device const float *xm = x + ulong(m) * p.K;
     device const int8_t *w0 = w + ulong(n) * p.K;
-    device const int8_t *w1 = (n + 1u < p.N) ? (w + ulong(n + 1u) * p.K) : w0;
+    device const int8_t *w1 = w + ulong(n1) * p.K;
+    device const float *s0 = w_sc + ulong(n) * ng;
+    device const float *s1 = w_sc + ulong(n1) * ng;
     float a0 = 0.0f, a1 = 0.0f;
     uint k4 = p.K & ~3u;
     for (uint k = lane * 4u; k < k4; k += 128u) {
+        uint g = k >> gs_shift;
         float4 xv = *(device const float4 *)(xm + k);
         float4 v0 = float4(*(device const char4 *)(w0 + k));
         float4 v1 = float4(*(device const char4 *)(w1 + k));
-        a0 += dot(xv, v0);
-        a1 += dot(xv, v1);
+        a0 = fma(dot(xv, v0), s0[g], a0);
+        a1 = fma(dot(xv, v1), s1[g], a1);
     }
     for (uint k = k4 + lane; k < p.K; k += 32u) {
+        uint g = k >> gs_shift;
         float xv = xm[k];
-        a0 = fma(xv, float(w0[k]), a0);
-        a1 = fma(xv, float(w1[k]), a1);
+        a0 = fma(xv * float(w0[k]), s0[g], a0);
+        a1 = fma(xv * float(w1[k]), s1[g], a1);
     }
-    a0 = simd_sum(a0) * w_sc[n];
-    a1 = simd_sum(a1) * w_sc[(n + 1u < p.N) ? (n + 1u) : n];
+    a0 = simd_sum(a0);
+    a1 = simd_sum(a1);
     if (lane == 0u) {
-        float s0 = apply_act(a0 + ((p.has_bias != 0u) ? b[n] : 0.0f), p.act);
-        if (p.res_scale > 0.0f) y[ulong(m) * p.N + n] += p.res_scale * s0;
-        else y[ulong(m) * p.N + n] = s0;
+        float o0 = apply_act(a0 + ((p.has_bias != 0u) ? b[n] : 0.0f), p.act);
+        if (p.res_scale > 0.0f) y[ulong(m) * p.N + n] += p.res_scale * o0;
+        else y[ulong(m) * p.N + n] = o0;
         if (n + 1u < p.N) {
-            float s1 = apply_act(a1 + ((p.has_bias != 0u) ? b[n + 1u] : 0.0f), p.act);
-            if (p.res_scale > 0.0f) y[ulong(m) * p.N + n + 1u] += p.res_scale * s1;
-            else y[ulong(m) * p.N + n + 1u] = s1;
+            float o1 = apply_act(a1 + ((p.has_bias != 0u) ? b[n + 1u] : 0.0f), p.act);
+            if (p.res_scale > 0.0f) y[ulong(m) * p.N + n + 1u] += p.res_scale * o1;
+            else y[ulong(m) * p.N + n + 1u] = o1;
         }
     }
 }
 
 /* ---------- Full-Bandwidth M=1..4 Affine Q4 GEMV (gs=32 or 64, 8 nibbles/u32, 0 B alloca) ---------- */
-struct Q4LinP { uint M; uint N; uint K; uint gs; uint has_bias; uint act; float res_scale; };
 kernel void be_a_gemv_q4(
     device const uint *w_q4 [[buffer(0)]],
     device const half *sc [[buffer(1)]],
@@ -864,14 +947,17 @@ kernel void be_a_dequant_i8_to_f16(
     if (idx >= tot) return;
     uint row = idx / k4;
     uint c4  = (idx - row * k4) << 2u;
-    float s = w_sc[row];
+    uint gs_shift = ctz(p.gs);
+    uint ng = p.K >> gs_shift;
+    uint g  = c4 >> gs_shift;
+    float s = w_sc[ulong(row) * ng + g];
     char4 qv = *(device const char4 *)(w_i8 + ulong(row) * p.K + c4);
-    *(device half4 *)(dst + ulong(row) * p.K + c4) = half4(float4(qv) * s);
+    *(device half4 *)(dst + ulong(row) * p.K + c4) = half4(clamp(float4(qv) * s, float4(-65504.0f), float4(65504.0f)));
 }
 )MSL";
 
 /* ============================================================================
- * 2. Metal 4.0 M5 NAX Kernels (58 TFLOPS FP16 + 119 TOPS INT8, Fused Epilogue)
+ * 2. Metal 4.0 M5 NAX Kernels (58 TFLOPS FP16, Fused Epilogue)
  * ============================================================================ */
 static const char* kMetalAudioNaxMSL = R"MSL(
 #include <metal_stdlib>
@@ -907,56 +993,6 @@ kernel void be_a_nax_f32_to_f16(
         *(device half4 *)(dst + i4) = half4(v);
     } else {
         for (uint j = 0u; j < 4u && (i4 + j) < n; ++j) dst[i4 + j] = half(clamp(src[i4 + j], -65504.0f, 65504.0f));
-    }
-}
-
-struct NaxQXP { uint M; uint K; };
-kernel void be_a_nax_quant_x_i8(
-    device const float *x [[buffer(0)]],
-    device int8_t *dst [[buffer(1)]],
-    device float *scales [[buffer(2)]],
-    constant NaxQXP &p [[buffer(3)]],
-    uint tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]])
-{
-    uint m = tgid;
-    if (m >= p.M) return;
-    threadgroup float sm[8];
-    device const float *xr = x + ulong(m) * p.K;
-    float am = 0.0f;
-    uint k4 = p.K >> 2u;
-    device const float4 *xr4 = (device const float4 *)xr;
-    for (uint i = tid; i < k4; i += 256u) {
-        float4 v = fabs(xr4[i]);
-        am = max(am, max(max(v.x, v.y), max(v.z, v.w)));
-    }
-    for (uint c = (k4 << 2u) + tid; c < p.K; c += 256u) am = max(am, fabs(xr[c]));
-    am = simd_max(am);
-    if (lane == 0u) sm[sg] = am;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float g = simd_max((lane < 8u) ? sm[lane] : 0.0f);
-        if (lane == 0u) sm[0] = g;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float gmax = sm[0];
-    float sc = (gmax > 0.0f) ? (gmax * (1.0f / 127.0f)) : 0.0f;
-    float inv = (gmax > 0.0f) ? (127.0f / gmax) : 0.0f;
-    if (tid == 0u) scales[m] = sc;
-    device int8_t *dr = dst + ulong(m) * p.K;
-    device char4 *dr4 = (device char4 *)dr;
-    for (uint i = tid; i < k4; i += 256u) {
-        float4 v = xr4[i] * inv;
-        dr4[i] = char4(
-            int8_t(clamp(int(rint(v.x)), -127, 127)),
-            int8_t(clamp(int(rint(v.y)), -127, 127)),
-            int8_t(clamp(int(rint(v.z)), -127, 127)),
-            int8_t(clamp(int(rint(v.w)), -127, 127)));
-    }
-    for (uint c = (k4 << 2u) + tid; c < p.K; c += 256u) {
-        dr[c] = int8_t(clamp(int(rint(xr[c] * inv)), -127, 127));
     }
 }
 
@@ -997,49 +1033,10 @@ kernel void be_a_nax_f16_64x128(
         }
     }
 }
-
-kernel void be_a_nax_i8_64x128(
-    device int8_t *A [[buffer(0)]],
-    device const float *x_sc [[buffer(1)]],
-    device int8_t *B [[buffer(2)]],
-    device const float *w_sc [[buffer(3)]],
-    device const float *bias [[buffer(4)]],
-    device float *C [[buffer(5)]],
-    constant NaxLinP &p [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]])
-{
-    uint y_col = tgid.x * 128u, y_row = tgid.y * 64u;
-    if (y_row >= p.M || y_col >= p.N) return;
-    uint rows = min(64u, p.M - y_row);
-    uint cols = min(128u, p.N - y_col);
-    constexpr auto desc = matmul2d_descriptor(
-        64, 128, static_cast<int>(dynamic_extent), false, true, true,
-        matmul2d_descriptor::mode::multiply);
-    matmul2d<desc, execution_simdgroups<4>> op;
-    using dev_i8_t = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
-    dev_i8_t tA(A + ulong(y_row) * p.K, dextents<int, 2>(int(p.K), int(rows)), array<int, 2>{1, int(p.K)});
-    dev_i8_t tB(B + ulong(y_col) * p.K, dextents<int, 2>(int(p.K), int(cols)), array<int, 2>{1, int(p.K)});
-    auto ct = op.get_destination_cooperative_tensor<dev_i8_t, dev_i8_t, int32_t>();
-    op.run(tA, tB, ct);
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
-        if (ct.is_valid_element(i)) {
-            auto idx = ct.get_multidimensional_index(i);
-            uint lr = uint(idx[1]), lc = uint(idx[0]);
-            if (lr < rows && lc < cols) {
-                uint gm = y_row + lr, gn = y_col + lc;
-                float v = float(ct[i]) * (x_sc[gm] * w_sc[gn]) + ((p.has_bias != 0u) ? bias[gn] : 0.0f);
-                v = nax_act(v, p.act);
-                if (p.res_scale > 0.0f) C[ulong(gm) * p.N + gn] += p.res_scale * v;
-                else C[ulong(gm) * p.N + gn] = v;
-            }
-        }
-    }
-}
 )MSL";
 
 /* ============================================================================
- * 3. Unified Metal Audio Context (M5 NAX + M1-M4 Metal 3.2 + GEMV)
+ * 3. Unified Metal Audio Context (M5 NAX + M1-M4 Metal 3.2 + GEMV + AOT)
  * ============================================================================ */
 enum AudioQuantMode : uint32_t { AQ_F16 = 0u, AQ_INT8 = 1u, AQ_Q4 = 2u };
 
@@ -1057,38 +1054,65 @@ struct AudioLin {
     id<MTLBuffer> q4_sc = nil;
     id<MTLBuffer> q4_bi = nil;
     id<MTLBuffer> bias  = nil;
-    uint32_t N = 0, K = 0, q4_gs = 64u;
+    uint32_t N = 0, K = 0, i8_gs = 64u, q4_gs = 64u;
 };
 
 struct MtlAudioCtx {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> lib = nil, lib4 = nil;
+    std::unique_ptr<BeMetalAotLibraryCache> aot_cache;
+    BeMetalLoadResult base_lib_res;
+    BeMetalLoadResult nax_lib_res;
+    double shader_load_ms = 0.0;
+    bool metal_aot_enabled = true;
     bool has_nax = false;
     AudioQuantMode qmode = AQ_F16;
     id<MTLComputePipelineState> p_c2d, p_pw2, p_im2c1d, p_lin, p_gemv, p_gemv_i8, p_gemv_q4, p_deq_q4, p_deq_i8, p_ln;
     id<MTLComputePipelineState> p_gn1_st, p_gn1_ap, p_add, p_embp, p_rope, p_swiglu;
-    id<MTLComputePipelineState> p_sdpa, p_flash64, p_relatt, p_glu, p_dwbn;
-    id<MTLComputePipelineState> p_nax_f2h = nil, p_nax_qx = nil, p_nax_f16 = nil, p_nax_i8 = nil;
+    id<MTLComputePipelineState> p_sdpa, p_sdpa_dec, p_flash64, p_relatt, p_glu, p_dwbn;
+    id<MTLComputePipelineState> p_nax_f2h = nil, p_nax_f16 = nil;
     id<MTLBuffer> dummy = nil;
-    id<MTLBuffer> b_nax_xh = nil, b_nax_xi8 = nil, b_nax_xsc = nil, b_deq_w = nil;
-    size_t nax_x_cap = 0, nax_row_cap = 0, deq_w_cap = 0;
+    id<MTLBuffer> b_nax_xh = nil, b_deq_w = nil;
+    size_t nax_x_cap = 0, deq_w_cap = 0;
 
-    bool init(AudioQuantMode qm) {
+    void print_aot_telemetry() const {
+        BeMetalAotStats st = aot_cache ? aot_cache->stats() : BeMetalAotStats{};
+        printf("METAL_AOT engine=audio enabled=%d nax=%d tier=%s nax_tier=%s shader_load_ms=%.2f lib_ms=%.2f pso_ms=%.2f aot_hits=%llu archive_hits=%llu pso_misses=%llu jit=%llu\n",
+               metal_aot_enabled ? 1 : 0, has_nax ? 1 : 0,
+               be_metal_load_tier_name(base_lib_res.tier),
+               has_nax ? be_metal_load_tier_name(nax_lib_res.tier) : "none",
+               shader_load_ms,
+               (double)st.library_load_us / 1000.0,
+               (double)st.pso_build_us / 1000.0,
+               (unsigned long long)st.aot_hits,
+               (unsigned long long)st.archive_hits,
+               (unsigned long long)st.pso_misses,
+               (unsigned long long)st.jit_fallbacks);
+    }
+
+    bool init(AudioQuantMode qm, bool metal_aot_on = true) {
         qmode = qm;
+        metal_aot_enabled = metal_aot_on && !be_metal_force_jit();
         dev = MTLCreateSystemDefaultDevice();
         if (!dev) return false;
         queue = [dev newCommandQueue];
+        aot_cache = std::make_unique<BeMetalAotLibraryCache>(dev);
+
+        auto t_sh0 = std::chrono::steady_clock::now();
         NSError* err = nil;
-        lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalAudioMSL]
-                                options:[[MTLCompileOptions alloc] init] error:&err];
+        BeMetalLoadOptions lo;
+        lo.want_nax               = false;
+        lo.fast_math              = true;
+        lo.force_jit              = !metal_aot_on;
+        lo.background_aot_compile = metal_aot_on;
+        lib = aot_cache->load_library("audio", kMetalAudioMSL, std::strlen(kMetalAudioMSL), lo, &base_lib_res, &err);
         if (!lib) {
-            fprintf(stderr, "Audio MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
+            fprintf(stderr, "Audio MSL compile error: %s\n", err ? [[err localizedDescription] UTF8String] : "unknown");
             return false;
         }
-        auto mk = [&](const char* n) {
-            id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:n]];
-            return fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
+        auto mk = [&](const char* n) -> id<MTLComputePipelineState> {
+            return aot_cache->get_pso("audio", lib, n, false);
         };
         p_c2d     = mk("be_a_conv2d_k3s2");
         p_pw2     = mk("be_a_pw2d_relu");
@@ -1106,58 +1130,46 @@ struct MtlAudioCtx {
         p_embp    = mk("be_a_embed_pos");
         p_rope    = mk("be_a_partial_rope");
         p_swiglu  = mk("be_a_swiglu_val_gate");
-        p_sdpa    = mk("be_a_sdpa_general");
-        p_flash64 = mk("be_a_flash_sdpa_d64");
+        p_sdpa     = mk("be_a_sdpa_general");
+        p_sdpa_dec = mk("be_a_sdpa_decode");
+        p_flash64  = mk("be_a_flash_sdpa_d64");
         p_relatt  = mk("be_a_relpos_sdpa");
         p_glu     = mk("be_a_glu");
         p_dwbn    = mk("be_a_dwconv_bn_silu");
         dummy     = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
 
-        const char* no_nax = getenv("BE_EMULATE_NO_NAX");
-        if (!no_nax || atoi(no_nax) == 0) {
-            NSString* arch = nil;
-            if ([dev respondsToSelector:@selector(architecture)]) {
-                id aobj = [dev performSelector:@selector(architecture)];
-                if ([aobj respondsToSelector:@selector(name)]) arch = [aobj performSelector:@selector(name)];
-            }
-            if (arch && [arch hasPrefix:@"applegpu_g"]) {
-                int gen = atoi([arch UTF8String] + 10);
-                bool ends_p = [arch hasSuffix:@"p"];
-                has_nax = (gen >= (ends_p ? 18 : 17));
-            }
-            if (has_nax) {
-                MTLCompileOptions* o4 = [[MTLCompileOptions alloc] init];
-                o4.languageVersion = (MTLLanguageVersion)0x40000;
-                NSError* e4 = nil;
-                lib4 = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalAudioNaxMSL] options:o4 error:&e4];
-                if (lib4) {
-                    auto mk4 = [&](const char* n) {
-                        id<MTLFunction> fn = [lib4 newFunctionWithName:[NSString stringWithUTF8String:n]];
-                        return fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
-                    };
-                    p_nax_f2h = mk4("be_a_nax_f32_to_f16");
-                    p_nax_qx  = mk4("be_a_nax_quant_x_i8");
-                    p_nax_f16 = mk4("be_a_nax_f16_64x128");
-                    p_nax_i8  = mk4("be_a_nax_i8_64x128");
-                    if (!p_nax_f16 || !p_nax_i8) has_nax = false;
-                } else {
-                    fprintf(stderr, "[AUDIO-NAX] Metal 4.0 compile failed: %s\n", e4 ? [[e4 localizedDescription] UTF8String] : "unknown");
-                    has_nax = false;
-                }
+        has_nax = be_metal_device_supports_nax(dev);
+        if (has_nax) {
+            BeMetalLoadOptions lo4;
+            lo4.want_nax               = true;
+            lo4.fast_math              = true;
+            lo4.force_jit              = !metal_aot_on;
+            lo4.background_aot_compile = metal_aot_on;
+            NSError* e4 = nil;
+            lib4 = aot_cache->load_library("audio", kMetalAudioNaxMSL, std::strlen(kMetalAudioNaxMSL), lo4, &nax_lib_res, &e4);
+            if (lib4) {
+                auto mk4 = [&](const char* n) -> id<MTLComputePipelineState> {
+                    return aot_cache->get_pso("audio", lib4, n, true);
+                };
+                p_nax_f2h = mk4("be_a_nax_f32_to_f16");
+                p_nax_f16 = mk4("be_a_nax_f16_64x128");
+                if (!p_nax_f2h || !p_nax_f16) has_nax = false;
+            } else {
+                fprintf(stderr, "[AUDIO-NAX] Metal 4.0 compile failed: %s\n", e4 ? [[e4 localizedDescription] UTF8String] : "unknown");
+                has_nax = false;
             }
         }
-        return (p_lin != nil && p_gemv != nil && p_gemv_i8 != nil && p_gemv_q4 != nil && p_deq_q4 != nil && p_deq_i8 != nil);
+        shader_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sh0).count();
+        if (metal_aot_enabled) (void)aot_cache->save_archives();
+        bool ok = (p_lin != nil && p_gemv != nil && p_gemv_i8 != nil && p_gemv_q4 != nil && p_deq_q4 != nil && p_deq_i8 != nil);
+        if (ok) print_aot_telemetry();
+        return ok;
     }
 
-    void ensure_nax_x(size_t elems, size_t rows) {
+    void ensure_nax_x(size_t elems) {
         if (elems > nax_x_cap) {
             nax_x_cap = elems;
             b_nax_xh  = [dev newBufferWithLength:nax_x_cap * 2 options:MTLResourceStorageModeShared];
-            b_nax_xi8 = [dev newBufferWithLength:nax_x_cap options:MTLResourceStorageModeShared];
-        }
-        if (rows > nax_row_cap) {
-            nax_row_cap = rows;
-            b_nax_xsc = [dev newBufferWithLength:nax_row_cap * 4 options:MTLResourceStorageModeShared];
         }
     }
 
@@ -1210,23 +1222,31 @@ struct MtlAudioCtx {
             }
             wt_bytes += (size_t)N * kw * 4 + (size_t)N * ng * 4;
             quantized = true;
-        } else if (qmode == AQ_INT8 && !keep_f16_for_emb && K >= 64u && (K & 15u) == 0u) {
+        } else if (qmode == AQ_INT8 && !keep_f16_for_emb && K >= 32u && (K & 31u) == 0u) {
+            uint32_t gs = ((K & 63u) == 0u) ? 64u : 32u;
+            uint32_t ng = K / gs;
+            L.i8_gs = gs;
             L.w_i8 = [dev newBufferWithLength:(size_t)N * K options:MTLResourceStorageModeShared];
-            L.w_sc = [dev newBufferWithLength:(size_t)N * 4 options:MTLResourceStorageModeShared];
+            L.w_sc = [dev newBufferWithLength:(size_t)N * ng * 4 options:MTLResourceStorageModeShared];
             int8_t* qi = (int8_t*)[L.w_i8 contents];
             float* sc = (float*)[L.w_sc contents];
             for (uint32_t r = 0; r < N; ++r) {
                 const float* row = w.data() + (size_t)r * K;
-                float am = 0.0f;
-                for (uint32_t c = 0; c < K; ++c) am = std::max(am, fabsf(row[c]));
-                float s = (am > 0.0f) ? (am / 127.0f) : 1.0f, inv = 1.0f / s;
-                sc[r] = s;
-                for (uint32_t c = 0; c < K; ++c) {
-                    int q = (int)lroundf(row[c] * inv);
-                    qi[(size_t)r * K + c] = (int8_t)std::max(-127, std::min(127, q));
+                for (uint32_t g = 0; g < ng; ++g) {
+                    const float* grp = row + (size_t)g * gs;
+                    float am = 0.0f;
+                    for (uint32_t c = 0; c < gs; ++c) am = std::max(am, fabsf(grp[c]));
+                    float s = (am > 0.0f) ? (am / 127.0f) : 0.0f;
+                    float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
+                    sc[(size_t)r * ng + g] = s;
+                    int8_t* qg = qi + (size_t)r * K + (size_t)g * gs;
+                    for (uint32_t c = 0; c < gs; ++c) {
+                        int q = (int)lroundf(grp[c] * inv);
+                        qg[c] = (int8_t)std::max(-127, std::min(127, q));
+                    }
                 }
             }
-            wt_bytes += (size_t)N * K + (size_t)N * 4;
+            wt_bytes += (size_t)N * K + (size_t)N * ng * 4;
             quantized = true;
         }
         if (!quantized || keep_f16_for_emb) {
@@ -1262,11 +1282,12 @@ struct MtlAudioCtx {
                 return;
             }
             if (L.w_i8) {
+                struct { uint32_t M, N, K, gs, hb, act; float rsc; } ip = { M, L.N, L.K, L.i8_gs, L.bias ? 1u : 0u, act, rsc };
                 [enc setComputePipelineState:p_gemv_i8];
                 [enc setBuffer:L.w_i8 offset:0 atIndex:0]; [enc setBuffer:L.w_sc offset:0 atIndex:1];
                 [enc setBuffer:(L.bias ? L.bias : dummy) offset:0 atIndex:2];
                 [enc setBuffer:xb offset:xoff atIndex:3]; [enc setBuffer:yb offset:yoff atIndex:4];
-                [enc setBytes:&lp length:sizeof(lp) atIndex:5];
+                [enc setBytes:&ip length:sizeof(ip) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake((L.N + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 return;
             }
@@ -1279,29 +1300,7 @@ struct MtlAudioCtx {
             [enc dispatchThreadgroups:MTLSizeMake((L.N + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             return;
         }
-        /* Direct M5 NAX INT8 119 TOPS path when weights are INT8 */
-        if (has_nax && L.w_i8 && L.w_sc && M >= 32u && L.N >= 32u && L.K >= 64u && (L.K & 15u) == 0u) {
-            ensure_nax_x((size_t)M * L.K, M);
-            struct { uint32_t M, K; } qxp = { M, L.K };
-            [enc setComputePipelineState:p_nax_qx];
-            [enc setBuffer:xb offset:xoff atIndex:0];
-            [enc setBuffer:b_nax_xi8 offset:0 atIndex:1];
-            [enc setBuffer:b_nax_xsc offset:0 atIndex:2];
-            [enc setBytes:&qxp length:sizeof(qxp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            [enc setComputePipelineState:p_nax_i8];
-            [enc setBuffer:b_nax_xi8 offset:0 atIndex:0];
-            [enc setBuffer:b_nax_xsc offset:0 atIndex:1];
-            [enc setBuffer:L.w_i8 offset:0 atIndex:2];
-            [enc setBuffer:L.w_sc offset:0 atIndex:3];
-            [enc setBuffer:(L.bias ? L.bias : dummy) offset:0 atIndex:4];
-            [enc setBuffer:yb offset:yoff atIndex:5];
-            [enc setBytes:&lp length:sizeof(lp) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake((L.N + 127u) / 128u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            return;
-        }
-        /* Unpack Q4 or INT8 weights to FP16 scratch for M5 NAX FP16 (58 TFLOPS) or Metal 3 SG GEMM */
+        /* Unpack group-wise Q4 or INT8 (gs=64/32) weights to FP16 scratch for M5 NAX FP16 (58 TFLOPS) or Metal 3 SG GEMM */
         id<MTLBuffer> w_half = L.w_f16;
         if (!w_half && L.w_q4) {
             ensure_deq_w((size_t)L.N * L.K);
@@ -1314,7 +1313,7 @@ struct MtlAudioCtx {
             w_half = b_deq_w;
         } else if (!w_half && L.w_i8) {
             ensure_deq_w((size_t)L.N * L.K);
-            struct { uint32_t N, K, gs; } dp = { L.N, L.K, 0u };
+            struct { uint32_t N, K, gs; } dp = { L.N, L.K, L.i8_gs };
             [enc setComputePipelineState:p_deq_i8];
             [enc setBuffer:L.w_i8 offset:0 atIndex:0]; [enc setBuffer:L.w_sc offset:0 atIndex:1];
             [enc setBuffer:b_deq_w offset:0 atIndex:2]; [enc setBytes:&dp length:sizeof(dp) atIndex:3];
@@ -1322,7 +1321,7 @@ struct MtlAudioCtx {
             w_half = b_deq_w;
         }
         if (has_nax && M >= 32u && L.N >= 32u && L.K >= 64u && (L.K & 15u) == 0u) {
-            ensure_nax_x((size_t)M * L.K, M);
+            ensure_nax_x((size_t)M * L.K);
             uint32_t nx = M * L.K;
             [enc setComputePipelineState:p_nax_f2h];
             [enc setBuffer:xb offset:xoff atIndex:0];
@@ -2169,7 +2168,7 @@ static int run_whisper(MtlAudioCtx& ctx, const std::string& model_dir, const std
     uint32_t sot = multi ? 50258u : 50257u;
     std::vector<uint32_t> prompt_toks;
     if (multi) {
-        uint32_t num_langs = (V > 51765u) ? std::min<uint32_t>(V - 51765u, 100u) : 99u;
+        uint32_t num_langs = (V > 51766u) ? std::min<uint32_t>(V - 51766u, 100u) : 99u;
         prompt_toks = { sot, sot + 1u /* <|en|> */, sot + 2u + num_langs /* <|transcribe|> */, sot + 6u + num_langs /* <|notimestamps|> */ };
     } else {
         prompt_toks = { sot, 50362u /* <|notimestamps|> */ };
@@ -2212,10 +2211,10 @@ static int run_whisper(MtlAudioCtx& ctx, const std::string& model_dir, const std
             ctx.enc_ln(enc, b_dx, dl[i].ln2w, dl[i].ln2b, b_dn, 1u, D);
             ctx.enc_lin(enc, dl[i].cq, b_dn, 0, b_dq, 0, 1u);
             struct { uint32_t Sq, Sk, Hq, Hkv, Hd; float sc; uint32_t cm, qoff; } sp2 = { 1u, S_enc, H_dec, H_dec, Hd, 1.0f / sqrtf((float)Hd), 0u, 0u };
-            [enc setComputePipelineState:ctx.p_sdpa];
+            [enc setComputePipelineState:(ctx.p_sdpa_dec ? ctx.p_sdpa_dec : ctx.p_sdpa)];
             [enc setBuffer:b_dq offset:0 atIndex:0]; [enc setBuffer:cross_k[i] offset:0 atIndex:1];
             [enc setBuffer:cross_v[i] offset:0 atIndex:2]; [enc setBuffer:b_da offset:0 atIndex:3]; [enc setBytes:&sp2 length:sizeof(sp2) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(H_dec, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(H_dec, 1, 1) threadsPerThreadgroup:MTLSizeMake(ctx.p_sdpa_dec ? 256 : 32, 1, 1)];
             ctx.enc_lin(enc, dl[i].co, b_da, 0, b_dx, 0, 1u, 0u, 1.0f);
 
             ctx.enc_ln(enc, b_dx, dl[i].ln3w, dl[i].ln3b, b_dn, 1u, D);
@@ -2483,10 +2482,10 @@ static int run_moonshine(MtlAudioCtx& ctx, const std::string& model_dir, const s
             ctx.enc_ln(enc, b_dx, dl[i].ln2w, dl[i].ln2b, b_dn, 1u, D);
             ctx.enc_lin(enc, dl[i].cq, b_dn, 0, b_dq, 0, 1u);
             struct { uint32_t Sq, Sk, Hq, Hkv, Hd; float sc; uint32_t cm, qoff; } sp2 = { 1u, T3, H, H, Hd, 1.0f / sqrtf((float)Hd), 0u, 0u };
-            [enc setComputePipelineState:ctx.p_sdpa];
+            [enc setComputePipelineState:((T3 >= 64u && ctx.p_sdpa_dec) ? ctx.p_sdpa_dec : ctx.p_sdpa)];
             [enc setBuffer:b_dq offset:0 atIndex:0]; [enc setBuffer:cross_k[i] offset:0 atIndex:1];
             [enc setBuffer:cross_v[i] offset:0 atIndex:2]; [enc setBuffer:b_da offset:0 atIndex:3]; [enc setBytes:&sp2 length:sizeof(sp2) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake((T3 >= 64u && ctx.p_sdpa_dec) ? 256 : 32, 1, 1)];
             ctx.enc_lin(enc, dl[i].co, b_da, 0, b_dx, 0, 1u, 0u, 1.0f);
 
             ctx.enc_ln(enc, b_dx, dl[i].ln3w, dl[i].ln3b, b_dn, 1u, D);
@@ -2540,13 +2539,17 @@ static int run_moonshine(MtlAudioCtx& ctx, const std::string& model_dir, const s
 int main(int argc, char** argv) {
     @autoreleasepool {
         std::string model_dir, wav_path, arch = "auto", quant = "f16";
-        bool selftest = false, direct_io = true, profile_ms = false;
+        bool selftest = false, direct_io = true, profile_ms = false, metal_aot_on = true;
+        auto parse_bool_str = [](const std::string& v) -> bool {
+            return (v != "0" && v != "off" && v != "OFF" && v != "false" && v != "FALSE" && v != "no");
+        };
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
             if (a == "--help" || a == "-h") {
                 printf("BloodEngine Metal Universal Audio/STT Engine (Parakeet-TDT + Whisper + Moonshine)\n"
                        "Usage: %s [--selftest] [--arch auto|parakeet|whisper|moonshine] [--quant f16|int8|q4] --model <dir> --wav <audio.wav>\n"
                        "  --direct-io <on|off>   Zero-page-cache F_NOCACHE loading (default on)\n"
+                       "  --metal-aot <on|off>   AOT .metallib + MTLBinaryArchive shader cache (default on)\n"
                        "  --profile-ms           Warmup + per-stage GPU timing\n", argv[0]);
                 return 0;
             }
@@ -2555,8 +2558,10 @@ int main(int argc, char** argv) {
             else if (a == "--quant" && i + 1 < argc) quant = argv[++i];
             else if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
             else if (a == "--wav" && i + 1 < argc) wav_path = argv[++i];
-            else if ((a == "--direct-io" || a == "--dio") && i + 1 < argc) { std::string v = argv[++i]; direct_io = (v != "0" && v != "off" && v != "false"); }
-            else if (a == "--profile-ms") profile_ms = true;
+            else if ((a == "--direct-io" || a == "--dio") && i + 1 < argc) direct_io = parse_bool_str(argv[++i]);
+            else if (a == "--metal-aot" && i + 1 < argc) metal_aot_on = parse_bool_str(argv[++i]);
+            else if (a.rfind("--metal-aot=", 0) == 0) metal_aot_on = parse_bool_str(a.substr(12));
+            else if (a == "--profile-ms" || a == "--profile") profile_ms = true;
         }
         (void)direct_io;
         if (!selftest && (model_dir.empty() || wav_path.empty())) {
@@ -2571,7 +2576,7 @@ int main(int argc, char** argv) {
         else { fprintf(stderr, "Unsupported --quant '%s' (expected f16|int8|q4)\n", quant.c_str()); return 2; }
 
         MtlAudioCtx ctx;
-        if (!ctx.init(qm)) { fprintf(stderr, "Metal Audio init failed\n"); return 1; }
+        if (!ctx.init(qm, metal_aot_on)) { fprintf(stderr, "Metal Audio init failed\n"); return 1; }
 
         if (selftest) {
             auto run_lin_check = [&](uint32_t M, uint32_t N, uint32_t K, double& gemm_e, double& gemv_e) {
@@ -2614,6 +2619,37 @@ int main(int argc, char** argv) {
             double gemm_err = 0.0, gemv_err = 0.0, moon_gemm_err = 0.0, moon_gemv_err = 0.0;
             run_lin_check(75u, 64u, 128u, gemm_err, gemv_err);      /* Whisper gs=64 */
             run_lin_check(48u, 64u, 288u, moon_gemm_err, moon_gemv_err); /* Moonshine D=288 gs=32 */
+
+            /* Group-wise gs=64 outlier-channel invariance check (proves quiet group survives 100x outlier in group 0) */
+            double outlier_err = 0.0;
+            {
+                const uint32_t Mo = 64u, No = 64u, Ko = 128u;
+                std::vector<float> hw(No * Ko, 0.0f), hx(Mo * Ko, 0.0f);
+                for (uint32_t n = 0; n < No; ++n) {
+                    hw[n * Ko + 0u] = 100.0f; /* huge outlier in group 0 */
+                    for (uint32_t k = 64u; k < Ko; ++k) hw[n * Ko + k] = sinf((float)(n * 13u + k) * 0.17f) * 0.02f;
+                }
+                for (uint32_t m = 0; m < Mo; ++m)
+                    for (uint32_t k = 64u; k < Ko; ++k) hx[m * Ko + k] = cosf((float)(m * 7u + k) * 0.11f) * 0.5f;
+                uint64_t wb = 0;
+                AudioLin Lo = ctx.make_lin(hw, nullptr, No, Ko, wb);
+                id<MTLBuffer> bx = [ctx.dev newBufferWithBytes:hx.data() length:Mo * Ko * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> by = [ctx.dev newBufferWithLength:Mo * No * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> by1 = [ctx.dev newBufferWithLength:No * 4 options:MTLResourceStorageModeShared];
+                id<MTLCommandBuffer> cbo = [ctx.queue commandBuffer];
+                id<MTLComputeCommandEncoder> enco = [cbo computeCommandEncoder];
+                ctx.enc_lin(enco, Lo, bx, 0, by, 0, Mo, 0u, 0.0f);
+                ctx.enc_lin(enco, Lo, bx, 0, by1, 0, 1u, 0u, 0.0f);
+                [enco endEncoding]; [cbo commit]; [cbo waitUntilCompleted];
+                const float* hy = (const float*)[by contents];
+                const float* hy1 = (const float*)[by1 contents];
+                for (uint32_t m = 0; m < Mo; ++m) for (uint32_t n = 0; n < No; ++n) {
+                    double ref = 0.0;
+                    for (uint32_t k = 64u; k < Ko; ++k) ref += (double)hw[n * Ko + k] * (double)hx[m * Ko + k];
+                    outlier_err = std::max(outlier_err, fabs((double)hy[m * No + n] - ref));
+                    if (m == 0u) outlier_err = std::max(outlier_err, fabs((double)hy1[n] - ref));
+                }
+            }
 
             /* Multi-channel N-ch (1..16 ch) WAV/PCM ingestion tests: Int16, Int24, Int32(EXTENSIBLE), Float32(48k->16k) */
             auto build_wav = [](uint16_t fmt, uint16_t ch, uint16_t bps, uint32_t sr, const std::vector<uint8_t>& raw, bool extensible) {
@@ -2705,13 +2741,14 @@ int main(int argc, char** argv) {
                 if (be_audio_ingest_pcm_to_mono_16k(dummy_pcm.data(), dummy_pcm.size(), 3u, 17u, 32u, 16000u, bad)) pcm_ok = false;
             }
 
-            double lim_m = (qm == AQ_Q4) ? 0.18 : ((qm == AQ_INT8) ? 4e-2 : 5e-3);
-            double lim_v = (qm == AQ_Q4) ? 0.35 : ((qm == AQ_INT8) ? 4e-2 : 5e-3);
+            double lim_m = (qm == AQ_Q4) ? 0.18 : ((qm == AQ_INT8) ? 2e-2 : 5e-3);
+            double lim_v = (qm == AQ_Q4) ? 0.35 : ((qm == AQ_INT8) ? 2e-2 : 5e-3);
+            double lim_o = (qm == AQ_Q4) ? 1e-2 : ((qm == AQ_INT8) ? 1e-3 : 5e-4);
             bool ok = (gemm_err < lim_m && gemv_err < lim_v && moon_gemm_err < lim_m * 1.5 &&
-                       moon_gemv_err < lim_v * 1.5 && pcm_ok && pcm_err < 1e-4);
-            printf("METAL_AUDIO_SELFTEST nax=%d q=%s gemm_err=%.3e gemv_gelu_err=%.3e moon_gemm_err=%.3e moon_gemv_err=%.3e pcm_multich_err=%.3e pcm_ok=%d PASS=%d\n",
+                       moon_gemv_err < lim_v * 1.5 && outlier_err < lim_o && pcm_ok && pcm_err < 1e-4);
+            printf("METAL_AUDIO_SELFTEST nax=%d q=%s gemm_err=%.3e gemv_gelu_err=%.3e moon_gemm_err=%.3e moon_gemv_err=%.3e outlier_err=%.3e pcm_multich_err=%.3e pcm_ok=%d PASS=%d\n",
                    ctx.has_nax ? 1 : 0, audio_quant_name(ctx.qmode),
-                   gemm_err, gemv_err, moon_gemm_err, moon_gemv_err, pcm_err, pcm_ok ? 1 : 0, ok ? 1 : 0);
+                   gemm_err, gemv_err, moon_gemm_err, moon_gemv_err, outlier_err, pcm_err, pcm_ok ? 1 : 0, ok ? 1 : 0);
             return ok ? 0 : 1;
         }
 

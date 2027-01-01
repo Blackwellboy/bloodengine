@@ -683,6 +683,18 @@ struct Ds41EngramAsyncPool {
     }
 };
 
+static inline int ds41_device_sm_count() {
+    static int sm_cnt = -1;
+    if (sm_cnt < 0) {
+        int dev = 0, val = 64;
+        if (cudaGetDevice(&dev) == cudaSuccess) {
+            (void)cudaDeviceGetAttribute(&val, cudaDevAttrMultiProcessorCount, dev);
+        }
+        sm_cnt = val;
+    }
+    return sm_cnt;
+}
+
 /* ============================================================================
  * 0c. Wave 10D Cached Blackwell cuBLASLt VEC32_UE8M0 MXFP8 & BF16 GEMM Helpers
  *     Canonical M-independent REDUCTION_SCHEME_NONE algos (+ GB10 autotune).
@@ -723,18 +735,6 @@ struct Ds41LtAlgoEntry {
     bool                 valid = false;
     cublasLtMatmulAlgo_t algo{};
 };
-
-static inline int ds41_device_sm_count() {
-    static int sm_cnt = -1;
-    if (sm_cnt < 0) {
-        int dev = 0, val = 64;
-        if (cudaGetDevice(&dev) == cudaSuccess) {
-            (void)cudaDeviceGetAttribute(&val, cudaDevAttrMultiProcessorCount, dev);
-        }
-        sm_cnt = val;
-    }
-    return sm_cnt;
-}
 
 static inline std::mutex& ds41_lt_cache_mu() {
     static std::mutex m;

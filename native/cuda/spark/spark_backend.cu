@@ -1111,7 +1111,7 @@ extern "C" int32_t be_cuda_spark_verify_quant(
                 for (uint32_t j = 0; j < 64; j++) {
                     uint32_t st = hst[r * (cols / 2) + b * 64 + j];
                     uint32_t pk = (((st & 4095u) * mult) & 0x8fff8fffu) | 0x30003000u;
-                    __half2 h2; memcpy(&h2, &pk, 4);
+                    __half2 h2; memcpy(static_cast<void*>(&h2), &pk, 4);
                     float2 f2 = __half22float2(h2);
                     ref += ((double)(f2.x - mu0) * isd0 * sc) * xr[b * 128 + 2 * j];
                     ref += ((double)(f2.y - mu1) * isd1 * sc) * xr[b * 128 + 2 * j + 1];
@@ -1207,7 +1207,7 @@ extern "C" int32_t be_cuda_spark_verify_quant(
         for (uint32_t r = 0; r < rows && ce == cudaSuccess; r++) {
             double ref = 0.0;
             for (uint32_t b = 0; b < bpr; b++) {
-                __half dh; memcpy(&dh, &hb[r * bpr + b].d_fp16, 2);
+                __half dh; memcpy(static_cast<void*>(&dh), &hb[r * bpr + b].d_fp16, 2);
                 double sc = __half2float(dh);
                 for (uint32_t j = 0; j < 32; j++) {
                     uint8_t byte = hb[r * bpr + b].qs[j & 15u];
