@@ -5002,7 +5002,33 @@ struct Ds41Runtime {
             d_roce_rf_bf16, roce_rf_bf16_cap);
     }
 
+    // One capture can go from a narrow Q/KV projection to a wider Q or
+    // Engram projection. Reserve the actual padded widths on this rank.
+    bool reserve_exl3_graph_scratch() {
+        size_t x = 0, y = 0;
+        auto include = [&](const BeMatrix& w) {
+            if (w.kind != MAT_EXL3) return;
+            x = std::max<size_t>(x, (w.K + 127u) & ~127u);
+            y = std::max<size_t>(y, w.exl3_n_pad ? w.exl3_n_pad : ((w.N + 127u) & ~127u));
+        };
+        for (const auto& L : layers) {
+            include(L.wq_a); include(L.wkv); include(L.wq_b);
+            include(L.idx_wq_b); include(L.idx_weights_proj); include(L.moe_router);
+            for (const auto& w : L.wo_a_grp) include(w);
+            include(L.wo_b);
+            include(L.shared_gate); include(L.shared_up); include(L.shared_down);
+            // The fused shared expert also uses x for the padded gate output.
+            if (L.shared_gate.kind == MAT_EXL3) x = std::max<size_t>(x, L.shared_gate.exl3_n_pad);
+        }
+        for (const auto& pool : kv_pools) { include(pool.comp_wkv); include(pool.comp_wgate); }
+        for (const auto& el : engram_layers) include(el.wkv);
+        for (const auto& dl : dsp_layers) include(dl.moe_router);
+        return ensure_exl3_rot_scratch(kVerifyMaxRows * x, kVerifyMaxRows * y);
+    }
+
     bool ensure_exl3_rot_scratch(size_t need_x_floats, size_t need_y_floats) {
+        if ((d_exl3_rot_x && need_x_floats > exl3_rot_x_cap) ||
+            (d_exl3_rot_y && need_y_floats > exl3_rot_y_cap)) destroy_graphs();
         if (need_x_floats > exl3_rot_x_cap) {
             if (d_exl3_rot_x) { cudaFree(d_exl3_rot_x); d_exl3_rot_x = nullptr; exl3_rot_x_cap = 0u; }
             if (cudaMalloc(&d_exl3_rot_x, need_x_floats * sizeof(float)) != cudaSuccess) return false;
@@ -9861,6 +9887,11 @@ struct Ds41Runtime {
         }
 
         cudaStreamSynchronize(e->stream);
+        if (e->opts.use_cuda_graph && (use_ds41_graphs || dsp_use_graphs) && !reserve_exl3_graph_scratch()) {
+            (void)cudaGetLastError();
+            use_ds41_graphs = dsp_use_graphs = false;
+            fprintf(stderr, "[DS41] EXL3 graph scratch unavailable, using eager steps\n");
+        }
         loaded = true;
         return true;
     }
