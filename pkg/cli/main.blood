@@ -1275,10 +1275,12 @@ pub fn build_metal_runtime_config(cfg: CliRunConfig) -> bloodengine.metal.BeRunt
     if cfg.spec_parity { flags = flags | bloodengine.metal.BE_CFG_FLAG_SPEC_PARITY }
     if pure_ssd { flags = flags | bloodengine.metal.BE_CFG_FLAG_PURE_SSD_ZERO_RAM }
 
-    let ssd_mb: u32 = if cfg.prefix_cache_gb > 0.0 {
+    let ssd_mb: u32 = if cfg.prefix_cache == "off" {
+        0u32
+    } else if cfg.prefix_cache_gb > 0.0 {
         (cfg.prefix_cache_gb * 1024.0).to_u32()
     } else {
-        0u32
+        4096u32
     }
     let ram_mb: u32 = if pure_ssd { 0u32 } else { cfg.ram_cache_mb }
     let max_ctx: u32 = if cfg.max_context == 0u32 { 32768u32 } else { cfg.max_context }
@@ -1423,7 +1425,7 @@ pub fn build_spark_opts_v2_from_cli(cfg: CliRunConfig) -> bloodengine.cuda.spark
     } else if cfg.prefix_cache_gb > 0.0 {
         (cfg.prefix_cache_gb * 1024.0).to_u32()
     } else {
-        512u32
+        4096u32
     }
     opts.ram_cache_mb = cfg.ram_cache_mb
     opts.use_direct_io = if cfg.direct_io { 1u32 } else { 0u32 }
