@@ -7452,6 +7452,8 @@ test "wave18c-p5: .MuseGlimmer exact Jinja template, 6 new chat templates (GLM-4
     assert detect_chat_template_family("glm4", "zai-org/GLM-4.7") == .Glm4
     assert detect_chat_template_family("kimi_k2", "moonshotai/Kimi-K2.5") == .KimiK2
     assert detect_chat_template_family("hunyuan_v4", "tencent/Hunyuan-4.1") == .Hy41
+    assert detect_chat_template_family("hy_v4_flash", "local") == .Hy41
+    assert detect_chat_template_family("hunyuan_v1_dense", "tencent/Hunyuan-7B-Instruct") == .HunYuan
     assert detect_chat_template_family("bailing_moe", "inclusionAI/Ling-3.3") == .Ling33
     assert detect_chat_template_family("mimo", "XiaomiMiMo/MiMo-7B-RL") == .MiMo
     assert detect_chat_template_family("minicpm", "openbmb/MiniCPM4-8B") == .MiniCpm
@@ -7465,7 +7467,7 @@ test "wave18c-p5: .MuseGlimmer exact Jinja template, 6 new chat templates (GLM-4
     let kimi_p = memo.render_incremental(.KimiK2, muse_msgs, sample_tool, ChatRenderOptions { enable_thinking: true }).prompt
     assert kimi_p.starts_with("<|im_system|>tool_declare<|im_middle|>") && kimi_p.contains("<|im_user|>user<|im_middle|>Solve 2+2<|im_end|><|im_assistant|>assistant<|im_middle|>◁think▷\n")
 
-    let hy_p = memo.render_incremental(.Hy41, muse_msgs, sample_tool, ChatRenderOptions { enable_thinking: true }).prompt
+    let hy_p = memo.render_incremental(.HunYuan, muse_msgs, sample_tool, ChatRenderOptions { enable_thinking: true }).prompt
     assert hy_p.starts_with("<｜hy_begin▁of▁sentence｜><｜hy_System｜><tools>\n") && hy_p.contains("<｜hy_User｜>Solve 2+2<｜hy_Assistant｜><think:opensource>")
 
     let ling_p = memo.render_incremental(.Ling33, muse_msgs, sample_tool, ChatRenderOptions { enable_thinking: true }).prompt

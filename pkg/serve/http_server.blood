@@ -4815,6 +4815,7 @@ priv fn is_non_syntax_control_special_token(tok: LoadedTokenizer, tid: i32) -> b
         | "<bos>" | "<eos>" | "<end_of_turn>" | "<turn|>"
         | "<pad>" | "<|pad|>" | "[PAD]" | "<unk>" | "[UNK]"
         | "<｜begin▁of▁sentence｜>" | "<｜end▁of▁sentence｜>"
+        | "<｜hy_start:opensource｜>" | "<｜hy_middle:opensource｜>" | "<｜hy_end:opensource｜>"
         | "<｜hy_begin▁of▁sentence｜>" | "<｜hy_place▁holder▁no▁2｜>"
         | "<|startoftext|>" | "<|return|>" => true,
         _ => false,
@@ -5342,9 +5343,10 @@ priv fn effective_tool_defs_and_directive(
     (filtered, directive)
 }
 
-/// Qwen4's own form keeps the thinking of earlier turns unless the request says otherwise; the others drop it.
+/// Qwen4's own form keeps the thinking of earlier turns unless the request says otherwise, Hy4.1's only when
+/// tools are offered. The others drop it.
 priv fn keeps_old_thinking(parsed: ParsedInferenceRequest, family: ChatTemplateFamily) -> bool {
-    parsed.preserve_thinking ?? (family == .Qwen4)
+    parsed.preserve_thinking ?? (family == .Qwen4 || (family == .Hy41 && !parsed.tool_defs.is_empty()))
 }
 
 priv fn prepare_rendered_prompt_plan(
