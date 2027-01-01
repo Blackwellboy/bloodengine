@@ -13378,10 +13378,6 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                             step_toks.push(dt)
                             step_lps.push(.None)
                         }
-                        state.total_specdec_steps += 1u64
-                        state.total_specdec_accepted += dec.stats.specdec_accepted.to_u64()
-                        let avg_acc = state.total_specdec_accepted.to_f64() / state.total_specdec_steps.to_f64()
-                        state.specdec_accept_rate = if avg_acc > 1.0 { 1.0 } else { avg_acc }
                     }
                 }
                 srv.peers[didx].stream_opt[0].step_idx += 1u64
