@@ -7,6 +7,7 @@ pub enum ChatTemplateFamily {
     Llama3,
     DeepSeekV4,
     Gemma34,
+    Gemma3,
     MistralStrict,
     Harmony,
     MiniMaxM3,
@@ -14,6 +15,9 @@ pub enum ChatTemplateFamily {
     Ernie55,
     Lfm23,
     Inkling2,
+    Glm4,
+    KimiK2,
+    MiniCpmO,
 }
 
 /// Auto-detect chat template family from `model_type` / `arch` and `model_id`.
@@ -21,14 +25,24 @@ pub fn detect_chat_template_family(arch: str, model_id: str) -> ChatTemplateFami
     let a = std.text.ascii_lower_str(arch)
     let m = std.text.ascii_lower_str(model_id)
     if a.contains("deepseek") || m.contains("deepseek") { return .DeepSeekV4 }
+    if a.contains("gemma3") || a.contains("gemma-3") || a.contains("gemma_3")
+        || a.contains("gemma2") || a.contains("gemma-2") || a.contains("gemma_2")
+        || m.contains("gemma-3") || m.contains("gemma3") || m.contains("gemma_3")
+        || m.contains("gemma-2") || m.contains("gemma2") || m.contains("gemma_2")
+    {
+        return .Gemma3
+    }
     if a.contains("gemma") || m.contains("gemma") { return .Gemma34 }
-    if a.contains("mistral") || m.contains("mistral") || m.contains("devstral") { return .MistralStrict }
+    if a.contains("mistral") || m.contains("mistral") || m.contains("devstral") || m.contains("magistral") { return .MistralStrict }
     if a.contains("gpt_oss") || m.contains("gpt-oss") || m.contains("harmony") { return .Harmony }
     if a.contains("minimax") || m.contains("minimax") { return .MiniMaxM3 }
     if a.contains("muse") || m.contains("glimmer") { return .MuseGlimmer }
     if a.contains("ernie") || m.contains("ernie") { return .Ernie55 }
     if a.contains("lfm") || m.contains("lfm2") || m.contains("lfm3") { return .Lfm23 }
     if a.contains("inkling") || m.contains("inkling") { return .Inkling2 }
+    if a.contains("glm") || m.contains("glm") || a.contains("chatglm") || m.contains("chatglm") { return .Glm4 }
+    if a.contains("kimi") || m.contains("kimi") || m.contains("moonshot") { return .KimiK2 }
+    if a.contains("minicpm") || m.contains("minicpm") { return .MiniCpmO }
     if a.contains("llama") || m.contains("llama-3") || m.contains("llama3") { return .Llama3 }
     .ChatMlQwen
 }
@@ -39,6 +53,7 @@ pub enum ChatContentPart {
     Text { text: str },
     Image { url: str, detail: str },
     Audio { url: str },
+    Video { url: str },
 }
 
 /// Structured chat turn consumed by `RenderMemoCache`.
@@ -48,6 +63,7 @@ pub struct ChatMessage {
     pub content: str,
     pub parts: Vec<ChatContentPart> = [],
     pub reasoning_content: str = "",
+    pub tool_calls: Vec<ParsedToolCall> = [],
     pub tool_call_id: str = "",
     pub name: str = "",
 }
@@ -58,6 +74,7 @@ pub struct ToolPropertySpec {
     pub name: str,
     pub prop_type: str,
     pub description: str = "",
+    pub raw_schema_json: str = "",
 }
 
 /// Tool schema definition with explicit `_vmlx_tool_property_order` (`property_order`) preservation
@@ -69,6 +86,7 @@ pub struct ToolDefSpec {
     pub properties: Vec<ToolPropertySpec> = [],
     pub property_order: Vec<str> = [],
     pub required: Vec<str> = [],
+    pub raw_parameters_json: str = "",
 }
 
 /// Chat rendering knobs including `applying_utility_thinking_off` (`osaurus#3980`) and
@@ -80,6 +98,7 @@ pub struct ChatRenderOptions {
     pub reasoning_effort: ReasoningEffort = .Medium,
     pub utility_task: bool = false,
     pub drop_thinking_with_context_count: u32 = 1u32,
+    pub adaptive_thinking: bool = false,
 }
 
 /// Deterministically disable reasoning/thinking for internal utility calls (`osaurus#3980`)
@@ -91,25 +110,41 @@ pub fn ChatRenderOptions.applying_utility_thinking_off(opts: ChatRenderOptions) 
         reasoning_effort: .None,
         utility_task: true,
         drop_thinking_with_context_count: 0u32,
+        adaptive_thinking: false,
     }
 }
 
 priv fn is_strict_alternation_family(family: ChatTemplateFamily) -> bool {
-    family == .Gemma34 || family == .MistralStrict
+    family == .Gemma34 || family == .Gemma3 || family == .MistralStrict
 }
 
 /// Strict-alternation `system`/`developer` message folding (`vmlx#415`):
-/// - Normalizes `developer` -> `system` on non-Harmony families
-/// - On strict-alternation families (`Gemma34`, `MistralStrict`), folds leading/interleaved
+/// - Normalizes `developer` -> `system` on non-Harmony/non-DeepSeek families
+/// - On `DeepSeekV4`, folds `developer` (and mid-conversation `system`) instructions into the next `user` turn
+/// - On strict-alternation families (`Gemma34`, `Gemma3`, `MistralStrict`), folds leading/interleaved
 ///   `system`/`developer` instructions into the first `user` turn while PRESERVING all multimodal
-///   `ChatContentPart` entries (`Image`/`Audio`)!
-/// - Coalesces consecutive identical-role turns while preserving multimodal `parts`.
+///   `ChatContentPart` entries (`Image`/`Audio`/`Video`)!
+/// - Coalesces consecutive identical-role non-tool turns while preserving multimodal `parts`.
 priv fn clone_content_part(pt: ChatContentPart) -> ChatContentPart {
     match pt {
         .Text { text } => .Text { text: text.clone() },
         .Image { url, detail } => .Image { url: url.clone(), detail: detail.clone() },
         .Audio { url } => .Audio { url: url.clone() },
+        .Video { url } => .Video { url: url.clone() },
     }
+}
+
+priv fn clone_parsed_tool_calls(calls: [ParsedToolCall]) -> Vec<ParsedToolCall> {
+    let out: Vec<ParsedToolCall> = Vec.with_capacity(calls.len())
+    for tc in calls {
+        out.push(ParsedToolCall {
+            id: tc.id.clone(),
+            name: tc.name.clone(),
+            arguments_json: tc.arguments_json.clone(),
+            argument_order: tc.argument_order.clone(),
+        })
+    }
+    out
 }
 
 pub fn fold_strict_alternation_messages(
@@ -119,8 +154,19 @@ pub fn fold_strict_alternation_messages(
     let strict = is_strict_alternation_family(family)
     let pending_sys = ""
     let out: Vec<ChatMessage> = []
+    let saw_non_sys_on_ds = false
 
     for msg in messages {
+        if family == .DeepSeekV4 && (msg.role == "developer" || (msg.role == "system" && saw_non_sys_on_ds)) {
+            if !msg.content.is_empty() {
+                if !pending_sys.is_empty() {
+                    pending_sys.push("\n\n")
+                }
+                pending_sys.push(msg.content)
+            }
+            continue
+        }
+
         let norm_role = if msg.role == "developer" && family != .Harmony {
             "system"
         } else {
@@ -135,6 +181,10 @@ pub fn fold_strict_alternation_messages(
                 pending_sys.push(msg.content)
             }
             continue
+        }
+
+        if norm_role != "system" {
+            saw_non_sys_on_ds = true
         }
 
         let eff_content = msg.content.clone()
@@ -157,8 +207,14 @@ pub fn fold_strict_alternation_messages(
             eff_parts.push(clone_content_part(pt))
         }
 
-        // Strict alternation: coalesce consecutive same-role turns (preserving multimodal parts!)
-        if strict && !out.is_empty() && out[out.len() - 1u64].role == norm_role {
+        // Strict alternation: coalesce consecutive same-role non-tool turns (preserving multimodal parts!)
+        let can_coalesce = strict
+            && norm_role != "tool"
+            && msg.tool_calls.is_empty()
+            && !out.is_empty()
+            && out[out.len() - 1u64].role == norm_role
+            && out[out.len() - 1u64].tool_calls.is_empty()
+        if can_coalesce {
             let last_idx = out.len() - 1u64
             if !eff_content.is_empty() {
                 if !out[last_idx].content.is_empty() {
@@ -178,6 +234,7 @@ pub fn fold_strict_alternation_messages(
                 content: eff_content,
                 parts: eff_parts,
                 reasoning_content: msg.reasoning_content.clone(),
+                tool_calls: clone_parsed_tool_calls(msg.tool_calls),
                 tool_call_id: msg.tool_call_id.clone(),
                 name: msg.name.clone(),
             })
@@ -186,7 +243,7 @@ pub fn fold_strict_alternation_messages(
 
     if !pending_sys.is_empty() {
         out.push(ChatMessage {
-            role: if strict { "user" } else { "system" },
+            role: if strict || family == .DeepSeekV4 { "user" } else { "system" },
             content: pending_sys,
         })
     }
@@ -200,7 +257,23 @@ priv fn push_escaped_json_str(mut out: str, s: str) {
     out.push(std.text.from_utf8_lossy(buf.view_of()))
 }
 
-/// Serialize `tools` preserving exact `_vmlx_tool_property_order` (`vmlx-swift#809`)!
+priv fn emit_tool_property_spec(mut out: str, prop: ToolPropertySpec) {
+    push_escaped_json_str(mut out, prop.name)
+    out.push(":")
+    if !prop.raw_schema_json.is_empty() {
+        out.push(prop.raw_schema_json)
+        return
+    }
+    out.push("{\"type\":")
+    push_escaped_json_str(mut out, prop.prop_type)
+    if !prop.description.is_empty() {
+        out.push(",\"description\":")
+        push_escaped_json_str(mut out, prop.description)
+    }
+    out.push("}")
+}
+
+/// Serialize `tools` preserving exact declared `property_order` and full JSON Schema definitions!
 pub fn serialize_tools_preserving_order(tools: [ToolDefSpec]) -> str {
     if tools.is_empty() {
         return ""
@@ -216,7 +289,14 @@ pub fn serialize_tools_preserving_order(tools: [ToolDefSpec]) -> str {
         push_escaped_json_str(mut out, tool.name)
         out.push(",\"description\":")
         push_escaped_json_str(mut out, tool.description)
-        out.push(",\"parameters\":{\"type\":\"object\",\"properties\":{")
+        out.push(",\"parameters\":")
+        if !tool.raw_parameters_json.is_empty() {
+            out.push(tool.raw_parameters_json)
+            out.push("}}")
+            ti += 1u64
+            continue
+        }
+        out.push("{\"type\":\"object\",\"properties\":{")
 
         // Emit properties strictly in `property_order` first, then any remaining declared properties!
         let emitted_names: Vec<str> = []
@@ -226,14 +306,7 @@ pub fn serialize_tools_preserving_order(tools: [ToolDefSpec]) -> str {
                 if prop.name == want_name && !emitted_names.contains(want_name) {
                     if !first_prop { out.push(",") }
                     first_prop = false
-                    push_escaped_json_str(mut out, prop.name)
-                    out.push(":{\"type\":")
-                    push_escaped_json_str(mut out, prop.prop_type)
-                    if !prop.description.is_empty() {
-                        out.push(",\"description\":")
-                        push_escaped_json_str(mut out, prop.description)
-                    }
-                    out.push("}")
+                    emit_tool_property_spec(mut out, prop)
                     emitted_names.push(want_name.clone())
                     break
                 }
@@ -243,14 +316,7 @@ pub fn serialize_tools_preserving_order(tools: [ToolDefSpec]) -> str {
             if !emitted_names.contains(prop.name) {
                 if !first_prop { out.push(",") }
                 first_prop = false
-                push_escaped_json_str(mut out, prop.name)
-                out.push(":{\"type\":")
-                push_escaped_json_str(mut out, prop.prop_type)
-                if !prop.description.is_empty() {
-                    out.push(",\"description\":")
-                    push_escaped_json_str(mut out, prop.description)
-                }
-                out.push("}")
+                emit_tool_property_spec(mut out, prop)
                 emitted_names.push(prop.name.clone())
             }
         }
@@ -282,15 +348,24 @@ priv fn render_message_body(msg: ChatMessage, family: ChatTemplateFamily) -> str
             },
             .Image { url: _, detail: _ } => {
                 match family {
-                    .Gemma34 => { out.push("<start_of_image>") },
+                    .Gemma34 | .Gemma3 => { out.push("<start_of_image>") },
                     .ChatMlQwen => { out.push("<|vision_start|><|image_pad|><|vision_end|>") },
                     _ => { out.push("<image>") },
                 }
             },
             .Audio { url: _ } => {
                 match family {
-                    .Gemma34 => { out.push("<start_of_audio>") },
+                    .Gemma34 | .Gemma3 => { out.push("<start_of_audio>") },
                     _ => { out.push("<audio>") },
+                }
+            },
+            .Video { url: _ } => {
+                match family {
+                    .Gemma34 => { out.push("<|video|>") },
+                    .Gemma3 => { out.push("<start_of_video>") },
+                    .ChatMlQwen => { out.push("<|vision_start|><|video_pad|><|vision_end|>") },
+                    .MiniCpmO => { out.push("(<video>./</video>)") },
+                    _ => { out.push("<video>") },
                 }
             },
         }
@@ -342,6 +417,14 @@ priv fn render_preamble(
         .Gemma34 => {
             out.push("<bos>")
             if !tools_json.is_empty() {
+                out.push("<|turn>developer\n<|tool>")
+                out.push(tools_json)
+                out.push("<tool|>\n<turn|>\n")
+            }
+        },
+        .Gemma3 => {
+            out.push("<bos>")
+            if !tools_json.is_empty() {
                 out.push("<start_of_turn>developer\n")
                 out.push(tools_json)
                 out.push("<end_of_turn>\n")
@@ -377,7 +460,7 @@ priv fn render_preamble(
                 out.push("<|end_message|>")
             }
         },
-        .ChatMlQwen | .MiniMaxM3 => {
+        .ChatMlQwen | .MiniMaxM3 | .MiniCpmO => {
             if !tools_json.is_empty() {
                 out.push("<|im_start|>system\n<tools>\n")
                 out.push(tools_json)
@@ -398,8 +481,111 @@ priv fn render_preamble(
                 out.push("</ernie:system>\n")
             }
         },
+        .Glm4 => {
+            out.push("[gMASK]<sop>")
+            if !tools_json.is_empty() {
+                out.push("<|system|>\n# Available Tools\n")
+                out.push(tools_json)
+                out.push("\n")
+            }
+        },
+        .KimiK2 => {
+            if !tools_json.is_empty() {
+                out.push("<|im_system|>tool_declare<|im_middle|>")
+                out.push(tools_json)
+                out.push("<|im_end|>")
+            }
+        },
     }
     out
+}
+
+priv fn safe_tool_args_json(raw_args: str) -> str {
+    let t = raw_args.trim()
+    if t.is_empty() { "{}" } else { t }
+}
+
+/// Extract top-level `(key, value_is_string, decoded_or_raw_value)` entries from a JSON object `{...}`.
+priv fn extract_tool_args_fields(args_json: str) -> Vec<(str, bool, str)> {
+    let out: Vec<(str, bool, str)> = []
+    let raw: [u8] = args_json.trim()
+    let cur = std.json.Cursor.new(raw)
+    if (cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return out
+    }
+    let it = cur
+    while true {
+        let f_opt = it.next_field() catch { std.json.Bad { .. } => .None }
+        let .Some(f) = f_opt else { break }
+        let k = (try f.key_str()).ok() ?? ""
+        if k.is_empty() { continue }
+        if (try f.value.as_str()) is .Ok(sv) {
+            out.push((k, true, sv))
+        } else {
+            let rv = f.value.raw() catch { std.json.Bad { .. } => [] }
+            out.push((k, false, std.text.from_utf8_lossy(rv)))
+        }
+    }
+    out
+}
+
+priv fn format_gemma_call_args(args_json: str, str_delim: str) -> str {
+    let fields = extract_tool_args_fields(args_json)
+    if fields.is_empty() {
+        return "{}"
+    }
+    let out = "{"
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(fields[i].0)
+        out.push(":")
+        if fields[i].1 {
+            out.push(str_delim)
+            out.push(fields[i].2)
+            out.push(str_delim)
+        } else {
+            out.push(fields[i].2)
+        }
+        i += 1u64
+    }
+    out.push("}")
+    out
+}
+
+priv fn format_lfm_pythonic_call(tc: ParsedToolCall) -> str {
+    let fields = extract_tool_args_fields(tc.arguments_json)
+    let out = tc.name.clone()
+    out.push("(")
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(fields[i].0)
+        out.push("=")
+        if fields[i].1 {
+            out.push(std.json.encode(fields[i].2))
+        } else {
+            out.push(fields[i].2)
+        }
+        i += 1u64
+    }
+    out.push(")")
+    out
+}
+
+priv fn append_dsml_invoke(mut out: str, tc: ParsedToolCall) {
+    out.push("<｜DSML｜invoke name=")
+    out.push(std.json.encode(tc.name))
+    out.push(">")
+    let fields = extract_tool_args_fields(tc.arguments_json)
+    for (k, is_s, val) in fields {
+        out.push("\n<｜DSML｜parameter name=")
+        out.push(std.json.encode(k))
+        out.push(if is_s { " string=\"true\">" } else { " string=\"false\">" })
+        out.push(val)
+        out.push("</｜DSML｜parameter>")
+    }
+    out.push("\n</｜DSML｜invoke>")
 }
 
 priv fn render_single_turn(
@@ -413,44 +599,155 @@ priv fn render_single_turn(
     } else {
         ""
     }
+    let eff_tool_name = if !msg.name.is_empty() {
+        msg.name.clone()
+    } else if !msg.tool_call_id.is_empty() {
+        msg.tool_call_id.clone()
+    } else {
+        "tool"
+    }
     let out = ""
     match family {
         .ChatMlQwen => {
-            out.push("<|im_start|>")
-            out.push(msg.role)
-            out.push("\n")
-            if !think_text.is_empty() && msg.role == "assistant" {
-                out.push("<think>\n")
-                out.push(think_text)
-                out.push("\n</think>\n")
+            if msg.role == "tool" {
+                out.push("<|im_start|>user\n<tool_response>\n")
+                out.push(body)
+                out.push("\n</tool_response><|im_end|>\n")
+            } else {
+                out.push("<|im_start|>")
+                out.push(msg.role)
+                out.push("\n")
+                if !think_text.is_empty() && msg.role == "assistant" {
+                    out.push("<think>\n")
+                    out.push(think_text)
+                    out.push("\n</think>\n")
+                }
+                out.push(body)
+                if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+                    if !body.is_empty() { out.push("\n") }
+                    let ci: u64 = 0u64
+                    while ci < msg.tool_calls.len() {
+                        if ci > 0u64 { out.push("\n") }
+                        let tc = msg.tool_calls[ci]
+                        out.push("<tool_call>\n{\"name\": ")
+                        out.push(std.json.encode(tc.name))
+                        out.push(", \"arguments\": ")
+                        out.push(safe_tool_args_json(tc.arguments_json))
+                        out.push("}\n</tool_call>")
+                        ci += 1u64
+                    }
+                }
+                out.push("<|im_end|>\n")
             }
-            out.push(body)
-            out.push("<|im_end|>\n")
+        },
+        .MiniCpmO => {
+            if msg.role == "tool" {
+                out.push("<|im_start|>tool\n<tool_response>\n")
+                out.push(body)
+                out.push("\n</tool_response><|im_end|>\n")
+            } else {
+                out.push("<|im_start|>")
+                out.push(msg.role)
+                out.push("\n")
+                if !think_text.is_empty() && msg.role == "assistant" {
+                    out.push("<think>\n")
+                    out.push(think_text)
+                    out.push("\n</think>\n")
+                }
+                out.push(body)
+                if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+                    if !body.is_empty() { out.push("\n") }
+                    let ci: u64 = 0u64
+                    while ci < msg.tool_calls.len() {
+                        if ci > 0u64 { out.push("\n") }
+                        let tc = msg.tool_calls[ci]
+                        out.push("<tool_call>\n{\"name\": ")
+                        out.push(std.json.encode(tc.name))
+                        out.push(", \"arguments\": ")
+                        out.push(safe_tool_args_json(tc.arguments_json))
+                        out.push("}\n</tool_call>")
+                        ci += 1u64
+                    }
+                }
+                out.push("<|im_end|>\n")
+            }
         },
         .MiniMaxM3 => {
-            out.push("<|im_start|>")
-            out.push(msg.role)
-            out.push("\n")
-            if !think_text.is_empty() && msg.role == "assistant" {
-                out.push("<mm:think>")
-                out.push(think_text)
-                out.push("</mm:think>")
+            if msg.role == "tool" {
+                out.push("<|im_start|>tool\n")
+                out.push(body)
+                out.push("<|im_end|>\n")
+            } else {
+                out.push("<|im_start|>")
+                out.push(msg.role)
+                out.push("\n")
+                if !think_text.is_empty() && msg.role == "assistant" {
+                    out.push("<mm:think>")
+                    out.push(think_text)
+                    out.push("</mm:think>")
+                }
+                out.push(body)
+                if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+                    out.push("]<]minimax[>[")
+                    for tc in msg.tool_calls {
+                        out.push("<invoke name=")
+                        out.push(std.json.encode(tc.name))
+                        out.push(">")
+                        for (k, _, val) in extract_tool_args_fields(tc.arguments_json) {
+                            out.push("<parameter name=")
+                            out.push(std.json.encode(k))
+                            out.push(">")
+                            out.push(val)
+                            out.push("</parameter>")
+                        }
+                        out.push("</invoke>")
+                    }
+                    out.push("]<]/minimax[>[")
+                }
+                out.push("<|im_end|>\n")
             }
-            out.push(body)
-            out.push("<|im_end|>\n")
         },
         .Llama3 => {
-            out.push("<|start_header_id|>")
-            out.push(msg.role)
-            out.push("<|end_header_id|>\n\n")
-            out.push(body)
-            out.push("<|eot_id|>")
+            if msg.role == "tool" || msg.role == "ipython" {
+                out.push("<|start_header_id|>ipython<|end_header_id|>\n\n")
+                out.push(body)
+                out.push("<|eot_id|>")
+            } else if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+                out.push("<|start_header_id|>assistant<|end_header_id|>\n\n")
+                if !body.is_empty() {
+                    out.push(body)
+                    out.push("\n")
+                }
+                out.push("<|python_tag|>")
+                let ci: u64 = 0u64
+                while ci < msg.tool_calls.len() {
+                    if ci > 0u64 { out.push(";") }
+                    let tc = msg.tool_calls[ci]
+                    out.push("{\"name\": ")
+                    out.push(std.json.encode(tc.name))
+                    out.push(", \"parameters\": ")
+                    out.push(safe_tool_args_json(tc.arguments_json))
+                    out.push("}")
+                    ci += 1u64
+                }
+                out.push("<|eom_id|>")
+            } else {
+                out.push("<|start_header_id|>")
+                out.push(msg.role)
+                out.push("<|end_header_id|>\n\n")
+                out.push(body)
+                out.push("<|eot_id|>")
+            }
         },
         .DeepSeekV4 => {
             if msg.role == "system" {
                 out.push("<｜System｜>")
                 out.push(body)
                 out.push("\n")
+            } else if msg.role == "tool" {
+                out.push("<｜DSML｜function_results>\n<｜DSML｜result>")
+                out.push(body)
+                out.push("</｜DSML｜result>\n</｜DSML｜function_results>")
             } else if msg.role == "assistant" {
                 out.push("<｜Assistant｜>")
                 if !think_text.is_empty() {
@@ -459,6 +756,16 @@ priv fn render_single_turn(
                     out.push("</think>")
                 }
                 out.push(body)
+                if !msg.tool_calls.is_empty() {
+                    out.push("<｜DSML｜function_calls>\n")
+                    let ci: u64 = 0u64
+                    while ci < msg.tool_calls.len() {
+                        if ci > 0u64 { out.push("\n") }
+                        append_dsml_invoke(mut out, msg.tool_calls[ci])
+                        ci += 1u64
+                    }
+                    out.push("\n</｜DSML｜function_calls>")
+                }
                 out.push("<｜end▁of▁sentence｜>")
             } else {
                 out.push("<｜User｜>")
@@ -466,26 +773,98 @@ priv fn render_single_turn(
             }
         },
         .Gemma34 => {
-            let role_tag = if msg.role == "assistant" { "model" } else { msg.role.clone() }
-            out.push("<start_of_turn>")
-            out.push(role_tag)
-            out.push("\n")
-            if !think_text.is_empty() && msg.role == "assistant" {
-                out.push("<|channel>thought\n")
-                out.push(think_text)
-                out.push("<channel|>")
+            if msg.role == "tool" {
+                out.push("<|turn>user\n<|tool_response>response:")
+                out.push(eff_tool_name)
+                if body.trim().starts_with("{") && body.trim().ends_with("}") {
+                    out.push(body.trim())
+                } else {
+                    out.push("{value:<|\"|>")
+                    out.push(body)
+                    out.push("<|\"|>}")
+                }
+                out.push("<tool_response|><turn|>\n")
+            } else {
+                let role_tag = if msg.role == "assistant" { "model" } else { msg.role.clone() }
+                out.push("<|turn>")
+                out.push(role_tag)
+                out.push("\n")
+                if !think_text.is_empty() && msg.role == "assistant" {
+                    out.push("<|channel>thought\n")
+                    out.push(think_text)
+                    out.push("<channel|>")
+                }
+                out.push(body)
+                if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+                    for tc in msg.tool_calls {
+                        out.push("<|tool_call>call:")
+                        out.push(tc.name)
+                        out.push(format_gemma_call_args(tc.arguments_json, "<|\"|>"))
+                        out.push("<tool_call|>")
+                    }
+                }
+                out.push("<turn|>\n")
             }
-            out.push(body)
-            out.push("<end_of_turn>\n")
+        },
+        .Gemma3 => {
+            if msg.role == "tool" {
+                out.push("<start_of_turn>user\n<start_function_response>response:")
+                out.push(eff_tool_name)
+                out.push("{value:<escape>")
+                out.push(body)
+                out.push("<escape>}<end_function_response><end_of_turn>\n")
+            } else {
+                let role_tag = if msg.role == "assistant" { "model" } else { msg.role.clone() }
+                out.push("<start_of_turn>")
+                out.push(role_tag)
+                out.push("\n")
+                out.push(body)
+                if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+                    for tc in msg.tool_calls {
+                        out.push("<start_function_call>call:")
+                        out.push(tc.name)
+                        out.push(format_gemma_call_args(tc.arguments_json, "<escape>"))
+                        out.push("<end_function_call>")
+                    }
+                }
+                out.push("<end_of_turn>\n")
+            }
         },
         .MistralStrict => {
-            if msg.role == "assistant" {
+            if msg.role == "tool" {
+                out.push("[TOOL_RESULTS]{\"content\":")
+                out.push(std.json.encode(body))
+                if !msg.tool_call_id.is_empty() {
+                    out.push(",\"call_id\":")
+                    out.push(std.json.encode(msg.tool_call_id))
+                }
+                out.push("}[/TOOL_RESULTS]")
+            } else if msg.role == "assistant" {
                 if !think_text.is_empty() {
                     out.push("[THINK]")
                     out.push(think_text)
                     out.push("[/THINK]")
                 }
                 out.push(body)
+                if !msg.tool_calls.is_empty() {
+                    out.push("[TOOL_CALLS][")
+                    let ci: u64 = 0u64
+                    while ci < msg.tool_calls.len() {
+                        if ci > 0u64 { out.push(",") }
+                        let tc = msg.tool_calls[ci]
+                        out.push("{\"name\":")
+                        out.push(std.json.encode(tc.name))
+                        out.push(",\"arguments\":")
+                        out.push(safe_tool_args_json(tc.arguments_json))
+                        if !tc.id.is_empty() {
+                            out.push(",\"id\":")
+                            out.push(std.json.encode(tc.id))
+                        }
+                        out.push("}")
+                        ci += 1u64
+                    }
+                    out.push("]")
+                }
                 out.push("</s>")
             } else {
                 out.push("[INST] ")
@@ -494,28 +873,69 @@ priv fn render_single_turn(
             }
         },
         .Harmony => {
-            out.push("<|start|>")
-            out.push(msg.role)
-            if !think_text.is_empty() && msg.role == "assistant" {
-                out.push("<|channel|>analysis<|message|>")
-                out.push(think_text)
-                out.push("<|end|><|start|>assistant<|channel|>final<|message|>")
+            if msg.role == "tool" {
+                out.push("<|start|>functions.")
+                out.push(eff_tool_name)
+                out.push(" to=assistant<|channel|>commentary<|message|>")
+                out.push(body)
+                out.push("<|end|>")
+            } else if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+                if !think_text.is_empty() {
+                    out.push("<|start|>assistant<|channel|>analysis<|message|>")
+                    out.push(think_text)
+                    out.push("<|end|>")
+                }
+                if !body.is_empty() {
+                    out.push("<|start|>assistant<|channel|>final<|message|>")
+                    out.push(body)
+                    out.push("<|end|>")
+                }
+                for tc in msg.tool_calls {
+                    out.push("<|start|>assistant to=functions.")
+                    out.push(tc.name)
+                    out.push("<|channel|>commentary <|constrain|>json<|message|>")
+                    out.push(safe_tool_args_json(tc.arguments_json))
+                    out.push("<|call|>")
+                }
             } else {
-                out.push("<|message|>")
+                out.push("<|start|>")
+                out.push(msg.role)
+                if !think_text.is_empty() && msg.role == "assistant" {
+                    out.push("<|channel|>analysis<|message|>")
+                    out.push(think_text)
+                    out.push("<|end|><|start|>assistant<|channel|>final<|message|>")
+                } else {
+                    out.push("<|message|>")
+                }
+                out.push(body)
+                out.push("<|end|>")
             }
-            out.push(body)
-            out.push("<|end|>")
         },
         .MuseGlimmer => {
-            if msg.role == "assistant" {
+            if msg.role == "tool" {
+                out.push("from=functions.")
+                out.push(eff_tool_name)
+                out.push("<|message|>")
+                out.push(body)
+                out.push("<|eom|>")
+            } else if msg.role == "assistant" {
                 if !think_text.is_empty() {
                     out.push("to=self<|message|>")
                     out.push(think_text)
                     out.push("<|eom|>")
                 }
-                out.push("to=user<|message|>")
-                out.push(body)
-                out.push("<|eom|>")
+                if !body.is_empty() || msg.tool_calls.is_empty() {
+                    out.push("to=user<|message|>")
+                    out.push(body)
+                    out.push("<|eom|>")
+                }
+                for tc in msg.tool_calls {
+                    out.push("to=functions.")
+                    out.push(tc.name)
+                    out.push("<|message|>")
+                    out.push(safe_tool_args_json(tc.arguments_json))
+                    out.push("<|eom|>")
+                }
             } else {
                 out.push("to=")
                 out.push(msg.role)
@@ -525,35 +945,79 @@ priv fn render_single_turn(
             }
         },
         .Ernie55 => {
-            out.push("<ernie:")
-            out.push(msg.role)
-            out.push(">")
-            if !think_text.is_empty() && msg.role == "assistant" {
-                out.push("<ernie:think>")
-                out.push(think_text)
-                out.push("</ernie:think>")
+            if msg.role == "tool" {
+                out.push("<ernie:tool>")
+                out.push(body)
+                out.push("</ernie:tool>\n")
+            } else {
+                out.push("<ernie:")
+                out.push(msg.role)
+                out.push(">")
+                if !think_text.is_empty() && msg.role == "assistant" {
+                    out.push("<ernie:think>")
+                    out.push(think_text)
+                    out.push("</ernie:think>")
+                }
+                out.push(body)
+                if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+                    for tc in msg.tool_calls {
+                        out.push("<ernie:tool_call>{\"name\":")
+                        out.push(std.json.encode(tc.name))
+                        out.push(",\"arguments\":")
+                        out.push(safe_tool_args_json(tc.arguments_json))
+                        out.push("}</ernie:tool_call>")
+                    }
+                }
+                out.push("</ernie:")
+                out.push(msg.role)
+                out.push(">\n")
             }
-            out.push(body)
-            out.push("</ernie:")
-            out.push(msg.role)
-            out.push(">\n")
         },
         .Lfm23 => {
-            out.push("<|im_start|>")
-            out.push(msg.role)
-            out.push("\n")
-            out.push(body)
-            out.push("<|im_end|>\n")
+            if msg.role == "tool" {
+                out.push("<|im_start|>tool\n<|tool_response_start|>")
+                out.push(body)
+                out.push("<|tool_response_end|><|im_end|>\n")
+            } else {
+                out.push("<|im_start|>")
+                out.push(msg.role)
+                out.push("\n")
+                out.push(body)
+                if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+                    out.push("<|tool_call_start|>[")
+                    let ci: u64 = 0u64
+                    while ci < msg.tool_calls.len() {
+                        if ci > 0u64 { out.push(", ") }
+                        out.push(format_lfm_pythonic_call(msg.tool_calls[ci]))
+                        ci += 1u64
+                    }
+                    out.push("]<|tool_call_end|>")
+                }
+                out.push("<|im_end|>\n")
+            }
         },
         .Inkling2 => {
-            if msg.role == "assistant" {
+            if msg.role == "tool" {
+                out.push("<|message_tool|><|content_tool_result|>")
+                out.push(body)
+                out.push("<|end_message|>")
+            } else if msg.role == "assistant" {
                 out.push("<|message_model|>")
                 if !think_text.is_empty() {
                     out.push("<|content_thinking|>")
                     out.push(think_text)
                 }
-                out.push("<|content_text|>")
-                out.push(body)
+                if !body.is_empty() || msg.tool_calls.is_empty() {
+                    out.push("<|content_text|>")
+                    out.push(body)
+                }
+                for tc in msg.tool_calls {
+                    out.push("<|content_invoke_tool_json|>{\"name\":")
+                    out.push(std.json.encode(tc.name))
+                    out.push(",\"args\":")
+                    out.push(safe_tool_args_json(tc.arguments_json))
+                    out.push("}")
+                }
                 out.push("<|end_message|>")
             } else if msg.role == "system" {
                 out.push("<|message_system|><|content_text|>")
@@ -563,6 +1027,89 @@ priv fn render_single_turn(
                 out.push("<|message_user|><|content_text|>")
                 out.push(body)
                 out.push("<|end_message|>")
+            }
+        },
+        .Glm4 => {
+            if msg.role == "tool" || msg.role == "observation" {
+                out.push("<|observation|>\n")
+                out.push(body)
+            } else if msg.role == "system" {
+                out.push("<|system|>\n")
+                out.push(body)
+            } else if msg.role == "assistant" {
+                out.push("<|assistant|>")
+                if !think_text.is_empty() {
+                    out.push("<think>")
+                    out.push(think_text)
+                    out.push("</think>")
+                }
+                if !body.is_empty() || msg.tool_calls.is_empty() {
+                    out.push("\n")
+                    out.push(body)
+                }
+                for tc in msg.tool_calls {
+                    out.push("\n<tool_call>")
+                    out.push(tc.name)
+                    for (k, _, val) in extract_tool_args_fields(tc.arguments_json) {
+                        out.push("\n<arg_key>")
+                        out.push(k)
+                        out.push("</arg_key><arg_value>")
+                        out.push(val)
+                        out.push("</arg_value>")
+                    }
+                    out.push("</tool_call>")
+                }
+            } else {
+                out.push("<|user|>\n")
+                out.push(body)
+            }
+        },
+        .KimiK2 => {
+            if msg.role == "tool" {
+                out.push("<|im_system|>tool<|im_middle|>")
+                if !msg.tool_call_id.is_empty() {
+                    out.push("## Return of ")
+                    out.push(msg.tool_call_id)
+                    out.push("\n")
+                }
+                out.push(body)
+                out.push("<|im_end|>")
+            } else if msg.role == "system" {
+                out.push("<|im_system|>system<|im_middle|>")
+                out.push(body)
+                out.push("<|im_end|>")
+            } else if msg.role == "assistant" {
+                out.push("<|im_assistant|>assistant<|im_middle|>")
+                if !think_text.is_empty() {
+                    out.push("◁think▷")
+                    out.push(think_text)
+                    out.push("◁/think▷")
+                }
+                out.push(body)
+                if !msg.tool_calls.is_empty() {
+                    out.push("<|tool_calls_section_begin|>")
+                    let ci: u64 = 0u64
+                    while ci < msg.tool_calls.len() {
+                        let tc = msg.tool_calls[ci]
+                        let call_ref = if !tc.id.is_empty() {
+                            tc.id.clone()
+                        } else {
+                            "functions.${tc.name}:${ci}"
+                        }
+                        out.push("<|tool_call_begin|>")
+                        out.push(call_ref)
+                        out.push("<|tool_call_argument_begin|>")
+                        out.push(safe_tool_args_json(tc.arguments_json))
+                        out.push("<|tool_call_end|>")
+                        ci += 1u64
+                    }
+                    out.push("<|tool_calls_section_end|>")
+                }
+                out.push("<|im_end|>")
+            } else {
+                out.push("<|im_user|>user<|im_middle|>")
+                out.push(body)
+                out.push("<|im_end|>")
             }
         },
     }
@@ -575,7 +1122,7 @@ priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOpt
     }
     let eff_think = opts.enable_thinking && !opts.utility_task && opts.reasoning_effort != .None
     match family {
-        .ChatMlQwen => {
+        .ChatMlQwen | .MiniCpmO => {
             let base = "<|im_start|>assistant\n"
             let strip_off = base.len().to_u32()
             if eff_think {
@@ -603,11 +1150,16 @@ priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOpt
             (base, strip_off)
         },
         .Gemma34 => {
-            let base = "<start_of_turn>model\n"
+            let base = "<|turn>model\n"
             let strip_off = base.len().to_u32()
-            if eff_think { base.push("<|channel>thought\n") }
+            if eff_think {
+                base.push("<|channel>thought\n")
+            } else if opts.utility_task {
+                base.push("<|channel>thought\n\n<channel|>\n")
+            }
             (base, strip_off)
         },
+        .Gemma3 => ("<start_of_turn>model\n", 21u32),
         .MistralStrict => {
             if eff_think { ("[THINK]", 0u32) } else { ("", 0u32) }
         },
@@ -635,6 +1187,26 @@ priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOpt
             let base = "<|message_model|>"
             let strip_off = base.len().to_u32()
             if eff_think { base.push("<|content_thinking|>") } else { base.push("<|content_text|>") }
+            (base, strip_off)
+        },
+        .Glm4 => {
+            let base = "<|assistant|>"
+            let strip_off = base.len().to_u32()
+            if eff_think {
+                base.push("<think>\n")
+            } else if opts.utility_task {
+                base.push("<think>\n\n</think>\n")
+            }
+            (base, strip_off)
+        },
+        .KimiK2 => {
+            let base = "<|im_assistant|>assistant<|im_middle|>"
+            let strip_off = base.len().to_u32()
+            if eff_think {
+                base.push("◁think▷\n")
+            } else if opts.utility_task {
+                base.push("◁think▷\n\n◁/think▷\n")
+            }
             (base, strip_off)
         },
     }
@@ -736,7 +1308,32 @@ priv fn digest_turn_into(
                 sha.update(std.bytes.of_str(url))
                 fnv = fnv1a_extend(fnv, std.bytes.of_str(url))
             },
+            .Video { url } => {
+                sha.update(std.bytes.of_str("VID:"))
+                sha.update(std.bytes.of_str(url))
+                fnv = fnv1a_extend(fnv, std.bytes.of_str(url))
+            },
         }
+    }
+    if !msg.tool_call_id.is_empty() {
+        sha.update(std.bytes.of_str("TCID:"))
+        sha.update(std.bytes.of_str(msg.tool_call_id))
+        fnv = fnv1a_extend(fnv, std.bytes.of_str(msg.tool_call_id))
+    }
+    if !msg.name.is_empty() {
+        sha.update(std.bytes.of_str("TNAME:"))
+        sha.update(std.bytes.of_str(msg.name))
+        fnv = fnv1a_extend(fnv, std.bytes.of_str(msg.name))
+    }
+    for tc in msg.tool_calls {
+        sha.update(std.bytes.of_str("TC:"))
+        sha.update(std.bytes.of_str(tc.id))
+        sha.update(sep)
+        sha.update(std.bytes.of_str(tc.name))
+        sha.update(sep)
+        sha.update(std.bytes.of_str(tc.arguments_json))
+        fnv = fnv1a_extend(fnv, std.bytes.of_str(tc.name))
+        fnv = fnv1a_extend(fnv, std.bytes.of_str(tc.arguments_json))
     }
     if keep_thinking && !msg.reasoning_content.is_empty() {
         sha.update(std.bytes.of_str("THINK:"))

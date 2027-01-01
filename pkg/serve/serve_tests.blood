@@ -4648,3 +4648,509 @@ test "wave16d-p3: live multi-token SpecDec burst, mid-burst stop_sequence trunca
         assert body_s.contains("AB") && !body_s.contains("STOP") && !body_s.contains("LEAK")
     }
 }
+
+// ============================================================================
+// Wave 17A: All 15 Verified P0/P1 Tokenizer, Detokenizer, Chat Template,
+// Tool/Reasoning Parser, JSON Schema ($ref/$defs/allOf), and HTTP/SSE Fixes
+// ============================================================================
+
+test "wave17a-p0-tok-detok: UTF-8 multi-byte Replace/Sequence normalizers, GPT Split+ByteLevel, Metaspace schemes, Unigram Viterbi, multi-EOS model_dir & streaming <0xXX>/UTF-8 holdback" {
+    // 1. [P0-2] Sequence normalizer (Prepend + Replace + Strip + Lowercase + NFC) on multi-byte CJK/Korean/Emoji
+    let seq_norm_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"<unk>\":0,\"▁\":1,\"안\":2,\"녕\":3,\"세\":4,\"계\":5,\"🚀\":6,\"t\":7,\"e\":8,\"s\":9,\"▁안녕\":10,\"▁세계\":11,\"▁🚀\":12,\"▁test\":13,\"▁안\":14,\"▁세\":15,\"▁t\":16,\"▁te\":17,\"▁tes\":18},\"merges\":[\"▁ 안\",\"▁안 녕\",\"▁ 세\",\"▁세 계\",\"▁ 🚀\",\"▁ t\",\"▁t e\",\"▁te s\",\"▁tes t\"]},\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"NFC\"},{\"type\":\"Strip\",\"strip_left\":true,\"strip_right\":true},{\"type\":\"Lowercase\"},{\"type\":\"Prepend\",\"prepend\":\"▁\"},{\"type\":\"Replace\",\"pattern\":{\"String\":\" \"},\"content\":\"▁\"}]},\"pre_tokenizer\":null,\"decoder\":{\"type\":\"Metaspace\",\"replacement\":\"▁\"}}"
+    let .Ok(sn_tok) = parse_tokenizer_json(seq_norm_json) else { assert false; return }
+    let sn_ids = sn_tok.encode("  안녕 세계 🚀 TEST  ")
+    assert sn_ids == [10i32, 11i32, 12i32, 13i32]
+    assert sn_tok.decode_all(sn_ids, true) == "안녕 세계 🚀 test"
+
+    // 2. [P0-2] GPT-4/Qwen/Llama-3 Sequence([Split, ByteLevel]) pre-tokenizer: contractions, 1-3 digit chunks, leading-space words, whitespace
+    let gpt_split_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{\"I\":1,\"'m\":2,\"Ġ123\":3,\"123\":4,\"45\":5,\"Ġ\":6,\"Ġhi\":7,\"!\":8,\"Ċ\":9},\"merges\":[]},\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?\\\\p{L}+|\\\\p{N}{1,3}| ?[^\\\\s\\\\p{L}\\\\p{N}]+[\\\\r\\\\n]*|\\\\s*[\\\\r\\\\n]+|\\\\s+(?!\\\\S)|\\\\s+\"},\"behavior\":\"Isolated\"},{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false}]},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(gpt_tok) = parse_tokenizer_json(gpt_split_json) else { assert false; return }
+    // "I'm 12345 hi!\n" -> ["I", "'m", " ", "123", "45", " hi", "!", "\n"] (digits never attach to preceding space!)
+    let gpt_ids = gpt_tok.encode("I'm 12345 hi!\n")
+    assert gpt_ids == [1i32, 2i32, 6i32, 4i32, 5i32, 7i32, 8i32, 9i32]
+    assert gpt_tok.decode_all(gpt_ids, true) == "I'm 12345 hi!\n"
+
+    // 3. [P0-2] Metaspace `prepend_scheme` ("first" vs "never" vs "always") and `split: false`
+    let ms_never_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{\"a\":1,\"▁b\":2,\"a▁b\":3},\"merges\":[]},\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"▁\",\"prepend_scheme\":\"never\",\"split\":false},\"decoder\":{\"type\":\"Sequence\",\"decoders\":[{\"type\":\"Metaspace\",\"replacement\":\"▁\",\"prepend_scheme\":\"never\"}]}}"
+    let .Ok(ms_never) = parse_tokenizer_json(ms_never_json) else { assert false; return }
+    assert ms_never.encode("a b") == [3i32]
+
+    let ms_first_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{\"▁a\":1,\"a\":2,\"▁b\":3},\"merges\":[]},\"added_tokens\":[{\"id\":50,\"content\":\"<bos>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"▁\",\"prepend_scheme\":\"first\",\"split\":true}}"
+    let .Ok(ms_first) = parse_tokenizer_json(ms_first_json) else { assert false; return }
+    assert ms_first.encode("a b") == [1i32, 3i32]
+    // "first" prepends `▁` on chunk at index 0, NOT on leading-alnum chunk after a prefix!
+    assert ms_first.encode(" a b") == [1i32, 3i32]
+
+    // 4. [P0-6] Unigram `tokenizer.json` (`model.type == "Unigram"`, array `[[piece, score], ...]`) + Viterbi + `<0xXX>` byte fallback!
+    let uni_json: [u8] = "{\"model\":{\"type\":\"Unigram\",\"unk_id\":0,\"byte_fallback\":true,\"vocab\":[[\"<unk>\",0.0],[\"▁\",-1.0],[\"▁hello\",-2.0],[\"▁he\",-3.5],[\"llo\",-3.5],[\"▁world\",-2.2],[\"<0xF0>\",-6.0],[\"<0x9F>\",-6.0],[\"<0x9A>\",-6.0],[\"<0x80>\",-6.0]]},\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"Prepend\",\"prepend\":\"▁\"},{\"type\":\"Replace\",\"pattern\":\" \",\"content\":\"▁\"}]},\"decoder\":{\"type\":\"Sequence\",\"decoders\":[{\"type\":\"Replace\",\"pattern\":\"▁\",\"content\":\" \"},{\"type\":\"ByteFallback\"},{\"type\":\"Strip\",\"content\":\" \",\"start\":1,\"stop\":0}]}}"
+    let .Ok(uni_tok) = parse_tokenizer_json(uni_json) else { assert false; return }
+    assert uni_tok.is_unigram
+    // Viterbi picks `"▁hello"` (score -2.0) over `"▁he" + "llo"` (-7.0), and encodes `"🚀"` via 4 `<0xXX>` tokens!
+    let uni_ids = uni_tok.encode("hello world🚀")
+    assert uni_ids == [2i32, 5i32, 6i32, 7i32, 8i32, 9i32]
+    assert uni_tok.decode_all(uni_ids, true) == "hello world🚀"
+
+    // 5. [P1-26] Streaming detokenizer incomplete UTF-8 & split `<0xXX>` holdback across token boundaries!
+    let fffd = std.text.from_utf8_lossy([0xEFu8, 0xBFu8, 0xBDu8])
+    let sdec_uni = TokenizerStreamDecoder.for_tokenizer(uni_tok)
+    let u_out = ""
+    for tid in uni_ids {
+        let d = sdec_uni.decode_stream_delta(uni_tok, tid, true)
+        assert !d.contains(fffd)
+        u_out.push(d)
+    }
+    u_out.push(sdec_uni.flush(uni_tok))
+    assert u_out == "hello world🚀"
+
+    // Split `<0x` + `E2>` + `<0x9C` + `>` + `<0x93>` across raw piece boundaries in `IncrementalByteLevelState` AND `PrefixDiffStreamingDetokenizer`!
+    let bl_st = IncrementalByteLevelState.new()
+    let b_d1 = bl_st.feed_byte_fallback_piece("<0x")
+    let b_d2 = bl_st.feed_byte_fallback_piece("E2><0x9C")
+    let b_d3 = bl_st.feed_byte_fallback_piece("><0x93>!")
+    let b_d4 = bl_st.flush()
+    assert b_d1 == "" && b_d2 == ""
+    let bl_joined = "${b_d1}${b_d2}${b_d3}${b_d4}"
+    assert bl_joined == "✓!" && !bl_joined.contains(fffd)
+
+    let sp_split_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{\"<0x\":1,\"E2><0x9C\":2,\"><0x93>\":3,\"!\":4},\"merges\":[]},\"decoder\":{\"type\":\"Sequence\",\"decoders\":[{\"type\":\"ByteFallback\"},{\"type\":\"Metaspace\",\"replacement\":\"▁\"}]}}"
+    let .Ok(sp_split_tok) = parse_tokenizer_json(sp_split_json) else { assert false; return }
+    let sp_sdec = TokenizerStreamDecoder.for_tokenizer(sp_split_tok)
+    assert !sp_sdec.use_byte_level
+    let p_d1 = sp_sdec.decode_stream_delta(sp_split_tok, 1i32, true)
+    let p_d2 = sp_sdec.decode_stream_delta(sp_split_tok, 2i32, true)
+    let p_d3 = sp_sdec.decode_stream_delta(sp_split_tok, 3i32, true)
+    let p_d4 = sp_sdec.decode_stream_delta(sp_split_tok, 4i32, true)
+    let p_d5 = sp_sdec.flush(sp_split_tok)
+    assert p_d1 == "" && p_d2 == "" && !p_d3.contains(fffd)
+    assert "${p_d1}${p_d2}${p_d3}${p_d4}${p_d5}" == "✓!"
+
+    // 6. [P0-5] `load_tokenizer_for_model_dir` multi-EOS array from `generation_config.json` & `config.json` + Harmony `<|call|>` suppression!
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/model_w17a") catch { std.sys.IoError { .. } => { assert false; return } }
+        let dir_tok_json = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"<unk>\":0,\"hi\":1},\"merges\":[]},\"added_tokens\":[{\"id\":100,\"content\":\"<|begin_of_text|>\",\"special\":true},{\"id\":101,\"content\":\"<|end_of_text|>\",\"special\":true},{\"id\":108,\"content\":\"<|eom_id|>\",\"special\":true,\"lstrip\":true,\"rstrip\":true,\"single_word\":true},{\"id\":109,\"content\":\"<|eot_id|>\",\"special\":true}]}"
+        let dir_cfg_json = "{\"bos_token_id\":100,\"eos_token_id\":101}"
+        let dir_gen_json = "{\"eos_token_id\":[101,108,109]}"
+        let dir_tc_json = "{\"add_bos_token\":true,\"clean_up_tokenization_spaces\":false}"
+        std.sys.write_text("/model_w17a/tokenizer.json", dir_tok_json) catch { std.sys.IoError { .. } => { assert false; return } }
+        std.sys.write_text("/model_w17a/config.json", dir_cfg_json) catch { std.sys.IoError { .. } => { assert false; return } }
+        std.sys.write_text("/model_w17a/generation_config.json", dir_gen_json) catch { std.sys.IoError { .. } => { assert false; return } }
+        std.sys.write_text("/model_w17a/tokenizer_config.json", dir_tc_json) catch { std.sys.IoError { .. } => { assert false; return } }
+
+        let .Ok(loaded_dir_tok) = load_tokenizer_for_model_dir("/model_w17a") else { assert false; return }
+        assert loaded_dir_tok.add_bos_token
+        assert loaded_dir_tok.bos_id == .Some(100i32)
+        assert loaded_dir_tok.eos_token_ids.contains(101i32) && loaded_dir_tok.eos_token_ids.contains(108i32) && loaded_dir_tok.eos_token_ids.contains(109i32)
+        if loaded_dir_tok.added_token_specs.lookup(108i32) is .Some(spec108) {
+            assert spec108.lstrip && spec108.rstrip && spec108.single_word
+        } else {
+            assert false
+        }
+    }
+
+    // Harmony `<|call|>` & `<|end|>` EOS suppression when `<|channel|>`, `<|message|>`, `<|return|>` exist and declared EOS is `[200002]` (`<|return|>`)!
+    let harm_stops = resolve_stop_sequences(
+        [],
+        [200002i32],
+        |tok_s| {
+            match tok_s {
+                "<|channel|>" => .Some(200005i32),
+                "<|message|>" => .Some(200008i32),
+                "<|return|>" => .Some(200002i32),
+                "<|end|>" => .Some(200007i32),
+                "<|call|>" => .Some(200012i32),
+                _ => .None,
+            }
+        },
+        "gpt_oss",
+        "openai/gpt-oss-120b",
+    )
+    assert harm_stops.suppressed_harmony_end && harm_stops.suppressed_harmony_call
+    assert !harm_stops.eos_token_ids.contains(200007i32) && !harm_stops.eos_token_ids.contains(200012i32)
+    assert !harm_stops.stop_strings.contains("<|call|>") && harm_stops.eos_token_ids.contains(200002i32)
+}
+
+test "wave17a-p0-templates: declared tools full JSON schemas, multi-turn tool_calls & role:tool across all 11+ families, Video parts & chat_template_kwargs.enable_thinking" {
+    let rich_tools_payload = "{\"messages\":[{\"role\":\"system\",\"content\":\"Sys\"},{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"url\":\"data:video/mp4;base64,VklEMA==\"}},{\"type\":\"text\",\"text\":\"Check weather\"}]},{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"Need tool\",\"tool_calls\":[{\"id\":\"call_w1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Seoul\\\",\\\"unit\\\":\\\"celsius\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_w1\",\"content\":\"{\\\"temp\\\":22}\"},{\"role\":\"user\",\"content\":\"Summarize\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Fetch weather\",\"parameters\":{\"type\":\"object\",\"$$defs\":{\"Unit\":{\"type\":\"string\",\"enum\":[\"celsius\",\"fahrenheit\"],\"default\":\"celsius\"}},\"properties\":{\"city\":{\"type\":\"string\",\"minLength\":1},\"unit\":{\"$$ref\":\"#/$$defs/Unit\"},\"days\":{\"anyOf\":[{\"type\":\"integer\",\"minimum\":1,\"maximum\":7},{\"type\":\"null\"}]}},\"required\":[\"city\"],\"additionalProperties\":false}}}]}"
+
+    // 1. ChatML / Qwen3.5: full schema (`$defs`, `$ref`, `enum`, `anyOf`, `additionalProperties`), `<|video_pad|>`, `<tool_call>`, `<tool_response>`!
+    let st_qwen = HttpServerState.new(HttpServerConfig { model_id: "Qwen/Qwen3.5-35B", model_arch: "qwen3_5" })
+    let r_qwen = dispatch_http_request(mut st_qwen, make_test_http_req(.Post, "/v1/chat/apply-template", rich_tools_payload, [], true))
+    assert r_qwen.status == 200u16
+    let b_qwen = std.text.from_utf8_lossy(r_qwen.body)
+    assert b_qwen.contains("$$defs") && b_qwen.contains("#/$$defs/Unit") && b_qwen.contains("fahrenheit") && b_qwen.contains("additionalProperties")
+    assert b_qwen.contains("<|video_pad|>") && b_qwen.contains("<tool_call>") && b_qwen.contains("<tool_response>")
+
+    // 2. Gemma-4 (`Gemma34`): `<|turn>user...<turn|>`, `<|video|>`, `<|tool>{"description":...}<tool|>`, `<|tool_call>call:get_weather{...}<tool_call|>`, `<|tool_response>response:get_weather{...}<tool_response|>`!
+    let st_g4 = HttpServerState.new(HttpServerConfig { model_id: "google/gemma-4-27b-it", model_arch: "gemma4" })
+    let r_g4 = dispatch_http_request(mut st_g4, make_test_http_req(.Post, "/v1/chat/apply-template", rich_tools_payload, [], true))
+    let b_g4 = std.text.from_utf8_lossy(r_g4.body)
+    assert b_g4.contains("<|turn>user") && b_g4.contains("<turn|>") && b_g4.contains("<|video|>")
+    assert b_g4.contains("<|tool>") && b_g4.contains("<|tool_call>call:get_weather{") && b_g4.contains("<|tool_response>response:get_weather{")
+
+    // 3. Llama-3: `<|python_tag|>` & `<|start_header_id|>ipython<|end_header_id|>`
+    let st_l3 = HttpServerState.new(HttpServerConfig { model_id: "meta-llama/Llama-3.3-70B-Instruct", model_arch: "llama" })
+    let b_l3 = std.text.from_utf8_lossy(dispatch_http_request(mut st_l3, make_test_http_req(.Post, "/v1/chat/apply-template", rich_tools_payload, [], true)).body)
+    assert b_l3.contains("<|python_tag|>") && b_l3.contains("<|start_header_id|>ipython<|end_header_id|>")
+
+    // 4. DeepSeek-V4: DSML `<｜DSML｜function_calls>` + `developer` -> `user` fold!
+    let ds_payload = "{\"messages\":[{\"role\":\"developer\",\"content\":\"DevRule\"},{\"role\":\"user\",\"content\":\"Hi\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"NYC\\\"}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"Sunny\"}]}"
+    let st_ds = HttpServerState.new(HttpServerConfig { model_id: "deepseek-ai/DeepSeek-V4", model_arch: "deepseek_v4" })
+    let b_ds = std.text.from_utf8_lossy(dispatch_http_request(mut st_ds, make_test_http_req(.Post, "/v1/chat/apply-template", ds_payload, [], true)).body)
+    assert b_ds.contains("DevRule\\n\\nHi") && b_ds.contains("<｜DSML｜function_calls>") && b_ds.contains("<｜DSML｜invoke name=\\\"get_weather\\\">")
+
+    // 5. Harmony, Mistral, LFM2, GLM-4, Kimi-K2, MiniCPM-o, MuseGlimmer multi-turn tool rendering!
+    let st_hm = HttpServerState.new(HttpServerConfig { model_id: "openai/gpt-oss-120b", model_arch: "gpt_oss" })
+    let b_hm = std.text.from_utf8_lossy(dispatch_http_request(mut st_hm, make_test_http_req(.Post, "/v1/chat/apply-template", rich_tools_payload, [], true)).body)
+    assert b_hm.contains("to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>") && b_hm.contains("<|start|>functions.get_weather to=assistant")
+
+    let st_ms = HttpServerState.new(HttpServerConfig { model_id: "mistralai/Mistral-Large", model_arch: "mistral" })
+    let b_ms = std.text.from_utf8_lossy(dispatch_http_request(mut st_ms, make_test_http_req(.Post, "/v1/chat/apply-template", rich_tools_payload, [], true)).body)
+    assert b_ms.contains("[AVAILABLE_TOOLS]") && b_ms.contains("[TOOL_CALLS]") && b_ms.contains("[TOOL_RESULTS]")
+
+    let st_lfm = HttpServerState.new(HttpServerConfig { model_id: "LiquidAI/LFM2-8B", model_arch: "lfm2" })
+    let b_lfm = std.text.from_utf8_lossy(dispatch_http_request(mut st_lfm, make_test_http_req(.Post, "/v1/chat/apply-template", rich_tools_payload, [], true)).body)
+    assert b_lfm.contains("<|tool_list_start|>") && b_lfm.contains("<|tool_call_start|>[get_weather(") && b_lfm.contains("<|tool_response_start|>")
+
+    let st_glm = HttpServerState.new(HttpServerConfig { model_id: "THUDM/glm-4-9b-chat", model_arch: "glm4" })
+    let b_glm = std.text.from_utf8_lossy(dispatch_http_request(mut st_glm, make_test_http_req(.Post, "/v1/chat/apply-template", rich_tools_payload, [], true)).body)
+    assert b_glm.contains("[gMASK]<sop>") && b_glm.contains("<|observation|>")
+
+    let st_kimi = HttpServerState.new(HttpServerConfig { model_id: "moonshotai/Kimi-K2-Instruct", model_arch: "kimi_k2" })
+    let b_kimi = std.text.from_utf8_lossy(dispatch_http_request(mut st_kimi, make_test_http_req(.Post, "/v1/chat/apply-template", rich_tools_payload, [], true)).body)
+    assert b_kimi.contains("<|tool_calls_section_begin|>") && b_kimi.contains("<|im_system|>tool<|im_middle|>## Return of call_w1")
+
+    let st_cpm = HttpServerState.new(HttpServerConfig { model_id: "openbmb/MiniCPM-o-2_6", model_arch: "minicpmo" })
+    let b_cpm = std.text.from_utf8_lossy(dispatch_http_request(mut st_cpm, make_test_http_req(.Post, "/v1/chat/apply-template", rich_tools_payload, [], true)).body)
+    assert b_cpm.contains("(<video>./</video>)") && b_cpm.contains("<tool_call>") && b_cpm.contains("<tool_response>")
+
+    let st_muse = HttpServerState.new(HttpServerConfig { model_id: "muse/Muse-Glimmer", model_arch: "muse" })
+    let b_muse = std.text.from_utf8_lossy(dispatch_http_request(mut st_muse, make_test_http_req(.Post, "/v1/chat/apply-template", rich_tools_payload, [], true)).body)
+    assert b_muse.contains("to=functions.get_weather<|message|>") && b_muse.contains("from=functions.get_weather<|message|>")
+
+    // 6. Anthropic multi-turn `tool_use` + `tool_result` history + `"chat_template_kwargs": {"enable_thinking": false}` no-think prefill!
+    let anth_hist_ctk = "{\"messages\":[{\"role\":\"user\",\"content\":\"Ping\"},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"plan\"},{\"type\":\"tool_use\",\"id\":\"toolu_9\",\"name\":\"ping_host\",\"input\":{\"host\":\"127.0.0.1\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_9\",\"content\":\"pong\"}]}],\"chat_template_kwargs\":{\"enable_thinking\":false}}"
+    let st_q3_nt = HttpServerState.new(HttpServerConfig { model_id: "Qwen/Qwen3-32B", model_arch: "qwen3" })
+    let b_q3_nt = std.text.from_utf8_lossy(dispatch_http_request(mut st_q3_nt, make_test_http_req(.Post, "/v1/chat/apply-template", anth_hist_ctk, [], true)).body)
+    assert b_q3_nt.contains("ping_host") && b_q3_nt.contains("<tool_response>\\npong\\n</tool_response>")
+    assert b_q3_nt.contains("<|im_start|>assistant\\n<think>\\n\\n</think>\\n")
+}
+
+test "wave17a-p0-parsers: args key, Qwen3-Coder line-start parameter recovery, XML NaN rejection, undeclared tool rejection, plain Harmony/Muse to=tool, EOS blank-think recovery & P0-13 formats" {
+    // 1. [P0-7] `"args"` recognized alongside `"arguments"` and `"parameters"` (Inkling-2!)
+    let ink_args = feed_tool_1byte(true, "<|content_invoke_tool_json|>{\"name\":\"inkling_search\",\"args\":{\"query\":\"metal\",\"limit\":5}}")
+    assert ink_args.1.len() == 1u64 && ink_args.1[0].name == "inkling_search"
+    assert ink_args.1[0].arguments_json == "{\"query\":\"metal\",\"limit\":5}"
+
+    // 2. [P0-8] Qwen3-Coder unclosed `<parameter=NAME>` closed by line-start `\n<parameter=` while mid-line `<parameter=` stays data!
+    let qwen_unclosed = "<tool_call><function=edit_code><parameter=snippet>\nlet s = \"inline <parameter=fake> stays data\"\n<parameter=path>\nsrc/lib.blood\n</function></tool_call>"
+    let qu = feed_tool_1byte(true, qwen_unclosed)
+    assert qu.1.len() == 1u64 && qu.1[0].name == "edit_code"
+    assert qu.1[0].arguments_json.contains("inline <parameter=fake> stays data")
+    assert qu.1[0].arguments_json.contains("\"path\":\"src/lib.blood\"")
+
+    // 3. [P0-9] Per-call rejection of unquoted XML `NaN` / `Infinity` / `-Infinity` without losing valid sibling calls!
+    let tp_nan = StreamingToolParser.new(true)
+    tp_nan.set_tool_schemas([ToolSchemaDef {
+        name: "score_item",
+        params: [ToolParamSchema { name: "val", param_type: .Number }],
+    }])
+    let nan_d = tp_nan.feed("<tool_call><function=score_item><parameter=val>NaN</parameter></function><function=score_item><parameter=val>42.5</parameter></function><function=score_item><parameter=val>-Infinity</parameter></function></tool_call>")
+    assert nan_d.tool_calls.len() == 1u64
+    assert nan_d.tool_calls[0].name == "score_item" && nan_d.tool_calls[0].arguments_json == "{\"val\":42.5}"
+    assert nan_d.rejected_count == 2u32
+
+    // 4. [P0-10] Undeclared hallucinated tool rejection with structured `ToolCallRejection` tracking!
+    let tp_allow = StreamingToolParser.new(true)
+    tp_allow.set_allowed_tool_names(["read_doc"])
+    let al_d = tp_allow.feed("<tool_call>{\"name\":\"hallucinated_exec\",\"arguments\":{\"cmd\":\"ls\"}}</tool_call><tool_call>{\"name\":\"Read_Doc\",\"arguments\":{\"id\":1}}</tool_call>")
+    assert al_d.tool_calls.len() == 1u64 && al_d.tool_calls[0].name == "read_doc"
+    assert al_d.undeclared_rejected_count == 1u32 && al_d.rejected_tool_names == ["hallucinated_exec"]
+    assert tp_allow.rejections.len() == 1u64 && tp_allow.rejections[0].kind == .UndeclaredToolName
+
+    // 5. [P0-11] Plain-word tool recipients `to=<tool_name><|message|>` alongside `to=functions.<name><|message|>` in Harmony & Muse!
+    let plain_hm = feed_tool_1byte(true, "<|start|>assistant<|channel|>commentary to=get_weather<|message|>{\"city\":\"Seoul\"}<|call|>")
+    assert plain_hm.1.len() == 1u64 && plain_hm.1[0].name == "get_weather" && plain_hm.1[0].arguments_json == "{\"city\":\"Seoul\"}"
+
+    let muse_pipe = StreamingTurnPipeline.new(.MuseGlimmer, .High, .Enabled, 1024u32, "", [], true)
+    let muse_stream = " to=self<|message|>Checking weather<|eom|> to=get_weather<|message|>{\"city\":\"Tokyo\"}<|eom|>"
+    let muse_reason = ""
+    let muse_vis = ""
+    let muse_calls: Vec<ParsedToolCall> = []
+    let mi: u64 = 0u64
+    let mraw: [u8] = muse_stream
+    while mi < mraw.len() {
+        let mev = muse_pipe.feed(muse_stream[mi..(mi + 1u64)])
+        muse_reason.push(mev.reasoning_delta)
+        muse_vis.push(mev.visible_delta)
+        for mc in move mev.tool_calls { muse_calls.push(move mc) }
+        mi += 1u64
+    }
+    let mfin = muse_pipe.finish_with_stop_reason("stop")
+    muse_reason.push(mfin.reasoning_delta)
+    muse_vis.push(mfin.visible_delta)
+    for mc in move mfin.tool_calls { muse_calls.push(move mc) }
+    assert muse_reason == "Checking weather" && muse_vis == ""
+    assert muse_calls.len() == 1u64 && muse_calls[0].name == "get_weather" && muse_calls[0].arguments_json == "{\"city\":\"Tokyo\"}"
+
+    // 6. [P0-12] `finish_with_stop_reason` + blank-think-into-permissive-XML-tool-call recovery on EOS!
+    let bt_pipe = StreamingTurnPipeline.new(.Qwen3Think, .Medium, .Enabled, 1024u32, "", [], true)
+    let bt_e1 = bt_pipe.feed("<think>\n<tool_call>{\"name\":\"recover_fn\",\"arguments\":{\"ok\":true}}</tool_call>")
+    let bt_e2 = bt_pipe.finish_with_stop_reason("stop")
+    let bt_calls: Vec<ParsedToolCall> = []
+    for c in move bt_e1.tool_calls { bt_calls.push(move c) }
+    for c in move bt_e2.tool_calls { bt_calls.push(move c) }
+    assert bt_calls.len() == 1u64 && bt_calls[0].name == "recover_fn" && bt_calls[0].arguments_json == "{\"ok\":true}"
+
+    // On `"length"` truncation with unclosed non-blank `<think>partial reasoning`, keep as reasoning (do NOT promote to visible)!
+    let len_pipe = StreamingTurnPipeline.new(.Qwen3Think, .Medium, .Enabled, 1024u32, "", [], true)
+    let le1 = len_pipe.feed("<think>still thinking at cap")
+    let le2 = len_pipe.finish_with_stop_reason("length")
+    assert "${le1.reasoning_delta}${le2.reasoning_delta}" == "still thinking at cap"
+    assert le1.visible_delta == "" && le2.visible_delta == "" && !len_pipe.reasoning.provisional_reasoning_cleared
+
+    // 7. [P0-13] K2Horizon `<ifm|tool_calls>`, Hunyuan bare `<tool_calls>` + `:opensource` strip + `<tool_sep>` + zero-arg,
+    //    GLM-4 `.String` newline preservation, Step-3.7 bare `fn_name({...})`, `minicpmo` auto-detect & close-before-repair JSON!
+    let k2h = feed_tool_1byte(true, "<ifm|tool_calls>[{\"name\":\"k2_search\",\"arguments\":{\"q\":\"simd\"}}]</ifm|tool_calls>")
+    assert k2h.1.len() == 1u64 && k2h.1[0].name == "k2_search" && k2h.1[0].arguments_json == "{\"q\":\"simd\"}"
+
+    let tp_hy = StreamingToolParser.new(true)
+    tp_hy.set_allowed_tool_names(["get_time", "lookup_city"])
+    let hy_d = tp_hy.feed("<tool_calls><tool_call:opensource>lookup_city:opensource<tool_sep>{\"city\":\"Busan\"}</tool_call:opensource><tool_call>get_time</tool_call></tool_calls>")
+    assert hy_d.tool_calls.len() == 2u64
+    assert hy_d.tool_calls[0].name == "lookup_city" && hy_d.tool_calls[0].arguments_json == "{\"city\":\"Busan\"}"
+    assert hy_d.tool_calls[1].name == "get_time" && hy_d.tool_calls[1].arguments_json == "{}"
+
+    let tp_glm_nl = StreamingToolParser.new(true)
+    tp_glm_nl.set_tool_schemas([ToolSchemaDef {
+        name: "write_patch",
+        params: [ToolParamSchema { name: "patch", param_type: .String }],
+    }])
+    let glm_d = tp_glm_nl.feed("<|tool_call|>write_patch<arg_key>patch</arg_key><arg_value>  line1\nline2\n\n</arg_value></tool_call>")
+    assert glm_d.tool_calls.len() == 1u64 && glm_d.tool_calls[0].arguments_json == "{\"patch\":\"  line1\\nline2\\n\\n\"}"
+
+    let tp_step = StreamingToolParser.new(true)
+    tp_step.set_allowed_tool_names(["run_query"])
+    let st_d = tp_step.feed("Sure:\nrun_query({\"sql\": \"SELECT 1\"})")
+    let st_f = tp_step.finish()
+    assert "${st_d.visible_delta}${st_f.visible_delta}" == "Sure:\n"
+    assert st_d.tool_calls.len() == 1u64 && st_d.tool_calls[0].name == "run_query" && st_d.tool_calls[0].arguments_json == "{\"sql\": \"SELECT 1\"}"
+
+    assert auto_detect_reasoning_syntax("minicpmo", "openbmb/MiniCPM-o-2_6") == .MiniCPM5
+    assert close_and_repair_json("{\"items\": [1, 2, ") == "{\"items\": [1, 2]}"
+}
+
+test "wave17a-p1-json-fsm: $ref/$defs/definitions cycle<=16, allOf, const, minLength/maxLength, minimum/maximum, minItems/maxItems & strict integer vs number zero-alloc" {
+    // 1. `$defs` + `$ref` + `allOf` + `const` + `minLength`/`maxLength` + `minimum`/`maximum` + `minItems`/`maxItems` + strict `integer` vs `number`!
+    let doc = "{\"type\":\"object\",\"$$defs\":{\"Tag\":{\"type\":\"string\",\"minLength\":2,\"maxLength\":4},\"Base\":{\"type\":\"object\",\"properties\":{\"v\":{\"const\":1}},\"required\":[\"v\"]}},\"allOf\":[{\"$$ref\":\"#/$$defs/Base\"},{\"type\":\"object\",\"properties\":{\"tags\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/$$defs/Tag\"},\"minItems\":1,\"maxItems\":2},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":10},\"ratio\":{\"type\":\"number\",\"minimum\":0.5,\"maximum\":1.5}},\"required\":[\"tags\",\"count\",\"ratio\"]}],\"additionalProperties\":true}"
+    let .Ok(schema) = CompiledJsonSchema.compile(doc) else { assert false; return }
+
+    // Valid instance (including multi-byte UTF-8 2-codepoint Korean `"안녕"` in `minLength:2, maxLength:4`!) — verified ZERO heap allocs!
+    let ok_fsm = CompiledJsonSchemaFsm.new(schema, false)
+    let ok_inst: [u8] = "{\"v\":1,\"tags\":[\"안녕\",\"abcd\"],\"count\":10,\"ratio\":1.25}"
+    let _ = zero_alloc_compiled_schema_step_and_mask(mut ok_fsm, schema, ok_inst)
+    assert ok_fsm.is_complete()
+
+    // Rejections for every new constraint:
+    assert !validate_json_against_compiled_schema(schema, "{\"v\":2,\"tags\":[\"ab\"],\"count\":5,\"ratio\":1.0}") // const: 1 violated
+    assert !validate_json_against_compiled_schema(schema, "{\"v\":1,\"tags\":[\"a\"],\"count\":5,\"ratio\":1.0}") // minLength: 2 violated
+    assert !validate_json_against_compiled_schema(schema, "{\"v\":1,\"tags\":[\"abcde\"],\"count\":5,\"ratio\":1.0}") // maxLength: 4 violated
+    assert !validate_json_against_compiled_schema(schema, "{\"v\":1,\"tags\":[],\"count\":5,\"ratio\":1.0}") // minItems: 1 violated
+    assert !validate_json_against_compiled_schema(schema, "{\"v\":1,\"tags\":[\"aa\",\"bb\",\"cc\"],\"count\":5,\"ratio\":1.0}") // maxItems: 2 violated
+    assert !validate_json_against_compiled_schema(schema, "{\"v\":1,\"tags\":[\"ab\"],\"count\":0,\"ratio\":1.0}") // minimum: 1 violated
+    assert !validate_json_against_compiled_schema(schema, "{\"v\":1,\"tags\":[\"ab\"],\"count\":11,\"ratio\":1.0}") // maximum: 10 violated
+    assert !validate_json_against_compiled_schema(schema, "{\"v\":1,\"tags\":[\"ab\"],\"count\":5.5,\"ratio\":1.0}") // strict integer vs float!
+    assert !validate_json_against_compiled_schema(schema, "{\"v\":1,\"tags\":[\"ab\"],\"count\":1e1,\"ratio\":1.0}") // strict integer rejects exponent!
+    assert !validate_json_against_compiled_schema(schema, "{\"v\":1,\"tags\":[\"ab\"],\"count\":5,\"ratio\":1.75}") // maximum: 1.5 violated
+
+    // 2. Recursive `$ref` (`#/definitions/Node`) linked list works cleanly, while unguarded `$ref` cycle > 16 fails compile cleanly!
+    let rec_doc = "{\"definitions\":{\"Node\":{\"type\":\"object\",\"properties\":{\"val\":{\"type\":\"integer\"},\"next\":{\"anyOf\":[{\"$$ref\":\"#/definitions/Node\"},{\"type\":\"null\"}]}},\"required\":[\"val\",\"next\"],\"additionalProperties\":false}},\"$$ref\":\"#/definitions/Node\"}"
+    let .Ok(rec_schema) = CompiledJsonSchema.compile(rec_doc) else { assert false; return }
+    assert validate_json_against_compiled_schema(rec_schema, "{\"val\":1,\"next\":{\"val\":2,\"next\":null}}")
+    assert !validate_json_against_compiled_schema(rec_schema, "{\"val\":1.5,\"next\":null}")
+
+    let cycle_doc = "{\"$$defs\":{\"A\":{\"$$ref\":\"#/$$defs/B\"},\"B\":{\"$$ref\":\"#/$$defs/A\"}},\"$$ref\":\"#/$$defs/A\"}"
+    assert CompiledJsonSchema.compile(cycle_doc).is_err()
+}
+
+test "wave17a-p0-live-http-sse: skip_special_tokens=false live decode, multi-EOS & final-flush stop, incremental tool_calls SSE before EOS, Ollama thinking+tool_calls, Anthropic tail thinking+adaptive, OpenAI content:null & Prefill </think> closer feedback" {
+    // Tokenizer where `<think>`, `</think>`, `<tool_call>`, `</tool_call>`, `<|begin_of_text|>`, `<|im_end|>`, `<|eot_id|>` are ALL `special: true`!
+    let live_tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":true,\"vocab\":{\"<unk>\":0,\"plan\":1,\"{\\\"name\\\":\\\"get_weather\\\",\\\"arguments\\\":{\\\"city\\\":\\\"SF\\\"}}\":2,\"{\\\"name\\\":\\\"bad_fn\\\",\\\"arguments\\\":{}}\":3,\"Done\":4,\"END\":5,\"loop\":6},\"merges\":[]},\"added_tokens\":[{\"id\":90,\"content\":\"<|begin_of_text|>\",\"special\":true},{\"id\":91,\"content\":\"<think>\",\"special\":true},{\"id\":92,\"content\":\"</think>\",\"special\":true},{\"id\":93,\"content\":\"<tool_call>\",\"special\":true},{\"id\":94,\"content\":\"</tool_call>\",\"special\":true},{\"id\":98,\"content\":\"<|eot_id|>\",\"special\":true},{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+
+    // 1. [P0-1, P0-10, P0-17] OpenAI non-stream tool-only turn with `special: true` `<think>`/`<tool_call>`:
+    //    - `skip_special_tokens: false` delivers `<think>` and `<tool_call>` intact while stripping `<|begin_of_text|>`!
+    //    - Undeclared `bad_fn` is rejected while declared `get_weather` is emitted!
+    //    - Tool-only non-stream turn emits `"content":null`!
+    //    - Multi-EOS `tok.eos_ids = [99, 98]` stops immediately on secondary EOS `98` (`<|eot_id|>`)!
+    let .Ok(ltok1) = parse_tokenizer_json(live_tok_json) else { assert false; return }
+    ltok1.eos_token_ids = [99i32, 98i32]
+    let st_oa = HttpServerState.new(HttpServerConfig { model_id: "Qwen/Qwen3-32B", model_arch: "qwen3", prefix_cache_mode: "off" })
+    st_oa.attach_live_engine(1701u64)
+    st_oa.attach_tokenizer(move ltok1)
+
+    let oa_req_body = "{\"model\":\"Qwen/Qwen3-32B\",\"prompt\":\"weather\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}}],\"stream\":false,\"max_tokens\":32}"
+    let oa_resp = dispatch_http_request_with(mut st_oa, make_test_http_req(.Post, "/v1/chat/completions", oa_req_body, [], true)) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1701u64 },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 90i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode {
+                res: LiveDecodeResult {
+                    ok: true,
+                    // `<think>plan</think><tool_call>bad_fn</tool_call><tool_call>get_weather</tool_call><|eot_id|>Done`
+                    tokens: [91i32, 1i32, 92i32, 93i32, 3i32, 94i32, 93i32, 2i32, 94i32, 98i32, 4i32],
+                    stats: LiveStepTelemetry.zero(),
+                },
+            },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+        }
+    }
+    assert oa_resp.status == 200u16
+    let oa_s = std.text.from_utf8_lossy(oa_resp.body)
+    assert oa_s.contains("\"content\":null")
+    assert oa_s.contains("\"reasoning_content\":\"plan\"")
+    assert oa_s.contains("\"name\":\"get_weather\"") && !oa_s.contains("bad_fn") && !oa_s.contains("Done") && !oa_s.contains("<|begin_of_text|>")
+
+    // 2. [P0-17] Loopback TCP SSE:
+    //    (a) Incremental `tool_calls` SSE delta emitted BEFORE step 2 visible text & BEFORE finish chunk!
+    //    (b) Ollama `/api/chat` streaming `message.thinking` deltas + final `message.tool_calls`!
+    //    (c) Anthropic `/v1/messages` tail reasoning opens `thinking` block + `thinking.type == "adaptive"`!
+    let .Ok(ltok2) = parse_tokenizer_json(live_tok_json) else { assert false; return }
+    let st_tcp = HttpServerState.new(HttpServerConfig { model_id: "Qwen/Qwen3-32B", model_arch: "qwen3", prefix_cache_mode: "off" })
+    st_tcp.attach_live_engine(1702u64)
+    st_tcp.attach_tokenizer(move ltok2)
+
+    provide { std.sys.Net.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+
+        // (a) OpenAI TCP SSE incremental `tool_calls` BEFORE subsequent visible token!
+        let step_a: u32 = 0u32
+        let ca = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let pa = "{\"model\":\"Qwen/Qwen3-32B\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"enable_thinking\":false,\"stream\":true,\"max_tokens\":32}"
+        let wa = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${pa.len()}\r\n\r\n${pa}"
+        std.sys.Net.send(ca, std.bytes.of_str(wa)) catch { e => { std.sys.Net.close_quiet(move ca); std.sys.Net.close_quiet(move listener); fail e } }
+        let peera = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move ca); std.sys.Net.close_quiet(move listener); fail e } }
+        serve_single_tcp_connection_with(move peera, mut st_tcp, true) { cmd =>
+            match cmd {
+                .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1702u64 },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 93i32, stats: LiveStepTelemetry.zero() } },
+                .Decode { .. } => {
+                    step_a += 1u32
+                    if step_a == 1u32 {
+                        .Decode { res: LiveDecodeResult { ok: true, tokens: [2i32, 94i32], stats: LiveStepTelemetry.zero() } }
+                    } else {
+                        .Decode { res: LiveDecodeResult { ok: true, tokens: [4i32, 99i32], stats: LiveStepTelemetry.zero() } }
+                    }
+                },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+            }
+        } catch { e => { std.sys.Net.close_quiet(move ca); std.sys.Net.close_quiet(move listener); fail e } }
+        let ra = recv_all_loopback(ca) catch { e => { std.sys.Net.close_quiet(move ca); std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.close_quiet(move ca)
+        let sa = std.text.from_utf8_lossy(ra)
+        let pos_tc = sa.find("\"tool_calls\"") catch { NotFound { .. } => 999999u64 }
+        let pos_don_txt = sa.find("\"content\":\"Don\"") catch { NotFound { .. } => 0u64 }
+        let pos_fin_tc = sa.find("\"finish_reason\":\"tool_calls\"") catch { NotFound { .. } => 0u64 }
+        assert pos_tc < pos_don_txt && pos_don_txt < pos_fin_tc
+
+        // (b) Ollama `/api/chat` streaming `message.thinking` deltas + final `message.tool_calls`!
+        let cb = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let pb = "{\"model\":\"Qwen/Qwen3-32B\",\"prompt\":\"go\",\"stream\":true}"
+        let wb = "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${pb.len()}\r\n\r\n${pb}"
+        std.sys.Net.send(cb, std.bytes.of_str(wb)) catch { e => { std.sys.Net.close_quiet(move cb); std.sys.Net.close_quiet(move listener); fail e } }
+        let peerb = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move cb); std.sys.Net.close_quiet(move listener); fail e } }
+        serve_single_tcp_connection_with(move peerb, mut st_tcp, true) { cmd =>
+            match cmd {
+                .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1702u64 },
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 91i32, stats: LiveStepTelemetry.zero() } },
+                .Decode { .. } => .Decode {
+                    res: LiveDecodeResult { ok: true, tokens: [1i32, 92i32, 93i32, 2i32, 94i32, 99i32], stats: LiveStepTelemetry.zero() },
+                },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+            }
+        } catch { e => { std.sys.Net.close_quiet(move cb); std.sys.Net.close_quiet(move listener); fail e } }
+        let rb = recv_all_loopback(cb) catch { e => { std.sys.Net.close_quiet(move cb); std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.close_quiet(move cb)
+        let sb = std.text.from_utf8_lossy(rb)
+        assert sb.contains("\"thinking\":\"pla\"") && sb.contains("\"thinking\":\"n\"")
+        assert sb.contains("\"tool_calls\":[{\"function\":{\"name\":\"get_weather\"")
+
+        // (c) Anthropic `/v1/messages` `thinking: {"type": "adaptive"}` + tail-flush reasoning opens `thinking` block before `thinking_delta`!
+        let cc = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let pc = "{\"model\":\"Qwen/Qwen3-32B\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"}],\"thinking\":{\"type\":\"adaptive\"},\"stream\":true,\"max_tokens\":8}"
+        let wc = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${pc.len()}\r\n\r\n${pc}"
+        std.sys.Net.send(cc, std.bytes.of_str(wc)) catch { e => { std.sys.Net.close_quiet(move cc); std.sys.Net.close_quiet(move listener); fail e } }
+        let peerc = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move cc); std.sys.Net.close_quiet(move listener); fail e } }
+        serve_single_tcp_connection_with(move peerc, mut st_tcp, true) { cmd =>
+            match cmd {
+                .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1702u64 },
+                // `messages` pre-opens `<think>\n`; emit single token `1` (`"plan"`) + EOS `99` so `"plan"`'s held last char flushes in `tail_events` (with `anth_think_open` test)!
+                .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+                .Decode { .. } => .Decode {
+                    res: LiveDecodeResult { ok: true, tokens: [99i32], stats: LiveStepTelemetry.zero() },
+                },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+            }
+        } catch { e => { std.sys.Net.close_quiet(move cc); std.sys.Net.close_quiet(move listener); fail e } }
+        let rc = recv_all_loopback(cc) catch { e => { std.sys.Net.close_quiet(move cc); std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.close_quiet(move cc)
+        std.sys.Net.close_quiet(move listener)
+        let sc = std.text.from_utf8_lossy(rc)
+        assert sc.contains("\"content_block\":{\"type\":\"thinking\"") && sc.contains("\"type\":\"thinking_delta\"")
+    }
+
+    // 3. [P0-17] Live `</think>` recovery closer fed back through `LiveEngineCmd.Prefill`!
+    let .Ok(ltok3) = parse_tokenizer_json(live_tok_json) else { assert false; return }
+    let st_rec = HttpServerState.new(HttpServerConfig { model_id: "Qwen/Qwen3-32B", model_arch: "qwen3", prefix_cache_mode: "off" })
+    st_rec.attach_live_engine(1703u64)
+    st_rec.attach_tokenizer(move ltok3)
+    let prefill_calls: u32 = 0u32
+    let saw_closer_prefill = false
+
+    let rec_resp = dispatch_http_request_with(
+        mut st_rec,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"model\":\"Qwen/Qwen3-32B\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":256}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 1703u64 },
+            .Prefill { prompt_ids, .. } => {
+                prefill_calls += 1u32
+                if prefill_calls == 1u32 {
+                    .Prefill { res: LivePrefillResult { ok: true, first_token: 91i32, stats: LiveStepTelemetry.zero() } }
+                } else {
+                    if prompt_ids == [92i32] {
+                        saw_closer_prefill = true
+                    }
+                    // After `</think>` is prefilled into KV cache, engine emits visible `"Done"`!
+                    .Prefill { res: LivePrefillResult { ok: true, first_token: 4i32, stats: LiveStepTelemetry.zero() } }
+                }
+            },
+            .Decode { .. } => {
+                if saw_closer_prefill {
+                    .Decode { res: LiveDecodeResult { ok: true, tokens: [99i32], stats: LiveStepTelemetry.zero() } }
+                } else {
+                    // Degenerate single-token loop inside `<think>` to trigger `.EmitThinkRecoveryCloser`!
+                    .Decode { res: LiveDecodeResult { ok: true, tokens: [6i32, 6i32, 6i32, 6i32], stats: LiveStepTelemetry.zero() } }
+                }
+            },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+        }
+    }
+    assert rec_resp.status == 200u16
+    assert saw_closer_prefill && prefill_calls == 2u32
+    assert std.text.from_utf8_lossy(rec_resp.body).contains("\"content\":\"Done\"")
+}

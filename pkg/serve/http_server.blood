@@ -831,11 +831,14 @@ priv struct ParsedInferenceRequest {
     stop_sequences: Vec<str>,
     parallel_tool_calls: bool,
     enable_thinking: bool,
+    adaptive_thinking: bool,
     thinking_mode: AnthropicThinkingMode,
     reasoning_effort: ReasoningEffort,
     response_format_kind: ResponseFormatKind,
     tool_choice_mode: str,
     declared_tools: Vec<str>,
+    tool_defs: Vec<ToolDefSpec>,
+    tool_schemas: Vec<ToolSchemaDef>,
     tools_raw_bytes: u64,
     simulate_empty_tool: bool,
     simulate_no_tool: bool,
@@ -920,11 +923,503 @@ priv fn extract_block_array_text(cc: std.json.Cursor) -> str {
     out
 }
 
-priv fn extract_message_content_text(mc: std.json.Cursor) -> str {
+priv fn extract_tool_result_content_text(cc: std.json.Cursor) -> str {
+    let ck = cc.kind() catch { std.json.Bad { .. } => .Null }
+    if ck == .Str {
+        return json_as_str_or_empty(cc)
+    }
+    if ck == .Object || ck == .Number || ck == .Bool {
+        let empty_b: [u8] = ""
+        return std.text.from_utf8_lossy(cc.raw() catch { std.json.Bad { .. } => empty_b })
+    }
+    extract_block_array_text(cc)
+}
+
+priv fn extract_media_url_from_part(pc: std.json.Cursor, field_name: str) -> (str, str) {
+    if (pc.opt_field(field_name) catch { std.json.Bad { .. } => .None }) is .Some(fc) {
+        let fk = fc.kind() catch { std.json.Bad { .. } => .Null }
+        if fk == .Str {
+            return (json_as_str_or_empty(fc), "auto")
+        }
+        if fk == .Object {
+            let u = json_str_or_empty(fc, "url")
+            let det = fc.str_or("detail", "auto") catch { std.json.Bad { .. } => "auto" }
+            if !u.is_empty() {
+                return (u, det)
+            }
+            let d = json_str_or_empty(fc, "data")
+            if !d.is_empty() {
+                return (d, det)
+            }
+        }
+    }
+    if (pc.opt_field("source") catch { std.json.Bad { .. } => .None }) is .Some(sc) {
+        if (sc.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+            let u = json_str_or_empty(sc, "url")
+            if !u.is_empty() { return (u, "auto") }
+            let d = json_str_or_empty(sc, "data")
+            if !d.is_empty() { return (d, "auto") }
+        }
+    }
+    let u = json_str_or_empty(pc, "url")
+    if !u.is_empty() { return (u, "auto") }
+    let d = json_str_or_empty(pc, "data")
+    (d, "auto")
+}
+
+priv fn extract_raw_or_str_args_json(cur: std.json.Cursor, field_name: str) -> str {
+    let .Some(ac) = (cur.opt_field(field_name) catch { std.json.Bad { .. } => .None }) else {
+        return "{}"
+    }
+    let ak = ac.kind() catch { std.json.Bad { .. } => .Null }
+    if ak == .Str {
+        let s = json_as_str_or_empty(ac).trim()
+        return if s.is_empty() { "{}" } else { s }
+    }
+    if ak == .Object {
+        let empty_b: [u8] = ""
+        let s = std.text.from_utf8_lossy(ac.raw() catch { std.json.Bad { .. } => empty_b }).trim()
+        return if s.is_empty() { "{}" } else { s }
+    }
+    "{}"
+}
+
+priv fn parse_openai_message_tool_calls(mc: std.json.Cursor) -> Vec<ParsedToolCall> {
+    let out: Vec<ParsedToolCall> = []
+    if (mc.opt_field("tool_calls") catch { std.json.Bad { .. } => .None }) is .Some(tarr) {
+        if (tarr.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+            let it = tarr
+            while true {
+                let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                if (el.kind() catch { std.json.Bad { .. } => .Null }) != .Object { continue }
+                let cid = match el.opt_str("id") catch { std.json.Bad { .. } => .None } {
+                    .Some(s) if !s.is_empty() => s,
+                    _ => json_str_or_empty(el, "call_id"),
+                }
+                let fn_name = ""
+                let args_json = "{}"
+                if (el.opt_field("function") catch { std.json.Bad { .. } => .None }) is .Some(fc) {
+                    if (fc.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+                        fn_name = json_str_or_empty(fc, "name")
+                        args_json = extract_raw_or_str_args_json(fc, "arguments")
+                    }
+                } else {
+                    fn_name = json_str_or_empty(el, "name")
+                    args_json = extract_raw_or_str_args_json(el, "arguments")
+                }
+                if !fn_name.is_empty() {
+                    out.push(ParsedToolCall {
+                        id: cid,
+                        name: fn_name,
+                        arguments_json: args_json.clone(),
+                        argument_order: extract_json_object_key_order(args_json),
+                    })
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        if (mc.opt_field("function_call") catch { std.json.Bad { .. } => .None }) is .Some(fc) {
+            if (fc.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+                let fn_name = json_str_or_empty(fc, "name")
+                if !fn_name.is_empty() {
+                    let args_json = extract_raw_or_str_args_json(fc, "arguments")
+                    out.push(ParsedToolCall {
+                        id: json_str_or_empty(mc, "id"),
+                        name: fn_name,
+                        arguments_json: args_json.clone(),
+                        argument_order: extract_json_object_key_order(args_json),
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parse a chat message object cursor (supporting OpenAI `assistant.tool_calls` + `role: "tool"`,
+/// Anthropic `thinking`/`tool_use`/`tool_result` content blocks, Ollama `thinking`/`images`, and
+/// multimodal `.Image`/`.Audio`/`.Video` parts) and append structured `ChatMessage` turn(s).
+priv fn append_parsed_chat_message_from_cursor(
+    mc: std.json.Cursor,
+    mut messages: Vec<ChatMessage>,
+    mut prompt_text: str,
+    prompt_sep: str,
+) {
+    if (mc.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return
+    }
+    let role = mc.str_or("role", "user") catch { std.json.Bad { .. } => "user" }
+    let msg_name = json_str_or_empty(mc, "name")
+    let msg_tc_id = match mc.opt_str("tool_call_id") catch { std.json.Bad { .. } => .None } {
+        .Some(s) if !s.is_empty() => s,
+        _ => json_str_or_empty(mc, "call_id"),
+    }
+    let reason = match mc.opt_str("reasoning_content") catch { std.json.Bad { .. } => .None } {
+        .Some(rv) if !rv.is_empty() => rv,
+        _ => json_str_or_empty(mc, "thinking"),
+    }
+    let tool_calls = parse_openai_message_tool_calls(mc)
+
+    let text_accum = ""
+    let block_reason = ""
+    let parts: Vec<ChatContentPart> = []
+    let has_media_part = false
+    let anth_tool_uses: Vec<ParsedToolCall> = []
+    let anth_tool_results: Vec<(str, str, str)> = []
+
     if (mc.opt_field("content") catch { std.json.Bad { .. } => .None }) is .Some(cc) {
-        return extract_block_array_text(cc)
+        let ck = cc.kind() catch { std.json.Bad { .. } => .Null }
+        if ck == .Str {
+            text_accum = json_as_str_or_empty(cc)
+        } else if ck == .Object {
+            let empty_b: [u8] = ""
+            text_accum = std.text.from_utf8_lossy(cc.raw() catch { std.json.Bad { .. } => empty_b })
+        } else if ck == .Array {
+            let it = cc
+            while true {
+                let .Some(pc) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                let pk = pc.kind() catch { std.json.Bad { .. } => .Null }
+                if pk == .Str {
+                    if (try pc.as_str()) is .Ok(ps) {
+                        if !ps.is_empty() {
+                            if !text_accum.is_empty() { text_accum.push("\n") }
+                            text_accum.push(ps)
+                            parts.push(.Text { text: ps })
+                        }
+                    }
+                } else if pk == .Object {
+                    let ptype = std.text.ascii_lower_str(json_str_or_empty(pc, "type"))
+                    if ptype == "thinking" || ptype == "redacted_thinking" {
+                        if (pc.opt_str("thinking") catch { std.json.Bad { .. } => .None }) is .Some(th) {
+                            if !th.is_empty() {
+                                if !block_reason.is_empty() { block_reason.push("\n") }
+                                block_reason.push(th)
+                            }
+                        }
+                    } else if ptype == "tool_use" {
+                        let tu_id = json_str_or_empty(pc, "id")
+                        let tu_name = json_str_or_empty(pc, "name")
+                        let tu_args = extract_raw_or_str_args_json(pc, "input")
+                        if !tu_name.is_empty() {
+                            anth_tool_uses.push(ParsedToolCall {
+                                id: tu_id,
+                                name: tu_name,
+                                arguments_json: tu_args.clone(),
+                                argument_order: extract_json_object_key_order(tu_args),
+                            })
+                        }
+                    } else if ptype == "tool_result" {
+                        let tr_id = match pc.opt_str("tool_use_id") catch { std.json.Bad { .. } => .None } {
+                            .Some(s) if !s.is_empty() => s,
+                            _ => json_str_or_empty(pc, "tool_call_id"),
+                        }
+                        let tr_name = json_str_or_empty(pc, "name")
+                        let tr_txt = match pc.opt_field("content") catch { std.json.Bad { .. } => .None } {
+                            .Some(trc) => extract_tool_result_content_text(trc),
+                            .None => "",
+                        }
+                        anth_tool_results.push((tr_id, tr_name, tr_txt))
+                    } else if ptype == "image_url" || ptype == "input_image" || ptype == "image"
+                        || (ptype.is_empty() && (pc.opt_field("image_url") catch { std.json.Bad { .. } => .None }).is_some())
+                    {
+                        let (u, det) = extract_media_url_from_part(pc, "image_url")
+                        parts.push(.Image { url: u, detail: det })
+                        has_media_part = true
+                    } else if ptype == "input_audio" || ptype == "audio" || ptype == "audio_url"
+                        || (ptype.is_empty() && (pc.opt_field("input_audio") catch { std.json.Bad { .. } => .None }).is_some())
+                    {
+                        let (u, _) = extract_media_url_from_part(pc, "input_audio")
+                        parts.push(.Audio { url: u })
+                        has_media_part = true
+                    } else if ptype == "video_url" || ptype == "input_video" || ptype == "video"
+                        || (ptype.is_empty() && (pc.opt_field("video_url") catch { std.json.Bad { .. } => .None }).is_some())
+                    {
+                        let (u, _) = extract_media_url_from_part(pc, "video_url")
+                        parts.push(.Video { url: u })
+                        has_media_part = true
+                    } else if (pc.opt_str("text") catch { std.json.Bad { .. } => .None }) is .Some(pt) {
+                        if !pt.is_empty() {
+                            if !text_accum.is_empty() { text_accum.push("\n") }
+                            text_accum.push(pt)
+                            parts.push(.Text { text: pt })
+                        }
+                    }
+                }
+            }
+        }
+    } else if (mc.opt_str("text") catch { std.json.Bad { .. } => .None }) is .Some(ftxt) {
+        text_accum = ftxt
+    }
+
+    // Ollama `images: ["base64...", ...]`
+    if (mc.opt_field("images") catch { std.json.Bad { .. } => .None }) is .Some(imgc) {
+        if (imgc.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+            if !text_accum.is_empty() && parts.is_empty() {
+                parts.push(.Text { text: text_accum.clone() })
+            }
+            let it = imgc
+            while true {
+                let .Some(ie) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                if (try ie.as_str()) is .Ok(is_b64) {
+                    if !is_b64.is_empty() {
+                        parts.push(.Image { url: is_b64, detail: "auto" })
+                        has_media_part = true
+                    }
+                }
+            }
+        }
+    }
+
+    for atu in move anth_tool_uses {
+        tool_calls.push(move atu)
+    }
+    if !block_reason.is_empty() {
+        if reason.is_empty() {
+            reason = block_reason
+        } else {
+            reason.push("\n")
+            reason.push(block_reason)
+        }
+    }
+
+    let kept_parts: Vec<ChatContentPart> = if has_media_part { parts } else { [] }
+
+    if !anth_tool_results.is_empty() {
+        for tr in move anth_tool_results {
+            if !tr.2.is_empty() {
+                if !prompt_text.is_empty() { prompt_text.push(prompt_sep) }
+                prompt_text.push(tr.2)
+            }
+            messages.push(ChatMessage {
+                role: "tool",
+                content: tr.2,
+                tool_call_id: tr.0,
+                name: tr.1,
+            })
+        }
+        if !text_accum.is_empty() || !kept_parts.is_empty() {
+            if !text_accum.is_empty() {
+                if !prompt_text.is_empty() { prompt_text.push(prompt_sep) }
+                prompt_text.push(text_accum)
+            }
+            messages.push(ChatMessage {
+                role: role,
+                content: text_accum,
+                parts: kept_parts,
+                name: msg_name,
+            })
+        }
+        return
+    }
+
+    if !text_accum.is_empty() {
+        if !prompt_text.is_empty() { prompt_text.push(prompt_sep) }
+        prompt_text.push(text_accum)
+    }
+    messages.push(ChatMessage {
+        role: role,
+        content: text_accum,
+        parts: kept_parts,
+        reasoning_content: reason,
+        tool_calls: tool_calls,
+        tool_call_id: msg_tc_id,
+        name: msg_name,
+    })
+}
+
+/// Link `role == "tool"` messages missing explicit `name` back to matching `assistant.tool_calls`
+/// via `tool_call_id` (or single preceding tool call) so Gemma-4, Harmony, and MuseGlimmer
+/// tool responses always carry the target function name!
+priv fn link_missing_tool_response_names(mut messages: Vec<ChatMessage>) {
+    let i: u64 = 0u64
+    while i < messages.len() {
+        if messages[i].role == "tool" && messages[i].name.is_empty() {
+            let want_id = messages[i].tool_call_id.clone()
+            let found_name = ""
+            let back = i
+            while back > 0u64 && found_name.is_empty() {
+                back -= 1u64
+                if messages[back].role == "assistant" && !messages[back].tool_calls.is_empty() {
+                    if !want_id.is_empty() {
+                        for tc in messages[back].tool_calls {
+                            if tc.id == want_id && !tc.name.is_empty() {
+                                found_name = tc.name.clone()
+                                break
+                            }
+                        }
+                    }
+                    if found_name.is_empty() && messages[back].tool_calls.len() == 1u64 {
+                        found_name = messages[back].tool_calls[0].name.clone()
+                    }
+                    if !found_name.is_empty() || want_id.is_empty() {
+                        break
+                    }
+                }
+            }
+            if !found_name.is_empty() {
+                messages[i].name = found_name
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn map_json_type_to_param_schema(type_str: str) -> ParamSchemaType {
+    match std.text.ascii_lower_str(type_str.trim()) {
+        "string" => .String,
+        "integer" => .Integer,
+        "number" => .Number,
+        "boolean" => .Boolean,
+        "array" => .Array,
+        "object" => .Object,
+        _ => .Any,
+    }
+}
+
+priv fn extract_primary_json_schema_type_str(pcur: std.json.Cursor) -> str {
+    let .Some(tc) = (pcur.opt_field("type") catch { std.json.Bad { .. } => .None }) else {
+        return ""
+    }
+    let tk = tc.kind() catch { std.json.Bad { .. } => .Null }
+    if tk == .Str {
+        return json_as_str_or_empty(tc)
+    }
+    if tk == .Array {
+        let it = tc
+        let first_any = ""
+        while true {
+            let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+            if (try el.as_str()) is .Ok(ts) {
+                if first_any.is_empty() { first_any = ts.clone() }
+                if ts != "null" && !ts.is_empty() {
+                    return ts
+                }
+            }
+        }
+        return first_any
     }
     ""
+}
+
+priv fn parse_declared_tools_array(
+    tarr: std.json.Cursor,
+    mut declared_tools: Vec<str>,
+    mut tool_defs: Vec<ToolDefSpec>,
+    mut tool_schemas: Vec<ToolSchemaDef>,
+) -> u64 {
+    if (tarr.kind() catch { std.json.Bad { .. } => .Null }) != .Array {
+        return 0u64
+    }
+    let empty_b: [u8] = ""
+    let raw_t = tarr.raw() catch { std.json.Bad { .. } => empty_b }
+    let raw_len = raw_t.len()
+    let tit = tarr
+    while true {
+        let .Some(tc) = (tit.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+        if (tc.kind() catch { std.json.Bad { .. } => .Null }) != .Object { continue }
+        let fn_cur = if (tc.opt_field("function") catch { std.json.Bad { .. } => .None }) is .Some(fc) {
+            if (fc.kind() catch { std.json.Bad { .. } => .Null }) == .Object { fc } else { tc }
+        } else {
+            tc
+        }
+        let fn_name = json_str_or_empty(fn_cur, "name")
+        if fn_name.is_empty() { continue }
+        declared_tools.push(fn_name.clone())
+        let fn_desc = json_str_or_empty(fn_cur, "description")
+
+        let schema_opt: Option<std.json.Cursor> = if (fn_cur.opt_field("parameters") catch { std.json.Bad { .. } => .None }) is .Some(pc) {
+            if (pc.kind() catch { std.json.Bad { .. } => .Null }) == .Object { .Some(pc) } else { .None }
+        } else if (fn_cur.opt_field("input_schema") catch { std.json.Bad { .. } => .None }) is .Some(ic) {
+            if (ic.kind() catch { std.json.Bad { .. } => .Null }) == .Object { .Some(ic) } else { .None }
+        } else if (tc.opt_field("input_schema") catch { std.json.Bad { .. } => .None }) is .Some(ic2) {
+            if (ic2.kind() catch { std.json.Bad { .. } => .Null }) == .Object { .Some(ic2) } else { .None }
+        } else {
+            .None
+        }
+
+        let props: Vec<ToolPropertySpec> = []
+        let prop_order: Vec<str> = []
+        let req_list: Vec<str> = []
+        let param_schemas: Vec<ToolParamSchema> = []
+        let raw_params_json = ""
+
+        if schema_opt is .Some(sc) {
+            raw_params_json = std.text.from_utf8_lossy(sc.raw() catch { std.json.Bad { .. } => empty_b }).trim()
+            if (sc.opt_field("required") catch { std.json.Bad { .. } => .None }) is .Some(rc) {
+                if (rc.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+                    let rit = rc
+                    while true {
+                        let .Some(rel) = (rit.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                        if (try rel.as_str()) is .Ok(rs) {
+                            if !rs.is_empty() { req_list.push(rs) }
+                        }
+                    }
+                }
+            }
+            if (sc.opt_field("properties") catch { std.json.Bad { .. } => .None }) is .Some(pc) {
+                if (pc.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+                    let pit = pc
+                    while true {
+                        let .Some(pf) = (pit.next_field() catch { std.json.Bad { .. } => .None }) else { break }
+                        let .Some(pname) = (try pf.key_str()).ok() else { continue }
+                        if pname.is_empty() { continue }
+                        let pcur = pf.value
+                        let ptype = extract_primary_json_schema_type_str(pcur)
+                        let pdesc = json_str_or_empty(pcur, "description")
+                        let praw = std.text.from_utf8_lossy(pcur.raw() catch { std.json.Bad { .. } => empty_b }).trim()
+                        prop_order.push(pname.clone())
+                        props.push(ToolPropertySpec {
+                            name: pname.clone(),
+                            prop_type: if ptype.is_empty() { "any" } else { ptype.clone() },
+                            description: pdesc,
+                            raw_schema_json: praw,
+                        })
+                        param_schemas.push(ToolParamSchema {
+                            name: pname,
+                            param_type: map_json_type_to_param_schema(ptype),
+                        })
+                    }
+                }
+            }
+        }
+
+        tool_defs.push(ToolDefSpec {
+            name: fn_name.clone(),
+            description: fn_desc,
+            properties: props,
+            property_order: prop_order,
+            required: req_list,
+            raw_parameters_json: raw_params_json,
+        })
+        tool_schemas.push(ToolSchemaDef {
+            name: fn_name,
+            params: param_schemas,
+        })
+    }
+    raw_len
+}
+
+priv fn extract_chat_template_kwargs_enable_thinking(cur: std.json.Cursor) -> Option<bool> {
+    if (cur.opt_field("chat_template_kwargs") catch { std.json.Bad { .. } => .None }) is .Some(ctk) {
+        if (ctk.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+            if (ctk.opt_bool("enable_thinking") catch { std.json.Bad { .. } => .None }) is .Some(b) {
+                return .Some(b)
+            }
+        }
+    }
+    if (cur.opt_field("extra_body") catch { std.json.Bad { .. } => .None }) is .Some(eb) {
+        if (eb.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+            if (eb.opt_field("chat_template_kwargs") catch { std.json.Bad { .. } => .None }) is .Some(ctk2) {
+                if (ctk2.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+                    if (ctk2.opt_bool("enable_thinking") catch { std.json.Bad { .. } => .None }) is .Some(b2) {
+                        return .Some(b2)
+                    }
+                }
+            }
+        }
+    }
+    .None
 }
 
 priv fn validate_and_parse_json_schema_cursor(
@@ -1347,6 +1842,10 @@ priv fn extract_inference_request(
 
     let parallel_tool_calls = cur.bool_or("parallel_tool_calls", true) catch { std.json.Bad { .. } => true }
     let enable_thinking = cur.bool_or("enable_thinking", true) catch { std.json.Bad { .. } => true }
+    if extract_chat_template_kwargs_enable_thinking(cur) is .Some(ctk_think) {
+        enable_thinking = ctk_think
+    }
+    let adaptive_thinking = false
     let effort: ReasoningEffort = match cur.opt_str("reasoning_effort") catch { std.json.Bad { .. } => .None } {
         .Some(ef) => parse_effort_validated(ef)?,
         .None => .Medium,
@@ -1387,9 +1886,12 @@ priv fn extract_inference_request(
                 .None => .None,
             }
             thinking_mode = map_anthropic_thinking_mode(ttype, budget_opt)
+            adaptive_thinking = ttype == "adaptive"
             enable_thinking = ttype != "disabled"
             if !enable_thinking {
                 effort = .None
+            } else if effort == .None {
+                effort = .Medium
             }
         }
     }
@@ -1401,6 +1903,8 @@ priv fn extract_inference_request(
             thinking_mode = if enable_thinking { .Auto } else { .Disabled }
             if !enable_thinking {
                 effort = .None
+            } else if effort == .None {
+                effort = .Medium
             }
         } else if tkk == .Str {
             let s = tkc.as_str() catch { std.json.Bad { .. } => "medium" }
@@ -1410,26 +1914,13 @@ priv fn extract_inference_request(
         }
     }
 
-    // Parse declared `tools` (OpenAI + Anthropic schemas)
+    // Parse declared `tools` preserving full JSON schemas + declared property order + parameter schema types!
     let declared_tools: Vec<str> = []
+    let tool_defs: Vec<ToolDefSpec> = []
+    let tool_schemas: Vec<ToolSchemaDef> = []
     let tools_raw_bytes: u64 = 0u64
     if (cur.opt_field("tools") catch { std.json.Bad { .. } => .None }) is .Some(tarr) {
-        if (tarr.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
-            let empty_b: [u8] = ""
-            let raw_t = tarr.raw() catch { std.json.Bad { .. } => empty_b }
-            tools_raw_bytes = raw_t.len()
-            let tit = tarr
-            while true {
-                let .Some(tc) = (tit.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
-                if (tc.opt_field("function") catch { std.json.Bad { .. } => .None }) is .Some(fc) {
-                    let fn_name = json_str_or_empty(fc, "name")
-                    if !fn_name.is_empty() { declared_tools.push(fn_name) }
-                } else {
-                    let fn_name = json_str_or_empty(tc, "name")
-                    if !fn_name.is_empty() { declared_tools.push(fn_name) }
-                }
-            }
-        }
+        tools_raw_bytes = parse_declared_tools_array(tarr, mut declared_tools, mut tool_defs, mut tool_schemas)
     }
 
     // `tool_choice` (OpenAI + Anthropic shapes)
@@ -1550,25 +2041,37 @@ priv fn extract_inference_request(
                     }
                 } else if ek == .Object {
                     let itype = el.str_or("type", "message") catch { std.json.Bad { .. } => "message" }
-                    if itype == "function_call_output" {
-                        let out_s = json_str_or_empty(el, "output")
+                    if itype == "function_call" {
+                        let cid = match el.opt_str("call_id") catch { std.json.Bad { .. } => .None } {
+                            .Some(s) if !s.is_empty() => s,
+                            _ => json_str_or_empty(el, "id"),
+                        }
+                        let fn_name = json_str_or_empty(el, "name")
+                        let args_json = extract_raw_or_str_args_json(el, "arguments")
+                        if !fn_name.is_empty() {
+                            messages.push(ChatMessage {
+                                role: "assistant",
+                                content: "",
+                                tool_calls: [ParsedToolCall {
+                                    id: cid,
+                                    name: fn_name,
+                                    arguments_json: args_json.clone(),
+                                    argument_order: extract_json_object_key_order(args_json),
+                                }],
+                            })
+                        }
+                    } else if itype == "function_call_output" {
+                        let out_s = match el.opt_field("output") catch { std.json.Bad { .. } => .None } {
+                            .Some(oc) => extract_tool_result_content_text(oc),
+                            .None => "",
+                        }
                         let cid = json_str_or_empty(el, "call_id")
-                        messages.push(ChatMessage { role: "tool", content: out_s.clone(), tool_call_id: cid })
+                        let tname = json_str_or_empty(el, "name")
+                        messages.push(ChatMessage { role: "tool", content: out_s.clone(), tool_call_id: cid, name: tname })
                         if !prompt_text.is_empty() { prompt_text.push("\n") }
                         prompt_text.push(out_s)
                     } else {
-                        let role = el.str_or("role", "user") catch { std.json.Bad { .. } => "user" }
-                        let txt = extract_message_content_text(el)
-                        let fallback_txt = if txt.is_empty() {
-                            json_str_or_empty(el, "text")
-                        } else {
-                            txt
-                        }
-                        messages.push(ChatMessage { role: role, content: fallback_txt.clone() })
-                        if !fallback_txt.is_empty() {
-                            if !prompt_text.is_empty() { prompt_text.push("\n") }
-                            prompt_text.push(fallback_txt)
-                        }
+                        append_parsed_chat_message_from_cursor(el, mut messages, mut prompt_text, "\n")
                     }
                 }
             }
@@ -1576,27 +2079,16 @@ priv fn extract_inference_request(
     }
 
     if (cur.opt_field("messages") catch { std.json.Bad { .. } => .None }) is .Some(msgs_cur) {
-        let m_it = msgs_cur
-        while true {
-            let elem = m_it.next_elem() catch { std.json.Bad { .. } => .None }
-            let .Some(mc) = elem else { break }
-            let role = mc.str_or("role", "user") catch { std.json.Bad { .. } => "user" }
-            let txt = extract_message_content_text(mc)
-            let reason = match mc.opt_str("reasoning_content") catch { std.json.Bad { .. } => .None } {
-                .Some(rv) => rv,
-                .None => "",
-            }
-            messages.push(ChatMessage {
-                role: role,
-                content: txt.clone(),
-                reasoning_content: reason,
-            })
-            if !txt.is_empty() {
-                if !prompt_text.is_empty() { prompt_text.push(" ") }
-                prompt_text.push(txt)
+        if (msgs_cur.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+            let m_it = msgs_cur
+            while true {
+                let elem = m_it.next_elem() catch { std.json.Bad { .. } => .None }
+                let .Some(mc) = elem else { break }
+                append_parsed_chat_message_from_cursor(mc, mut messages, mut prompt_text, " ")
             }
         }
     }
+    link_missing_tool_response_names(mut messages)
 
     let est_tokens: u32 = match prompt_tokens_override {
         .Some(v) => v,
@@ -1639,11 +2131,14 @@ priv fn extract_inference_request(
         stop_sequences: stops,
         parallel_tool_calls: parallel_tool_calls,
         enable_thinking: enable_thinking,
+        adaptive_thinking: adaptive_thinking,
         thinking_mode: thinking_mode,
         reasoning_effort: effort,
         response_format_kind: rf_kind,
         tool_choice_mode: tool_choice_mode,
         declared_tools: declared_tools,
+        tool_defs: tool_defs,
+        tool_schemas: tool_schemas,
         tools_raw_bytes: tools_raw_bytes,
         simulate_empty_tool: simulate_empty_tool,
         simulate_no_tool: simulate_no_tool_emitted,
@@ -1678,6 +2173,7 @@ priv struct LiveTurnOutput {
     cached_tokens: u32,
     completion_tokens: u32,
     reasoning_tokens: u32,
+    events: Vec<TurnStreamEvent>,
     visible_chunks: Vec<str>,
     reasoning_chunks: Vec<str>,
     visible_text: str,
@@ -1753,14 +2249,112 @@ priv fn decode_bytes_fallback_all(ids: [i32]) -> str {
     fb
 }
 
+priv fn strip_non_protocol_control_tokens(text: str) -> str {
+    if !text.contains("<") {
+        return text.clone()
+    }
+    let controls: Vec<str> = [
+        "<|begin_of_text|>",
+        "<|eot_id|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<end_of_turn>",
+        "<turn|>",
+        "<|return|>",
+        "<|end_message|>",
+        "<|eom_id|>",
+        "<eos>",
+        "</s>",
+        "<bos>",
+        "<s>",
+        "<｜begin▁of▁sentence｜>",
+        "<｜end▁of▁sentence｜>",
+        "<|startoftext|>",
+        "<pad>",
+        "<|pad|>",
+    ]
+    let out = text.clone()
+    for ctl in controls {
+        if out.contains(ctl) {
+            out = out.replace(ctl, "")
+        }
+    }
+    out
+}
+
+priv fn is_non_protocol_bos_or_pad_piece(piece: str) -> bool {
+    piece == "<|begin_of_text|>"
+        || piece == "<bos>"
+        || piece == "<s>"
+        || piece == "<｜begin▁of▁sentence｜>"
+        || piece == "<|startoftext|>"
+        || piece == "<pad>"
+        || piece == "<|pad|>"
+}
+
+priv fn decode_live_stream_piece(
+    mut sdec: TokenizerStreamDecoder,
+    tok: LoadedTokenizer,
+    tok_id: i32,
+) -> str {
+    if tok.bos_id is .Some(bid) {
+        if tok_id == bid {
+            return ""
+        }
+    }
+    if tok.id_to_token(tok_id) is .Some(raw_piece) {
+        if is_non_protocol_bos_or_pad_piece(raw_piece) {
+            return ""
+        }
+    }
+    // Decode with `skip_special_tokens = false` so protocol tags (`<think>`, `</think>`,
+    // `<tool_call>`, `<|channel|>`, `<|message|>`, `<|call:`, `[TOOL_CALLS]`, `<｜DSML｜...>`,
+    // `<|tool_call_start|>`, `<ifm|tool_calls>`) reach `StreamingTurnPipeline` intact!
+    sdec.decode_stream_delta(tok, tok_id, false)
+}
+
+priv fn sanitize_post_parse_turn_event(ev: TurnStreamEvent) -> TurnStreamEvent {
+    let clean_reason = if ev.reasoning_delta.is_empty() {
+        ""
+    } else {
+        strip_non_protocol_control_tokens(ev.reasoning_delta)
+    }
+    let clean_vis = if ev.visible_delta.is_empty() {
+        ""
+    } else {
+        strip_non_protocol_control_tokens(ev.visible_delta)
+    }
+    let cloned_calls: Vec<ParsedToolCall> = Vec.with_capacity(ev.tool_calls.len())
+    for tc in ev.tool_calls {
+        cloned_calls.push(ParsedToolCall {
+            id: tc.id.clone(),
+            name: tc.name.clone(),
+            arguments_json: tc.arguments_json.clone(),
+            argument_order: tc.argument_order.view_of().to_vec(),
+        })
+    }
+    TurnStreamEvent {
+        reasoning_delta: clean_reason,
+        visible_delta: clean_vis,
+        tool_calls: cloned_calls,
+        stopped_by_sequence: ev.stopped_by_sequence,
+        matched_stop: ev.matched_stop.clone(),
+        budget_exhausted: ev.budget_exhausted,
+        unclosed_reasoning: ev.unclosed_reasoning,
+    }
+}
+
 priv fn append_turn_event(
-    ev: TurnStreamEvent,
+    raw_ev: TurnStreamEvent,
+    mut events: Vec<TurnStreamEvent>,
     mut vis_chunks: Vec<str>,
     mut reason_chunks: Vec<str>,
     mut vis_text: str,
     mut reason_text: str,
     mut calls: Vec<ParsedToolCall>,
 ) {
+    let ev = sanitize_post_parse_turn_event(raw_ev)
+    let has_payload = !ev.reasoning_delta.is_empty() || !ev.visible_delta.is_empty() || !ev.tool_calls.is_empty()
     if !ev.reasoning_delta.is_empty() {
         reason_chunks.push(ev.reasoning_delta.clone())
         reason_text.push(ev.reasoning_delta)
@@ -1771,9 +2365,51 @@ priv fn append_turn_event(
     }
     for tc in ev.tool_calls {
         calls.push(ParsedToolCall {
+            id: tc.id.clone(),
             name: tc.name.clone(),
             arguments_json: tc.arguments_json.clone(),
+            argument_order: tc.argument_order.clone(),
         })
+    }
+    if has_payload {
+        events.push(ev)
+    }
+}
+
+priv fn resolve_live_turn_stops(
+    state: HttpServerState,
+    user_stops: [str],
+    model: str,
+) -> ResolvedStopConfig {
+    if !state.tokenizers.is_empty() {
+        let tok_eos: Vec<i32> = if !state.tokenizers[0].eos_token_ids.is_empty() {
+            state.tokenizers[0].eos_token_ids.view_of().to_vec()
+        } else {
+            match state.tokenizers[0].eos_id {
+                .Some(eid) => [eid],
+                .None => [],
+            }
+        }
+        return resolve_stop_sequences(
+            user_stops,
+            tok_eos,
+            |probe_tok| state.tokenizers[0].exact_token_id(probe_tok),
+            state.config.model_arch,
+            model,
+        )
+    }
+    let stops: Vec<str> = []
+    for us in user_stops {
+        if !us.is_empty() && !stops.contains(us) {
+            stops.push(us.clone())
+        }
+    }
+    ResolvedStopConfig {
+        eos_token_ids: [],
+        stop_strings: stops,
+        suppressed_harmony_end: false,
+        suppressed_harmony_call: false,
+        added_dsv4_partial_fallbacks: false,
     }
 }
 
@@ -1828,8 +2464,14 @@ priv fn prepare_rendered_prompt_and_cache_key(
             reasoning_effort: if eff_think { parsed.reasoning_effort } else { .None },
             utility_task: false,
             drop_thinking_with_context_count: 1u32,
+            adaptive_thinking: parsed.adaptive_thinking,
         }
-        let r = state.render_memo.render_incremental(fam, parsed.messages, [], r_opts)
+        let render_msgs = if fam == .Gemma34 {
+            strip_gemma4_history_thoughts_in_messages(parsed.messages)
+        } else {
+            parsed.messages.view_of().to_vec()
+        }
+        let r = state.render_memo.render_incremental(fam, render_msgs, parsed.tool_defs, r_opts)
         rendered_prompt = r.prompt
         cache_key_hex = r.prefix_sha256_hex
         prefix_fnv = r.prefix_fnv64
@@ -1892,7 +2534,22 @@ priv fn execute_live_turn_with(
     let has_tok = !state.tokenizers.is_empty()
     let prompt_ids: Vec<i32> = if has_tok {
         let ids = state.tokenizers[0].encode(rendered_prompt)
-        if ids.is_empty() { [1i32] } else { ids }
+        let base_ids: Vec<i32> = if ids.is_empty() { [1i32] } else { ids }
+        if state.tokenizers[0].add_bos_token {
+            if state.tokenizers[0].bos_id is .Some(bid) {
+                if base_ids[0] != bid {
+                    let prefixed: Vec<i32> = [bid]
+                    for id in base_ids { prefixed.push(id) }
+                    prefixed
+                } else {
+                    base_ids
+                }
+            } else {
+                base_ids
+            }
+        } else {
+            base_ids
+        }
     } else {
         encode_bytes_fallback_ids(rendered_prompt)
     }
@@ -1960,20 +2617,43 @@ priv fn execute_live_turn_with(
         if fp_now > 0u64 { state.last_phys_footprint_bytes = fp_now }
     }
 
+    let resolved_stops = resolve_live_turn_stops(state, parsed.stop_sequences, model)
     let syntax = resolve_server_reasoning_syntax(state.config.reasoning_parser_stamp, state.config.model_arch, model)
     let eff_think = parsed.enable_thinking && parsed.reasoning_effort != .None
-    let think_mode: ThinkingMode = if eff_think { .Enabled } else { .Disabled }
+    let think_mode: ThinkingMode = if !eff_think {
+        .Disabled
+    } else if parsed.adaptive_thinking {
+        .Adaptive
+    } else {
+        .Enabled
+    }
+    let eff_max_tokens: u32 = if parsed.adaptive_thinking && eff_think {
+        let rem_ctx = if state.config.max_context > prompt_tokens {
+            state.config.max_context - prompt_tokens
+        } else {
+            parsed.max_tokens
+        }
+        plan_classifier_thinking_headroom(parsed.max_tokens, .Auto, 128u32, rem_ctx).effective_max_tokens
+    } else {
+        parsed.max_tokens
+    }
     let pipe = StreamingTurnPipeline.new(
         syntax,
         if eff_think { parsed.reasoning_effort } else { .None },
         think_mode,
-        parsed.max_tokens,
+        eff_max_tokens,
         rendered_prompt,
-        parsed.stop_sequences,
+        resolved_stops.stop_strings,
         parsed.parallel_tool_calls,
     )
+    if !parsed.declared_tools.is_empty() {
+        pipe.tools.set_tool_schemas(parsed.tool_schemas)
+        pipe.tools.set_allowed_tool_names(parsed.declared_tools)
+    }
+    pipe.tools.set_strip_only(parsed.tool_choice_mode == "none")
     let rep_det = RepetitionLoopDetector.new()
 
+    let events: Vec<TurnStreamEvent> = []
     let vis_chunks: Vec<str> = []
     let reason_chunks: Vec<str> = []
     let vis_text = ""
@@ -1983,7 +2663,6 @@ priv fn execute_live_turn_with(
     let decode_us_total: f64 = 0.0
     let stopped_early = false
     let matched_stop = false
-    let eos_id: Option<i32> = if has_tok { state.tokenizers[0].eos_id } else { .None }
 
     let sdec_opt: Vec<TokenizerStreamDecoder> = []
     if has_tok {
@@ -1991,18 +2670,15 @@ priv fn execute_live_turn_with(
     }
 
     let last_tok = pf.first_token
-    let is_first_eos = match eos_id {
-        .Some(eid) => last_tok == eid,
-        .None => false,
-    }
-    if !is_first_eos && parsed.max_tokens > 0u32 {
+    let is_first_eos = resolved_stops.eos_token_ids.contains(last_tok)
+    if !is_first_eos && eff_max_tokens > 0u32 {
         let rep0 = rep_det.observe_token(last_tok, current_repetition_context(pipe))
         if rep0.action == .StopRepetitionLoop {
             stopped_early = true
         } else {
             emitted_tokens += 1u32
             let piece = if has_tok {
-                sdec_opt[0].decode_stream_delta(state.tokenizers[0], last_tok, true)
+                decode_live_stream_piece(mut sdec_opt[0], state.tokenizers[0], last_tok)
             } else {
                 decode_fallback_token_str(last_tok)
             }
@@ -2010,15 +2686,59 @@ priv fn execute_live_turn_with(
                 let ev = pipe.feed(piece)
                 if ev.stopped_by_sequence {
                     stopped_early = true
-                    matched_stop = true
+                    if parsed.stop_sequences.contains(ev.matched_stop) {
+                        matched_stop = true
+                    }
                 }
-                append_turn_event(ev, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                append_turn_event(ev, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
             }
             if !stopped_early && rep0.action == .EmitThinkRecoveryCloser {
                 let closer = reasoning_delimiters(syntax).1
                 if !closer.is_empty() {
+                    if has_tok {
+                        let pre_tail = sdec_opt[0].flush(state.tokenizers[0])
+                        if !pre_tail.is_empty() {
+                            let ev_pt = pipe.feed(pre_tail)
+                            append_turn_event(ev_pt, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                        }
+                    }
                     let ev_c = pipe.feed(closer)
-                    append_turn_event(ev_c, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                    append_turn_event(ev_c, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                    if has_tok {
+                        let closer_ids = state.tokenizers[0].encode(closer)
+                        if !closer_ids.is_empty() {
+                            let pf_rec = match on_engine(.Prefill {
+                                engine_handle: state.engine_handle,
+                                session_id: session_id,
+                                prompt_ids: closer_ids.view_of().to_vec(),
+                            }) {
+                                .Prefill { res } => res,
+                                _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
+                            }
+                            if pf_rec.ok && pf_rec.first_token >= 0i32 {
+                                if resolved_stops.eos_token_ids.contains(pf_rec.first_token) {
+                                    stopped_early = true
+                                } else if emitted_tokens < eff_max_tokens {
+                                    let _ = rep_det.observe_token(pf_rec.first_token, current_repetition_context(pipe))
+                                    last_tok = pf_rec.first_token
+                                    emitted_tokens += 1u32
+                                    let p_rec = decode_live_stream_piece(mut sdec_opt[0], state.tokenizers[0], last_tok)
+                                    if !p_rec.is_empty() {
+                                        let ev_r = pipe.feed(p_rec)
+                                        if ev_r.stopped_by_sequence {
+                                            stopped_early = true
+                                            if parsed.stop_sequences.contains(ev_r.matched_stop) {
+                                                matched_stop = true
+                                            }
+                                        }
+                                        append_turn_event(ev_r, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                                    }
+                                }
+                            } else {
+                                last_tok = closer_ids[closer_ids.len() - 1u64]
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2027,9 +2747,9 @@ priv fn execute_live_turn_with(
     }
 
     let step_idx: u64 = 0u64
-    let max_steps = parsed.max_tokens.to_u64() + 1u64
-    while !stopped_early && emitted_tokens < parsed.max_tokens && step_idx < max_steps {
-        let rem = parsed.max_tokens - emitted_tokens
+    let max_steps = eff_max_tokens.to_u64() + 1u64
+    while !stopped_early && emitted_tokens < eff_max_tokens && step_idx < max_steps {
+        let rem = eff_max_tokens - emitted_tokens
         let burst_cap = if rem < LIVE_SPECDEC_MAX_BURST_TOKENS { rem } else { LIVE_SPECDEC_MAX_BURST_TOKENS }
         let dec = match on_engine(.Decode {
             engine_handle: state.engine_handle,
@@ -2067,11 +2787,9 @@ priv fn execute_live_turn_with(
         }
 
         for tok_id in dec.tokens {
-            if eos_id is .Some(eid) {
-                if tok_id == eid {
-                    stopped_early = true
-                    break
-                }
+            if resolved_stops.eos_token_ids.contains(tok_id) {
+                stopped_early = true
+                break
             }
             let rep_r = rep_det.observe_token(tok_id, current_repetition_context(pipe))
             if rep_r.action == .StopRepetitionLoop {
@@ -2081,7 +2799,7 @@ priv fn execute_live_turn_with(
             last_tok = tok_id
             emitted_tokens += 1u32
             let piece = if has_tok {
-                sdec_opt[0].decode_stream_delta(state.tokenizers[0], tok_id, true)
+                decode_live_stream_piece(mut sdec_opt[0], state.tokenizers[0], tok_id)
             } else {
                 decode_fallback_token_str(tok_id)
             }
@@ -2089,18 +2807,64 @@ priv fn execute_live_turn_with(
                 let ev = pipe.feed(piece)
                 if ev.stopped_by_sequence {
                     stopped_early = true
-                    matched_stop = true
+                    if parsed.stop_sequences.contains(ev.matched_stop) {
+                        matched_stop = true
+                    }
                 }
-                append_turn_event(ev, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                append_turn_event(ev, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
             }
             if !stopped_early && rep_r.action == .EmitThinkRecoveryCloser {
                 let closer = reasoning_delimiters(syntax).1
                 if !closer.is_empty() {
+                    if has_tok {
+                        let pre_tail = sdec_opt[0].flush(state.tokenizers[0])
+                        if !pre_tail.is_empty() {
+                            let ev_pt = pipe.feed(pre_tail)
+                            append_turn_event(ev_pt, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                        }
+                    }
                     let ev_c = pipe.feed(closer)
-                    append_turn_event(ev_c, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                    append_turn_event(ev_c, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                    if has_tok {
+                        let closer_ids = state.tokenizers[0].encode(closer)
+                        if !closer_ids.is_empty() {
+                            let pf_rec = match on_engine(.Prefill {
+                                engine_handle: state.engine_handle,
+                                session_id: session_id,
+                                prompt_ids: closer_ids.view_of().to_vec(),
+                            }) {
+                                .Prefill { res } => res,
+                                _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
+                            }
+                            if pf_rec.ok && pf_rec.first_token >= 0i32 {
+                                if resolved_stops.eos_token_ids.contains(pf_rec.first_token) {
+                                    stopped_early = true
+                                } else if emitted_tokens < eff_max_tokens {
+                                    let _ = rep_det.observe_token(pf_rec.first_token, current_repetition_context(pipe))
+                                    last_tok = pf_rec.first_token
+                                    emitted_tokens += 1u32
+                                    let p_rec = decode_live_stream_piece(mut sdec_opt[0], state.tokenizers[0], last_tok)
+                                    if !p_rec.is_empty() {
+                                        let ev_r = pipe.feed(p_rec)
+                                        if ev_r.stopped_by_sequence {
+                                            stopped_early = true
+                                            if parsed.stop_sequences.contains(ev_r.matched_stop) {
+                                                matched_stop = true
+                                            }
+                                        }
+                                        append_turn_event(ev_r, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                                    }
+                                }
+                            } else {
+                                last_tok = closer_ids[closer_ids.len() - 1u64]
+                            }
+                        }
+                    }
+                    // Discard any remaining stale pre-recovery speculative tokens in `dec.tokens`!
+                    break
                 }
             }
-            if stopped_early || emitted_tokens >= parsed.max_tokens {
+            if stopped_early || emitted_tokens >= eff_max_tokens {
                 break
             }
         }
@@ -2110,13 +2874,33 @@ priv fn execute_live_turn_with(
         let tail = sdec_opt[0].flush(state.tokenizers[0])
         if !tail.is_empty() {
             let ev_tail = pipe.feed(tail)
-            if ev_tail.stopped_by_sequence { matched_stop = true }
-            append_turn_event(ev_tail, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+            if ev_tail.stopped_by_sequence {
+                stopped_early = true
+                if parsed.stop_sequences.contains(ev_tail.matched_stop) {
+                    matched_stop = true
+                }
+            }
+            append_turn_event(ev_tail, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
         }
     }
-    let fin_ev = pipe.finish()
-    if fin_ev.stopped_by_sequence { matched_stop = true }
-    append_turn_event(fin_ev, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+    let pre_fin_reason = if emitted_tokens >= eff_max_tokens && !stopped_early { "length" } else { "stop" }
+    let fin_ev = pipe.finish_with_stop_reason(pre_fin_reason)
+    if pipe.reasoning.provisional_reasoning_cleared {
+        reason_chunks.clear()
+        reason_text = ""
+        let ei: u64 = 0u64
+        while ei < events.len() {
+            events[ei].reasoning_delta = ""
+            ei += 1u64
+        }
+    }
+    if fin_ev.stopped_by_sequence {
+        stopped_early = true
+        if parsed.stop_sequences.contains(fin_ev.matched_stop) {
+            matched_stop = true
+        }
+    }
+    append_turn_event(fin_ev, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
 
     if !parsed.no_store_cache {
         let wait_out = state.terminal_wait_cache.on_tool_call_pause(
@@ -2161,7 +2945,7 @@ priv fn execute_live_turn_with(
     let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
 
     state.total_tokens_generated += emitted_tokens.to_u64()
-    let hit_max = emitted_tokens >= parsed.max_tokens && !stopped_early
+    let hit_max = emitted_tokens >= eff_max_tokens && !stopped_early
     let finish_reason = if !tool_calls.is_empty() {
         "tool_calls"
     } else if hit_max {
@@ -2175,6 +2959,7 @@ priv fn execute_live_turn_with(
         cached_tokens: cached_tokens,
         completion_tokens: emitted_tokens,
         reasoning_tokens: pipe.reasoning.reasoning_tokens_emitted,
+        events: events,
         visible_chunks: vis_chunks,
         reasoning_chunks: reason_chunks,
         visible_text: vis_text,
@@ -2274,41 +3059,48 @@ priv fn handle_chat_completions(
     let req_id = "chatcmpl-${state.total_requests}"
 
     if execute_live_turn_with(mut state, parsed, model, on_engine) is .Some(turn) {
-        if !tc_mode.is_empty() && tc_mode != "auto" && tc_mode != "none" && turn.tool_calls.is_empty() {
-            return format_tool_choice_422_with_usage(
-                .OpenAi,
-                "model did not emit required tool_choice '${tc_mode}'",
-                turn.prompt_tokens,
-                turn.completion_tokens,
-            )
+        if !tc_mode.is_empty() && tc_mode != "auto" && tc_mode != "none" {
+            let missing_required = turn.tool_calls.is_empty()
+            let wrong_named = !missing_required && tc_mode != "required" && !turn_matches_named_tool_choice(turn.tool_calls, tc_mode)
+            if missing_required || wrong_named {
+                return format_tool_choice_422_with_usage(
+                    .OpenAi,
+                    "model did not emit required tool_choice '${tc_mode}'",
+                    turn.prompt_tokens,
+                    turn.completion_tokens,
+                )
+            }
         }
         if stream {
             let out: Vec<u8> = Vec.with_capacity(1024u64)
             let id_b: [u8] = req_id
             let mod_b: [u8] = model
             for b in std.bytes.of_str(format_openai_role_sse_chunk(req_id, model)) { out.push(b) }
-            for rc in turn.reasoning_chunks {
-                let rc_b: [u8] = rc
-                let _ = state.framer.write_openai_reasoning_delta(id_b, mod_b, rc_b)
-                for b in state.framer.frame_bytes() { out.push(b) }
-            }
-            for vc in turn.visible_chunks {
-                let vc_b: [u8] = vc
-                let _ = state.framer.write_openai_content_delta(id_b, mod_b, vc_b)
-                for b in state.framer.frame_bytes() { out.push(b) }
-            }
             let tci: u32 = 0u32
-            for tc in turn.tool_calls {
-                let tc_wire = format_openai_tool_call_sse_chunk(
-                    req_id,
-                    model,
-                    tci,
-                    "call_${state.total_requests}_${tci}",
-                    tc.name,
-                    tc.arguments_json,
-                )
-                for b in std.bytes.of_str(tc_wire) { out.push(b) }
-                tci += 1u32
+            for ev in turn.events {
+                if !ev.reasoning_delta.is_empty() {
+                    let rc_b: [u8] = ev.reasoning_delta
+                    let _ = state.framer.write_openai_reasoning_delta(id_b, mod_b, rc_b)
+                    for b in state.framer.frame_bytes() { out.push(b) }
+                }
+                if !ev.visible_delta.is_empty() {
+                    let vc_b: [u8] = ev.visible_delta
+                    let _ = state.framer.write_openai_content_delta(id_b, mod_b, vc_b)
+                    for b in state.framer.frame_bytes() { out.push(b) }
+                }
+                for tc in ev.tool_calls {
+                    let cid = if tc.id.is_empty() { "call_${state.total_requests}_${tci}" } else { tc.id.clone() }
+                    let tc_wire = format_openai_tool_call_sse_chunk(
+                        req_id,
+                        model,
+                        tci,
+                        cid,
+                        tc.name,
+                        tc.arguments_json,
+                    )
+                    for b in std.bytes.of_str(tc_wire) { out.push(b) }
+                    tci += 1u32
+                }
             }
             let fin_wire = format_openai_sse_chunk(build_openai_finish_chunk(req_id, model, turn.finish_reason))
             for b in std.bytes.of_str(fin_wire) { out.push(b) }
@@ -2328,7 +3120,12 @@ priv fn handle_chat_completions(
         }
 
         let total = turn.prompt_tokens + turn.completion_tokens
-        let body = "{\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":${std.json.encode(turn.visible_text)}"
+        let content_json = if !turn.tool_calls.is_empty() && turn.visible_text.is_empty() {
+            "null"
+        } else {
+            std.json.encode(turn.visible_text)
+        }
+        let body = "{\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":${content_json}"
         if !turn.reasoning_text.is_empty() {
             body.push(",\"reasoning_content\":${std.json.encode(turn.reasoning_text)}")
         }
@@ -2390,6 +3187,15 @@ priv fn handle_chat_completions(
     }
     body.push(",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":2,\"total_tokens\":${total}}}")
     json_response(200u16, body)
+}
+
+priv fn turn_matches_named_tool_choice(calls: [ParsedToolCall], want_name: str) -> bool {
+    for tc in calls {
+        if std.text.eq_ignore_ascii_case(tc.name, want_name) {
+            return true
+        }
+    }
+    false
 }
 
 /// Internal package helper allowing `handle_voice_turn` in `media_api.blood` to execute the
@@ -2521,7 +3327,22 @@ priv fn handle_responses(
         if !prev_id.is_empty() {
             body.push(",\"previous_response_id\":${std.json.encode(prev_id)}")
         }
-        body.push(",\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":${std.json.encode(turn.visible_text)}}]}],\"usage\":{\"input_tokens\":${turn.prompt_tokens},\"output_tokens\":${turn.completion_tokens},\"prompt_tokens\":${turn.prompt_tokens},\"completion_tokens\":${turn.completion_tokens},\"total_tokens\":${usage.total_tokens}}}")
+        body.push(",\"output\":[")
+        let wrote_out = false
+        if !turn.visible_text.is_empty() || turn.tool_calls.is_empty() {
+            body.push("{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":${std.json.encode(turn.visible_text)}}]}")
+            wrote_out = true
+        }
+        let fci: u64 = 0u64
+        while fci < turn.tool_calls.len() {
+            if wrote_out { body.push(",") }
+            let tc = turn.tool_calls[fci]
+            let cid = if tc.id.is_empty() { "call_${state.total_requests}_${fci}" } else { tc.id.clone() }
+            body.push("{\"id\":\"fc_${fci}\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":${std.json.encode(cid)},\"name\":${std.json.encode(tc.name)},\"arguments\":${std.json.encode(tc.arguments_json)}}")
+            wrote_out = true
+            fci += 1u64
+        }
+        body.push("],\"usage\":{\"input_tokens\":${turn.prompt_tokens},\"output_tokens\":${turn.completion_tokens},\"prompt_tokens\":${turn.prompt_tokens},\"completion_tokens\":${turn.completion_tokens},\"total_tokens\":${usage.total_tokens}}}")
         return json_response(200u16, body)
     }
 
@@ -2732,30 +3553,68 @@ priv fn handle_anthropic_messages(
             for b in std.bytes.of_str(format_anthropic_message_start(mid, model, au)) { out.push(b) }
             for b in std.bytes.of_str(format_anthropic_ping()) { out.push(b) }
             let blk: u32 = 0u32
-            if !turn.reasoning_chunks.is_empty() {
-                for b in std.bytes.of_str(format_anthropic_content_block_start_thinking(blk)) { out.push(b) }
-                for rc in turn.reasoning_chunks {
-                    for b in std.bytes.of_str(format_anthropic_thinking_delta(blk, rc)) { out.push(b) }
+            let think_open = false
+            let think_blk: u32 = 0u32
+            let text_open = false
+            let text_blk: u32 = 0u32
+            let emitted_any_blk = false
+            for ev in turn.events {
+                if !ev.reasoning_delta.is_empty() {
+                    if text_open {
+                        text_open = false
+                        for b in std.bytes.of_str(format_anthropic_content_block_stop(text_blk)) { out.push(b) }
+                    }
+                    if !think_open {
+                        think_blk = blk
+                        blk += 1u32
+                        think_open = true
+                        emitted_any_blk = true
+                        for b in std.bytes.of_str(format_anthropic_content_block_start_thinking(think_blk)) { out.push(b) }
+                    }
+                    for b in std.bytes.of_str(format_anthropic_thinking_delta(think_blk, ev.reasoning_delta)) { out.push(b) }
                 }
-                for b in std.bytes.of_str(format_anthropic_content_block_stop(blk)) { out.push(b) }
-                blk += 1u32
-            }
-            if !turn.visible_chunks.is_empty() || turn.tool_calls.is_empty() {
-                for b in std.bytes.of_str(format_anthropic_content_block_start_text(blk)) { out.push(b) }
-                for vc in turn.visible_chunks {
-                    let vc_b: [u8] = vc
-                    let _ = state.framer.write_anthropic_text_delta(blk, vc_b)
+                if !ev.visible_delta.is_empty() {
+                    if think_open {
+                        think_open = false
+                        for b in std.bytes.of_str(format_anthropic_content_block_stop(think_blk)) { out.push(b) }
+                    }
+                    if !text_open {
+                        text_blk = blk
+                        blk += 1u32
+                        text_open = true
+                        emitted_any_blk = true
+                        for b in std.bytes.of_str(format_anthropic_content_block_start_text(text_blk)) { out.push(b) }
+                    }
+                    let vc_b: [u8] = ev.visible_delta
+                    let _ = state.framer.write_anthropic_text_delta(text_blk, vc_b)
                     for b in state.framer.frame_bytes() { out.push(b) }
                 }
-                for b in std.bytes.of_str(format_anthropic_content_block_stop(blk)) { out.push(b) }
-                blk += 1u32
+                for tc in ev.tool_calls {
+                    if think_open {
+                        think_open = false
+                        for b in std.bytes.of_str(format_anthropic_content_block_stop(think_blk)) { out.push(b) }
+                    }
+                    if text_open {
+                        text_open = false
+                        for b in std.bytes.of_str(format_anthropic_content_block_stop(text_blk)) { out.push(b) }
+                    }
+                    let tid = if tc.id.is_empty() { "toolu_${state.total_requests}_${blk}" } else { tc.id.clone() }
+                    for b in std.bytes.of_str(format_anthropic_content_block_start_tool_use(blk, tid, tc.name)) { out.push(b) }
+                    for b in std.bytes.of_str(format_anthropic_input_json_delta(blk, tc.arguments_json)) { out.push(b) }
+                    for b in std.bytes.of_str(format_anthropic_content_block_stop(blk)) { out.push(b) }
+                    blk += 1u32
+                    emitted_any_blk = true
+                }
             }
-            for tc in turn.tool_calls {
-                let tid = "toolu_${state.total_requests}_${blk}"
-                for b in std.bytes.of_str(format_anthropic_content_block_start_tool_use(blk, tid, tc.name)) { out.push(b) }
-                for b in std.bytes.of_str(format_anthropic_input_json_delta(blk, tc.arguments_json)) { out.push(b) }
+            if think_open {
+                for b in std.bytes.of_str(format_anthropic_content_block_stop(think_blk)) { out.push(b) }
+            }
+            if text_open {
+                for b in std.bytes.of_str(format_anthropic_content_block_stop(text_blk)) { out.push(b) }
+            }
+            if !emitted_any_blk && turn.tool_calls.is_empty() {
+                for b in std.bytes.of_str(format_anthropic_content_block_start_text(blk)) { out.push(b) }
                 for b in std.bytes.of_str(format_anthropic_content_block_stop(blk)) { out.push(b) }
-                blk += 1u32
             }
             for b in std.bytes.of_str(format_anthropic_message_delta(stop_reason, turn.completion_tokens)) { out.push(b) }
             for b in std.bytes.of_str(format_anthropic_message_stop()) { out.push(b) }
@@ -2873,29 +3732,32 @@ priv fn handle_ollama_chat(
         }
         if stream {
             let wire = ""
-            for rc in turn.reasoning_chunks {
-                wire.push(format_ollama_chat_ndjson(OllamaChatLine {
-                    model: model.clone(),
-                    created_at: "2026-12-31T00:00:00Z",
-                    content: "",
-                    thinking: rc.clone(),
-                    done: false,
-                }))
-            }
-            for vc in turn.visible_chunks {
-                wire.push(format_ollama_chat_ndjson(OllamaChatLine {
-                    model: model.clone(),
-                    created_at: "2026-12-31T00:00:00Z",
-                    content: vc.clone(),
-                    thinking: "",
-                    done: false,
-                }))
+            for ev in turn.events {
+                if !ev.reasoning_delta.is_empty() {
+                    wire.push(format_ollama_chat_ndjson(OllamaChatLine {
+                        model: model.clone(),
+                        created_at: "2026-12-31T00:00:00Z",
+                        content: "",
+                        thinking: ev.reasoning_delta.clone(),
+                        done: false,
+                    }))
+                }
+                if !ev.visible_delta.is_empty() {
+                    wire.push(format_ollama_chat_ndjson(OllamaChatLine {
+                        model: model.clone(),
+                        created_at: "2026-12-31T00:00:00Z",
+                        content: ev.visible_delta.clone(),
+                        thinking: "",
+                        done: false,
+                    }))
+                }
             }
             wire.push(format_ollama_chat_ndjson(OllamaChatLine {
                 model: model,
                 created_at: "2026-12-31T00:00:00Z",
                 content: "",
                 thinking: "",
+                tool_calls: turn.tool_calls,
                 done: true,
                 done_reason: turn.finish_reason,
                 timing: timing,
@@ -2907,6 +3769,7 @@ priv fn handle_ollama_chat(
             created_at: "2026-12-31T00:00:00Z",
             content: turn.visible_text,
             thinking: turn.reasoning_text,
+            tool_calls: turn.tool_calls,
             done: true,
             done_reason: turn.finish_reason,
             timing: timing,
@@ -3489,6 +4352,108 @@ priv fn service_bridge_cmd(cmd: LiveEngineCmd) -> LiveEngineReply needs { LiveIn
     }
 }
 
+priv fn handle_apply_chat_template_rich(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    if req.body.is_empty() {
+        return error_door_response(.OpenAi, .InvalidRequest { param: "body", message: "request body is empty" })
+    }
+    let cur = std.json.Cursor.new(req.body)
+    if (cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return error_door_response(.OpenAi, .InvalidRequest { param: "body", message: "invalid JSON body" })
+    }
+    let model = cur.str_or("model", state.config.model_id) catch { std.json.Bad { .. } => state.config.model_id.clone() }
+    let add_gen = cur.bool_or("add_generation_prompt", true) catch { std.json.Bad { .. } => true }
+    let enable_think = cur.bool_or("enable_thinking", true) catch { std.json.Bad { .. } => true }
+    if extract_chat_template_kwargs_enable_thinking(cur) is .Some(ctk_think) {
+        enable_think = ctk_think
+    }
+    let effort_str = cur.str_or("reasoning_effort", "medium") catch { std.json.Bad { .. } => "medium" }
+    let effort: ReasoningEffort = match std.text.ascii_lower_str(effort_str.trim()) {
+        "none" | "off" => .None,
+        "low" | "minimal" => .Low,
+        "high" => .High,
+        "xhigh" | "max" => .XHigh,
+        _ => .Medium,
+    }
+    let declared_tools: Vec<str> = []
+    let tool_defs: Vec<ToolDefSpec> = []
+    let tool_schemas: Vec<ToolSchemaDef> = []
+    if (cur.opt_field("tools") catch { std.json.Bad { .. } => .None }) is .Some(tarr) {
+        let _ = parse_declared_tools_array(tarr, mut declared_tools, mut tool_defs, mut tool_schemas)
+    }
+    let messages: Vec<ChatMessage> = []
+    let prompt_acc = ""
+    if (cur.opt_field("messages") catch { std.json.Bad { .. } => .None }) is .Some(mc) {
+        if (mc.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+            let it = mc
+            while true {
+                let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                append_parsed_chat_message_from_cursor(el, mut messages, mut prompt_acc, " ")
+            }
+        }
+    }
+    if messages.is_empty() {
+        return error_door_response(.OpenAi, .InvalidRequest { param: "messages", message: "messages array must not be empty" })
+    }
+    link_missing_tool_response_names(mut messages)
+    let fam = detect_chat_template_family(state.config.model_arch, model)
+    let eff_think = enable_think && effort != .None
+    let render_msgs = if fam == .Gemma34 {
+        strip_gemma4_history_thoughts_in_messages(messages)
+    } else {
+        messages
+    }
+    let r = state.render_memo.render_incremental(fam, render_msgs, tool_defs, ChatRenderOptions {
+        add_generation_prompt: add_gen,
+        enable_thinking: eff_think,
+        reasoning_effort: if eff_think { effort } else { .None },
+        utility_task: false,
+        drop_thinking_with_context_count: 1u32,
+    })
+    let rendered = r.prompt.clone()
+    let prefix_hex = r.prefix_sha256_hex.clone()
+    if add_gen && !eff_think {
+        let nt_syn = resolve_reasoning_syntax_with_stamp(
+            state.config.reasoning_parser_stamp,
+            state.config.model_arch,
+            model,
+        )
+        let with_pf = apply_no_think_assistant_prefill(rendered, nt_syn)
+        if with_pf.len() != rendered.len() {
+            rendered = with_pf
+            prefix_hex = sha256_hex_raw(std.bytes.of_str(rendered))
+        }
+    }
+    let tok_ids: Vec<i32> = if !state.tokenizers.is_empty() {
+        let ids = state.tokenizers[0].encode(rendered)
+        if state.tokenizers[0].add_bos_token {
+            if state.tokenizers[0].bos_id is .Some(bid) {
+                if ids.is_empty() || ids[0] != bid {
+                    let pfx: Vec<i32> = [bid]
+                    for id in ids { pfx.push(id) }
+                    pfx
+                } else {
+                    ids
+                }
+            } else {
+                ids
+            }
+        } else {
+            ids
+        }
+    } else {
+        encode_bytes_fallback_ids(rendered)
+    }
+    let body = "{\"prompt\":${std.json.encode(rendered)},\"prefix_sha256\":${std.json.encode(prefix_hex)},\"token_count\":${tok_ids.len()},\"tokens\":["
+    let i: u64 = 0u64
+    while i < tok_ids.len() {
+        if i > 0u64 { body.push(",") }
+        body.push("${tok_ids[i]}")
+        i += 1u64
+    }
+    body.push("]}")
+    json_response(200u16, body)
+}
+
 priv fn is_multipart_request(req: HttpRequest) -> bool {
     if req.header("content-type") is .Some(ct) {
         return std.text.ascii_lower_str(ct).contains("multipart/")
@@ -3554,7 +4519,7 @@ pub fn dispatch_http_request_full(
         (.Get, "/metrics") => handle_metrics(state),
         (.Post, "/tokenize") => handle_tokenize(state, req),
         (.Post, "/detokenize") => handle_detokenize(state, req),
-        (.Post, "/v1/chat/apply-template") => handle_apply_chat_template(mut state, req),
+        (.Post, "/v1/chat/apply-template") => handle_apply_chat_template_rich(mut state, req),
 
         // Model Lifecycle & Catalog
         (.Get, "/v1/models") => handle_models_list(state),
@@ -3922,7 +4887,22 @@ priv fn try_stream_live_tcp_request(
     let has_tok = !state.tokenizers.is_empty()
     let prompt_ids: Vec<i32> = if has_tok {
         let ids = state.tokenizers[0].encode(rendered_prompt)
-        if ids.is_empty() { [1i32] } else { ids }
+        let base_ids: Vec<i32> = if ids.is_empty() { [1i32] } else { ids }
+        if state.tokenizers[0].add_bos_token {
+            if state.tokenizers[0].bos_id is .Some(bid) {
+                if base_ids[0] != bid {
+                    let prefixed: Vec<i32> = [bid]
+                    for id in base_ids { prefixed.push(id) }
+                    prefixed
+                } else {
+                    base_ids
+                }
+            } else {
+                base_ids
+            }
+        } else {
+            base_ids
+        }
     } else {
         encode_bytes_fallback_ids(rendered_prompt)
     }
@@ -3992,12 +4972,16 @@ priv fn try_stream_live_tcp_request(
     let msg_id = "msg_${seq_num}"
     let rs = ResponsesStreamState.new(resp_id, model)
     let resp_msg_opened = false
-    let resp_item_id = "msg_${seq_num}"
+    let resp_out_idx: u32 = 0u32
+    let resp_msg_out_idx: u32 = 0u32
+    let resp_item_id = "msg_${seq_num}_0"
+    let resp_cur_msg_text = ""
     let anth_think_open = false
     let anth_text_open = false
     let anth_blk_idx: u32 = 0u32
     let anth_think_blk: u32 = 0u32
     let anth_text_blk: u32 = 0u32
+    let streamed_tool_idx: u32 = 0u32
 
     // Send initial door opening event right after headers!
     if !disconnected {
@@ -4026,18 +5010,40 @@ priv fn try_stream_live_tcp_request(
         }
     }
 
+    let resolved_stops = resolve_live_turn_stops(state, parsed.stop_sequences, model)
     let syntax = resolve_server_reasoning_syntax(state.config.reasoning_parser_stamp, state.config.model_arch, model)
     let eff_think = parsed.enable_thinking && parsed.reasoning_effort != .None
-    let think_mode: ThinkingMode = if eff_think { .Enabled } else { .Disabled }
+    let think_mode: ThinkingMode = if !eff_think {
+        .Disabled
+    } else if parsed.adaptive_thinking {
+        .Adaptive
+    } else {
+        .Enabled
+    }
+    let eff_max_tokens: u32 = if parsed.adaptive_thinking && eff_think {
+        let rem_ctx = if state.config.max_context > prompt_tokens {
+            state.config.max_context - prompt_tokens
+        } else {
+            parsed.max_tokens
+        }
+        plan_classifier_thinking_headroom(parsed.max_tokens, .Auto, 128u32, rem_ctx).effective_max_tokens
+    } else {
+        parsed.max_tokens
+    }
     let pipe = StreamingTurnPipeline.new(
         syntax,
         if eff_think { parsed.reasoning_effort } else { .None },
         think_mode,
-        parsed.max_tokens,
+        eff_max_tokens,
         rendered_prompt,
-        parsed.stop_sequences,
+        resolved_stops.stop_strings,
         parsed.parallel_tool_calls,
     )
+    if !parsed.declared_tools.is_empty() {
+        pipe.tools.set_tool_schemas(parsed.tool_schemas)
+        pipe.tools.set_allowed_tool_names(parsed.declared_tools)
+    }
+    pipe.tools.set_strip_only(parsed.tool_choice_mode == "none")
     let rep_det = RepetitionLoopDetector.new()
 
     let vis_text = ""
@@ -4046,7 +5052,6 @@ priv fn try_stream_live_tcp_request(
     let decode_us_total: f64 = 0.0
     let stopped_early = false
     let matched_stop = false
-    let eos_id: Option<i32> = if has_tok { state.tokenizers[0].eos_id } else { .None }
     let sdec_opt: Vec<TokenizerStreamDecoder> = []
     if has_tok {
         sdec_opt.push(TokenizerStreamDecoder.for_tokenizer(state.tokenizers[0]))
@@ -4055,7 +5060,6 @@ priv fn try_stream_live_tcp_request(
     let chat_id_b: [u8] = chat_id
     let cmpl_id_b: [u8] = cmpl_id
     let mod_b: [u8] = model
-    let resp_item_b: [u8] = resp_item_id
 
     if !disconnected && req.path == "/v1/completions" && parsed.echo && !parsed.prompt_text.is_empty() {
         let ep_b: [u8] = parsed.prompt_text
@@ -4067,44 +5071,84 @@ priv fn try_stream_live_tcp_request(
     let pending_events: Vec<TurnStreamEvent> = []
 
     let last_tok = pf.first_token
-    let is_first_eos = match eos_id {
-        .Some(eid) => last_tok == eid,
-        .None => false,
-    }
-    if !disconnected && !is_first_eos && parsed.max_tokens > 0u32 {
+    let is_first_eos = resolved_stops.eos_token_ids.contains(last_tok)
+    if !disconnected && !is_first_eos && eff_max_tokens > 0u32 {
         let rep0 = rep_det.observe_token(last_tok, current_repetition_context(pipe))
         if rep0.action == .StopRepetitionLoop {
             stopped_early = true
         } else {
             emitted_tokens += 1u32
             let piece = if has_tok {
-                sdec_opt[0].decode_stream_delta(state.tokenizers[0], last_tok, true)
+                decode_live_stream_piece(mut sdec_opt[0], state.tokenizers[0], last_tok)
             } else {
                 decode_fallback_token_str(last_tok)
             }
             if !piece.is_empty() {
-                let ev = pipe.feed(piece)
+                let ev = sanitize_post_parse_turn_event(pipe.feed(piece))
                 if ev.stopped_by_sequence {
                     stopped_early = true
-                    matched_stop = true
+                    if parsed.stop_sequences.contains(ev.matched_stop) {
+                        matched_stop = true
+                    }
                 }
                 pending_events.push(ev)
             }
             if !stopped_early && rep0.action == .EmitThinkRecoveryCloser {
                 let closer = reasoning_delimiters(syntax).1
                 if !closer.is_empty() {
-                    pending_events.push(pipe.feed(closer))
+                    if has_tok {
+                        let pre_tail = sdec_opt[0].flush(state.tokenizers[0])
+                        if !pre_tail.is_empty() {
+                            pending_events.push(sanitize_post_parse_turn_event(pipe.feed(pre_tail)))
+                        }
+                    }
+                    pending_events.push(sanitize_post_parse_turn_event(pipe.feed(closer)))
+                    if has_tok {
+                        let closer_ids = state.tokenizers[0].encode(closer)
+                        if !closer_ids.is_empty() {
+                            let pf_rec = match on_engine(.Prefill {
+                                engine_handle: state.engine_handle,
+                                session_id: session_id,
+                                prompt_ids: closer_ids.view_of().to_vec(),
+                            }) {
+                                .Prefill { res } => res,
+                                _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
+                            }
+                            if pf_rec.ok && pf_rec.first_token >= 0i32 {
+                                if resolved_stops.eos_token_ids.contains(pf_rec.first_token) {
+                                    stopped_early = true
+                                } else if emitted_tokens < eff_max_tokens {
+                                    let _ = rep_det.observe_token(pf_rec.first_token, current_repetition_context(pipe))
+                                    last_tok = pf_rec.first_token
+                                    emitted_tokens += 1u32
+                                    let p_rec = decode_live_stream_piece(mut sdec_opt[0], state.tokenizers[0], last_tok)
+                                    if !p_rec.is_empty() {
+                                        let ev_r = sanitize_post_parse_turn_event(pipe.feed(p_rec))
+                                        if ev_r.stopped_by_sequence {
+                                            stopped_early = true
+                                            if parsed.stop_sequences.contains(ev_r.matched_stop) {
+                                                matched_stop = true
+                                            }
+                                        }
+                                        pending_events.push(ev_r)
+                                    }
+                                }
+                            } else {
+                                last_tok = closer_ids[closer_ids.len() - 1u64]
+                            }
+                        }
+                    }
                 }
             }
         }
-    } else if is_first_eos || parsed.max_tokens == 0u32 {
+    } else if is_first_eos || eff_max_tokens == 0u32 {
         stopped_early = true
     }
 
     let step_idx: u64 = 0u64
-    let max_steps = parsed.max_tokens.to_u64() + 1u64
+    let max_steps = eff_max_tokens.to_u64() + 1u64
     while true {
-        // Flush every queued delta chunk immediately over TCP!
+        // Flush every queued delta chunk (reasoning, visible text, AND incremental tool_calls!) immediately over TCP!
         for ev in pending_events {
             if !ev.reasoning_delta.is_empty() && !disconnected {
                 let rd_b: [u8] = ev.reasoning_delta
@@ -4112,7 +5156,13 @@ priv fn try_stream_live_tcp_request(
                     let _ = state.framer.write_openai_reasoning_delta(chat_id_b, mod_b, rd_b)
                     if !try_send_bytes(peer, state.framer.frame_bytes()) { disconnected = true }
                 } else if req.path == "/v1/messages" {
-                    if !anth_think_open {
+                    if anth_text_open {
+                        anth_text_open = false
+                        if !try_send_bytes(peer, std.bytes.of_str(format_anthropic_content_block_stop(anth_text_blk))) {
+                            disconnected = true
+                        }
+                    }
+                    if !disconnected && !anth_think_open {
                         anth_think_blk = anth_blk_idx
                         anth_blk_idx += 1u32
                         anth_think_open = true
@@ -4146,16 +5196,22 @@ priv fn try_stream_live_tcp_request(
                 } else if req.path == "/v1/responses" {
                     if !resp_msg_opened {
                         resp_msg_opened = true
-                        if !try_send_bytes(peer, std.bytes.of_str(rs.emit_output_item_added(ResponsesItemSpec { output_index: 0u32, item_id: resp_item_id.clone(), item_type: "message" })))
-                            || !try_send_bytes(peer, std.bytes.of_str(rs.emit_content_part_added(0u32, 0u32, resp_item_id)))
+                        resp_msg_out_idx = resp_out_idx
+                        resp_out_idx += 1u32
+                        resp_item_id = "msg_${seq_num}_${resp_msg_out_idx}"
+                        resp_cur_msg_text = ""
+                        if !try_send_bytes(peer, std.bytes.of_str(rs.emit_output_item_added(ResponsesItemSpec { output_index: resp_msg_out_idx, item_id: resp_item_id.clone(), item_type: "message" })))
+                            || !try_send_bytes(peer, std.bytes.of_str(rs.emit_content_part_added(resp_msg_out_idx, 0u32, resp_item_id)))
                         {
                             disconnected = true
                         }
                     }
                     if !disconnected {
+                        resp_cur_msg_text.push(ev.visible_delta)
                         let sq = rs.next_sequence_number
                         rs.next_sequence_number += 1u64
-                        let _ = state.framer.write_responses_text_delta(sq, 0u32, 0u32, resp_item_b, vd_b)
+                        let cur_item_b: [u8] = resp_item_id
+                        let _ = state.framer.write_responses_text_delta(sq, resp_msg_out_idx, 0u32, cur_item_b, vd_b)
                         if !try_send_bytes(peer, state.framer.frame_bytes()) { disconnected = true }
                     }
                 } else if req.path == "/v1/messages" {
@@ -4197,18 +5253,68 @@ priv fn try_stream_live_tcp_request(
             }
             for tc in ev.tool_calls {
                 tool_calls.push(ParsedToolCall {
+                    id: tc.id.clone(),
                     name: tc.name.clone(),
                     arguments_json: tc.arguments_json.clone(),
+                    argument_order: tc.argument_order.clone(),
                 })
+                if !disconnected {
+                    if req.path == "/v1/chat/completions" {
+                        let cid = if tc.id.is_empty() { "call_${seq_num}_${streamed_tool_idx}" } else { tc.id.clone() }
+                        let tc_wire = format_openai_tool_call_sse_chunk(chat_id, model, streamed_tool_idx, cid, tc.name, tc.arguments_json)
+                        streamed_tool_idx += 1u32
+                        if !try_send_bytes(peer, std.bytes.of_str(tc_wire)) { disconnected = true }
+                    } else if req.path == "/v1/messages" {
+                        if anth_think_open {
+                            anth_think_open = false
+                            if !try_send_bytes(peer, std.bytes.of_str(format_anthropic_content_block_stop(anth_think_blk))) {
+                                disconnected = true
+                            }
+                        }
+                        if !disconnected && anth_text_open {
+                            anth_text_open = false
+                            if !try_send_bytes(peer, std.bytes.of_str(format_anthropic_content_block_stop(anth_text_blk))) {
+                                disconnected = true
+                            }
+                        }
+                        if !disconnected {
+                            let tid = if tc.id.is_empty() { "toolu_${seq_num}_${anth_blk_idx}" } else { tc.id.clone() }
+                            let blk_wire = format_anthropic_content_block_start_tool_use(anth_blk_idx, tid, tc.name)
+                            blk_wire.push(format_anthropic_input_json_delta(anth_blk_idx, tc.arguments_json))
+                            blk_wire.push(format_anthropic_content_block_stop(anth_blk_idx))
+                            anth_blk_idx += 1u32
+                            if !try_send_bytes(peer, std.bytes.of_str(blk_wire)) { disconnected = true }
+                        }
+                    } else if req.path == "/v1/responses" {
+                        if resp_msg_opened {
+                            resp_msg_opened = false
+                            let close_msg = rs.emit_output_text_done(resp_msg_out_idx, 0u32, resp_item_id, resp_cur_msg_text)
+                            close_msg.push(rs.emit_content_part_done(resp_msg_out_idx, 0u32, resp_item_id, resp_cur_msg_text))
+                            close_msg.push(rs.emit_output_item_done(ResponsesItemSpec { output_index: resp_msg_out_idx, item_id: resp_item_id.clone(), item_type: "message", status: "completed", final_payload: resp_cur_msg_text.clone() }))
+                            resp_cur_msg_text = ""
+                            if !try_send_bytes(peer, std.bytes.of_str(close_msg)) { disconnected = true }
+                        }
+                        if !disconnected {
+                            let fc_idx = resp_out_idx
+                            resp_out_idx += 1u32
+                            let cid = if tc.id.is_empty() { "call_${seq_num}_${fc_idx}" } else { tc.id.clone() }
+                            let fid = "fc_${seq_num}_${fc_idx}"
+                            let fc_wire = rs.emit_output_item_added(ResponsesItemSpec { output_index: fc_idx, item_id: fid.clone(), item_type: "function_call", name: tc.name.clone(), call_id: cid.clone() })
+                            fc_wire.push(rs.emit_function_call_args_delta(fc_idx, fid, cid, tc.arguments_json))
+                            fc_wire.push(rs.emit_output_item_done(ResponsesItemSpec { output_index: fc_idx, item_id: fid, item_type: "function_call", name: tc.name.clone(), call_id: cid, status: "completed", final_payload: tc.arguments_json.clone() }))
+                            if !try_send_bytes(peer, std.bytes.of_str(fc_wire)) { disconnected = true }
+                        }
+                    }
+                }
             }
         }
         pending_events.clear()
 
-        if disconnected || stopped_early || emitted_tokens >= parsed.max_tokens || step_idx >= max_steps {
+        if disconnected || stopped_early || emitted_tokens >= eff_max_tokens || step_idx >= max_steps {
             break
         }
 
-        let rem = parsed.max_tokens - emitted_tokens
+        let rem = eff_max_tokens - emitted_tokens
         let burst_cap = if rem < LIVE_SPECDEC_MAX_BURST_TOKENS { rem } else { LIVE_SPECDEC_MAX_BURST_TOKENS }
         let dec = match on_engine(.Decode {
             engine_handle: state.engine_handle,
@@ -4246,11 +5352,9 @@ priv fn try_stream_live_tcp_request(
         }
 
         for tok_id in dec.tokens {
-            if eos_id is .Some(eid) {
-                if tok_id == eid {
-                    stopped_early = true
-                    break
-                }
+            if resolved_stops.eos_token_ids.contains(tok_id) {
+                stopped_early = true
+                break
             }
             let rep_r = rep_det.observe_token(tok_id, current_repetition_context(pipe))
             if rep_r.action == .StopRepetitionLoop {
@@ -4260,25 +5364,70 @@ priv fn try_stream_live_tcp_request(
             last_tok = tok_id
             emitted_tokens += 1u32
             let piece = if has_tok {
-                sdec_opt[0].decode_stream_delta(state.tokenizers[0], tok_id, true)
+                decode_live_stream_piece(mut sdec_opt[0], state.tokenizers[0], tok_id)
             } else {
                 decode_fallback_token_str(tok_id)
             }
             if !piece.is_empty() {
-                let ev = pipe.feed(piece)
+                let ev = sanitize_post_parse_turn_event(pipe.feed(piece))
                 if ev.stopped_by_sequence {
                     stopped_early = true
-                    matched_stop = true
+                    if parsed.stop_sequences.contains(ev.matched_stop) {
+                        matched_stop = true
+                    }
                 }
                 pending_events.push(ev)
             }
             if !stopped_early && rep_r.action == .EmitThinkRecoveryCloser {
                 let closer = reasoning_delimiters(syntax).1
                 if !closer.is_empty() {
-                    pending_events.push(pipe.feed(closer))
+                    if has_tok {
+                        let pre_tail = sdec_opt[0].flush(state.tokenizers[0])
+                        if !pre_tail.is_empty() {
+                            pending_events.push(sanitize_post_parse_turn_event(pipe.feed(pre_tail)))
+                        }
+                    }
+                    pending_events.push(sanitize_post_parse_turn_event(pipe.feed(closer)))
+                    if has_tok {
+                        let closer_ids = state.tokenizers[0].encode(closer)
+                        if !closer_ids.is_empty() {
+                            let pf_rec = match on_engine(.Prefill {
+                                engine_handle: state.engine_handle,
+                                session_id: session_id,
+                                prompt_ids: closer_ids.view_of().to_vec(),
+                            }) {
+                                .Prefill { res } => res,
+                                _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
+                            }
+                            if pf_rec.ok && pf_rec.first_token >= 0i32 {
+                                if resolved_stops.eos_token_ids.contains(pf_rec.first_token) {
+                                    stopped_early = true
+                                } else if emitted_tokens < eff_max_tokens {
+                                    let _ = rep_det.observe_token(pf_rec.first_token, current_repetition_context(pipe))
+                                    last_tok = pf_rec.first_token
+                                    emitted_tokens += 1u32
+                                    let p_rec = decode_live_stream_piece(mut sdec_opt[0], state.tokenizers[0], last_tok)
+                                    if !p_rec.is_empty() {
+                                        let ev_r = sanitize_post_parse_turn_event(pipe.feed(p_rec))
+                                        if ev_r.stopped_by_sequence {
+                                            stopped_early = true
+                                            if parsed.stop_sequences.contains(ev_r.matched_stop) {
+                                                matched_stop = true
+                                            }
+                                        }
+                                        pending_events.push(ev_r)
+                                    }
+                                }
+                            } else {
+                                last_tok = closer_ids[closer_ids.len() - 1u64]
+                            }
+                        }
+                    }
+                    // Discard any remaining stale pre-recovery speculative tokens in `dec.tokens`!
+                    break
                 }
             }
-            if stopped_early || emitted_tokens >= parsed.max_tokens {
+            if stopped_early || emitted_tokens >= eff_max_tokens {
                 break
             }
         }
@@ -4293,18 +5442,29 @@ priv fn try_stream_live_tcp_request(
         return true
     }
 
-    // Flush detokenizer + pipeline tails
+    // Flush detokenizer + pipeline tails (wiring `finish_with_stop_reason` + stop-string completion!)
     let tail_events: Vec<TurnStreamEvent> = []
     if has_tok {
         let tail = sdec_opt[0].flush(state.tokenizers[0])
         if !tail.is_empty() {
-            let ev_t = pipe.feed(tail)
-            if ev_t.stopped_by_sequence { matched_stop = true }
+            let ev_t = sanitize_post_parse_turn_event(pipe.feed(tail))
+            if ev_t.stopped_by_sequence {
+                stopped_early = true
+                if parsed.stop_sequences.contains(ev_t.matched_stop) {
+                    matched_stop = true
+                }
+            }
             tail_events.push(ev_t)
         }
     }
-    let fin_ev = pipe.finish()
-    if fin_ev.stopped_by_sequence { matched_stop = true }
+    let pre_fin_reason = if emitted_tokens >= eff_max_tokens && !stopped_early { "length" } else { "stop" }
+    let fin_ev = sanitize_post_parse_turn_event(pipe.finish_with_stop_reason(pre_fin_reason))
+    if fin_ev.stopped_by_sequence {
+        stopped_early = true
+        if parsed.stop_sequences.contains(fin_ev.matched_stop) {
+            matched_stop = true
+        }
+    }
     tail_events.push(fin_ev)
 
     for ev in tail_events {
@@ -4313,9 +5473,33 @@ priv fn try_stream_live_tcp_request(
             if req.path == "/v1/chat/completions" {
                 let _ = state.framer.write_openai_reasoning_delta(chat_id_b, mod_b, rd_b)
                 if !try_send_bytes(peer, state.framer.frame_bytes()) { disconnected = true }
-            } else if req.path == "/v1/messages" && anth_think_open {
-                let _ = state.framer.write_anthropic_thinking_delta(anth_think_blk, rd_b)
-                if !try_send_bytes(peer, state.framer.frame_bytes()) { disconnected = true }
+            } else if req.path == "/v1/messages" {
+                if anth_text_open {
+                    anth_text_open = false
+                    if !try_send_bytes(peer, std.bytes.of_str(format_anthropic_content_block_stop(anth_text_blk))) {
+                        disconnected = true
+                    }
+                }
+                if !disconnected && !anth_think_open {
+                    anth_think_blk = anth_blk_idx
+                    anth_blk_idx += 1u32
+                    anth_think_open = true
+                    if !try_send_bytes(peer, std.bytes.of_str(format_anthropic_content_block_start_thinking(anth_think_blk))) {
+                        disconnected = true
+                    }
+                }
+                if !disconnected {
+                    let _ = state.framer.write_anthropic_thinking_delta(anth_think_blk, rd_b)
+                    if !try_send_bytes(peer, state.framer.frame_bytes()) { disconnected = true }
+                }
+            } else if req.path == "/api/chat" {
+                let ln = format_ollama_chat_ndjson(OllamaChatLine {
+                    model: model.clone(),
+                    created_at: "2026-12-31T00:00:00Z",
+                    thinking: ev.reasoning_delta.clone(),
+                    done: false,
+                })
+                if !try_send_bytes(peer, std.bytes.of_str(ln)) { disconnected = true }
             }
         }
         if !ev.visible_delta.is_empty() && !disconnected {
@@ -4330,12 +5514,18 @@ priv fn try_stream_live_tcp_request(
             } else if req.path == "/v1/responses" {
                 if !resp_msg_opened {
                     resp_msg_opened = true
-                    let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_output_item_added(ResponsesItemSpec { output_index: 0u32, item_id: resp_item_id.clone(), item_type: "message" })))
-                    let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_content_part_added(0u32, 0u32, resp_item_id)))
+                    resp_msg_out_idx = resp_out_idx
+                    resp_out_idx += 1u32
+                    resp_item_id = "msg_${seq_num}_${resp_msg_out_idx}"
+                    resp_cur_msg_text = ""
+                    let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_output_item_added(ResponsesItemSpec { output_index: resp_msg_out_idx, item_id: resp_item_id.clone(), item_type: "message" })))
+                    let _ = try_send_bytes(peer, std.bytes.of_str(rs.emit_content_part_added(resp_msg_out_idx, 0u32, resp_item_id)))
                 }
+                resp_cur_msg_text.push(ev.visible_delta)
                 let sq = rs.next_sequence_number
                 rs.next_sequence_number += 1u64
-                let _ = state.framer.write_responses_text_delta(sq, 0u32, 0u32, resp_item_b, vd_b)
+                let cur_item_b: [u8] = resp_item_id
+                let _ = state.framer.write_responses_text_delta(sq, resp_msg_out_idx, 0u32, cur_item_b, vd_b)
                 if !try_send_bytes(peer, state.framer.frame_bytes()) { disconnected = true }
             } else if req.path == "/v1/messages" {
                 if anth_think_open {
@@ -4359,11 +5549,64 @@ priv fn try_stream_live_tcp_request(
             }
         }
         for tc in ev.tool_calls {
-            tool_calls.push(ParsedToolCall { name: tc.name.clone(), arguments_json: tc.arguments_json.clone() })
+            tool_calls.push(ParsedToolCall {
+                id: tc.id.clone(),
+                name: tc.name.clone(),
+                arguments_json: tc.arguments_json.clone(),
+                argument_order: tc.argument_order.clone(),
+            })
+            if !disconnected {
+                if req.path == "/v1/chat/completions" {
+                    let cid = if tc.id.is_empty() { "call_${seq_num}_${streamed_tool_idx}" } else { tc.id.clone() }
+                    let tc_wire = format_openai_tool_call_sse_chunk(chat_id, model, streamed_tool_idx, cid, tc.name, tc.arguments_json)
+                    streamed_tool_idx += 1u32
+                    if !try_send_bytes(peer, std.bytes.of_str(tc_wire)) { disconnected = true }
+                } else if req.path == "/v1/messages" {
+                    if anth_think_open {
+                        anth_think_open = false
+                        if !try_send_bytes(peer, std.bytes.of_str(format_anthropic_content_block_stop(anth_think_blk))) {
+                            disconnected = true
+                        }
+                    }
+                    if !disconnected && anth_text_open {
+                        anth_text_open = false
+                        if !try_send_bytes(peer, std.bytes.of_str(format_anthropic_content_block_stop(anth_text_blk))) {
+                            disconnected = true
+                        }
+                    }
+                    if !disconnected {
+                        let tid = if tc.id.is_empty() { "toolu_${seq_num}_${anth_blk_idx}" } else { tc.id.clone() }
+                        let blk_wire = format_anthropic_content_block_start_tool_use(anth_blk_idx, tid, tc.name)
+                        blk_wire.push(format_anthropic_input_json_delta(anth_blk_idx, tc.arguments_json))
+                        blk_wire.push(format_anthropic_content_block_stop(anth_blk_idx))
+                        anth_blk_idx += 1u32
+                        if !try_send_bytes(peer, std.bytes.of_str(blk_wire)) { disconnected = true }
+                    }
+                } else if req.path == "/v1/responses" {
+                    if resp_msg_opened {
+                        resp_msg_opened = false
+                        let close_msg = rs.emit_output_text_done(resp_msg_out_idx, 0u32, resp_item_id, resp_cur_msg_text)
+                        close_msg.push(rs.emit_content_part_done(resp_msg_out_idx, 0u32, resp_item_id, resp_cur_msg_text))
+                        close_msg.push(rs.emit_output_item_done(ResponsesItemSpec { output_index: resp_msg_out_idx, item_id: resp_item_id.clone(), item_type: "message", status: "completed", final_payload: resp_cur_msg_text.clone() }))
+                        resp_cur_msg_text = ""
+                        if !try_send_bytes(peer, std.bytes.of_str(close_msg)) { disconnected = true }
+                    }
+                    if !disconnected {
+                        let fc_idx = resp_out_idx
+                        resp_out_idx += 1u32
+                        let cid = if tc.id.is_empty() { "call_${seq_num}_${fc_idx}" } else { tc.id.clone() }
+                        let fid = "fc_${seq_num}_${fc_idx}"
+                        let fc_wire = rs.emit_output_item_added(ResponsesItemSpec { output_index: fc_idx, item_id: fid.clone(), item_type: "function_call", name: tc.name.clone(), call_id: cid.clone() })
+                        fc_wire.push(rs.emit_function_call_args_delta(fc_idx, fid, cid, tc.arguments_json))
+                        fc_wire.push(rs.emit_output_item_done(ResponsesItemSpec { output_index: fc_idx, item_id: fid, item_type: "function_call", name: tc.name.clone(), call_id: cid, status: "completed", final_payload: tc.arguments_json.clone() }))
+                        if !try_send_bytes(peer, std.bytes.of_str(fc_wire)) { disconnected = true }
+                    }
+                }
+            }
         }
     }
 
-    let hit_max = emitted_tokens >= parsed.max_tokens && !stopped_early
+    let hit_max = emitted_tokens >= eff_max_tokens && !stopped_early
     let finish_reason = if !tool_calls.is_empty() {
         "tool_calls"
     } else if hit_max {
@@ -4376,12 +5619,6 @@ priv fn try_stream_live_tcp_request(
     if !disconnected {
         let tail_wire = std.bytes.Bytes.with_capacity(512u64)
         if req.path == "/v1/chat/completions" {
-            let tci: u32 = 0u32
-            for tc in tool_calls {
-                let tc_wire = format_openai_tool_call_sse_chunk(chat_id, model, tci, "call_${seq_num}_${tci}", tc.name, tc.arguments_json)
-                tail_wire.push_str(tc_wire)
-                tci += 1u32
-            }
             tail_wire.push_str(format_openai_sse_chunk(build_openai_finish_chunk(chat_id, model, finish_reason)))
             if parsed.include_usage {
                 tail_wire.push_str(format_openai_usage_sse_chunk(chat_id, model, prompt_tokens, emitted_tokens, pipe.reasoning.reasoning_tokens_emitted, cached_tokens))
@@ -4400,9 +5637,9 @@ priv fn try_stream_live_tcp_request(
             tail_wire.push_str(openai_sse_done())
         } else if req.path == "/v1/responses" {
             if resp_msg_opened {
-                tail_wire.push_str(rs.emit_output_text_done(0u32, 0u32, resp_item_id, vis_text))
-                tail_wire.push_str(rs.emit_content_part_done(0u32, 0u32, resp_item_id, vis_text))
-                tail_wire.push_str(rs.emit_output_item_done(ResponsesItemSpec { output_index: 0u32, item_id: resp_item_id.clone(), item_type: "message", status: "completed", final_payload: vis_text.clone() }))
+                tail_wire.push_str(rs.emit_output_text_done(resp_msg_out_idx, 0u32, resp_item_id, resp_cur_msg_text))
+                tail_wire.push_str(rs.emit_content_part_done(resp_msg_out_idx, 0u32, resp_item_id, resp_cur_msg_text))
+                tail_wire.push_str(rs.emit_output_item_done(ResponsesItemSpec { output_index: resp_msg_out_idx, item_id: resp_item_id.clone(), item_type: "message", status: "completed", final_payload: resp_cur_msg_text.clone() }))
             }
             let usage = OpenAiUsage { prompt_tokens: prompt_tokens, completion_tokens: emitted_tokens, total_tokens: prompt_tokens + emitted_tokens }
             tail_wire.push_str(rs.emit_completed(usage))
@@ -4427,13 +5664,6 @@ priv fn try_stream_live_tcp_request(
             if anth_text_open {
                 tail_wire.push_str(format_anthropic_content_block_stop(anth_text_blk))
             }
-            for tc in tool_calls {
-                let tid = "toolu_${seq_num}_${anth_blk_idx}"
-                tail_wire.push_str(format_anthropic_content_block_start_tool_use(anth_blk_idx, tid, tc.name))
-                tail_wire.push_str(format_anthropic_input_json_delta(anth_blk_idx, tc.arguments_json))
-                tail_wire.push_str(format_anthropic_content_block_stop(anth_blk_idx))
-                anth_blk_idx += 1u32
-            }
             let stop_reason = resolve_anthropic_stop_reason(AnthropicStopOutcome {
                 saw_tool_use: !tool_calls.is_empty(),
                 hit_max_tokens: hit_max,
@@ -4447,6 +5677,7 @@ priv fn try_stream_live_tcp_request(
             tail_wire.push_str(format_ollama_chat_ndjson(OllamaChatLine {
                 model: model.clone(),
                 created_at: "2026-12-31T00:00:00Z",
+                tool_calls: tool_calls.clone(),
                 done: true,
                 done_reason: finish_reason,
                 timing: OllamaTimingNs { total_duration: p_ns + d_ns, load_duration: 0u64, prompt_eval_count: prompt_tokens, prompt_eval_duration: p_ns, eval_count: emitted_tokens, eval_duration: d_ns },

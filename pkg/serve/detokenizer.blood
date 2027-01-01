@@ -492,6 +492,7 @@ priv fn flush_held_scalars_to_str(mut held: Vec<u32>, mut out: str) {
 ///   and high surrogates (`0xD800..=0xDBFF`), with clean `flush()` at EOS / token-cap.
 pub struct IncrementalByteLevelState {
     pub pending_bytes: Vec<u8>,
+    pub pending_hex_prefix: Vec<u8>,
     pub held_scalars: Vec<u32>,
     pub ri_odd: bool,
     pub invalid_sequences_replaced: u64,
@@ -501,6 +502,7 @@ pub struct IncrementalByteLevelState {
 pub fn IncrementalByteLevelState.new() -> IncrementalByteLevelState {
     IncrementalByteLevelState {
         pending_bytes: Vec.with_capacity(16),
+        pending_hex_prefix: Vec.with_capacity(8),
         held_scalars: Vec.with_capacity(16),
         ri_odd: false,
         invalid_sequences_replaced: 0u64,
@@ -953,8 +955,111 @@ pub fn IncrementalByteLevelState.feed_piece(
     }
 }
 
-/// Flush all incomplete trailing bytes (as `U+FFFD`) and any held 1-grapheme tail at EOS / token-cap.
+priv fn detok_hex_nibble(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i32() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i32() }
+    -1i32
+}
+
+/// Parse a 6-byte `<0xHH>` byte-fallback escape at `raw[pos..pos+6]`.
+@inline
+pub fn parse_hex_byte_fallback_at(raw: [u8], pos: u64) -> Option<u8> {
+    if pos + 6u64 > raw.len() {
+        return .None
+    }
+    if raw[pos] != 60u8 || raw[pos + 1u64] != 48u8 || (raw[pos + 2u64] != 120u8 && raw[pos + 2u64] != 88u8) || raw[pos + 5u64] != 62u8 {
+        return .None
+    }
+    let hi = detok_hex_nibble(raw[pos + 3u64])
+    let lo = detok_hex_nibble(raw[pos + 4u64])
+    if hi < 0i32 || lo < 0i32 {
+        return .None
+    }
+    .Some(((hi << 4i32) | lo).to_u8())
+}
+
+/// Length `1..=5` of a trailing partial `<0xHH>` prefix sitting at the end of `raw` (`0` if none).
+@inline
+pub fn trailing_partial_hex_byte_fallback_len(raw: [u8]) -> u64 {
+    let n = raw.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let max_l = if n < 5u64 { n } else { 5u64 }
+    let l = max_l
+    while l > 0u64 {
+        let s = n - l
+        let ok = raw[s] == 60u8
+            && (l < 2u64 || raw[s + 1u64] == 48u8)
+            && (l < 3u64 || raw[s + 2u64] == 120u8 || raw[s + 2u64] == 88u8)
+            && (l < 4u64 || detok_hex_nibble(raw[s + 3u64]) >= 0i32)
+            && (l < 5u64 || detok_hex_nibble(raw[s + 4u64]) >= 0i32)
+        if ok {
+            return l
+        }
+        l -= 1u64
+    }
+    0u64
+}
+
+/// Feed a SentencePiece / ByteFallback piece (handling split `<0x` prefixes and partial multi-byte UTF-8).
+pub fn IncrementalByteLevelState.feed_byte_fallback_piece(
+    mut st: IncrementalByteLevelState,
+    piece: str,
+) -> str {
+    let combined: Vec<u8> = Vec.with_capacity(st.pending_hex_prefix.len() + piece.len())
+    let pi: u64 = 0u64
+    while pi < st.pending_hex_prefix.len() {
+        combined.push(st.pending_hex_prefix[pi])
+        pi += 1u64
+    }
+    st.pending_hex_prefix.clear()
+    let pr: [u8] = piece
+    let qi: u64 = 0u64
+    while qi < pr.len() {
+        combined.push(pr[qi])
+        qi += 1u64
+    }
+
+    let pos: u64 = 0u64
+    let n = combined.len()
+    while pos < n {
+        if parse_hex_byte_fallback_at(combined, pos) is .Some(fb) {
+            st.pending_bytes.push(fb)
+            pos += 6u64
+            continue
+        }
+        if combined[pos] == 60u8 && (n - pos) <= 5u64 {
+            let tail_l = trailing_partial_hex_byte_fallback_len(combined[pos..n])
+            if tail_l == (n - pos) {
+                let ti = pos
+                while ti < n {
+                    st.pending_hex_prefix.push(combined[ti])
+                    ti += 1u64
+                }
+                break
+            }
+        }
+        st.pending_bytes.push(combined[pos])
+        pos += 1u64
+    }
+
+    let out = ""
+    drain_pending_utf8(mut st, false, mut out)
+    out
+}
+
+/// Flush all incomplete trailing `<0x` prefixes, incomplete trailing bytes (as `U+FFFD`), and held grapheme tail.
 pub fn IncrementalByteLevelState.flush(mut st: IncrementalByteLevelState) -> str {
+    if !st.pending_hex_prefix.is_empty() {
+        let hi: u64 = 0u64
+        while hi < st.pending_hex_prefix.len() {
+            st.pending_bytes.push(st.pending_hex_prefix[hi])
+            hi += 1u64
+        }
+        st.pending_hex_prefix.clear()
+    }
     let out = ""
     drain_pending_utf8(mut st, true, mut out)
     if !st.held_scalars.is_empty() {
@@ -1553,6 +1658,7 @@ pub struct ResolvedStopConfig {
     pub eos_token_ids: Vec<i32>,
     pub stop_strings: Vec<str>,
     pub suppressed_harmony_end: bool,
+    pub suppressed_harmony_call: bool = false,
     pub added_dsv4_partial_fallbacks: bool,
 }
 
@@ -1584,20 +1690,27 @@ pub fn resolve_stop_sequences(
         }
     }
 
-    // 1. Check Harmony `<|end|>` suppression condition strictly!
+    // 1. Check Harmony `<|end|>` & `<|call|>` suppression conditions strictly!
     let has_channel = exact_vocab_id("<|channel|>").is_some()
     let has_message = exact_vocab_id("<|message|>").is_some()
     let has_return = exact_vocab_id("<|return|>").is_some()
+    let is_harmony_vocab = has_channel && has_message && has_return
     let end_id_opt = exact_vocab_id("<|end|>")
     let declared_omits_end = match end_id_opt {
         .Some(eid) => !eos_ids.contains(eid),
         .None => true,
     }
-    let suppress_harmony_end = has_channel
-        && has_message
-        && has_return
+    let call_id_opt = exact_vocab_id("<|call|>")
+    let declared_omits_call = match call_id_opt {
+        .Some(cid) => !eos_ids.contains(cid),
+        .None => true,
+    }
+    let suppress_harmony_end = is_harmony_vocab
         && !declared_eos_ids.is_empty()
         && declared_omits_end
+    let suppress_harmony_call = is_harmony_vocab
+        && !declared_eos_ids.is_empty()
+        && declared_omits_call
 
     // 2. Under-declared EOS merge across canonical special turn terminators.
     let standard_eos = [
@@ -1606,6 +1719,7 @@ pub fn resolve_stop_sequences(
         "<|endoftext|>",
         "<|return|>",
         "<|end|>",
+        "<|call|>",
         "<end_of_turn>",
         "<turn|>",
         "</s>",
@@ -1617,11 +1731,14 @@ pub fn resolve_stop_sequences(
         if tok == "<|end|>" && suppress_harmony_end {
             continue
         }
+        if tok == "<|call|>" && suppress_harmony_call {
+            continue
+        }
         if exact_vocab_id(tok) is .Some(tid) {
             if !eos_ids.contains(tid) {
                 eos_ids.push(tid)
             }
-            if !stops.contains(tok) {
+            if !(tok == "<|call|>" && is_harmony_vocab) && !stops.contains(tok) {
                 stops.push(tok.clone())
             }
         }
@@ -1653,6 +1770,7 @@ pub fn resolve_stop_sequences(
         eos_token_ids: eos_ids,
         stop_strings: stops,
         suppressed_harmony_end: suppress_harmony_end,
+        suppressed_harmony_call: suppress_harmony_call,
         added_dsv4_partial_fallbacks: added_dsv4,
     }
 }

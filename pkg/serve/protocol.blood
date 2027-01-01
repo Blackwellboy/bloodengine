@@ -1072,6 +1072,7 @@ pub struct OllamaChatLine {
     pub role: str = "assistant",
     pub content: str = "",
     pub thinking: str = "",
+    pub tool_calls: Vec<ParsedToolCall> = [],
     pub done: bool = false,
     pub done_reason: str = "",
     pub timing: OllamaTimingNs = OllamaTimingNs {},
@@ -1090,6 +1091,28 @@ pub fn format_ollama_chat_ndjson(line: OllamaChatLine) -> str {
     if !line.thinking.is_empty() {
         out.push(",\"thinking\":")
         out.push(std.json.encode(line.thinking))
+    }
+    if !line.tool_calls.is_empty() {
+        out.push(",\"tool_calls\":[")
+        let tci: u64 = 0u64
+        while tci < line.tool_calls.len() {
+            if tci > 0u64 {
+                out.push(",")
+            }
+            let tc = line.tool_calls[tci]
+            out.push("{\"function\":{\"name\":")
+            out.push(std.json.encode(tc.name))
+            out.push(",\"arguments\":")
+            let args_t = tc.arguments_json.trim()
+            if is_json_object_tool_args(args_t) {
+                out.push(args_t)
+            } else {
+                out.push("{}")
+            }
+            out.push("}}")
+            tci += 1u64
+        }
+        out.push("]")
     }
     out.push("},\"done\":")
     out.push(if line.done { "true" } else { "false" })
@@ -1694,6 +1717,36 @@ priv fn validate_strict_wire_schema_node(cur: std.json.Cursor, depth: u32, max_d
             }
             if child_opt is .Some(ccur) {
                 validate_strict_wire_schema_node(ccur, depth + 1u32, max_depth)?
+            }
+        }
+    }
+
+    for defs_key in ["$$defs", "definitions"] {
+        if (cur.opt_field(defs_key) catch { std.json.Bad { .. } => .None }) is .Some(dcur) {
+            if (dcur.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+                let it = dcur
+                while true {
+                    let f_opt = it.next_field() catch { std.json.Bad { .. } => .None }
+                    let .Some(f) = f_opt else { break }
+                    validate_strict_wire_schema_node(f.value, depth + 1u32, max_depth)?
+                }
+            }
+        }
+    }
+    if (cur.opt_field("items") catch { std.json.Bad { .. } => .None }) is .Some(icur) {
+        if (icur.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+            validate_strict_wire_schema_node(icur, depth + 1u32, max_depth)?
+        }
+    }
+    for comb_key in ["allOf", "anyOf", "oneOf"] {
+        if (cur.opt_field(comb_key) catch { std.json.Bad { .. } => .None }) is .Some(acur) {
+            if (acur.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+                let it = acur
+                while true {
+                    let e_opt = it.next_elem() catch { std.json.Bad { .. } => .None }
+                    let .Some(ec) = e_opt else { break }
+                    validate_strict_wire_schema_node(ec, depth + 1u32, max_depth)?
+                }
             }
         }
     }

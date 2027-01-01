@@ -1248,7 +1248,15 @@ pub struct SchemaByteSpan {
     pub byte_len: u32,
 }
 
-/// Flat `@derive(Copy)` compiled JSON Schema node (<= 64B single L1 cache line).
+/// Compact `@derive(Copy)` numeric range constraints stored out-of-line so `SchemaNode` fits in 1 L1 cache line (`<= 64 B`).
+@derive(Copy, Eq, Show)
+pub struct SchemaNumBounds {
+    pub minimum: f64,
+    pub maximum: f64,
+    pub flags: u32,
+}
+
+/// Flat `@derive(Copy)` compiled JSON Schema node (`<= 64 B` single L1 cache line).
 @derive(Copy, Eq, Show)
 pub struct SchemaNode {
     pub kind: SchemaType,
@@ -1263,6 +1271,7 @@ pub struct SchemaNode {
     pub items_node: u32,
     pub min_items: u32,
     pub max_items: u32,
+    pub bounds_idx: u32,
     pub enum_start: u32,
     pub enum_len: u32,
     pub bool_allow_mask: u8,
@@ -1280,6 +1289,7 @@ pub struct CompiledJsonSchema {
     pub string_arena: Vec<u8>,
     pub required_masks: Vec<BitSet256>,
     pub overflow_req_words: Vec<u64>,
+    pub num_bounds: Vec<SchemaNumBounds> = [],
     pub max_overflow_prop_words: u32,
     pub root_node: u32,
 }
@@ -1316,6 +1326,7 @@ priv fn make_empty_schema_node(kind: SchemaType) -> SchemaNode {
         items_node: SCHEMA_NODE_ANY,
         min_items: 0u32,
         max_items: std.u32.MAX,
+        bounds_idx: SCHEMA_NODE_NONE,
         enum_start: 0u32,
         enum_len: 0u32,
         bool_allow_mask: 3u8,
@@ -1603,8 +1614,9 @@ priv fn cursor_has_sibling_validation_keywords(cur: std.json.Cursor) -> bool {
         let .Ok(k) = (try f.key_str()) else { continue }
         match k {
             "type" | "properties" | "required" | "additionalProperties"
-            | "items" | "minItems" | "maxItems" | "enum" | "const"
-            | "anyOf" | "oneOf" | "allOf" | "nullable" | "not" => {
+            | "items" | "minItems" | "maxItems" | "minLength" | "maxLength"
+            | "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum"
+            | "enum" | "const" | "anyOf" | "oneOf" | "allOf" | "nullable" | "not" => {
                 return true
             },
             _ => {},
@@ -1789,9 +1801,14 @@ priv fn populate_string_enum_node(
     target_id: u32,
     has_enum: bool,
     enum_values: [Vec<u8>],
+    min_len: u32,
+    max_len: u32,
 ) -> Result<(), str> {
     if !has_enum {
-        schema.nodes[target_id.to_u64()] = make_empty_schema_node(.String)
+        let nd = make_empty_schema_node(.String)
+        nd.min_items = min_len
+        nd.max_items = max_len
+        schema.nodes[target_id.to_u64()] = nd
         return .Ok(())
     }
     if enum_values.is_empty() {
@@ -1817,6 +1834,8 @@ priv fn populate_string_enum_node(
         let nd = make_empty_schema_node(.String)
         nd.enum_start = estart
         nd.enum_len = enum_values.len().to_u32()
+        nd.min_items = min_len
+        nd.max_items = max_len
         schema.nodes[target_id.to_u64()] = nd
         return .Ok(())
     }
@@ -1843,6 +1862,8 @@ priv fn populate_string_enum_node(
         let cnd = make_empty_schema_node(.String)
         cnd.enum_start = estart
         cnd.enum_len = (end - off).to_u32()
+        cnd.min_items = min_len
+        cnd.max_items = max_len
         schema.nodes[cid.to_u64()] = cnd
         chunk_ids.push(cid)
         off = end
@@ -2488,12 +2509,105 @@ priv fn execute_compile_task(
             return .Ok(())
         }
         let kind: SchemaType = if chosen_bit == TYPE_BIT_INTEGER { .Integer } else { .Number }
-        schema.nodes[task.target_id.to_u64()] = make_empty_schema_node(kind)
+        let nd = make_empty_schema_node(kind)
+        let has_min = false
+        let min_v: f64 = 0.0
+        let excl_min = false
+        let has_max = false
+        let max_v: f64 = 0.0
+        let excl_max = false
+        for cblob in conjunct_blobs {
+            let c = std.json.Cursor.new(cblob)
+            if (c.get_field("minimum") catch { std.json.Bad { .. } => .None }) is .Some(mc) {
+                let v = mc.as_f64() catch {
+                    std.json.Bad { .. } => { return .Err("minimum must be a finite number") }
+                }
+                if !has_min || v > min_v {
+                    has_min = true
+                    min_v = v
+                    excl_min = false
+                }
+            }
+            if (c.get_field("exclusiveMinimum") catch { std.json.Bad { .. } => .None }) is .Some(emc) {
+                let v = emc.as_f64() catch {
+                    std.json.Bad { .. } => { return .Err("exclusiveMinimum must be a finite number") }
+                }
+                if !has_min || v > min_v || (v == min_v && !excl_min) {
+                    has_min = true
+                    min_v = v
+                    excl_min = true
+                }
+            }
+            if (c.get_field("maximum") catch { std.json.Bad { .. } => .None }) is .Some(xc) {
+                let v = xc.as_f64() catch {
+                    std.json.Bad { .. } => { return .Err("maximum must be a finite number") }
+                }
+                if !has_max || v < max_v {
+                    has_max = true
+                    max_v = v
+                    excl_max = false
+                }
+            }
+            if (c.get_field("exclusiveMaximum") catch { std.json.Bad { .. } => .None }) is .Some(exc) {
+                let v = exc.as_f64() catch {
+                    std.json.Bad { .. } => { return .Err("exclusiveMaximum must be a finite number") }
+                }
+                if !has_max || v < max_v || (v == max_v && !excl_max) {
+                    has_max = true
+                    max_v = v
+                    excl_max = true
+                }
+            }
+        }
+        if has_min && has_max {
+            if min_v > max_v || (min_v == max_v && (excl_min || excl_max)) {
+                return .Err("unsatisfiable numeric bounds: minimum > maximum")
+            }
+        }
+        if has_min || has_max {
+            let bflags: u32 = (if has_min { 1u32 } else { 0u32 })
+                | (if excl_min { 2u32 } else { 0u32 })
+                | (if has_max { 4u32 } else { 0u32 })
+                | (if excl_max { 8u32 } else { 0u32 })
+            nd.bounds_idx = schema.num_bounds.len().to_u32()
+            schema.num_bounds.push(SchemaNumBounds { minimum: min_v, maximum: max_v, flags: bflags })
+        }
+        schema.nodes[task.target_id.to_u64()] = nd
         return .Ok(())
     }
 
     if chosen_bit == TYPE_BIT_STRING {
-        return populate_string_enum_node(mut schema, task.target_id, has_str_enum, str_enum_vals)
+        let min_len: u32 = 0u32
+        let max_len: u32 = std.u32.MAX
+        for cblob in conjunct_blobs {
+            let c = std.json.Cursor.new(cblob)
+            if (c.get_field("minLength") catch { std.json.Bad { .. } => .None }) is .Some(mlc) {
+                let mv = mlc.as_i64() catch {
+                    std.json.Bad { .. } => { return .Err("minLength must be a non-negative integer") }
+                }
+                if mv < 0i64 || mv > 1048576i64 {
+                    return .Err("minLength out of valid range [0, 1048576]")
+                }
+                if mv.to_u32() > min_len {
+                    min_len = mv.to_u32()
+                }
+            }
+            if (c.get_field("maxLength") catch { std.json.Bad { .. } => .None }) is .Some(xlc) {
+                let mv = xlc.as_i64() catch {
+                    std.json.Bad { .. } => { return .Err("maxLength must be a non-negative integer") }
+                }
+                if mv < 0i64 || mv > 1048576i64 {
+                    return .Err("maxLength out of valid range [0, 1048576]")
+                }
+                if mv.to_u32() < max_len {
+                    max_len = mv.to_u32()
+                }
+            }
+        }
+        if min_len > max_len {
+            return .Err("unsatisfiable string schema: minLength > maxLength")
+        }
+        return populate_string_enum_node(mut schema, task.target_id, has_str_enum, str_enum_vals, min_len, max_len)
     }
 
     if chosen_bit == TYPE_BIT_ARRAY {
@@ -3110,12 +3224,23 @@ pub struct CompiledFsmLane {
     pub pending_surrogate: u32,
     pub active_node: u32,
     pub num_int_only: bool,
+    pub num_has_min: bool,
+    pub num_min: f64,
+    pub num_excl_min: bool,
+    pub num_has_max: bool,
+    pub num_max: f64,
+    pub num_excl_max: bool,
+    pub num_buf: [u8; 64],
+    pub num_len: u32,
     pub key_pos: u32,
     pub key_hash: u64,
     pub active_key_mask: BitSet256,
     pub str_has_enum: bool,
     pub str_enum_start: u32,
     pub str_enum_len: u32,
+    pub str_min_len: u32,
+    pub str_max_len: u32,
+    pub str_cp_count: u32,
     pub str_pos: u32,
     pub active_enum_mask: BitSet256,
     pub stack_schema_nodes: [u32; 16],
@@ -3145,12 +3270,23 @@ priv fn make_compiled_lane(initial_state: JsonFsmState, root_node: u32) -> Compi
         pending_surrogate: 0u32,
         active_node: root_node,
         num_int_only: false,
+        num_has_min: false,
+        num_min: 0.0,
+        num_excl_min: false,
+        num_has_max: false,
+        num_max: 0.0,
+        num_excl_max: false,
+        num_buf: [0u8; 64],
+        num_len: 0u32,
         key_pos: 0u32,
         key_hash: 0u64,
         active_key_mask: BitSet256.zero(),
         str_has_enum: false,
         str_enum_start: 0u32,
         str_enum_len: 0u32,
+        str_min_len: 0u32,
+        str_max_len: std.u32.MAX,
+        str_cp_count: 0u32,
         str_pos: 0u32,
         active_enum_mask: BitSet256.zero(),
         stack_schema_nodes: [0u32; 16],
@@ -3175,12 +3311,23 @@ priv fn clone_compiled_lane(src: CompiledFsmLane) -> CompiledFsmLane {
         pending_surrogate: src.pending_surrogate,
         active_node: src.active_node,
         num_int_only: src.num_int_only,
+        num_has_min: src.num_has_min,
+        num_min: src.num_min,
+        num_excl_min: src.num_excl_min,
+        num_has_max: src.num_has_max,
+        num_max: src.num_max,
+        num_excl_max: src.num_excl_max,
+        num_buf: src.num_buf,
+        num_len: src.num_len,
         key_pos: src.key_pos,
         key_hash: src.key_hash,
         active_key_mask: src.active_key_mask,
         str_has_enum: src.str_has_enum,
         str_enum_start: src.str_enum_start,
         str_enum_len: src.str_enum_len,
+        str_min_len: src.str_min_len,
+        str_max_len: src.str_max_len,
+        str_cp_count: src.str_cp_count,
         str_pos: src.str_pos,
         active_enum_mask: src.active_enum_mask,
         stack_schema_nodes: src.stack_schema_nodes,
@@ -3317,13 +3464,111 @@ priv fn can_close_raw_const(lane: CompiledFsmLane, schema: CompiledJsonSchema) -
     false
 }
 
+/// Zero-allocation stack-only RFC-8259 ASCII float parser for `lane.num_buf[0..lane.num_len]`.
+@inline
+priv fn parse_lane_number_f64(buf: [u8; 64], len: u32) -> (bool, f64) {
+    if len == 0u32 || len > 64u32 {
+        return (false, 0.0)
+    }
+    let i: u64 = 0u64
+    let n = len.to_u64()
+    let neg = false
+    if buf[i] == 45u8 {
+        neg = true
+        i += 1u64
+    }
+    if i >= n {
+        return (false, 0.0)
+    }
+    let val: f64 = 0.0
+    while i < n && is_ascii_digit(buf[i]) {
+        val = val * 10.0 + (buf[i] - 48u8).to_f64()
+        i += 1u64
+    }
+    if i < n && buf[i] == 46u8 {
+        i += 1u64
+        let frac: f64 = 0.1
+        while i < n && is_ascii_digit(buf[i]) {
+            val += (buf[i] - 48u8).to_f64() * frac
+            frac *= 0.1
+            i += 1u64
+        }
+    }
+    if i < n && (buf[i] == 101u8 || buf[i] == 69u8) {
+        i += 1u64
+        let exp_neg = false
+        if i < n && (buf[i] == 43u8 || buf[i] == 45u8) {
+            exp_neg = buf[i] == 45u8
+            i += 1u64
+        }
+        let exp_v: i32 = 0i32
+        while i < n && is_ascii_digit(buf[i]) {
+            if exp_v < 400i32 {
+                exp_v = exp_v * 10i32 + (buf[i] - 48u8).to_i32()
+            }
+            i += 1u64
+        }
+        let k: i32 = 0i32
+        while k < exp_v {
+            if exp_neg {
+                val *= 0.1
+            } else {
+                val *= 10.0
+            }
+            k += 1i32
+        }
+    }
+    if neg {
+        val = -val
+    }
+    (true, val)
+}
+
+@inline
+priv fn lane_number_within_bounds(lane: CompiledFsmLane) -> bool {
+    if !lane.num_has_min && !lane.num_has_max {
+        return true
+    }
+    let parsed = parse_lane_number_f64(lane.num_buf, lane.num_len)
+    if !parsed.0 {
+        return false
+    }
+    let v = parsed.1
+    if lane.num_has_min {
+        if lane.num_excl_min {
+            if !(v > lane.num_min) { return false }
+        } else {
+            if !(v >= lane.num_min) { return false }
+        }
+    }
+    if lane.num_has_max {
+        if lane.num_excl_max {
+            if !(v < lane.num_max) { return false }
+        } else {
+            if !(v <= lane.num_max) { return false }
+        }
+    }
+    true
+}
+
+@inline
+priv fn lane_push_num_byte(mut lane: CompiledFsmLane, b: u8) {
+    if lane.num_len < 64u32 {
+        lane.num_buf[lane.num_len.to_u64()] = b
+        lane.num_len += 1u32
+    } else if lane.num_has_min || lane.num_has_max {
+        lane.state = .Error
+    }
+}
+
 @inline
 priv fn lane_is_complete(lane: CompiledFsmLane, schema: CompiledJsonSchema) -> bool {
     if lane.depth != 0u32 {
         return false
     }
     match lane.state {
-        .Done | .InNumZero | .InNumInt | .InNumFrac | .InNumExp => true,
+        .Done => true,
+        .InNumZero | .InNumInt | .InNumFrac | .InNumExp => lane_number_within_bounds(lane),
         .InRawConst => can_close_raw_const(lane, schema),
         _ => false,
     }
@@ -3336,7 +3581,12 @@ pub fn CompiledJsonSchemaFsm.is_complete(fsm: CompiledJsonSchemaFsm) -> bool {
         let lane = fsm.lanes[i.to_u64()]
         if lane.depth == 0u32 {
             match lane.state {
-                .Done | .InNumZero | .InNumInt | .InNumFrac | .InNumExp => { return true },
+                .Done => { return true },
+                .InNumZero | .InNumInt | .InNumFrac | .InNumExp => {
+                    if lane_number_within_bounds(lane) {
+                        return true
+                    }
+                },
                 .InRawConst => {
                     if !lane.active_enum_mask.is_zero() {
                         return true
@@ -4357,9 +4607,16 @@ priv fn finish_object_key_compiled(
     lane.state = .ExpectColon
 }
 
-/// Advance enum string matcher by 1 decoded UTF-8 byte (`0` allocs).
+/// Advance string length / enum matcher by 1 decoded UTF-8 byte (`0` allocs).
 @inline
 priv fn step_decoded_enum_string_byte(mut lane: CompiledFsmLane, schema: CompiledJsonSchema, b: u8) {
+    if (b & 0xC0u8) != 0x80u8 {
+        if lane.str_cp_count >= lane.str_max_len {
+            lane.state = .Error
+            return
+        }
+        lane.str_cp_count += 1u32
+    }
     if !lane.str_has_enum {
         return
     }
@@ -4437,6 +4694,11 @@ priv fn feed_decoded_scalar_to_key(
 @inline
 priv fn feed_decoded_scalar_to_enum_str(mut lane: CompiledFsmLane, schema: CompiledJsonSchema, cp: u32) {
     if !lane.str_has_enum {
+        if lane.str_cp_count >= lane.str_max_len {
+            lane.state = .Error
+            return
+        }
+        lane.str_cp_count += 1u32
         return
     }
     if cp <= 0x7Fu32 {
@@ -4473,6 +4735,9 @@ priv fn can_close_enum_string(lane: CompiledFsmLane, schema: CompiledJsonSchema)
     if lane.pending_surrogate != 0u32 {
         return false
     }
+    if lane.str_cp_count < lane.str_min_len || lane.str_cp_count > lane.str_max_len {
+        return false
+    }
     if !lane.str_has_enum {
         return true
     }
@@ -4498,6 +4763,13 @@ priv fn finish_number_delim_compiled(
     ov_words: u32,
     ov_seen: [u64],
 ) {
+    if !lane_number_within_bounds(lane) {
+        lane.state = .Error
+        return
+    }
+    lane.num_has_min = false
+    lane.num_has_max = false
+    lane.num_len = 0u32
     if is_ws(b) {
         lane.ws_run = 1u32
         lane.nl_run = if b == 10u8 { 1u32 } else { 0u32 }
@@ -4633,6 +4905,9 @@ priv fn enter_string_branch_lane(mut lane: CompiledFsmLane, schema: CompiledJson
     lane.esc_uni_acc = 0u32
     lane.pending_surrogate = 0u32
     let snd = schema.nodes[str_node.to_u64()]
+    lane.str_min_len = if snd.kind == .String { snd.min_items } else { 0u32 }
+    lane.str_max_len = if snd.kind == .String { snd.max_items } else { std.u32.MAX }
+    lane.str_cp_count = 0u32
     if snd.kind == .String && snd.enum_len > 0u32 {
         lane.str_has_enum = true
         lane.str_enum_start = snd.enum_start
@@ -4743,6 +5018,29 @@ priv fn step_lane_single_byte(
                     if mark_array_element_started_if_first(mut lane, schema) {
                         reset_ws_compiled(mut lane)
                         lane.num_int_only = (tbits & TYPE_BIT_NUMBER) == 0u32
+                        lane.num_has_min = false
+                        lane.num_has_max = false
+                        lane.num_excl_min = false
+                        lane.num_excl_max = false
+                        lane.num_len = 0u32
+                        let ntarget: SchemaType = if lane.num_int_only { .Integer } else { .Number }
+                        let nbr = collect_matching_branches(schema, lane.active_node, ntarget)
+                        if nbr.1 > 0u32 {
+                            let nnd = schema.nodes[nbr.0[0].to_u64()]
+                            if (nnd.kind == .Integer || nnd.kind == .Number)
+                                && nnd.bounds_idx != SCHEMA_NODE_NONE
+                                && nnd.bounds_idx.to_u64() < schema.num_bounds.len()
+                            {
+                                let nb = schema.num_bounds[nnd.bounds_idx.to_u64()]
+                                lane.num_has_min = (nb.flags & 1u32) != 0u32
+                                lane.num_excl_min = (nb.flags & 2u32) != 0u32
+                                lane.num_min = nb.minimum
+                                lane.num_has_max = (nb.flags & 4u32) != 0u32
+                                lane.num_excl_max = (nb.flags & 8u32) != 0u32
+                                lane.num_max = nb.maximum
+                            }
+                        }
+                        lane_push_num_byte(mut lane, b)
                         if b == 45u8 {
                             lane.state = .InNumSign
                         } else if b == 48u8 {
@@ -4891,6 +5189,9 @@ priv fn step_lane_single_byte(
                     lane.str_has_enum = false
                     lane.str_enum_start = 0u32
                     lane.str_enum_len = 0u32
+                    lane.str_min_len = 0u32
+                    lane.str_max_len = std.u32.MAX
+                    lane.str_cp_count = 0u32
                     lane.str_pos = 0u32
                     lane.active_enum_mask = BitSet256.zero()
                     lane.state = if lane.depth == 0u32 { .Done } else { .AfterValue }
@@ -5005,18 +5306,22 @@ priv fn step_lane_single_byte(
         }
         .InNumSign => {
             if b == 48u8 {
-                lane.state = .InNumZero
+                lane_push_num_byte(mut lane, b)
+                if lane.state != .Error { lane.state = .InNumZero }
             } else if b >= 49u8 && b <= 57u8 {
-                lane.state = .InNumInt
+                lane_push_num_byte(mut lane, b)
+                if lane.state != .Error { lane.state = .InNumInt }
             } else {
                 lane.state = .Error
             }
         }
         .InNumZero => {
             if b == 46u8 && !lane.num_int_only {
-                lane.state = .InNumDot
+                lane_push_num_byte(mut lane, b)
+                if lane.state != .Error { lane.state = .InNumDot }
             } else if (b == 101u8 || b == 69u8) && !lane.num_int_only {
-                lane.state = .InNumExpStart
+                lane_push_num_byte(mut lane, b)
+                if lane.state != .Error { lane.state = .InNumExpStart }
             } else if is_ascii_digit(b) || b == 46u8 || b == 101u8 || b == 69u8 {
                 lane.state = .Error
             } else {
@@ -5025,11 +5330,13 @@ priv fn step_lane_single_byte(
         }
         .InNumInt => {
             if is_ascii_digit(b) {
-                // remain in integer body
+                lane_push_num_byte(mut lane, b)
             } else if b == 46u8 && !lane.num_int_only {
-                lane.state = .InNumDot
+                lane_push_num_byte(mut lane, b)
+                if lane.state != .Error { lane.state = .InNumDot }
             } else if (b == 101u8 || b == 69u8) && !lane.num_int_only {
-                lane.state = .InNumExpStart
+                lane_push_num_byte(mut lane, b)
+                if lane.state != .Error { lane.state = .InNumExpStart }
             } else if b == 46u8 || b == 101u8 || b == 69u8 {
                 lane.state = .Error
             } else {
@@ -5038,39 +5345,44 @@ priv fn step_lane_single_byte(
         }
         .InNumDot => {
             if is_ascii_digit(b) {
-                lane.state = .InNumFrac
+                lane_push_num_byte(mut lane, b)
+                if lane.state != .Error { lane.state = .InNumFrac }
             } else {
                 lane.state = .Error
             }
         }
         .InNumFrac => {
             if is_ascii_digit(b) {
-                // remain in fraction body
+                lane_push_num_byte(mut lane, b)
             } else if b == 101u8 || b == 69u8 {
-                lane.state = .InNumExpStart
+                lane_push_num_byte(mut lane, b)
+                if lane.state != .Error { lane.state = .InNumExpStart }
             } else {
                 finish_number_delim_compiled(mut lane, lane_idx, schema, b, ov_words, ov_seen)
             }
         }
         .InNumExpStart => {
             if b == 43u8 || b == 45u8 {
-                lane.state = .InNumExpSign
+                lane_push_num_byte(mut lane, b)
+                if lane.state != .Error { lane.state = .InNumExpSign }
             } else if is_ascii_digit(b) {
-                lane.state = .InNumExp
+                lane_push_num_byte(mut lane, b)
+                if lane.state != .Error { lane.state = .InNumExp }
             } else {
                 lane.state = .Error
             }
         }
         .InNumExpSign => {
             if is_ascii_digit(b) {
-                lane.state = .InNumExp
+                lane_push_num_byte(mut lane, b)
+                if lane.state != .Error { lane.state = .InNumExp }
             } else {
                 lane.state = .Error
             }
         }
         .InNumExp => {
             if is_ascii_digit(b) {
-                // remain in exponent digits
+                lane_push_num_byte(mut lane, b)
             } else {
                 finish_number_delim_compiled(mut lane, lane_idx, schema, b, ov_words, ov_seen)
             }

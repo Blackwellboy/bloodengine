@@ -91,6 +91,17 @@ pub const MAX_UNIGRAM_WINDOW_BYTES: u64 = 2048u64
 /// - Multi-EOS `eos_token_ids` loaded from `tokenizer.json` + `config.json` + `generation_config.json`
 /// - Fail-closed `IncrementalBPEPrefixCache` (delimiter parity + 8-entry LRU)
 /// - O(1) dense `id_to_vocab` + `byte_to_token_id` direct lookup tables
+/// Metadata for an `added_tokens` entry in HuggingFace `tokenizer.json`.
+pub struct AddedTokenSpec {
+    pub id: i32,
+    pub content: str,
+    pub special: bool,
+    pub lstrip: bool,
+    pub rstrip: bool,
+    pub single_word: bool,
+    pub normalized: bool,
+}
+
 pub struct LoadedTokenizer {
     pub vocab_to_id: Map<str, i32>,
     pub id_to_vocab: Vec<str>,
@@ -98,11 +109,13 @@ pub struct LoadedTokenizer {
     pub special_trie: SpecialTokenTrie,
     pub special_token_ids: Map<i32, str>,
     pub added_token_ids: Map<i32, str>,
+    pub added_token_specs: Map<i32, AddedTokenSpec>,
     pub added_special_tokens: Vec<(str, i32)>,
     pub unk_id: Option<i32>,
     pub bos_id: Option<i32>,
     pub eos_id: Option<i32>,
     pub eos_token_ids: Vec<i32>,
+    pub add_bos_token: bool,
     pub ignore_merges: bool,
     pub normalizer: TokenizerNormalizerKind,
     pub pre_tokenizer: TokenizerPreTokenizerKind,
@@ -771,6 +784,21 @@ pub fn LoadedTokenizer.merge_tokenizer_config_json(mut tok: LoadedTokenizer, raw
     if (root.opt_field("eos_token_id") catch { std.json.Bad { .. } => .None }) is .Some(eic) {
         merge_eos_field_cursor(mut tok, eic, tok.eos_id is .None)
     }
+    if (root.opt_field("bos_token_id") catch { std.json.Bad { .. } => .None }) is .Some(bic) {
+        if tok.bos_id is .None {
+            if (bic.as_i64() catch { std.json.Bad { .. } => -1i64 }) >= 0i64 {
+                if (try bic.as_i64()) is .Ok(bid) {
+                    tok.bos_id = .Some(bid.to_i32())
+                }
+            }
+        }
+    }
+    if (root.opt_bool("add_bos_token") catch { std.json.Bad { .. } => .None }) is .Some(ab) {
+        tok.add_bos_token = ab
+    }
+    if (root.opt_bool("clean_up_tokenization_spaces") catch { std.json.Bad { .. } => .None }) is .Some(cu) {
+        tok.clean_up_tokenization_spaces = cu
+    }
 }
 
 /// Parse a HuggingFace `tokenizer.json` payload directly into Blood's zero-alloc SIMD BPE merge
@@ -884,6 +912,7 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
     let special_trie = SpecialTokenTrie.new()
     let special_token_ids: Map<i32, str> = Map.new()
     let added_token_ids: Map<i32, str> = Map.new()
+    let added_token_specs: Map<i32, AddedTokenSpec> = Map.new()
     let added_special_tokens: Vec<(str, i32)> = []
     let bos_id: Option<i32> = .None
     let eos_id: Option<i32> = .None
@@ -897,6 +926,10 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
             let content_opt = ec.opt_str("content") catch { std.json.Bad { .. } => .None }
             let tid_opt = ec.opt_i64("id") catch { std.json.Bad { .. } => .None }
             let is_special = ec.bool_or("special", false) catch { std.json.Bad { .. } => false }
+            let is_lstrip = ec.bool_or("lstrip", false) catch { std.json.Bad { .. } => false }
+            let is_rstrip = ec.bool_or("rstrip", false) catch { std.json.Bad { .. } => false }
+            let is_single_word = ec.bool_or("single_word", false) catch { std.json.Bad { .. } => false }
+            let is_normalized = ec.bool_or("normalized", !is_special) catch { std.json.Bad { .. } => !is_special }
             if content_opt is .Some(content) {
                 if !content.is_empty() {
                     if tid_opt is .Some(tid64) {
@@ -913,6 +946,15 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
                         }
                         special_trie.insert(content, tid)
                         added_token_ids.insert(tid, content.clone())
+                        added_token_specs.insert(tid, AddedTokenSpec {
+                            id: tid,
+                            content: content.clone(),
+                            special: is_special,
+                            lstrip: is_lstrip,
+                            rstrip: is_rstrip,
+                            single_word: is_single_word,
+                            normalized: is_normalized,
+                        })
                         if is_special {
                             special_token_ids.insert(tid, content.clone())
                             added_special_tokens.push((content.clone(), tid))
@@ -1080,11 +1122,13 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
         special_trie: special_trie,
         special_token_ids: special_token_ids,
         added_token_ids: added_token_ids,
+        added_token_specs: added_token_specs,
         added_special_tokens: added_special_tokens,
         unk_id: unk_id,
         bos_id: bos_id,
         eos_id: eos_id,
         eos_token_ids: eos_token_ids,
+        add_bos_token: false,
         ignore_merges: ignore_merges,
         normalizer: normalizer,
         pre_tokenizer: pre_tokenizer,
@@ -1135,6 +1179,28 @@ pub fn load_tokenizer_json_file(path: str) -> Result<LoadedTokenizer, TokenizerL
         }
     }
     .Ok(tok)
+}
+
+/// Load `tokenizer.json` from a HuggingFace model directory, merging sibling `generation_config.json`,
+/// `config.json`, and `tokenizer_config.json` overlays (multi-EOS, `bos_token_id`, `add_bos_token`).
+pub fn load_tokenizer_for_model_dir(model_dir: str) -> Result<LoadedTokenizer, TokenizerLoadError> needs { std.sys.Fs } {
+    load_tokenizer_json_file(std.path.join(model_dir, "tokenizer.json"))
+}
+
+/// Exact round-tripping vocabulary token ID lookup (`id != unk_id && id_to_token(id) == token`).
+pub fn LoadedTokenizer.exact_token_id(tok: LoadedTokenizer, token: str) -> Option<i32> {
+    let .Some(tid) = tok.vocab_to_id.lookup(token) else {
+        return .None
+    }
+    if tok.unk_id is .Some(uid) {
+        if tid == uid {
+            return .None
+        }
+    }
+    if tid < 0i32 || tid.to_u64() >= tok.id_to_vocab.len() {
+        return .None
+    }
+    if tok.id_to_vocab[tid.to_u64()] == token { .Some(tid) } else { .None }
 }
 
 /// Exact round-tripping vocabulary check (`id != unk_id && id_to_token(id) == token`).
@@ -2701,52 +2767,68 @@ priv fn decode_non_bytelevel_window(
     let can_strip_initial = at_stream_start && tok.strip_leading_metaspace
     let consumed_stream_head = false
 
+    let raw_win: Vec<u8> = []
     for tid in window_ids {
         if skip_special && tok.special_token_ids.lookup(tid).is_some() {
             continue
         }
         let .Some(piece) = tok.id_to_token(tid) else { continue }
         if parse_hex_byte_fallback_token(piece) is .Some(fb) {
-            bytes.push(fb)
-            consumed_stream_head = true
+            raw_win.push(fb)
             continue
         }
-        if tok.decoder == .WordPiece && piece.starts_with("##") && !bytes.is_empty() {
+        if tok.decoder == .WordPiece && piece.starts_with("##") && !raw_win.is_empty() {
             let sub = piece[2u64..piece.len()]
             let sb: [u8] = sub
             for b in sb {
-                bytes.push(b)
+                raw_win.push(b)
             }
-            consumed_stream_head = true
             continue
         }
         let pr: [u8] = piece
-        let pos: u64 = 0u64
-        while pos < pr.len() {
-            let is_rep = !rep_b.is_empty() && (pos + rep_b.len()) <= pr.len()
-            if is_rep {
-                let k: u64 = 0u64
-                while k < rep_b.len() {
-                    if pr[pos + k] != rep_b[k] {
-                        is_rep = false
-                        break
-                    }
-                    k += 1u64
-                }
+        for b in pr {
+            raw_win.push(b)
+        }
+    }
+
+    let pos: u64 = 0u64
+    let rlen = raw_win.len()
+    while pos < rlen {
+        if parse_hex_byte_fallback_at(raw_win, pos) is .Some(fb) {
+            bytes.push(fb)
+            consumed_stream_head = true
+            pos += 6u64
+            continue
+        }
+        if !is_eof && raw_win[pos] == 60u8 && (rlen - pos) <= 5u64 {
+            let tail_l = trailing_partial_hex_byte_fallback_len(raw_win[pos..rlen])
+            if tail_l == (rlen - pos) {
+                break
             }
-            if is_rep {
-                if can_strip_initial && !consumed_stream_head && bytes.is_empty() {
-                    consumed_stream_head = true
-                } else {
-                    bytes.push(32u8)
-                    consumed_stream_head = true
+        }
+        let is_rep = !rep_b.is_empty() && (pos + rep_b.len()) <= rlen
+        if is_rep {
+            let k: u64 = 0u64
+            while k < rep_b.len() {
+                if raw_win[pos + k] != rep_b[k] {
+                    is_rep = false
+                    break
                 }
-                pos += rep_b.len()
-            } else {
-                bytes.push(pr[pos])
+                k += 1u64
+            }
+        }
+        if is_rep {
+            if can_strip_initial && !consumed_stream_head && bytes.is_empty() {
                 consumed_stream_head = true
-                pos += 1u64
+            } else {
+                bytes.push(32u8)
+                consumed_stream_head = true
             }
+            pos += rep_b.len()
+        } else {
+            bytes.push(raw_win[pos])
+            consumed_stream_head = true
+            pos += 1u64
         }
     }
     if !is_eof {
@@ -2767,13 +2849,19 @@ pub fn TokenizerStreamDecoder.decode_stream_delta(
     skip_special_tokens: bool,
 ) -> str {
     dec.last_skip_special = skip_special_tokens
-    if skip_special_tokens && tok.special_token_ids.lookup(token_id).is_some() {
+    let is_sp = tok.special_token_ids.lookup(token_id).is_some()
+    if skip_special_tokens && is_sp {
         return ""
     }
     let .Some(piece) = tok.id_to_token(token_id) else {
         return ""
     }
     if dec.use_byte_level {
+        if is_sp {
+            let out = dec.byte_state.flush()
+            out.push(piece)
+            return out
+        }
         if tok.added_token_ids.lookup(token_id).is_some() {
             return dec.byte_state.feed_piece(ByteLevelDecodingPiece.literal(piece))
         }
