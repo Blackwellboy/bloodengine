@@ -900,6 +900,7 @@ kernel void be_ff_inkling2_loop_blend(
             sc += metal::precise::exp(hc[d] - max_c);
         }
         sp = simd_sum(sp); sc = simd_sum(sc);
+        threadgroup_barrier(mem_flags::mem_threadgroup); /* all have read max_p, max_c */
         if (lane == 0u) { sm0[sg] = sp; sm1[sg] = sc; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
@@ -923,6 +924,7 @@ kernel void be_ff_inkling2_loop_blend(
             kl = fma(pc, lpc - lpp, kl);
         }
         kl = simd_sum(kl);
+        threadgroup_barrier(mem_flags::mem_threadgroup); /* all have read lse_p, lse_c */
         if (lane == 0u) sm0[sg] = kl;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
@@ -1989,6 +1991,7 @@ kernel void be_ff_raptor_router_plan(
         float lmax = -INFINITY;
         for (uint e = tid; e < p.E; e += 128u) lmax = max(lmax, row[e]);
         lmax = simd_max(lmax);
+        threadgroup_barrier(mem_flags::mem_threadgroup); /* simdgroup 0 has read the gate sums */
         if (lane == 0u) sRed[sg] = lmax;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
@@ -2004,6 +2007,7 @@ kernel void be_ff_raptor_router_plan(
             esum += ev;
         }
         esum = simd_sum(esum);
+        threadgroup_barrier(mem_flags::mem_threadgroup); /* all have read rmax */
         if (lane == 0u) sRed[sg] = esum;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {

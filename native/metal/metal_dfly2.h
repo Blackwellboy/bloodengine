@@ -305,6 +305,7 @@ kernel void be_m_dfly2_coupled_verify(
             if (k < p.K) sum_d += metal::precise::exp(dl[v] * inv_t - max_d);
         }
         float st = simd_sum(sum_t), sd = simd_sum(sum_d);
+        threadgroup_barrier(mem_flags::mem_threadgroup); /* all have read max_t, max_d */
         if (lane == 0u) { sm[sg] = st; sm_v[sg] = sd; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
@@ -349,6 +350,7 @@ kernel void be_m_dfly2_coupled_verify(
             float ov = simd_shuffle_down(best_g, off); int oi = simd_shuffle_down(best_id, off);
             if (ov > best_g || (ov == best_g && oi < best_id)) { best_g = ov; best_id = oi; }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup); /* all have read inv_zd */
         if (lane == 0u) { sm_v[sg] = best_g; sm_i[sg] = best_id; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
