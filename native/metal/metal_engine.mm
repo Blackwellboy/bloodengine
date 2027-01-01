@@ -34152,6 +34152,9 @@ kernel void be_m5_qmm_nax_64x64(
                                 v2_bridge->out_stats.total_tokens_in_ctx = total_ctx;
                             }
                         }
+                    } else if (cur_op == BE_V2_OP_SAVE_PFX && v2_slot_owner[0] != v2_bridge->session_id) {
+                        /* Only slot 0's state can be packed. A chat in another slot would store somebody else's under its own key. */
+                        rc = BE_ERR_UNSUPPORTED;
                     } else if (cur_op == BE_V2_OP_SAVE_PFX) {
                         uint32_t n_tok = (v2_save_pos > 0u) ? v2_save_pos : v2_sess_pos;
                         size_t written_b = 0u;
