@@ -77,7 +77,7 @@ inline float dec_act(float x, uint act) {
     return x;
 }
 
-/* ---------- 32x32 Metal 3.2 simdgroup_half8x8 GEMM (9.73 KiB TG SRAM, 0 B alloca) ---------- */
+/* ---------- 32x32 Metal 3.2 simdgroup_half8x8 GEMM (5.0 KiB aliased GOLD TG SRAM, 0 B alloca) ---------- */
 struct DecLinP { uint M; uint N; uint K; uint has_bias; uint act; float res_scale; };
 kernel void be_dec_linear_f16_sg(
     device const half *w [[buffer(0)]],
@@ -92,9 +92,10 @@ kernel void be_dec_linear_f16_sg(
     uint m0 = tgid.y * 32u, n0 = tgid.x * 32u;
     if (m0 >= p.M || n0 >= p.N) return;
 
-    threadgroup half  sA[32][40];
-    threadgroup half  sB[32][40];
-    threadgroup float sC[32][36];
+    /* 5,120 B (5.0 KiB <= 8 KiB GOLD 4 TG/c, 0 bank conflicts): sA[32*40] + sB[32*40] half aliased with sC[32*36] float */
+    threadgroup float sh_mem[32][40];
+    threadgroup half  *sA = (threadgroup half *)&sh_mem[0][0];
+    threadgroup half  *sB = sA + 32u * 40u;
 
     uint sg_r = (sg >> 1u) * 16u;
     uint sg_c = (sg & 1u) * 16u;
@@ -105,34 +106,20 @@ kernel void be_dec_linear_f16_sg(
     simdgroup_float8x8 c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
-        for (uint idx = tid * 2u; idx < 1024u; idx += 256u) {
+        for (uint idx = tid; idx < 1024u; idx += 128u) {
             uint r = idx >> 5u, c = idx & 31u;
             uint gm = m0 + r, gn = n0 + r, gk = k0 + c;
-            if (gm < p.M && gk + 1u < p.K) {
-                float2 xv = *(device const float2 *)(x + ulong(gm) * p.K + gk);
-                sA[r][c]      = half(clamp(xv.x, -65504.0f, 65504.0f));
-                sA[r][c + 1u] = half(clamp(xv.y, -65504.0f, 65504.0f));
-            } else {
-                sA[r][c]      = (gm < p.M && gk < p.K) ? half(clamp(x[ulong(gm) * p.K + gk], -65504.0f, 65504.0f)) : half(0);
-                sA[r][c + 1u] = (gm < p.M && gk + 1u < p.K) ? half(clamp(x[ulong(gm) * p.K + gk + 1u], -65504.0f, 65504.0f)) : half(0);
-            }
-            if (gn < p.N && gk + 1u < p.K) {
-                half2 wv = *(device const half2 *)(w + ulong(gn) * p.K + gk);
-                sB[r][c]      = wv.x;
-                sB[r][c + 1u] = wv.y;
-            } else {
-                sB[r][c]      = (gn < p.N && gk < p.K) ? w[ulong(gn) * p.K + gk] : half(0);
-                sB[r][c + 1u] = (gn < p.N && gk + 1u < p.K) ? w[ulong(gn) * p.K + gk + 1u] : half(0);
-            }
+            sA[r * 40u + c] = (gm < p.M && gk < p.K) ? half(clamp(x[ulong(gm) * p.K + gk], -65504.0f, 65504.0f)) : half(0);
+            sB[r * 40u + c] = (gn < p.N && gk < p.K) ? w[ulong(gn) * p.K + gk] : half(0);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma clang loop unroll(full)
         for (uint kk = 0u; kk < 32u; kk += 8u) {
             simdgroup_half8x8 a0, a1, b0, b1;
-            simdgroup_load(a0, &sA[sg_r][kk], 40);
-            simdgroup_load(a1, &sA[sg_r + 8u][kk], 40);
-            simdgroup_load(b0, &sB[sg_c][kk], 40, ulong2(0, 0), true);
-            simdgroup_load(b1, &sB[sg_c + 8u][kk], 40, ulong2(0, 0), true);
+            simdgroup_load(a0, &sA[(sg_r + 0u) * 40u + kk], 40);
+            simdgroup_load(a1, &sA[(sg_r + 8u) * 40u + kk], 40);
+            simdgroup_load(b0, &sB[(sg_c + 0u) * 40u + kk], 40, ulong2(0, 0), true);
+            simdgroup_load(b1, &sB[(sg_c + 8u) * 40u + kk], 40, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(c00, a0, b0, c00);
             simdgroup_multiply_accumulate(c01, a0, b1, c01);
             simdgroup_multiply_accumulate(c10, a1, b0, c10);
@@ -141,17 +128,18 @@ kernel void be_dec_linear_f16_sg(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    simdgroup_store(c00, &sC[sg_r][sg_c], 36);
-    simdgroup_store(c01, &sC[sg_r][sg_c + 8u], 36);
-    simdgroup_store(c10, &sC[sg_r + 8u][sg_c], 36);
-    simdgroup_store(c11, &sC[sg_r + 8u][sg_c + 8u], 36);
+    threadgroup float *sC = &sh_mem[0][0];
+    simdgroup_store(c00, &sC[(sg_r + 0u) * 36u + (sg_c + 0u)], 36);
+    simdgroup_store(c01, &sC[(sg_r + 0u) * 36u + (sg_c + 8u)], 36);
+    simdgroup_store(c10, &sC[(sg_r + 8u) * 36u + (sg_c + 0u)], 36);
+    simdgroup_store(c11, &sC[(sg_r + 8u) * 36u + (sg_c + 8u)], 36);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint idx = tid; idx < 1024u; idx += 128u) {
         uint r = idx >> 5u, c = idx & 31u;
         uint gm = m0 + r, gn = n0 + c;
         if (gm < p.M && gn < p.N) {
-            float s = sC[r][c] + ((p.has_bias != 0u) ? b[gn] : 0.0f);
+            float s = sC[r * 36u + c] + ((p.has_bias != 0u) ? b[gn] : 0.0f);
             s = dec_act(s, p.act);
             if (p.res_scale > 0.0f) y[ulong(gm) * p.N + gn] += p.res_scale * s;
             else y[ulong(gm) * p.N + gn] = s;
@@ -1055,15 +1043,26 @@ kernel void be_dec_nax_i8_64x128(
     if (y_row >= p.M || y_col >= p.N) return;
     uint rows = min(64u, p.M - y_row);
     uint cols = min(128u, p.N - y_col);
-    constexpr auto desc = matmul2d_descriptor(
+    constexpr auto desc_m = matmul2d_descriptor(
         64, 128, static_cast<int>(dynamic_extent), false, true, true,
         matmul2d_descriptor::mode::multiply);
-    matmul2d<desc, execution_simdgroups<4>> op;
+    constexpr auto desc_ma = matmul2d_descriptor(
+        64, 128, static_cast<int>(dynamic_extent), false, true, true,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_m,  execution_simdgroups<4>> op_m;
+    matmul2d<desc_ma, execution_simdgroups<4>> op_ma;
     using dev_i8_t = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
-    dev_i8_t tA(A + ulong(y_row) * p.K, dextents<int, 2>(int(p.K), int(rows)), array<int, 2>{1, int(p.K)});
-    dev_i8_t tB(B + ulong(y_col) * p.K, dextents<int, 2>(int(p.K), int(cols)), array<int, 2>{1, int(p.K)});
-    auto ct = op.get_destination_cooperative_tensor<dev_i8_t, dev_i8_t, int32_t>();
-    op.run(tA, tB, ct);
+    auto ct = op_ma.get_destination_cooperative_tensor<dev_i8_t, dev_i8_t, int32_t>();
+    uint k_split = (p.K >= 1024u) ? ((p.K >> 1u) & ~63u) : p.K;
+    for (uint ti = 0u; ti < 2; ++ti) {
+        uint k0 = (ti == 0u) ? 0u : k_split;
+        uint kc = (ti == 0u) ? k_split : (p.K - k_split);
+        if (kc == 0u) break;
+        dev_i8_t tA(A + ulong(y_row) * p.K + k0, dextents<int, 2>(int(kc), int(rows)), array<int, 2>{1, int(p.K)});
+        dev_i8_t tB(B + ulong(y_col) * p.K + k0, dextents<int, 2>(int(kc), int(cols)), array<int, 2>{1, int(p.K)});
+        if (ti == 0u) op_m.run(tA, tB, ct);
+        else          op_ma.run(tA, tB, ct);
+    }
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
         if (ct.is_valid_element(i)) {
