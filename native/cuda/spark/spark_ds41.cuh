@@ -6005,24 +6005,22 @@ __device__ __forceinline__ void ds41_ldmatrix_x4_trans(
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_addr));
 }
 
-__device__ __forceinline__ __half2 ds41_cvt_e2m1x2_h2(uint32_t byte_val) {
-    uint32_t out;
+__device__ __forceinline__ float2 ds41_cvt_e2m1x2_f32x2(uint32_t byte_val) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    uint32_t out;
     asm("{.reg .b8 b; cvt.u8.u32 b, %1; cvt.rn.f16x2.e2m1x2 %0, b;}\n"
         : "=r"(out) : "r"(byte_val));
+    return __half22float2(*reinterpret_cast<const __half2*>(&out));
 #else
-    const __half2 h = __floats2half2_rn(
+    return make_float2(
         ds41_e2m1_decode(byte_val & 0xFu),
         ds41_e2m1_decode((byte_val >> 4) & 0xFu));
-    out = *reinterpret_cast<const uint32_t*>(&h);
 #endif
-    return *reinterpret_cast<const __half2*>(&out);
 }
 
-__device__ __forceinline__ uint32_t ds41_e2m1x2_scale_bf16x2(uint32_t byte_val, __half2 sc_h2) {
-    const __half2 scaled = __hmul2(ds41_cvt_e2m1x2_h2(byte_val), sc_h2);
-    const float2 f = __half22float2(scaled);
-    const __nv_bfloat162 b = __float22bfloat162_rn(f);
+__device__ __forceinline__ uint32_t ds41_e2m1x2_scale_bf16x2(uint32_t byte_val, float sc) {
+    const float2 f = ds41_cvt_e2m1x2_f32x2(byte_val);
+    const __nv_bfloat162 b = __floats2bfloat162_rn(f.x * sc, f.y * sc);
     return *reinterpret_cast<const uint32_t*>(&b);
 }
 
@@ -6210,19 +6208,19 @@ __global__ __launch_bounds__(512, 1) void k_ds41_kv_joint_swa_comp_sdpa_mq64_bm6
                         if (s_valid[kr] != 0u) {
                             const int32_t cidx = __ldg(tlist + tb + kr);
                             const uint8_t* ep  = comp_kv_fp4 + static_cast<size_t>(cidx) * kKvEntryBytes;
-                            const __half2 sc_h2 = __half2half2(__float2half(ds41_fp8_e4m3_to_f32(__ldg(ep + 256 + lane))));
+                            const float sc     = ds41_fp8_e4m3_to_f32(__ldg(ep + 256 + lane));
                             const uint2 pk     = __ldg(reinterpret_cast<const uint2*>(ep + lane * 8));
                             const uint32_t p0  = pk.x, p1 = pk.y;
                             *reinterpret_cast<uint4*>(&s_kv[kr][c8_0 * 8]) = make_uint4(
-                                ds41_e2m1x2_scale_bf16x2( p0        & 0xFFu, sc_h2),
-                                ds41_e2m1x2_scale_bf16x2((p0 >>  8) & 0xFFu, sc_h2),
-                                ds41_e2m1x2_scale_bf16x2((p0 >> 16) & 0xFFu, sc_h2),
-                                ds41_e2m1x2_scale_bf16x2((p0 >> 24) & 0xFFu, sc_h2));
+                                ds41_e2m1x2_scale_bf16x2( p0        & 0xFFu, sc),
+                                ds41_e2m1x2_scale_bf16x2((p0 >>  8) & 0xFFu, sc),
+                                ds41_e2m1x2_scale_bf16x2((p0 >> 16) & 0xFFu, sc),
+                                ds41_e2m1x2_scale_bf16x2((p0 >> 24) & 0xFFu, sc));
                             *reinterpret_cast<uint4*>(&s_kv[kr][c8_1 * 8]) = make_uint4(
-                                ds41_e2m1x2_scale_bf16x2( p1        & 0xFFu, sc_h2),
-                                ds41_e2m1x2_scale_bf16x2((p1 >>  8) & 0xFFu, sc_h2),
-                                ds41_e2m1x2_scale_bf16x2((p1 >> 16) & 0xFFu, sc_h2),
-                                ds41_e2m1x2_scale_bf16x2((p1 >> 24) & 0xFFu, sc_h2));
+                                ds41_e2m1x2_scale_bf16x2( p1        & 0xFFu, sc),
+                                ds41_e2m1x2_scale_bf16x2((p1 >>  8) & 0xFFu, sc),
+                                ds41_e2m1x2_scale_bf16x2((p1 >> 16) & 0xFFu, sc),
+                                ds41_e2m1x2_scale_bf16x2((p1 >> 24) & 0xFFu, sc));
                         } else {
                             *reinterpret_cast<uint4*>(&s_kv[kr][c8_0 * 8]) = make_uint4(0u, 0u, 0u, 0u);
                             *reinterpret_cast<uint4*>(&s_kv[kr][c8_1 * 8]) = make_uint4(0u, 0u, 0u, 0u);
@@ -6446,15 +6444,15 @@ __device__ __forceinline__ uint32_t ds41_prmt_b32(uint32_t a, uint32_t b, uint32
     return d;
 }
 
-__device__ __forceinline__ uint32_t ds41_cvt_h2_e4m3x2(uint32_t h2) {
+__device__ __forceinline__ uint32_t ds41_cvt_f32x2_e4m3x2(float v_lo, float v_hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     uint32_t r;
-    asm("{.reg .b16 t; cvt.rn.satfinite.e4m3x2.f16x2 t, %1; cvt.u32.u16 %0, t;}" : "=r"(r) : "r"(h2));
+    asm("{.reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %2, %1; cvt.u32.u16 %0, t;}"
+        : "=r"(r) : "f"(v_lo), "f"(v_hi));
     return r;
 #else
-    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h2));
-    return static_cast<uint32_t>(ds41_f32_to_e4m3_u8(f.x)) |
-           (static_cast<uint32_t>(ds41_f32_to_e4m3_u8(f.y)) << 8);
+    return static_cast<uint32_t>(ds41_f32_to_e4m3_u8(v_lo)) |
+           (static_cast<uint32_t>(ds41_f32_to_e4m3_u8(v_hi)) << 8);
 #endif
 }
 
@@ -6515,25 +6513,37 @@ __device__ __forceinline__ float ds41_warp_fwht32(float v) {
 }
 
 template <uint32_t MULT>
-__device__ __forceinline__ __half2 ds41_decode_trellis_raw_h2(uint32_t st12) {
-    const uint32_t p = ((st12 * MULT) & 0x8fff8fffu) | 0x30003000u;
-    return *reinterpret_cast<const __half2*>(&p);
+__device__ __forceinline__ uint32_t ds41_decode_trellis_raw_bits(uint32_t st12) {
+    return ((st12 * MULT) & 0x8fff8fffu) | 0x30003000u;
+}
+
+__device__ __forceinline__ float2 ds41_trellis_bits_to_f32x2(uint32_t p) {
+    return __half22float2(*reinterpret_cast<const __half2*>(&p));
+}
+
+template <uint32_t MULT>
+__device__ __forceinline__ float2 ds41_decode_trellis_raw_f32x2(uint32_t st12) {
+    return ds41_trellis_bits_to_f32x2(ds41_decode_trellis_raw_bits<MULT>(st12));
+}
+
+__device__ __forceinline__ float ds41_fma_trellis_bits_bf16x2(
+    uint32_t w_bits, uint32_t x_bf16x2, float acc)
+{
+    const float2 w = ds41_trellis_bits_to_f32x2(w_bits);
+    acc = fmaf(w.x, __uint_as_float(x_bf16x2 << 16), acc);
+    acc = fmaf(w.y, __uint_as_float(x_bf16x2 & 0xffff0000u), acc);
+    return acc;
 }
 
 template <int BITS>
-__device__ __forceinline__ __half2 ds41_decode_jangh_pair_h2(
-    uint32_t pair_bits, __half2 h_sub, __half2 h_a, __half2 h_b)
-{
-    uint32_t raw;
-    if constexpr (BITS == 4) {
-        raw = ((pair_bits << 1) & 0x0000001Eu) | ((pair_bits << 13) & 0x001E0000u) | 0x60006000u;
-    } else if constexpr (BITS == 3) {
-        raw = ((pair_bits << 1) & 0x0000000Eu) | ((pair_bits << 14) & 0x000E0000u) | 0x60006000u;
-    } else {
-        raw = ((pair_bits << 1) & 0x00000006u) | ((pair_bits << 15) & 0x00060000u) | 0x60006000u;
-    }
-    const __half2 u = __hsub2(*reinterpret_cast<const __half2*>(&raw), h_sub);
-    return __hmul2(u, __hfma2(__hmul2(u, u), h_b, h_a));
+__device__ __forceinline__ float2 ds41_decode_jangh_pair_f32x2(uint32_t pair_bits) {
+    constexpr uint32_t kMask = (1u << BITS) - 1u;
+    constexpr float kHalf = 0.5f * static_cast<float>((1 << BITS) - 1);
+    constexpr float kA    = (BITS == 2) ? 0.8930000f : ((BITS == 3) ? 0.4712500f : 0.2405000f);
+    constexpr float kB    = (BITS == 2) ? 0.0506500f : ((BITS == 3) ? 0.0116000f : 0.0021000f);
+    const float u0 = static_cast<float>(pair_bits & kMask) - kHalf;
+    const float u1 = static_cast<float>((pair_bits >> BITS) & kMask) - kHalf;
+    return make_float2(u0 * fmaf(u0 * u0, kB, kA), u1 * fmaf(u1 * u1, kB, kA));
 }
 
 __device__ __forceinline__ float ds41_swiglu_clamp_f32(float g, float u, float limit) {
@@ -6819,7 +6829,7 @@ __global__ __launch_bounds__(256, 4) void k_ds41_qkv_norm_quant_prefill(
  * 7c. Dedicated DS4.1 JANGT / JANGH2 MoE Decode Megakernels (M=1..16, 0-ULP!)
  * ============================================================================ */
 
-/* Zero-s_rot-SMEM H128 rotate + (inv_sd0, inv_sd1) range-scale __half2 pack + exact bias + outlier preload.
+/* Zero-s_rot-SMEM H128 rotate + (inv_sd0, inv_sd1) range-scale __nv_bfloat162 pack + exact bias + outlier preload.
  * Grid: dim3(out_rows), Block: N_WARPS * 32 (288t for K<=2304, 256t for K=5120). */
 template <int N_WARPS, int MAX_BLKS>
 __global__ __launch_bounds__(N_WARPS * 32, 4) void k_ds41_jangt_prep_x_h2(
@@ -6829,7 +6839,7 @@ __global__ __launch_bounds__(N_WARPS * 32, 4) void k_ds41_jangt_prep_x_h2(
     const int32_t*       __restrict__ ocol,        /* nullable [E_loc, n_out] */
     const int32_t*       __restrict__ u_ocol,      /* nullable [E_loc, n_out] */
     const int32_t*       __restrict__ topk_ids,    /* nullable [routes] (when per_route) */
-    __half2*             __restrict__ out_h2,      /* [out_rows, K/2] */
+    __nv_bfloat162*      __restrict__ out_h2,      /* [out_rows, K/2] (packed BF16x2, zero FP16) */
     float*               __restrict__ out_sc,      /* [out_rows] */
     float*               __restrict__ out_bias,    /* [out_rows] */
     float*               __restrict__ out_xout_g,  /* nullable [out_rows, 4] */
@@ -6938,22 +6948,22 @@ __global__ __launch_bounds__(N_WARPS * 32, 4) void k_ds41_jangt_prep_x_h2(
         for (int il = 0; il < MAX_BLKS; ++il) {
             const int blk = warp + il * N_WARPS;
             if (blk < n_blk128) {
-                const __half2 h0 = __floats2half2_rn(r0[il] * inv_sc, r1[il] * inv_sc);
-                const __half2 h1 = __floats2half2_rn(r2[il] * inv_sc, r3[il] * inv_sc);
-                dst2[(blk << 5) + lane] = make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
-                                                     *reinterpret_cast<const uint32_t*>(&h1));
+                const __nv_bfloat162 b0 = __floats2bfloat162_rn(r0[il] * inv_sc, r1[il] * inv_sc);
+                const __nv_bfloat162 b1 = __floats2bfloat162_rn(r2[il] * inv_sc, r3[il] * inv_sc);
+                dst2[(blk << 5) + lane] = make_uint2(*reinterpret_cast<const uint32_t*>(&b0),
+                                                     *reinterpret_cast<const uint32_t*>(&b1));
             }
         }
     }
     DS41_PDL_TAIL();
 }
 
-/* Zero-s_rot-SMEM 9-warp (288t) H32 rotate + __half2 range-scale pack for JANGH2 down (K<=2304). */
+/* Zero-s_rot-SMEM 9-warp (288t) H32 rotate + __nv_bfloat162 range-scale pack for JANGH2 down (K<=2304). */
 template <int MAX_BLKS>
 __global__ __launch_bounds__(288, 4) void k_ds41_jangh_prep_x_h2(
     const __nv_bfloat16* __restrict__ x,        /* [routes, K] */
     const int32_t*       __restrict__ topk_ids, /* [routes] */
-    __half2*             __restrict__ out_h2,   /* [routes, K/2] */
+    __nv_bfloat162*      __restrict__ out_h2,   /* [routes, K/2] (packed BF16x2, zero FP16) */
     float*               __restrict__ out_sc,   /* [routes] */
     int K, int routes, int ep_start, int ep_end)
 {
@@ -6995,14 +7005,14 @@ __global__ __launch_bounds__(288, 4) void k_ds41_jangh_prep_x_h2(
         __syncthreads();
 
         const float inv_sc = s_inv_sc;
-        __half2* dst = out_h2 + static_cast<size_t>(row) * (K >> 1);
+        __nv_bfloat162* dst = out_h2 + static_cast<size_t>(row) * (K >> 1);
         #pragma unroll
         for (int il = 0; il < MAX_BLKS; ++il) {
             const int blk = warp + il * 9;
             if (blk < n_blk32) {
                 const float v0 = rv[il] * inv_sc;
                 const float v1 = __shfl_down_sync(0xffffffffu, v0, 1);
-                if ((lane & 1) == 0) dst[(blk << 4) + (lane >> 1)] = __floats2half2_rn(v0, v1);
+                if ((lane & 1) == 0) dst[(blk << 4) + (lane >> 1)] = __floats2bfloat162_rn(v0, v1);
             }
         }
     }
@@ -7072,7 +7082,7 @@ __global__ __launch_bounds__(256, 4) void k_ds41_moe_group_m16(
 template <int STEP_BITS, int SH1, int SH2, int SH3, uint32_t MULT, bool HAS_OUTLIERS>
 __global__ __launch_bounds__(64, (STEP_BITS <= 12) ? 10 : ((STEP_BITS <= 16) ? 8 : 6))
 void k_ds41_jangt_pair_swiglu_grouped(
-    const __half2*       __restrict__ x_h2,       /* [x_rows, K/2] */
+    const __nv_bfloat162* __restrict__ x_h2,      /* [x_rows, K/2] (packed BF16x2) */
     const float*         __restrict__ x_sc,       /* [x_rows] */
     const float*         __restrict__ x_bias,     /* [x_rows] */
     const __nv_bfloat16* __restrict__ x_raw,      /* [M, K] */
@@ -7243,61 +7253,51 @@ void k_ds41_jangt_pair_swiglu_grouped(
                 const int xi  = x_per_route ? sl : (sl / topk);
                 const float xsc = __ldg(x_sc + xi);
                 const float xb  = __ldg(x_bias + xi);
-                const __half2* xh = x_h2 + static_cast<size_t>(xi) * (K >> 1);
+                const __nv_bfloat162* xh = x_h2 + static_cast<size_t>(xi) * (K >> 1);
                 float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
 
                 for (int g8_chunk = 0; g8_chunk < n_groups8; g8_chunk += 128) {
                     const int w_chunk = (g8_chunk >> 5) * STEP_BITS;
-                    __half2 gh0 = __floats2half2_rn(0.0f, 0.0f), uh0 = __floats2half2_rn(0.0f, 0.0f);
-                    __half2 gh1 = __floats2half2_rn(0.0f, 0.0f), uh1 = __floats2half2_rn(0.0f, 0.0f);
                     #pragma unroll
                     for (int sub = 0; sub < 4; ++sub) {
                         const int g8 = g8_chunk + sub * 32 + lane;
                         const uint4 xv = __ldg(reinterpret_cast<const uint4*>(xh + g8 * 4));
-                        const __half2 x0 = *reinterpret_cast<const __half2*>(&xv.x);
-                        const __half2 x1 = *reinterpret_cast<const __half2*>(&xv.y);
-                        const __half2 x2 = *reinterpret_cast<const __half2*>(&xv.z);
-                        const __half2 x3 = *reinterpret_cast<const __half2*>(&xv.w);
                         const int sw0 = w_chunk + sub * STEP_BITS + lwi;
                         {
                             const uint32_t gw0 = sg_w[sw0];
                             const uint32_t gw1 = (lsh + SH3 + 12 > 32) ? sg_w[sw0 + 1] : 0u;
                             const uint32_t gb  = (lsh == 0) ? gw0 : __funnelshift_r(gw0, gw1, lsh);
-                            gh0 = __hfma2(ds41_decode_trellis_raw_h2<MULT>( gb         & 0xFFFu), x0, gh0);
-                            gh0 = __hfma2(ds41_decode_trellis_raw_h2<MULT>((gb >> SH1) & 0xFFFu), x1, gh0);
-                            gh0 = __hfma2(ds41_decode_trellis_raw_h2<MULT>((gb >> SH2) & 0xFFFu), x2, gh0);
-                            gh0 = __hfma2(ds41_decode_trellis_raw_h2<MULT>((gb >> SH3) & 0xFFFu), x3, gh0);
+                            ag0 = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>( gb         & 0xFFFu), xv.x, ag0);
+                            ag0 = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>((gb >> SH1) & 0xFFFu), xv.y, ag0);
+                            ag0 = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>((gb >> SH2) & 0xFFFu), xv.z, ag0);
+                            ag0 = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>((gb >> SH3) & 0xFFFu), xv.w, ag0);
 
                             const uint32_t uw0 = su_w[sw0];
                             const uint32_t uw1 = (lsh + SH3 + 12 > 32) ? su_w[sw0 + 1] : 0u;
                             const uint32_t ub  = (lsh == 0) ? uw0 : __funnelshift_r(uw0, uw1, lsh);
-                            uh0 = __hfma2(ds41_decode_trellis_raw_h2<MULT>( ub         & 0xFFFu), x0, uh0);
-                            uh0 = __hfma2(ds41_decode_trellis_raw_h2<MULT>((ub >> SH1) & 0xFFFu), x1, uh0);
-                            uh0 = __hfma2(ds41_decode_trellis_raw_h2<MULT>((ub >> SH2) & 0xFFFu), x2, uh0);
-                            uh0 = __hfma2(ds41_decode_trellis_raw_h2<MULT>((ub >> SH3) & 0xFFFu), x3, uh0);
+                            au0 = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>( ub         & 0xFFFu), xv.x, au0);
+                            au0 = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>((ub >> SH1) & 0xFFFu), xv.y, au0);
+                            au0 = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>((ub >> SH2) & 0xFFFu), xv.z, au0);
+                            au0 = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>((ub >> SH3) & 0xFFFu), xv.w, au0);
                         }
                         {
                             const uint32_t gw0 = sg_w[TILE_W + sw0];
                             const uint32_t gw1 = (lsh + SH3 + 12 > 32) ? sg_w[TILE_W + sw0 + 1] : 0u;
                             const uint32_t gb  = (lsh == 0) ? gw0 : __funnelshift_r(gw0, gw1, lsh);
-                            gh1 = __hfma2(ds41_decode_trellis_raw_h2<MULT>( gb         & 0xFFFu), x0, gh1);
-                            gh1 = __hfma2(ds41_decode_trellis_raw_h2<MULT>((gb >> SH1) & 0xFFFu), x1, gh1);
-                            gh1 = __hfma2(ds41_decode_trellis_raw_h2<MULT>((gb >> SH2) & 0xFFFu), x2, gh1);
-                            gh1 = __hfma2(ds41_decode_trellis_raw_h2<MULT>((gb >> SH3) & 0xFFFu), x3, gh1);
+                            ag1 = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>( gb         & 0xFFFu), xv.x, ag1);
+                            ag1 = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>((gb >> SH1) & 0xFFFu), xv.y, ag1);
+                            ag1 = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>((gb >> SH2) & 0xFFFu), xv.z, ag1);
+                            ag1 = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>((gb >> SH3) & 0xFFFu), xv.w, ag1);
 
                             const uint32_t uw0 = su_w[TILE_W + sw0];
                             const uint32_t uw1 = (lsh + SH3 + 12 > 32) ? su_w[TILE_W + sw0 + 1] : 0u;
                             const uint32_t ub  = (lsh == 0) ? uw0 : __funnelshift_r(uw0, uw1, lsh);
-                            uh1 = __hfma2(ds41_decode_trellis_raw_h2<MULT>( ub         & 0xFFFu), x0, uh1);
-                            uh1 = __hfma2(ds41_decode_trellis_raw_h2<MULT>((ub >> SH1) & 0xFFFu), x1, uh1);
-                            uh1 = __hfma2(ds41_decode_trellis_raw_h2<MULT>((ub >> SH2) & 0xFFFu), x2, uh1);
-                            uh1 = __hfma2(ds41_decode_trellis_raw_h2<MULT>((ub >> SH3) & 0xFFFu), x3, uh1);
+                            au1 = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>( ub         & 0xFFFu), xv.x, au1);
+                            au1 = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>((ub >> SH1) & 0xFFFu), xv.y, au1);
+                            au1 = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>((ub >> SH2) & 0xFFFu), xv.z, au1);
+                            au1 = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>((ub >> SH3) & 0xFFFu), xv.w, au1);
                         }
                     }
-                    const float2 fg0 = __half22float2(gh0), fu0 = __half22float2(uh0);
-                    const float2 fg1 = __half22float2(gh1), fu1 = __half22float2(uh1);
-                    ag0 += fg0.x + fg0.y; au0 += fu0.x + fu0.y;
-                    ag1 += fg1.x + fg1.y; au1 += fu1.x + fu1.y;
                 }
                 const size_t er0 = static_cast<size_t>(le) * N + row0;
                 ag0 = (ds41_warp_sum_f32(ag0) * xsc + xb) * __ldg(g_scale + er0);
@@ -7337,12 +7337,6 @@ void k_ds41_jangt_pair_swiglu_grouped(
                             const int w_chunk = (g8_chunk >> 5) * STEP_BITS;
                             if (!whole) load_pair_chunk(gp, up, w_chunk, row_aligned16, keep_l2);
                             const int br = whole ? (rr * TILE_W + w_chunk) : 0;
-                            __half2 gh[4], uh[4];
-                            #pragma unroll
-                            for (int c = 0; c < 4; ++c) {
-                                gh[c] = __floats2half2_rn(0.0f, 0.0f);
-                                uh[c] = __floats2half2_rn(0.0f, 0.0f);
-                            }
                             #pragma unroll
                             for (int sub = 0; sub < 4; ++sub) {
                                 if (g8_chunk + sub * 32 >= n_groups8) break;
@@ -7352,42 +7346,37 @@ void k_ds41_jangt_pair_swiglu_grouped(
                                     const uint32_t gw0 = sg_w[sw0];
                                     const uint32_t gw1 = (lsh + SH3 + 12 > 32) ? sg_w[sw0 + 1] : 0u;
                                     const uint32_t gb  = (lsh == 0) ? gw0 : __funnelshift_r(gw0, gw1, lsh);
-                                    const __half2 g0 = ds41_decode_trellis_raw_h2<MULT>( gb         & 0xFFFu);
-                                    const __half2 g1 = ds41_decode_trellis_raw_h2<MULT>((gb >> SH1) & 0xFFFu);
-                                    const __half2 g2 = ds41_decode_trellis_raw_h2<MULT>((gb >> SH2) & 0xFFFu);
-                                    const __half2 g3 = ds41_decode_trellis_raw_h2<MULT>((gb >> SH3) & 0xFFFu);
+                                    const uint32_t g0  = ds41_decode_trellis_raw_bits<MULT>( gb         & 0xFFFu);
+                                    const uint32_t g1  = ds41_decode_trellis_raw_bits<MULT>((gb >> SH1) & 0xFFFu);
+                                    const uint32_t g2  = ds41_decode_trellis_raw_bits<MULT>((gb >> SH2) & 0xFFFu);
+                                    const uint32_t g3  = ds41_decode_trellis_raw_bits<MULT>((gb >> SH3) & 0xFFFu);
 
                                     const uint32_t uw0 = su_w[sw0];
                                     const uint32_t uw1 = (lsh + SH3 + 12 > 32) ? su_w[sw0 + 1] : 0u;
                                     const uint32_t ub  = (lsh == 0) ? uw0 : __funnelshift_r(uw0, uw1, lsh);
-                                    const __half2 u0 = ds41_decode_trellis_raw_h2<MULT>( ub         & 0xFFFu);
-                                    const __half2 u1 = ds41_decode_trellis_raw_h2<MULT>((ub >> SH1) & 0xFFFu);
-                                    const __half2 u2 = ds41_decode_trellis_raw_h2<MULT>((ub >> SH2) & 0xFFFu);
-                                    const __half2 u3 = ds41_decode_trellis_raw_h2<MULT>((ub >> SH3) & 0xFFFu);
+                                    const uint32_t u0  = ds41_decode_trellis_raw_bits<MULT>( ub         & 0xFFFu);
+                                    const uint32_t u1  = ds41_decode_trellis_raw_bits<MULT>((ub >> SH1) & 0xFFFu);
+                                    const uint32_t u2  = ds41_decode_trellis_raw_bits<MULT>((ub >> SH2) & 0xFFFu);
+                                    const uint32_t u3  = ds41_decode_trellis_raw_bits<MULT>((ub >> SH3) & 0xFFFu);
                                     #pragma unroll
                                     for (int c = 0; c < 4; ++c) {
                                         if (c < c_rem) {
                                             const uint4 xv = __ldg(reinterpret_cast<const uint4*>(
                                                 x_h2 + static_cast<size_t>(xis[c]) * (K >> 1) + g8 * 4));
-                                            const __half2 x0 = *reinterpret_cast<const __half2*>(&xv.x);
-                                            const __half2 x1 = *reinterpret_cast<const __half2*>(&xv.y);
-                                            const __half2 x2 = *reinterpret_cast<const __half2*>(&xv.z);
-                                            const __half2 x3 = *reinterpret_cast<const __half2*>(&xv.w);
-                                            gh[c] = __hfma2(g0, x0, gh[c]); gh[c] = __hfma2(g1, x1, gh[c]);
-                                            gh[c] = __hfma2(g2, x2, gh[c]); gh[c] = __hfma2(g3, x3, gh[c]);
-                                            uh[c] = __hfma2(u0, x0, uh[c]); uh[c] = __hfma2(u1, x1, uh[c]);
-                                            uh[c] = __hfma2(u2, x2, uh[c]); uh[c] = __hfma2(u3, x3, uh[c]);
+                                            float cg = ag[c];
+                                            cg = ds41_fma_trellis_bits_bf16x2(g0, xv.x, cg);
+                                            cg = ds41_fma_trellis_bits_bf16x2(g1, xv.y, cg);
+                                            cg = ds41_fma_trellis_bits_bf16x2(g2, xv.z, cg);
+                                            cg = ds41_fma_trellis_bits_bf16x2(g3, xv.w, cg);
+                                            ag[c] = cg;
+                                            float cu = au[c];
+                                            cu = ds41_fma_trellis_bits_bf16x2(u0, xv.x, cu);
+                                            cu = ds41_fma_trellis_bits_bf16x2(u1, xv.y, cu);
+                                            cu = ds41_fma_trellis_bits_bf16x2(u2, xv.z, cu);
+                                            cu = ds41_fma_trellis_bits_bf16x2(u3, xv.w, cu);
+                                            au[c] = cu;
                                         }
                                     }
-                                }
-                            }
-                            #pragma unroll
-                            for (int c = 0; c < 4; ++c) {
-                                if (c < c_rem) {
-                                    const float2 fg = __half22float2(gh[c]);
-                                    const float2 fu = __half22float2(uh[c]);
-                                    ag[c] += fg.x + fg.y;
-                                    au[c] += fu.x + fu.y;
                                 }
                             }
                             if (!whole) __syncwarp();
@@ -7430,7 +7419,7 @@ void k_ds41_jangt_pair_swiglu_grouped(
 template <int STEP_BITS, int SH1, int SH2, int SH3, uint32_t MULT, bool HAS_OUTLIERS>
 __global__ __launch_bounds__(64, (STEP_BITS <= 12) ? 10 : ((STEP_BITS <= 16) ? 8 : 6))
 void k_ds41_jangt_down_grouped(
-    const __half2*       __restrict__ mid_h2,      /* [routes, K/2] */
+    const __nv_bfloat162* __restrict__ mid_h2,     /* [routes, K/2] (packed BF16x2) */
     const float*         __restrict__ mid_sc,      /* [routes] */
     const float*         __restrict__ mid_bias,    /* [routes] */
     const __nv_bfloat16* __restrict__ mid_raw,     /* [routes, K] */
@@ -7556,7 +7545,7 @@ void k_ds41_jangt_down_grouped(
                 const int sl   = __ldg(grp_slots + grp * 16);
                 const float xsc = __ldg(mid_sc + sl);
                 const float xb  = __ldg(mid_bias + sl);
-                const __half2* xh = mid_h2 + static_cast<size_t>(sl) * (K >> 1);
+                const __nv_bfloat162* xh = mid_h2 + static_cast<size_t>(sl) * (K >> 1);
                 const int r_base = sub * 4;
                 float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
@@ -7566,34 +7555,24 @@ void k_ds41_jangt_down_grouped(
                     const int br1 = (r_base + 1) * W + w_chunk;
                     const int br2 = (r_base + 2) * W + w_chunk;
                     const int br3 = (r_base + 3) * W + w_chunk;
-                    __half2 ah0 = __floats2half2_rn(0.0f, 0.0f), ah1 = __floats2half2_rn(0.0f, 0.0f);
-                    __half2 ah2 = __floats2half2_rn(0.0f, 0.0f), ah3 = __floats2half2_rn(0.0f, 0.0f);
                     #pragma unroll
                     for (int sk = 0; sk < 4; ++sk) {
                         if (g8_chunk + sk * 16 >= n_groups8) break;
                         const int g8 = g8_chunk + sk * 16 + slane;
                         const uint4 xv = __ldg(reinterpret_cast<const uint4*>(xh + g8 * 4));
-                        const __half2 x0 = *reinterpret_cast<const __half2*>(&xv.x);
-                        const __half2 x1 = *reinterpret_cast<const __half2*>(&xv.y);
-                        const __half2 x2 = *reinterpret_cast<const __half2*>(&xv.z);
-                        const __half2 x3 = *reinterpret_cast<const __half2*>(&xv.w);
                         const int sw0 = sk * SUB_WORDS + lwi;
-                        auto acc_row = [&](int br, __half2& ah) {
+                        auto acc_row = [&](int br, float& a) {
                             const uint32_t w0 = sw[br + sw0];
                             const uint32_t w1 = (lsh + SH3 + 12 > 32) ? sw[br + sw0 + 1] : 0u;
                             const uint32_t b  = (lsh == 0) ? w0 : __funnelshift_r(w0, w1, lsh);
-                            ah = __hfma2(ds41_decode_trellis_raw_h2<MULT>( b         & 0xFFFu), x0, ah);
-                            ah = __hfma2(ds41_decode_trellis_raw_h2<MULT>((b >> SH1) & 0xFFFu), x1, ah);
-                            ah = __hfma2(ds41_decode_trellis_raw_h2<MULT>((b >> SH2) & 0xFFFu), x2, ah);
-                            ah = __hfma2(ds41_decode_trellis_raw_h2<MULT>((b >> SH3) & 0xFFFu), x3, ah);
+                            a = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>( b         & 0xFFFu), xv.x, a);
+                            a = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>((b >> SH1) & 0xFFFu), xv.y, a);
+                            a = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>((b >> SH2) & 0xFFFu), xv.z, a);
+                            a = ds41_fma_trellis_bits_bf16x2(ds41_decode_trellis_raw_bits<MULT>((b >> SH3) & 0xFFFu), xv.w, a);
                         };
-                        acc_row(br0, ah0); acc_row(br1, ah1);
-                        acc_row(br2, ah2); acc_row(br3, ah3);
+                        acc_row(br0, a0); acc_row(br1, a1);
+                        acc_row(br2, a2); acc_row(br3, a3);
                     }
-                    const float2 f0 = __half22float2(ah0), f1 = __half22float2(ah1);
-                    const float2 f2 = __half22float2(ah2), f3 = __half22float2(ah3);
-                    a0 += f0.x + f0.y; a1 += f1.x + f1.y;
-                    a2 += f2.x + f2.y; a3 += f3.x + f3.y;
                 }
                 auto red16 = [](float v) -> float {
                     v += __shfl_xor_sync(0xffffffffu, v, 8);
@@ -7638,9 +7617,6 @@ void k_ds41_jangt_down_grouped(
                         for (int g8_chunk = 0; g8_chunk < n_groups8; g8_chunk += 64) {
                             if (!whole) load_chunk(dp, g8_chunk, keep_l2);
                             const int br = whole ? ((r_base + rr) * W + (g8_chunk >> 5) * STEP_BITS) : (sub * CHUNK_STRIDE);
-                            __half2 ah[4];
-                            #pragma unroll
-                            for (int c = 0; c < 4; ++c) ah[c] = __floats2half2_rn(0.0f, 0.0f);
                             #pragma unroll
                             for (int sk = 0; sk < 4; ++sk) {
                                 if (g8_chunk + sk * 16 >= n_groups8) break;
@@ -7650,28 +7626,23 @@ void k_ds41_jangt_down_grouped(
                                     const uint32_t w0 = sw[br + sw0];
                                     const uint32_t w1 = (lsh + SH3 + 12 > 32) ? sw[br + sw0 + 1] : 0u;
                                     const uint32_t b  = (lsh == 0) ? w0 : __funnelshift_r(w0, w1, lsh);
-                                    const __half2 v0 = ds41_decode_trellis_raw_h2<MULT>( b         & 0xFFFu);
-                                    const __half2 v1 = ds41_decode_trellis_raw_h2<MULT>((b >> SH1) & 0xFFFu);
-                                    const __half2 v2 = ds41_decode_trellis_raw_h2<MULT>((b >> SH2) & 0xFFFu);
-                                    const __half2 v3 = ds41_decode_trellis_raw_h2<MULT>((b >> SH3) & 0xFFFu);
+                                    const uint32_t v0 = ds41_decode_trellis_raw_bits<MULT>( b         & 0xFFFu);
+                                    const uint32_t v1 = ds41_decode_trellis_raw_bits<MULT>((b >> SH1) & 0xFFFu);
+                                    const uint32_t v2 = ds41_decode_trellis_raw_bits<MULT>((b >> SH2) & 0xFFFu);
+                                    const uint32_t v3 = ds41_decode_trellis_raw_bits<MULT>((b >> SH3) & 0xFFFu);
                                     #pragma unroll
                                     for (int c = 0; c < 4; ++c) {
                                         if (c < c_rem) {
                                             const uint4 xv = __ldg(reinterpret_cast<const uint4*>(
                                                 mid_h2 + static_cast<size_t>(sls[c]) * (K >> 1) + g8 * 4));
-                                            ah[c] = __hfma2(v0, *reinterpret_cast<const __half2*>(&xv.x), ah[c]);
-                                            ah[c] = __hfma2(v1, *reinterpret_cast<const __half2*>(&xv.y), ah[c]);
-                                            ah[c] = __hfma2(v2, *reinterpret_cast<const __half2*>(&xv.z), ah[c]);
-                                            ah[c] = __hfma2(v3, *reinterpret_cast<const __half2*>(&xv.w), ah[c]);
+                                            float ca = acc[c];
+                                            ca = ds41_fma_trellis_bits_bf16x2(v0, xv.x, ca);
+                                            ca = ds41_fma_trellis_bits_bf16x2(v1, xv.y, ca);
+                                            ca = ds41_fma_trellis_bits_bf16x2(v2, xv.z, ca);
+                                            ca = ds41_fma_trellis_bits_bf16x2(v3, xv.w, ca);
+                                            acc[c] = ca;
                                         }
                                     }
-                                }
-                            }
-                            #pragma unroll
-                            for (int c = 0; c < 4; ++c) {
-                                if (c < c_rem) {
-                                    const float2 f = __half22float2(ah[c]);
-                                    acc[c] += f.x + f.y;
                                 }
                             }
                             if (!whole) __syncwarp();
@@ -7715,7 +7686,7 @@ void k_ds41_jangt_down_grouped(
 /* Zero-__syncthreads() Warp-Independent 64t JANGH2 (2/3/4b) Down (M=1..16, 0-ULP!). */
 template <int BITS>
 __global__ __launch_bounds__(64, 8) void k_ds41_jangh_down_grouped(
-    const __half2*  __restrict__ mid_h2,        /* [routes, K/2] */
+    const __nv_bfloat162* __restrict__ mid_h2,  /* [routes, K/2] (packed BF16x2) */
     const float*    __restrict__ mid_sc,        /* [routes] */
     const int32_t*  __restrict__ grp_exp,
     const int32_t*  __restrict__ grp_cnt,
@@ -7745,25 +7716,18 @@ __global__ __launch_bounds__(64, 8) void k_ds41_jangh_down_grouped(
         const int pieces       = K >> 5;
         const int row_words    = pieces * BITS;
 
-        constexpr float kSubF = (BITS == 2) ? 513.5f : ((BITS == 3) ? 515.5f : 519.5f);
-        constexpr float kAF   = (BITS == 2) ? 0.8930000f : ((BITS == 3) ? 0.4712500f : 0.2405000f);
-        constexpr float kBF   = (BITS == 2) ? 0.0506500f : ((BITS == 3) ? 0.0116000f : 0.0021000f);
-        const __half2 h_sub = __floats2half2_rn(kSubF, kSubF);
-        const __half2 h_a   = __floats2half2_rn(kAF, kAF);
-        const __half2 h_b   = __floats2half2_rn(kBF, kBF);
-
         __shared__ alignas(16) uint32_t s_w[2][ROWS_WARP * STAGE_W];
-        __shared__ alignas(16) __half2  s_lut[1 << (2 * BITS)];
+        __shared__ alignas(16) float2   s_lut[1 << (2 * BITS)];
 
         if constexpr (BITS == 2) {
-            if (tid < 16) s_lut[tid] = ds41_decode_jangh_pair_h2<2>(static_cast<uint32_t>(tid), h_sub, h_a, h_b);
+            if (tid < 16) s_lut[tid] = ds41_decode_jangh_pair_f32x2<2>(static_cast<uint32_t>(tid));
         } else if constexpr (BITS == 3) {
-            s_lut[tid] = ds41_decode_jangh_pair_h2<3>(static_cast<uint32_t>(tid), h_sub, h_a, h_b);
+            s_lut[tid] = ds41_decode_jangh_pair_f32x2<3>(static_cast<uint32_t>(tid));
         } else {
-            s_lut[tid]       = ds41_decode_jangh_pair_h2<4>(static_cast<uint32_t>(tid),       h_sub, h_a, h_b);
-            s_lut[tid +  64] = ds41_decode_jangh_pair_h2<4>(static_cast<uint32_t>(tid +  64), h_sub, h_a, h_b);
-            s_lut[tid + 128] = ds41_decode_jangh_pair_h2<4>(static_cast<uint32_t>(tid + 128), h_sub, h_a, h_b);
-            s_lut[tid + 192] = ds41_decode_jangh_pair_h2<4>(static_cast<uint32_t>(tid + 192), h_sub, h_a, h_b);
+            s_lut[tid]       = ds41_decode_jangh_pair_f32x2<4>(static_cast<uint32_t>(tid));
+            s_lut[tid +  64] = ds41_decode_jangh_pair_f32x2<4>(static_cast<uint32_t>(tid +  64));
+            s_lut[tid + 128] = ds41_decode_jangh_pair_f32x2<4>(static_cast<uint32_t>(tid + 128));
+            s_lut[tid + 192] = ds41_decode_jangh_pair_f32x2<4>(static_cast<uint32_t>(tid + 192));
         }
         __syncthreads();
 
@@ -7840,7 +7804,7 @@ __global__ __launch_bounds__(64, 8) void k_ds41_jangh_down_grouped(
             };
 
             auto lut_q = [&](int q, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
-                             __half2& p0, __half2& p1, __half2& p2, __half2& p3) {
+                             float2& p0, float2& p1, float2& p2, float2& p3) {
                 if constexpr (BITS == 2) {
                     const uint32_t ww = (q < 2) ? w0 : w1;
                     const uint32_t hw = (q & 1) ? (ww >> 16) : ww;
@@ -7872,7 +7836,7 @@ __global__ __launch_bounds__(64, 8) void k_ds41_jangh_down_grouped(
                 const int c_rem = min(4, cnt - c_base);
                 const bool keep_l2 = (c_base + 4 < cnt);
                 int sls[4];
-                const __half2* xb[4];
+                const __nv_bfloat162* xb[4];
                 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
                     sls[c] = (c < c_rem) ? __ldg(grp_slots + grp * 16 + c_base + c) : 0;
@@ -7887,28 +7851,25 @@ __global__ __launch_bounds__(64, 8) void k_ds41_jangh_down_grouped(
                         if (pc < chunk_end) {
                             uint32_t w0, w1, w2, w3;
                             load_w(pc, pc_chunk, w0, w1, w2, w3);
-                            __half2 sh[4] = {__floats2half2_rn(0.0f, 0.0f), __floats2half2_rn(0.0f, 0.0f),
-                                             __floats2half2_rn(0.0f, 0.0f), __floats2half2_rn(0.0f, 0.0f)};
                             #pragma unroll
                             for (int q = 0; q < 4; ++q) {
-                                __half2 p0, p1, p2, p3;
+                                float2 p0, p1, p2, p3;
                                 lut_q(q, w0, w1, w2, w3, p0, p1, p2, p3);
                                 #pragma unroll
                                 for (int c = 0; c < 4; ++c) {
                                     if (c < c_rem) {
                                         const uint4 xv = __ldg(reinterpret_cast<const uint4*>(xb[c] + pc * 16) + q);
-                                        sh[c] = __hfma2(p0, *reinterpret_cast<const __half2*>(&xv.x), sh[c]);
-                                        sh[c] = __hfma2(p1, *reinterpret_cast<const __half2*>(&xv.y), sh[c]);
-                                        sh[c] = __hfma2(p2, *reinterpret_cast<const __half2*>(&xv.z), sh[c]);
-                                        sh[c] = __hfma2(p3, *reinterpret_cast<const __half2*>(&xv.w), sh[c]);
+                                        float ca = acc[c];
+                                        ca = fmaf(p0.x, __uint_as_float(xv.x << 16), ca);
+                                        ca = fmaf(p0.y, __uint_as_float(xv.x & 0xffff0000u), ca);
+                                        ca = fmaf(p1.x, __uint_as_float(xv.y << 16), ca);
+                                        ca = fmaf(p1.y, __uint_as_float(xv.y & 0xffff0000u), ca);
+                                        ca = fmaf(p2.x, __uint_as_float(xv.z << 16), ca);
+                                        ca = fmaf(p2.y, __uint_as_float(xv.z & 0xffff0000u), ca);
+                                        ca = fmaf(p3.x, __uint_as_float(xv.w << 16), ca);
+                                        ca = fmaf(p3.y, __uint_as_float(xv.w & 0xffff0000u), ca);
+                                        acc[c] = ca;
                                     }
-                                }
-                            }
-                            #pragma unroll
-                            for (int c = 0; c < 4; ++c) {
-                                if (c < c_rem) {
-                                    const float2 f = __half22float2(sh[c]);
-                                    acc[c] += f.x + f.y;
                                 }
                             }
                         }
@@ -8501,8 +8462,10 @@ __global__ __launch_bounds__(256, 2) void k_ds41_jangt_pf_e4m3_tc(
         const int c16_gl  = gl >> 1;
         const int sub_gl  = gl & 1;
 
-        const __half2 h_inv_sc  = __floats2half2_rn(inv_sd0 * kFp8WeightScale, inv_sd1 * kFp8WeightScale);
-        const __half2 h_bias_sc = __floats2half2_rn(neg_mu_inv0 * kFp8WeightScale, neg_mu_inv1 * kFp8WeightScale);
+        const float f_inv0  = inv_sd0 * kFp8WeightScale;
+        const float f_inv1  = inv_sd1 * kFp8WeightScale;
+        const float f_bias0 = neg_mu_inv0 * kFp8WeightScale;
+        const float f_bias1 = neg_mu_inv1 * kFp8WeightScale;
         const bool even_w = ((W & 1) == 0);
 
         auto load_x_tile = [&](int k0, int cnt) {
@@ -8560,14 +8523,14 @@ __global__ __launch_bounds__(256, 2) void k_ds41_jangt_pf_e4m3_tc(
                     const uint32_t p0   = s_wraw[slot][rr][sw_base];
                     const uint32_t p1   = need_hi ? s_wraw[slot][rr][sw_base + 1] : 0u;
                     const uint32_t bits = (sh == 0) ? p0 : __funnelshift_r(p0, p1, sh);
-                    const __half2 v0 = __hfma2(ds41_decode_trellis_raw_h2<MULT>( bits         & 0xFFFu), h_inv_sc, h_bias_sc);
-                    const __half2 v1 = __hfma2(ds41_decode_trellis_raw_h2<MULT>((bits >> SH1) & 0xFFFu), h_inv_sc, h_bias_sc);
-                    const __half2 v2 = __hfma2(ds41_decode_trellis_raw_h2<MULT>((bits >> SH2) & 0xFFFu), h_inv_sc, h_bias_sc);
-                    const __half2 v3 = __hfma2(ds41_decode_trellis_raw_h2<MULT>((bits >> SH3) & 0xFFFu), h_inv_sc, h_bias_sc);
-                    const uint32_t qa = ds41_cvt_h2_e4m3x2(*reinterpret_cast<const uint32_t*>(&v0)) |
-                                       (ds41_cvt_h2_e4m3x2(*reinterpret_cast<const uint32_t*>(&v1)) << 16);
-                    const uint32_t qb = ds41_cvt_h2_e4m3x2(*reinterpret_cast<const uint32_t*>(&v2)) |
-                                       (ds41_cvt_h2_e4m3x2(*reinterpret_cast<const uint32_t*>(&v3)) << 16);
+                    auto dec_e4m3x2 = [&](uint32_t st12) -> uint32_t {
+                        const float2 r = ds41_decode_trellis_raw_f32x2<MULT>(st12);
+                        return ds41_cvt_f32x2_e4m3x2(fmaf(r.x, f_inv0, f_bias0), fmaf(r.y, f_inv1, f_bias1));
+                    };
+                    const uint32_t qa = dec_e4m3x2( bits         & 0xFFFu) |
+                                       (dec_e4m3x2((bits >> SH1) & 0xFFFu) << 16);
+                    const uint32_t qb = dec_e4m3x2((bits >> SH2) & 0xFFFu) |
+                                       (dec_e4m3x2((bits >> SH3) & 0xFFFu) << 16);
                     *reinterpret_cast<uint2*>(&s_w[rr][ds41_swz64_u4(rr, c16_gl) * 16 + sub_gl * 8]) = make_uint2(qa, qb);
                 } else {
                     *reinterpret_cast<uint2*>(&s_w[rr][ds41_swz64_u4(rr, c16_gl) * 16 + sub_gl * 8]) = make_uint2(0u, 0u);
@@ -9479,11 +9442,6 @@ __device__ __forceinline__ uint32_t ds41_cvt_f32x2_e2m1x2(float v_lo, float v_hi
 #endif
 }
 
-__device__ __forceinline__ uint32_t ds41_cvt_h2_e2m1x2(__half2 h) {
-    const float2 f = __half22float2(h);
-    return ds41_cvt_f32x2_e2m1x2(f.x, f.y);
-}
-
 /* 3-Bucket EP-Aware Counting Sort + Adaptive Tile List Builder (BM=32, 64, 128!).
  * d_num_tiles[0..2] = ntiles per bucket, [3..5] = tile_off per bucket, [6] = total_loc. */
 __global__ __launch_bounds__(256, 4) void k_ds41_pf_sort_and_tile_b3(
@@ -9836,14 +9794,17 @@ __global__ __launch_bounds__(256, (BM == 32 && BN == 64 && STEP_BITS <= 12) ? 4 
         const int lb_half = (lane >> 3) & 1;
         const int lb_pair = lane >> 4;
 
-        /* Populate 4 KiB E2M1 LUT ONCE per persistent CTA (16 cycles total!) */
+        /* Populate 4 KiB E2M1 LUT ONCE per persistent CTA (exact FP32, 0 FP16 half2 ops!) */
         {
-            const __half2 h_inv_sc  = __floats2half2_rn(inv_sd0 * kDs41JangtFp4Scale, inv_sd1 * kDs41JangtFp4Scale);
-            const __half2 h_bias_sc = __floats2half2_rn(neg_mu_inv0 * kDs41JangtFp4Scale, neg_mu_inv1 * kDs41JangtFp4Scale);
+            const float f_inv0  = inv_sd0 * kDs41JangtFp4Scale;
+            const float f_inv1  = inv_sd1 * kDs41JangtFp4Scale;
+            const float f_bias0 = neg_mu_inv0 * kDs41JangtFp4Scale;
+            const float f_bias1 = neg_mu_inv1 * kDs41JangtFp4Scale;
             #pragma unroll 4
             for (int i = tid; i < 4096; i += 256) {
-                const __half2 hv = __hfma2(ds41_decode_trellis_raw_h2<MULT>(static_cast<uint32_t>(i)), h_inv_sc, h_bias_sc);
-                s_e2m1_lut[i] = static_cast<uint8_t>(ds41_cvt_h2_e2m1x2(hv));
+                const float2 raw = ds41_decode_trellis_raw_f32x2<MULT>(static_cast<uint32_t>(i));
+                s_e2m1_lut[i] = static_cast<uint8_t>(ds41_cvt_f32x2_e2m1x2(
+                    fmaf(raw.x, f_inv0, f_bias0), fmaf(raw.y, f_inv1, f_bias1)));
             }
         }
         __syncthreads();

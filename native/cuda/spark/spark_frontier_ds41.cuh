@@ -2960,13 +2960,13 @@ struct Ds41Runtime {
     int32_t*       d_jmoe_grp_slots      = nullptr; /* [16 * top_k * 16] */
     int32_t*       d_jmoe_num_grps       = nullptr; /* [1] */
     int32_t*       d_jmoe_tile_ctr       = nullptr; /* [4] */
-    __half2*       d_jmoe_x_h2           = nullptr; /* [16 * top_k, D/2] */
+    __nv_bfloat162* d_jmoe_x_h2           = nullptr; /* [16 * top_k, D/2] (packed BF16x2, zero FP16) */
     float*         d_jmoe_x_sc           = nullptr; /* [16 * top_k] */
     float*         d_jmoe_x_bias         = nullptr; /* [16 * top_k] */
     float*         d_jmoe_xout_g         = nullptr; /* [16 * top_k * 4] */
     float*         d_jmoe_xout_u         = nullptr; /* [16 * top_k * 4] */
     float*         d_jmoe_xout_dn        = nullptr; /* [16 * top_k * 4] */
-    __half2*       d_jmoe_mid_h2         = nullptr; /* [16 * top_k, moe_i_len/2] */
+    __nv_bfloat162* d_jmoe_mid_h2         = nullptr; /* [16 * top_k, moe_i_len/2] (packed BF16x2, zero FP16) */
     float*         d_jmoe_mid_sc         = nullptr; /* [16 * top_k] */
     float*         d_jmoe_mid_bias       = nullptr; /* [16 * top_k] */
     __nv_bfloat16* d_jmoe_mid_bf16       = nullptr; /* [M_cap * top_k, moe_i_len] */
@@ -3382,13 +3382,13 @@ struct Ds41Runtime {
                 alloc(&d_jmoe_grp_slots, r16 * 16ULL * sizeof(int32_t)) &&
                 alloc(&d_jmoe_num_grps,  sizeof(int32_t)) &&
                 alloc(&d_jmoe_tile_ctr,  4ULL * sizeof(int32_t)) &&
-                alloc(&d_jmoe_x_h2,      r16 * static_cast<size_t>(hidden_size >> 1u) * sizeof(__half2)) &&
+                alloc(&d_jmoe_x_h2,      r16 * static_cast<size_t>(hidden_size >> 1u) * sizeof(__nv_bfloat162)) &&
                 alloc(&d_jmoe_x_sc,      r16 * sizeof(float)) &&
                 alloc(&d_jmoe_x_bias,    r16 * sizeof(float)) &&
                 alloc(&d_jmoe_xout_g,    r16 * 4ULL * sizeof(float)) &&
                 alloc(&d_jmoe_xout_u,    r16 * 4ULL * sizeof(float)) &&
                 alloc(&d_jmoe_xout_dn,   r16 * 4ULL * sizeof(float)) &&
-                alloc(&d_jmoe_mid_h2,    r16 * static_cast<size_t>(moe_i_len >> 1u) * sizeof(__half2)) &&
+                alloc(&d_jmoe_mid_h2,    r16 * static_cast<size_t>(moe_i_len >> 1u) * sizeof(__nv_bfloat162)) &&
                 alloc(&d_jmoe_mid_sc,    r16 * sizeof(float)) &&
                 alloc(&d_jmoe_mid_bias,  r16 * sizeof(float));
             if (!ok16) return false;
