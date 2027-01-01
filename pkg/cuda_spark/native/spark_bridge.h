@@ -127,6 +127,21 @@ int32_t  be_spark_v2_load_prefix_ssd(
     uint32_t *out_restored_tokens,
     be_session_step_out_v2_t *out_stats);
 int32_t  be_spark_v2_reset_session(uint64_t handle, uint64_t session_id);
+int32_t  be_spark_v2_eval_logits(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t token_id,
+    float *out_logits_f32,
+    uint32_t vocab_cap,
+    uint32_t *out_vocab_len,
+    be_session_step_out_v2_t *out_stats);
+int32_t  be_spark_v2_decode_batch_v2(
+    uint64_t handle,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    int32_t *out_tokens,
+    be_session_step_out_v2_t *out_stats);
 uint64_t be_spark_v2_phys_footprint_bytes(void);
 
 #endif /* BLOODENGINE_SPARK_BRIDGE_H */

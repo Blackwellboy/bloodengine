@@ -714,6 +714,10 @@ typedef int32_t  (*fn_spark_v2_save_prefix_ssd)(
 typedef int32_t  (*fn_spark_v2_load_prefix_ssd)(
     be_engine_v2_t *, uint64_t, const char *, uint32_t *, be_session_step_out_v2_t *);
 typedef int32_t  (*fn_spark_v2_reset_session)(be_engine_v2_t *, uint64_t);
+typedef int32_t  (*fn_spark_v2_eval_logits)(
+    be_engine_v2_t *, uint64_t, int32_t, float *, uint32_t, uint32_t *, be_session_step_out_v2_t *);
+typedef int32_t  (*fn_spark_v2_decode_batch_v2)(
+    be_engine_v2_t *, uint32_t, const uint64_t *, const int32_t *, int32_t *, be_session_step_out_v2_t *);
 typedef uint64_t (*fn_spark_v2_phys_footprint)(void);
 
 typedef struct BeSparkV2Api {
@@ -728,6 +732,8 @@ typedef struct BeSparkV2Api {
     fn_spark_v2_save_prefix_ssd save_prefix_ssd;
     fn_spark_v2_load_prefix_ssd load_prefix_ssd;
     fn_spark_v2_reset_session reset_session;
+    fn_spark_v2_eval_logits eval_logits;
+    fn_spark_v2_decode_batch_v2 decode_batch_v2;
     fn_spark_v2_phys_footprint phys_footprint;
 } BeSparkV2Api;
 
@@ -802,6 +808,10 @@ static int32_t try_bind_spark_v2_so_locked(const char *path) {
         (fn_spark_v2_load_prefix_ssd)dlsym(h, "be_engine_v2_load_prefix_ssd");
     g_spark_v2_api.reset_session =
         (fn_spark_v2_reset_session)dlsym(h, "be_engine_v2_reset_session");
+    g_spark_v2_api.eval_logits =
+        (fn_spark_v2_eval_logits)dlsym(h, "be_engine_v2_eval_logits");
+    g_spark_v2_api.decode_batch_v2 =
+        (fn_spark_v2_decode_batch_v2)dlsym(h, "be_engine_v2_decode_batch_v2");
     g_spark_v2_api.phys_footprint =
         (fn_spark_v2_phys_footprint)dlsym(h, "be_process_phys_footprint_bytes");
     return BE_OK;
@@ -1094,6 +1104,62 @@ int32_t be_spark_v2_reset_session(uint64_t handle, uint64_t session_id) {
     return fn(eng, session_id);
 }
 
+int32_t be_spark_v2_eval_logits(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t token_id,
+    float *out_logits_f32,
+    uint32_t vocab_cap,
+    uint32_t *out_vocab_len,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (out_vocab_len) *out_vocab_len = 0u;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!out_logits_f32 || vocab_cap == 0u || !out_vocab_len) return BE_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&g_spark_v2_lock);
+    be_engine_v2_t *eng = lookup_spark_v2_handle_locked(handle);
+    fn_spark_v2_eval_logits fn = g_spark_v2_api.eval_logits;
+    pthread_mutex_unlock(&g_spark_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) return BE_ERR_UNSUPPORTED;
+
+    int32_t rc = fn(eng, session_id, token_id, out_logits_f32, vocab_cap, out_vocab_len, out_stats);
+    if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
+        out_stats->phys_footprint_bytes = be_spark_v2_phys_footprint_bytes();
+    }
+    return rc;
+}
+
+int32_t be_spark_v2_decode_batch_v2(
+    uint64_t handle,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    int32_t *out_tokens,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (slot_count == 0u || slot_count > 64u || !session_ids || !last_tokens || !out_tokens) {
+        return BE_ERR_INVALID_ARG;
+    }
+
+    pthread_mutex_lock(&g_spark_v2_lock);
+    be_engine_v2_t *eng = lookup_spark_v2_handle_locked(handle);
+    fn_spark_v2_decode_batch_v2 fn = g_spark_v2_api.decode_batch_v2;
+    pthread_mutex_unlock(&g_spark_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) return BE_ERR_UNSUPPORTED;
+
+    int32_t rc = fn(eng, slot_count, session_ids, last_tokens, out_tokens, out_stats);
+    if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
+        out_stats->phys_footprint_bytes = be_spark_v2_phys_footprint_bytes();
+    }
+    return rc;
+}
+
 #else
 
 int32_t be_spark_v2_load_so(const char *explicit_path) {
@@ -1165,6 +1231,27 @@ int32_t be_spark_v2_load_prefix_ssd(
 int32_t be_spark_v2_reset_session(uint64_t handle, uint64_t session_id) {
     (void)handle; (void)session_id;
     return BE_ERR_UNAVAILABLE;
+}
+
+int32_t be_spark_v2_eval_logits(
+    uint64_t handle, uint64_t session_id, int32_t token_id,
+    float *out_logits_f32, uint32_t vocab_cap, uint32_t *out_vocab_len,
+    be_session_step_out_v2_t *out_stats)
+{
+    (void)handle; (void)session_id; (void)token_id; (void)out_logits_f32; (void)vocab_cap;
+    if (out_vocab_len) *out_vocab_len = 0u;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    return BE_ERR_UNSUPPORTED;
+}
+
+int32_t be_spark_v2_decode_batch_v2(
+    uint64_t handle, uint32_t slot_count,
+    const uint64_t *session_ids, const int32_t *last_tokens, int32_t *out_tokens,
+    be_session_step_out_v2_t *out_stats)
+{
+    (void)handle; (void)slot_count; (void)session_ids; (void)last_tokens; (void)out_tokens;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    return BE_ERR_UNSUPPORTED;
 }
 
 uint64_t be_spark_v2_phys_footprint_bytes(void) {
