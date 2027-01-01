@@ -6538,6 +6538,9 @@ pub const REP_RING_MASK: u64 = 4095u64
 pub const REP_NGRAM_BUCKETS: u64 = 4096u64
 pub const REP_SCRATCH_CAP: u64 = 512u64
 pub const REP_SCRATCH_MASK: u64 = 511u64
+pub const REP_HEAD_MIN_HITS: u32 = 16u32
+pub const REP_HEAD_MIN_SPAN: u64 = 1024u64
+pub const REP_HEAD_MAX_SPAN: u64 = 3072u64
 pub const REP_NO_POS: u64 = 18446744073709551615u64
 
 /// Which repetition tier triggered in `RepetitionLoopDetector`.
@@ -6585,7 +6588,9 @@ pub struct RepetitionCheckResult {
 /// - Tier 2: exact long cycle (`>= 1024` tokens, periods `65..=512` via O(1) 4-gram anchor chain)
 /// - Tier 3: 3-metric near-repeat over 256-token window (`distinct_ratio < 0.20`, `4-gram diversity < 0.35`,
 ///   `second-half novelty < 0.10`) using epoch-stamped open-addressed scratch tables (0 allocs, 0 memset!)
-/// - Tier 4: fixed-head / reworded-tail recurring 6-token stem (`>= 4` non-overlapping occurrences in 512 tokens)
+/// - Tier 4: fixed-head / reworded-tail recurring 6-token stem (`>= 16` non-overlapping occurrences over `>= 1024`
+///   tokens). Lists, test files and sums look the same way, so it only closes an open think block, once, and never
+///   ends an answer.
 /// - Checks EVERY committed token inside speculative bursts, abstains inside open tool calls, and
 ///   provides one-shot think-block recovery!
 pub struct RepetitionLoopDetector {
@@ -6789,7 +6794,7 @@ priv fn rep_check_tier3_near_repeat(mut det: RepetitionLoopDetector, n: u64, win
 
 @inline
 priv fn rep_check_tier4_fixed_head(det: RepetitionLoopDetector, n: u64, win: u64) -> u32 {
-    if win < 48u64 || n < 6u64 {
+    if win < REP_HEAD_MIN_SPAN {
         return 0u32
     }
     let head_start = n - 6u64
@@ -6808,9 +6813,9 @@ priv fn rep_check_tier4_fixed_head(det: RepetitionLoopDetector, n: u64, win: u64
     let first_gap: u32 = 0u32
     let cur = det.ngram_heads[b]
     let probes: u32 = 0u32
-    while cur != REP_NO_POS && probes < 32u32 {
+    while cur != REP_NO_POS && probes < 128u32 {
         probes += 1u32
-        if cur < det.reset_base || head_start < cur || (head_start - cur) > 512u64 || (n - cur) >= REP_RING_CAP {
+        if cur < det.reset_base || head_start < cur || (head_start - cur) > REP_HEAD_MAX_SPAN || (n - cur) >= REP_RING_CAP {
             break
         }
         if cur < last_hit_pos {
@@ -6838,7 +6843,7 @@ priv fn rep_check_tier4_fixed_head(det: RepetitionLoopDetector, n: u64, win: u64
                 }
                 hits += 1u32
                 last_hit_pos = cur
-                if hits >= 4u32 && saw_reworded_tail {
+                if hits >= REP_HEAD_MIN_HITS && (head_start - cur) >= REP_HEAD_MIN_SPAN && saw_reworded_tail {
                     return first_gap
                 }
             }
@@ -6905,7 +6910,7 @@ pub fn RepetitionLoopDetector.observe_token(
         } else if win >= 256u64 && ((raw_win & 7u64) == 0u64) && rep_check_tier3_near_repeat(mut det, n, win) {
             triggered_tier = .Tier3NearRepeat
             period = 256u32
-        } else {
+        } else if ctx == .OpenReasoning && !det.think_recovery_used {
             let p4 = rep_check_tier4_fixed_head(det, n, win)
             if p4 > 0u32 {
                 triggered_tier = .Tier4FixedHeadRecurring
