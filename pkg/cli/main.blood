@@ -1754,7 +1754,10 @@ priv fn dispatch_metal_v2_serve_cmd(
         .IsAvailable { engine_handle } => {
             .Avail { ok: engine_handle != 0u64 && bloodengine.metal.is_metal_v2_loaded() }
         },
-        .Prefill { engine_handle, session_id, prompt_ids } => {
+        .Prefill { engine_handle, session_id, prompt_ids, cache_salt_hash } => {
+            // Wave 27C will also thread `cache_salt_hash` across C ABI v2 into native `eff_tag`
+            // so native `lookup_prefix_lcp` isolates salted tenants without touching Blood.
+            let _ = cache_salt_hash
             let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
             match try h.prefill_ids(session_id, prompt_ids) {
                 .Ok((first_tok, st)) => .Prefill {
@@ -2981,6 +2984,11 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
         ram_cache_mb: if cfg.prefix_cache == "pure-ssd" { 0u32 } else if cfg.ram_cache_mb > 0u32 { cfg.ram_cache_mb } else { 512u32 },
         ssd_cache_mb: ssd_mb,
         model_arch: model_arch,
+        has_audio: cfg.smoke || !cfg.audio_bin.is_empty(),
+        has_tts: cfg.smoke || !cfg.tts_bin.is_empty(),
+        has_image_gen: cfg.smoke || !cfg.diffusion_bin.is_empty(),
+        has_video_gen: cfg.smoke || !cfg.diffusion_bin.is_empty(),
+        has_decisions: cfg.smoke || !cfg.decision_bin.is_empty(),
         max_batch_slots: if cfg.max_batch == 0u32 { 16u32 } else if cfg.max_batch > 16u32 { 16u32 } else { cfg.max_batch },
         allow_stub_placeholders: cfg.smoke,
     })

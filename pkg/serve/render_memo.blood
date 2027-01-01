@@ -1383,7 +1383,19 @@ priv fn render_preamble(
                 out.push("<|im_end|>\n")
             }
         },
-        .ChatMlQwen | .MiniMaxM3 | .MiniCpmO | .MiMo | .MiniCpm => {
+        .ChatMlQwen => {
+            if !tools_json.is_empty() || !dir.is_empty() {
+                out.push("<|im_start|>system\n")
+                if !tools_json.is_empty() {
+                    out.push("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
+                    out.push(tools_json)
+                    out.push("\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>")
+                }
+                append_tool_choice_directive_if_any(mut out, dir)
+                out.push("<|im_end|>\n")
+            }
+        },
+        .MiniMaxM3 | .MiniCpmO | .MiMo | .MiniCpm => {
             if !tools_json.is_empty() || !dir.is_empty() {
                 out.push("<|im_start|>system\n")
                 if !tools_json.is_empty() {

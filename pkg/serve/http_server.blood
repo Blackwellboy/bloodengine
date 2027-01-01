@@ -231,7 +231,7 @@ pub fn LiveDecodeBatchResult.unsupported() -> LiveDecodeBatchResult {
 @derive(Eq, Show)
 pub enum LiveEngineCmd {
     IsAvailable { engine_handle: u64 },
-    Prefill { engine_handle: u64, session_id: u64, prompt_ids: Vec<i32> },
+    Prefill { engine_handle: u64, session_id: u64, prompt_ids: Vec<i32>, cache_salt_hash: u64 = 0u64 },
     Decode { engine_handle: u64, session_id: u64, req: LiveDecodeStepRequest },
     SavePrefixSsd { engine_handle: u64, session_id: u64, cache_key_hex: str },
     LoadPrefixSsd { engine_handle: u64, session_id: u64, cache_key_hex: str },
@@ -5860,11 +5860,46 @@ priv fn current_repetition_context(pipe: StreamingTurnPipeline) -> RepetitionStr
 priv struct PreparedPromptPlan {
     rendered_prompt: str,
     full_prompt_key_hex: str,
+    strip_prefix_key_hex: str,
+    strip_prefix_offset: u64,
     pre_final_user_key_hex: str,
     fallback_boundary_keys: Vec<str>,
     prefix_fnv: u64,
     render_family: ChatTemplateFamily,
     render_opts: ChatRenderOptions,
+}
+
+priv fn compute_cache_salt_hash(cache_group: str) -> u64 {
+    if cache_group.is_empty() {
+        return 0u64
+    }
+    let h = bloodengine.runtime.fnv1a_64(std.bytes.of_str("be_cache_salt_v1:${cache_group}"))
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn detect_trailing_thinking_strip_offset(prompt: str) -> u64 {
+    for suf in ["<think>\n\n</think>\n", "<think></think>", "<|channel>thought\n\n<channel|>\n", "<|channel>thought\n", "<think>\n", "<think>", "[THINK]\n\n[/THINK]\n", "[THINK]"] {
+        if prompt.len() > suf.len() && prompt.ends_with(suf) {
+            return prompt.len() - suf.len()
+        }
+    }
+    prompt.len()
+}
+
+priv fn clamp_reasoning_tokens(
+    pipe: StreamingTurnPipeline,
+    completion_tokens: u32,
+    budget_closed: bool,
+) -> u32 {
+    let out = if pipe.reasoning.reasoning_tokens_emitted > completion_tokens {
+        completion_tokens
+    } else {
+        pipe.reasoning.reasoning_tokens_emitted
+    }
+    if (budget_closed || pipe.reasoning.budget_exhausted) && pipe.reasoning.token_budget > 0u32 && out > pipe.reasoning.token_budget {
+        out = pipe.reasoning.token_budget
+    }
+    out
 }
 
 priv fn effective_max_context(state: HttpServerState, parsed: ParsedInferenceRequest) -> u32 {
@@ -6229,9 +6264,28 @@ priv fn prepare_rendered_prompt_plan(
                 parsed.session_key,
                 parsed.multimodal.combined_media_hash,
             )
+            let j_strip_off = detect_trailing_thinking_strip_offset(jinja_prompt)
+            let j_strip_hex = ""
+            if j_strip_off > 0u64 && j_strip_off < jinja_prompt.len() {
+                let s_slice = jinja_prompt[0u64..j_strip_off]
+                if !s_slice.ends_with("<think>") && !s_slice.ends_with("<think>\n") {
+                    let (sh, _) = partition_prefix_cache_key(
+                        std.bytes.of_str(s_slice),
+                        model,
+                        parsed.cache_group,
+                        parsed.session_key,
+                        parsed.multimodal.combined_media_hash,
+                    )
+                    if sh != full_hex {
+                        j_strip_hex = sh
+                    }
+                }
+            }
             return PreparedPromptPlan {
                 rendered_prompt: jinja_prompt,
                 full_prompt_key_hex: full_hex,
+                strip_prefix_key_hex: j_strip_hex,
+                strip_prefix_offset: j_strip_off,
                 pre_final_user_key_hex: "",
                 fallback_boundary_keys: [],
                 prefix_fnv: full_fnv,
@@ -6254,10 +6308,37 @@ priv fn prepare_rendered_prompt_plan(
             parsed.session_key,
             parsed.multimodal.combined_media_hash,
         )
+        let strip_off: u64 = r.thinking_strip_offset.to_u64()
+        if strip_off > rendered_prompt.len() {
+            strip_off = rendered_prompt.len()
+        }
+        let strip_key_hex = ""
+        if strip_off > 0u64 && strip_off < rendered_prompt.len() {
+            let strip_slice = rendered_prompt[0u64..strip_off]
+            if !strip_slice.ends_with("<think>") && !strip_slice.ends_with("<think>\n") {
+                let (s_hex, _) = partition_prefix_cache_key(
+                    std.bytes.of_str(strip_slice),
+                    model,
+                    parsed.cache_group,
+                    parsed.session_key,
+                    parsed.multimodal.combined_media_hash,
+                )
+                if s_hex != full_hex {
+                    strip_key_hex = s_hex
+                }
+            }
+        }
 
         let pre_user_hex = ""
         let fallbacks: Vec<str> = []
         let n_turns = r.turn_end_offsets.len()
+        let asst_hdr = ""
+        if n_turns >= 1u64 {
+            let last_turn_end = r.turn_end_offsets[n_turns - 1u64].to_u64()
+            if last_turn_end < strip_off && strip_off <= rendered_prompt.len() {
+                asst_hdr = rendered_prompt[last_turn_end..strip_off].clone()
+            }
+        }
         if n_turns >= 2u64 {
             let idx = n_turns - 1u64
             while idx > 0u64 {
@@ -6265,7 +6346,7 @@ priv fn prepare_rendered_prompt_plan(
                 let end_off = r.turn_end_offsets[idx].to_u64()
                 if end_off > 0u64 && end_off <= rendered_prompt.len() {
                     let role_i = if idx < r.turn_roles.len() { r.turn_roles[idx] } else { "" }
-                    if role_i == "assistant" || role_i == "system" || role_i == "tool" || idx + 1u64 == n_turns - 1u64 {
+                    if role_i == "assistant" || role_i == "system" || role_i == "tool" || role_i == "user" || idx + 1u64 == n_turns - 1u64 {
                         let m_cnt = if idx < r.turn_cumulative_media_counts.len() {
                             r.turn_cumulative_media_counts[idx]
                         } else {
@@ -6282,8 +6363,33 @@ priv fn prepare_rendered_prompt_plan(
                         )
                         if pre_user_hex.is_empty() {
                             pre_user_hex = b_hex
-                        } else if b_hex != pre_user_hex && !fallbacks.contains(b_hex) && fallbacks.len() < 6u64 {
+                        } else if b_hex != pre_user_hex && !fallbacks.contains(b_hex) && fallbacks.len() < 8u64 {
                             fallbacks.push(b_hex)
+                        }
+                        // For historical assistant turns, also expose the pre-thinking assistant-header boundary
+                        // (`[...prev_turn] + asst_hdr`), matching Turn `k-1`'s `strip_prefix_key_hex` byte-for-byte
+                        // even when Turn `k-1`'s trailing `<think>` block was stripped from Turn `k`'s history!
+                        if role_i == "assistant" && !asst_hdr.is_empty() && idx > 0u64 {
+                            let prev_end = r.turn_end_offsets[idx - 1u64].to_u64()
+                            let hdr_end = prev_end + asst_hdr.len()
+                            if prev_end > 0u64 && hdr_end <= end_off && rendered_prompt[prev_end..hdr_end] == asst_hdr {
+                                let pm_cnt = if idx - 1u64 < r.turn_cumulative_media_counts.len() {
+                                    r.turn_cumulative_media_counts[idx - 1u64]
+                                } else {
+                                    0u32
+                                }
+                                let pm_dig = cumulative_media_digest_for_count(parsed.multimodal, pm_cnt)
+                                let (h_hex, _) = partition_prefix_cache_key(
+                                    std.bytes.of_str(rendered_prompt[0u64..hdr_end]),
+                                    model,
+                                    parsed.cache_group,
+                                    parsed.session_key,
+                                    pm_dig,
+                                )
+                                if h_hex != pre_user_hex && !fallbacks.contains(h_hex) && fallbacks.len() < 8u64 {
+                                    fallbacks.push(h_hex)
+                                }
+                            }
                         }
                     }
                 }
@@ -6293,6 +6399,8 @@ priv fn prepare_rendered_prompt_plan(
         return PreparedPromptPlan {
             rendered_prompt: rendered_prompt,
             full_prompt_key_hex: full_hex,
+            strip_prefix_key_hex: strip_key_hex,
+            strip_prefix_offset: strip_off,
             pre_final_user_key_hex: pre_user_hex,
             fallback_boundary_keys: fallbacks,
             prefix_fnv: full_fnv,
@@ -6302,6 +6410,7 @@ priv fn prepare_rendered_prompt_plan(
     }
 
     let rendered_prompt = parsed.prompt_text.clone()
+    let rendered_len = rendered_prompt.len()
     let (full_hex, full_fnv) = partition_prefix_cache_key(
         std.bytes.of_str(rendered_prompt),
         model,
@@ -6312,6 +6421,8 @@ priv fn prepare_rendered_prompt_plan(
     PreparedPromptPlan {
         rendered_prompt: rendered_prompt,
         full_prompt_key_hex: full_hex,
+        strip_prefix_key_hex: "",
+        strip_prefix_offset: rendered_len,
         pre_final_user_key_hex: "",
         fallback_boundary_keys: [],
         prefix_fnv: full_fnv,
@@ -6442,6 +6553,14 @@ priv fn probe_and_restore_verified_prefix(
     } else {
         false
     }
+    let strip_ring_valid = if !plan.strip_prefix_key_hex.is_empty() && plan.strip_prefix_key_hex != plan.full_prompt_key_hex {
+        match lookup_prefix_ring_meta(state, plan.strip_prefix_key_hex) {
+            .Some(meta) => meta.saved_token_count <= prompt_tokens && tokens_match_prefix(prompt_ids, meta.saved_tokens, meta.saved_token_count),
+            .None => false,
+        }
+    } else {
+        false
+    }
     let pre_ring_valid = if !plan.pre_final_user_key_hex.is_empty() {
         match lookup_prefix_ring_meta(state, plan.pre_final_user_key_hex) {
             .Some(meta) => meta.saved_token_count <= prompt_tokens && tokens_match_prefix(prompt_ids, meta.saved_tokens, meta.saved_token_count),
@@ -6451,9 +6570,12 @@ priv fn probe_and_restore_verified_prefix(
         false
     }
 
-    // Probe longest verified prefix first: exact full_prompt_key_hex BEFORE shorter pre_final_user_key_hex!
+    // Probe longest verified prefix first: exact full_prompt -> pre-thinking strip_prefix -> pre_final_user!
     if full_ring_valid {
         candidates.push(plan.full_prompt_key_hex.clone())
+    }
+    if strip_ring_valid && !candidates.contains(plan.strip_prefix_key_hex) {
+        candidates.push(plan.strip_prefix_key_hex.clone())
     }
     if pre_ring_valid && !candidates.contains(plan.pre_final_user_key_hex) {
         candidates.push(plan.pre_final_user_key_hex.clone())
@@ -6462,10 +6584,20 @@ priv fn probe_and_restore_verified_prefix(
     if !plan.full_prompt_key_hex.is_empty() && !candidates.contains(plan.full_prompt_key_hex) {
         let allow_full = match lookup_prefix_ring_meta(state, plan.full_prompt_key_hex) {
             .Some(meta) => meta.saved_token_count <= prompt_tokens && tokens_match_prefix(prompt_ids, meta.saved_tokens, meta.saved_token_count),
-            .None => !pre_ring_valid,
+            .None => !strip_ring_valid && !pre_ring_valid,
         }
         if allow_full {
             candidates.push(plan.full_prompt_key_hex.clone())
+        }
+    }
+
+    if !plan.strip_prefix_key_hex.is_empty() && !candidates.contains(plan.strip_prefix_key_hex) {
+        let allow_strip = match lookup_prefix_ring_meta(state, plan.strip_prefix_key_hex) {
+            .Some(meta) => meta.saved_token_count <= prompt_tokens && tokens_match_prefix(prompt_ids, meta.saved_tokens, meta.saved_token_count),
+            .None => !pre_ring_valid,
+        }
+        if allow_strip {
+            candidates.push(plan.strip_prefix_key_hex.clone())
         }
     }
 
@@ -6481,10 +6613,12 @@ priv fn probe_and_restore_verified_prefix(
 
     for fb_key in plan.fallback_boundary_keys {
         if !fb_key.is_empty() && !candidates.contains(fb_key) {
-            if lookup_prefix_ring_meta(state, fb_key) is .Some(meta) {
-                if meta.saved_token_count <= prompt_tokens && tokens_match_prefix(prompt_ids, meta.saved_tokens, meta.saved_token_count) {
-                    candidates.push(fb_key.clone())
-                }
+            let allow_fb = match lookup_prefix_ring_meta(state, fb_key) {
+                .Some(meta) => meta.saved_token_count <= prompt_tokens && tokens_match_prefix(prompt_ids, meta.saved_tokens, meta.saved_token_count),
+                .None => state.prefix_key_ring.is_empty(),
+            }
+            if allow_fb {
+                candidates.push(fb_key.clone())
             }
         }
     }
@@ -6534,6 +6668,112 @@ priv fn probe_and_restore_verified_prefix(
 
     state.prefix_cache_misses += 1u64
     0u32
+}
+
+/// Save the turn's KV prefix snapshot to SSD cleanly across all prefill/streaming paths:
+/// - Uses `compute_post_reply_save_key` when the post-reply rendered prefix begins with `prompt_ids`.
+/// - When post-reply thinking-strip diverges before `prompt_ids.len()` (e.g. Qwen3 `<think>\n` or
+///   `<think>\n\n</think>\n`), falls back to saving the exact prompt snapshot under `plan.full_prompt_key_hex`
+///   instead of silently suppressing `SavePrefixSsd`, and registers/persists the stable pre-thinking
+///   `plan.strip_prefix_key_hex` boundary whenever the saved snapshot does not include a mismatched `<think>`.
+priv fn save_turn_prefix_ssd_checkpoint(
+    mut state: HttpServerState,
+    session_id: u64,
+    prompt_ids: [i32],
+    kv_tokens: [i32],
+    plan: PreparedPromptPlan,
+    parsed: ParsedInferenceRequest,
+    model: str,
+    emitted_tokens: u32,
+    vis_text: str,
+    eff_reason_for_save: str,
+    tool_calls: [ParsedToolCall],
+    pfx_enabled: bool,
+    wait_out_flushed: bool,
+    on_engine: LiveEngineCmd -> LiveEngineReply,
+) -> str {
+    let saved_key_hex = plan.full_prompt_key_hex.clone()
+    let post_save_key = if !parsed.messages.is_empty() && (emitted_tokens > 0u32 || !vis_text.is_empty() || !tool_calls.is_empty()) {
+        compute_post_reply_save_key(state, prompt_ids, plan, parsed, model, vis_text, eff_reason_for_save, tool_calls)
+    } else {
+        plan.full_prompt_key_hex.clone()
+    }
+    let used_prompt_fallback = post_save_key.is_empty()
+    let primary_save_key = if used_prompt_fallback {
+        plan.full_prompt_key_hex.clone()
+    } else {
+        post_save_key
+    }
+    let should_save_ssd = pfx_enabled && !primary_save_key.is_empty()
+        && (wait_out_flushed || !tool_calls.is_empty() || parsed.keep_cache_in_ram == .Some(false) || state.config.prefix_cache_mode == "ssd" || state.config.prefix_cache_mode == "auto" || state.config.prefix_cache_mode == "pure-ssd")
+    if !should_save_ssd {
+        return saved_key_hex
+    }
+    let sstats = match on_engine(.SavePrefixSsd {
+        engine_handle: state.engine_handle,
+        session_id: session_id,
+        cache_key_hex: primary_save_key.clone(),
+    }) {
+        .SavePrefix { stats } => stats,
+        _ => LiveStepTelemetry {
+            emitted_count: 0u32,
+            specdec_accepted: 0u32,
+            prefix_hit_tokens: 0u32,
+            status_code: -1i32,
+            ttft_or_step_us: 0.0,
+            phys_footprint_bytes: 0u64,
+            kv_bytes_resident: 0u64,
+            ssd_read_bytes: 0u64,
+            ssd_write_bytes: 0u64,
+            total_tokens_in_ctx: 0u64,
+        },
+    }
+    if sstats.status_code != 0i32 {
+        return saved_key_hex
+    }
+    saved_key_hex = primary_save_key.clone()
+    state.ssd_prefix_saves += 1u64
+    state.total_ssd_write_bytes += sstats.ssd_write_bytes
+    if sstats.phys_footprint_bytes > 0u64 {
+        state.last_phys_footprint_bytes = sstats.phys_footprint_bytes
+    }
+    let recorded_toks: Vec<i32> = if used_prompt_fallback {
+        if sstats.total_tokens_in_ctx > 0u64 && sstats.total_tokens_in_ctx < prompt_ids.len() {
+            prompt_ids[0u64..sstats.total_tokens_in_ctx].to_vec()
+        } else {
+            prompt_ids.to_vec()
+        }
+    } else {
+        kv_tokens.to_vec()
+    }
+    record_prefix_ring_meta(mut state, primary_save_key, recorded_toks)
+    if !plan.full_prompt_key_hex.is_empty() && plan.full_prompt_key_hex != primary_save_key {
+        record_prefix_ring_alias(mut state, plan.full_prompt_key_hex, primary_save_key, prompt_ids)
+    }
+    if !plan.strip_prefix_key_hex.is_empty()
+        && plan.strip_prefix_key_hex != primary_save_key
+        && plan.strip_prefix_offset > 0u64
+        && plan.strip_prefix_offset < plan.rendered_prompt.len()
+    {
+        let strip_ids = encode_prompt_ids_with_bos(state, plan.rendered_prompt[0u64..plan.strip_prefix_offset])
+        if !strip_ids.is_empty() && tokens_match_prefix(recorded_toks, strip_ids, strip_ids.len().to_u32()) {
+            record_prefix_ring_alias(mut state, plan.strip_prefix_key_hex, primary_save_key, recorded_toks)
+            if recorded_toks.len() <= strip_ids.len() {
+                if on_engine(.SavePrefixSsd {
+                    engine_handle: state.engine_handle,
+                    session_id: session_id,
+                    cache_key_hex: plan.strip_prefix_key_hex.clone(),
+                }) is .SavePrefix { stats: st2 } {
+                    if st2.status_code == 0i32 {
+                        state.ssd_prefix_saves += 1u64
+                        state.total_ssd_write_bytes += st2.ssd_write_bytes
+                        record_prefix_ring_meta(mut state, plan.strip_prefix_key_hex, recorded_toks)
+                    }
+                }
+            }
+        }
+    }
+    saved_key_hex
 }
 
 /// The engine reused a saved beginning while it read the prompt: what the probe took for a miss is a hit.
@@ -6589,6 +6829,7 @@ priv fn execute_live_turn_seeded_with(
     state.next_session_id += 1u64
     let cached_tokens: u32 = 0u32
     let pfx_enabled = state.config.prefix_cache_mode != "off"
+    let cache_salt_hash = compute_cache_salt_hash(parsed.cache_group)
     // Guard `LoadPrefixSsd` on single-tenant execution (`active_requests <= 1`) so concurrent
     // multi-tenant requests NEVER clobber slot 0's active KV cache!
     if pfx_enabled && !parsed.bypass_cache_read && state.active_requests <= 1u64 {
@@ -6599,6 +6840,13 @@ priv fn execute_live_turn_seeded_with(
             prompt_ids,
             on_engine,
         )
+    }
+    // Always reset the session before Chunk 0 prefill when `skip_prefix_cache` (`bypass_cache_read`)
+    // is set or when a salted (`cache_salt` / `cache_group`) `LoadPrefixSsd` missed, so stale VRAM
+    // cannot leak across bypass/salted requests. (Wave 27C will also thread `cache_salt_hash` into
+    // native `eff_tag` so native `lookup_prefix_lcp` isolates salted tenants directly.)
+    if parsed.bypass_cache_read || (!parsed.cache_group.is_empty() && cached_tokens == 0u32) {
+        let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
     }
 
     let want_top_k = if parsed.top_logprobs > parsed.completion_logprobs { parsed.top_logprobs } else { parsed.completion_logprobs }
@@ -6617,6 +6865,7 @@ priv fn execute_live_turn_seeded_with(
         engine_handle: state.engine_handle,
         session_id: session_id,
         prompt_ids: prefill_slice,
+        cache_salt_hash: cache_salt_hash,
     }) {
         .Prefill { res } => res,
         _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -6625,7 +6874,7 @@ priv fn execute_live_turn_seeded_with(
         let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
         return .Err(.PrefillFailed { message: "live inference engine prefill failed (status=${pf.stats.status_code})" })
     }
-    if cached_tokens == 0u32 && pf.stats.prefix_hit_tokens > 0u32 && prompt_tokens >= 2u32 {
+    if cached_tokens == 0u32 && !parsed.bypass_cache_read && pf.stats.prefix_hit_tokens > 0u32 && prompt_tokens >= 2u32 {
         cached_tokens = if pf.stats.prefix_hit_tokens < prompt_tokens {
             pf.stats.prefix_hit_tokens
         } else {
@@ -6778,6 +7027,7 @@ priv fn execute_live_turn_seeded_with(
                 engine_handle: state.engine_handle,
                 session_id: session_id,
                 prompt_ids: prompt_ids.view_of().to_vec(),
+                cache_salt_hash: cache_salt_hash,
             }) {
                 .Prefill { res } => res,
                 _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -6901,13 +7151,13 @@ priv fn execute_live_turn_seeded_with(
                         let pre_tail = sdec_opt[0].flush(state.tokenizers[0])
                         if !pre_tail.is_empty() {
                             let st_pt = pipe.reasoning.state
-                            let ev_pt = sanitize_post_parse_turn_event(pipe.feed(pre_tail))
+                            let ev_pt = sanitize_post_parse_turn_event(pipe.feed_bytes(std.bytes.of_str(pre_tail)))
                             let (r_pt, v_pt) = align_pending_logprobs_for_event(mut pending_lps, ev_pt, st_pt, pipe)
                             append_turn_event_aligned(ev_pt, r_pt, v_pt, mut events, mut event_reason_lps, mut event_vis_lps, mut vis_chunks, mut vis_chunk_lps, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
                         }
                     }
                     let st_cl = pipe.reasoning.state
-                    let ev_c = sanitize_post_parse_turn_event(pipe.feed(closer))
+                    let ev_c = sanitize_post_parse_turn_event(pipe.feed_bytes(std.bytes.of_str(closer)))
                     let (r_cl, v_cl) = align_pending_logprobs_for_event(mut pending_lps, ev_c, st_cl, pipe)
                     append_turn_event_aligned(ev_c, r_cl, v_cl, mut events, mut event_reason_lps, mut event_vis_lps, mut vis_chunks, mut vis_chunk_lps, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
                     if has_tok {
@@ -6922,6 +7172,7 @@ priv fn execute_live_turn_seeded_with(
                                     engine_handle: state.engine_handle,
                                     session_id: session_id,
                                     prompt_ids: rec_ids.view_of().to_vec(),
+                                    cache_salt_hash: cache_salt_hash,
                                 }) {
                                     .Prefill { res } => res,
                                     _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -7239,13 +7490,13 @@ priv fn execute_live_turn_seeded_with(
                         let pre_tail = sdec_opt[0].flush(state.tokenizers[0])
                         if !pre_tail.is_empty() {
                             let st_pt = pipe.reasoning.state
-                            let ev_pt = sanitize_post_parse_turn_event(pipe.feed(pre_tail))
+                            let ev_pt = sanitize_post_parse_turn_event(pipe.feed_bytes(std.bytes.of_str(pre_tail)))
                             let (r_pt, v_pt) = align_pending_logprobs_for_event(mut pending_lps, ev_pt, st_pt, pipe)
                             append_turn_event_aligned(ev_pt, r_pt, v_pt, mut events, mut event_reason_lps, mut event_vis_lps, mut vis_chunks, mut vis_chunk_lps, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
                         }
                     }
                     let st_cl = pipe.reasoning.state
-                    let ev_c = sanitize_post_parse_turn_event(pipe.feed(closer))
+                    let ev_c = sanitize_post_parse_turn_event(pipe.feed_bytes(std.bytes.of_str(closer)))
                     let (r_cl, v_cl) = align_pending_logprobs_for_event(mut pending_lps, ev_c, st_cl, pipe)
                     append_turn_event_aligned(ev_c, r_cl, v_cl, mut events, mut event_reason_lps, mut event_vis_lps, mut vis_chunks, mut vis_chunk_lps, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
                     if has_tok {
@@ -7260,6 +7511,7 @@ priv fn execute_live_turn_seeded_with(
                                     engine_handle: state.engine_handle,
                                     session_id: session_id,
                                     prompt_ids: rec_ids.view_of().to_vec(),
+                                    cache_salt_hash: cache_salt_hash,
                                 }) {
                                     .Prefill { res } => res,
                                     _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -7316,7 +7568,7 @@ priv fn execute_live_turn_seeded_with(
         let tail = sdec_opt[0].flush(state.tokenizers[0])
         if !tail.is_empty() {
             let st_t = pipe.reasoning.state
-            let ev_tail = sanitize_post_parse_turn_event(pipe.feed(tail))
+            let ev_tail = sanitize_post_parse_turn_event(pipe.feed_bytes(std.bytes.of_str(tail)))
             let (r_t, v_t) = align_pending_logprobs_for_event(mut pending_lps, ev_tail, st_t, pipe)
             if ev_tail.stopped_by_sequence {
                 stopped_early = true
@@ -7386,46 +7638,23 @@ priv fn execute_live_turn_seeded_with(
             session_id,
             kv_bytes,
         )
-        let post_save_key = if !parsed.messages.is_empty() && (emitted_tokens > 0u32 || !vis_text.is_empty() || !tool_calls.is_empty()) {
-            compute_post_reply_save_key(state, prompt_ids, plan, parsed, model, vis_text, reason_text, tool_calls)
-        } else {
-            plan.full_prompt_key_hex.clone()
-        }
-        let should_save_ssd = pfx_enabled && !post_save_key.is_empty()
-            && (wait_out.flushed_to_ssd || !tool_calls.is_empty() || parsed.keep_cache_in_ram == .Some(false) || state.config.prefix_cache_mode == "ssd" || state.config.prefix_cache_mode == "auto" || state.config.prefix_cache_mode == "pure-ssd")
-        if should_save_ssd {
-            let sstats = match on_engine(.SavePrefixSsd {
-                engine_handle: state.engine_handle,
-                session_id: session_id,
-                cache_key_hex: post_save_key.clone(),
-            }) {
-                .SavePrefix { stats } => stats,
-                _ => LiveStepTelemetry {
-                    emitted_count: 0u32,
-                    specdec_accepted: 0u32,
-                    prefix_hit_tokens: 0u32,
-                    status_code: -1i32,
-                    ttft_or_step_us: 0.0,
-                    phys_footprint_bytes: 0u64,
-                    kv_bytes_resident: 0u64,
-                    ssd_read_bytes: 0u64,
-                    ssd_write_bytes: 0u64,
-                    total_tokens_in_ctx: 0u64,
-                },
-            }
-            if sstats.status_code == 0i32 {
-                saved_key_hex = post_save_key.clone()
-                state.ssd_prefix_saves += 1u64
-                state.total_ssd_write_bytes += sstats.ssd_write_bytes
-                record_prefix_ring_meta(mut state, post_save_key, kv_tokens)
-                if !plan.full_prompt_key_hex.is_empty() && plan.full_prompt_key_hex != post_save_key {
-                    record_prefix_ring_alias(mut state, plan.full_prompt_key_hex, post_save_key, prompt_ids)
-                }
-                if sstats.phys_footprint_bytes > 0u64 {
-                    state.last_phys_footprint_bytes = sstats.phys_footprint_bytes
-                }
-            }
-        }
+        let eff_reason_for_save = if pipe.reasoning.provisional_reasoning_cleared { "" } else { reason_text.clone() }
+        saved_key_hex = save_turn_prefix_ssd_checkpoint(
+            mut state,
+            session_id,
+            prompt_ids,
+            kv_tokens,
+            plan,
+            parsed,
+            model,
+            emitted_tokens,
+            vis_text,
+            eff_reason_for_save,
+            tool_calls,
+            pfx_enabled,
+            wait_out.flushed_to_ssd,
+            on_engine,
+        )
     }
     let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
 
@@ -7437,12 +7666,13 @@ priv fn execute_live_turn_seeded_with(
     } else {
         "stop"
     }
+    let eff_reasoning_tokens = clamp_reasoning_tokens(pipe, emitted_tokens, budget_closer_injected)
 
     .Ok(LiveTurnOutput {
         prompt_tokens: prompt_tokens,
         cached_tokens: cached_tokens,
         completion_tokens: emitted_tokens,
-        reasoning_tokens: pipe.reasoning.reasoning_tokens_emitted,
+        reasoning_tokens: eff_reasoning_tokens,
         events: events,
         event_reasoning_logprobs: event_reason_lps,
         event_visible_logprobs: event_vis_lps,
@@ -8232,7 +8462,7 @@ priv fn handle_responses(
         }
         if stream {
             let out: Vec<u8> = Vec.with_capacity(1024u64)
-            let rs = ResponsesStreamState.new(resp_id, model)
+            let rs = ResponsesStreamState.new_with_previous(resp_id, model, prev_id)
             for b in std.bytes.of_str(rs.emit_created()) { out.push(b) }
             for b in std.bytes.of_str(rs.emit_in_progress()) { out.push(b) }
             let out_idx: u32 = 0u32
@@ -8348,7 +8578,7 @@ priv fn handle_responses(
     }
     let stub_mid = "msg_${nonce_hex}_${seq_tag}"
     if stream {
-        let rs = ResponsesStreamState.new(resp_id, model)
+        let rs = ResponsesStreamState.new_with_previous(resp_id, model, prev_id)
         let wire = rs.emit_created()
         wire.push(rs.emit_in_progress())
         wire.push(rs.emit_output_item_added(ResponsesItemSpec { output_index: 0u32, item_id: stub_mid.clone(), item_type: "message" }))
@@ -9583,6 +9813,7 @@ priv fn eval_live_token_ids_logits(
         engine_handle: state.engine_handle,
         session_id: session_id,
         prompt_ids: ids.to_vec(),
+        cache_salt_hash: 0u64,
     }) {
         .Prefill { res } => res.ok,
         _ => false,
@@ -10378,7 +10609,8 @@ priv fn handle_admin_downloads_cancel(mut state: HttpServerState, req: HttpReque
 priv fn service_bridge_cmd(cmd: LiveEngineCmd) -> LiveEngineReply needs { LiveInferenceEngine } {
     match cmd {
         .IsAvailable { engine_handle } => .Avail { ok: LiveInferenceEngine.is_available(engine_handle) },
-        .Prefill { engine_handle, session_id, prompt_ids } => {
+        .Prefill { engine_handle, session_id, prompt_ids, cache_salt_hash } => {
+            let _ = cache_salt_hash
             .Prefill { res: LiveInferenceEngine.prefill_ids(engine_handle, session_id, prompt_ids) }
         },
         .Decode { engine_handle, session_id, req } => {
@@ -11236,6 +11468,7 @@ priv fn try_stream_live_tcp_request(
     state.next_session_id += 1u64
     let cached_tokens: u32 = 0u32
     let pfx_enabled = state.config.prefix_cache_mode != "off"
+    let cache_salt_hash = compute_cache_salt_hash(parsed.cache_group)
     // Guard `LoadPrefixSsd` on single-tenant execution (`active_requests <= 1`) so concurrent
     // multi-tenant requests NEVER clobber slot 0's active KV cache!
     if pfx_enabled && !parsed.bypass_cache_read && state.active_requests <= 1u64 {
@@ -11246,6 +11479,13 @@ priv fn try_stream_live_tcp_request(
             prompt_ids,
             on_engine,
         )
+    }
+    // Always reset the session before Chunk 0 prefill when `skip_prefix_cache` (`bypass_cache_read`)
+    // is set or when a salted (`cache_salt` / `cache_group`) `LoadPrefixSsd` missed, so stale VRAM
+    // cannot leak across bypass/salted requests. (Wave 27C will also thread `cache_salt_hash` into
+    // native `eff_tag` so native `lookup_prefix_lcp` isolates salted tenants directly.)
+    if parsed.bypass_cache_read || (!parsed.cache_group.is_empty() && cached_tokens == 0u32) {
+        let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
     }
 
     let want_top_k = if parsed.top_logprobs > parsed.completion_logprobs { parsed.top_logprobs } else { parsed.completion_logprobs }
@@ -11264,6 +11504,7 @@ priv fn try_stream_live_tcp_request(
         engine_handle: state.engine_handle,
         session_id: session_id,
         prompt_ids: prefill_slice,
+        cache_salt_hash: cache_salt_hash,
     }) {
         .Prefill { res } => res,
         _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -11281,7 +11522,7 @@ priv fn try_stream_live_tcp_request(
         return true
     }
 
-    if cached_tokens == 0u32 && pf.stats.prefix_hit_tokens > 0u32 && prompt_tokens >= 2u32 {
+    if cached_tokens == 0u32 && !parsed.bypass_cache_read && pf.stats.prefix_hit_tokens > 0u32 && prompt_tokens >= 2u32 {
         cached_tokens = if pf.stats.prefix_hit_tokens < prompt_tokens {
             pf.stats.prefix_hit_tokens
         } else {
@@ -11303,7 +11544,7 @@ priv fn try_stream_live_tcp_request(
     let cmpl_id = "cmpl-${nonce_hex}-${seq_num}"
     let resp_id = "resp_${nonce_hex}_${seq_num}"
     let msg_id = "msg_${nonce_hex}_${seq_num}"
-    let rs = ResponsesStreamState.new(resp_id, model)
+    let rs = ResponsesStreamState.new_with_previous(resp_id, model, prev_id)
     let resp_out_idx: u32 = 0u32
     let resp_reason_opened = false
     let resp_reason_closed = false
@@ -11446,10 +11687,10 @@ priv fn try_stream_live_tcp_request(
                     if has_tok {
                         let pre_tail = sdec_opt[0].flush(state.tokenizers[0])
                         if !pre_tail.is_empty() {
-                            pending_events.push(sanitize_post_parse_turn_event(pipe.feed(pre_tail)))
+                            pending_events.push(sanitize_post_parse_turn_event(pipe.feed_bytes(std.bytes.of_str(pre_tail))))
                         }
                     }
-                    pending_events.push(sanitize_post_parse_turn_event(pipe.feed(closer)))
+                    pending_events.push(sanitize_post_parse_turn_event(pipe.feed_bytes(std.bytes.of_str(closer))))
                     if has_tok {
                         let closer_ids = state.tokenizers[0].encode(closer)
                         if !closer_ids.is_empty() {
@@ -11462,6 +11703,7 @@ priv fn try_stream_live_tcp_request(
                                     engine_handle: state.engine_handle,
                                     session_id: session_id,
                                     prompt_ids: rec_ids.view_of().to_vec(),
+                                    cache_salt_hash: cache_salt_hash,
                                 }) {
                                     .Prefill { res } => res,
                                     _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -11844,10 +12086,10 @@ priv fn try_stream_live_tcp_request(
                     if has_tok {
                         let pre_tail = sdec_opt[0].flush(state.tokenizers[0])
                         if !pre_tail.is_empty() {
-                            pending_events.push(sanitize_post_parse_turn_event(pipe.feed(pre_tail)))
+                            pending_events.push(sanitize_post_parse_turn_event(pipe.feed_bytes(std.bytes.of_str(pre_tail))))
                         }
                     }
-                    pending_events.push(sanitize_post_parse_turn_event(pipe.feed(closer)))
+                    pending_events.push(sanitize_post_parse_turn_event(pipe.feed_bytes(std.bytes.of_str(closer))))
                     if has_tok {
                         let closer_ids = state.tokenizers[0].encode(closer)
                         if !closer_ids.is_empty() {
@@ -11860,6 +12102,7 @@ priv fn try_stream_live_tcp_request(
                                     engine_handle: state.engine_handle,
                                     session_id: session_id,
                                     prompt_ids: rec_ids.view_of().to_vec(),
+                                    cache_salt_hash: cache_salt_hash,
                                 }) {
                                     .Prefill { res } => res,
                                     _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -11940,7 +12183,7 @@ priv fn try_stream_live_tcp_request(
     if has_tok {
         let tail = sdec_opt[0].flush(state.tokenizers[0])
         if !tail.is_empty() {
-            let ev_t = sanitize_post_parse_turn_event(pipe.feed(tail))
+            let ev_t = sanitize_post_parse_turn_event(pipe.feed_bytes(std.bytes.of_str(tail)))
             if ev_t.stopped_by_sequence {
                 stopped_early = true
                 if parsed.stop_sequences.contains(ev_t.matched_stop) {
@@ -12159,10 +12402,11 @@ priv fn try_stream_live_tcp_request(
                 ))
             }
         } else if req.path == "/v1/chat/completions" {
+            let eff_reason_toks = clamp_reasoning_tokens(pipe, emitted_tokens, budget_closer_injected)
             tail_wire.push_str(format_openai_sse_chunk(build_openai_finish_chunk(chat_id, model, finish_reason)))
             if parsed.include_usage {
                 let timings = OpenAiTimings.from_turn(prompt_tokens, cached_tokens, emitted_tokens, pf.stats.ttft_or_step_us, decode_us_total)
-                tail_wire.push_str(format_openai_usage_sse_chunk_with_timings(chat_id, model, prompt_tokens, emitted_tokens, pipe.reasoning.reasoning_tokens_emitted, cached_tokens, timings))
+                tail_wire.push_str(format_openai_usage_sse_chunk_with_timings(chat_id, model, prompt_tokens, emitted_tokens, eff_reason_toks, cached_tokens, timings))
             }
             tail_wire.push_str(openai_sse_done())
         } else if req.path == "/v1/completions" {
@@ -12177,6 +12421,7 @@ priv fn try_stream_live_tcp_request(
             }
             tail_wire.push_str(openai_sse_done())
         } else if req.path == "/v1/responses" {
+            let eff_reason_toks = clamp_reasoning_tokens(pipe, emitted_tokens, budget_closer_injected)
             let is_incomplete = hit_max
             let status_str = if is_incomplete { "incomplete" } else { "completed" }
             if resp_reason_opened && !resp_reason_closed {
@@ -12195,7 +12440,7 @@ priv fn try_stream_live_tcp_request(
                 completion_tokens: emitted_tokens,
                 total_tokens: prompt_tokens + emitted_tokens,
                 prompt_tokens_details: if cached_tokens > 0u32 { .Some(PromptTokensDetails { cached_tokens: cached_tokens }) } else { .None },
-                completion_tokens_details: if pipe.reasoning.reasoning_tokens_emitted > 0u32 { .Some(CompletionTokensDetails { reasoning_tokens: pipe.reasoning.reasoning_tokens_emitted }) } else { .None },
+                completion_tokens_details: if eff_reason_toks > 0u32 { .Some(CompletionTokensDetails { reasoning_tokens: eff_reason_toks }) } else { .None },
             }
             if is_incomplete {
                 tail_wire.push_str(rs.emit_incomplete(
@@ -12307,45 +12552,22 @@ priv fn try_stream_live_tcp_request(
             kv_bytes,
         )
         let eff_reason_for_save = if pipe.reasoning.provisional_reasoning_cleared { "" } else { reason_text.clone() }
-        let post_save_key = if !parsed.messages.is_empty() && (emitted_tokens > 0u32 || !vis_text.is_empty() || !tool_calls.is_empty()) {
-            compute_post_reply_save_key(state, prompt_ids, plan, parsed, model, vis_text, eff_reason_for_save, tool_calls)
-        } else {
-            plan.full_prompt_key_hex.clone()
-        }
-        let should_save_ssd = pfx_enabled && !post_save_key.is_empty()
-            && (wait_out.flushed_to_ssd || !tool_calls.is_empty() || parsed.keep_cache_in_ram == .Some(false) || state.config.prefix_cache_mode == "ssd" || state.config.prefix_cache_mode == "auto" || state.config.prefix_cache_mode == "pure-ssd")
-        if should_save_ssd {
-            let sstats = match on_engine(.SavePrefixSsd {
-                engine_handle: state.engine_handle,
-                session_id: session_id,
-                cache_key_hex: post_save_key.clone(),
-            }) {
-                .SavePrefix { stats } => stats,
-                _ => LiveStepTelemetry {
-                    emitted_count: 0u32,
-                    specdec_accepted: 0u32,
-                    prefix_hit_tokens: 0u32,
-                    status_code: -1i32,
-                    ttft_or_step_us: 0.0,
-                    phys_footprint_bytes: 0u64,
-                    kv_bytes_resident: 0u64,
-                    ssd_read_bytes: 0u64,
-                    ssd_write_bytes: 0u64,
-                    total_tokens_in_ctx: 0u64,
-                },
-            }
-            if sstats.status_code == 0i32 {
-                state.ssd_prefix_saves += 1u64
-                state.total_ssd_write_bytes += sstats.ssd_write_bytes
-                record_prefix_ring_meta(mut state, post_save_key, kv_tokens)
-                if !plan.full_prompt_key_hex.is_empty() && plan.full_prompt_key_hex != post_save_key {
-                    record_prefix_ring_alias(mut state, plan.full_prompt_key_hex, post_save_key, prompt_ids)
-                }
-                if sstats.phys_footprint_bytes > 0u64 {
-                    state.last_phys_footprint_bytes = sstats.phys_footprint_bytes
-                }
-            }
-        }
+        let _ = save_turn_prefix_ssd_checkpoint(
+            mut state,
+            session_id,
+            prompt_ids,
+            kv_tokens,
+            plan,
+            parsed,
+            model,
+            emitted_tokens,
+            vis_text,
+            eff_reason_for_save,
+            tool_calls,
+            pfx_enabled,
+            wait_out.flushed_to_ssd,
+            on_engine,
+        )
     }
 
     let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
@@ -13311,7 +13533,7 @@ priv fn close_batch_slot_thinking(
     for piece in pieces {
         if piece.is_empty() { continue }
         let st_before = srv.peers[idx].stream_opt[0].pipe.reasoning.state
-        let ev = sanitize_post_parse_turn_event(srv.peers[idx].stream_opt[0].pipe.feed(piece))
+        let ev = sanitize_post_parse_turn_event(srv.peers[idx].stream_opt[0].pipe.feed_bytes(std.bytes.of_str(piece)))
         let (r_lps, v_lps) = align_pending_logprobs_for_event(mut srv.peers[idx].stream_opt[0].pending_lps, ev, st_before, srv.peers[idx].stream_opt[0].pipe)
         append_stream_event_to_tx(mut srv.peers[idx].stream_opt[0], mut state.framer, ev, r_lps, v_lps, mut srv.peers[idx].tx_buf)
     }
@@ -13334,10 +13556,12 @@ priv fn close_batch_slot_thinking(
     if emitted >= limit {
         return false
     }
+    let rec_salt_hash = compute_cache_salt_hash(srv.peers[idx].stream_opt[0].parsed.cache_group)
     let pf_rec = match on_engine(.Prefill {
         engine_handle: state.engine_handle,
         session_id: srv.peers[idx].stream_opt[0].session_id,
         prompt_ids: rec_ids.view_of().to_vec(),
+        cache_salt_hash: rec_salt_hash,
     }) {
         .Prefill { res } => res,
         _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -13366,7 +13590,7 @@ priv fn finalize_batch_stream_slot(
             let tail = srv.peers[idx].stream_opt[0].sdec_opt[0].flush(state.tokenizers[0])
             if !tail.is_empty() {
                 let st_t = srv.peers[idx].stream_opt[0].pipe.reasoning.state
-                let ev_t = sanitize_post_parse_turn_event(srv.peers[idx].stream_opt[0].pipe.feed(tail))
+                let ev_t = sanitize_post_parse_turn_event(srv.peers[idx].stream_opt[0].pipe.feed_bytes(std.bytes.of_str(tail)))
                 let (r_t, v_t) = align_pending_logprobs_for_event(mut srv.peers[idx].stream_opt[0].pending_lps, ev_t, st_t, srv.peers[idx].stream_opt[0].pipe)
                 if ev_t.stopped_by_sequence {
                     srv.peers[idx].stream_opt[0].stopped_early = true
@@ -13466,10 +13690,11 @@ priv fn finalize_batch_stream_slot(
             ))
         }
     } else if rt.path == "/v1/chat/completions" {
+        let eff_reason_toks = clamp_reasoning_tokens(rt.pipe, rt.emitted_tokens, rt.budget_closer_injected)
         srv.peers[idx].tx_buf.push_str(format_openai_sse_chunk(build_openai_finish_chunk(rt.chat_id, rt.model, finish_reason)))
         if rt.parsed.include_usage {
             let timings = OpenAiTimings.from_turn(rt.prompt_tokens, rt.cached_tokens, rt.emitted_tokens, rt.prefill_us, rt.decode_us)
-            srv.peers[idx].tx_buf.push_str(format_openai_usage_sse_chunk_with_timings(rt.chat_id, rt.model, rt.prompt_tokens, rt.emitted_tokens, rt.pipe.reasoning.reasoning_tokens_emitted, rt.cached_tokens, timings))
+            srv.peers[idx].tx_buf.push_str(format_openai_usage_sse_chunk_with_timings(rt.chat_id, rt.model, rt.prompt_tokens, rt.emitted_tokens, eff_reason_toks, rt.cached_tokens, timings))
         }
         srv.peers[idx].tx_buf.push_str(openai_sse_done())
     } else if rt.path == "/v1/completions" {
@@ -13486,6 +13711,7 @@ priv fn finalize_batch_stream_slot(
         }
         srv.peers[idx].tx_buf.push_str(openai_sse_done())
     } else if rt.path == "/v1/responses" {
+        let eff_reason_toks = clamp_reasoning_tokens(rt.pipe, rt.emitted_tokens, rt.budget_closer_injected)
         let is_incomplete = hit_max
         let status_str = if is_incomplete { "incomplete" } else { "completed" }
         if rt.resp_reason_opened && !rt.resp_reason_closed {
@@ -13508,7 +13734,7 @@ priv fn finalize_batch_stream_slot(
             completion_tokens: rt.emitted_tokens,
             total_tokens: rt.prompt_tokens + rt.emitted_tokens,
             prompt_tokens_details: if rt.cached_tokens > 0u32 { .Some(PromptTokensDetails { cached_tokens: rt.cached_tokens }) } else { .None },
-            completion_tokens_details: if rt.pipe.reasoning.reasoning_tokens_emitted > 0u32 { .Some(CompletionTokensDetails { reasoning_tokens: rt.pipe.reasoning.reasoning_tokens_emitted }) } else { .None },
+            completion_tokens_details: if eff_reason_toks > 0u32 { .Some(CompletionTokensDetails { reasoning_tokens: eff_reason_toks }) } else { .None },
         }
         if is_incomplete {
             srv.peers[idx].tx_buf.push_str(rt.rs.emit_incomplete(
@@ -13607,29 +13833,22 @@ priv fn finalize_batch_stream_slot(
                 rt.kv_bytes,
             )
             let eff_reason_for_save = if rt.pipe.reasoning.provisional_reasoning_cleared { "" } else { rt.reason_text.clone() }
-            let post_save_key = if !rt.parsed.messages.is_empty() && (rt.emitted_tokens > 0u32 || !rt.vis_text.is_empty() || !rt.tool_calls.is_empty()) {
-                compute_post_reply_save_key(state, rt.prompt_ids, rt.plan, rt.parsed, rt.model, rt.vis_text, eff_reason_for_save, rt.tool_calls)
-            } else {
-                rt.plan.full_prompt_key_hex.clone()
-            }
-            if !post_save_key.is_empty()
-                && (wait_out.flushed_to_ssd || !rt.tool_calls.is_empty() || rt.parsed.keep_cache_in_ram == .Some(false) || state.config.prefix_cache_mode == "ssd" || state.config.prefix_cache_mode == "auto" || state.config.prefix_cache_mode == "pure-ssd")
-            {
-                if on_engine(.SavePrefixSsd {
-                    engine_handle: state.engine_handle,
-                    session_id: rt.session_id,
-                    cache_key_hex: post_save_key.clone(),
-                }) is .SavePrefix { stats } {
-                    if stats.status_code == 0i32 {
-                        state.ssd_prefix_saves += 1u64
-                        state.total_ssd_write_bytes += stats.ssd_write_bytes
-                        record_prefix_ring_meta(mut state, post_save_key, rt.kv_tokens)
-                        if !rt.plan.full_prompt_key_hex.is_empty() && rt.plan.full_prompt_key_hex != post_save_key {
-                            record_prefix_ring_alias(mut state, rt.plan.full_prompt_key_hex, post_save_key, rt.prompt_ids)
-                        }
-                    }
-                }
-            }
+            let _ = save_turn_prefix_ssd_checkpoint(
+                mut state,
+                rt.session_id,
+                rt.prompt_ids,
+                rt.kv_tokens,
+                rt.plan,
+                rt.parsed,
+                rt.model,
+                rt.emitted_tokens,
+                rt.vis_text,
+                eff_reason_for_save,
+                rt.tool_calls,
+                pfx_enabled,
+                wait_out.flushed_to_ssd,
+                on_engine,
+            )
         }
         let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: rt.session_id })
     }
@@ -13908,7 +14127,7 @@ priv fn try_admit_streaming_request_into_batch(
     let cmpl_id = "cmpl-${nonce_hex}-${seq_num}"
     let resp_id = "resp_${nonce_hex}_${seq_num}"
     let msg_id = "msg_${nonce_hex}_${seq_num}"
-    let rs = ResponsesStreamState.new(resp_id, model)
+    let rs = ResponsesStreamState.new_with_previous(resp_id, model, prev_id)
     let created_toks: u32 = if has_cache_control && !parsed.no_store_cache && prompt_tokens > cached_tokens {
         prompt_tokens - cached_tokens
     } else {
@@ -14371,10 +14590,12 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 srv.peers[pidx].stream_opt[0].try_fused_logprobs = false
                 srv.peers[pidx].stream_opt[0].try_logits_hook = true
                 let delta1: Vec<i32> = [seed_t]
+                let d1_salt_hash = compute_cache_salt_hash(srv.peers[pidx].stream_opt[0].parsed.cache_group)
                 let pf1 = match on_engine(.Prefill {
                     engine_handle: state.engine_handle,
                     session_id: sess_id,
                     prompt_ids: delta1,
+                    cache_salt_hash: d1_salt_hash,
                 }) {
                     .Prefill { res } => res,
                     _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -14455,10 +14676,21 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
         work += 1u32
 
         if use_live {
+            let slot_bypass = srv.peers[pidx].stream_opt[0].parsed.bypass_cache_read
+            let slot_salted = !srv.peers[pidx].stream_opt[0].parsed.cache_group.is_empty()
+            let slot_salt_hash = compute_cache_salt_hash(srv.peers[pidx].stream_opt[0].parsed.cache_group)
+            // Always reset the session before Chunk 0 prefill when `skip_prefix_cache` (`bypass_cache_read`)
+            // is set or when a salted (`cache_salt` / `cache_group`) `LoadPrefixSsd` missed, so stale VRAM
+            // cannot leak across bypass/salted requests. (Wave 27C will also thread `cache_salt_hash` into
+            // native `eff_tag` so native `lookup_prefix_lcp` isolates salted tenants directly.)
+            if comp == 0u32 && !explicit_delta && (slot_bypass || (slot_salted && srv.peers[pidx].stream_opt[0].cached_tokens == 0u32)) {
+                let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: sess_id })
+            }
             let pf = match on_engine(.Prefill {
                 engine_handle: state.engine_handle,
                 session_id: sess_id,
                 prompt_ids: chunk_ids,
+                cache_salt_hash: slot_salt_hash,
             }) {
                 .Prefill { res } => res,
                 _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -14469,7 +14701,14 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 finalize_batch_stream_slot(mut srv, pidx, mut state, on_engine)
                 continue
             }
-            if srv.peers[pidx].stream_opt[0].cached_tokens == 0u32 && pf.stats.prefix_hit_tokens > 0u32 && ptok >= 2u32 {
+            // Gate native `pf.stats.prefix_hit_tokens` strictly on Chunk 0 (`comp == 0u32`) and
+            // `!bypass_cache_read`, so Chunk 1+ never misreports its own Chunk 0 `vram_lcp` as a cache hit!
+            if comp == 0u32
+                && !slot_bypass
+                && srv.peers[pidx].stream_opt[0].cached_tokens == 0u32
+                && pf.stats.prefix_hit_tokens > 0u32
+                && ptok >= 2u32
+            {
                 srv.peers[pidx].stream_opt[0].cached_tokens = if pf.stats.prefix_hit_tokens < ptok {
                     pf.stats.prefix_hit_tokens
                 } else {
@@ -14530,6 +14769,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                             engine_handle: state.engine_handle,
                             session_id: sess_id,
                             prompt_ids: srv.peers[pidx].stream_opt[0].prompt_ids.view_of().to_vec(),
+                            cache_salt_hash: slot_salt_hash,
                         }) {
                             .Prefill { res } => res,
                             _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },

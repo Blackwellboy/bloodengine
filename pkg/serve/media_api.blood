@@ -2530,8 +2530,8 @@ pub fn handle_video_generations(
 
 /// Handle `GET /v1/videos/models` listing available video generation models & capabilities.
 pub fn handle_video_models(state: HttpServerState) -> HttpResponse {
-    if !state.config.has_video_gen {
-        return media_json_resp(503u16, "{\"error\":{\"type\":\"service_unavailable\",\"code\":\"video_gen_disabled\",\"message\":\"video generation is disabled on this server\"}}")
+    if !state.config.has_video_gen && !state.config.allow_stub_placeholders {
+        return media_json_resp(501u16, "{\"error\":{\"type\":\"not_implemented\",\"code\":\"video_runner_unavailable\",\"message\":\"video generation runner is not attached (pass --diffusion-bin / BE_DIFFUSION_BIN)\"}}")
     }
     let out = "{\"object\":\"list\",\"data\":["
     let emitted: Vec<str> = []

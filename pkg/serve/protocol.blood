@@ -828,6 +828,7 @@ pub struct ResponsesStreamState {
     pub model: str,
     pub next_sequence_number: u64,
     pub completed_items_json: Vec<str> = [],
+    pub previous_response_id: str = "",
 }
 
 pub fn ResponsesStreamState.new(response_id: str, model: str) -> ResponsesStreamState {
@@ -836,6 +837,21 @@ pub fn ResponsesStreamState.new(response_id: str, model: str) -> ResponsesStream
         model: model.clone(),
         next_sequence_number: 0u64,
         completed_items_json: [],
+        previous_response_id: "",
+    }
+}
+
+pub fn ResponsesStreamState.new_with_previous(
+    response_id: str,
+    model: str,
+    previous_response_id: str,
+) -> ResponsesStreamState {
+    ResponsesStreamState {
+        response_id: response_id.clone(),
+        model: model.clone(),
+        next_sequence_number: 0u64,
+        completed_items_json: [],
+        previous_response_id: previous_response_id.clone(),
     }
 }
 
@@ -914,6 +930,10 @@ pub fn ResponsesStreamState.emit_created(mut st: ResponsesStreamState) -> str {
     body.push(std.json.encode(st.response_id))
     body.push(",\"object\":\"response\",\"status\":\"in_progress\",\"model\":")
     body.push(std.json.encode(st.model))
+    if !st.previous_response_id.is_empty() {
+        body.push(",\"previous_response_id\":")
+        body.push(std.json.encode(st.previous_response_id))
+    }
     body.push(",\"output\":[]}}")
     format_anthropic_sse_event("response.created", body)
 }
@@ -924,6 +944,10 @@ pub fn ResponsesStreamState.emit_in_progress(mut st: ResponsesStreamState) -> st
     body.push(std.json.encode(st.response_id))
     body.push(",\"object\":\"response\",\"status\":\"in_progress\",\"model\":")
     body.push(std.json.encode(st.model))
+    if !st.previous_response_id.is_empty() {
+        body.push(",\"previous_response_id\":")
+        body.push(std.json.encode(st.previous_response_id))
+    }
     body.push(",\"output\":[]}}")
     format_anthropic_sse_event("response.in_progress", body)
 }
@@ -1119,6 +1143,10 @@ pub fn ResponsesStreamState.emit_completed(mut st: ResponsesStreamState, usage: 
     body.push(std.json.encode(st.response_id))
     body.push(",\"object\":\"response\",\"status\":\"completed\",\"model\":")
     body.push(std.json.encode(st.model))
+    if !st.previous_response_id.is_empty() {
+        body.push(",\"previous_response_id\":")
+        body.push(std.json.encode(st.previous_response_id))
+    }
     body.push(",\"output\":")
     body.push(format_responses_output_array(st.completed_items_json))
     body.push(",\"usage\":")
@@ -1137,6 +1165,10 @@ pub fn ResponsesStreamState.emit_incomplete(
     body.push(std.json.encode(st.response_id))
     body.push(",\"object\":\"response\",\"status\":\"incomplete\",\"model\":")
     body.push(std.json.encode(st.model))
+    if !st.previous_response_id.is_empty() {
+        body.push(",\"previous_response_id\":")
+        body.push(std.json.encode(st.previous_response_id))
+    }
     body.push(",\"output\":")
     body.push(format_responses_output_array(st.completed_items_json))
     body.push(",\"incomplete_details\":")
@@ -1157,6 +1189,10 @@ pub fn ResponsesStreamState.emit_failed(
     body.push(std.json.encode(st.response_id))
     body.push(",\"object\":\"response\",\"status\":\"failed\",\"model\":")
     body.push(std.json.encode(st.model))
+    if !st.previous_response_id.is_empty() {
+        body.push(",\"previous_response_id\":")
+        body.push(std.json.encode(st.previous_response_id))
+    }
     body.push(",\"output\":")
     body.push(format_responses_output_array(st.completed_items_json))
     body.push(",\"error\":{\"code\":")
