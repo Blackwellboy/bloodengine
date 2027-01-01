@@ -9980,7 +9980,9 @@ static int be_metal_run_deepseek_v41(
     id<MTLBuffer> b_swa_undo = dspark_h.loaded ? [dev newBufferWithLength:(size_t)L * 8u * HD * 2u options:MTLResourceStorageModeShared] : lin.b_dummy;
     id<MTLBuffer> b_sp_stats = [dev newBufferWithLength:(size_t)8u * QH * 32u * 8u options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_sp_numer = [dev newBufferWithLength:(size_t)8u * QH * 32u * HD * 4u options:MTLResourceStorageModeShared];
-    id<MTLBuffer> b_eng_in   = engram_ready ? [dev newBufferWithLength:(size_t)max_m * 3u * c.engram_n_heads * c.engram_head_dim * 4u options:MTLResourceStorageModeShared] : nil;
+    /* One part per Engram layer: the CPU fills the next layer's rows while the GPU may still read the last one's */
+    const size_t eng_in_layer = (size_t)max_m * 3u * c.engram_n_heads * c.engram_head_dim * 4u;
+    id<MTLBuffer> b_eng_in   = engram_ready ? [dev newBufferWithLength:c.engram_layer_ids.size() * eng_in_layer options:MTLResourceStorageModeShared] : nil;
     id<MTLBuffer> b_eng_kv_f = engram_ready ? [dev newBufferWithLength:(size_t)max_m * (c.hc_mult + 1u) * D * 4u options:MTLResourceStorageModeShared] : nil;
     id<MTLBuffer> b_eng_kv_b = engram_ready ? [dev newBufferWithLength:(size_t)max_m * (c.hc_mult + 1u) * D * 2u options:MTLResourceStorageModeShared] : nil;
     id<MTLBuffer> b_rt_log   = [dev newBufferWithLength:(size_t)max_m * E * 4u options:MTLResourceStorageModeShared];
@@ -11242,7 +11244,10 @@ static int be_metal_run_deepseek_v41(
                 eng_wait_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
 
                 const uint32_t eng_in = 3u * c.engram_n_heads * c.engram_head_dim;
-                float* ef = (float*)[b_eng_in contents];
+                size_t eng_i = 0u;
+                while (c.engram_layer_ids[eng_i] != l + 1u) ++eng_i;
+                const NSUInteger eng_off = (NSUInteger)(eng_i * eng_in_layer);
+                float* ef = (float*)((uint8_t*)[b_eng_in contents] + eng_off);
                 if (eng_rows && eng_rows->size() >= (size_t)M * eng_in) {
                     const uint16_t* src = eng_rows->data();
                     for (size_t i = 0; i < (size_t)M * eng_in; ++i) ef[i] = be_ds41_bf16_to_f32(src[i]);
@@ -11254,7 +11259,7 @@ static int be_metal_run_deepseek_v41(
                 enc = open_enc(cb, allow_conc);
                 cur_pc = DPC_ENGRAM;
                 Ds41Layer& nly = layers[l + 1u];
-                (void)ds41_lin(enc, nly.eng_wkv, b_eng_in, 0, b_eng_kv_f, 0, b_eng_kv_b, 0, M, 1u, nil, 0, 0, 0, allow_conc);
+                (void)ds41_lin(enc, nly.eng_wkv, b_eng_in, eng_off, b_eng_kv_f, 0, b_eng_kv_b, 0, M, 1u, nil, 0, 0, 0, allow_conc);
                 conc_bar(enc, allow_conc);
 
                 BeDS41EngramP ep{ M, D, c.hc_mult, c.rms_norm_eps, 1.0f / (float)D, 1.0f / sqrtf((float)D) };
