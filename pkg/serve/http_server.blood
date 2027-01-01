@@ -1729,7 +1729,7 @@ priv struct ParsedInferenceRequest {
     stop_sequences: Vec<str>,
     include_stop_str_in_output: bool,
     ignore_eos: bool,
-    preserve_thinking: bool,
+    preserve_thinking: Option<bool>,
     num_ctx_override: Option<u32>,
     parallel_tool_calls: bool,
     enable_thinking: bool,
@@ -2889,7 +2889,7 @@ priv fn extract_inference_request(
     let ignore_eos = cur.bool_or("ignore_eos", false) catch {
         std.json.Bad { .. } => { return .Err(.InvalidRequest { param: "ignore_eos", message: "ignore_eos must be a boolean" }) }
     }
-    let preserve_thinking = cur.bool_or("preserve_thinking", false) catch {
+    let preserve_thinking = cur.opt_bool("preserve_thinking") catch {
         std.json.Bad { .. } => { return .Err(.InvalidRequest { param: "preserve_thinking", message: "preserve_thinking must be a boolean" }) }
     }
     let num_ctx_override: Option<u32> = .None
@@ -3172,10 +3172,10 @@ priv fn extract_inference_request(
                         }
                     }
                     if (ctk_eb.opt_bool("preserve_thinking") catch { std.json.Bad { .. } => .None }) is .Some(pt_eb) {
-                        preserve_thinking = pt_eb
+                        preserve_thinking = .Some(pt_eb)
                     }
                     if (ctk_eb.opt_bool("clear_thinking") catch { std.json.Bad { .. } => .None }) is .Some(ct_eb) {
-                        preserve_thinking = !ct_eb
+                        preserve_thinking = .Some(!ct_eb)
                     }
                 }
             }
@@ -3211,10 +3211,10 @@ priv fn extract_inference_request(
                 }
             }
             if (ctk.opt_bool("preserve_thinking") catch { std.json.Bad { .. } => .None }) is .Some(pt) {
-                preserve_thinking = pt
+                preserve_thinking = .Some(pt)
             }
             if (ctk.opt_bool("clear_thinking") catch { std.json.Bad { .. } => .None }) is .Some(ct) {
-                preserve_thinking = !ct
+                preserve_thinking = .Some(!ct)
             }
         } else if ctk_k != .Null {
             return .Err(.InvalidRequest { param: "chat_template_kwargs", message: "chat_template_kwargs must be an object" })
@@ -5342,6 +5342,11 @@ priv fn effective_tool_defs_and_directive(
     (filtered, directive)
 }
 
+/// Qwen4's own form keeps the thinking of earlier turns unless the request says otherwise; the others drop it.
+priv fn keeps_old_thinking(parsed: ParsedInferenceRequest, family: ChatTemplateFamily) -> bool {
+    parsed.preserve_thinking ?? (family == .Qwen4)
+}
+
 priv fn prepare_rendered_prompt_plan(
     mut state: HttpServerState,
     parsed: ParsedInferenceRequest,
@@ -5362,12 +5367,12 @@ priv fn prepare_rendered_prompt_plan(
         utility_task: false,
         drop_thinking_with_context_count: 0u32,
         adaptive_thinking: parsed.adaptive_thinking,
-        preserve_thinking: parsed.preserve_thinking,
+        preserve_thinking: keeps_old_thinking(parsed, fam),
         tool_choice_directive: tc_directive,
     }
 
     if !parsed.messages.is_empty() {
-        let render_msgs = if fam == .Gemma34 && !parsed.preserve_thinking {
+        let render_msgs = if fam == .Gemma34 && !keeps_old_thinking(parsed, fam) {
             strip_gemma4_history_thoughts_in_messages(parsed.messages)
         } else {
             parsed.messages.view_of().to_vec()
@@ -5520,7 +5525,7 @@ priv fn compute_post_reply_save_key(
         reasoning_content: reasoning_text.clone(),
         tool_calls: reply_tcs,
     })
-    let render_completed = if plan.render_family == .Gemma34 && !parsed.preserve_thinking {
+    let render_completed = if plan.render_family == .Gemma34 && !plan.render_opts.preserve_thinking {
         strip_gemma4_history_thoughts_in_messages(completed_msgs)
     } else {
         completed_msgs
@@ -9303,7 +9308,7 @@ priv fn handle_apply_chat_template_rich(mut state: HttpServerState, req: HttpReq
     let resolved_syn = resolve_server_reasoning_syntax_for_state(state, model)
     let eff_think = resolved_syn != .Disabled && parsed.enable_thinking && parsed.reasoning_effort != .None
     let (eff_tools, tc_directive) = effective_tool_defs_and_directive(parsed)
-    let render_msgs = if fam == .Gemma34 && !parsed.preserve_thinking {
+    let render_msgs = if fam == .Gemma34 && !keeps_old_thinking(parsed, fam) {
         strip_gemma4_history_thoughts_in_messages(parsed.messages)
     } else {
         parsed.messages.view_of().to_vec()
@@ -9315,7 +9320,7 @@ priv fn handle_apply_chat_template_rich(mut state: HttpServerState, req: HttpReq
         utility_task: false,
         drop_thinking_with_context_count: 0u32,
         adaptive_thinking: parsed.adaptive_thinking,
-        preserve_thinking: parsed.preserve_thinking,
+        preserve_thinking: keeps_old_thinking(parsed, fam),
         tool_choice_directive: tc_directive,
     })
     let rendered = r.prompt.clone()
