@@ -804,7 +804,8 @@ kernel void be_m_mla_absorbed_sdpa_fast512(
     float4 q_pe = (tid < pe4) ? *(device const float4 *)(qh + 512u + tid * 4u) : float4(0.0f);
     float4 o_acc = float4(0.0f);
 
-    threadgroup float sDot[16]; /* 4 tokens x 4 SGs = 64 B TG SRAM! */
+    threadgroup float sDot[32]; /* 2 banks x 4 tokens x 4 SGs: a slow simdgroup may still read the last bank */
+    uint bk = 0u;
     float m_max = (spi == 0u && p.has_sink != 0u) ? sinks[h] : -INFINITY;
     float l_sum = (spi == 0u && p.has_sink != 0u) ? 1.0f : 0.0f;
 
@@ -829,15 +830,16 @@ kernel void be_m_mla_absorbed_sdpa_fast512(
             d3 += dot(float4(fr_bf16(p3.x), fr_bf16(p3.y), fr_bf16(p3.z), fr_bf16(p3.w)), q_pe);
         }
         d0 = simd_sum(d0); d1 = simd_sum(d1); d2 = simd_sum(d2); d3 = simd_sum(d3);
+        bk ^= 16u;
         if (lane == 0u) {
-            sDot[0u * 4u + sg] = d0; sDot[1u * 4u + sg] = d1;
-            sDot[2u * 4u + sg] = d2; sDot[3u * 4u + sg] = d3;
+            sDot[bk + 0u * 4u + sg] = d0; sDot[bk + 1u * 4u + sg] = d1;
+            sDot[bk + 2u * 4u + sg] = d2; sDot[bk + 3u * 4u + sg] = d3;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float sc0 = (sDot[0]  + sDot[1]  + sDot[2]  + sDot[3])  * p.sc;
-        float sc1 = (sDot[4]  + sDot[5]  + sDot[6]  + sDot[7])  * p.sc;
-        float sc2 = (sDot[8]  + sDot[9]  + sDot[10] + sDot[11]) * p.sc;
-        float sc3 = (sDot[12] + sDot[13] + sDot[14] + sDot[15]) * p.sc;
+        float sc0 = (sDot[bk + 0u] + sDot[bk + 1u] + sDot[bk + 2u] + sDot[bk + 3u])  * p.sc;
+        float sc1 = (sDot[bk + 4u] + sDot[bk + 5u] + sDot[bk + 6u] + sDot[bk + 7u])  * p.sc;
+        float sc2 = (sDot[bk + 8u] + sDot[bk + 9u] + sDot[bk + 10u] + sDot[bk + 11u]) * p.sc;
+        float sc3 = (sDot[bk + 12u] + sDot[bk + 13u] + sDot[bk + 14u] + sDot[bk + 15u]) * p.sc;
         float nm = max(m_max, max(max(sc0, sc1), max(sc2, sc3)));
         float alp = (m_max == -INFINITY) ? 0.0f : metal::precise::exp(m_max - nm);
         float b0 = metal::precise::exp(sc0 - nm);
@@ -859,9 +861,10 @@ kernel void be_m_mla_absorbed_sdpa_fast512(
             dt += dot(float4(fr_bf16(pt.x), fr_bf16(pt.y), fr_bf16(pt.z), fr_bf16(pt.w)), q_pe);
         }
         dt = simd_sum(dt);
-        if (lane == 0u) sDot[sg] = dt;
+        bk ^= 16u;
+        if (lane == 0u) sDot[bk + sg] = dt;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float sc = (sDot[0] + sDot[1] + sDot[2] + sDot[3]) * p.sc;
+        float sc = (sDot[bk] + sDot[bk + 1u] + sDot[bk + 2u] + sDot[bk + 3u]) * p.sc;
         float nm = max(m_max, sc);
         float alp = (m_max == -INFINITY) ? 0.0f : metal::precise::exp(m_max - nm);
         float bt  = metal::precise::exp(sc - nm);
