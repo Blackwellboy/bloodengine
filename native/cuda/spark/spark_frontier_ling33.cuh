@@ -4732,8 +4732,16 @@ struct Ling33Runtime {
                         kMlaKvLora, kMlaKvLora + kMlaQkRope);
                 }
                 /* Q absorption into latent space */
-                k_l33_mla_q_absorb<<<dim3(4u, H_loc, (M + 3u) / 4u), 128, 0, e->stream>>>(
-                    d_mla_q_b, L.d_w_kc_bf16, d_mla_q_abs, M, H_loc, kMlaQkHead);
+                /* Prompts: the three FP32 products of this block on the tensor cores. BE_L33_ATTN_TC=0 turns it off. */
+                static const bool attn_tc_on = [] { const char* v = std::getenv("BE_L33_ATTN_TC"); return !(v && v[0] == '0'); }();
+                const bool attn_tc = attn_tc_on && M > 16u && !graph_mode && d_start_pos == nullptr;
+                if (attn_tc) {
+                    k_l33_mla_q_absorb_tc<<<dim3(4u, H_loc, (M + 63u) / 64u), 128, 0, e->stream>>>(
+                        d_mla_q_b, L.d_w_kc_bf16, d_mla_q_abs, M, H_loc, kMlaQkHead);
+                } else {
+                    k_l33_mla_q_absorb<<<dim3(4u, H_loc, (M + 3u) / 4u), 128, 0, e->stream>>>(
+                        d_mla_q_b, L.d_w_kc_bf16, d_mla_q_abs, M, H_loc, kMlaQkHead);
+                }
                 e->cur_launches += 4u;
 
                 /* CSA 4-token block pooling + optional sparse Top-512 selection */
@@ -4794,6 +4802,13 @@ struct Ling33Runtime {
                             k_l33_csa_select_topk512<<<M, 256, 0, e->stream>>>(
                                 d_csa_scores, d_csa_topk, start_pos, M, max_blocks, d_start_pos);
                             e->cur_launches += 3u;
+                        } else if (attn_tc) {
+                            const uint32_t act_blks = std::min(max_blocks, (start_pos + M) >> 2u);
+                            k_l33_csa_score_blocks_tc<<<dim3((act_blks + 127u) / 128u, (M + 1u) / 2u), 128, 0, e->stream>>>(
+                                d_csa_qix, d_csa_idx_w, L.d_csa_k_blk, d_csa_scores, M, act_blks, max_blocks);
+                            k_l33_csa_select_topk512<<<M, 256, 0, e->stream>>>(
+                                d_csa_scores, d_csa_topk, start_pos, M, max_blocks, nullptr);
+                            e->cur_launches += 3u;
                         } else {
                             /* Graph-safe single-CTA-per-row CSA scorer (instant early-exit when total < 2052!) */
                             k_l33_csa_score_topk512<<<M, 256, 0, e->stream>>>(
@@ -4840,10 +4855,14 @@ struct Ling33Runtime {
                 }
 
                 /* V Unembed + Head-Wise Scalar Gate -> d_mla_o_heads [M, H_loc * 128] */
-                k_l33_mla_v_unembed_scalar_gate<<<dim3(32u, H_loc, (M + 3u) / 4u), 128, 0, e->stream>>>(
-                    d_mla_attn_lat, L.d_w_vc_bf16,
-                    (L.mla_g_proj.kind != MAT_NONE) ? d_mla_g : nullptr,
-                    d_mla_o_heads, M, H_loc, H_loc, 0u);
+                const float* mla_gate = (L.mla_g_proj.kind != MAT_NONE) ? d_mla_g : nullptr;
+                if (attn_tc) {
+                    k_l33_mla_v_unembed_scalar_gate_tc<<<dim3(H_loc, (M + 63u) / 64u), 128, 0, e->stream>>>(
+                        d_mla_attn_lat, L.d_w_vc_bf16, mla_gate, d_mla_o_heads, M, H_loc);
+                } else {
+                    k_l33_mla_v_unembed_scalar_gate<<<dim3(32u, H_loc, (M + 3u) / 4u), 128, 0, e->stream>>>(
+                        d_mla_attn_lat, L.d_w_vc_bf16, mla_gate, d_mla_o_heads, M, H_loc, H_loc, 0u);
+                }
                 e->cur_launches++;
 
                 e->prof_mark(be_engine::PB_QKV);
