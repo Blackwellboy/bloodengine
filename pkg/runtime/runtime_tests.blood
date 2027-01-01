@@ -2123,3 +2123,478 @@ test "wave16d-runtime: 10M O(1) HybridCheckpointThinPlan, 10M YaRN RoPE, <=256 S
     let freed = tracker.clear_all()
     assert freed == 24u64 * 1_048_576u64 && tracker.total_used_bytes() == 0u64 && tracker.total_clears == 1u64
 }
+
+// ============================================================================
+// Continuous `BatchScheduler` v2 (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)`):
+// 1. Exact `BatchSlotRow == 64 B` + Solo-to-Batch & Batch-to-Solo Handoff
+// 2. Aligned-Chunk `0-ULP` Canonical `{512, 1024, 2048}` Prefill Cuts
+// 3. Cross-Slot Prefix-Cache Sharing & Tenant Isolation + COW Fork
+// 4. Per-Slot 3D M-RoPE (`T, H, W, mrope_delta`) & `swa_ring_offset` Coexistence
+// 5. Batched SpecDec `B=2..16` Cohort Packing (`sum(1+k_i) <= 64`) & Independent Rollback
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_solo_batch_handoff_cycle(
+    mut sched: BatchScheduler,
+    solo: SoloDecodeState,
+    incoming: BatchAdmitSpec,
+) -> (SoloHandoffOutcome, StepPlan, Option<SoloDecodeState>) {
+    let ho = handoff_solo_to_batch(mut sched, solo, incoming)
+    // Incoming slot has max_tokens == 1, so 1 step finishes slot 1 and leaves slot 0 active!
+    let sp = sched.plan_next_step_aligned(25.0, 16_000.0)
+    let collapsed = collapse_batch_to_solo(mut sched)
+    (ho, sp, collapsed)
+}
+
+test "BatchSlotRow is exact 64 bytes and handoff_solo_to_batch + collapse_batch_to_solo run zero-alloc with zero kv reset" {
+    assert std.mem.size_of<BatchSlotRow>() == 64u64
+    assert std.mem.size_of<BatchSlotPositionRow>() == 24u64
+
+    let sched = BatchScheduler.new(1024u32)
+    let wg_a = compute_workload_group_hash("pck_solo", "user_1", 101u64, "", "")
+    let solo = SoloDecodeState {
+        request_id: 5001u64,
+        prompt_tokens: 320u32,
+        generated_tokens: 45u32,
+        max_tokens: 200u32,
+        cached_tokens: 320u32,
+        seq_pos: 365u32,
+        kv_slot_id: 0u32,
+        kv_page_start: 12u32,
+        kv_page_count: 6u32,
+        rng_state: 0xCAFE_BABE_1234_5678u64,
+        recurrent_state_handle: 9u32,
+        active_fsm_idx: 2u32,
+        flags: SLOT_FLAG_GREEDY_T0 | SLOT_FLAG_HAS_FSM,
+        workload_group_hash: wg_a,
+        mrope_delta: -240i32,
+        swa_window_size: 128u32,
+    }
+    let incoming = BatchAdmitSpec {
+        request_id: 5002u64,
+        prompt_tokens: 64u32,
+        cached_tokens: 64u32,
+        max_tokens: 1u32,
+        kv_slot_id: 1u32,
+        kv_page_start: 20u32,
+        kv_page_count: 1u32,
+        rng_seed: 0x9999u64,
+        workload_group_hash: wg_a,
+    }
+
+    let (ho, sp, collapsed_opt) = zero_alloc_solo_batch_handoff_cycle(mut sched, solo, incoming)
+    assert ho.promoted && ho.active_slots == 2u32
+    assert !ho.kv_reset && ho.reprefill_tokens == 0u32
+    assert ho.preserved_seq_pos == 365u32
+    assert ho.preserved_kv_page_start == 12u32 && ho.preserved_kv_page_count == 6u32
+    assert ho.preserved_rng_state == 0xCAFE_BABE_1234_5678u64
+    assert ho.preserved_recurrent_handle == 9u32
+    assert sp.decode_slots == 2u32 && sp.prefill_tokens == 0u32
+
+    // Request 5002 finished after 1 token -> scheduler collapses back to fast `.SoloDecode`!
+    assert sched.exec_mode == .SoloDecode
+    assert sched.solo_to_batch_handoffs == 1u64 && sched.batch_to_solo_collapses == 1u64
+    let .Some(back) = collapsed_opt else { assert false; return }
+    assert back.request_id == 5001u64
+    assert back.generated_tokens == 46u32 && back.seq_pos == 366u32
+    assert back.kv_page_start == 12u32 && back.kv_page_count == 6u32
+    assert back.rng_state == 0xCAFE_BABE_1234_5678u64
+    assert back.recurrent_state_handle == 9u32
+    assert back.mrope_delta == -240i32 && back.rope_pos_t == 126u32
+    assert back.swa_ring_offset == (366u32 % 128u32)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_aligned_cut_probe(
+    comp: u32,
+    ptok: u32,
+    solo_chunk: u32,
+    active_dec: u32,
+    stall_ms: f64,
+    tps: f64,
+) -> AlignedPrefillCutPlan {
+    plan_batch_aligned_prefill_cut(comp, ptok, solo_chunk, active_dec, stall_ms, tps)
+}
+
+test "plan_batch_aligned_prefill_cut snaps interleaved chunks to canonical 512 1024 2048 boundaries matching solo 0-ULP cuts zero-alloc" {
+    assert snap_canonical_prefill_boundary(128u32) == 512u32
+    assert snap_canonical_prefill_boundary(1024u32) == 1024u32
+    assert snap_canonical_prefill_boundary(4096u32) == 2048u32
+
+    // Unaligned partial prefix cache hit (`computed = 137`, `prompt = 2300`):
+    // Contended (`active_decode_slots = 3`, `20 ms * 30_000 tok/s = 600` -> canonical `512`!):
+    // First cut snaps `137 -> 512` (`chunk_tokens = 375`), then `512 -> 1024 -> 1536 -> 2048 -> 2300`,
+    // matching solo 512-chunk boundaries 100% bit-identically after boundary alignment!
+    let c0 = zero_alloc_aligned_cut_probe(137u32, 2300u32, 2048u32, 3u32, 20.0, 30_000.0)
+    assert c0.canonical_boundary == 512u32 && c0.start_pos == 137u32 && c0.end_pos == 512u32 && c0.chunk_tokens == 375u32
+    assert c0.matches_solo_cut && !c0.is_final_tail
+
+    let c1 = zero_alloc_aligned_cut_probe(512u32, 2300u32, 2048u32, 3u32, 20.0, 30_000.0)
+    assert c1.start_pos == 512u32 && c1.end_pos == 1024u32 && c1.chunk_tokens == 512u32 && c1.matches_solo_cut
+
+    // Uncontended (`active_decode_slots == 0`) uses full solo boundary `2048` (`512 -> 2048`, then `2048 -> 2300`)!
+    let u0 = zero_alloc_aligned_cut_probe(0u32, 2300u32, 2048u32, 0u32, 20.0, 30_000.0)
+    assert u0.canonical_boundary == 2048u32 && u0.end_pos == 2048u32 && u0.matches_solo_cut
+    let u1 = zero_alloc_aligned_cut_probe(2048u32, 2300u32, 2048u32, 0u32, 20.0, 30_000.0)
+    assert u1.end_pos == 2300u32 && u1.is_final_tail && u1.matches_solo_cut
+
+    // Verify `plan_next_step_aligned` never slices a 2nd prefill slot onto a non-canonical leftover cut!
+    let sched = BatchScheduler.new(1024u32)
+    sched.admit(1u64, 64u32, 64u32, 10u32)   // active decode slot
+    sched.admit(2u64, 1500u32, 0u32, 10u32)  // prefill slot A
+    sched.admit(3u64, 1500u32, 0u32, 10u32)  // prefill slot B
+    // At `25 ms * 25_000 tok/s = 625 -> canonical 512`, step budget is `1024`, so BOTH slot A and slot B take exact `512` (`512 + 512 = 1024`)!
+    let st = sched.plan_next_step_aligned(25.0, 25_000.0)
+    assert st.decode_slots == 1u32 && st.prefill_slots == 2u32 && st.prefill_tokens == 1024u32
+    assert sched.slots.computed_tokens[1] == 512u32 && sched.slots.computed_tokens[2] == 512u32
+
+    // Full 3,700-token prompt cut-sequence identity proof (solo 512-chunk loop vs contended batch cuts -> 100% 0-ULP cut match!)
+    let solo_pos: u32 = 0u32
+    let batch_pos: u32 = 0u32
+    let total_ptok: u32 = 3700u32
+    while solo_pos < total_ptok {
+        let solo_next = if solo_pos + 512u32 < total_ptok { solo_pos + 512u32 } else { total_ptok }
+        let bcut = zero_alloc_aligned_cut_probe(batch_pos, total_ptok, 512u32, 4u32, 20.0, 20_000.0)
+        assert bcut.start_pos == solo_pos && bcut.end_pos == solo_next
+        solo_pos = solo_next
+        batch_pos = bcut.end_pos
+    }
+    assert batch_pos == 3700u32
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_tenant_prefix_bind_and_cow(
+    mut sched: BatchScheduler,
+    mut pool: PagedKvBlockPool,
+    spec_same: BatchAdmitSpec,
+    spec_foreign: BatchAdmitSpec,
+    prefix_hashes: [u64],
+    mut out_pages: [u32],
+) -> (SharedPrefixBindOutcome, SharedPrefixBindOutcome, Option<u32>) {
+    let b_same = sched.admit_with_shared_prefix(
+        mut pool,
+        spec_same,
+        prefix_hashes,
+        64u32,
+        0xD101u64,
+        24u32,
+        mut out_pages,
+    )
+    let b_foreign = sched.admit_with_shared_prefix(
+        mut pool,
+        spec_foreign,
+        prefix_hashes,
+        64u32,
+        0xD202u64,
+        16u32,
+        mut out_pages,
+    )
+    let forked = sched.fork_slot_cow_on_divergence(
+        mut pool,
+        spec_same.request_id,
+        out_pages[1],
+        0xD303u64,
+        prefix_hashes[0],
+        32u32,
+    )
+    (b_same, b_foreign, forked)
+}
+
+test "bind_shared_prefix_pages shares same-tenant prefix pages forks COW on divergence and refuses cross-tenant sharing zero-alloc" {
+    let pool = PagedKvBlockPool.new(16u32)
+    let wg_tenant_a = compute_workload_group_hash("pck_alpha", "tenant_alpha", 11u64, "org_alpha", "")
+    let wg_tenant_b = compute_workload_group_hash("pck_beta", "tenant_beta", 22u64, "org_beta", "")
+    assert wg_tenant_a != 0u64 && wg_tenant_b != 0u64 && wg_tenant_a != wg_tenant_b
+
+    // Tenant A populates 2 shared 64-token prefix KV pages (hashes 0xA001, 0xA002)
+    let .Some(p0) = pool.acquire_or_evict_in_group(0xA001u64, 0u64, 64u32, wg_tenant_a) else { assert false; return }
+    let .Some(p1) = pool.acquire_or_evict_in_group(0xA002u64, 0xA001u64, 64u32, wg_tenant_a) else { assert false; return }
+    assert pool.blocks.ref_count[p0.to_u64()] == 1u32 && pool.blocks.ref_count[p1.to_u64()] == 1u32
+
+    let sched = BatchScheduler.new(1024u32)
+    let prefix_hashes: Vec<u64> = [0xA001u64, 0xA002u64]
+    let out_pages: Vec<u32> = Vec.filled(4u64, KV_NULL_IDX)
+
+    let spec_a2 = BatchAdmitSpec {
+        request_id: 701u64,
+        prompt_tokens: 152u32,
+        cached_tokens: 0u32,
+        max_tokens: 32u32,
+        workload_group_hash: wg_tenant_a,
+    }
+    let spec_b1 = BatchAdmitSpec {
+        request_id: 702u64,
+        prompt_tokens: 152u32,
+        cached_tokens: 0u32,
+        max_tokens: 32u32,
+        workload_group_hash: wg_tenant_b,
+    }
+
+    let (b_same, b_foreign, live_cow) = zero_alloc_tenant_prefix_bind_and_cow(
+        mut sched,
+        mut pool,
+        spec_a2,
+        spec_b1,
+        prefix_hashes,
+        mut out_pages,
+    )
+
+    // 1. Same-tenant request `701` shared 2 read-only prefix pages (128 tokens) + COW forked page on divergence!
+    assert b_same.tenant_bound && !b_same.cross_tenant_refused
+    assert b_same.shared_page_count == 2u32 && b_same.shared_tokens == 128u32
+    assert b_same.cow_forked && b_same.cow_fork_page != p0 && b_same.cow_fork_page != p1
+    assert pool.blocks.ref_count[p0.to_u64()] == 2u32
+    assert sched.slots.cached_tokens[0] == 128u32
+
+    // 2. Foreign-tenant request `702` with IDENTICAL prefix hashes was STRICTLY REFUSED (`0` shared pages)!
+    assert b_foreign.tenant_bound && b_foreign.cross_tenant_refused
+    assert b_foreign.shared_page_count == 0u32 && b_foreign.shared_tokens == 0u32 && !b_foreign.cow_forked
+    assert sched.slots.cached_tokens[1] == 0u32
+    assert sched.cross_tenant_refusals == 1u64 && sched.shared_prefix_admissions == 1u64
+
+    // 3. Live COW fork on `p1` released `701`'s shared reference (`ref_count` back to 1!) and allocated private page!
+    let .Some(priv_p) = live_cow else { assert false; return }
+    assert pool.blocks.ref_count[p1.to_u64()] == 1u32
+    assert pool.blocks.ref_count[priv_p.to_u64()] == 1u32
+    assert pool.blocks.workload_group_hash[priv_p.to_u64()] == wg_tenant_a
+
+    // 4. Unbound (`workload_group_hash == 0`) request ALSO refuses prefix sharing!
+    let unbound = bind_shared_prefix_pages(mut pool, 0u64, prefix_hashes, 64u32, 0u64, 0u32, mut out_pages)
+    assert !unbound.tenant_bound && unbound.cross_tenant_refused && unbound.shared_page_count == 0u32
+
+    // 5. Waiting-queue Producer-Follower coalescing ALSO enforces tenant isolation!
+    let wsched = BatchScheduler.new(512u32)
+    wsched.admit_spec(BatchAdmitSpec {
+        request_id: 1u64,
+        prompt_tokens: 1024u32,
+        cached_tokens: 0u32,
+        max_tokens: 16u32,
+        shared_prefix_hash: 0xBEEFu64,
+        shared_block_boundary_tokens: 512u32,
+        workload_group_hash: wg_tenant_a,
+    })
+    assert !wsched.enqueue_waiting_for_tenant(2u64, wg_tenant_b, 0xBEEFu64, 8u32, 512u32, 768u32, 16u32, 4096u64, 100u64)
+    assert wsched.cross_tenant_refusals == 1u64
+    assert wsched.enqueue_waiting_for_tenant(3u64, wg_tenant_a, 0xBEEFu64, 8u32, 512u32, 768u32, 16u32, 4096u64, 100u64)
+    assert wsched.coalesced_followers == 1u64
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_mrope_swa_batch_step(mut sched: BatchScheduler) -> StepPlan {
+    let _ = sched.apply_slot_vision_span_mrope(801u64, 1u32, 16u32, 16u32)
+    sched.plan_next_step()
+}
+
+test "BatchSlotPositionRow maintains per-slot 3D M-RoPE coordinates and swa_ring_offset across mixed VLM and text decode zero-alloc" {
+    // 1x16x16 image = 256 KV tokens, max 3D coord = 16 -> delta = 16 - 256 = -240!
+    assert compute_vision_grid_mrope_delta(1u32, 16u32, 16u32) == -240i32
+    // 4x8x8 video = 256 KV tokens, max 3D coord = 8 -> delta = 8 - 256 = -248!
+    assert compute_vision_grid_mrope_delta(4u32, 8u32, 8u32) == -248i32
+
+    let sched = BatchScheduler.new(1024u32)
+    // Slot 0: VLM request (300 prompt tokens including 1x16x16 image, SWA ring window = 128)
+    sched.admit_spec(BatchAdmitSpec {
+        request_id: 801u64,
+        prompt_tokens: 300u32,
+        cached_tokens: 300u32,
+        max_tokens: 16u32,
+        flags: SLOT_FLAG_IS_VL,
+        swa_window_size: 128u32,
+    })
+    // Slot 1: Pure text request in the SAME ragged batch (127 prompt tokens -> wraps SWA ring 127 -> 0 on decode!)
+    sched.admit_spec(BatchAdmitSpec {
+        request_id: 802u64,
+        prompt_tokens: 127u32,
+        cached_tokens: 127u32,
+        max_tokens: 16u32,
+        mrope_delta: 0i32,
+        swa_window_size: 128u32,
+    })
+
+    let sp = zero_alloc_mrope_swa_batch_step(mut sched)
+    assert sp.decode_slots == 2u32
+    // Slot 0 (VLM): seq_pos = 301, mrope_delta = -240 -> 3D M-RoPE (T,H,W) = (61, 61, 61), SWA = 301 % 128 = 45!
+    assert sched.slots.seq_pos[0] == 301u32
+    assert sched.slot_positions.mrope_delta[0] == -240i32
+    assert sched.slot_positions.rope_pos_t[0] == 61u32
+    assert sched.slot_positions.rope_pos_h[0] == 61u32
+    assert sched.slot_positions.rope_pos_w[0] == 61u32
+    assert sched.slot_positions.swa_ring_offset[0] == 45u32
+
+    // Slot 1 (Text): seq_pos = 128, mrope_delta = 0 -> 3D M-RoPE (T,H,W) = (128, 128, 128), SWA wrapped 128 % 128 = 0!
+    assert sched.slots.seq_pos[1] == 128u32
+    assert sched.slot_positions.mrope_delta[1] == 0i32
+    assert sched.slot_positions.rope_pos_t[1] == 128u32
+    assert sched.slot_positions.rope_pos_h[1] == 128u32
+    assert sched.slot_positions.rope_pos_w[1] == 128u32
+    assert sched.slot_positions.swa_ring_offset[1] == 0u32
+
+    // Explicit mid-span 3D coordinates `(t != h != w)` set cleanly without touching Slot 1
+    assert sched.set_slot_3d_mrope_coords(801u64, 12u32, 19u32, 23u32, -240i32)
+    assert sched.slot_positions.rope_pos_t[0] == 12u32 && sched.slot_positions.rope_pos_h[0] == 19u32 && sched.slot_positions.rope_pos_w[0] == 23u32
+    assert sched.slot_positions.rope_pos_t[1] == 128u32
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_batched_specdec_round(
+    mut sched: BatchScheduler,
+    mut ctrls: [AdaptiveDraftWidthController],
+    mut fsm_rings: [SlotFsmCheckpointRing],
+    accepted: [u32],
+    max_verify_toks: u32,
+) -> (BatchedSpecDecPlan, BatchedSpecDecCommitOutcome) {
+    let plan = plan_batched_specdec_step(sched, mut ctrls, max_verify_toks)
+    let commit = commit_batched_specdec_step(
+        mut sched,
+        plan,
+        accepted,
+        mut ctrls,
+        mut fsm_rings,
+        64u32,
+        14.0,
+    )
+    (plan, commit)
+}
+
+test "plan_batched_specdec_step coordinates B=2..16 ragged widths <=64 honours parking and rolls back FSM KV recurrent M-RoPE zero-alloc" {
+    // Part A: B=4 mixed cohort (Slot 0: partial accept w/ FSM+Recurrent+VLM; Slot 1: full accept; Slot 2: parked AR; Slot 3: 0-accept rollback!)
+    let sched4 = BatchScheduler.new(1024u32)
+    sched4.admit_spec(BatchAdmitSpec {
+        request_id: 901u64,
+        prompt_tokens: 126u32,
+        cached_tokens: 126u32,
+        max_tokens: 64u32,
+        kv_page_count: 3u32, // speculatively grew to 3 pages (64 tok/page) for tentative 126 + 1 + k >= 129!
+        active_fsm_idx: 0u32,
+        recurrent_state_handle: 5u32,
+        flags: SLOT_FLAG_SPECDEC_ACTIVE | SLOT_FLAG_HAS_FSM | SLOT_FLAG_IS_VL,
+        mrope_delta: -26i32,
+        swa_window_size: 64u32,
+    })
+    sched4.admit_spec(BatchAdmitSpec {
+        request_id: 902u64,
+        prompt_tokens: 200u32,
+        cached_tokens: 200u32,
+        max_tokens: 64u32,
+        kv_page_count: 4u32,
+        flags: SLOT_FLAG_SPECDEC_ACTIVE,
+    })
+    sched4.admit_spec(BatchAdmitSpec {
+        request_id: 903u64,
+        prompt_tokens: 100u32,
+        cached_tokens: 100u32,
+        max_tokens: 64u32,
+        kv_page_count: 2u32,
+        flags: SLOT_FLAG_SPECDEC_ACTIVE,
+    })
+    sched4.admit_spec(BatchAdmitSpec {
+        request_id: 904u64,
+        prompt_tokens: 300u32,
+        cached_tokens: 300u32,
+        max_tokens: 64u32,
+        kv_page_count: 5u32,
+        active_fsm_idx: 3u32,
+        recurrent_state_handle: 8u32,
+        flags: SLOT_FLAG_SPECDEC_ACTIVE | SLOT_FLAG_HAS_FSM,
+    })
+
+    let c0 = AdaptiveDraftWidthController.new(10.0)
+    let c1 = AdaptiveDraftWidthController.new(10.0)
+    let c2_parked = AdaptiveDraftWidthController.new(10.0)
+    // Park Slot 2's controller at cohort B=4!
+    c2_parked.cohort_parked[4] = true
+    let c3 = AdaptiveDraftWidthController.new(10.0)
+    let ctrls4: Vec<AdaptiveDraftWidthController> = [c0, c1, c2_parked, c3]
+
+    let r0 = SlotFsmCheckpointRing.new(0x1000u64)
+    r0.record_step(0u32, 0x1000u64)
+    r0.record_step(1u32, 0x1001u64)
+    r0.record_step(2u32, 0x1002u64)
+    r0.record_step(3u32, 0x1003u64)
+    let r1 = SlotFsmCheckpointRing.new(0u64)
+    let r2 = SlotFsmCheckpointRing.new(0u64)
+    let r3 = SlotFsmCheckpointRing.new(0x3000u64)
+    r3.record_step(0u32, 0x3000u64)
+    r3.record_step(1u32, 0x3001u64)
+    let rings4: Vec<SlotFsmCheckpointRing> = [r0, r1, r2, r3]
+
+    // Slot 0 accepts 1 (< k0), Slot 1 accepts 8 (clamped to k1 -> full accept!), Slot 2 parked (0), Slot 3 accepts 0 (< k3)!
+    let acc4: Vec<u32> = [1u32, 8u32, 0u32, 0u32]
+    let (plan4, com4) = zero_alloc_batched_specdec_round(mut sched4, mut ctrls4, mut rings4, acc4, 64u32)
+
+    assert plan4.cohort_slots == 4u32
+    assert plan4.draft_widths[0] >= 2u32 && plan4.draft_widths[0] <= 8u32
+    assert plan4.draft_widths[1] >= 2u32 && plan4.draft_widths[1] <= 8u32
+    assert plan4.draft_widths[2] == 0u32 // strictly honoured AdaptiveDraftWidthController parking!
+    assert plan4.draft_widths[3] >= 2u32 && plan4.draft_widths[3] <= 8u32
+    assert plan4.specdec_active_slots == 3u32 && plan4.parked_ar_slots == 1u32
+    assert plan4.total_verify_tokens <= 64u32
+
+    // Verify independent per-slot rollback masks: ONLY Slot 0 (bit 0) and Slot 3 (bit 3) rolled back (`0b1001 == 9`)!
+    assert com4.rolled_back_slot_mask == 9u16
+    assert com4.fsm_rollback_slot_mask == 9u16
+    assert com4.recurrent_rollback_slot_mask == 9u16
+    // Slot 0: pre_pos=126, acc=1 -> emitted=2 -> new_seq_pos=128 (exact 2 pages of 64 tokens, reclaimed speculative page 3!)
+    assert com4.emitted_per_slot[0] == 2u32
+    assert sched4.slots.seq_pos[0] == 128u32 && sched4.slots.kv_page_count[0] == 2u32
+    assert com4.recurrent_restore_pos[0] == 127u32
+    assert com4.fsm_restore_step[0] == 1u32 && com4.restored_fsm_state_tags[0] == 0x1001u64
+    // VLM M-RoPE & SWA rolled back to exact seq_pos=128 (`128 - 26 = 102`, `128 % 64 = 0`)!
+    assert sched4.slot_positions.rope_pos_t[0] == 102u32 && sched4.slot_positions.swa_ring_offset[0] == 0u32
+
+    // Slot 1: full accept (`emitted = k1 + 1`), zero rollback!
+    assert com4.emitted_per_slot[1] == plan4.draft_widths[1] + 1u32
+    assert com4.kv_rollback_tokens[1] == 0u32 && com4.fsm_restore_step[1] == BATCH_NO_FSM
+    // Slot 2: parked AR (`emitted = 1`), zero rollback!
+    assert com4.emitted_per_slot[2] == 1u32 && com4.kv_rollback_tokens[2] == 0u32
+    // Slot 3: 0 draft tokens accepted (`emitted = 1` correction token), FSM restored to step 0 (`0x3000`)!
+    assert com4.emitted_per_slot[3] == 1u32
+    assert com4.recurrent_restore_pos[3] == 300u32
+    assert com4.fsm_restore_step[3] == 0u32 && com4.restored_fsm_state_tags[3] == 0x3000u64
+
+    // Part B: Full B=16 cohort water-filling packing proof (`sum(1 + k_i) <= 64` with `@budget(0, 0)`)!
+    let sched16 = BatchScheduler.new(1024u32)
+    let ctrls16: Vec<AdaptiveDraftWidthController> = Vec.with_capacity(16u64)
+    let rings16: Vec<SlotFsmCheckpointRing> = Vec.with_capacity(16u64)
+    let acc16: Vec<u32> = Vec.with_capacity(16u64)
+    let s: u32 = 0u32
+    while s < 16u32 {
+        sched16.admit_spec(BatchAdmitSpec {
+            request_id: 1000u64 + s.to_u64(),
+            prompt_tokens: 256u32,
+            cached_tokens: 256u32,
+            max_tokens: 64u32,
+            kv_page_count: 4u32,
+            flags: SLOT_FLAG_SPECDEC_ACTIVE,
+        })
+        let cw = AdaptiveDraftWidthController.new(10.0)
+        // Train strong acceptance so every unparked slot wants wide k >= 4..8, forcing water-fill trim to 64!
+        cw.all_acc = 95.0
+        cw.all_obs = 100.0
+        if s == 7u32 || s == 13u32 {
+            cw.cohort_parked[16] = true
+        }
+        ctrls16.push(cw)
+        rings16.push(SlotFsmCheckpointRing.new(0u64))
+        acc16.push(2u32)
+        s += 1u32
+    }
+
+    let (plan16, com16) = zero_alloc_batched_specdec_round(mut sched16, mut ctrls16, mut rings16, acc16, 64u32)
+    assert plan16.cohort_slots == 16u32
+    assert plan16.parked_ar_slots == 2u32 && plan16.specdec_active_slots == 14u32
+    assert plan16.draft_widths[7] == 0u32 && plan16.draft_widths[13] == 0u32
+    assert plan16.total_verify_tokens <= 64u32 && plan16.total_verify_tokens >= 48u32
+    // Verify contiguous ragged offset packing `[0 .. total_verify_tokens)`
+    let sum_counts: u32 = 0u32
+    let idx: u64 = 0u64
+    while idx < 16u64 {
+        assert plan16.draft_widths[idx] <= 8u32
+        assert plan16.verify_token_offsets[idx] == sum_counts
+        assert plan16.verify_token_counts[idx] == 1u32 + plan16.draft_widths[idx]
+        sum_counts += plan16.verify_token_counts[idx]
+        idx += 1u64
+    }
+    assert sum_counts == plan16.total_verify_tokens
+    assert com16.committed_slots == 16u32 && com16.total_emitted_tokens > 16u32
+}

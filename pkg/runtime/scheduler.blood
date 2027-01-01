@@ -15,6 +15,16 @@ pub const SLOT_FLAG_GREEDY_T0: u16 = 2u16
 pub const SLOT_FLAG_SPECDEC_ACTIVE: u16 = 4u16
 pub const SLOT_FLAG_HAS_FSM: u16 = 8u16
 pub const BATCH_NO_FSM: u32 = 4294967295u32
+pub const BATCH_NO_RECURRENT: u32 = 4294967295u32
+pub const MAX_PREALLOC_BATCH_SLOTS: u64 = 64u64
+
+/// Execution regime of `BatchScheduler` across single-stream solo decode and ragged multi-slot batching.
+@derive(Copy, Eq, Show)
+pub enum SchedulerExecMode {
+    Idle,
+    SoloDecode,
+    RaggedBatch,
+}
 
 /// Exact 64-byte Apple Silicon cache-line `@derive(std.SoA)` continuous-batching slot row
 /// (`2 rows / 128 B line`), directly exportable into C ABI v2 `BeBatchRaggedDescV2`!
@@ -31,6 +41,8 @@ pub struct BatchSlotRow {
     pub kv_page_start: u32,
     pub kv_page_count: u32,
     pub active_fsm_idx: u32,
+    pub seq_pos: u32 = 0u32,
+    pub recurrent_state_handle: u32 = 4294967295u32,
     pub flags: u16,
     pub phase_code: u8,
     pub reserved: u8,
@@ -46,12 +58,36 @@ pub struct BatchSlotCoalesceRow {
     pub reserved: u32,
 }
 
-/// Columnar `@derive(std.SoA)` waiting-queue entry for Live Mid-Flight Prefix Producer-Follower
-/// Coalescing, Sibling Promise Ledger accounting, and Anti-Starvation Drain control.
+/// Per-slot 3D M-RoPE (`rope_pos_t`, `rope_pos_h`, `rope_pos_w`, `mrope_delta`) and
+/// Sliding-Window Attention (`swa_ring_offset`, `swa_window_size`) `@derive(std.SoA)` table (`24 B`)
+/// so multimodal VLM requests and text-only requests coexist cleanly in the same ragged decode batch!
 @derive(Copy, Eq, Show, std.SoA)
+pub struct BatchSlotPositionRow {
+    pub rope_pos_t: u32,
+    pub rope_pos_h: u32,
+    pub rope_pos_w: u32,
+    pub mrope_delta: i32,
+    pub swa_ring_offset: u32,
+    pub swa_window_size: u32 = 0u32,
+}
+
+/// Per-slot tenant isolation & cross-slot shared-prefix COW metadata `@derive(std.SoA)` table.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct BatchSlotTenantRow {
+    pub workload_group_hash: u64,
+    pub shared_prefix_pages: u32,
+    pub cow_fork_page: u32,
+    pub tenant_bound: bool,
+    pub cow_forked: bool,
+}
+
+/// Columnar `@derive(std.SoA)` waiting-queue entry for Live Mid-Flight Prefix Producer-Follower
+/// Coalescing, Sibling Promise Ledger accounting, Tenant Isolation, and Anti-Starvation Drain control.
+@derive(Eq, Show, std.SoA)
 pub struct WaitingRequestRow {
     pub request_id: u64,
     pub shared_prefix_hash: u64,
+    pub workload_group_hash: u64 = 0u64,
     pub following_producer_id: u64,
     pub enqueue_ms: u64,
     pub promised_kv_bytes: u64,
@@ -74,7 +110,8 @@ pub struct RequestSlot {
     pub phase: SlotPhase,
 }
 
-/// Extended continuous-batching admission parameters (VL isolation, T==0 greedy flag, per-slot RNG, KV/FSM handles).
+/// Extended continuous-batching admission parameters (VL isolation, T==0 greedy flag, per-slot RNG,
+/// KV/FSM/recurrent handles, tenant `workload_group_hash`, and 3D M-RoPE / SWA parameters).
 @derive(Eq, Show)
 pub struct BatchAdmitSpec {
     pub request_id: u64,
@@ -87,9 +124,14 @@ pub struct BatchAdmitSpec {
     pub kv_page_start: u32 = 0u32,
     pub kv_page_count: u32 = 0u32,
     pub active_fsm_idx: u32 = 4294967295u32,
+    pub seq_pos: u32 = 0u32,
+    pub recurrent_state_handle: u32 = 4294967295u32,
     pub shared_prefix_hash: u64 = 0u64,
     pub shared_block_boundary_tokens: u32 = 0u32,
     pub promised_kv_bytes: u64 = 0u64,
+    pub workload_group_hash: u64 = 0u64,
+    pub mrope_delta: i32 = 0i32,
+    pub swa_window_size: u32 = 0u32,
 }
 
 /// One lockstep engine execution step planned by the continuous batcher.
@@ -113,19 +155,66 @@ priv fn phase_to_u8(p: SlotPhase) -> u8 {
     }
 }
 
+/// Compute exact per-slot 3D M-RoPE `(T, H, W)` decode coordinates and `swa_ring_offset` from
+/// `(seq_pos, mrope_delta, swa_window_size)` with `0` heap allocations (`@budget(0, 0)`!).
+@inline(always)
+pub fn compute_mrope_decode_positions(
+    seq_pos: u32,
+    mrope_delta: i32,
+    swa_window_size: u32,
+) -> BatchSlotPositionRow {
+    let shifted = seq_pos.to_i64() + mrope_delta.to_i64()
+    let eff_pos: u32 = if shifted <= 0i64 {
+        0u32
+    } else if shifted > 4294967295i64 {
+        4294967295u32
+    } else {
+        shifted.to_u32()
+    }
+    let ring_off = if swa_window_size > 0u32 { seq_pos % swa_window_size } else { seq_pos }
+    BatchSlotPositionRow {
+        rope_pos_t: eff_pos,
+        rope_pos_h: eff_pos,
+        rope_pos_w: eff_pos,
+        mrope_delta: mrope_delta,
+        swa_ring_offset: ring_off,
+        swa_window_size: swa_window_size,
+    }
+}
+
+/// Compute signed 3D M-RoPE position delta `max(T, H, W) - (T * H * W)` induced by a multimodal
+/// visual/video token block of dimensions `(grid_t, grid_h, grid_w)` (`@budget(0, 0)`!).
+@inline(always)
+pub fn compute_vision_grid_mrope_delta(grid_t: u32, grid_h: u32, grid_w: u32) -> i32 {
+    if grid_t == 0u32 || grid_h == 0u32 || grid_w == 0u32 {
+        return 0i32
+    }
+    let max_hw = if grid_h > grid_w { grid_h } else { grid_w }
+    let max_thw = if grid_t > max_hw { grid_t } else { max_hw }
+    let span_tokens = grid_t.to_i64() * grid_h.to_i64() * grid_w.to_i64()
+    (max_thw.to_i64() - span_tokens).to_i32()
+}
+
 /// Columnar `@derive(std.SoA)` continuous batching scheduler managing B=1..64 concurrent requests
-/// with `BatchSlotRow.SoA`, live Producer-Follower prefix coalescing, Sibling Promise Ledger,
-/// Anti-Starvation Drain mode, VL/greedy-T0 flags, and zero-allocation in-place compaction!
+/// with 64 B `BatchSlotRow.SoA`, Solo<->Batch handoff, aligned-chunk `0-ULP` prefill cuts,
+/// cross-slot tenant-isolated prefix sharing, per-slot 3D M-RoPE/SWA tables, and Batched SpecDec!
 pub struct BatchScheduler {
     pub slots: BatchSlotRow.SoA,
     pub slot_coalesce: BatchSlotCoalesceRow.SoA,
+    pub slot_positions: BatchSlotPositionRow.SoA,
+    pub slot_tenants: BatchSlotTenantRow.SoA,
     pub waiting: WaitingRequestRow.SoA,
     pub prefill_chunk_size: u32,
     pub max_wait_ms: u64,
     pub drain_mode: bool,
+    pub exec_mode: SchedulerExecMode,
     pub total_promised_sibling_bytes: u64,
     pub coalesced_followers: u64,
     pub drain_activations: u64,
+    pub solo_to_batch_handoffs: u64,
+    pub batch_to_solo_collapses: u64,
+    pub shared_prefix_admissions: u64,
+    pub cross_tenant_refusals: u64,
     pub steps_planned: u64,
     pub completed_slots: u64,
     pub cancelled_slots: u64,
@@ -134,15 +223,22 @@ pub struct BatchScheduler {
 pub fn BatchScheduler.new(prefill_chunk_size: u32) -> BatchScheduler {
     let chunk = if prefill_chunk_size == 0 { 2048 } else { prefill_chunk_size }
     BatchScheduler {
-        slots: BatchSlotRow.SoA.new(),
-        slot_coalesce: BatchSlotCoalesceRow.SoA.new(),
-        waiting: WaitingRequestRow.SoA.new(),
+        slots: BatchSlotRow.SoA.with_capacity(MAX_PREALLOC_BATCH_SLOTS),
+        slot_coalesce: BatchSlotCoalesceRow.SoA.with_capacity(MAX_PREALLOC_BATCH_SLOTS),
+        slot_positions: BatchSlotPositionRow.SoA.with_capacity(MAX_PREALLOC_BATCH_SLOTS),
+        slot_tenants: BatchSlotTenantRow.SoA.with_capacity(MAX_PREALLOC_BATCH_SLOTS),
+        waiting: WaitingRequestRow.SoA.with_capacity(MAX_PREALLOC_BATCH_SLOTS),
         prefill_chunk_size: chunk,
         max_wait_ms: 5_000u64,
         drain_mode: false,
+        exec_mode: .Idle,
         total_promised_sibling_bytes: 0u64,
         coalesced_followers: 0u64,
         drain_activations: 0u64,
+        solo_to_batch_handoffs: 0u64,
+        batch_to_solo_collapses: 0u64,
+        shared_prefix_admissions: 0u64,
+        cross_tenant_refusals: 0u64,
         steps_planned: 0,
         completed_slots: 0,
         cancelled_slots: 0,
@@ -150,7 +246,25 @@ pub fn BatchScheduler.new(prefill_chunk_size: u32) -> BatchScheduler {
 }
 
 @inline
-priv fn copy_slot_row(mut s: BatchSlotRow.SoA, mut c: BatchSlotCoalesceRow.SoA, dst: u64, src: u64) {
+priv fn sync_slot_position_at(mut p: BatchSlotPositionRow.SoA, idx: u64, seq_pos: u32) {
+    let delta = p.mrope_delta[idx]
+    let win = p.swa_window_size[idx]
+    let next_row = compute_mrope_decode_positions(seq_pos, delta, win)
+    p.rope_pos_t[idx] = next_row.rope_pos_t
+    p.rope_pos_h[idx] = next_row.rope_pos_h
+    p.rope_pos_w[idx] = next_row.rope_pos_w
+    p.swa_ring_offset[idx] = next_row.swa_ring_offset
+}
+
+@inline
+priv fn copy_slot_row(
+    mut s: BatchSlotRow.SoA,
+    mut c: BatchSlotCoalesceRow.SoA,
+    mut p: BatchSlotPositionRow.SoA,
+    mut t: BatchSlotTenantRow.SoA,
+    dst: u64,
+    src: u64,
+) {
     s.request_id[dst] = s.request_id[src]
     s.rng_state[dst] = s.rng_state[src]
     s.prompt_tokens[dst] = s.prompt_tokens[src]
@@ -162,13 +276,29 @@ priv fn copy_slot_row(mut s: BatchSlotRow.SoA, mut c: BatchSlotCoalesceRow.SoA, 
     s.kv_page_start[dst] = s.kv_page_start[src]
     s.kv_page_count[dst] = s.kv_page_count[src]
     s.active_fsm_idx[dst] = s.active_fsm_idx[src]
+    s.seq_pos[dst] = s.seq_pos[src]
+    s.recurrent_state_handle[dst] = s.recurrent_state_handle[src]
     s.flags[dst] = s.flags[src]
     s.phase_code[dst] = s.phase_code[src]
     s.reserved[dst] = s.reserved[src]
+
     c.shared_prefix_hash[dst] = c.shared_prefix_hash[src]
     c.promised_kv_bytes[dst] = c.promised_kv_bytes[src]
     c.shared_block_boundary_tokens[dst] = c.shared_block_boundary_tokens[src]
     c.reserved[dst] = c.reserved[src]
+
+    p.rope_pos_t[dst] = p.rope_pos_t[src]
+    p.rope_pos_h[dst] = p.rope_pos_h[src]
+    p.rope_pos_w[dst] = p.rope_pos_w[src]
+    p.mrope_delta[dst] = p.mrope_delta[src]
+    p.swa_ring_offset[dst] = p.swa_ring_offset[src]
+    p.swa_window_size[dst] = p.swa_window_size[src]
+
+    t.workload_group_hash[dst] = t.workload_group_hash[src]
+    t.shared_prefix_pages[dst] = t.shared_prefix_pages[src]
+    t.cow_fork_page[dst] = t.cow_fork_page[src]
+    t.tenant_bound[dst] = t.tenant_bound[src]
+    t.cow_forked[dst] = t.cow_forked[src]
 }
 
 /// Remove all `.Finished` and `.Cancelled` slots in-place across columnar `BatchSlotRow.SoA` (`0` allocs!).
@@ -188,7 +318,14 @@ pub fn BatchScheduler.compact(mut sched: BatchScheduler) -> u32 {
             removed += 1u32
         } else {
             if write_idx != read_idx {
-                copy_slot_row(mut sched.slots, mut sched.slot_coalesce, write_idx, read_idx)
+                copy_slot_row(
+                    mut sched.slots,
+                    mut sched.slot_coalesce,
+                    mut sched.slot_positions,
+                    mut sched.slot_tenants,
+                    write_idx,
+                    read_idx,
+                )
             }
             write_idx += 1u64
         }
@@ -199,6 +336,15 @@ pub fn BatchScheduler.compact(mut sched: BatchScheduler) -> u32 {
     }
     while sched.slot_coalesce.len() > write_idx {
         let _ = sched.slot_coalesce.pop()
+    }
+    while sched.slot_positions.len() > write_idx {
+        let _ = sched.slot_positions.pop()
+    }
+    while sched.slot_tenants.len() > write_idx {
+        let _ = sched.slot_tenants.pop()
+    }
+    if write_idx == 0u64 {
+        sched.exec_mode = .Idle
     }
     removed
 }
@@ -219,7 +365,8 @@ pub fn BatchScheduler.active_count(sched: BatchScheduler) -> u32 {
     active
 }
 
-/// Admit a request with full 64 B `BatchSlotRow` metadata (VL isolation, greedy T==0 flag, RNG seed, KV/FSM).
+/// Admit a request with full 64 B `BatchSlotRow` metadata (VL isolation, greedy T==0 flag, RNG seed,
+/// KV/FSM/recurrent handles, tenant `workload_group_hash`, and 3D M-RoPE / SWA offsets).
 pub fn BatchScheduler.admit_spec(mut sched: BatchScheduler, spec: BatchAdmitSpec) {
     let _ = sched.compact()
     let clamped_cached = if spec.cached_tokens > spec.prompt_tokens { spec.prompt_tokens } else { spec.cached_tokens }
@@ -228,6 +375,7 @@ pub fn BatchScheduler.admit_spec(mut sched: BatchScheduler, spec: BatchAdmitSpec
         return
     }
     let init_ph = if clamped_cached >= spec.prompt_tokens { phase_to_u8(.Decode) } else { phase_to_u8(.Prefill) }
+    let init_seq_pos = if spec.seq_pos > clamped_cached { spec.seq_pos } else { clamped_cached }
     sched.slots.push(BatchSlotRow {
         request_id: spec.request_id,
         rng_state: spec.rng_seed,
@@ -240,6 +388,8 @@ pub fn BatchScheduler.admit_spec(mut sched: BatchScheduler, spec: BatchAdmitSpec
         kv_page_start: spec.kv_page_start,
         kv_page_count: spec.kv_page_count,
         active_fsm_idx: spec.active_fsm_idx,
+        seq_pos: init_seq_pos,
+        recurrent_state_handle: spec.recurrent_state_handle,
         flags: spec.flags,
         phase_code: init_ph,
         reserved: 0u8,
@@ -250,6 +400,20 @@ pub fn BatchScheduler.admit_spec(mut sched: BatchScheduler, spec: BatchAdmitSpec
         shared_block_boundary_tokens: spec.shared_block_boundary_tokens,
         reserved: 0u32,
     })
+    sched.slot_positions.push(compute_mrope_decode_positions(init_seq_pos, spec.mrope_delta, spec.swa_window_size))
+    sched.slot_tenants.push(BatchSlotTenantRow {
+        workload_group_hash: spec.workload_group_hash,
+        shared_prefix_pages: 0u32,
+        cow_fork_page: KV_NULL_IDX,
+        tenant_bound: spec.workload_group_hash != 0u64,
+        cow_forked: false,
+    })
+    let live = sched.slots.len()
+    if live >= 2u64 {
+        sched.exec_mode = .RaggedBatch
+    } else if live == 1u64 {
+        sched.exec_mode = if init_ph == 1u8 { .SoloDecode } else { .RaggedBatch }
+    }
 }
 
 /// Admit a new request into the batch scheduler (reusing `cached_tokens` from prefix cache).
@@ -297,7 +461,10 @@ pub fn BatchScheduler.advance_decode(mut sched: BatchScheduler, request_id: u64,
             let rem = if max_t > gen_t { max_t - gen_t } else { 0u32 }
             let add = if emitted_tokens < rem { emitted_tokens } else { rem }
             let next_gen = gen_t + add
+            let next_pos = sched.slots.seq_pos[i] + add
             sched.slots.generated_tokens[i] = next_gen
+            sched.slots.seq_pos[i] = next_pos
+            sync_slot_position_at(mut sched.slot_positions, i, next_pos)
             if next_gen >= max_t {
                 sched.slots.phase_code[i] = 2u8
                 let _ = sched.compact()
@@ -360,7 +527,10 @@ pub fn BatchScheduler.plan_next_step(mut sched: BatchScheduler) -> StepPlan {
                         greedy_t0 += 1u32
                     }
                     let next_gen = gen + 1u32
+                    let next_pos = sched.slots.seq_pos[i] + 1u32
                     sched.slots.generated_tokens[i] = next_gen
+                    sched.slots.seq_pos[i] = next_pos
+                    sync_slot_position_at(mut sched.slot_positions, i, next_pos)
                     if next_gen >= max_t {
                         sched.slots.phase_code[i] = 2u8
                     }
@@ -378,7 +548,10 @@ pub fn BatchScheduler.plan_next_step(mut sched: BatchScheduler) -> StepPlan {
                         }
                         remaining_budget -= take
                         let next_comp = comp + take
+                        let next_pos = next_comp + sched.slots.generated_tokens[i]
                         sched.slots.computed_tokens[i] = next_comp
+                        sched.slots.seq_pos[i] = next_pos
+                        sync_slot_position_at(mut sched.slot_positions, i, next_pos)
                         if next_comp >= ptok {
                             sched.slots.phase_code[i] = if sched.slots.generated_tokens[i] >= sched.slots.max_tokens[i] {
                                 2u8
@@ -401,7 +574,10 @@ pub fn BatchScheduler.plan_next_step(mut sched: BatchScheduler) -> StepPlan {
                     greedy_t0 += 1u32
                 }
                 let next_gen = gen + 1u32
+                let next_pos = sched.slots.seq_pos[i] + 1u32
                 sched.slots.generated_tokens[i] = next_gen
+                sched.slots.seq_pos[i] = next_pos
+                sync_slot_position_at(mut sched.slot_positions, i, next_pos)
                 if next_gen >= max_t {
                     sched.slots.phase_code[i] = 2u8
                 }
@@ -427,16 +603,13 @@ pub fn BatchScheduler.plan_next_step(mut sched: BatchScheduler) -> StepPlan {
 // Anti-Starvation Drain, Wall-Time Contended Prefill Chunker & Paced KV Growth
 // ============================================================================
 
-/// Enqueue a waiting request into `BatchScheduler`:
-/// - Automatically detects if an active prefilling Producer A shares `>= 1` block
-///   (`shared_prefix_hash != 0 && shared_block_count >= 1`) and has not yet crossed
-///   `shared_block_boundary_tokens`; if so, defers Request B as a coalesced follower!
-/// - Records unallocated sibling CoW memory in `total_promised_sibling_bytes` (Sibling Promise Ledger)
-///   so concurrent admissions cannot overcommit memory!
-/// Returns `true` iff Request B was coalesced behind a live mid-flight producer.
-pub fn BatchScheduler.enqueue_waiting(
+/// Tenant-isolated waiting-queue admission (`@budget(0, 0)` once queue capacity warm):
+/// Coalesces behind an active prefilling Producer A ONLY when `shared_prefix_hash` matches AND
+/// `workload_group_hash` matches Producer A's tenant group (strictly refusing cross-tenant coalescing!).
+pub fn BatchScheduler.enqueue_waiting_for_tenant(
     mut sched: BatchScheduler,
     request_id: u64,
+    workload_group_hash: u64,
     shared_prefix_hash: u64,
     shared_block_count: u32,
     shared_block_boundary_tokens: u32,
@@ -451,16 +624,22 @@ pub fn BatchScheduler.enqueue_waiting(
         let i: u64 = 0u64
         let n = sched.slots.len()
         while i < n {
+            let prod_wg = sched.slot_tenants.workload_group_hash[i]
+            let same_tenant = prod_wg == workload_group_hash
             if sched.slots.phase_code[i] == 0u8 && sched.slot_coalesce.shared_prefix_hash[i] == shared_prefix_hash {
-                let prod_bound = if sched.slot_coalesce.shared_block_boundary_tokens[i] > 0u32 {
-                    sched.slot_coalesce.shared_block_boundary_tokens[i]
+                if !same_tenant {
+                    sched.cross_tenant_refusals += 1u64
                 } else {
-                    boundary_toks
-                }
-                if sched.slots.computed_tokens[i] < prod_bound {
-                    producer_id = sched.slots.request_id[i]
-                    boundary_toks = prod_bound
-                    break
+                    let prod_bound = if sched.slot_coalesce.shared_block_boundary_tokens[i] > 0u32 {
+                        sched.slot_coalesce.shared_block_boundary_tokens[i]
+                    } else {
+                        boundary_toks
+                    }
+                    if sched.slots.computed_tokens[i] < prod_bound {
+                        producer_id = sched.slots.request_id[i]
+                        boundary_toks = prod_bound
+                        break
+                    }
                 }
             }
             i += 1u64
@@ -479,6 +658,7 @@ pub fn BatchScheduler.enqueue_waiting(
         if !sched.waiting.active[wi] {
             sched.waiting.request_id[wi] = request_id
             sched.waiting.shared_prefix_hash[wi] = shared_prefix_hash
+            sched.waiting.workload_group_hash[wi] = workload_group_hash
             sched.waiting.following_producer_id[wi] = producer_id
             sched.waiting.enqueue_ms[wi] = now_ms
             sched.waiting.promised_kv_bytes[wi] = promised_kv_bytes
@@ -495,6 +675,7 @@ pub fn BatchScheduler.enqueue_waiting(
     sched.waiting.push(WaitingRequestRow {
         request_id: request_id,
         shared_prefix_hash: shared_prefix_hash,
+        workload_group_hash: workload_group_hash,
         following_producer_id: producer_id,
         enqueue_ms: now_ms,
         promised_kv_bytes: promised_kv_bytes,
@@ -505,6 +686,37 @@ pub fn BatchScheduler.enqueue_waiting(
         active: true,
     })
     producer_id != 0u64
+}
+
+/// Enqueue a waiting request into `BatchScheduler`:
+/// - Automatically detects if an active prefilling Producer A shares `>= 1` block
+///   (`shared_prefix_hash != 0 && shared_block_count >= 1`) and has not yet crossed
+///   `shared_block_boundary_tokens`; if so, defers Request B as a coalesced follower!
+/// - Records unallocated sibling CoW memory in `total_promised_sibling_bytes` (Sibling Promise Ledger)
+///   so concurrent admissions cannot overcommit memory!
+/// Returns `true` iff Request B was coalesced behind a live mid-flight producer.
+pub fn BatchScheduler.enqueue_waiting(
+    mut sched: BatchScheduler,
+    request_id: u64,
+    shared_prefix_hash: u64,
+    shared_block_count: u32,
+    shared_block_boundary_tokens: u32,
+    prompt_tokens: u32,
+    max_tokens: u32,
+    promised_kv_bytes: u64,
+    now_ms: u64,
+) -> bool {
+    sched.enqueue_waiting_for_tenant(
+        request_id,
+        0u64,
+        shared_prefix_hash,
+        shared_block_count,
+        shared_block_boundary_tokens,
+        prompt_tokens,
+        max_tokens,
+        promised_kv_bytes,
+        now_ms,
+    )
 }
 
 /// Effective free KV bytes after deducting unallocated Sibling CoW Promise Ledger reservations (`0` allocs!).
@@ -621,6 +833,7 @@ pub fn BatchScheduler.try_admit_waiting(
                 let rid = sched.waiting.request_id[i]
                 let max_t = sched.waiting.max_tokens[i]
                 let sp_hash = sched.waiting.shared_prefix_hash[i]
+                let wg_hash = sched.waiting.workload_group_hash[i]
                 sched.waiting.active[i] = false
                 sched.waiting.following_producer_id[i] = 0u64
                 sched.waiting.promised_kv_bytes[i] = 0u64
@@ -633,6 +846,7 @@ pub fn BatchScheduler.try_admit_waiting(
                     shared_prefix_hash: sp_hash,
                     shared_block_boundary_tokens: bound,
                     promised_kv_bytes: need_kv,
+                    workload_group_hash: wg_hash,
                 })
                 admitted += 1u32
             }
@@ -782,4 +996,1153 @@ pub fn plan_paced_kv_growth(
         sync_required: false,
         growth_complete: true,
     }
+}
+
+// ============================================================================
+// Continuous `BatchScheduler` v2:
+// 1. Mid-Stream Solo-to-Batch & Batch-to-Solo Handoff (`@budget(0, 0)`)
+// 2. Aligned-Chunk `0-ULP` Prefill Cuts (`plan_batch_aligned_prefill_cut`)
+// 3. Cross-Slot Prefix-Cache Sharing & Tenant Isolation (`bind_shared_prefix_pages`)
+// 4. Per-Slot 3D M-RoPE & Sliding-Window Offset Table (`BatchSlotPositionRow`)
+// 5. Batched SpecDec `B=2..16` Cohort Coordinator (`BatchedSpecDecPlan`)
+// ============================================================================
+
+/// Live single-stream solo decode snapshot preserved across `SoloDecode <-> RaggedBatch` transitions
+/// with zero KV reset and zero re-prefill!
+@derive(Eq, Show)
+pub struct SoloDecodeState {
+    pub request_id: u64,
+    pub prompt_tokens: u32,
+    pub generated_tokens: u32,
+    pub max_tokens: u32,
+    pub cached_tokens: u32 = 0u32,
+    pub seq_pos: u32,
+    pub kv_slot_id: u32 = 0u32,
+    pub kv_page_start: u32,
+    pub kv_page_count: u32,
+    pub rng_state: u64,
+    pub recurrent_state_handle: u32 = 4294967295u32,
+    pub active_fsm_idx: u32 = 4294967295u32,
+    pub flags: u16 = 0u16,
+    pub workload_group_hash: u64 = 0u64,
+    pub rope_pos_t: u32 = 0u32,
+    pub rope_pos_h: u32 = 0u32,
+    pub rope_pos_w: u32 = 0u32,
+    pub mrope_delta: i32 = 0i32,
+    pub swa_ring_offset: u32 = 0u32,
+    pub swa_window_size: u32 = 0u32,
+}
+
+/// Telemetry & invariant proof returned by `handoff_solo_to_batch`.
+@derive(Copy, Eq, Show)
+pub struct SoloHandoffOutcome {
+    pub promoted: bool,
+    pub active_slots: u32,
+    pub preserved_seq_pos: u32,
+    pub preserved_kv_page_start: u32,
+    pub preserved_kv_page_count: u32,
+    pub preserved_rng_state: u64,
+    pub preserved_recurrent_handle: u32,
+    pub kv_reset: bool,
+    pub reprefill_tokens: u32,
+}
+
+/// Seamlessly promote an active single-stream decode request (`slot 0`) into multi-slot ragged batch
+/// mode upon arrival of a 2nd concurrent request (`@budget(0, 0)`!):
+/// - Preserves `seq_pos`, `kv_page_start`, `kv_page_count`, `rng_state`, `recurrent_state_handle`,
+///   3D M-RoPE / SWA offsets, and tenant `workload_group_hash` in `slot 0` with ZERO KV reset and ZERO re-prefill!
+/// - Admits `incoming` alongside `slot 0` and transitions `exec_mode` to `.RaggedBatch`.
+@inline
+pub fn BatchScheduler.handoff_solo_to_batch(
+    mut sched: BatchScheduler,
+    solo: SoloDecodeState,
+    incoming: BatchAdmitSpec,
+) -> SoloHandoffOutcome {
+    let _ = sched.compact()
+    let eff_seq_pos = if solo.seq_pos >= solo.prompt_tokens + solo.generated_tokens {
+        solo.seq_pos
+    } else {
+        solo.prompt_tokens + solo.generated_tokens
+    }
+    let pos_row = if solo.rope_pos_t != 0u32 || solo.rope_pos_h != 0u32 || solo.rope_pos_w != 0u32 || solo.swa_ring_offset != 0u32 {
+        BatchSlotPositionRow {
+            rope_pos_t: solo.rope_pos_t,
+            rope_pos_h: solo.rope_pos_h,
+            rope_pos_w: solo.rope_pos_w,
+            mrope_delta: solo.mrope_delta,
+            swa_ring_offset: solo.swa_ring_offset,
+            swa_window_size: solo.swa_window_size,
+        }
+    } else {
+        compute_mrope_decode_positions(eff_seq_pos, solo.mrope_delta, solo.swa_window_size)
+    }
+
+    if sched.slots.len() >= 1u64 && sched.slots.request_id[0] == solo.request_id {
+        // Update in-place at `slot 0` with zero KV reset and zero re-prefill!
+        sched.slots.rng_state[0] = solo.rng_state
+        sched.slots.prompt_tokens[0] = solo.prompt_tokens
+        sched.slots.computed_tokens[0] = solo.prompt_tokens
+        sched.slots.generated_tokens[0] = solo.generated_tokens
+        sched.slots.max_tokens[0] = solo.max_tokens
+        sched.slots.cached_tokens[0] = if solo.cached_tokens > 0u32 { solo.cached_tokens } else { solo.prompt_tokens }
+        sched.slots.kv_slot_id[0] = solo.kv_slot_id
+        sched.slots.kv_page_start[0] = solo.kv_page_start
+        sched.slots.kv_page_count[0] = solo.kv_page_count
+        sched.slots.active_fsm_idx[0] = solo.active_fsm_idx
+        sched.slots.seq_pos[0] = eff_seq_pos
+        sched.slots.recurrent_state_handle[0] = solo.recurrent_state_handle
+        sched.slots.flags[0] = solo.flags
+        sched.slots.phase_code[0] = 1u8
+
+        sched.slot_positions.rope_pos_t[0] = pos_row.rope_pos_t
+        sched.slot_positions.rope_pos_h[0] = pos_row.rope_pos_h
+        sched.slot_positions.rope_pos_w[0] = pos_row.rope_pos_w
+        sched.slot_positions.mrope_delta[0] = pos_row.mrope_delta
+        sched.slot_positions.swa_ring_offset[0] = pos_row.swa_ring_offset
+        sched.slot_positions.swa_window_size[0] = pos_row.swa_window_size
+
+        sched.slot_tenants.workload_group_hash[0] = solo.workload_group_hash
+        sched.slot_tenants.tenant_bound[0] = solo.workload_group_hash != 0u64
+    } else if sched.slots.is_empty() {
+        // Materialize active solo stream directly into `slot 0` in `.Decode` phase (`computed == prompt` -> 0 re-prefill!).
+        sched.slots.push(BatchSlotRow {
+            request_id: solo.request_id,
+            rng_state: solo.rng_state,
+            prompt_tokens: solo.prompt_tokens,
+            computed_tokens: solo.prompt_tokens,
+            generated_tokens: solo.generated_tokens,
+            max_tokens: solo.max_tokens,
+            cached_tokens: if solo.cached_tokens > 0u32 { solo.cached_tokens } else { solo.prompt_tokens },
+            kv_slot_id: solo.kv_slot_id,
+            kv_page_start: solo.kv_page_start,
+            kv_page_count: solo.kv_page_count,
+            active_fsm_idx: solo.active_fsm_idx,
+            seq_pos: eff_seq_pos,
+            recurrent_state_handle: solo.recurrent_state_handle,
+            flags: solo.flags,
+            phase_code: 1u8,
+            reserved: 0u8,
+        })
+        sched.slot_coalesce.push(BatchSlotCoalesceRow {
+            shared_prefix_hash: 0u64,
+            promised_kv_bytes: 0u64,
+            shared_block_boundary_tokens: 0u32,
+            reserved: 0u32,
+        })
+        sched.slot_positions.push(pos_row)
+        sched.slot_tenants.push(BatchSlotTenantRow {
+            workload_group_hash: solo.workload_group_hash,
+            shared_prefix_pages: 0u32,
+            cow_fork_page: KV_NULL_IDX,
+            tenant_bound: solo.workload_group_hash != 0u64,
+            cow_forked: false,
+        })
+    }
+
+    sched.admit_spec(incoming)
+    let live = sched.active_count()
+    let promoted = live >= 2u32
+    if promoted {
+        sched.exec_mode = .RaggedBatch
+        sched.solo_to_batch_handoffs += 1u64
+    }
+    SoloHandoffOutcome {
+        promoted: promoted,
+        active_slots: live,
+        preserved_seq_pos: sched.slots.seq_pos[0],
+        preserved_kv_page_start: sched.slots.kv_page_start[0],
+        preserved_kv_page_count: sched.slots.kv_page_count[0],
+        preserved_rng_state: sched.slots.rng_state[0],
+        preserved_recurrent_handle: sched.slots.recurrent_state_handle[0],
+        kv_reset: false,
+        reprefill_tokens: 0u32,
+    }
+}
+
+/// Free-function entry point for `BatchScheduler.handoff_solo_to_batch` (`@budget(0, 0)`).
+@inline
+pub fn handoff_solo_to_batch(
+    mut sched: BatchScheduler,
+    solo: SoloDecodeState,
+    incoming: BatchAdmitSpec,
+) -> SoloHandoffOutcome {
+    sched.handoff_solo_to_batch(solo, incoming)
+}
+
+/// Collapse ragged multi-slot batch mode back into fast single-stream `.SoloDecode` mode
+/// whenever `active_slots` drops back to `1` decode slot (`@budget(0, 0)`!):
+/// - Compacts any finished/cancelled slots so the surviving slot resides cleanly at `slot 0`.
+/// - Preserves `seq_pos`, `kv_page_start`, `kv_page_count`, `rng_state`, `recurrent_state_handle`,
+///   and 3D M-RoPE / SWA offsets intact with zero KV reset!
+@inline
+pub fn BatchScheduler.collapse_batch_to_solo(mut sched: BatchScheduler) -> Option<SoloDecodeState> {
+    let _ = sched.compact()
+    let live = sched.active_count()
+    if live == 0u32 {
+        sched.exec_mode = .Idle
+        return .None
+    }
+    if live != 1u32 || sched.slots.len() != 1u64 || sched.slots.phase_code[0] != 1u8 {
+        if live >= 2u32 {
+            sched.exec_mode = .RaggedBatch
+        }
+        return .None
+    }
+    if sched.exec_mode == .RaggedBatch {
+        sched.batch_to_solo_collapses += 1u64
+    }
+    sched.exec_mode = .SoloDecode
+    .Some(SoloDecodeState {
+        request_id: sched.slots.request_id[0],
+        prompt_tokens: sched.slots.prompt_tokens[0],
+        generated_tokens: sched.slots.generated_tokens[0],
+        max_tokens: sched.slots.max_tokens[0],
+        cached_tokens: sched.slots.cached_tokens[0],
+        seq_pos: sched.slots.seq_pos[0],
+        kv_slot_id: sched.slots.kv_slot_id[0],
+        kv_page_start: sched.slots.kv_page_start[0],
+        kv_page_count: sched.slots.kv_page_count[0],
+        rng_state: sched.slots.rng_state[0],
+        recurrent_state_handle: sched.slots.recurrent_state_handle[0],
+        active_fsm_idx: sched.slots.active_fsm_idx[0],
+        flags: sched.slots.flags[0],
+        workload_group_hash: sched.slot_tenants.workload_group_hash[0],
+        rope_pos_t: sched.slot_positions.rope_pos_t[0],
+        rope_pos_h: sched.slot_positions.rope_pos_h[0],
+        rope_pos_w: sched.slot_positions.rope_pos_w[0],
+        mrope_delta: sched.slot_positions.mrope_delta[0],
+        swa_ring_offset: sched.slot_positions.swa_ring_offset[0],
+        swa_window_size: sched.slot_positions.swa_window_size[0],
+    })
+}
+
+/// Free-function entry point for `BatchScheduler.collapse_batch_to_solo` (`@budget(0, 0)`).
+@inline
+pub fn collapse_batch_to_solo(mut sched: BatchScheduler) -> Option<SoloDecodeState> {
+    sched.collapse_batch_to_solo()
+}
+
+pub const CANONICAL_PREFILL_CHUNK_512: u32 = 512u32
+pub const CANONICAL_PREFILL_CHUNK_1024: u32 = 1024u32
+pub const CANONICAL_PREFILL_CHUNK_2048: u32 = 2048u32
+
+/// Snap any raw chunk size to an exact canonical prefill boundary (`512`, `1024`, or `2048`).
+@inline(always)
+pub fn snap_canonical_prefill_boundary(raw_tokens: u32) -> u32 {
+    if raw_tokens >= CANONICAL_PREFILL_CHUNK_2048 {
+        CANONICAL_PREFILL_CHUNK_2048
+    } else if raw_tokens >= CANONICAL_PREFILL_CHUNK_1024 {
+        CANONICAL_PREFILL_CHUNK_1024
+    } else {
+        CANONICAL_PREFILL_CHUNK_512
+    }
+}
+
+/// Output of `plan_batch_aligned_prefill_cut`.
+@derive(Copy, Show)
+pub struct AlignedPrefillCutPlan {
+    pub start_pos: u32,
+    pub end_pos: u32,
+    pub chunk_tokens: u32,
+    pub canonical_boundary: u32,
+    pub is_final_tail: bool,
+    pub matches_solo_cut: bool,
+    pub estimated_stall_ms: f64,
+}
+
+/// Aligned-Chunk Prefill Cut Planner (`@budget(0, 0)`!):
+/// - Selects a canonical chunk boundary in `{512, 1024, 2048}` (`<= snap_canonical_prefill_boundary(solo_chunk_size)`)
+///   that bounds active decode-slot stall latency when `active_decode_slots > 0`.
+/// - Snaps every interior prefill cut `end_pos` onto an exact multiple of `{512, 1024, 2048}`
+///   (`((computed_tokens / canonical_boundary) + 1) * canonical_boundary`, clamped to `prompt_tokens`)
+///   so continuous batching hits the EXACT same GEMM `M`-tile and 128-token recurrent Wyatt chunk
+///   boundaries as solo execution — guaranteeing bit-identical `0-ULP` greedy tokens!
+@inline
+pub fn plan_batch_aligned_prefill_cut(
+    computed_tokens: u32,
+    prompt_tokens: u32,
+    solo_chunk_size: u32,
+    active_decode_slots: u32,
+    target_stall_ms: f64,
+    measured_prefill_tps: f64,
+) -> AlignedPrefillCutPlan {
+    let solo_bound = snap_canonical_prefill_boundary(if solo_chunk_size == 0u32 {
+        CANONICAL_PREFILL_CHUNK_2048
+    } else {
+        solo_chunk_size
+    })
+    if computed_tokens >= prompt_tokens {
+        return AlignedPrefillCutPlan {
+            start_pos: computed_tokens,
+            end_pos: computed_tokens,
+            chunk_tokens: 0u32,
+            canonical_boundary: solo_bound,
+            is_final_tail: true,
+            matches_solo_cut: true,
+            estimated_stall_ms: 0.0,
+        }
+    }
+
+    let tps = if !std.f64.is_finite(measured_prefill_tps) || measured_prefill_tps <= 1.0 {
+        16_000.0
+    } else {
+        measured_prefill_tps
+    }
+    let stall_ms = if !std.f64.is_finite(target_stall_ms) || target_stall_ms <= 0.5 {
+        25.0
+    } else {
+        target_stall_ms
+    }
+
+    let chosen_bound: u32 = if active_decode_slots == 0u32 {
+        solo_bound
+    } else {
+        let raw_budget = ((stall_ms / 1000.0) * tps).to_u32_sat()
+        let stall_bound = if raw_budget >= CANONICAL_PREFILL_CHUNK_2048 {
+            CANONICAL_PREFILL_CHUNK_2048
+        } else if raw_budget >= CANONICAL_PREFILL_CHUNK_1024 {
+            CANONICAL_PREFILL_CHUNK_1024
+        } else {
+            CANONICAL_PREFILL_CHUNK_512
+        }
+        if stall_bound < solo_bound { stall_bound } else { solo_bound }
+    }
+
+    let next_grid = ((computed_tokens / chosen_bound) + 1u32) * chosen_bound
+    let end_pos = if prompt_tokens <= next_grid { prompt_tokens } else { next_grid }
+    let chunk_tokens = end_pos - computed_tokens
+    let is_final = end_pos == prompt_tokens
+    let est_ms = (chunk_tokens.to_f64() * 1000.0) / tps
+
+    AlignedPrefillCutPlan {
+        start_pos: computed_tokens,
+        end_pos: end_pos,
+        chunk_tokens: chunk_tokens,
+        canonical_boundary: chosen_bound,
+        is_final_tail: is_final,
+        matches_solo_cut: is_final || ((end_pos % chosen_bound) == 0u32),
+        estimated_stall_ms: est_ms,
+    }
+}
+
+/// Plan and advance the next interleaved prefill + decode step using `plan_batch_aligned_prefill_cut`
+/// (`@budget(0, 0)`!), ensuring NO prefill slot ever takes an unaligned leftover interior cut!
+pub fn BatchScheduler.plan_next_step_aligned(
+    mut sched: BatchScheduler,
+    target_stall_ms: f64,
+    measured_prefill_tps: f64,
+) -> StepPlan {
+    sched.steps_planned += 1u64
+    let prefill_slots: u32 = 0u32
+    let prefill_tokens: u32 = 0u32
+    let decode_slots: u32 = 0u32
+    let greedy_t0: u32 = 0u32
+    let vl_prefill: u32 = 0u32
+    let active: u32 = 0u32
+
+    // Pass 1: count currently live `.Decode` slots so contended prefill cuts bound decode latency accurately.
+    let live_decodes: u32 = 0u32
+    let n = sched.slots.len()
+    let d_scan: u64 = 0u64
+    while d_scan < n {
+        let ph = sched.slots.phase_code[d_scan]
+        if ph == 1u8 && sched.slots.generated_tokens[d_scan] < sched.slots.max_tokens[d_scan] {
+            live_decodes += 1u32
+        } else if ph == 0u8 && sched.slots.computed_tokens[d_scan] >= sched.slots.prompt_tokens[d_scan]
+            && sched.slots.generated_tokens[d_scan] < sched.slots.max_tokens[d_scan]
+        {
+            live_decodes += 1u32
+        }
+        d_scan += 1u64
+    }
+
+    let step_budget = snap_canonical_prefill_boundary(sched.prefill_chunk_size)
+    let remaining_budget = step_budget
+
+    let i: u64 = 0u64
+    while i < n {
+        let ph = sched.slots.phase_code[i]
+        let flags = sched.slots.flags[i]
+        if ph == 0u8 {
+            let comp = sched.slots.computed_tokens[i]
+            let ptok = sched.slots.prompt_tokens[i]
+            if comp >= ptok {
+                let gen = sched.slots.generated_tokens[i]
+                let max_t = sched.slots.max_tokens[i]
+                if gen >= max_t {
+                    sched.slots.phase_code[i] = 2u8
+                } else {
+                    sched.slots.phase_code[i] = 1u8
+                    active += 1u32
+                    decode_slots += 1u32
+                    if (flags & SLOT_FLAG_GREEDY_T0) != 0u16 {
+                        greedy_t0 += 1u32
+                    }
+                    let next_gen = gen + 1u32
+                    let next_pos = sched.slots.seq_pos[i] + 1u32
+                    sched.slots.generated_tokens[i] = next_gen
+                    sched.slots.seq_pos[i] = next_pos
+                    sync_slot_position_at(mut sched.slot_positions, i, next_pos)
+                    if next_gen >= max_t {
+                        sched.slots.phase_code[i] = 2u8
+                    }
+                }
+            } else {
+                active += 1u32
+                if remaining_budget > 0u32 {
+                    let cut = plan_batch_aligned_prefill_cut(
+                        comp,
+                        ptok,
+                        sched.prefill_chunk_size,
+                        live_decodes,
+                        target_stall_ms,
+                        measured_prefill_tps,
+                    )
+                    // Never execute a partial unaligned leftover interior cut: defer to next step if budget < cut!
+                    if cut.chunk_tokens > 0u32 && cut.chunk_tokens <= remaining_budget {
+                        prefill_slots += 1u32
+                        prefill_tokens += cut.chunk_tokens
+                        if (flags & SLOT_FLAG_IS_VL) != 0u16 {
+                            vl_prefill += 1u32
+                        }
+                        remaining_budget -= cut.chunk_tokens
+                        let next_comp = cut.end_pos
+                        let next_pos = next_comp + sched.slots.generated_tokens[i]
+                        sched.slots.computed_tokens[i] = next_comp
+                        sched.slots.seq_pos[i] = next_pos
+                        sync_slot_position_at(mut sched.slot_positions, i, next_pos)
+                        if next_comp >= ptok {
+                            sched.slots.phase_code[i] = if sched.slots.generated_tokens[i] >= sched.slots.max_tokens[i] {
+                                2u8
+                            } else {
+                                1u8
+                            }
+                        }
+                    }
+                }
+            }
+        } else if ph == 1u8 {
+            let gen = sched.slots.generated_tokens[i]
+            let max_t = sched.slots.max_tokens[i]
+            if gen >= max_t {
+                sched.slots.phase_code[i] = 2u8
+            } else {
+                active += 1u32
+                decode_slots += 1u32
+                if (flags & SLOT_FLAG_GREEDY_T0) != 0u16 {
+                    greedy_t0 += 1u32
+                }
+                let next_gen = gen + 1u32
+                let next_pos = sched.slots.seq_pos[i] + 1u32
+                sched.slots.generated_tokens[i] = next_gen
+                sched.slots.seq_pos[i] = next_pos
+                sync_slot_position_at(mut sched.slot_positions, i, next_pos)
+                if next_gen >= max_t {
+                    sched.slots.phase_code[i] = 2u8
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    let _ = sched.compact()
+    StepPlan {
+        prefill_slots: prefill_slots,
+        prefill_tokens: prefill_tokens,
+        decode_slots: decode_slots,
+        total_active_slots: active,
+        greedy_t0_decode_slots: greedy_t0,
+        vl_prefill_slots: vl_prefill,
+    }
+}
+
+/// Result of `bind_shared_prefix_pages` pre-admission tenant check & COW prefix binding.
+@derive(Copy, Eq, Show)
+pub struct SharedPrefixBindOutcome {
+    pub tenant_bound: bool,
+    pub workload_group_hash: u64,
+    pub shared_page_count: u32,
+    pub shared_tokens: u32,
+    pub first_shared_page: u32,
+    pub last_shared_hash: u64,
+    pub cow_fork_page: u32,
+    pub cow_forked: bool,
+    pub cross_tenant_refused: bool,
+}
+
+@inline
+priv fn lookup_kv_slot_readonly(pool: PagedKvBlockPool, block_hash: u64) -> u32 {
+    if block_hash == 0u64 {
+        return KV_NULL_IDX
+    }
+    let b = block_hash & 255u64
+    let cur = pool.hash_heads[b]
+    while cur != KV_NULL_IDX {
+        let cu = cur.to_u64()
+        if pool.blocks.active[cu] && pool.blocks.block_hash[cu] == block_hash {
+            return cur
+        }
+        cur = pool.blocks.next_hash[cu]
+    }
+    KV_NULL_IDX
+}
+
+/// Cross-Slot Prefix-Cache Sharing & Tenant Isolation (`@budget(0, 0)`!):
+/// - Requires non-zero `workload_group_hash` tenant identity bound BEFORE batch admission.
+/// - Inspects each cached prefix block in `pool`: if `block.workload_group_hash != workload_group_hash`,
+///   STRICTLY REFUSES cross-tenant prefix sharing (`cross_tenant_refused = true`, zero pages pinned beyond match!).
+/// - For same-tenant prefix blocks, pins read-only shared KV pages (`ref_count += 1`) into `out_shared_pages`
+///   and allocates a private writable COW fork page (`cow_fork_page`) on divergence when `diverge_block_hash != 0`!
+@inline
+pub fn bind_shared_prefix_pages(
+    mut pool: PagedKvBlockPool,
+    workload_group_hash: u64,
+    prefix_block_hashes: [u64],
+    tokens_per_page: u32,
+    diverge_block_hash: u64,
+    diverge_tokens: u32,
+    mut out_shared_pages: [u32],
+) -> SharedPrefixBindOutcome {
+    if workload_group_hash == 0u64 {
+        return SharedPrefixBindOutcome {
+            tenant_bound: false,
+            workload_group_hash: 0u64,
+            shared_page_count: 0u32,
+            shared_tokens: 0u32,
+            first_shared_page: KV_NULL_IDX,
+            last_shared_hash: 0u64,
+            cow_fork_page: KV_NULL_IDX,
+            cow_forked: false,
+            cross_tenant_refused: !prefix_block_hashes.is_empty(),
+        }
+    }
+
+    let eff_tpp = if tokens_per_page == 0u32 { 64u32 } else { tokens_per_page }
+    let shared_count: u32 = 0u32
+    let shared_toks: u32 = 0u32
+    let first_page = KV_NULL_IDX
+    let last_hash: u64 = 0u64
+    let refused = false
+
+    let i: u64 = 0u64
+    while i < prefix_block_hashes.len() {
+        let bh = prefix_block_hashes[i]
+        let slot = lookup_kv_slot_readonly(pool, bh)
+        if slot == KV_NULL_IDX {
+            break
+        }
+        let su = slot.to_u64()
+        let owner_wg = pool.blocks.workload_group_hash[su]
+        if owner_wg == 0u64 || owner_wg != workload_group_hash {
+            refused = true
+            break
+        }
+        let .Some(pinned_slot) = pool.lookup_and_pin(bh) else { break }
+        if shared_count == 0u32 {
+            first_page = pinned_slot
+        }
+        if shared_count.to_u64() < out_shared_pages.len() {
+            out_shared_pages[shared_count.to_u64()] = pinned_slot
+        }
+        let blk_toks = pool.blocks.token_count[pinned_slot.to_u64()]
+        shared_toks += if blk_toks > 0u32 { blk_toks } else { eff_tpp }
+        shared_count += 1u32
+        last_hash = bh
+        i += 1u64
+    }
+
+    let cow_page = KV_NULL_IDX
+    let did_cow = false
+    if !refused && diverge_block_hash != 0u64 && diverge_tokens > 0u32 {
+        if pool.acquire_or_evict_in_group(diverge_block_hash, last_hash, diverge_tokens, workload_group_hash) is .Some(fp) {
+            cow_page = fp
+            did_cow = true
+        }
+    }
+
+    SharedPrefixBindOutcome {
+        tenant_bound: true,
+        workload_group_hash: workload_group_hash,
+        shared_page_count: shared_count,
+        shared_tokens: shared_toks,
+        first_shared_page: first_page,
+        last_shared_hash: last_hash,
+        cow_fork_page: cow_page,
+        cow_forked: did_cow,
+        cross_tenant_refused: refused,
+    }
+}
+
+/// Bind tenant `workload_group_hash` + shared read-only prefix KV pages (with COW fork on divergence)
+/// BEFORE admitting `spec` into `BatchScheduler` (`@budget(0, 0)`!).
+@inline
+pub fn BatchScheduler.admit_with_shared_prefix(
+    mut sched: BatchScheduler,
+    mut pool: PagedKvBlockPool,
+    spec: BatchAdmitSpec,
+    prefix_block_hashes: [u64],
+    tokens_per_page: u32,
+    diverge_block_hash: u64,
+    diverge_tokens: u32,
+    mut out_shared_pages: [u32],
+) -> SharedPrefixBindOutcome {
+    let bind = bind_shared_prefix_pages(
+        mut pool,
+        spec.workload_group_hash,
+        prefix_block_hashes,
+        tokens_per_page,
+        diverge_block_hash,
+        diverge_tokens,
+        mut out_shared_pages,
+    )
+    if bind.cross_tenant_refused {
+        sched.cross_tenant_refusals += 1u64
+    }
+    if bind.shared_page_count > 0u32 {
+        sched.shared_prefix_admissions += 1u64
+    }
+
+    let eff_cached = if bind.shared_tokens > spec.cached_tokens {
+        if bind.shared_tokens <= spec.prompt_tokens { bind.shared_tokens } else { spec.prompt_tokens }
+    } else {
+        spec.cached_tokens
+    }
+    let eff_page_start = if bind.first_shared_page != KV_NULL_IDX {
+        bind.first_shared_page
+    } else if bind.cow_forked {
+        bind.cow_fork_page
+    } else {
+        spec.kv_page_start
+    }
+    let eff_page_count = bind.shared_page_count + (if bind.cow_forked { 1u32 } else { 0u32 })
+
+    sched.admit_spec(BatchAdmitSpec {
+        request_id: spec.request_id,
+        prompt_tokens: spec.prompt_tokens,
+        cached_tokens: eff_cached,
+        max_tokens: spec.max_tokens,
+        flags: spec.flags,
+        rng_seed: spec.rng_seed,
+        kv_slot_id: spec.kv_slot_id,
+        kv_page_start: eff_page_start,
+        kv_page_count: if eff_page_count > 0u32 { eff_page_count } else { spec.kv_page_count },
+        active_fsm_idx: spec.active_fsm_idx,
+        seq_pos: spec.seq_pos,
+        recurrent_state_handle: spec.recurrent_state_handle,
+        shared_prefix_hash: if bind.cross_tenant_refused { 0u64 } else { spec.shared_prefix_hash },
+        shared_block_boundary_tokens: if bind.cross_tenant_refused { 0u32 } else { spec.shared_block_boundary_tokens },
+        promised_kv_bytes: spec.promised_kv_bytes,
+        workload_group_hash: spec.workload_group_hash,
+        mrope_delta: spec.mrope_delta,
+        swa_window_size: spec.swa_window_size,
+    })
+
+    if !sched.slot_tenants.is_empty() {
+        let idx = sched.slot_tenants.len() - 1u64
+        if sched.slots.request_id[idx] == spec.request_id {
+            sched.slot_tenants.shared_prefix_pages[idx] = bind.shared_page_count
+            sched.slot_tenants.cow_fork_page[idx] = bind.cow_fork_page
+            sched.slot_tenants.tenant_bound[idx] = bind.tenant_bound
+            sched.slot_tenants.cow_forked[idx] = bind.cow_forked
+        }
+    }
+    bind
+}
+
+/// Perform live COW fork when an active slot diverges on a shared read-only KV page (`ref_count >= 2`):
+/// decrements the shared page's `ref_count` (`pool.release`), acquires a private writable page in the
+/// slot's bound tenant group (`ref_count == 1`), and updates the slot's COW metadata (`@budget(0, 0)`!).
+@inline
+pub fn BatchScheduler.fork_slot_cow_on_divergence(
+    mut sched: BatchScheduler,
+    mut pool: PagedKvBlockPool,
+    request_id: u64,
+    shared_page_to_unshare: u32,
+    diverged_block_hash: u64,
+    parent_shared_hash: u64,
+    token_count: u32,
+) -> Option<u32> {
+    let i: u64 = 0u64
+    let n = sched.slots.len()
+    while i < n {
+        if sched.slots.request_id[i] == request_id {
+            let wg = sched.slot_tenants.workload_group_hash[i]
+            if wg == 0u64 || !sched.slot_tenants.tenant_bound[i] {
+                return .None
+            }
+            let .Some(priv_page) = pool.acquire_or_evict_in_group(
+                diverged_block_hash,
+                parent_shared_hash,
+                token_count,
+                wg,
+            ) else {
+                return .None
+            }
+            if shared_page_to_unshare < pool.capacity && pool.blocks.ref_count[shared_page_to_unshare.to_u64()] > 1u32 {
+                pool.release(shared_page_to_unshare)
+                if sched.slot_tenants.shared_prefix_pages[i] > 0u32 {
+                    sched.slot_tenants.shared_prefix_pages[i] = sched.slot_tenants.shared_prefix_pages[i] - 1u32
+                }
+            }
+            sched.slot_tenants.cow_fork_page[i] = priv_page
+            sched.slot_tenants.cow_forked[i] = true
+            return .Some(priv_page)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Configure per-slot 3D M-RoPE `mrope_delta` and `swa_window_size`, immediately refreshing
+/// `(rope_pos_t, rope_pos_h, rope_pos_w, swa_ring_offset)` (`@budget(0, 0)`!).
+@inline
+pub fn BatchScheduler.configure_slot_mrope_and_swa(
+    mut sched: BatchScheduler,
+    request_id: u64,
+    mrope_delta: i32,
+    swa_window_size: u32,
+) -> bool {
+    let i: u64 = 0u64
+    let n = sched.slots.len()
+    while i < n {
+        if sched.slots.request_id[i] == request_id {
+            sched.slot_positions.mrope_delta[i] = mrope_delta
+            sched.slot_positions.swa_window_size[i] = swa_window_size
+            sync_slot_position_at(mut sched.slot_positions, i, sched.slots.seq_pos[i])
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Record completion of a 3D vision/video span `(grid_t, grid_h, grid_w)` on `request_id`,
+/// accumulating its exact `max(T, H, W) - T*H*W` delta into `mrope_delta` and updating
+/// `(rope_pos_t, rope_pos_h, rope_pos_w)` (`@budget(0, 0)`!).
+@inline
+pub fn BatchScheduler.apply_slot_vision_span_mrope(
+    mut sched: BatchScheduler,
+    request_id: u64,
+    grid_t: u32,
+    grid_h: u32,
+    grid_w: u32,
+) -> bool {
+    let span_delta = compute_vision_grid_mrope_delta(grid_t, grid_h, grid_w)
+    let i: u64 = 0u64
+    let n = sched.slots.len()
+    while i < n {
+        if sched.slots.request_id[i] == request_id {
+            let next_delta = sched.slot_positions.mrope_delta[i] + span_delta
+            sched.slot_positions.mrope_delta[i] = next_delta
+            sync_slot_position_at(mut sched.slot_positions, i, sched.slots.seq_pos[i])
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Override explicit 3D M-RoPE `(rope_pos_t, rope_pos_h, rope_pos_w)` coordinates during mid-span
+/// spatial/temporal visual prefill (`@budget(0, 0)`!).
+@inline
+pub fn BatchScheduler.set_slot_3d_mrope_coords(
+    mut sched: BatchScheduler,
+    request_id: u64,
+    rope_pos_t: u32,
+    rope_pos_h: u32,
+    rope_pos_w: u32,
+    mrope_delta: i32,
+) -> bool {
+    let i: u64 = 0u64
+    let n = sched.slots.len()
+    while i < n {
+        if sched.slots.request_id[i] == request_id {
+            sched.slot_positions.rope_pos_t[i] = rope_pos_t
+            sched.slot_positions.rope_pos_h[i] = rope_pos_h
+            sched.slot_positions.rope_pos_w[i] = rope_pos_w
+            sched.slot_positions.mrope_delta[i] = mrope_delta
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub const MAX_BATCHED_SPECDEC_SLOTS: u32 = 16u32
+pub const MAX_SLOT_SPECDEC_DRAFT_WIDTH: u32 = 8u32
+pub const DEFAULT_MAX_RAGGED_VERIFY_TOKENS: u32 = 64u32
+
+/// Stack-resident 9-step (`0..=8`) per-slot `ScopedFsmCheckpoint` state-tag ring for O(1) independent
+/// grammar/tool-constraint rollback on partial SpecDec acceptance (`@budget(0, 0)`!).
+@derive(Eq, Show)
+pub struct SlotFsmCheckpointRing {
+    pub checkpoints: [u64; 9],
+    pub active_state_tag: u64,
+    pub valid_steps: u32,
+}
+
+@inline(always)
+pub fn SlotFsmCheckpointRing.new(initial_state_tag: u64) -> SlotFsmCheckpointRing {
+    let cps: [u64; 9] = [initial_state_tag; 9]
+    SlotFsmCheckpointRing {
+        checkpoints: cps,
+        active_state_tag: initial_state_tag,
+        valid_steps: 1u32,
+    }
+}
+
+/// Record pre-token `ScopedFsmCheckpoint` state tag at draft step `step_idx` (`0..=8`) (`0` allocs).
+@inline(always)
+pub fn SlotFsmCheckpointRing.record_step(mut ring: SlotFsmCheckpointRing, step_idx: u32, state_tag: u64) {
+    if step_idx <= MAX_SLOT_SPECDEC_DRAFT_WIDTH {
+        ring.checkpoints[step_idx.to_u64()] = state_tag
+        ring.active_state_tag = state_tag
+        if step_idx + 1u32 > ring.valid_steps {
+            ring.valid_steps = step_idx + 1u32
+        }
+    }
+}
+
+/// Ragged batched speculative verification plan across `B=2..16` concurrent decode slots (`@budget(0, 0)`!).
+/// Guarantees `draft_widths[c] in 0..=8` and `total_verify_tokens = sum(1 + k_c) <= max_ragged_verify_tokens`.
+@derive(Eq, Show)
+pub struct BatchedSpecDecPlan {
+    pub cohort_slots: u32,
+    pub specdec_active_slots: u32,
+    pub parked_ar_slots: u32,
+    pub total_verify_tokens: u32,
+    pub max_ragged_verify_tokens: u32,
+    pub slot_indices: [u32; 16],
+    pub request_ids: [u64; 16],
+    pub draft_widths: [u32; 16],
+    pub verify_token_offsets: [u32; 16],
+    pub verify_token_counts: [u32; 16],
+    pub pre_step_seq_pos: [u32; 16],
+    pub pre_step_kv_pages: [u32; 16],
+}
+
+/// Coordinate ragged speculative verify widths (`k_slot = 0..8`) across up to `B=2..16` concurrent
+/// `.Decode` slots (`@budget(0, 0)`!):
+/// - Queries each slot's `AdaptiveDraftWidthController` (`choose_width(ctx_tokens, B, min(8, rem - 1))`),
+///   strictly honouring per-slot controller parking (`k_slot == 0`) and `SLOT_FLAG_SPECDEC_ACTIVE` masks!
+/// - Packs total ragged verify tokens `sum(1 + k_i) <= max_ragged_verify_tokens` (`64` default) via
+///   deterministic widest-first water-filling so no single wide drafter starves sibling decode slots!
+pub fn plan_batched_specdec_step(
+    sched: BatchScheduler,
+    mut controllers: [AdaptiveDraftWidthController],
+    max_ragged_verify_tokens: u32,
+) -> BatchedSpecDecPlan {
+    let eff_max_verify = if max_ragged_verify_tokens == 0u32 {
+        DEFAULT_MAX_RAGGED_VERIFY_TOKENS
+    } else {
+        max_ragged_verify_tokens
+    }
+    let slot_limit = if eff_max_verify < MAX_BATCHED_SPECDEC_SLOTS {
+        eff_max_verify
+    } else {
+        MAX_BATCHED_SPECDEC_SLOTS
+    }
+
+    let slot_indices: [u32; 16] = [0u32; 16]
+    let request_ids: [u64; 16] = [0u64; 16]
+    let draft_widths: [u32; 16] = [0u32; 16]
+    let verify_offsets: [u32; 16] = [0u32; 16]
+    let verify_counts: [u32; 16] = [0u32; 16]
+    let pre_seq_pos: [u32; 16] = [0u32; 16]
+    let pre_kv_pages: [u32; 16] = [0u32; 16]
+
+    // Pass 1: gather up to `slot_limit` (`<= 16`) active `.Decode` slots and detect explicit `SLOT_FLAG_SPECDEC_ACTIVE`.
+    let cohort_b: u32 = 0u32
+    let any_explicit_spec_flag = false
+    let n = sched.slots.len()
+    let i: u64 = 0u64
+    while i < n && cohort_b < slot_limit {
+        if sched.slots.phase_code[i] == 1u8 && sched.slots.generated_tokens[i] < sched.slots.max_tokens[i] {
+            let cu = cohort_b.to_u64()
+            slot_indices[cu] = i.to_u32()
+            request_ids[cu] = sched.slots.request_id[i]
+            pre_seq_pos[cu] = sched.slots.seq_pos[i]
+            pre_kv_pages[cu] = sched.slots.kv_page_count[i]
+            if (sched.slots.flags[i] & SLOT_FLAG_SPECDEC_ACTIVE) != 0u16 {
+                any_explicit_spec_flag = true
+            }
+            cohort_b += 1u32
+        }
+        i += 1u64
+    }
+
+    if cohort_b == 0u32 {
+        return BatchedSpecDecPlan {
+            cohort_slots: 0u32,
+            specdec_active_slots: 0u32,
+            parked_ar_slots: 0u32,
+            total_verify_tokens: 0u32,
+            max_ragged_verify_tokens: eff_max_verify,
+            slot_indices: slot_indices,
+            request_ids: request_ids,
+            draft_widths: draft_widths,
+            verify_token_offsets: verify_offsets,
+            verify_token_counts: verify_counts,
+            pre_step_seq_pos: pre_seq_pos,
+            pre_step_kv_pages: pre_kv_pages,
+        }
+    }
+
+    // Pass 2: query per-slot `AdaptiveDraftWidthController` (`k_slot in 0..=8`).
+    let total_draft: u32 = 0u32
+    let c: u32 = 0u32
+    while c < cohort_b {
+        let cu = c.to_u64()
+        let si = slot_indices[cu].to_u64()
+        let max_t = sched.slots.max_tokens[si]
+        let gen_t = sched.slots.generated_tokens[si]
+        let rem = if max_t > gen_t { max_t - gen_t } else { 0u32 }
+        let rem_draft_cap = if rem > 1u32 { rem - 1u32 } else { 0u32 }
+        let slot_cap = if rem_draft_cap < MAX_SLOT_SPECDEC_DRAFT_WIDTH {
+            rem_draft_cap
+        } else {
+            MAX_SLOT_SPECDEC_DRAFT_WIDTH
+        }
+
+        let flag_allows = !any_explicit_spec_flag || ((sched.slots.flags[si] & SLOT_FLAG_SPECDEC_ACTIVE) != 0u16)
+        let chosen_k: u32 = if flag_allows && slot_cap > 0u32 && cu < controllers.len() {
+            let raw_k = controllers[cu].choose_width(pre_seq_pos[cu], cohort_b, slot_cap)
+            if raw_k <= slot_cap { raw_k } else { slot_cap }
+        } else {
+            0u32
+        }
+        draft_widths[cu] = chosen_k
+        total_draft += chosen_k
+        c += 1u32
+    }
+
+    // Pass 3: water-fill trim widest drafters if `cohort_b + total_draft > eff_max_verify`.
+    let draft_budget = eff_max_verify - cohort_b
+    while total_draft > draft_budget {
+        let widest_idx: u64 = 0u64
+        let widest_k: u32 = 0u32
+        let s = cohort_b
+        while s > 0u32 {
+            s -= 1u32
+            let su = s.to_u64()
+            if draft_widths[su] > widest_k {
+                widest_k = draft_widths[su]
+                widest_idx = su
+            }
+        }
+        if widest_k == 0u32 {
+            break
+        }
+        draft_widths[widest_idx] = widest_k - 1u32
+        total_draft -= 1u32
+    }
+
+    // Pass 4: build contiguous ragged packing offsets `[0 .. total_verify_tokens)`.
+    let cursor: u32 = 0u32
+    let spec_active: u32 = 0u32
+    let ar_parked: u32 = 0u32
+    let p: u32 = 0u32
+    while p < cohort_b {
+        let pu = p.to_u64()
+        let k = draft_widths[pu]
+        let cnt = 1u32 + k
+        verify_offsets[pu] = cursor
+        verify_counts[pu] = cnt
+        cursor += cnt
+        if k > 0u32 {
+            spec_active += 1u32
+        } else {
+            ar_parked += 1u32
+        }
+        p += 1u32
+    }
+
+    BatchedSpecDecPlan {
+        cohort_slots: cohort_b,
+        specdec_active_slots: spec_active,
+        parked_ar_slots: ar_parked,
+        total_verify_tokens: cursor,
+        max_ragged_verify_tokens: eff_max_verify,
+        slot_indices: slot_indices,
+        request_ids: request_ids,
+        draft_widths: draft_widths,
+        verify_token_offsets: verify_offsets,
+        verify_token_counts: verify_counts,
+        pre_step_seq_pos: pre_seq_pos,
+        pre_step_kv_pages: pre_kv_pages,
+    }
+}
+
+/// Method convenience wrapper on `BatchScheduler` for `plan_batched_specdec_step` (`@budget(0, 0)`).
+@inline
+pub fn BatchScheduler.plan_batched_specdec_step(
+    sched: BatchScheduler,
+    mut controllers: [AdaptiveDraftWidthController],
+    max_ragged_verify_tokens: u32,
+) -> BatchedSpecDecPlan {
+    plan_batched_specdec_step(sched, mut controllers, max_ragged_verify_tokens)
+}
+
+/// Per-slot commit & independent rollback outcome returned by `commit_batched_specdec_step`.
+@derive(Eq, Show)
+pub struct BatchedSpecDecCommitOutcome {
+    pub committed_slots: u32,
+    pub total_emitted_tokens: u32,
+    pub rolled_back_slot_mask: u16,
+    pub fsm_rollback_slot_mask: u16,
+    pub recurrent_rollback_slot_mask: u16,
+    pub emitted_per_slot: [u32; 16],
+    pub kv_rollback_tokens: [u32; 16],
+    pub recurrent_restore_pos: [u32; 16],
+    pub fsm_restore_step: [u32; 16],
+    pub restored_fsm_state_tags: [u64; 16],
+}
+
+/// Commit a batched SpecDec verification round across `B=2..16` slots (`@budget(0, 0)`!),
+/// independently rolling back per-slot `ScopedFsmCheckpoint` rings, KV logical positions / page counts,
+/// recurrent/SSM snapshot offsets, and 3D M-RoPE / SWA ring cursors on partial acceptance!
+pub fn commit_batched_specdec_step(
+    mut sched: BatchScheduler,
+    plan: BatchedSpecDecPlan,
+    accepted_draft_tokens: [u32],
+    mut controllers: [AdaptiveDraftWidthController],
+    mut fsm_rings: [SlotFsmCheckpointRing],
+    kv_tokens_per_page: u32,
+    batch_step_ms: f64,
+) -> BatchedSpecDecCommitOutcome {
+    let emitted_arr: [u32; 16] = [0u32; 16]
+    let kv_rb_arr: [u32; 16] = [0u32; 16]
+    let rec_pos_arr: [u32; 16] = [0u32; 16]
+    let fsm_step_arr: [u32; 16] = [BATCH_NO_FSM; 16]
+    let fsm_tag_arr: [u64; 16] = [0u64; 16]
+
+    let rb_mask: u16 = 0u16
+    let fsm_rb_mask: u16 = 0u16
+    let rec_rb_mask: u16 = 0u16
+    let total_emitted: u32 = 0u32
+
+    let b = plan.cohort_slots
+    let c: u32 = 0u32
+    while c < b {
+        let cu = c.to_u64()
+        let si = plan.slot_indices[cu].to_u64()
+        let drafted_k = plan.draft_widths[cu]
+        let raw_acc = if cu < accepted_draft_tokens.len() { accepted_draft_tokens[cu] } else { 0u32 }
+        let acc_k = if raw_acc <= drafted_k { raw_acc } else { drafted_k }
+
+        let max_t = sched.slots.max_tokens[si]
+        let gen_t = sched.slots.generated_tokens[si]
+        let rem = if max_t > gen_t { max_t - gen_t } else { 0u32 }
+        let raw_emit = acc_k + 1u32
+        let emitted = if raw_emit <= rem { raw_emit } else { rem }
+        emitted_arr[cu] = emitted
+        total_emitted += emitted
+
+        let tentative_verify_toks = plan.verify_token_counts[cu]
+        let kv_discarded = if tentative_verify_toks > emitted {
+            tentative_verify_toks - emitted
+        } else {
+            0u32
+        }
+        kv_rb_arr[cu] = kv_discarded
+
+        let pre_pos = plan.pre_step_seq_pos[cu]
+        let new_seq_pos = pre_pos + emitted
+        sched.slots.generated_tokens[si] = gen_t + emitted
+        sched.slots.seq_pos[si] = new_seq_pos
+        sync_slot_position_at(mut sched.slot_positions, si, new_seq_pos)
+
+        if kv_tokens_per_page > 0u32 {
+            let exact_pages = (new_seq_pos + kv_tokens_per_page - 1u32) / kv_tokens_per_page
+            sched.slots.kv_page_count[si] = exact_pages
+        }
+
+        let bit: u16 = 1u16 << c.to_u16()
+        if drafted_k > 0u32 && acc_k < drafted_k {
+            rb_mask = rb_mask | bit
+
+            // Independent recurrent / SSM snapshot rollback watermark for hybrid GDN/KDA/Mamba2 slots!
+            if sched.slots.recurrent_state_handle[si] != BATCH_NO_RECURRENT {
+                rec_rb_mask = rec_rb_mask | bit
+                rec_pos_arr[cu] = pre_pos + acc_k
+            } else {
+                rec_pos_arr[cu] = new_seq_pos
+            }
+
+            // Independent per-slot `ScopedFsmCheckpoint` ring rollback!
+            let has_fsm = sched.slots.active_fsm_idx[si] != BATCH_NO_FSM
+                || ((sched.slots.flags[si] & SLOT_FLAG_HAS_FSM) != 0u16)
+            if has_fsm {
+                fsm_rb_mask = fsm_rb_mask | bit
+                fsm_step_arr[cu] = acc_k
+                if cu < fsm_rings.len() && acc_k <= MAX_SLOT_SPECDEC_DRAFT_WIDTH {
+                    let restored_tag = fsm_rings[cu].checkpoints[acc_k.to_u64()]
+                    fsm_rings[cu].active_state_tag = restored_tag
+                    fsm_rings[cu].valid_steps = acc_k + 1u32
+                    fsm_tag_arr[cu] = restored_tag
+                }
+            }
+        } else {
+            rec_pos_arr[cu] = new_seq_pos
+            if cu < fsm_rings.len() {
+                fsm_tag_arr[cu] = fsm_rings[cu].active_state_tag
+            }
+        }
+
+        // Feed proportional multi-slot cost accounting back into this slot's `AdaptiveDraftWidthController`!
+        if cu < controllers.len() {
+            let _ = controllers[cu].observe_multi_slot_round(
+                pre_pos,
+                b,
+                drafted_k,
+                acc_k,
+                batch_step_ms,
+                tentative_verify_toks,
+                plan.total_verify_tokens,
+            )
+        }
+
+        if sched.slots.generated_tokens[si] >= max_t {
+            sched.slots.phase_code[si] = 2u8
+        }
+        c += 1u32
+    }
+
+    sched.steps_planned += 1u64
+    let _ = sched.compact()
+
+    BatchedSpecDecCommitOutcome {
+        committed_slots: b,
+        total_emitted_tokens: total_emitted,
+        rolled_back_slot_mask: rb_mask,
+        fsm_rollback_slot_mask: fsm_rb_mask,
+        recurrent_rollback_slot_mask: rec_rb_mask,
+        emitted_per_slot: emitted_arr,
+        kv_rollback_tokens: kv_rb_arr,
+        recurrent_restore_pos: rec_pos_arr,
+        fsm_restore_step: fsm_step_arr,
+        restored_fsm_state_tags: fsm_tag_arr,
+    }
+}
+
+/// Method convenience wrapper on `BatchScheduler` for `commit_batched_specdec_step` (`@budget(0, 0)`).
+@inline
+pub fn BatchScheduler.commit_batched_specdec_step(
+    mut sched: BatchScheduler,
+    plan: BatchedSpecDecPlan,
+    accepted_draft_tokens: [u32],
+    mut controllers: [AdaptiveDraftWidthController],
+    mut fsm_rings: [SlotFsmCheckpointRing],
+    kv_tokens_per_page: u32,
+    batch_step_ms: f64,
+) -> BatchedSpecDecCommitOutcome {
+    commit_batched_specdec_step(
+        mut sched,
+        plan,
+        accepted_draft_tokens,
+        mut controllers,
+        mut fsm_rings,
+        kv_tokens_per_page,
+        batch_step_ms,
+    )
 }

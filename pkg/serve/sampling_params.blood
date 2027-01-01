@@ -25,6 +25,12 @@ pub enum ApiParamError {
     InvalidMediaDuration,
     InvalidMediaStrength,
     InvalidMediaCount,
+    InvalidTypicalP,
+    InvalidTfsZ,
+    InvalidXtcProbability,
+    InvalidXtcThreshold,
+    InvalidDryParams,
+    InvalidBestOf,
 }
 
 /// Every `ApiParamError` maps strictly to HTTP `400 Bad Request`.
@@ -62,6 +68,17 @@ pub struct RawSamplingParams {
     pub max_completion_tokens: Option<u32>,
     pub seed: Option<u64>,
     pub logit_bias: Vec<LogitBiasEntry>,
+    pub typical_p: f64 = 1.0,
+    pub tfs_z: f64 = 1.0,
+    pub xtc_probability: f64 = 0.0,
+    pub xtc_threshold: f64 = 0.1,
+    pub repetition_penalty_prompt: bool = true,
+    pub dry_multiplier: f64 = 0.0,
+    pub dry_base: f64 = 1.75,
+    pub dry_allowed_length: u32 = 2u32,
+    pub dry_penalty_last_n: i32 = -1i32,
+    pub dry_sequence_breakers: Vec<i32> = [],
+    pub best_of: Option<u32> = .None,
 }
 
 pub fn RawSamplingParams.defaults() -> RawSamplingParams {
@@ -79,6 +96,17 @@ pub fn RawSamplingParams.defaults() -> RawSamplingParams {
         max_completion_tokens: .None,
         seed: .None,
         logit_bias: [],
+        typical_p: 1.0,
+        tfs_z: 1.0,
+        xtc_probability: 0.0,
+        xtc_threshold: 0.1,
+        repetition_penalty_prompt: true,
+        dry_multiplier: 0.0,
+        dry_base: 1.75,
+        dry_allowed_length: 2u32,
+        dry_penalty_last_n: -1i32,
+        dry_sequence_breakers: [],
+        best_of: .None,
     }
 }
 
@@ -97,19 +125,27 @@ pub struct ValidatedSamplingParams {
     pub effective_max_tokens: u32,
     pub seed: Option<u64>,
     pub logit_bias: Vec<ValidatedLogitBias>,
+    pub typical_p: f64 = 1.0,
+    pub tfs_z: f64 = 1.0,
+    pub xtc_probability: f64 = 0.0,
+    pub xtc_threshold: f64 = 0.1,
+    pub repetition_penalty_prompt: bool = true,
+    pub dry_multiplier: f32 = 0.0f32,
+    pub dry_base: f32 = 1.75f32,
+    pub dry_allowed_length: u32 = 2u32,
+    pub dry_penalty_last_n: i32 = -1i32,
+    pub dry_sequence_breakers: Vec<i32> = [],
+    pub best_of: u32 = 1u32,
 }
 
-/// Validate all sampling parameters strictly for HTTP 400 compliance:
-/// - `temperature >= 0.0` & finite; rejects positive `f64 -> f32` underflow/subnormals (`1e-300 -> 0.0f32`)
-///   with `.SubnormalUnderflow` so positive temperatures never silently turn into greedy decoding!
-/// - `0.0 < top_p <= 1.0`, `0.0 <= min_p <= 1.0`, `top_k >= -1`
-/// - `-2.0 <= presence_penalty <= 2.0`, `-2.0 <= frequency_penalty <= 2.0`, `repetition_penalty > 0.0`
-/// - `top_logprobs <= 20`, `n == 1`
-/// - `max_completion_tokens` takes strict precedence over `max_tokens` (and must be `> 0`)
-/// - `logit_bias` tokens strictly in `[0, vocab_size)` and values finite in `[-100.0, 100.0]`.
-pub fn validate_sampling_params(
+pub const MAX_CANDIDATE_COUNT_N: u32 = 32u32
+pub const MAX_BEST_OF_CANDIDATES: u32 = 64u32
+
+priv fn validate_sampling_params_with_caps(
     raw: RawSamplingParams,
     vocab_size: u32,
+    max_n: u32,
+    max_best_of: u32,
 ) -> Result<ValidatedSamplingParams, ApiParamError> {
     if !std.f64.is_finite(raw.temperature) || raw.temperature < 0.0 || raw.temperature > 2.0 {
         return .Err(.InvalidTemperature)
@@ -136,6 +172,18 @@ pub fn validate_sampling_params(
     if raw.top_k < -1i32 {
         return .Err(.InvalidTopK)
     }
+    if !std.f64.is_finite(raw.typical_p) || raw.typical_p <= 0.0 || raw.typical_p > 1.0 {
+        return .Err(.InvalidTypicalP)
+    }
+    if !std.f64.is_finite(raw.tfs_z) || raw.tfs_z <= 0.0 || raw.tfs_z > 1.0 {
+        return .Err(.InvalidTfsZ)
+    }
+    if !std.f64.is_finite(raw.xtc_probability) || raw.xtc_probability < 0.0 || raw.xtc_probability > 1.0 {
+        return .Err(.InvalidXtcProbability)
+    }
+    if !std.f64.is_finite(raw.xtc_threshold) || raw.xtc_threshold <= 0.0 || raw.xtc_threshold > 1.0 {
+        return .Err(.InvalidXtcThreshold)
+    }
     if !std.f64.is_finite(raw.presence_penalty) || raw.presence_penalty < -2.0 || raw.presence_penalty > 2.0 {
         return .Err(.InvalidPresencePenalty)
     }
@@ -153,11 +201,54 @@ pub fn validate_sampling_params(
         return .Err(.InvalidRepetitionPenalty)
     }
 
+    if !std.f64.is_finite(raw.dry_multiplier) || raw.dry_multiplier < 0.0 {
+        return .Err(.InvalidDryParams)
+    }
+    let dry_mult_f32: f32 = if raw.dry_multiplier == 0.0 {
+        0.0f32
+    } else {
+        let df = raw.dry_multiplier.to_f32()
+        if df == 0.0f32 || df < std.f32.MIN_POSITIVE {
+            return .Err(.SubnormalUnderflow)
+        }
+        if !std.f32.is_finite(df) {
+            return .Err(.InvalidDryParams)
+        }
+        df
+    }
+    if !std.f64.is_finite(raw.dry_base) || raw.dry_base < 1.0 {
+        return .Err(.InvalidDryParams)
+    }
+    let dry_base_f32 = raw.dry_base.to_f32()
+    if !std.f32.is_finite(dry_base_f32) || dry_base_f32 < 1.0f32 {
+        return .Err(.InvalidDryParams)
+    }
+    if raw.dry_allowed_length == 0u32 || raw.dry_penalty_last_n < -1i32 {
+        return .Err(.InvalidDryParams)
+    }
+    let v_limit = vocab_size.to_i64()
+    let checked_breakers: Vec<i32> = Vec.with_capacity(raw.dry_sequence_breakers.len())
+    for brk in raw.dry_sequence_breakers {
+        if brk < 0i32 || brk.to_i64() >= v_limit {
+            return .Err(.InvalidDryParams)
+        }
+        checked_breakers.push(brk)
+    }
+
     if raw.top_logprobs > 20u32 {
         return .Err(.InvalidTopLogprobs)
     }
-    if raw.n != 1u32 {
+    if raw.n == 0u32 || raw.n > max_n {
         return .Err(.UnsupportedCandidateCountN)
+    }
+    let resolved_best_of: u32 = match raw.best_of {
+        .Some(bo) => {
+            if bo < raw.n || bo == 0u32 || bo > max_best_of {
+                return .Err(.InvalidBestOf)
+            }
+            bo
+        },
+        .None => raw.n,
     }
 
     let effective_max: u32 = match raw.max_completion_tokens {
@@ -181,7 +272,6 @@ pub fn validate_sampling_params(
     }
 
     let checked_bias: Vec<ValidatedLogitBias> = Vec.with_capacity(raw.logit_bias.len())
-    let v_limit = vocab_size.to_i64()
     for entry in raw.logit_bias {
         if entry.token_id < 0i64 || entry.token_id >= v_limit {
             return .Err(.LogitBiasTokenOutOfRange)
@@ -205,11 +295,47 @@ pub fn validate_sampling_params(
         frequency_penalty: raw.frequency_penalty.to_f32(),
         repetition_penalty: rep_f32,
         top_logprobs: raw.top_logprobs,
-        n: 1u32,
+        n: raw.n,
         effective_max_tokens: effective_max,
         seed: raw.seed,
         logit_bias: checked_bias,
+        typical_p: raw.typical_p,
+        tfs_z: raw.tfs_z,
+        xtc_probability: raw.xtc_probability,
+        xtc_threshold: raw.xtc_threshold,
+        repetition_penalty_prompt: raw.repetition_penalty_prompt,
+        dry_multiplier: dry_mult_f32,
+        dry_base: dry_base_f32,
+        dry_allowed_length: raw.dry_allowed_length,
+        dry_penalty_last_n: raw.dry_penalty_last_n,
+        dry_sequence_breakers: checked_breakers,
+        best_of: resolved_best_of,
     })
+}
+
+/// Validate all sampling parameters strictly for HTTP 400 single-stream compliance (`n == 1`):
+/// - `temperature >= 0.0` & finite; rejects positive `f64 -> f32` underflow/subnormals (`1e-300 -> 0.0f32`)
+///   with `.SubnormalUnderflow` so positive temperatures never silently turn into greedy decoding!
+/// - `0.0 < top_p <= 1.0`, `0.0 <= min_p <= 1.0`, `top_k >= -1`
+/// - `0.0 < typical_p <= 1.0`, `0.0 < tfs_z <= 1.0`, `0.0 <= xtc_probability <= 1.0`, `0.0 < xtc_threshold <= 1.0`
+/// - `-2.0 <= presence_penalty <= 2.0`, `-2.0 <= frequency_penalty <= 2.0`, `repetition_penalty > 0.0`
+/// - `dry_multiplier >= 0.0`, `dry_base >= 1.0`, `dry_allowed_length >= 1`, `dry_penalty_last_n >= -1`
+/// - `top_logprobs <= 20`, `n == 1`
+/// - `max_completion_tokens` takes strict precedence over `max_tokens` (and must be `> 0`)
+/// - `logit_bias` tokens strictly in `[0, vocab_size)` and values finite in `[-100.0, 100.0]`.
+pub fn validate_sampling_params(
+    raw: RawSamplingParams,
+    vocab_size: u32,
+) -> Result<ValidatedSamplingParams, ApiParamError> {
+    validate_sampling_params_with_caps(raw, vocab_size, 1u32, 1u32)
+}
+
+/// Validate multi-candidate sampling parameters (`n: 1..=32` and `best_of >= n`, `best_of <= 64`).
+pub fn validate_sampling_params_v2(
+    raw: RawSamplingParams,
+    vocab_size: u32,
+) -> Result<ValidatedSamplingParams, ApiParamError> {
+    validate_sampling_params_with_caps(raw, vocab_size, MAX_CANDIDATE_COUNT_N, MAX_BEST_OF_CANDIDATES)
 }
 
 /// Zero-copy `[start .. start + len]` tail window descriptor over token history (`0` allocs, `0` copies).
@@ -1027,4 +1153,2067 @@ pub fn validate_krea_media_params(p: KreaMediaParams) -> Result<KreaMediaParams,
         return .Err(.InvalidMediaCount)
     }
     .Ok(p)
+}
+
+// ============================================================================
+// Advanced Sampling Filters (`typical_p`, `tfs_z`, `xtc`, `dry`, Split-History
+// Penalties), Multi-Candidate `n > 1` / `best_of`, & `BundleSamplingDefaults`
+// ============================================================================
+
+/// Zero-allocation O(|prompt_history| + |generated_history|) split-history penalty kernel
+/// (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)`!):
+/// - Applies `repetition_penalty` at most once per unique token across `prompt_history + generated_history`
+///   when `rep_include_prompt == true` (or strictly `generated_history` when `rep_include_prompt == false`).
+/// - Applies `presence_penalty` and `frequency_penalty` strictly over `generated_history` tokens ONLY,
+///   never penalizing prompt tokens that have not yet been emitted in the completion!
+/// - Restores every touched slot in `scratch_counts` back to `0u16` before returning.
+@inline
+pub fn apply_penalties_split_history(
+    mut logits: [f32],
+    prompt_history: [i32],
+    generated_history: [i32],
+    rep_pen: f32,
+    rep_include_prompt: bool,
+    pres_pen: f32,
+    freq_pen: f32,
+    mut scratch_counts: [u16],
+) {
+    if logits.is_empty() || scratch_counts.is_empty() {
+        return
+    }
+    let v_len = if logits.len() < scratch_counts.len() { logits.len() } else { scratch_counts.len() }
+    let rep_active = rep_pen != 1.0f32 && rep_pen > 0.0f32 && std.f32.is_finite(rep_pen)
+    let gen_pen_active = (pres_pen != 0.0f32 || freq_pen != 0.0f32) && !generated_history.is_empty()
+    if !rep_active && !gen_pen_active {
+        return
+    }
+
+    // Stage 1: Repetition penalty across `(prompt_history if rep_include_prompt) U generated_history`.
+    if rep_active && ((rep_include_prompt && !prompt_history.is_empty()) || !generated_history.is_empty()) {
+        if rep_include_prompt {
+            let p0: u64 = 0u64
+            while p0 < prompt_history.len() {
+                let tok = prompt_history[p0]
+                if tok >= 0i32 && tok.to_u64() < v_len {
+                    scratch_counts[tok.to_u64()] = 1u16
+                }
+                p0 += 1u64
+            }
+        }
+        let g0: u64 = 0u64
+        while g0 < generated_history.len() {
+            let tok = generated_history[g0]
+            if tok >= 0i32 && tok.to_u64() < v_len {
+                scratch_counts[tok.to_u64()] = 1u16
+            }
+            g0 += 1u64
+        }
+
+        if rep_include_prompt {
+            let p1: u64 = 0u64
+            while p1 < prompt_history.len() {
+                let tok = prompt_history[p1]
+                if tok >= 0i32 {
+                    let idx = tok.to_u64()
+                    if idx < v_len && scratch_counts[idx] != 0u16 {
+                        scratch_counts[idx] = 0u16
+                        let l = logits[idx]
+                        if std.f32.is_finite(l) {
+                            logits[idx] = if l > 0.0f32 { l / rep_pen } else { l * rep_pen }
+                        }
+                    }
+                }
+                p1 += 1u64
+            }
+        }
+        let g1: u64 = 0u64
+        while g1 < generated_history.len() {
+            let tok = generated_history[g1]
+            if tok >= 0i32 {
+                let idx = tok.to_u64()
+                if idx < v_len && scratch_counts[idx] != 0u16 {
+                    scratch_counts[idx] = 0u16
+                    let l = logits[idx]
+                    if std.f32.is_finite(l) {
+                        logits[idx] = if l > 0.0f32 { l / rep_pen } else { l * rep_pen }
+                    }
+                }
+            }
+            g1 += 1u64
+        }
+    }
+
+    // Stage 2: Presence & frequency penalties strictly over `generated_history` ONLY!
+    if gen_pen_active {
+        let i: u64 = 0u64
+        while i < generated_history.len() {
+            let tok = generated_history[i]
+            if tok >= 0i32 {
+                let idx = tok.to_u64()
+                if idx < v_len {
+                    scratch_counts[idx] = 0u16
+                }
+            }
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < generated_history.len() {
+            let tok = generated_history[j]
+            if tok >= 0i32 {
+                let idx = tok.to_u64()
+                if idx < v_len {
+                    let c = scratch_counts[idx]
+                    if c < 65535u16 {
+                        scratch_counts[idx] = c + 1u16
+                    }
+                }
+            }
+            j += 1u64
+        }
+        let k: u64 = 0u64
+        while k < generated_history.len() {
+            let tok = generated_history[k]
+            if tok >= 0i32 {
+                let idx = tok.to_u64()
+                if idx < v_len {
+                    let cnt = scratch_counts[idx]
+                    if cnt > 0u16 {
+                        scratch_counts[idx] = 0u16
+                        let l = logits[idx]
+                        if std.f32.is_finite(l) {
+                            logits[idx] = l - pres_pen - (freq_pen * cnt.to_f32())
+                        }
+                    }
+                }
+            }
+            k += 1u64
+        }
+    }
+}
+
+@inline(always)
+priv fn is_dry_breaker_token(tok: i32, breakers: [i32]) -> bool {
+    let i: u64 = 0u64
+    while i < breakers.len() {
+        if breakers[i] == tok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Zero-allocation `Don't Repeat Yourself` (`DRY`) N-gram sequence breaker penalty
+/// (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)` over caller-provided `history`!):
+/// - Scans recent token history (up to `dry_penalty_last_n` when `> 0`, full slice when `< 0`, disabled when `== 0`).
+/// - Respects `dry_sequence_breakers` (neither trailing suffix matches nor penalized `next_tok` cross a breaker).
+/// - For each unique candidate `next_tok`, finds its longest trailing suffix match `L >= dry_allowed_length`
+///   and applies `logit[next_tok] -= dry_multiplier * pow(dry_base, (L - dry_allowed_length))` once!
+@inline
+pub fn apply_dry_penalty(
+    mut logits: [f32],
+    history: [i32],
+    dry_multiplier: f32,
+    dry_base: f32,
+    dry_allowed_length: u32,
+    dry_penalty_last_n: i32,
+    dry_sequence_breakers: [i32],
+) {
+    if logits.is_empty() || history.is_empty() || dry_penalty_last_n == 0i32 {
+        return
+    }
+    if !std.f32.is_finite(dry_multiplier) || dry_multiplier <= 0.0f32 {
+        return
+    }
+    if !std.f32.is_finite(dry_base) || dry_base < 1.0f32 {
+        return
+    }
+
+    let window: [i32] = if dry_penalty_last_n > 0i32 && dry_penalty_last_n.to_u64() < history.len() {
+        let start = history.len() - dry_penalty_last_n.to_u64()
+        history[start..history.len()]
+    } else {
+        history
+    }
+
+    let wn = window.len()
+    let allowed = if dry_allowed_length == 0u32 { 1u64 } else { dry_allowed_length.to_u64() }
+    if wn <= allowed {
+        return
+    }
+
+    // Pre-scan the longest breaker-free suffix at the end of `window` (capped at `wn - 1`).
+    // Any backward match equal to this suffix is automatically breaker-free without inner-loop breaker scans!
+    let max_suffix_len: u64 = 0u64
+    let max_possible = wn - 1u64
+    while max_suffix_len < max_possible {
+        let tail_tok = window[wn - 1u64 - max_suffix_len]
+        if is_dry_breaker_token(tail_tok, dry_sequence_breakers) {
+            break
+        }
+        max_suffix_len += 1u64
+    }
+    if max_suffix_len < allowed {
+        return
+    }
+
+    let last_tok = window[wn - 1u64]
+    let mult_f64 = dry_multiplier.to_f64()
+    let base_f64 = dry_base.to_f64()
+    let v_len = logits.len()
+
+    // Scan `r` from `wn - 1` down to `allowed`. On the first (rightmost) encounter of each
+    // unique `(last_tok -> next_tok)` pair, find its exact global maximum match length `best_l`
+    // across `allowed..=r` (terminating early whenever `r2 <= best_l`!).
+    let r = wn
+    while r > allowed {
+        r -= 1u64
+        if window[r - 1u64] != last_tok {
+            continue
+        }
+        let next_tok = window[r]
+        if next_tok < 0i32 || next_tok.to_u64() >= v_len {
+            continue
+        }
+        let tok_idx = next_tok.to_u64()
+        if !std.f32.is_finite(logits[tok_idx]) {
+            continue
+        }
+
+        // Skip if `(last_tok -> next_tok)` was already processed at a higher index `q > r`.
+        let seen_later = false
+        let q = r + 1u64
+        while q < wn {
+            if window[q - 1u64] == last_tok && window[q] == next_tok {
+                seen_later = true
+                break
+            }
+            q += 1u64
+        }
+        if seen_later || is_dry_breaker_token(next_tok, dry_sequence_breakers) {
+            continue
+        }
+
+        let best_l: u64 = 0u64
+        let r2 = r + 1u64
+        while r2 > allowed {
+            r2 -= 1u64
+            if r2 <= best_l {
+                break
+            }
+            if window[r2] == next_tok && window[r2 - 1u64] == last_tok {
+                let lim = if r2 < max_suffix_len { r2 } else { max_suffix_len }
+                let mlen: u64 = 1u64
+                while mlen < lim && window[r2 - 1u64 - mlen] == window[wn - 1u64 - mlen] {
+                    mlen += 1u64
+                }
+                if mlen > best_l {
+                    best_l = mlen
+                    if best_l >= max_suffix_len {
+                        break
+                    }
+                }
+            }
+        }
+
+        if best_l >= allowed {
+            let exp_diff = (best_l - allowed).to_f64()
+            let pen = mult_f64 * std.f64.pow(base_f64, exp_diff)
+            if !std.f64.is_finite(pen) || pen >= 1.0e38 {
+                logits[tok_idx] = std.f32.NEG_INFINITY
+            } else {
+                let updated = (logits[tok_idx].to_f64() - pen).to_f32()
+                logits[tok_idx] = if std.f32.is_finite(updated) { updated } else { std.f32.NEG_INFINITY }
+            }
+        }
+    }
+}
+
+/// Apply temperature scaling in-place (`@budget(0, 0)`), shifting by `-max_logit` only if direct
+/// `x / temperature` would overflow `f32` so tiny positive temperatures never collapse to `+Inf`!
+@inline
+pub fn apply_temperature_in_place(mut logits: [f32], temperature: f32) {
+    if logits.is_empty() || !std.f32.is_finite(temperature) || temperature <= 0.0f32 || temperature == 1.0f32 {
+        return
+    }
+    let max_logit: f32 = std.f32.NEG_INFINITY
+    let min_logit: f32 = std.f32.INFINITY
+    let has_finite = false
+    let i: u64 = 0u64
+    while i < logits.len() {
+        let x = logits[i]
+        if x == std.f32.INFINITY {
+            return
+        }
+        if std.f32.is_finite(x) {
+            if !has_finite || x > max_logit { max_logit = x }
+            if !has_finite || x < min_logit { min_logit = x }
+            has_finite = true
+        }
+        i += 1u64
+    }
+    if !has_finite {
+        return
+    }
+
+    let inv_t = 1.0 / temperature.to_f64()
+    let max_abs = if std.f32.abs(max_logit) > std.f32.abs(min_logit) {
+        std.f32.abs(max_logit)
+    } else {
+        std.f32.abs(min_logit)
+    }
+    let shift = if !std.f32.is_finite((max_abs.to_f64() * inv_t).to_f32()) {
+        max_logit.to_f64()
+    } else {
+        0.0
+    }
+
+    let j: u64 = 0u64
+    while j < logits.len() {
+        let x = logits[j]
+        if std.f32.is_finite(x) {
+            let scaled = (x.to_f64() - shift) * inv_t
+            logits[j] = if scaled <= -3.4e38 {
+                std.f32.NEG_INFINITY
+            } else {
+                scaled.to_f32()
+            }
+        } else if std.f32.is_nan(x) {
+            logits[j] = std.f32.NEG_INFINITY
+        }
+        j += 1u64
+    }
+}
+
+/// Exact `log_z = max + ln(sum exp(x - max))` and finite survivor count across `logits` (`0` allocs).
+@inline
+priv fn compute_finite_log_z(logits: [f32]) -> (bool, f64, f32, i32, u64) {
+    let max_x: f32 = std.f32.NEG_INFINITY
+    let best_id: i32 = 0i32
+    let finite_cnt: u64 = 0u64
+    let i: u64 = 0u64
+    while i < logits.len() {
+        let x = logits[i]
+        if x == std.f32.INFINITY {
+            return (true, std.f64.INFINITY, std.f32.INFINITY, i.to_i32(), 1u64)
+        }
+        if std.f32.is_finite(x) {
+            if finite_cnt == 0u64 || x > max_x {
+                max_x = x
+                best_id = i.to_i32()
+            }
+            finite_cnt += 1u64
+        }
+        i += 1u64
+    }
+    if finite_cnt == 0u64 {
+        return (false, 0.0, std.f32.NEG_INFINITY, 0i32, 0u64)
+    }
+    let max_f64 = max_x.to_f64()
+    let sum_exp: f64 = 0.0
+    let j: u64 = 0u64
+    while j < logits.len() {
+        let x = logits[j]
+        if std.f32.is_finite(x) {
+            sum_exp = sum_exp + std.f64.exp(x.to_f64() - max_f64)
+        }
+        j += 1u64
+    }
+    if sum_exp <= 0.0 || !std.f64.is_finite(sum_exp) {
+        return (false, 0.0, max_x, best_id, finite_cnt)
+    }
+    (true, max_f64 + std.f64.ln(sum_exp), max_x, best_id, finite_cnt)
+}
+
+/// Apply `top_k` truncation in-place (`@budget(0, 0)`), masking non-top-`K` tokens to `-Inf`
+/// with deterministic smaller-`token_id` tie-breaking. Returns surviving finite token count.
+@inline
+pub fn apply_top_k_in_place(
+    mut logits: [f32],
+    top_k: i32,
+    mut cand_ids: [i32],
+    mut cand_probs: [f64],
+) -> u64 {
+    if logits.is_empty() {
+        return 0u64
+    }
+    let (ok, _log_z, max_x, best_id, finite_cnt) = compute_finite_log_z(logits)
+    if !ok || max_x == std.f32.INFINITY {
+        return finite_cnt
+    }
+    if top_k <= 0i32 || top_k.to_u64() >= finite_cnt {
+        return finite_cnt
+    }
+    if top_k == 1i32 {
+        let v: u64 = 0u64
+        while v < logits.len() {
+            if v != best_id.to_u64() {
+                logits[v] = std.f32.NEG_INFINITY
+            }
+            v += 1u64
+        }
+        return 1u64
+    }
+
+    let k_u64 = top_k.to_u64()
+    let ws_cap = if cand_ids.len() < cand_probs.len() { cand_ids.len() } else { cand_probs.len() }
+    if ws_cap >= k_u64 {
+        let count: u64 = 0u64
+        let v: u64 = 0u64
+        while v < logits.len() {
+            let x = logits[v]
+            if std.f32.is_finite(x) {
+                let xf = x.to_f64()
+                let vid = v.to_i32()
+                if count < k_u64 {
+                    cand_ids[count] = vid
+                    cand_probs[count] = xf
+                    sift_up_worst_at_root(mut cand_probs, mut cand_ids, count)
+                    count += 1u64
+                } else if !comes_after_desc(xf, vid, cand_probs[0], cand_ids[0]) {
+                    cand_ids[0] = vid
+                    cand_probs[0] = xf
+                    sift_down_desc(mut cand_probs, mut cand_ids, 0u64, k_u64)
+                }
+            }
+            v += 1u64
+        }
+        let tau_logit = cand_probs[0].to_f32()
+        let tau_id = cand_ids[0].to_u64()
+        let m: u64 = 0u64
+        while m < logits.len() {
+            let x = logits[m]
+            if !std.f32.is_finite(x) || x < tau_logit || (x == tau_logit && m > tau_id) {
+                logits[m] = std.f32.NEG_INFINITY
+            }
+            m += 1u64
+        }
+        return k_u64
+    }
+
+    // Zero-alloc logit bisection fallback when `ws_cap < top_k < finite_cnt`.
+    let min_x = max_x
+    let s0: u64 = 0u64
+    while s0 < logits.len() {
+        let x = logits[s0]
+        if std.f32.is_finite(x) && x < min_x { min_x = x }
+        s0 += 1u64
+    }
+    let klo = min_x
+    let khi = max_x
+    let iter: u32 = 0u32
+    while klo < khi && iter < 128u32 {
+        let mid = 0.5 * (klo.to_f64() + khi.to_f64())
+        let cnt_gt: u64 = 0u64
+        let has_gt = false
+        let min_gt = khi
+        let has_le = false
+        let max_le = klo
+        let s: u64 = 0u64
+        while s < logits.len() {
+            let x = logits[s]
+            if std.f32.is_finite(x) {
+                if x.to_f64() > mid {
+                    cnt_gt += 1u64
+                    if !has_gt || x < min_gt { min_gt = x; has_gt = true }
+                } else if !has_le || x > max_le {
+                    max_le = x
+                    has_le = true
+                }
+            }
+            s += 1u64
+        }
+        if cnt_gt >= k_u64 {
+            if has_gt && min_gt > klo { klo = min_gt } else { break }
+        } else {
+            if has_le && max_le < khi { khi = max_le } else { break }
+        }
+        iter += 1u32
+    }
+    let strict_gt: u64 = 0u64
+    let s1: u64 = 0u64
+    while s1 < logits.len() {
+        let x = logits[s1]
+        if std.f32.is_finite(x) && x > klo { strict_gt += 1u64 }
+        s1 += 1u64
+    }
+    let eq_need = if k_u64 > strict_gt { k_u64 - strict_gt } else { 0u64 }
+    let eq_kept: u64 = 0u64
+    let s2: u64 = 0u64
+    while s2 < logits.len() {
+        let x = logits[s2]
+        if !std.f32.is_finite(x) || x < klo {
+            logits[s2] = std.f32.NEG_INFINITY
+        } else if x == klo {
+            if eq_kept < eq_need {
+                eq_kept += 1u64
+            } else {
+                logits[s2] = std.f32.NEG_INFINITY
+            }
+        }
+        s2 += 1u64
+    }
+    strict_gt + eq_kept
+}
+
+/// Zero-allocation Tail-Free Sampling (`tfs_z`) in-place filter (`@budget(0, 0)`!):
+/// - Sorts active tokens in descending probability order.
+/// - Computes 1st (`d1_i = p_i - p_{i+1}`) and 2nd (`d2_i = d1_i - d1_{i+1}`) finite differences.
+/// - Normalizes `|d2_i|` by `sum_j |d2_j|` and truncates the tail starting after the first index
+///   where cumulative normalized `|d2| > tfs_z` (always preserving `>= 1` token!).
+@inline
+pub fn apply_tfs_z(
+    mut logits: [f32],
+    tfs_z: f64,
+    mut cand_ids: [i32],
+    mut cand_probs: [f64],
+) -> u64 {
+    if logits.is_empty() {
+        return 0u64
+    }
+    let (ok, log_z, max_x, _best_id, finite_cnt) = compute_finite_log_z(logits)
+    if !ok || max_x == std.f32.INFINITY || !std.f64.is_finite(tfs_z) || tfs_z >= 1.0 || finite_cnt <= 2u64 {
+        return finite_cnt
+    }
+    let ws_cap = if cand_ids.len() < cand_probs.len() { cand_ids.len() } else { cand_probs.len() }
+    if ws_cap < 3u64 {
+        return finite_cnt
+    }
+
+    // Populate top-`min(ws_cap, finite_cnt)` probabilities using exact `exp(logit - log_z)`.
+    let count: u64 = 0u64
+    let v: u64 = 0u64
+    while v < logits.len() {
+        let x = logits[v]
+        if std.f32.is_finite(x) {
+            let p = std.f64.exp(x.to_f64() - log_z)
+            let vid = v.to_i32()
+            if count < ws_cap {
+                cand_ids[count] = vid
+                cand_probs[count] = p
+                sift_up_worst_at_root(mut cand_probs, mut cand_ids, count)
+                count += 1u64
+            } else if !comes_after_desc(p, vid, cand_probs[0], cand_ids[0]) {
+                cand_ids[0] = vid
+                cand_probs[0] = p
+                sift_down_desc(mut cand_probs, mut cand_ids, 0u64, ws_cap)
+            }
+        }
+        v += 1u64
+    }
+    if count <= 2u64 {
+        return finite_cnt
+    }
+
+    sort_candidates_desc_in_place(mut cand_probs, mut cand_ids, count)
+
+    // Pass 1 over sorted probabilities: sum `|d2_i| = |(p_i - p_{i+1}) - (p_{i+1} - p_{i+2})|`.
+    let sum_abs_d2: f64 = 0.0
+    let i: u64 = 0u64
+    while (i + 2u64) < count {
+        let d1_a = cand_probs[i] - cand_probs[i + 1u64]
+        let d1_b = cand_probs[i + 1u64] - cand_probs[i + 2u64]
+        sum_abs_d2 = sum_abs_d2 + std.f64.abs(d1_a - d1_b)
+        i += 1u64
+    }
+    if sum_abs_d2 <= 1.0e-15 || !std.f64.is_finite(sum_abs_d2) {
+        return finite_cnt
+    }
+
+    // Pass 2: locate exact tail truncation point where cumulative normalized `|d2| > tfs_z`.
+    let eff_z = if tfs_z > 0.0 { tfs_z } else { 0.0 }
+    let cum_d2: f64 = 0.0
+    let kept = count
+    let truncated = false
+    let j: u64 = 0u64
+    while (j + 2u64) < count {
+        let d1_a = cand_probs[j] - cand_probs[j + 1u64]
+        let d1_b = cand_probs[j + 1u64] - cand_probs[j + 2u64]
+        cum_d2 = cum_d2 + (std.f64.abs(d1_a - d1_b) / sum_abs_d2)
+        if cum_d2 > eff_z {
+            kept = j + 1u64
+            truncated = true
+            break
+        }
+        j += 1u64
+    }
+    if !truncated {
+        return finite_cnt
+    }
+
+    if count == finite_cnt {
+        let m = kept
+        while m < count {
+            logits[cand_ids[m].to_u64()] = std.f32.NEG_INFINITY
+            m += 1u64
+        }
+        return kept
+    }
+
+    // Exact strict total-order cutoff when `ws_cap < finite_cnt`.
+    let last_id = cand_ids[kept - 1u64].to_u64()
+    let tau_logit = logits[last_id]
+    let m: u64 = 0u64
+    while m < logits.len() {
+        let x = logits[m]
+        if !std.f32.is_finite(x) || x < tau_logit || (x == tau_logit && m > last_id) {
+            logits[m] = std.f32.NEG_INFINITY
+        }
+        m += 1u64
+    }
+    kept
+}
+
+/// Strict ascending total order on typicality deviation `(dev, -logit, token_id)`:
+/// returns `true` iff `a` ranks strictly AFTER (worse than) `b`!
+@inline(always)
+priv fn comes_after_typical_asc(
+    dev_a: f64,
+    logit_a: f32,
+    id_a: i32,
+    dev_b: f64,
+    logit_b: f32,
+    id_b: i32,
+) -> bool {
+    if dev_a > dev_b {
+        return true
+    }
+    if dev_a < dev_b {
+        return false
+    }
+    if logit_a < logit_b {
+        return true
+    }
+    if logit_a > logit_b {
+        return false
+    }
+    id_a > id_b
+}
+
+@inline
+priv fn sift_down_typical_asc(
+    logits: [f32],
+    mut devs: [f64],
+    mut ids: [i32],
+    start: u64,
+    end: u64,
+) {
+    let root = start
+    while (root * 2u64 + 1u64) < end {
+        let child = root * 2u64 + 1u64
+        let swap_idx = root
+        let id_swap = ids[swap_idx]
+        let id_c0 = ids[child]
+        if comes_after_typical_asc(
+            devs[child],
+            logits[id_c0.to_u64()],
+            id_c0,
+            devs[swap_idx],
+            logits[id_swap.to_u64()],
+            id_swap,
+        ) {
+            swap_idx = child
+            id_swap = id_c0
+        }
+        if (child + 1u64) < end {
+            let id_c1 = ids[child + 1u64]
+            if comes_after_typical_asc(
+                devs[child + 1u64],
+                logits[id_c1.to_u64()],
+                id_c1,
+                devs[swap_idx],
+                logits[id_swap.to_u64()],
+                id_swap,
+            ) {
+                swap_idx = child + 1u64
+            }
+        }
+        if swap_idx == root {
+            return
+        }
+        let td = devs[root]
+        let ti = ids[root]
+        devs[root] = devs[swap_idx]
+        ids[root] = ids[swap_idx]
+        devs[swap_idx] = td
+        ids[swap_idx] = ti
+        root = swap_idx
+    }
+}
+
+@inline
+priv fn sift_up_typical_worst_at_root(
+    logits: [f32],
+    mut devs: [f64],
+    mut ids: [i32],
+    idx: u64,
+) {
+    let cur = idx
+    while cur > 0u64 {
+        let parent = (cur - 1u64) / 2u64
+        let id_c = ids[cur]
+        let id_p = ids[parent]
+        if comes_after_typical_asc(
+            devs[cur],
+            logits[id_c.to_u64()],
+            id_c,
+            devs[parent],
+            logits[id_p.to_u64()],
+            id_p,
+        ) {
+            let td = devs[parent]
+            let ti = ids[parent]
+            devs[parent] = devs[cur]
+            ids[parent] = ids[cur]
+            devs[cur] = td
+            ids[cur] = ti
+            cur = parent
+        } else {
+            return
+        }
+    }
+}
+
+@inline
+priv fn sort_typical_asc_in_place(logits: [f32], mut devs: [f64], mut ids: [i32], n: u64) {
+    if n <= 1u64 {
+        return
+    }
+    if n <= 32u64 {
+        let i: u64 = 1u64
+        while i < n {
+            let d = devs[i]
+            let id = ids[i]
+            let lx = logits[id.to_u64()]
+            let j = i
+            while j > 0u64 {
+                let pid = ids[j - 1u64]
+                if comes_after_typical_asc(devs[j - 1u64], logits[pid.to_u64()], pid, d, lx, id) {
+                    devs[j] = devs[j - 1u64]
+                    ids[j] = pid
+                    j -= 1u64
+                } else {
+                    break
+                }
+            }
+            devs[j] = d
+            ids[j] = id
+            i += 1u64
+        }
+        return
+    }
+
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_typical_asc(logits, mut devs, mut ids, start, n)
+    }
+    let end = n
+    while end > 1u64 {
+        end -= 1u64
+        let td = devs[0]
+        let ti = ids[0]
+        devs[0] = devs[end]
+        ids[0] = ids[end]
+        devs[end] = td
+        ids[end] = ti
+        sift_down_typical_asc(logits, mut devs, mut ids, 0u64, end)
+    }
+}
+
+/// Zero-allocation Locally Typical Sampling (`typical_p`) in-place filter (`@budget(0, 0)`!):
+/// - Computes exact Shannon entropy `H = -sum(p_i * ln(p_i))` over all active tokens.
+/// - Scores every token by deviation `|-ln(p_i) - H|`, sorts ascending by deviation from `H`
+///   (tie-broken deterministically by higher logit, then smaller `token_id`), and keeps the
+///   smallest prefix whose cumulative probability `>= typical_p` (always keeping `>= 1` token!).
+@inline
+pub fn apply_typical_p(
+    mut logits: [f32],
+    typical_p: f64,
+    mut cand_ids: [i32],
+    mut cand_probs: [f64],
+) -> u64 {
+    if logits.is_empty() {
+        return 0u64
+    }
+    let (ok, log_z, max_x, _best_id, finite_cnt) = compute_finite_log_z(logits)
+    if !ok || max_x == std.f32.INFINITY || !std.f64.is_finite(typical_p) || typical_p >= 1.0 || finite_cnt <= 1u64 {
+        return finite_cnt
+    }
+    let ws_cap = if cand_ids.len() < cand_probs.len() { cand_ids.len() } else { cand_probs.len() }
+    if ws_cap == 0u64 {
+        return finite_cnt
+    }
+
+    // Pass 1: compute exact full-vocab Shannon entropy `H = -sum(p_i * ln(p_i))`.
+    let entropy_h: f64 = 0.0
+    let v0: u64 = 0u64
+    while v0 < logits.len() {
+        let x = logits[v0]
+        if std.f32.is_finite(x) {
+            let log_p = x.to_f64() - log_z
+            let p = std.f64.exp(log_p)
+            if p > 0.0 {
+                entropy_h = entropy_h - (p * log_p)
+            }
+        }
+        v0 += 1u64
+    }
+
+    // Pass 2: select `min(ws_cap, finite_cnt)` smallest-deviation candidates using a worst-at-root max-heap.
+    let count: u64 = 0u64
+    let v1: u64 = 0u64
+    while v1 < logits.len() {
+        let x = logits[v1]
+        if std.f32.is_finite(x) {
+            let neg_log_p = log_z - x.to_f64()
+            let dev = std.f64.abs(neg_log_p - entropy_h)
+            let vid = v1.to_i32()
+            if count < ws_cap {
+                cand_ids[count] = vid
+                cand_probs[count] = dev
+                sift_up_typical_worst_at_root(logits, mut cand_probs, mut cand_ids, count)
+                count += 1u64
+            } else {
+                let root_id = cand_ids[0]
+                if !comes_after_typical_asc(dev, x, vid, cand_probs[0], logits[root_id.to_u64()], root_id) {
+                    cand_ids[0] = vid
+                    cand_probs[0] = dev
+                    sift_down_typical_asc(logits, mut cand_probs, mut cand_ids, 0u64, ws_cap)
+                }
+            }
+        }
+        v1 += 1u64
+    }
+    if count == 0u64 {
+        return finite_cnt
+    }
+
+    // Sort `cand_ids[0..count]` ascending by `|-ln(p_i) - H|`.
+    sort_typical_asc_in_place(logits, mut cand_probs, mut cand_ids, count)
+
+    let eff_typ = if typical_p > 0.0 { typical_p } else { 0.0 }
+    let acc_prob: f64 = 0.0
+    let kept = count
+    let reached = false
+    let i: u64 = 0u64
+    while i < count {
+        let id_u = cand_ids[i].to_u64()
+        let p = std.f64.exp(logits[id_u].to_f64() - log_z)
+        acc_prob = acc_prob + p
+        if acc_prob >= eff_typ {
+            kept = i + 1u64
+            reached = true
+            break
+        }
+        i += 1u64
+    }
+
+    if count == finite_cnt {
+        let m = kept
+        while m < count {
+            logits[cand_ids[m].to_u64()] = std.f32.NEG_INFINITY
+            m += 1u64
+        }
+        return kept
+    }
+
+    if reached {
+        let tau_dev = cand_probs[kept - 1u64]
+        let tau_id = cand_ids[kept - 1u64]
+        let tau_logit = logits[tau_id.to_u64()]
+        let m: u64 = 0u64
+        while m < logits.len() {
+            let x = logits[m]
+            if !std.f32.is_finite(x) {
+                logits[m] = std.f32.NEG_INFINITY
+            } else {
+                let dev = std.f64.abs((log_z - x.to_f64()) - entropy_h)
+                if comes_after_typical_asc(dev, x, m.to_i32(), tau_dev, tau_logit, tau_id) {
+                    logits[m] = std.f32.NEG_INFINITY
+                }
+            }
+            m += 1u64
+        }
+        return kept
+    }
+
+    // Zero-alloc deviation bisection when `ws_cap < finite_cnt` and nucleus exceeds `ws_cap`.
+    let max_dev: f64 = cand_probs[count - 1u64]
+    let s0: u64 = 0u64
+    while s0 < logits.len() {
+        let x = logits[s0]
+        if std.f32.is_finite(x) {
+            let dev = std.f64.abs((log_z - x.to_f64()) - entropy_h)
+            if dev > max_dev { max_dev = dev }
+        }
+        s0 += 1u64
+    }
+    let dlo = cand_probs[count - 1u64]
+    let dhi = max_dev
+    let iter: u32 = 0u32
+    while dlo < dhi && iter < 80u32 {
+        let mid = 0.5 * (dlo + dhi)
+        let mass_le: f64 = 0.0
+        let s: u64 = 0u64
+        while s < logits.len() {
+            let x = logits[s]
+            if std.f32.is_finite(x) {
+                let log_p = x.to_f64() - log_z
+                let dev = std.f64.abs((-log_p) - entropy_h)
+                if dev <= mid {
+                    mass_le = mass_le + std.f64.exp(log_p)
+                }
+            }
+            s += 1u64
+        }
+        if mass_le >= eff_typ {
+            dhi = mid
+        } else {
+            dlo = mid
+        }
+        iter += 1u32
+    }
+    let mass_strict_lt: f64 = 0.0
+    let cnt_strict_lt: u64 = 0u64
+    let slt: u64 = 0u64
+    while slt < logits.len() {
+        let x = logits[slt]
+        if std.f32.is_finite(x) {
+            let log_p = x.to_f64() - log_z
+            let dev = std.f64.abs((-log_p) - entropy_h)
+            if dev < dhi {
+                mass_strict_lt = mass_strict_lt + std.f64.exp(log_p)
+                cnt_strict_lt += 1u64
+            }
+        }
+        slt += 1u64
+    }
+    let acc_eq = mass_strict_lt
+    let cnt_eq: u64 = 0u64
+    let sm: u64 = 0u64
+    while sm < logits.len() {
+        let x = logits[sm]
+        if !std.f32.is_finite(x) {
+            logits[sm] = std.f32.NEG_INFINITY
+        } else {
+            let log_p = x.to_f64() - log_z
+            let dev = std.f64.abs((-log_p) - entropy_h)
+            if dev > dhi {
+                logits[sm] = std.f32.NEG_INFINITY
+            } else if dev == dhi {
+                if acc_eq < eff_typ || (cnt_strict_lt + cnt_eq) == 0u64 {
+                    acc_eq = acc_eq + std.f64.exp(log_p)
+                    cnt_eq += 1u64
+                } else {
+                    logits[sm] = std.f32.NEG_INFINITY
+                }
+            }
+        }
+        sm += 1u64
+    }
+    cnt_strict_lt + cnt_eq
+}
+
+/// Apply nucleus `top_p` truncation in-place (`@budget(0, 0)`), keeping the smallest highest-probability
+/// prefix whose cumulative probability `>= top_p` (always keeping `>= 1` token!).
+@inline
+pub fn apply_top_p_in_place(
+    mut logits: [f32],
+    top_p: f64,
+    mut cand_ids: [i32],
+    mut cand_probs: [f64],
+) -> u64 {
+    if logits.is_empty() {
+        return 0u64
+    }
+    let (ok, log_z, max_x, _best_id, finite_cnt) = compute_finite_log_z(logits)
+    if !ok || max_x == std.f32.INFINITY || !std.f64.is_finite(top_p) || top_p >= 1.0 || finite_cnt <= 1u64 {
+        return finite_cnt
+    }
+    let ws_cap = if cand_ids.len() < cand_probs.len() { cand_ids.len() } else { cand_probs.len() }
+    if ws_cap == 0u64 {
+        return finite_cnt
+    }
+
+    let count: u64 = 0u64
+    let v: u64 = 0u64
+    while v < logits.len() {
+        let x = logits[v]
+        if std.f32.is_finite(x) {
+            let p = std.f64.exp(x.to_f64() - log_z)
+            let vid = v.to_i32()
+            if count < ws_cap {
+                cand_ids[count] = vid
+                cand_probs[count] = p
+                sift_up_worst_at_root(mut cand_probs, mut cand_ids, count)
+                count += 1u64
+            } else if !comes_after_desc(p, vid, cand_probs[0], cand_ids[0]) {
+                cand_ids[0] = vid
+                cand_probs[0] = p
+                sift_down_desc(mut cand_probs, mut cand_ids, 0u64, ws_cap)
+            }
+        }
+        v += 1u64
+    }
+    if count == 0u64 {
+        return finite_cnt
+    }
+
+    sort_candidates_desc_in_place(mut cand_probs, mut cand_ids, count)
+
+    let eff_p = if top_p > 0.0 { top_p } else { 0.0 }
+    let acc: f64 = 0.0
+    let kept = count
+    let reached = false
+    let i: u64 = 0u64
+    while i < count {
+        acc = acc + cand_probs[i]
+        if acc >= eff_p {
+            kept = i + 1u64
+            reached = true
+            break
+        }
+        i += 1u64
+    }
+
+    if count == finite_cnt {
+        let m = kept
+        while m < count {
+            logits[cand_ids[m].to_u64()] = std.f32.NEG_INFINITY
+            m += 1u64
+        }
+        return kept
+    }
+
+    if reached {
+        let last_id = cand_ids[kept - 1u64].to_u64()
+        let tau_logit = logits[last_id]
+        let m: u64 = 0u64
+        while m < logits.len() {
+            let x = logits[m]
+            if !std.f32.is_finite(x) || x < tau_logit || (x == tau_logit && m > last_id) {
+                logits[m] = std.f32.NEG_INFINITY
+            }
+            m += 1u64
+        }
+        return kept
+    }
+
+    // Zero-alloc logit bisection when `ws_cap < finite_cnt` and `top_p` nucleus extends past `ws_cap`.
+    let min_x = max_x
+    let s0: u64 = 0u64
+    while s0 < logits.len() {
+        let x = logits[s0]
+        if std.f32.is_finite(x) && x < min_x { min_x = x }
+        s0 += 1u64
+    }
+    let lo = min_x
+    let hi = logits[cand_ids[count - 1u64].to_u64()]
+    let iter: u32 = 0u32
+    while lo < hi && iter < 128u32 {
+        let mid = 0.5 * (lo.to_f64() + hi.to_f64())
+        let mass_gt: f64 = 0.0
+        let has_gt = false
+        let min_gt = hi
+        let has_le = false
+        let max_le = lo
+        let s: u64 = 0u64
+        while s < logits.len() {
+            let x = logits[s]
+            if std.f32.is_finite(x) {
+                let p = std.f64.exp(x.to_f64() - log_z)
+                if x.to_f64() > mid {
+                    mass_gt = mass_gt + p
+                    if !has_gt || x < min_gt { min_gt = x; has_gt = true }
+                } else if !has_le || x > max_le {
+                    max_le = x
+                    has_le = true
+                }
+            }
+            s += 1u64
+        }
+        if mass_gt >= eff_p {
+            if has_gt && min_gt > lo { lo = min_gt } else { break }
+        } else {
+            if has_le && max_le < hi { hi = max_le } else { break }
+        }
+        iter += 1u32
+    }
+    let mass_strict: f64 = 0.0
+    let cnt_strict: u64 = 0u64
+    let s1: u64 = 0u64
+    while s1 < logits.len() {
+        let x = logits[s1]
+        if std.f32.is_finite(x) && x > lo {
+            mass_strict = mass_strict + std.f64.exp(x.to_f64() - log_z)
+            cnt_strict += 1u64
+        }
+        s1 += 1u64
+    }
+    let acc_eq = mass_strict
+    let cnt_eq: u64 = 0u64
+    let s2: u64 = 0u64
+    while s2 < logits.len() {
+        let x = logits[s2]
+        if !std.f32.is_finite(x) || x < lo {
+            logits[s2] = std.f32.NEG_INFINITY
+        } else if x == lo {
+            if acc_eq < eff_p || (cnt_strict + cnt_eq) == 0u64 {
+                acc_eq = acc_eq + std.f64.exp(x.to_f64() - log_z)
+                cnt_eq += 1u64
+            } else {
+                logits[s2] = std.f32.NEG_INFINITY
+            }
+        }
+        s2 += 1u64
+    }
+    cnt_strict + cnt_eq
+}
+
+/// Apply `min_p` truncation in-place (`@budget(0, 0)`, `0` scratch buffers!):
+/// keeps every token whose probability `p_i >= min_p * p_max` (`exp(x_i - x_max) >= min_p`).
+@inline
+pub fn apply_min_p_in_place(mut logits: [f32], min_p: f64) -> u64 {
+    if logits.is_empty() {
+        return 0u64
+    }
+    let (ok, _log_z, max_x, best_id, finite_cnt) = compute_finite_log_z(logits)
+    if !ok || max_x == std.f32.INFINITY || !std.f64.is_finite(min_p) || min_p <= 0.0 || finite_cnt <= 1u64 {
+        return finite_cnt
+    }
+    if min_p >= 1.0 {
+        let kept: u64 = 0u64
+        let v: u64 = 0u64
+        while v < logits.len() {
+            if logits[v] == max_x {
+                kept += 1u64
+            } else {
+                logits[v] = std.f32.NEG_INFINITY
+            }
+            v += 1u64
+        }
+        if kept == 0u64 {
+            logits[best_id.to_u64()] = max_x
+            return 1u64
+        }
+        return kept
+    }
+
+    let max_f64 = max_x.to_f64()
+    let survivors: u64 = 0u64
+    let v: u64 = 0u64
+    while v < logits.len() {
+        let x = logits[v]
+        if std.f32.is_finite(x) && std.f64.exp(x.to_f64() - max_f64) >= min_p {
+            survivors += 1u64
+        } else {
+            logits[v] = std.f32.NEG_INFINITY
+        }
+        v += 1u64
+    }
+    survivors
+}
+
+/// Zero-allocation `Exclude Top Choices` (`XTC`) creative anti-cliche sampler (`@budget(0, 0)`!):
+/// - When `>= 2` tokens have probability `>= xtc_threshold`, draws `u ~ Uniform[0, 1)`.
+/// - With probability `xtc_probability` (`u < xtc_probability`), masks out ALL tokens with
+///   `p_i >= xtc_threshold` EXCEPT the single lowest-probability token among them
+///   (ties broken deterministically by keeping the highest `token_id`, i.e. lowest descending rank!).
+/// - Returns the number of top tokens masked out (`0` if not triggered or `< 2` tokens above threshold).
+@inline
+pub fn apply_xtc(
+    mut logits: [f32],
+    xtc_probability: f64,
+    xtc_threshold: f64,
+    mut rng: SplitMix64,
+) -> u64 {
+    if logits.is_empty() {
+        return 0u64
+    }
+    if !std.f64.is_finite(xtc_probability) || xtc_probability <= 0.0 {
+        return 0u64
+    }
+    if !std.f64.is_finite(xtc_threshold) || xtc_threshold <= 0.0 || xtc_threshold > 1.0 {
+        return 0u64
+    }
+    let (ok, log_z, max_x, _best_id, finite_cnt) = compute_finite_log_z(logits)
+    if !ok || max_x == std.f32.INFINITY || finite_cnt < 2u64 {
+        return 0u64
+    }
+
+    let above_count: u64 = 0u64
+    let lowest_above_prob: f64 = std.f64.INFINITY
+    let lowest_above_id: i32 = -1i32
+    let v: u64 = 0u64
+    while v < logits.len() {
+        let x = logits[v]
+        if std.f32.is_finite(x) {
+            let p = std.f64.exp(x.to_f64() - log_z)
+            if p >= xtc_threshold {
+                above_count += 1u64
+                let vid = v.to_i32()
+                if lowest_above_id < 0i32 || comes_after_desc(p, vid, lowest_above_prob, lowest_above_id) {
+                    lowest_above_prob = p
+                    lowest_above_id = vid
+                }
+            }
+        }
+        v += 1u64
+    }
+    if above_count < 2u64 || lowest_above_id < 0i32 {
+        return 0u64
+    }
+
+    if xtc_probability < 1.0 {
+        let u = rng.next_f64_unit()
+        if u >= xtc_probability {
+            return 0u64
+        }
+    } else {
+        // Still advance PRNG deterministically by 1 draw so seeded streams evolve predictably.
+        let _ = rng.next_f64_unit()
+    }
+
+    let keep_u = lowest_above_id.to_u64()
+    let masked: u64 = 0u64
+    let m: u64 = 0u64
+    while m < logits.len() {
+        if m != keep_u {
+            let x = logits[m]
+            if std.f32.is_finite(x) {
+                let p = std.f64.exp(x.to_f64() - log_z)
+                if p >= xtc_threshold {
+                    logits[m] = std.f32.NEG_INFINITY
+                    masked += 1u64
+                }
+            }
+        }
+        m += 1u64
+    }
+    masked
+}
+
+/// Zero-allocation exact `f64` categorical draw over already-filtered `logits` (`@budget(0, 0)`).
+@inline
+pub fn sample_from_filtered_logits_seeded(logits: [f32], mut rng: SplitMix64) -> i32 {
+    if logits.is_empty() {
+        return -1i32
+    }
+    let max_x: f32 = std.f32.NEG_INFINITY
+    let best_id: i32 = 0i32
+    let found_finite = false
+    let i: u64 = 0u64
+    while i < logits.len() {
+        let x = logits[i]
+        if x == std.f32.INFINITY {
+            return i.to_i32()
+        }
+        if std.f32.is_finite(x) {
+            if !found_finite || x > max_x {
+                max_x = x
+                best_id = i.to_i32()
+                found_finite = true
+            }
+        }
+        i += 1u64
+    }
+    if !found_finite {
+        return 0i32
+    }
+
+    let max_f64 = max_x.to_f64()
+    let sum_w: f64 = 0.0
+    let j: u64 = 0u64
+    while j < logits.len() {
+        let x = logits[j]
+        if std.f32.is_finite(x) {
+            let w = std.f64.exp(x.to_f64() - max_f64)
+            if w > 0.0 {
+                sum_w = sum_w + w
+            }
+        }
+        j += 1u64
+    }
+    if sum_w <= 0.0 || !std.f64.is_finite(sum_w) {
+        return best_id
+    }
+
+    let draw = rng.next_f64_unit() * sum_w
+    let cursor: f64 = 0.0
+    let fallback_id = best_id
+    let k: u64 = 0u64
+    while k < logits.len() {
+        let x = logits[k]
+        if std.f32.is_finite(x) {
+            let w = std.f64.exp(x.to_f64() - max_f64)
+            if w > 0.0 {
+                fallback_id = k.to_i32()
+                cursor = cursor + w
+                if draw < cursor {
+                    return fallback_id
+                }
+            }
+        }
+        k += 1u64
+    }
+    fallback_id
+}
+
+/// Canonical zero-allocation composable sampling pipeline (`@budget(0, 0)`!):
+/// Executes strictly in canonical order:
+/// `logit_bias` -> `repetition/frequency/presence/DRY penalties` -> `temperature` -> `top_k`
+/// -> `tfs_z` -> `typical_p` -> `top_p` -> `min_p` -> `xtc` -> seeded categorical draw!
+@inline
+pub fn sample_token_pipeline_seeded(
+    mut logits: [f32],
+    params: ValidatedSamplingParams,
+    prompt_history: [i32],
+    generated_history: [i32],
+    full_history: [i32],
+    mut rng: SplitMix64,
+    mut scratch_counts: [u16],
+    mut cand_ids: [i32],
+    mut cand_probs: [f64],
+) -> i32 {
+    if logits.is_empty() {
+        return -1i32
+    }
+
+    // 1. Logit bias
+    if !params.logit_bias.is_empty() {
+        apply_logit_bias_in_place(mut logits, params.logit_bias)
+    }
+
+    // 2. Repetition (prompt+gen or gen-only) + Generated-Only Presence/Frequency + DRY penalties
+    apply_penalties_split_history(
+        mut logits,
+        prompt_history,
+        generated_history,
+        params.repetition_penalty,
+        params.repetition_penalty_prompt,
+        params.presence_penalty,
+        params.frequency_penalty,
+        mut scratch_counts,
+    )
+    if params.dry_multiplier > 0.0f32 {
+        apply_dry_penalty(
+            mut logits,
+            full_history,
+            params.dry_multiplier,
+            params.dry_base,
+            params.dry_allowed_length,
+            params.dry_penalty_last_n,
+            params.dry_sequence_breakers,
+        )
+    }
+
+    // Greedy shortcut after bias + penalties (`temperature == 0.0` or `top_k == 1`).
+    if params.greedy || params.temperature <= 0.0f32 || params.top_k == 1i32 {
+        let best_id: i32 = 0i32
+        let max_x: f32 = std.f32.NEG_INFINITY
+        let found = false
+        let i: u64 = 0u64
+        while i < logits.len() {
+            let x = logits[i]
+            if x == std.f32.INFINITY {
+                return i.to_i32()
+            }
+            if std.f32.is_finite(x) && (!found || x > max_x) {
+                max_x = x
+                best_id = i.to_i32()
+                found = true
+            }
+            i += 1u64
+        }
+        return best_id
+    }
+
+    // 3. Temperature
+    apply_temperature_in_place(mut logits, params.temperature)
+
+    // 4. Top-K
+    if params.top_k > 0i32 {
+        let _ = apply_top_k_in_place(mut logits, params.top_k, mut cand_ids, mut cand_probs)
+    }
+
+    // 5. Tail-Free Sampling (`tfs_z`)
+    if params.tfs_z < 1.0 {
+        let _ = apply_tfs_z(mut logits, params.tfs_z, mut cand_ids, mut cand_probs)
+    }
+
+    // 6. Locally Typical Sampling (`typical_p`)
+    if params.typical_p < 1.0 {
+        let _ = apply_typical_p(mut logits, params.typical_p, mut cand_ids, mut cand_probs)
+    }
+
+    // 7. Nucleus (`top_p`)
+    if params.top_p < 1.0 {
+        let _ = apply_top_p_in_place(mut logits, params.top_p, mut cand_ids, mut cand_probs)
+    }
+
+    // 8. Min-P (`min_p`)
+    if params.min_p > 0.0 {
+        let _ = apply_min_p_in_place(mut logits, params.min_p)
+    }
+
+    // 9. Exclude Top Choices (`xtc`)
+    if params.xtc_probability > 0.0 {
+        let _ = apply_xtc(mut logits, params.xtc_probability, params.xtc_threshold, mut rng)
+    }
+
+    // 10. Seeded categorical draw
+    sample_from_filtered_logits_seeded(logits, mut rng)
+}
+
+/// One candidate produced by `sample_n_candidates_seeded` (`n: 1..=32`, `best_of >= n`),
+/// ranked in descending cumulative `f64` log-probability order!
+@derive(Copy, Show)
+pub struct SampledCandidate {
+    pub candidate_index: u32,
+    pub token_id: i32,
+    pub token_logprob: f64,
+    pub cumulative_logprob: f64,
+    pub rng_state: u64,
+}
+
+@inline(always)
+priv fn candidate_ranks_after(a: SampledCandidate, b: SampledCandidate) -> bool {
+    let lp_a = if std.f64.is_nan(a.cumulative_logprob) { std.f64.NEG_INFINITY } else { a.cumulative_logprob }
+    let lp_b = if std.f64.is_nan(b.cumulative_logprob) { std.f64.NEG_INFINITY } else { b.cumulative_logprob }
+    if lp_a < lp_b {
+        return true
+    }
+    if lp_a > lp_b {
+        return false
+    }
+    a.candidate_index > b.candidate_index
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn derive_candidate_substream(base_seed: u64, candidate_index: u32) -> SplitMix64 {
+    let mixed = base_seed ^ ((candidate_index.to_u64() + 1u64) * 0x9e3779b97f4a7c15u64)
+    let rng = SplitMix64.new(mixed)
+    let _ = rng.next_u64()
+    rng
+}
+
+/// Zero-allocation multi-candidate (`n: 1..=32`, `best_of: n..=64`) sampler (`@budget(0, 0)`!):
+/// - Evaluates exact `f64` token logprobs via `compute_log_softmax_f64`.
+/// - Runs deterministic pre-filters (`temperature -> top_k -> tfs_z -> typical_p -> top_p -> min_p`) once,
+///   then draws `best_of` independent candidates from decorrelated `SplitMix64` per-candidate streams
+///   (applying per-candidate stochastic `xtc` when `xtc_probability > 0.0`).
+/// - Accumulates `cumulative_logprob = prior_cum_logprobs[c] + token_logprob`, sorts all `best_of`
+///   candidates descending by `cumulative_logprob` (ties broken by `candidate_index`), and writes
+///   the winning top-`n` candidates into `out_top_n[0..n]`!
+pub fn sample_n_candidates_seeded_into(
+    logits: [f32],
+    params: ValidatedSamplingParams,
+    prior_cum_logprobs: [f64],
+    base_seed: u64,
+    mut det_logits: [f32],
+    mut xtc_logits: [f32],
+    mut logprobs_f64: [f64],
+    mut cand_ids: [i32],
+    mut cand_probs: [f64],
+    mut out_top_n: [SampledCandidate],
+) -> u32 {
+    let v_len = logits.len()
+    if v_len == 0u64 || out_top_n.is_empty() || det_logits.len() < v_len || logprobs_f64.len() < v_len {
+        return 0u32
+    }
+    let eff_n_raw = if params.n == 0u32 { 1u32 } else if params.n > MAX_CANDIDATE_COUNT_N { MAX_CANDIDATE_COUNT_N } else { params.n }
+    let eff_n = if eff_n_raw.to_u64() <= out_top_n.len() { eff_n_raw } else { out_top_n.len().to_u32() }
+    let raw_bo = if params.best_of < eff_n { eff_n } else { params.best_of }
+    let eff_bo = if raw_bo > MAX_BEST_OF_CANDIDATES { MAX_BEST_OF_CANDIDATES } else { raw_bo }
+
+    let has_lps = compute_log_softmax_f64(logits, mut logprobs_f64)
+
+    // Copy `logits` into `det_logits` (masking any excess scratch tail to `-Inf`) and run deterministic filters once!
+    let cp: u64 = 0u64
+    while cp < v_len {
+        det_logits[cp] = logits[cp]
+        cp += 1u64
+    }
+    while cp < det_logits.len() {
+        det_logits[cp] = std.f32.NEG_INFINITY
+        cp += 1u64
+    }
+
+    let is_greedy = params.greedy || params.temperature <= 0.0f32 || params.top_k == 1i32
+    let greedy_tok: i32 = 0i32
+    if is_greedy {
+        let max_x: f32 = std.f32.NEG_INFINITY
+        let found = false
+        let i: u64 = 0u64
+        while i < v_len {
+            let x = det_logits[i]
+            if x == std.f32.INFINITY {
+                greedy_tok = i.to_i32()
+                found = true
+                break
+            }
+            if std.f32.is_finite(x) && (!found || x > max_x) {
+                max_x = x
+                greedy_tok = i.to_i32()
+                found = true
+            }
+            i += 1u64
+        }
+    } else {
+        apply_temperature_in_place(mut det_logits, params.temperature)
+        if params.top_k > 0i32 {
+            let _ = apply_top_k_in_place(mut det_logits, params.top_k, mut cand_ids, mut cand_probs)
+        }
+        if params.tfs_z < 1.0 {
+            let _ = apply_tfs_z(mut det_logits, params.tfs_z, mut cand_ids, mut cand_probs)
+        }
+        if params.typical_p < 1.0 {
+            let _ = apply_typical_p(mut det_logits, params.typical_p, mut cand_ids, mut cand_probs)
+        }
+        if params.top_p < 1.0 {
+            let _ = apply_top_p_in_place(mut det_logits, params.top_p, mut cand_ids, mut cand_probs)
+        }
+        if params.min_p > 0.0 {
+            let _ = apply_min_p_in_place(mut det_logits, params.min_p)
+        }
+    }
+
+    let zero_cand = SampledCandidate {
+        candidate_index: 0u32,
+        token_id: 0i32,
+        token_logprob: CLAMPED_NONFINITE_LOGPROB_FLOOR,
+        cumulative_logprob: CLAMPED_NONFINITE_LOGPROB_FLOOR,
+        rng_state: 0u64,
+    }
+    let pool: [SampledCandidate; 64] = [zero_cand; 64]
+    let xtc_active = !is_greedy && params.xtc_probability > 0.0 && xtc_logits.len() >= v_len
+    let seed_anchor = params.seed ?? base_seed
+
+    let c: u32 = 0u32
+    while c < eff_bo {
+        let cu = c.to_u64()
+        let sub_rng = derive_candidate_substream(seed_anchor, c)
+        let tok: i32 = if is_greedy {
+            greedy_tok
+        } else if xtc_active {
+            let m: u64 = 0u64
+            while m < v_len {
+                xtc_logits[m] = det_logits[m]
+                m += 1u64
+            }
+            while m < xtc_logits.len() {
+                xtc_logits[m] = std.f32.NEG_INFINITY
+                m += 1u64
+            }
+            let _ = apply_xtc(mut xtc_logits, params.xtc_probability, params.xtc_threshold, mut sub_rng)
+            sample_from_filtered_logits_seeded(xtc_logits, mut sub_rng)
+        } else {
+            sample_from_filtered_logits_seeded(det_logits, mut sub_rng)
+        }
+
+        let tok_lp = if has_lps && tok >= 0i32 && tok.to_u64() < v_len {
+            logprobs_f64[tok.to_u64()]
+        } else {
+            CLAMPED_NONFINITE_LOGPROB_FLOOR
+        }
+        let prior_lp = if cu < prior_cum_logprobs.len() && std.f64.is_finite(prior_cum_logprobs[cu]) {
+            prior_cum_logprobs[cu]
+        } else {
+            0.0
+        }
+        pool[cu] = SampledCandidate {
+            candidate_index: c,
+            token_id: tok,
+            token_logprob: tok_lp,
+            cumulative_logprob: prior_lp + tok_lp,
+            rng_state: sub_rng.state,
+        }
+        c += 1u32
+    }
+
+    // In-place insertion sort on stack `pool[0..eff_bo]` (`eff_bo <= 64`) in descending `cumulative_logprob` order!
+    let si: u64 = 1u64
+    let bo_u64 = eff_bo.to_u64()
+    while si < bo_u64 {
+        let item = pool[si]
+        let sj = si
+        while sj > 0u64 && candidate_ranks_after(pool[sj - 1u64], item) {
+            pool[sj] = pool[sj - 1u64]
+            sj -= 1u64
+        }
+        pool[sj] = item
+        si += 1u64
+    }
+
+    let w: u64 = 0u64
+    while w < eff_n.to_u64() {
+        out_top_n[w] = pool[w]
+        w += 1u64
+    }
+    eff_n
+}
+
+/// Sample `best_of` (`>= n`) seeded candidates and return the top `n` (`1..=32`) ranked descending
+/// by cumulative `f64` log-probability.
+pub fn sample_n_candidates_seeded(
+    logits: [f32],
+    params: ValidatedSamplingParams,
+    prior_cum_logprobs: [f64],
+    base_seed: u64,
+) -> Vec<SampledCandidate> {
+    let v_len = logits.len()
+    if v_len == 0u64 {
+        return []
+    }
+    let eff_n = if params.n == 0u32 { 1u32 } else if params.n > MAX_CANDIDATE_COUNT_N { MAX_CANDIDATE_COUNT_N } else { params.n }
+    let det_logits: Vec<f32> = Vec.filled(v_len, 0.0f32)
+    let xtc_logits: Vec<f32> = if params.xtc_probability > 0.0 { Vec.filled(v_len, 0.0f32) } else { [] }
+    let logprobs_f64: Vec<f64> = Vec.filled(v_len, 0.0)
+    let cand_ids: Vec<i32> = Vec.filled(v_len, 0i32)
+    let cand_probs: Vec<f64> = Vec.filled(v_len, 0.0)
+    let dummy = SampledCandidate {
+        candidate_index: 0u32,
+        token_id: 0i32,
+        token_logprob: 0.0,
+        cumulative_logprob: 0.0,
+        rng_state: 0u64,
+    }
+    let out: Vec<SampledCandidate> = Vec.filled(eff_n.to_u64(), dummy)
+    let got = sample_n_candidates_seeded_into(
+        logits,
+        params,
+        prior_cum_logprobs,
+        base_seed,
+        mut det_logits,
+        mut xtc_logits,
+        mut logprobs_f64,
+        mut cand_ids,
+        mut cand_probs,
+        mut out,
+    )
+    out.slice(0u64, got.to_u64())
+}
+
+/// Zero-allocation sequence-level `best_of -> top n` selector (`@budget(0, 0)`!):
+/// Ranks completed multi-token candidate rollouts `0..cum_logprobs.len()` (up to `64`) by exact
+/// cumulative `f64` log-probability descending (ties broken by smaller rollout index) and writes
+/// the winning top-`n` rollout indices into `out_indices[0..kept]`.
+@inline
+pub fn select_best_of_n_sequences_into(
+    cum_logprobs: [f64],
+    n: u32,
+    mut out_indices: [u32],
+) -> u32 {
+    if cum_logprobs.is_empty() || n == 0u32 || out_indices.is_empty() {
+        return 0u32
+    }
+    let bo = if cum_logprobs.len() <= 64u64 { cum_logprobs.len() } else { 64u64 }
+    let idx_buf: [u32; 64] = [0u32; 64]
+    let lp_buf: [f64; 64] = [std.f64.NEG_INFINITY; 64]
+    let i: u64 = 0u64
+    while i < bo {
+        idx_buf[i] = i.to_u32()
+        let v = cum_logprobs[i]
+        lp_buf[i] = if std.f64.is_nan(v) { std.f64.NEG_INFINITY } else { v }
+        i += 1u64
+    }
+
+    let a: u64 = 1u64
+    while a < bo {
+        let cur_lp = lp_buf[a]
+        let cur_id = idx_buf[a]
+        let b = a
+        while b > 0u64 && (lp_buf[b - 1u64] < cur_lp || (lp_buf[b - 1u64] == cur_lp && idx_buf[b - 1u64] > cur_id)) {
+            lp_buf[b] = lp_buf[b - 1u64]
+            idx_buf[b] = idx_buf[b - 1u64]
+            b -= 1u64
+        }
+        lp_buf[b] = cur_lp
+        idx_buf[b] = cur_id
+        a += 1u64
+    }
+
+    let cap = if n.to_u64() < bo { n.to_u64() } else { bo }
+    let take = if cap < out_indices.len() { cap } else { out_indices.len() }
+    let w: u64 = 0u64
+    while w < take {
+        out_indices[w] = idx_buf[w]
+        w += 1u64
+    }
+    take.to_u32()
+}
+
+/// Optional explicit sampling fields supplied on an incoming HTTP request.
+/// Used as Tier-1 (highest precedence) in `Explicit HTTP Request Param > Model generation_config.json > Server CLI Default`.
+pub struct ExplicitSamplingOverrides {
+    pub temperature: Option<f64> = .None,
+    pub top_p: Option<f64> = .None,
+    pub min_p: Option<f64> = .None,
+    pub top_k: Option<i32> = .None,
+    pub typical_p: Option<f64> = .None,
+    pub tfs_z: Option<f64> = .None,
+    pub xtc_probability: Option<f64> = .None,
+    pub xtc_threshold: Option<f64> = .None,
+    pub presence_penalty: Option<f64> = .None,
+    pub frequency_penalty: Option<f64> = .None,
+    pub repetition_penalty: Option<f64> = .None,
+    pub repetition_penalty_prompt: Option<bool> = .None,
+    pub dry_multiplier: Option<f64> = .None,
+    pub dry_base: Option<f64> = .None,
+    pub dry_allowed_length: Option<u32> = .None,
+    pub dry_penalty_last_n: Option<i32> = .None,
+    pub dry_sequence_breakers: Option<Vec<i32>> = .None,
+    pub top_logprobs: Option<u32> = .None,
+    pub n: Option<u32> = .None,
+    pub best_of: Option<u32> = .None,
+    pub max_tokens: Option<u32> = .None,
+    pub max_completion_tokens: Option<u32> = .None,
+    pub seed: Option<u64> = .None,
+    pub logit_bias: Option<Vec<LogitBiasEntry>> = .None,
+}
+
+pub fn ExplicitSamplingOverrides.none() -> ExplicitSamplingOverrides {
+    ExplicitSamplingOverrides {}
+}
+
+priv fn cursor_opt_nonnull_f64(cur: std.json.Cursor, key: str) -> Option<f64> fails { std.json.Bad } {
+    let .Some(fc) = cur.opt_field(key)? else { return .None }
+    if fc.kind()? == .Null {
+        return .None
+    }
+    .Some(fc.as_f64()?)
+}
+
+priv fn cursor_opt_nonnull_i32(cur: std.json.Cursor, key: str) -> Result<Option<i32>, str> fails { std.json.Bad } {
+    let .Some(fc) = cur.opt_field(key)? else { return .Ok(.None) }
+    if fc.kind()? == .Null {
+        return .Ok(.None)
+    }
+    let v = fc.as_i64()?
+    if v < -2147483648i64 || v > 2147483647i64 {
+        return .Err("integer out of i32 range")
+    }
+    .Ok(.Some(v.to_i32()))
+}
+
+priv fn cursor_opt_nonnull_u32(cur: std.json.Cursor, key: str) -> Result<Option<u32>, str> fails { std.json.Bad } {
+    let .Some(fc) = cur.opt_field(key)? else { return .Ok(.None) }
+    if fc.kind()? == .Null {
+        return .Ok(.None)
+    }
+    let v = fc.as_i64()?
+    if v < 0i64 || v > 4294967295i64 {
+        return .Err("integer out of u32 range")
+    }
+    .Ok(.Some(v.to_u32()))
+}
+
+priv fn cursor_opt_nonnull_u64(cur: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad } {
+    let .Some(fc) = cur.opt_field(key)? else { return .None }
+    if fc.kind()? == .Null {
+        return .None
+    }
+    .Some(fc.as_u64()?)
+}
+
+priv fn cursor_opt_nonnull_bool(cur: std.json.Cursor, key: str) -> Option<bool> fails { std.json.Bad } {
+    let .Some(fc) = cur.opt_field(key)? else { return .None }
+    if fc.kind()? == .Null {
+        return .None
+    }
+    .Some(fc.as_bool()?)
+}
+
+/// Parse explicit HTTP request sampling fields from raw request JSON bytes (omitted or `null` keys stay `.None`!).
+pub fn ExplicitSamplingOverrides.from_request_json(raw: [u8]) -> Result<ExplicitSamplingOverrides, str> {
+    try {
+        let cur = std.json.Cursor.new(raw)
+        if cur.kind()? != .Object {
+            return .Err("request body must be a JSON object")
+        }
+        let breakers_opt: Option<Vec<i32>> = match cur.opt_field("dry_sequence_breakers")? {
+            .Some(bc) => {
+                if bc.kind()? == .Null {
+                    .None
+                } else {
+                    let arr = bc
+                    let out_b: Vec<i32> = []
+                    while true {
+                        let .Some(ec) = arr.next_elem()? else { break }
+                        let iv = ec.as_i64()?
+                        if iv < -2147483648i64 || iv > 2147483647i64 {
+                            return .Err("dry_sequence_breakers entry out of i32 range")
+                        }
+                        out_b.push(iv.to_i32())
+                    }
+                    .Some(out_b)
+                }
+            },
+            .None => .None,
+        }
+        let bias_opt: Option<Vec<LogitBiasEntry>> = match cur.opt_field("logit_bias")? {
+            .Some(lc) => {
+                if lc.kind()? == .Null {
+                    .None
+                } else {
+                    let obj = lc
+                    let entries: Vec<LogitBiasEntry> = []
+                    while true {
+                        let .Some(fld) = obj.next_field()? else { break }
+                        let key_str = std.text.from_utf8_slice(fld.key_raw) catch {
+                            std.Malformed { .. } => { return .Err("invalid UTF-8 key in logit_bias") },
+                        }
+                        let tid = std.num.parse_i64(key_str) catch {
+                            std.Malformed { .. } => { return .Err("invalid logit_bias token id key") },
+                            std.Overflow { .. } => { return .Err("logit_bias token id key overflow") },
+                        }
+                        let bval = fld.value.as_f64()?
+                        entries.push(LogitBiasEntry { token_id: tid, bias: bval })
+                    }
+                    .Some(entries)
+                }
+            },
+            .None => .None,
+        }
+        let .Ok(tk_opt) = cursor_opt_nonnull_i32(cur, "top_k")? else { return .Err("top_k out of i32 range") }
+        let .Ok(dal_opt) = cursor_opt_nonnull_u32(cur, "dry_allowed_length")? else { return .Err("dry_allowed_length out of u32 range") }
+        let .Ok(dln_opt) = cursor_opt_nonnull_i32(cur, "dry_penalty_last_n")? else { return .Err("dry_penalty_last_n out of i32 range") }
+        let .Ok(tlp_opt) = cursor_opt_nonnull_u32(cur, "top_logprobs")? else { return .Err("top_logprobs out of u32 range") }
+        let .Ok(n_opt) = cursor_opt_nonnull_u32(cur, "n")? else { return .Err("n out of u32 range") }
+        let .Ok(bo_opt) = cursor_opt_nonnull_u32(cur, "best_of")? else { return .Err("best_of out of u32 range") }
+        let .Ok(mt_opt) = cursor_opt_nonnull_u32(cur, "max_tokens")? else { return .Err("max_tokens out of u32 range") }
+        let .Ok(mct_opt) = cursor_opt_nonnull_u32(cur, "max_completion_tokens")? else { return .Err("max_completion_tokens out of u32 range") }
+
+        .Ok(ExplicitSamplingOverrides {
+            temperature: cursor_opt_nonnull_f64(cur, "temperature")?,
+            top_p: cursor_opt_nonnull_f64(cur, "top_p")?,
+            min_p: cursor_opt_nonnull_f64(cur, "min_p")?,
+            top_k: tk_opt,
+            typical_p: cursor_opt_nonnull_f64(cur, "typical_p")?,
+            tfs_z: cursor_opt_nonnull_f64(cur, "tfs_z")?,
+            xtc_probability: cursor_opt_nonnull_f64(cur, "xtc_probability")?,
+            xtc_threshold: cursor_opt_nonnull_f64(cur, "xtc_threshold")?,
+            presence_penalty: cursor_opt_nonnull_f64(cur, "presence_penalty")?,
+            frequency_penalty: cursor_opt_nonnull_f64(cur, "frequency_penalty")?,
+            repetition_penalty: cursor_opt_nonnull_f64(cur, "repetition_penalty")?,
+            repetition_penalty_prompt: cursor_opt_nonnull_bool(cur, "repetition_penalty_prompt")?,
+            dry_multiplier: cursor_opt_nonnull_f64(cur, "dry_multiplier")?,
+            dry_base: cursor_opt_nonnull_f64(cur, "dry_base")?,
+            dry_allowed_length: dal_opt,
+            dry_penalty_last_n: dln_opt,
+            dry_sequence_breakers: breakers_opt,
+            top_logprobs: tlp_opt,
+            n: n_opt,
+            best_of: bo_opt,
+            max_tokens: mt_opt,
+            max_completion_tokens: mct_opt,
+            seed: cursor_opt_nonnull_u64(cur, "seed")?,
+            logit_bias: bias_opt,
+        })
+    } catch {
+        std.json.Bad { at, .. } => .Err("invalid JSON at byte ${std.text.show(at)}"),
+    }
+}
+
+/// Model-bundle `generation_config.json` sampling defaults (Tier 2 in the authoritative precedence chain:
+/// `Explicit HTTP Request Param > Model generation_config.json > Server CLI Default`!).
+pub struct BundleSamplingDefaults {
+    pub do_sample: Option<bool> = .None,
+    pub temperature: Option<f64> = .None,
+    pub top_p: Option<f64> = .None,
+    pub min_p: Option<f64> = .None,
+    pub top_k: Option<i32> = .None,
+    pub typical_p: Option<f64> = .None,
+    pub tfs_z: Option<f64> = .None,
+    pub xtc_probability: Option<f64> = .None,
+    pub xtc_threshold: Option<f64> = .None,
+    pub repetition_penalty: Option<f64> = .None,
+    pub presence_penalty: Option<f64> = .None,
+    pub frequency_penalty: Option<f64> = .None,
+    pub dry_multiplier: Option<f64> = .None,
+    pub dry_base: Option<f64> = .None,
+    pub dry_allowed_length: Option<u32> = .None,
+    pub dry_penalty_last_n: Option<i32> = .None,
+    pub max_new_tokens: Option<u32> = .None,
+    pub eos_token_ids: Vec<i32> = [],
+    pub bos_token_id: Option<i32> = .None,
+    pub pad_token_id: Option<i32> = .None,
+}
+
+pub fn BundleSamplingDefaults.empty() -> BundleSamplingDefaults {
+    BundleSamplingDefaults {}
+}
+
+@inline(always)
+priv fn or_opt_u32(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match a {
+        .Some(v) => .Some(v),
+        .None => b,
+    }
+}
+
+@inline(always)
+priv fn or_opt_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match a {
+        .Some(v) => .Some(v),
+        .None => b,
+    }
+}
+
+/// Parse HuggingFace `generation_config.json` bytes into `BundleSamplingDefaults`:
+/// - Supports `"do_sample": false` (maps Tier-2 default decoding to greedy `temperature = 0.0` unless overridden by HTTP request!).
+/// - Supports scalar integer OR integer array `"eos_token_id"` (e.g. `151645` or `[151645, 151643]`).
+/// - Extracts `temperature`, `top_p`, `min_p`, `top_k`, `typical_p`, `tfs_z`, `xtc_*`, `repetition_penalty`,
+///   `presence_penalty`, `frequency_penalty`, `dry_*`, and `max_new_tokens` (falling back to `max_tokens` if set).
+pub fn BundleSamplingDefaults.from_generation_config_json(raw: [u8]) -> Result<BundleSamplingDefaults, str> {
+    try {
+        let cur = std.json.Cursor.new(raw)
+        if cur.kind()? != .Object {
+            return .Err("generation_config.json root must be a JSON object")
+        }
+
+        let eos_ids: Vec<i32> = []
+        if cur.opt_field("eos_token_id")? is .Some(ec) {
+            let ek = ec.kind()?
+            if ek == .Number {
+                let v = ec.as_i64()?
+                if v >= 0i64 && v <= 2147483647i64 {
+                    eos_ids.push(v.to_i32())
+                }
+            } else if ek == .Array {
+                let arr = ec
+                while true {
+                    let .Some(item) = arr.next_elem()? else { break }
+                    if item.kind()? == .Number {
+                        let v = item.as_i64()?
+                        if v >= 0i64 && v <= 2147483647i64 {
+                            eos_ids.push(v.to_i32())
+                        }
+                    }
+                }
+            }
+        }
+
+        let .Ok(mnt_primary) = cursor_opt_nonnull_u32(cur, "max_new_tokens")? else { return .Err("max_new_tokens out of u32 range") }
+        let .Ok(mnt_fallback) = cursor_opt_nonnull_u32(cur, "max_tokens")? else { return .Err("max_tokens out of u32 range") }
+        let mnt = or_opt_u32(mnt_primary, mnt_fallback)
+        let tfs_val = or_opt_f64(cursor_opt_nonnull_f64(cur, "tfs_z")?, cursor_opt_nonnull_f64(cur, "tfs")?)
+        let .Ok(tk_opt) = cursor_opt_nonnull_i32(cur, "top_k")? else { return .Err("top_k out of i32 range") }
+        let .Ok(dal_opt) = cursor_opt_nonnull_u32(cur, "dry_allowed_length")? else { return .Err("dry_allowed_length out of u32 range") }
+        let .Ok(dln_opt) = cursor_opt_nonnull_i32(cur, "dry_penalty_last_n")? else { return .Err("dry_penalty_last_n out of i32 range") }
+        let .Ok(bos_opt) = cursor_opt_nonnull_i32(cur, "bos_token_id")? else { return .Err("bos_token_id out of i32 range") }
+        let .Ok(pad_opt) = cursor_opt_nonnull_i32(cur, "pad_token_id")? else { return .Err("pad_token_id out of i32 range") }
+
+        .Ok(BundleSamplingDefaults {
+            do_sample: cursor_opt_nonnull_bool(cur, "do_sample")?,
+            temperature: cursor_opt_nonnull_f64(cur, "temperature")?,
+            top_p: cursor_opt_nonnull_f64(cur, "top_p")?,
+            min_p: cursor_opt_nonnull_f64(cur, "min_p")?,
+            top_k: tk_opt,
+            typical_p: cursor_opt_nonnull_f64(cur, "typical_p")?,
+            tfs_z: tfs_val,
+            xtc_probability: cursor_opt_nonnull_f64(cur, "xtc_probability")?,
+            xtc_threshold: cursor_opt_nonnull_f64(cur, "xtc_threshold")?,
+            repetition_penalty: cursor_opt_nonnull_f64(cur, "repetition_penalty")?,
+            presence_penalty: cursor_opt_nonnull_f64(cur, "presence_penalty")?,
+            frequency_penalty: cursor_opt_nonnull_f64(cur, "frequency_penalty")?,
+            dry_multiplier: cursor_opt_nonnull_f64(cur, "dry_multiplier")?,
+            dry_base: cursor_opt_nonnull_f64(cur, "dry_base")?,
+            dry_allowed_length: dal_opt,
+            dry_penalty_last_n: dln_opt,
+            max_new_tokens: mnt,
+            eos_token_ids: eos_ids,
+            bos_token_id: bos_opt,
+            pad_token_id: pad_opt,
+        })
+    } catch {
+        std.json.Bad { at, .. } => .Err("invalid JSON at byte ${std.text.show(at)}"),
+    }
+}
+
+/// Authoritative 3-tier sampling parameter precedence resolver:
+/// `Explicit HTTP Request Param > Model generation_config.json (BundleSamplingDefaults) > Server CLI Default`!
+pub fn resolve_sampling_params_precedence(
+    http_req: ExplicitSamplingOverrides,
+    bundle: BundleSamplingDefaults,
+    server_cli_defaults: RawSamplingParams,
+) -> RawSamplingParams {
+    // Temperature: explicit HTTP `temperature` ALWAYS wins (even over `bundle.do_sample == false`!);
+    // else `bundle.do_sample == false` resolves to greedy `0.0`; else `bundle.temperature`; else `server_cli_defaults.temperature`.
+    let resolved_temp: f64 = match http_req.temperature {
+        .Some(ht) => ht,
+        .None => {
+            if bundle.do_sample == .Some(false) {
+                0.0
+            } else {
+                bundle.temperature ?? server_cli_defaults.temperature
+            }
+        },
+    }
+
+    // Output token limit precedence:
+    // `http_req.max_completion_tokens` > `http_req.max_tokens` > `bundle.max_new_tokens` > `server_cli_defaults`.
+    let fallback_mt = or_opt_u32(http_req.max_tokens, or_opt_u32(bundle.max_new_tokens, server_cli_defaults.max_tokens))
+    let (resolved_max_tokens, resolved_max_completion): (Option<u32>, Option<u32>) = match http_req.max_completion_tokens {
+        .Some(mct) => (fallback_mt, .Some(mct)),
+        .None => {
+            match http_req.max_tokens {
+                .Some(mt) => (.Some(mt), .None),
+                .None => {
+                    match bundle.max_new_tokens {
+                        .Some(bmnt) => (.Some(bmnt), .None),
+                        .None => (server_cli_defaults.max_tokens, server_cli_defaults.max_completion_tokens),
+                    }
+                },
+            }
+        },
+    }
+
+    let resolved_bias: Vec<LogitBiasEntry> = match http_req.logit_bias {
+        .Some(hb) => hb.view_of().to_vec(),
+        .None => server_cli_defaults.logit_bias.view_of().to_vec(),
+    }
+    let resolved_breakers: Vec<i32> = match http_req.dry_sequence_breakers {
+        .Some(brks) => brks.view_of().to_vec(),
+        .None => server_cli_defaults.dry_sequence_breakers.view_of().to_vec(),
+    }
+
+    RawSamplingParams {
+        temperature: resolved_temp,
+        top_p: http_req.top_p ?? bundle.top_p ?? server_cli_defaults.top_p,
+        min_p: http_req.min_p ?? bundle.min_p ?? server_cli_defaults.min_p,
+        top_k: http_req.top_k ?? bundle.top_k ?? server_cli_defaults.top_k,
+        presence_penalty: http_req.presence_penalty ?? bundle.presence_penalty ?? server_cli_defaults.presence_penalty,
+        frequency_penalty: http_req.frequency_penalty ?? bundle.frequency_penalty ?? server_cli_defaults.frequency_penalty,
+        repetition_penalty: http_req.repetition_penalty ?? bundle.repetition_penalty ?? server_cli_defaults.repetition_penalty,
+        top_logprobs: http_req.top_logprobs ?? server_cli_defaults.top_logprobs,
+        n: http_req.n ?? server_cli_defaults.n,
+        max_tokens: resolved_max_tokens,
+        max_completion_tokens: resolved_max_completion,
+        seed: match http_req.seed { .Some(s) => .Some(s), .None => server_cli_defaults.seed },
+        logit_bias: resolved_bias,
+        typical_p: http_req.typical_p ?? bundle.typical_p ?? server_cli_defaults.typical_p,
+        tfs_z: http_req.tfs_z ?? bundle.tfs_z ?? server_cli_defaults.tfs_z,
+        xtc_probability: http_req.xtc_probability ?? bundle.xtc_probability ?? server_cli_defaults.xtc_probability,
+        xtc_threshold: http_req.xtc_threshold ?? bundle.xtc_threshold ?? server_cli_defaults.xtc_threshold,
+        repetition_penalty_prompt: http_req.repetition_penalty_prompt ?? server_cli_defaults.repetition_penalty_prompt,
+        dry_multiplier: http_req.dry_multiplier ?? bundle.dry_multiplier ?? server_cli_defaults.dry_multiplier,
+        dry_base: http_req.dry_base ?? bundle.dry_base ?? server_cli_defaults.dry_base,
+        dry_allowed_length: http_req.dry_allowed_length ?? bundle.dry_allowed_length ?? server_cli_defaults.dry_allowed_length,
+        dry_penalty_last_n: http_req.dry_penalty_last_n ?? bundle.dry_penalty_last_n ?? server_cli_defaults.dry_penalty_last_n,
+        dry_sequence_breakers: resolved_breakers,
+        best_of: match http_req.best_of { .Some(bo) => .Some(bo), .None => server_cli_defaults.best_of },
+    }
+}
+
+/// Method convenience alias on `BundleSamplingDefaults` resolving `http_req > bundle > server_cli_defaults`.
+@inline
+pub fn BundleSamplingDefaults.resolve(
+    bundle: BundleSamplingDefaults,
+    http_req: ExplicitSamplingOverrides,
+    server_cli_defaults: RawSamplingParams,
+) -> RawSamplingParams {
+    resolve_sampling_params_precedence(http_req, bundle, server_cli_defaults)
 }
