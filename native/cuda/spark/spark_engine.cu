@@ -13204,7 +13204,7 @@ extern "C" int32_t be_engine_generate(
         (e->frontier_kind == 7u && e->mistral5_rt && e->mistral5_rt->has_native_spec()) ||
         (e->frontier_kind == 8u && e->inkling2_rt && e->inkling2_rt->has_native_spec()))) {
         // These native calls bypass forward_causal_internal's position update.
-        if (e->frontier_kind != 1u) e->slot_recurrent_pos[0] = 0u;
+        e->slot_recurrent_pos[0] = 0u;
         // Mistral 5 and Inkling-2 have read an accepted guess that ends the reply; the count of words doesn't show it.
         bool end_word_read = false;
         if (e->frontier_kind == 1u && e->qwen4_rt) {
@@ -13214,7 +13214,8 @@ extern "C" int32_t be_engine_generate(
                 int32_t emitted[2] = {0, 0};
                 uint32_t n_emit = 0u;
                 bool accepted = false;
-                if (!e->qwen4_rt->generate_mtp_spec(e, next_tok, pos, emitted, n_emit, accepted)) {
+                if (!e->qwen4_rt->generate_mtp_spec(e, next_tok, pos, emitted, n_emit, accepted,
+                                                    eos_token_id, max_new_tokens - gen)) {
                     return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
                 }
                 if (!check_roce_synced(e, "qwen4_mtp_sync")) return BE_ERR_COMM_FAILED;
@@ -13575,7 +13576,7 @@ extern "C" int32_t be_engine_generate(
                 }
             }
         }
-        if (e->frontier_kind != 1u && !end_word_read && pos == prompt_len + gen - 1u) {
+        if (!end_word_read && pos == prompt_len + gen - 1u) {
             e->slot_recurrent_pos[0] = pos;
         }
     } else if (enable_ngram_spec && e->frontier_kind == 0u && rec_spec_ok) {
@@ -14666,7 +14667,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
             *out_count = count;
             e->slot_recurrent_pos[0] = pos + count;
         };
-        if (e->frontier_kind != 1u) e->slot_recurrent_pos[0] = 0u;
+        e->slot_recurrent_pos[0] = 0u;
         if (!e->step_frontier_checked) {
             if (!prepare_frontier_rollback(e, &e->step_frontier_ok)) return BE_ERR_COMM_FAILED;
             e->step_frontier_checked = true;
@@ -14675,7 +14676,8 @@ extern "C" int32_t be_engine_decode_step_greedy(
             int32_t emitted[2] = { 0, 0 };
             uint32_t n_emit = 0u;
             bool accepted = false;
-            if (!e->qwen4_rt->generate_mtp_spec(e, cur_token, pos, emitted, n_emit, accepted)) {
+            if (!e->qwen4_rt->generate_mtp_spec(e, cur_token, pos, emitted, n_emit, accepted,
+                                                BE_EOS_FROM_CONFIG)) {
                 return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
             }
             if (!check_roce_synced(e, "qwen4_step_sync")) return BE_ERR_COMM_FAILED;
@@ -14685,7 +14687,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
                     out_tokens[k] = emitted[k];
                     e->step_history.push_back(emitted[k]);
                 }
-                *out_count = n_emit;
+                commit_rows(n_emit);
                 if (out_drafted) *out_drafted = 1u;
                 if (out_accepted) *out_accepted = accepted ? 1u : 0u;
                 return BE_OK;

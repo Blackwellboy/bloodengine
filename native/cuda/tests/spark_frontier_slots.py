@@ -32,7 +32,8 @@ def stateful(source):
                               "bool has_native_spec() const { return true; }")
     runtime = runtime.replace("template <class... A> bool generate_mtp_spec(A&&...) { return false; }", r"""
     template<class E> bool generate_mtp_spec(E* e, int32_t tok, unsigned pos,
-                                            int32_t* out, unsigned& n, bool& accepted) {
+                                            int32_t* out, unsigned& n, bool& accepted,
+                                            int32_t = -1, unsigned = 2u) {
         forward_rows(e, &tok, nullptr, 1, pos, nullptr, true);
         out[0] = e->d_argmax[0];
         n = 1;

@@ -433,6 +433,30 @@ static void test_temperature_handoff_and_recurrent_safety() {
 }
 
 static void test_early_stop_prefix_ssd_and_spec_off() {
+    // A Qwen4 session has one live recurrent state. With one output left
+    // the save position must agree with the last row consumed by the engine.
+    {
+        be_engine_v2_t *eng = make_engine("qwen4_moe", 4096u, BE_SPEC_MODE_MTP);
+        g_mock.script_drafted = g_mock.script_accepted = 1u;
+        std::vector<int32_t> prompt(143u, 7);
+        int32_t first = -1, out[2]{};
+        be_session_step_out_v2_t st{};
+        assert(be_engine_v2_prefill_ids(eng, 49u, prompt.data(), 143u, &first, nullptr) == BE_OK);
+        assert(be_engine_v2_decode_next(eng, 49u, first, 0.0f, 1.0f, 0u, 1ULL, out, 2u, &st) == BE_OK);
+        assert(st.emitted_count == 2u);
+        prompt.insert(prompt.end(), {first, out[0], out[1]});
+        assert(be_engine_v2_decode_next(eng, 49u, out[1], 0.0f, 1.0f, 0u, 1ULL, out, 1u, &st) == BE_OK);
+        assert(st.emitted_count == 1u);
+        prompt.push_back(out[0]); // Last prediction has not been consumed.
+        for (uint32_t len : {147u, 143u, 145u}) {
+            assert(be_engine_v2_save_prefix_tokens_ssd(eng, 49u, prompt.data(), len, "q4-final", &st) == BE_ERR_INVALID_ARG);
+            assert(st.status_code == BE_ERR_INVALID_ARG);
+        }
+        assert(be_engine_v2_save_prefix_tokens_ssd(eng, 49u, prompt.data(), 146u, "q4-final", &st) == BE_OK);
+        assert(be_engine_v2_save_prefix_ssd(eng, 49u, "q4-final", &st) == BE_OK);
+        assert(g_mock.last_save_seq_len == 146u && g_mock.last_decode_max_burst == 1u);
+        be_engine_v2_destroy(eng);
+    }
     /* 1. Early stop (kv_pos > emitted_pos) saves at emitted_pos, then restores exact & partial hits cleanly */
     {
         be_engine_v2_t *eng = make_engine("muse_glimmer", 8192u, BE_SPEC_MODE_DFLASH2);
