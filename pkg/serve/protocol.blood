@@ -1268,11 +1268,14 @@ pub fn validate_declared_reasoning_effort(
         .Some(r) => std.text.ascii_lower_str(r.trim()),
         .None => std.text.ascii_lower_str(bundle.default_level.trim()),
     }
-    if raw == "none" && !bundle.allows_none {
-        return .Err(.InvalidRequest {
-            param: "reasoning_effort",
-            message: "reasoning_effort=\"none\" is not supported by this model bundle",
-        })
+    if raw == "none" {
+        if !bundle.allows_none {
+            return .Err(.InvalidRequest {
+                param: "reasoning_effort",
+                message: "reasoning_effort=\"none\" is not supported by this model bundle",
+            })
+        }
+        return .Ok(.None)
     }
     let allowed = for lvl in bundle.supported_levels {
         if std.text.eq_ignore_ascii_case(lvl, raw) {

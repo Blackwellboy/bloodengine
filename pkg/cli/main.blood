@@ -994,6 +994,119 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
     0u8
 }
 
+priv fn run_serve_command(args: Vec<str>) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Net,
+    bloodengine.metal.MetalSys,
+} fails { std.sys.IoError } {
+    let host = "127.0.0.1"
+    let port: u16 = 8080u16
+    let model = "bloodengine-default"
+    let api_key = ""
+    let max_ctx: u32 = 32768u32
+    let smoke = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        let has_next = (i + 1u64) < args.len()
+        match a {
+            "--host" => {
+                if has_next { i += 1u64; host = args[i].clone() }
+            },
+            "--port" => {
+                if has_next {
+                    i += 1u64
+                    let p = parse_u32_or(args[i], 8080u32)
+                    port = if p > 65535u32 { 8080u16 } else { p.to_u16() }
+                }
+            },
+            "--model" => {
+                if has_next { i += 1u64; model = args[i].clone() }
+            },
+            "--api-key" => {
+                if has_next { i += 1u64; api_key = args[i].clone() }
+            },
+            "--max-context" | "--max-seq" => {
+                if has_next { i += 1u64; max_ctx = parse_u32_or(args[i], 32768u32) }
+            },
+            "--smoke" => {
+                smoke = true
+            },
+            _ => {},
+        }
+        i += 1u64
+    }
+
+    let m = bloodengine.metal.probe_device()
+    let backend_name = if m.available { m.name.clone() } else { "CPU/ControlPlane" }
+    let state = bloodengine.serve.HttpServerState.new(bloodengine.serve.HttpServerConfig {
+        host: host.clone(),
+        port: if smoke { 0u16 } else { port },
+        api_key: api_key,
+        allowed_origins: [],
+        allow_non_loopback: false,
+        model_id: model.clone(),
+        max_context: max_ctx,
+        has_embedder: true,
+        has_reranker: true,
+        metal_backend_name: backend_name,
+        kv_precision: "Q8_0",
+    })
+
+    if smoke {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let bound_port = std.sys.Net.local_port(listener) catch {
+            e => { std.sys.Net.close_quiet(move listener); fail e }
+        }
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(bound_port), .None) catch {
+            e => { std.sys.Net.close_quiet(move listener); fail e }
+        }
+        let req_wire: [u8] = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        std.sys.Net.send(client, req_wire) catch {
+            e => {
+                std.sys.Net.close_quiet(move client)
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+        let peer = std.sys.Net.accept(listener) catch {
+            e => {
+                std.sys.Net.close_quiet(move client)
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+        bloodengine.serve.serve_single_tcp_connection(move peer, mut state, true) catch {
+            e => {
+                std.sys.Net.close_quiet(move client)
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+        let resp_buf = std.bytes.Bytes.with_capacity(2048u64)
+        let _ = std.sys.Net.recv(client, mut resp_buf) catch {
+            e => {
+                std.sys.Net.close_quiet(move client)
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+        std.sys.Net.close_quiet(move client)
+        std.sys.Net.close_quiet(move listener)
+        let wire_txt = std.text.from_utf8_lossy(resp_buf.view_of())
+        if !wire_txt.starts_with("HTTP/1.1 200 OK") || !wire_txt.contains("\"status\":\"ok\"") {
+            write_line("FAIL serve --smoke: unexpected loopback /health response")?
+            return 1u8
+        }
+        write_line("PASS serve --smoke: live loopback TCP HTTP/1.1+SSE 5-door server OK (port=${bound_port}, model=${model})")?
+        return 0u8
+    }
+
+    write_line("BloodEngine 5-Door HTTP/1.1+SSE Server listening on http://${host}:${port} (model=${model})")?
+    let _ = bloodengine.serve.run_http_server_loop(mut state, 0u64)?
+    0u8
+}
+
 priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("bloodengine — Native LLM inference engine written in Blood")?
     write_line("")?
@@ -1001,6 +1114,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("  bloodengine discover                      Probe Metal (+ mlx-c), CUDA Spark (GB10), and all Blackwell GPUs")?
     write_line("  bloodengine roofline                      Print hardware-first physical rooflines for all 3 engines")?
     write_line("  bloodengine selftest                      Run live unaligned GPU quant/INT8-KV/RoPE/MoE parity suite")?
+    write_line("  bloodengine serve [--port 8080] [--smoke] Start 5-door HTTP/1.1+SSE server (OpenAI/Responses/Anthropic/Ollama)")?
     write_line("  bloodengine run --model <path> [flags]    Run native end-to-end GPU inference (standardized docs/CLI-FLAGS.md)")?
     write_line("  bloodengine inspect <file>                Inspect safetensors, GGUF, or config.json (KV + sharding plan)")?
     write_line("  bloodengine plan <config.json>            Print KV cache, sharding, and SpecDec plan for a model config")?
@@ -1060,6 +1174,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 0u8
             },
             "selftest" => run_selftest()?,
+            "serve" => run_serve_command(args)?,
             "run" => run_native_generate(args)?,
             "inspect" | "plan" => {
                 if args.len() < 2 {

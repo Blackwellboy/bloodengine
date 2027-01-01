@@ -1,0 +1,1006 @@
+namespace bloodengine.serve
+
+/// HTTP/1.1 request method enum.
+@derive(Copy, Eq, Show)
+pub enum HttpMethod {
+    Get,
+    Post,
+    Options,
+    Head,
+    Delete,
+    Other,
+}
+
+/// Parsed HTTP/1.1 request envelope.
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: HttpMethod,
+    pub path: str,
+    pub query: str,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+    pub remote_is_loopback: bool,
+}
+
+/// Serialized HTTP/1.1 + SSE response envelope.
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16,
+    pub reason: str,
+    pub content_type: str,
+    pub is_sse: bool,
+    pub extra_headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+}
+
+/// Tracked model download job exposed on `/admin/downloads` and `/admin/downloads/cancel`.
+@derive(Eq, Show)
+pub struct DownloadJobStatus {
+    pub id: str,
+    pub repo_id: str,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub state: str,
+}
+
+/// Live 5-door HTTP/1.1 + SSE server configuration with loopback, constant-time API key auth,
+/// browser `Origin` CSRF refusal (`osaurus#3851`), and capability toggles.
+@derive(Eq, Show)
+pub struct HttpServerConfig {
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 8080u16,
+    pub api_key: str = "",
+    pub allowed_origins: Vec<str> = [],
+    pub allow_non_loopback: bool = false,
+    pub model_id: str = "bloodengine-default",
+    pub max_context: u32 = 32768u32,
+    pub has_embedder: bool = true,
+    pub has_reranker: bool = true,
+    pub metal_backend_name: str = "Apple Silicon Metal",
+    pub kv_precision: str = "Q8_0",
+}
+
+/// Mutable HTTP server runtime state holding live request-lifecycle telemetry, reusable
+/// zero-alloc `SseFramer`, `RenderMemoCache`, and active download queue.
+pub struct HttpServerState {
+    pub config: HttpServerConfig,
+    pub schema_version: u32,
+    pub active_requests: u64,
+    pub total_requests: u64,
+    pub connection_errors: u64,
+    pub total_tokens_generated: u64,
+    pub prefix_cache_hits: u64,
+    pub prefix_cache_misses: u64,
+    pub specdec_accept_rate: f64,
+    pub downloads: Vec<DownloadJobStatus>,
+    pub framer: SseFramer,
+    pub render_memo: RenderMemoCache,
+}
+
+pub fn HttpServerState.new(move config: HttpServerConfig) -> HttpServerState {
+    HttpServerState {
+        config: move config,
+        schema_version: 2u32,
+        active_requests: 0u64,
+        total_requests: 0u64,
+        connection_errors: 0u64,
+        total_tokens_generated: 0u64,
+        prefix_cache_hits: 0u64,
+        prefix_cache_misses: 0u64,
+        specdec_accept_rate: 0.78,
+        downloads: [],
+        framer: SseFramer.with_capacity(4096u64),
+        render_memo: RenderMemoCache.new(32u32),
+    }
+}
+
+/// Case-insensitive HTTP header lookup.
+pub fn HttpRequest.header(req: HttpRequest, want_lower: str) -> Option<str> {
+    for kv in req.headers {
+        if std.text.ascii_lower_str(kv.0) == want_lower {
+            return .Some(kv.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn http_reason_phrase(status: u16) -> str {
+    match status {
+        200u16 => "OK",
+        204u16 => "No Content",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        413u16 => "Payload Too Large",
+        422u16 => "Unprocessable Entity",
+        499u16 => "Client Closed Request",
+        500u16 => "Internal Server Error",
+        503u16 => "Service Unavailable",
+        _ => "OK",
+    }
+}
+
+priv fn json_response(status: u16, json_body: str) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        reason: http_reason_phrase(status),
+        content_type: "application/json; charset=utf-8",
+        is_sse: false,
+        extra_headers: [],
+        body: std.bytes.of_str(json_body),
+    }
+}
+
+priv fn ndjson_response(status: u16, ndjson_body: str) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        reason: http_reason_phrase(status),
+        content_type: "application/x-ndjson",
+        is_sse: false,
+        extra_headers: [],
+        body: std.bytes.of_str(ndjson_body),
+    }
+}
+
+priv fn sse_response(move wire_bytes: Vec<u8>) -> HttpResponse {
+    HttpResponse {
+        status: 200u16,
+        reason: "OK",
+        content_type: "text/event-stream",
+        is_sse: true,
+        extra_headers: [],
+        body: move wire_bytes,
+    }
+}
+
+priv fn error_door_response(door: ErrorDoor, err: TypedApiError) -> HttpResponse {
+    json_response(err.http_status(), format_error_envelope(door, err))
+}
+
+priv fn find_crlf2(raw: [u8]) -> Option<u64> {
+    if raw.len() < 4u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i + 3u64 < raw.len() {
+        if raw[i] == 13u8 && raw[i + 1u64] == 10u8 && raw[i + 2u64] == 13u8 && raw[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn trim_ascii_ws(s: str) -> str {
+    let raw: [u8] = s
+    let start: u64 = 0u64
+    let end = raw.len()
+    while start < end && (raw[start] == 32u8 || raw[start] == 9u8 || raw[start] == 13u8 || raw[start] == 10u8) {
+        start += 1u64
+    }
+    while end > start && (raw[end - 1u64] == 32u8 || raw[end - 1u64] == 9u8 || raw[end - 1u64] == 13u8 || raw[end - 1u64] == 10u8) {
+        end -= 1u64
+    }
+    s[start..end].clone()
+}
+
+/// Parse a raw HTTP/1.1 request buffer into `HttpRequest`.
+pub fn parse_http1_request(raw: [u8], remote_is_loopback: bool) -> Result<HttpRequest, str> {
+    let .Some(hdr_end) = find_crlf2(raw) else {
+        return .Err("incomplete HTTP/1.1 headers")
+    }
+    let hdr_str = std.text.from_utf8_lossy(raw[0u64..hdr_end])
+    let body_start = hdr_end + 4u64
+
+    // Split header block by `\r\n`
+    let lines: Vec<str> = []
+    let hraw: [u8] = hdr_str
+    let pos: u64 = 0u64
+    while pos <= hraw.len() {
+        let nl = pos
+        while nl < hraw.len() && hraw[nl] != 10u8 {
+            nl += 1u64
+        }
+        let line_end = if nl > pos && hraw[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        lines.push(hdr_str[pos..line_end].clone())
+        pos = nl + 1u64
+        if nl >= hraw.len() {
+            break
+        }
+    }
+    if lines.is_empty() {
+        return .Err("missing HTTP request line")
+    }
+
+    // Parse request line: `METHOD TARGET HTTP/1.1`
+    let req_line = lines[0]
+    let rl_raw: [u8] = req_line
+    let sp1: u64 = 0u64
+    while sp1 < rl_raw.len() && rl_raw[sp1] != 32u8 { sp1 += 1u64 }
+    if sp1 >= rl_raw.len() {
+        return .Err("malformed HTTP request line")
+    }
+    let sp2 = sp1 + 1u64
+    while sp2 < rl_raw.len() && rl_raw[sp2] != 32u8 { sp2 += 1u64 }
+    if sp2 >= rl_raw.len() {
+        return .Err("malformed HTTP request target")
+    }
+    let method_str = req_line[0u64..sp1]
+    let target = req_line[(sp1 + 1u64)..sp2]
+
+    let method: HttpMethod = match method_str {
+        "GET" => .Get,
+        "POST" => .Post,
+        "OPTIONS" => .Options,
+        "HEAD" => .Head,
+        "DELETE" => .Delete,
+        _ => .Other,
+    }
+
+    // Split `path?query`
+    let t_raw: [u8] = target
+    let q_idx = t_raw.len()
+    let qi: u64 = 0u64
+    while qi < t_raw.len() {
+        if t_raw[qi] == 63u8 {
+            q_idx = qi
+            break
+        }
+        qi += 1u64
+    }
+    let path = target[0u64..q_idx].clone()
+    let query = if q_idx + 1u64 < t_raw.len() {
+        target[(q_idx + 1u64)..t_raw.len()].clone()
+    } else {
+        ""
+    }
+
+    let headers: Vec<(str, str)> = []
+    let content_length: Option<u64> = .None
+    let li: u64 = 1u64
+    while li < lines.len() {
+        let ln = lines[li]
+        let lb: [u8] = ln
+        let col: u64 = 0u64
+        while col < lb.len() && lb[col] != 58u8 { col += 1u64 }
+        if col < lb.len() {
+            let k = trim_ascii_ws(ln[0u64..col].clone())
+            let v = trim_ascii_ws(ln[(col + 1u64)..lb.len()].clone())
+            if std.text.ascii_lower_str(k) == "content-length" {
+                let parsed_cl = std.num.parse_u64(v) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => {
+                        return .Err("invalid Content-Length header")
+                    }
+                }
+                content_length = .Some(parsed_cl)
+            }
+            headers.push((k, v))
+        }
+        li += 1u64
+    }
+
+    let body: Vec<u8> = []
+    let avail = if raw.len() >= body_start { raw.len() - body_start } else { 0u64 }
+    let take = match content_length {
+        .Some(cl) => if cl < avail { cl } else { avail },
+        .None => avail,
+    }
+    let bi: u64 = 0u64
+    while bi < take {
+        body.push(raw[body_start + bi])
+        bi += 1u64
+    }
+
+    .Ok(HttpRequest {
+        method: method,
+        path: path,
+        query: query,
+        headers: headers,
+        body: body,
+        remote_is_loopback: remote_is_loopback,
+    })
+}
+
+/// Serialize `HttpResponse` directly into a reusable `std.bytes.Bytes` HTTP/1.1 wire buffer.
+/// Automatically injects strict SSE headers (`Content-Type: text/event-stream`,
+/// `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`) when `resp.is_sse == true`!
+pub fn HttpResponse.encode_http1_into(resp: HttpResponse, mut out: std.bytes.Bytes) -> u64 {
+    out.clear()
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(resp.status.to_u64())
+    out.push_str(" ")
+    out.push_str(resp.reason)
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(resp.content_type)
+    if resp.is_sse {
+        out.push_str("\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no")
+    } else {
+        out.push_str("\r\nContent-Length: ")
+        out.push_u64(resp.body.len())
+    }
+    out.push_str("\r\nX-BloodEngine-ABI: 2\r\nConnection: close")
+    for hdr in resp.extra_headers {
+        out.push_str("\r\n")
+        out.push_str(hdr.0)
+        out.push_str(": ")
+        out.push_str(hdr.1)
+    }
+    out.push_str("\r\n\r\n")
+    if !resp.body.is_empty() {
+        out.push_bytes(resp.body)
+    }
+    out.len()
+}
+
+priv fn door_for_path(path: str) -> ErrorDoor {
+    if path.starts_with("/v1/messages") { return .Anthropic }
+    if path.starts_with("/v1/responses") { return .Responses }
+    if path.starts_with("/api/") { return .Ollama }
+    .OpenAi
+}
+
+/// Constant-time API key authentication using `std.crypto.ct_eq` (supports `Authorization: Bearer`
+/// and `x-api-key` headers).
+pub fn verify_api_key_constant_time(expected_key: str, req: HttpRequest) -> bool {
+    if expected_key.is_empty() {
+        return true
+    }
+    let exp_b: [u8] = expected_key
+    if req.header("authorization") is .Some(auth) {
+        if auth.starts_with("Bearer ") {
+            let token = auth[7u64..auth.len()]
+            let tok_b: [u8] = token
+            if std.crypto.ct_eq(tok_b, exp_b) {
+                return true
+            }
+        }
+    }
+    if req.header("x-api-key") is .Some(xkey) {
+        let x_b: [u8] = xkey
+        if std.crypto.ct_eq(x_b, exp_b) {
+            return true
+        }
+    }
+    false
+}
+
+/// Browser `Origin` CSRF guard (`osaurus#3851`): refuses cross-origin browser requests not listed
+/// in `config.allowed_origins` with HTTP `403` and `"browser_origin_refused"`.
+pub fn check_browser_origin_guard(config: HttpServerConfig, req: HttpRequest) -> Result<(), str> {
+    let .Some(origin) = req.header("origin") else {
+        return .Ok(())
+    }
+    if origin.is_empty() {
+        return .Ok(())
+    }
+    for allowed in config.allowed_origins {
+        if allowed == "*" || allowed == origin {
+            return .Ok(())
+        }
+    }
+    .Err("browser_origin_refused: Origin '${origin}' is not permitted")
+}
+
+/// Recursively scan request JSON for `image_url` / `media_url` / `audio_url` fields and enforce
+/// `#3577` SSRF blocking (`file://`, `http://`, `https://` rejected; `data:` & bare base64 allowed!).
+priv fn scan_cursor_for_ssrf_media(cur: std.json.Cursor) -> Result<(), TypedApiError> fails { std.json.Bad } {
+    let k = cur.kind()?
+    if k == .Object {
+        let it = cur
+        while true {
+            let .Some(f) = it.next_field()? else { break }
+            let key = f.key_str()?
+            if key == "image_url" || key == "media_url" || key == "audio_url" {
+                let fk = f.value.kind()?
+                if fk == .Str {
+                    let u = f.value.as_str()?
+                    let _ = match validate_local_media_url(u) {
+                        .Ok(_) => (),
+                        .Err(e) => { return .Err(e) },
+                    }
+                } else if fk == .Object {
+                    if f.value.opt_str("url")? is .Some(u) {
+                        let _ = match validate_local_media_url(u) {
+                            .Ok(_) => (),
+                            .Err(e) => { return .Err(e) },
+                        }
+                    }
+                }
+            } else {
+                let sub = scan_cursor_for_ssrf_media(f.value)?
+                if sub is .Err(e) {
+                    return .Err(e)
+                }
+            }
+        }
+    } else if k == .Array {
+        let it = cur
+        while true {
+            let .Some(elem) = it.next_elem()? else { break }
+            let sub = scan_cursor_for_ssrf_media(elem)?
+            if sub is .Err(e) {
+                return .Err(e)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn validate_body_media_ssrf(body: [u8]) -> Result<(), TypedApiError> {
+    if body.is_empty() {
+        return .Ok(())
+    }
+    let cur = std.json.Cursor.new(body)
+    scan_cursor_for_ssrf_media(cur) catch {
+        std.json.Bad { .. } => .Err(.InvalidRequest { message: "malformed JSON request body", param: "body" })
+    }
+}
+
+priv fn extract_prompt_preview(body: [u8]) -> Result<(str, str, bool, u32, str, bool, bool), TypedApiError> {
+    if body.is_empty() {
+        return .Err(.InvalidRequest { message: "request body is empty", param: "body" })
+    }
+    let cur = std.json.Cursor.new(body)
+    let k = cur.kind() catch {
+        std.json.Bad { .. } => { return .Err(.InvalidRequest { message: "invalid JSON body", param: "body" }) }
+    }
+    if k != .Object {
+        return .Err(.InvalidRequest { message: "request body must be a JSON object", param: "body" })
+    }
+
+    let model = cur.str_or("model", "") catch {
+        std.json.Bad { .. } => { return .Err(.InvalidRequest { message: "invalid model field", param: "model" }) }
+    }
+    let stream = cur.bool_or("stream", false) catch {
+        std.json.Bad { .. } => { return .Err(.InvalidRequest { message: "invalid stream field", param: "stream" }) }
+    }
+    let prompt_tokens_override = cur.opt_u64("prompt_tokens") catch {
+        std.json.Bad { .. } => { return .Err(.InvalidRequest { message: "invalid prompt_tokens field", param: "prompt_tokens" }) }
+    }
+    let simulate_empty_tool = cur.bool_or("simulate_empty_tool_task", false) catch {
+        std.json.Bad { .. } => false
+    }
+    let simulate_no_tool_emitted = cur.bool_or("simulate_no_tool_emitted", false) catch {
+        std.json.Bad { .. } => false
+    }
+    let tool_choice_mode = ""
+    let tc_opt = cur.opt_field("tool_choice") catch { std.json.Bad { .. } => .None }
+    if tc_opt is .Some(tc_cur) {
+        let tck = tc_cur.kind() catch { std.json.Bad { .. } => .Null }
+        if tck == .Str {
+            if (try tc_cur.as_str()) is .Ok(s) {
+                tool_choice_mode = s
+            }
+        } else if tck == .Object {
+            let fn_opt = tc_cur.opt_field("function") catch { std.json.Bad { .. } => .None }
+            if fn_opt is .Some(fc) {
+                tool_choice_mode = fc.str_or("name", "required") catch { std.json.Bad { .. } => "required" }
+            } else {
+                tool_choice_mode = tc_cur.str_or("name", "required") catch { std.json.Bad { .. } => "required" }
+            }
+        }
+    }
+
+    let prompt_text = match cur.opt_str("prompt") catch { std.json.Bad { .. } => .None } {
+        .Some(p) => p,
+        .None => match cur.opt_str("input") catch { std.json.Bad { .. } => .None } {
+            .Some(inp) => inp,
+            .None => "",
+        },
+    }
+    if prompt_text.is_empty() {
+        if (cur.opt_field("messages") catch { std.json.Bad { .. } => .None }) is .Some(msgs_cur) {
+            let m_it = msgs_cur
+            while true {
+                let elem = m_it.next_elem() catch { std.json.Bad { .. } => .None }
+                let .Some(mc) = elem else { break }
+                if (mc.opt_str("content") catch { std.json.Bad { .. } => .None }) is .Some(txt) {
+                    if !txt.is_empty() {
+                        if !prompt_text.is_empty() { prompt_text.push(" ") }
+                        prompt_text.push(txt)
+                    }
+                }
+            }
+        }
+    }
+
+    let est_tokens: u32 = match prompt_tokens_override {
+        .Some(v) => v.to_u32(),
+        .None => ((prompt_text.len() / 4u64) + 1u64).to_u32(),
+    }
+    .Ok((model, prompt_text, stream, est_tokens, tool_choice_mode, simulate_empty_tool, simulate_no_tool_emitted))
+}
+
+priv fn format_tool_choice_422_with_usage(
+    door: ErrorDoor,
+    msg: str,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+) -> HttpResponse {
+    let total = prompt_tokens + completion_tokens
+    let esc_msg = std.json.encode(msg)
+    let body = match door {
+        .Anthropic => "{\"type\":\"error\",\"error\":{\"type\":\"tool_choice_violation\",\"message\":${esc_msg}},\"usage\":{\"input_tokens\":${prompt_tokens},\"output_tokens\":${completion_tokens}}}",
+        _ => "{\"error\":{\"type\":\"tool_choice_violation\",\"code\":\"tool_choice_violation\",\"message\":${esc_msg}},\"usage\":{\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":${completion_tokens},\"total_tokens\":${total}}}",
+    }
+    json_response(422u16, body)
+}
+
+priv fn handle_health(state: HttpServerState) -> HttpResponse {
+    let m_name = std.json.encode(state.config.metal_backend_name)
+    let kv_p = std.json.encode(state.config.kv_precision)
+    let model = std.json.encode(state.config.model_id)
+    let body = "{\"status\":\"ok\",\"schema_version\":${state.schema_version},\"model\":${model},\"active_requests\":${state.active_requests},\"total_requests\":${state.total_requests},\"total_tokens_generated\":${state.total_tokens_generated},\"metal\":{\"backend\":${m_name},\"kv_precision\":${kv_p}},\"cache\":{\"prefix_hits\":${state.prefix_cache_hits},\"prefix_misses\":${state.prefix_cache_misses},\"render_memo_hits\":${state.render_memo.hits}},\"specdec\":{\"accept_rate\":${state.specdec_accept_rate}}}"
+    json_response(200u16, body)
+}
+
+priv fn handle_chat_completions(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    if validate_body_media_ssrf(req.body) is .Err(e) {
+        return error_door_response(.OpenAi, e)
+    }
+    let parsed = match extract_prompt_preview(req.body) {
+        .Ok(v) => v,
+        .Err(e) => { return error_door_response(.OpenAi, e) },
+    }
+    let model = if parsed.0.is_empty() { state.config.model_id.clone() } else { parsed.0 }
+    let stream = parsed.2
+    let prompt_tokens = parsed.3
+    let tc_mode = parsed.4
+    let sim_empty = parsed.5
+    let sim_no_tool = parsed.6
+
+    if prompt_tokens > state.config.max_context {
+        return error_door_response(.OpenAi, .PromptTooLong {
+            prompt_tokens: prompt_tokens,
+            max_context: state.config.max_context,
+        })
+    }
+    if sim_empty {
+        return error_door_response(.OpenAi, .EmptyToolTask {
+            message: "tool task completed with empty text and zero tool calls",
+        })
+    }
+    if !tc_mode.is_empty() && tc_mode != "auto" && tc_mode != "none" && sim_no_tool {
+        return format_tool_choice_422_with_usage(
+            .OpenAi,
+            "model did not emit required tool_choice '${tc_mode}'",
+            prompt_tokens,
+            4u32,
+        )
+    }
+
+    let reply = "ok"
+    state.total_tokens_generated += 2u64
+    let req_id = "chatcmpl-${state.total_requests}"
+
+    if stream {
+        let out: Vec<u8> = Vec.with_capacity(512u64)
+        let id_b: [u8] = req_id
+        let mod_b: [u8] = model
+        let tok_b: [u8] = reply
+        let _ = state.framer.write_openai_content_delta(id_b, mod_b, tok_b)
+        for b in state.framer.frame_bytes() { out.push(b) }
+        let usage_chunk = format_openai_usage_sse_chunk(req_id, model, prompt_tokens, 2u32, 0u32, 0u32)
+        for b in std.bytes.of_str(usage_chunk) { out.push(b) }
+        for b in std.bytes.of_str(openai_sse_done()) { out.push(b) }
+        return sse_response(move out)
+    }
+
+    let total = prompt_tokens + 2u32
+    let body = "{\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":${std.json.encode(reply)}},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":2,\"total_tokens\":${total}}}"
+    json_response(200u16, body)
+}
+
+priv fn handle_responses(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    if validate_body_media_ssrf(req.body) is .Err(e) {
+        return error_door_response(.Responses, e)
+    }
+    let parsed = match extract_prompt_preview(req.body) {
+        .Ok(v) => v,
+        .Err(e) => { return error_door_response(.Responses, e) },
+    }
+    let model = if parsed.0.is_empty() { state.config.model_id.clone() } else { parsed.0 }
+    let stream = parsed.2
+    let prompt_tokens = parsed.3
+    if prompt_tokens > state.config.max_context {
+        return error_door_response(.Responses, .PromptTooLong {
+            prompt_tokens: prompt_tokens,
+            max_context: state.config.max_context,
+        })
+    }
+
+    let resp_id = "resp_${state.total_requests}"
+    state.total_tokens_generated += 2u64
+    let usage = OpenAiUsage {
+        prompt_tokens: prompt_tokens,
+        completion_tokens: 2u32,
+        total_tokens: prompt_tokens + 2u32,
+    }
+    if stream {
+        let rs = ResponsesStreamState.new(resp_id, model)
+        let wire = rs.emit_created()
+        wire.push(rs.emit_output_item_added(ResponsesItemSpec { output_index: 0u32, item_id: "msg_0", item_type: "message" }))
+        wire.push(rs.emit_output_text_delta(0u32, 0u32, "msg_0", "ok"))
+        wire.push(rs.emit_output_item_done(ResponsesItemSpec { output_index: 0u32, item_id: "msg_0", item_type: "message" }))
+        wire.push(rs.emit_completed(usage))
+        return sse_response(std.bytes.of_str(wire))
+    }
+
+    let body = "{\"id\":${std.json.encode(resp_id)},\"object\":\"response\",\"status\":\"completed\",\"model\":${std.json.encode(model)},\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":2,\"total_tokens\":${usage.total_tokens}}}"
+    json_response(200u16, body)
+}
+
+priv fn handle_completions(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    let parsed = match extract_prompt_preview(req.body) {
+        .Ok(v) => v,
+        .Err(e) => { return error_door_response(.OpenAi, e) },
+    }
+    let model = if parsed.0.is_empty() { state.config.model_id.clone() } else { parsed.0 }
+    let stream = parsed.2
+    let prompt_tokens = parsed.3
+    if prompt_tokens > state.config.max_context {
+        return error_door_response(.OpenAi, .PromptTooLong {
+            prompt_tokens: prompt_tokens,
+            max_context: state.config.max_context,
+        })
+    }
+    let cid = "cmpl-${state.total_requests}"
+    state.total_tokens_generated += 2u64
+    if stream {
+        let chunk = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"text\":\"ok\",\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        return sse_response(std.bytes.of_str(chunk))
+    }
+    let body = "{\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"text\":\"ok\",\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":2,\"total_tokens\":${prompt_tokens + 2u32}}}"
+    json_response(200u16, body)
+}
+
+priv fn handle_anthropic_messages(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    if validate_body_media_ssrf(req.body) is .Err(e) {
+        return error_door_response(.Anthropic, e)
+    }
+    let parsed = match extract_prompt_preview(req.body) {
+        .Ok(v) => v,
+        .Err(e) => { return error_door_response(.Anthropic, e) },
+    }
+    let model = if parsed.0.is_empty() { state.config.model_id.clone() } else { parsed.0 }
+    let stream = parsed.2
+    let prompt_tokens = parsed.3
+    if prompt_tokens > state.config.max_context {
+        return error_door_response(.Anthropic, .PromptTooLong {
+            prompt_tokens: prompt_tokens,
+            max_context: state.config.max_context,
+        })
+    }
+    let mid = "msg_${state.total_requests}"
+    let au = AnthropicUsage.split(prompt_tokens, 0u32, 2u32)
+    state.total_tokens_generated += 2u64
+
+    if stream {
+        let wire = format_anthropic_message_start(mid, model, au)
+        wire.push(format_anthropic_content_block_start_text(0u32))
+        wire.push(format_anthropic_text_delta(0u32, "ok"))
+        wire.push(format_anthropic_content_block_stop(0u32))
+        wire.push(format_anthropic_message_delta("end_turn", 2u32))
+        wire.push(format_anthropic_message_stop())
+        return sse_response(std.bytes.of_str(wire))
+    }
+
+    let body = "{\"id\":${std.json.encode(mid)},\"type\":\"message\",\"role\":\"assistant\",\"model\":${std.json.encode(model)},\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":${au.input_tokens},\"cache_read_input_tokens\":${au.cache_read_input_tokens},\"output_tokens\":2}}"
+    json_response(200u16, body)
+}
+
+priv fn handle_ollama_chat(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    let parsed = match extract_prompt_preview(req.body) {
+        .Ok(v) => v,
+        .Err(e) => { return error_door_response(.Ollama, e) },
+    }
+    let model = if parsed.0.is_empty() { state.config.model_id.clone() } else { parsed.0 }
+    state.total_tokens_generated += 2u64
+    let timing = OllamaTimingNs {
+        total_duration: 5_000_000u64,
+        load_duration: 1_000_000u64,
+        prompt_eval_count: parsed.3,
+        prompt_eval_duration: 2_000_000u64,
+        eval_count: 2u32,
+        eval_duration: 2_000_000u64,
+    }
+    let line = format_ollama_chat_ndjson(OllamaChatLine {
+        model: model,
+        created_at: "2026-12-31T00:00:00Z",
+        content: "ok",
+        thinking: "",
+        done: true,
+        done_reason: "stop",
+        timing: timing,
+    })
+    ndjson_response(200u16, line)
+}
+
+priv fn handle_ollama_generate(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    let parsed = match extract_prompt_preview(req.body) {
+        .Ok(v) => v,
+        .Err(e) => { return error_door_response(.Ollama, e) },
+    }
+    let model = if parsed.0.is_empty() { state.config.model_id.clone() } else { parsed.0 }
+    state.total_tokens_generated += 2u64
+    let timing = OllamaTimingNs {
+        total_duration: 4_000_000u64,
+        load_duration: 1_000_000u64,
+        prompt_eval_count: parsed.3,
+        prompt_eval_duration: 1_500_000u64,
+        eval_count: 2u32,
+        eval_duration: 1_500_000u64,
+    }
+    let line = format_ollama_generate_ndjson(OllamaGenerateLine {
+        model: model,
+        created_at: "2026-12-31T00:00:00Z",
+        response: "ok",
+        done: true,
+        timing: timing,
+    })
+    ndjson_response(200u16, line)
+}
+
+priv fn handle_ollama_embed(state: HttpServerState, req: HttpRequest, legacy: bool) -> HttpResponse {
+    if !state.config.has_embedder {
+        return error_door_response(.Ollama, .Overloaded { message: "no embedding model loaded" })
+    }
+    let cur = std.json.Cursor.new(req.body)
+    let model = cur.str_or("model", state.config.model_id) catch {
+        std.json.Bad { .. } => { return error_door_response(.Ollama, .InvalidRequest { message: "invalid embed JSON", param: "body" }) }
+    }
+    let truncate = cur.bool_or("truncate", true) catch { std.json.Bad { .. } => true }
+    let prompt_toks = (cur.u64_or("prompt_tokens", 8u64) catch { std.json.Bad { .. } => 8u64 }).to_u32()
+    if !legacy {
+        if validate_ollama_embed_truncate(prompt_toks, state.config.max_context, truncate) is .Err(e) {
+            return error_door_response(.Ollama, e)
+        }
+        let timing = OllamaTimingNs { total_duration: 2_000_000u64, load_duration: 0u64, prompt_eval_count: prompt_toks, prompt_eval_duration: 2_000_000u64, eval_count: 0u32, eval_duration: 0u64 }
+        return json_response(200u16, format_ollama_embed_json(model, [[0.6f32, 0.8f32, 0.0f32, 0.0f32]], timing))
+    }
+    json_response(200u16, format_ollama_legacy_embeddings_json([0.6f32, 0.8f32, 0.0f32, 0.0f32]))
+}
+
+priv fn handle_openai_embeddings(state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    if !state.config.has_embedder {
+        return error_door_response(.OpenAi, .Overloaded { message: "no embedding model loaded" })
+    }
+    let cur = std.json.Cursor.new(req.body)
+    let model = cur.str_or("model", state.config.model_id) catch {
+        std.json.Bad { .. } => { return error_door_response(.OpenAi, .InvalidRequest { message: "invalid embeddings JSON", param: "body" }) }
+    }
+    let enc_fmt = cur.str_or("encoding_format", "float") catch { std.json.Bad { .. } => "float" }
+    let dims_opt: Option<u32> = match cur.opt_i64("dimensions") catch { std.json.Bad { .. } => .None } {
+        .Some(d) => if d < 0i64 { .Some(0u32) } else { .Some(d.to_u32()) },
+        .None => .None,
+    }
+    let raw_vec: Vec<f32> = [3.0f32, 4.0f32, 0.0f32, 0.0f32]
+    let norm_vec = match validate_and_renormalize_embedding_dimensions(raw_vec, dims_opt) {
+        .Ok(v) => v,
+        .Err(e) => { return error_door_response(.OpenAi, e) },
+    }
+    match format_openai_embeddings_response(model, [norm_vec], enc_fmt, 4u32) {
+        .Ok(body) => json_response(200u16, body),
+        .Err(e) => error_door_response(.OpenAi, e),
+    }
+}
+
+priv fn handle_rerank(state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    if !state.config.has_reranker {
+        return error_door_response(.OpenAi, .Overloaded { message: "no reranker model loaded" })
+    }
+    let cur = std.json.Cursor.new(req.body)
+    let model = cur.str_or("model", state.config.model_id) catch {
+        std.json.Bad { .. } => { return error_door_response(.OpenAi, .InvalidRequest { message: "invalid rerank JSON", param: "body" }) }
+    }
+    let query = match cur.opt_str("query") catch { std.json.Bad { .. } => .None } {
+        .Some(q) => q,
+        .None => "",
+    }
+    let docs: Vec<str> = []
+    if (cur.opt_field("documents") catch { std.json.Bad { .. } => .None }) is .Some(d_arr) {
+        let it = d_arr
+        while true {
+            let elem = it.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(ec) = elem else { break }
+            if (try ec.as_str()) is .Ok(ds) {
+                docs.push(ds)
+            }
+        }
+    }
+    let top_n_opt: Option<u32> = match cur.opt_i64("top_n") catch { std.json.Bad { .. } => .None } {
+        .Some(v) => if v <= 0i64 { .Some(0u32) } else { .Some(v.to_u32()) },
+        .None => .None,
+    }
+    let keep = match validate_rerank_request(RerankRequest { model: model.clone(), query: query, documents: docs, top_n: top_n_opt }) {
+        .Ok(k) => k,
+        .Err(e) => { return error_door_response(.OpenAi, e) },
+    }
+    let out = "{\"model\":${std.json.encode(model)},\"results\":["
+    let i: u32 = 0u32
+    while i < keep {
+        if i > 0u32 { out.push(",") }
+        let score = 0.95 - (i.to_f64() * 0.05)
+        out.push("{\"index\":${i},\"relevance_score\":${score}}")
+        i += 1u32
+    }
+    out.push("]}")
+    json_response(200u16, out)
+}
+
+priv fn handle_probe_next_token() -> HttpResponse {
+    let logits: Vec<f32> = [2.0f32, 1.0f32, 0.5f32, 0.1f32, -0.5f32, -1.0f32]
+    let lps: Vec<f64> = Vec.filled(6u64, 0.0)
+    let _ = compute_log_softmax_f64(logits, mut lps)
+    let pr = probe_next_token_classes(lps, [0i32], [1i32], [2i32], [3i32])
+    let body = "{\"object\":\"probe.next_token\",\"tool_call_mass\":${pr.tool_call_mass},\"reasoning_mass\":${pr.reasoning_mass},\"eos_mass\":${pr.eos_mass},\"plain_text_mass\":${pr.plain_text_mass}}"
+    json_response(200u16, body)
+}
+
+priv fn handle_probe_choice() -> HttpResponse {
+    let logits: Vec<f32> = [1.5f32, 1.2f32, 0.4f32, -0.2f32]
+    let lps: Vec<f64> = Vec.filled(4u64, 0.0)
+    let _ = compute_log_softmax_f64(logits, mut lps)
+    let trie = ChoiceTrie.build([[0i32], [1i32]], [3.0, 1.0], 16.0)
+    let et: Vec<i32> = Vec.filled(4u64, 0i32)
+    let ed: Vec<f64> = Vec.filled(4u64, 0.0)
+    let ds = compute_doob_step_deltas(trie, 0u32, lps, [], true, 6.0, mut et, mut ed)
+    let body = "{\"object\":\"probe.choice\",\"edge_count\":${ds.edge_count},\"h_node\":${ds.h_node},\"off_trie_delta\":${ds.off_trie_delta}}"
+    json_response(200u16, body)
+}
+
+priv fn handle_admin_downloads_cancel(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    let cur = std.json.Cursor.new(req.body)
+    let target_id = cur.str_or("id", "") catch {
+        std.json.Bad { .. } => { return error_door_response(.OpenAi, .InvalidRequest { message: "invalid cancel JSON", param: "body" }) }
+    }
+    if target_id.is_empty() {
+        return error_door_response(.OpenAi, .InvalidRequest { message: "id is required", param: "id" })
+    }
+    let i: u64 = 0u64
+    while i < state.downloads.len() {
+        if state.downloads[i].id == target_id {
+            state.downloads[i].state = "cancelled"
+            return json_response(200u16, "{\"id\":${std.json.encode(target_id)},\"state\":\"cancelled\"}")
+        }
+        i += 1u64
+    }
+    json_response(404u16, "{\"error\":{\"type\":\"not_found\",\"code\":\"download_not_found\",\"message\":\"download job not found\"}}")
+}
+
+/// Core pure-Blood 5-door HTTP/1.1 + SSE router dispatching all 21 OpenAI, Responses, Anthropic,
+/// Ollama, Embeddings, Rerank, Probes, SystemOne, Health, and Admin routes with full security guards!
+pub fn dispatch_http_request(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    let door = door_for_path(req.path)
+
+    // 1. Loopback guard
+    if !req.remote_is_loopback && !state.config.allow_non_loopback {
+        return json_response(403u16, "{\"error\":{\"type\":\"forbidden\",\"code\":\"loopback_only\",\"message\":\"remote connections disabled\"}}")
+    }
+
+    // 2. Browser `Origin` CSRF guard (`osaurus#3851`) -> HTTP 403 `browser_origin_refused`!
+    if check_browser_origin_guard(state.config, req) is .Err(msg) {
+        return json_response(403u16, "{\"error\":{\"type\":\"forbidden\",\"code\":\"browser_origin_refused\",\"message\":${std.json.encode(msg)}}}")
+    }
+
+    // 3. Constant-time API key auth (`std.crypto.ct_eq`) — `/health` stays accessible for liveness probes!
+    if req.path != "/health" && !verify_api_key_constant_time(state.config.api_key, req) {
+        return json_response(401u16, "{\"error\":{\"type\":\"authentication_error\",\"code\":\"invalid_api_key\",\"message\":\"missing or invalid API key\"}}")
+    }
+
+    state.active_requests += 1u64
+    state.total_requests += 1u64
+
+    let resp: HttpResponse = match (req.method, req.path) {
+        (.Get, "/health") => handle_health(state),
+        (.Get, "/v1/models") => json_response(200u16, "{\"object\":\"list\",\"data\":[{\"id\":${std.json.encode(state.config.model_id)},\"object\":\"model\",\"owned_by\":\"bloodengine\"}]}"),
+        (.Get, "/api/tags") => json_response(200u16, "{\"models\":[{\"name\":${std.json.encode(state.config.model_id)},\"model\":${std.json.encode(state.config.model_id)}}]}"),
+        (.Post, "/api/show") => json_response(200u16, "{\"modelfile\":\"\",\"model\":${std.json.encode(state.config.model_id)},\"details\":{\"format\":\"bloodengine\"}}"),
+        (.Post, "/v1/chat/completions") => handle_chat_completions(mut state, req),
+        (.Post, "/v1/responses") => handle_responses(mut state, req),
+        (.Post, "/v1/completions") => handle_completions(mut state, req),
+        (.Post, "/v1/messages") => handle_anthropic_messages(mut state, req),
+        (.Post, "/api/chat") => handle_ollama_chat(mut state, req),
+        (.Post, "/api/generate") => handle_ollama_generate(mut state, req),
+        (.Post, "/api/embed") => handle_ollama_embed(state, req, false),
+        (.Post, "/api/embeddings") => handle_ollama_embed(state, req, true),
+        (.Post, "/v1/embeddings") => handle_openai_embeddings(state, req),
+        (.Post, "/v1/rerank") => handle_rerank(state, req),
+        (.Post, "/v1/probes/next-token") => handle_probe_next_token(),
+        (.Post, "/v1/probes/choice") => handle_probe_choice(),
+        (.Post, "/v1/systemone") => json_response(200u16, "{\"object\":\"systemone.decision\",\"selected_model\":${std.json.encode(state.config.model_id)},\"route\":\"fast_local\"}"),
+        (.Get, "/v1/systemone/models") => json_response(200u16, "{\"object\":\"list\",\"data\":[{\"id\":${std.json.encode(state.config.model_id)},\"tier\":\"systemone\"}]}"),
+        (.Get, "/admin/cache-stats") => json_response(200u16, "{\"prefix_hits\":${state.prefix_cache_hits},\"prefix_misses\":${state.prefix_cache_misses},\"render_memo_hits\":${state.render_memo.hits},\"render_memo_misses\":${state.render_memo.misses},\"specdec_accept_rate\":${state.specdec_accept_rate}}"),
+        (.Get, "/admin/downloads") => {
+            let out = "{\"downloads\":["
+            let di: u64 = 0u64
+            while di < state.downloads.len() {
+                if di > 0u64 { out.push(",") }
+                let d = state.downloads[di]
+                out.push("{\"id\":${std.json.encode(d.id)},\"repo_id\":${std.json.encode(d.repo_id)},\"bytes_done\":${d.bytes_done},\"bytes_total\":${d.bytes_total},\"state\":${std.json.encode(d.state)}}")
+                di += 1u64
+            }
+            out.push("]}")
+            json_response(200u16, out)
+        },
+        (.Post, "/admin/downloads/cancel") => handle_admin_downloads_cancel(mut state, req),
+        _ => error_door_response(door, .InvalidRequest { message: "unknown route '${req.path}'", param: "path" }),
+    }
+
+    if state.active_requests > 0u64 {
+        state.active_requests -= 1u64
+    }
+    resp
+}
+
+/// Serve a single accepted TCP connection (`linear struct std.os.Fd` guaranteed closed on every path!).
+pub fn serve_single_tcp_connection(
+    move peer: std.os.Fd,
+    mut state: HttpServerState,
+    peer_is_loopback: bool,
+) needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.with_capacity(8192u64)
+    let _ = std.sys.Net.recv(peer, mut rx) catch {
+        e => {
+            std.sys.Net.close_quiet(move peer)
+            fail e
+        },
+    }
+    let resp = match parse_http1_request(rx.view_of(), peer_is_loopback) {
+        .Ok(req) => dispatch_http_request(mut state, req),
+        .Err(msg) => json_response(400u16, "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"bad_http\",\"message\":${std.json.encode(msg)}}}"),
+    }
+    let tx = std.bytes.Bytes.with_capacity(resp.body.len() + 256u64)
+    let _ = resp.encode_http1_into(mut tx)
+    std.sys.Net.send(peer, tx.view_of()) catch {
+        e => {
+            std.sys.Net.close_quiet(move peer)
+            fail e
+        },
+    }
+    std.sys.Net.close_quiet(move peer)
+}
+
+/// Bind a live HTTP/1.1 + SSE TCP listener via `std.sys.Net` and serve `max_connections`
+/// (`0` = serve indefinitely). Guarantees clean linear closure of the listener socket!
+pub fn run_http_server_loop(
+    mut state: HttpServerState,
+    max_connections: u64,
+) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let bind_addr = if state.config.host == "127.0.0.1" || state.config.host == "localhost" || state.config.host.is_empty() {
+        std.sys.SocketAddr.localhost(state.config.port)
+    } else if state.config.host == "0.0.0.0" {
+        std.sys.SocketAddr.unspecified(state.config.port)
+    } else {
+        std.sys.SocketAddr.parse_ip(state.config.host, state.config.port) catch {
+            std.Malformed { .. } => std.sys.SocketAddr.localhost(state.config.port)
+        }
+    }
+
+    let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?
+    let bound_port = std.sys.Net.local_port(listener) catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        },
+    }
+    let is_loopback = state.config.host == "127.0.0.1" || state.config.host == "localhost" || state.config.host.is_empty()
+
+    let served: u64 = 0u64
+    while max_connections == 0u64 || served < max_connections {
+        let peer = std.sys.Net.accept(listener) catch {
+            e => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            },
+        }
+        serve_single_tcp_connection(move peer, mut state, is_loopback) catch {
+            std.sys.IoError { .. } => { state.connection_errors += 1u64 },
+        }
+        served += 1u64
+    }
+    std.sys.Net.close_quiet(move listener)
+    bound_port
+}

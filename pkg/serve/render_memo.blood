@@ -1,0 +1,1039 @@
+namespace bloodengine.serve
+
+/// Supported frontier chat template families for `O(new_turn)` incremental rendering.
+@derive(Copy, Eq, Show)
+pub enum ChatTemplateFamily {
+    ChatMlQwen,
+    Llama3,
+    DeepSeekV4,
+    Gemma34,
+    MistralStrict,
+    Harmony,
+    MiniMaxM3,
+    MuseGlimmer,
+    Ernie55,
+    Lfm23,
+    Inkling2,
+}
+
+/// Auto-detect chat template family from `model_type` / `arch` and `model_id`.
+pub fn detect_chat_template_family(arch: str, model_id: str) -> ChatTemplateFamily {
+    let a = std.text.ascii_lower_str(arch)
+    let m = std.text.ascii_lower_str(model_id)
+    if a.contains("deepseek") || m.contains("deepseek") { return .DeepSeekV4 }
+    if a.contains("gemma") || m.contains("gemma") { return .Gemma34 }
+    if a.contains("mistral") || m.contains("mistral") || m.contains("devstral") { return .MistralStrict }
+    if a.contains("gpt_oss") || m.contains("gpt-oss") || m.contains("harmony") { return .Harmony }
+    if a.contains("minimax") || m.contains("minimax") { return .MiniMaxM3 }
+    if a.contains("muse") || m.contains("glimmer") { return .MuseGlimmer }
+    if a.contains("ernie") || m.contains("ernie") { return .Ernie55 }
+    if a.contains("lfm") || m.contains("lfm2") || m.contains("lfm3") { return .Lfm23 }
+    if a.contains("inkling") || m.contains("inkling") { return .Inkling2 }
+    if a.contains("llama") || m.contains("llama-3") || m.contains("llama3") { return .Llama3 }
+    .ChatMlQwen
+}
+
+/// Multimodal content part preserved across strict-alternation `system`/`developer` folding (`vmlx#415`).
+@derive(Eq, Show)
+pub enum ChatContentPart {
+    Text { text: str },
+    Image { url: str, detail: str },
+    Audio { url: str },
+}
+
+/// Structured chat turn consumed by `RenderMemoCache`.
+@derive(Eq, Show)
+pub struct ChatMessage {
+    pub role: str,
+    pub content: str,
+    pub parts: Vec<ChatContentPart> = [],
+    pub reasoning_content: str = "",
+    pub tool_call_id: str = "",
+    pub name: str = "",
+}
+
+/// Single JSON Schema tool parameter preserving declared property order (`vmlx-swift#809`).
+@derive(Eq, Show)
+pub struct ToolPropertySpec {
+    pub name: str,
+    pub prop_type: str,
+    pub description: str = "",
+}
+
+/// Tool schema definition with explicit `_vmlx_tool_property_order` (`property_order`) preservation
+/// so tool definitions never reorder keys and break KV prefix cache hits!
+@derive(Eq, Show)
+pub struct ToolDefSpec {
+    pub name: str,
+    pub description: str,
+    pub properties: Vec<ToolPropertySpec> = [],
+    pub property_order: Vec<str> = [],
+    pub required: Vec<str> = [],
+}
+
+/// Chat rendering knobs including `applying_utility_thinking_off` (`osaurus#3980`) and
+/// DeepSeek `drop_thinking_with_context_count` (`APPLE-MACOS-5NQ`).
+@derive(Copy, Eq, Show)
+pub struct ChatRenderOptions {
+    pub add_generation_prompt: bool = true,
+    pub enable_thinking: bool = true,
+    pub reasoning_effort: ReasoningEffort = .Medium,
+    pub utility_task: bool = false,
+    pub drop_thinking_with_context_count: u32 = 1u32,
+}
+
+/// Deterministically disable reasoning/thinking for internal utility calls (`osaurus#3980`)
+/// (e.g. title generation, classification, routing) so utility calls never burn thinking tokens!
+pub fn ChatRenderOptions.applying_utility_thinking_off(opts: ChatRenderOptions) -> ChatRenderOptions {
+    ChatRenderOptions {
+        add_generation_prompt: opts.add_generation_prompt,
+        enable_thinking: false,
+        reasoning_effort: .None,
+        utility_task: true,
+        drop_thinking_with_context_count: 0u32,
+    }
+}
+
+priv fn is_strict_alternation_family(family: ChatTemplateFamily) -> bool {
+    family == .Gemma34 || family == .MistralStrict
+}
+
+/// Strict-alternation `system`/`developer` message folding (`vmlx#415`):
+/// - Normalizes `developer` -> `system` on non-Harmony families
+/// - On strict-alternation families (`Gemma34`, `MistralStrict`), folds leading/interleaved
+///   `system`/`developer` instructions into the first `user` turn while PRESERVING all multimodal
+///   `ChatContentPart` entries (`Image`/`Audio`)!
+/// - Coalesces consecutive identical-role turns while preserving multimodal `parts`.
+priv fn clone_content_part(pt: ChatContentPart) -> ChatContentPart {
+    match pt {
+        .Text { text } => .Text { text: text.clone() },
+        .Image { url, detail } => .Image { url: url.clone(), detail: detail.clone() },
+        .Audio { url } => .Audio { url: url.clone() },
+    }
+}
+
+pub fn fold_strict_alternation_messages(
+    family: ChatTemplateFamily,
+    messages: [ChatMessage],
+) -> Vec<ChatMessage> {
+    let strict = is_strict_alternation_family(family)
+    let pending_sys = ""
+    let out: Vec<ChatMessage> = []
+
+    for msg in messages {
+        let norm_role = if msg.role == "developer" && family != .Harmony {
+            "system"
+        } else {
+            msg.role.clone()
+        }
+
+        if strict && norm_role == "system" {
+            if !msg.content.is_empty() {
+                if !pending_sys.is_empty() {
+                    pending_sys.push("\n\n")
+                }
+                pending_sys.push(msg.content)
+            }
+            continue
+        }
+
+        let eff_content = msg.content.clone()
+        let eff_parts: Vec<ChatContentPart> = []
+        if !pending_sys.is_empty() && norm_role == "user" {
+            if !msg.parts.is_empty() {
+                eff_parts.push(.Text { text: pending_sys.clone() })
+            }
+            if !eff_content.is_empty() {
+                let merged = pending_sys.clone()
+                merged.push("\n\n")
+                merged.push(eff_content)
+                eff_content = merged
+            } else {
+                eff_content = pending_sys.clone()
+            }
+            pending_sys = ""
+        }
+        for pt in msg.parts {
+            eff_parts.push(clone_content_part(pt))
+        }
+
+        // Strict alternation: coalesce consecutive same-role turns (preserving multimodal parts!)
+        if strict && !out.is_empty() && out[out.len() - 1u64].role == norm_role {
+            let last_idx = out.len() - 1u64
+            if !eff_content.is_empty() {
+                if !out[last_idx].content.is_empty() {
+                    out[last_idx].content.push("\n\n")
+                }
+                out[last_idx].content.push(eff_content)
+            }
+            for pt in eff_parts {
+                out[last_idx].parts.push(clone_content_part(pt))
+            }
+            if !msg.reasoning_content.is_empty() {
+                out[last_idx].reasoning_content.push(msg.reasoning_content)
+            }
+        } else {
+            out.push(ChatMessage {
+                role: norm_role,
+                content: eff_content,
+                parts: eff_parts,
+                reasoning_content: msg.reasoning_content.clone(),
+                tool_call_id: msg.tool_call_id.clone(),
+                name: msg.name.clone(),
+            })
+        }
+    }
+
+    if !pending_sys.is_empty() {
+        out.push(ChatMessage {
+            role: if strict { "user" } else { "system" },
+            content: pending_sys,
+        })
+    }
+    out
+}
+
+priv fn push_escaped_json_str(mut out: str, s: str) {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let raw: [u8] = s
+    push_json_escaped_bytes(mut buf, NibbleStopLut.for_json_escape(), raw)
+    out.push(std.text.from_utf8_lossy(buf.view_of()))
+}
+
+/// Serialize `tools` preserving exact `_vmlx_tool_property_order` (`vmlx-swift#809`)!
+pub fn serialize_tools_preserving_order(tools: [ToolDefSpec]) -> str {
+    if tools.is_empty() {
+        return ""
+    }
+    let out = "["
+    let ti: u64 = 0u64
+    while ti < tools.len() {
+        if ti > 0u64 {
+            out.push(",")
+        }
+        let tool = tools[ti]
+        out.push("{\"type\":\"function\",\"function\":{\"name\":")
+        push_escaped_json_str(mut out, tool.name)
+        out.push(",\"description\":")
+        push_escaped_json_str(mut out, tool.description)
+        out.push(",\"parameters\":{\"type\":\"object\",\"properties\":{")
+
+        // Emit properties strictly in `property_order` first, then any remaining declared properties!
+        let emitted_names: Vec<str> = []
+        let first_prop = true
+        for want_name in tool.property_order {
+            for prop in tool.properties {
+                if prop.name == want_name && !emitted_names.contains(want_name) {
+                    if !first_prop { out.push(",") }
+                    first_prop = false
+                    push_escaped_json_str(mut out, prop.name)
+                    out.push(":{\"type\":")
+                    push_escaped_json_str(mut out, prop.prop_type)
+                    if !prop.description.is_empty() {
+                        out.push(",\"description\":")
+                        push_escaped_json_str(mut out, prop.description)
+                    }
+                    out.push("}")
+                    emitted_names.push(want_name.clone())
+                    break
+                }
+            }
+        }
+        for prop in tool.properties {
+            if !emitted_names.contains(prop.name) {
+                if !first_prop { out.push(",") }
+                first_prop = false
+                push_escaped_json_str(mut out, prop.name)
+                out.push(":{\"type\":")
+                push_escaped_json_str(mut out, prop.prop_type)
+                if !prop.description.is_empty() {
+                    out.push(",\"description\":")
+                    push_escaped_json_str(mut out, prop.description)
+                }
+                out.push("}")
+                emitted_names.push(prop.name.clone())
+            }
+        }
+
+        out.push("},\"required\":[")
+        let ri: u64 = 0u64
+        while ri < tool.required.len() {
+            if ri > 0u64 { out.push(",") }
+            push_escaped_json_str(mut out, tool.required[ri])
+            ri += 1u64
+        }
+        out.push("]}}}")
+        ti += 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn render_message_body(msg: ChatMessage, family: ChatTemplateFamily) -> str {
+    if msg.parts.is_empty() {
+        return msg.content.clone()
+    }
+    let out = ""
+    for pt in msg.parts {
+        match pt {
+            .Text { text } => {
+                if !out.is_empty() { out.push("\n") }
+                out.push(text)
+            },
+            .Image { url: _, detail: _ } => {
+                match family {
+                    .Gemma34 => { out.push("<start_of_image>") },
+                    .ChatMlQwen => { out.push("<|vision_start|><|image_pad|><|vision_end|>") },
+                    _ => { out.push("<image>") },
+                }
+            },
+            .Audio { url: _ } => {
+                match family {
+                    .Gemma34 => { out.push("<start_of_audio>") },
+                    _ => { out.push("<audio>") },
+                }
+            },
+        }
+    }
+    if out.is_empty() {
+        return msg.content.clone()
+    }
+    out
+}
+
+priv fn deepseek_effort_level_num(effort: ReasoningEffort, enable_thinking: bool) -> u32 {
+    if !enable_thinking {
+        return 0u32
+    }
+    match effort {
+        .None => 0u32,
+        .Low => 1u32,
+        .Medium => 2u32,
+        .High => 3u32,
+        .XHigh => 4u32,
+    }
+}
+
+priv fn render_preamble(
+    family: ChatTemplateFamily,
+    tools_json: str,
+    opts: ChatRenderOptions,
+) -> str {
+    let out = ""
+    match family {
+        .Llama3 => {
+            out.push("<|begin_of_text|>")
+            if !tools_json.is_empty() {
+                out.push("<|start_header_id|>system<|end_header_id|>\n\nTools: ")
+                out.push(tools_json)
+                out.push("<|eot_id|>")
+            }
+        },
+        .DeepSeekV4 => {
+            out.push("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: ")
+            out.push("${deepseek_effort_level_num(opts.reasoning_effort, opts.enable_thinking)}")
+            if !tools_json.is_empty() {
+                out.push("\n<tools>")
+                out.push(tools_json)
+                out.push("</tools>")
+            }
+            out.push("\n")
+        },
+        .Gemma34 => {
+            out.push("<bos>")
+            if !tools_json.is_empty() {
+                out.push("<start_of_turn>developer\n")
+                out.push(tools_json)
+                out.push("<end_of_turn>\n")
+            }
+        },
+        .MistralStrict => {
+            out.push("<s>")
+            if !tools_json.is_empty() {
+                out.push("[AVAILABLE_TOOLS]")
+                out.push(tools_json)
+                out.push("[/AVAILABLE_TOOLS]")
+            }
+        },
+        .Harmony => {
+            if !tools_json.is_empty() {
+                out.push("<|start|>developer<|message|>Tools: ")
+                out.push(tools_json)
+                out.push("<|end|>")
+            }
+        },
+        .Lfm23 => {
+            out.push("<|startoftext|>")
+            if !tools_json.is_empty() {
+                out.push("<|im_start|>system\n<|tool_list_start|>")
+                out.push(tools_json)
+                out.push("<|tool_list_end|><|im_end|>\n")
+            }
+        },
+        .Inkling2 => {
+            if !tools_json.is_empty() {
+                out.push("<|message_system|><|content_text|>Tools: ")
+                out.push(tools_json)
+                out.push("<|end_message|>")
+            }
+        },
+        .ChatMlQwen | .MiniMaxM3 => {
+            if !tools_json.is_empty() {
+                out.push("<|im_start|>system\n<tools>\n")
+                out.push(tools_json)
+                out.push("\n</tools><|im_end|>\n")
+            }
+        },
+        .MuseGlimmer => {
+            if !tools_json.is_empty() {
+                out.push("to=system<|message|>Tools: ")
+                out.push(tools_json)
+                out.push("<|eom|>")
+            }
+        },
+        .Ernie55 => {
+            if !tools_json.is_empty() {
+                out.push("<ernie:system>Tools: ")
+                out.push(tools_json)
+                out.push("</ernie:system>\n")
+            }
+        },
+    }
+    out
+}
+
+priv fn render_single_turn(
+    family: ChatTemplateFamily,
+    msg: ChatMessage,
+    keep_thinking: bool,
+) -> str {
+    let body = render_message_body(msg, family)
+    let think_text = if keep_thinking && !msg.reasoning_content.is_empty() {
+        msg.reasoning_content.clone()
+    } else {
+        ""
+    }
+    let out = ""
+    match family {
+        .ChatMlQwen => {
+            out.push("<|im_start|>")
+            out.push(msg.role)
+            out.push("\n")
+            if !think_text.is_empty() && msg.role == "assistant" {
+                out.push("<think>\n")
+                out.push(think_text)
+                out.push("\n</think>\n")
+            }
+            out.push(body)
+            out.push("<|im_end|>\n")
+        },
+        .MiniMaxM3 => {
+            out.push("<|im_start|>")
+            out.push(msg.role)
+            out.push("\n")
+            if !think_text.is_empty() && msg.role == "assistant" {
+                out.push("<mm:think>")
+                out.push(think_text)
+                out.push("</mm:think>")
+            }
+            out.push(body)
+            out.push("<|im_end|>\n")
+        },
+        .Llama3 => {
+            out.push("<|start_header_id|>")
+            out.push(msg.role)
+            out.push("<|end_header_id|>\n\n")
+            out.push(body)
+            out.push("<|eot_id|>")
+        },
+        .DeepSeekV4 => {
+            if msg.role == "system" {
+                out.push("<｜System｜>")
+                out.push(body)
+                out.push("\n")
+            } else if msg.role == "assistant" {
+                out.push("<｜Assistant｜>")
+                if !think_text.is_empty() {
+                    out.push("<think>")
+                    out.push(think_text)
+                    out.push("</think>")
+                }
+                out.push(body)
+                out.push("<｜end▁of▁sentence｜>")
+            } else {
+                out.push("<｜User｜>")
+                out.push(body)
+            }
+        },
+        .Gemma34 => {
+            let role_tag = if msg.role == "assistant" { "model" } else { msg.role.clone() }
+            out.push("<start_of_turn>")
+            out.push(role_tag)
+            out.push("\n")
+            if !think_text.is_empty() && msg.role == "assistant" {
+                out.push("<|channel>thought\n")
+                out.push(think_text)
+                out.push("<channel|>")
+            }
+            out.push(body)
+            out.push("<end_of_turn>\n")
+        },
+        .MistralStrict => {
+            if msg.role == "assistant" {
+                if !think_text.is_empty() {
+                    out.push("[THINK]")
+                    out.push(think_text)
+                    out.push("[/THINK]")
+                }
+                out.push(body)
+                out.push("</s>")
+            } else {
+                out.push("[INST] ")
+                out.push(body)
+                out.push(" [/INST]")
+            }
+        },
+        .Harmony => {
+            out.push("<|start|>")
+            out.push(msg.role)
+            if !think_text.is_empty() && msg.role == "assistant" {
+                out.push("<|channel|>analysis<|message|>")
+                out.push(think_text)
+                out.push("<|end|><|start|>assistant<|channel|>final<|message|>")
+            } else {
+                out.push("<|message|>")
+            }
+            out.push(body)
+            out.push("<|end|>")
+        },
+        .MuseGlimmer => {
+            if msg.role == "assistant" {
+                if !think_text.is_empty() {
+                    out.push("to=self<|message|>")
+                    out.push(think_text)
+                    out.push("<|eom|>")
+                }
+                out.push("to=user<|message|>")
+                out.push(body)
+                out.push("<|eom|>")
+            } else {
+                out.push("to=")
+                out.push(msg.role)
+                out.push("<|message|>")
+                out.push(body)
+                out.push("<|eom|>")
+            }
+        },
+        .Ernie55 => {
+            out.push("<ernie:")
+            out.push(msg.role)
+            out.push(">")
+            if !think_text.is_empty() && msg.role == "assistant" {
+                out.push("<ernie:think>")
+                out.push(think_text)
+                out.push("</ernie:think>")
+            }
+            out.push(body)
+            out.push("</ernie:")
+            out.push(msg.role)
+            out.push(">\n")
+        },
+        .Lfm23 => {
+            out.push("<|im_start|>")
+            out.push(msg.role)
+            out.push("\n")
+            out.push(body)
+            out.push("<|im_end|>\n")
+        },
+        .Inkling2 => {
+            if msg.role == "assistant" {
+                out.push("<|message_model|>")
+                if !think_text.is_empty() {
+                    out.push("<|content_thinking|>")
+                    out.push(think_text)
+                }
+                out.push("<|content_text|>")
+                out.push(body)
+                out.push("<|end_message|>")
+            } else if msg.role == "system" {
+                out.push("<|message_system|><|content_text|>")
+                out.push(body)
+                out.push("<|end_message|>")
+            } else {
+                out.push("<|message_user|><|content_text|>")
+                out.push(body)
+                out.push("<|end_message|>")
+            }
+        },
+    }
+    out
+}
+
+priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOptions) -> (str, u32) {
+    if !opts.add_generation_prompt {
+        return ("", 0u32)
+    }
+    let eff_think = opts.enable_thinking && !opts.utility_task && opts.reasoning_effort != .None
+    match family {
+        .ChatMlQwen => {
+            let base = "<|im_start|>assistant\n"
+            let strip_off = base.len().to_u32()
+            if eff_think {
+                base.push("<think>\n")
+            } else if opts.utility_task {
+                base.push("<think>\n\n</think>\n")
+            }
+            (base, strip_off)
+        },
+        .MiniMaxM3 => {
+            let base = "<|im_start|>assistant\n"
+            let strip_off = base.len().to_u32()
+            if eff_think { base.push("<mm:think>") }
+            (base, strip_off)
+        },
+        .Llama3 => ("<|start_header_id|>assistant<|end_header_id|>\n\n", 45u32),
+        .DeepSeekV4 => {
+            let base = "<｜Assistant｜>"
+            let strip_off = base.len().to_u32()
+            if eff_think {
+                base.push("<think>")
+            } else if opts.utility_task {
+                base.push("<think></think>")
+            }
+            (base, strip_off)
+        },
+        .Gemma34 => {
+            let base = "<start_of_turn>model\n"
+            let strip_off = base.len().to_u32()
+            if eff_think { base.push("<|channel>thought\n") }
+            (base, strip_off)
+        },
+        .MistralStrict => {
+            if eff_think { ("[THINK]", 0u32) } else { ("", 0u32) }
+        },
+        .Harmony => {
+            let base = "<|start|>assistant"
+            let strip_off = base.len().to_u32()
+            if eff_think {
+                base.push("<|channel|>analysis<|message|>")
+            } else {
+                base.push("<|channel|>final<|message|>")
+            }
+            (base, strip_off)
+        },
+        .MuseGlimmer => {
+            if eff_think { ("to=self<|message|>", 0u32) } else { ("to=user<|message|>", 0u32) }
+        },
+        .Ernie55 => {
+            let base = "<ernie:assistant>"
+            let strip_off = base.len().to_u32()
+            if eff_think { base.push("<ernie:think>") }
+            (base, strip_off)
+        },
+        .Lfm23 => ("<|im_start|>assistant\n", 22u32),
+        .Inkling2 => {
+            let base = "<|message_model|>"
+            let strip_off = base.len().to_u32()
+            if eff_think { base.push("<|content_thinking|>") } else { base.push("<|content_text|>") }
+            (base, strip_off)
+        },
+    }
+}
+
+priv fn sha256_hex_32(digest: [u8; 32]) -> str {
+    let hex_chars: [u8] = "0123456789abcdef"
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b = digest[i]
+        out.push(hex_chars[(b >> 4u8).to_u64()])
+        out.push(hex_chars[(b & 15u8).to_u64()])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+@inline
+@overflow(wrap)
+priv fn fnv1a_extend(seed: u64, data: [u8]) -> u64 {
+    let h = seed
+    for b in data {
+        h = (h ^ b.to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+/// Cached cumulative rendered prefix entry in `RenderMemoCache`.
+pub struct RenderMemoEntry {
+    pub digest_sha256: [u8; 32],
+    pub digest_fnv: u64,
+    pub turn_count: u32,
+    pub rendered_prefix: str,
+    pub turn_end_offsets: Vec<u32>,
+    pub stable_prefix_end: u32,
+    pub last_touch: u64,
+}
+
+/// Result of `RenderMemoCache.render_incremental`, including canonical KV prefix cache boundaries!
+pub struct RenderedChatPrompt {
+    pub prompt: str,
+    pub prefix_sha256_hex: str,
+    pub prefix_fnv64: u64,
+    pub cache_hit_turns: u32,
+    pub newly_rendered_turns: u32,
+    pub thinking_strip_offset: u32,
+    pub boundaries: bloodengine.runtime.CanonicalChatCacheBoundaries,
+}
+
+/// Bounded `O(new_turn)` incremental chat template memo cache backed by cumulative SHA-256 + FNV-1a
+/// digests and canonical KV prefix cache boundaries (`stable_prefix`, `pre_final_user`, 5-rung ladder).
+pub struct RenderMemoCache {
+    pub entries: Vec<RenderMemoEntry>,
+    pub max_entries: u32,
+    pub tick: u64,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+pub fn RenderMemoCache.new(max_entries: u32) -> RenderMemoCache {
+    let cap = if max_entries == 0u32 { 32u32 } else { max_entries }
+    RenderMemoCache {
+        entries: [],
+        max_entries: cap,
+        tick: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+    }
+}
+
+priv fn digest_turn_into(
+    mut sha: std.crypto.Sha256,
+    mut fnv: u64,
+    msg: ChatMessage,
+    keep_thinking: bool,
+) {
+    let sep: [u8] = [0x1Fu8]
+    sha.update(std.bytes.of_str(msg.role))
+    sha.update(sep)
+    sha.update(std.bytes.of_str(msg.content))
+    fnv = fnv1a_extend(fnv, std.bytes.of_str(msg.role))
+    fnv = fnv1a_extend(fnv, sep)
+    fnv = fnv1a_extend(fnv, std.bytes.of_str(msg.content))
+    for pt in msg.parts {
+        match pt {
+            .Text { text } => {
+                sha.update(std.bytes.of_str(text))
+                fnv = fnv1a_extend(fnv, std.bytes.of_str(text))
+            },
+            .Image { url, detail } => {
+                sha.update(std.bytes.of_str("IMG:"))
+                sha.update(std.bytes.of_str(url))
+                sha.update(std.bytes.of_str(detail))
+                fnv = fnv1a_extend(fnv, std.bytes.of_str(url))
+            },
+            .Audio { url } => {
+                sha.update(std.bytes.of_str("AUD:"))
+                sha.update(std.bytes.of_str(url))
+                fnv = fnv1a_extend(fnv, std.bytes.of_str(url))
+            },
+        }
+    }
+    if keep_thinking && !msg.reasoning_content.is_empty() {
+        sha.update(std.bytes.of_str("THINK:"))
+        sha.update(std.bytes.of_str(msg.reasoning_content))
+        fnv = fnv1a_extend(fnv, std.bytes.of_str(msg.reasoning_content))
+    }
+}
+
+/// Incrementally render `messages` in `O(new_turn)` using cumulative SHA-256 + FNV-1a prefix memo,
+/// honoring strict alternation (`vmlx#415`), `_vmlx_tool_property_order` (`vmlx-swift#809`),
+/// DeepSeek `drop_thinking_with_context_count` (`APPLE-MACOS-5NQ`), and `CanonicalChatCacheBoundaries`!
+pub fn RenderMemoCache.render_incremental(
+    mut cache: RenderMemoCache,
+    family: ChatTemplateFamily,
+    messages: [ChatMessage],
+    tools: [ToolDefSpec],
+    opts: ChatRenderOptions,
+) -> RenderedChatPrompt {
+    let eff_opts = if opts.utility_task {
+        opts.applying_utility_thinking_off()
+    } else {
+        opts
+    }
+    let folded = fold_strict_alternation_messages(family, messages)
+    let tools_json = serialize_tools_preserving_order(tools)
+    let preamble = render_preamble(family, tools_json, eff_opts)
+
+    // Determine which assistant turns keep historical thinking (`APPLE-MACOS-5NQ`)
+    let total_turns = folded.len()
+    let keep_flags: Vec<bool> = Vec.filled(total_turns, false)
+    if eff_opts.drop_thinking_with_context_count > 0u32 {
+        let rem = eff_opts.drop_thinking_with_context_count
+        let idx = total_turns
+        while idx > 0u64 && rem > 0u32 {
+            idx -= 1u64
+            if folded[idx].role == "assistant" {
+                keep_flags[idx] = true
+                rem -= 1u32
+            }
+        }
+    }
+
+    // Compute cumulative per-turn SHA-256 & FNV-1a digests
+    let sha = std.crypto.Sha256.new()
+    let fnv: u64 = 14695981039346656037u64
+    let fam_tag = "${family}|${eff_opts.enable_thinking}|${eff_opts.reasoning_effort}|${eff_opts.utility_task}|"
+    sha.update(std.bytes.of_str(fam_tag))
+    sha.update(std.bytes.of_str(preamble))
+    fnv = fnv1a_extend(fnv, std.bytes.of_str(fam_tag))
+    fnv = fnv1a_extend(fnv, std.bytes.of_str(preamble))
+
+    let turn_digests_sha: Vec<[u8; 32]> = Vec.with_capacity(total_turns)
+    let turn_digests_fnv: Vec<u64> = Vec.with_capacity(total_turns)
+    let ti: u64 = 0u64
+    while ti < total_turns {
+        digest_turn_into(mut sha, mut fnv, folded[ti], keep_flags[ti])
+        let snap: Vec<u8> = Vec.filled(32u64, 0u8)
+        sha.finish_into(mut snap)
+        let arr: [u8; 32] = [
+            snap[0], snap[1], snap[2], snap[3], snap[4], snap[5], snap[6], snap[7],
+            snap[8], snap[9], snap[10], snap[11], snap[12], snap[13], snap[14], snap[15],
+            snap[16], snap[17], snap[18], snap[19], snap[20], snap[21], snap[22], snap[23],
+            snap[24], snap[25], snap[26], snap[27], snap[28], snap[29], snap[30], snap[31],
+        ]
+        turn_digests_sha.push(arr)
+        turn_digests_fnv.push(fnv)
+        ti += 1u64
+    }
+
+    // Search longest cached prefix from `total_turns` down to `1`
+    let matched_turns: u64 = 0u64
+    let matched_entry_idx: u64 = cache.entries.len()
+    let probe = total_turns
+    while probe > 0u64 {
+        let want_fnv = turn_digests_fnv[probe - 1u64]
+        let want_sha = turn_digests_sha[probe - 1u64]
+        let ei: u64 = 0u64
+        while ei < cache.entries.len() {
+            if cache.entries[ei].turn_count.to_u64() == probe
+                && cache.entries[ei].digest_fnv == want_fnv
+                && std.crypto.ct_eq(cache.entries[ei].digest_sha256, want_sha)
+            {
+                matched_turns = probe
+                matched_entry_idx = ei
+                break
+            }
+            ei += 1u64
+        }
+        if matched_turns > 0u64 {
+            break
+        }
+        probe -= 1u64
+    }
+
+    let rendered = ""
+    let turn_ends: Vec<u32> = []
+    let stable_end: u32 = preamble.len().to_u32()
+
+    if matched_turns > 0u64 && matched_entry_idx < cache.entries.len() {
+        cache.tick += 1u64
+        cache.hits += 1u64
+        cache.entries[matched_entry_idx].last_touch = cache.tick
+        rendered = cache.entries[matched_entry_idx].rendered_prefix.clone()
+        turn_ends = cache.entries[matched_entry_idx].turn_end_offsets.clone()
+        stable_end = cache.entries[matched_entry_idx].stable_prefix_end
+    } else {
+        cache.misses += 1u64
+        rendered = preamble.clone()
+    }
+
+    // Render ONLY the new trailing turns (`O(new_turn)`)!
+    let k = matched_turns
+    while k < total_turns {
+        rendered.push(render_single_turn(family, folded[k], keep_flags[k]))
+        let end_off = rendered.len().to_u32()
+        turn_ends.push(end_off)
+        if k == 0u64 && folded[0].role == "system" {
+            stable_end = end_off
+        }
+        k += 1u64
+    }
+
+    let final_sha: [u8; 32] = if total_turns > 0u64 {
+        turn_digests_sha[total_turns - 1u64]
+    } else {
+        sha.finish()
+    }
+    let final_fnv = if total_turns > 0u64 {
+        turn_digests_fnv[total_turns - 1u64]
+    } else {
+        fnv
+    }
+
+    // Store newly rendered cumulative prefix in bounded LRU memo table
+    if total_turns > 0u64 && matched_turns < total_turns {
+        cache.tick += 1u64
+        let entry = RenderMemoEntry {
+            digest_sha256: final_sha,
+            digest_fnv: final_fnv,
+            turn_count: total_turns.to_u32(),
+            rendered_prefix: rendered.clone(),
+            turn_end_offsets: turn_ends.clone(),
+            stable_prefix_end: stable_end,
+            last_touch: cache.tick,
+        }
+        if cache.entries.len() < cache.max_entries.to_u64() {
+            cache.entries.push(entry)
+        } else {
+            let victim: u64 = 0u64
+            let oldest = cache.entries[0].last_touch
+            let vi: u64 = 1u64
+            while vi < cache.entries.len() {
+                if cache.entries[vi].last_touch < oldest {
+                    oldest = cache.entries[vi].last_touch
+                    victim = vi
+                }
+                vi += 1u64
+            }
+            cache.entries[victim] = entry
+        }
+    }
+
+    let gen_suf = render_generation_suffix(family, eff_opts)
+    let thinking_strip_off = rendered.len().to_u32() + gen_suf.1
+    rendered.push(gen_suf.0)
+
+    // Canonical KV prefix boundaries (`system+tools` stable root >= 1024, `pre_final_user`, 3/5-rung ladder!)
+    let stable_anchor = if stable_end >= 1024u32 { stable_end } else { 0u32 }
+    let boundaries = bloodengine.runtime.CanonicalChatCacheBoundaries.compute(turn_ends, stable_anchor, 8u32)
+
+    RenderedChatPrompt {
+        prompt: rendered,
+        prefix_sha256_hex: sha256_hex_32(final_sha),
+        prefix_fnv64: final_fnv,
+        cache_hit_turns: matched_turns.to_u32(),
+        newly_rendered_turns: (total_turns - matched_turns).to_u32(),
+        thinking_strip_offset: thinking_strip_off,
+        boundaries: boundaries,
+    }
+}
+
+priv fn read_str_array(arr_cur: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    let it = arr_cur
+    while true {
+        let elem = it.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(ec) = elem else { break }
+        if (try ec.as_str()) is .Ok(s) {
+            if !s.is_empty() {
+                out.push(s)
+            }
+        }
+    }
+    out
+}
+
+/// 5-schema `DeclaredReasoningEffort` capability parser covering real-world `jang_config.json` &
+/// `config.json` declarations:
+/// 1. `reasoning_effort: { levels, default, allows_none }`
+/// 2. `supported_reasoning_efforts` + `default_reasoning_effort`
+/// 3. `thinking_config: { efforts, default_effort, allow_disable }`
+/// 4. `reasoning: { effort_levels, default_effort }`
+/// 5. `jang.reasoning_effort` or boolean `enable_thinking` fallback
+pub fn parse_declared_reasoning_effort_config(raw_json: [u8]) -> Option<DeclaredReasoningEffort> {
+    let root = std.json.Cursor.new(raw_json)
+    if (root.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return .None
+    }
+
+    // Schema 1: `reasoning_effort` object
+    if (root.opt_field("reasoning_effort") catch { std.json.Bad { .. } => .None }) is .Some(re) {
+        if (re.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+            if (re.opt_field("levels") catch { std.json.Bad { .. } => .None }) is .Some(lv) {
+                let levels = read_str_array(lv)
+                if !levels.is_empty() {
+                    let def = re.str_or("default", levels[0]) catch { std.json.Bad { .. } => levels[0].clone() }
+                    let an = re.bool_or("allows_none", levels.contains("none")) catch { std.json.Bad { .. } => false }
+                    return .Some(DeclaredReasoningEffort {
+                        supported_levels: levels,
+                        default_level: def,
+                        allows_none: an,
+                    })
+                }
+            }
+        }
+    }
+
+    // Schema 2: `supported_reasoning_efforts` + `default_reasoning_effort`
+    if (root.opt_field("supported_reasoning_efforts") catch { std.json.Bad { .. } => .None }) is .Some(sre) {
+        let levels = read_str_array(sre)
+        if !levels.is_empty() {
+            let def = root.str_or("default_reasoning_effort", levels[0]) catch { std.json.Bad { .. } => levels[0].clone() }
+            let an = root.bool_or("allows_none_effort", levels.contains("none")) catch { std.json.Bad { .. } => levels.contains("none") }
+            return .Some(DeclaredReasoningEffort {
+                supported_levels: levels,
+                default_level: def,
+                allows_none: an,
+            })
+        }
+    }
+
+    // Schema 3: `thinking_config: { efforts, default_effort, allow_disable }`
+    if (root.opt_field("thinking_config") catch { std.json.Bad { .. } => .None }) is .Some(tc) {
+        if (tc.opt_field("efforts") catch { std.json.Bad { .. } => .None }) is .Some(ef) {
+            let levels = read_str_array(ef)
+            if !levels.is_empty() {
+                let def = tc.str_or("default_effort", levels[0]) catch { std.json.Bad { .. } => levels[0].clone() }
+                let an = tc.bool_or("allow_disable", levels.contains("none")) catch { std.json.Bad { .. } => false }
+                return .Some(DeclaredReasoningEffort {
+                    supported_levels: levels,
+                    default_level: def,
+                    allows_none: an,
+                })
+            }
+        }
+    }
+
+    // Schema 4: `reasoning: { effort_levels, default_effort }`
+    if (root.opt_field("reasoning") catch { std.json.Bad { .. } => .None }) is .Some(rs) {
+        if (rs.opt_field("effort_levels") catch { std.json.Bad { .. } => .None }) is .Some(el) {
+            let levels = read_str_array(el)
+            if !levels.is_empty() {
+                let def = rs.str_or("default_effort", levels[0]) catch { std.json.Bad { .. } => levels[0].clone() }
+                let an = rs.bool_or("allows_none", levels.contains("none")) catch { std.json.Bad { .. } => levels.contains("none") }
+                return .Some(DeclaredReasoningEffort {
+                    supported_levels: levels,
+                    default_level: def,
+                    allows_none: an,
+                })
+            }
+        }
+    }
+
+    // Schema 5: `jang.reasoning_effort` or top-level boolean `enable_thinking`
+    if (root.opt_field("jang") catch { std.json.Bad { .. } => .None }) is .Some(jg) {
+        if (jg.opt_field("reasoning_effort") catch { std.json.Bad { .. } => .None }) is .Some(jre) {
+            if (jre.opt_field("levels") catch { std.json.Bad { .. } => .None }) is .Some(jlv) {
+                let levels = read_str_array(jlv)
+                if !levels.is_empty() {
+                    let def = jre.str_or("default", levels[0]) catch { std.json.Bad { .. } => levels[0].clone() }
+                    let an = jre.bool_or("allows_none", levels.contains("none")) catch { std.json.Bad { .. } => false }
+                    return .Some(DeclaredReasoningEffort {
+                        supported_levels: levels,
+                        default_level: def,
+                        allows_none: an,
+                    })
+                }
+            }
+        }
+    }
+
+    if (root.opt_bool("enable_thinking") catch { std.json.Bad { .. } => .None }) is .Some(en) {
+        return .Some(DeclaredReasoningEffort {
+            supported_levels: ["low", "medium", "high"],
+            default_level: if en { "medium" } else { "low" },
+            allows_none: true,
+        })
+    }
+    .None
+}

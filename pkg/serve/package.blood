@@ -2,8 +2,8 @@
 Package {
     name: "bloodengine.serve"
     src: "."
-    caps: []
-    test_caps: []
+    caps: [.Fs, .Net]
+    test_caps: [.Fs, .Net]
     deps: [
         Dep { name: "bloodengine.core" },
         Dep { name: "bloodengine.runtime" },

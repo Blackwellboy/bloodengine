@@ -2736,3 +2736,323 @@ pub fn bench_serve_bytelevel_u8x16_ascii_32b(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+// ============================================================================
+// Wave 12A-3: Native `tokenizer.json` Loader, `RenderMemoCache` Chat Templates,
+// 5-Schema Effort Parser & Live 5-Door HTTP/1.1 + SSE Loopback Server
+// ============================================================================
+
+test "wave12a3: native tokenizer.json loader parses ByteLevel string/array merges, ignore_merges, Metaspace ByteFallback, prefix cache & streaming decode" {
+    // 1. ByteLevel `tokenizer.json` mixing string `"h i"` and HF v0.20+ array `["Ġ", "w"]` merges + added special tokens!
+    let bl_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"h\":1,\"i\":2,\"hi\":3,\"Ġ\":4,\"w\":5,\"o\":6,\"r\":7,\"l\":8,\"d\":9,\"Ġw\":10,\"Ġwo\":11,\"!\":12,\"Ċ\":13},\"merges\":[\"h i\",[\"Ġ\",\"w\"],[\"Ġw\",\"o\"]]},\"added_tokens\":[{\"id\":100,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":101,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(bl_json) else { assert false; return }
+    assert !tok.ignore_merges && tok.decoder == .ByteLevel && tok.eos_id == .Some(101i32)
+    assert tok.has_exact_token("hi") && !tok.has_exact_token("<unk>") && !tok.has_exact_token("missing")
+
+    // Encode with 16 B/cycle NEON `SpecialTokenTrie` + 4-way SIMD `BpeMergeTable`:
+    let ids: Vec<i32> = []
+    let n = tok.encode_into("<|im_start|>hi wo!<|im_end|>", mut ids)
+    assert n == 5u32 && ids == [100i32, 3i32, 11i32, 12i32, 101i32]
+
+    // Stream-decode 1 token at a time via 1-grapheme `IncrementalByteLevelState`!
+    let sdec = TokenizerStreamDecoder.for_tokenizer(tok)
+    assert sdec.use_byte_level
+    let streamed = ""
+    for tid in ids {
+        streamed.push(sdec.decode_stream_delta(tok, tid, true))
+    }
+    streamed.push(sdec.flush(tok))
+    assert streamed == "hi wo!"
+    assert tok.decode_all(ids, false) == "<|im_start|>hi wo!<|im_end|>"
+
+    // Fail-closed `IncrementalBPEPrefixCache` round-trip: cold insert on `\n` delimiter, warm hit on extension!
+    let r1 = tok.encode_with_prefix_cache("hi\n", "\n")
+    assert !r1.1 && r1.0 == [3i32, 13i32]
+    let r2 = tok.encode_with_prefix_cache("hi\nhi", "\n")
+    assert r2.1 && r2.0 == [3i32, 13i32, 3i32]
+
+    // 2. `ignore_merges: true` (`vmlx-swift#686`) emits whole-word ID directly in O(1)!
+    let ig_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{\"h\":1,\"i\":2,\"hi\":99},\"merges\":[]},\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(ig_tok) = parse_tokenizer_json(ig_json) else { assert false; return }
+    assert ig_tok.ignore_merges && ig_tok.encode("hi") == [99i32]
+
+    // 3. SentencePiece `Metaspace` + `ByteFallback` (`<0xE2><0x9C><0x93>` -> `"✓"`) via `PrefixDiffStreamingDetokenizer`!
+    let sp_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"▁\":0,\"o\":1,\"k\":2,\"▁ok\":3,\"<0xE2>\":4,\"<0x9C>\":5,\"<0x93>\":6},\"merges\":[\"▁ o\",\"▁o k\"]},\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"▁\"},\"decoder\":{\"type\":\"Sequence\",\"decoders\":[{\"type\":\"ByteFallback\"},{\"type\":\"Metaspace\",\"replacement\":\"▁\"}]}}"
+    let .Ok(sp_tok) = parse_tokenizer_json(sp_json) else { assert false; return }
+    let sp_dec = TokenizerStreamDecoder.for_tokenizer(sp_tok)
+    assert !sp_dec.use_byte_level
+    assert sp_tok.decode_all([3i32, 4i32, 5i32, 6i32], true) == "ok✓"
+
+    // 4. Error handling on invalid JSON / missing vocab
+    assert parse_tokenizer_json("not json").is_err()
+    assert parse_tokenizer_json("{}").is_err()
+}
+
+test "wave12a3: RenderMemoCache O(new_turn) templates, strict folding vmlx#415, tool order vmlx-swift#809, APPLE-MACOS-5NQ, utility off & 5-schema effort parser" {
+    // 1. Auto-detect all major template families
+    assert detect_chat_template_family("qwen3_5", "Qwen/Qwen3.5-35B") == .ChatMlQwen
+    assert detect_chat_template_family("deepseek_v4", "deepseek-ai/DeepSeek-V4.1") == .DeepSeekV4
+    assert detect_chat_template_family("gemma4", "google/gemma-4-27b") == .Gemma34
+    assert detect_chat_template_family("mistral4", "mistralai/Mistral-4") == .MistralStrict
+    assert detect_chat_template_family("gpt_oss", "openai/gpt-oss-120b") == .Harmony
+    assert detect_chat_template_family("minimax_m3", "MiniMaxAI/MiniMax-M3") == .MiniMaxM3
+    assert detect_chat_template_family("muse_glimmer", "muse/Muse-Glimmer") == .MuseGlimmer
+    assert detect_chat_template_family("ernie", "baidu/ERNIE-5.5") == .Ernie55
+    assert detect_chat_template_family("lfm2", "liquid/LFM2.5") == .Lfm23
+    assert detect_chat_template_family("inkling2", "inkling/Inkling-2") == .Inkling2
+    assert detect_chat_template_family("llama", "meta-llama/Llama-3.3-70B") == .Llama3
+
+    // 2. `_vmlx_tool_property_order` (`vmlx-swift#809`): preserves exact declared property order!
+    let tools: Vec<ToolDefSpec> = [
+        ToolDefSpec {
+            name: "write_file",
+            description: "Write file",
+            properties: [
+                ToolPropertySpec { name: "a_first", prop_type: "string" },
+                ToolPropertySpec { name: "m_mid", prop_type: "integer" },
+                ToolPropertySpec { name: "z_last", prop_type: "boolean" },
+            ],
+            property_order: ["z_last", "a_first", "m_mid"],
+            required: ["z_last"],
+        },
+    ]
+    let tool_wire = serialize_tools_preserving_order(tools)
+    assert tool_wire.contains("\"z_last\":{\"type\":\"boolean\"},\"a_first\":{\"type\":\"string\"},\"m_mid\":{\"type\":\"integer\"}")
+
+    // 3. Strict-alternation `system`/`developer` folding (`vmlx#415`) preserving multimodal parts!
+    let gemma_msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "system", content: "Be precise." },
+        ChatMessage { role: "developer", content: "Keep short." },
+        ChatMessage {
+            role: "user",
+            content: "Describe image",
+            parts: [
+                .Image { url: "data:image/png;base64,AA==", detail: "high" },
+                .Audio { url: "data:audio/wav;base64,AA==" },
+                .Text { text: "What is this?" },
+            ],
+        },
+        ChatMessage { role: "user", content: "Second user msg" },
+    ]
+    let folded = fold_strict_alternation_messages(.Gemma34, gemma_msgs)
+    assert folded.len() == 1u64 && folded[0].role == "user"
+    assert folded[0].content.contains("Be precise.") && folded[0].content.contains("Keep short.") && folded[0].content.contains("Second user msg")
+    assert folded[0].parts.len() == 4u64 // folded system text + Image + Audio + user Text!
+
+    let gcache = RenderMemoCache.new(16u32)
+    let gr = gcache.render_incremental(.Gemma34, gemma_msgs, [], ChatRenderOptions {})
+    assert gr.prompt.contains("<start_of_image>") && gr.prompt.contains("<start_of_audio>") && gr.prompt.contains("<|channel>thought\n")
+
+    // 4. DeepSeek-V4.1 `<｜System｜>Reasoning Effort: 3` + `drop_thinking_with_context_count = 1` (`APPLE-MACOS-5NQ`)
+    let ds_msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "user", content: "Turn 1" },
+        ChatMessage { role: "assistant", content: "Ans 1", reasoning_content: "OLD_THINK_DROP" },
+        ChatMessage { role: "user", content: "Turn 2" },
+        ChatMessage { role: "assistant", content: "Ans 2", reasoning_content: "RECENT_THINK_KEEP" },
+        ChatMessage { role: "user", content: "Turn 3" },
+    ]
+    let ds_opts = ChatRenderOptions { enable_thinking: true, reasoning_effort: .High, drop_thinking_with_context_count: 1u32 }
+    let dsr = gcache.render_incremental(.DeepSeekV4, ds_msgs, [], ds_opts)
+    assert dsr.prompt.contains("<｜System｜>Reasoning Effort: 3")
+    assert !dsr.prompt.contains("OLD_THINK_DROP")
+    assert dsr.prompt.contains("RECENT_THINK_KEEP")
+
+    // 5. `RenderMemoCache` O(new_turn) prefix memo + `CanonicalChatCacheBoundaries` (>= 1024 B stable system+tools!)
+    let big_sys = "System instructions: "
+    for _ in 0..80u32 { big_sys.push("always verify units; ") }
+    let memo = RenderMemoCache.new(16u32)
+    let t1_msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "system", content: big_sys.clone() },
+        ChatMessage { role: "user", content: "Hello" },
+    ]
+    let r1 = memo.render_incremental(.ChatMlQwen, t1_msgs, tools, ChatRenderOptions {})
+    assert r1.cache_hit_turns == 0u32 && r1.newly_rendered_turns == 2u32
+    assert r1.prefix_sha256_hex.len() == 64u64
+    assert r1.boundaries.stable_prefix_end >= 1024u32
+
+    let t2_msgs: Vec<ChatMessage> = [
+        ChatMessage { role: "system", content: big_sys },
+        ChatMessage { role: "user", content: "Hello" },
+        ChatMessage { role: "assistant", content: "Hi!" },
+        ChatMessage { role: "user", content: "Next question" },
+    ]
+    let r2 = memo.render_incremental(.ChatMlQwen, t2_msgs, tools, ChatRenderOptions {})
+    assert r2.cache_hit_turns == 2u32 && r2.newly_rendered_turns == 2u32 && memo.hits == 1u64
+    assert r2.boundaries.pre_final_user_end > r2.boundaries.stable_prefix_end
+
+    // 6. `applying_utility_thinking_off` (`osaurus#3980`) disables thinking deterministically!
+    let util_opts = (ChatRenderOptions {}).applying_utility_thinking_off()
+    let ur_qwen = memo.render_incremental(.ChatMlQwen, [ChatMessage { role: "user", content: "Title?" }], [], util_opts)
+    assert ur_qwen.prompt.ends_with("<think>\n\n</think>\n")
+    let ur_muse = memo.render_incremental(.MuseGlimmer, [ChatMessage { role: "user", content: "Title?" }], [], util_opts)
+    assert ur_muse.prompt.ends_with("to=user<|message|>")
+    let ur_harm = memo.render_incremental(.Harmony, [ChatMessage { role: "user", content: "Title?" }], [], util_opts)
+    assert ur_harm.prompt.ends_with("<|channel|>final<|message|>")
+
+    // 7. All 5 `DeclaredReasoningEffort` capability schemas parse and validate cleanly!
+    let s1 = parse_declared_reasoning_effort_config("{\"reasoning_effort\":{\"levels\":[\"low\",\"medium\",\"high\"],\"default\":\"medium\",\"allows_none\":false}}")
+    assert s1 is .Some(b1) && validate_declared_reasoning_effort(b1, .Some("high")) == .Ok(.High)
+    let s2 = parse_declared_reasoning_effort_config("{\"supported_reasoning_efforts\":[\"low\",\"high\"],\"default_reasoning_effort\":\"low\"}")
+    assert s2 is .Some(b2) && validate_declared_reasoning_effort(b2, .None) == .Ok(.Low)
+    let s3 = parse_declared_reasoning_effort_config("{\"thinking_config\":{\"efforts\":[\"low\",\"medium\"],\"default_effort\":\"medium\",\"allow_disable\":true}}")
+    assert s3 is .Some(b3) && b3.allows_none && validate_declared_reasoning_effort(b3, .Some("none")) == .Ok(.None)
+    let s4 = parse_declared_reasoning_effort_config("{\"reasoning\":{\"effort_levels\":[\"low\",\"medium\",\"high\",\"xhigh\"],\"default_effort\":\"high\"}}")
+    assert s4 is .Some(b4) && validate_declared_reasoning_effort(b4, .Some("xhigh")) == .Ok(.XHigh)
+    let s5 = parse_declared_reasoning_effort_config("{\"jang\":{\"reasoning_effort\":{\"levels\":[\"medium\",\"high\"],\"default\":\"high\"}}}")
+    assert s5 is .Some(b5) && validate_declared_reasoning_effort(b5, .None) == .Ok(.High)
+    let s5b = parse_declared_reasoning_effort_config("{\"enable_thinking\":true}")
+    assert s5b is .Some(b5b) && b5b.default_level == "medium"
+}
+
+priv fn make_test_http_req(
+    method: HttpMethod,
+    path: str,
+    body_str: str,
+    headers: Vec<(str, str)>,
+    loopback: bool,
+) -> HttpRequest {
+    let hdr_copy: Vec<(str, str)> = []
+    for kv in headers {
+        hdr_copy.push((kv.0.clone(), kv.1.clone()))
+    }
+    HttpRequest {
+        method: method,
+        path: path.clone(),
+        query: "",
+        headers: hdr_copy,
+        body: std.bytes.of_str(body_str),
+        remote_is_loopback: loopback,
+    }
+}
+
+test "wave12a3: 5-door HTTP/1.1+SSE router covers all 21 routes, security guards & live loopback TCP" {
+    let state = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        api_key: "secret-key-42",
+        allowed_origins: ["http://localhost:3000"],
+        allow_non_loopback: false,
+        model_id: "qwen3.5-35b",
+        max_context: 1024u32,
+        has_embedder: true,
+        has_reranker: true,
+    })
+    state.downloads.push(DownloadJobStatus {
+        id: "dl_1",
+        repo_id: "org/model",
+        bytes_done: 1024u64,
+        bytes_total: 4096u64,
+        state: "running",
+    })
+    let auth: Vec<(str, str)> = [("Authorization", "Bearer secret-key-42")]
+
+    // 1. Security guards: loopback, Origin CSRF 403 (`osaurus#3851`), constant-time API key auth, SSRF `#3577`!
+    let r_remote = dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/models", "", auth, false))
+    assert r_remote.status == 403u16 && std.text.from_utf8_lossy(r_remote.body).contains("loopback_only")
+
+    let r_csrf = dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/models", "", [("Authorization", "Bearer secret-key-42"), ("Origin", "https://evil.example")], true))
+    assert r_csrf.status == 403u16 && std.text.from_utf8_lossy(r_csrf.body).contains("browser_origin_refused")
+
+    let r_origin_ok = dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/models", "", [("Authorization", "Bearer secret-key-42"), ("Origin", "http://localhost:3000")], true))
+    assert r_origin_ok.status == 200u16
+
+    let r_noauth = dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/models", "", [("Authorization", "Bearer wrong")], true))
+    assert r_noauth.status == 401u16
+    let r_xkey = dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/models", "", [("x-api-key", "secret-key-42")], true))
+    assert r_xkey.status == 200u16
+    // `/health` works even without API key for liveness probes!
+    let r_health = dispatch_http_request(mut state, make_test_http_req(.Get, "/health", "", [], true))
+    assert r_health.status == 200u16 && std.text.from_utf8_lossy(r_health.body).contains("\"kv_precision\":\"Q8_0\"")
+
+    // `#3577` SSRF image URL blocked; `data:` base64 allowed!
+    let r_ssrf = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":[{\"image_url\":{\"url\":\"http://169.254.169.254/latest\"}}]}]}", auth, true))
+    assert r_ssrf.status == 400u16
+    let r_data_ok = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":[{\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\"}}]}]}", auth, true))
+    assert r_data_ok.status == 200u16
+
+    // 2. Protocol error semantics: `413 prompt_too_long`, `422 tool_choice_violation` preserving usage, `503 empty_tool_task`!
+    let r_413 = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/completions", "{\"prompt\":\"hi\",\"prompt_tokens\":2048}", auth, true))
+    assert r_413.status == 413u16 && std.text.from_utf8_lossy(r_413.body).contains("prompt_too_long")
+
+    let r_422 = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/completions", "{\"prompt\":\"hi\",\"prompt_tokens\":12,\"tool_choice\":\"required\",\"simulate_no_tool_emitted\":true}", auth, true))
+    let b_422 = std.text.from_utf8_lossy(r_422.body)
+    assert r_422.status == 422u16 && b_422.contains("tool_choice_violation") && b_422.contains("\"prompt_tokens\":12") && b_422.contains("\"total_tokens\":16")
+
+    let r_503_tool = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/completions", "{\"prompt\":\"hi\",\"simulate_empty_tool_task\":true}", auth, true))
+    assert r_503_tool.status == 503u16 && std.text.from_utf8_lossy(r_503_tool.body).contains("empty_tool_task")
+
+    // 3. All 5 doors (OpenAI Chat/Responses/Completions, Anthropic Messages, Ollama Chat/Generate/Embed/Tags/Show)
+    let r_chat_sse = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/completions", "{\"prompt\":\"hi\",\"stream\":true}", auth, true))
+    assert r_chat_sse.status == 200u16 && r_chat_sse.is_sse && std.text.from_utf8_lossy(r_chat_sse.body).contains("data: [DONE]")
+    let r_resp_sse = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/responses", "{\"input\":\"hi\",\"stream\":true}", auth, true))
+    assert r_resp_sse.status == 200u16 && r_resp_sse.is_sse && std.text.from_utf8_lossy(r_resp_sse.body).contains("response.completed")
+    let r_cmpl = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/completions", "{\"prompt\":\"hi\"}", auth, true))
+    assert r_cmpl.status == 200u16
+    let r_anth_sse = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/messages", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}", auth, true))
+    assert r_anth_sse.status == 200u16 && r_anth_sse.is_sse && std.text.from_utf8_lossy(r_anth_sse.body).contains("message_stop")
+
+    let r_ochat = dispatch_http_request(mut state, make_test_http_req(.Post, "/api/chat", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", auth, true))
+    assert r_ochat.status == 200u16 && std.text.from_utf8_lossy(r_ochat.body).contains("\"done\":true")
+    let r_ogen = dispatch_http_request(mut state, make_test_http_req(.Post, "/api/generate", "{\"prompt\":\"hi\"}", auth, true))
+    assert r_ogen.status == 200u16
+    let r_oemb_bad = dispatch_http_request(mut state, make_test_http_req(.Post, "/api/embed", "{\"prompt_tokens\":2048,\"truncate\":false}", auth, true))
+    assert r_oemb_bad.status == 400u16
+    let r_oemb_ok = dispatch_http_request(mut state, make_test_http_req(.Post, "/api/embed", "{\"prompt_tokens\":8,\"truncate\":false}", auth, true))
+    assert r_oemb_ok.status == 200u16
+    let r_oemb_leg = dispatch_http_request(mut state, make_test_http_req(.Post, "/api/embeddings", "{}", auth, true))
+    assert r_oemb_leg.status == 200u16 && std.text.from_utf8_lossy(r_oemb_leg.body).contains("\"embedding\":")
+    assert dispatch_http_request(mut state, make_test_http_req(.Get, "/api/tags", "", auth, true)).status == 200u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/api/show", "{}", auth, true)).status == 200u16
+
+    // 4. Embeddings (`base64` + `dimensions` + `503` when disabled), Rerank, Probes, SystemOne & Admin
+    let r_emb_b64 = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/embeddings", "{\"encoding_format\":\"base64\",\"dimensions\":2}", auth, true))
+    assert r_emb_b64.status == 200u16 && std.text.from_utf8_lossy(r_emb_b64.body).contains("\"object\":\"list\"")
+    state.config.has_embedder = false
+    let r_emb_503 = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/embeddings", "{}", auth, true))
+    assert r_emb_503.status == 503u16
+    state.config.has_embedder = true
+
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/rerank", "{\"query\":\"\",\"documents\":[\"a\"]}", auth, true)).status == 400u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/rerank", "{\"query\":\"hi\",\"documents\":[\"a\",\"b\"],\"top_n\":1}", auth, true)).status == 200u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/probes/next-token", "{}", auth, true)).status == 200u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/probes/choice", "{}", auth, true)).status == 200u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/systemone", "{}", auth, true)).status == 200u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/systemone/models", "", auth, true)).status == 200u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Get, "/admin/cache-stats", "", auth, true)).status == 200u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Get, "/admin/downloads", "", auth, true)).status == 200u16
+    let r_dl_cancel = dispatch_http_request(mut state, make_test_http_req(.Post, "/admin/downloads/cancel", "{\"id\":\"dl_1\"}", auth, true))
+    assert r_dl_cancel.status == 200u16 && state.downloads[0].state == "cancelled"
+
+    // 5. Real live kernel loopback TCP HTTP/1.1 + SSE wire verification (`std.sys.Net`)!
+    provide { std.sys.Net.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch {
+            e => { std.sys.Net.close_quiet(move listener); fail e }
+        }
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+            e => { std.sys.Net.close_quiet(move listener); fail e }
+        }
+        let wire_req: [u8] = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-key-42\r\nContent-Type: application/json\r\nContent-Length: 31\r\n\r\n{\"prompt\":\"ping\",\"stream\":true}"
+        std.sys.Net.send(client, wire_req) catch {
+            e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e }
+        }
+        let peer = std.sys.Net.accept(listener) catch {
+            e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e }
+        }
+        serve_single_tcp_connection(move peer, mut state, true) catch {
+            e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e }
+        }
+        let rx = std.bytes.Bytes.with_capacity(4096u64)
+        let _ = std.sys.Net.recv(client, mut rx) catch {
+            e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e }
+        }
+        std.sys.Net.close_quiet(move client)
+        std.sys.Net.close_quiet(move listener)
+        let wire_resp = std.text.from_utf8_lossy(rx.view_of())
+        assert wire_resp.starts_with("HTTP/1.1 200 OK\r\n")
+        assert wire_resp.contains("Content-Type: text/event-stream\r\n")
+        assert wire_resp.contains("Cache-Control: no-cache, no-transform\r\n")
+        assert wire_resp.contains("X-Accel-Buffering: no\r\n")
+        assert wire_resp.contains("data: [DONE]\n\n")
+    }
+}
