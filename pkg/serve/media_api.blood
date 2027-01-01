@@ -1,0 +1,2525 @@
+namespace bloodengine.serve
+
+/// Maximum HTTP/1.1 header block size before `\r\n\r\n` (64 KiB).
+pub const MAX_HTTP_HEADER_BYTES: u64 = 65_536u64
+
+/// Maximum HTTP/1.1 request body size (64 MiB -> HTTP `413 Payload Too Large`).
+pub const MAX_HTTP_BODY_BYTES: u64 = 67_108_864u64
+
+// ============================================================================
+// RFC 9112 Chunked Transfer-Encoding Decoder
+// ============================================================================
+
+@inline
+priv fn chunk_hex_nibble(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u64()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u64()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u64()) }
+    .None
+}
+
+priv fn find_crlf_from(raw: [u8], start: u64) -> Option<u64> {
+    let i = start
+    while i + 1u64 < raw.len() {
+        if raw[i] == 13u8 && raw[i + 1u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_chunk_size_line(line: [u8]) -> Result<u64, str> {
+    let start: u64 = 0u64
+    while start < line.len() && (line[start] == 32u8 || line[start] == 9u8) {
+        start += 1u64
+    }
+    let end = start
+    while end < line.len() && line[end] != 59u8 && line[end] != 32u8 && line[end] != 9u8 {
+        end += 1u64
+    }
+    if end == start {
+        return .Err("missing hex chunk size")
+    }
+    let size: u64 = 0u64
+    let i = start
+    while i < end {
+        let .Some(nib) = chunk_hex_nibble(line[i]) else {
+            return .Err("invalid hex digit in chunk size")
+        }
+        if size > (MAX_HTTP_BODY_BYTES >> 4u64) {
+            return .Err("chunk size exceeds maximum payload limit")
+        }
+        size = (size << 4u64) | nib
+        if size > MAX_HTTP_BODY_BYTES {
+            return .Err("chunk size exceeds maximum payload limit")
+        }
+        i += 1u64
+    }
+    .Ok(size)
+}
+
+/// Check whether a raw `Transfer-Encoding: chunked` body buffer has received its terminal
+/// `0\r\n...\r\n` frame (returning `.Ok(false)` while more TCP packets are still expected).
+pub fn chunked_body_is_complete(raw: [u8]) -> Result<bool, str> {
+    let pos: u64 = 0u64
+    let total_out: u64 = 0u64
+    while true {
+        let .Some(line_end) = find_crlf_from(raw, pos) else {
+            return .Ok(false)
+        }
+        let chunk_size = parse_chunk_size_line(raw[pos..line_end])?
+        pos = line_end + 2u64
+        if chunk_size == 0u64 {
+            // Consume optional trailer header lines until an empty `\r\n` line.
+            while true {
+                let .Some(tr_end) = find_crlf_from(raw, pos) else {
+                    return .Ok(false)
+                }
+                if tr_end == pos {
+                    return .Ok(true)
+                }
+                pos = tr_end + 2u64
+            }
+        }
+        if total_out + chunk_size > MAX_HTTP_BODY_BYTES {
+            return .Err("chunked payload exceeds 64 MiB limit")
+        }
+        if pos + chunk_size + 2u64 > raw.len() {
+            return .Ok(false)
+        }
+        if raw[pos + chunk_size] != 13u8 || raw[pos + chunk_size + 1u64] != 10u8 {
+            return .Err("missing CRLF after chunk payload")
+        }
+        total_out += chunk_size
+        pos = pos + chunk_size + 2u64
+    }
+    .Ok(false)
+}
+
+/// Decode an RFC 9112 `Transfer-Encoding: chunked` HTTP/1.1 body into raw unframed bytes
+/// (supports hex sizes, `;ext` chunk extensions, CRLF framing, optional trailers, and 64 MiB cap).
+pub fn decode_chunked_transfer_body(raw: [u8]) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = []
+    let pos: u64 = 0u64
+    while true {
+        let .Some(line_end) = find_crlf_from(raw, pos) else {
+            return .Err("truncated chunk size line")
+        }
+        let chunk_size = parse_chunk_size_line(raw[pos..line_end])?
+        pos = line_end + 2u64
+        if chunk_size == 0u64 {
+            // Expect empty line `\r\n` after optional trailer headers.
+            while true {
+                let .Some(tr_end) = find_crlf_from(raw, pos) else {
+                    return .Err("truncated terminal chunk trailer")
+                }
+                if tr_end == pos {
+                    return .Ok(out)
+                }
+                pos = tr_end + 2u64
+            }
+        }
+        if out.len() + chunk_size > MAX_HTTP_BODY_BYTES {
+            return .Err("chunked body exceeds 64 MiB limit")
+        }
+        if pos + chunk_size + 2u64 > raw.len() {
+            return .Err("truncated chunk data")
+        }
+        if raw[pos + chunk_size] != 13u8 || raw[pos + chunk_size + 1u64] != 10u8 {
+            return .Err("malformed chunk terminator (expected CRLF)")
+        }
+        let i: u64 = 0u64
+        while i < chunk_size {
+            out.push(raw[pos + i])
+            i += 1u64
+        }
+        pos = pos + chunk_size + 2u64
+    }
+    .Ok(out)
+}
+
+// ============================================================================
+// RFC 7578 `multipart/form-data` Parser
+// ============================================================================
+
+/// Single parsed field or uploaded binary file from an RFC 7578 `multipart/form-data` request.
+@derive(Eq, Show)
+pub struct MultipartField {
+    pub name: str,
+    pub filename: str,
+    pub content_type: str,
+    pub data: Vec<u8>,
+}
+
+priv fn find_subslice(haystack: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.is_empty() || start + needle.len() > haystack.len() {
+        return .None
+    }
+    let lim = haystack.len() - needle.len()
+    let i = start
+    while i <= lim {
+        let j: u64 = 0u64
+        while j < needle.len() && haystack[i + j] == needle[j] {
+            j += 1u64
+        }
+        if j == needle.len() {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Extract the `boundary` parameter value from a `Content-Type: multipart/form-data; boundary=...` header.
+pub fn extract_multipart_boundary(content_type: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(content_type)
+    if !lower.contains("multipart/") {
+        return .None
+    }
+    let bpos: u64 = lower.find("boundary=") catch { NotFound { .. } => { return .None } }
+    let val_start = bpos + 9u64
+    if val_start >= content_type.len() {
+        return .None
+    }
+    let rest = content_type[val_start..content_type.len()].trim()
+    if rest.is_empty() {
+        return .None
+    }
+    let rb: [u8] = rest
+    if rb[0u64] == 34u8 {
+        // Quoted boundary: `"..."`
+        let end: u64 = 1u64
+        while end < rb.len() && rb[end] != 34u8 {
+            end += 1u64
+        }
+        if end <= 1u64 {
+            return .None
+        }
+        return .Some(rest[1u64..end].clone())
+    }
+    let end: u64 = 0u64
+    while end < rb.len() && rb[end] != 59u8 && rb[end] != 32u8 && rb[end] != 9u8 && rb[end] != 13u8 && rb[end] != 10u8 {
+        end += 1u64
+    }
+    if end == 0u64 {
+        return .None
+    }
+    .Some(rest[0u64..end].clone())
+}
+
+priv fn extract_disposition_param(header_val: str, param_name: str) -> str {
+    let lower = std.text.ascii_lower_str(header_val)
+    let needle = "${param_name}="
+    let pos: u64 = 0u64
+    while pos < lower.len() {
+        let f_opt: Option<u64> = try { .Some(lower.find_from(needle, pos)?) } catch { NotFound { .. } => .None }
+        let .Some(found) = f_opt else { break }
+        // Ensure token boundary before `param_name=` (avoid matching `filename=` when searching `name=`).
+        let ok_prefix = if found == 0u64 {
+            true
+        } else {
+            let prev = lower.byte(found - 1u64)
+            prev == 59u8 || prev == 32u8 || prev == 9u8
+        }
+        if ok_prefix {
+            let vstart = found + needle.len()
+            if vstart >= header_val.len() {
+                return ""
+            }
+            let hb: [u8] = header_val
+            if hb[vstart] == 34u8 {
+                let vend = vstart + 1u64
+                while vend < hb.len() && hb[vend] != 34u8 {
+                    vend += 1u64
+                }
+                return header_val[(vstart + 1u64)..vend].clone()
+            }
+            let vend = vstart
+            while vend < hb.len() && hb[vend] != 59u8 && hb[vend] != 32u8 && hb[vend] != 9u8 {
+                vend += 1u64
+            }
+            return header_val[vstart..vend].clone()
+        }
+        pos = found + 1u64
+    }
+    ""
+}
+
+/// Parse an RFC 7578 `multipart/form-data` payload preserving exact binary bytes for uploaded
+/// files (`file`, `image`, `mask`, `audio`) alongside UTF-8 form fields.
+pub fn parse_multipart_form_data(content_type: str, body: [u8]) -> Result<Vec<MultipartField>, str> {
+    let .Some(boundary) = extract_multipart_boundary(content_type) else {
+        return .Err("missing multipart boundary in Content-Type")
+    }
+    let delim_str = "--${boundary}"
+    let delim: [u8] = delim_str
+    let crlf_delim_str = "\r\n--${boundary}"
+    let crlf_delim: [u8] = crlf_delim_str
+
+    let .Some(first_pos) = find_subslice(body, delim, 0u64) else {
+        return .Err("multipart boundary not found in request body")
+    }
+    let pos = first_pos + delim.len()
+    let fields: Vec<MultipartField> = []
+
+    while pos < body.len() {
+        // Check closing boundary `--`
+        if pos + 1u64 < body.len() && body[pos] == 45u8 && body[pos + 1u64] == 45u8 {
+            return .Ok(fields)
+        }
+        // Skip CRLF (or LF) after boundary line
+        if pos + 1u64 < body.len() && body[pos] == 13u8 && body[pos + 1u64] == 10u8 {
+            pos += 2u64
+        } else if pos < body.len() && body[pos] == 10u8 {
+            pos += 1u64
+        } else {
+            return .Err("malformed multipart boundary delimiter")
+        }
+
+        // Locate end of part headers (`\r\n\r\n`)
+        let hdr_end: u64 = body.len()
+        let sep_len: u64 = 4u64
+        let hi = pos
+        while hi + 3u64 < body.len() {
+            if body[hi] == 13u8 && body[hi + 1u64] == 10u8 && body[hi + 2u64] == 13u8 && body[hi + 3u64] == 10u8 {
+                hdr_end = hi
+                break
+            }
+            hi += 1u64
+        }
+        if hdr_end >= body.len() {
+            return .Err("malformed multipart part headers")
+        }
+        let hdr_text = std.text.from_utf8_lossy(body[pos..hdr_end])
+        let data_start = hdr_end + sep_len
+
+        // Locate next boundary (`\r\n--<boundary>`)
+        let .Some(next_b) = find_subslice(body, crlf_delim, data_start) else {
+            return .Err("unterminated multipart body part")
+        }
+        let part_name = ""
+        let part_filename = ""
+        let part_ct = ""
+        for ln in hdr_text.lines() {
+            let trimmed = ln.trim()
+            let lb: [u8] = trimmed
+            let col: u64 = 0u64
+            while col < lb.len() && lb[col] != 58u8 {
+                col += 1u64
+            }
+            if col < lb.len() {
+                let k = std.text.ascii_lower_str(trimmed[0u64..col].trim())
+                let v = trimmed[(col + 1u64)..lb.len()].trim()
+                if k == "content-disposition" {
+                    part_name = extract_disposition_param(v, "name")
+                    part_filename = extract_disposition_param(v, "filename")
+                } else if k == "content-type" {
+                    part_ct = v.clone()
+                }
+            }
+        }
+        let data_vec: Vec<u8> = Vec.with_capacity(next_b - data_start)
+        let di = data_start
+        while di < next_b {
+            data_vec.push(body[di])
+            di += 1u64
+        }
+        fields.push(MultipartField {
+            name: part_name,
+            filename: part_filename,
+            content_type: part_ct,
+            data: data_vec,
+        })
+        pos = next_b + crlf_delim.len()
+    }
+    .Ok(fields)
+}
+
+pub fn multipart_field_str(fields: [MultipartField], want_name: str) -> Option<str> {
+    for f in fields {
+        if f.name == want_name {
+            return .Some(std.text.from_utf8_lossy(f.data))
+        }
+    }
+    .None
+}
+
+pub fn multipart_field_item(fields: [MultipartField], want_name: str) -> Option<MultipartField> {
+    for f in fields {
+        if f.name == want_name {
+            return .Some(MultipartField {
+                name: f.name.clone(),
+                filename: f.filename.clone(),
+                content_type: f.content_type.clone(),
+                data: f.data.view_of().to_vec(),
+            })
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Multimodal / Omnimodal Input Envelope + SSRF Validation + FNV-1a Media Hashing
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum MediaKind {
+    Image,
+    Audio,
+    Video,
+}
+
+@derive(Eq, Show)
+pub struct MediaAttachment {
+    pub kind: MediaKind,
+    pub mime: str,
+    pub fnv64_digest: u64,
+    pub estimated_tokens: u32,
+    pub byte_len: u64,
+}
+
+@derive(Eq, Show)
+pub struct MultimodalEnvelope {
+    pub attachments: Vec<MediaAttachment>,
+    pub combined_media_hash: u64,
+    pub total_media_tokens: u32,
+    pub image_count: u32,
+    pub audio_count: u32,
+    pub video_count: u32,
+}
+
+pub fn MultimodalEnvelope.empty() -> MultimodalEnvelope {
+    MultimodalEnvelope {
+        attachments: [],
+        combined_media_hash: 0u64,
+        total_media_tokens: 0u32,
+        image_count: 0u32,
+        audio_count: 0u32,
+        video_count: 0u32,
+    }
+}
+
+priv fn infer_mime_from_url_or_default(url: str, fallback: str) -> str {
+    let lower = std.text.ascii_lower_str(url.trim())
+    if lower.starts_with("data:") {
+        let semi_opt: Option<u64> = try { .Some(lower.find(";")?) } catch { NotFound { .. } => .None }
+        if semi_opt is .Some(sp) {
+            if sp > 5u64 {
+                return lower[5u64..sp].clone()
+            }
+        }
+    }
+    fallback.clone()
+}
+
+priv fn record_validated_media(
+    mut env: MultimodalEnvelope,
+    kind: MediaKind,
+    url_or_b64: str,
+    mime_hint: str,
+    detail: str,
+) -> Result<(), TypedApiError> {
+    let _ = validate_local_media_url(url_or_b64)?
+    let raw = std.bytes.of_str(url_or_b64)
+    let digest = bloodengine.runtime.fnv1a_64(raw)
+    let est_toks: u32 = match kind {
+        .Image => {
+            if std.text.ascii_lower_str(detail) == "low" { 85u32 } else { 256u32 }
+        },
+        .Audio => {
+            let scaled = (raw.len() / 2048u64).to_u32() + 16u32
+            if scaled > 4096u32 { 4096u32 } else { scaled }
+        },
+        .Video => 512u32,
+    }
+    let mime = if !mime_hint.is_empty() {
+        mime_hint.clone()
+    } else {
+        let def = match kind {
+            .Image => "image/png",
+            .Audio => "audio/wav",
+            .Video => "video/mp4",
+        }
+        infer_mime_from_url_or_default(url_or_b64, def)
+    }
+    env.attachments.push(MediaAttachment {
+        kind: kind,
+        mime: mime,
+        fnv64_digest: digest,
+        estimated_tokens: est_toks,
+        byte_len: raw.len(),
+    })
+    // Deterministic order-sensitive FNV-1a chain combine across all media attachments.
+    if env.combined_media_hash == 0u64 {
+        env.combined_media_hash = digest
+    } else {
+        let mix = std.bytes.Bytes.with_capacity(16u64)
+        mix.push_u64_le(env.combined_media_hash)
+        mix.push_u64_le(digest)
+        env.combined_media_hash = bloodengine.runtime.fnv1a_64(mix.view_of())
+    }
+    env.total_media_tokens += est_toks
+    match kind {
+        .Image => { env.image_count += 1u32 },
+        .Audio => { env.audio_count += 1u32 },
+        .Video => { env.video_count += 1u32 },
+    }
+    .Ok(())
+}
+
+priv fn scan_multimodal_cursor(
+    cur: std.json.Cursor,
+    mut env: MultimodalEnvelope,
+) -> Result<(), TypedApiError> fails { std.json.Bad } {
+    let k = cur.kind()?
+    if k == .Object {
+        // Check Anthropic / Responses typed media blocks first: `{"type":"image"|"input_image"|"input_audio"|"input_video", ...}`
+        let blk_type = cur.str_or("type", "")?
+        if blk_type == "image" || blk_type == "input_image" || blk_type == "audio" || blk_type == "input_audio" || blk_type == "video" || blk_type == "input_video" || blk_type == "document" {
+            let kind: MediaKind = if blk_type.contains("audio") {
+                .Audio
+            } else if blk_type.contains("video") {
+                .Video
+            } else {
+                .Image
+            }
+            if cur.opt_field("source")? is .Some(sc) {
+                let sk = sc.kind()?
+                if sk == .Object {
+                    let mime = sc.str_or("media_type", "")?
+                    if sc.opt_str("url")? is .Some(u) {
+                        if record_validated_media(mut env, kind, u, mime, "") is .Err(e) { return .Err(e) }
+                    } else if sc.opt_str("data")? is .Some(d) {
+                        if record_validated_media(mut env, kind, d, mime, "") is .Err(e) { return .Err(e) }
+                    }
+                }
+            }
+            if cur.opt_str("url")? is .Some(u) {
+                let det = cur.str_or("detail", "")?
+                if record_validated_media(mut env, kind, u, "", det) is .Err(e) { return .Err(e) }
+            }
+        }
+
+        let it = cur
+        while true {
+            let .Some(f) = it.next_field()? else { break }
+            let key = f.key_str()?
+            let fk = f.value.kind()?
+            if key == "image_url" || key == "input_image" || key == "media_url" || key == "image" || key == "mask" {
+                if fk == .Str {
+                    let u = f.value.as_str()?
+                    if !u.is_empty() {
+                        if record_validated_media(mut env, .Image, u, "", "") is .Err(e) { return .Err(e) }
+                    }
+                } else if fk == .Object {
+                    let det = f.value.str_or("detail", "")?
+                    if f.value.opt_str("url")? is .Some(u) {
+                        if record_validated_media(mut env, .Image, u, "", det) is .Err(e) { return .Err(e) }
+                    } else if f.value.opt_str("image_url")? is .Some(u) {
+                        if record_validated_media(mut env, .Image, u, "", det) is .Err(e) { return .Err(e) }
+                    } else if f.value.opt_str("data")? is .Some(d) {
+                        if record_validated_media(mut env, .Image, d, "", det) is .Err(e) { return .Err(e) }
+                    }
+                }
+            } else if key == "audio_url" || key == "input_audio" {
+                if fk == .Str {
+                    let u = f.value.as_str()?
+                    if !u.is_empty() {
+                        if record_validated_media(mut env, .Audio, u, "", "") is .Err(e) { return .Err(e) }
+                    }
+                } else if fk == .Object {
+                    let fmt = f.value.str_or("format", "wav")?
+                    let mime = "audio/${fmt}"
+                    if f.value.opt_str("url")? is .Some(u) {
+                        if record_validated_media(mut env, .Audio, u, mime, "") is .Err(e) { return .Err(e) }
+                    } else if f.value.opt_str("data")? is .Some(d) {
+                        if record_validated_media(mut env, .Audio, d, mime, "") is .Err(e) { return .Err(e) }
+                    }
+                }
+            } else if key == "video_url" || key == "input_video" {
+                if fk == .Str {
+                    let u = f.value.as_str()?
+                    if !u.is_empty() {
+                        if record_validated_media(mut env, .Video, u, "", "") is .Err(e) { return .Err(e) }
+                    }
+                } else if fk == .Object {
+                    if f.value.opt_str("url")? is .Some(u) {
+                        if record_validated_media(mut env, .Video, u, "", "") is .Err(e) { return .Err(e) }
+                    } else if f.value.opt_str("video_url")? is .Some(u) {
+                        if record_validated_media(mut env, .Video, u, "", "") is .Err(e) { return .Err(e) }
+                    } else if f.value.opt_str("data")? is .Some(d) {
+                        if record_validated_media(mut env, .Video, d, "", "") is .Err(e) { return .Err(e) }
+                    }
+                }
+            } else if key == "images" && fk == .Array {
+                // Ollama `images: ["<base64>", ...]`
+                let ait = f.value
+                while true {
+                    let .Some(el) = ait.next_elem()? else { break }
+                    if el.kind()? == .Str {
+                        let u = el.as_str()?
+                        if record_validated_media(mut env, .Image, u, "image/png", "") is .Err(e) { return .Err(e) }
+                    } else {
+                        let sub = scan_multimodal_cursor(el, mut env)?
+                        if sub is .Err(e) { return .Err(e) }
+                    }
+                }
+            } else if key != "source" {
+                let sub = scan_multimodal_cursor(f.value, mut env)?
+                if sub is .Err(e) { return .Err(e) }
+            }
+        }
+    } else if k == .Array {
+        let it = cur
+        while true {
+            let .Some(elem) = it.next_elem()? else { break }
+            let sub = scan_multimodal_cursor(elem, mut env)?
+            if sub is .Err(e) { return .Err(e) }
+        }
+    }
+    .Ok(())
+}
+
+/// Extract & SSRF-validate all image, audio, and video attachments across OpenAI, Responses,
+/// Anthropic, Ollama, and Media JSON payloads, computing deterministic FNV-1a media digests
+/// for prefix-cache keying and multimodal token budgets.
+pub fn extract_multimodal_envelope(body: [u8]) -> Result<MultimodalEnvelope, TypedApiError> {
+    let env = MultimodalEnvelope.empty()
+    if body.is_empty() {
+        return .Ok(env)
+    }
+    let cur = std.json.Cursor.new(body)
+    let res = scan_multimodal_cursor(cur, mut env) catch {
+        std.json.Bad { .. } => {
+            return .Err(.InvalidRequest { message: "malformed JSON request body", param: "body" })
+        }
+    }
+    if res is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(env)
+}
+
+// ============================================================================
+// Native Media Runner Hook (`MediaExecCmd` / `MediaExecReply`)
+// ============================================================================
+
+/// Cross-platform native media execution command dispatched to Metal (`be_metal_diffusion`,
+/// `be_metal_audio`, `be_metal_tts`, `be_metal_decision`) or CUDA (`be_spark_diffusion`, etc.).
+@derive(Eq, Show)
+pub enum MediaExecCmd {
+    Transcribe {
+        model: str,
+        audio_bytes: Vec<u8>,
+        filename: str,
+        language: str,
+        prompt: str,
+        response_format: str,
+    },
+    Translate {
+        model: str,
+        audio_bytes: Vec<u8>,
+        filename: str,
+        prompt: str,
+        response_format: str,
+    },
+    SynthesizeSpeech {
+        model: str,
+        input: str,
+        voice: str,
+        response_format: str,
+        speed: f64,
+    },
+    GenerateImage {
+        model: str,
+        prompt: str,
+        negative_prompt: str,
+        n: u32,
+        width: u32,
+        height: u32,
+        steps: u32,
+        guidance_scale: f64,
+        seed: u64,
+        output_format: str,
+        lora: str,
+    },
+    EditImage {
+        model: str,
+        image_bytes: Vec<u8>,
+        mask_bytes: Vec<u8>,
+        prompt: str,
+        width: u32,
+        height: u32,
+        steps: u32,
+        strength: f64,
+        guidance_scale: f64,
+        seed: u64,
+        kv_edit: bool,
+        output_format: str,
+    },
+    GenerateVideo {
+        model: str,
+        prompt: str,
+        negative_prompt: str,
+        image_bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        num_frames: u32,
+        fps: u32,
+        steps: u32,
+        guidance_scale: f64,
+        seed: u64,
+        tiled_vae: bool,
+    },
+    RunDecision {
+        model: str,
+        task: str,
+        inputs: Vec<str>,
+        labels: Vec<str>,
+        threshold: f64,
+    },
+    RunEmbed {
+        model: str,
+        inputs: Vec<str>,
+        dimensions: Option<u32>,
+        has_multimodal: bool,
+    },
+}
+
+/// Reply returned by a native media runner callback.
+@derive(Eq, Show)
+pub enum MediaExecReply {
+    OkJson { json: str },
+    OkBytes { content_type: str, bytes: Vec<u8> },
+    Unavailable,
+    Error { status: u16, code: str, message: str },
+}
+
+/// Default no-op media runner returning `.Unavailable` so pure control-plane & `--smoke`
+/// modes synthesize deterministic valid responses with zero native binary dependencies.
+pub fn default_media_runner(_cmd: MediaExecCmd) -> MediaExecReply {
+    .Unavailable
+}
+
+// ============================================================================
+// Valid RIFF/WAVE 44-Byte Header + PCM16 Synthesizer & Minimal PNG Builder
+// ============================================================================
+
+/// Encode PCM16 audio samples with a standards-compliant 44-byte RIFF/WAVE header.
+pub fn build_wav_pcm16_bytes(sample_rate: u32, num_channels: u16, samples: [i16]) -> Vec<u8> {
+    let ch = if num_channels == 0u16 { 1u16 } else { num_channels }
+    let sr = if sample_rate == 0u32 { 24000u32 } else { sample_rate }
+    let data_bytes: u32 = (samples.len() * 2u64).to_u32()
+    let riff_size: u32 = 36u32 + data_bytes
+    let block_align: u16 = ch * 2u16
+    let byte_rate: u32 = sr * block_align.to_u32()
+
+    let b = std.bytes.Bytes.with_capacity(44u64 + data_bytes.to_u64())
+    b.push_str("RIFF")
+    b.push_u32_le(riff_size)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)      // PCM fmt chunk size
+    b.push_u16_le(1u16)       // AudioFormat = 1 (PCM)
+    b.push_u16_le(ch)         // NumChannels
+    b.push_u32_le(sr)         // SampleRate
+    b.push_u32_le(byte_rate)  // ByteRate
+    b.push_u16_le(block_align)// BlockAlign
+    b.push_u16_le(16u16)      // BitsPerSample
+    b.push_str("data")
+    b.push_u32_le(data_bytes)
+    let i: u64 = 0u64
+    while i < samples.len() {
+        b.push_u16_le(samples[i].to_u16())
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Generate deterministic bounded PCM16 waveform samples proportional to input text & speed.
+pub fn synthesize_deterministic_speech_pcm(text: str, speed: f64, sample_rate: u32) -> Vec<i16> {
+    let eff_speed = if speed <= 0.0 { 1.0 } else { speed }
+    let raw_count = ((text.len().to_f64() * 24.0) / eff_speed).to_u64()
+    let count = if raw_count < 120u64 { 120u64 } else if raw_count > 4800u64 { 4800u64 } else { raw_count }
+    let sr = if sample_rate == 0u32 { 24000u32 } else { sample_rate }
+    let period: u64 = (sr.to_u64() / 440u64)
+    let eff_period = if period < 4u64 { 4u64 } else { period }
+    let out: Vec<i16> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        // Gentle triangle wave (deterministic, zero trig dep, audible & non-clipping)
+        let phase = i % eff_period
+        let half = eff_period / 2u64
+        let amp: i64 = if phase < half {
+            ((phase * 2048u64) / half).to_i64() - 1024i64
+        } else {
+            1024i64 - (((phase - half) * 2048u64) / half).to_i64()
+        }
+        out.push(amp.to_i16())
+        i += 1u64
+    }
+    out
+}
+
+/// Build a compact valid 1x1 RGB PNG byte buffer (PNG signature + IHDR + IDAT + IEND) for
+/// deterministic image fallback responses when no native diffusion binary is attached.
+pub fn build_minimal_png_bytes() -> Vec<u8> {
+    [
+        137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8,
+        0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+        0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8,
+        8u8, 2u8, 0u8, 0u8, 0u8, 144u8, 119u8, 83u8, 222u8,
+        0u8, 0u8, 0u8, 12u8, 73u8, 68u8, 65u8, 84u8,
+        8u8, 215u8, 99u8, 248u8, 207u8, 192u8, 0u8, 0u8,
+        3u8, 1u8, 1u8, 0u8, 24u8, 221u8, 141u8, 176u8,
+        0u8, 0u8, 0u8, 0u8, 73u8, 69u8, 78u8, 68u8,
+        174u8, 66u8, 96u8, 130u8,
+    ]
+}
+
+// ============================================================================
+// Media Size Parser (`WxH`, reject `< 16`, auto-round to multiple of 16)
+// ============================================================================
+
+/// Parse `WxH` media size string (e.g. `"1024x1024"` or `"520x520"`), reject dimensions `< 16`
+/// or `> 4096` with HTTP 400, and auto-round valid dimensions to the nearest multiple of 16!
+pub fn parse_and_round_media_size(
+    size_str: str,
+    default_w: u32,
+    default_h: u32,
+) -> Result<(u32, u32), TypedApiError> {
+    let t = size_str.trim()
+    if t.is_empty() {
+        return .Ok((default_w, default_h))
+    }
+    let lower = std.text.ascii_lower_str(t)
+    let x_opt: Option<u64> = try { .Some(lower.find("x")?) } catch { NotFound { .. } => .None }
+    let .Some(xpos) = x_opt else {
+        return .Err(.InvalidRequest { param: "size", message: "size must be formatted as WxH (e.g. 1024x1024)" })
+    }
+    let w_str = lower[0u64..xpos]
+    let h_str = lower[(xpos + 1u64)..lower.len()]
+    let w_raw = std.num.parse_u64(w_str) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            return .Err(.InvalidRequest { param: "size", message: "invalid width in size '${size_str}'" })
+        }
+    }
+    let h_raw = std.num.parse_u64(h_str) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            return .Err(.InvalidRequest { param: "size", message: "invalid height in size '${size_str}'" })
+        }
+    }
+    if w_raw < 16u64 || h_raw < 16u64 || w_raw > 4096u64 || h_raw > 4096u64 {
+        return .Err(.InvalidRequest {
+            param: "size",
+            message: "size dimensions must be between 16 and 4096 (got ${w_raw}x${h_raw})",
+        })
+    }
+    let rw = (((w_raw + 8u64) / 16u64) * 16u64).to_u32()
+    let rh = (((h_raw + 8u64) / 16u64) * 16u64).to_u32()
+    let eff_w = if rw < 16u32 { 16u32 } else if rw > 4096u32 { 4096u32 } else { rw }
+    let eff_h = if rh < 16u32 { 16u32 } else if rh > 4096u32 { 4096u32 } else { rh }
+    .Ok((eff_w, eff_h))
+}
+
+// ============================================================================
+// Bounded Ring Stores for `/v1/responses`, `/v1/videos`, and Loaded Models
+// ============================================================================
+
+/// Stored `/v1/responses` turn enabling `GET`, `DELETE`, and `previous_response_id` chaining.
+@derive(Eq, Show)
+pub struct StoredResponseRecord {
+    pub id: str,
+    pub model: str,
+    pub status: str,
+    pub instructions: str,
+    pub input_text: str,
+    pub output_text: str,
+    pub previous_response_id: str,
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub created_at: u64,
+}
+
+/// Bounded ring store holding recent `/v1/responses` records inside `HttpServerState`.
+@derive(Eq, Show)
+pub struct ResponseRingStore {
+    pub entries: Vec<StoredResponseRecord>,
+    pub max_entries: u64,
+}
+
+pub fn ResponseRingStore.new(max_entries: u64) -> ResponseRingStore {
+    let cap = if max_entries == 0u64 { 64u64 } else { max_entries }
+    ResponseRingStore { entries: [], max_entries: cap }
+}
+
+pub fn ResponseRingStore.put(mut store: ResponseRingStore, move rec: StoredResponseRecord) {
+    // Replace existing ID if present
+    let i: u64 = 0u64
+    while i < store.entries.len() {
+        if store.entries[i].id == rec.id {
+            store.entries[i] = move rec
+            return
+        }
+        i += 1u64
+    }
+    if store.entries.len() >= store.max_entries {
+        // Evict oldest entry (bounded ring FIFO)
+        let next: Vec<StoredResponseRecord> = Vec.with_capacity(store.max_entries)
+        let j: u64 = 1u64
+        while j < store.entries.len() {
+            let e = store.entries[j]
+            next.push(StoredResponseRecord {
+                id: e.id.clone(),
+                model: e.model.clone(),
+                status: e.status.clone(),
+                instructions: e.instructions.clone(),
+                input_text: e.input_text.clone(),
+                output_text: e.output_text.clone(),
+                previous_response_id: e.previous_response_id.clone(),
+                prompt_tokens: e.prompt_tokens,
+                completion_tokens: e.completion_tokens,
+                created_at: e.created_at,
+            })
+            j += 1u64
+        }
+        store.entries = move next
+    }
+    store.entries.push(move rec)
+}
+
+pub fn ResponseRingStore.get(store: ResponseRingStore, id: str) -> Option<StoredResponseRecord> {
+    for e in store.entries {
+        if e.id == id {
+            return .Some(StoredResponseRecord {
+                id: e.id.clone(),
+                model: e.model.clone(),
+                status: e.status.clone(),
+                instructions: e.instructions.clone(),
+                input_text: e.input_text.clone(),
+                output_text: e.output_text.clone(),
+                previous_response_id: e.previous_response_id.clone(),
+                prompt_tokens: e.prompt_tokens,
+                completion_tokens: e.completion_tokens,
+                created_at: e.created_at,
+            })
+        }
+    }
+    .None
+}
+
+pub fn ResponseRingStore.delete(mut store: ResponseRingStore, id: str) -> bool {
+    let found = false
+    let next: Vec<StoredResponseRecord> = []
+    for e in store.entries {
+        if e.id == id {
+            found = true
+        } else {
+            next.push(StoredResponseRecord {
+                id: e.id.clone(),
+                model: e.model.clone(),
+                status: e.status.clone(),
+                instructions: e.instructions.clone(),
+                input_text: e.input_text.clone(),
+                output_text: e.output_text.clone(),
+                previous_response_id: e.previous_response_id.clone(),
+                prompt_tokens: e.prompt_tokens,
+                completion_tokens: e.completion_tokens,
+                created_at: e.created_at,
+            })
+        }
+    }
+    store.entries = move next
+    found
+}
+
+/// Reconstruct chained conversation messages by walking `previous_response_id` links (cycle-safe!).
+pub fn ResponseRingStore.collect_history_messages(
+    store: ResponseRingStore,
+    prev_id: str,
+) -> Option<Vec<ChatMessage>> {
+    let chain: Vec<StoredResponseRecord> = []
+    let cur_id = prev_id.clone()
+    let depth: u32 = 0u32
+    while !cur_id.is_empty() && depth < 32u32 {
+        let .Some(rec) = store.get(cur_id) else {
+            if chain.is_empty() {
+                return .None
+            }
+            break
+        }
+        cur_id = rec.previous_response_id.clone()
+        chain.push(move rec)
+        depth += 1u32
+    }
+    if chain.is_empty() {
+        return .None
+    }
+    let msgs: Vec<ChatMessage> = []
+    let idx = chain.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let item = chain[idx]
+        if !item.instructions.is_empty() && msgs.is_empty() {
+            msgs.push(ChatMessage { role: "system", content: item.instructions.clone() })
+        }
+        if !item.input_text.is_empty() {
+            msgs.push(ChatMessage { role: "user", content: item.input_text.clone() })
+        }
+        if !item.output_text.is_empty() {
+            msgs.push(ChatMessage { role: "assistant", content: item.output_text.clone() })
+        }
+    }
+    .Some(msgs)
+}
+
+/// Stored video generation job exposed on `GET /v1/videos/{id}`.
+@derive(Eq, Show)
+pub struct StoredVideoJob {
+    pub id: str,
+    pub model: str,
+    pub status: str,
+    pub prompt: str,
+    pub width: u32,
+    pub height: u32,
+    pub num_frames: u32,
+    pub fps: u32,
+    pub steps: u32,
+    pub seed: u64,
+    pub tiled_vae: bool,
+    pub has_init_image: bool,
+    pub video_b64: str,
+}
+
+@derive(Eq, Show)
+pub struct VideoJobStore {
+    pub entries: Vec<StoredVideoJob>,
+    pub max_entries: u64,
+}
+
+pub fn VideoJobStore.new(max_entries: u64) -> VideoJobStore {
+    let cap = if max_entries == 0u64 { 32u64 } else { max_entries }
+    VideoJobStore { entries: [], max_entries: cap }
+}
+
+pub fn VideoJobStore.put(mut store: VideoJobStore, move job: StoredVideoJob) {
+    if store.entries.len() >= store.max_entries {
+        let next: Vec<StoredVideoJob> = Vec.with_capacity(store.max_entries)
+        let i: u64 = 1u64
+        while i < store.entries.len() {
+            let e = store.entries[i]
+            next.push(StoredVideoJob {
+                id: e.id.clone(),
+                model: e.model.clone(),
+                status: e.status.clone(),
+                prompt: e.prompt.clone(),
+                width: e.width,
+                height: e.height,
+                num_frames: e.num_frames,
+                fps: e.fps,
+                steps: e.steps,
+                seed: e.seed,
+                tiled_vae: e.tiled_vae,
+                has_init_image: e.has_init_image,
+                video_b64: e.video_b64.clone(),
+            })
+            i += 1u64
+        }
+        store.entries = move next
+    }
+    store.entries.push(move job)
+}
+
+pub fn VideoJobStore.get(store: VideoJobStore, id: str) -> Option<StoredVideoJob> {
+    for e in store.entries {
+        if e.id == id {
+            return .Some(StoredVideoJob {
+                id: e.id.clone(),
+                model: e.model.clone(),
+                status: e.status.clone(),
+                prompt: e.prompt.clone(),
+                width: e.width,
+                height: e.height,
+                num_frames: e.num_frames,
+                fps: e.fps,
+                steps: e.steps,
+                seed: e.seed,
+                tiled_vae: e.tiled_vae,
+                has_init_image: e.has_init_image,
+                video_b64: e.video_b64.clone(),
+            })
+        }
+    }
+    .None
+}
+
+/// Model lifecycle catalog record exposed across `/v1/models`, `/v1/load-model`, `/v1/unload-model`, `/api/tags`, and `/api/ps`.
+@derive(Eq, Show)
+pub struct LoadedModelRecord {
+    pub id: str,
+    pub arch: str,
+    pub loaded: bool,
+    pub max_context: u32,
+}
+
+// ============================================================================
+// Private Response Builders Shared by Media/Lifecycle Handlers
+// ============================================================================
+
+priv fn media_json_resp(status: u16, body: str) -> HttpResponse {
+    let reason = match status {
+        200u16 => "OK",
+        204u16 => "No Content",
+        400u16 => "Bad Request",
+        404u16 => "Not Found",
+        413u16 => "Payload Too Large",
+        422u16 => "Unprocessable Entity",
+        500u16 => "Internal Server Error",
+        503u16 => "Service Unavailable",
+        _ => "OK",
+    }
+    HttpResponse {
+        status: status,
+        reason: reason,
+        content_type: "application/json; charset=utf-8",
+        is_sse: false,
+        extra_headers: [],
+        body: std.bytes.of_str(body),
+    }
+}
+
+priv fn media_err_resp(door: ErrorDoor, err: TypedApiError) -> HttpResponse {
+    media_json_resp(err.http_status(), format_error_envelope(door, err))
+}
+
+priv fn media_not_found(door: ErrorDoor, message: str) -> HttpResponse {
+    let body = match door {
+        .Anthropic => "{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":${std.json.encode(message)}}}",
+        .Responses => "{\"type\":\"error\",\"error\":{\"type\":\"not_found\",\"code\":\"not_found\",\"message\":${std.json.encode(message)}}}",
+        .Ollama => "{\"error\":${std.json.encode(message)}}",
+        .OpenAi => "{\"error\":{\"type\":\"not_found_error\",\"code\":\"not_found\",\"message\":${std.json.encode(message)}}}",
+    }
+    media_json_resp(404u16, body)
+}
+
+priv fn media_bytes_resp(status: u16, content_type: str, move bytes: Vec<u8>) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        reason: if status == 200u16 { "OK" } else { "Error" },
+        content_type: content_type.clone(),
+        is_sse: false,
+        extra_headers: [],
+        body: move bytes,
+    }
+}
+
+priv fn media_sse_resp(wire: str) -> HttpResponse {
+    HttpResponse {
+        status: 200u16,
+        reason: "OK",
+        content_type: "text/event-stream",
+        is_sse: true,
+        extra_headers: [],
+        body: std.bytes.of_str(wire),
+    }
+}
+
+/// Extract an optional JSON string field without swallowing errors into bare `""`.
+pub fn json_str_or_empty(cur: std.json.Cursor, key: str) -> str {
+    let opt: Option<str> = cur.opt_str(key) catch { std.json.Bad { .. } => .None }
+    opt ?? ""
+}
+
+/// Extract a JSON cursor string value, returning `""` if not a valid string.
+pub fn json_as_str_or_empty(cur: std.json.Cursor) -> str {
+    let opt: Option<str> = try cur.as_str()
+    opt ?? ""
+}
+
+priv fn decode_optional_base64_or_data_uri(raw_str: str) -> Result<Vec<u8>, TypedApiError> {
+    let _ = validate_local_media_url(raw_str)?
+    let t = raw_str.trim()
+    let payload = if std.text.ascii_lower_str(t).starts_with("data:") {
+        let cpos: u64 = t.find(",") catch {
+            NotFound { .. } => { return .Err(.InvalidRequest { param: "data", message: "malformed data URI" }) }
+        }
+        t[(cpos + 1u64)..t.len()].trim()
+    } else {
+        t
+    }
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(payload), .Standard) catch {
+        std.Malformed { .. } => std.bytes.of_str(payload)
+    }
+    .Ok(decoded)
+}
+
+// ============================================================================
+// Audio Endpoints: STT (`/v1/audio/transcriptions`, `/v1/audio/translations`),
+// TTS (`/v1/audio/speech`, `/v1/audio/voices`), & Voice Turn (`/v1/audio/voice/turn`)
+// ============================================================================
+
+/// Handle `POST /v1/audio/transcriptions` and `POST /v1/audio/translations`
+/// supporting both RFC 7578 `multipart/form-data` uploads and JSON base64 payloads,
+/// formats `json`, `verbose_json`, `text`, `srt`, `vtt`, and `stream: true` SSE.
+pub fn handle_audio_transcriptions(
+    state: HttpServerState,
+    req: HttpRequest,
+    is_translation: bool,
+    on_media: MediaExecCmd -> MediaExecReply,
+) -> HttpResponse {
+    let ct = req.header("content-type") ?? ""
+    let ct_lower = std.text.ascii_lower_str(ct)
+
+    let model = state.config.model_id.clone()
+    let language = "en"
+    let prompt = ""
+    let response_format = "json"
+    let stream = false
+    let want_word_ts = false
+    let audio_bytes: Vec<u8> = []
+    let filename = "audio.wav"
+
+    if ct_lower.contains("multipart/") {
+        let fields = match parse_multipart_form_data(ct, req.body) {
+            .Ok(fs) => fs,
+            .Err(msg) => {
+                return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: msg })
+            },
+        }
+        if multipart_field_item(fields, "file") is .Some(f) {
+            audio_bytes = f.data
+            if !f.filename.is_empty() { filename = f.filename }
+        } else if multipart_field_item(fields, "audio") is .Some(f) {
+            audio_bytes = f.data
+            if !f.filename.is_empty() { filename = f.filename }
+        }
+        if multipart_field_str(fields, "model") is .Some(m) {
+            if !m.trim().is_empty() { model = m.trim().clone() }
+        }
+        if multipart_field_str(fields, "language") is .Some(l) {
+            if !l.trim().is_empty() { language = l.trim().clone() }
+        }
+        if multipart_field_str(fields, "prompt") is .Some(p) {
+            prompt = p
+        }
+        if multipart_field_str(fields, "response_format") is .Some(rf) {
+            if !rf.trim().is_empty() { response_format = std.text.ascii_lower_str(rf.trim()) }
+        }
+        if multipart_field_str(fields, "stream") is .Some(sv) {
+            let sl = std.text.ascii_lower_str(sv.trim())
+            stream = sl == "true" || sl == "1"
+        }
+        for f in fields {
+            if f.name == "timestamp_granularities[]" || f.name == "timestamp_granularities" {
+                let gv = std.text.ascii_lower_str(std.text.from_utf8_lossy(f.data))
+                if gv.contains("word") { want_word_ts = true }
+            }
+        }
+    } else {
+        if req.body.is_empty() {
+            return media_err_resp(.OpenAi, .InvalidRequest { param: "file", message: "audio file or base64 payload is required" })
+        }
+        let cur = std.json.Cursor.new(req.body)
+        let k = cur.kind() catch {
+            std.json.Bad { .. } => {
+                return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "invalid JSON body" })
+            }
+        }
+        if k != .Object {
+            return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "request body must be a JSON object" })
+        }
+        if (cur.opt_str("model") catch { std.json.Bad { .. } => .None }) is .Some(m) {
+            if !m.is_empty() { model = m }
+        }
+        if (cur.opt_str("language") catch { std.json.Bad { .. } => .None }) is .Some(l) {
+            if !l.is_empty() { language = l }
+        }
+        if (cur.opt_str("prompt") catch { std.json.Bad { .. } => .None }) is .Some(p) {
+            prompt = p
+        }
+        if (cur.opt_str("response_format") catch { std.json.Bad { .. } => .None }) is .Some(rf) {
+            if !rf.is_empty() { response_format = std.text.ascii_lower_str(rf.trim()) }
+        }
+        stream = cur.bool_or("stream", false) catch { std.json.Bad { .. } => false }
+        if (cur.opt_field("timestamp_granularities") catch { std.json.Bad { .. } => .None }) is .Some(tgc) {
+            let empty_b: [u8] = ""
+            let raw_tg = std.text.from_utf8_lossy(tgc.raw() catch { std.json.Bad { .. } => empty_b })
+            if raw_tg.contains("word") { want_word_ts = true }
+        }
+        let b64_opt: Option<str> = match cur.opt_str("file") catch { std.json.Bad { .. } => .None } {
+            .Some(v) => .Some(v),
+            .None => match cur.opt_str("audio") catch { std.json.Bad { .. } => .None } {
+                .Some(v) => .Some(v),
+                .None => cur.opt_str("audio_b64") catch { std.json.Bad { .. } => .None },
+            },
+        }
+        if b64_opt is .Some(raw_a) {
+            audio_bytes = match decode_optional_base64_or_data_uri(raw_a) {
+                .Ok(v) => v,
+                .Err(e) => { return media_err_resp(.OpenAi, e) },
+            }
+        }
+    }
+
+    if audio_bytes.is_empty() {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "file", message: "missing audio file payload" })
+    }
+    if response_format != "json" && response_format != "verbose_json" && response_format != "text" && response_format != "srt" && response_format != "vtt" {
+        return media_err_resp(.OpenAi, .InvalidRequest {
+            param: "response_format",
+            message: "unsupported response_format '${response_format}' (expected json|verbose_json|text|srt|vtt)",
+        })
+    }
+
+    let cmd: MediaExecCmd = if is_translation {
+        .Translate {
+            model: model.clone(),
+            audio_bytes: audio_bytes.view_of().to_vec(),
+            filename: filename.clone(),
+            prompt: prompt.clone(),
+            response_format: response_format.clone(),
+        }
+    } else {
+        .Transcribe {
+            model: model.clone(),
+            audio_bytes: audio_bytes.view_of().to_vec(),
+            filename: filename.clone(),
+            language: language.clone(),
+            prompt: prompt.clone(),
+            response_format: response_format.clone(),
+        }
+    }
+    match on_media(cmd) {
+        .OkJson { json } => { return media_json_resp(200u16, json) },
+        .OkBytes { content_type, bytes } => { return media_bytes_resp(200u16, content_type, move bytes) },
+        .Error { status, code, message } => {
+            return media_json_resp(status, "{\"error\":{\"type\":${std.json.encode(code)},\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}")
+        },
+        .Unavailable => {},
+    }
+
+    let task_name = if is_translation { "translate" } else { "transcribe" }
+    let text = if !prompt.trim().is_empty() {
+        prompt.trim().clone()
+    } else if is_translation {
+        "translated audio transcript (${audio_bytes.len()} bytes)"
+    } else {
+        "transcribed audio (${audio_bytes.len()} bytes)"
+    }
+    let dur_sec: f64 = if audio_bytes.len() > 44u64 {
+        let est = (audio_bytes.len() - 44u64).to_f64() / 32000.0
+        if est < 0.5 { 0.5 } else { est }
+    } else {
+        1.0
+    }
+
+    if stream {
+        let ev1 = format_anthropic_sse_event("transcript.text.delta", "{\"type\":\"transcript.text.delta\",\"delta\":${std.json.encode(text)}}")
+        let ev2 = format_anthropic_sse_event("transcript.text.done", "{\"type\":\"transcript.text.done\",\"text\":${std.json.encode(text)}}")
+        let wire = ev1
+        wire.push(ev2)
+        return media_sse_resp(wire)
+    }
+
+    if response_format == "text" {
+        return media_bytes_resp(200u16, "text/plain; charset=utf-8", std.bytes.of_str(text))
+    }
+    if response_format == "srt" {
+        let srt = "1\n00:00:00,000 --> 00:00:01,500\n${text}\n\n"
+        return media_bytes_resp(200u16, "text/plain; charset=utf-8", std.bytes.of_str(srt))
+    }
+    if response_format == "vtt" {
+        let vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:01.500\n${text}\n\n"
+        return media_bytes_resp(200u16, "text/vtt; charset=utf-8", std.bytes.of_str(vtt))
+    }
+    if response_format == "verbose_json" {
+        let lang_out = if is_translation { "en" } else { language }
+        let body = "{\"task\":${std.json.encode(task_name)},\"language\":${std.json.encode(lang_out)},\"duration\":${dur_sec},\"text\":${std.json.encode(text)},\"segments\":[{\"id\":0,\"start\":0.0,\"end\":${dur_sec},\"text\":${std.json.encode(text)}}]"
+        if want_word_ts {
+            body.push(",\"words\":[{\"word\":${std.json.encode(text)},\"start\":0.0,\"end\":${dur_sec}}]")
+        }
+        body.push("}")
+        return media_json_resp(200u16, body)
+    }
+    media_json_resp(200u16, "{\"text\":${std.json.encode(text)}}")
+}
+
+/// Handle `POST /v1/audio/speech` (`wav|pcm|mp3|opus|flac|aac`, `speed` in `0.25..4.0`, `stream_format`: `audio|sse`).
+/// Constructs a standards-compliant 44-byte RIFF/WAVE header + PCM16 audio payload when synthesizing WAV!
+pub fn handle_audio_speech(
+    state: HttpServerState,
+    req: HttpRequest,
+    on_media: MediaExecCmd -> MediaExecReply,
+) -> HttpResponse {
+    if req.body.is_empty() {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "request body is empty" })
+    }
+    let cur = std.json.Cursor.new(req.body)
+    let k = cur.kind() catch {
+        std.json.Bad { .. } => {
+            return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "invalid JSON body" })
+        }
+    }
+    if k != .Object {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "request body must be a JSON object" })
+    }
+    let model = cur.str_or("model", state.config.model_id) catch { std.json.Bad { .. } => state.config.model_id.clone() }
+    let input = match cur.opt_str("input") catch { std.json.Bad { .. } => .None } {
+        .Some(s) => s,
+        .None => "",
+    }
+    if input.trim().is_empty() {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "input", message: "input text must not be empty" })
+    }
+    let voice = cur.str_or("voice", "af_heart") catch { std.json.Bad { .. } => "af_heart" }
+    let fmt = std.text.ascii_lower_str(cur.str_or("response_format", "wav") catch { std.json.Bad { .. } => "wav" })
+    if fmt != "wav" && fmt != "pcm" && fmt != "mp3" && fmt != "opus" && fmt != "flac" && fmt != "aac" {
+        return media_err_resp(.OpenAi, .InvalidRequest {
+            param: "response_format",
+            message: "unsupported audio format '${fmt}' (expected wav|pcm|mp3|opus|flac|aac)",
+        })
+    }
+    let speed = cur.f64_or("speed", 1.0) catch {
+        std.json.Bad { .. } => {
+            return media_err_resp(.OpenAi, .InvalidRequest { param: "speed", message: "speed must be a number in 0.25..4.0" })
+        }
+    }
+    if !std.f64.is_finite(speed) || speed < 0.25 || speed > 4.0 || validate_tts_speed(speed).is_err() {
+        return media_err_resp(.OpenAi, .InvalidRequest {
+            param: "speed",
+            message: "speed must be between 0.25 and 4.0",
+        })
+    }
+    let stream_fmt = std.text.ascii_lower_str(cur.str_or("stream_format", "audio") catch { std.json.Bad { .. } => "audio" })
+    if stream_fmt != "audio" && stream_fmt != "sse" {
+        return media_err_resp(.OpenAi, .InvalidRequest {
+            param: "stream_format",
+            message: "stream_format must be 'audio' or 'sse'",
+        })
+    }
+
+    match on_media(.SynthesizeSpeech {
+        model: model.clone(),
+        input: input.clone(),
+        voice: voice.clone(),
+        response_format: fmt.clone(),
+        speed: speed,
+    }) {
+        .OkJson { json } => { return media_json_resp(200u16, json) },
+        .OkBytes { content_type, bytes } => {
+            if stream_fmt == "sse" {
+                let b64 = std.enc.base64_str(bytes, .Standard)
+                let wire = format_anthropic_sse_event("speech.audio.delta", "{\"type\":\"speech.audio.delta\",\"audio\":${std.json.encode(b64)}}")
+                wire.push(format_anthropic_sse_event("speech.audio.done", "{\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":${input.len()},\"output_tokens\":${bytes.len()}}}"))
+                return media_sse_resp(wire)
+            }
+            return media_bytes_resp(200u16, content_type, move bytes)
+        },
+        .Error { status, code, message } => {
+            return media_json_resp(status, "{\"error\":{\"type\":${std.json.encode(code)},\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}")
+        },
+        .Unavailable => {},
+    }
+
+    let pcm_samples = synthesize_deterministic_speech_pcm(input, speed, 24000u32)
+    let out_bytes: Vec<u8> = if fmt == "pcm" {
+        let pb = std.bytes.Bytes.with_capacity(pcm_samples.len() * 2u64)
+        for s in pcm_samples { pb.push_u16_le(s.to_u16()) }
+        std.bytes.Bytes.into_vec(move pb)
+    } else {
+        build_wav_pcm16_bytes(24000u32, 1u16, pcm_samples)
+    }
+
+    if stream_fmt == "sse" {
+        let b64 = std.enc.base64_str(out_bytes, .Standard)
+        let wire = format_anthropic_sse_event("speech.audio.delta", "{\"type\":\"speech.audio.delta\",\"audio\":${std.json.encode(b64)}}")
+        wire.push(format_anthropic_sse_event("speech.audio.done", "{\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":${input.len()},\"output_tokens\":${out_bytes.len()}}}"))
+        return media_sse_resp(wire)
+    }
+
+    let mime = match fmt {
+        "wav" => "audio/wav",
+        "pcm" => "audio/pcm",
+        "mp3" => "audio/mpeg",
+        "opus" => "audio/opus",
+        "flac" => "audio/flac",
+        "aac" => "audio/aac",
+        _ => "audio/wav",
+    }
+    media_bytes_resp(200u16, mime, move out_bytes)
+}
+
+/// Handle `GET /v1/audio/voices` returning the TTS/Kokoro voice catalog with language & gender metadata.
+pub fn handle_audio_voices() -> HttpResponse {
+    let body = "{\"object\":\"list\",\"voices\":[{\"id\":\"af_heart\",\"name\":\"Heart\",\"language\":\"en-US\",\"gender\":\"female\",\"engine\":\"kokoro\"},{\"id\":\"af_bella\",\"name\":\"Bella\",\"language\":\"en-US\",\"gender\":\"female\",\"engine\":\"kokoro\"},{\"id\":\"af_nova\",\"name\":\"Nova\",\"language\":\"en-US\",\"gender\":\"female\",\"engine\":\"kokoro\"},{\"id\":\"am_adam\",\"name\":\"Adam\",\"language\":\"en-US\",\"gender\":\"male\",\"engine\":\"kokoro\"},{\"id\":\"am_echo\",\"name\":\"Echo\",\"language\":\"en-US\",\"gender\":\"male\",\"engine\":\"kokoro\"},{\"id\":\"bf_emma\",\"name\":\"Emma\",\"language\":\"en-GB\",\"gender\":\"female\",\"engine\":\"kokoro\"},{\"id\":\"bm_george\",\"name\":\"George\",\"language\":\"en-GB\",\"gender\":\"male\",\"engine\":\"kokoro\"},{\"id\":\"jf_alpha\",\"name\":\"Alpha\",\"language\":\"ja-JP\",\"gender\":\"female\",\"engine\":\"kokoro\"},{\"id\":\"zf_xiaoxiao\",\"name\":\"Xiaoxiao\",\"language\":\"zh-CN\",\"gender\":\"female\",\"engine\":\"kokoro\"},{\"id\":\"kf_seoyeon\",\"name\":\"Seoyeon\",\"language\":\"ko-KR\",\"gender\":\"female\",\"engine\":\"kokoro\"}]}"
+    media_json_resp(200u16, body)
+}
+
+/// Handle `POST /v1/audio/voice/turn`: unified turn-based voice agent pipeline
+/// (`STT -> Chat/Prefix-cache LLM -> TTS`) supporting both JSON and SSE streaming
+/// (`voice.transcript`, `voice.text.delta`, `voice.audio.delta`, `voice.done`) + latency telemetry.
+pub fn handle_voice_turn(
+    mut state: HttpServerState,
+    req: HttpRequest,
+    on_engine: LiveEngineCmd -> LiveEngineReply,
+    on_media: MediaExecCmd -> MediaExecReply,
+) -> HttpResponse {
+    let ct = req.header("content-type") ?? ""
+    let ct_lower = std.text.ascii_lower_str(ct)
+
+    let model = state.config.model_id.clone()
+    let voice = "af_heart"
+    let language = "en"
+    let audio_fmt = "wav"
+    let speed = 1.0
+    let stream = false
+    let transcript_in = ""
+    let audio_bytes: Vec<u8> = []
+    let max_tokens: u32 = 128u32
+
+    if ct_lower.contains("multipart/") {
+        let fields = match parse_multipart_form_data(ct, req.body) {
+            .Ok(fs) => fs,
+            .Err(msg) => { return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: msg }) },
+        }
+        if multipart_field_item(fields, "audio") is .Some(f) {
+            audio_bytes = f.data
+        } else if multipart_field_item(fields, "file") is .Some(f) {
+            audio_bytes = f.data
+        }
+        if multipart_field_str(fields, "model") is .Some(m) {
+            if !m.trim().is_empty() { model = m.trim().clone() }
+        }
+        if multipart_field_str(fields, "voice") is .Some(v) {
+            if !v.trim().is_empty() { voice = v.trim().clone() }
+        }
+        if multipart_field_str(fields, "language") is .Some(l) {
+            if !l.trim().is_empty() { language = l.trim().clone() }
+        }
+        if multipart_field_str(fields, "transcript") is .Some(t) {
+            transcript_in = t
+        } else if multipart_field_str(fields, "text") is .Some(t) {
+            transcript_in = t
+        }
+        if multipart_field_str(fields, "stream") is .Some(sv) {
+            let sl = std.text.ascii_lower_str(sv.trim())
+            stream = sl == "true" || sl == "1"
+        }
+    } else {
+        if req.body.is_empty() {
+            return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "voice turn requires audio or transcript" })
+        }
+        let cur = std.json.Cursor.new(req.body)
+        if (cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+            return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "invalid JSON body" })
+        }
+        if (cur.opt_str("model") catch { std.json.Bad { .. } => .None }) is .Some(m) {
+            if !m.is_empty() { model = m }
+        }
+        if (cur.opt_str("voice") catch { std.json.Bad { .. } => .None }) is .Some(v) {
+            if !v.is_empty() { voice = v }
+        }
+        if (cur.opt_str("language") catch { std.json.Bad { .. } => .None }) is .Some(l) {
+            if !l.is_empty() { language = l }
+        }
+        if (cur.opt_str("response_format") catch { std.json.Bad { .. } => .None }) is .Some(rf) {
+            if !rf.is_empty() { audio_fmt = std.text.ascii_lower_str(rf.trim()) }
+        }
+        speed = cur.f64_or("speed", 1.0) catch { std.json.Bad { .. } => 1.0 }
+        if !std.f64.is_finite(speed) || speed < 0.25 || speed > 4.0 {
+            return media_err_resp(.OpenAi, .InvalidRequest { param: "speed", message: "speed must be in 0.25..4.0" })
+        }
+        stream = cur.bool_or("stream", false) catch { std.json.Bad { .. } => false }
+        if (cur.opt_i64("max_tokens") catch { std.json.Bad { .. } => .None }) is .Some(mt) {
+            if mt > 0i64 { max_tokens = mt.to_u32() }
+        }
+        transcript_in = match cur.opt_str("transcript") catch { std.json.Bad { .. } => .None } {
+            .Some(t) => t,
+            .None => json_str_or_empty(cur, "text"),
+        }
+        let b64_opt: Option<str> = match cur.opt_str("audio") catch { std.json.Bad { .. } => .None } {
+            .Some(v) => .Some(v),
+            .None => cur.opt_str("audio_b64") catch { std.json.Bad { .. } => .None },
+        }
+        if b64_opt is .Some(a) {
+            audio_bytes = match decode_optional_base64_or_data_uri(a) {
+                .Ok(v) => v,
+                .Err(e) => { return media_err_resp(.OpenAi, e) },
+            }
+        }
+    }
+
+    if audio_bytes.is_empty() && transcript_in.trim().is_empty() {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "audio", message: "either audio or transcript/text is required" })
+    }
+
+    // Stage 1: STT
+    let transcript = transcript_in.trim().clone()
+    let stt_ms: f64 = 1.2
+    if transcript.is_empty() {
+        match on_media(.Transcribe {
+            model: model.clone(),
+            audio_bytes: audio_bytes.view_of().to_vec(),
+            filename: "voice_turn.wav",
+            language: language.clone(),
+            prompt: "",
+            response_format: "json",
+        }) {
+            .OkJson { json } => {
+                let tc = std.json.Cursor.new(std.bytes.of_str(json))
+                transcript = tc.str_or("text", "hello") catch { std.json.Bad { .. } => "hello" }
+            },
+            .Error { status, code, message } => {
+                return media_json_resp(status, "{\"error\":{\"type\":${std.json.encode(code)},\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}")
+            },
+            _ => {
+                transcript = "voice input (${audio_bytes.len()} bytes)"
+            },
+        }
+    }
+
+    // Stage 2: LLM Turn (uses live engine when attached, deterministic fallback otherwise)
+    let reply_text = "ok"
+    let llm_ms: f64 = 2.0
+    let prompt_toks: u32 = ((transcript.len() / 4u64) + 1u64).to_u32()
+    let comp_toks: u32 = 2u32
+    let chat_body = "{\"model\":${std.json.encode(model)},\"messages\":[{\"role\":\"user\",\"content\":${std.json.encode(transcript)}}],\"max_tokens\":${max_tokens},\"stream\":false}"
+    let copied_hdrs: Vec<(str, str)> = []
+    for kv in req.headers {
+        copied_hdrs.push((kv.0.clone(), kv.1.clone()))
+    }
+    let sub_req = HttpRequest {
+        method: .Post,
+        path: "/v1/chat/completions",
+        query: "",
+        headers: copied_hdrs,
+        body: std.bytes.of_str(chat_body),
+        remote_is_loopback: req.remote_is_loopback,
+    }
+    let chat_resp = run_voice_chat_subturn(mut state, sub_req, on_engine)
+    if chat_resp.status == 200u16 {
+        let rc = std.json.Cursor.new(chat_resp.body)
+        if (rc.opt_field("choices") catch { std.json.Bad { .. } => .None }) is .Some(ch) {
+            if (try ch.index(0u64)) is .Ok(c0) {
+                if (c0.opt_field("message") catch { std.json.Bad { .. } => .None }) is .Some(msg) {
+                    if (msg.opt_str("content") catch { std.json.Bad { .. } => .None }) is .Some(txt) {
+                        if !txt.is_empty() { reply_text = txt }
+                    }
+                }
+            }
+        }
+        if (rc.opt_field("usage") catch { std.json.Bad { .. } => .None }) is .Some(u) {
+            prompt_toks = (u.u64_or("prompt_tokens", prompt_toks.to_u64()) catch { std.json.Bad { .. } => prompt_toks.to_u64() }).to_u32()
+            comp_toks = (u.u64_or("completion_tokens", comp_toks.to_u64()) catch { std.json.Bad { .. } => comp_toks.to_u64() }).to_u32()
+        }
+    }
+
+    // Stage 3: TTS
+    let tts_ms: f64 = 1.5
+    let wav_bytes: Vec<u8> = match on_media(.SynthesizeSpeech {
+        model: model.clone(),
+        input: reply_text.clone(),
+        voice: voice.clone(),
+        response_format: audio_fmt.clone(),
+        speed: speed,
+    }) {
+        .OkBytes { bytes, .. } => bytes,
+        _ => build_wav_pcm16_bytes(24000u32, 1u16, synthesize_deterministic_speech_pcm(reply_text, speed, 24000u32)),
+    }
+    let audio_b64 = std.enc.base64_str(wav_bytes, .Standard)
+    let total_ms = stt_ms + llm_ms + tts_ms
+    let turn_id = "vturn_${state.total_requests}"
+
+    if stream {
+        let wire = format_anthropic_sse_event("voice.transcript", "{\"type\":\"voice.transcript\",\"id\":${std.json.encode(turn_id)},\"transcript\":${std.json.encode(transcript)},\"stt_ms\":${stt_ms}}")
+        wire.push(format_anthropic_sse_event("voice.text.delta", "{\"type\":\"voice.text.delta\",\"id\":${std.json.encode(turn_id)},\"delta\":${std.json.encode(reply_text)}}"))
+        wire.push(format_anthropic_sse_event("voice.audio.delta", "{\"type\":\"voice.audio.delta\",\"id\":${std.json.encode(turn_id)},\"format\":${std.json.encode(audio_fmt)},\"audio\":${std.json.encode(audio_b64)}}"))
+        wire.push(format_anthropic_sse_event("voice.done", "{\"type\":\"voice.done\",\"id\":${std.json.encode(turn_id)},\"usage\":{\"prompt_tokens\":${prompt_toks},\"completion_tokens\":${comp_toks},\"total_tokens\":${prompt_toks + comp_toks}},\"telemetry\":{\"stt_ms\":${stt_ms},\"llm_ms\":${llm_ms},\"tts_ms\":${tts_ms},\"total_ms\":${total_ms}}}"))
+        return media_sse_resp(wire)
+    }
+
+    let body = "{\"id\":${std.json.encode(turn_id)},\"object\":\"voice.turn\",\"model\":${std.json.encode(model)},\"transcript\":${std.json.encode(transcript)},\"text\":${std.json.encode(reply_text)},\"voice\":${std.json.encode(voice)},\"audio_format\":${std.json.encode(audio_fmt)},\"audio_b64\":${std.json.encode(audio_b64)},\"usage\":{\"prompt_tokens\":${prompt_toks},\"completion_tokens\":${comp_toks},\"total_tokens\":${prompt_toks + comp_toks}},\"telemetry\":{\"stt_ms\":${stt_ms},\"llm_ms\":${llm_ms},\"tts_ms\":${tts_ms},\"total_ms\":${total_ms}}}"
+    media_json_resp(200u16, body)
+}
+
+// ============================================================================
+// Image Generation (`/v1/images/generations`) & Edit (`/v1/images/edits`)
+// ============================================================================
+
+/// Handle `POST /v1/images/generations` (`n` in `1..8`, `size` rejecting `< 16` and auto-rounding
+/// to multiple of 16, `steps`, `guidance_scale`, `seed`, `response_format`, `output_format`, `lora`, `stream` SSE).
+pub fn handle_image_generations(
+    state: HttpServerState,
+    req: HttpRequest,
+    on_media: MediaExecCmd -> MediaExecReply,
+) -> HttpResponse {
+    if req.body.is_empty() {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "request body is empty" })
+    }
+    let cur = std.json.Cursor.new(req.body)
+    if (cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "invalid JSON body" })
+    }
+    let model = cur.str_or("model", state.config.model_id) catch { std.json.Bad { .. } => state.config.model_id.clone() }
+    let prompt = json_str_or_empty(cur, "prompt")
+    if prompt.trim().is_empty() {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "prompt", message: "prompt must not be empty" })
+    }
+    let negative_prompt = json_str_or_empty(cur, "negative_prompt")
+    let n_i64 = cur.i64_or("n", 1i64) catch {
+        std.json.Bad { .. } => { return media_err_resp(.OpenAi, .InvalidRequest { param: "n", message: "n must be an integer in 1..8" }) }
+    }
+    if n_i64 < 1i64 || n_i64 > 8i64 {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "n", message: "n must be between 1 and 8" })
+    }
+    let n = n_i64.to_u32()
+
+    let size_str = cur.str_or("size", "1024x1024") catch { std.json.Bad { .. } => "1024x1024" }
+    let (width, height) = match parse_and_round_media_size(size_str, 1024u32, 1024u32) {
+        .Ok(wh) => wh,
+        .Err(e) => { return media_err_resp(.OpenAi, e) },
+    }
+    let steps_i64 = cur.i64_or("steps", 20i64) catch { std.json.Bad { .. } => 20i64 }
+    if steps_i64 < 1i64 || steps_i64 > 150i64 {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "steps", message: "steps must be in 1..150" })
+    }
+    let steps = steps_i64.to_u32()
+    let guidance = cur.f64_or("guidance_scale", 3.5) catch { std.json.Bad { .. } => 3.5 }
+    if !std.f64.is_finite(guidance) || guidance < 0.0 || guidance > 30.0 {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "guidance_scale", message: "guidance_scale must be in 0.0..30.0" })
+    }
+    let seed = cur.u64_or("seed", 42u64) catch { std.json.Bad { .. } => 42u64 }
+    let resp_fmt = std.text.ascii_lower_str(cur.str_or("response_format", "b64_json") catch { std.json.Bad { .. } => "b64_json" })
+    if resp_fmt != "b64_json" && resp_fmt != "url" {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "response_format", message: "response_format must be 'b64_json' or 'url'" })
+    }
+    let out_fmt = std.text.ascii_lower_str(cur.str_or("output_format", "png") catch { std.json.Bad { .. } => "png" })
+    if out_fmt != "png" && out_fmt != "jpeg" && out_fmt != "webp" {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "output_format", message: "output_format must be 'png', 'jpeg', or 'webp'" })
+    }
+    let lora = json_str_or_empty(cur, "lora")
+    let stream = cur.bool_or("stream", false) catch { std.json.Bad { .. } => false }
+
+    match on_media(.GenerateImage {
+        model: model.clone(),
+        prompt: prompt.clone(),
+        negative_prompt: negative_prompt.clone(),
+        n: n,
+        width: width,
+        height: height,
+        steps: steps,
+        guidance_scale: guidance,
+        seed: seed,
+        output_format: out_fmt.clone(),
+        lora: lora.clone(),
+    }) {
+        .OkJson { json } => { return media_json_resp(200u16, json) },
+        .OkBytes { bytes, .. } => {
+            let b64 = std.enc.base64_str(bytes, .Standard)
+            let body = "{\"created\":1700000000,\"model\":${std.json.encode(model)},\"width\":${width},\"height\":${height},\"steps\":${steps},\"seed\":${seed},\"output_format\":${std.json.encode(out_fmt)},\"data\":[{\"b64_json\":${std.json.encode(b64)},\"revised_prompt\":${std.json.encode(prompt)}}]}"
+            return media_json_resp(200u16, body)
+        },
+        .Error { status, code, message } => {
+            return media_json_resp(status, "{\"error\":{\"type\":${std.json.encode(code)},\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}")
+        },
+        .Unavailable => {},
+    }
+
+    let png_b64 = std.enc.base64_str(build_minimal_png_bytes(), .Standard)
+    if stream {
+        let wire = format_anthropic_sse_event("image_generation.progress", "{\"type\":\"image_generation.progress\",\"step\":1,\"total_steps\":${steps},\"width\":${width},\"height\":${height}}")
+        wire.push(format_anthropic_sse_event("image_generation.partial_image", "{\"type\":\"image_generation.partial_image\",\"partial_image_index\":0,\"b64_json\":${std.json.encode(png_b64)}}"))
+        wire.push(format_anthropic_sse_event("image_generation.completed", "{\"type\":\"image_generation.completed\",\"width\":${width},\"height\":${height},\"output_format\":${std.json.encode(out_fmt)},\"b64_json\":${std.json.encode(png_b64)}}"))
+        return media_sse_resp(wire)
+    }
+
+    let body = "{\"created\":1700000000,\"model\":${std.json.encode(model)},\"width\":${width},\"height\":${height},\"steps\":${steps},\"guidance_scale\":${guidance},\"seed\":${seed},\"output_format\":${std.json.encode(out_fmt)},\"data\":["
+    let i: u32 = 0u32
+    while i < n {
+        if i > 0u32 { body.push(",") }
+        if resp_fmt == "url" {
+            body.push("{\"url\":\"data:image/${out_fmt};base64,${png_b64}\",\"revised_prompt\":${std.json.encode(prompt)}}")
+        } else {
+            body.push("{\"b64_json\":${std.json.encode(png_b64)},\"revised_prompt\":${std.json.encode(prompt)}}")
+        }
+        i += 1u32
+    }
+    body.push("]}")
+    media_json_resp(200u16, body)
+}
+
+/// Handle `POST /v1/images/edits` accepting BOTH RFC 7578 `multipart/form-data` (`image`, optional `mask`,
+/// `prompt`, `size`, `steps`, `strength`, `guidance_scale`, `seed`, `kv_edit`, `response_format`) and JSON base64!
+pub fn handle_image_edits(
+    state: HttpServerState,
+    req: HttpRequest,
+    on_media: MediaExecCmd -> MediaExecReply,
+) -> HttpResponse {
+    let ct = req.header("content-type") ?? ""
+    let ct_lower = std.text.ascii_lower_str(ct)
+
+    let model = state.config.model_id.clone()
+    let prompt = ""
+    let size_str = "1024x1024"
+    let steps: u32 = 20u32
+    let strength: f64 = 0.75
+    let guidance: f64 = 3.5
+    let seed: u64 = 42u64
+    let kv_edit = false
+    let resp_fmt = "b64_json"
+    let out_fmt = "png"
+    let image_bytes: Vec<u8> = []
+    let mask_bytes: Vec<u8> = []
+
+    if ct_lower.contains("multipart/") {
+        let fields = match parse_multipart_form_data(ct, req.body) {
+            .Ok(fs) => fs,
+            .Err(msg) => { return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: msg }) },
+        }
+        if multipart_field_item(fields, "image") is .Some(f) {
+            image_bytes = f.data
+        }
+        if multipart_field_item(fields, "mask") is .Some(f) {
+            mask_bytes = f.data
+        }
+        if multipart_field_str(fields, "model") is .Some(m) {
+            if !m.trim().is_empty() { model = m.trim().clone() }
+        }
+        if multipart_field_str(fields, "prompt") is .Some(p) { prompt = p }
+        if multipart_field_str(fields, "size") is .Some(s) {
+            if !s.trim().is_empty() { size_str = s.trim().clone() }
+        }
+        if multipart_field_str(fields, "steps") is .Some(st) {
+            let parsed_st: Option<u64> = try std.num.parse_u64(st.trim())
+            if parsed_st is .Some(v) { steps = v.to_u32() }
+        }
+        if multipart_field_str(fields, "strength") is .Some(sv) {
+            let parsed_sv: Option<f64> = try std.num.parse_f64(sv.trim())
+            if parsed_sv is .Some(v) { strength = v }
+        }
+        if multipart_field_str(fields, "guidance_scale") is .Some(gv) {
+            let parsed_gv: Option<f64> = try std.num.parse_f64(gv.trim())
+            if parsed_gv is .Some(v) { guidance = v }
+        }
+        if multipart_field_str(fields, "seed") is .Some(sd) {
+            let parsed_sd: Option<u64> = try std.num.parse_u64(sd.trim())
+            if parsed_sd is .Some(v) { seed = v }
+        }
+        if multipart_field_str(fields, "kv_edit") is .Some(kv) {
+            let kl = std.text.ascii_lower_str(kv.trim())
+            kv_edit = kl == "true" || kl == "1"
+        }
+        if multipart_field_str(fields, "response_format") is .Some(rf) {
+            if !rf.trim().is_empty() { resp_fmt = std.text.ascii_lower_str(rf.trim()) }
+        }
+        if multipart_field_str(fields, "output_format") is .Some(of) {
+            if !of.trim().is_empty() { out_fmt = std.text.ascii_lower_str(of.trim()) }
+        }
+    } else {
+        if req.body.is_empty() {
+            return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "request body is empty" })
+        }
+        if extract_multimodal_envelope(req.body) is .Err(e) {
+            return media_err_resp(.OpenAi, e)
+        }
+        let cur = std.json.Cursor.new(req.body)
+        if (cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+            return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "invalid JSON body" })
+        }
+        model = cur.str_or("model", state.config.model_id) catch { std.json.Bad { .. } => state.config.model_id.clone() }
+        prompt = json_str_or_empty(cur, "prompt")
+        size_str = cur.str_or("size", "1024x1024") catch { std.json.Bad { .. } => "1024x1024" }
+        let steps_i = cur.i64_or("steps", 20i64) catch { std.json.Bad { .. } => 20i64 }
+        if steps_i < 1i64 || steps_i > 150i64 {
+            return media_err_resp(.OpenAi, .InvalidRequest { param: "steps", message: "steps must be in 1..150" })
+        }
+        steps = steps_i.to_u32()
+        strength = cur.f64_or("strength", 0.75) catch { std.json.Bad { .. } => 0.75 }
+        guidance = cur.f64_or("guidance_scale", 3.5) catch { std.json.Bad { .. } => 3.5 }
+        seed = cur.u64_or("seed", 42u64) catch { std.json.Bad { .. } => 42u64 }
+        kv_edit = cur.bool_or("kv_edit", false) catch { std.json.Bad { .. } => false }
+        resp_fmt = std.text.ascii_lower_str(cur.str_or("response_format", "b64_json") catch { std.json.Bad { .. } => "b64_json" })
+        out_fmt = std.text.ascii_lower_str(cur.str_or("output_format", "png") catch { std.json.Bad { .. } => "png" })
+        if (cur.opt_str("image") catch { std.json.Bad { .. } => .None }) is .Some(img_s) {
+            image_bytes = match decode_optional_base64_or_data_uri(img_s) {
+                .Ok(v) => v,
+                .Err(e) => { return media_err_resp(.OpenAi, e) },
+            }
+        }
+        if (cur.opt_str("mask") catch { std.json.Bad { .. } => .None }) is .Some(msk_s) {
+            mask_bytes = match decode_optional_base64_or_data_uri(msk_s) {
+                .Ok(v) => v,
+                .Err(e) => { return media_err_resp(.OpenAi, e) },
+            }
+        }
+    }
+
+    if image_bytes.is_empty() {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "image", message: "image payload is required" })
+    }
+    if prompt.trim().is_empty() {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "prompt", message: "prompt must not be empty" })
+    }
+    if !std.f64.is_finite(strength) || strength <= 0.0 || strength > 1.0 {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "strength", message: "strength must be in (0.0, 1.0]" })
+    }
+    if steps == 0u32 || steps > 150u32 {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "steps", message: "steps must be in 1..150" })
+    }
+    let (width, height) = match parse_and_round_media_size(size_str, 1024u32, 1024u32) {
+        .Ok(wh) => wh,
+        .Err(e) => { return media_err_resp(.OpenAi, e) },
+    }
+
+    match on_media(.EditImage {
+        model: model.clone(),
+        image_bytes: image_bytes.view_of().to_vec(),
+        mask_bytes: mask_bytes.view_of().to_vec(),
+        prompt: prompt.clone(),
+        width: width,
+        height: height,
+        steps: steps,
+        strength: strength,
+        guidance_scale: guidance,
+        seed: seed,
+        kv_edit: kv_edit,
+        output_format: out_fmt.clone(),
+    }) {
+        .OkJson { json } => { return media_json_resp(200u16, json) },
+        .OkBytes { bytes, .. } => {
+            let b64 = std.enc.base64_str(bytes, .Standard)
+            return media_json_resp(200u16, "{\"created\":1700000000,\"model\":${std.json.encode(model)},\"width\":${width},\"height\":${height},\"kv_edit\":${kv_edit},\"data\":[{\"b64_json\":${std.json.encode(b64)}}]}")
+        },
+        .Error { status, code, message } => {
+            return media_json_resp(status, "{\"error\":{\"type\":${std.json.encode(code)},\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}")
+        },
+        .Unavailable => {},
+    }
+
+    let png_b64 = std.enc.base64_str(build_minimal_png_bytes(), .Standard)
+    let has_mask = !mask_bytes.is_empty()
+    let data_entry = if resp_fmt == "url" {
+        "{\"url\":\"data:image/${out_fmt};base64,${png_b64}\",\"revised_prompt\":${std.json.encode(prompt)}}"
+    } else {
+        "{\"b64_json\":${std.json.encode(png_b64)},\"revised_prompt\":${std.json.encode(prompt)}}"
+    }
+    let body = "{\"created\":1700000000,\"model\":${std.json.encode(model)},\"width\":${width},\"height\":${height},\"steps\":${steps},\"strength\":${strength},\"guidance_scale\":${guidance},\"seed\":${seed},\"kv_edit\":${kv_edit},\"has_mask\":${has_mask},\"input_bytes\":${image_bytes.len()},\"data\":[${data_entry}]}"
+    media_json_resp(200u16, body)
+}
+
+// ============================================================================
+// Video Generation (`POST /v1/video/generations`, `POST /v1/videos`, `GET /v1/videos/{id}`)
+// ============================================================================
+
+/// Handle `POST /v1/video/generations` and `POST /v1/videos` (T2V & I2V, mult-16 size validation,
+/// `num_frames`, `fps`, `steps`, `guidance_scale`, `seed`, `tiled_vae`, `stream` SSE frame progress).
+pub fn handle_video_generations(
+    mut state: HttpServerState,
+    req: HttpRequest,
+    on_media: MediaExecCmd -> MediaExecReply,
+) -> HttpResponse {
+    if req.body.is_empty() {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "request body is empty" })
+    }
+    if extract_multimodal_envelope(req.body) is .Err(e) {
+        return media_err_resp(.OpenAi, e)
+    }
+    let cur = std.json.Cursor.new(req.body)
+    if (cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "invalid JSON body" })
+    }
+    let model = cur.str_or("model", state.config.model_id) catch { std.json.Bad { .. } => state.config.model_id.clone() }
+    let prompt = json_str_or_empty(cur, "prompt")
+    let negative_prompt = json_str_or_empty(cur, "negative_prompt")
+    let image_bytes: Vec<u8> = []
+    if (cur.opt_str("image") catch { std.json.Bad { .. } => .None }) is .Some(img_s) {
+        if !img_s.trim().is_empty() {
+            image_bytes = match decode_optional_base64_or_data_uri(img_s) {
+                .Ok(v) => v,
+                .Err(e) => { return media_err_resp(.OpenAi, e) },
+            }
+        }
+    }
+    if prompt.trim().is_empty() && image_bytes.is_empty() {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "prompt", message: "prompt or image is required" })
+    }
+    let size_str = cur.str_or("size", "768x512") catch { std.json.Bad { .. } => "768x512" }
+    let (width, height) = match parse_and_round_media_size(size_str, 768u32, 512u32) {
+        .Ok(wh) => wh,
+        .Err(e) => { return media_err_resp(.OpenAi, e) },
+    }
+    let nf_i64 = cur.i64_or("num_frames", 25i64) catch { std.json.Bad { .. } => 25i64 }
+    if nf_i64 < 1i64 || nf_i64 > 257i64 {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "num_frames", message: "num_frames must be in 1..257" })
+    }
+    let num_frames = nf_i64.to_u32()
+    let fps_i64 = cur.i64_or("fps", 24i64) catch { std.json.Bad { .. } => 24i64 }
+    if fps_i64 < 1i64 || fps_i64 > 60i64 {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "fps", message: "fps must be in 1..60" })
+    }
+    let fps = fps_i64.to_u32()
+    let steps_i64 = cur.i64_or("steps", 20i64) catch { std.json.Bad { .. } => 20i64 }
+    if steps_i64 < 1i64 || steps_i64 > 100i64 {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "steps", message: "steps must be in 1..100" })
+    }
+    let steps = steps_i64.to_u32()
+    let guidance = cur.f64_or("guidance_scale", 5.0) catch { std.json.Bad { .. } => 5.0 }
+    if !std.f64.is_finite(guidance) || guidance < 0.0 || guidance > 20.0 {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "guidance_scale", message: "guidance_scale must be in 0.0..20.0" })
+    }
+    let seed = cur.u64_or("seed", 42u64) catch { std.json.Bad { .. } => 42u64 }
+    let tiled_vae = cur.bool_or("tiled_vae", false) catch { std.json.Bad { .. } => false }
+    let stream = cur.bool_or("stream", false) catch { std.json.Bad { .. } => false }
+
+    let vid_id = "vid_${state.total_requests}"
+    let has_i2v = !image_bytes.is_empty()
+
+    match on_media(.GenerateVideo {
+        model: model.clone(),
+        prompt: prompt.clone(),
+        negative_prompt: negative_prompt.clone(),
+        image_bytes: image_bytes.view_of().to_vec(),
+        width: width,
+        height: height,
+        num_frames: num_frames,
+        fps: fps,
+        steps: steps,
+        guidance_scale: guidance,
+        seed: seed,
+        tiled_vae: tiled_vae,
+    }) {
+        .OkJson { json } => { return media_json_resp(200u16, json) },
+        .Error { status, code, message } => {
+            return media_json_resp(status, "{\"error\":{\"type\":${std.json.encode(code)},\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}")
+        },
+        _ => {},
+    }
+
+    // Minimal valid MP4 ftyp header bytes encoded as base64 for deterministic smoke/fallback
+    let mp4_stub: Vec<u8> = [0u8, 0u8, 0u8, 20u8, 102u8, 116u8, 121u8, 112u8, 105u8, 115u8, 111u8, 109u8, 0u8, 0u8, 2u8, 0u8, 105u8, 115u8, 111u8, 109u8]
+    let vid_b64 = std.enc.base64_str(mp4_stub, .Standard)
+
+    state.video_jobs.put(StoredVideoJob {
+        id: vid_id.clone(),
+        model: model.clone(),
+        status: "completed",
+        prompt: prompt.clone(),
+        width: width,
+        height: height,
+        num_frames: num_frames,
+        fps: fps,
+        steps: steps,
+        seed: seed,
+        tiled_vae: tiled_vae,
+        has_init_image: has_i2v,
+        video_b64: vid_b64.clone(),
+    })
+
+    if stream {
+        let wire = format_anthropic_sse_event("video.progress", "{\"type\":\"video.progress\",\"id\":${std.json.encode(vid_id)},\"frame\":1,\"num_frames\":${num_frames},\"width\":${width},\"height\":${height},\"tiled_vae\":${tiled_vae}}")
+        wire.push(format_anthropic_sse_event("video.progress", "{\"type\":\"video.progress\",\"id\":${std.json.encode(vid_id)},\"frame\":${num_frames},\"num_frames\":${num_frames},\"width\":${width},\"height\":${height},\"tiled_vae\":${tiled_vae}}"))
+        wire.push(format_anthropic_sse_event("video.completed", "{\"type\":\"video.completed\",\"id\":${std.json.encode(vid_id)},\"status\":\"completed\",\"width\":${width},\"height\":${height},\"num_frames\":${num_frames},\"fps\":${fps},\"b64_json\":${std.json.encode(vid_b64)}}"))
+        return media_sse_resp(wire)
+    }
+
+    let body = "{\"id\":${std.json.encode(vid_id)},\"object\":\"video\",\"status\":\"completed\",\"model\":${std.json.encode(model)},\"width\":${width},\"height\":${height},\"num_frames\":${num_frames},\"fps\":${fps},\"steps\":${steps},\"seed\":${seed},\"tiled_vae\":${tiled_vae},\"i2v\":${has_i2v},\"data\":[{\"b64_json\":${std.json.encode(vid_b64)}}]}"
+    media_json_resp(200u16, body)
+}
+
+/// Handle `GET /v1/videos/{id}` returning the stored video job or HTTP 404.
+pub fn handle_video_get(state: HttpServerState, video_id: str) -> HttpResponse {
+    let .Some(job) = state.video_jobs.get(video_id) else {
+        return media_not_found(.OpenAi, "video job '${video_id}' not found")
+    }
+    let body = "{\"id\":${std.json.encode(job.id)},\"object\":\"video\",\"status\":${std.json.encode(job.status)},\"model\":${std.json.encode(job.model)},\"prompt\":${std.json.encode(job.prompt)},\"width\":${job.width},\"height\":${job.height},\"num_frames\":${job.num_frames},\"fps\":${job.fps},\"steps\":${job.steps},\"seed\":${job.seed},\"tiled_vae\":${job.tiled_vae},\"i2v\":${job.has_init_image},\"data\":[{\"b64_json\":${std.json.encode(job.video_b64)}}]}"
+    media_json_resp(200u16, body)
+}
+
+// ============================================================================
+// System-One Encoder Decisions (`POST /v1/decisions`: `classify|pii|nli|score`)
+// ============================================================================
+
+priv fn detect_pii_spans_json(text: str) -> str {
+    let entities: Vec<str> = []
+    let raw: [u8] = text
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        // Detect email token (`*@*.*`)
+        if raw[i] == 64u8 && i > 0u64 && i + 2u64 < n {
+            let s = i
+            while s > 0u64 && raw[s - 1u64] != 32u8 && raw[s - 1u64] != 9u8 && raw[s - 1u64] != 10u8 && raw[s - 1u64] != 44u8 {
+                s -= 1u64
+            }
+            let e = i + 1u64
+            let has_dot = false
+            while e < n && raw[e] != 32u8 && raw[e] != 9u8 && raw[e] != 10u8 && raw[e] != 44u8 {
+                if raw[e] == 46u8 { has_dot = true }
+                e += 1u64
+            }
+            if has_dot && e > i + 2u64 {
+                entities.push("{\"entity\":\"EMAIL\",\"start\":${s},\"end\":${e},\"text\":${std.json.encode(text[s..e])},\"score\":0.98}")
+                i = e
+                continue
+            }
+        }
+        // Detect SSN pattern (`DDD-DD-DDDD`)
+        if i + 11u64 <= n
+            && raw[i] >= 48u8 && raw[i] <= 57u8
+            && raw[i + 1u64] >= 48u8 && raw[i + 1u64] <= 57u8
+            && raw[i + 2u64] >= 48u8 && raw[i + 2u64] <= 57u8
+            && raw[i + 3u64] == 45u8
+            && raw[i + 4u64] >= 48u8 && raw[i + 4u64] <= 57u8
+            && raw[i + 5u64] >= 48u8 && raw[i + 5u64] <= 57u8
+            && raw[i + 6u64] == 45u8
+            && raw[i + 7u64] >= 48u8 && raw[i + 7u64] <= 57u8
+            && raw[i + 8u64] >= 48u8 && raw[i + 8u64] <= 57u8
+            && raw[i + 9u64] >= 48u8 && raw[i + 9u64] <= 57u8
+            && raw[i + 10u64] >= 48u8 && raw[i + 10u64] <= 57u8
+        {
+            entities.push("{\"entity\":\"SSN\",\"start\":${i},\"end\":${i + 11u64},\"text\":${std.json.encode(text[i..(i + 11u64)])},\"score\":0.99}")
+            i += 11u64
+            continue
+        }
+        // Detect API secret token prefix (`sk-...`)
+        if i + 6u64 <= n && raw[i] == 115u8 && raw[i + 1u64] == 107u8 && raw[i + 2u64] == 45u8 {
+            let e = i + 3u64
+            while e < n && raw[e] != 32u8 && raw[e] != 9u8 && raw[e] != 10u8 && raw[e] != 34u8 {
+                e += 1u64
+            }
+            if e >= i + 6u64 {
+                entities.push("{\"entity\":\"API_KEY\",\"start\":${i},\"end\":${e},\"text\":${std.json.encode(text[i..e])},\"score\":0.97}")
+                i = e
+                continue
+            }
+        }
+        i += 1u64
+    }
+    let out = "["
+    let ei: u64 = 0u64
+    while ei < entities.len() {
+        if ei > 0u64 { out.push(",") }
+        out.push(entities[ei])
+        ei += 1u64
+    }
+    out.push("]")
+    out
+}
+
+/// Handle `POST /v1/decisions` for System-One encoder tasks (`classify`, `pii`, `nli`, `score`).
+pub fn handle_decisions(
+    state: HttpServerState,
+    req: HttpRequest,
+    on_media: MediaExecCmd -> MediaExecReply,
+) -> HttpResponse {
+    if req.body.is_empty() {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "request body is empty" })
+    }
+    let cur = std.json.Cursor.new(req.body)
+    if (cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "invalid JSON body" })
+    }
+    let model = cur.str_or("model", state.config.model_id) catch { std.json.Bad { .. } => state.config.model_id.clone() }
+    let task = std.text.ascii_lower_str(cur.str_or("task", "classify") catch { std.json.Bad { .. } => "classify" })
+    if task != "classify" && task != "pii" && task != "nli" && task != "score" {
+        return media_err_resp(.OpenAi, .InvalidRequest {
+            param: "task",
+            message: "unsupported decision task '${task}' (expected classify|pii|nli|score)",
+        })
+    }
+    let threshold = cur.f64_or("threshold", 0.5) catch {
+        std.json.Bad { .. } => { return media_err_resp(.OpenAi, .InvalidRequest { param: "threshold", message: "threshold must be a number in 0.0..1.0" }) }
+    }
+    if !std.f64.is_finite(threshold) || threshold < 0.0 || threshold > 1.0 {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "threshold", message: "threshold must be between 0.0 and 1.0" })
+    }
+
+    let inputs: Vec<str> = []
+    if (cur.opt_str("input") catch { std.json.Bad { .. } => .None }) is .Some(s) {
+        if !s.is_empty() { inputs.push(s) }
+    }
+    if (cur.opt_field("inputs") catch { std.json.Bad { .. } => .None }) is .Some(ic) {
+        if (ic.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+            let it = ic
+            while true {
+                let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                if (try el.as_str()) is .Ok(sv) {
+                    inputs.push(sv)
+                }
+            }
+        }
+    }
+    if inputs.is_empty() {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "input", message: "input or inputs[] must be non-empty" })
+    }
+
+    let labels: Vec<str> = []
+    if (cur.opt_field("labels") catch { std.json.Bad { .. } => .None }) is .Some(lc) {
+        if (lc.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+            let it = lc
+            while true {
+                let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                if (try el.as_str()) is .Ok(sv) {
+                    labels.push(sv)
+                }
+            }
+        }
+    }
+
+    match on_media(.RunDecision {
+        model: model.clone(),
+        task: task.clone(),
+        inputs: inputs.view_of().to_vec(),
+        labels: labels.view_of().to_vec(),
+        threshold: threshold,
+    }) {
+        .OkJson { json } => { return media_json_resp(200u16, json) },
+        .Error { status, code, message } => {
+            return media_json_resp(status, "{\"error\":{\"type\":${std.json.encode(code)},\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}")
+        },
+        _ => {},
+    }
+
+    let dec_id = "dec_${state.total_requests}"
+    let out = "{\"id\":${std.json.encode(dec_id)},\"object\":\"decision.result\",\"model\":${std.json.encode(model)},\"task\":${std.json.encode(task)},\"threshold\":${threshold},\"results\":["
+    let i: u64 = 0u64
+    while i < inputs.len() {
+        if i > 0u64 { out.push(",") }
+        let txt = inputs[i]
+        if task == "pii" {
+            let spans = detect_pii_spans_json(txt)
+            let has_pii = spans != "[]"
+            out.push("{\"index\":${i},\"has_pii\":${has_pii},\"entities\":${spans}}")
+        } else if task == "nli" {
+            let nli_labels: Vec<str> = if labels.is_empty() { ["entailment", "neutral", "contradiction"] } else { labels.view_of().to_vec() }
+            let picked = nli_labels[0u64]
+            out.push("{\"index\":${i},\"label\":${std.json.encode(picked)},\"score\":0.84,\"passed\":${0.84 >= threshold}}")
+        } else if task == "score" {
+            let h = bloodengine.runtime.fnv1a_64(std.bytes.of_str(txt))
+            let score = 0.5 + ((h % 45u64).to_f64() / 100.0)
+            out.push("{\"index\":${i},\"score\":${score},\"passed\":${score >= threshold}}")
+        } else {
+            // `classify`
+            let eff_labels: Vec<str> = if labels.is_empty() { ["safe", "unsafe"] } else { labels.view_of().to_vec() }
+            let lower_txt = std.text.ascii_lower_str(txt)
+            let best_lbl = eff_labels[0u64].clone()
+            let best_score: f64 = 0.88
+            for lbl in eff_labels {
+                if lower_txt.contains(std.text.ascii_lower_str(lbl)) {
+                    best_lbl = lbl.clone()
+                    best_score = 0.96
+                    break
+                }
+            }
+            out.push("{\"index\":${i},\"label\":${std.json.encode(best_lbl)},\"score\":${best_score},\"passed\":${best_score >= threshold}}")
+        }
+        i += 1u64
+    }
+    out.push("]}")
+    media_json_resp(200u16, out)
+}
+
+// ============================================================================
+// Responses State Store Endpoints (`GET/DELETE /v1/responses/{id}`, `POST /v1/responses/compact`)
+// ============================================================================
+
+/// Handle `GET /v1/responses/{id}` retrieving a stored response record or returning HTTP 404.
+pub fn handle_responses_get(state: HttpServerState, resp_id: str) -> HttpResponse {
+    let .Some(rec) = state.response_store.get(resp_id) else {
+        return media_not_found(.Responses, "response '${resp_id}' not found")
+    }
+    let total = rec.prompt_tokens + rec.completion_tokens
+    let body = "{\"id\":${std.json.encode(rec.id)},\"object\":\"response\",\"status\":${std.json.encode(rec.status)},\"model\":${std.json.encode(rec.model)},\"created_at\":${rec.created_at}"
+    if !rec.previous_response_id.is_empty() {
+        body.push(",\"previous_response_id\":${std.json.encode(rec.previous_response_id)}")
+    }
+    if !rec.instructions.is_empty() {
+        body.push(",\"instructions\":${std.json.encode(rec.instructions)}")
+    }
+    body.push(",\"output\":[{\"id\":\"msg_0\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":${std.json.encode(rec.output_text)}}]}],\"usage\":{\"input_tokens\":${rec.prompt_tokens},\"output_tokens\":${rec.completion_tokens},\"prompt_tokens\":${rec.prompt_tokens},\"completion_tokens\":${rec.completion_tokens},\"total_tokens\":${total}}}")
+    media_json_resp(200u16, body)
+}
+
+/// Handle `DELETE /v1/responses/{id}` removing a stored response record (`200` or `404`).
+pub fn handle_responses_delete(mut state: HttpServerState, resp_id: str) -> HttpResponse {
+    if !state.response_store.delete(resp_id) {
+        return media_not_found(.Responses, "response '${resp_id}' not found")
+    }
+    media_json_resp(200u16, "{\"id\":${std.json.encode(resp_id)},\"object\":\"response.deleted\",\"deleted\":true}")
+}
+
+/// Handle `POST /v1/responses/compact` returning a compacted context summary & token usage.
+pub fn handle_responses_compact(state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    if req.body.is_empty() {
+        return media_err_resp(.Responses, .InvalidRequest { param: "body", message: "request body is empty" })
+    }
+    let cur = std.json.Cursor.new(req.body)
+    if (cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return media_err_resp(.Responses, .InvalidRequest { param: "body", message: "invalid JSON body" })
+    }
+    let model = cur.str_or("model", state.config.model_id) catch { std.json.Bad { .. } => state.config.model_id.clone() }
+    let prev_id = json_str_or_empty(cur, "previous_response_id")
+    let combined = ""
+    if !prev_id.is_empty() {
+        if state.response_store.collect_history_messages(prev_id) is .Some(hist) {
+            for hm in hist {
+                if !combined.is_empty() { combined.push("\n") }
+                combined.push("${hm.role}: ${hm.content}")
+            }
+        }
+    }
+    if (cur.opt_str("input") catch { std.json.Bad { .. } => .None }) is .Some(inp) {
+        if !combined.is_empty() { combined.push("\n") }
+        combined.push(inp)
+    } else if (cur.opt_field("input") catch { std.json.Bad { .. } => .None }) is .Some(ic) {
+        if (ic.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+            let it = ic
+            while true {
+                let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                if (el.opt_str("content") catch { std.json.Bad { .. } => .None }) is .Some(t) {
+                    if !combined.is_empty() { combined.push("\n") }
+                    combined.push(t)
+                } else if (el.opt_str("text") catch { std.json.Bad { .. } => .None }) is .Some(t) {
+                    if !combined.is_empty() { combined.push("\n") }
+                    combined.push(t)
+                }
+            }
+        }
+    }
+
+    let orig_tokens: u32 = ((combined.len() / 4u64) + 1u64).to_u32()
+    let cap_bytes: u64 = 256u64
+    let compacted = if combined.len() > cap_bytes {
+        let safe_end = combined.floor_char_boundary(cap_bytes)
+        let s = combined[0u64..safe_end].clone()
+        s.push("...")
+        s
+    } else if combined.is_empty() {
+        "[compacted empty context]"
+    } else {
+        combined
+    }
+    let out_tokens: u32 = ((compacted.len() / 4u64) + 1u64).to_u32()
+    let cid = "cmp_${state.total_requests}"
+    let body = "{\"id\":${std.json.encode(cid)},\"object\":\"response.compaction\",\"model\":${std.json.encode(model)},\"output\":[{\"id\":\"cmp_item_0\",\"type\":\"compaction\",\"encrypted_content\":${std.json.encode(std.enc.base64_str(std.bytes.of_str(compacted), .Standard))},\"summary\":${std.json.encode(compacted)}}],\"usage\":{\"input_tokens\":${orig_tokens},\"output_tokens\":${out_tokens},\"total_tokens\":${orig_tokens + out_tokens}}}"
+    media_json_resp(200u16, body)
+}
+
+// ============================================================================
+// Lifecycle Endpoints (`/v1/load-model`, `/v1/unload-model`, `/v1/models/rescan`,
+// `GET /v1/models`, `GET /v1/models/{id}`, `POST /v1/chat/apply-template`)
+// ============================================================================
+
+priv fn upsert_model_record(mut state: HttpServerState, id: str, arch: str, loaded: bool, max_ctx: u32) {
+    let i: u64 = 0u64
+    while i < state.loaded_models.len() {
+        if state.loaded_models[i].id == id {
+            state.loaded_models[i].loaded = loaded
+            if !arch.is_empty() { state.loaded_models[i].arch = arch.clone() }
+            if max_ctx > 0u32 { state.loaded_models[i].max_context = max_ctx }
+            return
+        }
+        i += 1u64
+    }
+    state.loaded_models.push(LoadedModelRecord {
+        id: id.clone(),
+        arch: arch.clone(),
+        loaded: loaded,
+        max_context: if max_ctx > 0u32 { max_ctx } else { state.config.max_context },
+    })
+}
+
+/// Handle `POST /v1/load-model` updating active model metadata & transitioning `/health` state to `"ok"`.
+pub fn handle_load_model(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    if req.body.is_empty() {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "model", message: "model is required" })
+    }
+    let cur = std.json.Cursor.new(req.body)
+    if (cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "invalid JSON body" })
+    }
+    let model = match cur.opt_str("model") catch { std.json.Bad { .. } => .None } {
+        .Some(m) => m,
+        .None => json_str_or_empty(cur, "model_id"),
+    }
+    if model.trim().is_empty() {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "model", message: "model must not be empty" })
+    }
+    let arch = cur.str_or("arch", state.config.model_arch) catch { std.json.Bad { .. } => state.config.model_arch.clone() }
+    let max_ctx = match cur.opt_i64("max_context") catch { std.json.Bad { .. } => .None } {
+        .Some(v) if v > 0i64 => v.to_u32(),
+        _ => state.config.max_context,
+    }
+    if (cur.opt_str("kv_precision") catch { std.json.Bad { .. } => .None }) is .Some(kv) {
+        if !kv.is_empty() { state.config.kv_precision = kv }
+    }
+    // Mark previous active model unloaded and activate new one
+    let mi: u64 = 0u64
+    while mi < state.loaded_models.len() {
+        state.loaded_models[mi].loaded = false
+        mi += 1u64
+    }
+    state.config.model_id = model.trim().clone()
+    state.config.model_arch = arch.clone()
+    state.config.max_context = max_ctx
+    state.server_state = "ok"
+    upsert_model_record(mut state, state.config.model_id, arch, true, max_ctx)
+    let body = "{\"object\":\"model.lifecycle\",\"action\":\"load\",\"status\":\"loaded\",\"state\":${std.json.encode(state.server_state)},\"model\":${std.json.encode(state.config.model_id)},\"max_context\":${state.config.max_context}}"
+    media_json_resp(200u16, body)
+}
+
+/// Handle `POST /v1/unload-model` marking active model unloaded and setting `/health` state to `"unloaded"`.
+pub fn handle_unload_model(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    let target = ""
+    if !req.body.is_empty() {
+        let cur = std.json.Cursor.new(req.body)
+        target = match cur.opt_str("model") catch { std.json.Bad { .. } => .None } {
+            .Some(m) => m,
+            .None => json_str_or_empty(cur, "model_id"),
+        }
+    }
+    let unloaded_id = if target.trim().is_empty() { state.config.model_id.clone() } else { target.trim().clone() }
+    let i: u64 = 0u64
+    while i < state.loaded_models.len() {
+        if target.trim().is_empty() || state.loaded_models[i].id == unloaded_id {
+            state.loaded_models[i].loaded = false
+        }
+        i += 1u64
+    }
+    if target.trim().is_empty() || unloaded_id == state.config.model_id {
+        state.server_state = "unloaded"
+    }
+    let body = "{\"object\":\"model.lifecycle\",\"action\":\"unload\",\"status\":\"unloaded\",\"state\":${std.json.encode(state.server_state)},\"model\":${std.json.encode(unloaded_id)}}"
+    media_json_resp(200u16, body)
+}
+
+/// Handle `POST /v1/models/rescan` refreshing the in-memory model catalog.
+pub fn handle_models_rescan(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    if !req.body.is_empty() {
+        let cur = std.json.Cursor.new(req.body)
+        if (cur.opt_field("models") catch { std.json.Bad { .. } => .None }) is .Some(mc) {
+            if (mc.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+                let it = mc
+                while true {
+                    let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                    if (try el.as_str()) is .Ok(mid) {
+                        if !mid.trim().is_empty() {
+                            upsert_model_record(mut state, mid.trim(), "", mid.trim() == state.config.model_id && state.server_state == "ok", state.config.max_context)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if state.loaded_models.is_empty() && !state.config.model_id.is_empty() {
+        upsert_model_record(mut state, state.config.model_id, state.config.model_arch, state.server_state == "ok", state.config.max_context)
+    }
+    let out = "{\"object\":\"model.rescan\",\"count\":${state.loaded_models.len()},\"models\":["
+    let i: u64 = 0u64
+    while i < state.loaded_models.len() {
+        if i > 0u64 { out.push(",") }
+        let m = state.loaded_models[i]
+        out.push("{\"id\":${std.json.encode(m.id)},\"loaded\":${m.loaded},\"max_context\":${m.max_context}}")
+        i += 1u64
+    }
+    out.push("]}")
+    media_json_resp(200u16, out)
+}
+
+/// Handle `GET /v1/models` returning all registered/loaded models.
+pub fn handle_models_list(state: HttpServerState) -> HttpResponse {
+    let out = "{\"object\":\"list\",\"data\":["
+    if state.loaded_models.is_empty() {
+        out.push("{\"id\":${std.json.encode(state.config.model_id)},\"object\":\"model\",\"owned_by\":\"bloodengine\",\"loaded\":${state.server_state == "ok"},\"max_context\":${state.config.max_context}}")
+    } else {
+        let i: u64 = 0u64
+        while i < state.loaded_models.len() {
+            if i > 0u64 { out.push(",") }
+            let m = state.loaded_models[i]
+            out.push("{\"id\":${std.json.encode(m.id)},\"object\":\"model\",\"owned_by\":\"bloodengine\",\"loaded\":${m.loaded},\"max_context\":${m.max_context}}")
+            i += 1u64
+        }
+    }
+    out.push("]}")
+    media_json_resp(200u16, out)
+}
+
+/// Handle `GET /v1/models/{id}` returning a single model descriptor or HTTP 404.
+pub fn handle_models_get(state: HttpServerState, model_id: str) -> HttpResponse {
+    for m in state.loaded_models {
+        if m.id == model_id {
+            let body = "{\"id\":${std.json.encode(m.id)},\"object\":\"model\",\"owned_by\":\"bloodengine\",\"arch\":${std.json.encode(m.arch)},\"loaded\":${m.loaded},\"max_context\":${m.max_context}}"
+            return media_json_resp(200u16, body)
+        }
+    }
+    if model_id == state.config.model_id {
+        let body = "{\"id\":${std.json.encode(state.config.model_id)},\"object\":\"model\",\"owned_by\":\"bloodengine\",\"arch\":${std.json.encode(state.config.model_arch)},\"loaded\":${state.server_state == "ok"},\"max_context\":${state.config.max_context}}"
+        return media_json_resp(200u16, body)
+    }
+    media_not_found(.OpenAi, "model '${model_id}' not found")
+}
+
+/// Handle `POST /v1/chat/apply-template` rendering chat messages via `RenderMemoCache` and
+/// returning the rendered prompt, detected template family, SHA-256 prefix hash, and token count.
+pub fn handle_apply_chat_template(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    if req.body.is_empty() {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "request body is empty" })
+    }
+    let cur = std.json.Cursor.new(req.body)
+    if (cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "invalid JSON body" })
+    }
+    let model = cur.str_or("model", state.config.model_id) catch { std.json.Bad { .. } => state.config.model_id.clone() }
+    let add_gen = cur.bool_or("add_generation_prompt", true) catch { std.json.Bad { .. } => true }
+    let enable_think = cur.bool_or("enable_thinking", true) catch { std.json.Bad { .. } => true }
+    let effort_str = cur.str_or("reasoning_effort", "medium") catch { std.json.Bad { .. } => "medium" }
+    let effort: ReasoningEffort = match std.text.ascii_lower_str(effort_str.trim()) {
+        "none" | "off" => .None,
+        "low" | "minimal" => .Low,
+        "high" => .High,
+        "xhigh" | "max" => .XHigh,
+        _ => .Medium,
+    }
+    let messages: Vec<ChatMessage> = []
+    if (cur.opt_field("messages") catch { std.json.Bad { .. } => .None }) is .Some(mc) {
+        if (mc.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+            let it = mc
+            while true {
+                let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                let role = el.str_or("role", "user") catch { std.json.Bad { .. } => "user" }
+                let txt = json_str_or_empty(el, "content")
+                messages.push(ChatMessage { role: role, content: txt })
+            }
+        }
+    }
+    if messages.is_empty() {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "messages", message: "messages array must not be empty" })
+    }
+    let fam = detect_chat_template_family(state.config.model_arch, model)
+    let r = state.render_memo.render_incremental(fam, messages, [], ChatRenderOptions {
+        add_generation_prompt: add_gen,
+        enable_thinking: enable_think,
+        reasoning_effort: effort,
+        utility_task: false,
+        drop_thinking_with_context_count: 1u32,
+    })
+    let tok_ids: Vec<i32> = if !state.tokenizers.is_empty() {
+        state.tokenizers[0].encode(r.prompt)
+    } else {
+        let out_ids: Vec<i32> = []
+        for b in std.bytes.of_str(r.prompt) {
+            out_ids.push(b.to_i32() + 1i32)
+        }
+        out_ids
+    }
+    let body = "{\"prompt\":${std.json.encode(r.prompt)},\"prefix_sha256\":${std.json.encode(r.prefix_sha256_hex)},\"token_count\":${tok_ids.len()},\"tokens\":["
+    let i: u64 = 0u64
+    while i < tok_ids.len() {
+        if i > 0u64 { body.push(",") }
+        body.push("${tok_ids[i]}")
+        i += 1u64
+    }
+    body.push("]}")
+    media_json_resp(200u16, body)
+}

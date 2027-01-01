@@ -699,6 +699,10 @@ pub fn format_anthropic_message_stop() -> str {
     format_anthropic_sse_event("message_stop", "{\"type\":\"message_stop\"}")
 }
 
+pub fn format_anthropic_ping() -> str {
+    format_anthropic_sse_event("ping", "{\"type\":\"ping\"}")
+}
+
 // ============================================================================
 // OpenAI `/v1/responses` SSE Protocol Builders
 // ============================================================================
@@ -752,6 +756,61 @@ pub fn ResponsesStreamState.emit_created(mut st: ResponsesStreamState) -> str {
     body.push(std.json.encode(st.model))
     body.push(",\"output\":[]}}")
     format_anthropic_sse_event("response.created", body)
+}
+
+pub fn ResponsesStreamState.emit_in_progress(mut st: ResponsesStreamState) -> str {
+    let seq = responses_take_seq(mut st)
+    let body = "{\"type\":\"response.in_progress\",\"sequence_number\":${seq},\"response\":{\"id\":"
+    body.push(std.json.encode(st.response_id))
+    body.push(",\"object\":\"response\",\"status\":\"in_progress\",\"model\":")
+    body.push(std.json.encode(st.model))
+    body.push(",\"output\":[]}}")
+    format_anthropic_sse_event("response.in_progress", body)
+}
+
+pub fn ResponsesStreamState.emit_content_part_added(
+    mut st: ResponsesStreamState,
+    output_index: u32,
+    content_index: u32,
+    item_id: str,
+) -> str {
+    let seq = responses_take_seq(mut st)
+    let body = "{\"type\":\"response.content_part.added\",\"sequence_number\":${seq},\"output_index\":${output_index},\"content_index\":${content_index},\"item_id\":"
+    body.push(std.json.encode(item_id))
+    body.push(",\"part\":{\"type\":\"output_text\",\"text\":\"\"}}")
+    format_anthropic_sse_event("response.content_part.added", body)
+}
+
+pub fn ResponsesStreamState.emit_output_text_done(
+    mut st: ResponsesStreamState,
+    output_index: u32,
+    content_index: u32,
+    item_id: str,
+    text: str,
+) -> str {
+    let seq = responses_take_seq(mut st)
+    let body = "{\"type\":\"response.output_text.done\",\"sequence_number\":${seq},\"output_index\":${output_index},\"content_index\":${content_index},\"item_id\":"
+    body.push(std.json.encode(item_id))
+    body.push(",\"text\":")
+    body.push(std.json.encode(text))
+    body.push("}")
+    format_anthropic_sse_event("response.output_text.done", body)
+}
+
+pub fn ResponsesStreamState.emit_content_part_done(
+    mut st: ResponsesStreamState,
+    output_index: u32,
+    content_index: u32,
+    item_id: str,
+    text: str,
+) -> str {
+    let seq = responses_take_seq(mut st)
+    let body = "{\"type\":\"response.content_part.done\",\"sequence_number\":${seq},\"output_index\":${output_index},\"content_index\":${content_index},\"item_id\":"
+    body.push(std.json.encode(item_id))
+    body.push(",\"part\":{\"type\":\"output_text\",\"text\":")
+    body.push(std.json.encode(text))
+    body.push("}}")
+    format_anthropic_sse_event("response.content_part.done", body)
 }
 
 pub fn ResponsesStreamState.emit_output_item_added(mut st: ResponsesStreamState, spec: ResponsesItemSpec) -> str {

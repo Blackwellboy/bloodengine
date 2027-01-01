@@ -200,6 +200,72 @@ pub fn SseFramer.write_ping_spare(mut framer: SseFramer) -> u64 {
     written
 }
 
+/// Write an SSE `: keepalive\n\n` comment frame directly into `framer.buf` (`0` allocs!).
+@inline
+pub fn SseFramer.push_keepalive_comment(mut framer: SseFramer) -> u64 {
+    framer.buf.clear()
+    let ka_bytes: [u8] = ": keepalive\n\n"
+    let written = framer.buf.write_spare(16u64) { mut w =>
+        w.push_bytes(ka_bytes)
+    }
+    framer.frames_written += 1u64
+    written
+}
+
+/// Encode standard HTTP/1.1 SSE response headers directly into `framer.buf` (`0` allocs!).
+@inline
+pub fn SseFramer.encode_sse_headers(mut framer: SseFramer) -> u64 {
+    framer.buf.clear()
+    framer.buf.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n")
+    framer.buf.len()
+}
+
+/// Write an OpenAI `/v1/completions` text delta SSE frame directly into `framer.buf` (`0` allocs!).
+@inline
+pub fn SseFramer.write_openai_completion_delta(
+    mut framer: SseFramer,
+    id: [u8],
+    model: [u8],
+    text: [u8],
+) -> u64 {
+    framer.buf.clear()
+    framer.buf.push_str("data: {\"id\":")
+    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, id)
+    framer.buf.push_str(",\"object\":\"text_completion\",\"model\":")
+    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, model)
+    framer.buf.push_str(",\"choices\":[{\"index\":0,\"text\":")
+    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, text)
+    framer.buf.push_str(",\"finish_reason\":null}]}\n\n")
+    framer.frames_written += 1u64
+    framer.buf.len()
+}
+
+/// Write an Anthropic `/v1/messages` `thinking_delta` SSE event directly into `framer.buf` (`0` allocs!).
+@inline
+pub fn SseFramer.write_anthropic_thinking_delta(
+    mut framer: SseFramer,
+    block_index: u32,
+    thinking: [u8],
+) -> u64 {
+    framer.buf.clear()
+    framer.buf.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
+    framer.buf.push_u64(block_index.to_u64())
+    framer.buf.push_str(",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":")
+    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, thinking)
+    framer.buf.push_str("}}\n\n")
+    framer.frames_written += 1u64
+    framer.buf.len()
+}
+
+/// Write an Anthropic `/v1/messages` `ping` SSE event directly into `framer.buf` (`0` allocs!).
+@inline
+pub fn SseFramer.write_anthropic_ping(mut framer: SseFramer) -> u64 {
+    framer.buf.clear()
+    framer.buf.push_str("event: ping\ndata: {\"type\":\"ping\"}\n\n")
+    framer.frames_written += 1u64
+    framer.buf.len()
+}
+
 /// Zero-alloc request fast-path metadata parsed directly via `std.json.Cursor` (`0` heap allocs!).
 @derive(Copy, Eq, Show)
 pub struct RequestFastHeader {

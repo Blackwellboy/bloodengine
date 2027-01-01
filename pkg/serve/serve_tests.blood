@@ -3306,8 +3306,14 @@ test "wave13c1: live 5-door pipeline wires RenderMemo, LoadedTokenizer, SpecDec,
                 e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e }
             }
             let rx = std.bytes.Bytes.with_capacity(8192u64)
-            let _ = std.sys.Net.recv(client, mut rx) catch {
-                e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e }
+            let chunk = std.bytes.Bytes.with_capacity(4096u64)
+            while true {
+                chunk.clear()
+                let n = std.sys.Net.recv(client, mut chunk) catch {
+                    e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e }
+                }
+                if n == 0u64 { break }
+                rx.push_bytes(chunk.view_of())
             }
             std.sys.Net.close_quiet(move client)
             std.sys.Net.close_quiet(move listener)
@@ -3661,4 +3667,559 @@ test "wave14g-p4: leading-thinking guard, unclosed-think stop vs length, Gemma-4
         assert cc_body.contains("\"cache_read_input_tokens\":4")
         assert cc_body.contains("\"cache_creation_input_tokens\":")
     }
+}
+
+// ============================================================================
+// Wave 14I-2: Exhaustive HTTP/1.1+SSE API Server Expansion Tests
+// ============================================================================
+
+priv fn test_resp_header(resp: HttpResponse, want_lower: str) -> Option<str> {
+    for kv in resp.extra_headers {
+        if std.text.ascii_lower_str(kv.0) == want_lower {
+            return .Some(kv.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn recv_all_loopback(client: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.with_capacity(8192u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    while true {
+        chunk.clear()
+        let n = std.sys.Net.recv(client, mut chunk)?
+        if n == 0u64 { break }
+        rx.push_bytes(chunk.view_of())
+    }
+    std.bytes.Bytes.into_vec(move rx)
+}
+
+test "wave14i2-p1: RFC 9112 chunked transfer, multi-packet loopback TCP, 413 cap, multipart/form-data, CORS OPTIONS & X-Request-Id" {
+    // 1. RFC 9112 chunked transfer decoding (hex sizes, `;ext`, trailers, CRLF framing)
+    let chunked_wire: [u8] = "5;ext=1\r\nHello\r\n6\r\n World\r\n0;last=yes\r\nX-Trailer: ok\r\n\r\n"
+    let .Ok(decoded) = decode_chunked_transfer_body(chunked_wire) else { assert false; return }
+    assert std.text.from_utf8_lossy(decoded) == "Hello World"
+    assert chunked_body_is_complete(chunked_wire) == .Ok(true)
+    assert chunked_body_is_complete("5\r\nHel") == .Ok(false)
+    assert decode_chunked_transfer_body("ZZ\r\nabc\r\n0\r\n\r\n").is_err()
+    assert decode_chunked_transfer_body("3\r\nabcXX0\r\n\r\n").is_err()
+
+    // `parse_http1_request` transparently unframes `Transfer-Encoding: chunked`!
+    let raw_ch_req: [u8] = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n12\r\n{\"prompt\":\"chunked\r\n2\r\n\"}\r\n0\r\n\r\n"
+    let .Ok(parsed_ch) = parse_http1_request(raw_ch_req, true) else { assert false; return }
+    assert std.text.from_utf8_lossy(parsed_ch.body) == "{\"prompt\":\"chunked\"}"
+
+    // 2. Multi-packet loopback TCP chunked upload + echoed `X-Request-Id` + `413 Payload Too Large`!
+    let state = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "w14i2-model",
+        allowed_origins: ["http://localhost:5173"],
+    })
+    provide { std.sys.Net.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch {
+            e => { std.sys.Net.close_quiet(move listener); fail e }
+        }
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+            e => { std.sys.Net.close_quiet(move listener); fail e }
+        }
+        // Send headers and chunked body across 4 separate TCP writes!
+        let p1: [u8] = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Request-Id: trace-991\r\n"
+        let p2: [u8] = "Transfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n"
+        let p3: [u8] = "a\r\n{\"prompt\":\r\n"
+        let p4_exact: [u8] = "8\r\n\"multi\"}\r\n0\r\n\r\n"
+        std.sys.Net.send(client, p1) catch { e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.send(client, p2) catch { e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.send(client, p3) catch { e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.send(client, p4_exact) catch { e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e } }
+        let peer = std.sys.Net.accept(listener) catch {
+            e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e }
+        }
+        serve_single_tcp_connection(move peer, mut state, true) catch {
+            e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e }
+        }
+        let resp_bytes = recv_all_loopback(client) catch {
+            e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e }
+        }
+        std.sys.Net.close_quiet(move client)
+        let resp_str = std.text.from_utf8_lossy(resp_bytes)
+        assert resp_str.starts_with("HTTP/1.1 200 OK\r\n")
+        assert resp_str.contains("X-Request-Id: trace-991\r\n")
+        assert resp_str.contains("\"object\":\"chat.completion\"")
+
+        // Verify `413 Payload Too Large` when Content-Length exceeds configured cap!
+        let small_cap_state = HttpServerState.new(HttpServerConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            model_id: "w14i2-model",
+            max_request_body_bytes: 32u64,
+        })
+        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+            e => { std.sys.Net.close_quiet(move listener); fail e }
+        }
+        let big_hdr: [u8] = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9999\r\n\r\n{}"
+        std.sys.Net.send(c2, big_hdr) catch { e => { std.sys.Net.close_quiet(move c2); std.sys.Net.close_quiet(move listener); fail e } }
+        let peer2 = std.sys.Net.accept(listener) catch {
+            e => { std.sys.Net.close_quiet(move c2); std.sys.Net.close_quiet(move listener); fail e }
+        }
+        serve_single_tcp_connection(move peer2, mut small_cap_state, true) catch {
+            e => { std.sys.Net.close_quiet(move c2); std.sys.Net.close_quiet(move listener); fail e }
+        }
+        let r2_bytes = recv_all_loopback(c2) catch {
+            e => { std.sys.Net.close_quiet(move c2); std.sys.Net.close_quiet(move listener); fail e }
+        }
+        std.sys.Net.close_quiet(move c2)
+        std.sys.Net.close_quiet(move listener)
+        assert std.text.from_utf8_lossy(r2_bytes).starts_with("HTTP/1.1 413 Payload Too Large\r\n")
+    }
+
+    // 3. RFC 7578 `multipart/form-data` binary audio WAV + image PNG + form fields!
+    let wav_bin = build_wav_pcm16_bytes(24000u32, 1u16, [100i16, -200i16, 300i16, 0i16])
+    let png_bin = build_minimal_png_bytes()
+    let mp = std.bytes.Bytes.with_capacity(512u64)
+    mp.push_str("--Bnd123\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-v3\r\n")
+    mp.push_str("--Bnd123\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+    mp.push_bytes(wav_bin)
+    mp.push_str("\r\n--Bnd123\r\nContent-Disposition: form-data; name=\"image\"; filename=\"pic.png\"\r\nContent-Type: image/png\r\n\r\n")
+    mp.push_bytes(png_bin)
+    mp.push_str("\r\n--Bnd123--\r\n")
+    let .Ok(mfields) = parse_multipart_form_data("multipart/form-data; boundary=\"Bnd123\"", mp.view_of()) else {
+        assert false
+        return
+    }
+    assert mfields.len() == 3u64
+    assert multipart_field_str(mfields, "model") == .Some("whisper-v3")
+    let .Some(wav_part) = multipart_field_item(mfields, "file") else { assert false; return }
+    assert wav_part.filename == "clip.wav" && wav_part.content_type == "audio/wav" && wav_part.data == wav_bin
+    let .Some(png_part) = multipart_field_item(mfields, "image") else { assert false; return }
+    assert png_part.filename == "pic.png" && png_part.data == png_bin
+
+    // 4. CORS `OPTIONS` preflight (204 allowed vs 403 disallowed) & `X-Request-Id` generation/echo!
+    let r_opt_ok = dispatch_http_request(mut state, make_test_http_req(.Options, "/v1/chat/completions", "", [("Origin", "http://localhost:5173")], true))
+    assert r_opt_ok.status == 204u16
+    assert test_resp_header(r_opt_ok, "access-control-allow-origin") == .Some("http://localhost:5173")
+    assert (test_resp_header(r_opt_ok, "access-control-allow-methods") ?? "").contains("DELETE")
+    assert (test_resp_header(r_opt_ok, "access-control-allow-headers") ?? "").contains("Anthropic-Version")
+    assert (test_resp_header(r_opt_ok, "x-request-id") ?? "").starts_with("req_")
+
+    let r_opt_bad = dispatch_http_request(mut state, make_test_http_req(.Options, "/v1/chat/completions", "", [("Origin", "https://attacker.invalid")], true))
+    assert r_opt_bad.status == 403u16 && std.text.from_utf8_lossy(r_opt_bad.body).contains("browser_origin_refused")
+}
+
+priv layer LiveInferenceEngine.Wave14Utf8Mock: LiveInferenceEngine {
+    fn is_available(engine_handle: u64) -> bool { engine_handle == 888u64 }
+    fn prefill_ids(_engine_handle: u64, _session_id: u64, prompt_ids: [i32]) -> LivePrefillResult {
+        // First byte of `"你"` (`0xE4`, mapped to byte-level vocab id=10)
+        LivePrefillResult {
+            ok: true,
+            first_token: 10i32,
+            stats: LiveStepTelemetry {
+                emitted_count: 1u32,
+                specdec_accepted: 0u32,
+                prefix_hit_tokens: 0u32,
+                status_code: 0i32,
+                ttft_or_step_us: 25.0,
+                phys_footprint_bytes: 33_554_432u64,
+                kv_bytes_resident: prompt_ids.len() * 512u64,
+                ssd_read_bytes: 0u64,
+                ssd_write_bytes: 0u64,
+                total_tokens_in_ctx: prompt_ids.len(),
+            },
+        }
+    }
+    fn decode_next(_engine_handle: u64, _session_id: u64, req: LiveDecodeStepRequest) -> LiveDecodeResult {
+        // Stream UTF-8 bytes of `"你好🚀"` split across separate multi-byte bursts:
+        // `"你"` = [0xE4(10), 0xBD(11), 0xA0(12)], `"好"` = [0xE5(13), 0xA5(14), 0xBD(15)],
+        // `"🚀"` = [0xF0(16), 0x9F(17), 0x9A(18), 0x80(19)], EOS = 101
+        let toks: Vec<i32> = match req.last_token {
+            10i32 => [11i32, 12i32],
+            12i32 => [13i32, 14i32],
+            14i32 => [15i32, 16i32],
+            16i32 => [17i32, 18i32],
+            18i32 => [19i32, 101i32],
+            _ => [101i32],
+        }
+        LiveDecodeResult {
+            ok: true,
+            tokens: toks,
+            stats: LiveStepTelemetry {
+                emitted_count: 2u32,
+                specdec_accepted: 1u32,
+                prefix_hit_tokens: 0u32,
+                status_code: 0i32,
+                ttft_or_step_us: 10.0,
+                phys_footprint_bytes: 33_554_432u64,
+                kv_bytes_resident: 4096u64,
+                ssd_read_bytes: 0u64,
+                ssd_write_bytes: 0u64,
+                total_tokens_in_ctx: 12u64,
+            },
+        }
+    }
+    fn save_prefix_ssd(_h: u64, _s: u64, _k: str) -> LiveStepTelemetry { LiveStepTelemetry.zero() }
+    fn load_prefix_ssd(_h: u64, _s: u64, _k: str) -> LivePrefixLoadResult {
+        LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() }
+    }
+    fn reset_session(_h: u64, _s: u64) -> i32 { 0i32 }
+    fn phys_footprint_bytes() -> u64 { 33_554_432u64 }
+}
+
+test "wave14i2-p1b: live UTF-8 CJK+emoji TCP SSE streaming, stream_options.include_usage & SseFramer keepalive/headers" {
+    // 1. `SseFramer.push_keepalive_comment()` and `SseFramer.encode_sse_headers()` exact wire bytes!
+    let fr = SseFramer.with_capacity(512u64)
+    let ka_len = fr.push_keepalive_comment()
+    assert ka_len == 13u64 && std.text.from_utf8_lossy(fr.frame_bytes()) == ": keepalive\n\n"
+    let _ = fr.encode_sse_headers()
+    let hdr_s = std.text.from_utf8_lossy(fr.frame_bytes())
+    assert hdr_s == "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n"
+
+    // 2. Build a ByteLevel tokenizer with individual UTF-8 byte tokens for `"中文🚀"`!
+    let bl_tbl = build_byte_level_unicode_table()
+    let uniq_tok_json = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"h\":1,\"i\":2,${std.json.encode(bl_tbl[228u64])}:10,${std.json.encode(bl_tbl[184u64])}:11,${std.json.encode(bl_tbl[173u64])}:12,${std.json.encode(bl_tbl[230u64])}:13,${std.json.encode(bl_tbl[150u64])}:14,${std.json.encode(bl_tbl[135u64])}:15,${std.json.encode(bl_tbl[240u64])}:16,${std.json.encode(bl_tbl[159u64])}:17,${std.json.encode(bl_tbl[154u64])}:18,${std.json.encode(bl_tbl[128u64])}:19},\"merges\":[]},\"added_tokens\":[{\"id\":101,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(std.bytes.of_str(uniq_tok_json)) else { assert false; return }
+
+    let state = HttpServerState.new(HttpServerConfig {
+        model_id: "utf8-live",
+        max_context: 4096u32,
+        prefix_cache_mode: "off",
+    })
+    state.attach_live_engine(888u64)
+    state.attach_tokenizer(move tok)
+
+    provide { LiveInferenceEngine.Wave14Utf8Mock, std.sys.Net.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch {
+            e => { std.sys.Net.close_quiet(move listener); fail e }
+        }
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+            e => { std.sys.Net.close_quiet(move listener); fail e }
+        }
+        let payload = "{\"model\":\"utf8-live\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":16}"
+        let wire_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${payload.len()}\r\n\r\n${payload}"
+        std.sys.Net.send(client, std.bytes.of_str(wire_req)) catch {
+            e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e }
+        }
+        let peer = std.sys.Net.accept(listener) catch {
+            e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e }
+        }
+        serve_single_tcp_connection_live(move peer, mut state, true) catch {
+            e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e }
+        }
+        let raw_resp = recv_all_loopback(client) catch {
+            e => { std.sys.Net.close_quiet(move client); std.sys.Net.close_quiet(move listener); fail e }
+        }
+        std.sys.Net.close_quiet(move client)
+        std.sys.Net.close_quiet(move listener)
+
+        // Entire SSE stream MUST be strict valid UTF-8 (zero replacement chars / zero mid-codepoint splits!)
+        let valid_str = std.text.from_utf8_slice(raw_resp) catch {
+            std.Malformed { .. } => { assert false; return }
+        }
+        assert !valid_str.contains("\u{FFFD}")
+        let assembled = ""
+        let content_frames: u32 = 0u32
+        for ln in valid_str.lines() {
+            if ln.starts_with("data: {") {
+                let json_bytes = std.bytes.of_str(ln[6u64..ln.len()])
+                let jc = std.json.Cursor.new(json_bytes)
+                if (jc.opt_field("choices") catch { std.json.Bad { .. } => .None }) is .Some(chs) {
+                    if (try chs.index(0u64)) is .Ok(c0) {
+                        if (c0.opt_field("delta") catch { std.json.Bad { .. } => .None }) is .Some(dl) {
+                            if (dl.opt_str("content") catch { std.json.Bad { .. } => .None }) is .Some(ct) {
+                                assembled.push(ct)
+                                content_frames += 1u32
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert assembled == "中文🚀" && content_frames == 3u32
+        assert valid_str.contains("\"choices\":[]") && valid_str.contains("\"usage\":")
+        assert valid_str.contains("data: [DONE]\n\n")
+
+        // When `stream_options.include_usage` is false, omit trailing usage frame!
+        let r_no_u = dispatch_http_request_live(mut state, make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"model\":\"utf8-live\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"stream\":true,\"stream_options\":{\"include_usage\":false},\"max_tokens\":16}",
+            [],
+            true,
+        ))
+        let no_u_str = std.text.from_utf8_lossy(r_no_u.body)
+        assert r_no_u.status == 200u16 && !no_u_str.contains("\"choices\":[]") && no_u_str.contains("data: [DONE]\n\n")
+    }
+}
+
+test "wave14i2-p2: exhaustive params, /v1/completions, /v1/responses CRUD+chaining+compact, Anthropic thinking+count_tokens, Ollama full parity & tokenizer" {
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"h\":1,\"i\":2,\"hi\":3,\" \":4,\"w\":5,\"o\":6,\"r\":7,\"l\":8,\"d\":9},\"merges\":[\"h i\"]},\"added_tokens\":[{\"id\":100,\"content\":\"<|bos|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+
+    let state = HttpServerState.new(HttpServerConfig {
+        model_id: "universal-32b",
+        max_context: 8192u32,
+        model_arch: "qwen3",
+    })
+    state.attach_tokenizer(move tok)
+
+    // 1. Exhaustive parameter validation -> exact door-appropriate HTTP 400!
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":-0.1}", [], true)).status == 400u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_p\":0.0}", [], true)).status == 400u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_p\":1.5}", [], true)).status == 400u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":0}", [], true)).status == 400u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"n\":3}", [], true)).status == 400u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"logit_bias\":{\"1\":999.0}}", [], true)).status == 400u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"bogus\"}", [], true)).status == 400u16
+    // Strict json_schema missing `additionalProperties: false` rejected -> HTTP 400; valid schema -> HTTP 200!
+    let bad_schema = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\"]}}}}"
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/completions", bad_schema, [], true)).status == 400u16
+    let good_schema = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\"],\"additionalProperties\":false}}},\"modalities\":[\"text\",\"audio\"],\"audio\":{\"voice\":\"af_heart\",\"format\":\"wav\"}}"
+    let r_schema_ok = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/completions", good_schema, [], true))
+    assert r_schema_ok.status == 200u16 && std.text.from_utf8_lossy(r_schema_ok.body).contains("\"audio\":{")
+
+    // 2. `/v1/completions`: array prompts, `echo`, `suffix`, `logprobs`, SSE streaming + `include_usage`!
+    let r_cmpl_arr = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/completions", "{\"prompt\":[\"def f():\",\"fn g()\"],\"echo\":true,\"suffix\":\"\\n\",\"logprobs\":2}", [], true))
+    let b_cmpl_arr = std.text.from_utf8_lossy(r_cmpl_arr.body)
+    assert r_cmpl_arr.status == 200u16 && b_cmpl_arr.contains("\"index\":1") && b_cmpl_arr.contains("def f():ok") && b_cmpl_arr.contains("\"logprobs\":{")
+    let r_cmpl_sse = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/completions", "{\"prompt\":\"hi\",\"stream\":true,\"stream_options\":{\"include_usage\":true}}", [], true))
+    let b_cmpl_sse = std.text.from_utf8_lossy(r_cmpl_sse.body)
+    assert r_cmpl_sse.status == 200u16 && r_cmpl_sse.is_sse && b_cmpl_sse.contains("\"usage\":") && b_cmpl_sse.contains("data: [DONE]\n\n")
+
+    // 3. `/v1/responses`: create + `GET /v1/responses/{id}` + `previous_response_id` chaining + `compact` + full SSE sequence + `DELETE`!
+    let r_resp1 = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/responses", "{\"instructions\":\"Be terse\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hello\"}]}],\"store\":true}", [], true))
+    assert r_resp1.status == 200u16
+    let c_r1 = std.json.Cursor.new(r_resp1.body)
+    let id1 = json_str_or_empty(c_r1, "id")
+    assert id1.starts_with("resp_")
+
+    let r_get1 = dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/responses/${id1}", "", [], true))
+    assert r_get1.status == 200u16 && std.text.from_utf8_lossy(r_get1.body).contains("\"instructions\":\"Be terse\"")
+
+    let r_resp2 = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/responses", "{\"input\":\"follow up\",\"previous_response_id\":${std.json.encode(id1)},\"stream\":true}", [], true))
+    let b_resp2 = std.text.from_utf8_lossy(r_resp2.body)
+    assert r_resp2.status == 200u16 && r_resp2.is_sse
+    assert b_resp2.contains("event: response.created") && b_resp2.contains("event: response.in_progress")
+    assert b_resp2.contains("event: response.output_item.added") && b_resp2.contains("event: response.content_part.added")
+    assert b_resp2.contains("event: response.output_text.delta") && b_resp2.contains("event: response.output_text.done")
+    assert b_resp2.contains("event: response.content_part.done") && b_resp2.contains("event: response.output_item.done")
+    assert b_resp2.contains("event: response.completed")
+
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/responses", "{\"input\":\"x\",\"previous_response_id\":\"resp_missing\"}", [], true)).status == 404u16
+
+    let r_cmp = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/responses/compact", "{\"previous_response_id\":${std.json.encode(id1)},\"input\":\"extra context\"}", [], true))
+    assert r_cmp.status == 200u16 && std.text.from_utf8_lossy(r_cmp.body).contains("\"object\":\"response.compaction\"")
+
+    let r_del1 = dispatch_http_request(mut state, make_test_http_req(.Delete, "/v1/responses/${id1}", "", [], true))
+    assert r_del1.status == 200u16 && std.text.from_utf8_lossy(r_del1.body).contains("\"deleted\":true")
+    assert dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/responses/${id1}", "", [], true)).status == 404u16
+
+    // 4. Anthropic `/v1/messages` (`thinking`, `system` block array w/ `cache_control`, multimodal image, `ping` SSE) & `/v1/messages/count_tokens`!
+    let anth_req = "{\"model\":\"universal-32b\",\"system\":[{\"type\":\"text\",\"text\":\"sys\",\"cache_control\":{\"type\":\"ephemeral\"}}],\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":256},\"stop_sequences\":[\"END\"],\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}},{\"type\":\"text\",\"text\":\"hi\"}]}]}"
+    let r_anth = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/messages", anth_req, [], true))
+    let b_anth = std.text.from_utf8_lossy(r_anth.body)
+    assert r_anth.status == 200u16 && r_anth.is_sse && b_anth.contains("event: ping") && b_anth.contains("cache_creation_input_tokens") && b_anth.contains("message_stop")
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/messages", "{\"thinking\":{\"type\":\"invalid\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", [], true)).status == 400u16
+
+    let r_cnt_plain = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/messages/count_tokens", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", [], true))
+    let r_cnt_mm = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/messages/count_tokens", "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}},{\"type\":\"text\",\"text\":\"hi\"}]}],\"tools\":[{\"name\":\"read_file\",\"description\":\"Read file\",\"input_schema\":{\"type\":\"object\"}}]}", [], true))
+    assert r_cnt_plain.status == 200u16 && r_cnt_mm.status == 200u16
+    let cnt_plain = (std.json.Cursor.new(r_cnt_plain.body)).u64_or("input_tokens", 0u64) catch { std.json.Bad { .. } => 0u64 }
+    let cnt_mm = (std.json.Cursor.new(r_cnt_mm.body)).u64_or("input_tokens", 0u64) catch { std.json.Bad { .. } => 0u64 }
+    assert cnt_plain > 0u64 && cnt_mm >= cnt_plain + 256u64
+
+    // 5. Ollama full parity (`/api/chat`, `/api/generate`, `/api/embed`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version`)!
+    let r_oc = dispatch_http_request(mut state, make_test_http_req(.Post, "/api/chat", "{\"model\":\"universal-32b\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\",\"images\":[\"iVBORw0KGgo=\"]}],\"think\":true,\"format\":\"json\",\"options\":{\"temperature\":0.2,\"num_predict\":32},\"keep_alive\":\"10m\",\"stream\":true}", [], true))
+    let b_oc = std.text.from_utf8_lossy(r_oc.body)
+    assert r_oc.status == 200u16 && b_oc.contains("\"done\":false") && b_oc.contains("\"done\":true")
+    let r_og = dispatch_http_request(mut state, make_test_http_req(.Post, "/api/generate", "{\"model\":\"universal-32b\",\"prompt\":\"hi\",\"stream\":true}", [], true))
+    assert r_og.status == 200u16 && std.text.from_utf8_lossy(r_og.body).contains("\"done\":true")
+    let r_oe = dispatch_http_request(mut state, make_test_http_req(.Post, "/api/embed", "{\"model\":\"universal-32b\",\"input\":[\"a\",\"b\"]}", [], true))
+    assert r_oe.status == 200u16 && std.text.from_utf8_lossy(r_oe.body).contains("\"embeddings\":[[")
+    assert dispatch_http_request(mut state, make_test_http_req(.Get, "/api/tags", "", [], true)).status == 200u16
+    assert std.text.from_utf8_lossy(dispatch_http_request(mut state, make_test_http_req(.Post, "/api/show", "{}", [], true)).body).contains("\"capabilities\":")
+    assert std.text.from_utf8_lossy(dispatch_http_request(mut state, make_test_http_req(.Get, "/api/ps", "", [], true)).body).contains("\"universal-32b\"")
+    assert std.text.from_utf8_lossy(dispatch_http_request(mut state, make_test_http_req(.Get, "/api/version", "", [], true)).body).contains("bloodengine")
+
+    // 6. `/tokenize` (`with_pieces`), `/detokenize` UTF-8 round-trip, & `/v1/chat/apply-template`!
+    let r_tpl = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/apply-template", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", [], true))
+    assert r_tpl.status == 200u16 && std.text.from_utf8_lossy(r_tpl.body).contains("\"prefix_sha256\":")
+    let r_tp = dispatch_http_request(mut state, make_test_http_req(.Post, "/tokenize", "{\"content\":\"hi\",\"with_pieces\":true}", [], true))
+    assert r_tp.status == 200u16 && std.text.from_utf8_lossy(r_tp.body).contains("\"pieces\":[\"hi\"]")
+    // Fallback UTF-8 byte round-trip without tokenizer (CJK + emoji)
+    let fb_state = HttpServerState.new(HttpServerConfig { model_id: "fb" })
+    let r_utok = dispatch_http_request(mut fb_state, make_test_http_req(.Post, "/tokenize", "{\"content\":\"你好🚀\"}", [], true))
+    let r_utok_str = std.text.from_utf8_lossy(r_utok.body)
+    let t_start = r_utok_str.find("[") catch { NotFound { .. } => 0u64 }
+    let t_end = r_utok_str.find("]") catch { NotFound { .. } => 0u64 }
+    let r_udetok = dispatch_http_request(mut fb_state, make_test_http_req(.Post, "/detokenize", "{\"tokens\":${r_utok_str[t_start..(t_end + 1u64)]}}", [], true))
+    assert r_udetok.status == 200u16 && std.text.from_utf8_lossy(r_udetok.body).contains("你好🚀")
+}
+
+test "wave14i2-p3: audio STT/TTS WAV/voices/voice turn, images gen/edit, video gen/get, embeddings/rerank, decisions, lifecycle, health & SSRF" {
+    let state = HttpServerState.new(HttpServerConfig {
+        model_id: "omni-v1",
+        max_context: 16384u32,
+        metal_backend_name: "Metal-V2",
+        kv_precision: "INT8",
+    })
+    let wav_bin = build_wav_pcm16_bytes(24000u32, 1u16, synthesize_deterministic_speech_pcm("hello world", 1.0, 24000u32))
+    let png_bin = build_minimal_png_bytes()
+
+    // 1. `/v1/audio/transcriptions` (multipart: json, verbose_json, text, srt, vtt, stream SSE) + `/v1/audio/translations`
+    let mp_stt = std.bytes.Bytes.with_capacity(512u64)
+    mp_stt.push_str("--S1\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+    mp_stt.push_bytes(wav_bin)
+    mp_stt.push_str("\r\n--S1\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n")
+    mp_stt.push_str("--S1\r\nContent-Disposition: form-data; name=\"timestamp_granularities[]\"\r\n\r\nword\r\n")
+    mp_stt.push_str("--S1\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nhello world\r\n--S1--\r\n")
+    let r_stt_v = dispatch_http_request(mut state, HttpRequest {
+        method: .Post,
+        path: "/v1/audio/transcriptions",
+        query: "",
+        headers: [("Content-Type", "multipart/form-data; boundary=S1")],
+        body: std.bytes.Bytes.into_vec(move mp_stt),
+        remote_is_loopback: true,
+    })
+    let b_stt_v = std.text.from_utf8_lossy(r_stt_v.body)
+    assert r_stt_v.status == 200u16 && b_stt_v.contains("\"task\":\"transcribe\"") && b_stt_v.contains("\"words\":[")
+
+    let wav_b64 = std.enc.base64_str(wav_bin, .Standard)
+    let r_stt_srt = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/audio/transcriptions", "{\"file\":${std.json.encode(wav_b64)},\"response_format\":\"srt\",\"prompt\":\"hi\"}", [], true))
+    assert r_stt_srt.status == 200u16 && std.text.from_utf8_lossy(r_stt_srt.body).contains("00:00:00,000 -->")
+    let r_stt_vtt = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/audio/transcriptions", "{\"file\":${std.json.encode(wav_b64)},\"response_format\":\"vtt\",\"prompt\":\"hi\"}", [], true))
+    assert r_stt_vtt.status == 200u16 && std.text.from_utf8_lossy(r_stt_vtt.body).starts_with("WEBVTT")
+    let r_stt_sse = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/audio/transcriptions", "{\"file\":${std.json.encode(wav_b64)},\"stream\":true,\"prompt\":\"hi\"}", [], true))
+    let b_stt_sse = std.text.from_utf8_lossy(r_stt_sse.body)
+    assert r_stt_sse.status == 200u16 && r_stt_sse.is_sse && b_stt_sse.contains("transcript.text.delta") && b_stt_sse.contains("transcript.text.done")
+    let r_trans = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/audio/translations", "{\"file\":${std.json.encode(wav_b64)},\"response_format\":\"json\"}", [], true))
+    assert r_trans.status == 200u16 && std.text.from_utf8_lossy(r_trans.body).contains("translated audio")
+
+    // 2. `/v1/audio/speech` (exact 44-byte RIFF/WAVE header verification, speed bounds, SSE) + `/v1/audio/voices`!
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/audio/speech", "{\"input\":\"hi\",\"speed\":0.1}", [], true)).status == 400u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/audio/speech", "{\"input\":\"hi\",\"speed\":4.5}", [], true)).status == 400u16
+    let r_tts = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/audio/speech", "{\"input\":\"Hello Blood\",\"voice\":\"af_heart\",\"response_format\":\"wav\",\"speed\":1.25}", [], true))
+    assert r_tts.status == 200u16 && r_tts.content_type == "audio/wav" && r_tts.body.len() > 44u64
+    // Validate 44-byte RIFF/WAVE PCM16 header fields!
+    assert std.text.from_utf8_lossy(r_tts.body[0u64..4u64]) == "RIFF"
+    assert std.text.from_utf8_lossy(r_tts.body[8u64..12u64]) == "WAVE"
+    assert std.text.from_utf8_lossy(r_tts.body[12u64..16u64]) == "fmt "
+    assert std.text.from_utf8_lossy(r_tts.body[36u64..40u64]) == "data"
+    assert r_tts.body[20u64] == 1u8 && r_tts.body[21u64] == 0u8 // PCM = 1
+    assert r_tts.body[34u64] == 16u8 && r_tts.body[35u64] == 0u8 // 16-bit
+    let r_tts_sse = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/audio/speech", "{\"input\":\"hi\",\"stream_format\":\"sse\"}", [], true))
+    assert r_tts_sse.status == 200u16 && r_tts_sse.is_sse && std.text.from_utf8_lossy(r_tts_sse.body).contains("speech.audio.delta")
+    let r_voices = dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/audio/voices", "", [], true))
+    assert r_voices.status == 200u16 && std.text.from_utf8_lossy(r_voices.body).contains("\"af_heart\"") && std.text.from_utf8_lossy(r_voices.body).contains("\"gender\":")
+
+    // 3. `/v1/audio/voice/turn` (JSON + SSE + `dispatch_http_request_full` native media callback hook!)
+    let r_vt_json = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/audio/voice/turn", "{\"audio\":${std.json.encode(wav_b64)},\"voice\":\"af_heart\"}", [], true))
+    let b_vt_json = std.text.from_utf8_lossy(r_vt_json.body)
+    assert r_vt_json.status == 200u16 && b_vt_json.contains("\"transcript\":") && b_vt_json.contains("\"audio_b64\":") && b_vt_json.contains("\"telemetry\":")
+    let r_vt_sse = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/audio/voice/turn", "{\"transcript\":\"ping\",\"stream\":true}", [], true))
+    let b_vt_sse = std.text.from_utf8_lossy(r_vt_sse.body)
+    assert r_vt_sse.status == 200u16 && r_vt_sse.is_sse && b_vt_sse.contains("voice.transcript") && b_vt_sse.contains("voice.text.delta") && b_vt_sse.contains("voice.audio.delta") && b_vt_sse.contains("voice.done")
+
+    // Verify native `MediaExecCmd` hook on `dispatch_http_request_full`!
+    let r_hook = dispatch_http_request_full(
+        mut state,
+        make_test_http_req(.Post, "/v1/audio/transcriptions", "{\"file\":${std.json.encode(wav_b64)}}", [], true),
+        |_| .Avail { ok: false },
+        |cmd| match cmd {
+            .Transcribe { .. } => .OkJson { json: "{\"text\":\"from-native-runner\"}" },
+            _ => .Unavailable,
+        },
+    )
+    assert r_hook.status == 200u16 && std.text.from_utf8_lossy(r_hook.body).contains("from-native-runner")
+
+    // 4. `/v1/images/generations` (`<16` reject, mult-16 auto-round, `n` cap, SSE) & `/v1/images/edits` (multipart + JSON)!
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/images/generations", "{\"prompt\":\"cat\",\"size\":\"8x512\"}", [], true)).status == 400u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/images/generations", "{\"prompt\":\"cat\",\"n\":9}", [], true)).status == 400u16
+    let r_img = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/images/generations", "{\"prompt\":\"cat\",\"size\":\"520x515\",\"n\":2,\"steps\":12,\"output_format\":\"png\"}", [], true))
+    let b_img = std.text.from_utf8_lossy(r_img.body)
+    assert r_img.status == 200u16 && b_img.contains("\"width\":528") && b_img.contains("\"height\":512") && b_img.contains("\"b64_json\":")
+    let r_img_sse = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/images/generations", "{\"prompt\":\"cat\",\"stream\":true}", [], true))
+    assert r_img_sse.status == 200u16 && r_img_sse.is_sse && std.text.from_utf8_lossy(r_img_sse.body).contains("image_generation.completed")
+
+    let mp_edit = std.bytes.Bytes.with_capacity(512u64)
+    mp_edit.push_str("--E1\r\nContent-Disposition: form-data; name=\"image\"; filename=\"in.png\"\r\nContent-Type: image/png\r\n\r\n")
+    mp_edit.push_bytes(png_bin)
+    mp_edit.push_str("\r\n--E1\r\nContent-Disposition: form-data; name=\"mask\"; filename=\"m.png\"\r\nContent-Type: image/png\r\n\r\n")
+    mp_edit.push_bytes(png_bin)
+    mp_edit.push_str("\r\n--E1\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nadd sunglasses\r\n")
+    mp_edit.push_str("--E1\r\nContent-Disposition: form-data; name=\"kv_edit\"\r\n\r\ntrue\r\n--E1--\r\n")
+    let r_edit_mp = dispatch_http_request(mut state, HttpRequest {
+        method: .Post,
+        path: "/v1/images/edits",
+        query: "",
+        headers: [("Content-Type", "multipart/form-data; boundary=E1")],
+        body: std.bytes.Bytes.into_vec(move mp_edit),
+        remote_is_loopback: true,
+    })
+    let b_edit_mp = std.text.from_utf8_lossy(r_edit_mp.body)
+    assert r_edit_mp.status == 200u16 && b_edit_mp.contains("\"kv_edit\":true") && b_edit_mp.contains("\"has_mask\":true")
+    let png_b64 = std.enc.base64_str(png_bin, .Standard)
+    let r_edit_json = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/images/edits", "{\"image\":${std.json.encode(png_b64)},\"prompt\":\"brighter\",\"strength\":0.6}", [], true))
+    assert r_edit_json.status == 200u16 && std.text.from_utf8_lossy(r_edit_json.body).contains("\"b64_json\":")
+
+    // 5. `/v1/video/generations` & `/v1/videos` + `GET /v1/videos/{id}`!
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/video/generations", "{\"prompt\":\"wave\",\"size\":\"12x512\"}", [], true)).status == 400u16
+    let r_vid = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/video/generations", "{\"prompt\":\"ocean\",\"image\":${std.json.encode(png_b64)},\"size\":\"768x512\",\"num_frames\":16,\"fps\":24,\"tiled_vae\":true}", [], true))
+    assert r_vid.status == 200u16
+    let b_vid = std.text.from_utf8_lossy(r_vid.body)
+    assert b_vid.contains("\"tiled_vae\":true") && b_vid.contains("\"i2v\":true")
+    let vid_id = json_str_or_empty(std.json.Cursor.new(r_vid.body), "id")
+    let r_vid_get = dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/videos/${vid_id}", "", [], true))
+    assert r_vid_get.status == 200u16 && std.text.from_utf8_lossy(r_vid_get.body).contains(vid_id)
+    assert dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/videos/vid_missing", "", [], true)).status == 404u16
+    let r_vid_sse = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/videos", "{\"prompt\":\"ocean\",\"stream\":true}", [], true))
+    assert r_vid_sse.status == 200u16 && r_vid_sse.is_sse && std.text.from_utf8_lossy(r_vid_sse.body).contains("video.completed")
+
+    // 6. `/v1/embeddings` (multimodal + base64), `/v1/rerank` (`return_documents`), & `/v1/decisions` (`classify`, `pii`)!
+    let r_emb_mm = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/embeddings", "{\"input\":[{\"image_url\":{\"url\":\"data:image/png;base64,${png_b64}\"}},\"hello\"],\"encoding_format\":\"base64\",\"dimensions\":2}", [], true))
+    assert r_emb_mm.status == 200u16 && std.text.from_utf8_lossy(r_emb_mm.body).contains("\"index\":1")
+    let r_rerank = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/rerank", "{\"query\":\"metal\",\"documents\":[{\"text\":\"gpu kernel\"},{\"text\":\"recipe\"}],\"top_n\":1,\"return_documents\":true}", [], true))
+    assert r_rerank.status == 200u16 && std.text.from_utf8_lossy(r_rerank.body).contains("\"document\":{\"text\":\"gpu kernel\"}")
+
+    let r_dec_cls = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/decisions", "{\"task\":\"classify\",\"input\":\"this looks safe\",\"labels\":[\"safe\",\"spam\"],\"threshold\":0.5}", [], true))
+    assert r_dec_cls.status == 200u16 && std.text.from_utf8_lossy(r_dec_cls.body).contains("\"label\":\"safe\"")
+    let r_dec_pii = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/decisions", "{\"task\":\"pii\",\"input\":\"mail user@example.com ssn 123-45-6789 key sk-secret99\"}", [], true))
+    let b_dec_pii = std.text.from_utf8_lossy(r_dec_pii.body)
+    assert r_dec_pii.status == 200u16 && b_dec_pii.contains("\"has_pii\":true") && b_dec_pii.contains("\"EMAIL\"") && b_dec_pii.contains("\"SSN\"") && b_dec_pii.contains("\"API_KEY\"")
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/decisions", "{\"task\":\"bogus\",\"input\":\"x\"}", [], true)).status == 400u16
+
+    // 7. Lifecycle (`/v1/load-model`, `/v1/unload-model`, `/v1/models/rescan`, `GET /v1/models/{id}`) & `/health` state/capabilities!
+    let r_load = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/load-model", "{\"model\":\"org/qwen3-next\",\"max_context\":32768}", [], true))
+    assert r_load.status == 200u16 && std.text.from_utf8_lossy(r_load.body).contains("\"state\":\"ok\"")
+    let r_mget = dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/models/org/qwen3-next", "", [], true))
+    assert r_mget.status == 200u16 && std.text.from_utf8_lossy(r_mget.body).contains("\"loaded\":true")
+    assert dispatch_http_request(mut state, make_test_http_req(.Get, "/v1/models/nonexistent", "", [], true)).status == 404u16
+
+    let r_unload = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/unload-model", "{}", [], true))
+    assert r_unload.status == 200u16
+    let r_h_un = dispatch_http_request(mut state, make_test_http_req(.Get, "/health", "", [], true))
+    let b_h_un = std.text.from_utf8_lossy(r_h_un.body)
+    assert r_h_un.status == 200u16 && b_h_un.contains("\"state\":\"unloaded\"") && b_h_un.contains("\"capabilities\":{") && b_h_un.contains("\"video_generation\":true")
+    assert std.text.from_utf8_lossy(dispatch_http_request(mut state, make_test_http_req(.Get, "/api/ps", "", [], true)).body) == "{\"models\":[]}"
+
+    let r_rescan = dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/models/rescan", "{\"models\":[\"org/model-a\",\"org/model-b\"]}", [], true))
+    assert r_rescan.status == 200u16 && std.text.from_utf8_lossy(r_rescan.body).contains("org/model-b")
+
+    // 8. Omnimodal SSRF refusal (`http://`, `file://`) across image, audio, video, edits, embeddings + FNV-1a media digest!
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_audio\",\"input_audio\":{\"url\":\"file:///etc/passwd\"}}]}]}", [], true)).status == 400u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"url\":\"http://127.0.0.1/secret.mp4\"}}]}]}", [], true)).status == 400u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/messages", "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"https://evil.example/a.png\"}}]}]}", [], true)).status == 400u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/api/chat", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\",\"images\":[\"file:///etc/shadow\"]}]}", [], true)).status == 400u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/images/edits", "{\"image\":\"http://evil.example/x.png\",\"prompt\":\"edit\"}", [], true)).status == 400u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/video/generations", "{\"image\":\"file:///tmp/in.png\",\"prompt\":\"animate\"}", [], true)).status == 400u16
+    assert dispatch_http_request(mut state, make_test_http_req(.Post, "/v1/embeddings", "{\"input\":[{\"image_url\":{\"url\":\"http://169.254.169.254/meta\"}}]}", [], true)).status == 400u16
+
+    // Multimodal envelope extracts all 3 modalities & produces deterministic distinct FNV-1a hashes!
+    let mm1 = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\"}},{\"input_audio\":{\"data\":\"UklGRg==\",\"format\":\"wav\"}},{\"video_url\":{\"url\":\"data:video/mp4;base64,AAAAFGZ0eXA=\"}}]}]}"
+    let mm2 = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"image_url\":{\"url\":\"data:image/png;base64,QUFBQUFBQUE=\"}},{\"input_audio\":{\"data\":\"UklGRg==\",\"format\":\"wav\"}},{\"video_url\":{\"url\":\"data:video/mp4;base64,AAAAFGZ0eXA=\"}}]}]}"
+    let .Ok(e1) = extract_multimodal_envelope(std.bytes.of_str(mm1)) else { assert false; return }
+    let .Ok(e2) = extract_multimodal_envelope(std.bytes.of_str(mm2)) else { assert false; return }
+    assert e1.image_count == 1u32 && e1.audio_count == 1u32 && e1.video_count == 1u32
+    assert e1.combined_media_hash != 0u64 && e1.combined_media_hash != e2.combined_media_hash
+    assert e1.total_media_tokens >= 784u32
 }
