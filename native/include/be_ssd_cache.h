@@ -4388,12 +4388,10 @@ static inline int be_ssd_stream_read_uncompressed_preadv(
 
     while (!hdr_queued || pay_rem > 0ULL) {
         size_t nv = 0u;
-        size_t pay_start_v = 0u;
         if (!hdr_queued) {
             stack_vecs[nv].iov_base = out_hdr;
             stack_vecs[nv].iov_len  = hdr_len;
             ++nv;
-            pay_start_v = 1u;
             hdr_queued = 1;
         }
         struct iovec sum_snap[257];
@@ -4415,7 +4413,6 @@ static inline int be_ssd_stream_read_uncompressed_preadv(
         file_off += got_b;
         if (out_phys_read) *out_phys_read = file_off;
         if (rc != 0) return 1;
-        (void)pay_start_v;
         for (size_t k = 0u; k < n_sum; ++k) {
             be_ssd_sum_128_update(&sum, sum_snap[k].iov_base, sum_snap[k].iov_len);
         }
