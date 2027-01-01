@@ -80,6 +80,7 @@ pub struct HttpServerConfig {
     pub allow_stub_placeholders: bool = false,
     pub allowed_media_dir: str = "",
     pub prefer_fused_decode_logprobs: bool = false,
+    pub chat_template: str = "",
 }
 
 /// Maximum accepted tokens requested per live `LiveEngineCmd.Decode` speculative burst.
@@ -3707,7 +3708,10 @@ priv struct LiveTurnOutput {
     completion_tokens: u32,
     reasoning_tokens: u32,
     events: Vec<TurnStreamEvent>,
+    event_reasoning_logprobs: Vec<Vec<LiveEmittedTokenLogprob>>,
+    event_visible_logprobs: Vec<Vec<LiveEmittedTokenLogprob>>,
     visible_chunks: Vec<str>,
+    vis_chunk_logprobs: Vec<Vec<LiveEmittedTokenLogprob>>,
     reasoning_chunks: Vec<str>,
     visible_text: str,
     reasoning_text: str,
@@ -4323,21 +4327,132 @@ priv fn resolve_eval_logits_vocab_cap(state: HttpServerState) -> u32 {
     262144u32
 }
 
-priv fn take_logprob_span_for_delta(
-    entries: [LiveEmittedTokenLogprob],
-    start: u64,
-    delta_bytes: u64,
-) -> u64 {
-    if start >= entries.len() {
-        return start
+priv fn clone_emitted_logprob(e: LiveEmittedTokenLogprob) -> LiveEmittedTokenLogprob {
+    let tops: Vec<LiveTopLogprobEntry> = Vec.with_capacity(e.top_logprobs.len())
+    for t in e.top_logprobs {
+        tops.push(LiveTopLogprobEntry { token: t.token.clone(), logprob: t.logprob })
     }
-    let end = start + 1u64
-    let covered = entries[start].token.len()
-    while end < entries.len() && covered < delta_bytes {
-        covered += entries[end].token.len()
-        end += 1u64
+    LiveEmittedTokenLogprob {
+        token: e.token.clone(),
+        token_id: e.token_id,
+        logprob: e.logprob,
+        top_logprobs: tops,
     }
-    end
+}
+
+priv fn is_skipped_stream_control_token(tok: LoadedTokenizer, tok_id: i32) -> bool {
+    if tok.bos_id is .Some(bid) {
+        if tok_id == bid { return true }
+    }
+    if is_non_syntax_control_special_token(tok, tok_id) { return true }
+    if tok.id_to_token(tok_id) is .Some(raw_piece) {
+        if is_non_protocol_bos_or_pad_piece(raw_piece) { return true }
+    }
+    false
+}
+
+priv fn pipe_has_pending_holdback(pipe: StreamingTurnPipeline) -> bool {
+    !pipe.reasoning.holdback.is_empty()
+        || !pipe.reasoning.pending_think_ws.is_empty()
+        || !pipe.reasoning.pre_think_ws_buf.is_empty()
+        || !pipe.tools.holdback.is_empty()
+}
+
+/// Align held-back per-token `LiveEmittedTokenLogprob` records strictly to the exact
+/// `reasoning_delta` and `visible_delta` emitted by `StreamingTurnPipeline`, eliminating
+/// 1-token drift across multi-byte UTF-8 / tag holdback and zero dropped tail logprobs!
+priv fn align_pending_logprobs_for_event(
+    mut pending: Vec<LiveEmittedTokenLogprob>,
+    ev: TurnStreamEvent,
+    state_before: ReasoningStreamState,
+    pipe: StreamingTurnPipeline,
+) -> (Vec<LiveEmittedTokenLogprob>, Vec<LiveEmittedTokenLogprob>) {
+    if pending.is_empty() {
+        return ([], [])
+    }
+    let has_r = !ev.reasoning_delta.is_empty()
+    let has_v = !ev.visible_delta.is_empty()
+    if !has_r && !has_v {
+        if !pipe_has_pending_holdback(pipe) {
+            pending.clear()
+        }
+        return ([], [])
+    }
+    let state_changed = state_before != pipe.reasoning.state
+    if has_r && !has_v {
+        let start_i: u64 = 0u64
+        if state_changed && pending.len() > 1u64 {
+            let need = ev.reasoning_delta.len()
+            let acc: u64 = 0u64
+            let k = pending.len()
+            while k > 0u64 {
+                k -= 1u64
+                acc += pending[k].token.len()
+                start_i = k
+                if acc >= need { break }
+            }
+        }
+        let r_out: Vec<LiveEmittedTokenLogprob> = Vec.with_capacity(pending.len() - start_i)
+        let i = start_i
+        while i < pending.len() {
+            r_out.push(clone_emitted_logprob(pending[i]))
+            i += 1u64
+        }
+        pending.clear()
+        return (r_out, [])
+    }
+    if !has_r && has_v {
+        let start_i: u64 = 0u64
+        if state_changed && pending.len() > 1u64 {
+            let need = ev.visible_delta.len()
+            let acc: u64 = 0u64
+            let k = pending.len()
+            while k > 0u64 {
+                k -= 1u64
+                acc += pending[k].token.len()
+                start_i = k
+                if acc >= need { break }
+            }
+        }
+        let v_out: Vec<LiveEmittedTokenLogprob> = Vec.with_capacity(pending.len() - start_i)
+        let i = start_i
+        while i < pending.len() {
+            v_out.push(clone_emitted_logprob(pending[i]))
+            i += 1u64
+        }
+        pending.clear()
+        return ([], v_out)
+    }
+    // Both reasoning_delta and visible_delta emitted in the same step
+    if pending.len() == 1u64 {
+        let v_single: Vec<LiveEmittedTokenLogprob> = [clone_emitted_logprob(pending[0])]
+        pending.clear()
+        return ([], v_single)
+    }
+    let need_v = ev.visible_delta.len()
+    let acc_v: u64 = 0u64
+    let cut = pending.len() - 1u64
+    let k = pending.len()
+    while k > 1u64 {
+        k -= 1u64
+        acc_v += pending[k].token.len()
+        cut = k
+        if acc_v >= need_v { break }
+    }
+    let r_out: Vec<LiveEmittedTokenLogprob> = Vec.with_capacity(cut)
+    let ri: u64 = 0u64
+    while ri < cut {
+        r_out.push(clone_emitted_logprob(pending[ri]))
+        ri += 1u64
+    }
+    let v_out: Vec<LiveEmittedTokenLogprob> = Vec.with_capacity(pending.len() - cut)
+    let vi = cut
+    while vi < pending.len() {
+        v_out.push(clone_emitted_logprob(pending[vi]))
+        vi += 1u64
+    }
+    pending.clear()
+    (r_out, v_out)
 }
 
 priv fn format_openai_chat_logprobs_slice_json(
@@ -4667,6 +4782,27 @@ priv fn decode_live_stream_piece(
     sdec.decode_stream_delta(tok, tok_id, false)
 }
 
+/// Variant of `decode_live_stream_piece` that flushes completed UTF-8 graphemes immediately
+/// when `flush_complete_grapheme` is enabled (for `logprobs: true`), preserving incomplete
+/// multi-byte UTF-8 holdback (`pending_bytes`) while preventing 1-grapheme ByteLevel shift!
+priv fn decode_live_stream_piece_aligned(
+    mut sdec: TokenizerStreamDecoder,
+    tok: LoadedTokenizer,
+    tok_id: i32,
+    flush_complete_grapheme: bool,
+) -> str {
+    let out = decode_live_stream_piece(mut sdec, tok, tok_id)
+    if flush_complete_grapheme
+        && sdec.use_byte_level
+        && sdec.byte_state.pending_bytes.is_empty()
+        && sdec.byte_state.pending_hex_prefix.is_empty()
+        && !sdec.byte_state.held_scalars.is_empty()
+    {
+        out.push(sdec.byte_state.flush())
+    }
+    out
+}
+
 priv fn sanitize_post_parse_turn_event(ev: TurnStreamEvent) -> TurnStreamEvent {
     let clean_reason = if ev.reasoning_delta.is_empty() {
         ""
@@ -4698,10 +4834,21 @@ priv fn sanitize_post_parse_turn_event(ev: TurnStreamEvent) -> TurnStreamEvent {
     }
 }
 
-priv fn append_turn_event(
+priv fn clone_emitted_logprob_vec(lps: [LiveEmittedTokenLogprob]) -> Vec<LiveEmittedTokenLogprob> {
+    let out: Vec<LiveEmittedTokenLogprob> = Vec.with_capacity(lps.len())
+    for e in lps { out.push(clone_emitted_logprob(e)) }
+    out
+}
+
+priv fn append_turn_event_aligned(
     raw_ev: TurnStreamEvent,
+    reason_lps: [LiveEmittedTokenLogprob],
+    vis_lps: [LiveEmittedTokenLogprob],
     mut events: Vec<TurnStreamEvent>,
+    mut event_reason_lps: Vec<Vec<LiveEmittedTokenLogprob>>,
+    mut event_vis_lps: Vec<Vec<LiveEmittedTokenLogprob>>,
     mut vis_chunks: Vec<str>,
+    mut vis_chunk_lps: Vec<Vec<LiveEmittedTokenLogprob>>,
     mut reason_chunks: Vec<str>,
     mut vis_text: str,
     mut reason_text: str,
@@ -4715,6 +4862,7 @@ priv fn append_turn_event(
     }
     if !ev.visible_delta.is_empty() {
         vis_chunks.push(ev.visible_delta.clone())
+        vis_chunk_lps.push(clone_emitted_logprob_vec(vis_lps))
         vis_text.push(ev.visible_delta)
     }
     for tc in ev.tool_calls {
@@ -4727,6 +4875,8 @@ priv fn append_turn_event(
     }
     if has_payload {
         events.push(ev)
+        event_reason_lps.push(clone_emitted_logprob_vec(reason_lps))
+        event_vis_lps.push(clone_emitted_logprob_vec(vis_lps))
     }
 }
 
@@ -4839,10 +4989,10 @@ priv fn chat_template_mentions_reasoning(tpl: str) -> bool {
 }
 
 priv fn state_tokenizer_chat_template(state: HttpServerState) -> str {
-    if !state.tokenizers.is_empty() {
+    if !state.tokenizers.is_empty() && !state.tokenizers[0].chat_template.is_empty() {
         return state.tokenizers[0].chat_template.clone()
     }
-    ""
+    state.config.chat_template.clone()
 }
 
 priv fn resolve_server_reasoning_syntax_for_state(
@@ -4862,22 +5012,14 @@ priv fn resolve_server_reasoning_syntax_for_state(
     if is_explicitly_non_reasoning_model(arch, model_id) {
         return .Disabled
     }
-    if auto_detect_reasoning_syntax_opt(arch, model_id) is .Some(syn) {
-        return syn
-    }
     let chat_tpl = state_tokenizer_chat_template(state)
     if !chat_tpl.is_empty() && !chat_template_mentions_reasoning(chat_tpl) {
         return .Disabled
     }
+    if auto_detect_reasoning_syntax_opt(arch, model_id) is .Some(syn) {
+        return syn
+    }
     auto_detect_reasoning_syntax(arch, model_id)
-}
-
-priv fn resolve_server_no_think_prefill_syntax(
-    declared_stamp: Option<str>,
-    arch: str,
-    model_id: str,
-) -> ReasoningSyntax {
-    resolve_reasoning_syntax_with_stamp(declared_stamp, arch, model_id)
 }
 
 priv fn current_repetition_context(pipe: StreamingTurnPipeline) -> RepetitionStreamContext {
@@ -5106,7 +5248,8 @@ priv fn prepare_rendered_prompt_plan(
 ) -> PreparedPromptPlan {
     let tok_tpl = state_tokenizer_chat_template(state)
     let fam = detect_chat_template_family_with_template(state.config.model_arch, model, tok_tpl)
-    let eff_think = parsed.enable_thinking && parsed.reasoning_effort != .None
+    let resolved_syn = resolve_server_reasoning_syntax_for_state(state, model)
+    let eff_think = resolved_syn != .Disabled && parsed.enable_thinking && parsed.reasoning_effort != .None
     let (eff_tools, tc_directive) = effective_tool_defs_and_directive(parsed)
     // Thinking-strip prefix immunity: strip historical assistant thinking consistently upon turn
     // completion (`drop_thinking_with_context_count: 0u32`) unless `preserve_thinking` is requested,
@@ -5130,13 +5273,8 @@ priv fn prepare_rendered_prompt_plan(
         }
         let r = state.render_memo.render_incremental(fam, render_msgs, eff_tools, r_opts)
         let rendered_prompt = r.prompt
-        if !eff_think {
-            let nt_syn = resolve_server_no_think_prefill_syntax(
-                state.config.reasoning_parser_stamp,
-                state.config.model_arch,
-                model,
-            )
-            let updated = apply_no_think_assistant_prefill(rendered_prompt, nt_syn)
+        if !eff_think && resolved_syn != .Disabled {
+            let updated = apply_no_think_assistant_prefill(rendered_prompt, resolved_syn)
             if updated.len() != rendered_prompt.len() {
                 rendered_prompt = updated
             }
@@ -5300,10 +5438,12 @@ priv fn compute_post_reply_save_key(
 
 /// Probe SSD prefix cache safely across `full_prompt_key_hex`, `pre_final_user_key_hex`, and
 /// verified fallback boundary rungs:
-/// 1. NEVER probes or accepts a key whose `saved_token_count >= prompt_ids.len()` (preventing RoPE position corruption!).
-/// 2. Verifies exact boundary token prefix parity (`prompt_ids[0..restored_tokens] == saved_tokens`)
+/// 1. NEVER accepts a key whose `restored_tokens > prompt_ids.len()` (preventing RoPE position corruption!).
+/// 2. Supports exact-length replay (`restored_tokens == prompt_ids.len()`, `prompt_tokens >= 2`):
+///    returns `prompt_tokens - 1` so only the final 1 token prefills!
+/// 3. Verifies exact boundary token prefix parity (`prompt_ids[0..cmp_len] == saved_tokens[0..cmp_len]`)
 ///    whenever the key is present in `state.prefix_key_ring`.
-/// 3. Immediately calls `ResetSession` and rejects any restore with `restored_tokens == 0` or `restored_tokens >= prompt_tokens`!
+/// 4. Immediately calls `ResetSession` and rejects any restore with `restored_tokens == 0` or `restored_tokens > prompt_tokens`!
 priv fn probe_and_restore_verified_prefix(
     mut state: HttpServerState,
     session_id: u64,
@@ -5319,7 +5459,7 @@ priv fn probe_and_restore_verified_prefix(
     let candidates: Vec<str> = []
     let pre_ring_valid = if !plan.pre_final_user_key_hex.is_empty() {
         match lookup_prefix_ring_meta(state, plan.pre_final_user_key_hex) {
-            .Some(meta) => meta.saved_token_count < prompt_tokens && tokens_match_prefix(prompt_ids, meta.saved_tokens, meta.saved_token_count),
+            .Some(meta) => meta.saved_token_count <= prompt_tokens && tokens_match_prefix(prompt_ids, meta.saved_tokens, meta.saved_token_count),
             .None => false,
         }
     } else {
@@ -5332,7 +5472,7 @@ priv fn probe_and_restore_verified_prefix(
 
     if !plan.full_prompt_key_hex.is_empty() {
         let allow_full = match lookup_prefix_ring_meta(state, plan.full_prompt_key_hex) {
-            .Some(meta) => meta.saved_token_count < prompt_tokens && tokens_match_prefix(prompt_ids, meta.saved_tokens, meta.saved_token_count),
+            .Some(meta) => meta.saved_token_count <= prompt_tokens && tokens_match_prefix(prompt_ids, meta.saved_tokens, meta.saved_token_count),
             .None => !pre_ring_valid,
         }
         if allow_full && !candidates.contains(plan.full_prompt_key_hex) {
@@ -5342,7 +5482,7 @@ priv fn probe_and_restore_verified_prefix(
 
     if !plan.pre_final_user_key_hex.is_empty() && !candidates.contains(plan.pre_final_user_key_hex) {
         let allow_pre = match lookup_prefix_ring_meta(state, plan.pre_final_user_key_hex) {
-            .Some(meta) => meta.saved_token_count < prompt_tokens && tokens_match_prefix(prompt_ids, meta.saved_tokens, meta.saved_token_count),
+            .Some(meta) => meta.saved_token_count <= prompt_tokens && tokens_match_prefix(prompt_ids, meta.saved_tokens, meta.saved_token_count),
             .None => true,
         }
         if allow_pre {
@@ -5353,7 +5493,7 @@ priv fn probe_and_restore_verified_prefix(
     for fb_key in plan.fallback_boundary_keys {
         if !fb_key.is_empty() && !candidates.contains(fb_key) {
             if lookup_prefix_ring_meta(state, fb_key) is .Some(meta) {
-                if meta.saved_token_count < prompt_tokens && tokens_match_prefix(prompt_ids, meta.saved_tokens, meta.saved_token_count) {
+                if meta.saved_token_count <= prompt_tokens && tokens_match_prefix(prompt_ids, meta.saved_tokens, meta.saved_token_count) {
                     candidates.push(fb_key.clone())
                 }
             }
@@ -5370,7 +5510,7 @@ priv fn probe_and_restore_verified_prefix(
             _ => LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() },
         }
         if lres.hit {
-            let valid_len = lres.restored_tokens > 0u32 && lres.restored_tokens < prompt_tokens
+            let valid_len = lres.restored_tokens > 0u32 && lres.restored_tokens <= prompt_tokens
             let valid_ring = if valid_len {
                 match lookup_prefix_ring_meta(state, cand_key) {
                     .Some(meta) => lres.restored_tokens <= meta.saved_token_count && tokens_match_prefix(prompt_ids, meta.saved_tokens, lres.restored_tokens),
@@ -5380,13 +5520,18 @@ priv fn probe_and_restore_verified_prefix(
                 false
             }
             if valid_len && valid_ring {
+                let eff_restored = if lres.restored_tokens == prompt_tokens {
+                    prompt_tokens - 1u32
+                } else {
+                    lres.restored_tokens
+                }
                 state.prefix_cache_hits += 1u64
                 state.ssd_prefix_loads += 1u64
                 state.total_ssd_read_bytes += lres.stats.ssd_read_bytes
                 if lres.stats.phys_footprint_bytes > 0u64 {
                     state.last_phys_footprint_bytes = lres.stats.phys_footprint_bytes
                 }
-                return lres.restored_tokens
+                return eff_restored
             }
             let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
         }
@@ -5473,6 +5618,17 @@ priv fn execute_live_turn_seeded_with(
         let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
         return .Err(.PrefillFailed { message: "live inference engine prefill failed (status=${pf.stats.status_code})" })
     }
+    if cached_tokens == 0u32 && pf.stats.prefix_hit_tokens > 0u32 && prompt_tokens >= 2u32 {
+        cached_tokens = if pf.stats.prefix_hit_tokens < prompt_tokens {
+            pf.stats.prefix_hit_tokens
+        } else {
+            prompt_tokens - 1u32
+        }
+        state.prefix_cache_hits += 1u64
+        if state.prefix_cache_misses > 0u64 {
+            state.prefix_cache_misses -= 1u64
+        }
+    }
     let kv_bytes = if pf.stats.kv_bytes_resident > 0u64 {
         pf.stats.kv_bytes_resident
     } else {
@@ -5491,7 +5647,7 @@ priv fn execute_live_turn_seeded_with(
     let kv_tokens: Vec<i32> = prompt_ids.view_of().to_vec()
     let syntax = resolve_server_reasoning_syntax_for_state(state, model)
     let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model)
-    let eff_think = parsed.enable_thinking && parsed.reasoning_effort != .None
+    let eff_think = syntax != .Disabled && parsed.enable_thinking && parsed.reasoning_effort != .None
     let think_mode: ThinkingMode = if !eff_think {
         .Disabled
     } else if parsed.adaptive_thinking {
@@ -5526,12 +5682,17 @@ priv fn execute_live_turn_seeded_with(
     }
 
     let events: Vec<TurnStreamEvent> = []
+    let event_reason_lps: Vec<Vec<LiveEmittedTokenLogprob>> = []
+    let event_vis_lps: Vec<Vec<LiveEmittedTokenLogprob>> = []
     let vis_chunks: Vec<str> = []
+    let vis_chunk_lps: Vec<Vec<LiveEmittedTokenLogprob>> = []
     let reason_chunks: Vec<str> = []
     let vis_text = ""
     let reason_text = ""
     let tool_calls: Vec<ParsedToolCall> = []
     let token_logprobs: Vec<LiveEmittedTokenLogprob> = []
+    let pending_lps: Vec<LiveEmittedTokenLogprob> = []
+    let first_lp_opt: Option<LiveEmittedTokenLogprob> = .None
     let logits_supported = false
     let cumulative_logprob: f64 = 0.0
     let emitted_tokens: u32 = 0u32
@@ -5595,13 +5756,15 @@ priv fn execute_live_turn_seeded_with(
             if parsed.ignore_eos || !resolved_stops.eos_token_ids.contains(chosen0) {
                 cumulative_logprob = cumulative_logprob + fdec0.chosen_logprob.to_f64()
                 if parsed.logprobs || want_top_k > 0u32 {
-                    token_logprobs.push(build_fused_emitted_logprob(
+                    let e0 = build_fused_emitted_logprob(
                         state,
                         chosen0,
                         fdec0.chosen_logprob,
                         fdec0.top_logprobs,
                         want_top_k,
-                    ))
+                    )
+                    first_lp_opt = .Some(clone_emitted_logprob(e0))
+                    token_logprobs.push(e0)
                 }
             }
         } else {
@@ -5651,6 +5814,7 @@ priv fn execute_live_turn_seeded_with(
                 if parsed.ignore_eos || !resolved_stops.eos_token_ids.contains(chosen0) {
                     cumulative_logprob = cumulative_logprob + lp0
                     if entry0 is .Some(e0) {
+                        first_lp_opt = .Some(clone_emitted_logprob(e0))
                         token_logprobs.push(e0)
                     }
                 }
@@ -5693,13 +5857,22 @@ priv fn execute_live_turn_seeded_with(
                     }
                 }
             }
+            let skipped_ctrl = has_tok && is_skipped_stream_control_token(state.tokenizers[0], last_tok)
+            if first_lp_opt is .Some(flp) {
+                if emit_piece && !skipped_ctrl {
+                    pending_lps.push(flp)
+                }
+            }
             let piece = if has_tok {
-                decode_live_stream_piece(mut sdec_opt[0], state.tokenizers[0], last_tok)
+                let flush_lp = parsed.logprobs || parsed.top_logprobs > 0u32 || parsed.completion_logprobs > 0u32
+                decode_live_stream_piece_aligned(mut sdec_opt[0], state.tokenizers[0], last_tok, flush_lp)
             } else {
                 decode_fallback_token_str(last_tok)
             }
             if !piece.is_empty() && emit_piece {
-                let ev = pipe.feed(piece)
+                let st_before = pipe.reasoning.state
+                let ev = sanitize_post_parse_turn_event(pipe.feed(piece))
+                let (r_lps, v_lps) = align_pending_logprobs_for_event(mut pending_lps, ev, st_before, pipe)
                 if ev.stopped_by_sequence {
                     stopped_early = true
                     if parsed.stop_sequences.contains(ev.matched_stop) {
@@ -5711,7 +5884,7 @@ priv fn execute_live_turn_seeded_with(
                 if !parsed.parallel_tool_calls && !ev.tool_calls.is_empty() && pipe.tools.capped_after_first {
                     stopped_early = true
                 }
-                append_turn_event(ev, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                append_turn_event_aligned(ev, r_lps, v_lps, mut events, mut event_reason_lps, mut event_vis_lps, mut vis_chunks, mut vis_chunk_lps, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
             }
             if !stopped_early && rep0.action == .EmitThinkRecoveryCloser {
                 let closer = reasoning_delimiters(syntax).1
@@ -5719,12 +5892,16 @@ priv fn execute_live_turn_seeded_with(
                     if has_tok {
                         let pre_tail = sdec_opt[0].flush(state.tokenizers[0])
                         if !pre_tail.is_empty() {
-                            let ev_pt = pipe.feed(pre_tail)
-                            append_turn_event(ev_pt, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                            let st_pt = pipe.reasoning.state
+                            let ev_pt = sanitize_post_parse_turn_event(pipe.feed(pre_tail))
+                            let (r_pt, v_pt) = align_pending_logprobs_for_event(mut pending_lps, ev_pt, st_pt, pipe)
+                            append_turn_event_aligned(ev_pt, r_pt, v_pt, mut events, mut event_reason_lps, mut event_vis_lps, mut vis_chunks, mut vis_chunk_lps, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
                         }
                     }
-                    let ev_c = pipe.feed(closer)
-                    append_turn_event(ev_c, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                    let st_cl = pipe.reasoning.state
+                    let ev_c = sanitize_post_parse_turn_event(pipe.feed(closer))
+                    let (r_cl, v_cl) = align_pending_logprobs_for_event(mut pending_lps, ev_c, st_cl, pipe)
+                    append_turn_event_aligned(ev_c, r_cl, v_cl, mut events, mut event_reason_lps, mut event_vis_lps, mut vis_chunks, mut vis_chunk_lps, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
                     if has_tok {
                         let closer_ids = state.tokenizers[0].encode(closer)
                         if !closer_ids.is_empty() {
@@ -5751,7 +5928,9 @@ priv fn execute_live_turn_seeded_with(
                                     full_history_ids.push(last_tok)
                                     let p_rec = decode_live_stream_piece(mut sdec_opt[0], state.tokenizers[0], last_tok)
                                     if !p_rec.is_empty() {
-                                        let ev_r = pipe.feed(p_rec)
+                                        let st_rc = pipe.reasoning.state
+                                        let ev_r = sanitize_post_parse_turn_event(pipe.feed(p_rec))
+                                        let (r_rc, v_rc) = align_pending_logprobs_for_event(mut pending_lps, ev_r, st_rc, pipe)
                                         if ev_r.stopped_by_sequence {
                                             stopped_early = true
                                             if parsed.stop_sequences.contains(ev_r.matched_stop) {
@@ -5759,7 +5938,7 @@ priv fn execute_live_turn_seeded_with(
                                                 matched_stop_str = ev_r.matched_stop.clone()
                                             }
                                         }
-                                        append_turn_event(ev_r, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                                        append_turn_event_aligned(ev_r, r_rc, v_rc, mut events, mut event_reason_lps, mut event_vis_lps, mut vis_chunks, mut vis_chunk_lps, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
                                     }
                                 }
                             } else {
@@ -5781,6 +5960,7 @@ priv fn execute_live_turn_seeded_with(
     let max_steps = eff_max_tokens.to_u64() + 1u64
     while !stopped_early && emitted_tokens < eff_max_tokens && step_idx < max_steps {
         let step_tokens: Vec<i32> = []
+        let step_lps: Vec<Option<LiveEmittedTokenLogprob>> = []
         let used_logits_step = false
         let step_in_tok = last_tok
         if try_fused_logprobs {
@@ -5819,18 +5999,22 @@ priv fn execute_live_turn_seeded_with(
                 let chosen = fdec.tokens[0]
                 if chosen >= 0i32 {
                     step_tokens.push(chosen)
+                    let lp_rec: Option<LiveEmittedTokenLogprob> = .None
                     if parsed.ignore_eos || !resolved_stops.eos_token_ids.contains(chosen) {
                         cumulative_logprob = cumulative_logprob + fdec.chosen_logprob.to_f64()
                         if parsed.logprobs || want_top_k > 0u32 {
-                            token_logprobs.push(build_fused_emitted_logprob(
+                            let ent = build_fused_emitted_logprob(
                                 state,
                                 chosen,
                                 fdec.chosen_logprob,
                                 fdec.top_logprobs,
                                 want_top_k,
-                            ))
+                            )
+                            lp_rec = .Some(clone_emitted_logprob(ent))
+                            token_logprobs.push(ent)
                         }
                     }
+                    step_lps.push(lp_rec)
                 }
             } else if !fdec.ok && fdec.stats.status_code != -10i32 && fdec.stats.status_code != 0i32 {
                 decode_failed = true
@@ -5872,12 +6056,15 @@ priv fn execute_live_turn_seeded_with(
                     )
                     if chosen >= 0i32 {
                         step_tokens.push(chosen)
+                        let lp_rec: Option<LiveEmittedTokenLogprob> = .None
                         if parsed.ignore_eos || !resolved_stops.eos_token_ids.contains(chosen) {
                             cumulative_logprob = cumulative_logprob + lp
                             if entry_opt is .Some(ent) {
+                                lp_rec = .Some(clone_emitted_logprob(ent))
                                 token_logprobs.push(ent)
                             }
                         }
+                        step_lps.push(lp_rec)
                     }
                 },
                 .Logits { res } if res.supported && !res.ok => {
@@ -5941,6 +6128,7 @@ priv fn execute_live_turn_seeded_with(
             }
             for dt in dec.tokens {
                 step_tokens.push(dt)
+                step_lps.push(.None)
             }
         }
 
@@ -5948,7 +6136,18 @@ priv fn execute_live_turn_seeded_with(
             break
         }
 
-        for tok_id in step_tokens {
+        let sti: u64 = 0u64
+        while sti < step_tokens.len() {
+            let tok_id = step_tokens[sti]
+            let tok_lp_opt: Option<LiveEmittedTokenLogprob> = if sti < step_lps.len() {
+                match step_lps[sti] {
+                    .Some(e) => .Some(clone_emitted_logprob(e)),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            sti += 1u64
             if !parsed.ignore_eos && resolved_stops.eos_token_ids.contains(tok_id) {
                 stopped_early = true
                 stopped_by_native_eos = true
@@ -5982,13 +6181,22 @@ priv fn execute_live_turn_seeded_with(
                     }
                 }
             }
+            let skipped_ctrl = has_tok && is_skipped_stream_control_token(state.tokenizers[0], tok_id)
+            if tok_lp_opt is .Some(tlp) {
+                if emit_piece && !skipped_ctrl {
+                    pending_lps.push(tlp)
+                }
+            }
             let piece = if has_tok {
-                decode_live_stream_piece(mut sdec_opt[0], state.tokenizers[0], tok_id)
+                let flush_lp = parsed.logprobs || parsed.top_logprobs > 0u32 || parsed.completion_logprobs > 0u32
+                decode_live_stream_piece_aligned(mut sdec_opt[0], state.tokenizers[0], tok_id, flush_lp)
             } else {
                 decode_fallback_token_str(tok_id)
             }
             if !piece.is_empty() && emit_piece {
-                let ev = pipe.feed(piece)
+                let st_before = pipe.reasoning.state
+                let ev = sanitize_post_parse_turn_event(pipe.feed(piece))
+                let (r_lps, v_lps) = align_pending_logprobs_for_event(mut pending_lps, ev, st_before, pipe)
                 if ev.stopped_by_sequence {
                     stopped_early = true
                     if parsed.stop_sequences.contains(ev.matched_stop) {
@@ -6000,7 +6208,7 @@ priv fn execute_live_turn_seeded_with(
                 if !parsed.parallel_tool_calls && !ev.tool_calls.is_empty() && pipe.tools.capped_after_first {
                     stopped_early = true
                 }
-                append_turn_event(ev, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                append_turn_event_aligned(ev, r_lps, v_lps, mut events, mut event_reason_lps, mut event_vis_lps, mut vis_chunks, mut vis_chunk_lps, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
             }
             if !stopped_early && rep_r.action == .EmitThinkRecoveryCloser {
                 let closer = reasoning_delimiters(syntax).1
@@ -6008,12 +6216,16 @@ priv fn execute_live_turn_seeded_with(
                     if has_tok {
                         let pre_tail = sdec_opt[0].flush(state.tokenizers[0])
                         if !pre_tail.is_empty() {
-                            let ev_pt = pipe.feed(pre_tail)
-                            append_turn_event(ev_pt, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                            let st_pt = pipe.reasoning.state
+                            let ev_pt = sanitize_post_parse_turn_event(pipe.feed(pre_tail))
+                            let (r_pt, v_pt) = align_pending_logprobs_for_event(mut pending_lps, ev_pt, st_pt, pipe)
+                            append_turn_event_aligned(ev_pt, r_pt, v_pt, mut events, mut event_reason_lps, mut event_vis_lps, mut vis_chunks, mut vis_chunk_lps, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
                         }
                     }
-                    let ev_c = pipe.feed(closer)
-                    append_turn_event(ev_c, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                    let st_cl = pipe.reasoning.state
+                    let ev_c = sanitize_post_parse_turn_event(pipe.feed(closer))
+                    let (r_cl, v_cl) = align_pending_logprobs_for_event(mut pending_lps, ev_c, st_cl, pipe)
+                    append_turn_event_aligned(ev_c, r_cl, v_cl, mut events, mut event_reason_lps, mut event_vis_lps, mut vis_chunks, mut vis_chunk_lps, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
                     if has_tok {
                         let closer_ids = state.tokenizers[0].encode(closer)
                         if !closer_ids.is_empty() {
@@ -6040,7 +6252,9 @@ priv fn execute_live_turn_seeded_with(
                                     full_history_ids.push(last_tok)
                                     let p_rec = decode_live_stream_piece(mut sdec_opt[0], state.tokenizers[0], last_tok)
                                     if !p_rec.is_empty() {
-                                        let ev_r = pipe.feed(p_rec)
+                                        let st_rc = pipe.reasoning.state
+                                        let ev_r = sanitize_post_parse_turn_event(pipe.feed(p_rec))
+                                        let (r_rc, v_rc) = align_pending_logprobs_for_event(mut pending_lps, ev_r, st_rc, pipe)
                                         if ev_r.stopped_by_sequence {
                                             stopped_early = true
                                             if parsed.stop_sequences.contains(ev_r.matched_stop) {
@@ -6048,7 +6262,7 @@ priv fn execute_live_turn_seeded_with(
                                                 matched_stop_str = ev_r.matched_stop.clone()
                                             }
                                         }
-                                        append_turn_event(ev_r, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                                        append_turn_event_aligned(ev_r, r_rc, v_rc, mut events, mut event_reason_lps, mut event_vis_lps, mut vis_chunks, mut vis_chunk_lps, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
                                     }
                                 }
                             } else {
@@ -6073,7 +6287,9 @@ priv fn execute_live_turn_seeded_with(
     if has_tok {
         let tail = sdec_opt[0].flush(state.tokenizers[0])
         if !tail.is_empty() {
-            let ev_tail = pipe.feed(tail)
+            let st_t = pipe.reasoning.state
+            let ev_tail = sanitize_post_parse_turn_event(pipe.feed(tail))
+            let (r_t, v_t) = align_pending_logprobs_for_event(mut pending_lps, ev_tail, st_t, pipe)
             if ev_tail.stopped_by_sequence {
                 stopped_early = true
                 if parsed.stop_sequences.contains(ev_tail.matched_stop) {
@@ -6081,7 +6297,7 @@ priv fn execute_live_turn_seeded_with(
                     if matched_stop_str.is_empty() { matched_stop_str = ev_tail.matched_stop.clone() }
                 }
             }
-            append_turn_event(ev_tail, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+            append_turn_event_aligned(ev_tail, r_t, v_t, mut events, mut event_reason_lps, mut event_vis_lps, mut vis_chunks, mut vis_chunk_lps, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
         }
     }
     let hit_max = emitted_tokens >= eff_max_tokens && !stopped_early
@@ -6092,13 +6308,16 @@ priv fn execute_live_turn_seeded_with(
     } else {
         .NaturalStop
     }
-    let fin_ev = pipe.finish_turn(term_mode)
+    let st_fin = pipe.reasoning.state
+    let fin_ev = sanitize_post_parse_turn_event(pipe.finish_turn(term_mode))
+    let (r_fin, v_fin) = align_pending_logprobs_for_event(mut pending_lps, fin_ev, st_fin, pipe)
     if pipe.reasoning.provisional_reasoning_cleared {
         reason_chunks.clear()
         reason_text = ""
         let ei: u64 = 0u64
         while ei < events.len() {
             events[ei].reasoning_delta = ""
+            event_reason_lps[ei] = []
             ei += 1u64
         }
     }
@@ -6109,10 +6328,11 @@ priv fn execute_live_turn_seeded_with(
             if matched_stop_str.is_empty() { matched_stop_str = fin_ev.matched_stop.clone() }
         }
     }
-    append_turn_event(fin_ev, mut events, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+    append_turn_event_aligned(fin_ev, r_fin, v_fin, mut events, mut event_reason_lps, mut event_vis_lps, mut vis_chunks, mut vis_chunk_lps, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
 
     if matched_stop && parsed.include_stop_str_in_output && !matched_stop_str.is_empty() {
         vis_chunks.push(matched_stop_str.clone())
+        vis_chunk_lps.push([])
         vis_text.push(matched_stop_str)
         events.push(TurnStreamEvent {
             reasoning_delta: "",
@@ -6123,6 +6343,8 @@ priv fn execute_live_turn_seeded_with(
             budget_exhausted: false,
             unclosed_reasoning: false,
         })
+        event_reason_lps.push([])
+        event_vis_lps.push([])
     }
 
     let saved_key_hex = plan.full_prompt_key_hex.clone()
@@ -6189,7 +6411,10 @@ priv fn execute_live_turn_seeded_with(
         completion_tokens: emitted_tokens,
         reasoning_tokens: pipe.reasoning.reasoning_tokens_emitted,
         events: events,
+        event_reasoning_logprobs: event_reason_lps,
+        event_visible_logprobs: event_vis_lps,
         visible_chunks: vis_chunks,
+        vis_chunk_logprobs: vis_chunk_lps,
         reasoning_chunks: reason_chunks,
         visible_text: vis_text,
         reasoning_text: reason_text,
@@ -6629,13 +6854,14 @@ priv fn handle_chat_completions(
                 if ci == 0u32 {
                     for b in std.bytes.of_str(format_openai_role_sse_chunk(req_id, model)) { out.push(b) }
                     let tci: u32 = 0u32
-                    let lp_idx: u64 = 0u64
-                    for ev in tr.events {
+                    let ev_i: u64 = 0u64
+                    while ev_i < tr.events.len() {
+                        let ev = tr.events[ev_i]
                         if !ev.reasoning_delta.is_empty() {
-                            if wants_logprobs && ev.visible_delta.is_empty() && lp_idx < tr.token_logprobs.len() {
-                                let lp_end = take_logprob_span_for_delta(tr.token_logprobs, lp_idx, ev.reasoning_delta.len())
-                                let lp_f = format_openai_chat_logprobs_slice_json(tr.token_logprobs, lp_idx, lp_end)
-                                lp_idx = lp_end
+                            let has_rlp = wants_logprobs && ev_i < tr.event_reasoning_logprobs.len() && !tr.event_reasoning_logprobs[ev_i].is_empty()
+                            if has_rlp {
+                                let rlps = tr.event_reasoning_logprobs[ev_i]
+                                let lp_f = format_openai_chat_logprobs_slice_json(rlps, 0u64, rlps.len())
                                 let rc_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":${std.json.encode(ev.reasoning_delta)}}${lp_f},\"finish_reason\":null}]}\n\n"
                                 for b in std.bytes.of_str(rc_c) { out.push(b) }
                             } else {
@@ -6645,10 +6871,10 @@ priv fn handle_chat_completions(
                             }
                         }
                         if !ev.visible_delta.is_empty() {
-                            if wants_logprobs && lp_idx < tr.token_logprobs.len() {
-                                let lp_end = take_logprob_span_for_delta(tr.token_logprobs, lp_idx, ev.visible_delta.len())
-                                let lp_f = format_openai_chat_logprobs_slice_json(tr.token_logprobs, lp_idx, lp_end)
-                                lp_idx = lp_end
+                            let has_vlp = wants_logprobs && ev_i < tr.event_visible_logprobs.len() && !tr.event_visible_logprobs[ev_i].is_empty()
+                            if has_vlp {
+                                let vlps = tr.event_visible_logprobs[ev_i]
+                                let lp_f = format_openai_chat_logprobs_slice_json(vlps, 0u64, vlps.len())
                                 let vc_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"delta\":{\"content\":${std.json.encode(ev.visible_delta)}}${lp_f},\"finish_reason\":null}]}\n\n"
                                 for b in std.bytes.of_str(vc_c) { out.push(b) }
                             } else {
@@ -6670,24 +6896,25 @@ priv fn handle_chat_completions(
                             for b in std.bytes.of_str(tc_wire) { out.push(b) }
                             tci += 1u32
                         }
+                        ev_i += 1u64
                     }
                     let fin_wire = format_openai_sse_chunk(build_openai_finish_chunk(req_id, model, tr.finish_reason))
                     for b in std.bytes.of_str(fin_wire) { out.push(b) }
                 } else {
                     let role_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n"
                     for b in std.bytes.of_str(role_c) { out.push(b) }
-                    let lp_ci: u64 = 0u64
-                    for vc in tr.visible_chunks {
-                        let lp_f = if wants_logprobs && lp_ci < tr.token_logprobs.len() {
-                            let lp_end = take_logprob_span_for_delta(tr.token_logprobs, lp_ci, vc.len())
-                            let s = format_openai_chat_logprobs_slice_json(tr.token_logprobs, lp_ci, lp_end)
-                            lp_ci = lp_end
-                            s
+                    let vci: u64 = 0u64
+                    while vci < tr.visible_chunks.len() {
+                        let vc = tr.visible_chunks[vci]
+                        let lp_f = if wants_logprobs && vci < tr.vis_chunk_logprobs.len() && !tr.vis_chunk_logprobs[vci].is_empty() {
+                            let vlps = tr.vis_chunk_logprobs[vci]
+                            format_openai_chat_logprobs_slice_json(vlps, 0u64, vlps.len())
                         } else {
                             ""
                         }
                         let delta_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"delta\":{\"content\":${std.json.encode(vc)}}${lp_f},\"finish_reason\":null}]}\n\n"
                         for b in std.bytes.of_str(delta_c) { out.push(b) }
+                        vci += 1u64
                     }
                     let fin_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"delta\":{},\"finish_reason\":${std.json.encode(tr.finish_reason)}}]}\n\n"
                     for b in std.bytes.of_str(fin_c) { out.push(b) }
@@ -7217,12 +7444,12 @@ priv fn handle_completions(
                         for b in state.framer.frame_bytes() { out.push(b) }
                         txt_off = orig_prompt.len()
                     }
-                    let lp_idx: u64 = 0u64
-                    for vc in tr.visible_chunks {
-                        if comp_lp > 0u32 && lp_idx < tr.token_logprobs.len() {
-                            let lp_end = take_logprob_span_for_delta(tr.token_logprobs, lp_idx, vc.len())
-                            let lp_f = format_openai_completion_logprobs_slice_json(tr.token_logprobs, lp_idx, lp_end, txt_off, comp_lp)
-                            lp_idx = lp_end
+                    let vci: u64 = 0u64
+                    while vci < tr.visible_chunks.len() {
+                        let vc = tr.visible_chunks[vci]
+                        if comp_lp > 0u32 && vci < tr.vis_chunk_logprobs.len() && !tr.vis_chunk_logprobs[vci].is_empty() {
+                            let vlps = tr.vis_chunk_logprobs[vci]
+                            let lp_f = format_openai_completion_logprobs_slice_json(vlps, 0u64, vlps.len(), txt_off, comp_lp)
                             let c_tok = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"text\":${std.json.encode(vc)}${lp_f},\"finish_reason\":null}]}\n\n"
                             for b in std.bytes.of_str(c_tok) { out.push(b) }
                         } else {
@@ -7231,6 +7458,7 @@ priv fn handle_completions(
                             for b in state.framer.frame_bytes() { out.push(b) }
                         }
                         txt_off += vc.len()
+                        vci += 1u64
                     }
                     if !suffix.is_empty() {
                         let suf_b: [u8] = suffix
@@ -8782,7 +9010,8 @@ priv fn handle_props(state: HttpServerState) -> HttpResponse {
     let pfx_m = std.json.encode(state.config.prefix_cache_mode)
     let backend = std.json.encode(state.config.metal_backend_name)
     let live = state.engine_handle != 0u64
-    let body = "{\"model_id\":${model},\"model_path\":${model},\"schema_version\":${state.schema_version},\"total_slots\":16,\"n_ctx\":${state.config.max_context},\"max_context\":${state.config.max_context},\"kv_precision\":${kv_p},\"prefix_cache_mode\":${pfx_m},\"backend\":${backend},\"live_engine\":${live},\"default_generation_settings\":{\"n_ctx\":${state.config.max_context},\"temperature\":0.0,\"top_p\":1.0,\"stream\":false}}"
+    let slots = engine_places(state.config)
+    let body = "{\"model_id\":${model},\"model_path\":${model},\"schema_version\":${state.schema_version},\"total_slots\":${slots},\"n_ctx\":${state.config.max_context},\"max_context\":${state.config.max_context},\"kv_precision\":${kv_p},\"prefix_cache_mode\":${pfx_m},\"backend\":${backend},\"live_engine\":${live},\"default_generation_settings\":{\"n_ctx\":${state.config.max_context},\"temperature\":0.0,\"top_p\":1.0,\"stream\":false}}"
     json_response(200u16, body)
 }
 
@@ -8919,7 +9148,8 @@ priv fn handle_apply_chat_template_rich(mut state: HttpServerState, req: HttpReq
     let model = if parsed.model.is_empty() { state.config.model_id.clone() } else { parsed.model.clone() }
     let tok_tpl = state_tokenizer_chat_template(state)
     let fam = detect_chat_template_family_with_template(state.config.model_arch, model, tok_tpl)
-    let eff_think = parsed.enable_thinking && parsed.reasoning_effort != .None
+    let resolved_syn = resolve_server_reasoning_syntax_for_state(state, model)
+    let eff_think = resolved_syn != .Disabled && parsed.enable_thinking && parsed.reasoning_effort != .None
     let (eff_tools, tc_directive) = effective_tool_defs_and_directive(parsed)
     let render_msgs = if fam == .Gemma34 && !parsed.preserve_thinking {
         strip_gemma4_history_thoughts_in_messages(parsed.messages)
@@ -8938,13 +9168,8 @@ priv fn handle_apply_chat_template_rich(mut state: HttpServerState, req: HttpReq
     })
     let rendered = r.prompt.clone()
     let prefix_hex = r.prefix_sha256_hex.clone()
-    if add_gen && !eff_think {
-        let nt_syn = resolve_reasoning_syntax_with_stamp(
-            state.config.reasoning_parser_stamp,
-            state.config.model_arch,
-            model,
-        )
-        let with_pf = apply_no_think_assistant_prefill(rendered, nt_syn)
+    if add_gen && !eff_think && resolved_syn != .Disabled {
+        let with_pf = apply_no_think_assistant_prefill(rendered, resolved_syn)
         if with_pf.len() != rendered.len() {
             rendered = with_pf
             prefix_hex = sha256_hex_raw(std.bytes.of_str(rendered))
@@ -9774,7 +9999,7 @@ priv fn try_stream_live_tcp_request(
 
     let syntax = resolve_server_reasoning_syntax_for_state(state, model)
     let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model)
-    let eff_think = parsed.enable_thinking && parsed.reasoning_effort != .None
+    let eff_think = syntax != .Disabled && parsed.enable_thinking && parsed.reasoning_effort != .None
     let think_mode: ThinkingMode = if !eff_think {
         .Disabled
     } else if parsed.adaptive_thinking {
@@ -9841,7 +10066,8 @@ priv fn try_stream_live_tcp_request(
         } else {
             emitted_tokens += 1u32
             let piece = if has_tok {
-                decode_live_stream_piece(mut sdec_opt[0], state.tokenizers[0], last_tok)
+                let flush_lp = parsed.logprobs || parsed.top_logprobs > 0u32 || parsed.completion_logprobs > 0u32
+                decode_live_stream_piece_aligned(mut sdec_opt[0], state.tokenizers[0], last_tok, flush_lp)
             } else {
                 decode_fallback_token_str(last_tok)
             }
@@ -10222,7 +10448,8 @@ priv fn try_stream_live_tcp_request(
             last_tok = tok_id
             emitted_tokens += 1u32
             let piece = if has_tok {
-                decode_live_stream_piece(mut sdec_opt[0], state.tokenizers[0], tok_id)
+                let flush_lp = parsed.logprobs || parsed.top_logprobs > 0u32 || parsed.completion_logprobs > 0u32
+                decode_live_stream_piece_aligned(mut sdec_opt[0], state.tokenizers[0], tok_id, flush_lp)
             } else {
                 decode_fallback_token_str(tok_id)
             }
@@ -11004,6 +11231,13 @@ priv struct BatchStreamRuntime {
     decode_us: f64,
     use_live_engine: bool,
     try_logits_hook: bool,
+    wants_logprobs: bool,
+    want_top_k: u32,
+    try_fused_logprobs: bool,
+    logits_supported: bool,
+    has_explicit_pfx_delta: bool,
+    pending_lps: Vec<LiveEmittedTokenLogprob>,
+    comp_text_offset: u64,
     last_tok: i32,
     has_first_tok: bool,
     emitted_tokens: u32,
@@ -11078,6 +11312,7 @@ pub linear struct ConcurrentBatchServerLoop {
     pub bound_port: u16,
     pub is_loopback: bool,
     pub max_slots: u32,
+    pub max_tcp_peers: u32,
     pub max_keepalive_requests: u32,
     pub keepalive_idle_timeout_ns: u64,
     pub peer_fds: Vec<std.os.Fd>,
@@ -11112,6 +11347,8 @@ pub fn ConcurrentBatchServerLoop.from_listener(
         },
     }
     let eff_slots = if max_slots == 0u32 { 16u32 } else if max_slots > 16u32 { 16u32 } else { max_slots }
+    let scaled_peers = eff_slots * 4u32
+    let eff_tcp_peers = if scaled_peers < 64u32 { 64u32 } else if scaled_peers > 256u32 { 256u32 } else { scaled_peers }
     let eff_ka = if max_keepalive_requests == 0u32 { 64u32 } else { max_keepalive_requests }
     let eff_idle_ms = if keepalive_idle_timeout_ms == 0u64 { 30_000u64 } else { keepalive_idle_timeout_ms }
     let default_bind = if is_loopback { std.sys.SocketAddr.localhost(bound_port) } else { std.sys.SocketAddr.unspecified(bound_port) }
@@ -11121,6 +11358,7 @@ pub fn ConcurrentBatchServerLoop.from_listener(
         bound_port: bound_port,
         is_loopback: is_loopback,
         max_slots: eff_slots,
+        max_tcp_peers: eff_tcp_peers,
         max_keepalive_requests: eff_ka,
         keepalive_idle_timeout_ns: eff_idle_ms * 1_000_000u64,
         peer_fds: Vec.new_linear<std.os.Fd>(),
@@ -11205,10 +11443,11 @@ priv fn push_accepted_peer_with_loopback(
     })
 }
 
-/// Non-blockingly accept up to `max_slots` simultaneous TCP clients with zero head-of-line blocking!
+/// Non-blockingly accept up to `max_tcp_peers` simultaneous TCP clients with zero head-of-line blocking
+/// (decoupled from active engine chat slot capacity `max_slots` so `/health`, `OPTIONS`, and queued chats never stall!).
 pub fn ConcurrentBatchServerLoop.accept_pending(mut srv: ConcurrentBatchServerLoop) -> u32 needs { std.sys.Net } {
     let accepted: u32 = 0u32
-    while srv.peers.len() < srv.max_slots.to_u64() {
+    while srv.peers.len() < srv.max_tcp_peers.to_u64() {
         let p_res = try std.sys.Net.accept_nonblocking(srv.listener)
         match move p_res {
             .Ok(peer) => {
@@ -11226,7 +11465,7 @@ priv fn accept_pending_with_peer_inspection(
     mut srv: ConcurrentBatchServerLoop,
 ) -> u32 needs { std.sys.Net, std.sys.Fs } {
     let accepted: u32 = 0u32
-    while srv.peers.len() < srv.max_slots.to_u64() {
+    while srv.peers.len() < srv.max_tcp_peers.to_u64() {
         let p_res = try std.sys.Net.accept_nonblocking(srv.listener)
         match move p_res {
             .Ok(peer) => {
@@ -11335,6 +11574,8 @@ priv fn append_stream_event_to_tx(
     mut rt: BatchStreamRuntime,
     mut framer: SseFramer,
     ev: TurnStreamEvent,
+    reason_lps: [LiveEmittedTokenLogprob],
+    vis_lps: [LiveEmittedTokenLogprob],
     mut tx: std.bytes.Bytes,
 ) {
     let chat_id_b: [u8] = rt.chat_id
@@ -11344,8 +11585,13 @@ priv fn append_stream_event_to_tx(
         rt.reason_text.push(ev.reasoning_delta)
         let rd_b: [u8] = ev.reasoning_delta
         if rt.path == "/v1/chat/completions" {
-            let _ = framer.write_openai_reasoning_delta(chat_id_b, mod_b, rd_b)
-            tx.push_bytes(framer.frame_bytes())
+            if rt.wants_logprobs && !reason_lps.is_empty() {
+                let lp_f = format_openai_chat_logprobs_slice_json(reason_lps, 0u64, reason_lps.len())
+                tx.push_str("data: {\"id\":${std.json.encode(rt.chat_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(rt.model)},\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":${std.json.encode(ev.reasoning_delta)}}${lp_f},\"finish_reason\":null}]}\n\n")
+            } else {
+                let _ = framer.write_openai_reasoning_delta(chat_id_b, mod_b, rd_b)
+                tx.push_bytes(framer.frame_bytes())
+            }
         } else if rt.path == "/v1/responses" {
             if !rt.resp_reason_opened {
                 rt.resp_reason_opened = true
@@ -11391,11 +11637,22 @@ priv fn append_stream_event_to_tx(
         rt.vis_text.push(ev.visible_delta)
         let vd_b: [u8] = ev.visible_delta
         if rt.path == "/v1/chat/completions" {
-            let _ = framer.write_openai_content_delta(chat_id_b, mod_b, vd_b)
-            tx.push_bytes(framer.frame_bytes())
+            if rt.wants_logprobs && !vis_lps.is_empty() {
+                let lp_f = format_openai_chat_logprobs_slice_json(vis_lps, 0u64, vis_lps.len())
+                tx.push_str("data: {\"id\":${std.json.encode(rt.chat_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(rt.model)},\"choices\":[{\"index\":0,\"delta\":{\"content\":${std.json.encode(ev.visible_delta)}}${lp_f},\"finish_reason\":null}]}\n\n")
+            } else {
+                let _ = framer.write_openai_content_delta(chat_id_b, mod_b, vd_b)
+                tx.push_bytes(framer.frame_bytes())
+            }
         } else if rt.path == "/v1/completions" {
-            let _ = framer.write_openai_completion_delta(cmpl_id_b, mod_b, vd_b)
-            tx.push_bytes(framer.frame_bytes())
+            if rt.parsed.completion_logprobs > 0u32 && !vis_lps.is_empty() {
+                let lp_f = format_openai_completion_logprobs_slice_json(vis_lps, 0u64, vis_lps.len(), rt.comp_text_offset, rt.parsed.completion_logprobs)
+                tx.push_str("data: {\"id\":${std.json.encode(rt.cmpl_id)},\"object\":\"text_completion\",\"model\":${std.json.encode(rt.model)},\"choices\":[{\"index\":0,\"text\":${std.json.encode(ev.visible_delta)}${lp_f},\"finish_reason\":null}]}\n\n")
+            } else {
+                let _ = framer.write_openai_completion_delta(cmpl_id_b, mod_b, vd_b)
+                tx.push_bytes(framer.frame_bytes())
+            }
+            rt.comp_text_offset += ev.visible_delta.len()
         } else if rt.path == "/v1/responses" {
             if rt.resp_reason_opened && !rt.resp_reason_closed {
                 rt.resp_reason_closed = true
@@ -11516,6 +11773,7 @@ priv fn feed_batch_slot_token(
     mut state: HttpServerState,
     mut rt: BatchStreamRuntime,
     tok_id: i32,
+    lp_opt: Option<LiveEmittedTokenLogprob>,
     mut tx: std.bytes.Bytes,
 ) -> bool {
     if !rt.parsed.ignore_eos && rt.resolved_stops.eos_token_ids.contains(tok_id) {
@@ -11551,13 +11809,22 @@ priv fn feed_batch_slot_token(
             }
         }
     }
-    let piece = if !state.tokenizers.is_empty() && !rt.sdec_opt.is_empty() {
-        decode_live_stream_piece(mut rt.sdec_opt[0], state.tokenizers[0], tok_id)
+    let has_tok = !state.tokenizers.is_empty() && !rt.sdec_opt.is_empty()
+    let skipped_ctrl = has_tok && is_skipped_stream_control_token(state.tokenizers[0], tok_id)
+    if lp_opt is .Some(lp_rec) {
+        if emit_piece && !skipped_ctrl {
+            rt.pending_lps.push(clone_emitted_logprob(lp_rec))
+        }
+    }
+    let piece = if has_tok {
+        decode_live_stream_piece_aligned(mut rt.sdec_opt[0], state.tokenizers[0], tok_id, rt.wants_logprobs)
     } else {
         decode_fallback_token_str(tok_id)
     }
     if !piece.is_empty() && emit_piece {
+        let st_before = rt.pipe.reasoning.state
         let ev = sanitize_post_parse_turn_event(rt.pipe.feed(piece))
+        let (r_lps, v_lps) = align_pending_logprobs_for_event(mut rt.pending_lps, ev, st_before, rt.pipe)
         if ev.stopped_by_sequence {
             rt.stopped_early = true
             if rt.parsed.stop_sequences.contains(ev.matched_stop) {
@@ -11568,7 +11835,7 @@ priv fn feed_batch_slot_token(
         if !rt.parsed.parallel_tool_calls && !ev.tool_calls.is_empty() && rt.pipe.tools.capped_after_first {
             rt.stopped_early = true
         }
-        append_stream_event_to_tx(mut rt, mut state.framer, ev, mut tx)
+        append_stream_event_to_tx(mut rt, mut state.framer, ev, r_lps, v_lps, mut tx)
     }
     true
 }
@@ -11587,7 +11854,9 @@ priv fn finalize_batch_stream_slot(
         if !state.tokenizers.is_empty() && !srv.peers[idx].stream_opt[0].sdec_opt.is_empty() {
             let tail = srv.peers[idx].stream_opt[0].sdec_opt[0].flush(state.tokenizers[0])
             if !tail.is_empty() {
+                let st_t = srv.peers[idx].stream_opt[0].pipe.reasoning.state
                 let ev_t = sanitize_post_parse_turn_event(srv.peers[idx].stream_opt[0].pipe.feed(tail))
+                let (r_t, v_t) = align_pending_logprobs_for_event(mut srv.peers[idx].stream_opt[0].pending_lps, ev_t, st_t, srv.peers[idx].stream_opt[0].pipe)
                 if ev_t.stopped_by_sequence {
                     srv.peers[idx].stream_opt[0].stopped_early = true
                     if srv.peers[idx].stream_opt[0].parsed.stop_sequences.contains(ev_t.matched_stop) {
@@ -11597,7 +11866,7 @@ priv fn finalize_batch_stream_slot(
                         }
                     }
                 }
-                append_stream_event_to_tx(mut srv.peers[idx].stream_opt[0], mut state.framer, ev_t, mut srv.peers[idx].tx_buf)
+                append_stream_event_to_tx(mut srv.peers[idx].stream_opt[0], mut state.framer, ev_t, r_t, v_t, mut srv.peers[idx].tx_buf)
             }
         }
         let hit_max_pre = srv.peers[idx].stream_opt[0].emitted_tokens >= srv.peers[idx].stream_opt[0].eff_max_tokens
@@ -11609,7 +11878,9 @@ priv fn finalize_batch_stream_slot(
         } else {
             .NaturalStop
         }
+        let st_f = srv.peers[idx].stream_opt[0].pipe.reasoning.state
         let fin_ev = sanitize_post_parse_turn_event(srv.peers[idx].stream_opt[0].pipe.finish_turn(term_mode))
+        let (r_f, v_f) = align_pending_logprobs_for_event(mut srv.peers[idx].stream_opt[0].pending_lps, fin_ev, st_f, srv.peers[idx].stream_opt[0].pipe)
         if fin_ev.stopped_by_sequence {
             srv.peers[idx].stream_opt[0].stopped_early = true
             if srv.peers[idx].stream_opt[0].parsed.stop_sequences.contains(fin_ev.matched_stop) {
@@ -11619,7 +11890,7 @@ priv fn finalize_batch_stream_slot(
                 }
             }
         }
-        append_stream_event_to_tx(mut srv.peers[idx].stream_opt[0], mut state.framer, fin_ev, mut srv.peers[idx].tx_buf)
+        append_stream_event_to_tx(mut srv.peers[idx].stream_opt[0], mut state.framer, fin_ev, r_f, v_f, mut srv.peers[idx].tx_buf)
         if srv.peers[idx].stream_opt[0].matched_stop
             && srv.peers[idx].stream_opt[0].parsed.include_stop_str_in_output
             && !srv.peers[idx].stream_opt[0].matched_stop_str.is_empty()
@@ -11634,7 +11905,7 @@ priv fn finalize_batch_stream_slot(
                 budget_exhausted: false,
                 unclosed_reasoning: false,
             }
-            append_stream_event_to_tx(mut srv.peers[idx].stream_opt[0], mut state.framer, stop_ev, mut srv.peers[idx].tx_buf)
+            append_stream_event_to_tx(mut srv.peers[idx].stream_opt[0], mut state.framer, stop_ev, [], [], mut srv.peers[idx].tx_buf)
         }
     }
 
@@ -11869,8 +12140,15 @@ priv fn try_admit_streaming_request_into_batch(
     if !parsed.stream || parsed.n > 1u32 || parsed.best_of > 1u32 {
         return false
     }
-    if parsed.logprobs || parsed.top_logprobs > 0u32 || parsed.completion_logprobs > 0u32 {
-        return false
+    let wants_logprobs = parsed.logprobs || parsed.top_logprobs > 0u32 || parsed.completion_logprobs > 0u32
+    let want_top_k = if parsed.top_logprobs > parsed.completion_logprobs { parsed.top_logprobs } else { parsed.completion_logprobs }
+    if wants_logprobs {
+        if req.path != "/v1/chat/completions" && req.path != "/v1/completions" {
+            return false
+        }
+        if !backend_supports_fused_decode_logprobs(state.config) {
+            return false
+        }
     }
     if parsed.simulate_empty_tool || parsed.simulate_no_tool {
         return false
@@ -11890,6 +12168,9 @@ priv fn try_admit_streaming_request_into_batch(
         }
     } else {
         false
+    }
+    if wants_logprobs && !use_live {
+        return false
     }
     // Never stream synthetic `"ok"` placeholders when engine is unavailable unless `--smoke` (`allow_stub_placeholders`)!
     if state.has_live_engine() && !use_live {
@@ -11977,7 +12258,7 @@ priv fn try_admit_streaming_request_into_batch(
 
     let syntax = resolve_server_reasoning_syntax_for_state(state, model)
     let resolved_stops = resolve_live_turn_stops(state, syntax, parsed.stop_sequences, model)
-    let eff_think = parsed.enable_thinking && parsed.reasoning_effort != .None
+    let eff_think = syntax != .Disabled && parsed.enable_thinking && parsed.reasoning_effort != .None
     let think_mode: ThinkingMode = if !eff_think { .Disabled } else if parsed.adaptive_thinking { .Adaptive } else { .Enabled }
     let raw_max_tokens: u32 = if parsed.adaptive_thinking && eff_think {
         let rem_ctx = if eff_ctx > prompt_tokens { eff_ctx - prompt_tokens } else { parsed.max_tokens }
@@ -12018,8 +12299,25 @@ priv fn try_admit_streaming_request_into_batch(
         parsed.cache_group,
         parsed.session_key,
     )
-    let kv_slot_id = idx.to_u32()
-    let kv_page_start = idx.to_u32() * 16u32
+    let kv_slot_id: u32 = 0u32
+    let cand_slot: u32 = 0u32
+    while cand_slot < srv.max_slots {
+        let in_use = false
+        let pi_s: u64 = 0u64
+        while pi_s < srv.peers.len() {
+            if !srv.peers[pi_s].stream_opt.is_empty() && srv.peers[pi_s].stream_opt[0].kv_slot_id == cand_slot {
+                in_use = true
+                break
+            }
+            pi_s += 1u64
+        }
+        if !in_use {
+            kv_slot_id = cand_slot
+            break
+        }
+        cand_slot += 1u32
+    }
+    let kv_page_start = kv_slot_id * 16u32
     let incoming_spec = bloodengine.runtime.BatchAdmitSpec {
         request_id: session_id,
         prompt_tokens: prompt_tokens,
@@ -12108,7 +12406,9 @@ priv fn try_admit_streaming_request_into_batch(
 
     let full_hist = prompt_ids.view_of().to_vec()
     let kv_init = prompt_ids.view_of().to_vec()
-    let prefer_logits = use_live && should_prefer_eval_logits(parsed)
+    let try_fused_lp = use_live && wants_logprobs && can_use_fused_decode_logprobs(parsed, want_top_k) && backend_supports_fused_decode_logprobs(state.config)
+    let prefer_logits = use_live && (if try_fused_lp { false } else { should_prefer_eval_logits(parsed) })
+    let init_comp_off: u64 = if req.path == "/v1/completions" && parsed.echo { parsed.prompt_text.len() } else { 0u64 }
     let p_seed = parsed.seed
     srv.peers[idx].stream_opt.clear()
     srv.peers[idx].stream_opt.push(BatchStreamRuntime {
@@ -12136,6 +12436,13 @@ priv fn try_admit_streaming_request_into_batch(
         decode_us: 0.0,
         use_live_engine: use_live,
         try_logits_hook: prefer_logits,
+        wants_logprobs: wants_logprobs,
+        want_top_k: want_top_k,
+        try_fused_logprobs: try_fused_lp,
+        logits_supported: false,
+        has_explicit_pfx_delta: cached_tokens > 0u32,
+        pending_lps: [],
+        comp_text_offset: init_comp_off,
         last_tok: -1i32,
         has_first_tok: false,
         emitted_tokens: 0u32,
@@ -12193,8 +12500,9 @@ priv fn sample_batch_slot_from_logits(
     state: HttpServerState,
     logits: [f32],
     mut rt: BatchStreamRuntime,
-) -> i32 {
-    let (chosen, _, _) = sample_from_live_logits_step(
+) -> (i32, Option<LiveEmittedTokenLogprob>) {
+    let want_k = if rt.wants_logprobs { rt.want_top_k } else { 0u32 }
+    let (chosen, _, lp_entry) = sample_from_live_logits_step(
         state,
         logits,
         rt.parsed,
@@ -12204,9 +12512,9 @@ priv fn sample_batch_slot_from_logits(
         rt.resolved_stops.eos_token_ids,
         mut rt.fsm_opt,
         mut rt.rng,
-        0u32,
+        want_k,
     )
-    chosen
+    (chosen, lp_entry)
 }
 
 priv fn engine_places(cfg: HttpServerConfig) -> u32 {
@@ -12215,9 +12523,13 @@ priv fn engine_places(cfg: HttpServerConfig) -> u32 {
     if eng < cap { eng } else { cap }
 }
 
-/// Requests that can start a reply. Health, model lists, CORS checks and admin calls never wait.
+/// Requests that can start a reply. Health, model lists, CORS checks, tokenize, and admin calls never wait.
 priv fn needs_chat_place(req: HttpRequest) -> bool {
-    req.method == .Post && !req.path.starts_with("/admin/")
+    req.method == .Post
+        && !req.path.starts_with("/admin/")
+        && req.path != "/tokenize"
+        && req.path != "/detokenize"
+        && req.path != "/apply-template"
 }
 
 /// Ticket of the request that has waited longest for a chat place, `0` when none waits.
@@ -12249,7 +12561,11 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
         let phase = srv.peers[i].phase
         match phase {
             .ReadingRequest => {
-                let full = srv.scheduler.active_count() >= engine_places(state.config)
+                let eff_places = {
+                    let ep = engine_places(state.config)
+                    if srv.max_slots < ep { srv.max_slots } else { ep }
+                }
+                let full = srv.scheduler.active_count() >= eff_places
                 let waiting = srv.peers[i].wait_ticket > 0u64
                 if waiting && srv.peers[i].rx_buf.len() > 65536u64 {
                     // Requests sent on ahead stay in the socket until the waiting one has had its turn.
@@ -12465,35 +12781,146 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
         let _ = srv.scheduler.plan_next_step_aligned(25.0, 16000.0)
     }
 
-    // 2A. Aligned chunked prefill phase
+    // 2A. Aligned chunked prefill phase (with full-prompt SSD LCP probe before chunking + fused logprobs!)
     let prefill_budget = bloodengine.runtime.snap_canonical_prefill_boundary(srv.scheduler.prefill_chunk_size)
     let rem_budget = prefill_budget
+    let pfx_enabled = state.config.prefix_cache_mode != "off"
     for pidx in prefill_peers {
         if rem_budget == 0u32 || pidx >= srv.peers.len() || srv.peers[pidx].stream_opt.is_empty() {
             continue
         }
         let comp = srv.peers[pidx].stream_opt[0].prefill_cursor
         let ptok = srv.peers[pidx].stream_opt[0].prompt_tokens
-        let cut = bloodengine.runtime.plan_batch_aligned_prefill_cut(
-            comp,
-            ptok,
-            srv.scheduler.prefill_chunk_size,
-            live_decodes,
-            25.0,
-            16000.0,
-        )
-        if cut.chunk_tokens == 0u32 || cut.chunk_tokens > rem_budget {
-            continue
-        }
-        rem_budget -= cut.chunk_tokens
-        work += 1u32
         let use_live = srv.peers[pidx].stream_opt[0].use_live_engine
         let sess_id = srv.peers[pidx].stream_opt[0].session_id
         let rid = srv.peers[pidx].stream_opt[0].request_id
-        // Pass cumulative prefix `[0..cut.end_pos]` into `.Prefill` so chunk 1+ matches `lcp == cut.start_pos`
-        // and appends ONLY `[cut.start_pos..cut.end_pos]` without wiping prior chunks' KV cache!
-        let chunk_ids = srv.peers[pidx].stream_opt[0].prompt_ids.slice(0u64, cut.end_pos.to_u64())
+        let try_fused_lp = use_live && srv.peers[pidx].stream_opt[0].try_fused_logprobs
+        let split_tail_fused = try_fused_lp && ptok >= 2u32 && comp + 1u32 <= ptok
+        let target_end = if split_tail_fused { ptok - 1u32 } else { ptok }
         let emitted_first = false
+
+        if split_tail_fused && comp >= target_end {
+            // Exact-replay prefix hit (`comp == ptok - 1`): skip `.Prefill` and emit first token via fused logprobs!
+            work += 1u32
+            let seed_t = srv.peers[pidx].stream_opt[0].prompt_ids[ptok.to_u64() - 1u64]
+            let fdec0 = match on_engine(.Decode {
+                engine_handle: state.engine_handle,
+                session_id: sess_id,
+                req: LiveDecodeStepRequest {
+                    last_token: seed_t,
+                    temperature: srv.peers[pidx].stream_opt[0].parsed.temperature,
+                    top_p: srv.peers[pidx].stream_opt[0].parsed.top_p,
+                    top_k: srv.peers[pidx].stream_opt[0].parsed.top_k,
+                    rng_seed: srv.peers[pidx].stream_opt[0].parsed.seed,
+                    max_out_tokens: 1u32,
+                    repetition_penalty: srv.peers[pidx].stream_opt[0].parsed.repetition_penalty.to_f32(),
+                    frequency_penalty: srv.peers[pidx].stream_opt[0].parsed.frequency_penalty.to_f32(),
+                    presence_penalty: srv.peers[pidx].stream_opt[0].parsed.presence_penalty.to_f32(),
+                    response_format_kind: srv.peers[pidx].stream_opt[0].parsed.response_format_kind,
+                    min_p: srv.peers[pidx].stream_opt[0].parsed.validated_sampling.min_p.to_f32(),
+                    want_logprobs: true,
+                    top_logprobs_k: srv.peers[pidx].stream_opt[0].want_top_k,
+                },
+            }) {
+                .Decode { res } => res,
+                _ => LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() },
+            }
+            if fdec0.ok && fdec0.has_fused_logprobs && !fdec0.tokens.is_empty() {
+                srv.peers[pidx].stream_opt[0].logits_supported = true
+                srv.peers[pidx].stream_opt[0].has_explicit_pfx_delta = false
+                srv.peers[pidx].stream_opt[0].decode_us = srv.peers[pidx].stream_opt[0].decode_us + fdec0.stats.ttft_or_step_us
+                let chosen0 = fdec0.tokens[0]
+                let lp0 = build_fused_emitted_logprob(state, chosen0, fdec0.chosen_logprob, fdec0.top_logprobs, srv.peers[pidx].stream_opt[0].want_top_k)
+                srv.peers[pidx].stream_opt[0].has_first_tok = true
+                srv.peers[pidx].stream_opt[0].prefill_cursor = ptok
+                emitted_first = feed_batch_slot_token(mut state, mut srv.peers[pidx].stream_opt[0], chosen0, .Some(lp0), mut srv.peers[pidx].tx_buf)
+            } else {
+                // Fall back to prefill final token + EvalLogits
+                srv.peers[pidx].stream_opt[0].try_fused_logprobs = false
+                srv.peers[pidx].stream_opt[0].try_logits_hook = true
+                let delta1: Vec<i32> = [seed_t]
+                let pf1 = match on_engine(.Prefill {
+                    engine_handle: state.engine_handle,
+                    session_id: sess_id,
+                    prompt_ids: delta1,
+                }) {
+                    .Prefill { res } => res,
+                    _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
+                }
+                if !pf1.ok {
+                    srv.peers[pidx].stream_opt[0].stopped_early = true
+                    srv.peers[pidx].stream_opt[0].prefill_or_decode_failed = true
+                    finalize_batch_stream_slot(mut srv, pidx, mut state, on_engine)
+                    continue
+                }
+                let first_tok = pf1.first_token
+                let first_lp: Option<LiveEmittedTokenLogprob> = .None
+                let vcap: u32 = resolve_eval_logits_vocab_cap(state)
+                match on_engine(.EvalLogits {
+                    engine_handle: state.engine_handle,
+                    session_id: sess_id,
+                    token_id: seed_t,
+                    vocab_cap: vcap,
+                }) {
+                    .Logits { res } if res.supported && res.ok && !res.logits.is_empty() => {
+                        srv.peers[pidx].stream_opt[0].logits_supported = true
+                        let (ct, lp_o) = sample_batch_slot_from_logits(state, res.logits, mut srv.peers[pidx].stream_opt[0])
+                        first_tok = ct
+                        first_lp = lp_o
+                    },
+                    _ => { srv.peers[pidx].stream_opt[0].try_logits_hook = false },
+                }
+                srv.peers[pidx].stream_opt[0].has_explicit_pfx_delta = false
+                srv.peers[pidx].stream_opt[0].has_first_tok = true
+                srv.peers[pidx].stream_opt[0].prefill_cursor = ptok
+                emitted_first = feed_batch_slot_token(mut state, mut srv.peers[pidx].stream_opt[0], first_tok, first_lp, mut srv.peers[pidx].tx_buf)
+            }
+            if emitted_first {
+                let _ = srv.scheduler.advance_decode(rid, 1u32)
+            }
+            if srv.peers[pidx].stream_opt[0].stopped_early
+                || srv.peers[pidx].stream_opt[0].emitted_tokens >= srv.peers[pidx].stream_opt[0].eff_max_tokens
+            {
+                finalize_batch_stream_slot(mut srv, pidx, mut state, on_engine)
+            }
+            continue
+        }
+
+        let explicit_delta = srv.peers[pidx].stream_opt[0].has_explicit_pfx_delta
+        let full_probe_solo = !explicit_delta
+            && use_live
+            && comp == 0u32
+            && pfx_enabled
+            && !srv.peers[pidx].stream_opt[0].parsed.bypass_cache_read
+            && live_decodes == 0u32
+            && target_end > srv.scheduler.prefill_chunk_size
+        let cut_end = target_end
+        let is_final_tail = true
+        let chunk_ids: Vec<i32> = if explicit_delta {
+            srv.peers[pidx].stream_opt[0].has_explicit_pfx_delta = false
+            srv.peers[pidx].stream_opt[0].prompt_ids.slice(comp.to_u64(), target_end.to_u64())
+        } else if full_probe_solo {
+            srv.peers[pidx].stream_opt[0].prompt_ids.slice(0u64, target_end.to_u64())
+        } else {
+            let cut = bloodengine.runtime.plan_batch_aligned_prefill_cut(
+                comp,
+                target_end,
+                srv.scheduler.prefill_chunk_size,
+                live_decodes,
+                25.0,
+                16000.0,
+            )
+            if cut.chunk_tokens == 0u32 || cut.chunk_tokens > rem_budget {
+                continue
+            }
+            rem_budget -= cut.chunk_tokens
+            cut_end = cut.end_pos
+            is_final_tail = cut.is_final_tail
+            // Pass cumulative prefix `[0..cut_end]` into `.Prefill` so chunk 1+ matches `lcp == cut.start_pos`
+            // and appends ONLY `[cut.start_pos..cut_end]` without wiping prior chunks' KV cache!
+            srv.peers[pidx].stream_opt[0].prompt_ids.slice(0u64, cut_end.to_u64())
+        }
+        work += 1u32
 
         if use_live {
             let pf = match on_engine(.Prefill {
@@ -12510,13 +12937,84 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 finalize_batch_stream_slot(mut srv, pidx, mut state, on_engine)
                 continue
             }
+            if srv.peers[pidx].stream_opt[0].cached_tokens == 0u32 && pf.stats.prefix_hit_tokens > 0u32 && ptok >= 2u32 {
+                srv.peers[pidx].stream_opt[0].cached_tokens = if pf.stats.prefix_hit_tokens < ptok {
+                    pf.stats.prefix_hit_tokens
+                } else {
+                    ptok - 1u32
+                }
+                state.prefix_cache_hits += 1u64
+                if state.prefix_cache_misses > 0u64 {
+                    state.prefix_cache_misses -= 1u64
+                }
+            }
             srv.peers[pidx].stream_opt[0].prefill_us = srv.peers[pidx].stream_opt[0].prefill_us + pf.stats.ttft_or_step_us
             if pf.stats.kv_bytes_resident > 0u64 {
                 srv.peers[pidx].stream_opt[0].kv_bytes = pf.stats.kv_bytes_resident
             }
-            if cut.is_final_tail {
+            if is_final_tail {
                 let first_tok = pf.first_token
-                if srv.peers[pidx].stream_opt[0].try_logits_hook && srv.peers[pidx].stream_opt[0].eff_max_tokens > 0u32 {
+                let first_lp: Option<LiveEmittedTokenLogprob> = .None
+                let got_fused_first = false
+                if split_tail_fused && srv.peers[pidx].stream_opt[0].eff_max_tokens > 0u32 {
+                    let seed_t = srv.peers[pidx].stream_opt[0].prompt_ids[ptok.to_u64() - 1u64]
+                    let fdec0 = match on_engine(.Decode {
+                        engine_handle: state.engine_handle,
+                        session_id: sess_id,
+                        req: LiveDecodeStepRequest {
+                            last_token: seed_t,
+                            temperature: srv.peers[pidx].stream_opt[0].parsed.temperature,
+                            top_p: srv.peers[pidx].stream_opt[0].parsed.top_p,
+                            top_k: srv.peers[pidx].stream_opt[0].parsed.top_k,
+                            rng_seed: srv.peers[pidx].stream_opt[0].parsed.seed,
+                            max_out_tokens: 1u32,
+                            repetition_penalty: srv.peers[pidx].stream_opt[0].parsed.repetition_penalty.to_f32(),
+                            frequency_penalty: srv.peers[pidx].stream_opt[0].parsed.frequency_penalty.to_f32(),
+                            presence_penalty: srv.peers[pidx].stream_opt[0].parsed.presence_penalty.to_f32(),
+                            response_format_kind: srv.peers[pidx].stream_opt[0].parsed.response_format_kind,
+                            min_p: srv.peers[pidx].stream_opt[0].parsed.validated_sampling.min_p.to_f32(),
+                            want_logprobs: true,
+                            top_logprobs_k: srv.peers[pidx].stream_opt[0].want_top_k,
+                        },
+                    }) {
+                        .Decode { res } => res,
+                        _ => LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() },
+                    }
+                    if fdec0.ok && fdec0.has_fused_logprobs && !fdec0.tokens.is_empty() {
+                        got_fused_first = true
+                        srv.peers[pidx].stream_opt[0].logits_supported = true
+                        srv.peers[pidx].stream_opt[0].try_logits_hook = false
+                        srv.peers[pidx].stream_opt[0].decode_us = srv.peers[pidx].stream_opt[0].decode_us + fdec0.stats.ttft_or_step_us
+                        first_tok = fdec0.tokens[0]
+                        first_lp = .Some(build_fused_emitted_logprob(
+                            state,
+                            first_tok,
+                            fdec0.chosen_logprob,
+                            fdec0.top_logprobs,
+                            srv.peers[pidx].stream_opt[0].want_top_k,
+                        ))
+                    } else {
+                        srv.peers[pidx].stream_opt[0].try_fused_logprobs = false
+                        srv.peers[pidx].stream_opt[0].try_logits_hook = true
+                        let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: sess_id })
+                        let pf_full = match on_engine(.Prefill {
+                            engine_handle: state.engine_handle,
+                            session_id: sess_id,
+                            prompt_ids: srv.peers[pidx].stream_opt[0].prompt_ids.view_of().to_vec(),
+                        }) {
+                            .Prefill { res } => res,
+                            _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
+                        }
+                        if !pf_full.ok {
+                            srv.peers[pidx].stream_opt[0].stopped_early = true
+                            srv.peers[pidx].stream_opt[0].prefill_or_decode_failed = true
+                            finalize_batch_stream_slot(mut srv, pidx, mut state, on_engine)
+                            continue
+                        }
+                        first_tok = pf_full.first_token
+                    }
+                }
+                if !got_fused_first && srv.peers[pidx].stream_opt[0].try_logits_hook && srv.peers[pidx].stream_opt[0].eff_max_tokens > 0u32 {
                     let seed_t = srv.peers[pidx].stream_opt[0].prompt_ids[srv.peers[pidx].stream_opt[0].prompt_ids.len() - 1u64]
                     let vcap: u32 = resolve_eval_logits_vocab_cap(state)
                     match on_engine(.EvalLogits {
@@ -12526,7 +13024,10 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                         vocab_cap: vcap,
                     }) {
                         .Logits { res } if res.supported && res.ok && !res.logits.is_empty() => {
-                            first_tok = sample_batch_slot_from_logits(state, res.logits, mut srv.peers[pidx].stream_opt[0])
+                            srv.peers[pidx].stream_opt[0].logits_supported = true
+                            let (ct, lp_o) = sample_batch_slot_from_logits(state, res.logits, mut srv.peers[pidx].stream_opt[0])
+                            first_tok = ct
+                            first_lp = lp_o
                         },
                         .Logits { res } if res.supported && !res.ok => {
                             srv.peers[pidx].stream_opt[0].stopped_early = true
@@ -12540,13 +13041,13 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                     }
                 }
                 srv.peers[pidx].stream_opt[0].has_first_tok = true
-                emitted_first = feed_batch_slot_token(mut state, mut srv.peers[pidx].stream_opt[0], first_tok, mut srv.peers[pidx].tx_buf)
+                emitted_first = feed_batch_slot_token(mut state, mut srv.peers[pidx].stream_opt[0], first_tok, first_lp, mut srv.peers[pidx].tx_buf)
             }
-        } else if cut.is_final_tail {
+        } else if is_final_tail {
             srv.peers[pidx].stream_opt[0].has_first_tok = true
         }
 
-        srv.peers[pidx].stream_opt[0].prefill_cursor = cut.end_pos
+        srv.peers[pidx].stream_opt[0].prefill_cursor = if is_final_tail { ptok } else { cut_end }
         if emitted_first {
             let _ = srv.scheduler.advance_decode(rid, 1u32)
         }
@@ -12575,7 +13076,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
         for didx in decode_peers {
             if didx < srv.peers.len() && !srv.peers[didx].stream_opt.is_empty() {
                 let rt = srv.peers[didx].stream_opt[0]
-                if rt.use_live_engine && rt.has_first_tok && !rt.stopped_early && rt.emitted_tokens < rt.eff_max_tokens {
+                if rt.use_live_engine && rt.has_first_tok && !rt.stopped_early && rt.emitted_tokens < rt.eff_max_tokens && !rt.wants_logprobs {
                     let greedy = rt.parsed.temperature <= 0.0 || rt.parsed.top_k == 1u32
                     if !rt.try_logits_hook && greedy {
                         greedy_live_indices.push(didx)
@@ -12655,15 +13156,65 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 srv.peers[didx].stream_opt[0].kv_tokens.push(step_in)
                 let tok_id = batched_out_tokens[b_cursor]
                 b_cursor += 1u64
-                if feed_batch_slot_token(mut state, mut srv.peers[didx].stream_opt[0], tok_id, mut srv.peers[didx].tx_buf) {
+                if feed_batch_slot_token(mut state, mut srv.peers[didx].stream_opt[0], tok_id, .None, mut srv.peers[didx].tx_buf) {
                     emitted_this_tick = 1u32
                 }
                 srv.peers[didx].stream_opt[0].step_idx += 1u64
             } else if rt_live {
                 let step_toks: Vec<i32> = []
+                let step_lps: Vec<Option<LiveEmittedTokenLogprob>> = []
                 let did_logits = false
                 let step_in = srv.peers[didx].stream_opt[0].last_tok
-                if srv.peers[didx].stream_opt[0].try_logits_hook {
+                if srv.peers[didx].stream_opt[0].try_fused_logprobs {
+                    let st_i = srv.peers[didx].stream_opt[0].step_idx
+                    let fdec = match on_engine(.Decode {
+                        engine_handle: state.engine_handle,
+                        session_id: sess_id,
+                        req: LiveDecodeStepRequest {
+                            last_token: step_in,
+                            temperature: srv.peers[didx].stream_opt[0].parsed.temperature,
+                            top_p: srv.peers[didx].stream_opt[0].parsed.top_p,
+                            top_k: srv.peers[didx].stream_opt[0].parsed.top_k,
+                            rng_seed: srv.peers[didx].stream_opt[0].parsed.seed + st_i + 1u64,
+                            max_out_tokens: 1u32,
+                            repetition_penalty: srv.peers[didx].stream_opt[0].parsed.repetition_penalty.to_f32(),
+                            frequency_penalty: srv.peers[didx].stream_opt[0].parsed.frequency_penalty.to_f32(),
+                            presence_penalty: srv.peers[didx].stream_opt[0].parsed.presence_penalty.to_f32(),
+                            response_format_kind: srv.peers[didx].stream_opt[0].parsed.response_format_kind,
+                            min_p: srv.peers[didx].stream_opt[0].parsed.validated_sampling.min_p.to_f32(),
+                            want_logprobs: true,
+                            top_logprobs_k: srv.peers[didx].stream_opt[0].want_top_k,
+                        },
+                    }) {
+                        .Decode { res } => res,
+                        _ => LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() },
+                    }
+                    if fdec.ok && fdec.has_fused_logprobs && !fdec.tokens.is_empty() {
+                        did_logits = true
+                        srv.peers[didx].stream_opt[0].logits_supported = true
+                        srv.peers[didx].stream_opt[0].kv_tokens.push(step_in)
+                        srv.peers[didx].stream_opt[0].decode_us = srv.peers[didx].stream_opt[0].decode_us + fdec.stats.ttft_or_step_us
+                        let chosen = fdec.tokens[0]
+                        if chosen >= 0i32 {
+                            step_toks.push(chosen)
+                            step_lps.push(.Some(build_fused_emitted_logprob(
+                                state,
+                                chosen,
+                                fdec.chosen_logprob,
+                                fdec.top_logprobs,
+                                srv.peers[didx].stream_opt[0].want_top_k,
+                            )))
+                        }
+                    } else if !fdec.ok && fdec.stats.status_code != -10i32 && fdec.stats.status_code != 0i32 {
+                        did_logits = true
+                        srv.peers[didx].stream_opt[0].stopped_early = true
+                        srv.peers[didx].stream_opt[0].prefill_or_decode_failed = true
+                    } else {
+                        srv.peers[didx].stream_opt[0].try_fused_logprobs = false
+                        srv.peers[didx].stream_opt[0].try_logits_hook = true
+                    }
+                }
+                if !did_logits && srv.peers[didx].stream_opt[0].try_logits_hook {
                     let vcap: u32 = resolve_eval_logits_vocab_cap(state)
                     match on_engine(.EvalLogits {
                         engine_handle: state.engine_handle,
@@ -12673,9 +13224,13 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                     }) {
                         .Logits { res } if res.supported && res.ok && !res.logits.is_empty() => {
                             did_logits = true
+                            srv.peers[didx].stream_opt[0].logits_supported = true
                             srv.peers[didx].stream_opt[0].kv_tokens.push(step_in)
-                            let chosen = sample_batch_slot_from_logits(state, res.logits, mut srv.peers[didx].stream_opt[0])
-                            if chosen >= 0i32 { step_toks.push(chosen) }
+                            let (chosen, lp_o) = sample_batch_slot_from_logits(state, res.logits, mut srv.peers[didx].stream_opt[0])
+                            if chosen >= 0i32 {
+                                step_toks.push(chosen)
+                                step_lps.push(lp_o)
+                            }
                         },
                         .Logits { res } if res.supported && !res.ok => {
                             did_logits = true
@@ -12723,12 +13278,26 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                             kvi += 1u64
                         }
                         srv.peers[didx].stream_opt[0].decode_us = srv.peers[didx].stream_opt[0].decode_us + dec.stats.ttft_or_step_us
-                        for dt in dec.tokens { step_toks.push(dt) }
+                        for dt in dec.tokens {
+                            step_toks.push(dt)
+                            step_lps.push(.None)
+                        }
                     }
                 }
                 srv.peers[didx].stream_opt[0].step_idx += 1u64
-                for tok_id in step_toks {
-                    if feed_batch_slot_token(mut state, mut srv.peers[didx].stream_opt[0], tok_id, mut srv.peers[didx].tx_buf) {
+                let sti: u64 = 0u64
+                while sti < step_toks.len() {
+                    let tok_id = step_toks[sti]
+                    let lp_o: Option<LiveEmittedTokenLogprob> = if sti < step_lps.len() {
+                        match step_lps[sti] {
+                            .Some(e) => .Some(clone_emitted_logprob(e)),
+                            .None => .None,
+                        }
+                    } else {
+                        .None
+                    }
+                    sti += 1u64
+                    if feed_batch_slot_token(mut state, mut srv.peers[didx].stream_opt[0], tok_id, lp_o, mut srv.peers[didx].tx_buf) {
                         emitted_this_tick += 1u32
                     }
                     if srv.peers[didx].stream_opt[0].stopped_early
@@ -12756,7 +13325,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                     srv.peers[didx].stream_opt[0].emitted_tokens += 1u32
                     emitted_this_tick = 1u32
                     let ev = sanitize_post_parse_turn_event(srv.peers[didx].stream_opt[0].pipe.feed(piece))
-                    append_stream_event_to_tx(mut srv.peers[didx].stream_opt[0], mut state.framer, ev, mut srv.peers[didx].tx_buf)
+                    append_stream_event_to_tx(mut srv.peers[didx].stream_opt[0], mut state.framer, ev, [], [], mut srv.peers[didx].tx_buf)
                     if srv.peers[didx].stream_opt[0].mock_step >= mock_lim {
                         srv.peers[didx].stream_opt[0].stopped_early = true
                     }

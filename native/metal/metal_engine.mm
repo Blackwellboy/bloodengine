@@ -14793,8 +14793,23 @@ kernel void be_m5_nax_bf16_coop(
             uint32_t g_sh_inter  = (uint32_t)gu64[arch + ".expert_shared_feed_forward_length"];
             uint32_t g_gate_fn   = (uint32_t)gu64[arch + ".expert_gating_func"];
             if (gf64.count(arch + ".expert_weights_scale")) routed_scaling_factor = (float)gf64[arch + ".expert_weights_scale"];
-            if (gu64.count(arch + ".expert_weights_norm")) moe_norm_topk = (gu64[arch + ".expert_weights_norm"] != 0u);
-            else if (arch == "olmoe") moe_norm_topk = false;
+            bool g_has_exp_bias = false;
+            for (uint32_t li = 0u; li < L; ++li) {
+                const std::string lp = "blk." + std::to_string(li);
+                if (ts.count(lp + ".exp_probs_b.bias") || ts.count(lp + ".ffn_gate_inp.bias")) {
+                    g_has_exp_bias = true;
+                    break;
+                }
+            }
+            if (gu64.count(arch + ".expert_weights_norm")) {
+                moe_norm_topk = (gu64[arch + ".expert_weights_norm"] != 0u);
+            } else if (arch == "olmoe") {
+                moe_norm_topk = false;
+            } else if (arch == "deepseek2") {
+                /* Match HF DeepseekV2Config.norm_topk_prob=False default for softmax V2/V2-Lite;
+                 * sigmoid/noaux_tc models (DeepSeek-V3/R1/GLM-4.7-Flash) set g_gate_fn==2 or exp_probs_b.bias. */
+                moe_norm_topk = (g_gate_fn == 2u) || g_has_exp_bias;
+            }
             uint32_t g_sc_k = gu64[arch + ".shortconv.l_cache"] ? (uint32_t)gu64[arch + ".shortconv.l_cache"] : 3u;
             swa_win = (uint32_t)gu64[arch + ".attention.sliding_window"];
             rope_dim = gu64[arch + ".rope.dimension_count"] ? (uint32_t)gu64[arch + ".rope.dimension_count"] : HD;
@@ -29644,6 +29659,7 @@ kernel void be_m5_qmm_nax_64x64(
         } scache_guard{ &mflash_recycler, &mflash_async, &scache, &has_mflash_recycler, &has_mflash_async, &has_scache };
         if (use_ram_cache) ram_cache.init(ram_cache_mb);
         g_mtl_cache_purge_hook = [&]() { ram_cache.purge_all(); };
+        uint64_t rslab_budget_cap = 0ULL;
         if (want_ssd_cache) {
             (void)mkdir(ssd_cache_dir.c_str(), 0755);
             uint64_t b_bytes = (uint64_t)ssd_cache_mb << 20;
@@ -29653,10 +29669,14 @@ kernel void be_m5_qmm_nax_64x64(
                     has_mflash_async = true;
                     (void)mflash_async.set_default_ssd_flags(ssd_put_flags);
                 }
-                if (getenv("BE_SSD_NO_RECYCLER") == nullptr || atoi(getenv("BE_SSD_NO_RECYCLER")) == 0) {
+                if ((getenv("BE_SSD_NO_RECYCLER") == nullptr || atoi(getenv("BE_SSD_NO_RECYCLER")) == 0) &&
+                    b_bytes >= (64ULL << 20)) {
                     std::string rdir = ssd_cache_dir + "/rslabs";
-                    if (mflash_recycler.init(rdir.c_str(), 16u, 65536ULL, direct_io, 4u) == 0) {
+                    rslab_budget_cap = b_bytes / 4u;
+                    const uint32_t r_ring = (b_bytes >= (512ULL << 20)) ? 8u : 4u;
+                    if (mflash_recycler.init(rdir.c_str(), r_ring, 65536ULL, direct_io, 4u) == 0) {
                         has_mflash_recycler = true;
+                        scache.external_rslabs_pinned = 1;
                     }
                 }
             }
@@ -30354,15 +30374,30 @@ kernel void be_m5_qmm_nax_64x64(
             auto tl0 = std::chrono::steady_clock::now();
             const BeMetalRamPfxEntry* ram_e = use_ram_cache ? ram_cache.find_lcp(eff_tag, seq.data(), seq.size()) : nullptr;
             uint32_t ram_k = ram_e ? (uint32_t)ram_e->tokens.size() : 0u;
+            const BeMetalRamPfxEntry* ram_exact = nullptr;
+            if (!has_recurrent_pfx && use_ram_cache && ram_k + 1u < seq.size()) {
+                uint64_t elo = 0, ehi = 0;
+                be_ssd_hash_tokens_128(seq.data(), seq.size(), eff_tag, &elo, &ehi);
+                const BeMetalRamPfxEntry* ex = ram_cache.find_exact(elo ^ ehi, eff_tag, elo, ehi, (uint32_t)seq.size());
+                if (ex && ex->tokens.size() == seq.size() &&
+                    memcmp(ex->tokens.data(), seq.data(), seq.size() * sizeof(int32_t)) == 0) {
+                    ram_exact = ex;
+                    ram_k = (uint32_t)(seq.size() - 1u);
+                }
+            }
 
-            /* Check L2 F_NOCACHE SSD for any strictly longer verified prefix hit (O(1) RAM hash probes, 0 wasted reads!) */
+            /* Check L2 F_NOCACHE SSD for any strictly longer verified prefix hit (O(1) RAM hash probes, 0 wasted reads!).
+             * For pure-KV attention models (!has_recurrent_pfx), also match exact-length slabs (token_count == seq.size())
+             * and return out_hit = seq.size() - 1 so only the final 1 token prefills (0-ULP exact!). */
             if (has_scache && scache.slots) {
+                const uint32_t max_ck = (!has_recurrent_pfx) ? (uint32_t)seq.size() : (uint32_t)(seq.size() - 1u);
                 std::vector<uint32_t> cand_lens;
                 cand_lens.reserve(32);
                 for (uint32_t si = 0u; si < scache.max_slots; ++si) {
                     const auto& sm = scache.slots[si];
-                    if (sm.active && sm.model_tag == eff_tag && sm.token_count > ram_k && sm.token_count < seq.size()) {
-                        cand_lens.push_back(sm.token_count);
+                    if (sm.active && sm.model_tag == eff_tag && sm.token_count > 0u && sm.token_count <= max_ck) {
+                        const uint32_t eff_ck = (sm.token_count == seq.size()) ? (uint32_t)(seq.size() - 1u) : sm.token_count;
+                        if (eff_ck > ram_k) cand_lens.push_back(sm.token_count);
                     }
                 }
                 if (!cand_lens.empty()) {
@@ -30413,12 +30448,14 @@ kernel void be_m5_qmm_nax_64x64(
                             }
                             if (blocks_ok) {
                                 apply_prefix_bag(bag);
+                                const bool is_exact_trim = (ck == seq.size());
+                                const uint32_t eff_hit = is_exact_trim ? (ck - 1u) : ck;
                                 if (use_ram_cache) {
                                     save_ram_slabbed(k_hash, eff_tag, lo, hi, seq.data(), ck);
                                 }
-                                bool d_ok = try_restore_drafter(ck, k_hash, lo, hi, true);
+                                bool d_ok = is_exact_trim ? false : try_restore_drafter(ck, k_hash, lo, hi, true);
                                 if (out_df_restored) *out_df_restored = d_ok;
-                                out_hit = ck;
+                                out_hit = eff_hit;
                                 out_tier = "SSD";
                                 out_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
                                 return;
@@ -30427,7 +30464,13 @@ kernel void be_m5_qmm_nax_64x64(
                     }
                 }
             }
-            if (ram_e && ram_k > 0u) {
+            if (ram_exact) {
+                restore_ram_entry((uint32_t)seq.size(), *ram_exact);
+                if (out_df_restored) *out_df_restored = false;
+                out_hit = (uint32_t)(seq.size() - 1u);
+                out_tier = "RAM";
+                out_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
+            } else if (ram_e && ram_k > 0u) {
                 restore_ram_entry(ram_k, *ram_e);
                 bool d_ok = try_restore_drafter(ram_k, ram_e->key_hash, ram_e->tok_lo, ram_e->tok_hi, has_scache);
                 if (out_df_restored) *out_df_restored = d_ok;
@@ -30483,13 +30526,17 @@ kernel void be_m5_qmm_nax_64x64(
                     req.n_tail_iovs          = tail_iovs.size();
                     req.ssd_flags            = ssd_put_flags;
                     ssd_saved = (mflash_async.enqueue_turn_flush(req) != 0ULL);
-                    if (has_mflash_recycler && !tail_iovs.empty()) {
-                        BeMFlashRecyclerPutReq rpreq{};
-                        rpreq.key_hash = k_hash; rpreq.parent_hash = parent_h; rpreq.model_tag = eff_tag;
-                        rpreq.token_hash_lo = lo; rpreq.token_hash_hi = hi; rpreq.token_count = n_tok;
-                        rpreq.pinned = 0u; rpreq.ssd_flags = ssd_put_flags;
-                        rpreq.iovs = tail_iovs.data(); rpreq.n_iovs = tail_iovs.size();
-                        (void)mflash_recycler.enqueue_put_slab_iov(rpreq);
+                    if (has_mflash_recycler && !tail_iovs.empty() && rslab_budget_cap > 0ULL) {
+                        const uint64_t est_tail = be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + tail_pay_bytes);
+                        be_ssd_refresh_external_bytes(&scache);
+                        if (scache.external_bytes + est_tail <= rslab_budget_cap) {
+                            BeMFlashRecyclerPutReq rpreq{};
+                            rpreq.key_hash = k_hash; rpreq.parent_hash = parent_h; rpreq.model_tag = eff_tag;
+                            rpreq.token_hash_lo = lo; rpreq.token_hash_hi = hi; rpreq.token_count = n_tok;
+                            rpreq.pinned = 0u; rpreq.ssd_flags = ssd_put_flags;
+                            rpreq.iovs = tail_iovs.data(); rpreq.n_iovs = tail_iovs.size();
+                            (void)mflash_recycler.enqueue_put_slab_iov(rpreq);
+                        }
                     }
                 }
             } else if (has_scache) {
@@ -30510,13 +30557,18 @@ kernel void be_m5_qmm_nax_64x64(
                 for (const auto& v : tail_iovs) tail_pay_bytes += v.len;
                 if (!tail_iovs.empty()) {
                     ssd_saved = (be_ssd_cache_put_iov_flags(&scache, k_hash, parent_h, n_tok, eff_tag, lo, hi, tail_iovs.data(), tail_iovs.size(), 0u, ssd_put_flags) == 0);
-                    if (has_mflash_recycler) {
-                        BeMFlashRecyclerPutReq rpreq{};
-                        rpreq.key_hash = k_hash; rpreq.parent_hash = parent_h; rpreq.model_tag = eff_tag;
-                        rpreq.token_hash_lo = lo; rpreq.token_hash_hi = hi; rpreq.token_count = n_tok;
-                        rpreq.pinned = 0u; rpreq.ssd_flags = ssd_put_flags;
-                        rpreq.iovs = tail_iovs.data(); rpreq.n_iovs = tail_iovs.size();
-                        (void)mflash_recycler.put_slab_iov(rpreq);
+                    if (has_mflash_recycler && rslab_budget_cap > 0ULL) {
+                        const uint64_t est_tail = be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + tail_pay_bytes);
+                        be_ssd_refresh_external_bytes(&scache);
+                        if (scache.external_bytes + est_tail <= rslab_budget_cap) {
+                            BeMFlashRecyclerPutReq rpreq{};
+                            rpreq.key_hash = k_hash; rpreq.parent_hash = parent_h; rpreq.model_tag = eff_tag;
+                            rpreq.token_hash_lo = lo; rpreq.token_hash_hi = hi; rpreq.token_count = n_tok;
+                            rpreq.pinned = 0u; rpreq.ssd_flags = ssd_put_flags;
+                            rpreq.iovs = tail_iovs.data(); rpreq.n_iovs = tail_iovs.size();
+                            (void)mflash_recycler.put_slab_iov(rpreq);
+                            (void)be_ssd_cache_enforce_quota(&scache, 0ULL, 0);
+                        }
                     }
                     if (has_recurrent_pfx) {
                         uint32_t thin_cap = (uint32_t)hybrid_thin_plan.max_checkpoints;
@@ -31090,7 +31142,10 @@ kernel void be_m5_qmm_nax_64x64(
                                             if (use_dsp_s) { if (need_df) dspark_commit_taps(ch); else dspark.kv_len += ch; }
                                             v2_sess_pos += ch; cur += ch; rem -= ch;
                                         }
-                                        if (v2_save_pos == 0u && v2_sess_pos > 0u) v2_stage_prompt_snapshot(v2_sess_pos);
+                                        if (v2_save_pos == 0u && v2_sess_pos > 0u) {
+                                            uint32_t stg_n = (!v2_has_rec && v2_sess_pos >= 2u) ? (v2_sess_pos - 1u) : v2_sess_pos;
+                                            v2_stage_prompt_snapshot(stg_n);
+                                        }
                                     }
                                     if (!explicit_delta) {
                                         v2_sess_tokens.assign(pids, pids + plen);

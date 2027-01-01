@@ -1404,6 +1404,17 @@ priv fn load_cli_tokenizer_from_model_path(
     let tok_path = std.path.join(model_path, "tokenizer.json")
     if std.sys.Fs.exists(tok_path) ?? false {
         if bloodengine.serve.load_tokenizer_for_model_dir(model_path) is .Ok(tok) {
+            if tok.chat_template.is_empty() {
+                let jinja_path = std.path.join(model_path, "chat_template.jinja")
+                if std.sys.Fs.exists(jinja_path) ?? false {
+                    let jinja_opt: Option<str> = try std.sys.Fs.read_text(jinja_path)
+                    if jinja_opt is .Some(jinja_txt) {
+                        if !jinja_txt.is_empty() {
+                            tok.chat_template = jinja_txt
+                        }
+                    }
+                }
+            }
             return .Some((move tok, ""))
         }
     }
@@ -2976,7 +2987,20 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
             if state.config.model_arch.is_empty() && !gguf_arch.is_empty() {
                 state.config.model_arch = gguf_arch
             }
+            if state.config.chat_template.is_empty() && !tok.chat_template.is_empty() {
+                state.config.chat_template = tok.chat_template.clone()
+            }
             state.attach_tokenizer(move tok)
+        } else if !cli_path_ends_with_gguf(cfg.model) {
+            let jinja_path = std.path.join(cfg.model, "chat_template.jinja")
+            if std.sys.Fs.exists(jinja_path) ?? false {
+                let jinja_opt: Option<str> = try std.sys.Fs.read_text(jinja_path)
+                if jinja_opt is .Some(jinja_txt) {
+                    if !jinja_txt.is_empty() {
+                        state.config.chat_template = jinja_txt
+                    }
+                }
+            }
         }
     }
 
