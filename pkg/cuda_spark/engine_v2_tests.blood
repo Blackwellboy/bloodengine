@@ -491,3 +491,43 @@ test "spark c abi v2 hot path (config builder, batch validation, step planner, o
     let checksum = zero_alloc_spark_v2_hot_path()?
     assert checksum > 0u64
 }
+
+test "spark v2 dlopen client packs topology, queries phys footprint, and fails closed cleanly without .so" {
+    // 1. Topology bit-packing keeps 1x single-node reserved0 == 0 and encodes 2x/3x/4x TP/DCP cleanly
+    assert pack_spark_topology_v2(1u32, 0u32, 1u32) == 0u32
+    let tp2 = pack_spark_topology_v2(2u32, 1u32, 2u32)
+    assert (tp2 & 0xFFu32) == 2u32
+    assert ((tp2 >> 8u32) & 0xFFu32) == 1u32
+    assert ((tp2 >> 16u32) & 0xFFu32) == 2u32
+    assert (tp2 >> 24u32) == 0u32
+
+    let tp4 = pack_spark_topology_v2(4u32, 3u32, 4u32)
+    assert (tp4 & 0xFFu32) == 4u32
+    assert ((tp4 >> 8u32) & 0xFFu32) == 3u32
+    assert ((tp4 >> 16u32) & 0xFFu32) == 4u32
+
+    // 2. Handle validity helpers
+    let zero_h = SparkEngineV2Handle.from_raw(0u64)
+    assert !zero_h.is_valid()
+    let live_h = SparkEngineV2Handle.from_raw(42u64)
+    assert live_h.is_valid()
+
+    // 3. Live C11 dlopen bridge verification (nonexistent path fails closed cleanly)
+    provide { SparkV2Sys } {
+        assert !load_spark_v2_so("/nonexistent/path/libbloodengine_cuda_spark.so")
+        assert !is_spark_v2_loaded()
+        let fp = query_spark_phys_footprint_bytes()
+        assert fp > 0u64
+
+        let cfg = build_spark_runtime_config_v2(SparkRuntimeConfigParams.defaults())
+        let paths = SparkEngineV2Paths { model_dir: "/tmp/no-model" }
+        assert (try SparkEngineV2Handle.create(cfg, paths)).is_err()
+        assert (try zero_h.prefill_ids(1u64, [1i32, 2i32])).is_err()
+        let out_buf: Vec<i32> = Vec.filled(4u64, 0i32)
+        assert (try zero_h.decode_next(1u64, 1i32, 0.0f32, 1.0f32, 0u32, 42u64, mut out_buf)).is_err()
+        assert (try zero_h.save_prefix_ssd(1u64, "deadbeef")).is_err()
+        assert (try zero_h.load_prefix_ssd(1u64, "deadbeef")).is_err()
+        assert (try zero_h.reset_session(1u64)).is_err()
+        zero_h.destroy()
+    }
+}

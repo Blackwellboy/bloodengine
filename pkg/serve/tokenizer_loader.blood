@@ -52,6 +52,7 @@ pub struct LoadedTokenizer {
     pub merges: BpeMergeTable,
     pub special_trie: SpecialTokenTrie,
     pub special_token_ids: Map<i32, str>,
+    pub added_token_ids: Map<i32, str>,
     pub added_special_tokens: Vec<(str, i32)>,
     pub unk_id: Option<i32>,
     pub bos_id: Option<i32>,
@@ -292,6 +293,7 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
     // Parse `added_tokens` into `vocab_to_id`, `id_to_vocab`, and 16 B/cycle NEON `SpecialTokenTrie`!
     let special_trie = SpecialTokenTrie.new()
     let special_token_ids: Map<i32, str> = Map.new()
+    let added_token_ids: Map<i32, str> = Map.new()
     let added_special_tokens: Vec<(str, i32)> = []
     let bos_id: Option<i32> = .None
     let eos_id: Option<i32> = .None
@@ -310,14 +312,15 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
                         let tid = tid64.to_i32()
                         vocab_to_id.insert(content.clone(), tid)
                         ensure_id_slot(mut id_to_vocab, tid, content)
+                        special_trie.insert(content, tid)
+                        added_token_ids.insert(tid, content.clone())
                         if is_special {
-                            special_trie.insert(content, tid)
                             special_token_ids.insert(tid, content.clone())
                             added_special_tokens.push((content.clone(), tid))
                             if content == "<s>" || content == "<|begin_of_text|>" || content == "<bos>" || content == "<｜begin▁of▁sentence｜>" {
                                 bos_id = .Some(tid)
                             }
-                            if content == "</s>" || content == "<|endoftext|>" || content == "<|im_end|>" || content == "<|eot_id|>" || content == "<eos>" || content == "<｜end▁of▁sentence｜>" {
+                            if content == "</s>" || content == "<|endoftext|>" || content == "<|im_end|>" || content == "<|eot_id|>" || content == "<eos>" || content == "<｜end▁of▁sentence｜>" || content == "<end_of_turn>" || content == "<|return|>" || content == "<|end_message|>" {
                                 eos_id = .Some(tid)
                             }
                         }
@@ -428,6 +431,7 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
         merges: merges,
         special_trie: special_trie,
         special_token_ids: special_token_ids,
+        added_token_ids: added_token_ids,
         added_special_tokens: added_special_tokens,
         unk_id: unk_id,
         bos_id: bos_id,
@@ -812,6 +816,7 @@ pub struct TokenizerStreamDecoder {
     pub byte_state: IncrementalByteLevelState,
     pub prefix_diff: PrefixDiffStreamingDetokenizer,
     pub raw_accum: Vec<u8>,
+    pub last_skip_special: bool,
 }
 
 pub fn TokenizerStreamDecoder.for_tokenizer(tok: LoadedTokenizer) -> TokenizerStreamDecoder {
@@ -821,6 +826,7 @@ pub fn TokenizerStreamDecoder.for_tokenizer(tok: LoadedTokenizer) -> TokenizerSt
         byte_state: IncrementalByteLevelState.new(),
         prefix_diff: PrefixDiffStreamingDetokenizer.new(),
         raw_accum: Vec.with_capacity(128u64),
+        last_skip_special: true,
     }
 }
 
@@ -828,6 +834,7 @@ priv fn decode_non_bytelevel_window(
     tok: LoadedTokenizer,
     window_ids: [i32],
     skip_special: bool,
+    is_eof: bool,
 ) -> str {
     let bytes: Vec<u8> = Vec.with_capacity(window_ids.len() * 4u64)
     let meta_rep = match tok.decoder {
@@ -869,6 +876,13 @@ priv fn decode_non_bytelevel_window(
             }
         }
     }
+    if !is_eof {
+        let safe_n = valid_utf8_prefix_len(bytes)
+        if safe_n == 0u64 {
+            return ""
+        }
+        return std.text.from_utf8_lossy(bytes[0u64..safe_n])
+    }
     std.text.from_utf8_lossy(bytes)
 }
 
@@ -879,6 +893,7 @@ pub fn TokenizerStreamDecoder.decode_stream_delta(
     token_id: i32,
     skip_special_tokens: bool,
 ) -> str {
+    dec.last_skip_special = skip_special_tokens
     if skip_special_tokens && tok.special_token_ids.lookup(token_id).is_some() {
         return ""
     }
@@ -886,12 +901,12 @@ pub fn TokenizerStreamDecoder.decode_stream_delta(
         return ""
     }
     if dec.use_byte_level {
-        if tok.special_token_ids.lookup(token_id).is_some() {
+        if tok.added_token_ids.lookup(token_id).is_some() {
             return dec.byte_state.feed_piece(ByteLevelDecodingPiece.literal(piece))
         }
         return dec.byte_state.feed_piece(ByteLevelDecodingPiece.from_byte_level_token(piece))
     }
-    dec.prefix_diff.step_with(token_id, piece, |win| decode_non_bytelevel_window(tok, win, skip_special_tokens))
+    dec.prefix_diff.step_with(token_id, piece, |win| decode_non_bytelevel_window(tok, win, skip_special_tokens, false))
 }
 
 /// Flush any remaining held grapheme/tail characters at EOS or `max_tokens` termination.
@@ -902,5 +917,6 @@ pub fn TokenizerStreamDecoder.flush(
     if dec.use_byte_level {
         return dec.byte_state.flush()
     }
-    dec.prefix_diff.flush_with(|win| decode_non_bytelevel_window(tok, win, false))
+    let skip_sp = dec.last_skip_special
+    dec.prefix_diff.flush_with(|win| decode_non_bytelevel_window(tok, win, skip_sp, true))
 }

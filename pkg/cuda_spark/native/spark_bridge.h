@@ -8,6 +8,7 @@
 #define BLOODENGINE_SPARK_BRIDGE_H
 
 #include "../../../native/include/bloodengine_abi.h"
+#include "../../../native/include/bloodengine_engine_abi.h"
 
 int32_t be_spark_probe(be_device_info_t *out_info);
 int32_t be_spark_rmsnorm_f32(
@@ -83,5 +84,49 @@ int32_t be_spark_run_infer_v2(
     const be_spark_engine_opts_v2 *opts_v2,
     int32_t *out_tokens, size_t out_cap,
     be_spark_infer_stats_t *out_stats);
+
+/* Live C ABI v2 dynamic-dispatch dlopen bridge for CUDA Spark */
+int32_t  be_spark_v2_load_so(const char *explicit_path);
+uint32_t be_spark_v2_is_loaded(void);
+uint64_t be_spark_v2_create_configured(
+    const be_runtime_config_v2_t *cfg,
+    const char *model_dir,
+    const char *draft_dir,
+    const char *prefix_cache_dir,
+    const char *expert_ssd_dir,
+    const char *engram_dir,
+    const char *peer_host);
+void     be_spark_v2_destroy(uint64_t handle);
+int32_t  be_spark_v2_prefill_ids(
+    uint64_t handle,
+    uint64_t session_id,
+    const int32_t *ids,
+    uint32_t n,
+    int32_t *out_tok,
+    be_session_step_out_v2_t *out_stats);
+int32_t  be_spark_v2_decode_next(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t last_tok,
+    float temp,
+    float top_p,
+    uint32_t top_k,
+    uint64_t seed,
+    int32_t *out_toks,
+    uint32_t max_out,
+    be_session_step_out_v2_t *out_stats);
+int32_t  be_spark_v2_save_prefix_ssd(
+    uint64_t handle,
+    uint64_t session_id,
+    const char *cache_key_hex,
+    be_session_step_out_v2_t *out_stats);
+int32_t  be_spark_v2_load_prefix_ssd(
+    uint64_t handle,
+    uint64_t session_id,
+    const char *cache_key_hex,
+    uint32_t *out_restored_tokens,
+    be_session_step_out_v2_t *out_stats);
+int32_t  be_spark_v2_reset_session(uint64_t handle, uint64_t session_id);
+uint64_t be_spark_v2_phys_footprint_bytes(void);
 
 #endif /* BLOODENGINE_SPARK_BRIDGE_H */

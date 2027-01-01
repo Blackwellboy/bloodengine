@@ -10,6 +10,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "spark_bridge.h"
 #include "../../../native/cuda/spark/spark_engine.h"
@@ -132,7 +133,16 @@ static void *g_spark_lib = NULL;
 
 static void *load_spark_lib(void) {
     if (g_spark_lib) return g_spark_lib;
+    const char *env_path = getenv("BLOODENGINE_SPARK_SO");
+    if (env_path && env_path[0] != '\0') {
+        void *h = dlopen(env_path, RTLD_LAZY | RTLD_LOCAL);
+        if (h) { g_spark_lib = h; return h; }
+    }
     const char *candidates[] = {
+        "./libbloodengine_cuda_spark.so",
+        "./build/libbloodengine_cuda_spark.so",
+        "/tmp/be_gate_build/libbloodengine_cuda_spark.so",
+        "/usr/local/lib/libbloodengine_cuda_spark.so",
         "libbloodengine_cuda_spark.so",
         "./native/cuda/build/libbloodengine_cuda_spark.so",
         "../../native/cuda/build/libbloodengine_cuda_spark.so",
@@ -673,6 +683,492 @@ int32_t be_spark_run_infer_v2(
     }
     out_stats->status = BE_ERR_UNAVAILABLE;
     return BE_ERR_UNAVAILABLE;
+}
+
+#endif
+
+/* ============================================================================
+ * Live C ABI v2 Dynamic-Dispatch dlopen Bridge for CUDA Spark (Linux & macOS)
+ * ============================================================================ */
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <dlfcn.h>
+#include <pthread.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/task_info.h>
+#endif
+
+typedef uint32_t (*fn_spark_v2_abi_version)(void);
+typedef int32_t  (*fn_spark_v2_create)(uint32_t, const char *, uint32_t, uint32_t, be_engine_v2_t **);
+typedef int32_t  (*fn_spark_v2_create_configured)(uint32_t, const be_runtime_config_v2_t *, be_engine_v2_t **);
+typedef void     (*fn_spark_v2_destroy)(be_engine_v2_t *);
+typedef int32_t  (*fn_spark_v2_prefill_ids)(
+    be_engine_v2_t *, uint64_t, const int32_t *, uint32_t, int32_t *, be_session_step_out_v2_t *);
+typedef int32_t  (*fn_spark_v2_decode_next)(
+    be_engine_v2_t *, uint64_t, int32_t, float, float, uint32_t, uint64_t,
+    int32_t *, uint32_t, be_session_step_out_v2_t *);
+typedef int32_t  (*fn_spark_v2_save_prefix_ssd)(
+    be_engine_v2_t *, uint64_t, const char *, be_session_step_out_v2_t *);
+typedef int32_t  (*fn_spark_v2_load_prefix_ssd)(
+    be_engine_v2_t *, uint64_t, const char *, uint32_t *, be_session_step_out_v2_t *);
+typedef int32_t  (*fn_spark_v2_reset_session)(be_engine_v2_t *, uint64_t);
+typedef uint64_t (*fn_spark_v2_phys_footprint)(void);
+
+typedef struct BeSparkV2Api {
+    void *so_handle;
+    char loaded_path[4096];
+    fn_spark_v2_abi_version abi_version;
+    fn_spark_v2_create create;
+    fn_spark_v2_create_configured create_configured;
+    fn_spark_v2_destroy destroy;
+    fn_spark_v2_prefill_ids prefill_ids;
+    fn_spark_v2_decode_next decode_next;
+    fn_spark_v2_save_prefix_ssd save_prefix_ssd;
+    fn_spark_v2_load_prefix_ssd load_prefix_ssd;
+    fn_spark_v2_reset_session reset_session;
+    fn_spark_v2_phys_footprint phys_footprint;
+} BeSparkV2Api;
+
+#define BE_SPARK_V2_MAX_HANDLES 64u
+
+typedef struct BeSparkV2HandleSlot {
+    uint64_t id;
+    be_engine_v2_t *engine;
+} BeSparkV2HandleSlot;
+
+static pthread_mutex_t g_spark_v2_lock = PTHREAD_MUTEX_INITIALIZER;
+static BeSparkV2Api g_spark_v2_api;
+static BeSparkV2HandleSlot g_spark_v2_handles[BE_SPARK_V2_MAX_HANDLES];
+static uint64_t g_spark_v2_next_handle_id = 1ULL;
+
+static uint64_t spark_v2_local_phys_footprint_bytes(void) {
+#if defined(__linux__)
+    FILE *fp = fopen("/proc/self/statm", "r");
+    if (!fp) return 0ULL;
+    unsigned long long size_pages = 0ULL;
+    unsigned long long resident_pages = 0ULL;
+    int n = fscanf(fp, "%llu %llu", &size_pages, &resident_pages);
+    fclose(fp);
+    if (n != 2) return 0ULL;
+    long page_sz = sysconf(_SC_PAGESIZE);
+    if (page_sz <= 0) return 0ULL;
+    return (uint64_t)resident_pages * (uint64_t)page_sz;
+#elif defined(__APPLE__)
+    task_vm_info_data_t vm_info;
+    memset(&vm_info, 0, sizeof(vm_info));
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm_info, &count) != KERN_SUCCESS) {
+        return 0ULL;
+    }
+    return (uint64_t)vm_info.phys_footprint;
+#else
+    return 0ULL;
+#endif
+}
+
+static int32_t try_bind_spark_v2_so_locked(const char *path) {
+    if (!path || path[0] == '\0') return BE_ERR_INVALID_ARG;
+    void *h = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return BE_ERR_UNAVAILABLE;
+
+    fn_spark_v2_abi_version p_abi = (fn_spark_v2_abi_version)dlsym(h, "be_engine_v2_abi_version");
+    if (p_abi && p_abi() != BLOODENGINE_ABI_V2) {
+        dlclose(h);
+        return BE_ERR_ABI_MISMATCH;
+    }
+
+    fn_spark_v2_create p_create = (fn_spark_v2_create)dlsym(h, "be_engine_v2_create");
+    fn_spark_v2_create_configured p_create_cfg =
+        (fn_spark_v2_create_configured)dlsym(h, "be_engine_v2_create_configured");
+    fn_spark_v2_destroy p_destroy = (fn_spark_v2_destroy)dlsym(h, "be_engine_v2_destroy");
+    if ((!p_create && !p_create_cfg) || !p_destroy) {
+        dlclose(h);
+        return BE_ERR_ABI_MISMATCH;
+    }
+
+    g_spark_v2_api.so_handle = h;
+    snprintf(g_spark_v2_api.loaded_path, sizeof(g_spark_v2_api.loaded_path), "%s", path);
+    g_spark_v2_api.abi_version = p_abi;
+    g_spark_v2_api.create = p_create;
+    g_spark_v2_api.create_configured = p_create_cfg;
+    g_spark_v2_api.destroy = p_destroy;
+    g_spark_v2_api.prefill_ids = (fn_spark_v2_prefill_ids)dlsym(h, "be_engine_v2_prefill_ids");
+    g_spark_v2_api.decode_next = (fn_spark_v2_decode_next)dlsym(h, "be_engine_v2_decode_next");
+    g_spark_v2_api.save_prefix_ssd =
+        (fn_spark_v2_save_prefix_ssd)dlsym(h, "be_engine_v2_save_prefix_ssd");
+    g_spark_v2_api.load_prefix_ssd =
+        (fn_spark_v2_load_prefix_ssd)dlsym(h, "be_engine_v2_load_prefix_ssd");
+    g_spark_v2_api.reset_session =
+        (fn_spark_v2_reset_session)dlsym(h, "be_engine_v2_reset_session");
+    g_spark_v2_api.phys_footprint =
+        (fn_spark_v2_phys_footprint)dlsym(h, "be_process_phys_footprint_bytes");
+    return BE_OK;
+}
+
+int32_t be_spark_v2_load_so(const char *explicit_path) {
+    pthread_mutex_lock(&g_spark_v2_lock);
+
+    /* 1. Explicit path override (if non-empty) */
+    if (explicit_path && explicit_path[0] != '\0') {
+        if (g_spark_v2_api.so_handle && strcmp(g_spark_v2_api.loaded_path, explicit_path) == 0) {
+            pthread_mutex_unlock(&g_spark_v2_lock);
+            return BE_OK;
+        }
+        int32_t rc = try_bind_spark_v2_so_locked(explicit_path);
+        pthread_mutex_unlock(&g_spark_v2_lock);
+        return rc;
+    }
+
+    /* 2. Environment override $BLOODENGINE_SPARK_SO */
+    const char *env_path = getenv("BLOODENGINE_SPARK_SO");
+    if (env_path && env_path[0] != '\0') {
+        if (g_spark_v2_api.so_handle && strcmp(g_spark_v2_api.loaded_path, env_path) == 0) {
+            pthread_mutex_unlock(&g_spark_v2_lock);
+            return BE_OK;
+        }
+        if (try_bind_spark_v2_so_locked(env_path) == BE_OK) {
+            pthread_mutex_unlock(&g_spark_v2_lock);
+            return BE_OK;
+        }
+    }
+
+    if (g_spark_v2_api.so_handle) {
+        pthread_mutex_unlock(&g_spark_v2_lock);
+        return BE_OK;
+    }
+
+    /* 3. Standard search locations for libbloodengine_cuda_spark.so */
+    static const char *kFallbackPaths[] = {
+        "./libbloodengine_cuda_spark.so",
+        "./build/libbloodengine_cuda_spark.so",
+        "/tmp/be_gate_build/libbloodengine_cuda_spark.so",
+        "/usr/local/lib/libbloodengine_cuda_spark.so",
+        "libbloodengine_cuda_spark.so",
+        "./native/cuda/build/libbloodengine_cuda_spark.so",
+    };
+    for (size_t i = 0; i < sizeof(kFallbackPaths) / sizeof(kFallbackPaths[0]); i++) {
+        if (try_bind_spark_v2_so_locked(kFallbackPaths[i]) == BE_OK) {
+            pthread_mutex_unlock(&g_spark_v2_lock);
+            return BE_OK;
+        }
+    }
+
+    pthread_mutex_unlock(&g_spark_v2_lock);
+    return BE_ERR_UNAVAILABLE;
+}
+
+uint32_t be_spark_v2_is_loaded(void) {
+    pthread_mutex_lock(&g_spark_v2_lock);
+    uint32_t loaded = (g_spark_v2_api.so_handle != NULL) ? 1u : 0u;
+    pthread_mutex_unlock(&g_spark_v2_lock);
+    return loaded;
+}
+
+static be_engine_v2_t *lookup_spark_v2_handle_locked(uint64_t handle) {
+    if (handle == 0ULL) return NULL;
+    for (uint32_t i = 0; i < BE_SPARK_V2_MAX_HANDLES; i++) {
+        if (g_spark_v2_handles[i].id == handle) {
+            return g_spark_v2_handles[i].engine;
+        }
+    }
+    return NULL;
+}
+
+uint64_t be_spark_v2_phys_footprint_bytes(void) {
+    pthread_mutex_lock(&g_spark_v2_lock);
+    fn_spark_v2_phys_footprint fn = g_spark_v2_api.phys_footprint;
+    pthread_mutex_unlock(&g_spark_v2_lock);
+    if (fn) {
+        uint64_t v = fn();
+        if (v > 0ULL) return v;
+    }
+    return spark_v2_local_phys_footprint_bytes();
+}
+
+uint64_t be_spark_v2_create_configured(
+    const be_runtime_config_v2_t *cfg,
+    const char *model_dir,
+    const char *draft_dir,
+    const char *prefix_cache_dir,
+    const char *expert_ssd_dir,
+    const char *engram_dir,
+    const char *peer_host)
+{
+    if (!be_spark_v2_is_loaded()) {
+        if (be_spark_v2_load_so(NULL) != BE_OK) return 0ULL;
+    }
+
+    be_runtime_config_v2_t local_cfg;
+    if (cfg) {
+        local_cfg = *cfg;
+    } else {
+        memset(&local_cfg, 0, sizeof(local_cfg));
+    }
+    local_cfg.abi_version = BLOODENGINE_ABI_V2;
+    if (model_dir && model_dir[0] != '\0') local_cfg.model_dir_ptr = (uint64_t)(uintptr_t)model_dir;
+    if (draft_dir && draft_dir[0] != '\0') local_cfg.draft_dir_ptr = (uint64_t)(uintptr_t)draft_dir;
+    if (prefix_cache_dir && prefix_cache_dir[0] != '\0') {
+        local_cfg.prefix_cache_dir_ptr = (uint64_t)(uintptr_t)prefix_cache_dir;
+    }
+    if (expert_ssd_dir && expert_ssd_dir[0] != '\0') {
+        local_cfg.expert_ssd_dir_ptr = (uint64_t)(uintptr_t)expert_ssd_dir;
+    }
+    if (engram_dir && engram_dir[0] != '\0') local_cfg.engram_dir_ptr = (uint64_t)(uintptr_t)engram_dir;
+    if (peer_host && peer_host[0] != '\0') local_cfg.reserved_ptrs[0] = (uint64_t)(uintptr_t)peer_host;
+
+    pthread_mutex_lock(&g_spark_v2_lock);
+    fn_spark_v2_create_configured p_create_cfg = g_spark_v2_api.create_configured;
+    fn_spark_v2_create p_create = g_spark_v2_api.create;
+    fn_spark_v2_destroy p_destroy = g_spark_v2_api.destroy;
+    pthread_mutex_unlock(&g_spark_v2_lock);
+
+    be_engine_v2_t *eng = NULL;
+    int32_t rc = BE_ERR_UNAVAILABLE;
+    if (p_create_cfg) {
+        rc = p_create_cfg(BE_BACKEND_CUDA_SPARK, &local_cfg, &eng);
+    } else if (p_create) {
+        const char *mdir =
+            (local_cfg.model_dir_ptr != 0ULL) ? (const char *)(uintptr_t)local_cfg.model_dir_ptr : "";
+        rc = p_create(BE_BACKEND_CUDA_SPARK, mdir, local_cfg.max_context, local_cfg.max_batch, &eng);
+    }
+    if (rc != BE_OK || !eng) return 0ULL;
+
+    pthread_mutex_lock(&g_spark_v2_lock);
+    uint64_t assigned = 0ULL;
+    for (uint32_t i = 0; i < BE_SPARK_V2_MAX_HANDLES; i++) {
+        if (g_spark_v2_handles[i].id == 0ULL) {
+            assigned = g_spark_v2_next_handle_id++;
+            if (assigned == 0ULL) assigned = g_spark_v2_next_handle_id++;
+            g_spark_v2_handles[i].id = assigned;
+            g_spark_v2_handles[i].engine = eng;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_spark_v2_lock);
+
+    if (assigned == 0ULL) {
+        if (p_destroy) p_destroy(eng);
+        return 0ULL;
+    }
+    return assigned;
+}
+
+void be_spark_v2_destroy(uint64_t handle) {
+    if (handle == 0ULL) return;
+    be_engine_v2_t *eng = NULL;
+    fn_spark_v2_destroy p_destroy = NULL;
+
+    pthread_mutex_lock(&g_spark_v2_lock);
+    p_destroy = g_spark_v2_api.destroy;
+    for (uint32_t i = 0; i < BE_SPARK_V2_MAX_HANDLES; i++) {
+        if (g_spark_v2_handles[i].id == handle) {
+            eng = g_spark_v2_handles[i].engine;
+            g_spark_v2_handles[i].id = 0ULL;
+            g_spark_v2_handles[i].engine = NULL;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_spark_v2_lock);
+
+    if (eng && p_destroy) {
+        p_destroy(eng);
+    }
+}
+
+int32_t be_spark_v2_prefill_ids(
+    uint64_t handle,
+    uint64_t session_id,
+    const int32_t *ids,
+    uint32_t n,
+    int32_t *out_tok,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!ids || n == 0u || !out_tok) return BE_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&g_spark_v2_lock);
+    be_engine_v2_t *eng = lookup_spark_v2_handle_locked(handle);
+    fn_spark_v2_prefill_ids fn = g_spark_v2_api.prefill_ids;
+    pthread_mutex_unlock(&g_spark_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) return BE_ERR_UNAVAILABLE;
+
+    int32_t rc = fn(eng, session_id, ids, n, out_tok, out_stats);
+    if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
+        out_stats->phys_footprint_bytes = be_spark_v2_phys_footprint_bytes();
+    }
+    return rc;
+}
+
+int32_t be_spark_v2_decode_next(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t last_tok,
+    float temp,
+    float top_p,
+    uint32_t top_k,
+    uint64_t seed,
+    int32_t *out_toks,
+    uint32_t max_out,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!out_toks || max_out == 0u) return BE_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&g_spark_v2_lock);
+    be_engine_v2_t *eng = lookup_spark_v2_handle_locked(handle);
+    fn_spark_v2_decode_next fn = g_spark_v2_api.decode_next;
+    pthread_mutex_unlock(&g_spark_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) return BE_ERR_UNAVAILABLE;
+
+    int32_t rc = fn(eng, session_id, last_tok, temp, top_p, top_k, seed, out_toks, max_out, out_stats);
+    if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
+        out_stats->phys_footprint_bytes = be_spark_v2_phys_footprint_bytes();
+    }
+    return rc;
+}
+
+int32_t be_spark_v2_save_prefix_ssd(
+    uint64_t handle,
+    uint64_t session_id,
+    const char *cache_key_hex,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!cache_key_hex || cache_key_hex[0] == '\0') return BE_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&g_spark_v2_lock);
+    be_engine_v2_t *eng = lookup_spark_v2_handle_locked(handle);
+    fn_spark_v2_save_prefix_ssd fn = g_spark_v2_api.save_prefix_ssd;
+    pthread_mutex_unlock(&g_spark_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) return BE_ERR_UNAVAILABLE;
+
+    int32_t rc = fn(eng, session_id, cache_key_hex, out_stats);
+    if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
+        out_stats->phys_footprint_bytes = be_spark_v2_phys_footprint_bytes();
+    }
+    return rc;
+}
+
+int32_t be_spark_v2_load_prefix_ssd(
+    uint64_t handle,
+    uint64_t session_id,
+    const char *cache_key_hex,
+    uint32_t *out_restored_tokens,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (out_restored_tokens) *out_restored_tokens = 0u;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!cache_key_hex || cache_key_hex[0] == '\0' || !out_restored_tokens) return BE_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&g_spark_v2_lock);
+    be_engine_v2_t *eng = lookup_spark_v2_handle_locked(handle);
+    fn_spark_v2_load_prefix_ssd fn = g_spark_v2_api.load_prefix_ssd;
+    pthread_mutex_unlock(&g_spark_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) return BE_ERR_UNAVAILABLE;
+
+    int32_t rc = fn(eng, session_id, cache_key_hex, out_restored_tokens, out_stats);
+    if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
+        out_stats->phys_footprint_bytes = be_spark_v2_phys_footprint_bytes();
+    }
+    return rc;
+}
+
+int32_t be_spark_v2_reset_session(uint64_t handle, uint64_t session_id) {
+    pthread_mutex_lock(&g_spark_v2_lock);
+    be_engine_v2_t *eng = lookup_spark_v2_handle_locked(handle);
+    fn_spark_v2_reset_session fn = g_spark_v2_api.reset_session;
+    pthread_mutex_unlock(&g_spark_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) return BE_ERR_UNAVAILABLE;
+    return fn(eng, session_id);
+}
+
+#else
+
+int32_t be_spark_v2_load_so(const char *explicit_path) {
+    (void)explicit_path;
+    return BE_ERR_UNAVAILABLE;
+}
+
+uint32_t be_spark_v2_is_loaded(void) {
+    return 0u;
+}
+
+uint64_t be_spark_v2_create_configured(
+    const be_runtime_config_v2_t *cfg,
+    const char *model_dir,
+    const char *draft_dir,
+    const char *prefix_cache_dir,
+    const char *expert_ssd_dir,
+    const char *engram_dir,
+    const char *peer_host)
+{
+    (void)cfg; (void)model_dir; (void)draft_dir;
+    (void)prefix_cache_dir; (void)expert_ssd_dir; (void)engram_dir; (void)peer_host;
+    return 0ULL;
+}
+
+void be_spark_v2_destroy(uint64_t handle) {
+    (void)handle;
+}
+
+int32_t be_spark_v2_prefill_ids(
+    uint64_t handle, uint64_t session_id, const int32_t *ids, uint32_t n,
+    int32_t *out_tok, be_session_step_out_v2_t *out_stats)
+{
+    (void)handle; (void)session_id; (void)ids; (void)n; (void)out_tok;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    return BE_ERR_UNAVAILABLE;
+}
+
+int32_t be_spark_v2_decode_next(
+    uint64_t handle, uint64_t session_id, int32_t last_tok,
+    float temp, float top_p, uint32_t top_k, uint64_t seed,
+    int32_t *out_toks, uint32_t max_out, be_session_step_out_v2_t *out_stats)
+{
+    (void)handle; (void)session_id; (void)last_tok; (void)temp; (void)top_p;
+    (void)top_k; (void)seed; (void)out_toks; (void)max_out;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    return BE_ERR_UNAVAILABLE;
+}
+
+int32_t be_spark_v2_save_prefix_ssd(
+    uint64_t handle, uint64_t session_id, const char *cache_key_hex,
+    be_session_step_out_v2_t *out_stats)
+{
+    (void)handle; (void)session_id; (void)cache_key_hex;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    return BE_ERR_UNAVAILABLE;
+}
+
+int32_t be_spark_v2_load_prefix_ssd(
+    uint64_t handle, uint64_t session_id, const char *cache_key_hex,
+    uint32_t *out_restored_tokens, be_session_step_out_v2_t *out_stats)
+{
+    (void)handle; (void)session_id; (void)cache_key_hex;
+    if (out_restored_tokens) *out_restored_tokens = 0u;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    return BE_ERR_UNAVAILABLE;
+}
+
+int32_t be_spark_v2_reset_session(uint64_t handle, uint64_t session_id) {
+    (void)handle; (void)session_id;
+    return BE_ERR_UNAVAILABLE;
+}
+
+uint64_t be_spark_v2_phys_footprint_bytes(void) {
+    return 0ULL;
 }
 
 #endif

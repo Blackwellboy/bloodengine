@@ -708,6 +708,7 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
     let env_fp = std.sys.Env.var("BE_FAST_PAGES") ?? "auto"
     let env_engine_lib = first_non_empty_env([
         "BLOODENGINE_ENGINE_LIB",
+        "BLOODENGINE_SPARK_SO",
         "BLOODENGINE_SPARK_LIB",
         "BLOODENGINE_BLACKWELL_LIB",
         "BLOODENGINE_METAL_DYLIB",
@@ -1064,7 +1065,7 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                     cfg.emulate_no_nax = true
                 }
             },
-            "--engine-lib" | "--metal-dylib" => {
+            "--engine-lib" | "--metal-dylib" | "--spark-so" => {
                 if !has_next { return .Err("missing value for ${a}") }
                 i += 1u64
                 cfg.metal_dylib = args[i].clone()
@@ -1300,8 +1301,8 @@ pub fn build_metal_runtime_config(cfg: CliRunConfig) -> bloodengine.metal.BeRunt
         spec_mode: spec_mode,
         draft_k: cfg.draft_k,
         flags: flags,
-        reserved0: 0u32,
-        reserved1: 0u32,
+        reserved0: if cfg.tp > 1u32 { bloodengine.cuda.spark.pack_spark_topology_v2(cfg.tp, cfg.rank, cfg.dcp) } else { 0u32 },
+        reserved1: if cfg.tp > 1u32 { cfg.port } else { 0u32 },
         model_dir_ptr: 0u64,
         draft_dir_ptr: 0u64,
         prefix_cache_dir_ptr: 0u64,

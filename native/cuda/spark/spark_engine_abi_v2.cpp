@@ -178,7 +178,7 @@ static int32_t sample_logits_cpu(
     uint32_t step_pos)
 {
     if (!logits || vocab_size == 0u) return -1;
-    if (temperature <= 1.0e-7f) {
+    if (temperature <= 1.0e-7f || top_k == 1u) {
         return argmax_logits(logits, vocab_size);
     }
 
@@ -186,6 +186,10 @@ static int32_t sample_logits_cpu(
         float val;
         int32_t id;
     };
+    auto cand_desc = [](const Cand &a, const Cand &b) {
+        return (a.val != b.val) ? (a.val > b.val) : (a.id < b.id);
+    };
+
     const uint32_t k_limit = (top_k > 0u && top_k < vocab_size) ? top_k : vocab_size;
     std::vector<Cand> cands;
     cands.reserve(vocab_size);
@@ -202,10 +206,10 @@ static int32_t sample_logits_cpu(
             cands.begin(),
             cands.begin() + static_cast<std::ptrdiff_t>(keep_n),
             cands.end(),
-            [](const Cand &a, const Cand &b) { return a.val > b.val; });
+            cand_desc);
         cands.resize(keep_n);
     }
-    std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) { return a.val > b.val; });
+    std::sort(cands.begin(), cands.end(), cand_desc);
 
     const float inv_t = 1.0f / temperature;
     const float max_v = cands[0].val;
@@ -220,14 +224,17 @@ static int32_t sample_logits_cpu(
         return cands[0].id;
     }
 
-    double cum = 0.0;
+    double cum = sum_p;
     size_t nuc_n = cands.size();
-    const double cutoff = static_cast<double>(top_p) * sum_p;
-    for (size_t i = 0u; i < cands.size(); ++i) {
-        cum += probs[i];
-        if (cum >= cutoff) {
-            nuc_n = i + 1u;
-            break;
+    if (top_p < 1.0f) {
+        cum = 0.0;
+        const double cutoff = static_cast<double>(top_p) * sum_p;
+        for (size_t i = 0u; i < cands.size(); ++i) {
+            cum += probs[i];
+            if (cum >= cutoff) {
+                nuc_n = i + 1u;
+                break;
+            }
         }
     }
 
@@ -242,6 +249,17 @@ static int32_t sample_logits_cpu(
         }
     }
     return cands[nuc_n - 1u].id;
+}
+
+static bool parse_env_u32(const char *name, uint32_t *out_val) noexcept {
+    if (!name || !out_val) return false;
+    const char *env = std::getenv(name);
+    if (!env || env[0] == '\0') return false;
+    char *endp = nullptr;
+    const unsigned long v = std::strtoul(env, &endp, 10);
+    if (!endp || *endp != '\0' || v > UINT32_MAX) return false;
+    *out_val = static_cast<uint32_t>(v);
+    return true;
 }
 
 static uint32_t resolve_prefill_chunk_cap(uint32_t max_seq_len) noexcept {
@@ -269,7 +287,12 @@ struct be_engine_v2_s {
     std::string prefix_cache_dir;
     std::string expert_ssd_dir;
     std::string engram_dir;
+    std::string peer_host;
 
+    uint32_t tp_world_size = 1u;
+    uint32_t tp_rank = 0u;
+    uint32_t dcp_size = 1u;
+    uint32_t roce_port = 29520u;
     uint32_t max_seq_len = 2048u;
     uint32_t prefill_chunk_cap = kSparkDefaultPrefillChunk;
 
@@ -311,6 +334,10 @@ uint32_t be_engine_v2_abi_version(void) {
     return BLOODENGINE_ABI_V2;
 }
 
+uint64_t be_process_phys_footprint_bytes(void) {
+    return query_process_rss_bytes();
+}
+
 int32_t be_engine_v2_create_configured(
     uint32_t backend_kind,
     const be_runtime_config_v2_t *cfg,
@@ -324,7 +351,8 @@ int32_t be_engine_v2_create_configured(
     }
     if (!cfg) return BE_ERR_INVALID_ARG;
     if (cfg->abi_version != BLOODENGINE_ABI_V2) return BE_ERR_ABI_MISMATCH;
-    if (cfg->reserved0 != 0u || cfg->reserved1 != 0u) return BE_ERR_INVALID_ARG;
+    /* Upper byte of reserved0 is unused (must be 0); reserved1 carries optional RoCE port (0..65535). */
+    if ((cfg->reserved0 >> 24u) != 0u || cfg->reserved1 > 65535u) return BE_ERR_INVALID_ARG;
     if (cfg->kv_mode > BE_KV_MODE_FP4) return BE_ERR_INVALID_ARG;
     if (cfg->expert_offload_mode > BE_EXPERT_OFFLOAD_SSD) return BE_ERR_INVALID_ARG;
     if (cfg->prefix_cache_mode > BE_PREFIX_CACHE_SSD) return BE_ERR_INVALID_ARG;
@@ -336,6 +364,46 @@ int32_t be_engine_v2_create_configured(
     const char *model_dir = ptr_to_cstr(cfg->model_dir_ptr);
     if (!model_dir || model_dir[0] == '\0') return BE_ERR_INVALID_ARG;
 
+    /* Resolve 1x/2x/3x/4x DGX Spark TP/DCP topology from packed config fields and BE_* env overrides. */
+    const uint32_t cfg_tp_world = cfg->reserved0 & 0xFFu;
+    const uint32_t cfg_tp_rank  = (cfg->reserved0 >> 8u) & 0xFFu;
+    const uint32_t cfg_dcp_size = (cfg->reserved0 >> 16u) & 0xFFu;
+    const uint32_t cfg_roce_port = cfg->reserved1 & 0xFFFFu;
+
+    uint32_t tp_world_size = 1u;
+    uint32_t tp_rank = 0u;
+    uint32_t dcp_size = 1u;
+    uint32_t roce_port = 29520u;
+    uint32_t env_val = 0u;
+
+    if (cfg_tp_world > 0u) {
+        tp_world_size = cfg_tp_world;
+        tp_rank = cfg_tp_rank;
+    } else {
+        if (parse_env_u32("BE_TP_WORLD_SIZE", &env_val) && env_val > 0u) {
+            tp_world_size = env_val;
+        }
+        if (parse_env_u32("BE_TP_RANK", &env_val)) {
+            tp_rank = env_val;
+        }
+    }
+    if (cfg_dcp_size > 0u) {
+        dcp_size = cfg_dcp_size;
+    } else if (parse_env_u32("BE_DCP_SIZE", &env_val) && env_val > 0u) {
+        dcp_size = env_val;
+    }
+    if (cfg_roce_port > 0u) {
+        roce_port = cfg_roce_port;
+    } else if (parse_env_u32("BE_ROCE_PORT", &env_val) && env_val > 0u && env_val <= 65535u) {
+        roce_port = env_val;
+    }
+    if (tp_world_size < 1u || tp_world_size > 4u || tp_rank >= tp_world_size) {
+        return BE_ERR_INVALID_ARG;
+    }
+    if (dcp_size < 1u || dcp_size > 4u) {
+        return BE_ERR_INVALID_ARG;
+    }
+
     std::unique_ptr<be_engine_v2_s> st(new (std::nothrow) be_engine_v2_s());
     if (!st) return BE_ERR_ALLOC_FAILED;
 
@@ -345,6 +413,15 @@ int32_t be_engine_v2_create_configured(
     if (const char *p = ptr_to_cstr(cfg->prefix_cache_dir_ptr); p && p[0] != '\0') st->prefix_cache_dir = p;
     if (const char *p = ptr_to_cstr(cfg->expert_ssd_dir_ptr); p && p[0] != '\0') st->expert_ssd_dir = p;
     if (const char *p = ptr_to_cstr(cfg->engram_dir_ptr); p && p[0] != '\0') st->engram_dir = p;
+    if (const char *p = ptr_to_cstr(cfg->reserved_ptrs[0]); p && p[0] != '\0') {
+        st->peer_host = p;
+    } else if (const char *env_peer = std::getenv("BE_PEER_HOST"); env_peer && env_peer[0] != '\0') {
+        st->peer_host = env_peer;
+    }
+    st->tp_world_size = tp_world_size;
+    st->tp_rank = tp_rank;
+    st->dcp_size = dcp_size;
+    st->roce_port = roce_port;
 
     be_engine_opts_t opts{};
     opts.struct_size = static_cast<uint32_t>(sizeof(be_engine_opts_t));
@@ -366,10 +443,10 @@ int32_t be_engine_v2_create_configured(
     opts.max_batch_size = std::min<uint32_t>(req_batch, kSparkEngineMaxBatch);
     opts.use_cuda_graph = 1u;
     opts.use_direct_io = ((cfg->flags & BE_CFG_FLAG_DIRECT_IO) != 0u) ? 1u : 0u;
-    opts.tp_rank = 0u;
-    opts.tp_world_size = 1u;
-    opts.roce_port = 29520u;
-    opts.roce_peer_host = nullptr;
+    opts.tp_rank = st->tp_rank;
+    opts.tp_world_size = st->tp_world_size;
+    opts.roce_port = st->roce_port;
+    opts.roce_peer_host = st->peer_host.empty() ? nullptr : st->peer_host.c_str();
     opts.load_vision = ((cfg->flags & BE_CFG_FLAG_VISION_ON) != 0u) ? 1u : 0u;
 
     if (cfg->prefix_cache_mode != BE_PREFIX_CACHE_OFF && !st->prefix_cache_dir.empty()) {
@@ -637,15 +714,39 @@ int32_t be_engine_v2_prefill_ids(
 
     const auto t0 = std::chrono::steady_clock::now();
 
-    uint32_t start_pos = 0u;
+    uint32_t input_off = 0u;
+    uint32_t kv_start_pos = 0u;
     uint32_t prefix_hit_tokens = 0u;
+    uint32_t final_ctx_pos = prompt_len;
     if (engine->restored_prefix_pending &&
         engine->active_session_id == session_id &&
-        engine->active_session_pos > 0u &&
-        engine->active_session_pos <= prompt_len) {
-        start_pos = (engine->active_session_pos == prompt_len) ? (prompt_len - 1u) : engine->active_session_pos;
-        prefix_hit_tokens = start_pos;
+        engine->active_session_pos > 0u) {
         engine->restored_prefix_pending = false;
+        if (prompt_len == 1u) {
+            /* Exact prefix cache hit replay of final prompt token without wiping restored KV. */
+            input_off = 0u;
+            kv_start_pos = engine->active_session_pos - 1u;
+            prefix_hit_tokens = kv_start_pos;
+            final_ctx_pos = engine->active_session_pos;
+        } else if (prompt_len < engine->active_session_pos) {
+            /* Uncached suffix slice appended directly onto restored prefix position. */
+            if (engine->active_session_pos + prompt_len > engine->max_seq_len) {
+                if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+                return BE_ERR_INVALID_ARG;
+            }
+            input_off = 0u;
+            kv_start_pos = engine->active_session_pos;
+            prefix_hit_tokens = engine->active_session_pos;
+            final_ctx_pos = engine->active_session_pos + prompt_len;
+        } else {
+            /* Full prompt buffer passed after restore: skip cached prefix directly. */
+            const uint32_t start_pos =
+                (engine->active_session_pos == prompt_len) ? (prompt_len - 1u) : engine->active_session_pos;
+            input_off = start_pos;
+            kv_start_pos = start_pos;
+            prefix_hit_tokens = start_pos;
+            final_ctx_pos = prompt_len;
+        }
     } else {
         engine->restored_prefix_pending = false;
         const int32_t rrc = be_engine_reset_state(engine->eng);
@@ -655,39 +756,40 @@ int32_t be_engine_v2_prefill_ids(
         }
     }
 
-    uint32_t pos = start_pos;
-    while (pos < prompt_len) {
-        uint32_t chunk = std::min<uint32_t>(prompt_len - pos, engine->prefill_chunk_cap);
+    uint32_t consumed = 0u;
+    const uint32_t to_run = prompt_len - input_off;
+    while (consumed < to_run) {
+        uint32_t chunk = std::min<uint32_t>(to_run - consumed, engine->prefill_chunk_cap);
         int32_t rc = be_engine_forward_logits(
             engine->eng,
-            prompt_ids + pos,
+            prompt_ids + input_off + consumed,
             chunk,
-            pos,
+            kv_start_pos + consumed,
             engine->logits_scratch.data());
         if (rc == BE_ERR_INVALID_ARG && chunk > kSparkMinPrefillChunk) {
             engine->prefill_chunk_cap = kSparkMinPrefillChunk;
-            chunk = std::min<uint32_t>(prompt_len - pos, engine->prefill_chunk_cap);
+            chunk = std::min<uint32_t>(to_run - consumed, engine->prefill_chunk_cap);
             rc = be_engine_forward_logits(
                 engine->eng,
-                prompt_ids + pos,
+                prompt_ids + input_off + consumed,
                 chunk,
-                pos,
+                kv_start_pos + consumed,
                 engine->logits_scratch.data());
         }
         if (rc != BE_OK) {
             if (out_stats) out_stats->status_code = rc;
             return rc;
         }
-        pos += chunk;
+        consumed += chunk;
     }
 
     const int32_t first_tok = argmax_logits(engine->logits_scratch.data(), engine->info.vocab_size);
     *out_first_token = first_tok;
 
     engine->active_session_id = session_id;
-    engine->active_session_pos = prompt_len;
+    engine->active_session_pos = final_ctx_pos;
     engine->last_emitted_token = first_tok;
-    engine->sessions[session_id] = SessionRecord{ prompt_len, first_tok };
+    engine->sessions[session_id] = SessionRecord{ final_ctx_pos, first_tok };
 
     const auto t1 = std::chrono::steady_clock::now();
     if (out_stats) {
@@ -700,7 +802,7 @@ int32_t be_engine_v2_prefill_ids(
         out_stats->kv_bytes_resident = engine->info.kv_bytes;
         out_stats->ssd_read_bytes = engine->total_ssd_read_bytes;
         out_stats->ssd_write_bytes = engine->total_ssd_write_bytes;
-        out_stats->total_tokens_in_ctx = prompt_len;
+        out_stats->total_tokens_in_ctx = final_ctx_pos;
     }
     return BE_OK;
 }
@@ -722,8 +824,9 @@ int32_t be_engine_v2_decode_next(
         if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
         return BE_ERR_INVALID_ARG;
     }
+    const float eff_top_p = (temperature <= 1.0e-7f && top_p == 0.0f) ? 1.0f : top_p;
     if (!std::isfinite(temperature) || temperature < 0.0f ||
-        !std::isfinite(top_p) || top_p <= 0.0f || top_p > 1.0f) {
+        !std::isfinite(eff_top_p) || eff_top_p <= 0.0f || eff_top_p > 1.0f) {
         if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
         return BE_ERR_INVALID_ARG;
     }
@@ -756,7 +859,7 @@ int32_t be_engine_v2_decode_next(
         engine->logits_scratch.data(),
         engine->info.vocab_size,
         temperature,
-        top_p,
+        eff_top_p,
         top_k,
         rng_seed,
         engine->active_session_pos);

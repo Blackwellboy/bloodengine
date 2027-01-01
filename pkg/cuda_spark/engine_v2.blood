@@ -886,3 +886,279 @@ pub fn plan_spark_step_v2(
         reserved1: 0u32,
     }
 }
+
+// ============================================================================
+// Live CUDA Spark C ABI v2 Dynamic-Dispatch Client (`SparkV2Sys` + Handle)
+// ============================================================================
+
+/// Pack 1x/2x/3x/4x DGX Spark TP/DCP topology into `BeSparkRuntimeConfigV2.reserved0`
+/// (returns `0u32` for default 1x Spark so single-node configs preserve `reserved0 == 0`).
+@inline
+pub fn pack_spark_topology_v2(tp_world_size: u32, tp_rank: u32, dcp_size: u32) -> u32 {
+    let w = if tp_world_size == 0u32 { 1u32 } else if tp_world_size > 4u32 { 4u32 } else { tp_world_size }
+    let r = if tp_rank >= w { 0u32 } else { tp_rank }
+    let d = if dcp_size == 0u32 { 1u32 } else if dcp_size > 4u32 { 4u32 } else { dcp_size }
+    if w == 1u32 && r == 0u32 && d == 1u32 {
+        return 0u32
+    }
+    (w & 0xFFu32) | ((r & 0xFFu32) << 8u32) | ((d & 0xFFu32) << 16u32)
+}
+
+/// Foreign C11 CUDA Spark C ABI v2 dynamic-dispatch service (`spark_bridge.c` -> `libbloodengine_cuda_spark.so`).
+pub extern service SparkV2Sys {
+    fn v2_load_so(explicit_path: std.ffi.CStr) -> i32 = "be_spark_v2_load_so"
+    fn v2_is_loaded() -> u32 = "be_spark_v2_is_loaded"
+    fn v2_create_configured(
+        cfg: BeSparkRuntimeConfigV2,
+        model_dir: std.ffi.CStr,
+        draft_dir: std.ffi.CStr,
+        prefix_cache_dir: std.ffi.CStr,
+        expert_ssd_dir: std.ffi.CStr,
+        engram_dir: std.ffi.CStr,
+        peer_host: std.ffi.CStr,
+    ) -> u64 = "be_spark_v2_create_configured"
+    fn v2_destroy(handle: u64) = "be_spark_v2_destroy"
+    fn v2_prefill_ids(
+        handle: u64,
+        session_id: u64,
+        @ptr ids: [i32],
+        n: u32,
+        mut out_tok: i32,
+        mut out_stats: BeSparkSessionStepOutV2,
+    ) -> i32 = "be_spark_v2_prefill_ids"
+    fn v2_decode_next(
+        handle: u64,
+        session_id: u64,
+        last_tok: i32,
+        temp: f32,
+        top_p: f32,
+        top_k: u32,
+        seed: u64,
+        @ptr mut out_toks: [i32],
+        max_out: u32,
+        mut out_stats: BeSparkSessionStepOutV2,
+    ) -> i32 = "be_spark_v2_decode_next"
+    fn v2_save_prefix_ssd(
+        handle: u64,
+        session_id: u64,
+        cache_key_hex: std.ffi.CStr,
+        mut out_stats: BeSparkSessionStepOutV2,
+    ) -> i32 = "be_spark_v2_save_prefix_ssd"
+    fn v2_load_prefix_ssd(
+        handle: u64,
+        session_id: u64,
+        cache_key_hex: std.ffi.CStr,
+        mut out_restored_tokens: u32,
+        mut out_stats: BeSparkSessionStepOutV2,
+    ) -> i32 = "be_spark_v2_load_prefix_ssd"
+    fn v2_reset_session(handle: u64, session_id: u64) -> i32 = "be_spark_v2_reset_session"
+    fn v2_phys_footprint_bytes() -> u64 = "be_spark_v2_phys_footprint_bytes"
+}
+
+priv fn map_spark_v2_rc(rc: i32) -> SparkError {
+    if rc == -1i32 { .Unavailable } else { .DispatchFailed { code: rc } }
+}
+
+/// Dynamically load `libbloodengine_cuda_spark.so` from `explicit_path`, `$BLOODENGINE_SPARK_SO`,
+/// `./libbloodengine_cuda_spark.so`, `./build/`, `/tmp/be_gate_build/`, `/usr/local/lib/`, or system paths.
+pub fn load_spark_v2_so(explicit_path: str) -> bool needs { SparkV2Sys } {
+    provide { std.mem.Arena } {
+        let c_path = std.ffi.CStr.from_str(explicit_path) catch {
+            std.Malformed { .. } => { return false }
+        }
+        SparkV2Sys.v2_load_so(c_path) == 0i32
+    }
+}
+
+/// Returns `true` when `libbloodengine_cuda_spark.so` has been loaded and bound.
+pub fn is_spark_v2_loaded() -> bool needs { SparkV2Sys } {
+    SparkV2Sys.v2_is_loaded() != 0u32
+}
+
+/// Query process physical memory footprint in bytes across the Spark v2 bridge.
+pub fn query_spark_phys_footprint_bytes() -> u64 needs { SparkV2Sys } {
+    SparkV2Sys.v2_phys_footprint_bytes()
+}
+
+/// Named directory and cluster peer paths passed across the C ABI v2 boundary when creating a Spark v2 engine.
+@derive(Eq, Show)
+pub struct SparkEngineV2Paths {
+    pub model_dir: str = "",
+    pub draft_dir: str = "",
+    pub prefix_cache_dir: str = "",
+    pub expert_ssd_dir: str = "",
+    pub engram_dir: str = "",
+    pub peer_host: str = "",
+}
+
+/// Safe handle wrapping an opaque `u64` C ABI v2 CUDA Spark engine instance.
+@derive(Copy, Eq, Show)
+pub struct SparkEngineV2Handle {
+    pub raw: u64,
+}
+
+pub fn SparkEngineV2Handle.from_raw(raw: u64) -> SparkEngineV2Handle {
+    SparkEngineV2Handle { raw: raw }
+}
+
+pub fn SparkEngineV2Handle.is_valid(h: SparkEngineV2Handle) -> bool {
+    h.raw != 0u64
+}
+
+/// Create a live C ABI v2 CUDA Spark engine instance configured with standardized cross-backend flags.
+pub fn SparkEngineV2Handle.create(
+    cfg: BeSparkRuntimeConfigV2,
+    paths: SparkEngineV2Paths,
+) -> SparkEngineV2Handle needs { SparkV2Sys } fails { SparkError } {
+    let raw = provide { std.mem.Arena } {
+        let c_model = std.ffi.CStr.from_str(paths.model_dir) catch {
+            std.Malformed { .. } => { fail .DispatchFailed { code: -2i32 } }
+        }
+        let c_draft = std.ffi.CStr.from_str(paths.draft_dir) catch {
+            std.Malformed { .. } => { fail .DispatchFailed { code: -2i32 } }
+        }
+        let c_pfx = std.ffi.CStr.from_str(paths.prefix_cache_dir) catch {
+            std.Malformed { .. } => { fail .DispatchFailed { code: -2i32 } }
+        }
+        let c_exp = std.ffi.CStr.from_str(paths.expert_ssd_dir) catch {
+            std.Malformed { .. } => { fail .DispatchFailed { code: -2i32 } }
+        }
+        let c_eng = std.ffi.CStr.from_str(paths.engram_dir) catch {
+            std.Malformed { .. } => { fail .DispatchFailed { code: -2i32 } }
+        }
+        let c_peer = std.ffi.CStr.from_str(paths.peer_host) catch {
+            std.Malformed { .. } => { fail .DispatchFailed { code: -2i32 } }
+        }
+        SparkV2Sys.v2_create_configured(cfg, c_model, c_draft, c_pfx, c_exp, c_eng, c_peer)
+    }
+    if raw == 0u64 {
+        fail .Unavailable
+    }
+    SparkEngineV2Handle { raw: raw }
+}
+
+/// Run prompt prefill across the C ABI v2 boundary, returning `(first_token, step_stats)`.
+pub fn SparkEngineV2Handle.prefill_ids(
+    h: SparkEngineV2Handle,
+    session_id: u64,
+    prompt_ids: [i32],
+) -> (i32, BeSparkSessionStepOutV2) needs { SparkV2Sys } fails { SparkError } {
+    if h.raw == 0u64 || prompt_ids.is_empty() {
+        fail .DispatchFailed { code: -2i32 }
+    }
+    let first_tok: i32 = -1i32
+    let stats = BeSparkSessionStepOutV2.zero()
+    let rc = SparkV2Sys.v2_prefill_ids(
+        h.raw,
+        session_id,
+        prompt_ids,
+        prompt_ids.len().to_u32(),
+        mut first_tok,
+        mut stats,
+    )
+    if rc != 0i32 {
+        fail map_spark_v2_rc(rc)
+    }
+    (first_tok, stats)
+}
+
+/// Run one autoregressive or multi-token SpecDec decode step into `out_tokens`, returning `(emitted, stats)`.
+pub fn SparkEngineV2Handle.decode_next(
+    h: SparkEngineV2Handle,
+    session_id: u64,
+    last_token: i32,
+    temperature: f32,
+    top_p: f32,
+    top_k: u32,
+    rng_seed: u64,
+    mut out_tokens: [i32],
+) -> (u32, BeSparkSessionStepOutV2) needs { SparkV2Sys } fails { SparkError } {
+    if h.raw == 0u64 || out_tokens.is_empty() {
+        fail .DispatchFailed { code: -2i32 }
+    }
+    let stats = BeSparkSessionStepOutV2.zero()
+    let max_out = out_tokens.len().to_u32()
+    let rc = SparkV2Sys.v2_decode_next(
+        h.raw,
+        session_id,
+        last_token,
+        temperature,
+        top_p,
+        top_k,
+        rng_seed,
+        mut out_tokens,
+        max_out,
+        mut stats,
+    )
+    if rc != 0i32 {
+        fail map_spark_v2_rc(rc)
+    }
+    let emitted = if stats.emitted_count > max_out { max_out } else { stats.emitted_count }
+    (emitted, stats)
+}
+
+/// Persist session KV prefix state to bounded SSD cache under `cache_key_hex`.
+pub fn SparkEngineV2Handle.save_prefix_ssd(
+    h: SparkEngineV2Handle,
+    session_id: u64,
+    cache_key_hex: str,
+) -> BeSparkSessionStepOutV2 needs { SparkV2Sys } fails { SparkError } {
+    if h.raw == 0u64 || cache_key_hex.is_empty() {
+        fail .DispatchFailed { code: -2i32 }
+    }
+    let stats = BeSparkSessionStepOutV2.zero()
+    let rc = provide { std.mem.Arena } {
+        let c_key = std.ffi.CStr.from_str(cache_key_hex) catch {
+            std.Malformed { .. } => { fail .DispatchFailed { code: -2i32 } }
+        }
+        SparkV2Sys.v2_save_prefix_ssd(h.raw, session_id, c_key, mut stats)
+    }
+    if rc != 0i32 {
+        fail map_spark_v2_rc(rc)
+    }
+    stats
+}
+
+/// Restore session KV prefix state from bounded SSD cache under `cache_key_hex`.
+pub fn SparkEngineV2Handle.load_prefix_ssd(
+    h: SparkEngineV2Handle,
+    session_id: u64,
+    cache_key_hex: str,
+) -> (u32, BeSparkSessionStepOutV2) needs { SparkV2Sys } fails { SparkError } {
+    if h.raw == 0u64 || cache_key_hex.is_empty() {
+        fail .DispatchFailed { code: -2i32 }
+    }
+    let restored: u32 = 0u32
+    let stats = BeSparkSessionStepOutV2.zero()
+    let rc = provide { std.mem.Arena } {
+        let c_key = std.ffi.CStr.from_str(cache_key_hex) catch {
+            std.Malformed { .. } => { fail .DispatchFailed { code: -2i32 } }
+        }
+        SparkV2Sys.v2_load_prefix_ssd(h.raw, session_id, c_key, mut restored, mut stats)
+    }
+    if rc != 0i32 {
+        fail map_spark_v2_rc(rc)
+    }
+    (restored, stats)
+}
+
+/// Reset per-session KV/SSM state cleanly inside the native v2 Spark engine.
+pub fn SparkEngineV2Handle.reset_session(
+    h: SparkEngineV2Handle,
+    session_id: u64,
+) needs { SparkV2Sys } fails { SparkError } {
+    if h.raw == 0u64 {
+        fail .DispatchFailed { code: -2i32 }
+    }
+    let rc = SparkV2Sys.v2_reset_session(h.raw, session_id)
+    if rc != 0i32 {
+        fail map_spark_v2_rc(rc)
+    }
+}
+
+/// Destroy the native C ABI v2 CUDA Spark engine instance.
+pub fn SparkEngineV2Handle.destroy(h: SparkEngineV2Handle) needs { SparkV2Sys } {
+    if h.raw != 0u64 {
+        SparkV2Sys.v2_destroy(h.raw)
+    }
+}
