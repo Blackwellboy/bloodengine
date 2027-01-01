@@ -1038,3 +1038,108 @@ test "wave27g_single_tcp_stream_parity_for_bugs_1_2_3_5" {
     assert bud_wire.contains("\"completion_tokens\":4") && !bud_wire.contains("\"reasoning_tokens\":5")
     assert resp_wire.contains("\"type\":\"response.completed\"") && resp_wire.contains("\"previous_response_id\":${std.json.encode(parent_id)}")
 }
+
+test "wave27h_v2_prefix_controls_and_ollama_gpu_unload" {
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "Qwen/Qwen3-8B",
+        model_arch: "qwen3",
+        prefix_cache_mode: "ssd",
+    })
+    st.attach_live_engine(2780u64)
+    w27g_attach_qwen_tok(mut st)
+
+    // 1. cache_salt_hash propagated on LoadPrefixSsd, Prefill, and SavePrefixSsd; bypass_cache_read on Prefill!
+    let load_salt: u64 = 0u64
+    let pf_salt: u64 = 0u64
+    let save_salt: u64 = 0u64
+    let pf_bypass = false
+    let r1 = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"model\":\"Qwen/Qwen3-8B\",\"messages\":[{\"role\":\"user\",\"content\":\"U1\"}],\"cache_salt\":\"tenant_alpha\",\"enable_thinking\":false,\"max_tokens\":2,\"temperature\":0}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2780u64 },
+            .LoadPrefixSsd { cache_salt_hash, .. } => {
+                load_salt = cache_salt_hash
+                .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Prefill { cache_salt_hash, bypass_cache_read, .. } => {
+                pf_salt = cache_salt_hash
+                pf_bypass = bypass_cache_read
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 16i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [91i32], stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { cache_salt_hash, .. } => {
+                save_salt = cache_salt_hash
+                .SavePrefix { stats: LiveStepTelemetry.zero() }
+            },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert r1.status == 200u16
+    assert load_salt != 0u64 && pf_salt == load_salt && save_salt == load_salt && !pf_bypass
+
+    // 2. skip_prefix_cache: true sets bypass_cache_read = true on Prefill!
+    let r2 = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"model\":\"Qwen/Qwen3-8B\",\"messages\":[{\"role\":\"user\",\"content\":\"U1\"}],\"skip_prefix_cache\":true,\"enable_thinking\":false,\"max_tokens\":2,\"temperature\":0}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2780u64 },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .Prefill { bypass_cache_read, .. } => {
+                pf_bypass = bypass_cache_read
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 16i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [91i32], stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert r2.status == 200u16 && pf_bypass
+
+    // 3. Ollama keep_alive: 0 triggers native GPU unload (ResetSession { unload_model: true }) & clears handle!
+    let saw_unload = false
+    let unload_handle: u64 = 0u64
+    let r3 = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(
+            .Post,
+            "/api/generate",
+            "{\"model\":\"Qwen/Qwen3-8B\",\"prompt\":\"\",\"keep_alive\":0}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .ResetSession { engine_handle, unload_model, .. } => {
+                if unload_model {
+                    saw_unload = true
+                    unload_handle = engine_handle
+                }
+                .Reset { code: 0i32 }
+            },
+            _ => .Reset { code: 0i32 },
+        }
+    }
+    assert r3.status == 200u16 && saw_unload && unload_handle == 2780u64
+    assert st.engine_handle == 0u64 && st.server_state == "unloaded"
+}

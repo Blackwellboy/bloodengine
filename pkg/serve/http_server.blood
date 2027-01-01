@@ -231,11 +231,17 @@ pub fn LiveDecodeBatchResult.unsupported() -> LiveDecodeBatchResult {
 @derive(Eq, Show)
 pub enum LiveEngineCmd {
     IsAvailable { engine_handle: u64 },
-    Prefill { engine_handle: u64, session_id: u64, prompt_ids: Vec<i32>, cache_salt_hash: u64 = 0u64 },
+    Prefill {
+        engine_handle: u64,
+        session_id: u64,
+        prompt_ids: Vec<i32>,
+        cache_salt_hash: u64 = 0u64,
+        bypass_cache_read: bool = false,
+    },
     Decode { engine_handle: u64, session_id: u64, req: LiveDecodeStepRequest },
-    SavePrefixSsd { engine_handle: u64, session_id: u64, cache_key_hex: str },
-    LoadPrefixSsd { engine_handle: u64, session_id: u64, cache_key_hex: str },
-    ResetSession { engine_handle: u64, session_id: u64 },
+    SavePrefixSsd { engine_handle: u64, session_id: u64, cache_key_hex: str, cache_salt_hash: u64 = 0u64 },
+    LoadPrefixSsd { engine_handle: u64, session_id: u64, cache_key_hex: str, cache_salt_hash: u64 = 0u64 },
+    ResetSession { engine_handle: u64, session_id: u64, unload_model: bool = false },
     PhysFootprint,
     EvalLogits { engine_handle: u64, session_id: u64, token_id: i32, vocab_cap: u32 },
     DecodeBatch {
@@ -5942,6 +5948,25 @@ priv fn apply_ollama_keep_alive_unload(mut state: HttpServerState, ka: str) {
     }
 }
 
+priv fn apply_ollama_keep_alive_unload_with(
+    mut state: HttpServerState,
+    ka: str,
+    on_engine: LiveEngineCmd -> LiveEngineReply,
+) {
+    if keep_alive_requests_immediate_unload(ka) {
+        let h = state.engine_handle
+        apply_ollama_keep_alive_unload(mut state, ka)
+        if h != 0u64 {
+            let _ = on_engine(.ResetSession {
+                engine_handle: h,
+                session_id: 0u64,
+                unload_model: true,
+            })
+            state.engine_handle = 0u64
+        }
+    }
+}
+
 @overflow(wrap)
 priv fn hash_token_ids_fnv64(ids: [i32]) -> u64 {
     let h: u64 = 14695981039346656037u64
@@ -6537,6 +6562,7 @@ priv fn probe_and_restore_verified_prefix(
     session_id: u64,
     plan: PreparedPromptPlan,
     prompt_ids: [i32],
+    cache_salt_hash: u64,
     on_engine: LiveEngineCmd -> LiveEngineReply,
 ) -> u32 {
     let prompt_tokens = prompt_ids.len().to_u32()
@@ -6632,6 +6658,7 @@ priv fn probe_and_restore_verified_prefix(
             engine_handle: state.engine_handle,
             session_id: session_id,
             cache_key_hex: load_key,
+            cache_salt_hash: cache_salt_hash,
         }) {
             .LoadPrefix { res } => res,
             _ => LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() },
@@ -6709,10 +6736,12 @@ priv fn save_turn_prefix_ssd_checkpoint(
     if !should_save_ssd {
         return saved_key_hex
     }
+    let save_salt_hash = compute_cache_salt_hash(parsed.cache_group)
     let sstats = match on_engine(.SavePrefixSsd {
         engine_handle: state.engine_handle,
         session_id: session_id,
         cache_key_hex: primary_save_key.clone(),
+        cache_salt_hash: save_salt_hash,
     }) {
         .SavePrefix { stats } => stats,
         _ => LiveStepTelemetry {
@@ -6763,6 +6792,7 @@ priv fn save_turn_prefix_ssd_checkpoint(
                     engine_handle: state.engine_handle,
                     session_id: session_id,
                     cache_key_hex: plan.strip_prefix_key_hex.clone(),
+                    cache_salt_hash: save_salt_hash,
                 }) is .SavePrefix { stats: st2 } {
                     if st2.status_code == 0i32 {
                         state.ssd_prefix_saves += 1u64
@@ -6838,13 +6868,14 @@ priv fn execute_live_turn_seeded_with(
             session_id,
             plan,
             prompt_ids,
+            cache_salt_hash,
             on_engine,
         )
     }
     // Always reset the session before Chunk 0 prefill when `skip_prefix_cache` (`bypass_cache_read`)
     // is set or when a salted (`cache_salt` / `cache_group`) `LoadPrefixSsd` missed, so stale VRAM
-    // cannot leak across bypass/salted requests. (Wave 27C will also thread `cache_salt_hash` into
-    // native `eff_tag` so native `lookup_prefix_lcp` isolates salted tenants directly.)
+    // cannot leak across bypass/salted requests; `cache_salt_hash` and `bypass_cache_read` are also
+    // threaded across C ABI v2 into native `eff_tag` and `lookup_prefix_lcp`.
     if parsed.bypass_cache_read || (!parsed.cache_group.is_empty() && cached_tokens == 0u32) {
         let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
     }
@@ -6866,6 +6897,7 @@ priv fn execute_live_turn_seeded_with(
         session_id: session_id,
         prompt_ids: prefill_slice,
         cache_salt_hash: cache_salt_hash,
+        bypass_cache_read: parsed.bypass_cache_read,
     }) {
         .Prefill { res } => res,
         _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -9110,7 +9142,7 @@ priv fn handle_ollama_chat(
     // Ollama empty-messages `keep_alive: 0` immediate unload signal (`{"model":"...","keep_alive":0}`)!
     if parsed.messages.is_empty() && parsed.prompt_text.is_empty() {
         if keep_alive_requests_immediate_unload(keep_alive) {
-            apply_ollama_keep_alive_unload(mut state, keep_alive)
+            apply_ollama_keep_alive_unload_with(mut state, keep_alive, on_engine)
             let line = format_ollama_chat_ndjson(OllamaChatLine {
                 model: model,
                 created_at: "2026-12-31T00:00:00Z",
@@ -9128,7 +9160,7 @@ priv fn handle_ollama_chat(
             .Ok(t) => t,
             .Err(e) => { return error_door_response(.Ollama, e) },
         }
-        apply_ollama_keep_alive_unload(mut state, keep_alive)
+        apply_ollama_keep_alive_unload_with(mut state, keep_alive, on_engine)
         let p_ns = (turn.prefill_us * 1000.0).to_u64()
         let d_ns = (turn.decode_us * 1000.0).to_u64()
         let timing = OllamaTimingNs {
@@ -9260,7 +9292,7 @@ priv fn handle_ollama_generate(
     let allow_stub = state.config.allow_stub_placeholders
 
     if parsed.prompt_text.is_empty() && keep_alive_requests_immediate_unload(keep_alive) {
-        apply_ollama_keep_alive_unload(mut state, keep_alive)
+        apply_ollama_keep_alive_unload_with(mut state, keep_alive, on_engine)
         let line = format_ollama_generate_ndjson(OllamaGenerateLine {
             model: model,
             created_at: "2026-12-31T00:00:00Z",
@@ -9276,7 +9308,7 @@ priv fn handle_ollama_generate(
             .Ok(t) => t,
             .Err(e) => { return error_door_response(.Ollama, e) },
         }
-        apply_ollama_keep_alive_unload(mut state, keep_alive)
+        apply_ollama_keep_alive_unload_with(mut state, keep_alive, on_engine)
         let p_ns = (turn.prefill_us * 1000.0).to_u64()
         let d_ns = (turn.decode_us * 1000.0).to_u64()
         let timing = OllamaTimingNs {
@@ -10609,8 +10641,9 @@ priv fn handle_admin_downloads_cancel(mut state: HttpServerState, req: HttpReque
 priv fn service_bridge_cmd(cmd: LiveEngineCmd) -> LiveEngineReply needs { LiveInferenceEngine } {
     match cmd {
         .IsAvailable { engine_handle } => .Avail { ok: LiveInferenceEngine.is_available(engine_handle) },
-        .Prefill { engine_handle, session_id, prompt_ids, cache_salt_hash } => {
+        .Prefill { engine_handle, session_id, prompt_ids, cache_salt_hash, bypass_cache_read } => {
             let _ = cache_salt_hash
+            let _ = bypass_cache_read
             .Prefill { res: LiveInferenceEngine.prefill_ids(engine_handle, session_id, prompt_ids) }
         },
         .Decode { engine_handle, session_id, req } => {
@@ -10622,13 +10655,16 @@ priv fn service_bridge_cmd(cmd: LiveEngineCmd) -> LiveEngineReply needs { LiveIn
             }
             .Decode { res: LiveInferenceEngine.decode_next(engine_handle, session_id, req) }
         },
-        .SavePrefixSsd { engine_handle, session_id, cache_key_hex } => {
+        .SavePrefixSsd { engine_handle, session_id, cache_key_hex, cache_salt_hash } => {
+            let _ = cache_salt_hash
             .SavePrefix { stats: LiveInferenceEngine.save_prefix_ssd(engine_handle, session_id, cache_key_hex) }
         },
-        .LoadPrefixSsd { engine_handle, session_id, cache_key_hex } => {
+        .LoadPrefixSsd { engine_handle, session_id, cache_key_hex, cache_salt_hash } => {
+            let _ = cache_salt_hash
             .LoadPrefix { res: LiveInferenceEngine.load_prefix_ssd(engine_handle, session_id, cache_key_hex) }
         },
-        .ResetSession { engine_handle, session_id } => {
+        .ResetSession { engine_handle, session_id, unload_model } => {
+            let _ = unload_model
             .Reset { code: LiveInferenceEngine.reset_session(engine_handle, session_id) }
         },
         .PhysFootprint => .Footprint { bytes: LiveInferenceEngine.phys_footprint_bytes() },
@@ -11345,6 +11381,7 @@ priv fn salvage_disconnected_prompt_prefix(
     session_id: u64,
     full_prompt_key_hex: str,
     prompt_ids: [i32],
+    cache_salt_hash: u64,
     on_engine: LiveEngineCmd -> LiveEngineReply,
 ) {
     if full_prompt_key_hex.is_empty() || prompt_ids.is_empty() {
@@ -11354,6 +11391,7 @@ priv fn salvage_disconnected_prompt_prefix(
         engine_handle: state.engine_handle,
         session_id: session_id,
         cache_key_hex: full_prompt_key_hex.clone(),
+        cache_salt_hash: cache_salt_hash,
     }) is .SavePrefix { stats } {
         if stats.status_code == 0i32 {
             state.ssd_prefix_saves += 1u64
@@ -11477,13 +11515,14 @@ priv fn try_stream_live_tcp_request(
             session_id,
             plan,
             prompt_ids,
+            cache_salt_hash,
             on_engine,
         )
     }
     // Always reset the session before Chunk 0 prefill when `skip_prefix_cache` (`bypass_cache_read`)
     // is set or when a salted (`cache_salt` / `cache_group`) `LoadPrefixSsd` missed, so stale VRAM
-    // cannot leak across bypass/salted requests. (Wave 27C will also thread `cache_salt_hash` into
-    // native `eff_tag` so native `lookup_prefix_lcp` isolates salted tenants directly.)
+    // cannot leak across bypass/salted requests; `cache_salt_hash` and `bypass_cache_read` are also
+    // threaded across C ABI v2 into native `eff_tag` and `lookup_prefix_lcp`.
     if parsed.bypass_cache_read || (!parsed.cache_group.is_empty() && cached_tokens == 0u32) {
         let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
     }
@@ -11505,6 +11544,7 @@ priv fn try_stream_live_tcp_request(
         session_id: session_id,
         prompt_ids: prefill_slice,
         cache_salt_hash: cache_salt_hash,
+        bypass_cache_read: parsed.bypass_cache_read,
     }) {
         .Prefill { res } => res,
         _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
@@ -12171,6 +12211,7 @@ priv fn try_stream_live_tcp_request(
                 session_id,
                 plan.full_prompt_key_hex,
                 prompt_ids,
+                cache_salt_hash,
                 on_engine,
             )
         }
@@ -12532,7 +12573,7 @@ priv fn try_stream_live_tcp_request(
     }
 
     if is_ollama {
-        apply_ollama_keep_alive_unload(mut state, parsed.keep_alive)
+        apply_ollama_keep_alive_unload_with(mut state, parsed.keep_alive, on_engine)
     }
 
     if disconnected && !parsed.no_store_cache && pfx_enabled && prompt_tokens > 0u32 {
@@ -12541,6 +12582,7 @@ priv fn try_stream_live_tcp_request(
             session_id,
             plan.full_prompt_key_hex,
             prompt_ids,
+            cache_salt_hash,
             on_engine,
         )
     } else if !disconnected && !parsed.no_store_cache {
@@ -13162,6 +13204,7 @@ priv fn close_peer_at(
                     sess_id,
                     st_rt.plan.full_prompt_key_hex,
                     st_rt.prompt_ids,
+                    compute_cache_salt_hash(st_rt.parsed.cache_group),
                     on_engine,
                 )
             }
@@ -13819,7 +13862,7 @@ priv fn finalize_batch_stream_slot(
     }
 
     if rt.is_ollama {
-        apply_ollama_keep_alive_unload(mut state, rt.parsed.keep_alive)
+        apply_ollama_keep_alive_unload_with(mut state, rt.parsed.keep_alive, on_engine)
     }
 
     let pfx_enabled = state.config.prefix_cache_mode != "off"
@@ -13996,6 +14039,7 @@ priv fn try_admit_streaming_request_into_batch(
             session_id,
             plan,
             prompt_ids,
+            compute_cache_salt_hash(parsed.cache_group),
             on_engine,
         )
     }
@@ -14681,8 +14725,8 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
             let slot_salt_hash = compute_cache_salt_hash(srv.peers[pidx].stream_opt[0].parsed.cache_group)
             // Always reset the session before Chunk 0 prefill when `skip_prefix_cache` (`bypass_cache_read`)
             // is set or when a salted (`cache_salt` / `cache_group`) `LoadPrefixSsd` missed, so stale VRAM
-            // cannot leak across bypass/salted requests. (Wave 27C will also thread `cache_salt_hash` into
-            // native `eff_tag` so native `lookup_prefix_lcp` isolates salted tenants directly.)
+            // cannot leak across bypass/salted requests; `cache_salt_hash` and `bypass_cache_read` are also
+            // threaded across C ABI v2 into native `eff_tag` and `lookup_prefix_lcp`.
             if comp == 0u32 && !explicit_delta && (slot_bypass || (slot_salted && srv.peers[pidx].stream_opt[0].cached_tokens == 0u32)) {
                 let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: sess_id })
             }
@@ -14691,6 +14735,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 session_id: sess_id,
                 prompt_ids: chunk_ids,
                 cache_salt_hash: slot_salt_hash,
+                bypass_cache_read: comp == 0u32 && slot_bypass,
             }) {
                 .Prefill { res } => res,
                 _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },

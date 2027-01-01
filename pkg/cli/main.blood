@@ -1754,11 +1754,9 @@ priv fn dispatch_metal_v2_serve_cmd(
         .IsAvailable { engine_handle } => {
             .Avail { ok: engine_handle != 0u64 && bloodengine.metal.is_metal_v2_loaded() }
         },
-        .Prefill { engine_handle, session_id, prompt_ids, cache_salt_hash } => {
-            // Wave 27C will also thread `cache_salt_hash` across C ABI v2 into native `eff_tag`
-            // so native `lookup_prefix_lcp` isolates salted tenants without touching Blood.
-            let _ = cache_salt_hash
+        .Prefill { engine_handle, session_id, prompt_ids, cache_salt_hash, bypass_cache_read } => {
             let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
+            let _ = try h.set_prefix_controls(cache_salt_hash, bypass_cache_read)
             match try h.prefill_ids(session_id, prompt_ids) {
                 .Ok((first_tok, st)) => .Prefill {
                     res: bloodengine.serve.LivePrefillResult {
@@ -1921,8 +1919,9 @@ priv fn dispatch_metal_v2_serve_cmd(
                 },
             }
         },
-        .SavePrefixSsd { engine_handle, session_id, cache_key_hex } => {
+        .SavePrefixSsd { engine_handle, session_id, cache_key_hex, cache_salt_hash } => {
             let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
+            let _ = try h.set_prefix_controls(cache_salt_hash, false)
             match try h.save_prefix_ssd(session_id, cache_key_hex) {
                 .Ok(st) => .SavePrefix {
                     stats: bloodengine.serve.LiveStepTelemetry {
@@ -1954,8 +1953,9 @@ priv fn dispatch_metal_v2_serve_cmd(
                 },
             }
         },
-        .LoadPrefixSsd { engine_handle, session_id, cache_key_hex } => {
+        .LoadPrefixSsd { engine_handle, session_id, cache_key_hex, cache_salt_hash } => {
             let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
+            let _ = try h.set_prefix_controls(cache_salt_hash, false)
             match try h.load_prefix_ssd(session_id, cache_key_hex) {
                 .Ok((restored, st)) => .LoadPrefix {
                     res: bloodengine.serve.LivePrefixLoadResult {
@@ -1984,11 +1984,18 @@ priv fn dispatch_metal_v2_serve_cmd(
                 },
             }
         },
-        .ResetSession { engine_handle, session_id } => {
+        .ResetSession { engine_handle, session_id, unload_model } => {
             let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
-            match try h.reset_session(session_id) {
-                .Ok(_) => .Reset { code: 0i32 },
-                .Err(_) => .Reset { code: -1i32 },
+            if unload_model {
+                match try h.unload() {
+                    .Ok(true) => .Reset { code: 0i32 },
+                    _ => .Reset { code: -1i32 },
+                }
+            } else {
+                match try h.reset_session(session_id) {
+                    .Ok(_) => .Reset { code: 0i32 },
+                    .Err(_) => .Reset { code: -1i32 },
+                }
             }
         },
         .PhysFootprint => .Footprint { bytes: bloodengine.metal.query_phys_footprint_bytes() },
