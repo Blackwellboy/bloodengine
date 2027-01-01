@@ -10301,6 +10301,9 @@ static bool spark_copy_state_tail(
             namespace hy = bloodengine::spark::hy41;
             auto* rt = e->hy41_rt;
             /* SWA circular-ring overwrite guard on Hy4.1 ring layers! */
+            // DFly normally rolls back at the next forward. A save can come first.
+            // The slot check above already requires the exact committed position.
+            if (!restore && rt->last_seq_len > seq_len) rt->rollback_if_needed(e, seq_len);
             if (!restore && rt->last_seq_len != seq_len) return false;
             const size_t elem_b = (rt->kv_mode == hy::kKvModeFp8G32) ? 1ULL : sizeof(__nv_bfloat16);
             const bool is_bf16 = (elem_b == 2ULL);
@@ -12126,6 +12129,10 @@ extern "C" int32_t be_engine_generate(
         (e->frontier_kind == 6u && e->kimi31_rt   && e->kimi31_rt->has_native_spec()) ||
         (e->frontier_kind == 7u && e->mistral5_rt && e->mistral5_rt->has_native_spec()) ||
         (e->frontier_kind == 8u && e->inkling2_rt && e->inkling2_rt->has_native_spec()))) {
+        // These native calls bypass forward_causal_internal's position update.
+        if (e->frontier_kind != 1u) e->slot_recurrent_pos[0] = 0u;
+        // Mistral 5 and Inkling-2 have read an accepted guess that ends the reply; the count of words doesn't show it.
+        bool end_word_read = false;
         if (e->frontier_kind == 1u && e->qwen4_rt) {
             /* Qwen4 Native 1-Step MTP Speculative Decoding (0-ULP Greedy AR Parity!) */
             while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
@@ -12161,6 +12168,7 @@ extern "C" int32_t be_engine_generate(
                 ++dec_steps;
                 st.spec_draft_tokens += n_draft;
                 st.spec_accepted_tokens += n_acc;
+                end_word_read = (n_emit == n_acc);
                 for (uint32_t k = 0u; k < n_emit && gen < max_new_tokens; ++k) {
                     out_tokens[gen++] = emitted[k];
                     history.push_back(emitted[k]);
@@ -12325,6 +12333,7 @@ extern "C" int32_t be_engine_generate(
                 ++dec_steps;
                 st.spec_draft_tokens += n_draft;
                 st.spec_accepted_tokens += n_acc;
+                end_word_read = (n_emit == n_acc);
                 for (uint32_t k = 0u; k < n_emit && gen < max_new_tokens; ++k) {
                     out_tokens[gen++] = emitted[k];
                     history.push_back(emitted[k]);
@@ -12460,6 +12469,7 @@ extern "C" int32_t be_engine_generate(
                 ++dec_steps;
                 st.spec_draft_tokens += n_draft;
                 st.spec_accepted_tokens += n_acc;
+                end_word_read = (n_emit == n_acc);
                 for (uint32_t k = 0u; k < n_emit && gen < max_new_tokens; ++k) {
                     out_tokens[gen++] = emitted[k];
                     history.push_back(emitted[k]);
@@ -12481,6 +12491,7 @@ extern "C" int32_t be_engine_generate(
                 ++dec_steps;
                 st.spec_draft_tokens += n_draft;
                 st.spec_accepted_tokens += n_acc;
+                end_word_read = (n_emit == n_acc);
                 for (uint32_t k = 0u; k < n_emit && gen < max_new_tokens; ++k) {
                     out_tokens[gen++] = emitted[k];
                     history.push_back(emitted[k]);
@@ -12489,6 +12500,9 @@ extern "C" int32_t be_engine_generate(
                     if (e->is_eos(next_tok, eos_token_id)) break;
                 }
             }
+        }
+        if (e->frontier_kind != 1u && !end_word_read && pos == prompt_len + gen - 1u) {
+            e->slot_recurrent_pos[0] = pos;
         }
     } else if (enable_ngram_spec && e->frontier_kind == 0u && rec_spec_ok) {
         /* Rule-0 Adaptive O(1) Ring-Hash Self-Speculative Decoding with Single-Pass Shared-X LM-Head Verify & Recurrent Rollback! */
@@ -13572,6 +13586,13 @@ extern "C" int32_t be_engine_decode_step_greedy(
 
     /* 2. Frontier 6-Family Native SpecDec (Qwen4 MTP, Hy4.1 DFly2.1, Ling-3.3 DSpark, DS4.1 DSpark, GLM-5.4 DFlash2, Kimi-K3.1 DFlash2) */
     if (enable_spec != 0u && e->frontier_kind != 0u) {
+        // Each emitted token accounts for one committed input (anchor plus
+        // accepted drafts). Never publish the width of the verification pass.
+        auto commit_rows = [&](uint32_t count) {
+            *out_count = count;
+            e->slot_recurrent_pos[0] = pos + count;
+        };
+        if (e->frontier_kind != 1u) e->slot_recurrent_pos[0] = 0u;
         if (!e->step_frontier_checked) {
             if (!prepare_frontier_rollback(e, &e->step_frontier_ok)) return BE_ERR_COMM_FAILED;
             e->step_frontier_checked = true;
@@ -13628,7 +13649,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
                         break;
                     }
                 }
-                *out_count = n_emit;
+                commit_rows(n_emit);
                 if (out_drafted) *out_drafted = kd;
                 if (out_accepted) *out_accepted = acc;
                 return BE_OK;
@@ -13640,7 +13661,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
             if (!check_roce_synced(e, "hy41_step_ar_sync")) return BE_ERR_COMM_FAILED;
             e->step_history.push_back(next_tok);
             out_tokens[0] = next_tok;
-            *out_count = 1u;
+            commit_rows(1u);
             return BE_OK;
         } else if (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->has_native_spec()) {
             std::vector<int32_t> draft, verify_in;
@@ -13692,7 +13713,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
                 }
                 e->ling33_rt->dspark_commit_taps(e, pos, acc + 1u);
                 e->ling33_rt->observe_spec(kd, acc);
-                *out_count = n_emit;
+                commit_rows(n_emit);
                 if (out_drafted) *out_drafted = kd;
                 if (out_accepted) *out_accepted = acc;
                 return BE_OK;
@@ -13706,7 +13727,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
             if (!check_roce_synced(e, "l33_step_ar_sync")) return BE_ERR_COMM_FAILED;
             e->step_history.push_back(next_tok);
             out_tokens[0] = next_tok;
-            *out_count = 1u;
+            commit_rows(1u);
             return BE_OK;
         } else if (e->frontier_kind == 4u && e->ds41_rt && e->ds41_rt->has_native_spec() && spec_room) {
             int32_t emitted[16]{};
@@ -13722,7 +13743,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
                     out_tokens[k] = emitted[k];
                     e->step_history.push_back(emitted[k]);
                 }
-                *out_count = n_emit;
+                commit_rows(n_emit);
                 if (out_drafted) *out_drafted = n_draft;
                 if (out_accepted) *out_accepted = n_acc;
                 return BE_OK;
@@ -13739,7 +13760,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
                     out_tokens[k] = emitted[k];
                     e->step_history.push_back(emitted[k]);
                 }
-                *out_count = n_emit;
+                commit_rows(n_emit);
                 if (out_drafted) *out_drafted = n_draft;
                 if (out_accepted) *out_accepted = n_acc;
                 return BE_OK;
@@ -13770,7 +13791,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
                     out_tokens[j] = emitted[j];
                     e->step_history.push_back(emitted[j]);
                 }
-                *out_count = n_emit;
+                commit_rows(n_emit);
                 if (out_drafted) *out_drafted = static_cast<uint32_t>(draft.size());
                 if (out_accepted) *out_accepted = acc;
                 return BE_OK;
@@ -13783,7 +13804,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
             if (!check_roce_synced(e, "glm54_step_ar_sync")) return BE_ERR_COMM_FAILED;
             e->step_history.push_back(next_tok);
             out_tokens[0] = next_tok;
-            *out_count = 1u;
+            commit_rows(1u);
             return BE_OK;
         } else if (e->frontier_kind == 6u && e->kimi31_rt && e->kimi31_rt->has_native_spec()) {
             std::vector<int32_t> draft, verify_in;
@@ -13838,7 +13859,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
                 }
                 e->kimi31_rt->dflash_commit_taps(e, pos, acc + 1u);
                 e->kimi31_rt->observe_spec(kd, acc);
-                *out_count = n_emit;
+                commit_rows(n_emit);
                 if (out_drafted) *out_drafted = kd;
                 if (out_accepted) *out_accepted = acc;
                 return BE_OK;
@@ -13852,7 +13873,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
             if (!check_roce_synced(e, "k31_step_ar_sync")) return BE_ERR_COMM_FAILED;
             e->step_history.push_back(next_tok);
             out_tokens[0] = next_tok;
-            *out_count = 1u;
+            commit_rows(1u);
             return BE_OK;
         } else if (e->frontier_kind == 7u && e->mistral5_rt && e->mistral5_rt->has_native_spec() && spec_room && e->step_frontier_ok) {
             int32_t emitted[4]{};
@@ -13866,7 +13887,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
                     out_tokens[k] = emitted[k];
                     e->step_history.push_back(emitted[k]);
                 }
-                *out_count = n_emit;
+                commit_rows(n_emit);
                 if (out_drafted) *out_drafted = n_draft;
                 if (out_accepted) *out_accepted = n_acc;
                 return BE_OK;
@@ -13883,7 +13904,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
                     out_tokens[k] = emitted[k];
                     e->step_history.push_back(emitted[k]);
                 }
-                *out_count = n_emit;
+                commit_rows(n_emit);
                 if (out_drafted) *out_drafted = n_draft;
                 if (out_accepted) *out_accepted = n_acc;
                 return BE_OK;

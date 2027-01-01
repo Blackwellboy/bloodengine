@@ -63,6 +63,19 @@ RUNTIME = r"""
         if (logits) e->d_argmax[0] = int(s.back());
         return true;
     }
+    // Two guesses per step, right unless MISS is set. As in the runtime, an accepted end word has been read too.
+    template<class E> bool generate_mtp_spec(E* e, int tok, unsigned pos, unsigned max_emit, int eos, int32_t* out,
+                                             unsigned& n, unsigned& drafted, unsigned& accepted) {
+        drafted = std::min(2u, max_emit - 1);
+        for (unsigned j = 0; j <= drafted; ++j) {
+            forward_rows(e, &tok, nullptr, 1, pos + j, nullptr, true);
+            out[n++] = tok = e->d_argmax[0];
+            if (j == drafted || getenv("MISS")) break;
+            ++accepted;
+            if (tok == eos) { forward_rows(e, &tok, nullptr, 1, pos + j + 1, nullptr, false); break; }
+        }
+        return true;
+    }
 """
 
 
@@ -74,6 +87,10 @@ enum { M5_NODE_LINEAR_ATTN = 1, M5_NODE_SPARSE_ATTN = 2 };
 struct Mistral5Runtime {""")
     start = source.index("bool loaded = false;", source.index("struct Mistral5Runtime {"))
     source = source[:start] + RUNTIME + source[source.index("template <class... A> void reset_state", start):]
+    tail = source.index("template <class... A> void reset_state", start)
+    source = source[:tail] + source[tail:].replace("has_native_spec() const { return false; }", "has_native_spec() const { return true; }", 1).replace(
+        "    template <class... A> bool generate_mtp_spec(A&&...) { return false; }\n", "", 1).replace(
+        "void reset_state(A&&...) {}", "void reset_state(A&&...) { for (auto* x : {&q, &k, &v, &s}) std::fill(x->begin(), x->end(), 0.f); }", 1)
     source = source.replace("#if defined(__CUDACC__)\n    bool cacheable", "#if 1\n    bool cacheable")
     for fn in ("static size_t spark_state_tail_bytes(", "static bool spark_copy_state_tail("):
         guard = source.index("#if defined(__CUDACC__)", source.index(fn))
@@ -91,6 +108,25 @@ CHECK = r"""
     int32_t words[8];
     unsigned n = 0;
     be_gen_stats_t st{};
+    if (argc > 3) {
+        // A reply that ends with word `end`, saved, then loaded and read on.
+        const int end = atoi(argv[3]);
+        assert(be_engine_generate(e, ids.data(), ids.size(), 8, end, 1, nullptr, words, &n, &st) == BE_OK);
+        assert(words[n-1] == end);
+        ids.insert(ids.end(), words, words + n);
+        const unsigned saved = ids.size() - 1;
+        const bool kept = be_engine_save_kv_ssd(e, getenv("FILE"), saved, nullptr) == BE_OK;
+        int32_t cold, hot = -1;
+        assert(be_engine_reset_state(e) == BE_OK);
+        assert(be_engine_prefill_greedy(e, ids.data(), ids.size(), 0, 0, &cold, nullptr) == BE_OK);
+        if (kept) {
+            assert(be_engine_reset_state(e) == BE_OK);
+            assert(be_engine_load_kv_ssd(e, getenv("FILE"), &n, nullptr) == BE_OK && n == saved);
+            assert(be_engine_prefill_greedy(e, ids.data() + saved, 1, saved, 0, &hot, nullptr) == BE_OK);
+        }
+        printf("%d %d %d\n", kept, cold, hot);
+        return 0;
+    }
     assert(be_engine_generate(e, ids.data(), ids.size(), 8, -1, 0, getenv("FILE"),
                               words, &n, &st) == BE_OK && n == 8);
     assert(e->mistral5_rt->first_pos == st.prefix_hit_tokens);
@@ -127,3 +163,18 @@ with TemporaryDirectory() as directory:
                 assert cold[0] == 0
                 hot = run(saved + 1, **cache)
                 assert hot == [saved, *cold[1:]], (count, saved, key, cold, hot)
+
+    # A guessed end word has been read already: such a reply isn't saved one word short.
+    words = run(40)[1:]
+    for at, end in enumerate(words[1:5], 1):
+        if end in words[:at]:
+            continue
+        for miss in (False, True):
+            env = {"FILE": tmp / f"end{at}{miss}", **({"MISS": "1"} if miss else {})}
+            p = subprocess.run([tmp / "loader", tmp, "40", str(end)], env=dict(os.environ, **env),
+                               capture_output=True, text=True)
+            assert p.returncode == 0, p.stderr
+            kept, cold, hot = map(int, p.stdout.split())
+            # Every step emits three words: a guess, a guess and the model's own.
+            assert kept == (miss or at % 3 == 0), (at, miss)
+            assert not kept or cold == hot, (at, miss, cold, hot)
