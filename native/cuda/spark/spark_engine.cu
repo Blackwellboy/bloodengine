@@ -4134,6 +4134,8 @@ struct be_engine {
     /* 0-ULP 8-Band Cauchy-Schwarz Certified Shortlist LM Head (TP=1 & TP=2/3/4 Block-16!) */
     bloodengine::spark::fast::SparkCertifiedLmHead cert_head;
     bool cert_head_ready = false;
+    /* Set while a caller reads d_logits: a runtime with its own short-list head must then fill them all. */
+    bool need_all_logits = false;
 
     /* Pinned host staging for zero-overhead Graph H2D/D2H transfers (Guardrail G2!) */
     int32_t* h_tok_pin = nullptr;
@@ -10855,8 +10857,10 @@ extern "C" int32_t be_engine_forward_logits(
     // The short list finds the best token without computing the other logits.
     const bool short_list = e->cert_head_ready;
     e->cert_head_ready = false;
+    e->need_all_logits = true;
     const bool ran = forward_causal_internal(e, e->d_tok_in, seq_len, start_pos, nullptr, 0u, true, false, token_ids);
     e->cert_head_ready = short_list;
+    e->need_all_logits = false;
     if (!ran || e->roce_fault) return BE_ERR_COMM_FAILED;
     cudaStreamSynchronize(e->stream);
     if (!check_roce_synced(e, "forward_logits_sync")) return BE_ERR_COMM_FAILED;
@@ -15102,8 +15106,10 @@ extern "C" int32_t be_engine_forward_logits_slot(
     if (!put_tokens(e, token_ids + off, rem)) return BE_ERR_DISPATCH_FAILED;
     const bool saved_cert = e->cert_head_ready;
     e->cert_head_ready = false;
+    e->need_all_logits = true;
     const bool ran = forward_causal_internal(e, e->d_tok_in, rem, start_pos + off, nullptr, slot_idx, true, false, token_ids + off);
     e->cert_head_ready = saved_cert;
+    e->need_all_logits = false;
     if (!ran || e->roce_fault) return BE_ERR_COMM_FAILED;
 
     const float* d_src_logits = e->d_logits;
@@ -15235,6 +15241,7 @@ static bool spark_forward_and_sample_slot(
     /* Full exact logits required for T > 0, penalties, logit_bias, FSM bitmask, or online logprobs! */
     const bool saved_cert = e->cert_head_ready;
     e->cert_head_ready = false;
+    e->need_all_logits = true;
     bool ran = false;
     if (can_slot_graph) {
         e->h_pos_pin[0] = static_cast<int32_t>(start_pos);
@@ -15264,6 +15271,7 @@ static bool spark_forward_and_sample_slot(
         ran = forward_causal_internal(e, d_toks, M, start_pos, nullptr, slot_idx, true, capture_taps, h_toks);
     }
     e->cert_head_ready = saved_cert;
+    e->need_all_logits = false;
     if (!ran || e->roce_fault) return false;
 
     const float* d_src_logits = e->d_logits;
@@ -16100,9 +16108,11 @@ extern "C" int32_t be_engine_step_multi_slot_async(
 #if defined(__CUDACC__)
             const bool saved_cert = e->cert_head_ready;
             e->cert_head_ready = false;
+            e->need_all_logits = true;
             const bool ran = forward_causal_internal(e, d_slot_toks + off, rem, r.start_pos + off, nullptr,
                                                      r.slot_idx, true, false, h_slot_toks + off);
             e->cert_head_ready = saved_cert;
+            e->need_all_logits = false;
             if (!ran || e->roce_fault) return BE_ERR_COMM_FAILED;
 
             const float* d_src_logits = e->d_logits;
@@ -16395,9 +16405,11 @@ extern "C" int32_t be_engine_step_multi_slot_sampled(
         } else {
             const bool saved_cert = e->cert_head_ready;
             e->cert_head_ready = false;
+            e->need_all_logits = true;
             const bool ran = forward_causal_internal(e, e->d_batch_tok_in + b, 1u, s.start_pos, nullptr,
                                                      s.slot_idx, true, false, &s.token_id);
             e->cert_head_ready = saved_cert;
+            e->need_all_logits = false;
             if (!ran || e->roce_fault) return BE_ERR_COMM_FAILED;
 
             const CertSampleConfig ccfg = make_cert_config(
