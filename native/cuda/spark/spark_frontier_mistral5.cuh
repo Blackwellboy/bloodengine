@@ -3831,7 +3831,7 @@ struct Mistral5Runtime {
             e->prof_mark(be_engine::PB_LM_HEAD);
             const uint32_t n_lm = record_verify_slots ? M : 1u;
             const float* lm_in  = record_verify_slots ? e->d_norm : (e->d_norm + static_cast<size_t>(M - 1u) * dim);
-            if (ar_proxy2_enabled && proxy2_head_ready && !e->exact_prefill_parity) {
+            if (ar_proxy2_enabled && proxy2_head_ready && !e->need_all_logits && !e->exact_prefill_parity) {
                 if (proxy2_head.run_argmax(lm_in, n_lm, e->d_argmax, e->stream, pdl) != cudaSuccess) return false;
                 e->cur_launches += 3u;
             } else {
@@ -3908,7 +3908,9 @@ struct Mistral5Runtime {
                                (d_graph_pos != nullptr) && (h_pos_pin != nullptr);
 
         if (use_graph) {
-            const uint32_t lg = record_verify_slots ? 3u : (!compute_logits ? 0u : (e->cert_head_ready ? 2u : 1u));
+            const bool quick_lm = !e->need_all_logits &&
+                (e->cert_head_ready || (ar_proxy2_enabled && proxy2_head_ready && !e->exact_prefill_parity));
+            const uint32_t lg = record_verify_slots ? 3u : (!compute_logits ? 0u : (quick_lm ? 2u : 1u));
             if (graph_ready[M][lg] && graph_ids_ptr[M][lg] != d_ids) {
                 cudaGraphExecDestroy(graph_execs[M][lg]);
                 cudaGraphDestroy(graphs[M][lg]);

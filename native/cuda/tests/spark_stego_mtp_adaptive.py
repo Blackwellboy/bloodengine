@@ -57,7 +57,8 @@ def build_and_run_host_tests() -> None:
         q4_src,
         "/* ============================================================================\n"
         " * 7. Hardened Sibling PLE Sidecar Discovery",
-        "} // namespace bloodengine::spark::qwen4",
+        "/* ============================================================================\n"
+        " * Wave 26C: Blackwell BF16 Tensor-Core Sparse QSA Attention Prefill",
     )
     prompt_and_ctrl = extract_between(
         mtp_src,

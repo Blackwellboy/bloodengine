@@ -8358,11 +8358,10 @@ test "wave19b_mac_issue65_audit: real EvalLogits HTTP 200 (chat/completions stre
         let wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${req_s.len()}\r\nConnection: close\r\n\r\n${req_s}"
         let _ = try std.sys.Net.send(cli, std.bytes.of_str(wire))
         let rx = std.bytes.Bytes.with_capacity(2048u64)
-        let ticks: u32 = 0u32
-        while ticks < 200u32 {
+        let deadline = std.perf.now_ns() + 10_000_000_000u64
+        while std.perf.now_ns() < deadline {
             let _ = srv.poll_and_step(mut st_unatt, |_| .Avail { ok: false }, |_| .Unavailable)
             if recv_nb_into_buf(cli, mut rx) { break }
-            ticks += 1u32
         }
         std.sys.Net.close_quiet(move cli)
         srv.close()
