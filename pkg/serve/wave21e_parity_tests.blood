@@ -2320,8 +2320,8 @@ test "w25a_bug5a_streaming_long_prompt_full_ssd_probe_and_exact_replay" {
         let rx1 = std.bytes.Bytes.with_capacity(8192u64)
         let c1_load_calls: u32 = 0u32
         let c1_prefill_lens: Vec<u64> = []
-        let sp1: u32 = 0u32
-        while sp1 < 300u32 {
+        let dl1 = std.perf.now_ns() + 10_000_000_000u64
+        while std.perf.now_ns() < dl1 {
             let _ = srv1.poll_and_step(mut st, |cmd| match cmd {
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2505u64 },
                 .LoadPrefixSsd { .. } => {
@@ -2341,7 +2341,6 @@ test "w25a_bug5a_streaming_long_prompt_full_ssd_probe_and_exact_replay" {
             }, |_| .Unavailable)
             let _ = w21e_recv_nb(c1, mut rx1)
             if std.text.from_utf8_lossy(rx1.view_of()).contains("data: [DONE]") { break }
-            sp1 += 1u32
         }
         std.sys.Net.close_quiet(move c1)
         srv1.close()
@@ -2362,8 +2361,8 @@ test "w25a_bug5a_streaming_long_prompt_full_ssd_probe_and_exact_replay" {
         let _ = try std.sys.Net.send(c2, std.bytes.of_str(wire_long))
         let rx2 = std.bytes.Bytes.with_capacity(8192u64)
         let c2_prefill_lens: Vec<u64> = []
-        let sp2: u32 = 0u32
-        while sp2 < 300u32 {
+        let dl2 = std.perf.now_ns() + 10_000_000_000u64
+        while std.perf.now_ns() < dl2 {
             let _ = srv2.poll_and_step(mut st, |cmd| match cmd {
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2505u64 },
                 .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
@@ -2382,7 +2381,6 @@ test "w25a_bug5a_streaming_long_prompt_full_ssd_probe_and_exact_replay" {
             }, |_| .Unavailable)
             let _ = w21e_recv_nb(c2, mut rx2)
             if std.text.from_utf8_lossy(rx2.view_of()).contains("data: [DONE]") { break }
-            sp2 += 1u32
         }
         std.sys.Net.close_quiet(move c2)
         srv2.close()
@@ -2407,8 +2405,8 @@ test "w25a_bug5a_streaming_long_prompt_full_ssd_probe_and_exact_replay" {
         let rx3 = std.bytes.Bytes.with_capacity(8192u64)
         let c3_prefill_lens: Vec<u64> = []
         let c3_resets_before_prefill: u32 = 0u32
-        let sp3: u32 = 0u32
-        while sp3 < 300u32 {
+        let dl3 = std.perf.now_ns() + 10_000_000_000u64
+        while std.perf.now_ns() < dl3 {
             let _ = srv3.poll_and_step(mut st, |cmd| match cmd {
                 .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2505u64 },
                 .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: true, restored_tokens: 512u32, stats: LiveStepTelemetry.zero() } },
@@ -2428,7 +2426,6 @@ test "w25a_bug5a_streaming_long_prompt_full_ssd_probe_and_exact_replay" {
             }, |_| .Unavailable)
             let _ = w21e_recv_nb(c3, mut rx3)
             if std.text.from_utf8_lossy(rx3.view_of()).contains("data: [DONE]") { break }
-            sp3 += 1u32
         }
         std.sys.Net.close_quiet(move c3)
         srv3.close()

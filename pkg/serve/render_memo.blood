@@ -23,6 +23,9 @@ pub enum ChatTemplateFamily {
     Glm5,
     KimiK2,
     MiniCpmO,
+    /// Older Hunyuan chat models: `<｜hy_User｜>` / `<｜hy_Assistant｜>`.
+    HunYuan,
+    /// Hy4 / Hy4.1: `<｜hy_start:opensource｜>role<｜hy_middle:opensource｜>..<｜hy_end:opensource｜>`.
     Hy41,
     Ling33,
     MiMo,
@@ -89,7 +92,14 @@ pub fn detect_chat_template_family(arch: str, model_id: str) -> ChatTemplateFami
     if a.contains("hunyuan") || a.contains("hy4") || a.contains("hy_v")
         || m.contains("hunyuan") || m.contains("hy-4") || m.contains("hy4")
     {
-        return .Hy41
+        for id in [a, m] {
+            if id.contains("hy4") || id.contains("hy-4") || id.contains("hy_4") || id.contains("hy_v4")
+                || id.contains("hunyuan_v4") || id.contains("hunyuan-4")
+            {
+                return .Hy41
+            }
+        }
+        return .HunYuan
     }
     if a.contains("bailing") || a.contains("ling3") || a.contains("ling_") || a == "ling"
         || m.contains("bailing") || m.contains("ling-3") || m.contains("ling3") || m.contains("ring-")
@@ -135,6 +145,8 @@ pub fn detect_chat_template_family_with_template(
             }
             return .Glm4
         }
+        if chat_template.contains("<｜hy_start") { return .Hy41 }
+        if chat_template.contains("<｜hy_User｜>") { return .HunYuan }
         if chat_template.contains("<role>HUMAN</role>") { return .Ling33 }
         if chat_template.contains("<|channel|>") && chat_template.contains("<|message|>") { return .Harmony }
         if chat_template.contains("<|turn>") { return .Gemma34 }
@@ -374,6 +386,32 @@ pub fn fold_strict_alternation_messages(
         })
     }
     if family == .Qwen4 { return order_tool_results_by_call(out) }
+    if family == .Hy41 { return join_tool_results(order_tool_results_by_call(out)) }
+    out
+}
+
+/// Hy4.1 has one `tool` turn for all results of an assistant turn. The tags between two results go in here,
+/// the outer ones with the turn.
+priv fn join_tool_results(messages: [ChatMessage]) -> Vec<ChatMessage> {
+    let out: Vec<ChatMessage> = Vec.with_capacity(messages.len())
+    for msg in messages {
+        if msg.role != "tool" || out.is_empty() || out[out.len() - 1u64].role != "tool" {
+            out.push(msg.clone())
+            continue
+        }
+        let last = out.len() - 1u64
+        let between = "</tool_response:opensource><tool_response:opensource>"
+        if out[last].parts.is_empty() && msg.parts.is_empty() {
+            out[last].content.push(between)
+            out[last].content.push(msg.content)
+        } else {
+            if out[last].parts.is_empty() { out[last].parts.push(.Text { text: out[last].content.clone() }) }
+            out[last].parts.push(.Text { text: between })
+            if msg.parts.is_empty() { out[last].parts.push(.Text { text: msg.content.clone() }) }
+            for pt in msg.parts { out[last].parts.push(clone_content_part(pt)) }
+        }
+        out[last].media_count += msg.media_count
+    }
     out
 }
 
@@ -553,9 +591,9 @@ priv fn python_spaced_json(raw_json: str) -> str {
     std.text.from_utf8_lossy(buf.view_of())
 }
 
-/// Qwen4 lists one tool per line, not as one JSON array.
+/// Qwen4 and Hy4.1 list one tool per line, not as one JSON array. Hy4.1 lists the bare function.
 priv fn serialize_tools_for_family(family: ChatTemplateFamily, tools: [ToolDefSpec]) -> str {
-    if family != .Qwen4 { return serialize_tools_preserving_order(tools) }
+    if family != .Qwen4 && family != .Hy41 { return serialize_tools_preserving_order(tools) }
     let out = ""
     let i: u64 = 0u64
     while i < tools.len() {
@@ -574,6 +612,9 @@ priv fn serialize_tools_for_family(family: ChatTemplateFamily, tools: [ToolDefSp
             one.push(tools[i].raw_parameters_json)
             one.push("}}")
         }
+        if family == .Hy41 && one.starts_with("{\"type\":\"function\",\"function\":") {
+            one = one[30u64..one.len() - 1u64].clone()
+        }
         out.push(python_spaced_json(one))
         out.push("\n")
         i += 1u64
@@ -589,13 +630,14 @@ priv fn render_message_body(msg: ChatMessage, family: ChatTemplateFamily) -> str
     for pt in msg.parts {
         match pt {
             .Text { text } => {
-                if !out.is_empty() && family != .Qwen4 { out.push("\n") }
+                if !out.is_empty() && family != .Qwen4 && family != .Hy41 { out.push("\n") }
                 out.push(text)
             },
             .Image { url: _, detail: _ } => {
                 match family {
                     .Gemma34 | .Gemma3 => { out.push("<start_of_image>") },
                     .ChatMlQwen | .Qwen4 => { out.push("<|vision_start|><|image_pad|><|vision_end|>") },
+                    .Hy41 => { out.push("<｜hy_image▁start:opensource｜><｜hy_image▁pad:opensource｜><｜hy_image▁end:opensource｜>") },
                     .Mistral5 => { out.push("[IMG]") },
                     _ => { out.push("<image>") },
                 }
@@ -612,6 +654,7 @@ priv fn render_message_body(msg: ChatMessage, family: ChatTemplateFamily) -> str
                     .Gemma34 => { out.push("<|video|>") },
                     .Gemma3 => { out.push("<start_of_video>") },
                     .ChatMlQwen | .Qwen4 => { out.push("<|vision_start|><|video_pad|><|vision_end|>") },
+                    .Hy41 => { out.push("<｜hy_video▁start:opensource｜><｜hy_video▁pad:opensource｜><｜hy_video▁end:opensource｜>") },
                     .MiniCpmO => { out.push("(<video>./</video>)") },
                     _ => { out.push("<video>") },
                 }
@@ -695,6 +738,26 @@ priv fn qwen4_reasoning_effort_label(opts: ChatRenderOptions) -> str {
     }
 }
 
+/// Hy4.1 knows no_think and high.
+priv fn hy41_thinks(opts: ChatRenderOptions) -> bool {
+    opts.enable_thinking && !opts.utility_task && opts.reasoning_effort != .None
+}
+
+/// Takes the system text at the start of a Hy4.1 chat out of `turns`: it shares one turn with the tools and the
+/// effort, so it's part of the preamble.
+priv fn take_lead_system(family: ChatTemplateFamily, mut turns: Vec<ChatMessage>) -> str {
+    if family != .Hy41 || turns.is_empty() || turns[0].role != "system" { return "" }
+    let rest: Vec<ChatMessage> = Vec.with_capacity(turns.len())
+    let i: u64 = 1u64
+    while i < turns.len() {
+        rest.push(turns[i].clone())
+        i += 1u64
+    }
+    let text = render_message_body(turns[0], family)
+    turns = rest
+    text
+}
+
 priv fn append_tool_choice_directive_if_any(mut out: str, directive: str) {
     if !directive.is_empty() {
         out.push("\n")
@@ -705,6 +768,7 @@ priv fn append_tool_choice_directive_if_any(mut out: str, directive: str) {
 priv fn render_preamble(
     family: ChatTemplateFamily,
     tools_json: str,
+    lead_system: str,
     opts: ChatRenderOptions,
 ) -> str {
     let out = ""
@@ -936,6 +1000,20 @@ priv fn render_preamble(
             }
         },
         .Hy41 => {
+            out.push("<｜hy_start:opensource｜>system<｜hy_middle:opensource｜>")
+            if !tools_json.is_empty() {
+                out.push("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
+                out.push(tools_json)
+                out.push("</tools>\n\nFor function call returns, you should first print <tool_calls:opensource>\nFor each function call, you should return object like:\n<tool_call:opensource>{function-name}<arg_key:opensource>{arg-key-1}</arg_key:opensource><arg_value:opensource>{arg-value-1}</arg_value:opensource><arg_key:opensource>{arg-key-2}</arg_key:opensource><arg_value:opensource>{arg-value-2}</arg_value:opensource>...</tool_call:opensource>\nAt the end of function call returns, you should print </tool_calls:opensource>")
+                if !lead_system.is_empty() { out.push("\n\n") }
+            }
+            out.push(lead_system)
+            append_tool_choice_directive_if_any(mut out, dir)
+            out.push("<｜reasoning_mode:opensource｜>reasoning_effort:")
+            out.push(if hy41_thinks(opts) { "high" } else { "no_think" })
+            out.push("<｜hy_end:opensource｜>")
+        },
+        .HunYuan => {
             out.push("<｜hy_begin▁of▁sentence｜>")
             if !tools_json.is_empty() || !dir.is_empty() {
                 out.push("<｜hy_System｜>")
@@ -1759,6 +1837,40 @@ priv fn render_single_turn(
             }
         },
         .Hy41 => {
+            out.push("<｜hy_start:opensource｜>")
+            out.push(msg.role)
+            out.push("<｜hy_middle:opensource｜>")
+            if msg.role == "tool" {
+                out.push("<tool_response:opensource>")
+                out.push(body)
+                out.push("</tool_response:opensource>")
+            } else if msg.role == "assistant" {
+                out.push("<think:opensource>")
+                out.push(think_text)
+                out.push("</think:opensource>")
+                out.push(body)
+                if !msg.tool_calls.is_empty() {
+                    out.push("<tool_calls:opensource>")
+                    for tc in msg.tool_calls {
+                        out.push("<tool_call:opensource>")
+                        out.push(tc.name)
+                        for (k, is_text, val) in extract_tool_args_fields_ordered(tc.arguments_json, tc.argument_order) {
+                            out.push("<arg_key:opensource>")
+                            out.push(k)
+                            out.push("</arg_key:opensource><arg_value:opensource>")
+                            out.push(if is_text { val } else { python_spaced_json(val) })
+                            out.push("</arg_value:opensource>")
+                        }
+                        out.push("</tool_call:opensource>")
+                    }
+                    out.push("</tool_calls:opensource>")
+                }
+            } else {
+                out.push(body)
+            }
+            out.push("<｜hy_end:opensource｜>")
+        },
+        .HunYuan => {
             if msg.role == "system" {
                 out.push("<｜hy_System｜>")
                 out.push(body)
@@ -1952,6 +2064,13 @@ priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOpt
             (base, strip_off)
         },
         .Hy41 => {
+            let base = "<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>"
+            let strip_off = base.len().to_u32()
+            base.push("<think:opensource>")
+            if !eff_think { base.push("</think:opensource>") }
+            (base, strip_off)
+        },
+        .HunYuan => {
             let base = "<｜hy_Assistant｜>"
             let strip_off = base.len().to_u32()
             if eff_think {
@@ -2115,6 +2234,10 @@ priv fn digest_turn_into(
 priv fn compute_keep_thinking_flags(family: ChatTemplateFamily, folded: [ChatMessage], eff_opts: ChatRenderOptions) -> Vec<bool> {
     let total_turns = folded.len()
     let keep_flags: Vec<bool> = Vec.filled(total_turns, false)
+    if family == .Hy41 && !hy41_thinks(eff_opts) {
+        // Without thinking the model's template empties the old thinking too.
+        return keep_flags
+    }
     if eff_opts.preserve_thinking {
         let idx: u64 = 0u64
         while idx < total_turns {
@@ -2123,7 +2246,7 @@ priv fn compute_keep_thinking_flags(family: ChatTemplateFamily, folded: [ChatMes
             }
             idx += 1u64
         }
-    } else if family == .Qwen4 {
+    } else if family == .Qwen4 || family == .Hy41 {
         // Thinking since the last user turn stays, so a tool loop keeps its own train of thought.
         let idx = total_turns
         while idx > 0u64 && folded[idx - 1u64].role != "user" {
@@ -2160,7 +2283,8 @@ pub fn render_completed_conversation_prefix(
     }
     let folded = fold_strict_alternation_messages(family, messages)
     let tools_json = serialize_tools_for_family(family, tools)
-    let out = render_preamble(family, tools_json, eff_opts)
+    let lead_system = take_lead_system(family, mut folded)
+    let out = render_preamble(family, tools_json, lead_system, eff_opts)
     let keep_flags = compute_keep_thinking_flags(family, folded, eff_opts)
     let i: u64 = 0u64
     while i < folded.len() {
@@ -2187,7 +2311,8 @@ pub fn RenderMemoCache.render_incremental(
     }
     let folded = fold_strict_alternation_messages(family, messages)
     let tools_json = serialize_tools_for_family(family, tools)
-    let preamble = render_preamble(family, tools_json, eff_opts)
+    let lead_system = take_lead_system(family, mut folded)
+    let preamble = render_preamble(family, tools_json, lead_system, eff_opts)
 
     let total_turns = folded.len()
     let keep_flags = compute_keep_thinking_flags(family, folded, eff_opts)
@@ -2538,6 +2663,16 @@ pub fn reasoning_effort_policy_for_model(arch: str, model_id: str) -> Option<Rea
             default_effort: "medium",
             supports_disabling: true,
             off_effort: "",
+        })
+    }
+    if detect_chat_template_family(arch, model_id) == .Hy41 {
+        return .Some(ReasoningEffortPolicy {
+            family_name: "hy41",
+            template_key: "reasoning_effort",
+            supported_efforts: ["high"],
+            default_effort: "high",
+            supports_disabling: true,
+            off_effort: "no_think",
         })
     }
     if a.contains("hunyuan") || a.contains("hy4") || a.contains("hy_v") || m.contains("hunyuan") || m.contains("hy-4") || m.contains("hy4") {

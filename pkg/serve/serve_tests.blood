@@ -3399,6 +3399,17 @@ pub fn bench_serve_tool_name_window_trie(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
+/// A fixed 6-token head and `tail_len` tokens not seen before.
+priv fn rep_head_and_new_tail(nth: u32, tail_len: u32) -> Vec<i32> {
+    let out: Vec<i32> = [901i32, 902i32, 903i32, 904i32, 905i32, 906i32]
+    let k: u32 = 0u32
+    while k < tail_len {
+        out.push(10_000i32 + (nth * 200u32 + k).to_i32())
+        k += 1u32
+    }
+    out
+}
+
 test "wave14g-p4: 4-tier RepetitionLoopDetector, spec-block check, tool-call abstention, one-shot think recovery & ToolNameWindowTrie" {
     // 1. Tier 1: Exact short cycle (`>= 128` tokens) + One-Shot Think-Block Recovery!
     let det1 = RepetitionLoopDetector.new()
@@ -3486,29 +3497,31 @@ test "wave14g-p4: 4-tier RepetitionLoopDetector, spec-block check, tool-call abs
     }
     assert hit_t3
 
-    // 4. Tier 4: Fixed-head / reworded-tail recurring span (`>= 4` occurrences of same 6-token head with distinct tails!)
+    // 4. Tier 4: the same 6-token head every 70 tokens with a new tail each time. Inside an open think block it is
+    //    a loop after 16 heads over 1,024 tokens, and closes the block once.
     let det4 = RepetitionLoopDetector.new()
-    let hit_t4 = false
-    let rep_idx: u32 = 0u32
-    while rep_idx < 5u32 && !hit_t4 {
-        let block: Vec<i32> = [901, 902, 903, 904, 905, 906]
-        let res_h = det4.observe_spec_block(block, .VisibleAnswer)
-        if res_h.action == .StopRepetitionLoop {
-            assert res_h.tier == .Tier4FixedHeadRecurring && res_h.trigger_token_offset == 5u32
-            hit_t4 = true
-            break
+    let heads4: u32 = 0u32
+    let fired4: u32 = 0u32
+    while heads4 < 40u32 {
+        heads4 += 1u32
+        let res = det4.observe_spec_block(rep_head_and_new_tail(heads4, 64u32), .OpenReasoning)
+        assert res.action != .StopRepetitionLoop
+        if res.action == .EmitThinkRecoveryCloser {
+            assert res.tier == .Tier4FixedHeadRecurring && res.detected_period == 70u32 && heads4 == 16u32
+            fired4 += 1u32
         }
-        // Distinct 20-token reworded tail per repetition (keeps distinct ratio high -> pure Tier 4!)
-        let tail: Vec<i32> = []
-        let k: u32 = 0u32
-        while k < 20u32 {
-            tail.push(10_000i32 + (rep_idx * 100u32 + k).to_i32())
-            k += 1u32
-        }
-        let _ = det4.observe_spec_block(tail, .VisibleAnswer)
-        rep_idx += 1u32
     }
-    assert hit_t4
+    assert fired4 == 1u32
+
+    // An answer with such heads is a list, a test file or a sum: it runs to its own end.
+    for tail_len in [6u32, 20u32, 64u32, 150u32] {
+        let det_list = RepetitionLoopDetector.new()
+        let item: u32 = 0u32
+        while item < 60u32 {
+            item += 1u32
+            assert det_list.observe_spec_block(rep_head_and_new_tail(item, tail_len), .VisibleAnswer).action == .Continue
+        }
+    }
 
     // 5. `ToolNameWindowTrie`: masks `<function=NAME>` candidate pieces against declared tool names (`@budget(0, 0)`)!
     let trie = ToolNameWindowTrie.from_declared_names(["read_file", "run_shell"], 62u8)
@@ -7439,6 +7452,8 @@ test "wave18c-p5: .MuseGlimmer exact Jinja template, 6 new chat templates (GLM-4
     assert detect_chat_template_family("glm4", "zai-org/GLM-4.7") == .Glm4
     assert detect_chat_template_family("kimi_k2", "moonshotai/Kimi-K2.5") == .KimiK2
     assert detect_chat_template_family("hunyuan_v4", "tencent/Hunyuan-4.1") == .Hy41
+    assert detect_chat_template_family("hy_v4_flash", "local") == .Hy41
+    assert detect_chat_template_family("hunyuan_v1_dense", "tencent/Hunyuan-7B-Instruct") == .HunYuan
     assert detect_chat_template_family("bailing_moe", "inclusionAI/Ling-3.3") == .Ling33
     assert detect_chat_template_family("mimo", "XiaomiMiMo/MiMo-7B-RL") == .MiMo
     assert detect_chat_template_family("minicpm", "openbmb/MiniCPM4-8B") == .MiniCpm
@@ -7452,7 +7467,7 @@ test "wave18c-p5: .MuseGlimmer exact Jinja template, 6 new chat templates (GLM-4
     let kimi_p = memo.render_incremental(.KimiK2, muse_msgs, sample_tool, ChatRenderOptions { enable_thinking: true }).prompt
     assert kimi_p.starts_with("<|im_system|>tool_declare<|im_middle|>") && kimi_p.contains("<|im_user|>user<|im_middle|>Solve 2+2<|im_end|><|im_assistant|>assistant<|im_middle|>◁think▷\n")
 
-    let hy_p = memo.render_incremental(.Hy41, muse_msgs, sample_tool, ChatRenderOptions { enable_thinking: true }).prompt
+    let hy_p = memo.render_incremental(.HunYuan, muse_msgs, sample_tool, ChatRenderOptions { enable_thinking: true }).prompt
     assert hy_p.starts_with("<｜hy_begin▁of▁sentence｜><｜hy_System｜><tools>\n") && hy_p.contains("<｜hy_User｜>Solve 2+2<｜hy_Assistant｜><think:opensource>")
 
     let ling_p = memo.render_incremental(.Ling33, muse_msgs, sample_tool, ChatRenderOptions { enable_thinking: true }).prompt
