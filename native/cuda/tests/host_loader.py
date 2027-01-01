@@ -105,6 +105,7 @@ template<class T> cudaError_t allocate(T** ptr, size_t bytes) {
 static be_roce_config_t comm;
 #define be_roce_init(a,b) (comm = *(a), *(b) = reinterpret_cast<be_roce_comm_t*>(&comm), BE_OK)
 #define be_roce_close(x) ((void)0)
+#define be_roce_check_fault(x) BE_OK
 #define be_roce_agree_ctrl_64b(comm,msg,same) (*(same)=1, BE_OK)
 #define be_roce_bcast_ctrl_64b(comm,msg) BE_OK
 #define be_roce_argmax_allgather_u64(comm,in,out,cnt,st) BE_OK

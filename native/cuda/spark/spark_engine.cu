@@ -2297,6 +2297,16 @@ static inline bool check_roce_rc(be_engine* e, int32_t rc, const char* op) {
     return true;
 }
 
+/* Re-check GPU/proxy RoCE fault state after stream sync (essential for CUDA Graph replay & async kernels!). */
+static inline bool check_roce_synced(be_engine* e, const char* op) {
+    if (!e) return true;
+    if (e->roce_fault) return false;
+    if (e->roce && e->opts.tp_world_size > 1u) {
+        return check_roce_rc(e, be_roce_check_fault(e->roce), op);
+    }
+    return true;
+}
+
 static inline bool dp4a_affine_ok(const BeMatrix& m) {
     return (m.kind == MAT_JANG_AFFINE) && !m.d_signs &&
            (m.bits == 2u || m.bits == 3u || m.bits == 4u || m.bits == 5u || m.bits == 6u || m.bits == 8u) &&
@@ -3483,6 +3493,10 @@ static void df2_propose(be_engine* e, int32_t anchor_tok, uint32_t K, std::vecto
 
     cudaMemcpyAsync(df2.h_out_pin, df2.d_out_ids, K * sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
     cudaStreamSynchronize(e->stream);
+    if (!check_roce_synced(e, "df2_propose_sync")) {
+        out_draft.clear();
+        return;
+    }
     out_draft.assign(df2.h_out_pin, df2.h_out_pin + K);
 #endif
 }
@@ -7111,7 +7125,7 @@ extern "C" int32_t be_engine_vision_forward(
             e->roce, e->d_x, static_cast<size_t>(num_patches) * H * sizeof(float), 0u, e->stream), "vision_bcast");
     }
     cudaStreamSynchronize(e->stream);
-    if (e->roce_fault) return BE_ERR_COMM_FAILED;
+    if (!check_roce_synced(e, "vision_sync")) return BE_ERR_COMM_FAILED;
     cudaMemcpy(out_feats, e->d_x, static_cast<size_t>(num_patches) * H * 4, cudaMemcpyDeviceToHost);
     auto t1 = std::chrono::steady_clock::now();
     if (out_dim) *out_dim = H;
@@ -7130,6 +7144,7 @@ extern "C" int32_t be_engine_forward_logits(
         if (token_ids[i] < 0 || static_cast<uint32_t>(token_ids[i]) >= e->info.vocab_size) return BE_ERR_INVALID_ARG;
     }
     e->roce_fault = false;
+    if (!check_roce_synced(e, "forward_logits_entry")) return BE_ERR_COMM_FAILED;
     cudaMemcpyAsync(e->d_tok_in, token_ids, seq_len * 4, cudaMemcpyHostToDevice, e->stream);
     // The short list finds the best token without computing the other logits.
     const bool short_list = e->cert_head_ready;
@@ -7138,7 +7153,7 @@ extern "C" int32_t be_engine_forward_logits(
     e->cert_head_ready = short_list;
     if (!ran || e->roce_fault) return BE_ERR_COMM_FAILED;
     cudaStreamSynchronize(e->stream);
-    if (e->roce_fault) return BE_ERR_COMM_FAILED;
+    if (!check_roce_synced(e, "forward_logits_sync")) return BE_ERR_COMM_FAILED;
     if (e->lm_head_sharded_b16 && e->opts.tp_world_size > 1u) {
         // Each rank has every tp_world_size-th block of 16 logits. Put them in place and add the ranks up.
         std::vector<float> part(e->lm_head.N), all(e->info.vocab_size, 0.0f);
@@ -7149,6 +7164,7 @@ extern "C" int32_t be_engine_forward_logits(
         cudaMemcpy(e->d_logits, all.data(), all.size() * 4, cudaMemcpyHostToDevice);
         if (!e->roce || be_roce_allreduce_f32(e->roce, e->d_logits, all.size(), e->stream) != BE_OK) return BE_ERR_COMM_FAILED;
         cudaStreamSynchronize(e->stream);
+        if (!check_roce_synced(e, "forward_logits_ar_sync")) return BE_ERR_COMM_FAILED;
     }
     cudaMemcpy(out_logits_f32, e->d_logits, e->info.vocab_size * 4, cudaMemcpyDeviceToHost);
     return BE_OK;
@@ -7338,6 +7354,7 @@ extern "C" int32_t be_engine_generate(
     }
     e->roce_fault = false;
     *out_len = 0;
+    if (!check_roce_synced(e, "generate_entry")) return BE_ERR_COMM_FAILED;
     be_gen_stats_t st{};
     st.prompt_tokens = prompt_len;
     be_engine_reset_state(e);
@@ -7427,6 +7444,7 @@ extern "C" int32_t be_engine_generate(
     int32_t next_tok = 0;
     if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
     e->prof_flush_synced();
+    if (!check_roce_synced(e, "prefill_sync")) return BE_ERR_COMM_FAILED;
     if (use_df2) e->df2.note_token(next_tok);
     auto t_pf1 = std::chrono::steady_clock::now();
     st.ttft_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
@@ -7570,6 +7588,7 @@ extern "C" int32_t be_engine_generate(
             e->cur_launches += e->graph_node_launches;
             ++dec_steps;
             if (!get_tokens(e, e->h_out_pin, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (!check_roce_synced(e, "decode_graph_sync")) return BE_ERR_COMM_FAILED;
             next_tok = e->h_out_pin[0];
             out_tokens[gen++] = next_tok;
             ++pos;
@@ -7699,6 +7718,7 @@ extern "C" int32_t be_engine_generate(
                 ++dec_steps;
                 if (!get_tokens(e, e->h_out_pin, W)) return BE_ERR_DISPATCH_FAILED;
                 e->prof_flush_synced();
+                if (!check_roce_synced(e, "verify_sync")) return BE_ERR_COMM_FAILED;
                 const int32_t* preds = e->h_out_pin;
                 const double verify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
 
@@ -7744,6 +7764,7 @@ extern "C" int32_t be_engine_generate(
                 ++dec_steps;
                 if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
                 e->prof_flush_synced();
+                if (!check_roce_synced(e, "df2_ar_sync")) return BE_ERR_COMM_FAILED;
                 const double ar_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
                 e->df2.ctrl.observe_ar(ar_ms);
                 e->df2.note_token(next_tok);
@@ -8105,6 +8126,7 @@ extern "C" int32_t be_engine_generate(
                 int32_t preds[17] = {0};
                 if (!get_tokens(e, preds, W)) return failed_copy();
                 e->prof_flush_synced();
+                if (!check_roce_synced(e, "ngram_verify_sync")) return BE_ERR_COMM_FAILED;
 
                 uint32_t accepted = 0;
                 int32_t bonus = 0;
@@ -8142,6 +8164,7 @@ extern "C" int32_t be_engine_generate(
                 ++dec_steps;
                 if (!get_tokens(e, &next_tok, 1u)) return failed_copy();
                 e->prof_flush_synced();
+                if (!check_roce_synced(e, "ngram_ar_sync")) return BE_ERR_COMM_FAILED;
                 out_tokens[gen++] = next_tok;
                 history.push_back(next_tok);
                 ++pos;
@@ -8183,6 +8206,7 @@ extern "C" int32_t be_engine_generate(
             ++dec_steps;
             if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
             e->prof_flush_synced();
+            if (!check_roce_synced(e, "decode_sync")) return BE_ERR_COMM_FAILED;
             out_tokens[gen++] = next_tok;
             ++pos;
         }
@@ -8238,6 +8262,7 @@ extern "C" int32_t be_engine_bench_batch(
         if (prompt_ids[i] < 0 || static_cast<uint32_t>(prompt_ids[i]) >= e->info.vocab_size) return BE_ERR_INVALID_ARG;
     }
     e->roce_fault = false;
+    if (!check_roce_synced(e, "batch_entry")) return BE_ERR_COMM_FAILED;
     const uint32_t H = e->info.hidden_size, HD = e->info.head_dim;
     const uint32_t max_seq = e->opts.max_seq_len;
     const float attn_scale = e->direct_attn_scale > 0.0f
@@ -8251,6 +8276,7 @@ extern "C" int32_t be_engine_bench_batch(
         cudaMemcpyAsync(e->d_tok_in, prompt_ids, plen * 4, cudaMemcpyHostToDevice, e->stream);
         if (!forward_causal_internal(e, e->d_tok_in, plen, 0u, nullptr, b, true)) return BE_ERR_COMM_FAILED;
         cudaStreamSynchronize(e->stream);
+        if (!check_roce_synced(e, "batch_prefill_sync")) return BE_ERR_COMM_FAILED;
         cudaMemcpy(&cur_toks[b], e->d_argmax, 4, cudaMemcpyDeviceToHost);
         seq_lens[b] = plen;
         if (out_first_tokens) out_first_tokens[b] = cur_toks[b];
@@ -8363,6 +8389,7 @@ extern "C" int32_t be_engine_bench_batch(
             run_lm_head_argmax(e, e->d_norm, 1u); // Also joins a head split over several Sparks.
             if (e->roce_fault) return BE_ERR_COMM_FAILED;
             cudaStreamSynchronize(e->stream);
+            if (!check_roce_synced(e, "batch_decode_sync")) return BE_ERR_COMM_FAILED;
             cudaMemcpy(&cur_toks[b], e->d_argmax, 4, cudaMemcpyDeviceToHost);
             seq_lens[b] += 1u;
         }

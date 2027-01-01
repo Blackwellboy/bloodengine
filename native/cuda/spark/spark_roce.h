@@ -66,6 +66,7 @@ int32_t be_roce_autodiscover(be_roce_nic_info_t *out_nics, uint32_t max_nics, ui
 
 int32_t be_roce_init(const be_roce_config_t *cfg, be_roce_comm_t **out_comm);
 void    be_roce_close(be_roce_comm_t *comm);
+int32_t be_roce_check_fault(const be_roce_comm_t *comm);
 int32_t be_roce_allreduce_bf16(be_roce_comm_t *comm, void *d_buf, size_t elems, void *cuda_stream);
 int32_t be_roce_allreduce_f32(be_roce_comm_t *comm, float *d_buf, size_t elems, void *cuda_stream);
 

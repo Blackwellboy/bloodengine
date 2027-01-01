@@ -23,11 +23,13 @@
 #include <cuda_runtime.h>
 
 #include <arpa/inet.h>
+#include <cerrno>
 #include <dirent.h>
 #include <ifaddrs.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #if defined(__linux__)
@@ -240,6 +242,48 @@ struct QpWire {
     uint64_t raddr_recv[kRingSlots][kMaxPeers];
 };
 
+static int64_t roce_env_timeout_ms(const char* name, int64_t def_ms, int64_t min_ms, int64_t max_ms) {
+    const char* v = std::getenv(name);
+    if (!v || !v[0]) return def_ms;
+    char* end = nullptr;
+    long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || parsed < min_ms) return min_ms;
+    if (parsed > max_ms) return max_ms;
+    return static_cast<int64_t>(parsed);
+}
+
+/* Controls all host-proxy & host-exchange collective waits (ms). Shortening this enables
+ * faster fail-over on Spark; lengthening beyond the GPU kernel's fixed kRoceMaxSpinIters
+ * (120M spins in spark_roce_kernels.cu) is still bounded by the GPU kernel watchdog. */
+static int64_t roce_collective_timeout_ms() {
+    static const int64_t ms = roce_env_timeout_ms("BE_ROCE_TIMEOUT_MS", 30000, 500, 600000);
+    return ms;
+}
+
+/* Optional overall bootstrap deadline in ms. Unset or <= 0 preserves upstream behavior:
+ * rank 0 waits indefinitely for peers (e.g. manual multi-Spark startup) while still bounding
+ * each individual client's 8-byte magic handshake to 5 s so a silent connection cannot wedge it;
+ * worker ranks keep the existing 15 s connect retry window. */
+static int64_t roce_bootstrap_timeout_ms() {
+    const char* v = std::getenv("BE_ROCE_BOOTSTRAP_TIMEOUT_MS");
+    if (!v || !v[0]) return 0;
+    char* end = nullptr;
+    long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || parsed <= 0) return 0;
+    if (parsed < 100) return 100;
+    if (parsed > 600000) return 600000;
+    return static_cast<int64_t>(parsed);
+}
+
+static void set_sock_timeout_ms(int fd, int64_t ms) {
+    if (ms < 0) ms = 1;  // 0 means no limit
+    struct timeval tv{};
+    tv.tv_sec  = static_cast<time_t>(ms / 1000);
+    tv.tv_usec = static_cast<suseconds_t>((ms % 1000) * 1000);
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
 static bool tcp_send_all(int fd, const void* buf, size_t len) {
     const uint8_t* p = static_cast<const uint8_t*>(buf);
     size_t sent = 0;
@@ -272,6 +316,12 @@ static bool tcp_bootstrap_star(
     uint32_t rank, uint32_t world_size, const char* rank0_host, uint32_t port, int out_fds[kMaxWorld])
 {
     for (int i = 0; i < kMaxWorld; ++i) out_fds[i] = -1;
+    constexpr int64_t kRank0HandshakeMs  = 1000; /* strict < kWorkerHandshakeMs so queued workers don't time out behind a stray client */
+    constexpr int64_t kWorkerHandshakeMs = 5000;
+    const int64_t timeout_ms = roce_bootstrap_timeout_ms();
+    const bool bounded = (timeout_ms > 0);
+    const int64_t post_hs_timeout_ms = bounded ? timeout_ms : 0;  // 0: a joined worker may wait for a slow third or fourth Spark
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(bounded ? timeout_ms : 0);
     int one = 1;
     if (rank == 0u) {
         int srv = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -280,6 +330,13 @@ static bool tcp_bootstrap_star(
         struct sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = INADDR_ANY;
+        if (const char* bind_ip = std::getenv("BE_ROCE_BIND_ADDR"); bind_ip && bind_ip[0]) {
+            if (::inet_pton(AF_INET, bind_ip, &addr.sin_addr) != 1) {
+                std::fprintf(stderr, "[spark_roce] invalid BE_ROCE_BIND_ADDR '%s'\n", bind_ip);
+                ::close(srv);
+                return false;
+            }
+        }
         addr.sin_port = htons(static_cast<uint16_t>(port));
         if (::bind(srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0 ||
             ::listen(srv, 8) != 0) {
@@ -288,14 +345,45 @@ static bool tcp_bootstrap_star(
         }
         uint32_t joined = 1u;
         while (joined < world_size) {
+            int wait_ms = 250;
+            if (bounded) {
+                const auto now = std::chrono::steady_clock::now();
+                const int64_t rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                if (rem_ms <= 0) {
+                    std::fprintf(stderr, "[spark_roce] bootstrap timed out after %lld ms (%u/%u ranks joined)\n",
+                                 static_cast<long long>(timeout_ms), joined, world_size);
+                    ::close(srv);
+                    for (int i = 0; i < kMaxWorld; ++i) if (out_fds[i] >= 0) { ::close(out_fds[i]); out_fds[i] = -1; }
+                    return false;
+                }
+                wait_ms = static_cast<int>(std::min<int64_t>(rem_ms, 250));
+            }
+            struct pollfd pfd{};
+            pfd.fd = srv;
+            pfd.events = POLLIN;
+            const int pr = ::poll(&pfd, 1, wait_ms);
+            if (pr == 0) continue;
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                ::close(srv);
+                for (int i = 0; i < kMaxWorld; ++i) if (out_fds[i] >= 0) { ::close(out_fds[i]); out_fds[i] = -1; }
+                return false;
+            }
             int cli = ::accept(srv, nullptr, nullptr);
             if (cli < 0) {
                 if (errno == EINTR) continue;
                 ::close(srv);
-                for (int i = 0; i < kMaxWorld; ++i) if (out_fds[i] >= 0) ::close(out_fds[i]);
+                for (int i = 0; i < kMaxWorld; ++i) if (out_fds[i] >= 0) { ::close(out_fds[i]); out_fds[i] = -1; }
                 return false;
             }
             ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            int64_t hs_ms = kRank0HandshakeMs;
+            if (bounded) {
+                hs_ms = std::max<int64_t>(
+                    1, std::min<int64_t>(kRank0HandshakeMs, std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline - std::chrono::steady_clock::now()).count()));
+            }
+            set_sock_timeout_ms(cli, hs_ms);
             uint32_t hdr[2]{};
             if (!tcp_recv_all(cli, hdr, sizeof(hdr)) || hdr[0] != kBootstrapMagic ||
                 hdr[1] == 0u || hdr[1] >= world_size || out_fds[hdr[1]] >= 0) {
@@ -307,6 +395,7 @@ static bool tcp_bootstrap_star(
                 ::close(cli);
                 continue;
             }
+            set_sock_timeout_ms(cli, post_hs_timeout_ms);
             out_fds[hdr[1]] = cli;
             ++joined;
         }
@@ -321,20 +410,33 @@ static bool tcp_bootstrap_star(
         std::snprintf(pbuf, sizeof(pbuf), "%u", port);
         if (::getaddrinfo(rank0_host, pbuf, &hints, &res) != 0 || !res) return false;
 
+        const int64_t worker_timeout_ms = bounded ? timeout_ms : 15000;
+        const auto worker_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(worker_timeout_ms);
         int cli = -1;
-        for (int attempt = 0; attempt < 300; ++attempt) {
+        while (std::chrono::steady_clock::now() < worker_deadline) {
+            const int64_t rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                worker_deadline - std::chrono::steady_clock::now()).count();
+            if (rem_ms <= 0) break;
             cli = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-            if (cli >= 0 && ::connect(cli, res->ai_addr, res->ai_addrlen) == 0) {
-                ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-                uint32_t hdr[2] = {kBootstrapMagic, rank};
-                uint32_t ack = 0;
-                if (tcp_send_all(cli, hdr, sizeof(hdr)) && tcp_recv_all(cli, &ack, sizeof(ack)) &&
-                    ack == kBootstrapMagic) {
-                    break;
+            if (cli >= 0) {
+                set_sock_timeout_ms(cli, std::min<int64_t>(rem_ms, kWorkerHandshakeMs));
+                if (::connect(cli, res->ai_addr, res->ai_addrlen) == 0) {
+                    ::setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                    uint32_t hdr[2] = {kBootstrapMagic, rank};
+                    uint32_t ack = 0;
+                    if (tcp_send_all(cli, hdr, sizeof(hdr)) && tcp_recv_all(cli, &ack, sizeof(ack)) &&
+                        ack == kBootstrapMagic) {
+                        set_sock_timeout_ms(cli, post_hs_timeout_ms);
+                        break;
+                    }
                 }
+                ::close(cli);
+                cli = -1;
             }
-            if (cli >= 0) { ::close(cli); cli = -1; }
-            ::usleep(50000);
+            const int64_t sleep_ms = std::min<int64_t>(
+                50, std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(
+                    worker_deadline - std::chrono::steady_clock::now()).count()));
+            if (sleep_ms > 0) ::usleep(static_cast<useconds_t>(sleep_ms * 1000));
         }
         ::freeaddrinfo(res);
         if (cli < 0) return false;
@@ -784,6 +886,7 @@ struct Rail {
     }
 
     bool drain_sends(const std::atomic<bool>& stop_flag) {
+        const int64_t timeout_ms = roce_collective_timeout_ms();
         auto t0 = std::chrono::steady_clock::now();
         uint64_t spins = 0;
         while (pending_send > 0) {
@@ -791,8 +894,8 @@ struct Rail {
             if (!poll_send_cq()) return false;
             cpu_relax();
             if ((++spins & 65535ULL) == 0ULL) {
-                if (std::chrono::duration_cast<std::chrono::seconds>(
-                        std::chrono::steady_clock::now() - t0).count() >= 30) {
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0).count() >= timeout_ms) {
                     return false;
                 }
             }
@@ -807,6 +910,7 @@ struct Rail {
         size_t tr_byte_off, uint64_t tr_tag, bool force_signal = false,
         const std::atomic<bool>* stop_flag = nullptr)
     {
+        const int64_t timeout_ms = roce_collective_timeout_ms();
         auto t_spin = std::chrono::steady_clock::now();
         uint64_t spins = 0;
         while (pending_send >= 24) {
@@ -814,8 +918,8 @@ struct Rail {
             if (!poll_send_cq()) return false;
             cpu_relax();
             if ((++spins & 65535ULL) == 0ULL &&
-                std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::steady_clock::now() - t_spin).count() >= 30) {
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t_spin).count() >= timeout_ms) {
                 return false;
             }
         }
@@ -1021,6 +1125,7 @@ struct be_roce_comm {
             return true;
         };
 
+        const int64_t timeout_ms = roce_collective_timeout_ms();
         auto check_timeout = [&](uint64_t& spins) -> bool {
             if (stop_proxy.load(std::memory_order_relaxed)) return false;
             cpu_relax();
@@ -1028,8 +1133,8 @@ struct be_roce_comm {
                 for (uint32_t r = 0; r < num_cw_rails; ++r)  if (!cw_rails[r].poll_send_cq()) return false;
                 for (uint32_t r = 0; r < num_ccw_rails; ++r) if (!ccw_rails[r].poll_send_cq()) return false;
                 if ((spins & 65535ULL) == 0ULL &&
-                    std::chrono::duration_cast<std::chrono::seconds>(
-                        std::chrono::steady_clock::now() - t0).count() >= 30) {
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0).count() >= timeout_ms) {
                     return false;
                 }
             }
@@ -1597,6 +1702,7 @@ struct be_roce_comm {
         bool got_opp0 = (s0 == 0ULL), got_opp1 = (s1 == 0ULL);
         uint64_t spins = 0;
 
+        const int64_t timeout_ms = roce_collective_timeout_ms();
         auto check_timeout = [&]() -> bool {
             if (stop_proxy.load(std::memory_order_relaxed)) return false;
             cpu_relax();
@@ -1604,8 +1710,8 @@ struct be_roce_comm {
                 for (uint32_t r = 0; r < num_cw_rails; ++r)  if (!cw_rails[r].poll_send_cq()) return false;
                 for (uint32_t r = 0; r < num_ccw_rails; ++r) if (!ccw_rails[r].poll_send_cq()) return false;
                 if ((spins & 65535ULL) == 0ULL &&
-                    std::chrono::duration_cast<std::chrono::seconds>(
-                        std::chrono::steady_clock::now() - t0).count() >= 30) {
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0).count() >= timeout_ms) {
                     return false;
                 }
             }
@@ -1690,14 +1796,16 @@ struct be_roce_comm {
         dma_fence();
         __atomic_store_n(const_cast<uint64_t*>(&h_ctx->gpu_ready_seq), seq, __ATOMIC_RELEASE);
 
+        const int64_t timeout_ms = roce_collective_timeout_ms();
         auto t0 = std::chrono::steady_clock::now();
         uint64_t spins = 0;
         while (__atomic_load_n(const_cast<const uint64_t*>(&h_ctx->cpu_done_seq), __ATOMIC_ACQUIRE) < seq) {
             if (__atomic_load_n(const_cast<const uint32_t*>(&h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) return false;
             cpu_relax();
             if ((++spins & 65535ULL) == 0ULL) {
-                if (std::chrono::duration_cast<std::chrono::seconds>(
-                        std::chrono::steady_clock::now() - t0).count() >= 30) {
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0).count() >= timeout_ms) {
+                    __atomic_store_n(const_cast<uint32_t*>(&h_ctx->fault), 2u, __ATOMIC_RELEASE);
                     return false;
                 }
             }
@@ -2241,6 +2349,12 @@ extern "C" void be_roce_close(be_roce_comm_t *c) {
     if (c->d_bar) cudaFree(c->d_bar);
     if (c->h_ctx) cudaFreeHost(c->h_ctx);
     delete c;
+}
+
+extern "C" int32_t be_roce_check_fault(const be_roce_comm_t *c) {
+    if (!c || c->world_size <= 1u || !c->h_ctx) return BE_OK;
+    return (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u)
+        ? BE_ERR_COMM_FAILED : BE_OK;
 }
 
 extern "C" int32_t be_roce_allreduce_bf16(be_roce_comm_t *c, void *d_buf, size_t elems, void *cuda_stream) {
@@ -3566,6 +3680,9 @@ extern "C" int32_t be_roce_allgather_fp8(be_roce_comm_t *c, const void *in, void
 }
 extern "C" int32_t be_roce_broadcast_bytes(be_roce_comm_t *c, void *d_buf, size_t nbytes, uint32_t root_rank, void *st) {
     (void)c; (void)d_buf; (void)nbytes; (void)root_rank; (void)st; return BE_ERR_UNAVAILABLE;
+}
+extern "C" int32_t be_roce_check_fault(const be_roce_comm_t *c) {
+    return c ? BE_ERR_UNAVAILABLE : BE_OK;
 }
 extern "C" int32_t be_roce_agree_ctrl_64b(be_roce_comm_t *c, const void *msg, int *agree) {
     (void)c; (void)msg; (void)agree; return BE_ERR_UNAVAILABLE;
