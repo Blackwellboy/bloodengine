@@ -36,6 +36,7 @@
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "../include/be_metal_aot.h"
 #include "../common/be_parakeet_common.h"
 
 #include <algorithm>
@@ -1184,6 +1185,11 @@ struct MtlDecCtx {
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> lib = nil, lib4 = nil;
+    std::unique_ptr<BeMetalAotLibraryCache> aot_cache;
+    BeMetalLoadResult base_lib_res;
+    BeMetalLoadResult nax_lib_res;
+    double shader_load_ms = 0.0;
+    bool metal_aot_enabled = true;
     bool has_nax = false, use_i8 = false;
     id<MTLComputePipelineState> p_lin, p_emb, p_ln, p_rms, p_mrope, p_qkrope, p_geglu, p_gmul;
     id<MTLComputePipelineState> p_sdpa, p_stateonce, p_debatt, p_pool, p_gather, p_readout, p_bilin, p_tokcls;
@@ -1191,18 +1197,40 @@ struct MtlDecCtx {
     id<MTLBuffer> dummy = nil, b_xh = nil, b_xi8 = nil, b_xsc = nil;
     size_t x_cap = 0, row_cap = 0;
 
-    bool init(bool qi8) {
+    void print_aot_telemetry() const {
+        BeMetalAotStats st = aot_cache ? aot_cache->stats() : BeMetalAotStats{};
+        printf("METAL_AOT engine=decision enabled=%d nax=%d tier=%s nax_tier=%s shader_load_ms=%.2f lib_ms=%.2f pso_ms=%.2f aot_hits=%llu archive_hits=%llu pso_misses=%llu jit=%llu\n",
+               metal_aot_enabled ? 1 : 0, has_nax ? 1 : 0,
+               be_metal_load_tier_name(base_lib_res.tier),
+               has_nax ? be_metal_load_tier_name(nax_lib_res.tier) : "none",
+               shader_load_ms,
+               (double)st.library_load_us / 1000.0,
+               (double)st.pso_build_us / 1000.0,
+               (unsigned long long)st.aot_hits,
+               (unsigned long long)st.archive_hits,
+               (unsigned long long)st.pso_misses,
+               (unsigned long long)st.jit_fallbacks);
+    }
+
+    bool init(bool qi8, bool metal_aot_on = true) {
         use_i8 = qi8;
+        metal_aot_enabled = metal_aot_on && !be_metal_force_jit();
         dev = MTLCreateSystemDefaultDevice();
         if (!dev) return false;
         queue = [dev newCommandQueue];
+        aot_cache = std::make_unique<BeMetalAotLibraryCache>(dev);
+
+        auto t_sh0 = std::chrono::steady_clock::now();
         NSError* err = nil;
-        lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalDecisionMSL]
-                                options:[[MTLCompileOptions alloc] init] error:&err];
-        if (!lib) { fprintf(stderr, "Decision MSL error: %s\n", [[err localizedDescription] UTF8String]); return false; }
-        auto mk = [&](const char* n) {
-            id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:n]];
-            return fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
+        BeMetalLoadOptions lo;
+        lo.want_nax               = false;
+        lo.fast_math              = true;
+        lo.force_jit              = !metal_aot_on;
+        lo.background_aot_compile = metal_aot_on;
+        lib = aot_cache->load_library("decision", kMetalDecisionMSL, std::strlen(kMetalDecisionMSL), lo, &base_lib_res, &err);
+        if (!lib) { fprintf(stderr, "Decision MSL error: %s\n", err ? [[err localizedDescription] UTF8String] : "unknown"); return false; }
+        auto mk = [&](const char* n) -> id<MTLComputePipelineState> {
+            return aot_cache->get_pso("decision", lib, n, false);
         };
         p_lin       = mk("be_dec_linear_f16_sg");
         p_emb       = mk("be_dec_embed");
@@ -1223,42 +1251,36 @@ struct MtlDecCtx {
         dummy       = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
         memset([dummy contents], 0, 64);
 
-        const char* no_nax = getenv("BE_EMULATE_NO_NAX");
-        if (!no_nax || atoi(no_nax) == 0) {
-            NSString* arch = nil;
-            if ([dev respondsToSelector:@selector(architecture)]) {
-                id aobj = [dev performSelector:@selector(architecture)];
-                if ([aobj respondsToSelector:@selector(name)]) arch = [aobj performSelector:@selector(name)];
-            }
-            if (arch && [arch hasPrefix:@"applegpu_g"]) {
-                int gen = atoi([arch UTF8String] + 10);
-                bool ends_p = [arch hasSuffix:@"p"];
-                has_nax = (gen >= (ends_p ? 18 : 17));
-            }
-            if (has_nax) {
-                MTLCompileOptions* o4 = [[MTLCompileOptions alloc] init];
-                o4.languageVersion = (MTLLanguageVersion)0x40000;
-                NSError* e4 = nil;
-                lib4 = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalDecisionNaxMSL] options:o4 error:&e4];
-                if (lib4) {
-                    auto mk4 = [&](const char* n) {
-                        id<MTLFunction> fn = [lib4 newFunctionWithName:[NSString stringWithUTF8String:n]];
-                        return fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
-                    };
-                    p_nax_f2h = mk4("be_dec_nax_f32_to_f16");
-                    p_nax_qx  = mk4("be_dec_nax_quant_x_i8");
-                    p_nax_f16 = mk4("be_dec_nax_f16_64x128");
-                    p_nax_i8  = mk4("be_dec_nax_i8_64x128");
-                    if (!p_nax_f16 || !p_nax_i8) has_nax = false;
-                } else {
-                    fprintf(stderr, "[DEC-NAX] Metal 4.0 compile failed: %s\n", e4 ? [[e4 localizedDescription] UTF8String] : "unknown");
-                    has_nax = false;
-                }
+        has_nax = be_metal_device_supports_nax(dev);
+        if (has_nax) {
+            BeMetalLoadOptions lo4;
+            lo4.want_nax               = true;
+            lo4.fast_math              = true;
+            lo4.force_jit              = !metal_aot_on;
+            lo4.background_aot_compile = metal_aot_on;
+            NSError* e4 = nil;
+            lib4 = aot_cache->load_library("decision", kMetalDecisionNaxMSL, std::strlen(kMetalDecisionNaxMSL), lo4, &nax_lib_res, &e4);
+            if (lib4) {
+                auto mk4 = [&](const char* n) -> id<MTLComputePipelineState> {
+                    return aot_cache->get_pso("decision", lib4, n, true);
+                };
+                p_nax_f2h = mk4("be_dec_nax_f32_to_f16");
+                p_nax_qx  = mk4("be_dec_nax_quant_x_i8");
+                p_nax_f16 = mk4("be_dec_nax_f16_64x128");
+                p_nax_i8  = mk4("be_dec_nax_i8_64x128");
+                if (!p_nax_f16 || !p_nax_i8) has_nax = false;
+            } else {
+                fprintf(stderr, "[DEC-NAX] Metal 4.0 compile failed: %s\n", e4 ? [[e4 localizedDescription] UTF8String] : "unknown");
+                has_nax = false;
             }
         }
-        return (p_lin != nil && p_rms != nil && p_qkrope != nil && p_sdpa != nil &&
-                p_stateonce != nil && p_debatt != nil && p_gather != nil &&
-                p_readout != nil && p_bilin != nil && p_tokcls != nil);
+        shader_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sh0).count();
+        if (metal_aot_enabled) (void)aot_cache->save_archives();
+        bool ok = (p_lin != nil && p_rms != nil && p_qkrope != nil && p_sdpa != nil &&
+                   p_stateonce != nil && p_debatt != nil && p_gather != nil &&
+                   p_readout != nil && p_bilin != nil && p_tokcls != nil);
+        if (ok) print_aot_telemetry();
+        return ok;
     }
 
     void ensure_x(size_t elems, size_t rows) {
@@ -3758,7 +3780,10 @@ int main(int argc, char** argv) {
         uint32_t batch = 1, seq_len = 128, iters = 10, prefix_len = 0;
         int cli_bits = -1, cli_gs = -1;
         float max_unk = -1.0f;
-        bool selftest = false;
+        bool selftest = false, metal_aot_on = true, profile_ms = false;
+        auto parse_bool_str = [](const std::string& v) -> bool {
+            return (v != "0" && v != "off" && v != "OFF" && v != "false" && v != "FALSE" && v != "no");
+        };
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
             if (a == "--help" || a == "-h") {
@@ -3766,7 +3791,7 @@ int main(int argc, char** argv) {
                        "Usage: %s [--selftest] --model <dir> [--mode classify|token_classify|rerank|embed|decision|box|packed|joint_schema]\n"
                        "          [--attn-mode auto|bidir|causal|prefix_bidir|prefix_bidir_full|packed] [--prefix-len N]\n"
                        "          [--max-unk-fraction F] [--quant f16|int8] [--quant-mode M --bits B --group-size G]\n"
-                       "          [--batch B] [--seq S] [--ids \"...\"] [--dump-out <f32.bin>]\n", argv[0]);
+                       "          [--batch B] [--seq S] [--ids \"...\"] [--metal-aot <on|off>] [--profile-ms] [--dump-out <f32.bin>]\n", argv[0]);
                 return 0;
             }
             else if (a == "--selftest") selftest = true;
@@ -3784,7 +3809,11 @@ int main(int argc, char** argv) {
             else if (a == "--seq" && i + 1 < argc) seq_len = (uint32_t)atoi(argv[++i]);
             else if (a == "--iters" && i + 1 < argc) iters = (uint32_t)atoi(argv[++i]);
             else if (a == "--dump-out" && i + 1 < argc) dump_out = argv[++i];
+            else if (a == "--metal-aot" && i + 1 < argc) metal_aot_on = parse_bool_str(argv[++i]);
+            else if (a.rfind("--metal-aot=", 0) == 0) metal_aot_on = parse_bool_str(a.substr(12));
+            else if (a == "--profile-ms" || a == "--profile") profile_ms = true;
         }
+        (void)profile_ms;
 
         /* Explicit CLI quantization validation (vmlx-swift#776) */
         {
@@ -3799,7 +3828,7 @@ int main(int argc, char** argv) {
         }
 
         MtlDecCtx ctx;
-        if (!ctx.init(quant == "int8")) { fprintf(stderr, "Metal Decision init failed\n"); return 1; }
+        if (!ctx.init(quant == "int8", metal_aot_on)) { fprintf(stderr, "Metal Decision init failed\n"); return 1; }
         if (selftest) return run_selftest(ctx);
         if (model_dir.empty()) { fprintf(stderr, "Missing --model <dir>\n"); return 2; }
         return run_decision_model(ctx, model_dir, mode, ids_spec, batch, seq_len, iters, attn_mode, prefix_len, max_unk, dump_out);

@@ -25,6 +25,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "../include/be_metal_aot.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -2446,6 +2447,11 @@ struct MtlDiffCtx {
     id<MTLCommandQueue> queue = nil;
     id<MTLLibrary> lib = nil;
     id<MTLLibrary> lib4 = nil;
+    std::unique_ptr<BeMetalAotLibraryCache> aot_cache;
+    BeMetalLoadResult base_lib_res;
+    BeMetalLoadResult nax_lib_res;
+    double shader_load_ms = 0.0;
+    bool metal_aot_enabled = true;
     bool has_m5_nax = false;
     bool force_nax_fp16 = false;
     id<MTLComputePipelineState> p_qsgemm, p_qgemv, p_embed;
@@ -2467,21 +2473,42 @@ struct MtlDiffCtx {
     size_t im2col_cap = 0, conv_tile_cap = 0, lora_tmp_cap = 0;
     size_t nax_x_cap = 0, nax_xrow_cap = 0, nax_w_cap = 0, nax_wrow_cap = 0, fa_qkv_cap = 0;
 
-    bool init() {
+    void print_aot_telemetry() const {
+        BeMetalAotStats st = aot_cache ? aot_cache->stats() : BeMetalAotStats{};
+        std::printf("METAL_AOT engine=diffusion enabled=%d nax=%d tier=%s nax_tier=%s shader_load_ms=%.2f lib_ms=%.2f pso_ms=%.2f aot_hits=%llu archive_hits=%llu pso_misses=%llu jit=%llu\n",
+                    metal_aot_enabled ? 1 : 0, has_m5_nax ? 1 : 0,
+                    be_metal_load_tier_name(base_lib_res.tier),
+                    has_m5_nax ? be_metal_load_tier_name(nax_lib_res.tier) : "none",
+                    shader_load_ms,
+                    static_cast<double>(st.library_load_us) / 1000.0,
+                    static_cast<double>(st.pso_build_us) / 1000.0,
+                    static_cast<unsigned long long>(st.aot_hits),
+                    static_cast<unsigned long long>(st.archive_hits),
+                    static_cast<unsigned long long>(st.pso_misses),
+                    static_cast<unsigned long long>(st.jit_fallbacks));
+    }
+
+    bool init(bool metal_aot_on = true) {
+        metal_aot_enabled = metal_aot_on && !be_metal_force_jit();
         dev = MTLCreateSystemDefaultDevice();
         if (!dev) return false;
         queue = [dev newCommandQueue];
+        aot_cache = std::make_unique<BeMetalAotLibraryCache>(dev);
+
+        auto t_sh0 = std::chrono::steady_clock::now();
         NSError* err = nil;
-        lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalDiffMSL]
-                                options:[[MTLCompileOptions alloc] init]
-                                  error:&err];
+        BeMetalLoadOptions lo;
+        lo.want_nax               = false;
+        lo.fast_math              = true;
+        lo.force_jit              = !metal_aot_on;
+        lo.background_aot_compile = metal_aot_on;
+        lib = aot_cache->load_library("diffusion", kMetalDiffMSL, std::strlen(kMetalDiffMSL), lo, &base_lib_res, &err);
         if (!lib) {
-            std::fprintf(stderr, "MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
+            std::fprintf(stderr, "MSL compile error: %s\n", err ? [[err localizedDescription] UTF8String] : "unknown");
             return false;
         }
-        auto mk = [&](const char* name) {
-            id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
-            return [dev newComputePipelineStateWithFunction:fn error:nil];
+        auto mk = [&](const char* name) -> id<MTLComputePipelineState> {
+            return aot_cache->get_pso("diffusion", lib, name, false);
         };
         p_qsgemm  = mk("be_diff_qsgemm_f16");
         p_qgemv   = mk("be_diff_qgemm_direct");
@@ -2517,58 +2544,46 @@ struct MtlDiffCtx {
         p_q21_dup = mk("be_diff_qwen21_dup_up_add");
         dummy = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
         std::memset([dummy contents], 0, 256);
-        ensure_im2col(4096ULL * 10368ULL);
-        ensure_conv_tile(4096ULL * 1024ULL);
 
         const char* env_fp16 = std::getenv("BE_DIFF_NAX_FP16");
         force_nax_fp16 = (env_fp16 && std::atoi(env_fp16) != 0);
 
         /* Detect Apple10+ M5 NAX (macOS 26.2+ & Apple M5+, respecting BE_EMULATE_NO_NAX=1) */
-        const char* no_nax = std::getenv("BE_EMULATE_NO_NAX");
-        if (!no_nax || std::atoi(no_nax) == 0) {
-            NSString* arch = nil;
-            if ([dev respondsToSelector:@selector(architecture)]) {
-                id aobj = [dev performSelector:@selector(architecture)];
-                if ([aobj respondsToSelector:@selector(name)]) arch = [aobj performSelector:@selector(name)];
-            }
-            if (arch && [arch hasPrefix:@"applegpu_g"]) {
-                const char* s = [arch UTF8String] + 10;
-                int gen = std::atoi(s);
-                bool ends_p = ([arch hasSuffix:@"p"]);
-                has_m5_nax = (gen >= (ends_p ? 18 : 17));
-            }
-            if (has_m5_nax) {
-                MTLCompileOptions* o4 = [[MTLCompileOptions alloc] init];
-#if defined(__MAC_26_0) || defined(MTLLanguageVersion4_0)
-                o4.languageVersion = (MTLLanguageVersion)0x40000;
-#else
-                o4.languageVersion = (MTLLanguageVersion)0x40000;
-#endif
-                NSError* e4 = nil;
-                lib4 = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalDiffNaxMSL] options:o4 error:&e4];
-                if (lib4) {
-                    auto mk4 = [&](const char* nm) -> id<MTLComputePipelineState> {
-                        id<MTLFunction> fn = [lib4 newFunctionWithName:[NSString stringWithUTF8String:nm]];
-                        return fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
-                    };
-                    p_nax_qx          = mk4("be_diff_nax_quant_x_row_i8");
-                    p_nax_f2bf        = mk4("be_diff_nax_f32_to_bf16");
-                    p_nax_f2f16       = mk4("be_diff_nax_f32_to_f16");
-                    p_nax_deq_i8      = mk4("be_diff_nax_deq_row_i8");
-                    p_nax_deq_f16     = mk4("be_diff_nax_deq_f16");
-                    p_nax_i8_64x128   = mk4("be_diff_nax_i8_fullk_64x128");
-                    p_nax_bf16_64x128 = mk4("be_diff_nax_bf16_64x128");
-                    p_nax_f16_64x128  = mk4("be_diff_nax_f16_64x128");
-                    p_nax_fa_d64      = mk4("be_diff_nax_fa_d64");
-                    p_nax_fa_d128     = mk4("be_diff_nax_fa_d128");
-                    p_nax_fa_d256     = mk4("be_diff_nax_fa_d256");
-                    if (!p_nax_i8_64x128 || !p_nax_bf16_64x128 || !p_nax_f16_64x128) has_m5_nax = false;
-                } else {
-                    std::fprintf(stderr, "[DIFF-NAX] Metal 4.0 compile failed: %s\n", e4 ? [[e4 localizedDescription] UTF8String] : "unknown");
-                    has_m5_nax = false;
-                }
+        has_m5_nax = be_metal_device_supports_nax(dev);
+        if (has_m5_nax) {
+            BeMetalLoadOptions lo4;
+            lo4.want_nax               = true;
+            lo4.fast_math              = true;
+            lo4.force_jit              = !metal_aot_on;
+            lo4.background_aot_compile = metal_aot_on;
+            NSError* e4 = nil;
+            lib4 = aot_cache->load_library("diffusion", kMetalDiffNaxMSL, std::strlen(kMetalDiffNaxMSL), lo4, &nax_lib_res, &e4);
+            if (lib4) {
+                auto mk4 = [&](const char* nm) -> id<MTLComputePipelineState> {
+                    return aot_cache->get_pso("diffusion", lib4, nm, true);
+                };
+                p_nax_qx          = mk4("be_diff_nax_quant_x_row_i8");
+                p_nax_f2bf        = mk4("be_diff_nax_f32_to_bf16");
+                p_nax_f2f16       = mk4("be_diff_nax_f32_to_f16");
+                p_nax_deq_i8      = mk4("be_diff_nax_deq_row_i8");
+                p_nax_deq_f16     = mk4("be_diff_nax_deq_f16");
+                p_nax_i8_64x128   = mk4("be_diff_nax_i8_fullk_64x128");
+                p_nax_bf16_64x128 = mk4("be_diff_nax_bf16_64x128");
+                p_nax_f16_64x128  = mk4("be_diff_nax_f16_64x128");
+                p_nax_fa_d64      = mk4("be_diff_nax_fa_d64");
+                p_nax_fa_d128     = mk4("be_diff_nax_fa_d128");
+                p_nax_fa_d256     = mk4("be_diff_nax_fa_d256");
+                if (!p_nax_i8_64x128 || !p_nax_bf16_64x128 || !p_nax_f16_64x128) has_m5_nax = false;
+            } else {
+                std::fprintf(stderr, "[DIFF-NAX] Metal 4.0 compile failed: %s\n", e4 ? [[e4 localizedDescription] UTF8String] : "unknown");
+                has_m5_nax = false;
             }
         }
+        shader_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sh0).count();
+        if (metal_aot_enabled) (void)aot_cache->save_archives();
+        ensure_im2col(4096ULL * 10368ULL);
+        ensure_conv_tile(4096ULL * 1024ULL);
+        print_aot_telemetry();
         return true;
     }
 
@@ -5168,9 +5183,9 @@ static bool dir_has_safetensors(const std::string& path) {
     return found;
 }
 
-static int run_metal_diff_selftest() {
+static int run_metal_diff_selftest(bool metal_aot_on = true) {
     MtlDiffCtx ctx;
-    if (!ctx.init() || !ctx.p_qsgemm || !ctx.p_flash_sdpa || !ctx.p_rhalf || !ctx.p_rms_mod) return 1;
+    if (!ctx.init(metal_aot_on) || !ctx.p_qsgemm || !ctx.p_flash_sdpa || !ctx.p_rhalf || !ctx.p_rms_mod) return 1;
 
     /* 1. Verify ALL 10 Quant Codecs at M=73, N=192, K=256 (hits M5 NAX 119 TOPS INT8 & FP16 & Metal 3!) */
     const uint32_t M = 73u, N = 192u, K = 256u;
@@ -5405,7 +5420,10 @@ int main(int argc, char** argv) {
         uint32_t txt_len = 0, height = 0, width = 0, frames = 5, steps = 4;
         float shift = 3.0f, guidance = -1.0f, teacache = 0.0f;
         uint64_t seed = 42ULL;
-        bool selftest = false, direct_io = true, profile_ms = false, kv_edit = false;
+        bool selftest = false, direct_io = true, profile_ms = false, kv_edit = false, metal_aot_on = true;
+        auto parse_bool_str = [](const std::string& v) -> bool {
+            return (v != "0" && v != "off" && v != "OFF" && v != "false" && v != "FALSE" && v != "no");
+        };
 
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
@@ -5417,6 +5435,7 @@ int main(int argc, char** argv) {
                        "Usage: %s [--selftest] --model <dir> [--arch auto] [--mode txt2img|edit|txt2vid]\n"
                        "  [--transformer <dir>] [--text-encoder <dir>] [--text-encoder-2 <dir>] [--uncond-transformer <dir>] [--vae <dir>]\n"
                        "  [--lora <path[:scale]>] [--requant <fmt>] [--guidance <f>] [--teacache <f>] [--kv-edit]\n"
+                       "  [--metal-aot <on|off>] [--profile-ms]\n"
                        "  [--steps <N>] [--height <H>] [--width <W>] [--frames <F>] [--seed <S>] [--psnr-ref <rgb.f32>] [--out <path>]\n", argv[0]);
                 return 0;
             }
@@ -5453,12 +5472,14 @@ int main(int argc, char** argv) {
             else if (a == "--out") out_path = nxt();
             else if (a == "--psnr-ref") psnr_ref = nxt();
             else if (a == "--lora") lora_specs.push_back(nxt());
-            else if (a == "--direct-io" || a == "--dio") { std::string v = nxt(); direct_io = (v != "0" && v != "off" && v != "false"); }
-            else if (a == "--profile-ms") profile_ms = true;
+            else if (a == "--direct-io" || a == "--dio") direct_io = parse_bool_str(nxt());
+            else if (a == "--metal-aot") metal_aot_on = parse_bool_str(nxt());
+            else if (a.rfind("--metal-aot=", 0) == 0) metal_aot_on = parse_bool_str(a.substr(12));
+            else if (a == "--profile-ms" || a == "--profile") profile_ms = true;
         }
         (void)direct_io; (void)profile_ms;
 
-        if (selftest) return run_metal_diff_selftest();
+        if (selftest) return run_metal_diff_selftest(metal_aot_on);
 
         if (dit_path.empty() || vae_path.empty()) {
             std::fprintf(stderr, "Usage: be_metal_diffusion --model <dir> [--arch auto] [--requant <fmt>] [--lora <path[:scale]>]\n");
@@ -5468,7 +5489,7 @@ int main(int argc, char** argv) {
         if (pipeline == "auto") pipeline = detect_diffusion_pipeline(dit_path);
 
         MtlDiffCtx ctx;
-        if (!ctx.init()) return 1;
+        if (!ctx.init(metal_aot_on)) return 1;
 
         LoraBank lora_bank;
         for (const auto& ls : lora_specs) {
