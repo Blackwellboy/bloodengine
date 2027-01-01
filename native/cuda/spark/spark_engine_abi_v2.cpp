@@ -20,6 +20,14 @@
 #include "bloodengine_engine_abi.h"
 #include "spark_engine.h"
 #include "spark_sampling_gpu.cuh"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunknown-pragmas"
+#endif
+#include "spark_certified_sampler.cuh"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 #include <algorithm>
 #include <array>
@@ -349,6 +357,37 @@ __attribute__((weak)) int32_t be_engine_step_multi_slot_async(
         eff, r.gen_hist, r.gen_hist_len, &out_tokens_pinned[0], &cnt, nullptr, nullptr);
     if (out_logprobs_pinned) out_logprobs_pinned[0] = lp;
     return rc;
+}
+
+__attribute__((weak)) int32_t be_engine_step_multi_slot_sampled(
+    be_engine_t *eng,
+    const be_spark_batch_sampled_slot_t *slots,
+    uint32_t num_slots,
+    int32_t *out_tokens)
+{
+    if (!eng || !slots || num_slots == 0u || !out_tokens) return BE_ERR_INVALID_ARG;
+    if (num_slots != 1u || slots[0].slot_idx != 0u) return BE_ERR_UNAVAILABLE;
+    const auto &s = slots[0];
+    if (s.temperature <= 0.0f || s.top_k == 1u) {
+        uint32_t cnt = 0u;
+        return be_engine_decode_step_greedy(
+            eng, s.token_id, s.start_pos, 0u, 1u, &out_tokens[0], &cnt, nullptr, nullptr);
+    }
+    std::vector<float> logits(262144u, -1.0e30f);
+    const int32_t rc = be_engine_forward_logits(eng, &s.token_id, 1u, s.start_pos, logits.data());
+    if (rc != BE_OK) return rc;
+    uint32_t eff_vocab = static_cast<uint32_t>(logits.size());
+    while (eff_vocab > 1u && logits[eff_vocab - 1u] <= -0.9e30f) {
+        --eff_vocab;
+    }
+    const auto ccfg = bloodengine::spark::certified_sampler::make_cert_config(
+        eff_vocab, 0u, s.temperature, s.top_p, s.top_k, s.min_p, 0u,
+        s.seed, s.session_id, static_cast<uint64_t>(s.start_pos), 0u);
+    bloodengine::spark::certified_sampler::CertSampleResult cres{};
+    bloodengine::spark::certified_sampler::spark_certified_sample_host_ref(
+        logits.data(), nullptr, ccfg, &cres);
+    out_tokens[0] = cres.sampled_token_id;
+    return BE_OK;
 }
 
 __attribute__((weak)) int32_t be_spark_ring_io_alloc(
@@ -3068,6 +3107,213 @@ int32_t be_engine_v2_decode_batch_v2(
 
     const int32_t rc = be_engine_step_multi_slot_async(
         engine->eng, reqs, slot_count, nullptr, out_tokens, nullptr);
+    if (rc != BE_OK) {
+        if (out_stats) out_stats->status_code = rc;
+        return rc;
+    }
+
+    uint64_t total_ctx = 0ULL;
+    for (uint32_t b = 0u; b < slot_count; ++b) {
+        SessionRecord &rec = *recs[b];
+        if (rec.kv_tokens.size() > rec.emitted_pos) {
+            rec.kv_tokens.resize(rec.emitted_pos);
+        }
+        rec.kv_tokens.push_back(last_tokens[b]);
+        rec.gen_only_tokens.push_back(out_tokens[b]);
+        rec.emitted_pos += 1u;
+        rec.kv_pos = rec.emitted_pos;
+        rec.last_token = out_tokens[b];
+        engine->last_emitted_token = out_tokens[b];
+        total_ctx += rec.emitted_pos;
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    if (out_stats) {
+        out_stats->emitted_count = slot_count;
+        out_stats->specdec_accepted = 0u;
+        out_stats->prefix_hit_tokens = 0u;
+        out_stats->status_code = BE_OK;
+        out_stats->ttft_or_step_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        out_stats->phys_footprint_bytes = query_process_rss_bytes();
+        out_stats->kv_bytes_resident = engine->info.kv_bytes;
+        out_stats->ssd_read_bytes = engine->total_ssd_read_bytes;
+        out_stats->ssd_write_bytes = engine->total_ssd_write_bytes;
+        out_stats->total_tokens_in_ctx = total_ctx;
+    }
+    return BE_OK;
+}
+
+int32_t be_engine_v2_decode_batch_sampled_v2(
+    be_engine_v2_t *engine,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    const BeSampleParams *slot_params,
+    int32_t *out_tokens,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (out_stats) std::memset(out_stats, 0, sizeof(*out_stats));
+    if (!engine || slot_count == 0u || slot_count > kSparkMaxBatchV2 ||
+        !session_ids || !last_tokens || !slot_params || !out_tokens) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    float eff_top_ps[kSparkMaxBatchV2]{};
+    float eff_reps[kSparkMaxBatchV2]{};
+    bool need_pen_or_fsm = false;
+
+    for (uint32_t b = 0u; b < slot_count; ++b) {
+        const BeSampleParams &sp = slot_params[b];
+        uint32_t hdr_size = 0u;
+        uint32_t hdr_ver  = 0u;
+        const auto *raw = reinterpret_cast<const uint8_t *>(&sp);
+        std::memcpy(&hdr_size, raw, sizeof(hdr_size));
+        std::memcpy(&hdr_ver, raw + sizeof(hdr_size), sizeof(hdr_ver));
+        if ((hdr_size != 0u || hdr_ver != 0u) &&
+            (hdr_size != static_cast<uint32_t>(sizeof(BeSampleParams)) ||
+             hdr_ver != BLOODENGINE_ABI_VERSION_V2)) {
+            if (out_stats) out_stats->status_code = BE_ERR_ABI_MISMATCH;
+            return BE_ERR_ABI_MISMATCH;
+        }
+        if (!std::isfinite(sp.temperature) || sp.temperature < 0.0f) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        const float eff_top_p = (sp.top_p == 0.0f) ? 1.0f : sp.top_p;
+        if (!std::isfinite(eff_top_p) || eff_top_p <= 0.0f || eff_top_p > 1.0f) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        if (!std::isfinite(sp.min_p) || sp.min_p < 0.0f || sp.min_p > 1.0f) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        const float eff_rep = (sp.repetition_penalty == 0.0f) ? 1.0f : sp.repetition_penalty;
+        if (!std::isfinite(eff_rep) || eff_rep < 0.0f ||
+            !std::isfinite(sp.frequency_penalty) || !std::isfinite(sp.presence_penalty)) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        if (sp.fsm_bitmask_words > 0u && sp.fsm_bitmask_ptr == 0ULL) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        eff_top_ps[b] = eff_top_p;
+        eff_reps[b]   = eff_rep;
+        if (eff_rep != 1.0f || sp.frequency_penalty != 0.0f || sp.presence_penalty != 0.0f ||
+            sp.fsm_bitmask_words > 0u) {
+            need_pen_or_fsm = true;
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(engine->mu);
+    if (!engine->eng || engine->info.vocab_size == 0u) {
+        if (out_stats) out_stats->status_code = BE_ERR_UNAVAILABLE;
+        return BE_ERR_UNAVAILABLE;
+    }
+    if (slot_count > engine->num_batch_slots) {
+        if (out_stats) out_stats->status_code = BE_ERR_UNSUPPORTED;
+        return BE_ERR_UNSUPPORTED;
+    }
+
+    const uint32_t max_fsm_words = ((engine->info.vocab_size + 31u) >> 5u) + 64u;
+    const auto t0 = std::chrono::steady_clock::now();
+    SessionRecord *recs[kSparkMaxBatchV2]{};
+    be_spark_batch_sampled_slot_t slots[kSparkMaxBatchV2]{};
+    be_spark_batch_slot_req_t reqs[kSparkMaxBatchV2]{};
+    be_sampling_desc_v2_t sdescs[kSparkMaxBatchV2]{};
+    uint64_t seen_slots_mask = 0ULL;
+
+    for (uint32_t b = 0u; b < slot_count; ++b) {
+        const BeSampleParams &sp = slot_params[b];
+        if (sp.fsm_bitmask_words > max_fsm_words) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        const int32_t lt = last_tokens[b];
+        if (lt < 0 || static_cast<uint32_t>(lt) >= engine->info.vocab_size) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        uint64_t norm_sid = session_ids[b];
+        if (norm_sid == 0ULL) norm_sid = (sp.session_id != 0ULL) ? sp.session_id : 1ULL;
+        auto sit = engine->sessions.find(norm_sid);
+        if (sit == engine->sessions.end()) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        SessionRecord &rec = sit->second;
+        if (rec.append_blocked || rec.emitted_pos >= engine->max_seq_len || rec.slot_idx >= engine->num_batch_slots) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        const uint64_t bit = 1ULL << rec.slot_idx;
+        if ((seen_slots_mask & bit) != 0ULL) {
+            if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+            return BE_ERR_INVALID_ARG;
+        }
+        seen_slots_mask |= bit;
+
+        if (rec.kv_pos > rec.emitted_pos) {
+            if (engine->is_recurrent_arch) {
+                rec.append_blocked = true;
+                rec.clear_burst();
+                if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+                return BE_ERR_INVALID_ARG;
+            }
+            rec.clear_burst();
+            rec.kv_pos = rec.emitted_pos;
+            rec.greedy_session_ready = false;
+        } else {
+            rec.clear_burst();
+        }
+        rec.just_prefilled = false;
+        rec.lru_tick = ++engine->lru_clock;
+        recs[b] = &rec;
+
+        if (!need_pen_or_fsm) {
+            be_spark_batch_sampled_slot_t &sl = slots[b];
+            sl.slot_idx    = rec.slot_idx;
+            sl.start_pos   = rec.emitted_pos;
+            sl.token_id    = lt;
+            sl.top_k       = sp.top_k;
+            sl.temperature = sp.temperature;
+            sl.top_p       = eff_top_ps[b];
+            sl.min_p       = sp.min_p;
+            sl.reserved0   = 0u;
+            sl.session_id  = norm_sid;
+            sl.seed        = sp.rng_seed;
+        } else {
+            be_sampling_desc_v2_t &sd = sdescs[b];
+            sd.abi_version        = BLOODENGINE_ABI_V2;
+            sd.temperature        = sp.temperature;
+            sd.top_p              = eff_top_ps[b];
+            sd.top_k              = sp.top_k;
+            sd.min_p              = sp.min_p;
+            sd.repetition_penalty = eff_reps[b];
+            sd.frequency_penalty  = sp.frequency_penalty;
+            sd.presence_penalty   = sp.presence_penalty;
+            sd.fsm_bitmask_words  = sp.fsm_bitmask_words;
+            sd.fsm_bitmask_ptr    = sp.fsm_bitmask_ptr;
+            sd.rng_seed           = sp.rng_seed;
+
+            be_spark_batch_slot_req_t &rq = reqs[b];
+            rq.slot_idx          = rec.slot_idx;
+            rq.start_pos         = rec.emitted_pos;
+            rq.token_count       = 1u;
+            rq.tokens            = &last_tokens[b];
+            rq.gen_hist          = rec.gen_only_tokens.empty() ? nullptr : rec.gen_only_tokens.data();
+            rq.gen_hist_len      = static_cast<uint32_t>(rec.gen_only_tokens.size());
+            rq.sampling          = &sd;
+            rq.rng_seed_override = sp.rng_seed;
+            rq.use_rng_override  = 1u;
+        }
+    }
+
+    const int32_t rc = !need_pen_or_fsm
+        ? be_engine_step_multi_slot_sampled(engine->eng, slots, slot_count, out_tokens)
+        : be_engine_step_multi_slot_async(engine->eng, reqs, slot_count, nullptr, out_tokens, nullptr);
     if (rc != BE_OK) {
         if (out_stats) out_stats->status_code = rc;
         return rc;

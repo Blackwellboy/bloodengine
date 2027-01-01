@@ -531,3 +531,85 @@ test "spark v2 dlopen client packs topology, queries phys footprint, and fails c
         zero_h.destroy()
     }
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_batch_sampled_params_check() -> i32 {
+    let p0 = BeSampleParams.defaults(1u64)
+    let p1 = BeSampleParams {
+        struct_size: BE_SAMPLE_PARAMS_STRUCT_SIZE,
+        abi_version: BLOODENGINE_ABI_V2,
+        session_id: 2u64,
+        rng_seed: 0x25B00001u64,
+        temperature: 0.7f32,
+        top_p: 0.95f32,
+        top_k: 40u32,
+        min_p: 0.05f32,
+        repetition_penalty: 1.0f32,
+        frequency_penalty: 0.0f32,
+        presence_penalty: 0.0f32,
+        fsm_bitmask_words: 0u32,
+        fsm_bitmask_ptr: 0u64,
+    }
+    let r0 = validate_sample_params(p0, 0u32)
+    let r1 = validate_sample_params(p1, 0u32)
+    r0 + r1
+}
+
+test "w25b_spark_v2_decode_batch_sampled_v2_abi_and_fail_closed" {
+    assert zero_alloc_batch_sampled_params_check() == 0i32
+
+    let sids: [u64; 2] = [101u64, 102u64]
+    let toks: [i32; 2] = [11i32, 22i32]
+    let p0 = BeSampleParams.defaults(101u64)
+    let p1 = BeSampleParams {
+        struct_size: BE_SAMPLE_PARAMS_STRUCT_SIZE,
+        abi_version: BLOODENGINE_ABI_V2,
+        session_id: 102u64,
+        rng_seed: 0x25B02026u64,
+        temperature: 0.7f32,
+        top_p: 0.95f32,
+        top_k: 40u32,
+        min_p: 0.05f32,
+        repetition_penalty: 1.0f32,
+        frequency_penalty: 0.0f32,
+        presence_penalty: 0.0f32,
+        fsm_bitmask_words: 0u32,
+        fsm_bitmask_ptr: 0u64,
+    }
+    let params: [BeSampleParams; 2] = [p0, p1]
+    let bad_abi_p = BeSampleParams {
+        struct_size: 48u32,
+        abi_version: BLOODENGINE_ABI_V2,
+        session_id: 102u64,
+        rng_seed: 1u64,
+        temperature: 0.7f32,
+        top_p: 0.95f32,
+        top_k: 40u32,
+        min_p: 0.0f32,
+        repetition_penalty: 1.0f32,
+        frequency_penalty: 0.0f32,
+        presence_penalty: 0.0f32,
+        fsm_bitmask_words: 0u32,
+        fsm_bitmask_ptr: 0u64,
+    }
+    let bad_params: [BeSampleParams; 2] = [p0, bad_abi_p]
+    let out_buf: [i32; 2] = [0i32, 0i32]
+
+    provide { SparkV2Sys } {
+        // Invalid zero handle fails closed
+        let zero_h = SparkEngineV2Handle.from_raw(0u64)
+        assert (try zero_h.decode_batch_sampled_v2(sids, toks, params, mut out_buf)).is_err()
+
+        // Invalid ABI header struct_size fails closed with BE_ERR_ABI_MISMATCH (-3)
+        let dummy_h = SparkEngineV2Handle.from_raw(99u64)
+        let bad_res = try dummy_h.decode_batch_sampled_v2(sids, toks, bad_params, mut out_buf)
+        assert bad_res is .Err(.DispatchFailed { code: -3i32 })
+
+        // Unloaded / non-Linux bridge returns BE_SPARK_ERR_UNSUPPORTED -> .None gracefully
+        let stats = BeSparkSessionStepOutV2.zero()
+        let raw_rc = SparkV2Sys.v2_decode_batch_sampled_v2(
+            99u64, 2u32, sids, toks, params, mut out_buf, mut stats
+        )
+        assert raw_rc == BE_SPARK_ERR_UNSUPPORTED || raw_rc == -2i32
+    }
+}

@@ -142,6 +142,14 @@ int32_t  be_spark_v2_decode_batch_v2(
     const int32_t *last_tokens,
     int32_t *out_tokens,
     be_session_step_out_v2_t *out_stats);
+int32_t  be_spark_v2_decode_batch_sampled_v2(
+    uint64_t handle,
+    uint32_t slot_count,
+    const uint64_t *session_ids,
+    const int32_t *last_tokens,
+    const BeSampleParams *slot_params,
+    int32_t *out_tokens,
+    be_session_step_out_v2_t *out_stats);
 int32_t  be_spark_v2_decode_next_logprobs(
     uint64_t handle,
     uint64_t session_id,

@@ -288,6 +288,30 @@ int32_t be_engine_step_multi_slot_async(
     int32_t *out_tokens_pinned,
     float *out_logprobs_pinned);
 
+/* Single-pass multi-slot batched sampled decode (`B = 1..64`) using `spark_certified_sampler.cuh`:
+ * Executes ONE `forward_batched_decode_slots` pass to produce `[B, V]` logits on GPU (zero extra
+ * weight sweeps), takes exact GPU argmax for greedy slots (`temperature <= 0.0f || top_k == 1u`),
+ * and runs the certified position-keyed Philox-4x32 GPU sampler keyed by
+ * `(seed, session_id, start_pos, vocab_id)` for sampled slots (`0-ULP` solo == batch). */
+typedef struct be_spark_batch_sampled_slot_t {
+    uint32_t slot_idx;
+    uint32_t start_pos;
+    int32_t  token_id;
+    uint32_t top_k;
+    float    temperature;
+    float    top_p;
+    float    min_p;
+    uint32_t reserved0;
+    uint64_t session_id;
+    uint64_t seed;
+} be_spark_batch_sampled_slot_t;
+
+int32_t be_engine_step_multi_slot_sampled(
+    be_engine_t *eng,
+    const be_spark_batch_sampled_slot_t *slots,
+    uint32_t num_slots,
+    int32_t *out_tokens);
+
 /* Live Strata 3-Tier NVMe Expert Pager (`SparkStrataGpuPool`) telemetry (`0 B` UMA RAM tier). */
 typedef struct be_strata_telemetry_v2_t {
     uint64_t vram_pool_bytes;

@@ -971,6 +971,15 @@ pub extern service SparkV2Sys {
         @ptr mut out_tokens: [i32],
         mut out_stats: BeSparkSessionStepOutV2,
     ) -> i32 = "be_spark_v2_decode_batch_v2"
+    fn v2_decode_batch_sampled_v2(
+        handle: u64,
+        slot_count: u32,
+        @ptr session_ids: [u64],
+        @ptr last_tokens: [i32],
+        @ptr slot_params: [BeSampleParams],
+        @ptr mut out_tokens: [i32],
+        mut out_stats: BeSparkSessionStepOutV2,
+    ) -> i32 = "be_spark_v2_decode_batch_sampled_v2"
     fn v2_phys_footprint_bytes() -> u64 = "be_spark_v2_phys_footprint_bytes"
 }
 
@@ -1228,6 +1237,50 @@ pub fn SparkEngineV2Handle.decode_batch_v2(
         n.to_u32(),
         session_ids,
         last_tokens,
+        mut out_tokens,
+        mut stats,
+    )
+    if rc == BE_SPARK_ERR_UNSUPPORTED {
+        return .None
+    }
+    if rc != 0i32 {
+        fail map_spark_v2_rc(rc)
+    }
+    .Some(stats)
+}
+
+/// Run a single-crossing multi-slot batched decode step with per-slot GPU sampling parameters
+/// across the optional C ABI v2 extension (`be_engine_v2_decode_batch_sampled_v2`).
+/// Returns `.None` gracefully when the loaded `.so` does not export this symbol
+/// (`BE_SPARK_ERR_UNSUPPORTED`), allowing clean fallback to greedy batch + per-slot decode.
+pub fn SparkEngineV2Handle.decode_batch_sampled_v2(
+    h: SparkEngineV2Handle,
+    session_ids: [u64],
+    last_tokens: [i32],
+    slot_params: [BeSampleParams],
+    mut out_tokens: [i32],
+) -> Option<BeSparkSessionStepOutV2> needs { SparkV2Sys } fails { SparkError } {
+    let n = session_ids.len()
+    if h.raw == 0u64 || n == 0u64 || n > 64u64
+        || last_tokens.len() < n || slot_params.len() < n || out_tokens.len() < n
+    {
+        fail .DispatchFailed { code: -2i32 }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let vrc = validate_sample_params(slot_params[i], 0u32)
+        if vrc != 0i32 {
+            fail map_spark_v2_rc(vrc)
+        }
+        i += 1u64
+    }
+    let stats = BeSparkSessionStepOutV2.zero()
+    let rc = SparkV2Sys.v2_decode_batch_sampled_v2(
+        h.raw,
+        n.to_u32(),
+        session_ids,
+        last_tokens,
+        slot_params,
         mut out_tokens,
         mut stats,
     )
