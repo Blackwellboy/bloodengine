@@ -361,6 +361,8 @@ pub struct HttpServerState {
     pub total_ssd_write_bytes: u64,
     pub ssd_prefix_saves: u64,
     pub ssd_prefix_loads: u64,
+    /// The session whose saved key was found but is only read with its prompt (Spark); 0 = none.
+    key_found_session: u64,
     pub total_specdec_steps: u64,
     pub total_specdec_accepted: u64,
     pub server_state: str,
@@ -446,6 +448,7 @@ pub fn HttpServerState.new(move config: HttpServerConfig) -> HttpServerState {
         total_ssd_write_bytes: 0u64,
         ssd_prefix_saves: 0u64,
         ssd_prefix_loads: 0u64,
+        key_found_session: 0u64,
         total_specdec_steps: 0u64,
         total_specdec_accepted: 0u64,
         server_state: "ok",
@@ -5637,11 +5640,25 @@ priv fn probe_and_restore_verified_prefix(
                 return eff_restored
             }
             let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
+        } else if lres.stats.status_code == 0i32 && lres.stats.prefix_hit_tokens > 0u32 {
+            state.key_found_session = session_id
         }
     }
 
     state.prefix_cache_misses += 1u64
     0u32
+}
+
+/// The engine reused a saved beginning while it read the prompt: what the probe took for a miss is a hit.
+priv fn count_prefill_reuse(mut state: HttpServerState, session_id: u64) {
+    state.prefix_cache_hits += 1u64
+    if state.prefix_cache_misses > 0u64 {
+        state.prefix_cache_misses -= 1u64
+    }
+    if state.key_found_session == session_id {
+        state.ssd_prefix_loads += 1u64
+        state.key_found_session = 0u64
+    }
 }
 
 /// Execute the complete live inference pipeline via an explicit callback bridge with optional
@@ -5727,10 +5744,7 @@ priv fn execute_live_turn_seeded_with(
         } else {
             prompt_tokens - 1u32
         }
-        state.prefix_cache_hits += 1u64
-        if state.prefix_cache_misses > 0u64 {
-            state.prefix_cache_misses -= 1u64
-        }
+        count_prefill_reuse(mut state, session_id)
     }
     let kv_bytes = if pf.stats.kv_bytes_resident > 0u64 {
         pf.stats.kv_bytes_resident
@@ -10064,10 +10078,7 @@ priv fn try_stream_live_tcp_request(
         } else {
             prompt_tokens - 1u32
         }
-        state.prefix_cache_hits += 1u64
-        if state.prefix_cache_misses > 0u64 {
-            state.prefix_cache_misses -= 1u64
-        }
+        count_prefill_reuse(mut state, session_id)
     }
     let kv_tokens: Vec<i32> = prompt_ids.view_of().to_vec()
     let kv_bytes = if pf.stats.kv_bytes_resident > 0u64 { pf.stats.kv_bytes_resident } else { prompt_tokens.to_u64() * 256u64 }
@@ -13152,10 +13163,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 } else {
                     ptok - 1u32
                 }
-                state.prefix_cache_hits += 1u64
-                if state.prefix_cache_misses > 0u64 {
-                    state.prefix_cache_misses -= 1u64
-                }
+                count_prefill_reuse(mut state, sess_id)
             }
             srv.peers[pidx].stream_opt[0].prefill_us = srv.peers[pidx].stream_opt[0].prefill_us + pf.stats.ttft_or_step_us
             if pf.stats.kv_bytes_resident > 0u64 {

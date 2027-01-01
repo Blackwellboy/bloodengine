@@ -165,7 +165,9 @@ static int32_t go_on(be_engine_v2_t* h, uint64_t sid, const std::vector<int32_t>
     uint32_t at = 0u;
     be_session_step_out_v2_t so{};
     for (const char* key : keys) {
-        if (be_engine_v2_load_prefix_ssd(h, sid, key, &at, nullptr) != BE_OK) at = 0u;
+        be_session_step_out_v2_t lo{};
+        if (be_engine_v2_load_prefix_ssd(h, sid, key, &at, &lo) != BE_OK) at = 0u;
+        else CHECK(at == 0u && lo.prefix_hit_tokens > 0u); /* found, but read only with the prompt */
         if (at) break;
     }
     if (at == all.size()) at--;

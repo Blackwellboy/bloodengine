@@ -2692,6 +2692,7 @@ int32_t be_engine_v2_load_prefix_ssd(
     rec->reset_inference_state();
 
     uint32_t restored = 0u;
+    uint32_t found = 0u;
     uint64_t read_bytes = 0ULL;
     double load_ms = 0.0;
 
@@ -2717,7 +2718,8 @@ int32_t be_engine_v2_load_prefix_ssd(
         }
         /* Nothing is restored yet, and the next prompt alone can't show whether it holds everything or only what follows
          * the saved tokens: the same question asked twice looks like both. Report 0, so the caller sends everything;
-         * `prefill_ids` reports how much was reused. */
+         * `prefill_ids` reports how much was reused, and `prefix_hit_tokens` here tells that the key was found. */
+        found = restored;
         restored = 0u;
     } else {
         const std::string path = make_prefix_ssd_path(*engine, cache_key_hex);
@@ -2735,13 +2737,14 @@ int32_t be_engine_v2_load_prefix_ssd(
         rec->emitted_pos = restored;
         rec->kv_pos = restored;
         rec->burst_base_pos = restored;
+        found = restored;
     }
 
     *out_restored_tokens = restored;
     if (out_stats) {
         out_stats->emitted_count = 0u;
         out_stats->specdec_accepted = 0u;
-        out_stats->prefix_hit_tokens = restored;
+        out_stats->prefix_hit_tokens = found;
         out_stats->status_code = BE_OK;
         out_stats->ttft_or_step_us = load_ms * 1000.0;
         out_stats->phys_footprint_bytes = query_process_rss_bytes();
