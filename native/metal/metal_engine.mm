@@ -9043,18 +9043,17 @@ struct BeMetalFrontierLinCtx {
                     [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:w.s offset:s_off atIndex:1]; [enc setBuffer:w.b offset:b_off atIndex:2];
                     [enc setBuffer:b_nax_w offset:0 atIndex:3]; [enc setBuffer:b_w_row_sc offset:0 atIndex:4]; [enc setBytes:&dp length:sizeof(dp) atIndex:5];
                 } else if (w.kind == 11u || w.kind == 22u) {
-                    uint32_t fp8_m = (w.kind == 22u) ? 2u : (w.is_fp8_e5m2 ? 1u : 0u);
-                    struct { uint32_t n0, nc, K, bits, gs, wpr; float gm; uint32_t kind; } dp = { n0, nc, w.K, fp8_m, w.gs, w.wpr, 1.0f, w.kind };
+                    struct { uint32_t n0, nc, N, K, bits, gs, wpr; float gm; } dp = { n0, nc, w.N, w.K, eff_bits, w.gs, (uint32_t)w.kind, 1.0f };
                     [enc setComputePipelineState:gf_eng.p_deq_fp8_row_i8];
                     [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:w.s offset:s_off atIndex:1];
                     [enc setBuffer:b_nax_w offset:0 atIndex:2]; [enc setBuffer:b_w_row_sc offset:0 atIndex:3]; [enc setBytes:&dp length:sizeof(dp) atIndex:4];
                 } else if (w.kind == 17u) {
-                    struct { uint32_t n0, nc, K, bits, gs, wpr; float gm; uint32_t kind; } dp = { n0, nc, w.K, w.bits, w.gs, w.wpr, w.global_mult, 17u };
+                    struct { uint32_t n0, nc, N, K, bits, gs, wpr; float gm; } dp = { n0, nc, w.N, w.K, w.bits, w.gs, w.wpr, w.global_mult };
                     [enc setComputePipelineState:gf_eng.p_deq_fp4_row_i8];
                     [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:w.s offset:s_off atIndex:1];
                     [enc setBuffer:b_nax_w offset:0 atIndex:2]; [enc setBuffer:b_w_row_sc offset:0 atIndex:3]; [enc setBytes:&dp length:sizeof(dp) atIndex:4];
                 } else {
-                    struct { uint32_t n0, nc, K, bits, gs, wpr; float gm; uint32_t kind; } dp = { n0, nc, w.K, w.bits, w.gs, w.wpr, 1.0f, w.kind };
+                    struct { uint32_t n0, nc, N, K, bits, gs, wpr; float gm; } dp = { n0, nc, w.N, w.K, w.bits, w.gs, w.wpr, 1.0f };
                     [enc setComputePipelineState:gf_eng.p_deq_gguf_row_i8[w.kind]];
                     [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:b_iq_grids offset:0 atIndex:1];
                     [enc setBuffer:b_nax_w offset:0 atIndex:2]; [enc setBuffer:b_w_row_sc offset:0 atIndex:3]; [enc setBytes:&dp length:sizeof(dp) atIndex:4];
@@ -9078,8 +9077,8 @@ struct BeMetalFrontierLinCtx {
             [enc setBuffer:x offset:x_off atIndex:3]; [enc setBuffer:y offset:y_off atIndex:4]; [enc setBytes:&h8p length:sizeof(h8p) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake((w.N + 63u) / 64u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (!(nax_eng && nax_eng->has_m5_nax) && M >= 32u && (w.kind == 11u || w.kind == 22u) && (w.K & 31u) == 0u && gf_eng.p_m3_fp8_h8x8) {
-            uint32_t fp8_m = (w.kind == 22u) ? 2u : (w.is_fp8_e5m2 ? 1u : 0u);
-            struct { uint32_t M, N, K, bits, gs, wpr; float gm; uint32_t ak; } fp = { M, w.N, w.K, fp8_m, w.gs, w.wpr, 1.0f, 0u };
+            /* The kernel tells MXFP8 (22) from block FP8 by wpr, and takes the block's rows from bits */
+            struct { uint32_t M, N, K, bits, gs, wpr; float gm; uint32_t ak; } fp = { M, w.N, w.K, eff_bits, w.gs, (uint32_t)w.kind, 1.0f, 0u };
             [enc setComputePipelineState:gf_eng.p_m3_fp8_h8x8];
             [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:w.s offset:s_off atIndex:1];
             [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3]; [enc setBytes:&fp length:sizeof(fp) atIndex:4];
