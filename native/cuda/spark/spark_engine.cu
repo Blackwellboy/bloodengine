@@ -2216,6 +2216,7 @@ struct be_engine {
         PB_COUNT
     };
     static constexpr uint32_t kProfMaxMarks = 8192u;
+    double graph_record_ms = 0.0; /* time this step spent recording graphs; must not steer the draft length */
     bool prof_enabled = false;
     bool prof_in_verify = false;
     std::vector<cudaEvent_t> prof_evs;
@@ -3458,6 +3459,7 @@ static void df2_propose(be_engine* e, int32_t anchor_tok, uint32_t K, std::vecto
         cudaMemcpyAsync(df2.d_active_count_dev, &df2.h_meta_pin[2], sizeof(uint32_t),      cudaMemcpyHostToDevice, e->stream);
         if (!df2.propose_graph_ready[K][sb]) {
             cudaStreamSynchronize(e->stream);
+            const auto tg0 = std::chrono::steady_clock::now();
             const uint64_t l0 = e->cur_launches;
             if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
                 emit_df2_body(true);
@@ -3469,6 +3471,7 @@ static void df2_propose(be_engine* e, int32_t anchor_tok, uint32_t K, std::vecto
                 }
             }
             e->cur_launches = l0;
+            e->graph_record_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
         }
         if (df2.propose_graph_ready[K][sb]) {
             cudaGraphLaunch(df2.propose_execs[K][sb], e->stream);
@@ -7598,6 +7601,7 @@ extern "C" int32_t be_engine_generate(
             bool used_lookup = false;
             double draft_ms = 0.0;
             draft.clear();
+            e->graph_record_ms = 0.0;
 
             if (K > 0u && e->opts.draft_k == 0u && budget > 1u) {
                 const uint32_t lk_cap = std::min<uint32_t>(15u, budget - 1u);
@@ -7614,11 +7618,13 @@ extern "C" int32_t be_engine_generate(
                 e->prof_mark(be_engine::PB_NONE);
                 if (e->roce_fault) return BE_ERR_COMM_FAILED;
                 draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                draft_ms -= e->graph_record_ms; /* recording happens once per width */
                 K = static_cast<uint32_t>(draft.size());
             }
 
             if (K > 0u) {
                 auto tv0 = std::chrono::steady_clock::now();
+                const double draft_record_ms = e->graph_record_ms;
                 const uint32_t W = K + 1u;
                 st.spec_draft_tokens += K;
                 e->h_tok_pin[0] = next_tok;
@@ -7635,6 +7641,7 @@ extern "C" int32_t be_engine_generate(
                         cudaStreamSynchronize(e->stream) != cudaSuccess) {
                         return BE_ERR_DISPATCH_FAILED;
                     }
+                    const auto tg0 = std::chrono::steady_clock::now();
                     const uint64_t l0 = e->cur_launches;
                     if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
                         if (!forward_causal_internal(e, e->d_tok_in, W, 0u, e->d_pos_dev, 0u, false, true)) {
@@ -7665,6 +7672,7 @@ extern "C" int32_t be_engine_generate(
                         }
                     }
                     e->cur_launches = l0;
+                    e->graph_record_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
                 }
 
                 if (can_vgraph && e->verify_graph_ready[W]) {
@@ -7700,7 +7708,8 @@ extern "C" int32_t be_engine_generate(
                 if (!get_tokens(e, e->h_out_pin, W)) return BE_ERR_DISPATCH_FAILED;
                 e->prof_flush_synced();
                 const int32_t* preds = e->h_out_pin;
-                const double verify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+                const double verify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count()
+                                       - (e->graph_record_ms - draft_record_ms);
 
                 uint32_t accepted = 0;
                 int32_t bonus = preds[0];
