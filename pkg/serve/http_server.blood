@@ -12152,7 +12152,9 @@ priv fn sample_batch_slot_from_logits(
 }
 
 priv fn engine_places(cfg: HttpServerConfig) -> u32 {
-    if cfg.engine_batch_slots == 0u32 { 1u32 } else { cfg.engine_batch_slots }
+    let eng = if cfg.engine_batch_slots == 0u32 { 1u32 } else { cfg.engine_batch_slots }
+    let cap = if cfg.max_batch_slots == 0u32 { 1u32 } else { cfg.max_batch_slots }
+    if eng < cap { eng } else { cap }
 }
 
 /// Requests that can start a reply. Health, model lists, CORS checks and admin calls never wait.
