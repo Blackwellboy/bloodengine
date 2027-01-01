@@ -621,6 +621,10 @@ pub struct CliRunConfig {
     pub metal_aot: bool,
     pub emulate_no_nax: bool,
     pub metal_dylib: str,
+    pub diffusion_bin: str,
+    pub audio_bin: str,
+    pub tts_bin: str,
+    pub decision_bin: str,
     pub backend: str,
     pub fast_pages: str,
     pub profile_ms: bool,
@@ -674,6 +678,17 @@ priv fn parse_f64_or(raw: str, fallback: f64) -> f64 {
     }
 }
 
+priv fn first_non_empty_env(names: [str]) -> str needs { std.sys.Env } {
+    for name in names {
+        if std.sys.Env.var(name) is .Some(v) {
+            if !v.is_empty() {
+                return v
+            }
+        }
+    }
+    ""
+}
+
 /// Parse standardized CLI flags, legacy aliases, positional legacy arguments, and BE_* env defaults.
 pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, str> needs { std.sys.Env } {
     let env_exp_offload = std.sys.Env.var("BE_EXPERT_OFFLOAD") ?? "auto"
@@ -691,7 +706,16 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
         .None => 0.0,
     }
     let env_fp = std.sys.Env.var("BE_FAST_PAGES") ?? "auto"
-    let env_metal_dylib = std.sys.Env.var("BLOODENGINE_METAL_DYLIB") ?? ""
+    let env_engine_lib = first_non_empty_env([
+        "BLOODENGINE_ENGINE_LIB",
+        "BLOODENGINE_SPARK_LIB",
+        "BLOODENGINE_BLACKWELL_LIB",
+        "BLOODENGINE_METAL_DYLIB",
+    ])
+    let env_diffusion_bin = std.sys.Env.var("BE_DIFFUSION_BIN") ?? ""
+    let env_audio_bin = std.sys.Env.var("BE_AUDIO_BIN") ?? ""
+    let env_tts_bin = std.sys.Env.var("BE_TTS_BIN") ?? ""
+    let env_decision_bin = std.sys.Env.var("BE_DECISION_BIN") ?? ""
 
     let cfg = CliRunConfig {
         model: "",
@@ -732,7 +756,11 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
         cuda_graph: true,
         metal_aot: true,
         emulate_no_nax: false,
-        metal_dylib: env_metal_dylib,
+        metal_dylib: env_engine_lib,
+        diffusion_bin: env_diffusion_bin,
+        audio_bin: env_audio_bin,
+        tts_bin: env_tts_bin,
+        decision_bin: env_decision_bin,
         backend: "auto",
         fast_pages: env_fp,
         profile_ms: false,
@@ -1036,10 +1064,30 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                     cfg.emulate_no_nax = true
                 }
             },
-            "--metal-dylib" => {
-                if !has_next { return .Err("missing value for --metal-dylib") }
+            "--engine-lib" | "--metal-dylib" => {
+                if !has_next { return .Err("missing value for ${a}") }
                 i += 1u64
                 cfg.metal_dylib = args[i].clone()
+            },
+            "--diffusion-bin" => {
+                if !has_next { return .Err("missing value for --diffusion-bin") }
+                i += 1u64
+                cfg.diffusion_bin = args[i].clone()
+            },
+            "--audio-bin" => {
+                if !has_next { return .Err("missing value for --audio-bin") }
+                i += 1u64
+                cfg.audio_bin = args[i].clone()
+            },
+            "--tts-bin" => {
+                if !has_next { return .Err("missing value for --tts-bin") }
+                i += 1u64
+                cfg.tts_bin = args[i].clone()
+            },
+            "--decision-bin" => {
+                if !has_next { return .Err("missing value for --decision-bin") }
+                i += 1u64
+                cfg.decision_bin = args[i].clone()
             },
             "--backend" => {
                 if !has_next { return .Err("missing value for --backend") }
@@ -1311,14 +1359,15 @@ priv fn run_metal_v2_generate(
     let step_buf: Vec<i32> = Vec.filled(8u64, 0i32)
     let step_idx: u64 = 0u64
 
+    let base_seed = if cfg.seed == 0u64 { 42u64 } else { cfg.seed }
     while out_toks.len() < max_toks.to_u64() && step_idx < (max_toks.to_u64() + 1u64) {
         let dec_res = try handle.decode_next(
             1u64,
             last_tok,
-            0.0f32,
-            1.0f32,
-            0u32,
-            42u64 + step_idx,
+            cfg.temperature.to_f32(),
+            cfg.top_p.to_f32(),
+            cfg.top_k,
+            base_seed + step_idx,
             mut step_buf,
         )
         step_idx += 1u64
@@ -1327,7 +1376,7 @@ priv fn run_metal_v2_generate(
             .Err(e) => {
                 handle.destroy()
                 let _ = bloodengine.metal.release_live_app_nap_lease(move nap)
-                write_line("Metal V2 decode failed: ${e}")?
+                write_line("Engine V2 decode failed: ${e}")?
                 return 1u8
             },
         }
@@ -1346,13 +1395,14 @@ priv fn run_metal_v2_generate(
         }
     }
 
+    let label = bloodengine.metal.loaded_engine_v2_label()
     let fp_bytes = bloodengine.metal.query_phys_footprint_bytes()
     let reset_ok = (try handle.reset_session(1u64)).is_ok()
     handle.destroy()
     let nap_tok = bloodengine.metal.release_live_app_nap_lease(move nap)
 
     write_line("BLOOD_METAL_V2_RUN ${format_run_config_summary(cfg)}")?
-    write_line("BLOOD_METAL_V2_TELEMETRY app_nap_token=${nap_tok} phys_footprint_bytes=${fp_bytes} kv_bytes=${last_kv_bytes} ttft_us=${pf_stats.ttft_or_step_us} decode_us=${total_decode_us} specdec_accepted=${total_spec_acc} generated=${out_toks.len()} reset_ok=${reset_ok}")?
+    write_line("BLOOD_METAL_V2_TELEMETRY backend=${label} app_nap_token=${nap_tok} phys_footprint_bytes=${fp_bytes} kv_bytes=${last_kv_bytes} ttft_us=${pf_stats.ttft_or_step_us} decode_us=${total_decode_us} specdec_accepted=${total_spec_acc} generated=${out_toks.len()} reset_ok=${reset_ok}")?
     let tok_line = "TOKENS="
     let ti: u64 = 0u64
     while ti < out_toks.len() {
@@ -1468,16 +1518,27 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
     }
     let max_toks = if cfg.gen_tokens == 0u32 { 24u32 } else { cfg.gen_tokens }
 
-    // Auto-detect Apple Silicon Metal C ABI v2 dynamic dylib first when Metal is available or requested
+    // Attach cross-backend C ABI v2 (Metal dylib on macOS, CUDA Spark / Blackwell .so on Linux)
+    // whenever --engine-lib is provided or a native engine v2 library resolves cleanly.
     let m = bloodengine.metal.probe_device()
-    let want_metal = cfg.backend == "metal" || (cfg.backend == "auto" && (m.available || !cfg.metal_dylib.is_empty()))
-    if want_metal {
-        if bloodengine.metal.load_metal_v2_dylib(cfg.metal_dylib) {
+    let explicit_lib = !cfg.metal_dylib.is_empty()
+    let try_v2_bridge = explicit_lib || match cfg.backend {
+        "metal" | "auto" | "spark" | "cuda" | "blackwell" => true,
+        _ => false,
+    }
+    if try_v2_bridge {
+        if bloodengine.metal.load_engine_v2_lib(cfg.metal_dylib) {
             return run_metal_v2_generate(cfg, prompt, max_toks)?
         }
-        if cfg.backend == "metal" {
-            write_line("Error: failed to load libbloodengine_metal.dylib (set --metal-dylib or BLOODENGINE_METAL_DYLIB)")?
-            return 1u8
+        if explicit_lib || cfg.backend == "metal" || (cfg.backend == "auto" && m.available) {
+            if explicit_lib {
+                write_line("Error: failed to load engine library '${cfg.metal_dylib}' (check --engine-lib / BLOODENGINE_ENGINE_LIB)")?
+                return 1u8
+            }
+            if cfg.backend == "metal" {
+                write_line("Error: failed to load libbloodengine_metal.dylib (set --engine-lib or BLOODENGINE_ENGINE_LIB / BLOODENGINE_METAL_DYLIB)")?
+                return 1u8
+            }
         }
     }
 
@@ -1681,6 +1742,8 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
     std.sys.Net,
     bloodengine.metal.MetalSys,
     bloodengine.metal.MetalV2Sys,
+    bloodengine.cuda.spark.SparkSys,
+    bloodengine.cuda.blackwell.BlackwellSys,
 } fails { std.sys.IoError } {
     let cfg = match parse_run_config(args, true) {
         .Ok(c) => c,
@@ -1691,13 +1754,6 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
     }
     let port: u16 = if cfg.port > 65535u32 { 8080u16 } else { cfg.port.to_u16() }
     let max_ctx: u32 = if cfg.max_context == 0u32 { 32768u32 } else { cfg.max_context }
-    let kv_label: str = match cfg.kv_cache {
-        "fp8" => "FP8_E4M3",
-        "bf16" => "BF16",
-        "tq4" => "TQ4",
-        "fp4" => "FP4",
-        _ => "Q8_0",
-    }
     let ssd_mb: u32 = if cfg.prefix_cache_gb > 0.0 {
         (cfg.prefix_cache_gb * 1024.0).to_u32()
     } else {
@@ -1705,7 +1761,31 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
     }
 
     let m = bloodengine.metal.probe_device()
-    let backend_name = if m.available { m.name.clone() } else { "CPU/ControlPlane" }
+    let s = bloodengine.cuda.spark.probe_device()
+    let bw = bloodengine.cuda.blackwell.probe_all_devices()
+    let has_cuda = s.available || !bw.is_empty()
+    let backend_name = if m.available {
+        m.name.clone()
+    } else if s.available {
+        if !s.name.is_empty() { s.name.clone() } else { "CUDA Spark GB10" }
+    } else if !bw.is_empty() {
+        if !bw[0].name.is_empty() { bw[0].name.clone() } else { "CUDA Blackwell" }
+    } else {
+        "CPU/ControlPlane"
+    }
+    let prefer_cuda_kv = match cfg.backend {
+        "spark" | "cuda" | "blackwell" => true,
+        "metal" => false,
+        _ => !m.available && has_cuda,
+    }
+    let kv_label: str = match cfg.kv_cache {
+        "int8" | "q8" | "q8_0" => "Q8_0",
+        "fp8" => "FP8_E4M3",
+        "bf16" => "BF16",
+        "tq4" => "TQ4",
+        "fp4" => "FP4",
+        _ => if prefer_cuda_kv { "FP8_E4M3" } else { "Q8_0" },
+    }
 
     // Detect model architecture from `<model>/config.json` when available (skip in `--smoke`!)
     let model_arch = ""
@@ -1797,30 +1877,56 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
         }
     }
 
-    // Attempt live Metal C ABI v2 dylib attachment + real macOS AppNapLease!
-    let want_metal = cfg.backend == "metal" || (cfg.backend == "auto" && (m.available || !cfg.metal_dylib.is_empty()))
-    if want_metal && bloodengine.metal.load_metal_v2_dylib(cfg.metal_dylib) {
-        let rt_cfg = build_metal_runtime_config(cfg)
-        let paths = build_metal_v2_paths(cfg)
-        if (try bloodengine.metal.MetalEngineV2Handle.create(rt_cfg, paths)) is .Ok(handle) {
-            let nap = bloodengine.metal.acquire_live_app_nap_lease("bloodengine serve live")
-            let fp = bloodengine.metal.query_phys_footprint_bytes()
-            state.attach_live_engine(handle.raw)
-            state.last_phys_footprint_bytes = fp
-            let banner_res = try write_line("BloodEngine 5-Door HTTP/1.1+SSE Server (LIVE Metal V2) listening on http://${cfg.host}:${port} (${format_run_config_summary(cfg)} tokenizer=${state.has_tokenizer()} app_nap=${nap.activity_token} phys_footprint=${fp})")
-            if banner_res is .Err(io_err) {
+    // Attach live native C ABI v2 engine (macOS Metal dylib OR Linux CUDA Spark / Blackwell .so)
+    let want_live_engine = match cfg.backend {
+        "auto" | "metal" | "spark" | "cuda" | "blackwell" => true,
+        _ => false,
+    }
+    let has_real_model = !cfg.model.is_empty() && cfg.model != "bloodengine-default"
+    if want_live_engine {
+        if bloodengine.metal.load_engine_v2_lib(cfg.metal_dylib) {
+            let rt_cfg = build_metal_runtime_config(cfg)
+            let paths = build_metal_v2_paths(cfg)
+            if (try bloodengine.metal.MetalEngineV2Handle.create(rt_cfg, paths)) is .Ok(handle) {
+                let label = bloodengine.metal.loaded_engine_v2_label()
+                if state.config.metal_backend_name == "CPU/ControlPlane" && !label.is_empty() && label != "None" {
+                    state.config.metal_backend_name = label.clone()
+                }
+                let nap = bloodengine.metal.acquire_live_app_nap_lease("bloodengine serve live")
+                let fp = bloodengine.metal.query_phys_footprint_bytes()
+                state.attach_live_engine(handle.raw)
+                state.last_phys_footprint_bytes = fp
+                let banner_res = try write_line("BloodEngine 5-Door HTTP/1.1+SSE Server (LIVE ${label}) listening on http://${cfg.host}:${port} (${format_run_config_summary(cfg)} tokenizer=${state.has_tokenizer()} app_nap=${nap.activity_token} phys_footprint=${fp})")
+                if banner_res is .Err(io_err) {
+                    handle.destroy()
+                    let _ = bloodengine.metal.release_live_app_nap_lease(move nap)
+                    fail io_err
+                }
+                let loop_res = try bloodengine.serve.run_http_server_loop_with(mut state, cfg.max_requests) { cmd =>
+                    dispatch_metal_v2_serve_cmd(cmd)
+                }
                 handle.destroy()
                 let _ = bloodengine.metal.release_live_app_nap_lease(move nap)
-                fail io_err
+                match loop_res {
+                    .Ok(_) => { return 0u8 },
+                    .Err(io_err) => { fail io_err },
+                }
+            } else if has_real_model {
+                let label = bloodengine.metal.loaded_engine_v2_label()
+                write_line("Warning: loaded ${label} engine library but failed to initialize model '${cfg.model}' — falling back to control-plane mode")?
             }
-            let loop_res = try bloodengine.serve.run_http_server_loop_with(mut state, cfg.max_requests) { cmd =>
-                dispatch_metal_v2_serve_cmd(cmd)
+        } else if has_real_model {
+            let explicit_gpu_backend = match cfg.backend {
+                "spark" | "cuda" | "blackwell" | "metal" => true,
+                _ => false,
             }
-            handle.destroy()
-            let _ = bloodengine.metal.release_live_app_nap_lease(move nap)
-            match loop_res {
-                .Ok(_) => { return 0u8 },
-                .Err(io_err) => { fail io_err },
+            if explicit_gpu_backend || !cfg.metal_dylib.is_empty() {
+                let hint = match cfg.backend {
+                    "metal" => "libbloodengine_metal.dylib (build native/metal or pass --engine-lib / BLOODENGINE_ENGINE_LIB)",
+                    "blackwell" => "libbloodengine_cuda_blackwell.so (build native/cuda or pass --engine-lib / BLOODENGINE_BLACKWELL_LIB)",
+                    _ => "libbloodengine_cuda_spark.so (build native/cuda or pass --engine-lib / BLOODENGINE_SPARK_LIB)",
+                }
+                write_line("Warning: --backend ${cfg.backend} requested for '${cfg.model}' but could not load ${hint}")?
             }
         }
     }
@@ -1873,7 +1979,12 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("  --cuda-graph <on|off> (--graph) CUDA Graph capture & replay")?
     write_line("  --metal-aot <on|off>            Apple Silicon Metal AOT metallib cache (default on)")?
     write_line("  --emulate-no-nax                Force Metal 3 simdgroup_half8x8 path on M5 hardware")?
-    write_line("  --metal-dylib <path>            Explicit path to libbloodengine_metal.dylib")?
+    write_line("  --engine-lib <path>             Explicit native engine lib (alias --metal-dylib; env BLOODENGINE_ENGINE_LIB)")?
+    write_line("  --backend <mode>                auto|metal|spark|cuda|blackwell")?
+    write_line("  --diffusion-bin <path>          Optional native image diffusion binary (BE_DIFFUSION_BIN)")?
+    write_line("  --audio-bin <path>              Optional native audio transcription binary (BE_AUDIO_BIN)")?
+    write_line("  --tts-bin <path>                Optional native speech synthesis binary (BE_TTS_BIN)")?
+    write_line("  --decision-bin <path>           Optional native decision/rerank binary (BE_DECISION_BIN)")?
     write_line("  --fast-pages <auto|on|off>      Zero-root GB10 UMA fast-page drain (BE_FAST_PAGES)")?
     write_line("  --profile-ms | --replay         Per-component GPU ms breakdown / replay parity verify")?
 }

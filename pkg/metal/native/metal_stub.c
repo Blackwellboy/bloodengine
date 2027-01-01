@@ -1,3 +1,29 @@
+/*
+ * metal_stub.c — Non-macOS Metal stubs + Linux/POSIX dynamic C ABI v2 & V2-over-V1 Spark/Blackwell bridge.
+ *
+ * On Linux (DGX Spark GB10 / DGX Station / RTX PRO 6000) and when compiled with
+ * -DBE_STUB_ENABLE_POSIX_DLOPEN=1 for cross-platform verification, dynamically loads
+ * libbloodengine_cuda_spark.so or libbloodengine_cuda_blackwell.so and binds either:
+ *   Mode 1: Native C ABI v2 (be_engine_v2_*)
+ *   Mode 2: Automatic in-process V2-over-V1 spark_engine.h adapter
+ *           (be_engine_load / be_engine_forward_logits + exact CPU sampler / SSD KV cache)
+ *
+ * Copyright (c) 2026 Jinho Jang (jjang-ai)
+ * Licensed under the MIT License.
+ */
+#if defined(__linux__)
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+#elif defined(__APPLE__) && defined(BE_STUB_ENABLE_POSIX_DLOPEN)
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#endif
+
 #include <string.h>
 #include "metal_bridge.h"
 
@@ -88,10 +114,6 @@ int32_t be_metal_ext_op_verify(uint32_t op_id, be_kernel_probe_t *out_probe)
     return BE_ERR_UNAVAILABLE;
 }
 
-/* ============================================================================
- * Wave 13C-1: Non-macOS Stubs for App Nap, Phys Footprint & C ABI v2 Bridge
- * ============================================================================ */
-
 uint64_t be_metal_app_nap_begin(const char *reason) {
     (void)reason;
     return 0ULL;
@@ -100,6 +122,1335 @@ uint64_t be_metal_app_nap_begin(const char *reason) {
 void be_metal_app_nap_end(uint64_t token) {
     (void)token;
 }
+
+static uint32_t write_label_str(const char *label, uint8_t *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap == 0u) return 0u;
+    if (!label) label = "None";
+    size_t len = strlen(label);
+    if (len >= out_cap) len = out_cap - 1u;
+    if (len > 0u) memcpy(out_buf, label, len);
+    out_buf[len] = 0u;
+    return (uint32_t)len;
+}
+
+/* ============================================================================
+ * Cross-Platform Engine V2 Bridge + Automatic V2-over-V1 Spark Adapter
+ * ============================================================================ */
+
+#if defined(__linux__) || defined(BE_STUB_ENABLE_POSIX_DLOPEN)
+
+#include <ctype.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <limits.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "../../../native/cuda/spark/spark_engine.h"
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+#define BE_STUB_MAX_HANDLES 64u
+#define BE_STUB_MODE_NONE       0u
+#define BE_STUB_MODE_V2         1u
+#define BE_STUB_MODE_V1_ADAPTER 2u
+
+#define BE_LOAD_SYM(dst, handle, sym_name) do { \
+    void *_be_sym = dlsym((handle), (sym_name)); \
+    memcpy(&(dst), &_be_sym, sizeof(dst)); \
+} while (0)
+
+/* Native C ABI v2 function pointer types */
+typedef uint32_t (*fn_be_v2_abi_version)(void);
+typedef int32_t  (*fn_be_v2_create)(uint32_t, const char *, uint32_t, uint32_t, be_engine_v2_t **);
+typedef int32_t  (*fn_be_v2_create_configured)(uint32_t, const be_runtime_config_v2_t *, be_engine_v2_t **);
+typedef void     (*fn_be_v2_destroy)(be_engine_v2_t *);
+typedef int32_t  (*fn_be_v2_submit_step)(be_engine_v2_t *, uint32_t, const be_batch_ragged_desc_v2_t *, be_flight_ticket_v2_t *);
+typedef int32_t  (*fn_be_v2_await_step)(be_engine_v2_t *, be_flight_ticket_v2_t, be_step_plan_v2_t *, be_step_result_v2_t *);
+typedef int32_t  (*fn_be_v2_prefill_ids)(be_engine_v2_t *, uint64_t, const int32_t *, uint32_t, int32_t *, be_session_step_out_v2_t *);
+typedef int32_t  (*fn_be_v2_decode_next)(be_engine_v2_t *, uint64_t, int32_t, float, float, uint32_t, uint64_t, int32_t *, uint32_t, be_session_step_out_v2_t *);
+typedef int32_t  (*fn_be_v2_save_prefix_ssd)(be_engine_v2_t *, uint64_t, const char *, be_session_step_out_v2_t *);
+typedef int32_t  (*fn_be_v2_load_prefix_ssd)(be_engine_v2_t *, uint64_t, const char *, uint32_t *, be_session_step_out_v2_t *);
+typedef int32_t  (*fn_be_v2_reset_session)(be_engine_v2_t *, uint64_t);
+typedef uint64_t (*fn_be_v2_phys_footprint)(void);
+
+/* Spark v1 function pointer types (native/cuda/spark/spark_engine.h) */
+typedef int32_t (*fn_be_v1_load)(const be_engine_opts_t *, be_engine_t **, be_engine_info_t *);
+typedef void    (*fn_be_v1_free)(be_engine_t *);
+typedef int32_t (*fn_be_v1_reset_state)(be_engine_t *);
+typedef int32_t (*fn_be_v1_forward_logits)(be_engine_t *, const int32_t *, uint32_t, uint32_t, float *);
+typedef int32_t (*fn_be_v1_save_kv_ssd)(be_engine_t *, const char *, uint32_t, double *);
+typedef int32_t (*fn_be_v1_load_kv_ssd)(be_engine_t *, const char *, uint32_t *, double *);
+
+typedef struct BeStubApi {
+    void *lib_handle;
+    uint32_t mode;
+    uint32_t backend_kind;
+    char loaded_path[PATH_MAX];
+    char backend_label[64];
+    /* Mode 1: Direct C ABI v2 */
+    fn_be_v2_abi_version v2_abi_version;
+    fn_be_v2_create v2_create;
+    fn_be_v2_create_configured v2_create_configured;
+    fn_be_v2_destroy v2_destroy;
+    fn_be_v2_submit_step v2_submit_step;
+    fn_be_v2_await_step v2_await_step;
+    fn_be_v2_prefill_ids v2_prefill_ids;
+    fn_be_v2_decode_next v2_decode_next;
+    fn_be_v2_save_prefix_ssd v2_save_prefix_ssd;
+    fn_be_v2_load_prefix_ssd v2_load_prefix_ssd;
+    fn_be_v2_reset_session v2_reset_session;
+    fn_be_v2_phys_footprint v2_phys_footprint;
+    /* Mode 2: Spark v1 adapter */
+    fn_be_v1_load v1_load;
+    fn_be_v1_free v1_free;
+    fn_be_v1_reset_state v1_reset_state;
+    fn_be_v1_forward_logits v1_forward_logits;
+    fn_be_v1_save_kv_ssd v1_save_kv_ssd;
+    fn_be_v1_load_kv_ssd v1_load_kv_ssd;
+} BeStubApi;
+
+typedef struct BeStubHandleSlot {
+    uint64_t id;
+    uint32_t refcount;
+    uint32_t mode;
+    pthread_mutex_t mu;
+    /* Mode 1 state */
+    be_engine_v2_t *v2_eng;
+    fn_be_v2_destroy v2_destroy;
+    fn_be_v2_submit_step v2_submit_step;
+    fn_be_v2_await_step v2_await_step;
+    fn_be_v2_prefill_ids v2_prefill_ids;
+    fn_be_v2_decode_next v2_decode_next;
+    fn_be_v2_save_prefix_ssd v2_save_prefix_ssd;
+    fn_be_v2_load_prefix_ssd v2_load_prefix_ssd;
+    fn_be_v2_reset_session v2_reset_session;
+    /* Mode 2 state */
+    be_engine_t *v1_eng;
+    fn_be_v1_free v1_free;
+    fn_be_v1_reset_state v1_reset_state;
+    fn_be_v1_forward_logits v1_forward_logits;
+    fn_be_v1_save_kv_ssd v1_save_kv_ssd;
+    fn_be_v1_load_kv_ssd v1_load_kv_ssd;
+    float *logits_buf;
+    uint32_t vocab_size;
+    uint64_t kv_bytes;
+    uint64_t active_session_id;
+    uint32_t cur_pos;
+    char prefix_cache_dir[PATH_MAX];
+} BeStubHandleSlot;
+
+static pthread_mutex_t g_stub_lock = PTHREAD_MUTEX_INITIALIZER;
+static BeStubApi g_stub_api;
+static BeStubHandleSlot *g_stub_handles[BE_STUB_MAX_HANDLES];
+static uint64_t g_stub_next_handle_id = 1ULL;
+
+static double monotonic_now_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+}
+
+static int contains_icase(const char *haystack, const char *needle) {
+    if (!haystack || !needle || needle[0] == '\0') return 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p != '\0'; p++) {
+        size_t i = 0u;
+        while (i < nlen && p[i] != '\0' &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static int is_valid_cache_key(const char *key) {
+    if (!key || key[0] == '\0') return 0;
+    size_t n = 0u;
+    for (; key[n] != '\0'; n++) {
+        if (n >= 128u) return 0;
+        unsigned char c = (unsigned char)key[n];
+        int ok = (c >= '0' && c <= '9') ||
+                 (c >= 'a' && c <= 'f') ||
+                 (c >= 'A' && c <= 'F') ||
+                 (c == '_') || (c == '-');
+        if (!ok) return 0;
+    }
+    return (n >= 1u && n <= 128u) ? 1 : 0;
+}
+
+static int mkdir_p_dir(const char *dir) {
+    if (!dir || dir[0] == '\0') return -1;
+    char tmp[PATH_MAX];
+    size_t len = strlen(dir);
+    if (len >= sizeof(tmp)) return -1;
+    memcpy(tmp, dir, len + 1u);
+    while (len > 1u && tmp[len - 1u] == '/') {
+        tmp[--len] = '\0';
+    }
+    for (size_t i = 1u; i < len; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+                return -1;
+            }
+            tmp[i] = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+        return -1;
+    }
+    return 0;
+}
+
+static int compose_kv_cache_path(const char *prefix_dir, const char *key, char *out_path, size_t out_cap) {
+    if (!out_path || out_cap == 0u || !is_valid_cache_key(key)) return -1;
+    int written = 0;
+    if (prefix_dir && prefix_dir[0] != '\0') {
+        written = snprintf(out_path, out_cap, "%s/%s.kv", prefix_dir, key);
+    } else {
+        written = snprintf(out_path, out_cap, "/tmp/bloodengine_kv_%s.kv", key);
+    }
+    if (written <= 0 || (size_t)written >= out_cap) return -1;
+    return 0;
+}
+
+uint64_t be_metal_phys_footprint_bytes(void) {
+#if defined(__linux__)
+    FILE *fp = fopen("/proc/self/status", "r");
+    if (fp) {
+        char line[256];
+        uint64_t rss_bytes = 0ULL;
+        while (fgets(line, sizeof(line), fp)) {
+            if (strncmp(line, "VmRSS:", 6u) == 0) {
+                const char *p = line + 6;
+                while (*p == ' ' || *p == '\t') p++;
+                char *endp = NULL;
+                unsigned long long kb = strtoull(p, &endp, 10);
+                if (endp != p && kb > 0ULL) {
+                    rss_bytes = (uint64_t)kb * 1024ULL;
+                }
+                break;
+            }
+        }
+        fclose(fp);
+        if (rss_bytes > 0ULL) return rss_bytes;
+    }
+#endif
+    struct rusage ru;
+    memset(&ru, 0, sizeof(ru));
+    if (getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
+#if defined(__APPLE__)
+        return (uint64_t)ru.ru_maxrss;
+#else
+        return (uint64_t)ru.ru_maxrss * 1024ULL;
+#endif
+    }
+    return 0ULL;
+}
+
+/* ============================================================================
+ * Exact CPU Logit Sampler (Argmax + Temp / Top-K / Top-P / xorshift64*)
+ * ============================================================================ */
+
+typedef struct BeSampleCand {
+    float logit;
+    int32_t id;
+    double weight;
+} BeSampleCand;
+
+static double xorshift64star_unit(uint64_t seed) {
+    uint64_t x = seed;
+    if (x == 0ULL) x = 0x9E3779B97F4A7C15ULL;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    uint64_t r = x * 0x2545F4914F6CDD1DULL;
+    return (double)(r >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static int cand_worse_for_minheap(const BeSampleCand *a, const BeSampleCand *b) {
+    if (a->logit != b->logit) return a->logit < b->logit;
+    return a->id > b->id;
+}
+
+static void minheap_sift_up(BeSampleCand *h, size_t idx) {
+    while (idx > 0u) {
+        size_t parent = (idx - 1u) / 2u;
+        if (!cand_worse_for_minheap(&h[idx], &h[parent])) break;
+        BeSampleCand tmp = h[parent];
+        h[parent] = h[idx];
+        h[idx] = tmp;
+        idx = parent;
+    }
+}
+
+static void minheap_sift_down(BeSampleCand *h, size_t len, size_t idx) {
+    for (;;) {
+        size_t left = idx * 2u + 1u;
+        size_t right = left + 1u;
+        size_t worst = idx;
+        if (left < len && cand_worse_for_minheap(&h[left], &h[worst])) worst = left;
+        if (right < len && cand_worse_for_minheap(&h[right], &h[worst])) worst = right;
+        if (worst == idx) break;
+        BeSampleCand tmp = h[idx];
+        h[idx] = h[worst];
+        h[worst] = tmp;
+        idx = worst;
+    }
+}
+
+static int cmp_cand_desc(const void *pa, const void *pb) {
+    const BeSampleCand *a = (const BeSampleCand *)pa;
+    const BeSampleCand *b = (const BeSampleCand *)pb;
+    if (a->logit > b->logit) return -1;
+    if (a->logit < b->logit) return 1;
+    if (a->id < b->id) return -1;
+    if (a->id > b->id) return 1;
+    return 0;
+}
+
+static int32_t sample_logits_f32(
+    const float *logits,
+    uint32_t vocab_size,
+    float temp,
+    float top_p,
+    uint32_t top_k,
+    uint64_t rng_seed
+) {
+    if (!logits || vocab_size == 0u) return 0;
+
+    /* Pass 1: find finite argmax (tie-break lowest ID) */
+    int found_finite = 0;
+    float max_logit = 0.0f;
+    int32_t best_id = 0;
+    uint32_t finite_count = 0u;
+    for (uint32_t i = 0u; i < vocab_size; i++) {
+        float v = logits[i];
+        if (!isfinite(v)) continue;
+        finite_count++;
+        if (!found_finite || v > max_logit) {
+            found_finite = 1;
+            max_logit = v;
+            best_id = (int32_t)i;
+        }
+    }
+    if (!found_finite) return 0;
+    if (finite_count == 1u) return best_id;
+
+    /* Exact deterministic greedy path */
+    if (!isfinite(temp) || temp <= 0.0f || top_k == 1u) {
+        return best_id;
+    }
+
+    int use_top_k = (top_k > 0u && top_k < vocab_size);
+    int use_top_p = (isfinite(top_p) && top_p > 0.0f && top_p < 1.0f);
+
+    /* Fast zero-alloc pure temperature sampling when neither top_k nor top_p truncates */
+    if (!use_top_k && !use_top_p) {
+        double sum_exp = 0.0;
+        int32_t last_finite = best_id;
+        for (uint32_t i = 0u; i < vocab_size; i++) {
+            float v = logits[i];
+            if (!isfinite(v)) continue;
+            sum_exp += (double)expf((v - max_logit) / temp);
+            last_finite = (int32_t)i;
+        }
+        if (!(sum_exp > 0.0) || !isfinite(sum_exp)) return best_id;
+        double target = xorshift64star_unit(rng_seed) * sum_exp;
+        double acc = 0.0;
+        for (uint32_t i = 0u; i < vocab_size; i++) {
+            float v = logits[i];
+            if (!isfinite(v)) continue;
+            acc += (double)expf((v - max_logit) / temp);
+            if (acc >= target) return (int32_t)i;
+        }
+        return last_finite;
+    }
+
+    /* Candidate collection (stack fast path for <= 256 candidates, heap fallback if larger) */
+    BeSampleCand stack_cands[256];
+    BeSampleCand *cands = stack_cands;
+    BeSampleCand *heap_cands = NULL;
+    size_t cand_count = 0u;
+    size_t cand_cap = 256u;
+    double norm_denom = 0.0;
+
+    if (use_top_k) {
+        size_t k = (size_t)top_k;
+        if (k > cand_cap) {
+            heap_cands = (BeSampleCand *)malloc(k * sizeof(BeSampleCand));
+            if (!heap_cands) return best_id;
+            cands = heap_cands;
+            cand_cap = k;
+        }
+        for (uint32_t i = 0u; i < vocab_size; i++) {
+            float v = logits[i];
+            if (!isfinite(v)) continue;
+            BeSampleCand c;
+            c.logit = v;
+            c.id = (int32_t)i;
+            c.weight = 0.0;
+            if (cand_count < k) {
+                cands[cand_count] = c;
+                minheap_sift_up(cands, cand_count);
+                cand_count++;
+            } else if (cand_worse_for_minheap(&cands[0], &c)) {
+                cands[0] = c;
+                minheap_sift_down(cands, cand_count, 0u);
+            }
+        }
+    } else {
+        /* top_k == 0 and top_p < 1.0: compute exact softmax sum, keep all prob > 1e-7f */
+        double sum_exp = 0.0;
+        for (uint32_t i = 0u; i < vocab_size; i++) {
+            float v = logits[i];
+            if (!isfinite(v)) continue;
+            sum_exp += (double)expf((v - max_logit) / temp);
+        }
+        if (!(sum_exp > 0.0) || !isfinite(sum_exp)) return best_id;
+        norm_denom = sum_exp;
+        double min_w = 1e-7 * sum_exp;
+        for (uint32_t i = 0u; i < vocab_size; i++) {
+            float v = logits[i];
+            if (!isfinite(v)) continue;
+            double w = (double)expf((v - max_logit) / temp);
+            if ((int32_t)i != best_id && w <= min_w) continue;
+            if (cand_count == cand_cap) {
+                size_t new_cap = cand_cap * 2u;
+                if (new_cap > (size_t)vocab_size) new_cap = (size_t)vocab_size;
+                if (new_cap <= cand_cap) break;
+                BeSampleCand *grown = NULL;
+                if (heap_cands) {
+                    grown = (BeSampleCand *)realloc(heap_cands, new_cap * sizeof(BeSampleCand));
+                } else {
+                    grown = (BeSampleCand *)malloc(new_cap * sizeof(BeSampleCand));
+                    if (grown) memcpy(grown, stack_cands, cand_count * sizeof(BeSampleCand));
+                }
+                if (!grown) {
+                    free(heap_cands);
+                    return best_id;
+                }
+                heap_cands = grown;
+                cands = heap_cands;
+                cand_cap = new_cap;
+            }
+            cands[cand_count].logit = v;
+            cands[cand_count].id = (int32_t)i;
+            cands[cand_count].weight = w;
+            cand_count++;
+        }
+    }
+
+    if (cand_count == 0u) {
+        free(heap_cands);
+        return best_id;
+    }
+
+    qsort(cands, cand_count, sizeof(BeSampleCand), cmp_cand_desc);
+
+    double sum_w = 0.0;
+    float top_logit = cands[0].logit;
+    for (size_t i = 0u; i < cand_count; i++) {
+        double w = (double)expf((cands[i].logit - top_logit) / temp);
+        cands[i].weight = w;
+        sum_w += w;
+    }
+    if (!(sum_w > 0.0) || !isfinite(sum_w)) {
+        int32_t fallback = cands[0].id;
+        free(heap_cands);
+        return fallback;
+    }
+
+    size_t keep = cand_count;
+    if (use_top_p) {
+        double denom = (norm_denom > 0.0) ? norm_denom : sum_w;
+        double cum = 0.0;
+        keep = 0u;
+        for (size_t i = 0u; i < cand_count; i++) {
+            cum += cands[i].weight / denom;
+            keep = i + 1u;
+            if (cum >= (double)top_p) break;
+        }
+        if (keep == 0u) keep = 1u;
+    }
+
+    double kept_sum = 0.0;
+    for (size_t i = 0u; i < keep; i++) {
+        kept_sum += cands[i].weight;
+    }
+
+    double target = xorshift64star_unit(rng_seed) * kept_sum;
+    double acc = 0.0;
+    int32_t chosen = cands[keep - 1u].id;
+    for (size_t i = 0u; i < keep; i++) {
+        acc += cands[i].weight;
+        if (acc >= target) {
+            chosen = cands[i].id;
+            break;
+        }
+    }
+
+    free(heap_cands);
+    return chosen;
+}
+
+/* ============================================================================
+ * Dynamic Library Discovery & Dual-Mode (V2 / V1->V2 Adapter) Binding
+ * ============================================================================ */
+
+static int32_t try_bind_stub_lib_locked(const char *path) {
+    if (!path || path[0] == '\0') return BE_ERR_INVALID_ARG;
+    void *h = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return BE_ERR_UNAVAILABLE;
+
+    int is_blackwell = contains_icase(path, "blackwell");
+    int is_spark = contains_icase(path, "spark");
+
+    /* Mode 1: Direct C ABI v2 */
+    fn_be_v2_abi_version p_abi = NULL;
+    fn_be_v2_create p_create = NULL;
+    fn_be_v2_create_configured p_create_cfg = NULL;
+    fn_be_v2_destroy p_destroy = NULL;
+    BE_LOAD_SYM(p_abi, h, "be_engine_v2_abi_version");
+    BE_LOAD_SYM(p_create, h, "be_engine_v2_create");
+    BE_LOAD_SYM(p_create_cfg, h, "be_engine_v2_create_configured");
+    BE_LOAD_SYM(p_destroy, h, "be_engine_v2_destroy");
+
+    if ((p_create || p_create_cfg) && p_destroy) {
+        if (p_abi && p_abi() != BLOODENGINE_ABI_V2) {
+            dlclose(h);
+            return BE_ERR_ABI_MISMATCH;
+        }
+        BeStubApi next_api;
+        memset(&next_api, 0, sizeof(next_api));
+        next_api.lib_handle = h;
+        next_api.mode = BE_STUB_MODE_V2;
+        next_api.backend_kind = is_blackwell ? BE_BACKEND_CUDA_BLACKWELL : BE_BACKEND_CUDA_SPARK;
+        snprintf(next_api.loaded_path, sizeof(next_api.loaded_path), "%s", path);
+        if (is_blackwell) {
+            snprintf(next_api.backend_label, sizeof(next_api.backend_label), "%s", "CUDA Blackwell V2");
+        } else if (is_spark) {
+            snprintf(next_api.backend_label, sizeof(next_api.backend_label), "%s", "CUDA Spark V2");
+        } else {
+            snprintf(next_api.backend_label, sizeof(next_api.backend_label), "%s", "Native Engine V2");
+        }
+        next_api.v2_abi_version = p_abi;
+        next_api.v2_create = p_create;
+        next_api.v2_create_configured = p_create_cfg;
+        next_api.v2_destroy = p_destroy;
+        BE_LOAD_SYM(next_api.v2_submit_step, h, "be_engine_v2_submit_step");
+        BE_LOAD_SYM(next_api.v2_await_step, h, "be_engine_v2_await_step");
+        BE_LOAD_SYM(next_api.v2_prefill_ids, h, "be_engine_v2_prefill_ids");
+        BE_LOAD_SYM(next_api.v2_decode_next, h, "be_engine_v2_decode_next");
+        BE_LOAD_SYM(next_api.v2_save_prefix_ssd, h, "be_engine_v2_save_prefix_ssd");
+        BE_LOAD_SYM(next_api.v2_load_prefix_ssd, h, "be_engine_v2_load_prefix_ssd");
+        BE_LOAD_SYM(next_api.v2_reset_session, h, "be_engine_v2_reset_session");
+        BE_LOAD_SYM(next_api.v2_phys_footprint, h, "be_process_phys_footprint_bytes");
+        g_stub_api = next_api;
+        return BE_OK;
+    }
+
+    /* Mode 2: Automatic V2-over-V1 spark_engine.h adapter */
+    fn_be_v1_load p_v1_load = NULL;
+    fn_be_v1_free p_v1_free = NULL;
+    fn_be_v1_reset_state p_v1_reset = NULL;
+    fn_be_v1_forward_logits p_v1_fwd = NULL;
+    BE_LOAD_SYM(p_v1_load, h, "be_engine_load");
+    BE_LOAD_SYM(p_v1_free, h, "be_engine_free");
+    BE_LOAD_SYM(p_v1_reset, h, "be_engine_reset_state");
+    BE_LOAD_SYM(p_v1_fwd, h, "be_engine_forward_logits");
+
+    if (p_v1_load && p_v1_free && p_v1_reset && p_v1_fwd) {
+        BeStubApi next_api;
+        memset(&next_api, 0, sizeof(next_api));
+        next_api.lib_handle = h;
+        next_api.mode = BE_STUB_MODE_V1_ADAPTER;
+        next_api.backend_kind = is_blackwell ? BE_BACKEND_CUDA_BLACKWELL : BE_BACKEND_CUDA_SPARK;
+        snprintf(next_api.loaded_path, sizeof(next_api.loaded_path), "%s", path);
+        if (is_blackwell) {
+            snprintf(next_api.backend_label, sizeof(next_api.backend_label), "%s", "CUDA Blackwell V1->V2");
+        } else {
+            snprintf(next_api.backend_label, sizeof(next_api.backend_label), "%s", "CUDA Spark V1->V2");
+        }
+        next_api.v1_load = p_v1_load;
+        next_api.v1_free = p_v1_free;
+        next_api.v1_reset_state = p_v1_reset;
+        next_api.v1_forward_logits = p_v1_fwd;
+        BE_LOAD_SYM(next_api.v1_save_kv_ssd, h, "be_engine_save_kv_ssd");
+        BE_LOAD_SYM(next_api.v1_load_kv_ssd, h, "be_engine_load_kv_ssd");
+        g_stub_api = next_api;
+        return BE_OK;
+    }
+
+    dlclose(h);
+    return BE_ERR_ABI_MISMATCH;
+}
+
+int32_t be_metal_v2_load_dylib(const char *explicit_path) {
+    pthread_mutex_lock(&g_stub_lock);
+
+    /* 1. Explicit path override (fails closed if invalid) */
+    if (explicit_path && explicit_path[0] != '\0') {
+        if (g_stub_api.lib_handle && strcmp(g_stub_api.loaded_path, explicit_path) == 0) {
+            pthread_mutex_unlock(&g_stub_lock);
+            return BE_OK;
+        }
+        int32_t rc = try_bind_stub_lib_locked(explicit_path);
+        pthread_mutex_unlock(&g_stub_lock);
+        return rc;
+    }
+
+    /* 2. Environment variable overrides */
+    static const char *kEnvVars[] = {
+        "BLOODENGINE_ENGINE_LIB",
+        "BLOODENGINE_SPARK_LIB",
+        "BLOODENGINE_BLACKWELL_LIB",
+        "BLOODENGINE_METAL_DYLIB",
+    };
+    for (size_t i = 0u; i < sizeof(kEnvVars) / sizeof(kEnvVars[0]); i++) {
+        const char *env_path = getenv(kEnvVars[i]);
+        if (env_path && env_path[0] != '\0') {
+            if (g_stub_api.lib_handle && strcmp(g_stub_api.loaded_path, env_path) == 0) {
+                pthread_mutex_unlock(&g_stub_lock);
+                return BE_OK;
+            }
+            if (try_bind_stub_lib_locked(env_path) == BE_OK) {
+                pthread_mutex_unlock(&g_stub_lock);
+                return BE_OK;
+            }
+        }
+    }
+
+    if (g_stub_api.lib_handle) {
+        pthread_mutex_unlock(&g_stub_lock);
+        return BE_OK;
+    }
+
+    /* 3. Executable-relative paths (Linux /proc/self/exe) */
+#if defined(__linux__)
+    {
+        char exe_buf[PATH_MAX];
+        ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1u);
+        if (n > 0) {
+            exe_buf[n] = '\0';
+            char *slash = strrchr(exe_buf, '/');
+            if (slash) {
+                if (slash == exe_buf) {
+                    exe_buf[1] = '\0';
+                } else {
+                    *slash = '\0';
+                }
+                static const char *kExeSuffixes[] = {
+                    "libbloodengine_cuda_spark.so",
+                    "../native/cuda/build/libbloodengine_cuda_spark.so",
+                    "../build/libbloodengine_cuda_spark.so",
+                    "libbloodengine_cuda_blackwell.so",
+                    "../native/cuda/build/libbloodengine_cuda_blackwell.so",
+                };
+                for (size_t i = 0u; i < sizeof(kExeSuffixes) / sizeof(kExeSuffixes[0]); i++) {
+                    char cand[PATH_MAX];
+                    int w = snprintf(cand, sizeof(cand), "%s/%s", exe_buf, kExeSuffixes[i]);
+                    if (w > 0 && (size_t)w < sizeof(cand)) {
+                        if (try_bind_stub_lib_locked(cand) == BE_OK) {
+                            pthread_mutex_unlock(&g_stub_lock);
+                            return BE_OK;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+
+    /* 4. Standard CWD & system fallback paths */
+    static const char *kFallbackPaths[] = {
+        "./native/cuda/build/libbloodengine_cuda_spark.so",
+        "./build/libbloodengine_cuda_spark.so",
+        "../../native/cuda/build/libbloodengine_cuda_spark.so",
+        "/usr/local/lib/libbloodengine_cuda_spark.so",
+        "libbloodengine_cuda_spark.so",
+        "./native/cuda/build/libbloodengine_cuda_blackwell.so",
+        "./build/libbloodengine_cuda_blackwell.so",
+        "/usr/local/lib/libbloodengine_cuda_blackwell.so",
+        "libbloodengine_cuda_blackwell.so",
+    };
+    for (size_t i = 0u; i < sizeof(kFallbackPaths) / sizeof(kFallbackPaths[0]); i++) {
+        if (try_bind_stub_lib_locked(kFallbackPaths[i]) == BE_OK) {
+            pthread_mutex_unlock(&g_stub_lock);
+            return BE_OK;
+        }
+    }
+
+    pthread_mutex_unlock(&g_stub_lock);
+    return BE_ERR_UNAVAILABLE;
+}
+
+int32_t be_metal_v2_load(const char *path) {
+    return be_metal_v2_load_dylib(path);
+}
+
+uint32_t be_metal_v2_is_loaded(void) {
+    pthread_mutex_lock(&g_stub_lock);
+    uint32_t loaded = (g_stub_api.lib_handle != NULL) ? 1u : 0u;
+    pthread_mutex_unlock(&g_stub_lock);
+    return loaded;
+}
+
+uint32_t be_metal_v2_backend_label(uint8_t *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap == 0u) return 0u;
+    char label[64];
+    pthread_mutex_lock(&g_stub_lock);
+    if (g_stub_api.lib_handle && g_stub_api.backend_label[0] != '\0') {
+        snprintf(label, sizeof(label), "%s", g_stub_api.backend_label);
+    } else {
+        snprintf(label, sizeof(label), "%s", "None");
+    }
+    pthread_mutex_unlock(&g_stub_lock);
+    return write_label_str(label, out_buf, out_cap);
+}
+
+/* ============================================================================
+ * Reference-Counted Thread-Safe Handle Lifecycle
+ * ============================================================================ */
+
+static void destroy_slot_resources(BeStubHandleSlot *slot) {
+    if (!slot) return;
+    if (slot->mode == BE_STUB_MODE_V2) {
+        if (slot->v2_eng && slot->v2_destroy) {
+            slot->v2_destroy(slot->v2_eng);
+        }
+    } else if (slot->mode == BE_STUB_MODE_V1_ADAPTER) {
+        if (slot->v1_eng && slot->v1_free) {
+            slot->v1_free(slot->v1_eng);
+        }
+        free(slot->logits_buf);
+    }
+    pthread_mutex_destroy(&slot->mu);
+    free(slot);
+}
+
+static BeStubHandleSlot *acquire_slot(uint64_t handle) {
+    if (handle == 0ULL) return NULL;
+    BeStubHandleSlot *found = NULL;
+    pthread_mutex_lock(&g_stub_lock);
+    for (uint32_t i = 0u; i < BE_STUB_MAX_HANDLES; i++) {
+        if (g_stub_handles[i] && g_stub_handles[i]->id == handle) {
+            found = g_stub_handles[i];
+            found->refcount++;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_stub_lock);
+    return found;
+}
+
+static void release_slot(BeStubHandleSlot *slot) {
+    if (!slot) return;
+    int should_free = 0;
+    pthread_mutex_lock(&g_stub_lock);
+    if (slot->refcount > 0u) {
+        slot->refcount--;
+        if (slot->refcount == 0u) should_free = 1;
+    }
+    pthread_mutex_unlock(&g_stub_lock);
+    if (should_free) {
+        destroy_slot_resources(slot);
+    }
+}
+
+static const char *resolve_opt_str(const char *arg, uint64_t cfg_ptr) {
+    if (arg && arg[0] != '\0') return arg;
+    if (cfg_ptr != 0ULL) {
+        const char *p = (const char *)(uintptr_t)cfg_ptr;
+        if (p && p[0] != '\0') return p;
+    }
+    return NULL;
+}
+
+uint64_t be_metal_v2_create(
+    const be_runtime_config_v2_t *cfg,
+    const char *model_dir,
+    const char *draft_dir,
+    const char *prefix_cache_dir,
+    const char *expert_ssd_dir,
+    const char *engram_dir
+) {
+    if (!be_metal_v2_is_loaded()) {
+        if (be_metal_v2_load_dylib(NULL) != BE_OK) return 0ULL;
+    }
+
+    pthread_mutex_lock(&g_stub_lock);
+    BeStubApi api = g_stub_api;
+    pthread_mutex_unlock(&g_stub_lock);
+
+    if (!api.lib_handle || api.mode == BE_STUB_MODE_NONE) return 0ULL;
+
+    const char *eff_model = resolve_opt_str(model_dir, cfg ? cfg->model_dir_ptr : 0ULL);
+    const char *eff_draft = resolve_opt_str(draft_dir, cfg ? cfg->draft_dir_ptr : 0ULL);
+    const char *eff_prefix = resolve_opt_str(prefix_cache_dir, cfg ? cfg->prefix_cache_dir_ptr : 0ULL);
+    const char *eff_expert = resolve_opt_str(expert_ssd_dir, cfg ? cfg->expert_ssd_dir_ptr : 0ULL);
+    const char *eff_engram = resolve_opt_str(engram_dir, cfg ? cfg->engram_dir_ptr : 0ULL);
+
+    BeStubHandleSlot *slot = (BeStubHandleSlot *)calloc(1u, sizeof(BeStubHandleSlot));
+    if (!slot) return 0ULL;
+    if (pthread_mutex_init(&slot->mu, NULL) != 0) {
+        free(slot);
+        return 0ULL;
+    }
+    slot->mode = api.mode;
+    slot->refcount = 1u;
+
+    if (api.mode == BE_STUB_MODE_V2) {
+        be_runtime_config_v2_t local_cfg;
+        if (cfg) {
+            local_cfg = *cfg;
+        } else {
+            memset(&local_cfg, 0, sizeof(local_cfg));
+        }
+        local_cfg.abi_version = BLOODENGINE_ABI_V2;
+        if (eff_model) local_cfg.model_dir_ptr = (uint64_t)(uintptr_t)eff_model;
+        if (eff_draft) local_cfg.draft_dir_ptr = (uint64_t)(uintptr_t)eff_draft;
+        if (eff_prefix) local_cfg.prefix_cache_dir_ptr = (uint64_t)(uintptr_t)eff_prefix;
+        if (eff_expert) local_cfg.expert_ssd_dir_ptr = (uint64_t)(uintptr_t)eff_expert;
+        if (eff_engram) local_cfg.engram_dir_ptr = (uint64_t)(uintptr_t)eff_engram;
+
+        be_engine_v2_t *eng = NULL;
+        int32_t rc = BE_ERR_UNAVAILABLE;
+        if (api.v2_create_configured) {
+            rc = api.v2_create_configured(api.backend_kind, &local_cfg, &eng);
+        } else if (api.v2_create) {
+            rc = api.v2_create(
+                api.backend_kind,
+                eff_model ? eff_model : "",
+                local_cfg.max_context,
+                local_cfg.max_batch,
+                &eng
+            );
+        }
+        if (rc != BE_OK || !eng) {
+            pthread_mutex_destroy(&slot->mu);
+            free(slot);
+            return 0ULL;
+        }
+        slot->v2_eng = eng;
+        slot->v2_destroy = api.v2_destroy;
+        slot->v2_submit_step = api.v2_submit_step;
+        slot->v2_await_step = api.v2_await_step;
+        slot->v2_prefill_ids = api.v2_prefill_ids;
+        slot->v2_decode_next = api.v2_decode_next;
+        slot->v2_save_prefix_ssd = api.v2_save_prefix_ssd;
+        slot->v2_load_prefix_ssd = api.v2_load_prefix_ssd;
+        slot->v2_reset_session = api.v2_reset_session;
+    } else if (api.mode == BE_STUB_MODE_V1_ADAPTER) {
+        be_engine_opts_t opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.struct_size = (uint32_t)sizeof(be_engine_opts_t);
+        opts.abi_version = BE_SPARK_ENGINE_OPTS_ABI_VERSION;
+        opts.model_path = eff_model;
+        if (cfg && cfg->kv_mode == BE_KV_MODE_BF16) {
+            opts.kv_mode = BE_KV_BF16;
+        } else if (cfg && cfg->kv_mode == BE_KV_MODE_TQ4) {
+            opts.kv_mode = BE_KV_TQ4;
+        } else {
+            opts.kv_mode = BE_KV_FP8_DEFAULT;
+        }
+        opts.max_seq_len = (cfg && cfg->max_context > 0u) ? cfg->max_context : 32768u;
+        opts.max_batch_size = (cfg && cfg->max_batch > 0u) ? cfg->max_batch : 1u;
+        opts.use_cuda_graph = 1u;
+        {
+            const char *cg = getenv("BE_CUDA_GRAPH");
+            if (cg && (strcmp(cg, "0") == 0 || strcmp(cg, "off") == 0 || strcmp(cg, "false") == 0)) {
+                opts.use_cuda_graph = 0u;
+            }
+        }
+        opts.use_direct_io = (!cfg || (cfg->flags & BE_CFG_FLAG_DIRECT_IO) != 0u) ? 1u : 0u;
+        opts.load_vision = (cfg && (cfg->flags & BE_CFG_FLAG_VISION_ON) != 0u) ? 1u : 0u;
+        opts.ssd_cache_dir = eff_prefix;
+        opts.ssd_cache_mb = (cfg && cfg->ssd_cache_mb > 0u) ? cfg->ssd_cache_mb : 4096u;
+        opts.draft_path = eff_draft;
+        opts.draft_k = cfg ? cfg->draft_k : 0u;
+        opts.engram_dir = eff_engram;
+
+        /* Multi-Spark TP / RoCEv2 env support */
+        opts.tp_world_size = 1u;
+        opts.tp_rank = 0u;
+        opts.roce_peer_host = NULL;
+        opts.roce_port = 29520u;
+        {
+            const char *env_tp = getenv("BE_TP_WORLD_SIZE");
+            if (env_tp && env_tp[0] != '\0') {
+                unsigned long v = strtoul(env_tp, NULL, 10);
+                if (v >= 1ul && v <= 16ul) opts.tp_world_size = (uint32_t)v;
+            }
+            const char *env_rank = getenv("BE_TP_RANK");
+            if (env_rank && env_rank[0] != '\0') {
+                unsigned long v = strtoul(env_rank, NULL, 10);
+                if (v <= 15ul) opts.tp_rank = (uint32_t)v;
+            }
+            const char *env_peer = getenv("BE_ROCE_PEER");
+            if (env_peer && env_peer[0] != '\0') {
+                opts.roce_peer_host = env_peer;
+            }
+            const char *env_port = getenv("BE_ROCE_PORT");
+            if (env_port && env_port[0] != '\0') {
+                unsigned long v = strtoul(env_port, NULL, 10);
+                if (v >= 1ul && v <= 65535ul) opts.roce_port = (uint32_t)v;
+            }
+        }
+
+        be_engine_t *v1_eng = NULL;
+        be_engine_info_t v1_info;
+        memset(&v1_info, 0, sizeof(v1_info));
+        int32_t rc = api.v1_load(&opts, &v1_eng, &v1_info);
+        if (rc != BE_OK || !v1_eng || v1_info.vocab_size == 0u || v1_info.vocab_size > 16777216u) {
+            if (v1_eng && api.v1_free) api.v1_free(v1_eng);
+            pthread_mutex_destroy(&slot->mu);
+            free(slot);
+            return 0ULL;
+        }
+
+        float *logits_buf = (float *)calloc((size_t)v1_info.vocab_size, sizeof(float));
+        if (!logits_buf) {
+            api.v1_free(v1_eng);
+            pthread_mutex_destroy(&slot->mu);
+            free(slot);
+            return 0ULL;
+        }
+
+        slot->v1_eng = v1_eng;
+        slot->v1_free = api.v1_free;
+        slot->v1_reset_state = api.v1_reset_state;
+        slot->v1_forward_logits = api.v1_forward_logits;
+        slot->v1_save_kv_ssd = api.v1_save_kv_ssd;
+        slot->v1_load_kv_ssd = api.v1_load_kv_ssd;
+        slot->logits_buf = logits_buf;
+        slot->vocab_size = v1_info.vocab_size;
+        slot->kv_bytes = v1_info.kv_bytes;
+        slot->active_session_id = 0ULL;
+        slot->cur_pos = 0u;
+        if (eff_prefix) {
+            snprintf(slot->prefix_cache_dir, sizeof(slot->prefix_cache_dir), "%s", eff_prefix);
+        }
+    } else {
+        pthread_mutex_destroy(&slot->mu);
+        free(slot);
+        return 0ULL;
+    }
+
+    pthread_mutex_lock(&g_stub_lock);
+    uint64_t assigned = 0ULL;
+    for (uint32_t i = 0u; i < BE_STUB_MAX_HANDLES; i++) {
+        if (!g_stub_handles[i]) {
+            assigned = g_stub_next_handle_id++;
+            if (assigned == 0ULL) assigned = g_stub_next_handle_id++;
+            slot->id = assigned;
+            g_stub_handles[i] = slot;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_stub_lock);
+
+    if (assigned == 0ULL) {
+        destroy_slot_resources(slot);
+        return 0ULL;
+    }
+    return assigned;
+}
+
+void be_metal_v2_destroy(uint64_t handle) {
+    if (handle == 0ULL) return;
+    BeStubHandleSlot *slot = NULL;
+    int should_free = 0;
+
+    pthread_mutex_lock(&g_stub_lock);
+    for (uint32_t i = 0u; i < BE_STUB_MAX_HANDLES; i++) {
+        if (g_stub_handles[i] && g_stub_handles[i]->id == handle) {
+            slot = g_stub_handles[i];
+            g_stub_handles[i] = NULL;
+            if (slot->refcount > 0u) {
+                slot->refcount--;
+                if (slot->refcount == 0u) should_free = 1;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_stub_lock);
+
+    if (slot && should_free) {
+        destroy_slot_resources(slot);
+    }
+}
+
+int32_t be_metal_v2_prefill_ids(
+    uint64_t handle,
+    uint64_t session_id,
+    const int32_t *ids,
+    uint32_t n,
+    int32_t *out_tok,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (out_tok) *out_tok = -1;
+    if (!ids || n == 0u || !out_tok) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    BeStubHandleSlot *slot = acquire_slot(handle);
+    if (!slot) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    int32_t rc = BE_ERR_UNAVAILABLE;
+    if (slot->mode == BE_STUB_MODE_V2) {
+        if (slot->v2_prefill_ids) {
+            rc = slot->v2_prefill_ids(slot->v2_eng, session_id, ids, n, out_tok, out_stats);
+            if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
+                out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
+            }
+        } else if (out_stats) {
+            out_stats->status_code = BE_ERR_UNAVAILABLE;
+        }
+    } else if (slot->mode == BE_STUB_MODE_V1_ADAPTER) {
+        pthread_mutex_lock(&slot->mu);
+        if (slot->active_session_id != session_id || slot->active_session_id == 0ULL) {
+            rc = slot->v1_reset_state(slot->v1_eng);
+            if (rc != BE_OK) {
+                pthread_mutex_unlock(&slot->mu);
+                if (out_stats) out_stats->status_code = rc;
+                release_slot(slot);
+                return rc;
+            }
+            slot->cur_pos = 0u;
+            slot->active_session_id = session_id;
+        }
+
+        double t0 = monotonic_now_us();
+        rc = slot->v1_forward_logits(slot->v1_eng, ids, n, slot->cur_pos, slot->logits_buf);
+        double t1 = monotonic_now_us();
+        double elapsed_us = (t1 >= t0) ? (t1 - t0) : 0.0;
+
+        if (rc == BE_OK) {
+            slot->cur_pos += n;
+            *out_tok = sample_logits_f32(slot->logits_buf, slot->vocab_size, 0.0f, 1.0f, 1u, 0ULL);
+            if (out_stats) {
+                out_stats->emitted_count = 1u;
+                out_stats->specdec_accepted = 0u;
+                out_stats->prefix_hit_tokens = 0u;
+                out_stats->status_code = BE_OK;
+                out_stats->ttft_or_step_us = elapsed_us;
+                out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
+                out_stats->kv_bytes_resident = slot->kv_bytes;
+                out_stats->total_tokens_in_ctx = (uint64_t)slot->cur_pos;
+            }
+        } else if (out_stats) {
+            out_stats->status_code = rc;
+            out_stats->ttft_or_step_us = elapsed_us;
+        }
+        pthread_mutex_unlock(&slot->mu);
+    }
+
+    release_slot(slot);
+    return rc;
+}
+
+int32_t be_metal_v2_decode_next(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t last_tok,
+    float temp,
+    float top_p,
+    uint32_t top_k,
+    uint64_t seed,
+    int32_t *out_toks,
+    uint32_t max_out,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!out_toks || max_out == 0u) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    BeStubHandleSlot *slot = acquire_slot(handle);
+    if (!slot) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    int32_t rc = BE_ERR_UNAVAILABLE;
+    if (slot->mode == BE_STUB_MODE_V2) {
+        if (slot->v2_decode_next) {
+            rc = slot->v2_decode_next(slot->v2_eng, session_id, last_tok, temp, top_p, top_k, seed, out_toks, max_out, out_stats);
+            if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
+                out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
+            }
+        } else if (out_stats) {
+            out_stats->status_code = BE_ERR_UNAVAILABLE;
+        }
+    } else if (slot->mode == BE_STUB_MODE_V1_ADAPTER) {
+        pthread_mutex_lock(&slot->mu);
+        if (slot->active_session_id != session_id || slot->active_session_id == 0ULL) {
+            rc = slot->v1_reset_state(slot->v1_eng);
+            if (rc != BE_OK) {
+                pthread_mutex_unlock(&slot->mu);
+                if (out_stats) out_stats->status_code = rc;
+                release_slot(slot);
+                return rc;
+            }
+            slot->cur_pos = 0u;
+            slot->active_session_id = session_id;
+        }
+
+        double t0 = monotonic_now_us();
+        rc = slot->v1_forward_logits(slot->v1_eng, &last_tok, 1u, slot->cur_pos, slot->logits_buf);
+        double t1 = monotonic_now_us();
+        double elapsed_us = (t1 >= t0) ? (t1 - t0) : 0.0;
+
+        if (rc == BE_OK) {
+            slot->cur_pos += 1u;
+            uint64_t step_seed = seed ^ ((uint64_t)slot->cur_pos * 0x9E3779B97F4A7C15ULL);
+            out_toks[0] = sample_logits_f32(slot->logits_buf, slot->vocab_size, temp, top_p, top_k, step_seed);
+            if (out_stats) {
+                out_stats->emitted_count = 1u;
+                out_stats->specdec_accepted = 0u;
+                out_stats->status_code = BE_OK;
+                out_stats->ttft_or_step_us = elapsed_us;
+                out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
+                out_stats->kv_bytes_resident = slot->kv_bytes;
+                out_stats->total_tokens_in_ctx = (uint64_t)slot->cur_pos;
+            }
+        } else if (out_stats) {
+            out_stats->status_code = rc;
+            out_stats->ttft_or_step_us = elapsed_us;
+        }
+        pthread_mutex_unlock(&slot->mu);
+    }
+
+    release_slot(slot);
+    return rc;
+}
+
+int32_t be_metal_v2_save_prefix_ssd(
+    uint64_t handle,
+    uint64_t session_id,
+    const char *cache_key_hex,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!is_valid_cache_key(cache_key_hex)) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    BeStubHandleSlot *slot = acquire_slot(handle);
+    if (!slot) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    int32_t rc = BE_ERR_UNAVAILABLE;
+    if (slot->mode == BE_STUB_MODE_V2) {
+        if (slot->v2_save_prefix_ssd) {
+            rc = slot->v2_save_prefix_ssd(slot->v2_eng, session_id, cache_key_hex, out_stats);
+            if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
+                out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
+            }
+        } else if (out_stats) {
+            out_stats->status_code = BE_ERR_UNAVAILABLE;
+        }
+    } else if (slot->mode == BE_STUB_MODE_V1_ADAPTER) {
+        pthread_mutex_lock(&slot->mu);
+        if (!slot->v1_save_kv_ssd) {
+            rc = BE_ERR_UNAVAILABLE;
+        } else {
+            if (slot->prefix_cache_dir[0] != '\0') {
+                (void)mkdir_p_dir(slot->prefix_cache_dir);
+            }
+            char kv_path[PATH_MAX];
+            if (compose_kv_cache_path(slot->prefix_cache_dir, cache_key_hex, kv_path, sizeof(kv_path)) != 0) {
+                rc = BE_ERR_INVALID_ARG;
+            } else {
+                double kv_ms = 0.0;
+                rc = slot->v1_save_kv_ssd(slot->v1_eng, kv_path, slot->cur_pos, &kv_ms);
+                if (rc == BE_OK && out_stats) {
+                    struct stat st;
+                    uint64_t written = 0ULL;
+                    if (stat(kv_path, &st) == 0 && st.st_size > 0) {
+                        written = (uint64_t)st.st_size;
+                    }
+                    out_stats->status_code = BE_OK;
+                    out_stats->ttft_or_step_us = kv_ms * 1000.0;
+                    out_stats->ssd_write_bytes = written;
+                    out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
+                    out_stats->kv_bytes_resident = slot->kv_bytes;
+                    out_stats->total_tokens_in_ctx = (uint64_t)slot->cur_pos;
+                }
+            }
+        }
+        if (rc != BE_OK && out_stats) out_stats->status_code = rc;
+        pthread_mutex_unlock(&slot->mu);
+    }
+
+    release_slot(slot);
+    return rc;
+}
+
+int32_t be_metal_v2_load_prefix_ssd(
+    uint64_t handle,
+    uint64_t session_id,
+    const char *cache_key_hex,
+    uint32_t *out_restored_tokens,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_restored_tokens) *out_restored_tokens = 0u;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!is_valid_cache_key(cache_key_hex) || !out_restored_tokens) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    BeStubHandleSlot *slot = acquire_slot(handle);
+    if (!slot) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    int32_t rc = BE_ERR_UNAVAILABLE;
+    if (slot->mode == BE_STUB_MODE_V2) {
+        if (slot->v2_load_prefix_ssd) {
+            rc = slot->v2_load_prefix_ssd(slot->v2_eng, session_id, cache_key_hex, out_restored_tokens, out_stats);
+            if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
+                out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
+            }
+        } else if (out_stats) {
+            out_stats->status_code = BE_ERR_UNAVAILABLE;
+        }
+    } else if (slot->mode == BE_STUB_MODE_V1_ADAPTER) {
+        pthread_mutex_lock(&slot->mu);
+        if (!slot->v1_load_kv_ssd) {
+            rc = BE_ERR_UNAVAILABLE;
+        } else {
+            char kv_path[PATH_MAX];
+            if (compose_kv_cache_path(slot->prefix_cache_dir, cache_key_hex, kv_path, sizeof(kv_path)) != 0) {
+                rc = BE_ERR_INVALID_ARG;
+            } else {
+                struct stat st;
+                if (stat(kv_path, &st) != 0) {
+                    rc = BE_ERR_IO_FAILED;
+                } else {
+                    uint32_t restored_seq = 0u;
+                    double kv_ms = 0.0;
+                    rc = slot->v1_load_kv_ssd(slot->v1_eng, kv_path, &restored_seq, &kv_ms);
+                    if (rc == BE_OK) {
+                        slot->cur_pos = restored_seq;
+                        slot->active_session_id = session_id;
+                        *out_restored_tokens = restored_seq;
+                        if (out_stats) {
+                            out_stats->prefix_hit_tokens = restored_seq;
+                            out_stats->status_code = BE_OK;
+                            out_stats->ttft_or_step_us = kv_ms * 1000.0;
+                            out_stats->ssd_read_bytes = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
+                            out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
+                            out_stats->kv_bytes_resident = slot->kv_bytes;
+                            out_stats->total_tokens_in_ctx = (uint64_t)slot->cur_pos;
+                        }
+                    }
+                }
+            }
+        }
+        if (rc != BE_OK && out_stats) out_stats->status_code = rc;
+        pthread_mutex_unlock(&slot->mu);
+    }
+
+    release_slot(slot);
+    return rc;
+}
+
+int32_t be_metal_v2_reset_session(uint64_t handle, uint64_t session_id) {
+    BeStubHandleSlot *slot = acquire_slot(handle);
+    if (!slot) return BE_ERR_INVALID_ARG;
+
+    int32_t rc = BE_ERR_UNAVAILABLE;
+    if (slot->mode == BE_STUB_MODE_V2) {
+        if (slot->v2_reset_session) {
+            rc = slot->v2_reset_session(slot->v2_eng, session_id);
+        }
+    } else if (slot->mode == BE_STUB_MODE_V1_ADAPTER) {
+        pthread_mutex_lock(&slot->mu);
+        rc = slot->v1_reset_state(slot->v1_eng);
+        slot->cur_pos = 0u;
+        slot->active_session_id = 0ULL;
+        pthread_mutex_unlock(&slot->mu);
+    }
+
+    release_slot(slot);
+    return rc;
+}
+
+int32_t be_metal_v2_submit_step(
+    uint64_t handle,
+    uint32_t ring_slot,
+    const be_batch_ragged_desc_v2_t *desc,
+    uint64_t *out_ticket
+) {
+    if (out_ticket) *out_ticket = 0ULL;
+    if (!desc || !out_ticket) return BE_ERR_INVALID_ARG;
+
+    BeStubHandleSlot *slot = acquire_slot(handle);
+    if (!slot) return BE_ERR_INVALID_ARG;
+
+    int32_t rc = BE_ERR_UNAVAILABLE;
+    if (slot->mode == BE_STUB_MODE_V2 && slot->v2_submit_step) {
+        rc = slot->v2_submit_step(slot->v2_eng, ring_slot, desc, out_ticket);
+    }
+
+    release_slot(slot);
+    return rc;
+}
+
+int32_t be_metal_v2_await_step(
+    uint64_t handle,
+    uint64_t ticket,
+    be_step_plan_v2_t *out_plan,
+    be_step_result_v2_t *out_result
+) {
+    if (out_plan) memset(out_plan, 0, sizeof(*out_plan));
+    if (out_result) memset(out_result, 0, sizeof(*out_result));
+    if (!out_plan || !out_result) return BE_ERR_INVALID_ARG;
+
+    BeStubHandleSlot *slot = acquire_slot(handle);
+    if (!slot) {
+        out_plan->status_code = BE_ERR_INVALID_ARG;
+        out_result->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    int32_t rc = BE_ERR_UNAVAILABLE;
+    if (slot->mode == BE_STUB_MODE_V2 && slot->v2_await_step) {
+        rc = slot->v2_await_step(slot->v2_eng, ticket, out_plan, out_result);
+    } else {
+        out_plan->status_code = BE_ERR_UNAVAILABLE;
+        out_result->status_code = BE_ERR_UNAVAILABLE;
+    }
+
+    release_slot(slot);
+    return rc;
+}
+
+#else /* Non-Linux / Windows clean fail-closed stubs */
 
 uint64_t be_metal_phys_footprint_bytes(void) {
     return 0ULL;
@@ -117,6 +1468,10 @@ int32_t be_metal_v2_load(const char *path) {
 
 uint32_t be_metal_v2_is_loaded(void) {
     return 0u;
+}
+
+uint32_t be_metal_v2_backend_label(uint8_t *out_buf, size_t out_cap) {
+    return write_label_str("None", out_buf, out_cap);
 }
 
 uint64_t be_metal_v2_create(
@@ -219,3 +1574,5 @@ int32_t be_metal_v2_await_step(
     if (out_result) { memset(out_result, 0, sizeof(*out_result)); out_result->status_code = BE_ERR_UNAVAILABLE; }
     return BE_ERR_UNAVAILABLE;
 }
+
+#endif /* defined(__linux__) || defined(BE_STUB_ENABLE_POSIX_DLOPEN) */

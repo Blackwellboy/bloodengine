@@ -20,7 +20,7 @@ Package {
         linux: Link {
             c_sources: ["native/metal_stub.c", "native/mlxc_bridge.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
-            libs: ["dl"]
+            libs: ["dl", "m", "pthread"]
         }
         windows: Link {
             c_sources: ["native/metal_stub.c", "native/mlxc_bridge.c"]

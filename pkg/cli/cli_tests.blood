@@ -278,3 +278,54 @@ test "standardized cross-backend CLI flags and legacy aliases parse cleanly" {
         }
     }
 }
+
+test "wave14i1: --engine-lib, media binary flags, and spark serve CLI parsing" {
+    provide { std.sys.Host } {
+        let spark_serve = parse_run_config(
+            [
+                "serve",
+                "--backend", "spark",
+                "--model", "/models/test",
+                "--engine-lib", "/opt/libbloodengine_cuda_spark.so",
+                "--diffusion-bin", "/usr/local/bin/be-diff",
+                "--audio-bin", "/usr/local/bin/be-audio",
+                "--tts-bin", "/usr/local/bin/be-tts",
+                "--decision-bin", "/usr/local/bin/be-decide",
+            ],
+            true,
+        )
+        assert spark_serve.is_ok()
+        if spark_serve is .Ok(c) {
+            assert c.backend == "spark"
+            assert c.model == "/models/test"
+            assert c.metal_dylib == "/opt/libbloodengine_cuda_spark.so"
+            assert c.diffusion_bin == "/usr/local/bin/be-diff"
+            assert c.audio_bin == "/usr/local/bin/be-audio"
+            assert c.tts_bin == "/usr/local/bin/be-tts"
+            assert c.decision_bin == "/usr/local/bin/be-decide"
+            assert c.max_batch == 16u32
+            assert c.port == 8080u32
+            assert c.kv_cache == "auto"
+        }
+
+        // Legacy --metal-dylib alias still populates the same engine_lib field
+        let metal_alias = parse_run_config(
+            [
+                "run",
+                "--model", "/models/qwen",
+                "--metal-dylib", "/opt/libbloodengine_metal.dylib",
+            ],
+            false,
+        )
+        assert metal_alias.is_ok()
+        if metal_alias is .Ok(c2) {
+            assert c2.metal_dylib == "/opt/libbloodengine_metal.dylib"
+        }
+
+        // Missing value errors fail closed cleanly
+        let missing_lib = parse_run_config(["serve", "--engine-lib"], true)
+        assert missing_lib.is_err()
+        let missing_diff = parse_run_config(["serve", "--diffusion-bin"], true)
+        assert missing_diff.is_err()
+    }
+}

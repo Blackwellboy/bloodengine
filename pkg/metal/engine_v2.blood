@@ -325,6 +325,7 @@ pub extern service MetalV2Sys {
     fn v2_load_dylib(explicit_path: std.ffi.CStr) -> i32 = "be_metal_v2_load_dylib"
     fn v2_load(path: std.ffi.CStr) -> i32 = "be_metal_v2_load"
     fn v2_is_loaded() -> u32 = "be_metal_v2_is_loaded"
+    fn v2_backend_label(@ptr mut out_buf: [u8], out_cap: u64) -> u32 = "be_metal_v2_backend_label"
     fn v2_create(
         cfg: BeRuntimeConfigV2,
         model_dir: std.ffi.CStr,
@@ -419,9 +420,24 @@ pub fn load_metal_v2_dylib(explicit_path: str) -> bool needs { MetalV2Sys } {
     }
 }
 
-/// Returns `true` when `libbloodengine_metal.dylib` has been loaded and bound.
+/// Returns `true` when a native C ABI v2 engine library has been loaded and bound.
 pub fn is_metal_v2_loaded() -> bool needs { MetalV2Sys } {
     MetalV2Sys.v2_is_loaded() != 0u32
+}
+
+/// Query the active native C ABI v2 backend label (e.g. `"Metal V2"`, `"CUDA Spark V2"`,
+/// `"CUDA Spark V1->V2"`, `"CUDA Blackwell V2"`, or `"None"`).
+pub fn loaded_engine_v2_label() -> str needs { MetalV2Sys } {
+    let buf: Vec<u8> = Vec.filled(64u64, 0u8)
+    let cap = buf.len()
+    let n = MetalV2Sys.v2_backend_label(mut buf, cap)
+    decode_fixed_utf8(buf, n)
+}
+
+/// Cross-backend alias dynamically loading a native engine library (`libbloodengine_metal.dylib`,
+/// `libbloodengine_cuda_spark.so`, or `libbloodengine_cuda_blackwell.so`).
+pub fn load_engine_v2_lib(explicit_path: str) -> bool needs { MetalV2Sys } {
+    load_metal_v2_dylib(explicit_path)
 }
 
 /// Safe handle wrapping an opaque `u64` C ABI v2 Metal engine instance.

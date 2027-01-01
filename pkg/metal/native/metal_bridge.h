@@ -124,10 +124,11 @@ void     be_metal_app_nap_end(uint64_t token);
 /* Real macOS task_info(TASK_VM_INFO).phys_footprint in bytes */
 uint64_t be_metal_phys_footprint_bytes(void);
 
-/* Dynamic dlopen loader for libbloodengine_metal.dylib */
+/* Dynamic dlopen loader for native C ABI v2 engine libraries (Metal / CUDA Spark / Blackwell) */
 int32_t  be_metal_v2_load_dylib(const char *explicit_path);
 int32_t  be_metal_v2_load(const char *path);
 uint32_t be_metal_v2_is_loaded(void);
+uint32_t be_metal_v2_backend_label(uint8_t *out_buf, size_t out_cap);
 
 /* Live C ABI v2 engine lifecycle & session execution bridge */
 uint64_t be_metal_v2_create(

@@ -353,3 +353,15 @@ test "wave13c1: live macOS AppNapLease, task_vm_info phys_footprint, and fail-cl
         assert bad_rc is .Err(.InvalidArg)
     }
 }
+
+test "wave14i1: cross-backend engine v2 label and fail-closed load_engine_v2_lib" {
+    provide { MetalV2Sys } {
+        assert !load_engine_v2_lib("/nonexistent/wave14i1_libbloodengine_cuda_spark.so")
+        let label = loaded_engine_v2_label()
+        if is_metal_v2_loaded() {
+            assert !label.is_empty() && label != "None"
+        } else {
+            assert label == "None"
+        }
+    }
+}

@@ -2033,6 +2033,7 @@ static int32_t try_bind_v2_dylib_locked(const char *path) {
 
     fn_be_v2_abi_version p_abi = (fn_be_v2_abi_version)dlsym(h, "be_engine_v2_abi_version");
     if (p_abi && p_abi() != BLOODENGINE_ABI_V2) {
+        dlclose(h);
         return BE_ERR_ABI_MISMATCH;
     }
 
@@ -2040,6 +2041,7 @@ static int32_t try_bind_v2_dylib_locked(const char *path) {
     fn_be_v2_create_configured p_create_cfg = (fn_be_v2_create_configured)dlsym(h, "be_engine_v2_create_configured");
     fn_be_v2_destroy p_destroy = (fn_be_v2_destroy)dlsym(h, "be_engine_v2_destroy");
     if ((!p_create && !p_create_cfg) || !p_destroy) {
+        dlclose(h);
         return BE_ERR_ABI_MISMATCH;
     }
 
@@ -2074,16 +2076,22 @@ int32_t be_metal_v2_load_dylib(const char *explicit_path) {
         return rc;
     }
 
-    /* 2. Environment override $BLOODENGINE_METAL_DYLIB */
-    const char *env_path = getenv("BLOODENGINE_METAL_DYLIB");
-    if (env_path && env_path[0] != '\0') {
-        if (g_v2_api.dylib_handle && strcmp(g_v2_api.loaded_path, env_path) == 0) {
-            pthread_mutex_unlock(&g_v2_lock);
-            return BE_OK;
-        }
-        if (try_bind_v2_dylib_locked(env_path) == BE_OK) {
-            pthread_mutex_unlock(&g_v2_lock);
-            return BE_OK;
+    /* 2. Environment overrides: $BLOODENGINE_ENGINE_LIB then $BLOODENGINE_METAL_DYLIB */
+    static const char *kEnvVars[] = {
+        "BLOODENGINE_ENGINE_LIB",
+        "BLOODENGINE_METAL_DYLIB",
+    };
+    for (size_t i = 0; i < sizeof(kEnvVars) / sizeof(kEnvVars[0]); i++) {
+        const char *env_path = getenv(kEnvVars[i]);
+        if (env_path && env_path[0] != '\0') {
+            if (g_v2_api.dylib_handle && strcmp(g_v2_api.loaded_path, env_path) == 0) {
+                pthread_mutex_unlock(&g_v2_lock);
+                return BE_OK;
+            }
+            if (try_bind_v2_dylib_locked(env_path) == BE_OK) {
+                pthread_mutex_unlock(&g_v2_lock);
+                return BE_OK;
+            }
         }
     }
 
@@ -2092,7 +2100,7 @@ int32_t be_metal_v2_load_dylib(const char *explicit_path) {
         return BE_OK;
     }
 
-    /* 3. <exe_dir>/libbloodengine_metal.dylib and <exe_dir>/../build/libbloodengine_metal.dylib */
+    /* 3. Executable-relative paths */
     char exe_raw[PATH_MAX];
     uint32_t exe_sz = (uint32_t)sizeof(exe_raw);
     if (_NSGetExecutablePath(exe_raw, &exe_sz) == 0) {
@@ -2102,23 +2110,25 @@ int32_t be_metal_v2_load_dylib(const char *explicit_path) {
         snprintf(dir_scratch, sizeof(dir_scratch), "%s", resolved ? resolved : exe_raw);
         char *exe_dir = dirname(dir_scratch);
         if (exe_dir && exe_dir[0] != '\0') {
-            char cand1[PATH_MAX];
-            char cand2[PATH_MAX];
-            snprintf(cand1, sizeof(cand1), "%s/libbloodengine_metal.dylib", exe_dir);
-            if (try_bind_v2_dylib_locked(cand1) == BE_OK) {
-                pthread_mutex_unlock(&g_v2_lock);
-                return BE_OK;
-            }
-            snprintf(cand2, sizeof(cand2), "%s/../build/libbloodengine_metal.dylib", exe_dir);
-            if (try_bind_v2_dylib_locked(cand2) == BE_OK) {
-                pthread_mutex_unlock(&g_v2_lock);
-                return BE_OK;
+            char cand[PATH_MAX];
+            static const char *kExeSuffixes[] = {
+                "libbloodengine_metal.dylib",
+                "../native/metal/build/libbloodengine_metal.dylib",
+                "../build/libbloodengine_metal.dylib",
+            };
+            for (size_t i = 0; i < sizeof(kExeSuffixes) / sizeof(kExeSuffixes[0]); i++) {
+                snprintf(cand, sizeof(cand), "%s/%s", exe_dir, kExeSuffixes[i]);
+                if (try_bind_v2_dylib_locked(cand) == BE_OK) {
+                    pthread_mutex_unlock(&g_v2_lock);
+                    return BE_OK;
+                }
             }
         }
     }
 
-    /* 4. ./build/libbloodengine_metal.dylib and ./libbloodengine_metal.dylib */
+    /* 4. Standard CWD and system fallback paths */
     static const char *kFallbackPaths[] = {
+        "./native/metal/build/libbloodengine_metal.dylib",
         "./build/libbloodengine_metal.dylib",
         "./libbloodengine_metal.dylib",
         "/usr/local/lib/libbloodengine_metal.dylib",
@@ -2143,6 +2153,18 @@ uint32_t be_metal_v2_is_loaded(void) {
     uint32_t loaded = (g_v2_api.dylib_handle != NULL) ? 1u : 0u;
     pthread_mutex_unlock(&g_v2_lock);
     return loaded;
+}
+
+uint32_t be_metal_v2_backend_label(uint8_t *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap == 0u) return 0u;
+    pthread_mutex_lock(&g_v2_lock);
+    const char *label = (g_v2_api.dylib_handle != NULL) ? "Metal V2" : "None";
+    pthread_mutex_unlock(&g_v2_lock);
+    size_t len = strlen(label);
+    if (len >= out_cap) len = out_cap - 1u;
+    if (len > 0u) memcpy(out_buf, label, len);
+    out_buf[len] = 0u;
+    return (uint32_t)len;
 }
 
 static be_engine_v2_t *lookup_v2_handle_locked(uint64_t handle) {
