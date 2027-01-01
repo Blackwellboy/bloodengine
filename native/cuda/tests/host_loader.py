@@ -105,6 +105,7 @@ template<class T> cudaError_t allocate(T** ptr, size_t bytes) {
 static be_roce_config_t comm;
 #define be_roce_init(a,b) (comm = *(a), *(b) = reinterpret_cast<be_roce_comm_t*>(&comm), BE_OK)
 #define be_roce_close(x) ((void)0)
+#define be_roce_check_fault(x) BE_OK
 #define be_roce_agree_ctrl_64b(comm,msg,same) (*(same)=1, BE_OK)
 #define be_roce_bcast_ctrl_64b(comm,msg) BE_OK
 #define be_roce_argmax_allgather_u64(comm,in,out,cnt,st) BE_OK
@@ -130,6 +131,10 @@ struct Ling33Runtime {
     template <class... A> void reset_state(A&&...) {}
     void free_gpu() {}
     bool has_native_spec() const { return false; }
+    uint32_t choose_spec_depth(uint32_t budget, uint32_t fixed_k) const {
+        return (budget > 1u) ? std::min(fixed_k ? fixed_k : 4u, budget - 1u) : 0u;
+    }
+    template <class... A> void observe_spec(A&&...) {}
     template <class... A> bool dspark_propose(A&&...) { return false; }
     template <class... A> void dspark_commit_taps(A&&...) {}
     template <class... A> void save_recurrent_state(A&&...) {}
@@ -160,6 +165,10 @@ struct Kimi31Runtime {
     template <class... A> void reset_state(A&&...) {}
     void free_gpu() {}
     bool has_native_spec() const { return false; }
+    uint32_t choose_spec_depth(uint32_t budget, uint32_t fixed_k) const {
+        return (budget > 1u) ? std::min(fixed_k ? fixed_k : 4u, budget - 1u) : 0u;
+    }
+    template <class... A> void observe_spec(A&&...) {}
     template <class... A> bool dflash_propose(A&&...) { return false; }
     template <class... A> void dflash_commit_taps(A&&...) {}
     template <class... A> void save_recurrent_state(A&&...) {}
@@ -274,7 +283,7 @@ def dense(layers=1):
     return cfg, weights
 
 
-def gguf(path, arch, *, layers=7, heads=1, rope_freqs=None, norms=None, **metadata):
+def gguf(path, arch, *, layers=7, heads=1, rope_freqs=None, norms=None, extra=None, kinds=None, **metadata):
     def string(s):
         return pack("<Q", len(s)) + s.encode()
 
@@ -300,13 +309,18 @@ def gguf(path, arch, *, layers=7, heads=1, rope_freqs=None, norms=None, **metada
         tensors.update({name: (32,) for name in norms})
     if rope_freqs is not None:
         tensors["rope_freqs"] = (len(rope_freqs),)
+    tensors.update(extra or {})
     header = pack("<4sIQQ", b"GGUF", 3, len(tensors), len(fields))
     header += b"".join(string(key) + data for key, data in fields.items())
     data = bytearray()
     for name, dims in tensors.items():
-        header += string(name + ".weight") + pack("<I" + len(dims) * "Q" + "IQ", len(dims), *dims, 0, len(data))
+        kind = (kinds or {}).get(name, 0)
+        header += string(name + ".weight") + pack("<I" + len(dims) * "Q" + "IQ", len(dims), *dims, kind, len(data))
         if name == "rope_freqs":
             data.extend(pack(f"<{len(rope_freqs)}f", *rope_freqs))
+        elif kind:  # F16 or BF16
+            data.extend(bytes(2 * math.prod(dims)))
+            data.extend(bytes(-len(data) % 32))
         else:
             data.extend(pack("<f", (norms or {}).get(name, 0)) * math.prod(dims))
     path.write_bytes(header + bytes(-len(header) % 32) + data)

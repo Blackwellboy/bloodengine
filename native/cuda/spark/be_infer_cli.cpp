@@ -206,6 +206,10 @@ int main(int argc, char** argv) {
 
     if (mode == "vision") opts.load_vision = 1;
     if (mode == "batch") opts.max_batch_size = batch_b;
+    if (spec_parity) {
+        const char* at = getenv("BE_ATTN_TILES");
+        if (!at || !at[0]) setenv("BE_ATTN_TILES", "0", 1);
+    }
     be_engine_t* eng = nullptr;
     be_engine_info_t info{};
     int32_t rc = be_engine_load(&opts, &eng, &info);

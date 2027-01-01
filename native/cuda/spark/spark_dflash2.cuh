@@ -831,12 +831,12 @@ public:
     void reset(uint32_t max_depth = 15u) {
         max_depth_ = std::max(2u, std::min(15u, max_depth));
         for (int i = 0; i < 16; ++i) {
-            /* Conditional per-position acceptance prior P(accept i | accepted 0..i-1);
-             * choose_depth() multiplies reach *= pj across j=0..k-1! */
-            double p0 = std::max(0.76, 0.92 - 0.01 * static_cast<double>(i));
-            pos_acc_[i] = 2.0 * p0;
-            pos_obs_[i] = 2.0;
+            pos_acc_[i] = 0.0;
+            pos_obs_[i] = 0.0;
         }
+        all_acc_ = 2.0 * 0.84;
+        all_obs_ = 2.0;
+        ar_steps_ = 0;
         ar_ms_ = 0.0;
         memset(draft_ms_, 0, sizeof(draft_ms_));
         memset(verify_ms_, 0, sizeof(verify_ms_));
@@ -846,7 +846,8 @@ public:
         lookup_acc_ema_ = 0.85;
         ngram_index_.clear();
         indexed_len_ = 0;
-        spec_cycles_ = 0;
+        any_draft_ms_ = 0.0;
+        last_w_ = 0u;
     }
 
     uint32_t try_prompt_lookup(const std::vector<int32_t>& history, uint32_t max_k, std::vector<int32_t>& out_draft) {
@@ -921,43 +922,41 @@ public:
         if (parked_ar_left_ > 0) return 0u;
 
         const uint32_t cap = std::min(max_depth_, remaining_budget - 1u);
-        double est_ar = ar_ms_;
-        if (est_ar <= 0.0) {
-            for (int w = 16; w >= 2; --w) {
-                if (verify_ms_[w] > 0.0) {
-                    est_ar = verify_ms_[w] / (1.0 + 0.008 * static_cast<double>(w - 1));
-                    break;
-                }
-            }
-        }
-        if (est_ar <= 0.0 || spec_cycles_ < 2u) return std::min(15u, cap);
+        /* One row's time, from its own steps or from the width checked last. */
+        const double est_ar = (ar_ms_ > 0.0) ? ar_ms_ : ((last_w_ > 0u) ? verify_ms_[last_w_] / width_cost(last_w_) : 0.0);
+        if (est_ar <= 0.0) return std::min(15u, cap);
 
-        static constexpr uint32_t kLadder[] = { 4u, 6u, 8u, 10u, 12u, 14u, 15u };
+        /* K = 15 gives the widest check the kernels take, 16 rows. */
+        static constexpr uint32_t kLadder[] = { 3u, 5u, 7u, 9u, 11u, 13u, 15u };
         uint32_t best_k = 0u;
         double best_rate = (1.0 / est_ar) * 0.95;
+        double expected = 1.0, reach = 1.0;
+        uint32_t j = 0u, last = 0u;
         for (uint32_t k : kLadder) {
-            uint32_t kc = std::min(k, cap);
-            if (kc < 2u) continue;
-            double expected = 1.0, reach = 1.0;
-            for (uint32_t j = 0; j < kc; ++j) {
-                double pj = (pos_obs_[j] > 0.0) ? (pos_acc_[j] / pos_obs_[j]) : 0.65;
-                reach *= pj;
+            const uint32_t kc = std::min(k, cap);
+            if (kc == last) break;
+            last = kc;
+            for (; j < kc; ++j) {
+                reach *= accept_rate(j);
                 expected += reach;
             }
-            double v_ms = (verify_ms_[kc + 1u] > 0.0) ? verify_ms_[kc + 1u] : (est_ar * (1.0 + 0.008 * static_cast<double>(kc)));
-            double d_ms = (draft_ms_[kc] > 0.0) ? draft_ms_[kc] : (0.08 * est_ar);
-            double rate = expected / std::max(d_ms + v_ms, 1e-4);
+            const double v_ms = (verify_ms_[kc + 1u] > 0.0) ? verify_ms_[kc + 1u] : (est_ar * width_cost(kc + 1u));
+            const double d_ms = (draft_ms_[kc] > 0.0) ? draft_ms_[kc] : ((any_draft_ms_ > 0.0) ? any_draft_ms_ : (0.13 * est_ar));
+            const double rate = expected / std::max(d_ms + v_ms, 1e-4);
             if (rate > best_rate) {
                 best_rate = rate;
                 best_k = kc;
             }
         }
+        /* Single steps teach nothing about the drafter, so try a short draft now and then. */
+        if (best_k == 0u && ar_steps_ >= 16) best_k = std::min(3u, cap);
         return best_k;
     }
 
     void observe_ar(double ar_ms) {
         if (ar_ms <= 0.0) return;
         ar_ms_ = (ar_ms_ <= 0.0) ? ar_ms : (0.75 * ar_ms_ + 0.25 * ar_ms);
+        ++ar_steps_;
         if (parked_ar_left_ > 0) --parked_ar_left_;
     }
 
@@ -966,8 +965,12 @@ public:
             double frac = static_cast<double>(accepted) / std::max(1u, depth);
             lookup_acc_ema_ = 0.8 * lookup_acc_ema_ + 0.2 * frac;
         } else {
-            ++spec_cycles_;
+            ar_steps_ = 0;
             constexpr double kDecay = 0.90;
+            const uint32_t seen = std::min(accepted + 1u, depth);
+            const double keep = std::pow(0.97, static_cast<double>(seen));
+            all_acc_ = all_acc_ * keep + static_cast<double>(std::min(accepted, depth));
+            all_obs_ = all_obs_ * keep + static_cast<double>(seen);
             for (uint32_t j = 0; j < depth && j < 16u; ++j) {
                 if (j < accepted) {
                     pos_acc_[j] = pos_acc_[j] * kDecay + 1.0;
@@ -980,11 +983,13 @@ public:
             }
             if (depth >= 1u && depth <= 15u && draft_ms > 0.0) {
                 draft_ms_[depth] = (draft_ms_[depth] <= 0.0) ? draft_ms : (0.75 * draft_ms_[depth] + 0.25 * draft_ms);
+                any_draft_ms_ = draft_ms_[depth];
             }
         }
         const uint32_t W = depth + 1u;
         if (W >= 2u && W <= 16u && verify_ms > 0.0) {
             verify_ms_[W] = (verify_ms_[W] <= 0.0) ? verify_ms : (0.75 * verify_ms_[W] + 0.25 * verify_ms);
+            last_w_ = W;
         }
         if (ar_ms_ > 0.0) {
             double spec_rate = static_cast<double>(accepted + 1u) / std::max(draft_ms + verify_ms, 1e-4);
@@ -1002,6 +1007,16 @@ public:
     }
 
 private:
+    /* Chance that draft token j is right when those before it were. Late positions are rarely reached,
+     * so they lean on what this reply shows overall, not on a fixed guess. */
+    double accept_rate(uint32_t j) const {
+        constexpr double kLean = 4.0;
+        return (pos_acc_[j] + kLean * all_acc_ / all_obs_) / (pos_obs_[j] + kLean);
+    }
+
+    /* Time of a check of W rows against one row, until that width has been timed (Muse JANG_4M, one Spark). */
+    static double width_cost(uint32_t W) { return 1.0 + 0.03 * static_cast<double>(W - 1u); }
+
     struct PosBucket {
         int32_t pos[4] = { -1, -1, -1, -1 };
         int8_t  cnt = 0;
@@ -1009,6 +1024,9 @@ private:
     uint32_t max_depth_ = 15u;
     double   pos_acc_[16]{};
     double   pos_obs_[16]{};
+    double   all_acc_ = 2.0 * 0.84;   /* the same over all positions */
+    double   all_obs_ = 2.0;
+    int      ar_steps_ = 0;    /* single steps since the last draft */
     double   ar_ms_ = 0.0;
     double   draft_ms_[17]{};
     double   verify_ms_[18]{};
@@ -1018,7 +1036,8 @@ private:
     double   lookup_acc_ema_ = 0.85;
     std::unordered_map<uint64_t, PosBucket> ngram_index_;
     int      indexed_len_ = 0;
-    uint64_t spec_cycles_ = 0;
+    double   any_draft_ms_ = 0.0;
+    uint32_t last_w_ = 0u;
 };
 
 /* ============================================================================
@@ -1092,6 +1111,7 @@ struct SparkDFlash2Drafter {
     __nv_bfloat16* d_succ_cb = nullptr;
     std::vector<SparkDFlash2Layer> layers;
     uint64_t       weight_bytes = 0;
+    uint64_t       checkpoint = 0;  // config and weight files, for saved windows
 
     /* Runtime state & GPU buffers */
     uint32_t       kv_len = 0;

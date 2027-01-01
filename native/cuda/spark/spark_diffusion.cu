@@ -687,6 +687,17 @@ static __global__ __launch_bounds__(32, 8) void k_sdpa_general(
     }
 }
 
+/* Single-head self-attention over [S, C] for the VAE middle blocks. One block per query row: CUDA allows
+ * 65535 blocks in y, and a 2048x2048 image has S = 65536, so longer inputs take more than one launch. */
+static void run_vae_sdpa(const float* d_q, const float* d_k, const float* d_v, float* d_o, uint32_t S, uint32_t C) {
+    const float scale = 1.0f / std::sqrt(static_cast<float>(C));
+    for (uint32_t q = 0; q < S; q += 65535u) {
+        const uint32_t n = std::min(S - q, 65535u);
+        const size_t off = static_cast<size_t>(q) * C;
+        k_sdpa_general<<<dim3(1u, n), 32u>>>(d_q + off, d_k, d_v, nullptr, d_o + off, n, S, S, 1u, 1u, C, scale, 0u);
+    }
+}
+
 /* Elementwise ops: SwiGLU, GeGLU, Flux2SwiGLU (split [M, 2*I]), gated residual add, Unary act */
 static __global__ __launch_bounds__(256, 4) void k_elem_act_pair(
     const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ out,
@@ -1608,7 +1619,7 @@ static void run_flux2_vae_mid_attn(DiffGpuCtx& ctx, const SafetensorStore& st, c
     ctx.linear(to_q, d_sc, d_q, S);
     ctx.linear(to_k, d_sc, d_k, S);
     ctx.linear(to_v, d_sc, d_v, S);
-    k_sdpa_general<<<dim3(1u, S), 32u>>>(d_q, d_k, d_v, nullptr, d_a, S, S, S, 1u, 1u, C, 1.0f / std::sqrt(512.0f), 0u);
+    run_vae_sdpa(d_q, d_k, d_v, d_a, S, C);
     ctx.linear(to_out, d_a, d_sc, S);
     k_transpose_2d<<<(static_cast<size_t>(S) * C + 255u) / 256u, 256u>>>(d_sc, d_gn, S, C); /* [C, S] */
     k_residual_gated<<<(static_cast<size_t>(C) * S + 255u) / 256u, 256u>>>(d_x, d_gn, nullptr, C, S);
@@ -2407,7 +2418,7 @@ static bool run_wan_vae3d_decode(
             k_slice_cols<<<(HW * C + 255u) / 256u, 256u>>>(d_qkv_t, d_q, HW, 3u * C, 0u, C);
             k_slice_cols<<<(HW * C + 255u) / 256u, 256u>>>(d_qkv_t, d_k, HW, 3u * C, C, C);
             k_slice_cols<<<(HW * C + 255u) / 256u, 256u>>>(d_qkv_t, d_v, HW, 3u * C, 2u * C, C);
-            k_sdpa_general<<<dim3(1u, HW), 32u>>>(d_q, d_k, d_v, nullptr, d_att, HW, HW, HW, 1u, 1u, C, 1.0f / std::sqrt(static_cast<float>(C)), 0u);
+            run_vae_sdpa(d_q, d_k, d_v, d_att, HW, C);
             k_transpose_2d<<<(HW * C + 255u) / 256u, 256u>>>(d_att, d_fn, HW, C); /* [C, HW] */
             run_conv2d(ctx, proj_c, d_fn, d_q, H, W, 0, 0, 0, 0, 1u);
             k_residual_gated<<<(C * HW + 255u) / 256u, 256u>>>(d_fr, d_q, nullptr, C, HW);
@@ -2825,6 +2836,22 @@ static std::vector<int32_t> parse_csv_ids(const std::string& s) {
     return out;
 }
 
+/* The VAE halves the size three times and the transformer takes 2x2 patches, so both sides must be multiples
+ * of 16. Round down (1080 -> 1072), or the last latent row and column would never be written. */
+static bool fit_image_size(uint32_t& height, uint32_t& width) {
+    const uint32_t h = height & ~15u, w = width & ~15u;
+    if (h == 0u || w == 0u) {
+        std::fprintf(stderr, "Image size %ux%u is too small: both sides must be at least 16\n", width, height);
+        return false;
+    }
+    if (h != height || w != width) {
+        std::fprintf(stderr, "Image size %ux%u rounded down to %ux%u (multiples of 16)\n", width, height, w, h);
+    }
+    height = h;
+    width = w;
+    return true;
+}
+
 } /* namespace */
 
 int main(int argc, char** argv) {
@@ -2868,6 +2895,7 @@ int main(int argc, char** argv) {
         if (txt_len == 0u) txt_len = 64u;
         if (height == 0u)  height = 256u;
         if (width == 0u)   width = 256u;
+        if (!fit_image_size(height, width)) return 2;
         if (ids.empty()) {
             /* Default ChatML Qwen3 prompt: "<|im_start|>user\nA glowing golden sun over mountain peaks<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n" */
             ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271 };
@@ -2877,6 +2905,7 @@ int main(int argc, char** argv) {
         if (txt_len == 0u) txt_len = 128u;
         if (height == 0u)  height = 128u;
         if (width == 0u)   width = 128u;
+        if (!fit_image_size(height, width)) return 2;
         if (ids.empty()) {
             ids = { 295, 14625, 1134, 4888, 259, 262, 5773, 47004, 281, 41580, 1 };
         }
