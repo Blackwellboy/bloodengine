@@ -6565,6 +6565,9 @@ pub const REP_RING_MASK: u64 = 4095u64
 pub const REP_NGRAM_BUCKETS: u64 = 4096u64
 pub const REP_SCRATCH_CAP: u64 = 512u64
 pub const REP_SCRATCH_MASK: u64 = 511u64
+pub const REP_ANSWER_PATIENCE: u64 = 1024u64
+/// Tier 3 looks at every 8th token and may miss a few.
+pub const REP_ANSWER_GAP: u64 = 64u64
 pub const REP_HEAD_MIN_HITS: u32 = 16u32
 pub const REP_HEAD_MIN_SPAN: u64 = 1024u64
 pub const REP_HEAD_MAX_SPAN: u64 = 3072u64
@@ -6618,6 +6621,8 @@ pub struct RepetitionCheckResult {
 /// - Tier 4: fixed-head / reworded-tail recurring 6-token stem (`>= 16` non-overlapping occurrences over `>= 1024`
 ///   tokens). Lists, test files and sums look the same way, so it only closes an open think block, once, and never
 ///   ends an answer.
+/// - In an answer, tiers 1 to 3 must go on for another `1024` tokens: a table of zeros, a list of equal settings or a
+///   word asked for 200 times repeats too, but comes to its own end.
 /// - Checks EVERY committed token inside speculative bursts, abstains inside open tool calls, and
 ///   provides one-shot think-block recovery!
 pub struct RepetitionLoopDetector {
@@ -6636,6 +6641,9 @@ pub struct RepetitionLoopDetector {
     pub think_recovery_used: bool,
     pub think_recoveries: u64,
     pub loop_stops: u64,
+    /// First and last token of the repeat the open answer is in, `REP_NO_POS` outside of one.
+    pub answer_loop_from: u64,
+    pub answer_loop_last: u64,
 }
 
 pub fn RepetitionLoopDetector.new() -> RepetitionLoopDetector {
@@ -6655,6 +6663,8 @@ pub fn RepetitionLoopDetector.new() -> RepetitionLoopDetector {
         think_recovery_used: false,
         think_recoveries: 0u64,
         loop_stops: 0u64,
+        answer_loop_from: REP_NO_POS,
+        answer_loop_last: 0u64,
     }
 }
 
@@ -6964,6 +6974,21 @@ pub fn RepetitionLoopDetector.observe_token(
             tier: triggered_tier,
             detected_period: period,
             trigger_token_offset: 0u32,
+        }
+    }
+
+    if ctx == .VisibleAnswer {
+        if det.answer_loop_from == REP_NO_POS || n - det.answer_loop_last > REP_ANSWER_GAP {
+            det.answer_loop_from = n
+        }
+        det.answer_loop_last = n
+        if n - det.answer_loop_from < REP_ANSWER_PATIENCE {
+            return RepetitionCheckResult {
+                action: .Continue,
+                tier: .None,
+                detected_period: 0u32,
+                trigger_token_offset: 0u32,
+            }
         }
     }
 

@@ -3438,10 +3438,10 @@ test "wave14g-p4: 4-tier RepetitionLoopDetector, spec-block check, tool-call abs
     // Second loop in `.VisibleAnswer` (or post-recovery) triggers `.StopRepetitionLoop` + `finish_details`!
     let stopped_vis = false
     let vr: u32 = 0u32
-    while vr < 40u32 {
+    while vr < 340u32 {
         let res = zero_alloc_repetition_observe_block(mut det1, cycle4, .VisibleAnswer)
         if res.action == .StopRepetitionLoop {
-            assert res.tier == .Tier1ExactShortCycle
+            assert res.tier == .Tier1ExactShortCycle && vr >= 256u32
             stopped_vis = true
             break
         }
@@ -3456,12 +3456,12 @@ test "wave14g-p4: 4-tier RepetitionLoopDetector, spec-block check, tool-call abs
     let det2 = RepetitionLoopDetector.new()
     let hit_t2 = false
     let i2: u32 = 0u32
-    while i2 < 1100u32 {
+    while i2 < 2200u32 {
         // Unique 200-token block repeated 5.5x (high distinct count prevents Tier 3, period 200 > 64 skips Tier 1!)
         let tok = 5000i32 + (i2 % 200u32).to_i32()
         let res = det2.observe_token(tok, .VisibleAnswer)
         if res.action == .StopRepetitionLoop {
-            assert res.tier == .Tier2ExactLongCycle && res.detected_period == 200u32
+            assert res.tier == .Tier2ExactLongCycle && res.detected_period == 200u32 && i2 > 2000u32
             hit_t2 = true
             break
         }
@@ -3485,17 +3485,41 @@ test "wave14g-p4: 4-tier RepetitionLoopDetector, spec-block check, tool-call abs
         0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 0, 2, 4, 1, 3, 0, 3, 1, 4, 2, 0, 4, 3, 2, 1,
     ]
     let si3: u64 = 0u64
-    while si3 < 70u64 && !hit_t3 {
+    while si3 < 400u64 && !hit_t3 {
         let ph = phrases[euler25[si3 % 25u64]]
         let res = det3.observe_spec_block(ph, .VisibleAnswer)
         if res.action == .StopRepetitionLoop {
-            assert res.tier == .Tier3NearRepeat
+            // The Eulerian cycle is exact as well, so tier 2 sees it first once 1,024 tokens are there.
+            assert res.tier == .Tier2ExactLongCycle && si3 > 310u64
             hit_t3 = true
             break
         }
         si3 += 1u64
     }
     assert hit_t3
+
+    // Without a longer cycle tier 3 alone ends it: the phrases come in a new order every time.
+    let det3b = RepetitionLoopDetector.new()
+    let seed: u32 = 7u32
+    let steps: u32 = 0u32
+    let tier3b: RepetitionLoopTier = .None
+    while steps < 600u32 && tier3b == .None {
+        seed = (seed * 75u32 + 74u32) % 65_537u32
+        let res = det3b.observe_spec_block(phrases[(seed % 5u32).to_u64()], .VisibleAnswer)
+        if res.action == .StopRepetitionLoop { tier3b = res.tier }
+        steps += 1u32
+    }
+    assert tier3b == .Tier3NearRepeat && steps > 310u32
+
+    // 1,000 tokens of zeros, in rows, are an answer. So are four such tables with a sentence between them.
+    let det_zeros = RepetitionLoopDetector.new()
+    let zi: u32 = 0u32
+    while zi < 4080u32 {
+        let in_table = zi % 1020u32
+        let tok = if in_table >= 1000u32 { 7000i32 + in_table.to_i32() } else if in_table % 40u32 == 39u32 { 3i32 } else { (in_table % 2u32).to_i32() }
+        assert det_zeros.observe_token(tok, .VisibleAnswer).action == .Continue
+        zi += 1u32
+    }
 
     // 4. Tier 4: the same 6-token head every 70 tokens with a new tail each time. Inside an open think block it is
     //    a loop after 16 heads over 1,024 tokens, and closes the block once.
@@ -4584,7 +4608,7 @@ test "wave16d-p3: live multi-token SpecDec burst, mid-burst stop_sequence trunca
         // (c) `RepetitionLoopDetector` abort over real TCP SSE inside 4-token SpecDec bursts!
         let rep_calls: u32 = 0u32
         let c3 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
-        let p3 = "{\"model\":\"qwen3-spec\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"stream\":true,\"max_tokens\":512}"
+        let p3 = "{\"model\":\"qwen3-spec\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"enable_thinking\":false,\"stream\":true,\"max_tokens\":4000}"
         let w3 = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${p3.len()}\r\n\r\n${p3}"
         std.sys.Net.send(c3, std.bytes.of_str(w3)) catch { e => { std.sys.Net.close_quiet(move c3); std.sys.Net.close_quiet(move listener); fail e } }
         let peer3 = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move c3); std.sys.Net.close_quiet(move listener); fail e } }
@@ -4615,8 +4639,8 @@ test "wave16d-p3: live multi-token SpecDec burst, mid-burst stop_sequence trunca
         std.sys.Net.close_quiet(move c3)
         std.sys.Net.close_quiet(move listener)
         let s3 = std.text.from_utf8_lossy(r3)
-        // Must abort right after Tier-1 detects the 128-token cycle (~32 4-token bursts), NOT run all 512 tokens!
-        assert rep_calls < 45u32
+        // Must abort once the cycle has gone on for 128 + 1,024 tokens (288 4-token bursts), NOT run all 4,000!
+        assert rep_calls > 284u32 && rep_calls < 301u32
         assert s3.contains("\"finish_reason\":\"stop\"") && s3.contains("data: [DONE]\n\n")
     }
 
