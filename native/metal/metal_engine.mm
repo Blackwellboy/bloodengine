@@ -9222,8 +9222,6 @@ static int be_metal_run_deepseek_v41(
     id<MTLBuffer> b_h4_b     = [dev newBufferWithLength:(size_t)max_m * 4u * D * 2u options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_pre_a    = [dev newBufferWithLength:(size_t)max_m * 4u * 4u options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_pre_b    = [dev newBufferWithLength:(size_t)max_m * 4u * 4u options:MTLResourceStorageModeShared];
-    id<MTLBuffer> b_pre_qtr  = [dev newBufferWithLength:(size_t)max_m * 4u * 4u options:MTLResourceStorageModeShared];
-    { float* pq = (float*)[b_pre_qtr contents]; for (size_t i = 0; i < (size_t)max_m * 4u; ++i) pq[i] = 0.25f; }
     id<MTLBuffer> b_post     = [dev newBufferWithLength:(size_t)max_m * 4u * 4u options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_comb     = [dev newBufferWithLength:(size_t)max_m * 16u * 4u options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_mixes    = [dev newBufferWithLength:(size_t)max_m * 24u * 4u options:MTLResourceStorageModeShared];
@@ -9540,7 +9538,8 @@ static int be_metal_run_deepseek_v41(
         id<MTLBuffer> h4_cur = b_h4_a, h4_next = b_h4_b;
         id<MTLBuffer> pre_cur = b_pre_a, pre_next = b_pre_b;
 
-        /* Entry boundary for L0.attn: compute L0.attn (pre, post, comb), then collapse h4_cur with NEW pre_cur! */
+        /* Each sublayer's input is collapsed with the `pre` of the sublayer BEFORE it (delayed `pre_mix`, as in the
+         * released model and the Spark engine); the `pre` a boundary computes is carried to the next one. */
         auto encode_hc_collapse = [&](id<MTLComputeCommandEncoder> e, id<MTLBuffer> h4, id<MTLBuffer> pre_buf, id<MTLBuffer> rms_w, uint32_t rows) {
             struct { uint32_t rows, dim; float eps; uint32_t out_f32; } cp = { rows, D, c.rms_norm_eps, 1u };
             [e setComputePipelineState:ds41.p_hc_final_col];
@@ -9553,14 +9552,25 @@ static int be_metal_run_deepseek_v41(
                                 layers[0].hc_attn_fn, b_coll, b_part, layers[0].hc_attn_sc, layers[0].hc_attn_bs,
                                 b_mixes, pre_next, b_post, b_comb, layers[0].attn_norm_bf, b_norm_bf,
                                 M, D, false, c.hc_sinkhorn_iters, c.rms_norm_eps, c.hc_eps);
-        std::swap(pre_cur, pre_next);
         encode_hc_collapse(enc, h4_cur, pre_cur, layers[0].attn_norm_bf, M);
+        std::swap(pre_cur, pre_next);
 
         const float attn_scale = 1.0f / sqrtf((float)HD);
         for (uint32_t l = 0u; l < L; ++l) {
             Ds41Layer& ly = layers[l];
 
-            /* --- A. Attention Sublayer (b_norm_f32 & b_norm_bf already collapsed with ly.attn pre_cur!) --- */
+            /* Capture DSpark target layer INPUT mean taps (after any n-gram injection, before the layer runs) */
+            if (dspark_h.loaded && dsp_taps_ring &&
+                (l == c.dspark_target_layer_ids[0] || l == c.dspark_target_layer_ids[1] || l == c.dspark_target_layer_ids[2])) {
+                uint32_t tap_idx = (l == c.dspark_target_layer_ids[0]) ? 0u : ((l == c.dspark_target_layer_ids[1]) ? 1u : 2u);
+                uint32_t u4[4] = { M, D, start_pos, tap_idx };
+                [enc setComputePipelineState:ds41.p_capture_tap];
+                [enc setBuffer:h4_cur offset:0 atIndex:0]; [enc setBuffer:dsp_taps_ring offset:0 atIndex:1];
+                [enc setBytes:u4 length:16 atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(D, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            /* --- A. Attention Sublayer (b_norm_f32 & b_norm_bf already collapsed with the carried pre!) --- */
             uint32_t md = M * D;
 
             /* A1. KV Compressor & Indexer projections */
@@ -9822,14 +9832,14 @@ static int be_metal_run_deepseek_v41(
             [enc setBuffer:b_ob_f32 offset:0 atIndex:0]; [enc setBuffer:b_branch offset:0 atIndex:1]; [enc setBytes:&md length:4 atIndex:2];
             [enc dispatchThreads:MTLSizeMake(md, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            /* --- B. Transition Attn -> FFN (2-launch ping-pong Sinkhorn-20 mHC + exact NEW pre collapse!) --- */
+            /* --- B. Transition Attn -> FFN (2-launch ping-pong Sinkhorn-20 mHC + delayed-pre collapse) --- */
             ds41.encode_hc_boundary(enc, h4_cur, b_branch, b_post, b_comb, h4_next, pre_cur,
                                     ly.hc_ffn_fn, b_coll, b_part, ly.hc_ffn_sc, ly.hc_ffn_bs,
                                     b_mixes, pre_next, b_post, b_comb, ly.ffn_norm_bf, b_norm_bf,
                                     M, D, true, c.hc_sinkhorn_iters, c.rms_norm_eps, c.hc_eps);
             std::swap(h4_cur, h4_next);
-            std::swap(pre_cur, pre_next);
             encode_hc_collapse(enc, h4_cur, pre_cur, ly.ffn_norm_bf, M);
+            std::swap(pre_cur, pre_next);
 
             /* --- C. FFN Sublayer (Shared Expert + 384E Top-6 MoE) --- */
 
@@ -9902,8 +9912,8 @@ static int be_metal_run_deepseek_v41(
                                         nly.hc_attn_fn, b_coll, b_part, nly.hc_attn_sc, nly.hc_attn_bs,
                                         b_mixes, pre_next, b_post, b_comb, nly.attn_norm_bf, b_norm_bf,
                                         M, D, false, c.hc_sinkhorn_iters, c.rms_norm_eps, c.hc_eps);
-                std::swap(pre_cur, pre_next);
                 encode_hc_collapse(enc, h4_cur, pre_cur, nly.attn_norm_bf, M);
+                std::swap(pre_cur, pre_next);
             } else {
                 Ds41Layer& nly = layers[l + 1u];
                 ds41.encode_hc_boundary(enc, h4_cur, b_branch, b_post, b_comb, h4_next, pre_cur,
@@ -9911,19 +9921,8 @@ static int be_metal_run_deepseek_v41(
                                         b_mixes, pre_next, b_post, b_comb, nly.attn_norm_bf, b_norm_bf,
                                         M, D, true, c.hc_sinkhorn_iters, c.rms_norm_eps, c.hc_eps);
                 std::swap(h4_cur, h4_next);
-                std::swap(pre_cur, pre_next);
                 encode_hc_collapse(enc, h4_cur, pre_cur, nly.attn_norm_bf, M);
-            }
-
-            /* Capture DSpark target layer mean taps AFTER layers {37, 38, 39} finish */
-            if (dspark_h.loaded && dsp_taps_ring &&
-                (l == c.dspark_target_layer_ids[0] || l == c.dspark_target_layer_ids[1] || l == c.dspark_target_layer_ids[2])) {
-                uint32_t tap_idx = (l == c.dspark_target_layer_ids[0]) ? 0u : ((l == c.dspark_target_layer_ids[1]) ? 1u : 2u);
-                uint32_t u4[4] = { M, D, start_pos, tap_idx };
-                [enc setComputePipelineState:ds41.p_capture_tap];
-                [enc setBuffer:h4_cur offset:0 atIndex:0]; [enc setBuffer:dsp_taps_ring offset:0 atIndex:1];
-                [enc setBytes:u4 length:16 atIndex:2];
-                [enc dispatchThreads:MTLSizeMake(D, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                std::swap(pre_cur, pre_next);
             }
         }
 
@@ -9931,7 +9930,7 @@ static int be_metal_run_deepseek_v41(
         if (compute_logits) {
             struct { uint32_t rows, dim; float eps; uint32_t out_f32; } fp = { M, D, c.rms_norm_eps, 0u };
             [enc setComputePipelineState:ds41.p_hc_final_col];
-            [enc setBuffer:h4_cur offset:0 atIndex:0]; [enc setBuffer:b_pre_qtr offset:0 atIndex:1];
+            [enc setBuffer:h4_cur offset:0 atIndex:0]; [enc setBuffer:pre_cur offset:0 atIndex:1]; /* last ffn's pre */
             [enc setBuffer:final_norm_bf offset:0 atIndex:2]; [enc setBuffer:b_norm_f32 offset:0 atIndex:3];
             [enc setBuffer:b_norm_bf offset:0 atIndex:4]; [enc setBytes:&fp length:sizeof(fp) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -10047,8 +10046,8 @@ static int be_metal_run_deepseek_v41(
                                 dsp_layers[0].hc_attn_fn, b_coll, b_part, dsp_layers[0].hc_attn_sc, dsp_layers[0].hc_attn_bs,
                                 b_mixes, pre_n, b_post, b_comb, dsp_layers[0].attn_norm_bf, b_norm_bf,
                                 blk, D, false, c.hc_sinkhorn_iters, c.rms_norm_eps, c.hc_eps);
-        std::swap(pre_c, pre_n);
         encode_dsp_col(enc, h4_c, pre_c, dsp_layers[0].attn_norm_bf);
+        std::swap(pre_c, pre_n);
         const float attn_scale = 1.0f / sqrtf((float)HD);
         for (uint32_t m = 0u; m < 3u; ++m) {
             auto& dl = dsp_layers[m];
@@ -10105,8 +10104,9 @@ static int be_metal_run_deepseek_v41(
                                     dl.hc_ffn_fn, b_coll, b_part, dl.hc_ffn_sc, dl.hc_ffn_bs,
                                     b_mixes, pre_n, b_post, b_comb, dl.ffn_norm_bf, b_norm_bf,
                                     blk, D, true, c.hc_sinkhorn_iters, c.rms_norm_eps, c.hc_eps);
-            std::swap(h4_c, h4_n); std::swap(pre_c, pre_n);
+            std::swap(h4_c, h4_n);
             encode_dsp_col(enc, h4_c, pre_c, dl.ffn_norm_bf);
+            std::swap(pre_c, pre_n);
             lin.enc_lin(enc, dl.router, b_norm_f32, 0, b_rt_log, 0, blk);
             ds41.encode_router(enc, b_rt_log, dl.router_bias, b_rt_ids, b_rt_w, blk, dspark_h.n_routed_experts, dspark_h.num_experts_per_tok, true, c.routed_scaling_factor);
             bool has_dsp_sh = (dl.sh_w1.w != nil && dl.sh_w2.w != nil && dl.sh_w3.w != nil);
@@ -10134,15 +10134,16 @@ static int be_metal_run_deepseek_v41(
                                         ndl.hc_attn_fn, b_coll, b_part, ndl.hc_attn_sc, ndl.hc_attn_bs,
                                         b_mixes, pre_n, b_post, b_comb, ndl.attn_norm_bf, b_norm_bf,
                                         blk, D, true, c.hc_sinkhorn_iters, c.rms_norm_eps, c.hc_eps);
-                std::swap(h4_c, h4_n); std::swap(pre_c, pre_n);
+                std::swap(h4_c, h4_n);
                 encode_dsp_col(enc, h4_c, pre_c, ndl.attn_norm_bf);
+                std::swap(pre_c, pre_n);
             }
         }
 
         /* Final collapse + mtp.2.norm -> target LM head for slots [1..blk-1] -> Markov-256 greedy chain */
         struct { uint32_t rows, dim; float eps; uint32_t out_f32; } fp = { blk, D, c.rms_norm_eps, 0u };
         [enc setComputePipelineState:ds41.p_hc_final_col];
-        [enc setBuffer:h4_c offset:0 atIndex:0]; [enc setBuffer:b_pre_qtr offset:0 atIndex:1];
+        [enc setBuffer:h4_c offset:0 atIndex:0]; [enc setBuffer:pre_c offset:0 atIndex:1];
         [enc setBuffer:dsp_final_norm_bf offset:0 atIndex:2]; [enc setBuffer:b_norm_f32 offset:0 atIndex:3];
         [enc setBuffer:b_norm_bf offset:0 atIndex:4]; [enc setBytes:&fp length:sizeof(fp) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(blk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];

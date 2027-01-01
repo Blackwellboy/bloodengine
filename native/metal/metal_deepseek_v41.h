@@ -4078,6 +4078,7 @@ kernel void be_ds41_capture_mean_tap(
 {
     uint d = gid.x, m = gid.y;
     if (d >= p.y || m >= p.x) return;
+    if (m + 128u < p.x) return; /* only the newest 128 rows: older ones share their slot */
     ulong hb = ulong(m) * 4ul * p.y + d;
     float mean = 0.25f * (float(h4[hb + 0ul * p.y]) + float(h4[hb + 1ul * p.y])
                         + float(h4[hb + 2ul * p.y]) + float(h4[hb + 3ul * p.y]));
