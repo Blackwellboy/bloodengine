@@ -1805,16 +1805,123 @@ static std::vector<uint32_t> fast_tdt_decode_blas(const BeParakeetTdtDecoder& td
 
 struct AudioWindowSpan { size_t offset; size_t count; };
 
-static std::vector<AudioWindowSpan> be_plan_audio_windows(size_t total_samples, size_t threshold_samples, size_t window_samples) {
+static std::vector<AudioWindowSpan> be_plan_audio_windows(
+    size_t total_samples, size_t threshold_samples, size_t window_samples, size_t stride_samples = 0u)
+{
     std::vector<AudioWindowSpan> spans;
     if (total_samples == 0u || total_samples <= threshold_samples || window_samples == 0u) {
         spans.push_back({ 0u, total_samples });
         return spans;
     }
-    for (size_t off = 0u; off < total_samples; off += window_samples) {
-        spans.push_back({ off, std::min(window_samples, total_samples - off) });
+    size_t stride = (stride_samples > 0u && stride_samples <= window_samples) ? stride_samples : window_samples;
+    for (size_t off = 0u; off < total_samples; off += stride) {
+        size_t cnt = std::min(window_samples, total_samples - off);
+        spans.push_back({ off, cnt });
+        if (off + cnt >= total_samples) break;
     }
     return spans;
+}
+
+static std::string normalize_overlap_word(const std::string& w) {
+    std::string out;
+    out.reserve(w.size());
+    for (unsigned char c : w) {
+        if (c >= 'A' && c <= 'Z') out.push_back((char)(c - 'A' + 'a'));
+        else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 0x80u) out.push_back((char)c);
+    }
+    return out;
+}
+
+static std::string dedup_overlap_words(const std::string& prev, const std::string& next, size_t max_overlap_words = 12u) {
+    auto split_ws = [](const std::string& s) {
+        std::vector<std::string> toks;
+        size_t i = 0u;
+        while (i < s.size()) {
+            while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
+            if (i >= s.size()) break;
+            size_t j = i;
+            while (j < s.size() && s[j] != ' ' && s[j] != '\t' && s[j] != '\r' && s[j] != '\n') ++j;
+            toks.push_back(s.substr(i, j - i));
+            i = j;
+        }
+        return toks;
+    };
+    auto join_ws = [](const std::vector<std::string>& a, size_t a_end,
+                      const std::vector<std::string>& b, size_t b_start) {
+        std::string out;
+        for (size_t i = 0u; i < a_end; ++i) {
+            if (!out.empty()) out.push_back(' ');
+            out += a[i];
+        }
+        for (size_t i = b_start; i < b.size(); ++i) {
+            if (!out.empty()) out.push_back(' ');
+            out += b[i];
+        }
+        return out;
+    };
+
+    auto pw = split_ws(prev);
+    auto nw = split_ws(next);
+    if (pw.empty()) return join_ws(nw, nw.size(), {}, 0u);
+    if (nw.empty()) return join_ws(pw, pw.size(), {}, 0u);
+
+    std::vector<std::string> pn(pw.size()), nn(nw.size());
+    for (size_t i = 0u; i < pw.size(); ++i) pn[i] = normalize_overlap_word(pw[i]);
+    for (size_t i = 0u; i < nw.size(); ++i) nn[i] = normalize_overlap_word(nw[i]);
+
+    const size_t max_k = std::min({ pw.size(), nw.size(), max_overlap_words });
+    /* Tier 1: Exact case/punctuation-insensitive suffix(prev) == prefix(next), longest first */
+    for (size_t k = max_k; k >= 1u; --k) {
+        bool match = true;
+        for (size_t i = 0u; i < k; ++i) {
+            const std::string& a = pn[pw.size() - k + i];
+            const std::string& b = nn[i];
+            if (a.empty() || a != b) { match = false; break; }
+        }
+        if (match) return join_ws(pw, pw.size(), nw, k);
+    }
+    /* Tier 2: Recover 1 truncated trailing word at end of prev (k >= 2 overlap immediately before it) */
+    if (pw.size() >= 3u && nw.size() >= 2u) {
+        const size_t max_k2 = std::min({ pw.size() - 1u, nw.size(), max_overlap_words });
+        for (size_t k = max_k2; k >= 2u; --k) {
+            bool match = true;
+            for (size_t i = 0u; i < k; ++i) {
+                const std::string& a = pn[pw.size() - 1u - k + i];
+                const std::string& b = nn[i];
+                if (a.empty() || a != b) { match = false; break; }
+            }
+            if (match) return join_ws(pw, pw.size() - 1u, nw, k);
+        }
+    }
+    /* Tier 3: Recover 1 truncated leading word at start of next (k >= 2 overlap immediately after it) */
+    if (pw.size() >= 2u && nw.size() >= 3u) {
+        const size_t max_k3 = std::min({ pw.size(), nw.size() - 1u, max_overlap_words });
+        for (size_t k = max_k3; k >= 2u; --k) {
+            bool match = true;
+            for (size_t i = 0u; i < k; ++i) {
+                const std::string& a = pn[pw.size() - k + i];
+                const std::string& b = nn[1u + i];
+                if (a.empty() || a != b) { match = false; break; }
+            }
+            if (match) return join_ws(pw, pw.size(), nw, 1u + k);
+        }
+    }
+    return join_ws(pw, pw.size(), nw, 0u);
+}
+
+static void append_dedup_tokens(std::vector<uint32_t>& dst, const std::vector<uint32_t>& src, size_t max_ov = 32u) {
+    if (src.empty()) return;
+    if (dst.empty()) { dst.insert(dst.end(), src.begin(), src.end()); return; }
+    size_t max_k = std::min({ dst.size(), src.size(), max_ov });
+    size_t skip = 0u;
+    for (size_t k = max_k; k >= 1u; --k) {
+        bool eq = true;
+        for (size_t i = 0u; i < k; ++i) {
+            if (dst[dst.size() - k + i] != src[i]) { eq = false; break; }
+        }
+        if (eq) { skip = k; break; }
+    }
+    dst.insert(dst.end(), src.begin() + (ptrdiff_t)skip, src.end());
 }
 
 static uint32_t be_moonshine_max_dec(double audio_sec) {
@@ -2338,10 +2445,11 @@ static int run_whisper(MtlAudioCtx& ctx, const std::string& model_dir, const std
     id<MTLBuffer> b_dff = [ctx.dev newBufferWithLength:FF_dec * 4 options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_log = [ctx.dev newBufferWithLength:V * 4 options:MTLResourceStorageModeShared];
 
-    /* Loop across 30s (480,000-sample) windows for audio > 30s (bit-identical single pass for <= 30s!) */
-    auto wins = be_plan_audio_windows(wav.pcm.size(), 480000u, 480000u);
+    /* Overlapped 30.0s window / 28.0s stride (2.0s overlap) for audio > 30s (bit-identical single pass for <= 30s!) */
+    auto wins = be_plan_audio_windows(wav.pcm.size(), 480000u, 480000u, 448000u);
     double mel_ms = 0.0, enc_ms = 0.0, dec_ms = 0.0;
     std::vector<uint32_t> gen_toks;
+    std::string text;
     std::vector<float> mel;
 
     for (size_t wi = 0u; wi < wins.size(); ++wi) {
@@ -2423,11 +2531,16 @@ static int run_whisper(MtlAudioCtx& ctx, const std::string& model_dir, const std
                 }
             }
             dec_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
-            gen_toks.insert(gen_toks.end(), win_toks.begin(), win_toks.end());
+            if (wins.size() == 1u) {
+                gen_toks = std::move(win_toks);
+                text = gpt2_bpe_decode(id2tok, gen_toks);
+            } else {
+                append_dedup_tokens(gen_toks, win_toks);
+                text = dedup_overlap_words(text, gpt2_bpe_decode(id2tok, win_toks), 12u);
+            }
         }
     }
     double tot_ms = mel_ms + enc_ms + dec_ms;
-    std::string text = gpt2_bpe_decode(id2tok, gen_toks);
 
     printf("METAL_WHISPER device=%s nax=%d q=%s d=%u mels=%u L=%u+%u wt=%.2fGB load=%.1fms audio=%.2fs mel=%.2fms enc=%.2fms dec=%.2fms total=%.2fms rtfx=%.1fx toks=%zu\n",
            [[ctx.dev name] UTF8String], ctx.has_nax ? 1 : 0, audio_quant_name(ctx.qmode), D, n_mels, L_enc, L_dec,
@@ -2532,100 +2645,37 @@ static int run_moonshine(MtlAudioCtx& ctx, const std::string& model_dir, const s
     if (!be_audio_load_wav_16k_multich(wav_path, wav)) { fprintf(stderr, "Moonshine: failed loading WAV\n"); return 1; }
     if (wav.pcm.size() < 895u) wav.pcm.resize(895u, 0.0f);
     double audio_sec = (double)wav.pcm.size() / 16000.0;
-    uint32_t N_pcm = (uint32_t)wav.pcm.size();
-    uint32_t T1 = (N_pcm - 127u) / 64u + 1u;
-    uint32_t T2 = (T1 - 7u) / 3u + 1u;
-    uint32_t T3 = (T2 - 3u) / 2u + 1u;
 
-    id<MTLBuffer> b_pcm  = [ctx.dev newBufferWithBytes:wav.pcm.data() length:(size_t)N_pcm * 4 options:MTLResourceStorageModeShared];
-    size_t max_col = std::max<size_t>({ (size_t)T1 * 127u, (size_t)T2 * D * 7u, (size_t)T3 * 2u * D * 3u });
+    /* Overlapped 30.0s window / 28.0s stride (2.0s overlap) for audio > 30s (prevents >30s decoder repetition loop!) */
+    auto wins = be_plan_audio_windows(wav.pcm.size(), 480000u, 480000u, 448000u);
+    uint32_t max_N_pcm = 895u;
+    for (const auto& w : wins) max_N_pcm = std::max<uint32_t>(max_N_pcm, (uint32_t)w.count);
+    uint32_t max_T1 = (max_N_pcm - 127u) / 64u + 1u;
+    uint32_t max_T2 = (max_T1 - 7u) / 3u + 1u;
+    uint32_t max_T3 = (max_T2 - 3u) / 2u + 1u;
+    uint32_t max_dec_cap = be_moonshine_max_dec((double)max_N_pcm / 16000.0);
+
+    id<MTLBuffer> b_pcm  = [ctx.dev newBufferWithLength:(size_t)max_N_pcm * 4 options:MTLResourceStorageModeShared];
+    size_t max_col = std::max<size_t>({ (size_t)max_T1 * 127u, (size_t)max_T2 * D * 7u, (size_t)max_T3 * 2u * D * 3u });
     id<MTLBuffer> b_col  = [ctx.dev newBufferWithLength:max_col * 4 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> b_c1   = [ctx.dev newBufferWithLength:(size_t)T1 * D * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_c1   = [ctx.dev newBufferWithLength:(size_t)max_T1 * D * 4 options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_gnst = [ctx.dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> b_c2   = [ctx.dev newBufferWithLength:(size_t)T2 * 2u * D * 4 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> b_enc  = [ctx.dev newBufferWithLength:(size_t)T3 * D * 4 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> b_en   = [ctx.dev newBufferWithLength:(size_t)T3 * D * 4 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> b_eq   = [ctx.dev newBufferWithLength:(size_t)T3 * D * 4 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> b_ek   = [ctx.dev newBufferWithLength:(size_t)T3 * D * 4 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> b_ev   = [ctx.dev newBufferWithLength:(size_t)T3 * D * 4 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> b_eatt = [ctx.dev newBufferWithLength:(size_t)T3 * D * 4 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> b_eff  = [ctx.dev newBufferWithLength:(size_t)T3 * FF * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_c2   = [ctx.dev newBufferWithLength:(size_t)max_T2 * 2u * D * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_enc  = [ctx.dev newBufferWithLength:(size_t)max_T3 * D * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_en   = [ctx.dev newBufferWithLength:(size_t)max_T3 * D * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_eq   = [ctx.dev newBufferWithLength:(size_t)max_T3 * D * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_ek   = [ctx.dev newBufferWithLength:(size_t)max_T3 * D * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_ev   = [ctx.dev newBufferWithLength:(size_t)max_T3 * D * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_eatt = [ctx.dev newBufferWithLength:(size_t)max_T3 * D * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_eff  = [ctx.dev newBufferWithLength:(size_t)max_T3 * FF * 4 options:MTLResourceStorageModeShared];
 
-    uint32_t max_dec = be_moonshine_max_dec(audio_sec);
     std::vector<id<MTLBuffer>> cross_k(L_dec), cross_v(L_dec), self_k(L_dec), self_v(L_dec);
     for (uint32_t i = 0; i < L_dec; ++i) {
-        cross_k[i] = [ctx.dev newBufferWithLength:(size_t)T3 * D * 4 options:MTLResourceStorageModeShared];
-        cross_v[i] = [ctx.dev newBufferWithLength:(size_t)T3 * D * 4 options:MTLResourceStorageModeShared];
-        self_k[i]  = [ctx.dev newBufferWithLength:(size_t)max_dec * D * 4 options:MTLResourceStorageModeShared];
-        self_v[i]  = [ctx.dev newBufferWithLength:(size_t)max_dec * D * 4 options:MTLResourceStorageModeShared];
+        cross_k[i] = [ctx.dev newBufferWithLength:(size_t)max_T3 * D * 4 options:MTLResourceStorageModeShared];
+        cross_v[i] = [ctx.dev newBufferWithLength:(size_t)max_T3 * D * 4 options:MTLResourceStorageModeShared];
+        self_k[i]  = [ctx.dev newBufferWithLength:(size_t)max_dec_cap * D * 4 options:MTLResourceStorageModeShared];
+        self_v[i]  = [ctx.dev newBufferWithLength:(size_t)max_dec_cap * D * 4 options:MTLResourceStorageModeShared];
     }
-
-    auto run_enc = [&]() {
-        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        /* 100% GPU 3-Stage Raw-PCM Stem: conv1+tanh -> GroupNorm(1,D) -> conv2+GELU -> conv3+GELU */
-        struct { uint32_t ti, ci, to, K, s, pad; } c1p = { N_pcm, 1u, T1, 127u, 64u, 0u };
-        [enc setComputePipelineState:ctx.p_im2c1d];
-        [enc setBuffer:b_pcm offset:0 atIndex:0]; [enc setBuffer:b_col offset:0 atIndex:1]; [enc setBytes:&c1p length:sizeof(c1p) atIndex:2];
-        [enc dispatchThreads:MTLSizeMake(T1 * 127u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        ctx.enc_lin(enc, conv1, b_col, 0, b_c1, 0, T1, 3u /* tanh */, 0.0f);
-
-        struct { uint32_t T, D; float eps; } gnp = { T1, D, 1e-5f };
-        [enc setComputePipelineState:ctx.p_gn1_st];
-        [enc setBuffer:b_c1 offset:0 atIndex:0]; [enc setBuffer:b_gnst offset:0 atIndex:1]; [enc setBytes:&gnp length:sizeof(gnp) atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc setComputePipelineState:ctx.p_gn1_ap];
-        [enc setBuffer:b_c1 offset:0 atIndex:0]; [enc setBuffer:b_gnst offset:0 atIndex:1];
-        [enc setBuffer:gnw offset:0 atIndex:2]; [enc setBuffer:gnb offset:0 atIndex:3]; [enc setBytes:&gnp length:sizeof(gnp) atIndex:4];
-        [enc dispatchThreads:MTLSizeMake(T1 * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-        struct { uint32_t ti, ci, to, K, s, pad; } c2p = { T1, D, T2, 7u, 3u, 0u };
-        [enc setComputePipelineState:ctx.p_im2c1d];
-        [enc setBuffer:b_c1 offset:0 atIndex:0]; [enc setBuffer:b_col offset:0 atIndex:1]; [enc setBytes:&c2p length:sizeof(c2p) atIndex:2];
-        [enc dispatchThreads:MTLSizeMake(T2 * D * 7u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        ctx.enc_lin(enc, conv2, b_col, 0, b_c2, 0, T2, 2u /* GELU */, 0.0f);
-
-        struct { uint32_t ti, ci, to, K, s, pad; } c3p = { T2, 2u * D, T3, 3u, 2u, 0u };
-        [enc setComputePipelineState:ctx.p_im2c1d];
-        [enc setBuffer:b_c2 offset:0 atIndex:0]; [enc setBuffer:b_col offset:0 atIndex:1]; [enc setBytes:&c3p length:sizeof(c3p) atIndex:2];
-        [enc dispatchThreads:MTLSizeMake(T3 * 2u * D * 3u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        ctx.enc_lin(enc, conv3, b_col, 0, b_enc, 0, T3, 2u /* GELU */, 0.0f);
-
-        for (uint32_t i = 0; i < L_enc; ++i) {
-            ctx.enc_ln(enc, b_enc, el[i].ln1w, el[i].ln1b, b_en, T3, D);
-            ctx.enc_lin(enc, el[i].q, b_en, 0, b_eq, 0, T3);
-            ctx.enc_lin(enc, el[i].k, b_en, 0, b_ek, 0, T3);
-            ctx.enc_lin(enc, el[i].v, b_en, 0, b_ev, 0, T3);
-            struct { uint32_t T, H, Hd, rd, off; float th; } rp = { T3, H, Hd, rot_d, 0u, theta };
-            [enc setComputePipelineState:ctx.p_rope];
-            [enc setBuffer:b_eq offset:0 atIndex:0]; [enc setBytes:&rp length:sizeof(rp) atIndex:1];
-            [enc dispatchThreads:MTLSizeMake(rot_d >> 1u, H, T3) threadsPerThreadgroup:MTLSizeMake(16, 4, 1)];
-            [enc setBuffer:b_ek offset:0 atIndex:0]; [enc setBytes:&rp length:sizeof(rp) atIndex:1];
-            [enc dispatchThreads:MTLSizeMake(rot_d >> 1u, H, T3) threadsPerThreadgroup:MTLSizeMake(16, 4, 1)];
-
-            struct { uint32_t Sq, Sk, Hq, Hkv, Hd; float sc; uint32_t cm, qoff; } sp = { T3, T3, H, H, Hd, 1.0f / sqrtf((float)Hd), 0u, 0u };
-            [enc setComputePipelineState:ctx.p_sdpa];
-            [enc setBuffer:b_eq offset:0 atIndex:0]; [enc setBuffer:b_ek offset:0 atIndex:1];
-            [enc setBuffer:b_ev offset:0 atIndex:2]; [enc setBuffer:b_eatt offset:0 atIndex:3]; [enc setBytes:&sp length:sizeof(sp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(H, T3, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            ctx.enc_lin(enc, el[i].o, b_eatt, 0, b_enc, 0, T3, 0u, 1.0f);
-
-            ctx.enc_ln(enc, b_enc, el[i].ln2w, el[i].ln2b, b_en, T3, D);
-            ctx.enc_lin(enc, el[i].fc1, b_en,  0, b_eff, 0, T3, 2u, 0.0f);
-            ctx.enc_lin(enc, el[i].fc2, b_eff, 0, b_enc, 0, T3, 0u, 1.0f);
-        }
-        ctx.enc_ln(enc, b_enc, enc_lnw, enc_lnb, b_en, T3, D);
-        for (uint32_t i = 0; i < L_dec; ++i) {
-            ctx.enc_lin(enc, dl[i].ck, b_en, 0, cross_k[i], 0, T3);
-            ctx.enc_lin(enc, dl[i].cv, b_en, 0, cross_v[i], 0, T3);
-        }
-        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-    };
-
-    if (profile_ms) run_enc();
-    auto t_enc0 = std::chrono::steady_clock::now();
-    run_enc();
-    double enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enc0).count();
 
     id<MTLBuffer> b_dx   = [ctx.dev newBufferWithLength:D * 4 options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_dn   = [ctx.dev newBufferWithLength:D * 4 options:MTLResourceStorageModeShared];
@@ -2635,84 +2685,180 @@ static int run_moonshine(MtlAudioCtx& ctx, const std::string& model_dir, const s
     id<MTLBuffer> b_dff  = [ctx.dev newBufferWithLength:FF * 4 options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_log  = [ctx.dev newBufferWithLength:V * 4 options:MTLResourceStorageModeShared];
 
-    auto t_dec0 = std::chrono::steady_clock::now();
-    std::vector<uint32_t> gen_toks;
-    uint32_t cur_tok = bos;
-    for (uint32_t pos = 0; pos < max_dec; ++pos) {
-        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        struct { uint32_t tok, pos, D, hp; float sc; } ep = { cur_tok, pos, D, 0u, 1.0f };
-        [enc setComputePipelineState:ctx.p_embp];
-        [enc setBuffer:emb_l.w_f16 offset:0 atIndex:0]; [enc setBuffer:ctx.dummy offset:0 atIndex:1];
-        [enc setBuffer:b_dx offset:0 atIndex:2]; [enc setBytes:&ep length:sizeof(ep) atIndex:3];
-        [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-        size_t kv_off = (size_t)pos * D * 4;
-        for (uint32_t i = 0; i < L_dec; ++i) {
-            ctx.enc_ln(enc, b_dx, dl[i].ln1w, dl[i].ln1b, b_dn, 1u, D);
-            ctx.enc_lin(enc, dl[i].sq, b_dn, 0, b_dq, 0, 1u);
-            ctx.enc_lin(enc, dl[i].sk, b_dn, 0, self_k[i], kv_off, 1u);
-            ctx.enc_lin(enc, dl[i].sv, b_dn, 0, self_v[i], kv_off, 1u);
-            struct { uint32_t T, H, Hd, rd, off; float th; } rp = { 1u, H, Hd, rot_d, pos, theta };
-            [enc setComputePipelineState:ctx.p_rope];
-            [enc setBuffer:b_dq offset:0 atIndex:0]; [enc setBytes:&rp length:sizeof(rp) atIndex:1];
-            [enc dispatchThreads:MTLSizeMake(rot_d >> 1u, H, 1) threadsPerThreadgroup:MTLSizeMake(16, 4, 1)];
-            [enc setBuffer:self_k[i] offset:kv_off atIndex:0]; [enc setBytes:&rp length:sizeof(rp) atIndex:1];
-            [enc dispatchThreads:MTLSizeMake(rot_d >> 1u, H, 1) threadsPerThreadgroup:MTLSizeMake(16, 4, 1)];
-
-            struct { uint32_t Sq, Sk, Hq, Hkv, Hd; float sc; uint32_t cm, qoff; } sp1 = { 1u, pos + 1u, H, H, Hd, 1.0f / sqrtf((float)Hd), 0u, 0u };
-            [enc setComputePipelineState:ctx.p_sdpa];
-            [enc setBuffer:b_dq offset:0 atIndex:0]; [enc setBuffer:self_k[i] offset:0 atIndex:1];
-            [enc setBuffer:self_v[i] offset:0 atIndex:2]; [enc setBuffer:b_da offset:0 atIndex:3]; [enc setBytes:&sp1 length:sizeof(sp1) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            ctx.enc_lin(enc, dl[i].so, b_da, 0, b_dx, 0, 1u, 0u, 1.0f);
-
-            ctx.enc_ln(enc, b_dx, dl[i].ln2w, dl[i].ln2b, b_dn, 1u, D);
-            ctx.enc_lin(enc, dl[i].cq, b_dn, 0, b_dq, 0, 1u);
-            struct { uint32_t Sq, Sk, Hq, Hkv, Hd; float sc; uint32_t cm, qoff; } sp2 = { 1u, T3, H, H, Hd, 1.0f / sqrtf((float)Hd), 0u, 0u };
-            [enc setComputePipelineState:((T3 >= 64u && ctx.p_sdpa_dec) ? ctx.p_sdpa_dec : ctx.p_sdpa)];
-            [enc setBuffer:b_dq offset:0 atIndex:0]; [enc setBuffer:cross_k[i] offset:0 atIndex:1];
-            [enc setBuffer:cross_v[i] offset:0 atIndex:2]; [enc setBuffer:b_da offset:0 atIndex:3]; [enc setBytes:&sp2 length:sizeof(sp2) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake((T3 >= 64u && ctx.p_sdpa_dec) ? 256 : 32, 1, 1)];
-            ctx.enc_lin(enc, dl[i].co, b_da, 0, b_dx, 0, 1u, 0u, 1.0f);
-
-            ctx.enc_ln(enc, b_dx, dl[i].ln3w, dl[i].ln3b, b_dn, 1u, D);
-            ctx.enc_lin(enc, dl[i].fc1, b_dn, 0, b_dff2, 0, 1u);
-            struct { uint32_t M, I; } swp = { 1u, FF };
-            [enc setComputePipelineState:ctx.p_swiglu];
-            [enc setBuffer:b_dff2 offset:0 atIndex:0]; [enc setBuffer:b_dff offset:0 atIndex:1]; [enc setBytes:&swp length:sizeof(swp) atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(FF, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            ctx.enc_lin(enc, dl[i].fc2, b_dff, 0, b_dx, 0, 1u, 0u, 1.0f);
+    auto decode_sp_tokens = [&](const std::vector<uint32_t>& toks) -> std::string {
+        std::string out;
+        const std::string sp = "\xE2\x96\x81";
+        for (uint32_t id : toks) {
+            auto it = id2tok.find(id);
+            if (it == id2tok.end()) continue;
+            std::string p = it->second;
+            size_t q = 0;
+            while ((q = p.find(sp, q)) != std::string::npos) { p.replace(q, sp.size(), " "); q += 1; }
+            out += p;
         }
-        ctx.enc_ln(enc, b_dx, dec_lnw, dec_lnb, b_dn, 1u, D);
-        ctx.enc_lin(enc, out_l, b_dn, 0, b_log, 0, 1u);
-        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        size_t f = out.find_first_not_of(' ');
+        return (f != std::string::npos) ? out.substr(f) : std::string();
+    };
 
-        const float* lg = (const float*)[b_log contents];
-        uint32_t best = 0; float bv = -1e30f;
-        for (uint32_t v = 0; v < V; ++v) if (lg[v] > bv) { bv = lg[v]; best = v; }
-        if (best == eos) break;
-        gen_toks.push_back(best);
-        cur_tok = best;
+    double enc_ms = 0.0, dec_ms = 0.0;
+    uint32_t total_T3 = 0u;
+    std::vector<uint32_t> gen_toks;
+    std::string text;
+
+    for (size_t wi = 0u; wi < wins.size(); ++wi) {
+        @autoreleasepool {
+            std::vector<float> sub_pcm(wav.pcm.begin() + wins[wi].offset,
+                                       wav.pcm.begin() + wins[wi].offset + wins[wi].count);
+            if (sub_pcm.size() < 895u) sub_pcm.resize(895u, 0.0f);
+            uint32_t N_pcm = (uint32_t)sub_pcm.size();
+            uint32_t T1 = (N_pcm - 127u) / 64u + 1u;
+            uint32_t T2 = (T1 - 7u) / 3u + 1u;
+            uint32_t T3 = (T2 - 3u) / 2u + 1u;
+            uint32_t max_dec = std::min(max_dec_cap, be_moonshine_max_dec((double)N_pcm / 16000.0));
+            total_T3 += T3;
+            memcpy([b_pcm contents], sub_pcm.data(), (size_t)N_pcm * 4u);
+
+            auto run_enc = [&]() {
+                id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                /* 100% GPU 3-Stage Raw-PCM Stem: conv1+tanh -> GroupNorm(1,D) -> conv2+GELU -> conv3+GELU */
+                struct { uint32_t ti, ci, to, K, s, pad; } c1p = { N_pcm, 1u, T1, 127u, 64u, 0u };
+                [enc setComputePipelineState:ctx.p_im2c1d];
+                [enc setBuffer:b_pcm offset:0 atIndex:0]; [enc setBuffer:b_col offset:0 atIndex:1]; [enc setBytes:&c1p length:sizeof(c1p) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(T1 * 127u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                ctx.enc_lin(enc, conv1, b_col, 0, b_c1, 0, T1, 3u /* tanh */, 0.0f);
+
+                struct { uint32_t T, D; float eps; } gnp = { T1, D, 1e-5f };
+                [enc setComputePipelineState:ctx.p_gn1_st];
+                [enc setBuffer:b_c1 offset:0 atIndex:0]; [enc setBuffer:b_gnst offset:0 atIndex:1]; [enc setBytes:&gnp length:sizeof(gnp) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:ctx.p_gn1_ap];
+                [enc setBuffer:b_c1 offset:0 atIndex:0]; [enc setBuffer:b_gnst offset:0 atIndex:1];
+                [enc setBuffer:gnw offset:0 atIndex:2]; [enc setBuffer:gnb offset:0 atIndex:3]; [enc setBytes:&gnp length:sizeof(gnp) atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(T1 * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                struct { uint32_t ti, ci, to, K, s, pad; } c2p = { T1, D, T2, 7u, 3u, 0u };
+                [enc setComputePipelineState:ctx.p_im2c1d];
+                [enc setBuffer:b_c1 offset:0 atIndex:0]; [enc setBuffer:b_col offset:0 atIndex:1]; [enc setBytes:&c2p length:sizeof(c2p) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(T2 * D * 7u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                ctx.enc_lin(enc, conv2, b_col, 0, b_c2, 0, T2, 2u /* GELU */, 0.0f);
+
+                struct { uint32_t ti, ci, to, K, s, pad; } c3p = { T2, 2u * D, T3, 3u, 2u, 0u };
+                [enc setComputePipelineState:ctx.p_im2c1d];
+                [enc setBuffer:b_c2 offset:0 atIndex:0]; [enc setBuffer:b_col offset:0 atIndex:1]; [enc setBytes:&c3p length:sizeof(c3p) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(T3 * 2u * D * 3u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                ctx.enc_lin(enc, conv3, b_col, 0, b_enc, 0, T3, 2u /* GELU */, 0.0f);
+
+                for (uint32_t i = 0; i < L_enc; ++i) {
+                    ctx.enc_ln(enc, b_enc, el[i].ln1w, el[i].ln1b, b_en, T3, D);
+                    ctx.enc_lin(enc, el[i].q, b_en, 0, b_eq, 0, T3);
+                    ctx.enc_lin(enc, el[i].k, b_en, 0, b_ek, 0, T3);
+                    ctx.enc_lin(enc, el[i].v, b_en, 0, b_ev, 0, T3);
+                    struct { uint32_t T, H, Hd, rd, off; float th; } rp = { T3, H, Hd, rot_d, 0u, theta };
+                    [enc setComputePipelineState:ctx.p_rope];
+                    [enc setBuffer:b_eq offset:0 atIndex:0]; [enc setBytes:&rp length:sizeof(rp) atIndex:1];
+                    [enc dispatchThreads:MTLSizeMake(rot_d >> 1u, H, T3) threadsPerThreadgroup:MTLSizeMake(16, 4, 1)];
+                    [enc setBuffer:b_ek offset:0 atIndex:0]; [enc setBytes:&rp length:sizeof(rp) atIndex:1];
+                    [enc dispatchThreads:MTLSizeMake(rot_d >> 1u, H, T3) threadsPerThreadgroup:MTLSizeMake(16, 4, 1)];
+
+                    struct { uint32_t Sq, Sk, Hq, Hkv, Hd; float sc; uint32_t cm, qoff; } sp = { T3, T3, H, H, Hd, 1.0f / sqrtf((float)Hd), 0u, 0u };
+                    [enc setComputePipelineState:ctx.p_sdpa];
+                    [enc setBuffer:b_eq offset:0 atIndex:0]; [enc setBuffer:b_ek offset:0 atIndex:1];
+                    [enc setBuffer:b_ev offset:0 atIndex:2]; [enc setBuffer:b_eatt offset:0 atIndex:3]; [enc setBytes:&sp length:sizeof(sp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(H, T3, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    ctx.enc_lin(enc, el[i].o, b_eatt, 0, b_enc, 0, T3, 0u, 1.0f);
+
+                    ctx.enc_ln(enc, b_enc, el[i].ln2w, el[i].ln2b, b_en, T3, D);
+                    ctx.enc_lin(enc, el[i].fc1, b_en,  0, b_eff, 0, T3, 2u, 0.0f);
+                    ctx.enc_lin(enc, el[i].fc2, b_eff, 0, b_enc, 0, T3, 0u, 1.0f);
+                }
+                ctx.enc_ln(enc, b_enc, enc_lnw, enc_lnb, b_en, T3, D);
+                for (uint32_t i = 0; i < L_dec; ++i) {
+                    ctx.enc_lin(enc, dl[i].ck, b_en, 0, cross_k[i], 0, T3);
+                    ctx.enc_lin(enc, dl[i].cv, b_en, 0, cross_v[i], 0, T3);
+                }
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            };
+
+            if (profile_ms && wi == 0u) run_enc();
+            auto t_enc0 = std::chrono::steady_clock::now();
+            run_enc();
+            enc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enc0).count();
+
+            auto t_dec0 = std::chrono::steady_clock::now();
+            std::vector<uint32_t> win_toks;
+            uint32_t cur_tok = bos;
+            for (uint32_t pos = 0; pos < max_dec; ++pos) {
+                id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                struct { uint32_t tok, pos, D, hp; float sc; } ep = { cur_tok, pos, D, 0u, 1.0f };
+                [enc setComputePipelineState:ctx.p_embp];
+                [enc setBuffer:emb_l.w_f16 offset:0 atIndex:0]; [enc setBuffer:ctx.dummy offset:0 atIndex:1];
+                [enc setBuffer:b_dx offset:0 atIndex:2]; [enc setBytes:&ep length:sizeof(ep) atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                size_t kv_off = (size_t)pos * D * 4;
+                for (uint32_t i = 0; i < L_dec; ++i) {
+                    ctx.enc_ln(enc, b_dx, dl[i].ln1w, dl[i].ln1b, b_dn, 1u, D);
+                    ctx.enc_lin(enc, dl[i].sq, b_dn, 0, b_dq, 0, 1u);
+                    ctx.enc_lin(enc, dl[i].sk, b_dn, 0, self_k[i], kv_off, 1u);
+                    ctx.enc_lin(enc, dl[i].sv, b_dn, 0, self_v[i], kv_off, 1u);
+                    struct { uint32_t T, H, Hd, rd, off; float th; } rp = { 1u, H, Hd, rot_d, pos, theta };
+                    [enc setComputePipelineState:ctx.p_rope];
+                    [enc setBuffer:b_dq offset:0 atIndex:0]; [enc setBytes:&rp length:sizeof(rp) atIndex:1];
+                    [enc dispatchThreads:MTLSizeMake(rot_d >> 1u, H, 1) threadsPerThreadgroup:MTLSizeMake(16, 4, 1)];
+                    [enc setBuffer:self_k[i] offset:kv_off atIndex:0]; [enc setBytes:&rp length:sizeof(rp) atIndex:1];
+                    [enc dispatchThreads:MTLSizeMake(rot_d >> 1u, H, 1) threadsPerThreadgroup:MTLSizeMake(16, 4, 1)];
+
+                    struct { uint32_t Sq, Sk, Hq, Hkv, Hd; float sc; uint32_t cm, qoff; } sp1 = { 1u, pos + 1u, H, H, Hd, 1.0f / sqrtf((float)Hd), 0u, 0u };
+                    [enc setComputePipelineState:ctx.p_sdpa];
+                    [enc setBuffer:b_dq offset:0 atIndex:0]; [enc setBuffer:self_k[i] offset:0 atIndex:1];
+                    [enc setBuffer:self_v[i] offset:0 atIndex:2]; [enc setBuffer:b_da offset:0 atIndex:3]; [enc setBytes:&sp1 length:sizeof(sp1) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    ctx.enc_lin(enc, dl[i].so, b_da, 0, b_dx, 0, 1u, 0u, 1.0f);
+
+                    ctx.enc_ln(enc, b_dx, dl[i].ln2w, dl[i].ln2b, b_dn, 1u, D);
+                    ctx.enc_lin(enc, dl[i].cq, b_dn, 0, b_dq, 0, 1u);
+                    struct { uint32_t Sq, Sk, Hq, Hkv, Hd; float sc; uint32_t cm, qoff; } sp2 = { 1u, T3, H, H, Hd, 1.0f / sqrtf((float)Hd), 0u, 0u };
+                    [enc setComputePipelineState:((T3 >= 64u && ctx.p_sdpa_dec) ? ctx.p_sdpa_dec : ctx.p_sdpa)];
+                    [enc setBuffer:b_dq offset:0 atIndex:0]; [enc setBuffer:cross_k[i] offset:0 atIndex:1];
+                    [enc setBuffer:cross_v[i] offset:0 atIndex:2]; [enc setBuffer:b_da offset:0 atIndex:3]; [enc setBytes:&sp2 length:sizeof(sp2) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake((T3 >= 64u && ctx.p_sdpa_dec) ? 256 : 32, 1, 1)];
+                    ctx.enc_lin(enc, dl[i].co, b_da, 0, b_dx, 0, 1u, 0u, 1.0f);
+
+                    ctx.enc_ln(enc, b_dx, dl[i].ln3w, dl[i].ln3b, b_dn, 1u, D);
+                    ctx.enc_lin(enc, dl[i].fc1, b_dn, 0, b_dff2, 0, 1u);
+                    struct { uint32_t M, I; } swp = { 1u, FF };
+                    [enc setComputePipelineState:ctx.p_swiglu];
+                    [enc setBuffer:b_dff2 offset:0 atIndex:0]; [enc setBuffer:b_dff offset:0 atIndex:1]; [enc setBytes:&swp length:sizeof(swp) atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(FF, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    ctx.enc_lin(enc, dl[i].fc2, b_dff, 0, b_dx, 0, 1u, 0u, 1.0f);
+                }
+                ctx.enc_ln(enc, b_dx, dec_lnw, dec_lnb, b_dn, 1u, D);
+                ctx.enc_lin(enc, out_l, b_dn, 0, b_log, 0, 1u);
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+                const float* lg = (const float*)[b_log contents];
+                uint32_t best = 0; float bv = -1e30f;
+                for (uint32_t v = 0; v < V; ++v) if (lg[v] > bv) { bv = lg[v]; best = v; }
+                if (best == eos) break;
+                win_toks.push_back(best);
+                cur_tok = best;
+            }
+            dec_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
+            if (wins.size() == 1u) {
+                gen_toks = std::move(win_toks);
+                text = decode_sp_tokens(gen_toks);
+            } else {
+                append_dedup_tokens(gen_toks, win_toks);
+                text = dedup_overlap_words(text, decode_sp_tokens(win_toks), 12u);
+            }
+        }
     }
-    double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
     double tot_ms = enc_ms + dec_ms;
 
-    std::string text;
-    const std::string sp = "\xE2\x96\x81";
-    for (uint32_t id : gen_toks) {
-        auto it = id2tok.find(id);
-        if (it == id2tok.end()) continue;
-        std::string p = it->second;
-        size_t q = 0;
-        while ((q = p.find(sp, q)) != std::string::npos) { p.replace(q, sp.size(), " "); q += 1; }
-        text += p;
-    }
-    size_t f = text.find_first_not_of(' ');
-    if (f != std::string::npos) text = text.substr(f);
-
     printf("METAL_MOONSHINE device=%s nax=%d q=%s d=%u L=%u+%u T3=%u wt=%.2fGB load=%.1fms audio=%.2fs enc=%.2fms dec=%.2fms total=%.2fms rtfx=%.1fx toks=%zu\n",
-           [[ctx.dev name] UTF8String], ctx.has_nax ? 1 : 0, audio_quant_name(ctx.qmode), D, L_enc, L_dec, T3,
+           [[ctx.dev name] UTF8String], ctx.has_nax ? 1 : 0, audio_quant_name(ctx.qmode), D, L_enc, L_dec, total_T3,
            (double)wt_bytes / (1024.0 * 1024.0 * 1024.0), load_ms, audio_sec,
            enc_ms, dec_ms, tot_ms, (tot_ms > 0.0 ? (audio_sec * 1000.0 / tot_ms) : 0.0), gen_toks.size());
     printf("AUDIO_TOKENS=");
@@ -3028,6 +3174,42 @@ int main(int argc, char** argv) {
                 be_whisper_mel(sub0, 80u, mel_w0);
                 be_whisper_mel(sub1, 80u, mel_w1);
                 if (mel_w0.size() != 80u * 3000u || mel_w1.size() != 80u * 3000u) win_ok = false;
+
+                /* Overlapped 28.0s stride / 30.0s window (2.0s = 32,000-sample overlap) for Whisper & Moonshine >30s */
+                auto ov_30s = be_plan_audio_windows(480000u,  480000u, 480000u, 448000u); /* 30s -> 1 window */
+                auto ov_52s = be_plan_audio_windows(832000u,  480000u, 480000u, 448000u); /* 52s -> [0..30s], [28..52s] */
+                auto ov_58s = be_plan_audio_windows(928000u,  480000u, 480000u, 448000u); /* 58s -> [0..30s], [28..58s] */
+                auto ov_68s = be_plan_audio_windows(1088000u, 480000u, 480000u, 448000u); /* 68s -> [0..30s], [28..58s], [56..68s] */
+                if (ov_30s.size() != 1u || ov_30s[0].offset != 0u || ov_30s[0].count != 480000u) win_ok = false;
+                if (ov_52s.size() != 2u ||
+                    ov_52s[0].offset != 0u      || ov_52s[0].count != 480000u ||
+                    ov_52s[1].offset != 448000u || ov_52s[1].count != 384000u ||
+                    (ov_52s[0].offset + ov_52s[0].count - ov_52s[1].offset) != 32000u) win_ok = false;
+                if (ov_58s.size() != 2u ||
+                    ov_58s[0].offset != 0u      || ov_58s[0].count != 480000u ||
+                    ov_58s[1].offset != 448000u || ov_58s[1].count != 480000u) win_ok = false;
+                if (ov_68s.size() != 3u ||
+                    ov_68s[0].offset != 0u      || ov_68s[0].count != 480000u ||
+                    ov_68s[1].offset != 448000u || ov_68s[1].count != 480000u ||
+                    ov_68s[2].offset != 896000u || ov_68s[2].count != 192000u ||
+                    (ov_68s[0].offset + ov_68s[0].count - ov_68s[1].offset) != 32000u ||
+                    (ov_68s[1].offset + ov_68s[1].count - ov_68s[2].offset) != 32000u) win_ok = false;
+
+                /* Word-boundary overlap deduplication checks (case/punct-insensitive, up to 12 words, truncated word recovery) */
+                if (dedup_overlap_words("The quick brown fox jumps over the lazy dog.",
+                                        "Over the lazy dog, and then runs away!") !=
+                    "The quick brown fox jumps over the lazy dog. and then runs away!") win_ok = false;
+                if (dedup_overlap_words("Hello world", "World! How are you?") !=
+                    "Hello world How are you?") win_ok = false;
+                if (dedup_overlap_words("First sentence ends here.", "Second sentence starts now.") !=
+                    "First sentence ends here. Second sentence starts now.") win_ok = false;
+                if (dedup_overlap_words("jumps over the lazy do", "over the lazy dog quickly") !=
+                    "jumps over the lazy dog quickly") win_ok = false;
+                if (dedup_overlap_words("one two three four five six seven eight nine ten eleven twelve",
+                                        "One, two three four five six seven eight nine ten eleven twelve thirteen") !=
+                    "one two three four five six seven eight nine ten eleven twelve thirteen") win_ok = false;
+                if (dedup_overlap_words("", "Leading window text") != "Leading window text") win_ok = false;
+                if (dedup_overlap_words("Trailing window text", "") != "Trailing window text") win_ok = false;
 
                 /* Moonshine dynamic decode cap */
                 if (be_moonshine_max_dec(5.0) != 192u) win_ok = false;

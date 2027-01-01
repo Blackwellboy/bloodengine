@@ -2068,10 +2068,11 @@ static std::string find_kokoro_weights(const std::string& dir) {
 }
 
 static std::unordered_map<std::string, uint32_t> load_kokoro_vocab(const std::string& cfg_path) {
+    std::unordered_map<std::string, uint32_t> v;
     std::ifstream ifs(cfg_path);
+    if (!ifs.is_open() || !ifs.good()) return v;
     std::stringstream ss; ss << ifs.rdbuf();
     std::string s = ss.str();
-    std::unordered_map<std::string, uint32_t> v;
     size_t pos = s.find("\"vocab\"");
     if (pos == std::string::npos) return v;
     pos = s.find('{', pos);
@@ -2128,13 +2129,40 @@ static bool load_weight_norm(const BeAudioSafetensors& st, const std::string& pf
     return st.read_f32(pfx + ".weight", out);
 }
 
+static bool load_kokoro_vocab_checked(
+    const std::string& model_dir,
+    std::unordered_map<std::string, uint32_t>& vocab_out,
+    std::string& err_out)
+{
+    vocab_out.clear();
+    const std::string cfg_path = model_dir + "/config.json";
+    std::ifstream ifs(cfg_path);
+    if (!ifs.is_open() || !ifs.good()) {
+        err_out = "Kokoro: missing or invalid config.json / empty vocab in " + model_dir;
+        return false;
+    }
+    ifs.close();
+    vocab_out = load_kokoro_vocab(cfg_path);
+    if (vocab_out.empty()) {
+        err_out = "Kokoro: missing or invalid config.json / empty vocab in " + model_dir;
+        return false;
+    }
+    return true;
+}
+
 static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const std::string& text,
                           const std::string& voice_name, const std::string& lang, float speed,
                           const std::string& out_wav, bool stream_frames, bool profile_ms)
 {
+    /* Fail fast before allocating/loading any Kokoro model weights if config.json is missing or has empty vocab */
+    std::unordered_map<std::string, uint32_t> vocab;
+    std::string cfg_err;
+    if (!load_kokoro_vocab_checked(model_dir, vocab, cfg_err)) {
+        fprintf(stderr, "%s\n", cfg_err.c_str());
+        return 1;
+    }
     auto t_ld0 = std::chrono::steady_clock::now();
     (void)warmup_g2p_dictionaries();
-    auto vocab = load_kokoro_vocab(model_dir + "/config.json");
     BeAudioSafetensors st;
     if (!st.open(find_kokoro_weights(model_dir))) { fprintf(stderr, "Kokoro: cannot open weights\n"); return 1; }
     uint64_t wt = 0;
@@ -3008,19 +3036,67 @@ int main(int argc, char** argv) {
                 }
             }
 
+            /* 7. Verify fail-fast on missing or invalid/empty-vocab config.json before weight loading */
+            bool cfg_ok = true;
+            {
+                char cdir_tpl[] = "/tmp/be_tts_cfg_XXXXXX";
+                char* cdir = mkdtemp(cdir_tpl);
+                if (cdir) {
+                    std::string d(cdir);
+                    std::unordered_map<std::string, uint32_t> tv;
+                    std::string cerr;
+                    /* A: Missing config.json -> fail fast */
+                    if (load_kokoro_vocab_checked(d, tv, cerr) ||
+                        cerr.find("missing or invalid config.json / empty vocab") == std::string::npos) {
+                        cfg_ok = false;
+                    }
+                    if (run_kokoro_tts(ctx, d, "hello", "af_heart", "en", 1.0f, "", false, false) == 0) {
+                        cfg_ok = false;
+                    }
+                    /* B: Empty vocab config.json -> fail fast */
+                    {
+                        FILE* fc = fopen((d + "/config.json").c_str(), "wb");
+                        const char* empty_cfg = "{\"vocab\": {}}";
+                        if (fc) { fwrite(empty_cfg, 1, strlen(empty_cfg), fc); fclose(fc); }
+                    }
+                    cerr.clear();
+                    if (load_kokoro_vocab_checked(d, tv, cerr) ||
+                        cerr.find("missing or invalid config.json / empty vocab") == std::string::npos) {
+                        cfg_ok = false;
+                    }
+                    if (run_kokoro_tts(ctx, d, "hello", "af_heart", "en", 1.0f, "", false, false) == 0) {
+                        cfg_ok = false;
+                    }
+                    /* C: Valid non-empty vocab config.json -> passes */
+                    {
+                        FILE* fc = fopen((d + "/config.json").c_str(), "wb");
+                        const char* ok_cfg = "{\"vocab\": {\"a\": 1, \"b\": 2}}";
+                        if (fc) { fwrite(ok_cfg, 1, strlen(ok_cfg), fc); fclose(fc); }
+                    }
+                    cerr.clear();
+                    if (!load_kokoro_vocab_checked(d, tv, cerr) || tv.size() != 2u || tv["a"] != 1u || tv["b"] != 2u) {
+                        cfg_ok = false;
+                    }
+                    unlink((d + "/config.json").c_str());
+                    rmdir(d.c_str());
+                } else {
+                    cfg_ok = false;
+                }
+            }
+
             bool g2p_ok = (warmed_n >= 100u && !ipa_en.empty() && !ipa_zh.empty() &&
                            !ipa_ja.empty() && ko_ok && !ipa_es.empty() && !ipa_fr.empty());
 
             bool ok = (adain_err < 1e-5 && ct_err < 2e-3 && xfade_err < 1e-6 &&
                        xfade_energy_err < 1e-6 && gpu_xf_max_err < 1e-5 && stream_ok &&
-                       chunk_ok && subchunk_ok && voice_ok && g2p_ok);
+                       chunk_ok && subchunk_ok && voice_ok && cfg_ok && g2p_ok);
             printf("METAL_TTS_SELFTEST nax=%d adain_snake_err=%.3e conv_t1d_err=%.3e xfade_err=%.3e "
                    "xfade_energy_err=%.3e gpu_xf_err=%.3e clause_w0=%zu/%zu stream_ok=%d chunk_ok=%d "
-                   "subchunk510_ok=%d ko_ok=%d voice_ok=%d g2p_ok=%d warmed=%zu PASS=%d\n",
+                   "subchunk510_ok=%d ko_ok=%d voice_ok=%d cfg_ok=%d g2p_ok=%d warmed=%zu PASS=%d\n",
                    ctx.has_nax ? 1 : 0, adain_err, ct_err, xfade_err,
                    xfade_energy_err, gpu_xf_max_err, w0_clause, w0_nopunct,
                    stream_ok ? 1 : 0, chunk_ok ? 1 : 0,
-                   subchunk_ok ? 1 : 0, ko_ok ? 1 : 0, voice_ok ? 1 : 0, g2p_ok ? 1 : 0, warmed_n, ok ? 1 : 0);
+                   subchunk_ok ? 1 : 0, ko_ok ? 1 : 0, voice_ok ? 1 : 0, cfg_ok ? 1 : 0, g2p_ok ? 1 : 0, warmed_n, ok ? 1 : 0);
             return ok ? 0 : 1;
         }
         if (model_dir.empty()) { fprintf(stderr, "Missing --model <kokoro-dir>\n"); return 2; }

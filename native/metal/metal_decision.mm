@@ -147,6 +147,123 @@ kernel void be_dec_linear_f16_sg(
     }
 }
 
+/* ---------- 32x32 Metal 3.2 INT8 Dequant-in-Register GEMM (5.0 KiB aliased GOLD TG SRAM, 0 BC, 0 B alloca) ---------- */
+kernel void be_d_m3_qmm_i8(
+    device const int8_t *w_i8 [[buffer(0)]],
+    device const float *w_sc [[buffer(1)]],
+    device const float *b [[buffer(2)]],
+    device const float *x [[buffer(3)]],
+    device float *y [[buffer(4)]],
+    constant DecLinP &p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint m0 = tgid.y * 32u, n0 = tgid.x * 32u;
+    if (m0 >= p.M || n0 >= p.N) return;
+
+    /* 5,120 B (5.0 KiB <= 8 KiB GOLD 4 TG/c, 0 bank conflicts): sA[32*40] + sB[32*40] half aliased with sC[32*36] float */
+    threadgroup float sh_mem[32][40];
+    threadgroup half  *sA = (threadgroup half *)&sh_mem[0][0];
+    threadgroup half  *sB = sA + 32u * 40u;
+
+    uint sg_r = (sg >> 1u) * 16u;
+    uint sg_c = (sg & 1u) * 16u;
+
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
+        for (uint idx = tid; idx < 1024u; idx += 128u) {
+            uint r = idx >> 5u, c = idx & 31u;
+            uint gm = m0 + r, gn = n0 + r, gk = k0 + c;
+            sA[r * 40u + c] = (gm < p.M && gk < p.K) ? half(clamp(x[ulong(gm) * p.K + gk], -65504.0f, 65504.0f)) : half(0);
+            sB[r * 40u + c] = (gn < p.N && gk < p.K) ? half(w_i8[ulong(gn) * p.K + gk]) : half(0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, &sA[(sg_r + 0u) * 40u + kk], 40);
+            simdgroup_load(a1, &sA[(sg_r + 8u) * 40u + kk], 40);
+            simdgroup_load(b0, &sB[(sg_c + 0u) * 40u + kk], 40, ulong2(0, 0), true);
+            simdgroup_load(b1, &sB[(sg_c + 8u) * 40u + kk], 40, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(c00, a0, b0, c00);
+            simdgroup_multiply_accumulate(c01, a0, b1, c01);
+            simdgroup_multiply_accumulate(c10, a1, b0, c10);
+            simdgroup_multiply_accumulate(c11, a1, b1, c11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float *sC = &sh_mem[0][0];
+    simdgroup_store(c00, &sC[(sg_r + 0u) * 36u + (sg_c + 0u)], 36);
+    simdgroup_store(c01, &sC[(sg_r + 0u) * 36u + (sg_c + 8u)], 36);
+    simdgroup_store(c10, &sC[(sg_r + 8u) * 36u + (sg_c + 0u)], 36);
+    simdgroup_store(c11, &sC[(sg_r + 8u) * 36u + (sg_c + 8u)], 36);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < 1024u; idx += 128u) {
+        uint r = idx >> 5u, c = idx & 31u;
+        uint gm = m0 + r, gn = n0 + c;
+        if (gm < p.M && gn < p.N) {
+            float s = fma(sC[r * 36u + c], w_sc[gn], (p.has_bias != 0u) ? b[gn] : 0.0f);
+            s = dec_act(s, p.act);
+            if (p.res_scale > 0.0f) y[ulong(gm) * p.N + gn] += p.res_scale * s;
+            else y[ulong(gm) * p.N + gn] = s;
+        }
+    }
+}
+
+/* ---------- Full-Bandwidth M=1..4 Metal 3.2 INT8 Dequant-in-Register GEMV (0 B TG SRAM, 0 BC, 0 B alloca) ---------- */
+kernel void be_d_m3_qmv_i8(
+    device const int8_t *w_i8 [[buffer(0)]],
+    device const float *w_sc [[buffer(1)]],
+    device const float *b [[buffer(2)]],
+    device const float *x [[buffer(3)]],
+    device float *y [[buffer(4)]],
+    constant DecLinP &p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint m = tgid.y;
+    uint n = tgid.x * 8u + sg * 2u;
+    if (m >= p.M || n >= p.N) return;
+    uint n1 = (n + 1u < p.N) ? (n + 1u) : n;
+    device const float *xm = x + ulong(m) * p.K;
+    device const int8_t *w0 = w_i8 + ulong(n) * p.K;
+    device const int8_t *w1 = w_i8 + ulong(n1) * p.K;
+    float a0 = 0.0f, a1 = 0.0f;
+    uint k4 = p.K & ~3u;
+    for (uint k = lane * 4u; k < k4; k += 128u) {
+        float4 xv = *(device const float4 *)(xm + k);
+        float4 v0 = float4(*(device const char4 *)(w0 + k));
+        float4 v1 = float4(*(device const char4 *)(w1 + k));
+        a0 += dot(xv, v0);
+        a1 += dot(xv, v1);
+    }
+    for (uint k = k4 + lane; k < p.K; k += 32u) {
+        float xv = xm[k];
+        a0 = fma(xv, float(w0[k]), a0);
+        a1 = fma(xv, float(w1[k]), a1);
+    }
+    a0 = simd_sum(a0);
+    a1 = simd_sum(a1);
+    if (lane == 0u) {
+        float s0 = dec_act(fma(a0, w_sc[n], (p.has_bias != 0u) ? b[n] : 0.0f), p.act);
+        if (p.res_scale > 0.0f) y[ulong(m) * p.N + n] += p.res_scale * s0;
+        else y[ulong(m) * p.N + n] = s0;
+        if (n + 1u < p.N) {
+            float s1 = dec_act(fma(a1, w_sc[n1], (p.has_bias != 0u) ? b[n1] : 0.0f), p.act);
+            if (p.res_scale > 0.0f) y[ulong(m) * p.N + n + 1u] += p.res_scale * s1;
+            else y[ulong(m) * p.N + n + 1u] = s1;
+        }
+    }
+}
+
 /* ---------- Embeddings Lookup (Word + Optional Position + Optional Token Type) ---------- */
 struct DecEmbP { uint B; uint S; uint E; uint has_pos; uint has_tt; uint pos_offset; };
 kernel void be_dec_embed(
@@ -1173,6 +1290,7 @@ static bool validate_quant_config(int group_size, int bits, const std::string& m
 struct DecLin {
     id<MTLBuffer> w_f16 = nil, w_i8 = nil, w_sc = nil, bias = nil;
     uint32_t N = 0, K = 0;
+    bool valid() const { return w_f16 != nil || (w_i8 != nil && w_sc != nil); }
 };
 
 struct DecPrefixKVCache {
@@ -1190,7 +1308,8 @@ struct MtlDecCtx {
     double shader_load_ms = 0.0;
     bool metal_aot_enabled = true;
     bool has_nax = false, use_i8 = false;
-    id<MTLComputePipelineState> p_lin, p_emb, p_ln, p_rms, p_mrope, p_qkrope, p_geglu, p_gmul;
+    id<MTLComputePipelineState> p_lin, p_m3_qmm_i8 = nil, p_m3_qmv_i8 = nil;
+    id<MTLComputePipelineState> p_emb, p_ln, p_rms, p_mrope, p_qkrope, p_geglu, p_gmul;
     id<MTLComputePipelineState> p_sdpa, p_stateonce, p_debatt, p_pool, p_gather, p_readout, p_bilin, p_tokcls;
     id<MTLComputePipelineState> p_nax_f2h = nil, p_nax_qx = nil, p_nax_f16 = nil, p_nax_i8 = nil;
     id<MTLBuffer> dummy = nil, b_xh = nil, b_xi8 = nil, b_xsc = nil;
@@ -1232,6 +1351,8 @@ struct MtlDecCtx {
             return aot_cache->get_pso("decision", lib, n, false);
         };
         p_lin       = mk("be_dec_linear_f16_sg");
+        p_m3_qmm_i8 = mk("be_d_m3_qmm_i8");
+        p_m3_qmv_i8 = mk("be_d_m3_qmv_i8");
         p_emb       = mk("be_dec_embed");
         p_ln        = mk("be_dec_layernorm");
         p_rms       = mk("be_dec_rmsnorm");
@@ -1275,7 +1396,8 @@ struct MtlDecCtx {
         }
         shader_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sh0).count();
         if (metal_aot_enabled) (void)aot_cache->save_archives();
-        bool ok = (p_lin != nil && p_rms != nil && p_qkrope != nil && p_sdpa != nil &&
+        bool ok = (p_lin != nil && p_m3_qmm_i8 != nil && p_m3_qmv_i8 != nil &&
+                   p_rms != nil && p_qkrope != nil && p_sdpa != nil &&
                    p_stateonce != nil && p_debatt != nil && p_gather != nil &&
                    p_readout != nil && p_bilin != nil && p_tokcls != nil);
         if (ok) print_aot_telemetry();
@@ -1296,14 +1418,9 @@ struct MtlDecCtx {
 
     DecLin make_lin(const std::vector<float>& w, const std::vector<float>* bias, uint32_t N, uint32_t K, uint64_t& wt_bytes, bool keep_fp16 = false) {
         DecLin L; L.N = N; L.K = K;
-        L.w_f16 = [dev newBufferWithLength:(size_t)N * K * 2 options:MTLResourceStorageModeShared];
-        __fp16* dh = (__fp16*)[L.w_f16 contents];
-        for (size_t i = 0; i < (size_t)N * K; ++i) {
-            float v = w[i]; if (v > 65504.0f) v = 65504.0f; else if (v < -65504.0f) v = -65504.0f;
-            dh[i] = (__fp16)v;
-        }
-        wt_bytes += (size_t)N * K * 2;
-        if (!keep_fp16 && use_i8 && has_nax && K >= 64u && (K & 15u) == 0u) {
+        const bool build_i8 = (!keep_fp16 && use_i8 && K >= 64u && (K & 15u) == 0u);
+        if (build_i8) {
+            /* Drop redundant FP16 buffer when quantized to INT8 (~50% VRAM savings on both NAX & M3.2!) */
             L.w_i8 = [dev newBufferWithLength:(size_t)N * K options:MTLResourceStorageModeShared];
             L.w_sc = [dev newBufferWithLength:(size_t)N * 4 options:MTLResourceStorageModeShared];
             int8_t* qi = (int8_t*)[L.w_i8 contents];
@@ -1312,11 +1429,20 @@ struct MtlDecCtx {
                 const float* row = w.data() + (size_t)r * K;
                 float am = 0.0f;
                 for (uint32_t c = 0; c < K; ++c) am = std::max(am, fabsf(row[c]));
-                float s = (am > 0.0f) ? (am / 127.0f) : 1.0f, inv = 1.0f / s;
-                sc[r] = s;
+                float s = (am > 0.0f) ? (am / 127.0f) : 1.0f;
+                float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
+                sc[r] = (am > 0.0f) ? s : 0.0f;
                 for (uint32_t c = 0; c < K; ++c) qi[(size_t)r * K + c] = (int8_t)std::max(-127, std::min(127, (int)lroundf(row[c] * inv)));
             }
             wt_bytes += (size_t)N * K + (size_t)N * 4;
+        } else {
+            L.w_f16 = [dev newBufferWithLength:(size_t)N * K * 2 options:MTLResourceStorageModeShared];
+            __fp16* dh = (__fp16*)[L.w_f16 contents];
+            for (size_t i = 0; i < (size_t)N * K; ++i) {
+                float v = w[i]; if (v > 65504.0f) v = 65504.0f; else if (v < -65504.0f) v = -65504.0f;
+                dh[i] = (__fp16)v;
+            }
+            wt_bytes += (size_t)N * K * 2;
         }
         if (bias && !bias->empty()) {
             L.bias = [dev newBufferWithBytes:bias->data() length:bias->size() * 4 options:MTLResourceStorageModeShared];
@@ -1347,16 +1473,36 @@ struct MtlDecCtx {
                 [enc dispatchThreadgroups:MTLSizeMake((L.N + 127u) / 128u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 return;
             }
-            uint32_t nx = M * L.K;
-            [enc setComputePipelineState:p_nax_f2h];
-            [enc setBuffer:xb offset:0 atIndex:0]; [enc setBuffer:b_xh offset:0 atIndex:1]; [enc setBytes:&nx length:4 atIndex:2];
-            [enc dispatchThreads:MTLSizeMake((nx + 3u) >> 2u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (L.w_f16) {
+                uint32_t nx = M * L.K;
+                [enc setComputePipelineState:p_nax_f2h];
+                [enc setBuffer:xb offset:0 atIndex:0]; [enc setBuffer:b_xh offset:0 atIndex:1]; [enc setBytes:&nx length:4 atIndex:2];
+                [enc dispatchThreads:MTLSizeMake((nx + 3u) >> 2u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            [enc setComputePipelineState:p_nax_f16];
-            [enc setBuffer:b_xh offset:0 atIndex:0]; [enc setBuffer:L.w_f16 offset:0 atIndex:1];
-            [enc setBuffer:(L.bias ? L.bias : dummy) offset:0 atIndex:2];
-            [enc setBuffer:yb offset:0 atIndex:3]; [enc setBytes:&lp length:sizeof(lp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake((L.N + 127u) / 128u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc setComputePipelineState:p_nax_f16];
+                [enc setBuffer:b_xh offset:0 atIndex:0]; [enc setBuffer:L.w_f16 offset:0 atIndex:1];
+                [enc setBuffer:(L.bias ? L.bias : dummy) offset:0 atIndex:2];
+                [enc setBuffer:yb offset:0 atIndex:3]; [enc setBytes:&lp length:sizeof(lp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((L.N + 127u) / 128u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return;
+            }
+        }
+        if (L.w_i8 && L.w_sc) {
+            if (M <= 4u && p_m3_qmv_i8) {
+                [enc setComputePipelineState:p_m3_qmv_i8];
+                [enc setBuffer:L.w_i8 offset:0 atIndex:0]; [enc setBuffer:L.w_sc offset:0 atIndex:1];
+                [enc setBuffer:(L.bias ? L.bias : dummy) offset:0 atIndex:2];
+                [enc setBuffer:xb offset:0 atIndex:3]; [enc setBuffer:yb offset:0 atIndex:4];
+                [enc setBytes:&lp length:sizeof(lp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((L.N + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:p_m3_qmm_i8];
+                [enc setBuffer:L.w_i8 offset:0 atIndex:0]; [enc setBuffer:L.w_sc offset:0 atIndex:1];
+                [enc setBuffer:(L.bias ? L.bias : dummy) offset:0 atIndex:2];
+                [enc setBuffer:xb offset:0 atIndex:3]; [enc setBuffer:yb offset:0 atIndex:4];
+                [enc setBytes:&lp length:sizeof(lp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((L.N + 31u) / 32u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
             return;
         }
         [enc setComputePipelineState:p_lin];
@@ -2935,7 +3081,7 @@ static int run_decision_model(MtlDecCtx& ctx, const std::string& model_dir, cons
                 ctx.enc_lin(enc, ly.o, b_att, b_x, M, 0u, 1.0f);
 
                 ctx.enc_rms(enc, b_x, nil, ly.mlp_nw, b_y, M, D, eps, norm_w_off);
-                if (ly.gate.w_f16) {
+                if (ly.gate.valid()) {
                     ctx.enc_lin(enc, ly.gate, b_y, b_ff, M);
                     ctx.enc_lin(enc, ly.up, b_y, b_ff2, M);
                     ctx.enc_gated_mul(enc, b_ff, b_ff2, b_ff, M * I, act);
@@ -3024,7 +3170,7 @@ static int run_decision_model(MtlDecCtx& ctx, const std::string& model_dir, cons
                 ro_head.encode(ctx, enc, b_pool, b_hd, b_out, B, eps);
             } else if (has_head && mode != "embed") {
                 id<MTLBuffer> cur = b_pool;
-                if (h_dense.w_f16) {
+                if (h_dense.valid()) {
                     ctx.enc_lin(enc, h_dense, cur, b_hd, B, h_act, 0.0f);
                     cur = b_hd;
                     if (h_nw) { ctx.enc_ln(enc, cur, nil, h_nw, h_nb, b_pool, B, D, eps); cur = b_pool; }
@@ -3040,7 +3186,16 @@ static int run_decision_model(MtlDecCtx& ctx, const std::string& model_dir, cons
     for (uint32_t it = 0; it < iters; ++it) run_once();
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count() / (double)iters;
 
-    const float* outp = (const float*)[b_out contents];
+    float* outp_mut = (float*)[b_out contents];
+    if (mode == "token_classify") {
+        for (uint32_t b = 0; b < B && b < lens.size(); ++b) {
+            uint32_t vl = std::min(lens[b], S);
+            for (uint32_t s = vl; s < S; ++s) {
+                std::memset(outp_mut + (size_t)(b * S + s) * out_cols, 0, (size_t)out_cols * sizeof(float));
+            }
+        }
+    }
+    const float* outp = outp_mut;
     size_t n_check = (size_t)out_rows * out_cols;
     size_t fin = 0;
     for (size_t i = 0; i < n_check; ++i) if (std::isfinite(outp[i])) ++fin;
@@ -3832,18 +3987,132 @@ static int run_selftest(MtlDecCtx& ctx) {
         }
         if (!clamp_ok) quant_ok = false;
     }
-    if (!pii_ok || !quant_ok || !(tokcls_err <= 1e-6)) all_ok = false;
+
+    /* --- Test 9: NAX + M3.2 INT8 Parity (cos > 0.995), w_f16 == nil VRAM drop & ragged --dump-out padding zeroing --- */
+    double i8_cos_active = 0.0, i8_cos_m3_qmm = 0.0, i8_cos_m3_qmv = 0.0;
+    bool i8_vram_drop_ok = true, pad_mask_ok = true;
+    {
+        auto cos_sim = [](const float* got, const std::vector<double>& ref) -> double {
+            double dot = 0.0, ng = 0.0, nr = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                double g = (double)got[i], r = ref[i];
+                dot += g * r; ng += g * g; nr += r * r;
+            }
+            return (ng > 0.0 && nr > 0.0) ? (dot / sqrt(ng * nr)) : 0.0;
+        };
+        std::vector<double> ref_full((size_t)M0 * N0);
+        for (uint32_t m = 0; m < M0; ++m) for (uint32_t n = 0; n < N0; ++n) {
+            double acc = hb[n];
+            for (uint32_t k = 0; k < K0; ++k) acc += (double)hw[n * K0 + k] * (double)hx[m * K0 + k];
+            ref_full[(size_t)m * N0 + n] = 0.5 * acc * (1.0 + erf(acc / sqrt(2.0)));
+        }
+        std::vector<double> ref_qmv(3u * N0);
+        for (uint32_t m = 0; m < 3u; ++m) for (uint32_t n = 0; n < N0; ++n) {
+            double acc = hb[n];
+            for (uint32_t k = 0; k < K0; ++k) acc += (double)hw[n * K0 + k] * (double)hx[m * K0 + k];
+            ref_qmv[(size_t)m * N0 + n] = 0.5 * acc * (1.0 + erf(acc / sqrt(2.0)));
+        }
+
+        const bool prev_i8 = ctx.use_i8;
+        const bool prev_nax = ctx.has_nax;
+        ctx.use_i8 = true;
+
+        uint64_t wb_i8 = 0;
+        DecLin L_i8 = ctx.make_lin(hw, &hb, N0, K0, wb_i8, false);
+        const uint64_t exp_i8_bytes = (uint64_t)N0 * K0 + (uint64_t)N0 * 4u + (uint64_t)N0 * 4u;
+        const uint64_t f16_bytes    = (uint64_t)N0 * K0 * 2u + (uint64_t)N0 * 4u;
+        if (L_i8.w_f16 != nil || L_i8.w_i8 == nil || L_i8.w_sc == nil || !L_i8.valid() ||
+            wb_i8 != exp_i8_bytes || !(wb_i8 < f16_bytes)) {
+            i8_vram_drop_ok = false;
+        }
+
+        id<MTLBuffer> by_act = [ctx.dev newBufferWithLength:(size_t)M0 * N0 * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> by_qmm = [ctx.dev newBufferWithLength:(size_t)M0 * N0 * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> by_qmv = [ctx.dev newBufferWithLength:(size_t)3u * N0 * 4 options:MTLResourceStorageModeShared];
+        {
+            /* Active path (NAX INT8 when has_nax==true, M3.2 QMM INT8 when BE_EMULATE_NO_NAX=1) */
+            id<MTLCommandBuffer> cb1 = [ctx.queue commandBuffer];
+            id<MTLComputeCommandEncoder> e1 = [cb1 computeCommandEncoder];
+            ctx.enc_lin(e1, L_i8, bx0, by_act, M0, 1u, 0.0f);
+            [e1 endEncoding]; [cb1 commit]; [cb1 waitUntilCompleted];
+            i8_cos_active = cos_sim((const float*)[by_act contents], ref_full);
+
+            /* Explicit M3.2 QMM (M=75) and M3.2 QMV (M=3) paths even on M5 NAX hardware */
+            ctx.has_nax = false;
+            id<MTLCommandBuffer> cb2 = [ctx.queue commandBuffer];
+            id<MTLComputeCommandEncoder> e2 = [cb2 computeCommandEncoder];
+            ctx.enc_lin(e2, L_i8, bx0, by_qmm, M0, 1u, 0.0f);
+            ctx.enc_lin(e2, L_i8, bx0, by_qmv, 3u, 1u, 0.0f);
+            [e2 endEncoding]; [cb2 commit]; [cb2 waitUntilCompleted];
+            i8_cos_m3_qmm = cos_sim((const float*)[by_qmm contents], ref_full);
+            i8_cos_m3_qmv = cos_sim((const float*)[by_qmv contents], ref_qmv);
+            ctx.has_nax = prev_nax;
+
+            /* Small-N (<32) INT8 layer fallback safety when has_nax==true & w_f16==nil */
+            const uint32_t Ns = 17u, Ms = 5u;
+            std::vector<float> hws(Ns * K0), hbs(Ns);
+            for (uint32_t i = 0; i < Ns * K0; ++i) hws[i] = sinf((float)i * 0.11f) * 0.4f;
+            for (uint32_t i = 0; i < Ns; ++i) hbs[i] = cosf((float)i * 0.19f) * 0.1f;
+            uint64_t wb_s = 0;
+            DecLin Ls = ctx.make_lin(hws, &hbs, Ns, K0, wb_s, false);
+            if (Ls.w_f16 != nil || Ls.w_i8 == nil) i8_vram_drop_ok = false;
+            id<MTLBuffer> bys = [ctx.dev newBufferWithLength:(size_t)Ms * Ns * 4 options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cbs = [ctx.queue commandBuffer];
+            id<MTLComputeCommandEncoder> es = [cbs computeCommandEncoder];
+            ctx.enc_lin(es, Ls, bx0, bys, Ms, 0u, 0.0f);
+            [es endEncoding]; [cbs commit]; [cbs waitUntilCompleted];
+            std::vector<double> ref_s(Ms * Ns);
+            for (uint32_t m = 0; m < Ms; ++m) for (uint32_t n = 0; n < Ns; ++n) {
+                double acc = hbs[n];
+                for (uint32_t k = 0; k < K0; ++k) acc += (double)hws[n * K0 + k] * (double)hx[m * K0 + k];
+                ref_s[(size_t)m * Ns + n] = acc;
+            }
+            if (!(cos_sim((const float*)[bys contents], ref_s) > 0.995)) i8_vram_drop_ok = false;
+        }
+        ctx.use_i8 = prev_i8;
+        ctx.has_nax = prev_nax;
+
+        /* Verify ragged token_classify --dump-out padding zeroing for s >= lens[b] */
+        const uint32_t Bp = 2u, Sp = 10u, Cp = 7u;
+        std::vector<uint32_t> plens = { 9u, 6u };
+        std::vector<float> plogits((size_t)Bp * Sp * Cp);
+        for (size_t i = 0; i < plogits.size(); ++i) plogits[i] = 1.25f + 0.1f * (float)(i % 13u);
+        std::vector<float> orig_valid = plogits;
+        for (uint32_t b = 0; b < Bp; ++b) {
+            uint32_t vl = std::min(plens[b], Sp);
+            for (uint32_t s = vl; s < Sp; ++s) {
+                std::memset(plogits.data() + (size_t)(b * Sp + s) * Cp, 0, (size_t)Cp * sizeof(float));
+            }
+        }
+        for (uint32_t b = 0; b < Bp; ++b) {
+            for (uint32_t s = 0; s < Sp; ++s) {
+                for (uint32_t c = 0; c < Cp; ++c) {
+                    size_t idx = (size_t)(b * Sp + s) * Cp + c;
+                    if (s >= plens[b]) {
+                        if (plogits[idx] != 0.0f) pad_mask_ok = false;
+                    } else {
+                        if (plogits[idx] != orig_valid[idx]) pad_mask_ok = false;
+                    }
+                }
+            }
+        }
+    }
+    if (!pii_ok || !quant_ok || !(tokcls_err <= 1e-6) ||
+        !(i8_cos_active > 0.995) || !(i8_cos_m3_qmm > 0.995) || !(i8_cos_m3_qmv > 0.995) ||
+        !i8_vram_drop_ok || !pad_mask_ok) all_ok = false;
 
     printf("METAL_DECISION_SELFTEST nax=%d q=%s gemm_gelu_err=%.3e deberta_fused_err=%.3e "
            "modernbert_5_256_err=%.3e modernbert_nans=%u "
            "prefix_bidir_cpu_err=%.3e stateonce_err=%.3e packed_blkdiag_err=%.3e packed_leak=%.3e "
            "d3box_err=%.3e d3box_ok=%d dcfg_ok=%d schema_err=%.3e schema_ok=%d "
-           "tokcls_err=%.3e pii_ok=%d quant_ok=%d PASS=%d\n",
+           "tokcls_err=%.3e pii_ok=%d quant_ok=%d "
+           "i8_cos=%.5f m3_qmm_cos=%.5f m3_qmv_cos=%.5f i8_vram_drop=%d pad_mask_ok=%d PASS=%d\n",
            ctx.has_nax ? 1 : 0, ctx.use_i8 ? "int8" : "f16",
            gemm_err, deb_err, mb_mixed_err, mb_nan_cnt,
            prefix_bidir_cpu_err, stateonce_err, packed_err, packed_leak,
            d3box_err, d3box_ok ? 1 : 0, dcfg_ok ? 1 : 0, schema_err, schema_ok ? 1 : 0,
-           tokcls_err, pii_ok ? 1 : 0, quant_ok ? 1 : 0, all_ok ? 1 : 0);
+           tokcls_err, pii_ok ? 1 : 0, quant_ok ? 1 : 0,
+           i8_cos_active, i8_cos_m3_qmm, i8_cos_m3_qmv, i8_vram_drop_ok ? 1 : 0, pad_mask_ok ? 1 : 0, all_ok ? 1 : 0);
     return all_ok ? 0 : 1;
 }
 

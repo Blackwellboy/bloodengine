@@ -31,6 +31,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -41,6 +44,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -3503,19 +3507,109 @@ enum WeightKind : uint32_t {
     WK_WHT_I8     = 11,
 };
 
-static inline void host_fwht256_inplace(float* x) {
-    for (uint32_t s = 1u; s < 256u; s <<= 1u) {
-        uint32_t step = s << 1u;
-        for (uint32_t i = 0u; i < 256u; i += step) {
-            for (uint32_t j = 0u; j < s; ++j) {
-                float a = x[i + j];
-                float b = x[i + j + s];
-                x[i + j]     = a + b;
-                x[i + j + s] = a - b;
-            }
+template <uint32_t S>
+static inline void host_fwht256_stage(float* x) {
+    constexpr uint32_t step = S << 1u;
+    for (uint32_t i = 0u; i < 256u; i += step) {
+        float* a = x + i;
+        float* b = x + i + S;
+        for (uint32_t j = 0u; j < S; ++j) {
+            float u = a[j];
+            float v = b[j];
+            a[j] = u + v;
+            b[j] = u - v;
         }
     }
+}
+
+static inline void host_fwht256_inplace(float* x) {
+    host_fwht256_stage<1u>(x);
+    host_fwht256_stage<2u>(x);
+    host_fwht256_stage<4u>(x);
+    host_fwht256_stage<8u>(x);
+    host_fwht256_stage<16u>(x);
+    host_fwht256_stage<32u>(x);
+    host_fwht256_stage<64u>(x);
+    host_fwht256_stage<128u>(x);
     for (uint32_t i = 0u; i < 256u; ++i) x[i] *= 0.0625f;
+}
+
+static inline void host_quant_row_i8_from_rot(
+    const float* row_rot, int8_t* qrow, float& sc_out, uint32_t K)
+{
+    float amax = 0.0f;
+#if defined(__aarch64__)
+    float32x4_t vmax0 = vdupq_n_f32(0.0f);
+    float32x4_t vmax1 = vdupq_n_f32(0.0f);
+    uint32_t c = 0u;
+    for (; c + 8u <= K; c += 8u) {
+        vmax0 = vmaxq_f32(vmax0, vabsq_f32(vld1q_f32(row_rot + c)));
+        vmax1 = vmaxq_f32(vmax1, vabsq_f32(vld1q_f32(row_rot + c + 4u)));
+    }
+    amax = vmaxvq_f32(vmaxq_f32(vmax0, vmax1));
+    for (; c < K; ++c) amax = std::max(amax, std::fabs(row_rot[c]));
+#else
+    for (uint32_t c = 0u; c < K; ++c) amax = std::max(amax, std::fabs(row_rot[c]));
+#endif
+    float s = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    sc_out = (amax > 0.0f) ? s : 0.0f;
+#if defined(__aarch64__)
+    const float32x4_t vinv = vdupq_n_f32(inv);
+    const int32x4_t vlo = vdupq_n_s32(-127);
+    const int32x4_t vhi = vdupq_n_s32(127);
+    uint32_t cq = 0u;
+    for (; cq + 16u <= K; cq += 16u) {
+        int32x4_t q0 = vminq_s32(vmaxq_s32(vcvtaq_s32_f32(vmulq_f32(vld1q_f32(row_rot + cq +  0u), vinv)), vlo), vhi);
+        int32x4_t q1 = vminq_s32(vmaxq_s32(vcvtaq_s32_f32(vmulq_f32(vld1q_f32(row_rot + cq +  4u), vinv)), vlo), vhi);
+        int32x4_t q2 = vminq_s32(vmaxq_s32(vcvtaq_s32_f32(vmulq_f32(vld1q_f32(row_rot + cq +  8u), vinv)), vlo), vhi);
+        int32x4_t q3 = vminq_s32(vmaxq_s32(vcvtaq_s32_f32(vmulq_f32(vld1q_f32(row_rot + cq + 12u), vinv)), vlo), vhi);
+        int16x8_t p01 = vcombine_s16(vmovn_s32(q0), vmovn_s32(q1));
+        int16x8_t p23 = vcombine_s16(vmovn_s32(q2), vmovn_s32(q3));
+        vst1q_s8(qrow + cq, vcombine_s8(vmovn_s16(p01), vmovn_s16(p23)));
+    }
+    for (; cq < K; ++cq) {
+        int q = static_cast<int>(std::lround(row_rot[cq] * inv));
+        qrow[cq] = static_cast<int8_t>(std::max(-127, std::min(127, q)));
+    }
+#else
+    for (uint32_t cq = 0u; cq < K; ++cq) {
+        int q = static_cast<int>(std::lround(row_rot[cq] * inv));
+        qrow[cq] = static_cast<int8_t>(std::max(-127, std::min(127, q)));
+    }
+#endif
+}
+
+static void host_requant_wht256_rows_f32(
+    const float* wf, int8_t* qi, float* sc, uint32_t r0, uint32_t r1, uint32_t K)
+{
+    std::vector<float> row_rot(K);
+    for (uint32_t r = r0; r < r1; ++r) {
+        std::memcpy(row_rot.data(), wf + static_cast<size_t>(r) * K, K * sizeof(float));
+        for (uint32_t c = 0u; c < K; c += 256u) host_fwht256_inplace(row_rot.data() + c);
+        host_quant_row_i8_from_rot(row_rot.data(), qi + static_cast<size_t>(r) * K, sc[r], K);
+    }
+}
+
+static void host_requant_wht256_parallel_f32(
+    const float* wf, int8_t* qi, float* sc, uint32_t N, uint32_t K)
+{
+    uint32_t hw = std::thread::hardware_concurrency();
+    if (hw == 0u) hw = 4u;
+    const size_t tot = static_cast<size_t>(N) * K;
+    if (hw <= 1u || N < 32u || tot < 65536u) {
+        host_requant_wht256_rows_f32(wf, qi, sc, 0u, N, K);
+        return;
+    }
+    /* 32-row chunks = 128 B cache-line-aligned sc[] + dynamic P/E-core load balancing with zero lock contention */
+    const uint32_t rows_per_chunk = 32u;
+    const uint32_t n_chunks = (N + rows_per_chunk - 1u) / rows_per_chunk;
+    dispatch_apply(static_cast<size_t>(n_chunks), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ci) {
+        uint32_t r0 = static_cast<uint32_t>(ci) * rows_per_chunk;
+        if (r0 >= N) return;
+        uint32_t r1 = std::min(N, r0 + rows_per_chunk);
+        host_requant_wht256_rows_f32(wf, qi, sc, r0, r1, K);
+    });
 }
 
 struct MtlLoraAdapter {
@@ -4471,6 +4565,62 @@ static void attach_loras_to_linear(id<MTLDevice> dev, const std::string& prefix,
     }
 }
 
+static bool pack_host_requant_wht256_from_raw(
+    id<MTLDevice> dev, const uint8_t* rw, const std::string& dtype,
+    uint32_t N, uint32_t K, MtlLinear& out, size_t& tot_bytes)
+{
+    if (K < 256u || (K % 256u) != 0u) return false;
+    int dt_code = 0;
+    if (dtype == "BF16") dt_code = 1;
+    else if (dtype == "F16") dt_code = 2;
+    else if (dtype == "F32") dt_code = 3;
+    else return false;
+
+    out.N = N; out.K = K;
+    out.kind = WK_WHT_I8;
+    const size_t tot = static_cast<size_t>(N) * K;
+    out.w = [dev newBufferWithLength:tot options:MTLResourceStorageModeShared];
+    out.s = [dev newBufferWithLength:N * 4 options:MTLResourceStorageModeShared];
+    int8_t* qi = static_cast<int8_t*>([out.w contents]);
+    float* sc = static_cast<float*>([out.s contents]);
+
+    auto run_range = [rw, dt_code, qi, sc, K](uint32_t r0, uint32_t r1) {
+        std::vector<float> row_rot(K);
+        for (uint32_t r = r0; r < r1; ++r) {
+            const size_t base = static_cast<size_t>(r) * K;
+            if (dt_code == 1) {
+                const uint16_t* src = reinterpret_cast<const uint16_t*>(rw) + base;
+                for (uint32_t c = 0u; c < K; ++c) row_rot[c] = host_bf16_to_f32(src[c]);
+            } else if (dt_code == 2) {
+                const uint16_t* src = reinterpret_cast<const uint16_t*>(rw) + base;
+                for (uint32_t c = 0u; c < K; ++c) row_rot[c] = host_fp16_to_f32(src[c]);
+            } else {
+                std::memcpy(row_rot.data(), rw + base * 4u, K * sizeof(float));
+            }
+            for (uint32_t c = 0u; c < K; c += 256u) host_fwht256_inplace(row_rot.data() + c);
+            host_quant_row_i8_from_rot(row_rot.data(), qi + base, sc[r], K);
+        }
+    };
+
+    uint32_t hw = std::thread::hardware_concurrency();
+    if (hw == 0u) hw = 4u;
+    if (hw <= 1u || N < 32u || tot < 65536u) {
+        run_range(0u, N);
+    } else {
+        const uint32_t rows_per_chunk = 32u;
+        const uint32_t n_chunks = (N + rows_per_chunk - 1u) / rows_per_chunk;
+        dispatch_apply(static_cast<size_t>(n_chunks), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ci) {
+            uint32_t r0 = static_cast<uint32_t>(ci) * rows_per_chunk;
+            if (r0 >= N) return;
+            uint32_t r1 = std::min(N, r0 + rows_per_chunk);
+            run_range(r0, r1);
+        });
+    }
+    out.bytes = tot + N * 4;
+    tot_bytes += out.bytes;
+    return true;
+}
+
 static bool pack_host_requant(id<MTLDevice> dev, const std::vector<float>& wf, uint32_t N, uint32_t K, const std::string& requant, MtlLinear& out, size_t& tot_bytes) {
     out.N = N; out.K = K;
     size_t tot = static_cast<size_t>(N) * K;
@@ -4481,19 +4631,7 @@ static bool pack_host_requant(id<MTLDevice> dev, const std::vector<float>& wf, u
             out.s = [dev newBufferWithLength:N * 4 options:MTLResourceStorageModeShared];
             int8_t* qi = static_cast<int8_t*>([out.w contents]);
             float* sc = static_cast<float*>([out.s contents]);
-            std::vector<float> row_rot(K);
-            for (uint32_t r = 0; r < N; ++r) {
-                std::memcpy(row_rot.data(), wf.data() + static_cast<size_t>(r) * K, K * sizeof(float));
-                for (uint32_t c = 0; c < K; c += 256u) host_fwht256_inplace(row_rot.data() + c);
-                float amax = 0.0f;
-                for (uint32_t c = 0; c < K; ++c) amax = std::max(amax, std::fabs(row_rot[c]));
-                float s = (amax > 0.0f) ? (amax / 127.0f) : 1.0f, inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-                sc[r] = (amax > 0.0f) ? s : 0.0f;
-                for (uint32_t c = 0; c < K; ++c) {
-                    int q = static_cast<int>(std::lround(row_rot[c] * inv));
-                    qi[static_cast<size_t>(r) * K + c] = static_cast<int8_t>(std::max(-127, std::min(127, q)));
-                }
-            }
+            host_requant_wht256_parallel_f32(wf.data(), qi, sc, N, K);
             out.bytes = tot + N * 4;
             tot_bytes += out.bytes;
             return true;
@@ -4978,6 +5116,10 @@ static bool load_mtl_linear(
     size_t tot = static_cast<size_t>(N) * K;
 
     if (do_rq) {
+        if (requant == "w8a8_wht" && pack_host_requant_wht256_from_raw(dev, rw.data(), tw->dtype, N, K, out, tot_bytes)) {
+            attach_loras_to_linear(dev, prefix, out, g_active_lora_bank);
+            return true;
+        }
         std::vector<float> wf(tot);
         for (size_t i = 0; i < tot; ++i) wf[i] = host_elem_to_f32(rw.data(), tw->dtype, i);
         if (pack_host_requant(dev, wf, N, K, requant, out, tot_bytes)) {
@@ -5226,6 +5368,7 @@ static const char* weight_kind_str(WeightKind k, uint32_t bits) {
     if (k == WK_FP8)        return "FP8_E4M3";
     if (k == WK_FP8_BLK128) return "FP8_BLK128";
     if (k == WK_INT8)       return "INT8_W8A16";
+    if (k == WK_WHT_I8)     return "W8A8_WHT";
     if (k == WK_F16)        return "F16";
     if (k == WK_BF16)       return "BF16";
     if (k == WK_MXFP4)      return "MXFP4";
@@ -7377,17 +7520,99 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
         }
     }
 
+    /* 7. Verify parallel CPU FWHT-256 weight requantization matches single-threaded reference bit-for-bit (0 ULP)
+     *    and weight_kind_str(WK_WHT_I8) == "W8A8_WHT" */
+    bool wht_mt_ok = (std::strcmp(weight_kind_str(WK_WHT_I8, 8u), "W8A8_WHT") == 0);
+    double wht_st_ms = 0.0, wht_mt_ms = 0.0, wht_mt_speedup = 0.0;
+    @autoreleasepool {
+        const uint32_t Np = 3072u, Kp = 3072u;
+        const size_t totp = static_cast<size_t>(Np) * Kp;
+        std::vector<float> wf_p(totp);
+        std::vector<uint16_t> bf_p(totp);
+        for (size_t i = 0; i < totp; ++i) {
+            /* Deterministic LCG-free trig pattern with occasional channel outliers */
+            float v = static_cast<float>(static_cast<int>((i * 1103515245u + 12345u) >> 16u) & 1023) * (1.0f / 1024.0f) - 0.5f;
+            if ((i & 255u) == 17u) v *= 16.0f;
+            uint16_t bf = host_f32_to_bf16(v);
+            bf_p[i] = bf;
+            wf_p[i] = host_bf16_to_f32(bf);
+        }
+        auto fwht256_ref_scalar = [](float* x) {
+            for (uint32_t s = 1u; s < 256u; s <<= 1u) {
+                uint32_t step = s << 1u;
+                for (uint32_t i = 0u; i < 256u; i += step) {
+                    for (uint32_t j = 0u; j < s; ++j) {
+                        float a = x[i + j];
+                        float b = x[i + j + s];
+                        x[i + j]     = a + b;
+                        x[i + j + s] = a - b;
+                    }
+                }
+            }
+            for (uint32_t i = 0u; i < 256u; ++i) x[i] *= 0.0625f;
+        };
+        std::vector<int8_t> qi_ref(totp);
+        std::vector<float> sc_ref(Np);
+        auto t_st0 = std::chrono::steady_clock::now();
+        {
+            std::vector<float> row_rot(Kp);
+            for (uint32_t r = 0u; r < Np; ++r) {
+                std::memcpy(row_rot.data(), wf_p.data() + static_cast<size_t>(r) * Kp, Kp * sizeof(float));
+                for (uint32_t c = 0u; c < Kp; c += 256u) fwht256_ref_scalar(row_rot.data() + c);
+                float amax = 0.0f;
+                for (uint32_t c = 0u; c < Kp; ++c) amax = std::max(amax, std::fabs(row_rot[c]));
+                float s = (amax > 0.0f) ? (amax / 127.0f) : 1.0f;
+                float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                sc_ref[r] = (amax > 0.0f) ? s : 0.0f;
+                for (uint32_t c = 0u; c < Kp; ++c) {
+                    int q = static_cast<int>(std::lround(row_rot[c] * inv));
+                    qi_ref[static_cast<size_t>(r) * Kp + c] = static_cast<int8_t>(std::max(-127, std::min(127, q)));
+                }
+            }
+        }
+        wht_st_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_st0).count();
+
+        std::vector<int8_t> qi_mt(totp);
+        std::vector<float> sc_mt(Np);
+        /* Warmup GCD pool once, then time pure parallel FWHT-256 requant apples-to-apples against ST reference */
+        host_requant_wht256_parallel_f32(wf_p.data(), qi_mt.data(), sc_mt.data(), Np, Kp);
+        auto t_mt0 = std::chrono::steady_clock::now();
+        host_requant_wht256_parallel_f32(wf_p.data(), qi_mt.data(), sc_mt.data(), Np, Kp);
+        wht_mt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_mt0).count();
+
+        MtlLinear wl_mt, wl_raw;
+        size_t tb_mt = 0, tb_raw = 0;
+        bool ok_mt = pack_host_requant(ctx.dev, wf_p, Np, Kp, "w8a8_wht", wl_mt, tb_mt);
+        bool ok_raw = pack_host_requant_wht256_from_raw(
+            ctx.dev, reinterpret_cast<const uint8_t*>(bf_p.data()), "BF16", Np, Kp, wl_raw, tb_raw);
+
+        if (!ok_mt || !ok_raw || wl_mt.kind != WK_WHT_I8 || wl_raw.kind != WK_WHT_I8 ||
+            std::memcmp(qi_mt.data(), qi_ref.data(), totp) != 0 ||
+            std::memcmp(sc_mt.data(), sc_ref.data(), Np * sizeof(float)) != 0 ||
+            std::memcmp([wl_mt.w contents], qi_ref.data(), totp) != 0 ||
+            std::memcmp([wl_mt.s contents], sc_ref.data(), Np * sizeof(float)) != 0 ||
+            std::memcmp([wl_raw.w contents], qi_ref.data(), totp) != 0 ||
+            std::memcmp([wl_raw.s contents], sc_ref.data(), Np * sizeof(float)) != 0) {
+            wht_mt_ok = false;
+        }
+        wht_mt_speedup = (wht_mt_ms > 0.0) ? (wht_st_ms / wht_mt_ms) : 0.0;
+    }
+
     bool all_pass = (all_q_ok && fa_err_d64 < 6e-3 && fa_err_d128 < 6e-3 && fa_err_d256 < 6e-3 &&
                      wht_cos_min > 0.999 && attn_i8_cos > 0.999 && attn_i8_err < 3e-2 &&
                      hdr_te_ok && lora_canon_ok && lora_splice_err < 1e-4 && wan_tchunk_ok &&
-                     rope_half_err < 1e-5 && lora_err < 1e-4 && cos_pou_err < 1e-5);
+                     wht_mt_ok && rope_half_err < 1e-5 && lora_err < 1e-4 && cos_pou_err < 1e-5);
     std::printf("METAL_DIFF_SELFTEST backend=%s codecs=12 worst_q_rel=%.4f fa_d64=%.3e fa_d128=%.3e fa_d256=%.3e "
                 "wht_cos=%.5f(k256=%.5f,k512=%.5f,m3=%.5f) attn_i8_cos=%.5f attn_i8_err=%.3e "
-                "abba_4096x3072x3072_ms=bf16:%.2f/w8a8_wht:%.2f(%.2fx) hdr_te_rel=%.4f lora_splice=%.3e rope_half=%.3e lora=%.3e cos_pou=%.3e PASS=%d\n",
+                "abba_4096x3072x3072_ms=bf16:%.2f/w8a8_wht:%.2f(%.2fx) "
+                "wht_mt_ok=%d wht_mt_3072x3072_ms=st:%.2f/mt:%.2f(%.2fx) wk_wht=%s "
+                "hdr_te_rel=%.4f lora_splice=%.3e rope_half=%.3e lora=%.3e cos_pou=%.3e PASS=%d\n",
                 ctx.has_m5_nax ? (ctx.force_nax_fp16 ? "M5-NAX-FP16" : "M5-NAX-INT8") : "Metal3",
                 worst_q_rel, fa_err_d64, fa_err_d128, fa_err_d256,
                 wht_cos_min, wht_cos_k256, wht_cos_k512, wht_cos_m3, attn_i8_cos, attn_i8_err,
-                abba_bf16_ms, abba_wht_ms, abba_speedup, hdr_te_rel, lora_splice_err, rope_half_err, lora_err, cos_pou_err,
+                abba_bf16_ms, abba_wht_ms, abba_speedup,
+                wht_mt_ok ? 1 : 0, wht_st_ms, wht_mt_ms, wht_mt_speedup, weight_kind_str(WK_WHT_I8, 8u),
+                hdr_te_rel, lora_splice_err, rope_half_err, lora_err, cos_pou_err,
                 all_pass ? 1 : 0);
     return all_pass ? 0 : 1;
 }
