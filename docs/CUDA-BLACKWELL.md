@@ -27,7 +27,7 @@
 - **Zero-Alloc Blood Dispatch & Sharding Planners (`pkg/cuda_blackwell/blackwell.blood`):**
   - `classify_sku` & VRAM-aware `classify_sku_with_vram` (distinguishing `>= 48 GiB` `95.03 GiB` workstation `RtxPro6000` from `< 48 GiB` consumer `sm_120`, plus C2C coherent `152`-SM `GB300` detection), `classify_heterogeneous_pool`, `plan_h128_moe_sharding`, `plan_blackwell_placement`, `plan_blackwell_routed_moe` (`.PathBStridedZeroSyncTcOverflow` for `routes > 1024`), `plan_blackwell_gdn_dispatch`, `blackwell_sdpa_split_kv`, Law-7 `(n, k)`-only `plan_blackwell_bf16_gemv`, `plan_blackwell_decode_dispatch` (`keep_compact_affine_lm_head: sku == .RtxPro6000`), `BlackwellPrefillShape` + `plan_blackwell_prefill_dispatch`, and C11 FFI hardware verification probes (`be_blackwell_{gemv_split5,decode_collapse,gdn_wy_tc,ple_vram,moe_strided_zerosync,sm120_blockscale}_verify`), all `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` verified.
 
-## Live Dual-Silicon Benchmarks (`erics-dgx-station.local`: GPU 0 `RTX PRO 6000` `sm_120a` vs GPU 1 `GB300` `sm_103a`)
+## Live Dual-Silicon Benchmarks (GPU 0 `RTX PRO 6000` `sm_120a` vs GPU 1 `GB300` `sm_103a`)
 
 | Subsystem / Kernel | `RTX PRO 6000` (`sm_120a`, 188 SMs, `1,792 GB/s` GDDR7) | `DGX Station GB300` (`sm_103a`, 152 SMs, `7.16 TB/s` HBM3e) | Verification Receipt |
 |---|---|---|---|

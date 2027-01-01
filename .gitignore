@@ -38,9 +38,10 @@ CMakeFiles/
 *.bin
 *.ds41j
 
-# Private internal X-Ray, profiling, and benchmark/audit scripts (NEVER commit publicly!)
+# Private internal X-Ray, profiling, research, TODO backlogs, and benchmark/audit scripts (NEVER commit publicly!)
 .bloodengine-private/
 private/
+docs/todo/
 scripts/*xray*
 scripts/*audit*
 *_xray*.py
