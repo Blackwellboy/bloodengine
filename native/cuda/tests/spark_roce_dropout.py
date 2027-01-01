@@ -159,7 +159,7 @@ int main(int argc, char** argv) {
         cpp = tmp / "boot.cpp"
         exe = tmp / "boot"
         cpp.write_text(harness)
-        subprocess.run(["g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", str(cpp), "-o", str(exe)], check=True)
+        subprocess.run(["g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(cpp), "-o", str(exe)], check=True)
 
         def free_port():
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -265,7 +265,7 @@ int main(int argc, char** argv) {
     hex_start = ROCE_CPP.index("bool host_exchange_bytes_op(")
     hex_end = ROCE_CPP.index("bool host_exchange_bytes(", hex_start)
     hex_body = ROCE_CPP[hex_start:hex_end]
-    assert "roce_collective_timeout_ms()" in hex_body and "chrono::seconds>" not in hex_body
+    assert "roce_exchange_timeout_ms(nbytes)" in hex_body and "chrono::seconds>" not in hex_body
 
 
 if __name__ == "__main__":
