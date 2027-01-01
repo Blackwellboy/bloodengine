@@ -673,7 +673,7 @@ static __global__ __launch_bounds__(256, 4) void k_dequant_to_bf16(
 }
 
 /* Warp-reduced multi-row GEMM fallback (M < 4 or unaligned N/K) directly from any WeightKind */
-static __global__ __launch_bounds__(256, 4) void k_diff_qgemm_direct(
+static __global__ __launch_bounds__(256, 2) void k_diff_qgemm_direct(
     uint32_t kind, const void* __restrict__ w, const void* __restrict__ s, const void* __restrict__ b,
     const float* __restrict__ bias, const float* __restrict__ x, float* __restrict__ y,
     uint32_t M, uint32_t N, uint32_t K, uint32_t bits, uint32_t gs, uint32_t wpr)

@@ -122,7 +122,6 @@ struct TestRng {
         return z ^ (z >> 31u);
     }
 
-    uint32_t next_u32() { return static_cast<uint32_t>(next_u64() >> 32u); }
     uint16_t next_u16() { return static_cast<uint16_t>(next_u64() >> 48u); }
 
     double next_uniform() {
