@@ -1530,6 +1530,8 @@ static inline bool k31_load_res_cw(
 struct K31RaggedJangtMoe {
     bool     loaded = false;
     bool     pool_owned = false;
+    bool     strata_offloaded = false;
+    uint32_t strata_layer_idx = 0u;
     uint32_t E_loc = 0u;
     uint32_t ep_start = 0u, ep_end = 0u;
     uint32_t K_lat = 0u, I_ff = 0u;
@@ -1547,6 +1549,12 @@ struct K31RaggedJangtMoe {
     int32_t*  d_w2_W    = nullptr;
     int32_t*  d_p0      = nullptr;
     int32_t*  d_p1      = nullptr;
+
+    /* Per-expert byte offsets inside a Strata GPU slot (used when strata_offloaded == true) */
+    uint32_t* d_strata_off_w1 = nullptr;
+    uint32_t* d_strata_off_w3 = nullptr;
+    uint32_t* d_strata_off_w2 = nullptr;
+    std::vector<uint32_t> h_strata_off_w1, h_strata_off_w3, h_strata_off_w2;
 
     /* Host mirror for M >= 17 grouped TC prefill dispatch (zero D2H readback!) */
     std::vector<uint64_t> h_w1_ptrs, h_w3_ptrs, h_w2_ptrs;
@@ -1568,12 +1576,16 @@ struct K31RaggedJangtMoe {
         }
         cf(d_w1_ptrs); cf(d_w3_ptrs); cf(d_w2_ptrs);
         cf(d_w1_W); cf(d_w2_W); cf(d_p0); cf(d_p1);
+        cf(d_strata_off_w1); cf(d_strata_off_w3); cf(d_strata_off_w2);
         cf(d_w1_scale); cf(d_w3_scale); cf(d_w2_scale);
         cf(d_w13_inv_su); cf(d_w2_inv_su);
+        h_strata_off_w1.clear(); h_strata_off_w3.clear(); h_strata_off_w2.clear();
         h_w1_ptrs.clear(); h_w3_ptrs.clear(); h_w2_ptrs.clear();
         h_w1_W.clear(); h_w2_W.clear(); h_p0.clear(); h_p1.clear();
         loaded = false;
         pool_owned = false;
+        strata_offloaded = false;
+        strata_layer_idx = 0u;
         E_loc = ep_start = ep_end = K_lat = I_ff = 0u;
     }
 
@@ -1828,6 +1840,279 @@ struct K31RaggedJangtMoe {
         K_lat    = k_lat;
         I_ff     = i_ff;
         loaded   = true;
+        return true;
+    }
+
+    /* Wave 26D Strata NVMe Meta-Only Loader:
+     *   - Loads ONLY tiny scales & inv_dpre (2.69 GB across all 92 layers) via coalesced O_DIRECT spans!
+     *   - Leaves 341 GB packed trellis weights (`w1/w2/w3.jt_packed`) on NVMe, registering 1 single
+     *     contiguous `CONTIGUOUS_BLOB` extent per expert whenever back-to-back in the same shard
+     *     (100.0% of Kimi-K3.1-Pro-CYBER-JANGT -> read_amp = 1.000, mincore = 0.00 MB!). */
+    bool load_strata_meta(
+        const TensorStore& ts, const std::string& exp_pfx,
+        uint32_t ep0, uint32_t ep1, uint32_t k_lat, uint32_t i_ff,
+        uint32_t strata_li,
+        std::unordered_map<std::string, uint32_t>& shard_map,
+        std::vector<std::string>& shard_paths,
+        std::vector<BeStrataExpertDesc>& out_descs,
+        uint64_t& out_exp_bytes,
+        uint32_t& out_max_exp_bytes,
+        uint64_t& tot_bytes)
+    {
+        free_gpu();
+        if (ts.is_gguf || ep1 <= ep0 || (k_lat & 127u) != 0u || (i_ff & 127u) != 0u) return false;
+        const uint32_t eloc = ep1 - ep0;
+        const std::string e0p = exp_pfx + "." + std::to_string(ep0);
+        if (!ts.has(e0p + ".w1.jt_packed") || !ts.has(e0p + ".w3.jt_packed") || !ts.has(e0p + ".w2.jt_packed")) {
+            return false;
+        }
+
+        auto get_file_idx = [&](const std::string& path) -> uint32_t {
+            auto it = shard_map.find(path);
+            if (it != shard_map.end()) return it->second;
+            const uint32_t idx = static_cast<uint32_t>(shard_paths.size());
+            shard_map.emplace(path, idx);
+            shard_paths.push_back(path);
+            return idx;
+        };
+
+        auto read_su = [&](const std::string& name, uint32_t len, std::vector<float>& dst) {
+            dst.assign(len, 1.0f);
+            const TensorEntry* te = ts.get(name);
+            if (!te) return;
+            std::vector<uint8_t> raw;
+            if (!ts.read_tensor_host(name, raw)) return;
+            if (te->dtype == "I8" && raw.size() >= len) {
+                const int8_t* p = reinterpret_cast<const int8_t*>(raw.data());
+                for (uint32_t i = 0u; i < len; ++i) dst[i] = static_cast<float>(p[i]);
+            } else if ((te->dtype == "F32" || te->dtype == "F16" || te->dtype == "BF16") &&
+                       raw.size() >= len * (te->dtype == "F32" ? 4u : 2u)) {
+                for (uint32_t i = 0u; i < len; ++i) dst[i] = host_elem_to_f32(raw.data(), te->dtype, i);
+            }
+        };
+        std::vector<float> su_gu, su_dn;
+        read_su(exp_pfx + ".jt_su_gu", k_lat, su_gu);
+        read_su(exp_pfx + ".jt_su_dn", i_ff,  su_dn);
+
+        std::vector<float> h_kbits;
+        if (const TensorEntry* tkb = ts.get(exp_pfx + ".jt_kbits")) {
+            std::vector<uint8_t> rkb;
+            if (ts.read_tensor_host(exp_pfx + ".jt_kbits", rkb)) {
+                const uint32_t nk = static_cast<uint32_t>(tkb->shape.empty() ? 0 : tkb->shape[0]);
+                h_kbits.resize(nk);
+                for (uint32_t i = 0u; i < nk; ++i) h_kbits[i] = host_elem_to_f32(rkb.data(), tkb->dtype, i);
+            }
+        }
+
+        h_w1_W.resize(eloc, 0);
+        h_w2_W.resize(eloc, 0);
+        h_p0.resize(eloc, 0);
+        h_p1.resize(eloc, 0);
+        h_strata_off_w1.resize(eloc, 0u);
+        h_strata_off_w3.resize(eloc, 0u);
+        h_strata_off_w2.resize(eloc, 0u);
+        out_descs.clear();
+        out_descs.resize(eloc);
+
+        struct ScaleJob {
+            const TensorEntry* te;
+            uint32_t le;
+            uint8_t  kind; /* 0=s1, 1=s3, 2=s2, 3=i1, 4=i2 */
+        };
+        std::vector<ScaleJob> sjobs;
+        sjobs.reserve(static_cast<size_t>(eloc) * 5u);
+        std::vector<uint8_t> has_i1(eloc, 0u), has_i2(eloc, 0u);
+
+        for (uint32_t le = 0u; le < eloc; ++le) {
+            const uint32_t eg = ep0 + le;
+            const std::string ep = exp_pfx + "." + std::to_string(eg);
+            const TensorEntry* tw1 = ts.get(ep + ".w1.jt_packed");
+            const TensorEntry* tw3 = ts.get(ep + ".w3.jt_packed");
+            const TensorEntry* tw2 = ts.get(ep + ".w2.jt_packed");
+            const TensorEntry* ts1 = ts.get(ep + ".w1.jt_scale");
+            const TensorEntry* ts3 = ts.get(ep + ".w3.jt_scale");
+            const TensorEntry* ts2 = ts.get(ep + ".w2.jt_scale");
+            const TensorEntry* ti1 = ts.get(ep + ".w1.jt_inv_dpre");
+            const TensorEntry* ti2 = ts.get(ep + ".w2.jt_inv_dpre");
+            if (!tw1 || !tw3 || !tw2 || !ts1 || !ts3 || !ts2 ||
+                tw1->shape.size() != 2 || tw3->shape.size() != 2 || tw2->shape.size() != 2 ||
+                tw1->shape[0] != i_ff || tw3->shape[0] != i_ff || tw2->shape[0] != k_lat ||
+                tw1->shape[1] != tw3->shape[1]) {
+                return false;
+            }
+            const uint32_t w1 = static_cast<uint32_t>(tw1->shape[1]);
+            const uint32_t w2 = static_cast<uint32_t>(tw2->shape[1]);
+            int32_t p0 = 0, p1 = 0;
+            bool ok_rate = false;
+            if (eg < h_kbits.size()) {
+                int32_t kp0 = 0, kp1 = 0;
+                if (k31_jangt_kpat(h_kbits[eg], kp0, kp1) &&
+                    words_match_kpat(k_lat, w1, kp0, kp1) &&
+                    words_match_kpat(i_ff,  w2, kp0, kp1)) {
+                    p0 = kp0; p1 = kp1; ok_rate = true;
+                }
+            }
+            if (!ok_rate && !infer_p0_p1(k_lat, w1, p0, p1)) return false;
+            if (!words_match_kpat(i_ff, w2, p0, p1)) return false;
+            h_w1_W[le] = static_cast<int32_t>(w1);
+            h_w2_W[le] = static_cast<int32_t>(w2);
+            h_p0[le]   = p0;
+            h_p1[le]   = p1;
+
+            BeStrataExpertDesc& d = out_descs[le];
+            d = BeStrataExpertDesc{};
+            d.layer_idx  = strata_li;
+            d.expert_idx = le;
+            d.codec      = BeStrataCodec::JANGT;
+
+            const uint64_t o1 = tw1->data_off, e1 = o1 + tw1->byte_len;
+            const uint64_t o2 = tw2->data_off, e2 = o2 + tw2->byte_len;
+            const uint64_t o3 = tw3->data_off, e3 = o3 + tw3->byte_len;
+            const uint64_t min_o = std::min({o1, o2, o3});
+            const uint64_t max_e = std::max({e1, e2, e3});
+            const uint64_t sum_b = tw1->byte_len + tw2->byte_len + tw3->byte_len;
+            if (tw1->file == tw2->file && tw2->file == tw3->file && (max_e - min_o) == sum_b && sum_b <= UINT32_MAX) {
+                if (!d.add_extent(get_file_idx(tw1->file), min_o, sum_b,
+                                  BeStrataTensorRole::CONTIGUOUS_BLOB, BeStrataCodec::JANGT, 2u, 16u)) {
+                    return false;
+                }
+                h_strata_off_w1[le] = static_cast<uint32_t>(o1 - min_o);
+                h_strata_off_w2[le] = static_cast<uint32_t>(o2 - min_o);
+                h_strata_off_w3[le] = static_cast<uint32_t>(o3 - min_o);
+            } else {
+                d.flags = BE_STRATA_FLAG_MULTI_TENSOR;
+                const uint32_t off_w1 = be_strata_align_up_u32(d.total_bytes, 16u);
+                if (!d.add_extent(get_file_idx(tw1->file), o1, tw1->byte_len, BeStrataTensorRole::GATE_WEIGHT, BeStrataCodec::JANGT, 2u, 16u)) return false;
+                const uint32_t off_w3 = be_strata_align_up_u32(d.total_bytes, 16u);
+                if (!d.add_extent(get_file_idx(tw3->file), o3, tw3->byte_len, BeStrataTensorRole::UP_WEIGHT,   BeStrataCodec::JANGT, 2u, 16u)) return false;
+                const uint32_t off_w2 = be_strata_align_up_u32(d.total_bytes, 16u);
+                if (!d.add_extent(get_file_idx(tw2->file), o2, tw2->byte_len, BeStrataTensorRole::DOWN_WEIGHT, BeStrataCodec::JANGT, 2u, 16u)) return false;
+                h_strata_off_w1[le] = off_w1;
+                h_strata_off_w3[le] = off_w3;
+                h_strata_off_w2[le] = off_w2;
+            }
+            out_exp_bytes += d.total_bytes;
+            if (d.total_bytes > out_max_exp_bytes) out_max_exp_bytes = d.total_bytes;
+
+            sjobs.push_back(ScaleJob{ts1, le, 0u});
+            sjobs.push_back(ScaleJob{ts3, le, 1u});
+            sjobs.push_back(ScaleJob{ts2, le, 2u});
+            if (ti1) { sjobs.push_back(ScaleJob{ti1, le, 3u}); has_i1[le] = 1u; }
+            if (ti2) { sjobs.push_back(ScaleJob{ti2, le, 4u}); has_i2[le] = 1u; }
+        }
+
+        /* Coalesced O_DIRECT read of all scale & inv_dpre tensors (~29 MB/layer in 1-2 syscalls, 0 page cache!) */
+        std::sort(sjobs.begin(), sjobs.end(), [](const ScaleJob& a, const ScaleJob& b) {
+            if (a.te->file != b.te->file) return a.te->file < b.te->file;
+            return a.te->data_off < b.te->data_off;
+        });
+
+        std::vector<uint16_t> hw1_sc(static_cast<size_t>(eloc) * i_ff, 0u);
+        std::vector<uint16_t> hw3_sc(static_cast<size_t>(eloc) * i_ff, 0u);
+        std::vector<uint16_t> hw2_sc(static_cast<size_t>(eloc) * k_lat, 0u);
+        std::vector<uint16_t> hw13_isu(static_cast<size_t>(eloc) * k_lat, 0u);
+        std::vector<uint16_t> hw2_isu(static_cast<size_t>(eloc) * i_ff, 0u);
+
+        std::vector<uint8_t> span_buf;
+        size_t ji = 0u;
+        while (ji < sjobs.size()) {
+            const std::string& fpath = sjobs[ji].te->file;
+            const uint64_t span_start = sjobs[ji].te->data_off;
+            uint64_t span_end = span_start + sjobs[ji].te->byte_len;
+            size_t j_end = ji + 1u;
+            while (j_end < sjobs.size() && sjobs[j_end].te->file == fpath) {
+                const uint64_t noff = sjobs[j_end].te->data_off;
+                const uint64_t nend = noff + sjobs[j_end].te->byte_len;
+                const uint64_t gap  = (noff > span_end) ? (noff - span_end) : 0ULL;
+                const uint64_t new_end = std::max(span_end, nend);
+                if (gap > 262144ULL || (new_end - span_start) > (64ULL << 20)) break;
+                span_end = new_end;
+                ++j_end;
+            }
+            const size_t span_len = static_cast<size_t>(span_end - span_start);
+            if (span_buf.size() < span_len) span_buf.resize(span_len);
+            if (!ts.dio.read_slice(fpath, span_start, span_buf.data(), span_len, ts.use_dio)) return false;
+
+            for (size_t k = ji; k < j_end; ++k) {
+                const ScaleJob& sj = sjobs[k];
+                const uint8_t* src = span_buf.data() + static_cast<size_t>(sj.te->data_off - span_start);
+                const uint32_t le  = sj.le;
+                auto copy_f16 = [&](uint32_t len, uint16_t* dst, const std::vector<float>* mul_su) {
+                    if (!mul_su && sj.te->dtype == "F16") {
+                        std::memcpy(dst, src, static_cast<size_t>(len) * 2ULL);
+                    } else {
+                        for (uint32_t c = 0u; c < len; ++c) {
+                            float v = host_elem_to_f32(src, sj.te->dtype, c);
+                            if (mul_su) v *= (*mul_su)[c];
+                            dst[c] = host_f32_to_fp16_bits(v);
+                        }
+                    }
+                };
+                if (sj.kind == 0u)      copy_f16(i_ff,  hw1_sc.data()   + static_cast<size_t>(le) * i_ff,  nullptr);
+                else if (sj.kind == 1u) copy_f16(i_ff,  hw3_sc.data()   + static_cast<size_t>(le) * i_ff,  nullptr);
+                else if (sj.kind == 2u) copy_f16(k_lat, hw2_sc.data()   + static_cast<size_t>(le) * k_lat, nullptr);
+                else if (sj.kind == 3u) copy_f16(k_lat, hw13_isu.data() + static_cast<size_t>(le) * k_lat, &su_gu);
+                else                    copy_f16(i_ff,  hw2_isu.data()  + static_cast<size_t>(le) * i_ff,  &su_dn);
+            }
+            ji = j_end;
+        }
+        for (uint32_t le = 0u; le < eloc; ++le) {
+            if (!has_i1[le]) {
+                for (uint32_t c = 0u; c < k_lat; ++c) hw13_isu[static_cast<size_t>(le) * k_lat + c] = host_f32_to_fp16_bits(su_gu[c]);
+            }
+            if (!has_i2[le]) {
+                for (uint32_t c = 0u; c < i_ff; ++c) hw2_isu[static_cast<size_t>(le) * i_ff + c] = host_f32_to_fp16_bits(su_dn[c]);
+            }
+        }
+
+        if (cudaMalloc(&d_w1_ptrs,       eloc * sizeof(uint64_t)) != cudaSuccess ||
+            cudaMalloc(&d_w3_ptrs,       eloc * sizeof(uint64_t)) != cudaSuccess ||
+            cudaMalloc(&d_w2_ptrs,       eloc * sizeof(uint64_t)) != cudaSuccess ||
+            cudaMalloc(&d_w1_W,          eloc * sizeof(int32_t))  != cudaSuccess ||
+            cudaMalloc(&d_w2_W,          eloc * sizeof(int32_t))  != cudaSuccess ||
+            cudaMalloc(&d_p0,            eloc * sizeof(int32_t))  != cudaSuccess ||
+            cudaMalloc(&d_p1,            eloc * sizeof(int32_t))  != cudaSuccess ||
+            cudaMalloc(&d_strata_off_w1, eloc * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&d_strata_off_w3, eloc * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&d_strata_off_w2, eloc * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&d_w1_scale,      hw1_sc.size()   * 2ULL)  != cudaSuccess ||
+            cudaMalloc(&d_w3_scale,      hw3_sc.size()   * 2ULL)  != cudaSuccess ||
+            cudaMalloc(&d_w2_scale,      hw2_sc.size()   * 2ULL)  != cudaSuccess ||
+            cudaMalloc(&d_w13_inv_su,    hw13_isu.size() * 2ULL)  != cudaSuccess ||
+            cudaMalloc(&d_w2_inv_su,     hw2_isu.size()  * 2ULL)  != cudaSuccess) {
+            free_gpu();
+            return false;
+        }
+
+        h_w1_ptrs.assign(eloc, 0ULL);
+        h_w3_ptrs.assign(eloc, 0ULL);
+        h_w2_ptrs.assign(eloc, 0ULL);
+        cudaMemset(d_w1_ptrs, 0, eloc * sizeof(uint64_t));
+        cudaMemset(d_w3_ptrs, 0, eloc * sizeof(uint64_t));
+        cudaMemset(d_w2_ptrs, 0, eloc * sizeof(uint64_t));
+        cudaMemcpy(d_w1_W,          h_w1_W.data(),          eloc * sizeof(int32_t),  cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w2_W,          h_w2_W.data(),          eloc * sizeof(int32_t),  cudaMemcpyHostToDevice);
+        cudaMemcpy(d_p0,            h_p0.data(),            eloc * sizeof(int32_t),  cudaMemcpyHostToDevice);
+        cudaMemcpy(d_p1,            h_p1.data(),            eloc * sizeof(int32_t),  cudaMemcpyHostToDevice);
+        cudaMemcpy(d_strata_off_w1, h_strata_off_w1.data(), eloc * sizeof(uint32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_strata_off_w3, h_strata_off_w3.data(), eloc * sizeof(uint32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_strata_off_w2, h_strata_off_w2.data(), eloc * sizeof(uint32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w1_scale,      hw1_sc.data(),          hw1_sc.size()   * 2ULL,  cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w3_scale,      hw3_sc.data(),          hw3_sc.size()   * 2ULL,  cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w2_scale,      hw2_sc.data(),          hw2_sc.size()   * 2ULL,  cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w13_inv_su,    hw13_isu.data(),        hw13_isu.size() * 2ULL,  cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w2_inv_su,     hw2_isu.data(),         hw2_isu.size()  * 2ULL,  cudaMemcpyHostToDevice);
+
+        tot_bytes += (hw1_sc.size() + hw3_sc.size() + hw2_sc.size() + hw13_isu.size() + hw2_isu.size()) * 2ULL
+                   + eloc * (3ULL * sizeof(uint64_t) + 7ULL * sizeof(uint32_t));
+        E_loc            = eloc;
+        ep_start         = ep0;
+        ep_end           = ep1;
+        K_lat            = k_lat;
+        I_ff             = i_ff;
+        strata_layer_idx = strata_li;
+        strata_offloaded = true;
+        loaded           = true;
         return true;
     }
 };
@@ -2396,6 +2681,95 @@ struct Kimi31Runtime {
     /* Standard 3D MoE Scratch (when MOE_3D / MOE_BF16 backend is used) */
     bloodengine::spark::moe3d::Moe3DScratch moe_sc{};
     size_t moe_cap_rg = 0u, moe_cap_ru = 0u, moe_cap_act = 0u, moe_cap_ar = 0u, moe_cap_ut = 0u, moe_cap_ids = 0u;
+
+    /* Wave 26D Live Strata 3-Tier NVMe Expert Offload for Ragged JANGT (406 GB Kimi-K3.1 on 1x Spark!) */
+    std::unique_ptr<bloodengine::spark::strata_gpu::SparkStrataGpuPool> strata_pool;
+    bool                  strata_active              = false;
+    uint32_t              strata_num_layers          = 0u;
+    uint32_t              strata_e_loc               = 0u;
+    uint32_t              strata_num_vram_slots      = 0u;
+    std::vector<uint32_t> strata_prefill_hist;
+    bool                  strata_prefill_dirty       = false;
+    uint64_t              strata_prefill_warmed_tot  = 0ULL;
+    int32_t*              h_strata_ids_pin           = nullptr;
+    size_t                strata_ids_pin_cap         = 0u;
+    uint32_t*             d_strata_active_le         = nullptr;
+    size_t                strata_active_le_cap       = 0u;
+    uint64_t*             h_strata_ptrs_pin          = nullptr;
+    size_t                strata_ptrs_pin_cap        = 0u;
+
+    bool fill_strata_telemetry(be_strata_telemetry_v2_t* out_tel) const {
+        if (!out_tel || !strata_active || !strata_pool) return false;
+        const auto st = strata_pool->telemetry();
+        out_tel->vram_pool_bytes      = st.vram_pool_bytes;
+        out_tel->staging_ring_bytes   = st.staging_ring_bytes;
+        out_tel->ram_tier_bytes       = st.ram_tier_bytes;
+        out_tel->lookups              = st.lookups;
+        out_tel->vram_hits            = st.vram_hits;
+        out_tel->prefetch_hits        = st.prefetch_hits;
+        out_tel->nvme_misses          = st.nvme_misses;
+        out_tel->nvme_read_bytes      = st.nvme_read_bytes;
+        out_tel->l1_prefetches_enq    = st.l1_prefetches_enq;
+        out_tel->l2_prefetches_enq    = st.l2_prefetches_enq;
+        out_tel->prefill_warmed_slots = std::max<uint64_t>(st.prefill_warmed_slots, strata_prefill_warmed_tot);
+        out_tel->num_vram_slots       = st.num_vram_slots;
+        out_tel->offload_active       = 1u;
+        out_tel->read_amp             = st.read_amp;
+        return true;
+    }
+
+    bool ensure_strata_staging(size_t n_ids, size_t n_act) {
+        if (n_ids > strata_ids_pin_cap) {
+            if (h_strata_ids_pin) cudaFreeHost(h_strata_ids_pin);
+            const size_t cap = std::max<size_t>(n_ids, 4096ULL);
+            if (cudaHostAlloc(&h_strata_ids_pin, cap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+                h_strata_ids_pin = nullptr; strata_ids_pin_cap = 0u; return false;
+            }
+            strata_ids_pin_cap = cap;
+        }
+        if (n_act > strata_active_le_cap) {
+            if (d_strata_active_le) cudaFree(d_strata_active_le);
+            const size_t cap = std::max<size_t>(n_act, 1024ULL);
+            if (cudaMalloc(&d_strata_active_le, cap * sizeof(uint32_t)) != cudaSuccess) {
+                d_strata_active_le = nullptr; strata_active_le_cap = 0u; return false;
+            }
+            strata_active_le_cap = cap;
+        }
+        if (n_act > strata_ptrs_pin_cap) {
+            if (h_strata_ptrs_pin) cudaFreeHost(h_strata_ptrs_pin);
+            const size_t cap = std::max<size_t>(n_act, 1024ULL);
+            if (cudaHostAlloc(&h_strata_ptrs_pin, cap * sizeof(uint64_t), cudaHostAllocDefault) != cudaSuccess) {
+                h_strata_ptrs_pin = nullptr; strata_ptrs_pin_cap = 0u; return false;
+            }
+            strata_ptrs_pin_cap = cap;
+        }
+        return true;
+    }
+
+    void strata_fill_lookahead(uint32_t target_sli, const uint32_t* /*cur_les*/, uint32_t /*cur_n*/,
+                               uint32_t* dst, uint32_t& out_c) const
+    {
+        out_c = 0u;
+        if (target_sli >= strata_num_layers || strata_e_loc == 0u) return;
+        const uint32_t max_pred = std::min<uint32_t>(moe_top_k, 16u);
+        /* Only hint from observed prefill histogram for target_sli (never copy uncorrelated same-ID
+         * experts from layer L into L+1/L+2; let SparkStrataGpuPool's online corouted-next &
+         * Markov transition tables supply learned cross-layer predictions cleanly!). */
+        if (strata_prefill_hist.size() == static_cast<size_t>(strata_num_layers) * strata_e_loc) {
+            const uint32_t* th = strata_prefill_hist.data() + static_cast<size_t>(target_sli) * strata_e_loc;
+            for (uint32_t p = 0u; p < max_pred; ++p) {
+                uint32_t best_c = 0u, best_e = strata_e_loc;
+                for (uint32_t ex = 0u; ex < strata_e_loc; ++ex) {
+                    if (th[ex] <= best_c) continue;
+                    bool dup = false;
+                    for (uint32_t q = 0u; q < out_c; ++q) if (dst[q] == ex) { dup = true; break; }
+                    if (!dup) { best_c = th[ex]; best_e = ex; }
+                }
+                if (best_e < strata_e_loc) dst[out_c++] = best_e;
+                else break;
+            }
+        }
+    }
 
     /* Opt-In BePageKinds Fast-Page Weight Arena (`BE_PAGE_KINDS=1`), Wave 20C EXL3 Tiled TC Scratch,
      * Advisory SparkCertifiedLmHead gate, and Wave 23 Switchless RoCE Staging Buffers (TP=3/4) */
@@ -3519,7 +3893,7 @@ struct Kimi31Runtime {
         q_lora           = static_cast<uint32_t>(cfg->get_i64("q_lora_rank", kMlaQLora));
         moe_num_experts  = static_cast<uint32_t>(cfg->get_i64("num_experts", cfg->get_i64("n_routed_experts", kMoeNumExperts)));
         moe_top_k        = static_cast<uint32_t>(cfg->get_i64("num_experts_per_token", cfg->get_i64("num_experts_per_tok", kMoeTopK)));
-        moe_latent_dim   = static_cast<uint32_t>(cfg->get_i64("moe_latent_size", kMoeLatentDim));
+        moe_latent_dim   = static_cast<uint32_t>(cfg->get_i64("moe_latent_size", cfg->get_i64("routed_expert_hidden_size", kMoeLatentDim)));
         moe_inter        = static_cast<uint32_t>(cfg->get_i64("moe_intermediate_size", kMoeInter));
         const uint32_t n_shared = static_cast<uint32_t>(cfg->get_i64("num_shared_experts", cfg->get_i64("n_shared_experts", kMoeNumShared)));
         moe_shared_inter = static_cast<uint32_t>(cfg->get_i64("shared_expert_intermediate_size", static_cast<int64_t>(n_shared) * moe_inter));
@@ -3682,10 +4056,58 @@ struct Kimi31Runtime {
             }
         }
 
-        /* 5. Load All 93 Hybrid Layers */
-        uint32_t cnt_ragged = 0u, cnt_exl3 = 0u, exl3_b2 = 0u, cnt_mxfp8 = 0u, cnt_nvfp4 = 0u, cnt_3d = 0u, cnt_bf16 = 0u;
+        /* 5. Load All 93 Hybrid Layers (+ Wave 26D Auto/Explicit Strata NVMe Offload for Ragged JANGT!) */
+        uint32_t cnt_ragged = 0u, cnt_ragged_strata = 0u, cnt_exl3 = 0u, exl3_b2 = 0u, cnt_mxfp8 = 0u, cnt_nvfp4 = 0u, cnt_3d = 0u, cnt_bf16 = 0u;
         bloodengine::spark::BeWeightPool* hot_pool = weight_pool.page_kinds_active() ? &weight_pool : nullptr;
         layers.resize(num_layers);
+
+        /* Pre-probe total local Ragged JANGT expert bytes (0 disk I/O!) to decide Strata NVMe offload */
+        bool use_ragged_strata = false;
+        uint64_t est_ragged_bytes = 0ULL;
+        {
+            const uint32_t e_cnt_p = ep_end - ep_start;
+            for (uint32_t li = first_k_dense; li < num_layers; ++li) {
+                const std::string lp = pfx + "layers." + std::to_string(li);
+                const std::string mp = k31_has_linear(ts, lp + ".block_sparse_moe.gate")
+                                     ? (lp + ".block_sparse_moe") : (lp + ".mlp");
+                const std::string ep = mp + ".experts." + std::to_string(ep_start);
+                if (!ts.has(ep + ".w1.jt_packed")) continue;
+                for (uint32_t le = 0u; le < e_cnt_p; ++le) {
+                    const std::string eep = mp + ".experts." + std::to_string(ep_start + le);
+                    if (const TensorEntry* t = ts.get(eep + ".w1.jt_packed")) est_ragged_bytes += t->byte_len;
+                    if (const TensorEntry* t = ts.get(eep + ".w2.jt_packed")) est_ragged_bytes += t->byte_len;
+                    if (const TensorEntry* t = ts.get(eep + ".w3.jt_packed")) est_ragged_bytes += t->byte_len;
+                }
+            }
+            if (est_ragged_bytes > 0ULL && !ts.is_gguf) {
+                const char* off_env = std::getenv("BE_EXPERT_OFFLOAD");
+                const char* vb_env  = std::getenv("BE_EXPERT_VRAM_MB");
+                const bool force_off = (off_env && (std::strcmp(off_env, "0") == 0 || std::strcmp(off_env, "off") == 0 || std::strcmp(off_env, "none") == 0));
+                const bool force_on  = (off_env && (std::strcmp(off_env, "nvme") == 0 || std::strcmp(off_env, "1") == 0 || std::strcmp(off_env, "on") == 0)) ||
+                                       (vb_env && vb_env[0] != '\0');
+                if (!force_off) {
+                    if (force_on) {
+                        use_ragged_strata = true;
+                    } else {
+                        size_t free_b = 0u, total_b = 0u;
+                        (void)cudaMemGetInfo(&free_b, &total_b);
+                        const uint64_t avail_kb = read_memavailable_kb();
+                        uint64_t avail_b = (free_b > 0u) ? static_cast<uint64_t>(free_b) : (avail_kb * 1024ULL);
+                        if (avail_kb > 0ULL && avail_kb * 1024ULL < avail_b) avail_b = avail_kb * 1024ULL;
+                        /* Reserve ~70 GB for backbone+KV+scratch; auto-engage Strata when routed experts won't fit! */
+                        const uint64_t backbone_est = (70ULL << 30) / std::max<uint32_t>(tp_ws, 1u);
+                        if (avail_b > 0ULL && est_ragged_bytes + backbone_est > avail_b) {
+                            use_ragged_strata = true;
+                        }
+                    }
+                }
+            }
+        }
+        std::unordered_map<std::string, uint32_t> strata_shard_map;
+        std::vector<std::string> strata_shard_paths;
+        std::vector<std::vector<BeStrataExpertDesc>> strata_pending_descs;
+        uint64_t strata_tot_exp_bytes = 0ULL;
+        uint32_t strata_max_exp_bytes = 0u;
 
         for (uint32_t li = 0u; li < num_layers; ++li) {
             Layer& L = layers[li];
@@ -3914,10 +4336,25 @@ struct Kimi31Runtime {
                     }
                 }
 
-                /* Routed Experts: 1) Ragged JANGT -> 1b) Wave 20C Native 3D EXL3 -> 2) 3D Stacked/Per-Expert Moe3DProj -> 3) 3D BF16 */
+                /* Routed Experts: 1) Ragged JANGT (Strata NVMe or Full-VRAM) -> 1b) Wave 20C Native 3D EXL3 -> 2) 3D Stacked/Per-Expert -> 3) 3D BF16 */
                 const std::string ep = mp + ".experts";
                 const uint32_t e_cnt = ep_end - ep_start;
-                if (L.ragged_moe.load(ts, ep, ep_start, ep_end, exp_k_in, moe_inter, tot_bytes, hot_pool)) {
+                if (use_ragged_strata) {
+                    const uint32_t sli = static_cast<uint32_t>(strata_pending_descs.size());
+                    std::vector<BeStrataExpertDesc> layer_descs;
+                    if (L.ragged_moe.load_strata_meta(
+                            ts, ep, ep_start, ep_end, exp_k_in, moe_inter, sli,
+                            strata_shard_map, strata_shard_paths, layer_descs,
+                            strata_tot_exp_bytes, strata_max_exp_bytes, tot_bytes)) {
+                        strata_pending_descs.push_back(std::move(layer_descs));
+                        L.moe_kind = MOE_RAGGED;
+                        ++cnt_ragged;
+                        ++cnt_ragged_strata;
+                    } else {
+                        free_gpu();
+                        return false;
+                    }
+                } else if (L.ragged_moe.load(ts, ep, ep_start, ep_end, exp_k_in, moe_inter, tot_bytes, hot_pool)) {
                     L.moe_kind = MOE_RAGGED;
                     ++cnt_ragged;
                 } else {
@@ -4012,7 +4449,9 @@ struct Kimi31Runtime {
         }
 
         /* Summarize quantization format */
-        if (cnt_ragged > 0u) {
+        if (cnt_ragged_strata > 0u) {
+            snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "CYBER-JANGT (Strata NVMe L12V2 + Q8 + Q6)");
+        } else if (cnt_ragged > 0u) {
             snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "CYBER-JANGT (Ragged L12V2 + Q8 + Q6)");
         } else if (cnt_exl3 > 0u) {
             snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "EXL3-3D (%.1fbpw %uL)", 0.5 * exl3_b2, cnt_exl3);
@@ -4031,12 +4470,99 @@ struct Kimi31Runtime {
         loaded = true;
 
         /* 6. Optional Bundled Native DFlash2 MLA Drafter (never fails backbone load!) + advisory SparkCertifiedLmHead */
-        try {
-            (void)load_dflash2(e, mpath, is_gguf, tot_bytes, kv_tot);
-        } catch (const TensorLoadError&) {
-            free_df2_gpu();
+        const char* nodf2_env = std::getenv("BE_NO_DFLASH2");
+        if (!(nodf2_env && nodf2_env[0] == '1')) {
+            try {
+                (void)load_dflash2(e, mpath, is_gguf, tot_bytes, kv_tot);
+            } catch (const TensorLoadError&) {
+                free_df2_gpu();
+            }
         }
         ensure_kimi31_cert_head(e);
+
+        /* 7. Initialize SparkStrataGpuPool AFTER all resident backbone/drafter weights are allocated
+         *    so UMA headroom is measured cleanly (0 B RAM tier, O_DIRECT + io_uring READ_FIXED, 7 ms APST)! */
+        if (cnt_ragged_strata > 0u && !strata_pending_descs.empty()) {
+            using namespace bloodengine::spark::strata_gpu;
+            const uint32_t s_layers = static_cast<uint32_t>(strata_pending_descs.size());
+            const uint32_t s_eloc   = ep_end - ep_start;
+            /* +2 pages slack guarantees unaligned safetensors offsets fit in IORING_OP_READ_FIXED staging! */
+            const uint32_t eff_max_exp = strata_max_exp_bytes + 2u * BE_STRATA_PAGE_ALIGN;
+
+            uint64_t vram_budget = 0ULL;
+            if (const char* vb_env = std::getenv("BE_EXPERT_VRAM_MB"); vb_env && vb_env[0]) {
+                const long mb = std::strtol(vb_env, nullptr, 10);
+                vram_budget = (mb > 0) ? (static_cast<uint64_t>(mb) << 20u) : 0ULL;
+            } else {
+                size_t free_b = 0u, total_b = 0u;
+                (void)cudaMemGetInfo(&free_b, &total_b);
+                const uint64_t avail_kb = read_memavailable_kb();
+                uint64_t avail_b = (free_b > 0u) ? static_cast<uint64_t>(free_b) : (avail_kb * 1024ULL);
+                if (avail_kb > 0ULL && avail_kb * 1024ULL < avail_b) avail_b = avail_kb * 1024ULL;
+                const uint64_t headroom = std::min<uint64_t>(16ULL << 30, avail_b / 3ULL);
+                vram_budget = (avail_b > headroom) ? (avail_b - headroom) : 0ULL;
+                if (vram_budget > strata_tot_exp_bytes) vram_budget = strata_tot_exp_bytes;
+            }
+            bool lookahead_on = true;
+            if (const char* la_env = std::getenv("BE_EXPERT_LOOKAHEAD"); la_env && la_env[0]) {
+                lookahead_on = (std::strcmp(la_env, "0") != 0 && std::strcmp(la_env, "off") != 0);
+            }
+
+            SparkStrataGpuConfig scfg{};
+            scfg.num_layers            = s_layers;
+            scfg.experts_per_layer     = s_eloc;
+            scfg.top_k                 = std::max<uint32_t>(moe_top_k, 1u);
+            scfg.max_batch_tokens      = std::max<uint32_t>(e->max_m, 16u);
+            scfg.max_expert_bytes      = eff_max_exp;
+            scfg.total_expert_bytes    = strata_tot_exp_bytes;
+            scfg.vram_budget_bytes     = vram_budget;
+            scfg.is_uma                = true;
+            scfg.allow_ram_on_uma      = false;
+            scfg.global_shared_pool    = true;
+            scfg.enable_async_prefetch = lookahead_on;
+            scfg.enable_pdl            = true;
+
+            auto pool = std::make_unique<SparkStrataGpuPool>();
+            if (pool->init(scfg) != 0) {
+                free_gpu();
+                return false;
+            }
+            bool reg_ok = true;
+            for (const auto& spath : strata_shard_paths) {
+                if (pool->register_shard_file(spath.c_str()) < 0) { reg_ok = false; break; }
+            }
+            for (uint32_t sli = 0u; reg_ok && sli < s_layers; ++sli) {
+                for (const auto& d : strata_pending_descs[sli]) {
+                    if (!pool->register_expert(d)) { reg_ok = false; break; }
+                }
+            }
+            if (!reg_ok || !ensure_strata_staging(static_cast<size_t>(std::max<uint32_t>(e->max_m, 16u)) * moe_top_k, s_eloc)) {
+                pool->close();
+                free_gpu();
+                return false;
+            }
+            strata_pool              = std::move(pool);
+            strata_active            = true;
+            strata_num_layers        = s_layers;
+            strata_e_loc             = s_eloc;
+            const auto st_init       = strata_pool->telemetry();
+            strata_num_vram_slots    = st_init.num_vram_slots;
+            strata_prefill_hist.assign(static_cast<size_t>(s_layers) * s_eloc, 0u);
+            strata_prefill_dirty     = false;
+            strata_prefill_warmed_tot = 0ULL;
+            if (tp_rank == 0u) {
+                fprintf(stderr,
+                        "[spark_kimi31] Strata NVMe active: %u MoE layers x %u experts (%.2f GB on NVMe), "
+                        "GPU pool=%.2f GB (%u slots @ %.2f MB), staging=%.1f MB, ram_tier=%llu B, "
+                        "direct_io=%d, uring=%d, keepalive=%ums\n",
+                        s_layers, s_eloc, static_cast<double>(strata_tot_exp_bytes) / 1e9,
+                        static_cast<double>(st_init.vram_pool_bytes) / 1e9, st_init.num_vram_slots,
+                        static_cast<double>(st_init.slot_stride_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(st_init.staging_ring_bytes) / (1024.0 * 1024.0),
+                        static_cast<unsigned long long>(st_init.ram_tier_bytes),
+                        st_init.direct_io_enabled ? 1 : 0, st_init.uring_enabled ? 1 : 0, st_init.keepalive_interval_ms);
+            }
+        }
         return true;
     }
 
@@ -4069,6 +4595,16 @@ struct Kimi31Runtime {
             }
         }
         k31_run_linear(e, L.moe_router, d_router_in, e->d_moe_grp_logits, M, true);
+
+        const bool use_strata_rm = rm.strata_offloaded && strata_active && strata_pool;
+
+        /* Warm hottest prefill experts into Strata GPU pool right before Decode Token 0! */
+        if (use_strata_rm && M == 1u && strata_prefill_dirty && rm.strata_layer_idx == 0u) {
+            const auto wres = strata_pool->warm_from_prefill(
+                strata_prefill_hist.data(), strata_prefill_hist.size(), e->stream);
+            strata_prefill_warmed_tot += wres.warmed_slots;
+            strata_prefill_dirty = false;
+        }
 
 #ifdef BE_HAS_CUBLASLT
         const uint32_t max_gate_cols = std::max(e->inter_loc, e->info.hidden_size);
@@ -4115,6 +4651,11 @@ struct Kimi31Runtime {
                     ++exp_cnt[static_cast<uint32_t>(gid) - rm.ep_start];
                 }
             }
+            if (use_strata_rm && strata_prefill_hist.size() == static_cast<size_t>(strata_num_layers) * strata_e_loc) {
+                uint32_t* lhist = strata_prefill_hist.data() + static_cast<size_t>(rm.strata_layer_idx) * strata_e_loc;
+                for (uint32_t le = 0u; le < rm.E_loc; ++le) lhist[le] += exp_cnt[le];
+                strata_prefill_dirty = true;
+            }
             std::vector<uint32_t> exp_offs(rm.E_loc + 1u, 0u);
             for (uint32_t le = 0u; le < rm.E_loc; ++le) exp_offs[le + 1u] = exp_offs[le] + exp_cnt[le];
             const uint32_t tot_local = exp_offs[rm.E_loc];
@@ -4142,284 +4683,394 @@ struct Kimi31Runtime {
             cudaMemcpyAsync(d_rj_exp_wts,  exp_wts.data(),  static_cast<size_t>(tot_local) * sizeof(float),
                             cudaMemcpyHostToDevice, e->stream);
 
-            std::vector<int32_t> sm_gids, sm_toks;
-            std::vector<float>   sm_wts;
-            sm_gids.reserve(tot_local);
-            sm_toks.reserve(tot_local);
-            sm_wts.reserve(tot_local);
+            std::vector<uint32_t> active_les;
+            active_les.reserve(rm.E_loc);
+            for (uint32_t le = 0u; le < rm.E_loc; ++le) {
+                if (exp_cnt[le] > 0u) active_les.push_back(le);
+            }
+            const uint32_t wave_cap = use_strata_rm
+                ? std::max<uint32_t>(strata_num_vram_slots, moe_top_k)
+                : static_cast<uint32_t>(active_les.size());
 
-            /* 3. Grouped Single-Dequant BF16 Tensor-Core GEMM only for hot experts with cnt >= tc_min_rows
-             *    (default 24u; avoids 14.2x BF16 DRAM write+read bounce on sparse prefill experts!) */
             const uint32_t tc_min_rows = k31_tc_min_rows();
             const uint32_t dq_bx_13 = ((rm.K_lat >> 3u) + 255u) / 256u;
             const uint32_t dq_bx_2  = ((rm.I_ff  >> 3u) + 255u) / 256u;
             const uint32_t sc_bx    = (rm.K_lat + 255u) / 256u;
+            const bool use_pdl  = frontier_pdl_enabled();
+            const bool use_grp4 = k31_grp4_enabled() &&
+                                  (d_rj_grp_le != nullptr) && (d_rj_grp_cnt != nullptr) &&
+                                  (d_rj_grp_slots != nullptr) && (d_rj_num_groups != nullptr);
 
-            for (uint32_t le = 0u; le < rm.E_loc; ++le) {
-                const uint32_t beg = exp_offs[le];
-                const uint32_t cnt = exp_offs[le + 1u] - beg;
-                if (cnt == 0u) continue;
-                if (cnt < tc_min_rows) {
-                    const int32_t gid = static_cast<int32_t>(rm.ep_start + le);
-                    for (uint32_t i = 0u; i < cnt; ++i) {
-                        sm_gids.push_back(gid);
-                        sm_toks.push_back(exp_toks[beg + i]);
-                        sm_wts.push_back(exp_wts[beg + i]);
-                    }
-                    continue;
-                }
-
-                const uint32_t w1_W = static_cast<uint32_t>(rm.h_w1_W[le]);
-                const uint32_t w2_W = static_cast<uint32_t>(rm.h_w2_W[le]);
-                const uint32_t p0   = static_cast<uint32_t>(rm.h_p0[le]);
-                const uint32_t p1   = static_cast<uint32_t>(rm.h_p1[le]);
-                const uint32_t* w1_base = reinterpret_cast<const uint32_t*>(rm.h_w1_ptrs[le]);
-                const uint32_t* w3_base = reinterpret_cast<const uint32_t*>(rm.h_w3_ptrs[le]);
-                const uint32_t* w2_base = reinterpret_cast<const uint32_t*>(rm.h_w2_ptrs[le]);
-                const __half*   w1_sc   = rm.d_w1_scale   + static_cast<size_t>(le) * rm.I_ff;
-                const __half*   w3_sc   = rm.d_w3_scale   + static_cast<size_t>(le) * rm.I_ff;
-                const __half*   w2_sc   = rm.d_w2_scale   + static_cast<size_t>(le) * rm.K_lat;
-                const __half*   w13_isu = rm.d_w13_inv_su + static_cast<size_t>(le) * rm.K_lat;
-                const __half*   w2_isu  = rm.d_w2_inv_su  + static_cast<size_t>(le) * rm.I_ff;
-
-                for (uint32_t c0 = 0u; c0 < cnt; c0 += max_tc_rows) {
-                    const uint32_t rc      = std::min(max_tc_rows, cnt - c0);
-                    const uint32_t M_pad_e = (rc + 15u) & ~15u;
-                    const int32_t* d_etok  = d_rj_exp_toks + beg + c0;
-                    const float*   d_ewt   = d_rj_exp_wts  + beg + c0;
-
-                    /* 3a. Gather x * w13_inv_su -> FWHT128 -> BF16 [M_pad_e, K_lat] */
-                    e->bf16_x_last_ptr = nullptr;
-                    k_k31rt_gather_invsu_fwht128_bf16_pad<<<M_pad_e, 256, 0, e->stream>>>(
-                        d_lat_x, d_etok, w13_isu, e->d_bf16_x, rc, M_pad_e, rm.K_lat);
-                    e->cur_launches++;
-
-                    /* 3b. Dequant W1 once -> cuBLASLt BF16 TC GEMM -> e->d_gate [M_pad_e, I_ff] */
-                    bool tc_ok = true;
-                    for (uint32_t n0 = 0u; tc_ok && n0 < rm.I_ff; n0 += n_tile_13) {
-                        const uint32_t nc = std::min(n_tile_13, rm.I_ff - n0);
-                        k_k31_ragged_jangt_dequant_bf16<<<dim3(dq_bx_13, nc), 256, 0, e->stream>>>(
-                            w1_base + static_cast<size_t>(n0) * w1_W, w1_sc + n0,
-                            e->d_bf16_w, nc, rm.K_lat, w1_W, p0, p1);
-                        e->cur_launches++;
-                        tc_ok = k31_run_cublaslt_bf16_tile(
-                            e, e->d_bf16_w, e->d_bf16_x, e->d_gate, M_pad_e, rm.I_ff, n0, nc, rm.K_lat);
-                    }
-
-                    /* 3c. Dequant W3 once -> cuBLASLt BF16 TC GEMM -> e->d_up [M_pad_e, I_ff] */
-                    for (uint32_t n0 = 0u; tc_ok && n0 < rm.I_ff; n0 += n_tile_13) {
-                        const uint32_t nc = std::min(n_tile_13, rm.I_ff - n0);
-                        k_k31_ragged_jangt_dequant_bf16<<<dim3(dq_bx_13, nc), 256, 0, e->stream>>>(
-                            w3_base + static_cast<size_t>(n0) * w1_W, w3_sc + n0,
-                            e->d_bf16_w, nc, rm.K_lat, w1_W, p0, p1);
-                        e->cur_launches++;
-                        tc_ok = k31_run_cublaslt_bf16_tile(
-                            e, e->d_bf16_w, e->d_bf16_x, e->d_up, M_pad_e, rm.I_ff, n0, nc, rm.K_lat);
-                    }
-
-                    /* 3d. Fused SiTU-GLU * w2_inv_su -> FWHT128 -> BF16 [M_pad_e, I_ff] */
-                    if (tc_ok) {
-                        k_k31rt_situ_invsu_fwht128_bf16_pad<<<M_pad_e, 256, 0, e->stream>>>(
-                            e->d_gate, e->d_up, w2_isu, e->d_bf16_x, rc, M_pad_e, rm.I_ff,
-                            situ_beta, situ_linear_beta);
-                        e->cur_launches++;
-                    }
-
-                    /* 3e. Dequant W2 once -> cuBLASLt BF16 TC GEMM -> e->d_o [M_pad_e, K_lat] */
-                    for (uint32_t n0 = 0u; tc_ok && n0 < rm.K_lat; n0 += n_tile_2) {
-                        const uint32_t nc = std::min(n_tile_2, rm.K_lat - n0);
-                        k_k31_ragged_jangt_dequant_bf16<<<dim3(dq_bx_2, nc), 256, 0, e->stream>>>(
-                            w2_base + static_cast<size_t>(n0) * w2_W, w2_sc + n0,
-                            e->d_bf16_w, nc, rm.I_ff, w2_W, p0, p1);
-                        e->cur_launches++;
-                        tc_ok = k31_run_cublaslt_bf16_tile(
-                            e, e->d_bf16_w, e->d_bf16_x, e->d_o, M_pad_e, rm.K_lat, n0, nc, rm.I_ff);
-                    }
-
-                    if (tc_ok) {
-                        /* 3f. Race-free Weighted Scatter-Add (distinct token rows within expert le!) */
-                        k_k31rt_scatter_add_weighted_f32<<<dim3(sc_bx, rc), 256, 0, e->stream>>>(
-                            e->d_o, d_etok, d_ewt, d_lat_y, rc, rm.K_lat);
-                        e->cur_launches++;
-                    } else {
-                        /* Seamless fallback to GEMV if cuBLASLt declined a tile shape */
-                        const int32_t gid = static_cast<int32_t>(rm.ep_start + le);
-                        for (uint32_t i = 0u; i < rc; ++i) {
-                            sm_gids.push_back(gid);
-                            sm_toks.push_back(exp_toks[beg + c0 + i]);
-                            sm_wts.push_back(exp_wts[beg + c0 + i]);
-                        }
-                    }
-                }
+            std::vector<uint64_t> wave_w1_ptr(rm.E_loc, 0ULL);
+            std::vector<uint64_t> wave_w3_ptr(rm.E_loc, 0ULL);
+            std::vector<uint64_t> wave_w2_ptr(rm.E_loc, 0ULL);
+            if (!use_strata_rm) {
+                wave_w1_ptr = rm.h_w1_ptrs;
+                wave_w3_ptr = rm.h_w3_ptrs;
+                wave_w2_ptr = rm.h_w2_ptrs;
             }
 
-            /* 4. Zero-DRAM-Dequant Tiled-SMEM G<=4 Ragged JANGT + Atomic-Free CSR Combine for 1 <= cnt < tc_min_rows */
-            const uint32_t n_sm = static_cast<uint32_t>(sm_gids.size());
-            if (n_sm > 0u) {
-                constexpr uint32_t kSmChunk = 256u;
-                const bool use_pdl  = frontier_pdl_enabled();
-                const bool use_grp4 = k31_grp4_enabled() &&
-                                      (d_rj_grp_le != nullptr) && (d_rj_grp_cnt != nullptr) &&
-                                      (d_rj_grp_slots != nullptr) && (d_rj_num_groups != nullptr);
-                std::vector<int32_t>  tok_to_u(M, -1);
-                std::vector<int32_t>  h_comb_toks;
-                std::vector<int32_t>  h_comb_offs;
-                std::vector<int32_t>  h_comb_slots;
-                std::vector<float>    h_comb_wts;
-                std::vector<int32_t>  h_u_cnt;
-                std::vector<int32_t>  h_grp_le;
-                std::vector<uint32_t> h_grp_cnt;
-                std::vector<uint32_t> h_grp_slots;
-                h_comb_toks.reserve(kSmChunk);
-                h_comb_offs.reserve(kSmChunk + 1u);
-                h_comb_slots.reserve(kSmChunk);
-                h_comb_wts.reserve(kSmChunk);
-                h_u_cnt.reserve(kSmChunk);
-                h_grp_le.reserve(kSmChunk);
-                h_grp_cnt.reserve(kSmChunk);
-                h_grp_slots.reserve(kSmChunk * 4u);
+            std::vector<int32_t> sm_gids, sm_toks;
+            std::vector<float>   sm_wts;
+            std::vector<int32_t>  tok_to_u(M, -1);
+            std::vector<int32_t>  h_comb_toks, h_comb_offs, h_comb_slots, h_u_cnt, h_grp_le;
+            std::vector<float>    h_comb_wts;
+            std::vector<uint32_t> h_grp_cnt, h_grp_slots;
+            constexpr uint32_t kSmChunk = 256u;
 
-                for (uint32_t s0 = 0u; s0 < n_sm; ) {
-                    uint32_t sc = std::min(kSmChunk, n_sm - s0);
-                    if (use_grp4 && s0 + sc < n_sm && sc > 16u) {
-                        /* Keep an expert's contiguous run intact across chunk boundary when possible */
-                        const int32_t boundary_gid = sm_gids[s0 + sc];
-                        uint32_t back = sc;
-                        while (back > 16u && sm_gids[s0 + back - 1u] == boundary_gid) {
-                            --back;
+            for (size_t w0 = 0u; w0 < active_les.size(); w0 += wave_cap) {
+                const uint32_t w_cnt = static_cast<uint32_t>(std::min<size_t>(wave_cap, active_les.size() - w0));
+                const bool is_last_wave = (w0 + w_cnt >= active_les.size());
+
+                if (use_strata_rm) {
+                    if (!ensure_strata_staging(total_slots, w_cnt)) return;
+                    uint32_t l1_pred[32]{}, l2_pred[32]{};
+                    uint32_t l1_cnt = 0u, l2_cnt = 0u;
+                    if (is_last_wave) {
+                        strata_fill_lookahead(rm.strata_layer_idx + 1u, active_les.data() + w0, w_cnt, l1_pred, l1_cnt);
+                        strata_fill_lookahead(rm.strata_layer_idx + 2u, active_les.data() + w0, w_cnt, l2_pred, l2_cnt);
+                    }
+                    const auto sres = strata_pool->resolve_layer_batch(
+                        rm.strata_layer_idx, active_les.data() + w0, w_cnt, 1u, e->stream,
+                        (is_last_wave && l1_cnt) ? l1_pred : nullptr, is_last_wave ? l1_cnt : 0u,
+                        (is_last_wave && l2_cnt) ? l2_pred : nullptr, is_last_wave ? l2_cnt : 0u);
+                    if (sres.status != 0 || !sres.d_active_ptrs) return;
+                    cudaMemcpyAsync(d_strata_active_le, active_les.data() + w0,
+                                    static_cast<size_t>(w_cnt) * sizeof(uint32_t), cudaMemcpyHostToDevice, e->stream);
+                    k31_pdl_launch(e->stream, dim3((w_cnt + 255u) / 256u), dim3(256u), use_pdl,
+                                   k_k31_scatter_strata_ptrs,
+                                   d_strata_active_le, sres.d_active_ptrs,
+                                   rm.d_strata_off_w1, rm.d_strata_off_w3, rm.d_strata_off_w2,
+                                   rm.d_w1_ptrs, rm.d_w3_ptrs, rm.d_w2_ptrs, w_cnt, rm.E_loc);
+                    e->cur_launches++;
+                    bool any_hot = false;
+                    for (uint32_t wi = 0u; wi < w_cnt; ++wi) {
+                        if (exp_cnt[active_les[w0 + wi]] >= tc_min_rows) { any_hot = true; break; }
+                    }
+                    if (any_hot) {
+                        cudaMemcpyAsync(h_strata_ptrs_pin, sres.d_active_ptrs,
+                                        static_cast<size_t>(w_cnt) * sizeof(uint64_t), cudaMemcpyDeviceToHost, e->stream);
+                        cudaStreamSynchronize(e->stream);
+                        for (uint32_t wi = 0u; wi < w_cnt; ++wi) {
+                            const uint32_t le = active_les[w0 + wi];
+                            const uint64_t bp = h_strata_ptrs_pin[wi];
+                            wave_w1_ptr[le] = bp + rm.h_strata_off_w1[le];
+                            wave_w3_ptr[le] = bp + rm.h_strata_off_w3[le];
+                            wave_w2_ptr[le] = bp + rm.h_strata_off_w2[le];
                         }
-                        if (back >= kSmChunk - 32u) sc = back;
                     }
-                    h_comb_toks.clear();
-                    h_u_cnt.clear();
-                    for (uint32_t i = 0u; i < sc; ++i) {
-                        const int32_t t = sm_toks[s0 + i];
-                        int32_t u = tok_to_u[static_cast<size_t>(t)];
-                        if (u < 0) {
-                            u = static_cast<int32_t>(h_comb_toks.size());
-                            tok_to_u[static_cast<size_t>(t)] = u;
-                            h_comb_toks.push_back(t);
-                            h_u_cnt.push_back(0);
+                }
+
+                sm_gids.clear(); sm_toks.clear(); sm_wts.clear();
+                for (uint32_t wi = 0u; wi < w_cnt; ++wi) {
+                    const uint32_t le  = active_les[w0 + wi];
+                    const uint32_t beg = exp_offs[le];
+                    const uint32_t cnt = exp_offs[le + 1u] - beg;
+                    if (cnt == 0u) continue;
+                    if (cnt < tc_min_rows) {
+                        const int32_t gid = static_cast<int32_t>(rm.ep_start + le);
+                        for (uint32_t i = 0u; i < cnt; ++i) {
+                            sm_gids.push_back(gid);
+                            sm_toks.push_back(exp_toks[beg + i]);
+                            sm_wts.push_back(exp_wts[beg + i]);
                         }
-                        ++h_u_cnt[static_cast<size_t>(u)];
+                        continue;
                     }
-                    const uint32_t U = static_cast<uint32_t>(h_comb_toks.size());
-                    h_comb_offs.resize(U + 1u);
-                    h_comb_offs[0] = 0;
-                    for (uint32_t u = 0u; u < U; ++u) h_comb_offs[u + 1u] = h_comb_offs[u] + h_u_cnt[u];
 
-                    std::vector<int32_t> u_cur(h_comb_offs.begin(), h_comb_offs.begin() + U);
-                    h_comb_slots.resize(sc);
-                    h_comb_wts.resize(sc);
-                    for (uint32_t i = 0u; i < sc; ++i) {
-                        const int32_t u = tok_to_u[static_cast<size_t>(sm_toks[s0 + i])];
-                        const int32_t p = u_cur[static_cast<size_t>(u)]++;
-                        h_comb_slots[static_cast<size_t>(p)] = static_cast<int32_t>(i);
-                        h_comb_wts[static_cast<size_t>(p)]   = sm_wts[s0 + i];
-                    }
-                    for (uint32_t u = 0u; u < U; ++u) tok_to_u[static_cast<size_t>(h_comb_toks[u])] = -1;
+                    const uint32_t w1_W = static_cast<uint32_t>(rm.h_w1_W[le]);
+                    const uint32_t w2_W = static_cast<uint32_t>(rm.h_w2_W[le]);
+                    const uint32_t p0   = static_cast<uint32_t>(rm.h_p0[le]);
+                    const uint32_t p1   = static_cast<uint32_t>(rm.h_p1[le]);
+                    const uint32_t* w1_base = reinterpret_cast<const uint32_t*>(wave_w1_ptr[le]);
+                    const uint32_t* w3_base = reinterpret_cast<const uint32_t*>(wave_w3_ptr[le]);
+                    const uint32_t* w2_base = reinterpret_cast<const uint32_t*>(wave_w2_ptr[le]);
+                    const __half*   w1_sc   = rm.d_w1_scale   + static_cast<size_t>(le) * rm.I_ff;
+                    const __half*   w3_sc   = rm.d_w3_scale   + static_cast<size_t>(le) * rm.I_ff;
+                    const __half*   w2_sc   = rm.d_w2_scale   + static_cast<size_t>(le) * rm.K_lat;
+                    const __half*   w13_isu = rm.d_w13_inv_su + static_cast<size_t>(le) * rm.K_lat;
+                    const __half*   w2_isu  = rm.d_w2_inv_su  + static_cast<size_t>(le) * rm.I_ff;
 
-                    cudaMemcpyAsync(d_rj_top_ids,    sm_gids.data() + s0, static_cast<size_t>(sc) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-                    cudaMemcpyAsync(d_rj_small_toks, sm_toks.data() + s0, static_cast<size_t>(sc) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-                    cudaMemcpyAsync(d_rj_comb_slots, h_comb_slots.data(), static_cast<size_t>(sc) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-                    cudaMemcpyAsync(d_rj_comb_wts,   h_comb_wts.data(),   static_cast<size_t>(sc) * sizeof(float),   cudaMemcpyHostToDevice, e->stream);
-                    cudaMemcpyAsync(d_rj_comb_toks,  h_comb_toks.data(),  static_cast<size_t>(U)  * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-                    cudaMemcpyAsync(d_rj_comb_offs,  h_comb_offs.data(),  static_cast<size_t>(U + 1u) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+                    for (uint32_t c0 = 0u; c0 < cnt; c0 += max_tc_rows) {
+                        const uint32_t rc      = std::min(max_tc_rows, cnt - c0);
+                        const uint32_t M_pad_e = (rc + 15u) & ~15u;
+                        const int32_t* d_etok  = d_rj_exp_toks + beg + c0;
+                        const float*   d_ewt   = d_rj_exp_wts  + beg + c0;
 
-                    if (use_grp4) {
-                        /* Pack already-sorted local expert runs into tight G <= 4 groups (0 wasted CTAs!) */
-                        h_grp_le.clear();
-                        h_grp_cnt.clear();
-                        h_grp_slots.clear();
-                        for (uint32_t i = 0u; i < sc; ) {
-                            const int32_t gid = sm_gids[s0 + i];
-                            const int32_t le  = gid - static_cast<int32_t>(rm.ep_start);
-                            uint32_t c = 1u;
-                            while (c < 4u && (i + c) < sc && sm_gids[s0 + i + c] == gid) {
-                                ++c;
+                        e->bf16_x_last_ptr = nullptr;
+                        k_k31rt_gather_invsu_fwht128_bf16_pad<<<M_pad_e, 256, 0, e->stream>>>(
+                            d_lat_x, d_etok, w13_isu, e->d_bf16_x, rc, M_pad_e, rm.K_lat);
+                        e->cur_launches++;
+
+                        bool tc_ok = true;
+                        for (uint32_t n0 = 0u; tc_ok && n0 < rm.I_ff; n0 += n_tile_13) {
+                            const uint32_t nc = std::min(n_tile_13, rm.I_ff - n0);
+                            k_k31_ragged_jangt_dequant_bf16<<<dim3(dq_bx_13, nc), 256, 0, e->stream>>>(
+                                w1_base + static_cast<size_t>(n0) * w1_W, w1_sc + n0,
+                                e->d_bf16_w, nc, rm.K_lat, w1_W, p0, p1);
+                            e->cur_launches++;
+                            tc_ok = k31_run_cublaslt_bf16_tile(
+                                e, e->d_bf16_w, e->d_bf16_x, e->d_gate, M_pad_e, rm.I_ff, n0, nc, rm.K_lat);
+                        }
+                        for (uint32_t n0 = 0u; tc_ok && n0 < rm.I_ff; n0 += n_tile_13) {
+                            const uint32_t nc = std::min(n_tile_13, rm.I_ff - n0);
+                            k_k31_ragged_jangt_dequant_bf16<<<dim3(dq_bx_13, nc), 256, 0, e->stream>>>(
+                                w3_base + static_cast<size_t>(n0) * w1_W, w3_sc + n0,
+                                e->d_bf16_w, nc, rm.K_lat, w1_W, p0, p1);
+                            e->cur_launches++;
+                            tc_ok = k31_run_cublaslt_bf16_tile(
+                                e, e->d_bf16_w, e->d_bf16_x, e->d_up, M_pad_e, rm.I_ff, n0, nc, rm.K_lat);
+                        }
+                        if (tc_ok) {
+                            k_k31rt_situ_invsu_fwht128_bf16_pad<<<M_pad_e, 256, 0, e->stream>>>(
+                                e->d_gate, e->d_up, w2_isu, e->d_bf16_x, rc, M_pad_e, rm.I_ff,
+                                situ_beta, situ_linear_beta);
+                            e->cur_launches++;
+                        }
+                        for (uint32_t n0 = 0u; tc_ok && n0 < rm.K_lat; n0 += n_tile_2) {
+                            const uint32_t nc = std::min(n_tile_2, rm.K_lat - n0);
+                            k_k31_ragged_jangt_dequant_bf16<<<dim3(dq_bx_2, nc), 256, 0, e->stream>>>(
+                                w2_base + static_cast<size_t>(n0) * w2_W, w2_sc + n0,
+                                e->d_bf16_w, nc, rm.I_ff, w2_W, p0, p1);
+                            e->cur_launches++;
+                            tc_ok = k31_run_cublaslt_bf16_tile(
+                                e, e->d_bf16_w, e->d_bf16_x, e->d_o, M_pad_e, rm.K_lat, n0, nc, rm.I_ff);
+                        }
+                        if (tc_ok) {
+                            k_k31rt_scatter_add_weighted_f32<<<dim3(sc_bx, rc), 256, 0, e->stream>>>(
+                                e->d_o, d_etok, d_ewt, d_lat_y, rc, rm.K_lat);
+                            e->cur_launches++;
+                        } else {
+                            const int32_t gid = static_cast<int32_t>(rm.ep_start + le);
+                            for (uint32_t i = 0u; i < rc; ++i) {
+                                sm_gids.push_back(gid);
+                                sm_toks.push_back(exp_toks[beg + c0 + i]);
+                                sm_wts.push_back(exp_wts[beg + c0 + i]);
                             }
-                            h_grp_le.push_back(le);
-                            h_grp_cnt.push_back(c);
-                            h_grp_slots.push_back(i);
-                            h_grp_slots.push_back((c > 1u) ? (i + 1u) : i);
-                            h_grp_slots.push_back((c > 2u) ? (i + 2u) : i);
-                            h_grp_slots.push_back((c > 3u) ? (i + 3u) : i);
-                            i += c;
                         }
-                        const uint32_t n_groups = static_cast<uint32_t>(h_grp_le.size());
-                        cudaMemcpyAsync(d_rj_grp_le,     h_grp_le.data(),    static_cast<size_t>(n_groups) * sizeof(int32_t),  cudaMemcpyHostToDevice, e->stream);
-                        cudaMemcpyAsync(d_rj_grp_cnt,    h_grp_cnt.data(),   static_cast<size_t>(n_groups) * sizeof(uint32_t), cudaMemcpyHostToDevice, e->stream);
-                        cudaMemcpyAsync(d_rj_grp_slots,  h_grp_slots.data(), static_cast<size_t>(n_groups) * 4ULL * sizeof(uint32_t), cudaMemcpyHostToDevice, e->stream);
-                        cudaMemcpyAsync(d_rj_num_groups, &n_groups,          sizeof(uint32_t),                                  cudaMemcpyHostToDevice, e->stream);
-
-                        /* Gather lat_x rows -> FWHT128 -> w13_situ_grp4 -> FWHT128 -> w2_grp4 -> CSR combine (0 BF16 bounce!) */
-                        k31_pdl_launch(e->stream, dim3(sc_bx, sc), dim3(256u), use_pdl,
-                                       k_k31rt_gather_rows_f32,
-                                       d_lat_x, d_rj_small_toks, d_rj_down_slots, sc, rm.K_lat);
-                        k31_pdl_launch(e->stream, dim3(sc), dim3(256u), use_pdl,
-                                       k_k31_ragged_jangt_prep_fwht128,
-                                       d_rj_down_slots, d_rj_top_ids, rm.d_w13_inv_su, d_rj_x_rot,
-                                       sc, 1u, rm.K_lat, rm.ep_start, rm.ep_end, 1u);
-                        k31_pdl_launch(e->stream, dim3((rm.I_ff + 7u) / 8u, n_groups), dim3(256u), use_pdl,
-                                       k_k31_ragged_jangt_w13_situ_grp4,
-                                       d_rj_x_rot, d_rj_grp_le, d_rj_grp_cnt, d_rj_grp_slots, d_rj_num_groups,
-                                       rm.d_w1_ptrs, rm.d_w3_ptrs, rm.d_w1_W, rm.d_p0, rm.d_p1,
-                                       rm.d_w1_scale, rm.d_w3_scale, rm.d_w2_inv_su, d_rj_mid,
-                                       rm.I_ff, rm.K_lat, situ_beta, situ_linear_beta);
-                        k31_pdl_launch(e->stream, dim3(sc), dim3(256u), use_pdl,
-                                       k_k31_ragged_jangt_prep_fwht128,
-                                       d_rj_mid, d_rj_top_ids, static_cast<const __half*>(nullptr), d_rj_mid_rot,
-                                       sc, 1u, rm.I_ff, rm.ep_start, rm.ep_end, 1u);
-                        k31_pdl_launch(e->stream, dim3((rm.K_lat + 7u) / 8u, n_groups), dim3(256u), use_pdl,
-                                       k_k31_ragged_jangt_w2_grp4,
-                                       d_rj_mid_rot, d_rj_grp_le, d_rj_grp_cnt, d_rj_grp_slots, d_rj_num_groups,
-                                       rm.d_w2_ptrs, rm.d_w2_W, rm.d_p0, rm.d_p1,
-                                       rm.d_w2_scale, d_rj_down_slots,
-                                       rm.K_lat, rm.I_ff);
-                        k31_pdl_launch(e->stream, dim3(sc_bx, U), dim3(256u), use_pdl,
-                                       k_k31rt_small_combine_indexed,
-                                       d_rj_down_slots, d_rj_comb_slots, d_rj_comb_wts,
-                                       d_rj_comb_toks, d_rj_comb_offs, d_lat_y, U, rm.K_lat);
-                    } else {
-                        /* Baseline per-slot fallback (BE_K31_NO_GRP4=1) */
-                        k_k31rt_gather_rows_f32<<<dim3(sc_bx, sc), 256, 0, e->stream>>>(
-                            d_lat_x, d_rj_small_toks, d_rj_down_slots, sc, rm.K_lat);
-                        k_k31_ragged_jangt_prep_fwht128<<<sc, 256, 0, e->stream>>>(
-                            d_rj_down_slots, d_rj_top_ids, rm.d_w13_inv_su, d_rj_x_rot,
-                            sc, 1u, rm.K_lat, rm.ep_start, rm.ep_end, 1u);
-                        k_k31_ragged_jangt_w13_situ<<<dim3((rm.I_ff + 7u) / 8u, sc), 256, 0, e->stream>>>(
-                            d_rj_x_rot, d_rj_top_ids,
-                            rm.d_w1_ptrs, rm.d_w3_ptrs, rm.d_w1_W, rm.d_p0, rm.d_p1,
-                            rm.d_w1_scale, rm.d_w3_scale, rm.d_w2_inv_su, d_rj_mid,
-                            sc, rm.I_ff, rm.K_lat, rm.ep_start, rm.ep_end,
-                            situ_beta, situ_linear_beta);
-                        k_k31_ragged_jangt_prep_fwht128<<<sc, 256, 0, e->stream>>>(
-                            d_rj_mid, d_rj_top_ids, nullptr, d_rj_mid_rot,
-                            sc, 1u, rm.I_ff, rm.ep_start, rm.ep_end, 1u);
-                        k_k31_ragged_jangt_w2_slots<<<dim3((rm.K_lat + 7u) / 8u, sc), 256, 0, e->stream>>>(
-                            d_rj_mid_rot, d_rj_top_ids,
-                            rm.d_w2_ptrs, rm.d_w2_W, rm.d_p0, rm.d_p1,
-                            rm.d_w2_scale, d_rj_down_slots,
-                            sc, rm.K_lat, rm.I_ff, rm.ep_start, rm.ep_end);
-                        k_k31rt_small_combine_indexed<<<dim3(sc_bx, U), 256, 0, e->stream>>>(
-                            d_rj_down_slots, d_rj_comb_slots, d_rj_comb_wts,
-                            d_rj_comb_toks, d_rj_comb_offs, d_lat_y, U, rm.K_lat);
                     }
-                    e->cur_launches += 6u;
-                    s0 += sc;
+                }
+
+                const uint32_t n_sm = static_cast<uint32_t>(sm_gids.size());
+                if (n_sm > 0u) {
+                    for (uint32_t s0 = 0u; s0 < n_sm; ) {
+                        uint32_t sc = std::min(kSmChunk, n_sm - s0);
+                        if (use_grp4 && s0 + sc < n_sm && sc > 16u) {
+                            const int32_t boundary_gid = sm_gids[s0 + sc];
+                            uint32_t back = sc;
+                            while (back > 16u && sm_gids[s0 + back - 1u] == boundary_gid) --back;
+                            if (back >= kSmChunk - 32u) sc = back;
+                        }
+                        h_comb_toks.clear();
+                        h_u_cnt.clear();
+                        for (uint32_t i = 0u; i < sc; ++i) {
+                            const int32_t t = sm_toks[s0 + i];
+                            int32_t u = tok_to_u[static_cast<size_t>(t)];
+                            if (u < 0) {
+                                u = static_cast<int32_t>(h_comb_toks.size());
+                                tok_to_u[static_cast<size_t>(t)] = u;
+                                h_comb_toks.push_back(t);
+                                h_u_cnt.push_back(0);
+                            }
+                            ++h_u_cnt[static_cast<size_t>(u)];
+                        }
+                        const uint32_t U = static_cast<uint32_t>(h_comb_toks.size());
+                        h_comb_offs.resize(U + 1u);
+                        h_comb_offs[0] = 0;
+                        for (uint32_t u = 0u; u < U; ++u) h_comb_offs[u + 1u] = h_comb_offs[u] + h_u_cnt[u];
+
+                        std::vector<int32_t> u_cur(h_comb_offs.begin(), h_comb_offs.begin() + U);
+                        h_comb_slots.resize(sc);
+                        h_comb_wts.resize(sc);
+                        for (uint32_t i = 0u; i < sc; ++i) {
+                            const int32_t u = tok_to_u[static_cast<size_t>(sm_toks[s0 + i])];
+                            const int32_t p = u_cur[static_cast<size_t>(u)]++;
+                            h_comb_slots[static_cast<size_t>(p)] = static_cast<int32_t>(i);
+                            h_comb_wts[static_cast<size_t>(p)]   = sm_wts[s0 + i];
+                        }
+                        for (uint32_t u = 0u; u < U; ++u) tok_to_u[static_cast<size_t>(h_comb_toks[u])] = -1;
+
+                        cudaMemcpyAsync(d_rj_top_ids,    sm_gids.data() + s0, static_cast<size_t>(sc) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+                        cudaMemcpyAsync(d_rj_small_toks, sm_toks.data() + s0, static_cast<size_t>(sc) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+                        cudaMemcpyAsync(d_rj_comb_slots, h_comb_slots.data(), static_cast<size_t>(sc) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+                        cudaMemcpyAsync(d_rj_comb_wts,   h_comb_wts.data(),   static_cast<size_t>(sc) * sizeof(float),   cudaMemcpyHostToDevice, e->stream);
+                        cudaMemcpyAsync(d_rj_comb_toks,  h_comb_toks.data(),  static_cast<size_t>(U)  * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+                        cudaMemcpyAsync(d_rj_comb_offs,  h_comb_offs.data(),  static_cast<size_t>(U + 1u) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+
+                        if (use_grp4) {
+                            h_grp_le.clear(); h_grp_cnt.clear(); h_grp_slots.clear();
+                            for (uint32_t i = 0u; i < sc; ) {
+                                const int32_t gid = sm_gids[s0 + i];
+                                const int32_t le  = gid - static_cast<int32_t>(rm.ep_start);
+                                uint32_t c = 1u;
+                                while (c < 4u && (i + c) < sc && sm_gids[s0 + i + c] == gid) ++c;
+                                h_grp_le.push_back(le);
+                                h_grp_cnt.push_back(c);
+                                h_grp_slots.push_back(i);
+                                h_grp_slots.push_back((c > 1u) ? (i + 1u) : i);
+                                h_grp_slots.push_back((c > 2u) ? (i + 2u) : i);
+                                h_grp_slots.push_back((c > 3u) ? (i + 3u) : i);
+                                i += c;
+                            }
+                            const uint32_t n_groups = static_cast<uint32_t>(h_grp_le.size());
+                            cudaMemcpyAsync(d_rj_grp_le,     h_grp_le.data(),    static_cast<size_t>(n_groups) * sizeof(int32_t),  cudaMemcpyHostToDevice, e->stream);
+                            cudaMemcpyAsync(d_rj_grp_cnt,    h_grp_cnt.data(),   static_cast<size_t>(n_groups) * sizeof(uint32_t), cudaMemcpyHostToDevice, e->stream);
+                            cudaMemcpyAsync(d_rj_grp_slots,  h_grp_slots.data(), static_cast<size_t>(n_groups) * 4ULL * sizeof(uint32_t), cudaMemcpyHostToDevice, e->stream);
+                            cudaMemcpyAsync(d_rj_num_groups, &n_groups,          sizeof(uint32_t),                                  cudaMemcpyHostToDevice, e->stream);
+
+                            k31_pdl_launch(e->stream, dim3(sc_bx, sc), dim3(256u), use_pdl,
+                                           k_k31rt_gather_rows_f32, d_lat_x, d_rj_small_toks, d_rj_down_slots, sc, rm.K_lat);
+                            k31_pdl_launch(e->stream, dim3(sc), dim3(256u), use_pdl,
+                                           k_k31_ragged_jangt_prep_fwht128,
+                                           d_rj_down_slots, d_rj_top_ids, rm.d_w13_inv_su, d_rj_x_rot,
+                                           sc, 1u, rm.K_lat, rm.ep_start, rm.ep_end, 1u);
+                            k31_pdl_launch(e->stream, dim3((rm.I_ff + 7u) / 8u, n_groups), dim3(256u), use_pdl,
+                                           k_k31_ragged_jangt_w13_situ_grp4,
+                                           d_rj_x_rot, d_rj_grp_le, d_rj_grp_cnt, d_rj_grp_slots, d_rj_num_groups,
+                                           rm.d_w1_ptrs, rm.d_w3_ptrs, rm.d_w1_W, rm.d_p0, rm.d_p1,
+                                           rm.d_w1_scale, rm.d_w3_scale, rm.d_w2_inv_su, d_rj_mid,
+                                           rm.I_ff, rm.K_lat, situ_beta, situ_linear_beta);
+                            k31_pdl_launch(e->stream, dim3(sc), dim3(256u), use_pdl,
+                                           k_k31_ragged_jangt_prep_fwht128,
+                                           d_rj_mid, d_rj_top_ids, static_cast<const __half*>(nullptr), d_rj_mid_rot,
+                                           sc, 1u, rm.I_ff, rm.ep_start, rm.ep_end, 1u);
+                            k31_pdl_launch(e->stream, dim3((rm.K_lat + 7u) / 8u, n_groups), dim3(256u), use_pdl,
+                                           k_k31_ragged_jangt_w2_grp4,
+                                           d_rj_mid_rot, d_rj_grp_le, d_rj_grp_cnt, d_rj_grp_slots, d_rj_num_groups,
+                                           rm.d_w2_ptrs, rm.d_w2_W, rm.d_p0, rm.d_p1,
+                                           rm.d_w2_scale, d_rj_down_slots,
+                                           rm.K_lat, rm.I_ff);
+                            k31_pdl_launch(e->stream, dim3(sc_bx, U), dim3(256u), use_pdl,
+                                           k_k31rt_small_combine_indexed,
+                                           d_rj_down_slots, d_rj_comb_slots, d_rj_comb_wts,
+                                           d_rj_comb_toks, d_rj_comb_offs, d_lat_y, U, rm.K_lat);
+                        } else {
+                            k_k31rt_gather_rows_f32<<<dim3(sc_bx, sc), 256, 0, e->stream>>>(
+                                d_lat_x, d_rj_small_toks, d_rj_down_slots, sc, rm.K_lat);
+                            k_k31_ragged_jangt_prep_fwht128<<<sc, 256, 0, e->stream>>>(
+                                d_rj_down_slots, d_rj_top_ids, rm.d_w13_inv_su, d_rj_x_rot,
+                                sc, 1u, rm.K_lat, rm.ep_start, rm.ep_end, 1u);
+                            k_k31_ragged_jangt_w13_situ<<<dim3((rm.I_ff + 7u) / 8u, sc), 256, 0, e->stream>>>(
+                                d_rj_x_rot, d_rj_top_ids,
+                                rm.d_w1_ptrs, rm.d_w3_ptrs, rm.d_w1_W, rm.d_p0, rm.d_p1,
+                                rm.d_w1_scale, rm.d_w3_scale, rm.d_w2_inv_su, d_rj_mid,
+                                sc, rm.I_ff, rm.K_lat, rm.ep_start, rm.ep_end,
+                                situ_beta, situ_linear_beta);
+                            k_k31_ragged_jangt_prep_fwht128<<<sc, 256, 0, e->stream>>>(
+                                d_rj_mid, d_rj_top_ids, nullptr, d_rj_mid_rot,
+                                sc, 1u, rm.I_ff, rm.ep_start, rm.ep_end, 1u);
+                            k_k31_ragged_jangt_w2_slots<<<dim3((rm.K_lat + 7u) / 8u, sc), 256, 0, e->stream>>>(
+                                d_rj_mid_rot, d_rj_top_ids,
+                                rm.d_w2_ptrs, rm.d_w2_W, rm.d_p0, rm.d_p1,
+                                rm.d_w2_scale, d_rj_down_slots,
+                                sc, rm.K_lat, rm.I_ff, rm.ep_start, rm.ep_end);
+                            k_k31rt_small_combine_indexed<<<dim3(sc_bx, U), 256, 0, e->stream>>>(
+                                d_rj_down_slots, d_rj_comb_slots, d_rj_comb_wts,
+                                d_rj_comb_toks, d_rj_comb_offs, d_lat_y, U, rm.K_lat);
+                        }
+                        e->cur_launches += 6u;
+                        s0 += sc;
+                    }
                 }
             }
             return;
         }
 #endif
 
-        /* Law-7 0-ULP Decode / Verify Path (M <= 16, CUDA-Graph safe) + fallback */
+        /* Law-7 0-ULP Decode / Verify Path (M <= 16, CUDA-Graph safe when full-VRAM; Strata NVMe resolved per sub-wave!) */
         const uint32_t chunk_m = (M <= 16u) ? M : 16u;
         if (!graph_mode) ensure_latent_moe_scratch((M + 15u) & ~15u, chunk_m * moe_top_k);
         const bool use_pdl = frontier_pdl_enabled();
 
-        for (uint32_t m0 = 0u; m0 < M; m0 += chunk_m) {
-            const uint32_t mc = std::min(chunk_m, M - m0);
+        const uint32_t max_vslots = use_strata_rm
+            ? std::max<uint32_t>(strata_num_vram_slots, moe_top_k) : 0u;
+        std::vector<uint8_t>  seen_le;
+        std::vector<uint32_t> active_le;
+        if (use_strata_rm) {
+            seen_le.assign(rm.E_loc, 0u);
+            active_le.reserve(std::min<uint32_t>(rm.E_loc, max_vslots));
+        }
+
+        for (uint32_t m0 = 0u; m0 < M; ) {
+            uint32_t mc = std::min(chunk_m, M - m0);
+            if (use_strata_rm) {
+                /* Route full chunk first, then trim `mc` if unique experts exceed tiny test budget */
+                const uint32_t full_slots = mc * moe_top_k;
+                const float* lg_c = e->d_moe_grp_logits + static_cast<size_t>(m0) * moe_num_experts;
+                k31_pdl_launch(e->stream, dim3(mc), dim3(256u), use_pdl,
+                               k_k31_moe_router_sigmoid_bias,
+                               lg_c, L.d_expert_bias, d_rj_top_ids, d_rj_top_w,
+                               mc, moe_num_experts, moe_top_k, moe_route_scale, 1u);
+                e->cur_launches++;
+                if (!ensure_strata_staging(full_slots, rm.E_loc)) return;
+                cudaMemcpyAsync(h_strata_ids_pin, d_rj_top_ids, static_cast<size_t>(full_slots) * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, e->stream);
+                cudaStreamSynchronize(e->stream);
+
+                active_le.clear();
+                uint32_t fit_m = 0u;
+                while (fit_m < mc) {
+                    uint32_t add_new = 0u;
+                    for (uint32_t k = 0u; k < moe_top_k; ++k) {
+                        const int32_t gid = h_strata_ids_pin[static_cast<size_t>(fit_m) * moe_top_k + k];
+                        if (gid >= static_cast<int32_t>(rm.ep_start) && gid < static_cast<int32_t>(rm.ep_end)) {
+                            const uint32_t le = static_cast<uint32_t>(gid) - rm.ep_start;
+                            if (!seen_le[le]) { seen_le[le] = 2u; ++add_new; }
+                        }
+                    }
+                    const bool fits = (active_le.size() + add_new <= max_vslots);
+                    for (uint32_t k = 0u; k < moe_top_k; ++k) {
+                        const int32_t gid = h_strata_ids_pin[static_cast<size_t>(fit_m) * moe_top_k + k];
+                        if (gid >= static_cast<int32_t>(rm.ep_start) && gid < static_cast<int32_t>(rm.ep_end)) {
+                            const uint32_t le = static_cast<uint32_t>(gid) - rm.ep_start;
+                            if (seen_le[le] == 2u) {
+                                if (fits) { seen_le[le] = 1u; active_le.push_back(le); }
+                                else      { seen_le[le] = 0u; }
+                            }
+                        }
+                    }
+                    if (!fits) break;
+                    ++fit_m;
+                }
+                for (uint32_t le : active_le) seen_le[le] = 0u;
+                if (fit_m == 0u) return;
+                mc = fit_m;
+
+                if (M > 1u && strata_prefill_hist.size() == static_cast<size_t>(strata_num_layers) * strata_e_loc) {
+                    uint32_t* lhist = strata_prefill_hist.data() + static_cast<size_t>(rm.strata_layer_idx) * strata_e_loc;
+                    for (uint32_t s = 0u; s < mc * moe_top_k; ++s) {
+                        const int32_t gid = h_strata_ids_pin[s];
+                        if (gid >= static_cast<int32_t>(rm.ep_start) && gid < static_cast<int32_t>(rm.ep_end)) {
+                            lhist[static_cast<uint32_t>(gid) - rm.ep_start] += 1u;
+                        }
+                    }
+                    strata_prefill_dirty = true;
+                }
+
+                if (!active_le.empty()) {
+                    const uint32_t n_act = static_cast<uint32_t>(active_le.size());
+                    const bool is_last = (m0 + mc >= M);
+                    uint32_t l1_pred[32]{}, l2_pred[32]{};
+                    uint32_t l1_cnt = 0u, l2_cnt = 0u;
+                    if (is_last) {
+                        strata_fill_lookahead(rm.strata_layer_idx + 1u, active_le.data(), n_act, l1_pred, l1_cnt);
+                        strata_fill_lookahead(rm.strata_layer_idx + 2u, active_le.data(), n_act, l2_pred, l2_cnt);
+                    }
+                    const auto sres = strata_pool->resolve_layer_batch(
+                        rm.strata_layer_idx, active_le.data(), n_act, 1u, e->stream,
+                        (is_last && l1_cnt) ? l1_pred : nullptr, is_last ? l1_cnt : 0u,
+                        (is_last && l2_cnt) ? l2_pred : nullptr, is_last ? l2_cnt : 0u);
+                    if (sres.status != 0 || !sres.d_active_ptrs) return;
+                    cudaMemcpyAsync(d_strata_active_le, active_le.data(),
+                                    static_cast<size_t>(n_act) * sizeof(uint32_t), cudaMemcpyHostToDevice, e->stream);
+                    k31_pdl_launch(e->stream, dim3((n_act + 255u) / 256u), dim3(256u), use_pdl,
+                                   k_k31_scatter_strata_ptrs,
+                                   d_strata_active_le, sres.d_active_ptrs,
+                                   rm.d_strata_off_w1, rm.d_strata_off_w3, rm.d_strata_off_w2,
+                                   rm.d_w1_ptrs, rm.d_w3_ptrs, rm.d_w2_ptrs, n_act, rm.E_loc);
+                    e->cur_launches++;
+                }
+            }
+
             const uint32_t slots = mc * moe_top_k;
             const float* lg_c = e->d_moe_grp_logits + static_cast<size_t>(m0) * moe_num_experts;
             const float* x_c  = d_lat_x + static_cast<size_t>(m0) * rm.K_lat;
@@ -4430,11 +5081,14 @@ struct Kimi31Runtime {
                                   (d_rj_grp_slots != nullptr) && (d_rj_num_groups != nullptr);
 
             if (use_grp4) {
-                /* 1. Exact Sigmoid + Bias Top-16 Renorm Router */
-                k31_pdl_launch(e->stream, dim3(mc), dim3(256u), use_pdl,
-                               k_k31_moe_router_sigmoid_bias,
-                               lg_c, L.d_expert_bias, d_rj_top_ids, d_rj_top_w,
-                               mc, moe_num_experts, moe_top_k, moe_route_scale, 1u);
+                /* 1. Exact Sigmoid + Bias Top-16 Renorm Router (already ran above when use_strata_rm) */
+                if (!use_strata_rm) {
+                    k31_pdl_launch(e->stream, dim3(mc), dim3(256u), use_pdl,
+                                   k_k31_moe_router_sigmoid_bias,
+                                   lg_c, L.d_expert_bias, d_rj_top_ids, d_rj_top_w,
+                                   mc, moe_num_experts, moe_top_k, moe_route_scale, 1u);
+                    e->cur_launches++;
+                }
 
                 /* 2. 1-CTA GPU Local-Expert Grouper (filters EP + packs duplicates up to G=4) */
                 k31_pdl_launch(e->stream, dim3(1u), dim3(256u), use_pdl,
@@ -4476,12 +5130,15 @@ struct Kimi31Runtime {
                                d_rj_down_slots, d_rj_top_ids, d_rj_top_w, y_c,
                                mc, moe_top_k, rm.K_lat, rm.ep_start, rm.ep_end);
 
-                e->cur_launches += 7u;
+                e->cur_launches += 6u;
             } else {
                 /* Baseline per-slot fallback (BE_K31_NO_GRP4=1 escape hatch for instant A/B) */
-                k_k31_moe_router_sigmoid_bias<<<mc, 256, 0, e->stream>>>(
-                    lg_c, L.d_expert_bias, d_rj_top_ids, d_rj_top_w,
-                    mc, moe_num_experts, moe_top_k, moe_route_scale, 1u);
+                if (!use_strata_rm) {
+                    k_k31_moe_router_sigmoid_bias<<<mc, 256, 0, e->stream>>>(
+                        lg_c, L.d_expert_bias, d_rj_top_ids, d_rj_top_w,
+                        mc, moe_num_experts, moe_top_k, moe_route_scale, 1u);
+                    e->cur_launches++;
+                }
 
                 k_k31_ragged_jangt_prep_fwht128<<<slots, 256, 0, e->stream>>>(
                     x_c, d_rj_top_ids, rm.d_w13_inv_su, d_rj_x_rot,
@@ -4508,8 +5165,9 @@ struct Kimi31Runtime {
                     d_rj_down_slots, d_rj_top_ids, d_rj_top_w, y_c,
                     mc, moe_top_k, rm.K_lat, rm.ep_start, rm.ep_end);
 
-                e->cur_launches += 6u;
+                e->cur_launches += 5u;
             }
+            m0 += mc;
         }
     }
 
@@ -5032,7 +5690,7 @@ struct Kimi31Runtime {
 
         if (compute_logits) ensure_kimi31_cert_head(e);
         const char* ng_env = std::getenv("BE_K31_NO_GRAPH");
-        const bool graph_allowed = (e->opts.use_cuda_graph != 0) && !e->prof_enabled &&
+        const bool graph_allowed = (e->opts.use_cuda_graph != 0) && !e->prof_enabled && !strata_active &&
                                    !(ng_env && ng_env[0] == '1') &&
                                    (d_start_pos == nullptr) && (M >= 1u && M <= kK31MaxGraphM) &&
                                    (d_graph_pos != nullptr) && (h_k31_pin != nullptr);
@@ -5621,6 +6279,13 @@ struct Kimi31Runtime {
 
         frontier_free_moe3d_scratch(moe_sc);
         moe_cap_rg = moe_cap_ru = moe_cap_act = moe_cap_ar = moe_cap_ut = moe_cap_ids = 0u;
+        if (strata_pool)        { strata_pool->close(); strata_pool.reset(); }
+        if (h_strata_ids_pin)   { cudaFreeHost(h_strata_ids_pin);  h_strata_ids_pin   = nullptr; strata_ids_pin_cap   = 0u; }
+        if (h_strata_ptrs_pin)  { cudaFreeHost(h_strata_ptrs_pin); h_strata_ptrs_pin  = nullptr; strata_ptrs_pin_cap  = 0u; }
+        if (d_strata_active_le) { cudaFree(d_strata_active_le);    d_strata_active_le = nullptr; strata_active_le_cap = 0u; }
+        strata_prefill_hist.clear();
+        strata_active = false; strata_num_layers = 0u; strata_e_loc = 0u; strata_num_vram_slots = 0u;
+        strata_prefill_dirty = false; strata_prefill_warmed_tot = 0ULL;
         loaded = false;
     }
 

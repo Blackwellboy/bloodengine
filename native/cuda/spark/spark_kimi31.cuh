@@ -3718,4 +3718,33 @@ void k_k31_df2_markov_select(
     BE_PDL_TAIL();
 }
 
+/* Wave 26D Strata NVMe Pointer Scatter: writes Strata GPU slot base + per-expert sub-offsets into
+ * d_w1_ptrs[le], d_w3_ptrs[le], d_w2_ptrs[le] so all existing Ragged JANGT kernels execute with
+ * literal 0-ULP parity vs full-VRAM! Zero spills, strict single-exit PDL. */
+__global__ __launch_bounds__(256, 4)
+void k_k31_scatter_strata_ptrs(
+    const uint32_t*       __restrict__ active_le,
+    const uint8_t* const* __restrict__ active_ptrs,
+    const uint32_t*       __restrict__ off_w1_b,
+    const uint32_t*       __restrict__ off_w3_b,
+    const uint32_t*       __restrict__ off_w2_b,
+    uint64_t*             __restrict__ d_w1_ptrs,
+    uint64_t*             __restrict__ d_w3_ptrs,
+    uint64_t*             __restrict__ d_w2_ptrs,
+    uint32_t n_active, uint32_t E_loc)
+{
+    BE_PDL_ENTRY();
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_active) {
+        const uint32_t le = active_le[i];
+        if (le < E_loc) {
+            const uint64_t base = reinterpret_cast<uint64_t>(active_ptrs[i]);
+            d_w1_ptrs[le] = base + static_cast<uint64_t>(off_w1_b[le]);
+            d_w3_ptrs[le] = base + static_cast<uint64_t>(off_w3_b[le]);
+            d_w2_ptrs[le] = base + static_cast<uint64_t>(off_w2_b[le]);
+        }
+    }
+    BE_PDL_TAIL();
+}
+
 } // namespace bloodengine::spark::kimi31
