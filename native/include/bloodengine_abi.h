@@ -228,6 +228,66 @@ typedef struct be_spark_abi_v2_layout_t {
 int32_t be_spark_validate_opts_v2(const be_spark_engine_opts_v2 *opts);
 int32_t be_spark_abi_v2_layout(be_spark_abi_v2_layout_t *out_layout);
 
+/* ============================================================================
+ * Additive C ABI v2 Extension — Single-Pass Decode + Exact Top-K Logprobs
+ *
+ * Strictly backward-compatible: backends that do not implement fused logprobs
+ * return BE_ERR_UNSUPPORTED (-10).
+ * ============================================================================ */
+
+#ifndef BE_ERR_UNSUPPORTED
+#define BE_ERR_UNSUPPORTED (-10)
+#endif
+
+#define BE_TOP_LOGPROBS_MAX 20u
+
+/* Opaque C ABI v2 engine handle (shared with bloodengine_engine_abi.h) */
+struct be_engine_v2_s;
+typedef struct be_engine_v2_s BeEngineV2;
+typedef int32_t BeStatus;
+
+/* GPU-extracted top-logprob pair (exact 8 B, zero padding holes) */
+typedef struct BeTopLogprob {
+    int32_t token_id;
+    float   logprob;
+} BeTopLogprob;
+
+typedef BeTopLogprob BeTopLogprobEntry;
+
+/* Compact sampling parameters for single-pass decode + logprobs (exact 64 B, zero padding holes) */
+typedef struct BeSampleParams {
+    uint32_t struct_size;        /* sizeof(BeSampleParams) == 64 (or 0 for default header) */
+    uint32_t abi_version;        /* BLOODENGINE_ABI_VERSION_V2 (2u) (or 0 for default header) */
+    uint64_t session_id;         /* session identifier (0 defaults to session 1) */
+    uint64_t rng_seed;           /* full 64-bit deterministic RNG seed */
+    float    temperature;        /* >= 0.0 (0.0 = greedy) */
+    float    top_p;              /* (0.0, 1.0] (0.0 defaults to 1.0) */
+    uint32_t top_k;              /* 0 = disabled, 1 = greedy */
+    float    min_p;              /* [0.0, 1.0] */
+    float    repetition_penalty; /* 0.0 or 1.0 = disabled */
+    float    frequency_penalty;  /* 0.0 = disabled */
+    float    presence_penalty;   /* 0.0 = disabled */
+    uint32_t fsm_bitmask_words;  /* packed uint32_t words at fsm_bitmask_ptr (0 = unconstrained) */
+    uint64_t fsm_bitmask_ptr;    /* optional const uint32_t* packed 1-bit-per-vocab JSON-FSM mask */
+} BeSampleParams;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(BeTopLogprob) == 8u, "BeTopLogprob must be 8 B");
+_Static_assert(sizeof(BeSampleParams) == 64u, "BeSampleParams must be 64 B");
+#endif
+
+/* Single-pass decode + exact chosen logprob + top-K logprobs (K <= 20), avoiding a second eval_logits call.
+ * Returns BE_OK on success, BE_ERR_UNSUPPORTED if backend does not implement fused logprobs. */
+BeStatus be_engine_v2_decode_next_logprobs(
+    BeEngineV2*           engine,
+    int32_t               token_id,
+    const BeSampleParams* params,
+    uint32_t              top_logprobs_k,
+    int32_t*              out_next_token,
+    float*                out_chosen_logprob,
+    BeTopLogprob*         out_top_logprobs,
+    uint32_t*             out_top_count);
+
 #ifdef __cplusplus
 }
 #endif

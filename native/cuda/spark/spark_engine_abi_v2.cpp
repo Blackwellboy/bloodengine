@@ -54,6 +54,10 @@ static_assert(sizeof(be_session_step_out_v2_t) == 64u, "be_session_step_out_v2_t
 static_assert(sizeof(be_logit_bias_entry_v2_t) == 8u, "be_logit_bias_entry_v2_t must be 8 B");
 static_assert(sizeof(be_token_logprob_v2_t) == 8u, "be_token_logprob_v2_t must be 8 B");
 static_assert(sizeof(be_sampling_desc_v2_t) == 128u, "be_sampling_desc_v2_t must be 128 B");
+static_assert(sizeof(BeTopLogprob) == 8u, "BeTopLogprob must be 8 B");
+static_assert(sizeof(BeSampleParams) == 64u, "BeSampleParams must be 64 B");
+static_assert(sizeof(BeTopLogprob) == sizeof(be_token_logprob_v2_t),
+              "BeTopLogprob must match be_token_logprob_v2_t layout");
 
 /* ============================================================================
  * Weak Host Fallback Definitions for Standalone 8-Symbol Mock Harness Linking
@@ -2334,6 +2338,127 @@ int32_t be_engine_v2_decode_sampled(
         : ((sit != engine->sessions.end() && sit->second.has_sampling_cfg) ? &sit->second.sampling_cfg : nullptr);
     return decode_session_locked(
         engine, session_id, last_token, eff, out_tokens, max_out_tokens, out_stats);
+}
+
+BeStatus be_engine_v2_decode_next_logprobs(
+    BeEngineV2*           engine,
+    int32_t               token_id,
+    const BeSampleParams* params,
+    uint32_t              top_logprobs_k,
+    int32_t*              out_next_token,
+    float*                out_chosen_logprob,
+    BeTopLogprob*         out_top_logprobs,
+    uint32_t*             out_top_count)
+{
+    if (out_next_token)     *out_next_token     = -1;
+    if (out_chosen_logprob) *out_chosen_logprob = -1000.0f;
+    if (out_top_count)      *out_top_count      = 0u;
+
+    if (!engine || !out_next_token || token_id < 0) {
+        return BE_ERR_INVALID_ARG;
+    }
+    if (top_logprobs_k > BE_TOP_LOGPROBS_MAX) {
+        return BE_ERR_INVALID_ARG;
+    }
+    if (top_logprobs_k > 0u && !out_top_logprobs) {
+        return BE_ERR_INVALID_ARG;
+    }
+
+    uint64_t session_id = 1ULL;
+    be_sampling_desc_v2_t samp{};
+    samp.abi_version        = BLOODENGINE_ABI_V2;
+    samp.temperature        = 0.0f;
+    samp.top_p              = 1.0f;
+    samp.top_k              = 0u;
+    samp.min_p              = 0.0f;
+    samp.repetition_penalty = 1.0f;
+    samp.frequency_penalty  = 0.0f;
+    samp.presence_penalty   = 0.0f;
+    samp.rng_seed           = 0ULL;
+
+    if (params != nullptr) {
+        uint32_t hdr_size = 0u;
+        uint32_t hdr_ver  = 0u;
+        const auto *raw = reinterpret_cast<const uint8_t *>(params);
+        std::memcpy(&hdr_size, raw, sizeof(hdr_size));
+        std::memcpy(&hdr_ver, raw + sizeof(hdr_size), sizeof(hdr_ver));
+        if ((hdr_size != 0u || hdr_ver != 0u) &&
+            (hdr_size != static_cast<uint32_t>(sizeof(BeSampleParams)) ||
+             hdr_ver != BLOODENGINE_ABI_VERSION_V2)) {
+            return BE_ERR_ABI_MISMATCH;
+        }
+        session_id              = (params->session_id == 0ULL) ? 1ULL : params->session_id;
+        samp.temperature        = params->temperature;
+        samp.top_p              = (params->top_p == 0.0f) ? 1.0f : params->top_p;
+        samp.top_k              = params->top_k;
+        samp.min_p              = params->min_p;
+        samp.repetition_penalty = (params->repetition_penalty == 0.0f) ? 1.0f : params->repetition_penalty;
+        samp.frequency_penalty  = params->frequency_penalty;
+        samp.presence_penalty   = params->presence_penalty;
+        samp.rng_seed           = params->rng_seed;
+        samp.fsm_bitmask_words  = params->fsm_bitmask_words;
+        samp.fsm_bitmask_ptr    = params->fsm_bitmask_ptr;
+    }
+
+    float chosen_lp = -1000.0f;
+    be_token_logprob_v2_t tmp_top[BE_TOP_LOGPROBS_MAX]{};
+    for (uint32_t r = 0u; r < BE_TOP_LOGPROBS_MAX; ++r) {
+        tmp_top[r].token_id = -1;
+        tmp_top[r].logprob  = -1000.0f;
+    }
+
+    samp.want_logprobs            = 1u;
+    samp.top_logprobs             = top_logprobs_k;
+    samp.out_sampled_logprobs_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&chosen_lp));
+    samp.out_top_logprobs_ptr     = (top_logprobs_k > 0u)
+        ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(tmp_top))
+        : 0ULL;
+
+    int32_t next_tok = -1;
+    be_session_step_out_v2_t step_stats{};
+    int32_t rc = BE_OK;
+    {
+        std::lock_guard<std::mutex> lock(engine->mu);
+        if (!engine->eng || engine->info.vocab_size == 0u) {
+            return BE_ERR_UNAVAILABLE;
+        }
+        /* Merge session-bound logit_bias / FSM defaults when caller did not override FSM. */
+        auto sit = engine->sessions.find(session_id);
+        if (sit != engine->sessions.end() && sit->second.has_sampling_cfg) {
+            if (samp.fsm_bitmask_words == 0u && samp.fsm_bitmask_ptr == 0ULL) {
+                samp.fsm_bitmask_words = sit->second.sampling_cfg.fsm_bitmask_words;
+                samp.fsm_bitmask_ptr   = sit->second.sampling_cfg.fsm_bitmask_ptr;
+            }
+            if (sit->second.sampling_cfg.logit_bias_len > 0u &&
+                sit->second.sampling_cfg.logit_bias_ptr != 0ULL) {
+                samp.logit_bias_len = sit->second.sampling_cfg.logit_bias_len;
+                samp.logit_bias_ptr = sit->second.sampling_cfg.logit_bias_ptr;
+            }
+        }
+        rc = decode_session_locked(
+            engine, session_id, token_id, &samp, &next_tok, 1u, &step_stats);
+    }
+    if (rc != BE_OK) {
+        return rc;
+    }
+
+    *out_next_token = next_tok;
+    if (out_chosen_logprob) {
+        *out_chosen_logprob = chosen_lp;
+    }
+    uint32_t valid_top = 0u;
+    if (top_logprobs_k > 0u && out_top_logprobs != nullptr) {
+        for (uint32_t r = 0u; r < top_logprobs_k; ++r) {
+            if (tmp_top[r].token_id < 0) break;
+            out_top_logprobs[valid_top].token_id = tmp_top[r].token_id;
+            out_top_logprobs[valid_top].logprob  = tmp_top[r].logprob;
+            ++valid_top;
+        }
+    }
+    if (out_top_count) {
+        *out_top_count = valid_top;
+    }
+    return BE_OK;
 }
 
 int32_t be_engine_v2_match_and_restore_prefix(

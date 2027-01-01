@@ -77,6 +77,7 @@ pub struct HttpServerConfig {
     pub max_batch_slots: u32 = 16u32,
     pub allow_stub_placeholders: bool = false,
     pub allowed_media_dir: str = "",
+    pub prefer_fused_decode_logprobs: bool = false,
 }
 
 /// Maximum accepted tokens requested per live `LiveEngineCmd.Decode` speculative burst.
@@ -112,6 +113,13 @@ pub fn LiveStepTelemetry.zero() -> LiveStepTelemetry {
     }
 }
 
+/// Single fused GPU-extracted top-logprob alternative returned by `decode_next_logprobs`.
+@derive(Copy, Eq, Show)
+pub struct LiveDecodeTopLogprob {
+    pub token_id: i32,
+    pub logprob: f32,
+}
+
 /// Decode parameters grouped into a struct to prevent positional parameter swaps.
 @derive(Copy, Eq, Show)
 pub struct LiveDecodeStepRequest {
@@ -125,6 +133,9 @@ pub struct LiveDecodeStepRequest {
     pub frequency_penalty: f32 = 0.0f32,
     pub presence_penalty: f32 = 0.0f32,
     pub response_format_kind: ResponseFormatKind = .Unconstrained,
+    pub min_p: f32 = 0.0f32,
+    pub want_logprobs: bool = false,
+    pub top_logprobs_k: u32 = 0u32,
 }
 
 /// Result of a live prefill call across C ABI v2.
@@ -141,6 +152,9 @@ pub struct LiveDecodeResult {
     pub ok: bool,
     pub tokens: Vec<i32>,
     pub stats: LiveStepTelemetry,
+    pub has_fused_logprobs: bool = false,
+    pub chosen_logprob: f32 = -1000.0f32,
+    pub top_logprobs: Vec<LiveDecodeTopLogprob> = [],
 }
 
 /// Result of a live SSD prefix cache load call across C ABI v2.
@@ -234,6 +248,10 @@ pub service LiveInferenceEngine default LiveInferenceEngine.Disabled {
     fn decode_batch(engine_handle: u64, session_ids: [u64], last_tokens: [i32]) -> LiveDecodeBatchResult {
         let _ = (engine_handle, session_ids, last_tokens)
         LiveDecodeBatchResult.unsupported()
+    }
+    fn decode_next_logprobs(engine_handle: u64, session_id: u64, req: LiveDecodeStepRequest) -> LiveDecodeResult {
+        let _ = (engine_handle, session_id, req)
+        LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() }
     }
 }
 
@@ -3816,6 +3834,57 @@ priv fn should_prefer_eval_logits(parsed: ParsedInferenceRequest) -> bool {
         || !vs.logit_bias.is_empty()
 }
 
+/// True when the request's logprob/sampling requirements can be satisfied directly on GPU via
+/// C ABI v2 `be_engine_v2_decode_next_logprobs` (`top_logprobs <= 20`, no CPU-only samplers or FSM).
+priv fn can_use_fused_decode_logprobs(parsed: ParsedInferenceRequest, want_top_k: u32) -> bool {
+    let vs = parsed.validated_sampling
+    (parsed.logprobs || want_top_k > 0u32 || parsed.completion_logprobs > 0u32)
+        && want_top_k <= MAX_TOP_LOGPROBS
+        && parsed.compiled_schema.is_none()
+        && vs.dry_multiplier <= 0.0f32
+        && vs.xtc_probability <= 0.0
+        && vs.tfs_z >= 1.0
+        && vs.typical_p >= 1.0
+        && vs.logit_bias.is_empty()
+}
+
+/// True when the configured backend exposes fused single-pass `decode_next_logprobs` (e.g. Spark GB10).
+priv fn backend_supports_fused_decode_logprobs(cfg: HttpServerConfig) -> bool {
+    if cfg.prefer_fused_decode_logprobs {
+        return true
+    }
+    let low = std.text.ascii_lower_str(cfg.metal_backend_name)
+    low.contains("spark") || low.contains("gb10") || low.contains("cuda")
+}
+
+priv fn build_fused_emitted_logprob(
+    state: HttpServerState,
+    chosen: i32,
+    chosen_lp: f32,
+    raw_tops: [LiveDecodeTopLogprob],
+    want_top_k: u32,
+) -> LiveEmittedTokenLogprob {
+    let top_entries: Vec<LiveTopLogprobEntry> = []
+    let lim = if want_top_k > MAX_TOP_LOGPROBS { MAX_TOP_LOGPROBS } else { want_top_k }
+    let i: u64 = 0u64
+    while i < raw_tops.len() && i < lim.to_u64() {
+        let t = raw_tops[i]
+        if t.token_id >= 0i32 {
+            top_entries.push(LiveTopLogprobEntry {
+                token: decode_token_text_for_fsm(state, t.token_id),
+                logprob: t.logprob.to_f64(),
+            })
+        }
+        i += 1u64
+    }
+    LiveEmittedTokenLogprob {
+        token: decode_token_text_for_fsm(state, chosen),
+        token_id: chosen,
+        logprob: chosen_lp.to_f64(),
+        top_logprobs: top_entries,
+    }
+}
+
 priv fn fsm_token_accepted_non_complete(
     schema: CompiledJsonSchema,
     mut fsm: CompiledJsonSchemaFsm,
@@ -5325,12 +5394,17 @@ priv fn execute_live_turn_seeded_with(
         )
     }
 
+    let want_top_k = if parsed.top_logprobs > parsed.completion_logprobs { parsed.top_logprobs } else { parsed.completion_logprobs }
+    let try_fused_logprobs = can_use_fused_decode_logprobs(parsed, want_top_k) && backend_supports_fused_decode_logprobs(state.config)
+
     let prefill_start: u64 = if cached_tokens > 0u32 && cached_tokens.to_u64() < prompt_ids.len() {
         cached_tokens.to_u64()
     } else {
         0u64
     }
-    let prefill_slice = prompt_ids.slice(prefill_start, prompt_ids.len())
+    let split_tail_for_fused = try_fused_logprobs && prompt_ids.len() >= 2u64 && prefill_start + 1u64 < prompt_ids.len()
+    let prefill_end = if split_tail_for_fused { prompt_ids.len() - 1u64 } else { prompt_ids.len() }
+    let prefill_slice = prompt_ids.slice(prefill_start, prefill_end)
 
     let pf = match on_engine(.Prefill {
         engine_handle: state.engine_handle,
@@ -5418,7 +5492,6 @@ priv fn execute_live_turn_seeded_with(
     let full_history_ids: Vec<i32> = prompt_ids.view_of().to_vec()
     let eff_seed = parsed.seed + seed_offset
     let rng = SplitMix64.new(eff_seed)
-    let want_top_k = if parsed.top_logprobs > parsed.completion_logprobs { parsed.top_logprobs } else { parsed.completion_logprobs }
     let try_logits_hook = should_prefer_eval_logits(parsed)
     let logits_vocab_cap: u32 = resolve_eval_logits_vocab_cap(state)
 
@@ -5429,7 +5502,74 @@ priv fn execute_live_turn_seeded_with(
 
     let last_tok = pf.first_token
     let used_logits_first = false
-    if try_logits_hook && eff_max_tokens > 0u32 {
+    if split_tail_for_fused && eff_max_tokens > 0u32 {
+        let seed_tok = prompt_ids[prompt_ids.len() - 1u64]
+        let fdec0 = match on_engine(.Decode {
+            engine_handle: state.engine_handle,
+            session_id: session_id,
+            req: LiveDecodeStepRequest {
+                last_token: seed_tok,
+                temperature: parsed.temperature,
+                top_p: parsed.top_p,
+                top_k: parsed.top_k,
+                rng_seed: eff_seed,
+                max_out_tokens: 1u32,
+                repetition_penalty: parsed.repetition_penalty.to_f32(),
+                frequency_penalty: parsed.frequency_penalty.to_f32(),
+                presence_penalty: parsed.presence_penalty.to_f32(),
+                response_format_kind: parsed.response_format_kind,
+                min_p: parsed.validated_sampling.min_p.to_f32(),
+                want_logprobs: true,
+                top_logprobs_k: want_top_k,
+            },
+        }) {
+            .Decode { res } => res,
+            _ => LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() },
+        }
+        if fdec0.ok && fdec0.has_fused_logprobs && !fdec0.tokens.is_empty() {
+            used_logits_first = true
+            logits_supported = true
+            try_logits_hook = false
+            decode_us_total = decode_us_total + fdec0.stats.ttft_or_step_us
+            if fdec0.stats.kv_bytes_resident > 0u64 { kv_bytes = fdec0.stats.kv_bytes_resident }
+            if fdec0.stats.phys_footprint_bytes > 0u64 {
+                state.last_phys_footprint_bytes = fdec0.stats.phys_footprint_bytes
+            }
+            let chosen0 = fdec0.tokens[0]
+            last_tok = chosen0
+            if parsed.ignore_eos || !resolved_stops.eos_token_ids.contains(chosen0) {
+                cumulative_logprob = cumulative_logprob + fdec0.chosen_logprob.to_f64()
+                if parsed.logprobs || want_top_k > 0u32 {
+                    token_logprobs.push(build_fused_emitted_logprob(
+                        state,
+                        chosen0,
+                        fdec0.chosen_logprob,
+                        fdec0.top_logprobs,
+                        want_top_k,
+                    ))
+                }
+            }
+        } else {
+            // Backend did not provide fused logprobs: restore full prompt prefill and fall back to EvalLogits.
+            try_fused_logprobs = false
+            let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
+            let pf_full = match on_engine(.Prefill {
+                engine_handle: state.engine_handle,
+                session_id: session_id,
+                prompt_ids: prompt_ids.view_of().to_vec(),
+            }) {
+                .Prefill { res } => res,
+                _ => LivePrefillResult { ok: false, first_token: -1i32, stats: LiveStepTelemetry.zero() },
+            }
+            if !pf_full.ok {
+                let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
+                return .Err(.PrefillFailed { message: "live inference engine prefill fallback failed (status=${pf_full.stats.status_code})" })
+            }
+            last_tok = pf_full.first_token
+        }
+    }
+
+    if !used_logits_first && try_logits_hook && eff_max_tokens > 0u32 {
         let seed_tok = if !prompt_ids.is_empty() { prompt_ids[prompt_ids.len() - 1u64] } else { 0i32 }
         match on_engine(.EvalLogits {
             engine_handle: state.engine_handle,
@@ -5588,7 +5728,64 @@ priv fn execute_live_turn_seeded_with(
         let step_tokens: Vec<i32> = []
         let used_logits_step = false
         let step_in_tok = last_tok
-        if try_logits_hook {
+        if try_fused_logprobs {
+            let fdec = match on_engine(.Decode {
+                engine_handle: state.engine_handle,
+                session_id: session_id,
+                req: LiveDecodeStepRequest {
+                    last_token: step_in_tok,
+                    temperature: parsed.temperature,
+                    top_p: parsed.top_p,
+                    top_k: parsed.top_k,
+                    rng_seed: eff_seed + step_idx + 1u64,
+                    max_out_tokens: 1u32,
+                    repetition_penalty: parsed.repetition_penalty.to_f32(),
+                    frequency_penalty: parsed.frequency_penalty.to_f32(),
+                    presence_penalty: parsed.presence_penalty.to_f32(),
+                    response_format_kind: parsed.response_format_kind,
+                    min_p: parsed.validated_sampling.min_p.to_f32(),
+                    want_logprobs: true,
+                    top_logprobs_k: want_top_k,
+                },
+            }) {
+                .Decode { res } => res,
+                _ => LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() },
+            }
+            if fdec.ok && fdec.has_fused_logprobs && !fdec.tokens.is_empty() {
+                used_logits_step = true
+                logits_supported = true
+                step_idx += 1u64
+                kv_tokens.push(step_in_tok)
+                decode_us_total = decode_us_total + fdec.stats.ttft_or_step_us
+                if fdec.stats.kv_bytes_resident > 0u64 { kv_bytes = fdec.stats.kv_bytes_resident }
+                if fdec.stats.phys_footprint_bytes > 0u64 {
+                    state.last_phys_footprint_bytes = fdec.stats.phys_footprint_bytes
+                }
+                let chosen = fdec.tokens[0]
+                if chosen >= 0i32 {
+                    step_tokens.push(chosen)
+                    if parsed.ignore_eos || !resolved_stops.eos_token_ids.contains(chosen) {
+                        cumulative_logprob = cumulative_logprob + fdec.chosen_logprob.to_f64()
+                        if parsed.logprobs || want_top_k > 0u32 {
+                            token_logprobs.push(build_fused_emitted_logprob(
+                                state,
+                                chosen,
+                                fdec.chosen_logprob,
+                                fdec.top_logprobs,
+                                want_top_k,
+                            ))
+                        }
+                    }
+                }
+            } else if !fdec.ok && fdec.stats.status_code != -10i32 && fdec.stats.status_code != 0i32 {
+                decode_failed = true
+                decode_err_code = fdec.stats.status_code
+                break
+            } else {
+                try_fused_logprobs = false
+            }
+        }
+        if !used_logits_step && try_logits_hook {
             match on_engine(.EvalLogits {
                 engine_handle: state.engine_handle,
                 session_id: session_id,
@@ -8599,6 +8796,12 @@ priv fn service_bridge_cmd(cmd: LiveEngineCmd) -> LiveEngineReply needs { LiveIn
             .Prefill { res: LiveInferenceEngine.prefill_ids(engine_handle, session_id, prompt_ids) }
         },
         .Decode { engine_handle, session_id, req } => {
+            if req.want_logprobs || req.top_logprobs_k > 0u32 {
+                let fused = LiveInferenceEngine.decode_next_logprobs(engine_handle, session_id, req)
+                if fused.ok && fused.has_fused_logprobs {
+                    return .Decode { res: fused }
+                }
+            }
             .Decode { res: LiveInferenceEngine.decode_next(engine_handle, session_id, req) }
         },
         .SavePrefixSsd { engine_handle, session_id, cache_key_hex } => {
@@ -9419,12 +9622,17 @@ priv fn try_stream_live_tcp_request(
         )
     }
 
+    let want_top_k = if parsed.top_logprobs > parsed.completion_logprobs { parsed.top_logprobs } else { parsed.completion_logprobs }
+    let try_fused_logprobs = can_use_fused_decode_logprobs(parsed, want_top_k) && backend_supports_fused_decode_logprobs(state.config)
+
     let prefill_start: u64 = if cached_tokens > 0u32 && cached_tokens.to_u64() < prompt_ids.len() {
         cached_tokens.to_u64()
     } else {
         0u64
     }
-    let prefill_slice = prompt_ids.slice(prefill_start, prompt_ids.len())
+    let split_tail_for_fused = try_fused_logprobs && prompt_ids.len() >= 2u64 && prefill_start + 1u64 < prompt_ids.len()
+    let prefill_end = if split_tail_for_fused { prompt_ids.len() - 1u64 } else { prompt_ids.len() }
+    let prefill_slice = prompt_ids.slice(prefill_start, prefill_end)
 
     let pf = match on_engine(.Prefill {
         engine_handle: state.engine_handle,
@@ -12513,4 +12721,130 @@ pub fn run_http_server_loop(
     provide { LiveInferenceEngine.Disabled } {
         run_http_server_loop_live(mut state, max_connections)?
     }
+}
+
+test "w24a_spark_streaming_fused_decode_next_logprobs_avoids_eval_logits" {
+    let tok_json = "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\",\"vocab\":{\"<eos>\":0,\"Hi\":1,\"!\":2,\"A\":3,\"B\":4},\"merges\":[]},\"added_tokens\":[{\"id\":0,\"content\":\"<eos>\",\"special\":true}]}"
+    let tok = match parse_tokenizer_json(std.bytes.of_str(tok_json)) {
+        .Ok(t) => t,
+        .Err(_) => { assert false; return },
+    }
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "spark-w24a-model",
+        metal_backend_name: "NVIDIA GB10 Spark",
+        kv_precision: "FP8_E4M3",
+        prefix_cache_mode: "off",
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2401u64)
+
+    let eval_calls: u32 = 0u32
+    let fused_calls: u32 = 0u32
+    let saw_top_k: u32 = 0u32
+
+    let req = HttpRequest {
+        method: .Post,
+        path: "/v1/chat/completions",
+        query: "",
+        headers: [("content-type", "application/json")],
+        body: std.bytes.of_str("{\"model\":\"spark-w24a-model\",\"prompt\":\"AB\",\"temperature\":0.7,\"top_p\":0.95,\"min_p\":0.05,\"max_tokens\":2,\"stream\":true,\"logprobs\":true,\"top_logprobs\":2}"),
+        remote_is_loopback: true,
+    }
+
+    let resp = dispatch_http_request_with(mut st, req) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2401u64 },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { req, .. } => {
+                if req.want_logprobs {
+                    fused_calls += 1u32
+                    saw_top_k = req.top_logprobs_k
+                    if fused_calls == 1u32 {
+                        return .Decode {
+                            res: LiveDecodeResult {
+                                ok: true,
+                                tokens: [1i32],
+                                stats: LiveStepTelemetry.zero(),
+                                has_fused_logprobs: true,
+                                chosen_logprob: -0.125f32,
+                                top_logprobs: [
+                                    LiveDecodeTopLogprob { token_id: 1i32, logprob: -0.125f32 },
+                                    LiveDecodeTopLogprob { token_id: 2i32, logprob: -2.25f32 },
+                                ],
+                            },
+                        }
+                    }
+                    return .Decode {
+                        res: LiveDecodeResult {
+                            ok: true,
+                            tokens: [2i32],
+                            stats: LiveStepTelemetry.zero(),
+                            has_fused_logprobs: true,
+                            chosen_logprob: -0.05f32,
+                            top_logprobs: [
+                                LiveDecodeTopLogprob { token_id: 2i32, logprob: -0.05f32 },
+                                LiveDecodeTopLogprob { token_id: 1i32, logprob: -3.1f32 },
+                            ],
+                        },
+                    }
+                }
+                .Decode { res: LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() } }
+            },
+            .EvalLogits { .. } => {
+                eval_calls += 1u32
+                .Logits { res: LiveLogitsResult.unsupported() }
+            },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+
+    let body = std.text.from_utf8_lossy(resp.body)
+    assert resp.status == 200u16 && resp.is_sse
+    assert eval_calls == 0u32
+    assert fused_calls == 2u32 && saw_top_k == 2u32
+    assert body.contains("\"content\":\"Hi\"") && body.contains("\"content\":\"!\"")
+    assert body.contains("\"logprobs\":{\"content\":[") && body.contains("\"top_logprobs\":[")
+    assert body.contains("-0.125") && body.contains("-0.05")
+    assert body.contains("data: [DONE]")
+
+    // Verify clean fallback to EvalLogits when backend returns BE_ERR_UNSUPPORTED (-10).
+    let fb_eval_calls: u32 = 0u32
+    let req_fb = HttpRequest {
+        method: .Post,
+        path: "/v1/chat/completions",
+        query: "",
+        headers: [("content-type", "application/json")],
+        body: std.bytes.of_str("{\"model\":\"spark-w24a-model\",\"prompt\":\"AB\",\"temperature\":0.0,\"max_tokens\":1,\"logprobs\":true,\"top_logprobs\":2}"),
+        remote_is_loopback: true,
+    }
+    let resp_fb = dispatch_http_request_with(mut st, req_fb) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2401u64 },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => {
+                let unsup = LiveStepTelemetry.zero()
+                unsup.status_code = -10i32
+                .Decode { res: LiveDecodeResult { ok: false, tokens: [], stats: unsup } }
+            },
+            .EvalLogits { .. } => {
+                fb_eval_calls += 1u32
+                let lg: Vec<f32> = Vec.filled(5u64, -10.0f32)
+                lg[1] = 4.0f32
+                lg[2] = 2.0f32
+                .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: LiveStepTelemetry.zero() } }
+            },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+        }
+    }
+    assert resp_fb.status == 200u16 && fb_eval_calls == 1u32
+    let fb_body = std.text.from_utf8_lossy(resp_fb.body)
+    assert fb_body.contains("\"content\":\"Hi\"") && fb_body.contains("\"logprobs\":{\"content\":[")
 }

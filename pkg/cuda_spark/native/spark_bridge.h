@@ -142,6 +142,17 @@ int32_t  be_spark_v2_decode_batch_v2(
     const int32_t *last_tokens,
     int32_t *out_tokens,
     be_session_step_out_v2_t *out_stats);
+int32_t  be_spark_v2_decode_next_logprobs(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t token_id,
+    const BeSampleParams *params,
+    uint32_t top_logprobs_k,
+    int32_t *out_next_token,
+    float *out_chosen_logprob,
+    BeTopLogprob *out_top_logprobs,
+    uint32_t *out_top_count,
+    be_session_step_out_v2_t *out_stats);
 uint64_t be_spark_v2_phys_footprint_bytes(void);
 
 #endif /* BLOODENGINE_SPARK_BRIDGE_H */

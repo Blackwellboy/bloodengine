@@ -32,6 +32,11 @@ _Static_assert(offsetof(be_engine_opts_t, struct_size) == 0u,
                "be_engine_opts_t.struct_size must be at offset 0");
 _Static_assert(offsetof(be_engine_opts_t, abi_version) == 4u,
                "be_engine_opts_t.abi_version must be at offset 4");
+_Static_assert(sizeof(BeTopLogprob) == 8u, "BeTopLogprob must be 8 bytes");
+_Static_assert(sizeof(BeSampleParams) == 64u, "BeSampleParams must be 64 bytes");
+_Static_assert(offsetof(BeSampleParams, session_id) == 8u, "BeSampleParams.session_id must be at offset 8");
+_Static_assert(offsetof(BeSampleParams, rng_seed) == 16u, "BeSampleParams.rng_seed must be at offset 16");
+_Static_assert(offsetof(BeSampleParams, fsm_bitmask_ptr) == 56u, "BeSampleParams.fsm_bitmask_ptr must be at offset 56");
 
 int32_t be_spark_abi_v2_layout(be_spark_abi_v2_layout_t *out_layout) {
     if (!out_layout) return BE_ERR_INVALID_ARG;
@@ -718,6 +723,8 @@ typedef int32_t  (*fn_spark_v2_eval_logits)(
     be_engine_v2_t *, uint64_t, int32_t, float *, uint32_t, uint32_t *, be_session_step_out_v2_t *);
 typedef int32_t  (*fn_spark_v2_decode_batch_v2)(
     be_engine_v2_t *, uint32_t, const uint64_t *, const int32_t *, int32_t *, be_session_step_out_v2_t *);
+typedef BeStatus (*fn_spark_v2_decode_next_logprobs)(
+    BeEngineV2 *, int32_t, const BeSampleParams *, uint32_t, int32_t *, float *, BeTopLogprob *, uint32_t *);
 typedef uint64_t (*fn_spark_v2_phys_footprint)(void);
 
 typedef struct BeSparkV2Api {
@@ -734,6 +741,7 @@ typedef struct BeSparkV2Api {
     fn_spark_v2_reset_session reset_session;
     fn_spark_v2_eval_logits eval_logits;
     fn_spark_v2_decode_batch_v2 decode_batch_v2;
+    fn_spark_v2_decode_next_logprobs decode_next_logprobs;
     fn_spark_v2_phys_footprint phys_footprint;
 } BeSparkV2Api;
 
@@ -812,6 +820,8 @@ static int32_t try_bind_spark_v2_so_locked(const char *path) {
         (fn_spark_v2_eval_logits)dlsym(h, "be_engine_v2_eval_logits");
     g_spark_v2_api.decode_batch_v2 =
         (fn_spark_v2_decode_batch_v2)dlsym(h, "be_engine_v2_decode_batch_v2");
+    g_spark_v2_api.decode_next_logprobs =
+        (fn_spark_v2_decode_next_logprobs)dlsym(h, "be_engine_v2_decode_next_logprobs");
     g_spark_v2_api.phys_footprint =
         (fn_spark_v2_phys_footprint)dlsym(h, "be_process_phys_footprint_bytes");
     return BE_OK;
@@ -1160,6 +1170,71 @@ int32_t be_spark_v2_decode_batch_v2(
     return rc;
 }
 
+int32_t be_spark_v2_decode_next_logprobs(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t token_id,
+    const BeSampleParams *params,
+    uint32_t top_logprobs_k,
+    int32_t *out_next_token,
+    float *out_chosen_logprob,
+    BeTopLogprob *out_top_logprobs,
+    uint32_t *out_top_count,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (out_next_token) *out_next_token = -1;
+    if (out_chosen_logprob) *out_chosen_logprob = -1000.0f;
+    if (out_top_count) *out_top_count = 0u;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+
+    if (!out_next_token || token_id < 0 || top_logprobs_k > BE_TOP_LOGPROBS_MAX ||
+        (top_logprobs_k > 0u && !out_top_logprobs)) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    pthread_mutex_lock(&g_spark_v2_lock);
+    be_engine_v2_t *eng = lookup_spark_v2_handle_locked(handle);
+    fn_spark_v2_decode_next_logprobs fn = g_spark_v2_api.decode_next_logprobs;
+    pthread_mutex_unlock(&g_spark_v2_lock);
+
+    if (!eng) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+    if (!fn) {
+        if (out_stats) out_stats->status_code = BE_ERR_UNSUPPORTED;
+        return BE_ERR_UNSUPPORTED;
+    }
+
+    BeSampleParams local_p;
+    if (params) {
+        local_p = *params;
+    } else {
+        memset(&local_p, 0, sizeof(local_p));
+        local_p.top_p = 1.0f;
+        local_p.repetition_penalty = 1.0f;
+    }
+    if (local_p.struct_size == 0u && local_p.abi_version == 0u) {
+        local_p.struct_size = (uint32_t)sizeof(BeSampleParams);
+        local_p.abi_version = BLOODENGINE_ABI_VERSION_V2;
+    }
+    if (session_id != 0ULL) {
+        local_p.session_id = session_id;
+    } else if (local_p.session_id == 0ULL) {
+        local_p.session_id = 1ULL;
+    }
+
+    int32_t rc = fn(eng, token_id, &local_p, top_logprobs_k,
+                    out_next_token, out_chosen_logprob, out_top_logprobs, out_top_count);
+    if (out_stats) {
+        out_stats->emitted_count = (rc == BE_OK) ? 1u : 0u;
+        out_stats->status_code = rc;
+        out_stats->phys_footprint_bytes = be_spark_v2_phys_footprint_bytes();
+    }
+    return rc;
+}
+
 #else
 
 int32_t be_spark_v2_load_so(const char *explicit_path) {
@@ -1251,6 +1326,25 @@ int32_t be_spark_v2_decode_batch_v2(
 {
     (void)handle; (void)slot_count; (void)session_ids; (void)last_tokens; (void)out_tokens;
     if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    return BE_ERR_UNSUPPORTED;
+}
+
+int32_t be_spark_v2_decode_next_logprobs(
+    uint64_t handle, uint64_t session_id, int32_t token_id,
+    const BeSampleParams *params, uint32_t top_logprobs_k,
+    int32_t *out_next_token, float *out_chosen_logprob,
+    BeTopLogprob *out_top_logprobs, uint32_t *out_top_count,
+    be_session_step_out_v2_t *out_stats)
+{
+    (void)handle; (void)session_id; (void)token_id; (void)params; (void)top_logprobs_k;
+    (void)out_top_logprobs;
+    if (out_next_token) *out_next_token = -1;
+    if (out_chosen_logprob) *out_chosen_logprob = -1000.0f;
+    if (out_top_count) *out_top_count = 0u;
+    if (out_stats) {
+        memset(out_stats, 0, sizeof(*out_stats));
+        out_stats->status_code = BE_ERR_UNSUPPORTED;
+    }
     return BE_ERR_UNSUPPORTED;
 }
 
