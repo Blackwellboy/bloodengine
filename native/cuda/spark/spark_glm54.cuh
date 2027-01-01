@@ -2420,7 +2420,7 @@ void k_glm54_repack_fp8_blk128_to_mxfp8(
  *   - Requirements: (K & 127u) == 0u (covers ALL GLM-5.4 TP=1/2/3/4 shapes including K=640!).
  *   - Identical FP32 accumulation across BM=1, 8, 16 -> guaranteed 0-ULP Law-7 SpecDec parity! */
 template <int BM, bool ACCUM>
-__global__ __launch_bounds__(256, (BM == 1 ? 4 : 3))
+__global__ __launch_bounds__(256, (BM == 1 ? 4 : (BM <= 8 ? 3 : 2)))
 void k_glm54_bf12_linear_bm(
     const uint32_t* __restrict__ w12,
     const float*    __restrict__ bias,
@@ -2638,7 +2638,7 @@ void k_glm54_bf12_fused_gu_swiglu_bm(
  *   - 8 warps/CTA = 8 output rows/CTA; bank-free s_x[BM][288]; 1 uint4 = 8 BF16/lane!
  *   - Requirements: (K & 7u) == 0u, 16-byte aligned w. Strict Law-7 0-ULP, 0 spills! */
 template <int BM, bool ACCUM>
-__global__ __launch_bounds__(256, (BM == 1 ? 4 : 3))
+__global__ __launch_bounds__(256, (BM == 1 ? 4 : (BM <= 8 ? 3 : 2)))
 void k_glm54_bf16_linear_bm(
     const __nv_bfloat16* __restrict__ w,
     const float*         __restrict__ bias,
@@ -2803,7 +2803,7 @@ void k_glm54_bf16_fused_gu_swiglu_bm(
 
 /* Fused 1-Launch DFlash2 Q+K+V Projection (MAT_BF16, reads attn_in ONCE into bank-free s_x, 0 spills!). */
 template <int BM>
-__global__ __launch_bounds__(256, (BM == 1 ? 4 : 3))
+__global__ __launch_bounds__(256, (BM == 1 ? 4 : (BM <= 8 ? 3 : 2)))
 void k_glm54_bf16_qkv_bm(
     const __nv_bfloat16* __restrict__ wq,
     const __nv_bfloat16* __restrict__ wk,

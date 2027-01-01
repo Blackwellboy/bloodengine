@@ -2555,7 +2555,7 @@ static __global__ __launch_bounds__(256, 4) void k_moe3d_combine_slots_m16_nslab
 
 /* --- 6b. Cooperative M=1..16 AFFINE DP4A Q8-g64 (128 threads = 8 rows/CTA, 4 CTAs/SM, 0 spills, 0-ULP!) --- */
 template <int BITS>
-static __global__ __launch_bounds__(128, 4) void k_moe3d_gu_coop_affine_dp4a(
+static __global__ __launch_bounds__(128, (BITS == 4 ? 3 : 4)) void k_moe3d_gu_coop_affine_dp4a(
     Moe3DProj gate, Moe3DProj up,
     const Moe3DUniqueExp* __restrict__ d_uniq, const uint32_t* __restrict__ d_n_uniq,
     const int32_t*        __restrict__ top_ids,
