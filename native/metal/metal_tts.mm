@@ -5,12 +5,12 @@
  * Supports:
  *   - mlx-community/Kokoro-82M-bf16 (kokoro-v1_0.safetensors + voices/<name>.safetensors)
  *   - hexgrad/Kokoro-82M (safetensors + voices/<name>.safetensors)
- *   - Built-in zero-dependency English G2P + direct IPA (/.../) input + voice blending ("af_heart+af_bella")
+ *   - Built-in zero-dependency multi-lang G2P (EN/KO/JA-Kana/ZH-Pinyin/ES/FR/DE) + direct IPA (/.../) + weighted voice blending ("af_heart:0.6,af_bella:0.4")
  *   - 24 kHz mono PCM16 WAV file output (--out <file.wav>)
  *   - Apple M5+ Metal 4.0 NAX (58 TFLOPS FP16) + Apple M1-M4 Metal 3.2 simdgroup_half8x8
  *
  * Build on macOS:
- *   clang++ -std=c++17 -O3 -fobjc-arc -Wall -Wextra -Werror -Inative/common \
+ *   clang++ -std=c++20 -O2 -fobjc-arc -Wall -Wextra -Werror -Inative/common \
  *     -framework Metal -framework Foundation -framework Accelerate \
  *     native/metal/metal_tts.mm -o /tmp/be_metal_tts
  *
@@ -24,6 +24,7 @@
 #include "../include/be_metal_aot.h"
 #include "../common/be_parakeet_common.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -375,7 +376,7 @@ kernel void be_tts_util(
 }
 
 /* ---------- GPU 20-pt Centered Forward STFT (Harmonic Source -> [T_stft, 22]) ---------- */
-struct TtsStftP { uint N; uint T_stft; uint n_fft; uint hop; uint n_bins; };
+struct TtsStftP { uint N; uint T_stft; uint n_fft; uint hop; uint n_bins; uint apply_post; };
 kernel void be_tts_stft_cat(
     device const float *sig [[buffer(0)]],
     device float *out [[buffer(1)]],
@@ -403,38 +404,107 @@ kernel void be_tts_stft_cat(
     out[dst + p.n_bins + k] = atan2(im, re);
 }
 
-/* ---------- GPU Centered Hann Overlap-Add Inverse STFT ([T_stft, 22] -> [N_out] 24kHz PCM) ---------- */
+/* ---------- GPU-Fused Exp/Sin + Threadgroup-Tiled iSTFT + Hann Overlap-Add ([T_stft, 22] -> [N_out] 24kHz PCM) ---------- */
+/* 6,240 B TG SRAM (sh_re[60][13] + sh_im[60][13] <= 8,192 B GOLD 4 TG/c, stride 13 coprime to 32 -> 0 BC, 0 B alloca) */
 kernel void be_tts_istft_ola(
     device const float *sp [[buffer(0)]],
     device float *out [[buffer(1)]],
     constant TtsStftP &p [[buffer(2)]],
-    uint s [[thread_position_in_grid]])
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
 {
-    if (s >= p.N) return;
+    uint s0 = tgid * 256u;
+    if (s0 >= p.N) return;
     int pad = int(p.n_fft >> 1u);
+    int pos_lo = int(s0) + pad;
+    int pos_hi = int(min(s0 + 255u, p.N - 1u)) + pad;
+    int f_lo = max(0, (pos_lo - int(p.n_fft) + 1 + int(p.hop) - 1) / int(p.hop));
+    int f_hi = min(int(p.T_stft) - 1, pos_hi / int(p.hop));
+    uint num_f = (f_hi >= f_lo) ? uint(f_hi - f_lo + 1) : 0u;
+    bool use_smem = (p.n_bins <= 12u && num_f > 0u && num_f <= 60u);
+
+    threadgroup float sh_re[60][13];
+    threadgroup float sh_im[60][13];
+    if (use_smem) {
+        uint total_load = num_f * p.n_bins;
+        for (uint idx = tid; idx < total_load; idx += 256u) {
+            uint lf = idx / p.n_bins;
+            uint k = idx - lf * p.n_bins;
+            uint f = uint(f_lo) + lf;
+            device const float *row = sp + ulong(f) * (2u * p.n_bins);
+            float raw_m = row[k];
+            float raw_p = row[p.n_bins + k];
+            float mag = (p.apply_post != 0u) ? metal::precise::exp(clamp(raw_m, -20.0f, 20.0f)) : raw_m;
+            float ph  = (p.apply_post != 0u) ? sin(raw_p) : raw_p;
+            sh_re[lf][k] = mag * cos(ph);
+            sh_im[lf][k] = mag * sin(ph);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint s = s0 + tid;
+    if (s >= p.N) return;
     int pos = int(s) + pad;
     float inv_nfft = 1.0f / float(p.n_fft);
     int f_min = max(0, (pos - int(p.n_fft) + 1 + int(p.hop) - 1) / int(p.hop));
     int f_max = min(int(p.T_stft) - 1, pos / int(p.hop));
     float y_acc = 0.0f, w_acc = 0.0f;
     uint up = ((p.n_fft & 1u) == 0u) ? (p.n_bins - 1u) : p.n_bins;
-    for (int f = f_min; f <= f_max; ++f) {
-        uint n = uint(pos - f * int(p.hop));
-        if (n >= p.n_fft) continue;
-        device const float *row = sp + ulong(f) * (2u * p.n_bins);
-        float sm = row[0] * cos(row[p.n_bins]);
-        if ((p.n_fft & 1u) == 0u) {
-            float nyq = row[p.n_bins - 1u] * cos(row[2u * p.n_bins - 1u]);
-            sm += ((n & 1u) ? -nyq : nyq);
+
+    if (use_smem) {
+        for (int f = f_min; f <= f_max; ++f) {
+            uint n = uint(pos - f * int(p.hop));
+            if (n >= p.n_fft) continue;
+            uint lf = uint(f - f_lo);
+            float sm = sh_re[lf][0];
+            if ((p.n_fft & 1u) == 0u) {
+                float nyq = sh_re[lf][p.n_bins - 1u];
+                sm += ((n & 1u) ? -nyq : nyq);
+            }
+            float ang1 = 6.28318530718f * float(n) * inv_nfft;
+            float c1 = cos(ang1), s1 = sin(ang1);
+            float ck = c1, sk = s1;
+            for (uint k = 1u; k < up; ++k) {
+                sm = fma(2.0f, fma(sh_re[lf][k], ck, -sh_im[lf][k] * sk), sm);
+                float nc = fma(ck, c1, -sk * s1);
+                float ns = fma(sk, c1,  ck * s1);
+                ck = nc; sk = ns;
+            }
+            float w = 0.5f - 0.5f * c1;
+            y_acc = fma(sm * inv_nfft, w, y_acc);
+            w_acc = fma(w, w, w_acc);
         }
-        for (uint k = 1u; k < up; ++k) {
-            float mag = row[k], ph = row[p.n_bins + k];
-            float ang = 6.28318530718f * float(k * n) * inv_nfft;
-            sm += 2.0f * mag * cos(ph + ang);
+    } else {
+        for (int f = f_min; f <= f_max; ++f) {
+            uint n = uint(pos - f * int(p.hop));
+            if (n >= p.n_fft) continue;
+            device const float *row = sp + ulong(f) * (2u * p.n_bins);
+            float m0 = (p.apply_post != 0u) ? metal::precise::exp(clamp(row[0], -20.0f, 20.0f)) : row[0];
+            float p0 = (p.apply_post != 0u) ? sin(row[p.n_bins]) : row[p.n_bins];
+            float sm = m0 * cos(p0);
+            if ((p.n_fft & 1u) == 0u) {
+                float mn = (p.apply_post != 0u) ? metal::precise::exp(clamp(row[p.n_bins - 1u], -20.0f, 20.0f)) : row[p.n_bins - 1u];
+                float pn = (p.apply_post != 0u) ? sin(row[2u * p.n_bins - 1u]) : row[2u * p.n_bins - 1u];
+                float nyq = mn * cos(pn);
+                sm += ((n & 1u) ? -nyq : nyq);
+            }
+            float ang1 = 6.28318530718f * float(n) * inv_nfft;
+            float c1 = cos(ang1), s1 = sin(ang1);
+            float ck = c1, sk = s1;
+            for (uint k = 1u; k < up; ++k) {
+                float raw_m = row[k], raw_p = row[p.n_bins + k];
+                float mag = (p.apply_post != 0u) ? metal::precise::exp(clamp(raw_m, -20.0f, 20.0f)) : raw_m;
+                float ph  = (p.apply_post != 0u) ? sin(raw_p) : raw_p;
+                float cph = cos(ph), sph = sin(ph);
+                sm = fma(2.0f * mag, fma(cph, ck, -sph * sk), sm);
+                float nc = fma(ck, c1, -sk * s1);
+                float ns = fma(sk, c1,  ck * s1);
+                ck = nc; sk = ns;
+            }
+            float w = 0.5f - 0.5f * c1;
+            y_acc = fma(sm * inv_nfft, w, y_acc);
+            w_acc = fma(w, w, w_acc);
         }
-        float w = 0.5f - 0.5f * cos(6.28318530718f * float(n) * inv_nfft);
-        y_acc = fma(sm * inv_nfft, w, y_acc);
-        w_acc = fma(w, w, w_acc);
     }
     out[s] = (w_acc > 1e-8f) ? (y_acc / w_acc) : 0.0f;
 }
@@ -847,6 +917,17 @@ struct MtlTtsCtx {
         [enc setBuffer:prev_tail offset:0 atIndex:0]; [enc setBuffer:cur_head offset:0 atIndex:1];
         [enc setBuffer:out offset:0 atIndex:2]; [enc setBytes:&xp length:sizeof(xp) atIndex:3];
         [enc dispatchThreads:MTLSizeMake(n_ov, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    void enc_istft(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> sp_buf, id<MTLBuffer> wav_buf,
+                   uint32_t out_n, uint32_t t_stft, uint32_t n_fft, uint32_t hop, uint32_t n_bins, uint32_t apply_post)
+    {
+        if (out_n == 0u) return;
+        struct { uint32_t N, T, nf, hp, nb, ap; } istp = { out_n, t_stft, n_fft, hop, n_bins, apply_post };
+        [enc setComputePipelineState:p_istft];
+        [enc setBuffer:sp_buf offset:0 atIndex:0]; [enc setBuffer:wav_buf offset:0 atIndex:1];
+        [enc setBytes:&istp length:sizeof(istp) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake((out_n + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 };
 
@@ -1320,7 +1401,7 @@ static std::vector<std::string> split_sentences_streaming(
     return out;
 }
 
-/* ---------- Multi-Language Clean-Room G2P Router (--lang en|zh|ja|es|fr, zero GPL data) ---------- */
+/* ---------- Multi-Language Clean-Room G2P Router (--lang en|zh|ja|ko|es|fr|de, zero GPL data) ---------- */
 struct TtsG2pDictionaries {
     std::unordered_map<std::string, std::string> en_lex;
     std::unordered_map<uint32_t, std::string> zh_char;
@@ -1328,6 +1409,7 @@ struct TtsG2pDictionaries {
     std::unordered_map<std::string, std::string> ja_yoon;
     std::unordered_map<std::string, std::string> es_lex;
     std::unordered_map<std::string, std::string> fr_lex;
+    std::unordered_map<std::string, std::string> de_lex;
     bool warmed = false;
     size_t total_entries = 0u;
 };
@@ -1358,6 +1440,7 @@ static const TtsG2pDictionaries& get_g2p_dictionaries() {
         };
         /* Clean-room Japanese Hiragana (mapped identically for Katakana via offset -0x60) */
         d.ja_kana = {
+            {0x3041u, "a"}, {0x3043u, "i"}, {0x3045u, "ɯ"}, {0x3047u, "e"}, {0x3049u, "o"},
             {0x3042u, "a"}, {0x3044u, "i"}, {0x3046u, "ɯ"}, {0x3048u, "e"}, {0x304Au, "o"},
             {0x304Bu, "ka"}, {0x304Du, "ki"}, {0x304Fu, "kɯ"}, {0x3051u, "ke"}, {0x3053u, "ko"},
             {0x304Cu, "ɡa"}, {0x304Eu, "ɡi"}, {0x3050u, "ɡɯ"}, {0x3052u, "ɡe"}, {0x3054u, "ɡo"},
@@ -1370,22 +1453,50 @@ static const TtsG2pDictionaries& get_g2p_dictionaries() {
             {0x3070u, "ba"}, {0x3073u, "bi"}, {0x3076u, "bɯ"}, {0x3079u, "be"}, {0x307Cu, "bo"},
             {0x3071u, "pa"}, {0x3074u, "pi"}, {0x3077u, "pɯ"}, {0x307Au, "pe"}, {0x307Du, "po"},
             {0x307Eu, "ma"}, {0x307Fu, "mi"}, {0x3080u, "mɯ"}, {0x3081u, "me"}, {0x3082u, "mo"},
+            {0x3083u, "ja"}, {0x3085u, "jɯ"}, {0x3087u, "jo"},
             {0x3084u, "ja"}, {0x3086u, "jɯ"}, {0x3088u, "jo"},
             {0x3089u, "ɾa"}, {0x308Au, "ɾi"}, {0x308Bu, "ɾɯ"}, {0x308Cu, "ɾe"}, {0x308Du, "ɾo"},
-            {0x308Fu, "wa"}, {0x3092u, "o"}, {0x3093u, "ɴ"}
+            {0x308Eu, "wa"}, {0x308Fu, "wa"}, {0x3092u, "o"}, {0x3093u, "ɴ"}, {0x3094u, "bɯ"}
         };
         d.ja_yoon = {
             {"ki+ya", "kja"}, {"ki+yu", "kjɯ"}, {"ki+yo", "kjo"},
-            {"si+ya", "ɕa"},  {"si+yu", "ɕɯ"},  {"si+yo", "ɕo"},
-            {"ti+ya", "tɕa"}, {"ti+yu", "tɕɯ"}, {"ti+yo", "tɕo"},
+            {"gi+ya", "ɡja"}, {"gi+yu", "ɡjɯ"}, {"gi+yo", "ɡjo"},
+            {"si+ya", "ɕa"},  {"si+yu", "ɕɯ"},  {"si+yo", "ɕo"},  {"si+e", "ɕe"},
+            {"zi+ya", "dʑa"}, {"zi+yu", "dʑɯ"}, {"zi+yo", "dʑo"}, {"zi+e", "dʑe"},
+            {"ti+ya", "tɕa"}, {"ti+yu", "tɕɯ"}, {"ti+yo", "tɕo"}, {"ti+e", "tɕe"},
             {"ni+ya", "nja"}, {"ni+yu", "njɯ"}, {"ni+yo", "njo"},
             {"hi+ya", "ça"},  {"hi+yu", "çɯ"},  {"hi+yo", "ço"},
+            {"bi+ya", "bja"}, {"bi+yu", "bjɯ"}, {"bi+yo", "bjo"},
+            {"pi+ya", "pja"}, {"pi+yu", "pjɯ"}, {"pi+yo", "pjo"},
             {"mi+ya", "mja"}, {"mi+yu", "mjɯ"}, {"mi+yo", "mjo"},
-            {"ri+ya", "ɾja"}, {"ri+yu", "ɾjɯ"}, {"ri+yo", "ɾjo"}
+            {"ri+ya", "ɾja"}, {"ri+yu", "ɾjɯ"}, {"ri+yo", "ɾjo"},
+            /* Katakana loanword digraphs (ファ/フィ/フェ/フォ, ティ/ディ, ウィ/ウェ/ウォ, ヴァ..ヴォ, ツァ..ツォ) */
+            {"hu+a", "ɸa"}, {"hu+i", "ɸi"}, {"hu+e", "ɸe"}, {"hu+o", "ɸo"},
+            {"te+i", "ti"}, {"de+i", "di"}, {"to+u", "tɯ"}, {"do+u", "dɯ"},
+            {"u+i", "wi"},  {"u+e", "we"},  {"u+o", "wo"},
+            {"vu+a", "ba"}, {"vu+i", "bi"}, {"vu+e", "be"}, {"vu+o", "bo"},
+            {"tu+a", "tsa"}, {"tu+i", "tsi"}, {"tu+e", "tse"}, {"tu+o", "tso"}
         };
-        d.es_lex = { {"hola", "ˈola"}, {"mundo", "mˈundo"}, {"gracias", "ɡɾˈasjas"}, {"voz", "bˈos"} };
-        d.fr_lex = { {"bonjour", "bɔ̃ʒˈuʁ"}, {"monde", "mˈɔ̃d"}, {"merci", "mɛʁsˈi"}, {"voix", "vwˈa"} };
-        d.total_entries = d.en_lex.size() + d.zh_char.size() + d.ja_kana.size() + d.ja_yoon.size() + d.es_lex.size() + d.fr_lex.size();
+        d.es_lex = {
+            {"hola", "ˈola"}, {"mundo", "mˈundo"}, {"gracias", "ɡɾˈasjas"}, {"voz", "bˈos"},
+            {"buenos", "bwˈenos"}, {"d\xC3\xAD""as", "dˈias"}, {"espa\xC3\xB1""ol", "espaɲˈol"},
+            {"s\xC3\xAD""ntesis", "sˈintesis"}, {"audio", "ˈawdjo"}, {"r\xC3\xA1""pido", "rˈapido"}
+        };
+        d.fr_lex = {
+            {"bonjour", "bɔ̃ʒˈuʁ"}, {"monde", "mˈɔ̃d"}, {"merci", "mɛʁsˈi"}, {"voix", "vwˈa"},
+            {"fran\xC3\xA7""ais", "fʁɑ̃sˈɛ"}, {"synth\xC3\xA8""se", "sɛ̃tˈɛz"}, {"audio", "odjˈo"},
+            {"rapide", "ʁapˈid"}, {"salut", "salˈy"}, {"bienvenue", "bjɛ̃vənˈy"}
+        };
+        d.de_lex = {
+            {"hallo", "hˈalo"}, {"welt", "vˈɛlt"}, {"danke", "dˈaŋkə"}, {"bitte", "bˈɪtə"},
+            {"guten", "ɡˈuːtən"}, {"tag", "tˈaːk"}, {"morgen", "mˈɔʁɡən"}, {"sprache", "ʃpʁˈaːxə"},
+            {"stimme", "ʃtˈɪmə"}, {"deutsch", "dˈɔʏtʃ"}, {"ich", "ˈɪç"}, {"nicht", "nˈɪçt"},
+            {"und", "ˈʊnt"}, {"der", "deːʁ"}, {"die", "diː"}, {"das", "das"},
+            {"ist", "ˈɪst"}, {"ein", "ˈaɪn"}, {"eine", "ˈaɪnə"}, {"sch\xC3\xB6""n", "ʃˈøːn"},
+            {"musik", "muzˈiːk"}, {"test", "tˈɛst"}, {"schnell", "ʃnˈɛl"}
+        };
+        d.total_entries = d.en_lex.size() + d.zh_char.size() + d.ja_kana.size() + d.ja_yoon.size() +
+                          d.es_lex.size() + d.fr_lex.size() + d.de_lex.size();
         d.warmed = true;
         return d;
     }();
@@ -1445,31 +1556,181 @@ static std::string simple_english_to_ipa(const std::string& text) {
     return out;
 }
 
+static bool decode_pinyin_toned_vowel(uint32_t cp, char& base_out, int& tone_out) {
+    switch (cp) {
+        case 0x0101u: case 0x0100u: base_out = 'a'; tone_out = 1; return true; /* ā Ā */
+        case 0x00E1u: case 0x00C1u: base_out = 'a'; tone_out = 2; return true; /* á Á */
+        case 0x01CEu: case 0x01CDu: base_out = 'a'; tone_out = 3; return true; /* ǎ Ǎ */
+        case 0x00E0u: case 0x00C0u: base_out = 'a'; tone_out = 4; return true; /* à À */
+        case 0x0113u: case 0x0112u: base_out = 'e'; tone_out = 1; return true; /* ē Ē */
+        case 0x00E9u: case 0x00C9u: base_out = 'e'; tone_out = 2; return true; /* é É */
+        case 0x011Bu: case 0x011Au: base_out = 'e'; tone_out = 3; return true; /* ě Ě */
+        case 0x00E8u: case 0x00C8u: base_out = 'e'; tone_out = 4; return true; /* è È */
+        case 0x012Bu: case 0x012Au: base_out = 'i'; tone_out = 1; return true; /* ī Ī */
+        case 0x00EDu: case 0x00CDu: base_out = 'i'; tone_out = 2; return true; /* í Í */
+        case 0x01D0u: case 0x01CFu: base_out = 'i'; tone_out = 3; return true; /* ǐ Ǐ */
+        case 0x00ECu: case 0x00CCu: base_out = 'i'; tone_out = 4; return true; /* ì Ì */
+        case 0x014Du: case 0x014Cu: base_out = 'o'; tone_out = 1; return true; /* ō Ō */
+        case 0x00F3u: case 0x00D3u: base_out = 'o'; tone_out = 2; return true; /* ó Ó */
+        case 0x01D2u: case 0x01D1u: base_out = 'o'; tone_out = 3; return true; /* ǒ Ǒ */
+        case 0x00F2u: case 0x00D2u: base_out = 'o'; tone_out = 4; return true; /* ò Ò */
+        case 0x016Bu: case 0x016Au: base_out = 'u'; tone_out = 1; return true; /* ū Ū */
+        case 0x00FAu: case 0x00DAu: base_out = 'u'; tone_out = 2; return true; /* ú Ú */
+        case 0x01D4u: case 0x01D3u: base_out = 'u'; tone_out = 3; return true; /* ǔ Ǔ */
+        case 0x00F9u: case 0x00D9u: base_out = 'u'; tone_out = 4; return true; /* ù Ù */
+        case 0x01D6u: case 0x01D5u: base_out = 'v'; tone_out = 1; return true; /* ǖ Ǖ */
+        case 0x01D8u: case 0x01D7u: base_out = 'v'; tone_out = 2; return true; /* ǘ Ǘ */
+        case 0x01DAu: case 0x01D9u: base_out = 'v'; tone_out = 3; return true; /* ǚ Ǚ */
+        case 0x01DCu: case 0x01DBu: base_out = 'v'; tone_out = 4; return true; /* ǜ Ǜ */
+        case 0x00FCu: case 0x00DCu: base_out = 'v'; tone_out = 0; return true; /* ü Ü */
+        default: return false;
+    }
+}
+
+static std::string pinyin_syllable_to_ipa(const std::string& syl, int tone) {
+    if (syl.empty()) return "";
+    static const char* kToneMark[5] = { "", "\xE2\x86\x92", "\xE2\x86\x97", "\xE2\x86\x93", "\xE2\x86\x98" };
+    std::string init, init_ipa, fin;
+    if (syl.size() >= 2u && (syl.compare(0, 2, "zh") == 0 || syl.compare(0, 2, "ch") == 0 || syl.compare(0, 2, "sh") == 0)) {
+        init = syl.substr(0, 2);
+        fin  = syl.substr(2);
+    } else {
+        char c0 = syl[0];
+        if (c0 != 'a' && c0 != 'e' && c0 != 'i' && c0 != 'o' && c0 != 'u' && c0 != 'v') {
+            init = syl.substr(0, 1);
+            fin  = syl.substr(1);
+        } else {
+            fin = syl;
+        }
+    }
+
+    bool apical_i = false, palatal_u = false;
+    if (init == "zh")      { init_ipa = "t\xCA\x82"; apical_i = true; }
+    else if (init == "ch") { init_ipa = "t\xCA\x82\xCA\xB0"; apical_i = true; }
+    else if (init == "sh") { init_ipa = "\xCA\x82"; apical_i = true; }
+    else if (init == "r")  { init_ipa = "\xCA\x90"; apical_i = true; }
+    else if (init == "z")  { init_ipa = "ts"; apical_i = true; }
+    else if (init == "c")  { init_ipa = "ts\xCA\xB0"; apical_i = true; }
+    else if (init == "s")  { init_ipa = "s"; apical_i = true; }
+    else if (init == "j")  { init_ipa = "t\xC9\x95"; palatal_u = true; }
+    else if (init == "q")  { init_ipa = "t\xC9\x95\xCA\xB0"; palatal_u = true; }
+    else if (init == "x")  { init_ipa = "\xC9\x95"; palatal_u = true; }
+    else if (init == "b")  init_ipa = "p";
+    else if (init == "p")  init_ipa = "p\xCA\xB0";
+    else if (init == "m")  init_ipa = "m";
+    else if (init == "f")  init_ipa = "f";
+    else if (init == "d")  init_ipa = "t";
+    else if (init == "t")  init_ipa = "t\xCA\xB0";
+    else if (init == "n")  init_ipa = "n";
+    else if (init == "l")  init_ipa = "l";
+    else if (init == "g")  init_ipa = "k";
+    else if (init == "k")  init_ipa = "k\xCA\xB0";
+    else if (init == "h")  init_ipa = "x";
+    else if (init == "y") {
+        if (fin == "i") { init_ipa = ""; }
+        else if (fin == "in" || fin == "ing") { init_ipa = ""; }
+        else if (fin == "u") { init_ipa = ""; fin = "v"; }
+        else if (fin == "ue" || fin == "uan" || fin == "un") { init_ipa = ""; fin = "v" + fin.substr(1); }
+        else { init_ipa = "j"; }
+    } else if (init == "w") {
+        if (fin == "u") init_ipa = "";
+        else init_ipa = "w";
+    } else {
+        init_ipa = init;
+    }
+
+    if (palatal_u && !fin.empty() && fin[0] == 'u') fin[0] = 'v';
+
+    std::string fin_ipa;
+    if (fin == "iang")      fin_ipa = "j\xC9\x91\xC5\x8B";
+    else if (fin == "iong") fin_ipa = "j\xCA\x8A\xC5\x8B";
+    else if (fin == "uang") fin_ipa = "w\xC9\x91\xC5\x8B";
+    else if (fin == "ueng") fin_ipa = "w\xC9\x99\xC5\x8B";
+    else if (fin == "iao")  fin_ipa = "jau";
+    else if (fin == "iou" || fin == "iu") fin_ipa = "jou";
+    else if (fin == "ian")  fin_ipa = "j\xC9\x9B""n";
+    else if (fin == "uan")  fin_ipa = "wan";
+    else if (fin == "van")  fin_ipa = "\xC9\xA5\xC9\x9B""n";
+    else if (fin == "uai")  fin_ipa = "wai";
+    else if (fin == "uei" || fin == "ui") fin_ipa = "wei";
+    else if (fin == "ang")  fin_ipa = "\xC9\x91\xC5\x8B";
+    else if (fin == "eng")  fin_ipa = "\xC9\x99\xC5\x8B";
+    else if (fin == "ing")  fin_ipa = "i\xC5\x8B";
+    else if (fin == "ong")  fin_ipa = "\xCA\x8A\xC5\x8B";
+    else if (fin == "ai")   fin_ipa = "ai";
+    else if (fin == "ei")   fin_ipa = "ei";
+    else if (fin == "ao")   fin_ipa = "au";
+    else if (fin == "ou")   fin_ipa = "ou";
+    else if (fin == "an")   fin_ipa = "an";
+    else if (fin == "en")   fin_ipa = "\xC9\x99""n";
+    else if (fin == "in")   fin_ipa = "in";
+    else if (fin == "un")   fin_ipa = "w\xC9\x99""n";
+    else if (fin == "vn")   fin_ipa = "yn";
+    else if (fin == "ia")   fin_ipa = "ja";
+    else if (fin == "ie")   fin_ipa = "j\xC9\x9B";
+    else if (fin == "ua")   fin_ipa = "wa";
+    else if (fin == "uo")   fin_ipa = "w\xC9\x94";
+    else if (fin == "ve")   fin_ipa = "\xC9\xA5\xC9\x9B";
+    else if (fin == "er")   fin_ipa = "a\xC9\x9A";
+    else if (fin == "i")    fin_ipa = apical_i ? "\xC9\xA8" : "i";
+    else if (fin == "a")    fin_ipa = "a";
+    else if (fin == "o")    fin_ipa = "\xC9\x94";
+    else if (fin == "e")    fin_ipa = "\xC9\xA4";
+    else if (fin == "u")    fin_ipa = "u";
+    else if (fin == "v")    fin_ipa = "y";
+    else fin_ipa = fin;
+
+    std::string res = init_ipa + fin_ipa;
+    if (tone >= 1 && tone <= 4) res += kToneMark[tone];
+    return res;
+}
+
 static std::string g2p_zh_to_ipa(const std::string& text) {
     const auto& zh = get_g2p_dictionaries().zh_char;
     static const char* kFallbackSyl[8] = {"pa→", "ti↗", "kɤ↓", "ʂa↘", "li→", "mu↗", "tɕi↓", "xwa↘"};
-    std::string out;
+    std::string out, py_buf;
+    int py_tone = 0;
+    auto flush_pinyin = [&]() {
+        if (py_buf.empty()) return;
+        if (!out.empty() && out.back() != ' ') out.push_back(' ');
+        out += pinyin_syllable_to_ipa(py_buf, py_tone);
+        py_buf.clear();
+        py_tone = 0;
+    };
     for (size_t i = 0; i < text.size(); ) {
         size_t len = 1u;
         uint32_t cp = utf8_decode_at(text, i, len);
-        auto it = zh.find(cp);
-        if (it != zh.end()) {
-            if (!out.empty() && out.back() != ' ') out.push_back(' ');
-            out += it->second;
-        } else if (is_cjk_terminal_cp(cp)) {
-            out.push_back((cp == 0xFF01u) ? '!' : ((cp == 0xFF1Fu) ? '?' : '.'));
-        } else if (is_cjk_clause_cp(cp)) {
-            out.push_back(',');
-        } else if (cp >= 0x4E00u && cp <= 0x9FFFu) {
-            if (!out.empty() && out.back() != ' ') out.push_back(' ');
-            out += kFallbackSyl[cp & 7u];
-        } else if (cp == '.' || cp == ',' || cp == '!' || cp == '?') {
-            out.push_back((char)cp);
+        char pv = 0; int pt = 0;
+        if (decode_pinyin_toned_vowel(cp, pv, pt)) {
+            py_buf.push_back(pv);
+            if (pt > 0) py_tone = pt;
         } else if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) {
-            out.push_back((char)tolower((int)cp));
+            py_buf.push_back((char)tolower((int)cp));
+        } else if (!py_buf.empty() && cp >= '1' && cp <= '5') {
+            py_tone = (cp == '5') ? 0 : (int)(cp - '0');
+            flush_pinyin();
+        } else if (cp == '\'') {
+            flush_pinyin();
+        } else {
+            flush_pinyin();
+            auto it = zh.find(cp);
+            if (it != zh.end()) {
+                if (!out.empty() && out.back() != ' ') out.push_back(' ');
+                out += it->second;
+            } else if (is_cjk_terminal_cp(cp)) {
+                out.push_back((cp == 0xFF01u) ? '!' : ((cp == 0xFF1Fu) ? '?' : '.'));
+            } else if (is_cjk_clause_cp(cp)) {
+                out.push_back(',');
+            } else if (cp >= 0x4E00u && cp <= 0x9FFFu) {
+                if (!out.empty() && out.back() != ' ') out.push_back(' ');
+                out += kFallbackSyl[cp & 7u];
+            } else if (cp == '.' || cp == ',' || cp == '!' || cp == '?') {
+                out.push_back((char)cp);
+            }
         }
         i += len;
     }
+    flush_pinyin();
     return out;
 }
 
@@ -1489,18 +1750,30 @@ static std::string g2p_ja_to_ipa(const std::string& text) {
         } else if (is_cjk_clause_cp(cp)) {
             out.push_back(',');
         } else {
-            /* Check Yōon combination (e.g. き + ゃ/ゅ/ょ) */
+            /* Check Yōon (き/ぎ/し/じ/ち/に/ひ/び/ぴ/み/り + ゃ/ゅ/ょ) & Katakana loanword digraphs (ファ/ティ/ディ/ウィ/ヴァ/シェ/ツァ) */
             bool matched_yoon = false;
             if (i + len < text.size()) {
                 size_t nlen = 1u;
                 uint32_t ncp = utf8_decode_at(text, i + len, nlen);
                 uint32_t nn = (ncp >= 0x30A1u && ncp <= 0x30F6u) ? (ncp - 0x60u) : ncp;
-                const char* yk = (nn == 0x3083u) ? "ya" : ((nn == 0x3085u) ? "yu" : ((nn == 0x3087u) ? "yo" : nullptr));
+                const char* yk = (nn == 0x3083u) ? "ya" : ((nn == 0x3085u) ? "yu" : ((nn == 0x3087u) ? "yo" :
+                                 ((nn == 0x3041u) ? "a"  : ((nn == 0x3043u) ? "i"  : ((nn == 0x3045u) ? "u"  :
+                                 ((nn == 0x3047u) ? "e"  : ((nn == 0x3049u) ? "o"  : nullptr)))))));
                 if (yk) {
-                    const char* bk = (norm == 0x304Du) ? "ki" : ((norm == 0x3057u) ? "si" :
-                                     ((norm == 0x3061u) ? "ti" : ((norm == 0x306Bu) ? "ni" :
-                                     ((norm == 0x3072u) ? "hi" : ((norm == 0x307Fu) ? "mi" :
-                                     ((norm == 0x308Au) ? "ri" : nullptr))))));
+                    const char* bk = nullptr;
+                    switch (norm) {
+                        case 0x304Du: bk = "ki"; break; case 0x304Eu: bk = "gi"; break;
+                        case 0x3057u: bk = "si"; break; case 0x3058u: bk = "zi"; break;
+                        case 0x3061u: bk = "ti"; break; case 0x3062u: bk = "zi"; break;
+                        case 0x306Bu: bk = "ni"; break; case 0x3072u: bk = "hi"; break;
+                        case 0x3073u: bk = "bi"; break; case 0x3074u: bk = "pi"; break;
+                        case 0x307Fu: bk = "mi"; break; case 0x308Au: bk = "ri"; break;
+                        case 0x3075u: bk = "hu"; break; case 0x3066u: bk = "te"; break;
+                        case 0x3067u: bk = "de"; break; case 0x3068u: bk = "to"; break;
+                        case 0x3069u: bk = "do"; break; case 0x3046u: bk = "u";  break;
+                        case 0x3094u: bk = "vu"; break; case 0x3064u: bk = "tu"; break;
+                        default: break;
+                    }
                     if (bk) {
                         auto yit = dict.ja_yoon.find(std::string(bk) + "+" + yk);
                         if (yit != dict.ja_yoon.end()) {
@@ -1538,17 +1811,20 @@ static std::string g2p_es_to_ipa(const std::string& text) {
         for (size_t i = 0; i < w.size(); ) {
             size_t len = 1u; uint32_t cp = utf8_decode_at(w, i, len);
             if (cp == 0x00F1u || cp == 0x00D1u) { out += "\xC9\xB2"; i += len; continue; } /* ñ -> ɲ */
-            if (cp == 0x00E1u) { out += "\xCB\x88""a"; i += len; continue; }
-            if (cp == 0x00E9u) { out += "\xCB\x88""e"; i += len; continue; }
-            if (cp == 0x00EDu) { out += "\xCB\x88""i"; i += len; continue; }
-            if (cp == 0x00F3u) { out += "\xCB\x88""o"; i += len; continue; }
-            if (cp == 0x00FAu) { out += "\xCB\x88""u"; i += len; continue; }
+            if (cp == 0x00E1u || cp == 0x00C1u) { out += "\xCB\x88""a"; i += len; continue; }
+            if (cp == 0x00E9u || cp == 0x00C9u) { out += "\xCB\x88""e"; i += len; continue; }
+            if (cp == 0x00EDu || cp == 0x00CDu) { out += "\xCB\x88""i"; i += len; continue; }
+            if (cp == 0x00F3u || cp == 0x00D3u) { out += "\xCB\x88""o"; i += len; continue; }
+            if (cp == 0x00FAu || cp == 0x00DAu) { out += "\xCB\x88""u"; i += len; continue; }
+            if (cp == 0x00FCu || cp == 0x00DCu) { out += "w"; i += len; continue; } /* ü in güe/güi */
             char c = (char)cp;
             char nx = (i + 1 < w.size()) ? w[i + 1] : '\0';
+            char n2 = (i + 2 < w.size()) ? w[i + 2] : '\0';
             if (c == 'c' && nx == 'h') { out += "\xCA\xA7"; i += 2; }
             else if (c == 'l' && nx == 'l') { out += "\xCA\x8E"; i += 2; }
             else if (c == 'r' && nx == 'r') { out += "r"; i += 2; }
             else if (c == 'q' && nx == 'u') { out += "k"; i += 2; }
+            else if (c == 'g' && nx == 'u' && (n2 == 'e' || n2 == 'i')) { out += "\xC9\xA1"; i += 2; }
             else if (c == 'c' && (nx == 'e' || nx == 'i')) { out += "s"; ++i; }
             else if (c == 'c') { out += "k"; ++i; }
             else if (c == 'g' && (nx == 'e' || nx == 'i')) { out += "x"; ++i; }
@@ -1557,7 +1833,9 @@ static std::string g2p_es_to_ipa(const std::string& text) {
             else if (c == 'h') { ++i; } /* silent h */
             else if (c == 'v') { out += "\xCE\xB2"; ++i; }
             else if (c == 'z') { out += "s"; ++i; }
-            else if (c == 'r') { out += "\xC9\xBE"; ++i; }
+            else if (c == 'x') { out += "ks"; ++i; }
+            else if (c == 'y') { out += (i + 1 == w.size()) ? "i" : "\xCA\x9D"; ++i; }
+            else if (c == 'r') { out += (i == 0u) ? "r" : "\xC9\xBE"; ++i; }
             else { out.push_back(c); i += len; }
         }
         w.clear();
@@ -1587,25 +1865,46 @@ static std::string g2p_fr_to_ipa(const std::string& text) {
         if (it != lex.end()) { out += it->second; w.clear(); return; }
         for (size_t i = 0; i < w.size(); ) {
             size_t len = 1u; uint32_t cp = utf8_decode_at(w, i, len);
-            if (cp == 0x00E9u) { out += "e"; i += len; continue; }
-            if (cp == 0x00E8u || cp == 0x00EAu) { out += "\xC9\x9B"; i += len; continue; }
-            if (cp == 0x00E0u || cp == 0x00E2u) { out += "a"; i += len; continue; }
-            if (cp == 0x00E7u) { out += "s"; i += len; continue; }
+            if (cp == 0x00E9u || cp == 0x00C9u) { out += "e"; i += len; continue; }
+            if (cp == 0x00E8u || cp == 0x00C8u || cp == 0x00EAu || cp == 0x00CAu || cp == 0x00EBu) { out += "\xC9\x9B"; i += len; continue; }
+            if (cp == 0x00E0u || cp == 0x00C0u || cp == 0x00E2u || cp == 0x00C2u) { out += "a"; i += len; continue; }
+            if (cp == 0x00E7u || cp == 0x00C7u) { out += "s"; i += len; continue; }
+            if (cp == 0x00F4u || cp == 0x00D4u) { out += "o"; i += len; continue; }
+            if (cp == 0x00FBu || cp == 0x00F9u) { out += "y"; i += len; continue; }
+            if (cp == 0x00EEu || cp == 0x00EFu) { out += "i"; i += len; continue; }
+            if (cp == 0x0153u || cp == 0x0152u) {
+                if (i + len < w.size() && w[i + len] == 'u') { out += "\xC3\xB8"; i += len + 1u; }
+                else { out += "\xC5\x93"; i += len; }
+                continue;
+            }
             char c = (char)cp;
             char nx = (i + 1 < w.size()) ? w[i + 1] : '\0';
             char n2 = (i + 2 < w.size()) ? w[i + 2] : '\0';
-            if (c == 'e' && nx == 'a' && n2 == 'u') { out += "o"; i += 3; }
+            char n3 = (i + 3 < w.size()) ? w[i + 3] : '\0';
+            if (c == 'i' && nx == 'l' && n2 == 'l' && n3 == 'e') { out += "ij"; i += 4; }
+            else if (c == 'e' && nx == 'a' && n2 == 'u') { out += "o"; i += 3; }
             else if (c == 'c' && nx == 'h') { out += "\xCA\x83"; i += 2; }
             else if (c == 'g' && nx == 'n') { out += "\xC9\xB2"; i += 2; }
             else if (c == 'o' && nx == 'u') { out += "u"; i += 2; }
             else if (c == 'o' && nx == 'i') { out += "wa"; i += 2; }
             else if (c == 'a' && nx == 'u') { out += "o"; i += 2; }
+            else if (c == 'e' && nx == 'u') { out += "\xC3\xB8"; i += 2; }
             else if ((c == 'a' || c == 'e') && nx == 'i') { out += "\xC9\x9B"; i += 2; }
             else if ((c == 'a' || c == 'e') && (nx == 'n' || nx == 'm')) { out += "\xC9\x91\xCC\x83"; i += 2; }
             else if (c == 'o' && (nx == 'n' || nx == 'm')) { out += "\xC9\x94\xCC\x83"; i += 2; }
             else if ((c == 'i' || c == 'u') && (nx == 'n' || nx == 'm')) { out += "\xC9\x9B\xCC\x83"; i += 2; }
             else if (c == 'q' && nx == 'u') { out += "k"; i += 2; }
             else if (c == 'p' && nx == 'h') { out += "f"; i += 2; }
+            else if (c == 'c') {
+                bool soft = (nx == 'e' || nx == 'i' || nx == 'y' || (uint8_t)nx == 0xC3u);
+                out.push_back(soft ? 's' : 'k'); ++i;
+            }
+            else if (c == 'g') {
+                bool soft = (nx == 'e' || nx == 'i' || nx == 'y' || (uint8_t)nx == 0xC3u);
+                out += soft ? "\xCA\x92" : "\xC9\xA1"; ++i;
+            }
+            else if (c == 'h') { ++i; }
+            else if (c == 'x') { out += "ks"; ++i; }
             else if (c == 'r') { out += "\xCA\x81"; ++i; }
             else if (c == 'j') { out += "\xCA\x92"; ++i; }
             else if (c == 'u') { out += "y"; ++i; }
@@ -1617,6 +1916,100 @@ static std::string g2p_fr_to_ipa(const std::string& text) {
     for (size_t i = 0; i < text.size(); ) {
         size_t len = 1u; uint32_t cp = utf8_decode_at(text, i, len);
         if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || cp >= 0xC0u) {
+            if (cp >= 'A' && cp <= 'Z') w.push_back((char)(cp - 'A' + 'a'));
+            else w.append(text, i, len);
+        } else {
+            flush();
+            if (cp == '.' || cp == ',' || cp == '!' || cp == '?') out.push_back((char)cp);
+        }
+        i += len;
+    }
+    flush();
+    return out;
+}
+
+static std::string g2p_de_to_ipa(const std::string& text) {
+    const auto& lex = get_g2p_dictionaries().de_lex;
+    std::string out, w;
+    auto is_vowel_cp = [](uint32_t cp) {
+        return cp == 'a' || cp == 'e' || cp == 'i' || cp == 'o' || cp == 'u' ||
+               cp == 0x00E4u || cp == 0x00F6u || cp == 0x00FCu;
+    };
+    auto flush = [&]() {
+        if (w.empty()) return;
+        if (!out.empty() && out.back() != ' ') out.push_back(' ');
+        auto it = lex.find(w);
+        if (it != lex.end()) { out += it->second; w.clear(); return; }
+        std::vector<uint32_t> cps;
+        for (size_t p = 0; p < w.size(); ) { size_t l = 1u; cps.push_back(utf8_decode_at(w, p, l)); p += l; }
+        for (size_t i = 0; i < cps.size(); ) {
+            uint32_t c  = cps[i];
+            uint32_t n1 = (i + 1u < cps.size()) ? cps[i + 1u] : 0u;
+            uint32_t n2 = (i + 2u < cps.size()) ? cps[i + 2u] : 0u;
+            uint32_t n3 = (i + 3u < cps.size()) ? cps[i + 3u] : 0u;
+            uint32_t pv = (i > 0u) ? cps[i - 1u] : 0u;
+            bool at_end = (i + 1u == cps.size());
+            if (c == 't' && n1 == 's' && n2 == 'c' && n3 == 'h') { out += "t\xCA\x83"; i += 4u; }
+            else if (c == 's' && n1 == 'c' && n2 == 'h') { out += "\xCA\x83"; i += 3u; }
+            else if (c == 'c' && n1 == 'h' && n2 == 's') { out += "ks"; i += 3u; }
+            else if (c == 'c' && n1 == 'h') {
+                bool back_v = (pv == 'a' || pv == 'o' || pv == 'u');
+                out += back_v ? "x" : "\xC3\xA7"; /* ach-Laut x vs ich-Laut ç */
+                i += 2u;
+            }
+            else if (c == 'c' && n1 == 'k') { out += "k"; i += 2u; }
+            else if (c == 't' && n1 == 'z') { out += "ts"; i += 2u; }
+            else if (c == 'p' && n1 == 'h') { out += "f"; i += 2u; }
+            else if (c == 'q' && n1 == 'u') { out += "kv"; i += 2u; }
+            else if (c == 'n' && n1 == 'g') { out += "\xC5\x8B"; i += 2u; }
+            else if (c == 'n' && n1 == 'k') { out += "\xC5\x8B""k"; i += 2u; }
+            else if (i == 0u && c == 's' && (n1 == 'p' || n1 == 't')) {
+                out += "\xCA\x83"; out.push_back((char)n1); i += 2u;
+            }
+            else if ((c == 'e' || c == 'a') && n1 == 'i') { out += "a\xC9\xAA"; i += 2u; }
+            else if ((c == 'e' || c == 0x00E4u) && n1 == 'u') { out += "\xC9\x94\xCA\x8F"; i += 2u; }
+            else if (c == 'a' && n1 == 'u') { out += "a\xCA\x8A"; i += 2u; }
+            else if (c == 'i' && n1 == 'e') { out += "i\xCB\x90"; i += 2u; }
+            else if (c == 0x00E4u) { out += "\xC9\x9B"; ++i; } /* ä -> ɛ */
+            else if (c == 0x00F6u) { out += "\xC3\xB8"; ++i; } /* ö -> ø */
+            else if (c == 0x00FCu) { out += "y"; ++i; }        /* ü -> y */
+            else if (c == 0x00DFu) { out += "s"; ++i; }        /* ß -> s */
+            else if (c == 'v') { out += "f"; ++i; }
+            else if (c == 'w') { out += "v"; ++i; }
+            else if (c == 'z') { out += "ts"; ++i; }
+            else if (c == 'r') { out += "\xCA\x81"; ++i; }
+            else if (c == 'x') { out += "ks"; ++i; }
+            else if (c == 'c') {
+                out += (n1 == 'e' || n1 == 'i' || n1 == 0x00E4u || n1 == 0x00F6u) ? "ts" : "k";
+                ++i;
+            }
+            else if (c == 's') {
+                if (n1 == 's') { out += "s"; i += 2u; }
+                else { out += is_vowel_cp(n1) ? "z" : "s"; ++i; }
+            }
+            else if (c == 'h' && i > 0u && is_vowel_cp(pv) && !is_vowel_cp(n1)) {
+                out += "\xCB\x90"; ++i; /* Dehnungs-h */
+            }
+            else if (at_end && cps.size() > 1u && (c == 'b' || c == 'd' || c == 'g')) {
+                out.push_back(c == 'b' ? 'p' : (c == 'd' ? 't' : 'k')); /* Auslautverhärtung */
+                ++i;
+            }
+            else if (c == 'g') { out += "\xC9\xA1"; ++i; }
+            else {
+                if (c < 0x80u) out.push_back((char)c);
+                if (!is_vowel_cp(c) && n1 == c) i += 2u;
+                else ++i;
+            }
+        }
+        w.clear();
+    };
+    for (size_t i = 0; i < text.size(); ) {
+        size_t len = 1u; uint32_t cp = utf8_decode_at(text, i, len);
+        if (cp == 0x00C4u) { w += "\xC3\xA4"; }       /* Ä -> ä */
+        else if (cp == 0x00D6u) { w += "\xC3\xB6"; }  /* Ö -> ö */
+        else if (cp == 0x00DCu) { w += "\xC3\xBC"; }  /* Ü -> ü */
+        else if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
+                 cp == 0x00E4u || cp == 0x00F6u || cp == 0x00FCu || cp == 0x00DFu) {
             if (cp >= 'A' && cp <= 'Z') w.push_back((char)(cp - 'A' + 'a'));
             else w.append(text, i, len);
         } else {
@@ -1812,9 +2205,10 @@ static std::string g2p_to_ipa(const std::string& text, const std::string& lang) 
     if (text.size() >= 2 && text.front() == '/' && text.back() == '/') return text.substr(1, text.size() - 2);
     if (lang == "ko" || lang == "kr" || lang == "ko-kr" || has_hangul_codepoint(text)) return g2p_ko_to_ipa(text);
     if (lang == "zh" || lang == "zh-cn" || lang == "cmn") return g2p_zh_to_ipa(text);
-    if (lang == "ja" || lang == "jp") return g2p_ja_to_ipa(text);
-    if (lang == "es") return g2p_es_to_ipa(text);
-    if (lang == "fr") return g2p_fr_to_ipa(text);
+    if (lang == "ja" || lang == "jp" || lang == "ja-jp") return g2p_ja_to_ipa(text);
+    if (lang == "es" || lang == "es-es") return g2p_es_to_ipa(text);
+    if (lang == "fr" || lang == "fr-fr") return g2p_fr_to_ipa(text);
+    if (lang == "de" || lang == "de-de") return g2p_de_to_ipa(text);
     return simple_english_to_ipa(text);
 }
 
@@ -1981,7 +2375,14 @@ static bool load_kokoro_voice_pack(const std::string& model_dir, const std::stri
 {
     out_pack.clear();
     err_out.clear();
-    if (voice_spec.empty()) {
+    auto trim_ws = [](const std::string& s) -> std::string {
+        size_t b = 0u, e = s.size();
+        while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+        while (e > b && (s[e - 1u] == ' ' || s[e - 1u] == '\t' || s[e - 1u] == '\r' || s[e - 1u] == '\n')) --e;
+        return s.substr(b, e - b);
+    };
+    std::string spec = trim_ws(voice_spec);
+    if (spec.empty()) {
         err_out = "Kokoro: empty --voice name";
         return false;
     }
@@ -1990,21 +2391,56 @@ static bool load_kokoro_voice_pack(const std::string& model_dir, const std::stri
         if (f) { fclose(f); return true; }
         return false;
     };
-    std::vector<std::string> parts;
+
+    /* Parse comma- or '+'-separated weighted voice blend specs:
+     *   "af_heart" | "af_heart+af_bella" | "af_heart:0.6,af_bella:0.4" | "af_heart:3,af_bella:1" */
+    struct VoiceComp { std::string name; double weight; };
+    std::vector<VoiceComp> comps;
     size_t p = 0u;
-    while (p < voice_spec.size()) {
-        size_t plus = voice_spec.find('+', p);
-        std::string sub = (plus == std::string::npos) ? voice_spec.substr(p) : voice_spec.substr(p, plus - p);
-        if (!sub.empty()) parts.push_back(sub);
-        if (plus == std::string::npos) break;
-        p = plus + 1u;
+    while (p <= spec.size()) {
+        size_t sep = spec.find_first_of(",+", p);
+        std::string raw_tok = (sep == std::string::npos) ? spec.substr(p) : spec.substr(p, sep - p);
+        std::string tok = trim_ws(raw_tok);
+        if (tok.empty()) {
+            err_out = "Kokoro: empty voice entry in --voice specification '" + voice_spec + "'";
+            return false;
+        }
+        std::string vn = tok;
+        double wt = 1.0;
+        size_t colon = tok.rfind(':');
+        if (colon != std::string::npos) {
+            vn = trim_ws(tok.substr(0, colon));
+            std::string wstr = trim_ws(tok.substr(colon + 1u));
+            if (vn.empty() || wstr.empty()) {
+                err_out = "Kokoro: malformed weighted voice entry '" + tok + "' in --voice '" + voice_spec + "'";
+                return false;
+            }
+            char* endp = nullptr;
+            wt = strtod(wstr.c_str(), &endp);
+            if (endp == wstr.c_str() || *endp != '\0' || !std::isfinite(wt) || wt < 0.0) {
+                err_out = "Kokoro: invalid blend weight '" + wstr + "' for voice '" + vn + "'";
+                return false;
+            }
+        }
+        comps.push_back({ vn, wt });
+        if (sep == std::string::npos) break;
+        p = sep + 1u;
     }
-    if (parts.empty()) {
+    if (comps.empty()) {
         err_out = "Kokoro: invalid --voice specification '" + voice_spec + "'";
         return false;
     }
+    double sum_w = 0.0;
+    for (const auto& c : comps) sum_w += c.weight;
+    if (!(sum_w > 0.0) || !std::isfinite(sum_w)) {
+        err_out = "Kokoro: total voice blend weight must be positive in '" + voice_spec + "'";
+        return false;
+    }
+
     std::vector<std::vector<float>> loaded_packs;
-    for (const auto& vn : parts) {
+    loaded_packs.reserve(comps.size());
+    for (const auto& comp : comps) {
+        const std::string& vn = comp.name;
         std::vector<std::string> cands;
         bool has_ext = (vn.size() > 4u && (vn.substr(vn.size() - 4u) == ".bin" || vn.substr(vn.size() - 4u) == ".npy")) ||
                        (vn.size() > 12u && vn.substr(vn.size() - 12u) == ".safetensors");
@@ -2035,11 +2471,14 @@ static bool load_kokoro_voice_pack(const std::string& model_dir, const std::stri
     }
     size_t min_sz = loaded_packs[0].size();
     for (const auto& pk : loaded_packs) min_sz = std::min(min_sz, pk.size());
-    out_pack.assign(min_sz, 0.0f);
-    float inv_n = 1.0f / (float)loaded_packs.size();
-    for (const auto& pk : loaded_packs) {
-        for (size_t i = 0; i < min_sz; ++i) out_pack[i] += pk[i] * inv_n;
+    std::vector<double> accum(min_sz, 0.0);
+    for (size_t k = 0; k < loaded_packs.size(); ++k) {
+        double nw = comps[k].weight / sum_w;
+        const auto& pk = loaded_packs[k];
+        for (size_t i = 0; i < min_sz; ++i) accum[i] += (double)pk[i] * nw;
     }
+    out_pack.resize(min_sz);
+    for (size_t i = 0; i < min_sz; ++i) out_pack[i] = (float)accum[i];
     return true;
 }
 
@@ -2604,7 +3043,6 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
         id<MTLBuffer> b_xsa  = [ctx.dev newBufferWithLength:max_act * 4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_xsb  = [ctx.dev newBufferWithLength:max_act * 4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_post = [ctx.dev newBufferWithLength:(size_t)max_gT * 2u * stft.n_bins * 4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_sp   = [ctx.dev newBufferWithLength:(size_t)max_gT * 2u * stft.n_bins * 4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_wav  = [ctx.dev newBufferWithLength:(size_t)max_gT * stft.hop * 4 options:MTLResourceStorageModeShared];
 
         uint32_t post_len = 0, out_n = 0;
@@ -2619,7 +3057,7 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
             [enc setBuffer:b_msw offset:0 atIndex:2]; [enc setBuffer:b_hsrc offset:0 atIndex:3]; [enc setBytes:&sgp length:sizeof(sgp) atIndex:4];
             [enc dispatchThreads:MTLSizeMake(n_samp, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            struct { uint32_t N, T, nf, hp, nb; } stp = { n_samp, har_len, stft.n_fft, stft.hop, stft.n_bins };
+            struct { uint32_t N, T, nf, hp, nb, ap; } stp = { n_samp, har_len, stft.n_fft, stft.hop, stft.n_bins, 0u };
             [enc setComputePipelineState:ctx.p_stft];
             [enc setBuffer:b_hsrc offset:0 atIndex:0]; [enc setBuffer:b_har offset:0 atIndex:1]; [enc setBytes:&stp length:sizeof(stp) atIndex:2];
             [enc dispatchThreads:MTLSizeMake(stft.n_bins, har_len, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
@@ -2697,16 +3135,10 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
             }
             ctx.enc_util(enc, b_xa, b_xa, b_xb, cur_len * cur_ch, cur_ch, 0u, 0.01f);
             post_len = ctx.enc_conv1d(enc, conv_post, b_xb, b_gcol, b_post, cur_len);
-            ctx.enc_util(enc, b_post, b_post, b_sp, post_len * 2u * stft.n_bins, stft.n_bins, 4u, 0.0f);
 
-            /* GPU Overlap-Add Inverse STFT -> 24 kHz PCM directly on GPU! */
+            /* GPU-Fused Exp/Sin + Tiled iSTFT + Hann Overlap-Add -> 24 kHz PCM directly from conv_post! */
             out_n = (post_len >= 2u) ? ((post_len - 1u) * stft.hop) : 0u;
-            if (out_n > 0u) {
-                struct { uint32_t N, T, nf, hp, nb; } istp = { out_n, post_len, stft.n_fft, stft.hop, stft.n_bins };
-                [enc setComputePipelineState:ctx.p_istft];
-                [enc setBuffer:b_sp offset:0 atIndex:0]; [enc setBuffer:b_wav offset:0 atIndex:1]; [enc setBytes:&istp length:sizeof(istp) atIndex:2];
-                [enc dispatchThreads:MTLSizeMake(out_n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            }
+            ctx.enc_istft(enc, b_post, b_wav, out_n, post_len, stft.n_fft, stft.hop, stft.n_bins, 1u);
             [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
         }
         std::vector<float> audio(out_n);
@@ -2785,8 +3217,8 @@ int main(int argc, char** argv) {
             std::string a = argv[i];
             if (a == "--help" || a == "-h") {
                 printf("BloodEngine Metal Neural TTS Engine (Kokoro-82M 24 kHz)\n"
-                       "Usage: %s [--selftest] --model <kokoro-dir> [--text \"...\"] [--voice af_heart]\n"
-                       "          [--lang en|zh|ja|ko|es|fr] [--speed 1.0] [--stream|--stream-frames] [--out out.wav]\n"
+                       "Usage: %s [--selftest] --model <kokoro-dir> [--text \"...\"] [--voice af_heart|vA:0.6,vB:0.4]\n"
+                       "          [--lang en|zh|ja|ko|es|fr|de] [--speed 1.0] [--stream|--stream-frames] [--out out.wav]\n"
                        "          [--metal-aot <on|off>] [--profile-ms]\n", argv[0]);
                 return 0;
             }
@@ -3003,8 +3435,9 @@ int main(int argc, char** argv) {
                 }
             }
 
-            /* 6. Verify .bin & .npy voice pack loading + fast error on missing voice pack */
+            /* 6. Verify .bin & .npy voice pack loading + weighted blending (vA:0.6,vB:0.4) + fail-fast validation */
             bool voice_ok = true;
+            bool vblend_ok = true;
             {
                 char tdir_tpl[] = "/tmp/be_tts_vp_XXXXXX";
                 char* tdir = mkdtemp(tdir_tpl);
@@ -3012,15 +3445,18 @@ int main(int argc, char** argv) {
                     std::string d(tdir);
                     mkdir((d + "/voices").c_str(), 0700);
                     const uint32_t S_t = 128u;
-                    std::vector<float> ref_vp(2u * 2u * S_t);
-                    for (size_t i = 0; i < ref_vp.size(); ++i) ref_vp[i] = 0.01f * (float)(i + 1u);
+                    std::vector<float> ref_vp(2u * 2u * S_t), ref_vp2(2u * 2u * S_t);
+                    for (size_t i = 0; i < ref_vp.size(); ++i) {
+                        ref_vp[i]  = 0.01f * (float)(i + 1u);
+                        ref_vp2[i] = -0.02f * (float)((i % 37u) + 1u);
+                    }
 
                     /* Write .bin voice pack */
                     {
                         FILE* fb = fopen((d + "/voices/test_bin.bin").c_str(), "wb");
                         if (fb) { fwrite(ref_vp.data(), 4, ref_vp.size(), fb); fclose(fb); }
                     }
-                    /* Write .npy v1.0 float32 voice pack */
+                    /* Write .npy v1.0 float32 voice pack (distinct vector for weighted blend verification) */
                     {
                         std::string hdr = "{'descr': '<f4', 'fortran_order': False, 'shape': (2, 1, 256), }";
                         while ((10u + hdr.size() + 1u) % 64u != 0u) hdr.push_back(' ');
@@ -3028,13 +3464,45 @@ int main(int argc, char** argv) {
                         uint16_t hlen = (uint16_t)hdr.size();
                         uint8_t pre[10] = { 0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0, (uint8_t)(hlen & 0xFFu), (uint8_t)(hlen >> 8u) };
                         FILE* fn = fopen((d + "/voices/test_npy.npy").c_str(), "wb");
-                        if (fn) { fwrite(pre, 1, 10, fn); fwrite(hdr.data(), 1, hdr.size(), fn); fwrite(ref_vp.data(), 4, ref_vp.size(), fn); fclose(fn); }
+                        if (fn) { fwrite(pre, 1, 10, fn); fwrite(hdr.data(), 1, hdr.size(), fn); fwrite(ref_vp2.data(), 4, ref_vp2.size(), fn); fclose(fn); }
                     }
                     std::vector<float> got_bin, got_npy, got_miss;
                     std::string err_bin, err_npy, err_miss;
                     if (!load_kokoro_voice_pack(d, "test_bin", S_t, got_bin, err_bin) || got_bin != ref_vp) voice_ok = false;
-                    if (!load_kokoro_voice_pack(d, "test_npy", S_t, got_npy, err_npy) || got_npy != ref_vp) voice_ok = false;
+                    if (!load_kokoro_voice_pack(d, "test_npy", S_t, got_npy, err_npy) || got_npy != ref_vp2) voice_ok = false;
                     if (load_kokoro_voice_pack(d, "missing_voice_xyz", S_t, got_miss, err_miss) || err_miss.empty()) voice_ok = false;
+
+                    /* Weighted voice blending tests: 0.6/0.4, unnormalized 3:1 -> 0.75/0.25, legacy '+', and fail-fast checks */
+                    std::vector<float> got_b64, got_b31, got_bpl, got_bad;
+                    std::string e_b;
+                    if (!load_kokoro_voice_pack(d, "test_bin:0.6,test_npy:0.4", S_t, got_b64, e_b) || got_b64.size() != ref_vp.size()) {
+                        vblend_ok = false;
+                    } else {
+                        for (size_t i = 0; i < ref_vp.size(); ++i) {
+                            double exp_v = 0.6 * (double)ref_vp[i] + 0.4 * (double)ref_vp2[i];
+                            if (fabs((double)got_b64[i] - exp_v) > 1e-5) { vblend_ok = false; break; }
+                        }
+                    }
+                    if (!load_kokoro_voice_pack(d, "test_bin:3,test_npy:1", S_t, got_b31, e_b) || got_b31.size() != ref_vp.size()) {
+                        vblend_ok = false;
+                    } else {
+                        for (size_t i = 0; i < ref_vp.size(); ++i) {
+                            double exp_v = 0.75 * (double)ref_vp[i] + 0.25 * (double)ref_vp2[i];
+                            if (fabs((double)got_b31[i] - exp_v) > 1e-5) { vblend_ok = false; break; }
+                        }
+                    }
+                    if (!load_kokoro_voice_pack(d, "test_bin+test_npy", S_t, got_bpl, e_b) || got_bpl.size() != ref_vp.size()) {
+                        vblend_ok = false;
+                    } else {
+                        for (size_t i = 0; i < ref_vp.size(); ++i) {
+                            double exp_v = 0.5 * (double)ref_vp[i] + 0.5 * (double)ref_vp2[i];
+                            if (fabs((double)got_bpl[i] - exp_v) > 1e-5) { vblend_ok = false; break; }
+                        }
+                    }
+                    if (load_kokoro_voice_pack(d, "test_bin:0.6,unknown_voice:0.4", S_t, got_bad, e_b) || e_b.empty()) vblend_ok = false;
+                    if (load_kokoro_voice_pack(d, "test_bin:-0.2,test_npy:1.2", S_t, got_bad, e_b) || e_b.empty()) vblend_ok = false;
+                    if (load_kokoro_voice_pack(d, "test_bin:nan,test_npy:0.5", S_t, got_bad, e_b) || e_b.empty()) vblend_ok = false;
+                    if (load_kokoro_voice_pack(d, "test_bin:0,test_npy:0", S_t, got_bad, e_b) || e_b.empty()) vblend_ok = false;
 
                     unlink((d + "/voices/test_bin.bin").c_str());
                     unlink((d + "/voices/test_npy.npy").c_str());
@@ -3042,6 +3510,7 @@ int main(int argc, char** argv) {
                     rmdir(d.c_str());
                 } else {
                     voice_ok = false;
+                    vblend_ok = false;
                 }
             }
 
@@ -3101,7 +3570,7 @@ int main(int argc, char** argv) {
                 }
             }
 
-            /* 8. Verify English orthographic 'c' G2P mapping (ck->k, ch->ʧ, ce/ci/cy->s, hard c->k, zero raw 'c') */
+            /* 8. Verify English orthographic 'c' G2P mapping + Multi-Lang G2P (EN/KO/JA-Kana/ZH-Pinyin/ES/FR/DE) */
             std::string ipa_c_main = simple_english_to_ipa("calm crossed city back");
             std::string ipa_c_more = simple_english_to_ipa("center cycle cat church");
             bool g2p_c_ok = (ipa_c_main.find('c') == std::string::npos &&
@@ -3116,20 +3585,133 @@ int main(int argc, char** argv) {
                              ipa_c_more.find("k\xC3\xA6t") != std::string::npos &&
                              ipa_c_more.find("\xCA\xA7") != std::string::npos);
 
+            std::string ipa_zh_py  = g2p_to_ipa("ni3 hao3 zhong1 wen2 n\xC7\x90 h\xC7\x8Eo", "zh");
+            std::string ipa_ja_ext = g2p_to_ipa("ぎゃく じゃんけん ファイト パーティー", "ja");
+            std::string ipa_de     = g2p_to_ipa("Hallo Welt! Ich spreche Deutsch, sch\xC3\xB6""ne Musik und Buch.", "de");
+            std::string ipa_es_ext = g2p_to_ipa("guerra ping\xC3\xBC""ino examen", "es");
+            std::string ipa_fr_ext = g2p_to_ipa("merci beaucoup famille g\xC3\xA9""nie", "fr");
+            bool lang7_ok = (ipa_zh_py.find("ni\xE2\x86\x93") != std::string::npos &&
+                             ipa_zh_py.find("xau\xE2\x86\x93") != std::string::npos &&
+                             ipa_zh_py.find("t\xCA\x82\xCA\x8A\xC5\x8B\xE2\x86\x92") != std::string::npos &&
+                             ipa_ja_ext.find("\xC9\xA1ja") != std::string::npos &&
+                             ipa_ja_ext.find("d\xCA\x91""a") != std::string::npos &&
+                             ipa_ja_ext.find("\xC9\xB8""a") != std::string::npos &&
+                             ipa_ja_ext.find("ti\xCB\x90") != std::string::npos &&
+                             ipa_de.find("h\xCB\x88""alo") != std::string::npos &&
+                             ipa_de.find("\xCA\x83p\xCA\x81") != std::string::npos &&
+                             ipa_de.find("\xC3\xA7") != std::string::npos &&
+                             ipa_de.find("bux") != std::string::npos &&
+                             ipa_es_ext.find("\xC9\xA1""era") != std::string::npos &&
+                             ipa_es_ext.find("ks") != std::string::npos &&
+                             ipa_fr_ext.find("ij") != std::string::npos &&
+                             ipa_fr_ext.find("\xCA\x92""eni") != std::string::npos);
+
+            /* 9. Verify GPU-Fused be_tts_istft_ola vs CPU FP64 SmallStft::inverse (both apply_post=0 & apply_post=1, 1.0s + prime tail) + ABBA speedup */
+            double istft_err = 0.0, istft_cos = 0.0, istft_abba_x = 1.0, istft_gpu_ms = 0.0, istft_cpu_ms = 0.0;
+            bool istft_ok = true;
+            {
+                SmallStft st_ref;
+                st_ref.init(20u, 5u);
+                /* Check A: 1.0s @ 24kHz (T_stft=4801 -> 24000 samples) with fused apply_post=1 (conv_post raw log-mag/phase -> PCM) */
+                const uint32_t T_full = 4801u, N_full = (T_full - 1u) * st_ref.hop;
+                std::vector<float> raw_post((size_t)T_full * 2u * st_ref.n_bins);
+                std::vector<float> post_sp((size_t)T_full * 2u * st_ref.n_bins);
+                for (uint32_t f = 0; f < T_full; ++f) {
+                    for (uint32_t k = 0; k < st_ref.n_bins; ++k) {
+                        float rm = -1.2f + 0.6f * sinf(0.031f * (float)f + 0.7f * (float)k);
+                        float rp = 1.7f * cosf(0.023f * (float)f - 0.5f * (float)k);
+                        raw_post[(size_t)f * 2u * st_ref.n_bins + k] = rm;
+                        raw_post[(size_t)f * 2u * st_ref.n_bins + st_ref.n_bins + k] = rp;
+                        post_sp[(size_t)f * 2u * st_ref.n_bins + k] = expf(std::max(-20.0f, std::min(20.0f, rm)));
+                        post_sp[(size_t)f * 2u * st_ref.n_bins + st_ref.n_bins + k] = sinf(rp);
+                    }
+                }
+                std::vector<float> ref_full = st_ref.inverse(post_sp.data(), T_full);
+
+                id<MTLBuffer> b_raw = [ctx.dev newBufferWithBytes:raw_post.data() length:raw_post.size() * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> b_sp0 = [ctx.dev newBufferWithBytes:post_sp.data()  length:post_sp.size() * 4  options:MTLResourceStorageModeShared];
+                id<MTLBuffer> b_out = [ctx.dev newBufferWithLength:(size_t)N_full * 4 options:MTLResourceStorageModeShared];
+
+                auto run_gpu_istft = [&](id<MTLBuffer> inb, uint32_t out_n, uint32_t t_stft, uint32_t apply_post) -> double {
+                    auto t0 = std::chrono::steady_clock::now();
+                    id<MTLCommandBuffer> cbi = [ctx.queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enci = [cbi computeCommandEncoder];
+                    ctx.enc_istft(enci, inb, b_out, out_n, t_stft, st_ref.n_fft, st_ref.hop, st_ref.n_bins, apply_post);
+                    [enci endEncoding]; [cbi commit]; [cbi waitUntilCompleted];
+                    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                };
+
+                /* Parity 1: fused apply_post=1 on 24,000 samples */
+                (void)run_gpu_istft(b_raw, N_full, T_full, 1u);
+                const float* gpu_full = (const float*)[b_out contents];
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                for (uint32_t i = 0; i < N_full; ++i) {
+                    if (!std::isfinite(gpu_full[i])) istft_ok = false;
+                    istft_err = std::max(istft_err, fabs((double)gpu_full[i] - (double)ref_full[i]));
+                    dot += (double)gpu_full[i] * (double)ref_full[i];
+                    na  += (double)gpu_full[i] * (double)gpu_full[i];
+                    nb  += (double)ref_full[i] * (double)ref_full[i];
+                }
+                istft_cos = (na > 0.0 && nb > 0.0) ? (dot / (sqrt(na) * sqrt(nb))) : 0.0;
+
+                /* Parity 2: unfused apply_post=0 on odd prime T_stft=317 (1,580 samples, non-multiple of 256!) */
+                const uint32_t T_pr = 317u, N_pr = (T_pr - 1u) * st_ref.hop;
+                std::vector<float> ref_pr = st_ref.inverse(post_sp.data(), T_pr);
+                (void)run_gpu_istft(b_sp0, N_pr, T_pr, 0u);
+                const float* gpu_pr = (const float*)[b_out contents];
+                for (uint32_t i = 0; i < N_pr; ++i) {
+                    if (!std::isfinite(gpu_pr[i])) istft_ok = false;
+                    istft_err = std::max(istft_err, fabs((double)gpu_pr[i] - (double)ref_pr[i]));
+                }
+
+                /* Palindromic ABBA Benchmark: CPU SmallStft::inverse (1.0s audio) vs GPU be_tts_istft_ola (apply_post=1) */
+                auto run_cpu_istft = [&]() -> double {
+                    auto t0 = std::chrono::steady_clock::now();
+                    std::vector<float> tmp(post_sp.size());
+                    for (uint32_t f = 0; f < T_full; ++f) {
+                        for (uint32_t k = 0; k < st_ref.n_bins; ++k) {
+                            tmp[(size_t)f * 2u * st_ref.n_bins + k] = expf(std::max(-20.0f, std::min(20.0f, raw_post[(size_t)f * 2u * st_ref.n_bins + k])));
+                            tmp[(size_t)f * 2u * st_ref.n_bins + st_ref.n_bins + k] = sinf(raw_post[(size_t)f * 2u * st_ref.n_bins + st_ref.n_bins + k]);
+                        }
+                    }
+                    volatile float sink = st_ref.inverse(tmp.data(), T_full)[0];
+                    (void)sink;
+                    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                };
+                std::vector<double> cpu_ms, gpu_ms;
+                for (int rd = 0; rd < 5; ++rd) {
+                    cpu_ms.push_back(run_cpu_istft());                    /* A */
+                    gpu_ms.push_back(run_gpu_istft(b_raw, N_full, T_full, 1u)); /* B */
+                    gpu_ms.push_back(run_gpu_istft(b_raw, N_full, T_full, 1u)); /* B */
+                    cpu_ms.push_back(run_cpu_istft());                    /* A */
+                }
+                std::sort(cpu_ms.begin(), cpu_ms.end());
+                std::sort(gpu_ms.begin(), gpu_ms.end());
+                istft_cpu_ms = cpu_ms[cpu_ms.size() / 2];
+                istft_gpu_ms = gpu_ms[gpu_ms.size() / 2];
+                istft_abba_x = (istft_gpu_ms > 0.0) ? (istft_cpu_ms / istft_gpu_ms) : 1.0;
+                if (!(istft_err < 1e-4) || !(istft_cos > 0.99999) || !(istft_abba_x > 2.0)) istft_ok = false;
+            }
+
             bool g2p_ok = (warmed_n >= 100u && !ipa_en.empty() && !ipa_zh.empty() &&
-                           !ipa_ja.empty() && ko_ok && g2p_c_ok && !ipa_es.empty() && !ipa_fr.empty());
+                           !ipa_ja.empty() && ko_ok && g2p_c_ok && !ipa_es.empty() && !ipa_fr.empty() && lang7_ok);
 
             bool ok = (adain_err < 1e-5 && ct_err < 2e-3 && xfade_err < 1e-6 &&
                        xfade_energy_err < 1e-6 && gpu_xf_max_err < 1e-5 && stream_ok &&
-                       chunk_ok && subchunk_ok && voice_ok && cfg_ok && g2p_ok && g2p_c_ok);
+                       chunk_ok && subchunk_ok && voice_ok && vblend_ok && cfg_ok &&
+                       g2p_ok && g2p_c_ok && lang7_ok && istft_ok);
             printf("METAL_TTS_SELFTEST nax=%d adain_snake_err=%.3e conv_t1d_err=%.3e xfade_err=%.3e "
-                   "xfade_energy_err=%.3e gpu_xf_err=%.3e clause_w0=%zu/%zu stream_ok=%d chunk_ok=%d "
-                   "subchunk510_ok=%d ko_ok=%d voice_ok=%d cfg_ok=%d g2p_ok=%d g2p_c_ok=%d warmed=%zu PASS=%d\n",
+                   "xfade_energy_err=%.3e gpu_xf_err=%.3e istft_err=%.3e istft_cos=%.6f "
+                   "istft_cpu_ms=%.3f istft_gpu_ms=%.3f istft_abba_x=%.2fx istft_ok=%d "
+                   "clause_w0=%zu/%zu stream_ok=%d chunk_ok=%d subchunk510_ok=%d ko_ok=%d "
+                   "voice_ok=%d vblend_ok=%d cfg_ok=%d g2p_ok=%d g2p_c_ok=%d lang7_ok=%d warmed=%zu PASS=%d\n",
                    ctx.has_nax ? 1 : 0, adain_err, ct_err, xfade_err,
-                   xfade_energy_err, gpu_xf_max_err, w0_clause, w0_nopunct,
-                   stream_ok ? 1 : 0, chunk_ok ? 1 : 0,
-                   subchunk_ok ? 1 : 0, ko_ok ? 1 : 0, voice_ok ? 1 : 0, cfg_ok ? 1 : 0,
-                   g2p_ok ? 1 : 0, g2p_c_ok ? 1 : 0, warmed_n, ok ? 1 : 0);
+                   xfade_energy_err, gpu_xf_max_err, istft_err, istft_cos,
+                   istft_cpu_ms, istft_gpu_ms, istft_abba_x, istft_ok ? 1 : 0,
+                   w0_clause, w0_nopunct, stream_ok ? 1 : 0, chunk_ok ? 1 : 0,
+                   subchunk_ok ? 1 : 0, ko_ok ? 1 : 0, voice_ok ? 1 : 0, vblend_ok ? 1 : 0,
+                   cfg_ok ? 1 : 0, g2p_ok ? 1 : 0, g2p_c_ok ? 1 : 0, lang7_ok ? 1 : 0,
+                   warmed_n, ok ? 1 : 0);
             return ok ? 0 : 1;
         }
         if (model_dir.empty()) { fprintf(stderr, "Missing --model <kokoro-dir>\n"); return 2; }
