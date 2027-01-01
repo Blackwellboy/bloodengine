@@ -1886,6 +1886,71 @@ priv fn dispatch_metal_v2_serve_cmd(
                 req.max_out_tokens
             }
             let buf: Vec<i32> = Vec.filled(cap.to_u64(), 0i32)
+            let eff_rep = if req.repetition_penalty == 0.0f32 { 1.0f32 } else { req.repetition_penalty }
+            let needs_full_sampled = req.min_p > 0.0f32
+                || req.presence_penalty != 0.0f32
+                || req.frequency_penalty != 0.0f32
+                || eff_rep != 1.0f32
+            if needs_full_sampled {
+                return match try h.decode_next_sampled(
+                    session_id,
+                    req.last_token,
+                    req.temperature,
+                    req.top_p,
+                    req.top_k,
+                    req.min_p,
+                    eff_rep,
+                    req.frequency_penalty,
+                    req.presence_penalty,
+                    req.rng_seed,
+                    mut buf,
+                ) {
+                    .Ok(.Some((emitted, st))) => {
+                        let toks: Vec<i32> = Vec.with_capacity(emitted.to_u64())
+                        let i: u32 = 0u32
+                        while i < emitted {
+                            toks.push(buf[i.to_u64()])
+                            i += 1u32
+                        }
+                        .Decode {
+                            res: bloodengine.serve.LiveDecodeResult {
+                                ok: true,
+                                tokens: toks,
+                                stats: bloodengine.serve.LiveStepTelemetry {
+                                    emitted_count: st.emitted_count,
+                                    specdec_accepted: st.specdec_accepted,
+                                    prefix_hit_tokens: st.prefix_hit_tokens,
+                                    status_code: st.status_code,
+                                    ttft_or_step_us: st.ttft_or_step_us,
+                                    phys_footprint_bytes: st.phys_footprint_bytes,
+                                    kv_bytes_resident: st.kv_bytes_resident,
+                                    ssd_read_bytes: st.ssd_read_bytes,
+                                    ssd_write_bytes: st.ssd_write_bytes,
+                                    total_tokens_in_ctx: st.total_tokens_in_ctx,
+                                },
+                            },
+                        }
+                    },
+                    .Ok(.None) => {
+                        let unsup = bloodengine.serve.LiveStepTelemetry.zero()
+                        unsup.status_code = bloodengine.metal.BE_ERR_UNSUPPORTED
+                        .Decode {
+                            res: bloodengine.serve.LiveDecodeResult {
+                                ok: false,
+                                tokens: [],
+                                stats: unsup,
+                            },
+                        }
+                    },
+                    .Err(e) => .Decode {
+                        res: bloodengine.serve.LiveDecodeResult {
+                            ok: false,
+                            tokens: [],
+                            stats: failed_step_telemetry(e),
+                        },
+                    },
+                }
+            }
             match try h.decode_next(
                 session_id,
                 req.last_token,

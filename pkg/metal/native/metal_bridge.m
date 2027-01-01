@@ -2040,6 +2040,7 @@ typedef int32_t  (*fn_be_v2_submit_step)(be_engine_v2_t *, uint32_t, const be_ba
 typedef int32_t  (*fn_be_v2_await_step)(be_engine_v2_t *, be_flight_ticket_v2_t, be_step_plan_v2_t *, be_step_result_v2_t *);
 typedef int32_t  (*fn_be_v2_prefill_ids)(be_engine_v2_t *, uint64_t, const int32_t *, uint32_t, int32_t *, be_session_step_out_v2_t *);
 typedef int32_t  (*fn_be_v2_decode_next)(be_engine_v2_t *, uint64_t, int32_t, float, float, uint32_t, uint64_t, int32_t *, uint32_t, be_session_step_out_v2_t *);
+typedef int32_t  (*fn_be_v2_decode_sampled)(be_engine_v2_t *, uint64_t, int32_t, const be_sampling_desc_v2_t *, int32_t *, uint32_t, be_session_step_out_v2_t *);
 typedef int32_t  (*fn_be_v2_save_prefix_ssd)(be_engine_v2_t *, uint64_t, const char *, be_session_step_out_v2_t *);
 typedef int32_t  (*fn_be_v2_load_prefix_ssd)(be_engine_v2_t *, uint64_t, const char *, uint32_t *, be_session_step_out_v2_t *);
 typedef int32_t  (*fn_be_v2_reset_session)(be_engine_v2_t *, uint64_t);
@@ -2072,6 +2073,7 @@ typedef struct BeMetalV2Api {
     fn_be_v2_await_step await_step;
     fn_be_v2_prefill_ids prefill_ids;
     fn_be_v2_decode_next decode_next;
+    fn_be_v2_decode_sampled decode_sampled;
     fn_be_v2_save_prefix_ssd save_prefix_ssd;
     fn_be_v2_load_prefix_ssd load_prefix_ssd;
     fn_be_v2_reset_session reset_session;
@@ -2127,6 +2129,7 @@ static int32_t try_bind_v2_dylib_locked(const char *path) {
     g_v2_api.await_step = (fn_be_v2_await_step)dlsym(h, "be_engine_v2_await_step");
     g_v2_api.prefill_ids = (fn_be_v2_prefill_ids)dlsym(h, "be_engine_v2_prefill_ids");
     g_v2_api.decode_next = (fn_be_v2_decode_next)dlsym(h, "be_engine_v2_decode_next");
+    g_v2_api.decode_sampled = (fn_be_v2_decode_sampled)dlsym(h, "be_engine_v2_decode_sampled");
     g_v2_api.save_prefix_ssd = (fn_be_v2_save_prefix_ssd)dlsym(h, "be_engine_v2_save_prefix_ssd");
     g_v2_api.load_prefix_ssd = (fn_be_v2_load_prefix_ssd)dlsym(h, "be_engine_v2_load_prefix_ssd");
     g_v2_api.reset_session = (fn_be_v2_reset_session)dlsym(h, "be_engine_v2_reset_session");
@@ -2394,6 +2397,55 @@ int32_t be_metal_v2_decode_next(
     if (!fn) return BE_ERR_UNAVAILABLE;
 
     int32_t rc = fn(eng, session_id, last_tok, temp, top_p, top_k, seed, out_toks, max_out, out_stats);
+    if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
+        out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
+    }
+    return rc;
+}
+
+int32_t be_metal_v2_decode_sampled(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t last_tok,
+    float temp,
+    float top_p,
+    uint32_t top_k,
+    float min_p,
+    float repetition_penalty,
+    float frequency_penalty,
+    float presence_penalty,
+    uint64_t seed,
+    int32_t *out_toks,
+    uint32_t max_out,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!out_toks || max_out == 0u) return BE_ERR_INVALID_ARG;
+
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_decode_sampled fn = g_v2_api.decode_sampled;
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) {
+        if (out_stats) out_stats->status_code = BE_ERR_UNSUPPORTED;
+        return BE_ERR_UNSUPPORTED;
+    }
+
+    be_sampling_desc_v2_t desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.abi_version = BLOODENGINE_ABI_V2;
+    desc.temperature = temp;
+    desc.top_p = (temp <= 1.0e-7f && top_p == 0.0f) ? 1.0f : top_p;
+    desc.top_k = top_k;
+    desc.min_p = min_p;
+    desc.repetition_penalty = (repetition_penalty == 0.0f) ? 1.0f : repetition_penalty;
+    desc.frequency_penalty = frequency_penalty;
+    desc.presence_penalty = presence_penalty;
+    desc.rng_seed = seed;
+
+    int32_t rc = fn(eng, session_id, last_tok, &desc, out_toks, max_out, out_stats);
     if (out_stats && out_stats->phys_footprint_bytes == 0ULL) {
         out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
     }

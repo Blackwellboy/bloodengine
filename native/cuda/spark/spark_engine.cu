@@ -16111,6 +16111,7 @@ extern "C" int32_t be_engine_decode_sampled_slot(
                             e->step_history.push_back(emitted[k]);
                         }
                         *out_count = n_emit;
+                        e->slot_recurrent_pos[0] = pos + n_emit;
                         if (out_drafted)  *out_drafted  = 1u;
                         if (out_accepted) *out_accepted = accepted ? 1u : 0u;
                         return BE_OK;

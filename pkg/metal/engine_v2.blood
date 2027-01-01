@@ -356,6 +356,22 @@ pub extern service MetalV2Sys {
         max_out: u32,
         mut out_stats: BeSessionStepOutV2,
     ) -> i32 = "be_metal_v2_decode_next"
+    fn v2_decode_sampled(
+        handle: u64,
+        session_id: u64,
+        last_tok: i32,
+        temp: f32,
+        top_p: f32,
+        top_k: u32,
+        min_p: f32,
+        repetition_penalty: f32,
+        frequency_penalty: f32,
+        presence_penalty: f32,
+        seed: u64,
+        @ptr mut out_toks: [i32],
+        max_out: u32,
+        mut out_stats: BeSessionStepOutV2,
+    ) -> i32 = "be_metal_v2_decode_sampled"
     fn v2_save_prefix_ssd(
         handle: u64,
         session_id: u64,
@@ -582,6 +598,55 @@ pub fn MetalEngineV2Handle.decode_next(
     }
     let emitted = if stats.emitted_count > max_out { max_out } else { stats.emitted_count }
     (emitted, stats)
+}
+
+/// Run one GPU-sampled or rejection-sampled SpecDec decode step with full sampling params
+/// (`min_p`, `repetition_penalty`, `frequency_penalty`, `presence_penalty`) across C ABI v2
+/// `be_engine_v2_decode_sampled`. Returns `.None` cleanly on `BE_ERR_UNSUPPORTED` (`-10`).
+@budget(max_heap_allocs: 0)
+pub fn MetalEngineV2Handle.decode_next_sampled(
+    h: MetalEngineV2Handle,
+    session_id: u64,
+    last_token: i32,
+    temperature: f32,
+    top_p: f32,
+    top_k: u32,
+    min_p: f32,
+    repetition_penalty: f32,
+    frequency_penalty: f32,
+    presence_penalty: f32,
+    rng_seed: u64,
+    mut out_tokens: [i32],
+) -> Option<(u32, BeSessionStepOutV2)> needs { MetalV2Sys } fails { MetalError } {
+    if h.raw == 0u64 || out_tokens.is_empty() {
+        fail .InvalidArg
+    }
+    let stats = BeSessionStepOutV2.zero()
+    let max_out = out_tokens.len().to_u32()
+    let rc = MetalV2Sys.v2_decode_sampled(
+        h.raw,
+        session_id,
+        last_token,
+        temperature,
+        top_p,
+        top_k,
+        min_p,
+        repetition_penalty,
+        frequency_penalty,
+        presence_penalty,
+        rng_seed,
+        mut out_tokens,
+        max_out,
+        mut stats,
+    )
+    if rc == -10i32 {
+        return .None
+    }
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+    let emitted = if stats.emitted_count > max_out { max_out } else { stats.emitted_count }
+    .Some((emitted, stats))
 }
 
 /// Persist session KV prefix state to bounded SSD cache under `cache_key_hex`.

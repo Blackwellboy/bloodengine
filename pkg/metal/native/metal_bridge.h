@@ -163,6 +163,23 @@ int32_t be_metal_v2_decode_next(
     be_session_step_out_v2_t *out_stats
 );
 
+int32_t be_metal_v2_decode_sampled(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t last_tok,
+    float temp,
+    float top_p,
+    uint32_t top_k,
+    float min_p,
+    float repetition_penalty,
+    float frequency_penalty,
+    float presence_penalty,
+    uint64_t seed,
+    int32_t *out_toks,
+    uint32_t max_out,
+    be_session_step_out_v2_t *out_stats
+);
+
 int32_t be_metal_v2_save_prefix_ssd(
     uint64_t handle,
     uint64_t session_id,

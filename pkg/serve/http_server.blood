@@ -4593,6 +4593,47 @@ priv fn batch_slot_requires_cpu_eval_logits(parsed: ParsedInferenceRequest) -> b
         || !vs.suppress_tokens.is_empty()
 }
 
+priv fn backend_supports_gpu_decode_sampled(cfg: HttpServerConfig) -> bool {
+    let low = std.text.ascii_lower_str(cfg.metal_backend_name)
+    low.contains("spark") || low.contains("gb10") || low.contains("cuda")
+}
+
+priv fn should_prefer_eval_logits_for_cfg(parsed: ParsedInferenceRequest, cfg: HttpServerConfig) -> bool {
+    if !backend_supports_gpu_decode_sampled(cfg) {
+        return should_prefer_eval_logits(parsed)
+    }
+    let vs = parsed.validated_sampling
+    parsed.compiled_schema.is_some()
+        || parsed.logprobs
+        || parsed.top_logprobs > 0u32
+        || parsed.completion_logprobs > 0u32
+        || parsed.best_of > parsed.n
+        || vs.dry_multiplier > 0.0f32
+        || vs.xtc_probability > 0.0
+        || vs.tfs_z < 1.0
+        || vs.typical_p < 1.0
+        || !vs.logit_bias.is_empty()
+        || !vs.suppress_tokens.is_empty()
+}
+
+priv fn batch_slot_requires_cpu_eval_logits_for_cfg(parsed: ParsedInferenceRequest, cfg: HttpServerConfig) -> bool {
+    if !backend_supports_gpu_decode_sampled(cfg) {
+        return batch_slot_requires_cpu_eval_logits(parsed)
+    }
+    let vs = parsed.validated_sampling
+    parsed.compiled_schema.is_some()
+        || parsed.logprobs
+        || parsed.top_logprobs > 0u32
+        || parsed.completion_logprobs > 0u32
+        || parsed.best_of > parsed.n
+        || vs.dry_multiplier > 0.0f32
+        || vs.xtc_probability > 0.0
+        || vs.tfs_z < 1.0
+        || vs.typical_p < 1.0
+        || !vs.logit_bias.is_empty()
+        || !vs.suppress_tokens.is_empty()
+}
+
 /// True when the request's logprob/sampling requirements can be satisfied directly on GPU via
 /// C ABI v2 `be_engine_v2_decode_next_logprobs` (`top_logprobs <= 20`, no CPU-only samplers or FSM).
 priv fn can_use_fused_decode_logprobs(parsed: ParsedInferenceRequest, want_top_k: u32) -> bool {
@@ -6998,7 +7039,7 @@ priv fn execute_live_turn_seeded_with(
     let full_history_ids: Vec<i32> = prompt_ids.view_of().to_vec()
     let eff_seed = parsed.seed + seed_offset
     let rng = SplitMix64.new(eff_seed)
-    let try_logits_hook = should_prefer_eval_logits(parsed)
+    let try_logits_hook = should_prefer_eval_logits_for_cfg(parsed, state.config)
     let logits_vocab_cap: u32 = resolve_eval_logits_vocab_cap(state)
 
     let sdec_opt: Vec<TokenizerStreamDecoder> = []
@@ -7325,7 +7366,7 @@ priv fn execute_live_turn_seeded_with(
                 break
             } else {
                 try_fused_logprobs = false
-                try_logits_hook = should_prefer_eval_logits(parsed)
+                try_logits_hook = should_prefer_eval_logits_for_cfg(parsed, state.config)
             }
         }
         if !used_logits_step && try_logits_hook {
@@ -7399,6 +7440,7 @@ priv fn execute_live_turn_seeded_with(
                     frequency_penalty: parsed.frequency_penalty.to_f32(),
                     presence_penalty: parsed.presence_penalty.to_f32(),
                     response_format_kind: parsed.response_format_kind,
+                    min_p: parsed.validated_sampling.min_p.to_f32(),
                     speculative_decoding: parsed.speculative_decoding,
                     keep_cache_in_ram: parsed.keep_cache_in_ram,
                 },
@@ -11449,7 +11491,7 @@ priv fn try_stream_live_tcp_request(
     if parsed.simulate_empty_tool || parsed.simulate_no_tool {
         return false
     }
-    if parsed.compiled_schema.is_some() || should_prefer_eval_logits(parsed) {
+    if parsed.compiled_schema.is_some() || should_prefer_eval_logits_for_cfg(parsed, state.config) {
         return false
     }
     if is_ollama && parsed.messages.is_empty() && parsed.prompt_text.is_empty() {
@@ -12052,6 +12094,7 @@ priv fn try_stream_live_tcp_request(
                 frequency_penalty: parsed.frequency_penalty.to_f32(),
                 presence_penalty: parsed.presence_penalty.to_f32(),
                 response_format_kind: parsed.response_format_kind,
+                min_p: parsed.validated_sampling.min_p.to_f32(),
                 speculative_decoding: parsed.speculative_decoding,
                 keep_cache_in_ram: parsed.keep_cache_in_ram,
             },
@@ -13960,7 +14003,7 @@ priv fn try_admit_streaming_request_into_batch(
     let can_fused_lp = wants_logprobs
         && can_use_fused_decode_logprobs(parsed, want_top_k)
         && backend_supports_fused_decode_logprobs(state.config)
-    if parsed.compiled_schema.is_some() || (!can_fused_lp && batch_slot_requires_cpu_eval_logits(parsed)) {
+    if parsed.compiled_schema.is_some() || (!can_fused_lp && batch_slot_requires_cpu_eval_logits_for_cfg(parsed, state.config)) {
         return false
     }
     if parsed.simulate_empty_tool || parsed.simulate_no_tool {
@@ -14918,8 +14961,11 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                         greedy_sids.push(rt.session_id)
                         greedy_last_toks.push(rt.last_tok)
                     }
-                    if !batch_slot_requires_cpu_eval_logits(rt.parsed) {
-                        if !greedy || rt.parsed.validated_sampling.min_p > 0.0 {
+                    if !batch_slot_requires_cpu_eval_logits_for_cfg(rt.parsed, state.config) {
+                        let has_pen_i = rt.parsed.presence_penalty != 0.0
+                            || rt.parsed.frequency_penalty != 0.0
+                            || (rt.parsed.repetition_penalty != 0.0 && rt.parsed.repetition_penalty != 1.0)
+                        if !greedy || rt.parsed.validated_sampling.min_p > 0.0 || has_pen_i {
                             any_non_greedy = true
                         }
                         all_live_indices.push(didx)

@@ -1398,7 +1398,8 @@ static int32_t decode_session_locked(
             rec.greedy_session_ready = false;
 
             const uint32_t ctx_rem = engine->max_seq_len - rec.emitted_pos;
-            const uint32_t use_spec = (sampled_mtp_ok && ctx_rem >= 2u) ? 1u : 0u;
+            const bool single_q4 = engine->is_qwen4 && max_out_tokens == 1u;
+            const uint32_t use_spec = (sampled_mtp_ok && !single_q4 && ctx_rem >= 2u) ? 1u : 0u;
             const uint32_t req_burst = use_spec ? std::min<uint32_t>(2u, ctx_rem) : 1u;
 
             int32_t step_toks[kSparkBurstBufCap]{};
