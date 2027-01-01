@@ -115,6 +115,7 @@ struct Qwen4Runtime {
     template <class... A> void reset_state(A&&...) {}
     void free_gpu() {}
     bool has_native_spec() const { return false; }
+    template <class... A> bool prepare_spec_rollback(A&&...) { return true; }
     template <class... A> bool generate_mtp_spec(A&&...) { return false; }
 };
 struct Hy41Runtime {
@@ -137,8 +138,9 @@ struct Ling33Runtime {
     template <class... A> void observe_spec(A&&...) {}
     template <class... A> bool dspark_propose(A&&...) { return false; }
     template <class... A> void dspark_commit_taps(A&&...) {}
-    template <class... A> void save_recurrent_state(A&&...) {}
-    template <class... A> void restore_recurrent_state(A&&...) {}
+    template <class... A> bool prepare_spec_rollback(A&&...) { return true; }
+    template <class... A> bool save_recurrent_state(A&&...) { return true; }
+    template <class... A> bool restore_recurrent_state(A&&...) { return true; }
 };
 struct Ds41Runtime {
     template <class... A> bool load(A&&...) { return false; }
@@ -171,8 +173,9 @@ struct Kimi31Runtime {
     template <class... A> void observe_spec(A&&...) {}
     template <class... A> bool dflash_propose(A&&...) { return false; }
     template <class... A> void dflash_commit_taps(A&&...) {}
-    template <class... A> void save_recurrent_state(A&&...) {}
-    template <class... A> void restore_recurrent_state(A&&...) {}
+    template <class... A> bool prepare_spec_rollback(A&&...) { return true; }
+    template <class... A> bool save_recurrent_state(A&&...) { return true; }
+    template <class... A> bool restore_recurrent_state(A&&...) { return true; }
 };
 ''' + stubs + host + extra + r'''
 int main(int argc, char** argv) {

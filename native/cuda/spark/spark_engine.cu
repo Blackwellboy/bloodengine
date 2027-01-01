@@ -2898,6 +2898,8 @@ struct be_engine {
     uint8_t* d_step_rec_snap = nullptr;
     size_t   step_rec_snap_bytes = 0u;
     bool     step_rec_snap_failed = false;
+    bool     step_frontier_checked = false; /* rollback memory of Qwen4, Ling 3.3 and Kimi K3.1: once per prompt */
+    bool     step_frontier_ok = false;
     std::vector<int32_t> step_history;
 
     /* Bounded O(1) Oldest-Cache Evicting SSD Prefix Cache (O_DIRECT + slab recycling + async flush) */
@@ -7971,6 +7973,7 @@ extern "C" int32_t be_engine_reset_state(be_engine_t *e) {
     if (e->glm54_rt)  e->glm54_rt->reset_state(e);
     if (e->kimi31_rt) e->kimi31_rt->reset_state(e);
     e->step_rec_snap_failed = false;
+    e->step_frontier_checked = false;
     e->step_history.clear();
     cudaStreamSynchronize(e->stream);
     return BE_OK;
@@ -8453,6 +8456,24 @@ static bool get_tokens(be_engine* e, int32_t* tokens, uint32_t n) {
     return cudaStreamSynchronize(e->stream) == cudaSuccess && copied;
 }
 
+/* Qwen4, Ling 3.3 and Kimi K3.1 undo a wrong guess from a copy of their state. *ok says whether that copy has memory,
+ * on two Sparks on both. Returns false when the other Spark can't be reached. */
+static bool prepare_frontier_rollback(be_engine* e, bool* ok) {
+    *ok = true;
+    if (e->frontier_kind == 1u && e->qwen4_rt && e->qwen4_rt->has_native_spec())        *ok = e->qwen4_rt->prepare_spec_rollback(e);
+    else if (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->has_native_spec()) *ok = e->ling33_rt->prepare_spec_rollback(e);
+    else if (e->frontier_kind == 6u && e->kimi31_rt && e->kimi31_rt->has_native_spec()) *ok = e->kimi31_rt->prepare_spec_rollback(e);
+    else return true;
+    if (!*ok) fprintf(stderr, "Spark: warning: not enough memory for recurrent rollback snapshot; disabling speculation\n");
+    if (e->roce && e->opts.tp_world_size > 1u) {
+        const uint64_t vote[8] = {*ok ? 1ULL : 0ULL};
+        int agree = 0;
+        if (be_roce_agree_ctrl_64b(e->roce, vote, &agree) != BE_OK) return false;
+        if (!agree) *ok = false;
+    }
+    return true;
+}
+
 extern "C" int32_t be_engine_generate(
     be_engine_t *e,
     const int32_t *prompt_ids, uint32_t prompt_len,
@@ -8900,6 +8921,12 @@ extern "C" int32_t be_engine_generate(
         }
     }
 
+    bool frontier_spec_ok = true;
+    if (!(can_graph && e->graph_ready) && enable_ngram_spec != 0u && !prepare_frontier_rollback(e, &frontier_spec_ok)) {
+        *out_len = 0;
+        return BE_ERR_COMM_FAILED;
+    }
+
     e->prof_reset_phase();
     uint32_t dec_steps = 0;
     auto t_dec0 = std::chrono::steady_clock::now();
@@ -9105,7 +9132,7 @@ extern "C" int32_t be_engine_generate(
                 ++pos;
             }
         }
-    } else if (enable_ngram_spec != 0u && (
+    } else if (enable_ngram_spec != 0u && frontier_spec_ok && (
         (e->frontier_kind == 1u && e->qwen4_rt  && e->qwen4_rt->has_native_spec()) ||
         (e->frontier_kind == 2u && e->hy41_rt   && e->hy41_rt->has_native_spec()) ||
         (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->has_native_spec()) ||
@@ -9119,7 +9146,9 @@ extern "C" int32_t be_engine_generate(
                 int32_t emitted[2] = {0, 0};
                 uint32_t n_emit = 0u;
                 bool accepted = false;
-                if (!e->qwen4_rt->generate_mtp_spec(e, next_tok, pos, emitted, n_emit, accepted)) return BE_ERR_COMM_FAILED;
+                if (!e->qwen4_rt->generate_mtp_spec(e, next_tok, pos, emitted, n_emit, accepted)) {
+                    return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
+                }
                 ++dec_steps;
                 st.spec_draft_tokens += 1u;
                 if (accepted) st.spec_accepted_tokens += 1u;
@@ -9204,7 +9233,7 @@ extern "C" int32_t be_engine_generate(
                     verify_in.clear();
                     verify_in.push_back(next_tok);
                     for (int32_t dt : draft) verify_in.push_back(dt);
-                    e->ling33_rt->save_recurrent_state(e, W);
+                    if (!e->ling33_rt->save_recurrent_state(e, W)) return BE_ERR_DISPATCH_FAILED;
                     if (!put_tokens(e, verify_in.data(), W)) return BE_ERR_DISPATCH_FAILED;
                     if (!e->ling33_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false, /*all_rows_argmax=*/true)) return BE_ERR_COMM_FAILED;
                     if (e->roce_fault) return BE_ERR_COMM_FAILED;
@@ -9226,7 +9255,7 @@ extern "C" int32_t be_engine_generate(
                         }
                     }
                     if (acc < kd) {
-                        e->ling33_rt->restore_recurrent_state(e);
+                        if (!e->ling33_rt->restore_recurrent_state(e)) return BE_ERR_DISPATCH_FAILED;
                         if (!put_tokens(e, verify_in.data(), acc + 1u)) return BE_ERR_DISPATCH_FAILED;
                         if (!e->ling33_rt->forward_rows(e, e->d_tok_in, verify_in.data(), acc + 1u, pos, nullptr, false)) return BE_ERR_COMM_FAILED;
                     }
@@ -9331,7 +9360,7 @@ extern "C" int32_t be_engine_generate(
                     verify_in.clear();
                     verify_in.push_back(next_tok);
                     for (int32_t dt : draft) verify_in.push_back(dt);
-                    e->kimi31_rt->save_recurrent_state(e, W);
+                    if (!e->kimi31_rt->save_recurrent_state(e, W)) return BE_ERR_DISPATCH_FAILED;
                     if (!put_tokens(e, verify_in.data(), W)) return BE_ERR_DISPATCH_FAILED;
                     if (!e->kimi31_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false)) return BE_ERR_COMM_FAILED;
                     k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
@@ -9356,7 +9385,7 @@ extern "C" int32_t be_engine_generate(
                         }
                     }
                     if (acc < kd) {
-                        e->kimi31_rt->restore_recurrent_state(e);
+                        if (!e->kimi31_rt->restore_recurrent_state(e)) return BE_ERR_DISPATCH_FAILED;
                         if (!put_tokens(e, verify_in.data(), acc + 1u)) return BE_ERR_DISPATCH_FAILED;
                         if (!e->kimi31_rt->forward_rows(e, e->d_tok_in, verify_in.data(), acc + 1u, pos, nullptr, false)) return BE_ERR_COMM_FAILED;
                     }
@@ -9850,6 +9879,7 @@ extern "C" int32_t be_engine_prefill_greedy(
     e->roce_fault = false;
     if (!check_roce_synced(e, "prefill_greedy_entry")) return BE_ERR_COMM_FAILED;
     e->step_rec_snap_failed = false;
+    e->step_frontier_checked = false;
 
     const bool use_df2 = (enable_spec != 0u) && e->df2.loaded;
     if (use_df2) {
@@ -10136,12 +10166,16 @@ extern "C" int32_t be_engine_decode_step_greedy(
 
     /* 2. Frontier 6-Family Native SpecDec (Qwen4 MTP, Hy4.1 DFly2.1, Ling-3.3 DSpark, DS4.1 DSpark, GLM-5.4 DFlash2, Kimi-K3.1 DFlash2) */
     if (enable_spec != 0u && e->frontier_kind != 0u) {
-        if (e->frontier_kind == 1u && e->qwen4_rt && e->qwen4_rt->has_native_spec() && spec_room) {
+        if (!e->step_frontier_checked) {
+            if (!prepare_frontier_rollback(e, &e->step_frontier_ok)) return BE_ERR_COMM_FAILED;
+            e->step_frontier_checked = true;
+        }
+        if (e->frontier_kind == 1u && e->qwen4_rt && e->qwen4_rt->has_native_spec() && spec_room && e->step_frontier_ok) {
             int32_t emitted[2] = { 0, 0 };
             uint32_t n_emit = 0u;
             bool accepted = false;
             if (!e->qwen4_rt->generate_mtp_spec(e, cur_token, pos, emitted, n_emit, accepted)) {
-                return BE_ERR_COMM_FAILED;
+                return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
             }
             if (n_emit > max_b) n_emit = max_b;
             if (n_emit > 0u) {
@@ -10211,13 +10245,13 @@ extern "C" int32_t be_engine_decode_step_greedy(
                 K = ctrl_k[0];
                 if (K >= budget) K = (budget > 1u) ? (budget - 1u) : 0u;
             }
-            if (K > 0u && e->ling33_rt->dspark_propose(e, cur_token, pos, K, draft) && !draft.empty()) {
+            if (K > 0u && e->step_frontier_ok && e->ling33_rt->dspark_propose(e, cur_token, pos, K, draft) && !draft.empty()) {
                 const uint32_t kd = std::min<uint32_t>(static_cast<uint32_t>(draft.size()), budget - 1u);
                 const uint32_t W = kd + 1u;
                 verify_in.reserve(W);
                 verify_in.push_back(cur_token);
                 for (uint32_t j = 0u; j < kd; ++j) verify_in.push_back(draft[j]);
-                e->ling33_rt->save_recurrent_state(e, W);
+                if (!e->ling33_rt->save_recurrent_state(e, W)) return BE_ERR_DISPATCH_FAILED;
                 if (!put_tokens(e, verify_in.data(), W)) return BE_ERR_DISPATCH_FAILED;
                 if (!e->ling33_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false, /*all_rows_argmax=*/true)) {
                     return BE_ERR_COMM_FAILED;
@@ -10240,7 +10274,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
                     }
                 }
                 if (acc < kd) {
-                    e->ling33_rt->restore_recurrent_state(e);
+                    if (!e->ling33_rt->restore_recurrent_state(e)) return BE_ERR_DISPATCH_FAILED;
                     if (!put_tokens(e, verify_in.data(), acc + 1u)) return BE_ERR_DISPATCH_FAILED;
                     if (!e->ling33_rt->forward_rows(e, e->d_tok_in, verify_in.data(), acc + 1u, pos, nullptr, false)) {
                         return BE_ERR_COMM_FAILED;
@@ -10332,13 +10366,13 @@ extern "C" int32_t be_engine_decode_step_greedy(
                 K = ctrl_k[0];
                 if (K >= budget) K = (budget > 1u) ? (budget - 1u) : 0u;
             }
-            if (K > 0u && e->kimi31_rt->dflash_propose(e, cur_token, pos, K, draft) && !draft.empty()) {
+            if (K > 0u && e->step_frontier_ok && e->kimi31_rt->dflash_propose(e, cur_token, pos, K, draft) && !draft.empty()) {
                 const uint32_t kd = std::min<uint32_t>(static_cast<uint32_t>(draft.size()), budget - 1u);
                 const uint32_t W = kd + 1u;
                 verify_in.reserve(W);
                 verify_in.push_back(cur_token);
                 for (uint32_t j = 0u; j < kd; ++j) verify_in.push_back(draft[j]);
-                e->kimi31_rt->save_recurrent_state(e, W);
+                if (!e->kimi31_rt->save_recurrent_state(e, W)) return BE_ERR_DISPATCH_FAILED;
                 if (!put_tokens(e, verify_in.data(), W)) return BE_ERR_DISPATCH_FAILED;
                 if (!e->kimi31_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false)) {
                     return BE_ERR_COMM_FAILED;
@@ -10364,7 +10398,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
                     }
                 }
                 if (acc < kd) {
-                    e->kimi31_rt->restore_recurrent_state(e);
+                    if (!e->kimi31_rt->restore_recurrent_state(e)) return BE_ERR_DISPATCH_FAILED;
                     if (!put_tokens(e, verify_in.data(), acc + 1u)) return BE_ERR_DISPATCH_FAILED;
                     if (!e->kimi31_rt->forward_rows(e, e->d_tok_in, verify_in.data(), acc + 1u, pos, nullptr, false)) {
                         return BE_ERR_COMM_FAILED;
