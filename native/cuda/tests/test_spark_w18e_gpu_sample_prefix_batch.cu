@@ -673,7 +673,7 @@ static void test_live_v2_token0_and_prefix_cache() {
         uint32_t peek_restored = 0u;
         W18E_CHECK(be_engine_v2_load_prefix_ssd(eng, 9000ULL + odd_n, key.c_str(), &peek_restored, nullptr) == BE_OK,
                    "load_prefix_ssd failed for odd_n=%u", odd_n);
-        W18E_CHECK(peek_restored == odd_n + 12u, "expected saved %u, got %u", odd_n + 12u, peek_restored);
+        W18E_CHECK(peek_restored == 0u, "nothing is restored before the prompt is known, got %u", peek_restored);
 
         be_session_step_out_v2_t warm_st{};
         W18E_CHECK(be_engine_v2_prefill_ids(eng, 9000ULL + odd_n, prompt.data(), odd_n, &warm_t0, &warm_st) == BE_OK,

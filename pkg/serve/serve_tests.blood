@@ -8457,3 +8457,38 @@ test "wave20c: mistral5 nemochonk mistral_large4 tekken v15 and deepseek_v41 cha
     let ds_empty = run_reasoning_1byte(.DeepSeekThink, .Medium, .Enabled, "", [], "<think></think>Direct answer.")
     assert ds_empty.0.is_empty() && ds_empty.1 == "Direct answer."
 }
+
+test "a key the engine finds but reads only with its prompt counts as one load" {
+    let st = HttpServerState.new(HttpServerConfig { model_id: "found-key", max_context: 4096u32, prefix_cache_mode: "ssd" })
+    st.attach_live_engine(1901u64)
+    // found, reused: 1 load. Not found, reused (an automatic match): no load. Found, nothing reused: no load.
+    for (found, reused, loads) in [(6u32, 5u32, 1u64), (0u32, 5u32, 1u64), (6u32, 0u32, 1u64), (6u32, 5u32, 2u64)] {
+        let resp = dispatch_http_request_with(
+            mut st,
+            make_test_http_req(.Post, "/v1/completions", "{\"prompt\":\"ABCDEFGH\",\"max_tokens\":1}", [], true),
+        ) { cmd =>
+            match cmd {
+                .IsAvailable { .. } => .Avail { ok: true },
+                .Prefill { prompt_ids, .. } => {
+                    assert prompt_ids.len() == 8u64
+                    let stats = LiveStepTelemetry.zero()
+                    stats.prefix_hit_tokens = reused
+                    .Prefill { res: LivePrefillResult { ok: true, first_token: 79i32, stats: stats } }
+                },
+                .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [], stats: LiveStepTelemetry.zero() } },
+                .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+                .LoadPrefixSsd { .. } => {
+                    let stats = LiveStepTelemetry.zero()
+                    stats.prefix_hit_tokens = found
+                    .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: stats } }
+                },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+            }
+        }
+        assert resp.status == 200u16
+        assert st.ssd_prefix_loads == loads
+    }
+}
