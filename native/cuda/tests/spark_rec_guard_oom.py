@@ -15,7 +15,7 @@ STUBS = r"""
 #undef be_roce_agree_ctrl_64b
 
 static bool g_fail_snap_alloc = false;
-static bool g_fault_on_verify_head = false;
+bool g_fault_on_verify_head = false;
 static uint64_t g_get_tokens_after_fault = 0;
 static uint64_t g_spec_verify_forwards = 0;
 static int g_step_tok = 0;
@@ -201,8 +201,15 @@ def instrument_frontier_stubs(source):
         block = source[idx:end]
         block = block.replace("bool has_native_spec() const { return false; }",
                               "bool has_native_spec() const { return true; }")
-        block = block.replace("template <class... A> bool forward_rows(A&&...) { return false; }",
-                              "template <class... A> bool forward_rows(A&&...) { return true; }")
+        if cls == "Ling33Runtime":
+            block = "extern bool g_fault_on_verify_head;\n" + block.replace(
+                "template <class... A> bool forward_rows(A&&...) { return false; }",
+                "template <class E> bool forward_rows(E* e, const int32_t*, const int32_t*, uint32_t W, uint32_t, const int32_t*, bool, bool all_rows_argmax = false) "
+                "{ if (all_rows_argmax && e && g_fault_on_verify_head && W > 1u) e->roce_fault = true; return true; }",
+            )
+        else:
+            block = block.replace("template <class... A> bool forward_rows(A&&...) { return false; }",
+                                  "template <class... A> bool forward_rows(A&&...) { return true; }")
         block = block.replace(
             f"template <class... A> bool {prop}(A&&...) {{ return false; }}",
             f"bool {prop}(be_engine*, int32_t, uint32_t, uint32_t, std::vector<int32_t>& out) {{ out = {{2, 3}}; return true; }}",
