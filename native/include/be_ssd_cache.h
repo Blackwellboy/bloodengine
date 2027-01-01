@@ -18,6 +18,7 @@
  */
 #pragma once
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -28,8 +29,16 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <unistd.h>
+
+#if defined(__APPLE__) && !defined(__CUDACC__)
+#include <dispatch/dispatch.h>
+#define BE_SSD_HAS_GCD 1
+#else
+#define BE_SSD_HAS_GCD 0
+#endif
 
 #if (defined(__aarch64__) || defined(__ARM_NEON)) && !defined(__CUDACC__)
 #include <arm_neon.h>
@@ -157,6 +166,10 @@ typedef struct be_ssd_cache {
     /* Optional pre-read coherence hook (e.g. async prefix flusher drain before external stats/free) */
     void (*pre_read_drain)(void *ctx);
     void *pre_read_ctx;
+    /* Unified on-disk quota accounting across slabs, blocks, and rslabs */
+    uint64_t blocks_bytes;
+    uint64_t external_bytes;
+    int external_rslabs_pinned;
 } be_ssd_cache_t;
 
 typedef struct be_ssd_entry_hdr {
@@ -995,6 +1008,7 @@ static inline int be_ssd_expsplit_unpack_f16(
 #define BE_SSD_ELZ2_PG_INT8_NIB  0x12u
 #define BE_SSD_ELZ2_PG_FP8_NIB   0x13u
 #define BE_SSD_ELZ2_PG_TQ4_NIB   0x14u
+#define BE_SSD_ELZ2_PG_F32_SPLIT 0x15u
 
 #define BE_SSD_PL_RAW            0u
 #define BE_SSD_PL_CONST          1u
@@ -1008,6 +1022,7 @@ static inline int be_ssd_expsplit_unpack_f16(
 #define BE_SSD_PL_DELTA_LZ       9u
 #define BE_SSD_PL_BITMASK4       10u
 #define BE_SSD_PL_EMPTY          11u
+#define BE_SSD_PL_HUFF16         12u
 
 static inline size_t be_ssd_elz2_max_packed_bytes(size_t raw_bytes) {
     size_t n_pages = (raw_bytes + BE_SSD_ELZ2_Q8_PAGE_BYTES - 1u) / BE_SSD_ELZ2_Q8_PAGE_BYTES;
@@ -1826,6 +1841,321 @@ static inline uint32_t be_ssd_sample_top3(
     return best_f[0] + best_f[1] + best_f[2];
 }
 
+/* Length-limited 16-symbol (0..15) canonical 4-way parallel Huffman (max_bits=8, 256-entry L1 LUT).
+ * Wire format: 8B packed 4-bit code lengths [16] + 8B 4x uint16_t stream byte lengths + 4 bitstreams. */
+static inline uint8_t be_ssd_bitrev8(uint8_t x, uint32_t bits) {
+    uint8_t r = 0u;
+    for (uint32_t i = 0u; i < bits; ++i) {
+        r = (uint8_t)((r << 1u) | (x & 1u));
+        x >>= 1u;
+    }
+    return r;
+}
+
+static inline int be_ssd_huff16_build_codes(
+    const uint8_t lens[16], uint8_t rev_codes[16], uint32_t *out_lut512)
+{
+    uint32_t bl_count[9] = {0u};
+    uint32_t kraft = 0u;
+    for (uint32_t s = 0u; s < 16u; ++s) {
+        uint32_t l = lens[s];
+        if (l > 8u) return 0;
+        if (l > 0u) {
+            bl_count[l]++;
+            kraft += (1u << (8u - l));
+        }
+    }
+    if (kraft != 256u) return 0;
+    uint32_t next_code[9] = {0u};
+    uint32_t code = 0u;
+    for (uint32_t b = 1u; b <= 8u; ++b) {
+        code = (code + bl_count[b - 1u]) << 1u;
+        next_code[b] = code;
+    }
+    uint8_t sym1[256], len1[256];
+    for (uint32_t s = 0u; s < 16u; ++s) {
+        uint32_t l = lens[s];
+        if (l == 0u) { rev_codes[s] = 0u; continue; }
+        uint8_t rc = be_ssd_bitrev8((uint8_t)next_code[l]++, l);
+        rev_codes[s] = rc;
+        if (out_lut512) {
+            uint32_t step = 1u << l;
+            for (uint32_t idx = rc; idx < 256u; idx += step) {
+                sym1[idx] = (uint8_t)s;
+                len1[idx] = (uint8_t)l;
+            }
+        }
+    }
+    if (out_lut512) {
+        /* 9-bit 3-symbol LUT: byte0=s0, byte1=s1, byte2=s2, bits[24..27]=total_bits, bits[28..31]=cnt(1..3) */
+        for (uint32_t idx = 0u; idx < 512u; ++idx) {
+            uint32_t s0 = sym1[idx & 255u], l0 = len1[idx & 255u];
+            uint32_t r1 = idx >> l0;
+            uint32_t l1 = len1[r1 & 255u];
+            if (l0 + l1 <= 9u) {
+                uint32_t s1 = sym1[r1 & 255u];
+                uint32_t r2 = r1 >> l1;
+                uint32_t l2 = len1[r2 & 255u];
+                if (l0 + l1 + l2 <= 9u) {
+                    uint32_t s2 = sym1[r2 & 255u];
+                    out_lut512[idx] = s0 | (s1 << 8u) | (s2 << 16u) | ((l0 + l1 + l2) << 24u) | (3u << 28u);
+                } else {
+                    out_lut512[idx] = s0 | (s1 << 8u) | ((l0 + l1) << 24u) | (2u << 28u);
+                }
+            } else {
+                out_lut512[idx] = s0 | (l0 << 24u) | (1u << 28u);
+            }
+        }
+    }
+    return 1;
+}
+
+static inline int be_ssd_huff16_compute_lengths(
+    const uint32_t freq[16], uint8_t lens[16], size_t *out_total_bits)
+{
+    uint32_t w[32];
+    int parent[32];
+    int active[32];
+    uint32_t n_nodes = 0u;
+    int sym_node[16];
+    for (uint32_t s = 0u; s < 16u; ++s) {
+        lens[s] = 0u;
+        sym_node[s] = -1;
+        if (freq[s] > 0u) {
+            w[n_nodes] = freq[s];
+            parent[n_nodes] = -1;
+            active[n_nodes] = 1;
+            sym_node[s] = (int)n_nodes;
+            ++n_nodes;
+        }
+    }
+    if (n_nodes < 2u) return 0;
+    uint32_t rem = n_nodes;
+    while (rem > 1u) {
+        int m1 = -1, m2 = -1;
+        for (uint32_t i = 0u; i < n_nodes; ++i) {
+            if (!active[i]) continue;
+            if (m1 < 0 || w[i] < w[m1]) { m2 = m1; m1 = (int)i; }
+            else if (m2 < 0 || w[i] < w[m2]) { m2 = (int)i; }
+        }
+        active[m1] = 0; active[m2] = 0;
+        parent[m1] = (int)n_nodes;
+        parent[m2] = (int)n_nodes;
+        w[n_nodes] = w[m1] + w[m2];
+        parent[n_nodes] = -1;
+        active[n_nodes] = 1;
+        ++n_nodes;
+        --rem;
+    }
+    uint32_t kraft = 0u;
+    for (uint32_t s = 0u; s < 16u; ++s) {
+        if (sym_node[s] < 0) continue;
+        uint32_t d = 0u;
+        int cur = sym_node[s];
+        while (parent[cur] >= 0) { cur = parent[cur]; ++d; }
+        if (d > 8u) d = 8u;
+        if (d == 0u) d = 1u;
+        lens[s] = (uint8_t)d;
+        kraft += (1u << (8u - d));
+    }
+    while (kraft > 256u) {
+        int pick = -1;
+        for (uint32_t s = 0u; s < 16u; ++s) {
+            if (lens[s] == 0u || lens[s] >= 8u) continue;
+            if (pick < 0 || lens[s] > lens[pick] || (lens[s] == lens[pick] && freq[s] < freq[pick])) {
+                pick = (int)s;
+            }
+        }
+        if (pick < 0) return 0;
+        kraft -= (1u << (7u - lens[pick]));
+        lens[pick]++;
+    }
+    while (kraft < 256u) {
+        int pick = -1;
+        for (uint32_t s = 0u; s < 16u; ++s) {
+            if (lens[s] <= 1u) continue;
+            uint32_t add = (1u << (8u - lens[s]));
+            if (kraft + add <= 256u) {
+                if (pick < 0 || freq[s] > freq[pick]) pick = (int)s;
+            }
+        }
+        if (pick < 0) return 0;
+        kraft += (1u << (8u - lens[pick]));
+        lens[pick]--;
+    }
+    size_t bits = 0u;
+    for (uint32_t s = 0u; s < 16u; ++s) bits += (size_t)freq[s] * (size_t)lens[s];
+    *out_total_bits = bits;
+    return 1;
+}
+
+static inline int be_ssd_huff16_pack(
+    const uint8_t *src, size_t n, uint8_t *dst, size_t dst_cap, size_t max_out, size_t *out_len)
+{
+    if (n < 64u || n > BE_SSD_ELZ2_PAGE_BYTES || dst_cap < 20u) return 0;
+    uint32_t freq[16] = {0u};
+    size_t i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        freq[src[i + 0u] & 15u]++;
+        freq[src[i + 1u] & 15u]++;
+        freq[src[i + 2u] & 15u]++;
+        freq[src[i + 3u] & 15u]++;
+    }
+    for (; i < n; ++i) freq[src[i] & 15u]++;
+
+    uint8_t lens[16];
+    size_t total_bits = 0u;
+    if (!be_ssd_huff16_compute_lengths(freq, lens, &total_bits)) return 0;
+    size_t est_bytes = 16u + ((total_bits + 7u) >> 3u) + 4u;
+    if (est_bytes >= max_out || est_bytes > dst_cap) return 0;
+
+    uint8_t rc[16];
+    if (!be_ssd_huff16_build_codes(lens, rc, NULL)) return 0;
+
+    uint8_t sbuf[4][1040];
+    size_t sz[4] = {0u, 0u, 0u, 0u};
+    const size_t base = n >> 2u;
+    const size_t rem = n & 3u;
+    size_t pos = 0u;
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        const size_t cnt = base + ((size_t)k < rem ? 1u : 0u);
+        uint8_t *sp = sbuf[k];
+        uint64_t b = 0ULL;
+        uint32_t nb = 0u;
+        for (size_t j = 0u; j < cnt; ++j) {
+            uint8_t x = src[pos + j] & 15u;
+            b |= (uint64_t)rc[x] << nb;
+            nb += lens[x];
+            if (nb >= 48u) { memcpy(sp, &b, 6u); sp += 6u; b >>= 48u; nb -= 48u; }
+        }
+        while (nb > 0u) { *sp++ = (uint8_t)b; b >>= 8u; nb = (nb >= 8u) ? (nb - 8u) : 0u; }
+        sz[k] = (size_t)(sp - sbuf[k]);
+        pos += cnt;
+    }
+
+    size_t tot = 16u + sz[0] + sz[1] + sz[2] + sz[3];
+    if (tot >= max_out || tot > dst_cap) return 0;
+
+    for (uint32_t s = 0u; s < 8u; ++s) {
+        dst[s] = (uint8_t)((lens[2u * s] & 15u) | ((lens[2u * s + 1u] & 15u) << 4u));
+    }
+    dst[8]  = (uint8_t)(sz[0] & 0xFFu); dst[9]  = (uint8_t)(sz[0] >> 8u);
+    dst[10] = (uint8_t)(sz[1] & 0xFFu); dst[11] = (uint8_t)(sz[1] >> 8u);
+    dst[12] = (uint8_t)(sz[2] & 0xFFu); dst[13] = (uint8_t)(sz[2] >> 8u);
+    dst[14] = (uint8_t)(sz[3] & 0xFFu); dst[15] = (uint8_t)(sz[3] >> 8u);
+    uint8_t *wp = dst + 16u;
+    memcpy(wp, sbuf[0], sz[0]); wp += sz[0];
+    memcpy(wp, sbuf[1], sz[1]); wp += sz[1];
+    memcpy(wp, sbuf[2], sz[2]); wp += sz[2];
+    memcpy(wp, sbuf[3], sz[3]);
+    *out_len = tot;
+    return 1;
+}
+
+static inline int be_ssd_huff16_unpack(
+    const uint8_t **in_cur, const uint8_t *in_end, uint8_t *dst, size_t n)
+{
+    const uint8_t *cur = *in_cur;
+    if ((size_t)(in_end - cur) < 16u) return 0;
+    uint8_t lens[16];
+    for (uint32_t s = 0u; s < 8u; ++s) {
+        lens[2u * s]      = cur[s] & 15u;
+        lens[2u * s + 1u] = cur[s] >> 4u;
+    }
+    uint8_t rc[16];
+    uint32_t lut3[512];
+    if (!be_ssd_huff16_build_codes(lens, rc, lut3)) return 0;
+
+    size_t sz0 = (size_t)((uint16_t)cur[8]  | ((uint16_t)cur[9]  << 8u));
+    size_t sz1 = (size_t)((uint16_t)cur[10] | ((uint16_t)cur[11] << 8u));
+    size_t sz2 = (size_t)((uint16_t)cur[12] | ((uint16_t)cur[13] << 8u));
+    size_t sz3 = (size_t)((uint16_t)cur[14] | ((uint16_t)cur[15] << 8u));
+    cur += 16u;
+    size_t tot_s = sz0 + sz1 + sz2 + sz3;
+    if ((size_t)(in_end - cur) < tot_s) return 0;
+
+    const uint8_t *p0 = cur, *e0 = p0 + sz0;
+    const uint8_t *p1 = e0,  *e1 = p1 + sz1;
+    const uint8_t *p2 = e1,  *e2 = p2 + sz2;
+    const uint8_t *p3 = e2,  *e3 = p3 + sz3;
+
+    const size_t base = n >> 2u;
+    const size_t rem = n & 3u;
+    uint8_t *o0 = dst, *oe0 = o0 + base + (rem > 0u ? 1u : 0u);
+    uint8_t *o1 = oe0, *oe1 = o1 + base + (rem > 1u ? 1u : 0u);
+    uint8_t *o2 = oe1, *oe2 = o2 + base + (rem > 2u ? 1u : 0u);
+    uint8_t *o3 = oe2, *oe3 = o3 + base;
+    uint32_t bp0 = 0u, bp1 = 0u, bp2 = 0u, bp3 = 0u;
+
+    /* Fast branchless 4-stream Variant-4 + 9-bit 3-symbol LUT loop (0 register spills on ARM64!) */
+    while (o0 + 22u <= oe0 && o1 + 22u <= oe1 && o2 + 22u <= oe2 && o3 + 22u <= oe3 &&
+           p0 + 8u <= e0 && p1 + 8u <= e1 && p2 + 8u <= e2 && p3 + 8u <= e3) {
+        uint64_t b0, b1, b2, b3;
+        memcpy(&b0, p0, 8u); b0 >>= bp0;
+        memcpy(&b1, p1, 8u); b1 >>= bp1;
+        memcpy(&b2, p2, 8u); b2 >>= bp2;
+        memcpy(&b3, p3, 8u); b3 >>= bp3;
+        #define BE_SSD_H3_STEP(K) do { \
+            uint32_t _v = lut3[b##K & 0x1FFu]; \
+            memcpy(o##K, &_v, 4u); \
+            o##K += (_v >> 28u); \
+            uint32_t _l = (_v >> 24u) & 15u; \
+            b##K >>= _l; bp##K += _l; \
+        } while (0)
+        BE_SSD_H3_STEP(0); BE_SSD_H3_STEP(1); BE_SSD_H3_STEP(2); BE_SSD_H3_STEP(3);
+        BE_SSD_H3_STEP(0); BE_SSD_H3_STEP(1); BE_SSD_H3_STEP(2); BE_SSD_H3_STEP(3);
+        BE_SSD_H3_STEP(0); BE_SSD_H3_STEP(1); BE_SSD_H3_STEP(2); BE_SSD_H3_STEP(3);
+        BE_SSD_H3_STEP(0); BE_SSD_H3_STEP(1); BE_SSD_H3_STEP(2); BE_SSD_H3_STEP(3);
+        BE_SSD_H3_STEP(0); BE_SSD_H3_STEP(1); BE_SSD_H3_STEP(2); BE_SSD_H3_STEP(3);
+        BE_SSD_H3_STEP(0); BE_SSD_H3_STEP(1); BE_SSD_H3_STEP(2); BE_SSD_H3_STEP(3);
+        #undef BE_SSD_H3_STEP
+        p0 += bp0 >> 3u; bp0 &= 7u;
+        p1 += bp1 >> 3u; bp1 &= 7u;
+        p2 += bp2 >> 3u; bp2 &= 7u;
+        p3 += bp3 >> 3u; bp3 &= 7u;
+    }
+
+    const uint8_t *ps[4] = { p0, p1, p2, p3 };
+    const uint8_t *es[4] = { e0, e1, e2, e3 };
+    uint8_t *os[4]       = { o0, o1, o2, o3 };
+    uint8_t *oes[4]      = { oe0, oe1, oe2, oe3 };
+    uint32_t bps[4]      = { bp0, bp1, bp2, bp3 };
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        const uint8_t *pk = ps[k], *ek = es[k];
+        uint8_t *ok = os[k], *oek = oes[k];
+        uint32_t bpk = bps[k];
+        while (ok < oek) {
+            if (pk >= ek) return 0;
+            size_t avail = (size_t)(ek - pk);
+            size_t rem_bits = avail * 8u - (size_t)bpk;
+            uint64_t bk = 0ULL;
+            size_t copy_n = (avail > 8u) ? 8u : avail;
+            memcpy(&bk, pk, copy_n);
+            bk >>= bpk;
+            uint32_t v = lut3[bk & 0x1FFu];
+            uint32_t cnt = v >> 28u;
+            uint32_t bits = (v >> 24u) & 15u;
+            if (ok + cnt <= oek && bits <= rem_bits) {
+                for (uint32_t j = 0u; j < cnt; ++j) ok[j] = (uint8_t)(v >> (j * 8u));
+                ok += cnt;
+                bpk += bits;
+            } else {
+                uint8_t s0 = (uint8_t)(v & 0xFFu);
+                uint32_t l0 = lens[s0];
+                if (l0 == 0u || l0 > rem_bits) return 0;
+                *ok++ = s0;
+                bpk += l0;
+            }
+            pk += bpk >> 3u;
+            bpk &= 7u;
+        }
+        if (bpk > 0u) pk += 1u;
+        if (pk != ek) return 0;
+    }
+    *in_cur = e3;
+    return 1;
+}
+
 /* Unified Branchless ARM64 NEON Plane Encoder (n <= 4096 B).
  * `hint_lz`: 0 = caller already verified low-repeat noise (skip LZ/delta!), 1 = allow LZ/delta, -1 = auto-screen. */
 static inline int be_ssd_elz2_pack_plane(
@@ -1929,8 +2259,11 @@ static inline int be_ssd_elz2_pack_plane(
         }
     }
 
-    /* 4. Branchless 32-byte unrolled NEON Top-3 2-bit Dictionary + Outlier-Resilient 4-bit/LZ Escapes */
+    /* 4. Branchless 32-byte unrolled NEON Top-3 2-bit Dictionary + Outlier-Resilient 4-bit/LZ Escapes
+     *    + Optimal 4-Way Canonical 16-Symbol Huffman (BE_SSD_PL_HUFF16) for nibble planes (0..15) */
     if (is_hi_plane && n >= 64u) {
+        size_t best_len = n;
+        uint8_t best_mode = BE_SSD_PL_RAW;
         uint8_t d0 = 0u, d1 = 1u, d2 = 2u;
         uint32_t sampled = 0u;
         uint32_t cov = be_ssd_sample_top3(src, n, &d0, &d1, &d2, &sampled);
@@ -2117,7 +2450,7 @@ static inline int be_ssd_elz2_pack_plane(
             size_t hdr_sz = 6u + ((t_flags & 17u) ? 2u : 0u) +
                             ((t_flags & 2u) ? 1u : ((t_flags & 8u) ? 3u : 0u));
             size_t tot = hdr_sz + codes_out_len + esc_out_len;
-            if (tot < n && tot <= dst_cap) {
+            if (tot < best_len && tot <= dst_cap) {
                 size_t p = 0u;
                 dst[p++] = d0; dst[p++] = d1; dst[p++] = d2; dst[p++] = t_flags;
                 dst[p++] = (uint8_t)(esc_cnt & 0xFFu);
@@ -2135,8 +2468,22 @@ static inline int be_ssd_elz2_pack_plane(
                 }
                 memcpy(dst + p, codes_ptr, codes_out_len); p += codes_out_len;
                 if (esc_out_len > 0u) { memcpy(dst + p, esc_ptr, esc_out_len); p += esc_out_len; }
-                *out_mode = BE_SSD_PL_TOP3_ESC; *out_len = p; return 1;
+                best_mode = BE_SSD_PL_TOP3_ESC;
+                best_len = p;
             }
+        }
+        /* For 4-bit nibble planes (0..15, e.g. Split-INT8 ZigZag hi4 or FP8 exp_hi4), check optimal
+         * 4-way canonical 16-symbol Huffman whenever it strictly beats TOP3_ESC (or TOP3_ESC skipped). */
+        if (pmax <= 15u) {
+            size_t h_cap = (best_len < ((n + 1u) >> 1u) + 1u) ? best_len : (((n + 1u) >> 1u) + 1u);
+            size_t h_len = 0u;
+            if (be_ssd_huff16_pack(src, n, dst, dst_cap, h_cap, &h_len) && h_len < best_len) {
+                best_mode = BE_SSD_PL_HUFF16;
+                best_len = h_len;
+            }
+        }
+        if (best_mode != BE_SSD_PL_RAW) {
+            *out_mode = best_mode; *out_len = best_len; return 1;
         }
     }
 
@@ -2465,6 +2812,9 @@ static inline int be_ssd_elz2_unpack_plane(
         }
         *in_cur = cur + pb;
         return 1;
+    }
+    if (mode == BE_SSD_PL_HUFF16) {
+        return be_ssd_huff16_unpack(in_cur, in_end, dst, n);
     }
     return 0;
 }
@@ -2938,7 +3288,123 @@ static inline int be_ssd_elz2_pack_page_int8(
         dst[0] = BE_SSD_ELZ2_PG_CONST8; dst[1] = mn; *out_len = 2u; return 1;
     }
 
+    /* Fast NEON 4-byte Float32 transpose for Metal split-buffer Q8_0 k_scale / v_scale pages! */
+    if (page_len >= 64u && (page_len & 3u) == 0u) {
+        const size_t n32 = page_len >> 2u;
+        size_t sstep = n32 >> 4u;
+        if (sstep == 0u) sstep = 1u;
+        uint8_t s3min = 255u, s3max = 0u, s0min = 255u, s0max = 0u, s1min = 255u, s1max = 0u;
+        for (size_t k = 0u; k < n32; k += sstep) {
+            uint8_t v0 = src[k * 4u + 0u], v1 = src[k * 4u + 1u], v3 = src[k * 4u + 3u];
+            if (v3 < s3min) s3min = v3; if (v3 > s3max) s3max = v3;
+            if (v0 < s0min) s0min = v0; if (v0 > s0max) s0max = v0;
+            if (v1 < s1min) s1min = v1; if (v1 > s1max) s1max = v1;
+        }
+        if ((uint32_t)(s3max - s3min) <= 10u &&
+            ((uint32_t)(s0max - s0min) >= 32u || (uint32_t)(s1max - s1min) >= 32u)) {
+            uint8_t p0[1024], p1[1024], p2[1024], p3[1024];
+            size_t j = 0u;
+#if BE_SSD_HAS_NEON
+            for (; j + 16u <= n32; j += 16u) {
+                uint8x16x4_t q = vld4q_u8(src + (j << 2u));
+                vst1q_u8(p0 + j, q.val[0]);
+                vst1q_u8(p1 + j, q.val[1]);
+                vst1q_u8(p2 + j, q.val[2]);
+                vst1q_u8(p3 + j, q.val[3]);
+            }
+#endif
+            for (; j < n32; ++j) {
+                p0[j] = src[j * 4u + 0u]; p1[j] = src[j * 4u + 1u];
+                p2[j] = src[j * 4u + 2u]; p3[j] = src[j * 4u + 3u];
+            }
+            const size_t max_p = (dst_cap < page_len) ? dst_cap : page_len;
+            if (max_p > 16u) {
+                uint8_t m3 = 0u, m2 = 0u, m1 = 0u, m0 = 0u;
+                size_t l3 = 0u, l2 = 0u, l1 = 0u, l0 = 0u;
+                uint8_t a3mn = 0u, a3mx = 0u, a3o = 0u, a3a = 0u;
+                uint8_t a2mn = 0u, a2mx = 0u, a2o = 0u, a2a = 0u;
+                uint8_t a1mn = 0u, a1mx = 0u, a1o = 0u, a1a = 0u;
+                uint8_t a0mn = 0u, a0mx = 0u, a0o = 0u, a0a = 0u;
+                be_ssd_scan_byte_stats(p3, n32, &a3mn, &a3mx, &a3o, &a3a);
+                be_ssd_scan_byte_stats(p2, n32, &a2mn, &a2mx, &a2o, &a2a);
+                be_ssd_scan_byte_stats(p1, n32, &a1mn, &a1mx, &a1o, &a1a);
+                be_ssd_scan_byte_stats(p0, n32, &a0mn, &a0mx, &a0o, &a0a);
+                size_t off = 5u;
+                if (be_ssd_elz2_pack_plane(p3, n32, a3mn, a3mx, a3o, a3a, 1, -1, dst + off, max_p - off, &m3, &l3)) {
+                    off += l3;
+                    if (off < max_p && be_ssd_elz2_pack_plane(p2, n32, a2mn, a2mx, a2o, a2a, 1, -1, dst + off, max_p - off, &m2, &l2)) {
+                        off += l2;
+                        if (off < max_p && be_ssd_elz2_pack_plane(p1, n32, a1mn, a1mx, a1o, a1a, 0, 0, dst + off, max_p - off, &m1, &l1)) {
+                            off += l1;
+                            if (off < max_p && be_ssd_elz2_pack_plane(p0, n32, a0mn, a0mx, a0o, a0a, 0, 0, dst + off, max_p - off, &m0, &l0)) {
+                                off += l0;
+                                if (off < page_len) {
+                                    uint16_t body_len = (uint16_t)(off - 3u);
+                                    dst[0] = BE_SSD_ELZ2_PG_F32_SPLIT;
+                                    dst[1] = (uint8_t)(body_len & 0xFFu);
+                                    dst[2] = (uint8_t)(body_len >> 8u);
+                                    dst[3] = (uint8_t)((m3 & 0x0Fu) | ((m2 & 0x0Fu) << 4u));
+                                    dst[4] = (uint8_t)((m1 & 0x0Fu) | ((m0 & 0x0Fu) << 4u));
+                                    *out_len = off;
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Fast gated LZ check for highly repetitive INT8 KV runs (e.g. zero-padded / repeated prompt blocks) */
+    if (page_len >= 32u && be_ssd_quick_compressible(src, page_len)) {
+        const size_t max_lz = (dst_cap < page_len) ? dst_cap : page_len;
+        if (max_lz > 16u) {
+            size_t lz_len = 0u;
+            if (be_ssd_lz_compress_block(src, page_len, dst + 3u, max_lz - 3u, &lz_len) &&
+                (3u + lz_len) * 4u <= page_len * 3u) {
+                dst[0] = BE_SSD_ELZ2_PG_LZ;
+                dst[1] = (uint8_t)(lz_len & 0xFFu);
+                dst[2] = (uint8_t)(lz_len >> 8u);
+                *out_len = 3u + lz_len;
+                return 1;
+            }
+        }
+    }
+
     if (page_len >= 32u) {
+        /* Auto-gated 15ns token-stride delta probe (stride 512 or 1024 B = 1 KV token row for kvh=4/8, hd=128) */
+        uint8_t delta_tag = 0u;
+        uint8_t dbuf[4096];
+        const uint8_t *enc_src = src;
+        if (page_len >= 1024u) {
+            uint32_t sum_raw = 0u, sum_d512 = 0u, sum_d1024 = 0u;
+            for (size_t k = 0u; k < 32u; ++k) {
+                size_t idx = 1024u + ((k * 97u) % (page_len - 1024u));
+                int v = (int)(int8_t)src[idx];
+                int d5 = (int)(int8_t)(uint8_t)(src[idx] - src[idx - 512u]);
+                int d10 = (int)(int8_t)(uint8_t)(src[idx] - src[idx - 1024u]);
+                sum_raw += (uint32_t)(v < 0 ? -v : v);
+                sum_d512 += (uint32_t)(d5 < 0 ? -d5 : d5);
+                sum_d1024 += (uint32_t)(d10 < 0 ? -d10 : d10);
+            }
+            size_t best_stride = 0u;
+            uint32_t best_sum = (sum_raw * 85u) / 100u;
+            if (sum_d512 < best_sum) { best_sum = sum_d512; best_stride = 512u; delta_tag = 1u; }
+            if (sum_d1024 < best_sum) { best_sum = sum_d1024; best_stride = 1024u; delta_tag = 2u; }
+            if (best_stride != 0u) {
+                memcpy(dbuf, src, best_stride);
+                size_t di = best_stride;
+#if BE_SSD_HAS_NEON
+                for (; di + 16u <= page_len; di += 16u) {
+                    vst1q_u8(dbuf + di, vsubq_u8(vld1q_u8(src + di), vld1q_u8(src + di - best_stride)));
+                }
+#endif
+                for (; di < page_len; ++di) dbuf[di] = (uint8_t)(src[di] - src[di - best_stride]);
+                enc_src = dbuf;
+            }
+        }
+
         uint8_t hi4[4096];
         uint8_t lo4_pk[2048];
         uint8_t hmn = 255u, hmx = 0u;
@@ -2947,8 +3413,8 @@ static inline int be_ssd_elz2_pack_page_int8(
         const uint8x16_t vm15 = vdupq_n_u8(15u);
         uint8x16_t vhmn = vdupq_n_u8(255u), vhmx = vdupq_n_u8(0u);
         for (; i + 32u <= page_len; i += 32u) {
-            int8x16_t s0 = vld1q_s8((const int8_t *)(src + i));
-            int8x16_t s1 = vld1q_s8((const int8_t *)(src + i + 16u));
+            int8x16_t s0 = vld1q_s8((const int8_t *)(enc_src + i));
+            int8x16_t s1 = vld1q_s8((const int8_t *)(enc_src + i + 16u));
             uint8x16_t z0 = veorq_u8(vreinterpretq_u8_s8(vshlq_n_s8(s0, 1)), vreinterpretq_u8_s8(vshrq_n_s8(s0, 7)));
             uint8x16_t z1 = veorq_u8(vreinterpretq_u8_s8(vshlq_n_s8(s1, 1)), vreinterpretq_u8_s8(vshrq_n_s8(s1, 7)));
             uint8x16_t h0 = vshrq_n_u8(z0, 4);
@@ -2964,7 +3430,7 @@ static inline int be_ssd_elz2_pack_page_int8(
         if (i > 0u) { hmn = vminvq_u8(vhmn); hmx = vmaxvq_u8(vhmx); }
 #endif
         for (; i < page_len; ++i) {
-            int8_t s = (int8_t)src[i];
+            int8_t s = (int8_t)enc_src[i];
             uint8_t z = (uint8_t)((uint8_t)(s << 1) ^ (uint8_t)(s >> 7));
             uint8_t h = z >> 4u;
             hi4[i] = h;
@@ -2974,28 +3440,32 @@ static inline int be_ssd_elz2_pack_page_int8(
         }
         const size_t lo_n = (page_len + 1u) >> 1u;
         const size_t max_p = (dst_cap < page_len) ? dst_cap : page_len;
-        if (max_p > 2u + lo_n) {
+        if (max_p > 5u + lo_n) {
             uint8_t hmode = 0u, lmode = BE_SSD_PL_RAW;
             size_t hlen = 0u, llen = lo_n;
             int ok_h = be_ssd_elz2_pack_plane(
-                hi4, page_len, hmn, hmx, 15u, 0u, 1, 0, dst + 2u, max_p - 2u, &hmode, &hlen);
-            if (ok_h && 2u + hlen < max_p) {
+                hi4, page_len, hmn, hmx, 15u, 0u, 1, 0, dst + 5u, max_p - 5u, &hmode, &hlen);
+            if (ok_h && 5u + hlen < max_p) {
                 if (be_ssd_quick_compressible(lo4_pk, lo_n)) {
                     uint8_t lmn = 0u, lmx = 0u, lbo = 0u, lba = 0u;
                     be_ssd_scan_byte_stats(lo4_pk, lo_n, &lmn, &lmx, &lbo, &lba);
                     if (!be_ssd_elz2_pack_plane(lo4_pk, lo_n, lmn, lmx, lbo, lba, 0, 1,
-                                                dst + 2u + hlen, max_p - 2u - hlen, &lmode, &llen)) {
+                                                dst + 5u + hlen, max_p - 5u - hlen, &lmode, &llen)) {
                         llen = page_len;
                     }
-                } else if (2u + hlen + lo_n < max_p) {
-                    memcpy(dst + 2u + hlen, lo4_pk, lo_n);
+                } else if (5u + hlen + lo_n < max_p) {
+                    memcpy(dst + 5u + hlen, lo4_pk, lo_n);
                 } else {
                     llen = page_len;
                 }
-                if (2u + hlen + llen < page_len) {
+                if (5u + hlen + llen < page_len) {
+                    uint16_t body_len = (uint16_t)(2u + hlen + llen);
                     dst[0] = BE_SSD_ELZ2_PG_INT8_NIB;
-                    dst[1] = (uint8_t)((hmode & 0x0Fu) | ((lmode & 0x0Fu) << 4u));
-                    *out_len = 2u + hlen + llen;
+                    dst[1] = (uint8_t)(body_len & 0xFFu);
+                    dst[2] = (uint8_t)(body_len >> 8u);
+                    dst[3] = (uint8_t)((hmode & 0x0Fu) | ((lmode & 0x0Fu) << 4u));
+                    dst[4] = delta_tag;
+                    *out_len = 5u + hlen + llen;
                     return 1;
                 }
             }
@@ -3107,19 +3577,26 @@ static inline int be_ssd_elz2_unpack_page_int8(
         return 1;
     }
     if (tag == BE_SSD_ELZ2_PG_INT8_NIB) {
-        if (cur >= in_end) return 0;
-        uint8_t modes = *cur++;
+        if ((size_t)(in_end - cur) < 4u) return 0;
+        uint16_t body_len = (uint16_t)((uint16_t)cur[0] | ((uint16_t)cur[1] << 8u));
+        cur += 2u;
+        if ((size_t)(in_end - cur) < (size_t)body_len || body_len < 2u) return 0;
+        const uint8_t *pg_end = cur + body_len;
+        uint8_t modes = cur[0];
+        uint8_t delta_tag = cur[1];
+        cur += 2u;
         const size_t lo_n = (page_len + 1u) >> 1u;
         uint8_t hi4[4096];
         uint8_t lo4_buf[2048];
         const uint8_t *lo4_pk = lo4_buf;
-        if (!be_ssd_elz2_unpack_plane(modes & 0x0Fu, &cur, in_end, hi4, page_len)) return 0;
+        if (!be_ssd_elz2_unpack_plane(modes & 0x0Fu, &cur, pg_end, hi4, page_len)) return 0;
         if (((modes >> 4u) & 0x0Fu) == BE_SSD_PL_RAW) {
-            if ((size_t)(in_end - cur) < lo_n) return 0;
+            if ((size_t)(pg_end - cur) < lo_n) return 0;
             lo4_pk = cur; cur += lo_n;
         } else {
-            if (!be_ssd_elz2_unpack_plane((modes >> 4u) & 0x0Fu, &cur, in_end, lo4_buf, lo_n)) return 0;
+            if (!be_ssd_elz2_unpack_plane((modes >> 4u) & 0x0Fu, &cur, pg_end, lo4_buf, lo_n)) return 0;
         }
+        if (cur != pg_end) return 0;
         size_t i = 0u;
 #if BE_SSD_HAS_NEON
         const uint8x16_t vm15 = vdupq_n_u8(15u);
@@ -3140,7 +3617,54 @@ static inline int be_ssd_elz2_unpack_page_int8(
             uint8_t z = (uint8_t)((hi4[i] << 4u) | lo);
             dst[i] = (uint8_t)((z >> 1u) ^ (uint8_t)(-(int8_t)(z & 1u)));
         }
-        *in_cur = cur;
+        if (delta_tag == 1u || delta_tag == 2u) {
+            const size_t stride = (delta_tag == 1u) ? 512u : 1024u;
+            if (stride >= page_len) return 0;
+            size_t di = stride;
+#if BE_SSD_HAS_NEON
+            for (; di + 16u <= page_len; di += 16u) {
+                vst1q_u8(dst + di, vaddq_u8(vld1q_u8(dst + di), vld1q_u8(dst + di - stride)));
+            }
+#endif
+            for (; di < page_len; ++di) dst[di] = (uint8_t)(dst[di] + dst[di - stride]);
+        } else if (delta_tag != 0u) {
+            return 0;
+        }
+        *in_cur = pg_end;
+        return 1;
+    }
+    if (tag == BE_SSD_ELZ2_PG_F32_SPLIT) {
+        if ((size_t)(in_end - cur) < 4u || (page_len & 3u) != 0u) return 0;
+        uint16_t body_len = (uint16_t)((uint16_t)cur[0] | ((uint16_t)cur[1] << 8u));
+        cur += 2u;
+        if ((size_t)(in_end - cur) < (size_t)body_len || body_len < 2u) return 0;
+        const uint8_t *pg_end = cur + body_len;
+        uint8_t m32 = cur[0], m10 = cur[1];
+        cur += 2u;
+        const size_t n32 = page_len >> 2u;
+        if (n32 > 1024u) return 0;
+        uint8_t p3[1024], p2[1024], p1[1024], p0[1024];
+        if (!be_ssd_elz2_unpack_plane(m32 & 0x0Fu,        &cur, pg_end, p3, n32)) return 0;
+        if (!be_ssd_elz2_unpack_plane((m32 >> 4u) & 0x0Fu, &cur, pg_end, p2, n32)) return 0;
+        if (!be_ssd_elz2_unpack_plane(m10 & 0x0Fu,        &cur, pg_end, p1, n32)) return 0;
+        if (!be_ssd_elz2_unpack_plane((m10 >> 4u) & 0x0Fu, &cur, pg_end, p0, n32)) return 0;
+        if (cur != pg_end) return 0;
+        size_t j = 0u;
+#if BE_SSD_HAS_NEON
+        for (; j + 16u <= n32; j += 16u) {
+            uint8x16x4_t q;
+            q.val[0] = vld1q_u8(p0 + j);
+            q.val[1] = vld1q_u8(p1 + j);
+            q.val[2] = vld1q_u8(p2 + j);
+            q.val[3] = vld1q_u8(p3 + j);
+            vst4q_u8(dst + (j << 2u), q);
+        }
+#endif
+        for (; j < n32; ++j) {
+            dst[j * 4u + 0u] = p0[j]; dst[j * 4u + 1u] = p1[j];
+            dst[j * 4u + 2u] = p2[j]; dst[j * 4u + 3u] = p3[j];
+        }
+        *in_cur = pg_end;
         return 1;
     }
     return 0;
@@ -3547,6 +4071,67 @@ static inline uint32_t be_ssd_flag_to_elz2_mode(uint32_t codec_flag) {
     return 0u;
 }
 
+#if BE_SSD_HAS_GCD
+typedef struct be_ssd_elz2_i8_pack_ctx {
+    const uint8_t *src;
+    size_t raw_bytes;
+    size_t n_pages;
+    size_t n_stripes;
+    uint8_t *tmp_base;
+    size_t stripe_cap;
+    size_t out_lens[8];
+    int err;
+} be_ssd_elz2_i8_pack_ctx_t;
+
+static inline void be_ssd_elz2_i8_pack_worker(void *arg, size_t s) {
+    be_ssd_elz2_i8_pack_ctx_t *ctx = (be_ssd_elz2_i8_pack_ctx_t *)arg;
+    const size_t p_beg = (s * ctx->n_pages) / ctx->n_stripes;
+    const size_t p_end = ((s + 1u) * ctx->n_pages) / ctx->n_stripes;
+    uint8_t *dst = ctx->tmp_base + s * ctx->stripe_cap;
+    uint8_t *cur = dst;
+    uint8_t *const end = dst + ctx->stripe_cap;
+    for (size_t pg = p_beg; pg < p_end; ++pg) {
+        size_t pos = pg * BE_SSD_ELZ2_PAGE_BYTES;
+        size_t plen = ctx->raw_bytes - pos;
+        if (plen > BE_SSD_ELZ2_PAGE_BYTES) plen = BE_SSD_ELZ2_PAGE_BYTES;
+        size_t out_p = 0u;
+        if (!be_ssd_elz2_pack_page_int8(ctx->src + pos, plen, 0, cur, (size_t)(end - cur), &out_p)) {
+            __atomic_store_n(&ctx->err, 1, __ATOMIC_RELEASE);
+            return;
+        }
+        cur += out_p;
+    }
+    ctx->out_lens[s] = (size_t)(cur - dst);
+}
+
+typedef struct be_ssd_elz2_i8_unpack_ctx {
+    const uint8_t **pg_ptrs;
+    const uint8_t *end;
+    uint8_t *dst;
+    size_t raw_bytes;
+    size_t n_pages;
+    size_t n_stripes;
+    int err;
+} be_ssd_elz2_i8_unpack_ctx_t;
+
+static inline void be_ssd_elz2_i8_unpack_worker(void *arg, size_t s) {
+    be_ssd_elz2_i8_unpack_ctx_t *ctx = (be_ssd_elz2_i8_unpack_ctx_t *)arg;
+    const size_t p_beg = (s * ctx->n_pages) / ctx->n_stripes;
+    const size_t p_end = ((s + 1u) * ctx->n_pages) / ctx->n_stripes;
+    for (size_t pg = p_beg; pg < p_end; ++pg) {
+        size_t pos = pg * BE_SSD_ELZ2_PAGE_BYTES;
+        size_t plen = ctx->raw_bytes - pos;
+        if (plen > BE_SSD_ELZ2_PAGE_BYTES) plen = BE_SSD_ELZ2_PAGE_BYTES;
+        const uint8_t *cur = ctx->pg_ptrs[pg];
+        const uint8_t *pg_lim = (pg + 1u < ctx->n_pages) ? ctx->pg_ptrs[pg + 1u] : ctx->end;
+        if (!be_ssd_elz2_unpack_page_int8(&cur, pg_lim, ctx->dst + pos, plen) || cur != pg_lim) {
+            __atomic_store_n(&ctx->err, 1, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+#endif
+
 static inline int be_ssd_elz2_pack_impl(
     const uint8_t *src, size_t raw_bytes, uint32_t elz2_mode,
     uint8_t *dst, size_t dst_cap, size_t *out_bytes)
@@ -3561,6 +4146,52 @@ static inline int be_ssd_elz2_pack_impl(
     uint8_t *cur = dst + 24u;
     uint8_t *const end = dst + dst_cap;
     size_t pos = 0u;
+
+#if BE_SSD_HAS_GCD
+    if (elz2_mode == BE_SSD_ELZ2_MODE_INT8_KV && !q8_aligned && raw_bytes >= 128u * 1024u) {
+        const size_t n_pages = (raw_bytes + BE_SSD_ELZ2_PAGE_BYTES - 1u) / BE_SSD_ELZ2_PAGE_BYTES;
+        size_t n_stripes = n_pages / 16u;
+        if (n_stripes > 8u) n_stripes = 8u;
+        if (n_stripes >= 2u) {
+            const size_t max_pgs_per_stripe = (n_pages + n_stripes - 1u) / n_stripes;
+            const size_t stripe_cap = max_pgs_per_stripe * (BE_SSD_ELZ2_PAGE_BYTES + 8u);
+            uint8_t *tmp = (uint8_t *)malloc(stripe_cap * n_stripes);
+            if (tmp) {
+                be_ssd_elz2_i8_pack_ctx_t pctx;
+                memset(&pctx, 0, sizeof(pctx));
+                pctx.src = src;
+                pctx.raw_bytes = raw_bytes;
+                pctx.n_pages = n_pages;
+                pctx.n_stripes = n_stripes;
+                pctx.tmp_base = tmp;
+                pctx.stripe_cap = stripe_cap;
+                dispatch_apply_f(n_stripes, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                                 &pctx, be_ssd_elz2_i8_pack_worker);
+                int ok_all = (__atomic_load_n(&pctx.err, __ATOMIC_ACQUIRE) == 0);
+                size_t total_stream = 0u;
+                for (size_t s = 0u; s < n_stripes; ++s) total_stream += pctx.out_lens[s];
+                if (ok_all && total_stream <= (size_t)(end - cur)) {
+                    for (size_t s = 0u; s < n_stripes; ++s) {
+                        memcpy(cur, tmp + s * stripe_cap, pctx.out_lens[s]);
+                        cur += pctx.out_lens[s];
+                    }
+                    free(tmp);
+                    uint32_t magic = BE_SSD_ELZ2_MAGIC;
+                    uint64_t rbytes64 = (uint64_t)raw_bytes;
+                    uint64_t sbytes64 = (uint64_t)(cur - (dst + 24u));
+                    memcpy(dst + 0u,  &magic,     4u);
+                    memcpy(dst + 4u,  &elz2_mode, 4u);
+                    memcpy(dst + 8u,  &rbytes64,  8u);
+                    memcpy(dst + 16u, &sbytes64,  8u);
+                    *out_bytes = (size_t)(cur - dst);
+                    return 1;
+                }
+                free(tmp);
+                if (!ok_all || total_stream > (size_t)(end - cur)) return 0;
+            }
+        }
+    }
+#endif
 
     while (pos < raw_bytes) {
         size_t plen = raw_bytes - pos;
@@ -3616,6 +4247,59 @@ static inline int be_ssd_elz2_unpack_impl(
     const uint8_t *cur = src + 24u;
     const uint8_t *const end = cur + (size_t)sbytes64;
     size_t pos = 0u;
+
+#if BE_SSD_HAS_GCD
+    if (mode == BE_SSD_ELZ2_MODE_INT8_KV && !q8_aligned && expected_raw_bytes >= 128u * 1024u) {
+        const size_t n_pages = (expected_raw_bytes + BE_SSD_ELZ2_PAGE_BYTES - 1u) / BE_SSD_ELZ2_PAGE_BYTES;
+        if (n_pages >= 32u && n_pages <= 4096u) {
+            const uint8_t *pg_ptrs[4096];
+            const uint8_t *sc = cur;
+            int scan_ok = 1;
+            for (size_t pg = 0u; pg < n_pages; ++pg) {
+                if (sc >= end) { scan_ok = 0; break; }
+                pg_ptrs[pg] = sc;
+                size_t p_off = pg * BE_SSD_ELZ2_PAGE_BYTES;
+                size_t plen = expected_raw_bytes - p_off;
+                if (plen > BE_SSD_ELZ2_PAGE_BYTES) plen = BE_SSD_ELZ2_PAGE_BYTES;
+                uint8_t tag = sc[0];
+                size_t skip = 0u;
+                if (tag == BE_SSD_ELZ2_PG_RAW) {
+                    skip = 1u + plen;
+                } else if (tag == BE_SSD_ELZ2_PG_ZERO) {
+                    skip = 1u;
+                } else if (tag == BE_SSD_ELZ2_PG_CONST8) {
+                    skip = 2u;
+                } else if (tag == BE_SSD_ELZ2_PG_LZ ||
+                           tag == BE_SSD_ELZ2_PG_INT8_NIB ||
+                           tag == BE_SSD_ELZ2_PG_F32_SPLIT) {
+                    if ((size_t)(end - sc) < 3u) { scan_ok = 0; break; }
+                    uint16_t blen = (uint16_t)((uint16_t)sc[1] | ((uint16_t)sc[2] << 8u));
+                    skip = 3u + (size_t)blen;
+                } else {
+                    scan_ok = 0;
+                    break;
+                }
+                if ((size_t)(end - sc) < skip) { scan_ok = 0; break; }
+                sc += skip;
+            }
+            if (scan_ok && sc == end) {
+                size_t n_stripes = n_pages / 16u;
+                if (n_stripes > 8u) n_stripes = 8u;
+                be_ssd_elz2_i8_unpack_ctx_t uctx;
+                uctx.pg_ptrs = pg_ptrs;
+                uctx.end = end;
+                uctx.dst = dst;
+                uctx.raw_bytes = expected_raw_bytes;
+                uctx.n_pages = n_pages;
+                uctx.n_stripes = n_stripes;
+                uctx.err = 0;
+                dispatch_apply_f(n_stripes, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                                 &uctx, be_ssd_elz2_i8_unpack_worker);
+                return (__atomic_load_n(&uctx.err, __ATOMIC_ACQUIRE) == 0) ? 1 : 0;
+            }
+        }
+    }
+#endif
 
     while (pos < expected_raw_bytes) {
         size_t plen = expected_raw_bytes - pos;
@@ -4119,6 +4803,185 @@ static inline uint32_t be_ssd_evict_one_oldest(be_ssd_cache_t *c, int keep_for_r
     return BE_SSD_NONE;
 }
 
+static inline int be_ssd_ends_with(const char *s, const char *suf) {
+    if (!s || !suf) return 0;
+    size_t sl = strlen(s), fl = strlen(suf);
+    return (sl >= fl && memcmp(s + sl - fl, suf, fl) == 0) ? 1 : 0;
+}
+
+static inline void be_ssd_drain_unlinks(be_ssd_cache_t *c) {
+    if (!c || !c->mu_init) return;
+    for (;;) {
+        char path[608];
+        int has = 0;
+        pthread_mutex_lock(&c->mu);
+        if (c->uq_cnt > 0u) {
+            memcpy(path, c->unlink_q[c->uq_head], sizeof(path));
+            c->uq_head = (c->uq_head + 1u) % BE_SSD_UNLINK_Q_CAP;
+            c->uq_cnt--;
+            has = 1;
+        }
+        pthread_mutex_unlock(&c->mu);
+        if (!has) break;
+        (void)unlink(path);
+    }
+}
+
+static inline uint64_t be_ssd_scan_dir_files_bytes(
+    const char *dir, const char *suffix, int clean_tombstones)
+{
+    if (!dir || !dir[0]) return 0ULL;
+    DIR *dp = opendir(dir);
+    if (!dp) return 0ULL;
+    uint64_t total = 0ULL;
+    struct dirent *de = NULL;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char fp[768];
+        int n = snprintf(fp, sizeof(fp), "%s/%s", dir, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(fp)) continue;
+        if (clean_tombstones && (be_ssd_ends_with(de->d_name, ".evict.rm") || be_ssd_ends_with(de->d_name, ".tmp"))) {
+            (void)unlink(fp);
+            continue;
+        }
+        if (suffix && !be_ssd_ends_with(de->d_name, suffix)) continue;
+        struct stat st;
+        if (stat(fp, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+            total += (uint64_t)st.st_size;
+        }
+    }
+    closedir(dp);
+    return total;
+}
+
+static inline int be_ssd_evict_oldest_file_in_dir(
+    const char *dir, const char *suffix, const char *skip_name, uint64_t *freed_out)
+{
+    if (freed_out) *freed_out = 0ULL;
+    if (!dir || !dir[0]) return 0;
+    DIR *dp = opendir(dir);
+    if (!dp) return 0;
+    int found = 0;
+    time_t best_sec = 0;
+    long best_nsec = 0;
+    uint64_t best_sz = 0ULL;
+    char best_name[256];
+    best_name[0] = '\0';
+    struct dirent *de = NULL;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        if (suffix && !be_ssd_ends_with(de->d_name, suffix)) continue;
+        if (skip_name && strcmp(de->d_name, skip_name) == 0) continue;
+        char fp[768];
+        int n = snprintf(fp, sizeof(fp), "%s/%s", dir, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(fp)) continue;
+        struct stat st;
+        if (stat(fp, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        time_t sec = st.st_mtime;
+#if defined(__APPLE__)
+        long nsec = st.st_mtimespec.tv_nsec;
+#elif defined(__linux__)
+        long nsec = st.st_mtim.tv_nsec;
+#else
+        long nsec = 0;
+#endif
+        int older = !found ||
+                    (sec < best_sec) ||
+                    (sec == best_sec && nsec < best_nsec) ||
+                    (sec == best_sec && nsec == best_nsec && strcmp(de->d_name, best_name) < 0);
+        if (older) {
+            found = 1;
+            best_sec = sec;
+            best_nsec = nsec;
+            best_sz = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
+            snprintf(best_name, sizeof(best_name), "%s", de->d_name);
+        }
+    }
+    closedir(dp);
+    if (!found) return 0;
+    char victim[768];
+    int vn = snprintf(victim, sizeof(victim), "%s/%s", dir, best_name);
+    if (vn <= 0 || (size_t)vn >= sizeof(victim)) return 0;
+    if (unlink(victim) != 0) return 0;
+    if (freed_out) *freed_out = best_sz;
+    return 1;
+}
+
+static inline void be_ssd_refresh_external_bytes(be_ssd_cache_t *c) {
+    if (!c) return;
+    char rdir[560];
+    snprintf(rdir, sizeof(rdir), "%s/rslabs", c->dir_path);
+    c->external_bytes = be_ssd_scan_dir_files_bytes(rdir, ".bkv", 0);
+}
+
+static inline uint64_t be_ssd_total_used_bytes(const be_ssd_cache_t *c) {
+    if (!c) return 0ULL;
+    return c->used_bytes + c->blocks_bytes + c->external_bytes;
+}
+
+static inline int be_ssd_enforce_unified_quota(
+    be_ssd_cache_t *c,
+    uint64_t reserve_bytes,
+    const char *protect_block_name,
+    int prefer_blocks_first,
+    int allow_rslab_evict)
+{
+    if (!c) return -1;
+    be_ssd_refresh_external_bytes(c);
+    if (reserve_bytes > c->budget_bytes) return -2;
+    uint64_t max_allowed = c->budget_bytes - reserve_bytes;
+    char bdir[560], rdir[560];
+    snprintf(bdir, sizeof(bdir), "%s/blocks", c->dir_path);
+    snprintf(rdir, sizeof(rdir), "%s/rslabs", c->dir_path);
+    int did_evict = 0;
+
+    while (be_ssd_total_used_bytes(c) > max_allowed) {
+        int progressed = 0;
+        if (prefer_blocks_first && c->blocks_bytes > 0ULL) {
+            uint64_t freed = 0ULL;
+            if (be_ssd_evict_oldest_file_in_dir(bdir, ".bkb", protect_block_name, &freed)) {
+                c->blocks_bytes = (c->blocks_bytes >= freed) ? (c->blocks_bytes - freed) : 0ULL;
+                c->evictions++;
+                did_evict = 1;
+                progressed = 1;
+            }
+        }
+        if (!progressed && c->slots && c->active_entries > 0u) {
+            if (be_ssd_evict_one_oldest(c, 0) != BE_SSD_NONE) {
+                did_evict = 1;
+                progressed = 1;
+            }
+        }
+        if (!progressed && !prefer_blocks_first && c->blocks_bytes > 0ULL) {
+            uint64_t freed = 0ULL;
+            if (be_ssd_evict_oldest_file_in_dir(bdir, ".bkb", protect_block_name, &freed)) {
+                c->blocks_bytes = (c->blocks_bytes >= freed) ? (c->blocks_bytes - freed) : 0ULL;
+                c->evictions++;
+                did_evict = 1;
+                progressed = 1;
+            }
+        }
+        if (!progressed && allow_rslab_evict && !c->external_rslabs_pinned && c->external_bytes > 0ULL) {
+            uint64_t freed = 0ULL;
+            if (be_ssd_evict_oldest_file_in_dir(rdir, ".bkv", NULL, &freed)) {
+                c->external_bytes = (c->external_bytes >= freed) ? (c->external_bytes - freed) : 0ULL;
+                c->evictions++;
+                did_evict = 1;
+                progressed = 1;
+            }
+        }
+        if (!progressed) break;
+    }
+    if (did_evict) be_ssd_drain_unlinks(c);
+    return (be_ssd_total_used_bytes(c) <= max_allowed) ? 0 : -3;
+}
+
+static inline int be_ssd_cache_enforce_quota(
+    be_ssd_cache_t *c, uint64_t reserve_bytes, int allow_rslab_evict)
+{
+    return be_ssd_enforce_unified_quota(c, reserve_bytes, NULL, 0, allow_rslab_evict);
+}
+
 /* O(1) Online-Thinned Hybrid Checkpoints: keep at most `max_keep` (e.g. 16) active checkpoints! */
 static inline void be_ssd_cache_thin_checkpoints(be_ssd_cache_t *c, uint32_t max_keep) {
     if (!c || !c->slots || max_keep == 0u) return;
@@ -4217,6 +5080,18 @@ static inline int be_ssd_cache_init(
                         if (c->slots[i].active) be_ssd_hash_insert(c, i);
                     }
                     fclose(f);
+                    {
+                        char bdir[560], rdir[560];
+                        snprintf(bdir, sizeof(bdir), "%s/blocks", c->dir_path);
+                        snprintf(rdir, sizeof(rdir), "%s/rslabs", c->dir_path);
+                        (void)be_ssd_scan_dir_files_bytes(c->dir_path, ".evict.rm", 1);
+                        c->blocks_bytes = be_ssd_scan_dir_files_bytes(bdir, ".bkb", 1);
+                        c->external_bytes = be_ssd_scan_dir_files_bytes(rdir, ".bkv", 1);
+                        if (be_ssd_total_used_bytes(c) > c->budget_bytes) {
+                            (void)be_ssd_enforce_unified_quota(c, 0ULL, NULL, 0, 1);
+                            be_ssd_save_manifest(c);
+                        }
+                    }
                     return 0;
                 }
                 memset(c->slots, 0, (size_t)c->max_slots * sizeof(be_ssd_slot_meta_t));
@@ -4232,6 +5107,17 @@ static inline int be_ssd_cache_init(
         c->slots[i].hash_next = BE_SSD_NONE;
     }
     c->free_head = 0u;
+    {
+        char bdir[560], rdir[560];
+        snprintf(bdir, sizeof(bdir), "%s/blocks", c->dir_path);
+        snprintf(rdir, sizeof(rdir), "%s/rslabs", c->dir_path);
+        (void)be_ssd_scan_dir_files_bytes(c->dir_path, ".evict.rm", 1);
+        c->blocks_bytes = be_ssd_scan_dir_files_bytes(bdir, ".bkb", 1);
+        c->external_bytes = be_ssd_scan_dir_files_bytes(rdir, ".bkv", 1);
+        if (be_ssd_total_used_bytes(c) > c->budget_bytes) {
+            (void)be_ssd_enforce_unified_quota(c, 0ULL, NULL, 0, 1);
+        }
+    }
     return 0;
 }
 
@@ -5070,15 +5956,20 @@ static inline int be_ssd_cache_put_iov_flags(
         c->recycled_slabs++;
     }
 
+    be_ssd_refresh_external_bytes(c);
     uint64_t pre_need = (aligned_est <= c->budget_bytes) ? aligned_est : BE_SSD_ALIGN;
-    if (c->used_bytes + pre_need > c->budget_bytes) {
+    if (be_ssd_total_used_bytes(c) + pre_need > c->budget_bytes) {
         uint64_t target = (c->low_watermark_bytes > pre_need) ? (c->low_watermark_bytes - pre_need) : 0ULL;
-        while (c->used_bytes + pre_need > c->budget_bytes || (c->used_bytes > target && c->active_entries > 0)) {
+        while (be_ssd_total_used_bytes(c) + pre_need > c->budget_bytes ||
+               (be_ssd_total_used_bytes(c) > target && c->active_entries > 0)) {
             int keep = (slot_idx == BE_SSD_NONE);
             uint32_t evicted = be_ssd_evict_one_oldest(c, keep);
             if (evicted == BE_SSD_NONE) break;
             if (keep) slot_idx = evicted;
-            if (c->used_bytes + pre_need <= c->low_watermark_bytes) break;
+            if (be_ssd_total_used_bytes(c) + pre_need <= c->low_watermark_bytes) break;
+        }
+        if (be_ssd_total_used_bytes(c) + pre_need > c->budget_bytes) {
+            (void)be_ssd_enforce_unified_quota(c, pre_need, NULL, 1, 1);
         }
     }
 
@@ -5129,12 +6020,10 @@ static inline int be_ssd_cache_put_iov_flags(
         be_ssd_return_slot_free(c, slot_idx);
         return -2;
     }
-    while (c->used_bytes + written_aligned > c->budget_bytes) {
-        if (be_ssd_evict_one_oldest(c, 0) == BE_SSD_NONE) {
-            (void)unlink(spath);
-            be_ssd_return_slot_free(c, slot_idx);
-            return -3;
-        }
+    if (be_ssd_enforce_unified_quota(c, written_aligned, NULL, 0, 1) != 0) {
+        (void)unlink(spath);
+        be_ssd_return_slot_free(c, slot_idx);
+        return -3;
     }
 
     c->tick++;
@@ -5300,11 +6189,14 @@ static inline int be_ssd_block_put_iov_flags(
     for (size_t i = 0u; i < n_iovs; ++i) payload_bytes += iovs[i].len;
     if (payload_bytes == 0u) return -1;
     /* Content-addressed deduplication: a complete block of this version is already on the SSD. One that was cut short is replaced. */
+    uint64_t old_blk_size = 0ULL;
     FILE *old = fopen(bpath, "rb");
     if (old) {
         const int same = be_ssd_block_is_complete(old, (uint64_t)payload_bytes);
         fclose(old);
         if (same) return 0;
+        struct stat ost;
+        if (stat(bpath, &ost) == 0 && ost.st_size > 0) old_blk_size = (uint64_t)ost.st_size;
     }
     uint8_t *bounce = (uint8_t *)be_ssd_get_bounce(c);
     if (!bounce) return -4;
@@ -5335,7 +6227,26 @@ static inline int be_ssd_block_put_iov_flags(
 #endif
     close(fd);
     if (rc != 0) { (void)unlink(tpath); return rc; }
-    if (rename(tpath, bpath) != 0) { (void)unlink(tpath); return -6; }
+    if (written_aligned > c->budget_bytes) { (void)unlink(tpath); return -2; }
+    {
+        char bname[64];
+        snprintf(bname, sizeof(bname), "%016llx.bkb", (unsigned long long)block_hash);
+        if (old_blk_size > 0ULL) {
+            c->blocks_bytes = (c->blocks_bytes >= old_blk_size) ? (c->blocks_bytes - old_blk_size) : 0ULL;
+        }
+        int prefer_blk = (c->blocks_bytes * 2ULL > c->budget_bytes) ? 1 : 0;
+        if (be_ssd_enforce_unified_quota(c, written_aligned, bname, prefer_blk, 1) != 0) {
+            if (old_blk_size > 0ULL) c->blocks_bytes += old_blk_size;
+            (void)unlink(tpath);
+            return -3;
+        }
+    }
+    if (rename(tpath, bpath) != 0) {
+        if (old_blk_size > 0ULL) c->blocks_bytes += old_blk_size;
+        (void)unlink(tpath);
+        return -6;
+    }
+    c->blocks_bytes += written_aligned;
     c->block_writes++;
     return 0;
 }
@@ -5391,6 +6302,7 @@ static inline int be_ssd_block_get_iov(
         c->checksum_rejects++;
         return -4;
     }
+    (void)utimes(bpath, NULL);
     c->block_hits++;
     return 0;
 }
@@ -5478,7 +6390,7 @@ static inline void be_ssd_cache_get_stats_nodrain(const be_ssd_cache_t *c, be_ss
     if (!c || !st) return;
     st->budget_bytes = c->budget_bytes;
     st->low_watermark_bytes = c->low_watermark_bytes;
-    st->used_bytes = c->used_bytes;
+    st->used_bytes = be_ssd_total_used_bytes(c);
     st->active_entries = c->active_entries;
     st->total_slots = c->max_slots;
     st->hits = c->hits;

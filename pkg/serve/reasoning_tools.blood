@@ -186,7 +186,51 @@ pub fn is_explicitly_non_reasoning_model(arch: str, model_id: str) -> bool {
             return true
         }
     }
+    // Non-thinking Qwen3 Instruct-2507 and explicit non-thinking Qwen3 models
+    let is_qwen3 = a.contains("qwen3") || m.contains("qwen3") || m.contains("qwen-3")
+    if is_qwen3 {
+        if m.contains("non-thinking") || m.contains("non_thinking") || m.contains("nothink") || m.contains("no-think") {
+            return true
+        }
+        if (m.contains("instruct-2507") || m.contains("instruct_2507")) && !m.contains("thinking") {
+            return true
+        }
+    }
     false
+}
+
+/// Return `true` iff `chat_template` declares a reasoning / thinking tag or knob.
+pub fn chat_template_has_reasoning_tags(tpl: str) -> bool {
+    tpl.contains("<think>")
+        || tpl.contains("</think>")
+        || tpl.contains("enable_thinking")
+        || tpl.contains("reasoning_effort")
+        || tpl.contains("reasoning_strength")
+        || tpl.contains("<|channel>thought")
+        || tpl.contains("[THINK]")
+        || tpl.contains("◁think▷")
+        || tpl.contains("<|inner_prefix|>")
+        || tpl.contains("<seed:think>")
+        || tpl.contains("<ernie:think>")
+        || tpl.contains("<mm:think>")
+        || tpl.contains("<think:opensource>")
+}
+
+/// Auto-detect reasoning syntax inspecting an optional model `chat_template` string
+/// (from `tokenizer_config.json`, `chat_template.jinja`, or GGUF `tokenizer.chat_template`).
+/// Returns `.None` when a non-empty `chat_template` does not contain reasoning tags!
+pub fn auto_detect_reasoning_syntax_opt_with_template(
+    arch: str,
+    model_id: str,
+    chat_template: str,
+) -> Option<ReasoningSyntax> {
+    if is_explicitly_non_reasoning_model(arch, model_id) {
+        return .None
+    }
+    if !chat_template.is_empty() && !chat_template_has_reasoning_tags(chat_template) {
+        return .None
+    }
+    auto_detect_reasoning_syntax_opt(arch, model_id)
 }
 
 /// Explicit allowlist auto-detection returning `Option<ReasoningSyntax>`.
