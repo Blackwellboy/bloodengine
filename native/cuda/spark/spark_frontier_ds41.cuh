@@ -5748,8 +5748,9 @@ struct Ds41Runtime {
         if (d_strata_ptrs_ep) { cudaFree(d_strata_ptrs_ep);     d_strata_ptrs_ep = nullptr; }
         strata_ep_ptrs_cap = 0u;
         exl3_pf_sc.free_gpu();
-        cf(d_exl3_rot_x); cf(d_exl3_rot_y);
-        exl3_rot_x_cap = exl3_rot_y_cap = 0u;
+        /* NOTE: `d_exl3_rot_x`/`d_exl3_rot_y` are preserved across `ensure_scratch()` so
+         * load-time `reserve_exl3_graph_scratch()` stays valid for first-step CUDA graph capture;
+         * they are freed in `free_gpu()` (and grow safely via `ensure_exl3_rot_scratch()`). */
         cf(d_exl3_grp_x); cf(d_exl3_grp_g); cf(d_exl3_grp_u); cf(d_exl3_grp_act); cf(d_exl3_grp_dn);
         exl3_grp_m_cap = 0u;
         cf(d_wide_csr_offsets); cf(d_wide_csr_rows); cf(d_wide_csr_slots); cf(d_wide_csr_weights);
@@ -10025,6 +10026,8 @@ struct Ds41Runtime {
         edit_copy_enabled = false;
         if (d_roce_rf_f32)  { cudaFree(d_roce_rf_f32);  d_roce_rf_f32  = nullptr; roce_rf_f32_cap  = 0u; }
         if (d_roce_rf_bf16) { cudaFree(d_roce_rf_bf16); d_roce_rf_bf16 = nullptr; roce_rf_bf16_cap = 0u; }
+        if (d_exl3_rot_x)   { cudaFree(d_exl3_rot_x);   d_exl3_rot_x   = nullptr; exl3_rot_x_cap   = 0u; }
+        if (d_exl3_rot_y)   { cudaFree(d_exl3_rot_y);   d_exl3_rot_y   = nullptr; exl3_rot_y_cap   = 0u; }
         free_runtime_scratch();
         frontier_free_moe3d_scratch(moe_sc);
         moe_cap_rg = moe_cap_ru = moe_cap_act = moe_cap_ar = moe_cap_ut = moe_cap_ids = 0;

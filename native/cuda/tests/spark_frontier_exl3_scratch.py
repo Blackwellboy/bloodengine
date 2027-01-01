@@ -71,6 +71,14 @@ for model, grow in (("hy41", "ensure_exl3_small_scratch"), ("ds41", "ensure_exl3
     if reserve + "()" in src:
         assert reserve + "()" in src[src.index("    bool load("):]
         cpp += method(src, reserve)
+        if model == "ds41":
+            frs = section(src, "    void free_runtime_scratch()", "\n    }")
+            assert "cf(d_exl3_rot_x)" not in frs and "cf(d_exl3_rot_y)" not in frs, \
+                "free_runtime_scratch() must preserve load-time EXL3 graph reservation"
+            fgpu_idx = src.rindex("    void free_gpu()")
+            fgpu = src[fgpu_idx:src.index("\n    }", fgpu_idx)]
+            assert "cudaFree(d_exl3_rot_x)" in fgpu and "cudaFree(d_exl3_rot_y)" in fgpu, \
+                "free_gpu() must free d_exl3_rot_x and d_exl3_rot_y"
     else:
         cpp += "bool reserve_exl3_graph_scratch() { return true; }\n"
     if model == "hy41":
