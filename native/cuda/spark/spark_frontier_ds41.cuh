@@ -4179,8 +4179,10 @@ struct Ds41Runtime {
     /* Recorded graphs keep their number of blocks, so a graph is recorded again when the chat outgrows it */
     uint32_t index_graph_key(uint32_t M, const bloodengine::spark::ds41::Ds41GraphStepMeta& meta) const {
         const int full = std::min(meta.kv_c_len[3], bloodengine::spark::ds41::kCandidateThreshold);
-        return static_cast<uint32_t>(index_splits(M, meta.kv_c_len[0])) |
-               (static_cast<uint32_t>(index_splits(M, full)) << 8) |
+        /* BF16 keys are searched by one block per row, whatever the length */
+        const bool fp4 = kv_pools[0].d_ik_bf16 == nullptr;
+        return static_cast<uint32_t>(fp4 ? index_splits(M, meta.kv_c_len[0]) : 1) |
+               (static_cast<uint32_t>(fp4 ? index_splits(M, full) : 1) << 8) |
                ((split_index_on() && meta.l20_use_cands != 0) ? 1u << 16 : 0u);
     }
 
