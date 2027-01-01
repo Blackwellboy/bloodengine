@@ -129,6 +129,7 @@ pub struct LoadedTokenizer {
     pub byte_to_unicode: Vec<str>,
     pub byte_to_token_id: Vec<i32>,
     pub prefix_cache: IncrementalBPEPrefixCache,
+    pub chat_template: str = "",
 }
 
 /// Build the canonical 256-entry GPT-2 / Qwen / Llama3 / DeepSeek ByteLevel `byte -> Unicode str` map.
@@ -799,6 +800,81 @@ pub fn LoadedTokenizer.merge_tokenizer_config_json(mut tok: LoadedTokenizer, raw
     if (root.opt_bool("clean_up_tokenization_spaces") catch { std.json.Bad { .. } => .None }) is .Some(cu) {
         tok.clean_up_tokenization_spaces = cu
     }
+    if (root.opt_str("chat_template") catch { std.json.Bad { .. } => .None }) is .Some(ct) {
+        if !ct.is_empty() {
+            tok.chat_template = ct
+        }
+    }
+}
+
+/// Extract leading `TemplateProcessing` BOS token (`add_bos_token`, `bos_id`) from a HuggingFace
+/// `post_processor` JSON object (including `Sequence` wrapping `TemplateProcessing`), as emitted
+/// by GGUF `tokenizer.ggml.add_bos_token = true` and standard SentencePiece/Llama/DeepSeek bundles.
+priv fn parse_post_processor_bos_cursor(
+    pp: std.json.Cursor,
+    vocab_to_id: Map<str, i32>,
+    depth: u32,
+) -> (bool, Option<i32>) {
+    if depth > 4u32 || (pp.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return (false, .None)
+    }
+    let ptype = match try pp.opt_str("type") {
+        .Ok(.Some(s)) => s,
+        _ => { return (false, .None) },
+    }
+    if ptype == "Sequence" {
+        if (pp.opt_field("processors") catch { std.json.Bad { .. } => .None }) is .Some(arr) {
+            if (arr.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+                let it = arr
+                while true {
+                    let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                    let (ab, bid) = parse_post_processor_bos_cursor(el, vocab_to_id, depth + 1u32)
+                    if ab {
+                        return (ab, bid)
+                    }
+                }
+            }
+        }
+        return (false, .None)
+    }
+    if ptype == "TemplateProcessing" {
+        if (pp.opt_field("single") catch { std.json.Bad { .. } => .None }) is .Some(single_cur) {
+            if (single_cur.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+                let sit = single_cur
+                if (sit.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(first_el) {
+                    if (first_el.opt_field("SpecialToken") catch { std.json.Bad { .. } => .None }) is .Some(stc) {
+                        if (stc.opt_str("id") catch { std.json.Bad { .. } => .None }) is .Some(sp_key) {
+                            if !sp_key.is_empty() {
+                                // Resolve exact ID from `post_processor.special_tokens[sp_key].ids[0]` first!
+                                let found_id: Option<i32> = .None
+                                if (pp.opt_field("special_tokens") catch { std.json.Bad { .. } => .None }) is .Some(st_map) {
+                                    if (st_map.opt_field(sp_key) catch { std.json.Bad { .. } => .None }) is .Some(st_entry) {
+                                        if (st_entry.opt_field("ids") catch { std.json.Bad { .. } => .None }) is .Some(ids_arr) {
+                                            if (ids_arr.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+                                                let iit = ids_arr
+                                                if (iit.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(id0) {
+                                                    if (try id0.as_i64()) is .Ok(iv) {
+                                                        if iv >= 0i64 && iv <= 2147483647i64 {
+                                                            found_id = .Some(iv.to_i32())
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if found_id is .None {
+                                    found_id = vocab_to_id.lookup(sp_key)
+                                }
+                                return (true, found_id)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (false, .None)
 }
 
 /// Parse a HuggingFace `tokenizer.json` payload directly into Blood's zero-alloc SIMD BPE merge
@@ -1110,9 +1186,32 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
         },
     }
 
+    let add_bos_token = false
+    if (root.opt_field("post_processor") catch { std.json.Bad { .. } => .None }) is .Some(pp_cur) {
+        let (pp_add_bos, pp_bos_id) = parse_post_processor_bos_cursor(pp_cur, vocab_to_id, 0u32)
+        if pp_add_bos {
+            add_bos_token = true
+            if pp_bos_id is .Some(pbid) {
+                bos_id = .Some(pbid)
+            }
+        }
+    }
+    if (root.opt_bool("add_bos_token") catch { std.json.Bad { .. } => .None }) is .Some(ab_top) {
+        add_bos_token = ab_top
+    }
+    if (root.opt_i64("bos_token_id") catch { std.json.Bad { .. } => .None }) is .Some(bid_top) {
+        if bid_top >= 0i64 && bid_top <= 2147483647i64 {
+            bos_id = .Some(bid_top.to_i32())
+        }
+    }
+    let chat_template = match try root.opt_str("chat_template") {
+        .Ok(.Some(ct)) => ct,
+        _ => "",
+    }
+
     let clean_up = match decoder {
-        .ByteLevel => false,
-        _ => true,
+        .WordPiece => true,
+        _ => false,
     }
 
     let loaded = LoadedTokenizer {
@@ -1128,7 +1227,7 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
         bos_id: bos_id,
         eos_id: eos_id,
         eos_token_ids: eos_token_ids,
-        add_bos_token: false,
+        add_bos_token: add_bos_token,
         ignore_merges: ignore_merges,
         normalizer: normalizer,
         pre_tokenizer: pre_tokenizer,
@@ -1142,6 +1241,7 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
         byte_to_unicode: byte_to_unicode,
         byte_to_token_id: byte_to_token_id,
         prefix_cache: IncrementalBPEPrefixCache.new(262_144u64),
+        chat_template: chat_template,
     }
     loaded.merge_eos_config_json(raw)
     .Ok(loaded)
@@ -2739,10 +2839,19 @@ pub struct TokenizerStreamDecoder {
 
 pub fn TokenizerStreamDecoder.for_tokenizer(tok: LoadedTokenizer) -> TokenizerStreamDecoder {
     let use_bl = tok.decoder == .ByteLevel && !tok.clean_up_tokenization_spaces
+    let is_monotonic = !tok.clean_up_tokenization_spaces && match tok.decoder {
+        .Metaspace { .. } | .Plain => true,
+        _ => false,
+    }
+    let pd = if is_monotonic {
+        PrefixDiffStreamingDetokenizer.monotonic()
+    } else {
+        PrefixDiffStreamingDetokenizer.new()
+    }
     TokenizerStreamDecoder {
         use_byte_level: use_bl,
         byte_state: IncrementalByteLevelState.new(),
-        prefix_diff: PrefixDiffStreamingDetokenizer.new(),
+        prefix_diff: pd,
         raw_accum: Vec.with_capacity(128u64),
         last_skip_special: true,
     }

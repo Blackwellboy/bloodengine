@@ -130,7 +130,7 @@ kernel void be_m_df2_conv1_add_rms(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
         float tot = simd_sum((lane < 8u) ? sm[lane] : 0.0f);
-        if (lane == 0u) sm[0] = rsqrt(tot / float(p.H) + p.eps);
+        if (lane == 0u) sm[0] = metal::precise::rsqrt(tot / float(p.H) + p.eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv_h = sm[0];
@@ -307,7 +307,7 @@ kernel void be_m_df2_noncausal_attn(
 /* Zero-Barrier 0-B TG SRAM Unpack-Once 128-Bit Row-Indexed Active-Vocab Draft LM-Head (4 SGs/TG, M <= 16!) */
 struct Df2IdxLmP { uint M; uint num_active; uint K; uint bits; uint gs; uint wpr; float out_mult; float softcap; uint col_off; uint col_stride; };
 
-/* Wave 8B: Contiguous Q4/g64 Proposal-Only Active-Vocab Head via Pure-FP32 simdgroup_float8x8 (BM=8, BN=32, BK=32, ~0.24 ms!) */
+/* Wave 8B: Contiguous Q4/g64 Proposal-Only Active-Vocab Head via Pure-FP32 simdgroup_float8x8 (BM=8, BN=32, BK=32, 0 BC GOLD!) */
 kernel void be_m_df2_q4_sg32_lm(
     device const uint *w [[buffer(0)]],
     device const uint16_t *s [[buffer(1)]],
@@ -320,7 +320,7 @@ kernel void be_m_df2_q4_sg32_lm(
     uint sg [[simdgroup_index_in_threadgroup]])
 {
     threadgroup float sX[8 * 32];
-    threadgroup float sW[32 * 32];
+    threadgroup float sW[32 * 36]; /* Stride 36 (+4 pad): 0 bank conflicts on transposed simdgroup_load, 5,632 B total TG! */
     uint n0 = tgid.x * 32u, m0 = tgid.y * 8u;
     if (n0 >= p.num_active || m0 >= p.M) return;
     uint mc = min(8u, p.M - m0), gpr = p.K / p.gs;
@@ -334,7 +334,7 @@ kernel void be_m_df2_q4_sg32_lm(
         }
         {
             uint lr = tid >> 1u, h16 = tid & 1u, gr = n0 + lr;
-            threadgroup float4 *dw = (threadgroup float4 *)(sW + lr * 32u + h16 * 16u);
+            threadgroup float4 *dw = (threadgroup float4 *)(sW + lr * 36u + h16 * 16u);
             if (gr < p.num_active) {
                 uint g16 = (k0 >> 4u) + h16, g = (g16 << 4u) / p.gs;
                 float sc = df2_bf16(s[ulong(gr) * gpr + g]), bi = df2_bf16(b[ulong(gr) * gpr + g]);
@@ -351,8 +351,8 @@ kernel void be_m_df2_q4_sg32_lm(
         for (uint ks = 0u; ks < 32u; ks += 8u) {
             simdgroup_float8x8 ma, mb0, mb1;
             simdgroup_load(ma, sX + ks, 32u);
-            simdgroup_load(mb0, sW + (sg * 16u) * 32u + ks, 32u, ulong2(0), true);
-            simdgroup_load(mb1, sW + (sg * 16u + 8u) * 32u + ks, 32u, ulong2(0), true);
+            simdgroup_load(mb0, sW + (sg * 16u) * 36u + ks, 36u, ulong2(0), true);
+            simdgroup_load(mb1, sW + (sg * 16u + 8u) * 36u + ks, 36u, ulong2(0), true);
             simdgroup_multiply_accumulate(acc0, ma, mb0, acc0);
             simdgroup_multiply_accumulate(acc1, ma, mb1, acc1);
         }
@@ -535,14 +535,16 @@ kernel void be_m_df2_idx_lm_bf16(
 
 struct Df2TopKCandM { float val; int id; };
 struct Df2TopKP { uint depth; uint num_cols; uint has_ids; };
-/* Wave 8B.4: 2-Stage 32-Chunk Parallel Top-16 (224 TGs saturating all 40 M5 Max cores vs 7 TGs!) */
+/* Wave 8B.4 + 22C: 2-Stage 32-Chunk Parallel Top-16 (simd_shuffle_down, 4.16 KiB TG, 0 BC GOLD!) */
 kernel void be_m_df2_top16_part(
     device const float *logits [[buffer(0)]],
     device const int *row_ids [[buffer(1)]],
     device Df2TopKCandM *part_out [[buffer(2)]],
     constant Df2TopKP &p [[buffer(3)]],
     uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
 {
     uint chunk = tgid.x, row = tgid.y;
     if (chunk >= 32u || row >= p.depth) return;
@@ -554,35 +556,45 @@ kernel void be_m_df2_top16_part(
     for (uint i = lo + tid; i < hi; i += 256u) {
         float lv = lr[i];
         int gid = (p.has_ids != 0u) ? row_ids[i] : int(i);
-        if (lv > t0 || (lv == t0 && gid < i0)) { t1 = t0; i1 = i0; t0 = lv; i0 = gid; }
-        else if (lv > t1 || (lv == t1 && gid < i1)) { t1 = lv; i1 = gid; }
+        if (lv > t0 || (lv == t0 && (i0 < 0 || gid < i0))) { t1 = t0; i1 = i0; t0 = lv; i0 = gid; }
+        else if (lv > t1 || (lv == t1 && (i1 < 0 || gid < i1))) { t1 = lv; i1 = gid; }
     }
     threadgroup float c_val[512];
     threadgroup int   c_id[512];
-    threadgroup float s_val[256];
-    threadgroup int   s_pos[256];
+    threadgroup float sm_v[8];
+    threadgroup int   sm_p[8];
+    threadgroup int   sm_i[8];
     c_val[tid] = t0; c_id[tid] = i0;
     c_val[tid + 256u] = t1; c_id[tid + 256u] = i1;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     ulong out_base = (ulong(row) * 32u + chunk) * 16u;
     for (uint k = 0u; k < 16u; ++k) {
-        float bv = c_val[tid]; int bi = int(tid);
-        float bv2 = c_val[tid + 256u];
-        if (bv2 > bv || (bv2 == bv && c_id[tid + 256u] < c_id[tid])) { bv = bv2; bi = int(tid + 256u); }
-        s_val[tid] = bv; s_pos[tid] = bi;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint st = 128u; st > 0u; st >>= 1u) {
-            if (tid < st) {
-                float va = s_val[tid], vb = s_val[tid + st];
-                int pa = s_pos[tid], pb = s_pos[tid + st];
-                if (vb > va || (vb == va && c_id[pb] < c_id[pa])) { s_val[tid] = vb; s_pos[tid] = pb; }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        float bv = c_val[tid]; int bp = int(tid); int bid = c_id[tid];
+        float bv2 = c_val[tid + 256u]; int bid2 = c_id[tid + 256u];
+        if (bv2 > bv || (bv2 == bv && bid2 >= 0 && (bid < 0 || bid2 < bid))) { bv = bv2; bp = int(tid + 256u); bid = bid2; }
+        for (ushort st = 16; st >= 1; st >>= 1) {
+            float ov = simd_shuffle_down(bv, st);
+            int op = simd_shuffle_down(bp, st);
+            int oid = simd_shuffle_down(bid, st);
+            if (ov > bv || (ov == bv && oid >= 0 && (bid < 0 || oid < bid))) { bv = ov; bp = op; bid = oid; }
         }
-        if (tid == 0u) {
-            int pos = s_pos[0];
-            part_out[out_base + k] = Df2TopKCandM{ c_val[pos], c_id[pos] };
-            c_val[pos] = -1e30f;
+        if (lane == 0u) { sm_v[sg] = bv; sm_p[sg] = bp; sm_i[sg] = bid; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float gv = (lane < 8u) ? sm_v[lane] : -1e30f;
+            int gp = (lane < 8u) ? sm_p[lane] : 0;
+            int gid = (lane < 8u) ? sm_i[lane] : -1;
+            for (ushort st = 4; st >= 1; st >>= 1) {
+                float ov = simd_shuffle_down(gv, st);
+                int op = simd_shuffle_down(gp, st);
+                int oid = simd_shuffle_down(gid, st);
+                if (ov > gv || (ov == gv && oid >= 0 && (gid < 0 || oid < gid))) { gv = ov; gp = op; gid = oid; }
+            }
+            if (lane == 0u) {
+                part_out[out_base + k] = Df2TopKCandM{ gv, gid };
+                c_val[uint(gp)] = -1e30f;
+                c_id[uint(gp)] = -1;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -593,35 +605,47 @@ kernel void be_m_df2_top16_merge(
     device Df2TopKCandM *top16_out [[buffer(1)]],
     constant Df2TopKP &p [[buffer(2)]],
     uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
 {
     if (row >= p.depth) return;
     device const Df2TopKCandM *pr = part_in + ulong(row) * 512u;
     threadgroup float c_val[512];
     threadgroup int   c_id[512];
-    threadgroup float s_val[256];
-    threadgroup int   s_pos[256];
+    threadgroup float sm_v[8];
+    threadgroup int   sm_p[8];
+    threadgroup int   sm_i[8];
     c_val[tid] = pr[tid].val; c_id[tid] = pr[tid].id;
     c_val[tid + 256u] = pr[tid + 256u].val; c_id[tid + 256u] = pr[tid + 256u].id;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint k = 0u; k < 16u; ++k) {
-        float bv = c_val[tid]; int bi = int(tid);
-        float bv2 = c_val[tid + 256u];
-        if (bv2 > bv || (bv2 == bv && c_id[tid + 256u] < c_id[tid])) { bv = bv2; bi = int(tid + 256u); }
-        s_val[tid] = bv; s_pos[tid] = bi;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint st = 128u; st > 0u; st >>= 1u) {
-            if (tid < st) {
-                float va = s_val[tid], vb = s_val[tid + st];
-                int pa = s_pos[tid], pb = s_pos[tid + st];
-                if (vb > va || (vb == va && c_id[pb] < c_id[pa])) { s_val[tid] = vb; s_pos[tid] = pb; }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        float bv = c_val[tid]; int bp = int(tid); int bid = c_id[tid];
+        float bv2 = c_val[tid + 256u]; int bid2 = c_id[tid + 256u];
+        if (bv2 > bv || (bv2 == bv && bid2 >= 0 && (bid < 0 || bid2 < bid))) { bv = bv2; bp = int(tid + 256u); bid = bid2; }
+        for (ushort st = 16; st >= 1; st >>= 1) {
+            float ov = simd_shuffle_down(bv, st);
+            int op = simd_shuffle_down(bp, st);
+            int oid = simd_shuffle_down(bid, st);
+            if (ov > bv || (ov == bv && oid >= 0 && (bid < 0 || oid < bid))) { bv = ov; bp = op; bid = oid; }
         }
-        if (tid == 0u) {
-            int pos = s_pos[0];
-            top16_out[row * 16u + k] = Df2TopKCandM{ c_val[pos], c_id[pos] };
-            c_val[pos] = -1e30f;
+        if (lane == 0u) { sm_v[sg] = bv; sm_p[sg] = bp; sm_i[sg] = bid; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float gv = (lane < 8u) ? sm_v[lane] : -1e30f;
+            int gp = (lane < 8u) ? sm_p[lane] : 0;
+            int gid = (lane < 8u) ? sm_i[lane] : -1;
+            for (ushort st = 4; st >= 1; st >>= 1) {
+                float ov = simd_shuffle_down(gv, st);
+                int op = simd_shuffle_down(gp, st);
+                int oid = simd_shuffle_down(gid, st);
+                if (ov > gv || (ov == gv && oid >= 0 && (gid < 0 || oid < gid))) { gv = ov; gp = op; gid = oid; }
+            }
+            if (lane == 0u) {
+                top16_out[row * 16u + k] = Df2TopKCandM{ gv, gid };
+                c_val[uint(gp)] = -1e30f;
+                c_id[uint(gp)] = -1;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -633,7 +657,9 @@ kernel void be_m_df2_extract_top16(
     device Df2TopKCandM *top16_out [[buffer(2)]],
     constant Df2TopKP &p [[buffer(3)]],
     uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
 {
     if (row >= p.depth) return;
     device const float *lr = logits + ulong(row) * p.num_cols;
@@ -642,34 +668,45 @@ kernel void be_m_df2_extract_top16(
     for (uint i = tid; i < p.num_cols; i += 256u) {
         float lv = lr[i];
         int gid = (p.has_ids != 0u) ? row_ids[i] : int(i);
-        if (lv > t0) { t1 = t0; i1 = i0; t0 = lv; i0 = gid; }
-        else if (lv > t1) { t1 = lv; i1 = gid; }
+        if (lv > t0 || (lv == t0 && (i0 < 0 || gid < i0))) { t1 = t0; i1 = i0; t0 = lv; i0 = gid; }
+        else if (lv > t1 || (lv == t1 && (i1 < 0 || gid < i1))) { t1 = lv; i1 = gid; }
     }
     threadgroup float c_val[512];
     threadgroup int   c_id[512];
-    threadgroup float s_val[256];
-    threadgroup int   s_pos[256];
+    threadgroup float sm_v[8];
+    threadgroup int   sm_p[8];
+    threadgroup int   sm_i[8];
     c_val[tid] = t0; c_id[tid] = i0;
     c_val[tid + 256u] = t1; c_id[tid + 256u] = i1;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint k = 0u; k < 16u; ++k) {
-        float bv = c_val[tid]; int bi = int(tid);
-        if (c_val[tid + 256u] > bv) { bv = c_val[tid + 256u]; bi = int(tid + 256u); }
-        s_val[tid] = bv; s_pos[tid] = bi;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint st = 128u; st > 0u; st >>= 1u) {
-            if (tid < st) {
-                float va = s_val[tid], vb = s_val[tid + st];
-                int pa = s_pos[tid], pb = s_pos[tid + st];
-                if (vb > va || (vb == va && c_id[pb] < c_id[pa])) { s_val[tid] = vb; s_pos[tid] = pb; }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        float bv = c_val[tid]; int bp = int(tid); int bid = c_id[tid];
+        float bv2 = c_val[tid + 256u]; int bid2 = c_id[tid + 256u];
+        if (bv2 > bv || (bv2 == bv && bid2 >= 0 && (bid < 0 || bid2 < bid))) { bv = bv2; bp = int(tid + 256u); bid = bid2; }
+        for (ushort st = 16; st >= 1; st >>= 1) {
+            float ov = simd_shuffle_down(bv, st);
+            int op = simd_shuffle_down(bp, st);
+            int oid = simd_shuffle_down(bid, st);
+            if (ov > bv || (ov == bv && oid >= 0 && (bid < 0 || oid < bid))) { bv = ov; bp = op; bid = oid; }
         }
-        if (tid == 0u) {
-            int pos = s_pos[0];
-            top16_out[row * 16u + k] = Df2TopKCandM{ c_val[pos], c_id[pos] };
-            c_val[pos] = -1e30f;
+        if (lane == 0u) { sm_v[sg] = bv; sm_p[sg] = bp; sm_i[sg] = bid; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float gv = (lane < 8u) ? sm_v[lane] : -1e30f;
+            int gp = (lane < 8u) ? sm_p[lane] : 0;
+            int gid = (lane < 8u) ? sm_i[lane] : -1;
+            for (ushort st = 4; st >= 1; st >>= 1) {
+                float ov = simd_shuffle_down(gv, st);
+                int op = simd_shuffle_down(gp, st);
+                int oid = simd_shuffle_down(gid, st);
+                if (ov > gv || (ov == gv && oid >= 0 && (gid < 0 || oid < gid))) { gv = ov; gp = op; gid = oid; }
+            }
+            if (lane == 0u) {
+                top16_out[row * 16u + k] = Df2TopKCandM{ gv, gid };
+                c_val[uint(gp)] = -1e30f;
+                c_id[uint(gp)] = -1;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -1294,6 +1331,1408 @@ kernel void be_m_spec_sample_s2(
         }
     }
 }
+
+/* ============================================================================
+ * Wave 22C: GPU-Native Non-Greedy Exact Speculative Rejection Sampling (KL = 0,
+ *           0 Distribution Bias, Reusable Across ALL 6 SpecDec Lanes!)
+ *   - Deterministic Philox4x32-10 PRNG keyed by (seed, step_id, pos, channel)
+ *   - Identical temperature + top_k + min_p + top_p filtering on BOTH draft & target
+ *   - Certified Top-128 TG-SRAM fast path + exact uncertified full-vocab radix fallback
+ *   - Single command buffer: s1 -> s2 -> be_spec_exact_reject_sample (0 host stalls!)
+ *   - Exact 0-ULP greedy argmax limit at temperature <= 0
+ *   - GOLD occupancy (<= 3.6 KiB TG SRAM, 0 BC, 0 B alloca, MaxT = 1024)
+ * ============================================================================ */
+constant constexpr uint kBeSpecTopCap = 128u;
+constant constexpr uint kBeSpecPartHdr = 8u;
+constant constexpr uint kBeSpecPartWords = kBeSpecPartHdr + 2u * kBeSpecTopCap;
+
+struct BeSpecExactP {
+    uint  M;
+    uint  V;
+    uint  chunks;
+    uint  top_k;
+    float temperature;
+    float top_p;
+    float min_p;
+    uint  seed_lo;
+    uint  seed_hi;
+    uint  step_lo;
+    uint  step_hi;
+    uint  channel;
+    uint  K;
+    uint  has_draft_dist;
+    uint  pad0;
+    uint  pad1;
+};
+
+struct BeSpecRowDist {
+    uint  count;
+    uint  certified;
+    float gmax;
+    float total_w;
+    uint  cut_key;
+    uint  tie_keep;
+    float renorm_inv;
+    int   sampled_id;
+    int   ids[128];
+    float probs[128];
+};
+
+__attribute__((always_inline)) inline uint be_spec_float_key(float f) {
+    uint u = (f == 0.0f) ? 0u : as_type<uint>(f);
+    return ((u & 0x80000000u) != 0u) ? (~u) : (u | 0x80000000u);
+}
+
+__attribute__((always_inline)) inline bool be_spec_better(float a, uint ai, float b, uint bi) {
+    if (ai == 0xFFFFFFFFu) return false;
+    if (bi == 0xFFFFFFFFu) return true;
+    uint ka = be_spec_float_key(a), kb = be_spec_float_key(b);
+    return (ka > kb) || (ka == kb && ai < bi);
+}
+
+__attribute__((always_inline)) inline uint4 be_spec_philox4x32(uint4 c, uint2 k) {
+    #pragma clang loop unroll(full)
+    for (int r = 0; r < 10; ++r) {
+        uint hi0 = mulhi(0xD2511F53u, c.x), lo0 = 0xD2511F53u * c.x;
+        uint hi1 = mulhi(0xCD9E8D57u, c.z), lo1 = 0xCD9E8D57u * c.z;
+        c = uint4(hi1 ^ c.y ^ k.x, lo1, hi0 ^ c.w ^ k.y, lo0);
+        k += uint2(0x9E3779B9u, 0xBB67AE85u);
+    }
+    return c;
+}
+
+__attribute__((always_inline)) inline float be_spec_u01(uint r) {
+    /* Strictly in (0, 1) with exact 24-bit uniform float32 mantissa */
+    return (float(r >> 8u) + 0.5f) * 5.9604644775390625e-8f;
+}
+
+__attribute__((always_inline)) inline float be_spec_tg256_sum(
+    float v, threadgroup float *sh, ushort lane, ushort sg)
+{
+    v = simd_sum(v);
+    if (lane == 0u) sh[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float res = simd_sum((lane < 8u) ? sh[lane] : 0.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+
+__attribute__((always_inline)) inline float be_spec_tg256_max(
+    float v, threadgroup float *sh, ushort lane, ushort sg)
+{
+    v = simd_max(v);
+    if (lane == 0u) sh[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float res = simd_max((lane < 8u) ? sh[lane] : -INFINITY);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+
+__attribute__((always_inline)) inline uint be_spec_tg256_sum_u(
+    uint v, threadgroup uint *sh, ushort lane, ushort sg)
+{
+    v = simd_sum(v);
+    if (lane == 0u) sh[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint res = simd_sum((lane < 8u) ? sh[lane] : 0u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+
+__attribute__((always_inline)) inline uint be_spec_tg256_rank(
+    bool flag, thread uint &total, threadgroup uint *sh, ushort lane, ushort sg)
+{
+    uint t = flag ? 1u : 0u;
+    uint incl = simd_prefix_inclusive_sum(t);
+    if (lane == 31u) sh[sg] = incl;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint gc = (lane < 8u) ? sh[lane] : 0u;
+    uint before = simd_prefix_exclusive_sum(gc);
+    total = simd_sum(gc);
+    uint rank = simd_broadcast(before, sg) + incl - t;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return rank;
+}
+
+__attribute__((always_inline)) inline int be_spec_tg256_argmax(
+    float v, int id, thread float &out_v,
+    threadgroup float *sh_f, threadgroup int *sh_i, ushort lane, ushort sg)
+{
+    #define BE_SPEC_AM(OFF, V, I) { \
+        float ov = simd_shuffle_down(V, ushort(OFF)); \
+        int oi = simd_shuffle_down(I, ushort(OFF)); \
+        if (oi >= 0 && ((I) < 0 || ov > (V) || (ov == (V) && oi < (I)))) { (V) = ov; (I) = oi; } \
+    }
+    BE_SPEC_AM(16, v, id); BE_SPEC_AM(8, v, id); BE_SPEC_AM(4, v, id); BE_SPEC_AM(2, v, id); BE_SPEC_AM(1, v, id);
+    if (lane == 0u) { sh_f[sg] = v; sh_i[sg] = id; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float bv = (lane < 8u) ? sh_f[lane] : -INFINITY;
+    int bi = (lane < 8u) ? sh_i[lane] : -1;
+    BE_SPEC_AM(4, bv, bi); BE_SPEC_AM(2, bv, bi); BE_SPEC_AM(1, bv, bi);
+    #undef BE_SPEC_AM
+    out_v = simd_broadcast(bv, 0);
+    int res = simd_broadcast(bi, 0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return res;
+}
+
+template <uint WIDTH, uint STRIDE>
+__attribute__((always_inline)) inline void be_spec_bitonic_simd(
+    thread float &sv, thread uint &si, ushort tid)
+{
+    float ov = simd_shuffle_xor(sv, ushort(STRIDE));
+    uint oi = simd_shuffle_xor(si, ushort(STRIDE));
+    bool want_first = ((uint(tid) & WIDTH) == 0u) == ((uint(tid) & STRIDE) == 0u);
+    bool other_better = be_spec_better(ov, oi, sv, si);
+    bool self_better  = be_spec_better(sv, si, ov, oi);
+    if (want_first ? other_better : self_better) { sv = ov; si = oi; }
+}
+
+template <uint WIDTH, uint STRIDE>
+__attribute__((always_inline)) inline void be_spec_bitonic_tg(
+    threadgroup float *tg_s, threadgroup uint *tg_i,
+    thread float &sv, thread uint &si, ushort tid)
+{
+    tg_s[tid] = sv;
+    tg_i[tid] = si;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint partner = uint(tid) ^ STRIDE; /* (partner & 31) == lane for STRIDE >= 32 -> 0 BC! */
+    float ov = tg_s[partner];
+    uint oi = tg_i[partner];
+    bool want_first = ((uint(tid) & WIDTH) == 0u) == ((uint(tid) & STRIDE) == 0u);
+    bool other_better = be_spec_better(ov, oi, sv, si);
+    bool self_better  = be_spec_better(sv, si, ov, oi);
+    if (want_first ? other_better : self_better) { sv = ov; si = oi; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+__attribute__((always_inline)) inline void be_spec_bitonic256_desc(
+    threadgroup float *tg_s, threadgroup uint *tg_i, ushort tid)
+{
+    float sv = tg_s[tid];
+    uint si = tg_i[tid];
+    be_spec_bitonic_simd<2u, 1u>(sv, si, tid);
+    be_spec_bitonic_simd<4u, 2u>(sv, si, tid);  be_spec_bitonic_simd<4u, 1u>(sv, si, tid);
+    be_spec_bitonic_simd<8u, 4u>(sv, si, tid);  be_spec_bitonic_simd<8u, 2u>(sv, si, tid);  be_spec_bitonic_simd<8u, 1u>(sv, si, tid);
+    be_spec_bitonic_simd<16u, 8u>(sv, si, tid); be_spec_bitonic_simd<16u, 4u>(sv, si, tid); be_spec_bitonic_simd<16u, 2u>(sv, si, tid); be_spec_bitonic_simd<16u, 1u>(sv, si, tid);
+    be_spec_bitonic_simd<32u, 16u>(sv, si, tid); be_spec_bitonic_simd<32u, 8u>(sv, si, tid); be_spec_bitonic_simd<32u, 4u>(sv, si, tid); be_spec_bitonic_simd<32u, 2u>(sv, si, tid); be_spec_bitonic_simd<32u, 1u>(sv, si, tid);
+    be_spec_bitonic_tg<64u, 32u>(tg_s, tg_i, sv, si, tid);
+    be_spec_bitonic_simd<64u, 16u>(sv, si, tid); be_spec_bitonic_simd<64u, 8u>(sv, si, tid); be_spec_bitonic_simd<64u, 4u>(sv, si, tid); be_spec_bitonic_simd<64u, 2u>(sv, si, tid); be_spec_bitonic_simd<64u, 1u>(sv, si, tid);
+    be_spec_bitonic_tg<128u, 64u>(tg_s, tg_i, sv, si, tid);
+    be_spec_bitonic_tg<128u, 32u>(tg_s, tg_i, sv, si, tid);
+    be_spec_bitonic_simd<128u, 16u>(sv, si, tid); be_spec_bitonic_simd<128u, 8u>(sv, si, tid); be_spec_bitonic_simd<128u, 4u>(sv, si, tid); be_spec_bitonic_simd<128u, 2u>(sv, si, tid); be_spec_bitonic_simd<128u, 1u>(sv, si, tid);
+    be_spec_bitonic_tg<256u, 128u>(tg_s, tg_i, sv, si, tid);
+    be_spec_bitonic_tg<256u, 64u>(tg_s, tg_i, sv, si, tid);
+    be_spec_bitonic_tg<256u, 32u>(tg_s, tg_i, sv, si, tid);
+    be_spec_bitonic_simd<256u, 16u>(sv, si, tid); be_spec_bitonic_simd<256u, 8u>(sv, si, tid); be_spec_bitonic_simd<256u, 4u>(sv, si, tid); be_spec_bitonic_simd<256u, 2u>(sv, si, tid); be_spec_bitonic_simd<256u, 1u>(sv, si, tid);
+    tg_s[tid] = sv;
+    tg_i[tid] = si;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+/* Stage 1: Chunked Exact Top-128 + Full-Vocab Softmax Summary (Grid (chunks, M, 1) x 256, 2.4 KiB TG, GOLD!) */
+kernel void be_spec_residual_sample_s1(
+    device const float *logits [[buffer(0)]],
+    device uint *partial [[buffer(1)]],
+    constant BeSpecExactP &p [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    uint chunk = tgid.x, row = tgid.y;
+    if (chunk >= p.chunks || row >= p.M) return;
+
+    threadgroup float tg_s[256];
+    threadgroup uint  tg_i[256];
+    threadgroup float sh_f[8];
+    threadgroup uint  sh_u[8];
+    threadgroup int   sh_i[8];
+
+    uint chunk_len = (p.V + p.chunks - 1u) / p.chunks;
+    uint lo = min(chunk * chunk_len, p.V);
+    uint hi = min(lo + chunk_len, p.V);
+    device const float *lr = logits + ulong(row) * p.V;
+    float inv_t = (p.temperature > 0.0f) ? (1.0f / p.temperature) : 1.0f;
+
+    tg_s[tid] = -INFINITY;
+    tg_i[tid] = 0xFFFFFFFFu;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint finite = 0u;
+    uint bad_f = 0u;
+    float best_s = -INFINITY;
+    int best_id = -1;
+    float m_t = -INFINITY;
+    float sum_t = 0.0f;
+    float thresh_s = -INFINITY;
+    uint thresh_i = 0xFFFFFFFFu;
+    float dropped_max = -INFINITY;
+
+    for (uint base = lo; base < hi; base += 256u) {
+        uint v = base + uint(tid);
+        float s = -INFINITY;
+        if (v < hi) {
+            float raw = lr[v];
+            if (isnan(raw) || raw == INFINITY) { bad_f = 1u; s = -INFINITY; }
+            else s = raw;
+        }
+        bool valid = (v < hi) && (s != -INFINITY);
+        if (valid) {
+            finite++;
+            if (best_id < 0 || s > best_s || (s == best_s && int(v) < best_id)) { best_s = s; best_id = int(v); }
+            if (p.temperature > 0.0f) {
+                if (m_t == -INFINITY) { m_t = s; sum_t = 1.0f; }
+                else if (s > m_t) { sum_t = sum_t * metal::precise::exp((m_t - s) * inv_t) + 1.0f; m_t = s; }
+                else { sum_t += metal::precise::exp((s - m_t) * inv_t); }
+            }
+        }
+        bool beat = valid && be_spec_better(s, v, thresh_s, thresh_i);
+        if (valid && !beat) dropped_max = max(dropped_max, s);
+
+        /* Conflict-free 2-half streaming merge: every TG write uses tid or (128+tid) -> 0 BC! */
+        uint beat_lo = (tid < kBeSpecTopCap && beat) ? 1u : 0u;
+        uint beat_hi = (tid >= kBeSpecTopCap && beat) ? 1u : 0u;
+        uint any_lo = be_spec_tg256_sum_u(beat_lo, sh_u, lane, sg);
+        if (any_lo != 0u) {
+            if (tid < kBeSpecTopCap) {
+                tg_s[kBeSpecTopCap + tid] = beat ? s : -INFINITY;
+                tg_i[kBeSpecTopCap + tid] = beat ? v : 0xFFFFFFFFu;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            be_spec_bitonic256_desc(tg_s, tg_i, tid);
+            if (tid == 0u && tg_i[kBeSpecTopCap] != 0xFFFFFFFFu) dropped_max = max(dropped_max, tg_s[kBeSpecTopCap]);
+            thresh_s = tg_s[kBeSpecTopCap - 1u];
+            thresh_i = tg_i[kBeSpecTopCap - 1u];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        uint any_hi = be_spec_tg256_sum_u(beat_hi, sh_u, lane, sg);
+        if (any_hi != 0u) {
+            if (tid >= kBeSpecTopCap) {
+                tg_s[tid] = beat ? s : -INFINITY;
+                tg_i[tid] = beat ? v : 0xFFFFFFFFu;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            be_spec_bitonic256_desc(tg_s, tg_i, tid);
+            if (tid == 0u && tg_i[kBeSpecTopCap] != 0xFFFFFFFFu) dropped_max = max(dropped_max, tg_s[kBeSpecTopCap]);
+            thresh_s = tg_s[kBeSpecTopCap - 1u];
+            thresh_i = tg_i[kBeSpecTopCap - 1u];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    uint any_bad = be_spec_tg256_sum_u(bad_f, sh_u, lane, sg);
+    uint tot_fin = be_spec_tg256_sum_u(finite, sh_u, lane, sg);
+    float chunk_top = -INFINITY;
+    int chunk_am = be_spec_tg256_argmax(best_s, best_id, chunk_top, sh_f, sh_i, lane, sg);
+    float w_t = (p.temperature > 0.0f && m_t != -INFINITY && tot_fin != 0u)
+        ? (sum_t * metal::precise::exp((m_t - chunk_top) * inv_t)) : 0.0f;
+    float chunk_mass = be_spec_tg256_sum(w_t, sh_f, lane, sg);
+    float chunk_drop = be_spec_tg256_max(dropped_max, sh_f, lane, sg);
+    uint written = min(tot_fin, kBeSpecTopCap);
+
+    device uint *dst = partial + (ulong(row) * p.chunks + chunk) * kBeSpecPartWords;
+    if (tid == 0u) {
+        dst[0] = (any_bad != 0u) ? 1u : 0u;
+        dst[1] = tot_fin;
+        dst[2] = as_type<uint>(chunk_top);
+        dst[3] = uint(chunk_am);
+        dst[4] = as_type<uint>(chunk_mass);
+        dst[5] = as_type<uint>(chunk_drop);
+        dst[6] = written;
+        dst[7] = 0u;
+    }
+    if (tid < kBeSpecTopCap) {
+        dst[kBeSpecPartHdr + 2u * uint(tid)]      = as_type<uint>(tg_s[tid]);
+        dst[kBeSpecPartHdr + 2u * uint(tid) + 1u] = tg_i[tid];
+    }
+}
+
+/* Stage 2: Merge Chunk Top-128 -> Exact Filtered Distribution (Certified Top-128 OR Exact Full-Vocab Radix!)
+ * Grid (M, 1, 1) x 256, 3.3 KiB TG SRAM, 0 BC, 0 B alloca, GOLD! */
+kernel void be_spec_residual_sample_s2(
+    device const float *logits [[buffer(0)]],
+    device const uint *partial [[buffer(1)]],
+    device BeSpecRowDist *out_dist [[buffer(2)]],
+    device int *out_sampled [[buffer(3)]],
+    constant BeSpecExactP &p [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    if (row >= p.M) return;
+
+    threadgroup float tg_s[256];
+    threadgroup uint  tg_i[256];
+    threadgroup float s_w[128];
+    threadgroup float sh_f[8];
+    threadgroup uint  sh_u[8];
+    threadgroup int   sh_i[8];
+    threadgroup float s_bin[8][17]; /* Odd stride 17 -> 0 BC! */
+
+    device const float *lr = logits + ulong(row) * p.V;
+    tg_s[tid] = -INFINITY;
+    tg_i[tid] = 0xFFFFFFFFu;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint finite = 0u;
+    float best_s = -INFINITY;
+    int best_id = -1;
+    float extra_max_t = -INFINITY;
+    for (uint c = uint(tid); c < p.chunks; c += 256u) {
+        device const uint *src = partial + (ulong(row) * p.chunks + c) * kBeSpecPartWords;
+        uint fc = src[1];
+        finite += fc;
+        if (fc != 0u) {
+            float cs = as_type<float>(src[2]);
+            int ci = int(src[3]);
+            if (best_id < 0 || cs > best_s || (cs == best_s && ci < best_id)) { best_s = cs; best_id = ci; }
+            extra_max_t = max(extra_max_t, as_type<float>(src[5]));
+        }
+    }
+    finite = be_spec_tg256_sum_u(finite, sh_u, lane, sg);
+    float gmax = -INFINITY;
+    int argmax_id = be_spec_tg256_argmax(best_s, best_id, gmax, sh_f, sh_i, lane, sg);
+    float extra_max = be_spec_tg256_max(extra_max_t, sh_f, lane, sg);
+
+    /* Greedy limit (temperature <= 0) or empty finite vocab -> exact 0-ULP argmax! */
+    if (p.temperature <= 0.0f || finite == 0u || argmax_id < 0) {
+        if (tid == 0u) {
+            int ans = (argmax_id >= 0) ? argmax_id : 0;
+            out_dist[row].count = 1u;
+            out_dist[row].certified = 1u;
+            out_dist[row].gmax = gmax;
+            out_dist[row].total_w = 1.0f;
+            out_dist[row].cut_key = 0u;
+            out_dist[row].tie_keep = 0u;
+            out_dist[row].renorm_inv = 1.0f;
+            out_dist[row].sampled_id = ans;
+            out_dist[row].ids[0] = ans;
+            out_dist[row].probs[0] = 1.0f;
+            out_sampled[row] = ans;
+        }
+        return;
+    }
+
+    float inv_t = 1.0f / p.temperature;
+    float total_w = 0.0f;
+    for (uint c = uint(tid); c < p.chunks; c += 256u) {
+        device const uint *src = partial + (ulong(row) * p.chunks + c) * kBeSpecPartWords;
+        if (src[1] != 0u) {
+            float cs = as_type<float>(src[2]);
+            float cm = as_type<float>(src[4]);
+            total_w += cm * metal::precise::exp((cs - gmax) * inv_t);
+        }
+    }
+    total_w = be_spec_tg256_sum(total_w, sh_f, lane, sg);
+
+    /* Merge per-chunk Top-128 lists into global Top-128 */
+    bool have_first = false;
+    for (uint c = 0u; c < p.chunks; ++c) {
+        device const uint *src = partial + (ulong(row) * p.chunks + c) * kBeSpecPartWords;
+        uint cnt = src[6];
+        if (cnt == 0u) continue;
+        float c_max = as_type<float>(src[2]);
+        if (!have_first) {
+            if (tid < kBeSpecTopCap) {
+                if (tid < cnt) {
+                    tg_s[tid] = as_type<float>(src[kBeSpecPartHdr + 2u * uint(tid)]);
+                    tg_i[tid] = src[kBeSpecPartHdr + 2u * uint(tid) + 1u];
+                } else {
+                    tg_s[tid] = -INFINITY; tg_i[tid] = 0xFFFFFFFFu;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            have_first = true;
+            continue;
+        }
+        if (tg_i[kBeSpecTopCap - 1u] != 0xFFFFFFFFu &&
+            be_spec_float_key(c_max) < be_spec_float_key(tg_s[kBeSpecTopCap - 1u])) {
+            extra_max = max(extra_max, c_max);
+            continue;
+        }
+        if (tid < kBeSpecTopCap) {
+            if (tid < cnt) {
+                tg_s[kBeSpecTopCap + tid] = as_type<float>(src[kBeSpecPartHdr + 2u * uint(tid)]);
+                tg_i[kBeSpecTopCap + tid] = src[kBeSpecPartHdr + 2u * uint(tid) + 1u];
+            } else {
+                tg_s[kBeSpecTopCap + tid] = -INFINITY; tg_i[kBeSpecTopCap + tid] = 0xFFFFFFFFu;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        be_spec_bitonic256_desc(tg_s, tg_i, tid);
+        if (tg_i[kBeSpecTopCap] != 0xFFFFFFFFu) extra_max = max(extra_max, tg_s[kBeSpecTopCap]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint k_cnt = min(finite, kBeSpecTopCap);
+    float w_loc = (tid < k_cnt) ? metal::precise::exp((tg_s[tid] - gmax) * inv_t) : 0.0f;
+    bool pass_minp = (tid == 0u) || (p.min_p <= 0.0f) || (w_loc >= p.min_p);
+    float w128_mp = be_spec_tg256_sum((tid < k_cnt && pass_minp) ? w_loc : 0.0f, sh_f, lane, sg);
+    bool topk_fits = (p.top_k > 0u && p.top_k <= kBeSpecTopCap);
+    bool minp_cuts_tail = (p.min_p > 0.0f) &&
+        (extra_max == -INFINITY || metal::precise::exp((extra_max - gmax) * inv_t) < p.min_p);
+    bool no_tie = (finite <= kBeSpecTopCap) || (extra_max == -INFINITY) ||
+                  (be_spec_float_key(tg_s[kBeSpecTopCap - 1u]) > be_spec_float_key(extra_max));
+    bool topp_fits = (p.top_k == 0u) && (p.top_p > 0.0f && p.top_p < 1.0f) && no_tie &&
+                     (w128_mp >= (p.top_p + 1e-5f) * total_w);
+    bool certified = (finite <= kBeSpecTopCap) || topk_fits || minp_cuts_tail || topp_fits;
+
+    uint4 rnd = be_spec_philox4x32(
+        uint4(row, p.channel, p.step_lo, p.step_hi),
+        uint2(p.seed_lo, p.seed_hi));
+    float u_draw = be_spec_u01(rnd.x);
+
+    if (certified) {
+        if (tid < kBeSpecTopCap) {
+            uint lim = (p.top_k > 0u) ? min(p.top_k, k_cnt) : k_cnt;
+            s_w[tid] = (tid < lim && pass_minp) ? w_loc : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint lim = (p.top_k > 0u) ? min(p.top_k, k_cnt) : k_cnt;
+            float z_mp = 0.0f;
+            for (uint i = 0u; i < lim; ++i) z_mp += s_w[i];
+            uint keep = lim;
+            float z_fin = z_mp;
+            if (p.top_p > 0.0f && p.top_p < 1.0f && z_mp > 0.0f) {
+                float target_m = p.top_p * z_mp;
+                float cum = 0.0f;
+                keep = 0u;
+                for (uint i = 0u; i < lim; ++i) {
+                    if (s_w[i] <= 0.0f) continue;
+                    cum += s_w[i];
+                    keep = i + 1u;
+                    if (cum >= target_m) break;
+                }
+                if (keep == 0u) keep = 1u;
+                z_fin = 0.0f;
+                for (uint i = 0u; i < keep; ++i) z_fin += s_w[i];
+            }
+            if (z_fin <= 0.0f) { s_w[0] = 1.0f; keep = 1u; z_fin = 1.0f; }
+            float inv_z = 1.0f / z_fin;
+            uint out_n = 0u;
+            int chosen = int(tg_i[0]);
+            float cdf = 0.0f;
+            bool picked = false;
+            for (uint i = 0u; i < keep; ++i) {
+                if (s_w[i] <= 0.0f || tg_i[i] == 0xFFFFFFFFu) continue;
+                float pr = s_w[i] * inv_z;
+                out_dist[row].ids[out_n] = int(tg_i[i]);
+                out_dist[row].probs[out_n] = pr;
+                cdf += pr;
+                if (!picked && u_draw <= cdf) { chosen = int(tg_i[i]); picked = true; }
+                out_n++;
+            }
+            if (out_n == 0u) {
+                out_dist[row].ids[0] = argmax_id;
+                out_dist[row].probs[0] = 1.0f;
+                out_n = 1u;
+                chosen = argmax_id;
+            }
+            out_dist[row].count = out_n;
+            out_dist[row].certified = 1u;
+            out_dist[row].gmax = gmax;
+            out_dist[row].total_w = total_w;
+            out_dist[row].cut_key = 0u;
+            out_dist[row].tie_keep = 0u;
+            out_dist[row].renorm_inv = inv_z;
+            out_dist[row].sampled_id = chosen;
+            out_sampled[row] = chosen;
+        }
+        return;
+    }
+
+    /* Exact Uncertified Full-Vocab Radix Path (top_k > 128 or flat distribution > 128 nucleus) */
+    uint cut_key = 0u;
+    uint tie_keep = 0xFFFFFFFFu;
+
+    /* Step A: Exact Top-K descending 4-bit radix select when top_k > 128 */
+    if (p.top_k > 0u && p.top_k < finite) {
+        uint pref = 0u, mask = 0u, need = p.top_k;
+        for (int shift = 28; shift >= 0; shift -= 4) {
+            if (lane < 16u) s_bin[sg][lane] = 0.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint c0=0u,c1=0u,c2=0u,c3=0u,c4=0u,c5=0u,c6=0u,c7=0u;
+            uint c8=0u,c9=0u,c10=0u,c11=0u,c12=0u,c13=0u,c14=0u,c15=0u;
+            for (uint v = uint(tid); v < p.V; v += 256u) {
+                float s = lr[v];
+                if (!isfinite(s)) continue;
+                uint ky = be_spec_float_key(s);
+                if ((ky & mask) == pref) {
+                    uint d = (ky >> shift) & 15u;
+                    if (d==0u) c0++; else if (d==1u) c1++; else if (d==2u) c2++; else if (d==3u) c3++;
+                    else if (d==4u) c4++; else if (d==5u) c5++; else if (d==6u) c6++; else if (d==7u) c7++;
+                    else if (d==8u) c8++; else if (d==9u) c9++; else if (d==10u) c10++; else if (d==11u) c11++;
+                    else if (d==12u) c12++; else if (d==13u) c13++; else if (d==14u) c14++; else c15++;
+                }
+            }
+            uint s0=simd_sum(c0),s1=simd_sum(c1),s2=simd_sum(c2),s3=simd_sum(c3);
+            uint s4=simd_sum(c4),s5=simd_sum(c5),s6=simd_sum(c6),s7=simd_sum(c7);
+            uint s8=simd_sum(c8),s9=simd_sum(c9),s10=simd_sum(c10),s11=simd_sum(c11);
+            uint s12=simd_sum(c12),s13=simd_sum(c13),s14=simd_sum(c14),s15=simd_sum(c15);
+            if (lane == 0u) {
+                s_bin[sg][0]=float(s0); s_bin[sg][1]=float(s1); s_bin[sg][2]=float(s2); s_bin[sg][3]=float(s3);
+                s_bin[sg][4]=float(s4); s_bin[sg][5]=float(s5); s_bin[sg][6]=float(s6); s_bin[sg][7]=float(s7);
+                s_bin[sg][8]=float(s8); s_bin[sg][9]=float(s9); s_bin[sg][10]=float(s10); s_bin[sg][11]=float(s11);
+                s_bin[sg][12]=float(s12); s_bin[sg][13]=float(s13); s_bin[sg][14]=float(s14); s_bin[sg][15]=float(s15);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                uint acc = 0u, pick_d = 0u, pick_n = need;
+                for (int d = 15; d >= 0; --d) {
+                    uint tot_d = 0u;
+                    for (uint g = 0u; g < 8u; ++g) tot_d += uint(s_bin[g][uint(d)]);
+                    if (acc + tot_d >= need || d == 0) { pick_d = uint(d); pick_n = need - acc; break; }
+                    acc += tot_d;
+                }
+                sh_u[0] = pick_d; sh_u[1] = pick_n;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            pref |= sh_u[0] << shift;
+            mask |= 15u << shift;
+            need = sh_u[1];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        cut_key = pref;
+        tie_keep = need;
+    }
+
+    /* Step B: Exact Z after top_k + min_p */
+    float z_mp = 0.0f;
+    uint seen_tie = 0u;
+    for (uint base = 0u; base < p.V; base += 256u) {
+        uint v = base + uint(tid);
+        float s = (v < p.V) ? lr[v] : -INFINITY;
+        bool fin = (v < p.V) && isfinite(s);
+        uint ky = fin ? be_spec_float_key(s) : 0u;
+        bool is_tie = fin && (ky == cut_key);
+        uint tc = 0u;
+        uint tr = seen_tie + be_spec_tg256_rank(is_tie, tc, sh_u, lane, sg);
+        seen_tie += tc;
+        bool live = fin && ((ky > cut_key) || (is_tie && tr < tie_keep));
+        if (live) {
+            float w = metal::precise::exp((s - gmax) * inv_t);
+            if (p.min_p <= 0.0f || w >= p.min_p || int(v) == argmax_id) z_mp += w;
+        }
+    }
+    z_mp = be_spec_tg256_sum(z_mp, sh_f, lane, sg);
+
+    /* Step C: Exact Top-P descending 4-bit radix cumulative mass search */
+    if (p.top_p > 0.0f && p.top_p < 1.0f && z_mp > 0.0f) {
+        float target_m = p.top_p * z_mp;
+        uint pref = 0u, mask = 0u;
+        float acc_m = 0.0f;
+        for (int shift = 28; shift >= 0; shift -= 4) {
+            float b0=0.0f,b1=0.0f,b2=0.0f,b3=0.0f,b4=0.0f,b5=0.0f,b6=0.0f,b7=0.0f;
+            float b8=0.0f,b9=0.0f,b10=0.0f,b11=0.0f,b12=0.0f,b13=0.0f,b14=0.0f,b15=0.0f;
+            uint st_tie = 0u;
+            for (uint base = 0u; base < p.V; base += 256u) {
+                uint v = base + uint(tid);
+                float s = (v < p.V) ? lr[v] : -INFINITY;
+                bool fin = (v < p.V) && isfinite(s);
+                uint ky = fin ? be_spec_float_key(s) : 0u;
+                bool is_tie = fin && (ky == cut_key);
+                uint tc = 0u;
+                uint tr = st_tie + be_spec_tg256_rank(is_tie, tc, sh_u, lane, sg);
+                st_tie += tc;
+                bool live = fin && ((ky > cut_key) || (is_tie && tr < tie_keep));
+                if (live && (ky & mask) == pref) {
+                    float w = metal::precise::exp((s - gmax) * inv_t);
+                    if (p.min_p <= 0.0f || w >= p.min_p || int(v) == argmax_id) {
+                        uint d = (ky >> shift) & 15u;
+                        if (d==0u) b0+=w; else if (d==1u) b1+=w; else if (d==2u) b2+=w; else if (d==3u) b3+=w;
+                        else if (d==4u) b4+=w; else if (d==5u) b5+=w; else if (d==6u) b6+=w; else if (d==7u) b7+=w;
+                        else if (d==8u) b8+=w; else if (d==9u) b9+=w; else if (d==10u) b10+=w; else if (d==11u) b11+=w;
+                        else if (d==12u) b12+=w; else if (d==13u) b13+=w; else if (d==14u) b14+=w; else b15+=w;
+                    }
+                }
+            }
+            float r0=simd_sum(b0),r1=simd_sum(b1),r2=simd_sum(b2),r3=simd_sum(b3);
+            float r4=simd_sum(b4),r5=simd_sum(b5),r6=simd_sum(b6),r7=simd_sum(b7);
+            float r8=simd_sum(b8),r9=simd_sum(b9),r10=simd_sum(b10),r11=simd_sum(b11);
+            float r12=simd_sum(b12),r13=simd_sum(b13),r14=simd_sum(b14),r15=simd_sum(b15);
+            if (lane == 0u) {
+                s_bin[sg][0]=r0; s_bin[sg][1]=r1; s_bin[sg][2]=r2; s_bin[sg][3]=r3;
+                s_bin[sg][4]=r4; s_bin[sg][5]=r5; s_bin[sg][6]=r6; s_bin[sg][7]=r7;
+                s_bin[sg][8]=r8; s_bin[sg][9]=r9; s_bin[sg][10]=r10; s_bin[sg][11]=r11;
+                s_bin[sg][12]=r12; s_bin[sg][13]=r13; s_bin[sg][14]=r14; s_bin[sg][15]=r15;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float run = acc_m;
+                uint pick_d = 0u;
+                float pick_base = acc_m;
+                for (int d = 15; d >= 0; --d) {
+                    float td = 0.0f;
+                    for (uint g = 0u; g < 8u; ++g) td += s_bin[g][uint(d)];
+                    if (run + td >= target_m || d == 0) { pick_d = uint(d); pick_base = run; break; }
+                    run += td;
+                }
+                sh_u[0] = pick_d;
+                sh_f[0] = pick_base;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            pref |= sh_u[0] << shift;
+            mask |= 15u << shift;
+            acc_m = sh_f[0];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        /* Determine exact number of tie tokens needed at key == pref */
+        float tie_w = 0.0f;
+        uint tie_cnt = 0u;
+        float above_m = 0.0f;
+        for (uint v = uint(tid); v < p.V; v += 256u) {
+            float s = lr[v];
+            if (!isfinite(s)) continue;
+            uint ky = be_spec_float_key(s);
+            float w = metal::precise::exp((s - gmax) * inv_t);
+            if (p.min_p > 0.0f && w < p.min_p && int(v) != argmax_id) continue;
+            if (ky > pref) above_m += w;
+            else if (ky == pref) { tie_cnt++; tie_w = max(tie_w, w); }
+        }
+        above_m = be_spec_tg256_sum(above_m, sh_f, lane, sg);
+        tie_cnt = be_spec_tg256_sum_u(tie_cnt, sh_u, lane, sg);
+        tie_w = be_spec_tg256_max(tie_w, sh_f, lane, sg);
+        uint need_ties = (tie_w > 0.0f && target_m > above_m)
+            ? uint(ceil((target_m - above_m) / tie_w)) : 0u;
+        if (above_m <= 0.0f && need_ties == 0u && tie_cnt > 0u) need_ties = 1u;
+        if (need_ties > tie_cnt) need_ties = tie_cnt;
+        if (pref > cut_key) { cut_key = pref; tie_keep = need_ties; }
+        else if (pref == cut_key) { tie_keep = min(tie_keep, need_ties); }
+    }
+
+    /* Step D: Final exact Z_final & parallel block-prefix-sum Inverse-CDF draw */
+    float z_fin = 0.0f;
+    uint st2 = 0u;
+    for (uint base = 0u; base < p.V; base += 256u) {
+        uint v = base + uint(tid);
+        float s = (v < p.V) ? lr[v] : -INFINITY;
+        bool fin = (v < p.V) && isfinite(s);
+        uint ky = fin ? be_spec_float_key(s) : 0u;
+        bool is_tie = fin && (ky == cut_key);
+        uint tc = 0u;
+        uint tr = st2 + be_spec_tg256_rank(is_tie, tc, sh_u, lane, sg);
+        st2 += tc;
+        bool live = fin && ((ky > cut_key) || (is_tie && tr < tie_keep));
+        if (live) {
+            float w = metal::precise::exp((s - gmax) * inv_t);
+            if (p.min_p <= 0.0f || w >= p.min_p || int(v) == argmax_id) z_fin += w;
+        }
+    }
+    z_fin = be_spec_tg256_sum(z_fin, sh_f, lane, sg);
+    float inv_zf = (z_fin > 0.0f) ? (1.0f / z_fin) : 1.0f;
+    float target_u = u_draw * z_fin;
+    float run_cdf = 0.0f;
+    int chosen = argmax_id;
+    bool found = false;
+    uint st3 = 0u;
+    for (uint base = 0u; base < p.V; base += 256u) {
+        uint v = base + uint(tid);
+        float s = (v < p.V) ? lr[v] : -INFINITY;
+        bool fin = (v < p.V) && isfinite(s);
+        uint ky = fin ? be_spec_float_key(s) : 0u;
+        bool is_tie = fin && (ky == cut_key);
+        uint tc = 0u;
+        uint tr = st3 + be_spec_tg256_rank(is_tie, tc, sh_u, lane, sg);
+        st3 += tc;
+        float w = 0.0f;
+        if (fin && ((ky > cut_key) || (is_tie && tr < tie_keep))) {
+            float ww = metal::precise::exp((s - gmax) * inv_t);
+            if (p.min_p <= 0.0f || ww >= p.min_p || int(v) == argmax_id) w = ww;
+        }
+        /* Inclusive prefix sum across 256 threads */
+        float sg_incl = simd_prefix_inclusive_sum(w);
+        if (lane == 31u) sh_f[sg] = sg_incl;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float gc = (lane < 8u) ? sh_f[lane] : 0.0f;
+        float sg_before = simd_prefix_exclusive_sum(gc);
+        float blk_tot = simd_sum(gc);
+        float my_cdf = run_cdf + simd_broadcast(sg_before, sg) + sg_incl;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!found && run_cdf + blk_tot >= target_u) {
+            bool hit = (w > 0.0f) && (my_cdf >= target_u);
+            uint hit_v = hit ? v : 0xFFFFFFFFu;
+            uint sg_m = simd_min(hit_v);
+            if (lane == 0u) sh_u[sg] = sg_m;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint g_min = simd_min((lane < 8u) ? sh_u[lane] : 0xFFFFFFFFu);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (g_min != 0xFFFFFFFFu) { chosen = int(g_min); found = true; }
+        }
+        run_cdf += blk_tot;
+    }
+
+    if (tid == 0u) {
+        out_dist[row].count = 0u;
+        out_dist[row].certified = 0u;
+        out_dist[row].gmax = gmax;
+        out_dist[row].total_w = total_w;
+        out_dist[row].cut_key = cut_key;
+        out_dist[row].tie_keep = tie_keep;
+        out_dist[row].renorm_inv = inv_zf;
+        out_dist[row].sampled_id = chosen;
+        out_sampled[row] = chosen;
+    }
+}
+
+/* Exact Single-Command-Buffer Leviathan-Chen Speculative Rejection + Normalized Residual Sampler!
+ * Grid (1, 1, 1) x 256 threads, 2.7 KiB TG SRAM, 0 BC, 0 B alloca, GOLD!
+ * Zero host-GPU stalls across all K draft positions + bonus/correction token! */
+kernel void be_spec_exact_reject_sample(
+    device const BeSpecRowDist *target_dists [[buffer(0)]], /* [K + 1] */
+    device const BeSpecRowDist *draft_dists [[buffer(1)]],  /* [K] (optional when has_draft_dist == 0) */
+    device const float *target_logits [[buffer(2)]],        /* [K + 1, V] (only read if !certified) */
+    device const float *draft_logits [[buffer(3)]],         /* [K, V] (only read if !certified) */
+    device const int *draft_ids [[buffer(4)]],              /* [K] */
+    device int *out_tokens [[buffer(5)]],                   /* [K + 1] */
+    device uint *out_meta [[buffer(6)]],                    /* [4]: accepted, emitted, reject_pos, status */
+    constant BeSpecExactP &p [[buffer(7)]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup int   s_pid[128];
+    threadgroup float s_pp[128];
+    threadgroup int   s_qid[128];
+    threadgroup float s_qp[128];
+    threadgroup float s_rv[128];
+    threadgroup float sh_f[8];
+    threadgroup uint  sh_u[8];
+    threadgroup uint  s_ctrl[4]; /* 0=accepted, 1=emitted, 2=reject_pos, 3=stopped */
+
+    if (tid == 0u) { s_ctrl[0] = 0u; s_ctrl[1] = 0u; s_ctrl[2] = p.K; s_ctrl[3] = 0u; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint pos = 0u; pos <= p.K; ++pos) {
+        if (s_ctrl[3] != 0u) break;
+
+        /* 1. Greedy limit (temperature <= 0): exact 0-ULP argmax match! */
+        if (p.temperature <= 0.0f) {
+            if (tid == 0u) {
+                int t_tok = target_dists[pos].sampled_id;
+                if (pos < p.K && draft_ids[pos] == t_tok) {
+                    out_tokens[pos] = t_tok;
+                    s_ctrl[0] = pos + 1u;
+                } else {
+                    out_tokens[pos] = t_tok;
+                    s_ctrl[1] = pos + 1u;
+                    s_ctrl[2] = pos;
+                    s_ctrl[3] = 1u;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            continue;
+        }
+
+        /* 2. Non-greedy exact Leviathan-Chen rejection sampling (KL = 0, 0 bias!) */
+        uint4 rnd = be_spec_philox4x32(
+            uint4(pos, 0x52454A31u, p.step_lo, p.step_hi),
+            uint2(p.seed_lo, p.seed_hi));
+        float u_acc = be_spec_u01(rnd.x);
+        float u_res = be_spec_u01(rnd.y);
+
+        /* Bonus slot pos == K: all K drafts accepted -> sample exact bonus token from p_K! */
+        if (pos == p.K) {
+            bool t_cert = (target_dists[pos].certified != 0u);
+            if (t_cert) {
+                if (tid == 0u) {
+                    uint np = target_dists[pos].count;
+                    float cdf = 0.0f;
+                    int chosen = (np > 0u) ? target_dists[pos].ids[0] : target_dists[pos].sampled_id;
+                    for (uint i = 0u; i < np; ++i) {
+                        cdf += target_dists[pos].probs[i];
+                        if (u_res <= cdf || i + 1u == np) { chosen = target_dists[pos].ids[i]; break; }
+                    }
+                    out_tokens[pos] = chosen;
+                    s_ctrl[1] = pos + 1u;
+                    s_ctrl[2] = pos;
+                    s_ctrl[3] = 1u;
+                }
+            } else {
+                /* Uncertified bonus draw using u_res via exact full-vocab CDF */
+                device const float *tl = target_logits + ulong(pos) * p.V;
+                float gmax = target_dists[pos].gmax;
+                uint ck = target_dists[pos].cut_key, tk = target_dists[pos].tie_keep;
+                float inv_z = target_dists[pos].renorm_inv, inv_t = 1.0f / p.temperature;
+                float run_c = 0.0f;
+                int chosen = target_dists[pos].sampled_id;
+                bool found = false;
+                uint st = 0u;
+                for (uint base = 0u; base < p.V; base += 256u) {
+                    uint v = base + uint(tid);
+                    float s = (v < p.V) ? tl[v] : -INFINITY;
+                    bool fin = (v < p.V) && isfinite(s);
+                    uint ky = fin ? be_spec_float_key(s) : 0u;
+                    bool is_t = fin && (ky == ck);
+                    uint tc = 0u;
+                    uint tr = st + be_spec_tg256_rank(is_t, tc, sh_u, lane, sg);
+                    st += tc;
+                    float pr = 0.0f;
+                    if (fin && ((ky > ck) || (is_t && tr < tk))) {
+                        float ww = metal::precise::exp((s - gmax) * inv_t);
+                        if (p.min_p <= 0.0f || ww >= p.min_p || int(v) == target_dists[pos].sampled_id) pr = ww * inv_z;
+                    }
+                    float sg_i = simd_prefix_inclusive_sum(pr);
+                    if (lane == 31u) sh_f[sg] = sg_i;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    float gc = (lane < 8u) ? sh_f[lane] : 0.0f;
+                    float sg_b = simd_prefix_exclusive_sum(gc);
+                    float bt = simd_sum(gc);
+                    float mc = run_c + simd_broadcast(sg_b, sg) + sg_i;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (!found && run_c + bt >= u_res) {
+                        uint hv = (pr > 0.0f && mc >= u_res) ? v : 0xFFFFFFFFu;
+                        uint sm = simd_min(hv);
+                        if (lane == 0u) sh_u[sg] = sm;
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        uint gm = simd_min((lane < 8u) ? sh_u[lane] : 0xFFFFFFFFu);
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        if (gm != 0xFFFFFFFFu) { chosen = int(gm); found = true; }
+                    }
+                    run_c += bt;
+                }
+                if (tid == 0u) {
+                    out_tokens[pos] = chosen;
+                    s_ctrl[1] = pos + 1u;
+                    s_ctrl[2] = pos;
+                    s_ctrl[3] = 1u;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            break;
+        }
+
+        /* Draft position pos < K */
+        int x = draft_ids[pos];
+        bool t_cert = (target_dists[pos].certified != 0u);
+        bool d_cert = (p.has_draft_dist == 0u) || (draft_dists[pos].certified != 0u);
+
+        if (t_cert && d_cert) {
+            uint np = target_dists[pos].count;
+            uint nq = (p.has_draft_dist != 0u) ? draft_dists[pos].count : 1u;
+            if (tid < 128u) {
+                s_pid[tid] = (tid < np) ? target_dists[pos].ids[tid] : -1;
+                s_pp[tid]  = (tid < np) ? target_dists[pos].probs[tid] : 0.0f;
+                if (p.has_draft_dist != 0u) {
+                    s_qid[tid] = (tid < nq) ? draft_dists[pos].ids[tid] : -1;
+                    s_qp[tid]  = (tid < nq) ? draft_dists[pos].probs[tid] : 0.0f;
+                } else {
+                    s_qid[tid] = (tid == 0u) ? x : -1;
+                    s_qp[tid]  = (tid == 0u && x >= 0) ? 1.0f : 0.0f;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            /* Parallel exact lookup of p(x) and q(x) + acceptance test u_acc * q(x) <= p(x) */
+            float px_loc = (tid < np && s_pid[tid] == x) ? s_pp[tid] : 0.0f;
+            float qx_loc = (tid < nq && s_qid[tid] == x) ? s_qp[tid] : 0.0f;
+            float px = be_spec_tg256_sum(px_loc, sh_f, lane, sg);
+            float qx = be_spec_tg256_sum(qx_loc, sh_f, lane, sg);
+
+            bool accepted = (x >= 0 && uint(x) < p.V) && (u_acc * qx <= px);
+            if (accepted) {
+                if (tid == 0u) {
+                    out_tokens[pos] = x;
+                    s_ctrl[0] = pos + 1u;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                continue;
+            }
+
+            /* First rejection at pos: compute exact residual r(v) = max(0, p(v) - q(v)) / Z in parallel! */
+            float rv = 0.0f;
+            if (tid < np) {
+                int pid = s_pid[tid];
+                float qv = 0.0f;
+                for (uint j = 0u; j < nq; ++j) {
+                    if (s_qid[j] == pid) { qv = s_qp[j]; break; }
+                }
+                rv = max(0.0f, s_pp[tid] - qv);
+                s_rv[tid] = rv;
+            }
+            float z_r = be_spec_tg256_sum(rv, sh_f, lane, sg);
+            if (tid == 0u) {
+                int chosen = (np > 0u) ? s_pid[0] : 0;
+                if (z_r > 1e-12f) {
+                    float target_r = u_res * z_r;
+                    float cdf = 0.0f;
+                    for (uint i = 0u; i < np; ++i) {
+                        if (s_rv[i] <= 0.0f) continue;
+                        cdf += s_rv[i];
+                        chosen = s_pid[i];
+                        if (cdf >= target_r) break;
+                    }
+                } else {
+                    float cdf = 0.0f;
+                    for (uint i = 0u; i < np; ++i) {
+                        cdf += s_pp[i];
+                        chosen = s_pid[i];
+                        if (cdf >= u_res) break;
+                    }
+                }
+                out_tokens[pos] = chosen;
+                s_ctrl[1] = pos + 1u;
+                s_ctrl[2] = pos;
+                s_ctrl[3] = 1u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            break;
+        }
+
+        /* Uncertified Full-Vocab Exact Leviathan-Chen Rejection + Residual Path */
+        {
+            device const float *tl = target_logits + ulong(pos) * p.V;
+            device const float *dl = (p.has_draft_dist != 0u) ? (draft_logits + ulong(pos) * p.V) : tl;
+            float inv_t = 1.0f / p.temperature;
+            float tgmax = target_dists[pos].gmax, tinvz = target_dists[pos].renorm_inv;
+            uint tck = target_dists[pos].cut_key, ttk = target_dists[pos].tie_keep;
+            float dgmax = (p.has_draft_dist != 0u) ? draft_dists[pos].gmax : 0.0f;
+            float dinvz = (p.has_draft_dist != 0u) ? draft_dists[pos].renorm_inv : 1.0f;
+            uint dck = (p.has_draft_dist != 0u) ? draft_dists[pos].cut_key : 0u;
+            uint dtk = (p.has_draft_dist != 0u) ? draft_dists[pos].tie_keep : 0u;
+
+            /* Pass 1: exact p(x), q(x), and residual partition Z_r = sum_v max(0, p(v) - q(v)) */
+            float px_l = 0.0f, qx_l = 0.0f, zr_l = 0.0f;
+            uint st_t = 0u, st_d = 0u;
+            for (uint base = 0u; base < p.V; base += 256u) {
+                uint v = base + uint(tid);
+                bool in_v = (v < p.V);
+                float ts = in_v ? tl[v] : -INFINITY;
+                bool tfin = in_v && isfinite(ts);
+                uint tky = tfin ? be_spec_float_key(ts) : 0u;
+                bool tis_t = tfin && (tky == tck);
+                uint ttc = 0u;
+                uint ttr = st_t + be_spec_tg256_rank(tis_t, ttc, sh_u, lane, sg);
+                st_t += ttc;
+                float pv = 0.0f;
+                if (t_cert) {
+                    uint np = target_dists[pos].count;
+                    for (uint i = 0u; i < np; ++i) if (target_dists[pos].ids[i] == int(v)) { pv = target_dists[pos].probs[i]; break; }
+                } else if (tfin && ((tky > tck) || (tis_t && ttr < ttk))) {
+                    float ww = metal::precise::exp((ts - tgmax) * inv_t);
+                    if (p.min_p <= 0.0f || ww >= p.min_p) pv = ww * tinvz;
+                }
+
+                float qv = 0.0f;
+                if (p.has_draft_dist == 0u) {
+                    qv = (in_v && int(v) == x) ? 1.0f : 0.0f;
+                } else if (d_cert) {
+                    uint nq = draft_dists[pos].count;
+                    for (uint i = 0u; i < nq; ++i) if (draft_dists[pos].ids[i] == int(v)) { qv = draft_dists[pos].probs[i]; break; }
+                } else {
+                    float ds = in_v ? dl[v] : -INFINITY;
+                    bool dfin = in_v && isfinite(ds);
+                    uint dky = dfin ? be_spec_float_key(ds) : 0u;
+                    bool dis_t = dfin && (dky == dck);
+                    uint dtc = 0u;
+                    uint dtr = st_d + be_spec_tg256_rank(dis_t, dtc, sh_u, lane, sg);
+                    st_d += dtc;
+                    if (dfin && ((dky > dck) || (dis_t && dtr < dtk))) {
+                        float ww = metal::precise::exp((ds - dgmax) * inv_t);
+                        if (p.min_p <= 0.0f || ww >= p.min_p) qv = ww * dinvz;
+                    }
+                }
+                if (in_v && int(v) == x) { px_l = pv; qx_l = qv; }
+                if (in_v) zr_l += max(0.0f, pv - qv);
+            }
+            float px = be_spec_tg256_sum(px_l, sh_f, lane, sg);
+            float qx = be_spec_tg256_sum(qx_l, sh_f, lane, sg);
+            float z_r = be_spec_tg256_sum(zr_l, sh_f, lane, sg);
+
+            if (x >= 0 && uint(x) < p.V && u_acc * qx <= px) {
+                if (tid == 0u) { out_tokens[pos] = x; s_ctrl[0] = pos + 1u; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                continue;
+            }
+
+            /* Pass 2: exact inverse-CDF sample from residual max(0, p(v) - q(v)) / z_r */
+            float target_r = u_res * z_r;
+            float run_c = 0.0f;
+            int chosen = target_dists[pos].sampled_id;
+            bool found = false;
+            st_t = 0u; st_d = 0u;
+            for (uint base = 0u; base < p.V; base += 256u) {
+                uint v = base + uint(tid);
+                bool in_v = (v < p.V);
+                float ts = in_v ? tl[v] : -INFINITY;
+                bool tfin = in_v && isfinite(ts);
+                uint tky = tfin ? be_spec_float_key(ts) : 0u;
+                bool tis_t = tfin && (tky == tck);
+                uint ttc = 0u;
+                uint ttr = st_t + be_spec_tg256_rank(tis_t, ttc, sh_u, lane, sg);
+                st_t += ttc;
+                float pv = 0.0f;
+                if (t_cert) {
+                    uint np = target_dists[pos].count;
+                    for (uint i = 0u; i < np; ++i) if (target_dists[pos].ids[i] == int(v)) { pv = target_dists[pos].probs[i]; break; }
+                } else if (tfin && ((tky > tck) || (tis_t && ttr < ttk))) {
+                    float ww = metal::precise::exp((ts - tgmax) * inv_t);
+                    if (p.min_p <= 0.0f || ww >= p.min_p) pv = ww * tinvz;
+                }
+                float qv = 0.0f;
+                if (p.has_draft_dist == 0u) {
+                    qv = (in_v && int(v) == x) ? 1.0f : 0.0f;
+                } else if (d_cert) {
+                    uint nq = draft_dists[pos].count;
+                    for (uint i = 0u; i < nq; ++i) if (draft_dists[pos].ids[i] == int(v)) { qv = draft_dists[pos].probs[i]; break; }
+                } else {
+                    float ds = in_v ? dl[v] : -INFINITY;
+                    bool dfin = in_v && isfinite(ds);
+                    uint dky = dfin ? be_spec_float_key(ds) : 0u;
+                    bool dis_t = dfin && (dky == dck);
+                    uint dtc = 0u;
+                    uint dtr = st_d + be_spec_tg256_rank(dis_t, dtc, sh_u, lane, sg);
+                    st_d += dtc;
+                    if (dfin && ((dky > dck) || (dis_t && dtr < dtk))) {
+                        float ww = metal::precise::exp((ds - dgmax) * inv_t);
+                        if (p.min_p <= 0.0f || ww >= p.min_p) qv = ww * dinvz;
+                    }
+                }
+                float rv = in_v ? ((z_r > 1e-12f) ? max(0.0f, pv - qv) : pv) : 0.0f;
+                float sg_i = simd_prefix_inclusive_sum(rv);
+                if (lane == 31u) sh_f[sg] = sg_i;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float gc = (lane < 8u) ? sh_f[lane] : 0.0f;
+                float sg_b = simd_prefix_exclusive_sum(gc);
+                float bt = simd_sum(gc);
+                float mc = run_c + simd_broadcast(sg_b, sg) + sg_i;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (!found && run_c + bt >= target_r) {
+                    uint hv = (rv > 0.0f && mc >= target_r) ? v : 0xFFFFFFFFu;
+                    uint sm = simd_min(hv);
+                    if (lane == 0u) sh_u[sg] = sm;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    uint gm = simd_min((lane < 8u) ? sh_u[lane] : 0xFFFFFFFFu);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (gm != 0xFFFFFFFFu) { chosen = int(gm); found = true; }
+                }
+                run_c += bt;
+            }
+            if (tid == 0u) {
+                out_tokens[pos] = chosen;
+                s_ctrl[1] = pos + 1u;
+                s_ctrl[2] = pos;
+                s_ctrl[3] = 1u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            break;
+        }
+    }
+
+    if (tid == 0u) {
+        out_meta[0] = s_ctrl[0];
+        out_meta[1] = s_ctrl[1];
+        out_meta[2] = s_ctrl[2];
+        out_meta[3] = 0u;
+    }
+}
+
+/* ============================================================================
+ * Wave 22C: Y-Tree Parallel Multi-Branch Draft Verification (B = 2..4 branches,
+ *           1-Simdgroup 0 B TG SRAM, 0 BC, 0 B alloca, GOLD!)
+ *   Evaluates all <= 32 tree nodes in ONE single-simdgroup bitwise ancestor-ballot
+ *   pass, picks deepest verified branch, and emits compaction mask + path indices!
+ * ============================================================================ */
+struct BeSpecYTreeP {
+    uint total_nodes;
+    uint num_branches;
+    uint use_accept_flags;
+    uint pad0;
+};
+struct BeSpecYTreeWinnerM {
+    uint winning_branch;
+    uint accepted_len;
+    uint path_len;
+    uint compact_mask;
+    uint winning_node;
+    uint branch_accepts[4];
+    uint path_nodes[32];
+    int  emitted_tokens[32];
+};
+kernel void be_spec_ytree_select_best_branch(
+    device const int  *plan_tokens [[buffer(0)]],   /* [32] */
+    device const int  *plan_parent [[buffer(1)]],   /* [32] */
+    device const uint *plan_depth [[buffer(2)]],    /* [32] */
+    device const uint *plan_anc_mask [[buffer(3)]], /* [32] */
+    device const uint *plan_branch [[buffer(4)]],   /* [32] (0..B-1 or 0xFFFFFFFFu for root/trunk) */
+    device const int  *target_picks [[buffer(5)]],  /* [32] target next-token pick at each node */
+    device const uint *accept_flags [[buffer(6)]],  /* [32] optional per-node accept flag (non-greedy) */
+    device BeSpecYTreeWinnerM *out [[buffer(7)]],
+    constant BeSpecYTreeP &p [[buffer(8)]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint n = uint(lane);
+    bool in_tree = (n < p.total_nodes);
+    int tok = in_tree ? plan_tokens[n] : -1;
+    int par = in_tree ? plan_parent[n] : -1;
+    uint dep = in_tree ? plan_depth[n] : 0u;
+    uint amask = in_tree ? plan_anc_mask[n] : 0u;
+    uint bid = in_tree ? plan_branch[n] : 0xFFFFFFFFu;
+
+    bool edge_ok = false;
+    if (in_tree) {
+        if (n == 0u) edge_ok = true;
+        else if (p.use_accept_flags != 0u) edge_ok = (accept_flags[n] != 0u);
+        else edge_ok = (par >= 0 && uint(par) < p.total_nodes && target_picks[uint(par)] == tok);
+    }
+
+    uint ok_mask = uint(simd_vote::vote_t(simd_ballot(edge_ok)));
+    bool path_ok = in_tree && (amask != 0u) && ((amask & ok_mask) == amask);
+    uint my_dep = path_ok ? dep : 0u;
+
+    /* Per-branch deepest accepted depth (B <= 4) via pure-SIMD reduction */
+    uint b0 = simd_max((path_ok && bid == 0u) ? dep : 0u);
+    uint b1 = simd_max((path_ok && bid == 1u) ? dep : 0u);
+    uint b2 = simd_max((path_ok && bid == 2u) ? dep : 0u);
+    uint b3 = simd_max((path_ok && bid == 3u) ? dep : 0u);
+
+    /* Global deepest accepted node across all 32 lanes (tie-break: lower node index) */
+    uint best_d = my_dep;
+    uint best_n = path_ok ? n : 0u;
+    #define YT_RED(OFF) { \
+        uint od = simd_shuffle_down(best_d, ushort(OFF)); \
+        uint on = simd_shuffle_down(best_n, ushort(OFF)); \
+        if (od > best_d || (od == best_d && on < best_n)) { best_d = od; best_n = on; } \
+    }
+    YT_RED(16); YT_RED(8); YT_RED(4); YT_RED(2); YT_RED(1);
+    #undef YT_RED
+
+    if (lane == 0u) {
+        uint win_mask = (best_n < p.total_nodes) ? plan_anc_mask[best_n] : 1u;
+        uint win_b = (best_n < p.total_nodes && plan_branch[best_n] < p.num_branches)
+            ? plan_branch[best_n] : 0u;
+        out->winning_branch = win_b;
+        out->accepted_len = best_d;
+        out->path_len = best_d + 1u;
+        out->compact_mask = win_mask;
+        out->winning_node = best_n;
+        out->branch_accepts[0] = b0;
+        out->branch_accepts[1] = b1;
+        out->branch_accepts[2] = b2;
+        out->branch_accepts[3] = b3;
+
+        /* Topologically ordered set bits of win_mask give strictly increasing path_nodes[0..best_d]! */
+        uint m = win_mask;
+        uint idx = 0u;
+        while (m != 0u && idx < 32u) {
+            uint node = ctz(m);
+            m &= (m - 1u);
+            out->path_nodes[idx] = node;
+            if (idx > 0u) out->emitted_tokens[idx - 1u] = plan_tokens[node];
+            idx++;
+        }
+        /* Final bonus/correction token from target_picks[best_n] */
+        if (idx > 0u && idx <= 32u) {
+            out->emitted_tokens[idx - 1u] = target_picks[best_n];
+        }
+    }
+}
+
+/* ============================================================================
+ * Wave 22C: Eagle-3 3-Layer Hidden-State Feature Fusion ([h_early, h_mid, h_late]
+ *           -> fc -> drafter_block) — 32 B / 0 B TG SRAM, 0 BC, 0 B alloca, GOLD!
+ * ============================================================================ */
+struct BeEagle3FuseP {
+    uint  M;
+    uint  H;
+    uint  has_tap_norm;
+    float eps;
+    float w_early;
+    float w_mid;
+    float w_late;
+    uint  pad0;
+};
+kernel void be_spec_eagle3_fuse_3layer(
+    device const float *h_early [[buffer(0)]],    /* [M, H] */
+    device const float *h_mid [[buffer(1)]],      /* [M, H] */
+    device const float *h_late [[buffer(2)]],     /* [M, H] */
+    device const float *tap_norm_w [[buffer(3)]], /* [3 * H] optional per-tap RMSNorm */
+    device float *out_cat3 [[buffer(4)]],         /* [M, 3 * H] */
+    constant BeEagle3FuseP &p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],  /* (tap in 0..2, m in 0..M-1) */
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint tap = tgid.x, row = tgid.y;
+    if (tap >= 3u || row >= p.M) return;
+    threadgroup float sm[8];
+    device const float *src = (tap == 0u) ? (h_early + ulong(row) * p.H)
+                            : ((tap == 1u) ? (h_mid + ulong(row) * p.H) : (h_late + ulong(row) * p.H));
+    float scale = (tap == 0u) ? p.w_early : ((tap == 1u) ? p.w_mid : p.w_late);
+    device float *dst = out_cat3 + ulong(row) * (3u * p.H) + ulong(tap) * p.H;
+
+    float inv = 1.0f;
+    if (p.has_tap_norm != 0u) {
+        float sq = 0.0f;
+        if ((p.H & 3u) == 0u) {
+            uint h4 = p.H >> 2u;
+            device const float4 *s4 = (device const float4 *)src;
+            for (uint c = tid; c < h4; c += 256u) {
+                float4 v = s4[c];
+                sq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, sq))));
+            }
+        } else {
+            for (uint d = tid; d < p.H; d += 256u) { float v = src[d]; sq = fma(v, v, sq); }
+        }
+        float s = simd_sum(sq);
+        if (lane == 0u) sm[sg] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float tot = simd_sum((lane < 8u) ? sm[lane] : 0.0f);
+            if (lane == 0u) sm[0] = 1.0f / metal::precise::sqrt(tot / float(p.H) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        inv = sm[0];
+    }
+    float s_inv = scale * inv;
+    device const float *nw = tap_norm_w + ulong(tap) * p.H;
+    if ((p.H & 3u) == 0u) {
+        uint h4 = p.H >> 2u;
+        device const float4 *s4 = (device const float4 *)src;
+        device const float4 *nw4 = (device const float4 *)nw;
+        device float4 *d4 = (device float4 *)dst;
+        for (uint c = tid; c < h4; c += 256u) {
+            float4 v = s4[c] * s_inv;
+            if (p.has_tap_norm != 0u) v *= nw4[c];
+            d4[c] = v;
+        }
+    } else {
+        for (uint d = tid; d < p.H; d += 256u) {
+            float v = src[d] * s_inv;
+            if (p.has_tap_norm != 0u) v *= nw[d];
+            dst[d] = v;
+        }
+    }
+}
+
+struct BeEagle3FcP {
+    uint  M;
+    uint  H;
+    uint  fc_is_bf16;
+    uint  has_emb;
+    float emb_alpha;
+    uint  has_bias;
+    uint  pad0;
+    uint  pad1;
+};
+kernel void be_spec_eagle3_fc_block_in(
+    device const float *cat3 [[buffer(0)]],        /* [M, 3 * H] */
+    device const uint16_t *fc_bf16 [[buffer(1)]],  /* [H, 3 * H] BF16 */
+    device const float *fc_f32 [[buffer(2)]],      /* [H, 3 * H] FP32 */
+    device const float *fc_bias [[buffer(3)]],     /* [H] optional */
+    device const float *tok_emb [[buffer(4)]],     /* [M, H] optional */
+    device float *out_h [[buffer(5)]],             /* [M, H] */
+    constant BeEagle3FcP &p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],   /* ((H+3)/4, M) x 128 */
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint n = tgid.x * 4u + sg;
+    uint m = tgid.y;
+    if (n >= p.H || m >= p.M) return;
+    uint K = 3u * p.H;
+    device const float *xr = cat3 + ulong(m) * K;
+    float acc = 0.0f;
+    if (p.fc_is_bf16 != 0u) {
+        device const uint16_t *wr = fc_bf16 + ulong(n) * K;
+        if ((K & 7u) == 0u) {
+            uint k8 = K >> 3u;
+            device const uint4 *w4 = (device const uint4 *)wr;
+            device const float4 *x4 = (device const float4 *)xr;
+            float4 a0 = float4(0.0f), a1 = float4(0.0f);
+            for (uint c = lane; c < k8; c += 32u) {
+                uint4 wv = w4[c];
+                a0 = fma(float4(as_type<bfloat4>(wv.xy)), x4[2u * c], a0);
+                a1 = fma(float4(as_type<bfloat4>(wv.zw)), x4[2u * c + 1u], a1);
+            }
+            float4 s4 = a0 + a1;
+            acc = (s4.x + s4.y) + (s4.z + s4.w);
+        } else {
+            for (uint c = lane; c < K; c += 32u) acc = fma(df2_bf16(wr[c]), xr[c], acc);
+        }
+    } else {
+        device const float *wr = fc_f32 + ulong(n) * K;
+        if ((K & 7u) == 0u) {
+            uint k8 = K >> 3u;
+            device const float4 *w4 = (device const float4 *)wr;
+            device const float4 *x4 = (device const float4 *)xr;
+            float4 a0 = float4(0.0f), a1 = float4(0.0f);
+            for (uint c = lane; c < k8; c += 32u) {
+                a0 = fma(w4[2u * c], x4[2u * c], a0);
+                a1 = fma(w4[2u * c + 1u], x4[2u * c + 1u], a1);
+            }
+            float4 s4 = a0 + a1;
+            acc = (s4.x + s4.y) + (s4.z + s4.w);
+        } else if ((K & 3u) == 0u) {
+            uint k4 = K >> 2u;
+            device const float4 *w4 = (device const float4 *)wr;
+            device const float4 *x4 = (device const float4 *)xr;
+            float4 a0 = float4(0.0f);
+            for (uint c = lane; c < k4; c += 32u) a0 = fma(w4[c], x4[c], a0);
+            acc = (a0.x + a0.y) + (a0.z + a0.w);
+        } else {
+            for (uint c = lane; c < K; c += 32u) acc = fma(wr[c], xr[c], acc);
+        }
+    }
+    float v = simd_sum(acc);
+    if (lane == 0u) {
+        if (p.has_bias != 0u) v += fc_bias[n];
+        if (p.has_emb != 0u) v = fma(p.emb_alpha, tok_emb[ulong(m) * p.H + n], v);
+        out_h[ulong(m) * p.H + n] = v;
+    }
+}
+
+struct BeEagle3NormP { uint M; uint H; float eps; uint unit_off; };
+kernel void be_spec_eagle3_post_norm(
+    device float *h [[buffer(0)]],              /* [M, H] in-place */
+    device const float *norm_w [[buffer(1)]],   /* [H] */
+    constant BeEagle3NormP &p [[buffer(2)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (row >= p.M) return;
+    threadgroup float sm[8];
+    device float *hr = h + ulong(row) * p.H;
+    float sq = 0.0f;
+    if ((p.H & 3u) == 0u) {
+        uint h4 = p.H >> 2u;
+        device const float4 *h4p = (device const float4 *)hr;
+        for (uint c = tid; c < h4; c += 256u) {
+            float4 v = h4p[c];
+            sq = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, sq))));
+        }
+    } else {
+        for (uint d = tid; d < p.H; d += 256u) { float v = hr[d]; sq = fma(v, v, sq); }
+    }
+    float s = simd_sum(sq);
+    if (lane == 0u) sm[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sm[lane] : 0.0f);
+        if (lane == 0u) sm[0] = 1.0f / metal::precise::sqrt(tot / float(p.H) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = sm[0];
+    if ((p.H & 3u) == 0u) {
+        uint h4 = p.H >> 2u;
+        device float4 *h4p = (device float4 *)hr;
+        device const float4 *w4p = (device const float4 *)norm_w;
+        for (uint c = tid; c < h4; c += 256u) {
+            float4 wv = (p.unit_off != 0u) ? (float4(1.0f) + w4p[c]) : w4p[c];
+            h4p[c] = h4p[c] * inv * wv;
+        }
+    } else {
+        for (uint d = tid; d < p.H; d += 256u) {
+            float wv = (p.unit_off != 0u) ? (1.0f + norm_w[d]) : norm_w[d];
+            hr[d] = hr[d] * inv * wv;
+        }
+    }
+}
 )MSL";
 
 struct Df2TreeOutHost {
@@ -1304,6 +2743,707 @@ struct Df2TreeOutHost {
     uint32_t anc_mask[32];
     float    node_prob[32];
     float    prefix_exp[33];
+};
+
+/* ============================================================================
+ * Wave 22C Host Structs & Reusable Non-Greedy Exact Sampler, Y-Tree & Eagle-3
+ * ============================================================================ */
+
+struct BeSpecExactParamsHost {
+    uint32_t M = 1u;
+    uint32_t V = 0u;
+    uint32_t chunks = 32u;
+    uint32_t top_k = 0u;
+    float    temperature = 0.0f;
+    float    top_p = 1.0f;
+    float    min_p = 0.0f;
+    uint32_t seed_lo = 42u;
+    uint32_t seed_hi = 0u;
+    uint32_t step_lo = 0u;
+    uint32_t step_hi = 0u;
+    uint32_t channel = 0u;
+    uint32_t K = 0u;
+    uint32_t has_draft_dist = 1u;
+    uint32_t pad0 = 0u;
+    uint32_t pad1 = 0u;
+};
+
+struct BeSpecRowDistHost {
+    uint32_t count;
+    uint32_t certified;
+    float    gmax;
+    float    total_w;
+    uint32_t cut_key;
+    uint32_t tie_keep;
+    float    renorm_inv;
+    int32_t  sampled_id;
+    int32_t  ids[128];
+    float    probs[128];
+};
+
+struct BeSpecYTreeWinner {
+    uint32_t winning_branch;
+    uint32_t accepted_len;
+    uint32_t path_len;
+    uint32_t compact_mask;
+    uint32_t winning_node;
+    uint32_t branch_accepts[4];
+    uint32_t path_nodes[32];
+    int32_t  emitted_tokens[32];
+};
+
+/* Y-Tree Parallel Multi-Branch Draft Verification Plan (B = 2..4 branches, total <= 32 nodes) */
+struct BeSpecYTreePlan {
+    uint32_t num_branches = 0u;
+    uint32_t trunk_len = 0u;
+    uint32_t total_nodes = 0u;
+    uint32_t branch_offset[4]{};
+    uint32_t branch_len[4]{};
+    int32_t  tokens[32]{};
+    int32_t  parent[32]{};
+    uint32_t depth[32]{};
+    uint32_t anc_mask[32]{};
+    uint32_t branch_id[32]{};
+    float    branch_prior[4]{ 1.0f, 1.0f, 1.0f, 1.0f };
+
+    void clear() {
+        num_branches = 0u;
+        trunk_len = 0u;
+        total_nodes = 0u;
+        for (uint32_t b = 0u; b < 4u; ++b) { branch_offset[b] = 0u; branch_len[b] = 0u; branch_prior[b] = 1.0f; }
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            tokens[i] = -1; parent[i] = -1; depth[i] = 0u; anc_mask[i] = 0u; branch_id[i] = 0xFFFFFFFFu;
+        }
+    }
+
+    /* Build topological Y-Tree from root anchor + optional shared trunk + B=2..4 parallel branches */
+    bool build_from_branches(
+        int32_t anchor,
+        const std::vector<int32_t>& trunk,
+        const std::vector<std::vector<int32_t>>& branches)
+    {
+        clear();
+        if (branches.empty() || branches.size() > 4u) return false;
+        tokens[0] = anchor;
+        parent[0] = -1;
+        depth[0] = 0u;
+        anc_mask[0] = 1u;
+        branch_id[0] = 0xFFFFFFFFu;
+        total_nodes = 1u;
+
+        uint32_t fork_node = 0u;
+        for (int32_t t : trunk) {
+            if (total_nodes >= 32u) break;
+            uint32_t idx = total_nodes++;
+            tokens[idx] = t;
+            parent[idx] = (int32_t)fork_node;
+            depth[idx] = depth[fork_node] + 1u;
+            anc_mask[idx] = anc_mask[fork_node] | (1u << idx);
+            branch_id[idx] = 0xFFFFFFFFu;
+            fork_node = idx;
+            trunk_len++;
+        }
+
+        num_branches = (uint32_t)branches.size();
+        for (uint32_t b = 0u; b < num_branches; ++b) {
+            branch_offset[b] = total_nodes;
+            branch_len[b] = 0u;
+            uint32_t prev = fork_node;
+            for (int32_t t : branches[b]) {
+                if (total_nodes >= 32u) break;
+                uint32_t idx = total_nodes++;
+                tokens[idx] = t;
+                parent[idx] = (int32_t)prev;
+                depth[idx] = depth[prev] + 1u;
+                anc_mask[idx] = anc_mask[prev] | (1u << idx);
+                branch_id[idx] = b;
+                prev = idx;
+                branch_len[b]++;
+            }
+        }
+        return total_nodes >= 2u;
+    }
+
+    /* Convert a DFlash2 lattice tree into a Y-Tree plan (assigning up to 4 branches from root/fork) */
+    bool build_from_df2_tree(const struct Df2TreeOutHost& tree, uint32_t max_branches = 4u) {
+        clear();
+        if (tree.count < 2u) return false;
+        total_nodes = std::min<uint32_t>(tree.count, 32u);
+        uint32_t b_cap = std::max<uint32_t>(1u, std::min<uint32_t>(max_branches, 4u));
+        uint32_t next_b = 0u;
+        for (uint32_t i = 0u; i < total_nodes; ++i) {
+            tokens[i] = tree.toks[i];
+            parent[i] = tree.parent[i];
+            depth[i] = tree.depth[i];
+            anc_mask[i] = tree.anc_mask[i];
+            if (i == 0u) {
+                branch_id[i] = 0xFFFFFFFFu;
+            } else if (tree.parent[i] == 0) {
+                uint32_t bid = (next_b < b_cap) ? next_b++ : (b_cap - 1u);
+                branch_id[i] = bid;
+                if (branch_len[bid] == 0u) branch_offset[bid] = i;
+                branch_len[bid]++;
+            } else {
+                uint32_t pbid = branch_id[(uint32_t)tree.parent[i]];
+                branch_id[i] = pbid;
+                if (pbid < 4u) branch_len[pbid]++;
+            }
+        }
+        num_branches = std::max<uint32_t>(1u, next_b);
+        return true;
+    }
+
+    /* Combine primary neural draft branch + zero-compute suffix-copy parallel branches into Y-Tree */
+    bool build_with_copy_branches(
+        int32_t anchor,
+        const std::vector<int32_t>& primary_branch,
+        const std::vector<std::vector<int32_t>>& copy_branches)
+    {
+        std::vector<std::vector<int32_t>> cand;
+        if (!primary_branch.empty()) cand.push_back(primary_branch);
+        for (const auto& cb : copy_branches) {
+            if (cb.empty() || cand.size() >= 4u) continue;
+            bool dup = false;
+            for (const auto& ex : cand) {
+                if (ex == cb) { dup = true; break; }
+            }
+            if (!dup) cand.push_back(cb);
+        }
+        if (cand.empty()) return false;
+        /* Factor out any shared prefix common to all candidate branches into shared trunk */
+        std::vector<int32_t> shared_trunk;
+        if (cand.size() >= 2u) {
+            size_t min_len = cand[0].size();
+            for (size_t b = 1u; b < cand.size(); ++b) min_len = std::min(min_len, cand[b].size());
+            size_t pfx = 0u;
+            while (pfx < min_len) {
+                int32_t tok = cand[0][pfx];
+                bool all_eq = true;
+                for (size_t b = 1u; b < cand.size(); ++b) {
+                    if (cand[b][pfx] != tok) { all_eq = false; break; }
+                }
+                if (!all_eq) break;
+                shared_trunk.push_back(tok);
+                ++pfx;
+            }
+            if (pfx > 0u) {
+                std::vector<std::vector<int32_t>> trimmed;
+                for (auto& br : cand) {
+                    if (br.size() > pfx) trimmed.emplace_back(br.begin() + (ptrdiff_t)pfx, br.end());
+                }
+                if (trimmed.empty()) {
+                    /* All branches were identical to shared_trunk: keep 1 branch from root */
+                    return build_from_branches(anchor, {}, { shared_trunk });
+                }
+                cand = std::move(trimmed);
+            }
+        }
+        return build_from_branches(anchor, shared_trunk, cand);
+    }
+};
+
+/* Reusable GPU-Native Non-Greedy Exact SpecDec Rejection Sampler (shared across ALL 6 SpecDec lanes!) */
+struct BeMetalSpecExactSampler {
+    static constexpr uint32_t kPartWords = 8u + 256u;
+    id<MTLComputePipelineState> p_s1 = nil;
+    id<MTLComputePipelineState> p_s2 = nil;
+    id<MTLComputePipelineState> p_reject = nil;
+    id<MTLComputePipelineState> p_ytree = nil;
+
+    id<MTLBuffer> b_tgt_part = nil;
+    id<MTLBuffer> b_dft_part = nil;
+    id<MTLBuffer> b_tgt_dist = nil;
+    id<MTLBuffer> b_dft_dist = nil;
+    id<MTLBuffer> b_tgt_samp = nil;
+    id<MTLBuffer> b_dft_samp = nil;
+    id<MTLBuffer> b_out_toks = nil;
+    id<MTLBuffer> b_out_meta = nil;
+    id<MTLBuffer> b_yt_toks = nil, b_yt_par = nil, b_yt_dep = nil, b_yt_anc = nil, b_yt_bid = nil;
+    id<MTLBuffer> b_yt_picks = nil, b_yt_acc = nil, b_yt_win = nil;
+    id<MTLBuffer> b_dummy = nil;
+    uint32_t max_rows = 0u;
+    bool ready = false;
+
+    template <typename AotCacheT = void>
+    bool init(id<MTLDevice> dev, uint32_t max_k = 32u, AotCacheT* aot_cache = nullptr) {
+        if (ready && max_rows >= max_k + 1u) return true;
+        if (!dev) return false;
+        NSError* err = nil;
+        id<MTLLibrary> lib = nil;
+        if constexpr (!std::is_void_v<AotCacheT>) {
+            if (aot_cache) lib = aot_cache->load_library("dflash2", kMetalDFlash2MSL, false, true, true, nullptr, &err);
+        }
+        if (!lib) {
+            lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalDFlash2MSL]
+                                    options:[[MTLCompileOptions alloc] init]
+                                      error:&err];
+        }
+        if (!lib) return false;
+        auto mk = [&](const char* nm) -> id<MTLComputePipelineState> {
+            if constexpr (!std::is_void_v<AotCacheT>) {
+                if (aot_cache) {
+                    id<MTLComputePipelineState> pso = aot_cache->get_pso("dflash2", lib, nm, false);
+                    if (pso) return pso;
+                }
+            }
+            id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:nm]];
+            return fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
+        };
+        p_s1     = mk("be_spec_residual_sample_s1");
+        p_s2     = mk("be_spec_residual_sample_s2");
+        p_reject = mk("be_spec_exact_reject_sample");
+        p_ytree  = mk("be_spec_ytree_select_best_branch");
+
+        max_rows = std::max<uint32_t>(33u, max_k + 1u);
+        b_tgt_part = [dev newBufferWithLength:(size_t)max_rows * 32u * kPartWords * 4u options:MTLResourceStorageModePrivate];
+        b_dft_part = [dev newBufferWithLength:(size_t)max_rows * 32u * kPartWords * 4u options:MTLResourceStorageModePrivate];
+        b_tgt_dist = [dev newBufferWithLength:(size_t)max_rows * sizeof(BeSpecRowDistHost) options:MTLResourceStorageModeShared];
+        b_dft_dist = [dev newBufferWithLength:(size_t)max_rows * sizeof(BeSpecRowDistHost) options:MTLResourceStorageModeShared];
+        b_tgt_samp = [dev newBufferWithLength:(size_t)max_rows * 4u options:MTLResourceStorageModeShared];
+        b_dft_samp = [dev newBufferWithLength:(size_t)max_rows * 4u options:MTLResourceStorageModeShared];
+        b_out_toks = [dev newBufferWithLength:(size_t)max_rows * 4u options:MTLResourceStorageModeShared];
+        b_out_meta = [dev newBufferWithLength:64u options:MTLResourceStorageModeShared];
+        b_yt_toks  = [dev newBufferWithLength:32u * 4u options:MTLResourceStorageModeShared];
+        b_yt_par   = [dev newBufferWithLength:32u * 4u options:MTLResourceStorageModeShared];
+        b_yt_dep   = [dev newBufferWithLength:32u * 4u options:MTLResourceStorageModeShared];
+        b_yt_anc   = [dev newBufferWithLength:32u * 4u options:MTLResourceStorageModeShared];
+        b_yt_bid   = [dev newBufferWithLength:32u * 4u options:MTLResourceStorageModeShared];
+        b_yt_picks = [dev newBufferWithLength:32u * 4u options:MTLResourceStorageModeShared];
+        b_yt_acc   = [dev newBufferWithLength:32u * 4u options:MTLResourceStorageModeShared];
+        b_yt_win   = [dev newBufferWithLength:sizeof(BeSpecYTreeWinner) options:MTLResourceStorageModeShared];
+        b_dummy    = [dev newBufferWithLength:64u options:MTLResourceStorageModeShared];
+        memset([b_dummy contents], 0, 64u);
+        ready = (p_s1 && p_s2 && p_reject && p_ytree && b_tgt_part && b_tgt_dist && b_out_toks && b_out_meta && b_yt_win);
+        return ready;
+    }
+
+    static uint32_t choose_chunks(uint32_t V) {
+        if (V <= 256u) return 1u;
+        uint32_t c = (V + 255u) / 256u;
+        return std::min<uint32_t>(32u, c);
+    }
+
+    /* Encode exact filtered sample from logits [M, V] (used for both target or draft sampling!) */
+    void encode_sample_dist(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> logits,
+        id<MTLBuffer> part_buf,
+        id<MTLBuffer> dist_buf,
+        id<MTLBuffer> sampled_buf,
+        uint32_t M,
+        uint32_t V,
+        float temperature,
+        uint32_t top_k,
+        float top_p,
+        float min_p,
+        uint64_t seed,
+        uint64_t step_id,
+        uint32_t channel) const
+    {
+        if (!ready || M == 0u || V == 0u) return;
+        BeSpecExactParamsHost p{};
+        p.M = M; p.V = V; p.chunks = choose_chunks(V);
+        p.top_k = top_k; p.temperature = temperature; p.top_p = top_p; p.min_p = min_p;
+        p.seed_lo = (uint32_t)(seed & 0xFFFFFFFFULL);
+        p.seed_hi = (uint32_t)(seed >> 32u);
+        p.step_lo = (uint32_t)(step_id & 0xFFFFFFFFULL);
+        p.step_hi = (uint32_t)(step_id >> 32u);
+        p.channel = channel;
+
+        [enc setComputePipelineState:p_s1];
+        [enc setBuffer:logits offset:0 atIndex:0];
+        [enc setBuffer:part_buf offset:0 atIndex:1];
+        [enc setBytes:&p length:sizeof(p) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(p.chunks, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:p_s2];
+        [enc setBuffer:logits offset:0 atIndex:0];
+        [enc setBuffer:part_buf offset:0 atIndex:1];
+        [enc setBuffer:dist_buf offset:0 atIndex:2];
+        [enc setBuffer:sampled_buf offset:0 atIndex:3];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    /* Single-Command-Buffer Exact Non-Greedy SpecDec Verification + Residual Sampling (0 host-GPU stalls!) */
+    void encode_exact_reject_verify(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> target_logits, /* [K+1, V] FP32 */
+        id<MTLBuffer> draft_logits,  /* [K, V] FP32 or nil for point-mass draft */
+        id<MTLBuffer> draft_ids,     /* [K] int32 */
+        uint32_t K,
+        uint32_t V,
+        float temperature,
+        uint32_t top_k,
+        float top_p,
+        float min_p,
+        uint64_t seed,
+        uint64_t step_id) const
+    {
+        if (!ready || V == 0u || K + 1u > max_rows) return;
+        encode_sample_dist(enc, target_logits, b_tgt_part, b_tgt_dist, b_tgt_samp,
+                           K + 1u, V, temperature, top_k, top_p, min_p, seed, step_id, 0x54475431u);
+        if (draft_logits != nil && K > 0u && temperature > 0.0f) {
+            encode_sample_dist(enc, draft_logits, b_dft_part, b_dft_dist, b_dft_samp,
+                               K, V, temperature, top_k, top_p, min_p, seed, step_id, 0x44465431u);
+        }
+        BeSpecExactParamsHost p{};
+        p.M = K + 1u; p.V = V; p.chunks = choose_chunks(V);
+        p.top_k = top_k; p.temperature = temperature; p.top_p = top_p; p.min_p = min_p;
+        p.seed_lo = (uint32_t)(seed & 0xFFFFFFFFULL);
+        p.seed_hi = (uint32_t)(seed >> 32u);
+        p.step_lo = (uint32_t)(step_id & 0xFFFFFFFFULL);
+        p.step_hi = (uint32_t)(step_id >> 32u);
+        p.K = K;
+        p.has_draft_dist = (draft_logits != nil && K > 0u) ? 1u : 0u;
+
+        [enc setComputePipelineState:p_reject];
+        [enc setBuffer:b_tgt_dist offset:0 atIndex:0];
+        [enc setBuffer:b_dft_dist offset:0 atIndex:1];
+        [enc setBuffer:target_logits offset:0 atIndex:2];
+        [enc setBuffer:(draft_logits ? draft_logits : b_dummy) offset:0 atIndex:3];
+        [enc setBuffer:(draft_ids ? draft_ids : b_dummy) offset:0 atIndex:4];
+        [enc setBuffer:b_out_toks offset:0 atIndex:5];
+        [enc setBuffer:b_out_meta offset:0 atIndex:6];
+        [enc setBytes:&p length:sizeof(p) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    /* Encode Y-Tree Parallel Multi-Branch Selection on GPU (1 simdgroup, 0 B TG SRAM!) */
+    void encode_ytree_select(
+        id<MTLComputeCommandEncoder> enc,
+        const BeSpecYTreePlan& plan,
+        id<MTLBuffer> target_picks,
+        id<MTLBuffer> accept_flags = nil) const
+    {
+        if (!ready || plan.total_nodes == 0u) return;
+        memcpy([b_yt_toks contents], plan.tokens, 32u * 4u);
+        memcpy([b_yt_par contents],  plan.parent, 32u * 4u);
+        memcpy([b_yt_dep contents],  plan.depth, 32u * 4u);
+        memcpy([b_yt_anc contents],  plan.anc_mask, 32u * 4u);
+        memcpy([b_yt_bid contents],  plan.branch_id, 32u * 4u);
+        struct { uint32_t total_nodes, num_branches, use_accept_flags, pad0; } yp = {
+            plan.total_nodes, plan.num_branches, (accept_flags != nil) ? 1u : 0u, 0u
+        };
+        [enc setComputePipelineState:p_ytree];
+        [enc setBuffer:b_yt_toks offset:0 atIndex:0];
+        [enc setBuffer:b_yt_par offset:0 atIndex:1];
+        [enc setBuffer:b_yt_dep offset:0 atIndex:2];
+        [enc setBuffer:b_yt_anc offset:0 atIndex:3];
+        [enc setBuffer:b_yt_bid offset:0 atIndex:4];
+        [enc setBuffer:target_picks offset:0 atIndex:5];
+        [enc setBuffer:(accept_flags ? accept_flags : b_dummy) offset:0 atIndex:6];
+        [enc setBuffer:b_yt_win offset:0 atIndex:7];
+        [enc setBytes:&yp length:sizeof(yp) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+};
+
+/* ============================================================================
+ * Wave 22C: Eagle-3 Multi-Layer Feature Fusion Draft Adapter
+ *   Fuses [h_early, h_mid, h_late] -> fc([H, 3*H]) -> drafter_block (+ d2t remap)
+ * ============================================================================ */
+struct BeEagle3DraftAdapter {
+    bool ready = false;
+    uint32_t H = 0u;
+    uint32_t max_m = 32u;
+    uint32_t early_layer_id = 2u;
+    uint32_t mid_layer_id = 16u;
+    uint32_t late_layer_id = 29u;
+    bool fc_is_bf16 = false;
+    bool has_tap_norm = false;
+    bool has_post_norm = false;
+    bool has_fc_bias = false;
+    float rms_eps = 1e-6f;
+    float emb_alpha = 1.0f;
+    float w_early = 1.0f, w_mid = 1.0f, w_late = 1.0f;
+    uint32_t post_norm_uo = 0u;
+
+    id<MTLComputePipelineState> p_fuse3 = nil;
+    id<MTLComputePipelineState> p_fc_in = nil;
+    id<MTLComputePipelineState> p_post_norm = nil;
+
+    id<MTLBuffer> fc_w = nil;        /* [H, 3*H] BF16 or FP32 */
+    id<MTLBuffer> fc_bias = nil;     /* [H] FP32 optional */
+    id<MTLBuffer> tap_norm_w = nil;  /* [3*H] FP32 optional */
+    id<MTLBuffer> post_norm_w = nil; /* [H] FP32 optional */
+    id<MTLBuffer> b_cat3 = nil;      /* [max_m, 3*H] FP32 */
+    id<MTLBuffer> b_dummy = nil;
+    std::vector<int32_t> d2t;        /* Optional draft-to-target vocab remap */
+
+    void configure_tap_layers(uint32_t early_l, uint32_t mid_l, uint32_t late_l) {
+        early_layer_id = early_l;
+        mid_layer_id = mid_l;
+        late_layer_id = late_l;
+    }
+
+    int tap_slot_for_layer(uint32_t layer_idx) const {
+        if (layer_idx == early_layer_id) return 0;
+        if (layer_idx == mid_layer_id) return 1;
+        if (layer_idx == late_layer_id) return 2;
+        return -1;
+    }
+
+    int32_t remap_draft_token(int32_t draft_id) const {
+        if (d2t.empty() || draft_id < 0 || (size_t)draft_id >= d2t.size()) return draft_id;
+        return draft_id + d2t[(size_t)draft_id];
+    }
+
+    template <typename AotCacheT = void>
+    bool init(id<MTLDevice> dev, uint32_t hidden_size, uint32_t target_num_layers, uint32_t max_m_in = 32u, AotCacheT* aot_cache = nullptr) {
+        if (!dev || hidden_size == 0u) return false;
+        H = hidden_size;
+        max_m = std::max<uint32_t>(16u, max_m_in);
+        if (target_num_layers >= 6u) {
+            early_layer_id = 2u;
+            mid_layer_id   = target_num_layers / 2u;
+            late_layer_id  = target_num_layers - 3u;
+        } else {
+            early_layer_id = 0u;
+            mid_layer_id   = target_num_layers / 2u;
+            late_layer_id  = (target_num_layers > 0u) ? (target_num_layers - 1u) : 0u;
+        }
+        NSError* err = nil;
+        id<MTLLibrary> lib = nil;
+        if constexpr (!std::is_void_v<AotCacheT>) {
+            if (aot_cache) lib = aot_cache->load_library("dflash2", kMetalDFlash2MSL, false, true, true, nullptr, &err);
+        }
+        if (!lib) {
+            lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalDFlash2MSL]
+                                    options:[[MTLCompileOptions alloc] init]
+                                      error:&err];
+        }
+        if (!lib) return false;
+        auto mk = [&](const char* nm) -> id<MTLComputePipelineState> {
+            if constexpr (!std::is_void_v<AotCacheT>) {
+                if (aot_cache) {
+                    id<MTLComputePipelineState> pso = aot_cache->get_pso("dflash2", lib, nm, false);
+                    if (pso) return pso;
+                }
+            }
+            id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:nm]];
+            return fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
+        };
+        p_fuse3     = mk("be_spec_eagle3_fuse_3layer");
+        p_fc_in     = mk("be_spec_eagle3_fc_block_in");
+        p_post_norm = mk("be_spec_eagle3_post_norm");
+        b_cat3  = [dev newBufferWithLength:(size_t)max_m * 3u * H * 4u options:MTLResourceStorageModeShared];
+        b_dummy = [dev newBufferWithLength:64u options:MTLResourceStorageModeShared];
+        memset([b_dummy contents], 0, 64u);
+        ready = (p_fuse3 && p_fc_in && p_post_norm && b_cat3 && b_dummy);
+        return ready;
+    }
+
+    void encode_fuse_and_project(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> h_early,
+        id<MTLBuffer> h_mid,
+        id<MTLBuffer> h_late,
+        id<MTLBuffer> tok_emb,
+        id<MTLBuffer> out_block_in,
+        uint32_t M) const
+    {
+        if (!ready || !fc_w || M == 0u || M > max_m) return;
+        struct { uint32_t M, H, htn; float eps, we, wm, wl; uint32_t pad0; } fp = {
+            M, H, (has_tap_norm && tap_norm_w) ? 1u : 0u, rms_eps, w_early, w_mid, w_late, 0u
+        };
+        [enc setComputePipelineState:p_fuse3];
+        [enc setBuffer:h_early offset:0 atIndex:0];
+        [enc setBuffer:h_mid offset:0 atIndex:1];
+        [enc setBuffer:h_late offset:0 atIndex:2];
+        [enc setBuffer:(tap_norm_w ? tap_norm_w : b_dummy) offset:0 atIndex:3];
+        [enc setBuffer:b_cat3 offset:0 atIndex:4];
+        [enc setBytes:&fp length:sizeof(fp) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(3, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        struct { uint32_t M, H, is_bf, he; float ea; uint32_t hb, p0, p1; } cp = {
+            M, H, fc_is_bf16 ? 1u : 0u, (tok_emb != nil) ? 1u : 0u, emb_alpha,
+            (has_fc_bias && fc_bias) ? 1u : 0u, 0u, 0u
+        };
+        [enc setComputePipelineState:p_fc_in];
+        [enc setBuffer:b_cat3 offset:0 atIndex:0];
+        [enc setBuffer:(fc_is_bf16 ? fc_w : b_dummy) offset:0 atIndex:1];
+        [enc setBuffer:(!fc_is_bf16 ? fc_w : b_dummy) offset:0 atIndex:2];
+        [enc setBuffer:(fc_bias ? fc_bias : b_dummy) offset:0 atIndex:3];
+        [enc setBuffer:(tok_emb ? tok_emb : b_dummy) offset:0 atIndex:4];
+        [enc setBuffer:out_block_in offset:0 atIndex:5];
+        [enc setBytes:&cp length:sizeof(cp) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake((H + 3u) / 4u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        if (has_post_norm && post_norm_w) {
+            struct { uint32_t M, H; float eps; uint32_t uo; } np = { M, H, rms_eps, post_norm_uo };
+            [enc setComputePipelineState:p_post_norm];
+            [enc setBuffer:out_block_in offset:0 atIndex:0];
+            [enc setBuffer:post_norm_w offset:0 atIndex:1];
+            [enc setBytes:&np length:sizeof(np) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+    }
+};
+
+/* ============================================================================
+ * Wave 22C Addendum: Dual-Drafter Hysteresis Coordinator (DFlash2 <-> NativeMtp)
+ *   - EMA kept-tokens hysteresis over [2.9, 3.3], alpha = 0.25, cooldown = 4
+ *   - Lazy deferred-tap / deferred-hidden buffer: ZERO compute on inactive
+ *     drafter until a switch fires; target verification untouched (0-ULP AR
+ *     identity across any number of switches!)
+ * ============================================================================ */
+enum class BeActiveDrafter : uint32_t {
+    DFlash2   = 0u,
+    NativeMtp = 1u
+};
+
+struct BeDeferredDraftSpan {
+    id<MTLBuffer> hidden_buf = nil;
+    size_t        hidden_offset = 0u;
+    size_t        hidden_bytes = 0u;
+    std::vector<int32_t> tokens;
+    bool          is_prime = false;
+};
+
+struct BeDualDrafterCoordinator {
+    static constexpr double   kDefaultLowThreshold  = 2.9;
+    static constexpr double   kDefaultHighThreshold = 3.3;
+    static constexpr double   kDefaultAlpha         = 0.25;
+    static constexpr uint32_t kDefaultMinCycles     = 4u;
+    static constexpr uint32_t kDefaultCooldown      = 4u;
+
+    double   low_threshold   = kDefaultLowThreshold;
+    double   high_threshold  = kDefaultHighThreshold;
+    double   alpha           = kDefaultAlpha;
+    uint32_t min_cycles      = kDefaultMinCycles;
+    uint32_t cooldown_cycles = kDefaultCooldown;
+
+    BeActiveDrafter active_         = BeActiveDrafter::DFlash2;
+    bool            has_ema_        = false;
+    double          ema_kept_       = 0.0;
+    uint32_t        total_cycles_   = 0u;
+    uint32_t        since_switch_   = 0u;
+    uint32_t        switches_       = 0u;
+    uint32_t        mtp_flushes_    = 0u;
+    uint32_t        df2_flushes_    = 0u;
+    uint64_t        inactive_ops_   = 0ULL;
+
+    std::vector<BeDeferredDraftSpan> deferred_mtp_;
+    std::vector<BeDeferredDraftSpan> deferred_df2_;
+
+    void configure(double low = kDefaultLowThreshold, double high = kDefaultHighThreshold,
+                   double ema_alpha = kDefaultAlpha, uint32_t min_c = kDefaultMinCycles,
+                   uint32_t cooldown_c = kDefaultCooldown)
+    {
+        if (low > 0.0 && low < high) { low_threshold = low; high_threshold = high; }
+        if (ema_alpha > 0.0 && ema_alpha <= 1.0) alpha = ema_alpha;
+        min_cycles = min_c;
+        cooldown_cycles = cooldown_c;
+    }
+
+    void reset() {
+        active_       = BeActiveDrafter::DFlash2;
+        has_ema_      = false;
+        ema_kept_     = 0.0;
+        total_cycles_ = 0u;
+        since_switch_ = 0u;
+        switches_     = 0u;
+        mtp_flushes_  = 0u;
+        df2_flushes_  = 0u;
+        inactive_ops_ = 0ULL;
+        deferred_mtp_.clear();
+        deferred_df2_.clear();
+    }
+
+    BeActiveDrafter active() const { return active_; }
+    const char* active_label() const {
+        return (active_ == BeActiveDrafter::DFlash2) ? "dflash2" : "native_mtp";
+    }
+    bool     has_ema() const { return has_ema_; }
+    double   ema_kept() const { return ema_kept_; }
+    uint32_t switches() const { return switches_; }
+    uint32_t total_cycles() const { return total_cycles_; }
+    uint32_t mtp_flushes() const { return mtp_flushes_; }
+    uint32_t dflash2_flushes() const { return df2_flushes_; }
+    size_t   deferred_mtp_count() const { return deferred_mtp_.size(); }
+    size_t   deferred_dflash2_count() const { return deferred_df2_.size(); }
+    uint64_t inactive_compute_ops() const { return inactive_ops_; }
+
+    /* Record one completed speculative cycle's kept count (accepted + 1).
+     * Returns newly active drafter; sets *switched = true if a hysteresis transition fired. */
+    BeActiveDrafter record_kept(uint32_t kept, bool* switched = nullptr) {
+        if (switched) *switched = false;
+        double k = (double)kept;
+        ema_kept_ = has_ema_ ? (alpha * k + (1.0 - alpha) * ema_kept_) : k;
+        has_ema_ = true;
+        ++total_cycles_;
+        ++since_switch_;
+        if (total_cycles_ < min_cycles || since_switch_ < cooldown_cycles) {
+            return active_;
+        }
+        bool do_switch = false;
+        BeActiveDrafter next = active_;
+        if (active_ == BeActiveDrafter::DFlash2 && ema_kept_ < low_threshold) {
+            next = BeActiveDrafter::NativeMtp;
+            do_switch = true;
+        } else if (active_ == BeActiveDrafter::NativeMtp && ema_kept_ > high_threshold) {
+            next = BeActiveDrafter::DFlash2;
+            do_switch = true;
+        }
+        if (do_switch) {
+            active_ = next;
+            since_switch_ = 0u;
+            ++switches_;
+            if (switched) *switched = true;
+        }
+        return active_;
+    }
+
+    /* Queue confirmed target hidden/token span for lazy MTP catch-up while DFlash2 is active (0 MTP compute!) */
+    void defer_mtp_span(id<MTLBuffer> hidden_buf, size_t hidden_offset, size_t hidden_bytes,
+                        const int32_t* toks, size_t n_toks, bool is_prime = false)
+    {
+        if (active_ != BeActiveDrafter::DFlash2) return;
+        BeDeferredDraftSpan sp;
+        sp.hidden_buf = hidden_buf;
+        sp.hidden_offset = hidden_offset;
+        sp.hidden_bytes = hidden_bytes;
+        if (toks && n_toks > 0u) sp.tokens.assign(toks, toks + n_toks);
+        sp.is_prime = is_prime;
+        deferred_mtp_.push_back(std::move(sp));
+    }
+
+    /* Queue confirmed target tap span for lazy DFlash2 catch-up while NativeMtp is active (0 DFlash2 compute!) */
+    void defer_dflash2_span(id<MTLBuffer> tap_buf, size_t tap_offset, size_t tap_bytes,
+                            const int32_t* toks, size_t n_toks, bool is_prime = false)
+    {
+        if (active_ != BeActiveDrafter::NativeMtp) return;
+        BeDeferredDraftSpan sp;
+        sp.hidden_buf = tap_buf;
+        sp.hidden_offset = tap_offset;
+        sp.hidden_bytes = tap_bytes;
+        if (toks && n_toks > 0u) sp.tokens.assign(toks, toks + n_toks);
+        sp.is_prime = is_prime;
+        deferred_df2_.push_back(std::move(sp));
+    }
+
+    /* Bulk-flush deferred MTP spans once when switching DFlash2 -> NativeMtp */
+    template <typename Fn>
+    uint32_t flush_deferred_mtp(Fn&& on_span) {
+        if (deferred_mtp_.empty()) return 0u;
+        uint32_t n = (uint32_t)deferred_mtp_.size();
+        for (const auto& sp : deferred_mtp_) on_span(sp);
+        deferred_mtp_.clear();
+        ++mtp_flushes_;
+        return n;
+    }
+
+    /* Bulk-flush deferred DFlash2 tap spans once when switching NativeMtp -> DFlash2 */
+    template <typename Fn>
+    uint32_t flush_deferred_dflash2(Fn&& on_span) {
+        if (deferred_df2_.empty()) return 0u;
+        uint32_t n = (uint32_t)deferred_df2_.size();
+        for (const auto& sp : deferred_df2_) on_span(sp);
+        deferred_df2_.clear();
+        ++df2_flushes_;
+        return n;
+    }
 };
 
 /* Rule-0 Empirical Adaptive Speculative Controller + Verbatim N-Gram Lookup (PR #55 port!) */
@@ -1596,6 +3736,8 @@ struct BeMetalDFlash2Drafter {
     id<MTLComputePipelineState> p_qkr_kv = nil, p_attn = nil;
     id<MTLComputePipelineState> p_idx_aff = nil, p_idx_bf16 = nil, p_q4_sg32_lm = nil, p_top16 = nil, p_top16_part = nil, p_top16_merge = nil, p_markov = nil, p_lattice_edges = nil, p_markov_tree = nil, p_gather_taps = nil;
     id<MTLComputePipelineState> p_spec_sample_s1 = nil, p_spec_sample_s2 = nil;
+    id<MTLComputePipelineState> p_exact_res_s1 = nil, p_exact_res_s2 = nil, p_exact_reject = nil, p_ytree_select = nil;
+    id<MTLComputePipelineState> p_eagle3_fuse3 = nil, p_eagle3_fc_in = nil, p_eagle3_post_norm = nil;
 
     /* Weights */
     MetalMatrix fc, sel_hidden_proj, q4_head;
@@ -1739,11 +3881,19 @@ struct BeMetalDFlash2Drafter {
         p_lattice_edges  = mk("be_m_dflash2_lattice_edges");
         p_markov_tree    = mk("be_m_df2_markov_tree_select");
         p_gather_taps    = mk("be_m_df2_gather_taps");
-        p_spec_sample_s1 = mk("be_m_spec_sample_s1");
-        p_spec_sample_s2 = mk("be_m_spec_sample_s2");
+        p_spec_sample_s1   = mk("be_m_spec_sample_s1");
+        p_spec_sample_s2   = mk("be_m_spec_sample_s2");
+        p_exact_res_s1     = mk("be_spec_residual_sample_s1");
+        p_exact_res_s2     = mk("be_spec_residual_sample_s2");
+        p_exact_reject     = mk("be_spec_exact_reject_sample");
+        p_ytree_select     = mk("be_spec_ytree_select_best_branch");
+        p_eagle3_fuse3     = mk("be_spec_eagle3_fuse_3layer");
+        p_eagle3_fc_in     = mk("be_spec_eagle3_fc_block_in");
+        p_eagle3_post_norm = mk("be_spec_eagle3_post_norm");
         return (p_cap_tap && p_conv0 && p_conv1_rms && p_qkr_kv && p_attn && p_idx_aff && p_idx_bf16 && p_q4_sg32_lm &&
                 p_top16 && p_top16_part && p_top16_merge && p_markov && p_lattice_edges && p_markov_tree && p_gather_taps &&
-                p_spec_sample_s1 && p_spec_sample_s2);
+                p_spec_sample_s1 && p_spec_sample_s2 && p_exact_res_s1 && p_exact_res_s2 && p_exact_reject &&
+                p_ytree_select && p_eagle3_fuse3 && p_eagle3_fc_in && p_eagle3_post_norm);
     }
 
     template <typename AotCacheT = void>

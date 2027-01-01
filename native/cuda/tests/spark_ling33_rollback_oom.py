@@ -17,6 +17,8 @@ def slice_ling33_rollback():
     s0 = l33.index("    bool ensure_step_snap() {")
     s1 = l33.index("    void destroy_dsp_graphs() {", s0)
     step_snap_block = l33[s0:s1]
+    # State banks stay off here (spark_ling33_banks.py covers them): drop their one kernel launch.
+    step_snap_block = re.sub(r"k_l33_kda_decode_vsplit<<<.*?;", ";", step_snap_block, flags=re.S)
 
     # Exact save_recurrent_state + restore_recurrent_state (and helpers when present).
     r0 = l33.index("    /* ========================================================================\n     * Optional Recurrent State Snapshot")
@@ -219,6 +221,10 @@ struct Ling33Runtime {
     size_t step_snap_bytes = 0u;
     uint32_t step_snap_cap = 0u;
     bool step_snap_tried = false;
+    static constexpr uint32_t kL33MaxGraphM = 16u;
+    uint32_t tp_ws = 1u;
+    bool state_banks = false, second_bank = false, banks_checked = false, skip_draft = false;
+    static bool want_state_banks() { return false; }
     bool step_snap_armed = false;
     bool step_snap_valid = false;
     bool step_snap_restored = false;

@@ -1117,6 +1117,40 @@ pub fn utf8_byte_offset_dropping_trailing_chars(s: str, holdback_chars: u64) -> 
     pos
 }
 
+/// Trim any trailing grapheme-unsafe scalars (ZWJ `U+200D`, unpaired Regional Indicator,
+/// combining/extender marks, high surrogates, or `U+FFFD`) from `s` so monotonic zero-holdback
+/// streaming (`holdback_chars == 0`) NEVER splits emoji ZWJ/flag clusters or emits mid-cluster
+/// glitches while still emitting complete ASCII/CJK/Korean/emoji scalars with zero token lag!
+pub fn utf8_byte_offset_trimming_deferred_grapheme_tail(s: str) -> u64 {
+    let raw: [u8] = s
+    let safe = valid_utf8_prefix_len(raw)
+    if safe == 0u64 {
+        return 0u64
+    }
+    let clean = s[0u64..safe]
+    let ri_count: u64 = 0u64
+    let off: u64 = 0u64
+    let last_start: u64 = 0u64
+    let last_cp: u32 = 0u32
+    while off < safe {
+        let dec = std.text.decode_char(clean, off)
+        let cp: u32 = dec.c
+        if is_regional_indicator(cp) {
+            ri_count += 1u64
+        } else {
+            ri_count = 0u64
+        }
+        last_start = off
+        last_cp = cp
+        off += dec.len
+    }
+    let ri_odd = (ri_count & 1u64) == 1u64
+    if should_defer_trailing_scalar(last_cp, ri_odd) {
+        return last_start
+    }
+    safe
+}
+
 /// Generic BPE / SentencePiece / `clean_up_tokenization_spaces=true` streaming detokenizer:
 /// - 24-char trailing holdback (configurable)
 /// - **Shrink guard**: if `new_len < prev_len` (e.g. space cleanup collapses `"foo ."` -> `"foo."`),
@@ -1138,6 +1172,14 @@ pub struct PrefixDiffStreamingDetokenizer {
 
 pub fn PrefixDiffStreamingDetokenizer.new() -> PrefixDiffStreamingDetokenizer {
     PrefixDiffStreamingDetokenizer.with_options(24u64, 64u64)
+}
+
+/// Monotonic zero-holdback streaming detokenizer (`holdback_chars = 0`) for tokenizers with
+/// `clean_up_tokenization_spaces == false` (Metaspace / SentencePiece / Plain): streams every
+/// complete UTF-8 scalar immediately without 24-character TTFT stall while preserving UTF-8
+/// multi-byte, `<0xHH>` byte-fallback, and ZWJ/flag grapheme cluster safety!
+pub fn PrefixDiffStreamingDetokenizer.monotonic() -> PrefixDiffStreamingDetokenizer {
+    PrefixDiffStreamingDetokenizer.with_options(0u64, 64u64)
 }
 
 pub fn PrefixDiffStreamingDetokenizer.with_options(
@@ -1198,7 +1240,11 @@ pub fn PrefixDiffStreamingDetokenizer.step_with_decoded(
     let prev_decoded_len = detok.last_window_decoded_len
     detok.active_tokens.push(token_id)
 
-    let safe_end = utf8_byte_offset_dropping_trailing_chars(window_decoded, detok.holdback_chars)
+    let safe_end = if detok.holdback_chars == 0u64 {
+        utf8_byte_offset_trimming_deferred_grapheme_tail(window_decoded)
+    } else {
+        utf8_byte_offset_dropping_trailing_chars(window_decoded, detok.holdback_chars)
+    }
 
     // Shrink guard (`new_len < prev_len`): update baseline safely and emit `""` (never underflow!).
     if window_decoded.len() < detok.prev_emitted_window_len || safe_end < detok.prev_emitted_window_len {

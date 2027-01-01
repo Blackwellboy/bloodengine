@@ -1332,7 +1332,9 @@ pub fn build_metal_runtime_config(cfg: CliRunConfig) -> bloodengine.metal.BeRunt
         4096u32
     }
     let ram_mb: u32 = if pure_ssd { 0u32 } else { cfg.ram_cache_mb }
-    let max_ctx: u32 = if cfg.max_context == 0u32 { 32768u32 } else { cfg.max_context }
+    // Preserve `0u32` (`--max-context auto`) so the native v2 engine applies its auto-KV memory cap
+    // instead of unconditionally pre-allocating a hardcoded 32768-token KV cache across all slots!
+    let max_ctx: u32 = cfg.max_context
 
     bloodengine.metal.BeRuntimeConfigV2 {
         abi_version: bloodengine.metal.BLOODENGINE_ABI_V2,

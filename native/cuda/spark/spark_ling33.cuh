@@ -3802,6 +3802,219 @@ void k_l33_mla_sdpa_csa_splitk_reduce(
     *reinterpret_cast<float4*>(dst + tid * 4u) = make_float4(o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l);
 }
 
+/* 2H. The FP32 products of the absorbed attention on the tensor cores, for prompts.
+ *     Same sums as k_l33_mla_q_absorb, k_l33_csa_score_blocks and k_l33_mla_v_unembed_scalar_gate, with BF16 inputs.
+ *     Block: 4 warps, 64 rows x 128 columns; each warp owns 32 rows x 64 columns. The row strides of the
+ *     two tiles give every lane its own bank when it loads the 32-bit words of its mma fragment. */
+constexpr uint32_t kL33TcRows = 64u, kL33TcCols = 128u, kL33TcK = 128u;
+constexpr uint32_t kL33TcStrideA = 68u, kL33TcStrideB = 136u;
+
+/* A[row][k / 2]: k = 0..127 of up to 64 rows; row r starts at src + r * stride. */
+static __device__ __forceinline__ void l33_tc_load_a(
+    uint32_t (&s_a)[kL33TcRows][kL33TcStrideA], const float* __restrict__ src, size_t stride, uint32_t rows)
+{
+    const uint32_t lane = threadIdx.x & 31u;
+#pragma unroll 4
+    for (uint32_t r = threadIdx.x >> 5u; r < kL33TcRows; r += 4u) {
+        uint2 w = make_uint2(0u, 0u);
+        if (r < rows) {
+            const float4 f = *reinterpret_cast<const float4*>(src + static_cast<size_t>(r) * stride + lane * 4u);
+            w = make_uint2(l33_pack_bf16x2(__float2bfloat16(f.x), __float2bfloat16(f.y)),
+                           l33_pack_bf16x2(__float2bfloat16(f.z), __float2bfloat16(f.w)));
+        }
+        *reinterpret_cast<uint2*>(&s_a[r][lane * 2u]) = w;
+    }
+}
+
+/* acc += A * B, B[k / 2][column] holding k and k + 1 of one column in a word.
+ * acc[mb][nb][0..3]: rows mb * 16 + (lane >> 2) and + 8, columns nb * 8 + (lane & 3) * 2 and + 1. */
+static __device__ __forceinline__ void l33_tc_mac(
+    float (&acc)[2][8][4], const uint32_t (&s_a)[kL33TcRows][kL33TcStrideA],
+    const uint32_t (&s_b)[kL33TcK / 2u][kL33TcStrideB])
+{
+    const uint32_t warp = threadIdx.x >> 5u, g = (threadIdx.x & 31u) >> 2u, t = threadIdx.x & 3u;
+    const uint32_t r0 = (warp & 1u) * 32u + g, c0 = (warp >> 1u) * 64u + g;
+#pragma unroll 1
+    for (uint32_t k = 0u; k < kL33TcK / 2u; k += 8u) {
+        uint32_t a[2][4];
+#pragma unroll
+        for (uint32_t mb = 0u; mb < 2u; ++mb) {
+            const uint32_t r = r0 + mb * 16u;
+            a[mb][0] = s_a[r][k + t];
+            a[mb][1] = s_a[r + 8u][k + t];
+            a[mb][2] = s_a[r][k + 4u + t];
+            a[mb][3] = s_a[r + 8u][k + 4u + t];
+        }
+#pragma unroll
+        for (uint32_t nb = 0u; nb < 8u; ++nb) {
+            const uint32_t b0 = s_b[k + t][c0 + nb * 8u], b1 = s_b[k + 4u + t][c0 + nb * 8u];
+#pragma unroll
+            for (uint32_t mb = 0u; mb < 2u; ++mb) {
+                l33_mma_m16n8k16_bf16(acc[mb][nb][0], acc[mb][nb][1], acc[mb][nb][2], acc[mb][nb][3],
+                                      a[mb][0], a[mb][1], a[mb][2], a[mb][3], b0, b1);
+            }
+        }
+    }
+}
+
+static __device__ __forceinline__ void l33_tc_zero(float (&acc)[2][8][4])
+{
+#pragma unroll
+    for (uint32_t mb = 0u; mb < 2u; ++mb)
+#pragma unroll
+        for (uint32_t nb = 0u; nb < 8u; ++nb)
+            acc[mb][nb][0] = acc[mb][nb][1] = acc[mb][nb][2] = acc[mb][nb][3] = 0.0f;
+}
+
+/* Grid: dim3(4, H_loc, (M + 63) / 64), Block: 128. */
+__global__ __launch_bounds__(128, 4)
+void k_l33_mla_q_absorb_tc(
+    const float*         __restrict__ q_in,   /* [M, H_loc, q_head_stride] (reads 0..127) */
+    const __nv_bfloat16* __restrict__ w_kc,   /* [H_loc, 128, 512] BF16 */
+    float*               __restrict__ q_abs,  /* [M, H_loc, 512] FP32 */
+    uint32_t M, uint32_t H_loc, uint32_t q_head_stride)
+{
+    const uint32_t c0 = blockIdx.x * kL33TcCols, h = blockIdx.y, m0 = blockIdx.z * kL33TcRows;
+    if (h >= H_loc || m0 >= M || c0 >= kMlaKvLora) return;
+    __shared__ __align__(16) uint32_t s_a[kL33TcRows][kL33TcStrideA];
+    __shared__ __align__(16) uint32_t s_b[kL33TcK / 2u][kL33TcStrideB];
+    const uint32_t tid = threadIdx.x;
+
+    l33_tc_load_a(s_a, q_in + (static_cast<size_t>(m0) * H_loc + h) * q_head_stride,
+                  static_cast<size_t>(H_loc) * q_head_stride, M - m0);
+    const __nv_bfloat16* w = w_kc + static_cast<size_t>(h) * (kMlaQkNope * kMlaKvLora) + c0 + (tid & 15u) * 8u;
+    for (uint32_t p = tid >> 4u; p < kL33TcK / 2u; p += 8u) {
+        const uint4 x = l33_ld_stream_u4(w + static_cast<size_t>(p * 2u) * kMlaKvLora);
+        const uint4 y = l33_ld_stream_u4(w + static_cast<size_t>(p * 2u + 1u) * kMlaKvLora);
+        uint4* dst = reinterpret_cast<uint4*>(&s_b[p][(tid & 15u) * 8u]);
+        dst[0] = make_uint4((x.x & 0xFFFFu) | (y.x << 16u), (x.x >> 16u) | (y.x & 0xFFFF0000u),
+                            (x.y & 0xFFFFu) | (y.y << 16u), (x.y >> 16u) | (y.y & 0xFFFF0000u));
+        dst[1] = make_uint4((x.z & 0xFFFFu) | (y.z << 16u), (x.z >> 16u) | (y.z & 0xFFFF0000u),
+                            (x.w & 0xFFFFu) | (y.w << 16u), (x.w >> 16u) | (y.w & 0xFFFF0000u));
+    }
+    __syncthreads();
+
+    float acc[2][8][4];
+    l33_tc_zero(acc);
+    l33_tc_mac(acc, s_a, s_b);
+
+    const uint32_t warp = tid >> 5u, g = (tid & 31u) >> 2u, t = tid & 3u;
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t m = m0 + (warp & 1u) * 32u + i * 8u + g;
+        if (m >= M) continue;
+        float* dst = q_abs + (static_cast<size_t>(m) * H_loc + h) * kMlaKvLora + c0 + (warp >> 1u) * 64u + t * 2u;
+#pragma unroll
+        for (uint32_t nb = 0u; nb < 8u; ++nb)
+            *reinterpret_cast<float2*>(dst + nb * 8u) =
+                make_float2(acc[i >> 1u][nb][(i & 1u) * 2u], acc[i >> 1u][nb][(i & 1u) * 2u + 1u]);
+    }
+}
+
+/* Scores of 128 key blocks for 2 tokens: sum over the 32 heads of max(0, q . k) * w.
+ * Grid: dim3((n_blks + 127) / 128, (M + 1) / 2), Block: 128. Pair with k_l33_csa_select_topk512. */
+__global__ __launch_bounds__(128, 4)
+void k_l33_csa_score_blocks_tc(
+    const float* __restrict__ q_ix,        /* [M, 32, 128] */
+    const float* __restrict__ idx_w,       /* [M, 32] */
+    const float* __restrict__ k_blk_cache, /* [max_blocks, 128] */
+    float*       __restrict__ idx_scores,  /* [M, max_blocks] */
+    uint32_t M, uint32_t n_blks, uint32_t max_blocks)
+{
+    const uint32_t b0 = blockIdx.x * kL33TcCols, m0 = blockIdx.y * 2u;
+    if (m0 >= M || b0 >= n_blks) return;
+    __shared__ __align__(16) uint32_t s_a[kL33TcRows][kL33TcStrideA];
+    __shared__ __align__(16) uint32_t s_b[kL33TcK / 2u][kL33TcStrideB];
+    const uint32_t tid = threadIdx.x, lane = tid & 31u;
+
+    l33_tc_load_a(s_a, q_ix + static_cast<size_t>(m0) * (kCsaIdxHeads * kCsaIdxDim), kCsaIdxDim, (M - m0) * kCsaIdxHeads);
+    for (uint32_t c = tid >> 5u; c < kL33TcCols; c += 4u) {
+        float4 f = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (b0 + c < n_blks) f = *reinterpret_cast<const float4*>(k_blk_cache + static_cast<size_t>(b0 + c) * kCsaIdxDim + lane * 4u);
+        s_b[lane * 2u][c]      = l33_pack_bf16x2(__float2bfloat16(f.x), __float2bfloat16(f.y));
+        s_b[lane * 2u + 1u][c] = l33_pack_bf16x2(__float2bfloat16(f.z), __float2bfloat16(f.w));
+    }
+    __syncthreads();
+
+    float acc[2][8][4];
+    l33_tc_zero(acc);
+    l33_tc_mac(acc, s_a, s_b);
+
+    const uint32_t warp = tid >> 5u, g = lane >> 2u, t = lane & 3u, m = m0 + (warp & 1u);
+    if (m >= M) return;
+    float hw[4];
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) hw[i] = __ldg(&idx_w[static_cast<size_t>(m) * kCsaIdxHeads + i * 8u + g]);
+#pragma unroll
+    for (uint32_t nb = 0u; nb < 8u; ++nb) {
+        float s[2];
+#pragma unroll
+        for (uint32_t j = 0u; j < 2u; ++j) {
+            s[j] = (fmaxf(acc[0][nb][j], 0.0f) * hw[0] + fmaxf(acc[0][nb][2u + j], 0.0f) * hw[1]) +
+                   (fmaxf(acc[1][nb][j], 0.0f) * hw[2] + fmaxf(acc[1][nb][2u + j], 0.0f) * hw[3]);
+            s[j] += __shfl_xor_sync(0xFFFFFFFFu, s[j], 16);
+            s[j] += __shfl_xor_sync(0xFFFFFFFFu, s[j], 8);
+            s[j] += __shfl_xor_sync(0xFFFFFFFFu, s[j], 4);
+        }
+        const uint32_t b = b0 + (warp >> 1u) * 64u + nb * 8u + t * 2u;
+        if (g == 0u) {
+            float* dst = idx_scores + static_cast<size_t>(m) * max_blocks + b;
+            if (b < n_blks) dst[0] = s[0];
+            if (b + 1u < n_blks) dst[1] = s[1];
+        }
+    }
+}
+
+/* Grid: dim3(H_loc, (M + 63) / 64), Block: 128. The 512 latent columns go through in four steps of 128. */
+__global__ __launch_bounds__(128, 4)
+void k_l33_mla_v_unembed_scalar_gate_tc(
+    const float*         __restrict__ attn_lat, /* [M, H_loc, 512] FP32 */
+    const __nv_bfloat16* __restrict__ w_vc,     /* [H_loc, 128, 512] BF16 */
+    const float*         __restrict__ g_proj,   /* [M, H_loc] FP32 scalar gate per head (nullable) */
+    float*               __restrict__ o_out,    /* [M, H_loc, 128] FP32 */
+    uint32_t M, uint32_t H_loc)
+{
+    const uint32_t h = blockIdx.x, m0 = blockIdx.y * kL33TcRows;
+    if (h >= H_loc || m0 >= M) return;
+    __shared__ __align__(16) uint32_t s_a[kL33TcRows][kL33TcStrideA];
+    __shared__ __align__(16) uint32_t s_b[kL33TcK / 2u][kL33TcStrideB];
+    const uint32_t tid = threadIdx.x;
+    const float* lat = attn_lat + (static_cast<size_t>(m0) * H_loc + h) * kMlaKvLora;
+    const __nv_bfloat16* w = w_vc + static_cast<size_t>(h) * (kMlaVDim * kMlaKvLora);
+
+    float acc[2][8][4];
+    l33_tc_zero(acc);
+#pragma unroll 1
+    for (uint32_t k0 = 0u; k0 < kMlaKvLora; k0 += kL33TcK) {
+        l33_tc_load_a(s_a, lat + k0, static_cast<size_t>(H_loc) * kMlaKvLora, M - m0);
+        for (uint32_t i = tid; i < kL33TcCols * (kL33TcK / 8u); i += 128u) {
+            const uint32_t c = ((i >> 5u) & 7u) * 16u + ((i & 31u) >> 1u);          /* 16 columns a warp, */
+            const uint32_t k8 = (i >> 8u) * 2u + (i & 1u);                          /* 16 values of k each */
+            const uint4 x = l33_ld_stream_u4(w + static_cast<size_t>(c) * kMlaKvLora + k0 + k8 * 8u);
+            s_b[k8 * 4u + 0u][c] = x.x;
+            s_b[k8 * 4u + 1u][c] = x.y;
+            s_b[k8 * 4u + 2u][c] = x.z;
+            s_b[k8 * 4u + 3u][c] = x.w;
+        }
+        __syncthreads();
+        l33_tc_mac(acc, s_a, s_b);
+        __syncthreads();
+    }
+
+    const uint32_t warp = tid >> 5u, g = (tid & 31u) >> 2u, t = tid & 3u;
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t m = m0 + (warp & 1u) * 32u + i * 8u + g;
+        if (m >= M) continue;
+        const float gate = g_proj ? l33_sigmoid_f32(__ldg(&g_proj[static_cast<size_t>(m) * H_loc + h])) : 1.0f;
+        float* dst = o_out + (static_cast<size_t>(m) * H_loc + h) * kMlaVDim + (warp >> 1u) * 64u + t * 2u;
+#pragma unroll
+        for (uint32_t nb = 0u; nb < 8u; ++nb)
+            *reinterpret_cast<float2*>(dst + nb * 8u) =
+                make_float2(acc[i >> 1u][nb][(i & 1u) * 2u] * gate, acc[i >> 1u][nb][(i & 1u) * 2u + 1u] * gate);
+    }
+}
+
 __global__ __launch_bounds__(256, 2)
 void k_l33_mla_sdpa_csa_tc(
     const float*         __restrict__ q_abs,

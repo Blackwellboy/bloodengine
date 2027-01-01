@@ -6,6 +6,8 @@ pub enum ChatTemplateFamily {
     ChatMlQwen,
     Llama3,
     DeepSeekV4,
+    DeepSeekV3Chat,
+    DeepSeekV2Chat,
     Gemma34,
     Gemma3,
     MistralStrict,
@@ -17,6 +19,7 @@ pub enum ChatTemplateFamily {
     Lfm23,
     Inkling2,
     Glm4,
+    Glm5,
     KimiK2,
     MiniCpmO,
     Hy41,
@@ -29,7 +32,27 @@ pub enum ChatTemplateFamily {
 pub fn detect_chat_template_family(arch: str, model_id: str) -> ChatTemplateFamily {
     let a = std.text.ascii_lower_str(arch)
     let m = std.text.ascii_lower_str(model_id)
-    if a.contains("deepseek") || m.contains("deepseek") { return .DeepSeekV4 }
+    if a.contains("deepseek") || m.contains("deepseek") {
+        let is_v2 = a == "deepseek2"
+            || a.contains("deepseek_v2") || a.contains("deepseek-v2") || a.contains("deepseek2")
+            || m.contains("deepseek-v2") || m.contains("deepseek_v2") || m.contains("deepseek2")
+        let has_reason_marker = a.contains("r1") || m.contains("r1")
+            || a.contains("reason") || m.contains("reason")
+            || a.contains("think") || m.contains("think")
+            || a.contains("v3.1") || m.contains("v3.1") || a.contains("v31") || m.contains("v31")
+            || a.contains("v3.2") || m.contains("v3.2") || a.contains("v32") || m.contains("v32")
+            || a.contains("v4") || m.contains("v4") || m.contains("dsv4")
+            || m.contains("distill")
+        if is_v2 && !has_reason_marker {
+            return .DeepSeekV2Chat
+        }
+        let is_v3 = a == "deepseek_v3" || a == "deepseek-v3"
+            || m.contains("deepseek-v3") || m.contains("deepseek_v3")
+        if is_v3 && !has_reason_marker {
+            return .DeepSeekV3Chat
+        }
+        return .DeepSeekV4
+    }
     if a.contains("gemma3") || a.contains("gemma-3") || a.contains("gemma_3")
         || a.contains("gemma2") || a.contains("gemma-2") || a.contains("gemma_2")
         || m.contains("gemma-3") || m.contains("gemma3") || m.contains("gemma_3")
@@ -55,6 +78,11 @@ pub fn detect_chat_template_family(arch: str, model_id: str) -> ChatTemplateFami
     if a.contains("lfm") || m.contains("lfm2") || m.contains("lfm3") { return .Lfm23 }
     // Check `inkling` strictly before `ling` so `inkling` never collides with `Ling33`!
     if a.contains("inkling") || m.contains("inkling") { return .Inkling2 }
+    if a.contains("glm5") || a.contains("glm_5") || a.contains("glm-5")
+        || m.contains("glm5") || m.contains("glm_5") || m.contains("glm-5")
+    {
+        return .Glm5
+    }
     if a.contains("glm") || m.contains("glm") || a.contains("chatglm") || m.contains("chatglm") { return .Glm4 }
     if a.contains("kimi") || m.contains("kimi") || m.contains("moonshot") { return .KimiK2 }
     if a.contains("hunyuan") || a.contains("hy4") || a.contains("hy_v")
@@ -76,6 +104,52 @@ pub fn detect_chat_template_family(arch: str, model_id: str) -> ChatTemplateFami
     if a.contains("minicpm") || m.contains("minicpm") { return .MiniCpm }
     if a.contains("llama") || m.contains("llama-3") || m.contains("llama3") { return .Llama3 }
     .ChatMlQwen
+}
+
+/// Auto-detect chat template family inspecting an embedded GGUF/HF `tokenizer.chat_template` string
+/// when present so standalone GGUF bundles (e.g. `DeepSeek-V2-Lite-Chat.Q4_K_M.gguf` whose template
+/// uses `User: ...\n\nAssistant:` instead of ChatML or `<｜System｜>Reasoning Effort:`) render cleanly!
+pub fn detect_chat_template_family_with_template(
+    arch: str,
+    model_id: str,
+    chat_template: str,
+) -> ChatTemplateFamily {
+    if !chat_template.is_empty() {
+        if chat_template.contains("User:") && chat_template.contains("Assistant:")
+            && !chat_template.contains("<|im_start|>") && !chat_template.contains("<｜User｜>")
+        {
+            return .DeepSeekV2Chat
+        }
+        if chat_template.contains("<｜User｜>") && chat_template.contains("<｜Assistant｜>") {
+            if chat_template.contains("Reasoning Effort") {
+                return .DeepSeekV4
+            }
+            return .DeepSeekV3Chat
+        }
+        if chat_template.contains("[gMASK]<sop>") {
+            if chat_template.contains("Reasoning Effort") {
+                return .Glm5
+            }
+            return .Glm4
+        }
+        if chat_template.contains("<role>HUMAN</role>") { return .Ling33 }
+        if chat_template.contains("<|channel|>") && chat_template.contains("<|message|>") { return .Harmony }
+        if chat_template.contains("<|turn>") { return .Gemma34 }
+        if chat_template.contains("<start_of_turn>") { return .Gemma3 }
+        if chat_template.contains("[INST]") {
+            if chat_template.contains("[MODEL_SETTINGS]") { return .Mistral5 }
+            return .MistralStrict
+        }
+        if chat_template.contains("<|start_header_id|>") { return .Llama3 }
+        if chat_template.contains("<|im_start|>") {
+            let by_arch = detect_chat_template_family(arch, model_id)
+            if by_arch == .MiniMaxM3 || by_arch == .Lfm23 || by_arch == .MiniCpmO || by_arch == .MiMo || by_arch == .MiniCpm {
+                return by_arch
+            }
+            return .ChatMlQwen
+        }
+    }
+    detect_chat_template_family(arch, model_id)
 }
 
 /// Multimodal content part preserved across strict-alternation `system`/`developer` folding.
@@ -124,7 +198,7 @@ pub struct ToolDefSpec {
 
 /// Chat rendering knobs including `applying_utility_thinking_off`, `preserve_thinking`, and
 /// `drop_thinking_with_context_count`.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct ChatRenderOptions {
     pub add_generation_prompt: bool = true,
     pub enable_thinking: bool = true,
@@ -133,6 +207,7 @@ pub struct ChatRenderOptions {
     pub drop_thinking_with_context_count: u32 = 1u32,
     pub adaptive_thinking: bool = false,
     pub preserve_thinking: bool = false,
+    pub tool_choice_directive: str = "",
 }
 
 /// Deterministically disable reasoning/thinking for internal utility calls
@@ -146,6 +221,7 @@ pub fn ChatRenderOptions.applying_utility_thinking_off(opts: ChatRenderOptions) 
         drop_thinking_with_context_count: 0u32,
         adaptive_thinking: false,
         preserve_thinking: false,
+        tool_choice_directive: opts.tool_choice_directive.clone(),
     }
 }
 
@@ -192,7 +268,10 @@ pub fn fold_strict_alternation_messages(
     let saw_non_sys_on_ds = false
 
     for msg in messages {
-        if family == .DeepSeekV4 && (msg.role == "developer" || (msg.role == "system" && saw_non_sys_on_ds)) {
+        let raw_role_low = std.text.ascii_lower_str(msg.role.trim())
+        let is_ds_fold = (family == .DeepSeekV4 || family == .DeepSeekV3Chat || family == .DeepSeekV2Chat)
+            && (raw_role_low == "developer" || (raw_role_low == "system" && saw_non_sys_on_ds))
+        if is_ds_fold {
             if !msg.content.is_empty() {
                 if !pending_sys.is_empty() {
                     pending_sys.push("\n\n")
@@ -202,8 +281,10 @@ pub fn fold_strict_alternation_messages(
             continue
         }
 
-        let norm_role = if msg.role == "developer" && family != .Harmony {
+        let norm_role = if raw_role_low == "developer" && family != .Harmony {
             "system"
+        } else if !raw_role_low.is_empty() {
+            raw_role_low
         } else {
             msg.role.clone()
         }
@@ -284,7 +365,7 @@ pub fn fold_strict_alternation_messages(
 
     if !pending_sys.is_empty() {
         out.push(ChatMessage {
-            role: if strict || family == .DeepSeekV4 { "user" } else { "system" },
+            role: if strict || family == .DeepSeekV4 || family == .DeepSeekV3Chat || family == .DeepSeekV2Chat { "user" } else { "system" },
             content: pending_sys,
         })
     }
@@ -470,18 +551,38 @@ priv fn mistral5_reasoning_effort_str(opts: ChatRenderOptions) -> str {
     }
 }
 
+priv fn glm5_reasoning_effort_label(opts: ChatRenderOptions) -> str {
+    match opts.reasoning_effort {
+        .None | .Low => "Low",
+        .Medium | .High => "High",
+        .XHigh => "Max",
+    }
+}
+
+priv fn append_tool_choice_directive_if_any(mut out: str, directive: str) {
+    if !directive.is_empty() {
+        out.push("\n")
+        out.push(directive)
+    }
+}
+
 priv fn render_preamble(
     family: ChatTemplateFamily,
     tools_json: str,
     opts: ChatRenderOptions,
 ) -> str {
     let out = ""
+    let dir = opts.tool_choice_directive
     match family {
         .Llama3 => {
             out.push("<|begin_of_text|>")
-            if !tools_json.is_empty() {
-                out.push("<|start_header_id|>system<|end_header_id|>\n\nTools: ")
-                out.push(tools_json)
+            if !tools_json.is_empty() || !dir.is_empty() {
+                out.push("<|start_header_id|>system<|end_header_id|>\n\n")
+                if !tools_json.is_empty() {
+                    out.push("Tools: ")
+                    out.push(tools_json)
+                }
+                append_tool_choice_directive_if_any(mut out, dir)
                 out.push("<|eot_id|>")
             }
         },
@@ -493,21 +594,54 @@ priv fn render_preamble(
                 out.push(tools_json)
                 out.push("</tools>")
             }
+            append_tool_choice_directive_if_any(mut out, dir)
             out.push("\n")
+        },
+        .DeepSeekV3Chat => {
+            out.push("<｜begin▁of▁sentence｜>")
+            if !tools_json.is_empty() || !dir.is_empty() {
+                out.push("<｜System｜>")
+                if !tools_json.is_empty() {
+                    out.push("<tools>")
+                    out.push(tools_json)
+                    out.push("</tools>")
+                }
+                append_tool_choice_directive_if_any(mut out, dir)
+                out.push("\n")
+            }
+        },
+        .DeepSeekV2Chat => {
+            out.push("<｜begin▁of▁sentence｜>")
+            if !tools_json.is_empty() || !dir.is_empty() {
+                if !tools_json.is_empty() {
+                    out.push("Tools: ")
+                    out.push(tools_json)
+                }
+                append_tool_choice_directive_if_any(mut out, dir)
+                out.push("\n\n")
+            }
         },
         .Gemma34 => {
             out.push("<bos>")
-            if !tools_json.is_empty() {
-                out.push("<|turn>developer\n<|tool>")
-                out.push(tools_json)
-                out.push("<tool|>\n<turn|>\n")
+            if !tools_json.is_empty() || !dir.is_empty() {
+                out.push("<|turn>developer\n")
+                if !tools_json.is_empty() {
+                    out.push("<|tool>")
+                    out.push(tools_json)
+                    out.push("<tool|>")
+                }
+                append_tool_choice_directive_if_any(mut out, dir)
+                out.push("\n<turn|>\n")
             }
         },
         .Gemma3 => {
             out.push("<bos>")
-            if !tools_json.is_empty() {
+            if !tools_json.is_empty() || !dir.is_empty() {
                 out.push("<start_of_turn>developer\n")
-                out.push(tools_json)
+                if !tools_json.is_empty() {
+                    out.push(tools_json)
+                }
+                append_tool_choice_directive_if_any(mut out, dir)
                 out.push("<end_of_turn>\n")
             }
         },
@@ -517,6 +651,11 @@ priv fn render_preamble(
                 out.push("[AVAILABLE_TOOLS]")
                 out.push(tools_json)
                 out.push("[/AVAILABLE_TOOLS]")
+            }
+            if !dir.is_empty() {
+                out.push("[INST] ")
+                out.push(dir)
+                out.push(" [/INST]")
             }
         },
         .Mistral5 => {
@@ -529,34 +668,57 @@ priv fn render_preamble(
             out.push("[MODEL_SETTINGS]{\"reasoning_effort\": \"")
             out.push(mistral5_reasoning_effort_str(opts))
             out.push("\"}[/MODEL_SETTINGS]")
+            if !dir.is_empty() {
+                out.push("[SYSTEM_PROMPT]")
+                out.push(dir)
+                out.push("[/SYSTEM_PROMPT]")
+            }
         },
         .Harmony => {
-            if !tools_json.is_empty() {
-                out.push("<|start|>developer<|message|>Tools: ")
-                out.push(tools_json)
+            if !tools_json.is_empty() || !dir.is_empty() {
+                out.push("<|start|>developer<|message|>")
+                if !tools_json.is_empty() {
+                    out.push("Tools: ")
+                    out.push(tools_json)
+                }
+                append_tool_choice_directive_if_any(mut out, dir)
                 out.push("<|end|>")
             }
         },
         .Lfm23 => {
             out.push("<|startoftext|>")
-            if !tools_json.is_empty() {
-                out.push("<|im_start|>system\n<|tool_list_start|>")
-                out.push(tools_json)
-                out.push("<|tool_list_end|><|im_end|>\n")
+            if !tools_json.is_empty() || !dir.is_empty() {
+                out.push("<|im_start|>system\n")
+                if !tools_json.is_empty() {
+                    out.push("<|tool_list_start|>")
+                    out.push(tools_json)
+                    out.push("<|tool_list_end|>")
+                }
+                append_tool_choice_directive_if_any(mut out, dir)
+                out.push("<|im_end|>\n")
             }
         },
         .Inkling2 => {
-            if !tools_json.is_empty() {
-                out.push("<|message_system|><|content_text|>Tools: ")
-                out.push(tools_json)
+            if !tools_json.is_empty() || !dir.is_empty() {
+                out.push("<|message_system|><|content_text|>")
+                if !tools_json.is_empty() {
+                    out.push("Tools: ")
+                    out.push(tools_json)
+                }
+                append_tool_choice_directive_if_any(mut out, dir)
                 out.push("<|end_message|>")
             }
         },
         .ChatMlQwen | .MiniMaxM3 | .MiniCpmO | .MiMo | .MiniCpm => {
-            if !tools_json.is_empty() {
-                out.push("<|im_start|>system\n<tools>\n")
-                out.push(tools_json)
-                out.push("\n</tools><|im_end|>\n")
+            if !tools_json.is_empty() || !dir.is_empty() {
+                out.push("<|im_start|>system\n")
+                if !tools_json.is_empty() {
+                    out.push("<tools>\n")
+                    out.push(tools_json)
+                    out.push("\n</tools>")
+                }
+                append_tool_choice_directive_if_any(mut out, dir)
+                out.push("<|im_end|>\n")
             }
         },
         .MuseGlimmer => {
@@ -565,7 +727,7 @@ priv fn render_preamble(
                 opts.enable_thinking,
                 opts.utility_task,
             )
-            if strength > 0u32 || !tools_json.is_empty() {
+            if strength > 0u32 || !tools_json.is_empty() || !dir.is_empty() {
                 out.push("<|start|>system<|message|>")
                 if strength > 0u32 {
                     out.push("Reasoning strength: ${strength}")
@@ -573,52 +735,120 @@ priv fn render_preamble(
                         out.push("\n\nTools: ")
                         out.push(tools_json)
                     }
-                } else {
+                } else if !tools_json.is_empty() {
                     out.push("Tools: ")
                     out.push(tools_json)
                 }
+                append_tool_choice_directive_if_any(mut out, dir)
                 out.push("<|eot|>")
             }
         },
         .Ernie55 => {
-            if !tools_json.is_empty() {
-                out.push("<ernie:system>Tools: ")
-                out.push(tools_json)
+            if !tools_json.is_empty() || !dir.is_empty() {
+                out.push("<ernie:system>")
+                if !tools_json.is_empty() {
+                    out.push("Tools: ")
+                    out.push(tools_json)
+                }
+                append_tool_choice_directive_if_any(mut out, dir)
                 out.push("</ernie:system>\n")
             }
         },
         .Glm4 => {
             out.push("[gMASK]<sop>")
+            if !tools_json.is_empty() || !dir.is_empty() {
+                out.push("<|system|>\n")
+                if !tools_json.is_empty() {
+                    out.push("# Tools\n\n<tools>\n")
+                    out.push(tools_json)
+                    out.push("\n</tools>")
+                }
+                append_tool_choice_directive_if_any(mut out, dir)
+            }
+        },
+        .Glm5 => {
+            out.push("[gMASK]<sop><|system|>Reasoning Effort: ")
+            out.push(glm5_reasoning_effort_label(opts))
             if !tools_json.is_empty() {
-                out.push("<|system|>\n# Tools\n\n<tools>\n")
+                out.push("\n# Tools\n\n<tools>\n")
                 out.push(tools_json)
                 out.push("\n</tools>")
             }
+            append_tool_choice_directive_if_any(mut out, dir)
         },
         .KimiK2 => {
-            if !tools_json.is_empty() {
+            if !tools_json.is_empty() || !dir.is_empty() {
                 out.push("<|im_system|>tool_declare<|im_middle|>")
-                out.push(tools_json)
+                if !tools_json.is_empty() {
+                    out.push(tools_json)
+                }
+                append_tool_choice_directive_if_any(mut out, dir)
                 out.push("<|im_end|>")
             }
         },
         .Hy41 => {
             out.push("<｜hy_begin▁of▁sentence｜>")
-            if !tools_json.is_empty() {
-                out.push("<｜hy_System｜><tools>\n")
-                out.push(tools_json)
-                out.push("\n</tools>\n")
+            if !tools_json.is_empty() || !dir.is_empty() {
+                out.push("<｜hy_System｜>")
+                if !tools_json.is_empty() {
+                    out.push("<tools>\n")
+                    out.push(tools_json)
+                    out.push("\n</tools>")
+                }
+                append_tool_choice_directive_if_any(mut out, dir)
+                out.push("\n")
             }
         },
         .Ling33 => {
-            if !tools_json.is_empty() {
-                out.push("<role>SYSTEM</role><tools>\n")
-                out.push(tools_json)
-                out.push("\n</tools><|role_end|>")
+            if !tools_json.is_empty() || !dir.is_empty() {
+                out.push("<role>SYSTEM</role>")
+                if !tools_json.is_empty() {
+                    out.push("<tools>\n")
+                    out.push(tools_json)
+                    out.push("\n</tools>")
+                }
+                append_tool_choice_directive_if_any(mut out, dir)
+                out.push("<|role_end|>")
             }
         },
     }
     out
+}
+
+/// Reorder a JSON object's top-level keys to honor `argument_order` (preserving any unlisted keys
+/// afterward so an incomplete order can never drop an argument!). Keeps KV prefix boundaries intact
+/// when re-rendering serialized multi-turn tool call history.
+pub fn reorder_json_object_by_key_order(args_json: str, argument_order: [str]) -> str {
+    let t = args_json.trim()
+    if t.is_empty() {
+        return "{}"
+    }
+    if argument_order.is_empty() {
+        return t
+    }
+    let fields = extract_tool_args_fields_ordered(t, argument_order)
+    if fields.is_empty() {
+        return t
+    }
+    let out = "{"
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(std.json.encode(fields[i].0))
+        out.push(":")
+        if fields[i].1 {
+            out.push(std.json.encode(fields[i].2))
+        } else {
+            out.push(fields[i].2)
+        }
+        i += 1u64
+    }
+    out.push("}")
+    out
+}
+
+priv fn safe_tool_args_json_ordered(tc: ParsedToolCall) -> str {
+    reorder_json_object_by_key_order(tc.arguments_json, tc.argument_order)
 }
 
 priv fn safe_tool_args_json(raw_args: str) -> str {
@@ -650,8 +880,38 @@ priv fn extract_tool_args_fields(args_json: str) -> Vec<(str, bool, str)> {
     out
 }
 
-priv fn format_gemma_call_args(args_json: str, str_delim: str) -> str {
-    let fields = extract_tool_args_fields(args_json)
+/// Extract top-level JSON object fields ordered strictly by `argument_order` first, followed by
+/// any remaining keys in original order so no parameter is ever dropped.
+priv fn extract_tool_args_fields_ordered(args_json: str, argument_order: [str]) -> Vec<(str, bool, str)> {
+    let raw_fields = extract_tool_args_fields(args_json)
+    if argument_order.is_empty() || raw_fields.len() <= 1u64 {
+        return raw_fields
+    }
+    let out: Vec<(str, bool, str)> = Vec.with_capacity(raw_fields.len())
+    let used: Vec<bool> = Vec.filled(raw_fields.len(), false)
+    for want_k in argument_order {
+        let fi: u64 = 0u64
+        while fi < raw_fields.len() {
+            if !used[fi] && raw_fields[fi].0 == want_k {
+                used[fi] = true
+                out.push((raw_fields[fi].0.clone(), raw_fields[fi].1, raw_fields[fi].2.clone()))
+                break
+            }
+            fi += 1u64
+        }
+    }
+    let ri: u64 = 0u64
+    while ri < raw_fields.len() {
+        if !used[ri] {
+            out.push((raw_fields[ri].0.clone(), raw_fields[ri].1, raw_fields[ri].2.clone()))
+        }
+        ri += 1u64
+    }
+    out
+}
+
+priv fn format_gemma_call_args_ordered(tc: ParsedToolCall, str_delim: str) -> str {
+    let fields = extract_tool_args_fields_ordered(tc.arguments_json, tc.argument_order)
     if fields.is_empty() {
         return "{}"
     }
@@ -675,7 +935,7 @@ priv fn format_gemma_call_args(args_json: str, str_delim: str) -> str {
 }
 
 priv fn format_lfm_pythonic_call(tc: ParsedToolCall) -> str {
-    let fields = extract_tool_args_fields(tc.arguments_json)
+    let fields = extract_tool_args_fields_ordered(tc.arguments_json, tc.argument_order)
     let out = tc.name.clone()
     out.push("(")
     let i: u64 = 0u64
@@ -698,7 +958,7 @@ priv fn append_dsml_invoke(mut out: str, tc: ParsedToolCall) {
     out.push("<｜DSML｜invoke name=")
     out.push(std.json.encode(tc.name))
     out.push(">")
-    let fields = extract_tool_args_fields(tc.arguments_json)
+    let fields = extract_tool_args_fields_ordered(tc.arguments_json, tc.argument_order)
     for (k, is_s, val) in fields {
         out.push("\n<｜DSML｜parameter name=")
         out.push(std.json.encode(k))
@@ -753,7 +1013,7 @@ priv fn render_single_turn(
                         out.push("<tool_call>\n{\"name\": ")
                         out.push(std.json.encode(tc.name))
                         out.push(", \"arguments\": ")
-                        out.push(safe_tool_args_json(tc.arguments_json))
+                        out.push(safe_tool_args_json_ordered(tc))
                         out.push("}\n</tool_call>")
                         ci += 1u64
                     }
@@ -785,7 +1045,7 @@ priv fn render_single_turn(
                         out.push("<tool_call>\n{\"name\": ")
                         out.push(std.json.encode(tc.name))
                         out.push(", \"arguments\": ")
-                        out.push(safe_tool_args_json(tc.arguments_json))
+                        out.push(safe_tool_args_json_ordered(tc))
                         out.push("}\n</tool_call>")
                         ci += 1u64
                     }
@@ -817,7 +1077,7 @@ priv fn render_single_turn(
                         out.push("<tool_call>\n{\"name\": ")
                         out.push(std.json.encode(tc.name))
                         out.push(", \"arguments\": ")
-                        out.push(safe_tool_args_json(tc.arguments_json))
+                        out.push(safe_tool_args_json_ordered(tc))
                         out.push("}\n</tool_call>")
                         ci += 1u64
                     }
@@ -846,7 +1106,7 @@ priv fn render_single_turn(
                         out.push("<invoke name=")
                         out.push(std.json.encode(tc.name))
                         out.push(">")
-                        for (k, _, val) in extract_tool_args_fields(tc.arguments_json) {
+                        for (k, _, val) in extract_tool_args_fields_ordered(tc.arguments_json, tc.argument_order) {
                             out.push("<parameter name=")
                             out.push(std.json.encode(k))
                             out.push(">")
@@ -892,7 +1152,7 @@ priv fn render_single_turn(
                 out.push("<|eot_id|>")
             }
         },
-        .DeepSeekV4 => {
+        .DeepSeekV4 | .DeepSeekV3Chat => {
             if msg.role == "system" {
                 out.push("<｜System｜>")
                 out.push(body)
@@ -903,7 +1163,7 @@ priv fn render_single_turn(
                 out.push("</｜DSML｜result>\n</｜DSML｜function_results>")
             } else if msg.role == "assistant" {
                 out.push("<｜Assistant｜>")
-                if !think_text.is_empty() {
+                if family == .DeepSeekV4 && !think_text.is_empty() {
                     out.push("<think>")
                     out.push(think_text)
                     out.push("</think>")
@@ -923,6 +1183,26 @@ priv fn render_single_turn(
             } else {
                 out.push("<｜User｜>")
                 out.push(body)
+            }
+        },
+        .DeepSeekV2Chat => {
+            if msg.role == "system" {
+                out.push(body)
+                out.push("\n\n")
+            } else if msg.role == "tool" {
+                out.push("User: [tool:")
+                out.push(eff_tool_name)
+                out.push("] ")
+                out.push(body)
+                out.push("\n\n")
+            } else if msg.role == "assistant" {
+                out.push("Assistant: ")
+                out.push(body)
+                out.push("<｜end▁of▁sentence｜>")
+            } else {
+                out.push("User: ")
+                out.push(body)
+                out.push("\n\n")
             }
         },
         .Gemma34 => {
@@ -952,7 +1232,7 @@ priv fn render_single_turn(
                     for tc in msg.tool_calls {
                         out.push("<|tool_call>call:")
                         out.push(tc.name)
-                        out.push(format_gemma_call_args(tc.arguments_json, "<|\"|>"))
+                        out.push(format_gemma_call_args_ordered(tc, "<|\"|>"))
                         out.push("<tool_call|>")
                     }
                 }
@@ -976,7 +1256,7 @@ priv fn render_single_turn(
                     for tc in msg.tool_calls {
                         out.push("<start_function_call>call:")
                         out.push(tc.name)
-                        out.push(format_gemma_call_args(tc.arguments_json, "<escape>"))
+                        out.push(format_gemma_call_args_ordered(tc, "<escape>"))
                         out.push("<end_function_call>")
                     }
                 }
@@ -1218,7 +1498,7 @@ priv fn render_single_turn(
                 out.push("<|end_message|>")
             }
         },
-        .Glm4 => {
+        .Glm4 | .Glm5 => {
             if msg.role == "tool" || msg.role == "observation" {
                 out.push("<|observation|>\n")
                 out.push(body)
@@ -1239,7 +1519,7 @@ priv fn render_single_turn(
                 for tc in msg.tool_calls {
                     out.push("\n<tool_call>")
                     out.push(tc.name)
-                    for (k, _, val) in extract_tool_args_fields(tc.arguments_json) {
+                    for (k, _, val) in extract_tool_args_fields_ordered(tc.arguments_json, tc.argument_order) {
                         out.push("\n<arg_key>")
                         out.push(k)
                         out.push("</arg_key><arg_value>")
@@ -1359,7 +1639,7 @@ priv fn render_single_turn(
                         out.push("<tool_call>\n{\"name\": ")
                         out.push(std.json.encode(tc.name))
                         out.push(", \"arguments\": ")
-                        out.push(safe_tool_args_json(tc.arguments_json))
+                        out.push(safe_tool_args_json_ordered(tc))
                         out.push("}\n</tool_call>")
                         ci += 1u64
                     }
@@ -1408,6 +1688,8 @@ priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOpt
             }
             (base, strip_off)
         },
+        .DeepSeekV3Chat => ("<｜Assistant｜>", 17u32),
+        .DeepSeekV2Chat => ("Assistant:", 10u32),
         .Gemma34 => {
             let base = "<|turn>model\n"
             let strip_off = base.len().to_u32()
@@ -1468,6 +1750,12 @@ priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOpt
             } else if opts.utility_task {
                 base.push("<think>\n\n</think>\n")
             }
+            (base, strip_off)
+        },
+        .Glm5 => {
+            let base = "<|assistant|>"
+            let strip_off = base.len().to_u32()
+            base.push("<think>")
             (base, strip_off)
         },
         .KimiK2 => {
@@ -1717,7 +2005,11 @@ pub fn RenderMemoCache.render_incremental(
     // Compute cumulative per-turn SHA-256 & FNV-1a digests
     let sha = std.crypto.Sha256.new()
     let fnv: u64 = 14695981039346656037u64
-    let fam_tag = "${family}|${eff_opts.enable_thinking}|${eff_opts.reasoning_effort}|${eff_opts.utility_task}|"
+    let fam_tag = if eff_opts.tool_choice_directive.is_empty() {
+        "${family}|${eff_opts.enable_thinking}|${eff_opts.reasoning_effort}|${eff_opts.utility_task}|"
+    } else {
+        "${family}|${eff_opts.enable_thinking}|${eff_opts.reasoning_effort}|${eff_opts.utility_task}|tc=${eff_opts.tool_choice_directive}|"
+    }
     sha.update(std.bytes.of_str(fam_tag))
     sha.update(std.bytes.of_str(preamble))
     fnv = fnv1a_extend(fnv, std.bytes.of_str(fam_tag))
@@ -1990,4 +2282,281 @@ pub fn parse_declared_reasoning_effort_config(raw_json: [u8]) -> Option<Declared
         })
     }
     .None
+}
+
+// ============================================================================
+// Family Reasoning Effort Policy Registry, Dual-Control Conflict Guard &
+// Bailing Template Enable-Thinking Detection
+// ============================================================================
+
+/// Family-specific reasoning-effort capability metadata declaring the template key,
+/// ordered effort vocabulary, default effort, and whether reasoning can be disabled.
+@derive(Eq, Show)
+pub struct ReasoningEffortPolicy {
+    pub family_name: str,
+    pub template_key: str,
+    pub supported_efforts: Vec<str>,
+    pub default_effort: str,
+    pub supports_disabling: bool,
+    pub off_effort: str = "",
+}
+
+/// Query the authoritative family reasoning-effort policy for `(arch, model_id)`:
+/// - `glm5`: key `"reasoning_effort"`, efforts `["low", "high", "max"]`, default `"max"`, `supports_disabling: false`
+/// - `muse_glimmer`: key `"reasoning_strength"`, efforts `["low", "medium", "high", "xhigh"]`, default `"medium"`, `supports_disabling: true`
+/// - `deepseek_v4`: key `"reasoning_effort"`, efforts `["low", "medium", "high", "xhigh"]`, default `"medium"`, `supports_disabling: true`
+/// - `hunyuan`: key `"reasoning_effort"`, efforts `["low", "medium", "high"]`, default `"medium"`, `supports_disabling: true`, `off_effort: "no_think"`
+/// - `gpt_oss` / `harmony`: key `"reasoning_effort"`, efforts `["low", "medium", "high"]`, default `"medium"`, `supports_disabling: false`
+/// - `mistral5`: key `"reasoning_effort"`, efforts `["low", "medium", "high"]`, default `"medium"`, `supports_disabling: false`
+/// - `qwen4` / `qwen3`: key `"enable_thinking"`, efforts `["none", "low", "medium", "high"]`, default `"medium"`, `supports_disabling: true`
+/// - `bailing` / `ling3`: key `"enable_thinking"`, efforts `["none", "medium"]`, default `"medium"`, `supports_disabling: true`
+pub fn reasoning_effort_policy_for_model(arch: str, model_id: str) -> Option<ReasoningEffortPolicy> {
+    if is_explicitly_non_reasoning_model(arch, model_id) {
+        return .None
+    }
+    let a = std.text.ascii_lower_str(arch)
+    let m = std.text.ascii_lower_str(model_id)
+
+    if a.contains("glm5") || a.contains("glm_5") || a.contains("glm-5")
+        || m.contains("glm5") || m.contains("glm_5") || m.contains("glm-5")
+    {
+        return .Some(ReasoningEffortPolicy {
+            family_name: "glm5",
+            template_key: "reasoning_effort",
+            supported_efforts: ["low", "high", "max"],
+            default_effort: "max",
+            supports_disabling: false,
+            off_effort: "",
+        })
+    }
+    if a.contains("muse") || m.contains("glimmer") {
+        return .Some(ReasoningEffortPolicy {
+            family_name: "muse_glimmer",
+            template_key: "reasoning_strength",
+            supported_efforts: ["low", "medium", "high", "xhigh"],
+            default_effort: "medium",
+            supports_disabling: true,
+            off_effort: "none",
+        })
+    }
+    if a.contains("deepseek") || m.contains("deepseek") {
+        return .Some(ReasoningEffortPolicy {
+            family_name: "deepseek_v4",
+            template_key: "reasoning_effort",
+            supported_efforts: ["low", "medium", "high", "xhigh"],
+            default_effort: "medium",
+            supports_disabling: true,
+            off_effort: "",
+        })
+    }
+    if a.contains("hunyuan") || a.contains("hy4") || a.contains("hy_v") || m.contains("hunyuan") || m.contains("hy-4") || m.contains("hy4") {
+        return .Some(ReasoningEffortPolicy {
+            family_name: "hunyuan",
+            template_key: "reasoning_effort",
+            supported_efforts: ["low", "medium", "high"],
+            default_effort: "medium",
+            supports_disabling: true,
+            off_effort: "no_think",
+        })
+    }
+    if a.contains("gpt_oss") || a.contains("harmony") || m.contains("gpt-oss") || m.contains("gpt_oss") || m.contains("harmony") {
+        return .Some(ReasoningEffortPolicy {
+            family_name: "harmony",
+            template_key: "reasoning_effort",
+            supported_efforts: ["low", "medium", "high"],
+            default_effort: "medium",
+            supports_disabling: false,
+            off_effort: "",
+        })
+    }
+    if a.contains("nemochonk") || a.contains("mistral5") || a.contains("mistral_5")
+        || a.contains("mistral_large4") || a.contains("mistral_large5")
+        || m.contains("nemochonk") || m.contains("mistral-5") || m.contains("mistral-large-4") || m.contains("mistral-large-5")
+    {
+        return .Some(ReasoningEffortPolicy {
+            family_name: "mistral5",
+            template_key: "reasoning_effort",
+            supported_efforts: ["low", "medium", "high"],
+            default_effort: "medium",
+            supports_disabling: false,
+            off_effort: "",
+        })
+    }
+    if a.contains("bailing") || a.contains("ling3") || a.contains("ling_") || a == "ling"
+        || m.contains("bailing") || m.contains("ling-3") || m.contains("ling3") || m.contains("ring-")
+    {
+        return .Some(ReasoningEffortPolicy {
+            family_name: "bailing",
+            template_key: "enable_thinking",
+            supported_efforts: ["none", "medium"],
+            default_effort: "medium",
+            supports_disabling: true,
+            off_effort: "none",
+        })
+    }
+    if a.contains("qwen3") || a.contains("qwen4") || m.contains("qwen3") || m.contains("qwen-3") || m.contains("qwen4") || m.contains("qwq") {
+        return .Some(ReasoningEffortPolicy {
+            family_name: "qwen",
+            template_key: "enable_thinking",
+            supported_efforts: ["none", "low", "medium", "high"],
+            default_effort: "medium",
+            supports_disabling: true,
+            off_effort: "none",
+        })
+    }
+    .None
+}
+
+/// Explicit request-level thinking/effort controls for dual-control conflict resolution.
+@derive(Copy, Eq, Show)
+pub struct DualControlReasoningRequest {
+    pub explicit_enable_thinking: Option<bool> = .None,
+    pub explicit_effort: Option<ReasoningEffort> = .None,
+}
+
+/// Bundle-stamped reasoning defaults (tier 2 behind explicit HTTP request params).
+@derive(Copy, Eq, Show)
+pub struct BundleReasoningDefaults {
+    pub default_enable_thinking: Option<bool> = .None,
+    pub default_effort: Option<ReasoningEffort> = .None,
+}
+
+/// Resolved dual-control reasoning output guaranteed free of contradictory thinking+effort pairs.
+@derive(Copy, Eq, Show)
+pub struct ResolvedReasoningControls {
+    pub enable_thinking: bool,
+    pub reasoning_effort: ReasoningEffort,
+    pub synthesize_enable_thinking_kwarg: Option<bool>,
+}
+
+/// Resolve dual-control `enable_thinking` + `reasoning_effort` without cross-control bundle conflicts:
+/// - Explicit `enable_thinking: false` NEVER inherits a bundle default `reasoning_effort` (which crashes
+///   dual-control templates expecting `enable_thinking=false` with no conflicting effort!).
+/// - Explicit `reasoning_effort: Low|Medium|High|XHigh` NEVER inherits a contradictory bundle `enable_thinking: false`.
+/// - Explicit `reasoning_effort: None` disables thinking and NEVER inherits bundle `enable_thinking: true`.
+/// - Bundle default `enable_thinking: Some(true)` synthesizes nothing (`.None`) so the template's own
+///   default applies; only an explicit `false` synthesizes `Some(false)`.
+pub fn resolve_dual_control_reasoning(
+    req: DualControlReasoningRequest,
+    bundle: BundleReasoningDefaults,
+) -> ResolvedReasoningControls {
+    let eff_thinking = true
+    let eff_effort: ReasoningEffort = .Medium
+    let synth_kwarg: Option<bool> = .None
+
+    if req.explicit_enable_thinking is .Some(false) {
+        return ResolvedReasoningControls {
+            enable_thinking: false,
+            reasoning_effort: .None,
+            synthesize_enable_thinking_kwarg: .Some(false),
+        }
+    }
+
+    if req.explicit_effort is .Some(re) {
+        if re == .None {
+            return ResolvedReasoningControls {
+                enable_thinking: false,
+                reasoning_effort: .None,
+                synthesize_enable_thinking_kwarg: .Some(false),
+            }
+        }
+        return ResolvedReasoningControls {
+            enable_thinking: true,
+            reasoning_effort: re,
+            synthesize_enable_thinking_kwarg: match req.explicit_enable_thinking {
+                .Some(true) => .Some(true),
+                _ => .None,
+            },
+        }
+    }
+
+    if req.explicit_enable_thinking is .Some(true) {
+        let non_off_bundle: ReasoningEffort = match bundle.default_effort {
+            .Some(be) if be != .None => be,
+            _ => .Medium,
+        }
+        return ResolvedReasoningControls {
+            enable_thinking: true,
+            reasoning_effort: non_off_bundle,
+            synthesize_enable_thinking_kwarg: .Some(true),
+        }
+    }
+
+    // No explicit request override -> consult bundle defaults without synthesizing `true` needlessly!
+    if bundle.default_enable_thinking == .Some(false) || bundle.default_effort == .Some(.None) {
+        eff_thinking = false
+        eff_effort = .None
+        synth_kwarg = .Some(false)
+    } else if bundle.default_effort is .Some(be) {
+        eff_thinking = true
+        eff_effort = be
+        synth_kwarg = .None
+    }
+    ResolvedReasoningControls {
+        enable_thinking: eff_thinking,
+        reasoning_effort: eff_effort,
+        synthesize_enable_thinking_kwarg: synth_kwarg,
+    }
+}
+
+/// Returns `true` iff a Bailing / Ling-3 chat template reads the `enable_thinking` kwarg directly
+/// (and therefore renders `"detailed thinking on/off"` at the trained end-of-SYSTEM position itself!).
+pub fn bailing_template_reads_enable_thinking(chat_template: str) -> bool {
+    chat_template.contains("enable_thinking is defined")
+        || chat_template.contains("enable_thinking is not defined")
+}
+
+/// Explicit mode for Bailing / Ling-3 thinking directive application (makes invalid combinations unrepresentable).
+@derive(Copy, Eq, Show)
+pub enum BailingThinkingDirectiveMode {
+    TemplateReadsKwarg,
+    LegacyPrepend { enable_thinking: bool },
+}
+
+/// Apply Bailing thinking directive to `messages`:
+/// - `.TemplateReadsKwarg` (e.g. Ling-3.0+ templates reading `enable_thinking`): leaves messages completely
+///   untouched so the template emits `"detailed thinking on/off"` at the trained end-of-SYSTEM slot!
+/// - `.LegacyPrepend { enable_thinking }`: for legacy Bailing templates that ignore `enable_thinking`,
+///   prepends `"detailed thinking on/off"` to the leading system message (or inserts one if absent).
+pub fn apply_bailing_thinking_directive(
+    messages: [ChatMessage],
+    mode: BailingThinkingDirectiveMode,
+) -> Vec<ChatMessage> {
+    let out: Vec<ChatMessage> = Vec.with_capacity(messages.len() + 1u64)
+    for m in messages {
+        out.push(ChatMessage {
+            role: m.role.clone(),
+            content: m.content.clone(),
+            parts: m.parts.view_of().to_vec(),
+            reasoning_content: m.reasoning_content.clone(),
+            tool_calls: clone_parsed_tool_calls(m.tool_calls),
+            tool_call_id: m.tool_call_id.clone(),
+            name: m.name.clone(),
+            redacted_thinking: m.redacted_thinking.clone(),
+            media_count: m.media_count,
+        })
+    }
+    let enable_thinking = match mode {
+        .TemplateReadsKwarg => { return out },
+        .LegacyPrepend { enable_thinking } => enable_thinking,
+    }
+    let directive = if enable_thinking { "detailed thinking on" } else { "detailed thinking off" }
+    if !out.is_empty() && std.text.ascii_lower_str(out[0].role.trim()) == "system" {
+        let low = std.text.ascii_lower_str(out[0].content)
+        if !low.contains("detailed thinking on") && !low.contains("detailed thinking off") {
+            let prep = directive.clone()
+            if !out[0].content.is_empty() {
+                prep.push("\n\n")
+                prep.push(out[0].content)
+            }
+            out[0].content = prep
+        }
+        return out
+    }
+    let with_sys: Vec<ChatMessage> = Vec.with_capacity(out.len() + 1u64)
+    with_sys.push(ChatMessage { role: "system", content: directive })
+    for m in move out {
+        with_sys.push(move m)
+    }
+    with_sys
 }

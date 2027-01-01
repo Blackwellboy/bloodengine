@@ -935,3 +935,46 @@ test "wave17c: --kv-cache int4, --spark-so, --engram-cache-mb, --expert-lookahea
         assert parse_run_config(["serve", "--expert-lookahead"], true).is_err()
     }
 }
+
+test "wave21e-live-bug1: --max-context auto preserves 0u32 in BeRuntimeConfigV2 instead of hardcoded 32768u32" {
+    provide { std.sys.Host } {
+        // Explicit `--max-context auto` at `--max-batch 16` must pass `0u32` (auto) to native v2 engine!
+        let r_auto = parse_run_config(
+            ["serve", "--model", "/models/qwen", "--max-context", "auto", "--max-batch", "16"],
+            true,
+        )
+        assert r_auto.is_ok()
+        if r_auto is .Ok(c_auto) {
+            assert c_auto.max_context == 0u32
+            assert c_auto.max_batch == 16u32
+            let rt_auto = build_metal_runtime_config(c_auto)
+            assert rt_auto.max_context == 0u32
+            assert rt_auto.max_batch == 16u32
+        }
+
+        // Omitted `--max-context` defaults to auto (`0u32`) and MUST NOT overwrite to `32768u32`!
+        let r_def = parse_run_config(
+            ["serve", "--model", "/models/qwen", "--max-batch", "16"],
+            true,
+        )
+        assert r_def.is_ok()
+        if r_def is .Ok(c_def) {
+            assert c_def.max_context == 0u32
+            let rt_def = build_metal_runtime_config(c_def)
+            assert rt_def.max_context == 0u32
+        }
+
+        // Explicit numeric `--max-context 8192` is passed through verbatim.
+        let r_num = parse_run_config(
+            ["serve", "--model", "/models/qwen", "--max-context", "8192", "--max-batch", "8"],
+            true,
+        )
+        assert r_num.is_ok()
+        if r_num is .Ok(c_num) {
+            assert c_num.max_context == 8192u32
+            let rt_num = build_metal_runtime_config(c_num)
+            assert rt_num.max_context == 8192u32
+            assert rt_num.max_batch == 8u32
+        }
+    }
+}

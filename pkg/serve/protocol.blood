@@ -58,6 +58,42 @@ pub struct NormalizedRequest {
 // OpenAI `/v1/chat/completions` Streaming Protocol Types & Builders
 // ============================================================================
 
+/// Structured prefill/decode performance timings emitted on `stream_options.include_usage` chunks.
+@derive(Copy, std.Json, Eq, Show)
+pub struct OpenAiTimings {
+    pub prompt_n: u32
+    pub prompt_ms: f64
+    pub prompt_per_second: f64
+    pub predicted_n: u32
+    pub predicted_ms: f64
+    pub predicted_per_second: f64
+    pub cache_n: u32
+}
+
+/// Compute `OpenAiTimings` from turn token counts and microsecond prefill/decode durations.
+pub fn OpenAiTimings.from_turn(
+    prompt_tokens: u32,
+    cached_tokens: u32,
+    completion_tokens: u32,
+    prefill_us: f64,
+    decode_us: f64,
+) -> OpenAiTimings {
+    let prompt_n = if prompt_tokens >= cached_tokens { prompt_tokens - cached_tokens } else { 0u32 }
+    let p_ms = if std.f64.is_finite(prefill_us) && prefill_us > 0.0 { prefill_us / 1000.0 } else { 0.0 }
+    let d_ms = if std.f64.is_finite(decode_us) && decode_us > 0.0 { decode_us / 1000.0 } else { 0.0 }
+    let p_tps = if p_ms > 0.0 && prompt_n > 0u32 { prompt_n.to_f64() / (p_ms / 1000.0) } else { 0.0 }
+    let d_tps = if d_ms > 0.0 && completion_tokens > 0u32 { completion_tokens.to_f64() / (d_ms / 1000.0) } else { 0.0 }
+    OpenAiTimings {
+        prompt_n: prompt_n,
+        prompt_ms: p_ms,
+        prompt_per_second: p_tps,
+        predicted_n: completion_tokens,
+        predicted_ms: d_ms,
+        predicted_per_second: d_tps,
+        cache_n: cached_tokens,
+    }
+}
+
 /// Optional metadata fields shared across OpenAI streaming chunks.
 @derive(Eq, Show)
 pub struct OpenAiChunkMeta {
@@ -65,6 +101,7 @@ pub struct OpenAiChunkMeta {
     pub system_fingerprint: str = "",
     pub prefix_hash: str = "",
     pub tokens_per_second: Option<f64> = .None,
+    pub timings: Option<OpenAiTimings> = .None,
 }
 
 /// JSON payload for an OpenAI `/v1/chat/completions` streaming SSE delta event.
@@ -150,6 +187,8 @@ pub struct OpenAiUsageStreamChunk {
     pub prefix_hash: str = ""
     @std.Json(omit_empty)
     pub tokens_per_second: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub timings: Option<OpenAiTimings> = .None
 }
 
 /// Streaming function call payload inside an OpenAI tool-call delta chunk.
@@ -300,6 +339,7 @@ pub fn build_openai_usage_chunk_with_meta(
         system_fingerprint: meta.system_fingerprint.clone(),
         prefix_hash: meta.prefix_hash.clone(),
         tokens_per_second: meta.tokens_per_second,
+        timings: meta.timings,
     }
 }
 
@@ -445,6 +485,40 @@ pub fn format_openai_sse_chunk(chunk: OpenAiStreamChunk) -> str {
 /// Format OpenAI chunk-0 `role: "assistant"` SSE frame.
 pub fn format_openai_role_sse_chunk(id: str, model: str) -> str {
     format_openai_sse_chunk(build_openai_role_chunk(id, model))
+}
+
+/// Format the final OpenAI `stream_options.include_usage` SSE frame (`choices: []`) with `timings`.
+pub fn format_openai_usage_sse_chunk_with_timings(
+    id: str,
+    model: str,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    reasoning_tokens: u32,
+    cached_tokens: u32,
+    timings: OpenAiTimings,
+) -> str {
+    let tps_opt: Option<f64> = if timings.predicted_per_second > 0.0 {
+        .Some(timings.predicted_per_second)
+    } else {
+        .None
+    }
+    let chunk = build_openai_usage_chunk_with_meta(
+        id,
+        model,
+        prompt_tokens,
+        completion_tokens,
+        reasoning_tokens,
+        cached_tokens,
+        OpenAiChunkMeta {
+            tokens_per_second: tps_opt,
+            timings: .Some(timings),
+        },
+    )
+    let payload = std.json.encode(chunk)
+    let out = "data: "
+    out.push(payload)
+    out.push("\n\n")
+    out
 }
 
 /// Format the final OpenAI `stream_options.include_usage` SSE frame (`choices: []`).
@@ -1911,6 +1985,7 @@ pub fn preflight_json_schema_raw_bytes(
 pub enum LocalMediaUrlKind {
     DataUriBase64,
     BareBase64,
+    LocalPath,
 }
 
 @inline
@@ -1945,23 +2020,33 @@ priv fn is_valid_nonempty_base64(payload: str) -> bool {
     non_ws >= 4u64
 }
 
-/// Strict SSRF & local-file-read guard:
-/// Rejects `file://`, `http://`, `https://`, `ftp://`, `gopher://`, and filesystem paths (`/etc/passwd`, `../...`).
-/// Allows ONLY inline `data:<image|audio|video>/...;base64,<payload>` URIs and valid bare base64 payloads!
-pub fn validate_local_media_url(url: str) -> Result<LocalMediaUrlKind, TypedApiError> {
+/// Strict SSRF & local-file-read guard with optional sandboxed local-media root directory:
+/// - ALWAYS rejects remote URL schemes (`http://`, `https://`, `ftp://`, `gopher://`) and path traversal (`..`, `\`, NUL).
+/// - When `allowed_local_root` is empty (default!), rejects ALL local filesystem paths (`file://`, `/...`, `./...`, `~...`).
+/// - When `allowed_local_root` is a non-empty directory prefix (explicit operator opt-in), accepts normalized
+///   local paths strictly contained within `allowed_local_root` (never permitting escape outside root!).
+pub fn validate_local_media_url_with_root(
+    url: str,
+    allowed_local_root: str,
+) -> Result<LocalMediaUrlKind, TypedApiError> {
     let t = url.trim()
     if t.is_empty() {
         return .Err(.InvalidRequest { param: "image_url", message: "media url must not be empty" })
     }
+    let raw_b: [u8] = t
+    for b in raw_b {
+        if b == 0u8 {
+            return .Err(.InvalidRequest { param: "image_url", message: "media url contains invalid null byte" })
+        }
+    }
     let lower = std.text.ascii_lower_str(t)
 
-    // Explicitly block remote & filesystem URL schemes!
-    if lower.starts_with("file:")
-        || lower.starts_with("http:")
+    // Explicitly block remote URL schemes!
+    if lower.starts_with("http:")
         || lower.starts_with("https:")
         || lower.starts_with("ftp:")
         || lower.starts_with("gopher:")
-        || lower.contains("://")
+        || (lower.contains("://") && !lower.starts_with("file://"))
     {
         return .Err(.InvalidRequest {
             param: "image_url",
@@ -1969,12 +2054,52 @@ pub fn validate_local_media_url(url: str) -> Result<LocalMediaUrlKind, TypedApiE
         })
     }
 
-    // Block absolute/relative local filesystem paths
-    if t.starts_with("/") || t.starts_with("./") || t.starts_with("../") || t.starts_with("~") || t.contains("\\") {
-        return .Err(.InvalidRequest {
-            param: "image_url",
-            message: "local filesystem paths are not permitted for media URLs",
-        })
+    let root_trim = allowed_local_root.trim()
+    let is_local_candidate = lower.starts_with("file:")
+        || t.starts_with("/")
+        || t.starts_with("./")
+        || t.starts_with("../")
+        || t.starts_with("~")
+        || t.contains("\\")
+    if is_local_candidate {
+        if root_trim.is_empty() {
+            if lower.starts_with("file:") {
+                return .Err(.InvalidRequest {
+                    param: "image_url",
+                    message: "blocked media URL scheme (only inline data: or bare base64 permitted)",
+                })
+            }
+            return .Err(.InvalidRequest {
+                param: "image_url",
+                message: "local filesystem paths are not permitted for media URLs",
+            })
+        }
+        if t.contains("\\") || t.contains("..") || t.starts_with("~") {
+            return .Err(.InvalidRequest {
+                param: "image_url",
+                message: "local media path traversal is not permitted",
+            })
+        }
+        let local_path = if lower.starts_with("file://") {
+            t[7u64..t.len()].clone()
+        } else if lower.starts_with("file:") {
+            return .Err(.InvalidRequest {
+                param: "image_url",
+                message: "blocked media URL scheme (malformed file: URI)",
+            })
+        } else {
+            t.clone()
+        }
+        let norm_root = std.path.normalize(root_trim)
+        let norm_path = std.path.normalize(local_path)
+        let root_with_slash = if norm_root.ends_with("/") { norm_root.clone() } else { "${norm_root}/" }
+        if !norm_path.starts_with(root_with_slash) || norm_path.contains("..") {
+            return .Err(.InvalidRequest {
+                param: "image_url",
+                message: "local media path escapes configured allowed_media_dir",
+            })
+        }
+        return .Ok(.LocalPath)
     }
 
     if lower.starts_with("data:") {
@@ -2016,6 +2141,13 @@ pub fn validate_local_media_url(url: str) -> Result<LocalMediaUrlKind, TypedApiE
         })
     }
     .Ok(.BareBase64)
+}
+
+/// Strict SSRF & local-file-read guard:
+/// Rejects `file://`, `http://`, `https://`, `ftp://`, `gopher://`, and filesystem paths (`/etc/passwd`, `../...`).
+/// Allows ONLY inline `data:<image|audio|video>/...;base64,<payload>` URIs and valid bare base64 payloads!
+pub fn validate_local_media_url(url: str) -> Result<LocalMediaUrlKind, TypedApiError> {
+    validate_local_media_url_with_root(url, "")
 }
 
 /// Reconcile any visible text suffix that arrived in the same streaming delta

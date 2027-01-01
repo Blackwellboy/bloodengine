@@ -30,13 +30,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits>
+#include <mutex>
+#include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -57,6 +62,32 @@
 #endif
 
 namespace bloodengine::spark::qwen4 {
+
+/* CUDA-Graph-safe Programmatic Dependent Launch (PDL) launcher for Qwen4 PLE kernels. */
+template <typename Kernel, typename... Args>
+inline cudaError_t q4_launch_pdl(
+    cudaStream_t stream,
+    dim3 grid,
+    dim3 block,
+    size_t smem_bytes,
+    bool enable_pdl,
+    Kernel kernel,
+    Args... args)
+{
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = smem_bytes;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr{};
+    if (enable_pdl) {
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1u;
+    }
+    return cudaLaunchKernelEx(&cfg, kernel, args...);
+}
 
 /* ============================================================================
  * 0. Qwen4-35B-A3B Architecture Constants
@@ -6246,6 +6277,7 @@ struct PleVramShardDesc {
 };
 
 /* GPU-resident VRAM gather across 128 affine (or dense) shards -> out_emb [M, ple_dim].
+ * Strict single-exit PDL kernel launched with live `q4_launch_pdl` inside CUDA Graphs (0 host syncs).
  * Grid: (M * n_heads), Block: 128. */
 __global__ __launch_bounds__(128, 4) void k_q4_ple_gather_affine_vram(
     const uint32_t* __restrict__ shard_idx,      /* [M * n_heads] */
@@ -6262,40 +6294,35 @@ __global__ __launch_bounds__(128, 4) void k_q4_ple_gather_affine_vram(
     const uint32_t slot = blockIdx.x;
     const uint32_t tid  = threadIdx.x;
     const uint32_t total_slots = M * n_heads;
-    if (slot >= total_slots) {
-        BE_PDL_TAIL();
-        return;
-    }
-
-    const uint32_t m = slot / n_heads;
-    const uint32_t h = slot - m * n_heads;
-    const size_t out_base = static_cast<size_t>(m) * ple_dim + static_cast<size_t>(h) * head_dim;
-    const uint32_t sidx = shard_idx[slot];
-    if (sidx >= n_shards) {
-        for (uint32_t d = tid; d < head_dim; d += 128u) out_emb[out_base + d] = 0.0f;
-        BE_PDL_TAIL();
-        return;
-    }
-
-    const PleVramShardDesc sd = shards[sidx];
-    const size_t row = static_cast<size_t>(local_row[slot]);
-    if (sd.is_affine != 0u) {
-        const uint32_t* wp = reinterpret_cast<const uint32_t*>(sd.w) + row * sd.wpr;
-        const uint32_t mask = (sd.bits >= 32u) ? 0xFFFFFFFFu : ((1u << sd.bits) - 1u);
-        for (uint32_t d = tid; d < head_dim; d += 128u) {
-            const uint32_t bit = d * sd.bits;
-            const uint32_t wi  = bit >> 5u;
-            const uint32_t sh  = bit & 31u;
-            uint32_t q = __ldg(&wp[wi]) >> sh;
-            if (sh + sd.bits > 32u) q |= __ldg(&wp[wi + 1u]) << (32u - sh);
-            const uint32_t g = d / sd.gs;
-            const float sc = detail::read_elem_dt_dev(sd.s, sd.s_dt, row * sd.gpr + g);
-            const float bi = detail::read_elem_dt_dev(sd.b, sd.b_dt, row * sd.gpr + g);
-            out_emb[out_base + d] = fmaf(static_cast<float>(q & mask), sc, bi);
-        }
-    } else {
-        for (uint32_t d = tid; d < head_dim; d += 128u) {
-            out_emb[out_base + d] = detail::read_elem_dt_dev(sd.w, sd.w_dt, row * head_dim + d);
+    if (slot < total_slots) {
+        const uint32_t m = slot / n_heads;
+        const uint32_t h = slot - m * n_heads;
+        const size_t out_base = static_cast<size_t>(m) * ple_dim + static_cast<size_t>(h) * head_dim;
+        const uint32_t sidx = shard_idx[slot];
+        if (sidx >= n_shards) {
+            for (uint32_t d = tid; d < head_dim; d += 128u) out_emb[out_base + d] = 0.0f;
+        } else {
+            const PleVramShardDesc sd = shards[sidx];
+            const size_t row = static_cast<size_t>(local_row[slot]);
+            if (sd.is_affine != 0u) {
+                const uint32_t* wp = reinterpret_cast<const uint32_t*>(sd.w) + row * sd.wpr;
+                const uint32_t mask = (sd.bits >= 32u) ? 0xFFFFFFFFu : ((1u << sd.bits) - 1u);
+                for (uint32_t d = tid; d < head_dim; d += 128u) {
+                    const uint32_t bit = d * sd.bits;
+                    const uint32_t wi  = bit >> 5u;
+                    const uint32_t sh  = bit & 31u;
+                    uint32_t q = __ldg(&wp[wi]) >> sh;
+                    if (sh + sd.bits > 32u) q |= __ldg(&wp[wi + 1u]) << (32u - sh);
+                    const uint32_t g = d / sd.gs;
+                    const float sc = detail::read_elem_dt_dev(sd.s, sd.s_dt, row * sd.gpr + g);
+                    const float bi = detail::read_elem_dt_dev(sd.b, sd.b_dt, row * sd.gpr + g);
+                    out_emb[out_base + d] = fmaf(static_cast<float>(q & mask), sc, bi);
+                }
+            } else {
+                for (uint32_t d = tid; d < head_dim; d += 128u) {
+                    out_emb[out_base + d] = detail::read_elem_dt_dev(sd.w, sd.w_dt, row * head_dim + d);
+                }
+            }
         }
     }
     BE_PDL_TAIL();
@@ -6315,9 +6342,10 @@ inline cudaError_t launch_q4_ple_gather_affine_vram(
 {
     const uint32_t total_slots = M * n_heads;
     if (total_slots == 0u) return cudaSuccess;
-    k_q4_ple_gather_affine_vram<<<total_slots, 128u, 0, stream>>>(
+    return q4_launch_pdl(
+        stream, dim3(total_slots), dim3(128u), 0u, true,
+        k_q4_ple_gather_affine_vram,
         shard_idx, local_row, shards, out_emb, M, n_heads, head_dim, ple_dim, n_shards);
-    return cudaGetLastError();
 }
 
 /* Pure-GPU 1-Warp M=1 PLE Hash + Shard Lookup + History Update (CUDA-Graph safe for `--ple-vram`!).
@@ -6404,10 +6432,11 @@ inline cudaError_t launch_q4_ple_hash_step_m1(
     cudaStream_t stream = nullptr)
 {
     if (n_heads == 0u || n_heads > 32u) return cudaErrorInvalidValue;
-    k_q4_ple_hash_step_m1<<<1u, 32u, 0, stream>>>(
+    return q4_launch_pdl(
+        stream, dim3(1u), dim3(32u), 0u, true,
+        k_q4_ple_hash_step_m1,
         d_tok_in, d_hist, d_mults, d_primes, d_offsets, d_shard_rows,
         out_sidx, out_lrow, n_heads, heads_per_ngram, n_shards, eos_id, is_unsigned);
-    return cudaGetLastError();
 }
 
 /* Pure-GPU CUDA-Graph-Safe Multi-Row PLE Hash Step for M = 1..16 (1 warp, 0 host syncs!). */
@@ -6507,11 +6536,444 @@ inline cudaError_t launch_q4_ple_hash_step_m(
             out_sidx, out_lrow, n_heads, heads_per_ngram, n_shards, eos_id, is_unsigned, stream);
     }
     if (n_heads == 0u || n_heads > 32u) return cudaErrorInvalidValue;
-    k_q4_ple_hash_step_m<<<1u, 32u, 0, stream>>>(
+    return q4_launch_pdl(
+        stream, dim3(1u), dim3(32u), 0u, true,
+        k_q4_ple_hash_step_m,
         d_tok_in, d_hist, d_mults, d_primes, d_offsets, d_shard_rows,
         out_sidx, out_lrow, M, n_heads, heads_per_ngram, n_shards, eos_id, is_unsigned);
-    return cudaGetLastError();
 }
+
+/* ============================================================================
+ * Bounded Zero-Malloc Hot-Token RAM LRU Cache (`Q4PleTokenLruCache`) &
+ * 7 ms Rotating-LBA O_DIRECT NVMe APST Keepalive (`Q4NvmeKeepalive`)
+ * ============================================================================ */
+
+struct Q4PleGatherStats {
+    uint64_t total_slots = 0u;
+    uint64_t lru_hits    = 0u;
+    uint64_t lru_misses  = 0u;
+    uint64_t unique_rows = 0u;
+    uint64_t dedup_saved = 0u;
+    uint64_t dio_reads   = 0u;
+};
+
+/* Single-slab zero-malloc O(1) bounded lossless FP32 PLE row LRU cache (`BE_PLE_RAM_MB`, default 128 MB).
+ * Key: ((uint64_t)sidx << 32) | local_row. Stores exact pre-bias float[head_dim] -> 0-ULP SSD == LRU == VRAM. */
+class Q4PleTokenLruCache {
+public:
+    static constexpr uint32_t kInvalid = 0xFFFFFFFFu;
+
+    struct Node {
+        uint64_t key;
+        uint32_t prev;
+        uint32_t next;
+        uint32_t hash_next;
+        uint32_t valid;
+    };
+
+    ~Q4PleTokenLruCache() { destroy(); }
+
+    static size_t env_budget_bytes(size_t default_mb = 128u) {
+        const char* env = std::getenv("BE_PLE_RAM_MB");
+        if (env != nullptr && env[0] != '\0') {
+            char* endp = nullptr;
+            const double mb = std::strtod(env, &endp);
+            if (endp != env && std::isfinite(mb)) {
+                if (mb <= 0.0) return 0u;
+                const double bytes = mb * 1024.0 * 1024.0;
+                const double cap_b = static_cast<double>(16ULL * 1024ULL * 1024ULL * 1024ULL);
+                return static_cast<size_t>((bytes > cap_b) ? cap_b : bytes);
+            }
+        }
+        return default_mb * 1024ULL * 1024ULL;
+    }
+
+    static size_t align_up(size_t v, size_t a) {
+        return (v + a - 1u) & ~(a - 1u);
+    }
+
+    static size_t calc_slab_bytes(uint32_t cap, uint32_t head_dim, uint32_t& out_buckets) {
+        if (cap == 0u || head_dim == 0u) {
+            out_buckets = 0u;
+            return 0u;
+        }
+        uint32_t nb = 16u;
+        while (nb < cap * 2u && nb < (1u << 28u)) nb <<= 1u;
+        out_buckets = nb;
+        const size_t payload_sz = align_up(static_cast<size_t>(cap) * head_dim * sizeof(float), 64u);
+        const size_t nodes_sz   = align_up(static_cast<size_t>(cap) * sizeof(Node), 64u);
+        const size_t buckets_sz = align_up(static_cast<size_t>(nb) * sizeof(uint32_t), 64u);
+        return align_up(payload_sz + nodes_sz + buckets_sz, 4096u);
+    }
+
+    bool init(uint32_t head_dim, size_t max_bytes) {
+        destroy();
+        head_dim_ = head_dim;
+        row_bytes_ = static_cast<size_t>(head_dim) * sizeof(float);
+        max_bytes_limit_ = max_bytes;
+        if (head_dim == 0u || max_bytes < 4096u) {
+            return true; /* Advisory bypass */
+        }
+
+        const size_t approx_per_row = row_bytes_ + sizeof(Node) + 8u;
+        uint64_t hi = max_bytes / approx_per_row;
+        if (hi > (1ULL << 26u)) hi = (1ULL << 26u);
+        uint32_t lo = 0u;
+        uint32_t best_cap = 0u;
+        uint32_t best_nb  = 0u;
+        size_t   best_sz  = 0u;
+        uint32_t hi32 = static_cast<uint32_t>(hi);
+        while (lo <= hi32) {
+            const uint32_t mid = lo + ((hi32 - lo) >> 1u);
+            uint32_t nb = 0u;
+            const size_t sz = calc_slab_bytes(mid, head_dim, nb);
+            if (mid == 0u || sz <= max_bytes) {
+                best_cap = mid;
+                best_nb  = nb;
+                best_sz  = sz;
+                if (mid == UINT32_MAX) break;
+                lo = mid + 1u;
+            } else {
+                if (mid == 0u) break;
+                hi32 = mid - 1u;
+            }
+        }
+        if (best_cap == 0u || best_sz == 0u || best_sz > max_bytes) {
+            return true; /* Advisory bypass */
+        }
+
+        void* raw = nullptr;
+        if (posix_memalign(&raw, 4096u, best_sz) != 0 || raw == nullptr) {
+            return true; /* Advisory bypass */
+        }
+        slab_             = raw;
+        total_slab_bytes_ = best_sz;
+        capacity_         = best_cap;
+        bucket_count_     = best_nb;
+        bucket_mask_      = best_nb - 1u;
+
+        uint8_t* base = static_cast<uint8_t*>(slab_);
+        const size_t payload_sz = align_up(static_cast<size_t>(capacity_) * row_bytes_, 64u);
+        const size_t nodes_sz   = align_up(static_cast<size_t>(capacity_) * sizeof(Node), 64u);
+        payload_ = reinterpret_cast<float*>(base);
+        nodes_   = reinterpret_cast<Node*>(base + payload_sz);
+        buckets_ = reinterpret_cast<uint32_t*>(base + payload_sz + nodes_sz);
+
+        reset();
+        return true;
+    }
+
+    void reset() {
+        occupancy_ = 0u;
+        lru_head_  = kInvalid;
+        lru_tail_  = kInvalid;
+        hits_      = 0u;
+        misses_    = 0u;
+        inserts_   = 0u;
+        evictions_ = 0u;
+        if (nodes_ != nullptr && capacity_ > 0u) {
+            for (uint32_t i = 0u; i < capacity_; ++i) {
+                nodes_[i].key       = 0u;
+                nodes_[i].prev      = kInvalid;
+                nodes_[i].next      = kInvalid;
+                nodes_[i].hash_next = kInvalid;
+                nodes_[i].valid     = 0u;
+            }
+        }
+        if (buckets_ != nullptr && bucket_count_ > 0u) {
+            for (uint32_t b = 0u; b < bucket_count_; ++b) buckets_[b] = kInvalid;
+        }
+    }
+
+    void destroy() {
+        if (slab_ != nullptr) {
+            free(slab_);
+            slab_ = nullptr;
+        }
+        payload_          = nullptr;
+        nodes_            = nullptr;
+        buckets_          = nullptr;
+        head_dim_         = 0u;
+        row_bytes_        = 0u;
+        capacity_         = 0u;
+        occupancy_        = 0u;
+        bucket_count_     = 0u;
+        bucket_mask_      = 0u;
+        lru_head_         = kInvalid;
+        lru_tail_         = kInvalid;
+        total_slab_bytes_ = 0u;
+        max_bytes_limit_  = 0u;
+        hits_             = 0u;
+        misses_           = 0u;
+        inserts_          = 0u;
+        evictions_        = 0u;
+    }
+
+    bool enabled() const { return capacity_ > 0u && slab_ != nullptr; }
+
+    bool lookup(uint64_t key, float* dst_f32) {
+        if (capacity_ == 0u || dst_f32 == nullptr) {
+            ++misses_;
+            return false;
+        }
+        const uint32_t idx = hash_find(key);
+        if (idx == kInvalid) {
+            ++misses_;
+            return false;
+        }
+        if (idx != lru_head_) {
+            detach_lru(idx);
+            attach_mru(idx);
+        }
+        memcpy(dst_f32, payload_ + static_cast<size_t>(idx) * head_dim_, row_bytes_);
+        ++hits_;
+        return true;
+    }
+
+    void insert(uint64_t key, const float* src_f32) {
+        if (capacity_ == 0u || src_f32 == nullptr) return;
+        uint32_t idx = hash_find(key);
+        if (idx != kInvalid) {
+            memcpy(payload_ + static_cast<size_t>(idx) * head_dim_, src_f32, row_bytes_);
+            if (idx != lru_head_) {
+                detach_lru(idx);
+                attach_mru(idx);
+            }
+            return;
+        }
+        if (occupancy_ < capacity_) {
+            idx = occupancy_++;
+        } else {
+            idx = lru_tail_;
+            detach_lru(idx);
+            hash_remove(idx);
+            ++evictions_;
+        }
+        nodes_[idx].key   = key;
+        nodes_[idx].valid = 1u;
+        const uint32_t b = hash_key(key, bucket_mask_);
+        nodes_[idx].hash_next = buckets_[b];
+        buckets_[b] = idx;
+        memcpy(payload_ + static_cast<size_t>(idx) * head_dim_, src_f32, row_bytes_);
+        attach_mru(idx);
+        ++inserts_;
+    }
+
+    uint32_t capacity()         const { return capacity_; }
+    uint32_t occupancy()        const { return occupancy_; }
+    size_t   total_slab_bytes() const { return total_slab_bytes_; }
+    size_t   max_bytes_limit()  const { return max_bytes_limit_; }
+    uint64_t hits()             const { return hits_; }
+    uint64_t misses()           const { return misses_; }
+    uint64_t inserts()          const { return inserts_; }
+    uint64_t evictions()        const { return evictions_; }
+
+private:
+    static inline uint32_t hash_key(uint64_t k, uint32_t mask) {
+        k ^= k >> 33u;
+        k *= 0xff51afd7ed558ccdULL;
+        k ^= k >> 33u;
+        k *= 0xc4ceb9fe1a85ec53ULL;
+        k ^= k >> 33u;
+        return static_cast<uint32_t>(k) & mask;
+    }
+
+    uint32_t hash_find(uint64_t key) const {
+        uint32_t cur = buckets_[hash_key(key, bucket_mask_)];
+        while (cur != kInvalid) {
+            if (nodes_[cur].valid != 0u && nodes_[cur].key == key) return cur;
+            cur = nodes_[cur].hash_next;
+        }
+        return kInvalid;
+    }
+
+    void hash_remove(uint32_t idx) {
+        const uint32_t b = hash_key(nodes_[idx].key, bucket_mask_);
+        uint32_t* pp = &buckets_[b];
+        while (*pp != kInvalid) {
+            if (*pp == idx) {
+                *pp = nodes_[idx].hash_next;
+                nodes_[idx].hash_next = kInvalid;
+                return;
+            }
+            pp = &nodes_[*pp].hash_next;
+        }
+    }
+
+    void detach_lru(uint32_t idx) {
+        const uint32_t p = nodes_[idx].prev;
+        const uint32_t n = nodes_[idx].next;
+        if (p != kInvalid) nodes_[p].next = n; else lru_head_ = n;
+        if (n != kInvalid) nodes_[n].prev = p; else lru_tail_ = p;
+        nodes_[idx].prev = kInvalid;
+        nodes_[idx].next = kInvalid;
+    }
+
+    void attach_mru(uint32_t idx) {
+        nodes_[idx].prev = kInvalid;
+        nodes_[idx].next = lru_head_;
+        if (lru_head_ != kInvalid) nodes_[lru_head_].prev = idx; else lru_tail_ = idx;
+        lru_head_ = idx;
+    }
+
+    void*     slab_             = nullptr;
+    float*    payload_          = nullptr;
+    Node*     nodes_            = nullptr;
+    uint32_t* buckets_          = nullptr;
+    uint32_t  head_dim_         = 0u;
+    size_t    row_bytes_        = 0u;
+    uint32_t  capacity_         = 0u;
+    uint32_t  occupancy_        = 0u;
+    uint32_t  bucket_count_     = 0u;
+    uint32_t  bucket_mask_      = 0u;
+    uint32_t  lru_head_         = kInvalid;
+    uint32_t  lru_tail_         = kInvalid;
+    size_t    total_slab_bytes_ = 0u;
+    size_t    max_bytes_limit_  = 0u;
+    uint64_t  hits_             = 0u;
+    uint64_t  misses_           = 0u;
+    uint64_t  inserts_          = 0u;
+    uint64_t  evictions_        = 0u;
+};
+
+/* 7 ms rotating-LBA O_DIRECT NVMe APST keepalive for SSD PLE shards (0.00 MB page-cache bloat).
+ * Prevents Gen5 NVMe from dropping into 25 ms Stage-1 (1.28 ms stall) or 120 ms Stage-2 (10.4 ms stall) APST. */
+class Q4NvmeKeepalive {
+public:
+    ~Q4NvmeKeepalive() { stop(); }
+
+    static uint32_t env_interval_ms(uint32_t default_ms = 7u) {
+        const char* env = std::getenv("BE_NVME_KEEPALIVE_MS");
+        if (env != nullptr && env[0] != '\0') {
+            char* endp = nullptr;
+            const long v = std::strtol(env, &endp, 10);
+            if (endp != env) {
+                if (v <= 0) return 0u;
+                return static_cast<uint32_t>((v > 60000L) ? 60000L : v);
+            }
+        }
+        return default_ms;
+    }
+
+    static uint64_t now_ns() {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+
+    bool start(int fd, uint64_t file_size, uint32_t interval_ms = 7u, size_t dio_align = 4096u) {
+        stop();
+        if (fd < 0 || interval_ms == 0u) return false;
+        const size_t aln = (dio_align >= 512u && (dio_align & (dio_align - 1u)) == 0u) ? dio_align : 4096u;
+        if (file_size < aln) return false;
+
+        void* buf = nullptr;
+        if (posix_memalign(&buf, std::max<size_t>(aln, 4096u), aln) != 0 || buf == nullptr) {
+            return false;
+        }
+        fd_          = fd;
+        file_size_   = file_size;
+        read_len_    = aln;
+        interval_ms_ = interval_ms;
+        stride_      = std::max<uint64_t>(65536ull, static_cast<uint64_t>(aln));
+        cur_off_     = 0ull;
+        bounce_      = buf;
+        pings_issued_.store(0u, std::memory_order_relaxed);
+        ping_errors_.store(0u, std::memory_order_relaxed);
+        last_lba_.store(0u, std::memory_order_relaxed);
+        last_activity_ns_.store(now_ns(), std::memory_order_relaxed);
+        running_.store(true, std::memory_order_release);
+
+        worker_ = std::thread([this]() { run_loop(); });
+        return true;
+    }
+
+    void notify_activity() {
+        if (running_.load(std::memory_order_relaxed)) {
+            last_activity_ns_.store(now_ns(), std::memory_order_relaxed);
+        }
+    }
+
+    void stop() {
+        if (running_.exchange(false, std::memory_order_acq_rel)) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+            }
+            cv_.notify_all();
+            if (worker_.joinable()) worker_.join();
+        }
+        if (bounce_ != nullptr) {
+            free(bounce_);
+            bounce_ = nullptr;
+        }
+        fd_        = -1;
+        file_size_ = 0u;
+    }
+
+    bool     active()       const { return running_.load(std::memory_order_acquire); }
+    uint64_t pings_issued() const { return pings_issued_.load(std::memory_order_relaxed); }
+    uint64_t ping_errors()  const { return ping_errors_.load(std::memory_order_relaxed); }
+    uint64_t last_lba()     const { return last_lba_.load(std::memory_order_relaxed); }
+
+private:
+    void run_loop() {
+        const uint64_t interval_ns = static_cast<uint64_t>(interval_ms_) * 1000000ULL;
+        const uint64_t max_off = (file_size_ >= read_len_)
+            ? ((file_size_ - read_len_) & ~static_cast<uint64_t>(read_len_ - 1u))
+            : 0ull;
+
+        std::unique_lock<std::mutex> lk(mu_);
+        while (running_.load(std::memory_order_acquire)) {
+            cv_.wait_for(lk, std::chrono::milliseconds(interval_ms_), [this]() {
+                return !running_.load(std::memory_order_acquire);
+            });
+            if (!running_.load(std::memory_order_acquire)) break;
+
+            const uint64_t now = now_ns();
+            const uint64_t last = last_activity_ns_.load(std::memory_order_relaxed);
+            if (now <= last || (now - last) < interval_ns) continue;
+
+            const uint64_t off = (max_off > 0ull) ? (cur_off_ % (max_off + read_len_)) : 0ull;
+            const uint64_t aligned_off = off & ~static_cast<uint64_t>(read_len_ - 1u);
+            cur_off_ = (max_off > 0ull && aligned_off + stride_ <= max_off)
+                ? (aligned_off + stride_) : 0ull;
+
+            lk.unlock();
+            ssize_t rc = -1;
+            do {
+                rc = pread(fd_, bounce_, read_len_, static_cast<off_t>(aligned_off));
+            } while (rc < 0 && errno == EINTR);
+#if defined(__linux__)
+            (void)posix_fadvise(fd_, static_cast<off_t>(aligned_off),
+                                static_cast<off_t>(read_len_), POSIX_FADV_DONTNEED);
+#endif
+            if (rc >= 0) {
+                pings_issued_.fetch_add(1u, std::memory_order_relaxed);
+                last_lba_.store(aligned_off, std::memory_order_relaxed);
+            } else {
+                ping_errors_.fetch_add(1u, std::memory_order_relaxed);
+            }
+            last_activity_ns_.store(now_ns(), std::memory_order_relaxed);
+            lk.lock();
+        }
+    }
+
+    int                     fd_               = -1;
+    uint64_t                file_size_        = 0u;
+    size_t                  read_len_         = 4096u;
+    uint32_t                interval_ms_      = 7u;
+    uint64_t                stride_           = 65536u;
+    uint64_t                cur_off_          = 0u;
+    void*                   bounce_           = nullptr;
+    std::atomic<bool>       running_{false};
+    std::atomic<uint64_t>   last_activity_ns_{0u};
+    std::atomic<uint64_t>   pings_issued_{0u};
+    std::atomic<uint64_t>   ping_errors_{0u};
+    std::atomic<uint64_t>   last_lba_{0u};
+    std::mutex              mu_;
+    std::condition_variable cv_;
+    std::thread             worker_;
+};
 
 /* Host O_DIRECT aligned pread helper (EINTR-safe, short-read recovery, 512B/4096B sector safe). */
 inline bool q4_pread_odirect(
@@ -6586,8 +7048,9 @@ struct PleFileShardDesc {
     uint32_t     fp8_per_row = 0u;
 };
 
-/* Host O_DIRECT gather helper: reads ONLY the exact unique (shard_idx, local_row) rows
- * into a tiny 4096B-aligned staging buffer (0 OS page-cache bloat) and unpacks into out_emb [M, ple_dim]. */
+/* Host O_DIRECT gather helper: checks optional Q4PleTokenLruCache first (0 us RAM hits),
+ * deduplicates unique (shard_idx, local_row) misses, sorts by monotonic file offset before O_DIRECT reads,
+ * inserts decoded rows into LRU, and scatters to all duplicate (m, h) slots with 0 OS page-cache bloat. */
 inline bool q4_ple_odirect_gather_rows(
     const uint32_t* shard_idx,       /* [M * n_heads] */
     const uint32_t* local_row,       /* [M * n_heads] */
@@ -6598,7 +7061,10 @@ inline bool q4_ple_odirect_gather_rows(
     uint32_t n_heads = kQwen4PleNumHeads,
     uint32_t head_dim = kQwen4PleHeadDim,
     uint32_t ple_dim = kQwen4HiddenDim,
-    size_t align_bytes = 512u)
+    size_t align_bytes = 512u,
+    Q4PleTokenLruCache* lru_cache = nullptr,
+    Q4NvmeKeepalive* keepalive = nullptr,
+    Q4PleGatherStats* stats = nullptr)
 {
     const uint32_t total_slots = M * n_heads;
     if (total_slots == 0u) return true;
@@ -6607,29 +7073,58 @@ inline bool q4_ple_odirect_gather_rows(
     }
 
     struct Req {
+        int      fd_w;
+        uint64_t off_sort;
         uint64_t key;
         uint32_t m;
         uint32_t h;
     };
     std::vector<Req> reqs;
     reqs.reserve(total_slots);
+    const bool use_lru = (lru_cache != nullptr && lru_cache->enabled());
+    uint64_t n_hits = 0u;
+
     for (uint32_t slot = 0u; slot < total_slots; ++slot) {
         const uint32_t m    = slot / n_heads;
         const uint32_t h    = slot - m * n_heads;
         const uint32_t sidx = shard_idx[slot];
+        float* dst = out_emb + static_cast<size_t>(m) * ple_dim + static_cast<size_t>(h) * head_dim;
         if (sidx >= n_shards) {
-            memset(out_emb + static_cast<size_t>(m) * ple_dim + static_cast<size_t>(h) * head_dim,
-                   0, static_cast<size_t>(head_dim) * sizeof(float));
+            memset(dst, 0, static_cast<size_t>(head_dim) * sizeof(float));
         } else {
-            const uint64_t key = (static_cast<uint64_t>(sidx) << 32u) |
-                                 static_cast<uint64_t>(local_row[slot]);
-            reqs.push_back({ key, m, h });
+            const uint32_t lrow = local_row[slot];
+            const uint64_t key = (static_cast<uint64_t>(sidx) << 32u) | static_cast<uint64_t>(lrow);
+            const PleFileShardDesc& sd = shards[sidx];
+            if (use_lru && lru_cache->lookup(key, dst)) {
+                if (sd.format == 2u && sd.head_biases != nullptr) {
+                    const float* hb = sd.head_biases + static_cast<size_t>(h) * head_dim;
+                    for (uint32_t d = 0u; d < head_dim; ++d) dst[d] += hb[d];
+                }
+                ++n_hits;
+            } else {
+                uint64_t rb = 0u;
+                if (sd.format == 0u) rb = static_cast<uint64_t>(head_dim) * detail::dense_dt_bytes(sd.w_dt);
+                else if (sd.format == 1u) rb = static_cast<uint64_t>(sd.wpr) * 4u;
+                else if (sd.format == 2u) rb = static_cast<uint64_t>(sd.wpr) * 2u;
+                else if (sd.format == 3u) rb = static_cast<uint64_t>(head_dim / 32u) * 34u;
+                else if (sd.format == 4u) rb = static_cast<uint64_t>(head_dim / 32u) * 18u;
+                reqs.push_back({ sd.fd_w, sd.off_w + static_cast<uint64_t>(lrow) * rb, key, m, h });
+            }
         }
+    }
+    if (stats != nullptr) {
+        stats->total_slots += total_slots;
+        stats->lru_hits    += n_hits;
+        stats->lru_misses  += reqs.size();
     }
     if (reqs.empty()) return true;
 
+    /* Sort monotonically by (fd_w, file_offset, key) so unique rows coalesce and scan forward on NVMe. */
     std::sort(reqs.begin(), reqs.end(), [](const Req& a, const Req& b) {
-        return (a.key != b.key) ? (a.key < b.key) : (a.h < b.h);
+        if (a.fd_w != b.fd_w) return a.fd_w < b.fd_w;
+        if (a.off_sort != b.off_sort) return a.off_sort < b.off_sort;
+        if (a.key != b.key) return a.key < b.key;
+        return a.h < b.h;
     });
 
     constexpr size_t kStageCap = 16384u;
@@ -6639,10 +7134,13 @@ inline bool q4_ple_odirect_gather_rows(
     std::vector<uint8_t> raw_w(1024u), raw_s(256u), raw_b(256u);
     std::vector<float> decoded(head_dim);
     bool ok = true;
+    uint64_t uniq_cnt = 0u;
+    uint64_t dio_cnt  = 0u;
 
     for (size_t i = 0u; i < reqs.size() && ok; ) {
         size_t j = i + 1u;
         while (j < reqs.size() && reqs[j].key == reqs[i].key) ++j;
+        ++uniq_cnt;
 
         const uint32_t sidx = static_cast<uint32_t>(reqs[i].key >> 32u);
         const uint64_t row  = static_cast<uint64_t>(reqs[i].key & 0xFFFFFFFFu);
@@ -6652,6 +7150,7 @@ inline bool q4_ple_odirect_gather_rows(
             const size_t nb  = static_cast<size_t>(head_dim) * detail::dense_dt_bytes(sd.w_dt);
             if (raw_w.size() < nb) raw_w.resize(nb);
             ok = q4_pread_odirect(sd.fd_w, sd.off_w + row * nb, raw_w.data(), nb, stage, kStageCap, align_bytes);
+            ++dio_cnt;
             if (ok) {
                 const float fsc = sd.fp8_scales ? sd.fp8_scales[sd.fp8_per_row ? row : 0u] : 1.0f;
                 for (uint32_t d = 0u; d < head_dim; ++d) {
@@ -6670,6 +7169,7 @@ inline bool q4_ple_odirect_gather_rows(
             ok = q4_pread_odirect(sd.fd_w, sd.off_w + row * nb_w, raw_w.data(), nb_w, stage, kStageCap, align_bytes) &&
                  q4_pread_odirect(sd.fd_s, sd.off_s + row * nb_s, raw_s.data(), nb_s, stage, kStageCap, align_bytes) &&
                  q4_pread_odirect(sd.fd_b, sd.off_b + row * nb_b, raw_b.data(), nb_b, stage, kStageCap, align_bytes);
+            dio_cnt += 3u;
             if (ok) {
                 const uint32_t* wp = reinterpret_cast<const uint32_t*>(raw_w.data());
                 const uint32_t mask = (sd.bits >= 32u) ? 0xFFFFFFFFu : ((1u << sd.bits) - 1u);
@@ -6690,10 +7190,12 @@ inline bool q4_ple_odirect_gather_rows(
             const size_t nb_w = static_cast<size_t>(sd.wpr) * 2u;
             if (raw_w.size() < nb_w) raw_w.resize(nb_w);
             ok = q4_pread_odirect(sd.fd_w, sd.off_w + row * nb_w, raw_w.data(), nb_w, stage, kStageCap, align_bytes);
+            ++dio_cnt;
             float r_scale = 1.0f;
             if (ok && sd.fd_s >= 0) {
                 const size_t es_s = (sd.s_dt == 0u) ? 4u : 2u;
                 ok = q4_pread_odirect(sd.fd_s, sd.off_s + row * es_s, raw_s.data(), es_s, stage, kStageCap, align_bytes);
+                ++dio_cnt;
                 if (ok) r_scale = detail::host_read_elem_dt(raw_s.data(), sd.s_dt, 0u);
             }
             if (ok) {
@@ -6709,6 +7211,7 @@ inline bool q4_ple_odirect_gather_rows(
             const size_t   nb_w = static_cast<size_t>(nb32) * 34u;
             if (raw_w.size() < nb_w) raw_w.resize(nb_w);
             ok = q4_pread_odirect(sd.fd_w, sd.off_w + row * nb_w, raw_w.data(), nb_w, stage, kStageCap, align_bytes);
+            ++dio_cnt;
             if (ok) {
                 for (uint32_t b = 0u; b < nb32; ++b) {
                     const uint8_t* bp = raw_w.data() + static_cast<size_t>(b) * 34u;
@@ -6727,6 +7230,7 @@ inline bool q4_ple_odirect_gather_rows(
             const size_t   nb_w = static_cast<size_t>(nb32) * 18u;
             if (raw_w.size() < nb_w) raw_w.resize(nb_w);
             ok = q4_pread_odirect(sd.fd_w, sd.off_w + row * nb_w, raw_w.data(), nb_w, stage, kStageCap, align_bytes);
+            ++dio_cnt;
             if (ok) {
                 for (uint32_t b = 0u; b < nb32; ++b) {
                     const uint8_t* bp = raw_w.data() + static_cast<size_t>(b) * 18u;
@@ -6745,6 +7249,7 @@ inline bool q4_ple_odirect_gather_rows(
         }
 
         if (ok) {
+            if (use_lru) lru_cache->insert(reqs[i].key, decoded.data());
             for (size_t k = i; k < j; ++k) {
                 float* dst = out_emb + static_cast<size_t>(reqs[k].m) * ple_dim +
                              static_cast<size_t>(reqs[k].h) * head_dim;
@@ -6759,15 +7264,19 @@ inline bool q4_ple_odirect_gather_rows(
         i = j;
     }
 
+    if (keepalive != nullptr) keepalive->notify_activity();
+    if (stats != nullptr) {
+        stats->unique_rows += uniq_cnt;
+        stats->dedup_saved += (reqs.size() >= uniq_cnt) ? (reqs.size() - uniq_cnt) : 0u;
+        stats->dio_reads   += dio_cnt;
+    }
+
     free(stage);
     return ok;
 }
 
 /* Fused single-launch PLE Gate + Dilated Causal Depthwise Conv1D (dilation=3, k=4) + Residual Add.
- *   - conv_w:  [hc_count * D, conv_k] (weights w[0..3] for taps t-9, t-6, t-3, t)
- *   - conv_st: [hist_len, hc_count * D] time-major ring/shift state ([9, 8192] for k=4, d=3)
- *              where row 0 = t-9, row 3 = t-6, row 6 = t-3, row 8 = t-1.
- *   - Exact 0-ULP parity between M=1 repeated T times and M=T in one call; zero scratch buffers!
+ * Strict single-exit PDL kernel launched via `q4_launch_pdl`.
  * Grid: (hc_count), Block: 256. */
 __global__ __launch_bounds__(256, 4) void k_q4_ple_apply(
     const float* __restrict__ e_kv_k,     /* [M, hc_count * D] (W_key @ e) */
@@ -6795,24 +7304,170 @@ __global__ __launch_bounds__(256, 4) void k_q4_ple_apply(
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5u;
-    if (s >= hc_count || D == 0u || conv_k == 0u) {
-        BE_PDL_TAIL();
-        return;
+    if (s < hc_count && D > 0u && conv_k > 0u) {
+        const uint32_t hist_len = (conv_k - 1u) * dilation;
+        const size_t   C        = static_cast<size_t>(hc_count) * D;
+        const size_t   woff     = static_cast<size_t>(s) * D;
+        const float    uo       = (unit_offset != 0u) ? 1.0f : 0.0f;
+        const float    inv_sqrt_d = rsqrtf(static_cast<float>(D));
+
+        for (uint32_t m = 0u; m < M; ++m) {
+            const size_t hbase = (static_cast<size_t>(m) * hc_count + s) * D;
+            const size_t vbase = static_cast<size_t>(m) * D;
+
+            float sk = 0.0f;
+            float sq = 0.0f;
+            float sv = 0.0f;
+            for (uint32_t d = tid; d < D; d += 256u) {
+                const float kv = e_kv_k[hbase + d];
+                const float qv = h[hbase + d];
+                const float vv = e_v[vbase + d];
+                sk = fmaf(kv, kv, sk);
+                sq = fmaf(qv, qv, sq);
+                sv = fmaf(vv, vv, sv);
+            }
+            sk = detail::warp_sum_f32(sk);
+            sq = detail::warp_sum_f32(sq);
+            sv = detail::warp_sum_f32(sv);
+            if (lane == 0u) {
+                sm0[warp] = sk;
+                sm1[warp] = sq;
+                sm2[warp] = sv;
+            }
+            __syncthreads();
+            if (warp == 0u) {
+                const float tk = detail::warp_sum_f32((lane < 8u) ? sm0[lane] : 0.0f);
+                const float tq = detail::warp_sum_f32((lane < 8u) ? sm1[lane] : 0.0f);
+                const float tv = detail::warp_sum_f32((lane < 8u) ? sm2[lane] : 0.0f);
+                if (lane == 0u) {
+                    sm0[0] = rsqrtf(tk / static_cast<float>(D) + eps);
+                    sm1[0] = rsqrtf(tq / static_cast<float>(D) + eps);
+                    sm2[0] = tv / static_cast<float>(D);
+                }
+            }
+            __syncthreads();
+
+            const float inv_k   = sm0[0];
+            const float inv_q   = sm1[0];
+            const float mean_v2 = sm2[0];
+            __syncthreads();
+
+            float dot_acc = 0.0f;
+            for (uint32_t d = tid; d < D; d += 256u) {
+                const float kn = e_kv_k[hbase + d] * inv_k * (__ldg(&norm_key[woff + d]) + uo);
+                const float qn = h[hbase + d]      * inv_q * (__ldg(&norm_query[woff + d]) + uo);
+                dot_acc = fmaf(kn, qn, dot_acc);
+            }
+            dot_acc = detail::warp_sum_f32(dot_acc);
+            if (lane == 0u) sm0[warp] = dot_acc;
+            __syncthreads();
+            if (warp == 0u) {
+                const float td = detail::warp_sum_f32((lane < 8u) ? sm0[lane] : 0.0f);
+                if (lane == 0u) {
+                    const float a  = td * inv_sqrt_d;
+                    const float sa = (a == 0.0f) ? 0.0f
+                                                 : copysignf(sqrtf(fmaxf(fabsf(a), 1e-6f)), a);
+                    const float gate = detail::sigmoid_f32(sa);
+                    sm0[0] = gate;
+                    sm1[0] = rsqrtf(gate * gate * mean_v2 + eps);
+                }
+            }
+            __syncthreads();
+
+            const float gate   = sm0[0];
+            const float inv_vc = sm1[0];
+
+            for (uint32_t d = tid; d < D; d += 256u) {
+                const size_t ch = woff + d;
+                const float gd  = gate * e_v[vbase + d];
+                const float ud  = gd * inv_vc * (__ldg(&norm_conv[woff + d]) + uo);
+                const float* cw = conv_w + ch * conv_k;
+
+                float cacc = ud * __ldg(&cw[conv_k - 1u]);
+                for (uint32_t k = 0u; k + 1u < conv_k; ++k) {
+                    const uint32_t tap = k * dilation;
+                    cacc = fmaf(conv_st[static_cast<size_t>(tap) * C + ch], __ldg(&cw[k]), cacc);
+                }
+
+                /* Shift time-major conv_st [hist_len, hc_count * D] cleanly */
+                for (uint32_t hidx = 0u; hidx + 1u < hist_len; ++hidx) {
+                    conv_st[static_cast<size_t>(hidx) * C + ch] =
+                        conv_st[static_cast<size_t>(hidx + 1u) * C + ch];
+                }
+                if (hist_len > 0u) {
+                    conv_st[static_cast<size_t>(hist_len - 1u) * C + ch] = ud;
+                }
+
+                h[hbase + d] += gd + detail::silu_f32(cacc);
+            }
+            __syncthreads();
+        }
     }
+    BE_PDL_TAIL();
+}
 
-    const uint32_t hist_len = (conv_k - 1u) * dilation;
-    const size_t   C        = static_cast<size_t>(hc_count) * D;
-    const size_t   woff     = static_cast<size_t>(s) * D;
-    const float    uo       = (unit_offset != 0u) ? 1.0f : 0.0f;
-    const float    inv_sqrt_d = rsqrtf(static_cast<float>(D));
+inline cudaError_t launch_q4_ple_apply(
+    const float* e_kv_k,
+    const float* e_v,
+    float* h,
+    const float* norm_key,
+    const float* norm_query,
+    const float* norm_conv,
+    const float* conv_w,
+    float* conv_st,
+    uint32_t M,
+    uint32_t D = kQwen4HiddenDim,
+    uint32_t hc_count = kQwen4HcStreams,
+    uint32_t conv_k = kQwen4PleConvK,
+    uint32_t dilation = kQwen4PleDilation,
+    float eps = kQwen4RmsEps,
+    uint32_t unit_offset = 0u,
+    cudaStream_t stream = nullptr)
+{
+    if (M == 0u || D == 0u || hc_count == 0u) return cudaSuccess;
+    return q4_launch_pdl(
+        stream, dim3(hc_count), dim3(256u), 0u, true,
+        k_q4_ple_apply,
+        e_kv_k, e_v, h, norm_key, norm_query, norm_conv, conv_w, conv_st,
+        M, D, hc_count, conv_k, dilation, eps, unit_offset);
+}
 
-    for (uint32_t m = 0u; m < M; ++m) {
+/* Optional Parallel Batched PLE Prefill Trio (strict single-exit PDL launched via `q4_launch_pdl`):
+ *   1) k_q4_ple_gate_scale_batched: Grid (hc_count, M), Block 256
+ *   2) k_q4_ple_conv_add_batched:   Grid (ceil(hc_count*D/256), M), Block 256
+ *   3) k_q4_ple_conv_update_state:  Grid (ceil(hc_count*D/256)), Block 256 (0 stack frame!) */
+__global__ __launch_bounds__(256, 4) void k_q4_ple_gate_scale_batched(
+    const float* __restrict__ e_kv_k,
+    const float* __restrict__ e_v,
+    const float* __restrict__ h,
+    const float* __restrict__ norm_key,
+    const float* __restrict__ norm_query,
+    const float* __restrict__ norm_conv,
+    float* __restrict__ g_out, /* [M, hc_count * D] */
+    float* __restrict__ u_out, /* [M, hc_count * D] */
+    uint32_t M,
+    uint32_t D,
+    uint32_t hc_count,
+    float eps,
+    uint32_t unit_offset)
+{
+    BE_PDL_ENTRY();
+    __shared__ float sm0[8];
+    __shared__ float sm1[8];
+    __shared__ float sm2[8];
+
+    const uint32_t s    = blockIdx.x;
+    const uint32_t m    = blockIdx.y;
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5u;
+    if (s < hc_count && m < M && D > 0u) {
         const size_t hbase = (static_cast<size_t>(m) * hc_count + s) * D;
         const size_t vbase = static_cast<size_t>(m) * D;
+        const size_t woff  = static_cast<size_t>(s) * D;
+        const float  uo    = (unit_offset != 0u) ? 1.0f : 0.0f;
 
-        float sk = 0.0f;
-        float sq = 0.0f;
-        float sv = 0.0f;
+        float sk = 0.0f, sq = 0.0f, sv = 0.0f;
         for (uint32_t d = tid; d < D; d += 256u) {
             const float kv = e_kv_k[hbase + d];
             const float qv = h[hbase + d];
@@ -6859,7 +7514,7 @@ __global__ __launch_bounds__(256, 4) void k_q4_ple_apply(
         if (warp == 0u) {
             const float td = detail::warp_sum_f32((lane < 8u) ? sm0[lane] : 0.0f);
             if (lane == 0u) {
-                const float a  = td * inv_sqrt_d;
+                const float a  = td * rsqrtf(static_cast<float>(D));
                 const float sa = (a == 0.0f) ? 0.0f
                                              : copysignf(sqrtf(fmaxf(fabsf(a), 1e-6f)), a);
                 const float gate = detail::sigmoid_f32(sa);
@@ -6871,162 +7526,11 @@ __global__ __launch_bounds__(256, 4) void k_q4_ple_apply(
 
         const float gate   = sm0[0];
         const float inv_vc = sm1[0];
-
         for (uint32_t d = tid; d < D; d += 256u) {
-            const size_t ch = woff + d;
-            const float gd  = gate * e_v[vbase + d];
-            const float ud  = gd * inv_vc * (__ldg(&norm_conv[woff + d]) + uo);
-            const float* cw = conv_w + ch * conv_k;
-
-            float cacc = ud * __ldg(&cw[conv_k - 1u]);
-            for (uint32_t k = 0u; k + 1u < conv_k; ++k) {
-                const uint32_t tap = k * dilation;
-                cacc = fmaf(conv_st[static_cast<size_t>(tap) * C + ch], __ldg(&cw[k]), cacc);
-            }
-
-            /* Shift time-major conv_st [hist_len, hc_count * D] cleanly */
-            for (uint32_t hidx = 0u; hidx + 1u < hist_len; ++hidx) {
-                conv_st[static_cast<size_t>(hidx) * C + ch] =
-                    conv_st[static_cast<size_t>(hidx + 1u) * C + ch];
-            }
-            if (hist_len > 0u) {
-                conv_st[static_cast<size_t>(hist_len - 1u) * C + ch] = ud;
-            }
-
-            h[hbase + d] += gd + detail::silu_f32(cacc);
+            const float gd = gate * e_v[vbase + d];
+            g_out[hbase + d] = gd;
+            u_out[hbase + d] = gd * inv_vc * (__ldg(&norm_conv[woff + d]) + uo);
         }
-        __syncthreads();
-    }
-    BE_PDL_TAIL();
-}
-
-inline cudaError_t launch_q4_ple_apply(
-    const float* e_kv_k,
-    const float* e_v,
-    float* h,
-    const float* norm_key,
-    const float* norm_query,
-    const float* norm_conv,
-    const float* conv_w,
-    float* conv_st,
-    uint32_t M,
-    uint32_t D = kQwen4HiddenDim,
-    uint32_t hc_count = kQwen4HcStreams,
-    uint32_t conv_k = kQwen4PleConvK,
-    uint32_t dilation = kQwen4PleDilation,
-    float eps = kQwen4RmsEps,
-    uint32_t unit_offset = 0u,
-    cudaStream_t stream = nullptr)
-{
-    if (M == 0u || D == 0u || hc_count == 0u) return cudaSuccess;
-    k_q4_ple_apply<<<hc_count, 256u, 0, stream>>>(
-        e_kv_k, e_v, h, norm_key, norm_query, norm_conv, conv_w, conv_st,
-        M, D, hc_count, conv_k, dilation, eps, unit_offset);
-    return cudaGetLastError();
-}
-
-/* Optional Parallel Batched PLE Prefill Trio (for high M when caller provides g_buf, u_buf [M, 4*D]):
- *   1) k_q4_ple_gate_scale_batched: Grid (hc_count, M), Block 256
- *   2) k_q4_ple_conv_add_batched:   Grid (ceil(hc_count*D/256), M), Block 256
- *   3) k_q4_ple_conv_update_state:  Grid (ceil(hc_count*D/256)), Block 256 (0 stack frame!) */
-__global__ __launch_bounds__(256, 4) void k_q4_ple_gate_scale_batched(
-    const float* __restrict__ e_kv_k,
-    const float* __restrict__ e_v,
-    const float* __restrict__ h,
-    const float* __restrict__ norm_key,
-    const float* __restrict__ norm_query,
-    const float* __restrict__ norm_conv,
-    float* __restrict__ g_out, /* [M, hc_count * D] */
-    float* __restrict__ u_out, /* [M, hc_count * D] */
-    uint32_t M,
-    uint32_t D,
-    uint32_t hc_count,
-    float eps,
-    uint32_t unit_offset)
-{
-    BE_PDL_ENTRY();
-    __shared__ float sm0[8];
-    __shared__ float sm1[8];
-    __shared__ float sm2[8];
-
-    const uint32_t s    = blockIdx.x;
-    const uint32_t m    = blockIdx.y;
-    const uint32_t tid  = threadIdx.x;
-    const uint32_t lane = tid & 31u;
-    const uint32_t warp = tid >> 5u;
-    if (s >= hc_count || m >= M || D == 0u) {
-        BE_PDL_TAIL();
-        return;
-    }
-
-    const size_t hbase = (static_cast<size_t>(m) * hc_count + s) * D;
-    const size_t vbase = static_cast<size_t>(m) * D;
-    const size_t woff  = static_cast<size_t>(s) * D;
-    const float  uo    = (unit_offset != 0u) ? 1.0f : 0.0f;
-
-    float sk = 0.0f, sq = 0.0f, sv = 0.0f;
-    for (uint32_t d = tid; d < D; d += 256u) {
-        const float kv = e_kv_k[hbase + d];
-        const float qv = h[hbase + d];
-        const float vv = e_v[vbase + d];
-        sk = fmaf(kv, kv, sk);
-        sq = fmaf(qv, qv, sq);
-        sv = fmaf(vv, vv, sv);
-    }
-    sk = detail::warp_sum_f32(sk);
-    sq = detail::warp_sum_f32(sq);
-    sv = detail::warp_sum_f32(sv);
-    if (lane == 0u) {
-        sm0[warp] = sk;
-        sm1[warp] = sq;
-        sm2[warp] = sv;
-    }
-    __syncthreads();
-    if (warp == 0u) {
-        const float tk = detail::warp_sum_f32((lane < 8u) ? sm0[lane] : 0.0f);
-        const float tq = detail::warp_sum_f32((lane < 8u) ? sm1[lane] : 0.0f);
-        const float tv = detail::warp_sum_f32((lane < 8u) ? sm2[lane] : 0.0f);
-        if (lane == 0u) {
-            sm0[0] = rsqrtf(tk / static_cast<float>(D) + eps);
-            sm1[0] = rsqrtf(tq / static_cast<float>(D) + eps);
-            sm2[0] = tv / static_cast<float>(D);
-        }
-    }
-    __syncthreads();
-
-    const float inv_k   = sm0[0];
-    const float inv_q   = sm1[0];
-    const float mean_v2 = sm2[0];
-    __syncthreads();
-
-    float dot_acc = 0.0f;
-    for (uint32_t d = tid; d < D; d += 256u) {
-        const float kn = e_kv_k[hbase + d] * inv_k * (__ldg(&norm_key[woff + d]) + uo);
-        const float qn = h[hbase + d]      * inv_q * (__ldg(&norm_query[woff + d]) + uo);
-        dot_acc = fmaf(kn, qn, dot_acc);
-    }
-    dot_acc = detail::warp_sum_f32(dot_acc);
-    if (lane == 0u) sm0[warp] = dot_acc;
-    __syncthreads();
-    if (warp == 0u) {
-        const float td = detail::warp_sum_f32((lane < 8u) ? sm0[lane] : 0.0f);
-        if (lane == 0u) {
-            const float a  = td * rsqrtf(static_cast<float>(D));
-            const float sa = (a == 0.0f) ? 0.0f
-                                         : copysignf(sqrtf(fmaxf(fabsf(a), 1e-6f)), a);
-            const float gate = detail::sigmoid_f32(sa);
-            sm0[0] = gate;
-            sm1[0] = rsqrtf(gate * gate * mean_v2 + eps);
-        }
-    }
-    __syncthreads();
-
-    const float gate   = sm0[0];
-    const float inv_vc = sm1[0];
-    for (uint32_t d = tid; d < D; d += 256u) {
-        const float gd = gate * e_v[vbase + d];
-        g_out[hbase + d] = gd;
-        u_out[hbase + d] = gd * inv_vc * (__ldg(&norm_conv[woff + d]) + uo);
     }
     BE_PDL_TAIL();
 }
@@ -7045,23 +7549,21 @@ __global__ __launch_bounds__(256, 4) void k_q4_ple_conv_add_batched(
     BE_PDL_ENTRY();
     const uint32_t ch = blockIdx.x * 256u + threadIdx.x;
     const uint32_t m  = blockIdx.y;
-    if (ch >= C || m >= M || conv_k == 0u) {
-        BE_PDL_TAIL();
-        return;
-    }
-    const uint32_t hist_len = (conv_k - 1u) * dilation;
-    const float* cw = conv_w + static_cast<size_t>(ch) * conv_k;
-    const size_t idx = static_cast<size_t>(m) * C + ch;
+    if (ch < C && m < M && conv_k > 0u) {
+        const uint32_t hist_len = (conv_k - 1u) * dilation;
+        const float* cw = conv_w + static_cast<size_t>(ch) * conv_k;
+        const size_t idx = static_cast<size_t>(m) * C + ch;
 
-    float cacc = u_in[idx] * __ldg(&cw[conv_k - 1u]);
-    for (uint32_t k = 0u; k + 1u < conv_k; ++k) {
-        const uint32_t age = (conv_k - 1u - k) * dilation;
-        const float v = (m >= age)
-            ? u_in[static_cast<size_t>(m - age) * C + ch]
-            : conv_st[static_cast<size_t>(hist_len - age + m) * C + ch];
-        cacc = fmaf(v, __ldg(&cw[k]), cacc);
+        float cacc = u_in[idx] * __ldg(&cw[conv_k - 1u]);
+        for (uint32_t k = 0u; k + 1u < conv_k; ++k) {
+            const uint32_t age = (conv_k - 1u - k) * dilation;
+            const float v = (m >= age)
+                ? u_in[static_cast<size_t>(m - age) * C + ch]
+                : conv_st[static_cast<size_t>(hist_len - age + m) * C + ch];
+            cacc = fmaf(v, __ldg(&cw[k]), cacc);
+        }
+        h[idx] += g_in[idx] + detail::silu_f32(cacc);
     }
-    h[idx] += g_in[idx] + detail::silu_f32(cacc);
     BE_PDL_TAIL();
 }
 
@@ -7075,25 +7577,23 @@ __global__ __launch_bounds__(256, 4) void k_q4_ple_conv_update_state(
 {
     BE_PDL_ENTRY();
     const uint32_t ch = blockIdx.x * 256u + threadIdx.x;
-    if (ch >= C || hist_len == 0u || M == 0u) {
-        BE_PDL_TAIL();
-        return;
-    }
-    if (M >= hist_len) {
-        const uint32_t src0 = M - hist_len;
-        for (uint32_t hi = 0u; hi < hist_len; ++hi) {
-            conv_st[static_cast<size_t>(hi) * C + ch] =
-                u_in[static_cast<size_t>(src0 + hi) * C + ch];
-        }
-    } else {
-        const uint32_t keep = hist_len - M;
-        for (uint32_t hi = 0u; hi < keep; ++hi) {
-            conv_st[static_cast<size_t>(hi) * C + ch] =
-                conv_st[static_cast<size_t>(hi + M) * C + ch];
-        }
-        for (uint32_t j = 0u; j < M; ++j) {
-            conv_st[static_cast<size_t>(keep + j) * C + ch] =
-                u_in[static_cast<size_t>(j) * C + ch];
+    if (ch < C && hist_len > 0u && M > 0u) {
+        if (M >= hist_len) {
+            const uint32_t src0 = M - hist_len;
+            for (uint32_t hi = 0u; hi < hist_len; ++hi) {
+                conv_st[static_cast<size_t>(hi) * C + ch] =
+                    u_in[static_cast<size_t>(src0 + hi) * C + ch];
+            }
+        } else {
+            const uint32_t keep = hist_len - M;
+            for (uint32_t hi = 0u; hi < keep; ++hi) {
+                conv_st[static_cast<size_t>(hi) * C + ch] =
+                    conv_st[static_cast<size_t>(hi + M) * C + ch];
+            }
+            for (uint32_t j = 0u; j < M; ++j) {
+                conv_st[static_cast<size_t>(keep + j) * C + ch] =
+                    u_in[static_cast<size_t>(j) * C + ch];
+            }
         }
     }
     BE_PDL_TAIL();
@@ -7122,18 +7622,21 @@ inline cudaError_t launch_q4_ple_apply_batched(
     if (M == 0u || D == 0u || hc_count == 0u) return cudaSuccess;
     const uint32_t C = hc_count * D;
     const uint32_t hist_len = (conv_k - 1u) * dilation;
-    k_q4_ple_gate_scale_batched<<<dim3(hc_count, M, 1u), 256u, 0, stream>>>(
+    cudaError_t e = q4_launch_pdl(
+        stream, dim3(hc_count, M, 1u), dim3(256u), 0u, true,
+        k_q4_ple_gate_scale_batched,
         e_kv_k, e_v, h, norm_key, norm_query, norm_conv,
         g_scratch, u_scratch, M, D, hc_count, eps, unit_offset);
-    cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) return e;
-    k_q4_ple_conv_add_batched<<<dim3((C + 255u) / 256u, M, 1u), 256u, 0, stream>>>(
+    e = q4_launch_pdl(
+        stream, dim3((C + 255u) / 256u, M, 1u), dim3(256u), 0u, true,
+        k_q4_ple_conv_add_batched,
         h, g_scratch, u_scratch, conv_w, conv_st, M, C, conv_k, dilation);
-    e = cudaGetLastError();
     if (e != cudaSuccess) return e;
-    k_q4_ple_conv_update_state<<<(C + 255u) / 256u, 256u, 0, stream>>>(
+    return q4_launch_pdl(
+        stream, dim3((C + 255u) / 256u), dim3(256u), 0u, true,
+        k_q4_ple_conv_update_state,
         u_scratch, conv_st, M, C, hist_len);
-    return cudaGetLastError();
 }
 
 /* ============================================================================

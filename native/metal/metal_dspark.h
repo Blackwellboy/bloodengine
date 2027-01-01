@@ -23,10 +23,13 @@
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "../include/be_ssd_cache.h"
 
 static const char *kMetalDSparkMSL = R"MSL(
 #include <metal_stdlib>
@@ -263,7 +266,7 @@ kernel void be_m_dspark_block_attn(
     }
 }
 
-/* 5. Two-Stage Parallel Top-16 Extraction per Draft Row */
+/* 5. Two-Stage Parallel Top-16 Extraction per Draft Row (simd_shuffle_down, 4.19 KiB TG, 0 BC GOLD!) */
 struct DSparkTopCand { float val; int id; };
 struct DSparkTopKP { uint depth; uint num_cols; uint has_ids; };
 
@@ -273,7 +276,9 @@ kernel void be_m_dspark_top16_part(
     device DSparkTopCand *part_out [[buffer(2)]],
     constant DSparkTopKP &p [[buffer(3)]],
     uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
 {
     uint chunk = tgid.x, row = tgid.y;
     if (chunk >= 32u || row >= p.depth) return;
@@ -286,36 +291,45 @@ kernel void be_m_dspark_top16_part(
     for (uint i = c0 + tid; i < c1; i += 256u) {
         float lv = lr[i];
         int gid = (p.has_ids != 0u) ? row_ids[i] : int(i);
-        if (lv > t0 || (lv == t0 && gid < i0)) { t1 = t0; i1 = i0; t0 = lv; i0 = gid; }
-        else if (lv > t1 || (lv == t1 && gid < i1)) { t1 = lv; i1 = gid; }
+        if (lv > t0 || (lv == t0 && (i0 < 0 || gid < i0))) { t1 = t0; i1 = i0; t0 = lv; i0 = gid; }
+        else if (lv > t1 || (lv == t1 && (i1 < 0 || gid < i1))) { t1 = lv; i1 = gid; }
     }
     threadgroup float c_val[512];
     threadgroup int   c_id[512];
-    threadgroup float s_val[256];
-    threadgroup int   s_pos[256];
+    threadgroup float sm_v[8];
+    threadgroup int   sm_p[8];
+    threadgroup int   sm_i[8];
     c_val[tid] = t0; c_id[tid] = i0;
     c_val[tid + 256u] = t1; c_id[tid + 256u] = i1;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     ulong out_base = (ulong(row) * 32u + chunk) * 16u;
     for (uint k = 0u; k < 16u; ++k) {
-        float bv = c_val[tid]; int bi = int(tid);
-        if (c_val[tid + 256u] > bv || (c_val[tid + 256u] == bv && c_id[tid + 256u] < c_id[tid])) {
-            bv = c_val[tid + 256u]; bi = int(tid + 256u);
+        float bv = c_val[tid]; int bp = int(tid); int bid = c_id[tid];
+        float bv2 = c_val[tid + 256u]; int bid2 = c_id[tid + 256u];
+        if (bv2 > bv || (bv2 == bv && bid2 >= 0 && (bid < 0 || bid2 < bid))) { bv = bv2; bp = int(tid + 256u); bid = bid2; }
+        for (ushort st = 16; st >= 1; st >>= 1) {
+            float ov = simd_shuffle_down(bv, st);
+            int op = simd_shuffle_down(bp, st);
+            int oid = simd_shuffle_down(bid, st);
+            if (ov > bv || (ov == bv && oid >= 0 && (bid < 0 || oid < bid))) { bv = ov; bp = op; bid = oid; }
         }
-        s_val[tid] = bv; s_pos[tid] = bi;
+        if (lane == 0u) { sm_v[sg] = bv; sm_p[sg] = bp; sm_i[sg] = bid; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint st = 128u; st > 0u; st >>= 1u) {
-            if (tid < st) {
-                float va = s_val[tid], vb = s_val[tid + st];
-                int pa = s_pos[tid], pb = s_pos[tid + st];
-                if (vb > va || (vb == va && c_id[pb] < c_id[pa])) { s_val[tid] = vb; s_pos[tid] = pb; }
+        if (sg == 0u) {
+            float gv = (lane < 8u) ? sm_v[lane] : -1e30f;
+            int gp = (lane < 8u) ? sm_p[lane] : 0;
+            int gid = (lane < 8u) ? sm_i[lane] : -1;
+            for (ushort st = 4; st >= 1; st >>= 1) {
+                float ov = simd_shuffle_down(gv, st);
+                int op = simd_shuffle_down(gp, st);
+                int oid = simd_shuffle_down(gid, st);
+                if (ov > gv || (ov == gv && oid >= 0 && (gid < 0 || oid < gid))) { gv = ov; gp = op; gid = oid; }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        if (tid == 0u) {
-            int pos = s_pos[0];
-            part_out[out_base + k] = DSparkTopCand{ c_val[pos], c_id[pos] };
-            c_val[pos] = -1e30f;
+            if (lane == 0u) {
+                part_out[out_base + k] = DSparkTopCand{ gv, gid };
+                c_val[uint(gp)] = -1e30f;
+                c_id[uint(gp)] = -1;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -326,36 +340,47 @@ kernel void be_m_dspark_top16_merge(
     device DSparkTopCand *top16_out [[buffer(1)]],
     constant DSparkTopKP &p [[buffer(2)]],
     uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
 {
     if (row >= p.depth) return;
     device const DSparkTopCand *pr = part_in + ulong(row) * 512u;
     threadgroup float c_val[512];
     threadgroup int   c_id[512];
-    threadgroup float s_val[256];
-    threadgroup int   s_pos[256];
+    threadgroup float sm_v[8];
+    threadgroup int   sm_p[8];
+    threadgroup int   sm_i[8];
     c_val[tid] = pr[tid].val; c_id[tid] = pr[tid].id;
     c_val[tid + 256u] = pr[tid + 256u].val; c_id[tid + 256u] = pr[tid + 256u].id;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint k = 0u; k < 16u; ++k) {
-        float bv = c_val[tid]; int bi = int(tid);
-        if (c_val[tid + 256u] > bv || (c_val[tid + 256u] == bv && c_id[tid + 256u] < c_id[tid])) {
-            bv = c_val[tid + 256u]; bi = int(tid + 256u);
+        float bv = c_val[tid]; int bp = int(tid); int bid = c_id[tid];
+        float bv2 = c_val[tid + 256u]; int bid2 = c_id[tid + 256u];
+        if (bv2 > bv || (bv2 == bv && bid2 >= 0 && (bid < 0 || bid2 < bid))) { bv = bv2; bp = int(tid + 256u); bid = bid2; }
+        for (ushort st = 16; st >= 1; st >>= 1) {
+            float ov = simd_shuffle_down(bv, st);
+            int op = simd_shuffle_down(bp, st);
+            int oid = simd_shuffle_down(bid, st);
+            if (ov > bv || (ov == bv && oid >= 0 && (bid < 0 || oid < bid))) { bv = ov; bp = op; bid = oid; }
         }
-        s_val[tid] = bv; s_pos[tid] = bi;
+        if (lane == 0u) { sm_v[sg] = bv; sm_p[sg] = bp; sm_i[sg] = bid; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint st = 128u; st > 0u; st >>= 1u) {
-            if (tid < st) {
-                float va = s_val[tid], vb = s_val[tid + st];
-                int pa = s_pos[tid], pb = s_pos[tid + st];
-                if (vb > va || (vb == va && c_id[pb] < c_id[pa])) { s_val[tid] = vb; s_pos[tid] = pb; }
+        if (sg == 0u) {
+            float gv = (lane < 8u) ? sm_v[lane] : -1e30f;
+            int gp = (lane < 8u) ? sm_p[lane] : 0;
+            int gid = (lane < 8u) ? sm_i[lane] : -1;
+            for (ushort st = 4; st >= 1; st >>= 1) {
+                float ov = simd_shuffle_down(gv, st);
+                int op = simd_shuffle_down(gp, st);
+                int oid = simd_shuffle_down(gid, st);
+                if (ov > gv || (ov == gv && oid >= 0 && (gid < 0 || oid < gid))) { gv = ov; gp = op; gid = oid; }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        if (tid == 0u) {
-            int pos = s_pos[0];
-            top16_out[row * 16u + k] = DSparkTopCand{ c_val[pos], c_id[pos] };
-            c_val[pos] = -1e30f;
+            if (lane == 0u) {
+                top16_out[row * 16u + k] = DSparkTopCand{ gv, gid };
+                c_val[uint(gp)] = -1e30f;
+                c_id[uint(gp)] = -1;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -956,7 +981,388 @@ kernel void be_m_dspark_fullvocab_pruned_s2(
         out_conf[p.row] = 1.0f;
     }
 }
+
+/* ============================================================================
+ * Wave 22C: Bias-Free BF16-Fused Markov Head (-50% BW vs F32!) + 2-Bit Exact-
+ *           Rescore Proxy Readout (5/5 exact 0-ULP! GOLD, 0 BC, 0 B alloca!)
+ * ============================================================================ */
+struct DSparkBf16MarkovP {
+    uint vocab;
+    uint rank;
+    uint mode;      /* 0=dense scores[V], 1=argmax_part[grid_x], 2=topk_part[grid_x*per_block] */
+    uint per_block; /* for mode==2 (<= 8) */
+    float scale;
+    uint pad0;
+};
+
+__attribute__((always_inline)) inline float dsp_simd_sum8(float v) {
+    v += simd_shuffle_xor(v, ushort(4));
+    v += simd_shuffle_xor(v, ushort(2));
+    v += simd_shuffle_xor(v, ushort(1));
+    return v;
+}
+
+__attribute__((always_inline)) inline bool dsp_better(float a, int ai, float b, int bi) {
+    return ai >= 0 && (bi < 0 || a > b || (a == b && ai < bi));
+}
+
+/* 10. Bias-Free Dense BF16 Markov Head Fused with BF16 Base Logits (-50% BW vs F32, 16 B vec loads, GOLD!) */
+kernel void be_m_dspark_markov_bf16_fused(
+    device const bfloat *logits_bf [[buffer(0)]], /* [vocab] BF16 base logits */
+    device const bfloat *x_bf [[buffer(1)]],      /* [rank] BF16 predecessor feature */
+    device const bfloat *w_bf [[buffer(2)]],      /* [vocab, rank] BF16 bias-free Markov matrix */
+    device float *out_vals [[buffer(3)]],
+    device int *out_ids [[buffer(4)]],
+    constant DSparkBf16MarkovP &p [[buffer(5)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint grid_x [[threadgroups_per_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float sx[8][33];  /* 1,056 B (odd stride 33 -> 0 BC!) */
+    threadgroup float sh_v[64];   /*   256 B */
+    threadgroup int   sh_i[64];   /*   256 B */
+    threadgroup uint  sh_nan[8];  /*    32 B -> 1,600 B TG (GOLD!) */
+
+    const uint sub_id = uint(tid) >> 3u;   /* 0..31 */
+    const uint sub_lane = uint(tid) & 7u;  /* 0..7 */
+    const bool fast256 = (p.rank == 256u);
+    const bool use_smem = (!fast256 && p.rank <= 256u);
+
+    /* Register-resident x_bf preload for standard rank==256: 0 TG reads & 0 branches in hot vocab loop! */
+    float4 xr0 = 0.0f, xr1 = 0.0f, xr2 = 0.0f, xr3 = 0.0f;
+    float4 xr4 = 0.0f, xr5 = 0.0f, xr6 = 0.0f, xr7 = 0.0f;
+    if (fast256) {
+        uint base0 = sub_lane * 8u;
+        uint4 b0 = *(device const uint4 *)(x_bf + base0);
+        uint4 b1 = *(device const uint4 *)(x_bf + base0 + 64u);
+        uint4 b2 = *(device const uint4 *)(x_bf + base0 + 128u);
+        uint4 b3 = *(device const uint4 *)(x_bf + base0 + 192u);
+        xr0 = float4(as_type<bfloat4>(b0.xy)); xr1 = float4(as_type<bfloat4>(b0.zw));
+        xr2 = float4(as_type<bfloat4>(b1.xy)); xr3 = float4(as_type<bfloat4>(b1.zw));
+        xr4 = float4(as_type<bfloat4>(b2.xy)); xr5 = float4(as_type<bfloat4>(b2.zw));
+        xr6 = float4(as_type<bfloat4>(b3.xy)); xr7 = float4(as_type<bfloat4>(b3.zw));
+    } else if (use_smem) {
+        if (uint(tid) < p.rank) sx[uint(tid) >> 5u][uint(tid) & 31u] = float(x_bf[tid]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint step = grid_x * 32u;
+
+    #define DSP_BF16_DOT(V_IDX, ACC_OUT) do { \
+        device const bfloat *wr = w_bf + ulong(V_IDX) * p.rank; \
+        float _d = 0.0f; \
+        if (fast256) { \
+            device const uint4 *w4 = (device const uint4 *)(wr + sub_lane * 8u); \
+            uint4 r0 = w4[0], r1 = w4[8], r2 = w4[16], r3 = w4[24]; \
+            float4 s0 = fma(xr0, float4(as_type<bfloat4>(r0.xy)), float4(0.0f)); \
+            float4 s1 = fma(xr1, float4(as_type<bfloat4>(r0.zw)), float4(0.0f)); \
+            s0 = fma(xr2, float4(as_type<bfloat4>(r1.xy)), s0); \
+            s1 = fma(xr3, float4(as_type<bfloat4>(r1.zw)), s1); \
+            s0 = fma(xr4, float4(as_type<bfloat4>(r2.xy)), s0); \
+            s1 = fma(xr5, float4(as_type<bfloat4>(r2.zw)), s1); \
+            s0 = fma(xr6, float4(as_type<bfloat4>(r3.xy)), s0); \
+            s1 = fma(xr7, float4(as_type<bfloat4>(r3.zw)), s1); \
+            float4 st = s0 + s1; \
+            _d = (st.x + st.y) + (st.z + st.w); \
+        } else if (use_smem) { \
+            for (uint j = sub_lane; j < p.rank; j += 8u) _d = fma(sx[j >> 5u][j & 31u], float(wr[j]), _d); \
+        } else { \
+            for (uint j = sub_lane; j < p.rank; j += 8u) _d = fma(float(x_bf[j]), float(wr[j]), _d); \
+        } \
+        (ACC_OUT) = _d; \
+    } while (0)
+
+    if (p.mode == 0u) {
+        for (uint v_base = tg * 32u; v_base < p.vocab; v_base += step) {
+            uint v = v_base + sub_id;
+            float dot_v = 0.0f;
+            if (v < p.vocab) { DSP_BF16_DOT(v, dot_v); }
+            float bias = dsp_simd_sum8(dot_v) * p.scale;
+            if (v < p.vocab && sub_lane == 0u) out_vals[v] = float(logits_bf[v]) + bias;
+        }
+        return;
+    }
+
+    float b0_v = -INFINITY, b1_v = -INFINITY;
+    int b0_i = -1, b1_i = -1;
+    bool has_nan = false;
+    for (uint v_base = tg * 32u; v_base < p.vocab; v_base += step) {
+        uint v = v_base + sub_id;
+        float dot_v = 0.0f;
+        if (v < p.vocab) { DSP_BF16_DOT(v, dot_v); }
+        float bias = dsp_simd_sum8(dot_v) * p.scale;
+        if (v < p.vocab && sub_lane == 0u) {
+            float sc = float(logits_bf[v]) + bias;
+            if (isnan(sc)) has_nan = true;
+            else if (dsp_better(sc, int(v), b0_v, b0_i)) {
+                b1_v = b0_v; b1_i = b0_i;
+                b0_v = sc; b0_i = int(v);
+            } else if (p.mode == 2u && dsp_better(sc, int(v), b1_v, b1_i)) {
+                b1_v = sc; b1_i = int(v);
+            }
+        }
+    }
+    #undef DSP_BF16_DOT
+
+    uint sg_nan = simd_any(has_nan) ? 1u : 0u;
+    if (lane == 0u) sh_nan[sg] = sg_nan;
+    if (sub_lane == 0u) {
+        sh_v[sub_id] = b0_v; sh_i[sub_id] = b0_i;
+        if (p.mode == 2u) { sh_v[32u + sub_id] = b1_v; sh_i[32u + sub_id] = b1_i; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    bool any_nan = false;
+    for (uint s = 0u; s < 8u; ++s) any_nan = any_nan || (sh_nan[s] != 0u);
+
+    if (p.mode == 1u) {
+        if (sg == 0u) {
+            float bv = sh_v[lane]; int bi = sh_i[lane];
+            #define DSP_AM(OFF) { \
+                float ov = simd_shuffle_xor(bv, ushort(OFF)); \
+                int oi = simd_shuffle_xor(bi, ushort(OFF)); \
+                if (dsp_better(ov, oi, bv, bi)) { bv = ov; bi = oi; } \
+            }
+            DSP_AM(16); DSP_AM(8); DSP_AM(4); DSP_AM(2); DSP_AM(1);
+            #undef DSP_AM
+            if (lane == 0u) { out_vals[tg] = bv; out_ids[tg] = any_nan ? -2 : bi; }
+        }
+        return;
+    }
+
+    if (sg == 0u) {
+        uint out_base = tg * p.per_block;
+        for (uint k = 0u; k < p.per_block; ++k) {
+            float bv = sh_v[lane]; int bi = sh_i[lane]; uint bslot = uint(lane);
+            if (dsp_better(sh_v[uint(lane) + 32u], sh_i[uint(lane) + 32u], bv, bi)) {
+                bv = sh_v[uint(lane) + 32u]; bi = sh_i[uint(lane) + 32u]; bslot = uint(lane) + 32u;
+            }
+            #define DSP_AMS(OFF) { \
+                float ov = simd_shuffle_xor(bv, ushort(OFF)); \
+                int oi = simd_shuffle_xor(bi, ushort(OFF)); \
+                uint os = simd_shuffle_xor(bslot, ushort(OFF)); \
+                if (dsp_better(ov, oi, bv, bi)) { bv = ov; bi = oi; bslot = os; } \
+            }
+            DSP_AMS(16); DSP_AMS(8); DSP_AMS(4); DSP_AMS(2); DSP_AMS(1);
+            #undef DSP_AMS
+            if (lane == 0u) {
+                out_vals[out_base + k] = bv;
+                out_ids[out_base + k] = any_nan ? -2 : bi;
+                if (bi >= 0) { sh_i[bslot] = -1; sh_v[bslot] = -INFINITY; }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+/* 11. Multi-Row 2-Bit Affine Proxy LM-Head Readout (0 B TG, 16 B vec loads, 0 BC, 0 B alloca, GOLD!) */
+struct DSparkProxy2P {
+    uint vocab;
+    uint K;
+    uint rows;
+    uint group_size; /* 64 or 128 */
+    uint words;      /* K / 16 */
+    uint groups;     /* K / group_size */
+    uint x_al16;
+    uint pad0;
+};
+
+__attribute__((always_inline)) inline float dsp_proxy2_dot16(
+    device const bfloat *xr, float4 q0, float4 q1, float4 q2, float4 q3, bool al16, float acc)
+{
+    if (al16) {
+        uint4 xa = ((device const uint4 *)xr)[0];
+        uint4 xb = ((device const uint4 *)xr)[1];
+        bfloat4 x0 = as_type<bfloat4>(xa.xy), x1 = as_type<bfloat4>(xa.zw);
+        bfloat4 x2 = as_type<bfloat4>(xb.xy), x3 = as_type<bfloat4>(xb.zw);
+        acc = fma(q0.x, float(x0.x), acc); acc = fma(q0.y, float(x0.y), acc);
+        acc = fma(q0.z, float(x0.z), acc); acc = fma(q0.w, float(x0.w), acc);
+        acc = fma(q1.x, float(x1.x), acc); acc = fma(q1.y, float(x1.y), acc);
+        acc = fma(q1.z, float(x1.z), acc); acc = fma(q1.w, float(x1.w), acc);
+        acc = fma(q2.x, float(x2.x), acc); acc = fma(q2.y, float(x2.y), acc);
+        acc = fma(q2.z, float(x2.z), acc); acc = fma(q2.w, float(x2.w), acc);
+        acc = fma(q3.x, float(x3.x), acc); acc = fma(q3.y, float(x3.y), acc);
+        acc = fma(q3.z, float(x3.z), acc); acc = fma(q3.w, float(x3.w), acc);
+    } else {
+        acc = fma(q0.x, float(xr[0]),  acc); acc = fma(q0.y, float(xr[1]),  acc);
+        acc = fma(q0.z, float(xr[2]),  acc); acc = fma(q0.w, float(xr[3]),  acc);
+        acc = fma(q1.x, float(xr[4]),  acc); acc = fma(q1.y, float(xr[5]),  acc);
+        acc = fma(q1.z, float(xr[6]),  acc); acc = fma(q1.w, float(xr[7]),  acc);
+        acc = fma(q2.x, float(xr[8]),  acc); acc = fma(q2.y, float(xr[9]),  acc);
+        acc = fma(q2.z, float(xr[10]), acc); acc = fma(q2.w, float(xr[11]), acc);
+        acc = fma(q3.x, float(xr[12]), acc); acc = fma(q3.y, float(xr[13]), acc);
+        acc = fma(q3.z, float(xr[14]), acc); acc = fma(q3.w, float(xr[15]), acc);
+    }
+    return acc;
+}
+
+kernel void be_m_dspark_proxy2_logits(
+    device const bfloat *x [[buffer(0)]],       /* [rows, K] BF16 */
+    device const uint *w_proxy [[buffer(1)]],   /* [vocab, K/16] 2-bit packed */
+    device const uint *sb_proxy [[buffer(2)]],  /* [vocab, K/gs] half2(scale, bias) */
+    device bfloat *logits_bf [[buffer(3)]],     /* [rows, vocab] BF16 */
+    constant DSparkProxy2P &p [[buffer(4)]],
+    uint tg [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    uint v = tg * 8u + uint(sg);
+    if (v >= p.vocab) return;
+    device const uint *wp = w_proxy + ulong(v) * p.words;
+    device const uint *sbp = sb_proxy + ulong(v) * p.groups;
+    bool gs128 = (p.group_size == 128u);
+    uint wpg = gs128 ? 8u : 4u;
+    uint gps = gs128 ? 4u : 8u;
+    uint gg = gs128 ? (uint(lane) >> 3u) : (uint(lane) >> 2u);
+    uint wig = gs128 ? (uint(lane) & 7u) : (uint(lane) & 3u);
+    bool al16 = (p.x_al16 != 0u);
+
+    for (uint r0 = 0u; r0 < p.rows; r0 += 8u) {
+        uint rtile = min(8u, p.rows - r0);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        for (uint g0 = 0u; g0 < p.groups; g0 += gps) {
+            uint g = g0 + gg;
+            if (g < p.groups) {
+                uint wi = g * wpg + wig;
+                uint pk = wp[wi];
+                float2 sb = float2(as_type<half2>(sbp[g]));
+                uint eb = wi * 16u;
+                float4 q0 = float4(fma(sb.x, float((pk >>  0u) & 3u), sb.y), fma(sb.x, float((pk >>  2u) & 3u), sb.y),
+                                   fma(sb.x, float((pk >>  4u) & 3u), sb.y), fma(sb.x, float((pk >>  6u) & 3u), sb.y));
+                float4 q1 = float4(fma(sb.x, float((pk >>  8u) & 3u), sb.y), fma(sb.x, float((pk >> 10u) & 3u), sb.y),
+                                   fma(sb.x, float((pk >> 12u) & 3u), sb.y), fma(sb.x, float((pk >> 14u) & 3u), sb.y));
+                float4 q2 = float4(fma(sb.x, float((pk >> 16u) & 3u), sb.y), fma(sb.x, float((pk >> 18u) & 3u), sb.y),
+                                   fma(sb.x, float((pk >> 20u) & 3u), sb.y), fma(sb.x, float((pk >> 22u) & 3u), sb.y));
+                float4 q3 = float4(fma(sb.x, float((pk >> 24u) & 3u), sb.y), fma(sb.x, float((pk >> 26u) & 3u), sb.y),
+                                   fma(sb.x, float((pk >> 28u) & 3u), sb.y), fma(sb.x, float((pk >> 30u) & 3u), sb.y));
+                device const bfloat *xb = x + ulong(r0) * p.K + eb;
+                if (rtile > 0u) a0 = dsp_proxy2_dot16(xb + 0ul * p.K, q0, q1, q2, q3, al16, a0);
+                if (rtile > 1u) a1 = dsp_proxy2_dot16(xb + 1ul * p.K, q0, q1, q2, q3, al16, a1);
+                if (rtile > 2u) a2 = dsp_proxy2_dot16(xb + 2ul * p.K, q0, q1, q2, q3, al16, a2);
+                if (rtile > 3u) a3 = dsp_proxy2_dot16(xb + 3ul * p.K, q0, q1, q2, q3, al16, a3);
+                if (rtile > 4u) a4 = dsp_proxy2_dot16(xb + 4ul * p.K, q0, q1, q2, q3, al16, a4);
+                if (rtile > 5u) a5 = dsp_proxy2_dot16(xb + 5ul * p.K, q0, q1, q2, q3, al16, a5);
+                if (rtile > 6u) a6 = dsp_proxy2_dot16(xb + 6ul * p.K, q0, q1, q2, q3, al16, a6);
+                if (rtile > 7u) a7 = dsp_proxy2_dot16(xb + 7ul * p.K, q0, q1, q2, q3, al16, a7);
+            }
+        }
+        #define DSP_P2_ST(IDX, ACC) if (rtile > (IDX)) { float s = simd_sum(ACC); if (lane == 0u) logits_bf[ulong(r0 + (IDX)) * p.vocab + v] = bfloat(s); }
+        DSP_P2_ST(0u, a0); DSP_P2_ST(1u, a1); DSP_P2_ST(2u, a2); DSP_P2_ST(3u, a3);
+        DSP_P2_ST(4u, a4); DSP_P2_ST(5u, a5); DSP_P2_ST(6u, a6); DSP_P2_ST(7u, a7);
+        #undef DSP_P2_ST
+    }
+}
+
+/* 12. Exact BF16 Shortlist Rescore + Bias-Free BF16 Markov Chain Walk (5/5 0-ULP Exact! 1.0 KiB TG, GOLD!) */
+struct DSparkProxyRescoreP {
+    uint  rows;
+    uint  vocab;
+    uint  hidden;
+    uint  rank;
+    uint  anchor;
+    uint  shortlist_k;
+    float markov_scale;
+    float conf_bias;
+    uint  has_conf;
+    uint  pad0;
+};
+
+kernel void be_m_dspark_proxy2_rescore(
+    device const bfloat *hidden [[buffer(0)]],      /* [rows, hidden] BF16 */
+    device const bfloat *lm_head [[buffer(1)]],     /* [vocab, hidden] BF16 exact weights */
+    device const int *shortlist [[buffer(2)]],      /* [rows, shortlist_k] (<= 32) */
+    device const bfloat *markov_w1 [[buffer(3)]],   /* [vocab, rank] BF16 */
+    device const bfloat *markov_w2 [[buffer(4)]],   /* [vocab, rank] BF16 */
+    device const float *conf_proj [[buffer(5)]],    /* [hidden + rank] FP32 optional */
+    device int *out_tokens [[buffer(6)]],           /* [rows] */
+    device float *out_conf [[buffer(7)]],           /* [rows] */
+    constant DSparkProxyRescoreP &p [[buffer(8)]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    #pragma clang fp contract(off)
+    threadgroup float sx[256]; /* 1,024 B (linear 32-lane access -> 0 BC, GOLD!) */
+    uint prev = p.anchor;
+    bool valid = true;
+
+    for (uint row = 0u; row < p.rows; ++row) {
+        device const bfloat *hr = hidden + ulong(row) * p.hidden;
+        uint r_sm = min(p.rank, 256u);
+        for (uint j = uint(lane); j < r_sm; j += 32u) {
+            sx[j] = float(markov_w1[ulong(prev) * p.rank + j]);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        int cand = (uint(lane) < p.shortlist_k) ? shortlist[row * p.shortlist_k + lane] : -1;
+        float score = -INFINITY;
+        bool bad = false;
+        if (valid && uint(lane) < p.shortlist_k) {
+            if (cand < 0 || uint(cand) >= p.vocab) {
+                bad = true;
+            } else {
+                device const bfloat *lh = lm_head + ulong(cand) * p.hidden;
+                float logit = 0.0f;
+                for (uint j = 0u; j < p.hidden; ++j) logit = logit + float(hr[j]) * float(lh[j]);
+                float base_l = float(bfloat(logit));
+                device const bfloat *w2 = markov_w2 + ulong(cand) * p.rank;
+                float mdot = 0.0f;
+                for (uint r = 0u; r < p.rank; ++r) {
+                    float w1v = (r < 256u) ? sx[r] : float(markov_w1[ulong(prev) * p.rank + r]);
+                    mdot = mdot + w1v * float(w2[r]);
+                }
+                score = base_l + mdot * p.markov_scale;
+                bad = !isfinite(score);
+            }
+        }
+        if (lane == 0u && valid) {
+            if (p.has_conf != 0u) {
+                float cs = 0.0f;
+                for (uint j = 0u; j < p.hidden; ++j) cs = cs + float(hr[j]) * conf_proj[j];
+                for (uint r = 0u; r < p.rank; ++r) {
+                    float w1v = (r < 256u) ? sx[r] : float(markov_w1[ulong(prev) * p.rank + r]);
+                    cs = cs + w1v * conf_proj[p.hidden + r];
+                }
+                float z = p.conf_bias + cs;
+                bad = bad || !isfinite(z);
+                out_conf[row] = dsp_sigmoid(z);
+            } else {
+                out_conf[row] = 1.0f;
+            }
+        }
+        valid = valid && !simd_any(bad);
+        float best = simd_max(score);
+        uint chosen = simd_min((uint(lane) < p.shortlist_k && score == best) ? uint(cand) : 0xFFFFFFFFu);
+        if (lane == 0u) out_tokens[row] = valid ? int(chosen) : -1;
+        prev = valid ? chosen : p.anchor;
+    }
+}
 )MSL";
+
+/* Wave 22C: 4096 B Direct-File .dspkv Drafter Prefix Persistence Header (matching .df2kv BED1!) */
+struct BeMetalDSparkPrefixHeader {
+    uint32_t magic;          /* 0x42455331u = "BES1" */
+    uint32_t version;        /* 1u */
+    uint32_t num_layers;
+    uint32_t kv_heads;
+    uint32_t head_dim;
+    uint32_t kv_cap;
+    uint32_t sliding_window;
+    uint32_t seq_len;        /* logical kv_len restored */
+    uint32_t rows_saved;     /* active ring rows persisted */
+    uint32_t reserved0;
+    uint64_t payload_bytes;
+    uint64_t model;          /* target model_tag */
+    uint64_t df_sig;         /* drafter checkpoint + geometry + media_hash */
+    uint64_t media_hash;     /* VL / Audio SpecTarget isolation tag */
+    uint64_t tokens;         /* 128-bit prefix token hash lo */
+    uint64_t tokens_hi;      /* 128-bit prefix token hash hi */
+    uint64_t checksum;       /* 128-bit be_ssd_sum_128 lo */
+    uint64_t checksum2;      /* 128-bit be_ssd_sum_128 hi */
+    uint8_t  pad[4096u - 104u];
+};
+static_assert(sizeof(BeMetalDSparkPrefixHeader) == 4096u, "BeMetalDSparkPrefixHeader must be 4096 bytes");
 
 /* Empirical Adaptive Draft-Length Controller for DSpark (PR #55 port: reply-wide prior, 3%/row initial pricing, 16-AR retry!) */
 struct BeMetalDSparkCtrl {
@@ -1122,6 +1528,10 @@ struct BeMetalDSpark {
     id<MTLBuffer> b_gate = nil, b_up = nil, b_act = nil;
     id<MTLBuffer> b_logits = nil, b_top16_part = nil, b_top16 = nil;
     id<MTLBuffer> b_out_ids = nil, b_out_conf = nil, b_eff_k = nil, b_seed_ids = nil;
+    id<MTLBuffer> b_proxy2_w = nil, b_proxy2_sb = nil;
+    uint32_t proxy2_gs = 64u, proxy2_words = 0u, proxy2_groups = 0u;
+    bool configless_loaded = false;
+    std::string sidecar_path;
     id<MTLBuffer> b_dummy = nil;
 
     /* Pipelines */
@@ -1138,6 +1548,9 @@ struct BeMetalDSpark {
     id<MTLComputePipelineState> p_seed_argmax       = nil;
     id<MTLComputePipelineState> p_full_mk_pruned_s1 = nil;
     id<MTLComputePipelineState> p_full_mk_pruned_s2 = nil;
+    id<MTLComputePipelineState> p_markov_bf16_fused = nil;
+    id<MTLComputePipelineState> p_proxy2_logits     = nil;
+    id<MTLComputePipelineState> p_proxy2_rescore    = nil;
 
     BeMetalDSparkCtrl ctrl;
 
@@ -1227,11 +1640,272 @@ struct BeMetalDSpark {
         p_seed_argmax       = mk_pso("be_m_dspark_seed_argmax");
         p_full_mk_pruned_s1 = mk_pso("be_m_dspark_fullvocab_pruned_s1");
         p_full_mk_pruned_s2 = mk_pso("be_m_dspark_fullvocab_pruned_s2");
+        p_markov_bf16_fused = mk_pso("be_m_dspark_markov_bf16_fused");
+        p_proxy2_logits     = mk_pso("be_m_dspark_proxy2_logits");
+        p_proxy2_rescore    = mk_pso("be_m_dspark_proxy2_rescore");
         b_dummy = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
         memset([b_dummy contents], 0, 64);
         return (p_cap_tap && p_add_rms && p_qkr_kv && p_attn && p_top16_part && p_top16_mrg &&
                 p_mk_conf && p_avg_taps && p_full_mk_p && p_full_mk_r &&
-                p_seed_argmax && p_full_mk_pruned_s1 && p_full_mk_pruned_s2);
+                p_seed_argmax && p_full_mk_pruned_s1 && p_full_mk_pruned_s2 &&
+                p_markov_bf16_fused && p_proxy2_logits && p_proxy2_rescore);
+    }
+
+    /* Quantize BF16 LM-head [vocab, K] -> 2-bit affine proxy (gs=64 or 128) for shortlist generation */
+    bool build_proxy2_head(id<MTLDevice> dev, const uint16_t* lm_head_bf16, uint32_t vocab, uint32_t K, uint32_t group_size = 64u) {
+        if (!dev || !lm_head_bf16 || vocab == 0u || K == 0u || (K % group_size) != 0u) return false;
+        if (group_size != 64u && group_size != 128u) return false;
+        const uint32_t words_per_row = K / 16u;
+        const uint32_t groups_per_row = K / group_size;
+        id<MTLBuffer> bw  = [dev newBufferWithLength:(size_t)vocab * words_per_row * 4u options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bsb = [dev newBufferWithLength:(size_t)vocab * groups_per_row * 4u options:MTLResourceStorageModeShared];
+        if (!bw || !bsb) return false;
+        uint32_t* w_dst  = (uint32_t*)[bw contents];
+        uint32_t* sb_dst = (uint32_t*)[bsb contents];
+        auto bf16_f32 = [](uint16_t u) -> float {
+            uint32_t bits = (uint32_t)u << 16u;
+            float f = 0.0f; memcpy(&f, &bits, 4); return f;
+        };
+        auto f32_f16_bits = [](float x) -> uint16_t {
+            __fp16 h = (__fp16)x;
+            uint16_t u = 0u; memcpy(&u, &h, 2); return u;
+        };
+        const uint32_t wpg = group_size / 16u;
+        for (uint32_t v = 0u; v < vocab; ++v) {
+            const uint16_t* row = lm_head_bf16 + (size_t)v * K;
+            for (uint32_t g = 0u; g < groups_per_row; ++g) {
+                float lo = 1e30f, hi = -1e30f;
+                for (uint32_t j = 0u; j < group_size; ++j) {
+                    float fv = bf16_f32(row[g * group_size + j]);
+                    if (fv < lo) lo = fv;
+                    if (fv > hi) hi = fv;
+                }
+                float sc = std::max((hi - lo) * (1.0f / 3.0f), 1e-7f);
+                uint16_t sh = f32_f16_bits(sc);
+                uint16_t bh = f32_f16_bits(lo);
+                sb_dst[(size_t)v * groups_per_row + g] = (uint32_t)sh | ((uint32_t)bh << 16u);
+                float inv = 1.0f / sc;
+                for (uint32_t wi = 0u; wi < wpg; ++wi) {
+                    uint32_t pk = 0u;
+                    for (uint32_t j = 0u; j < 16u; ++j) {
+                        float fv = bf16_f32(row[g * group_size + wi * 16u + j]);
+                        int q = (int)lrintf((fv - lo) * inv);
+                        if (q < 0) q = 0; else if (q > 3) q = 3;
+                        pk |= ((uint32_t)q << (2u * j));
+                    }
+                    w_dst[(size_t)v * words_per_row + g * wpg + wi] = pk;
+                }
+            }
+        }
+        b_proxy2_w = bw; b_proxy2_sb = bsb;
+        proxy2_gs = group_size; proxy2_words = words_per_row; proxy2_groups = groups_per_row;
+        weight_bytes += [bw length] + [bsb length];
+        return true;
+    }
+
+    void encode_markov_bf16_fused(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> logits_bf, id<MTLBuffer> x_bf, id<MTLBuffer> w_bf,
+        id<MTLBuffer> out_vals, id<MTLBuffer> out_ids,
+        uint32_t vocab, uint32_t rank, uint32_t mode, uint32_t per_block = 4u,
+        float scale = 1.0f, uint32_t grid_x = 0u) const
+    {
+        if (!p_markov_bf16_fused || vocab == 0u || rank == 0u) return;
+        uint32_t gx = (grid_x > 0u) ? grid_x
+                                    : std::min<uint32_t>((mode == 0u) ? 512u : 128u, (vocab + 31u) / 32u);
+        struct { uint32_t vocab, rank, mode, per_block; float scale; uint32_t pad0; } mp = {
+            vocab, rank, mode, per_block, scale, 0u
+        };
+        [enc setComputePipelineState:p_markov_bf16_fused];
+        [enc setBuffer:logits_bf offset:0 atIndex:0];
+        [enc setBuffer:x_bf offset:0 atIndex:1];
+        [enc setBuffer:w_bf offset:0 atIndex:2];
+        [enc setBuffer:out_vals offset:0 atIndex:3];
+        [enc setBuffer:(out_ids ? out_ids : b_dummy) offset:0 atIndex:4];
+        [enc setBytes:&mp length:sizeof(mp) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    void encode_proxy2_logits(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> x_bf, id<MTLBuffer> logits_bf_out,
+        uint32_t vocab, uint32_t K, uint32_t rows) const
+    {
+        if (!p_proxy2_logits || !b_proxy2_w || !b_proxy2_sb || vocab == 0u || rows == 0u) return;
+        struct { uint32_t vocab, K, rows, gs, words, groups, al16, pad0; } pp = {
+            vocab, K, rows, proxy2_gs, proxy2_words, proxy2_groups, ((K & 7u) == 0u) ? 1u : 0u, 0u
+        };
+        [enc setComputePipelineState:p_proxy2_logits];
+        [enc setBuffer:x_bf offset:0 atIndex:0];
+        [enc setBuffer:b_proxy2_w offset:0 atIndex:1];
+        [enc setBuffer:b_proxy2_sb offset:0 atIndex:2];
+        [enc setBuffer:logits_bf_out offset:0 atIndex:3];
+        [enc setBytes:&pp length:sizeof(pp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((vocab + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    void encode_proxy2_rescore(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> hidden_bf, id<MTLBuffer> lm_head_bf, id<MTLBuffer> shortlist,
+        id<MTLBuffer> mk_w1_bf, id<MTLBuffer> mk_w2_bf, id<MTLBuffer> conf_proj_f32,
+        id<MTLBuffer> out_tokens, id<MTLBuffer> out_conf,
+        uint32_t rows, uint32_t vocab, uint32_t hidden_d, uint32_t rank,
+        uint32_t anchor, uint32_t shortlist_k, float mk_scale = 1.0f, float conf_bias = 0.0f) const
+    {
+        if (!p_proxy2_rescore || rows == 0u || shortlist_k == 0u) return;
+        struct {
+            uint32_t rows, vocab, hidden, rank, anchor, shortlist_k;
+            float mk_scale, conf_bias; uint32_t has_conf, pad0;
+        } rp = {
+            rows, vocab, hidden_d, rank, anchor, std::min<uint32_t>(shortlist_k, 32u),
+            mk_scale, conf_bias, (conf_proj_f32 != nil) ? 1u : 0u, 0u
+        };
+        [enc setComputePipelineState:p_proxy2_rescore];
+        [enc setBuffer:hidden_bf offset:0 atIndex:0];
+        [enc setBuffer:lm_head_bf offset:0 atIndex:1];
+        [enc setBuffer:shortlist offset:0 atIndex:2];
+        [enc setBuffer:mk_w1_bf offset:0 atIndex:3];
+        [enc setBuffer:mk_w2_bf offset:0 atIndex:4];
+        [enc setBuffer:(conf_proj_f32 ? conf_proj_f32 : b_dummy) offset:0 atIndex:5];
+        [enc setBuffer:out_tokens offset:0 atIndex:6];
+        [enc setBuffer:out_conf offset:0 atIndex:7];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    }
+
+    /* Wave 22C: Configless Standalone dspark/dspark.safetensors Probe (ZERO config.json required!) */
+    struct ConfiglessProbe {
+        std::string safetensors_path;
+        std::string layer_prefix;
+        uint32_t num_layers = 0u;
+        uint32_t hidden_size = 0u;
+        uint32_t inter_size = 0u;
+        uint32_t q_heads = 0u;
+        uint32_t kv_heads = 0u;
+        uint32_t head_dim = 128u;
+        uint32_t vocab_size = 0u;
+        uint32_t n_taps = 0u;
+        uint32_t markov_rank = 0u;
+        uint32_t block_size = 5u;
+        uint32_t num_tensors = 0u;
+        bool has_markov = false;
+        bool has_conf_head = false;
+        uint64_t checkpoint = 0ULL;
+    };
+
+    static bool probe_configless_safetensors(const std::string& path_or_dir, ConfiglessProbe& out) {
+        out = ConfiglessProbe{};
+        std::vector<std::string> cands;
+        struct stat st0{};
+        if (stat(path_or_dir.c_str(), &st0) == 0 && S_ISREG(st0.st_mode)) {
+            cands.push_back(path_or_dir);
+        } else {
+            cands.push_back(path_or_dir + "/dspark.safetensors");
+            cands.push_back(path_or_dir + "/dspark/dspark.safetensors");
+            cands.push_back(path_or_dir + "/mtp.safetensors");
+            cands.push_back(path_or_dir + "/dspark/mtp.safetensors");
+        }
+        std::string sp;
+        struct stat st{};
+        for (const auto& c : cands) {
+            if (stat(c.c_str(), &st) == 0 && S_ISREG(st.st_mode)) { sp = c; break; }
+        }
+        if (sp.empty()) return false;
+        FILE* f = fopen(sp.c_str(), "rb");
+        if (!f) return false;
+        uint64_t hl = 0u;
+        bool ok_hdr = (fread(&hl, 8, 1, f) == 1 && hl > 0u && hl < (64ULL << 20));
+        std::string ht;
+        if (ok_hdr) {
+            ht.resize((size_t)hl);
+            ok_hdr = (fread(ht.data(), 1, (size_t)hl, f) == (size_t)hl);
+        }
+        fclose(f);
+        if (!ok_hdr) return false;
+
+        JVal hv; JParser hp{ ht.data(), ht.size(), 0 };
+        if (!hp.pval(hv) || hv.kind != JVal::Obj) return false;
+
+        std::unordered_map<std::string, std::vector<uint64_t>> shapes;
+        for (const auto& kv : hv.obj) {
+            if (kv.first == "__metadata__" || kv.second.kind != JVal::Obj) continue;
+            std::vector<uint64_t> sh;
+            if (auto sv = kv.second.get("shape"); sv && sv->kind == JVal::Arr) {
+                for (const auto& x : sv->arr) sh.push_back((uint64_t)llround(x.num));
+            }
+            shapes[kv.first] = std::move(sh);
+        }
+        if (shapes.empty()) return false;
+
+        std::string lpfx;
+        for (const char* p : { "layers.", "model.layers.", "dspark.layers.", "mtp.layers.", "language_model.model.dspark.layers." }) {
+            if (shapes.count(std::string(p) + "0.self_attn.q_proj.weight") ||
+                shapes.count(std::string(p) + "0.input_layernorm.weight")) {
+                lpfx = p; break;
+            }
+        }
+        std::string root = (lpfx == "layers." || lpfx.empty()) ? "" : lpfx.substr(0, lpfx.size() - 7u);
+        uint32_t nl = 0u;
+        if (!lpfx.empty()) {
+            while (shapes.count(lpfx + std::to_string(nl) + ".self_attn.q_proj.weight") ||
+                   shapes.count(lpfx + std::to_string(nl) + ".input_layernorm.weight")) ++nl;
+        }
+        uint32_t H_inf = 0u, fc_in = 0u, I_inf = 0u, q_dim = 0u, kv_dim = 0u, hd_inf = 128u;
+        auto find_shape = [&](const std::string& suf) -> const std::vector<uint64_t>* {
+            auto it = shapes.find(root + suf);
+            if (it != shapes.end()) return &it->second;
+            it = shapes.find(suf);
+            return (it != shapes.end()) ? &it->second : nullptr;
+        };
+        if (const auto* s = find_shape("fc.weight"); s && s->size() >= 2u) { H_inf = (uint32_t)(*s)[0]; fc_in = (uint32_t)(*s)[1]; }
+        if (H_inf == 0u) {
+            if (const auto* s = find_shape("norm.weight"); s && !s->empty()) H_inf = (uint32_t)(*s)[0];
+            else if (const auto* s2 = find_shape("hidden_norm.weight"); s2 && !s2->empty()) H_inf = (uint32_t)(*s2)[0];
+        }
+        if (!lpfx.empty()) {
+            auto itq = shapes.find(lpfx + "0.self_attn.q_proj.weight");
+            if (itq != shapes.end() && itq->second.size() >= 2u) { q_dim = (uint32_t)itq->second[0]; if (H_inf == 0u) H_inf = (uint32_t)itq->second[1]; }
+            auto itk = shapes.find(lpfx + "0.self_attn.k_proj.weight");
+            if (itk != shapes.end() && itk->second.size() >= 2u) kv_dim = (uint32_t)itk->second[0];
+            auto itqn = shapes.find(lpfx + "0.self_attn.q_norm.weight");
+            if (itqn != shapes.end() && !itqn->second.empty() && itqn->second[0] >= 32u && itqn->second[0] <= 256u) hd_inf = (uint32_t)itqn->second[0];
+            auto itg = shapes.find(lpfx + "0.mlp.gate_proj.weight");
+            if (itg != shapes.end() && !itg->second.empty()) I_inf = (uint32_t)itg->second[0];
+        }
+        uint32_t mk_v = 0u, mk_r = 0u;
+        bool has_mk = false, has_cf = false;
+        for (const char* mk_k : { "markov_head.markov_w1.weight", "markov_w1.weight", "markov_head.weight" }) {
+            if (const auto* s = find_shape(mk_k); s && s->size() == 2u) {
+                mk_v = (uint32_t)(*s)[0]; mk_r = (uint32_t)(*s)[1]; has_mk = true; break;
+            }
+        }
+        if (find_shape("confidence_head.proj.weight") || find_shape("confidence_head.weight")) has_cf = true;
+
+        out.safetensors_path = sp;
+        out.layer_prefix = lpfx;
+        out.num_layers = nl;
+        out.hidden_size = H_inf;
+        out.inter_size = (I_inf > 0u) ? I_inf : (H_inf * 3u);
+        out.head_dim = hd_inf;
+        out.q_heads = (q_dim > 0u && hd_inf > 0u) ? std::max<uint32_t>(1u, q_dim / hd_inf) : std::max<uint32_t>(1u, H_inf / hd_inf);
+        out.kv_heads = (kv_dim > 0u && hd_inf > 0u) ? std::max<uint32_t>(1u, kv_dim / hd_inf) : 2u;
+        out.vocab_size = mk_v;
+        out.n_taps = (H_inf > 0u && fc_in >= H_inf && (fc_in % H_inf) == 0u) ? (fc_in / H_inf) : 3u;
+        out.markov_rank = (mk_r > 0u) ? mk_r : 256u;
+        out.block_size = 5u;
+        out.num_tensors = (uint32_t)shapes.size();
+        out.has_markov = has_mk;
+        out.has_conf_head = has_cf;
+        if (const JVal* meta = hv.get("__metadata__"); meta && meta->kind == JVal::Obj) {
+            std::string bs = meta->string("block_size");
+            if (!bs.empty()) { int v = atoi(bs.c_str()); if (v > 0 && v <= 16) out.block_size = (uint32_t)v; }
+        }
+        std::string ck = "DSP_CFGLESS|" + sp + "|" + std::to_string((long long)st.st_size) + "|" +
+                         std::to_string((long long)st.st_mtimespec.tv_sec) + "." +
+                         std::to_string((long long)st.st_mtimespec.tv_nsec) + "|" +
+                         std::to_string((unsigned long long)st.st_ino);
+        out.checkpoint = be_ssd_fnv1a_64(ck.data(), ck.size());
+        return (nl > 0u || has_mk || H_inf > 0u);
     }
 
     static bool is_dspark_dir(const std::string& ddir) {
@@ -1255,7 +1929,172 @@ struct BeMetalDSpark {
             fclose(cf);
             return hit;
         }
-        return false;
+        /* Wave 22C: Configless standalone dspark/dspark.safetensors detection (no config.json required!) */
+        ConfiglessProbe cp;
+        return probe_configless_safetensors(ddir, cp);
+    }
+
+    /* Wave 22C: .dspkv Drafter Prefix Cache Save/Restore (matching .df2kv BED1 contract!) */
+    static std::string dspkv_sidecar_path(const std::string& prefix_path) {
+        return prefix_path + ".dspkv";
+    }
+
+    uint64_t prefix_sig() const {
+        if (!loaded || checkpoint == 0ULL) return 0ULL;
+        uint32_t rope_bits = 0u;
+        memcpy(&rope_bits, &rope_theta, sizeof(rope_bits));
+        const uint64_t meta[] = {
+            checkpoint, weight_bytes, num_layers, H,
+            kv_heads, head_dim, kv_cap, sliding_window,
+            (uint64_t)(uint32_t)mask_token_id, rope_bits, media_hash, 0x4453504BULL
+        };
+        return be_ssd_fnv1a_64(meta, sizeof(meta));
+    }
+
+    size_t build_dspkv_iovs(uint32_t seq, std::vector<be_ssd_iov_t>& iovs, uint32_t* out_rows = nullptr) const {
+        iovs.clear();
+        if (out_rows) *out_rows = 0u;
+        if (!loaded || checkpoint == 0ULL || seq == 0u || num_layers == 0u || kv_heads == 0u || head_dim == 0u || kv_cap == 0u) return 0u;
+        if (sliding_window > 0u && kv_cap < sliding_window) return 0u;
+        const uint32_t rows = (sliding_window > 0u) ? std::min(seq, sliding_window - 1u) : std::min(seq, kv_cap);
+        if (rows == 0u || layers.size() < num_layers) return 0u;
+        if (out_rows) *out_rows = rows;
+        const uint32_t first = (seq - rows) % kv_cap;
+        const uint32_t p0 = std::min(rows, kv_cap - first);
+        const uint32_t p1 = rows - p0;
+        const size_t row_b = (size_t)head_dim * 2u; /* BF16 */
+        const size_t head_stride = (size_t)kv_cap * row_b;
+        size_t tot = 0u;
+        for (uint32_t li = 0u; li < num_layers; ++li) {
+            id<MTLBuffer> kb = layers[li].k_cache;
+            id<MTLBuffer> vb = layers[li].v_cache;
+            if (!kb || !vb) { iovs.clear(); return 0u; }
+            for (id<MTLBuffer> b : { kb, vb }) {
+                uint8_t* base = (uint8_t*)[b contents];
+                for (uint32_t kh = 0u; kh < kv_heads; ++kh) {
+                    uint8_t* hb = base + (size_t)kh * head_stride;
+                    if (p0 > 0u) { iovs.push_back({ hb + (size_t)first * row_b, (size_t)p0 * row_b }); tot += (size_t)p0 * row_b; }
+                    if (p1 > 0u) { iovs.push_back({ hb, (size_t)p1 * row_b }); tot += (size_t)p1 * row_b; }
+                }
+            }
+        }
+        return tot;
+    }
+
+    bool save_dspkv(const std::string& path, uint32_t seq, uint64_t model_tag,
+                    const int32_t* prompt_toks, bool direct_io = true) const
+    {
+        if (path.empty() || !prompt_toks || seq == 0u) return false;
+        std::vector<be_ssd_iov_t> iovs;
+        uint32_t rows = 0u;
+        const size_t pay = build_dspkv_iovs(seq, iovs, &rows);
+        const uint64_t dsig = prefix_sig();
+        if (!pay || !dsig) return false;
+        const size_t tot_aligned = 4096u + ((pay + 4095u) & ~(size_t)4095u);
+        void* buf = nullptr;
+        if (posix_memalign(&buf, 4096u, tot_aligned) != 0) return false;
+        memset(buf, 0, tot_aligned);
+        BeMetalDSparkPrefixHeader* hdr = (BeMetalDSparkPrefixHeader*)buf;
+        hdr->magic = 0x42455331u; /* BES1 */
+        hdr->version = 1u;
+        hdr->num_layers = num_layers;
+        hdr->kv_heads = kv_heads;
+        hdr->head_dim = head_dim;
+        hdr->kv_cap = kv_cap;
+        hdr->sliding_window = sliding_window;
+        hdr->seq_len = seq;
+        hdr->rows_saved = rows;
+        hdr->payload_bytes = pay;
+        hdr->model = model_tag;
+        hdr->df_sig = dsig;
+        hdr->media_hash = media_hash;
+        be_ssd_hash_tokens_128(prompt_toks, seq, model_tag, &hdr->tokens, &hdr->tokens_hi);
+        uint8_t* payload = (uint8_t*)buf + sizeof(*hdr);
+        uint8_t* wp = payload;
+        for (const auto& v : iovs) { memcpy(wp, v.ptr, v.len); wp += v.len; }
+        be_ssd_sum_128(payload, pay, &hdr->checksum, &hdr->checksum2);
+        int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) { free(buf); return false; }
+        if (direct_io) (void)fcntl(fd, F_NOCACHE, 1);
+        size_t done = 0u;
+        bool ok = true;
+        while (done < tot_aligned) {
+            ssize_t n = write(fd, (const uint8_t*)buf + done, tot_aligned - done);
+            if (n <= 0) { ok = false; break; }
+            done += (size_t)n;
+        }
+        close(fd);
+        free(buf);
+        if (!ok) ::unlink(path.c_str());
+        return ok;
+    }
+
+    bool load_dspkv(const std::string& path, uint32_t expected_seq, uint64_t model_tag,
+                    const int32_t* prompt_toks, bool direct_io = true)
+    {
+        if (path.empty() || !prompt_toks || expected_seq == 0u) return false;
+        std::vector<be_ssd_iov_t> iovs;
+        uint32_t want_rows = 0u;
+        const size_t pay = build_dspkv_iovs(expected_seq, iovs, &want_rows);
+        const uint64_t dsig = prefix_sig();
+        if (!pay || !dsig) return false;
+        const size_t want_sz = 4096u + ((pay + 4095u) & ~(size_t)4095u);
+        struct stat st{};
+        if (stat(path.c_str(), &st) != 0 || (size_t)st.st_size != want_sz) return false;
+        void* buf = nullptr;
+        if (posix_memalign(&buf, 4096u, want_sz) != 0) return false;
+        int fd = open(path.c_str(), O_RDONLY);
+        if (fd < 0) { free(buf); return false; }
+        if (direct_io) (void)fcntl(fd, F_NOCACHE, 1);
+        size_t done = 0u;
+        bool rd_ok = true;
+        while (done < want_sz) {
+            ssize_t n = read(fd, (uint8_t*)buf + done, want_sz - done);
+            if (n <= 0) { rd_ok = false; break; }
+            done += (size_t)n;
+        }
+        close(fd);
+        if (!rd_ok) { free(buf); return false; }
+        const BeMetalDSparkPrefixHeader* hdr = (const BeMetalDSparkPrefixHeader*)buf;
+        uint64_t exp_lo = 0u, exp_hi = 0u;
+        be_ssd_hash_tokens_128(prompt_toks, expected_seq, model_tag, &exp_lo, &exp_hi);
+        if (hdr->magic != 0x42455331u || hdr->version != 1u || hdr->model != model_tag ||
+            hdr->df_sig != dsig || hdr->media_hash != media_hash ||
+            hdr->num_layers != num_layers || hdr->kv_heads != kv_heads || hdr->head_dim != head_dim ||
+            hdr->kv_cap != kv_cap || hdr->sliding_window != sliding_window ||
+            hdr->seq_len != expected_seq || hdr->rows_saved != want_rows ||
+            hdr->payload_bytes != pay || hdr->tokens != exp_lo || hdr->tokens_hi != exp_hi) {
+            free(buf);
+            return false;
+        }
+        const uint8_t* payload = (const uint8_t*)buf + sizeof(*hdr);
+        uint64_t c_lo = 0u, c_hi = 0u;
+        be_ssd_sum_128(payload, pay, &c_lo, &c_hi);
+        if (c_lo != hdr->checksum || c_hi != hdr->checksum2) { free(buf); return false; }
+        const uint8_t* rp = payload;
+        for (const auto& v : iovs) { memcpy(v.ptr, rp, v.len); rp += v.len; }
+        free(buf);
+        kv_len = expected_seq;
+        return true;
+    }
+
+    template <typename AotCacheT = void>
+    bool open_configless(
+        id<MTLDevice> dev,
+        const std::string& model_or_draft_dir,
+        uint32_t target_H,
+        uint32_t target_V,
+        uint32_t target_L,
+        uint32_t max_seq_in = 2048u,
+        uint32_t max_m_in = 64u,
+        AotCacheT* aot_cache = nullptr)
+    {
+        ConfiglessProbe cp;
+        if (!probe_configless_safetensors(model_or_draft_dir, cp)) return false;
+        std::string dd = cp.safetensors_path;
+        size_t sl = dd.find_last_of('/');
+        if (sl != std::string::npos) dd = dd.substr(0, sl);
+        return load(dev, model_or_draft_dir, dd, target_H, target_V, target_L, max_seq_in, max_m_in, aot_cache);
     }
 
     template <typename AotCacheT = void>
@@ -1339,6 +2178,30 @@ struct BeMetalDSpark {
             }
             fclose(cf);
             if (parsed_cfg) break;
+        }
+
+        /* Wave 22C: Configless standalone dspark/dspark.safetensors fallback (NO config.json required!) */
+        if (!parsed_cfg) {
+            ConfiglessProbe cp;
+            if (!probe_configless_safetensors(dd, cp)) return false;
+            if (cp.hidden_size > 0u && cp.hidden_size != target_H) return false;
+            num_layers     = std::max<uint32_t>(1u, cp.num_layers);
+            inter_size     = cp.inter_size;
+            q_heads        = cp.q_heads;
+            kv_heads       = cp.kv_heads;
+            head_dim       = cp.head_dim;
+            markov_rank    = cp.markov_rank;
+            block_size     = cp.block_size;
+            configless_loaded = true;
+            sidecar_path   = cp.safetensors_path;
+            cfg_blob       = "CONFIGLESS|" + cp.safetensors_path;
+            target_layer_ids.clear();
+            uint32_t nt = std::max<uint32_t>(1u, cp.n_taps);
+            if (target_L >= nt) {
+                for (uint32_t i = 0u; i < nt; ++i) target_layer_ids.push_back(target_L - nt + i);
+            } else {
+                for (uint32_t i = 0u; i < nt; ++i) target_layer_ids.push_back(i);
+            }
         }
         if (target_layer_ids.empty()) return false;
 

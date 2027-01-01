@@ -1,0 +1,369 @@
+namespace bloodengine.runtime
+
+// Exhaustive deterministic unit & formal state-machine verification tests for
+// Wave 22B Multi-Mac Thunderbolt 5 (80-120 Gbps) Distributed TP=2/3, EP=2/3,
+// Hybrid TP+EP, PP=2/3 Planner, and `Tb5ClusterFsm`.
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_shard_probe(
+    model: Tb5ModelSpec,
+    cluster: Tb5ClusterSpec,
+    rank: u32,
+) -> Tb5ShardPlan {
+    plan_tb5_tp_ep_shard(model, cluster, rank)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_pipeline_probe(
+    model: Tb5ModelSpec,
+    cluster: Tb5ClusterSpec,
+) -> Tb5PipelinePlan {
+    plan_tb5_pipeline(model, cluster)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_fsm_lifecycle_probe() -> bool {
+    let fsm = Tb5ClusterFsm.new(TB5_DEFAULT_LINK_TIMEOUT_MS)
+    let r0 = tb5_fsm_start_bootstrap(mut fsm, 0u32, 3u32, 100u64)
+    if !r0.accepted || fsm.state != .Bootstrapping { return false }
+    let r1 = tb5_fsm_peer_hello(mut fsm, 1u32, 100u64)
+    if !r1.accepted || fsm.state != .Bootstrapping { return false }
+    let r2 = tb5_fsm_peer_hello(mut fsm, 2u32, 100u64)
+    if !r2.accepted || fsm.state != .Ready { return false }
+    let (r3, ticket) = tb5_issue_collective_ticket(mut fsm, 4096u64)
+    if !r3.accepted || fsm.state != .CollectiveActive {
+        let _ = tb5_abort_and_fence_collective(move ticket, mut fsm)
+        return false
+    }
+    let r4 = tb5_commit_collective(move ticket, mut fsm)
+    if !r4.accepted || fsm.state != .Ready || fsm.last_committed_seq != 1u64 { return false }
+    let r5 = tb5_fsm_shutdown(mut fsm)
+    r5.accepted && fsm.state == .Shutdown
+}
+
+test "tb5 planner: TP=2/3 GQA divisibility, MQA replication, and exact partition conservation" {
+    // 1. Standard GQA dense model (32 Q heads, 8 KV heads) on TP=2 -> exact sharded KV (4 KV heads/rank)
+    let dense_gqa = Tb5ModelSpec {
+        hidden_size: 4096u32,
+        intermediate_size: 14336u32,
+        num_layers: 32u32,
+        num_heads: 32u32,
+        num_kv_heads: 8u32,
+        head_dim: 128u32,
+        num_experts: 0u32,
+        experts_per_tok: 0u32,
+        moe_intermediate_size: 0u32,
+        kv_lora_rank: 0u32,
+        attn_layout: .StandardGqa,
+        num_dense_layers: 32u32,
+        num_moe_layers: 0u32,
+        num_mla_layers: 0u32,
+        num_engram_layers: 0u32,
+        total_weight_bytes: 64u64 * TB5_GIB,
+        kv_cache_bytes: 16u64 * TB5_GIB,
+        engram_or_ple_bytes: 0u64,
+        scratch_bytes: 2u64 * TB5_GIB,
+        engram_ssd_offloadable: false,
+        experts_ssd_offloadable: false,
+    }
+    let c2 = tb5_cluster_m5_max_128g(2u32, true)
+    let p0 = zero_alloc_shard_probe(dense_gqa, c2, 0u32)
+    let p1 = zero_alloc_shard_probe(dense_gqa, c2, 1u32)
+    assert p0.valid && p1.valid
+    assert p0.mode == .TensorParallel && p0.topology == .DirectLink
+    assert p0.q_head_start == 0u32 && p0.q_head_count == 16u32
+    assert p1.q_head_start == 16u32 && p1.q_head_count == 16u32
+    assert !p0.kv_replicated && p0.kv_head_count == 4u32 && p1.kv_head_count == 4u32
+    assert p0.kv_per_node_bytes == 8u64 * TB5_GIB
+    assert p0.inter_count + p1.inter_count == dense_gqa.intermediate_size
+    assert p0.fit_status == .FitsUma
+    assert p0.canonical_rank0_reduction
+
+    // 2. Non-divisible TP=3 on same 32Q / 8KV model -> balanced Q (11+11+10=32), replicated KV (8/rank)
+    let c3 = tb5_cluster_m5_max_128g(3u32, true)
+    let t0 = zero_alloc_shard_probe(dense_gqa, c3, 0u32)
+    let t1 = zero_alloc_shard_probe(dense_gqa, c3, 1u32)
+    let t2 = zero_alloc_shard_probe(dense_gqa, c3, 2u32)
+    assert t0.valid && t1.valid && t2.valid
+    assert t0.topology == .FullMesh
+    assert t0.q_head_count == 11u32 && t1.q_head_count == 11u32 && t2.q_head_count == 10u32
+    assert t0.q_head_start == 0u32 && t1.q_head_start == 11u32 && t2.q_head_start == 22u32
+    assert t0.q_head_count + t1.q_head_count + t2.q_head_count == 32u32
+    assert t0.kv_replicated && t0.kv_head_count == 8u32 && t2.kv_head_count == 8u32
+    assert t0.inter_count + t1.inter_count + t2.inter_count == dense_gqa.intermediate_size
+
+    // 3. Invalid rank / world_size must return valid == false without trapping
+    let bad = zero_alloc_shard_probe(dense_gqa, c3, 5u32)
+    assert !bad.valid
+    let bad_w = zero_alloc_shard_probe(dense_gqa, tb5_cluster_m5_max_128g(0u32, true), 0u32)
+    assert !bad_w.valid
+}
+
+test "tb5 planner: frontier UMA fit for Mistral-5-Flash-422B (3x128G), DeepSeek-V4.1 (2x128G), and Mistral-Large-4-1T (3x128G+SSD)" {
+    let budget_128g = (128u64 * TB5_GIB * TB5_UMA_SAFE_BUDGET_PCT) / 100u64
+
+    // 1. Mistral-5-Flash-422B (256 GiB weights, MQA-1, 512E) across 3x128 GiB M5 Max -> FitsUma (<= 82% UMA!)
+    let m5_flash = tb5_model_mistral5_flash_422b()
+    let c3 = tb5_cluster_m5_max_128g(3u32, true)
+    let f0 = zero_alloc_shard_probe(m5_flash, c3, 0u32)
+    let f1 = zero_alloc_shard_probe(m5_flash, c3, 1u32)
+    let f2 = zero_alloc_shard_probe(m5_flash, c3, 2u32)
+    assert f0.valid && f1.valid && f2.valid
+    assert f0.mode == .HybridTpEp && f0.tp_size == 3u32 && f0.ep_size == 3u32
+    assert f0.kv_replicated && f0.kv_head_count == 1u32
+    assert f0.expert_count == 171u32 && f1.expert_count == 171u32 && f2.expert_count == 170u32
+    assert f0.expert_count + f1.expert_count + f2.expert_count == 512u32
+    assert f0.uma_budget_bytes == budget_128g
+    assert f0.total_resident_bytes <= budget_128g
+    assert f0.fit_status == .FitsUma
+    assert f0.ssd_offload_bytes_per_node == 0u64
+    assert f0.uma_headroom_bytes > 0u64
+    assert f0.utilization_bps <= 8200u64
+
+    // 2. DeepSeek-V4.1-1214-JANGHT3.0 (180 GiB weights + 120 GiB SSD-streamed Engram, MLA, 256E) across 2x128 GiB M5 Max
+    let ds41 = tb5_model_deepseek_v41_1214()
+    let c2 = tb5_cluster_m5_max_128g(2u32, true)
+    let d0 = zero_alloc_shard_probe(ds41, c2, 0u32)
+    let d1 = zero_alloc_shard_probe(ds41, c2, 1u32)
+    assert d0.valid && d1.valid
+    assert d0.mode == .HybridTpEp && d0.tp_size == 2u32 && d0.ep_size == 2u32
+    assert d0.q_head_count == 64u32 && d1.q_head_count == 64u32
+    assert d0.kv_replicated && d0.kv_head_count == 128u32
+    assert d0.expert_count == 128u32 && d1.expert_count == 128u32
+    assert d0.ssd_offload_bytes_per_node >= 118u64 * TB5_GIB
+    assert d0.total_resident_bytes <= budget_128g
+    assert d0.fit_status == .FitsWithSsdOffload
+    assert d0.utilization_bps <= 8200u64
+
+    // 3. Mistral-Large-4-1T-A52B (420 GiB weights, MLA, 128E) across 3x128 GiB M5 Max + SSD -> FitsWithSsdOffload
+    let ml4 = tb5_model_mistral_large4_1t()
+    let m0 = zero_alloc_shard_probe(ml4, c3, 0u32)
+    let m1 = zero_alloc_shard_probe(ml4, c3, 1u32)
+    let m2 = zero_alloc_shard_probe(ml4, c3, 2u32)
+    assert m0.valid && m1.valid && m2.valid
+    assert m0.expert_count == 43u32 && m1.expert_count == 43u32 && m2.expert_count == 42u32
+    assert m0.expert_count + m1.expert_count + m2.expert_count == 128u32
+    assert m0.fit_status == .FitsWithSsdOffload
+    assert m0.ssd_offload_bytes_per_node > 0u64
+    assert m0.total_resident_bytes <= budget_128g
+
+    // Without SSD offload, Mistral-Large-4-1T exceeds 3x128 GiB UMA!
+    let c3_no_ssd = tb5_cluster_m5_max_128g(3u32, false)
+    let m0_no_ssd = zero_alloc_shard_probe(ml4, c3_no_ssd, 0u32)
+    assert m0_no_ssd.fit_status == .ExceedsClusterUma
+}
+
+test "tb5 planner: EP=2/3 exact expert routing bijection and PP=2/3 memory-weighted layer balance" {
+    // 1. Verify O(1) EP routing bijection for nemochonk 512E on EP=3 and deepseek_v41 256E on EP=2
+    let e: u32 = 0u32
+    let seen0: u32 = 0u32
+    let seen1: u32 = 0u32
+    let seen2: u32 = 0u32
+    while e < 512u32 {
+        let owner = tb5_expert_owner_rank(e, 512u32, 3u32)
+        let local = tb5_expert_local_idx(e, 512u32, 3u32)
+        let (st, cnt) = tb5_partition_range(512u32, 3u32, owner)
+        assert owner < 3u32
+        assert local < cnt
+        assert st + local == e
+        if owner == 0u32 { seen0 += 1u32 }
+        else if owner == 1u32 { seen1 += 1u32 }
+        else { seen2 += 1u32 }
+        e += 1u32
+    }
+    assert seen0 == 171u32 && seen1 == 171u32 && seen2 == 170u32
+
+    // 2. PP=2 balancing for DeepSeek-V4.1-1214 (61 heterogeneous layers: 3 dense + 54 MoE + 4 Engram + embed/lm_head)
+    let ds41 = tb5_model_deepseek_v41_1214()
+    let pp2 = zero_alloc_pipeline_probe(ds41, tb5_cluster_m5_max_128g(2u32, true))
+    assert pp2.valid
+    assert pp2.stage0.start_layer == 0u32
+    assert pp2.stage0.end_layer == pp2.stage1.start_layer
+    assert pp2.stage1.end_layer == ds41.num_layers
+    assert pp2.stage0.layer_count + pp2.stage1.layer_count == ds41.num_layers
+    // Stage 0 holds 3 lighter dense layers + embed so it should carry >= 30 layers while remaining tightly balanced!
+    assert pp2.stage0.layer_count >= 30u32
+    assert pp2.imbalance_bps < 400u64 // < 4% imbalance across heterogeneous layers!
+    assert pp2.all_stages_fit
+
+    // 3. PP=3 balancing for Mistral-5-Flash-422B (92 layers: 12 dense + 80 MoE) across 3x128 GiB M5 Max
+    let m5 = tb5_model_mistral5_flash_422b()
+    let pp3 = zero_alloc_pipeline_probe(m5, tb5_cluster_m5_max_128g(3u32, true))
+    assert pp3.valid
+    assert pp3.stage0.start_layer == 0u32
+    assert pp3.stage0.end_layer == pp3.stage1.start_layer
+    assert pp3.stage1.end_layer == pp3.stage2.start_layer
+    assert pp3.stage2.end_layer == m5.num_layers
+    assert pp3.stage0.layer_count + pp3.stage1.layer_count + pp3.stage2.layer_count == m5.num_layers
+    // Because the first 12 layers are lighter dense layers, optimal memory-weighted PP=3 assigns MORE layers to stage 0!
+    assert pp3.stage0.layer_count > pp3.stage1.layer_count
+    assert pp3.imbalance_bps < 350u64 // < 3.5% memory imbalance!
+    assert pp3.all_stages_fit
+
+    // 4. PP=4 balancing check
+    let pp4 = zero_alloc_pipeline_probe(m5, tb5_cluster_m5_max_128g(4u32, true))
+    assert pp4.valid
+    assert pp4.stage0.layer_count + pp4.stage1.layer_count + pp4.stage2.layer_count + pp4.stage3.layer_count == m5.num_layers
+    assert pp4.all_stages_fit
+}
+
+test "tb5 fsm: stray-epoch rejection, monotonic step_seq, 30s link-drop fencing, zero split-brain, and epoch recovery" {
+    assert zero_alloc_fsm_lifecycle_probe()
+
+    let fsm = Tb5ClusterFsm.new(TB5_DEFAULT_LINK_TIMEOUT_MS)
+    assert fsm.state == .Idle
+    assert fsm.link_timeout_ms == 30_000u32
+
+    // Cannot begin collective while Idle
+    let r_idle = tb5_fsm_begin_collective(mut fsm, 1u64, 1u64)
+    assert !r_idle.accepted && r_idle.fault == .InvalidTransition
+
+    // Start bootstrap on rank 0 of world_size=3 with epoch=42
+    let r_boot = tb5_fsm_start_bootstrap(mut fsm, 0u32, 3u32, 42u64)
+    assert r_boot.accepted && fsm.state == .Bootstrapping
+
+    // Stray peer from old crashed run (epoch=41) is rejected WITHOUT corrupting bootstrap!
+    let r_stray = tb5_fsm_peer_hello(mut fsm, 1u32, 41u64)
+    assert !r_stray.accepted && r_stray.fault == .StrayEpoch
+    assert fsm.state == .Bootstrapping
+    assert fsm.stray_epoch_rejects == 1u64
+    assert fsm.joined_peer_mask == 1u32
+
+    // Legitimate peers 1 and 2 with epoch=42 join -> Ready
+    let r_p1 = tb5_fsm_peer_hello(mut fsm, 1u32, 42u64)
+    assert r_p1.accepted && fsm.state == .Bootstrapping
+    let r_p2 = tb5_fsm_peer_hello(mut fsm, 2u32, 42u64)
+    assert r_p2.accepted && fsm.state == .Ready
+
+    // Monotonic step_seq = 1, 2 succeed cleanly
+    let c1 = tb5_fsm_begin_collective(mut fsm, 42u64, 1u64)
+    assert c1.accepted && fsm.state == .CollectiveActive
+    let d1 = tb5_fsm_complete_collective(mut fsm, 42u64, 1u64)
+    assert d1.accepted && fsm.state == .Ready && fsm.last_committed_seq == 1u64
+
+    // Timeout check below 30s stays healthy
+    let t_ok = tb5_fsm_check_timeout(mut fsm, 29_999u32)
+    assert t_ok.accepted && fsm.state == .Ready
+
+    // Start step_seq = 2, then simulate cable unplug / 30s timeout -> fail-closed LinkDegraded!
+    let c2 = tb5_fsm_begin_collective(mut fsm, 42u64, 2u64)
+    assert c2.accepted && fsm.state == .CollectiveActive
+    let t_drop = tb5_fsm_check_timeout(mut fsm, 30_000u32)
+    assert !t_drop.accepted && t_drop.fault == .LinkTimeout && fsm.state == .LinkDegraded
+
+    // Split-brain guard: collectives MUST be blocked in LinkDegraded AND Fencing!
+    let sb1 = tb5_fsm_begin_collective(mut fsm, 42u64, 2u64)
+    assert !sb1.accepted && sb1.fault == .SplitBrainBlocked
+
+    let f_enter = tb5_fsm_enter_fencing(mut fsm)
+    assert f_enter.accepted && fsm.state == .Fencing && fsm.active_epoch == 0u64 && fsm.fence_count == 1u64
+
+    let sb2 = tb5_fsm_begin_collective(mut fsm, 42u64, 2u64)
+    assert !sb2.accepted && sb2.fault == .SplitBrainBlocked
+
+    // Re-bootstrap with stale/equal epoch (<= 42) MUST be rejected!
+    let rb_stale = tb5_fsm_start_bootstrap(mut fsm, 0u32, 3u32, 42u64)
+    assert !rb_stale.accepted && rb_stale.fault == .StrayEpoch && fsm.state == .Fencing
+
+    // Re-bootstrap with strictly greater epoch=43 succeeds and resets step_seq cleanly!
+    let rb_new = tb5_fsm_start_bootstrap(mut fsm, 0u32, 3u32, 43u64)
+    assert rb_new.accepted && fsm.state == .Bootstrapping && fsm.active_epoch == 43u64
+    let _ = tb5_fsm_peer_hello(mut fsm, 1u32, 43u64)
+    let _ = tb5_fsm_peer_hello(mut fsm, 2u32, 43u64)
+    assert fsm.state == .Ready
+
+    // Out-of-order step_seq (jumping to 5 instead of 1) trips LinkDegraded immediately!
+    let bad_seq = tb5_fsm_begin_collective(mut fsm, 43u64, 5u64)
+    assert !bad_seq.accepted && bad_seq.fault == .SeqOutOfOrder && fsm.state == .LinkDegraded
+
+    // Fence -> Shutdown cleanly
+    let _ = tb5_fsm_enter_fencing(mut fsm)
+    let sd = tb5_fsm_shutdown(mut fsm)
+    assert sd.accepted && fsm.state == .Shutdown
+    let sb3 = tb5_fsm_begin_collective(mut fsm, 43u64, 1u64)
+    assert !sb3.accepted && sb3.fault == .SplitBrainBlocked
+}
+
+test "tb5 invariants: deterministic reduction order, Metal 16KiB page alignment, stripe & algo selection" {
+    // 1. Canonical 0-ULP reduction order invariant across world_size 2..4
+    assert tb5_verify_canonical_reduction_order(2u32)
+    assert tb5_verify_canonical_reduction_order(3u32)
+    assert tb5_verify_canonical_reduction_order(4u32)
+    assert !tb5_verify_canonical_reduction_order(1u32)
+    assert !tb5_verify_canonical_reduction_order(5u32)
+
+    // 2. Small decode (<= 128 KiB) uses DirectSingleRtt (1 stripe); large prefill (> 128 KiB) uses StripedRingAllReduce
+    assert tb5_select_allreduce_algo(4096u64) == .DirectSingleRtt
+    assert tb5_select_allreduce_algo(65_536u64) == .DirectSingleRtt
+    assert tb5_select_allreduce_algo(131_072u64) == .DirectSingleRtt
+    assert tb5_select_allreduce_algo(131_074u64) == .StripedRingAllReduce
+    assert tb5_select_allreduce_algo(8_388_608u64) == .StripedRingAllReduce
+
+    assert tb5_select_stripe_count(4096u64, 4u32) == 1u32
+    assert tb5_select_stripe_count(524_288u64, 4u32) == 2u32
+    assert tb5_select_stripe_count(8_388_608u64, 4u32) == 4u32
+
+    // 3. Apple Silicon 16 KiB Metal newBufferWithBytesNoCopy page alignment
+    assert tb5_align_metal_page(0u64) == 16_384u64
+    assert tb5_align_metal_page(1u64) == 16_384u64
+    assert tb5_align_metal_page(16_384u64) == 16_384u64
+    assert tb5_align_metal_page(16_385u64) == 32_768u64
+    assert (tb5_align_metal_page(4_194_305u64) % TB5_METAL_PAGE_ALIGN_BYTES) == 0u64
+
+    // 4. Linear ticket abort-and-fence path
+    let fsm = Tb5ClusterFsm.new(1000u32)
+    let _ = tb5_fsm_start_bootstrap(mut fsm, 0u32, 2u32, 7u64)
+    let _ = tb5_fsm_peer_hello(mut fsm, 1u32, 7u64)
+    let (res, ticket) = tb5_issue_collective_ticket(mut fsm, 8_388_608u64)
+    assert res.accepted && fsm.state == .CollectiveActive
+    let fenced = tb5_abort_and_fence_collective(move ticket, mut fsm)
+    assert fenced.accepted && fsm.state == .Fencing && fsm.fence_count == 1u64
+}
+
+test "tb5 config & fault matrix: RFC 5737 / loopback peer parsing, mid-collective stray epoch, and bootstrap timeout" {
+    // 1. Generic configurable peer lists (RFC 5737 doc IPs + loopback + IPv6 — zero hardcoded private subnets)
+    let peers_doc = tb5_parse_peers_csv("198.51.100.11:29500, 198.51.100.12:29500, 198.51.100.13", TB5_DEFAULT_PORT)
+    assert peers_doc.len() == 3u64
+    assert peers_doc[0].host == "198.51.100.11" && peers_doc[0].port == 29_500u32
+    assert peers_doc[1].host == "198.51.100.12" && peers_doc[1].port == 29_500u32
+    assert peers_doc[2].host == "198.51.100.13" && peers_doc[2].port == 29_500u32
+    assert tb5_validate_peers_csv("198.51.100.11:29500,198.51.100.12:29500,198.51.100.13:29500", 3u32, TB5_DEFAULT_PORT)
+
+    let peers_lo = tb5_parse_peers_csv("127.0.0.1:29600,[::1]:29601", TB5_DEFAULT_PORT)
+    assert peers_lo.len() == 2u64
+    assert peers_lo[0].host == "127.0.0.1" && peers_lo[0].port == 29_600u32
+    assert peers_lo[1].host == "::1" && peers_lo[1].port == 29_601u32
+
+    // Malformed / wrong-count peer lists are cleanly rejected
+    assert !tb5_validate_peers_csv("198.51.100.11:99999,198.51.100.12:29500", 2u32, TB5_DEFAULT_PORT)
+    assert !tb5_validate_peers_csv("127.0.0.1:29500", 2u32, TB5_DEFAULT_PORT)
+    assert !tb5_validate_peers_csv("", 2u32, TB5_DEFAULT_PORT)
+
+    // 2. Mid-collective stray-epoch injection trips LinkDegraded immediately
+    let fsm = Tb5ClusterFsm.new(TB5_DEFAULT_LINK_TIMEOUT_MS)
+    let _ = tb5_fsm_start_bootstrap(mut fsm, 1u32, 3u32, 99u64)
+    let _ = tb5_fsm_peer_hello(mut fsm, 0u32, 99u64)
+    let _ = tb5_fsm_peer_hello(mut fsm, 2u32, 99u64)
+    assert fsm.state == .Ready
+    let _ = tb5_fsm_begin_collective(mut fsm, 99u64, 1u64)
+    let bad_done = tb5_fsm_complete_collective(mut fsm, 98u64, 1u64)
+    assert !bad_done.accepted && bad_done.fault == .StrayEpoch && fsm.state == .LinkDegraded
+    assert fsm.stray_epoch_rejects == 1u64
+
+    // 3. Bootstrap timeout at 30_000 ms fails closed to LinkDegraded -> Fencing (never hangs!)
+    let b_fsm = Tb5ClusterFsm.new(TB5_DEFAULT_LINK_TIMEOUT_MS)
+    let _ = tb5_fsm_start_bootstrap(mut b_fsm, 0u32, 3u32, 500u64)
+    let _ = tb5_fsm_peer_hello(mut b_fsm, 1u32, 500u64)
+    // Rank 2 never joins; 30s timeout fires!
+    let b_to = tb5_fsm_check_timeout(mut b_fsm, 30_000u32)
+    assert !b_to.accepted && b_to.fault == .LinkTimeout && b_fsm.state == .LinkDegraded
+    let b_f = tb5_fsm_enter_fencing(mut b_fsm)
+    assert b_f.accepted && b_fsm.state == .Fencing
+
+    // 4. Layer memory weighting reflects dense < MoE < Engram and boundary embed/lm_head
+    let ds41 = tb5_model_deepseek_v41_1214()
+    let dense_l1 = tb5_layer_memory_bytes(ds41, 1u32)
+    let moe_l4 = tb5_layer_memory_bytes(ds41, 4u32)
+    let engram_l3 = tb5_layer_memory_bytes(ds41, 3u32)
+    assert dense_l1 > 0u64 && moe_l4 > dense_l1 && engram_l3 > moe_l4
+}

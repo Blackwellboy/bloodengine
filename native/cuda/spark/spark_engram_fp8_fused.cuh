@@ -16,9 +16,10 @@
  *        LRU eviction and 0 heap allocations after `init()`.
  *      - Direct-IO reads (`O_DIRECT` + `POSIX_FADV_DONTNEED` on Linux; `F_NOCACHE` +
  *        `F_RDAHEAD=0` on macOS) for 0.0 MiB OS page-cache bloat.
- *      - Optional `BeNvmeKeepalive`: lightweight background worker issuing an aligned 512 B
- *        (or filesystem `dio_align`) Direct-IO pread after 250 ms of idle time to keep PCIe
- *        NVMe drives out of ASPM/L1.2 deep sleep between user turns.
+ *      - Optional `BeNvmeKeepalive`: lightweight background worker issuing rotating-LBA
+ *        4 KiB (or filesystem `dio_align`) Direct-IO preads after 7 ms of idle time
+ *        (configurable via `BE_NVME_KEEPALIVE_MS`, rotating across 64 distinct 4 KiB
+ *        offsets) to keep PCIe Gen5 NVMe drives out of APST Stage-1/Stage-2 sleep.
  *   B. Zero-SMEM Single-Pass PDL Fused `k_engram_fp8_row_rms`:
  *      - Unpacks FP8-E4M3 row bytes -> IEEE FP32 (via `cvt.rn.f16x2.e4m3x2` -> immediate FP32,
  *        zero `__half2` arithmetic), applies overflow-proof factored row-scale RMSNorm in FP32
@@ -106,8 +107,9 @@ namespace bloodengine::spark::engram_fp8 {
  * ============================================================================ */
 
 static constexpr size_t   kDefaultCacheMaxBytes        = 4ULL * 1024ULL * 1024ULL * 1024ULL; /* 4.0 GiB */
-static constexpr uint32_t kDefaultKeepaliveIntervalMs  = 250u;
-static constexpr uint32_t kDefaultKeepaliveReadBytes   = 512u;
+static constexpr uint32_t kDefaultKeepaliveIntervalMs  = 7u;     /* < Stage-1 APST threshold (25 ms) */
+static constexpr uint32_t kDefaultKeepaliveReadBytes   = 4096u;  /* 4 KiB aligned O_DIRECT */
+static constexpr uint32_t kDefaultKeepaliveLbaSlots    = 64u;    /* rotating 4 KiB LBA across 64 offsets */
 static constexpr uint32_t kInvalidSlot                 = 0xFFFFFFFFu;
 static constexpr uint32_t kEngramStreams               = 4u;
 static constexpr uint32_t kMergedBlockThreads          = 384u; /* 4 streams x 96 threads (3 warps/stream) */
@@ -1140,13 +1142,35 @@ private:
 };
 
 /* ============================================================================
- * Component A2: NVMe ASPM/L1.2 Keepalive Worker (`BeNvmeKeepalive`)
+ * Component A2: NVMe APST / ASPM Keepalive Worker (`BeNvmeKeepalive`)
+ *   - Default 7 ms interval (env `BE_NVME_KEEPALIVE_MS`, 0 disables), staying
+ *     strictly below Stage-1 (25 ms) and Stage-2 (120 ms) APST wakeup stalls.
+ *   - Rotating 4 KiB O_DIRECT LBA reads across 64 offsets (prevents single-LBA
+ *     controller DRAM-cache hit from bypassing real NVMe link/NAND wakeup).
  * ============================================================================ */
+
+static inline uint32_t be_nvme_keepalive_env_interval_ms(
+    uint32_t fallback_ms = kDefaultKeepaliveIntervalMs) noexcept
+{
+    if (const char* s = std::getenv("BE_NVME_KEEPALIVE_MS")) {
+        if (s[0] != '\0') {
+            char* end = nullptr;
+            const long long v = std::strtoll(s, &end, 10);
+            if (end != s && v >= 0LL) {
+                return static_cast<uint32_t>(std::min<long long>(v, 60000LL));
+            }
+        }
+    }
+    return fallback_ms;
+}
 
 struct BeNvmeKeepaliveStats {
     bool     running      = false;
     uint32_t interval_ms  = kDefaultKeepaliveIntervalMs;
     uint32_t read_bytes   = kDefaultKeepaliveReadBytes;
+    uint32_t lba_slots    = kDefaultKeepaliveLbaSlots;
+    uint32_t unique_lbas  = 0u;
+    uint64_t last_lba_off = 0u;
     bool     direct_io    = false;
     uint64_t pings_issued = 0u;
     uint64_t ping_errors  = 0u;
@@ -1169,40 +1193,56 @@ public:
                 std::chrono::steady_clock::now().time_since_epoch()).count());
     }
 
-    /* Start keepalive worker by opening `file_path` with O_DIRECT / F_NOCACHE. */
+    /* Start keepalive worker by opening `file_path` with O_DIRECT / F_NOCACHE.
+     * Passing `interval_ms == 0u` resolves `BE_NVME_KEEPALIVE_MS` (default 7 ms; 0 disables). */
     bool start_path(
         const char* file_path,
-        uint32_t interval_ms = kDefaultKeepaliveIntervalMs,
+        uint32_t interval_ms = 0u,
         uint32_t requested_read_bytes = kDefaultKeepaliveReadBytes)
     {
         stop();
         if (!file_path || !file_path[0]) return false;
-        uint32_t dio_align = 512u;
+        uint32_t eff_interval = interval_ms;
+        if (eff_interval == 0u) {
+            eff_interval = be_nvme_keepalive_env_interval_ms(kDefaultKeepaliveIntervalMs);
+            if (eff_interval == 0u) return false;
+        }
+        uint32_t dio_align = 4096u;
         bool is_dio = false;
         const int fd = be_engram_open_direct_ro(file_path, &dio_align, &is_dio);
         if (fd < 0) return false;
-        const uint32_t eff_read = std::max(requested_read_bytes, is_dio ? dio_align : 512u);
-        if (!start_internal(fd, /*owns_fd=*/true, is_dio, interval_ms, eff_read)) {
+        const uint32_t min_read = std::max<uint32_t>(
+            kDefaultKeepaliveReadBytes, is_dio ? dio_align : 512u);
+        const uint32_t eff_read = std::max(requested_read_bytes, min_read);
+        if (!start_internal(fd, /*owns_fd=*/true, is_dio, eff_interval, eff_read)) {
             ::close(fd);
             return false;
         }
         return true;
     }
 
-    /* Start keepalive worker on an already-opened non-owning descriptor. */
+    /* Start keepalive worker on an already-opened non-owning descriptor.
+     * Passing `interval_ms == 0u` resolves `BE_NVME_KEEPALIVE_MS` (default 7 ms; 0 disables). */
     bool start_fd(
         int fd,
         bool is_direct_io,
-        uint32_t interval_ms = kDefaultKeepaliveIntervalMs,
+        uint32_t interval_ms = 0u,
         uint32_t read_bytes = kDefaultKeepaliveReadBytes)
     {
         stop();
         if (fd < 0) return false;
-        const uint32_t eff_read = (read_bytes >= 512u) ? read_bytes : 512u;
-        return start_internal(fd, /*owns_fd=*/false, is_direct_io, interval_ms, eff_read);
+        uint32_t eff_interval = interval_ms;
+        if (eff_interval == 0u) {
+            eff_interval = be_nvme_keepalive_env_interval_ms(kDefaultKeepaliveIntervalMs);
+            if (eff_interval == 0u) return false;
+        }
+        const uint32_t eff_read = std::max<uint32_t>(
+            (read_bytes >= 512u) ? read_bytes : kDefaultKeepaliveReadBytes,
+            kDefaultKeepaliveReadBytes);
+        return start_internal(fd, /*owns_fd=*/false, is_direct_io, eff_interval, eff_read);
     }
 
-    /* Record real Engram I/O activity so keepalive stays silent while turns are active. */
+    /* Record real NVMe I/O activity so keepalive stays silent while I/O is active. */
     void notify_activity() noexcept {
         last_io_ns_.store(monotonic_ns(), std::memory_order_release);
     }
@@ -1231,11 +1271,16 @@ public:
 
     BeNvmeKeepaliveStats stats() const noexcept {
         BeNvmeKeepaliveStats s{};
+        const uint64_t pings = pings_issued_.load(std::memory_order_relaxed);
         s.running      = running_.load(std::memory_order_acquire);
         s.interval_ms  = interval_ms_;
         s.read_bytes   = read_bytes_;
+        s.lba_slots    = lba_slots_;
+        s.unique_lbas  = static_cast<uint32_t>(
+            std::min<uint64_t>(pings, static_cast<uint64_t>(lba_slots_)));
+        s.last_lba_off = last_lba_off_.load(std::memory_order_relaxed);
         s.direct_io    = direct_io_;
-        s.pings_issued = pings_issued_.load(std::memory_order_relaxed);
+        s.pings_issued = pings;
         s.ping_errors  = ping_errors_.load(std::memory_order_relaxed);
         s.bytes_read   = bytes_read_.load(std::memory_order_relaxed);
         return s;
@@ -1251,23 +1296,35 @@ private:
     {
         std::lock_guard<std::mutex> lk(mu_);
         const uint32_t eff_interval = (interval_ms > 0u) ? interval_ms : kDefaultKeepaliveIntervalMs;
-        const size_t aligned_sz = (static_cast<size_t>(read_bytes) + 511u) & ~static_cast<size_t>(511u);
+        const size_t aligned_sz = (static_cast<size_t>(read_bytes) + 4095u) & ~static_cast<size_t>(4095u);
         void* buf = nullptr;
         if (::posix_memalign(&buf, 4096u, aligned_sz) != 0 || !buf) {
             return false;
         }
         std::memset(buf, 0, aligned_sz);
 
+        uint64_t file_sz = 0ULL;
+        struct stat st{};
+        if (::fstat(fd, &st) == 0 && st.st_size > 0) {
+            file_sz = static_cast<uint64_t>(st.st_size);
+        }
+        const uint64_t max_slots = (file_sz >= aligned_sz) ? (file_sz / aligned_sz) : 1ULL;
+        const uint32_t lba_slots = static_cast<uint32_t>(
+            std::min<uint64_t>(kDefaultKeepaliveLbaSlots, std::max<uint64_t>(1ULL, max_slots)));
+
         fd_          = fd;
         owns_fd_     = owns_fd;
         direct_io_   = is_dio;
         interval_ms_ = eff_interval;
         read_bytes_  = static_cast<uint32_t>(aligned_sz);
+        lba_slots_   = lba_slots;
+        lba_cursor_  = 0ULL;
         aligned_buf_ = static_cast<uint8_t*>(buf);
 
         pings_issued_.store(0u, std::memory_order_relaxed);
         ping_errors_.store(0u, std::memory_order_relaxed);
         bytes_read_.store(0u, std::memory_order_relaxed);
+        last_lba_off_.store(0u, std::memory_order_relaxed);
         last_io_ns_.store(monotonic_ns(), std::memory_order_release);
         running_.store(true, std::memory_order_release);
 
@@ -1281,7 +1338,10 @@ private:
             aligned_buf_ = nullptr;
         }
         if (fd_ >= 0) {
-            be_engram_drop_page_cache(fd_, 0, static_cast<off_t>(read_bytes_), direct_io_);
+            be_engram_drop_page_cache(
+                fd_, 0,
+                static_cast<off_t>(static_cast<uint64_t>(lba_slots_) * read_bytes_),
+                direct_io_);
             if (owns_fd_) {
                 ::close(fd_);
             }
@@ -1310,15 +1370,20 @@ private:
             const int fd = fd_;
             uint8_t* buf = aligned_buf_;
             const uint32_t rbytes = read_bytes_;
-            const bool is_dio = direct_io_;
+            const uint32_t slots  = (lba_slots_ > 0u) ? lba_slots_ : 1u;
+            const uint64_t slot   = lba_cursor_ % static_cast<uint64_t>(slots);
+            ++lba_cursor_;
+            const uint64_t off    = slot * static_cast<uint64_t>(rbytes);
+            const bool is_dio     = direct_io_;
             lk.unlock();
 
             if (fd >= 0 && buf && rbytes > 0u) {
                 ssize_t got = 0;
                 do {
-                    got = ::pread(fd, buf, rbytes, 0);
+                    got = ::pread(fd, buf, rbytes, static_cast<off_t>(off));
                 } while (got < 0 && errno == EINTR);
-                be_engram_drop_page_cache(fd, 0, static_cast<off_t>(rbytes), is_dio);
+                be_engram_drop_page_cache(fd, static_cast<off_t>(off), static_cast<off_t>(rbytes), is_dio);
+                last_lba_off_.store(off, std::memory_order_relaxed);
                 if (got > 0) {
                     pings_issued_.fetch_add(1u, std::memory_order_relaxed);
                     bytes_read_.fetch_add(static_cast<uint64_t>(got), std::memory_order_relaxed);
@@ -1340,12 +1405,15 @@ private:
     std::atomic<uint64_t>   pings_issued_{0u};
     std::atomic<uint64_t>   ping_errors_{0u};
     std::atomic<uint64_t>   bytes_read_{0u};
+    std::atomic<uint64_t>   last_lba_off_{0u};
 
     int                     fd_          = -1;
     bool                    owns_fd_     = false;
     bool                    direct_io_   = false;
     uint32_t                interval_ms_ = kDefaultKeepaliveIntervalMs;
     uint32_t                read_bytes_  = kDefaultKeepaliveReadBytes;
+    uint32_t                lba_slots_   = kDefaultKeepaliveLbaSlots;
+    uint64_t                lba_cursor_  = 0ULL;
     uint8_t*                aligned_buf_ = nullptr;
 };
 
