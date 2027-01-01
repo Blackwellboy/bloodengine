@@ -606,3 +606,178 @@ test "batched specdec partial-acceptance rollback restores per-slot ScopedToolCo
     // Root tool arguments JSON object closed cleanly -> `ScopedToolConstraintFsm` deactivated with 0 errors!
     assert !fsm0.is_active() && fsm0.deactivations == 1u32
 }
+
+// ============================================================================
+// Unified Serving Control-Plane `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`
+// Regression Suite (`SpecialTokenTrie` 4 KiB 32-specials, `BpeMergeTable` small16/small64/long,
+// `apply_penalties_in_place`, `DRY`, `XTC`, `TFS`, `typical_p`, `min_p`, `top_k`, & compact pipeline)
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_special_trie_4kb_scan(
+    trie_2trig: SpecialTokenTrie,
+    trie_6trig: SpecialTokenTrie,
+    plain_4kb: [u8],
+    mixed_buf: [u8],
+) -> (u32, u32, u32) {
+    let c0 = trie_2trig.count_specials_bytes(plain_4kb)
+    let c1 = trie_6trig.count_specials_bytes(plain_4kb)
+    let c2 = trie_2trig.count_specials_bytes(mixed_buf)
+    (c0, c1, c2)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_bpe_multi_width_encode(
+    tbl: BpeMergeTable,
+    w16: [i32],
+    w64: [i32],
+    w80: [i32],
+    mut out: Vec<i32>,
+    mut sc_ranks: Vec<u32>,
+    mut sc_merged: Vec<i32>,
+) -> (u32, u32, u32) {
+    let n1 = tbl.encode_word_into(w16, .None, mut out, mut sc_ranks, mut sc_merged)
+    let n2 = tbl.encode_word_into(w64, .None, mut out, mut sc_ranks, mut sc_merged)
+    let n3 = tbl.encode_word_into(w80, .None, mut out, mut sc_ranks, mut sc_merged)
+    (n1, n2, n3)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_apply_penalties_wrapper(
+    mut logits: [f32],
+    tail: [i32],
+    mut scratch: [u16],
+) {
+    apply_penalties_in_place(mut logits, tail, 1.15f32, 0.25f32, 0.10f32, mut scratch)
+}
+
+test "blood-0.0.30 serve zero-alloc regression covers 4KB 32-special trie, BPE small16/small64/long, penalties, and compact-vs-full pipeline equivalence" {
+    // 1. SpecialTokenTrie: 32 specials across 2 triggers (`find_byte2`) AND 6 triggers (`find_stop_nibble`)
+    let trie2 = SpecialTokenTrie.new()
+    let toks2: Vec<str> = [
+        "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|fim_prefix|>",
+        "<|fim_middle|>", "<|fim_suffix|>", "<|fim_pad|>", "<|repo_name|>",
+        "<|file_sep|>", "<|vision_start|>", "<|vision_end|>", "<|image_pad|>",
+        "<|video_pad|>", "<|audio_start|>", "<|audio_end|>", "<|quad_start|>",
+        "<|quad_end|>", "<think>", "</think>", "<tool_call>",
+        "</tool_call>", "<tool_response>", "</tool_response>", "<s>",
+        "</s>", "<unk>", "<pad>", "<bos>",
+        "[INST]", "[/INST]", "[TOOL_CALLS]", "[/TOOL_CALLS]",
+    ]
+    let i: u64 = 0u64
+    while i < toks2.len() {
+        trie2.insert(toks2[i], 151600i32 + i.to_i32())
+        i += 1u64
+    }
+    let trie6 = SpecialTokenTrie.new()
+    let toks6: Vec<str> = [
+        "<|im_start|>", "<|im_end|>", "[INST]", "[/INST]",
+        "{|sys|}", "{|usr|}", "|>start<|", "|>end<|",
+        "~|code|~", "$|fn|$",
+    ]
+    let j: u64 = 0u64
+    while j < toks6.len() {
+        trie6.insert(toks6[j], 152000i32 + j.to_i32())
+        j += 1u64
+    }
+
+    let plain_4kb: Vec<u8> = Vec.with_capacity(4096u64)
+    let k: u64 = 0u64
+    while k < 4096u64 {
+        plain_4kb.push(97u8 + (k % 26u64).to_u8())
+        k += 1u64
+    }
+    let mixed_buf: [u8] = "<|im_start|>plain text span [INST] another span </think> end <|im_end|>"
+    let (c0, c1, c2) = zero_alloc_special_trie_4kb_scan(trie2, trie6, plain_4kb, mixed_buf)
+    assert c0 == 0u32 && c1 == 0u32 && c2 == 4u32
+
+    // 2. BpeMergeTable: verify exact consistency across small16, small64, and >64 long paths with 0 allocs!
+    let tbl = BpeMergeTable.with_capacity(256u64, false)
+    let _ = tbl.insert(105i32, 110i32, 0u32, 300i32)
+    let _ = tbl.insert(300i32, 116i32, 1u32, 301i32)
+    let _ = tbl.insert(101i32, 114i32, 2u32, 302i32)
+    let _ = tbl.insert(301i32, 302i32, 3u32, 303i32)
+    let w16: Vec<i32> = [105, 110, 116, 101, 114, 105, 110, 116, 101, 114] // 2x "inter" -> [303, 303]
+    let w64: Vec<i32> = Vec.with_capacity(60u64)
+    let w80: Vec<i32> = Vec.with_capacity(80u64)
+    let r: u64 = 0u64
+    while r < 12u64 {
+        w64.push(105i32); w64.push(110i32); w64.push(116i32); w64.push(101i32); w64.push(114i32)
+        r += 1u64
+    }
+    let r2: u64 = 0u64
+    while r2 < 16u64 {
+        w80.push(105i32); w80.push(110i32); w80.push(116i32); w80.push(101i32); w80.push(114i32)
+        r2 += 1u64
+    }
+    let out_bpe: Vec<i32> = Vec.with_capacity(96u64)
+    let sc_ranks: Vec<u32> = Vec.with_capacity(96u64)
+    let sc_merged: Vec<i32> = Vec.with_capacity(96u64)
+    let (n1, n2, n3) = zero_alloc_bpe_multi_width_encode(tbl, w16, w64, w80, mut out_bpe, mut sc_ranks, mut sc_merged)
+    assert n1 == 2u32 && n2 == 12u32 && n3 == 16u32
+    assert out_bpe.len() == 16u64 && out_bpe[0] == 303i32 && out_bpe[15] == 303i32
+
+    // 3. apply_penalties_in_place zero-alloc wrapper + scratch cleanliness
+    let pen_logits: Vec<f32> = Vec.filled(64u64, 2.0f32)
+    let pen_scratch: Vec<u16> = Vec.filled(64u64, 0u16)
+    let pen_tail: Vec<i32> = [3i32, 7i32, 7i32, 15i32]
+    zero_alloc_apply_penalties_wrapper(mut pen_logits, pen_tail, mut pen_scratch)
+    assert pen_logits[7] < pen_logits[3] && pen_logits[3] < pen_logits[0]
+    assert pen_scratch[7] == 0u16 && pen_scratch[3] == 0u16
+
+    // 4. Compact Top-K fast path in `sample_token_pipeline_seeded` matches full step-by-step pipeline bit-exact!
+    let raw = RawSamplingParams.defaults()
+    raw.temperature = 0.85
+    raw.top_k = 32i32
+    raw.tfs_z = 0.95
+    raw.typical_p = 0.92
+    raw.top_p = 0.90
+    raw.min_p = 0.05
+    raw.xtc_probability = 0.5
+    raw.xtc_threshold = 0.15
+    raw.repetition_penalty = 1.1
+    raw.presence_penalty = 0.15
+    raw.frequency_penalty = 0.05
+    raw.dry_multiplier = 0.8
+    raw.dry_base = 1.75
+    raw.dry_allowed_length = 2u32
+    let .Ok(vp) = validate_sampling_params_v2(raw, 512u32) else { assert false; return }
+
+    let base_l: Vec<f32> = Vec.with_capacity(512u64)
+    let li: u64 = 0u64
+    while li < 512u64 {
+        base_l.push(-4.0f32 + ((li % 61u64).to_f32() * 0.1f32))
+        li += 1u64
+    }
+    base_l[11] = 7.5f32
+    base_l[77] = 7.2f32
+    base_l[199] = 6.9f32
+    base_l[311] = 6.3f32
+    base_l[488] = 5.8f32
+
+    let l_fast = base_l.view_of().to_vec()
+    let l_ref = base_l.view_of().to_vec()
+    let scratch: Vec<u16> = Vec.filled(512u64, 0u16)
+    let ids: Vec<i32> = Vec.filled(256u64, 0i32)
+    let probs: Vec<f64> = Vec.filled(256u64, 0.0)
+    let prompt_h: Vec<i32> = [5i32, 11i32, 22i32, 33i32]
+    let gen_h: Vec<i32> = [44i32, 22i32, 33i32]
+    let full_h: Vec<i32> = [5i32, 11i32, 22i32, 33i32, 44i32, 22i32, 33i32]
+
+    let tok_fast = zero_alloc_full_pipeline_step(mut l_fast, vp, prompt_h, gen_h, full_h, 9001u64, mut scratch, mut ids, mut probs)
+
+    // Reference uncompacted step-by-step execution
+    let rng_ref = SplitMix64.new(9001u64)
+    apply_penalties_split_history(mut l_ref, prompt_h, gen_h, vp.repetition_penalty, vp.repetition_penalty_prompt, vp.presence_penalty, vp.frequency_penalty, mut scratch)
+    apply_dry_penalty(mut l_ref, full_h, vp.dry_multiplier, vp.dry_base, vp.dry_allowed_length, vp.dry_penalty_last_n, vp.dry_sequence_breakers)
+    apply_temperature_in_place(mut l_ref, vp.temperature)
+    let _ = apply_top_k_in_place(mut l_ref, vp.top_k, mut ids, mut probs)
+    let _ = apply_tfs_z(mut l_ref, vp.tfs_z, mut ids, mut probs)
+    let _ = apply_typical_p(mut l_ref, vp.typical_p, mut ids, mut probs)
+    let _ = apply_top_p_in_place(mut l_ref, vp.top_p, mut ids, mut probs)
+    let _ = apply_min_p_in_place(mut l_ref, vp.min_p)
+    let _ = apply_xtc(mut l_ref, vp.xtc_probability, vp.xtc_threshold, mut rng_ref)
+    let tok_ref = sample_from_filtered_logits_seeded(l_ref, mut rng_ref)
+
+    assert tok_fast == tok_ref && tok_fast >= 0i32 && tok_fast < 512i32
+}

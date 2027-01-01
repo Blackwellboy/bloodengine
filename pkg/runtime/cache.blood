@@ -190,39 +190,39 @@ pub struct PrefixMatch {
     pub replay_next_token: i32,
 }
 
-/// 4× unrolled single-reduction `std.simd.f32x8` DiskCache NaN/Inf poison guard (`128 B` = 1 Apple
-/// Silicon cache line per iteration, `> 60 GB/s`, `0` heap allocs!).
-/// IEEE-754 `abs(v) <= f32.MAX` is `false` for BOTH `NaN` AND `±Inf` in one comparison!
+/// 4× unrolled branchless `std.simd.u32x8.max` DiskCache NaN/Inf poison guard (`128 B` = 1 Apple
+/// Silicon cache line per iteration, `0` heap allocs, `0` inner branches!).
+/// IEEE-754 `f32` is finite iff `(bits & 0x7F800000) < 0x7F800000`, so `max` of masked exponents
+/// equals `0x7F800000` iff ANY float in the slab is `NaN` or `±Inf`!
 @inline
+@overflow(wrap)
 pub fn is_finite_f32_slab(data: [f32]) -> bool {
-    let max_v = std.simd.f32x8.splat(std.f32.MAX)
+    let exp_mask = std.simd.u32x8.splat(0x7F800000u32)
+    let m0 = std.simd.u32x8.splat(0u32)
+    let m1 = std.simd.u32x8.splat(0u32)
+    let m2 = std.simd.u32x8.splat(0u32)
+    let m3 = std.simd.u32x8.splat(0u32)
     let limit = data.len()
     let i: u64 = 0u64
     while i + 32u64 <= limit {
-        let v0 = std.simd.f32x8.load_slice(data, i)
-        let v1 = std.simd.f32x8.load_slice(data, i + 8u64)
-        let v2 = std.simd.f32x8.load_slice(data, i + 16u64)
-        let v3 = std.simd.f32x8.load_slice(data, i + 24u64)
-        let ok0 = (std.simd.f32x8.abs(v0) <= max_v)
-        let ok1 = (std.simd.f32x8.abs(v1) <= max_v)
-        let ok2 = (std.simd.f32x8.abs(v2) <= max_v)
-        let ok3 = (std.simd.f32x8.abs(v3) <= max_v)
-        let m0 = std.simd.boolx8.bitmask(ok0)
-        let m1 = std.simd.boolx8.bitmask(ok1)
-        let m2 = std.simd.boolx8.bitmask(ok2)
-        let m3 = std.simd.boolx8.bitmask(ok3)
-        if (m0 & m1 & m2 & m3) != 0xFFu32 {
-            return false
-        }
+        let b0 = std.simd.f32x8.to_bits(std.simd.f32x8.load_slice(data, i)) & exp_mask
+        let b1 = std.simd.f32x8.to_bits(std.simd.f32x8.load_slice(data, i + 8u64)) & exp_mask
+        let b2 = std.simd.f32x8.to_bits(std.simd.f32x8.load_slice(data, i + 16u64)) & exp_mask
+        let b3 = std.simd.f32x8.to_bits(std.simd.f32x8.load_slice(data, i + 24u64)) & exp_mask
+        m0 = std.simd.u32x8.max(m0, b0)
+        m1 = std.simd.u32x8.max(m1, b1)
+        m2 = std.simd.u32x8.max(m2, b2)
+        m3 = std.simd.u32x8.max(m3, b3)
         i += 32u64
     }
     while i + 8u64 <= limit {
-        let v = std.simd.f32x8.load_slice(data, i)
-        let ok = std.simd.f32x8.abs(v) <= max_v
-        if !std.simd.boolx8.all(ok) {
-            return false
-        }
+        let b = std.simd.f32x8.to_bits(std.simd.f32x8.load_slice(data, i)) & exp_mask
+        m0 = std.simd.u32x8.max(m0, b)
         i += 8u64
+    }
+    let m_all = std.simd.u32x8.max(std.simd.u32x8.max(m0, m1), std.simd.u32x8.max(m2, m3))
+    if std.simd.u32x8.reduce_max(m_all) == 0x7F800000u32 {
+        return false
     }
     while i < limit {
         if !std.f32.is_finite(data[i]) {
@@ -233,20 +233,40 @@ pub fn is_finite_f32_slab(data: [f32]) -> bool {
     true
 }
 
-/// Native `std.simd.u16x16` raw BF16 (`0x7F80` exponent mask) NaN/Inf slab validator (`32 B/load`,
-/// validates raw Metal BF16 KV slabs directly without FP32 conversion!).
+/// 4× unrolled branchless SWAR-in-NEON `u32x8` raw BF16 (`0x7F80`) NaN/Inf slab validator
+/// (`128 B` = 1 Apple Silicon cache line/iter): `((v & 0x7F807F80) + 0x00800080) & 0x80008000`
+/// sets bit 15/31 iff either packed BF16 lane has all 8 exponent bits set (`NaN`/`±Inf`)!
 @inline
+@overflow(wrap)
 pub fn is_finite_bf16_slab_simd(raw_u16: [u16]) -> bool {
-    let exp_mask = std.simd.u16x16.splat(0x7F80u16)
+    let exp_mask = std.simd.u32x8.splat(0x7F807F80u32)
+    let bump = std.simd.u32x8.splat(0x00800080u32)
+    let sign_mask = std.simd.u32x8.splat(0x80008000u32)
+    let acc0 = std.simd.u32x8.splat(0u32)
+    let acc1 = std.simd.u32x8.splat(0u32)
+    let acc2 = std.simd.u32x8.splat(0u32)
+    let acc3 = std.simd.u32x8.splat(0u32)
     let limit = raw_u16.len()
     let i: u64 = 0u64
+    while i + 64u64 <= limit {
+        let u0 = std.simd.u32x8.from_u8_bits(std.simd.u16x16.to_u8_bits(std.simd.u16x16.load_slice(raw_u16, i)))
+        let u1 = std.simd.u32x8.from_u8_bits(std.simd.u16x16.to_u8_bits(std.simd.u16x16.load_slice(raw_u16, i + 16u64)))
+        let u2 = std.simd.u32x8.from_u8_bits(std.simd.u16x16.to_u8_bits(std.simd.u16x16.load_slice(raw_u16, i + 32u64)))
+        let u3 = std.simd.u32x8.from_u8_bits(std.simd.u16x16.to_u8_bits(std.simd.u16x16.load_slice(raw_u16, i + 48u64)))
+        acc0 = acc0 | std.simd.u32x8.wrapping_add(u0 & exp_mask, bump)
+        acc1 = acc1 | std.simd.u32x8.wrapping_add(u1 & exp_mask, bump)
+        acc2 = acc2 | std.simd.u32x8.wrapping_add(u2 & exp_mask, bump)
+        acc3 = acc3 | std.simd.u32x8.wrapping_add(u3 & exp_mask, bump)
+        i += 64u64
+    }
     while i + 16u64 <= limit {
-        let v = std.simd.u16x16.load_slice(raw_u16, i)
-        let bad = (v & exp_mask) == exp_mask
-        if std.simd.boolx16.bitmask(bad) != 0u32 {
-            return false
-        }
+        let u = std.simd.u32x8.from_u8_bits(std.simd.u16x16.to_u8_bits(std.simd.u16x16.load_slice(raw_u16, i)))
+        acc0 = acc0 | std.simd.u32x8.wrapping_add(u & exp_mask, bump)
         i += 16u64
+    }
+    let combined = ((acc0 | acc1) | (acc2 | acc3)) & sign_mask
+    if std.simd.u32x8.reduce_max(combined) != 0u32 {
+        return false
     }
     while i < limit {
         if (raw_u16[i] & 0x7F80u16) == 0x7F80u16 {
@@ -257,20 +277,40 @@ pub fn is_finite_bf16_slab_simd(raw_u16: [u16]) -> bool {
     true
 }
 
-/// Native `std.simd.u16x16` raw IEEE-754 FP16 (`0x7C00` exponent mask) NaN/Inf slab validator
-/// (`32 B/load`, validates raw Metal FP16 KV slabs directly without FP32 conversion!).
+/// 4× unrolled branchless SWAR-in-NEON `u32x8` raw IEEE-754 FP16 (`0x7C00`) NaN/Inf slab validator
+/// (`128 B` = 1 Apple Silicon cache line/iter): `((v & 0x7C007C00) + 0x04000400) & 0x80008000`
+/// sets bit 15/31 iff either packed FP16 lane has all 5 exponent bits set (`NaN`/`±Inf`)!
 @inline
+@overflow(wrap)
 pub fn is_finite_f16_slab_simd(raw_u16: [u16]) -> bool {
-    let exp_mask = std.simd.u16x16.splat(0x7C00u16)
+    let exp_mask = std.simd.u32x8.splat(0x7C007C00u32)
+    let bump = std.simd.u32x8.splat(0x04000400u32)
+    let sign_mask = std.simd.u32x8.splat(0x80008000u32)
+    let acc0 = std.simd.u32x8.splat(0u32)
+    let acc1 = std.simd.u32x8.splat(0u32)
+    let acc2 = std.simd.u32x8.splat(0u32)
+    let acc3 = std.simd.u32x8.splat(0u32)
     let limit = raw_u16.len()
     let i: u64 = 0u64
+    while i + 64u64 <= limit {
+        let u0 = std.simd.u32x8.from_u8_bits(std.simd.u16x16.to_u8_bits(std.simd.u16x16.load_slice(raw_u16, i)))
+        let u1 = std.simd.u32x8.from_u8_bits(std.simd.u16x16.to_u8_bits(std.simd.u16x16.load_slice(raw_u16, i + 16u64)))
+        let u2 = std.simd.u32x8.from_u8_bits(std.simd.u16x16.to_u8_bits(std.simd.u16x16.load_slice(raw_u16, i + 32u64)))
+        let u3 = std.simd.u32x8.from_u8_bits(std.simd.u16x16.to_u8_bits(std.simd.u16x16.load_slice(raw_u16, i + 48u64)))
+        acc0 = acc0 | std.simd.u32x8.wrapping_add(u0 & exp_mask, bump)
+        acc1 = acc1 | std.simd.u32x8.wrapping_add(u1 & exp_mask, bump)
+        acc2 = acc2 | std.simd.u32x8.wrapping_add(u2 & exp_mask, bump)
+        acc3 = acc3 | std.simd.u32x8.wrapping_add(u3 & exp_mask, bump)
+        i += 64u64
+    }
     while i + 16u64 <= limit {
-        let v = std.simd.u16x16.load_slice(raw_u16, i)
-        let bad = (v & exp_mask) == exp_mask
-        if std.simd.boolx16.bitmask(bad) != 0u32 {
-            return false
-        }
+        let u = std.simd.u32x8.from_u8_bits(std.simd.u16x16.to_u8_bits(std.simd.u16x16.load_slice(raw_u16, i)))
+        acc0 = acc0 | std.simd.u32x8.wrapping_add(u & exp_mask, bump)
         i += 16u64
+    }
+    let combined = ((acc0 | acc1) | (acc2 | acc3)) & sign_mask
+    if std.simd.u32x8.reduce_max(combined) != 0u32 {
+        return false
     }
     while i < limit {
         if (raw_u16[i] & 0x7C00u16) == 0x7C00u16 {
@@ -386,17 +426,56 @@ priv fn entry_anchor_len(token_len: u64) -> u64 {
     }
 }
 
-/// Vectorized `std.simd.i32x8` + `boolx8.bitmask(va != vb)` + `std.u32.trailing_zeros` exact
-/// longest common token prefix length (1 ARM64 `rbit`+`clz` pair on mismatch, ZERO inner loop!).
+/// Unrolled 8-token prefix fingerprint (`0` loop overhead, `1` bounds proof).
+@inline(always)
+@overflow(wrap)
+priv fn prefix_window_bucket_8(salt: u64, media: u64, tokens: [i32]) -> u64 {
+    let h: u64 = 14695981039346656037u64 ^ salt ^ (media * 0x9e3779b97f4a7c15u64)
+    if tokens.len() < 8u64 {
+        return prefix_window_bucket(salt, media, tokens, 8u64)
+    }
+    h = (h ^ (tokens[0].to_u32().to_u64() + 0u64)) * 1099511628211u64
+    h = (h ^ (tokens[1].to_u32().to_u64() + 0x517cc1b727220a95u64)) * 1099511628211u64
+    h = (h ^ (tokens[2].to_u32().to_u64() + (2u64 * 0x517cc1b727220a95u64))) * 1099511628211u64
+    h = (h ^ (tokens[3].to_u32().to_u64() + (3u64 * 0x517cc1b727220a95u64))) * 1099511628211u64
+    h = (h ^ (tokens[4].to_u32().to_u64() + (4u64 * 0x517cc1b727220a95u64))) * 1099511628211u64
+    h = (h ^ (tokens[5].to_u32().to_u64() + (5u64 * 0x517cc1b727220a95u64))) * 1099511628211u64
+    h = (h ^ (tokens[6].to_u32().to_u64() + (6u64 * 0x517cc1b727220a95u64))) * 1099511628211u64
+    h = (h ^ (tokens[7].to_u32().to_u64() + (7u64 * 0x517cc1b727220a95u64))) * 1099511628211u64
+    let m: u64 = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9u64
+    ((m ^ (m >> 27)) & 255u64)
+}
+
+/// 4× unrolled 128 B/iter `std.simd.i32x8` longest common token prefix scanner
+/// (`0` inner `bitmask` calls on matching cache lines, 1 `trailing_zeros` on first mismatch!).
 @inline
+@overflow(wrap)
 pub fn common_prefix_len(a: [i32], b: [i32]) -> u32 {
     let limit = if a.len() < b.len() { a.len() } else { b.len() }
     let i: u64 = 0u64
+    while i + 32u64 <= limit {
+        let d0 = std.simd.i32x8.load_slice(a, i) != std.simd.i32x8.load_slice(b, i)
+        let d1 = std.simd.i32x8.load_slice(a, i + 8u64) != std.simd.i32x8.load_slice(b, i + 8u64)
+        let d2 = std.simd.i32x8.load_slice(a, i + 16u64) != std.simd.i32x8.load_slice(b, i + 16u64)
+        let d3 = std.simd.i32x8.load_slice(a, i + 24u64) != std.simd.i32x8.load_slice(b, i + 24u64)
+        if std.simd.boolx8.any((d0 | d1) | (d2 | d3)) {
+            let m0 = std.simd.boolx8.bitmask(d0)
+            if m0 != 0u32 { return (i + std.u32.trailing_zeros(m0).to_u64()).to_u32() }
+            let m1 = std.simd.boolx8.bitmask(d1)
+            if m1 != 0u32 { return (i + 8u64 + std.u32.trailing_zeros(m1).to_u64()).to_u32() }
+            let m2 = std.simd.boolx8.bitmask(d2)
+            if m2 != 0u32 { return (i + 16u64 + std.u32.trailing_zeros(m2).to_u64()).to_u32() }
+            let m3 = std.simd.boolx8.bitmask(d3)
+            return (i + 24u64 + std.u32.trailing_zeros(m3).to_u64()).to_u32()
+        }
+        i += 32u64
+    }
     while i + 8u64 <= limit {
         let va = std.simd.i32x8.load_slice(a, i)
         let vb = std.simd.i32x8.load_slice(b, i)
-        let diff_mask = std.simd.boolx8.bitmask(va != vb)
-        if diff_mask != 0u32 {
+        let diff = va != vb
+        if std.simd.boolx8.any(diff) {
+            let diff_mask = std.simd.boolx8.bitmask(diff)
             return (i + std.u32.trailing_zeros(diff_mask).to_u64()).to_u32()
         }
         i += 8u64
@@ -1076,7 +1155,7 @@ pub fn PrefixCachePool.evict_oldest_unpinned(mut pool: PrefixCachePool) -> Optio
     }
 }
 
-@inline
+@cold
 priv fn scan_prefix_chain(
     pool: PrefixCachePool,
     head: u32,
@@ -1127,48 +1206,25 @@ priv fn scan_prefix_chain(
     (best_idx, best_len, best_id, best_tier, best_exact)
 }
 
-/// O(1)-bucketed multi-tier lookup with O(1) LRU head promotion (`0` allocs, `0` copies!).
-@inline
-pub fn PrefixCachePool.lookup(
-    mut pool: PrefixCachePool,
+@cold
+priv fn lookup_short_prefix_cold(
+    pool: PrefixCachePool,
+    first_tok: i32,
     cache_salt_hash: u64,
     media_content_hash: u64,
     prompt: [i32],
-    bypass_cache: bool,
-) -> PrefixMatch {
-    if bypass_cache || prompt.is_empty() {
-        pool.misses += 1
-        return PrefixMatch {
-            hit: false,
-            entry_id: 0,
-            matched_tokens: 0,
-            exact_full_replay: false,
-            tier: .GpuRam,
-            has_replay_anchor: false,
-            replay_next_token: -1i32,
-        }
-    }
-
-    let first_tok = prompt[0]
+    best_idx_in: u32,
+    best_len_in: u32,
+    best_id_in: u64,
+    best_tier_in: CacheTier,
+    best_exact_in: bool,
+) -> (u32, u32, u64, CacheTier, bool) {
     let plen = prompt.len()
-    let best_idx: u32 = PREFIX_SLOT_NONE
-    let best_len: u32 = 0u32
-    let best_id: u64 = 0u64
-    let best_tier: CacheTier = .GpuRam
-    let best_exact = false
-
-    if plen >= 8u64 {
-        let b8 = prefix_window_bucket(cache_salt_hash, media_content_hash, prompt, 8u64)
-        let r0 = scan_prefix_chain(
-            pool, pool.hash_heads[b8], 0u32, first_tok, cache_salt_hash, media_content_hash, prompt,
-            best_idx, best_len, best_id, best_tier, best_exact,
-        )
-        best_idx = r0.0
-        best_len = r0.1
-        best_id = r0.2
-        best_tier = r0.3
-        best_exact = r0.4
-    }
+    let best_idx = best_idx_in
+    let best_len = best_len_in
+    let best_id = best_id_in
+    let best_tier = best_tier_in
+    let best_exact = best_exact_in
 
     if best_len < 8u32 && plen >= 4u64 {
         let b4 = prefix_window_bucket(cache_salt_hash, media_content_hash, prompt, 4u64)
@@ -1203,18 +1259,98 @@ pub fn PrefixCachePool.lookup(
         best_tier = r2b.3
         best_exact = r2b.4
     }
+    (best_idx, best_len, best_id, best_tier, best_exact)
+}
 
-    if best_idx != PREFIX_SLOT_NONE && best_len > 0 {
+/// O(1)-bucketed multi-tier lookup with O(1) LRU head promotion (`0` allocs, `0` copies!).
+/// Keeps the 8-token primary hit path ultra-lean and pushes `< 8` / `< 4` fallbacks `@cold`!
+@overflow(wrap)
+pub fn PrefixCachePool.lookup(
+    mut pool: PrefixCachePool,
+    cache_salt_hash: u64,
+    media_content_hash: u64,
+    prompt: [i32],
+    bypass_cache: bool,
+) -> PrefixMatch {
+    if bypass_cache || prompt.is_empty() {
+        pool.misses += 1u64
+        return PrefixMatch {
+            hit: false,
+            entry_id: 0,
+            matched_tokens: 0,
+            exact_full_replay: false,
+            tier: .GpuRam,
+            has_replay_anchor: false,
+            replay_next_token: -1i32,
+        }
+    }
+
+    let first_tok = prompt[0]
+    let plen = prompt.len()
+    let best_idx: u32 = PREFIX_SLOT_NONE
+    let best_len: u32 = 0u32
+    let best_id: u64 = 0u64
+    let best_tier: CacheTier = .GpuRam
+    let best_exact = false
+
+    if plen >= 8u64 {
+        let b8 = prefix_window_bucket_8(cache_salt_hash, media_content_hash, prompt)
+        let cur = pool.hash_heads[b8]
+        let nexts: [u32] = pool.metas.next_hash
+        let alives: [bool] = pool.metas.alive
+        let ftoks: [i32] = pool.metas.first_token
+        let salts: [u64] = pool.metas.cache_salt_hash
+        let medias: [u64] = pool.metas.media_content_hash
+        let tlens: [u32] = pool.metas.token_len
+        let eids: [u64] = pool.metas.entry_id
+        let tiers: [CacheTier] = pool.metas.tier
+        let n_meta = nexts.len()
+        while cur != PREFIX_SLOT_NONE {
+            let idx = cur.to_u64()
+            if idx >= n_meta {
+                break
+            }
+            let nxt = nexts[idx]
+            if alives[idx]
+                && ftoks[idx] == first_tok
+                && salts[idx] == cache_salt_hash
+                && medias[idx] == media_content_hash
+            {
+                let shared = common_prefix_len(pool.token_store[idx], prompt)
+                if shared > best_len {
+                    best_len = shared
+                    best_idx = cur
+                    best_id = eids[idx]
+                    best_tier = tiers[idx]
+                    best_exact = shared.to_u64() == plen && tlens[idx].to_u64() == plen
+                }
+            }
+            cur = nxt
+        }
+    }
+
+    if best_len < 8u32 {
+        let fb = lookup_short_prefix_cold(
+            pool, first_tok, cache_salt_hash, media_content_hash, prompt,
+            best_idx, best_len, best_id, best_tier, best_exact,
+        )
+        best_idx = fb.0
+        best_len = fb.1
+        best_id = fb.2
+        best_tier = fb.3
+        best_exact = fb.4
+    }
+
+    if best_idx != PREFIX_SLOT_NONE && best_len > 0u32 {
         let bidx = best_idx.to_u64()
-        pool.tick += 1
+        pool.tick += 1u64
         pool.metas.last_touch_tick[bidx] = pool.tick
-        // ARC frequency promotion: promote hit prefix from T1 recency (0) -> T2 frequent (1)!
         pool.metas.arc_tier[bidx] = 1u8
         if pool.lru_head != best_idx {
             prefix_unlink_lru(mut pool, best_idx)
             prefix_push_lru_head(mut pool, best_idx)
         }
-        pool.hits += 1
+        pool.hits += 1u64
         let anchor_ok = best_exact && pool.metas.has_replay_anchor[bidx]
         let anchor_tok = if anchor_ok { pool.metas.replay_next_token[bidx] } else { -1i32 }
         return PrefixMatch {
@@ -1228,7 +1364,7 @@ pub fn PrefixCachePool.lookup(
         }
     }
 
-    pool.misses += 1
+    pool.misses += 1u64
     PrefixMatch {
         hit: false,
         entry_id: 0,
@@ -1612,26 +1748,28 @@ pub fn OnlineThinnedCheckpointLadder.nearest_row_at_or_before(
 
 /// O(log K) binary search returning compact `HybridCheckpointEntry` (`0` allocs).
 @inline
+@overflow(wrap)
 pub fn OnlineThinnedCheckpointLadder.nearest_at_or_before(
     ladder: OnlineThinnedCheckpointLadder,
     target_pos: u64,
 ) -> Option<HybridCheckpointEntry> {
-    let n = ladder.active_len
-    if n == 0u64 || ladder.checkpoints.token_pos[0] > target_pos {
+    let pos_col: [u64] = ladder.checkpoints.token_pos
+    let n = if ladder.active_len <= pos_col.len() { ladder.active_len } else { pos_col.len() }
+    if n == 0u64 || pos_col[0] > target_pos {
         return .None
     }
     let lo: u64 = 0u64
     let hi: u64 = n - 1u64
     while lo < hi {
-        let mid = lo + ((hi - lo + 1u64) / 2u64)
-        if ladder.checkpoints.token_pos[mid] <= target_pos {
+        let mid = lo + ((hi - lo + 1u64) >> 1u64)
+        if pos_col[mid] <= target_pos {
             lo = mid
         } else {
             hi = mid - 1u64
         }
     }
     .Some(HybridCheckpointEntry {
-        token_pos: ladder.checkpoints.token_pos[lo],
+        token_pos: pos_col[lo],
         state_hash: ladder.checkpoints.state_hash[lo],
         generation: ladder.checkpoints.generation[lo],
     })

@@ -212,12 +212,13 @@ priv fn sam_hash4(t0: i32, t1: i32, t2: i32, t3: i32) -> u64 {
 
 /// Vectorized `std.simd.i32x8` 8-token backward suffix verification returning exact trailing match count `<= 8`!
 @inline
+@overflow(wrap)
 priv fn backward_match_len_simd8(history: [i32], cand_end: u64, total: u64, max_n: u64) -> u64 {
     if max_n >= 8u64 && cand_end >= 8u64 && total >= 8u64 {
         let vc = std.simd.i32x8.load_slice(history, cand_end - 8u64)
         let vt = std.simd.i32x8.load_slice(history, total - 8u64)
-        let diff_mask = std.simd.boolx8.bitmask(vc != vt) & 0xFFu32
-        if diff_mask == 0u32 {
+        let diff = vc != vt
+        if !std.simd.boolx8.any(diff) {
             // All 8 trailing tokens matched in 1 SIMD compare; extend past 8 if `max_n > 8`!
             let mlen: u64 = 8u64
             while mlen < max_n && cand_end > mlen {
@@ -228,6 +229,7 @@ priv fn backward_match_len_simd8(history: [i32], cand_end: u64, total: u64, max_
             }
             return mlen
         }
+        let diff_mask = std.simd.boolx8.bitmask(diff) & 0xFFu32
         // Highest mismatching lane `hi_bit = 31 - leading_zeros(diff_mask)` gives exact trailing suffix match `7 - hi_bit`!
         let hi_bit = 31u32 - std.u32.leading_zeros(diff_mask)
         return (7u32 - hi_bit).to_u64()
@@ -356,9 +358,62 @@ pub fn SkeletonSam.feed(mut sam: SkeletonSam, tokens: [i32]) {
     }
 }
 
-/// Zero-allocation O(1) copy proposer using 4-gram primary hash (8192 buckets) + 3-gram fallback
+@cold
+@overflow(wrap)
+priv fn propose_copy_3gram_fallback_cold(
+    sam: SkeletonSam,
+    hist: [i32],
+    total: u64,
+    min_n: u64,
+    max_n: u64,
+    best_match_in: u64,
+    best_copy_in: u64,
+) -> (u64, u64) {
+    let best_match_len = best_match_in
+    let best_copy_start = best_copy_in
+    let tail3_start = total - 3u64
+    let t0 = hist[tail3_start]
+    let t1 = hist[tail3_start + 1u64]
+    let t2 = hist[tail3_start + 2u64]
+    let bucket = sam_hash3(t0, t1, t2)
+    let prev3: [u32] = sam.prev_occ
+    let p3_len = prev3.len()
+    let probes: u32 = 0u32
+    let cur = sam.anchor_heads[bucket]
+    let max_probes = sam.max_probe_steps
+    while cur != SAM_ANCHOR_NONE && probes < max_probes {
+        probes += 1u32
+        let cand_tail3 = cur.to_u64()
+        if cand_tail3 < tail3_start
+            && hist[cand_tail3] == t0
+            && hist[cand_tail3 + 1u64] == t1
+            && hist[cand_tail3 + 2u64] == t2
+        {
+            let cand_end = cand_tail3 + 3u64
+            let mlen = backward_match_len_simd8(hist, cand_end, total, max_n)
+            if mlen >= min_n && mlen > best_match_len {
+                let suffix_start = total - mlen
+                if cand_end < suffix_start {
+                    best_match_len = mlen
+                    best_copy_start = cand_end
+                    if best_match_len == max_n {
+                        break
+                    }
+                }
+            }
+        }
+        if cand_tail3 >= p3_len {
+            break
+        }
+        cur = prev3[cand_tail3]
+    }
+    (best_match_len, best_copy_start)
+}
+
+/// Zero-allocation O(1) copy proposer using 4-gram primary hash (8192 buckets) + `@cold` 3-gram fallback
 /// + single `std.simd.i32x8` 8-token backward suffix verification (`@budget(0, 0)`!).
 @inline
+@overflow(wrap)
 pub fn SkeletonSam.propose_copy_into(
     sam: SkeletonSam,
     neural_top_logprob: f64,
@@ -367,35 +422,43 @@ pub fn SkeletonSam.propose_copy_into(
 ) -> u32 {
     out.clear()
     if force_neural_guard && neural_top_logprob > -0.65 {
-        return 0
+        return 0u32
     }
-    let total = sam.history.len()
+    let hist: [i32] = sam.history
+    let total = hist.len()
     let min_n = sam.min_ngram.to_u64()
     if total < min_n + 1u64 || min_n < 3u64 {
-        return 0
+        return 0u32
     }
 
     let max_n = if sam.max_ngram.to_u64() < total - 1u64 { sam.max_ngram.to_u64() } else { total - 1u64 }
     let best_match_len: u64 = 0u64
     let best_copy_start: u64 = 0u64
 
-    // Pass 1: 8192-bucket 4-gram primary hash (sharply reduces chain collisions on 1M-token prompts!)
+    // Pass 1: 8192-bucket 4-gram primary hash with register-hoisted tail4 tokens!
     if total >= 5u64 {
         let tail4 = total - 4u64
-        let b4 = sam_hash4(sam.history[tail4], sam.history[tail4 + 1u64], sam.history[tail4 + 2u64], sam.history[tail4 + 3u64])
+        let t0 = hist[tail4]
+        let t1 = hist[tail4 + 1u64]
+        let t2 = hist[tail4 + 2u64]
+        let t3 = hist[tail4 + 3u64]
+        let b4 = sam_hash4(t0, t1, t2, t3)
+        let prev4: [u32] = sam.prev_occ4
+        let p4_len = prev4.len()
         let cur4 = sam.anchor4_heads[b4]
+        let max_probes = sam.max_probe_steps
         let probes4: u32 = 0u32
-        while cur4 != SAM_ANCHOR_NONE && probes4 < sam.max_probe_steps {
+        while cur4 != SAM_ANCHOR_NONE && probes4 < max_probes {
             probes4 += 1u32
             let c4 = cur4.to_u64()
             if c4 < tail4
-                && sam.history[c4] == sam.history[tail4]
-                && sam.history[c4 + 1u64] == sam.history[tail4 + 1u64]
-                && sam.history[c4 + 2u64] == sam.history[tail4 + 2u64]
-                && sam.history[c4 + 3u64] == sam.history[tail4 + 3u64]
+                && hist[c4] == t0
+                && hist[c4 + 1u64] == t1
+                && hist[c4 + 2u64] == t2
+                && hist[c4 + 3u64] == t3
             {
                 let cand_end = c4 + 4u64
-                let mlen = backward_match_len_simd8(sam.history, cand_end, total, max_n)
+                let mlen = backward_match_len_simd8(hist, cand_end, total, max_n)
                 if mlen >= 4u64 && mlen >= min_n && mlen > best_match_len {
                     let suffix_start = total - mlen
                     if cand_end < suffix_start {
@@ -407,39 +470,18 @@ pub fn SkeletonSam.propose_copy_into(
                     }
                 }
             }
-            cur4 = sam.prev_occ4[c4]
+            if c4 >= p4_len {
+                break
+            }
+            cur4 = prev4[c4]
         }
     }
 
-    // Pass 2: 4096-bucket 3-gram fallback when no >= 4-gram hit found
+    // Pass 2: `@cold` 4096-bucket 3-gram fallback when no >= 4-gram hit found
     if best_match_len < min_n {
-        let tail3_start = total - 3u64
-        let bucket = sam_hash3(sam.history[tail3_start], sam.history[tail3_start + 1u64], sam.history[tail3_start + 2u64])
-        let probes: u32 = 0u32
-        let cur = sam.anchor_heads[bucket]
-        while cur != SAM_ANCHOR_NONE && probes < sam.max_probe_steps {
-            probes += 1u32
-            let cand_tail3 = cur.to_u64()
-            if cand_tail3 < tail3_start
-                && sam.history[cand_tail3] == sam.history[tail3_start]
-                && sam.history[cand_tail3 + 1u64] == sam.history[tail3_start + 1u64]
-                && sam.history[cand_tail3 + 2u64] == sam.history[tail3_start + 2u64]
-            {
-                let cand_end = cand_tail3 + 3u64
-                let mlen = backward_match_len_simd8(sam.history, cand_end, total, max_n)
-                if mlen >= min_n && mlen > best_match_len {
-                    let suffix_start = total - mlen
-                    if cand_end < suffix_start {
-                        best_match_len = mlen
-                        best_copy_start = cand_end
-                        if best_match_len == max_n {
-                            break
-                        }
-                    }
-                }
-            }
-            cur = sam.prev_occ[cand_tail3]
-        }
+        let fb = propose_copy_3gram_fallback_cold(sam, hist, total, min_n, max_n, best_match_len, best_copy_start)
+        best_match_len = fb.0
+        best_copy_start = fb.1
     }
 
     if best_match_len >= min_n {
@@ -448,7 +490,7 @@ pub fn SkeletonSam.propose_copy_into(
         let take = if avail < sam.max_copy_len.to_u64() { avail } else { sam.max_copy_len.to_u64() }
         let j: u64 = 0u64
         while j < take {
-            out.push(sam.history[best_copy_start + j])
+            out.push(hist[best_copy_start + j])
             j += 1u64
         }
         return take.to_u32()
@@ -463,8 +505,9 @@ pub fn SkeletonSam.propose_copy(sam: SkeletonSam, neural_top_logprob: f64, force
     out
 }
 
-/// Branching Speculative Tree (`Y-Tree` / Top-2 Tree Fork, up to 64 nodes) with inline `ancestor_mask`.
-@derive(Copy, Eq, Show)
+/// Branching Speculative Tree (`Y-Tree` / Top-2 Tree Fork, up to 64 nodes) backed by
+/// `@derive(std.SoA)` columnar storage with inline `ancestor_mask`.
+@derive(Copy, Eq, Show, std.SoA)
 pub struct TreeNode {
     pub token_id: i32,
     pub parent_idx: i32,
@@ -473,58 +516,63 @@ pub struct TreeNode {
 }
 
 pub struct SpecTree {
-    pub nodes: Vec<TreeNode>,
+    pub nodes: TreeNode.SoA,
 }
 
 pub fn SpecTree.with_root(root_token: i32) -> SpecTree {
-    SpecTree {
-        nodes: [TreeNode {
-            token_id: root_token,
-            parent_idx: -1,
-            depth: 0,
-            ancestor_mask: 1u64,
-        }],
-    }
+    let soa = TreeNode.SoA.with_capacity(64u64)
+    soa.push(TreeNode {
+        token_id: root_token,
+        parent_idx: -1i32,
+        depth: 0u32,
+        ancestor_mask: 1u64,
+    })
+    SpecTree { nodes: soa }
 }
 
 /// Append a child speculative token under `parent_idx` (returns new node index or `.None` if full).
 pub fn SpecTree.add_child(mut tree: SpecTree, parent_idx: u32, token_id: i32) -> Option<u32> {
-    if tree.nodes.len() >= 64 || parent_idx.to_u64() >= tree.nodes.len() {
+    let n = tree.nodes.len()
+    let p_u = parent_idx.to_u64()
+    if n >= 64u64 || p_u >= n {
         return .None
     }
-    let idx = tree.nodes.len().to_u32()
-    let parent = tree.nodes[parent_idx.to_u64()]
-    let bit = 1u64 << idx.to_u64()
+    let idx = n.to_u32()
+    let p_depth = tree.nodes.depth[p_u]
+    let p_mask = tree.nodes.ancestor_mask[p_u]
+    let bit = 1u64 << n
     tree.nodes.push(TreeNode {
         token_id: token_id,
         parent_idx: parent_idx.to_i32(),
-        depth: parent.depth + 1,
-        ancestor_mask: parent.ancestor_mask | bit,
+        depth: p_depth + 1u32,
+        ancestor_mask: p_mask | bit,
     })
     .Some(idx)
 }
 
-/// Zero-allocation extraction of winning-branch node indices (root -> accepted leaf) into caller's scratch!
+/// Zero-allocation O(depth) bit-extracted winning-branch indices (`trailing_zeros` + `rem & (rem - 1)`)
+/// reading ONLY the `ancestor_mask` SoA column into caller's scratch!
 @inline
+@overflow(wrap)
 pub fn SpecTree.winning_branch_indices_into(
     tree: SpecTree,
     leaf_idx: u32,
     mut out: Vec<u32>,
 ) -> u32 {
     out.clear()
-    if leaf_idx.to_u64() >= tree.nodes.len() {
+    let lu = leaf_idx.to_u64()
+    if lu >= tree.nodes.len() {
         return 0u32
     }
-    let mask = tree.nodes[leaf_idx.to_u64()].ancestor_mask
-    let i: u64 = 0u64
-    let n = tree.nodes.len()
-    while i < n {
-        if (mask & (1u64 << i)) != 0u64 {
-            out.push(i.to_u32())
-        }
-        i += 1u64
+    let rem = tree.nodes.ancestor_mask[lu]
+    let count: u32 = 0u32
+    while rem != 0u64 {
+        let bit_idx = std.u64.trailing_zeros(rem).to_u32()
+        out.push(bit_idx)
+        rem = rem & (rem - 1u64)
+        count += 1u32
     }
-    out.len().to_u32()
+    count
 }
 
 /// Extract the exact winning-branch node indices (root -> accepted leaf) for O(1) KV/SSM compaction.
@@ -799,6 +847,7 @@ pub struct AdaptiveDraftWidthController {
     pub cohort_slower_streak: Vec<u32>,
     pub total_rounds: u64,
     pub periodic_retries: u64,
+    priv observed_pos_len: u64,
 }
 
 pub fn AdaptiveDraftWidthController.new(initial_ar_ms: f64) -> AdaptiveDraftWidthController {
@@ -817,6 +866,7 @@ pub fn AdaptiveDraftWidthController.new(initial_ar_ms: f64) -> AdaptiveDraftWidt
         cohort_slower_streak: Vec.filled(SPEC_MAX_COHORT_BATCH + 1u64, 0u32),
         total_rounds: 0u64,
         periodic_retries: 0u64,
+        observed_pos_len: 0u64,
     }
 }
 
@@ -864,11 +914,34 @@ pub fn AdaptiveDraftWidthController.verify_cost_multiplier(
     1.0 + (per_row * batch_mult * width.to_f64())
 }
 
+@cold
+@overflow(wrap)
+priv fn park_cohorts_from_cold(mut ctrl: AdaptiveDraftWidthController, cb: u64) {
+    let j = cb
+    while j <= SPEC_MAX_COHORT_BATCH {
+        ctrl.cohort_parked[j] = true
+        ctrl.cohort_ar_steps[j] = 0u32
+        j += 1u64
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn unpark_cohorts_upto_cold(mut ctrl: AdaptiveDraftWidthController, cb: u64) {
+    let j: u64 = 1u64
+    while j <= cb {
+        ctrl.cohort_parked[j] = false
+        ctrl.cohort_ar_steps[j] = 0u32
+        ctrl.cohort_slower_streak[j] = 0u32
+        j += 1u64
+    }
+}
+
 /// Select the empirically optimal draft width `0..=max_width` for `(ctx_tokens, batch_size)` (`@budget(0, 0)`!):
-/// - Honors Cross-Cohort Monotonic Parking Ledger (if batch size `B` is parked, returns `0` until
-///   `16` AR steps elapse, then triggers a short-draft retry of width `2`!).
-/// - Maximizes `E[emitted_tokens | K] / verify_cost_multiplier(ctx_bucket, K, B)`.
+/// - Hoists `reply_prior`, `prior_num`, context `row_step`, and `pos_acc`/`pos_obs` slices once before loop,
+///   deferring `exp_emitted / cost` division unless `exp_emitted > best_gain * cost`!
 @inline
+@overflow(wrap)
 pub fn AdaptiveDraftWidthController.choose_width(
     mut ctrl: AdaptiveDraftWidthController,
     ctx_tokens: u32,
@@ -894,34 +967,57 @@ pub fn AdaptiveDraftWidthController.choose_width(
         return 0u32
     }
 
+    let reply_prior = if ctrl.all_obs > 1.0e-9 { ctrl.all_acc / ctrl.all_obs } else { 0.5 }
+    let prior_strength = ctrl.prior_strength
+    let prior_num = prior_strength * reply_prior
+    let b = spec_context_cost_bucket(ctx_tokens)
+    let per_row = ctrl.ctx_row_cost[b]
+    let row_step = if batch_size <= 1u32 {
+        per_row
+    } else {
+        per_row * (1.0 + 0.08 * (batch_size - 1u32).to_f64())
+    }
+
+    let p_obs: [f64] = ctrl.pos_obs
+    let p_acc: [f64] = ctrl.pos_acc
+    let cap_u = cap.to_u64()
+    let obs_cap = if ctrl.observed_pos_len < cap_u { ctrl.observed_pos_len } else { cap_u }
+    let lim = if obs_cap <= p_obs.len() && obs_cap <= p_acc.len() { obs_cap } else { 0u64 }
+
     let best_k: u32 = 0u32
     let best_gain: f64 = 1.02
     let surv: f64 = 1.0
     let exp_emitted: f64 = 1.0
+    let cost: f64 = 1.0
 
-    let k: u32 = 1u32
-    while k <= cap {
-        let pk = ctrl.shrunk_position_accept_prob((k - 1u32).to_u64())
+    let idx: u64 = 0u64
+    while idx < lim {
+        let pk = (p_acc[idx] + prior_num) / (p_obs[idx] + prior_strength)
         surv = surv * pk
         exp_emitted = exp_emitted + surv
-        let cost = ctrl.verify_cost_multiplier(ctx_tokens, k, batch_size)
-        let gain = exp_emitted / cost
-        if gain > best_gain {
-            best_gain = gain
-            best_k = k
+        cost = cost + row_step
+        if exp_emitted > best_gain * cost {
+            best_gain = exp_emitted / cost
+            best_k = (idx + 1u64).to_u32()
         }
-        k += 1u32
+        idx += 1u64
+    }
+    while idx < cap_u {
+        surv = surv * reply_prior
+        exp_emitted = exp_emitted + surv
+        cost = cost + row_step
+        if exp_emitted > best_gain * cost {
+            best_gain = exp_emitted / cost
+            best_k = (idx + 1u64).to_u32()
+        }
+        idx += 1u64
     }
     best_k
 }
 
-/// Observe one speculative (or AR) round with proportional multi-slot cost accounting (`@budget(0, 0)`!):
-/// - `slot_verify_rows`: verify rows contributed by this slot (`drafted + 1` for SpecDec, `1` for AR)
-/// - `total_batch_verify_rows`: total verify rows across all co-batched slots in the step
-///   (`slot_cost_ms = batch_step_ms * (slot_verify_rows / total_batch_verify_rows)`)
-/// - Updates per-position acceptance + reply-wide prior, context-bucket row cost EMA, and
-///   Cross-Cohort Monotonic Parking Ledger (parking `B` monotonically parks all `B' >= B`!).
+/// Observe one speculative (or AR) round with proportional multi-slot cost accounting (`@budget(0, 0)`!).
 @inline
+@overflow(wrap)
 pub fn AdaptiveDraftWidthController.observe_multi_slot_round(
     mut ctrl: AdaptiveDraftWidthController,
     ctx_tokens: u32,
@@ -946,33 +1042,48 @@ pub fn AdaptiveDraftWidthController.observe_multi_slot_round(
     } else {
         total_batch_verify_rows
     }
-    let slot_cost_ms = batch_step_ms * (eff_slot_rows.to_f64() / eff_total_rows.to_f64())
+    let slot_cost_ms = if eff_slot_rows == eff_total_rows {
+        batch_step_ms
+    } else {
+        batch_step_ms * (eff_slot_rows.to_f64() / eff_total_rows.to_f64())
+    }
 
     if drafted == 0u32 {
-        // Pure AR observation updates this context bucket's AR baseline!
         ctrl.ctx_ar_ms[b_idx] = 0.70 * ctrl.ctx_ar_ms[b_idx] + 0.30 * slot_cost_ms
         return slot_cost_ms
     }
 
     let clamped_acc = if accepted <= drafted { accepted } else { drafted }
-    // Update empirical per-position acceptance & reply-wide prior (position `k` observed iff `k <= clamped_acc` and `k < drafted`)
-    let k: u32 = 0u32
-    while k < drafted && k.to_u64() < SPEC_MAX_DRAFT_POSITIONS {
-        let ku = k.to_u64()
-        if k < clamped_acc {
+    let limit_k = if drafted.to_u64() < SPEC_MAX_DRAFT_POSITIONS {
+        drafted.to_u64()
+    } else {
+        SPEC_MAX_DRAFT_POSITIONS
+    }
+    let acc_u = clamped_acc.to_u64()
+    let all_obs_loc = ctrl.all_obs
+    let all_acc_loc = ctrl.all_acc
+    let ku: u64 = 0u64
+    while ku < limit_k {
+        if ku < acc_u {
             ctrl.pos_obs[ku] = ctrl.pos_obs[ku] * 0.96 + 1.0
             ctrl.pos_acc[ku] = ctrl.pos_acc[ku] * 0.96 + 1.0
-            ctrl.all_obs = ctrl.all_obs * 0.98 + 1.0
-            ctrl.all_acc = ctrl.all_acc * 0.98 + 1.0
+            all_obs_loc = all_obs_loc * 0.98 + 1.0
+            all_acc_loc = all_acc_loc * 0.98 + 1.0
         } else {
             ctrl.pos_obs[ku] = ctrl.pos_obs[ku] * 0.96 + 1.0
             ctrl.pos_acc[ku] = ctrl.pos_acc[ku] * 0.96
-            ctrl.all_obs = ctrl.all_obs * 0.98 + 1.0
-            ctrl.all_acc = ctrl.all_acc * 0.98
+            all_obs_loc = all_obs_loc * 0.98 + 1.0
+            all_acc_loc = all_acc_loc * 0.98
+            ku += 1u64
             break
         }
-        k += 1u32
+        ku += 1u64
     }
+    if ku > ctrl.observed_pos_len {
+        ctrl.observed_pos_len = ku
+    }
+    ctrl.all_obs = all_obs_loc
+    ctrl.all_acc = all_acc_loc
 
     // Update 4-bucket empirical per-row verify cost ratio!
     let ar_base = ctrl.ctx_ar_ms[b_idx]
@@ -994,29 +1105,16 @@ pub fn AdaptiveDraftWidthController.observe_multi_slot_round(
 
     // Compare effective ms/token against AR baseline to drive Cross-Cohort Monotonic Parking Ledger!
     let emitted = (clamped_acc + 1u32).to_f64()
-    let spec_ms_per_tok = slot_cost_ms / emitted
-    if spec_ms_per_tok > ar_base * 1.02 {
-        ctrl.cohort_slower_streak[cb] = ctrl.cohort_slower_streak[cb] + 1u32
-        if ctrl.cohort_slower_streak[cb] >= 3u32 {
-            // Monotonically park cohort `cb` AND every larger cohort `b' >= cb`!
-            let j = cb
-            while j <= SPEC_MAX_COHORT_BATCH {
-                ctrl.cohort_parked[j] = true
-                ctrl.cohort_ar_steps[j] = 0u32
-                j += 1u64
-            }
+    if slot_cost_ms > ar_base * 1.02 * emitted {
+        let streak = ctrl.cohort_slower_streak[cb] + 1u32
+        ctrl.cohort_slower_streak[cb] = streak
+        if streak >= 3u32 {
+            park_cohorts_from_cold(mut ctrl, cb)
         }
     } else {
         ctrl.cohort_slower_streak[cb] = 0u32
         if ctrl.cohort_parked[cb] {
-            // Successful retry unparks `cb` and strictly smaller cohorts `<= cb`!
-            let j: u64 = 1u64
-            while j <= cb {
-                ctrl.cohort_parked[j] = false
-                ctrl.cohort_ar_steps[j] = 0u32
-                ctrl.cohort_slower_streak[j] = 0u32
-                j += 1u64
-            }
+            unpark_cohorts_upto_cold(mut ctrl, cb)
         }
     }
 

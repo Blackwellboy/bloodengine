@@ -2598,3 +2598,154 @@ test "plan_batched_specdec_step coordinates B=2..16 ragged widths <=64 honours p
     assert sum_counts == plan16.total_verify_tokens
     assert com16.committed_slots == 16u32 && com16.total_emitted_tokens > 16u32
 }
+
+// ============================================================================
+// Unified Control-Plane `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`
+// Regression Suite (`PrefixCachePool`, `SsdExpertManager`, `SsdOldestCachePool`,
+// `BatchScheduler` v2 aligned + solo handoff, `AdaptiveSpecController`,
+// `AdaptiveDraftWidthController`, `SkeletonSam`, & SoA `SpecTree`)
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_runtime_control_plane_regression(
+    mut prefix_pool: PrefixCachePool,
+    prompt: [i32],
+    mut expert_mgr: SsdExpertManager,
+    routed: [u32],
+    mut ssd_pool: SsdOldestCachePool,
+    mut sched_16: BatchScheduler,
+    mut sched_handoff: BatchScheduler,
+    solo: SoloDecodeState,
+    incoming: BatchAdmitSpec,
+    mut spec_ctrl: AdaptiveSpecController,
+    mut width_ctrl: AdaptiveDraftWidthController,
+    sam: SkeletonSam,
+    mut sam_out: Vec<i32>,
+    tree: SpecTree,
+    mut branch_out: Vec<u32>,
+) -> u64 {
+    let pm = prefix_pool.lookup(7u64, 3u64, prompt, false)
+    let er = expert_mgr.resolve_layer_routes(2u32, routed, 128u32)
+    let st = ssd_pool.touch(2020u64)
+    let sp = sched_16.plan_next_step_aligned(25.0, 16_000.0)
+    let ho = sched_handoff.handoff_solo_to_batch(solo, incoming)
+    let _ = sched_handoff.finish(incoming.request_id)
+    let col = sched_handoff.collapse_batch_to_solo()
+    let d1 = spec_ctrl.observe_round(4u32, 3u32, 16.0)
+    let w2 = width_ctrl.choose_width(8192u32, 1u32, 16u32)
+    let _ = width_ctrl.observe_multi_slot_round(8192u32, 1u32, 4u32, 3u32, 12.0, 5u32, 5u32)
+    let sn = sam.propose_copy_into(-2.0, true, mut sam_out)
+    let bn = tree.winning_branch_indices_into(15u32, mut branch_out)
+    pm.matched_tokens.to_u64()
+        + er.gpu_hits.to_u64()
+        + (if st.is_some() { 1u64 } else { 0u64 })
+        + sp.decode_slots.to_u64()
+        + sp.greedy_t0_decode_slots.to_u64()
+        + ho.active_slots.to_u64()
+        + (if col.is_some() { 1u64 } else { 0u64 })
+        + d1.to_u64()
+        + w2.to_u64()
+        + sn.to_u64()
+        + bn.to_u64()
+}
+
+test "blood-0.0.30 control-plane zero-alloc regression covers prefix cache, ssd expert/evictor, scheduler v2, specdec, sam, and soa tree" {
+    // 1. PrefixCachePool (257-tok prompt with 4x unrolled SIMD common_prefix_len)
+    let prefix_pool = PrefixCachePool.new()
+    let prompt: Vec<i32> = Vec.with_capacity(257u64)
+    let i: i32 = 0i32
+    while i < 257i32 {
+        prompt.push(1000i32 + i)
+        i += 1i32
+    }
+    let _ = prefix_pool.park(7u64, 3u64, prompt, .GpuRam, 32768u64)
+
+    // 2. SsdExpertManager (128 experts, precomputed inv_size_weight fma GDSF)
+    let expert_mgr = SsdExpertManager.new(32u32, 32u32)
+    let e: u32 = 0u32
+    while e < 128u32 {
+        let tier: ExpertTier = if e < 32u32 { .GpuHot } else if e < 64u32 { .HostRam } else { .SsdCold }
+        expert_mgr.register_expert(2u32, e, tier, 4_194_304u64)
+        e += 1u32
+    }
+    let routed: Vec<u32> = [0u32, 4u32, 8u32, 12u32, 16u32, 20u32, 24u32, 28u32]
+
+    // 3. SsdOldestCachePool (parent-linked O(1) touch)
+    let ssd_pool = SsdOldestCachePool.new(1_048_576u64, 64u32)
+    let _ = ssd_pool.insert_or_recycle(1010u64, 0u64, 8192u64, false)
+    let _ = ssd_pool.insert_or_recycle(2020u64, 1010u64, 8192u64, false)
+
+    // 4. BatchScheduler v2: 16-slot SIMD decode aligned step + solo<->batch handoff
+    let sched_16 = BatchScheduler.new(1024u32)
+    let s: u64 = 1u64
+    while s <= 16u64 {
+        sched_16.admit_spec(BatchAdmitSpec {
+            request_id: s,
+            prompt_tokens: 1024u32,
+            cached_tokens: 1024u32,
+            max_tokens: 4096u32,
+            flags: if (s & 1u64) == 0u64 { SLOT_FLAG_GREEDY_T0 } else { 0u16 },
+        })
+        s += 1u64
+    }
+    let sched_handoff = BatchScheduler.new(1024u32)
+    let solo = SoloDecodeState {
+        request_id: 500u64,
+        prompt_tokens: 512u32,
+        generated_tokens: 32u32,
+        max_tokens: 1024u32,
+        seq_pos: 544u32,
+        kv_page_start: 0u32,
+        kv_page_count: 9u32,
+        rng_state: 0xABCDEFu64,
+    }
+    let incoming = BatchAdmitSpec {
+        request_id: 501u64,
+        prompt_tokens: 256u32,
+        cached_tokens: 256u32,
+        max_tokens: 64u32,
+    }
+
+    // 5. AdaptiveSpecController + AdaptiveDraftWidthController
+    let spec_ctrl = AdaptiveSpecController.new(.DFlash2, 4u32, 18.0, .None)
+    let width_ctrl = AdaptiveDraftWidthController.new(10.0)
+    let _ = width_ctrl.observe_round(8192u32, 1u32, 4u32, 3u32, 12.0)
+
+    // 6. SkeletonSam + SoA SpecTree
+    let sam = SkeletonSam.new(16u32)
+    sam.feed([10, 20, 30, 40, 50, 60, 70, 80, 999, 10, 20, 30, 40])
+    let sam_out: Vec<i32> = Vec.with_capacity(16u64)
+    let tree = SpecTree.with_root(100i32)
+    let pnode: u32 = 0u32
+    let tn: u32 = 1u32
+    while tn < 16u32 {
+        let _ = tree.add_child(pnode, 100i32 + tn.to_i32())
+        if (tn & 3u32) == 0u32 { pnode = tn }
+        tn += 1u32
+    }
+    let branch_out: Vec<u32> = Vec.with_capacity(64u64)
+
+    let total = zero_alloc_runtime_control_plane_regression(
+        mut prefix_pool,
+        prompt,
+        mut expert_mgr,
+        routed,
+        mut ssd_pool,
+        mut sched_16,
+        mut sched_handoff,
+        solo,
+        incoming,
+        mut spec_ctrl,
+        mut width_ctrl,
+        sam,
+        mut sam_out,
+        tree,
+        mut branch_out,
+    )
+    assert total > 257u64
+    assert sched_16.slots.generated_tokens[0] == 1u32 && sched_16.slots.seq_pos[0] == 1025u32
+    assert sched_16.slot_positions.rope_pos_t[15] == 1025u32
+    assert sched_handoff.exec_mode == .SoloDecode && sched_handoff.slots.seq_pos[0] == 544u32
+    assert sam_out == [50i32, 60i32, 70i32, 80i32, 999i32]
+    assert branch_out == [0u32, 4u32, 8u32, 12u32, 15u32]
+}

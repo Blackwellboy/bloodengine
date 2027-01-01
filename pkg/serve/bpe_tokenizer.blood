@@ -2,27 +2,38 @@ namespace bloodengine.serve
 
 pub const BPE_KEY_EMPTY: u64 = 18446744073709551615u64
 pub const BPE_RANK_NONE: u32 = 4294967295u32
+priv const BPE_VAL_NONE: u64 = 18446744073709551615u64
+priv const BPE_PACKED_RANK_LIMIT: u32 = 67108863u32
 
 @inline(always)
+@overflow(wrap)
 pub fn pack_bpe_pair(left: i32, right: i32) -> u64 {
     (left.to_u32().to_u64() << 32u64) | right.to_u32().to_u64()
 }
 
 @inline(always)
 @overflow(wrap)
+priv fn pack_bpe_val(rank: u32, merged_id: i32) -> u64 {
+    (rank.to_u64() << 32u64) | merged_id.to_u32().to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn bpe_group_hash(key: u64, group_mask: u64) -> u64 {
-    let z = (key ^ (key >> 30)) * 0xbf58476d1ce4e5b9u64
-    let z2 = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
-    (z2 ^ (z2 >> 31)) & group_mask
+    let mixed = (key ^ (key >> 32u64)) * 0x9e3779b97f4a7c15u64
+    ((mixed ^ (mixed >> 29u64)) >> 32u64) & group_mask
 }
 
 /// Flat power-of-2 SoA open-addressed BPE merge table with 4-way `std.simd.u64x4` group probing,
-/// `@overflow(wrap)` SplitMix64 hashing, `std.simd.u32x8` min-rank reduction, and `ignore_merges`
-/// support (`vmlx-swift#686`) — executes entire word BPE encoding with ZERO heap allocations!
+/// `@overflow(wrap)` single-multiply Fibonacci hashing, packed `(rank, merged)` single-load hits,
+/// `std.simd.u32x8` packed `(rank << 6) | pos` single-pass min-rank reduction, O(1) linked-node merges,
+/// and `ignore_merges` support — executes entire word BPE encoding with ZERO heap allocations!
 pub struct BpeMergeTable {
     pub keys: Vec<u64>,
     pub ranks: Vec<u32>,
     pub merged: Vec<i32>,
+    priv packed_vals: Vec<u64>,
+    priv max_rank: u32,
     pub group_mask: u64,
     pub len: u64,
     pub ignore_merges: bool,
@@ -40,6 +51,8 @@ pub fn BpeMergeTable.with_capacity(expected_merges: u64, ignore_merges: bool) ->
         keys: Vec.filled(slots, BPE_KEY_EMPTY),
         ranks: Vec.filled(slots, BPE_RANK_NONE),
         merged: Vec.filled(slots, -1i32),
+        packed_vals: Vec.filled(slots, BPE_VAL_NONE),
+        max_rank: 0u32,
         group_mask: groups - 1u64,
         len: 0u64,
         ignore_merges: ignore_merges,
@@ -58,11 +71,12 @@ pub fn BpeMergeTable.insert(
     if key == BPE_KEY_EMPTY {
         return false
     }
+    let pval = pack_bpe_val(rank, merged_id)
     let g = bpe_group_hash(key, tbl.group_mask)
     let probes: u64 = 0u64
     let max_groups = tbl.group_mask + 1u64
     while probes < max_groups {
-        let base = g * 4u64
+        let base = g << 2u64
         let lane: u64 = 0u64
         while lane < 4u64 {
             let slot = base + lane
@@ -71,12 +85,20 @@ pub fn BpeMergeTable.insert(
                 tbl.keys[slot] = key
                 tbl.ranks[slot] = rank
                 tbl.merged[slot] = merged_id
+                tbl.packed_vals[slot] = pval
+                if rank > tbl.max_rank {
+                    tbl.max_rank = rank
+                }
                 tbl.len += 1u64
                 return true
             }
             if k == key {
                 tbl.ranks[slot] = rank
                 tbl.merged[slot] = merged_id
+                tbl.packed_vals[slot] = pval
+                if rank > tbl.max_rank {
+                    tbl.max_rank = rank
+                }
                 return true
             }
             lane += 1u64
@@ -87,38 +109,61 @@ pub fn BpeMergeTable.insert(
     false
 }
 
-/// 4-way `std.simd.u64x4` SIMD probe returning `(rank, merged_id)` (`(BPE_RANK_NONE, -1)` on miss,
-/// `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`!).
-@inline
-pub fn BpeMergeTable.lookup_simd4(tbl: BpeMergeTable, left: i32, right: i32) -> (u32, i32) {
+/// Single-load packed `(rank << 32) | merged_u32` 4-way `std.simd.u64x4` probe over pre-borrowed slices.
+@inline(always)
+@overflow(wrap)
+priv fn lookup_packed_simd4(
+    keys: [u64],
+    packed_vals: [u64],
+    group_mask: u64,
+    left: i32,
+    right: i32,
+) -> u64 {
     let key = pack_bpe_pair(left, right)
     let target_v = std.simd.u64x4.splat(key)
     let empty_v = std.simd.u64x4.splat(BPE_KEY_EMPTY)
-    let g = bpe_group_hash(key, tbl.group_mask)
+    let g = bpe_group_hash(key, group_mask)
     let probes: u64 = 0u64
-    let max_groups = tbl.group_mask + 1u64
+    let max_groups = group_mask + 1u64
 
     while probes < max_groups {
-        let base = g * 4u64
-        let kv = std.simd.u64x4.load_slice(tbl.keys, base)
-        let hit_mask = std.simd.boolx4.bitmask(kv == target_v)
-        if hit_mask != 0u32 {
+        let base = g << 2u64
+        let kv = std.simd.u64x4.load_slice(keys, base)
+        let eq = kv == target_v
+        if std.simd.boolx4.any(eq) {
+            let hit_mask = std.simd.boolx4.bitmask(eq)
             let lane = std.u32.trailing_zeros(hit_mask).to_u64()
-            let slot = base + lane
-            return (tbl.ranks[slot], tbl.merged[slot])
+            return packed_vals[base + lane]
         }
-        if std.simd.boolx4.bitmask(kv == empty_v) != 0u32 {
-            return (BPE_RANK_NONE, -1i32)
+        if std.simd.boolx4.any(kv == empty_v) {
+            return BPE_VAL_NONE
         }
-        g = (g + 1u64) & tbl.group_mask
+        g = (g + 1u64) & group_mask
         probes += 1u64
     }
-    (BPE_RANK_NONE, -1i32)
+    BPE_VAL_NONE
+}
+
+/// 4-way `std.simd.u64x4` SIMD probe returning `(rank, merged_id)` (`(BPE_RANK_NONE, -1)` on miss,
+/// `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`!).
+@inline
+@overflow(wrap)
+pub fn BpeMergeTable.lookup_simd4(tbl: BpeMergeTable, left: i32, right: i32) -> (u32, i32) {
+    let need_slots = (tbl.group_mask + 1u64) << 2u64
+    if need_slots == 0u64 || need_slots > tbl.keys.len() || tbl.keys.len() > tbl.packed_vals.len() {
+        return (BPE_RANK_NONE, -1i32)
+    }
+    let pv = lookup_packed_simd4(tbl.keys, tbl.packed_vals, tbl.group_mask, left, right)
+    if pv == BPE_VAL_NONE {
+        return (BPE_RANK_NONE, -1i32)
+    }
+    ((pv >> 32u64).to_u32(), pv.to_u32().to_i32())
 }
 
 /// Locate the index of the lowest active rank across `ranks[0..count]` using 8-wide
-/// `std.simd.u32x8.reduce_min` (`0` heap allocs!). Returns `(best_rank, best_idx)`.
+/// `std.simd.u32x8.min` + single `reduce_min` (`0` heap allocs!). Returns `(best_rank, best_idx)`.
 @inline
+@overflow(wrap)
 priv fn find_min_rank_simd8(ranks: [u32], count: u64) -> (u32, u64) {
     if count == 0u64 {
         return (BPE_RANK_NONE, 0u64)
@@ -148,10 +193,338 @@ priv fn find_min_rank_simd8(ranks: [u32], count: u64) -> (u32, u64) {
     (best_rank, best_idx)
 }
 
+/// Fast-path stack-resident O(1)-merge encoder for words of `<= 16` tokens:
+/// Packs `(rank << 6) | pos` into `ranks: [u32; 16]` so a single `u32x8.reduce_min` returns BOTH
+/// minimum rank AND exact leftmost tie-broken position with ZERO Phase-2 scan or bitmask extraction!
+@inline
+@overflow(wrap)
+priv fn encode_word_small16(
+    keys: [u64],
+    packed_vals: [u64],
+    group_mask: u64,
+    initial_tokens: [i32],
+    mut out_tokens: Vec<i32>,
+) -> u32 {
+    let n = initial_tokens.len()
+    let toks: [i32; 16] = [0i32; 16]
+    let ranks: [u32; 16] = [BPE_RANK_NONE; 16]
+    let merged: [i32; 16] = [-1i32; 16]
+    let prev: [u8; 16] = [255u8; 16]
+    let next: [u8; 16] = [255u8; 16]
+
+    let best_packed = BPE_RANK_NONE
+    let t0 = initial_tokens[0]
+    toks[0] = t0
+    let p: u64 = 0u64
+    let pair_count = n - 1u64
+    while p < pair_count {
+        let t1 = initial_tokens[p + 1u64]
+        toks[p + 1u64] = t1
+        next[p] = (p + 1u64).to_u8()
+        prev[p + 1u64] = p.to_u8()
+        let pv = lookup_packed_simd4(keys, packed_vals, group_mask, t0, t1)
+        if pv != BPE_VAL_NONE {
+            let pk = (((pv >> 32u64).to_u32()) << 6u32) | p.to_u32()
+            ranks[p] = pk
+            merged[p] = pv.to_u32().to_i32()
+            if pk < best_packed {
+                best_packed = pk
+            }
+        }
+        t0 = t1
+        p += 1u64
+    }
+
+    if best_packed == BPE_RANK_NONE {
+        let i: u64 = 0u64
+        while i < n {
+            out_tokens.push(initial_tokens[i])
+            i += 1u64
+        }
+        return n.to_u32()
+    }
+
+    let use_two_vecs = pair_count > 8u64
+    let active_len = n
+    while best_packed != BPE_RANK_NONE {
+        let pos = (best_packed & 63u32).to_u64()
+        let nxt_u8 = next[pos]
+        if nxt_u8 == 255u8 {
+            break
+        }
+        let nxt = nxt_u8.to_u64()
+        let new_tok = merged[pos]
+        toks[pos] = new_tok
+        ranks[nxt] = BPE_RANK_NONE
+
+        let nn_u8 = next[nxt]
+        next[pos] = nn_u8
+        if nn_u8 != 255u8 {
+            let nn = nn_u8.to_u64()
+            prev[nn] = pos.to_u8()
+            let pv_r = lookup_packed_simd4(keys, packed_vals, group_mask, new_tok, toks[nn])
+            if pv_r != BPE_VAL_NONE {
+                ranks[pos] = (((pv_r >> 32u64).to_u32()) << 6u32) | pos.to_u32()
+                merged[pos] = pv_r.to_u32().to_i32()
+            } else {
+                ranks[pos] = BPE_RANK_NONE
+            }
+        } else {
+            ranks[pos] = BPE_RANK_NONE
+        }
+
+        let pr_u8 = prev[pos]
+        if pr_u8 != 255u8 {
+            let pr = pr_u8.to_u64()
+            let pv_l = lookup_packed_simd4(keys, packed_vals, group_mask, toks[pr], new_tok)
+            if pv_l != BPE_VAL_NONE {
+                ranks[pr] = (((pv_l >> 32u64).to_u32()) << 6u32) | pr.to_u32()
+                merged[pr] = pv_l.to_u32().to_i32()
+            } else {
+                ranks[pr] = BPE_RANK_NONE
+            }
+        }
+
+        active_len -= 1u64
+        if active_len <= 1u64 {
+            break
+        }
+
+        let v0 = std.simd.u32x8.load_slice(ranks, 0u64)
+        best_packed = if !use_two_vecs {
+            std.simd.u32x8.reduce_min(v0)
+        } else {
+            let v1 = std.simd.u32x8.load_slice(ranks, 8u64)
+            std.simd.u32x8.reduce_min(std.simd.u32x8.min(v0, v1))
+        }
+    }
+
+    let cur_u8: u8 = 0u8
+    while cur_u8 != 255u8 {
+        let cu = cur_u8.to_u64()
+        out_tokens.push(toks[cu])
+        cur_u8 = next[cu]
+    }
+    active_len.to_u32()
+}
+
+/// Stack-resident O(1)-merge linked-node encoder for medium words (`16 < n <= 64`):
+/// Single-pass `u32x8.min` + `reduce_min` on packed `(rank << 6) | pos` returns both min rank
+/// and exact leftmost position in ONE vector reduction (ZERO Phase-2 scan, ZERO array shifts!).
+@inline
+@overflow(wrap)
+priv fn encode_word_small64(
+    keys: [u64],
+    packed_vals: [u64],
+    group_mask: u64,
+    initial_tokens: [i32],
+    mut out_tokens: Vec<i32>,
+) -> u32 {
+    let n = initial_tokens.len()
+    let toks: [i32; 64] = [0i32; 64]
+    let ranks: [u32; 64] = [BPE_RANK_NONE; 64]
+    let merged: [i32; 64] = [-1i32; 64]
+    let prev: [u8; 64] = [255u8; 64]
+    let next: [u8; 64] = [255u8; 64]
+
+    let best_packed = BPE_RANK_NONE
+    let t0 = initial_tokens[0]
+    toks[0] = t0
+    let p: u64 = 0u64
+    let pair_count = n - 1u64
+    while p < pair_count {
+        let t1 = initial_tokens[p + 1u64]
+        toks[p + 1u64] = t1
+        next[p] = (p + 1u64).to_u8()
+        prev[p + 1u64] = p.to_u8()
+        let pv = lookup_packed_simd4(keys, packed_vals, group_mask, t0, t1)
+        if pv != BPE_VAL_NONE {
+            let pk = (((pv >> 32u64).to_u32()) << 6u32) | p.to_u32()
+            ranks[p] = pk
+            merged[p] = pv.to_u32().to_i32()
+            if pk < best_packed {
+                best_packed = pk
+            }
+        }
+        t0 = t1
+        p += 1u64
+    }
+
+    if best_packed == BPE_RANK_NONE {
+        let i: u64 = 0u64
+        while i < n {
+            out_tokens.push(initial_tokens[i])
+            i += 1u64
+        }
+        return n.to_u32()
+    }
+
+    let padded = ((pair_count + 7u64) >> 3u64) << 3u64
+    let active_len = n
+    while best_packed != BPE_RANK_NONE {
+        let pos = (best_packed & 63u32).to_u64()
+        let nxt_u8 = next[pos]
+        if nxt_u8 == 255u8 {
+            break
+        }
+        let nxt = nxt_u8.to_u64()
+        let new_tok = merged[pos]
+        toks[pos] = new_tok
+        ranks[nxt] = BPE_RANK_NONE
+
+        let nn_u8 = next[nxt]
+        next[pos] = nn_u8
+        if nn_u8 != 255u8 {
+            let nn = nn_u8.to_u64()
+            prev[nn] = pos.to_u8()
+            let pv_r = lookup_packed_simd4(keys, packed_vals, group_mask, new_tok, toks[nn])
+            if pv_r != BPE_VAL_NONE {
+                ranks[pos] = (((pv_r >> 32u64).to_u32()) << 6u32) | pos.to_u32()
+                merged[pos] = pv_r.to_u32().to_i32()
+            } else {
+                ranks[pos] = BPE_RANK_NONE
+            }
+        } else {
+            ranks[pos] = BPE_RANK_NONE
+        }
+
+        let pr_u8 = prev[pos]
+        if pr_u8 != 255u8 {
+            let pr = pr_u8.to_u64()
+            let pv_l = lookup_packed_simd4(keys, packed_vals, group_mask, toks[pr], new_tok)
+            if pv_l != BPE_VAL_NONE {
+                ranks[pr] = (((pv_l >> 32u64).to_u32()) << 6u32) | pr.to_u32()
+                merged[pr] = pv_l.to_u32().to_i32()
+            } else {
+                ranks[pr] = BPE_RANK_NONE
+            }
+        }
+
+        active_len -= 1u64
+        if active_len <= 1u64 {
+            break
+        }
+
+        if padded == 64u64 {
+            let m01 = std.simd.u32x8.min(std.simd.u32x8.load_slice(ranks, 0u64), std.simd.u32x8.load_slice(ranks, 8u64))
+            let m23 = std.simd.u32x8.min(std.simd.u32x8.load_slice(ranks, 16u64), std.simd.u32x8.load_slice(ranks, 24u64))
+            let m45 = std.simd.u32x8.min(std.simd.u32x8.load_slice(ranks, 32u64), std.simd.u32x8.load_slice(ranks, 40u64))
+            let m67 = std.simd.u32x8.min(std.simd.u32x8.load_slice(ranks, 48u64), std.simd.u32x8.load_slice(ranks, 56u64))
+            let m03 = std.simd.u32x8.min(m01, m23)
+            let m47 = std.simd.u32x8.min(m45, m67)
+            best_packed = std.simd.u32x8.reduce_min(std.simd.u32x8.min(m03, m47))
+        } else {
+            let v_min = std.simd.u32x8.load_slice(ranks, 0u64)
+            let off: u64 = 8u64
+            while off < padded {
+                v_min = std.simd.u32x8.min(v_min, std.simd.u32x8.load_slice(ranks, off))
+                off += 8u64
+            }
+            best_packed = std.simd.u32x8.reduce_min(v_min)
+        }
+    }
+
+    let cur_u8: u8 = 0u8
+    while cur_u8 != 255u8 {
+        let cu = cur_u8.to_u64()
+        out_tokens.push(toks[cu])
+        cur_u8 = next[cu]
+    }
+    active_len.to_u32()
+}
+
+/// Cold fallback for unusually long words (`n > 64`) using caller's pre-sized scratch buffers (`0` allocs).
+@cold
+@overflow(wrap)
+priv fn encode_word_long(
+    keys: [u64],
+    packed_vals: [u64],
+    group_mask: u64,
+    initial_tokens: [i32],
+    mut out_tokens: Vec<i32>,
+    mut scratch_ranks: Vec<u32>,
+    mut scratch_merged: Vec<i32>,
+) -> u32 {
+    let n = initial_tokens.len()
+    let i: u64 = 0u64
+    while i < n {
+        out_tokens.push(initial_tokens[i])
+        i += 1u64
+    }
+
+    let pair_count = n - 1u64
+    let best_rank = BPE_RANK_NONE
+    let best_pos: u64 = 0u64
+    let t0 = initial_tokens[0]
+    let p: u64 = 0u64
+    while p < pair_count {
+        let t1 = initial_tokens[p + 1u64]
+        let pv = lookup_packed_simd4(keys, packed_vals, group_mask, t0, t1)
+        let rk = if pv == BPE_VAL_NONE { BPE_RANK_NONE } else { (pv >> 32u64).to_u32() }
+        let mg = if pv == BPE_VAL_NONE { -1i32 } else { pv.to_u32().to_i32() }
+        scratch_ranks.push(rk)
+        scratch_merged.push(mg)
+        if rk < best_rank {
+            best_rank = rk
+            best_pos = p
+        }
+        t0 = t1
+        p += 1u64
+    }
+
+    if best_rank == BPE_RANK_NONE {
+        return n.to_u32()
+    }
+
+    let active_len = n
+    while active_len > 1u64 && best_rank != BPE_RANK_NONE {
+        let pairs = active_len - 1u64
+        let pos = best_pos
+        out_tokens[pos] = scratch_merged[pos]
+
+        let k = pos + 1u64
+        while k + 1u64 < active_len {
+            out_tokens[k] = out_tokens[k + 1u64]
+            k += 1u64
+        }
+        let r = pos
+        while r + 1u64 < pairs {
+            scratch_ranks[r] = scratch_ranks[r + 1u64]
+            scratch_merged[r] = scratch_merged[r + 1u64]
+            r += 1u64
+        }
+        active_len -= 1u64
+        let new_pairs = active_len - 1u64
+
+        if pos > 0u64 && (pos - 1u64) < new_pairs {
+            let pv_l = lookup_packed_simd4(keys, packed_vals, group_mask, out_tokens[pos - 1u64], out_tokens[pos])
+            scratch_ranks[pos - 1u64] = if pv_l == BPE_VAL_NONE { BPE_RANK_NONE } else { (pv_l >> 32u64).to_u32() }
+            scratch_merged[pos - 1u64] = if pv_l == BPE_VAL_NONE { -1i32 } else { pv_l.to_u32().to_i32() }
+        }
+        if pos < new_pairs {
+            let pv_r = lookup_packed_simd4(keys, packed_vals, group_mask, out_tokens[pos], out_tokens[pos + 1u64])
+            scratch_ranks[pos] = if pv_r == BPE_VAL_NONE { BPE_RANK_NONE } else { (pv_r >> 32u64).to_u32() }
+            scratch_merged[pos] = if pv_r == BPE_VAL_NONE { -1i32 } else { pv_r.to_u32().to_i32() }
+        }
+
+        if active_len <= 1u64 {
+            break
+        }
+        let next_best = find_min_rank_simd8(scratch_ranks, new_pairs)
+        best_rank = next_best.0
+        best_pos = next_best.1
+    }
+
+    while out_tokens.len() > active_len {
+        let _ = out_tokens.pop() catch { NotFound { .. } => 0i32 }
+    }
+    active_len.to_u32()
+}
+
 /// Zero-allocation BPE word encoder (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)` when
 /// `out_tokens`, `scratch_ranks`, and `scratch_merged` are pre-reserved to `>= initial_tokens.len()`!).
-/// - Honors `tbl.ignore_merges` (`vmlx-swift#686`): returns `[exact_whole_word_id]` in O(1) when set!
-/// - Uses 4-way `std.simd.u64x4` pair lookups + 8-wide `std.simd.u32x8` min-rank reduction!
+/// - Honors `tbl.ignore_merges`: returns `[exact_whole_word_id]` in O(1) when set!
+/// - Uses 4-way `std.simd.u64x4` pair lookups + packed single-load hits + O(1) linked merges + `std.simd.u32x8` min-rank reduction!
 @inline
 pub fn BpeMergeTable.encode_word_into(
     tbl: BpeMergeTable,
@@ -176,65 +549,34 @@ pub fn BpeMergeTable.encode_word_into(
     if n == 0u64 {
         return 0u32
     }
-    let i: u64 = 0u64
-    while i < n {
-        out_tokens.push(initial_tokens[i])
-        i += 1u64
-    }
     if n == 1u64 {
+        out_tokens.push(initial_tokens[0])
         return 1u32
     }
-
-    // Seed initial adjacent pair ranks via 4-way SIMD merge lookup
-    let pair_count = n - 1u64
-    let p: u64 = 0u64
-    while p < pair_count {
-        let hit = tbl.lookup_simd4(out_tokens[p], out_tokens[p + 1u64])
-        scratch_ranks.push(hit.0)
-        scratch_merged.push(hit.1)
-        p += 1u64
+    let need_slots = (tbl.group_mask + 1u64) << 2u64
+    if need_slots == 0u64 || need_slots > tbl.keys.len() || tbl.keys.len() > tbl.packed_vals.len() {
+        let i: u64 = 0u64
+        while i < n {
+            out_tokens.push(initial_tokens[i])
+            i += 1u64
+        }
+        return n.to_u32()
     }
-
-    let active_len = n
-    while active_len > 1u64 {
-        let pairs = active_len - 1u64
-        let best = find_min_rank_simd8(scratch_ranks, pairs)
-        if best.0 == BPE_RANK_NONE {
-            break
+    if tbl.max_rank < BPE_PACKED_RANK_LIMIT {
+        if n <= 16u64 {
+            return encode_word_small16(tbl.keys, tbl.packed_vals, tbl.group_mask, initial_tokens, mut out_tokens)
         }
-        let pos = best.1
-        out_tokens[pos] = scratch_merged[pos]
-
-        // Shift `out_tokens`, `scratch_ranks`, and `scratch_merged` left past merged index `pos + 1`
-        let k = pos + 1u64
-        while k + 1u64 < active_len {
-            out_tokens[k] = out_tokens[k + 1u64]
-            k += 1u64
-        }
-        let r = pos
-        while r + 1u64 < pairs {
-            scratch_ranks[r] = scratch_ranks[r + 1u64]
-            scratch_merged[r] = scratch_merged[r + 1u64]
-            r += 1u64
-        }
-        active_len -= 1u64
-        let new_pairs = active_len - 1u64
-
-        // Recompute ONLY the up to 2 neighbor pairs (`pos - 1` and `pos`)!
-        if pos > 0u64 && (pos - 1u64) < new_pairs {
-            let h_left = tbl.lookup_simd4(out_tokens[pos - 1u64], out_tokens[pos])
-            scratch_ranks[pos - 1u64] = h_left.0
-            scratch_merged[pos - 1u64] = h_left.1
-        }
-        if pos < new_pairs {
-            let h_right = tbl.lookup_simd4(out_tokens[pos], out_tokens[pos + 1u64])
-            scratch_ranks[pos] = h_right.0
-            scratch_merged[pos] = h_right.1
+        if n <= 64u64 {
+            return encode_word_small64(tbl.keys, tbl.packed_vals, tbl.group_mask, initial_tokens, mut out_tokens)
         }
     }
-
-    while out_tokens.len() > active_len {
-        let _ = out_tokens.pop() catch { NotFound { .. } => 0i32 }
-    }
-    active_len.to_u32()
+    encode_word_long(
+        tbl.keys,
+        tbl.packed_vals,
+        tbl.group_mask,
+        initial_tokens,
+        mut out_tokens,
+        mut scratch_ranks,
+        mut scratch_merged,
+    )
 }

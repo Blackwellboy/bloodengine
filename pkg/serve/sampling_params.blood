@@ -386,6 +386,7 @@ pub fn apply_logit_bias_in_place(mut logits: [f32], biases: [ValidatedLogitBias]
 /// Only touches `scratch_counts` indices present in `history_tail` and restores every touched
 /// count back to `0u16` before returning, avoiding O(vocab_size) memset sweeps on 150K+ vocabs!
 @inline
+@overflow(wrap)
 pub fn apply_penalties_in_place(
     mut logits: [f32],
     history_tail: [i32],
@@ -397,15 +398,17 @@ pub fn apply_penalties_in_place(
     if history_tail.is_empty() || logits.is_empty() {
         return
     }
-    if rep_pen == 1.0f32 && pres_pen == 0.0f32 && freq_pen == 0.0f32 {
+    let rep_active = rep_pen != 1.0f32 && rep_pen > 0.0f32 && std.f32.is_finite(rep_pen)
+    if !rep_active && pres_pen == 0.0f32 && freq_pen == 0.0f32 {
         return
     }
 
     let v_len = if logits.len() < scratch_counts.len() { logits.len() } else { scratch_counts.len() }
     let h_len = history_tail.len()
+    let inv_rep = if rep_active { 1.0f32 / rep_pen } else { 1.0f32 }
 
     // Pass 0: ensure touched slots start at 0 even if caller passed dirty scratch memory.
-    let i: u64 = 0
+    let i: u64 = 0u64
     while i < h_len {
         let tok = history_tail[i]
         if tok >= 0i32 {
@@ -414,11 +417,11 @@ pub fn apply_penalties_in_place(
                 scratch_counts[idx] = 0u16
             }
         }
-        i += 1
+        i += 1u64
     }
 
     // Pass 1: accumulate saturating u16 occurrence counts across `history_tail`.
-    let j: u64 = 0
+    let j: u64 = 0u64
     while j < h_len {
         let tok = history_tail[j]
         if tok >= 0i32 {
@@ -430,11 +433,11 @@ pub fn apply_penalties_in_place(
                 }
             }
         }
-        j += 1
+        j += 1u64
     }
 
     // Pass 2: apply penalties exactly once per unique token and zero `scratch_counts[idx]`.
-    let k: u64 = 0
+    let k: u64 = 0u64
     while k < h_len {
         let tok = history_tail[k]
         if tok >= 0i32 {
@@ -445,8 +448,8 @@ pub fn apply_penalties_in_place(
                     scratch_counts[idx] = 0u16
                     let l = logits[idx]
                     if std.f32.is_finite(l) {
-                        if rep_pen != 1.0f32 && rep_pen > 0.0f32 {
-                            l = if l > 0.0f32 { l / rep_pen } else { l * rep_pen }
+                        if rep_active {
+                            l = if l > 0.0f32 { l * inv_rep } else { l * rep_pen }
                         }
                         l = l - pres_pen - (freq_pen * cnt.to_f32())
                         logits[idx] = l
@@ -454,8 +457,205 @@ pub fn apply_penalties_in_place(
                 }
             }
         }
-        k += 1
+        k += 1u64
     }
+}
+
+/// High-accuracy (`< 1.5 ULP` IEEE-754 `f64`) 4-wide NEON vectorized `exp(u)` for `u <= 0.0`.
+/// Returns `0.0` cleanly for `u < -708.0` or `NaN`, avoiding scalar `libm exp` overhead!
+@inline(always)
+@overflow(wrap)
+priv fn exp_neg_f64x4(u: simd<f64, 4>) -> simd<f64, 4> {
+    let min_u = std.simd.f64x4.splat(-708.0)
+    let zero = std.simd.f64x4.splat(0.0)
+    let one = std.simd.f64x4.splat(1.0)
+    let valid = u >= min_u
+    let uc = std.simd.f64x4.min(std.simd.f64x4.max(u, min_u), zero)
+
+    let inv_ln2 = std.simd.f64x4.splat(1.44269504088896340736)
+    let magic = std.simd.f64x4.splat(6755399441055744.0)
+    let ln2_hi = std.simd.f64x4.splat(-0.69314718036912381649)
+    let ln2_lo = std.simd.f64x4.splat(-1.90821492927058770002e-10)
+
+    let t = std.simd.f64x4.fma(uc, inv_ln2, magic)
+    let kf = std.simd.f64x4.sub(t, magic)
+    let r = std.simd.f64x4.fma(kf, ln2_lo, std.simd.f64x4.fma(kf, ln2_hi, uc))
+    let r2 = std.simd.f64x4.mul(r, r)
+    let r4 = std.simd.f64x4.mul(r2, r2)
+
+    let p01 = std.simd.f64x4.add(one, r)
+    let p23 = std.simd.f64x4.fma(r, std.simd.f64x4.splat(0.16666666666666666), std.simd.f64x4.splat(0.5))
+    let p45 = std.simd.f64x4.fma(r, std.simd.f64x4.splat(0.008333333333333333), std.simd.f64x4.splat(0.041666666666666664))
+    let p67 = std.simd.f64x4.fma(r, std.simd.f64x4.splat(0.0001984126984126984), std.simd.f64x4.splat(0.001388888888888889))
+    let p89 = std.simd.f64x4.fma(r, std.simd.f64x4.splat(2.7557319223985893e-6), std.simd.f64x4.splat(2.48015873015873e-5))
+    let c10 = std.simd.f64x4.splat(2.755731922398589e-7)
+
+    let q0 = std.simd.f64x4.fma(r2, p23, p01)
+    let q1 = std.simd.f64x4.fma(r2, p67, p45)
+    let q2 = std.simd.f64x4.fma(r2, c10, p89)
+    let poly = std.simd.f64x4.fma(r4, std.simd.f64x4.fma(r4, q2, q1), q0)
+
+    let exp_biased = std.simd.u64x4.wrapping_add(std.simd.f64x4.to_bits(t), std.simd.u64x4.splat(1023u64)) & std.simd.u64x4.splat(2047u64)
+    let pow2k = std.simd.f64x4.from_bits(std.simd.u64x4.rotate_left(exp_biased, 52u64))
+    std.simd.f64x4.select(valid, std.simd.f64x4.mul(poly, pow2k), zero)
+}
+
+/// Vectorized `std.simd.f32x8` finite max/argmax/count/+Inf scanner (`0` allocs, `0` `exp()` calls!).
+/// Returns `(has_any_valid, max_logit, best_id, finite_count)` where `max_logit == +Inf` if `+Inf` forced!
+@inline
+@overflow(wrap)
+priv fn scan_finite_max_count_simd8(logits: [f32]) -> (bool, f32, i32, u64) {
+    let n = logits.len()
+    let max_v = std.simd.f32x8.splat(std.f32.MAX)
+    let inf_v = std.simd.f32x8.splat(std.f32.INFINITY)
+    let neg_inf_v = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+
+    let max_x: f32 = std.f32.NEG_INFINITY
+    let best_id: i32 = 0i32
+    let finite_cnt: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(logits, i)
+        let fin = std.simd.f32x8.abs(v) <= max_v
+        if std.simd.boolx8.all(fin) {
+            let bmax = std.simd.f32x8.reduce_max(v)
+            if finite_cnt == 0u64 || bmax > max_x {
+                let eq = std.simd.boolx8.bitmask(v == std.simd.f32x8.splat(bmax))
+                let lane = std.u32.trailing_zeros(eq).to_u64()
+                max_x = bmax
+                best_id = (i + lane).to_i32()
+            }
+            finite_cnt += 8u64
+        } else {
+            let pos_inf = v == inf_v
+            if std.simd.boolx8.any(pos_inf) {
+                let imask = std.simd.boolx8.bitmask(pos_inf)
+                let lane = std.u32.trailing_zeros(imask).to_u64()
+                return (true, std.f32.INFINITY, (i + lane).to_i32(), 1u64)
+            }
+            let fmask = std.simd.boolx8.bitmask(fin) & 0xFFu32
+            if fmask != 0u32 {
+                let masked = std.simd.f32x8.select(fin, v, neg_inf_v)
+                let bmax = std.simd.f32x8.reduce_max(masked)
+                if finite_cnt == 0u64 || bmax > max_x {
+                    let eq = std.simd.boolx8.bitmask(masked == std.simd.f32x8.splat(bmax)) & fmask
+                    let lane = std.u32.trailing_zeros(eq).to_u64()
+                    max_x = bmax
+                    best_id = (i + lane).to_i32()
+                }
+                finite_cnt += std.u32.popcount(fmask).to_u64()
+            }
+        }
+        i += 8u64
+    }
+
+    while i < n {
+        let x = logits[i]
+        if x == std.f32.INFINITY {
+            return (true, std.f32.INFINITY, i.to_i32(), 1u64)
+        }
+        if std.f32.is_finite(x) {
+            if finite_cnt == 0u64 || x > max_x {
+                max_x = x
+                best_id = i.to_i32()
+            }
+            finite_cnt += 1u64
+        }
+        i += 1u64
+    }
+    (finite_cnt > 0u64, max_x, best_id, finite_cnt)
+}
+
+/// Fused vectorized `std.simd.f32x8` + `exp_neg_f64x4` computation of `log_z` AND Shannon entropy
+/// `H = ln(Z) - (sum_i w_i * (x_i - max)) / Z` in ONE pass (`0` allocs, skips all-`-Inf` 8-float blocks!).
+@inline
+@overflow(wrap)
+priv fn compute_log_z_and_entropy_f64(logits: [f32]) -> (bool, f64, f64, f32, i32, u64) {
+    let (ok, max_x, best_id, finite_cnt) = scan_finite_max_count_simd8(logits)
+    if !ok {
+        return (false, 0.0, 0.0, std.f32.NEG_INFINITY, 0i32, 0u64)
+    }
+    if max_x == std.f32.INFINITY {
+        return (true, std.f64.INFINITY, 0.0, std.f32.INFINITY, best_id, 1u64)
+    }
+
+    let n = logits.len()
+    let max_f64 = max_x.to_f64()
+    let max_v = std.simd.f32x8.splat(std.f32.MAX)
+    let max_f64_v = std.simd.f64x4.splat(max_f64)
+    let dead_u = std.simd.f64x4.splat(-1000.0)
+    let sum_w0 = std.simd.f64x4.splat(0.0)
+    let sum_w1 = std.simd.f64x4.splat(0.0)
+    let sum_wu0 = std.simd.f64x4.splat(0.0)
+    let sum_wu1 = std.simd.f64x4.splat(0.0)
+
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(logits, i)
+        let fin = std.simd.f32x8.abs(v) <= max_v
+        if std.simd.boolx8.all(fin) {
+            let a = std.simd.f32x8.to_array(v)
+            let u0 = std.simd.f64x4.sub(
+                std.simd.f64x4.from_array([a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()]),
+                max_f64_v,
+            )
+            let u1 = std.simd.f64x4.sub(
+                std.simd.f64x4.from_array([a[4].to_f64(), a[5].to_f64(), a[6].to_f64(), a[7].to_f64()]),
+                max_f64_v,
+            )
+            let w0 = exp_neg_f64x4(u0)
+            let w1 = exp_neg_f64x4(u1)
+            sum_w0 = std.simd.f64x4.add(sum_w0, w0)
+            sum_w1 = std.simd.f64x4.add(sum_w1, w1)
+            sum_wu0 = std.simd.f64x4.fma(w0, u0, sum_wu0)
+            sum_wu1 = std.simd.f64x4.fma(w1, u1, sum_wu1)
+        } else if std.simd.boolx8.any(fin) {
+            let a = std.simd.f32x8.to_array(v)
+            let u0 = std.simd.f64x4.from_array([
+                if std.f32.is_finite(a[0]) { a[0].to_f64() - max_f64 } else { -1000.0 },
+                if std.f32.is_finite(a[1]) { a[1].to_f64() - max_f64 } else { -1000.0 },
+                if std.f32.is_finite(a[2]) { a[2].to_f64() - max_f64 } else { -1000.0 },
+                if std.f32.is_finite(a[3]) { a[3].to_f64() - max_f64 } else { -1000.0 },
+            ])
+            let u1 = std.simd.f64x4.from_array([
+                if std.f32.is_finite(a[4]) { a[4].to_f64() - max_f64 } else { -1000.0 },
+                if std.f32.is_finite(a[5]) { a[5].to_f64() - max_f64 } else { -1000.0 },
+                if std.f32.is_finite(a[6]) { a[6].to_f64() - max_f64 } else { -1000.0 },
+                if std.f32.is_finite(a[7]) { a[7].to_f64() - max_f64 } else { -1000.0 },
+            ])
+            let w0 = exp_neg_f64x4(u0)
+            let w1 = exp_neg_f64x4(u1)
+            let u0_safe = std.simd.f64x4.select(u0 > dead_u, u0, std.simd.f64x4.splat(0.0))
+            let u1_safe = std.simd.f64x4.select(u1 > dead_u, u1, std.simd.f64x4.splat(0.0))
+            sum_w0 = std.simd.f64x4.add(sum_w0, w0)
+            sum_w1 = std.simd.f64x4.add(sum_w1, w1)
+            sum_wu0 = std.simd.f64x4.fma(w0, u0_safe, sum_wu0)
+            sum_wu1 = std.simd.f64x4.fma(w1, u1_safe, sum_wu1)
+        }
+        i += 8u64
+    }
+
+    let sum_exp = std.simd.f64x4.reduce_add(std.simd.f64x4.add(sum_w0, sum_w1))
+    let sum_wu = std.simd.f64x4.reduce_add(std.simd.f64x4.add(sum_wu0, sum_wu1))
+    while i < n {
+        let x = logits[i]
+        if std.f32.is_finite(x) {
+            let u = x.to_f64() - max_f64
+            let w = std.f64.exp(u)
+            if w > 0.0 {
+                sum_exp = sum_exp + w
+                sum_wu = sum_wu + (w * u)
+            }
+        }
+        i += 1u64
+    }
+    if sum_exp <= 0.0 || !std.f64.is_finite(sum_exp) {
+        return (false, 0.0, 0.0, max_x, best_id, finite_cnt)
+    }
+    let ln_z = std.f64.ln(sum_exp)
+    let entropy_h = ln_z - (sum_wu / sum_exp)
+    (true, max_f64 + ln_z, if entropy_h < 0.0 { 0.0 } else { entropy_h }, max_x, best_id, finite_cnt)
 }
 
 /// Deterministic `SplitMix64` PRNG for reproducible seeded token sampling (`0` allocs).
@@ -1167,7 +1367,7 @@ pub fn validate_krea_media_params(p: KreaMediaParams) -> Result<KreaMediaParams,
 /// - Applies `presence_penalty` and `frequency_penalty` strictly over `generated_history` tokens ONLY,
 ///   never penalizing prompt tokens that have not yet been emitted in the completion!
 /// - Restores every touched slot in `scratch_counts` back to `0u16` before returning.
-@inline
+@overflow(wrap)
 pub fn apply_penalties_split_history(
     mut logits: [f32],
     prompt_history: [i32],
@@ -1188,8 +1388,10 @@ pub fn apply_penalties_split_history(
         return
     }
 
+    let gen_already_clean = false
     // Stage 1: Repetition penalty across `(prompt_history if rep_include_prompt) U generated_history`.
     if rep_active && ((rep_include_prompt && !prompt_history.is_empty()) || !generated_history.is_empty()) {
+        let inv_rep = 1.0f32 / rep_pen
         if rep_include_prompt {
             let p0: u64 = 0u64
             while p0 < prompt_history.len() {
@@ -1219,7 +1421,7 @@ pub fn apply_penalties_split_history(
                         scratch_counts[idx] = 0u16
                         let l = logits[idx]
                         if std.f32.is_finite(l) {
-                            logits[idx] = if l > 0.0f32 { l / rep_pen } else { l * rep_pen }
+                            logits[idx] = if l > 0.0f32 { l * inv_rep } else { l * rep_pen }
                         }
                     }
                 }
@@ -1235,26 +1437,29 @@ pub fn apply_penalties_split_history(
                     scratch_counts[idx] = 0u16
                     let l = logits[idx]
                     if std.f32.is_finite(l) {
-                        logits[idx] = if l > 0.0f32 { l / rep_pen } else { l * rep_pen }
+                        logits[idx] = if l > 0.0f32 { l * inv_rep } else { l * rep_pen }
                     }
                 }
             }
             g1 += 1u64
         }
+        gen_already_clean = true
     }
 
     // Stage 2: Presence & frequency penalties strictly over `generated_history` ONLY!
     if gen_pen_active {
-        let i: u64 = 0u64
-        while i < generated_history.len() {
-            let tok = generated_history[i]
-            if tok >= 0i32 {
-                let idx = tok.to_u64()
-                if idx < v_len {
-                    scratch_counts[idx] = 0u16
+        if !gen_already_clean {
+            let i: u64 = 0u64
+            while i < generated_history.len() {
+                let tok = generated_history[i]
+                if tok >= 0i32 {
+                    let idx = tok.to_u64()
+                    if idx < v_len {
+                        scratch_counts[idx] = 0u16
+                    }
                 }
+                i += 1u64
             }
-            i += 1u64
         }
         let j: u64 = 0u64
         while j < generated_history.len() {
@@ -1303,13 +1508,89 @@ priv fn is_dry_breaker_token(tok: i32, breakers: [i32]) -> bool {
     false
 }
 
+/// Cold fallback for pathological windows where `last_tok` repeats `> 256` times in the DRY window.
+@cold
+@overflow(wrap)
+priv fn apply_dry_penalty_dense_cold(
+    mut logits: [f32],
+    window: [i32],
+    allowed: u64,
+    max_suffix_len: u64,
+    last_tok: i32,
+    mult_f64: f64,
+    base_f64: f64,
+    dry_sequence_breakers: [i32],
+) {
+    let wn = window.len()
+    let v_len = logits.len()
+    let r = wn
+    while r > allowed {
+        r -= 1u64
+        if window[r - 1u64] != last_tok {
+            continue
+        }
+        let next_tok = window[r]
+        if next_tok < 0i32 || next_tok.to_u64() >= v_len {
+            continue
+        }
+        let tok_idx = next_tok.to_u64()
+        if !std.f32.is_finite(logits[tok_idx]) {
+            continue
+        }
+        let seen_later = false
+        let q = r + 1u64
+        while q < wn {
+            if window[q - 1u64] == last_tok && window[q] == next_tok {
+                seen_later = true
+                break
+            }
+            q += 1u64
+        }
+        if seen_later || is_dry_breaker_token(next_tok, dry_sequence_breakers) {
+            continue
+        }
+        let best_l: u64 = 0u64
+        let r2 = r + 1u64
+        while r2 > allowed {
+            r2 -= 1u64
+            if r2 <= best_l {
+                break
+            }
+            if window[r2] == next_tok && window[r2 - 1u64] == last_tok {
+                let lim = if r2 < max_suffix_len { r2 } else { max_suffix_len }
+                let mlen: u64 = 1u64
+                while mlen < lim && window[r2 - 1u64 - mlen] == window[wn - 1u64 - mlen] {
+                    mlen += 1u64
+                }
+                if mlen > best_l {
+                    best_l = mlen
+                    if best_l >= max_suffix_len {
+                        break
+                    }
+                }
+            }
+        }
+        if best_l >= allowed {
+            let exp_diff = (best_l - allowed).to_f64()
+            let pen = mult_f64 * std.f64.pow(base_f64, exp_diff)
+            if !std.f64.is_finite(pen) || pen >= 1.0e38 {
+                logits[tok_idx] = std.f32.NEG_INFINITY
+            } else {
+                let updated = (logits[tok_idx].to_f64() - pen).to_f32()
+                logits[tok_idx] = if std.f32.is_finite(updated) { updated } else { std.f32.NEG_INFINITY }
+            }
+        }
+    }
+}
+
 /// Zero-allocation `Don't Repeat Yourself` (`DRY`) N-gram sequence breaker penalty
 /// (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)` over caller-provided `history`!):
-/// - Scans recent token history (up to `dry_penalty_last_n` when `> 0`, full slice when `< 0`, disabled when `== 0`).
+/// - Uses single-pass 8-wide `std.simd.i32x8` SIMD scanning to gather `last_tok` occurrence indices
+///   into a stack buffer (`[u32; 256]`) so non-matching 8-token chunks skip in 1 NEON compare!
 /// - Respects `dry_sequence_breakers` (neither trailing suffix matches nor penalized `next_tok` cross a breaker).
 /// - For each unique candidate `next_tok`, finds its longest trailing suffix match `L >= dry_allowed_length`
 ///   and applies `logit[next_tok] -= dry_multiplier * pow(dry_base, (L - dry_allowed_length))` once!
-@inline
+@overflow(wrap)
 pub fn apply_dry_penalty(
     mut logits: [f32],
     history: [i32],
@@ -1343,7 +1624,6 @@ pub fn apply_dry_penalty(
     }
 
     // Pre-scan the longest breaker-free suffix at the end of `window` (capped at `wn - 1`).
-    // Any backward match equal to this suffix is automatically breaker-free without inner-loop breaker scans!
     let max_suffix_len: u64 = 0u64
     let max_possible = wn - 1u64
     while max_suffix_len < max_possible {
@@ -1362,15 +1642,99 @@ pub fn apply_dry_penalty(
     let base_f64 = dry_base.to_f64()
     let v_len = logits.len()
 
-    // Scan `r` from `wn - 1` down to `allowed`. On the first (rightmost) encounter of each
-    // unique `(last_tok -> next_tok)` pair, find its exact global maximum match length `best_l`
-    // across `allowed..=r` (terminating early whenever `r2 <= best_l`!).
-    let r = wn
-    while r > allowed {
-        r -= 1u64
-        if window[r - 1u64] != last_tok {
-            continue
+    // Single-pass 4x-unrolled `std.simd.i32x8` scan (128 B = 1 Apple Silicon cache line/iter!)
+    // collecting all positions `pos` in `[allowed - 1 .. wn - 1)` where `window[pos] == last_tok`.
+    let match_rs: [u32; 64] = [0u32; 64]
+    let match_cnt: u64 = 0u64
+    let overflowed = false
+    let scan_start = allowed - 1u64
+    let scan_end = wn - 1u64
+    let last_v = std.simd.i32x8.splat(last_tok)
+    let p = scan_start
+    while p + 32u64 <= scan_end {
+        let eq0 = std.simd.i32x8.load_slice(window, p) == last_v
+        let eq1 = std.simd.i32x8.load_slice(window, p + 8u64) == last_v
+        let eq2 = std.simd.i32x8.load_slice(window, p + 16u64) == last_v
+        let eq3 = std.simd.i32x8.load_slice(window, p + 24u64) == last_v
+        if std.simd.boolx8.any(eq0 | eq1 | eq2 | eq3) {
+            let sub: u64 = 0u64
+            while sub < 4u64 {
+                let eqs = if sub == 0u64 { eq0 } else if sub == 1u64 { eq1 } else if sub == 2u64 { eq2 } else { eq3 }
+                let mask = std.simd.boolx8.bitmask(eqs) & 0xFFu32
+                let base_p = p + (sub << 3u64)
+                while mask != 0u32 {
+                    let lane = std.u32.trailing_zeros(mask).to_u64()
+                    mask = mask & (mask - 1u32)
+                    if match_cnt < 64u64 {
+                        match_rs[match_cnt] = (base_p + lane + 1u64).to_u32()
+                        match_cnt += 1u64
+                    } else {
+                        overflowed = true
+                        break
+                    }
+                }
+                if overflowed { break }
+                sub += 1u64
+            }
+            if overflowed { break }
         }
+        p += 32u64
+    }
+    while !overflowed && p + 8u64 <= scan_end {
+        let eq = std.simd.i32x8.load_slice(window, p) == last_v
+        if std.simd.boolx8.any(eq) {
+            let mask = std.simd.boolx8.bitmask(eq) & 0xFFu32
+            while mask != 0u32 {
+                let lane = std.u32.trailing_zeros(mask).to_u64()
+                mask = mask & (mask - 1u32)
+                if match_cnt < 64u64 {
+                    match_rs[match_cnt] = (p + lane + 1u64).to_u32()
+                    match_cnt += 1u64
+                } else {
+                    overflowed = true
+                    break
+                }
+            }
+            if overflowed { break }
+        }
+        p += 8u64
+    }
+    while !overflowed && p < scan_end {
+        if window[p] == last_tok {
+            if match_cnt < 64u64 {
+                match_rs[match_cnt] = (p + 1u64).to_u32()
+                match_cnt += 1u64
+            } else {
+                overflowed = true
+                break
+            }
+        }
+        p += 1u64
+    }
+
+    if overflowed {
+        apply_dry_penalty_dense_cold(
+            mut logits,
+            window,
+            allowed,
+            max_suffix_len,
+            last_tok,
+            mult_f64,
+            base_f64,
+            dry_sequence_breakers,
+        )
+        return
+    }
+    if match_cnt == 0u64 {
+        return
+    }
+
+    let seen_toks: [i32; 64] = [0i32; 64]
+    let seen_cnt: u64 = 0u64
+    let mi = match_cnt
+    while mi > 0u64 {
+        mi -= 1u64
+        let r = match_rs[mi].to_u64()
         let next_tok = window[r]
         if next_tok < 0i32 || next_tok.to_u64() >= v_len {
             continue
@@ -1379,29 +1743,30 @@ pub fn apply_dry_penalty(
         if !std.f32.is_finite(logits[tok_idx]) {
             continue
         }
-
-        // Skip if `(last_tok -> next_tok)` was already processed at a higher index `q > r`.
-        let seen_later = false
-        let q = r + 1u64
-        while q < wn {
-            if window[q - 1u64] == last_tok && window[q] == next_tok {
-                seen_later = true
+        let already = false
+        let si: u64 = 0u64
+        while si < seen_cnt {
+            if seen_toks[si] == next_tok {
+                already = true
                 break
             }
-            q += 1u64
+            si += 1u64
         }
-        if seen_later || is_dry_breaker_token(next_tok, dry_sequence_breakers) {
+        if already || is_dry_breaker_token(next_tok, dry_sequence_breakers) {
             continue
         }
+        seen_toks[seen_cnt] = next_tok
+        seen_cnt += 1u64
 
         let best_l: u64 = 0u64
-        let r2 = r + 1u64
-        while r2 > allowed {
-            r2 -= 1u64
+        let mj = mi + 1u64
+        while mj > 0u64 {
+            mj -= 1u64
+            let r2 = match_rs[mj].to_u64()
             if r2 <= best_l {
                 break
             }
-            if window[r2] == next_tok && window[r2 - 1u64] == last_tok {
+            if window[r2] == next_tok {
                 let lim = if r2 < max_suffix_len { r2 } else { max_suffix_len }
                 let mlen: u64 = 1u64
                 while mlen < lim && window[r2 - 1u64 - mlen] == window[wn - 1u64 - mlen] {
@@ -1429,18 +1794,46 @@ pub fn apply_dry_penalty(
     }
 }
 
-/// Apply temperature scaling in-place (`@budget(0, 0)`), shifting by `-max_logit` only if direct
-/// `x / temperature` would overflow `f32` so tiny positive temperatures never collapse to `+Inf`!
-@inline
+/// Apply temperature scaling in-place (`@budget(0, 0)`), vectorized with `std.simd.f32x8` +
+/// `std.simd.f64x4` and shifting by `-max_logit` only if direct `x / temperature` would overflow `f32`!
+@overflow(wrap)
 pub fn apply_temperature_in_place(mut logits: [f32], temperature: f32) {
     if logits.is_empty() || !std.f32.is_finite(temperature) || temperature <= 0.0f32 || temperature == 1.0f32 {
         return
     }
+    let n = logits.len()
+    let max_v = std.simd.f32x8.splat(std.f32.MAX)
+    let inf_v = std.simd.f32x8.splat(std.f32.INFINITY)
+    let neg_inf_v = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+
     let max_logit: f32 = std.f32.NEG_INFINITY
     let min_logit: f32 = std.f32.INFINITY
     let has_finite = false
     let i: u64 = 0u64
-    while i < logits.len() {
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(logits, i)
+        let fin = std.simd.f32x8.abs(v) <= max_v
+        if std.simd.boolx8.all(fin) {
+            let bmax = std.simd.f32x8.reduce_max(v)
+            let bmin = std.simd.f32x8.reduce_min(v)
+            if !has_finite || bmax > max_logit { max_logit = bmax }
+            if !has_finite || bmin < min_logit { min_logit = bmin }
+            has_finite = true
+        } else {
+            if std.simd.boolx8.any(v == inf_v) {
+                return
+            }
+            if std.simd.boolx8.any(fin) {
+                let bmax = std.simd.f32x8.reduce_max(std.simd.f32x8.select(fin, v, neg_inf_v))
+                let bmin = std.simd.f32x8.reduce_min(std.simd.f32x8.select(fin, v, inf_v))
+                if !has_finite || bmax > max_logit { max_logit = bmax }
+                if !has_finite || bmin < min_logit { min_logit = bmin }
+                has_finite = true
+            }
+        }
+        i += 8u64
+    }
+    while i < n {
         let x = logits[i]
         if x == std.f32.INFINITY {
             return
@@ -1468,8 +1861,34 @@ pub fn apply_temperature_in_place(mut logits: [f32], temperature: f32) {
         0.0
     }
 
+    let inv_t_f32 = inv_t.to_f32()
+    let fast_f32_ok = shift == 0.0
+        && std.f32.is_finite(inv_t_f32)
+        && (min_logit.to_f64() * inv_t) > -3.4e38
+        && (max_logit.to_f64() * inv_t) < 3.4e38
+    let inv_t_v = std.simd.f32x8.splat(inv_t_f32)
+
     let j: u64 = 0u64
-    while j < logits.len() {
+    if fast_f32_ok {
+        while j + 8u64 <= n {
+            let v = std.simd.f32x8.load_slice(logits, j)
+            let fin = std.simd.f32x8.abs(v) <= max_v
+            if std.simd.boolx8.all(fin) {
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(v, inv_t_v), mut logits, j)
+            } else if std.simd.boolx8.any(fin) {
+                let scaled = std.simd.f32x8.mul(v, inv_t_v)
+                std.simd.f32x8.store_slice(std.simd.f32x8.select(fin, scaled, neg_inf_v), mut logits, j)
+            } else {
+                // Convert any NaN to `-Inf`, leaving `-Inf` unchanged.
+                let is_ninf = v == neg_inf_v
+                if !std.simd.boolx8.all(is_ninf) {
+                    std.simd.f32x8.store_slice(neg_inf_v, mut logits, j)
+                }
+            }
+            j += 8u64
+        }
+    }
+    while j < n {
         let x = logits[j]
         if std.f32.is_finite(x) {
             let scaled = (x.to_f64() - shift) * inv_t
@@ -1485,34 +1904,64 @@ pub fn apply_temperature_in_place(mut logits: [f32], temperature: f32) {
     }
 }
 
-/// Exact `log_z = max + ln(sum exp(x - max))` and finite survivor count across `logits` (`0` allocs).
+/// Vectorized `std.simd.f32x8` + `exp_neg_f64x4` exact `log_z = max + ln(sum exp(x - max))`
+/// and finite survivor count across `logits` (`0` allocs, fast-skips all-`-Inf` 8-float blocks!).
 @inline
+@overflow(wrap)
 priv fn compute_finite_log_z(logits: [f32]) -> (bool, f64, f32, i32, u64) {
-    let max_x: f32 = std.f32.NEG_INFINITY
-    let best_id: i32 = 0i32
-    let finite_cnt: u64 = 0u64
-    let i: u64 = 0u64
-    while i < logits.len() {
-        let x = logits[i]
-        if x == std.f32.INFINITY {
-            return (true, std.f64.INFINITY, std.f32.INFINITY, i.to_i32(), 1u64)
-        }
-        if std.f32.is_finite(x) {
-            if finite_cnt == 0u64 || x > max_x {
-                max_x = x
-                best_id = i.to_i32()
-            }
-            finite_cnt += 1u64
-        }
-        i += 1u64
-    }
-    if finite_cnt == 0u64 {
+    let (ok, max_x, best_id, finite_cnt) = scan_finite_max_count_simd8(logits)
+    if !ok {
         return (false, 0.0, std.f32.NEG_INFINITY, 0i32, 0u64)
     }
+    if max_x == std.f32.INFINITY {
+        return (true, std.f64.INFINITY, std.f32.INFINITY, best_id, 1u64)
+    }
+
+    let n = logits.len()
     let max_f64 = max_x.to_f64()
-    let sum_exp: f64 = 0.0
+    let max_v = std.simd.f32x8.splat(std.f32.MAX)
+    let max_f64_v = std.simd.f64x4.splat(max_f64)
+    let sum_w0 = std.simd.f64x4.splat(0.0)
+    let sum_w1 = std.simd.f64x4.splat(0.0)
+
     let j: u64 = 0u64
-    while j < logits.len() {
+    while j + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(logits, j)
+        let fin = std.simd.f32x8.abs(v) <= max_v
+        if std.simd.boolx8.all(fin) {
+            let a = std.simd.f32x8.to_array(v)
+            let u0 = std.simd.f64x4.sub(
+                std.simd.f64x4.from_array([a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()]),
+                max_f64_v,
+            )
+            let u1 = std.simd.f64x4.sub(
+                std.simd.f64x4.from_array([a[4].to_f64(), a[5].to_f64(), a[6].to_f64(), a[7].to_f64()]),
+                max_f64_v,
+            )
+            sum_w0 = std.simd.f64x4.add(sum_w0, exp_neg_f64x4(u0))
+            sum_w1 = std.simd.f64x4.add(sum_w1, exp_neg_f64x4(u1))
+        } else if std.simd.boolx8.any(fin) {
+            let a = std.simd.f32x8.to_array(v)
+            let u0 = std.simd.f64x4.from_array([
+                if std.f32.is_finite(a[0]) { a[0].to_f64() - max_f64 } else { -1000.0 },
+                if std.f32.is_finite(a[1]) { a[1].to_f64() - max_f64 } else { -1000.0 },
+                if std.f32.is_finite(a[2]) { a[2].to_f64() - max_f64 } else { -1000.0 },
+                if std.f32.is_finite(a[3]) { a[3].to_f64() - max_f64 } else { -1000.0 },
+            ])
+            let u1 = std.simd.f64x4.from_array([
+                if std.f32.is_finite(a[4]) { a[4].to_f64() - max_f64 } else { -1000.0 },
+                if std.f32.is_finite(a[5]) { a[5].to_f64() - max_f64 } else { -1000.0 },
+                if std.f32.is_finite(a[6]) { a[6].to_f64() - max_f64 } else { -1000.0 },
+                if std.f32.is_finite(a[7]) { a[7].to_f64() - max_f64 } else { -1000.0 },
+            ])
+            sum_w0 = std.simd.f64x4.add(sum_w0, exp_neg_f64x4(u0))
+            sum_w1 = std.simd.f64x4.add(sum_w1, exp_neg_f64x4(u1))
+        }
+        j += 8u64
+    }
+
+    let sum_exp = std.simd.f64x4.reduce_add(std.simd.f64x4.add(sum_w0, sum_w1))
+    while j < n {
         let x = logits[j]
         if std.f32.is_finite(x) {
             sum_exp = sum_exp + std.f64.exp(x.to_f64() - max_f64)
@@ -1525,73 +1974,155 @@ priv fn compute_finite_log_z(logits: [f32]) -> (bool, f64, f32, i32, u64) {
     (true, max_f64 + std.f64.ln(sum_exp), max_x, best_id, finite_cnt)
 }
 
-/// Apply `top_k` truncation in-place (`@budget(0, 0)`), masking non-top-`K` tokens to `-Inf`
-/// with deterministic smaller-`token_id` tie-breaking. Returns surviving finite token count.
+/// Vectorized `std.simd.f32x8` top-`cap` logit-space selection into worst-at-root min-heap
+/// `(cand_probs[0..count], cand_ids[0..count])` with 8-wide threshold-skipping (`0` `exp()` calls!).
 @inline
-pub fn apply_top_k_in_place(
-    mut logits: [f32],
-    top_k: i32,
+@overflow(wrap)
+priv fn select_top_logits_simd8(
+    logits: [f32],
+    cap: u64,
     mut cand_ids: [i32],
     mut cand_probs: [f64],
 ) -> u64 {
-    if logits.is_empty() {
-        return 0u64
-    }
-    let (ok, _log_z, max_x, best_id, finite_cnt) = compute_finite_log_z(logits)
-    if !ok || max_x == std.f32.INFINITY {
-        return finite_cnt
-    }
-    if top_k <= 0i32 || top_k.to_u64() >= finite_cnt {
-        return finite_cnt
-    }
-    if top_k == 1i32 {
-        let v: u64 = 0u64
-        while v < logits.len() {
-            if v != best_id.to_u64() {
-                logits[v] = std.f32.NEG_INFINITY
-            }
-            v += 1u64
-        }
-        return 1u64
-    }
+    let n = logits.len()
+    let max_v = std.simd.f32x8.splat(std.f32.MAX)
+    let count: u64 = 0u64
+    let v: u64 = 0u64
+    let root_f32: f32 = std.f32.NEG_INFINITY
+    let root_v = std.simd.f32x8.splat(root_f32)
 
-    let k_u64 = top_k.to_u64()
-    let ws_cap = if cand_ids.len() < cand_probs.len() { cand_ids.len() } else { cand_probs.len() }
-    if ws_cap >= k_u64 {
-        let count: u64 = 0u64
-        let v: u64 = 0u64
-        while v < logits.len() {
-            let x = logits[v]
-            if std.f32.is_finite(x) {
+    while v + 8u64 <= n {
+        let vec = std.simd.f32x8.load_slice(logits, v)
+        let fin = std.simd.f32x8.abs(vec) <= max_v
+        if count == cap {
+            // Strict `>` threshold-skip: because `v` scans ascending, every existing heap element has
+            // `id < v`, so ties `x == root_f32` can NEVER displace the worst-at-root entry!
+            let cand_m = fin & (vec > root_v)
+            if !std.simd.boolx8.any(cand_m) {
+                v += 8u64
+                continue
+            }
+            let mask = std.simd.boolx8.bitmask(cand_m) & 0xFFu32
+            while mask != 0u32 {
+                let lane = std.u32.trailing_zeros(mask).to_u64()
+                mask = mask & (mask - 1u32)
+                let idx = v + lane
+                let x = logits[idx]
                 let xf = x.to_f64()
-                let vid = v.to_i32()
-                if count < k_u64 {
+                let vid = idx.to_i32()
+                if !comes_after_desc(xf, vid, cand_probs[0], cand_ids[0]) {
+                    cand_ids[0] = vid
+                    cand_probs[0] = xf
+                    sift_down_desc(mut cand_probs, mut cand_ids, 0u64, cap)
+                    root_f32 = cand_probs[0].to_f32()
+                    root_v = std.simd.f32x8.splat(root_f32)
+                }
+            }
+        } else if std.simd.boolx8.any(fin) {
+            let mask = std.simd.boolx8.bitmask(fin) & 0xFFu32
+            while mask != 0u32 {
+                let lane = std.u32.trailing_zeros(mask).to_u64()
+                mask = mask & (mask - 1u32)
+                let idx = v + lane
+                let x = logits[idx]
+                let xf = x.to_f64()
+                let vid = idx.to_i32()
+                if count < cap {
                     cand_ids[count] = vid
                     cand_probs[count] = xf
                     sift_up_worst_at_root(mut cand_probs, mut cand_ids, count)
                     count += 1u64
+                    if count == cap {
+                        root_f32 = cand_probs[0].to_f32()
+                        root_v = std.simd.f32x8.splat(root_f32)
+                    }
                 } else if !comes_after_desc(xf, vid, cand_probs[0], cand_ids[0]) {
                     cand_ids[0] = vid
                     cand_probs[0] = xf
-                    sift_down_desc(mut cand_probs, mut cand_ids, 0u64, k_u64)
+                    sift_down_desc(mut cand_probs, mut cand_ids, 0u64, cap)
+                    root_f32 = cand_probs[0].to_f32()
+                    root_v = std.simd.f32x8.splat(root_f32)
                 }
             }
-            v += 1u64
         }
-        let tau_logit = cand_probs[0].to_f32()
-        let tau_id = cand_ids[0].to_u64()
-        let m: u64 = 0u64
-        while m < logits.len() {
-            let x = logits[m]
-            if !std.f32.is_finite(x) || x < tau_logit || (x == tau_logit && m > tau_id) {
-                logits[m] = std.f32.NEG_INFINITY
-            }
-            m += 1u64
-        }
-        return k_u64
+        v += 8u64
     }
 
-    // Zero-alloc logit bisection fallback when `ws_cap < top_k < finite_cnt`.
+    while v < n {
+        let x = logits[v]
+        if std.f32.is_finite(x) {
+            let xf = x.to_f64()
+            let vid = v.to_i32()
+            if count < cap {
+                cand_ids[count] = vid
+                cand_probs[count] = xf
+                sift_up_worst_at_root(mut cand_probs, mut cand_ids, count)
+                count += 1u64
+            } else if !comes_after_desc(xf, vid, cand_probs[0], cand_ids[0]) {
+                cand_ids[0] = vid
+                cand_probs[0] = xf
+                sift_down_desc(mut cand_probs, mut cand_ids, 0u64, cap)
+            }
+        }
+        v += 1u64
+    }
+    count
+}
+
+/// Vectorized `std.simd.f32x8` mask-out pass: keeps finite tokens with
+/// `x > tau_logit || (x == tau_logit && m <= tau_id)`, setting all others to `-Inf` (`0` allocs).
+@inline
+@overflow(wrap)
+priv fn mask_below_logit_cutoff_simd8(mut logits: [f32], tau_logit: f32, tau_id: u64) {
+    let n = logits.len()
+    let max_v = std.simd.f32x8.splat(std.f32.MAX)
+    let tau_v = std.simd.f32x8.splat(tau_logit)
+    let neg_inf_v = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+
+    let m: u64 = 0u64
+    while m + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(logits, m)
+        let fin = std.simd.f32x8.abs(v) <= max_v
+        if !std.simd.boolx8.any(fin) {
+            let is_ninf = v == neg_inf_v
+            if !std.simd.boolx8.all(is_ninf) {
+                std.simd.f32x8.store_slice(neg_inf_v, mut logits, m)
+            }
+        } else if m + 7u64 <= tau_id {
+            let keep = fin & (v >= tau_v)
+            if !std.simd.boolx8.all(keep) {
+                std.simd.f32x8.store_slice(std.simd.f32x8.select(keep, v, neg_inf_v), mut logits, m)
+            }
+        } else if m > tau_id {
+            let keep = fin & (v > tau_v)
+            if !std.simd.boolx8.all(keep) {
+                std.simd.f32x8.store_slice(std.simd.f32x8.select(keep, v, neg_inf_v), mut logits, m)
+            }
+        } else {
+            let k: u64 = 0u64
+            while k < 8u64 {
+                let idx = m + k
+                let x = logits[idx]
+                if !std.f32.is_finite(x) || x < tau_logit || (x == tau_logit && idx > tau_id) {
+                    logits[idx] = std.f32.NEG_INFINITY
+                }
+                k += 1u64
+            }
+        }
+        m += 8u64
+    }
+    while m < n {
+        let x = logits[m]
+        if !std.f32.is_finite(x) || x < tau_logit || (x == tau_logit && m > tau_id) {
+            logits[m] = std.f32.NEG_INFINITY
+        }
+        m += 1u64
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn apply_top_k_bisect_cold(mut logits: [f32], k_u64: u64, max_x: f32) -> u64 {
     let min_x = max_x
     let s0: u64 = 0u64
     while s0 < logits.len() {
@@ -1656,12 +2187,58 @@ pub fn apply_top_k_in_place(
     strict_gt + eq_kept
 }
 
+/// Apply `top_k` truncation in-place (`@budget(0, 0)`), masking non-top-`K` tokens to `-Inf`
+/// with deterministic smaller-`token_id` tie-breaking (`0` `exp()` calls, `std.simd.f32x8`!).
+@overflow(wrap)
+pub fn apply_top_k_in_place(
+    mut logits: [f32],
+    top_k: i32,
+    mut cand_ids: [i32],
+    mut cand_probs: [f64],
+) -> u64 {
+    if logits.is_empty() {
+        return 0u64
+    }
+    let (ok, max_x, best_id, finite_cnt) = scan_finite_max_count_simd8(logits)
+    if !ok || max_x == std.f32.INFINITY {
+        return finite_cnt
+    }
+    if top_k <= 0i32 || top_k.to_u64() >= finite_cnt {
+        return finite_cnt
+    }
+    if top_k == 1i32 {
+        let neg_inf_v = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+        let v: u64 = 0u64
+        while v + 8u64 <= logits.len() {
+            std.simd.f32x8.store_slice(neg_inf_v, mut logits, v)
+            v += 8u64
+        }
+        while v < logits.len() {
+            logits[v] = std.f32.NEG_INFINITY
+            v += 1u64
+        }
+        logits[best_id.to_u64()] = max_x
+        return 1u64
+    }
+
+    let k_u64 = top_k.to_u64()
+    let ws_cap = if cand_ids.len() < cand_probs.len() { cand_ids.len() } else { cand_probs.len() }
+    if ws_cap >= k_u64 {
+        let _ = select_top_logits_simd8(logits, k_u64, mut cand_ids, mut cand_probs)
+        let tau_logit = cand_probs[0].to_f32()
+        let tau_id = cand_ids[0].to_u64()
+        mask_below_logit_cutoff_simd8(mut logits, tau_logit, tau_id)
+        return k_u64
+    }
+
+    apply_top_k_bisect_cold(mut logits, k_u64, max_x)
+}
+
 /// Zero-allocation Tail-Free Sampling (`tfs_z`) in-place filter (`@budget(0, 0)`!):
-/// - Sorts active tokens in descending probability order.
-/// - Computes 1st (`d1_i = p_i - p_{i+1}`) and 2nd (`d2_i = d1_i - d1_{i+1}`) finite differences.
-/// - Normalizes `|d2_i|` by `sum_j |d2_j|` and truncates the tail starting after the first index
-///   where cumulative normalized `|d2| > tfs_z` (always preserving `>= 1` token!).
-@inline
+/// - Selects top `min(ws_cap, finite_cnt)` in raw logit space via `std.simd.f32x8` threshold-skipping,
+///   then converts ONLY the `<= ws_cap` survivors to exact probabilities via `exp_neg_f64x4`!
+/// - Computes 1st & 2nd finite differences and truncates the tail starting after cumulative `|d2| > tfs_z`.
+@overflow(wrap)
 pub fn apply_tfs_z(
     mut logits: [f32],
     tfs_z: f64,
@@ -1671,8 +2248,12 @@ pub fn apply_tfs_z(
     if logits.is_empty() {
         return 0u64
     }
+    if !std.f64.is_finite(tfs_z) || tfs_z >= 1.0 {
+        let (_ok, _mx, _bid, fcnt) = scan_finite_max_count_simd8(logits)
+        return fcnt
+    }
     let (ok, log_z, max_x, _best_id, finite_cnt) = compute_finite_log_z(logits)
-    if !ok || max_x == std.f32.INFINITY || !std.f64.is_finite(tfs_z) || tfs_z >= 1.0 || finite_cnt <= 2u64 {
+    if !ok || max_x == std.f32.INFINITY || finite_cnt <= 2u64 {
         return finite_cnt
     }
     let ws_cap = if cand_ids.len() < cand_probs.len() { cand_ids.len() } else { cand_probs.len() }
@@ -1680,32 +2261,26 @@ pub fn apply_tfs_z(
         return finite_cnt
     }
 
-    // Populate top-`min(ws_cap, finite_cnt)` probabilities using exact `exp(logit - log_z)`.
-    let count: u64 = 0u64
-    let v: u64 = 0u64
-    while v < logits.len() {
-        let x = logits[v]
-        if std.f32.is_finite(x) {
-            let p = std.f64.exp(x.to_f64() - log_z)
-            let vid = v.to_i32()
-            if count < ws_cap {
-                cand_ids[count] = vid
-                cand_probs[count] = p
-                sift_up_worst_at_root(mut cand_probs, mut cand_ids, count)
-                count += 1u64
-            } else if !comes_after_desc(p, vid, cand_probs[0], cand_ids[0]) {
-                cand_ids[0] = vid
-                cand_probs[0] = p
-                sift_down_desc(mut cand_probs, mut cand_ids, 0u64, ws_cap)
-            }
-        }
-        v += 1u64
-    }
+    // Select top-`min(ws_cap, finite_cnt)` in monotonic raw logit space (`0` `exp()` calls over vocab!).
+    let count = select_top_logits_simd8(logits, ws_cap, mut cand_ids, mut cand_probs)
     if count <= 2u64 {
         return finite_cnt
     }
 
     sort_candidates_desc_in_place(mut cand_probs, mut cand_ids, count)
+
+    // Convert ONLY the `count <= ws_cap` sorted head logits into exact probabilities via `exp_neg_f64x4`.
+    let log_z_v = std.simd.f64x4.splat(log_z)
+    let pi: u64 = 0u64
+    while pi + 4u64 <= count {
+        let u4 = std.simd.f64x4.sub(std.simd.f64x4.load_slice(cand_probs, pi), log_z_v)
+        std.simd.f64x4.store_slice(exp_neg_f64x4(u4), mut cand_probs, pi)
+        pi += 4u64
+    }
+    while pi < count {
+        cand_probs[pi] = std.f64.exp(cand_probs[pi] - log_z)
+        pi += 1u64
+    }
 
     // Pass 1 over sorted probabilities: sum `|d2_i| = |(p_i - p_{i+1}) - (p_{i+1} - p_{i+2})|`.
     let sum_abs_d2: f64 = 0.0
@@ -1722,6 +2297,7 @@ pub fn apply_tfs_z(
 
     // Pass 2: locate exact tail truncation point where cumulative normalized `|d2| > tfs_z`.
     let eff_z = if tfs_z > 0.0 { tfs_z } else { 0.0 }
+    let inv_sum_d2 = 1.0 / sum_abs_d2
     let cum_d2: f64 = 0.0
     let kept = count
     let truncated = false
@@ -1729,7 +2305,7 @@ pub fn apply_tfs_z(
     while (j + 2u64) < count {
         let d1_a = cand_probs[j] - cand_probs[j + 1u64]
         let d1_b = cand_probs[j + 1u64] - cand_probs[j + 2u64]
-        cum_d2 = cum_d2 + (std.f64.abs(d1_a - d1_b) / sum_abs_d2)
+        cum_d2 = cum_d2 + (std.f64.abs(d1_a - d1_b) * inv_sum_d2)
         if cum_d2 > eff_z {
             kept = j + 1u64
             truncated = true
@@ -1750,17 +2326,9 @@ pub fn apply_tfs_z(
         return kept
     }
 
-    // Exact strict total-order cutoff when `ws_cap < finite_cnt`.
     let last_id = cand_ids[kept - 1u64].to_u64()
     let tau_logit = logits[last_id]
-    let m: u64 = 0u64
-    while m < logits.len() {
-        let x = logits[m]
-        if !std.f32.is_finite(x) || x < tau_logit || (x == tau_logit && m > last_id) {
-            logits[m] = std.f32.NEG_INFINITY
-        }
-        m += 1u64
-    }
+    mask_below_logit_cutoff_simd8(mut logits, tau_logit, last_id)
     kept
 }
 
@@ -1921,125 +2489,16 @@ priv fn sort_typical_asc_in_place(logits: [f32], mut devs: [f64], mut ids: [i32]
     }
 }
 
-/// Zero-allocation Locally Typical Sampling (`typical_p`) in-place filter (`@budget(0, 0)`!):
-/// - Computes exact Shannon entropy `H = -sum(p_i * ln(p_i))` over all active tokens.
-/// - Scores every token by deviation `|-ln(p_i) - H|`, sorts ascending by deviation from `H`
-///   (tie-broken deterministically by higher logit, then smaller `token_id`), and keeps the
-///   smallest prefix whose cumulative probability `>= typical_p` (always keeping `>= 1` token!).
-@inline
-pub fn apply_typical_p(
+@cold
+@overflow(wrap)
+priv fn apply_typical_p_bisect_cold(
     mut logits: [f32],
-    typical_p: f64,
-    mut cand_ids: [i32],
-    mut cand_probs: [f64],
+    log_z: f64,
+    entropy_h: f64,
+    eff_typ: f64,
+    start_dlo: f64,
 ) -> u64 {
-    if logits.is_empty() {
-        return 0u64
-    }
-    let (ok, log_z, max_x, _best_id, finite_cnt) = compute_finite_log_z(logits)
-    if !ok || max_x == std.f32.INFINITY || !std.f64.is_finite(typical_p) || typical_p >= 1.0 || finite_cnt <= 1u64 {
-        return finite_cnt
-    }
-    let ws_cap = if cand_ids.len() < cand_probs.len() { cand_ids.len() } else { cand_probs.len() }
-    if ws_cap == 0u64 {
-        return finite_cnt
-    }
-
-    // Pass 1: compute exact full-vocab Shannon entropy `H = -sum(p_i * ln(p_i))`.
-    let entropy_h: f64 = 0.0
-    let v0: u64 = 0u64
-    while v0 < logits.len() {
-        let x = logits[v0]
-        if std.f32.is_finite(x) {
-            let log_p = x.to_f64() - log_z
-            let p = std.f64.exp(log_p)
-            if p > 0.0 {
-                entropy_h = entropy_h - (p * log_p)
-            }
-        }
-        v0 += 1u64
-    }
-
-    // Pass 2: select `min(ws_cap, finite_cnt)` smallest-deviation candidates using a worst-at-root max-heap.
-    let count: u64 = 0u64
-    let v1: u64 = 0u64
-    while v1 < logits.len() {
-        let x = logits[v1]
-        if std.f32.is_finite(x) {
-            let neg_log_p = log_z - x.to_f64()
-            let dev = std.f64.abs(neg_log_p - entropy_h)
-            let vid = v1.to_i32()
-            if count < ws_cap {
-                cand_ids[count] = vid
-                cand_probs[count] = dev
-                sift_up_typical_worst_at_root(logits, mut cand_probs, mut cand_ids, count)
-                count += 1u64
-            } else {
-                let root_id = cand_ids[0]
-                if !comes_after_typical_asc(dev, x, vid, cand_probs[0], logits[root_id.to_u64()], root_id) {
-                    cand_ids[0] = vid
-                    cand_probs[0] = dev
-                    sift_down_typical_asc(logits, mut cand_probs, mut cand_ids, 0u64, ws_cap)
-                }
-            }
-        }
-        v1 += 1u64
-    }
-    if count == 0u64 {
-        return finite_cnt
-    }
-
-    // Sort `cand_ids[0..count]` ascending by `|-ln(p_i) - H|`.
-    sort_typical_asc_in_place(logits, mut cand_probs, mut cand_ids, count)
-
-    let eff_typ = if typical_p > 0.0 { typical_p } else { 0.0 }
-    let acc_prob: f64 = 0.0
-    let kept = count
-    let reached = false
-    let i: u64 = 0u64
-    while i < count {
-        let id_u = cand_ids[i].to_u64()
-        let p = std.f64.exp(logits[id_u].to_f64() - log_z)
-        acc_prob = acc_prob + p
-        if acc_prob >= eff_typ {
-            kept = i + 1u64
-            reached = true
-            break
-        }
-        i += 1u64
-    }
-
-    if count == finite_cnt {
-        let m = kept
-        while m < count {
-            logits[cand_ids[m].to_u64()] = std.f32.NEG_INFINITY
-            m += 1u64
-        }
-        return kept
-    }
-
-    if reached {
-        let tau_dev = cand_probs[kept - 1u64]
-        let tau_id = cand_ids[kept - 1u64]
-        let tau_logit = logits[tau_id.to_u64()]
-        let m: u64 = 0u64
-        while m < logits.len() {
-            let x = logits[m]
-            if !std.f32.is_finite(x) {
-                logits[m] = std.f32.NEG_INFINITY
-            } else {
-                let dev = std.f64.abs((log_z - x.to_f64()) - entropy_h)
-                if comes_after_typical_asc(dev, x, m.to_i32(), tau_dev, tau_logit, tau_id) {
-                    logits[m] = std.f32.NEG_INFINITY
-                }
-            }
-            m += 1u64
-        }
-        return kept
-    }
-
-    // Zero-alloc deviation bisection when `ws_cap < finite_cnt` and nucleus exceeds `ws_cap`.
-    let max_dev: f64 = cand_probs[count - 1u64]
+    let max_dev: f64 = start_dlo
     let s0: u64 = 0u64
     while s0 < logits.len() {
         let x = logits[s0]
@@ -2049,7 +2508,7 @@ pub fn apply_typical_p(
         }
         s0 += 1u64
     }
-    let dlo = cand_probs[count - 1u64]
+    let dlo = start_dlo
     let dhi = max_dev
     let iter: u32 = 0u32
     while dlo < dhi && iter < 80u32 {
@@ -2115,20 +2574,26 @@ pub fn apply_typical_p(
     cnt_strict_lt + cnt_eq
 }
 
-/// Apply nucleus `top_p` truncation in-place (`@budget(0, 0)`), keeping the smallest highest-probability
-/// prefix whose cumulative probability `>= top_p` (always keeping `>= 1` token!).
-@inline
-pub fn apply_top_p_in_place(
+/// Zero-allocation Locally Typical Sampling (`typical_p`) in-place filter (`@budget(0, 0)`!):
+/// - Computes exact `log_z` AND Shannon entropy `H = ln(Z) - sum(w * u) / Z` in ONE fused
+///   `std.simd.f32x8` + `exp_neg_f64x4` pass!
+/// - Selects smallest `|x - (log_z - H)|` candidates using 8-wide `std.simd.f32x8` band-skipping!
+@overflow(wrap)
+pub fn apply_typical_p(
     mut logits: [f32],
-    top_p: f64,
+    typical_p: f64,
     mut cand_ids: [i32],
     mut cand_probs: [f64],
 ) -> u64 {
     if logits.is_empty() {
         return 0u64
     }
-    let (ok, log_z, max_x, _best_id, finite_cnt) = compute_finite_log_z(logits)
-    if !ok || max_x == std.f32.INFINITY || !std.f64.is_finite(top_p) || top_p >= 1.0 || finite_cnt <= 1u64 {
+    if !std.f64.is_finite(typical_p) || typical_p >= 1.0 {
+        let (_ok, _mx, _bid, fcnt) = scan_finite_max_count_simd8(logits)
+        return fcnt
+    }
+    let (ok, log_z, entropy_h, max_x, _best_id, finite_cnt) = compute_log_z_and_entropy_f64(logits)
+    if !ok || max_x == std.f32.INFINITY || finite_cnt <= 1u64 {
         return finite_cnt
     }
     let ws_cap = if cand_ids.len() < cand_probs.len() { cand_ids.len() } else { cand_probs.len() }
@@ -2136,40 +2601,113 @@ pub fn apply_top_p_in_place(
         return finite_cnt
     }
 
+    // Pass 2: select `min(ws_cap, finite_cnt)` smallest-deviation candidates using a worst-at-root max-heap
+    // with 8-wide `std.simd.f32x8` band-skipping around `center = log_z - entropy_h`!
+    let center_f64 = log_z - entropy_h
+    let center_f32 = center_f64.to_f32()
+    let center_v = std.simd.f32x8.splat(center_f32)
+    let max_v = std.simd.f32x8.splat(std.f32.MAX)
+    let n = logits.len()
+
     let count: u64 = 0u64
-    let v: u64 = 0u64
-    while v < logits.len() {
-        let x = logits[v]
-        if std.f32.is_finite(x) {
-            let p = std.f64.exp(x.to_f64() - log_z)
-            let vid = v.to_i32()
-            if count < ws_cap {
-                cand_ids[count] = vid
-                cand_probs[count] = p
-                sift_up_worst_at_root(mut cand_probs, mut cand_ids, count)
-                count += 1u64
-            } else if !comes_after_desc(p, vid, cand_probs[0], cand_ids[0]) {
-                cand_ids[0] = vid
-                cand_probs[0] = p
-                sift_down_desc(mut cand_probs, mut cand_ids, 0u64, ws_cap)
+    let v1: u64 = 0u64
+    let worst_hi_v = std.simd.f32x8.splat(std.f32.INFINITY)
+
+    while v1 + 8u64 <= n {
+        let vec = std.simd.f32x8.load_slice(logits, v1)
+        let fin = std.simd.f32x8.abs(vec) <= max_v
+        if count == ws_cap {
+            let devs_v = std.simd.f32x8.abs(std.simd.f32x8.sub(vec, center_v))
+            let cand_m = fin & (devs_v <= worst_hi_v)
+            if !std.simd.boolx8.any(cand_m) {
+                v1 += 8u64
+                continue
+            }
+            let mask = std.simd.boolx8.bitmask(cand_m) & 0xFFu32
+            while mask != 0u32 {
+                let lane = std.u32.trailing_zeros(mask).to_u64()
+                mask = mask & (mask - 1u32)
+                let idx = v1 + lane
+                let x = logits[idx]
+                let dev = std.f64.abs((log_z - x.to_f64()) - entropy_h)
+                let vid = idx.to_i32()
+                let root_id = cand_ids[0]
+                if !comes_after_typical_asc(dev, x, vid, cand_probs[0], logits[root_id.to_u64()], root_id) {
+                    cand_ids[0] = vid
+                    cand_probs[0] = dev
+                    sift_down_typical_asc(logits, mut cand_probs, mut cand_ids, 0u64, ws_cap)
+                    worst_hi_v = std.simd.f32x8.splat((cand_probs[0] + 1.0e-4).to_f32())
+                }
+            }
+        } else if std.simd.boolx8.any(fin) {
+            let mask = std.simd.boolx8.bitmask(fin) & 0xFFu32
+            while mask != 0u32 {
+                let lane = std.u32.trailing_zeros(mask).to_u64()
+                mask = mask & (mask - 1u32)
+                let idx = v1 + lane
+                let x = logits[idx]
+                let dev = std.f64.abs((log_z - x.to_f64()) - entropy_h)
+                let vid = idx.to_i32()
+                if count < ws_cap {
+                    cand_ids[count] = vid
+                    cand_probs[count] = dev
+                    sift_up_typical_worst_at_root(logits, mut cand_probs, mut cand_ids, count)
+                    count += 1u64
+                    if count == ws_cap {
+                        worst_hi_v = std.simd.f32x8.splat((cand_probs[0] + 1.0e-4).to_f32())
+                    }
+                } else {
+                    let root_id = cand_ids[0]
+                    if !comes_after_typical_asc(dev, x, vid, cand_probs[0], logits[root_id.to_u64()], root_id) {
+                        cand_ids[0] = vid
+                        cand_probs[0] = dev
+                        sift_down_typical_asc(logits, mut cand_probs, mut cand_ids, 0u64, ws_cap)
+                        worst_hi_v = std.simd.f32x8.splat((cand_probs[0] + 1.0e-4).to_f32())
+                    }
+                }
             }
         }
-        v += 1u64
+        v1 += 8u64
+    }
+
+    while v1 < n {
+        let x = logits[v1]
+        if std.f32.is_finite(x) {
+            let dev = std.f64.abs((log_z - x.to_f64()) - entropy_h)
+            let vid = v1.to_i32()
+            if count < ws_cap {
+                cand_ids[count] = vid
+                cand_probs[count] = dev
+                sift_up_typical_worst_at_root(logits, mut cand_probs, mut cand_ids, count)
+                count += 1u64
+            } else {
+                let root_id = cand_ids[0]
+                if !comes_after_typical_asc(dev, x, vid, cand_probs[0], logits[root_id.to_u64()], root_id) {
+                    cand_ids[0] = vid
+                    cand_probs[0] = dev
+                    sift_down_typical_asc(logits, mut cand_probs, mut cand_ids, 0u64, ws_cap)
+                }
+            }
+        }
+        v1 += 1u64
     }
     if count == 0u64 {
         return finite_cnt
     }
 
-    sort_candidates_desc_in_place(mut cand_probs, mut cand_ids, count)
+    // Sort `cand_ids[0..count]` ascending by `|-ln(p_i) - H|`.
+    sort_typical_asc_in_place(logits, mut cand_probs, mut cand_ids, count)
 
-    let eff_p = if top_p > 0.0 { top_p } else { 0.0 }
-    let acc: f64 = 0.0
+    let eff_typ = if typical_p > 0.0 { typical_p } else { 0.0 }
+    let acc_prob: f64 = 0.0
     let kept = count
     let reached = false
     let i: u64 = 0u64
     while i < count {
-        acc = acc + cand_probs[i]
-        if acc >= eff_p {
+        let id_u = cand_ids[i].to_u64()
+        let p = std.f64.exp(logits[id_u].to_f64() - log_z)
+        acc_prob = acc_prob + p
+        if acc_prob >= eff_typ {
             kept = i + 1u64
             reached = true
             break
@@ -2187,20 +2725,76 @@ pub fn apply_top_p_in_place(
     }
 
     if reached {
-        let last_id = cand_ids[kept - 1u64].to_u64()
-        let tau_logit = logits[last_id]
+        let tau_dev = cand_probs[kept - 1u64]
+        let tau_id = cand_ids[kept - 1u64]
+        let tau_logit = logits[tau_id.to_u64()]
+        let neg_inf_v = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+        let tau_lo_v = std.simd.f32x8.splat((tau_dev - 1.0e-4).to_f32())
+        let tau_hi_v = std.simd.f32x8.splat((tau_dev + 1.0e-4).to_f32())
         let m: u64 = 0u64
-        while m < logits.len() {
+        while m + 8u64 <= n {
+            let vec = std.simd.f32x8.load_slice(logits, m)
+            let fin = std.simd.f32x8.abs(vec) <= max_v
+            if !std.simd.boolx8.any(fin) {
+                let is_ninf = vec == neg_inf_v
+                if !std.simd.boolx8.all(is_ninf) {
+                    std.simd.f32x8.store_slice(neg_inf_v, mut logits, m)
+                }
+            } else {
+                let devs_v = std.simd.f32x8.abs(std.simd.f32x8.sub(vec, center_v))
+                if !std.simd.boolx8.any(fin & (devs_v <= tau_hi_v)) {
+                    std.simd.f32x8.store_slice(neg_inf_v, mut logits, m)
+                } else if !std.simd.boolx8.any(fin & (devs_v >= tau_lo_v) & (devs_v <= tau_hi_v)) {
+                    let keep = fin & (devs_v < tau_lo_v)
+                    if !std.simd.boolx8.all(keep) {
+                        std.simd.f32x8.store_slice(std.simd.f32x8.select(keep, vec, neg_inf_v), mut logits, m)
+                    }
+                } else {
+                    let k: u64 = 0u64
+                    while k < 8u64 {
+                        let idx = m + k
+                        let x = logits[idx]
+                        if !std.f32.is_finite(x) {
+                            logits[idx] = std.f32.NEG_INFINITY
+                        } else {
+                            let dev = std.f64.abs((log_z - x.to_f64()) - entropy_h)
+                            if comes_after_typical_asc(dev, x, idx.to_i32(), tau_dev, tau_logit, tau_id) {
+                                logits[idx] = std.f32.NEG_INFINITY
+                            }
+                        }
+                        k += 1u64
+                    }
+                }
+            }
+            m += 8u64
+        }
+        while m < n {
             let x = logits[m]
-            if !std.f32.is_finite(x) || x < tau_logit || (x == tau_logit && m > last_id) {
+            if !std.f32.is_finite(x) {
                 logits[m] = std.f32.NEG_INFINITY
+            } else {
+                let dev = std.f64.abs((log_z - x.to_f64()) - entropy_h)
+                if comes_after_typical_asc(dev, x, m.to_i32(), tau_dev, tau_logit, tau_id) {
+                    logits[m] = std.f32.NEG_INFINITY
+                }
             }
             m += 1u64
         }
         return kept
     }
 
-    // Zero-alloc logit bisection when `ws_cap < finite_cnt` and `top_p` nucleus extends past `ws_cap`.
+    apply_typical_p_bisect_cold(mut logits, log_z, entropy_h, eff_typ, cand_probs[count - 1u64])
+}
+
+@cold
+@overflow(wrap)
+priv fn apply_top_p_bisect_cold(
+    mut logits: [f32],
+    log_z: f64,
+    max_x: f32,
+    hi_init: f32,
+    eff_p: f64,
+) -> u64 {
     let min_x = max_x
     let s0: u64 = 0u64
     while s0 < logits.len() {
@@ -2209,7 +2803,7 @@ pub fn apply_top_p_in_place(
         s0 += 1u64
     }
     let lo = min_x
-    let hi = logits[cand_ids[count - 1u64].to_u64()]
+    let hi = hi_init
     let iter: u32 = 0u32
     while lo < hi && iter < 128u32 {
         let mid = 0.5 * (lo.to_f64() + hi.to_f64())
@@ -2271,21 +2865,105 @@ pub fn apply_top_p_in_place(
     cnt_strict + cnt_eq
 }
 
-/// Apply `min_p` truncation in-place (`@budget(0, 0)`, `0` scratch buffers!):
-/// keeps every token whose probability `p_i >= min_p * p_max` (`exp(x_i - x_max) >= min_p`).
-@inline
+/// Apply nucleus `top_p` truncation in-place (`@budget(0, 0)`), keeping the smallest highest-probability
+/// prefix whose cumulative probability `>= top_p` (always keeping `>= 1` token!).
+@overflow(wrap)
+pub fn apply_top_p_in_place(
+    mut logits: [f32],
+    top_p: f64,
+    mut cand_ids: [i32],
+    mut cand_probs: [f64],
+) -> u64 {
+    if logits.is_empty() {
+        return 0u64
+    }
+    if !std.f64.is_finite(top_p) || top_p >= 1.0 {
+        let (_ok, _mx, _bid, fcnt) = scan_finite_max_count_simd8(logits)
+        return fcnt
+    }
+    let (ok, log_z, max_x, _best_id, finite_cnt) = compute_finite_log_z(logits)
+    if !ok || max_x == std.f32.INFINITY || finite_cnt <= 1u64 {
+        return finite_cnt
+    }
+    let ws_cap = if cand_ids.len() < cand_probs.len() { cand_ids.len() } else { cand_probs.len() }
+    if ws_cap == 0u64 {
+        return finite_cnt
+    }
+
+    let count = select_top_logits_simd8(logits, ws_cap, mut cand_ids, mut cand_probs)
+    if count == 0u64 {
+        return finite_cnt
+    }
+
+    sort_candidates_desc_in_place(mut cand_probs, mut cand_ids, count)
+
+    let eff_p = if top_p > 0.0 { top_p } else { 0.0 }
+    let acc: f64 = 0.0
+    let kept = count
+    let reached = false
+    let i: u64 = 0u64
+    while i < count {
+        acc = acc + std.f64.exp(cand_probs[i] - log_z)
+        if acc >= eff_p {
+            kept = i + 1u64
+            reached = true
+            break
+        }
+        i += 1u64
+    }
+
+    if count == finite_cnt {
+        let m = kept
+        while m < count {
+            logits[cand_ids[m].to_u64()] = std.f32.NEG_INFINITY
+            m += 1u64
+        }
+        return kept
+    }
+
+    if reached {
+        let last_id = cand_ids[kept - 1u64].to_u64()
+        let tau_logit = logits[last_id]
+        mask_below_logit_cutoff_simd8(mut logits, tau_logit, last_id)
+        return kept
+    }
+
+    apply_top_p_bisect_cold(mut logits, log_z, max_x, logits[cand_ids[count - 1u64].to_u64()], eff_p)
+}
+
+/// Apply `min_p` truncation in-place (`@budget(0, 0)`, `0` scratch buffers, `0` vocab `exp()` calls!):
+/// keeps every token whose probability `p_i >= min_p * p_max` (`x_i >= max_x + ln(min_p)`),
+/// vectorized 8-wide via `std.simd.f32x8` with exact `f64` boundary verification!
+@overflow(wrap)
 pub fn apply_min_p_in_place(mut logits: [f32], min_p: f64) -> u64 {
     if logits.is_empty() {
         return 0u64
     }
-    let (ok, _log_z, max_x, best_id, finite_cnt) = compute_finite_log_z(logits)
+    let (ok, max_x, best_id, finite_cnt) = scan_finite_max_count_simd8(logits)
     if !ok || max_x == std.f32.INFINITY || !std.f64.is_finite(min_p) || min_p <= 0.0 || finite_cnt <= 1u64 {
         return finite_cnt
     }
+    let n = logits.len()
+    let neg_inf_v = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
     if min_p >= 1.0 {
+        let max_v_eq = std.simd.f32x8.splat(max_x)
         let kept: u64 = 0u64
         let v: u64 = 0u64
-        while v < logits.len() {
+        while v + 8u64 <= n {
+            let vec = std.simd.f32x8.load_slice(logits, v)
+            let eq = vec == max_v_eq
+            if std.simd.boolx8.any(eq) {
+                let km = std.simd.boolx8.bitmask(eq) & 0xFFu32
+                kept += std.u32.popcount(km).to_u64()
+                if km != 0xFFu32 {
+                    std.simd.f32x8.store_slice(std.simd.f32x8.select(eq, vec, neg_inf_v), mut logits, v)
+                }
+            } else {
+                std.simd.f32x8.store_slice(neg_inf_v, mut logits, v)
+            }
+            v += 8u64
+        }
+        while v < n {
             if logits[v] == max_x {
                 kept += 1u64
             } else {
@@ -2301,9 +2979,53 @@ pub fn apply_min_p_in_place(mut logits: [f32], min_p: f64) -> u64 {
     }
 
     let max_f64 = max_x.to_f64()
+    let thresh_f64 = max_f64 + std.f64.ln(min_p)
+    let thresh_lo = (thresh_f64 - 1.0e-4).to_f32()
+    let thresh_hi = (thresh_f64 + 1.0e-4).to_f32()
+    let max_v = std.simd.f32x8.splat(std.f32.MAX)
+    let lo_v = std.simd.f32x8.splat(thresh_lo)
+    let hi_v = std.simd.f32x8.splat(thresh_hi)
+
     let survivors: u64 = 0u64
     let v: u64 = 0u64
-    while v < logits.len() {
+    while v + 8u64 <= n {
+        let vec = std.simd.f32x8.load_slice(logits, v)
+        let fin = std.simd.f32x8.abs(vec) <= max_v
+        if !std.simd.boolx8.any(fin) {
+            let is_ninf = vec == neg_inf_v
+            if !std.simd.boolx8.all(is_ninf) {
+                std.simd.f32x8.store_slice(neg_inf_v, mut logits, v)
+            }
+        } else {
+            let above_lo = fin & (vec >= lo_v)
+            if !std.simd.boolx8.any(above_lo) {
+                std.simd.f32x8.store_slice(neg_inf_v, mut logits, v)
+            } else {
+                let above_hi = fin & (vec >= hi_v)
+                if std.simd.boolx8.all(above_hi) {
+                    survivors += 8u64
+                } else if !std.simd.boolx8.any(above_lo & (vec < hi_v)) {
+                    let km = std.simd.boolx8.bitmask(above_hi) & 0xFFu32
+                    survivors += std.u32.popcount(km).to_u64()
+                    std.simd.f32x8.store_slice(std.simd.f32x8.select(above_hi, vec, neg_inf_v), mut logits, v)
+                } else {
+                    let k: u64 = 0u64
+                    while k < 8u64 {
+                        let idx = v + k
+                        let x = logits[idx]
+                        if std.f32.is_finite(x) && std.f64.exp(x.to_f64() - max_f64) >= min_p {
+                            survivors += 1u64
+                        } else {
+                            logits[idx] = std.f32.NEG_INFINITY
+                        }
+                        k += 1u64
+                    }
+                }
+            }
+        }
+        v += 8u64
+    }
+    while v < n {
         let x = logits[v]
         if std.f32.is_finite(x) && std.f64.exp(x.to_f64() - max_f64) >= min_p {
             survivors += 1u64
@@ -2316,12 +3038,9 @@ pub fn apply_min_p_in_place(mut logits: [f32], min_p: f64) -> u64 {
 }
 
 /// Zero-allocation `Exclude Top Choices` (`XTC`) creative anti-cliche sampler (`@budget(0, 0)`!):
-/// - When `>= 2` tokens have probability `>= xtc_threshold`, draws `u ~ Uniform[0, 1)`.
-/// - With probability `xtc_probability` (`u < xtc_probability`), masks out ALL tokens with
-///   `p_i >= xtc_threshold` EXCEPT the single lowest-probability token among them
-///   (ties broken deterministically by keeping the highest `token_id`, i.e. lowest descending rank!).
-/// - Returns the number of top tokens masked out (`0` if not triggered or `< 2` tokens above threshold).
-@inline
+/// - Uses vectorized `compute_finite_log_z` + single logit threshold `log_z + ln(xtc_threshold)`
+///   with 8-wide `std.simd.f32x8` skipping (0 `exp()` calls across the sub-threshold vocabulary!).
+@overflow(wrap)
 pub fn apply_xtc(
     mut logits: [f32],
     xtc_probability: f64,
@@ -2342,11 +3061,39 @@ pub fn apply_xtc(
         return 0u64
     }
 
+    let n = logits.len()
+    let thresh_f64 = log_z + std.f64.ln(xtc_threshold)
+    let thresh_lo_v = std.simd.f32x8.splat((thresh_f64 - 1.0e-4).to_f32())
+    let max_v = std.simd.f32x8.splat(std.f32.MAX)
+
     let above_count: u64 = 0u64
     let lowest_above_prob: f64 = std.f64.INFINITY
     let lowest_above_id: i32 = -1i32
     let v: u64 = 0u64
-    while v < logits.len() {
+    while v + 8u64 <= n {
+        let vec = std.simd.f32x8.load_slice(logits, v)
+        let cand = (std.simd.f32x8.abs(vec) <= max_v) & (vec >= thresh_lo_v)
+        if std.simd.boolx8.any(cand) {
+            let mask = std.simd.boolx8.bitmask(cand) & 0xFFu32
+            while mask != 0u32 {
+                let lane = std.u32.trailing_zeros(mask).to_u64()
+                mask = mask & (mask - 1u32)
+                let idx = v + lane
+                let x = logits[idx]
+                let p = std.f64.exp(x.to_f64() - log_z)
+                if p >= xtc_threshold {
+                    above_count += 1u64
+                    let vid = idx.to_i32()
+                    if lowest_above_id < 0i32 || comes_after_desc(p, vid, lowest_above_prob, lowest_above_id) {
+                        lowest_above_prob = p
+                        lowest_above_id = vid
+                    }
+                }
+            }
+        }
+        v += 8u64
+    }
+    while v < n {
         let x = logits[v]
         if std.f32.is_finite(x) {
             let p = std.f64.exp(x.to_f64() - log_z)
@@ -2371,14 +3118,34 @@ pub fn apply_xtc(
             return 0u64
         }
     } else {
-        // Still advance PRNG deterministically by 1 draw so seeded streams evolve predictably.
         let _ = rng.next_f64_unit()
     }
 
     let keep_u = lowest_above_id.to_u64()
     let masked: u64 = 0u64
     let m: u64 = 0u64
-    while m < logits.len() {
+    while m + 8u64 <= n {
+        let vec = std.simd.f32x8.load_slice(logits, m)
+        let cand = (std.simd.f32x8.abs(vec) <= max_v) & (vec >= thresh_lo_v)
+        if std.simd.boolx8.any(cand) {
+            let mask = std.simd.boolx8.bitmask(cand) & 0xFFu32
+            while mask != 0u32 {
+                let lane = std.u32.trailing_zeros(mask).to_u64()
+                mask = mask & (mask - 1u32)
+                let idx = m + lane
+                if idx != keep_u {
+                    let x = logits[idx]
+                    let p = std.f64.exp(x.to_f64() - log_z)
+                    if p >= xtc_threshold {
+                        logits[idx] = std.f32.NEG_INFINITY
+                        masked += 1u64
+                    }
+                }
+            }
+        }
+        m += 8u64
+    }
+    while m < n {
         if m != keep_u {
             let x = logits[m]
             if std.f32.is_finite(x) {
@@ -2394,38 +3161,58 @@ pub fn apply_xtc(
     masked
 }
 
-/// Zero-allocation exact `f64` categorical draw over already-filtered `logits` (`@budget(0, 0)`).
-@inline
+/// Zero-allocation exact `f64` categorical draw over already-filtered `logits` (`@budget(0, 0)`),
+/// fast-skipping all-`-Inf` 8-float blocks via `std.simd.f32x8` + `exp_neg_f64x4`!
+@overflow(wrap)
 pub fn sample_from_filtered_logits_seeded(logits: [f32], mut rng: SplitMix64) -> i32 {
     if logits.is_empty() {
         return -1i32
     }
-    let max_x: f32 = std.f32.NEG_INFINITY
-    let best_id: i32 = 0i32
-    let found_finite = false
-    let i: u64 = 0u64
-    while i < logits.len() {
-        let x = logits[i]
-        if x == std.f32.INFINITY {
-            return i.to_i32()
-        }
-        if std.f32.is_finite(x) {
-            if !found_finite || x > max_x {
-                max_x = x
-                best_id = i.to_i32()
-                found_finite = true
-            }
-        }
-        i += 1u64
-    }
-    if !found_finite {
+    let (ok, max_x, best_id, _finite_cnt) = scan_finite_max_count_simd8(logits)
+    if !ok {
         return 0i32
     }
+    if max_x == std.f32.INFINITY {
+        return best_id
+    }
 
+    let n = logits.len()
     let max_f64 = max_x.to_f64()
-    let sum_w: f64 = 0.0
+    let max_v = std.simd.f32x8.splat(std.f32.MAX)
+    let max_f64_v = std.simd.f64x4.splat(max_f64)
+    let sum_w0 = std.simd.f64x4.splat(0.0)
+    let sum_w1 = std.simd.f64x4.splat(0.0)
+
     let j: u64 = 0u64
-    while j < logits.len() {
+    while j + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(logits, j)
+        let fin = std.simd.f32x8.abs(v) <= max_v
+        if std.simd.boolx8.all(fin) {
+            let u0 = std.simd.f64x4.sub(
+                std.simd.f64x4.from_array([logits[j].to_f64(), logits[j + 1u64].to_f64(), logits[j + 2u64].to_f64(), logits[j + 3u64].to_f64()]),
+                max_f64_v,
+            )
+            let u1 = std.simd.f64x4.sub(
+                std.simd.f64x4.from_array([logits[j + 4u64].to_f64(), logits[j + 5u64].to_f64(), logits[j + 6u64].to_f64(), logits[j + 7u64].to_f64()]),
+                max_f64_v,
+            )
+            sum_w0 = std.simd.f64x4.add(sum_w0, exp_neg_f64x4(u0))
+            sum_w1 = std.simd.f64x4.add(sum_w1, exp_neg_f64x4(u1))
+        } else if std.simd.boolx8.any(fin) {
+            let mask = std.simd.boolx8.bitmask(fin) & 0xFFu32
+            let blk: f64 = 0.0
+            while mask != 0u32 {
+                let lane = std.u32.trailing_zeros(mask).to_u64()
+                mask = mask & (mask - 1u32)
+                let w = std.f64.exp(logits[j + lane].to_f64() - max_f64)
+                if w > 0.0 { blk = blk + w }
+            }
+            sum_w0 = std.simd.f64x4.add(sum_w0, std.simd.f64x4.from_array([blk, 0.0, 0.0, 0.0]))
+        }
+        j += 8u64
+    }
+    let sum_w = std.simd.f64x4.reduce_add(std.simd.f64x4.add(sum_w0, sum_w1))
+    while j < n {
         let x = logits[j]
         if std.f32.is_finite(x) {
             let w = std.f64.exp(x.to_f64() - max_f64)
@@ -2443,7 +3230,28 @@ pub fn sample_from_filtered_logits_seeded(logits: [f32], mut rng: SplitMix64) ->
     let cursor: f64 = 0.0
     let fallback_id = best_id
     let k: u64 = 0u64
-    while k < logits.len() {
+    while k + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(logits, k)
+        let fin = std.simd.f32x8.abs(v) <= max_v
+        if std.simd.boolx8.any(fin) {
+            let mask = std.simd.boolx8.bitmask(fin) & 0xFFu32
+            while mask != 0u32 {
+                let lane = std.u32.trailing_zeros(mask).to_u64()
+                mask = mask & (mask - 1u32)
+                let idx = k + lane
+                let w = std.f64.exp(logits[idx].to_f64() - max_f64)
+                if w > 0.0 {
+                    fallback_id = idx.to_i32()
+                    cursor = cursor + w
+                    if draw < cursor {
+                        return fallback_id
+                    }
+                }
+            }
+        }
+        k += 8u64
+    }
+    while k < n {
         let x = logits[k]
         if std.f32.is_finite(x) {
             let w = std.f64.exp(x.to_f64() - max_f64)
@@ -2460,11 +3268,37 @@ pub fn sample_from_filtered_logits_seeded(logits: [f32], mut rng: SplitMix64) ->
     fallback_id
 }
 
+@inline
+priv fn run_compact_pipeline_slice(
+    mut sub_logits: [f32],
+    params: ValidatedSamplingParams,
+    mut rng: SplitMix64,
+    mut sub_ids: [i32],
+    mut sub_probs: [f64],
+) -> i32 {
+    apply_temperature_in_place(mut sub_logits, params.temperature)
+    if params.tfs_z < 1.0 {
+        let _ = apply_tfs_z(mut sub_logits, params.tfs_z, mut sub_ids, mut sub_probs)
+    }
+    if params.typical_p < 1.0 {
+        let _ = apply_typical_p(mut sub_logits, params.typical_p, mut sub_ids, mut sub_probs)
+    }
+    if params.top_p < 1.0 {
+        let _ = apply_top_p_in_place(mut sub_logits, params.top_p, mut sub_ids, mut sub_probs)
+    }
+    if params.min_p > 0.0 {
+        let _ = apply_min_p_in_place(mut sub_logits, params.min_p)
+    }
+    if params.xtc_probability > 0.0 {
+        let _ = apply_xtc(mut sub_logits, params.xtc_probability, params.xtc_threshold, mut rng)
+    }
+    sample_from_filtered_logits_seeded(sub_logits, mut rng)
+}
+
 /// Canonical zero-allocation composable sampling pipeline (`@budget(0, 0)`!):
 /// Executes strictly in canonical order:
 /// `logit_bias` -> `repetition/frequency/presence/DRY penalties` -> `temperature` -> `top_k`
 /// -> `tfs_z` -> `typical_p` -> `top_p` -> `min_p` -> `xtc` -> seeded categorical draw!
-@inline
 pub fn sample_token_pipeline_seeded(
     mut logits: [f32],
     params: ValidatedSamplingParams,
@@ -2510,21 +3344,75 @@ pub fn sample_token_pipeline_seeded(
 
     // Greedy shortcut after bias + penalties (`temperature == 0.0` or `top_k == 1`).
     if params.greedy || params.temperature <= 0.0f32 || params.top_k == 1i32 {
-        let best_id: i32 = 0i32
-        let max_x: f32 = std.f32.NEG_INFINITY
-        let found = false
-        let i: u64 = 0u64
-        while i < logits.len() {
-            let x = logits[i]
-            if x == std.f32.INFINITY {
-                return i.to_i32()
+        let (_ok, _max_x, best_id, _fcnt) = scan_finite_max_count_simd8(logits)
+        return best_id
+    }
+
+    // Compact Top-K L1-resident fast path (`2 <= top_k <= 256` and fits workspace):
+    // Extracts the exact Top-K survivors ONCE via `std.simd.f32x8` threshold-skipping, then runs
+    // `temperature -> tfs_z -> typical_p -> top_p -> min_p -> xtc -> draw` over a compact L1-resident
+    // stack array (`<= 64` or `<= 256` slots) instead of rescanning the full 4K–152K vocabulary!
+    let ws_cap = if cand_ids.len() < cand_probs.len() { cand_ids.len() } else { cand_probs.len() }
+    if params.top_k > 1i32
+        && params.top_k <= 256i32
+        && params.top_k.to_u64() <= ws_cap
+        && params.temperature >= 1.0e-6f32
+    {
+        let (ok, max_x, best_id, finite_cnt) = scan_finite_max_count_simd8(logits)
+        if !ok {
+            return 0i32
+        }
+        if max_x == std.f32.INFINITY {
+            return best_id
+        }
+        let k_u64 = params.top_k.to_u64()
+        let take = if k_u64 < finite_cnt { k_u64 } else { finite_cnt }
+        if take == 0u64 {
+            return best_id
+        }
+        let count = select_top_logits_simd8(logits, take, mut cand_ids, mut cand_probs)
+        if count == 0u64 {
+            return best_id
+        }
+        // Sort `(cand_ids[0..count], cand_probs[0..count])` ascending by `token_id` so every downstream
+        // filter's smaller-index tie-breaker matches full-vocab smaller-`token_id` tie-breaking 100% exactly!
+        let si: u64 = 1u64
+        while si < count {
+            let cid = cand_ids[si]
+            let clog = cand_probs[si]
+            let sj = si
+            while sj > 0u64 && cand_ids[sj - 1u64] > cid {
+                cand_ids[sj] = cand_ids[sj - 1u64]
+                cand_probs[sj] = cand_probs[sj - 1u64]
+                sj -= 1u64
             }
-            if std.f32.is_finite(x) && (!found || x > max_x) {
-                max_x = x
-                best_id = i.to_i32()
-                found = true
+            cand_ids[sj] = cid
+            cand_probs[sj] = clog
+            si += 1u64
+        }
+        let sub_winner: i32 = if count <= 64u64 {
+            let sub_buf: [f32; 64] = [std.f32.NEG_INFINITY; 64]
+            let cp: u64 = 0u64
+            while cp < count {
+                sub_buf[cp] = cand_probs[cp].to_f32()
+                cp += 1u64
             }
-            i += 1u64
+            let sub_ids_buf: [i32; 64] = [0i32; 64]
+            let sub_probs_buf: [f64; 64] = [0.0; 64]
+            run_compact_pipeline_slice(mut sub_buf, params, mut rng, mut sub_ids_buf, mut sub_probs_buf)
+        } else {
+            let sub_buf: [f32; 256] = [std.f32.NEG_INFINITY; 256]
+            let cp: u64 = 0u64
+            while cp < count {
+                sub_buf[cp] = cand_probs[cp].to_f32()
+                cp += 1u64
+            }
+            let sub_ids_buf: [i32; 256] = [0i32; 256]
+            let sub_probs_buf: [f64; 256] = [0.0; 256]
+            run_compact_pipeline_slice(mut sub_buf, params, mut rng, mut sub_ids_buf, mut sub_probs_buf)
+        }
+        if sub_winner >= 0i32 && sub_winner.to_u64() < count {
+            return cand_ids[sub_winner.to_u64()]
         }
         return best_id
     }

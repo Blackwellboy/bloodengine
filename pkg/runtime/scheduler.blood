@@ -218,6 +218,7 @@ pub struct BatchScheduler {
     pub steps_planned: u64,
     pub completed_slots: u64,
     pub cancelled_slots: u64,
+    priv has_mrope_or_swa: bool,
 }
 
 pub fn BatchScheduler.new(prefill_chunk_size: u32) -> BatchScheduler {
@@ -242,13 +243,21 @@ pub fn BatchScheduler.new(prefill_chunk_size: u32) -> BatchScheduler {
         steps_planned: 0,
         completed_slots: 0,
         cancelled_slots: 0,
+        has_mrope_or_swa: false,
     }
 }
 
-@inline
+@inline(always)
 priv fn sync_slot_position_at(mut p: BatchSlotPositionRow.SoA, idx: u64, seq_pos: u32) {
     let delta = p.mrope_delta[idx]
     let win = p.swa_window_size[idx]
+    if delta == 0i32 && win == 0u32 {
+        p.rope_pos_t[idx] = seq_pos
+        p.rope_pos_h[idx] = seq_pos
+        p.rope_pos_w[idx] = seq_pos
+        p.swa_ring_offset[idx] = seq_pos
+        return
+    }
     let next_row = compute_mrope_decode_positions(seq_pos, delta, win)
     p.rope_pos_t[idx] = next_row.rope_pos_t
     p.rope_pos_h[idx] = next_row.rope_pos_h
@@ -256,7 +265,7 @@ priv fn sync_slot_position_at(mut p: BatchSlotPositionRow.SoA, idx: u64, seq_pos
     p.swa_ring_offset[idx] = next_row.swa_ring_offset
 }
 
-@inline
+@cold
 priv fn copy_slot_row(
     mut s: BatchSlotRow.SoA,
     mut c: BatchSlotCoalesceRow.SoA,
@@ -303,10 +312,24 @@ priv fn copy_slot_row(
 
 /// Remove all `.Finished` and `.Cancelled` slots in-place across columnar `BatchSlotRow.SoA` (`0` allocs!).
 @inline
+@overflow(wrap)
 pub fn BatchScheduler.compact(mut sched: BatchScheduler) -> u32 {
     let n = sched.slots.len()
-    let write_idx: u64 = 0u64
-    let read_idx: u64 = 0u64
+    if n == 0u64 {
+        sched.exec_mode = .Idle
+        return 0u32
+    }
+    // Fast 1-byte-per-slot check: skip full multi-column compaction when all slots are still active!
+    let first_dead: u64 = 0u64
+    while first_dead < n && sched.slots.phase_code[first_dead] < 2u8 {
+        first_dead += 1u64
+    }
+    if first_dead == n {
+        return 0u32
+    }
+
+    let write_idx = first_dead
+    let read_idx = first_dead
     let removed: u32 = 0u32
     while read_idx < n {
         let ph = sched.slots.phase_code[read_idx]
@@ -365,10 +388,9 @@ pub fn BatchScheduler.active_count(sched: BatchScheduler) -> u32 {
     active
 }
 
-/// Admit a request with full 64 B `BatchSlotRow` metadata (VL isolation, greedy T==0 flag, RNG seed,
-/// KV/FSM/recurrent handles, tenant `workload_group_hash`, and 3D M-RoPE / SWA offsets).
-pub fn BatchScheduler.admit_spec(mut sched: BatchScheduler, spec: BatchAdmitSpec) {
-    let _ = sched.compact()
+@inline
+@overflow(wrap)
+priv fn admit_spec_no_compact(mut sched: BatchScheduler, spec: BatchAdmitSpec) {
     let clamped_cached = if spec.cached_tokens > spec.prompt_tokens { spec.prompt_tokens } else { spec.cached_tokens }
     if clamped_cached >= spec.prompt_tokens && spec.max_tokens == 0u32 {
         sched.completed_slots += 1u64
@@ -401,6 +423,9 @@ pub fn BatchScheduler.admit_spec(mut sched: BatchScheduler, spec: BatchAdmitSpec
         reserved: 0u32,
     })
     sched.slot_positions.push(compute_mrope_decode_positions(init_seq_pos, spec.mrope_delta, spec.swa_window_size))
+    if spec.mrope_delta != 0i32 || spec.swa_window_size != 0u32 {
+        sched.has_mrope_or_swa = true
+    }
     sched.slot_tenants.push(BatchSlotTenantRow {
         workload_group_hash: spec.workload_group_hash,
         shared_prefix_pages: 0u32,
@@ -414,6 +439,13 @@ pub fn BatchScheduler.admit_spec(mut sched: BatchScheduler, spec: BatchAdmitSpec
     } else if live == 1u64 {
         sched.exec_mode = if init_ph == 1u8 { .SoloDecode } else { .RaggedBatch }
     }
+}
+
+/// Admit a request with full 64 B `BatchSlotRow` metadata (VL isolation, greedy T==0 flag, RNG seed,
+/// KV/FSM/recurrent handles, tenant `workload_group_hash`, and 3D M-RoPE / SWA offsets).
+pub fn BatchScheduler.admit_spec(mut sched: BatchScheduler, spec: BatchAdmitSpec) {
+    let _ = sched.compact()
+    admit_spec_no_compact(mut sched, spec)
 }
 
 /// Admit a new request into the batch scheduler (reusing `cached_tokens` from prefix cache).
@@ -494,10 +526,108 @@ pub fn BatchScheduler.cancel(mut sched: BatchScheduler, request_id: u64) -> bool
     false
 }
 
+/// Vectorized `std.simd.{u8x16, u16x16, u32x8}` pure-decode fast path for `B >= 16` (or `>= 8`)
+/// text-only decode batches (`!has_mrope_or_swa`, all slots in `.Decode` with `gen + 1 < max`):
+/// advances 16 slots in ~20 NEON instructions with ZERO bounds traps and ZERO heap allocs!
+@inline
+@overflow(wrap)
+priv fn try_fast_simd_decode_step(mut sched: BatchScheduler) -> Option<StepPlan> {
+    if sched.has_mrope_or_swa {
+        return .None
+    }
+    let n = sched.slots.len()
+    if n < 8u64 || (n & 7u64) != 0u64 {
+        return .None
+    }
+    if sched.slot_positions.len() < n {
+        return .None
+    }
+
+    let phases: [u8] = sched.slots.phase_code
+    let flags: [u16] = sched.slots.flags
+    let max_t: [u32] = sched.slots.max_tokens
+    let gen_v: [u32] = sched.slots.generated_tokens
+
+    // Pass 1: verify ALL slots are `.Decode` (`1u8`) AND will NOT finish on this step (`gen + 1 < max_t`).
+    let one_u8 = std.simd.u8x16.splat(1u8)
+    let one_u32 = std.simd.u32x8.splat(1u32)
+    let p_off: u64 = 0u64
+    while p_off + 16u64 <= n {
+        if !std.simd.boolx16.all(std.simd.u8x16.load_slice(phases, p_off) == one_u8) {
+            return .None
+        }
+        p_off += 16u64
+    }
+    while p_off < n {
+        if phases[p_off] != 1u8 {
+            return .None
+        }
+        p_off += 1u64
+    }
+
+    let c_off: u64 = 0u64
+    while c_off + 8u64 <= n {
+        let g = std.simd.u32x8.load_slice(gen_v, c_off)
+        let mx = std.simd.u32x8.load_slice(max_t, c_off)
+        if !std.simd.boolx8.all(g < mx) {
+            return .None
+        }
+        let ng = std.simd.u32x8.wrapping_add(g, one_u32)
+        if std.simd.boolx8.any(ng >= mx) {
+            return .None
+        }
+        c_off += 8u64
+    }
+
+    // Pass 2: all slots proven non-finishing `.Decode` — advance `generated_tokens`, `seq_pos`,
+    // `rope_pos_{t,h,w}`, `swa_ring_offset`, and count `greedy_t0` in 8-wide / 16-wide NEON!
+    let greedy_t0: u32 = 0u32
+    let f_mask_16 = std.simd.u16x16.splat(SLOT_FLAG_GREEDY_T0)
+    let zero_16 = std.simd.u16x16.splat(0u16)
+    let f_off: u64 = 0u64
+    while f_off + 16u64 <= n {
+        let fv = std.simd.u16x16.load_slice(flags, f_off)
+        let gm = std.simd.boolx16.bitmask((fv & f_mask_16) != zero_16) & 0xFFFFu32
+        greedy_t0 += std.u32.popcount(gm)
+        f_off += 16u64
+    }
+    while f_off < n {
+        greedy_t0 += ((flags[f_off] & SLOT_FLAG_GREEDY_T0) >> 1u16).to_u32()
+        f_off += 1u64
+    }
+
+    let u_off: u64 = 0u64
+    while u_off + 8u64 <= n {
+        let ng = std.simd.u32x8.wrapping_add(std.simd.u32x8.load_slice(sched.slots.generated_tokens, u_off), one_u32)
+        let np = std.simd.u32x8.wrapping_add(std.simd.u32x8.load_slice(sched.slots.seq_pos, u_off), one_u32)
+        std.simd.u32x8.store_slice(ng, mut sched.slots.generated_tokens, u_off)
+        std.simd.u32x8.store_slice(np, mut sched.slots.seq_pos, u_off)
+        std.simd.u32x8.store_slice(np, mut sched.slot_positions.rope_pos_t, u_off)
+        std.simd.u32x8.store_slice(np, mut sched.slot_positions.rope_pos_h, u_off)
+        std.simd.u32x8.store_slice(np, mut sched.slot_positions.rope_pos_w, u_off)
+        std.simd.u32x8.store_slice(np, mut sched.slot_positions.swa_ring_offset, u_off)
+        u_off += 8u64
+    }
+
+    let n32 = n.to_u32()
+    .Some(StepPlan {
+        prefill_slots: 0u32,
+        prefill_tokens: 0u32,
+        decode_slots: n32,
+        total_active_slots: n32,
+        greedy_t0_decode_slots: greedy_t0,
+        vl_prefill_slots: 0u32,
+    })
+}
+
 /// Plan and advance the next chunked-prefill + concurrent-decode step over columnar `BatchSlotRow.SoA`,
 /// tracking `greedy_t0_decode_slots` and `vl_prefill_slots` with `0` heap allocs!
+@overflow(wrap)
 pub fn BatchScheduler.plan_next_step(mut sched: BatchScheduler) -> StepPlan {
     sched.steps_planned += 1u64
+    if try_fast_simd_decode_step(mut sched) is .Some(fast_plan) {
+        return fast_plan
+    }
     let prefill_slots: u32 = 0u32
     let prefill_tokens: u32 = 0u32
     let decode_slots: u32 = 0u32
@@ -505,13 +635,34 @@ pub fn BatchScheduler.plan_next_step(mut sched: BatchScheduler) -> StepPlan {
     let vl_prefill: u32 = 0u32
     let active: u32 = 0u32
     let remaining_budget = sched.prefill_chunk_size
+    let needs_compact = false
 
     let i: u64 = 0u64
     let n = sched.slots.len()
     while i < n {
         let ph = sched.slots.phase_code[i]
         let flags = sched.slots.flags[i]
-        if ph == 0u8 {
+        if ph == 1u8 {
+            let gen = sched.slots.generated_tokens[i]
+            let max_t = sched.slots.max_tokens[i]
+            if gen >= max_t {
+                sched.slots.phase_code[i] = 2u8
+                needs_compact = true
+            } else {
+                active += 1u32
+                decode_slots += 1u32
+                greedy_t0 += ((flags & SLOT_FLAG_GREEDY_T0) >> 1u16).to_u32()
+                let next_gen = gen + 1u32
+                let next_pos = sched.slots.seq_pos[i] + 1u32
+                sched.slots.generated_tokens[i] = next_gen
+                sched.slots.seq_pos[i] = next_pos
+                sync_slot_position_at(mut sched.slot_positions, i, next_pos)
+                if next_gen >= max_t {
+                    sched.slots.phase_code[i] = 2u8
+                    needs_compact = true
+                }
+            }
+        } else if ph == 0u8 {
             let comp = sched.slots.computed_tokens[i]
             let ptok = sched.slots.prompt_tokens[i]
             if comp >= ptok {
@@ -519,13 +670,12 @@ pub fn BatchScheduler.plan_next_step(mut sched: BatchScheduler) -> StepPlan {
                 let max_t = sched.slots.max_tokens[i]
                 if gen >= max_t {
                     sched.slots.phase_code[i] = 2u8
+                    needs_compact = true
                 } else {
                     sched.slots.phase_code[i] = 1u8
                     active += 1u32
                     decode_slots += 1u32
-                    if (flags & SLOT_FLAG_GREEDY_T0) != 0u16 {
-                        greedy_t0 += 1u32
-                    }
+                    greedy_t0 += ((flags & SLOT_FLAG_GREEDY_T0) >> 1u16).to_u32()
                     let next_gen = gen + 1u32
                     let next_pos = sched.slots.seq_pos[i] + 1u32
                     sched.slots.generated_tokens[i] = next_gen
@@ -533,6 +683,7 @@ pub fn BatchScheduler.plan_next_step(mut sched: BatchScheduler) -> StepPlan {
                     sync_slot_position_at(mut sched.slot_positions, i, next_pos)
                     if next_gen >= max_t {
                         sched.slots.phase_code[i] = 2u8
+                        needs_compact = true
                     }
                 }
             } else {
@@ -553,40 +704,25 @@ pub fn BatchScheduler.plan_next_step(mut sched: BatchScheduler) -> StepPlan {
                         sched.slots.seq_pos[i] = next_pos
                         sync_slot_position_at(mut sched.slot_positions, i, next_pos)
                         if next_comp >= ptok {
-                            sched.slots.phase_code[i] = if sched.slots.generated_tokens[i] >= sched.slots.max_tokens[i] {
-                                2u8
+                            if sched.slots.generated_tokens[i] >= sched.slots.max_tokens[i] {
+                                sched.slots.phase_code[i] = 2u8
+                                needs_compact = true
                             } else {
-                                1u8
+                                sched.slots.phase_code[i] = 1u8
                             }
                         }
                     }
                 }
             }
-        } else if ph == 1u8 {
-            let gen = sched.slots.generated_tokens[i]
-            let max_t = sched.slots.max_tokens[i]
-            if gen >= max_t {
-                sched.slots.phase_code[i] = 2u8
-            } else {
-                active += 1u32
-                decode_slots += 1u32
-                if (flags & SLOT_FLAG_GREEDY_T0) != 0u16 {
-                    greedy_t0 += 1u32
-                }
-                let next_gen = gen + 1u32
-                let next_pos = sched.slots.seq_pos[i] + 1u32
-                sched.slots.generated_tokens[i] = next_gen
-                sched.slots.seq_pos[i] = next_pos
-                sync_slot_position_at(mut sched.slot_positions, i, next_pos)
-                if next_gen >= max_t {
-                    sched.slots.phase_code[i] = 2u8
-                }
-            }
+        } else {
+            needs_compact = true
         }
         i += 1u64
     }
 
-    let _ = sched.compact()
+    if needs_compact {
+        let _ = sched.compact()
+    }
 
     StepPlan {
         prefill_slots: prefill_slots,
@@ -1065,6 +1201,7 @@ pub fn BatchScheduler.handoff_solo_to_batch(
         solo.prompt_tokens + solo.generated_tokens
     }
     let pos_row = if solo.rope_pos_t != 0u32 || solo.rope_pos_h != 0u32 || solo.rope_pos_w != 0u32 || solo.swa_ring_offset != 0u32 {
+        sched.has_mrope_or_swa = true
         BatchSlotPositionRow {
             rope_pos_t: solo.rope_pos_t,
             rope_pos_h: solo.rope_pos_h,
@@ -1074,6 +1211,9 @@ pub fn BatchScheduler.handoff_solo_to_batch(
             swa_window_size: solo.swa_window_size,
         }
     } else {
+        if solo.mrope_delta != 0i32 || solo.swa_window_size != 0u32 {
+            sched.has_mrope_or_swa = true
+        }
         compute_mrope_decode_positions(eff_seq_pos, solo.mrope_delta, solo.swa_window_size)
     }
 
@@ -1139,8 +1279,8 @@ pub fn BatchScheduler.handoff_solo_to_batch(
         })
     }
 
-    sched.admit_spec(incoming)
-    let live = sched.active_count()
+    admit_spec_no_compact(mut sched, incoming)
+    let live = sched.slots.len().to_u32()
     let promoted = live >= 2u32
     if promoted {
         sched.exec_mode = .RaggedBatch
@@ -1327,43 +1467,55 @@ pub fn plan_batch_aligned_prefill_cut(
 
 /// Plan and advance the next interleaved prefill + decode step using `plan_batch_aligned_prefill_cut`
 /// (`@budget(0, 0)`!), ensuring NO prefill slot ever takes an unaligned leftover interior cut!
+@overflow(wrap)
 pub fn BatchScheduler.plan_next_step_aligned(
     mut sched: BatchScheduler,
     target_stall_ms: f64,
     measured_prefill_tps: f64,
 ) -> StepPlan {
     sched.steps_planned += 1u64
+    if try_fast_simd_decode_step(mut sched) is .Some(fast_plan) {
+        return fast_plan
+    }
     let prefill_slots: u32 = 0u32
     let prefill_tokens: u32 = 0u32
     let decode_slots: u32 = 0u32
     let greedy_t0: u32 = 0u32
     let vl_prefill: u32 = 0u32
     let active: u32 = 0u32
-
-    // Pass 1: count currently live `.Decode` slots so contended prefill cuts bound decode latency accurately.
+    let needs_compact = false
+    let live_decodes_known = false
     let live_decodes: u32 = 0u32
-    let n = sched.slots.len()
-    let d_scan: u64 = 0u64
-    while d_scan < n {
-        let ph = sched.slots.phase_code[d_scan]
-        if ph == 1u8 && sched.slots.generated_tokens[d_scan] < sched.slots.max_tokens[d_scan] {
-            live_decodes += 1u32
-        } else if ph == 0u8 && sched.slots.computed_tokens[d_scan] >= sched.slots.prompt_tokens[d_scan]
-            && sched.slots.generated_tokens[d_scan] < sched.slots.max_tokens[d_scan]
-        {
-            live_decodes += 1u32
-        }
-        d_scan += 1u64
-    }
 
     let step_budget = snap_canonical_prefill_boundary(sched.prefill_chunk_size)
     let remaining_budget = step_budget
 
+    let n = sched.slots.len()
     let i: u64 = 0u64
     while i < n {
         let ph = sched.slots.phase_code[i]
         let flags = sched.slots.flags[i]
-        if ph == 0u8 {
+        if ph == 1u8 {
+            let gen = sched.slots.generated_tokens[i]
+            let max_t = sched.slots.max_tokens[i]
+            if gen >= max_t {
+                sched.slots.phase_code[i] = 2u8
+                needs_compact = true
+            } else {
+                active += 1u32
+                decode_slots += 1u32
+                greedy_t0 += ((flags & SLOT_FLAG_GREEDY_T0) >> 1u16).to_u32()
+                let next_gen = gen + 1u32
+                let next_pos = sched.slots.seq_pos[i] + 1u32
+                sched.slots.generated_tokens[i] = next_gen
+                sched.slots.seq_pos[i] = next_pos
+                sync_slot_position_at(mut sched.slot_positions, i, next_pos)
+                if next_gen >= max_t {
+                    sched.slots.phase_code[i] = 2u8
+                    needs_compact = true
+                }
+            }
+        } else if ph == 0u8 {
             let comp = sched.slots.computed_tokens[i]
             let ptok = sched.slots.prompt_tokens[i]
             if comp >= ptok {
@@ -1371,13 +1523,12 @@ pub fn BatchScheduler.plan_next_step_aligned(
                 let max_t = sched.slots.max_tokens[i]
                 if gen >= max_t {
                     sched.slots.phase_code[i] = 2u8
+                    needs_compact = true
                 } else {
                     sched.slots.phase_code[i] = 1u8
                     active += 1u32
                     decode_slots += 1u32
-                    if (flags & SLOT_FLAG_GREEDY_T0) != 0u16 {
-                        greedy_t0 += 1u32
-                    }
+                    greedy_t0 += ((flags & SLOT_FLAG_GREEDY_T0) >> 1u16).to_u32()
                     let next_gen = gen + 1u32
                     let next_pos = sched.slots.seq_pos[i] + 1u32
                     sched.slots.generated_tokens[i] = next_gen
@@ -1385,11 +1536,31 @@ pub fn BatchScheduler.plan_next_step_aligned(
                     sync_slot_position_at(mut sched.slot_positions, i, next_pos)
                     if next_gen >= max_t {
                         sched.slots.phase_code[i] = 2u8
+                        needs_compact = true
                     }
                 }
             } else {
                 active += 1u32
                 if remaining_budget > 0u32 {
+                    if !live_decodes_known {
+                        // Compute exact initial live decode count lazily only when an active prefill slot exists!
+                        // Add already-advanced decode slots (`decode_slots`) + remaining unvisited decode slots!
+                        let rem_dec: u32 = 0u32
+                        let d_scan = i + 1u64
+                        while d_scan < n {
+                            let dph = sched.slots.phase_code[d_scan]
+                            if dph == 1u8 && sched.slots.generated_tokens[d_scan] < sched.slots.max_tokens[d_scan] {
+                                rem_dec += 1u32
+                            } else if dph == 0u8 && sched.slots.computed_tokens[d_scan] >= sched.slots.prompt_tokens[d_scan]
+                                && sched.slots.generated_tokens[d_scan] < sched.slots.max_tokens[d_scan]
+                            {
+                                rem_dec += 1u32
+                            }
+                            d_scan += 1u64
+                        }
+                        live_decodes = decode_slots + rem_dec
+                        live_decodes_known = true
+                    }
                     let cut = plan_batch_aligned_prefill_cut(
                         comp,
                         ptok,
@@ -1412,40 +1583,25 @@ pub fn BatchScheduler.plan_next_step_aligned(
                         sched.slots.seq_pos[i] = next_pos
                         sync_slot_position_at(mut sched.slot_positions, i, next_pos)
                         if next_comp >= ptok {
-                            sched.slots.phase_code[i] = if sched.slots.generated_tokens[i] >= sched.slots.max_tokens[i] {
-                                2u8
+                            if sched.slots.generated_tokens[i] >= sched.slots.max_tokens[i] {
+                                sched.slots.phase_code[i] = 2u8
+                                needs_compact = true
                             } else {
-                                1u8
+                                sched.slots.phase_code[i] = 1u8
                             }
                         }
                     }
                 }
             }
-        } else if ph == 1u8 {
-            let gen = sched.slots.generated_tokens[i]
-            let max_t = sched.slots.max_tokens[i]
-            if gen >= max_t {
-                sched.slots.phase_code[i] = 2u8
-            } else {
-                active += 1u32
-                decode_slots += 1u32
-                if (flags & SLOT_FLAG_GREEDY_T0) != 0u16 {
-                    greedy_t0 += 1u32
-                }
-                let next_gen = gen + 1u32
-                let next_pos = sched.slots.seq_pos[i] + 1u32
-                sched.slots.generated_tokens[i] = next_gen
-                sched.slots.seq_pos[i] = next_pos
-                sync_slot_position_at(mut sched.slot_positions, i, next_pos)
-                if next_gen >= max_t {
-                    sched.slots.phase_code[i] = 2u8
-                }
-            }
+        } else {
+            needs_compact = true
         }
         i += 1u64
     }
 
-    let _ = sched.compact()
+    if needs_compact {
+        let _ = sched.compact()
+    }
     StepPlan {
         prefill_slots: prefill_slots,
         prefill_tokens: prefill_tokens,
@@ -1702,6 +1858,9 @@ pub fn BatchScheduler.configure_slot_mrope_and_swa(
     mrope_delta: i32,
     swa_window_size: u32,
 ) -> bool {
+    if mrope_delta != 0i32 || swa_window_size != 0u32 {
+        sched.has_mrope_or_swa = true
+    }
     let i: u64 = 0u64
     let n = sched.slots.len()
     while i < n {
@@ -1728,6 +1887,9 @@ pub fn BatchScheduler.apply_slot_vision_span_mrope(
     grid_w: u32,
 ) -> bool {
     let span_delta = compute_vision_grid_mrope_delta(grid_t, grid_h, grid_w)
+    if span_delta != 0i32 {
+        sched.has_mrope_or_swa = true
+    }
     let i: u64 = 0u64
     let n = sched.slots.len()
     while i < n {
@@ -1753,6 +1915,7 @@ pub fn BatchScheduler.set_slot_3d_mrope_coords(
     rope_pos_w: u32,
     mrope_delta: i32,
 ) -> bool {
+    sched.has_mrope_or_swa = true
     let i: u64 = 0u64
     let n = sched.slots.len()
     while i < n {

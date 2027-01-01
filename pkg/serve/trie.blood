@@ -1,7 +1,8 @@
 namespace bloodengine.serve
 
-/// 16 B/cycle ARM64 NEON `std.bytes.find_stop_nibble` nibble lookup table (`48 B`, fits in 1 cache line).
-/// Assigns dedicated bit positions (`0..7`) for up to 8 distinct trigger bytes (0 false positives!),
+/// 16–64 B/cycle ARM64 NEON trigger-byte scanner (`40 B`, fits in 1 cache line).
+/// Dispatches 1/2/3 distinct exact trigger bytes directly to `std.bytes.find_byte{,2,3}` (NEON `cmeq`),
+/// 4..=8 distinct trigger bytes to exact 0-false-positive `std.bytes.find_stop_nibble` (NEON `tbl`),
 /// and seamlessly transitions to high-3-bit class bits (`1 << (b >> 5)`) for > 8 bytes (0 false negatives!).
 @derive(Copy, Eq, Show)
 pub struct NibbleStopLut {
@@ -9,6 +10,8 @@ pub struct NibbleStopLut {
     pub hi: [u8; 16],
     pub exact_count: u8,
     pub overflow_mode: bool,
+    priv fast_bytes: [u8; 3],
+    priv fast_count: u8,
 }
 
 pub fn NibbleStopLut.empty() -> NibbleStopLut {
@@ -17,16 +20,24 @@ pub fn NibbleStopLut.empty() -> NibbleStopLut {
         hi: [0u8; 16],
         exact_count: 0u8,
         overflow_mode: false,
+        fast_bytes: [0u8; 3],
+        fast_count: 0u8,
     }
 }
 
-/// Register trigger byte `b` in the 16-byte `(lo, hi)` nibble lookup tables (`0` false negatives).
+/// Register trigger byte `b` in the fast-dispatch + 16-byte `(lo, hi)` nibble lookup tables (`0` false negatives).
 pub fn NibbleStopLut.add_byte(mut lut: NibbleStopLut, b: u8) {
     let lo_idx = (b & 15u8).to_u64()
     let hi_idx = (b >> 4u8).to_u64()
     if !lut.overflow_mode {
         if (lut.lo[lo_idx] & lut.hi[hi_idx]) != 0u8 {
             return
+        }
+        if lut.fast_count < 3u8 {
+            lut.fast_bytes[lut.fast_count.to_u64()] = b
+            lut.fast_count += 1u8
+        } else {
+            lut.fast_count = 255u8
         }
         if lut.exact_count < 8u8 {
             let bit: u8 = 1u8 << lut.exact_count
@@ -36,6 +47,7 @@ pub fn NibbleStopLut.add_byte(mut lut: NibbleStopLut, b: u8) {
             return
         }
         lut.overflow_mode = true
+        lut.fast_count = 255u8
     }
     let bit: u8 = 1u8 << (b >> 5u8)
     lut.lo[lo_idx] = lut.lo[lo_idx] | bit
@@ -60,34 +72,36 @@ pub fn NibbleStopLut.for_json_escape() -> NibbleStopLut {
     lut.lo[12] = lut.lo[12] | 4u8
     lut.hi[5] = lut.hi[5] | 4u8
     lut.exact_count = 3u8
+    lut.fast_count = 255u8
     lut
 }
 
-/// Return first byte offset in `data[from..to]` matching the nibble LUT (or `to`), running at
-/// 16 B/cycle via ARM64 NEON `tbl` inside `std.bytes.find_stop_nibble`!
+/// Return first byte offset in `data[from..to]` matching the trigger set (or `to`), dispatching
+/// 1/2/3-byte sets to NEON `find_byte{,2,3}` and general sets to `std.bytes.find_stop_nibble`!
 @inline(always)
 pub fn NibbleStopLut.find_first(lut: NibbleStopLut, data: [u8], from: u64, to: u64) -> u64 {
     if from >= to || to > data.len() {
         return to
     }
-    std.bytes.find_stop_nibble(data, from, to, lut.lo, lut.hi)
+    match lut.fast_count {
+        255u8 => std.bytes.find_stop_nibble(data, from, to, lut.lo, lut.hi),
+        1u8 => std.bytes.find_byte(data, from, to, lut.fast_bytes[0]),
+        2u8 => std.bytes.find_byte2(data, from, to, lut.fast_bytes[0], lut.fast_bytes[1]),
+        3u8 => std.bytes.find_byte3(data, from, to, lut.fast_bytes[0], lut.fast_bytes[1], lut.fast_bytes[2]),
+        _ => to,
+    }
 }
 
-/// Fast-check whether ANY byte in `data` triggers the nibble LUT (`16 B/cycle`, `0` allocs!).
+/// Fast-check whether ANY byte in `data` triggers the nibble LUT (`0` allocs!).
 @inline(always)
 pub fn NibbleStopLut.contains_any(lut: NibbleStopLut, data: [u8]) -> bool {
     if data.is_empty() {
         return false
     }
-    std.bytes.find_stop_nibble(data, 0u64, data.len(), lut.lo, lut.hi) < data.len()
+    lut.find_first(data, 0u64, data.len()) < data.len()
 }
 
-/// Single trie node for linear-time O(N) special-token scanning.
-priv struct TrieNode {
-    children_bytes: Vec<u8>,
-    children_next: Vec<u32>,
-    token_id: Option<i32>,
-}
+priv const TRIE_EDGE_NONE: u32 = 4294967295u32
 
 /// Matched segment produced by `SpecialTokenTrie.split`.
 @derive(Eq, Show)
@@ -97,74 +111,145 @@ pub enum TokenSegment {
 }
 
 /// Linear-time byte trie for special token recognition accelerated by:
-/// - `NibbleStopLut` (`std.bytes.find_stop_nibble`, 16 B/cycle ARM64 NEON `tbl` skip!)
-/// - 256-entry L1-resident root jump table (`root_jump`, 1 KiB) for exact branchless dispatch!
+/// - `NibbleStopLut` (`find_byte{,2,3}` / `std.bytes.find_stop_nibble` SIMD fast-skipping!)
+/// - 256-entry inline L1-resident root byte-dispatch table (`root_jump: [u32; 256]`, 0 bounds traps!)
+/// - Contiguous flat SoA node/edge arrays (0 per-node `Vec` heap allocations!)
 pub struct SpecialTokenTrie {
-    priv nodes: Vec<TrieNode>,
-    priv root_jump: Vec<u32>,
+    priv node_first_edge: Vec<u32>,
+    priv node_token_id: Vec<i32>,
+    priv node_has_token: Vec<u8>,
+    priv edge_byte: Vec<u8>,
+    priv edge_target: Vec<u32>,
+    priv edge_next: Vec<u32>,
+    priv root_jump: [u32; 256],
     priv trigger_lut: NibbleStopLut,
 }
 
 pub fn SpecialTokenTrie.new() -> SpecialTokenTrie {
-    let root = TrieNode {
-        children_bytes: [],
-        children_next: [],
-        token_id: .None,
-    }
     SpecialTokenTrie {
-        nodes: [root],
-        root_jump: Vec.filled(256, 0u32),
+        node_first_edge: [TRIE_EDGE_NONE],
+        node_token_id: [-1i32],
+        node_has_token: [0u8],
+        edge_byte: [],
+        edge_target: [],
+        edge_next: [],
+        root_jump: [0u32; 256],
         trigger_lut: NibbleStopLut.empty(),
     }
 }
 
-@inline
-priv fn find_child(node: TrieNode, b: u8) -> Option<u32> {
-    for i in 0..node.children_bytes.len() {
-        if node.children_bytes[i] == b {
-            return .Some(node.children_next[i])
+@inline(always)
+priv fn find_edge_target(
+    first_edge: u32,
+    edge_byte: [u8],
+    edge_target: [u32],
+    edge_next: [u32],
+    b: u8,
+) -> u32 {
+    let e = first_edge
+    let elen = edge_byte.len()
+    while e != TRIE_EDGE_NONE {
+        let eu = e.to_u64()
+        if eu >= elen {
+            return 0u32
         }
+        if edge_byte[eu] == b {
+            return edge_target[eu]
+        }
+        e = edge_next[eu]
     }
-    .None
+    0u32
 }
 
-/// Insert a special token literal and its vocabulary ID into the trie & NEON nibble LUT.
+/// Insert a special token literal and its vocabulary ID into the flat SoA trie & SIMD trigger LUT.
 pub fn SpecialTokenTrie.insert(mut trie: SpecialTokenTrie, literal: str, token_id: i32) {
     let raw: [u8] = literal
     if raw.is_empty() {
         return
     }
     trie.trigger_lut.add_byte(raw[0])
-    let cur: u64 = 0
-    for i in 0..raw.len() {
+    let cur: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
         let b = raw[i]
-        let existing: Option<u32> = if cur == 0 {
-            let rj = trie.root_jump[b.to_u64()]
-            if rj != 0 { .Some(rj) } else { .None }
+        let existing: u32 = if cur == 0u64 {
+            trie.root_jump[b.to_u64()]
         } else {
-            find_child(trie.nodes[cur], b)
+            find_edge_target(
+                trie.node_first_edge[cur],
+                trie.edge_byte,
+                trie.edge_target,
+                trie.edge_next,
+                b,
+            )
         }
-        match existing {
-            .Some(next_idx) => {
-                cur = next_idx.to_u64()
-            },
-            .None => {
-                let new_idx = trie.nodes.len().to_u32()
-                if cur == 0 {
-                    trie.root_jump[b.to_u64()] = new_idx
-                }
-                trie.nodes[cur].children_bytes.push(b)
-                trie.nodes[cur].children_next.push(new_idx)
-                trie.nodes.push(TrieNode {
-                    children_bytes: [],
-                    children_next: [],
-                    token_id: .None,
-                })
-                cur = new_idx.to_u64()
-            },
+        if existing != 0u32 {
+            cur = existing.to_u64()
+        } else {
+            let new_idx = trie.node_first_edge.len().to_u32()
+            if cur == 0u64 {
+                trie.root_jump[b.to_u64()] = new_idx
+            } else {
+                let new_edge = trie.edge_byte.len().to_u32()
+                let prev_head = trie.node_first_edge[cur]
+                trie.edge_byte.push(b)
+                trie.edge_target.push(new_idx)
+                trie.edge_next.push(prev_head)
+                trie.node_first_edge[cur] = new_edge
+            }
+            trie.node_first_edge.push(TRIE_EDGE_NONE)
+            trie.node_token_id.push(-1i32)
+            trie.node_has_token.push(0u8)
+            cur = new_idx.to_u64()
+        }
+        i += 1u64
+    }
+    trie.node_has_token[cur] = 1u8
+    trie.node_token_id[cur] = token_id
+}
+
+@inline
+@overflow(wrap)
+priv fn match_bytes_from_first(
+    trie: SpecialTokenTrie,
+    raw: [u8],
+    start: u64,
+    first: u32,
+) -> Option<(i32, u64)> {
+    let first_edges: [u32] = trie.node_first_edge
+    let has_toks: [u8] = trie.node_has_token
+    let tok_ids: [i32] = trie.node_token_id
+    let e_bytes: [u8] = trie.edge_byte
+    let e_targets: [u32] = trie.edge_target
+    let e_nexts: [u32] = trie.edge_next
+    let n_nodes = first_edges.len()
+
+    let cur = first.to_u64()
+    if cur >= n_nodes {
+        return .None
+    }
+    let pos = start + 1u64
+    let best: Option<(i32, u64)> = if has_toks[cur] != 0u8 {
+        .Some((tok_ids[cur], 1u64))
+    } else {
+        .None
+    }
+    let rlen = raw.len()
+    while pos < rlen {
+        let next_idx = find_edge_target(first_edges[cur], e_bytes, e_targets, e_nexts, raw[pos])
+        if next_idx == 0u32 {
+            break
+        }
+        cur = next_idx.to_u64()
+        if cur >= n_nodes {
+            break
+        }
+        pos += 1u64
+        if has_toks[cur] != 0u8 {
+            best = .Some((tok_ids[cur], pos - start))
         }
     }
-    trie.nodes[cur].token_id = .Some(token_id)
+    best
 }
 
 /// Zero-allocation longest-match probe over a pre-sliced `[u8]` buffer starting at `start`.
@@ -174,30 +259,15 @@ pub fn SpecialTokenTrie.match_bytes_at(trie: SpecialTokenTrie, raw: [u8], start:
         return .None
     }
     let first = trie.root_jump[raw[start].to_u64()]
-    if first == 0 {
+    if first == 0u32 {
         return .None
     }
-    let cur = first.to_u64()
-    let pos = start + 1
-    let best: Option<(i32, u64)> = if trie.nodes[cur].token_id is .Some(tid) {
-        .Some((tid, 1u64))
-    } else {
-        .None
-    }
-    while pos < raw.len() {
-        let next = find_child(trie.nodes[cur], raw[pos])
-        let .Some(next_idx) = next else { break }
-        cur = next_idx.to_u64()
-        pos += 1
-        if trie.nodes[cur].token_id is .Some(tid) {
-            best = .Some((tid, pos - start))
-        }
-    }
-    best
+    match_bytes_from_first(trie, raw, start, first)
 }
 
-/// Zero-allocation 16 B/cycle NEON `find_stop_nibble` special-token counter (`@budget(0, 0)`!).
+/// Zero-allocation SIMD special-token counter (`@budget(0, 0)`!).
 @inline
+@overflow(wrap)
 pub fn SpecialTokenTrie.count_specials_bytes(trie: SpecialTokenTrie, raw: [u8]) -> u32 {
     let n = raw.len()
     let pos: u64 = 0u64
@@ -207,8 +277,9 @@ pub fn SpecialTokenTrie.count_specials_bytes(trie: SpecialTokenTrie, raw: [u8]) 
         if pos >= n {
             break
         }
-        if trie.root_jump[raw[pos].to_u64()] != 0u32 {
-            if trie.match_bytes_at(raw, pos) is .Some((_, mlen)) {
+        let first = trie.root_jump[raw[pos].to_u64()]
+        if first != 0u32 {
+            if match_bytes_from_first(trie, raw, pos, first) is .Some((_, mlen)) {
                 hits += 1u32
                 pos += mlen
                 continue
@@ -225,8 +296,7 @@ pub fn SpecialTokenTrie.match_at(trie: SpecialTokenTrie, input: str, start: u64)
     trie.match_bytes_at(raw, start)
 }
 
-/// Split `input` into plain-text and special-token segments at 16 B/cycle via ARM64 NEON
-/// `std.bytes.find_stop_nibble` skipping non-special spans!
+/// Split `input` into plain-text and special-token segments via SIMD fast-skipping over non-special spans!
 pub fn SpecialTokenTrie.split(trie: SpecialTokenTrie, input: str) -> Vec<TokenSegment> {
     let out: Vec<TokenSegment> = []
     let raw: [u8] = input
@@ -239,11 +309,12 @@ pub fn SpecialTokenTrie.split(trie: SpecialTokenTrie, input: str) -> Vec<TokenSe
         if pos >= n {
             break
         }
-        if trie.root_jump[raw[pos].to_u64()] == 0u32 {
+        let first = trie.root_jump[raw[pos].to_u64()]
+        if first == 0u32 {
             pos += 1u64
             continue
         }
-        if trie.match_bytes_at(raw, pos) is .Some((tid, mlen)) {
+        if match_bytes_from_first(trie, raw, pos, first) is .Some((tid, mlen)) {
             if pos > text_start {
                 out.push(.Text { slice: input[text_start..pos].clone() })
             }
