@@ -1,6 +1,6 @@
 # BloodEngine Exhaustive Internal Engineering TODO Backlog
 
-This directory is the canonical, living engineering tracker for `bloodengine` across all three GPU execution engines (Apple Silicon Metal, NVIDIA DGX Spark GB10, NVIDIA Blackwell Datacenter/Workstation), the Blood `v0.0.30+` zero-allocation control plane, SpecDec, multi-turn RAM/SSD caching, and omnimodal (VL, Diffusion, Video, Audio) runtimes.
+This directory is the canonical, living engineering tracker for `bloodengine` across all three GPU execution engines (Apple Silicon Metal, NVIDIA DGX Spark GB10, NVIDIA Blackwell Datacenter/Workstation), the Blood `v0.0.28` zero-allocation control plane, SpecDec, multi-turn RAM/SSD caching, and omnimodal (VL, Diffusion, Video, Audio) runtimes.
 
 ## Backlog Structure
 
@@ -12,11 +12,6 @@ This directory is the canonical, living engineering tracker for `bloodengine` ac
 | [03-BLACKWELL-GB300-RTXPRO.md](./03-BLACKWELL-GB300-RTXPRO.md) | DGX Station GB300 (`sm_103a/f`), B200 (`sm_100a`), RTX PRO 6000 (`sm_120a`), live wiring of Wave S52 PDL megakernels, PCIe Gen5 P2P & NVLink/NVSwitch comms |
 | [04-BLOOD-FFI-SERVING-SPECDEC.md](./04-BLOOD-FFI-SERVING-SPECDEC.md) | Versioned C ABI v2 unifying Blood `pkg/` with native GPU libraries, 4-door HTTP/SSE server, BPE tokenizer, compiled JSON Schema FSM, Part 1–4 logprob/Doob hooks, 6-lane SpecDec |
 | [05-OMNIMODAL-DIFFUSION-CACHE-MATRIX.md](./05-OMNIMODAL-DIFFUSION-CACHE-MATRIX.md) | Diffusion/Video (`FLUX.2/3`, `Wan 2.1/2.2`, Tiled 2D/3D VAE, `0 B` SRAM NAX FlashAttn, CFG, TeaCache, LoRA), Native VL, Audio ASR, 4K-delta SSD L2 + RAM L1 cache, and Model/Quant Matrix |
-| [06-MAC-VMLX-OSAURUS-TREX-MFLUX-PARITY.md](./06-MAC-VMLX-OSAURUS-TREX-MFLUX-PARITY.md) | Exhaustive Mac/Metal/Serving parity checklist against sibling Swift/Python/Rust inference runtimes |
-| [06-SPARK-CUDA-FORENSIC-MASTER-BACKLOG.md](./06-SPARK-CUDA-FORENSIC-MASTER-BACKLOG.md) | Complete DGX Spark GB10 CUDA forensic master backlog |
-| [07-BLOOD-V028-MAXIMUM-SPEED-BLUEPRINT.md](./07-BLOOD-V028-MAXIMUM-SPEED-BLUEPRINT.md) | Blood zero-alloc SoA/SIMD/@budget control-plane & C ABI v2 maximum-speed blueprint |
-| [08-MAC-PARITY-AND-BEYOND-MASTER-BENCHMARKS.md](./08-MAC-PARITY-AND-BEYOND-MASTER-BENCHMARKS.md) | Live Mac M5 NAX & M3.2 master benchmark matrix across families, quants, cache & omnimodal |
-| [09-APPLE-SILICON-EXTREME-ROOFLINE-BACKLOG.md](./09-APPLE-SILICON-EXTREME-ROOFLINE-BACKLOG.md) | **Master Extreme Bandwidth (`>=85-92%`), Raw Compute, Lossless SSD Cache/Lookahead, Diffusion/Video/Edit & Blood `v0.0.30+` Roofline Backlog** |
 
 ---
 
