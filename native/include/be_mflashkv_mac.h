@@ -312,6 +312,8 @@ struct BeMFlashKvMacStats {
     bool     worker_qos_user_initiated = false;
     uint64_t logical_bytes_written = 0ULL; /* Uncompressed logical bytes flushed */
     uint64_t compressed_flushes = 0ULL;    /* Block + tail flushes using NEON expsplit */
+    uint64_t nvme_write_yields = 0ULL;     /* Times background prefix writes yielded to Engram/restore */
+    uint64_t nvme_write_yield_us = 0ULL;   /* Total microseconds yielded to P0/P1 NVMe traffic */
 };
 
 struct BeMFlashBlockSpec {
@@ -562,10 +564,52 @@ public:
         return ticket;
     }
 
-    /*
-     * Next-Turn Safe Join: returns immediately (< 0.1 ms) if `key_hash` already finished
-     * flushing during terminal wait, or cleanly waits on condition variable if still in flight.
-     */
+    /* Check whether `key_hash` is currently queued or actively flushing. */
+    bool has_key_in_flight(uint64_t key_hash) {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        return is_key_in_flight_locked(key_hash);
+    }
+
+    /* Race-free candidate length scan across both committed scache slots and in-flight async flushes. */
+    void collect_candidate_lens(
+        uint64_t model_tag,
+        uint32_t max_ck,
+        uint32_t min_eff_ck,
+        size_t seq_size,
+        std::vector<uint32_t>& out_lens)
+    {
+        if (cache_ && cache_->slots) {
+            std::lock_guard<std::mutex> clk(cache_mu_);
+            for (uint32_t si = 0u; si < cache_->max_slots; ++si) {
+                const auto& sm = cache_->slots[si];
+                if (sm.active && sm.model_tag == model_tag && sm.token_count > 0u && sm.token_count <= max_ck) {
+                    const uint32_t eff_ck = (sm.token_count == seq_size) ? (uint32_t)(seq_size - 1u) : sm.token_count;
+                    if (eff_ck > min_eff_ck) out_lens.push_back(sm.token_count);
+                }
+            }
+        }
+        std::lock_guard<std::mutex> qlk(q_mu_);
+        auto check_job = [&](const FlushJob& j) {
+            if (j.model_tag == model_tag && j.token_count > 0u && j.token_count <= max_ck) {
+                const uint32_t eff_ck = (j.token_count == seq_size) ? (uint32_t)(seq_size - 1u) : j.token_count;
+                if (eff_ck > min_eff_ck) out_lens.push_back(j.token_count);
+            }
+        };
+        if (active_job_present_) check_job(active_job_);
+        for (uint32_t i = 0u; i < q_count_; ++i) {
+            check_job(queue_[(q_head_ + i) % kQueueCap]);
+        }
+    }
+
+    /* Thread-safe key probe under cache_mu_ (safe while background flushes run). */
+    bool contains_key_locked(uint64_t key_hash) {
+        if (!cache_) return false;
+        std::lock_guard<std::mutex> clk(cache_mu_);
+        return be_ssd_find_by_key(cache_, key_hash) != BE_SSD_NONE;
+    }
+
+    /* Next-Turn Safe Join: returns immediately (< 0.1 ms) if `key_hash` already finished
+     * flushing during terminal wait, or cleanly waits on condition variable if still in flight. */
     void join_key(uint64_t key_hash) {
         const auto t0 = std::chrono::steady_clock::now();
         {
@@ -800,6 +844,7 @@ public:
 
         const uint32_t n_thr = static_cast<uint32_t>(std::min<size_t>(
             std::max<size_t>(1u, max_reader_threads), std::min<size_t>(n_blocks, 8u)));
+        const uint32_t inner_readers = (n_blocks >= 4u) ? 2u : ((n_blocks >= 2u) ? 4u : 8u);
         std::atomic<size_t> next_blk{0u};
         std::atomic<int> first_err{0};
         std::atomic<uint64_t> blk_phys_sum{0ULL};
@@ -809,7 +854,7 @@ public:
 #ifdef __APPLE__
             (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
-            /* Lightweight per-thread mmap bounce ONLY if compressed block is encountered */
+            /* Lightweight per-thread mmap bounce ONLY if compressed non-EIDX/small block is encountered */
             uint8_t* local_bounce = nullptr;
             while (true) {
                 if (first_err.load(std::memory_order_acquire) != 0) break;
@@ -834,45 +879,22 @@ public:
                 be_ssd_blk_hdr_t bh{};
                 uint32_t cflags = BE_SSD_FLAG_NONE;
                 uint64_t chk1 = 0ULL, chk2 = 0ULL, phys = 0ULL;
-                int brc = 0;
-                uint32_t hint_flags = blocks[b].ssd_flags;
-                if (hint_flags == BE_SSD_FLAG_NONE) {
-                    (void)known_block_get_flags_(blocks[b].block_hash, &hint_flags);
+                if (want_bytes < (4u << 20) && !local_bounce) {
+                    void* p = mmap(nullptr, BE_SSD_IO_CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                    if (p != MAP_FAILED && p) local_bounce = static_cast<uint8_t*>(p);
                 }
-
-#if defined(__APPLE__)
-                if (hint_flags == BE_SSD_FLAG_NONE) {
-                    uint64_t scalls = 0ULL;
-                    brc = be_ssd_stream_read_uncompressed_preadv(
-                        fd, static_cast<uint64_t>(st.st_size), &bh, sizeof(bh),
-                        blocks[b].iovs, blocks[b].n_iovs, want_bytes, &chk1, &chk2, &phys, &scalls);
-                    if (brc != 0 || bh.reserved != BE_SSD_FLAG_NONE) {
-                        /* Fallback to compressed single-pass decode if block on disk was compressed */
-                        if (!local_bounce) {
-                            void* p = mmap(nullptr, BE_SSD_IO_CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-                            if (p != MAP_FAILED && p) local_bounce = static_cast<uint8_t*>(p);
-                        }
-                        if (!local_bounce) { brc = -ENOMEM; }
-                        else {
-                            brc = be_ssd_stream_read_single_pass_auto(
-                                fd, local_bounce, static_cast<uint64_t>(st.st_size),
-                                &bh, sizeof(bh), offsetof(be_ssd_blk_hdr_t, reserved), sizeof(bh.reserved),
-                                blocks[b].iovs, blocks[b].n_iovs, want_bytes, &cflags, &chk1, &chk2, &phys);
-                        }
-                    }
-                } else
-#endif
-                {
-                    if (!local_bounce) {
-                        void* p = mmap(nullptr, BE_SSD_IO_CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-                        if (p != MAP_FAILED && p) local_bounce = static_cast<uint8_t*>(p);
-                    }
-                    if (!local_bounce) { brc = -ENOMEM; }
-                    else {
-                        brc = be_ssd_stream_read_single_pass_auto(
+                int brc = be_ssd_stream_read_single_pass_auto_ex(
+                    fd, local_bounce, static_cast<uint64_t>(st.st_size),
+                    &bh, sizeof(bh), offsetof(be_ssd_blk_hdr_t, reserved), sizeof(bh.reserved),
+                    blocks[b].iovs, blocks[b].n_iovs, want_bytes, inner_readers, &cflags, &chk1, &chk2, &phys);
+                if (brc == -3 && !local_bounce) {
+                    void* p = mmap(nullptr, BE_SSD_IO_CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                    if (p != MAP_FAILED && p) {
+                        local_bounce = static_cast<uint8_t*>(p);
+                        brc = be_ssd_stream_read_single_pass_auto_ex(
                             fd, local_bounce, static_cast<uint64_t>(st.st_size),
                             &bh, sizeof(bh), offsetof(be_ssd_blk_hdr_t, reserved), sizeof(bh.reserved),
-                            blocks[b].iovs, blocks[b].n_iovs, want_bytes, &cflags, &chk1, &chk2, &phys);
+                            blocks[b].iovs, blocks[b].n_iovs, want_bytes, inner_readers, &cflags, &chk1, &chk2, &phys);
                     }
                 }
                 close(fd);
@@ -931,7 +953,10 @@ public:
 
     BeMFlashKvMacStats stats() const {
         std::lock_guard<std::mutex> lk(stats_mu_);
-        return stats_;
+        BeMFlashKvMacStats s = stats_;
+        s.nvme_write_yields = be_ssd_write_yield_count();
+        s.nvme_write_yield_us = be_ssd_write_yield_total_us();
+        return s;
     }
 
     uint64_t peak_ring_bytes() const { return ring_.total_bytes(); }
@@ -1060,6 +1085,7 @@ private:
     {
         if (!iovs || n_iovs == 0u) return 0;
         if (!be_ssd_valid_codec_flags(ssd_flags)) return -EINVAL;
+        be_ssd_nvme_yield_if_engram();
 
         /* 1. Fast in-RAM content-addressed dedup check. */
         if (known_block_contains_(block_hash, model_tag)) {
@@ -1155,6 +1181,7 @@ private:
     {
         if (job.tail_iovs.empty()) return 0;
         if (!be_ssd_valid_codec_flags(job.ssd_flags)) return -EINVAL;
+        be_ssd_nvme_yield_if_engram();
         uint64_t payload_bytes = 0ULL;
         for (const auto& iv : job.tail_iovs) payload_bytes += static_cast<uint64_t>(iv.len);
         if (payload_bytes == 0ULL) return 0;
@@ -1394,25 +1421,13 @@ private:
         if (fd < 0) {
             rc = 1;
         } else {
-#if defined(__APPLE__)
-            if (snap.reserved_pad == BE_SSD_FLAG_NONE) {
-                uint64_t scalls = 0ULL;
-                rc = be_ssd_stream_read_uncompressed_preadv(
-                    fd, snap.aligned_bytes, &hdr, sizeof(hdr),
-                    iovs, n_iovs, snap.payload_bytes, &chk1, &chk2, &phys, &scalls);
-                cflags = hdr.reserved;
-                if (rc == 0 && cflags != BE_SSD_FLAG_NONE) rc = -4;
-            } else
-#endif
-            {
-                const uint32_t rslot = (ring_.num_slots() >= 2u) ? 1u : 0u;
-                std::mutex& rmu = (rslot == 1u) ? ring_slot1_mu_ : ring_slot0_mu_;
-                std::lock_guard<std::mutex> rlk(rmu);
-                rc = be_ssd_stream_read_single_pass_auto(
-                    fd, ring_.slot_ptr(rslot), snap.aligned_bytes,
-                    &hdr, sizeof(hdr), offsetof(be_ssd_entry_hdr_t, reserved), sizeof(hdr.reserved),
-                    iovs, n_iovs, snap.payload_bytes, &cflags, &chk1, &chk2, &phys);
-            }
+            const uint32_t rslot = (ring_.num_slots() >= 2u) ? 1u : 0u;
+            std::mutex& rmu = (rslot == 1u) ? ring_slot1_mu_ : ring_slot0_mu_;
+            std::lock_guard<std::mutex> rlk(rmu);
+            rc = be_ssd_stream_read_single_pass_auto(
+                fd, ring_.slot_ptr(rslot), snap.aligned_bytes,
+                &hdr, sizeof(hdr), offsetof(be_ssd_entry_hdr_t, reserved), sizeof(hdr.reserved),
+                iovs, n_iovs, snap.payload_bytes, &cflags, &chk1, &chk2, &phys);
 #if defined(__linux__)
             (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif

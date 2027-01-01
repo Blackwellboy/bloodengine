@@ -85,6 +85,70 @@ extern "C" {
 #define BE_SSD_EXPSPLIT_IO_WIN            (2u << 20)           /* 2 MiB aligned I/O window inside 4 MiB slot */
 #define BE_SSD_ELZ2_PAGE_BYTES            4096u
 #define BE_SSD_ELZ2_Q8_PAGE_BYTES         4080u /* Exact 120 * 34 B Q8_0 blocks per page */
+#define BE_SSD_EIDX_MAGIC                 0x58444945u /* 'EIDX' optional chunk offset table footer */
+#define BE_SSD_EIDX_VERSION               1u
+#define BE_SSD_WRITE_STRIPE_BYTES         (1u << 20)  /* 1 MiB write pacing stripe for Engram priority */
+
+/* Process-wide NVMe Priority Co-Scheduler (P0 Engram > P1 Restore > P2 Yielding Prefix Writes).
+ * Header-shared across be_ssd_cache.h, be_engram_fast.h, and be_mflashkv_mac.h with 0 warnings
+ * in both C11/ObjC and C++17/ObjC++ translation units. */
+#ifndef BE_SSD_ENGRAM_PRIORITY_GATE_DEFINED
+#define BE_SSD_ENGRAM_PRIORITY_GATE_DEFINED 1
+#if defined(__cplusplus) && (__cplusplus >= 201703L)
+} /* pause extern "C" for C++17 inline variables */
+inline uint32_t g_be_engram_nvme_inflight   = 0u;
+inline uint32_t g_be_ssd_restore_inflight   = 0u;
+inline uint64_t g_be_ssd_write_yields       = 0ULL;
+inline uint64_t g_be_ssd_write_yield_us     = 0ULL;
+extern "C" {
+static inline uint32_t be_ssd_engram_io_enter(void) {
+    return __atomic_fetch_add(&g_be_engram_nvme_inflight, 1u, __ATOMIC_ACQ_REL) + 1u;
+}
+static inline uint32_t be_ssd_engram_io_exit(void) {
+    return __atomic_fetch_sub(&g_be_engram_nvme_inflight, 1u, __ATOMIC_ACQ_REL) - 1u;
+}
+static inline uint32_t be_ssd_engram_inflight(void) {
+    return __atomic_load_n(&g_be_engram_nvme_inflight, __ATOMIC_ACQUIRE);
+}
+static inline uint32_t be_ssd_restore_io_enter(void) {
+    return __atomic_fetch_add(&g_be_ssd_restore_inflight, 1u, __ATOMIC_ACQ_REL) + 1u;
+}
+static inline uint32_t be_ssd_restore_io_exit(void) {
+    return __atomic_fetch_sub(&g_be_ssd_restore_inflight, 1u, __ATOMIC_ACQ_REL) - 1u;
+}
+static inline uint64_t be_ssd_write_yield_count(void) {
+    return __atomic_load_n(&g_be_ssd_write_yields, __ATOMIC_RELAXED);
+}
+static inline uint64_t be_ssd_write_yield_total_us(void) {
+    return __atomic_load_n(&g_be_ssd_write_yield_us, __ATOMIC_RELAXED);
+}
+static inline void be_ssd_nvme_yield_if_engram(void) {
+    if (__builtin_expect(
+            __atomic_load_n(&g_be_engram_nvme_inflight, __ATOMIC_ACQUIRE) == 0u &&
+            __atomic_load_n(&g_be_ssd_restore_inflight, __ATOMIC_ACQUIRE) == 0u, 1)) {
+        return;
+    }
+    uint32_t waited_us = 0u;
+    while ((__atomic_load_n(&g_be_engram_nvme_inflight, __ATOMIC_ACQUIRE) > 0u ||
+            __atomic_load_n(&g_be_ssd_restore_inflight, __ATOMIC_ACQUIRE) > 0u) &&
+           waited_us < 50000u) {
+        usleep(150u);
+        waited_us += 150u;
+    }
+    __atomic_fetch_add(&g_be_ssd_write_yields, 1ULL, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_be_ssd_write_yield_us, (uint64_t)waited_us, __ATOMIC_RELAXED);
+}
+#else
+static inline uint32_t be_ssd_engram_io_enter(void) { return 0u; }
+static inline uint32_t be_ssd_engram_io_exit(void) { return 0u; }
+static inline uint32_t be_ssd_engram_inflight(void) { return 0u; }
+static inline uint32_t be_ssd_restore_io_enter(void) { return 0u; }
+static inline uint32_t be_ssd_restore_io_exit(void) { return 0u; }
+static inline uint64_t be_ssd_write_yield_count(void) { return 0ULL; }
+static inline uint64_t be_ssd_write_yield_total_us(void) { return 0ULL; }
+static inline void be_ssd_nvme_yield_if_engram(void) {}
+#endif
+#endif /* BE_SSD_ENGRAM_PRIORITY_GATE_DEFINED */
 
 typedef struct be_ssd_iov {
     void  *ptr;
@@ -204,6 +268,21 @@ typedef struct be_ssd_expsplit_frame_hdr {
     uint32_t packed_bytes;
     uint32_t mode; /* 0 = raw passthrough, 1 = expsplit BF16, 2 = expsplit FP16 */
 } be_ssd_expsplit_frame_hdr_t;
+
+typedef struct be_ssd_eidx_entry {
+    uint64_t file_off;     /* offset of be_ssd_expsplit_frame_hdr_t */
+    uint32_t raw_bytes;
+    uint32_t packed_bytes;
+} be_ssd_eidx_entry_t;
+
+typedef struct be_ssd_eidx_tail {
+    uint64_t table_off;    /* file offset of be_ssd_eidx_entry_t[0] */
+    uint32_t n_chunks;
+    uint32_t flags;        /* codec_flags */
+    uint64_t payload_bytes;
+    uint32_t magic;        /* BE_SSD_EIDX_MAGIC */
+    uint32_t version;      /* BE_SSD_EIDX_VERSION */
+} be_ssd_eidx_tail_t;
 
 /* ============================================================================
  * ARM64 NEON Single-Pass Bijective Exponent-Split Lossless BF16/FP16 Codec
@@ -5193,7 +5272,10 @@ static inline int be_ssd_valid_codec_flags(uint32_t flags) {
 static inline int be_ssd_pwrite_all(int fd, const uint8_t *ptr, size_t len, off_t file_off) {
     size_t done = 0u;
     while (done < len) {
-        ssize_t n = pwrite(fd, ptr + done, len - done, file_off + (off_t)done);
+        be_ssd_nvme_yield_if_engram();
+        size_t rem = len - done;
+        size_t chunk = (rem > BE_SSD_WRITE_STRIPE_BYTES) ? BE_SSD_WRITE_STRIPE_BYTES : rem;
+        ssize_t n = pwrite(fd, ptr + done, chunk, file_off + (off_t)done);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return -6;
         done += (size_t)n;
@@ -5438,6 +5520,19 @@ static inline int be_ssd_stream_write_single_pass_flags(
     int multi_chunk = 0;
     size_t chunk_filled = 0u;
 
+    /* Backward-compatible 'EIDX' chunk offset table for parallel GCD pread + ELZ2 restore.
+     * Stack-resident up to 2048 chunks (~2 GiB payload, 0 heap allocs), dynamic fallback if larger. */
+    be_ssd_eidx_entry_t eidx_stack[2048];
+    be_ssd_eidx_entry_t *eidx_arr = eidx_stack;
+    size_t eidx_cap = 2048u;
+    size_t eidx_cnt = 0u;
+    int eidx_oom = 0;
+
+    #define BE_SSD_EXPSPLIT_CLEANUP_EIDX() do { \
+        if (eidx_arr != eidx_stack) free(eidx_arr); \
+        eidx_arr = eidx_stack; \
+    } while (0)
+
     #define BE_SSD_EXPSPLIT_IO_PUSH(SRC_PTR, SRC_LEN) do { \
         const uint8_t *_ep = (const uint8_t *)(SRC_PTR); \
         size_t _el = (SRC_LEN); \
@@ -5454,7 +5549,7 @@ static inline int be_ssd_stream_write_single_pass_flags(
                     multi_chunk = 1; \
                 } \
                 int _erc = be_ssd_pwrite_all(fd, io_win, BE_SSD_EXPSPLIT_IO_WIN, file_off); \
-                if (_erc != 0) return _erc; \
+                if (_erc != 0) { BE_SSD_EXPSPLIT_CLEANUP_EIDX(); return _erc; } \
                 file_off += (off_t)BE_SSD_EXPSPLIT_IO_WIN; \
                 io_filled = 0u; \
             } \
@@ -5492,6 +5587,26 @@ static inline int be_ssd_stream_write_single_pass_flags(
             _fh.mode = 0u; \
             _fbody = raw_chunk; \
         } \
+        if (!eidx_oom) { \
+            if (eidx_cnt == eidx_cap) { \
+                size_t _nc = eidx_cap * 2u; \
+                be_ssd_eidx_entry_t *_nb = (be_ssd_eidx_entry_t *)malloc(_nc * sizeof(be_ssd_eidx_entry_t)); \
+                if (_nb) { \
+                    memcpy(_nb, eidx_arr, eidx_cnt * sizeof(be_ssd_eidx_entry_t)); \
+                    if (eidx_arr != eidx_stack) free(eidx_arr); \
+                    eidx_arr = _nb; \
+                    eidx_cap = _nc; \
+                } else { \
+                    eidx_oom = 1; \
+                } \
+            } \
+            if (!eidx_oom) { \
+                eidx_arr[eidx_cnt].file_off     = (uint64_t)file_off + (uint64_t)io_filled; \
+                eidx_arr[eidx_cnt].raw_bytes    = _fh.raw_bytes; \
+                eidx_arr[eidx_cnt].packed_bytes = _fh.packed_bytes; \
+                ++eidx_cnt; \
+            } \
+        } \
         BE_SSD_EXPSPLIT_IO_PUSH(&_fh, sizeof(_fh)); \
         BE_SSD_EXPSPLIT_IO_PUSH(_fbody, (size_t)_fh.packed_bytes); \
         chunk_filled = 0u; \
@@ -5518,8 +5633,36 @@ static inline int be_ssd_stream_write_single_pass_flags(
         BE_SSD_EXPSPLIT_FLUSH_CHUNK();
     }
 
+    /* Emit optional 'EIDX' chunk index + 32-byte aligned tail at exact EOF (ignored by legacy readers!) */
+    if (!eidx_oom && eidx_cnt >= 2u && eidx_cnt <= 0xFFFFFFFFu) {
+        uint64_t table_off = (uint64_t)file_off + (uint64_t)io_filled;
+        BE_SSD_EXPSPLIT_IO_PUSH(eidx_arr, eidx_cnt * sizeof(be_ssd_eidx_entry_t));
+        uint64_t cur_end = (uint64_t)file_off + (uint64_t)io_filled;
+        uint64_t aligned_end = be_ssd_align_up(cur_end + (uint64_t)sizeof(be_ssd_eidx_tail_t));
+        uint64_t pad_zeros = (aligned_end - (uint64_t)sizeof(be_ssd_eidx_tail_t)) - cur_end;
+        if (pad_zeros > 0ULL) {
+            uint8_t zbuf[256];
+            memset(zbuf, 0, sizeof(zbuf));
+            while (pad_zeros > 0ULL) {
+                size_t zt = (pad_zeros > (uint64_t)sizeof(zbuf)) ? sizeof(zbuf) : (size_t)pad_zeros;
+                BE_SSD_EXPSPLIT_IO_PUSH(zbuf, zt);
+                pad_zeros -= (uint64_t)zt;
+            }
+        }
+        be_ssd_eidx_tail_t tail;
+        tail.table_off     = table_off;
+        tail.n_chunks      = (uint32_t)eidx_cnt;
+        tail.flags         = codec_flags;
+        tail.payload_bytes = payload_bytes;
+        tail.magic         = BE_SSD_EIDX_MAGIC;
+        tail.version       = BE_SSD_EIDX_VERSION;
+        BE_SSD_EXPSPLIT_IO_PUSH(&tail, sizeof(tail));
+    }
+    BE_SSD_EXPSPLIT_CLEANUP_EIDX();
+
     #undef BE_SSD_EXPSPLIT_FLUSH_CHUNK
     #undef BE_SSD_EXPSPLIT_IO_PUSH
+    #undef BE_SSD_EXPSPLIT_CLEANUP_EIDX
 
     uint64_t sum_lo = 0ULL, sum_hi = 0ULL;
     be_ssd_sum_128_final(&sum, &sum_lo, &sum_hi);
@@ -5558,7 +5701,564 @@ static inline int be_ssd_stream_write_single_pass_flags(
  * transparently unpacks framed NEON exponent-split streams directly into target scatter-gather
  * `iovs` (0 heap allocations!), and computes the full PR #58 8-lane 128-bit checksum inline.
  */
-static inline int be_ssd_stream_read_single_pass_auto(
+#if BE_SSD_HAS_GCD
+/* Binary-search logical byte offset inside precomputed iov_starts[0..n_iovs]. */
+static inline size_t be_ssd_find_iov_idx(const uint64_t *iov_starts, size_t n_iovs, uint64_t logical_off) {
+    size_t lo = 0u, hi = n_iovs;
+    while (lo + 1u < hi) {
+        size_t mid = lo + ((hi - lo) >> 1u);
+        if (iov_starts[mid] <= logical_off) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
+/* Direct zero-bounce preadv into a logical slice [logical_off, logical_off + len) of iovs[]. */
+static inline int be_ssd_iov_pread_slice(
+    int fd, uint64_t file_off,
+    const be_ssd_iov_t *iovs, const uint64_t *iov_starts, size_t n_iovs,
+    uint64_t logical_off, size_t len, uint64_t *out_bytes)
+{
+    size_t idx = be_ssd_find_iov_idx(iov_starts, n_iovs, logical_off);
+    uint64_t cur_log = logical_off;
+    uint64_t cur_file = file_off;
+    size_t rem = len;
+    struct iovec vecs[256];
+    uint64_t tot_got = 0ULL;
+
+    while (rem > 0u && idx < n_iovs) {
+        size_t nv = 0u;
+        while (nv < 256u && rem > 0u && idx < n_iovs) {
+            if (!iovs[idx].ptr || iovs[idx].len == 0u) { ++idx; continue; }
+            uint64_t ioff = cur_log - iov_starts[idx];
+            if (ioff >= (uint64_t)iovs[idx].len) { ++idx; continue; }
+            size_t avail = (size_t)((uint64_t)iovs[idx].len - ioff);
+            size_t take = (rem < avail) ? rem : avail;
+            vecs[nv].iov_base = (uint8_t *)iovs[idx].ptr + ioff;
+            vecs[nv].iov_len  = take;
+            ++nv;
+            cur_log += (uint64_t)take;
+            rem -= take;
+            if (ioff + (uint64_t)take >= (uint64_t)iovs[idx].len) ++idx;
+        }
+        if (nv == 0u) break;
+        uint64_t got = 0ULL;
+        int rc = be_ssd_preadv_all(fd, vecs, nv, cur_file, &got, NULL);
+        cur_file += got;
+        tot_got += got;
+        if (rc != 0) {
+            if (out_bytes) *out_bytes = tot_got;
+            return rc;
+        }
+    }
+    if (out_bytes) *out_bytes = tot_got;
+    return (rem == 0u) ? 0 : -EIO;
+}
+
+/* Scatter-copy unpacked raw chunk into logical slice [logical_off, logical_off + len) of iovs[]. */
+static inline void be_ssd_iov_scatter_slice(
+    const uint8_t *src,
+    const be_ssd_iov_t *iovs, const uint64_t *iov_starts, size_t n_iovs,
+    uint64_t logical_off, size_t len)
+{
+    size_t idx = be_ssd_find_iov_idx(iov_starts, n_iovs, logical_off);
+    uint64_t cur_log = logical_off;
+    size_t rem = len;
+    const uint8_t *sp = src;
+    while (rem > 0u && idx < n_iovs) {
+        if (!iovs[idx].ptr || iovs[idx].len == 0u) { ++idx; continue; }
+        uint64_t ioff = cur_log - iov_starts[idx];
+        if (ioff >= (uint64_t)iovs[idx].len) { ++idx; continue; }
+        size_t avail = (size_t)((uint64_t)iovs[idx].len - ioff);
+        size_t take = (rem < avail) ? rem : avail;
+        memcpy((uint8_t *)iovs[idx].ptr + ioff, sp, take);
+        sp += take;
+        cur_log += (uint64_t)take;
+        rem -= take;
+        if (ioff + (uint64_t)take >= (uint64_t)iovs[idx].len) ++idx;
+    }
+}
+
+/* Update PR #58 128-bit checksum directly over logical slice [logical_off, logical_off + len) of iovs[]. */
+static inline void be_ssd_iov_sum_slice(
+    be_ssd_sum_state_t *sum,
+    const be_ssd_iov_t *iovs, const uint64_t *iov_starts, size_t n_iovs,
+    uint64_t logical_off, size_t len)
+{
+    size_t idx = be_ssd_find_iov_idx(iov_starts, n_iovs, logical_off);
+    uint64_t cur_log = logical_off;
+    size_t rem = len;
+    while (rem > 0u && idx < n_iovs) {
+        if (!iovs[idx].ptr || iovs[idx].len == 0u) { ++idx; continue; }
+        uint64_t ioff = cur_log - iov_starts[idx];
+        if (ioff >= (uint64_t)iovs[idx].len) { ++idx; continue; }
+        size_t avail = (size_t)((uint64_t)iovs[idx].len - ioff);
+        size_t take = (rem < avail) ? rem : avail;
+        be_ssd_sum_128_update(sum, (const uint8_t *)iovs[idx].ptr + ioff, take);
+        cur_log += (uint64_t)take;
+        rem -= take;
+        if (ioff + (uint64_t)take >= (uint64_t)iovs[idx].len) ++idx;
+    }
+}
+
+typedef struct be_ssd_gcd_raw_ctx {
+    int fd;
+    size_t hdr_len;
+    const be_ssd_iov_t *iovs;
+    const uint64_t *iov_starts;
+    size_t n_iovs;
+    const uint64_t *stripe_offs;
+    const size_t *stripe_lens;
+    size_t n_stripes;
+    uint32_t *done;
+    uint32_t next_stripe;
+    int first_err;
+    uint64_t phys_sum;
+    be_ssd_sum_state_t sum;
+} be_ssd_gcd_raw_ctx_t;
+
+static void be_ssd_gcd_raw_work(void *vctx, size_t wid) {
+    be_ssd_gcd_raw_ctx_t *ctx = (be_ssd_gcd_raw_ctx_t *)vctx;
+    if (wid == 0u) {
+        /* Dedicated sequential PR #58 checksum lane overlapped with 8 parallel NVMe pread workers! */
+        for (size_t s = 0u; s < ctx->n_stripes; ++s) {
+            uint32_t spins = 0u;
+            while (__atomic_load_n(&ctx->done[s], __ATOMIC_ACQUIRE) == 0u) {
+                if (__atomic_load_n(&ctx->first_err, __ATOMIC_ACQUIRE) != 0) return;
+                if (++spins > 128u) { usleep(25u); spins = 0u; }
+            }
+            if (__atomic_load_n(&ctx->first_err, __ATOMIC_ACQUIRE) != 0) return;
+            be_ssd_iov_sum_slice(&ctx->sum, ctx->iovs, ctx->iov_starts, ctx->n_iovs,
+                                 ctx->stripe_offs[s], ctx->stripe_lens[s]);
+        }
+        return;
+    }
+    for (;;) {
+        if (__atomic_load_n(&ctx->first_err, __ATOMIC_ACQUIRE) != 0) return;
+        uint32_t s = __atomic_fetch_add(&ctx->next_stripe, 1u, __ATOMIC_RELAXED);
+        if ((size_t)s >= ctx->n_stripes) return;
+        uint64_t got = 0ULL;
+        int rc = be_ssd_iov_pread_slice(
+            ctx->fd, (uint64_t)ctx->hdr_len + ctx->stripe_offs[s],
+            ctx->iovs, ctx->iov_starts, ctx->n_iovs,
+            ctx->stripe_offs[s], ctx->stripe_lens[s], &got);
+        __atomic_fetch_add(&ctx->phys_sum, got, __ATOMIC_RELAXED);
+        if (rc != 0) {
+            int expected = 0;
+            __atomic_compare_exchange_n(&ctx->first_err, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+            return;
+        }
+        __atomic_store_n(&ctx->done[s], 1u, __ATOMIC_RELEASE);
+    }
+}
+
+static inline int be_ssd_parallel_read_uncompressed_gcd(
+    int fd,
+    uint64_t max_file_bytes,
+    size_t hdr_len,
+    const be_ssd_iov_t *iovs,
+    size_t n_iovs,
+    uint64_t expected_payload_bytes,
+    uint32_t max_readers,
+    uint64_t *out_sum_lo,
+    uint64_t *out_sum_hi,
+    uint64_t *out_phys_read)
+{
+    const uint64_t raw_need = (uint64_t)hdr_len + expected_payload_bytes;
+    if (max_file_bytes < raw_need) return 1;
+
+    uint64_t starts_stack[513];
+    uint64_t *iov_starts = starts_stack;
+    if (n_iovs + 1u > 513u) {
+        iov_starts = (uint64_t *)malloc((n_iovs + 1u) * sizeof(uint64_t));
+        if (!iov_starts) return -3;
+    }
+    uint64_t acc = 0ULL;
+    for (size_t i = 0u; i < n_iovs; ++i) {
+        iov_starts[i] = acc;
+        acc += (uint64_t)iovs[i].len;
+    }
+    iov_starts[n_iovs] = acc;
+    if (acc < expected_payload_bytes) {
+        if (iov_starts != starts_stack) free(iov_starts);
+        return -2;
+    }
+
+    const uint64_t stripe_sz = (expected_payload_bytes >= (256ULL << 20)) ? (8ULL << 20) : (4ULL << 20);
+    size_t max_stripes = (size_t)((expected_payload_bytes + stripe_sz - 1ULL) / stripe_sz) + 2u;
+    uint64_t s_offs_stack[512];
+    size_t   s_lens_stack[512];
+    uint32_t s_done_stack[512];
+    uint64_t *s_offs = s_offs_stack;
+    size_t   *s_lens = s_lens_stack;
+    uint32_t *s_done = s_done_stack;
+    if (max_stripes > 512u) {
+        s_offs = (uint64_t *)malloc(max_stripes * sizeof(uint64_t));
+        s_lens = (size_t *)malloc(max_stripes * sizeof(size_t));
+        s_done = (uint32_t *)malloc(max_stripes * sizeof(uint32_t));
+        if (!s_offs || !s_lens || !s_done) {
+            if (s_offs) free(s_offs);
+            if (s_lens) free(s_lens);
+            if (s_done) free(s_done);
+            if (iov_starts != starts_stack) free(iov_starts);
+            return -3;
+        }
+    }
+
+    /* Partition payload so interior stripes start on 64 KiB aligned disk offsets! */
+    size_t ns = 0u;
+    uint64_t pos = 0ULL;
+    while (pos < expected_payload_bytes) {
+        uint64_t end = pos + stripe_sz;
+        if (end < expected_payload_bytes) {
+            uint64_t disk_end = (uint64_t)hdr_len + end;
+            uint64_t aligned_disk_end = (disk_end + 65535ULL) & ~65535ULL;
+            uint64_t aligned_log_end = aligned_disk_end - (uint64_t)hdr_len;
+            if (aligned_log_end > pos && aligned_log_end <= expected_payload_bytes) {
+                end = aligned_log_end;
+            }
+        } else {
+            end = expected_payload_bytes;
+        }
+        s_offs[ns] = pos;
+        s_lens[ns] = (size_t)(end - pos);
+        s_done[ns] = 0u;
+        ++ns;
+        pos = end;
+    }
+
+    be_ssd_gcd_raw_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.fd          = fd;
+    ctx.hdr_len     = hdr_len;
+    ctx.iovs        = iovs;
+    ctx.iov_starts  = iov_starts;
+    ctx.n_iovs      = n_iovs;
+    ctx.stripe_offs = s_offs;
+    ctx.stripe_lens = s_lens;
+    ctx.n_stripes   = ns;
+    ctx.done        = s_done;
+    ctx.next_stripe = 0u;
+    ctx.first_err   = 0;
+    ctx.phys_sum    = (uint64_t)hdr_len;
+    be_ssd_sum_128_init(&ctx.sum, expected_payload_bytes);
+
+    uint32_t n_readers = (max_readers > 0u) ? max_readers : 8u;
+    if ((size_t)n_readers > ns) n_readers = (uint32_t)ns;
+    if (n_readers < 1u) n_readers = 1u;
+
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_apply_f((size_t)n_readers + 1u, q, &ctx, be_ssd_gcd_raw_work);
+
+    if (out_phys_read) *out_phys_read = ctx.phys_sum;
+    int rc = ctx.first_err;
+    if (rc == 0) {
+        be_ssd_sum_128_final(&ctx.sum, out_sum_lo, out_sum_hi);
+    }
+
+    if (s_offs != s_offs_stack) { free(s_offs); free(s_lens); free(s_done); }
+    if (iov_starts != starts_stack) free(iov_starts);
+    return rc;
+}
+
+typedef struct be_ssd_gcd_eidx_ctx {
+    int fd;
+    uint32_t cflags;
+    const be_ssd_iov_t *iovs;
+    const uint64_t *iov_starts;
+    size_t n_iovs;
+    const be_ssd_eidx_entry_t *entries;
+    const uint64_t *raw_offs;
+    size_t n_chunks;
+    size_t batch_chunks;
+    size_t n_batches;
+    size_t max_batch_comp_bytes;
+    uint32_t *batch_done;
+    uint32_t next_batch;
+    int first_err;
+    uint64_t phys_sum;
+    be_ssd_sum_state_t sum;
+} be_ssd_gcd_eidx_ctx_t;
+
+static void be_ssd_gcd_eidx_work(void *vctx, size_t wid) {
+    be_ssd_gcd_eidx_ctx_t *ctx = (be_ssd_gcd_eidx_ctx_t *)vctx;
+    if (wid == 0u) {
+        /* Dedicated sequential PR #58 checksum lane overlapped with 8-core parallel pread + ELZ2 decode! */
+        for (size_t b = 0u; b < ctx->n_batches; ++b) {
+            uint32_t spins = 0u;
+            while (__atomic_load_n(&ctx->batch_done[b], __ATOMIC_ACQUIRE) == 0u) {
+                if (__atomic_load_n(&ctx->first_err, __ATOMIC_ACQUIRE) != 0) return;
+                if (++spins > 128u) { usleep(25u); spins = 0u; }
+            }
+            if (__atomic_load_n(&ctx->first_err, __ATOMIC_ACQUIRE) != 0) return;
+            size_t c0 = b * ctx->batch_chunks;
+            size_t c1 = c0 + ctx->batch_chunks;
+            if (c1 > ctx->n_chunks) c1 = ctx->n_chunks;
+            uint64_t roff = ctx->raw_offs[c0];
+            size_t rlen = (size_t)(ctx->raw_offs[c1] - roff);
+            be_ssd_iov_sum_slice(&ctx->sum, ctx->iovs, ctx->iov_starts, ctx->n_iovs, roff, rlen);
+        }
+        return;
+    }
+
+    /* Transient per-worker mmap scratch (munmap'd immediately before return -> 0.0 MiB retained RSS!). */
+    const size_t comp_cap = (size_t)be_ssd_align_up((uint64_t)ctx->max_batch_comp_bytes);
+    const size_t raw_cap  = (size_t)be_ssd_align_up((uint64_t)BE_SSD_EXPSPLIT_CHUNK_BYTES);
+    const size_t tot_map  = comp_cap + raw_cap;
+    uint8_t *scratch = (uint8_t *)mmap(NULL, tot_map, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (scratch == MAP_FAILED || !scratch) {
+        int expected = 0;
+        __atomic_compare_exchange_n(&ctx->first_err, &expected, -3, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        return;
+    }
+    uint8_t *comp_buf = scratch;
+    uint8_t *raw_tmp  = scratch + comp_cap;
+    const uint32_t exp_elz2_mode = be_ssd_flag_to_elz2_mode(ctx->cflags);
+
+    for (;;) {
+        if (__atomic_load_n(&ctx->first_err, __ATOMIC_ACQUIRE) != 0) break;
+        uint32_t b = __atomic_fetch_add(&ctx->next_batch, 1u, __ATOMIC_RELAXED);
+        if ((size_t)b >= ctx->n_batches) break;
+
+        size_t c0 = (size_t)b * ctx->batch_chunks;
+        size_t c1 = c0 + ctx->batch_chunks;
+        if (c1 > ctx->n_chunks) c1 = ctx->n_chunks;
+
+        uint64_t f0 = ctx->entries[c0].file_off;
+        uint64_t f1 = ctx->entries[c1 - 1u].file_off + (uint64_t)sizeof(be_ssd_expsplit_frame_hdr_t) +
+                      (uint64_t)ctx->entries[c1 - 1u].packed_bytes;
+        size_t want_disk = (size_t)(f1 - f0);
+        size_t got = be_ssd_pread_chunk(ctx->fd, comp_buf, want_disk, f0);
+        __atomic_fetch_add(&ctx->phys_sum, (uint64_t)got, __ATOMIC_RELAXED);
+        if (got < want_disk) {
+            int expected = 0;
+            __atomic_compare_exchange_n(&ctx->first_err, &expected, -4, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+            break;
+        }
+
+        int batch_bad = 0;
+        for (size_t c = c0; c < c1; ++c) {
+            const be_ssd_eidx_entry_t *ent = &ctx->entries[c];
+            size_t rel = (size_t)(ent->file_off - f0);
+            be_ssd_expsplit_frame_hdr_t fhdr;
+            memcpy(&fhdr, comp_buf + rel, sizeof(fhdr));
+            if (fhdr.magic != BE_SSD_EXPSPLIT_FRAME_MAGIC ||
+                fhdr.raw_bytes != ent->raw_bytes ||
+                fhdr.packed_bytes != ent->packed_bytes ||
+                fhdr.raw_bytes == 0u ||
+                fhdr.raw_bytes > BE_SSD_EXPSPLIT_CHUNK_BYTES) {
+                batch_bad = -4;
+                break;
+            }
+            const uint8_t *body = comp_buf + rel + sizeof(fhdr);
+            const uint64_t dst_log = ctx->raw_offs[c];
+            const size_t rlen = (size_t)fhdr.raw_bytes;
+
+            if (fhdr.mode == 0u) {
+                if (fhdr.packed_bytes != fhdr.raw_bytes) { batch_bad = -4; break; }
+                be_ssd_iov_scatter_slice(body, ctx->iovs, ctx->iov_starts, ctx->n_iovs, dst_log, rlen);
+            } else if ((fhdr.mode == 1u && ctx->cflags == BE_SSD_FLAG_EXPSPLIT_BF16) ||
+                       (fhdr.mode == 2u && ctx->cflags == BE_SSD_FLAG_EXPSPLIT_F16) ||
+                       (fhdr.mode >= BE_SSD_ELZ2_MODE_BF16 && fhdr.mode == exp_elz2_mode)) {
+                const int is_v2 = (fhdr.mode >= BE_SSD_ELZ2_MODE_BF16) ? 1 : 0;
+                if ((!is_v2 && (rlen & 1u) != 0u) || fhdr.packed_bytes < 24u || fhdr.packed_bytes > fhdr.raw_bytes) {
+                    batch_bad = -4;
+                    break;
+                }
+                /* Unpack directly into destination iov if contiguous within 1 iov; else raw_tmp + scatter */
+                size_t iidx = be_ssd_find_iov_idx(ctx->iov_starts, ctx->n_iovs, dst_log);
+                uint64_t ioff = dst_log - ctx->iov_starts[iidx];
+                uint8_t *direct_dst = NULL;
+                if (iidx < ctx->n_iovs && ctx->iovs[iidx].ptr &&
+                    ioff + (uint64_t)rlen <= (uint64_t)ctx->iovs[iidx].len) {
+                    uint8_t *cand = (uint8_t *)ctx->iovs[iidx].ptr + ioff;
+                    if (is_v2 || (((uintptr_t)cand & 1u) == 0u)) direct_dst = cand;
+                }
+                uint8_t *udst = direct_dst ? direct_dst : raw_tmp;
+                int uok = is_v2
+                    ? be_ssd_elz2_unpack_impl(body, (size_t)fhdr.packed_bytes, fhdr.mode, udst, rlen)
+                    : ((fhdr.mode == 1u)
+                        ? be_ssd_expsplit_unpack_bf16(body, (size_t)fhdr.packed_bytes, (uint16_t *)udst, rlen >> 1u)
+                        : be_ssd_expsplit_unpack_f16(body, (size_t)fhdr.packed_bytes, (uint16_t *)udst, rlen >> 1u));
+                if (!uok) { batch_bad = -4; break; }
+                if (!direct_dst) {
+                    be_ssd_iov_scatter_slice(raw_tmp, ctx->iovs, ctx->iov_starts, ctx->n_iovs, dst_log, rlen);
+                }
+            } else {
+                batch_bad = -4;
+                break;
+            }
+        }
+        if (batch_bad != 0) {
+            int expected = 0;
+            __atomic_compare_exchange_n(&ctx->first_err, &expected, batch_bad, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+            break;
+        }
+        __atomic_store_n(&ctx->batch_done[b], 1u, __ATOMIC_RELEASE);
+    }
+
+    (void)munmap(scratch, tot_map);
+}
+
+/* Returns: 0 on parallel restore success, 2 if no valid 'EIDX' footer (caller falls back to legacy),
+ * or negative error (-4 checksum/corrupt, -2/-3 cap/oom). */
+static inline int be_ssd_parallel_read_eidx_gcd(
+    int fd,
+    uint64_t max_file_bytes,
+    size_t hdr_len,
+    uint32_t cflags,
+    const be_ssd_iov_t *iovs,
+    size_t n_iovs,
+    uint64_t expected_payload_bytes,
+    uint32_t max_readers,
+    uint64_t *out_sum_lo,
+    uint64_t *out_sum_hi,
+    uint64_t *out_phys_read)
+{
+    if (max_file_bytes < (uint64_t)hdr_len + (uint64_t)sizeof(be_ssd_eidx_tail_t)) return 2;
+
+    be_ssd_eidx_tail_t tail;
+    if (be_ssd_pread_chunk(fd, (uint8_t *)&tail, sizeof(tail), max_file_bytes - (uint64_t)sizeof(tail)) != sizeof(tail)) {
+        return 2;
+    }
+    if (tail.magic != BE_SSD_EIDX_MAGIC || tail.version != BE_SSD_EIDX_VERSION ||
+        tail.flags != cflags || tail.payload_bytes != expected_payload_bytes ||
+        tail.n_chunks < 2u || tail.n_chunks > (1u << 20)) {
+        return 2;
+    }
+    uint64_t tbl_bytes = (uint64_t)tail.n_chunks * (uint64_t)sizeof(be_ssd_eidx_entry_t);
+    if (tail.table_off < (uint64_t)hdr_len ||
+        tail.table_off + tbl_bytes > max_file_bytes - (uint64_t)sizeof(tail)) {
+        return 2;
+    }
+
+    const size_t nc = (size_t)tail.n_chunks;
+    be_ssd_eidx_entry_t ent_stack[2048];
+    uint64_t roff_stack[2049];
+    be_ssd_eidx_entry_t *entries = ent_stack;
+    uint64_t *raw_offs = roff_stack;
+    if (nc > 2048u) {
+        entries  = (be_ssd_eidx_entry_t *)malloc(nc * sizeof(be_ssd_eidx_entry_t));
+        raw_offs = (uint64_t *)malloc((nc + 1u) * sizeof(uint64_t));
+        if (!entries || !raw_offs) {
+            if (entries) free(entries);
+            if (raw_offs) free(raw_offs);
+            return 2;
+        }
+    }
+    if (be_ssd_pread_chunk(fd, (uint8_t *)entries, (size_t)tbl_bytes, tail.table_off) != (size_t)tbl_bytes) {
+        if (entries != ent_stack) { free(entries); free(raw_offs); }
+        return 2;
+    }
+
+    /* Validate table monotonicity, contiguous frames, and exact total logical bytes */
+    uint64_t cur_raw = 0ULL;
+    uint64_t prev_end = (uint64_t)hdr_len;
+    int valid_tbl = 1;
+    for (size_t c = 0u; c < nc; ++c) {
+        raw_offs[c] = cur_raw;
+        if (entries[c].raw_bytes == 0u || entries[c].raw_bytes > BE_SSD_EXPSPLIT_CHUNK_BYTES ||
+            entries[c].packed_bytes == 0u || entries[c].packed_bytes > entries[c].raw_bytes ||
+            entries[c].file_off != prev_end) {
+            valid_tbl = 0;
+            break;
+        }
+        cur_raw += (uint64_t)entries[c].raw_bytes;
+        prev_end = entries[c].file_off + (uint64_t)sizeof(be_ssd_expsplit_frame_hdr_t) + (uint64_t)entries[c].packed_bytes;
+        if (prev_end > tail.table_off) { valid_tbl = 0; break; }
+    }
+    raw_offs[nc] = cur_raw;
+    if (!valid_tbl || cur_raw != expected_payload_bytes) {
+        if (entries != ent_stack) { free(entries); free(raw_offs); }
+        return 2;
+    }
+
+    uint64_t starts_stack[513];
+    uint64_t *iov_starts = starts_stack;
+    if (n_iovs + 1u > 513u) {
+        iov_starts = (uint64_t *)malloc((n_iovs + 1u) * sizeof(uint64_t));
+        if (!iov_starts) {
+            if (entries != ent_stack) { free(entries); free(raw_offs); }
+            return -3;
+        }
+    }
+    uint64_t acc = 0ULL;
+    for (size_t i = 0u; i < n_iovs; ++i) {
+        iov_starts[i] = acc;
+        acc += (uint64_t)iovs[i].len;
+    }
+    iov_starts[n_iovs] = acc;
+    if (acc < expected_payload_bytes) {
+        if (iov_starts != starts_stack) free(iov_starts);
+        if (entries != ent_stack) { free(entries); free(raw_offs); }
+        return -2;
+    }
+
+    const size_t batch_chunks = (nc >= 64u) ? 4u : ((nc >= 16u) ? 2u : 1u);
+    const size_t n_batches = (nc + batch_chunks - 1u) / batch_chunks;
+    size_t max_bcomp = 0u;
+    for (size_t b = 0u; b < n_batches; ++b) {
+        size_t c0 = b * batch_chunks;
+        size_t c1 = c0 + batch_chunks;
+        if (c1 > nc) c1 = nc;
+        uint64_t span = (entries[c1 - 1u].file_off + (uint64_t)sizeof(be_ssd_expsplit_frame_hdr_t) +
+                         (uint64_t)entries[c1 - 1u].packed_bytes) - entries[c0].file_off;
+        if ((size_t)span > max_bcomp) max_bcomp = (size_t)span;
+    }
+
+    uint32_t bdone_stack[2048];
+    uint32_t *batch_done = bdone_stack;
+    if (n_batches > 2048u) {
+        batch_done = (uint32_t *)calloc(n_batches, sizeof(uint32_t));
+        if (!batch_done) {
+            if (iov_starts != starts_stack) free(iov_starts);
+            if (entries != ent_stack) { free(entries); free(raw_offs); }
+            return -3;
+        }
+    } else {
+        memset(batch_done, 0, n_batches * sizeof(uint32_t));
+    }
+
+    be_ssd_gcd_eidx_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.fd                   = fd;
+    ctx.cflags               = cflags;
+    ctx.iovs                 = iovs;
+    ctx.iov_starts           = iov_starts;
+    ctx.n_iovs               = n_iovs;
+    ctx.entries              = entries;
+    ctx.raw_offs             = raw_offs;
+    ctx.n_chunks             = nc;
+    ctx.batch_chunks         = batch_chunks;
+    ctx.n_batches            = n_batches;
+    ctx.max_batch_comp_bytes = max_bcomp;
+    ctx.batch_done           = batch_done;
+    ctx.next_batch           = 0u;
+    ctx.first_err            = 0;
+    ctx.phys_sum             = (uint64_t)hdr_len + tbl_bytes + (uint64_t)sizeof(tail);
+    be_ssd_sum_128_init(&ctx.sum, expected_payload_bytes);
+
+    uint32_t n_readers = (max_readers > 0u) ? max_readers : 8u;
+    if ((size_t)n_readers > n_batches) n_readers = (uint32_t)n_batches;
+    if (n_readers < 1u) n_readers = 1u;
+
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_apply_f((size_t)n_readers + 1u, q, &ctx, be_ssd_gcd_eidx_work);
+
+    if (out_phys_read) *out_phys_read = ctx.phys_sum;
+    int rc = ctx.first_err;
+    if (rc == 0) {
+        be_ssd_sum_128_final(&ctx.sum, out_sum_lo, out_sum_hi);
+    }
+
+    if (batch_done != bdone_stack) free(batch_done);
+    if (iov_starts != starts_stack) free(iov_starts);
+    if (entries != ent_stack) { free(entries); free(raw_offs); }
+    return rc;
+}
+#endif /* BE_SSD_HAS_GCD */
+
+static inline int be_ssd_stream_read_single_pass_auto_ex(
     int fd,
     uint8_t *bounce4m,
     uint64_t max_file_bytes,
@@ -5569,14 +6269,69 @@ static inline int be_ssd_stream_read_single_pass_auto(
     const be_ssd_iov_t *iovs,
     size_t n_iovs,
     uint64_t expected_payload_bytes,
+    uint32_t max_gcd_readers,
     uint32_t *out_codec_flags,
     uint64_t *out_sum_lo,
     uint64_t *out_sum_hi,
     uint64_t *out_phys_read)
 {
     if (out_phys_read) *out_phys_read = 0ULL;
-    if (!bounce4m || !out_hdr || hdr_len == 0u || hdr_len > BE_SSD_ALIGN) return -3;
+    if (!out_hdr || hdr_len == 0u || hdr_len > BE_SSD_ALIGN) return -3;
     if (max_file_bytes < (uint64_t)hdr_len) return 1;
+
+    be_ssd_restore_io_enter();
+
+#if BE_SSD_HAS_GCD
+    /* Fast Parallel Multi-Queue pread + Chunk-Parallel ELZ2 + Overlapped PR #58 Checksum (>= 4 MiB) */
+    if (expected_payload_bytes >= (4ULL << 20) && iovs && n_iovs > 0u) {
+        uint8_t hdr_pg[BE_SSD_ALIGN];
+        size_t hwant = (max_file_bytes < (uint64_t)BE_SSD_ALIGN) ? (size_t)max_file_bytes : BE_SSD_ALIGN;
+        size_t hgot = be_ssd_pread_chunk(fd, hdr_pg, hwant, 0ULL);
+        if (hgot >= hdr_len) {
+            memcpy(out_hdr, hdr_pg, hdr_len);
+            uint32_t cflags_p = BE_SSD_FLAG_NONE;
+            int flg_ok = 0;
+            if (flags_width == 4u) {
+                uint32_t raw_f = 0u;
+                memcpy(&raw_f, (const uint8_t *)out_hdr + flags_off, 4u);
+                if (be_ssd_valid_codec_flags(raw_f)) { cflags_p = raw_f; flg_ok = 1; }
+            } else if (flags_width == 8u) {
+                uint64_t raw_f64 = 0ULL;
+                memcpy(&raw_f64, (const uint8_t *)out_hdr + flags_off, 8u);
+                if ((raw_f64 >> 32u) == 0ULL && be_ssd_valid_codec_flags((uint32_t)raw_f64)) {
+                    cflags_p = (uint32_t)raw_f64;
+                    flg_ok = 1;
+                }
+            }
+            if (!flg_ok) {
+                if (out_phys_read) *out_phys_read = (uint64_t)hgot;
+                be_ssd_restore_io_exit();
+                return -4;
+            }
+            if (out_codec_flags) *out_codec_flags = cflags_p;
+            if (cflags_p == BE_SSD_FLAG_NONE) {
+                int prc = be_ssd_parallel_read_uncompressed_gcd(
+                    fd, max_file_bytes, hdr_len, iovs, n_iovs, expected_payload_bytes,
+                    max_gcd_readers, out_sum_lo, out_sum_hi, out_phys_read);
+                be_ssd_restore_io_exit();
+                return prc;
+            } else {
+                int prc = be_ssd_parallel_read_eidx_gcd(
+                    fd, max_file_bytes, hdr_len, cflags_p, iovs, n_iovs, expected_payload_bytes,
+                    max_gcd_readers, out_sum_lo, out_sum_hi, out_phys_read);
+                if (prc != 2) {
+                    be_ssd_restore_io_exit();
+                    return prc;
+                }
+                /* Legacy compressed slab without 'EIDX' footer: fall through seamlessly to single-pass! */
+            }
+        }
+    }
+#else
+    (void)max_gcd_readers;
+#endif
+
+    if (!bounce4m) { be_ssd_restore_io_exit(); return -3; }
 
     size_t first_want = (max_file_bytes > (uint64_t)BE_SSD_EXPSPLIT_IO_WIN)
         ? BE_SSD_EXPSPLIT_IO_WIN : (size_t)max_file_bytes;
@@ -5584,6 +6339,7 @@ static inline int be_ssd_stream_read_single_pass_auto(
     uint64_t file_pos = (uint64_t)got;
     if (got < hdr_len) {
         if (out_phys_read) *out_phys_read = file_pos;
+        be_ssd_restore_io_exit();
         return 1;
     }
     memcpy(out_hdr, bounce4m, hdr_len);
@@ -5594,6 +6350,7 @@ static inline int be_ssd_stream_read_single_pass_auto(
         memcpy(&raw_f, (const uint8_t *)out_hdr + flags_off, 4u);
         if (!be_ssd_valid_codec_flags(raw_f)) {
             if (out_phys_read) *out_phys_read = file_pos;
+            be_ssd_restore_io_exit();
             return -4;
         }
         cflags = raw_f;
@@ -5602,10 +6359,12 @@ static inline int be_ssd_stream_read_single_pass_auto(
         memcpy(&raw_f64, (const uint8_t *)out_hdr + flags_off, 8u);
         if ((raw_f64 >> 32u) != 0ULL || !be_ssd_valid_codec_flags((uint32_t)raw_f64)) {
             if (out_phys_read) *out_phys_read = file_pos;
+            be_ssd_restore_io_exit();
             return -4;
         }
         cflags = (uint32_t)raw_f64;
     } else {
+        be_ssd_restore_io_exit();
         return -1;
     }
     if (out_codec_flags) *out_codec_flags = cflags;
@@ -5620,6 +6379,7 @@ static inline int be_ssd_stream_read_single_pass_auto(
         const uint64_t raw_need = (uint64_t)hdr_len + expected_payload_bytes;
         if (max_file_bytes < raw_need) {
             if (out_phys_read) *out_phys_read = file_pos;
+            be_ssd_restore_io_exit();
             return 1;
         }
         const uint64_t raw_aligned = be_ssd_align_up(raw_need);
@@ -5657,6 +6417,7 @@ static inline int be_ssd_stream_read_single_pass_auto(
         }
 
         if (out_phys_read) *out_phys_read = file_pos;
+        be_ssd_restore_io_exit();
         if (pay_got < expected_payload_bytes) return 1;
         be_ssd_sum_128_final(&sum, out_sum_lo, out_sum_hi);
         return 0;
@@ -5675,6 +6436,7 @@ static inline int be_ssd_stream_read_single_pass_auto(
             if (cur == got) { \
                 if (file_pos >= max_file_bytes) { \
                     if (out_phys_read) *out_phys_read = file_pos; \
+                    be_ssd_restore_io_exit(); \
                     return (ON_EOF_RC); \
                 } \
                 uint64_t _frem = max_file_bytes - file_pos; \
@@ -5682,6 +6444,7 @@ static inline int be_ssd_stream_read_single_pass_auto(
                 got = be_ssd_pread_chunk(fd, io_win, _fwant, file_pos); \
                 if (got == 0u) { \
                     if (out_phys_read) *out_phys_read = file_pos; \
+                    be_ssd_restore_io_exit(); \
                     return (ON_EOF_RC); \
                 } \
                 file_pos += (uint64_t)got; \
@@ -5706,6 +6469,7 @@ static inline int be_ssd_stream_read_single_pass_auto(
             } \
             if (iov_idx >= n_iovs) { \
                 if (out_phys_read) *out_phys_read = file_pos; \
+                be_ssd_restore_io_exit(); \
                 return -2; \
             } \
             size_t _riov = iovs[iov_idx].len - iov_off; \
@@ -5729,12 +6493,14 @@ static inline int be_ssd_stream_read_single_pass_auto(
             fhdr.raw_bytes > BE_SSD_EXPSPLIT_CHUNK_BYTES ||
             (uint64_t)fhdr.raw_bytes > (expected_payload_bytes - pay_got)) {
             if (out_phys_read) *out_phys_read = file_pos;
+            be_ssd_restore_io_exit();
             return -4;
         }
 
         if (fhdr.mode == 0u) {
             if (fhdr.packed_bytes != fhdr.raw_bytes) {
                 if (out_phys_read) *out_phys_read = file_pos;
+                be_ssd_restore_io_exit();
                 return -4;
             }
             BE_SSD_EXPSPLIT_IO_PULL(raw_chunk, (size_t)fhdr.raw_bytes, -4);
@@ -5750,6 +6516,7 @@ static inline int be_ssd_stream_read_single_pass_auto(
                 fhdr.packed_bytes > fhdr.raw_bytes ||
                 (size_t)fhdr.packed_bytes > pack_cap) {
                 if (out_phys_read) *out_phys_read = file_pos;
+                be_ssd_restore_io_exit();
                 return -4;
             }
             const uint8_t *packed_ptr = NULL;
@@ -5767,6 +6534,7 @@ static inline int be_ssd_stream_read_single_pass_auto(
             }
             if (iov_idx >= n_iovs) {
                 if (out_phys_read) *out_phys_read = file_pos;
+                be_ssd_restore_io_exit();
                 return -2;
             }
 
@@ -5782,6 +6550,7 @@ static inline int be_ssd_stream_read_single_pass_auto(
                         : be_ssd_expsplit_unpack_f16(packed_ptr, (size_t)fhdr.packed_bytes, (uint16_t *)direct_dst, n_u16));
                 if (!uok) {
                     if (out_phys_read) *out_phys_read = file_pos;
+                    be_ssd_restore_io_exit();
                     return -4;
                 }
                 be_ssd_sum_128_update(&sum, direct_dst, (size_t)fhdr.raw_bytes);
@@ -5798,6 +6567,7 @@ static inline int be_ssd_stream_read_single_pass_auto(
                         : be_ssd_expsplit_unpack_f16(packed_ptr, (size_t)fhdr.packed_bytes, (uint16_t *)raw_chunk, n_u16));
                 if (!uok) {
                     if (out_phys_read) *out_phys_read = file_pos;
+                    be_ssd_restore_io_exit();
                     return -4;
                 }
                 be_ssd_sum_128_update(&sum, raw_chunk, (size_t)fhdr.raw_bytes);
@@ -5806,6 +6576,7 @@ static inline int be_ssd_stream_read_single_pass_auto(
             pay_got += (uint64_t)fhdr.raw_bytes;
         } else {
             if (out_phys_read) *out_phys_read = file_pos;
+            be_ssd_restore_io_exit();
             return -4;
         }
     }
@@ -5814,8 +6585,30 @@ static inline int be_ssd_stream_read_single_pass_auto(
     #undef BE_SSD_EXPSPLIT_IO_PULL
 
     if (out_phys_read) *out_phys_read = file_pos;
+    be_ssd_restore_io_exit();
     be_ssd_sum_128_final(&sum, out_sum_lo, out_sum_hi);
     return 0;
+}
+
+static inline int be_ssd_stream_read_single_pass_auto(
+    int fd,
+    uint8_t *bounce4m,
+    uint64_t max_file_bytes,
+    void *out_hdr,
+    size_t hdr_len,
+    size_t flags_off,
+    size_t flags_width,
+    const be_ssd_iov_t *iovs,
+    size_t n_iovs,
+    uint64_t expected_payload_bytes,
+    uint32_t *out_codec_flags,
+    uint64_t *out_sum_lo,
+    uint64_t *out_sum_hi,
+    uint64_t *out_phys_read)
+{
+    return be_ssd_stream_read_single_pass_auto_ex(
+        fd, bounce4m, max_file_bytes, out_hdr, hdr_len, flags_off, flags_width,
+        iovs, n_iovs, expected_payload_bytes, 8u, out_codec_flags, out_sum_lo, out_sum_hi, out_phys_read);
 }
 
 /* Stream-write hdr + scatter-gather iovs through fixed 4 MiB aligned mmap bounce buffer via pwrite! */
@@ -6321,9 +7114,134 @@ static inline int be_ssd_block_get_iov(
         c->checksum_rejects++;
         return -4;
     }
-    (void)utimes(bpath, NULL);
+    /* Skip synchronous utimes() metadata write on read path to prevent APFS journal contention! */
     c->block_hits++;
     return 0;
+}
+
+#if BE_SSD_HAS_GCD
+typedef struct be_ssd_blk_par_ctx {
+    be_ssd_cache_t *c;
+    const uint64_t *block_hashes;
+    uint64_t expected_model_tag;
+    const be_ssd_iov_t *const *blk_iovs;
+    const size_t *blk_n_iovs;
+    size_t n_blocks;
+    uint32_t inner_readers;
+    int first_err;
+    uint64_t ok_hits;
+    uint64_t bad_chk;
+} be_ssd_blk_par_ctx_t;
+
+static void be_ssd_blk_par_work(void *vctx, size_t bi) {
+    be_ssd_blk_par_ctx_t *ctx = (be_ssd_blk_par_ctx_t *)vctx;
+    if (__atomic_load_n(&ctx->first_err, __ATOMIC_ACQUIRE) != 0) return;
+    const be_ssd_iov_t *iovs = ctx->blk_iovs[bi];
+    const size_t n_iovs = ctx->blk_n_iovs[bi];
+    if (!iovs || n_iovs == 0u) return;
+
+    size_t want_bytes = 0u;
+    for (size_t i = 0u; i < n_iovs; ++i) want_bytes += iovs[i].len;
+    if (want_bytes == 0u) return;
+
+    char bpath[592];
+    be_ssd_block_path(ctx->c, ctx->block_hashes[bi], bpath, sizeof(bpath));
+    int fd = be_ssd_open_direct(bpath, 0, (int)ctx->c->use_direct_io);
+    if (fd < 0) {
+        int exp = 0;
+        __atomic_compare_exchange_n(&ctx->first_err, &exp, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        return;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(be_ssd_blk_hdr_t)) {
+        close(fd);
+        int exp = 0;
+        __atomic_compare_exchange_n(&ctx->first_err, &exp, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        return;
+    }
+
+    uint8_t *local_bounce = NULL;
+    /* Only allocate transient mmap bounce if file < 4 MiB or legacy non-EIDX fallback needed */
+    if (want_bytes < (4u << 20)) {
+        void *p = mmap(NULL, BE_SSD_IO_CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p != MAP_FAILED && p) local_bounce = (uint8_t *)p;
+    }
+
+    be_ssd_blk_hdr_t bh;
+    memset(&bh, 0, sizeof(bh));
+    uint32_t cflags = BE_SSD_FLAG_NONE;
+    uint64_t chk1 = 0ULL, chk2 = 0ULL, phys = 0ULL;
+    int rc = be_ssd_stream_read_single_pass_auto_ex(
+        fd, local_bounce, (uint64_t)st.st_size, &bh, sizeof(bh),
+        offsetof(be_ssd_blk_hdr_t, reserved), sizeof(bh.reserved),
+        iovs, n_iovs, (uint64_t)want_bytes, ctx->inner_readers, &cflags, &chk1, &chk2, &phys);
+    if (rc == -3 && !local_bounce) {
+        void *p = mmap(NULL, BE_SSD_IO_CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p != MAP_FAILED && p) {
+            local_bounce = (uint8_t *)p;
+            rc = be_ssd_stream_read_single_pass_auto_ex(
+                fd, local_bounce, (uint64_t)st.st_size, &bh, sizeof(bh),
+                offsetof(be_ssd_blk_hdr_t, reserved), sizeof(bh.reserved),
+                iovs, n_iovs, (uint64_t)want_bytes, ctx->inner_readers, &cflags, &chk1, &chk2, &phys);
+        }
+    }
+    close(fd);
+    if (local_bounce) (void)munmap(local_bounce, BE_SSD_IO_CHUNK);
+
+    if (rc == 0 &&
+        (bh.magic != BE_SSD_BLK_MAGIC || bh.version != BE_SSD_BLK_VERSION ||
+         bh.block_hash != ctx->block_hashes[bi] ||
+         (ctx->expected_model_tag != 0ULL && bh.model_tag != ctx->expected_model_tag) ||
+         bh.payload_bytes != (uint64_t)want_bytes ||
+         chk1 != bh.payload_sum_lo || chk2 != bh.payload_sum_hi)) {
+        rc = -4;
+    }
+    if (rc != 0) {
+        if (rc == -4) __atomic_fetch_add(&ctx->bad_chk, 1ULL, __ATOMIC_RELAXED);
+        int exp = 0;
+        __atomic_compare_exchange_n(&ctx->first_err, &exp, rc, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_fetch_add(&ctx->ok_hits, 1ULL, __ATOMIC_RELAXED);
+}
+#endif
+
+/* Parallel multi-block MFlashKV 4K restore across GCD USER_INITIATED workers (0 shared-bounce race!). */
+static inline int be_ssd_block_get_iov_parallel(
+    be_ssd_cache_t *c,
+    const uint64_t *block_hashes,
+    uint64_t expected_model_tag,
+    const be_ssd_iov_t *const *blk_iovs,
+    const size_t *blk_n_iovs,
+    size_t n_blocks)
+{
+    if (!c || !block_hashes || !blk_iovs || !blk_n_iovs) return -1;
+    if (n_blocks == 0u) return 0;
+    if (n_blocks == 1u) {
+        return be_ssd_block_get_iov(c, block_hashes[0], expected_model_tag, blk_iovs[0], blk_n_iovs[0]);
+    }
+#if BE_SSD_HAS_GCD
+    be_ssd_blk_par_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.c                  = c;
+    ctx.block_hashes       = block_hashes;
+    ctx.expected_model_tag = expected_model_tag;
+    ctx.blk_iovs           = blk_iovs;
+    ctx.blk_n_iovs         = blk_n_iovs;
+    ctx.n_blocks           = n_blocks;
+    ctx.inner_readers      = (n_blocks >= 4u) ? 2u : ((n_blocks >= 2u) ? 4u : 8u);
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_apply_f(n_blocks, q, &ctx, be_ssd_blk_par_work);
+    c->block_hits += ctx.ok_hits;
+    c->checksum_rejects += ctx.bad_chk;
+    return ctx.first_err;
+#else
+    for (size_t i = 0u; i < n_blocks; ++i) {
+        int rc = be_ssd_block_get_iov(c, block_hashes[i], expected_model_tag, blk_iovs[i], blk_n_iovs[i]);
+        if (rc != 0) return rc;
+    }
+    return 0;
+#endif
 }
 
 static inline int be_ssd_cache_put_tagged_flags(

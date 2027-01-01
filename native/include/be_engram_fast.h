@@ -64,6 +64,75 @@
 #include <sys/sysctl.h>
 #endif
 
+/* Process-wide NVMe Priority Co-Scheduler shared with be_ssd_cache.h & be_mflashkv_mac.h */
+#ifndef BE_SSD_ENGRAM_PRIORITY_GATE_DEFINED
+#define BE_SSD_ENGRAM_PRIORITY_GATE_DEFINED 1
+#if defined(__cplusplus) && (__cplusplus >= 201703L)
+inline uint32_t g_be_engram_nvme_inflight   = 0u;
+inline uint32_t g_be_ssd_restore_inflight   = 0u;
+inline uint64_t g_be_ssd_write_yields       = 0ULL;
+inline uint64_t g_be_ssd_write_yield_us     = 0ULL;
+static inline uint32_t be_ssd_engram_io_enter(void) {
+    return __atomic_fetch_add(&g_be_engram_nvme_inflight, 1u, __ATOMIC_ACQ_REL) + 1u;
+}
+static inline uint32_t be_ssd_engram_io_exit(void) {
+    return __atomic_fetch_sub(&g_be_engram_nvme_inflight, 1u, __ATOMIC_ACQ_REL) - 1u;
+}
+static inline uint32_t be_ssd_engram_inflight(void) {
+    return __atomic_load_n(&g_be_engram_nvme_inflight, __ATOMIC_ACQUIRE);
+}
+static inline uint32_t be_ssd_restore_io_enter(void) {
+    return __atomic_fetch_add(&g_be_ssd_restore_inflight, 1u, __ATOMIC_ACQ_REL) + 1u;
+}
+static inline uint32_t be_ssd_restore_io_exit(void) {
+    return __atomic_fetch_sub(&g_be_ssd_restore_inflight, 1u, __ATOMIC_ACQ_REL) - 1u;
+}
+static inline uint64_t be_ssd_write_yield_count(void) {
+    return __atomic_load_n(&g_be_ssd_write_yields, __ATOMIC_RELAXED);
+}
+static inline uint64_t be_ssd_write_yield_total_us(void) {
+    return __atomic_load_n(&g_be_ssd_write_yield_us, __ATOMIC_RELAXED);
+}
+static inline void be_ssd_nvme_yield_if_engram(void) {
+    if (__builtin_expect(
+            __atomic_load_n(&g_be_engram_nvme_inflight, __ATOMIC_ACQUIRE) == 0u &&
+            __atomic_load_n(&g_be_ssd_restore_inflight, __ATOMIC_ACQUIRE) == 0u, 1)) {
+        return;
+    }
+    uint32_t waited_us = 0u;
+    while ((__atomic_load_n(&g_be_engram_nvme_inflight, __ATOMIC_ACQUIRE) > 0u ||
+            __atomic_load_n(&g_be_ssd_restore_inflight, __ATOMIC_ACQUIRE) > 0u) &&
+           waited_us < 50000u) {
+        usleep(150u);
+        waited_us += 150u;
+    }
+    __atomic_fetch_add(&g_be_ssd_write_yields, 1ULL, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_be_ssd_write_yield_us, (uint64_t)waited_us, __ATOMIC_RELAXED);
+}
+#else
+static inline uint32_t be_ssd_engram_io_enter(void) { return 0u; }
+static inline uint32_t be_ssd_engram_io_exit(void) { return 0u; }
+static inline uint32_t be_ssd_engram_inflight(void) { return 0u; }
+static inline uint32_t be_ssd_restore_io_enter(void) { return 0u; }
+static inline uint32_t be_ssd_restore_io_exit(void) { return 0u; }
+static inline uint64_t be_ssd_write_yield_count(void) { return 0ULL; }
+static inline uint64_t be_ssd_write_yield_total_us(void) { return 0ULL; }
+static inline void be_ssd_nvme_yield_if_engram(void) {}
+#endif
+#endif /* BE_SSD_ENGRAM_PRIORITY_GATE_DEFINED */
+
+struct BeEngramNvmePrioGuard {
+    bool active = false;
+    explicit BeEngramNvmePrioGuard(bool enable = true) noexcept : active(enable) {
+        if (active) (void)be_ssd_engram_io_enter();
+    }
+    ~BeEngramNvmePrioGuard() {
+        if (active) (void)be_ssd_engram_io_exit();
+    }
+    BeEngramNvmePrioGuard(const BeEngramNvmePrioGuard&) = delete;
+    BeEngramNvmePrioGuard& operator=(const BeEngramNvmePrioGuard&) = delete;
+};
+
 #if defined(__linux__) && defined(__has_include)
 #if __has_include(<sys/syscall.h>)
 #include <sys/syscall.h>
@@ -1706,13 +1775,15 @@ public:
         const size_t set = static_cast<size_t>((key * kFibMult) >> set_shift_);
         const size_t base = set << 1u;
         if (tags_[base] == key && lens_[base] == len) {
-            clock_ref_[base] = 1u;
+            uint8_t f = clock_ref_[base];
+            clock_ref_[base] = (f < 13u) ? static_cast<uint8_t>(f + 2u) : 15u;
             memcpy(dst, data_.data() + base * row_bytes_, len);
             ++hits_;
             return true;
         }
         if (tags_[base + 1u] == key && lens_[base + 1u] == len) {
-            clock_ref_[base + 1u] = 1u;
+            uint8_t f = clock_ref_[base + 1u];
+            clock_ref_[base + 1u] = (f < 13u) ? static_cast<uint8_t>(f + 2u) : 15u;
             memcpy(dst, data_.data() + (base + 1u) * row_bytes_, len);
             ++hits_;
             return true;
@@ -1726,7 +1797,7 @@ public:
         insert_sized(key, src, row_bytes_);
     }
 
-    /* Heterogeneous row-size O(1) 2-way clock insert (zero heap allocations!). */
+    /* Heterogeneous row-size O(1) 2-way Frequency-Clock insert (protects hot recurring n-grams!). */
     inline void insert_sized(uint64_t key, const uint8_t* src, uint32_t len) {
         if (num_sets_ == 0ULL || key == kEmptyTag || len == 0u || len > row_bytes_) return;
         const size_t set  = static_cast<size_t>((key * kFibMult) >> set_shift_);
@@ -1742,23 +1813,20 @@ public:
         } else if (tags_[base + 1u] == kEmptyTag) {
             target = base + 1u;
         } else {
-            /* Strictly O(1) 2-way clock second-chance eviction */
+            /* Strictly O(1) 2-way Frequency-Clock eviction: evict lower-frequency slot and decay survivor */
             uint8_t hand = set_hand_[set] & 1u;
             size_t cand0 = base + hand;
             size_t cand1 = base + (hand ^ 1u);
-            if (clock_ref_[cand0] == 0u) {
+            uint8_t f0 = clock_ref_[cand0];
+            uint8_t f1 = clock_ref_[cand1];
+            if (f0 <= f1) {
                 target = cand0;
+                clock_ref_[cand1] = static_cast<uint8_t>(f1 >> 1u);
                 set_hand_[set] = hand ^ 1u;
             } else {
-                clock_ref_[cand0] = 0u;
-                if (clock_ref_[cand1] == 0u) {
-                    target = cand1;
-                    set_hand_[set] = hand;
-                } else {
-                    clock_ref_[cand1] = 0u;
-                    target = cand0;
-                    set_hand_[set] = hand ^ 1u;
-                }
+                target = cand1;
+                clock_ref_[cand0] = static_cast<uint8_t>(f0 >> 1u);
+                set_hand_[set] = hand;
             }
             ++evictions_;
         }
@@ -2967,12 +3035,19 @@ public:
                 mi = mj;
             }
 
-            /* Pass 4: Dispatch ONE parallel 32-lane worker wave across ALL components! */
+            /* Pass 4: Dispatch ONE parallel 32-lane worker wave across ALL components!
+             * Signal P0 Engram NVMe priority whenever any cold SSD pread span is active! */
+            bool has_cold_span = false;
+            for (const auto& sp : mc_spans_) {
+                if (!sp.is_warm_mmap) { has_cold_span = true; break; }
+            }
             const uint32_t active_lanes = static_cast<uint32_t>(
                 std::min<size_t>(cfg_.cold_lanes, mc_spans_.size()));
             if (lane_stats_.size() < active_lanes) lane_stats_.resize(active_lanes);
             for (uint32_t l = 0u; l < active_lanes; ++l) lane_stats_[l] = LaneStats{};
 
+            {
+            BeEngramNvmePrioGuard prio_guard(has_cold_span);
             pool_->dispatch(active_lanes, [&](uint32_t lane, uint32_t active) {
                 const size_t begin = (static_cast<size_t>(lane) * mc_spans_.size()) / active;
                 const size_t end   = (static_cast<size_t>(lane + 1u) * mc_spans_.size()) / active;
@@ -3026,6 +3101,7 @@ public:
                     }
                 }
             });
+            } /* release P0 Engram NVMe priority guard */
 
             int first_err = 0;
             for (uint32_t l = 0u; l < active_lanes; ++l) {
@@ -3330,6 +3406,7 @@ private:
 
         const int rfd = sh.mmap_file.effective_cold_fd();
 
+        BeEngramNvmePrioGuard prio_guard(!cold_spans_.empty());
         pool_->dispatch(active_lanes, [&](uint32_t lane, uint32_t active) {
             const size_t begin = (static_cast<size_t>(lane) * cold_spans_.size()) / active;
             const size_t end   = (static_cast<size_t>(lane + 1u) * cold_spans_.size()) / active;

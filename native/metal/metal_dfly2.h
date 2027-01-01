@@ -13,6 +13,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <dispatch/dispatch.h>
 
 #include <algorithm>
 #include <cmath>
@@ -560,6 +561,338 @@ kernel void be_dfly_lilicorr_prune_tree(
         out_tree->recommended_k = rec_k;
     }
 }
+
+/* ============================================================================
+ * 6. Full 5-Layer Zero-KV Inline DFly2.1 Kernels (Hy4.1)
+ *    All GOLD (<= 1 KiB TG SRAM), 0 BC, 0 WAR, 0 B alloca!
+ * ============================================================================ */
+inline float dfly2_fp8_e4m3_f(uint8_t b) {
+    ushort u = ushort(b);
+    ushort h = ((u & 0x80u) << 8u) | ((u & 0x7Fu) << 7u);
+    return float(as_type<half>(((u & 0x7Fu) == 0x7Fu) ? ushort(0u) : h)) * 256.0f;
+}
+
+/* 6A. mtp_fusion concat-norm: [RMSNorm(h[r], enorm), RMSNorm(h_target, hnorm)] -> cat_out[rows, 2*D] */
+struct DFly2FuseEhP { uint rows; uint D; float eps; uint broadcast_target; };
+kernel void be_m_dfly2_fuse_eh(
+    device const float *h [[buffer(0)]],
+    device const float *enorm [[buffer(1)]],
+    device const float *h_target [[buffer(2)]],
+    device const float *hnorm [[buffer(3)]],
+    device float *cat_out [[buffer(4)]],
+    constant DFly2FuseEhP &p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint r = tgid.x, half_id = tgid.y;
+    if (r >= p.rows || half_id >= 2u) return;
+    threadgroup float sm[8]; /* 32 B GOLD */
+    device const float *src = (half_id == 0u)
+        ? (h + ulong(r) * p.D)
+        : ((p.broadcast_target != 0u) ? h_target : (h_target + ulong(r) * p.D));
+    device const float *nw  = (half_id == 0u) ? enorm : hnorm;
+    device float *dst       = cat_out + (ulong(r) * 2u + half_id) * p.D;
+    uint d4 = p.D >> 2u;
+    device const float4 *s4 = (device const float4 *)src;
+    float sq = 0.0f;
+    for (uint i = tid; i < d4; i += 256u) { float4 x = s4[i]; sq += dot(x, x); }
+    float s = simd_sum(sq);
+    if (lane == 0u) sm[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = sm[0]+sm[1]+sm[2]+sm[3]+sm[4]+sm[5]+sm[6]+sm[7];
+    float inv = rsqrt(tot / float(p.D) + p.eps);
+    device const float4 *w4 = (device const float4 *)nw;
+    device float4 *o4 = (device float4 *)dst;
+    for (uint i = tid; i < d4; i += 256u) o4[i] = s4[i] * inv * w4[i];
+}
+
+/* 6B. mtp_fusion gated residual add: h[r] += gate_r * eh[r] (r = 0..min(3,W)-1) */
+struct DFly2AddGatesP { uint W; uint D; uint fuse012; uint pad; };
+kernel void be_m_dfly2_add_gates(
+    device float *h [[buffer(0)]],
+    device const float *eh [[buffer(1)]],
+    device const float *gate0 [[buffer(2)]],
+    device const float *gate1 [[buffer(3)]],
+    device const float *gate2 [[buffer(4)]],
+    constant DFly2AddGatesP &p [[buffer(5)]],
+    uint d [[thread_position_in_grid]])
+{
+    if (d >= p.D) return;
+    if (p.W > 0u) h[0u * p.D + d] = fma(gate0[d], eh[0u * p.D + d], h[0u * p.D + d]);
+    if (p.fuse012 != 0u) {
+        if (p.W > 1u) h[1u * p.D + d] = fma(gate1[d], eh[1u * p.D + d], h[1u * p.D + d]);
+        if (p.W > 2u) h[2u * p.D + d] = fma(gate2[d], eh[2u * p.D + d], h[2u * p.D + d]);
+    }
+}
+
+/* 6C. Zero-KV Shared Target DSA KV Gather + Draft Block Append + Causal Mask Builder (0 B TG GOLD!) */
+struct DFly2GatherKvP { uint ctx_len; uint ctx_k; uint W; uint kl; uint pe; uint lat_mode; uint has_ctx_ids; uint pad; };
+kernel void be_m_dfly2_gather_kv(
+    device const uint8_t *src_lat [[buffer(0)]],   /* target DSA mla_lat_cache */
+    device const float *src_sc [[buffer(1)]],      /* target DSA mla_lat_scale (when lat_mode != 0) */
+    device const int32_t *ctx_ids [[buffer(2)]],   /* [ctx_k] optional sparse topk IDs */
+    device const float *blk_ckv [[buffer(3)]],     /* [W, kl] F32 normed block c_kv */
+    device const float *blk_kpe [[buffer(4)]],     /* [W, kl + pe] F32 (k_pe at +kl, post RoPE) */
+    device uint16_t *dst_lat [[buffer(5)]],        /* [ctx_k + W, kl + pe] BF16 */
+    device int32_t *out_ids [[buffer(6)]],         /* [W, ctx_k + W] causal indices */
+    constant DFly2GatherKvP &p [[buffer(7)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    uint total = p.ctx_k + p.W;
+    uint stride = p.kl + p.pe;
+    if (row >= total) return;
+    device uint16_t *dst = dst_lat + ulong(row) * stride;
+    if (row < p.ctx_k) {
+        int32_t raw = (p.has_ctx_ids != 0u) ? ctx_ids[row] : int32_t(row);
+        bool valid = (raw >= 0 && uint(raw) < p.ctx_len);
+        ulong srow = valid ? ulong(uint(raw)) : 0UL;
+        if (p.lat_mode == 0u) {
+            device const uint16_t *src = (device const uint16_t *)src_lat + srow * stride;
+            for (uint d = tid; d < stride; d += 256u) dst[d] = valid ? src[d] : uint16_t(0u);
+        } else {
+            uint row_b = p.kl + p.pe * 2u;
+            device const uint8_t *sr = src_lat + srow * row_b;
+            device const float *sc_r = src_sc + srow * (p.kl >> 5u);
+            for (uint d = tid; d < p.kl; d += 256u) {
+                float v = 0.0f;
+                if (valid) {
+                    float sc = sc_r[d >> 5u];
+                    v = (p.lat_mode == 2u) ? (dfly2_fp8_e4m3_f(sr[d]) * sc) : (float(((device const int8_t *)sr)[d]) * sc);
+                }
+                dst[d] = uint16_t(as_type<uint>(v) >> 16u);
+            }
+            device const uint16_t *sp = (device const uint16_t *)(sr + p.kl);
+            for (uint d = tid; d < p.pe; d += 256u) dst[p.kl + d] = valid ? sp[d] : uint16_t(0u);
+        }
+        if (tid < p.W) out_ids[ulong(tid) * total + row] = valid ? int32_t(row) : -1;
+    } else {
+        uint blk = row - p.ctx_k;
+        device const float *ck = blk_ckv + ulong(blk) * p.kl;
+        device const float *kp = blk_kpe + ulong(blk) * stride + p.kl;
+        for (uint d = tid; d < p.kl; d += 256u) dst[d] = uint16_t(as_type<uint>(ck[d]) >> 16u);
+        for (uint d = tid; d < p.pe; d += 256u) dst[p.kl + d] = uint16_t(as_type<uint>(kp[d]) >> 16u);
+        if (tid < p.W) out_ids[ulong(tid) * total + row] = (blk <= tid) ? int32_t(row) : -1;
+    }
+}
+
+/* 6D. Logit-Correction Concat-Norm: [RMSNorm(h[slot], hidden_norm), RMSNorm(prev_emb, embed_norm)] */
+struct DFly2LcCatP { uint D; uint slot; float eps; uint pad; };
+kernel void be_m_dfly2_lc_concat_norm(
+    device const float *h_all [[buffer(0)]],
+    device const float *hidden_norm [[buffer(1)]],
+    device const float *prev_emb [[buffer(2)]],
+    device const float *embed_norm [[buffer(3)]],
+    device float *cat_out [[buffer(4)]],
+    constant DFly2LcCatP &p [[buffer(5)]],
+    uint half_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (half_id >= 2u) return;
+    threadgroup float sm[8]; /* 32 B GOLD */
+    device const float *src = (half_id == 0u) ? (h_all + ulong(p.slot) * p.D) : prev_emb;
+    device const float *nw  = (half_id == 0u) ? hidden_norm : embed_norm;
+    device float *dst       = cat_out + ulong(half_id) * p.D;
+    uint d4 = p.D >> 2u;
+    device const float4 *s4 = (device const float4 *)src;
+    float sq = 0.0f;
+    for (uint i = tid; i < d4; i += 256u) { float4 x = s4[i]; sq += dot(x, x); }
+    float s = simd_sum(sq);
+    if (lane == 0u) sm[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt((sm[0]+sm[1]+sm[2]+sm[3]+sm[4]+sm[5]+sm[6]+sm[7]) / float(p.D) + p.eps);
+    device const float4 *w4 = (device const float4 *)nw;
+    device float4 *o4 = (device float4 *)dst;
+    for (uint i = tid; i < d4; i += 256u) o4[i] = s4[i] * inv * w4[i];
+}
+
+/* 6E. Exact Cauchy-Schwarz Row-L2 Pruned Logit Correction Argmax (3 tiny GOLD kernels, >99.8% pruned!) */
+struct DFly2LcPruneP { uint V; uint rank; uint slot; uint has_scale; float scale_fb; uint pad; };
+kernel void be_m_dfly2_lc_bound_bf16(
+    device const float *base_logits [[buffer(0)]], /* [V] for this slot */
+    device const float *lc_feat [[buffer(1)]],     /* [rank] */
+    device const uint16_t *out_w [[buffer(2)]],    /* [V, rank] BF16 */
+    device const float *slot_sc [[buffer(3)]],     /* [7] optional */
+    device float *bound_out [[buffer(4)]],         /* [4]: {best_corr, feat_l2, scale, as_float(base_argm)} */
+    constant DFly2LcPruneP &p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float sm_v[16]; /* 0..7=argmax/feat_sq, 8..15=dot */
+    threadgroup int   sm_i[8];  /* 0..7=argmax idx */
+    threadgroup float sm_d[8];  /* 0..7=dot partials (separate from sm_i -> 0 WAR!) */
+    float bv = -1e30f; int bi = 0;
+    for (uint v = tid; v < p.V; v += 256u) {
+        float lv = base_logits[v];
+        if (lv > bv || (lv == bv && int(v) < bi)) { bv = lv; bi = int(v); }
+    }
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        float ov = simd_shuffle_down(bv, off); int oi = simd_shuffle_down(bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0u) { sm_v[sg] = bv; sm_i[sg] = bi; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tv = (lane < 8u) ? sm_v[lane] : -1e30f;
+        int   ti = (lane < 8u) ? sm_i[lane] : 0;
+        for (uint off = 4u; off > 0u; off >>= 1u) {
+            float ov = simd_shuffle_down(tv, off); int oi = simd_shuffle_down(ti, off);
+            if (ov > tv || (ov == tv && oi < ti)) { tv = ov; ti = oi; }
+        }
+        if (lane == 0u) { sm_v[0] = tv; sm_i[0] = ti; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int best0 = sm_i[0];
+    float fsq = 0.0f, d0 = 0.0f;
+    device const uint16_t *wb = out_w + ulong(uint(best0)) * p.rank;
+    for (uint r = tid; r < p.rank; r += 256u) {
+        float fv = lc_feat[r];
+        fsq = fma(fv, fv, fsq);
+        d0 = fma(fv, dfly2_bf16(wb[r]), d0);
+    }
+    float s_fsq = simd_sum(fsq), s_d0 = simd_sum(d0);
+    if (lane == 0u) { sm_v[8u + sg] = s_fsq; sm_d[sg] = s_d0; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot_fsq = 0.0f, tot_d0 = 0.0f;
+        for (uint w = 0u; w < 8u; ++w) { tot_fsq += sm_v[8u + w]; tot_d0 += sm_d[w]; }
+        float sc = (p.has_scale != 0u) ? slot_sc[p.slot] : p.scale_fb;
+        bound_out[0] = base_logits[uint(best0)] + sc * tot_d0;
+        bound_out[1] = fabs(sc) * sqrt(tot_fsq);
+        bound_out[2] = sc;
+        bound_out[3] = as_type<float>(best0);
+    }
+}
+
+kernel void be_m_dfly2_lc_pruned_scan_bf16(
+    device const float *base_logits [[buffer(0)]],
+    device const float *lc_feat [[buffer(1)]],
+    device const uint16_t *out_w [[buffer(2)]],
+    device const float *row_l2 [[buffer(3)]],
+    device const float *bound_in [[buffer(4)]],
+    device float *cta_val [[buffer(5)]],
+    device int *cta_idx [[buffer(6)]],
+    constant DFly2LcPruneP &p [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float sFeat[256]; /* 1,024 B */
+    threadgroup float sm_v[8];
+    threadgroup int   sm_i[8];    /* Total 1,088 B GOLD, 0 BC */
+    uint R = min(p.rank, 256u);
+    if (tid < R) sFeat[tid] = lc_feat[tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float best_corr = bound_in[0];
+    float feat_l2 = bound_in[1];
+    float sc = bound_in[2];
+    float bv = -1e30f;
+    int bi = 0;
+    for (uint v = tgid * 256u + tid; v < p.V; v += 256u * 256u) {
+        float bl = base_logits[v];
+        if (fma(feat_l2, row_l2[v], bl) >= best_corr) {
+            device const uint16_t *wr = out_w + ulong(v) * p.rank;
+            float dt = 0.0f;
+            uint r4 = R >> 2u;
+            device const ushort4 *w4 = (device const ushort4 *)wr;
+            threadgroup const float4 *f4 = (threadgroup const float4 *)sFeat;
+            for (uint i = 0u; i < r4; ++i) {
+                ushort4 wu = w4[i];
+                dt += dot(f4[i], float4(dfly2_bf16(wu.x), dfly2_bf16(wu.y), dfly2_bf16(wu.z), dfly2_bf16(wu.w)));
+            }
+            float cv = fma(sc, dt, bl);
+            if (cv > bv || (cv == bv && int(v) < bi)) { bv = cv; bi = int(v); }
+        }
+    }
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        float ov = simd_shuffle_down(bv, off); int oi = simd_shuffle_down(bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0u) { sm_v[sg] = bv; sm_i[sg] = bi; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tv = (lane < 8u) ? sm_v[lane] : -1e30f;
+        int   ti = (lane < 8u) ? sm_i[lane] : 0;
+        for (uint off = 4u; off > 0u; off >>= 1u) {
+            float ov = simd_shuffle_down(tv, off); int oi = simd_shuffle_down(ti, off);
+            if (ov > tv || (ov == tv && oi < ti)) { tv = ov; ti = oi; }
+        }
+        if (lane == 0u) { cta_val[tgid] = tv; cta_idx[tgid] = ti; }
+    }
+}
+
+kernel void be_m_dfly2_lc_final_argmax(
+    device const float *cta_val [[buffer(0)]],
+    device const int *cta_idx [[buffer(1)]],
+    device const float *bound_in [[buffer(2)]],
+    device int *out_draft_ids [[buffer(3)]],
+    device int *out_prev_tok [[buffer(4)]],
+    constant DFly2LcPruneP &p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float sm_v[8];
+    threadgroup int   sm_i[8]; /* 64 B GOLD */
+    float bv = cta_val[tid];
+    int   bi = cta_idx[tid];
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        float ov = simd_shuffle_down(bv, off); int oi = simd_shuffle_down(bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0u) { sm_v[sg] = bv; sm_i[sg] = bi; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tv = (lane < 8u) ? sm_v[lane] : -1e30f;
+        int   ti = (lane < 8u) ? sm_i[lane] : 0;
+        for (uint off = 4u; off > 0u; off >>= 1u) {
+            float ov = simd_shuffle_down(tv, off); int oi = simd_shuffle_down(ti, off);
+            if (ov > tv || (ov == tv && oi < ti)) { tv = ov; ti = oi; }
+        }
+        if (lane == 0u) {
+            float b0 = bound_in[0];
+            int   i0 = as_type<int>(bound_in[3]);
+            int win = (tv > b0 || (tv == b0 && ti < i0)) ? ti : i0;
+            out_draft_ids[p.slot] = win;
+            out_prev_tok[0] = win;
+        }
+    }
+}
+
+/* 6F. DFly2.1 Confidence Head with Optional LC Feature Concat ([h[slot], lc_feat] -> prob[slot]) */
+struct DFly2ConfCatP { uint D; uint lc_rank; uint slot; uint has_bias; };
+kernel void be_m_dfly2_conf_cat(
+    device const float *h_all [[buffer(0)]],
+    device const float *lc_feat [[buffer(1)]],
+    device const float *conf_w [[buffer(2)]],
+    device const float *conf_b [[buffer(3)]],
+    device float *out_probs [[buffer(4)]],
+    constant DFly2ConfCatP &p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float sm[8]; /* 32 B GOLD */
+    device const float *hs = h_all + ulong(p.slot) * p.D;
+    float acc = 0.0f;
+    for (uint d = tid; d < p.D; d += 256u) acc = fma(hs[d], conf_w[d], acc);
+    for (uint r = tid; r < p.lc_rank; r += 256u) acc = fma(lc_feat[r], conf_w[p.D + r], acc);
+    float s = simd_sum(acc);
+    if (lane == 0u) sm[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = sm[0]+sm[1]+sm[2]+sm[3]+sm[4]+sm[5]+sm[6]+sm[7] + ((p.has_bias != 0u) ? conf_b[0] : 0.0f);
+        out_probs[p.slot] = dfly2_sigmoid(tot);
+    }
+}
 )MSL";
 
 /* Wave 22C: 4096 B Direct-File .dflykv Drafter Prefix Persistence Header (matching .df2kv BED1!) */
@@ -897,33 +1230,84 @@ struct BeMetalDFly2Ctrl {
 };
 
 struct BeMetalDFly2 {
+    struct DFlyLayer {
+        id<MTLBuffer> in_norm = nil, post_attn_norm = nil;
+        id<MTLBuffer> q_a_norm = nil, kv_a_norm = nil;
+        id<MTLBuffer> mla_w_uk = nil, mla_w_uv = nil;
+        id<MTLBuffer> sinks = nil, post_proj_norm = nil, post_mlp_norm = nil;
+        MetalMatrix q_a, q_b, kv_a, linear_gate, o_proj;
+        MetalMatrix gate_proj, up_proj, down_proj;
+        bool has_linear_gate = false;
+        uint32_t inter_size = 9216u;
+    };
+
     bool loaded = false;
+    bool full_hy41_ready = false;
     bool zero_kv_reuse = true;
     uint32_t H = 0u, V = 0u, block_size = 8u, corr_rank = 128u;
     uint32_t num_inline_layers = 0u;
-    float conf_thresh = 0.35f, conf_alpha = 1.0f, rms_eps = 1e-6f;
+    uint32_t dfly_heads = 32u, dfly_q_lora = 1024u, dfly_kv_lora = 512u;
+    uint32_t dfly_nope = 192u, dfly_pe = 64u, dfly_vdim = 256u, dfly_inter = 9216u;
+    uint32_t target_kv_layers[8] = { 25u, 29u, 33u, 37u, 41u, 0u, 0u, 0u };
+    float dfly_rope_theta = 10000000.0f;
+    float conf_thresh = 0.55f, conf_alpha = 1.0f, rms_eps = 1e-5f;
     float output_mult = 1.0f, final_softcap = 0.0f;
-    int32_t mask_token_id = 0;
+    int32_t mask_token_id = 120009;
     uint64_t weight_bytes = 0ULL;
     uint64_t checkpoint = 0ULL;
     uint32_t kv_len = 0u, kv_cap = 2048u, kv_heads = 0u, head_dim = 0u;
 
     std::vector<MetalLayer> layers;
+    std::vector<DFlyLayer> hy_layers;
     MetalMatrix fc_proj, corr_u_proj;
     id<MTLBuffer> corr_v_buf = nil; /* [V, corr_rank] BF16 or FP32 */
     bool corr_v_is_bf16 = true;
     bool has_rank_corr = false;
 
+    /* Hy4.1 mtp_fusion (`fuse012`) */
+    bool has_mtp_fusion = false, fuse012 = false;
+    id<MTLBuffer> m_enorm = nil, m_hnorm = nil;
+    id<MTLBuffer> m_gate0 = nil, m_gate1 = nil, m_gate2 = nil;
+    MetalMatrix m_eh_proj;
+
+    /* Hy4.1 Logit Correction (MLP 6144->3072->128 + BF16 out_proj[V,128] + exact Cauchy-Schwarz row_l2) */
+    bool has_hy_lc = false, lc_is_swiglu = true;
+    uint32_t lc_inter = 3072u, lc_rank = 128u;
+    id<MTLBuffer> lc_hnorm = nil, lc_enorm = nil, lc_slot_scale = nil;
+    id<MTLBuffer> lc_out_w_bf16 = nil, lc_out_row_l2 = nil;
+    MetalMatrix lc_gate, lc_up, lc_down;
+
+    /* Draft-only Q4_g64 LM head (target verify stays 100% untouched BF16 0-ULP!) */
+    MetalMatrix q4_lm_head;
+    bool has_q4_lm_head = false;
+
     id<MTLBuffer> conf_w = nil, conf_b = nil;
     bool conf_w_is_bf16 = true;
     bool has_conf_head = false;
+    uint32_t conf_lc_rank = 0u;
     id<MTLBuffer> final_norm = nil;
 
-    /* Zero-KV reuse & proposal scratch buffers */
+    /* Zero-KV reuse & full 5-layer proposal scratch buffers */
     id<MTLBuffer> b_h = nil, b_x = nil, b_emb = nil, b_corr_u = nil;
     id<MTLBuffer> b_logits = nil, b_conf_probs = nil, b_eff_k = nil;
     id<MTLBuffer> b_ids = nil, b_out = nil, b_verify_picks = nil, b_verify_acc = nil;
     id<MTLBuffer> b_dummy = nil;
+
+    id<MTLBuffer> b_target_h = nil;         /* [H] post-final-norm target hidden state */
+    id<MTLBuffer> b_rope_inv = nil;         /* [32] F32 trailing-64 inv_freq (1e7) */
+    id<MTLBuffer> b_df_cat = nil, b_df_eh = nil, b_df_branch = nil;
+    id<MTLBuffer> b_df_qa = nil, b_df_qb = nil, b_df_qabs = nil;
+    id<MTLBuffer> b_df_kva = nil, b_df_ckv = nil;
+    id<MTLBuffer> b_df_shared_kv = nil, b_df_attn_ids = nil;
+    id<MTLBuffer> b_df_part = nil, b_df_lout = nil, b_df_agate = nil, b_df_aout = nil;
+    id<MTLBuffer> b_df_mg = nil, b_df_mu = nil, b_df_ma = nil;
+    id<MTLBuffer> b_df_lc_cat = nil, b_df_lc_g = nil, b_df_lc_u = nil, b_df_lc_a = nil;
+    id<MTLBuffer> b_df_lc_feat = nil, b_df_lc_bound = nil, b_df_lc_ctav = nil, b_df_lc_ctai = nil;
+    id<MTLBuffer> b_df_prev_tok = nil, b_df_prev_emb = nil;
+    id<MTLBuffer> b_last_topk[8] = { nil, nil, nil, nil, nil, nil, nil, nil };
+    bool has_last_topk[8] = { false, false, false, false, false, false, false, false };
+    uint32_t last_h_row = 0u;
+    uint32_t last_topk_rows[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
 
     /* Metal 3.2 pipelines */
     id<MTLComputePipelineState> p_zero_kv_fuse = nil;
@@ -932,15 +1316,130 @@ struct BeMetalDFly2 {
     id<MTLComputePipelineState> p_argmax_rows  = nil;
     id<MTLComputePipelineState> p_coupled_ver  = nil;
     id<MTLComputePipelineState> p_lilicorr_prune = nil;
+    id<MTLComputePipelineState> p_fuse_eh = nil;
+    id<MTLComputePipelineState> p_add_gates = nil;
+    id<MTLComputePipelineState> p_gather_kv = nil;
+    id<MTLComputePipelineState> p_lc_concat_norm = nil;
+    id<MTLComputePipelineState> p_lc_bound_bf16 = nil;
+    id<MTLComputePipelineState> p_lc_pruned_scan = nil;
+    id<MTLComputePipelineState> p_lc_final_argmax = nil;
+    id<MTLComputePipelineState> p_conf_cat = nil;
 
     BeMetalDFly2Ctrl ctrl;
     BeLiLiCorrScorer lilicorr;
 
+    static std::string detect_dfly_prefix(const std::unordered_map<std::string, TensorInfo>& ts) {
+        for (const char* pfx : { "model.dfly_layers.", "model.language_model.dfly_layers.", "dfly_layers." }) {
+            if (ts.count(std::string(pfx) + "0.input_layernorm.weight")) return pfx;
+        }
+        return "model.dfly_layers.";
+    }
+
     uint32_t count_inline_layers(const std::unordered_map<std::string, TensorInfo>& ts) const {
+        std::string pfx = detect_dfly_prefix(ts);
         uint32_t n = 0u;
-        while (ts.count("model.dfly_layers." + std::to_string(n) + ".input_layernorm.weight") ||
-               ts.count("dfly_layers." + std::to_string(n) + ".input_layernorm.weight")) ++n;
+        while (ts.count(pfx + std::to_string(n) + ".input_layernorm.weight")) ++n;
         return n;
+    }
+
+    static bool quantize_bf16_to_q4_g64(id<MTLDevice> dev, MetalMatrix& m, uint64_t& bytes_acc) {
+        if (m.kind != 2u || !m.w || m.bias != nil || m.signs != nil || m.N == 0u || (m.K & 63u) != 0u) return false;
+        const uint32_t N = m.N, K = m.K, gs = 64u, gpr = K >> 6u, wpr = K >> 3u;
+        const uint16_t* src = (const uint16_t*)[m.w contents];
+        if (!src) return false;
+        id<MTLBuffer> bw = [dev newBufferWithLength:(size_t)N * wpr * 4u options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bs = [dev newBufferWithLength:(size_t)N * gpr * 2u options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bb = [dev newBufferWithLength:(size_t)N * gpr * 2u options:MTLResourceStorageModeShared];
+        if (!bw || !bs || !bb) return false;
+        uint32_t* dw = (uint32_t*)[bw contents];
+        uint16_t* ds = (uint16_t*)[bs contents];
+        uint16_t* db = (uint16_t*)[bb contents];
+        dispatch_apply((size_t)N, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r_sz) {
+            uint32_t r = (uint32_t)r_sz;
+            const uint16_t* wr = src + (size_t)r * K;
+            uint32_t* dwr = dw + (size_t)r * wpr;
+            uint16_t* dsr = ds + (size_t)r * gpr;
+            uint16_t* dbr = db + (size_t)r * gpr;
+            for (uint32_t g = 0u; g < gpr; ++g) {
+                const uint16_t* wg = wr + (size_t)g * gs;
+                float vals[64];
+                float fmin = 1e30f, fmax = -1e30f;
+                for (uint32_t j = 0u; j < gs; ++j) {
+                    uint32_t u = (uint32_t)wg[j] << 16u;
+                    float fv = 0.0f; memcpy(&fv, &u, 4);
+                    vals[j] = fv;
+                    if (fv < fmin) fmin = fv;
+                    if (fv > fmax) fmax = fv;
+                }
+                uint16_t b_bf = mtl_f32_to_bf16(fmin);
+                uint32_t bu = (uint32_t)b_bf << 16u;
+                float bi4 = 0.0f; memcpy(&bi4, &bu, 4);
+                uint16_t s_bf = mtl_f32_to_bf16((fmax > bi4) ? ((fmax - bi4) * (1.0f / 15.0f)) : 0.0f);
+                uint32_t su = (uint32_t)s_bf << 16u;
+                float sc4 = 0.0f; memcpy(&sc4, &su, 4);
+                float inv_s = (sc4 > 0.0f) ? (1.0f / sc4) : 0.0f;
+                dsr[g] = s_bf; dbr[g] = b_bf;
+                for (uint32_t w = 0u; w < 8u; ++w) {
+                    uint32_t pack = 0u;
+                    for (uint32_t i = 0u; i < 8u; ++i) {
+                        int q = (int)lrintf((vals[w * 8u + i] - bi4) * inv_s);
+                        if (q < 0) q = 0; else if (q > 15) q = 15;
+                        pack |= ((uint32_t)q << (i * 4u));
+                    }
+                    dwr[g * 8u + w] = pack;
+                }
+            }
+        });
+        uint64_t dummy_b = 0ULL;
+        id<MTLBuffer> beff = mtl_build_beff_bf16(dev, bs, bb, (size_t)N * gpr, 4u, dummy_b);
+        m.kind = 4u; m.bits = 4u; m.gs = 64u; m.wpr = wpr;
+        m.w = bw; m.s = bs; m.b = bb; m.b_eff = beff;
+        bytes_acc += (uint64_t)N * wpr * 4ULL + (uint64_t)N * gpr * 4ULL + dummy_b;
+        return true;
+    }
+
+    static bool split_kv_b_to_uk_uv(
+        id<MTLDevice> dev, const MetalMatrix& kv_b,
+        uint32_t qh, uint32_t nope, uint32_t vd, uint32_t kl,
+        __strong id<MTLBuffer>& out_uk, __strong id<MTLBuffer>& out_uv, uint64_t& bytes_acc)
+    {
+        if (kv_b.kind != 2u || !kv_b.w || kv_b.N < qh * (nope + vd) || kv_b.K < kl) return false;
+        const uint16_t* src = (const uint16_t*)[kv_b.w contents];
+        size_t uk_b = (size_t)qh * kl * nope * 2u;
+        size_t uv_b = (size_t)qh * vd * kl * 2u;
+        out_uk = [dev newBufferWithLength:uk_b options:MTLResourceStorageModeShared];
+        out_uv = [dev newBufferWithLength:uv_b options:MTLResourceStorageModeShared];
+        if (!out_uk || !out_uv) return false;
+        uint16_t* duk = (uint16_t*)[out_uk contents];
+        uint16_t* duv = (uint16_t*)[out_uv contents];
+        const uint32_t hv_str = nope + vd;
+        for (uint32_t h = 0u; h < qh; ++h) {
+            const size_t h_src = (size_t)h * hv_str;
+            for (uint32_t d = 0u; d < nope; ++d) {
+                const uint16_t* row = src + (h_src + d) * kl;
+                for (uint32_t k = 0u; k < kl; ++k) {
+                    duk[((size_t)h * kl + k) * nope + d] = row[k];
+                }
+            }
+            for (uint32_t v = 0u; v < vd; ++v) {
+                memcpy(duv + ((size_t)h * vd + v) * kl, src + (h_src + nope + v) * kl, (size_t)kl * 2u);
+            }
+        }
+        bytes_acc += uk_b + uv_b;
+        return true;
+    }
+
+    void build_q4_draft_lm_head(id<MTLDevice> dev, const MetalMatrix& target_head) {
+        if (has_q4_lm_head) return;
+        if (getenv("BE_DFLY_BF16") != nullptr && atoi(getenv("BE_DFLY_BF16")) != 0) return;
+        if (target_head.kind != 2u || !target_head.w || target_head.bias != nil || (target_head.K & 63u) != 0u) return;
+        MetalMatrix tmp = target_head;
+        uint64_t q4_b = 0ULL;
+        if (quantize_bf16_to_q4_g64(dev, tmp, q4_b)) {
+            q4_lm_head = tmp;
+            has_q4_lm_head = true;
+            weight_bytes += q4_b;
+        }
     }
 
     template <typename AotCacheT = void>
@@ -975,10 +1474,19 @@ struct BeMetalDFly2 {
         p_argmax_rows    = mk_pso("be_m_dfly2_argmax_rows");
         p_coupled_ver    = mk_pso("be_m_dfly2_coupled_verify");
         p_lilicorr_prune = mk_pso("be_dfly_lilicorr_prune_tree");
+        p_fuse_eh        = mk_pso("be_m_dfly2_fuse_eh");
+        p_add_gates      = mk_pso("be_m_dfly2_add_gates");
+        p_gather_kv      = mk_pso("be_m_dfly2_gather_kv");
+        p_lc_concat_norm = mk_pso("be_m_dfly2_lc_concat_norm");
+        p_lc_bound_bf16  = mk_pso("be_m_dfly2_lc_bound_bf16");
+        p_lc_pruned_scan = mk_pso("be_m_dfly2_lc_pruned_scan_bf16");
+        p_lc_final_argmax = mk_pso("be_m_dfly2_lc_final_argmax");
+        p_conf_cat       = mk_pso("be_m_dfly2_conf_cat");
         b_dummy = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
         memset([b_dummy contents], 0, 64);
         (void)lilicorr.init(dev, aot_cache);
-        return (p_zero_kv_fuse && p_rank128_corr && p_conf_stop && p_argmax_rows && p_coupled_ver && p_lilicorr_prune);
+        return (p_zero_kv_fuse && p_rank128_corr && p_conf_stop && p_argmax_rows && p_coupled_ver && p_lilicorr_prune &&
+                p_fuse_eh && p_add_gates && p_gather_kv && p_lc_concat_norm && p_lc_bound_bf16 && p_lc_pruned_scan && p_lc_final_argmax && p_conf_cat);
     }
 
     /* Wave 22C: .dflykv Drafter Prefix Persistence (matching .df2kv BED1 contract!) */
@@ -1144,6 +1652,50 @@ struct BeMetalDFly2 {
         b_out          = [dev newBufferWithLength:(size_t)(kcap + 1u) * 4u options:MTLResourceStorageModeShared];
         b_verify_picks = [dev newBufferWithLength:(size_t)(kcap + 1u) * 4u options:MTLResourceStorageModeShared];
         b_verify_acc   = [dev newBufferWithLength:64u options:MTLResourceStorageModeShared];
+        if (full_hy41_ready) {
+            const uint32_t W_max = std::max<uint32_t>(8u, block_size);
+            const uint32_t ctx_cap = 2048u + W_max;
+            const uint32_t lat_str = dfly_kv_lora + dfly_pe;
+            b_target_h    = [dev newBufferWithLength:(size_t)16u * H * 4u options:MTLResourceStorageModeShared];
+            b_rope_inv    = [dev newBufferWithLength:32u * 4u options:MTLResourceStorageModeShared];
+            {
+                float* rp = (float*)[b_rope_inv contents];
+                double lt = std::log((double)dfly_rope_theta);
+                for (uint32_t i = 0u; i < 32u; ++i) rp[i] = (float)std::exp(-(double)(2u * i) / 64.0 * lt);
+            }
+            b_df_cat      = [dev newBufferWithLength:(size_t)3u * 2u * H * 4u options:MTLResourceStorageModePrivate];
+            b_df_eh       = [dev newBufferWithLength:(size_t)3u * H * 4u options:MTLResourceStorageModePrivate];
+            b_df_branch   = [dev newBufferWithLength:(size_t)W_max * H * 4u options:MTLResourceStorageModePrivate];
+            b_df_qa       = [dev newBufferWithLength:(size_t)W_max * dfly_q_lora * 4u options:MTLResourceStorageModePrivate];
+            b_df_qb       = [dev newBufferWithLength:(size_t)W_max * dfly_heads * (dfly_nope + dfly_pe) * 4u options:MTLResourceStorageModePrivate];
+            b_df_qabs     = [dev newBufferWithLength:(size_t)W_max * dfly_heads * lat_str * 4u options:MTLResourceStorageModePrivate];
+            b_df_kva      = [dev newBufferWithLength:(size_t)W_max * lat_str * 4u options:MTLResourceStorageModePrivate];
+            b_df_ckv      = [dev newBufferWithLength:(size_t)W_max * dfly_kv_lora * 4u options:MTLResourceStorageModePrivate];
+            b_df_shared_kv = [dev newBufferWithLength:(size_t)ctx_cap * lat_str * 2u options:MTLResourceStorageModePrivate];
+            b_df_attn_ids  = [dev newBufferWithLength:(size_t)W_max * ctx_cap * 4u options:MTLResourceStorageModePrivate];
+            b_df_part      = [dev newBufferWithLength:(size_t)W_max * dfly_heads * 8u * (dfly_kv_lora + 2u) * 4u options:MTLResourceStorageModePrivate];
+            b_df_lout      = [dev newBufferWithLength:(size_t)W_max * dfly_heads * dfly_kv_lora * 4u options:MTLResourceStorageModePrivate];
+            b_df_agate     = [dev newBufferWithLength:(size_t)W_max * dfly_heads * dfly_vdim * 4u options:MTLResourceStorageModePrivate];
+            b_df_aout      = [dev newBufferWithLength:(size_t)W_max * dfly_heads * dfly_vdim * 4u options:MTLResourceStorageModePrivate];
+            b_df_mg        = [dev newBufferWithLength:(size_t)W_max * dfly_inter * 4u options:MTLResourceStorageModePrivate];
+            b_df_mu        = [dev newBufferWithLength:(size_t)W_max * dfly_inter * 4u options:MTLResourceStorageModePrivate];
+            b_df_ma        = [dev newBufferWithLength:(size_t)W_max * dfly_inter * 4u options:MTLResourceStorageModePrivate];
+            b_df_lc_cat    = [dev newBufferWithLength:(size_t)2u * H * 4u options:MTLResourceStorageModePrivate];
+            b_df_lc_g      = [dev newBufferWithLength:(size_t)std::max(lc_inter, 1u) * 4u options:MTLResourceStorageModePrivate];
+            b_df_lc_u      = [dev newBufferWithLength:(size_t)std::max(lc_inter, 1u) * 4u options:MTLResourceStorageModePrivate];
+            b_df_lc_a      = [dev newBufferWithLength:(size_t)std::max(lc_inter, 1u) * 4u options:MTLResourceStorageModePrivate];
+            b_df_lc_feat   = [dev newBufferWithLength:(size_t)std::max(lc_rank, 128u) * 4u options:MTLResourceStorageModePrivate];
+            b_df_lc_bound  = [dev newBufferWithLength:64u options:MTLResourceStorageModePrivate];
+            b_df_lc_ctav   = [dev newBufferWithLength:256u * 4u options:MTLResourceStorageModePrivate];
+            b_df_lc_ctai   = [dev newBufferWithLength:256u * 4u options:MTLResourceStorageModePrivate];
+            b_df_prev_tok  = [dev newBufferWithLength:64u options:MTLResourceStorageModeShared];
+            b_df_prev_emb  = [dev newBufferWithLength:(size_t)H * 4u options:MTLResourceStorageModePrivate];
+            for (uint32_t s = 0u; s < num_inline_layers && s < 8u; ++s) {
+                b_last_topk[s] = [dev newBufferWithLength:(size_t)16u * 2048u * 4u options:MTLResourceStorageModeShared];
+                has_last_topk[s] = false;
+                last_topk_rows[s] = 0u;
+            }
+        }
         return (b_h && b_x && b_emb && b_corr_u && b_logits && b_conf_probs && b_eff_k && b_ids && b_out);
     }
 
@@ -1155,10 +1707,24 @@ struct BeMetalDFly2 {
         const std::string& draft_dir,
         uint32_t model_H,
         uint32_t model_V,
-        AotCacheT* aot_cache = nullptr)
+        AotCacheT* aot_cache = nullptr,
+        const JVal* root_cfg = nullptr)
     {
         H = model_H;
         V = model_V;
+        if (root_cfg && root_cfg->kind == JVal::Obj) {
+            block_size    = (uint32_t)root_cfg->i64("dfly_block_size", block_size);
+            mask_token_id = (int32_t)root_cfg->i64("dfly_mask_token_id", mask_token_id);
+            dfly_inter    = (uint32_t)root_cfg->i64("dfly_intermediate_size", dfly_inter);
+            rms_eps       = (float)root_cfg->f64("dfly_rms_norm_eps", rms_eps);
+            lc_rank       = (uint32_t)root_cfg->i64("dfly_logit_correction_rank", lc_rank);
+            lc_inter      = (uint32_t)root_cfg->i64("dfly_logit_correction_intermediate_size", lc_inter);
+            if (const JVal* tkv = root_cfg->get("dfly_target_kv_layers"); tkv && tkv->kind == JVal::Arr) {
+                for (size_t i = 0u; i < tkv->arr.size() && i < 8u; ++i) {
+                    target_kv_layers[i] = (uint32_t)llround(tkv->arr[i].num);
+                }
+            }
+        }
         const std::unordered_map<std::string, TensorInfo>* use_ts = &model_ts;
         std::unordered_map<std::string, TensorInfo> ext_ts;
 
@@ -1172,13 +1738,20 @@ struct BeMetalDFly2 {
                     if (fread(ct.data(), 1, (size_t)csz, cf) == (size_t)csz) {
                         JVal cj; JParser jp{ ct.data(), ct.size(), 0 };
                         if (jp.pval(cj)) {
-                            block_size    = (uint32_t)cj.i64("block_size", block_size);
-                            corr_rank     = (uint32_t)cj.i64("corr_rank", cj.i64("logit_corr_rank", 128));
-                            conf_thresh   = (float)cj.f64("confidence_threshold", 0.35);
+                            block_size    = (uint32_t)cj.i64("dfly_block_size", cj.i64("block_size", block_size));
+                            corr_rank     = (uint32_t)cj.i64("dfly_logit_correction_rank", cj.i64("corr_rank", cj.i64("logit_corr_rank", 128)));
+                            lc_rank       = corr_rank;
+                            lc_inter      = (uint32_t)cj.i64("dfly_logit_correction_intermediate_size", lc_inter);
+                            conf_thresh   = (float)cj.f64("confidence_threshold", 0.55);
                             conf_alpha    = (float)cj.f64("confidence_head_alpha", 1.0);
-                            rms_eps       = (float)cj.f64("rms_norm_eps", 1e-6);
-                            mask_token_id = (int32_t)cj.i64("mask_token_id", 0);
+                            rms_eps       = (float)cj.f64("dfly_rms_norm_eps", cj.f64("rms_norm_eps", 1e-5));
+                            mask_token_id = (int32_t)cj.i64("dfly_mask_token_id", cj.i64("mask_token_id", mask_token_id));
                             zero_kv_reuse = cj.boolean("zero_kv_reuse", true);
+                            if (const JVal* tkv = cj.get("dfly_target_kv_layers"); tkv && tkv->kind == JVal::Arr) {
+                                for (size_t i = 0u; i < tkv->arr.size() && i < 8u; ++i) {
+                                    target_kv_layers[i] = (uint32_t)llround(tkv->arr[i].num);
+                                }
+                            }
                         }
                     }
                 }
@@ -1219,11 +1792,181 @@ struct BeMetalDFly2 {
             if (!ext_ts.empty()) use_ts = &ext_ts;
         }
 
+        const std::string dl_pfx = detect_dfly_prefix(*use_ts);
         num_inline_layers = count_inline_layers(*use_ts);
         if (num_inline_layers == 0u && ext_ts.empty()) return false;
         if (!init_pipelines(dev, aot_cache)) return false;
 
-        /* Load optional rank-128 logit correction matrices (corr_u / corr_v) */
+        const bool want_q4 = (getenv("BE_DFLY_BF16") == nullptr || atoi(getenv("BE_DFLY_BF16")) == 0);
+        auto load_vec_any = [&](std::initializer_list<std::string> keys) -> id<MTLBuffer> {
+            for (const auto& k : keys) {
+                if (use_ts->count(k)) return load_vec_f32_mtl(dev, *use_ts, k, weight_bytes);
+            }
+            return nil;
+        };
+        auto load_vec_bcast = [&](std::initializer_list<std::string> keys, uint32_t dim) -> id<MTLBuffer> {
+            for (const auto& k : keys) {
+                auto it = use_ts->find(k);
+                if (it == use_ts->end()) continue;
+                id<MTLBuffer> raw = load_vec_f32_mtl(dev, *use_ts, k, weight_bytes);
+                if (!raw) continue;
+                if ([raw length] >= (size_t)dim * 4u) return raw;
+                float val = ((const float*)[raw contents])[0];
+                id<MTLBuffer> out = [dev newBufferWithLength:(size_t)dim * 4u options:MTLResourceStorageModeShared];
+                float* dp = (float*)[out contents];
+                for (uint32_t i = 0u; i < dim; ++i) dp[i] = val;
+                weight_bytes += (size_t)dim * 4u;
+                return out;
+            }
+            return nil;
+        };
+
+        /* 1. Full 5-layer Hy4.1 Inline DFly2.1 MLA+MLP stack */
+        if (num_inline_layers > 0u && mtl_has_any(*use_ts, dl_pfx + "0.self_attn.q_a_proj")) {
+            hy_layers.clear();
+            hy_layers.resize(num_inline_layers);
+            bool all_ok = true;
+            for (uint32_t dl = 0u; dl < num_inline_layers; ++dl) {
+                DFlyLayer& DL = hy_layers[dl];
+                std::string dlp = dl_pfx + std::to_string(dl);
+                std::string dap = dlp + ".self_attn";
+                std::string dmp = dlp + ".mlp";
+                DL.in_norm        = load_vec_any({ dlp + ".input_layernorm.weight" });
+                DL.post_attn_norm = load_vec_any({ dlp + ".post_attention_layernorm.weight" });
+                DL.q_a_norm       = load_vec_any({ dap + ".q_a_layernorm.weight" });
+                DL.kv_a_norm      = load_vec_any({ dap + ".kv_a_layernorm.weight" });
+                DL.sinks          = load_vec_any({ dap + ".learnable_sink_param" });
+                DL.post_proj_norm = load_vec_any({ dap + ".post_proj_norm.weight", dlp + ".post_proj_norm.weight" });
+                DL.post_mlp_norm  = load_vec_any({ dmp + ".post_fc2_norm.weight", dlp + ".post_fc2_norm.weight" });
+
+                uint64_t tmp_b = 0ULL;
+                MetalMatrix kv_b_tmp;
+                bool ok = (DL.in_norm && DL.post_attn_norm && DL.q_a_norm && DL.kv_a_norm) &&
+                    load_mtl_matrix(dev, *use_ts, dap + ".q_a_proj", dfly_q_lora, H, DL.q_a, tmp_b, 0u, false) &&
+                    load_mtl_matrix(dev, *use_ts, dap + ".q_b_proj", dfly_heads * (dfly_nope + dfly_pe), dfly_q_lora, DL.q_b, tmp_b, 0u, false) &&
+                    load_mtl_matrix(dev, *use_ts, dap + ".kv_a_proj_with_mqa", dfly_kv_lora + dfly_pe, H, DL.kv_a, tmp_b, 0u, false) &&
+                    load_mtl_matrix(dev, *use_ts, dap + ".kv_b_proj", dfly_heads * (dfly_nope + dfly_vdim), dfly_kv_lora, kv_b_tmp, tmp_b, 0u, false) &&
+                    split_kv_b_to_uk_uv(dev, kv_b_tmp, dfly_heads, dfly_nope, dfly_vdim, dfly_kv_lora, DL.mla_w_uk, DL.mla_w_uv, weight_bytes) &&
+                    load_mtl_matrix(dev, *use_ts, dap + ".o_proj", H, dfly_heads * dfly_vdim, DL.o_proj, tmp_b, 0u, false);
+                if (ok && mtl_has_any(*use_ts, dap + ".linear_gate")) {
+                    if (load_mtl_matrix(dev, *use_ts, dap + ".linear_gate", dfly_heads * dfly_vdim, H, DL.linear_gate, tmp_b, 0u, false)) {
+                        DL.has_linear_gate = true;
+                    }
+                }
+                uint32_t d_inter = dfly_inter;
+                if (auto it = use_ts->find(dmp + ".gate_proj.weight"); it != use_ts->end() && !it->second.shape.empty()) {
+                    d_inter = (uint32_t)it->second.shape[0];
+                }
+                DL.inter_size = d_inter;
+                dfly_inter = std::max(dfly_inter, d_inter);
+                ok = ok &&
+                    load_mtl_matrix(dev, *use_ts, dmp + ".gate_proj", d_inter, H, DL.gate_proj, tmp_b, 0u, false) &&
+                    load_mtl_matrix(dev, *use_ts, dmp + ".up_proj",   d_inter, H, DL.up_proj,   tmp_b, 0u, false) &&
+                    load_mtl_matrix(dev, *use_ts, dmp + ".down_proj", H, d_inter, DL.down_proj, tmp_b, 0u, false);
+                if (!ok) { all_ok = false; break; }
+
+                if (want_q4) {
+                    (void)quantize_bf16_to_q4_g64(dev, DL.q_a, weight_bytes);
+                    (void)quantize_bf16_to_q4_g64(dev, DL.q_b, weight_bytes);
+                    (void)quantize_bf16_to_q4_g64(dev, DL.kv_a, weight_bytes);
+                    if (DL.has_linear_gate) (void)quantize_bf16_to_q4_g64(dev, DL.linear_gate, weight_bytes);
+                    (void)quantize_bf16_to_q4_g64(dev, DL.o_proj, weight_bytes);
+                    (void)quantize_bf16_to_q4_g64(dev, DL.gate_proj, weight_bytes);
+                    (void)quantize_bf16_to_q4_g64(dev, DL.up_proj, weight_bytes);
+                    (void)quantize_bf16_to_q4_g64(dev, DL.down_proj, weight_bytes);
+                } else {
+                    weight_bytes += tmp_b;
+                }
+            }
+            full_hy41_ready = all_ok;
+            if (!all_ok) hy_layers.clear();
+        }
+
+        /* 2. mtp_fusion (`enorm`, `hnorm`, `eh_proj [D, 2*D]`, `gate0..2`) */
+        for (const std::string& fp : { dl_pfx + "mtp_fusion", std::string("model.mtp_fusion"), std::string("mtp_fusion") }) {
+            if (!mtl_has_any(*use_ts, fp + ".eh_proj")) continue;
+            m_enorm = load_vec_any({ fp + ".enorm.weight", fp + ".embed_norm.weight", fp + ".enorm" });
+            m_hnorm = load_vec_any({ fp + ".hnorm.weight", fp + ".hidden_norm.weight", fp + ".hnorm" });
+            uint64_t eh_b = 0ULL;
+            if (m_enorm && m_hnorm && load_mtl_matrix(dev, *use_ts, fp + ".eh_proj", H, 2u * H, m_eh_proj, eh_b, 0u, false)) {
+                if (want_q4) (void)quantize_bf16_to_q4_g64(dev, m_eh_proj, weight_bytes);
+                else weight_bytes += eh_b;
+                m_gate0 = load_vec_bcast({ fp + ".gate0", fp + ".gate0.weight", fp + ".gate", fp + ".gates.0" }, H);
+                if (!m_gate0) {
+                    m_gate0 = [dev newBufferWithLength:(size_t)H * 4u options:MTLResourceStorageModeShared];
+                    float* gp = (float*)[m_gate0 contents];
+                    for (uint32_t i = 0u; i < H; ++i) gp[i] = 1.0f;
+                }
+                m_gate1 = load_vec_bcast({ fp + ".gate1", fp + ".gate1.weight", fp + ".gates.1" }, H);
+                m_gate2 = load_vec_bcast({ fp + ".gate2", fp + ".gate2.weight", fp + ".gates.2" }, H);
+                fuse012 = (m_gate1 != nil && m_gate2 != nil);
+                has_mtp_fusion = true;
+                break;
+            }
+        }
+
+        /* 3. final_norm */
+        final_norm = load_vec_any({ dl_pfx + "final_norm.weight", dl_pfx + "norm.weight",
+                                    "model.dfly_norm.weight", "dfly_norm.weight", "norm.weight" });
+
+        /* 4. Hy4.1 Logit Correction (`logit_correction.{hidden_norm, embed_norm, gate_proj, up_proj, down_proj, out_proj, slot_scale}`) */
+        for (const std::string& lcp : { dl_pfx + "logit_correction", std::string("model.logit_correction"), std::string("logit_correction") }) {
+            if (!use_ts->count(lcp + ".hidden_norm.weight")) continue;
+            lc_hnorm = load_vec_any({ lcp + ".hidden_norm.weight" });
+            lc_enorm = load_vec_any({ lcp + ".embed_norm.weight" });
+            if (lc_hnorm && lc_enorm && mtl_has_any(*use_ts, lcp + ".gate_proj") &&
+                mtl_has_any(*use_ts, lcp + ".up_proj") && mtl_has_any(*use_ts, lcp + ".down_proj")) {
+                if (auto it = use_ts->find(lcp + ".gate_proj.weight"); it != use_ts->end() && !it->second.shape.empty()) {
+                    lc_inter = (uint32_t)it->second.shape[0];
+                }
+                if (auto it = use_ts->find(lcp + ".down_proj.weight"); it != use_ts->end() && !it->second.shape.empty()) {
+                    lc_rank = (uint32_t)it->second.shape[0];
+                    corr_rank = lc_rank;
+                }
+                uint64_t lcb = 0ULL;
+                bool ok = load_mtl_matrix(dev, *use_ts, lcp + ".gate_proj", lc_inter, 2u * H, lc_gate, lcb, 0u, false) &&
+                          load_mtl_matrix(dev, *use_ts, lcp + ".up_proj",   lc_inter, 2u * H, lc_up,   lcb, 0u, false) &&
+                          load_mtl_matrix(dev, *use_ts, lcp + ".down_proj", lc_rank,  lc_inter, lc_down, lcb, 0u, false);
+                if (ok) {
+                    if (want_q4) {
+                        (void)quantize_bf16_to_q4_g64(dev, lc_gate, weight_bytes);
+                        (void)quantize_bf16_to_q4_g64(dev, lc_up, weight_bytes);
+                        (void)quantize_bf16_to_q4_g64(dev, lc_down, weight_bytes);
+                    } else {
+                        weight_bytes += lcb;
+                    }
+                    for (const char* co : { ".out_proj.weight", ".vocab_proj.weight", ".lm_proj.weight" }) {
+                        auto it = use_ts->find(lcp + co);
+                        if (it != use_ts->end() && it->second.dtype == "BF16") {
+                            lc_out_w_bf16 = load_mtl_buf_nocache(dev, it->second, weight_bytes);
+                            if (lc_out_w_bf16) {
+                                lc_out_row_l2 = [dev newBufferWithLength:(size_t)V * 4u options:MTLResourceStorageModeShared];
+                                const uint16_t* ow = (const uint16_t*)[lc_out_w_bf16 contents];
+                                float* rl2 = (float*)[lc_out_row_l2 contents];
+                                const uint32_t R = lc_rank;
+                                dispatch_apply((size_t)V, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t v_sz) {
+                                    const uint16_t* wr = ow + v_sz * R;
+                                    float sq = 0.0f;
+                                    for (uint32_t r = 0u; r < R; ++r) {
+                                        uint32_t u = (uint32_t)wr[r] << 16u;
+                                        float fv = 0.0f; memcpy(&fv, &u, 4);
+                                        sq += fv * fv;
+                                    }
+                                    rl2[v_sz] = sqrtf(sq);
+                                });
+                                weight_bytes += (size_t)V * 4u;
+                                lc_slot_scale = load_vec_any({ lcp + ".slot_scale", lcp + ".slot_scales", lcp + ".scale" });
+                                has_hy_lc = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if (has_hy_lc) break;
+        }
+
+        /* Legacy optional rank-128 logit correction matrices (corr_u / corr_v) */
         for (const char* u_key : { "model.dfly_corr_u", "dfly_corr_u", "corr_u", "logit_corr.u" }) {
             if (mtl_has_any(*use_ts, u_key)) {
                 uint32_t r_dim = corr_rank;
@@ -1245,21 +1988,24 @@ struct BeMetalDFly2 {
         }
         has_rank_corr = (corr_u_proj.kind != 0u && corr_v_buf != nil && corr_rank > 0u);
 
-        /* Load optional confidence head */
-        for (const char* c_key : { "model.dfly_conf_head.weight", "dfly_conf_head.weight", "confidence_head.proj.weight" }) {
+        /* 5. Confidence head (`model.dfly_layers.confidence_head.proj.{weight,bias}` FIRST!) */
+        for (const std::string& c_key : { dl_pfx + "confidence_head.proj.weight", dl_pfx + "confidence_head.weight",
+                                          std::string("model.dfly_conf_head.weight"), std::string("dfly_conf_head.weight"),
+                                          std::string("confidence_head.proj.weight") }) {
             auto it = use_ts->find(c_key);
             if (it != use_ts->end()) {
-                conf_w = load_mtl_buf_nocache(dev, it->second, weight_bytes);
-                conf_w_is_bf16 = (it->second.dtype == "BF16");
-                std::string bk = std::string(c_key);
-                bk.replace(bk.size() - 6u, 6u, "bias");
-                if (use_ts->count(bk)) conf_b = load_vec_f32_mtl(dev, *use_ts, bk, weight_bytes);
+                conf_w = load_vec_f32_mtl(dev, *use_ts, c_key, weight_bytes);
+                conf_w_is_bf16 = false;
+                uint32_t cw_len = (uint32_t)([conf_w length] / 4u);
+                conf_lc_rank = (cw_len >= H + lc_rank && has_hy_lc) ? lc_rank : 0u;
+                std::string bk = c_key;
+                if (bk.size() >= 6u && bk.substr(bk.size() - 6u) == "weight") {
+                    bk.replace(bk.size() - 6u, 6u, "bias");
+                    if (use_ts->count(bk)) conf_b = load_vec_f32_mtl(dev, *use_ts, bk, weight_bytes);
+                }
                 has_conf_head = (conf_w != nil);
                 break;
             }
-        }
-        for (const char* fn_key : { "model.dfly_norm.weight", "dfly_norm.weight", "norm.weight" }) {
-            if (use_ts->count(fn_key)) { final_norm = load_vec_f32_mtl(dev, *use_ts, fn_key, weight_bytes); break; }
         }
         for (const char* fc_key : { "model.dfly_fc", "dfly_fc", "fc" }) {
             if (mtl_has_any(*use_ts, fc_key)) {
@@ -1269,19 +2015,19 @@ struct BeMetalDFly2 {
             }
         }
         if (!allocate_scratch(dev, std::max(16u, block_size))) return false;
-        ctrl.max_depth = std::min<uint32_t>(15u, std::max<uint32_t>(2u, block_size));
+        ctrl.max_depth = std::min<uint32_t>(7u, std::max<uint32_t>(2u, block_size > 1u ? (block_size - 1u) : 5u));
         ctrl.start_depth = std::min<uint32_t>(ctrl.max_depth, 5u);
         {
             std::string cid = "DFLY2|" + draft_dir + "|" + std::to_string(num_inline_layers) + "|" +
                               std::to_string(H) + "|" + std::to_string(V) + "|" + std::to_string(block_size) +
-                              "|" + std::to_string(corr_rank) + "|" + std::to_string(weight_bytes);
+                              "|" + std::to_string(lc_rank) + "|" + std::to_string(weight_bytes);
             checkpoint = be_ssd_fnv1a_64(cid.data(), cid.size());
         }
         loaded = true;
-        printf("METAL_DFLY2_LOADED layers=%u block=%u zero_kv=%d rank_corr=%u(%s) conf=%d wt=%.1fMB\n",
-               num_inline_layers, block_size, zero_kv_reuse ? 1 : 0, corr_rank,
-               has_rank_corr ? "on" : "off", has_conf_head ? 1 : 0,
-               (double)weight_bytes / (1024.0 * 1024.0));
+        printf("METAL_DFLY2_LOADED layers=%u full_hy41=%d block=%u zero_kv=%d fuse012=%d hy_lc=%d(r=%u) conf=%d(lc=%u) q4=%d wt=%.1fMB\n",
+               num_inline_layers, full_hy41_ready ? 1 : 0, block_size, zero_kv_reuse ? 1 : 0,
+               fuse012 ? 1 : 0, has_hy_lc ? 1 : 0, lc_rank, has_conf_head ? 1 : 0, conf_lc_rank,
+               want_q4 ? 1 : 0, (double)weight_bytes / (1024.0 * 1024.0));
         return true;
     }
 
