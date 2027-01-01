@@ -158,7 +158,7 @@ priv fn run_three_chats(places: u32) -> PlacesRun needs { std.sys.Net } fails { 
         }
         let _ = try std.sys.Net.set_nonblocking(c, true)
         let stream = if n < 2u32 { "true" } else { "false" }
-        let body = "{\"model\":\"places\",\"prompt\":\"hi\",\"enable_thinking\":false,\"temperature\":0,\"stream\":${stream},\"max_tokens\":5}"
+        let body = "{\"model\":\"places\",\"prompt\":\"hi\",\"enable_thinking\":false,\"temperature\":0,\"stream\":${stream},\"max_tokens\":60}"
         let wire = if n == 3u32 {
             "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
         } else {
@@ -171,8 +171,10 @@ priv fn run_three_chats(places: u32) -> PlacesRun needs { std.sys.Net } fails { 
     }
 
     let held: Vec<u64> = []
-    let spins: u32 = 0u32
-    while spins < 600u32 && out.good_replies < 3u32 {
+    let want = "A"
+    while want.len() < 60u64 { want.push("B") }
+    let deadline = std.perf.now_ns() + 10_000_000_000u64
+    while out.good_replies < 3u32 && std.perf.now_ns() < deadline {
         let _ = srv.poll_and_step(mut st, |cmd| match cmd {
             .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2106u64 },
             .Prefill { session_id, .. } => {
@@ -224,11 +226,13 @@ priv fn run_three_chats(places: u32) -> PlacesRun needs { std.sys.Net } fails { 
                     }
                 }
                 let whole = ci == 2u64 || txt.contains("data: [DONE]")
-                if said == "ABBBB" && whole { out.good_replies += 1u32 }
+                if said == want && whole { out.good_replies += 1u32 }
             }
             ci += 1u64
         }
-        spins += 1u32
+        // The health page may reach this side late: until then the chats write slowly and keep their places.
+        let pause_end = std.perf.now_ns() + 2_000_000u64
+        while !out.health_while_full && std.perf.now_ns() < pause_end {}
     }
     client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
     srv.close()
