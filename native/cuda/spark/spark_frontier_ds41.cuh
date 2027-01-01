@@ -365,6 +365,26 @@ static inline bool ds41_is_fast_mxfp8(const BeMatrix& w) {
     return (w.kind == MAT_MXFP8 && w.d_w != nullptr && w.d_s != nullptr && (w.K & 31u) == 0u);
 }
 
+/* A 4-bit copy of a dense matrix (BE_DS41_DENSE_W4=1), or nothing. */
+struct Ds41DenseW4 { uint8_t* w = nullptr; uint8_t* s = nullptr; };
+
+static inline const uint8_t* ds41_dense_w(const BeMatrix& m, const Ds41DenseW4& c) { return c.w ? c.w : reinterpret_cast<const uint8_t*>(m.d_w); }
+static inline const uint8_t* ds41_dense_s(const BeMatrix& m, const Ds41DenseW4& c) { return c.w ? c.s : reinterpret_cast<const uint8_t*>(m.d_s); }
+
+/* One dense matrix for M = 1 to 8 rows, N outputs. */
+template <bool ROPE, bool GROUPED>
+static void ds41_launch_dense(cudaStream_t st, const BeMatrix& m, const Ds41DenseW4& c, const __nv_bfloat16* x, __nv_bfloat16* y,
+                              const float* inv_freq, const Ds41GraphStepMeta* meta, uint32_t pos, int rope_dim,
+                              uint32_t M, int N, int K, int G) {
+    const unsigned grid = static_cast<unsigned>((N + 3) / 4);
+    auto go = [&](auto kernel) {
+        ds41_rt_pdl(st, dim3(grid), dim3(128), 0, kernel, x, ds41_dense_w(m, c), ds41_dense_s(m, c), m.d_bias, y,
+                    inv_freq, meta, static_cast<int>(pos), rope_dim, static_cast<int>(M), N, K, G);
+    };
+    if (c.w) M == 1u ? go(k_ds41_mxfp8_stream_gemv_bf16<1, ROPE, GROUPED, true>)  : go(k_ds41_mxfp8_stream_gemv_bf16<8, ROPE, GROUPED, true>);
+    else     M == 1u ? go(k_ds41_mxfp8_stream_gemv_bf16<1, ROPE, GROUPED, false>) : go(k_ds41_mxfp8_stream_gemv_bf16<8, ROPE, GROUPED, false>);
+}
+
 static inline void ds41_add_mxfp8_proj(Ds41Mxfp8MultiParams& mp, const BeMatrix& w, float* y) {
     const int p = mp.n_proj++;
     mp.w[p]    = reinterpret_cast<const uint8_t*>(w.d_w);
@@ -3835,6 +3855,7 @@ struct Ds41Runtime {
         BeMatrix idx_wq_b{};         /* [32 * 128, q_lora] replicated */
         BeMatrix idx_weights_proj{}; /* [32, D] replicated */
         uint8_t* d_idx_wq_b_sc_swz = nullptr;
+        bloodengine::spark::ds41_rt::Ds41DenseW4 w4_q_a, w4_q_b, w4_kv, w4_o_a, w4_o_b, w4_idx, w4_sh_g, w4_sh_u, w4_sh_d; /* inside d_dense_w4 */
         uint8_t* d_idx_wp_sc_swz   = nullptr;
 
         /* 384E Top-6 MoE + Shared Experts (Asymmetric H128 TP=4 Sharding) */
@@ -4029,6 +4050,7 @@ struct Ds41Runtime {
     float    rms_eps      = bloodengine::spark::ds41::kRmsEps;
     float    routed_scale = bloodengine::spark::ds41::kRoutedScale;
     bool     use_bf16_kv     = false;
+    uint8_t* d_dense_w4 = nullptr; /* 4-bit copies of the dense weights, used for 1 to 8 rows (BE_DS41_DENSE_W4=1) */
     bool     use_int4_mla_kv = false; /* Wave 15A WHT-H128 + MSE INT4 MLA KV (BE_MLA_KV_INT4=1 / --kv tq4) */
     bool     loaded          = false;
     bool     use_ds41_graphs    = true;
@@ -6656,56 +6678,27 @@ struct Ds41Runtime {
             /* Phase 3 Pure-Register Streaming uint4 MXFP8 GEMV (ZERO quant, ZERO Split-K, 0-ULP M=1==M=2..8!) */
             const int ctas0 = static_cast<int>((q_lora + 3u) / 4u);
             const int ctas1 = static_cast<int>((head_dim + 3u) / 4u);
-            if (M == 1u) {
-                bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(ctas0 + ctas1)), dim3(128), 0, k_ds41_mxfp8_dual_gemv_bf16<1>, 
+            auto qa_kv = [&](auto kernel) {
+                bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(ctas0 + ctas1)), dim3(128), 0, kernel,
                     d_x_norm_bf16,
-                    reinterpret_cast<const uint8_t*>(L.wq_a.d_w), reinterpret_cast<const uint8_t*>(L.wq_a.d_s),
+                    ds41_dense_w(L.wq_a, L.w4_q_a), ds41_dense_s(L.wq_a, L.w4_q_a),
                     L.wq_a.d_bias, d_q_lora_bf16, static_cast<int>(q_lora), ctas0,
-                    reinterpret_cast<const uint8_t*>(L.wkv.d_w),  reinterpret_cast<const uint8_t*>(L.wkv.d_s),
-                    L.wkv.d_bias,  d_kv_bf16,     static_cast<int>(head_dim), 1, static_cast<int>(D));
-            } else {
-                bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(ctas0 + ctas1)), dim3(128), 0, k_ds41_mxfp8_dual_gemv_bf16<8>, 
-                    d_x_norm_bf16,
-                    reinterpret_cast<const uint8_t*>(L.wq_a.d_w), reinterpret_cast<const uint8_t*>(L.wq_a.d_s),
-                    L.wq_a.d_bias, d_q_lora_bf16, static_cast<int>(q_lora), ctas0,
-                    reinterpret_cast<const uint8_t*>(L.wkv.d_w),  reinterpret_cast<const uint8_t*>(L.wkv.d_s),
-                    L.wkv.d_bias,  d_kv_bf16,     static_cast<int>(head_dim), static_cast<int>(M), static_cast<int>(D));
-            }
-            bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(M, 2u), dim3(256), 0, k_ds41_qkv_post_norm_rope_bf16, 
+                    ds41_dense_w(L.wkv, L.w4_kv), ds41_dense_s(L.wkv, L.w4_kv),
+                    L.wkv.d_bias, d_kv_bf16, static_cast<int>(head_dim), static_cast<int>(M), static_cast<int>(D));
+            };
+            if (L.w4_q_a.w) M == 1u ? qa_kv(k_ds41_mxfp8_dual_gemv_bf16<1, true>)  : qa_kv(k_ds41_mxfp8_dual_gemv_bf16<8, true>);
+            else            M == 1u ? qa_kv(k_ds41_mxfp8_dual_gemv_bf16<1, false>) : qa_kv(k_ds41_mxfp8_dual_gemv_bf16<8, false>);
+            bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(M, 2u), dim3(256), 0, k_ds41_qkv_post_norm_rope_bf16,
                 d_q_lora_bf16, L.d_q_norm, d_kv_bf16, L.d_kv_norm,
                 layer_inv_freq, d_meta_eff, static_cast<int>(eff_start_pos), static_cast<int>(M), rms_eps);
-            if (M == 1u) {
-                bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((L.wq_b.N + 3u) / 4u), dim3(128), 0, k_ds41_mxfp8_stream_gemv_bf16<1, true, false>, 
-                    d_q_lora_bf16,
-                    reinterpret_cast<const uint8_t*>(L.wq_b.d_w), reinterpret_cast<const uint8_t*>(L.wq_b.d_s),
-                    L.wq_b.d_bias, d_q_bf16,
-                    layer_inv_freq, d_meta_eff, static_cast<int>(eff_start_pos), static_cast<int>(head_dim),
-                    1, static_cast<int>(L.wq_b.N), static_cast<int>(q_lora), 1);
-            } else {
-                bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((L.wq_b.N + 3u) / 4u), dim3(128), 0, k_ds41_mxfp8_stream_gemv_bf16<8, true, false>, 
-                    d_q_lora_bf16,
-                    reinterpret_cast<const uint8_t*>(L.wq_b.d_w), reinterpret_cast<const uint8_t*>(L.wq_b.d_s),
-                    L.wq_b.d_bias, d_q_bf16,
-                    layer_inv_freq, d_meta_eff, static_cast<int>(eff_start_pos), static_cast<int>(head_dim),
-                    static_cast<int>(M), static_cast<int>(L.wq_b.N), static_cast<int>(q_lora), 1);
-            }
+            ds41_launch_dense<true, false>(e->stream, L.wq_b, L.w4_q_b, d_q_lora_bf16, d_q_bf16,
+                                           layer_inv_freq, d_meta_eff, eff_start_pos, static_cast<int>(head_dim),
+                                           M, static_cast<int>(L.wq_b.N), static_cast<int>(q_lora), 1);
             e->cur_launches += 3u;
             if (L.is_idx_src) {
-                if (M == 1u) {
-                    bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((L.idx_wq_b.N + 3u) / 4u), dim3(128), 0, k_ds41_mxfp8_stream_gemv_bf16<1, true, false>, 
-                        d_q_lora_bf16,
-                        reinterpret_cast<const uint8_t*>(L.idx_wq_b.d_w), reinterpret_cast<const uint8_t*>(L.idx_wq_b.d_s),
-                        L.idx_wq_b.d_bias, d_iq_bf16,
-                        d_yarn_inv_freq, d_meta_eff, static_cast<int>(eff_start_pos), kIndexHeadDim,
-                        1, static_cast<int>(L.idx_wq_b.N), static_cast<int>(q_lora), 1);
-                } else {
-                    bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((L.idx_wq_b.N + 3u) / 4u), dim3(128), 0, k_ds41_mxfp8_stream_gemv_bf16<8, true, false>, 
-                        d_q_lora_bf16,
-                        reinterpret_cast<const uint8_t*>(L.idx_wq_b.d_w), reinterpret_cast<const uint8_t*>(L.idx_wq_b.d_s),
-                        L.idx_wq_b.d_bias, d_iq_bf16,
-                        d_yarn_inv_freq, d_meta_eff, static_cast<int>(eff_start_pos), kIndexHeadDim,
-                        static_cast<int>(M), static_cast<int>(L.idx_wq_b.N), static_cast<int>(q_lora), 1);
-                }
+                ds41_launch_dense<true, false>(e->stream, L.idx_wq_b, L.w4_idx, d_q_lora_bf16, d_iq_bf16,
+                                               d_yarn_inv_freq, d_meta_eff, eff_start_pos, kIndexHeadDim,
+                                               M, static_cast<int>(L.idx_wq_b.N), static_cast<int>(q_lora), 1);
                 e->cur_launches++;
             }
             qkv_done = true;
@@ -7276,33 +7269,10 @@ struct Ds41Runtime {
         {
             /* Phase 3 Pure-Register Streaming uint4 MXFP8 GEMV: ONLY 2 launches (wo_a -> wo_b), ZERO quant, ZERO Split-K! */
             const int n_mid = static_cast<int>(g_loc * o_lora);
-            if (M == 1u) {
-                bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(n_mid / 4)), dim3(128), 0, k_ds41_mxfp8_stream_gemv_bf16<1, false, true>, 
-                    d_attn_out_bf16,
-                    reinterpret_cast<const uint8_t*>(L.wo_a.d_w), reinterpret_cast<const uint8_t*>(L.wo_a.d_s),
-                    L.wo_a.d_bias, d_o_mid_bf16,
-                    nullptr, nullptr, 0, 0,
-                    1, n_mid, kOGroupInDim, static_cast<int>(g_loc));
-                bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((D + 3u) / 4u), dim3(128), 0, k_ds41_mxfp8_stream_gemv_bf16<1, false, false>, 
-                    d_o_mid_bf16,
-                    reinterpret_cast<const uint8_t*>(L.wo_b.d_w), reinterpret_cast<const uint8_t*>(L.wo_b.d_s),
-                    L.wo_b.d_bias, d_branch_bf16,
-                    nullptr, nullptr, 0, 0,
-                    1, static_cast<int>(D), n_mid, 1);
-            } else {
-                bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(static_cast<unsigned>(n_mid / 4)), dim3(128), 0, k_ds41_mxfp8_stream_gemv_bf16<8, false, true>, 
-                    d_attn_out_bf16,
-                    reinterpret_cast<const uint8_t*>(L.wo_a.d_w), reinterpret_cast<const uint8_t*>(L.wo_a.d_s),
-                    L.wo_a.d_bias, d_o_mid_bf16,
-                    nullptr, nullptr, 0, 0,
-                    static_cast<int>(M), n_mid, kOGroupInDim, static_cast<int>(g_loc));
-                bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((D + 3u) / 4u), dim3(128), 0, k_ds41_mxfp8_stream_gemv_bf16<8, false, false>, 
-                    d_o_mid_bf16,
-                    reinterpret_cast<const uint8_t*>(L.wo_b.d_w), reinterpret_cast<const uint8_t*>(L.wo_b.d_s),
-                    L.wo_b.d_bias, d_branch_bf16,
-                    nullptr, nullptr, 0, 0,
-                    static_cast<int>(M), static_cast<int>(D), n_mid, 1);
-            }
+            ds41_launch_dense<false, true>(e->stream, L.wo_a, L.w4_o_a, d_attn_out_bf16, d_o_mid_bf16,
+                                           nullptr, nullptr, 0u, 0, M, n_mid, kOGroupInDim, static_cast<int>(g_loc));
+            ds41_launch_dense<false, false>(e->stream, L.wo_b, L.w4_o_b, d_o_mid_bf16, d_branch_bf16,
+                                            nullptr, nullptr, 0u, 0, M, static_cast<int>(D), n_mid, 1);
             e->cur_launches += 2u;
             wo_done = true;
         } else if (M <= 16u && fast_wo_ab_mx && o_group_in == static_cast<uint32_t>(kOGroupInDim) &&
@@ -7502,35 +7472,17 @@ struct Ds41Runtime {
                                      (L.sh_i_len & 31u) == 0u);
             if (M <= 8u && fast_sh_mx) {
                 /* Phase 3 Fused shared_gate+up+SwiGLU(10.0) -> shared_down (ONLY 2 launches, ZERO quant, ZERO Split-K!) */
-                if (M == 1u) {
-                    bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((L.sh_i_len + 3u) / 4u), dim3(128), 0, k_ds41_mxfp8_dual_swiglu_gemv_bf16<1>, 
+                auto gate_up = [&](auto kernel) {
+                    bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((L.sh_i_len + 3u) / 4u), dim3(128), 0, kernel,
                         d_x_norm_bf16,
-                        reinterpret_cast<const uint8_t*>(L.shared_gate.d_w), reinterpret_cast<const uint8_t*>(L.shared_gate.d_s),
-                        L.shared_gate.d_bias,
-                        reinterpret_cast<const uint8_t*>(L.shared_up.d_w),   reinterpret_cast<const uint8_t*>(L.shared_up.d_s),
-                        L.shared_up.d_bias,
-                        d_sh_gate_bf16, 1, static_cast<int>(L.sh_i_len), static_cast<int>(D), kSwiGluClamp);
-                    bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((D + 3u) / 4u), dim3(128), 0, k_ds41_mxfp8_stream_gemv_bf16<1, false, false>, 
-                        d_sh_gate_bf16,
-                        reinterpret_cast<const uint8_t*>(L.shared_down.d_w), reinterpret_cast<const uint8_t*>(L.shared_down.d_s),
-                        L.shared_down.d_bias, d_branch_bf16,
-                        nullptr, nullptr, 0, 0,
-                        1, static_cast<int>(D), static_cast<int>(L.sh_i_len), 1);
-                } else {
-                    bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((L.sh_i_len + 3u) / 4u), dim3(128), 0, k_ds41_mxfp8_dual_swiglu_gemv_bf16<8>, 
-                        d_x_norm_bf16,
-                        reinterpret_cast<const uint8_t*>(L.shared_gate.d_w), reinterpret_cast<const uint8_t*>(L.shared_gate.d_s),
-                        L.shared_gate.d_bias,
-                        reinterpret_cast<const uint8_t*>(L.shared_up.d_w),   reinterpret_cast<const uint8_t*>(L.shared_up.d_s),
-                        L.shared_up.d_bias,
+                        ds41_dense_w(L.shared_gate, L.w4_sh_g), ds41_dense_s(L.shared_gate, L.w4_sh_g), L.shared_gate.d_bias,
+                        ds41_dense_w(L.shared_up, L.w4_sh_u), ds41_dense_s(L.shared_up, L.w4_sh_u), L.shared_up.d_bias,
                         d_sh_gate_bf16, static_cast<int>(M), static_cast<int>(L.sh_i_len), static_cast<int>(D), kSwiGluClamp);
-                    bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3((D + 3u) / 4u), dim3(128), 0, k_ds41_mxfp8_stream_gemv_bf16<8, false, false>, 
-                        d_sh_gate_bf16,
-                        reinterpret_cast<const uint8_t*>(L.shared_down.d_w), reinterpret_cast<const uint8_t*>(L.shared_down.d_s),
-                        L.shared_down.d_bias, d_branch_bf16,
-                        nullptr, nullptr, 0, 0,
-                        static_cast<int>(M), static_cast<int>(D), static_cast<int>(L.sh_i_len), 1);
-                }
+                };
+                if (L.w4_sh_g.w) M == 1u ? gate_up(k_ds41_mxfp8_dual_swiglu_gemv_bf16<1, true>)  : gate_up(k_ds41_mxfp8_dual_swiglu_gemv_bf16<8, true>);
+                else             M == 1u ? gate_up(k_ds41_mxfp8_dual_swiglu_gemv_bf16<1, false>) : gate_up(k_ds41_mxfp8_dual_swiglu_gemv_bf16<8, false>);
+                ds41_launch_dense<false, false>(e->stream, L.shared_down, L.w4_sh_d, d_sh_gate_bf16, d_branch_bf16,
+                                                nullptr, nullptr, 0u, 0, M, static_cast<int>(D), static_cast<int>(L.sh_i_len), 1);
                 e->cur_launches += 2u;
                 sh_done = true;
             } else if (M <= 16u && fast_sh_mx) {
@@ -9637,6 +9589,12 @@ struct Ds41Runtime {
         const char* pf8_env = std::getenv("BE_DS41_PF_FP8");
         use_pf_fp4 = !(pf8_env && std::atoi(pf8_env) != 0);
 
+        if (ds41_parse_bool_env("BE_DS41_DENSE_W4", false)) {
+            /* If only one of two Sparks had room for its copy, their shared parts would round differently. */
+            if (tp_ws == 1u) build_dense_w4(e);
+            else fprintf(stderr, "[ds41] BE_DS41_DENSE_W4 works on one Spark only, writing from the weights as stored\n");
+        }
+
         /* 7c. Load-time GB10 cuBLASLt Autotune (heurs[0..15] at M=2048 -> 0.00 ms Cold Prefill overhead!) */
 #ifdef BE_HAS_CUBLASLT
         {
@@ -9849,7 +9807,59 @@ struct Ds41Runtime {
     /* ========================================================================
      * Public API: free_gpu()
      * ======================================================================== */
+    /* Copies the attention and shared-expert weights to 4 bits. Prompts go on reading the weights as stored. */
+    void build_dense_w4(be_engine* e) {
+        using namespace bloodengine::spark::ds41;
+        using namespace bloodengine::spark::ds41_rt;
+        struct Item { const BeMatrix* m; Ds41DenseW4* c; };
+        std::vector<Item> items;
+        for (auto& L : layers) {
+            const bool qkv = ds41_is_fast_mxfp8(L.wq_a) && ds41_is_fast_mxfp8(L.wkv);
+            const bool sh  = L.has_shared_expert && ds41_is_fast_mxfp8(L.shared_gate) && ds41_is_fast_mxfp8(L.shared_up);
+            auto add = [&](const BeMatrix& m, Ds41DenseW4& c, bool ok) { if (ok && ds41_is_fast_mxfp8(m)) items.push_back({&m, &c}); };
+            add(L.wq_a, L.w4_q_a, qkv);           add(L.wkv, L.w4_kv, qkv);          add(L.wq_b, L.w4_q_b, true);
+            add(L.idx_wq_b, L.w4_idx, L.is_idx_src); add(L.wo_a, L.w4_o_a, true);    add(L.wo_b, L.w4_o_b, true);
+            add(L.shared_gate, L.w4_sh_g, sh);    add(L.shared_up, L.w4_sh_u, sh);   add(L.shared_down, L.w4_sh_d, L.has_shared_expert);
+        }
+        auto pad = [](size_t v) { return (v + 255u) & ~static_cast<size_t>(255u); };
+        size_t total = 0, free_b = 0, all_b = 0;
+        for (const Item& it : items) {
+            const size_t nk = static_cast<size_t>(it.m->N) * it.m->K;
+            total += pad(nk / 2u) + pad(nk / 32u);
+        }
+        constexpr size_t kLeaveFree = 4ull << 30;
+        if (!total || cudaMemGetInfo(&free_b, &all_b) != cudaSuccess || free_b < total + kLeaveFree ||
+            cudaMalloc(&d_dense_w4, total) != cudaSuccess) {
+            d_dense_w4 = nullptr;
+            fprintf(stderr, "[ds41] no 4-bit copy of the dense weights: %.2f GB needed, %.2f GB free\n", total / 1e9, free_b / 1e9);
+            return;
+        }
+        uint8_t* p = d_dense_w4;
+        for (const Item& it : items) {
+            const size_t nk = static_cast<size_t>(it.m->N) * it.m->K;
+            uint8_t* w = p;
+            uint8_t* s = w + pad(nk / 2u);
+            p = s + pad(nk / 32u);
+            k_ds41_dense_w4_build<<<it.m->N, 256, 0, e->stream>>>(
+                reinterpret_cast<const uint8_t*>(it.m->d_w), reinterpret_cast<const uint8_t*>(it.m->d_s),
+                reinterpret_cast<uint32_t*>(w), s, static_cast<int>(it.m->N), static_cast<int>(it.m->K));
+            *it.c = {w, s};
+        }
+        if (cudaStreamSynchronize(e->stream) != cudaSuccess) {
+            for (const Item& it : items) *it.c = {};
+            cudaFree(d_dense_w4);
+            d_dense_w4 = nullptr;
+            return;
+        }
+        fprintf(stderr, "[ds41] 4-bit copy of %zu dense matrices for writing: %.2f GB\n", items.size(), total / 1e9);
+    }
+
     void free_gpu() {
+        if (d_dense_w4) {
+            cudaFree(d_dense_w4);
+            d_dense_w4 = nullptr;
+            for (auto& L : layers) L.w4_q_a = L.w4_q_b = L.w4_kv = L.w4_o_a = L.w4_o_b = L.w4_idx = L.w4_sh_g = L.w4_sh_u = L.w4_sh_d = {};
+        }
         using namespace bloodengine::spark::ds41;
 
         destroy_graphs();

@@ -9327,12 +9327,104 @@ __device__ __forceinline__ float ds41_mxfp8_dot16_bf16(
     return a;
 }
 
+/* Dense weights of the kernels below: as stored (MXFP8, 1 byte a weight), or as a 4-bit copy made at load
+ * (k_ds41_dense_w4_build, BE_DS41_DENSE_W4=1) that halves what one written word reads. The copy has one byte of scale
+ * per 32 weights too: 5 exponent bits (from 2^-24 up) and 3 mantissa bits. Eight weights share a 32-bit word, and the
+ * two weights of a half2 sit 16 bits apart. */
+__device__ __forceinline__ float ds41_w4_scale(uint32_t code) { return __uint_as_float((code + (103u << 3)) << 20); }
+
+template <bool W4>
+__device__ __forceinline__ float ds41_dense_scale(uint8_t s) {
+    if constexpr (W4) return ds41_w4_scale(s);
+    else              return ds41_ue8m0_to_f32(s);
+}
+
+/* The 16 weights from column k of a row. */
+template <bool W4>
+__device__ __forceinline__ uint4 ds41_dense_ld(const uint8_t* row, int k) {
+    if constexpr (W4) {
+        const uint8_t* p = row + (k >> 1);
+        uint4 r = make_uint4(0u, 0u, 0u, 0u);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        asm("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];\n" : "=r"(r.x), "=r"(r.y) : "l"(p));
+#else
+        const uint2 v = __ldg(reinterpret_cast<const uint2*>(p));
+        r.x = v.x; r.y = v.y;
+#endif
+        return r;
+    } else {
+        return ds41_ld_stream_u4(row + k);
+    }
+}
+
+/* Two 4-bit codes n stand for n - 8: as a half, 16 + n is 0x4C00 | n << 6. */
+__device__ __forceinline__ __half2 ds41_w4x2_to_h2(uint32_t w, int p) {
+    const uint32_t bits = 0x4C004C00u | (((w >> (4 * p)) & 0x000F000Fu) << 6);
+    const uint32_t m24  = 0xCE00CE00u;
+    return __hadd2(*reinterpret_cast<const __half2*>(&bits), *reinterpret_cast<const __half2*>(&m24));
+}
+
+template <bool W4>
+__device__ __forceinline__ void ds41_dense_unpack(const uint4& w, __half2 (&h)[8]) {
+    if constexpr (W4) {
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) { h[p] = ds41_w4x2_to_h2(w.x, p); h[p + 4] = ds41_w4x2_to_h2(w.y, p); }
+    } else {
+        const uint32_t v[4] = {w.x, w.y, w.z, w.w};
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            h[2 * p]     = ds41_e4m3x2_to_h2(static_cast<uint16_t>(v[p] & 0xFFFFu));
+            h[2 * p + 1] = ds41_e4m3x2_to_h2(static_cast<uint16_t>(v[p] >> 16));
+        }
+    }
+}
+
+/* Makes the 4-bit copy. Each group of 32 weights takes the scale with the least squared error, from the one that just
+ * holds its largest weight down to half of that. Grid: N rows, block: 256. */
+__global__ __launch_bounds__(256, 4) void k_ds41_dense_w4_build(
+    const uint8_t* __restrict__ w_fp8, /* [N, K] */
+    const uint8_t* __restrict__ w_sc,  /* [N, K/32] */
+    uint32_t*      __restrict__ out_w, /* [N, K/8] */
+    uint8_t*       __restrict__ out_s, /* [N, K/32] */
+    int N, int K)
+{
+    const int row  = static_cast<int>(blockIdx.x);
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int K_blk = K >> 5;
+    if (row >= N) return;
+    for (int kb = warp; kb < K_blk; kb += 8) {
+        const size_t grp = static_cast<size_t>(row) * K_blk + kb;
+        const float  v   = ds41_fp8_e4m3_to_f32(w_fp8[grp * 32u + lane]) * ds41_ue8m0_to_f32(w_sc[grp]);
+        float am = fabsf(v);
+        #pragma unroll
+        for (int d = 1; d < 32; d <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, d));
+        const int top = min(255, max(1, static_cast<int>((__float_as_uint(am / 7.0f) + 0xFFFFFu) >> 20) - (103 << 3)));
+        int   best_c = top, best_q = 0;
+        float best_e = 0.0f;
+        #pragma unroll 1
+        for (int d = 0; d < 8; ++d) {
+            const int   c  = max(1, top - d);
+            const float sc = ds41_w4_scale(static_cast<uint32_t>(c));
+            const int   q  = max(-8, min(7, static_cast<int>(rintf(v / sc))));
+            const float df = v - static_cast<float>(q) * sc;
+            const float er = ds41_warp_sum_f32(df * df);
+            if (d == 0 || er < best_e) { best_e = er; best_c = c; best_q = q; }
+        }
+        uint32_t word = static_cast<uint32_t>(best_q + 8) << (((lane >> 1) & 3) * 4 + (lane & 1) * 16);
+        #pragma unroll
+        for (int d = 1; d < 8; d <<= 1) word |= __shfl_xor_sync(0xffffffffu, word, d);
+        if ((lane & 7) == 0) out_w[grp * 4u + (lane >> 3)] = word;
+        if (lane == 0) out_s[grp] = static_cast<uint8_t>(best_c);
+    }
+}
+
 /* 8a. Pure-Register Streaming L1::no_allocate uint4 MXFP8 GEMV (M=1..8, 0-ULP M=1 == M=2..8!).
  *     4 warps/CTA (128t), 1 warp per output row, 512 K-elements/iter (4x 128B cache lines/warp!).
  *     - GROUPED_WOA: handles G groups of [1024, 4096] in 1 launch directly from d_attn_out_bf16!
  *     - APPLY_ROPE:  fuses exact trailing-64 Forward RoPE across adjacent warp pairs (w0/w1, w2/w3)!
  *     Grid: dim3((N + 3) / 4), Block: 128. */
-template <int MAX_M, bool APPLY_ROPE, bool GROUPED_WOA>
+template <int MAX_M, bool APPLY_ROPE, bool GROUPED_WOA, bool W4 = false>
 __global__ __launch_bounds__(128, (MAX_M == 1 && !APPLY_ROPE) ? 8 : 4) void k_ds41_mxfp8_stream_gemv_bf16(
     const __nv_bfloat16* __restrict__ x_bf16,  /* [M, K] or [M, G * 4096] */
     const uint8_t*       __restrict__ w_fp8,   /* [N, K] */
@@ -9360,13 +9452,13 @@ __global__ __launch_bounds__(128, (MAX_M == 1 && !APPLY_ROPE) ? 8 : 4) void k_ds
     for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
 
     if (row < N) {
-        const uint8_t* w_row  = w_fp8 + static_cast<size_t>(row) * K_eff;
+        const uint8_t* w_row  = w_fp8 + static_cast<size_t>(row) * (W4 ? (K_eff >> 1) : K_eff);
         const uint8_t* sc_row = w_sc  + static_cast<size_t>(row) * K_blk;
 
         if constexpr (MAX_M == 1) {
             /* 2-stage software-prefetched uint4 stream (1 KiB/warp in flight -> ~250+ GB/s!) */
             const int k_first = lane * 16;
-            uint4   cur_w = (k_first < K_eff) ? ds41_ld_stream_u4(w_row + k_first) : make_uint4(0u, 0u, 0u, 0u);
+            uint4   cur_w = (k_first < K_eff) ? ds41_dense_ld<W4>(w_row, k_first) : make_uint4(0u, 0u, 0u, 0u);
             uint8_t cur_s = (k_first < K_eff) ? __ldg(sc_row + (k_first >> 5)) : 127u;
             const __nv_bfloat16* x0_row = x_bf16 + x_grp_off;
             for (int k0 = 0; k0 < K_eff; k0 += 512) {
@@ -9375,20 +9467,14 @@ __global__ __launch_bounds__(128, (MAX_M == 1 && !APPLY_ROPE) ? 8 : 4) void k_ds
                 uint4   nxt_w = make_uint4(0u, 0u, 0u, 0u);
                 uint8_t nxt_s = 127u;
                 if (k_nxt < K_eff) {
-                    nxt_w = ds41_ld_stream_u4(w_row + k_nxt);
+                    nxt_w = ds41_dense_ld<W4>(w_row, k_nxt);
                     nxt_s = __ldg(sc_row + (k_nxt >> 5));
                 }
                 if (k_col < K_eff) {
-                    const float sc = ds41_ue8m0_to_f32(cur_s);
-                    const __half2 h0 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(cur_w.x & 0xFFFFu));
-                    const __half2 h1 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(cur_w.x >> 16));
-                    const __half2 h2 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(cur_w.y & 0xFFFFu));
-                    const __half2 h3 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(cur_w.y >> 16));
-                    const __half2 h4 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(cur_w.z & 0xFFFFu));
-                    const __half2 h5 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(cur_w.z >> 16));
-                    const __half2 h6 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(cur_w.w & 0xFFFFu));
-                    const __half2 h7 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(cur_w.w >> 16));
-                    const float blk = ds41_mxfp8_dot16_bf16(x0_row + k_col, h0, h1, h2, h3, h4, h5, h6, h7);
+                    const float sc = ds41_dense_scale<W4>(cur_s);
+                    __half2 h[8];
+                    ds41_dense_unpack<W4>(cur_w, h);
+                    const float blk = ds41_mxfp8_dot16_bf16(x0_row + k_col, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
                     acc[0] = fmaf(blk, sc, acc[0]);
                 }
                 cur_w = nxt_w;
@@ -9398,21 +9484,15 @@ __global__ __launch_bounds__(128, (MAX_M == 1 && !APPLY_ROPE) ? 8 : 4) void k_ds
             for (int k0 = 0; k0 < K_eff; k0 += 512) {
                 const int k_col = k0 + lane * 16;
                 if (k_col < K_eff) {
-                    const uint4 wv = ds41_ld_stream_u4(w_row + k_col);
-                    const float sc = ds41_ue8m0_to_f32(__ldg(sc_row + (k_col >> 5)));
-                    const __half2 h0 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wv.x & 0xFFFFu));
-                    const __half2 h1 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wv.x >> 16));
-                    const __half2 h2 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wv.y & 0xFFFFu));
-                    const __half2 h3 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wv.y >> 16));
-                    const __half2 h4 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wv.z & 0xFFFFu));
-                    const __half2 h5 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wv.z >> 16));
-                    const __half2 h6 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wv.w & 0xFFFFu));
-                    const __half2 h7 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wv.w >> 16));
+                    const uint4 wv = ds41_dense_ld<W4>(w_row, k_col);
+                    const float sc = ds41_dense_scale<W4>(__ldg(sc_row + (k_col >> 5)));
+                    __half2 h[8];
+                    ds41_dense_unpack<W4>(wv, h);
                     #pragma unroll
                     for (int m = 0; m < MAX_M; ++m) {
                         if (m < M) {
                             const __nv_bfloat16* xm = x_bf16 + static_cast<size_t>(m) * x_stride + x_grp_off + k_col;
-                            const float blk = ds41_mxfp8_dot16_bf16(xm, h0, h1, h2, h3, h4, h5, h6, h7);
+                            const float blk = ds41_mxfp8_dot16_bf16(xm, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
                             acc[m] = fmaf(blk, sc, acc[m]);
                         }
                     }
@@ -9467,7 +9547,7 @@ __global__ __launch_bounds__(128, (MAX_M == 1 && !APPLY_ROPE) ? 8 : 4) void k_ds
 
 /* 8b. Dual Streaming L1::no_allocate uint4 MXFP8 GEMV (wq_a [1280, D] + wkv [512, D] in 1 launch, KS=1!).
  *     4 warps/CTA (128t) -> 448 CTAs = 9.3 CTAs/SM -> 0 Split-K buffers, 0-ULP M=1 == M=2..8! */
-template <int MAX_M>
+template <int MAX_M, bool W4 = false>
 __global__ __launch_bounds__(128, (MAX_M == 1) ? 8 : 4) void k_ds41_mxfp8_dual_gemv_bf16(
     const __nv_bfloat16* __restrict__ x_bf16,
     const uint8_t*       __restrict__ w0_fp8,
@@ -9496,7 +9576,7 @@ __global__ __launch_bounds__(128, (MAX_M == 1) ? 8 : 4) void k_ds41_mxfp8_dual_g
 
     if (row < N) {
         const int K_blk = K >> 5;
-        const uint8_t* w_row  = w_fp8 + static_cast<size_t>(row) * K;
+        const uint8_t* w_row  = w_fp8 + static_cast<size_t>(row) * (W4 ? (K >> 1) : K);
         const uint8_t* sc_row = w_sc  + static_cast<size_t>(row) * K_blk;
 
         float acc[MAX_M];
@@ -9505,7 +9585,7 @@ __global__ __launch_bounds__(128, (MAX_M == 1) ? 8 : 4) void k_ds41_mxfp8_dual_g
 
         if constexpr (MAX_M == 1) {
             const int k_first = lane * 16;
-            uint4   cur_w = (k_first < K) ? ds41_ld_stream_u4(w_row + k_first) : make_uint4(0u, 0u, 0u, 0u);
+            uint4   cur_w = (k_first < K) ? ds41_dense_ld<W4>(w_row, k_first) : make_uint4(0u, 0u, 0u, 0u);
             uint8_t cur_s = (k_first < K) ? __ldg(sc_row + (k_first >> 5)) : 127u;
             for (int k0 = 0; k0 < K; k0 += 512) {
                 const int k_col = k0 + lane * 16;
@@ -9513,20 +9593,14 @@ __global__ __launch_bounds__(128, (MAX_M == 1) ? 8 : 4) void k_ds41_mxfp8_dual_g
                 uint4   nxt_w = make_uint4(0u, 0u, 0u, 0u);
                 uint8_t nxt_s = 127u;
                 if (k_nxt < K) {
-                    nxt_w = ds41_ld_stream_u4(w_row + k_nxt);
+                    nxt_w = ds41_dense_ld<W4>(w_row, k_nxt);
                     nxt_s = __ldg(sc_row + (k_nxt >> 5));
                 }
                 if (k_col < K) {
-                    const float sc = ds41_ue8m0_to_f32(cur_s);
-                    const __half2 h0 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(cur_w.x & 0xFFFFu));
-                    const __half2 h1 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(cur_w.x >> 16));
-                    const __half2 h2 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(cur_w.y & 0xFFFFu));
-                    const __half2 h3 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(cur_w.y >> 16));
-                    const __half2 h4 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(cur_w.z & 0xFFFFu));
-                    const __half2 h5 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(cur_w.z >> 16));
-                    const __half2 h6 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(cur_w.w & 0xFFFFu));
-                    const __half2 h7 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(cur_w.w >> 16));
-                    acc[0] = fmaf(ds41_mxfp8_dot16_bf16(x_bf16 + k_col, h0, h1, h2, h3, h4, h5, h6, h7), sc, acc[0]);
+                    const float sc = ds41_dense_scale<W4>(cur_s);
+                    __half2 h[8];
+                    ds41_dense_unpack<W4>(cur_w, h);
+                    acc[0] = fmaf(ds41_mxfp8_dot16_bf16(x_bf16 + k_col, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]), sc, acc[0]);
                 }
                 cur_w = nxt_w;
                 cur_s = nxt_s;
@@ -9535,21 +9609,15 @@ __global__ __launch_bounds__(128, (MAX_M == 1) ? 8 : 4) void k_ds41_mxfp8_dual_g
             for (int k0 = 0; k0 < K; k0 += 512) {
                 const int k_col = k0 + lane * 16;
                 if (k_col < K) {
-                    const uint4 wv = ds41_ld_stream_u4(w_row + k_col);
-                    const float sc = ds41_ue8m0_to_f32(__ldg(sc_row + (k_col >> 5)));
-                    const __half2 h0 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wv.x & 0xFFFFu));
-                    const __half2 h1 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wv.x >> 16));
-                    const __half2 h2 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wv.y & 0xFFFFu));
-                    const __half2 h3 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wv.y >> 16));
-                    const __half2 h4 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wv.z & 0xFFFFu));
-                    const __half2 h5 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wv.z >> 16));
-                    const __half2 h6 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wv.w & 0xFFFFu));
-                    const __half2 h7 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wv.w >> 16));
+                    const uint4 wv = ds41_dense_ld<W4>(w_row, k_col);
+                    const float sc = ds41_dense_scale<W4>(__ldg(sc_row + (k_col >> 5)));
+                    __half2 h[8];
+                    ds41_dense_unpack<W4>(wv, h);
                     #pragma unroll
                     for (int m = 0; m < MAX_M; ++m) {
                         if (m < M) {
                             const float blk = ds41_mxfp8_dot16_bf16(
-                                x_bf16 + static_cast<size_t>(m) * K + k_col, h0, h1, h2, h3, h4, h5, h6, h7);
+                                x_bf16 + static_cast<size_t>(m) * K + k_col, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
                             acc[m] = fmaf(blk, sc, acc[m]);
                         }
                     }
@@ -9660,7 +9728,7 @@ __global__ __launch_bounds__(256, 4) void k_ds41_qkv_post_norm_rope_bf16(
 /* 8d. Fused Shared-Expert Gate + Up + Clamped-10.0 SwiGLU Streaming MXFP8 GEMV (M=1..8, 1 launch!).
  *     Reads X ONCE per 512-K chunk for both Gate and Up -> writes BF16 SwiGLU directly!
  *     4 warps/CTA (128t) -> 576 CTAs = 12.0 CTAs/SM EXACTLY on GB10 (0 wave tail, 0-ULP M=1==M=2..8!). */
-template <int MAX_M>
+template <int MAX_M, bool W4 = false>
 __global__ __launch_bounds__(128, (MAX_M == 1) ? 6 : 4) void k_ds41_mxfp8_dual_swiglu_gemv_bf16(
     const __nv_bfloat16* __restrict__ x_bf16,  /* [M, K] */
     const uint8_t*       __restrict__ wg_fp8,  /* [N, K] */
@@ -9680,9 +9748,9 @@ __global__ __launch_bounds__(128, (MAX_M == 1) ? 6 : 4) void k_ds41_mxfp8_dual_s
 
     if (row < N) {
         const int K_blk = K >> 5;
-        const uint8_t* wg_row = wg_fp8 + static_cast<size_t>(row) * K;
+        const uint8_t* wg_row = wg_fp8 + static_cast<size_t>(row) * (W4 ? (K >> 1) : K);
         const uint8_t* sg_row = wg_sc  + static_cast<size_t>(row) * K_blk;
-        const uint8_t* wu_row = wu_fp8 + static_cast<size_t>(row) * K;
+        const uint8_t* wu_row = wu_fp8 + static_cast<size_t>(row) * (W4 ? (K >> 1) : K);
         const uint8_t* su_row = wu_sc  + static_cast<size_t>(row) * K_blk;
 
         float acc_g[MAX_M];
@@ -9693,35 +9761,23 @@ __global__ __launch_bounds__(128, (MAX_M == 1) ? 6 : 4) void k_ds41_mxfp8_dual_s
         for (int k0 = 0; k0 < K; k0 += 512) {
             const int k_col = k0 + lane * 16;
             if (k_col < K) {
-                const uint4 wgv = ds41_ld_stream_u4(wg_row + k_col);
-                const uint4 wuv = ds41_ld_stream_u4(wu_row + k_col);
-                const float sg  = ds41_ue8m0_to_f32(__ldg(sg_row + (k_col >> 5)));
-                const float su  = ds41_ue8m0_to_f32(__ldg(su_row + (k_col >> 5)));
+                const uint4 wgv = ds41_dense_ld<W4>(wg_row, k_col);
+                const uint4 wuv = ds41_dense_ld<W4>(wu_row, k_col);
+                const float sg  = ds41_dense_scale<W4>(__ldg(sg_row + (k_col >> 5)));
+                const float su  = ds41_dense_scale<W4>(__ldg(su_row + (k_col >> 5)));
 
-                const __half2 g0 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wgv.x & 0xFFFFu));
-                const __half2 g1 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wgv.x >> 16));
-                const __half2 g2 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wgv.y & 0xFFFFu));
-                const __half2 g3 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wgv.y >> 16));
-                const __half2 g4 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wgv.z & 0xFFFFu));
-                const __half2 g5 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wgv.z >> 16));
-                const __half2 g6 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wgv.w & 0xFFFFu));
-                const __half2 g7 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wgv.w >> 16));
+                __half2 g[8];
+                ds41_dense_unpack<W4>(wgv, g);
 
-                const __half2 u0 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wuv.x & 0xFFFFu));
-                const __half2 u1 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wuv.x >> 16));
-                const __half2 u2 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wuv.y & 0xFFFFu));
-                const __half2 u3 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wuv.y >> 16));
-                const __half2 u4 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wuv.z & 0xFFFFu));
-                const __half2 u5 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wuv.z >> 16));
-                const __half2 u6 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wuv.w & 0xFFFFu));
-                const __half2 u7 = ds41_e4m3x2_to_h2(static_cast<uint16_t>(wuv.w >> 16));
+                __half2 u[8];
+                ds41_dense_unpack<W4>(wuv, u);
 
                 #pragma unroll
                 for (int m = 0; m < MAX_M; ++m) {
                     if (m < M) {
                         const __nv_bfloat16* xm = x_bf16 + static_cast<size_t>(m) * K + k_col;
-                        acc_g[m] = fmaf(ds41_mxfp8_dot16_bf16(xm, g0, g1, g2, g3, g4, g5, g6, g7), sg, acc_g[m]);
-                        acc_u[m] = fmaf(ds41_mxfp8_dot16_bf16(xm, u0, u1, u2, u3, u4, u5, u6, u7), su, acc_u[m]);
+                        acc_g[m] = fmaf(ds41_mxfp8_dot16_bf16(xm, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7]), sg, acc_g[m]);
+                        acc_u[m] = fmaf(ds41_mxfp8_dot16_bf16(xm, u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]), su, acc_u[m]);
                     }
                 }
             }
