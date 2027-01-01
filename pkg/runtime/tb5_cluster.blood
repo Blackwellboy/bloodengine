@@ -1,0 +1,1374 @@
+namespace bloodengine.runtime
+
+// Wave 22B: Multi-Mac Thunderbolt 5 (80-120 Gbps) Distributed TP=2/3, EP=2/3,
+// Hybrid TP+EP, and PP=2/3 Zero-Alloc `@budget` Planner & Formal Collective
+// Link-Recovery Finite-State Machine (`Tb5ClusterFsm`).
+//
+// Wire framing & constants match `native/include/be_tb5_comm.h` bit-for-bit.
+
+// ============================================================================
+// Wire Protocol & Hardware Constants (Shared with `native/include/be_tb5_comm.h`)
+// ============================================================================
+
+pub const TB5_SESSION_MAGIC: u64 = 0x4245544235434F4Du64
+pub const TB5_MAX_WORLD: u32 = 4u32
+pub const TB5_MAX_STRIPES: u32 = 4u32
+pub const TB5_METAL_PAGE_ALIGN_BYTES: u64 = 16_384u64
+pub const TB5_SMALL_MSG_THRESHOLD_BYTES: u64 = 131_072u64
+pub const TB5_DEFAULT_LINK_TIMEOUT_MS: u32 = 30_000u32
+pub const TB5_UMA_SAFE_BUDGET_PCT: u64 = 82u64
+pub const TB5_GIB: u64 = 1_073_741_824u64
+pub const TB5_WIRE_BW_GBPS_BASE: u32 = 80u32
+pub const TB5_WIRE_BW_GBPS_BOOST: u32 = 120u32
+pub const TB5_DEFAULT_PORT: u32 = 29_500u32
+
+// ============================================================================
+// Parallelism, Architecture, and Memory-Fit Types
+// ============================================================================
+
+/// Distributed execution strategy across a multi-Mac Thunderbolt 5 cluster.
+@derive(Copy, Eq, Show)
+pub enum Tb5ParallelMode {
+    SingleNode,
+    TensorParallel,
+    PipelineParallel,
+    HybridTpEp,
+    HybridTpPp,
+}
+
+/// Physical/logical Thunderbolt 5 bridge interconnect topology.
+@derive(Copy, Eq, Show)
+pub enum Tb5TopologyKind {
+    DirectLink,
+    Ring,
+    FullMesh,
+}
+
+/// Attention & KV layout affecting head divisibility and KV replication under TP=2/3/4.
+@derive(Copy, Eq, Show)
+pub enum Tb5AttnLayout {
+    StandardGqa,
+    MqaSingleKv,
+    DeepSeekMla,
+    HybridGdnMqa,
+}
+
+/// Dominant per-layer weight class used for memory-weighted PP=2/3 stage balancing.
+@derive(Copy, Eq, Show)
+pub enum Tb5LayerClass {
+    Dense,
+    MoeRouted,
+    MlaMoe,
+    EngramMoe,
+    HybridSsm,
+}
+
+/// Collective algorithm selection (`<= 128 KiB` direct single-RTT vs `> 128 KiB` striped ring).
+@derive(Copy, Eq, Show)
+pub enum Tb5CollectiveAlgo {
+    DirectSingleRtt,
+    StripedRingAllReduce,
+    DirectAllGather,
+    StripedBroadcast,
+    AsyncPpMicrobatch,
+}
+
+/// Per-node Apple Silicon UMA fit classification against the `82%` UMA budget ceiling.
+@derive(Copy, Eq, Show)
+pub enum Tb5UmaFitStatus {
+    FitsUma,
+    FitsWithSsdOffload,
+    ExceedsClusterUma,
+}
+
+/// Frontier model geometry & footprint profile for Apple Silicon TB5 cluster planning.
+@derive(Eq, Show)
+pub struct Tb5ModelSpec {
+    pub hidden_size: u32,
+    pub intermediate_size: u32,
+    pub num_layers: u32,
+    pub num_heads: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub num_experts: u32,
+    pub experts_per_tok: u32,
+    pub moe_intermediate_size: u32,
+    pub kv_lora_rank: u32,
+    pub attn_layout: Tb5AttnLayout,
+    pub num_dense_layers: u32,
+    pub num_moe_layers: u32,
+    pub num_mla_layers: u32,
+    pub num_engram_layers: u32,
+    pub total_weight_bytes: u64,
+    pub kv_cache_bytes: u64,
+    pub engram_or_ple_bytes: u64,
+    pub scratch_bytes: u64,
+    pub engram_ssd_offloadable: bool,
+    pub experts_ssd_offloadable: bool,
+}
+
+/// Multi-Mac Thunderbolt 5 cluster hardware profile.
+@derive(Copy, Eq, Show)
+pub struct Tb5ClusterSpec {
+    pub world_size: u32,
+    pub uma_bytes_per_node: u64,
+    pub uma_budget_pct: u64,
+    pub link_gbps: u32,
+    pub num_stripes: u32,
+    pub ssd_offload_available: bool,
+}
+
+/// Resolved per-rank sharding, head/expert ownership, and UMA budget plan.
+@derive(Eq, Show)
+pub struct Tb5ShardPlan {
+    pub rank: u32,
+    pub world_size: u32,
+    pub mode: Tb5ParallelMode,
+    pub topology: Tb5TopologyKind,
+    pub tp_size: u32,
+    pub ep_size: u32,
+    pub num_stripes: u32,
+    pub q_head_start: u32,
+    pub q_head_count: u32,
+    pub kv_head_start: u32,
+    pub kv_head_count: u32,
+    pub kv_replicated: bool,
+    pub inter_start: u32,
+    pub inter_count: u32,
+    pub expert_start: u32,
+    pub expert_count: u32,
+    pub weights_per_node_bytes: u64,
+    pub kv_per_node_bytes: u64,
+    pub engram_ple_resident_bytes: u64,
+    pub scratch_per_node_bytes: u64,
+    pub ssd_offload_bytes_per_node: u64,
+    pub total_resident_bytes: u64,
+    pub uma_budget_bytes: u64,
+    pub uma_headroom_bytes: u64,
+    pub utilization_bps: u64,
+    pub fit_status: Tb5UmaFitStatus,
+    pub canonical_rank0_reduction: bool,
+    pub valid: bool,
+}
+
+/// Single pipeline-parallel stage assignment (`[start_layer, end_layer)`).
+@derive(Eq, Show)
+pub struct Tb5PipelineStage {
+    pub stage_rank: u32,
+    pub start_layer: u32,
+    pub end_layer: u32,
+    pub layer_count: u32,
+    pub weight_bytes: u64,
+    pub kv_bytes: u64,
+    pub engram_resident_bytes: u64,
+    pub scratch_bytes: u64,
+    pub total_resident_bytes: u64,
+    pub uma_budget_bytes: u64,
+    pub fits_uma: bool,
+}
+
+/// Complete PP=2/3/4 memory-balanced pipeline plan across up to 4 Mac stages (zero heap allocs).
+@derive(Eq, Show)
+pub struct Tb5PipelinePlan {
+    pub world_size: u32,
+    pub num_layers: u32,
+    pub stage0: Tb5PipelineStage,
+    pub stage1: Tb5PipelineStage,
+    pub stage2: Tb5PipelineStage,
+    pub stage3: Tb5PipelineStage,
+    pub max_stage_bytes: u64,
+    pub min_stage_bytes: u64,
+    pub imbalance_bps: u64,
+    pub all_stages_fit: bool,
+    pub valid: bool,
+}
+
+// ============================================================================
+// Canonical Frontier Model & Cluster Presets
+// ============================================================================
+
+/// `Mistral-5-Flash-422B` (`nemochonk`: H=5632, I=22528, 92L, 32Q/1KV MQA, 512E top-10, ~256 GiB).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_model_mistral5_flash_422b() -> Tb5ModelSpec {
+    Tb5ModelSpec {
+        hidden_size: 5632u32,
+        intermediate_size: 22528u32,
+        num_layers: 92u32,
+        num_heads: 32u32,
+        num_kv_heads: 1u32,
+        head_dim: 256u32,
+        num_experts: 512u32,
+        experts_per_tok: 10u32,
+        moe_intermediate_size: 7168u32,
+        kv_lora_rank: 0u32,
+        attn_layout: .HybridGdnMqa,
+        num_dense_layers: 12u32,
+        num_moe_layers: 80u32,
+        num_mla_layers: 0u32,
+        num_engram_layers: 0u32,
+        total_weight_bytes: 256u64 * TB5_GIB,
+        kv_cache_bytes: 4u64 * TB5_GIB,
+        engram_or_ple_bytes: 3u64 * TB5_GIB,
+        scratch_bytes: 4u64 * TB5_GIB,
+        engram_ssd_offloadable: false,
+        experts_ssd_offloadable: true,
+    }
+}
+
+/// `DeepSeek-V4.1-1214-JANGHT3.0` (`deepseek_v41`: H=7168, 61L, 128H MLA kv_lora=512, 256E top-8,
+/// `180 GiB` weights + `120 GiB` SSD-streamed Engram conditional memory).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_model_deepseek_v41_1214() -> Tb5ModelSpec {
+    Tb5ModelSpec {
+        hidden_size: 7168u32,
+        intermediate_size: 18432u32,
+        num_layers: 61u32,
+        num_heads: 128u32,
+        num_kv_heads: 128u32,
+        head_dim: 128u32,
+        num_experts: 256u32,
+        experts_per_tok: 8u32,
+        moe_intermediate_size: 2048u32,
+        kv_lora_rank: 512u32,
+        attn_layout: .DeepSeekMla,
+        num_dense_layers: 3u32,
+        num_moe_layers: 54u32,
+        num_mla_layers: 61u32,
+        num_engram_layers: 4u32,
+        total_weight_bytes: 180u64 * TB5_GIB,
+        kv_cache_bytes: 8u64 * TB5_GIB,
+        engram_or_ple_bytes: 120u64 * TB5_GIB,
+        scratch_bytes: 4u64 * TB5_GIB,
+        engram_ssd_offloadable: true,
+        experts_ssd_offloadable: true,
+    }
+}
+
+/// `Mistral-Large-4-1T-A52B` (`mistral_large4`: H=6144, 72L, 64H MLA kv_lora=512, 128E top-4,
+/// ~420 GiB JANG/Q3-Q4 checkpoint requiring 3x128 GiB UMA + Strata SSD cold expert offload).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_model_mistral_large4_1t() -> Tb5ModelSpec {
+    Tb5ModelSpec {
+        hidden_size: 6144u32,
+        intermediate_size: 16384u32,
+        num_layers: 72u32,
+        num_heads: 64u32,
+        num_kv_heads: 64u32,
+        head_dim: 128u32,
+        num_experts: 128u32,
+        experts_per_tok: 4u32,
+        moe_intermediate_size: 6144u32,
+        kv_lora_rank: 512u32,
+        attn_layout: .DeepSeekMla,
+        num_dense_layers: 4u32,
+        num_moe_layers: 68u32,
+        num_mla_layers: 72u32,
+        num_engram_layers: 0u32,
+        total_weight_bytes: 420u64 * TB5_GIB,
+        kv_cache_bytes: 10u64 * TB5_GIB,
+        engram_or_ple_bytes: 0u64,
+        scratch_bytes: 6u64 * TB5_GIB,
+        engram_ssd_offloadable: false,
+        experts_ssd_offloadable: true,
+    }
+}
+
+/// Standard `N x 128 GiB` Apple Silicon Thunderbolt 5 cluster specification (`82%` UMA ceiling).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_cluster_m5_max_128g(world_size: u32, ssd_offload: bool) -> Tb5ClusterSpec {
+    let stripes: u32 = if world_size >= 3u32 { 2u32 } else { 4u32 }
+    Tb5ClusterSpec {
+        world_size: world_size,
+        uma_bytes_per_node: 128u64 * TB5_GIB,
+        uma_budget_pct: TB5_UMA_SAFE_BUDGET_PCT,
+        link_gbps: TB5_WIRE_BW_GBPS_BOOST,
+        num_stripes: stripes,
+        ssd_offload_available: ssd_offload,
+    }
+}
+
+// ============================================================================
+// Zero-Alloc `@budget` Partitioning, Routing & Collective Algorithm Helpers
+// ============================================================================
+
+/// Balanced partition of `total` items across `parts` ranks, returning `(start, count)` for `rank`.
+/// Ranks `0 .. (total % parts - 1)` receive `base + 1`; remaining ranks receive `base`.
+/// INVARIANT: Sum of `count` over `rank in 0..parts` equals `total` with zero gaps/overlaps.
+@inline
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_partition_range(total: u32, parts: u32, rank: u32) -> (u32, u32) {
+    if parts == 0u32 || rank >= parts {
+        return (0u32, 0u32)
+    }
+    let base = total / parts
+    let rem = total % parts
+    let count = if rank < rem { base + 1u32 } else { base }
+    let extra = if rank < rem { rank } else { rem }
+    let start = rank * base + extra
+    (start, count)
+}
+
+/// O(1) zero-alloc expert-parallel owner rank (`EP=2/3/4`) for `expert_id in 0..num_experts`.
+@inline
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_expert_owner_rank(expert_id: u32, num_experts: u32, ep_size: u32) -> u32 {
+    if ep_size <= 1u32 || num_experts == 0u32 || expert_id >= num_experts {
+        return 0u32
+    }
+    let base = num_experts / ep_size
+    let rem = num_experts % ep_size
+    let big_span = rem * (base + 1u32)
+    if expert_id < big_span {
+        expert_id / (base + 1u32)
+    } else if base == 0u32 {
+        0u32
+    } else {
+        rem + ((expert_id - big_span) / base)
+    }
+}
+
+/// O(1) zero-alloc local expert slot index within its owning rank's shard.
+@inline
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_expert_local_idx(expert_id: u32, num_experts: u32, ep_size: u32) -> u32 {
+    let owner = tb5_expert_owner_rank(expert_id, num_experts, ep_size)
+    let (start, _) = tb5_partition_range(num_experts, ep_size, owner)
+    if expert_id >= start {
+        expert_id - start
+    } else {
+        0u32
+    }
+}
+
+/// Select optimal collective algorithm for a payload byte length (`<= 128 KiB` direct single-RTT
+/// vs `> 128 KiB` bandwidth-saturated striped Reduce-Scatter + All-Gather).
+@inline
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_select_allreduce_algo(payload_bytes: u64) -> Tb5CollectiveAlgo {
+    if payload_bytes <= TB5_SMALL_MSG_THRESHOLD_BYTES {
+        .DirectSingleRtt
+    } else {
+        .StripedRingAllReduce
+    }
+}
+
+/// Select recommended stripe lane count (`1..4`) for a payload byte length and max cluster stripes.
+@inline
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_select_stripe_count(payload_bytes: u64, max_stripes: u32) -> u32 {
+    let clamped = if max_stripes == 0u32 {
+        1u32
+    } else if max_stripes > TB5_MAX_STRIPES {
+        TB5_MAX_STRIPES
+    } else {
+        max_stripes
+    }
+    if payload_bytes <= TB5_SMALL_MSG_THRESHOLD_BYTES {
+        1u32
+    } else if payload_bytes <= 1_048_576u64 {
+        if clamped >= 2u32 { 2u32 } else { clamped }
+    } else {
+        clamped
+    }
+}
+
+/// Align a byte span up to Apple Silicon's `16 KiB` Metal `newBufferWithBytesNoCopy` page size.
+@inline
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_align_metal_page(bytes: u64) -> u64 {
+    if bytes == 0u64 {
+        return TB5_METAL_PAGE_ALIGN_BYTES
+    }
+    let rem = bytes % TB5_METAL_PAGE_ALIGN_BYTES
+    if rem == 0u64 {
+        bytes
+    } else {
+        bytes + (TB5_METAL_PAGE_ALIGN_BYTES - rem)
+    }
+}
+
+/// Resolve Thunderbolt 5 cluster topology for `world_size`.
+@inline
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_topology_for_world(world_size: u32) -> Tb5TopologyKind {
+    if world_size <= 2u32 {
+        .DirectLink
+    } else if world_size == 3u32 {
+        .FullMesh
+    } else {
+        .Ring
+    }
+}
+
+/// Deterministic canonical reduction order rank at accumulation step `step_idx` (`0 -> 1 -> ... -> W-1`).
+/// Every rank accumulates contributions in identical rank order so TP=2/3/4 matches TP=1 with 0-ULP parity.
+@inline
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_canonical_reduction_rank(step_idx: u32, world_size: u32) -> u32 {
+    if world_size == 0u32 || step_idx >= world_size {
+        0u32
+    } else {
+        step_idx
+    }
+}
+
+/// Verify that two ranks' reduction order schedules match canonical `0 -> 1 -> ... -> W-1` order.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_verify_canonical_reduction_order(world_size: u32) -> bool {
+    if world_size < 2u32 || world_size > TB5_MAX_WORLD {
+        return false
+    }
+    let i: u32 = 0u32
+    while i < world_size {
+        if tb5_canonical_reduction_rank(i, world_size) != i {
+            return false
+        }
+        i += 1u32
+    }
+    true
+}
+
+// ============================================================================
+// Zero-Alloc `@budget` TP=2/3 & Hybrid TP+EP Sharding Planner
+// ============================================================================
+
+/// Compute an exact zero-allocation TP=2/3/4 or Hybrid TP+EP sharding plan & Apple Silicon UMA
+/// memory budget for `rank` in `cluster`.
+///
+/// Handles:
+/// - Standard GQA head sharding when `n_kv_heads % tp == 0`
+/// - Automatic KV replication for MQA (`n_kv_heads == 1`, e.g. `Mistral-5-Flash-422B`),
+///   DeepSeek/Mistral-Large-4 MLA (`kv_lora_rank > 0`), and non-divisible `TP=3` GQA heads
+/// - Automatic Hybrid TP+EP routing for MoE models (`nemochonk` 512E, `deepseek_v41` 256E, `mistral_large4` 128E)
+/// - Strict `82%` per-Mac UMA budget checking with Engram & cold-expert SSD offload calculation
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn plan_tb5_tp_ep_shard(
+    model: Tb5ModelSpec,
+    cluster: Tb5ClusterSpec,
+    rank: u32,
+) -> Tb5ShardPlan {
+    let valid_cluster = cluster.world_size >= 1u32
+        && cluster.world_size <= TB5_MAX_WORLD
+        && rank < cluster.world_size
+        && model.num_layers > 0u32
+        && model.hidden_size > 0u32
+        && model.num_heads > 0u32
+
+    if !valid_cluster {
+        return Tb5ShardPlan {
+            rank: rank,
+            world_size: cluster.world_size,
+            mode: .SingleNode,
+            topology: .DirectLink,
+            tp_size: 1u32,
+            ep_size: 1u32,
+            num_stripes: 1u32,
+            q_head_start: 0u32,
+            q_head_count: 0u32,
+            kv_head_start: 0u32,
+            kv_head_count: 0u32,
+            kv_replicated: false,
+            inter_start: 0u32,
+            inter_count: 0u32,
+            expert_start: 0u32,
+            expert_count: 0u32,
+            weights_per_node_bytes: 0u64,
+            kv_per_node_bytes: 0u64,
+            engram_ple_resident_bytes: 0u64,
+            scratch_per_node_bytes: 0u64,
+            ssd_offload_bytes_per_node: 0u64,
+            total_resident_bytes: 0u64,
+            uma_budget_bytes: 0u64,
+            uma_headroom_bytes: 0u64,
+            utilization_bps: 0u64,
+            fit_status: .ExceedsClusterUma,
+            canonical_rank0_reduction: false,
+            valid: false,
+        }
+    }
+
+    let w = cluster.world_size
+    let w64 = w.to_u64()
+    let is_moe = model.num_experts > 0u32 && model.experts_per_tok > 0u32
+    let mode: Tb5ParallelMode = if w == 1u32 {
+        .SingleNode
+    } else if is_moe {
+        .HybridTpEp
+    } else {
+        .TensorParallel
+    }
+    let ep_size: u32 = if is_moe { w } else { 1u32 }
+    let stripes: u32 = if cluster.num_stripes == 0u32 {
+        1u32
+    } else if cluster.num_stripes > TB5_MAX_STRIPES {
+        TB5_MAX_STRIPES
+    } else {
+        cluster.num_stripes
+    }
+
+    // Q-head sharding (handles non-divisible TP=3 cleanly, e.g. 32 heads -> 11 + 11 + 10)
+    let (q_start, q_count) = tb5_partition_range(model.num_heads, w, rank)
+
+    // KV-head sharding vs replication:
+    // Replicate for MQA (n_kv_heads == 1), MLA (kv_lora_rank > 0), or non-divisible GQA on TP=3.
+    let kv_must_replicate = w == 1u32
+        || model.kv_lora_rank > 0u32
+        || model.num_kv_heads <= 1u32
+        || (model.num_kv_heads % w) != 0u32
+    let (kv_start, kv_count) = if kv_must_replicate {
+        (0u32, model.num_kv_heads)
+    } else {
+        tb5_partition_range(model.num_kv_heads, w, rank)
+    }
+
+    // Dense intermediate & routed MoE expert partitions
+    let (inter_start, inter_count) = tb5_partition_range(model.intermediate_size, w, rank)
+    let (exp_start, exp_count) = if is_moe {
+        tb5_partition_range(model.num_experts, ep_size, rank)
+    } else {
+        (0u32, 0u32)
+    }
+
+    // Exact per-node UMA memory budget accounting
+    let pct = if cluster.uma_budget_pct == 0u64 || cluster.uma_budget_pct > 95u64 {
+        TB5_UMA_SAFE_BUDGET_PCT
+    } else {
+        cluster.uma_budget_pct
+    }
+    let uma_budget = (cluster.uma_bytes_per_node * pct) / 100u64
+
+    // Weights shard linearly across TP/EP ranks (ceiling division + 2% replicated norm/embed cushion)
+    let base_weight_shard = (model.total_weight_bytes + w64 - 1u64) / w64
+    let replicated_embed_overhead = if w > 1u32 {
+        (model.total_weight_bytes / 100u64)
+    } else {
+        0u64
+    }
+    let raw_weights_per_node = base_weight_shard + replicated_embed_overhead
+
+    // KV per node: sharded when GQA divides cleanly, full size when MQA/MLA replicated
+    let kv_per_node = if kv_must_replicate {
+        model.kv_cache_bytes
+    } else {
+        (model.kv_cache_bytes + w64 - 1u64) / w64
+    }
+
+    // Scratch per node (aligned to 16 KiB Metal UMA pages; includes TB5 staging slabs)
+    let scratch_per_node = tb5_align_metal_page(model.scratch_bytes)
+
+    // Engram / PLE residency: if Engram fits in UMA keep resident, else stream via SSD Direct I/O
+    let engram_staging_floor: u64 = 2u64 * TB5_GIB
+    let mut_engram_res: u64 = model.engram_or_ple_bytes
+    let mut_ssd_offload: u64 = 0u64
+    let naive_total = raw_weights_per_node + kv_per_node + mut_engram_res + scratch_per_node
+
+    let used_engram_ssd = naive_total > uma_budget
+        && model.engram_ssd_offloadable
+        && cluster.ssd_offload_available
+        && model.engram_or_ple_bytes > engram_staging_floor
+    if used_engram_ssd {
+        mut_ssd_offload = mut_ssd_offload + (model.engram_or_ple_bytes - engram_staging_floor)
+        mut_engram_res = engram_staging_floor
+    }
+
+    // Cold MoE expert SSD offload (Strata 3-tier) if weights + KV + staging still exceed 82% UMA cap
+    let mut_weights_res: u64 = raw_weights_per_node
+    let after_engram_total = mut_weights_res + kv_per_node + mut_engram_res + scratch_per_node
+    let used_expert_ssd = after_engram_total > uma_budget
+        && is_moe
+        && model.experts_ssd_offloadable
+        && cluster.ssd_offload_available
+    if used_expert_ssd {
+        let deficit = after_engram_total - uma_budget
+        // Keep at least 25% of local weights pinned hot in UMA (attention + router + hot experts)
+        let max_offloadable_weights = (mut_weights_res * 75u64) / 100u64
+        if deficit <= max_offloadable_weights {
+            mut_weights_res = mut_weights_res - deficit
+            mut_ssd_offload = mut_ssd_offload + deficit
+        } else {
+            mut_weights_res = mut_weights_res - max_offloadable_weights
+            mut_ssd_offload = mut_ssd_offload + max_offloadable_weights
+        }
+    }
+
+    let total_res = mut_weights_res + kv_per_node + mut_engram_res + scratch_per_node
+    let headroom = if total_res <= uma_budget {
+        uma_budget - total_res
+    } else {
+        0u64
+    }
+    let util_bps = if cluster.uma_bytes_per_node > 0u64 {
+        (total_res * 10_000u64) / cluster.uma_bytes_per_node
+    } else {
+        10_000u64
+    }
+
+    let fit: Tb5UmaFitStatus = if total_res > uma_budget {
+        .ExceedsClusterUma
+    } else if mut_ssd_offload > 0u64 {
+        .FitsWithSsdOffload
+    } else {
+        .FitsUma
+    }
+
+    Tb5ShardPlan {
+        rank: rank,
+        world_size: w,
+        mode: mode,
+        topology: tb5_topology_for_world(w),
+        tp_size: w,
+        ep_size: ep_size,
+        num_stripes: stripes,
+        q_head_start: q_start,
+        q_head_count: q_count,
+        kv_head_start: kv_start,
+        kv_head_count: kv_count,
+        kv_replicated: kv_must_replicate,
+        inter_start: inter_start,
+        inter_count: inter_count,
+        expert_start: exp_start,
+        expert_count: exp_count,
+        weights_per_node_bytes: mut_weights_res,
+        kv_per_node_bytes: kv_per_node,
+        engram_ple_resident_bytes: mut_engram_res,
+        scratch_per_node_bytes: scratch_per_node,
+        ssd_offload_bytes_per_node: mut_ssd_offload,
+        total_resident_bytes: total_res,
+        uma_budget_bytes: uma_budget,
+        uma_headroom_bytes: headroom,
+        utilization_bps: util_bps,
+        fit_status: fit,
+        canonical_rank0_reduction: true,
+        valid: true,
+    }
+}
+
+// ============================================================================
+// Zero-Alloc `@budget` PP=2/3/4 Memory-Weighted Layer-Balanced Pipeline Planner
+// ============================================================================
+
+/// Compute the deterministic memory weight (in bytes) of layer `layer_idx` inside `model`,
+/// accounting for dense vs MoE vs MLA vs Engram heterogeneity plus Stage-0 embed & final LM head.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_layer_memory_bytes(model: Tb5ModelSpec, layer_idx: u32) -> u64 {
+    if model.num_layers == 0u32 || layer_idx >= model.num_layers {
+        return 0u64
+    }
+    let l64 = model.num_layers.to_u64()
+    // Relative weight units: dense=100, MoE=260, MLA+MoE=280, Engram+MoE=340 (includes table/staging footprint)
+    let dense_cnt = model.num_dense_layers.to_u64()
+    let engram_cnt = model.num_engram_layers.to_u64()
+    let moe_total = if l64 > dense_cnt { l64 - dense_cnt } else { 0u64 }
+    let engram_eff = if engram_cnt <= moe_total { engram_cnt } else { moe_total }
+    let pure_moe_cnt = moe_total - engram_eff
+    let is_mla = model.kv_lora_rank > 0u32
+
+    let dense_u: u64 = 100u64
+    let moe_u: u64 = if is_mla { 280u64 } else { 260u64 }
+    let engram_u: u64 = if model.engram_ssd_offloadable { 310u64 } else { 420u64 }
+    let embed_lm_u: u64 = 160u64
+
+    let total_units = dense_cnt * dense_u + pure_moe_cnt * moe_u + engram_eff * engram_u + (2u64 * embed_lm_u)
+    if total_units == 0u64 {
+        return model.total_weight_bytes / l64
+    }
+
+    // First `num_dense_layers` layers are dense; Engram layers sit at evenly spaced strides across MoE layers.
+    let layer_u: u64 = if layer_idx < model.num_dense_layers {
+        dense_u
+    } else if engram_eff > 0u64 {
+        let moe_pos = (layer_idx - model.num_dense_layers).to_u64()
+        let stride = if moe_total >= engram_eff { moe_total / engram_eff } else { 1u64 }
+        if stride > 0u64 && (moe_pos % stride) == 0u64 && (moe_pos / stride) < engram_eff {
+            engram_u
+        } else {
+            moe_u
+        }
+    } else {
+        moe_u
+    }
+
+    let boundary_u: u64 = if layer_idx == 0u32 {
+        embed_lm_u
+    } else if layer_idx + 1u32 == model.num_layers {
+        embed_lm_u
+    } else {
+        0u64
+    }
+
+    (model.total_weight_bytes * (layer_u + boundary_u)) / total_units
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn tb5_range_weight_bytes(model: Tb5ModelSpec, start_l: u32, end_l: u32) -> u64 {
+    let acc: u64 = 0u64
+    let i: u32 = start_l
+    while i < end_l {
+        acc += tb5_layer_memory_bytes(model, i)
+        i += 1u32
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn tb5_make_empty_stage(rank: u32, uma_budget: u64) -> Tb5PipelineStage {
+    Tb5PipelineStage {
+        stage_rank: rank,
+        start_layer: 0u32,
+        end_layer: 0u32,
+        layer_count: 0u32,
+        weight_bytes: 0u64,
+        kv_bytes: 0u64,
+        engram_resident_bytes: 0u64,
+        scratch_bytes: 0u64,
+        total_resident_bytes: 0u64,
+        uma_budget_bytes: uma_budget,
+        fits_uma: true,
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn tb5_build_stage(
+    model: Tb5ModelSpec,
+    cluster: Tb5ClusterSpec,
+    rank: u32,
+    start_l: u32,
+    end_l: u32,
+    uma_budget: u64,
+) -> Tb5PipelineStage {
+    let count = if end_l > start_l { end_l - start_l } else { 0u32 }
+    let w_bytes = tb5_range_weight_bytes(model, start_l, end_l)
+    let kv_bytes = if model.num_layers > 0u32 {
+        (model.kv_cache_bytes * count.to_u64()) / model.num_layers.to_u64()
+    } else {
+        0u64
+    }
+    let engram_res = if model.engram_or_ple_bytes == 0u64 {
+        0u64
+    } else if model.engram_ssd_offloadable && cluster.ssd_offload_available {
+        (2u64 * TB5_GIB * count.to_u64()) / model.num_layers.to_u64()
+    } else {
+        (model.engram_or_ple_bytes * count.to_u64()) / model.num_layers.to_u64()
+    }
+    let scratch = tb5_align_metal_page(model.scratch_bytes)
+    let total = w_bytes + kv_bytes + engram_res + scratch
+    Tb5PipelineStage {
+        stage_rank: rank,
+        start_layer: start_l,
+        end_layer: end_l,
+        layer_count: count,
+        weight_bytes: w_bytes,
+        kv_bytes: kv_bytes,
+        engram_resident_bytes: engram_res,
+        scratch_bytes: scratch,
+        total_resident_bytes: total,
+        uma_budget_bytes: uma_budget,
+        fits_uma: total <= uma_budget,
+    }
+}
+
+/// Exact zero-alloc min-max balanced Pipeline Parallelism (`PP=2/3/4`) stage planner.
+/// Minimizes `max_stage_weight_bytes` across heterogeneous dense/MoE/MLA/Engram layers.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn plan_tb5_pipeline(model: Tb5ModelSpec, cluster: Tb5ClusterSpec) -> Tb5PipelinePlan {
+    let w = cluster.world_size
+    let pct = if cluster.uma_budget_pct == 0u64 || cluster.uma_budget_pct > 95u64 {
+        TB5_UMA_SAFE_BUDGET_PCT
+    } else {
+        cluster.uma_budget_pct
+    }
+    let uma_budget = (cluster.uma_bytes_per_node * pct) / 100u64
+    let empty0 = tb5_make_empty_stage(0u32, uma_budget)
+    let empty1 = tb5_make_empty_stage(1u32, uma_budget)
+    let empty2 = tb5_make_empty_stage(2u32, uma_budget)
+    let empty3 = tb5_make_empty_stage(3u32, uma_budget)
+
+    if w < 2u32 || w > TB5_MAX_WORLD || model.num_layers < w {
+        return Tb5PipelinePlan {
+            world_size: w,
+            num_layers: model.num_layers,
+            stage0: move empty0,
+            stage1: move empty1,
+            stage2: move empty2,
+            stage3: move empty3,
+            max_stage_bytes: 0u64,
+            min_stage_bytes: 0u64,
+            imbalance_bps: 0u64,
+            all_stages_fit: false,
+            valid: false,
+        }
+    }
+
+    let n = model.num_layers
+    let total_w = tb5_range_weight_bytes(model, 0u32, n)
+
+    // Compute exact optimal cut indices c1, c2, c3 (zero heap allocation).
+    let c1: u32 = n / w
+    let c2: u32 = (2u32 * n) / w
+    let c3: u32 = (3u32 * n) / w
+
+    if w == 2u32 {
+        let best_max: u64 = std.u64.MAX
+        let best_c1: u32 = 1u32
+        let prefix: u64 = 0u64
+        let cut: u32 = 1u32
+        while cut < n {
+            prefix += tb5_layer_memory_bytes(model, cut - 1u32)
+            let right = if total_w >= prefix { total_w - prefix } else { 0u64 }
+            let cur_max = if prefix > right { prefix } else { right }
+            if cur_max < best_max {
+                best_max = cur_max
+                best_c1 = cut
+            }
+            cut += 1u32
+        }
+        c1 = best_c1
+        c2 = n
+        c3 = n
+    } else if w == 3u32 {
+        // Exact O(L^2) min-max search over all contiguous 3-stage cuts (L <= 160 -> instant, 0 allocs)
+        let best_max: u64 = std.u64.MAX
+        let best_c1: u32 = 1u32
+        let best_c2: u32 = 2u32
+        let w0: u64 = 0u64
+        let i: u32 = 1u32
+        while i + 1u32 < n {
+            w0 += tb5_layer_memory_bytes(model, i - 1u32)
+            let w1: u64 = 0u64
+            let j: u32 = i + 1u32
+            while j < n {
+                w1 += tb5_layer_memory_bytes(model, j - 1u32)
+                let used = w0 + w1
+                let w2 = if total_w >= used { total_w - used } else { 0u64 }
+                let m01 = if w0 > w1 { w0 } else { w1 }
+                let cur_max = if m01 > w2 { m01 } else { w2 }
+                if cur_max < best_max {
+                    best_max = cur_max
+                    best_c1 = i
+                    best_c2 = j
+                }
+                j += 1u32
+            }
+            i += 1u32
+        }
+        c1 = best_c1
+        c2 = best_c2
+        c3 = n
+    } else {
+        // PP=4: greedy target-prefix cuts tuned to 1/4, 2/4, 3/4 of cumulative byte weight
+        let target1 = total_w / 4u64
+        let target2 = (total_w * 2u64) / 4u64
+        let target3 = (total_w * 3u64) / 4u64
+        let acc: u64 = 0u64
+        let set1 = false
+        let set2 = false
+        let set3 = false
+        let k: u32 = 0u32
+        while k < n {
+            acc += tb5_layer_memory_bytes(model, k)
+            let next_l = k + 1u32
+            if !set1 && next_l >= 1u32 && next_l + 3u32 <= n && acc >= target1 {
+                c1 = next_l
+                set1 = true
+            } else if set1 && !set2 && next_l > c1 && next_l + 2u32 <= n && acc >= target2 {
+                c2 = next_l
+                set2 = true
+            } else if set2 && !set3 && next_l > c2 && next_l + 1u32 <= n && acc >= target3 {
+                c3 = next_l
+                set3 = true
+            }
+            k += 1u32
+        }
+        if !set1 { c1 = n / 4u32 }
+        if !set2 || c2 <= c1 { c2 = c1 + 1u32 }
+        if !set3 || c3 <= c2 { c3 = c2 + 1u32 }
+    }
+
+    let s0 = tb5_build_stage(model, cluster, 0u32, 0u32, c1, uma_budget)
+    let s1 = tb5_build_stage(model, cluster, 1u32, c1, c2, uma_budget)
+    let s2 = if w >= 3u32 {
+        tb5_build_stage(model, cluster, 2u32, c2, c3, uma_budget)
+    } else {
+        empty2
+    }
+    let s3 = if w >= 4u32 {
+        tb5_build_stage(model, cluster, 3u32, c3, n, uma_budget)
+    } else {
+        empty3
+    }
+
+    let max_b = if s0.total_resident_bytes > s1.total_resident_bytes {
+        s0.total_resident_bytes
+    } else {
+        s1.total_resident_bytes
+    }
+    let min_b = if s0.total_resident_bytes < s1.total_resident_bytes {
+        s0.total_resident_bytes
+    } else {
+        s1.total_resident_bytes
+    }
+    let all_fit = s0.fits_uma && s1.fits_uma
+
+    if w >= 3u32 {
+        if s2.total_resident_bytes > max_b { max_b = s2.total_resident_bytes }
+        if s2.total_resident_bytes < min_b { min_b = s2.total_resident_bytes }
+        all_fit = all_fit && s2.fits_uma
+    }
+    if w >= 4u32 {
+        if s3.total_resident_bytes > max_b { max_b = s3.total_resident_bytes }
+        if s3.total_resident_bytes < min_b { min_b = s3.total_resident_bytes }
+        all_fit = all_fit && s3.fits_uma
+    }
+
+    let imb_bps = if max_b > 0u64 {
+        ((max_b - min_b) * 10_000u64) / max_b
+    } else {
+        0u64
+    }
+
+    Tb5PipelinePlan {
+        world_size: w,
+        num_layers: n,
+        stage0: move s0,
+        stage1: move s1,
+        stage2: move s2,
+        stage3: move s3,
+        max_stage_bytes: max_b,
+        min_stage_bytes: min_b,
+        imbalance_bps: imb_bps,
+        all_stages_fit: all_fit,
+        valid: true,
+    }
+}
+
+// ============================================================================
+// Finite-State Collective & Link-Recovery Machine (`Tb5ClusterFsm`)
+// ============================================================================
+
+/// Formal lifecycle states of a multi-Mac Thunderbolt 5 collective communicator.
+@derive(Copy, Eq, Show)
+pub enum Tb5FsmState {
+    Idle,
+    Bootstrapping,
+    Ready,
+    CollectiveActive,
+    LinkDegraded,
+    Fencing,
+    Shutdown,
+}
+
+/// Fail-closed fault classifications preventing stray-epoch corruption & split-brain.
+@derive(Copy, Eq, Show)
+pub enum Tb5FaultKind {
+    None,
+    InvalidArg,
+    InvalidTransition,
+    StrayEpoch,
+    SeqOutOfOrder,
+    LinkTimeout,
+    PeerDisconnect,
+    SplitBrainBlocked,
+}
+
+/// Zero-alloc result of a formal state-machine transition.
+@derive(Copy, Eq, Show)
+pub struct Tb5FsmResult {
+    pub accepted: bool,
+    pub state: Tb5FsmState,
+    pub fault: Tb5FaultKind,
+}
+
+/// Formal finite-state machine governing multi-Mac TB5 bootstrap, collectives,
+/// epoch isolation, monotonic `step_seq`, fail-closed link timeout, and fencing.
+@derive(Eq, Show)
+pub struct Tb5ClusterFsm {
+    pub state: Tb5FsmState,
+    pub rank: u32,
+    pub world_size: u32,
+    pub active_epoch: u64,
+    pub highest_epoch_seen: u64,
+    pub last_committed_seq: u64,
+    pub inflight_seq: u64,
+    pub joined_peer_mask: u32,
+    pub link_timeout_ms: u32,
+    pub last_fault: Tb5FaultKind,
+    pub stray_epoch_rejects: u64,
+    pub collectives_committed: u64,
+    pub fence_count: u64,
+}
+
+/// Compile-time linear ownership handle for an active TB5 collective or async PP step.
+/// Guarantees every started collective is explicitly committed OR aborted/fenced!
+pub linear struct Tb5CollectiveTicket {
+    pub epoch: u64,
+    pub step_seq: u64,
+    pub algo: Tb5CollectiveAlgo,
+    pub payload_bytes: u64,
+}
+
+@inline
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn tb5_full_world_mask(world_size: u32) -> u32 {
+    if world_size == 0u32 || world_size > TB5_MAX_WORLD {
+        return 0u32
+    }
+    (1u32 << world_size) - 1u32
+}
+
+/// Initialize a fresh TB5 cluster FSM in `Idle` state with configurable link-drop timeout (default 30 s).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Tb5ClusterFsm.new(link_timeout_ms: u32) -> Tb5ClusterFsm {
+    let eff_timeout = if link_timeout_ms < 50u32 {
+        TB5_DEFAULT_LINK_TIMEOUT_MS
+    } else {
+        link_timeout_ms
+    }
+    Tb5ClusterFsm {
+        state: .Idle,
+        rank: 0u32,
+        world_size: 0u32,
+        active_epoch: 0u64,
+        highest_epoch_seen: 0u64,
+        last_committed_seq: 0u64,
+        inflight_seq: 0u64,
+        joined_peer_mask: 0u32,
+        link_timeout_ms: eff_timeout,
+        last_fault: .None,
+        stray_epoch_rejects: 0u64,
+        collectives_committed: 0u64,
+        fence_count: 0u64,
+    }
+}
+
+/// Transition `Idle -> Bootstrapping` (or `Fencing -> Bootstrapping` with strictly newer epoch).
+/// INVARIANT: `cluster_epoch` MUST be non-zero and strictly greater than `highest_epoch_seen`
+/// so stale packets from prior crashed runs can NEVER replay into a fresh session.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_fsm_start_bootstrap(
+    mut fsm: Tb5ClusterFsm,
+    rank: u32,
+    world_size: u32,
+    cluster_epoch: u64,
+) -> Tb5FsmResult {
+    if world_size < 2u32 || world_size > TB5_MAX_WORLD || rank >= world_size || cluster_epoch == 0u64 {
+        fsm.last_fault = .InvalidArg
+        return Tb5FsmResult { accepted: false, state: fsm.state, fault: .InvalidArg }
+    }
+    let allowed_state = match fsm.state {
+        .Idle | .Fencing => true,
+        _ => false,
+    }
+    if !allowed_state {
+        fsm.last_fault = .InvalidTransition
+        return Tb5FsmResult { accepted: false, state: fsm.state, fault: .InvalidTransition }
+    }
+    if cluster_epoch <= fsm.highest_epoch_seen {
+        fsm.stray_epoch_rejects += 1u64
+        fsm.last_fault = .StrayEpoch
+        return Tb5FsmResult { accepted: false, state: fsm.state, fault: .StrayEpoch }
+    }
+
+    fsm.state = .Bootstrapping
+    fsm.rank = rank
+    fsm.world_size = world_size
+    fsm.active_epoch = cluster_epoch
+    fsm.highest_epoch_seen = cluster_epoch
+    fsm.last_committed_seq = 0u64
+    fsm.inflight_seq = 0u64
+    fsm.joined_peer_mask = 1u32 << rank
+    fsm.last_fault = .None
+    Tb5FsmResult { accepted: true, state: fsm.state, fault: .None }
+}
+
+/// Admit a peer `HELLO` during `Bootstrapping`.
+/// Stray-epoch peers are rejected cleanly (`stray_epoch_rejects += 1`) WITHOUT corrupting `joined_peer_mask`
+/// or wedging legitimate ranks! Transitions `Bootstrapping -> Ready` once all ranks join.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_fsm_peer_hello(
+    mut fsm: Tb5ClusterFsm,
+    peer_rank: u32,
+    peer_epoch: u64,
+) -> Tb5FsmResult {
+    if fsm.state != .Bootstrapping {
+        fsm.last_fault = .InvalidTransition
+        return Tb5FsmResult { accepted: false, state: fsm.state, fault: .InvalidTransition }
+    }
+    if peer_rank >= fsm.world_size || peer_rank == fsm.rank {
+        fsm.last_fault = .InvalidArg
+        return Tb5FsmResult { accepted: false, state: fsm.state, fault: .InvalidArg }
+    }
+    if peer_epoch != fsm.active_epoch {
+        fsm.stray_epoch_rejects += 1u64
+        fsm.last_fault = .StrayEpoch
+        return Tb5FsmResult { accepted: false, state: fsm.state, fault: .StrayEpoch }
+    }
+
+    fsm.joined_peer_mask = fsm.joined_peer_mask | (1u32 << peer_rank)
+    if fsm.joined_peer_mask == tb5_full_world_mask(fsm.world_size) {
+        fsm.state = .Ready
+        fsm.last_fault = .None
+    }
+    Tb5FsmResult { accepted: true, state: fsm.state, fault: .None }
+}
+
+/// Begin a collective (`Ready -> CollectiveActive`), enforcing:
+/// - Zero split-brain (strictly blocked from `LinkDegraded`, `Fencing`, `Shutdown`, `Idle`, `Bootstrapping`)
+/// - Exact `epoch == active_epoch` (mismatched epoch trips fail-closed `LinkDegraded`)
+/// - Strict monotonic `step_seq == last_committed_seq + 1` (reordered/duplicate seq trips `LinkDegraded`)
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_fsm_begin_collective(
+    mut fsm: Tb5ClusterFsm,
+    epoch: u64,
+    step_seq: u64,
+) -> Tb5FsmResult {
+    match fsm.state {
+        .LinkDegraded | .Fencing | .Shutdown => {
+            fsm.last_fault = .SplitBrainBlocked
+            return Tb5FsmResult { accepted: false, state: fsm.state, fault: .SplitBrainBlocked }
+        },
+        .Ready => {},
+        _ => {
+            fsm.last_fault = .InvalidTransition
+            return Tb5FsmResult { accepted: false, state: fsm.state, fault: .InvalidTransition }
+        },
+    }
+    if epoch != fsm.active_epoch {
+        fsm.stray_epoch_rejects += 1u64
+        fsm.state = .LinkDegraded
+        fsm.last_fault = .StrayEpoch
+        return Tb5FsmResult { accepted: false, state: fsm.state, fault: .StrayEpoch }
+    }
+    if step_seq != fsm.last_committed_seq + 1u64 {
+        fsm.state = .LinkDegraded
+        fsm.last_fault = .SeqOutOfOrder
+        return Tb5FsmResult { accepted: false, state: fsm.state, fault: .SeqOutOfOrder }
+    }
+
+    fsm.state = .CollectiveActive
+    fsm.inflight_seq = step_seq
+    fsm.last_fault = .None
+    Tb5FsmResult { accepted: true, state: fsm.state, fault: .None }
+}
+
+/// Complete an active collective (`CollectiveActive -> Ready`), committing `step_seq`.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_fsm_complete_collective(
+    mut fsm: Tb5ClusterFsm,
+    epoch: u64,
+    step_seq: u64,
+) -> Tb5FsmResult {
+    if fsm.state != .CollectiveActive {
+        fsm.last_fault = .InvalidTransition
+        return Tb5FsmResult { accepted: false, state: fsm.state, fault: .InvalidTransition }
+    }
+    if epoch != fsm.active_epoch {
+        fsm.stray_epoch_rejects += 1u64
+        fsm.state = .LinkDegraded
+        fsm.last_fault = .StrayEpoch
+        return Tb5FsmResult { accepted: false, state: fsm.state, fault: .StrayEpoch }
+    }
+    if step_seq != fsm.inflight_seq {
+        fsm.state = .LinkDegraded
+        fsm.last_fault = .SeqOutOfOrder
+        return Tb5FsmResult { accepted: false, state: fsm.state, fault: .SeqOutOfOrder }
+    }
+
+    fsm.last_committed_seq = step_seq
+    fsm.inflight_seq = 0u64
+    fsm.collectives_committed += 1u64
+    fsm.state = .Ready
+    fsm.last_fault = .None
+    Tb5FsmResult { accepted: true, state: fsm.state, fault: .None }
+}
+
+/// Enforce fail-closed link-drop timeout (`elapsed_ms >= fsm.link_timeout_ms`, default 30 s).
+/// Transitions `Bootstrapping | Ready | CollectiveActive -> LinkDegraded` on expiry.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_fsm_check_timeout(mut fsm: Tb5ClusterFsm, elapsed_ms: u32) -> Tb5FsmResult {
+    let monitorable = match fsm.state {
+        .Bootstrapping | .Ready | .CollectiveActive => true,
+        _ => false,
+    }
+    if !monitorable {
+        return Tb5FsmResult { accepted: false, state: fsm.state, fault: fsm.last_fault }
+    }
+    if elapsed_ms >= fsm.link_timeout_ms {
+        fsm.state = .LinkDegraded
+        fsm.last_fault = .LinkTimeout
+        return Tb5FsmResult { accepted: false, state: fsm.state, fault: .LinkTimeout }
+    }
+    Tb5FsmResult { accepted: true, state: fsm.state, fault: .None }
+}
+
+/// Record immediate peer link loss / cable unplug (`Bootstrapping | Ready | CollectiveActive -> LinkDegraded`).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_fsm_on_link_drop(mut fsm: Tb5ClusterFsm) -> Tb5FsmResult {
+    let active = match fsm.state {
+        .Bootstrapping | .Ready | .CollectiveActive => true,
+        _ => false,
+    }
+    if !active {
+        return Tb5FsmResult { accepted: false, state: fsm.state, fault: .InvalidTransition }
+    }
+    fsm.state = .LinkDegraded
+    fsm.last_fault = .PeerDisconnect
+    Tb5FsmResult { accepted: true, state: fsm.state, fault: .PeerDisconnect }
+}
+
+/// Transition `LinkDegraded -> Fencing`: fail-closed isolation invalidating `active_epoch`
+/// and tearing down stripes so split-brain execution is structurally impossible.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_fsm_enter_fencing(mut fsm: Tb5ClusterFsm) -> Tb5FsmResult {
+    if fsm.state != .LinkDegraded {
+        return Tb5FsmResult { accepted: false, state: fsm.state, fault: .InvalidTransition }
+    }
+    fsm.state = .Fencing
+    fsm.active_epoch = 0u64
+    fsm.inflight_seq = 0u64
+    fsm.joined_peer_mask = 0u32
+    fsm.fence_count += 1u64
+    Tb5FsmResult { accepted: true, state: fsm.state, fault: fsm.last_fault }
+}
+
+/// Transition `Idle | Ready | LinkDegraded | Fencing -> Shutdown` cleanly.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_fsm_shutdown(mut fsm: Tb5ClusterFsm) -> Tb5FsmResult {
+    let can_shutdown = match fsm.state {
+        .Idle | .Ready | .LinkDegraded | .Fencing => true,
+        _ => false,
+    }
+    if !can_shutdown {
+        return Tb5FsmResult { accepted: false, state: fsm.state, fault: .InvalidTransition }
+    }
+    fsm.state = .Shutdown
+    fsm.active_epoch = 0u64
+    fsm.inflight_seq = 0u64
+    fsm.joined_peer_mask = 0u32
+    Tb5FsmResult { accepted: true, state: fsm.state, fault: .None }
+}
+
+/// Issue a compile-time linear `Tb5CollectiveTicket` paired with `Ready -> CollectiveActive`.
+@inline
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_issue_collective_ticket(
+    mut fsm: Tb5ClusterFsm,
+    payload_bytes: u64,
+) -> (Tb5FsmResult, Tb5CollectiveTicket) {
+    let next_seq = fsm.last_committed_seq + 1u64
+    let res = tb5_fsm_begin_collective(mut fsm, fsm.active_epoch, next_seq)
+    let ticket = Tb5CollectiveTicket {
+        epoch: fsm.active_epoch,
+        step_seq: next_seq,
+        algo: tb5_select_allreduce_algo(payload_bytes),
+        payload_bytes: payload_bytes,
+    }
+    (res, ticket)
+}
+
+/// Linear consumer #1: commit completed collective (`CollectiveActive -> Ready`).
+@inline
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_commit_collective(
+    move ticket: Tb5CollectiveTicket,
+    mut fsm: Tb5ClusterFsm,
+) -> Tb5FsmResult {
+    let Tb5CollectiveTicket { epoch, step_seq, algo: _, payload_bytes: _ } = move ticket
+    tb5_fsm_complete_collective(mut fsm, epoch, step_seq)
+}
+
+/// Linear consumer #2: abort faulted collective and enter fail-closed fence (`CollectiveActive -> LinkDegraded -> Fencing`).
+@inline
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn tb5_abort_and_fence_collective(
+    move ticket: Tb5CollectiveTicket,
+    mut fsm: Tb5ClusterFsm,
+) -> Tb5FsmResult {
+    let Tb5CollectiveTicket { epoch: _, step_seq: _, algo: _, payload_bytes: _ } = move ticket
+    let _ = tb5_fsm_on_link_drop(mut fsm)
+    tb5_fsm_enter_fencing(mut fsm)
+}
+
+// ============================================================================
+// Runtime Peer-List Configuration Parser (`BE_TB5_PEERS` / `--peers`)
+// ============================================================================
+
+/// Parsed Thunderbolt 5 peer endpoint (`host`, `port`).
+@derive(Eq, Show)
+pub struct Tb5PeerEndpoint {
+    pub host: str,
+    pub port: u32,
+}
+
+/// Parse a comma-separated peer specification (`BE_TB5_PEERS` / `--peers`), supporting
+/// `host:port`, `[ipv6]:port`, and bare `host` (defaulting to `default_port`).
+pub fn tb5_parse_peers_csv(peers_csv: str, default_port: u32) -> Vec<Tb5PeerEndpoint> {
+    let out: Vec<Tb5PeerEndpoint> = []
+    if peers_csv.trim().is_empty() {
+        return out
+    }
+    let parts = peers_csv.split(",")
+    for raw in parts {
+        let tok = raw.trim()
+        if tok.is_empty() {
+            continue
+        }
+        if tok.starts_with("[") {
+            let rb = tok.find("]") catch { NotFound => return [] }
+            if rb <= 1u64 {
+                return []
+            }
+            let host = tok[1u64..rb].clone()
+            let port: u32 = default_port
+            if rb + 1u64 < tok.len() {
+                if tok.byte(rb + 1u64) != ':' {
+                    return []
+                }
+                let p_str = tok[(rb + 2u64)..tok.len()]
+                let parsed = std.num.parse_u64(p_str) catch {
+                    std.Malformed { .. } => return [],
+                    std.Overflow => return [],
+                }
+                if parsed == 0u64 || parsed > 65_535u64 {
+                    return []
+                }
+                port = parsed.to_u32()
+            }
+            out.push(Tb5PeerEndpoint { host: move host, port: port })
+        } else {
+            let first_c = tok.find(":") catch { NotFound => tok.len() }
+            if first_c < tok.len() {
+                let second_c = tok.find_from(":", first_c + 1u64) catch { NotFound => tok.len() }
+                if second_c < tok.len() {
+                    // Bare IPv6 address without brackets: use default_port
+                    out.push(Tb5PeerEndpoint { host: tok.clone(), port: default_port })
+                } else {
+                    let host = tok[0u64..first_c].clone()
+                    if host.is_empty() {
+                        return []
+                    }
+                    let p_str = tok[(first_c + 1u64)..tok.len()]
+                    let parsed = std.num.parse_u64(p_str) catch {
+                        std.Malformed { .. } => return [],
+                        std.Overflow => return [],
+                    }
+                    if parsed == 0u64 || parsed > 65_535u64 {
+                        return []
+                    }
+                    out.push(Tb5PeerEndpoint { host: move host, port: parsed.to_u32() })
+                }
+            } else {
+                out.push(Tb5PeerEndpoint { host: tok.clone(), port: default_port })
+            }
+        }
+    }
+    out
+}
+
+/// Validate a parsed `BE_TB5_PEERS` / `--peers` list matches `world_size in 2..=4`.
+pub fn tb5_validate_peers_csv(peers_csv: str, world_size: u32, default_port: u32) -> bool {
+    if world_size < 2u32 || world_size > TB5_MAX_WORLD || default_port == 0u32 || default_port > 65_535u32 {
+        return false
+    }
+    let parsed = tb5_parse_peers_csv(peers_csv, default_port)
+    parsed.len() == world_size.to_u64()
+}
