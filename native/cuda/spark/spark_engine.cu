@@ -7197,7 +7197,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                            head.d_s != nullptr && head.d_b != nullptr &&
                            (head.bits == 4u || head.bits == 6u || head.bits == 8u) &&
                            head.gs >= 32u && (head.gs & (head.gs - 1u)) == 0u) {
-                    const uint64_t avail_b = bloodengine::spark::ling33_rt::l33_host_avail_bytes();
+                    const uint64_t avail_b = read_memavailable_kb() * 1024ULL;
                     const bool auto_aff = (head.bits == 8u || (e->frontier_kind == 3u && head.bits == 6u)) &&
                                           (avail_b == 0ULL || avail_b >= (4ULL << 30));
                     if (ch_force || auto_aff) {

@@ -192,7 +192,7 @@ static inline float host_sigmoid_f32(float x) {
     return e / (1.0f + e);
 }
 
-static inline float host_situ_f32(
+[[maybe_unused]] static inline float host_situ_f32(
     float g, float u, float beta, float inv_beta, float lin_beta, float inv_lin_beta)
 {
     const float sg = beta * std::tanh(g * inv_beta) * host_sigmoid_f32(g);
