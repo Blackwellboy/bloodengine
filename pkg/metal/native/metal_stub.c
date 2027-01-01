@@ -27,6 +27,12 @@
 #include <string.h>
 #include "metal_bridge.h"
 
+_Static_assert(sizeof(BeTopLogprob) == 8u, "BeTopLogprob must be 8 bytes");
+_Static_assert(sizeof(BeSampleParams) == 64u, "BeSampleParams must be 64 bytes");
+_Static_assert(offsetof(BeSampleParams, session_id) == 8u, "BeSampleParams.session_id must be at offset 8");
+_Static_assert(offsetof(BeSampleParams, rng_seed) == 16u, "BeSampleParams.rng_seed must be at offset 16");
+_Static_assert(offsetof(BeSampleParams, fsm_bitmask_ptr) == 56u, "BeSampleParams.fsm_bitmask_ptr must be at offset 56");
+
 int32_t be_metal_probe(be_device_info_t *out_info) {
     if (!out_info) return BE_ERR_INVALID_ARG;
     memset(out_info, 0, sizeof(*out_info));
@@ -185,6 +191,8 @@ typedef uint64_t (*fn_be_v2_phys_footprint)(void);
 typedef int32_t  (*fn_be_v2_eval_logits)(be_engine_v2_t *, uint64_t, int32_t, float *, uint32_t, uint32_t *, be_session_step_out_v2_t *);
 typedef int32_t  (*fn_be_v2_decode_batch_v2)(be_engine_v2_t *, uint32_t, const uint64_t *, const int32_t *, int32_t *, be_session_step_out_v2_t *);
 typedef uint32_t (*fn_be_v2_batch_slots)(be_engine_v2_t *);
+typedef BeStatus (*fn_be_v2_decode_next_logprobs)(
+    BeEngineV2 *, int32_t, const BeSampleParams *, uint32_t, int32_t *, float *, BeTopLogprob *, uint32_t *);
 
 /* Spark v1 function pointer types (native/cuda/spark/spark_engine.h) */
 typedef int32_t (*fn_be_v1_load)(const be_engine_opts_t *, be_engine_t **, be_engine_info_t *);
@@ -216,6 +224,7 @@ typedef struct BeStubApi {
     fn_be_v2_eval_logits v2_eval_logits;
     fn_be_v2_decode_batch_v2 v2_decode_batch_v2;
     fn_be_v2_batch_slots v2_batch_slots;
+    fn_be_v2_decode_next_logprobs v2_decode_next_logprobs;
     /* Mode 2: Spark v1 adapter */
     fn_be_v1_load v1_load;
     fn_be_v1_free v1_free;
@@ -243,6 +252,7 @@ typedef struct BeStubHandleSlot {
     fn_be_v2_eval_logits v2_eval_logits;
     fn_be_v2_decode_batch_v2 v2_decode_batch_v2;
     fn_be_v2_batch_slots v2_batch_slots;
+    fn_be_v2_decode_next_logprobs v2_decode_next_logprobs;
     /* Mode 2 state */
     be_engine_t *v1_eng;
     fn_be_v1_free v1_free;
@@ -669,6 +679,7 @@ static int32_t try_bind_stub_lib_locked(const char *path) {
         BE_LOAD_SYM(next_api.v2_eval_logits, h, "be_engine_v2_eval_logits");
         BE_LOAD_SYM(next_api.v2_decode_batch_v2, h, "be_engine_v2_decode_batch_v2");
         BE_LOAD_SYM(next_api.v2_batch_slots, h, "be_engine_v2_batch_slots");
+        BE_LOAD_SYM(next_api.v2_decode_next_logprobs, h, "be_engine_v2_decode_next_logprobs");
         g_stub_api = next_api;
         return BE_OK;
     }
@@ -967,6 +978,7 @@ uint64_t be_metal_v2_create(
         slot->v2_eval_logits = api.v2_eval_logits;
         slot->v2_decode_batch_v2 = api.v2_decode_batch_v2;
         slot->v2_batch_slots = api.v2_batch_slots;
+        slot->v2_decode_next_logprobs = api.v2_decode_next_logprobs;
     } else if (api.mode == BE_STUB_MODE_V1_ADAPTER) {
         be_engine_opts_t opts;
         memset(&opts, 0, sizeof(opts));
@@ -1584,6 +1596,87 @@ uint32_t be_metal_v2_batch_slots(uint64_t handle) {
     return n;
 }
 
+int32_t be_metal_v2_decode_next_logprobs(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t token_id,
+    const BeSampleParams *params,
+    uint32_t top_logprobs_k,
+    int32_t *out_next_token,
+    float *out_chosen_logprob,
+    BeTopLogprob *out_top_logprobs,
+    uint32_t *out_top_count,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_next_token) *out_next_token = -1;
+    if (out_chosen_logprob) *out_chosen_logprob = -1000.0f;
+    if (out_top_count) *out_top_count = 0u;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+
+    if (!out_next_token || token_id < 0 || top_logprobs_k > BE_TOP_LOGPROBS_MAX ||
+        (top_logprobs_k > 0u && !out_top_logprobs)) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    if (params != NULL) {
+        uint32_t hdr_size = 0u;
+        uint32_t hdr_ver = 0u;
+        const uint8_t *raw = (const uint8_t *)params;
+        memcpy(&hdr_size, raw, sizeof(hdr_size));
+        memcpy(&hdr_ver, raw + sizeof(hdr_size), sizeof(hdr_ver));
+        if ((hdr_size != 0u || hdr_ver != 0u) &&
+            (hdr_size != (uint32_t)sizeof(BeSampleParams) || hdr_ver != BLOODENGINE_ABI_VERSION_V2)) {
+            if (out_stats) out_stats->status_code = BE_ERR_ABI_MISMATCH;
+            return BE_ERR_ABI_MISMATCH;
+        }
+    }
+
+    BeStubHandleSlot *slot = acquire_slot(handle);
+    if (!slot) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    int32_t rc = BE_ERR_UNSUPPORTED;
+    if (slot->mode == BE_STUB_MODE_V2 && slot->v2_decode_next_logprobs) {
+        BeSampleParams local_p;
+        if (params != NULL) {
+            local_p = *params;
+        } else {
+            memset(&local_p, 0, sizeof(local_p));
+            local_p.top_p = 1.0f;
+            local_p.repetition_penalty = 1.0f;
+        }
+        if (local_p.struct_size == 0u && local_p.abi_version == 0u) {
+            local_p.struct_size = (uint32_t)sizeof(BeSampleParams);
+            local_p.abi_version = BLOODENGINE_ABI_VERSION_V2;
+        }
+        if (session_id != 0ULL) {
+            local_p.session_id = session_id;
+        } else if (local_p.session_id == 0ULL) {
+            local_p.session_id = 1ULL;
+        }
+
+        double t0 = monotonic_now_us();
+        rc = slot->v2_decode_next_logprobs(
+            slot->v2_eng, token_id, &local_p, top_logprobs_k,
+            out_next_token, out_chosen_logprob, out_top_logprobs, out_top_count);
+        double t1 = monotonic_now_us();
+        if (out_stats) {
+            out_stats->emitted_count = (rc == BE_OK) ? 1u : 0u;
+            out_stats->status_code = rc;
+            out_stats->ttft_or_step_us = (t1 >= t0) ? (t1 - t0) : 0.0;
+            out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
+        }
+    } else if (out_stats) {
+        out_stats->status_code = BE_ERR_UNSUPPORTED;
+    }
+
+    release_slot(slot);
+    return rc;
+}
+
 #else /* Non-Linux / Windows clean fail-closed stubs */
 
 uint64_t be_metal_phys_footprint_bytes(void) {
@@ -1740,6 +1833,27 @@ int32_t be_metal_v2_decode_batch_v2(
 uint32_t be_metal_v2_batch_slots(uint64_t handle) {
     (void)handle;
     return 0u;
+}
+
+int32_t be_metal_v2_decode_next_logprobs(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t token_id,
+    const BeSampleParams *params,
+    uint32_t top_logprobs_k,
+    int32_t *out_next_token,
+    float *out_chosen_logprob,
+    BeTopLogprob *out_top_logprobs,
+    uint32_t *out_top_count,
+    be_session_step_out_v2_t *out_stats
+) {
+    (void)handle; (void)session_id; (void)token_id; (void)params; (void)top_logprobs_k;
+    (void)out_top_logprobs;
+    if (out_next_token) *out_next_token = -1;
+    if (out_chosen_logprob) *out_chosen_logprob = -1000.0f;
+    if (out_top_count) *out_top_count = 0u;
+    if (out_stats) { memset(out_stats, 0, sizeof(*out_stats)); out_stats->status_code = BE_ERR_UNSUPPORTED; }
+    return BE_ERR_UNSUPPORTED;
 }
 
 #endif /* defined(__linux__) || defined(BE_STUB_ENABLE_POSIX_DLOPEN) */

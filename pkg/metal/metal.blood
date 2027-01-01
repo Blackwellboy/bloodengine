@@ -161,6 +161,18 @@ pub extern service MetalSys {
         op_id: u32,
         mut probe: KernelProbe,
     ) -> i32 = "be_metal_ext_op_verify"
+    fn v2_decode_next_logprobs(
+        handle: u64,
+        session_id: u64,
+        token_id: i32,
+        params: BeSampleParams,
+        top_logprobs_k: u32,
+        mut out_next_token: i32,
+        mut out_chosen_logprob: f32,
+        @ptr mut out_top_logprobs: [BeTopLogprob],
+        mut out_top_count: u32,
+        mut out_stats: BeSessionStepOutV2,
+    ) -> i32 = "be_metal_v2_decode_next_logprobs"
 }
 
 priv fn decode_fixed_utf8(buf: [u8], len: u32) -> str {
@@ -437,4 +449,158 @@ pub fn select_metal_prefill_path(q: MetalPrefillQuery) -> MetalPrefillPath {
         },
         _ => .M5NaxBf16,
     }
+}
+
+// ============================================================================
+// Wave 23D: C ABI v2 Single-Pass `be_engine_v2_decode_next_logprobs` Bindings
+// ============================================================================
+
+pub const BE_TOP_LOGPROBS_MAX: u32 = 20u32
+pub const BE_SAMPLE_PARAMS_STRUCT_SIZE: u32 = 64u32
+
+/// Exact C ABI v2 layout matching `BeTopLogprob` (8 bytes, zero padding holes).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct BeTopLogprob {
+    pub token_id: i32,
+    pub logprob: f32,
+}
+
+@inline
+pub fn BeTopLogprob.empty() -> BeTopLogprob {
+    BeTopLogprob { token_id: -1i32, logprob: -1000.0f32 }
+}
+
+/// Exact C ABI v2 layout matching `BeSampleParams` (64 bytes, zero padding holes).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct BeSampleParams {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub session_id: u64,
+    pub rng_seed: u64,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub min_p: f32,
+    pub repetition_penalty: f32,
+    pub frequency_penalty: f32,
+    pub presence_penalty: f32,
+    pub fsm_bitmask_words: u32,
+    pub fsm_bitmask_ptr: u64,
+}
+
+/// Zero-alloc canonical defaults for `BeSampleParams` (greedy T=0, top_p=1.0, repeat_penalty=1.0).
+pub fn BeSampleParams.defaults(session_id: u64) -> BeSampleParams {
+    BeSampleParams {
+        struct_size: BE_SAMPLE_PARAMS_STRUCT_SIZE,
+        abi_version: BLOODENGINE_ABI_V2,
+        session_id: if session_id == 0u64 { 1u64 } else { session_id },
+        rng_seed: 0u64,
+        temperature: 0.0f32,
+        top_p: 1.0f32,
+        top_k: 0u32,
+        min_p: 0.0f32,
+        repetition_penalty: 1.0f32,
+        frequency_penalty: 0.0f32,
+        presence_penalty: 0.0f32,
+        fsm_bitmask_words: 0u32,
+        fsm_bitmask_ptr: 0u64,
+    }
+}
+
+/// Zero-alloc validation for `BeSampleParams` and `top_logprobs_k <= 20`.
+/// Returns `0` on valid inputs, `-3` on ABI header mismatch, or `-2` on invalid parameters.
+pub fn validate_sample_params(params: BeSampleParams, top_logprobs_k: u32) -> i32 {
+    if (params.struct_size != 0u32 || params.abi_version != 0u32)
+        && (params.struct_size != BE_SAMPLE_PARAMS_STRUCT_SIZE || params.abi_version != BLOODENGINE_ABI_V2)
+    {
+        return -3i32
+    }
+    if top_logprobs_k > BE_TOP_LOGPROBS_MAX {
+        return -2i32
+    }
+    if !std.f32.is_finite(params.temperature) || params.temperature < 0.0f32 {
+        return -2i32
+    }
+    let eff_top_p = if params.top_p == 0.0f32 { 1.0f32 } else { params.top_p }
+    if !std.f32.is_finite(eff_top_p) || eff_top_p <= 0.0f32 || eff_top_p > 1.0f32 {
+        return -2i32
+    }
+    if !std.f32.is_finite(params.min_p) || params.min_p < 0.0f32 || params.min_p > 1.0f32 {
+        return -2i32
+    }
+    let eff_rep = if params.repetition_penalty == 0.0f32 { 1.0f32 } else { params.repetition_penalty }
+    if !std.f32.is_finite(eff_rep) || eff_rep < 0.0f32 {
+        return -2i32
+    }
+    if !std.f32.is_finite(params.frequency_penalty) || !std.f32.is_finite(params.presence_penalty) {
+        return -2i32
+    }
+    if params.fsm_bitmask_words > 0u32 && params.fsm_bitmask_ptr == 0u64 {
+        return -2i32
+    }
+    0i32
+}
+
+/// Zero-alloc result summary returned by single-pass `MetalEngineV2Handle.decode_next_logprobs`.
+@derive(Eq, Show)
+pub struct MetalDecodeLogprobsOut {
+    pub next_token: i32,
+    pub chosen_logprob: f32,
+    pub top_count: u32,
+    pub stats: BeSessionStepOutV2,
+}
+
+/// Single-pass Apple Silicon Metal decode + exact chosen logprob + sorted top-K logprobs (`K <= 20`)
+/// across C ABI v2 `be_engine_v2_decode_next_logprobs`, avoiding a separate `eval_logits` pass and
+/// 1 MB full-vocab D2H transfer. Returns `.None` cleanly on `BE_ERR_UNSUPPORTED` (`-10`).
+@budget(max_heap_allocs: 0)
+pub fn MetalEngineV2Handle.decode_next_logprobs(
+    h: MetalEngineV2Handle,
+    session_id: u64,
+    token_id: i32,
+    params: BeSampleParams,
+    top_logprobs_k: u32,
+    mut out_top_logprobs: [BeTopLogprob],
+) -> Option<MetalDecodeLogprobsOut> needs { MetalSys } fails { MetalError } {
+    if h.raw == 0u64 || token_id < 0i32 {
+        fail .InvalidArg
+    }
+    let vrc = validate_sample_params(params, top_logprobs_k)
+    if vrc != 0i32 {
+        fail map_status(vrc)
+    }
+    if top_logprobs_k.to_u64() > out_top_logprobs.len() {
+        fail .InvalidArg
+    }
+
+    let next_tok: i32 = -1i32
+    let chosen_lp: f32 = -1000.0f32
+    let top_cnt: u32 = 0u32
+    let stats = BeSessionStepOutV2.zero()
+    let rc = MetalSys.v2_decode_next_logprobs(
+        h.raw,
+        session_id,
+        token_id,
+        params,
+        top_logprobs_k,
+        mut next_tok,
+        mut chosen_lp,
+        mut out_top_logprobs,
+        mut top_cnt,
+        mut stats,
+    )
+    if rc == BE_ERR_UNSUPPORTED {
+        return .None
+    }
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+    .Some(MetalDecodeLogprobsOut {
+        next_token: next_tok,
+        chosen_logprob: chosen_lp,
+        top_count: top_cnt,
+        stats: stats,
+    })
 }

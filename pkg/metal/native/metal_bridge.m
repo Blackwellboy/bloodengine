@@ -2011,6 +2011,14 @@ typedef uint64_t (*fn_be_v2_phys_footprint)(void);
 typedef int32_t  (*fn_be_v2_eval_logits)(be_engine_v2_t *, uint64_t, int32_t, float *, uint32_t, uint32_t *, be_session_step_out_v2_t *);
 typedef int32_t  (*fn_be_v2_decode_batch_v2)(be_engine_v2_t *, uint32_t, const uint64_t *, const int32_t *, int32_t *, be_session_step_out_v2_t *);
 typedef uint32_t (*fn_be_v2_batch_slots)(be_engine_v2_t *);
+typedef BeStatus (*fn_be_v2_decode_next_logprobs)(
+    BeEngineV2 *, int32_t, const BeSampleParams *, uint32_t, int32_t *, float *, BeTopLogprob *, uint32_t *);
+
+_Static_assert(sizeof(BeTopLogprob) == 8u, "BeTopLogprob must be 8 bytes");
+_Static_assert(sizeof(BeSampleParams) == 64u, "BeSampleParams must be 64 bytes");
+_Static_assert(offsetof(BeSampleParams, session_id) == 8u, "BeSampleParams.session_id must be at offset 8");
+_Static_assert(offsetof(BeSampleParams, rng_seed) == 16u, "BeSampleParams.rng_seed must be at offset 16");
+_Static_assert(offsetof(BeSampleParams, fsm_bitmask_ptr) == 56u, "BeSampleParams.fsm_bitmask_ptr must be at offset 56");
 
 typedef struct BeMetalV2Api {
     void *dylib_handle;
@@ -2030,6 +2038,7 @@ typedef struct BeMetalV2Api {
     fn_be_v2_eval_logits eval_logits;
     fn_be_v2_decode_batch_v2 decode_batch_v2;
     fn_be_v2_batch_slots batch_slots;
+    fn_be_v2_decode_next_logprobs decode_next_logprobs;
 } BeMetalV2Api;
 
 #define BE_V2_MAX_HANDLES 64u
@@ -2080,6 +2089,8 @@ static int32_t try_bind_v2_dylib_locked(const char *path) {
     g_v2_api.eval_logits = (fn_be_v2_eval_logits)dlsym(h, "be_engine_v2_eval_logits");
     g_v2_api.decode_batch_v2 = (fn_be_v2_decode_batch_v2)dlsym(h, "be_engine_v2_decode_batch_v2");
     g_v2_api.batch_slots = (fn_be_v2_batch_slots)dlsym(h, "be_engine_v2_batch_slots");
+    g_v2_api.decode_next_logprobs =
+        (fn_be_v2_decode_next_logprobs)dlsym(h, "be_engine_v2_decode_next_logprobs");
     return BE_OK;
 }
 
@@ -2515,4 +2526,86 @@ uint32_t be_metal_v2_batch_slots(uint64_t handle) {
     fn_be_v2_batch_slots fn = g_v2_api.batch_slots;
     pthread_mutex_unlock(&g_v2_lock);
     return (eng && fn) ? fn(eng) : 0u;
+}
+
+int32_t be_metal_v2_decode_next_logprobs(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t token_id,
+    const BeSampleParams *params,
+    uint32_t top_logprobs_k,
+    int32_t *out_next_token,
+    float *out_chosen_logprob,
+    BeTopLogprob *out_top_logprobs,
+    uint32_t *out_top_count,
+    be_session_step_out_v2_t *out_stats
+) {
+    if (out_next_token) *out_next_token = -1;
+    if (out_chosen_logprob) *out_chosen_logprob = -1000.0f;
+    if (out_top_count) *out_top_count = 0u;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+
+    if (!out_next_token || token_id < 0 || top_logprobs_k > BE_TOP_LOGPROBS_MAX ||
+        (top_logprobs_k > 0u && !out_top_logprobs)) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+
+    /* Validate ONLY the 8-byte ABI header before reading later fields. */
+    if (params != NULL) {
+        uint32_t hdr_size = 0u;
+        uint32_t hdr_ver = 0u;
+        const uint8_t *raw = (const uint8_t *)params;
+        memcpy(&hdr_size, raw, sizeof(hdr_size));
+        memcpy(&hdr_ver, raw + sizeof(hdr_size), sizeof(hdr_ver));
+        if ((hdr_size != 0u || hdr_ver != 0u) &&
+            (hdr_size != (uint32_t)sizeof(BeSampleParams) || hdr_ver != BLOODENGINE_ABI_VERSION_V2)) {
+            if (out_stats) out_stats->status_code = BE_ERR_ABI_MISMATCH;
+            return BE_ERR_ABI_MISMATCH;
+        }
+    }
+
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_decode_next_logprobs fn = g_v2_api.decode_next_logprobs;
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (!eng) {
+        if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
+        return BE_ERR_INVALID_ARG;
+    }
+    if (!fn) {
+        if (out_stats) out_stats->status_code = BE_ERR_UNSUPPORTED;
+        return BE_ERR_UNSUPPORTED;
+    }
+
+    BeSampleParams local_p;
+    if (params != NULL) {
+        local_p = *params;
+    } else {
+        memset(&local_p, 0, sizeof(local_p));
+        local_p.top_p = 1.0f;
+        local_p.repetition_penalty = 1.0f;
+    }
+    if (local_p.struct_size == 0u && local_p.abi_version == 0u) {
+        local_p.struct_size = (uint32_t)sizeof(BeSampleParams);
+        local_p.abi_version = BLOODENGINE_ABI_VERSION_V2;
+    }
+    if (session_id != 0ULL) {
+        local_p.session_id = session_id;
+    } else if (local_p.session_id == 0ULL) {
+        local_p.session_id = 1ULL;
+    }
+
+    uint64_t t0 = mach_absolute_time();
+    int32_t rc = fn(eng, token_id, &local_p, top_logprobs_k,
+                    out_next_token, out_chosen_logprob, out_top_logprobs, out_top_count);
+    uint64_t t1 = mach_absolute_time();
+    if (out_stats) {
+        out_stats->emitted_count = (rc == BE_OK) ? 1u : 0u;
+        out_stats->status_code = rc;
+        out_stats->ttft_or_step_us = mach_elapsed_us(t0, t1);
+        out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
+    }
+    return rc;
 }

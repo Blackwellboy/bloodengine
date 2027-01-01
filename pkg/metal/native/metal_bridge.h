@@ -1,7 +1,7 @@
 #ifndef BLOODENGINE_METAL_BRIDGE_H
 #define BLOODENGINE_METAL_BRIDGE_H
 
-#include "bloodengine_abi.h"
+#include "../../../native/include/bloodengine_abi.h"
 #include "../../../native/include/bloodengine_engine_abi.h"
 
 #ifdef __cplusplus
@@ -195,6 +195,19 @@ int32_t be_metal_v2_await_step(
     uint64_t ticket,
     be_step_plan_v2_t *out_plan,
     be_step_result_v2_t *out_result
+);
+
+int32_t be_metal_v2_decode_next_logprobs(
+    uint64_t handle,
+    uint64_t session_id,
+    int32_t token_id,
+    const BeSampleParams *params,
+    uint32_t top_logprobs_k,
+    int32_t *out_next_token,
+    float *out_chosen_logprob,
+    BeTopLogprob *out_top_logprobs,
+    uint32_t *out_top_count,
+    be_session_step_out_v2_t *out_stats
 );
 
 #ifdef __cplusplus
