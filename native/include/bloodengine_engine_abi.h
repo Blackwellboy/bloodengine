@@ -16,6 +16,7 @@
 #ifndef BLOODENGINE_ENGINE_ABI_H
 #define BLOODENGINE_ENGINE_ABI_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -26,6 +27,18 @@ extern "C" {
 #endif
 
 #define BLOODENGINE_ABI_V2 2u
+
+/* Mid-prefill / mid-step client disconnect cancellation status (additive to be_status_t). */
+#ifndef BE_ERR_CANCELLED
+#define BE_ERR_CANCELLED (-10)
+#endif
+
+/* Maximum top-logprobs alternatives extracted on GPU per emitted token (OpenAI / 4-Door cap). */
+#define BE_MAX_TOP_LOGPROBS_V2 20u
+
+/* Sampling descriptor flags (be_sampling_desc_v2_t.flags). */
+#define BE_SAMP_FLAG_SEEDED          (1u << 0)
+#define BE_SAMP_FLAG_FORCE_EXACT_T0  (1u << 1)
 
 /* Continuous-batching slot flags (matches pkg/runtime/scheduler.blood) */
 #define BE_SLOT_FLAG_IS_VL          (1u << 0)
@@ -238,6 +251,59 @@ _Static_assert(sizeof(be_runtime_config_v2_t) == 128u, "be_runtime_config_v2_t m
 _Static_assert(sizeof(be_session_step_out_v2_t) == 64u, "be_session_step_out_v2_t must be 64 B");
 #endif
 
+/*
+ * Sparse logit-bias entry and GPU-extracted top-logprob pair (exact 8 B each, zero padding holes).
+ */
+typedef struct be_logit_bias_entry_v2_t {
+    int32_t token_id;
+    float   bias;
+} be_logit_bias_entry_v2_t;
+
+typedef struct be_token_logprob_v2_t {
+    int32_t token_id;
+    float   logprob;
+} be_token_logprob_v2_t;
+
+/* Cooperative prefill / step cancellation callback: return true to abort within 1 chunk. */
+typedef bool (*be_cancel_cb_v2_t)(void *ctx);
+
+/*
+ * Full GPU sampling, generated-only penalties, sparse logit_bias, 32-bit packed FSM bitmask,
+ * exact online logprobs, and cooperative cancellation descriptor (exact 128 B, zero padding holes).
+ */
+typedef struct be_sampling_desc_v2_t {
+    uint32_t abi_version;              /* BLOODENGINE_ABI_V2 (2) */
+    float    temperature;              /* <= 0.0f selects exact greedy argmax */
+    float    top_p;                    /* (0.0f, 1.0f] full-vocab nucleus threshold */
+    uint32_t top_k;                    /* 0 = disabled, 1 = greedy, >1 = exact top-K */
+    float    min_p;                    /* [0.0f, 1.0f] relative probability floor p_i >= min_p * p_max */
+    float    top_a;                    /* >= 0.0f adaptive floor p_i >= top_a * p_max^2 */
+    float    repetition_penalty;       /* 1.0f = disabled; applied strictly ONCE per unique generated token */
+    float    frequency_penalty;        /* subtracted as count * frequency_penalty on generated tokens */
+    float    presence_penalty;         /* subtracted once per unique generated token */
+    uint32_t logit_bias_len;           /* number of be_logit_bias_entry_v2_t entries at logit_bias_ptr */
+    uint32_t fsm_bitmask_words;        /* number of uint32_t words at fsm_bitmask_ptr ((vocab + 31) / 32) */
+    uint32_t gen_history_len;          /* optional explicit generated-only token history length */
+    uint32_t want_logprobs;            /* non-zero writes exact online logprob of sampled token(s) */
+    uint32_t top_logprobs;             /* 0..BE_MAX_TOP_LOGPROBS_V2 (20) sorted top alternatives per token */
+    uint32_t flags;                    /* BE_SAMP_FLAG_* */
+    uint32_t reserved0;
+    uint64_t rng_seed;                 /* full 64-bit deterministic seed (all 64 bits preserved) */
+    uint64_t logit_bias_ptr;           /* const be_logit_bias_entry_v2_t* */
+    uint64_t fsm_bitmask_ptr;          /* const uint32_t* */
+    uint64_t gen_history_ptr;          /* optional const int32_t* (0 = use session generated history) */
+    uint64_t out_sampled_logprobs_ptr; /* float* [emitted_count] */
+    uint64_t out_top_logprobs_ptr;     /* be_token_logprob_v2_t* [emitted_count * top_logprobs] */
+    uint64_t cancel_cb_ptr;            /* optional be_cancel_cb_v2_t */
+    uint64_t cancel_ctx_ptr;           /* void* passed to cancel_cb_ptr */
+} be_sampling_desc_v2_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(be_logit_bias_entry_v2_t) == 8u, "be_logit_bias_entry_v2_t must be 8 B");
+_Static_assert(sizeof(be_token_logprob_v2_t) == 8u, "be_token_logprob_v2_t must be 8 B");
+_Static_assert(sizeof(be_sampling_desc_v2_t) == 128u, "be_sampling_desc_v2_t must be 128 B");
+#endif
+
 /* Query compiled native engine ABI version (must equal BLOODENGINE_ABI_V2). */
 uint32_t be_engine_v2_abi_version(void);
 
@@ -346,6 +412,70 @@ int32_t be_engine_v2_reset_session(
 
 /* Exact macOS `task_vm_info.phys_footprint` (bytes) for unified-memory telemetry. */
 uint64_t be_process_phys_footprint_bytes(void);
+
+/*
+ * Additive Engine ABI v2 Extensions:
+ *   1. GPU sampling, generated-only penalties, sparse logit_bias, packed FSM bitmask, exact Top-20
+ *      online logprobs, and cooperative prefill cancellation (`be_sampling_desc_v2_t`).
+ *   2. Token-verified incremental 4K/row-delta SSD prefix matching & persistence (`restored < prompt_len`).
+ *   3. Multi-slot ragged prefill/decode I/O binding for `be_engine_v2_submit_step` / `await_step` (`B=1..64`).
+ */
+int32_t be_engine_v2_set_session_sampling(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    const be_sampling_desc_v2_t *sampling
+);
+
+int32_t be_engine_v2_prefill_sampled(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    const int32_t *prompt_ids,
+    uint32_t prompt_len,
+    const be_sampling_desc_v2_t *sampling,
+    int32_t *out_first_token,
+    be_session_step_out_v2_t *out_stats
+);
+
+int32_t be_engine_v2_decode_sampled(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    int32_t last_token,
+    const be_sampling_desc_v2_t *sampling,
+    int32_t *out_tokens,
+    uint32_t max_out_tokens,
+    be_session_step_out_v2_t *out_stats
+);
+
+int32_t be_engine_v2_match_and_restore_prefix(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    const int32_t *prompt_ids,
+    uint32_t prompt_len,
+    const char *cache_key_hex,
+    uint32_t *out_restored_tokens,
+    be_session_step_out_v2_t *out_stats
+);
+
+int32_t be_engine_v2_save_prefix_tokens_ssd(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    const int32_t *prompt_ids,
+    uint32_t token_count,
+    const char *cache_key_hex,
+    be_session_step_out_v2_t *out_stats
+);
+
+int32_t be_engine_v2_bind_batch_slot_io(
+    be_engine_v2_t *engine,
+    uint32_t ring_slot,
+    const int32_t *in_tokens_flat,
+    uint32_t total_in_tokens,
+    const be_sampling_desc_v2_t *slot_sampling_descs,
+    uint32_t num_sampling_descs,
+    int32_t *out_tokens_buf,
+    float *out_logprobs_buf,
+    uint32_t max_out_slots
+);
 
 /* ============================================================================
  * Append-Only Optional C ABI v2 Extensions (Backwards-Compatible via dlsym)

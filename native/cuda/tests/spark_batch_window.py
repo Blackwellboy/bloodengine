@@ -6,8 +6,7 @@ from tempfile import TemporaryDirectory
 spark = Path(__file__).resolve().parents[1] / "spark"
 engine = (spark / "spark_engine.cu").read_text()
 kernels = (spark / "spark_kernels.cuh").read_text()
-setup = engine[engine.index("Fp8RaggedBatchDesc bd{};"):engine.index("uint32_t p = seq_lens[b];")]
-slots = engine[engine.index("bd.seq_lens[b] ="):engine.index("/* Single-launch const __grid_constant__ ragged")]
+setup = engine[engine.index("Fp8RaggedBatchDesc bd{};"):engine.index("k_spark_fp8_sdpa_ragged_batch<<<")]
 kernel = kernels[kernels.index("struct Fp8RaggedBatchDesc"):kernels.index("/* Compact TQ4 (FWHT32")]
 source = r'''
 #include <cmath>
@@ -23,7 +22,7 @@ float fp8_e4m3_to_f32(uint8_t x) { return x == 0x38 ? 1.f : 0.f; }
 float warp_reduce_sum(float x) { return x; }
 ''' + kernel + r'''
 int main() {
-    constexpr uint32_t B = 3, HD = 32, max_seq = 4100;
+    constexpr uint32_t B = 3, wb = B, w0 = 0, HD = 32, max_seq = 4100;
     constexpr float attn_scale = 1;
     float q[B * HD]{}, out[B * HD]{};
     std::vector<uint8_t> k(B * max_seq * HD), v(B * max_seq * HD, 0x38);
@@ -41,7 +40,7 @@ int main() {
                 uint32_t window;
             } L{k.data(), v.data(), scales.data(), scales.data(), local, width};
             uint32_t seq_lens[B] = {width, width - 1, width > 1 ? width - 2 : 0};
-''' + setup + 'uint32_t p = seq_lens[b];\n' + slots + r'''
+''' + setup + r'''
             for (unsigned b = 0; b < B; ++b) {
                 blockIdx.y = b;
                 const unsigned len = seq_lens[b] + 1;

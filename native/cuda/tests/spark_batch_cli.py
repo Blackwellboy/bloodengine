@@ -23,6 +23,7 @@ with TemporaryDirectory() as directory:
     # Report each slot's prompt length as its scripted first token. Skip GPU decode.
     host += r'''
 #define be_roce_selftest_cluster(...) BE_ERR_UNAVAILABLE
+#define be_engine_reset_state(...) BE_OK
 #define cudaMemcpyAsync(d,s,n,k,t) memcpy(d,s,n)
 #define forward_causal_internal(e,x,n,p,d,s,last) (*e->d_argmax=(n), true)
 '''

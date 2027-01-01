@@ -18,12 +18,15 @@
 #ifndef BLOODENGINE_SPARK_ENGINE_H
 #define BLOODENGINE_SPARK_ENGINE_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+typedef struct be_sampling_desc_v2_t be_sampling_desc_v2_t;
 
 typedef struct be_engine be_engine_t;
 
@@ -181,6 +184,140 @@ int32_t be_engine_decode_step_greedy(
     uint32_t *out_count,
     uint32_t *out_drafted,
     uint32_t *out_accepted);
+
+/* Cooperative prefill cancellation callback (`return true` aborts prefill within 1 chunk). */
+typedef bool (*be_cancel_cb_t)(void *ctx);
+void be_engine_set_cancel_callback(be_engine_t *eng, be_cancel_cb_t cb, void *ctx);
+
+/* Multi-slot (`B = 1..64`) state management & telemetry queries. */
+uint32_t be_engine_max_batch_slots(const be_engine_t *eng);
+uint64_t be_engine_slot_kv_bytes_for_tokens(const be_engine_t *eng, uint32_t seq_len);
+int32_t  be_engine_reset_slot_state(be_engine_t *eng, uint32_t slot_idx);
+
+/* Slot-aware chunked prefill with exact GPU sampling (`T >= 0`, penalties, bias, FSM, Top-20 logprobs),
+ * cooperative mid-prefill cancellation (`BE_ERR_CANCELLED`), and optional exact `prompt_len - 1`
+ * token-verified 4K/row-delta SSD prefix capture (`auto_save_prefix_m1 != 0`). */
+int32_t be_engine_prefill_sampled_slot(
+    be_engine_t *eng,
+    uint32_t slot_idx,
+    const int32_t *token_ids,
+    uint32_t seq_len,
+    uint32_t start_pos,
+    uint32_t enable_spec,
+    uint32_t auto_save_prefix_m1,
+    const int32_t *full_prompt_ids,
+    uint32_t full_prompt_len,
+    const be_sampling_desc_v2_t *sampling,
+    int32_t *out_first_token,
+    double *out_prefill_ms,
+    uint64_t *out_ssd_write_bytes);
+
+/* Slot-aware single decode step with exact GPU sampling (or Rule-0 SpecDec burst when unconstrained greedy). */
+int32_t be_engine_decode_sampled_slot(
+    be_engine_t *eng,
+    uint32_t slot_idx,
+    int32_t cur_token,
+    uint32_t pos,
+    uint32_t enable_spec,
+    uint32_t max_burst,
+    const be_sampling_desc_v2_t *sampling,
+    const int32_t *fallback_gen_hist,
+    uint32_t fallback_gen_len,
+    int32_t *out_tokens,
+    uint32_t *out_count,
+    uint32_t *out_drafted,
+    uint32_t *out_accepted);
+
+/* Token-verified async/4K-delta prefix match+restore (`*out_restored_tokens < prompt_len` strictly enforced!)
+ * and incremental row-delta save supporting dense, MoE, hybrid (`ShortConv`/`GDN`), frontier runtimes,
+ * and warm DFlash2 circular-ring KV. */
+int32_t be_engine_match_and_restore_prefix_slot(
+    be_engine_t *eng,
+    uint32_t slot_idx,
+    const int32_t *prompt_ids,
+    uint32_t prompt_len,
+    const char *explicit_key_hex,
+    uint32_t *out_restored_tokens,
+    uint64_t *out_ssd_read_bytes,
+    double *out_load_ms);
+
+int32_t be_engine_save_prefix_verified_slot(
+    be_engine_t *eng,
+    uint32_t slot_idx,
+    const int32_t *token_ids,
+    uint32_t seq_len,
+    uint32_t base_hit_seq,
+    const char *explicit_key_hex,
+    uint64_t *out_ssd_write_bytes,
+    double *out_save_ms);
+
+void be_engine_drain_prefix_flusher(be_engine_t *eng);
+void be_engine_set_exact_prefill_parity(be_engine_t *eng, uint32_t enable);
+
+/* Slot-aware raw FP32 next-token logits evaluation (`be_engine_v2_eval_logits`). */
+int32_t be_engine_forward_logits_slot(
+    be_engine_t *eng,
+    uint32_t slot_idx,
+    const int32_t *token_ids,
+    uint32_t seq_len,
+    uint32_t start_pos,
+    float *out_logits_f32,
+    uint32_t vocab_cap,
+    uint32_t *out_vocab_len);
+
+/* Multi-slot ragged prefill-chunk + decode + GPU sampling batch execution (`B = 1..64`)
+ * for `be_engine_v2_submit_step` / `be_engine_v2_await_step` (`0-ULP` `B>1 == B=1` parity). */
+typedef struct be_spark_batch_slot_req_t {
+    uint32_t slot_idx;
+    uint32_t start_pos;
+    uint32_t token_count;
+    uint32_t gen_hist_len;
+    const int32_t *tokens;
+    const int32_t *gen_hist;
+    const be_sampling_desc_v2_t *sampling;
+    uint64_t rng_seed_override;
+    uint32_t use_rng_override;
+    uint32_t reserved0;
+} be_spark_batch_slot_req_t;
+
+int32_t be_engine_step_multi_slot_async(
+    be_engine_t *eng,
+    const be_spark_batch_slot_req_t *reqs,
+    uint32_t num_reqs,
+    void *done_cuda_event,
+    int32_t *out_tokens_pinned,
+    float *out_logprobs_pinned);
+
+/* Live Strata 3-Tier NVMe Expert Pager (`SparkStrataGpuPool`) telemetry (`0 B` UMA RAM tier). */
+typedef struct be_strata_telemetry_v2_t {
+    uint64_t vram_pool_bytes;
+    uint64_t staging_ring_bytes;
+    uint64_t ram_tier_bytes;
+    uint64_t lookups;
+    uint64_t vram_hits;
+    uint64_t prefetch_hits;
+    uint64_t nvme_misses;
+    uint64_t nvme_read_bytes;
+    uint64_t l1_prefetches_enq;
+    uint64_t l2_prefetches_enq;
+    uint64_t prefill_warmed_slots;
+    uint32_t num_vram_slots;
+    uint32_t offload_active;
+    double   read_amp;
+} be_strata_telemetry_v2_t;
+
+int32_t be_engine_get_strata_telemetry(
+    const be_engine_t *eng,
+    be_strata_telemetry_v2_t *out_tel);
+
+/* Pure-C helpers for `spark_engine_abi_v2.cpp` verified prefix pool & async ring pinned DMA events. */
+uint32_t be_engine_has_verified_prefix_pool(const be_engine_t *eng);
+int32_t  be_engine_peek_prefix_key_tokens(be_engine_t *eng, const char *explicit_key_hex, uint32_t *out_saved_tokens);
+int32_t  be_spark_ring_io_alloc(uint32_t max_slots, void **out_start_ev, void **out_done_ev,
+                                int32_t **out_toks_pin, float **out_lps_pin);
+void     be_spark_ring_io_free(void *start_ev, void *done_ev, int32_t *toks_pin, float *lps_pin);
+int32_t  be_spark_ring_event_sync(void *start_ev, void *done_ev, double *out_elapsed_us);
+int32_t  be_spark_record_stream_event(be_engine_t *eng, void *ev);
 
 #ifdef __cplusplus
 }
