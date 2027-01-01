@@ -10271,12 +10271,14 @@ static bool spark_copy_state_tail(
             const size_t ssm_b  = static_cast<size_t>(rt->H_loc) * kKdaHeadDim * kKdaHeadDim * sizeof(float);
             const size_t stg_b  = static_cast<size_t>(kCsaBlockSize) * kCsaIdxDim * sizeof(float);
             const uint32_t blks = (seq_len + kCsaBlockSize - 1u) / kCsaBlockSize;
+            if (restore) rt->second_bank = false;
             for (auto& L : rt->layers) {
                 if (!L.is_mla) {
                     if (L.d_q_conv_st && !xfer_dev(L.d_q_conv_st, conv_b, true, false)) return false;
                     if (L.d_k_conv_st && !xfer_dev(L.d_k_conv_st, conv_b, true, false)) return false;
                     if (L.d_v_conv_st && !xfer_dev(L.d_v_conv_st, conv_b, true, false)) return false;
-                    if (L.d_ssm_st    && !xfer_dev(L.d_ssm_st,    ssm_b,  true, false)) return false;
+                    float* ssm = rt->second_bank ? L.d_ssm_snap : L.d_ssm_st;
+                    if (ssm && !xfer_dev(ssm, ssm_b, true, false)) return false;
                 } else {
                     if (rt->use_bf16_kv && L.d_c_kv_bf16 && !xfer_dev(L.d_c_kv_bf16, static_cast<size_t>(seq_len) * 512ULL * 2ULL, false, true)) return false;
                     if (!rt->use_bf16_kv && L.d_c_kv_fp8 && !xfer_dev(L.d_c_kv_fp8, static_cast<size_t>(seq_len) * 512ULL, false, false)) return false;

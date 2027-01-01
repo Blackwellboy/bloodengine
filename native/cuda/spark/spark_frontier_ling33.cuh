@@ -1905,7 +1905,7 @@ struct Ling33Runtime {
         float* d_q_conv_snap = nullptr; /* [kStepSnapMax, 3, dim_loc] non-owning view into d_step_snap */
         float* d_k_conv_snap = nullptr;
         float* d_v_conv_snap = nullptr;
-        float* d_ssm_snap    = nullptr; /* [kStepSnapMax, H_loc, 128, 128] */
+        float* d_ssm_snap    = nullptr; /* per-step states or one alternate bank followed by replay inputs */
 
         /* CSA-MLA Weights, Indexer & Latent KV Cache (9 layers) */
         BeMatrix mla_q_a_proj, mla_q_b_proj, mla_kv_a_proj, mla_g_proj, mla_dense;
@@ -2214,13 +2214,20 @@ struct Ling33Runtime {
     uint32_t step_snap_M        = 0u;
     int32_t  step_snap_ids[17]{};
 
-    /* Keyed by [M][lg][snap]: lg in {0=none, 1=last_row_argmax, 2=all_rows_argmax}, snap in {0,1} */
-    cudaGraph_t     bb_graphs[kL33MaxGraphM + 1u][3][2]{};
-    cudaGraphExec_t bb_execs[kL33MaxGraphM + 1u][3][2]{};
-    uint64_t        bb_graph_launches[kL33MaxGraphM + 1u][3][2]{};
-    const int32_t*  bb_graph_ids_ptr[kL33MaxGraphM + 1u][3][2]{};
-    uint32_t        bb_graph_hits[kL33MaxGraphM + 1u][3][2]{};
-    bool            bb_graph_ready[kL33MaxGraphM + 1u][3][2]{};
+    bool state_banks = false;
+    bool second_bank = false;
+    bool banks_checked = false;
+    bool skip_draft = false;
+
+    // Graphs capture both the input and output addresses. Keep plain and verify
+    // graphs separate for each possible input bank.
+    static constexpr int kStateVariants = 4;
+    cudaGraph_t     bb_graphs[kL33MaxGraphM + 1u][3][kStateVariants]{};
+    cudaGraphExec_t bb_execs[kL33MaxGraphM + 1u][3][kStateVariants]{};
+    uint64_t        bb_graph_launches[kL33MaxGraphM + 1u][3][kStateVariants]{};
+    const int32_t*  bb_graph_ids_ptr[kL33MaxGraphM + 1u][3][kStateVariants]{};
+    uint32_t        bb_graph_hits[kL33MaxGraphM + 1u][3][kStateVariants]{};
+    bool            bb_graph_ready[kL33MaxGraphM + 1u][3][kStateVariants]{};
 
     cudaGraph_t     dsp_graphs[kDspMaxGraphK + 1u]{};
     cudaGraphExec_t dsp_execs[kDspMaxGraphK + 1u]{};
@@ -2238,7 +2245,7 @@ struct Ling33Runtime {
     void destroy_bb_graphs() {
         for (uint32_t m = 0u; m <= kL33MaxGraphM; ++m) {
             for (int lg = 0; lg < 3; ++lg) {
-                for (int sn = 0; sn < 2; ++sn) {
+                for (int sn = 0; sn < kStateVariants; ++sn) {
                     if (bb_execs[m][lg][sn])  { cudaGraphExecDestroy(bb_execs[m][lg][sn]); bb_execs[m][lg][sn] = nullptr; }
                     if (bb_graphs[m][lg][sn]) { cudaGraphDestroy(bb_graphs[m][lg][sn]);    bb_graphs[m][lg][sn] = nullptr; }
                     bb_graph_launches[m][lg][sn] = 0u;
@@ -2261,12 +2268,18 @@ struct Ling33Runtime {
         }
     }
 
+    static bool want_state_banks() {
+        const char* env = std::getenv("BE_L33_STATE_BANKS");
+        return env && std::atoi(env) == 1;
+    }
+
     bool ensure_step_snap() {
         using namespace bloodengine::spark::ling33;
         using namespace bloodengine::spark::ling33_rt;
         if (d_step_snap != nullptr) return true;
         if (step_snap_tried) return false;
         step_snap_tried = true;
+        state_banks = want_state_banks();
         const char* env = std::getenv("BE_DSPARK_STEP_SNAP");
         if (env && std::atoi(env) == 0) return false;
 
@@ -2274,12 +2287,17 @@ struct Ling33Runtime {
         const size_t ssm_b  = static_cast<size_t>(H_loc) * kKdaHeadDim * kKdaHeadDim * sizeof(float);
         const size_t stg_b  = static_cast<size_t>(kCsaBlockSize) * kCsaIdxDim * sizeof(float);
         auto align256 = [](size_t x) { return (x + 255ULL) & ~255ULL; };
+        auto state_bytes = [&](uint32_t cap) {
+            // Reserve all 16 padded rows, even for a short check.
+            const size_t inputs = (4ULL * dim_loc + H_loc) * kL33MaxGraphM * sizeof(float);
+            return align256(state_banks ? ssm_b + inputs : cap * ssm_b);
+        };
         auto calc_need = [&](uint32_t cap) -> size_t {
             size_t tot = 0u;
             for (const auto& L : layers) {
                 if (!L.is_mla) {
                     tot += align256(static_cast<size_t>(cap) * conv_b) * 3ULL;
-                    tot += align256(static_cast<size_t>(cap) * ssm_b);
+                    tot += state_bytes(cap);
                 } else if (L.has_indexer) {
                     tot += align256(static_cast<size_t>(cap) * stg_b) * 2ULL;
                 }
@@ -2298,8 +2316,8 @@ struct Ling33Runtime {
                     break;
                 }
             }
-            if (chosen_cap == 0u) {
-                const size_t need1 = calc_need(1u);
+            if (chosen_cap == 0u || (state_banks && chosen_cap < kStepSnapMax)) {
+                const size_t need1 = calc_need(state_banks ? kStepSnapMax : 1u);
                 fprintf(stderr, "[spark_ling33] skipping per-step KDA snap (need >= %.2f GiB, avail %.2f GiB)\n",
                         static_cast<double>(need1) / (1024.0 * 1024.0 * 1024.0),
                         static_cast<double>(avail) / (1024.0 * 1024.0 * 1024.0));
@@ -2307,7 +2325,8 @@ struct Ling33Runtime {
             }
         }
         const size_t need = calc_need(chosen_cap);
-        if (cudaMalloc(&d_step_snap, need) != cudaSuccess) {
+        if (cudaMalloc(&d_step_snap, need) != cudaSuccess || !d_step_snap) {
+            if (state_banks) (void)cudaGetLastError();
             d_step_snap = nullptr;
             step_snap_cap = 0u;
             return false;
@@ -2318,7 +2337,7 @@ struct Ling33Runtime {
         for (auto& L : layers) {
             if (!L.is_mla) {
                 const size_t cb = align256(static_cast<size_t>(chosen_cap) * conv_b);
-                const size_t sb = align256(static_cast<size_t>(chosen_cap) * ssm_b);
+                const size_t sb = state_bytes(chosen_cap);
                 L.d_q_conv_snap = reinterpret_cast<float*>(d_step_snap + off); off += cb;
                 L.d_k_conv_snap = reinterpret_cast<float*>(d_step_snap + off); off += cb;
                 L.d_v_conv_snap = reinterpret_cast<float*>(d_step_snap + off); off += cb;
@@ -2332,25 +2351,71 @@ struct Ling33Runtime {
         return true;
     }
 
+    // Decide once, before proposing anything. Even a peer with the switch off
+    // participates so a differing setting or allocation failure cannot split TP.
+    bool check_banks(be_engine* e) {
+        if (banks_checked) return !skip_draft;
+        const bool requested = want_state_banks();
+        bool ready = !requested || (ensure_step_snap() && state_banks);
+        if (tp_ws > 1u && e->roce) {
+            const uint64_t vote[8] = {requested, ready};
+            int agree = 0;
+            if (!check_roce_rc(e, be_roce_agree_ctrl_64b(e->roce, vote, &agree), "l33_banks")) return false;
+            ready = ready && agree;
+        }
+        banks_checked = true;
+        if (!ready) {
+            if (d_step_snap) cudaFree(d_step_snap);
+            d_step_snap = nullptr;
+            step_snap_bytes = step_snap_cap = 0u;
+            state_banks = false;
+            skip_draft = true;
+            fprintf(stderr, "[spark_ling33] state banks unavailable or ranks disagree, using plain decode\n");
+        } else if (state_banks) {
+            fprintf(stderr, "[spark_ling33] two KDA banks, %zu bytes of rollback storage\n", step_snap_bytes);
+        }
+        return ready;
+    }
+
+    struct ReplayInputs { float *q, *k, *v, *f, *b; };
+
+    ReplayInputs replay_inputs(const Layer& L) const {
+        float* p = L.d_ssm_snap + static_cast<size_t>(dim_loc) * bloodengine::spark::ling33::kKdaHeadDim;
+        const size_t n = static_cast<size_t>(dim_loc) * kL33MaxGraphM;
+        return {p, p + n, p + 2*n, p + 3*n, p + 4*n};
+    }
+
     bool apply_step_snap(be_engine* e, uint32_t step_idx) {
         using namespace bloodengine::spark::ling33;
         if (!e || !d_step_snap || step_idx >= step_snap_cap) return false;
+        bool ok = true;
         const size_t conv_el = 3ULL * dim_loc;
         const size_t ssm_el  = static_cast<size_t>(H_loc) * kKdaHeadDim * kKdaHeadDim;
         const size_t stg_el  = static_cast<size_t>(kCsaBlockSize) * kCsaIdxDim;
-        bool ok = true;
         for (auto& L : layers) {
             if (!L.is_mla) {
                 ok &= cudaMemcpyAsync(L.d_q_conv_st, L.d_q_conv_snap + static_cast<size_t>(step_idx) * conv_el, conv_el * sizeof(float), cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess;
                 ok &= cudaMemcpyAsync(L.d_k_conv_st, L.d_k_conv_snap + static_cast<size_t>(step_idx) * conv_el, conv_el * sizeof(float), cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess;
                 ok &= cudaMemcpyAsync(L.d_v_conv_st, L.d_v_conv_snap + static_cast<size_t>(step_idx) * conv_el, conv_el * sizeof(float), cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess;
-                ok &= cudaMemcpyAsync(L.d_ssm_st,    L.d_ssm_snap    + static_cast<size_t>(step_idx) * ssm_el,  ssm_el  * sizeof(float), cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess;
+                if (state_banks) {
+                    // Verify already switched banks. Rebuild the kept prefix from
+                    // its original state, without replaying any weight projections.
+                    const auto x = replay_inputs(L);
+                    k_l33_kda_decode_vsplit<<<dim3(4u, H_loc), 128, 0, e->stream>>>(
+                        x.q, x.k, x.v, x.f, x.b, L.d_a_log, L.d_dt_bias,
+                        second_bank ? L.d_ssm_st : L.d_ssm_snap, nullptr,
+                        step_idx + 1u, H_loc, kda_lower_bound, second_bank ? L.d_ssm_snap : L.d_ssm_st);
+                    e->cur_launches++;
+                } else {
+                    ok &= cudaMemcpyAsync(L.d_ssm_st, L.d_ssm_snap + static_cast<size_t>(step_idx) * ssm_el,
+                                          ssm_el * sizeof(float), cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess;
+                }
             } else if (L.has_indexer) {
                 ok &= cudaMemcpyAsync(L.d_csa_k_stage,  L.d_csa_k_snap  + static_cast<size_t>(step_idx) * stg_el, stg_el * sizeof(float), cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess;
                 ok &= cudaMemcpyAsync(L.d_csa_kg_stage, L.d_csa_kg_snap + static_cast<size_t>(step_idx) * stg_el, stg_el * sizeof(float), cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess;
             }
         }
-        return ok;
+        return ok && (!state_banks || cudaGetLastError() == cudaSuccess);
     }
 
     void destroy_dsp_graphs() {
@@ -4242,6 +4307,15 @@ struct Ling33Runtime {
 
             if (!L.is_mla) {
                 /* ---- KDA Block (6-Projection Fused PDL Megakernel across ALL Codecs!) ---- */
+                const bool bank_verify = record_step_snap && state_banks;
+                if (bank_verify) {
+                    // Project straight into this layer's rows. Convolution updates
+                    // Q/K/V in place, so a miss reuses exactly the verified inputs.
+                    const auto x = replay_inputs(L);
+                    d_kda_q = x.q; d_kda_k = x.k; d_kda_v = x.v;
+                    d_kda_f = x.f; d_kda_b = x.b;
+                }
+                float* state = second_bank ? L.d_ssm_snap : L.d_ssm_st;
                 e->prof_mark(be_engine::PB_QKV);
                 const bool has_fa = (L.kda_f_a_proj.kind != MAT_NONE);
                 const bool has_ga = (L.kda_g_a_proj.kind != MAT_NONE);
@@ -4534,9 +4608,10 @@ struct Ling33Runtime {
                 if (M <= 16u) {
                     launch_l33_kda_decode_vsplit(
                         d_kda_q, d_kda_k, d_kda_v, d_kda_f, d_kda_b,
-                        L.d_a_log, L.d_dt_bias, L.d_ssm_st, d_kda_y,
-                        M, H_loc, kda_lower_bound, nullptr,
-                        do_snap ? L.d_ssm_snap : nullptr,
+                        L.d_a_log, L.d_dt_bias, state, d_kda_y,
+                        M, H_loc, kda_lower_bound,
+                        bank_verify ? (second_bank ? L.d_ssm_st : L.d_ssm_snap) : nullptr,
+                        do_snap && !bank_verify ? L.d_ssm_snap : nullptr,
                         e->stream, true);
                     e->cur_launches++;
                 } else if (!graph_mode && ensure_kda_tc_ws()) {
@@ -4551,13 +4626,13 @@ struct Ling33Runtime {
                             L.d_a_log, L.d_dt_bias, sb,
                             ts0, st_T, n_chks, H_loc, kda_lower_bound);
                         k_l33_kda_tc_scan<<<dim3(4u, H_loc), 128, 0, e->stream>>>(
-                            sb, L.d_ssm_st, d_kda_y, ts0, st_T, n_chks, H_loc);
+                            sb, state, d_kda_y, ts0, st_T, n_chks, H_loc);
                         e->cur_launches += 2u;
                     }
                 } else {
                     k_l33_kda_chunked_wy16<<<dim3(4u, H_loc), 128, 0, e->stream>>>(
                         d_kda_q, d_kda_k, d_kda_v, d_kda_f, d_kda_b,
-                        L.d_a_log, L.d_dt_bias, L.d_ssm_st, d_kda_y,
+                        L.d_a_log, L.d_dt_bias, state, d_kda_y,
                         M, H_loc, kda_lower_bound, nullptr);
                     e->cur_launches++;
                 }
@@ -5090,9 +5165,8 @@ struct Ling33Runtime {
         if (!e || !loaded || !d_ids || M == 0u) return false;
         ensure_l33_cert_head(e);
 
-        /* Zero-Replay Fast Path: if spark_engine.cu just called restore_recurrent_state() + replay(acc+1)
-         * on a prefix of the verify block we ALREADY snapshotted per-step, apply step (acc) in 1.1ms
-         * instead of re-running all 72 layers (105ms)! Bitwise 0-ULP identical to full replay! */
+        // A miss reuses the verified taps, convolution rings and partial index block.
+        // Completed index blocks after the accepted boundary are overwritten before use.
         if (!compute_logits && !all_rows_argmax && d_start_pos == nullptr && step_snap_restored && step_snap_valid &&
             d_step_snap != nullptr && h_ids != nullptr &&
             start_pos == step_snap_pos && M >= 1u && M < step_snap_M) {
@@ -5114,6 +5188,7 @@ struct Ling33Runtime {
                                M <= step_snap_cap + 1u && d_step_snap != nullptr);
         auto finish_snap = [&](bool ok) {
             if (ok && rec_snap && step_snap_armed && h_ids != nullptr) {
+                if (state_banks) second_bank = !second_bank;
                 step_snap_pos = start_pos;
                 step_snap_M   = M;
                 for (uint32_t i = 0u; i < M; ++i) step_snap_ids[i] = h_ids[i];
@@ -5136,7 +5211,7 @@ struct Ling33Runtime {
 
         if (graph_allowed) {
             const int lg   = all_rows_argmax ? 2 : (compute_logits ? 1 : 0);
-            const int snap = rec_snap ? 1 : 0;
+            const int snap = (second_bank ? 2 : 0) + (rec_snap ? 1 : 0);
             constexpr uint32_t min_hits = 1u;
             if (bb_graph_ready[M][lg][snap] && bb_graph_ids_ptr[M][lg][snap] != d_ids) {
                 cudaGraphExecDestroy(bb_execs[M][lg][snap]); bb_execs[M][lg][snap] = nullptr;
@@ -5179,7 +5254,7 @@ struct Ling33Runtime {
                 }
                 e->cur_launches = l0;
                 if (bb_graph_ready[M][lg][snap]) {
-                    cudaGraphLaunch(bb_execs[M][lg][snap], e->stream);
+                    if (cudaGraphLaunch(bb_execs[M][lg][snap], e->stream) != cudaSuccess) return finish_snap(false);
                     e->cur_launches += bb_graph_launches[M][lg][snap];
                     if (dspark_loaded) last_tap_M = M;
                     l33_invalidate_fp8_x(e);
@@ -5189,7 +5264,7 @@ struct Ling33Runtime {
             }
             h_l33_pin[0] = static_cast<int32_t>(start_pos);
             cudaMemcpyAsync(d_graph_pos, h_l33_pin, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-            cudaGraphLaunch(bb_execs[M][lg][snap], e->stream);
+            if (cudaGraphLaunch(bb_execs[M][lg][snap], e->stream) != cudaSuccess) return finish_snap(false);
             e->cur_launches += bb_graph_launches[M][lg][snap];
             if (dspark_loaded) last_tap_M = M;
             l33_invalidate_fp8_x(e);
@@ -5748,6 +5823,7 @@ struct Ling33Runtime {
         out_draft.clear();
         if (!e || !dspark_loaded || K == 0u || dsp_block_size < 2u) return false;
 
+        if (!check_banks(e)) return false;
         const uint32_t eff_K  = std::min<uint32_t>(K, AdaptiveCtrl::kMaxLadder);
         const uint32_t kv_len = std::min(pos, dsp_kv_len);
         out_draft.reserve(eff_K);
@@ -5819,8 +5895,7 @@ struct Ling33Runtime {
         const bool have_snap = ensure_step_snap();
         step_snap_armed    = have_snap && (verify_W == 0u || verify_W <= step_snap_cap + 1u);
         if (step_snap_armed) {
-            /* Zero-Replay Per-Step Snapshot active: skip 270 MiB pre-verify D2D copy!
-             * (d_step_snap[0..W-2] records exact post-step states during verify; fallback d_rec_snap not needed!) */
+            // Both snapshot modes preserve the pre-verify state needed on a miss.
             return true;
         }
         const size_t conv_b = 3ULL * dim_loc * sizeof(float);
@@ -5880,6 +5955,7 @@ struct Ling33Runtime {
     void reset_state(be_engine* e) {
         using namespace bloodengine::spark::ling33;
         if (!e || !loaded) return;
+        second_bank = false;
         const size_t conv_b = 3ULL * dim_loc * sizeof(float);
         const size_t ssm_b  = static_cast<size_t>(H_loc) * kKdaHeadDim * kKdaHeadDim * sizeof(float);
         const size_t stg_b  = static_cast<size_t>(kCsaBlockSize) * kCsaIdxDim * sizeof(float);
@@ -5921,7 +5997,9 @@ struct Ling33Runtime {
         if (d_strata_ptrs_ep) { cudaFree(d_strata_ptrs_ep);     d_strata_ptrs_ep = nullptr; }
         strata_ep_ptrs_cap = 0u;
         cert_head_checked  = false;
-        if (d_step_snap) { cudaFree(d_step_snap); d_step_snap = nullptr; step_snap_bytes = 0u; step_snap_cap = 0u; step_snap_tried = false; }
+        state_banks = second_bank = banks_checked = skip_draft = false;
+        step_snap_tried = false;
+        if (d_step_snap) { cudaFree(d_step_snap); d_step_snap = nullptr; step_snap_bytes = 0u; step_snap_cap = 0u; }
         step_snap_armed = step_snap_valid = step_snap_restored = false;
         if (d_graph_pos) { cudaFree(d_graph_pos); d_graph_pos = nullptr; }
         if (h_l33_pin)   { cudaFreeHost(h_l33_pin); h_l33_pin = nullptr; }
