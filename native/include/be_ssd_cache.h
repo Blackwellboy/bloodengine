@@ -122,6 +122,9 @@ typedef struct be_ssd_cache {
     uint32_t uq_head;
     uint32_t uq_tail;
     uint32_t uq_cnt;
+    /* Optional pre-read coherence hook (e.g. async prefix flusher drain before external stats/free) */
+    void (*pre_read_drain)(void *ctx);
+    void *pre_read_ctx;
 } be_ssd_cache_t;
 
 typedef struct be_ssd_entry_hdr {
@@ -689,6 +692,13 @@ static inline int be_ssd_cache_init(
 
 static inline void be_ssd_cache_free(be_ssd_cache_t *c) {
     if (!c) return;
+    if (c->pre_read_drain) {
+        void (*drain_fn)(void *) = c->pre_read_drain;
+        void *drain_ctx = c->pre_read_ctx;
+        c->pre_read_drain = NULL;
+        c->pre_read_ctx = NULL;
+        drain_fn(drain_ctx);
+    }
     if (c->bg_started) {
         pthread_mutex_lock(&c->mu);
         c->bg_stop = 1;
@@ -1158,7 +1168,7 @@ static inline int be_ssd_cache_get(
         c, key_hash, 0ULL, 0ULL, 0ULL, 0u, out_payload, max_payload_bytes, out_bytes, out_token_count);
 }
 
-static inline void be_ssd_cache_get_stats(const be_ssd_cache_t *c, be_ssd_cache_stats_t *st) {
+static inline void be_ssd_cache_get_stats_nodrain(const be_ssd_cache_t *c, be_ssd_cache_stats_t *st) {
     if (!c || !st) return;
     st->budget_bytes = c->budget_bytes;
     st->low_watermark_bytes = c->low_watermark_bytes;
@@ -1172,6 +1182,12 @@ static inline void be_ssd_cache_get_stats(const be_ssd_cache_t *c, be_ssd_cache_
     st->checksum_rejects = c->checksum_rejects;
     st->block_hits = c->block_hits;
     st->block_writes = c->block_writes;
+}
+
+static inline void be_ssd_cache_get_stats(const be_ssd_cache_t *c, be_ssd_cache_stats_t *st) {
+    if (!c || !st) return;
+    if (c->pre_read_drain) c->pre_read_drain(c->pre_read_ctx);
+    be_ssd_cache_get_stats_nodrain(c, st);
 }
 
 #ifdef __cplusplus
