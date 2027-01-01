@@ -10147,10 +10147,11 @@ static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len) {
             if (nd.kind == bloodengine::spark::mistral5_rt::M5_NODE_LINEAR_ATTN) {
                 const uint32_t km1 = (nd.lin_conv_k > 1u) ? (nd.lin_conv_k - 1u) : 1u;
                 const size_t q_cb = static_cast<size_t>(nd.lin_hk_loc) * nd.lin_dk * km1 * sizeof(float);
-                const size_t v_cb = static_cast<size_t>(nd.lin_hv_loc) * nd.lin_dv * km1 * sizeof(float);
+                const size_t k_cb = q_cb * nd.lin_num_householder;
+                const size_t v_cb = static_cast<size_t>(nd.lin_hv_loc) * nd.lin_num_householder * nd.lin_dv * km1 * sizeof(float);
                 const size_t sb   = static_cast<size_t>(nd.lin_hv_loc) * nd.lin_dk * nd.lin_dv * sizeof(float);
                 if (nd.d_q_conv_st) total += q_cb;
-                if (nd.d_k_conv_st) total += q_cb;
+                if (nd.d_k_conv_st) total += k_cb;
                 if (nd.d_v_conv_st) total += v_cb;
                 if (nd.d_ssm_st)    total += sb;
             } else if (nd.kind == bloodengine::spark::mistral5_rt::M5_NODE_SPARSE_ATTN) {
@@ -10421,10 +10422,11 @@ static bool spark_copy_state_tail(
                 if (nd.kind == bloodengine::spark::mistral5_rt::M5_NODE_LINEAR_ATTN) {
                     const uint32_t km1 = (nd.lin_conv_k > 1u) ? (nd.lin_conv_k - 1u) : 1u;
                     const size_t q_cb = static_cast<size_t>(nd.lin_hk_loc) * nd.lin_dk * km1 * sizeof(float);
-                    const size_t v_cb = static_cast<size_t>(nd.lin_hv_loc) * nd.lin_dv * km1 * sizeof(float);
+                    const size_t k_cb = q_cb * nd.lin_num_householder;
+                    const size_t v_cb = static_cast<size_t>(nd.lin_hv_loc) * nd.lin_num_householder * nd.lin_dv * km1 * sizeof(float);
                     const size_t sb   = static_cast<size_t>(nd.lin_hv_loc) * nd.lin_dk * nd.lin_dv * sizeof(float);
                     if (nd.d_q_conv_st && !xfer_dev(nd.d_q_conv_st, q_cb, true, false)) return false;
-                    if (nd.d_k_conv_st && !xfer_dev(nd.d_k_conv_st, q_cb, true, false)) return false;
+                    if (nd.d_k_conv_st && !xfer_dev(nd.d_k_conv_st, k_cb, true, false)) return false;
                     if (nd.d_v_conv_st && !xfer_dev(nd.d_v_conv_st, v_cb, true, false)) return false;
                     if (nd.d_ssm_st    && !xfer_dev(nd.d_ssm_st,    sb,   true, false)) return false;
                 } else if (nd.kind == bloodengine::spark::mistral5_rt::M5_NODE_SPARSE_ATTN) {
