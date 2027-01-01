@@ -131,6 +131,8 @@ struct Ling33Runtime {
     template <class... A> void reset_state(A&&...) {}
     void free_gpu() {}
     bool has_native_spec() const { return false; }
+    template <class... A> uint32_t choose_spec_depth(A&&...) { return 0u; }
+    template <class... A> void observe_spec(A&&...) {}
     template <class... A> bool dspark_propose(A&&...) { return false; }
     template <class... A> void dspark_commit_taps(A&&...) {}
     template <class... A> void save_recurrent_state(A&&...) {}
@@ -161,6 +163,8 @@ struct Kimi31Runtime {
     template <class... A> void reset_state(A&&...) {}
     void free_gpu() {}
     bool has_native_spec() const { return false; }
+    template <class... A> uint32_t choose_spec_depth(A&&...) { return 0u; }
+    template <class... A> void observe_spec(A&&...) {}
     template <class... A> bool dflash_propose(A&&...) { return false; }
     template <class... A> void dflash_commit_taps(A&&...) {}
     template <class... A> void save_recurrent_state(A&&...) {}
