@@ -3560,7 +3560,7 @@ struct Kimi31Runtime {
                     d_exl3_moe_x + static_cast<size_t>(m0) * K_in,
                     nullptr, nullptr, d_exl3_moe_y, moe_sc,
                     mc, moe_num_experts, 1u, ROUTE_SIGMOID_BIAS_TOPK, 1u, 1u, 1.0f,
-                    ACT_SWIGLU, 0.0f, ep_start, ep_end, /*pre_routed=*/true, use_pdl, e->stream);
+                    ACT_SITU, Moe3DSitu{situ_beta, situ_linear_beta}, ep_start, ep_end, /*pre_routed=*/true, use_pdl, e->stream);
                 k31_pdl_launch(e->stream, dim3(hb, mc), dim3(256u), use_pdl,
                                k_k31rt_scatter_add_weighted_f32,
                                d_exl3_moe_y, d_exl3_moe_toks + off + m0, d_exl3_moe_wts + off + m0, d_exp_out, mc, H_out);
@@ -5506,7 +5506,7 @@ struct Kimi31Runtime {
                                 exp_in, nullptr, nullptr, exp_out, moe_sc,
                                 M, moe_num_experts, moe_top_k,
                                 ROUTE_SIGMOID_BIAS_TOPK, 1u, 1u, moe_route_scale,
-                                ACT_SWIGLU, 0.0f, ep_start, ep_end, /*pre_routed=*/true,
+                                ACT_SITU, Moe3DSitu{situ_beta, situ_linear_beta}, ep_start, ep_end, /*pre_routed=*/true,
                                 /*enable_pdl=*/frontier_pdl_enabled(), e->stream);
                             e->cur_launches += (M >= 2u) ? 7u : 5u;
                         } else {
@@ -5520,7 +5520,7 @@ struct Kimi31Runtime {
                             moe_sc, moe_cap_rg, moe_cap_ru, moe_cap_act, moe_cap_ar, moe_cap_ut, moe_cap_ids,
                             M, moe_num_experts, moe_top_k,
                             ROUTE_SIGMOID_BIAS_TOPK, 1u, 1u, moe_route_scale,
-                            ACT_SWIGLU, 0.0f, ep_start, ep_end);
+                            ACT_SITU, Moe3DSitu{situ_beta, situ_linear_beta}, ep_start, ep_end);
                     }
                 } else {
                     /* MOE_BF16 with exact SiTU-GLU */

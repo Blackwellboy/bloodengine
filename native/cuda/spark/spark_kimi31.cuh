@@ -48,6 +48,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include "spark_kimi31_situ.cuh"
 #include <math_constants.h>
 
 #include <math.h>
@@ -296,12 +297,6 @@ static __device__ __forceinline__ float k31_block_sum_256(float v) {
     return s;
 }
 
-static __device__ __forceinline__ float k31_sigmoid_f32(float x) {
-    if (x >= 0.0f) return 1.0f / (1.0f + expf(-x));
-    const float e = expf(x);
-    return e / (1.0f + e);
-}
-
 static __device__ __forceinline__ float k31_silu_f32(float x) {
     return x * k31_sigmoid_f32(x);
 }
@@ -309,14 +304,6 @@ static __device__ __forceinline__ float k31_silu_f32(float x) {
 static __device__ __forceinline__ float k31_softplus_f32(float x) {
     if (x > 20.0f) return x;
     return (x > 0.0f) ? (x + log1pf(expf(-x))) : log1pf(expf(x));
-}
-
-static __device__ __forceinline__ float k31_situ_f32(
-    float g, float u, float beta, float inv_beta, float lin_beta, float inv_lin_beta)
-{
-    const float sg = beta * tanhf(g * inv_beta) * k31_sigmoid_f32(g);
-    const float su = (lin_beta > 0.0f) ? (lin_beta * tanhf(u * inv_lin_beta)) : u;
-    return sg * su;
 }
 
 static __device__ __forceinline__ void k31_rope_sincosf(double ang, float* sp, float* cp) {
