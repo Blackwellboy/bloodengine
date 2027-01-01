@@ -9190,6 +9190,14 @@ kernel void be_m5_nax_bf16_coop(
                 }
             }
 
+            /* OLMo 2 and 3 only norm the results of attention and MLP. Without this check the norm kernel reads an empty slot. */
+            const std::string first_ly = mpref + "layers.0.";
+            if (hc_count == 0u && ts.count(first_ly + "post_feedforward_layernorm.weight") && !ts.count(first_ly + "input_layernorm.weight") &&
+                !ts.count(first_ly + "operator_norm.weight")) {
+                fprintf(stderr, "Unsupported layer layout: %s has no norm before attention\n", mt.c_str());
+                return 1;
+            }
+
             id<MTLBuffer> shared_rope_inv = nil;
             if (!custom_inv.empty()) {
                 shared_rope_inv = [dev newBufferWithBytes:custom_inv.data() length:custom_inv.size() * 4 options:MTLResourceStorageModeShared];
