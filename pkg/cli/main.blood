@@ -1735,11 +1735,743 @@ priv fn dispatch_metal_v2_serve_cmd(
     }
 }
 
+priv fn path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return false
+    }
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.kind == .File || st.kind == .Symlink,
+        .Err(_) => false,
+    }
+}
+
+/// Auto-discover a native media runner binary:
+/// 1) explicit path if non-empty and exists on disk,
+/// 2) candidate binary names across `./build`, `./native/metal/build`, `./native/cuda/build`, `/usr/local/bin`,
+/// 3) `""` when no binary is found (causing graceful `.Unavailable` fallback).
+pub fn resolve_media_bin(explicit: str, candidates: [str]) -> str needs { std.sys.Fs } {
+    let exp = explicit.trim()
+    if exp == "off" || exp == "none" {
+        return ""
+    }
+    if !exp.is_empty() && path_is_file(exp) {
+        return exp.clone()
+    }
+    let search_dirs: [str] = [
+        "./build",
+        "./native/metal/build",
+        "./native/cuda/build",
+        "/usr/local/bin",
+    ]
+    for name in candidates {
+        for dir in search_dirs {
+            let cand = std.path.join(dir, name)
+            if path_is_file(cand) {
+                return cand
+            }
+        }
+    }
+    ""
+}
+
+/// Resolved paths to optional native media runner executables discovered at server startup.
+pub struct ResolvedMediaRunners {
+    pub diffusion: str,
+    pub audio: str,
+    pub tts: str,
+    pub decision: str,
+}
+
+/// Resolve all four native media runner binaries (diffusion, audio/STT, TTS, decision) across macOS Metal & CUDA builds.
+pub fn resolve_all_media_runners(cfg: CliRunConfig) -> ResolvedMediaRunners needs { std.sys.Fs } {
+    ResolvedMediaRunners {
+        diffusion: resolve_media_bin(cfg.diffusion_bin, ["be_metal_diffusion", "be_spark_diffusion", "be_diffusion_cli"]),
+        audio: resolve_media_bin(cfg.audio_bin, ["be_metal_audio", "be_spark_audio", "be_audio_cli"]),
+        tts: resolve_media_bin(cfg.tts_bin, ["be_metal_tts", "be_spark_tts"]),
+        decision: resolve_media_bin(cfg.decision_bin, ["be_metal_decision", "be_spark_decision"]),
+    }
+}
+
+/// Format startup banner fragment showing discovered media runner availability.
+pub fn format_media_runners_banner(r: ResolvedMediaRunners) -> str {
+    let d = if !r.diffusion.is_empty() { "on" } else { "off" }
+    let a = if !r.audio.is_empty() { "on" } else { "off" }
+    let t = if !r.tts.is_empty() { "on" } else { "off" }
+    let dec = if !r.decision.is_empty() { "on" } else { "off" }
+    "media=diff:${d},audio:${a},tts:${t},dec:${dec}"
+}
+
+priv fn eff_media_model(cmd_model: str, cfg_model: str) -> str {
+    let m = cmd_model.trim()
+    if !m.is_empty() && m != "bloodengine-default" {
+        return m.clone()
+    }
+    if !cfg_model.is_empty() {
+        return cfg_model.clone()
+    }
+    "bloodengine-default"
+}
+
+priv fn safe_image_ext(raw_fmt: str) -> str {
+    match std.text.ascii_lower_str(raw_fmt.trim()) {
+        "jpeg" | "jpg" => "jpeg",
+        "webp" => "webp",
+        _ => "png",
+    }
+}
+
+priv fn image_content_type(ext: str) -> str {
+    match ext {
+        "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => "image/png",
+    }
+}
+
+priv fn safe_audio_ext(raw_fmt: str) -> str {
+    match std.text.ascii_lower_str(raw_fmt.trim()) {
+        "pcm" => "pcm",
+        "mp3" => "mp3",
+        "opus" => "opus",
+        "flac" => "flac",
+        "aac" => "aac",
+        _ => "wav",
+    }
+}
+
+priv fn audio_content_type(ext: str) -> str {
+    match ext {
+        "pcm" => "audio/pcm",
+        "mp3" => "audio/mpeg",
+        "opus" => "audio/opus",
+        "flac" => "audio/flac",
+        "aac" => "audio/aac",
+        _ => "audio/wav",
+    }
+}
+
+priv fn run_media_process(
+    bin: str,
+    args: [str],
+) -> Result<std.sys.Output, bloodengine.serve.MediaExecReply> needs { std.sys.Process } {
+    let c = std.sys.command(bin)
+    for a in args {
+        std.sys.arg(mut c, a)
+    }
+    std.sys.timeout(mut c, 300_000_000_000u64)
+    let out = std.sys.Process.run(c) catch {
+        std.sys.Nonzero { output } => {
+            let err_txt = output.stderr.trim()
+            let out_txt = output.stdout.trim()
+            let detail = if !err_txt.is_empty() {
+                err_txt
+            } else if !out_txt.is_empty() {
+                out_txt
+            } else {
+                "exited with status ${output.status}"
+            }
+            let status_code: u16 = if output.timed_out { 504u16 } else { 500u16 }
+            let code_str = if output.timed_out { "media_runner_timeout" } else { "media_runner_failed" }
+            return .Err(.Error {
+                status: status_code,
+                code: code_str,
+                message: "native media runner '${bin}' failed (${output.status}): ${detail}",
+            })
+        },
+        std.sys.IoError { kind, path } => {
+            return .Err(.Error {
+                status: 500u16,
+                code: "media_runner_io_error",
+                message: "failed to execute native media runner '${path}': ${kind}",
+            })
+        },
+    }
+    .Ok(out)
+}
+
+priv fn extract_transcript_from_stdout(stdout: str) -> str {
+    let found = ""
+    let saw_tag = false
+    for line in stdout.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("TRANSCRIPT=") {
+            found = trimmed[11u64..trimmed.len()].trim().clone()
+            saw_tag = true
+        }
+    }
+    if saw_tag { found } else { stdout.trim().clone() }
+}
+
+priv fn extract_kv_token(line: str, key: str) -> Option<str> {
+    let needle = "${key}="
+    let pos_opt: Option<u64> = try { .Some(line.find(needle)?) } catch { NotFound { .. } => .None }
+    let .Some(pos) = pos_opt else { return .None }
+    let start = pos + needle.len()
+    let raw: [u8] = line
+    let end = start
+    while end < raw.len() && raw[end] != 32u8 && raw[end] != 9u8 && raw[end] != 10u8 && raw[end] != 13u8 {
+        end += 1u64
+    }
+    if end > start { .Some(line[start..end].clone()) } else { .None }
+}
+
+priv fn format_native_decision_stdout_json(
+    stdout: str,
+    model: str,
+    task: str,
+    threshold: f64,
+    labels: [str],
+) -> str {
+    let items: Vec<str> = []
+    let idx: u64 = 0u64
+    for line in stdout.lines() {
+        let t = line.trim()
+        if t.starts_with("DECISION_B") {
+            let score = match extract_kv_token(t, "score") {
+                .Some(s) => parse_f64_or(s, 0.0),
+                .None => match extract_kv_token(t, "prob") {
+                    .Some(p) => parse_f64_or(p, 0.0),
+                    .None => 0.0,
+                },
+            }
+            let pred_u64 = match extract_kv_token(t, "pred") {
+                .Some(p) => parse_u64_or(p, 0u64),
+                .None => 0u64,
+            }
+            let lbl = if pred_u64 < labels.len() {
+                labels[pred_u64].clone()
+            } else {
+                "class_${pred_u64}"
+            }
+            items.push("{\"index\":${idx},\"label\":${std.json.encode(lbl)},\"score\":${score},\"passed\":${score >= threshold}}")
+            idx += 1u64
+        }
+    }
+    let out = "{\"object\":\"decision.result\",\"model\":${std.json.encode(model)},\"task\":${std.json.encode(task)},\"threshold\":${threshold},\"results\":["
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(items[i])
+        i += 1u64
+    }
+    out.push("]}")
+    out
+}
+
+/// Dispatch a `MediaExecCmd` directly to a native BloodEngine media binary via `std.sys.Process.run`
+/// (explicit argv with zero shell invocation, guaranteed `TempDir` cleanup via `defer`, and clean
+/// `.Unavailable` fallback whenever no matching binary exists on disk).
+pub fn dispatch_native_media_cmd(
+    cfg: CliRunConfig,
+    cmd: bloodengine.serve.MediaExecCmd,
+) -> bloodengine.serve.MediaExecReply needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match cmd {
+        .GenerateImage { model, prompt, negative_prompt, n, width, height, steps, guidance_scale, seed, output_format, lora } => {
+            let bin = resolve_media_bin(cfg.diffusion_bin, ["be_metal_diffusion", "be_spark_diffusion", "be_diffusion_cli"])
+            if bin.is_empty() {
+                return .Unavailable
+            }
+            let td = std.r#test.TempDir.with_prefix("bloodengine_media_") catch {
+                e => {
+                    return .Error {
+                        status: 500u16,
+                        code: "media_temp_error",
+                        message: "failed to create temp dir: ${e}",
+                    }
+                },
+            }
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let ext = safe_image_ext(output_format)
+            let out_path = td.join("out.${ext}") catch {
+                e => {
+                    return .Error {
+                        status: 500u16,
+                        code: "media_temp_error",
+                        message: "failed to construct temp output path: ${e}",
+                    }
+                },
+            }
+            let eff_m = eff_media_model(model, cfg.model)
+            let argv: Vec<str> = [
+                "--model", eff_m,
+                "--mode", "txt2img",
+                "--prompt", prompt.clone(),
+                "--width", "${width}",
+                "--height", "${height}",
+                "--steps", "${steps}",
+                "--guidance", "${guidance_scale}",
+                "--seed", "${seed}",
+                "--out", out_path.clone(),
+            ]
+            if !negative_prompt.is_empty() {
+                argv.push("--negative-prompt")
+                argv.push(negative_prompt.clone())
+            }
+            if n > 1u32 {
+                argv.push("--n")
+                argv.push("${n}")
+            }
+            if !lora.is_empty() {
+                argv.push("--lora")
+                argv.push(lora.clone())
+            }
+            let out = match run_media_process(bin, argv) {
+                .Ok(o) => o,
+                .Err(rep) => { return rep },
+            }
+            if std.sys.Fs.exists(out_path) ?? false {
+                let bytes = std.sys.Fs.read(out_path) catch {
+                    e => {
+                        return .Error {
+                            status: 500u16,
+                            code: "media_read_error",
+                            message: "failed to read diffusion output file: ${e}",
+                        }
+                    },
+                }
+                if !bytes.is_empty() {
+                    return .OkBytes { content_type: image_content_type(ext), bytes: move bytes }
+                }
+            }
+            let trimmed = out.stdout.trim()
+            if trimmed.starts_with("{") {
+                return .OkJson { json: trimmed.clone() }
+            }
+            .Error {
+                status: 500u16,
+                code: "media_empty_output",
+                message: "diffusion binary '${bin}' exited cleanly without writing output image or JSON",
+            }
+        },
+        .EditImage { model, image_bytes, mask_bytes, prompt, width, height, steps, strength, guidance_scale, seed, kv_edit, output_format } => {
+            let bin = resolve_media_bin(cfg.diffusion_bin, ["be_metal_diffusion", "be_spark_diffusion", "be_diffusion_cli"])
+            if bin.is_empty() {
+                return .Unavailable
+            }
+            let td = std.r#test.TempDir.with_prefix("bloodengine_media_") catch {
+                e => {
+                    return .Error {
+                        status: 500u16,
+                        code: "media_temp_error",
+                        message: "failed to create temp dir: ${e}",
+                    }
+                },
+            }
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let in_img = td.join("in_image.png") catch {
+                e => { return .Error { status: 500u16, code: "media_temp_error", message: "temp path error: ${e}" } },
+            }
+            std.sys.Fs.write(in_img, image_bytes) catch {
+                e => { return .Error { status: 500u16, code: "media_write_error", message: "failed to stage input image: ${e}" } },
+            }
+            let ext = safe_image_ext(output_format)
+            let out_path = td.join("out.${ext}") catch {
+                e => { return .Error { status: 500u16, code: "media_temp_error", message: "temp path error: ${e}" } },
+            }
+            let eff_m = eff_media_model(model, cfg.model)
+            let argv: Vec<str> = [
+                "--model", eff_m,
+                "--mode", "edit",
+                "--prompt", prompt.clone(),
+                "--ref-in", in_img,
+                "--width", "${width}",
+                "--height", "${height}",
+                "--steps", "${steps}",
+                "--strength", "${strength}",
+                "--guidance", "${guidance_scale}",
+                "--seed", "${seed}",
+                "--out", out_path.clone(),
+            ]
+            if !mask_bytes.is_empty() {
+                let in_mask = td.join("in_mask.png") catch {
+                    e => { return .Error { status: 500u16, code: "media_temp_error", message: "temp path error: ${e}" } },
+                }
+                std.sys.Fs.write(in_mask, mask_bytes) catch {
+                    e => { return .Error { status: 500u16, code: "media_write_error", message: "failed to stage input mask: ${e}" } },
+                }
+                argv.push("--mask")
+                argv.push(in_mask)
+            }
+            if kv_edit {
+                argv.push("--kv-edit")
+            }
+            let out = match run_media_process(bin, argv) {
+                .Ok(o) => o,
+                .Err(rep) => { return rep },
+            }
+            if std.sys.Fs.exists(out_path) ?? false {
+                let bytes = std.sys.Fs.read(out_path) catch {
+                    e => { return .Error { status: 500u16, code: "media_read_error", message: "failed to read edited image: ${e}" } },
+                }
+                if !bytes.is_empty() {
+                    return .OkBytes { content_type: image_content_type(ext), bytes: move bytes }
+                }
+            }
+            let trimmed = out.stdout.trim()
+            if trimmed.starts_with("{") {
+                return .OkJson { json: trimmed.clone() }
+            }
+            .Error {
+                status: 500u16,
+                code: "media_empty_output",
+                message: "diffusion edit binary '${bin}' exited cleanly without writing output image or JSON",
+            }
+        },
+        .GenerateVideo { model, prompt, negative_prompt, image_bytes, width, height, num_frames, fps, steps, guidance_scale, seed, tiled_vae } => {
+            let bin = resolve_media_bin(cfg.diffusion_bin, ["be_metal_diffusion", "be_spark_diffusion", "be_diffusion_cli"])
+            if bin.is_empty() {
+                return .Unavailable
+            }
+            let td = std.r#test.TempDir.with_prefix("bloodengine_media_") catch {
+                e => { return .Error { status: 500u16, code: "media_temp_error", message: "failed to create temp dir: ${e}" } },
+            }
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let out_path = td.join("out.mp4") catch {
+                e => { return .Error { status: 500u16, code: "media_temp_error", message: "temp path error: ${e}" } },
+            }
+            let eff_m = eff_media_model(model, cfg.model)
+            let has_i2v = !image_bytes.is_empty()
+            let argv: Vec<str> = [
+                "--model", eff_m.clone(),
+                "--mode", "txt2vid",
+                "--prompt", prompt.clone(),
+                "--width", "${width}",
+                "--height", "${height}",
+                "--frames", "${num_frames}",
+                "--fps", "${fps}",
+                "--steps", "${steps}",
+                "--guidance", "${guidance_scale}",
+                "--seed", "${seed}",
+                "--out", out_path.clone(),
+            ]
+            if !negative_prompt.is_empty() {
+                argv.push("--negative-prompt")
+                argv.push(negative_prompt.clone())
+            }
+            if has_i2v {
+                let in_img = td.join("in_frame.png") catch {
+                    e => { return .Error { status: 500u16, code: "media_temp_error", message: "temp path error: ${e}" } },
+                }
+                std.sys.Fs.write(in_img, image_bytes) catch {
+                    e => { return .Error { status: 500u16, code: "media_write_error", message: "failed to stage init frame: ${e}" } },
+                }
+                argv.push("--ref-in")
+                argv.push(in_img)
+            }
+            if tiled_vae {
+                argv.push("--tiled-vae")
+            }
+            let out = match run_media_process(bin, argv) {
+                .Ok(o) => o,
+                .Err(rep) => { return rep },
+            }
+            let trimmed = out.stdout.trim()
+            if trimmed.starts_with("{") {
+                return .OkJson { json: trimmed.clone() }
+            }
+            if std.sys.Fs.exists(out_path) ?? false {
+                let bytes = std.sys.Fs.read(out_path) catch {
+                    e => { return .Error { status: 500u16, code: "media_read_error", message: "failed to read video output: ${e}" } },
+                }
+                if !bytes.is_empty() {
+                    let b64 = std.enc.base64_str(bytes, .Standard)
+                    let body = "{\"object\":\"video\",\"status\":\"completed\",\"model\":${std.json.encode(eff_m)},\"width\":${width},\"height\":${height},\"num_frames\":${num_frames},\"fps\":${fps},\"steps\":${steps},\"seed\":${seed},\"tiled_vae\":${tiled_vae},\"i2v\":${has_i2v},\"data\":[{\"b64_json\":${std.json.encode(b64)}}]}"
+                    return .OkJson { json: body }
+                }
+            }
+            .Error {
+                status: 500u16,
+                code: "media_empty_output",
+                message: "video diffusion binary '${bin}' exited cleanly without writing output video or JSON",
+            }
+        },
+        .Transcribe { model, audio_bytes, filename, language, prompt, response_format } => {
+            let bin = resolve_media_bin(cfg.audio_bin, ["be_metal_audio", "be_spark_audio", "be_audio_cli"])
+            if bin.is_empty() {
+                return .Unavailable
+            }
+            let td = std.r#test.TempDir.with_prefix("bloodengine_media_") catch {
+                e => { return .Error { status: 500u16, code: "media_temp_error", message: "failed to create temp dir: ${e}" } },
+            }
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let in_wav = td.join("in_audio.wav") catch {
+                e => { return .Error { status: 500u16, code: "media_temp_error", message: "temp path error: ${e}" } },
+            }
+            std.sys.Fs.write(in_wav, audio_bytes) catch {
+                e => { return .Error { status: 500u16, code: "media_write_error", message: "failed to stage input audio: ${e}" } },
+            }
+            let eff_m = eff_media_model(model, cfg.model)
+            let argv: Vec<str> = [
+                "--model", eff_m,
+                "--wav", in_wav.clone(),
+                "--audio", in_wav,
+                "--task", "transcribe",
+            ]
+            if !language.is_empty() {
+                argv.push("--language")
+                argv.push(language.clone())
+            }
+            if !prompt.is_empty() {
+                argv.push("--prompt")
+                argv.push(prompt.clone())
+            }
+            if !response_format.is_empty() {
+                argv.push("--response-format")
+                argv.push(response_format.clone())
+            }
+            let _ = filename
+            let out = match run_media_process(bin, argv) {
+                .Ok(o) => o,
+                .Err(rep) => { return rep },
+            }
+            let trimmed = out.stdout.trim()
+            if trimmed.starts_with("{") {
+                return .OkJson { json: trimmed.clone() }
+            }
+            let text = extract_transcript_from_stdout(out.stdout)
+            let rf = std.text.ascii_lower_str(response_format.trim())
+            if rf == "text" {
+                return .OkBytes { content_type: "text/plain; charset=utf-8", bytes: std.bytes.of_str(text) }
+            }
+            if rf == "srt" {
+                return .OkBytes { content_type: "text/plain; charset=utf-8", bytes: std.bytes.of_str("1\n00:00:00,000 --> 00:00:01,500\n${text}\n\n") }
+            }
+            if rf == "vtt" {
+                return .OkBytes { content_type: "text/vtt; charset=utf-8", bytes: std.bytes.of_str("WEBVTT\n\n00:00:00.000 --> 00:00:01.500\n${text}\n\n") }
+            }
+            if rf == "verbose_json" {
+                let lang_out = if language.is_empty() { "en" } else { language }
+                return .OkJson {
+                    json: "{\"task\":\"transcribe\",\"language\":${std.json.encode(lang_out)},\"text\":${std.json.encode(text)},\"segments\":[{\"id\":0,\"start\":0.0,\"end\":1.0,\"text\":${std.json.encode(text)}}]}",
+                }
+            }
+            .OkJson { json: "{\"text\":${std.json.encode(text)}}" }
+        },
+        .Translate { model, audio_bytes, filename, prompt, response_format } => {
+            let bin = resolve_media_bin(cfg.audio_bin, ["be_metal_audio", "be_spark_audio", "be_audio_cli"])
+            if bin.is_empty() {
+                return .Unavailable
+            }
+            let td = std.r#test.TempDir.with_prefix("bloodengine_media_") catch {
+                e => { return .Error { status: 500u16, code: "media_temp_error", message: "failed to create temp dir: ${e}" } },
+            }
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let in_wav = td.join("in_audio.wav") catch {
+                e => { return .Error { status: 500u16, code: "media_temp_error", message: "temp path error: ${e}" } },
+            }
+            std.sys.Fs.write(in_wav, audio_bytes) catch {
+                e => { return .Error { status: 500u16, code: "media_write_error", message: "failed to stage input audio: ${e}" } },
+            }
+            let eff_m = eff_media_model(model, cfg.model)
+            let argv: Vec<str> = [
+                "--model", eff_m,
+                "--wav", in_wav.clone(),
+                "--audio", in_wav,
+                "--task", "translate",
+            ]
+            if !prompt.is_empty() {
+                argv.push("--prompt")
+                argv.push(prompt.clone())
+            }
+            if !response_format.is_empty() {
+                argv.push("--response-format")
+                argv.push(response_format.clone())
+            }
+            let _ = filename
+            let out = match run_media_process(bin, argv) {
+                .Ok(o) => o,
+                .Err(rep) => { return rep },
+            }
+            let trimmed = out.stdout.trim()
+            if trimmed.starts_with("{") {
+                return .OkJson { json: trimmed.clone() }
+            }
+            let text = extract_transcript_from_stdout(out.stdout)
+            let rf = std.text.ascii_lower_str(response_format.trim())
+            if rf == "text" {
+                return .OkBytes { content_type: "text/plain; charset=utf-8", bytes: std.bytes.of_str(text) }
+            }
+            if rf == "srt" {
+                return .OkBytes { content_type: "text/plain; charset=utf-8", bytes: std.bytes.of_str("1\n00:00:00,000 --> 00:00:01,500\n${text}\n\n") }
+            }
+            if rf == "vtt" {
+                return .OkBytes { content_type: "text/vtt; charset=utf-8", bytes: std.bytes.of_str("WEBVTT\n\n00:00:00.000 --> 00:00:01.500\n${text}\n\n") }
+            }
+            if rf == "verbose_json" {
+                return .OkJson {
+                    json: "{\"task\":\"translate\",\"language\":\"en\",\"text\":${std.json.encode(text)},\"segments\":[{\"id\":0,\"start\":0.0,\"end\":1.0,\"text\":${std.json.encode(text)}}]}",
+                }
+            }
+            .OkJson { json: "{\"text\":${std.json.encode(text)}}" }
+        },
+        .SynthesizeSpeech { model, input, voice, response_format, speed } => {
+            let bin = resolve_media_bin(cfg.tts_bin, ["be_metal_tts", "be_spark_tts"])
+            if bin.is_empty() {
+                return .Unavailable
+            }
+            let td = std.r#test.TempDir.with_prefix("bloodengine_media_") catch {
+                e => { return .Error { status: 500u16, code: "media_temp_error", message: "failed to create temp dir: ${e}" } },
+            }
+            defer { std.r#test.TempDir.close_quiet(move td) }
+            let ext = safe_audio_ext(response_format)
+            let out_path = td.join("out.${ext}") catch {
+                e => { return .Error { status: 500u16, code: "media_temp_error", message: "temp path error: ${e}" } },
+            }
+            let eff_m = eff_media_model(model, cfg.model)
+            let argv: Vec<str> = [
+                "--model", eff_m,
+                "--text", input.clone(),
+                "--voice", voice.clone(),
+                "--speed", "${speed}",
+                "--out", out_path.clone(),
+            ]
+            if ext != "wav" {
+                argv.push("--format")
+                argv.push(ext.clone())
+            }
+            let out = match run_media_process(bin, argv) {
+                .Ok(o) => o,
+                .Err(rep) => { return rep },
+            }
+            if std.sys.Fs.exists(out_path) ?? false {
+                let bytes = std.sys.Fs.read(out_path) catch {
+                    e => { return .Error { status: 500u16, code: "media_read_error", message: "failed to read TTS output audio: ${e}" } },
+                }
+                if !bytes.is_empty() {
+                    return .OkBytes { content_type: audio_content_type(ext), bytes: move bytes }
+                }
+            }
+            let trimmed = out.stdout.trim()
+            if trimmed.starts_with("{") {
+                return .OkJson { json: trimmed.clone() }
+            }
+            .Error {
+                status: 500u16,
+                code: "media_empty_output",
+                message: "tts binary '${bin}' exited cleanly without writing output audio or JSON",
+            }
+        },
+        .RunDecision { model, task, inputs, labels, threshold } => {
+            let bin = resolve_media_bin(cfg.decision_bin, ["be_metal_decision", "be_spark_decision"])
+            if bin.is_empty() {
+                return .Unavailable
+            }
+            let mode = match task {
+                "pii" => "token_classify",
+                "score" => "rerank",
+                _ => "classify",
+            }
+            let eff_m = eff_media_model(model, cfg.model)
+            let argv: Vec<str> = [
+                "--model", eff_m.clone(),
+                "--mode", mode,
+                "--task", task.clone(),
+                "--threshold", "${threshold}",
+                "--batch", "${inputs.len()}",
+            ]
+            for inp in inputs {
+                argv.push("--input")
+                argv.push(inp.clone())
+            }
+            for lbl in labels {
+                argv.push("--label")
+                argv.push(lbl.clone())
+            }
+            let out = match run_media_process(bin, argv) {
+                .Ok(o) => o,
+                .Err(rep) => { return rep },
+            }
+            let trimmed = out.stdout.trim()
+            if trimmed.starts_with("{") {
+                return .OkJson { json: trimmed.clone() }
+            }
+            if trimmed.is_empty() {
+                return .Error {
+                    status: 500u16,
+                    code: "media_empty_output",
+                    message: "decision binary '${bin}' produced empty output",
+                }
+            }
+            .OkJson { json: format_native_decision_stdout_json(out.stdout, eff_m, task, threshold, labels) }
+        },
+        .RunEmbed { model, inputs, dimensions, has_multimodal } => {
+            let bin = resolve_media_bin(cfg.decision_bin, ["be_metal_decision", "be_spark_decision"])
+            if bin.is_empty() {
+                return .Unavailable
+            }
+            let eff_m = eff_media_model(model, cfg.model)
+            let argv: Vec<str> = [
+                "--model", eff_m,
+                "--mode", "embed",
+                "--batch", "${inputs.len()}",
+            ]
+            if dimensions is .Some(d) {
+                argv.push("--dimensions")
+                argv.push("${d}")
+            }
+            if has_multimodal {
+                argv.push("--multimodal")
+            }
+            for inp in inputs {
+                argv.push("--input")
+                argv.push(inp.clone())
+            }
+            let out = match run_media_process(bin, argv) {
+                .Ok(o) => o,
+                .Err(rep) => { return rep },
+            }
+            let trimmed = out.stdout.trim()
+            if trimmed.starts_with("{") {
+                return .OkJson { json: trimmed.clone() }
+            }
+            .Unavailable
+        },
+    }
+}
+
+priv fn disabled_live_engine_cmd(
+    cmd: bloodengine.serve.LiveEngineCmd,
+) -> bloodengine.serve.LiveEngineReply {
+    match cmd {
+        .IsAvailable { .. } => .Avail { ok: false },
+        .Prefill { .. } => .Prefill {
+            res: bloodengine.serve.LivePrefillResult {
+                ok: false,
+                first_token: -1i32,
+                stats: bloodengine.serve.LiveStepTelemetry.zero(),
+            },
+        },
+        .Decode { .. } => .Decode {
+            res: bloodengine.serve.LiveDecodeResult {
+                ok: false,
+                tokens: [],
+                stats: bloodengine.serve.LiveStepTelemetry.zero(),
+            },
+        },
+        .SavePrefixSsd { .. } => .SavePrefix {
+            stats: bloodengine.serve.LiveStepTelemetry.zero(),
+        },
+        .LoadPrefixSsd { .. } => .LoadPrefix {
+            res: bloodengine.serve.LivePrefixLoadResult {
+                hit: false,
+                restored_tokens: 0u32,
+                stats: bloodengine.serve.LiveStepTelemetry.zero(),
+            },
+        },
+        .ResetSession { .. } => .Reset { code: 0i32 },
+        .PhysFootprint => .Footprint { bytes: 0u64 },
+    }
+}
+
 priv fn run_serve_command(args: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
     std.sys.Net,
+    std.sys.Process,
     bloodengine.metal.MetalSys,
     bloodengine.metal.MetalV2Sys,
     bloodengine.cuda.spark.SparkSys,
@@ -1752,6 +2484,12 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
             return 2u8
         },
     }
+    let media_runners = resolve_all_media_runners(cfg)
+    cfg.diffusion_bin = media_runners.diffusion.clone()
+    cfg.audio_bin = media_runners.audio.clone()
+    cfg.tts_bin = media_runners.tts.clone()
+    cfg.decision_bin = media_runners.decision.clone()
+    let media_banner = format_media_runners_banner(media_runners)
     let port: u16 = if cfg.port > 65535u32 { 8080u16 } else { cfg.port.to_u16() }
     let max_ctx: u32 = if cfg.max_context == 0u32 { 32768u32 } else { cfg.max_context }
     let ssd_mb: u32 = if cfg.prefix_cache_gb > 0.0 {
@@ -1896,15 +2634,18 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
                 let fp = bloodengine.metal.query_phys_footprint_bytes()
                 state.attach_live_engine(handle.raw)
                 state.last_phys_footprint_bytes = fp
-                let banner_res = try write_line("BloodEngine 5-Door HTTP/1.1+SSE Server (LIVE ${label}) listening on http://${cfg.host}:${port} (${format_run_config_summary(cfg)} tokenizer=${state.has_tokenizer()} app_nap=${nap.activity_token} phys_footprint=${fp})")
+                let banner_res = try write_line("BloodEngine 5-Door HTTP/1.1+SSE Server (LIVE ${label}) listening on http://${cfg.host}:${port} (${format_run_config_summary(cfg)} tokenizer=${state.has_tokenizer()} ${media_banner} app_nap=${nap.activity_token} phys_footprint=${fp})")
                 if banner_res is .Err(io_err) {
                     handle.destroy()
                     let _ = bloodengine.metal.release_live_app_nap_lease(move nap)
                     fail io_err
                 }
-                let loop_res = try bloodengine.serve.run_http_server_loop_with(mut state, cfg.max_requests) { cmd =>
-                    dispatch_metal_v2_serve_cmd(cmd)
-                }
+                let loop_res = try bloodengine.serve.run_http_server_loop_full(
+                    mut state,
+                    cfg.max_requests,
+                    { cmd => dispatch_metal_v2_serve_cmd(cmd) },
+                    { mcmd => dispatch_native_media_cmd(cfg, mcmd) },
+                )
                 handle.destroy()
                 let _ = bloodengine.metal.release_live_app_nap_lease(move nap)
                 match loop_res {
@@ -1931,8 +2672,13 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
         }
     }
 
-    write_line("BloodEngine 5-Door HTTP/1.1+SSE Server listening on http://${cfg.host}:${port} (model=${cfg.model})")?
-    let _ = bloodengine.serve.run_http_server_loop(mut state, cfg.max_requests)?
+    write_line("BloodEngine 5-Door HTTP/1.1+SSE Server listening on http://${cfg.host}:${port} (model=${cfg.model} ${media_banner})")?
+    let _ = bloodengine.serve.run_http_server_loop_full(
+        mut state,
+        cfg.max_requests,
+        { cmd => disabled_live_engine_cmd(cmd) },
+        { mcmd => dispatch_native_media_cmd(cfg, mcmd) },
+    )?
     0u8
 }
 

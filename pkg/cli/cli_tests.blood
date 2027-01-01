@@ -329,3 +329,480 @@ test "wave14i1: --engine-lib, media binary flags, and spark serve CLI parsing" {
         assert missing_diff.is_err()
     }
 }
+
+priv fn write_test_exec_script(path: str, script_body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let af = std.sys.AtomicFile.create(path, 493u32)?
+    af.write_all(std.bytes.of_str(script_body)) catch {
+        e => {
+            std.sys.AtomicFile.abort(move af)
+            fail e
+        },
+    }
+    std.sys.AtomicFile.commit(move af)?
+}
+
+test "wave14i3: resolve_media_bin and dispatch_native_media_cmd return Unavailable when binaries absent" {
+    provide { std.sys.Host } {
+        let absent = resolve_media_bin("/nonexistent/bloodengine/no_such_bin", ["no_such_metal_bin", "no_such_spark_bin"])
+        assert absent == ""
+        assert resolve_media_bin("off", ["no_such_metal_bin"]) == ""
+
+        let td = std.r#test.TempDir.with_prefix("be-w14i3-res-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        // Directories must not resolve as executable binaries
+        assert resolve_media_bin(td.path(), ["no_such_metal_bin"]) == ""
+
+        let mock_file = td.join("be_mock_runner")?
+        write_test_exec_script(mock_file, "#!/bin/sh\nexit 0\n")?
+        assert resolve_media_bin(mock_file, ["no_such_metal_bin"]) == mock_file
+
+        let banner_off = format_media_runners_banner(ResolvedMediaRunners {
+            diffusion: "",
+            audio: "",
+            tts: "",
+            decision: "",
+        })
+        assert banner_off == "media=diff:off,audio:off,tts:off,dec:off"
+        let banner_on = format_media_runners_banner(ResolvedMediaRunners {
+            diffusion: mock_file.clone(),
+            audio: mock_file.clone(),
+            tts: mock_file.clone(),
+            decision: mock_file.clone(),
+        })
+        assert banner_on == "media=diff:on,audio:on,tts:on,dec:on"
+
+        // All media commands cleanly return .Unavailable when binaries are disabled/absent
+        let .Ok(cfg) = parse_run_config(
+            [
+                "serve",
+                "--diffusion-bin", "off",
+                "--audio-bin", "off",
+                "--tts-bin", "off",
+                "--decision-bin", "off",
+            ],
+            true,
+        ) else {
+            assert false
+            return
+        }
+        let r_img = dispatch_native_media_cmd(cfg, .GenerateImage {
+            model: "flux2",
+            prompt: "a lighthouse",
+            negative_prompt: "",
+            n: 1u32,
+            width: 512u32,
+            height: 512u32,
+            steps: 4u32,
+            guidance_scale: 3.5,
+            seed: 42u64,
+            output_format: "png",
+            lora: "",
+        })
+        assert r_img == .Unavailable
+
+        let r_edit = dispatch_native_media_cmd(cfg, .EditImage {
+            model: "flux2",
+            image_bytes: [1u8, 2u8, 3u8],
+            mask_bytes: [],
+            prompt: "add clouds",
+            width: 512u32,
+            height: 512u32,
+            steps: 4u32,
+            strength: 0.7,
+            guidance_scale: 3.5,
+            seed: 42u64,
+            kv_edit: true,
+            output_format: "png",
+        })
+        assert r_edit == .Unavailable
+
+        let r_vid = dispatch_native_media_cmd(cfg, .GenerateVideo {
+            model: "wan2.1",
+            prompt: "ocean waves",
+            negative_prompt: "",
+            image_bytes: [],
+            width: 512u32,
+            height: 512u32,
+            num_frames: 9u32,
+            fps: 24u32,
+            steps: 4u32,
+            guidance_scale: 5.0,
+            seed: 7u64,
+            tiled_vae: true,
+        })
+        assert r_vid == .Unavailable
+
+        let r_stt = dispatch_native_media_cmd(cfg, .Transcribe {
+            model: "whisper",
+            audio_bytes: [82u8, 73u8, 70u8, 70u8],
+            filename: "in.wav",
+            language: "en",
+            prompt: "",
+            response_format: "json",
+        })
+        assert r_stt == .Unavailable
+
+        let r_tr = dispatch_native_media_cmd(cfg, .Translate {
+            model: "whisper",
+            audio_bytes: [82u8, 73u8, 70u8, 70u8],
+            filename: "in.wav",
+            prompt: "",
+            response_format: "json",
+        })
+        assert r_tr == .Unavailable
+
+        let r_tts = dispatch_native_media_cmd(cfg, .SynthesizeSpeech {
+            model: "kokoro",
+            input: "hello",
+            voice: "af_heart",
+            response_format: "wav",
+            speed: 1.0,
+        })
+        assert r_tts == .Unavailable
+
+        let r_dec = dispatch_native_media_cmd(cfg, .RunDecision {
+            model: "guard",
+            task: "classify",
+            inputs: ["hello world"],
+            labels: ["safe", "unsafe"],
+            threshold: 0.5,
+        })
+        assert r_dec == .Unavailable
+
+        let r_emb = dispatch_native_media_cmd(cfg, .RunEmbed {
+            model: "embedder",
+            inputs: ["hello world"],
+            dimensions: .Some(128u32),
+            has_multimodal: false,
+        })
+        assert r_emb == .Unavailable
+    }
+}
+
+test "wave14i3: live mock media runners execute safely with zero shell injection and zero temp leaks" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("be-w14i3-mocks-")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+
+        let diff_script = td.join("mock_diff.sh")?
+        let tts_script = td.join("mock_tts.sh")?
+        let audio_script = td.join("mock_audio.sh")?
+        let audio_native_script = td.join("mock_audio_native.sh")?
+        let dec_script = td.join("mock_dec.sh")?
+        let dec_native_script = td.join("mock_dec_native.sh")?
+        let fail_script = td.join("mock_fail.sh")?
+        let diff_meta = td.join("diff_meta.txt")?
+        let diff_prompt_cap = td.join("diff_prompt.txt")?
+        let stt_meta = td.join("stt_meta.txt")?
+        let tts_meta = td.join("tts_meta.txt")?
+        let pwn_sentinel = td.join("shell_injected_pwn")?
+
+        // Mock Diffusion binary: validates argv, records temp path + literal prompt, writes real PNG/MP4 bytes to --out
+        let diff_body = "#!/bin/sh\n"
+        diff_body.push("OUT=\"\"; MODE=\"\"; PROMPT=\"\"; REFIN=\"\"; MASK=\"\"\n")
+        diff_body.push("while [ \"$$#\" -gt 0 ]; do\n")
+        diff_body.push("  case \"$$1\" in\n")
+        diff_body.push("    --out) OUT=\"$$2\"; shift 2 ;;\n")
+        diff_body.push("    --mode) MODE=\"$$2\"; shift 2 ;;\n")
+        diff_body.push("    --prompt) PROMPT=\"$$2\"; shift 2 ;;\n")
+        diff_body.push("    --ref-in) REFIN=\"$$2\"; shift 2 ;;\n")
+        diff_body.push("    --mask) MASK=\"$$2\"; shift 2 ;;\n")
+        diff_body.push("    *) shift ;;\n")
+        diff_body.push("  esac\n")
+        diff_body.push("done\n")
+        diff_body.push("printf '%s\\n%s\\n%s\\n' \"$$OUT\" \"$$REFIN\" \"$$MASK\" > \"${diff_meta}\"\n")
+        diff_body.push("printf '%s' \"$$PROMPT\" > \"${diff_prompt_cap}\"\n")
+        diff_body.push("if [ \"$$MODE\" = \"txt2vid\" ]; then\n")
+        diff_body.push("  printf '\\000\\000\\000\\024ftypisom\\000\\000\\002\\000isom' > \"$$OUT\"\n")
+        diff_body.push("else\n")
+        diff_body.push("  if [ \"$$MODE\" = \"edit\" ] && [ ! -s \"$$REFIN\" ]; then echo 'missing ref-in' >&2; exit 3; fi\n")
+        diff_body.push("  printf '\\211PNG\\015\\012\\032\\012\\000\\000\\000\\015IHDR\\000\\000\\000\\001\\000\\000\\000\\001\\010\\002\\000\\000\\000\\220\\167\\123\\336\\000\\000\\000\\000IEND\\256B\\140\\202' > \"$$OUT\"\n")
+        diff_body.push("fi\n")
+        write_test_exec_script(diff_script, diff_body)?
+
+        // Mock TTS binary: writes a standards-compliant 44-byte RIFF/WAVE PCM16 file + 4 sample bytes to --out
+        let tts_body = "#!/bin/sh\n"
+        tts_body.push("OUT=\"\"; VOICE=\"\"; TXT=\"\"\n")
+        tts_body.push("while [ \"$$#\" -gt 0 ]; do\n")
+        tts_body.push("  case \"$$1\" in\n")
+        tts_body.push("    --out) OUT=\"$$2\"; shift 2 ;;\n")
+        tts_body.push("    --voice) VOICE=\"$$2\"; shift 2 ;;\n")
+        tts_body.push("    --text) TXT=\"$$2\"; shift 2 ;;\n")
+        tts_body.push("    *) shift ;;\n")
+        tts_body.push("  esac\n")
+        tts_body.push("done\n")
+        tts_body.push("printf '%s\\n%s\\n' \"$$OUT\" \"$$VOICE\" > \"${tts_meta}\"\n")
+        tts_body.push("printf 'RIFF\\050\\000\\000\\000WAVEfmt \\020\\000\\000\\000\\001\\000\\001\\000\\300\\135\\000\\000\\200\\273\\000\\000\\002\\000\\020\\000data\\004\\000\\000\\000\\001\\000\\377\\377' > \"$$OUT\"\n")
+        write_test_exec_script(tts_script, tts_body)?
+
+        // Mock STT binary (JSON stdout): checks staged --wav / --audio file exists and emits JSON transcript
+        let audio_body = "#!/bin/sh\n"
+        audio_body.push("WAV=\"\"; TASK=\"\"\n")
+        audio_body.push("while [ \"$$#\" -gt 0 ]; do\n")
+        audio_body.push("  case \"$$1\" in\n")
+        audio_body.push("    --wav) WAV=\"$$2\"; shift 2 ;;\n")
+        audio_body.push("    --task) TASK=\"$$2\"; shift 2 ;;\n")
+        audio_body.push("    *) shift ;;\n")
+        audio_body.push("  esac\n")
+        audio_body.push("done\n")
+        audio_body.push("if [ ! -s \"$$WAV\" ]; then echo 'missing wav input' >&2; exit 4; fi\n")
+        audio_body.push("printf '%s\\n%s\\n' \"$$WAV\" \"$$TASK\" > \"${stt_meta}\"\n")
+        audio_body.push("printf '{\"text\":\"live stt mock ok\",\"task\":\"%s\"}\\n' \"$$TASK\"\n")
+        write_test_exec_script(audio_script, audio_body)?
+
+        // Mock STT binary (native metal_audio.mm TRANSCRIPT= format)
+        let audio_native_body = "#!/bin/sh\n"
+        audio_native_body.push("printf 'METAL_PARAKEET_TDT device=Mock\\nAUDIO_TOKENS=1,2,3\\nTRANSCRIPT=native parakeet transcript\\n'\n")
+        write_test_exec_script(audio_native_script, audio_native_body)?
+
+        // Mock Decision binary (JSON stdout)
+        let dec_body = "#!/bin/sh\n"
+        dec_body.push("TASK=\"\"\n")
+        dec_body.push("while [ \"$$#\" -gt 0 ]; do\n")
+        dec_body.push("  case \"$$1\" in\n")
+        dec_body.push("    --task) TASK=\"$$2\"; shift 2 ;;\n")
+        dec_body.push("    *) shift ;;\n")
+        dec_body.push("  esac\n")
+        dec_body.push("done\n")
+        dec_body.push("printf '{\"object\":\"decision.result\",\"task\":\"%s\",\"results\":[{\"index\":0,\"label\":\"safe\",\"score\":0.97,\"passed\":true}]}\\n' \"$$TASK\"\n")
+        write_test_exec_script(dec_script, dec_body)?
+
+        // Mock Decision binary (native metal_decision.mm DECISION_B0 stdout format)
+        let dec_native_body = "#!/bin/sh\n"
+        dec_native_body.push("printf 'METAL_DECISION arch=modernbert mode=classify\\nDECISION_B0 logits=-1.2,2.4 pred=1 prob=0.91250\\n'\n")
+        write_test_exec_script(dec_native_script, dec_native_body)?
+
+        // Mock failing binary (nonzero exit)
+        let fail_body = "#!/bin/sh\n"
+        fail_body.push("echo 'simulated gpu oom failure' >&2\n")
+        fail_body.push("exit 7\n")
+        write_test_exec_script(fail_script, fail_body)?
+
+        let .Ok(cfg) = parse_run_config(
+            [
+                "serve",
+                "--model", "/models/mock-suite",
+                "--diffusion-bin", diff_script.clone(),
+                "--tts-bin", tts_script.clone(),
+                "--audio-bin", audio_script.clone(),
+                "--decision-bin", dec_script.clone(),
+            ],
+            true,
+        ) else {
+            assert false
+            return
+        }
+
+        // 1. Image Gen with shell-injection payload -> real PNG magic bytes, zero shell execution, zero temp leak
+        let evil_prompt = "neon cat; touch \"${pwn_sentinel}\" && $$(touch \"${pwn_sentinel}\") | echo pwn"
+        let img_rep = dispatch_native_media_cmd(cfg, .GenerateImage {
+            model: "flux2",
+            prompt: evil_prompt.clone(),
+            negative_prompt: "blurry",
+            n: 1u32,
+            width: 512u32,
+            height: 512u32,
+            steps: 4u32,
+            guidance_scale: 3.5,
+            seed: 99u64,
+            output_format: "png",
+            lora: "",
+        })
+        match img_rep {
+            .OkBytes { content_type, bytes } => {
+                assert content_type == "image/png"
+                assert bytes.len() >= 8u64
+                assert bytes[0u64] == 137u8
+                assert bytes[1u64] == 80u8
+                assert bytes[2u64] == 78u8
+                assert bytes[3u64] == 71u8
+                assert bytes[4u64] == 13u8
+                assert bytes[5u64] == 10u8
+                assert bytes[6u64] == 26u8
+                assert bytes[7u64] == 10u8
+            },
+            _ => { assert false },
+        }
+        // Shell metacharacters must NEVER execute and must arrive verbatim
+        assert !(std.sys.Fs.exists(pwn_sentinel) ?? true)
+        let got_prompt = std.sys.Fs.read_text(diff_prompt_cap)?
+        assert got_prompt == evil_prompt
+        // Temp output file written inside TempDir must already be cleaned up via defer
+        let meta_txt = std.sys.Fs.read_text(diff_meta)?
+        let meta_lines: Vec<str> = []
+        for ln in meta_txt.lines() { meta_lines.push(ln.clone()) }
+        assert !meta_lines.is_empty() && !meta_lines[0u64].is_empty()
+        assert !(std.sys.Fs.exists(meta_lines[0u64]) ?? true)
+
+        // 2. Image Edit with binary image + mask staging -> PNG magic bytes & temp files cleaned up
+        let edit_rep = dispatch_native_media_cmd(cfg, .EditImage {
+            model: "flux2",
+            image_bytes: bloodengine.serve.build_minimal_png_bytes(),
+            mask_bytes: [255u8, 255u8, 255u8, 255u8],
+            prompt: "make sky golden",
+            width: 512u32,
+            height: 512u32,
+            steps: 6u32,
+            strength: 0.65,
+            guidance_scale: 3.5,
+            seed: 7u64,
+            kv_edit: true,
+            output_format: "png",
+        })
+        match edit_rep {
+            .OkBytes { content_type, bytes } => {
+                assert content_type == "image/png"
+                assert bytes.len() >= 8u64 && bytes[0u64] == 137u8 && bytes[1u64] == 80u8
+            },
+            _ => { assert false },
+        }
+        let edit_meta = std.sys.Fs.read_text(diff_meta)?
+        for ln in edit_meta.lines() {
+            if !ln.trim().is_empty() {
+                assert !(std.sys.Fs.exists(ln.trim()) ?? true)
+            }
+        }
+
+        // 3. Video Generation -> returns OkJson with base64-encoded MP4 ftyp header bytes
+        let vid_rep = dispatch_native_media_cmd(cfg, .GenerateVideo {
+            model: "wan2.1",
+            prompt: "aurora over mountains",
+            negative_prompt: "",
+            image_bytes: [],
+            width: 512u32,
+            height: 512u32,
+            num_frames: 9u32,
+            fps: 24u32,
+            steps: 4u32,
+            guidance_scale: 5.0,
+            seed: 11u64,
+            tiled_vae: true,
+        })
+        match vid_rep {
+            .OkJson { json } => {
+                assert json.contains("\"status\":\"completed\"")
+                assert json.contains("\"b64_json\":")
+                assert json.contains("AAAAFGZ0eXBpc29t")
+            },
+            _ => { assert false },
+        }
+
+        // 4. TTS -> real RIFF/WAVE bytes & temp output cleaned up
+        let tts_rep = dispatch_native_media_cmd(cfg, .SynthesizeSpeech {
+            model: "kokoro-82m",
+            input: "Hello BloodEngine live TTS",
+            voice: "af_heart",
+            response_format: "wav",
+            speed: 1.0,
+        })
+        match tts_rep {
+            .OkBytes { content_type, bytes } => {
+                assert content_type == "audio/wav"
+                assert bytes.len() >= 44u64
+                assert bytes[0u64] == 82u8 && bytes[1u64] == 73u8 && bytes[2u64] == 70u8 && bytes[3u64] == 70u8
+                assert bytes[8u64] == 87u8 && bytes[9u64] == 65u8 && bytes[10u64] == 86u8 && bytes[11u64] == 69u8
+            },
+            _ => { assert false },
+        }
+        let tts_meta_txt = std.sys.Fs.read_text(tts_meta)?
+        let tts_first = ""
+        for ln in tts_meta_txt.lines() {
+            tts_first = ln.clone()
+            break
+        }
+        assert !tts_first.is_empty() && !(std.sys.Fs.exists(tts_first) ?? true)
+
+        // 5. STT (JSON stdout + native TRANSCRIPT= stdout) & temp input WAV cleaned up
+        let sample_wav = bloodengine.serve.build_wav_pcm16_bytes(16000u32, 1u16, [0i16, 100i16, -100i16, 0i16])
+        let stt_rep = dispatch_native_media_cmd(cfg, .Transcribe {
+            model: "parakeet",
+            audio_bytes: sample_wav.view_of().to_vec(),
+            filename: "clip.wav",
+            language: "en",
+            prompt: "",
+            response_format: "json",
+        })
+        match stt_rep {
+            .OkJson { json } => {
+                assert json.contains("live stt mock ok")
+                assert json.contains("transcribe")
+            },
+            _ => { assert false },
+        }
+        let stt_meta_txt = std.sys.Fs.read_text(stt_meta)?
+        let stt_wav_path = ""
+        for ln in stt_meta_txt.lines() {
+            stt_wav_path = ln.clone()
+            break
+        }
+        assert !stt_wav_path.is_empty() && !(std.sys.Fs.exists(stt_wav_path) ?? true)
+
+        let cfg_native_audio = cfg
+        cfg_native_audio.audio_bin = audio_native_script
+        let stt_nat = dispatch_native_media_cmd(cfg_native_audio, .Transcribe {
+            model: "parakeet",
+            audio_bytes: sample_wav,
+            filename: "clip.wav",
+            language: "en",
+            prompt: "",
+            response_format: "json",
+        })
+        match stt_nat {
+            .OkJson { json } => { assert json.contains("native parakeet transcript") },
+            _ => { assert false },
+        }
+
+        // 6. Decision (JSON stdout + native DECISION_B0 stdout)
+        let dec_rep = dispatch_native_media_cmd(cfg, .RunDecision {
+            model: "guard-v2",
+            task: "classify",
+            inputs: ["totally benign text"],
+            labels: ["safe", "unsafe"],
+            threshold: 0.5,
+        })
+        match dec_rep {
+            .OkJson { json } => {
+                assert json.contains("\"label\":\"safe\"")
+                assert json.contains("0.97")
+            },
+            _ => { assert false },
+        }
+
+        let cfg_native_dec = cfg
+        cfg_native_dec.decision_bin = dec_native_script
+        let dec_nat = dispatch_native_media_cmd(cfg_native_dec, .RunDecision {
+            model: "modernbert-guard",
+            task: "classify",
+            inputs: ["sample input"],
+            labels: ["benign", "flagged"],
+            threshold: 0.8,
+        })
+        match dec_nat {
+            .OkJson { json } => {
+                assert json.contains("\"label\":\"flagged\"")
+                assert json.contains("0.9125")
+                assert json.contains("\"passed\":true")
+            },
+            _ => { assert false },
+        }
+
+        // 7. Nonzero exit propagates structured .Error without panicking
+        let cfg_fail = cfg
+        cfg_fail.tts_bin = fail_script
+        let err_rep = dispatch_native_media_cmd(cfg_fail, .SynthesizeSpeech {
+            model: "kokoro",
+            input: "fail test",
+            voice: "af_heart",
+            response_format: "wav",
+            speed: 1.0,
+        })
+        match err_rep {
+            .Error { status, code, message } => {
+                assert status == 500u16
+                assert code == "media_runner_failed"
+                assert message.contains("simulated gpu oom failure")
+            },
+            _ => { assert false },
+        }
+    }
+}
