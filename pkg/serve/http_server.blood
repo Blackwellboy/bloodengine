@@ -75,6 +75,8 @@ pub struct HttpServerConfig {
     pub max_keepalive_requests: u32 = 64u32,
     pub keepalive_idle_timeout_ms: u64 = 30_000u64,
     pub max_batch_slots: u32 = 16u32,
+    /// Chats the loaded engine keeps apart at once (`be_engine_v2_batch_slots`). Further requests wait their turn.
+    pub engine_batch_slots: u32 = 16u32,
     pub allow_stub_placeholders: bool = false,
     pub allowed_media_dir: str = "",
 }
@@ -10796,6 +10798,9 @@ priv struct BatchClientConn {
     requests_served: u32,
     keep_alive_after_tx: bool,
     last_activity_ns: u64,
+    /// Order of arrival among requests that wait for a chat place (`0`: not waiting), and the request itself.
+    wait_ticket: u64,
+    wait_frame: Vec<u8>,
     stream_opt: Vec<BatchStreamRuntime>,
 }
 
@@ -10813,6 +10818,7 @@ pub linear struct ConcurrentBatchServerLoop {
     pub peers: Vec<BatchClientConn>,
     pub scheduler: bloodengine.runtime.BatchScheduler,
     pub next_conn_id: u64,
+    pub next_wait_ticket: u64,
     pub total_completed_requests: u64,
     pub total_closed_connections: u64,
     pub total_keepalive_reused_requests: u64,
@@ -10855,6 +10861,7 @@ pub fn ConcurrentBatchServerLoop.from_listener(
         peers: [],
         scheduler: bloodengine.runtime.BatchScheduler.new(2048u32),
         next_conn_id: 1u64,
+        next_wait_ticket: 1u64,
         total_completed_requests: 0u64,
         total_closed_connections: 0u64,
         total_keepalive_reused_requests: 0u64,
@@ -10926,6 +10933,8 @@ priv fn push_accepted_peer_with_loopback(
         requests_served: 0u32,
         keep_alive_after_tx: false,
         last_activity_ns: now_ns,
+        wait_ticket: 0u64,
+        wait_frame: [],
         stream_opt: [],
     })
 }
@@ -11934,6 +11943,27 @@ priv fn sample_batch_slot_from_logits(
     chosen
 }
 
+priv fn engine_places(cfg: HttpServerConfig) -> u32 {
+    if cfg.engine_batch_slots == 0u32 { 1u32 } else { cfg.engine_batch_slots }
+}
+
+/// Requests that can start a reply. Health, model lists, CORS checks and admin calls never wait.
+priv fn needs_chat_place(req: HttpRequest) -> bool {
+    req.method == .Post && !req.path.starts_with("/admin/")
+}
+
+/// Ticket of the request that has waited longest for a chat place, `0` when none waits.
+priv fn oldest_wait_ticket(srv: ConcurrentBatchServerLoop) -> u64 {
+    let oldest: u64 = 0u64
+    let i: u64 = 0u64
+    while i < srv.peers.len() {
+        let t = srv.peers[i].wait_ticket
+        if t > 0u64 && (oldest == 0u64 || t < oldest) { oldest = t }
+        i += 1u64
+    }
+    oldest
+}
+
 /// Drive ONE non-blocking accept + Keep-Alive I/O + lockstep `BatchScheduler` v2 step across up to `C=16` clients!
 /// Returns the number of work units completed during this tick (`0` when completely idle).
 pub fn ConcurrentBatchServerLoop.poll_and_step(
@@ -11951,6 +11981,15 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
         let phase = srv.peers[i].phase
         match phase {
             .ReadingRequest => {
+                let full = srv.scheduler.active_count() >= engine_places(state.config)
+                let waiting = srv.peers[i].wait_ticket > 0u64
+                if waiting && srv.peers[i].rx_buf.len() > 65536u64 {
+                    // Requests sent on ahead stay in the socket until the waiting one has had its turn.
+                    if full || srv.peers[i].wait_ticket != oldest_wait_ticket(srv) {
+                        i += 1u64
+                        continue
+                    }
+                }
                 let fd = srv.peer_fds.view_linear()[i]
                 let peer_closed = false
                 let recv_res = try std.sys.Net.recv_upto(fd, mut srv.peers[i].rx_buf, 16384u64)
@@ -11970,7 +12009,28 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                     },
                 }
 
-                let frame_res = try_extract_http1_frame_from_buf(mut srv.peers[i].rx_buf, state.config.max_request_body_bytes)
+                // Every chat place is taken: a new prompt would push a running reply out of the engine, so the
+                // request waits here. The one that has waited longest takes the next free place.
+                if waiting {
+                    if peer_closed {
+                        close_peer_at(mut srv, i, mut state, on_engine, false)
+                        continue
+                    }
+                    if full || srv.peers[i].wait_ticket != oldest_wait_ticket(srv) {
+                        srv.peers[i].last_activity_ns = now_ns
+                        i += 1u64
+                        continue
+                    }
+                }
+
+                let frame_res: Result<Option<Vec<u8>>, ReadHttpError> = if waiting {
+                    let held = srv.peers[i].wait_frame[0u64..srv.peers[i].wait_frame.len()].to_vec()
+                    srv.peers[i].wait_frame = []
+                    srv.peers[i].wait_ticket = 0u64
+                    .Ok(.Some(held))
+                } else {
+                    try_extract_http1_frame_from_buf(mut srv.peers[i].rx_buf, state.config.max_request_body_bytes)
+                }
                 match frame_res {
                     .Ok(.Some(frame_bytes)) => {
                         work += 1u32
@@ -11978,6 +12038,13 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                         let peer_lb = srv.peers[i].peer_is_loopback
                         match parse_http1_request(frame_bytes, peer_lb) {
                             .Ok(req) => {
+                                if !waiting && needs_chat_place(req) && (full || oldest_wait_ticket(srv) > 0u64) {
+                                    srv.peers[i].wait_frame = frame_bytes
+                                    srv.peers[i].wait_ticket = srv.next_wait_ticket
+                                    srv.next_wait_ticket += 1u64
+                                    i += 1u64
+                                    continue
+                                }
                                 if try_admit_streaming_request_into_batch(mut srv, i, mut state, req, on_engine) {
                                     let fd_s = srv.peer_fds.view_linear()[i]
                                     let (_, fatal) = flush_peer_tx(fd_s, mut srv.peers[i])

@@ -2010,6 +2010,7 @@ typedef int32_t  (*fn_be_v2_reset_session)(be_engine_v2_t *, uint64_t);
 typedef uint64_t (*fn_be_v2_phys_footprint)(void);
 typedef int32_t  (*fn_be_v2_eval_logits)(be_engine_v2_t *, uint64_t, int32_t, float *, uint32_t, uint32_t *, be_session_step_out_v2_t *);
 typedef int32_t  (*fn_be_v2_decode_batch_v2)(be_engine_v2_t *, uint32_t, const uint64_t *, const int32_t *, int32_t *, be_session_step_out_v2_t *);
+typedef uint32_t (*fn_be_v2_batch_slots)(be_engine_v2_t *);
 
 typedef struct BeMetalV2Api {
     void *dylib_handle;
@@ -2028,6 +2029,7 @@ typedef struct BeMetalV2Api {
     fn_be_v2_phys_footprint phys_footprint;
     fn_be_v2_eval_logits eval_logits;
     fn_be_v2_decode_batch_v2 decode_batch_v2;
+    fn_be_v2_batch_slots batch_slots;
 } BeMetalV2Api;
 
 #define BE_V2_MAX_HANDLES 64u
@@ -2077,6 +2079,7 @@ static int32_t try_bind_v2_dylib_locked(const char *path) {
     g_v2_api.phys_footprint = (fn_be_v2_phys_footprint)dlsym(h, "be_process_phys_footprint_bytes");
     g_v2_api.eval_logits = (fn_be_v2_eval_logits)dlsym(h, "be_engine_v2_eval_logits");
     g_v2_api.decode_batch_v2 = (fn_be_v2_decode_batch_v2)dlsym(h, "be_engine_v2_decode_batch_v2");
+    g_v2_api.batch_slots = (fn_be_v2_batch_slots)dlsym(h, "be_engine_v2_batch_slots");
     return BE_OK;
 }
 
@@ -2504,4 +2507,12 @@ int32_t be_metal_v2_decode_batch_v2(
         out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
     }
     return rc;
+}
+
+uint32_t be_metal_v2_batch_slots(uint64_t handle) {
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_batch_slots fn = g_v2_api.batch_slots;
+    pthread_mutex_unlock(&g_v2_lock);
+    return (eng && fn) ? fn(eng) : 0u;
 }

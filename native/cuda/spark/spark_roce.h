@@ -243,6 +243,33 @@ int32_t be_roce_reduce_scatter_mxfp8(
     be_roce_comm_t *comm, const void *d_in_bf16, void *d_out_bf16, size_t total_elems, void *cuda_stream);
 int32_t be_roce_allgather_fp8(
     be_roce_comm_t *comm, const void *d_in_local, void *d_out_full, size_t local_bytes, void *cuda_stream);
+/* Switchless 4-node ring relay-free BF16 AllGather (3S wire vs 4S = -25% wire, 0 CPU relay, 0-ULP) */
+int32_t be_roce_allgather_bf16_relayfree_4(
+    be_roce_comm_t *comm,
+    const void     *d_in_local_bf16,
+    void           *d_out_full_bf16,
+    size_t          shard_elems,
+    void           *cuda_stream);
+/* Switchless 4-node ring order-invariant Paired FP32 ReduceScatter (((r0+r1)+(r2+r3)), 0 CPU relay, 0-ULP) */
+int32_t be_roce_reducescatter_fp32_paired_4(
+    be_roce_comm_t *comm,
+    const float    *d_in_full_f32,
+    float          *d_out_shard_f32,
+    size_t          shard_elems,
+    void           *cuda_stream);
+/* Switchless 3-node triangle ring 1-hop full-duplex BF16 AllReduce ((r0+r1)+r2, 2S wire, 0-ULP) */
+int32_t be_roce_allreduce_bf16_triangle_3(
+    be_roce_comm_t *comm,
+    void           *d_buf_bf16,
+    size_t          elems,
+    void           *cuda_stream);
+/* Switchless 3-node triangle ring 1-hop full-duplex BF16 AllGather (2S wire, 0 relay, 0-ULP) */
+int32_t be_roce_allgather_bf16_triangle_3(
+    be_roce_comm_t *comm,
+    const void     *d_in_local_bf16,
+    void           *d_out_full_bf16,
+    size_t          shard_elems,
+    void           *cuda_stream);
 /* 1-launch zero-CPU-sync GPU-direct switchless 1-hop/2-hop ring broadcast (WS=1..4, CUDA-Graph safe, auto-chunked) */
 int32_t be_roce_broadcast_bytes(
     be_roce_comm_t *comm, void *d_buf, size_t nbytes, uint32_t root_rank, void *cuda_stream);

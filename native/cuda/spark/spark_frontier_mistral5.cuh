@@ -561,10 +561,16 @@ struct Mistral5Runtime {
     struct Node {
         NodeKind kind = bloodengine::spark::mistral5_rt::M5_NODE_LINEAR_ATTN;
         uint32_t layer_idx = 0u;
+        bool     use_plain_residual = false; /* Single-stream residual (e.g. mtp_layers.0) */
         WideResConn conn{};
         float* d_norm = nullptr; /* [dim] */
 
-        /* 'M': Linear Attention (GDN / KDA) */
+        /* Paired Shortcut MoE capture (captured from pre-mixer state BEFORE mixer writes!) */
+        bool   has_shortcut_capture  = false;
+        float* d_shortcut_read_logit = nullptr; /* [S] nullable when plain residual */
+        float* d_shortcut_pre_norm   = nullptr; /* [dim] */
+
+        /* 'M': Linear Attention (Gated DeltaProduct / GDN / KDA) */
         BeMatrix lin_wq, lin_wk, lin_wv, lin_w_beta, lin_w_decay, lin_wo_gate, lin_wo;
         float* d_q_conv_w = nullptr; float* d_k_conv_w = nullptr; float* d_v_conv_w = nullptr;
         float* d_q_conv_b = nullptr; float* d_k_conv_b = nullptr; float* d_v_conv_b = nullptr;
@@ -574,12 +580,15 @@ struct Mistral5Runtime {
         float* d_snap_qc   = nullptr; float* d_snap_kc   = nullptr; float* d_snap_vc   = nullptr;
         float* d_snap_ssm  = nullptr;
         uint32_t lin_hk_loc = 0u, lin_hv_loc = 0u, lin_dk = 0u, lin_dv = 0u, lin_conv_k = 4u;
+        uint32_t lin_num_householder = 1u;
+        float    lin_decay_lower_bound = 0.0f;
         bool lin_decay_per_channel = false;
         bool lin_o_norm_per_head   = false;
+        bool lin_norm_before_gate  = true;
         bool lin_gate_sigmoid      = false;
         bool lin_needs_allreduce   = false;
 
-        /* '*': Full Sparse Attention (NoPE, MQA n_kv_heads=1, HD=256, FP8 KV + FP8 DSA Indexer) */
+        /* '*': Full Sparse Attention (NoPE, MQA n_kv_heads=1, HD=256, FP8/BF16 KV + FP8 DSA Indexer) */
         BeMatrix attn_wq, attn_wk, attn_wv, attn_wo;
         float* d_q_norm = nullptr; float* d_k_norm = nullptr;
         uint8_t*       d_k_fp8  = nullptr; float* d_k_sc = nullptr;
@@ -589,23 +598,30 @@ struct Mistral5Runtime {
 
         /* DSA Indexer weights & FP8 key cache */
         bool     has_indexer = false;
-        float*   d_idx_q_in_norm = nullptr;
-        float*   d_idx_k_norm_w  = nullptr;
-        float*   d_idx_k_norm_b  = nullptr;
+        float*   d_idx_q_in_norm   = nullptr;
+        float*   d_idx_q_in_norm_b = nullptr;
+        float*   d_idx_k_norm_w    = nullptr;
+        float*   d_idx_k_norm_b    = nullptr;
+        float    idx_norm_eps      = 1e-6f;
+        float    idx_weights_scale = 1.0f;
         BeMatrix idx_wq_b, idx_wk, idx_weights_proj;
         uint8_t* d_idx_k_fp8 = nullptr;
         float*   d_idx_k_sc  = nullptr;
 
-        /* '-': Dense MLP */
+        /* '-': Dense MLP (SwiGLU or non-gated clamped squared ReLU) */
         BeMatrix mlp_gate, mlp_up, mlp_down;
+        bool mlp_is_relu2        = false;
         bool mlp_needs_allreduce = false;
 
-        /* 'E': Latent MoE */
+        /* 'E': Latent MoE (Shortcut or Sequential, SwiGLU or clamped squared ReLU) */
         BeMatrix moe_router;
         float*   d_lb_bias       = nullptr; /* [E] */
         BeMatrix latent_down_proj, latent_up_proj;
         float*   d_latent_norm   = nullptr; /* [L_lat] */
-        bool     has_latent      = false;
+        bool     has_latent              = false;
+        bool     latent_norm_post_expert = false; /* true: routed_expert_norm AFTER experts, BEFORE up_proj */
+        bool     uses_shortcut_in        = false; /* true: router & down_proj consume pre-mixer d_shortcut_in */
+        bool     exp_is_relu2            = false; /* true: non-gated 2-matrix w1 -> clamped_relu2 -> w2 */
         uint32_t lat_col_off     = 0u;
         uint32_t lat_col_loc     = 0u;
         bool     lat_up_sharded  = false;
@@ -618,7 +634,8 @@ struct Mistral5Runtime {
         std::vector<BeMatrix> exp_gate, exp_up, exp_down;
 
         /* Shared expert (`shortcut_moe_pos1`) */
-        bool     has_shared_expert = false;
+        bool     has_shared_expert  = false;
+        bool     sh_is_relu2        = false;
         BeMatrix sh_gate, sh_up, sh_down;
         bool     sh_needs_allreduce = false;
 
@@ -626,6 +643,7 @@ struct Mistral5Runtime {
             auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
             conn.free_gpu();
             cf(d_norm);
+            cf(d_shortcut_read_logit); cf(d_shortcut_pre_norm);
             lin_wq.free_gpu(); lin_wk.free_gpu(); lin_wv.free_gpu();
             lin_w_beta.free_gpu(); lin_w_decay.free_gpu(); lin_wo_gate.free_gpu(); lin_wo.free_gpu();
             cf(d_q_conv_w); cf(d_k_conv_w); cf(d_v_conv_w);
@@ -637,7 +655,7 @@ struct Mistral5Runtime {
             attn_wq.free_gpu(); attn_wk.free_gpu(); attn_wv.free_gpu(); attn_wo.free_gpu();
             cf(d_q_norm); cf(d_k_norm);
             cf(d_k_fp8); cf(d_k_sc); cf(d_v_fp8); cf(d_v_sc); cf(d_k_bf16); cf(d_v_bf16);
-            cf(d_idx_q_in_norm); cf(d_idx_k_norm_w); cf(d_idx_k_norm_b);
+            cf(d_idx_q_in_norm); cf(d_idx_q_in_norm_b); cf(d_idx_k_norm_w); cf(d_idx_k_norm_b);
             idx_wq_b.free_gpu(); idx_wk.free_gpu(); idx_weights_proj.free_gpu();
             cf(d_idx_k_fp8); cf(d_idx_k_sc);
 
@@ -648,7 +666,7 @@ struct Mistral5Runtime {
             if (exp_fmt == bloodengine::spark::mistral5_rt::M5_EXP_MXFP4) {
                 if (mxfp4_gate.d_w) cudaFree(const_cast<uint32_t*>(mxfp4_gate.d_w));
                 if (mxfp4_gate.d_s) cudaFree(const_cast<uint8_t*>(mxfp4_gate.d_s));
-                if (!exp_shared_gu) {
+                if (!exp_shared_gu && !exp_is_relu2) {
                     if (mxfp4_up.d_w) cudaFree(const_cast<uint32_t*>(mxfp4_up.d_w));
                     if (mxfp4_up.d_s) cudaFree(const_cast<uint8_t*>(mxfp4_up.d_s));
                 }
@@ -656,7 +674,7 @@ struct Mistral5Runtime {
                 if (mxfp4_down.d_s) cudaFree(const_cast<uint8_t*>(mxfp4_down.d_s));
             } else if (exp_fmt == bloodengine::spark::mistral5_rt::M5_EXP_BF16) {
                 if (bf16_gate.d_w) cudaFree(const_cast<__nv_bfloat16*>(bf16_gate.d_w));
-                if (!exp_shared_gu && bf16_up.d_w) cudaFree(const_cast<__nv_bfloat16*>(bf16_up.d_w));
+                if (!exp_shared_gu && !exp_is_relu2 && bf16_up.d_w) cudaFree(const_cast<__nv_bfloat16*>(bf16_up.d_w));
                 if (bf16_down.d_w) cudaFree(const_cast<__nv_bfloat16*>(bf16_down.d_w));
             } else if (exp_fmt == bloodengine::spark::mistral5_rt::M5_EXP_MOE3D) {
                 moe3d_gate.free_gpu();
@@ -675,6 +693,7 @@ struct Mistral5Runtime {
     /* Native depth=3 MoE-MTP Head Stage */
     struct MtpStage {
         bool     loaded = false;
+        bool     use_plain_residual = false;
         float*   d_enorm = nullptr;
         float*   d_hnorm = nullptr;
         BeMatrix eh_proj; /* [dim, 2*dim] */
@@ -691,7 +710,7 @@ struct Mistral5Runtime {
             eh_proj.free_gpu();
             attn_node.free_gpu();
             ffn_node.free_gpu();
-            loaded = has_attn = has_ffn = false;
+            loaded = has_attn = has_ffn = use_plain_residual = false;
         }
     };
 
@@ -700,14 +719,28 @@ struct Mistral5Runtime {
     uint32_t n_heads = 16u, n_kv_heads = 1u, head_dim = 256u;
     uint32_t vocab_size = 262144u, max_seq = 4096u;
     uint32_t num_residuals = 3u;
+    uint32_t wide_res_read_mode  = bloodengine::spark::mistral5::M5_WR_READ_SOFTMAX;
     uint32_t wide_res_write_mode = bloodengine::spark::mistral5::M5_WR_WRITE_SOFTMAX;
     uint32_t wide_res_init_mode  = 0u;
+    float    wide_res_max_forget = 0.0f;
     float    rms_eps = 1e-5f;
+
+    /* FFN activation & GDP defaults from params.json */
+    bool     ffn_is_squared_relu     = false;
+    float    relu2_clamp_scale       = 0.0f;
+    uint32_t cfg_gdp_num_householder = 1u;
+    uint32_t cfg_gdp_qk_heads        = 0u;
+    uint32_t cfg_gdp_v_heads         = 0u;
+    uint32_t cfg_gdp_qk_dim          = 0u;
+    uint32_t cfg_gdp_v_dim           = 0u;
+    bool     cfg_gdp_norm_before_gate = true;
+    float    cfg_gdp_decay_lower_bound = 0.0f;
 
     /* DSA config */
     uint32_t dsa_topk     = 2048u;
     uint32_t dsa_n_heads  = 4u;
     uint32_t dsa_head_dim = 128u;
+    float    dsa_norm_eps = 1e-5f;
     bool     dsa_nope     = true;
     bool     dsa_sharing_full = false;
     bool     use_bf16_kv  = false;
@@ -720,6 +753,7 @@ struct Mistral5Runtime {
     uint32_t moe_shared_hidden = 4096u;
     uint32_t moe_num_shared    = 1u;
     float    moe_routed_scale  = 3.16f;
+    bool     moe_bias_on_logits = false;
     bool     shortcut_moe_pos1 = true;
 
     /* TP/EP sharding descriptors (1x / 2x / 3x / 4x Sparks) */
@@ -733,33 +767,44 @@ struct Mistral5Runtime {
     std::vector<Node> nodes;
     WideResConn output_conn{};
 
-    /* Native depth=3 MoE-MTP */
+    /* Native depth=3 MoE-MTP (per-step stages OR repeated single physical layer `mtp_layers.0`) */
     uint32_t mtp_depth = 0u;
+    bool     mtp_repeated_layer = false;
+    bool     mtp_bf16_kv = false;
+    float    mtp_dsa_norm_eps = 1e-6f;
     std::vector<MtpStage> mtp_stages;
-    float*   d_last_h     = nullptr; /* [dim] cached last trunk hidden state */
-    bool     has_last_h   = false;
-    uint32_t last_h_pos   = 0u;
-    float*   d_mtp_emb    = nullptr;
-    float*   d_mtp_cat    = nullptr; /* [2*dim] */
-    float*   d_mtp_h      = nullptr; /* [dim] */
-    float*   d_mtp_R      = nullptr; /* [num_residuals * dim] */
-    int32_t* d_mtp_tok    = nullptr; /* [1] */
+    float*   d_last_h       = nullptr; /* [dim] cached last trunk hidden state */
+    bool     has_last_h     = false;
+    uint32_t last_h_pos     = 0u;
+    float*   d_mtp_emb      = nullptr; /* [mtp_buf_m_cap, dim] */
+    float*   d_mtp_cat      = nullptr; /* [mtp_buf_m_cap, 2*dim] */
+    float*   d_mtp_h        = nullptr; /* [mtp_buf_m_cap, dim] */
+    float*   d_mtp_R        = nullptr; /* [num_residuals * dim] */
+    int32_t* d_mtp_tok      = nullptr; /* [16] */
+    float*   d_mtp_sync_h   = nullptr; /* [4, dim] */
+    uint32_t mtp_buf_m_cap  = 0u;
+    float*   d_mtp_hist_h   = nullptr; /* [mtp_hist_cap, dim] lazy trunk norm history for MTP KV sync */
+    int32_t* d_mtp_hist_ids = nullptr; /* [mtp_hist_cap] */
+    uint32_t mtp_hist_cap   = 0u;
+    uint32_t mtp_hist_len   = 0u;
+    uint32_t mtp_kv_pos     = 0u;
     bool     spec_snap_ready = false;
 
     /* Runtime scratch buffers (zero per-step cudaMalloc after warmup / graph prealloc!) */
     uint32_t scratch_m_cap  = 0u;
     float*   d_R            = nullptr; /* [M, num_residuals, dim] */
     float*   d_x_mix        = nullptr; /* [M, dim] */
+    float*   d_shortcut_in  = nullptr; /* [M, dim] pre-mixer shortcut MoE input */
     float*   d_sub_out      = nullptr; /* [M, dim] */
     float*   d_sh_out       = nullptr; /* [M, dim] */
     float*   d_lin_q        = nullptr; /* [M, max_lin_q] */
-    float*   d_lin_k        = nullptr; /* [M, max_lin_q] */
+    float*   d_lin_k        = nullptr; /* [M, max_lin_k] */
     float*   d_lin_v        = nullptr; /* [M, max_lin_v] */
-    float*   d_lin_qkv      = nullptr; /* [M, 2*max_lin_q + max_lin_v] */
-    float*   d_lin_beta     = nullptr; /* [M, max_lin_hv] */
+    float*   d_lin_qkv      = nullptr; /* [M, max_lin_q + max_lin_k + max_lin_v] */
+    float*   d_lin_beta     = nullptr; /* [M, max_lin_b] */
     float*   d_lin_decay    = nullptr; /* [M, max_lin_dec] */
-    float*   d_lin_gate     = nullptr; /* [M, max_lin_v] */
-    float*   d_lin_y        = nullptr; /* [M, max_lin_v] */
+    float*   d_lin_gate     = nullptr; /* [M, max_lin_o] */
+    float*   d_lin_y        = nullptr; /* [M, max_lin_o] */
     float*   d_attn_q       = nullptr; /* [M, q_heads_loc * head_dim] */
     float*   d_attn_k       = nullptr; /* [M, n_kv_heads * head_dim] */
     float*   d_attn_v       = nullptr; /* [M, n_kv_heads * head_dim] */
@@ -778,7 +823,7 @@ struct Mistral5Runtime {
     float*   d_lat_norm     = nullptr; /* [M, moe_latent_dim] */
     float*   d_lat_out      = nullptr; /* [M, moe_latent_dim] */
     float*   d_lat_slice    = nullptr; /* [M, moe_latent_dim] */
-    uint32_t max_lin_q = 0u, max_lin_v = 0u, max_lin_hv = 0u, max_lin_dec = 0u;
+    uint32_t max_lin_q = 0u, max_lin_k = 0u, max_lin_v = 0u, max_lin_b = 0u, max_lin_dec = 0u, max_lin_o = 0u;
 
     /* Shared WY-64 TC prefill scratch + MoE scratches */
     bloodengine::spark::hybrids::SparkGdnWy64Scratch wy64_sc{};
@@ -786,23 +831,25 @@ struct Mistral5Runtime {
     bloodengine::spark::moe3d::Moe3DScratch          moe3d_sc{};
     size_t cap_m3_rg = 0u, cap_m3_ru = 0u, cap_m3_act = 0u, cap_m3_ar = 0u, cap_m3_ut = 0u, cap_m3_ids = 0u;
 
-    /* Dynamic-Pos CUDA Graphs for M=1..16 (lg: 0=no-logits, 1=full-logits, 2=cert-head) */
-    static constexpr uint32_t kMaxGraphM = 16u;
+    /* Dynamic-Pos CUDA Graphs for M=1..16 (lg: 0=no-logits, 1=full-logits, 2=cert-head, 3=verify-snap) */
+    static constexpr uint32_t kMaxGraphM    = 16u;
+    static constexpr uint32_t kMaxSpecSlots = 4u;
     int32_t*        d_graph_pos = nullptr; /* [1] */
     int32_t*        h_pos_pin   = nullptr; /* [1] */
-    cudaGraph_t     graphs[kMaxGraphM + 1u][3]{};
-    cudaGraphExec_t graph_execs[kMaxGraphM + 1u][3]{};
-    uint64_t        graph_launches[kMaxGraphM + 1u][3]{};
-    const int32_t*  graph_ids_ptr[kMaxGraphM + 1u][3]{};
-    uint32_t        graph_hits[kMaxGraphM + 1u][3]{};
-    bool            graph_ready[kMaxGraphM + 1u][3]{};
+    cudaGraph_t     graphs[kMaxGraphM + 1u][4]{};
+    cudaGraphExec_t graph_execs[kMaxGraphM + 1u][4]{};
+    uint64_t        graph_launches[kMaxGraphM + 1u][4]{};
+    const int32_t*  graph_ids_ptr[kMaxGraphM + 1u][4]{};
+    uint32_t        graph_hits[kMaxGraphM + 1u][4]{};
+    bool            graph_ready[kMaxGraphM + 1u][4]{};
     bool            graph_eligible = false;
+    uint32_t        graph_scratch_rows = kMaxGraphM;
 
     bool has_native_spec() const { return loaded && mtp_depth > 0u && !mtp_stages.empty(); }
 
     void destroy_graphs() {
         for (uint32_t m = 0u; m <= kMaxGraphM; ++m) {
-            for (uint32_t lg = 0u; lg < 3u; ++lg) {
+            for (uint32_t lg = 0u; lg < 4u; ++lg) {
                 if (graph_ready[m][lg]) {
                     cudaGraphExecDestroy(graph_execs[m][lg]);
                     cudaGraphDestroy(graphs[m][lg]);
@@ -823,20 +870,22 @@ struct Mistral5Runtime {
             return cudaMalloc(&p, elems * sizeof(float)) == cudaSuccess;
         };
         if (m_need > scratch_m_cap) {
+            destroy_graphs();
             bool ok = true;
-            ok = ok && realloc_f(d_R,        static_cast<size_t>(m_need) * num_residuals * dim);
-            ok = ok && realloc_f(d_x_mix,    static_cast<size_t>(m_need) * dim);
-            ok = ok && realloc_f(d_sub_out,  static_cast<size_t>(m_need) * dim);
-            ok = ok && realloc_f(d_sh_out,   static_cast<size_t>(m_need) * dim);
+            ok = ok && realloc_f(d_R,           static_cast<size_t>(m_need) * num_residuals * dim);
+            ok = ok && realloc_f(d_x_mix,       static_cast<size_t>(m_need) * dim);
+            ok = ok && realloc_f(d_shortcut_in, static_cast<size_t>(m_need) * dim);
+            ok = ok && realloc_f(d_sub_out,     static_cast<size_t>(m_need) * dim);
+            ok = ok && realloc_f(d_sh_out,      static_cast<size_t>(m_need) * dim);
             if (max_lin_q > 0u || max_lin_v > 0u) {
                 ok = ok && realloc_f(d_lin_q,     static_cast<size_t>(m_need) * std::max(max_lin_q, 1u));
-                ok = ok && realloc_f(d_lin_k,     static_cast<size_t>(m_need) * std::max(max_lin_q, 1u));
+                ok = ok && realloc_f(d_lin_k,     static_cast<size_t>(m_need) * std::max(max_lin_k, 1u));
                 ok = ok && realloc_f(d_lin_v,     static_cast<size_t>(m_need) * std::max(max_lin_v, 1u));
-                ok = ok && realloc_f(d_lin_qkv,   static_cast<size_t>(m_need) * (2u * max_lin_q + max_lin_v));
-                ok = ok && realloc_f(d_lin_beta,  static_cast<size_t>(m_need) * std::max(max_lin_hv, 1u));
+                ok = ok && realloc_f(d_lin_qkv,   static_cast<size_t>(m_need) * (max_lin_q + max_lin_k + max_lin_v));
+                ok = ok && realloc_f(d_lin_beta,  static_cast<size_t>(m_need) * std::max(max_lin_b, 1u));
                 ok = ok && realloc_f(d_lin_decay, static_cast<size_t>(m_need) * std::max(max_lin_dec, 1u));
-                ok = ok && realloc_f(d_lin_gate,  static_cast<size_t>(m_need) * std::max(max_lin_v, 1u));
-                ok = ok && realloc_f(d_lin_y,     static_cast<size_t>(m_need) * std::max(max_lin_v, 1u));
+                ok = ok && realloc_f(d_lin_gate,  static_cast<size_t>(m_need) * std::max(max_lin_o, 1u));
+                ok = ok && realloc_f(d_lin_y,     static_cast<size_t>(m_need) * std::max(max_lin_o, 1u));
             }
             ok = ok && realloc_f(d_attn_q, static_cast<size_t>(m_need) * q_heads_loc * head_dim);
             ok = ok && realloc_f(d_attn_k, static_cast<size_t>(m_need) * n_kv_heads * head_dim);
@@ -864,12 +913,14 @@ struct Mistral5Runtime {
     bool ensure_dsa_buffers(uint32_t M, uint32_t score_stride) {
         const size_t need_sc = static_cast<size_t>(M) * score_stride;
         if (need_sc > idx_scores_cap) {
+            destroy_graphs();
             if (d_idx_scores) { cudaFree(d_idx_scores); d_idx_scores = nullptr; }
             if (cudaMalloc(&d_idx_scores, need_sc * sizeof(float)) != cudaSuccess) return false;
             idx_scores_cap = need_sc;
         }
         const size_t need_tk = static_cast<size_t>(M) * dsa_topk;
         if (need_tk > idx_topk_cap) {
+            destroy_graphs();
             if (d_idx_topk) { cudaFree(d_idx_topk); d_idx_topk = nullptr; }
             if (cudaMalloc(&d_idx_topk, need_tk * sizeof(int32_t)) != cudaSuccess) return false;
             idx_topk_cap = need_tk;
@@ -895,25 +946,55 @@ struct Mistral5Runtime {
         return false;
     }
 
+    bool ensure_mtp_buffers(uint32_t M) {
+        if (M <= mtp_buf_m_cap) return true;
+        const uint32_t m_need = std::max<uint32_t>(M, 16u);
+        auto realloc_f = [](float*& p, size_t elems) -> bool {
+            if (p) { cudaFree(p); p = nullptr; }
+            return cudaMalloc(&p, elems * sizeof(float)) == cudaSuccess;
+        };
+        if (!realloc_f(d_mtp_emb, static_cast<size_t>(m_need) * dim) ||
+            !realloc_f(d_mtp_cat, static_cast<size_t>(m_need) * 2u * dim) ||
+            !realloc_f(d_mtp_h,   static_cast<size_t>(m_need) * dim)) {
+            return false;
+        }
+        mtp_buf_m_cap = m_need;
+        return true;
+    }
+
     bool load_single_node(
         be_engine* e, const TensorStore& ts,
         const std::string& lp, uint32_t layer_idx, NodeKind kind,
-        Node& N, uint64_t& tot_bytes, uint64_t& kv_tot)
+        Node& N, uint64_t& tot_bytes, uint64_t& kv_tot,
+        bool plain_residual = false, bool force_bf16_kv = false, float override_dsa_eps = 0.0f)
     {
         using namespace bloodengine::spark::mistral5_rt;
         N.kind = kind;
         N.layer_idx = layer_idx;
+        N.use_plain_residual = plain_residual;
         const uint32_t wmode = e->opts.weight_mode;
 
         if (kind == M5_NODE_LINEAR_ATTN || kind == M5_NODE_SPARSE_ATTN) {
-            load_wide_conn(ts, { lp + ".attention_connection", lp + ".attn_connection", lp + ".mixer_connection", lp + ".connection" }, N.conn, tot_bytes);
+            if (!plain_residual) {
+                load_wide_conn(ts, { lp + ".attention_connection", lp + ".attn_connection", lp + ".mixer_connection", lp + ".connection" }, N.conn, tot_bytes);
+            }
             const std::string nm = m5_find_vec(ts, {
                 lp + ".attention_norm.weight", lp + ".input_layernorm.weight",
                 lp + ".norm.weight", lp + ".mixer_norm.weight"
             });
             if (!nm.empty()) load_vec_f32(ts, nm, &N.d_norm, nullptr, &tot_bytes, 0u, 0u, dim);
+            /* Paired shortcut MoE capture (`shortcut_moe_reader` + `shortcut_moe_pre_norm`) */
+            if (ts.has(lp + ".shortcut_moe_pre_norm.weight")) {
+                load_vec_f32(ts, lp + ".shortcut_moe_pre_norm.weight", &N.d_shortcut_pre_norm, nullptr, &tot_bytes, 0u, 0u, dim);
+                if (!plain_residual && ts.has(lp + ".shortcut_moe_reader.read_logit")) {
+                    load_vec_f32(ts, lp + ".shortcut_moe_reader.read_logit", &N.d_shortcut_read_logit, nullptr, &tot_bytes);
+                }
+                N.has_shortcut_capture = true;
+            }
         } else {
-            load_wide_conn(ts, { lp + ".moe_connection", lp + ".ffn_connection", lp + ".mlp_connection", lp + ".connection" }, N.conn, tot_bytes);
+            if (!plain_residual) {
+                load_wide_conn(ts, { lp + ".ffn_connection", lp + ".moe_connection", lp + ".mlp_connection", lp + ".connection" }, N.conn, tot_bytes);
+            }
             const std::string nm = m5_find_vec(ts, {
                 lp + ".ffn_norm.weight", lp + ".post_attention_layernorm.weight",
                 lp + ".moe_norm.weight", lp + ".input_layernorm.weight", lp + ".norm.weight"
@@ -934,7 +1015,7 @@ struct Mistral5Runtime {
             const std::string p_wo = m5_find_prefix(ts, { abase + ".wo", abase + ".o_proj", abase + ".out_proj" });
             if (p_wq.empty() || p_wk.empty() || p_wv.empty() || p_wb.empty() || p_wd.empty() || p_wo.empty()) return false;
 
-            /* Infer exact (H_k, D_k, H_v, D_v, decay_per_channel, conv_k) from tensor shapes! */
+            /* Infer exact (H_k, D_k, H_v, D_v, H_r=num_householder, decay_per_channel, conv_k) from tensor shapes! */
             auto get_rows = [&](const std::string& p) -> uint32_t {
                 const TensorEntry* te = ts.get(p + ".weight");
                 if (!te) te = ts.get(p + ".weight_packed");
@@ -943,20 +1024,32 @@ struct Mistral5Runtime {
                 return (te && !te->shape.empty()) ? static_cast<uint32_t>(te->shape[0]) : 0u;
             };
             const uint32_t full_q_dim = get_rows(p_wq);
+            const uint32_t full_k_dim = get_rows(p_wk);
             const uint32_t full_v_dim = get_rows(p_wv);
-            const uint32_t full_hv    = get_rows(p_wb);
+            const uint32_t full_b_dim = get_rows(p_wb);
             const uint32_t full_dec   = get_rows(p_wd);
-            if (full_q_dim == 0u || full_v_dim == 0u || full_hv == 0u || (full_v_dim % full_hv) != 0u) return false;
-            const uint32_t dv = full_v_dim / full_hv;
-            uint32_t dk = dv;
-            uint32_t full_hk = (dk > 0u && (full_q_dim % dk) == 0u) ? (full_q_dim / dk) : full_hv;
-            if (full_hk == 0u || (full_hv % full_hk) != 0u) {
-                full_hk = full_hv;
-                dk = full_q_dim / full_hk;
-            }
-            const bool dec_per_ch = (full_dec == full_hv * dk);
+            if (full_q_dim == 0u || full_k_dim == 0u || full_v_dim == 0u || full_b_dim == 0u) return false;
 
-            /* TP shard across linear-attn value heads when divisible (keeps GQA ratio intact!) */
+            uint32_t h_r = (full_k_dim >= full_q_dim && (full_k_dim % full_q_dim) == 0u)
+                         ? (full_k_dim / full_q_dim) : cfg_gdp_num_householder;
+            if (h_r == 0u) h_r = 1u;
+            if ((full_b_dim % h_r) != 0u || (full_v_dim % h_r) != 0u) return false;
+
+            const uint32_t full_hv    = full_b_dim / h_r;
+            const uint32_t full_o_dim = full_v_dim / h_r;
+            if (full_hv == 0u || (full_o_dim % full_hv) != 0u) return false;
+            const uint32_t dv = full_o_dim / full_hv;
+            uint32_t full_hk = (cfg_gdp_qk_heads > 0u && (full_q_dim % cfg_gdp_qk_heads) == 0u)
+                             ? cfg_gdp_qk_heads : ((dv > 0u && (full_q_dim % dv) == 0u && (full_hv % (full_q_dim / dv)) == 0u)
+                                                   ? (full_q_dim / dv) : full_hv);
+            if (full_hk == 0u || (full_hv % full_hk) != 0u || (full_q_dim % full_hk) != 0u) {
+                full_hk = full_hv;
+            }
+            const uint32_t dk = full_q_dim / full_hk;
+            if (dk == 0u || full_k_dim != full_hk * h_r * dk || full_v_dim != full_hv * h_r * dv) return false;
+            const bool dec_per_ch = (h_r == 1u) && (full_dec == full_hv * dk);
+
+            /* TP shard across heads (head-major [H, H_r, D] slices cleanly!) */
             const uint32_t gqa_ratio = full_hv / full_hk;
             uint32_t hk_s = 0u, hk_c = full_hk;
             uint32_t hv_s = 0u, hv_c = full_hv;
@@ -967,28 +1060,34 @@ struct Mistral5Runtime {
                 hv_c = hk_c * gqa_ratio;
                 sharded = true;
             }
-            N.lin_hk_loc = hk_c;
-            N.lin_hv_loc = hv_c;
-            N.lin_dk     = dk;
-            N.lin_dv     = dv;
+            N.lin_hk_loc            = hk_c;
+            N.lin_hv_loc            = hv_c;
+            N.lin_dk                = dk;
+            N.lin_dv                = dv;
+            N.lin_num_householder   = h_r;
+            N.lin_decay_lower_bound = cfg_gdp_decay_lower_bound;
             N.lin_decay_per_channel = dec_per_ch;
+            N.lin_norm_before_gate  = cfg_gdp_norm_before_gate;
             N.lin_needs_allreduce   = sharded;
 
-            const uint32_t q_r0 = hk_s * dk, q_rc = hk_c * dk;
-            const uint32_t v_r0 = hv_s * dv, v_rc = hv_c * dv;
+            const uint32_t q_r0 = hk_s * dk,       q_rc = hk_c * dk;
+            const uint32_t k_r0 = hk_s * h_r * dk, k_rc = hk_c * h_r * dk;
+            const uint32_t v_r0 = hv_s * h_r * dv, v_rc = hv_c * h_r * dv;
+            const uint32_t b_r0 = hv_s * h_r,      b_rc = hv_c * h_r;
+            const uint32_t o_r0 = hv_s * dv,       o_rc = hv_c * dv;
             const uint32_t d_r0 = dec_per_ch ? (hv_s * dk) : hv_s;
             const uint32_t d_rc = dec_per_ch ? (hv_c * dk) : hv_c;
 
             if (!m5_load_matrix_slice(ts, p_wq, full_q_dim, dim, q_r0, q_rc, 0u, dim, wmode, N.lin_wq, tot_bytes) ||
-                !m5_load_matrix_slice(ts, p_wk, full_q_dim, dim, q_r0, q_rc, 0u, dim, wmode, N.lin_wk, tot_bytes) ||
+                !m5_load_matrix_slice(ts, p_wk, full_k_dim, dim, k_r0, k_rc, 0u, dim, wmode, N.lin_wk, tot_bytes) ||
                 !m5_load_matrix_slice(ts, p_wv, full_v_dim, dim, v_r0, v_rc, 0u, dim, wmode, N.lin_wv, tot_bytes) ||
-                !m5_load_matrix_slice(ts, p_wb, full_hv,    dim, hv_s, hv_c, 0u, dim, wmode, N.lin_w_beta, tot_bytes) ||
+                !m5_load_matrix_slice(ts, p_wb, full_b_dim, dim, b_r0, b_rc, 0u, dim, wmode, N.lin_w_beta, tot_bytes) ||
                 !m5_load_matrix_slice(ts, p_wd, full_dec,   dim, d_r0, d_rc, 0u, dim, wmode, N.lin_w_decay, tot_bytes) ||
-                !m5_load_matrix_slice(ts, p_wo, dim, full_v_dim, 0u, dim, v_r0, v_rc, wmode, N.lin_wo, tot_bytes, tp_rank == 0u)) {
+                !m5_load_matrix_slice(ts, p_wo, dim, full_o_dim, 0u, dim, o_r0, o_rc, wmode, N.lin_wo, tot_bytes, tp_rank == 0u)) {
                 return false;
             }
             if (!p_wg.empty()) {
-                if (!m5_load_matrix_slice(ts, p_wg, full_v_dim, dim, v_r0, v_rc, 0u, dim, wmode, N.lin_wo_gate, tot_bytes)) return false;
+                if (!m5_load_matrix_slice(ts, p_wg, full_o_dim, dim, o_r0, o_rc, 0u, dim, wmode, N.lin_wo_gate, tot_bytes)) return false;
             }
 
             /* Conv1d weights (`q_conv1d`, `k_conv1d`, `v_conv1d`) */
@@ -1001,7 +1100,7 @@ struct Mistral5Runtime {
                 if (ts.has(bn)) load_vec_f32(ts, bn, &d_b, nullptr, &tot_bytes, r0, rc);
             };
             load_conv(abase + ".q_conv1d.weight", abase + ".q_conv1d.bias", q_r0, q_rc, N.d_q_conv_w, N.d_q_conv_b);
-            load_conv(abase + ".k_conv1d.weight", abase + ".k_conv1d.bias", q_r0, q_rc, N.d_k_conv_w, N.d_k_conv_b);
+            load_conv(abase + ".k_conv1d.weight", abase + ".k_conv1d.bias", k_r0, k_rc, N.d_k_conv_w, N.d_k_conv_b);
             load_conv(abase + ".v_conv1d.weight", abase + ".v_conv1d.bias", v_r0, v_rc, N.d_v_conv_w, N.d_v_conv_b);
 
             /* Decay params (`decay.A_log`, `decay.dt_bias`) & `o_norm` */
@@ -1029,9 +1128,9 @@ struct Mistral5Runtime {
                 const TensorEntry* ote = ts.get(on_n);
                 uint64_t oelems = 1u;
                 if (ote) for (auto s : ote->shape) oelems *= s;
-                if (oelems == full_v_dim) {
+                if (oelems == full_o_dim) {
                     N.lin_o_norm_per_head = true;
-                    load_vec_f32(ts, on_n, &N.d_o_norm, &olen, &tot_bytes, v_r0, v_rc);
+                    load_vec_f32(ts, on_n, &N.d_o_norm, &olen, &tot_bytes, o_r0, o_rc);
                 } else {
                     N.lin_o_norm_per_head = false;
                     load_vec_f32(ts, on_n, &N.d_o_norm, &olen, &tot_bytes);
@@ -1041,22 +1140,25 @@ struct Mistral5Runtime {
             /* Allocate Conv1d & SSM recurrent state */
             const uint32_t km1 = (N.lin_conv_k > 1u) ? (N.lin_conv_k - 1u) : 1u;
             const size_t q_cb = static_cast<size_t>(q_rc) * km1 * sizeof(float);
+            const size_t k_cb = static_cast<size_t>(k_rc) * km1 * sizeof(float);
             const size_t v_cb = static_cast<size_t>(v_rc) * km1 * sizeof(float);
             const size_t sb   = static_cast<size_t>(hv_c) * dk * dv * sizeof(float);
             if (cudaMalloc(&N.d_q_conv_st, q_cb) != cudaSuccess ||
-                cudaMalloc(&N.d_k_conv_st, q_cb) != cudaSuccess ||
+                cudaMalloc(&N.d_k_conv_st, k_cb) != cudaSuccess ||
                 cudaMalloc(&N.d_v_conv_st, v_cb) != cudaSuccess ||
                 cudaMalloc(&N.d_ssm_st,    sb)   != cudaSuccess) return false;
             cudaMemset(N.d_q_conv_st, 0, q_cb);
-            cudaMemset(N.d_k_conv_st, 0, q_cb);
+            cudaMemset(N.d_k_conv_st, 0, k_cb);
             cudaMemset(N.d_v_conv_st, 0, v_cb);
             cudaMemset(N.d_ssm_st,    0, sb);
-            kv_tot += q_cb * 2ULL + v_cb + sb;
+            kv_tot += q_cb + k_cb + v_cb + sb;
 
-            max_lin_q   = std::max(max_lin_q, q_rc);
-            max_lin_v   = std::max(max_lin_v, v_rc);
-            max_lin_hv  = std::max(max_lin_hv, hv_c);
+            max_lin_q   = std::max(max_lin_q,   q_rc);
+            max_lin_k   = std::max(max_lin_k,   k_rc);
+            max_lin_v   = std::max(max_lin_v,   v_rc);
+            max_lin_b   = std::max(max_lin_b,   b_rc);
             max_lin_dec = std::max(max_lin_dec, d_rc);
+            max_lin_o   = std::max(max_lin_o,   o_rc);
             return true;
         }
 
@@ -1087,9 +1189,9 @@ struct Mistral5Runtime {
             if (!qn.empty()) load_vec_f32(ts, qn, &N.d_q_norm, nullptr, &tot_bytes);
             if (!kn.empty()) load_vec_f32(ts, kn, &N.d_k_norm, nullptr, &tot_bytes);
 
-            /* Allocate FP8 E4M3 g32 KV cache (or BF16 KV cache if requested) */
+            /* Allocate FP8 E4M3 g32 KV cache (or BF16 KV cache if requested / MTP fp8_kv_cache=false) */
             const uint32_t n_grp = (head_dim + 31u) >> 5u;
-            if (use_bf16_kv) {
+            if (use_bf16_kv || force_bf16_kv) {
                 const size_t kb = static_cast<size_t>(max_seq) * n_kv_heads * head_dim * sizeof(__nv_bfloat16);
                 if (cudaMalloc(&N.d_k_bf16, kb) != cudaSuccess || cudaMalloc(&N.d_v_bf16, kb) != cudaSuccess) return false;
                 kv_tot += kb * 2ULL;
@@ -1112,9 +1214,14 @@ struct Mistral5Runtime {
                     !m5_load_matrix_slice(ts, ix_wp, dsa_n_heads, dim, 0u, dsa_n_heads, 0u, dim, wmode, N.idx_weights_proj, tot_bytes)) {
                     return false;
                 }
-                if (ts.has(ix + ".q_input_norm.weight")) load_vec_f32(ts, ix + ".q_input_norm.weight", &N.d_idx_q_in_norm, nullptr, &tot_bytes);
-                if (ts.has(ix + ".k_norm.weight"))       load_vec_f32(ts, ix + ".k_norm.weight", &N.d_idx_k_norm_w, nullptr, &tot_bytes);
-                if (ts.has(ix + ".k_norm.bias"))         load_vec_f32(ts, ix + ".k_norm.bias",   &N.d_idx_k_norm_b, nullptr, &tot_bytes);
+                if (ts.has(ix + ".q_input_norm.weight")) load_vec_f32(ts, ix + ".q_input_norm.weight", &N.d_idx_q_in_norm,   nullptr, &tot_bytes);
+                if (ts.has(ix + ".q_input_norm.bias"))   load_vec_f32(ts, ix + ".q_input_norm.bias",   &N.d_idx_q_in_norm_b, nullptr, &tot_bytes);
+                if (ts.has(ix + ".k_norm.weight"))       load_vec_f32(ts, ix + ".k_norm.weight",       &N.d_idx_k_norm_w,    nullptr, &tot_bytes);
+                if (ts.has(ix + ".k_norm.bias"))         load_vec_f32(ts, ix + ".k_norm.bias",         &N.d_idx_k_norm_b,    nullptr, &tot_bytes);
+                N.idx_norm_eps = (override_dsa_eps > 0.0f) ? override_dsa_eps : dsa_norm_eps;
+                N.idx_weights_scale = (N.d_idx_q_in_norm_b != nullptr)
+                                    ? (1.0f / sqrtf(static_cast<float>(dsa_head_dim * dsa_n_heads)))
+                                    : 1.0f;
                 const size_t ikb = static_cast<size_t>(max_seq) * dsa_head_dim;
                 const size_t isb = static_cast<size_t>(max_seq) * sizeof(float);
                 if (cudaMalloc(&N.d_idx_k_fp8, ikb) != cudaSuccess || cudaMalloc(&N.d_idx_k_sc, isb) != cudaSuccess) return false;
@@ -1125,19 +1232,28 @@ struct Mistral5Runtime {
         }
 
         if (kind == M5_NODE_DENSE_MLP) {
-            const std::string p_g = m5_find_prefix(ts, { lp + ".feed_forward.w1", lp + ".mlp.gate_proj", lp + ".feed_forward.gate_proj" });
-            const std::string p_u = m5_find_prefix(ts, { lp + ".feed_forward.w3", lp + ".mlp.up_proj",   lp + ".feed_forward.up_proj" });
-            const std::string p_d = m5_find_prefix(ts, { lp + ".feed_forward.w2", lp + ".mlp.down_proj", lp + ".feed_forward.down_proj" });
+            const std::string p_g = m5_find_prefix(ts, { lp + ".ffn.ffn.w1", lp + ".feed_forward.w1", lp + ".mlp.gate_proj", lp + ".feed_forward.gate_proj" });
+            const std::string p_u = m5_find_prefix(ts, { lp + ".ffn.ffn.w3", lp + ".feed_forward.w3", lp + ".mlp.up_proj",   lp + ".feed_forward.up_proj" });
+            const std::string p_d = m5_find_prefix(ts, { lp + ".ffn.ffn.w2", lp + ".feed_forward.w2", lp + ".mlp.down_proj", lp + ".feed_forward.down_proj" });
             if (p_d.empty()) return false;
             if (!p_g.empty() && !p_u.empty()) {
+                N.mlp_is_relu2 = false;
                 if (!m5_load_matrix_slice(ts, p_g, hidden_dim, dim, mlp_start, mlp_loc, 0u, dim, wmode, N.mlp_gate, tot_bytes) ||
                     !m5_load_matrix_slice(ts, p_u, hidden_dim, dim, mlp_start, mlp_loc, 0u, dim, wmode, N.mlp_up, tot_bytes) ||
+                    !m5_load_matrix_slice(ts, p_d, dim, hidden_dim, 0u, dim, mlp_start, mlp_loc, wmode, N.mlp_down, tot_bytes, tp_rank == 0u)) {
+                    return false;
+                }
+            } else if (!p_g.empty() && p_u.empty()) {
+                /* Non-gated 2-matrix clamped squared ReLU dense FFN (`w1 -> clamped_relu2 -> w2`) */
+                N.mlp_is_relu2 = true;
+                if (!m5_load_matrix_slice(ts, p_g, hidden_dim, dim, mlp_start, mlp_loc, 0u, dim, wmode, N.mlp_gate, tot_bytes) ||
                     !m5_load_matrix_slice(ts, p_d, dim, hidden_dim, 0u, dim, mlp_start, mlp_loc, wmode, N.mlp_down, tot_bytes, tp_rank == 0u)) {
                     return false;
                 }
             } else {
                 const std::string p_gu = m5_find_prefix(ts, { lp + ".feed_forward.w13", lp + ".mlp.gate_up_proj" });
                 if (p_gu.empty()) return false;
+                N.mlp_is_relu2 = false;
                 if (!m5_load_matrix_slice(ts, p_gu, 2u * hidden_dim, dim, mlp_start, mlp_loc, 0u, dim, wmode, N.mlp_gate, tot_bytes) ||
                     !m5_load_matrix_slice(ts, p_gu, 2u * hidden_dim, dim, hidden_dim + mlp_start, mlp_loc, 0u, dim, wmode, N.mlp_up, tot_bytes) ||
                     !m5_load_matrix_slice(ts, p_d, dim, hidden_dim, 0u, dim, mlp_start, mlp_loc, wmode, N.mlp_down, tot_bytes, tp_rank == 0u)) {
@@ -1151,7 +1267,7 @@ struct Mistral5Runtime {
         /* M5_NODE_LATENT_MOE ('E') */
         {
             const std::string p_r = m5_find_prefix(ts, {
-                lp + ".feed_forward.gate", lp + ".feed_forward.router",
+                lp + ".gate", lp + ".feed_forward.gate", lp + ".feed_forward.router",
                 lp + ".mlp.gate", lp + ".mlp.router", lp + ".moe.gate"
             });
             if (p_r.empty()) return false;
@@ -1159,29 +1275,35 @@ struct Mistral5Runtime {
             if (!m5_load_matrix_slice(ts, p_r, moe_num_experts, dim, 0u, moe_num_experts, 0u, dim, 0u, N.moe_router, tot_bytes)) return false;
 
             const std::string lb = m5_find_vec(ts, {
+                fbase + ".router_biases",
                 fbase + ".load_balancing_bias", fbase + ".gate.load_balancing_bias",
                 fbase + ".router.load_balancing_bias", fbase + ".gate.e_score_correction_bias",
                 fbase + ".e_score_correction_bias"
             });
             if (!lb.empty()) load_vec_f32(ts, lb, &N.d_lb_bias, nullptr, &tot_bytes, 0u, 0u, moe_num_experts);
 
-            /* Latent down-proj + expert_latent_rms_norm + latent up-proj */
+            /* Latent down-proj + latent RMSNorm (post-expert `routed_expert_norm` OR pre-expert legacy) + latent up-proj */
             uint32_t exp_in_dim = dim;
             const std::string p_ld = m5_find_prefix(ts, {
-                fbase + ".latent_down_proj", fbase + ".expert_latent_down_proj", fbase + ".routed_expert_down_proj"
+                fbase + ".routed_expert_down_proj", fbase + ".latent_down_proj", fbase + ".expert_latent_down_proj"
             });
             const std::string p_lu = m5_find_prefix(ts, {
-                fbase + ".latent_up_proj", fbase + ".expert_latent_up_proj", fbase + ".routed_expert_up_proj"
+                fbase + ".routed_expert_up_proj", fbase + ".latent_up_proj", fbase + ".expert_latent_up_proj"
             });
             if (moe_latent_dim > 0u && !p_ld.empty() && !p_lu.empty()) {
                 N.has_latent = true;
                 exp_in_dim   = moe_latent_dim;
                 if (!m5_load_matrix_slice(ts, p_ld, moe_latent_dim, dim, 0u, moe_latent_dim, 0u, dim, wmode, N.latent_down_proj, tot_bytes)) return false;
-                const std::string ln = m5_find_vec(ts, {
-                    fbase + ".expert_latent_rms_norm.weight", fbase + ".latent_rms_norm.weight",
-                    fbase + ".routed_expert_norm.weight"
-                });
-                if (!ln.empty()) load_vec_f32(ts, ln, &N.d_latent_norm, nullptr, &tot_bytes, 0u, 0u, moe_latent_dim);
+                if (ts.has(fbase + ".routed_expert_norm.weight")) {
+                    load_vec_f32(ts, fbase + ".routed_expert_norm.weight", &N.d_latent_norm, nullptr, &tot_bytes, 0u, 0u, moe_latent_dim);
+                    N.latent_norm_post_expert = true;
+                } else {
+                    const std::string ln = m5_find_vec(ts, {
+                        fbase + ".expert_latent_rms_norm.weight", fbase + ".latent_rms_norm.weight"
+                    });
+                    if (!ln.empty()) load_vec_f32(ts, ln, &N.d_latent_norm, nullptr, &tot_bytes, 0u, 0u, moe_latent_dim);
+                    N.latent_norm_post_expert = false;
+                }
 
                 /* Column-shard latent_up_proj across TP ranks if aligned, else replicate! */
                 const uint32_t l_align = m5_pick_align(moe_latent_dim, tp_ws);
@@ -1207,8 +1329,8 @@ struct Mistral5Runtime {
 
             bool loaded_exp = false;
 
-            /* 1. Stacked 3D MXFP4 (PackMxfp4RoutedExperts / MLX 4-bit MXFP4) */
-            if (!loaded_exp && !s3_d.empty() && (!s3_gu.empty() || (!s3_g.empty() && !s3_u.empty()))) {
+            /* 1. Stacked 3D MXFP4 (gated w13 / w1+w3 OR non-gated 2-matrix w1+w2) */
+            if (!loaded_exp && !s3_d.empty() && (!s3_gu.empty() || !s3_g.empty())) {
                 if (!s3_gu.empty()) {
                     if (m5_load_mxfp4_3d_proj(ts, s3_gu, ep_start, ep_count, 2u * moe_exp_hidden, 0u, 2u * moe_exp_hidden, exp_in_dim, N.mxfp4_gate, tot_bytes) &&
                         m5_load_mxfp4_3d_proj(ts, s3_d,  ep_start, ep_count, exp_in_dim, 0u, exp_in_dim, moe_exp_hidden, N.mxfp4_down, tot_bytes)) {
@@ -1218,13 +1340,22 @@ struct Mistral5Runtime {
                         N.mxfp4_up = N.mxfp4_gate;
                         N.mxfp4_up.row_offset = moe_exp_hidden;
                         N.exp_shared_gu = true;
+                        N.exp_is_relu2  = false;
+                        N.exp_fmt = M5_EXP_MXFP4;
+                        loaded_exp = true;
+                    }
+                } else if (!s3_u.empty()) {
+                    if (m5_load_mxfp4_3d_proj(ts, s3_g, ep_start, ep_count, moe_exp_hidden, 0u, moe_exp_hidden, exp_in_dim, N.mxfp4_gate, tot_bytes) &&
+                        m5_load_mxfp4_3d_proj(ts, s3_u, ep_start, ep_count, moe_exp_hidden, 0u, moe_exp_hidden, exp_in_dim, N.mxfp4_up,   tot_bytes) &&
+                        m5_load_mxfp4_3d_proj(ts, s3_d, ep_start, ep_count, exp_in_dim,     0u, exp_in_dim,     moe_exp_hidden, N.mxfp4_down, tot_bytes)) {
+                        N.exp_is_relu2 = false;
                         N.exp_fmt = M5_EXP_MXFP4;
                         loaded_exp = true;
                     }
                 } else {
                     if (m5_load_mxfp4_3d_proj(ts, s3_g, ep_start, ep_count, moe_exp_hidden, 0u, moe_exp_hidden, exp_in_dim, N.mxfp4_gate, tot_bytes) &&
-                        m5_load_mxfp4_3d_proj(ts, s3_u, ep_start, ep_count, moe_exp_hidden, 0u, moe_exp_hidden, exp_in_dim, N.mxfp4_up,   tot_bytes) &&
                         m5_load_mxfp4_3d_proj(ts, s3_d, ep_start, ep_count, exp_in_dim,     0u, exp_in_dim,     moe_exp_hidden, N.mxfp4_down, tot_bytes)) {
+                        N.exp_is_relu2 = true;
                         N.exp_fmt = M5_EXP_MXFP4;
                         loaded_exp = true;
                     }
@@ -1261,8 +1392,8 @@ struct Mistral5Runtime {
                 }
             }
 
-            /* 4. Stacked 3D BF16 / F16 / F32 */
-            if (!loaded_exp && !s3_d.empty() && (!s3_gu.empty() || (!s3_g.empty() && !s3_u.empty()))) {
+            /* 4. Stacked 3D BF16 / F16 / F32 (gated or non-gated) */
+            if (!loaded_exp && !s3_d.empty() && (!s3_gu.empty() || !s3_g.empty())) {
                 if (!s3_gu.empty()) {
                     if (m5_load_bf16_3d_proj(ts, s3_gu, ep_start, ep_count, 2u * moe_exp_hidden, 0u, 2u * moe_exp_hidden, exp_in_dim, N.bf16_gate, tot_bytes) &&
                         m5_load_bf16_3d_proj(ts, s3_d,  ep_start, ep_count, exp_in_dim, 0u, exp_in_dim, moe_exp_hidden, N.bf16_down, tot_bytes)) {
@@ -1272,30 +1403,69 @@ struct Mistral5Runtime {
                         N.bf16_up = N.bf16_gate;
                         N.bf16_up.row_offset = moe_exp_hidden;
                         N.exp_shared_gu = true;
+                        N.exp_is_relu2  = false;
+                        N.exp_fmt = M5_EXP_BF16;
+                        loaded_exp = true;
+                    }
+                } else if (!s3_u.empty()) {
+                    if (m5_load_bf16_3d_proj(ts, s3_g, ep_start, ep_count, moe_exp_hidden, 0u, moe_exp_hidden, exp_in_dim, N.bf16_gate, tot_bytes) &&
+                        m5_load_bf16_3d_proj(ts, s3_u, ep_start, ep_count, moe_exp_hidden, 0u, moe_exp_hidden, exp_in_dim, N.bf16_up,   tot_bytes) &&
+                        m5_load_bf16_3d_proj(ts, s3_d, ep_start, ep_count, exp_in_dim, 0u, exp_in_dim, moe_exp_hidden, N.bf16_down, tot_bytes)) {
+                        N.exp_is_relu2 = false;
                         N.exp_fmt = M5_EXP_BF16;
                         loaded_exp = true;
                     }
                 } else {
                     if (m5_load_bf16_3d_proj(ts, s3_g, ep_start, ep_count, moe_exp_hidden, 0u, moe_exp_hidden, exp_in_dim, N.bf16_gate, tot_bytes) &&
-                        m5_load_bf16_3d_proj(ts, s3_u, ep_start, ep_count, moe_exp_hidden, 0u, moe_exp_hidden, exp_in_dim, N.bf16_up,   tot_bytes) &&
                         m5_load_bf16_3d_proj(ts, s3_d, ep_start, ep_count, exp_in_dim, 0u, exp_in_dim, moe_exp_hidden, N.bf16_down, tot_bytes)) {
+                        N.exp_is_relu2 = true;
                         N.exp_fmt = M5_EXP_BF16;
                         loaded_exp = true;
                     }
                 }
             }
 
-            /* 5. Per-expert (`experts.{e}.{w1/gate_proj, w3/up_proj, w2/down_proj}`) across MXFP4 / NVFP4 / Affine / BF16 / EXL3 / GGUF */
+            /* 5. Per-expert (`experts.{e}.{w1/gate_proj, [w3/up_proj], w2/down_proj}`) across MXFP4 / NVFP4 / Affine / BF16 / EXL3 / GGUF */
             if (!loaded_exp) {
                 const std::string p0_base = fbase + ".experts." + std::to_string(ep_start);
                 const std::string gn = m5_has_prefix(ts, p0_base + ".w1") ? "w1" : "gate_proj";
                 const std::string un = m5_has_prefix(ts, p0_base + ".w3") ? "w3" : "up_proj";
                 const std::string dn = m5_has_prefix(ts, p0_base + ".w2") ? "w2" : "down_proj";
+                const bool has_up_exp = m5_has_prefix(ts, p0_base + "." + un);
                 const std::string ex_pref = fbase + ".experts";
 
-                if (m5_load_mxfp4_per_expert(ts, ex_pref, gn, ep_start, ep_count, moe_exp_hidden, exp_in_dim, N.mxfp4_gate, tot_bytes) &&
-                    m5_load_mxfp4_per_expert(ts, ex_pref, un, ep_start, ep_count, moe_exp_hidden, exp_in_dim, N.mxfp4_up,   tot_bytes) &&
-                    m5_load_mxfp4_per_expert(ts, ex_pref, dn, ep_start, ep_count, exp_in_dim, moe_exp_hidden, N.mxfp4_down, tot_bytes)) {
+                if (!has_up_exp) {
+                    /* Official NemoChonk non-gated 2-matrix per-expert MXFP4 / BF16 (`w1` + `w2`)! */
+                    if (m5_load_mxfp4_per_expert(ts, ex_pref, gn, ep_start, ep_count, moe_exp_hidden, exp_in_dim, N.mxfp4_gate, tot_bytes) &&
+                        m5_load_mxfp4_per_expert(ts, ex_pref, dn, ep_start, ep_count, exp_in_dim, moe_exp_hidden, N.mxfp4_down, tot_bytes)) {
+                        N.exp_is_relu2 = true;
+                        N.exp_fmt = M5_EXP_MXFP4;
+                        loaded_exp = true;
+                    } else if (m5_load_bf16_per_expert(ts, ex_pref, gn, ep_start, ep_count, moe_exp_hidden, exp_in_dim, N.bf16_gate, tot_bytes) &&
+                               m5_load_bf16_per_expert(ts, ex_pref, dn, ep_start, ep_count, exp_in_dim, moe_exp_hidden, N.bf16_down, tot_bytes)) {
+                        N.exp_is_relu2 = true;
+                        N.exp_fmt = M5_EXP_BF16;
+                        loaded_exp = true;
+                    } else if (m5_has_prefix(ts, p0_base + "." + gn) && m5_has_prefix(ts, p0_base + "." + dn)) {
+                        N.exp_gate.resize(ep_count);
+                        N.exp_down.resize(ep_count);
+                        loaded_exp = true;
+                        for (uint32_t ei = 0u; ei < ep_count; ++ei) {
+                            const std::string ep = ex_pref + "." + std::to_string(ep_start + ei);
+                            if (!m5_load_matrix_slice(ts, ep + "." + gn, moe_exp_hidden, exp_in_dim, 0u, moe_exp_hidden, 0u, exp_in_dim, wmode, N.exp_gate[ei], tot_bytes, false) ||
+                                !m5_load_matrix_slice(ts, ep + "." + dn, exp_in_dim, moe_exp_hidden, 0u, exp_in_dim, 0u, moe_exp_hidden, wmode, N.exp_down[ei], tot_bytes, false)) {
+                                loaded_exp = false;
+                                break;
+                            }
+                        }
+                        if (loaded_exp) {
+                            N.exp_is_relu2 = true;
+                            N.exp_fmt = M5_EXP_PEREXP;
+                        }
+                    }
+                } else if (m5_load_mxfp4_per_expert(ts, ex_pref, gn, ep_start, ep_count, moe_exp_hidden, exp_in_dim, N.mxfp4_gate, tot_bytes) &&
+                           m5_load_mxfp4_per_expert(ts, ex_pref, un, ep_start, ep_count, moe_exp_hidden, exp_in_dim, N.mxfp4_up,   tot_bytes) &&
+                           m5_load_mxfp4_per_expert(ts, ex_pref, dn, ep_start, ep_count, exp_in_dim, moe_exp_hidden, N.mxfp4_down, tot_bytes)) {
                     N.exp_fmt = M5_EXP_MXFP4;
                     loaded_exp = true;
                 } else if (load_moe3d_nvfp4_experts(ts, ex_pref, gn, ep_start, ep_count, moe_exp_hidden, 0u, moe_exp_hidden, exp_in_dim, 0u, exp_in_dim, N.moe3d_gate, tot_bytes) &&
@@ -1314,7 +1484,6 @@ struct Mistral5Runtime {
                     N.exp_fmt = M5_EXP_BF16;
                     loaded_exp = true;
                 } else if (m5_has_prefix(ts, p0_base + "." + gn) && m5_has_prefix(ts, p0_base + "." + un) && m5_has_prefix(ts, p0_base + "." + dn)) {
-                    /* Universal EXL3 / GGUF / mixed per-expert BeMatrix fallback! */
                     N.exp_gate.resize(ep_count);
                     N.exp_up.resize(ep_count);
                     N.exp_down.resize(ep_count);
@@ -1333,15 +1502,24 @@ struct Mistral5Runtime {
             }
             if (!loaded_exp) return false;
 
-            /* Optional shared expert (`shortcut_moe_pos1`) */
-            const std::string p_sg = m5_find_prefix(ts, { fbase + ".shared_expert.w1", fbase + ".shared_experts.w1", fbase + ".shared_expert.gate_proj", fbase + ".shared_experts.gate_proj" });
-            const std::string p_su = m5_find_prefix(ts, { fbase + ".shared_expert.w3", fbase + ".shared_experts.w3", fbase + ".shared_expert.up_proj",   fbase + ".shared_experts.up_proj" });
-            const std::string p_sd = m5_find_prefix(ts, { fbase + ".shared_expert.w2", fbase + ".shared_experts.w2", fbase + ".shared_expert.down_proj", fbase + ".shared_experts.down_proj" });
-            if (!p_sg.empty() && !p_su.empty() && !p_sd.empty()) {
-                if (!m5_load_matrix_slice(ts, p_sg, moe_shared_hidden, dim, sh_start, sh_loc, 0u, dim, wmode, N.sh_gate, tot_bytes) ||
-                    !m5_load_matrix_slice(ts, p_su, moe_shared_hidden, dim, sh_start, sh_loc, 0u, dim, wmode, N.sh_up,   tot_bytes) ||
-                    !m5_load_matrix_slice(ts, p_sd, dim, moe_shared_hidden, 0u, dim, sh_start, sh_loc, wmode, N.sh_down, tot_bytes, tp_rank == 0u)) {
-                    return false;
+            /* Optional shared expert (`shortcut_moe_pos1`, gated SwiGLU OR non-gated 2-matrix clamped_relu2) */
+            const std::string p_sg = m5_find_prefix(ts, { fbase + ".shared_experts.w1", fbase + ".shared_expert.w1", fbase + ".shared_experts.gate_proj", fbase + ".shared_expert.gate_proj" });
+            const std::string p_su = m5_find_prefix(ts, { fbase + ".shared_experts.w3", fbase + ".shared_expert.w3", fbase + ".shared_experts.up_proj",   fbase + ".shared_expert.up_proj" });
+            const std::string p_sd = m5_find_prefix(ts, { fbase + ".shared_experts.w2", fbase + ".shared_expert.w2", fbase + ".shared_experts.down_proj", fbase + ".shared_expert.down_proj" });
+            if (!p_sg.empty() && !p_sd.empty()) {
+                if (!p_su.empty()) {
+                    N.sh_is_relu2 = false;
+                    if (!m5_load_matrix_slice(ts, p_sg, moe_shared_hidden, dim, sh_start, sh_loc, 0u, dim, wmode, N.sh_gate, tot_bytes) ||
+                        !m5_load_matrix_slice(ts, p_su, moe_shared_hidden, dim, sh_start, sh_loc, 0u, dim, wmode, N.sh_up,   tot_bytes) ||
+                        !m5_load_matrix_slice(ts, p_sd, dim, moe_shared_hidden, 0u, dim, sh_start, sh_loc, wmode, N.sh_down, tot_bytes, tp_rank == 0u)) {
+                        return false;
+                    }
+                } else {
+                    N.sh_is_relu2 = true;
+                    if (!m5_load_matrix_slice(ts, p_sg, moe_shared_hidden, dim, sh_start, sh_loc, 0u, dim, wmode, N.sh_gate, tot_bytes) ||
+                        !m5_load_matrix_slice(ts, p_sd, dim, moe_shared_hidden, 0u, dim, sh_start, sh_loc, wmode, N.sh_down, tot_bytes, tp_rank == 0u)) {
+                        return false;
+                    }
                 }
                 N.has_shared_expert  = true;
                 N.sh_needs_allreduce = (tp_ws > 1u);
@@ -1372,7 +1550,39 @@ struct Mistral5Runtime {
         head_dim   = static_cast<uint32_t>(cfg->get_i64("head_dim", 256));
         vocab_size = static_cast<uint32_t>(cfg->get_i64("vocab_size", 262144));
         rms_eps    = static_cast<float>(cfg->get_f64("norm_eps", cfg->get_f64("rms_norm_eps", 1e-5)));
-        const bool tie_emb = cfg->get_bool("tie_word_embeddings", root_cfg.get_bool("tie_word_embeddings", false));
+        const bool tie_emb = cfg->get_bool("tied_embeddings",
+            cfg->get_bool("tie_word_embeddings", root_cfg.get_bool("tie_word_embeddings", false)));
+
+        /* Non-gated clamped squared ReLU config */
+        const std::string ffn_type_s = cfg->get_str("ffn_type", "");
+        ffn_is_squared_relu = (ffn_type_s == "squared_relu");
+        relu2_clamp_scale   = static_cast<float>(cfg->get_f64("squared_relu_tanh_clamp_scale",
+                                  cfg->get_f64("activation_clamp_value", ffn_is_squared_relu ? 16.0 : 0.0)));
+
+        /* GDP (`gdp`) config */
+        cfg_gdp_num_householder   = 1u;
+        cfg_gdp_qk_heads          = 0u;
+        cfg_gdp_v_heads           = 0u;
+        cfg_gdp_qk_dim            = 0u;
+        cfg_gdp_v_dim             = 0u;
+        cfg_gdp_norm_before_gate  = true;
+        cfg_gdp_decay_lower_bound = 0.0f;
+        if (const JVal* gdp_cfg = cfg->get("gdp"); gdp_cfg && gdp_cfg->kind == JVal::JObj) {
+            cfg_gdp_num_householder = static_cast<uint32_t>(gdp_cfg->get_i64("num_householder", 1));
+            cfg_gdp_qk_heads        = static_cast<uint32_t>(gdp_cfg->get_i64("n_qk_heads", 0));
+            cfg_gdp_v_heads         = static_cast<uint32_t>(gdp_cfg->get_i64("n_v_heads", 0));
+            cfg_gdp_qk_dim          = static_cast<uint32_t>(gdp_cfg->get_i64("qk_head_dim", 0));
+            cfg_gdp_v_dim           = static_cast<uint32_t>(gdp_cfg->get_i64("v_head_dim", 0));
+            if (gdp_cfg->get_str("output_gate", "") == "mamba2") {
+                cfg_gdp_norm_before_gate = false;
+            }
+            if (const JVal* dec_cfg = gdp_cfg->get("decay"); dec_cfg && dec_cfg->kind == JVal::JObj) {
+                const JVal* lb = dec_cfg->get("lower_bound");
+                if (lb && lb->kind == JVal::JNum) {
+                    cfg_gdp_decay_lower_bound = static_cast<float>(lb->num);
+                }
+            }
+        }
 
         /* Parse hybrid_layer_pattern (string or array of strings) */
         std::string pattern;
@@ -1396,17 +1606,34 @@ struct Mistral5Runtime {
         if (!wr_cfg) {
             if (const JVal* res = cfg->get("residual")) wr_cfg = res->get("wide_residual");
         }
+        const bool official_wr_schema =
+            ts.has("wide_residual_readout.read_logit") ||
+            (wr_cfg && wr_cfg->kind == JVal::JObj && (wr_cfg->has("retention") || wr_cfg->has("write_init_scale")));
         if (wr_cfg && wr_cfg->kind == JVal::JObj) {
             num_residuals = static_cast<uint32_t>(wr_cfg->get_i64("num_residuals", 3));
-            const std::string wm = wr_cfg->get_str("write_mode", "softmax");
-            if (wm == "sigmoid") wide_res_write_mode = M5_WR_WRITE_SIGMOID;
-            else if (wm == "sigmoid_2x") wide_res_write_mode = M5_WR_WRITE_SIGMOID_2X;
-            else wide_res_write_mode = M5_WR_WRITE_SOFTMAX;
-            wide_res_init_mode = (wr_cfg->get_str("init_mode", "replicate") == "stream0") ? 1u : 0u;
+            if (official_wr_schema) {
+                wide_res_read_mode  = M5_WR_READ_SIGMOID;
+                wide_res_write_mode = M5_WR_WRITE_SIGMOID_2X;
+                wide_res_init_mode  = 0u; /* wide_embedding=false -> replicate x_emb to all S streams */
+                const JVal* ret_cfg = wr_cfg->get("retention");
+                wide_res_max_forget = static_cast<float>((ret_cfg && ret_cfg->kind == JVal::JObj)
+                                                         ? ret_cfg->get_f64("max_forget", 0.1) : 0.1);
+            } else {
+                wide_res_read_mode = (wr_cfg->get_str("read_mode", "softmax") == "sigmoid")
+                                   ? M5_WR_READ_SIGMOID : M5_WR_READ_SOFTMAX;
+                const std::string wm = wr_cfg->get_str("write_mode", "softmax");
+                if (wm == "sigmoid") wide_res_write_mode = M5_WR_WRITE_SIGMOID;
+                else if (wm == "sigmoid_2x") wide_res_write_mode = M5_WR_WRITE_SIGMOID_2X;
+                else wide_res_write_mode = M5_WR_WRITE_SOFTMAX;
+                wide_res_init_mode  = (wr_cfg->get_str("init_mode", "replicate") == "stream0") ? 1u : 0u;
+                wide_res_max_forget = static_cast<float>(wr_cfg->get_f64("max_forget", 0.0));
+            }
         } else {
-            num_residuals = 3u;
-            wide_res_write_mode = M5_WR_WRITE_SOFTMAX;
+            num_residuals       = 3u;
+            wide_res_read_mode  = official_wr_schema ? M5_WR_READ_SIGMOID    : M5_WR_READ_SOFTMAX;
+            wide_res_write_mode = official_wr_schema ? M5_WR_WRITE_SIGMOID_2X : M5_WR_WRITE_SOFTMAX;
             wide_res_init_mode  = 0u;
+            wide_res_max_forget = official_wr_schema ? 0.1f : 0.0f;
         }
         if (num_residuals == 0u || num_residuals > kM5MaxStreams) num_residuals = 3u;
 
@@ -1416,12 +1643,15 @@ struct Mistral5Runtime {
             dsa_topk         = static_cast<uint32_t>(dsa_cfg->get_i64("topk", dsa_cfg->get_i64("index_topk", 2048)));
             dsa_n_heads      = static_cast<uint32_t>(dsa_cfg->get_i64("n_heads", dsa_cfg->get_i64("index_n_heads", (dim <= 4096u) ? 4 : 8)));
             dsa_head_dim     = static_cast<uint32_t>(dsa_cfg->get_i64("head_dim", dsa_cfg->get_i64("index_head_dim", 128)));
-            dsa_nope         = dsa_cfg->get_bool("nope", true);
-            dsa_sharing_full = (dsa_cfg->get_str("sharing", "off") == "full");
+            dsa_norm_eps     = static_cast<float>(dsa_cfg->get_f64("norm_eps", static_cast<double>(rms_eps)));
+            dsa_nope         = dsa_cfg->get_bool("nope", dsa_cfg->get_bool("match_nope", true));
+            const std::string sh_str = dsa_cfg->get_str("sharing", "off");
+            dsa_sharing_full = (sh_str == "full" || sh_str.find("shared") != std::string::npos);
         } else {
             dsa_topk         = static_cast<uint32_t>(cfg->get_i64("dsa_topk", cfg->get_i64("index_topk", 2048)));
             dsa_n_heads      = static_cast<uint32_t>(cfg->get_i64("dsa_n_heads", (dim <= 4096u) ? 4 : 8));
             dsa_head_dim     = static_cast<uint32_t>(cfg->get_i64("dsa_head_dim", 128));
+            dsa_norm_eps     = rms_eps;
             dsa_nope         = cfg->get_bool("dsa_nope", true);
             dsa_sharing_full = (cfg->get_str("dsa_sharing", "off") == "full");
         }
@@ -1447,22 +1677,34 @@ struct Mistral5Runtime {
             if (k2 && cfg->has(k2)) return cfg->get_f64(k2, def);
             return def;
         };
-        moe_num_experts   = static_cast<uint32_t>(get_moe_i64("num_experts", "n_routed_experts", 512));
-        moe_top_k         = static_cast<uint32_t>(get_moe_i64("top_k", "num_experts_per_tok", 10));
-        moe_exp_hidden    = static_cast<uint32_t>(get_moe_i64("expert_hidden_dim", "moe_intermediate_size", 4096));
-        moe_latent_dim    = static_cast<uint32_t>(get_moe_i64("expert_latent_dim", "moe_latent_dim", 0));
-        moe_num_shared    = static_cast<uint32_t>(get_moe_i64("num_shared_experts", "n_shared_experts", 1));
-        moe_shared_hidden = static_cast<uint32_t>(get_moe_i64("shared_expert_hidden_dim", "shared_expert_intermediate_size", static_cast<int64_t>(moe_exp_hidden)));
-        moe_routed_scale  = static_cast<float>(get_moe_f64("routed_scale", "routed_scaling_factor", 3.16));
-        shortcut_moe_pos1 = (moe_cfg && moe_cfg->kind == JVal::JObj)
-                          ? moe_cfg->get_bool("shortcut_moe_pos1", true)
-                          : cfg->get_bool("shortcut_moe_pos1", true);
+        moe_num_experts    = static_cast<uint32_t>(get_moe_i64("num_experts", "n_routed_experts", 512));
+        moe_top_k          = static_cast<uint32_t>(get_moe_i64("top_k", "num_experts_per_tok", 10));
+        moe_exp_hidden     = static_cast<uint32_t>(get_moe_i64("expert_hidden_dim", "moe_intermediate_size", 4096));
+        moe_latent_dim     = static_cast<uint32_t>(get_moe_i64("expert_latent_dim", "moe_latent_dim", 0));
+        moe_num_shared     = static_cast<uint32_t>(get_moe_i64("num_shared_experts", "n_shared_experts", 1));
+        moe_shared_hidden  = static_cast<uint32_t>(get_moe_i64("shared_expert_hidden_dim", "shared_expert_intermediate_size", static_cast<int64_t>(moe_exp_hidden)));
+        moe_routed_scale   = static_cast<float>(get_moe_f64("routed_scale", "routed_scaling_factor", 3.16));
+        shortcut_moe_pos1  = (moe_cfg && moe_cfg->kind == JVal::JObj)
+                           ? moe_cfg->get_bool("shortcut_moe_pos1", true)
+                           : cfg->get_bool("shortcut_moe_pos1", true);
+        const std::string rbs = (moe_cfg && moe_cfg->kind == JVal::JObj)
+                              ? moe_cfg->get_str("router_bias_space", "score")
+                              : cfg->get_str("router_bias_space", "score");
+        moe_bias_on_logits = (rbs == "logit");
 
         /* MTP config */
         const JVal* mtp_cfg = cfg->get("mtp");
         uint32_t cfg_mtp_depth = 0u;
+        mtp_bf16_kv      = use_bf16_kv;
+        mtp_dsa_norm_eps = dsa_norm_eps;
         if (mtp_cfg && mtp_cfg->kind == JVal::JObj) {
             cfg_mtp_depth = static_cast<uint32_t>(mtp_cfg->get_i64("depth", mtp_cfg->get_i64("num_nextn_predict_layers", 3)));
+            if (const JVal* mdsa = mtp_cfg->get("dsa"); mdsa && mdsa->kind == JVal::JObj) {
+                mtp_dsa_norm_eps = static_cast<float>(mdsa->get_f64("norm_eps", static_cast<double>(dsa_norm_eps)));
+                if (mdsa->has("fp8_kv_cache") && !mdsa->get_bool("fp8_kv_cache", true)) {
+                    mtp_bf16_kv = true;
+                }
+            }
         } else {
             cfg_mtp_depth = static_cast<uint32_t>(cfg->get_i64("mtp_depth", cfg->get_i64("num_nextn_predict_layers", 0)));
         }
@@ -1502,7 +1744,7 @@ struct Mistral5Runtime {
 
         if (!m5_load_matrix_slice(ts, p_emb, vocab_size, dim, 0u, vocab_size, 0u, dim, 0u, e->embed_tokens, tot_bytes, false)) return false;
         if (!load_vec_f32(ts, p_fn, &e->d_final_norm, nullptr, &tot_bytes, 0u, 0u, dim)) return false;
-        load_wide_conn(ts, { "output_connection", "model.output_connection", "final_connection" }, output_conn, tot_bytes);
+        load_wide_conn(ts, { "wide_residual_readout", "output_connection", "model.output_connection", "final_connection" }, output_conn, tot_bytes);
 
         if (!tie_emb && !p_lm.empty()) {
             const bool can_b16 = (tp_ws > 1u) && ((vocab_size % (16u * tp_ws)) == 0u);
@@ -1517,21 +1759,24 @@ struct Mistral5Runtime {
             e->tie_embeddings = true;
         }
 
-        /* 4. Load Hybrid Layer Pattern Nodes (`M`, `*`, `-`, `E`) */
+        /* 4. Load Hybrid Layer Pattern Nodes (`M`, `*`, `-`, `E`) — supports BOTH paired Megatron indices
+         *    (where `E` at pattern index `pi` lives under `layers.{pi - 1}`) AND per-pattern-index indices! */
+        auto layer_exists = [&](const std::string& s) -> bool {
+            return ts.has(s + ".attention_norm.weight") || ts.has(s + ".ffn_norm.weight") ||
+                   ts.has(s + ".input_layernorm.weight") || ts.has(s + ".post_attention_layernorm.weight") ||
+                   m5_has_prefix(ts, s + ".attention.wq") || m5_has_prefix(ts, s + ".ffn.ffn.w1") ||
+                   m5_has_prefix(ts, s + ".feed_forward.w1") || m5_has_prefix(ts, s + ".gate") ||
+                   m5_has_prefix(ts, s + ".feed_forward.gate") || m5_has_prefix(ts, s + ".mlp.gate") ||
+                   m5_has_prefix(ts, s + ".self_attn.q_proj") || m5_has_prefix(ts, s + ".mlp.gate_proj");
+        };
         auto detect_lp = [&](uint32_t li) -> std::string {
             const std::string s1 = "layers." + std::to_string(li);
             const std::string s2 = "model.layers." + std::to_string(li);
             const std::string s3 = "language_model.model.layers." + std::to_string(li);
             for (const auto& s : { s1, s2, s3 }) {
-                if (ts.has(s + ".attention_norm.weight") || ts.has(s + ".ffn_norm.weight") ||
-                    ts.has(s + ".input_layernorm.weight") || ts.has(s + ".post_attention_layernorm.weight") ||
-                    m5_has_prefix(ts, s + ".attention.wq") || m5_has_prefix(ts, s + ".feed_forward.w1") ||
-                    m5_has_prefix(ts, s + ".feed_forward.gate") || m5_has_prefix(ts, s + ".mlp.gate") ||
-                    m5_has_prefix(ts, s + ".self_attn.q_proj") || m5_has_prefix(ts, s + ".mlp.gate_proj")) {
-                    return s;
-                }
+                if (layer_exists(s)) return s;
             }
-            return s1;
+            return std::string();
         };
 
         auto char_to_kind = [](char ch) -> NodeKind {
@@ -1546,68 +1791,127 @@ struct Mistral5Runtime {
         nodes.reserve(pattern.size());
 
         for (size_t pi = 0u; pi < pattern.size(); ++pi) {
-            const uint32_t li = paired_pattern ? static_cast<uint32_t>(pi >> 1u) : static_cast<uint32_t>(pi);
-            const std::string lp = detect_lp(li);
+            const NodeKind kind = char_to_kind(pattern[pi]);
+            uint32_t li = paired_pattern ? static_cast<uint32_t>(pi >> 1u) : static_cast<uint32_t>(pi);
+            std::string lp = detect_lp(li);
+            /* Official Megatron paired checkpoint: `E` at pattern index `pi` lives under `layers.{pi - 1}`! */
+            if (kind == M5_NODE_LATENT_MOE && lp.empty() && pi > 0u) {
+                li = static_cast<uint32_t>(pi - 1u);
+                lp = detect_lp(li);
+            }
+            if (lp.empty()) lp = "layers." + std::to_string(li);
+
+            const bool prev_captured = (kind == M5_NODE_LATENT_MOE && !nodes.empty() && nodes.back().has_shortcut_capture);
             nodes.emplace_back();
-            if (!load_single_node(e, ts, lp, li, char_to_kind(pattern[pi]), nodes.back(), tot_bytes, kv_tot)) {
+            if (!load_single_node(e, ts, lp, li, kind, nodes.back(), tot_bytes, kv_tot)) {
                 free_gpu();
                 return false;
             }
+            if (prev_captured) {
+                nodes.back().uses_shortcut_in = true;
+            }
         }
 
-        /* 5. Load Optional Native depth=3 MoE-MTP Heads (`mtp.layers.{d}` / `mtp.{d}` / `model.mtp.{d}`) */
+        /* 5. Load Optional Native depth=3 MoE-MTP Heads:
+         *    (A) Official repeated physical layer `mtp_layers.0.*` + `mtp_norm_e`/`mtp_norm_h`/`mtp_linear`/`mtp_norm`
+         *    (B) Legacy per-step stages `mtp.layers.{0..2}` / `mtp.{0..2}` / `model.mtp.{0..2}` */
         mtp_depth = 0u;
+        mtp_repeated_layer = false;
         if (cfg_mtp_depth > 0u) {
-            for (uint32_t d = 0u; d < std::min<uint32_t>(cfg_mtp_depth, 3u); ++d) {
-                const std::string mp = [&]() -> std::string {
-                    for (const std::string& cand : {
-                        "mtp.layers." + std::to_string(d),
-                        "mtp." + std::to_string(d),
-                        "model.mtp." + std::to_string(d),
-                        "model.mtp.layers." + std::to_string(d)
-                    }) {
-                        if (m5_has_prefix(ts, cand + ".eh_proj") || ts.has(cand + ".enorm.weight") ||
-                            ts.has(cand + ".attention_norm.weight") || ts.has(cand + ".input_layernorm.weight")) {
-                            return cand;
+            if (ts.has("mtp_layers.0.attention_norm.weight") && m5_has_prefix(ts, "mtp_linear")) {
+                MtpStage st{};
+                st.use_plain_residual = true;
+                if (ts.has("mtp_norm_e.weight")) load_vec_f32(ts, "mtp_norm_e.weight", &st.d_enorm,    nullptr, &tot_bytes, 0u, 0u, dim);
+                if (ts.has("mtp_norm_h.weight")) load_vec_f32(ts, "mtp_norm_h.weight", &st.d_hnorm,    nullptr, &tot_bytes, 0u, 0u, dim);
+                if (ts.has("mtp_norm.weight"))   load_vec_f32(ts, "mtp_norm.weight",   &st.d_out_norm, nullptr, &tot_bytes, 0u, 0u, dim);
+                if (m5_load_matrix_slice(ts, "mtp_linear", dim, 2u * dim, 0u, dim, 0u, 2u * dim, e->opts.weight_mode, st.eh_proj, tot_bytes)) {
+                    const std::string mp = "mtp_layers.0";
+                    if (m5_has_prefix(ts, mp + ".attention.wq")) {
+                        st.has_attn = load_single_node(e, ts, mp, 0u, M5_NODE_SPARSE_ATTN, st.attn_node, tot_bytes, kv_tot,
+                                                       true, mtp_bf16_kv, mtp_dsa_norm_eps);
+                    }
+                    if (m5_has_prefix(ts, mp + ".gate") || m5_has_prefix(ts, mp + ".feed_forward.gate")) {
+                        st.has_ffn = load_single_node(e, ts, mp, 0u, M5_NODE_LATENT_MOE, st.ffn_node, tot_bytes, kv_tot, true);
+                        if (st.has_ffn && st.has_attn && st.attn_node.has_shortcut_capture) {
+                            st.ffn_node.uses_shortcut_in = true;
+                        }
+                    } else if (m5_has_prefix(ts, mp + ".ffn.ffn.w1") || m5_has_prefix(ts, mp + ".feed_forward.w1")) {
+                        st.has_ffn = load_single_node(e, ts, mp, 0u, M5_NODE_DENSE_MLP, st.ffn_node, tot_bytes, kv_tot, true);
+                    }
+                    if (st.has_attn && st.has_ffn) {
+                        st.loaded = true;
+                        mtp_stages.push_back(std::move(st));
+                        mtp_repeated_layer = true;
+                        mtp_depth = std::min<uint32_t>(cfg_mtp_depth, 3u);
+                    } else {
+                        st.free_gpu();
+                    }
+                } else {
+                    st.free_gpu();
+                }
+            } else {
+                for (uint32_t d = 0u; d < std::min<uint32_t>(cfg_mtp_depth, 3u); ++d) {
+                    const std::string mp = [&]() -> std::string {
+                        for (const std::string& cand : {
+                            "mtp.layers." + std::to_string(d),
+                            "mtp." + std::to_string(d),
+                            "model.mtp." + std::to_string(d),
+                            "model.mtp.layers." + std::to_string(d)
+                        }) {
+                            if (m5_has_prefix(ts, cand + ".eh_proj") || ts.has(cand + ".enorm.weight") ||
+                                ts.has(cand + ".attention_norm.weight") || ts.has(cand + ".input_layernorm.weight")) {
+                                return cand;
+                            }
+                        }
+                        return std::string();
+                    }();
+                    if (mp.empty()) break;
+
+                    MtpStage st{};
+                    const std::string en = m5_find_vec(ts, { mp + ".enorm.weight", mp + ".embed_norm.weight" });
+                    const std::string hn = m5_find_vec(ts, { mp + ".hnorm.weight", mp + ".hidden_norm.weight" });
+                    if (!en.empty()) load_vec_f32(ts, en, &st.d_enorm, nullptr, &tot_bytes, 0u, 0u, dim);
+                    if (!hn.empty()) load_vec_f32(ts, hn, &st.d_hnorm, nullptr, &tot_bytes, 0u, 0u, dim);
+                    const std::string eh = m5_find_prefix(ts, { mp + ".eh_proj", mp + ".proj" });
+                    if (!eh.empty()) {
+                        if (!m5_load_matrix_slice(ts, eh, dim, 2u * dim, 0u, dim, 0u, 2u * dim, e->opts.weight_mode, st.eh_proj, tot_bytes)) {
+                            st.free_gpu();
+                            break;
                         }
                     }
-                    return std::string();
-                }();
-                if (mp.empty()) break;
-
-                MtpStage st{};
-                const std::string en = m5_find_vec(ts, { mp + ".enorm.weight", mp + ".embed_norm.weight" });
-                const std::string hn = m5_find_vec(ts, { mp + ".hnorm.weight", mp + ".hidden_norm.weight" });
-                if (!en.empty()) load_vec_f32(ts, en, &st.d_enorm, nullptr, &tot_bytes, 0u, 0u, dim);
-                if (!hn.empty()) load_vec_f32(ts, hn, &st.d_hnorm, nullptr, &tot_bytes, 0u, 0u, dim);
-                const std::string eh = m5_find_prefix(ts, { mp + ".eh_proj", mp + ".proj" });
-                if (!eh.empty()) {
-                    if (!m5_load_matrix_slice(ts, eh, dim, 2u * dim, 0u, dim, 0u, 2u * dim, e->opts.weight_mode, st.eh_proj, tot_bytes)) {
-                        st.free_gpu();
-                        break;
+                    if (m5_has_prefix(ts, mp + ".attention.wq") || m5_has_prefix(ts, mp + ".self_attn.q_proj")) {
+                        st.has_attn = load_single_node(e, ts, mp, d, M5_NODE_SPARSE_ATTN, st.attn_node, tot_bytes, kv_tot);
                     }
+                    if (m5_has_prefix(ts, mp + ".feed_forward.gate") || m5_has_prefix(ts, mp + ".mlp.gate")) {
+                        st.has_ffn = load_single_node(e, ts, mp, d, M5_NODE_LATENT_MOE, st.ffn_node, tot_bytes, kv_tot);
+                    } else if (m5_has_prefix(ts, mp + ".feed_forward.w1") || m5_has_prefix(ts, mp + ".mlp.gate_proj")) {
+                        st.has_ffn = load_single_node(e, ts, mp, d, M5_NODE_DENSE_MLP, st.ffn_node, tot_bytes, kv_tot);
+                    }
+                    const std::string on = m5_find_vec(ts, { mp + ".final_norm.weight", mp + ".norm.weight" });
+                    if (!on.empty()) load_vec_f32(ts, on, &st.d_out_norm, nullptr, &tot_bytes, 0u, 0u, dim);
+                    st.loaded = true;
+                    mtp_stages.push_back(std::move(st));
+                    ++mtp_depth;
                 }
-                if (m5_has_prefix(ts, mp + ".attention.wq") || m5_has_prefix(ts, mp + ".self_attn.q_proj")) {
-                    st.has_attn = load_single_node(e, ts, mp, d, M5_NODE_SPARSE_ATTN, st.attn_node, tot_bytes, kv_tot);
-                }
-                if (m5_has_prefix(ts, mp + ".feed_forward.gate") || m5_has_prefix(ts, mp + ".mlp.gate")) {
-                    st.has_ffn = load_single_node(e, ts, mp, d, M5_NODE_LATENT_MOE, st.ffn_node, tot_bytes, kv_tot);
-                } else if (m5_has_prefix(ts, mp + ".feed_forward.w1") || m5_has_prefix(ts, mp + ".mlp.gate_proj")) {
-                    st.has_ffn = load_single_node(e, ts, mp, d, M5_NODE_DENSE_MLP, st.ffn_node, tot_bytes, kv_tot);
-                }
-                const std::string on = m5_find_vec(ts, { mp + ".final_norm.weight", mp + ".norm.weight" });
-                if (!on.empty()) load_vec_f32(ts, on, &st.d_out_norm, nullptr, &tot_bytes, 0u, 0u, dim);
-                st.loaded = true;
-                mtp_stages.push_back(std::move(st));
-                ++mtp_depth;
             }
             if (mtp_depth > 0u) {
-                cudaMalloc(&d_last_h,  static_cast<size_t>(dim) * sizeof(float));
-                cudaMalloc(&d_mtp_emb, static_cast<size_t>(dim) * sizeof(float));
-                cudaMalloc(&d_mtp_cat, static_cast<size_t>(2u * dim) * sizeof(float));
-                cudaMalloc(&d_mtp_h,   static_cast<size_t>(dim) * sizeof(float));
-                cudaMalloc(&d_mtp_R,   static_cast<size_t>(num_residuals) * dim * sizeof(float));
-                cudaMalloc(&d_mtp_tok, sizeof(int32_t));
+                cudaMalloc(&d_last_h,     static_cast<size_t>(dim) * sizeof(float));
+                cudaMalloc(&d_mtp_R,      static_cast<size_t>(num_residuals) * dim * sizeof(float));
+                cudaMalloc(&d_mtp_tok,    16ULL * sizeof(int32_t));
+                cudaMalloc(&d_mtp_sync_h, 4ULL * static_cast<size_t>(dim) * sizeof(float));
+                if (!ensure_mtp_buffers(16u)) {
+                    free_gpu();
+                    return false;
+                }
+                if (mtp_repeated_layer) {
+                    mtp_hist_cap = std::min<uint32_t>(max_seq, 16384u);
+                    if (cudaMalloc(&d_mtp_hist_h,   static_cast<size_t>(mtp_hist_cap) * dim * sizeof(float)) != cudaSuccess ||
+                        cudaMalloc(&d_mtp_hist_ids, static_cast<size_t>(mtp_hist_cap) * sizeof(int32_t)) != cudaSuccess) {
+                        if (d_mtp_hist_h)   { cudaFree(d_mtp_hist_h);   d_mtp_hist_h = nullptr; }
+                        if (d_mtp_hist_ids) { cudaFree(d_mtp_hist_ids); d_mtp_hist_ids = nullptr; }
+                        mtp_hist_cap = 0u;
+                    }
+                }
             }
         }
 
@@ -1624,10 +1928,15 @@ struct Mistral5Runtime {
         graph_eligible = (tp_ws == 1u); /* Graph capture active on single-Spark; multi-Spark uses dynamic stream */
 
         /* Quantization summary */
+        bool dense_is_bf16 = false;
+        for (const auto& nd : nodes) {
+            if (nd.kind == M5_NODE_LINEAR_ATTN && nd.lin_wq.kind == MAT_BF16) { dense_is_bf16 = true; break; }
+            if (nd.kind == M5_NODE_SPARSE_ATTN && nd.attn_wq.kind == MAT_BF16) { dense_is_bf16 = true; break; }
+        }
         const char* qsum = "BF16";
         for (const auto& nd : nodes) {
             if (nd.kind == M5_NODE_LATENT_MOE) {
-                if (nd.exp_fmt == M5_EXP_MXFP4) { qsum = "MXFP4+FP8_UE8M0"; break; }
+                if (nd.exp_fmt == M5_EXP_MXFP4) { qsum = dense_is_bf16 ? "MXFP4+BF16" : "MXFP4+FP8_UE8M0"; break; }
                 if (nd.exp_fmt == M5_EXP_MOE3D) {
                     if (nd.moe3d_gate.kind == MOE3D_MXFP8)  { qsum = "FP8_UE8M0"; break; }
                     if (nd.moe3d_gate.kind == MOE3D_NVFP4)  { qsum = "NVFP4"; break; }
@@ -1674,23 +1983,47 @@ struct Mistral5Runtime {
     bool run_node(
         be_engine* e, Node& N, float* d_R_cur,
         uint32_t M, uint32_t start_pos, const int32_t* d_start_pos,
-        bool graph_mode, bool& shared_topk_valid)
+        bool graph_mode, bool& shared_topk_valid, bool record_verify_slots = false)
     {
         using namespace bloodengine::spark::mistral5;
         using namespace bloodengine::spark::mistral5_rt;
         const bool pdl = frontier_pdl_enabled();
 
-        /* 1. Fused 1-kernel 3-stream Wide-Residual Read-Mix + RMSNorm */
-        const bool need_mix = (N.kind == M5_NODE_SPARSE_ATTN && N.has_indexer && N.d_idx_q_in_norm != nullptr);
-        m5_pdl_launch(e->stream, dim3(M), dim3(256u), 0u, pdl,
-            k_m5_wide_res_read_norm_pdl,
-            d_R_cur, N.conn.d_read_logit, N.d_norm, e->d_norm, need_mix ? d_x_mix : static_cast<float*>(nullptr),
-            M, num_residuals, dim, rms_eps);
+        /* 0. Paired Shortcut MoE pre-mixer capture (`shortcut_moe_pos1`):
+         *    Captures `RMSNorm(shortcut_reader(R_pre), shortcut_moe_pre_norm)` BEFORE mixer writes! */
+        if (N.has_shortcut_capture && d_shortcut_in != nullptr) {
+            if (N.use_plain_residual) {
+                m5_pdl_launch(e->stream, dim3(M), dim3(256u), 0u, pdl,
+                    k_m5_rmsnorm_rows_pdl, d_R_cur, N.d_shortcut_pre_norm, d_shortcut_in, M, dim, rms_eps);
+            } else {
+                m5_pdl_launch(e->stream, dim3(M), dim3(256u), 0u, pdl,
+                    k_m5_wide_res_read_norm_pdl,
+                    d_R_cur, N.d_shortcut_read_logit, N.d_shortcut_pre_norm,
+                    d_shortcut_in, static_cast<float*>(nullptr),
+                    M, num_residuals, dim, rms_eps, wide_res_read_mode);
+            }
+            e->cur_launches++;
+        }
+
+        /* 1. Pre-Norm (Fused 3-stream Wide-Residual Read-Mix + RMSNorm OR plain single-stream RMSNorm) */
+        const bool need_mix = (!N.use_plain_residual) && (N.kind == M5_NODE_SPARSE_ATTN) &&
+                              N.has_indexer && (N.d_idx_q_in_norm != nullptr) && (N.d_idx_q_in_norm_b == nullptr);
+        if (N.use_plain_residual) {
+            m5_pdl_launch(e->stream, dim3(M), dim3(256u), 0u, pdl,
+                k_m5_rmsnorm_rows_pdl, d_R_cur, N.d_norm, e->d_norm, M, dim, rms_eps);
+        } else {
+            m5_pdl_launch(e->stream, dim3(M), dim3(256u), 0u, pdl,
+                k_m5_wide_res_read_norm_pdl,
+                d_R_cur, N.conn.d_read_logit, N.d_norm, e->d_norm, need_mix ? d_x_mix : static_cast<float*>(nullptr),
+                M, num_residuals, dim, rms_eps, wide_res_read_mode);
+        }
         e->cur_launches++;
 
         if (N.kind == M5_NODE_LINEAR_ATTN) {
+            const uint32_t h_r   = N.lin_num_householder;
             const uint32_t q_dim = N.lin_hk_loc * N.lin_dk;
-            const uint32_t v_dim = N.lin_hv_loc * N.lin_dv;
+            const uint32_t k_dim = N.lin_hk_loc * h_r * N.lin_dk;
+            const uint32_t v_dim = N.lin_hv_loc * h_r * N.lin_dv;
 
             run_linear(e, N.lin_wq,      e->d_norm, d_lin_q,     M, true);
             run_linear(e, N.lin_wk,      e->d_norm, d_lin_k,     M, true);
@@ -1702,43 +2035,75 @@ struct Mistral5Runtime {
             }
 
             /* Separate q_conv1d, k_conv1d, v_conv1d + SiLU -> packed d_lin_qkv */
-            const uint32_t tot_c = 2u * q_dim + v_dim;
-            m5_pdl_launch(e->stream, dim3((tot_c + 255u) >> 8u), dim3(256u), 0u, pdl,
-                k_m5_conv1d_qkv_silu_pdl,
-                d_lin_q, d_lin_k, d_lin_v,
-                N.d_q_conv_w, N.d_k_conv_w, N.d_v_conv_w,
-                N.d_q_conv_b, N.d_k_conv_b, N.d_v_conv_b,
-                N.d_q_conv_st, N.d_k_conv_st, N.d_v_conv_st,
-                d_lin_qkv, M, q_dim, v_dim, N.lin_conv_k, 1u);
-            e->cur_launches++;
+            const uint32_t tot_c = q_dim + k_dim + v_dim;
+            float* sl_qc  = (record_verify_slots && M <= kMaxSpecSlots) ? N.d_snap_qc  : nullptr;
+            float* sl_kc  = (record_verify_slots && M <= kMaxSpecSlots) ? N.d_snap_kc  : nullptr;
+            float* sl_vc  = (record_verify_slots && M <= kMaxSpecSlots) ? N.d_snap_vc  : nullptr;
+            float* sl_ssm = (record_verify_slots && M <= kMaxSpecSlots) ? N.d_snap_ssm : nullptr;
+            if (h_r > 1u) {
+                m5_pdl_launch(e->stream, dim3((tot_c + 255u) >> 8u), dim3(256u), 0u, pdl,
+                    k_m5_conv1d_gdp_qkv_silu_pdl,
+                    d_lin_q, d_lin_k, d_lin_v,
+                    N.d_q_conv_w, N.d_k_conv_w, N.d_v_conv_w,
+                    N.d_q_conv_b, N.d_k_conv_b, N.d_v_conv_b,
+                    N.d_q_conv_st, N.d_k_conv_st, N.d_v_conv_st,
+                    d_lin_qkv, M, q_dim, k_dim, v_dim, N.lin_conv_k, 1u,
+                    sl_qc, sl_kc, sl_vc);
+                e->cur_launches++;
 
-            /* M >= 17: 2-phase Ozaki-3P TC WY-64 prefill when eligible; M <= 16: Law-7 0-ULP strict-PDL decode! */
-            const bool use_wy64_tc = (!graph_mode) && (!e->exact_prefill_parity) && (M >= 17u) &&
-                                     (!N.lin_decay_per_channel) && (!N.lin_o_norm_per_head) &&
-                                     (N.lin_dk <= 128u) && (N.lin_dv <= 128u);
-            if (use_wy64_tc) {
-                if (bloodengine::spark::hybrids::launch_spark_gdn_wy64_prefill(
-                        d_lin_qkv,
-                        (N.lin_wo_gate.kind != MAT_NONE) ? d_lin_gate : static_cast<const float*>(nullptr),
-                        d_lin_decay, d_lin_beta, N.d_a_log, N.d_dt_bias, N.d_o_norm,
-                        N.d_ssm_st, d_lin_y, wy64_sc,
-                        M, N.lin_hk_loc, N.lin_hv_loc, N.lin_dk, N.lin_dv,
-                        rms_eps, N.lin_gate_sigmoid ? 1u : 0u, e->stream, pdl) != cudaSuccess) {
-                    return false;
-                }
-                e->cur_launches += 3u;
-            } else {
+                /* Exact Gated DeltaProduct (num_householder = H_r) recurrence (Law-7 0-ULP for ALL M!) */
                 m5_pdl_launch(e->stream, dim3((N.lin_dv + 31u) >> 5u, N.lin_hv_loc), dim3(128u), 0u, pdl,
-                    k_m5_gdn_decode_step_pdl,
+                    k_m5_gdp_decode_step_pdl,
                     d_lin_qkv, d_lin_decay, d_lin_beta, N.d_a_log, N.d_dt_bias,
                     N.d_ssm_st, d_lin_y, M, N.lin_hk_loc, N.lin_hv_loc, N.lin_dk, N.lin_dv,
-                    N.lin_decay_per_channel ? 1u : 0u);
+                    h_r, N.lin_decay_lower_bound, sl_ssm);
                 m5_pdl_launch(e->stream, dim3(M, N.lin_hv_loc), dim3(128u), 0u, pdl,
                     k_m5_gdn_post_norm_gate_pdl,
                     d_lin_y, (N.lin_wo_gate.kind != MAT_NONE) ? d_lin_gate : static_cast<const float*>(nullptr),
                     N.d_o_norm, d_lin_y, M, N.lin_hv_loc, N.lin_dv, rms_eps,
-                    N.lin_gate_sigmoid ? 1u : 0u, N.lin_o_norm_per_head ? 1u : 0u);
+                    N.lin_gate_sigmoid ? 1u : 0u, N.lin_o_norm_per_head ? 1u : 0u,
+                    N.lin_norm_before_gate ? 1u : 0u);
                 e->cur_launches += 2u;
+            } else {
+                m5_pdl_launch(e->stream, dim3((tot_c + 255u) >> 8u), dim3(256u), 0u, pdl,
+                    k_m5_conv1d_qkv_silu_pdl,
+                    d_lin_q, d_lin_k, d_lin_v,
+                    N.d_q_conv_w, N.d_k_conv_w, N.d_v_conv_w,
+                    N.d_q_conv_b, N.d_k_conv_b, N.d_v_conv_b,
+                    N.d_q_conv_st, N.d_k_conv_st, N.d_v_conv_st,
+                    d_lin_qkv, M, q_dim, v_dim, N.lin_conv_k, 1u,
+                    sl_qc, sl_kc, sl_vc);
+                e->cur_launches++;
+
+                /* M >= 17: 2-phase Ozaki-3P TC WY-64 prefill when eligible; M <= 16: Law-7 0-ULP strict-PDL decode! */
+                const bool use_wy64_tc = (!graph_mode) && (!e->exact_prefill_parity) && (!record_verify_slots) && (M >= 17u) &&
+                                         (!N.lin_decay_per_channel) && (!N.lin_o_norm_per_head) &&
+                                         N.lin_norm_before_gate && (N.lin_dk <= 128u) && (N.lin_dv <= 128u);
+                if (use_wy64_tc) {
+                    if (bloodengine::spark::hybrids::launch_spark_gdn_wy64_prefill(
+                            d_lin_qkv,
+                            (N.lin_wo_gate.kind != MAT_NONE) ? d_lin_gate : static_cast<const float*>(nullptr),
+                            d_lin_decay, d_lin_beta, N.d_a_log, N.d_dt_bias, N.d_o_norm,
+                            N.d_ssm_st, d_lin_y, wy64_sc,
+                            M, N.lin_hk_loc, N.lin_hv_loc, N.lin_dk, N.lin_dv,
+                            rms_eps, N.lin_gate_sigmoid ? 1u : 0u, e->stream, pdl) != cudaSuccess) {
+                        return false;
+                    }
+                    e->cur_launches += 3u;
+                } else {
+                    m5_pdl_launch(e->stream, dim3((N.lin_dv + 31u) >> 5u, N.lin_hv_loc), dim3(128u), 0u, pdl,
+                        k_m5_gdn_decode_step_pdl,
+                        d_lin_qkv, d_lin_decay, d_lin_beta, N.d_a_log, N.d_dt_bias,
+                        N.d_ssm_st, d_lin_y, M, N.lin_hk_loc, N.lin_hv_loc, N.lin_dk, N.lin_dv,
+                        N.lin_decay_per_channel ? 1u : 0u, sl_ssm);
+                    m5_pdl_launch(e->stream, dim3(M, N.lin_hv_loc), dim3(128u), 0u, pdl,
+                        k_m5_gdn_post_norm_gate_pdl,
+                        d_lin_y, (N.lin_wo_gate.kind != MAT_NONE) ? d_lin_gate : static_cast<const float*>(nullptr),
+                        N.d_o_norm, d_lin_y, M, N.lin_hv_loc, N.lin_dv, rms_eps,
+                        N.lin_gate_sigmoid ? 1u : 0u, N.lin_o_norm_per_head ? 1u : 0u,
+                        N.lin_norm_before_gate ? 1u : 0u);
+                    e->cur_launches += 2u;
+                }
             }
 
             run_linear(e, N.lin_wo, d_lin_y, d_sub_out, M, true);
@@ -1768,25 +2133,34 @@ struct Mistral5Runtime {
                 M, n_kv_heads, head_dim, start_pos, max_seq, d_start_pos);
             e->cur_launches++;
 
-            /* FP8 DSA Indexer (with dsa.sharing == "full" reuse across subsequent '*' layers!) */
+            /* FP8 DSA Indexer: every layer with its own indexer weights runs its own indexer;
+             * layers without indexer weights reuse previous layer's `d_idx_topk` when sharing is enabled! */
             const int32_t* active_topk = nullptr;
-            const bool run_indexer = N.has_indexer && !(dsa_sharing_full && shared_topk_valid);
-            if (run_indexer) {
+            if (N.has_indexer) {
                 const float* q_in_src = e->d_norm;
-                if (N.d_idx_q_in_norm) {
+                if (N.d_idx_q_in_norm_b != nullptr) {
+                    /* Official NemoChonk LayerNorm(e->d_norm, q_input_norm.{weight,bias}, dsa.norm_eps) */
                     m5_pdl_launch(e->stream, dim3(M), dim3(256u), 0u, pdl,
-                        k_m5_rmsnorm_rows_pdl, d_x_mix, N.d_idx_q_in_norm, d_idx_q_in, M, dim, rms_eps);
+                        k_m5_layernorm_rows_pdl, e->d_norm, N.d_idx_q_in_norm, N.d_idx_q_in_norm_b,
+                        d_idx_q_in, M, dim, N.idx_norm_eps);
+                    e->cur_launches++;
+                    q_in_src = d_idx_q_in;
+                } else if (N.d_idx_q_in_norm != nullptr) {
+                    /* Legacy RMSNorm(d_x_mix) */
+                    m5_pdl_launch(e->stream, dim3(M), dim3(256u), 0u, pdl,
+                        k_m5_rmsnorm_rows_pdl, need_mix ? d_x_mix : e->d_norm, N.d_idx_q_in_norm, d_idx_q_in, M, dim, N.idx_norm_eps);
                     e->cur_launches++;
                     q_in_src = d_idx_q_in;
                 }
+                const float* wp_src = (N.d_idx_q_in_norm_b != nullptr) ? e->d_norm : q_in_src;
                 run_linear(e, N.idx_wq_b,         q_in_src,  d_idx_q, M, true);
                 run_linear(e, N.idx_wk,           e->d_norm, d_idx_k, M, true);
-                run_linear(e, N.idx_weights_proj, q_in_src,  d_idx_w, M, true);
+                run_linear(e, N.idx_weights_proj, wp_src,    d_idx_w, M, true);
 
                 m5_pdl_launch(e->stream, dim3(M), dim3(128u), 0u, pdl,
                     k_m5_dsa_k_norm_write_fp8_pdl,
                     d_idx_k, N.d_idx_k_norm_w, N.d_idx_k_norm_b, N.d_idx_k_fp8, N.d_idx_k_sc,
-                    M, dsa_head_dim, start_pos, max_seq, rms_eps, d_start_pos);
+                    M, dsa_head_dim, start_pos, max_seq, N.idx_norm_eps, d_start_pos);
                 e->cur_launches++;
 
                 const uint32_t score_stride = graph_mode ? max_seq : std::min<uint32_t>(start_pos + M, max_seq);
@@ -1796,7 +2170,7 @@ struct Mistral5Runtime {
                         m5_pdl_launch(e->stream, dim3((score_stride + 3u) >> 2u, M), dim3(128u), 0u, pdl,
                             k_m5_dsa_score_fp8_pdl,
                             d_idx_q, d_idx_w, N.d_idx_k_fp8, N.d_idx_k_sc, d_idx_scores,
-                            M, dsa_n_heads, dsa_head_dim, start_pos, score_stride, d_start_pos);
+                            M, dsa_n_heads, dsa_head_dim, start_pos, score_stride, d_start_pos, N.idx_weights_scale);
                         m5_pdl_launch(e->stream, dim3(M), dim3(256u), 0u, pdl,
                             k_m5_dsa_radix_topk_pdl,
                             d_idx_scores, d_idx_topk, M, start_pos, score_stride, dsa_topk, 0u, d_start_pos);
@@ -1805,7 +2179,7 @@ struct Mistral5Runtime {
                         shared_topk_valid = true;
                     }
                 }
-            } else if (shared_topk_valid && d_idx_topk && (graph_mode || start_pos + M > dsa_topk)) {
+            } else if (dsa_sharing_full && shared_topk_valid && d_idx_topk && (graph_mode || start_pos + M > dsa_topk)) {
                 active_topk = d_idx_topk;
             }
 
@@ -1833,22 +2207,31 @@ struct Mistral5Runtime {
             if (N.attn_needs_allreduce && !frontier_allreduce_f32(e, d_sub_out, static_cast<size_t>(M) * dim, "m5_attn_o")) return false;
         } else if (N.kind == M5_NODE_DENSE_MLP) {
             run_linear(e, N.mlp_gate, e->d_norm, e->d_gate, M, true);
-            run_linear(e, N.mlp_up,   e->d_norm, e->d_up,   M, true);
             const size_t n_act = static_cast<size_t>(M) * mlp_loc;
-            m5_pdl_launch(e->stream, dim3(static_cast<unsigned>((n_act + 255ULL) >> 8u)), dim3(256u), 0u, pdl,
-                k_m5_swiglu_pdl, e->d_gate, e->d_up, e->d_act, n_act);
-            e->cur_launches++;
+            if (N.mlp_is_relu2) {
+                const float inv_c = (relu2_clamp_scale > 0.0f) ? (1.0f / relu2_clamp_scale) : 0.0f;
+                m5_pdl_launch(e->stream, dim3(static_cast<unsigned>((n_act + 255ULL) >> 8u)), dim3(256u), 0u, pdl,
+                    k_m5_clamped_relu2_pdl, e->d_gate, e->d_act, n_act, relu2_clamp_scale, inv_c);
+                e->cur_launches++;
+            } else {
+                run_linear(e, N.mlp_up, e->d_norm, e->d_up, M, true);
+                m5_pdl_launch(e->stream, dim3(static_cast<unsigned>((n_act + 255ULL) >> 8u)), dim3(256u), 0u, pdl,
+                    k_m5_swiglu_pdl, e->d_gate, e->d_up, e->d_act, n_act);
+                e->cur_launches++;
+            }
             run_linear(e, N.mlp_down, e->d_act, d_sub_out, M, true);
             if (N.mlp_needs_allreduce && !frontier_allreduce_f32(e, d_sub_out, static_cast<size_t>(M) * dim, "m5_mlp_d")) return false;
         } else {
-            /* M5_NODE_LATENT_MOE ('E') */
-            const uint32_t exp_dim = N.has_latent ? moe_latent_dim : dim;
-            const float* exp_in    = e->d_norm;
-            float*       exp_out   = N.has_latent ? d_lat_out : d_sub_out;
+            /* M5_NODE_LATENT_MOE ('E') — supports BOTH shortcut_moe_pos1 (routed from pre-mixer d_shortcut_in,
+             * shared from post-mixer e->d_norm) AND sequential MoE! */
+            const uint32_t exp_dim   = N.has_latent ? moe_latent_dim : dim;
+            const float* routed_src  = (N.uses_shortcut_in && d_shortcut_in != nullptr) ? d_shortcut_in : e->d_norm;
+            const float* exp_in      = routed_src;
+            float*       exp_out     = N.has_latent ? d_lat_out : d_sub_out;
 
             if (N.has_latent) {
-                run_linear(e, N.latent_down_proj, e->d_norm, d_lat_in, M, true);
-                if (N.d_latent_norm) {
+                run_linear(e, N.latent_down_proj, routed_src, d_lat_in, M, true);
+                if (N.d_latent_norm && !N.latent_norm_post_expert) {
                     m5_pdl_launch(e->stream, dim3(M), dim3(256u), 0u, pdl,
                         k_m5_rmsnorm_rows_pdl, d_lat_in, N.d_latent_norm, d_lat_norm, M, moe_latent_dim, rms_eps);
                     e->cur_launches++;
@@ -1861,33 +2244,50 @@ struct Mistral5Runtime {
             if (N.exp_fmt != M5_EXP_MOE3D) {
                 const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * moe_num_experts;
                 if (!graph_mode && need_lg > e->moe_grp_logits_cap) {
+                    destroy_graphs();
                     if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
                     cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
                     e->moe_grp_logits_cap = need_lg;
                 }
-                run_linear(e, N.moe_router, e->d_norm, e->d_moe_grp_logits, M, true);
+                run_linear(e, N.moe_router, routed_src, e->d_moe_grp_logits, M, true);
             }
 
             if (N.exp_fmt == M5_EXP_MXFP4) {
                 uint32_t ml = 0u;
-                if (launch_m5_moe_mxfp4_forward(
-                        N.mxfp4_gate, N.mxfp4_up, N.mxfp4_down,
-                        exp_in, e->d_moe_grp_logits, N.d_lb_bias, exp_out, m5_moe_sc,
-                        M, moe_num_experts, moe_top_k, moe_routed_scale,
-                        ep_start, ep_start + ep_count, false, pdl, e->stream, &ml) != cudaSuccess) return false;
+                const cudaError_t me = N.exp_is_relu2
+                    ? launch_m5_moe_mxfp4_relu2_forward(
+                          N.mxfp4_gate, N.mxfp4_down,
+                          exp_in, e->d_moe_grp_logits, N.d_lb_bias, exp_out, m5_moe_sc,
+                          M, moe_num_experts, moe_top_k, moe_routed_scale,
+                          relu2_clamp_scale, moe_bias_on_logits ? 1u : 0u,
+                          ep_start, ep_start + ep_count, false, pdl, e->stream, &ml)
+                    : launch_m5_moe_mxfp4_forward(
+                          N.mxfp4_gate, N.mxfp4_up, N.mxfp4_down,
+                          exp_in, e->d_moe_grp_logits, N.d_lb_bias, exp_out, m5_moe_sc,
+                          M, moe_num_experts, moe_top_k, moe_routed_scale,
+                          ep_start, ep_start + ep_count, false, pdl, e->stream, &ml);
+                if (me != cudaSuccess) return false;
                 e->cur_launches += ml;
             } else if (N.exp_fmt == M5_EXP_BF16) {
                 uint32_t ml = 0u;
-                if (launch_m5_moe_bf16_forward(
-                        N.bf16_gate, N.bf16_up, N.bf16_down,
-                        exp_in, e->d_moe_grp_logits, N.d_lb_bias, exp_out, m5_moe_sc,
-                        M, moe_num_experts, moe_top_k, moe_routed_scale,
-                        ep_start, ep_start + ep_count, false, pdl, e->stream, &ml) != cudaSuccess) return false;
+                const cudaError_t me = N.exp_is_relu2
+                    ? launch_m5_moe_bf16_relu2_forward(
+                          N.bf16_gate, N.bf16_down,
+                          exp_in, e->d_moe_grp_logits, N.d_lb_bias, exp_out, m5_moe_sc,
+                          M, moe_num_experts, moe_top_k, moe_routed_scale,
+                          relu2_clamp_scale, moe_bias_on_logits ? 1u : 0u,
+                          ep_start, ep_start + ep_count, false, pdl, e->stream, &ml)
+                    : launch_m5_moe_bf16_forward(
+                          N.bf16_gate, N.bf16_up, N.bf16_down,
+                          exp_in, e->d_moe_grp_logits, N.d_lb_bias, exp_out, m5_moe_sc,
+                          M, moe_num_experts, moe_top_k, moe_routed_scale,
+                          ep_start, ep_start + ep_count, false, pdl, e->stream, &ml);
+                if (me != cudaSuccess) return false;
                 e->cur_launches += ml;
             } else if (N.exp_fmt == M5_EXP_MOE3D) {
                 run_moe3d_forward(
                     e, N.moe_router, N.d_lb_bias, N.moe3d_gate, N.moe3d_up, N.moe3d_down,
-                    exp_in, e->d_norm, exp_out,
+                    exp_in, routed_src, exp_out,
                     moe3d_sc, cap_m3_rg, cap_m3_ru, cap_m3_act, cap_m3_ar, cap_m3_ut, cap_m3_ids,
                     M, moe_num_experts, moe_top_k,
                     bloodengine::spark::moe3d::ROUTE_SIGMOID_BIAS_TOPK, 1u, 1u, moe_routed_scale,
@@ -1898,12 +2298,13 @@ struct Mistral5Runtime {
                 m5_pdl_launch(e->stream, dim3(M), dim3(256u), 0u, pdl,
                     k_m5_moe_router_norm_sigmoid_pdl,
                     e->d_moe_grp_logits, N.d_lb_bias, m5_moe_sc.d_top_ids, m5_moe_sc.d_top_w,
-                    M, moe_num_experts, moe_top_k, moe_routed_scale);
+                    M, moe_num_experts, moe_top_k, moe_routed_scale, moe_bias_on_logits ? 1u : 0u);
                 e->cur_launches++;
                 std::vector<int32_t> h_ids(static_cast<size_t>(M) * moe_top_k);
                 cudaStreamSynchronize(e->stream);
                 cudaMemcpy(h_ids.data(), m5_moe_sc.d_top_ids, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
                 cudaMemsetAsync(m5_moe_sc.d_down_slots, 0, static_cast<size_t>(M) * moe_top_k * exp_dim * sizeof(float), e->stream);
+                const float inv_c = (relu2_clamp_scale > 0.0f) ? (1.0f / relu2_clamp_scale) : 0.0f;
                 for (uint32_t m = 0u; m < M; ++m) {
                     const float* xm = exp_in + static_cast<size_t>(m) * exp_dim;
                     for (uint32_t k = 0u; k < moe_top_k; ++k) {
@@ -1912,9 +2313,14 @@ struct Mistral5Runtime {
                         if (eid < static_cast<int32_t>(ep_start) || eid >= static_cast<int32_t>(ep_start + ep_count)) continue;
                         const uint32_t le = static_cast<uint32_t>(eid) - ep_start;
                         run_linear(e, N.exp_gate[le], xm, e->d_gate, 1u, false);
-                        run_linear(e, N.exp_up[le],   xm, e->d_up,   1u, false);
-                        m5_pdl_launch(e->stream, dim3((moe_exp_hidden + 255u) >> 8u), dim3(256u), 0u, pdl,
-                            k_m5_swiglu_pdl, e->d_gate, e->d_up, e->d_act, moe_exp_hidden);
+                        if (N.exp_is_relu2) {
+                            m5_pdl_launch(e->stream, dim3((moe_exp_hidden + 255u) >> 8u), dim3(256u), 0u, pdl,
+                                k_m5_clamped_relu2_pdl, e->d_gate, e->d_act, moe_exp_hidden, relu2_clamp_scale, inv_c);
+                        } else {
+                            run_linear(e, N.exp_up[le], xm, e->d_up, 1u, false);
+                            m5_pdl_launch(e->stream, dim3((moe_exp_hidden + 255u) >> 8u), dim3(256u), 0u, pdl,
+                                k_m5_swiglu_pdl, e->d_gate, e->d_up, e->d_act, moe_exp_hidden);
+                        }
                         run_linear(e, N.exp_down[le], e->d_act, m5_moe_sc.d_down_slots + static_cast<size_t>(sl) * exp_dim, 1u, false);
                     }
                 }
@@ -1928,10 +2334,18 @@ struct Mistral5Runtime {
             if (N.has_latent) {
                 /* EP AllReduce in compact latent space [M, L_lat] (4x smaller RoCEv2 payload!) */
                 if (tp_ws > 1u && !frontier_allreduce_f32(e, d_lat_out, static_cast<size_t>(M) * moe_latent_dim, "m5_moe_ep")) return false;
-                const float* lu_in = d_lat_out;
+                const float* lu_src = d_lat_out;
+                /* Official NemoChonk: `routed_expert_norm` runs AFTER routed experts, BEFORE `routed_expert_up_proj`! */
+                if (N.d_latent_norm && N.latent_norm_post_expert) {
+                    m5_pdl_launch(e->stream, dim3(M), dim3(256u), 0u, pdl,
+                        k_m5_rmsnorm_rows_pdl, d_lat_out, N.d_latent_norm, d_lat_norm, M, moe_latent_dim, rms_eps);
+                    e->cur_launches++;
+                    lu_src = d_lat_norm;
+                }
+                const float* lu_in = lu_src;
                 if (N.lat_up_sharded) {
                     m5_pdl_launch(e->stream, dim3((N.lat_col_loc + 255u) >> 8u, M), dim3(256u), 0u, pdl,
-                        k_m5_slice_cols_pdl, d_lat_out, d_lat_slice, M, moe_latent_dim, N.lat_col_off, N.lat_col_loc);
+                        k_m5_slice_cols_pdl, lu_src, d_lat_slice, M, moe_latent_dim, N.lat_col_off, N.lat_col_loc);
                     e->cur_launches++;
                     lu_in = d_lat_slice;
                 }
@@ -1943,24 +2357,29 @@ struct Mistral5Runtime {
                 if (!frontier_allreduce_f32(e, d_sub_out, static_cast<size_t>(M) * dim, "m5_moe_ep")) return false;
             }
 
-            /* Shared expert (`shortcut_moe_pos1`): runs on full x_norm and adds to routed output! */
+            /* Shared expert (`shortcut_moe_pos1`): runs on POST-mixer `e->d_norm` and adds to routed output! */
             if (N.has_shared_expert) {
                 run_linear(e, N.sh_gate, e->d_norm, e->d_gate, M, true);
-                run_linear(e, N.sh_up,   e->d_norm, e->d_up,   M, true);
                 const size_t n_sa = static_cast<size_t>(M) * sh_loc;
-                m5_pdl_launch(e->stream, dim3(static_cast<unsigned>((n_sa + 255ULL) >> 8u)), dim3(256u), 0u, pdl,
-                    k_m5_swiglu_pdl, e->d_gate, e->d_up, e->d_act, n_sa);
-                e->cur_launches++;
+                if (N.sh_is_relu2) {
+                    const float inv_c = (relu2_clamp_scale > 0.0f) ? (1.0f / relu2_clamp_scale) : 0.0f;
+                    m5_pdl_launch(e->stream, dim3(static_cast<unsigned>((n_sa + 255ULL) >> 8u)), dim3(256u), 0u, pdl,
+                        k_m5_clamped_relu2_pdl, e->d_gate, e->d_act, n_sa, relu2_clamp_scale, inv_c);
+                    e->cur_launches++;
+                } else {
+                    run_linear(e, N.sh_up, e->d_norm, e->d_up, M, true);
+                    m5_pdl_launch(e->stream, dim3(static_cast<unsigned>((n_sa + 255ULL) >> 8u)), dim3(256u), 0u, pdl,
+                        k_m5_swiglu_pdl, e->d_gate, e->d_up, e->d_act, n_sa);
+                    e->cur_launches++;
+                }
                 run_linear(e, N.sh_down, e->d_act, d_sh_out, M, true);
                 if (tp_ws > 1u && N.has_latent && !N.lat_up_sharded) {
-                    /* d_sub_out is already replicated; only AllReduce sh_out! */
                     if (!frontier_allreduce_f32(e, d_sh_out, static_cast<size_t>(M) * dim, "m5_sh_ar")) return false;
                     const size_t n_md = static_cast<size_t>(M) * dim;
                     m5_pdl_launch(e->stream, dim3(static_cast<unsigned>((n_md + 255ULL) >> 8u)), dim3(256u), 0u, pdl,
                         k_m5_add_inplace_pdl, d_sub_out, d_sh_out, n_md);
                     e->cur_launches++;
                 } else {
-                    /* Fuse routed + shared BEFORE single AllReduce! */
                     const size_t n_md = static_cast<size_t>(M) * dim;
                     m5_pdl_launch(e->stream, dim3(static_cast<unsigned>((n_md + 255ULL) >> 8u)), dim3(256u), 0u, pdl,
                         k_m5_add_inplace_pdl, d_sub_out, d_sh_out, n_md);
@@ -1972,11 +2391,17 @@ struct Mistral5Runtime {
             }
         }
 
-        /* 2. Fused 1-kernel Retention-Discounted 3-Stream Wide-Residual Write */
-        m5_pdl_launch(e->stream, dim3((dim + 255u) >> 8u, M), dim3(256u), 0u, pdl,
-            k_m5_wide_res_write_pdl,
-            d_R_cur, d_sub_out, N.conn.d_write_logit, N.conn.d_retention_logit,
-            M, num_residuals, dim, wide_res_write_mode);
+        /* 2. Residual Write (Fused 3-stream Retention-Discounted Write OR plain single-stream add) */
+        if (N.use_plain_residual) {
+            const size_t n_md = static_cast<size_t>(M) * dim;
+            m5_pdl_launch(e->stream, dim3(static_cast<unsigned>((n_md + 255ULL) >> 8u)), dim3(256u), 0u, pdl,
+                k_m5_add_inplace_pdl, d_R_cur, d_sub_out, n_md);
+        } else {
+            m5_pdl_launch(e->stream, dim3((dim + 255u) >> 8u, M), dim3(256u), 0u, pdl,
+                k_m5_wide_res_write_pdl,
+                d_R_cur, d_sub_out, N.conn.d_write_logit, N.conn.d_retention_logit,
+                M, num_residuals, dim, wide_res_write_mode, wide_res_max_forget);
+        }
         e->cur_launches++;
         return true;
     }
@@ -1984,7 +2409,7 @@ struct Mistral5Runtime {
     bool forward_rows_body(
         be_engine* e, const int32_t* d_ids, uint32_t M,
         uint32_t start_pos, const int32_t* d_start_pos,
-        bool compute_logits, bool graph_mode)
+        bool compute_logits, bool graph_mode, bool record_verify_slots = false)
     {
         using namespace bloodengine::spark::mistral5;
         const bool pdl = frontier_pdl_enabled();
@@ -1997,22 +2422,36 @@ struct Mistral5Runtime {
 
         bool shared_topk_valid = false;
         for (auto& nd : nodes) {
-            if (!run_node(e, nd, d_R, M, start_pos, d_start_pos, graph_mode, shared_topk_valid)) return false;
+            if (!run_node(e, nd, d_R, M, start_pos, d_start_pos, graph_mode, shared_topk_valid, record_verify_slots)) return false;
         }
 
         /* Final Wide-Residual Collapse -> e->d_x (pre-norm) & Final RMSNorm -> e->d_norm */
         m5_pdl_launch(e->stream, dim3(M), dim3(256u), 0u, pdl,
             k_m5_wide_res_read_norm_pdl,
             d_R, output_conn.d_read_logit, e->d_final_norm, e->d_norm, e->d_x,
-            M, num_residuals, dim, rms_eps);
+            M, num_residuals, dim, rms_eps, wide_res_read_mode);
         e->cur_launches++;
 
-        /* Cache final token's pre-norm hidden state for Native MTP-3 drafting */
+        /* Cache final token's hidden state for Native MTP-3 drafting:
+         * Megatron MTP (`norm_strategy="megatron"`, `target_activation_layers="-1"`) consumes
+         * PRE-`norm.weight` `e->d_x` directly into `mtp_norm_h`! */
         if (mtp_depth > 0u && d_last_h != nullptr) {
-            cudaMemcpyAsync(d_last_h, e->d_x + static_cast<size_t>(M - 1u) * dim,
+            const float* h_src = e->d_x;
+            cudaMemcpyAsync(d_last_h, h_src + static_cast<size_t>(M - 1u) * dim,
                             static_cast<size_t>(dim) * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
             has_last_h = true;
             if (!d_start_pos) last_h_pos = start_pos + M - 1u;
+
+            /* Record prefill trunk hidden states lazily (tiny D2D copy, 0 extra FLOPs if spec OFF!) */
+            if (mtp_repeated_layer && !graph_mode && !e->prof_in_verify && !d_start_pos &&
+                d_mtp_hist_h != nullptr && d_mtp_hist_ids != nullptr &&
+                start_pos + M <= mtp_hist_cap) {
+                cudaMemcpyAsync(d_mtp_hist_h + static_cast<size_t>(start_pos) * dim, e->d_x,
+                                static_cast<size_t>(M) * dim * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+                cudaMemcpyAsync(d_mtp_hist_ids + start_pos, d_ids,
+                                static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToDevice, e->stream);
+                if (start_pos + M > mtp_hist_len) mtp_hist_len = start_pos + M;
+            }
         }
 
         if (compute_logits) {
@@ -2026,6 +2465,7 @@ struct Mistral5Runtime {
         if (!ensure_dsa_buffers(kMaxGraphM, max_seq)) return false;
         const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(kMaxGraphM, e->alloc_m_rows)) * moe_num_experts;
         if (need_lg > e->moe_grp_logits_cap) {
+            destroy_graphs();
             if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
             if (cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float)) != cudaSuccess) return false;
             e->moe_grp_logits_cap = need_lg;
@@ -2051,11 +2491,21 @@ struct Mistral5Runtime {
 
     bool forward_rows(
         be_engine* e, const int32_t* d_ids, const int32_t* h_ids, uint32_t M,
-        uint32_t start_pos, const int32_t* d_start_pos, bool compute_logits)
+        uint32_t start_pos, const int32_t* d_start_pos, bool compute_logits,
+        bool record_verify_slots = false)
     {
         (void)h_ids;
         if (!loaded || !e || M == 0u) return false;
         if (!d_start_pos && (start_pos >= max_seq || M > max_seq - start_pos)) return false;
+        if (M > graph_scratch_rows) {
+            destroy_graphs();
+            if (e->graph_ready) {
+                cudaGraphExecDestroy(e->decode_exec);
+                cudaGraphDestroy(e->decode_graph);
+                e->graph_ready = false;
+            }
+            graph_scratch_rows = M;
+        }
 
         /* Check if any MoE layer uses per-expert host sync fallback (not graph-safe) */
         bool has_perexp = false;
@@ -2073,7 +2523,7 @@ struct Mistral5Runtime {
                                (d_graph_pos != nullptr) && (h_pos_pin != nullptr);
 
         if (use_graph) {
-            const uint32_t lg = !compute_logits ? 0u : (e->cert_head_ready ? 2u : 1u);
+            const uint32_t lg = record_verify_slots ? 3u : (!compute_logits ? 0u : (e->cert_head_ready ? 2u : 1u));
             if (graph_ready[M][lg] && graph_ids_ptr[M][lg] != d_ids) {
                 cudaGraphExecDestroy(graph_execs[M][lg]);
                 cudaGraphDestroy(graphs[M][lg]);
@@ -2081,28 +2531,39 @@ struct Mistral5Runtime {
                 graph_hits[M][lg]     = 0u;
                 graph_ids_ptr[M][lg]  = nullptr;
             }
+            auto record_mtp_hist = [&]() {
+                if (mtp_repeated_layer && !e->prof_in_verify && mtp_kv_pos == 0u &&
+                    d_mtp_hist_h != nullptr && d_mtp_hist_ids != nullptr &&
+                    start_pos + M <= mtp_hist_cap) {
+                    cudaMemcpyAsync(d_mtp_hist_h + static_cast<size_t>(start_pos) * dim, e->d_x,
+                                    static_cast<size_t>(M) * dim * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+                    cudaMemcpyAsync(d_mtp_hist_ids + start_pos, d_ids,
+                                    static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToDevice, e->stream);
+                    if (start_pos + M > mtp_hist_len) mtp_hist_len = start_pos + M;
+                }
+            };
             if (!graph_ready[M][lg] && graph_hits[M][lg] < 1u) {
                 if (!prealloc_graph_scratch(e)) {
-                    return forward_rows_body(e, d_ids, M, start_pos, nullptr, compute_logits, false);
+                    return forward_rows_body(e, d_ids, M, start_pos, nullptr, compute_logits, false, record_verify_slots);
                 }
                 *h_pos_pin = static_cast<int32_t>(start_pos);
                 cudaMemcpyAsync(d_graph_pos, h_pos_pin, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-                const bool ok = forward_rows_body(e, d_ids, M, 0u, d_graph_pos, compute_logits, true);
+                const bool ok = forward_rows_body(e, d_ids, M, 0u, d_graph_pos, compute_logits, true, record_verify_slots);
                 if (ok) {
                     ++graph_hits[M][lg];
-                    if (mtp_depth > 0u) { has_last_h = true; last_h_pos = start_pos + M - 1u; }
+                    if (mtp_depth > 0u) { has_last_h = true; last_h_pos = start_pos + M - 1u; record_mtp_hist(); }
                 }
                 return ok;
             }
             if (!graph_ready[M][lg]) {
                 if (!prealloc_graph_scratch(e)) {
-                    return forward_rows_body(e, d_ids, M, start_pos, nullptr, compute_logits, false);
+                    return forward_rows_body(e, d_ids, M, start_pos, nullptr, compute_logits, false, record_verify_slots);
                 }
                 *h_pos_pin = static_cast<int32_t>(start_pos);
                 cudaMemcpyAsync(d_graph_pos, h_pos_pin, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
                 const uint64_t l0 = e->cur_launches;
                 if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                    const bool cap_ok = forward_rows_body(e, d_ids, M, 0u, d_graph_pos, compute_logits, true);
+                    const bool cap_ok = forward_rows_body(e, d_ids, M, 0u, d_graph_pos, compute_logits, true, record_verify_slots);
                     cudaGraph_t g{};
                     if (cudaStreamEndCapture(e->stream, &g) == cudaSuccess && cap_ok && g != nullptr) {
                         cudaGraphExec_t ge{};
@@ -2120,36 +2581,38 @@ struct Mistral5Runtime {
                 if (graph_ready[M][lg]) {
                     cudaGraphLaunch(graph_execs[M][lg], e->stream);
                     e->cur_launches += graph_launches[M][lg];
-                    if (mtp_depth > 0u) { has_last_h = true; last_h_pos = start_pos + M - 1u; }
+                    if (mtp_depth > 0u) { has_last_h = true; last_h_pos = start_pos + M - 1u; record_mtp_hist(); }
                     return !e->roce_fault;
                 }
-                return forward_rows_body(e, d_ids, M, start_pos, nullptr, compute_logits, false);
+                return forward_rows_body(e, d_ids, M, start_pos, nullptr, compute_logits, false, record_verify_slots);
             }
 
             *h_pos_pin = static_cast<int32_t>(start_pos);
             cudaMemcpyAsync(d_graph_pos, h_pos_pin, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
             cudaGraphLaunch(graph_execs[M][lg], e->stream);
             e->cur_launches += graph_launches[M][lg];
-            if (mtp_depth > 0u) { has_last_h = true; last_h_pos = start_pos + M - 1u; }
+            if (mtp_depth > 0u) { has_last_h = true; last_h_pos = start_pos + M - 1u; record_mtp_hist(); }
             return !e->roce_fault;
         }
 
-        return forward_rows_body(e, d_ids, M, start_pos, d_start_pos, compute_logits, false);
+        return forward_rows_body(e, d_ids, M, start_pos, d_start_pos, compute_logits, false, record_verify_slots);
     }
 
-    /* Native depth=3 MoE-MTP Speculative Rollback & Generation (Strict 0-ULP AR Parity!) */
+    /* Native depth=3 MoE-MTP Zero-Replay Per-Slot Recurrent Rollback & Generation (Strict 0-ULP AR Parity!) */
     bool prepare_spec_rollback(be_engine*) {
         if (spec_snap_ready) return true;
         for (auto& nd : nodes) {
             if (nd.kind != bloodengine::spark::mistral5_rt::M5_NODE_LINEAR_ATTN) continue;
             const uint32_t km1 = (nd.lin_conv_k > 1u) ? (nd.lin_conv_k - 1u) : 1u;
+            const uint32_t h_r = nd.lin_num_householder;
             const size_t q_cb = static_cast<size_t>(nd.lin_hk_loc) * nd.lin_dk * km1 * sizeof(float);
-            const size_t v_cb = static_cast<size_t>(nd.lin_hv_loc) * nd.lin_dv * km1 * sizeof(float);
+            const size_t k_cb = static_cast<size_t>(nd.lin_hk_loc) * h_r * nd.lin_dk * km1 * sizeof(float);
+            const size_t v_cb = static_cast<size_t>(nd.lin_hv_loc) * h_r * nd.lin_dv * km1 * sizeof(float);
             const size_t sb   = static_cast<size_t>(nd.lin_hv_loc) * nd.lin_dk * nd.lin_dv * sizeof(float);
-            if ((!nd.d_snap_qc  && cudaMalloc(&nd.d_snap_qc,  q_cb) != cudaSuccess) ||
-                (!nd.d_snap_kc  && cudaMalloc(&nd.d_snap_kc,  q_cb) != cudaSuccess) ||
-                (!nd.d_snap_vc  && cudaMalloc(&nd.d_snap_vc,  v_cb) != cudaSuccess) ||
-                (!nd.d_snap_ssm && cudaMalloc(&nd.d_snap_ssm, sb)   != cudaSuccess)) {
+            if ((!nd.d_snap_qc  && cudaMalloc(&nd.d_snap_qc,  q_cb * kMaxSpecSlots) != cudaSuccess) ||
+                (!nd.d_snap_kc  && cudaMalloc(&nd.d_snap_kc,  k_cb * kMaxSpecSlots) != cudaSuccess) ||
+                (!nd.d_snap_vc  && cudaMalloc(&nd.d_snap_vc,  v_cb * kMaxSpecSlots) != cudaSuccess) ||
+                (!nd.d_snap_ssm && cudaMalloc(&nd.d_snap_ssm, sb   * kMaxSpecSlots) != cudaSuccess)) {
                 return false;
             }
         }
@@ -2157,78 +2620,115 @@ struct Mistral5Runtime {
         return true;
     }
 
-    bool save_recurrent_state(be_engine* e) {
-        if (!spec_snap_ready && !prepare_spec_rollback(e)) return false;
+    bool restore_recurrent_state_slot(be_engine* e, uint32_t slot) {
+        if (!spec_snap_ready || slot >= kMaxSpecSlots) return false;
         for (auto& nd : nodes) {
             if (nd.kind != bloodengine::spark::mistral5_rt::M5_NODE_LINEAR_ATTN) continue;
             const uint32_t km1 = (nd.lin_conv_k > 1u) ? (nd.lin_conv_k - 1u) : 1u;
-            const size_t q_cb = static_cast<size_t>(nd.lin_hk_loc) * nd.lin_dk * km1 * sizeof(float);
-            const size_t v_cb = static_cast<size_t>(nd.lin_hv_loc) * nd.lin_dv * km1 * sizeof(float);
-            const size_t sb   = static_cast<size_t>(nd.lin_hv_loc) * nd.lin_dk * nd.lin_dv * sizeof(float);
-            cudaMemcpyAsync(nd.d_snap_qc,  nd.d_q_conv_st, q_cb, cudaMemcpyDeviceToDevice, e->stream);
-            cudaMemcpyAsync(nd.d_snap_kc,  nd.d_k_conv_st, q_cb, cudaMemcpyDeviceToDevice, e->stream);
-            cudaMemcpyAsync(nd.d_snap_vc,  nd.d_v_conv_st, v_cb, cudaMemcpyDeviceToDevice, e->stream);
-            cudaMemcpyAsync(nd.d_snap_ssm, nd.d_ssm_st,    sb,   cudaMemcpyDeviceToDevice, e->stream);
+            const uint32_t h_r = nd.lin_num_householder;
+            const size_t q_elems = static_cast<size_t>(nd.lin_hk_loc) * nd.lin_dk * km1;
+            const size_t k_elems = static_cast<size_t>(nd.lin_hk_loc) * h_r * nd.lin_dk * km1;
+            const size_t v_elems = static_cast<size_t>(nd.lin_hv_loc) * h_r * nd.lin_dv * km1;
+            const size_t s_elems = static_cast<size_t>(nd.lin_hv_loc) * nd.lin_dk * nd.lin_dv;
+            cudaMemcpyAsync(nd.d_q_conv_st, nd.d_snap_qc  + static_cast<size_t>(slot) * q_elems, q_elems * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+            cudaMemcpyAsync(nd.d_k_conv_st, nd.d_snap_kc  + static_cast<size_t>(slot) * k_elems, k_elems * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+            cudaMemcpyAsync(nd.d_v_conv_st, nd.d_snap_vc  + static_cast<size_t>(slot) * v_elems, v_elems * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+            cudaMemcpyAsync(nd.d_ssm_st,    nd.d_snap_ssm + static_cast<size_t>(slot) * s_elems, s_elems * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
         }
         return true;
     }
 
-    bool restore_recurrent_state(be_engine* e) {
-        if (!spec_snap_ready) return false;
-        for (auto& nd : nodes) {
-            if (nd.kind != bloodengine::spark::mistral5_rt::M5_NODE_LINEAR_ATTN) continue;
-            const uint32_t km1 = (nd.lin_conv_k > 1u) ? (nd.lin_conv_k - 1u) : 1u;
-            const size_t q_cb = static_cast<size_t>(nd.lin_hk_loc) * nd.lin_dk * km1 * sizeof(float);
-            const size_t v_cb = static_cast<size_t>(nd.lin_hv_loc) * nd.lin_dv * km1 * sizeof(float);
-            const size_t sb   = static_cast<size_t>(nd.lin_hv_loc) * nd.lin_dk * nd.lin_dv * sizeof(float);
-            cudaMemcpyAsync(nd.d_q_conv_st, nd.d_snap_qc,  q_cb, cudaMemcpyDeviceToDevice, e->stream);
-            cudaMemcpyAsync(nd.d_k_conv_st, nd.d_snap_kc,  q_cb, cudaMemcpyDeviceToDevice, e->stream);
-            cudaMemcpyAsync(nd.d_v_conv_st, nd.d_snap_vc,  v_cb, cudaMemcpyDeviceToDevice, e->stream);
-            cudaMemcpyAsync(nd.d_ssm_st,    nd.d_snap_ssm, sb,   cudaMemcpyDeviceToDevice, e->stream);
+    /* Run one batched forward pass through an MTP stage (M >= 1 tokens at MTP KV pos `mtp_pos`).
+     * Writes UN-NORMALIZED pre-`mtp_norm` output to `d_h_out` (chained across d=0..2),
+     * and applies final `mtp_norm` into `e->d_norm` for `lm_head`! */
+    bool run_mtp_stage_batch(
+        be_engine* e, MtpStage& st,
+        const int32_t* d_ids, const float* d_h_in,
+        uint32_t M, uint32_t mtp_pos, float* d_h_out, bool compute_norm_out = true)
+    {
+        using namespace bloodengine::spark::mistral5;
+        if (!st.loaded || M == 0u || mtp_pos + M > max_seq) return false;
+        const bool pdl = frontier_pdl_enabled();
+        if (!ensure_scratch(M) || !ensure_mtp_buffers(M)) return false;
+
+        embed_rows(e, d_ids, M, d_mtp_emb);
+        m5_pdl_launch(e->stream, dim3(M), dim3(256u), 0u, pdl,
+            k_m5_concat_eh_norm_pdl, d_mtp_emb, d_h_in, st.d_enorm, st.d_hnorm, d_mtp_cat, M, dim, rms_eps);
+        e->cur_launches++;
+        if (st.eh_proj.kind != MAT_NONE) {
+            run_linear(e, st.eh_proj, d_mtp_cat, d_h_out, M, true);
+        } else {
+            if (d_h_out != d_h_in) {
+                cudaMemcpyAsync(d_h_out, d_h_in, static_cast<size_t>(M) * dim * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+            }
+            const size_t n_md = static_cast<size_t>(M) * dim;
+            m5_pdl_launch(e->stream, dim3(static_cast<unsigned>((n_md + 255ULL) >> 8u)), dim3(256u), 0u, pdl,
+                k_m5_add_inplace_pdl, d_h_out, d_mtp_emb, n_md);
+            e->cur_launches++;
         }
-        return true;
+
+        bool sh_valid = false;
+        if (st.use_plain_residual) {
+            if (st.has_attn && !run_node(e, st.attn_node, d_h_out, M, mtp_pos, nullptr, false, sh_valid)) return false;
+            if (st.has_ffn  && !run_node(e, st.ffn_node,  d_h_out, M, mtp_pos, nullptr, false, sh_valid)) return false;
+            if (compute_norm_out) {
+                const float* fnorm = st.d_out_norm ? st.d_out_norm : e->d_final_norm;
+                m5_pdl_launch(e->stream, dim3(M), dim3(256u), 0u, pdl,
+                    k_m5_rmsnorm_rows_pdl, d_h_out, fnorm, e->d_norm, M, dim, rms_eps);
+                e->cur_launches++;
+            }
+        } else {
+            /* Legacy 3-stream MTP stage (M == 1) */
+            m5_pdl_launch(e->stream, dim3((dim + 255u) >> 8u, M), dim3(256u), 0u, pdl,
+                k_m5_wide_res_init_pdl, d_h_out, d_mtp_R, M, num_residuals, dim, wide_res_init_mode);
+            e->cur_launches++;
+            if (st.has_attn && !run_node(e, st.attn_node, d_mtp_R, M, mtp_pos, nullptr, false, sh_valid)) return false;
+            if (st.has_ffn  && !run_node(e, st.ffn_node,  d_mtp_R, M, mtp_pos, nullptr, false, sh_valid)) return false;
+            const float* fnorm = st.d_out_norm ? st.d_out_norm : e->d_final_norm;
+            m5_pdl_launch(e->stream, dim3(M), dim3(256u), 0u, pdl,
+                k_m5_wide_res_read_norm_pdl,
+                d_mtp_R, nullptr, fnorm, e->d_norm, d_h_out, M, num_residuals, dim, rms_eps, wide_res_read_mode);
+            e->cur_launches++;
+        }
+        return !e->roce_fault;
     }
 
     /* Propose up to `depth` (<= 3) draft tokens using Native MoE-MTP stages */
     bool mtp_propose(be_engine* e, int32_t anchor_tok, uint32_t pos, uint32_t max_k, std::vector<int32_t>& out_draft) {
-        using namespace bloodengine::spark::mistral5;
         out_draft.clear();
         if (!has_native_spec() || !has_last_h || max_k == 0u) return false;
         const uint32_t K = std::min<uint32_t>(max_k, mtp_depth);
-        const bool pdl = frontier_pdl_enabled();
+
+        /* Lazy catch-up sync of `mtp_layers.0` KV cache for prompt tokens [mtp_kv_pos .. pos - 2] */
+        if (mtp_repeated_layer && pos >= 2u && mtp_kv_pos + 1u < pos &&
+            d_mtp_hist_h != nullptr && d_mtp_hist_ids != nullptr && mtp_hist_len >= pos) {
+            const uint32_t max_chunk = std::min<uint32_t>(e->max_m, 256u);
+            while (mtp_kv_pos + 1u < pos) {
+                const uint32_t chunk = std::min<uint32_t>((pos - 1u) - mtp_kv_pos, max_chunk);
+                if (!run_mtp_stage_batch(
+                        e, mtp_stages[0],
+                        d_mtp_hist_ids + mtp_kv_pos + 1u,
+                        d_mtp_hist_h   + static_cast<size_t>(mtp_kv_pos) * dim,
+                        chunk, mtp_kv_pos, d_mtp_h, false)) {
+                    return false;
+                }
+                mtp_kv_pos += chunk;
+            }
+        }
 
         cudaMemcpyAsync(d_mtp_h, d_last_h, static_cast<size_t>(dim) * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
         int32_t cur_tok = anchor_tok;
+        const uint32_t base_mtp_pos = (mtp_repeated_layer && pos > 0u) ? (pos - 1u) : pos;
+
         for (uint32_t d = 0u; d < K; ++d) {
-            if (pos + d >= max_seq) break;
-            auto& st = mtp_stages[d];
+            const uint32_t kv_p = base_mtp_pos + d;
+            if (kv_p >= max_seq) break;
+            auto& st = mtp_repeated_layer ? mtp_stages[0] : mtp_stages[d];
             if (!st.loaded) break;
 
             cudaMemcpyAsync(d_mtp_tok, &cur_tok, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-            embed_rows(e, d_mtp_tok, 1u, d_mtp_emb);
-            m5_pdl_launch(e->stream, dim3(1u), dim3(256u), 0u, pdl,
-                k_m5_concat_eh_norm_pdl, d_mtp_emb, d_mtp_h, st.d_enorm, st.d_hnorm, d_mtp_cat, 1u, dim, rms_eps);
-            e->cur_launches++;
-            if (st.eh_proj.kind != MAT_NONE) {
-                run_linear(e, st.eh_proj, d_mtp_cat, d_mtp_h, 1u, true);
-            } else {
-                m5_pdl_launch(e->stream, dim3((dim + 255u) >> 8u), dim3(256u), 0u, pdl,
-                    k_m5_add_inplace_pdl, d_mtp_h, d_mtp_emb, dim);
-                e->cur_launches++;
-            }
+            if (!run_mtp_stage_batch(e, st, d_mtp_tok, d_mtp_h, 1u, kv_p, d_mtp_h, true)) return false;
 
-            m5_pdl_launch(e->stream, dim3((dim + 255u) >> 8u, 1u), dim3(256u), 0u, pdl,
-                k_m5_wide_res_init_pdl, d_mtp_h, d_mtp_R, 1u, num_residuals, dim, wide_res_init_mode);
-            e->cur_launches++;
-            bool sh_valid = false;
-            if (st.has_attn && !run_node(e, st.attn_node, d_mtp_R, 1u, pos + d, nullptr, false, sh_valid)) return false;
-            if (st.has_ffn  && !run_node(e, st.ffn_node,  d_mtp_R, 1u, pos + d, nullptr, false, sh_valid)) return false;
-
-            const float* fnorm = st.d_out_norm ? st.d_out_norm : e->d_final_norm;
-            m5_pdl_launch(e->stream, dim3(1u), dim3(256u), 0u, pdl,
-                k_m5_wide_res_read_norm_pdl,
-                d_mtp_R, nullptr, fnorm, e->d_norm, d_mtp_h, 1u, num_residuals, dim, rms_eps);
-            e->cur_launches++;
             run_lm_head_argmax(e, e->d_norm, 1u);
             if (e->roce_fault) return false;
             int32_t next_draft = 0;
@@ -2240,7 +2740,7 @@ struct Mistral5Runtime {
         return !out_draft.empty();
     }
 
-    /* Full Native depth=3 MoE-MTP speculative step with strict 0-ULP greedy AR parity! */
+    /* Full Native depth=3 MoE-MTP speculative step with ZERO-REPLAY O(1) rollback & strict 0-ULP AR parity! */
     bool generate_mtp_spec(
         be_engine* e,
         int32_t anchor_tok,
@@ -2260,7 +2760,7 @@ struct Mistral5Runtime {
                          ? std::min<uint32_t>(req_k, std::min(max_emit, ctx_rem) - 1u) : 0u;
 
         std::vector<int32_t> draft;
-        if (K == 0u || !save_recurrent_state(e) || !mtp_propose(e, anchor_tok, pos, K, draft) || draft.empty()) {
+        if (K == 0u || !prepare_spec_rollback(e) || !mtp_propose(e, anchor_tok, pos, K, draft) || draft.empty()) {
             if (cudaMemcpyAsync(e->d_tok_in, &anchor_tok, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) != cudaSuccess) return false;
             if (!forward_rows(e, e->d_tok_in, &anchor_tok, 1u, pos, nullptr, true)) return false;
             if (cudaMemcpyAsync(&out_toks[0], e->d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream) != cudaSuccess) return false;
@@ -2277,7 +2777,7 @@ struct Mistral5Runtime {
 
         if (cudaMemcpyAsync(e->d_tok_in, verify_ids, W * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) != cudaSuccess) return false;
         e->prof_in_verify = true;
-        if (!forward_rows(e, e->d_tok_in, verify_ids, W, pos, nullptr, false)) {
+        if (!forward_rows(e, e->d_tok_in, verify_ids, W, pos, nullptr, false, true)) {
             e->prof_in_verify = false;
             return false;
         }
@@ -2302,11 +2802,25 @@ struct Mistral5Runtime {
         }
         out_accepted = acc;
 
-        /* Rollback & replay exact accepted prefix when any draft rejected -> 0-ULP bit-identical recurrent state! */
+        /* Zero-Replay O(1) Recurrent Rollback: restore exact post-token `acc` snapshot (~0.1 ms, 0 trunk replay, 0-ULP)! */
         if (acc < kd) {
-            if (!restore_recurrent_state(e)) return false;
-            if (cudaMemcpyAsync(e->d_tok_in, verify_ids, (acc + 1u) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream) != cudaSuccess) return false;
-            if (!forward_rows(e, e->d_tok_in, verify_ids, acc + 1u, pos, nullptr, false)) return false;
+            if (!restore_recurrent_state_slot(e, acc)) return false;
+            cudaMemcpyAsync(d_last_h, e->d_x + static_cast<size_t>(acc) * dim,
+                            static_cast<size_t>(dim) * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+            last_h_pos = pos + acc;
+        }
+
+        /* Keep repeated MTP KV cache synced with exact pre-norm trunk hidden states for accepted drafts [pos .. pos + acc - 1]!
+         * (Slot pos - 1 was already populated with exact (anchor_tok, trunk_h[pos - 1]) during draft step d=0.) */
+        if (mtp_repeated_layer && !mtp_stages.empty()) {
+            if (acc > 0u && d_mtp_sync_h != nullptr && d_mtp_tok != nullptr && pos + acc <= max_seq) {
+                cudaMemcpyAsync(d_mtp_sync_h, e->d_x,
+                                static_cast<size_t>(acc) * dim * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+                cudaMemcpyAsync(d_mtp_tok, &verify_ids[1],
+                                static_cast<size_t>(acc) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+                if (!run_mtp_stage_batch(e, mtp_stages[0], d_mtp_tok, d_mtp_sync_h, acc, pos, d_mtp_h, false)) return false;
+            }
+            mtp_kv_pos = pos + acc;
         }
         return !e->roce_fault;
     }
@@ -2316,17 +2830,21 @@ struct Mistral5Runtime {
         for (auto& nd : nodes) {
             if (nd.kind == bloodengine::spark::mistral5_rt::M5_NODE_LINEAR_ATTN) {
                 const uint32_t km1 = (nd.lin_conv_k > 1u) ? (nd.lin_conv_k - 1u) : 1u;
+                const uint32_t h_r = nd.lin_num_householder;
                 const size_t q_cb = static_cast<size_t>(nd.lin_hk_loc) * nd.lin_dk * km1 * sizeof(float);
-                const size_t v_cb = static_cast<size_t>(nd.lin_hv_loc) * nd.lin_dv * km1 * sizeof(float);
+                const size_t k_cb = static_cast<size_t>(nd.lin_hk_loc) * h_r * nd.lin_dk * km1 * sizeof(float);
+                const size_t v_cb = static_cast<size_t>(nd.lin_hv_loc) * h_r * nd.lin_dv * km1 * sizeof(float);
                 const size_t sb   = static_cast<size_t>(nd.lin_hv_loc) * nd.lin_dk * nd.lin_dv * sizeof(float);
                 if (nd.d_q_conv_st) cudaMemsetAsync(nd.d_q_conv_st, 0, q_cb, e->stream);
-                if (nd.d_k_conv_st) cudaMemsetAsync(nd.d_k_conv_st, 0, q_cb, e->stream);
+                if (nd.d_k_conv_st) cudaMemsetAsync(nd.d_k_conv_st, 0, k_cb, e->stream);
                 if (nd.d_v_conv_st) cudaMemsetAsync(nd.d_v_conv_st, 0, v_cb, e->stream);
                 if (nd.d_ssm_st)    cudaMemsetAsync(nd.d_ssm_st,    0, sb,   e->stream);
             }
         }
-        has_last_h = false;
-        last_h_pos = 0u;
+        has_last_h   = false;
+        last_h_pos   = 0u;
+        mtp_hist_len = 0u;
+        mtp_kv_pos   = 0u;
     }
 
     void free_gpu() {
@@ -2338,7 +2856,8 @@ struct Mistral5Runtime {
         for (auto& st : mtp_stages) st.free_gpu();
         mtp_stages.clear();
         cf(d_last_h); cf(d_mtp_emb); cf(d_mtp_cat); cf(d_mtp_h); cf(d_mtp_R); cf(d_mtp_tok);
-        cf(d_R); cf(d_x_mix); cf(d_sub_out); cf(d_sh_out);
+        cf(d_mtp_sync_h); cf(d_mtp_hist_h); cf(d_mtp_hist_ids);
+        cf(d_R); cf(d_x_mix); cf(d_shortcut_in); cf(d_sub_out); cf(d_sh_out);
         cf(d_lin_q); cf(d_lin_k); cf(d_lin_v); cf(d_lin_qkv);
         cf(d_lin_beta); cf(d_lin_decay); cf(d_lin_gate); cf(d_lin_y);
         cf(d_attn_q); cf(d_attn_k); cf(d_attn_v); cf(d_attn_o); cf(d_attn_partial);
@@ -2350,6 +2869,7 @@ struct Mistral5Runtime {
         m5_moe_sc.free_all();
         frontier_free_moe3d_scratch(moe3d_sc);
         scratch_m_cap = 0u;
+        mtp_buf_m_cap = mtp_hist_cap = mtp_hist_len = mtp_kv_pos = 0u;
         idx_scores_cap = idx_topk_cap = 0u;
         loaded = false;
         spec_snap_ready = false;

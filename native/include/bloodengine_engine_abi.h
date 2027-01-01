@@ -517,7 +517,14 @@ int32_t be_engine_v2_decode_batch_v2(
     be_session_step_out_v2_t *out_stats
 );
 
+/*
+ * How many chats the loaded engine keeps apart at once. A server must not start more replies than this.
+ */
+uint32_t be_engine_v2_batch_slots(be_engine_v2_t *engine);
+
 /* Dynamic-dispatch bridge wrappers exported by metal_bridge.m / metal_stub.c */
+uint32_t be_metal_v2_batch_slots(uint64_t handle);
+
 int32_t be_metal_v2_eval_logits(
     uint64_t handle,
     uint64_t session_id,

@@ -1520,6 +1520,7 @@ struct Glm54Runtime {
     bool            df2_graph_ready[9][8][2]{};
     bool            df2_graph_failed[9][8][2]{};
     bool            df2_graph_warm[9][8][2]{};
+    uint32_t        graph_scratch_rows = kMaxGraphM;
 
     AdaptiveCtrl spec_ctrl{};
 
@@ -3169,6 +3170,7 @@ struct Glm54Runtime {
                     if (!graph_mode) {
                         const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * moe_num_experts;
                         if (need_lg > e->moe_grp_logits_cap) {
+                            destroy_bb_graphs();
                             if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
                             cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
                             e->moe_grp_logits_cap = need_lg;
@@ -3204,6 +3206,7 @@ struct Glm54Runtime {
                 if (!graph_mode) {
                     const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(M, e->alloc_m_rows)) * moe_num_experts;
                     if (need_lg > e->moe_grp_logits_cap) {
+                        destroy_bb_graphs();
                         if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
                         cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float));
                         e->moe_grp_logits_cap = need_lg;
@@ -3415,6 +3418,16 @@ struct Glm54Runtime {
         (void)h_ids;
         if (!e || !loaded || !d_ids || M == 0u) return false;
         if (!d_start_pos && (start_pos >= max_seq || M > max_seq - start_pos)) return false;
+        if (M > graph_scratch_rows) {
+            destroy_bb_graphs();
+            destroy_df2_graphs();
+            if (e->graph_ready) {
+                cudaGraphExecDestroy(e->decode_exec);
+                cudaGraphDestroy(e->decode_graph);
+                e->graph_ready = false;
+            }
+            graph_scratch_rows = M;
+        }
 
         /* Canonicalize M==1 all-row logits (lg=2) to last-row logits (lg=1) so M=1 shares one graph! */
         const int lg = (logits_mode == 2 && M == 1u) ? 1 : std::clamp(logits_mode, 0, 2);

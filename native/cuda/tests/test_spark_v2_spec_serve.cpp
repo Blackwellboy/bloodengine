@@ -268,6 +268,7 @@ static be_engine_v2_t *make_engine(const char *arch, uint32_t max_ctx, uint32_t 
 
 static void test_burst_fifo_and_accounting() {
     be_engine_v2_t *eng = make_engine("muse_glimmer", 8192u, BE_SPEC_MODE_DFLASH2);
+    assert(be_engine_v2_batch_slots(eng) == 1u && be_engine_v2_batch_slots(nullptr) == 0u);
     g_mock.script_drafted = 12u;
     g_mock.script_accepted = 10u; /* 11 tokens per SpecDec burst */
 
