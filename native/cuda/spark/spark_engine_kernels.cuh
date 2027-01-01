@@ -63,6 +63,39 @@ static __global__ __launch_bounds__(256, 4) void k_eng_rmsnorm_rows(
 }
 
 
+// Tensor-parallel full-row RMSNorm. Each grid row handles Q or K.
+static __global__ __launch_bounds__(256, 4) void k_eng_qk_squares(
+    const float* q, const float* k, float* sums, uint32_t nq, uint32_t nk)
+{
+    const uint32_t row = blockIdx.x, key = blockIdx.y;
+    const uint32_t width = key ? nk : nq;
+    const float* x = (key ? k : q) + static_cast<size_t>(row) * width;
+    float ss = 0.0f;
+    for (uint32_t i = threadIdx.x; i < width; i += blockDim.x) ss = fmaf(x[i], x[i], ss);
+    __shared__ float sm[8];
+    const uint32_t lane = threadIdx.x & 31u, warp = threadIdx.x >> 5u;
+    ss = warp_reduce_sum(ss);
+    if (lane == 0) sm[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        ss = warp_reduce_sum(lane < 8u ? sm[lane] : 0.0f);
+        if (lane == 0) sums[2u * row + key] = ss;
+    }
+}
+
+static __global__ __launch_bounds__(256, 4) void k_eng_qk_scale(
+    float* q, float* k, const float* qw, const float* kw, const float* sums,
+    uint32_t nq, uint32_t nk, uint32_t ranks, float eps)
+{
+    const uint32_t row = blockIdx.x, key = blockIdx.y;
+    const uint32_t width = key ? nk : nq;
+    float* x = (key ? k : q) + static_cast<size_t>(row) * width;
+    const float* w = key ? kw : qw;
+    // Replicated K heads contribute equally to both the sum and the divisor.
+    const float inv = rsqrtf(sums[2u * row + key] / static_cast<float>(width * ranks) + eps);
+    for (uint32_t i = threadIdx.x; i < width; i += blockDim.x) x[i] = x[i] * inv * w[i];
+}
+
 static __global__ __launch_bounds__(128, 4) void k_eng_head_rmsnorm(
     float* __restrict__ x,
     const float* __restrict__ w,
