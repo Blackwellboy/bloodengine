@@ -3232,7 +3232,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
             if explicit_gpu_backend || !cfg.metal_dylib.is_empty() {
                 let hint = match cfg.backend {
                     "metal" => "libbloodengine_metal.dylib (build native/metal or pass --engine-lib / BLOODENGINE_ENGINE_LIB)",
-                    "blackwell" => "libbloodengine_cuda_blackwell.so (build native/cuda or pass --engine-lib / BLOODENGINE_BLACKWELL_LIB)",
+                    "blackwell" => "libbloodengine_cuda_spark.so, the engine for every CUDA card (build native/cuda with BE_BUILD_SPARK=ON, or pass --engine-lib / BLOODENGINE_BLACKWELL_LIB)",
                     _ => "libbloodengine_cuda_spark.so (build native/cuda or pass --engine-lib / BLOODENGINE_SPARK_LIB)",
                 }
                 write_line("Warning: --backend ${cfg.backend} requested for '${cfg.model}' but could not load ${hint}")?
