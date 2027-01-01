@@ -271,6 +271,7 @@ struct Ds41Runtime {
     float dsp_conf_thresh = 0.0f;
     bool dsp_last_cap_draft = false;
     bool dsp_last_cap_verify = false;
+    bool graph_replayed = false;
     int32_t dsp_win_last_pos = -1;
     uint32_t hidden_size = 32u;
     float* d_x_norm_bf16 = nullptr;
