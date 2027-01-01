@@ -77,6 +77,16 @@
 #  include "be_expert_strata.h"
 #endif
 
+#if defined(__has_include)
+#  if __has_include("spark_engram_fp8_fused.cuh")
+#    include "spark_engram_fp8_fused.cuh"
+#  else
+#    include "../spark/spark_engram_fp8_fused.cuh"
+#  endif
+#else
+#  include "spark_engram_fp8_fused.cuh"
+#endif
+
 #if defined(__CUDACC__)
 #  include <cuda_runtime.h>
 #  define BE_STRATA_GPU_HAS_CUDA 1
@@ -827,40 +837,56 @@ struct SparkStrataGpuConfig {
     bool     global_shared_pool    = true; /* Cross-layer/cross-request W-TinyLFU + GDSF hot pool */
     bool     enable_async_prefetch = true; /* Async L+1 & L+2 prefetch via io_uring / pread worker */
     bool     enable_pdl            = true; /* Blackwell PDL launch serialization */
+    /* Hardware-Physics NVMe Controls (GB10 Gen5 NVMe: MDTS=128 KiB, io_poll=0, APST auto, mod-8 IC) */
+    bool     enable_mdts_stripe    = true; /* k=1 demand miss 128 KiB MDTS striping; k>=2 whole-expert */
+    bool     enable_mod8_pad       = true; /* Pad batch 128 KiB NVMe cmds to == 0 (mod 8) with 4K O_DIRECT */
+    bool     enable_nvme_keepalive = true; /* 7 ms rotating-LBA 4 KiB O_DIRECT APST keepalive */
+    uint32_t keepalive_interval_ms = 0u;   /* 0 => env BE_NVME_KEEPALIVE_MS else 7 ms default */
+    uint32_t mdts_bytes            = 128u * 1024u;
 };
 
 struct SparkStrataGpuTelemetry {
-    uint64_t vram_pool_bytes      = 0u;
-    uint64_t staging_ring_bytes   = 0u;
-    uint64_t ram_tier_bytes       = 0u;  /* STRICTLY 0 on GB10 UMA! */
-    uint64_t lookups              = 0u;
-    uint64_t vram_hits            = 0u;
-    uint64_t prefetch_hits        = 0u;
-    uint64_t nvme_misses          = 0u;
-    uint64_t nvme_read_bytes      = 0u;
-    uint64_t nvme_logical_bytes   = 0u;
-    double   read_amp             = 1.0; /* nvme_read_bytes / nvme_logical_bytes (1.0000 target!) */
-    double   page_cache_delta_mb  = 0.0; /* Linux /proc/meminfo Cached delta (0.0 MB target!) */
-    uint32_t l2_overlap_layers    = 2u;
-    uint64_t l1_prefetches_enq    = 0u;
-    uint64_t l2_prefetches_enq    = 0u;
-    uint64_t l2_overlap_steps     = 0u;
-    uint64_t prefill_warmed_slots = 0u;
-    uint64_t h2d_transfers        = 0u;
-    uint64_t h2d_bytes            = 0u;
-    uint64_t evictions            = 0u;
-    uint64_t rejections           = 0u;
-    uint64_t uring_batches        = 0u;
-    uint32_t num_vram_slots       = 0u;
-    uint32_t num_staging_slots    = 0u;
-    uint32_t slot_stride_bytes    = BE_STRATA_PAGE_ALIGN;
-    uint32_t dio_align            = BE_STRATA_DEFAULT_DIO_ALIGN;
-    bool     is_uma               = true;
-    bool     uring_enabled        = false;
-    bool     direct_io_enabled    = false;
-    bool     advisory_clamped     = false;
-    bool     all_resident_vram    = false;
-    bool     using_cuda_device    = false;
+    uint64_t vram_pool_bytes       = 0u;
+    uint64_t staging_ring_bytes    = 0u;
+    uint64_t ram_tier_bytes        = 0u;  /* STRICTLY 0 on GB10 UMA! */
+    uint64_t lookups               = 0u;
+    uint64_t vram_hits             = 0u;
+    uint64_t prefetch_hits         = 0u;
+    uint64_t nvme_misses           = 0u;
+    uint64_t nvme_read_bytes       = 0u;
+    uint64_t nvme_logical_bytes    = 0u;
+    double   read_amp              = 1.0; /* nvme_read_bytes / nvme_logical_bytes (1.0000 target!) */
+    double   page_cache_delta_mb   = 0.0; /* Linux /proc/meminfo Cached / mincore delta (0.0 MB target!) */
+    uint32_t l2_overlap_layers     = 2u;
+    uint64_t l1_prefetches_enq     = 0u;
+    uint64_t l2_prefetches_enq     = 0u;
+    uint64_t l2_overlap_steps      = 0u;
+    uint64_t prefill_warmed_slots  = 0u;
+    uint64_t h2d_transfers         = 0u;
+    uint64_t h2d_bytes             = 0u;
+    uint64_t evictions             = 0u;
+    uint64_t rejections            = 0u;
+    uint64_t uring_batches         = 0u;
+    uint32_t uring_iovec_count     = 0u;  /* <= 1 GiB chunked IORING_REGISTER_BUFFERS segments */
+    uint64_t uring_chunk_bytes     = 0u;  /* Max per-iovec bytes (<= 1 GiB kernel limit) */
+    uint64_t mdts_striped_batches  = 0u;  /* k=1 demand batches striped at 128 KiB MDTS */
+    uint64_t mdts_stripes_issued   = 0u;  /* Total 128 KiB MDTS stripe SQEs submitted */
+    uint64_t mod8_pad_batches      = 0u;  /* Batches padded to == 0 (mod 8) NVMe commands */
+    uint64_t mod8_pad_cmds         = 0u;  /* Total lightweight 4 KiB O_DIRECT pad SQEs issued */
+    uint32_t num_vram_slots        = 0u;
+    uint32_t num_staging_slots     = 0u;
+    uint32_t slot_stride_bytes     = BE_STRATA_PAGE_ALIGN;
+    uint32_t dio_align             = BE_STRATA_DEFAULT_DIO_ALIGN;
+    uint32_t keepalive_interval_ms = 0u;
+    uint64_t keepalive_pings       = 0u;
+    bool     is_uma                = true;
+    bool     uring_enabled         = false;
+    bool     iopoll_disabled       = true; /* Strictly OFF: NVMe io_poll=0 */
+    bool     direct_io_enabled     = false;
+    bool     keepalive_running     = false;
+    bool     advisory_clamped      = false;
+    bool     all_resident_vram     = false;
+    bool     using_cuda_device     = false;
 
     double hit_rate() const noexcept {
         return lookups ? (static_cast<double>(vram_hits) / static_cast<double>(lookups)) : 0.0;
@@ -963,8 +989,449 @@ inline bool strata_gpu_read_expert_direct(
 }
 
 /* ============================================================================
+ * 5b. Hardware-Physics Linux Raw io_uring Engine (`SparkStrataUringCtx`):
+ *     - Strictly enforces `IORING_SETUP_IOPOLL` OFF (block device `io_poll=0`)
+ *     - Automatically chunks `IORING_REGISTER_BUFFERS` into `<= 1 GiB` iovecs
+ *       (default 512 MiB, aligned to `slot_stride_bytes`) so multi-GiB Strata
+ *       slabs NEVER hit Linux's `1 GiB` per-iovec `-EINVAL`/`-E2BIG` limit!
+ *     - Registers a dedicated 32 KiB 4K-aligned mod-8 tail-pad buffer for
+ *       `== 0 (mod 8)` NVMe interrupt-coalescing completion bursts.
+ * ============================================================================ */
+
+inline constexpr uint32_t kSparkNvmeMdtsBytes      = 128u * 1024u;           /* Gen5 NVMe MDTS = 128 KiB */
+inline constexpr size_t   kSparkUringMaxIovecBytes = 512ULL * 1024ULL * 1024ULL; /* <= 1 GiB Linux cap */
+inline constexpr uint32_t kSparkMod8PadSlotBytes   = 4096u;
+inline constexpr uint32_t kSparkMod8PadSlots       = 8u;
+inline constexpr size_t   kSparkMod8PadBufBytes    = static_cast<size_t>(kSparkMod8PadSlots) * kSparkMod8PadSlotBytes;
+
+inline bool spark_strata_env_bool(const char* name, bool default_val) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || !v[0]) return default_val;
+    if (v[0] == '0' || v[0] == 'n' || v[0] == 'N' || v[0] == 'f' || v[0] == 'F' ||
+        std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) {
+        return false;
+    }
+    return true;
+}
+
+#if defined(BE_STRATA_HAS_RAW_URING)
+struct SparkStrataUringCtx {
+    struct RegSeg {
+        uintptr_t base    = 0u;
+        size_t    len     = 0u;
+        uint16_t  buf_idx = 0u;
+    };
+
+    int                  fd                = -1;
+    uint32_t             sq_entries        = 0u;
+    uint32_t             cq_entries        = 0u;
+    void*                sq_ptr            = nullptr;
+    size_t               sq_map_sz         = 0u;
+    void*                cq_ptr            = nullptr;
+    size_t               cq_map_sz         = 0u;
+    struct io_uring_sqe* sqes              = nullptr;
+    size_t               sqes_sz           = 0u;
+    uint32_t*            sq_head           = nullptr;
+    uint32_t*            sq_tail           = nullptr;
+    uint32_t*            sq_mask           = nullptr;
+    uint32_t*            sq_array          = nullptr;
+    uint32_t*            cq_head           = nullptr;
+    uint32_t*            cq_tail           = nullptr;
+    uint32_t*            cq_mask           = nullptr;
+    struct io_uring_cqe* cqes              = nullptr;
+    uint32_t             inflight_ops      = 0u;
+    bool                 fixed_bufs        = false;
+    bool                 iopoll_disabled   = true;
+    bool                 retired           = false;
+    int                  timeout_ms        = 15000;
+    uint64_t             max_chunk_bytes   = kSparkUringMaxIovecBytes;
+    std::vector<RegSeg>  reg_segs;
+
+    static void plan_chunked_iovecs(
+        void*               buf,
+        size_t              buf_bytes,
+        size_t              slot_stride,
+        size_t              max_chunk_bytes,
+        std::vector<iovec>& out_iovs,
+        std::vector<RegSeg>& out_segs)
+    {
+        if (!buf || buf_bytes == 0u) return;
+        constexpr size_t kHard1GiB = 1ULL << 30u; /* Linux IORING_REGISTER_BUFFERS 1 GiB/iovec limit */
+        size_t chunk = (max_chunk_bytes > 0u && max_chunk_bytes <= kHard1GiB)
+            ? max_chunk_bytes : kSparkUringMaxIovecBytes;
+        chunk = (chunk / BE_STRATA_PAGE_ALIGN) * BE_STRATA_PAGE_ALIGN;
+        if (chunk == 0u) chunk = BE_STRATA_PAGE_ALIGN;
+        if (slot_stride >= BE_STRATA_PAGE_ALIGN && slot_stride <= chunk) {
+            chunk = (chunk / slot_stride) * slot_stride;
+        }
+        uint8_t* p = static_cast<uint8_t*>(buf);
+        size_t off = 0u;
+        while (off < buf_bytes && out_iovs.size() < 1024u) {
+            const size_t take = std::min<size_t>(chunk, buf_bytes - off);
+            struct iovec iv{};
+            iv.iov_base = p + off;
+            iv.iov_len  = take;
+            RegSeg seg{};
+            seg.base    = reinterpret_cast<uintptr_t>(iv.iov_base);
+            seg.len     = take;
+            seg.buf_idx = static_cast<uint16_t>(out_iovs.size());
+            out_iovs.push_back(iv);
+            out_segs.push_back(seg);
+            off += take;
+        }
+    }
+
+    bool init(
+        uint32_t qdepth,
+        void*    staging_buf,
+        size_t   staging_bytes,
+        size_t   slot_stride = 0u,
+        void*    pad_buf = nullptr,
+        size_t   pad_bytes = 0u,
+        void*    extra_buf = nullptr,
+        size_t   extra_bytes = 0u,
+        size_t   chunk_limit_bytes = kSparkUringMaxIovecBytes
+    ) noexcept {
+        destroy();
+        retired         = false;
+        fixed_bufs      = false;
+        iopoll_disabled = true;
+        inflight_ops    = 0u;
+        timeout_ms      = 15000;
+        reg_segs.clear();
+
+        if (const char* env = std::getenv("BE_STRATA_TIMEOUT_MS")) {
+            const int v = std::atoi(env);
+            if (v > 0) timeout_ms = v;
+        }
+
+        struct io_uring_params p;
+        std::memset(&p, 0, sizeof(p));
+#ifdef IORING_SETUP_COOP_TASKRUN
+        p.flags |= IORING_SETUP_COOP_TASKRUN;
+#endif
+#ifdef IORING_SETUP_IOPOLL
+        /* Guard IORING_SETUP_IOPOLL strictly OFF (NVMe queue/io_poll == 0 on GB10!). */
+        p.flags &= ~static_cast<uint32_t>(IORING_SETUP_IOPOLL);
+#endif
+        const uint32_t eff_qd = std::min<uint32_t>(1024u, std::max<uint32_t>(64u, qdepth));
+        fd = static_cast<int>(::syscall(__NR_io_uring_setup, eff_qd, &p));
+#ifdef IORING_SETUP_COOP_TASKRUN
+        if (fd < 0 && errno == EINVAL) {
+            std::memset(&p, 0, sizeof(p));
+#ifdef IORING_SETUP_IOPOLL
+            p.flags &= ~static_cast<uint32_t>(IORING_SETUP_IOPOLL);
+#endif
+            fd = static_cast<int>(::syscall(__NR_io_uring_setup, eff_qd, &p));
+        }
+#endif
+        if (fd < 0) return false;
+        sq_entries = p.sq_entries;
+        cq_entries = p.cq_entries;
+
+        sq_map_sz = p.sq_off.array + static_cast<size_t>(p.sq_entries) * sizeof(uint32_t);
+        cq_map_sz = p.cq_off.cqes  + static_cast<size_t>(p.cq_entries) * sizeof(struct io_uring_cqe);
+        if (p.features & IORING_FEAT_SINGLE_MMAP) {
+            const size_t mx = (sq_map_sz > cq_map_sz) ? sq_map_sz : cq_map_sz;
+            sq_map_sz = cq_map_sz = mx;
+        }
+        sq_ptr = ::mmap(nullptr, sq_map_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
+                        fd, IORING_OFF_SQ_RING);
+        if (sq_ptr == MAP_FAILED) { sq_ptr = nullptr; destroy(); return false; }
+        if (p.features & IORING_FEAT_SINGLE_MMAP) {
+            cq_ptr = sq_ptr;
+        } else {
+            cq_ptr = ::mmap(nullptr, cq_map_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
+                            fd, IORING_OFF_CQ_RING);
+            if (cq_ptr == MAP_FAILED) { cq_ptr = nullptr; destroy(); return false; }
+        }
+        sqes_sz = static_cast<size_t>(p.sq_entries) * sizeof(struct io_uring_sqe);
+        sqes = static_cast<struct io_uring_sqe*>(
+            ::mmap(nullptr, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
+                   fd, IORING_OFF_SQES));
+        if (sqes == MAP_FAILED) { sqes = nullptr; destroy(); return false; }
+
+        uint8_t* sb = static_cast<uint8_t*>(sq_ptr);
+        uint8_t* cb = static_cast<uint8_t*>(cq_ptr);
+        sq_head  = reinterpret_cast<uint32_t*>(sb + p.sq_off.head);
+        sq_tail  = reinterpret_cast<uint32_t*>(sb + p.sq_off.tail);
+        sq_mask  = reinterpret_cast<uint32_t*>(sb + p.sq_off.ring_mask);
+        sq_array = reinterpret_cast<uint32_t*>(sb + p.sq_off.array);
+        cq_head  = reinterpret_cast<uint32_t*>(cb + p.cq_off.head);
+        cq_tail  = reinterpret_cast<uint32_t*>(cb + p.cq_off.tail);
+        cq_mask  = reinterpret_cast<uint32_t*>(cb + p.cq_off.ring_mask);
+        cqes     = reinterpret_cast<struct io_uring_cqe*>(cb + p.cq_off.cqes);
+
+        /* Automatic <= 1 GiB split IORING_REGISTER_BUFFERS across staging, mod-8 pad, and optional pool! */
+        std::vector<iovec> iovs;
+        std::vector<RegSeg> segs;
+        plan_chunked_iovecs(staging_buf, staging_bytes, slot_stride, chunk_limit_bytes, iovs, segs);
+        if (pad_buf && pad_bytes > 0u) {
+            plan_chunked_iovecs(pad_buf, pad_bytes, 0u, chunk_limit_bytes, iovs, segs);
+        }
+        if (extra_buf && extra_bytes > 0u) {
+            plan_chunked_iovecs(extra_buf, extra_bytes, slot_stride, chunk_limit_bytes, iovs, segs);
+        }
+        if (!iovs.empty()) {
+            if (::syscall(__NR_io_uring_register, fd, IORING_REGISTER_BUFFERS,
+                          iovs.data(), static_cast<unsigned int>(iovs.size())) == 0) {
+                fixed_bufs      = true;
+                reg_segs        = std::move(segs);
+                max_chunk_bytes = 0u;
+                for (const auto& iv : iovs) {
+                    if (iv.iov_len > max_chunk_bytes) max_chunk_bytes = static_cast<uint64_t>(iv.iov_len);
+                }
+            } else if (extra_buf && extra_bytes > 0u) {
+                /* Retry registering staging + pad only (never fail init if optional extra_buf is CUDA-managed) */
+                iovs.clear();
+                segs.clear();
+                plan_chunked_iovecs(staging_buf, staging_bytes, slot_stride, chunk_limit_bytes, iovs, segs);
+                if (pad_buf && pad_bytes > 0u) {
+                    plan_chunked_iovecs(pad_buf, pad_bytes, 0u, chunk_limit_bytes, iovs, segs);
+                }
+                if (!iovs.empty() &&
+                    ::syscall(__NR_io_uring_register, fd, IORING_REGISTER_BUFFERS,
+                              iovs.data(), static_cast<unsigned int>(iovs.size())) == 0) {
+                    fixed_bufs      = true;
+                    reg_segs        = std::move(segs);
+                    max_chunk_bytes = 0u;
+                    for (const auto& iv : iovs) {
+                        if (iv.iov_len > max_chunk_bytes) max_chunk_bytes = static_cast<uint64_t>(iv.iov_len);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    void destroy() noexcept {
+        if (!retired && fd >= 0 && fixed_bufs) {
+            (void)::syscall(__NR_io_uring_register, fd, IORING_UNREGISTER_BUFFERS, nullptr, 0u);
+            fixed_bufs = false;
+        }
+        reg_segs.clear();
+        if (sqes) { ::munmap(sqes, sqes_sz); sqes = nullptr; }
+        if (cq_ptr && cq_ptr != sq_ptr) { ::munmap(cq_ptr, cq_map_sz); }
+        if (sq_ptr) { ::munmap(sq_ptr, sq_map_sz); }
+        sq_ptr = cq_ptr = nullptr;
+        if (fd >= 0) { ::close(fd); fd = -1; }
+        inflight_ops = 0u;
+    }
+
+    void cancel_and_retire(uint32_t pending_ops) noexcept {
+        retired = true;
+        bool submitted_cancel = false;
+        const uint32_t head = *sq_head;
+        const uint32_t tail = *sq_tail;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (tail - head < sq_entries) {
+            const uint32_t mask = *sq_mask;
+            const uint32_t idx  = tail & mask;
+            struct io_uring_sqe& sqe = sqes[idx];
+            std::memset(&sqe, 0, sizeof(sqe));
+            sqe.opcode = IORING_OP_ASYNC_CANCEL;
+#if defined(IORING_ASYNC_CANCEL_ALL) && defined(IORING_ASYNC_CANCEL_ANY)
+            sqe.cancel_flags = IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY;
+#elif defined(IORING_ASYNC_CANCEL_ALL)
+            sqe.cancel_flags = IORING_ASYNC_CANCEL_ALL;
+#endif
+            sqe.user_data = UINT64_MAX;
+            sq_array[idx] = idx;
+            std::atomic_thread_fence(std::memory_order_release);
+            *sq_tail = tail + 1u;
+            submitted_cancel = (::syscall(__NR_io_uring_enter, fd, 1u, 0u, 0u, nullptr, 0) >= 1);
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+        uint32_t drained = 0u;
+        bool saw_cancel = !submitted_cancel;
+        while (drained < pending_ops || !saw_cancel) {
+            uint32_t chead = *cq_head;
+            const uint32_t ctail = *cq_tail;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint32_t cmask = *cq_mask;
+            if (chead != ctail) {
+                while (chead != ctail) {
+                    const struct io_uring_cqe& cqe = cqes[chead & cmask];
+                    if (cqe.user_data == UINT64_MAX) saw_cancel = true;
+                    else ++drained;
+                    ++chead;
+                }
+                std::atomic_thread_fence(std::memory_order_release);
+                *cq_head = chead;
+                continue;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            const int rem_ms = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+            if (rem_ms <= 0) break;
+            struct pollfd pfd;
+            pfd.fd      = fd;
+            pfd.events  = POLLIN;
+            pfd.revents = 0;
+            const int pr = ::poll(&pfd, 1, rem_ms);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0) break;
+        }
+        inflight_ops = 0u;
+    }
+
+    bool find_registered_buf_index(const void* ptr, size_t len, uint16_t* out_idx) const noexcept {
+        if (!fixed_bufs || !ptr || len == 0u) return false;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+        for (const auto& seg : reg_segs) {
+            if (addr >= seg.base && (addr - seg.base) <= seg.len && len <= seg.len - (addr - seg.base)) {
+                if (out_idx) *out_idx = seg.buf_idx;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    uint32_t sq_free_slots() const noexcept {
+        if (retired || fd < 0) return 0u;
+        const uint32_t head = *sq_head;
+        const uint32_t tail = *sq_tail;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t used = tail - head;
+        return (used < sq_entries) ? (sq_entries - used) : 0u;
+    }
+
+    bool queue_read_sqe(
+        int file_fd, uint64_t file_off, uint32_t read_len, void* dst_buf, uint64_t user_tag
+    ) noexcept {
+        if (retired || fd < 0 || file_fd < 0 || !dst_buf || read_len == 0u) return false;
+        const uint32_t head = *sq_head;
+        const uint32_t tail = *sq_tail;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (tail - head >= sq_entries) return false;
+
+        const uint32_t mask = *sq_mask;
+        const uint32_t idx  = tail & mask;
+        struct io_uring_sqe& sqe = sqes[idx];
+        std::memset(&sqe, 0, sizeof(sqe));
+        uint16_t bidx = 0u;
+        if (find_registered_buf_index(dst_buf, read_len, &bidx)) {
+            sqe.opcode    = IORING_OP_READ_FIXED;
+            sqe.buf_index = bidx;
+        } else {
+            sqe.opcode = IORING_OP_READ;
+        }
+        sqe.fd        = file_fd;
+        sqe.off       = file_off;
+        sqe.addr      = reinterpret_cast<uint64_t>(dst_buf);
+        sqe.len       = read_len;
+        sqe.user_data = user_tag;
+        sq_array[idx] = idx;
+        std::atomic_thread_fence(std::memory_order_release);
+        *sq_tail = tail + 1u;
+        return true;
+    }
+
+    bool submit_queued_sqes(uint32_t count) noexcept {
+        if (retired || fd < 0) return false;
+        if (count == 0u) return true;
+        uint32_t left = count;
+        while (left > 0u) {
+            const long rc = ::syscall(__NR_io_uring_enter, fd, left, 0u, 0u, nullptr, 0);
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                cancel_and_retire(inflight_ops);
+                return false;
+            }
+            if (rc == 0) {
+                cancel_and_retire(inflight_ops);
+                return false;
+            }
+            const uint32_t done = static_cast<uint32_t>(rc);
+            inflight_ops += done;
+            left = (done >= left) ? 0u : (left - done);
+        }
+        return true;
+    }
+
+    bool submit_and_wait_all(uint32_t to_submit, uint32_t min_complete) noexcept {
+        if (retired || fd < 0) return false;
+        if (to_submit == 0u && min_complete == 0u) return true;
+        uint32_t left = to_submit;
+        while (left > 0u) {
+            const uint32_t want  = (left == to_submit) ? min_complete : 0u;
+            const uint32_t flags = (want > 0u) ? IORING_ENTER_GETEVENTS : 0u;
+            const long rc = ::syscall(__NR_io_uring_enter, fd, left, want, flags, nullptr, 0);
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                cancel_and_retire(inflight_ops);
+                return false;
+            }
+            if (rc == 0) {
+                cancel_and_retire(inflight_ops);
+                return false;
+            }
+            const uint32_t done = static_cast<uint32_t>(rc);
+            inflight_ops += done;
+            left = (done >= left) ? 0u : (left - done);
+        }
+        return true;
+    }
+
+    template <typename Fn>
+    bool reap_completions(bool wait_at_least_one, Fn&& on_cqe, uint32_t min_wait = 1u) noexcept {
+        if (retired || fd < 0) return false;
+        auto drain_cq = [&]() -> uint32_t {
+            uint32_t chead = *cq_head;
+            const uint32_t ctail = *cq_tail;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint32_t cmask = *cq_mask;
+            uint32_t count = 0u;
+            while (chead != ctail) {
+                const struct io_uring_cqe& cqe = cqes[chead & cmask];
+                if (inflight_ops > 0u) --inflight_ops;
+                on_cqe(cqe.user_data, cqe.res);
+                ++chead;
+                ++count;
+            }
+            if (count > 0u) {
+                std::atomic_thread_fence(std::memory_order_release);
+                *cq_head = chead;
+            }
+            return count;
+        };
+
+        if (drain_cq() > 0u || !wait_at_least_one || inflight_ops == 0u) {
+            return true;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (true) {
+            if (drain_cq() > 0u) return true;
+            if (inflight_ops == 0u) return true;
+            const uint32_t req_min = std::max<uint32_t>(1u, std::min<uint32_t>(min_wait, inflight_ops));
+            const long rc = ::syscall(__NR_io_uring_enter, fd, 0u, req_min, IORING_ENTER_GETEVENTS, nullptr, 0);
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                cancel_and_retire(inflight_ops);
+                return false;
+            }
+            if (drain_cq() > 0u) return true;
+            if (std::chrono::steady_clock::now() >= deadline) {
+                cancel_and_retire(inflight_ops);
+                return false;
+            }
+        }
+    }
+};
+#endif /* BE_STRATA_HAS_RAW_URING */
+
+/* ============================================================================
  * 6. Fixed-Ceiling Zero-Explosion GPU Expert Slot Pool (`SparkStrataGpuPool`)
  * ============================================================================ */
+
+/* Separate inline ABI namespaces for CUDA (.cu) vs host (.cpp) translation units so ELF symbol
+ * interposition in mixed executables (e.g. be_infer_cli.cpp + libbloodengine_cuda_spark.so) can
+ * NEVER bind a CUDA caller to a non-CUDA inline method or mismatch struct layouts! */
+#if BE_STRATA_GPU_HAS_CUDA
+inline namespace cuda_abi {
+#else
+inline namespace host_abi {
+#endif
 
 class SparkStrataGpuPool {
 public:
@@ -989,6 +1456,8 @@ public:
         bool               io_ok        = false;
 #if BE_STRATA_GPU_HAS_CUDA
         cudaEvent_t        dma_event    = nullptr;
+#else
+        void*              dma_event    = nullptr;
 #endif
     };
 
@@ -1211,6 +1680,20 @@ public:
         scratch_markov_ranked_.clear();    scratch_markov_ranked_.reserve(experts_per_layer_);
         scratch_dirty_flat_.clear();       scratch_dirty_flat_.reserve(static_cast<size_t>(num_vram_slots_) * 2u + 32u);
 
+        /* Initialize hardware-physics NVMe flags from config + env overrides. */
+        mdts_bytes_        = (cfg.mdts_bytes >= BE_STRATA_PAGE_ALIGN &&
+                              (cfg.mdts_bytes & (cfg.mdts_bytes - 1u)) == 0u)
+                             ? cfg.mdts_bytes : kSparkNvmeMdtsBytes;
+        mdts_stripe_on_    = cfg.enable_mdts_stripe && spark_strata_env_bool("BE_STRATA_MDTS_STRIPE", true);
+#if defined(__linux__)
+        mod8_pad_on_       = cfg.enable_mod8_pad && spark_strata_env_bool("BE_STRATA_MOD8_PAD", true);
+#else
+        mod8_pad_on_       = false;
+#endif
+        mod8_pad_lba_cur_  = 0ULL;
+        h_mod8_pad_buf_    = static_cast<uint8_t*>(
+            be_strata_alloc_prefaulted(kSparkMod8PadBufBytes, &h_mod8_pad_mapped_));
+
         /* Populate fixed telemetry metadata. Strict GB10 UMA Rule: ram_tier_bytes == 0! */
         telemetry_.vram_pool_bytes    = static_cast<uint64_t>(vram_bytes);
         telemetry_.staging_ring_bytes = static_cast<uint64_t>(staging_bytes);
@@ -1220,11 +1703,13 @@ public:
         telemetry_.num_staging_slots  = num_staging_slots_;
         telemetry_.slot_stride_bytes  = slot_stride_bytes_;
         telemetry_.is_uma             = cfg.is_uma;
+        telemetry_.iopoll_disabled    = true;
         telemetry_.using_cuda_device  = use_cuda_device_;
         return 0;
     }
 
     void close() {
+        keepalive_.stop();
         drain_async_io();
         stop_worker();
 
@@ -1233,6 +1718,11 @@ public:
         skip_staging_free = uring_.retired;
         uring_.destroy();
 #endif
+        if (h_mod8_pad_buf_ && !skip_staging_free) {
+            be_strata_free_prefaulted(h_mod8_pad_buf_, h_mod8_pad_mapped_);
+        }
+        h_mod8_pad_buf_    = nullptr;
+        h_mod8_pad_mapped_ = 0u;
 
         for (auto& sh : shards_) {
             if (sh.fd >= 0) {
@@ -1364,12 +1854,26 @@ public:
 #if defined(BE_STRATA_HAS_RAW_URING)
         if (!telemetry_.uring_enabled && shards_.back().direct_io && h_dma_staging_ &&
             h_dma_staging_bytes_ > 0u && !be_strata_env_truthy("BE_STRATA_NO_URING")) {
-            const uint32_t qd = std::max<uint32_t>(32u, num_staging_slots_ * 2u);
-            if (uring_.init(qd, h_dma_staging_, h_dma_staging_bytes_, nullptr, 0u)) {
-                telemetry_.uring_enabled = true;
+            const uint32_t stripes_per_slot = std::max<uint32_t>(
+                1u, (slot_stride_bytes_ + mdts_bytes_ - 1u) / mdts_bytes_);
+            const uint32_t qd = std::min<uint32_t>(
+                1024u, std::max<uint32_t>(256u, std::max<uint32_t>(num_staging_slots_ * 4u, stripes_per_slot * 2u + 32u)));
+            if (uring_.init(qd, h_dma_staging_, h_dma_staging_bytes_, slot_stride_bytes_,
+                            h_mod8_pad_buf_, h_mod8_pad_buf_ ? kSparkMod8PadBufBytes : 0u)) {
+                telemetry_.uring_enabled     = true;
+                telemetry_.iopoll_disabled   = uring_.iopoll_disabled;
+                telemetry_.uring_iovec_count = static_cast<uint32_t>(uring_.reg_segs.size());
+                telemetry_.uring_chunk_bytes = uring_.max_chunk_bytes;
             }
         }
 #endif
+        if (cfg_.enable_nvme_keepalive && !keepalive_.is_running() && shards_.back().direct_io) {
+            const uint32_t ka_read = std::max<uint32_t>(
+                shards_.back().dio_align, bloodengine::spark::engram_fp8::kDefaultKeepaliveReadBytes);
+            (void)keepalive_.start_fd(shards_.back().fd, shards_.back().direct_io,
+                                      cfg_.keepalive_interval_ms, ka_read);
+        }
+        refresh_telemetry();
         return file_idx;
     }
 
@@ -1571,6 +2075,7 @@ public:
 #if defined(BE_STRATA_HAS_RAW_URING)
             if (telemetry_.uring_enabled && !uring_.retired && uring_.fd >= 0) {
                 uint32_t queued = 0u;
+                uint32_t real_128k_cmds = 0u;
                 uint32_t q_widx[64];
                 uint64_t q_pad[64];
                 uint64_t q_len[64];
@@ -1594,19 +2099,31 @@ public:
                         q_widx[queued] = w;
                         q_pad[queued]  = pad;
                         q_len[queued]  = ext.byte_length;
+                        real_128k_cmds += static_cast<uint32_t>(
+                            (a_len + static_cast<uint64_t>(mdts_bytes_) - 1ULL) /
+                            static_cast<uint64_t>(mdts_bytes_));
                         ++queued;
                     }
                 }
                 if (queued > 0u) {
-                    if (uring_.submit_queued_sqes(queued)) {
+                    keepalive_.notify_activity();
+                    const uint32_t pad_cnt = queue_mod8_tail_pads_uring(real_128k_cmds);
+                    const uint32_t tot_warm = queued + pad_cnt;
+                    if (uring_.submit_and_wait_all(tot_warm, tot_warm)) {
                         telemetry_.uring_batches++;
                         uint32_t reaped = 0u;
-                        while (reaped < queued) {
+                        uint32_t reaped_pad = 0u;
+                        while (reaped < queued || reaped_pad < pad_cnt) {
+                            const uint32_t rem_w = (queued - reaped) + (pad_cnt - reaped_pad);
                             const bool ok = uring_.reap_completions(true, [&](uint64_t raw_tag, int32_t cres) {
                                 const uint64_t domain = raw_tag & URING_TAG_MASK;
                                 const uint64_t tag    = raw_tag & URING_IDX_MASK;
                                 if (domain == URING_TAG_PREFETCH) {
                                     this->finish_uring_cqe(raw_tag, cres);
+                                    return;
+                                }
+                                if (domain == URING_TAG_MOD8_PAD) {
+                                    ++reaped_pad;
                                     return;
                                 }
                                 if (domain != URING_TAG_WARM) return;
@@ -1624,7 +2141,7 @@ public:
                                     telemetry_.nvme_logical_bytes += q_len[tag];
                                     res.uring_batched_reads++;
                                 }
-                            });
+                            }, rem_w);
                             if (!ok) {
                                 telemetry_.uring_enabled = false;
                                 break;
@@ -2093,7 +2610,11 @@ public:
     const uint8_t* const*          host_active_ptrs() const noexcept { return h_active_ptrs_; }
     const int32_t*                 device_active_slots() const noexcept { return d_active_slots_; }
     const int32_t*                 host_active_slots() const noexcept { return h_active_slots_; }
-    const SparkStrataGpuTelemetry& telemetry() const noexcept { return telemetry_; }
+    const SparkStrataGpuTelemetry& telemetry() const noexcept {
+        refresh_telemetry(/*sample_page_cache=*/true);
+        return telemetry_;
+    }
+    const bloodengine::spark::engram_fp8::BeNvmeKeepalive& keepalive() const noexcept { return keepalive_; }
     const BeStrataBudgetPlan&      budget_plan() const noexcept { return budget_plan_; }
     const BeStrataPolicy&          policy() const noexcept { return evict_policy_; }
     BeStrataLookaheadRouter&       lookahead_router() noexcept { return lookahead_router_; }
@@ -2178,20 +2699,29 @@ private:
         return be_strata_linux_cached_mb();
     }
 
-    void refresh_telemetry() noexcept {
+    void refresh_telemetry(bool sample_page_cache = false) const noexcept {
         telemetry_.read_amp = (telemetry_.nvme_logical_bytes > 0u)
             ? (static_cast<double>(telemetry_.nvme_read_bytes) /
                static_cast<double>(telemetry_.nvme_logical_bytes))
             : 1.0;
-        if (!shards_.empty()) {
-            const double cur = measure_shards_page_cache_mb();
-            telemetry_.page_cache_delta_mb =
-                (cur > init_shard_cached_mb_) ? (cur - init_shard_cached_mb_) : 0.0;
-        } else {
-            const double cur = be_strata_linux_cached_mb();
-            telemetry_.page_cache_delta_mb = (cur > init_cached_mb_) ? (cur - init_cached_mb_) : 0.0;
+        if (sample_page_cache) {
+            if (!shards_.empty()) {
+                const double cur = measure_shards_page_cache_mb();
+                telemetry_.page_cache_delta_mb =
+                    (cur > init_shard_cached_mb_) ? (cur - init_shard_cached_mb_) : 0.0;
+            } else {
+                const double cur = be_strata_linux_cached_mb();
+                telemetry_.page_cache_delta_mb = (cur > init_cached_mb_) ? (cur - init_cached_mb_) : 0.0;
+            }
         }
         telemetry_.ram_tier_bytes      = 0u; /* Strict GB10 UMA invariant */
+        telemetry_.iopoll_disabled     = true;
+        {
+            const auto kst = keepalive_.stats();
+            telemetry_.keepalive_running     = kst.running;
+            telemetry_.keepalive_interval_ms = kst.running ? kst.interval_ms : 0u;
+            telemetry_.keepalive_pings       = kst.pings_issued;
+        }
     }
 
     void set_staging_state(uint32_t sidx, StagingState st_val) {
@@ -2539,67 +3069,189 @@ private:
             uint8_t done_uring[64] = {};
 #if defined(BE_STRATA_HAS_RAW_URING)
             if (telemetry_.uring_enabled && !uring_.retired && uring_.fd >= 0) {
-                uint32_t queued = 0u;
-                uint32_t q_widx[64];
-                uint64_t q_pad[64];
-                uint64_t q_len[64];
-                for (uint32_t w = 0u; w < actual_n; ++w) {
-                    const uint32_t eid = scratch_miss_eids_[mi + w];
+                keepalive_.notify_activity();
+                /* Hardware-Physics Dispatch:
+                 *   - Single-expert demand miss (`actual_n == 1`) with `mdts_stripe_on_` and
+                 *     aligned `a_len > mdts_bytes_`: stripe into `128 KiB` MDTS-aligned
+                 *     `IORING_OP_READ_FIXED` SQEs (~300 us p50 vs 412-620 us unstriped!).
+                 *   - Multi-expert demand misses (`actual_n >= 2`): whole-expert `READ_FIXED`
+                 *     SQEs (9+ GB/s random throughput!).
+                 *   - Optional mod-8 interrupt-coalescing tail pad (`BE_STRATA_MOD8_PAD`): when
+                 *     real 128 KiB NVMe command count % 8 != 0, append 4 KiB O_DIRECT dummy
+                 *     `READ_FIXED` SQEs into `h_mod8_pad_buf_` to hit == 0 (mod 8) cleanly! */
+                bool handled_striped_k1 = false;
+                if (actual_n == 1u && mdts_stripe_on_) {
+                    const uint32_t eid             = scratch_miss_eids_[mi];
                     const BeStrataExpertDesc& desc = descriptors_[flat_index(layer_idx, eid)];
-                    if (desc.extent_count != 1u) continue;
-                    const BeStrataDiskExtent& ext = desc.extents[0];
-                    if (ext.file_idx >= shards_.size() || !shards_[ext.file_idx].direct_io) continue;
-                    const BeStrataShardFile& sh = shards_[ext.file_idx];
-                    const uint64_t align = (sh.dio_align >= 512u) ? sh.dio_align : 512ULL;
-                    const uint64_t mask  = align - 1ULL;
-                    const uint64_t a_off = ext.file_offset & ~mask;
-                    const uint64_t pad   = ext.file_offset - a_off;
-                    const uint64_t a_end = (ext.file_offset + ext.byte_length + mask) & ~mask;
-                    const uint64_t a_len = a_end - a_off;
-                    if (a_len > slot_stride_bytes_) continue;
-                    if (uring_.queue_read_sqe(
-                            sh.fd, a_off, static_cast<uint32_t>(a_len),
-                            staging_slot_ptr(wave_stg[w]), URING_TAG_DEMAND | static_cast<uint64_t>(queued))) {
-                        q_widx[queued] = w;
-                        q_pad[queued]  = pad;
-                        q_len[queued]  = ext.byte_length;
-                        ++queued;
-                    }
-                }
-                if (queued > 0u) {
-                    if (uring_.submit_queued_sqes(queued)) {
-                        telemetry_.uring_batches++;
-                        uint32_t reaped = 0u;
-                        while (reaped < queued) {
-                            const bool ok = uring_.reap_completions(true, [&](uint64_t raw_tag, int32_t cres) {
-                                const uint64_t domain = raw_tag & URING_TAG_MASK;
-                                const uint64_t tag    = raw_tag & URING_IDX_MASK;
-                                if (domain == URING_TAG_PREFETCH) {
-                                    this->finish_uring_cqe(raw_tag, cres);
-                                    return;
-                                }
-                                if (domain != URING_TAG_DEMAND) return;
-                                ++reaped;
-                                if (tag >= queued) return;
-                                const uint32_t w   = q_widx[tag];
-                                const uint32_t sid = wave_stg[w];
-                                if (cres > 0 && static_cast<uint64_t>(cres) >= q_pad[tag] + q_len[tag]) {
-                                    uint8_t* buf = staging_slot_ptr(sid);
-                                    if (q_pad[tag] > 0u) {
-                                        std::memmove(buf, buf + q_pad[tag], static_cast<size_t>(q_len[tag]));
+                    if (desc.extent_count == 1u) {
+                        const BeStrataDiskExtent& ext = desc.extents[0];
+                        if (ext.file_idx < shards_.size() && shards_[ext.file_idx].direct_io) {
+                            const BeStrataShardFile& sh = shards_[ext.file_idx];
+                            const uint64_t align = (sh.dio_align >= 512u) ? sh.dio_align : 512ULL;
+                            const uint64_t mask  = align - 1ULL;
+                            const uint64_t a_off = ext.file_offset & ~mask;
+                            const uint64_t pad   = ext.file_offset - a_off;
+                            const uint64_t a_end = (ext.file_offset + ext.byte_length + mask) & ~mask;
+                            const uint64_t a_len = a_end - a_off;
+                            if (a_len > static_cast<uint64_t>(mdts_bytes_) && a_len <= slot_stride_bytes_) {
+                                const uint32_t n_stripes = static_cast<uint32_t>(
+                                    (a_len + static_cast<uint64_t>(mdts_bytes_) - 1ULL) /
+                                    static_cast<uint64_t>(mdts_bytes_));
+                                if (n_stripes + 8u <= uring_.sq_free_slots()) {
+                                    uint8_t* const base_dst = staging_slot_ptr(wave_stg[0]);
+                                    uint32_t sqe_cnt        = 0u;
+                                    uint32_t real_128k_cmds = 0u;
+                                    bool all_q              = true;
+                                    uint64_t cur_rel        = 0ULL;
+                                    while (cur_rel < a_len) {
+                                        const uint64_t cur_off = a_off + cur_rel;
+                                        const uint64_t rem     = a_len - cur_rel;
+                                        /* Align subsequent stripes onto exact 128 KiB MDTS boundaries */
+                                        const uint64_t to_mdts = static_cast<uint64_t>(mdts_bytes_) -
+                                            (cur_off & (static_cast<uint64_t>(mdts_bytes_) - 1ULL));
+                                        uint64_t take = (rem < to_mdts) ? rem : to_mdts;
+                                        take = (take + mask) & ~mask;
+                                        if (cur_rel + take > a_len) take = a_len - cur_rel;
+                                        if (take == 0ULL) break;
+                                        if (!uring_.queue_read_sqe(
+                                                sh.fd, cur_off, static_cast<uint32_t>(take),
+                                                base_dst + cur_rel,
+                                                URING_TAG_DEMAND | static_cast<uint64_t>(sqe_cnt))) {
+                                            all_q = false;
+                                            break;
+                                        }
+                                        ++sqe_cnt;
+                                        ++real_128k_cmds;
+                                        cur_rel += take;
                                     }
-                                    done_uring[w]                  = 1u;
-                                    telemetry_.nvme_read_bytes    += static_cast<uint64_t>(cres);
-                                    telemetry_.nvme_logical_bytes += q_len[tag];
+                                    if (all_q && sqe_cnt > 0u) {
+                                        const uint32_t pad_cnt = queue_mod8_tail_pads_uring(real_128k_cmds);
+                                        const uint32_t tot_sub = sqe_cnt + pad_cnt;
+                                        if (uring_.submit_and_wait_all(tot_sub, tot_sub)) {
+                                            telemetry_.uring_batches++;
+                                            telemetry_.mdts_striped_batches++;
+                                            telemetry_.mdts_stripes_issued += sqe_cnt;
+                                            uint32_t reaped_real = 0u;
+                                            uint32_t reaped_pad  = 0u;
+                                            uint64_t got_bytes   = 0ULL;
+                                            bool stripes_ok      = true;
+                                            while (reaped_real < sqe_cnt || reaped_pad < pad_cnt) {
+                                                const uint32_t rem_s = (sqe_cnt - reaped_real) + (pad_cnt - reaped_pad);
+                                                const bool ok = uring_.reap_completions(true, [&](uint64_t raw_tag, int32_t cres) {
+                                                    const uint64_t domain = raw_tag & URING_TAG_MASK;
+                                                    if (domain == URING_TAG_PREFETCH) {
+                                                        this->finish_uring_cqe(raw_tag, cres);
+                                                        return;
+                                                    }
+                                                    if (domain == URING_TAG_MOD8_PAD) {
+                                                        ++reaped_pad;
+                                                        return;
+                                                    }
+                                                    if (domain != URING_TAG_DEMAND) return;
+                                                    ++reaped_real;
+                                                    if (cres > 0) got_bytes += static_cast<uint64_t>(cres);
+                                                    else          stripes_ok = false;
+                                                }, rem_s);
+                                                if (!ok) {
+                                                    telemetry_.uring_enabled = false;
+                                                    stripes_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                            if (stripes_ok && got_bytes >= pad + ext.byte_length) {
+                                                if (pad > 0ULL) {
+                                                    std::memmove(base_dst, base_dst + pad, static_cast<size_t>(ext.byte_length));
+                                                }
+                                                done_uring[0]                 = 1u;
+                                                telemetry_.nvme_read_bytes   += got_bytes;
+                                                telemetry_.nvme_logical_bytes += ext.byte_length;
+                                            }
+                                            handled_striped_k1 = true;
+                                        } else {
+                                            telemetry_.uring_enabled = false;
+                                        }
+                                    }
                                 }
-                            });
-                            if (!ok) {
-                                telemetry_.uring_enabled = false;
-                                break;
                             }
                         }
-                    } else {
-                        telemetry_.uring_enabled = false;
+                    }
+                }
+
+                if (!handled_striped_k1 && telemetry_.uring_enabled && !uring_.retired && uring_.fd >= 0) {
+                    uint32_t queued         = 0u;
+                    uint32_t real_128k_cmds = 0u;
+                    uint32_t q_widx[64];
+                    uint64_t q_pad[64];
+                    uint64_t q_len[64];
+                    for (uint32_t w = 0u; w < actual_n; ++w) {
+                        const uint32_t eid = scratch_miss_eids_[mi + w];
+                        const BeStrataExpertDesc& desc = descriptors_[flat_index(layer_idx, eid)];
+                        if (desc.extent_count != 1u) continue;
+                        const BeStrataDiskExtent& ext = desc.extents[0];
+                        if (ext.file_idx >= shards_.size() || !shards_[ext.file_idx].direct_io) continue;
+                        const BeStrataShardFile& sh = shards_[ext.file_idx];
+                        const uint64_t align = (sh.dio_align >= 512u) ? sh.dio_align : 512ULL;
+                        const uint64_t mask  = align - 1ULL;
+                        const uint64_t a_off = ext.file_offset & ~mask;
+                        const uint64_t pad   = ext.file_offset - a_off;
+                        const uint64_t a_end = (ext.file_offset + ext.byte_length + mask) & ~mask;
+                        const uint64_t a_len = a_end - a_off;
+                        if (a_len > slot_stride_bytes_) continue;
+                        if (uring_.queue_read_sqe(
+                                sh.fd, a_off, static_cast<uint32_t>(a_len),
+                                staging_slot_ptr(wave_stg[w]), URING_TAG_DEMAND | static_cast<uint64_t>(queued))) {
+                            q_widx[queued] = w;
+                            q_pad[queued]  = pad;
+                            q_len[queued]  = ext.byte_length;
+                            real_128k_cmds += static_cast<uint32_t>(
+                                (a_len + static_cast<uint64_t>(mdts_bytes_) - 1ULL) /
+                                static_cast<uint64_t>(mdts_bytes_));
+                            ++queued;
+                        }
+                    }
+                    if (queued > 0u) {
+                        const uint32_t pad_cnt = queue_mod8_tail_pads_uring(real_128k_cmds);
+                        const uint32_t tot_q   = queued + pad_cnt;
+                        if (uring_.submit_and_wait_all(tot_q, tot_q)) {
+                            telemetry_.uring_batches++;
+                            uint32_t reaped     = 0u;
+                            uint32_t reaped_pad = 0u;
+                            while (reaped < queued || reaped_pad < pad_cnt) {
+                                const uint32_t rem_q = (queued - reaped) + (pad_cnt - reaped_pad);
+                                const bool ok = uring_.reap_completions(true, [&](uint64_t raw_tag, int32_t cres) {
+                                    const uint64_t domain = raw_tag & URING_TAG_MASK;
+                                    const uint64_t tag    = raw_tag & URING_IDX_MASK;
+                                    if (domain == URING_TAG_PREFETCH) {
+                                        this->finish_uring_cqe(raw_tag, cres);
+                                        return;
+                                    }
+                                    if (domain == URING_TAG_MOD8_PAD) {
+                                        ++reaped_pad;
+                                        return;
+                                    }
+                                    if (domain != URING_TAG_DEMAND) return;
+                                    ++reaped;
+                                    if (tag >= queued) return;
+                                    const uint32_t w   = q_widx[tag];
+                                    const uint32_t sid = wave_stg[w];
+                                    if (cres > 0 && static_cast<uint64_t>(cres) >= q_pad[tag] + q_len[tag]) {
+                                        uint8_t* buf = staging_slot_ptr(sid);
+                                        if (q_pad[tag] > 0u) {
+                                            std::memmove(buf, buf + q_pad[tag], static_cast<size_t>(q_len[tag]));
+                                        }
+                                        done_uring[w]                  = 1u;
+                                        telemetry_.nvme_read_bytes    += static_cast<uint64_t>(cres);
+                                        telemetry_.nvme_logical_bytes += q_len[tag];
+                                    }
+                                }, rem_q);
+                                if (!ok) {
+                                    telemetry_.uring_enabled = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            telemetry_.uring_enabled = false;
+                        }
                     }
                 }
             }
@@ -2789,6 +3441,7 @@ private:
 
 #if defined(BE_STRATA_HAS_RAW_URING)
         if (uring_queued > 0u) {
+            keepalive_.notify_activity();
             if (uring_.submit_queued_sqes(uring_queued)) {
                 telemetry_.uring_batches++;
                 enqueued += uring_queued;
@@ -2876,13 +3529,45 @@ private:
         }
     }
 
-    static constexpr uint64_t URING_TAG_MASK     = (3ULL << 62u);
+    static constexpr uint64_t URING_TAG_MASK     = (7ULL << 61u);
     static constexpr uint64_t URING_IDX_MASK     = 0xFFFFFFFFULL;
-    static constexpr uint64_t URING_TAG_PREFETCH = (1ULL << 62u);
-    static constexpr uint64_t URING_TAG_DEMAND   = (2ULL << 62u);
-    static constexpr uint64_t URING_TAG_WARM     = (3ULL << 62u);
+    static constexpr uint64_t URING_TAG_PREFETCH = (1ULL << 61u);
+    static constexpr uint64_t URING_TAG_DEMAND   = (2ULL << 61u);
+    static constexpr uint64_t URING_TAG_WARM     = (3ULL << 61u);
+    static constexpr uint64_t URING_TAG_MOD8_PAD = (4ULL << 61u);
 
 #if defined(BE_STRATA_HAS_RAW_URING)
+    /* Issue 1..7 lightweight NON-CONTIGUOUS 4 KiB O_DIRECT dummy READ_FIXED SQEs so blk-mq
+     * never merges them into a single bio and total 128 KiB NVMe commands hit == 0 (mod 8)
+     * interrupt-coalescing boundary with 0.00 MB page-cache bloat! */
+    uint32_t queue_mod8_tail_pads_uring(uint32_t real_128k_cmds) noexcept {
+        if (!mod8_pad_on_ || real_128k_cmds == 0u || (real_128k_cmds & 7u) == 0u) return 0u;
+        if (!h_mod8_pad_buf_ || shards_.empty() || shards_[0].fd < 0 || !shards_[0].direct_io) return 0u;
+        const BeStrataShardFile& sh = shards_[0];
+        const uint32_t pad_len = std::max<uint32_t>(kSparkMod8PadSlotBytes, sh.dio_align);
+        if (pad_len > kSparkMod8PadSlotBytes || sh.file_bytes < static_cast<uint64_t>(pad_len) * 2ULL) return 0u;
+        const uint32_t need = 8u - (real_128k_cmds & 7u);
+        if (need > kSparkMod8PadSlots || uring_.sq_free_slots() < need) return 0u;
+        /* Use >= 256 KiB stride (or >= 2 * pad_len on small shards) to prevent blk-mq merging! */
+        const uint64_t min_stride = static_cast<uint64_t>(pad_len) * 2ULL;
+        const uint64_t big_stride = 256ULL * 1024ULL;
+        const uint64_t stride     = (sh.file_bytes >= big_stride * 8ULL) ? big_stride : min_stride;
+        const uint64_t max_slots  = std::max<uint64_t>(1ULL, (sh.file_bytes - pad_len) / stride);
+        uint32_t queued = 0u;
+        for (uint32_t i = 0u; i < need; ++i) {
+            const uint64_t slot = (mod8_pad_lba_cur_++) % max_slots;
+            const uint64_t off  = (slot * stride) & ~(static_cast<uint64_t>(pad_len) - 1ULL);
+            uint8_t* dst = h_mod8_pad_buf_ + static_cast<size_t>(i) * kSparkMod8PadSlotBytes;
+            if (!uring_.queue_read_sqe(sh.fd, off, pad_len, dst, URING_TAG_MOD8_PAD | i)) break;
+            ++queued;
+        }
+        if (queued > 0u) {
+            telemetry_.mod8_pad_batches++;
+            telemetry_.mod8_pad_cmds += queued;
+        }
+        return queued;
+    }
+
     void finish_uring_cqe(uint64_t raw_tag, int32_t res) noexcept {
         if ((raw_tag & URING_TAG_MASK) != URING_TAG_PREFETCH) return;
         const uint64_t tag = raw_tag & URING_IDX_MASK;
@@ -2982,6 +3667,7 @@ private:
             }
 
             StagingSlot& slot = staging_slots_[sidx];
+            keepalive_.notify_activity();
             uint64_t reads = 0u, bytes = 0u;
             const bool ok = strata_gpu_read_expert_direct(
                 shards_, slot.desc, staging_slot_ptr(sidx), slot_stride_bytes_,
@@ -3013,7 +3699,7 @@ private:
     BeStrataBudgetPlan                    budget_plan_{};
     BeStrataPolicy                        evict_policy_{};
     BeStrataLookaheadRouter               lookahead_router_{};
-    SparkStrataGpuTelemetry               telemetry_{};
+    mutable SparkStrataGpuTelemetry       telemetry_{};
 
     std::vector<BeStrataShardFile>        shards_;
     std::vector<BeStrataExpertDesc>       descriptors_;
@@ -3048,12 +3734,23 @@ private:
     cudaStream_t                          dma_stream_            = nullptr;
     cudaEvent_t                           dma_layer_event_       = nullptr;
     cudaEvent_t                           compute_done_event_    = nullptr;
+#else
+    void*                                 dma_stream_            = nullptr;
+    void*                                 dma_layer_event_       = nullptr;
+    void*                                 compute_done_event_    = nullptr;
 #endif
     bool                                  eviction_guard_issued_ = false;
 
 #if defined(BE_STRATA_HAS_RAW_URING)
-    BeStrataUringCtx                      uring_{};
+    SparkStrataUringCtx                   uring_{};
 #endif
+    uint32_t                              mdts_bytes_            = kSparkNvmeMdtsBytes;
+    bool                                  mdts_stripe_on_        = true;
+    bool                                  mod8_pad_on_           = true;
+    uint64_t                              mod8_pad_lba_cur_      = 0ULL;
+    uint8_t*                              h_mod8_pad_buf_        = nullptr;
+    size_t                                h_mod8_pad_mapped_     = 0u;
+    bloodengine::spark::engram_fp8::BeNvmeKeepalive keepalive_{};
 
     /* Async pread worker for macOS / non-uring / multi-extent fallback. */
     bool                                  async_worker_enabled_  = true;
@@ -3084,5 +3781,7 @@ private:
     std::vector<std::pair<uint32_t, uint32_t>> scratch_markov_ranked_;
     std::vector<size_t>                   scratch_dirty_flat_;
 };
+
+} /* inline namespace cuda_abi / host_abi */
 
 } /* namespace bloodengine::spark::strata_gpu */

@@ -288,6 +288,7 @@ struct Ds41Runtime {
     bool has_native_spec() const { return dspark_loaded; }
     bool engram_is_ssd() const { return false; }
     void invalidate_fp8_x_cache(be_engine*) {}
+    void ensure_ds41_cert_head(be_engine*) {}
     void save_verify_snapshot(be_engine*, uint32_t, uint32_t) {}
     void rollback_state(be_engine*, uint32_t, uint32_t, uint32_t, const int32_t*) {}
     void dspark_commit_taps(be_engine*, uint32_t, uint32_t) {}
