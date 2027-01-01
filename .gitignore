@@ -37,3 +37,6 @@ CMakeFiles/
 *.gguf
 *.bin
 *.ds41j
+
+# Private internal X-Ray forensics tooling (kept in private wiki)
+scripts/*xray*.py
