@@ -102,6 +102,14 @@ CHECK = r"""
         }
     }
     g_arm_alloc = false;
+    if (atoi(getenv("AGAIN"))) { /* the next prompt, with memory back: guesses again */
+        g_fail_alloc_mode = 0;
+        int32_t first = 0, more[3] = {};
+        uint32_t n = 0u, drafted = 0u;
+        assert(be_engine_prefill_greedy(e, prompt, 4u, 0u, spec, &first, nullptr) == BE_OK);
+        assert(be_engine_decode_step_greedy(e, first, 4u, spec, 3u, more, &n, &drafted, nullptr) == BE_OK && n > 0u);
+        printf("again %u\n", drafted);
+    }
 
     const uint64_t sh = e->kimi31_rt->state_hash();
     printf("%d %u %d,%d,%d,%d %u %u %llu %llu %016llx\n",
@@ -405,8 +413,18 @@ def test(tmp):
         )
         assert row[1:3] == ar[1:3] and row[7] == ar[7], f"TP=2 rank {rank} diverged from AR: {row} vs {ar}"
 
+    # The next prompt asks for the memory again.
+    if os.environ["STEPS"] == "1":
+        for fail in (0, 1):
+            p = subprocess.run([tmp / "loader", mp], capture_output=True, text=True, env=dict(
+                os.environ, SPEC="1", AGAIN="1", FAIL_ALLOC=str(fail), FAIL_COPY_N="0", TP="1", RANK="0"))
+            assert p.returncode == 0, p.stderr
+            assert int(re.search(r"again (\d+)", p.stdout).group(1)) > 0, f"no guesses after the memory came back: {p.stdout}"
+
+
 
 for steps in "0", "1":
     os.environ["STEPS"] = steps
+    os.environ["AGAIN"] = "0"
     with TemporaryDirectory() as directory:
         test(Path(directory))
