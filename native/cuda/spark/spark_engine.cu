@@ -12268,7 +12268,7 @@ extern "C" int32_t be_engine_generate(
                 uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
                 int32_t bonus = next_tok;
                 const uint32_t max_em = std::min(max_new_tokens - gen, e->opts.max_seq_len - 1u - pos);
-                if (!e->ds41_rt->dspark_step(e, next_tok, pos, max_em, eos_token_id, emitted, n_emit, n_draft, n_acc, bonus))
+                if (!e->ds41_rt->dspark_step(e, next_tok, pos, max_em, eos_token_id, emitted, n_emit, n_draft, n_acc, bonus, &history))
                     return BE_ERR_COMM_FAILED;
                 if (!check_roce_synced(e, "ds41_step_sync")) return BE_ERR_COMM_FAILED;
                 ++dec_steps;
@@ -13682,7 +13682,7 @@ extern "C" int32_t be_engine_decode_step_greedy(
             int32_t emitted[16]{};
             uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
             int32_t bonus = cur_token;
-            if (!e->ds41_rt->dspark_step(e, cur_token, pos, budget, -1, emitted, n_emit, n_draft, n_acc, bonus)) {
+            if (!e->ds41_rt->dspark_step(e, cur_token, pos, budget, -1, emitted, n_emit, n_draft, n_acc, bonus, &e->step_history)) {
                 return BE_ERR_COMM_FAILED;
             }
             if (!check_roce_synced(e, "ds41_step_sync")) return BE_ERR_COMM_FAILED;

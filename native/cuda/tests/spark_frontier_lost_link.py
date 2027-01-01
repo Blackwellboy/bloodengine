@@ -103,6 +103,18 @@ CHECK = r"""
         int32_t first = 0;
         assert(be_engine_prefill_greedy(e, prompt, 4u, 0u, spec, &first, nullptr) == BE_OK);
         grc = be_engine_decode_step_greedy(e, first, 4u, spec, 3u, out, &out_len, nullptr, nullptr);
+    } else if (getenv("COPY")) {
+        // The chat holds "21 .. 32 5 5 6 .. 12" and ends with "21 .. 32": what comes next can be copied.
+        std::vector<int32_t> chat;
+        for (int32_t t = 21; t <= 32; ++t) chat.push_back(t);
+        for (int32_t t : {5, 5, 6, 7, 8, 9, 10, 11, 12}) chat.push_back(t);
+        for (int32_t t = 21; t <= 32; ++t) chat.push_back(t);
+        grc = be_engine_generate(e, chat.data(), chat.size(), 9u, -1, 1u, nullptr, out, &out_len, &st);
+        if (grc == BE_OK) {
+            const int32_t want[9] = {5, 5, 6, 7, 8, 9, 10, 11, 12};
+            assert(out_len == 9u && !memcmp(out, want, sizeof(want)));
+            assert(st.spec_draft_tokens == 7u && st.spec_accepted_tokens == 7u);
+        }
     } else {
     grc = be_engine_generate(e, prompt, 4u, static_cast<uint32_t>(atoi(getenv("MAX_NEW"))), -1, 1u, nullptr, out, &out_len, &st);
     }
@@ -260,9 +272,13 @@ struct Ling33Runtime {
     }
 };
 
+#include "spark_copy_draft.h"
 namespace bloodengine::spark::ds41_rt {}
 struct Ds41Runtime {
     static constexpr uint32_t kDsparkMaxBlk = 8u;
+    static constexpr uint32_t kVerifyMaxRows = 16u;
+    uint32_t copy_rows = getenv("COPY") ? 16u : 0u;
+    bloodengine::spark::CopyDraft copy_draft;
     struct Ds41GraphKey { uint32_t a, b, c; bool operator<(const Ds41GraphKey&) const { return false; } };
     std::map<Ds41GraphKey, int> graphs;
     bool dspark_loaded = true;
@@ -291,7 +307,12 @@ struct Ds41Runtime {
     void ensure_ds41_cert_head(be_engine*) {}
     void save_verify_snapshot(be_engine*, uint32_t, uint32_t) {}
     void rollback_state(be_engine*, uint32_t, uint32_t, uint32_t, const int32_t*) {}
-    void dspark_commit_taps(be_engine*, uint32_t, uint32_t) {}
+    // The drafter's window must have no gap, also when the first step after the prompt is copied.
+    void dspark_sync_win_from_taps(be_engine*, uint32_t pos) { dsp_win_last_pos = static_cast<int32_t>(pos) - 1; }
+    void dspark_commit_taps(be_engine*, uint32_t pos, uint32_t n) {
+        if (copy_rows > 0u) assert(dsp_win_last_pos == static_cast<int32_t>(pos) - 1);
+        dsp_win_last_pos = static_cast<int32_t>(pos + n) - 1;
+    }
     uint32_t dspark_choose_k(be_engine*, uint32_t max_k) noexcept {
         if (g_drop_phase == 3) return 0u;
         return std::min<uint32_t>(max_k, 2u);
@@ -466,6 +487,15 @@ def test(tmp):
             assert rc == -7 and out_len == 0 and rf == 1, (
                 f"{name} dropout in a single step, phase {phase}, was NOT caught: rc={rc} len={out_len} rf={rf}"
             )
+
+
+    # DeepSeek copying seven words from the chat: one check, and a lost link in it is noticed.
+    for phase, want in ((0, (0, 9, 0)), (2, (-7, 0, 1))):
+        env = dict(os.environ, FK="4", DROP_PHASE=str(phase), MAX_NEW="9", COPY="1")
+        p = subprocess.run([tmp / "loader", mp], env=env, capture_output=True, text=True)
+        assert p.returncode == 0, p.stderr
+        got = tuple(map(int, p.stdout.strip().splitlines()[-1].split()))
+        assert got == want, f"ds41 copy phase={phase}: {got}"
 
 
 with TemporaryDirectory() as directory:
