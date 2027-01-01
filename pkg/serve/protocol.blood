@@ -1656,6 +1656,7 @@ pub struct DeclaredReasoningEffort {
     pub supported_levels: Vec<str>,
     pub default_level: str,
     pub allows_none: bool,
+    pub reasoning_effort_supported: bool = true,
 }
 
 /// Validate a client-requested `reasoning_effort` string against the loaded bundle's declared levels!
@@ -1663,15 +1664,33 @@ pub fn validate_declared_reasoning_effort(
     bundle: DeclaredReasoningEffort,
     requested_opt: Option<str>,
 ) -> Result<ReasoningEffort, TypedApiError> {
+    if !bundle.reasoning_effort_supported {
+        if requested_opt is .Some(r) {
+            if !r.trim().is_empty() {
+                return .Err(.InvalidRequest {
+                    param: "reasoning_effort",
+                    message: "reasoning_effort is not supported by this model bundle",
+                })
+            }
+        }
+        return .Ok(if bundle.allows_none { .None } else { .Medium })
+    }
     let raw = match requested_opt {
         .Some(r) => std.text.ascii_lower_str(r.trim()),
         .None => std.text.ascii_lower_str(bundle.default_level.trim()),
     }
-    if raw == "none" {
-        if !bundle.allows_none {
+    if raw == "none" || raw == "off" || raw == "no_think" || raw == "no-think" {
+        let explicit_in_levels = for lvl in bundle.supported_levels {
+            if std.text.eq_ignore_ascii_case(lvl, raw) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !bundle.allows_none && !explicit_in_levels {
             return .Err(.InvalidRequest {
                 param: "reasoning_effort",
-                message: "reasoning_effort=\"none\" is not supported by this model bundle",
+                message: "reasoning_effort=\"${raw}\" is not supported by this model bundle",
             })
         }
         return .Ok(.None)
@@ -1690,7 +1709,7 @@ pub fn validate_declared_reasoning_effort(
         })
     }
     match raw {
-        "none" => .Ok(.None),
+        "none" | "off" | "no_think" | "no-think" => .Ok(.None),
         "minimal" | "low" => .Ok(.Low),
         "medium" => .Ok(.Medium),
         "high" => .Ok(.High),

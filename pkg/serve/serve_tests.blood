@@ -7378,7 +7378,7 @@ test "wave18c-p4: exact tokenized overlong-prompt 400 (buffered + TCP), zero 'ok
         // 2. Silent-span TCP client disconnect cancellation (`poll_client_alive` every 16 silent decode steps)!
         //    `/v1/completions` does NOT emit `reasoning_delta` frames over TCP while the model thinks inside `<think>...`,
         //    so closing the client socket immediately verifies `poll_client_alive` aborts within <= 18 steps (out of 512)
-        //    with `0` SSD prefix saves!
+        //    and (Wave 27D P1-7) salvages the already-prefilled prompt prefix to SSD once before resetting!
         let silent_steps_run: u32 = 0u32
         let c_disc = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
         let pl_disc = "{\"prompt\":\"<think>\",\"stream\":true,\"max_tokens\":512}"
@@ -7405,7 +7405,8 @@ test "wave18c-p4: exact tokenized overlong-prompt 400 (buffered + TCP), zero 'ok
         } catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
         std.sys.Net.close_quiet(move listener)
         assert silent_steps_run <= 18u32
-        assert st_err.client_disconnects >= 1u64 && st_err.ssd_prefix_saves == 0u64
+        assert st_err.client_disconnects >= 1u64
+        assert st_err.disconnect_prefix_salvages == 1u64 && st_err.ssd_prefix_saves == 1u64
     }
 
     // 3. `>32-bit` `max_tokens` (`4294967297` = `2^32 + 1`, and huge `>u64`) clamped cleanly (NEVER wrapped to `1`!),

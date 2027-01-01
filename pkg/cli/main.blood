@@ -1402,19 +1402,13 @@ priv fn load_cli_tokenizer_from_model_path(
     }
 
     let tok_path = std.path.join(model_path, "tokenizer.json")
-    if std.sys.Fs.exists(tok_path) ?? false {
+    let tik_path = std.path.join(model_path, "tiktoken.model")
+    let qwen_tik_path = std.path.join(model_path, "qwen.tiktoken")
+    if (std.sys.Fs.exists(tok_path) ?? false)
+        || (std.sys.Fs.exists(tik_path) ?? false)
+        || (std.sys.Fs.exists(qwen_tik_path) ?? false)
+    {
         if bloodengine.serve.load_tokenizer_for_model_dir(model_path) is .Ok(tok) {
-            if tok.chat_template.is_empty() {
-                let jinja_path = std.path.join(model_path, "chat_template.jinja")
-                if std.sys.Fs.exists(jinja_path) ?? false {
-                    let jinja_opt: Option<str> = try std.sys.Fs.read_text(jinja_path)
-                    if jinja_opt is .Some(jinja_txt) {
-                        if !jinja_txt.is_empty() {
-                            tok.chat_template = jinja_txt
-                        }
-                    }
-                }
-            }
             return .Some((move tok, ""))
         }
     }
@@ -2828,6 +2822,31 @@ pub fn dispatch_native_media_cmd(
             }
             .Unavailable
         },
+        .ListSystemOneModels => {
+            let bin = resolve_media_bin(cfg.decision_bin, ["be_metal_decision", "be_spark_decision"])
+            if bin.is_empty() {
+                return .Unavailable
+            }
+            let out = "{\"object\":\"list\",\"data\":["
+            let models: Vec<(str, str)> = [
+                ("d3.1-nano", "classify"),
+                ("nemotron-3.5-decision", "classify"),
+                ("clef", "nli"),
+                ("clef-2", "score"),
+                ("aiguard-pii", "pii"),
+            ]
+            let mi: u64 = 0u64
+            while mi < models.len() {
+                if mi > 0u64 { out.push(",") }
+                out.push("{\"id\":${std.json.encode(models[mi].0)},\"tier\":\"systemone\",\"task\":${std.json.encode(models[mi].1)},\"runner\":${std.json.encode(bin)}}")
+                mi += 1u64
+            }
+            if !cfg.model.is_empty() && cfg.model != "bloodengine-default" {
+                out.push(",{\"id\":${std.json.encode(cfg.model)},\"tier\":\"systemone\",\"task\":\"classify\",\"runner\":${std.json.encode(bin)}}")
+            }
+            out.push("]}")
+            .OkJson { json: out }
+        },
     }
 }
 
@@ -3023,12 +3042,25 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
             if std.sys.Fs.exists(gen_cfg_path) ?? false {
                 let _ = state.load_generation_config_file(gen_cfg_path)
             }
+            let jang_cfg_path = std.path.join(cfg.model, "jang_config.json")
+            let loaded_effort = false
+            if std.sys.Fs.exists(jang_cfg_path) ?? false {
+                if state.load_bundle_reasoning_config_file(jang_cfg_path) is .Ok(true) {
+                    loaded_effort = true
+                }
+            }
+            if !loaded_effort {
+                let cfg_json_path = std.path.join(cfg.model, "config.json")
+                if std.sys.Fs.exists(cfg_json_path) ?? false {
+                    let _ = state.load_bundle_reasoning_config_file(cfg_json_path)
+                }
+            }
         }
         if load_cli_tokenizer_from_model_path(cfg.model) is .Some((tok, gguf_arch)) {
             if state.config.model_arch.is_empty() && !gguf_arch.is_empty() {
                 state.config.model_arch = gguf_arch
             }
-            if state.config.chat_template.is_empty() && !tok.chat_template.is_empty() {
+            if !tok.chat_template.is_empty() {
                 state.config.chat_template = tok.chat_template.clone()
             }
             state.attach_tokenizer(move tok)

@@ -921,6 +921,7 @@ pub enum MediaExecCmd {
         has_multimodal: bool,
         truncate: bool = true,
     },
+    ListSystemOneModels,
 }
 
 /// Reply returned by a native media runner callback.
@@ -1018,8 +1019,10 @@ pub fn build_minimal_png_bytes() -> Vec<u8> {
 // Media Size Parser (`WxH`, reject `< 16`, auto-round to multiple of 16)
 // ============================================================================
 
-/// Parse `WxH` media size string (e.g. `"1024x1024"` or `"520x520"`), reject dimensions `< 16`
-/// or `> 4096` with HTTP 400, and auto-round valid dimensions to the nearest multiple of 16!
+/// Parse `WxH` media size string (e.g. `"1024x1024"`, `"520x520"`, or 2K presets like `"2k"`,
+/// `"2k_landscape"`, `"2k_portrait"`, `"2k:16:9"`, `"2k:9:16"`, `"2k:3:2"`, `"2k:2:3"`, `"2k:4:3"`,
+/// `"2k:3:4"`, `"1k"`), reject dimensions `< 16` or `> 4096` with HTTP 400, and auto-round valid
+/// dimensions to the nearest multiple of 16!
 pub fn parse_and_round_media_size(
     size_str: str,
     default_w: u32,
@@ -1030,9 +1033,20 @@ pub fn parse_and_round_media_size(
         return .Ok((default_w, default_h))
     }
     let lower = std.text.ascii_lower_str(t)
+    match lower {
+        "1k" | "1k_square" | "1k:1:1" => { return .Ok((1024u32, 1024u32)) },
+        "2k" | "2k_square" | "2k:1:1" | "2k_1_1" => { return .Ok((2048u32, 2048u32)) },
+        "2k_landscape" | "2k:16:9" | "2k_16_9" | "2k_wide" => { return .Ok((2560u32, 1440u32)) },
+        "2k_portrait" | "2k:9:16" | "2k_9_16" | "2k_tall" => { return .Ok((1440u32, 2560u32)) },
+        "2k:3:2" | "2k_3_2" => { return .Ok((2496u32, 1664u32)) },
+        "2k:2:3" | "2k_2_3" => { return .Ok((1664u32, 2496u32)) },
+        "2k:4:3" | "2k_4_3" => { return .Ok((2304u32, 1728u32)) },
+        "2k:3:4" | "2k_3_4" => { return .Ok((1728u32, 2304u32)) },
+        _ => {},
+    }
     let x_opt: Option<u64> = try { .Some(lower.find("x")?) } catch { NotFound { .. } => .None }
     let .Some(xpos) = x_opt else {
-        return .Err(.InvalidRequest { param: "size", message: "size must be formatted as WxH (e.g. 1024x1024)" })
+        return .Err(.InvalidRequest { param: "size", message: "size must be formatted as WxH or a 2K preset (e.g. 1024x1024, 2k, 2k:16:9)" })
     }
     let w_str = lower[0u64..xpos]
     let h_str = lower[(xpos + 1u64)..lower.len()]
@@ -1057,6 +1071,66 @@ pub fn parse_and_round_media_size(
     let eff_w = if rw < 16u32 { 16u32 } else if rw > 4096u32 { 4096u32 } else { rw }
     let eff_h = if rh < 16u32 { 16u32 } else if rh > 4096u32 { 4096u32 } else { rh }
     .Ok((eff_w, eff_h))
+}
+
+priv fn round_explicit_media_dim(raw_v: i64, param: str) -> Result<u32, TypedApiError> {
+    if raw_v < 16i64 || raw_v > 4096i64 {
+        return .Err(.InvalidRequest {
+            param: param.clone(),
+            message: "${param} must be between 16 and 4096 (got ${raw_v})",
+        })
+    }
+    let r = (((raw_v.to_u64() + 8u64) / 16u64) * 16u64).to_u32()
+    .Ok(if r < 16u32 { 16u32 } else if r > 4096u32 { 4096u32 } else { r })
+}
+
+priv fn parse_opt_explicit_media_dim(cur: std.json.Cursor, key: str) -> Result<Option<u32>, TypedApiError> {
+    let .Some(fc) = (cur.opt_field(key) catch { std.json.Bad { .. } => .None }) else {
+        return .Ok(.None)
+    }
+    let fk = fc.kind() catch { std.json.Bad { .. } => .Null }
+    if fk == .Null {
+        return .Ok(.None)
+    }
+    if fk != .Number {
+        return .Err(.InvalidRequest { param: key.clone(), message: "${key} must be an integer between 16 and 4096" })
+    }
+    let iv = fc.as_i64() catch {
+        std.json.Bad { .. } => {
+            return .Err(.InvalidRequest { param: key.clone(), message: "${key} must be an integer between 16 and 4096" })
+        }
+    }
+    .Ok(.Some(round_explicit_media_dim(iv, key)?))
+}
+
+/// Normalize image output format (`"jpg"` -> `"jpeg"`, accepting `"png"`, `"jpeg"`, `"webp"`).
+pub fn normalize_image_output_format(raw: str) -> Result<str, TypedApiError> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low.is_empty() || low == "png" {
+        return .Ok("png")
+    }
+    if low == "jpg" || low == "jpeg" {
+        return .Ok("jpeg")
+    }
+    if low == "webp" {
+        return .Ok("webp")
+    }
+    .Err(.InvalidRequest {
+        param: "output_format",
+        message: "output_format must be 'png', 'jpeg' ('jpg'), or 'webp'",
+    })
+}
+
+priv fn format_u64_json_array(vals: [u64]) -> str {
+    let out = "["
+    let i: u64 = 0u64
+    while i < vals.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("${vals[i]}")
+        i += 1u64
+    }
+    out.push("]")
+    out
 }
 
 // ============================================================================
@@ -1290,6 +1364,29 @@ pub fn VideoJobStore.get(store: VideoJobStore, id: str) -> Option<StoredVideoJob
     .None
 }
 
+pub fn VideoJobStore.cancel(mut store: VideoJobStore, id: str) -> (bool, u32) {
+    let i: u64 = 0u64
+    if !id.is_empty() {
+        while i < store.entries.len() {
+            if store.entries[i].id == id {
+                store.entries[i].status = "cancelled"
+                return (true, 1u32)
+            }
+            i += 1u64
+        }
+        return (false, 0u32)
+    }
+    let cnt: u32 = 0u32
+    while i < store.entries.len() {
+        if store.entries[i].status != "cancelled" {
+            store.entries[i].status = "cancelled"
+            cnt += 1u32
+        }
+        i += 1u64
+    }
+    (true, cnt)
+}
+
 /// Model lifecycle catalog record exposed across `/v1/models`, `/v1/load-model`, `/v1/unload-model`, `/api/tags`, and `/api/ps`.
 @derive(Eq, Show)
 pub struct LoadedModelRecord {
@@ -1312,6 +1409,7 @@ priv fn media_json_resp(status: u16, body: str) -> HttpResponse {
         413u16 => "Payload Too Large",
         422u16 => "Unprocessable Entity",
         500u16 => "Internal Server Error",
+        501u16 => "Not Implemented",
         503u16 => "Service Unavailable",
         _ => "OK",
     }
@@ -1883,8 +1981,9 @@ pub fn handle_voice_turn(
 // Image Generation (`/v1/images/generations`) & Edit (`/v1/images/edits`)
 // ============================================================================
 
-/// Handle `POST /v1/images/generations` (`n` in `1..8`, `size` rejecting `< 16` and auto-rounding
-/// to multiple of 16, `steps`, `guidance_scale`, `seed`, `response_format`, `output_format`, `lora`, `stream` SSE).
+/// Handle `POST /v1/images/generations` (`n`/`batch_size` in `1..8`, `seeds[]`, explicit `width`/`height`
+/// + 2K presets, `size` rejecting `< 16` and auto-rounding to multiple of 16, `steps`, `guidance_scale`,
+/// `seed`, `response_format`, `output_format` with `"jpg"`->`"jpeg"` alias, `effective_parameters`, `lora`, `stream` SSE).
 pub fn handle_image_generations(
     state: HttpServerState,
     req: HttpRequest,
@@ -1903,19 +2002,95 @@ pub fn handle_image_generations(
         return media_err_resp(.OpenAi, .InvalidRequest { param: "prompt", message: "prompt must not be empty" })
     }
     let negative_prompt = json_str_or_empty(cur, "negative_prompt")
-    let n_i64 = cur.i64_or("n", 1i64) catch {
-        std.json.Bad { .. } => { return media_err_resp(.OpenAi, .InvalidRequest { param: "n", message: "n must be an integer in 1..8" }) }
+
+    let n_opt: Option<u32> = match cur.opt_field("n") catch { std.json.Bad { .. } => .None } {
+        .Some(nc) => {
+            if (nc.kind() catch { std.json.Bad { .. } => .Null }) != .Null {
+                let nv = nc.as_i64() catch {
+                    std.json.Bad { .. } => { return media_err_resp(.OpenAi, .InvalidRequest { param: "n", message: "n must be an integer in 1..8" }) }
+                }
+                if nv < 1i64 || nv > 8i64 {
+                    return media_err_resp(.OpenAi, .InvalidRequest { param: "n", message: "n must be between 1 and 8" })
+                }
+                .Some(nv.to_u32())
+            } else {
+                .None
+            }
+        },
+        .None => .None,
     }
-    if n_i64 < 1i64 || n_i64 > 8i64 {
-        return media_err_resp(.OpenAi, .InvalidRequest { param: "n", message: "n must be between 1 and 8" })
+    let batch_opt: Option<u32> = match cur.opt_field("batch_size") catch { std.json.Bad { .. } => .None } {
+        .Some(bc) => {
+            if (bc.kind() catch { std.json.Bad { .. } => .Null }) != .Null {
+                let bv = bc.as_i64() catch {
+                    std.json.Bad { .. } => { return media_err_resp(.OpenAi, .InvalidRequest { param: "batch_size", message: "batch_size must be an integer in 1..8" }) }
+                }
+                if bv < 1i64 || bv > 8i64 {
+                    return media_err_resp(.OpenAi, .InvalidRequest { param: "batch_size", message: "batch_size must be between 1 and 8" })
+                }
+                .Some(bv.to_u32())
+            } else {
+                .None
+            }
+        },
+        .None => .None,
     }
-    let n = n_i64.to_u32()
+    if n_opt is .Some(nv) && batch_opt is .Some(bv) {
+        if nv != bv {
+            return media_err_resp(.OpenAi, .InvalidRequest { param: "batch_size", message: "conflicting n (${nv}) and batch_size (${bv})" })
+        }
+    }
+
+    let req_seeds: Vec<u64> = []
+    if (cur.opt_field("seeds") catch { std.json.Bad { .. } => .None }) is .Some(sc) {
+        let sk = sc.kind() catch { std.json.Bad { .. } => .Null }
+        if sk == .Array {
+            let sit = sc
+            while true {
+                let .Some(el) = (sit.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                if (el.kind() catch { std.json.Bad { .. } => .Null }) != .Number {
+                    return media_err_resp(.OpenAi, .InvalidRequest { param: "seeds", message: "seeds entries must be unsigned integers" })
+                }
+                let sv = el.as_u64() catch {
+                    std.json.Bad { .. } => { return media_err_resp(.OpenAi, .InvalidRequest { param: "seeds", message: "seeds entries must be unsigned integers" }) }
+                }
+                req_seeds.push(sv)
+            }
+            if req_seeds.is_empty() || req_seeds.len() > 8u64 {
+                return media_err_resp(.OpenAi, .InvalidRequest { param: "seeds", message: "seeds must contain between 1 and 8 integers" })
+            }
+        } else if sk != .Null {
+            return media_err_resp(.OpenAi, .InvalidRequest { param: "seeds", message: "seeds must be an array of unsigned integers" })
+        }
+    }
+
+    let n: u32 = match n_opt {
+        .Some(v) => v,
+        .None => match batch_opt {
+            .Some(v) => v,
+            .None => if !req_seeds.is_empty() { req_seeds.len().to_u32() } else { 1u32 },
+        },
+    }
+    if req_seeds.len() > n.to_u64() {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "seeds", message: "seeds length (${req_seeds.len()}) exceeds requested batch size (${n})" })
+    }
 
     let size_str = cur.str_or("size", "1024x1024") catch { std.json.Bad { .. } => "1024x1024" }
     let (width, height) = match parse_and_round_media_size(size_str, 1024u32, 1024u32) {
         .Ok(wh) => wh,
         .Err(e) => { return media_err_resp(.OpenAi, e) },
     }
+    let exp_w = match parse_opt_explicit_media_dim(cur, "width") {
+        .Ok(v) => v,
+        .Err(e) => { return media_err_resp(.OpenAi, e) },
+    }
+    let exp_h = match parse_opt_explicit_media_dim(cur, "height") {
+        .Ok(v) => v,
+        .Err(e) => { return media_err_resp(.OpenAi, e) },
+    }
+    if exp_w is .Some(ew) { width = ew }
+    if exp_h is .Some(eh) { height = eh }
+
     let steps_i64 = cur.i64_or("steps", 20i64) catch { std.json.Bad { .. } => 20i64 }
     if steps_i64 < 1i64 || steps_i64 > 150i64 {
         return media_err_resp(.OpenAi, .InvalidRequest { param: "steps", message: "steps must be in 1..150" })
@@ -1925,17 +2100,33 @@ pub fn handle_image_generations(
     if !std.f64.is_finite(guidance) || guidance < 0.0 || guidance > 30.0 {
         return media_err_resp(.OpenAi, .InvalidRequest { param: "guidance_scale", message: "guidance_scale must be in 0.0..30.0" })
     }
-    let seed = cur.u64_or("seed", 42u64) catch { std.json.Bad { .. } => 42u64 }
+    let base_seed = cur.u64_or("seed", if !req_seeds.is_empty() { req_seeds[0] } else { 42u64 }) catch {
+        std.json.Bad { .. } => if !req_seeds.is_empty() { req_seeds[0] } else { 42u64 }
+    }
+    let effective_seeds: Vec<u64> = Vec.with_capacity(n.to_u64())
+    let si: u32 = 0u32
+    while si < n {
+        if si.to_u64() < req_seeds.len() {
+            effective_seeds.push(req_seeds[si.to_u64()])
+        } else {
+            effective_seeds.push(base_seed + si.to_u64())
+        }
+        si += 1u32
+    }
+    let seed = effective_seeds[0]
     let resp_fmt = std.text.ascii_lower_str(cur.str_or("response_format", "b64_json") catch { std.json.Bad { .. } => "b64_json" })
     if resp_fmt != "b64_json" && resp_fmt != "url" {
         return media_err_resp(.OpenAi, .InvalidRequest { param: "response_format", message: "response_format must be 'b64_json' or 'url'" })
     }
-    let out_fmt = std.text.ascii_lower_str(cur.str_or("output_format", "png") catch { std.json.Bad { .. } => "png" })
-    if out_fmt != "png" && out_fmt != "jpeg" && out_fmt != "webp" {
-        return media_err_resp(.OpenAi, .InvalidRequest { param: "output_format", message: "output_format must be 'png', 'jpeg', or 'webp'" })
+    let raw_out_fmt = cur.str_or("output_format", "png") catch { std.json.Bad { .. } => "png" }
+    let out_fmt = match normalize_image_output_format(raw_out_fmt) {
+        .Ok(f) => f,
+        .Err(e) => { return media_err_resp(.OpenAi, e) },
     }
     let lora = json_str_or_empty(cur, "lora")
     let stream = cur.bool_or("stream", false) catch { std.json.Bad { .. } => false }
+    let seeds_json = format_u64_json_array(effective_seeds)
+    let eff_params_json = "{\"width\":${width},\"height\":${height},\"steps\":${steps},\"guidance_scale\":${guidance},\"seed\":${seed},\"seeds\":${seeds_json},\"batch_size\":${n},\"output_format\":${std.json.encode(out_fmt)},\"response_format\":${std.json.encode(resp_fmt)}}"
 
     match on_media(.GenerateImage {
         model: model.clone(),
@@ -1953,7 +2144,7 @@ pub fn handle_image_generations(
         .OkJson { json } => { return media_json_resp(200u16, json) },
         .OkBytes { bytes, .. } => {
             let b64 = std.enc.base64_str(bytes, .Standard)
-            let body = "{\"created\":1700000000,\"model\":${std.json.encode(model)},\"width\":${width},\"height\":${height},\"steps\":${steps},\"seed\":${seed},\"output_format\":${std.json.encode(out_fmt)},\"data\":[{\"b64_json\":${std.json.encode(b64)},\"revised_prompt\":${std.json.encode(prompt)}}]}"
+            let body = "{\"created\":1700000000,\"model\":${std.json.encode(model)},\"width\":${width},\"height\":${height},\"steps\":${steps},\"seed\":${seed},\"seeds\":${seeds_json},\"batch_size\":${n},\"output_format\":${std.json.encode(out_fmt)},\"effective_parameters\":${eff_params_json},\"data\":[{\"b64_json\":${std.json.encode(b64)},\"seed\":${seed},\"revised_prompt\":${std.json.encode(prompt)}}]}"
             return media_json_resp(200u16, body)
         },
         .Error { status, code, message } => {
@@ -1966,18 +2157,19 @@ pub fn handle_image_generations(
     if stream {
         let wire = format_anthropic_sse_event("image_generation.progress", "{\"type\":\"image_generation.progress\",\"step\":1,\"total_steps\":${steps},\"width\":${width},\"height\":${height}}")
         wire.push(format_anthropic_sse_event("image_generation.partial_image", "{\"type\":\"image_generation.partial_image\",\"partial_image_index\":0,\"b64_json\":${std.json.encode(png_b64)}}"))
-        wire.push(format_anthropic_sse_event("image_generation.completed", "{\"type\":\"image_generation.completed\",\"width\":${width},\"height\":${height},\"output_format\":${std.json.encode(out_fmt)},\"b64_json\":${std.json.encode(png_b64)}}"))
+        wire.push(format_anthropic_sse_event("image_generation.completed", "{\"type\":\"image_generation.completed\",\"width\":${width},\"height\":${height},\"output_format\":${std.json.encode(out_fmt)},\"effective_parameters\":${eff_params_json},\"b64_json\":${std.json.encode(png_b64)}}"))
         return media_sse_resp(wire)
     }
 
-    let body = "{\"created\":1700000000,\"model\":${std.json.encode(model)},\"width\":${width},\"height\":${height},\"steps\":${steps},\"guidance_scale\":${guidance},\"seed\":${seed},\"output_format\":${std.json.encode(out_fmt)},\"data\":["
+    let body = "{\"created\":1700000000,\"model\":${std.json.encode(model)},\"width\":${width},\"height\":${height},\"steps\":${steps},\"guidance_scale\":${guidance},\"seed\":${seed},\"seeds\":${seeds_json},\"batch_size\":${n},\"output_format\":${std.json.encode(out_fmt)},\"effective_parameters\":${eff_params_json},\"data\":["
     let i: u32 = 0u32
     while i < n {
         if i > 0u32 { body.push(",") }
+        let s_i = effective_seeds[i.to_u64()]
         if resp_fmt == "url" {
-            body.push("{\"url\":\"data:image/${out_fmt};base64,${png_b64}\",\"revised_prompt\":${std.json.encode(prompt)}}")
+            body.push("{\"url\":\"data:image/${out_fmt};base64,${png_b64}\",\"seed\":${s_i},\"revised_prompt\":${std.json.encode(prompt)}}")
         } else {
-            body.push("{\"b64_json\":${std.json.encode(png_b64)},\"revised_prompt\":${std.json.encode(prompt)}}")
+            body.push("{\"b64_json\":${std.json.encode(png_b64)},\"seed\":${s_i},\"revised_prompt\":${std.json.encode(prompt)}}")
         }
         i += 1u32
     }
@@ -2005,6 +2197,8 @@ pub fn handle_image_edits(
     let kv_edit = false
     let resp_fmt = "b64_json"
     let out_fmt = "png"
+    let exp_w_opt: Option<u32> = .None
+    let exp_h_opt: Option<u32> = .None
     let image_bytes: Vec<u8> = []
     let mask_bytes: Vec<u8> = []
 
@@ -2056,7 +2250,25 @@ pub fn handle_image_edits(
             if !rf.trim().is_empty() { resp_fmt = std.text.ascii_lower_str(rf.trim()) }
         }
         if multipart_field_str(fields, "output_format") is .Some(of) {
-            if !of.trim().is_empty() { out_fmt = std.text.ascii_lower_str(of.trim()) }
+            if !of.trim().is_empty() { out_fmt = of.trim().clone() }
+        }
+        if multipart_field_str(fields, "width") is .Some(ws) {
+            let parsed_w: Option<i64> = try std.num.parse_i64(ws.trim())
+            if parsed_w is .Some(v) {
+                match round_explicit_media_dim(v, "width") {
+                    .Ok(rw) => { exp_w_opt = .Some(rw) },
+                    .Err(e) => { return media_err_resp(.OpenAi, e) },
+                }
+            }
+        }
+        if multipart_field_str(fields, "height") is .Some(hs) {
+            let parsed_h: Option<i64> = try std.num.parse_i64(hs.trim())
+            if parsed_h is .Some(v) {
+                match round_explicit_media_dim(v, "height") {
+                    .Ok(rh) => { exp_h_opt = .Some(rh) },
+                    .Err(e) => { return media_err_resp(.OpenAi, e) },
+                }
+            }
         }
     } else {
         if req.body.is_empty() {
@@ -2095,7 +2307,15 @@ pub fn handle_image_edits(
         seed = cur.u64_or("seed", 42u64) catch { std.json.Bad { .. } => 42u64 }
         kv_edit = cur.bool_or("kv_edit", false) catch { std.json.Bad { .. } => false }
         resp_fmt = std.text.ascii_lower_str(cur.str_or("response_format", "b64_json") catch { std.json.Bad { .. } => "b64_json" })
-        out_fmt = std.text.ascii_lower_str(cur.str_or("output_format", "png") catch { std.json.Bad { .. } => "png" })
+        out_fmt = cur.str_or("output_format", "png") catch { std.json.Bad { .. } => "png" }
+        exp_w_opt = match parse_opt_explicit_media_dim(cur, "width") {
+            .Ok(v) => v,
+            .Err(e) => { return media_err_resp(.OpenAi, e) },
+        }
+        exp_h_opt = match parse_opt_explicit_media_dim(cur, "height") {
+            .Ok(v) => v,
+            .Err(e) => { return media_err_resp(.OpenAi, e) },
+        }
         if (cur.opt_str("image") catch { std.json.Bad { .. } => .None }) is .Some(img_s) {
             image_bytes = match decode_optional_base64_or_data_uri(img_s) {
                 .Ok(v) => v,
@@ -2124,10 +2344,22 @@ pub fn handle_image_edits(
     if steps == 0u32 || steps > 150u32 {
         return media_err_resp(.OpenAi, .InvalidRequest { param: "steps", message: "steps must be in 1..150" })
     }
+    let norm_out_fmt = match normalize_image_output_format(out_fmt) {
+        .Ok(f) => f,
+        .Err(e) => { return media_err_resp(.OpenAi, e) },
+    }
+    out_fmt = norm_out_fmt
     let (width, height) = match parse_and_round_media_size(size_str, 1024u32, 1024u32) {
         .Ok(wh) => wh,
         .Err(e) => { return media_err_resp(.OpenAi, e) },
     }
+    if exp_w_opt is .Some(ew) { width = ew }
+    if exp_h_opt is .Some(eh) { height = eh }
+    let strength_json = match strength {
+        .Some(sv) => "${sv}",
+        .None => "null",
+    }
+    let eff_params_json = "{\"width\":${width},\"height\":${height},\"steps\":${steps},\"strength\":${strength_json},\"guidance_scale\":${guidance},\"seed\":${seed},\"kv_edit\":${kv_edit},\"output_format\":${std.json.encode(out_fmt)},\"response_format\":${std.json.encode(resp_fmt)}}"
 
     match on_media(.EditImage {
         model: model.clone(),
@@ -2147,7 +2379,7 @@ pub fn handle_image_edits(
         .OkJson { json } => { return media_json_resp(200u16, json) },
         .OkBytes { bytes, .. } => {
             let b64 = std.enc.base64_str(bytes, .Standard)
-            return media_json_resp(200u16, "{\"created\":1700000000,\"model\":${std.json.encode(model)},\"width\":${width},\"height\":${height},\"kv_edit\":${kv_edit},\"data\":[{\"b64_json\":${std.json.encode(b64)}}]}")
+            return media_json_resp(200u16, "{\"created\":1700000000,\"model\":${std.json.encode(model)},\"width\":${width},\"height\":${height},\"output_format\":${std.json.encode(out_fmt)},\"kv_edit\":${kv_edit},\"effective_parameters\":${eff_params_json},\"data\":[{\"b64_json\":${std.json.encode(b64)}}]}")
         },
         .Error { status, code, message } => {
             return media_json_resp(status, "{\"error\":{\"type\":${std.json.encode(code)},\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}")
@@ -2162,11 +2394,7 @@ pub fn handle_image_edits(
     } else {
         "{\"b64_json\":${std.json.encode(png_b64)},\"revised_prompt\":${std.json.encode(prompt)}}"
     }
-    let strength_json = match strength {
-        .Some(sv) => "${sv}",
-        .None => "null",
-    }
-    let body = "{\"created\":1700000000,\"model\":${std.json.encode(model)},\"width\":${width},\"height\":${height},\"steps\":${steps},\"strength\":${strength_json},\"guidance_scale\":${guidance},\"seed\":${seed},\"kv_edit\":${kv_edit},\"has_mask\":${has_mask},\"input_bytes\":${image_bytes.len()},\"data\":[${data_entry}]}"
+    let body = "{\"created\":1700000000,\"model\":${std.json.encode(model)},\"width\":${width},\"height\":${height},\"steps\":${steps},\"strength\":${strength_json},\"guidance_scale\":${guidance},\"seed\":${seed},\"kv_edit\":${kv_edit},\"has_mask\":${has_mask},\"output_format\":${std.json.encode(out_fmt)},\"input_bytes\":${image_bytes.len()},\"effective_parameters\":${eff_params_json},\"data\":[${data_entry}]}"
     media_json_resp(200u16, body)
 }
 
@@ -2211,6 +2439,16 @@ pub fn handle_video_generations(
         .Ok(wh) => wh,
         .Err(e) => { return media_err_resp(.OpenAi, e) },
     }
+    let exp_w = match parse_opt_explicit_media_dim(cur, "width") {
+        .Ok(v) => v,
+        .Err(e) => { return media_err_resp(.OpenAi, e) },
+    }
+    let exp_h = match parse_opt_explicit_media_dim(cur, "height") {
+        .Ok(v) => v,
+        .Err(e) => { return media_err_resp(.OpenAi, e) },
+    }
+    if exp_w is .Some(ew) { width = ew }
+    if exp_h is .Some(eh) { height = eh }
     let nf_i64 = cur.i64_or("num_frames", 25i64) catch { std.json.Bad { .. } => 25i64 }
     if nf_i64 < 1i64 || nf_i64 > 257i64 {
         return media_err_resp(.OpenAi, .InvalidRequest { param: "num_frames", message: "num_frames must be in 1..257" })
@@ -2285,8 +2523,226 @@ pub fn handle_video_generations(
         return media_sse_resp(wire)
     }
 
-    let body = "{\"id\":${std.json.encode(vid_id)},\"object\":\"video\",\"status\":\"completed\",\"model\":${std.json.encode(model)},\"width\":${width},\"height\":${height},\"num_frames\":${num_frames},\"fps\":${fps},\"steps\":${steps},\"seed\":${seed},\"tiled_vae\":${tiled_vae},\"i2v\":${has_i2v},\"data\":[{\"b64_json\":${std.json.encode(vid_b64)}}]}"
+    let eff_params_json = "{\"width\":${width},\"height\":${height},\"num_frames\":${num_frames},\"fps\":${fps},\"steps\":${steps},\"guidance_scale\":${guidance},\"seed\":${seed},\"tiled_vae\":${tiled_vae},\"i2v\":${has_i2v}}"
+    let body = "{\"id\":${std.json.encode(vid_id)},\"object\":\"video\",\"status\":\"completed\",\"model\":${std.json.encode(model)},\"width\":${width},\"height\":${height},\"num_frames\":${num_frames},\"fps\":${fps},\"steps\":${steps},\"seed\":${seed},\"tiled_vae\":${tiled_vae},\"i2v\":${has_i2v},\"effective_parameters\":${eff_params_json},\"data\":[{\"b64_json\":${std.json.encode(vid_b64)}}]}"
     media_json_resp(200u16, body)
+}
+
+/// Handle `GET /v1/videos/models` listing available video generation models & capabilities.
+pub fn handle_video_models(state: HttpServerState) -> HttpResponse {
+    if !state.config.has_video_gen {
+        return media_json_resp(503u16, "{\"error\":{\"type\":\"service_unavailable\",\"code\":\"video_gen_disabled\",\"message\":\"video generation is disabled on this server\"}}")
+    }
+    let out = "{\"object\":\"list\",\"data\":["
+    let emitted: Vec<str> = []
+    let first = true
+    for m in state.loaded_models {
+        if !emitted.contains(m.id) {
+            if !first { out.push(",") }
+            first = false
+            emitted.push(m.id.clone())
+            out.push("{\"id\":${std.json.encode(m.id)},\"object\":\"model\",\"owned_by\":\"bloodengine\",\"capabilities\":{\"text_to_video\":true,\"image_to_video\":true,\"max_frames\":257,\"presets\":[\"768x512\",\"1024x576\",\"2k_landscape\"]}}")
+        }
+    }
+    if first {
+        out.push("{\"id\":${std.json.encode(state.config.model_id)},\"object\":\"model\",\"owned_by\":\"bloodengine\",\"capabilities\":{\"text_to_video\":true,\"image_to_video\":true,\"max_frames\":257,\"presets\":[\"768x512\",\"1024x576\",\"2k_landscape\"]}}")
+    }
+    out.push("]}")
+    media_json_resp(200u16, out)
+}
+
+/// Handle `POST /v1/images/cancel` cancelling an active or named image generation request cleanly.
+pub fn handle_image_cancel(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    let cancel_id = ""
+    if !req.body.is_empty() {
+        let cur = std.json.Cursor.new(req.body)
+        if (cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+            return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "invalid JSON body" })
+        }
+        cancel_id = json_str_or_empty(cur, "id")
+        if cancel_id.is_empty() {
+            cancel_id = json_str_or_empty(cur, "request_id")
+        }
+    }
+    state.image_cancellations += 1u64
+    let body = "{\"object\":\"image.cancel\",\"cancelled\":true,\"id\":${std.json.encode(cancel_id)},\"total_cancellations\":${state.image_cancellations}}"
+    media_json_resp(200u16, body)
+}
+
+/// Handle `POST /v1/videos/cancel` cancelling a stored video generation job by `id` (or all active jobs).
+pub fn handle_video_cancel(mut state: HttpServerState, req: HttpRequest) -> HttpResponse {
+    let cancel_id = ""
+    if !req.body.is_empty() {
+        let cur = std.json.Cursor.new(req.body)
+        if (cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+            return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "invalid JSON body" })
+        }
+        cancel_id = json_str_or_empty(cur, "id")
+        if cancel_id.is_empty() {
+            cancel_id = json_str_or_empty(cur, "video_id")
+        }
+    }
+    let (ok, count) = state.video_jobs.cancel(cancel_id)
+    if !ok {
+        return media_not_found(.OpenAi, "video job '${cancel_id}' not found")
+    }
+    state.video_cancellations += 1u64
+    let body = "{\"object\":\"video.cancel\",\"cancelled\":true,\"status\":\"cancelled\",\"id\":${std.json.encode(cancel_id)},\"cancelled_count\":${count}}"
+    media_json_resp(200u16, body)
+}
+
+/// Handle `POST /v1/systemone` wired to real `MediaExecCmd.RunDecision` execution:
+/// - Executes live decision scoring when a decision runner is attached
+/// - Returns HTTP 501 `decision_runner_unavailable` in production when no decision runner is attached
+/// - Preserves `--smoke` (`allow_stub_placeholders`) deterministic responses!
+pub fn handle_systemone(
+    state: HttpServerState,
+    req: HttpRequest,
+    on_media: MediaExecCmd -> MediaExecReply,
+) -> HttpResponse {
+    if !state.config.has_decisions {
+        return media_json_resp(501u16, "{\"error\":{\"type\":\"not_implemented\",\"code\":\"decision_runner_unavailable\",\"message\":\"SystemOne decision endpoint is disabled\"}}")
+    }
+    if req.body.is_empty() {
+        if state.config.allow_stub_placeholders {
+            return media_json_resp(200u16, "{\"object\":\"systemone.decision\",\"selected_model\":${std.json.encode(state.config.model_id)},\"route\":\"fast_local\",\"results\":[]}")
+        }
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "request body is empty" })
+    }
+    let cur = std.json.Cursor.new(req.body)
+    if (cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "body", message: "invalid JSON body" })
+    }
+    let model = cur.str_or("model", state.config.model_id) catch { std.json.Bad { .. } => state.config.model_id.clone() }
+    let task = std.text.ascii_lower_str(cur.str_or("task", "classify") catch { std.json.Bad { .. } => "classify" })
+    if task != "classify" && task != "pii" && task != "nli" && task != "score" && task != "route" {
+        return media_err_resp(.OpenAi, .InvalidRequest {
+            param: "task",
+            message: "unsupported SystemOne task '${task}' (expected classify|pii|nli|score|route)",
+        })
+    }
+    let threshold = cur.f64_or("threshold", 0.5) catch {
+        std.json.Bad { .. } => { return media_err_resp(.OpenAi, .InvalidRequest { param: "threshold", message: "threshold must be a finite number in 0.0..1.0" }) }
+    }
+    if !std.f64.is_finite(threshold) || threshold < 0.0 || threshold > 1.0 {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "threshold", message: "threshold must be between 0.0 and 1.0" })
+    }
+
+    let inputs: Vec<str> = []
+    if (cur.opt_field("input") catch { std.json.Bad { .. } => .None }) is .Some(ic) {
+        let ik = ic.kind() catch { std.json.Bad { .. } => .Null }
+        if ik == .Str {
+            let s = json_as_str_or_empty(ic)
+            if !s.is_empty() { inputs.push(s) }
+        } else if ik == .Array {
+            let it = ic
+            while true {
+                let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                if (try el.as_str()) is .Ok(sv) {
+                    if !sv.is_empty() { inputs.push(sv) }
+                }
+            }
+        }
+    }
+    if (cur.opt_field("inputs") catch { std.json.Bad { .. } => .None }) is .Some(ic2) {
+        if (ic2.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+            let it = ic2
+            while true {
+                let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                if (try el.as_str()) is .Ok(sv) {
+                    if !sv.is_empty() { inputs.push(sv) }
+                }
+            }
+        }
+    }
+    if inputs.is_empty() {
+        let txt = json_str_or_empty(cur, "text")
+        if !txt.is_empty() {
+            inputs.push(txt)
+        }
+    }
+    if inputs.is_empty() {
+        if (cur.opt_field("messages") catch { std.json.Bad { .. } => .None }) is .Some(mc) {
+            if (mc.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+                let last_msg = ""
+                let mit = mc
+                while true {
+                    let .Some(mel) = (mit.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                    let c = json_str_or_empty(mel, "content")
+                    if !c.is_empty() { last_msg = c }
+                }
+                if !last_msg.is_empty() { inputs.push(last_msg) }
+            }
+        }
+    }
+
+    let labels: Vec<str> = []
+    for lkey in ["labels", "candidates"] {
+        if (cur.opt_field(lkey) catch { std.json.Bad { .. } => .None }) is .Some(lc) {
+            if (lc.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+                let it = lc
+                while true {
+                    let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                    if (try el.as_str()) is .Ok(sv) {
+                        if !sv.is_empty() { labels.push(sv) }
+                    }
+                }
+            }
+        }
+    }
+
+    if !inputs.is_empty() {
+        match on_media(.RunDecision {
+            model: model.clone(),
+            task: task.clone(),
+            inputs: inputs.view_of().to_vec(),
+            labels: labels.view_of().to_vec(),
+            threshold: threshold,
+        }) {
+            .OkJson { json } => { return media_json_resp(200u16, json) },
+            .Error { status, code, message } => {
+                return media_json_resp(status, "{\"error\":{\"type\":${std.json.encode(code)},\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}")
+            },
+            .OkBytes { bytes, .. } => {
+                return media_json_resp(200u16, std.text.from_utf8_lossy(bytes))
+            },
+            .Unavailable => {},
+        }
+    } else if !state.config.allow_stub_placeholders {
+        return media_err_resp(.OpenAi, .InvalidRequest { param: "input", message: "input, inputs, text, or messages must be non-empty" })
+    }
+
+    if state.config.allow_stub_placeholders {
+        return media_json_resp(200u16, "{\"object\":\"systemone.decision\",\"selected_model\":${std.json.encode(model)},\"task\":${std.json.encode(task)},\"route\":\"fast_local\",\"threshold\":${threshold}}")
+    }
+    media_json_resp(501u16, "{\"error\":{\"type\":\"not_implemented\",\"code\":\"decision_runner_unavailable\",\"message\":\"SystemOne decision runner is not attached (pass --decision-bin / BE_DECISION_BIN)\"}}")
+}
+
+/// Handle `GET /v1/systemone/models` wired to `MediaExecCmd.ListSystemOneModels`:
+/// - Returns live decision model catalog when a decision runner is attached
+/// - Returns HTTP 501 `decision_runner_unavailable` in production when no runner is attached
+/// - Preserves `--smoke` (`allow_stub_placeholders`) behavior!
+pub fn handle_systemone_models(
+    state: HttpServerState,
+    on_media: MediaExecCmd -> MediaExecReply,
+) -> HttpResponse {
+    if !state.config.has_decisions {
+        return media_json_resp(501u16, "{\"error\":{\"type\":\"not_implemented\",\"code\":\"decision_runner_unavailable\",\"message\":\"SystemOne decision endpoint is disabled\"}}")
+    }
+    match on_media(.ListSystemOneModels) {
+        .OkJson { json } => { return media_json_resp(200u16, json) },
+        .Error { status, code, message } => {
+            return media_json_resp(status, "{\"error\":{\"type\":${std.json.encode(code)},\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}")
+        },
+        .OkBytes { bytes, .. } => {
+            return media_json_resp(200u16, std.text.from_utf8_lossy(bytes))
+        },
+        .Unavailable => {},
+    }
+    if state.config.allow_stub_placeholders {
+        return media_json_resp(200u16, "{\"object\":\"list\",\"data\":[{\"id\":${std.json.encode(state.config.model_id)},\"tier\":\"systemone\",\"capabilities\":[\"classify\",\"pii\",\"nli\",\"score\"]}]}")
+    }
+    media_json_resp(501u16, "{\"error\":{\"type\":\"not_implemented\",\"code\":\"decision_runner_unavailable\",\"message\":\"SystemOne decision runner is not attached (pass --decision-bin / BE_DECISION_BIN)\"}}")
 }
 
 /// Handle `GET /v1/videos/{id}` returning the stored video job or HTTP 404.

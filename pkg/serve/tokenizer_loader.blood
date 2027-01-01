@@ -134,10 +134,13 @@ pub struct LoadedTokenizer {
     pub byte_to_token_id: Vec<i32>,
     pub prefix_cache: IncrementalBPEPrefixCache,
     pub chat_template: str = "",
+    pub chat_template_source: str = "",
+    pub chat_template_diverged: bool = false,
     pub has_normalized_added: bool = false,
     pub jang_sampling_defaults: Option<BundleSamplingDefaults> = .None,
     pub jang_sampling_thinking: Option<BundleSamplingDefaults> = .None,
     pub jang_sampling_nothinking: Option<BundleSamplingDefaults> = .None,
+    pub declared_reasoning_effort: Option<DeclaredReasoningEffort> = .None,
 }
 
 /// Build the canonical 256-entry GPT-2 / Qwen / Llama3 / DeepSeek ByteLevel `byte -> Unicode str` map.
@@ -795,6 +798,94 @@ pub fn LoadedTokenizer.merge_eos_config_json(mut tok: LoadedTokenizer, raw: [u8]
             }
         }
     }
+    if tok.declared_reasoning_effort is .None {
+        if parse_declared_reasoning_effort_config(raw) is .Some(dre) {
+            tok.declared_reasoning_effort = .Some(dre)
+        }
+    }
+    if (root.opt_field("jang_config") catch { std.json.Bad { .. } => .None }) is .Some(_) {
+        tok.merge_jang_config_json(raw)
+    }
+}
+
+priv fn register_added_token_entry(
+    mut tok: LoadedTokenizer,
+    content: str,
+    tid: i32,
+    is_special: bool,
+    is_lstrip: bool,
+    is_rstrip: bool,
+    is_single_word: bool,
+    is_normalized: bool,
+) {
+    if content.is_empty() || tid < 0i32 {
+        return
+    }
+    tok.vocab_to_id.insert(content.clone(), tid)
+    ensure_id_slot(mut tok.id_to_vocab, tid, content)
+    tok.special_trie.insert(content, tid)
+    tok.added_token_ids.insert(tid, content.clone())
+    tok.added_token_specs.insert(tid, AddedTokenSpec {
+        id: tid,
+        content: content.clone(),
+        special: is_special,
+        lstrip: is_lstrip,
+        rstrip: is_rstrip,
+        single_word: is_single_word,
+        normalized: is_normalized,
+    })
+    if !is_special && is_normalized {
+        tok.has_normalized_added = true
+    }
+    if is_special {
+        tok.special_token_ids.insert(tid, content.clone())
+        let exists_sp = for pair in tok.added_special_tokens {
+            if pair.1 == tid && pair.0 == content { break true }
+        } else { false }
+        if !exists_sp {
+            tok.added_special_tokens.push((content.clone(), tid))
+        }
+        if is_canonical_bos_literal(content) && tok.bos_id is .None {
+            tok.bos_id = .Some(tid)
+        }
+        if is_canonical_eos_literal(content) {
+            tok.add_eos_id(tid)
+        }
+    }
+}
+
+/// Merge standalone `added_tokens.json` (`{"<|endoftext|>": 100257, ...}`) into `tok`.
+pub fn LoadedTokenizer.merge_added_tokens_json(mut tok: LoadedTokenizer, raw: [u8]) {
+    if raw.is_empty() {
+        return
+    }
+    let root = std.json.Cursor.new(raw)
+    if (root.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return
+    }
+    let it = root
+    while true {
+        let .Some(f) = (it.next_field() catch { std.json.Bad { .. } => .None }) else { break }
+        let .Ok(k) = (try f.key_str()) else { continue }
+        if k.is_empty() { continue }
+        let iv = f.value.as_i64() catch { std.json.Bad { .. } => -1i64 }
+        if iv < 0i64 || iv > 2147483647i64 { continue }
+        let is_sp = k.starts_with("<") && k.ends_with(">")
+        register_added_token_entry(mut tok, k, iv.to_i32(), is_sp, false, false, false, !is_sp)
+    }
+}
+
+/// Merge standalone `chat_template.jinja` with strict precedence `chat_template.jinja` >
+/// `tokenizer_config.json["chat_template"]`, recording `chat_template_source` and divergence flag.
+pub fn LoadedTokenizer.merge_chat_template_jinja(mut tok: LoadedTokenizer, jinja_src: str) {
+    if jinja_src.trim().is_empty() {
+        return
+    }
+    if !tok.chat_template.is_empty() && tok.chat_template.trim() != jinja_src.trim() {
+        tok.chat_template_diverged = true
+    }
+    tok.chat_template = jinja_src.clone()
+    tok.chat_template_source = "chat_template_jinja"
 }
 
 priv fn extract_added_token_str_or_obj(cur: std.json.Cursor) -> Option<str> {
@@ -822,6 +913,28 @@ pub fn LoadedTokenizer.merge_tokenizer_config_json(mut tok: LoadedTokenizer, raw
     let root = std.json.Cursor.new(raw)
     if (root.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
         return
+    }
+    if (root.opt_field("added_tokens_decoder") catch { std.json.Bad { .. } => .None }) is .Some(atd) {
+        if (atd.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+            let ait = atd
+            while true {
+                let .Some(f) = (ait.next_field() catch { std.json.Bad { .. } => .None }) else { break }
+                let .Ok(id_str) = (try f.key_str()) else { continue }
+                let tid_opt: Option<i64> = try std.num.parse_i64(id_str)
+                let .Some(tid64) = tid_opt else { continue }
+                if tid64 < 0i64 || tid64 > 2147483647i64 { continue }
+                let ec = f.value
+                if (ec.kind() catch { std.json.Bad { .. } => .Null }) != .Object { continue }
+                let content = (ec.opt_str("content") catch { std.json.Bad { .. } => .None }) ?? ""
+                if content.is_empty() { continue }
+                let is_sp = ec.bool_or("special", true) catch { std.json.Bad { .. } => true }
+                let is_ls = ec.bool_or("lstrip", false) catch { std.json.Bad { .. } => false }
+                let is_rs = ec.bool_or("rstrip", false) catch { std.json.Bad { .. } => false }
+                let is_sw = ec.bool_or("single_word", false) catch { std.json.Bad { .. } => false }
+                let is_nm = ec.bool_or("normalized", !is_sp) catch { std.json.Bad { .. } => !is_sp }
+                register_added_token_entry(mut tok, content, tid64.to_i32(), is_sp, is_ls, is_rs, is_sw, is_nm)
+            }
+        }
     }
     if (root.opt_field("eos_token") catch { std.json.Bad { .. } => .None }) is .Some(ec) {
         if extract_added_token_str_or_obj(ec) is .Some(es) {
@@ -863,7 +976,14 @@ pub fn LoadedTokenizer.merge_tokenizer_config_json(mut tok: LoadedTokenizer, raw
     }
     if (root.opt_str("chat_template") catch { std.json.Bad { .. } => .None }) is .Some(ct) {
         if !ct.is_empty() {
-            tok.chat_template = ct
+            if tok.chat_template_source == "chat_template_jinja" {
+                if tok.chat_template.trim() != ct.trim() {
+                    tok.chat_template_diverged = true
+                }
+            } else {
+                tok.chat_template = ct
+                tok.chat_template_source = "tokenizer_config"
+            }
         }
     }
 }
@@ -955,6 +1075,9 @@ pub fn LoadedTokenizer.merge_jang_config_json(mut tok: LoadedTokenizer, raw: [u8
                 merge_jang_chat_object(mut tok, cc2)
             }
         }
+    }
+    if parse_declared_reasoning_effort_config(raw) is .Some(dre) {
+        tok.declared_reasoning_effort = .Some(dre)
     }
 }
 
@@ -1396,57 +1519,264 @@ pub fn parse_tokenizer_json(raw: [u8]) -> Result<LoadedTokenizer, TokenizerLoadE
         byte_to_unicode: byte_to_unicode,
         byte_to_token_id: byte_to_token_id,
         prefix_cache: IncrementalBPEPrefixCache.new(262_144u64),
-        chat_template: chat_template,
+        chat_template: chat_template.clone(),
+        chat_template_source: if chat_template.is_empty() { "" } else { "tokenizer_json" },
         has_normalized_added: has_normalized_added,
     }
     loaded.merge_eos_config_json(raw)
     .Ok(loaded)
 }
 
-/// Load and parse a HuggingFace `tokenizer.json` file from disk, automatically merging multi-EOS
-/// `eos_token_id` definitions from sibling `config.json`, `generation_config.json`, and `tokenizer_config.json`!
-pub fn load_tokenizer_json_file(path: str) -> Result<LoadedTokenizer, TokenizerLoadError> needs { std.sys.Fs } {
+priv fn infer_tiktoken_split_pattern_from_config(raw_cfg: [u8]) -> TokenizerSplitPattern {
+    if raw_cfg.is_empty() {
+        return .Cl100kLlama3
+    }
+    let txt = std.text.from_utf8_lossy(raw_cfg)
+    let low = std.text.ascii_lower_str(txt)
+    if low.contains("o200k") || txt.contains("\\p{Lu}") || txt.contains("\\p{Ll}") {
+        return .O200k
+    }
+    if low.contains("qwen") || txt.contains("<|im_start|>") {
+        return .Qwen2IndividualDigit
+    }
+    .Cl100kLlama3
+}
+
+/// Parse a standalone `tiktoken.model` file (`<base64_bytes> <rank_int>` lines) directly into a
+/// working `LoadedTokenizer` with exact ByteLevel Unicode vocabulary mapping, exact byte-rank BPE
+/// merge table (`BpeMergeTable`), and tiktoken pre-tokenizer regex!
+pub fn parse_tiktoken_model_bytes(
+    raw: [u8],
+    pre_tok_pattern: TokenizerSplitPattern,
+) -> Result<LoadedTokenizer, TokenizerLoadError> {
+    let text = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => { return .Err(.InvalidJson { msg: "tiktoken.model must be valid ASCII/UTF-8 text" }) }
+    }
+    let byte_to_unicode = build_byte_level_unicode_table()
+    let vocab_to_id: Map<str, i32> = Map.new()
+    let id_to_vocab: Vec<str> = Vec.with_capacity(256u64)
+    let byte_to_token_id: Vec<i32> = Vec.filled(256u64, -1i32)
+    let entries: Vec<(Vec<u8>, i32)> = []
+
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let lb: [u8] = trimmed
+        let sp: u64 = 0u64
+        while sp < lb.len() && lb[sp] != 32u8 && lb[sp] != 9u8 {
+            sp += 1u64
+        }
+        if sp == 0u64 || sp >= lb.len() {
+            return .Err(.InvalidMerge { entry: trimmed.clone() })
+        }
+        let b64_part = trimmed[0u64..sp]
+        let rank_part = trimmed[sp..lb.len()].trim()
+        let rank_i64 = std.num.parse_i64(rank_part) catch {
+            std.Malformed { .. } | std.Overflow { .. } => {
+                return .Err(.InvalidMerge { entry: trimmed.clone() })
+            }
+        }
+        if rank_i64 < 0i64 || rank_i64 > 2147483647i64 {
+            return .Err(.InvalidMerge { entry: trimmed.clone() })
+        }
+        let tok_bytes = std.enc.base64_decode_vec(std.bytes.of_str(b64_part), .Standard) catch {
+            std.Malformed { .. } => {
+                return .Err(.InvalidMerge { entry: trimmed.clone() })
+            }
+        }
+        if tok_bytes.is_empty() {
+            continue
+        }
+        let rank_id = rank_i64.to_i32()
+        let bl_str = ""
+        for b in tok_bytes {
+            bl_str.push(byte_to_unicode[b.to_u64()])
+        }
+        vocab_to_id.insert(bl_str.clone(), rank_id)
+        ensure_id_slot(mut id_to_vocab, rank_id, bl_str)
+        if tok_bytes.len() == 1u64 {
+            byte_to_token_id[tok_bytes[0].to_u64()] = rank_id
+        }
+        entries.push((tok_bytes, rank_id))
+    }
+
+    if vocab_to_id.is_empty() {
+        return .Err(.MissingVocab)
+    }
+
+    // Reconstruct exact tiktoken byte-rank BPE merge pairs:
+    // For every multi-byte token `T` with rank `R`, every valid split `(T[0..k], T[k..len])`
+    // whose left and right byte sequences both exist in the vocabulary merges to `T` with rank `R`.
+    let merge_triples: Vec<(i32, i32, u32, i32)> = Vec.with_capacity(entries.len() * 2u64)
+    for ent in entries {
+        let bs = ent.0
+        let tid = ent.1
+        if bs.len() < 2u64 {
+            continue
+        }
+        let rank_u32 = tid.to_u32()
+        let k: u64 = 1u64
+        while k < bs.len() {
+            let left_bl = ""
+            let li: u64 = 0u64
+            while li < k {
+                left_bl.push(byte_to_unicode[bs[li].to_u64()])
+                li += 1u64
+            }
+            if vocab_to_id.lookup(left_bl) is .Some(lid) {
+                let right_bl = ""
+                let ri = k
+                while ri < bs.len() {
+                    right_bl.push(byte_to_unicode[bs[ri].to_u64()])
+                    ri += 1u64
+                }
+                if vocab_to_id.lookup(right_bl) is .Some(rid) {
+                    merge_triples.push((lid, rid, rank_u32, tid))
+                }
+            }
+            k += 1u64
+        }
+    }
+
+    let merges = BpeMergeTable.with_capacity(merge_triples.len(), false)
+    for mt in merge_triples {
+        let _ = merges.insert(mt.0, mt.1, mt.2, mt.3)
+    }
+
+    .Ok(LoadedTokenizer {
+        vocab_to_id: vocab_to_id,
+        id_to_vocab: id_to_vocab,
+        merges: merges,
+        special_trie: SpecialTokenTrie.new(),
+        special_token_ids: Map.new(),
+        added_token_ids: Map.new(),
+        added_token_specs: Map.new(),
+        added_special_tokens: [],
+        unk_id: .None,
+        bos_id: .None,
+        eos_id: .None,
+        eos_token_ids: [],
+        add_bos_token: false,
+        ignore_merges: false,
+        normalizer: .None,
+        pre_tokenizer: .Split { pattern: pre_tok_pattern.clone(), behavior: .Isolated, invert: false },
+        decoder: .ByteLevel,
+        clean_up_tokenization_spaces: false,
+        strip_leading_metaspace: false,
+        uses_byte_level_vocab: true,
+        is_unigram: false,
+        unigram_scores: [],
+        max_unigram_piece_bytes: 0u64,
+        byte_to_unicode: byte_to_unicode,
+        byte_to_token_id: byte_to_token_id,
+        prefix_cache: IncrementalBPEPrefixCache.new(262_144u64),
+        chat_template: "",
+        chat_template_source: "",
+        chat_template_diverged: false,
+        has_normalized_added: false,
+    })
+}
+
+priv fn merge_sibling_model_dir_overlays(mut tok: LoadedTokenizer, parent_dir: str) needs { std.sys.Fs } {
+    if parent_dir.is_empty() {
+        return
+    }
+    let added_cfg = std.path.join(parent_dir, "added_tokens.json")
+    if (std.sys.Fs.exists(added_cfg) ?? false) {
+        if (try std.sys.Fs.read(added_cfg)) is .Ok(add_raw) {
+            tok.merge_added_tokens_json(add_raw)
+        }
+    }
+    let gen_cfg = std.path.join(parent_dir, "generation_config.json")
+    if (std.sys.Fs.exists(gen_cfg) ?? false) {
+        if (try std.sys.Fs.read(gen_cfg)) is .Ok(gen_raw) {
+            tok.merge_eos_config_json(gen_raw)
+        }
+    }
+    let model_cfg = std.path.join(parent_dir, "config.json")
+    if (std.sys.Fs.exists(model_cfg) ?? false) {
+        if (try std.sys.Fs.read(model_cfg)) is .Ok(cfg_raw) {
+            tok.merge_eos_config_json(cfg_raw)
+        }
+    }
+    let tok_cfg = std.path.join(parent_dir, "tokenizer_config.json")
+    if (std.sys.Fs.exists(tok_cfg) ?? false) {
+        if (try std.sys.Fs.read(tok_cfg)) is .Ok(tcfg_raw) {
+            tok.merge_tokenizer_config_json(tcfg_raw)
+        }
+    }
+    let jang_cfg = std.path.join(parent_dir, "jang_config.json")
+    if (std.sys.Fs.exists(jang_cfg) ?? false) {
+        if (try std.sys.Fs.read(jang_cfg)) is .Ok(jcfg_raw) {
+            tok.merge_jang_config_json(jcfg_raw)
+        }
+    }
+    let jinja_cfg = std.path.join(parent_dir, "chat_template.jinja")
+    if (std.sys.Fs.exists(jinja_cfg) ?? false) {
+        let jinja_opt: Option<str> = try std.sys.Fs.read_text(jinja_cfg)
+        if jinja_opt is .Some(jinja_txt) {
+            tok.merge_chat_template_jinja(jinja_txt)
+        }
+    }
+}
+
+/// Load a standalone `tiktoken.model` file from disk, inferring pre-tokenizer regex and merging
+/// special tokens & metadata from sibling `added_tokens.json`, `tokenizer_config.json`,
+/// `generation_config.json`, `config.json`, `jang_config.json`, and `chat_template.jinja`.
+pub fn load_tiktoken_model_file(path: str) -> Result<LoadedTokenizer, TokenizerLoadError> needs { std.sys.Fs } {
     let raw = std.sys.Fs.read(path) catch {
         e => { return .Err(.IoFailed { msg: "${e}" }) }
     }
-    let .Ok(tok) = parse_tokenizer_json(raw) else {
-        return parse_tokenizer_json(raw)
-    }
+    let pattern: TokenizerSplitPattern = .Cl100kLlama3
     if (try std.path.parent(path)) is .Ok(parent_dir) {
         if !parent_dir.is_empty() {
-            let gen_cfg = std.path.join(parent_dir, "generation_config.json")
-            if (std.sys.Fs.exists(gen_cfg) ?? false) {
-                if (try std.sys.Fs.read(gen_cfg)) is .Ok(gen_raw) {
-                    tok.merge_eos_config_json(gen_raw)
-                }
-            }
-            let model_cfg = std.path.join(parent_dir, "config.json")
-            if (std.sys.Fs.exists(model_cfg) ?? false) {
-                if (try std.sys.Fs.read(model_cfg)) is .Ok(cfg_raw) {
-                    tok.merge_eos_config_json(cfg_raw)
-                }
-            }
             let tok_cfg = std.path.join(parent_dir, "tokenizer_config.json")
             if (std.sys.Fs.exists(tok_cfg) ?? false) {
                 if (try std.sys.Fs.read(tok_cfg)) is .Ok(tcfg_raw) {
-                    tok.merge_tokenizer_config_json(tcfg_raw)
-                }
-            }
-            let jang_cfg = std.path.join(parent_dir, "jang_config.json")
-            if (std.sys.Fs.exists(jang_cfg) ?? false) {
-                if (try std.sys.Fs.read(jang_cfg)) is .Ok(jcfg_raw) {
-                    tok.merge_jang_config_json(jcfg_raw)
+                    pattern = infer_tiktoken_split_pattern_from_config(tcfg_raw)
                 }
             }
         }
     }
+    let tok = parse_tiktoken_model_bytes(raw, pattern)?
+    if (try std.path.parent(path)) is .Ok(parent_dir) {
+        merge_sibling_model_dir_overlays(mut tok, parent_dir)
+    }
     .Ok(tok)
 }
 
-/// Load `tokenizer.json` from a HuggingFace model directory, merging sibling `generation_config.json`,
-/// `config.json`, and `tokenizer_config.json` overlays (multi-EOS, `bos_token_id`, `add_bos_token`).
+/// Load and parse a HuggingFace `tokenizer.json` file from disk, automatically merging multi-EOS
+/// `eos_token_id` definitions, `jang_config.json`, and standalone `chat_template.jinja`!
+pub fn load_tokenizer_json_file(path: str) -> Result<LoadedTokenizer, TokenizerLoadError> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch {
+        e => { return .Err(.IoFailed { msg: "${e}" }) }
+    }
+    let tok = parse_tokenizer_json(raw)?
+    if (try std.path.parent(path)) is .Ok(parent_dir) {
+        merge_sibling_model_dir_overlays(mut tok, parent_dir)
+    }
+    .Ok(tok)
+}
+
+/// Load `tokenizer.json` OR standalone `tiktoken.model` (or `qwen.tiktoken`) from a HuggingFace
+/// model directory, merging sibling `added_tokens.json`, `generation_config.json`, `config.json`,
+/// `tokenizer_config.json`, `jang_config.json`, and `chat_template.jinja` overlays!
 pub fn load_tokenizer_for_model_dir(model_dir: str) -> Result<LoadedTokenizer, TokenizerLoadError> needs { std.sys.Fs } {
-    load_tokenizer_json_file(std.path.join(model_dir, "tokenizer.json"))
+    let hf_path = std.path.join(model_dir, "tokenizer.json")
+    if (std.sys.Fs.exists(hf_path) ?? false) {
+        return load_tokenizer_json_file(hf_path)
+    }
+    let tik_path = std.path.join(model_dir, "tiktoken.model")
+    if (std.sys.Fs.exists(tik_path) ?? false) {
+        return load_tiktoken_model_file(tik_path)
+    }
+    let qwen_tik = std.path.join(model_dir, "qwen.tiktoken")
+    if (std.sys.Fs.exists(qwen_tik) ?? false) {
+        return load_tiktoken_model_file(qwen_tik)
+    }
+    load_tokenizer_json_file(hf_path)
 }
 
 /// Exact round-tripping vocabulary token ID lookup (`id != unk_id && id_to_token(id) == token`).

@@ -1,0 +1,2597 @@
+namespace bloodengine.serve
+
+/// Typed error returned by the pure-Blood MiniJinja-subset chat template evaluator.
+@derive(Eq, Show)
+pub enum JinjaEvalError {
+    SyntaxError { msg: str },
+    UnsupportedConstruct { msg: str },
+    RuntimeError { msg: str },
+    ResourceLimit { msg: str },
+}
+
+/// Dynamic runtime value in the MiniJinja-subset evaluator.
+/// Dict entries preserve exact insertion order for `.items()`, `.keys()`, `.values()`, and `| tojson`.
+@derive(Show)
+pub enum JinjaValue {
+    None,
+    Undefined,
+    Bool { val: bool },
+    Int { val: i64 },
+    Float { val: f64 },
+    Str { val: str },
+    List { items: Vec<JinjaValue> },
+    Dict { entries: Vec<(str, JinjaValue)> },
+    /// Mutable handle into `JinjaEnv.namespaces[id]` for `{% set ns = namespace(...) %}` / `{% set ns.x = ... %}`.
+    Namespace { id: u64 },
+}
+
+priv fn jinja_val_clone(v: JinjaValue) -> JinjaValue {
+    match v {
+        .None => .None,
+        .Undefined => .Undefined,
+        .Bool { val } => .Bool { val: val },
+        .Int { val } => .Int { val: val },
+        .Float { val } => .Float { val: val },
+        .Str { val } => .Str { val: val.clone() },
+        .List { items } => {
+            let out: Vec<JinjaValue> = Vec.with_capacity(items.len())
+            for it in items {
+                out.push(jinja_val_clone(it))
+            }
+            .List { items: out }
+        },
+        .Dict { entries } => {
+            let out: Vec<(str, JinjaValue)> = Vec.with_capacity(entries.len())
+            for kv in entries {
+                out.push((kv.0.clone(), jinja_val_clone(kv.1)))
+            }
+            .Dict { entries: out }
+        },
+        .Namespace { id } => .Namespace { id: id },
+    }
+}
+
+priv fn jinja_val_is_truthy(v: JinjaValue) -> bool {
+    match v {
+        .None | .Undefined => false,
+        .Bool { val } => val,
+        .Int { val } => val != 0i64,
+        .Float { val } => val != 0.0,
+        .Str { val } => !val.is_empty(),
+        .List { items } => !items.is_empty(),
+        .Dict { entries } => !entries.is_empty(),
+        .Namespace { .. } => true,
+    }
+}
+
+priv fn jinja_val_as_num_f64(v: JinjaValue) -> Option<f64> {
+    match v {
+        .Int { val } => .Some(val.to_f64()),
+        .Float { val } => .Some(val),
+        .Bool { val } => .Some(if val { 1.0 } else { 0.0 }),
+        _ => .None,
+    }
+}
+
+priv fn jinja_val_eq(a: JinjaValue, b: JinjaValue) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Undefined, .Undefined) => true,
+        (.Bool { val: x }, .Bool { val: y }) => x == y,
+        (.Int { val: x }, .Int { val: y }) => x == y,
+        (.Float { val: x }, .Float { val: y }) => x == y,
+        (.Int { val: x }, .Float { val: y }) => x.to_f64() == y,
+        (.Float { val: x }, .Int { val: y }) => x == y.to_f64(),
+        (.Bool { val: x }, .Int { val: y }) => (if x { 1i64 } else { 0i64 }) == y,
+        (.Int { val: x }, .Bool { val: y }) => x == (if y { 1i64 } else { 0i64 }),
+        (.Str { val: x }, .Str { val: y }) => x == y,
+        (.List { items: xs }, .List { items: ys }) => {
+            if xs.len() != ys.len() { return false }
+            let i: u64 = 0u64
+            while i < xs.len() {
+                if !jinja_val_eq(xs[i], ys[i]) { return false }
+                i += 1u64
+            }
+            true
+        },
+        (.Dict { entries: xs }, .Dict { entries: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for kv in xs {
+                let found = for ykv in ys {
+                    if ykv.0 == kv.0 {
+                        if !jinja_val_eq(kv.1, ykv.1) { return false }
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found { return false }
+            }
+            true
+        },
+        (.Namespace { id: x }, .Namespace { id: y }) => x == y,
+        _ => false,
+    }
+}
+
+priv fn jinja_val_cmp(a: JinjaValue, b: JinjaValue) -> Option<i32> {
+    if jinja_val_as_num_f64(a) is .Some(fa) {
+        if jinja_val_as_num_f64(b) is .Some(fb) {
+            if fa < fb { return .Some(-1i32) }
+            if fa > fb { return .Some(1i32) }
+            return .Some(0i32)
+        }
+    }
+    match (a, b) {
+        (.Str { val: sa }, .Str { val: sb }) => {
+            if sa < sb { .Some(-1i32) } else if sa > sb { .Some(1i32) } else { .Some(0i32) }
+        },
+        _ => .None,
+    }
+}
+
+priv fn jinja_val_to_display(v: JinjaValue) -> str {
+    match v {
+        .None => "None",
+        .Undefined => "",
+        .Bool { val } => if val { "True" } else { "False" },
+        .Int { val } => "${val}",
+        .Float { val } => "${val}",
+        .Str { val } => val.clone(),
+        .List { .. } | .Dict { .. } => jinja_val_to_json(v, 0u32, false),
+        .Namespace { id } => "<namespace ${id}>",
+    }
+}
+
+priv fn push_jinja_indent(mut out: str, spaces: u32) {
+    let i: u32 = 0u32
+    while i < spaces {
+        out.push(" ")
+        i += 1u32
+    }
+}
+
+priv fn jinja_val_to_json_inner(v: JinjaValue, indent_step: u32, cur_indent: u32, py_space: bool) -> str {
+    match v {
+        .None | .Undefined => "null",
+        .Bool { val } => if val { "true" } else { "false" },
+        .Int { val } => "${val}",
+        .Float { val } => {
+            if std.f64.is_finite(val) { "${val}" } else { "null" }
+        },
+        .Str { val } => std.json.encode(val),
+        .List { items } => {
+            if items.is_empty() { return "[]" }
+            let out = "["
+            let next_ind = cur_indent + indent_step
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 {
+                    out.push(if indent_step > 0u32 { ",\n" } else if py_space { ", " } else { "," })
+                } else if indent_step > 0u32 {
+                    out.push("\n")
+                }
+                if indent_step > 0u32 {
+                    push_jinja_indent(mut out, next_ind)
+                }
+                out.push(jinja_val_to_json_inner(items[i], indent_step, next_ind, py_space))
+                i += 1u64
+            }
+            if indent_step > 0u32 {
+                out.push("\n")
+                push_jinja_indent(mut out, cur_indent)
+            }
+            out.push("]")
+            out
+        },
+        .Dict { entries } => {
+            if entries.is_empty() { return "{}" }
+            let out = "{"
+            let next_ind = cur_indent + indent_step
+            let i: u64 = 0u64
+            while i < entries.len() {
+                if i > 0u64 {
+                    out.push(if indent_step > 0u32 { ",\n" } else if py_space { ", " } else { "," })
+                } else if indent_step > 0u32 {
+                    out.push("\n")
+                }
+                if indent_step > 0u32 {
+                    push_jinja_indent(mut out, next_ind)
+                }
+                out.push(std.json.encode(entries[i].0))
+                out.push(if indent_step > 0u32 || py_space { ": " } else { ":" })
+                out.push(jinja_val_to_json_inner(entries[i].1, indent_step, next_ind, py_space))
+                i += 1u64
+            }
+            if indent_step > 0u32 {
+                out.push("\n")
+                push_jinja_indent(mut out, cur_indent)
+            }
+            out.push("}")
+            out
+        },
+        .Namespace { .. } => "{}",
+    }
+}
+
+priv fn jinja_val_to_json(v: JinjaValue, indent_step: u32, py_space: bool) -> str {
+    jinja_val_to_json_inner(v, indent_step, 0u32, py_space)
+}
+
+/// Parse an arbitrary JSON value cursor into a `JinjaValue` (preserving object key order).
+pub fn jinja_value_from_json_cursor(cur: std.json.Cursor, depth: u32) -> JinjaValue {
+    if depth > 24u32 {
+        return .None
+    }
+    let k = cur.kind() catch { std.json.Bad { .. } => .Null }
+    match k {
+        .Null => .None,
+        .Bool => .Bool { val: cur.as_bool() catch { std.json.Bad { .. } => false } },
+        .Number => {
+            let empty_b: [u8] = ""
+            let raw_s = std.text.from_utf8_lossy(cur.raw() catch { std.json.Bad { .. } => empty_b })
+            if raw_s.contains(".") || raw_s.contains("e") || raw_s.contains("E") {
+                .Float { val: cur.as_f64() catch { std.json.Bad { .. } => 0.0 } }
+            } else {
+                match try cur.as_i64() {
+                    .Ok(iv) => .Int { val: iv },
+                    .Err(_) => .Float { val: cur.as_f64() catch { std.json.Bad { .. } => 0.0 } },
+                }
+            }
+        },
+        .Str => {
+            match try cur.as_str() {
+                .Ok(sv) => .Str { val: sv },
+                .Err(_) => .None,
+            }
+        },
+        .Array => {
+            let items: Vec<JinjaValue> = []
+            let it = cur
+            while true {
+                let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                items.push(jinja_value_from_json_cursor(el, depth + 1u32))
+            }
+            .List { items: items }
+        },
+        .Object => {
+            let entries: Vec<(str, JinjaValue)> = []
+            let it = cur
+            while true {
+                let .Some(f) = (it.next_field() catch { std.json.Bad { .. } => .None }) else { break }
+                let .Ok(fk) = (try f.key_str()) else { continue }
+                entries.push((fk, jinja_value_from_json_cursor(f.value, depth + 1u32)))
+            }
+            .Dict { entries: entries }
+        },
+    }
+}
+
+pub fn jinja_value_from_json_str(raw_json: str) -> JinjaValue {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    jinja_value_from_json_cursor(cur, 0u32)
+}
+
+// ============================================================================
+// Template Block Tokenizer (Honoring `{%-`, `-%}`, `{{-`, `-}}`, `{# ... #}`)
+// ============================================================================
+
+priv enum JinjaChunkKind {
+    Text { raw: str },
+    Expr { raw: str },
+    Stmt { raw: str },
+}
+
+priv fn trim_trailing_ascii_ws(s: str) -> str {
+    let raw: [u8] = s
+    let end = raw.len()
+    while end > 0u64 {
+        let b = raw[end - 1u64]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end].clone()
+}
+
+priv fn trim_leading_ascii_ws(s: str) -> str {
+    let raw: [u8] = s
+    let start: u64 = 0u64
+    while start < raw.len() {
+        let b = raw[start]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    s[start..raw.len()].clone()
+}
+
+priv fn find_tag_close(raw: [u8], start: u64, c0: u8, c1: u8) -> Option<u64> {
+    let n = raw.len()
+    let i = start
+    let in_sq = false
+    let in_dq = false
+    let esc = false
+    while i + 1u64 < n {
+        let b = raw[i]
+        if in_sq {
+            if esc { esc = false } else if b == 92u8 { esc = true } else if b == 39u8 { in_sq = false }
+            i += 1u64
+            continue
+        }
+        if in_dq {
+            if esc { esc = false } else if b == 92u8 { esc = true } else if b == 34u8 { in_dq = false }
+            i += 1u64
+            continue
+        }
+        if b == 39u8 { in_sq = true; i += 1u64; continue }
+        if b == 34u8 { in_dq = true; i += 1u64; continue }
+        if b == c0 && raw[i + 1u64] == c1 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn lex_template_chunks(tpl: str) -> Result<Vec<JinjaChunkKind>, JinjaEvalError> {
+    let out: Vec<JinjaChunkKind> = []
+    let raw: [u8] = tpl
+    let n = raw.len()
+    let pos: u64 = 0u64
+    let pending_trim_next = false
+
+    while pos < n {
+        // Locate next `{{`, `{%`, or `{#`
+        let open_pos = n
+        let tag_kind: u8 = 0u8 // 1 = Expr `{{`, 2 = Stmt `{%`, 3 = Comment `{#`
+        let scan = pos
+        while scan + 1u64 < n {
+            if raw[scan] == 123u8 {
+                let nb = raw[scan + 1u64]
+                if nb == 123u8 {
+                    open_pos = scan
+                    tag_kind = 1u8
+                    break
+                } else if nb == 37u8 {
+                    open_pos = scan
+                    tag_kind = 2u8
+                    break
+                } else if nb == 35u8 {
+                    open_pos = scan
+                    tag_kind = 3u8
+                    break
+                }
+            }
+            scan += 1u64
+        }
+
+        if open_pos > pos {
+            let txt = tpl[pos..open_pos].clone()
+            if pending_trim_next {
+                txt = trim_leading_ascii_ws(txt)
+                pending_trim_next = false
+            }
+            if !txt.is_empty() {
+                out.push(.Text { raw: txt })
+            }
+        }
+        if open_pos >= n {
+            break
+        }
+
+        let inner_start = open_pos + 2u64
+        let trim_left = false
+        if inner_start < n && raw[inner_start] == 45u8 {
+            trim_left = true
+            inner_start += 1u64
+        }
+        if trim_left && !out.is_empty() {
+            let last_i = out.len() - 1u64
+            if out[last_i] is .Text { raw: prev_t } {
+                out[last_i] = .Text { raw: trim_trailing_ascii_ws(prev_t) }
+            }
+        }
+
+        let (close_c0, close_c1): (u8, u8) = match tag_kind {
+            1u8 => (125u8, 125u8), // `}}`
+            2u8 => (37u8, 125u8),  // `%}`
+            _ => (35u8, 125u8),    // `#}`
+        }
+        let .Some(close_pos) = find_tag_close(raw, inner_start, close_c0, close_c1) else {
+            return .Err(.SyntaxError { msg: "unterminated Jinja tag at byte ${open_pos}" })
+        }
+
+        let inner_end = close_pos
+        let trim_right = false
+        if inner_end > inner_start && raw[inner_end - 1u64] == 45u8 {
+            trim_right = true
+            inner_end -= 1u64
+        }
+        pending_trim_next = trim_right
+
+        let inner_str = tpl[inner_start..inner_end].trim().clone()
+        if tag_kind == 1u8 {
+            out.push(.Expr { raw: inner_str })
+        } else if tag_kind == 2u8 {
+            out.push(.Stmt { raw: inner_str })
+        }
+        pos = close_pos + 2u64
+    }
+    .Ok(out)
+}
+
+// ============================================================================
+// Expression Lexer
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv enum JTokKind {
+    Ident,
+    StrLit,
+    IntLit,
+    FloatLit,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Dot,
+    Comma,
+    Colon,
+    Pipe,
+    Tilde,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    SlashSlash,
+    Percent,
+    Eq,
+    EqEq,
+    BangEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eof,
+}
+
+priv struct JTok {
+    kind: JTokKind,
+    text: str,
+    int_val: i64 = 0i64,
+    float_val: f64 = 0.0,
+}
+
+priv fn is_ident_start_b(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_ident_cont_b(b: u8) -> bool {
+    is_ident_start_b(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn jinja_hex_digit_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
+    .None
+}
+
+priv fn lex_expr_tokens(src: str) -> Result<Vec<JTok>, JinjaEvalError> {
+    let toks: Vec<JTok> = []
+    let raw: [u8] = src
+    let n = raw.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        let b = raw[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i += 1u64
+            continue
+        }
+        // String literal `'...'` or `"..."`
+        if b == 39u8 || b == 34u8 {
+            let quote = b
+            i += 1u64
+            let s = ""
+            let closed = false
+            while i < n {
+                let c = raw[i]
+                if c == quote {
+                    i += 1u64
+                    closed = true
+                    break
+                }
+                if c == 92u8 {
+                    i += 1u64
+                    if i >= n { break }
+                    let e = raw[i]
+                    if e == 110u8 { s.push("\n"); i += 1u64 }
+                    else if e == 114u8 { s.push("\r"); i += 1u64 }
+                    else if e == 116u8 { s.push("\t"); i += 1u64 }
+                    else if e == 92u8 { s.push("\\"); i += 1u64 }
+                    else if e == 39u8 { s.push("'"); i += 1u64 }
+                    else if e == 34u8 { s.push("\""); i += 1u64 }
+                    else if e == 117u8 && i + 4u64 < n {
+                        let d0 = jinja_hex_digit_val(raw[i + 1u64])
+                        let d1 = jinja_hex_digit_val(raw[i + 2u64])
+                        let d2 = jinja_hex_digit_val(raw[i + 3u64])
+                        let d3 = jinja_hex_digit_val(raw[i + 4u64])
+                        if d0 is .Some(a) && d1 is .Some(b1) && d2 is .Some(c1) && d3 is .Some(d) {
+                            let cp = (a << 12u32) | (b1 << 8u32) | (c1 << 4u32) | d
+                            std.text.push_scalar(mut s, cp)
+                            i += 5u64
+                        } else {
+                            s.push(src[i..(i + 1u64)])
+                            i += 1u64
+                        }
+                    } else {
+                        let step_end = i + 1u64
+                        while step_end < n && !src.is_char_boundary(step_end) { step_end += 1u64 }
+                        s.push(src[i..step_end])
+                        i = step_end
+                    }
+                } else {
+                    let start = i
+                    i += 1u64
+                    while i < n && raw[i] != quote && raw[i] != 92u8 {
+                        i += 1u64
+                    }
+                    s.push(src[start..i])
+                }
+            }
+            if !closed {
+                return .Err(.SyntaxError { msg: "unterminated string literal in Jinja expression" })
+            }
+            toks.push(JTok { kind: .StrLit, text: s })
+            continue
+        }
+
+        // Number literal
+        if b >= 48u8 && b <= 57u8 {
+            let start = i
+            let is_fl = false
+            while i < n && raw[i] >= 48u8 && raw[i] <= 57u8 { i += 1u64 }
+            if i + 1u64 < n && raw[i] == 46u8 && raw[i + 1u64] >= 48u8 && raw[i + 1u64] <= 57u8 {
+                is_fl = true
+                i += 1u64
+                while i < n && raw[i] >= 48u8 && raw[i] <= 57u8 { i += 1u64 }
+            }
+            let slice = src[start..i]
+            if is_fl {
+                let fv = std.num.parse_f64(slice) catch {
+                    std.Malformed { .. } => { return .Err(.SyntaxError { msg: "invalid float literal '${slice}'" }) }
+                }
+                toks.push(JTok { kind: .FloatLit, text: slice.clone(), float_val: fv })
+            } else {
+                let iv = std.num.parse_i64(slice) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => { return .Err(.SyntaxError { msg: "invalid int literal '${slice}'" }) }
+                }
+                toks.push(JTok { kind: .IntLit, text: slice.clone(), int_val: iv })
+            }
+            continue
+        }
+
+        // Identifier / keyword
+        if is_ident_start_b(b) {
+            let start = i
+            while i < n && is_ident_cont_b(raw[i]) { i += 1u64 }
+            toks.push(JTok { kind: .Ident, text: src[start..i].clone() })
+            continue
+        }
+
+        // Two-char operators
+        if i + 1u64 < n {
+            let nb = raw[i + 1u64]
+            if b == 61u8 && nb == 61u8 { toks.push(JTok { kind: .EqEq, text: "==" }); i += 2u64; continue }
+            if b == 33u8 && nb == 61u8 { toks.push(JTok { kind: .BangEq, text: "!=" }); i += 2u64; continue }
+            if b == 60u8 && nb == 61u8 { toks.push(JTok { kind: .Le, text: "<=" }); i += 2u64; continue }
+            if b == 62u8 && nb == 61u8 { toks.push(JTok { kind: .Ge, text: ">=" }); i += 2u64; continue }
+            if b == 47u8 && nb == 47u8 { toks.push(JTok { kind: .SlashSlash, text: "//" }); i += 2u64; continue }
+        }
+
+        // Single-char punctuation/operators
+        let kind_opt: Option<JTokKind> = match b {
+            40u8 => .Some(.LParen),
+            41u8 => .Some(.RParen),
+            91u8 => .Some(.LBracket),
+            93u8 => .Some(.RBracket),
+            123u8 => .Some(.LBrace),
+            125u8 => .Some(.RBrace),
+            46u8 => .Some(.Dot),
+            44u8 => .Some(.Comma),
+            58u8 => .Some(.Colon),
+            124u8 => .Some(.Pipe),
+            126u8 => .Some(.Tilde),
+            43u8 => .Some(.Plus),
+            45u8 => .Some(.Minus),
+            42u8 => .Some(.Star),
+            47u8 => .Some(.Slash),
+            37u8 => .Some(.Percent),
+            61u8 => .Some(.Eq),
+            60u8 => .Some(.Lt),
+            62u8 => .Some(.Gt),
+            _ => .None,
+        }
+        if kind_opt is .Some(tk) {
+            toks.push(JTok { kind: tk, text: src[i..(i + 1u64)].clone() })
+            i += 1u64
+            continue
+        }
+        return .Err(.UnsupportedConstruct { msg: "unexpected character byte ${b} in Jinja expression" })
+    }
+
+    toks.push(JTok { kind: .Eof, text: "" })
+    .Ok(toks)
+}
+
+// ============================================================================
+// Arena-Allocated AST (`exprs: Vec<JExpr>`, `stmts: Vec<JStmt>`)
+// ============================================================================
+
+priv const NO_EXPR: u32 = 4294967295u32
+
+@derive(Copy, Eq, Show)
+priv enum JBinOp {
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    In,
+    NotIn,
+    Concat,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    FloorDiv,
+    Mod,
+}
+
+priv enum JExpr {
+    LitNone,
+    LitBool { val: bool },
+    LitInt { val: i64 },
+    LitFloat { val: f64 },
+    LitStr { val: str },
+    Var { name: str },
+    ListLit { elems: Vec<u32> },
+    DictLit { pairs: Vec<(u32, u32)> },
+    UnaryNot { expr: u32 },
+    UnaryNeg { expr: u32 },
+    Bin { op: JBinOp, lhs: u32, rhs: u32 },
+    Test { expr: u32, test_name: str, negated: bool, args: Vec<u32> },
+    Ternary { cond: u32, then_expr: u32, else_expr: u32 },
+    Attr { obj: u32, name: str },
+    Index { obj: u32, idx: u32 },
+    Slice { obj: u32, start: u32, stop: u32, step: u32 },
+    Call { callee: u32, pos_args: Vec<u32>, kw_args: Vec<(str, u32)> },
+    MethodCall { obj: u32, method: str, pos_args: Vec<u32>, kw_args: Vec<(str, u32)> },
+    Filter { expr: u32, name: str, pos_args: Vec<u32>, kw_args: Vec<(str, u32)> },
+}
+
+priv struct JIfBranch {
+    cond: u32,
+    body: Vec<u32>,
+}
+
+priv enum JStmt {
+    Text { raw: str },
+    Output { expr: u32 },
+    If { branches: Vec<JIfBranch>, else_body: Vec<u32> },
+    For { var_names: Vec<str>, iter_expr: u32, body: Vec<u32>, else_body: Vec<u32> },
+    SetVar { target: str, expr: u32 },
+    SetAttr { target: str, attr: str, expr: u32 },
+    SetBlock { target: str, body: Vec<u32> },
+    Break,
+    Continue,
+}
+
+priv struct JProgram {
+    exprs: Vec<JExpr>,
+    stmts: Vec<JStmt>,
+    root_stmts: Vec<u32>,
+}
+
+priv struct ExprParser {
+    toks: Vec<JTok>,
+    pos: u64,
+}
+
+priv fn ExprParser.peek(p: ExprParser) -> JTok {
+    if p.pos < p.toks.len() {
+        JTok {
+            kind: p.toks[p.pos].kind,
+            text: p.toks[p.pos].text.clone(),
+            int_val: p.toks[p.pos].int_val,
+            float_val: p.toks[p.pos].float_val,
+        }
+    } else {
+        JTok { kind: .Eof, text: "" }
+    }
+}
+
+priv fn ExprParser.peek_kind(p: ExprParser) -> JTokKind {
+    if p.pos < p.toks.len() { p.toks[p.pos].kind } else { .Eof }
+}
+
+priv fn ExprParser.peek_is_kw(p: ExprParser, kw: str) -> bool {
+    p.pos < p.toks.len() && p.toks[p.pos].kind == .Ident && p.toks[p.pos].text == kw
+}
+
+priv fn ExprParser.peek_next_is_kw(p: ExprParser, kw: str) -> bool {
+    p.pos + 1u64 < p.toks.len() && p.toks[p.pos + 1u64].kind == .Ident && p.toks[p.pos + 1u64].text == kw
+}
+
+priv fn ExprParser.advance(mut p: ExprParser) -> JTok {
+    let t = p.peek()
+    if p.pos < p.toks.len() { p.pos += 1u64 }
+    t
+}
+
+priv fn ExprParser.expect(mut p: ExprParser, want: JTokKind) -> Result<JTok, JinjaEvalError> {
+    let t = p.peek()
+    if t.kind != want {
+        return .Err(.SyntaxError { msg: "expected ${want}, got ${t.kind} ('${t.text}')" })
+    }
+    p.pos += 1u64
+    .Ok(t)
+}
+
+priv fn push_expr(mut prog: JProgram, move e: JExpr) -> u32 {
+    let idx = prog.exprs.len().to_u32()
+    prog.exprs.push(move e)
+    idx
+}
+
+priv fn push_stmt(mut prog: JProgram, move s: JStmt) -> u32 {
+    let idx = prog.stmts.len().to_u32()
+    prog.stmts.push(move s)
+    idx
+}
+
+priv fn parse_expr(mut p: ExprParser, mut prog: JProgram, depth: u32) -> Result<u32, JinjaEvalError> {
+    if depth > 48u32 {
+        return .Err(.ResourceLimit { msg: "expression nesting too deep" })
+    }
+    let e = parse_or(mut p, mut prog, depth + 1u32)?
+    if p.peek_is_kw("if") {
+        let _ = p.advance()
+        let cond = parse_or(mut p, mut prog, depth + 1u32)?
+        let else_e = if p.peek_is_kw("else") {
+            let _ = p.advance()
+            parse_expr(mut p, mut prog, depth + 1u32)?
+        } else {
+            push_expr(mut prog, .LitStr { val: "" })
+        }
+        return .Ok(push_expr(mut prog, .Ternary { cond: cond, then_expr: e, else_expr: else_e }))
+    }
+    .Ok(e)
+}
+
+priv fn parse_or(mut p: ExprParser, mut prog: JProgram, depth: u32) -> Result<u32, JinjaEvalError> {
+    let lhs = parse_and(mut p, mut prog, depth)?
+    while p.peek_is_kw("or") {
+        let _ = p.advance()
+        let rhs = parse_and(mut p, mut prog, depth)?
+        lhs = push_expr(mut prog, .Bin { op: .Or, lhs: lhs, rhs: rhs })
+    }
+    .Ok(lhs)
+}
+
+priv fn parse_and(mut p: ExprParser, mut prog: JProgram, depth: u32) -> Result<u32, JinjaEvalError> {
+    let lhs = parse_not(mut p, mut prog, depth)?
+    while p.peek_is_kw("and") {
+        let _ = p.advance()
+        let rhs = parse_not(mut p, mut prog, depth)?
+        lhs = push_expr(mut prog, .Bin { op: .And, lhs: lhs, rhs: rhs })
+    }
+    .Ok(lhs)
+}
+
+priv fn parse_not(mut p: ExprParser, mut prog: JProgram, depth: u32) -> Result<u32, JinjaEvalError> {
+    if p.peek_is_kw("not") {
+        let _ = p.advance()
+        let sub = parse_not(mut p, mut prog, depth)?
+        return .Ok(push_expr(mut prog, .UnaryNot { expr: sub }))
+    }
+    parse_compare(mut p, mut prog, depth)
+}
+
+priv fn parse_compare(mut p: ExprParser, mut prog: JProgram, depth: u32) -> Result<u32, JinjaEvalError> {
+    let lhs = parse_concat(mut p, mut prog, depth)?
+    while true {
+        let k = p.peek_kind()
+        if k == .EqEq {
+            let _ = p.advance()
+            let rhs = parse_concat(mut p, mut prog, depth)?
+            lhs = push_expr(mut prog, .Bin { op: .Eq, lhs: lhs, rhs: rhs })
+        } else if k == .BangEq {
+            let _ = p.advance()
+            let rhs = parse_concat(mut p, mut prog, depth)?
+            lhs = push_expr(mut prog, .Bin { op: .Ne, lhs: lhs, rhs: rhs })
+        } else if k == .Lt {
+            let _ = p.advance()
+            let rhs = parse_concat(mut p, mut prog, depth)?
+            lhs = push_expr(mut prog, .Bin { op: .Lt, lhs: lhs, rhs: rhs })
+        } else if k == .Le {
+            let _ = p.advance()
+            let rhs = parse_concat(mut p, mut prog, depth)?
+            lhs = push_expr(mut prog, .Bin { op: .Le, lhs: lhs, rhs: rhs })
+        } else if k == .Gt {
+            let _ = p.advance()
+            let rhs = parse_concat(mut p, mut prog, depth)?
+            lhs = push_expr(mut prog, .Bin { op: .Gt, lhs: lhs, rhs: rhs })
+        } else if k == .Ge {
+            let _ = p.advance()
+            let rhs = parse_concat(mut p, mut prog, depth)?
+            lhs = push_expr(mut prog, .Bin { op: .Ge, lhs: lhs, rhs: rhs })
+        } else if p.peek_is_kw("in") {
+            let _ = p.advance()
+            let rhs = parse_concat(mut p, mut prog, depth)?
+            lhs = push_expr(mut prog, .Bin { op: .In, lhs: lhs, rhs: rhs })
+        } else if p.peek_is_kw("not") && p.peek_next_is_kw("in") {
+            let _ = p.advance()
+            let _ = p.advance()
+            let rhs = parse_concat(mut p, mut prog, depth)?
+            lhs = push_expr(mut prog, .Bin { op: .NotIn, lhs: lhs, rhs: rhs })
+        } else if p.peek_is_kw("is") {
+            let _ = p.advance()
+            let negated = false
+            if p.peek_is_kw("not") {
+                negated = true
+                let _ = p.advance()
+            }
+            let tname_tok = p.expect(.Ident)?
+            let targs: Vec<u32> = []
+            if p.peek_kind() == .LParen {
+                let _ = p.advance()
+                while p.peek_kind() != .RParen && p.peek_kind() != .Eof {
+                    targs.push(parse_expr(mut p, mut prog, depth + 1u32)?)
+                    if p.peek_kind() == .Comma { let _ = p.advance() } else { break }
+                }
+                let _ = p.expect(.RParen)?
+            }
+            lhs = push_expr(mut prog, .Test { expr: lhs, test_name: tname_tok.text, negated: negated, args: targs })
+        } else {
+            break
+        }
+    }
+    .Ok(lhs)
+}
+
+priv fn parse_concat(mut p: ExprParser, mut prog: JProgram, depth: u32) -> Result<u32, JinjaEvalError> {
+    let lhs = parse_add(mut p, mut prog, depth)?
+    while p.peek_kind() == .Tilde {
+        let _ = p.advance()
+        let rhs = parse_add(mut p, mut prog, depth)?
+        lhs = push_expr(mut prog, .Bin { op: .Concat, lhs: lhs, rhs: rhs })
+    }
+    .Ok(lhs)
+}
+
+priv fn parse_add(mut p: ExprParser, mut prog: JProgram, depth: u32) -> Result<u32, JinjaEvalError> {
+    let lhs = parse_mul(mut p, mut prog, depth)?
+    while true {
+        let k = p.peek_kind()
+        if k == .Plus {
+            let _ = p.advance()
+            let rhs = parse_mul(mut p, mut prog, depth)?
+            lhs = push_expr(mut prog, .Bin { op: .Add, lhs: lhs, rhs: rhs })
+        } else if k == .Minus {
+            let _ = p.advance()
+            let rhs = parse_mul(mut p, mut prog, depth)?
+            lhs = push_expr(mut prog, .Bin { op: .Sub, lhs: lhs, rhs: rhs })
+        } else {
+            break
+        }
+    }
+    .Ok(lhs)
+}
+
+priv fn parse_mul(mut p: ExprParser, mut prog: JProgram, depth: u32) -> Result<u32, JinjaEvalError> {
+    let lhs = parse_unary(mut p, mut prog, depth)?
+    while true {
+        let k = p.peek_kind()
+        if k == .Star {
+            let _ = p.advance()
+            let rhs = parse_unary(mut p, mut prog, depth)?
+            lhs = push_expr(mut prog, .Bin { op: .Mul, lhs: lhs, rhs: rhs })
+        } else if k == .Slash {
+            let _ = p.advance()
+            let rhs = parse_unary(mut p, mut prog, depth)?
+            lhs = push_expr(mut prog, .Bin { op: .Div, lhs: lhs, rhs: rhs })
+        } else if k == .SlashSlash {
+            let _ = p.advance()
+            let rhs = parse_unary(mut p, mut prog, depth)?
+            lhs = push_expr(mut prog, .Bin { op: .FloorDiv, lhs: lhs, rhs: rhs })
+        } else if k == .Percent {
+            let _ = p.advance()
+            let rhs = parse_unary(mut p, mut prog, depth)?
+            lhs = push_expr(mut prog, .Bin { op: .Mod, lhs: lhs, rhs: rhs })
+        } else {
+            break
+        }
+    }
+    .Ok(lhs)
+}
+
+priv fn parse_unary(mut p: ExprParser, mut prog: JProgram, depth: u32) -> Result<u32, JinjaEvalError> {
+    let k = p.peek_kind()
+    if k == .Minus {
+        let _ = p.advance()
+        let sub = parse_unary(mut p, mut prog, depth)?
+        return .Ok(push_expr(mut prog, .UnaryNeg { expr: sub }))
+    }
+    if k == .Plus {
+        let _ = p.advance()
+        return parse_unary(mut p, mut prog, depth)
+    }
+    parse_filter_and_postfix(mut p, mut prog, depth)
+}
+
+priv fn parse_call_args(
+    mut p: ExprParser,
+    mut prog: JProgram,
+    depth: u32,
+) -> Result<(Vec<u32>, Vec<(str, u32)>), JinjaEvalError> {
+    let pos_args: Vec<u32> = []
+    let kw_args: Vec<(str, u32)> = []
+    let _ = p.expect(.LParen)?
+    while p.peek_kind() != .RParen && p.peek_kind() != .Eof {
+        if p.peek_kind() == .Ident && p.pos + 1u64 < p.toks.len() && p.toks[p.pos + 1u64].kind == .Eq {
+            let ktok = p.advance()
+            let _ = p.advance() // '='
+            let val_e = parse_expr(mut p, mut prog, depth + 1u32)?
+            kw_args.push((ktok.text, val_e))
+        } else {
+            pos_args.push(parse_expr(mut p, mut prog, depth + 1u32)?)
+        }
+        if p.peek_kind() == .Comma {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    let _ = p.expect(.RParen)?
+    .Ok((pos_args, kw_args))
+}
+
+priv fn parse_filter_and_postfix(mut p: ExprParser, mut prog: JProgram, depth: u32) -> Result<u32, JinjaEvalError> {
+    let expr = parse_postfix(mut p, mut prog, depth)?
+    while p.peek_kind() == .Pipe {
+        let _ = p.advance()
+        let fname = p.expect(.Ident)?.text
+        let pos_args: Vec<u32> = []
+        let kw_args: Vec<(str, u32)> = []
+        if p.peek_kind() == .LParen {
+            let (pa, ka) = parse_call_args(mut p, mut prog, depth)?
+            pos_args = pa
+            kw_args = ka
+        }
+        expr = push_expr(mut prog, .Filter { expr: expr, name: fname, pos_args: pos_args, kw_args: kw_args })
+    }
+    .Ok(expr)
+}
+
+priv fn parse_postfix(mut p: ExprParser, mut prog: JProgram, depth: u32) -> Result<u32, JinjaEvalError> {
+    let expr = parse_primary(mut p, mut prog, depth)?
+    while true {
+        let k = p.peek_kind()
+        if k == .Dot {
+            let _ = p.advance()
+            let mtok = p.expect(.Ident)?
+            if p.peek_kind() == .LParen {
+                let (pa, ka) = parse_call_args(mut p, mut prog, depth)?
+                expr = push_expr(mut prog, .MethodCall { obj: expr, method: mtok.text, pos_args: pa, kw_args: ka })
+            } else {
+                expr = push_expr(mut prog, .Attr { obj: expr, name: mtok.text })
+            }
+        } else if k == .LBracket {
+            let _ = p.advance()
+            let is_slice = false
+            let start_e = NO_EXPR
+            let stop_e = NO_EXPR
+            let step_e = NO_EXPR
+            if p.peek_kind() == .Colon {
+                is_slice = true
+            } else {
+                start_e = parse_expr(mut p, mut prog, depth + 1u32)?
+                if p.peek_kind() == .Colon {
+                    is_slice = true
+                }
+            }
+            if is_slice {
+                let _ = p.expect(.Colon)?
+                if p.peek_kind() != .Colon && p.peek_kind() != .RBracket {
+                    stop_e = parse_expr(mut p, mut prog, depth + 1u32)?
+                }
+                if p.peek_kind() == .Colon {
+                    let _ = p.advance()
+                    if p.peek_kind() != .RBracket {
+                        step_e = parse_expr(mut p, mut prog, depth + 1u32)?
+                    }
+                }
+                let _ = p.expect(.RBracket)?
+                expr = push_expr(mut prog, .Slice { obj: expr, start: start_e, stop: stop_e, step: step_e })
+            } else {
+                let _ = p.expect(.RBracket)?
+                expr = push_expr(mut prog, .Index { obj: expr, idx: start_e })
+            }
+        } else if k == .LParen {
+            let (pa, ka) = parse_call_args(mut p, mut prog, depth)?
+            expr = push_expr(mut prog, .Call { callee: expr, pos_args: pa, kw_args: ka })
+        } else {
+            break
+        }
+    }
+    .Ok(expr)
+}
+
+priv fn parse_primary(mut p: ExprParser, mut prog: JProgram, depth: u32) -> Result<u32, JinjaEvalError> {
+    let t = p.peek()
+    match t.kind {
+        .StrLit => {
+            let _ = p.advance()
+            .Ok(push_expr(mut prog, .LitStr { val: t.text }))
+        },
+        .IntLit => {
+            let _ = p.advance()
+            .Ok(push_expr(mut prog, .LitInt { val: t.int_val }))
+        },
+        .FloatLit => {
+            let _ = p.advance()
+            .Ok(push_expr(mut prog, .LitFloat { val: t.float_val }))
+        },
+        .Ident => {
+            let _ = p.advance()
+            if t.text == "true" || t.text == "True" {
+                .Ok(push_expr(mut prog, .LitBool { val: true }))
+            } else if t.text == "false" || t.text == "False" {
+                .Ok(push_expr(mut prog, .LitBool { val: false }))
+            } else if t.text == "none" || t.text == "None" || t.text == "null" {
+                .Ok(push_expr(mut prog, .LitNone))
+            } else {
+                .Ok(push_expr(mut prog, .Var { name: t.text }))
+            }
+        },
+        .LParen => {
+            let _ = p.advance()
+            if p.peek_kind() == .RParen {
+                let _ = p.advance()
+                return .Ok(push_expr(mut prog, .ListLit { elems: [] }))
+            }
+            let first = parse_expr(mut p, mut prog, depth + 1u32)?
+            if p.peek_kind() == .Comma {
+                let elems: Vec<u32> = [first]
+                while p.peek_kind() == .Comma {
+                    let _ = p.advance()
+                    if p.peek_kind() == .RParen { break }
+                    elems.push(parse_expr(mut p, mut prog, depth + 1u32)?)
+                }
+                let _ = p.expect(.RParen)?
+                return .Ok(push_expr(mut prog, .ListLit { elems: elems }))
+            }
+            let _ = p.expect(.RParen)?
+            .Ok(first)
+        },
+        .LBracket => {
+            let _ = p.advance()
+            let elems: Vec<u32> = []
+            while p.peek_kind() != .RBracket && p.peek_kind() != .Eof {
+                elems.push(parse_expr(mut p, mut prog, depth + 1u32)?)
+                if p.peek_kind() == .Comma { let _ = p.advance() } else { break }
+            }
+            let _ = p.expect(.RBracket)?
+            .Ok(push_expr(mut prog, .ListLit { elems: elems }))
+        },
+        .LBrace => {
+            let _ = p.advance()
+            let pairs: Vec<(u32, u32)> = []
+            while p.peek_kind() != .RBrace && p.peek_kind() != .Eof {
+                let ke = parse_expr(mut p, mut prog, depth + 1u32)?
+                let _ = p.expect(.Colon)?
+                let ve = parse_expr(mut p, mut prog, depth + 1u32)?
+                pairs.push((ke, ve))
+                if p.peek_kind() == .Comma { let _ = p.advance() } else { break }
+            }
+            let _ = p.expect(.RBrace)?
+            .Ok(push_expr(mut prog, .DictLit { pairs: pairs }))
+        },
+        _ => .Err(.SyntaxError { msg: "unexpected token ${t.kind} ('${t.text}') in Jinja expression" }),
+    }
+}
+
+priv fn parse_expr_str(src: str, mut prog: JProgram) -> Result<u32, JinjaEvalError> {
+    let toks = lex_expr_tokens(src)?
+    let p = ExprParser { toks: toks, pos: 0u64 }
+    let e = parse_expr(mut p, mut prog, 0u32)?
+    if p.peek_kind() != .Eof {
+        return .Err(.SyntaxError { msg: "unexpected trailing token '${p.peek().text}' in expression '${src}'" })
+    }
+    .Ok(e)
+}
+
+// ============================================================================
+// Statement Block Parser
+// ============================================================================
+
+priv fn first_word_and_rest(s: str) -> (str, str) {
+    let raw: [u8] = s
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n && (raw[i] == 32u8 || raw[i] == 9u8 || raw[i] == 10u8 || raw[i] == 13u8) { i += 1u64 }
+    let start = i
+    while i < n && raw[i] != 32u8 && raw[i] != 9u8 && raw[i] != 10u8 && raw[i] != 13u8 && raw[i] != 40u8 {
+        i += 1u64
+    }
+    (s[start..i].clone(), s[i..n].trim().clone())
+}
+
+priv fn parse_stmt_block(
+    chunks: [JinjaChunkKind],
+    mut idx: u64,
+    stop_kws: [str],
+    mut prog: JProgram,
+    depth: u32,
+) -> Result<(Vec<u32>, str, str), JinjaEvalError> {
+    if depth > 48u32 {
+        return .Err(.ResourceLimit { msg: "template block nesting too deep" })
+    }
+    let body: Vec<u32> = []
+    while idx < chunks.len() {
+        match chunks[idx] {
+            .Text { raw } => {
+                idx += 1u64
+                body.push(push_stmt(mut prog, .Text { raw: raw.clone() }))
+            },
+            .Expr { raw } => {
+                idx += 1u64
+                let e = parse_expr_str(raw, mut prog)?
+                body.push(push_stmt(mut prog, .Output { expr: e }))
+            },
+            .Stmt { raw } => {
+                let (kw, rest) = first_word_and_rest(raw)
+                for sk in stop_kws {
+                    if kw == sk {
+                        idx += 1u64
+                        return .Ok((body, kw, rest))
+                    }
+                }
+                idx += 1u64
+                if kw == "if" {
+                    let cond0 = parse_expr_str(rest, mut prog)?
+                    let branches: Vec<JIfBranch> = []
+                    let (b0, term_kw, term_rest) = parse_stmt_block(chunks, mut idx, ["elif", "else", "endif"], mut prog, depth + 1u32)?
+                    branches.push(JIfBranch { cond: cond0, body: b0 })
+                    let cur_kw = term_kw
+                    let cur_rest = term_rest
+                    let else_body: Vec<u32> = []
+                    while cur_kw == "elif" {
+                        let cond_i = parse_expr_str(cur_rest, mut prog)?
+                        let (bi, nkw, nrest) = parse_stmt_block(chunks, mut idx, ["elif", "else", "endif"], mut prog, depth + 1u32)?
+                        branches.push(JIfBranch { cond: cond_i, body: bi })
+                        cur_kw = nkw
+                        cur_rest = nrest
+                    }
+                    if cur_kw == "else" {
+                        let (eb, nkw, _) = parse_stmt_block(chunks, mut idx, ["endif"], mut prog, depth + 1u32)?
+                        else_body = eb
+                        cur_kw = nkw
+                    }
+                    if cur_kw != "endif" {
+                        return .Err(.SyntaxError { msg: "missing {% endif %}" })
+                    }
+                    body.push(push_stmt(mut prog, .If { branches: branches, else_body: else_body }))
+                } else if kw == "for" {
+                    let toks = lex_expr_tokens(rest)?
+                    let ep = ExprParser { toks: toks, pos: 0u64 }
+                    let vars: Vec<str> = []
+                    while true {
+                        let vt = ep.expect(.Ident)?
+                        vars.push(vt.text)
+                        if ep.peek_kind() == .Comma {
+                            let _ = ep.advance()
+                        } else {
+                            break
+                        }
+                    }
+                    if !ep.peek_is_kw("in") {
+                        return .Err(.SyntaxError { msg: "expected 'in' in {% for %} tag" })
+                    }
+                    let _ = ep.advance()
+                    let iter_e = parse_expr(mut ep, mut prog, 0u32)?
+                    if ep.peek_kind() != .Eof {
+                        return .Err(.UnsupportedConstruct { msg: "unsupported trailing clause '${ep.peek().text}' in {% for %}" })
+                    }
+                    let (fbody, fkw, _) = parse_stmt_block(chunks, mut idx, ["else", "endfor"], mut prog, depth + 1u32)?
+                    let felse: Vec<u32> = []
+                    if fkw == "else" {
+                        let (eb, nkw, _) = parse_stmt_block(chunks, mut idx, ["endfor"], mut prog, depth + 1u32)?
+                        felse = eb
+                        fkw = nkw
+                    }
+                    if fkw != "endfor" {
+                        return .Err(.SyntaxError { msg: "missing {% endfor %}" })
+                    }
+                    body.push(push_stmt(mut prog, .For { var_names: vars, iter_expr: iter_e, body: fbody, else_body: felse }))
+                } else if kw == "set" {
+                    let toks = lex_expr_tokens(rest)?
+                    let ep = ExprParser { toks: toks, pos: 0u64 }
+                    let target = ep.expect(.Ident)?.text
+                    if ep.peek_kind() == .Dot {
+                        let _ = ep.advance()
+                        let attr = ep.expect(.Ident)?.text
+                        let _ = ep.expect(.Eq)?
+                        let val_e = parse_expr(mut ep, mut prog, 0u32)?
+                        body.push(push_stmt(mut prog, .SetAttr { target: target, attr: attr, expr: val_e }))
+                    } else if ep.peek_kind() == .Eq {
+                        let _ = ep.advance()
+                        let val_e = parse_expr(mut ep, mut prog, 0u32)?
+                        body.push(push_stmt(mut prog, .SetVar { target: target, expr: val_e }))
+                    } else if ep.peek_kind() == .Eof {
+                        let (sbody, skw, _) = parse_stmt_block(chunks, mut idx, ["endset"], mut prog, depth + 1u32)?
+                        if skw != "endset" {
+                            return .Err(.SyntaxError { msg: "missing {% endset %}" })
+                        }
+                        body.push(push_stmt(mut prog, .SetBlock { target: target, body: sbody }))
+                    } else {
+                        return .Err(.SyntaxError { msg: "malformed {% set %} statement" })
+                    }
+                } else if kw == "break" {
+                    body.push(push_stmt(mut prog, .Break))
+                } else if kw == "continue" {
+                    body.push(push_stmt(mut prog, .Continue))
+                } else if kw == "generation" || kw == "endgeneration" {
+                    // HuggingFace `{% generation %}` / `{% endgeneration %}` assistant-mask markers are no-ops during prompt rendering.
+                } else {
+                    return .Err(.UnsupportedConstruct { msg: "unsupported Jinja tag '{% ${kw} %}'" })
+                }
+            },
+        }
+    }
+    .Ok((body, "", ""))
+}
+
+// ============================================================================
+// Evaluator Runtime Environment & Builtins
+// ============================================================================
+
+priv const JINJA_MAX_STEPS: u64 = 120_000u64
+priv const JINJA_MAX_OUT_BYTES: u64 = 16_777_216u64
+
+priv struct JinjaEnv {
+    scopes: Vec<Vec<(str, JinjaValue)>>,
+    namespaces: Vec<Vec<(str, JinjaValue)>>,
+    now_utc_ns: i64,
+    steps: u64,
+    break_flag: bool,
+    continue_flag: bool,
+}
+
+priv fn JinjaEnv.new(move root_vars: Vec<(str, JinjaValue)>, now_utc_ns: i64) -> JinjaEnv {
+    JinjaEnv {
+        scopes: [move root_vars],
+        namespaces: [],
+        now_utc_ns: now_utc_ns,
+        steps: 0u64,
+        break_flag: false,
+        continue_flag: false,
+    }
+}
+
+priv fn JinjaEnv.push_scope(mut env: JinjaEnv) {
+    env.scopes.push([])
+}
+
+priv fn JinjaEnv.pop_scope(mut env: JinjaEnv) {
+    if env.scopes.len() > 1u64 {
+        let _ = env.scopes.pop() catch { NotFound { .. } => [] }
+    }
+}
+
+priv fn JinjaEnv.get_var(env: JinjaEnv, name: str) -> JinjaValue {
+    let i = env.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let sc = env.scopes[i]
+        let j = sc.len()
+        while j > 0u64 {
+            j -= 1u64
+            if sc[j].0 == name {
+                return jinja_val_clone(sc[j].1)
+            }
+        }
+    }
+    .Undefined
+}
+
+priv fn JinjaEnv.set_var(mut env: JinjaEnv, name: str, move val: JinjaValue) {
+    let top = env.scopes.len() - 1u64
+    let j: u64 = 0u64
+    while j < env.scopes[top].len() {
+        if env.scopes[top][j].0 == name {
+            env.scopes[top][j].1 = move val
+            return
+        }
+        j += 1u64
+    }
+    env.scopes[top].push((name.clone(), move val))
+}
+
+priv fn JinjaEnv.ns_get(env: JinjaEnv, id: u64, attr: str) -> JinjaValue {
+    if id >= env.namespaces.len() { return .Undefined }
+    for kv in env.namespaces[id] {
+        if kv.0 == attr {
+            return jinja_val_clone(kv.1)
+        }
+    }
+    .Undefined
+}
+
+priv fn JinjaEnv.ns_set(mut env: JinjaEnv, id: u64, attr: str, move val: JinjaValue) {
+    if id >= env.namespaces.len() { return }
+    let j: u64 = 0u64
+    while j < env.namespaces[id].len() {
+        if env.namespaces[id][j].0 == attr {
+            env.namespaces[id][j].1 = move val
+            return
+        }
+        j += 1u64
+    }
+    env.namespaces[id].push((attr.clone(), move val))
+}
+
+priv fn eval_test(val: JinjaValue, test_name: str, args: [JinjaValue]) -> Result<bool, JinjaEvalError> {
+    match test_name {
+        "defined" => .Ok(!(val is .Undefined)),
+        "undefined" => .Ok(val is .Undefined),
+        "none" => .Ok(val is .None),
+        "mapping" => .Ok(val is .Dict { .. } || val is .Namespace { .. }),
+        "string" => .Ok(val is .Str { .. }),
+        "iterable" | "sequence" => .Ok(val is .List { .. } || val is .Dict { .. } || val is .Str { .. }),
+        "boolean" => .Ok(val is .Bool { .. }),
+        "true" => .Ok(match val { .Bool { val: b } => b, _ => false }),
+        "false" => .Ok(match val { .Bool { val: b } => !b, _ => false }),
+        "integer" => .Ok(val is .Int { .. }),
+        "number" => .Ok(val is .Int { .. } || val is .Float { .. }),
+        "equalto" | "eq" | "==" => {
+            let target: JinjaValue = if !args.is_empty() { jinja_val_clone(args[0]) } else { .None }
+            .Ok(jinja_val_eq(val, target))
+        },
+        "ne" | "!=" => {
+            let target: JinjaValue = if !args.is_empty() { jinja_val_clone(args[0]) } else { .None }
+            .Ok(!jinja_val_eq(val, target))
+        },
+        "in" => {
+            if args.is_empty() { return .Ok(false) }
+            .Ok(eval_in_op(val, args[0]))
+        },
+        "sameas" => {
+            let target: JinjaValue = if !args.is_empty() { jinja_val_clone(args[0]) } else { .None }
+            .Ok(match (val, target) {
+                (.None, .None) => true,
+                (.Bool { val: a }, .Bool { val: b }) => a == b,
+                _ => jinja_val_eq(val, target),
+            })
+        },
+        _ => .Err(.UnsupportedConstruct { msg: "unsupported Jinja test '${test_name}'" }),
+    }
+}
+
+priv fn eval_in_op(needle: JinjaValue, haystack: JinjaValue) -> bool {
+    match haystack {
+        .Str { val: hs } => {
+            let ns = match needle {
+                .Str { val } => val,
+                _ => jinja_val_to_display(needle),
+            }
+            hs.contains(ns)
+        },
+        .List { items } => {
+            for it in items {
+                if jinja_val_eq(needle, it) { return true }
+            }
+            false
+        },
+        .Dict { entries } => {
+            let nk = match needle {
+                .Str { val } => val,
+                _ => jinja_val_to_display(needle),
+            }
+            for kv in entries {
+                if kv.0 == nk { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn get_attr_or_key(env: JinjaEnv, obj: JinjaValue, key: str) -> JinjaValue {
+    match obj {
+        .Dict { entries } => {
+            for kv in entries {
+                if kv.0 == key { return jinja_val_clone(kv.1) }
+            }
+            .Undefined
+        },
+        .Namespace { id } => env.ns_get(id, key),
+        _ => .Undefined,
+    }
+}
+
+priv fn str_strip_chars(s: str, chars: str, left: bool, right: bool) -> str {
+    let raw: [u8] = s
+    let n = raw.len()
+    let lo: u64 = 0u64
+    let hi = n
+    if chars.is_empty() {
+        if left {
+            while lo < hi && (raw[lo] == 32u8 || raw[lo] == 9u8 || raw[lo] == 10u8 || raw[lo] == 13u8) { lo += 1u64 }
+        }
+        if right {
+            while hi > lo && (raw[hi - 1u64] == 32u8 || raw[hi - 1u64] == 9u8 || raw[hi - 1u64] == 10u8 || raw[hi - 1u64] == 13u8) { hi -= 1u64 }
+        }
+    } else {
+        let cb: [u8] = chars
+        if left {
+            while lo < hi {
+                let b = raw[lo]
+                let found = for c in cb { if c == b { break true } } else { false }
+                if found { lo += 1u64 } else { break }
+            }
+        }
+        if right {
+            while hi > lo {
+                let b = raw[hi - 1u64]
+                let found = for c in cb { if c == b { break true } } else { false }
+                if found { hi -= 1u64 } else { break }
+            }
+        }
+    }
+    s[lo..hi].clone()
+}
+
+priv fn to_ascii_upper_str(s: str) -> str {
+    let raw: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for b in raw {
+        if b >= 97u8 && b <= 122u8 {
+            out.push(b - 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn slice_bounds_python(len_i: i64, start_opt: Option<i64>, stop_opt: Option<i64>, step: i64) -> (i64, i64) {
+    if step > 0i64 {
+        let s = match start_opt {
+            .Some(v) => {
+                let adj = if v < 0i64 { len_i + v } else { v }
+                if adj < 0i64 { 0i64 } else if adj > len_i { len_i } else { adj }
+            },
+            .None => 0i64,
+        }
+        let e = match stop_opt {
+            .Some(v) => {
+                let adj = if v < 0i64 { len_i + v } else { v }
+                if adj < 0i64 { 0i64 } else if adj > len_i { len_i } else { adj }
+            },
+            .None => len_i,
+        }
+        (s, e)
+    } else {
+        let s = match start_opt {
+            .Some(v) => {
+                let adj = if v < 0i64 { len_i + v } else { v }
+                if adj < -1i64 { -1i64 } else if adj >= len_i { len_i - 1i64 } else { adj }
+            },
+            .None => len_i - 1i64,
+        }
+        let e = match stop_opt {
+            .Some(v) => {
+                let adj = if v < 0i64 { len_i + v } else { v }
+                if adj < -1i64 { -1i64 } else if adj >= len_i { len_i - 1i64 } else { adj }
+            },
+            .None => -1i64,
+        }
+        (s, e)
+    }
+}
+
+priv fn eval_filter(
+    env: JinjaEnv,
+    val: JinjaValue,
+    name: str,
+    pos_args: [JinjaValue],
+    kw_args: [(str, JinjaValue)],
+) -> Result<JinjaValue, JinjaEvalError> {
+    match name {
+        "tojson" => {
+            let indent_step: u32 = 0u32
+            if !pos_args.is_empty() {
+                if pos_args[0] is .Int { val: iv } {
+                    if iv > 0i64 && iv <= 16i64 { indent_step = iv.to_u32() }
+                }
+            }
+            for kv in kw_args {
+                if kv.0 == "indent" {
+                    if kv.1 is .Int { val: iv } {
+                        if iv > 0i64 && iv <= 16i64 { indent_step = iv.to_u32() }
+                    }
+                }
+            }
+            .Ok(.Str { val: jinja_val_to_json(val, indent_step, true) })
+        },
+        "trim" => {
+            let chars = if !pos_args.is_empty() { jinja_val_to_display(pos_args[0]) } else { "" }
+            let s = jinja_val_to_display(val)
+            .Ok(.Str { val: str_strip_chars(s, chars, true, true) })
+        },
+        "length" | "count" => {
+            let n: i64 = match val {
+                .Str { val: s } => {
+                    let c: i64 = 0i64
+                    for _ in s.chars() { c += 1i64 }
+                    c
+                },
+                .List { items } => items.len().to_i64(),
+                .Dict { entries } => entries.len().to_i64(),
+                _ => 0i64,
+            }
+            .Ok(.Int { val: n })
+        },
+        "string" => .Ok(.Str { val: jinja_val_to_display(val) }),
+        "int" => {
+            let n: i64 = match val {
+                .Int { val: iv } => iv,
+                .Float { val: fv } => fv.to_i64(),
+                .Bool { val: bv } => if bv { 1i64 } else { 0i64 },
+                .Str { val: sv } => std.num.parse_i64(sv.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 },
+                _ => 0i64,
+            }
+            .Ok(.Int { val: n })
+        },
+        "float" => {
+            let f: f64 = match val {
+                .Float { val: fv } => fv,
+                .Int { val: iv } => iv.to_f64(),
+                .Bool { val: bv } => if bv { 1.0 } else { 0.0 },
+                .Str { val: sv } => std.num.parse_f64(sv.trim()) catch { std.Malformed { .. } => 0.0 },
+                _ => 0.0,
+            }
+            .Ok(.Float { val: f })
+        },
+        "bool" => .Ok(.Bool { val: jinja_val_is_truthy(val) }),
+        "lower" => .Ok(.Str { val: std.text.ascii_lower_str(jinja_val_to_display(val)) }),
+        "upper" => .Ok(.Str { val: to_ascii_upper_str(jinja_val_to_display(val)) }),
+        "replace" => {
+            if pos_args.len() < 2u64 {
+                return .Err(.RuntimeError { msg: "replace filter expects 2 arguments" })
+            }
+            let s = jinja_val_to_display(val)
+            let old_s = jinja_val_to_display(pos_args[0])
+            let new_s = jinja_val_to_display(pos_args[1])
+            .Ok(.Str { val: s.replace(old_s, new_s) })
+        },
+        "join" => {
+            let sep = if !pos_args.is_empty() { jinja_val_to_display(pos_args[0]) } else { "" }
+            match val {
+                .List { items } => {
+                    let out = ""
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        if i > 0u64 { out.push(sep) }
+                        out.push(jinja_val_to_display(items[i]))
+                        i += 1u64
+                    }
+                    .Ok(.Str { val: out })
+                },
+                _ => .Ok(.Str { val: jinja_val_to_display(val) }),
+            }
+        },
+        "list" => {
+            match val {
+                .List { .. } => .Ok(jinja_val_clone(val)),
+                .Dict { entries } => {
+                    let ks: Vec<JinjaValue> = Vec.with_capacity(entries.len())
+                    for kv in entries { ks.push(.Str { val: kv.0.clone() }) }
+                    .Ok(.List { items: ks })
+                },
+                .Str { val: s } => {
+                    let cs: Vec<JinjaValue> = []
+                    for ch in s.chars() {
+                        let tmp = ""
+                        let u: u32 = ch
+                        std.text.push_scalar(mut tmp, u)
+                        cs.push(.Str { val: tmp })
+                    }
+                    .Ok(.List { items: cs })
+                },
+                _ => .Ok(.List { items: [] }),
+            }
+        },
+        "items" => {
+            match val {
+                .Dict { entries } => {
+                    let pairs: Vec<JinjaValue> = Vec.with_capacity(entries.len())
+                    for kv in entries {
+                        pairs.push(.List { items: [.Str { val: kv.0.clone() }, jinja_val_clone(kv.1)] })
+                    }
+                    .Ok(.List { items: pairs })
+                },
+                _ => .Ok(.List { items: [] }),
+            }
+        },
+        "first" => {
+            match val {
+                .List { items } if !items.is_empty() => .Ok(jinja_val_clone(items[0])),
+                _ => .Ok(.Undefined),
+            }
+        },
+        "last" => {
+            match val {
+                .List { items } if !items.is_empty() => .Ok(jinja_val_clone(items[items.len() - 1u64])),
+                _ => .Ok(.Undefined),
+            }
+        },
+        "reverse" => {
+            match val {
+                .List { items } => {
+                    let out: Vec<JinjaValue> = Vec.with_capacity(items.len())
+                    let i = items.len()
+                    while i > 0u64 {
+                        i -= 1u64
+                        out.push(jinja_val_clone(items[i]))
+                    }
+                    .Ok(.List { items: out })
+                },
+                _ => .Ok(jinja_val_clone(val)),
+            }
+        },
+        "default" | "d" => {
+            let def_val: JinjaValue = if !pos_args.is_empty() { jinja_val_clone(pos_args[0]) } else { .Str { val: "" } }
+            let bool_mode = if pos_args.len() >= 2u64 { jinja_val_is_truthy(pos_args[1]) } else { false }
+            for kv in kw_args {
+                if kv.0 == "boolean" { bool_mode = jinja_val_is_truthy(kv.1) }
+            }
+            if val is .Undefined || (bool_mode && !jinja_val_is_truthy(val)) {
+                .Ok(def_val)
+            } else {
+                .Ok(jinja_val_clone(val))
+            }
+        },
+        "selectattr" | "rejectattr" => {
+            let is_reject = name == "rejectattr"
+            if pos_args.is_empty() {
+                return .Err(.RuntimeError { msg: "${name} requires an attribute name" })
+            }
+            let attr = jinja_val_to_display(pos_args[0])
+            let has_test = pos_args.len() >= 2u64
+            let test_name = if has_test { jinja_val_to_display(pos_args[1]) } else { "" }
+            let test_args: Vec<JinjaValue> = []
+            if pos_args.len() >= 3u64 {
+                let ai: u64 = 2u64
+                while ai < pos_args.len() {
+                    test_args.push(jinja_val_clone(pos_args[ai]))
+                    ai += 1u64
+                }
+            }
+            let kept: Vec<JinjaValue> = []
+            if val is .List { items: xs } {
+                for it in xs {
+                    let av = get_attr_or_key(env, it, attr)
+                    let matched = if has_test {
+                        eval_test(av, test_name, test_args)?
+                    } else {
+                        jinja_val_is_truthy(av)
+                    }
+                    if (matched && !is_reject) || (!matched && is_reject) {
+                        kept.push(jinja_val_clone(it))
+                    }
+                }
+            }
+            .Ok(.List { items: kept })
+        },
+        "select" | "reject" => {
+            let is_reject = name == "reject"
+            let has_test = !pos_args.is_empty()
+            let test_name = if has_test { jinja_val_to_display(pos_args[0]) } else { "" }
+            let test_args: Vec<JinjaValue> = []
+            let ai: u64 = 1u64
+            while ai < pos_args.len() {
+                test_args.push(jinja_val_clone(pos_args[ai]))
+                ai += 1u64
+            }
+            let kept: Vec<JinjaValue> = []
+            if val is .List { items: xs } {
+                for it in xs {
+                    let matched = if has_test {
+                        eval_test(it, test_name, test_args)?
+                    } else {
+                        jinja_val_is_truthy(it)
+                    }
+                    if (matched && !is_reject) || (!matched && is_reject) {
+                        kept.push(jinja_val_clone(it))
+                    }
+                }
+            }
+            .Ok(.List { items: kept })
+        },
+        "map" => {
+            let attr_opt: Option<str> = .None
+            for kv in kw_args {
+                if kv.0 == "attribute" {
+                    attr_opt = .Some(jinja_val_to_display(kv.1))
+                }
+            }
+            let mapped: Vec<JinjaValue> = []
+            if val is .List { items: xs } {
+                if attr_opt is .Some(attr) {
+                    for it in xs {
+                        mapped.push(get_attr_or_key(env, it, attr))
+                    }
+                    return .Ok(.List { items: mapped })
+                }
+                if !pos_args.is_empty() {
+                    let fname = jinja_val_to_display(pos_args[0])
+                    for it in xs {
+                        mapped.push(eval_filter(env, it, fname, [], [])?)
+                    }
+                    return .Ok(.List { items: mapped })
+                }
+                return .Ok(jinja_val_clone(val))
+            }
+            .Ok(.List { items: [] })
+        },
+        _ => .Err(.UnsupportedConstruct { msg: "unsupported Jinja filter '| ${name}'" }),
+    }
+}
+
+priv fn eval_method_call(
+    obj: JinjaValue,
+    method: str,
+    pos_args: [JinjaValue],
+    _kw_args: [(str, JinjaValue)],
+) -> Result<JinjaValue, JinjaEvalError> {
+    match obj {
+        .Dict { entries } => {
+            if method == "get" {
+                let key = if !pos_args.is_empty() { jinja_val_to_display(pos_args[0]) } else { "" }
+                let def_val: JinjaValue = if pos_args.len() >= 2u64 { jinja_val_clone(pos_args[1]) } else { .None }
+                for kv in entries {
+                    if kv.0 == key { return .Ok(jinja_val_clone(kv.1)) }
+                }
+                return .Ok(def_val)
+            }
+            if method == "items" {
+                let out: Vec<JinjaValue> = Vec.with_capacity(entries.len())
+                for kv in entries {
+                    out.push(.List { items: [.Str { val: kv.0.clone() }, jinja_val_clone(kv.1)] })
+                }
+                return .Ok(.List { items: out })
+            }
+            if method == "keys" {
+                let out: Vec<JinjaValue> = Vec.with_capacity(entries.len())
+                for kv in entries { out.push(.Str { val: kv.0.clone() }) }
+                return .Ok(.List { items: out })
+            }
+            if method == "values" {
+                let out: Vec<JinjaValue> = Vec.with_capacity(entries.len())
+                for kv in entries { out.push(jinja_val_clone(kv.1)) }
+                return .Ok(.List { items: out })
+            }
+            if method == "copy" {
+                return .Ok(jinja_val_clone(obj))
+            }
+            .Err(.UnsupportedConstruct { msg: "unsupported dict method '.${method}()'" })
+        },
+        .Str { val: s } => {
+            if method == "startswith" {
+                if pos_args.is_empty() { return .Ok(.Bool { val: false }) }
+                match pos_args[0] {
+                    .Str { val: pfx } => { return .Ok(.Bool { val: s.starts_with(pfx) }) },
+                    .List { items } => {
+                        for it in items {
+                            if it is .Str { val: pfx } {
+                                if s.starts_with(pfx) { return .Ok(.Bool { val: true }) }
+                            }
+                        }
+                        return .Ok(.Bool { val: false })
+                    },
+                    _ => { return .Ok(.Bool { val: false }) },
+                }
+            }
+            if method == "endswith" {
+                if pos_args.is_empty() { return .Ok(.Bool { val: false }) }
+                match pos_args[0] {
+                    .Str { val: sfx } => { return .Ok(.Bool { val: s.ends_with(sfx) }) },
+                    .List { items } => {
+                        for it in items {
+                            if it is .Str { val: sfx } {
+                                if s.ends_with(sfx) { return .Ok(.Bool { val: true }) }
+                            }
+                        }
+                        return .Ok(.Bool { val: false })
+                    },
+                    _ => { return .Ok(.Bool { val: false }) },
+                }
+            }
+            if method == "strip" {
+                let chars = if !pos_args.is_empty() { jinja_val_to_display(pos_args[0]) } else { "" }
+                return .Ok(.Str { val: str_strip_chars(s, chars, true, true) })
+            }
+            if method == "lstrip" {
+                let chars = if !pos_args.is_empty() { jinja_val_to_display(pos_args[0]) } else { "" }
+                return .Ok(.Str { val: str_strip_chars(s, chars, true, false) })
+            }
+            if method == "rstrip" {
+                let chars = if !pos_args.is_empty() { jinja_val_to_display(pos_args[0]) } else { "" }
+                return .Ok(.Str { val: str_strip_chars(s, chars, false, true) })
+            }
+            if method == "lower" { return .Ok(.Str { val: std.text.ascii_lower_str(s) }) }
+            if method == "upper" { return .Ok(.Str { val: to_ascii_upper_str(s) }) }
+            if method == "replace" {
+                if pos_args.len() < 2u64 { return .Err(.RuntimeError { msg: "str.replace expects 2 arguments" }) }
+                return .Ok(.Str { val: s.replace(jinja_val_to_display(pos_args[0]), jinja_val_to_display(pos_args[1])) })
+            }
+            if method == "split" {
+                let out: Vec<JinjaValue> = []
+                if pos_args.is_empty() || pos_args[0] is .None {
+                    let cur = ""
+                    let raw: [u8] = s
+                    let i: u64 = 0u64
+                    while i < raw.len() {
+                        let b = raw[i]
+                        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                            if !cur.is_empty() {
+                                out.push(.Str { val: cur })
+                                cur = ""
+                            }
+                            i += 1u64
+                        } else {
+                            let st = i
+                            while i < raw.len() && raw[i] != 32u8 && raw[i] != 9u8 && raw[i] != 10u8 && raw[i] != 13u8 { i += 1u64 }
+                            cur.push(s[st..i])
+                        }
+                    }
+                    if !cur.is_empty() { out.push(.Str { val: cur }) }
+                    return .Ok(.List { items: out })
+                }
+                let sep = jinja_val_to_display(pos_args[0])
+                if sep.is_empty() { return .Ok(.List { items: [.Str { val: s.clone() }] }) }
+                for part in s.split(sep) {
+                    out.push(.Str { val: part.clone() })
+                }
+                return .Ok(.List { items: out })
+            }
+            if method == "join" {
+                if pos_args.is_empty() { return .Ok(.Str { val: "" }) }
+                match pos_args[0] {
+                    .List { items } => {
+                        let out = ""
+                        let i: u64 = 0u64
+                        while i < items.len() {
+                            if i > 0u64 { out.push(s) }
+                            out.push(jinja_val_to_display(items[i]))
+                            i += 1u64
+                        }
+                        return .Ok(.Str { val: out })
+                    },
+                    _ => { return .Ok(.Str { val: jinja_val_to_display(pos_args[0]) }) },
+                }
+            }
+            if method == "splitlines" {
+                let out: Vec<JinjaValue> = []
+                for ln in s.lines() { out.push(.Str { val: ln.clone() }) }
+                return .Ok(.List { items: out })
+            }
+            .Err(.UnsupportedConstruct { msg: "unsupported str method '.${method}()'" })
+        },
+        .List { .. } => {
+            if method == "copy" {
+                return .Ok(jinja_val_clone(obj))
+            }
+            .Err(.UnsupportedConstruct { msg: "unsupported list method '.${method}()'" })
+        },
+        _ => .Err(.UnsupportedConstruct { msg: "cannot call method '.${method}()' on value" }),
+    }
+}
+
+priv fn eval_expr(
+    prog: JProgram,
+    expr_id: u32,
+    mut env: JinjaEnv,
+    depth: u32,
+) -> Result<JinjaValue, JinjaEvalError> {
+    if depth > 64u32 {
+        return .Err(.ResourceLimit { msg: "expression evaluation depth exceeded" })
+    }
+    env.steps += 1u64
+    if env.steps > JINJA_MAX_STEPS {
+        return .Err(.ResourceLimit { msg: "template execution step limit exceeded" })
+    }
+    if expr_id.to_u64() >= prog.exprs.len() {
+        return .Err(.RuntimeError { msg: "invalid expression node" })
+    }
+    match prog.exprs[expr_id.to_u64()] {
+        .LitNone => .Ok(.None),
+        .LitBool { val } => .Ok(.Bool { val: val }),
+        .LitInt { val } => .Ok(.Int { val: val }),
+        .LitFloat { val } => .Ok(.Float { val: val }),
+        .LitStr { val } => .Ok(.Str { val: val.clone() }),
+        .Var { name } => .Ok(env.get_var(name)),
+        .ListLit { elems } => {
+            let items: Vec<JinjaValue> = Vec.with_capacity(elems.len())
+            for eid in elems {
+                items.push(eval_expr(prog, eid, mut env, depth + 1u32)?)
+            }
+            .Ok(.List { items: items })
+        },
+        .DictLit { pairs } => {
+            let entries: Vec<(str, JinjaValue)> = Vec.with_capacity(pairs.len())
+            for pr in pairs {
+                let kv = eval_expr(prog, pr.0, mut env, depth + 1u32)?
+                let vv = eval_expr(prog, pr.1, mut env, depth + 1u32)?
+                entries.push((jinja_val_to_display(kv), vv))
+            }
+            .Ok(.Dict { entries: entries })
+        },
+        .UnaryNot { expr } => {
+            let v = eval_expr(prog, expr, mut env, depth + 1u32)?
+            .Ok(.Bool { val: !jinja_val_is_truthy(v) })
+        },
+        .UnaryNeg { expr } => {
+            let v = eval_expr(prog, expr, mut env, depth + 1u32)?
+            match v {
+                .Int { val } => .Ok(.Int { val: -val }),
+                .Float { val } => .Ok(.Float { val: -val }),
+                _ => .Err(.RuntimeError { msg: "unary minus expects numeric operand" }),
+            }
+        },
+        .Ternary { cond, then_expr, else_expr } => {
+            let cv = eval_expr(prog, cond, mut env, depth + 1u32)?
+            if jinja_val_is_truthy(cv) {
+                eval_expr(prog, then_expr, mut env, depth + 1u32)
+            } else {
+                eval_expr(prog, else_expr, mut env, depth + 1u32)
+            }
+        },
+        .Bin { op, lhs, rhs } => {
+            if op == .Or {
+                let lv = eval_expr(prog, lhs, mut env, depth + 1u32)?
+                if jinja_val_is_truthy(lv) { return .Ok(lv) }
+                return eval_expr(prog, rhs, mut env, depth + 1u32)
+            }
+            if op == .And {
+                let lv = eval_expr(prog, lhs, mut env, depth + 1u32)?
+                if !jinja_val_is_truthy(lv) { return .Ok(lv) }
+                return eval_expr(prog, rhs, mut env, depth + 1u32)
+            }
+            let lv = eval_expr(prog, lhs, mut env, depth + 1u32)?
+            let rv = eval_expr(prog, rhs, mut env, depth + 1u32)?
+            match op {
+                .Eq => .Ok(.Bool { val: jinja_val_eq(lv, rv) }),
+                .Ne => .Ok(.Bool { val: !jinja_val_eq(lv, rv) }),
+                .Lt => .Ok(.Bool { val: (jinja_val_cmp(lv, rv) ?? 0i32) < 0i32 }),
+                .Le => .Ok(.Bool { val: (jinja_val_cmp(lv, rv) ?? 1i32) <= 0i32 }),
+                .Gt => .Ok(.Bool { val: (jinja_val_cmp(lv, rv) ?? 0i32) > 0i32 }),
+                .Ge => .Ok(.Bool { val: (jinja_val_cmp(lv, rv) ?? -1i32) >= 0i32 }),
+                .In => .Ok(.Bool { val: eval_in_op(lv, rv) }),
+                .NotIn => .Ok(.Bool { val: !eval_in_op(lv, rv) }),
+                .Concat => {
+                    let s = jinja_val_to_display(lv)
+                    s.push(jinja_val_to_display(rv))
+                    .Ok(.Str { val: s })
+                },
+                .Add => {
+                    match (lv, rv) {
+                        (.Int { val: a }, .Int { val: b }) => .Ok(.Int { val: a + b }),
+                        (.Float { val: a }, .Float { val: b }) => .Ok(.Float { val: a + b }),
+                        (.Int { val: a }, .Float { val: b }) => .Ok(.Float { val: a.to_f64() + b }),
+                        (.Float { val: a }, .Int { val: b }) => .Ok(.Float { val: a + b.to_f64() }),
+                        (.Str { val: a }, .Str { val: b }) => {
+                            let s = a.clone()
+                            s.push(b)
+                            .Ok(.Str { val: s })
+                        },
+                        (.List { items: a }, .List { items: b }) => {
+                            let out: Vec<JinjaValue> = Vec.with_capacity(a.len() + b.len())
+                            for x in a { out.push(jinja_val_clone(x)) }
+                            for y in b { out.push(jinja_val_clone(y)) }
+                            .Ok(.List { items: out })
+                        },
+                        _ => {
+                            let s = jinja_val_to_display(lv)
+                            s.push(jinja_val_to_display(rv))
+                            .Ok(.Str { val: s })
+                        },
+                    }
+                },
+                .Sub => {
+                    match (lv, rv) {
+                        (.Int { val: a }, .Int { val: b }) => .Ok(.Int { val: a - b }),
+                        _ => {
+                            let fa = jinja_val_as_num_f64(lv) ?? 0.0
+                            let fb = jinja_val_as_num_f64(rv) ?? 0.0
+                            .Ok(.Float { val: fa - fb })
+                        },
+                    }
+                },
+                .Mul => {
+                    match (lv, rv) {
+                        (.Int { val: a }, .Int { val: b }) => .Ok(.Int { val: a * b }),
+                        (.Str { val: s }, .Int { val: n }) => {
+                            let out = ""
+                            let c: i64 = 0i64
+                            while c < n && out.len() < 65536u64 {
+                                out.push(s)
+                                c += 1i64
+                            }
+                            .Ok(.Str { val: out })
+                        },
+                        _ => {
+                            let fa = jinja_val_as_num_f64(lv) ?? 0.0
+                            let fb = jinja_val_as_num_f64(rv) ?? 0.0
+                            .Ok(.Float { val: fa * fb })
+                        },
+                    }
+                },
+                .Div => {
+                    let fa = jinja_val_as_num_f64(lv) ?? 0.0
+                    let fb = jinja_val_as_num_f64(rv) ?? 0.0
+                    if fb == 0.0 { return .Err(.RuntimeError { msg: "division by zero" }) }
+                    .Ok(.Float { val: fa / fb })
+                },
+                .FloorDiv => {
+                    match (lv, rv) {
+                        (.Int { val: a }, .Int { val: b }) => {
+                            if b == 0i64 { return .Err(.RuntimeError { msg: "integer division by zero" }) }
+                            .Ok(.Int { val: a / b })
+                        },
+                        _ => {
+                            let fa = jinja_val_as_num_f64(lv) ?? 0.0
+                            let fb = jinja_val_as_num_f64(rv) ?? 0.0
+                            if fb == 0.0 { return .Err(.RuntimeError { msg: "division by zero" }) }
+                            .Ok(.Int { val: (fa / fb).to_i64() })
+                        },
+                    }
+                },
+                .Mod => {
+                    match (lv, rv) {
+                        (.Int { val: a }, .Int { val: b }) => {
+                            if b == 0i64 { return .Err(.RuntimeError { msg: "modulo by zero" }) }
+                            .Ok(.Int { val: a % b })
+                        },
+                        _ => .Err(.RuntimeError { msg: "modulo expects integer operands" }),
+                    }
+                },
+                _ => .Ok(.None),
+            }
+        },
+        .Test { expr, test_name, negated, args } => {
+            let v = eval_expr(prog, expr, mut env, depth + 1u32)?
+            let targs: Vec<JinjaValue> = Vec.with_capacity(args.len())
+            for aid in args {
+                targs.push(eval_expr(prog, aid, mut env, depth + 1u32)?)
+            }
+            let res = eval_test(v, test_name, targs)?
+            .Ok(.Bool { val: if negated { !res } else { res } })
+        },
+        .Attr { obj, name } => {
+            let ov = eval_expr(prog, obj, mut env, depth + 1u32)?
+            .Ok(get_attr_or_key(env, ov, name))
+        },
+        .Index { obj, idx } => {
+            let ov = eval_expr(prog, obj, mut env, depth + 1u32)?
+            let iv = eval_expr(prog, idx, mut env, depth + 1u32)?
+            match ov {
+                .List { items } => {
+                    let n = items.len().to_i64()
+                    let raw_i = match iv { .Int { val } => val, _ => { return .Ok(.Undefined) } }
+                    let eff = if raw_i < 0i64 { n + raw_i } else { raw_i }
+                    if eff < 0i64 || eff >= n { return .Ok(.Undefined) }
+                    .Ok(jinja_val_clone(items[eff.to_u64()]))
+                },
+                .Str { val: s } => {
+                    let cs: Vec<str> = []
+                    for ch in s.chars() {
+                        let tmp = ""
+                        let u: u32 = ch
+                        std.text.push_scalar(mut tmp, u)
+                        cs.push(tmp)
+                    }
+                    let n = cs.len().to_i64()
+                    let raw_i = match iv { .Int { val } => val, _ => { return .Ok(.Undefined) } }
+                    let eff = if raw_i < 0i64 { n + raw_i } else { raw_i }
+                    if eff < 0i64 || eff >= n { return .Ok(.Undefined) }
+                    .Ok(.Str { val: cs[eff.to_u64()].clone() })
+                },
+                .Dict { .. } | .Namespace { .. } => {
+                    .Ok(get_attr_or_key(env, ov, jinja_val_to_display(iv)))
+                },
+                _ => .Ok(.Undefined),
+            }
+        },
+        .Slice { obj, start, stop, step } => {
+            let ov = eval_expr(prog, obj, mut env, depth + 1u32)?
+            let start_opt: Option<i64> = if start != NO_EXPR {
+                match eval_expr(prog, start, mut env, depth + 1u32)? {
+                    .Int { val } => .Some(val),
+                    _ => .None,
+                }
+            } else { .None }
+            let stop_opt: Option<i64> = if stop != NO_EXPR {
+                match eval_expr(prog, stop, mut env, depth + 1u32)? {
+                    .Int { val } => .Some(val),
+                    _ => .None,
+                }
+            } else { .None }
+            let step_v: i64 = if step != NO_EXPR {
+                match eval_expr(prog, step, mut env, depth + 1u32)? {
+                    .Int { val } => val,
+                    _ => 1i64,
+                }
+            } else { 1i64 }
+            if step_v == 0i64 {
+                return .Err(.RuntimeError { msg: "slice step cannot be zero" })
+            }
+            match ov {
+                .List { items } => {
+                    let n = items.len().to_i64()
+                    let (s, e) = slice_bounds_python(n, start_opt, stop_opt, step_v)
+                    let out: Vec<JinjaValue> = []
+                    let cur = s
+                    if step_v > 0i64 {
+                        while cur < e {
+                            out.push(jinja_val_clone(items[cur.to_u64()]))
+                            cur += step_v
+                        }
+                    } else {
+                        while cur > e {
+                            out.push(jinja_val_clone(items[cur.to_u64()]))
+                            cur += step_v
+                        }
+                    }
+                    .Ok(.List { items: out })
+                },
+                .Str { val: sv } => {
+                    let cs: Vec<str> = []
+                    for ch in sv.chars() {
+                        let tmp = ""
+                        let u: u32 = ch
+                        std.text.push_scalar(mut tmp, u)
+                        cs.push(tmp)
+                    }
+                    let n = cs.len().to_i64()
+                    let (s, e) = slice_bounds_python(n, start_opt, stop_opt, step_v)
+                    let out = ""
+                    let cur = s
+                    if step_v > 0i64 {
+                        while cur < e {
+                            out.push(cs[cur.to_u64()])
+                            cur += step_v
+                        }
+                    } else {
+                        while cur > e {
+                            out.push(cs[cur.to_u64()])
+                            cur += step_v
+                        }
+                    }
+                    .Ok(.Str { val: out })
+                },
+                _ => .Ok(.List { items: [] }),
+            }
+        },
+        .MethodCall { obj, method, pos_args, kw_args } => {
+            let ov = eval_expr(prog, obj, mut env, depth + 1u32)?
+            let pa: Vec<JinjaValue> = Vec.with_capacity(pos_args.len())
+            for eid in pos_args { pa.push(eval_expr(prog, eid, mut env, depth + 1u32)?) }
+            let ka: Vec<(str, JinjaValue)> = Vec.with_capacity(kw_args.len())
+            for kv in kw_args { ka.push((kv.0.clone(), eval_expr(prog, kv.1, mut env, depth + 1u32)?)) }
+            eval_method_call(ov, method, pa, ka)
+        },
+        .Call { callee, pos_args, kw_args } => {
+            let fn_name = match prog.exprs[callee.to_u64()] {
+                .Var { name } => name.clone(),
+                _ => { return .Err(.UnsupportedConstruct { msg: "dynamic callable expressions not supported" }) },
+            }
+            let pa: Vec<JinjaValue> = Vec.with_capacity(pos_args.len())
+            for eid in pos_args { pa.push(eval_expr(prog, eid, mut env, depth + 1u32)?) }
+            let ka: Vec<(str, JinjaValue)> = Vec.with_capacity(kw_args.len())
+            for kv in kw_args { ka.push((kv.0.clone(), eval_expr(prog, kv.1, mut env, depth + 1u32)?)) }
+            if fn_name == "namespace" {
+                let ns_id = env.namespaces.len()
+                let entries: Vec<(str, JinjaValue)> = []
+                if !pa.is_empty() {
+                    if pa[0] is .Dict { entries: init_e } {
+                        for kv in init_e { entries.push((kv.0.clone(), jinja_val_clone(kv.1))) }
+                    }
+                }
+                for kv in move ka {
+                    entries.push(move kv)
+                }
+                env.namespaces.push(entries)
+                return .Ok(.Namespace { id: ns_id })
+            }
+            if fn_name == "strftime_now" {
+                let fmt = if !pa.is_empty() { jinja_val_to_display(pa[0]) } else { "%Y-%m-%d" }
+                let dt = std.time.utc(std.time.Timestamp { ns: env.now_utc_ns })
+                return .Ok(.Str { val: std.time.format_civil(dt, fmt) })
+            }
+            if fn_name == "len" {
+                if pa.is_empty() { return .Ok(.Int { val: 0i64 }) }
+                return eval_filter(env, pa[0], "length", [], [])
+            }
+            if fn_name == "range" {
+                let (r_start, r_stop, r_step): (i64, i64, i64) = if pa.len() == 1u64 {
+                    (0i64, match pa[0] { .Int { val } => val, _ => 0i64 }, 1i64)
+                } else if pa.len() >= 2u64 {
+                    let s0 = match pa[0] { .Int { val } => val, _ => 0i64 }
+                    let s1 = match pa[1] { .Int { val } => val, _ => 0i64 }
+                    let st = if pa.len() >= 3u64 { match pa[2] { .Int { val } => val, _ => 1i64 } } else { 1i64 }
+                    (s0, s1, st)
+                } else {
+                    (0i64, 0i64, 1i64)
+                }
+                if r_step == 0i64 { return .Err(.RuntimeError { msg: "range() step cannot be zero" }) }
+                let out: Vec<JinjaValue> = []
+                let cur = r_start
+                let lim: u64 = 0u64
+                if r_step > 0i64 {
+                    while cur < r_stop && lim < 10000u64 {
+                        out.push(.Int { val: cur })
+                        cur += r_step
+                        lim += 1u64
+                    }
+                } else {
+                    while cur > r_stop && lim < 10000u64 {
+                        out.push(.Int { val: cur })
+                        cur += r_step
+                        lim += 1u64
+                    }
+                }
+                return .Ok(.List { items: out })
+            }
+            if fn_name == "dict" {
+                return .Ok(.Dict { entries: ka })
+            }
+            if fn_name == "raise_exception" {
+                let msg = if !pa.is_empty() { jinja_val_to_display(pa[0]) } else { "template raised exception" }
+                return .Err(.RuntimeError { msg: msg })
+            }
+            .Err(.UnsupportedConstruct { msg: "unsupported Jinja function '${fn_name}()'" })
+        },
+        .Filter { expr, name, pos_args, kw_args } => {
+            let v = eval_expr(prog, expr, mut env, depth + 1u32)?
+            let pa: Vec<JinjaValue> = Vec.with_capacity(pos_args.len())
+            for eid in pos_args { pa.push(eval_expr(prog, eid, mut env, depth + 1u32)?) }
+            let ka: Vec<(str, JinjaValue)> = Vec.with_capacity(kw_args.len())
+            for kv in kw_args { ka.push((kv.0.clone(), eval_expr(prog, kv.1, mut env, depth + 1u32)?)) }
+            eval_filter(env, v, name, pa, ka)
+        },
+    }
+}
+
+priv fn exec_stmts(
+    prog: JProgram,
+    stmt_ids: [u32],
+    mut env: JinjaEnv,
+    mut out: str,
+    depth: u32,
+) -> Result<(), JinjaEvalError> {
+    if depth > 48u32 {
+        return .Err(.ResourceLimit { msg: "statement recursion depth exceeded" })
+    }
+    for sid in stmt_ids {
+        if env.break_flag || env.continue_flag {
+            break
+        }
+        env.steps += 1u64
+        if env.steps > JINJA_MAX_STEPS {
+            return .Err(.ResourceLimit { msg: "template execution step limit exceeded" })
+        }
+        if out.len() > JINJA_MAX_OUT_BYTES {
+            return .Err(.ResourceLimit { msg: "template output exceeded size limit" })
+        }
+        match prog.stmts[sid.to_u64()] {
+            .Text { raw } => {
+                out.push(raw)
+            },
+            .Output { expr } => {
+                let v = eval_expr(prog, expr, mut env, 0u32)?
+                if !(v is .Undefined) {
+                    out.push(jinja_val_to_display(v))
+                }
+            },
+            .If { branches, else_body } => {
+                let taken = for br in branches {
+                    let cv = eval_expr(prog, br.cond, mut env, 0u32)?
+                    if jinja_val_is_truthy(cv) {
+                        exec_stmts(prog, br.body, mut env, mut out, depth + 1u32)?
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !taken && !else_body.is_empty() {
+                    exec_stmts(prog, else_body, mut env, mut out, depth + 1u32)?
+                }
+            },
+            .For { var_names, iter_expr, body, else_body } => {
+                let seq_val = eval_expr(prog, iter_expr, mut env, 0u32)?
+                let seq_items: Vec<JinjaValue> = match seq_val {
+                    .List { items } => items,
+                    .Dict { entries } => {
+                        let ks: Vec<JinjaValue> = Vec.with_capacity(entries.len())
+                        for kv in entries { ks.push(.Str { val: kv.0.clone() }) }
+                        ks
+                    },
+                    .Str { val: sv } => {
+                        let cs: Vec<JinjaValue> = []
+                        for ch in sv.chars() {
+                            let tmp = ""
+                            let u: u32 = ch
+                            std.text.push_scalar(mut tmp, u)
+                            cs.push(.Str { val: tmp })
+                        }
+                        cs
+                    },
+                    _ => [],
+                }
+                if seq_items.is_empty() {
+                    if !else_body.is_empty() {
+                        exec_stmts(prog, else_body, mut env, mut out, depth + 1u32)?
+                    }
+                } else {
+                    let total = seq_items.len()
+                    let li: u64 = 0u64
+                    while li < total {
+                        env.push_scope()
+                        let loop_entries: Vec<(str, JinjaValue)> = [
+                            ("index0", .Int { val: li.to_i64() }),
+                            ("index", .Int { val: (li + 1u64).to_i64() }),
+                            ("revindex", .Int { val: (total - li).to_i64() }),
+                            ("revindex0", .Int { val: (total - 1u64 - li).to_i64() }),
+                            ("first", .Bool { val: li == 0u64 }),
+                            ("last", .Bool { val: li + 1u64 == total }),
+                            ("length", .Int { val: total.to_i64() }),
+                        ]
+                        if li > 0u64 {
+                            loop_entries.push(("previtem", jinja_val_clone(seq_items[li - 1u64])))
+                        }
+                        if li + 1u64 < total {
+                            loop_entries.push(("nextitem", jinja_val_clone(seq_items[li + 1u64])))
+                        }
+                        env.set_var("loop", .Dict { entries: loop_entries })
+
+                        if var_names.len() == 1u64 {
+                            env.set_var(var_names[0], jinja_val_clone(seq_items[li]))
+                        } else if seq_items[li] is .List { items: tuple_items } {
+                            let vi: u64 = 0u64
+                            while vi < var_names.len() {
+                                let v_item: JinjaValue = if vi < tuple_items.len() {
+                                    jinja_val_clone(tuple_items[vi])
+                                } else {
+                                    .Undefined
+                                }
+                                env.set_var(var_names[vi], move v_item)
+                                vi += 1u64
+                            }
+                        } else {
+                            env.set_var(var_names[0], jinja_val_clone(seq_items[li]))
+                        }
+
+                        let exec_res = exec_stmts(prog, body, mut env, mut out, depth + 1u32)
+                        env.pop_scope()
+                        if exec_res is .Err(e) { return .Err(e) }
+                        if env.break_flag {
+                            env.break_flag = false
+                            break
+                        }
+                        if env.continue_flag {
+                            env.continue_flag = false
+                        }
+                        li += 1u64
+                    }
+                }
+            },
+            .SetVar { target, expr } => {
+                let v = eval_expr(prog, expr, mut env, 0u32)?
+                env.set_var(target, move v)
+            },
+            .SetAttr { target, attr, expr } => {
+                let v = eval_expr(prog, expr, mut env, 0u32)?
+                let holder = env.get_var(target)
+                match holder {
+                    .Namespace { id } => { env.ns_set(id, attr, move v) },
+                    _ => { return .Err(.RuntimeError { msg: "cannot assign attribute '${target}.${attr}' on non-namespace" }) },
+                }
+            },
+            .SetBlock { target, body } => {
+                let captured = ""
+                exec_stmts(prog, body, mut env, mut captured, depth + 1u32)?
+                env.set_var(target, .Str { val: captured })
+            },
+            .Break => { env.break_flag = true },
+            .Continue => { env.continue_flag = true },
+        }
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Public MiniJinja Template Evaluator & Chat Template Bridge
+// ============================================================================
+
+/// Default deterministic UTC timestamp (`2027-01-01T00:00:00Z`) for pure effect-free rendering.
+pub const DEFAULT_JINJA_NOW_UTC_NS: i64 = 1798761600_000_000_000i64
+
+/// Render an arbitrary MiniJinja-subset template with the provided root variable bindings
+/// and deterministic UTC timestamp (`strftime_now(fmt)`).
+pub fn render_jinja_template(
+    template_src: str,
+    move root_vars: Vec<(str, JinjaValue)>,
+    now_utc_ns: i64,
+) -> Result<str, JinjaEvalError> {
+    let chunks = lex_template_chunks(template_src)?
+    let prog = JProgram { exprs: [], stmts: [], root_stmts: [] }
+    let idx: u64 = 0u64
+    let (roots, term_kw, _) = parse_stmt_block(chunks, mut idx, [], mut prog, 0u32)?
+    if !term_kw.is_empty() {
+        return .Err(.SyntaxError { msg: "unexpected closing tag '{% ${term_kw} %}'" })
+    }
+    prog.root_stmts = roots
+    let eff_ns = if now_utc_ns == 0i64 { DEFAULT_JINJA_NOW_UTC_NS } else { now_utc_ns }
+    let env = JinjaEnv.new(move root_vars, eff_ns)
+    let out = ""
+    exec_stmts(prog, prog.root_stmts, mut env, mut out, 0u32)?
+    .Ok(out)
+}
+
+priv fn chat_message_to_jinja(msg: ChatMessage) -> JinjaValue {
+    let entries: Vec<(str, JinjaValue)> = []
+    entries.push(("role", .Str { val: msg.role.clone() }))
+    if !msg.parts.is_empty() && msg.media_count > 0u32 {
+        let p_items: Vec<JinjaValue> = []
+        for pt in msg.parts {
+            match pt {
+                .Text { text } => {
+                    p_items.push(.Dict { entries: [("type", .Str { val: "text" }), ("text", .Str { val: text.clone() })] })
+                },
+                .Image { url, .. } => {
+                    p_items.push(.Dict { entries: [("type", .Str { val: "image" }), ("url", .Str { val: url.clone() })] })
+                },
+                .Audio { url } => {
+                    p_items.push(.Dict { entries: [("type", .Str { val: "audio" }), ("url", .Str { val: url.clone() })] })
+                },
+                .Video { url } => {
+                    p_items.push(.Dict { entries: [("type", .Str { val: "video" }), ("url", .Str { val: url.clone() })] })
+                },
+            }
+        }
+        entries.push(("content", .List { items: p_items }))
+    } else {
+        entries.push(("content", .Str { val: msg.content.clone() }))
+    }
+    if !msg.reasoning_content.is_empty() {
+        entries.push(("reasoning_content", .Str { val: msg.reasoning_content.clone() }))
+    }
+    if !msg.name.is_empty() {
+        entries.push(("name", .Str { val: msg.name.clone() }))
+    }
+    if !msg.tool_call_id.is_empty() {
+        entries.push(("tool_call_id", .Str { val: msg.tool_call_id.clone() }))
+    }
+    if !msg.tool_calls.is_empty() {
+        let tc_items: Vec<JinjaValue> = []
+        for tc in msg.tool_calls {
+            let parsed_args = jinja_value_from_json_str(tc.arguments_json)
+            let fn_dict: JinjaValue = .Dict {
+                entries: [
+                    ("name", .Str { val: tc.name.clone() }),
+                    ("arguments", parsed_args),
+                ],
+            }
+            let tc_entries: Vec<(str, JinjaValue)> = []
+            if !tc.id.is_empty() {
+                tc_entries.push(("id", .Str { val: tc.id.clone() }))
+            }
+            tc_entries.push(("type", .Str { val: "function" }))
+            tc_entries.push(("function", fn_dict))
+            tc_items.push(.Dict { entries: tc_entries })
+        }
+        entries.push(("tool_calls", .List { items: tc_items }))
+    }
+    .Dict { entries: entries }
+}
+
+priv fn effort_to_jinja_str(effort: ReasoningEffort) -> str {
+    match effort {
+        .None => "none",
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+        .XHigh => "xhigh",
+    }
+}
+
+/// Reserved `chat_template_kwargs` keys that clients MUST NOT override via HTTP requests.
+pub fn is_reserved_chat_template_kwarg(key: str) -> bool {
+    let k = key.trim()
+    k == "messages"
+        || k == "tools"
+        || k == "add_generation_prompt"
+        || k == "bos_token"
+        || k == "eos_token"
+}
+
+/// Render a HuggingFace `chat_template` / `chat_template.jinja` string with `messages`, `tools`,
+/// `ChatRenderOptions`, `bos_token`, `eos_token`, and arbitrary validated `chat_template_kwargs`
+/// (encoded as `(key, raw_json_value)` pairs).
+pub fn render_chat_template_jinja(
+    template_src: str,
+    messages: [ChatMessage],
+    tools: [ToolDefSpec],
+    opts: ChatRenderOptions,
+    extra_kwargs: [(str, str)],
+    bos_token: str,
+    eos_token: str,
+    now_utc_ns: i64,
+) -> Result<str, JinjaEvalError> {
+    let msg_items: Vec<JinjaValue> = Vec.with_capacity(messages.len())
+    for m in messages {
+        msg_items.push(chat_message_to_jinja(m))
+    }
+    let root: Vec<(str, JinjaValue)> = [
+        ("messages", .List { items: msg_items }),
+        ("add_generation_prompt", .Bool { val: opts.add_generation_prompt }),
+        ("enable_thinking", .Bool { val: opts.enable_thinking && !opts.utility_task && opts.reasoning_effort != .None }),
+        ("reasoning_effort", .Str { val: effort_to_jinja_str(opts.reasoning_effort) }),
+        ("bos_token", .Str { val: bos_token.clone() }),
+        ("eos_token", .Str { val: eos_token.clone() }),
+    ]
+    if !tools.is_empty() {
+        let tools_json = serialize_tools_preserving_order(tools)
+        root.push(("tools", jinja_value_from_json_str(tools_json)))
+    }
+    for kw in extra_kwargs {
+        if is_reserved_chat_template_kwarg(kw.0) {
+            continue
+        }
+        let parsed_v = jinja_value_from_json_str(kw.1)
+        let found_idx: Option<u64> = .None
+        let ri: u64 = 0u64
+        while ri < root.len() {
+            if root[ri].0 == kw.0 {
+                found_idx = .Some(ri)
+                break
+            }
+            ri += 1u64
+        }
+        if found_idx is .Some(idx) {
+            root[idx].1 = move parsed_v
+        } else {
+            root.push((kw.0.clone(), move parsed_v))
+        }
+    }
+    render_jinja_template(template_src, move root, now_utc_ns)
+}

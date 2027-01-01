@@ -331,7 +331,10 @@ pub fn auto_detect_reasoning_syntax_opt(arch: str, model_id: str) -> Option<Reas
     if a.contains("step3") || a.contains("step_3") || m.contains("step-3") || m.contains("step3") {
         return .Some(.Step3Think)
     }
-    if a.contains("qwen3") || a.contains("qwen4") || m.contains("qwen3") || m.contains("qwen-3") || m.contains("qwen4") || m.contains("qwq") {
+    if a.contains("qwen3") || a.contains("qwen4") || a.contains("stego") || a.contains("nemotron")
+        || m.contains("qwen3") || m.contains("qwen-3") || m.contains("qwen4") || m.contains("qwq")
+        || m.contains("stego") || m.contains("nemotron")
+    {
         return .Some(.Qwen3Think)
     }
     if a.contains("deepseek") || m.contains("deepseek") {
@@ -7034,6 +7037,185 @@ pub struct StreamingTurnPipeline {
     pub tools: StreamingToolParser,
     pub scratch_reasoning: Vec<u8>,
     pub scratch_visible: Vec<u8>,
+    pub accumulated_reasoning: Vec<u8> = [],
+    pub saw_non_ws_visible: bool = false,
+    pub recovered_from_reasoning_rail: bool = false,
+}
+
+priv const MAX_REASONING_RAIL_TAIL_BYTES: u64 = 65_536u64
+
+priv fn append_bounded_reasoning_rail(mut buf: Vec<u8>, chunk: [u8]) {
+    if chunk.is_empty() {
+        return
+    }
+    if chunk.len() >= MAX_REASONING_RAIL_TAIL_BYTES {
+        buf.clear()
+        let start = chunk.len() - MAX_REASONING_RAIL_TAIL_BYTES
+        push_slice_bytes(mut buf, chunk[start..chunk.len()])
+        return
+    }
+    if buf.len() + chunk.len() > MAX_REASONING_RAIL_TAIL_BYTES {
+        let drop_n = (buf.len() + chunk.len()) - MAX_REASONING_RAIL_TAIL_BYTES
+        shift_left_in_place(mut buf, drop_n)
+    }
+    push_slice_bytes(mut buf, chunk)
+}
+
+priv fn has_non_ascii_ws_bytes(s: str) -> bool {
+    let raw: [u8] = s
+    for b in raw {
+        if !is_ascii_ws(b) {
+            return true
+        }
+    }
+    false
+}
+
+/// True iff byte offset `target_pos` in `raw` lies inside a markdown triple-backtick code fence,
+/// an inline backtick code span, OR is immediately quote-wrapped (`"<tool_call>..."` / `'<tool_call>...'`)
+/// as an illustrative example in reasoning prose!
+priv fn is_reasoning_example_quoted_at(raw: [u8], target_pos: u64) -> bool {
+    let in_fence = false
+    let inline_bt: u32 = 0u32
+    let i: u64 = 0u64
+    let lim = if target_pos < raw.len() { target_pos } else { raw.len() }
+    while i < lim {
+        if raw[i] == 96u8 {
+            let run: u32 = 0u32
+            while i < lim && raw[i] == 96u8 {
+                run += 1u32
+                i += 1u64
+            }
+            if run >= 3u32 {
+                if inline_bt == 0u32 {
+                    in_fence = !in_fence
+                }
+            } else if !in_fence {
+                if inline_bt == 0u32 {
+                    inline_bt = run
+                } else if inline_bt == run {
+                    inline_bt = 0u32
+                }
+            }
+            continue
+        }
+        i += 1u64
+    }
+    if in_fence || inline_bt > 0u32 {
+        return true
+    }
+    if target_pos > 0u64 {
+        let prev = raw[target_pos - 1u64]
+        if prev == 34u8 || prev == 39u8 || prev == 96u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Inspect trailing reasoning text for valid native special-tag tool envelopes
+/// (`<｜DSML｜function_calls>`, `<｜DSML｜tool_calls>`, `<｜DSML｜ calls>`, `<minimax:tool_call>`,
+/// `]<]minimax[>[`, GLM/Qwen `<tool_call>`, `<|tool_call|>`, `<tool_calls:opensource>`),
+/// strictly validated against declared tools while suppressing backtick/fenced/quoted illustrative
+/// `<tool_call>` examples inside Qwen3 reasoning prose!
+pub fn recover_trailing_reasoning_rail_tool_calls(
+    reasoning_text: str,
+    tools: StreamingToolParser,
+    _syntax: ReasoningSyntax,
+) -> Vec<ParsedToolCall> {
+    if reasoning_text.trim().is_empty() || !tools.enabled || tools.strip_only {
+        return []
+    }
+    if tools.allowed_tool_names.is_empty() && tools.tool_schemas.is_empty() {
+        return []
+    }
+    let raw: [u8] = reasoning_text
+    let n = raw.len()
+
+    let openers: Vec<(str, str)> = [
+        ("<｜DSML｜function_calls>", "</｜DSML｜function_calls>"),
+        ("<｜DSML｜tool_calls>", "</｜DSML｜tool_calls>"),
+        ("<｜DSML｜ calls>", "</｜DSML｜ calls>"),
+        ("<minimax:tool_call>", "</minimax:tool_call>"),
+        ("]<]minimax[>[", "]<]/minimax[>["),
+        ("<tool_call>", "</tool_call>"),
+        ("<|tool_call|>", "</|tool_call|>"),
+        ("<tool_calls:opensource>", "</tool_calls:opensource>"),
+    ]
+
+    // Find the last non-quoted/non-fenced native tool envelope whose closing tag sits at the
+    // trailing end of reasoning (only optional whitespace / closing tags after it, suppressing
+    // mid-prose illustrative `<tool_call>` examples!).
+    let found_start = std.u64.MAX
+    let found_end: u64 = 0u64
+
+    for pair in openers {
+        let ob: [u8] = pair.0
+        let cb: [u8] = pair.1
+        let search_from: u64 = 0u64
+        while search_from < n {
+            let .Some(op) = find_subslice_from(raw, ob, search_from) else { break }
+            search_from = op + 1u64
+            if is_reasoning_example_quoted_at(raw, op) {
+                continue
+            }
+            let .Some(cp) = find_subslice_from(raw, cb, op + ob.len()) else {
+                continue
+            }
+            let end_pos = cp + cb.len()
+            // Suppress quote-wrapped examples (`"<tool_call>...</tool_call>"` or `'<tool_call>...'`)
+            if end_pos < n && (raw[end_pos] == 34u8 || raw[end_pos] == 39u8 || raw[end_pos] == 96u8) {
+                continue
+            }
+            // Verify this envelope is part of the trailing reasoning tail (allowing multiple consecutive
+            // tool envelopes, but rejecting mid-sentence prose examples followed by more reasoning!).
+            let trailing_ok = true
+            let after = reasoning_text[end_pos..n].trim()
+            if !after.is_empty() {
+                let starts_another = for p2 in openers {
+                    if after.starts_with(p2.0) { break true }
+                } else { false }
+                if !starts_another {
+                    trailing_ok = false
+                }
+            }
+            if trailing_ok {
+                if found_start == std.u64.MAX || op < found_start {
+                    found_start = op
+                }
+                if end_pos > found_end {
+                    found_end = end_pos
+                }
+            }
+        }
+    }
+
+    if found_start == std.u64.MAX || found_end <= found_start {
+        return []
+    }
+
+    // Parse candidate trailing native tool block(s) with strict declared-tool allowlist + schema validation!
+    let candidate_slice = reasoning_text[found_start..found_end]
+    let rec_parser = StreamingToolParser.new(tools.parallel_tool_calls)
+    rec_parser.set_enabled(true)
+    rec_parser.set_strip_only(false)
+    rec_parser.set_fallback_raw_on_malformed(false)
+    rec_parser.set_xml_literal_string_mode(tools.xml_literal_string_mode)
+    rec_parser.set_tool_schemas(tools.tool_schemas.view_of().to_vec())
+    let allow_names: Vec<str> = []
+    for an in tools.allowed_tool_names { allow_names.push(an.clone()) }
+    for sc in tools.tool_schemas {
+        if !allow_names.contains(sc.name) { allow_names.push(sc.name.clone()) }
+    }
+    rec_parser.set_allowed_tool_names(allow_names)
+    rec_parser.set_enforce_allowlist(true)
+
+    let d1 = rec_parser.feed(candidate_slice)
+    let d2 = rec_parser.finish()
+    let recovered: Vec<ParsedToolCall> = []
+    for c in move d1.tool_calls { recovered.push(move c) }
+    for c in move d2.tool_calls { recovered.push(move c) }
+    recovered
 }
 
 pub fn StreamingTurnPipeline.new(
@@ -7074,6 +7256,9 @@ pub fn StreamingTurnPipeline.feed_bytes(
     pipe.scratch_reasoning.clear()
     pipe.scratch_visible.clear()
     pipe.reasoning.feed_bytes_into(chunk, mut pipe.scratch_reasoning, mut pipe.scratch_visible)
+    if !pipe.scratch_reasoning.is_empty() {
+        append_bounded_reasoning_rail(mut pipe.accumulated_reasoning, pipe.scratch_reasoning)
+    }
     let r_str = bytes_to_str_lossless(pipe.scratch_reasoning)
     let t = if !pipe.scratch_visible.is_empty() {
         pipe.tools.feed_bytes(pipe.scratch_visible)
@@ -7084,6 +7269,9 @@ pub fn StreamingTurnPipeline.feed_bytes(
             rejected_count: 0u32,
             suppressed_parallel_count: 0u32,
         }
+    }
+    if has_non_ascii_ws_bytes(t.visible_delta) {
+        pipe.saw_non_ws_visible = true
     }
     TurnStreamEvent {
         reasoning_delta: r_str,
@@ -7134,6 +7322,11 @@ pub fn StreamingTurnPipeline.finish_turn(
         .NativeEos => pipe.reasoning.finish_with_native_eos_promotion(true),
         .NaturalStop => pipe.reasoning.finish_with_native_eos_promotion(false),
     }
+    if pipe.reasoning.provisional_reasoning_cleared {
+        pipe.accumulated_reasoning.clear()
+    } else if !r.reasoning_delta.is_empty() {
+        append_bounded_reasoning_rail(mut pipe.accumulated_reasoning, std.bytes.of_str(r.reasoning_delta))
+    }
     let calls: Vec<ParsedToolCall> = []
     let vis = ""
     if !r.visible_delta.is_empty() {
@@ -7147,6 +7340,25 @@ pub fn StreamingTurnPipeline.finish_turn(
     vis.push(t2.visible_delta)
     for c in move t2.tool_calls {
         calls.push(move c)
+    }
+    if has_non_ascii_ws_bytes(vis) {
+        pipe.saw_non_ws_visible = true
+    }
+    if !hit_max_tokens
+        && calls.is_empty()
+        && pipe.tools.emitted_calls == 0u32
+        && !pipe.saw_non_ws_visible
+        && !pipe.accumulated_reasoning.is_empty()
+    {
+        let r_tail = bytes_to_str_lossless(pipe.accumulated_reasoning)
+        let rec_calls = recover_trailing_reasoning_rail_tool_calls(r_tail, pipe.tools, pipe.reasoning.syntax)
+        if !rec_calls.is_empty() {
+            pipe.recovered_from_reasoning_rail = true
+            pipe.tools.emitted_calls += rec_calls.len().to_u32()
+            for rc in move rec_calls {
+                calls.push(move rc)
+            }
+        }
     }
     TurnStreamEvent {
         reasoning_delta: r.reasoning_delta,
@@ -7177,6 +7389,11 @@ pub fn StreamingTurnPipeline.finish_with_stop_reason(
 ) -> TurnStreamEvent {
     let hit_max = finish_reason == "length"
     let r = pipe.reasoning.finish_with_stop_reason(finish_reason)
+    if pipe.reasoning.provisional_reasoning_cleared {
+        pipe.accumulated_reasoning.clear()
+    } else if !r.reasoning_delta.is_empty() {
+        append_bounded_reasoning_rail(mut pipe.accumulated_reasoning, std.bytes.of_str(r.reasoning_delta))
+    }
     let calls: Vec<ParsedToolCall> = []
     let vis = ""
     if !r.visible_delta.is_empty() {
@@ -7190,6 +7407,25 @@ pub fn StreamingTurnPipeline.finish_with_stop_reason(
     vis.push(t2.visible_delta)
     for c in move t2.tool_calls {
         calls.push(move c)
+    }
+    if has_non_ascii_ws_bytes(vis) {
+        pipe.saw_non_ws_visible = true
+    }
+    if !hit_max
+        && calls.is_empty()
+        && pipe.tools.emitted_calls == 0u32
+        && !pipe.saw_non_ws_visible
+        && !pipe.accumulated_reasoning.is_empty()
+    {
+        let r_tail = bytes_to_str_lossless(pipe.accumulated_reasoning)
+        let rec_calls = recover_trailing_reasoning_rail_tool_calls(r_tail, pipe.tools, pipe.reasoning.syntax)
+        if !rec_calls.is_empty() {
+            pipe.recovered_from_reasoning_rail = true
+            pipe.tools.emitted_calls += rec_calls.len().to_u32()
+            for rc in move rec_calls {
+                calls.push(move rc)
+            }
+        }
     }
     TurnStreamEvent {
         reasoning_delta: r.reasoning_delta,

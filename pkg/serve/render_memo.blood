@@ -30,6 +30,8 @@ pub enum ChatTemplateFamily {
     Ling33,
     MiMo,
     MiniCpm,
+    Nemotron3,
+    Stego,
 }
 
 /// Auto-detect chat template family from `model_type` / `arch` and `model_id`.
@@ -113,6 +115,8 @@ pub fn detect_chat_template_family(arch: str, model_id: str) -> ChatTemplateFami
         return .MiniCpmO
     }
     if a.contains("minicpm") || m.contains("minicpm") { return .MiniCpm }
+    if a.contains("nemotron") || m.contains("nemotron") { return .Nemotron3 }
+    if a.contains("stego") || m.contains("stego") { return .Stego }
     if a.contains("llama") || m.contains("llama-3") || m.contains("llama3") { return .Llama3 }
     // The model's own type decides before its name: a Qwen3 model may carry "qwen4" in its name.
     if a.contains("qwen4") || (!a.contains("qwen") && (m.contains("qwen4") || m.contains("qwen-4"))) { return .Qwen4 }
@@ -158,7 +162,10 @@ pub fn detect_chat_template_family_with_template(
         if chat_template.contains("<|start_header_id|>") { return .Llama3 }
         if chat_template.contains("<|im_start|>") {
             let by_arch = detect_chat_template_family(arch, model_id)
-            if by_arch == .MiniMaxM3 || by_arch == .Lfm23 || by_arch == .MiniCpmO || by_arch == .MiMo || by_arch == .MiniCpm {
+            if by_arch == .MiniMaxM3 || by_arch == .Lfm23 || by_arch == .MiniCpmO
+                || by_arch == .MiMo || by_arch == .MiniCpm
+                || by_arch == .Nemotron3 || by_arch == .Stego
+            {
                 return by_arch
             }
             if chat_template.contains("Reasoning effort is set to") { return .Qwen4 }
@@ -166,6 +173,33 @@ pub fn detect_chat_template_family_with_template(
         }
     }
     detect_chat_template_family(arch, model_id)
+}
+
+/// Returns `true` iff `chat_template` matches one of BloodEngine's native hardcoded chat template
+/// signatures (used to decide when to invoke the pure-Blood MiniJinja fallback for unknown/custom
+/// `chat_template` or custom `chat_template.jinja` templates!).
+pub fn template_matches_hardcoded_family(arch: str, model_id: str, chat_template: str) -> bool {
+    if chat_template.is_empty() {
+        return true
+    }
+    if chat_template.contains("<|im_start|>")
+        || chat_template.contains("<｜User｜>")
+        || chat_template.contains("[gMASK]<sop>")
+        || chat_template.contains("<｜hy_start")
+        || chat_template.contains("<｜hy_User｜>")
+        || chat_template.contains("<role>HUMAN</role>")
+        || (chat_template.contains("<|channel|>") && chat_template.contains("<|message|>"))
+        || chat_template.contains("<|turn>")
+        || chat_template.contains("<start_of_turn>")
+        || chat_template.contains("[INST]")
+        || chat_template.contains("<|start_header_id|>")
+        || (chat_template.contains("User:") && chat_template.contains("Assistant:"))
+    {
+        return true
+    }
+    let a = std.text.ascii_lower_str(arch)
+    let m = std.text.ascii_lower_str(model_id)
+    a.contains("qwen") || m.contains("qwen")
 }
 
 /// Multimodal content part preserved across strict-alternation `system`/`developer` folding.
@@ -397,8 +431,81 @@ pub fn fold_strict_alternation_messages(
             content: pending_sys,
         })
     }
-    if family == .Qwen4 || family == .MiMo { return order_tool_results_by_call(out) }
+    if family == .Qwen4 || family == .MiMo || family == .Stego { return order_tool_results_by_call(out) }
     if family == .Hy41 { return join_tool_results(order_tool_results_by_call(out)) }
+    if family == .Gemma34 || family == .Gemma3 { return join_gemma_tool_results(family, out) }
+    out
+}
+
+priv fn format_single_gemma_tool_response_block(family: ChatTemplateFamily, msg: ChatMessage) -> str {
+    let body = render_message_body(msg, family)
+    let eff_tool_name = if !msg.name.is_empty() {
+        msg.name.clone()
+    } else if !msg.tool_call_id.is_empty() {
+        msg.tool_call_id.clone()
+    } else {
+        "tool"
+    }
+    let trimmed = body.trim()
+    let blk = ""
+    if family == .Gemma34 {
+        blk.push("<|tool_response>response:")
+        blk.push(eff_tool_name)
+        if trimmed.starts_with("{") && trimmed.ends_with("}") {
+            blk.push(trimmed)
+        } else {
+            blk.push("{value:<|\"|>")
+            blk.push(body)
+            blk.push("<|\"|>}")
+        }
+        blk.push("<tool_response|>")
+    } else {
+        blk.push("<start_function_response>response:")
+        blk.push(eff_tool_name)
+        if trimmed.starts_with("{") && trimmed.ends_with("}") {
+            blk.push(trimmed)
+        } else {
+            blk.push("{value:<escape>")
+            blk.push(body)
+            blk.push("<escape>}")
+        }
+        blk.push("<end_function_response>")
+    }
+    blk
+}
+
+/// Coalesce consecutive parallel `tool` turns on `.Gemma34` / `.Gemma3` into a single `user`-side
+/// tool-response turn so Gemma strict alternation never emits two back-to-back `user` turns!
+priv fn join_gemma_tool_results(family: ChatTemplateFamily, messages: [ChatMessage]) -> Vec<ChatMessage> {
+    let out: Vec<ChatMessage> = Vec.with_capacity(messages.len())
+    let i: u64 = 0u64
+    while i < messages.len() {
+        if messages[i].role != "tool" {
+            out.push(messages[i].clone())
+            i += 1u64
+            continue
+        }
+        let end = i + 1u64
+        while end < messages.len() && messages[end].role == "tool" {
+            end += 1u64
+        }
+        if end == i + 1u64 {
+            out.push(messages[i].clone())
+        } else {
+            let combined = ""
+            let k = i
+            while k < end {
+                combined.push(format_single_gemma_tool_response_block(family, messages[k]))
+                k += 1u64
+            }
+            out.push(ChatMessage {
+                role: "tool",
+                content: combined,
+                name: "__gemma_joined__",
+            })
+        }
+        i = end
+    }
     out
 }
 
@@ -501,6 +608,176 @@ priv fn emit_tool_property_spec(mut out: str, prop: ToolPropertySpec) {
     out.push("}")
 }
 
+priv fn append_schema_target_fields(
+    target_cur: std.json.Cursor,
+    root: std.json.Cursor,
+    mut own_keys: Vec<str>,
+    mut first: bool,
+    mut out: str,
+    depth: u32,
+) {
+    if (target_cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return
+    }
+    let tit = target_cur
+    while true {
+        let .Some(tf) = (tit.next_field() catch { std.json.Bad { .. } => .None }) else { break }
+        let .Ok(tk) = (try tf.key_str()) else { continue }
+        if tk.is_empty() || own_keys.contains(tk) || tk == "$$defs" || tk == "definitions" {
+            continue
+        }
+        own_keys.push(tk.clone())
+        if !first { out.push(",") }
+        first = false
+        push_escaped_json_str(mut out, tk)
+        out.push(":")
+        out.push(expand_schema_node_refs(tf.value, root, depth + 1u32))
+    }
+}
+
+priv fn expand_local_schema_ref_fields(
+    root: std.json.Cursor,
+    ref_path: str,
+    mut own_keys: Vec<str>,
+    mut first: bool,
+    mut out: str,
+    depth: u32,
+) {
+    if !ref_path.starts_with("#/") {
+        return
+    }
+    let raw: [u8] = ref_path
+    let pos: u64 = 2u64
+    let n = raw.len()
+    let keys: Vec<str> = []
+    while pos <= n {
+        let slash = pos
+        while slash < n && raw[slash] != 47u8 { slash += 1u64 }
+        let seg = ref_path[pos..slash].clone().replace("~1", "/").replace("~0", "~")
+        keys.push(seg)
+        if slash >= n { break }
+        pos = slash + 1u64
+    }
+    if keys.len() == 1u64 {
+        if (root.opt_field(keys[0u64]) catch { std.json.Bad { .. } => .None }) is .Some(t1) {
+            append_schema_target_fields(t1, root, mut own_keys, mut first, mut out, depth)
+        }
+        return
+    }
+    if keys.len() == 2u64 {
+        let .Some(c1) = (root.opt_field(keys[0u64]) catch { std.json.Bad { .. } => .None }) else { return }
+        if (c1.opt_field(keys[1u64]) catch { std.json.Bad { .. } => .None }) is .Some(t2) {
+            append_schema_target_fields(t2, root, mut own_keys, mut first, mut out, depth)
+        }
+        return
+    }
+    if keys.len() == 3u64 {
+        let .Some(c1) = (root.opt_field(keys[0u64]) catch { std.json.Bad { .. } => .None }) else { return }
+        let .Some(c2) = (c1.opt_field(keys[1u64]) catch { std.json.Bad { .. } => .None }) else { return }
+        if (c2.opt_field(keys[2u64]) catch { std.json.Bad { .. } => .None }) is .Some(t3) {
+            append_schema_target_fields(t3, root, mut own_keys, mut first, mut out, depth)
+        }
+        return
+    }
+    if keys.len() == 4u64 {
+        let .Some(c1) = (root.opt_field(keys[0u64]) catch { std.json.Bad { .. } => .None }) else { return }
+        let .Some(c2) = (c1.opt_field(keys[1u64]) catch { std.json.Bad { .. } => .None }) else { return }
+        let .Some(c3) = (c2.opt_field(keys[2u64]) catch { std.json.Bad { .. } => .None }) else { return }
+        if (c3.opt_field(keys[3u64]) catch { std.json.Bad { .. } => .None }) is .Some(t4) {
+            append_schema_target_fields(t4, root, mut own_keys, mut first, mut out, depth)
+        }
+    }
+}
+
+priv fn expand_schema_node_refs(
+    cur: std.json.Cursor,
+    root: std.json.Cursor,
+    depth: u32,
+) -> str {
+    let empty_b: [u8] = ""
+    let raw_s = std.text.from_utf8_lossy(cur.raw() catch { std.json.Bad { .. } => empty_b }).trim()
+    if depth >= 4u32 {
+        return raw_s
+    }
+    let k = cur.kind() catch { std.json.Bad { .. } => .Null }
+    if k == .Array {
+        let out = "["
+        let it = cur
+        let first = true
+        while true {
+            let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+            if !first { out.push(",") }
+            first = false
+            out.push(expand_schema_node_refs(el, root, depth + 1u32))
+        }
+        out.push("]")
+        return out
+    }
+    if k != .Object {
+        return raw_s
+    }
+
+    let own_keys: Vec<str> = []
+    let out = "{"
+    let first = true
+    let ref_target_opt: Option<str> = .None
+    let it = cur
+    while true {
+        let .Some(f) = (it.next_field() catch { std.json.Bad { .. } => .None }) else { break }
+        let .Ok(fk) = (try f.key_str()) else { continue }
+        if fk.is_empty() { continue }
+        own_keys.push(fk.clone())
+        if fk == "$$ref" {
+            if (try f.value.as_str()) is .Ok(rs) {
+                ref_target_opt = .Some(rs)
+            }
+        }
+        if !first { out.push(",") }
+        first = false
+        push_escaped_json_str(mut out, fk)
+        out.push(":")
+        if fk == "$$defs" || fk == "definitions" {
+            out.push(std.text.from_utf8_lossy(f.value.raw() catch { std.json.Bad { .. } => empty_b }).trim())
+        } else {
+            out.push(expand_schema_node_refs(f.value, root, depth + 1u32))
+        }
+    }
+
+    // Draft 2020-12 compliant `$ref` expansion: inline all referenced JSON-Schema validation
+    // keywords (`type`, `minLength`, `pattern`, `minimum`, `maximum`, `maxItems`, `additionalProperties`,
+    // `enum`, `properties`, `required`, etc.) as sibling keys alongside `$ref`!
+    if ref_target_opt is .Some(rpath) {
+        expand_local_schema_ref_fields(root, rpath, mut own_keys, mut first, mut out, depth)
+    }
+    out.push("}")
+    out
+}
+
+/// Expand local JSON Schema `$ref` pointers (`#/$defs/...`, `#/definitions/...`, up to 4 hops)
+/// while preserving all JSON-Schema validation keywords (`minLength`, `pattern`, `minimum`,
+/// `maximum`, `maxItems`, `additionalProperties`, `enum`, `required`) intact!
+pub fn expand_tool_schema_local_refs(raw_schema_json: str) -> str {
+    let trimmed = raw_schema_json.trim()
+    if trimmed.is_empty() {
+        return "{\"type\":\"object\",\"properties\":{}}"
+    }
+    if !trimmed.contains("\"$$ref\"") {
+        return trimmed.clone()
+    }
+    let root = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    if (root.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return trimmed.clone()
+    }
+    expand_schema_node_refs(root, root, 0u32)
+}
+
+priv fn effective_tool_raw_parameters_json(tool: ToolDefSpec) -> str {
+    if !tool.raw_parameters_json.trim().is_empty() {
+        return expand_tool_schema_local_refs(tool.raw_parameters_json)
+    }
+    ""
+}
+
 /// Serialize `tools` preserving exact declared `property_order` and full JSON Schema definitions!
 pub fn serialize_tools_preserving_order(tools: [ToolDefSpec]) -> str {
     if tools.is_empty() {
@@ -518,8 +795,9 @@ pub fn serialize_tools_preserving_order(tools: [ToolDefSpec]) -> str {
         out.push(",\"description\":")
         push_escaped_json_str(mut out, tool.description)
         out.push(",\"parameters\":")
-        if !tool.raw_parameters_json.is_empty() {
-            out.push(tool.raw_parameters_json)
+        let eff_raw = effective_tool_raw_parameters_json(tool)
+        if !eff_raw.is_empty() {
+            out.push(eff_raw)
             out.push("}}")
             ti += 1u64
             continue
@@ -621,8 +899,9 @@ priv fn serialize_bare_tools_preserving_order(tools: [ToolDefSpec]) -> str {
         out.push(",\"description\":")
         push_escaped_json_str(mut out, tool.description)
         out.push(",\"parameters\":")
-        if !tool.raw_parameters_json.is_empty() {
-            out.push(tool.raw_parameters_json)
+        let eff_raw = effective_tool_raw_parameters_json(tool)
+        if !eff_raw.is_empty() {
+            out.push(eff_raw)
             out.push("}")
             ti += 1u64
             continue
@@ -663,15 +942,16 @@ priv fn serialize_bare_tools_preserving_order(tools: [ToolDefSpec]) -> str {
     out
 }
 
-/// Qwen4 and Hy4.1 list one tool per line, not as one JSON array; Liquid `.Lfm23` unwraps bare function dicts.
+/// Qwen4, Stego, and Hy4.1 list one tool per line, not as one JSON array; Liquid `.Lfm23` unwraps bare function dicts.
 priv fn serialize_tools_for_family(family: ChatTemplateFamily, tools: [ToolDefSpec]) -> str {
     if family == .Lfm23 { return serialize_bare_tools_preserving_order(tools) }
-    if family != .Qwen4 && family != .Hy41 { return serialize_tools_preserving_order(tools) }
+    if family != .Qwen4 && family != .Hy41 && family != .Stego { return serialize_tools_preserving_order(tools) }
     let out = ""
     let i: u64 = 0u64
     while i < tools.len() {
         let one = ""
-        if tools[i].raw_parameters_json.is_empty() {
+        let eff_raw = effective_tool_raw_parameters_json(tools[i])
+        if eff_raw.is_empty() {
             let list = serialize_tools_preserving_order(tools[i..i + 1u64])
             one.push(list[1u64..list.len() - 1u64])
         } else {
@@ -682,7 +962,7 @@ priv fn serialize_tools_for_family(family: ChatTemplateFamily, tools: [ToolDefSp
                 push_escaped_json_str(mut one, tools[i].description)
             }
             one.push(",\"parameters\":")
-            one.push(tools[i].raw_parameters_json)
+            one.push(eff_raw)
             one.push("}}")
         }
         if family == .Hy41 && one.starts_with("{\"type\":\"function\",\"function\":") {
@@ -982,7 +1262,7 @@ priv fn render_preamble(
                 out.push("<|end_message|>")
             }
         },
-        .Qwen4 => {
+        .Qwen4 | .Stego => {
             // This turn is always there. The user's own system text follows as a turn of its own.
             out.push("<|im_start|>system\nReasoning effort is set to ")
             out.push(qwen4_reasoning_effort_label(opts))
@@ -994,6 +1274,18 @@ priv fn render_preamble(
             }
             append_tool_choice_directive_if_any(mut out, dir)
             out.push("<|im_end|>\n")
+        },
+        .Nemotron3 => {
+            if !tools_json.is_empty() || !dir.is_empty() {
+                out.push("<|im_start|>system\n")
+                if !tools_json.is_empty() {
+                    out.push("# Tools\n\nYou have access to the following functions:\n\n<tools>\n")
+                    out.push(tools_json)
+                    out.push("\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>")
+                }
+                append_tool_choice_directive_if_any(mut out, dir)
+                out.push("<|im_end|>\n")
+            }
         },
         .ChatMlQwen | .MiniMaxM3 | .MiniCpmO | .MiMo | .MiniCpm => {
             if !tools_json.is_empty() || !dir.is_empty() {
@@ -1289,7 +1581,7 @@ priv fn render_single_turn(
     }
     let out = ""
     match family {
-        .Qwen4 => {
+        .Qwen4 | .Stego => {
             out.push("<|im_start|>")
             out.push(msg.role)
             out.push("\n")
@@ -1316,6 +1608,44 @@ priv fn render_single_turn(
                 if msg.role == "tool" { out.push("\n") }
             }
             out.push("<|im_end|>\n")
+        },
+        .Nemotron3 => {
+            if msg.role == "tool" {
+                out.push("<|im_start|>user\n<tool_response>\n")
+                out.push(body)
+                out.push("\n</tool_response><|im_end|>\n")
+            } else {
+                out.push("<|im_start|>")
+                out.push(msg.role)
+                out.push("\n")
+                if !think_text.is_empty() && msg.role == "assistant" {
+                    out.push("<think>\n")
+                    out.push(think_text)
+                    out.push("\n</think>\n")
+                }
+                out.push(body)
+                if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+                    if !body.is_empty() { out.push("\n") }
+                    let ci: u64 = 0u64
+                    while ci < msg.tool_calls.len() {
+                        if ci > 0u64 { out.push("\n") }
+                        let tc = msg.tool_calls[ci]
+                        out.push("<tool_call>\n<function=")
+                        out.push(tc.name)
+                        out.push(">\n")
+                        for (k, _, val) in extract_tool_args_fields_ordered(tc.arguments_json, tc.argument_order) {
+                            out.push("<parameter=")
+                            out.push(k)
+                            out.push(">\n")
+                            out.push(val)
+                            out.push("\n</parameter>\n")
+                        }
+                        out.push("</function>\n</tool_call>")
+                        ci += 1u64
+                    }
+                }
+                out.push("<|im_end|>\n")
+            }
         },
         .ChatMlQwen => {
             if msg.role == "tool" {
@@ -1585,18 +1915,21 @@ priv fn render_single_turn(
         },
         .Gemma34 => {
             if msg.role == "tool" {
-                out.push("<|turn>user\n<|tool_response>response:")
-                out.push(eff_tool_name)
-                if body.trim().starts_with("{") && body.trim().ends_with("}") {
-                    out.push(body.trim())
-                } else {
-                    out.push("{value:<|\"|>")
+                out.push("<|turn>user\n")
+                if msg.name == "__gemma_joined__" {
                     out.push(body)
-                    out.push("<|\"|>}")
+                } else {
+                    out.push(format_single_gemma_tool_response_block(.Gemma34, msg))
                 }
-                out.push("<tool_response|><turn|>\n")
+                out.push("<turn|>\n")
             } else {
-                let role_tag = if msg.role == "assistant" { "model" } else { msg.role.clone() }
+                let role_tag = if msg.role == "assistant" {
+                    "model"
+                } else if msg.role == "system" {
+                    "developer"
+                } else {
+                    msg.role.clone()
+                }
                 out.push("<|turn>")
                 out.push(role_tag)
                 out.push("\n")
@@ -1619,11 +1952,13 @@ priv fn render_single_turn(
         },
         .Gemma3 => {
             if msg.role == "tool" {
-                out.push("<start_of_turn>user\n<start_function_response>response:")
-                out.push(eff_tool_name)
-                out.push("{value:<escape>")
-                out.push(body)
-                out.push("<escape>}<end_function_response><end_of_turn>\n")
+                out.push("<start_of_turn>user\n")
+                if msg.name == "__gemma_joined__" {
+                    out.push(body)
+                } else {
+                    out.push(format_single_gemma_tool_response_block(.Gemma3, msg))
+                }
+                out.push("<end_of_turn>\n")
             } else {
                 let role_tag = if msg.role == "assistant" { "model" } else { msg.role.clone() }
                 out.push("<start_of_turn>")
@@ -2078,10 +2413,20 @@ priv fn render_generation_suffix(family: ChatTemplateFamily, opts: ChatRenderOpt
     }
     let eff_think = opts.enable_thinking && !opts.utility_task && opts.reasoning_effort != .None
     match family {
-        .Qwen4 => {
+        .Qwen4 | .Stego => {
             let base = "<|im_start|>assistant\n"
             let strip_off = base.len().to_u32()
             base.push(if eff_think { "<think>" } else { "<think></think>" })
+            (base, strip_off)
+        },
+        .Nemotron3 => {
+            let base = "<|im_start|>assistant\n"
+            let strip_off = base.len().to_u32()
+            if eff_think {
+                base.push("<think>\n")
+            } else {
+                base.push("<think></think>")
+            }
             (base, strip_off)
         },
         .ChatMlQwen | .MiniCpmO | .MiMo | .MiniCpm => {
@@ -2387,7 +2732,7 @@ priv fn compute_keep_thinking_flags(family: ChatTemplateFamily, folded: [ChatMes
             }
             idx += 1u64
         }
-    } else if family == .Qwen4 || family == .Hy41 {
+    } else if family == .Qwen4 || family == .Hy41 || family == .Stego {
         // Thinking since the last user turn stays, so a tool loop keeps its own train of thought.
         let idx = total_turns
         while idx > 0u64 && folded[idx - 1u64].role != "user" {
@@ -2635,22 +2980,126 @@ priv fn read_str_array(arr_cur: std.json.Cursor) -> Vec<str> {
     out
 }
 
-/// 5-schema `DeclaredReasoningEffort` capability parser covering real-world `jang_config.json` &
-/// `config.json` declarations:
-/// 1. `reasoning_effort: { levels, default, allows_none }`
-/// 2. `supported_reasoning_efforts` + `default_reasoning_effort`
-/// 3. `thinking_config: { efforts, default_effort, allow_disable }`
-/// 4. `reasoning: { effort_levels, default_effort }`
-/// 5. `jang.reasoning_effort` or boolean `enable_thinking` fallback
-pub fn parse_declared_reasoning_effort_config(raw_json: [u8]) -> Option<DeclaredReasoningEffort> {
-    let root = std.json.Cursor.new(raw_json)
-    if (root.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+priv fn parse_declared_reasoning_effort_cursor(
+    root: std.json.Cursor,
+    depth: u32,
+) -> Option<DeclaredReasoningEffort> {
+    if depth > 4u32 || (root.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
         return .None
+    }
+
+    // Explicit `reasoning_effort_supported: false` disables effort selection cleanly.
+    if (root.opt_bool("reasoning_effort_supported") catch { std.json.Bad { .. } => .None }) == .Some(false) {
+        return .Some(DeclaredReasoningEffort {
+            supported_levels: [],
+            default_level: "none",
+            allows_none: true,
+            reasoning_effort_supported: false,
+        })
+    }
+
+    // `config.json["jang_config"]` wrapper
+    if (root.opt_field("jang_config") catch { std.json.Bad { .. } => .None }) is .Some(jc) {
+        if parse_declared_reasoning_effort_cursor(jc, depth + 1u32) is .Some(res) {
+            return .Some(res)
+        }
+    }
+
+    // `jang_config.json` `chat.reasoning.*` & `chat.reasoning_effort_supported`
+    if (root.opt_field("chat") catch { std.json.Bad { .. } => .None }) is .Some(cc) {
+        if (cc.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+            if (cc.opt_bool("reasoning_effort_supported") catch { std.json.Bad { .. } => .None }) == .Some(false) {
+                return .Some(DeclaredReasoningEffort {
+                    supported_levels: [],
+                    default_level: "none",
+                    allows_none: true,
+                    reasoning_effort_supported: false,
+                })
+            }
+            if (cc.opt_field("reasoning") catch { std.json.Bad { .. } => .None }) is .Some(cr) {
+                if (cr.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+                    if (cr.opt_bool("reasoning_effort_supported") catch { std.json.Bad { .. } => .None }) == .Some(false)
+                        || (cr.opt_bool("supported") catch { std.json.Bad { .. } => .None }) == .Some(false)
+                    {
+                        return .Some(DeclaredReasoningEffort {
+                            supported_levels: [],
+                            default_level: "none",
+                            allows_none: true,
+                            reasoning_effort_supported: false,
+                        })
+                    }
+                    let lv_opt: Option<std.json.Cursor> = match cr.opt_field("effort_levels") catch { std.json.Bad { .. } => .None } {
+                        .Some(c) => .Some(c),
+                        .None => match cr.opt_field("levels") catch { std.json.Bad { .. } => .None } {
+                            .Some(c) => .Some(c),
+                            .None => match cr.opt_field("values") catch { std.json.Bad { .. } => .None } {
+                                .Some(c) => .Some(c),
+                                .None => cr.opt_field("supported_efforts") catch { std.json.Bad { .. } => .None },
+                            },
+                        },
+                    }
+                    if lv_opt is .Some(lv) {
+                        let levels = read_str_array(lv)
+                        if !levels.is_empty() {
+                            let def = match cr.opt_str("default_effort") catch { std.json.Bad { .. } => .None } {
+                                .Some(d) if !d.is_empty() => d,
+                                _ => cr.str_or("default", levels[0]) catch { std.json.Bad { .. } => levels[0].clone() },
+                            }
+                            let an = match cr.opt_bool("allows_none") catch { std.json.Bad { .. } => .None } {
+                                .Some(b) => b,
+                                .None => match cr.opt_bool("allow_disable") catch { std.json.Bad { .. } => .None } {
+                                    .Some(b) => b,
+                                    .None => cr.bool_or("can_disable", levels.contains("none") || levels.contains("off") || levels.contains("no_think")) catch { std.json.Bad { .. } => false },
+                                },
+                            }
+                            return .Some(DeclaredReasoningEffort {
+                                supported_levels: levels,
+                                default_level: def,
+                                allows_none: an,
+                                reasoning_effort_supported: true,
+                            })
+                        }
+                    }
+                    if (cr.opt_bool("enable_thinking") catch { std.json.Bad { .. } => .None }) is .Some(en) {
+                        return .Some(DeclaredReasoningEffort {
+                            supported_levels: ["low", "medium", "high"],
+                            default_level: if en { "medium" } else { "none" },
+                            allows_none: true,
+                            reasoning_effort_supported: true,
+                        })
+                    }
+                }
+            }
+            if (cc.opt_field("reasoning_values") catch { std.json.Bad { .. } => .None }) is .Some(rv) {
+                let levels = read_str_array(rv)
+                if !levels.is_empty() {
+                    let def = cc.str_or("default_reasoning_effort", levels[0]) catch { std.json.Bad { .. } => levels[0].clone() }
+                    let an = levels.contains("none") || levels.contains("off") || levels.contains("no_think")
+                    return .Some(DeclaredReasoningEffort {
+                        supported_levels: levels,
+                        default_level: def,
+                        allows_none: an,
+                        reasoning_effort_supported: true,
+                    })
+                }
+            }
+            if parse_declared_reasoning_effort_cursor(cc, depth + 1u32) is .Some(res) {
+                return .Some(res)
+            }
+        }
     }
 
     // Schema 1: `reasoning_effort` object
     if (root.opt_field("reasoning_effort") catch { std.json.Bad { .. } => .None }) is .Some(re) {
         if (re.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+            if (re.opt_bool("supported") catch { std.json.Bad { .. } => .None }) == .Some(false) {
+                return .Some(DeclaredReasoningEffort {
+                    supported_levels: [],
+                    default_level: "none",
+                    allows_none: true,
+                    reasoning_effort_supported: false,
+                })
+            }
             if (re.opt_field("levels") catch { std.json.Bad { .. } => .None }) is .Some(lv) {
                 let levels = read_str_array(lv)
                 if !levels.is_empty() {
@@ -2660,23 +3109,27 @@ pub fn parse_declared_reasoning_effort_config(raw_json: [u8]) -> Option<Declared
                         supported_levels: levels,
                         default_level: def,
                         allows_none: an,
+                        reasoning_effort_supported: true,
                     })
                 }
             }
         }
     }
 
-    // Schema 2: `supported_reasoning_efforts` + `default_reasoning_effort`
-    if (root.opt_field("supported_reasoning_efforts") catch { std.json.Bad { .. } => .None }) is .Some(sre) {
-        let levels = read_str_array(sre)
-        if !levels.is_empty() {
-            let def = root.str_or("default_reasoning_effort", levels[0]) catch { std.json.Bad { .. } => levels[0].clone() }
-            let an = root.bool_or("allows_none_effort", levels.contains("none")) catch { std.json.Bad { .. } => levels.contains("none") }
-            return .Some(DeclaredReasoningEffort {
-                supported_levels: levels,
-                default_level: def,
-                allows_none: an,
-            })
+    // Schema 2: `supported_reasoning_efforts` / `reasoning_effort_levels` + `default_reasoning_effort`
+    for k_eff in ["supported_reasoning_efforts", "reasoning_effort_levels"] {
+        if (root.opt_field(k_eff) catch { std.json.Bad { .. } => .None }) is .Some(sre) {
+            let levels = read_str_array(sre)
+            if !levels.is_empty() {
+                let def = root.str_or("default_reasoning_effort", levels[0]) catch { std.json.Bad { .. } => levels[0].clone() }
+                let an = root.bool_or("allows_none_effort", levels.contains("none")) catch { std.json.Bad { .. } => levels.contains("none") }
+                return .Some(DeclaredReasoningEffort {
+                    supported_levels: levels,
+                    default_level: def,
+                    allows_none: an,
+                    reasoning_effort_supported: true,
+                })
+            }
         }
     }
 
@@ -2691,6 +3144,7 @@ pub fn parse_declared_reasoning_effort_config(raw_json: [u8]) -> Option<Declared
                     supported_levels: levels,
                     default_level: def,
                     allows_none: an,
+                    reasoning_effort_supported: true,
                 })
             }
         }
@@ -2698,6 +3152,16 @@ pub fn parse_declared_reasoning_effort_config(raw_json: [u8]) -> Option<Declared
 
     // Schema 4: `reasoning: { effort_levels, default_effort }`
     if (root.opt_field("reasoning") catch { std.json.Bad { .. } => .None }) is .Some(rs) {
+        if (rs.opt_bool("supported") catch { std.json.Bad { .. } => .None }) == .Some(false)
+            || (rs.opt_bool("reasoning_effort_supported") catch { std.json.Bad { .. } => .None }) == .Some(false)
+        {
+            return .Some(DeclaredReasoningEffort {
+                supported_levels: [],
+                default_level: "none",
+                allows_none: true,
+                reasoning_effort_supported: false,
+            })
+        }
         if (rs.opt_field("effort_levels") catch { std.json.Bad { .. } => .None }) is .Some(el) {
             let levels = read_str_array(el)
             if !levels.is_empty() {
@@ -2707,6 +3171,7 @@ pub fn parse_declared_reasoning_effort_config(raw_json: [u8]) -> Option<Declared
                     supported_levels: levels,
                     default_level: def,
                     allows_none: an,
+                    reasoning_effort_supported: true,
                 })
             }
         }
@@ -2724,6 +3189,7 @@ pub fn parse_declared_reasoning_effort_config(raw_json: [u8]) -> Option<Declared
                         supported_levels: levels,
                         default_level: def,
                         allows_none: an,
+                        reasoning_effort_supported: true,
                     })
                 }
             }
@@ -2735,9 +3201,18 @@ pub fn parse_declared_reasoning_effort_config(raw_json: [u8]) -> Option<Declared
             supported_levels: ["low", "medium", "high"],
             default_level: if en { "medium" } else { "low" },
             allows_none: true,
+            reasoning_effort_supported: true,
         })
     }
     .None
+}
+
+/// Multi-schema `DeclaredReasoningEffort` capability parser covering real-world `jang_config.json` &
+/// `config.json` declarations (including `chat.reasoning.*`, `config.json["jang_config"]`, and
+/// `reasoning_effort_supported: false`).
+pub fn parse_declared_reasoning_effort_config(raw_json: [u8]) -> Option<DeclaredReasoningEffort> {
+    let root = std.json.Cursor.new(raw_json)
+    parse_declared_reasoning_effort_cursor(root, 0u32)
 }
 
 // ============================================================================
@@ -2861,14 +3336,24 @@ pub fn reasoning_effort_policy_for_model(arch: str, model_id: str) -> Option<Rea
             off_effort: "none",
         })
     }
-    if detect_chat_template_family(arch, model_id) == .Qwen4 {
+    if detect_chat_template_family(arch, model_id) == .Qwen4 || detect_chat_template_family(arch, model_id) == .Stego {
         return .Some(ReasoningEffortPolicy {
-            family_name: "qwen4",
+            family_name: if detect_chat_template_family(arch, model_id) == .Stego { "stego" } else { "qwen4" },
             template_key: "reasoning_effort",
             supported_efforts: ["low", "high", "xhigh"],
             default_effort: "high",
             supports_disabling: true,
             off_effort: "off",
+        })
+    }
+    if a.contains("nemotron") || m.contains("nemotron") {
+        return .Some(ReasoningEffortPolicy {
+            family_name: "nemotron3",
+            template_key: "enable_thinking",
+            supported_efforts: ["none", "low", "medium", "high"],
+            default_effort: "medium",
+            supports_disabling: true,
+            off_effort: "none",
         })
     }
     if a.contains("qwen3") || a.contains("qwen4") || m.contains("qwen3") || m.contains("qwen-3") || m.contains("qwen4") || m.contains("qwq") {

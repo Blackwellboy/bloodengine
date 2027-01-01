@@ -79,6 +79,7 @@ pub struct RawSamplingParams {
     pub dry_penalty_last_n: i32 = -1i32,
     pub dry_sequence_breakers: Vec<i32> = [],
     pub best_of: Option<u32> = .None,
+    pub suppress_tokens: Vec<i32> = [],
 }
 
 pub fn RawSamplingParams.defaults() -> RawSamplingParams {
@@ -136,6 +137,7 @@ pub struct ValidatedSamplingParams {
     pub dry_penalty_last_n: i32 = -1i32,
     pub dry_sequence_breakers: Vec<i32> = [],
     pub best_of: u32 = 1u32,
+    pub suppress_tokens: Vec<i32> = [],
 }
 
 pub const MAX_CANDIDATE_COUNT_N: u32 = 32u32
@@ -285,6 +287,13 @@ priv fn validate_sampling_params_with_caps(
         })
     }
 
+    let checked_suppress: Vec<i32> = Vec.with_capacity(raw.suppress_tokens.len())
+    for stid in raw.suppress_tokens {
+        if stid >= 0i32 && stid.to_i64() < v_limit && !checked_suppress.contains(stid) {
+            checked_suppress.push(stid)
+        }
+    }
+
     .Ok(ValidatedSamplingParams {
         temperature: temp_f32,
         greedy: temp_f32 == 0.0f32 || raw.top_k == 1i32,
@@ -310,6 +319,7 @@ priv fn validate_sampling_params_with_caps(
         dry_penalty_last_n: raw.dry_penalty_last_n,
         dry_sequence_breakers: checked_breakers,
         best_of: resolved_best_of,
+        suppress_tokens: checked_suppress,
     })
 }
 
@@ -3314,6 +3324,16 @@ pub fn sample_token_pipeline_seeded(
         return -1i32
     }
 
+    // 0. Bundle-declared `suppress_tokens` hard mask (`-Inf`) before bias/penalties/sampling!
+    if !params.suppress_tokens.is_empty() {
+        let vlen = logits.len()
+        for stid in params.suppress_tokens {
+            if stid >= 0i32 && stid.to_u64() < vlen {
+                logits[stid.to_u64()] = std.f32.NEG_INFINITY
+            }
+        }
+    }
+
     // 1. Logit bias
     if !params.logit_bias.is_empty() {
         apply_logit_bias_in_place(mut logits, params.logit_bias)
@@ -3957,6 +3977,30 @@ pub fn ExplicitSamplingOverrides.from_request_json(raw: [u8]) -> Result<Explicit
     }
 }
 
+/// Thinking-mode sampling overlay parsed from `sampling_thinking` in `generation_config.json`
+/// or `jang_config.json`, applied over base `BundleSamplingDefaults` whenever thinking is active!
+@derive(Eq, Show)
+pub struct SamplingThinkingOverlay {
+    pub do_sample: Option<bool> = .None,
+    pub temperature: Option<f64> = .None,
+    pub top_p: Option<f64> = .None,
+    pub min_p: Option<f64> = .None,
+    pub top_k: Option<i32> = .None,
+    pub typical_p: Option<f64> = .None,
+    pub tfs_z: Option<f64> = .None,
+    pub xtc_probability: Option<f64> = .None,
+    pub xtc_threshold: Option<f64> = .None,
+    pub repetition_penalty: Option<f64> = .None,
+    pub presence_penalty: Option<f64> = .None,
+    pub frequency_penalty: Option<f64> = .None,
+    pub dry_multiplier: Option<f64> = .None,
+    pub dry_base: Option<f64> = .None,
+    pub dry_allowed_length: Option<u32> = .None,
+    pub dry_penalty_last_n: Option<i32> = .None,
+    pub max_new_tokens: Option<u32> = .None,
+    pub suppress_tokens: Vec<i32> = [],
+}
+
 /// Model-bundle `generation_config.json` sampling defaults (Tier 2 in the authoritative precedence chain:
 /// `Explicit HTTP Request Param > Model generation_config.json > Server CLI Default`!).
 pub struct BundleSamplingDefaults {
@@ -3980,10 +4024,128 @@ pub struct BundleSamplingDefaults {
     pub eos_token_ids: Vec<i32> = [],
     pub bos_token_id: Option<i32> = .None,
     pub pad_token_id: Option<i32> = .None,
+    pub sampling_thinking: Option<SamplingThinkingOverlay> = .None,
+    pub suppress_tokens: Vec<i32> = [],
 }
 
 pub fn BundleSamplingDefaults.empty() -> BundleSamplingDefaults {
     BundleSamplingDefaults {}
+}
+
+priv fn parse_suppress_tokens_lenient(cur: std.json.Cursor) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let .Some(sc) = (cur.opt_field("suppress_tokens") catch { std.json.Bad { .. } => .None }) else {
+        return out
+    }
+    if (sc.kind() catch { std.json.Bad { .. } => .Null }) != .Array {
+        return out
+    }
+    let it = sc
+    while true {
+        let .Some(item) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+        if (item.kind() catch { std.json.Bad { .. } => .Null }) == .Number {
+            let v = item.as_i64() catch { std.json.Bad { .. } => -1i64 }
+            if v >= 0i64 && v <= 2147483647i64 {
+                let id = v.to_i32()
+                if !out.contains(id) {
+                    out.push(id)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_sampling_thinking_overlay_cursor(cur: std.json.Cursor) -> Option<SamplingThinkingOverlay> {
+    if (cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object {
+        return .None
+    }
+    let mnt = or_opt_u32(
+        cursor_opt_positive_u32_lenient(cur, "max_new_tokens"),
+        cursor_opt_positive_u32_lenient(cur, "max_tokens"),
+    )
+    let tfs_val = or_opt_f64(cursor_opt_f64_lenient(cur, "tfs_z"), cursor_opt_f64_lenient(cur, "tfs"))
+    let rep_val = or_opt_f64(cursor_opt_f64_lenient(cur, "repetition_penalty"), cursor_opt_f64_lenient(cur, "repeat_penalty"))
+    .Some(SamplingThinkingOverlay {
+        do_sample: cursor_opt_bool_lenient(cur, "do_sample"),
+        temperature: cursor_opt_f64_lenient(cur, "temperature"),
+        top_p: cursor_opt_f64_lenient(cur, "top_p"),
+        min_p: cursor_opt_f64_lenient(cur, "min_p"),
+        top_k: cursor_opt_i32_lenient(cur, "top_k"),
+        typical_p: cursor_opt_f64_lenient(cur, "typical_p"),
+        tfs_z: tfs_val,
+        xtc_probability: cursor_opt_f64_lenient(cur, "xtc_probability"),
+        xtc_threshold: cursor_opt_f64_lenient(cur, "xtc_threshold"),
+        repetition_penalty: rep_val,
+        presence_penalty: cursor_opt_f64_lenient(cur, "presence_penalty"),
+        frequency_penalty: cursor_opt_f64_lenient(cur, "frequency_penalty"),
+        dry_multiplier: cursor_opt_f64_lenient(cur, "dry_multiplier"),
+        dry_base: cursor_opt_f64_lenient(cur, "dry_base"),
+        dry_allowed_length: cursor_opt_positive_u32_lenient(cur, "dry_allowed_length"),
+        dry_penalty_last_n: cursor_opt_i32_lenient(cur, "dry_penalty_last_n"),
+        max_new_tokens: mnt,
+        suppress_tokens: parse_suppress_tokens_lenient(cur),
+    })
+}
+
+priv fn clone_thinking_overlay(o: SamplingThinkingOverlay) -> SamplingThinkingOverlay {
+    SamplingThinkingOverlay {
+        do_sample: o.do_sample,
+        temperature: o.temperature,
+        top_p: o.top_p,
+        min_p: o.min_p,
+        top_k: o.top_k,
+        typical_p: o.typical_p,
+        tfs_z: o.tfs_z,
+        xtc_probability: o.xtc_probability,
+        xtc_threshold: o.xtc_threshold,
+        repetition_penalty: o.repetition_penalty,
+        presence_penalty: o.presence_penalty,
+        frequency_penalty: o.frequency_penalty,
+        dry_multiplier: o.dry_multiplier,
+        dry_base: o.dry_base,
+        dry_allowed_length: o.dry_allowed_length,
+        dry_penalty_last_n: o.dry_penalty_last_n,
+        max_new_tokens: o.max_new_tokens,
+        suppress_tokens: o.suppress_tokens.view_of().to_vec(),
+    }
+}
+
+priv fn merge_thinking_overlay_opt(
+    base: Option<SamplingThinkingOverlay>,
+    over: Option<SamplingThinkingOverlay>,
+) -> Option<SamplingThinkingOverlay> {
+    match (base, over) {
+        (.None, .None) => .None,
+        (.Some(b), .None) => .Some(clone_thinking_overlay(b)),
+        (.None, .Some(o)) => .Some(clone_thinking_overlay(o)),
+        (.Some(b), .Some(o)) => {
+            let sup: Vec<i32> = b.suppress_tokens.view_of().to_vec()
+            for id in o.suppress_tokens {
+                if !sup.contains(id) { sup.push(id) }
+            }
+            .Some(SamplingThinkingOverlay {
+                do_sample: match o.do_sample { .Some(v) => .Some(v), .None => b.do_sample },
+                temperature: or_opt_f64(o.temperature, b.temperature),
+                top_p: or_opt_f64(o.top_p, b.top_p),
+                min_p: or_opt_f64(o.min_p, b.min_p),
+                top_k: match o.top_k { .Some(v) => .Some(v), .None => b.top_k },
+                typical_p: or_opt_f64(o.typical_p, b.typical_p),
+                tfs_z: or_opt_f64(o.tfs_z, b.tfs_z),
+                xtc_probability: or_opt_f64(o.xtc_probability, b.xtc_probability),
+                xtc_threshold: or_opt_f64(o.xtc_threshold, b.xtc_threshold),
+                repetition_penalty: or_opt_f64(o.repetition_penalty, b.repetition_penalty),
+                presence_penalty: or_opt_f64(o.presence_penalty, b.presence_penalty),
+                frequency_penalty: or_opt_f64(o.frequency_penalty, b.frequency_penalty),
+                dry_multiplier: or_opt_f64(o.dry_multiplier, b.dry_multiplier),
+                dry_base: or_opt_f64(o.dry_base, b.dry_base),
+                dry_allowed_length: or_opt_u32(o.dry_allowed_length, b.dry_allowed_length),
+                dry_penalty_last_n: match o.dry_penalty_last_n { .Some(v) => .Some(v), .None => b.dry_penalty_last_n },
+                max_new_tokens: or_opt_u32(o.max_new_tokens, b.max_new_tokens),
+                suppress_tokens: sup,
+            })
+        },
+    }
 }
 
 @inline(always)
@@ -4045,6 +4207,11 @@ pub fn BundleSamplingDefaults.from_json_object_cursor(cur: std.json.Cursor) -> R
         let bos_opt = cursor_opt_i32_lenient(cur, "bos_token_id")
         let pad_opt = cursor_opt_i32_lenient(cur, "pad_token_id")
         let rep_opt = or_opt_f64(cursor_opt_f64_lenient(cur, "repetition_penalty"), cursor_opt_f64_lenient(cur, "repeat_penalty"))
+        let suppress_ids = parse_suppress_tokens_lenient(cur)
+        let think_ov: Option<SamplingThinkingOverlay> = match cur.opt_field("sampling_thinking") catch { std.json.Bad { .. } => .None } {
+            .Some(stc) => parse_sampling_thinking_overlay_cursor(stc),
+            .None => .None,
+        }
 
         .Ok(BundleSamplingDefaults {
             do_sample: cursor_opt_bool_lenient(cur, "do_sample"),
@@ -4067,6 +4234,8 @@ pub fn BundleSamplingDefaults.from_json_object_cursor(cur: std.json.Cursor) -> R
             eos_token_ids: eos_ids,
             bos_token_id: bos_opt,
             pad_token_id: pad_opt,
+            sampling_thinking: think_ov,
+            suppress_tokens: suppress_ids,
         })
     } catch {
         std.json.Bad { at, .. } => .Err("invalid JSON at byte ${std.text.show(at)}"),
@@ -4083,6 +4252,12 @@ pub fn BundleSamplingDefaults.merge_overlay(
     for id in overlay.eos_token_ids {
         if !eos.contains(id) {
             eos.push(id)
+        }
+    }
+    let sup: Vec<i32> = base.suppress_tokens.view_of().to_vec()
+    for id in overlay.suppress_tokens {
+        if !sup.contains(id) {
+            sup.push(id)
         }
     }
     BundleSamplingDefaults {
@@ -4106,6 +4281,55 @@ pub fn BundleSamplingDefaults.merge_overlay(
         eos_token_ids: eos,
         bos_token_id: match overlay.bos_token_id { .Some(v) => .Some(v), .None => base.bos_token_id },
         pad_token_id: match overlay.pad_token_id { .Some(v) => .Some(v), .None => base.pad_token_id },
+        sampling_thinking: merge_thinking_overlay_opt(base.sampling_thinking, overlay.sampling_thinking),
+        suppress_tokens: sup,
+    }
+}
+
+/// Apply `bundle.sampling_thinking` overlay when `thinking_active == true`, preserving all
+/// unset fields and unioning `suppress_tokens`.
+pub fn BundleSamplingDefaults.for_thinking_mode(
+    bundle: BundleSamplingDefaults,
+    thinking_active: bool,
+) -> BundleSamplingDefaults {
+    if !thinking_active {
+        return BundleSamplingDefaults.merge_overlay(BundleSamplingDefaults.empty(), bundle)
+    }
+    let .Some(ov) = bundle.sampling_thinking else {
+        return BundleSamplingDefaults.merge_overlay(BundleSamplingDefaults.empty(), bundle)
+    }
+    let sup: Vec<i32> = bundle.suppress_tokens.view_of().to_vec()
+    for id in ov.suppress_tokens {
+        if !sup.contains(id) {
+            sup.push(id)
+        }
+    }
+    BundleSamplingDefaults {
+        do_sample: match ov.do_sample { .Some(v) => .Some(v), .None => bundle.do_sample },
+        temperature: or_opt_f64(ov.temperature, bundle.temperature),
+        top_p: or_opt_f64(ov.top_p, bundle.top_p),
+        min_p: or_opt_f64(ov.min_p, bundle.min_p),
+        top_k: match ov.top_k { .Some(v) => .Some(v), .None => bundle.top_k },
+        typical_p: or_opt_f64(ov.typical_p, bundle.typical_p),
+        tfs_z: or_opt_f64(ov.tfs_z, bundle.tfs_z),
+        xtc_probability: or_opt_f64(ov.xtc_probability, bundle.xtc_probability),
+        xtc_threshold: or_opt_f64(ov.xtc_threshold, bundle.xtc_threshold),
+        repetition_penalty: or_opt_f64(ov.repetition_penalty, bundle.repetition_penalty),
+        presence_penalty: or_opt_f64(ov.presence_penalty, bundle.presence_penalty),
+        frequency_penalty: or_opt_f64(ov.frequency_penalty, bundle.frequency_penalty),
+        dry_multiplier: or_opt_f64(ov.dry_multiplier, bundle.dry_multiplier),
+        dry_base: or_opt_f64(ov.dry_base, bundle.dry_base),
+        dry_allowed_length: or_opt_u32(ov.dry_allowed_length, bundle.dry_allowed_length),
+        dry_penalty_last_n: match ov.dry_penalty_last_n { .Some(v) => .Some(v), .None => bundle.dry_penalty_last_n },
+        max_new_tokens: or_opt_u32(ov.max_new_tokens, bundle.max_new_tokens),
+        eos_token_ids: bundle.eos_token_ids.view_of().to_vec(),
+        bos_token_id: bundle.bos_token_id,
+        pad_token_id: bundle.pad_token_id,
+        sampling_thinking: match bundle.sampling_thinking {
+            .Some(st) => .Some(clone_thinking_overlay(st)),
+            .None => .None,
+        },
+        suppress_tokens: sup,
     }
 }
 
@@ -4166,6 +4390,13 @@ pub fn resolve_sampling_params_precedence(
         .None => server_cli_defaults.dry_sequence_breakers.view_of().to_vec(),
     }
 
+    let resolved_suppress: Vec<i32> = bundle.suppress_tokens.view_of().to_vec()
+    for stid in server_cli_defaults.suppress_tokens {
+        if !resolved_suppress.contains(stid) {
+            resolved_suppress.push(stid)
+        }
+    }
+
     RawSamplingParams {
         temperature: resolved_temp,
         top_p: http_req.top_p ?? bundle.top_p ?? server_cli_defaults.top_p,
@@ -4191,6 +4422,7 @@ pub fn resolve_sampling_params_precedence(
         dry_penalty_last_n: http_req.dry_penalty_last_n ?? bundle.dry_penalty_last_n ?? server_cli_defaults.dry_penalty_last_n,
         dry_sequence_breakers: resolved_breakers,
         best_of: match http_req.best_of { .Some(bo) => .Some(bo), .None => server_cli_defaults.best_of },
+        suppress_tokens: resolved_suppress,
     }
 }
 
