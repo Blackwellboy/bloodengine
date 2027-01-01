@@ -10054,7 +10054,8 @@ static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len) {
             if (L.d_ckv_scale) total += static_cast<size_t>(rows) * 16ULL * sizeof(float);
             if (L.d_kpe_scale) total += static_cast<size_t>(rows) * 2ULL * sizeof(float);
             if (L.d_k_tok_cache) total += static_cast<size_t>(seq_len) * hy::kIdxHeadDim * sizeof(float);
-            if (L.d_k_grp_cache) total += static_cast<size_t>(std::min<uint32_t>((seq_len + 63u) >> 6u, L.max_groups)) * hy::kIdxHeadDim * sizeof(float);
+            // Only complete groups are pooled. The raw keys above cover a partial group.
+            if (L.d_k_grp_cache) total += static_cast<size_t>(std::min<uint32_t>(seq_len / hy::kIdxCompress, L.max_groups)) * hy::kIdxHeadDim * sizeof(float);
         }
     } else if (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->loaded) {
         using namespace bloodengine::spark::ling33;
@@ -10321,7 +10322,7 @@ static bool spark_copy_state_tail(
                 if (L.d_ckv_scale && !xfer_dev(L.d_ckv_scale, static_cast<size_t>(rows) * 16ULL * sizeof(float), true, false)) return false;
                 if (L.d_kpe_scale && !xfer_dev(L.d_kpe_scale, static_cast<size_t>(rows) * 2ULL * sizeof(float), true, false)) return false;
                 if (L.d_k_tok_cache && !xfer_dev(L.d_k_tok_cache, static_cast<size_t>(seq_len) * hy::kIdxHeadDim * sizeof(float), true, false)) return false;
-                if (L.d_k_grp_cache && !xfer_dev(L.d_k_grp_cache, static_cast<size_t>(std::min<uint32_t>((seq_len + 63u) >> 6u, L.max_groups)) * hy::kIdxHeadDim * sizeof(float), true, false)) return false;
+                if (L.d_k_grp_cache && !xfer_dev(L.d_k_grp_cache, static_cast<size_t>(std::min<uint32_t>(seq_len / hy::kIdxCompress, L.max_groups)) * hy::kIdxHeadDim * sizeof(float), true, false)) return false;
             }
         } else if (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->loaded) {
             using namespace bloodengine::spark::ling33;
