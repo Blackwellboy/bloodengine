@@ -66,6 +66,7 @@ enum Moe3DKind : uint32_t {
     MOE3D_AFFINE = 3, /* 2/3/4/6/8b unsigned affine: q U32 [E,N,W], s BF16 [E,N,K/gs], b BF16 [E,N,K/gs] */
     MOE3D_NVFP4  = 4, /* E2M1 U8 [E,N,K/2] + UE4M3 U8 [E,N,K/16] + global_mult F32 [E] */
     MOE3D_MXFP8  = 5, /* OCP MXFP8: F8_E4M3 U8 [E,N,K] + UE8M0 U8 [E,N,K/32], group_size=32, scale=exp2(u8-127) */
+    MOE3D_EXL3   = 6, /* Native 3D EXL3 trellis: U16 [E,K_pad/16,N_pad/16,8*bits2] + d_s=sv F32 [E,N] + d_su F32 [K] or [E,K] */
 };
 
 enum Moe3DRouteKind : uint32_t {
@@ -97,9 +98,33 @@ struct Moe3DProj {
     uint32_t stride_n   = 0;         /* Total rows per expert in d_w/d_s/d_b (0 => N) */
     bloodengine::spark::w15b::BeCompactUe8m0View compact_s{}; /* Optional 0-ULP 1b/2b UE8M0 compact scale view (MOE3D_MXFP8) */
     uint32_t compact_s_owned = 0u;   /* 1 when compact_s GPU buffers are owned by this Moe3DProj */
+    uint32_t exl3_bits2         = 0u; /* MOE3D_EXL3 half-bits (3=1.5b,4=2b,5=2.5b,6=3b,7=3.5b,8=4b,12=6b,16=8b; 0=>bits*2) */
+    uint32_t exl3_variant       = 2u; /* MOE3D_EXL3 codebook variant: 0=QTIP, 1=MCG, 2=MUL1 */
+    uint32_t exl3_n_pad         = 0u; /* MOE3D_EXL3 padded N (multiple of 128; 0 => round_up_128(N)) */
+    uint32_t exl3_k_pad         = 0u; /* MOE3D_EXL3 padded K (multiple of 128; 0 => round_up_128(K)) */
+    uint32_t exl3_su_per_expert = 0u; /* MOE3D_EXL3: 0 => shared d_su[K], 1 => per-expert d_su[E, K] */
 
     __host__ __device__ __forceinline__ uint32_t eff_stride_n() const {
         return (stride_n != 0u) ? stride_n : N;
+    }
+
+    __host__ __device__ __forceinline__ uint32_t eff_exl3_bits2() const {
+        return (exl3_bits2 != 0u) ? exl3_bits2 : (bits << 1u);
+    }
+
+    __host__ __device__ __forceinline__ uint32_t eff_exl3_n_pad() const {
+        return (exl3_n_pad != 0u) ? exl3_n_pad : ((N + 127u) & ~127u);
+    }
+
+    __host__ __device__ __forceinline__ uint32_t eff_exl3_k_pad() const {
+        return (exl3_k_pad != 0u) ? exl3_k_pad : ((K + 127u) & ~127u);
+    }
+
+    __host__ __device__ __forceinline__ size_t eff_exl3_expert_u16_stride() const {
+        const size_t tk = static_cast<size_t>(eff_exl3_k_pad() >> 4u);
+        const size_t tn = static_cast<size_t>(eff_exl3_n_pad() >> 4u);
+        const size_t w  = static_cast<size_t>(eff_exl3_bits2() << 3u);
+        return tk * tn * w;
     }
 
     __host__ __device__ __forceinline__ bool has_compact_ue8m0() const {
@@ -143,6 +168,8 @@ struct Moe3DProj {
         compact_s = bloodengine::spark::w15b::BeCompactUe8m0View{};
         kind = MOE3D_NONE;
         E = N = K = bits = gs = wpr = O = row_offset = stride_n = 0u;
+        exl3_bits2 = exl3_n_pad = exl3_k_pad = exl3_su_per_expert = 0u;
+        exl3_variant = 2u;
     }
 };
 
@@ -3248,6 +3275,1569 @@ static __global__ __launch_bounds__(128, 4) void k_moe3d_down_coop_affine_f32(
     BE_PDL_TAIL();
 }
 
+/* --- 6g. Native Stacked 3D EXL3 MoE (M=1..16 Law-7 0-ULP, >= 230 GB/s, clamp_lim, ascending-k!) --- */
+
+static __device__ __forceinline__ uint4 moe3d_exl3_ld_u4(const uint4* base, size_t idx) {
+    return load_u4_l1_noalloc(base, idx);
+}
+
+static __device__ __forceinline__ uint4 moe3d_exl3_ld_u4_l256(const uint4* base, size_t idx) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    uint4 out;
+    const void* addr = static_cast<const void*>(base + idx);
+    asm("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w) : "l"(addr));
+    return out;
+#else
+    return __ldg(base + idx);
+#endif
+}
+
+static __device__ __forceinline__ uint16_t moe3d_exl3_ld_u16(const uint16_t* base, size_t idx) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    uint16_t out;
+    asm("ld.global.nc.L1::no_allocate.u16 %0, [%1];"
+        : "=h"(out) : "l"(base + idx));
+    return out;
+#else
+    return __ldg(base + idx);
+#endif
+}
+
+static __device__ __forceinline__ float moe3d_exl3_fp16_to_f32(uint16_t bits) {
+    __half h;
+    memcpy(&h, &bits, sizeof(uint16_t));
+    return __half2float(h);
+}
+
+static __device__ __forceinline__ float moe3d_exl3_decode_codebook(uint16_t state, uint32_t variant) {
+    const uint32_t x = static_cast<uint32_t>(state);
+    if (variant == 2u) {
+        const uint32_t p = x * 0x83dcd12du;
+        const uint32_t biased_bits = __dp4a(p, 0x01010101u, 0x4B000000u);
+        const float v = fmaf(__uint_as_float(biased_bits), 0.00676727294921875f, -56771.453125f);
+        return __half2float(__float2half_rn(v));
+    }
+    const uint32_t p = (variant == 0u) ? (x * 89226354u + 64248484u) : (x * 0xcbac1fedu);
+    const uint32_t h = (p & 0x8fff8fffu) ^ 0x3b603b60u;
+    const float f0 = moe3d_exl3_fp16_to_f32(static_cast<uint16_t>(h & 0xFFFFu));
+    const float f1 = moe3d_exl3_fp16_to_f32(static_cast<uint16_t>(h >> 16u));
+    return __half2float(__float2half_rn(f0 + f1));
+}
+
+/* Zero-I2F pairwise cvt.rn.f16x2.f32 pure-register decode for EXL3 VARIANT == 2 (MUL1) */
+static __device__ __forceinline__ void moe3d_exl3_decode_mul1_pair(
+    uint16_t st0, uint16_t st1, float& w0, float& w1)
+{
+    const uint32_t b0 = __dp4a(static_cast<uint32_t>(st0) * 0x83dcd12du, 0x01010101u, 0x4B000000u);
+    const uint32_t b1 = __dp4a(static_cast<uint32_t>(st1) * 0x83dcd12du, 0x01010101u, 0x4B000000u);
+    const float v0 = fmaf(__uint_as_float(b0), 0.00676727294921875f, -56771.453125f);
+    const float v1 = fmaf(__uint_as_float(b1), 0.00676727294921875f, -56771.453125f);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint32_t pk;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(pk) : "f"(v0), "f"(v1));
+    w0 = moe3d_exl3_fp16_to_f32(static_cast<uint16_t>(pk & 0xFFFFu));
+    w1 = moe3d_exl3_fp16_to_f32(static_cast<uint16_t>(pk >> 16u));
+#else
+    w0 = __half2float(__float2half_rn(v0));
+    w1 = __half2float(__float2half_rn(v1));
+#endif
+}
+
+static __device__ __forceinline__ void moe3d_exl3_decode_lane8_bits8_word_mul1(
+    uint32_t w_curr, uint32_t lane, float (&w)[8])
+{
+    const uint32_t w_prev = __shfl_sync(0xffffffffu, w_curr, static_cast<int>((lane - 1u) & 31u));
+    moe3d_exl3_decode_mul1_pair(
+        static_cast<uint16_t>(__funnelshift_l(w_curr, w_prev, 20u) >> 16u),
+        static_cast<uint16_t>(__funnelshift_l(w_curr, w_prev, 24u) >> 16u), w[0], w[1]);
+    moe3d_exl3_decode_mul1_pair(
+        static_cast<uint16_t>(__funnelshift_l(w_curr, w_prev, 28u) >> 16u),
+        static_cast<uint16_t>(w_curr >> 16u), w[2], w[3]);
+    moe3d_exl3_decode_mul1_pair(
+        static_cast<uint16_t>((w_curr >> 12u) & 0xFFFFu),
+        static_cast<uint16_t>((w_curr >>  8u) & 0xFFFFu), w[4], w[5]);
+    moe3d_exl3_decode_mul1_pair(
+        static_cast<uint16_t>((w_curr >>  4u) & 0xFFFFu),
+        static_cast<uint16_t>(w_curr & 0xFFFFu), w[6], w[7]);
+}
+
+static __device__ __forceinline__ void moe3d_exl3_decode_lane8_bits8_word(
+    uint32_t w_curr, uint32_t lane, uint32_t variant, float (&w)[8])
+{
+    const uint32_t w_prev = __shfl_sync(0xffffffffu, w_curr, static_cast<int>((lane - 1u) & 31u));
+    w[0] = moe3d_exl3_decode_codebook(static_cast<uint16_t>(__funnelshift_l(w_curr, w_prev, 20u) >> 16u), variant);
+    w[1] = moe3d_exl3_decode_codebook(static_cast<uint16_t>(__funnelshift_l(w_curr, w_prev, 24u) >> 16u), variant);
+    w[2] = moe3d_exl3_decode_codebook(static_cast<uint16_t>(__funnelshift_l(w_curr, w_prev, 28u) >> 16u), variant);
+    w[3] = moe3d_exl3_decode_codebook(static_cast<uint16_t>(w_curr >> 16u), variant);
+    w[4] = moe3d_exl3_decode_codebook(static_cast<uint16_t>((w_curr >> 12u) & 0xFFFFu), variant);
+    w[5] = moe3d_exl3_decode_codebook(static_cast<uint16_t>((w_curr >>  8u) & 0xFFFFu), variant);
+    w[6] = moe3d_exl3_decode_codebook(static_cast<uint16_t>((w_curr >>  4u) & 0xFFFFu), variant);
+    w[7] = moe3d_exl3_decode_codebook(static_cast<uint16_t>(w_curr & 0xFFFFu), variant);
+}
+
+template <uint32_t BITS2_SPEC>
+static __device__ __forceinline__ void moe3d_exl3_extract_states8_from_smem(
+    const uint32_t* __restrict__ st_p,
+    uint32_t wi0, uint32_t wi1, uint32_t wi2, uint32_t wi3,
+    uint32_t bit0,
+    uint16_t (&st)[8])
+{
+    const uint32_t w0   = st_p[wi0];
+    const uint32_t w1   = st_p[wi1];
+    const uint32_t win0 = __funnelshift_l(w1, w0, bit0);
+    if constexpr (BITS2_SPEC <= 4u) {
+        (void)wi2; (void)wi3;
+        constexpr uint32_t d0 = ((1u * BITS2_SPEC) >> 1u) - (BITS2_SPEC >> 1u);
+        constexpr uint32_t d1 = ((2u * BITS2_SPEC) >> 1u) - (BITS2_SPEC >> 1u);
+        constexpr uint32_t d2 = ((3u * BITS2_SPEC) >> 1u) - (BITS2_SPEC >> 1u);
+        constexpr uint32_t d3 = ((4u * BITS2_SPEC) >> 1u) - (BITS2_SPEC >> 1u);
+        constexpr uint32_t d4 = ((5u * BITS2_SPEC) >> 1u) - (BITS2_SPEC >> 1u);
+        constexpr uint32_t d5 = ((6u * BITS2_SPEC) >> 1u) - (BITS2_SPEC >> 1u);
+        constexpr uint32_t d6 = ((7u * BITS2_SPEC) >> 1u) - (BITS2_SPEC >> 1u);
+        constexpr uint32_t d7 = ((8u * BITS2_SPEC) >> 1u) - (BITS2_SPEC >> 1u);
+        st[0] = static_cast<uint16_t>(win0 >> (16u - d0));
+        st[1] = static_cast<uint16_t>(win0 >> (16u - d1));
+        st[2] = static_cast<uint16_t>(win0 >> (16u - d2));
+        st[3] = static_cast<uint16_t>(win0 >> (16u - d3));
+        st[4] = static_cast<uint16_t>(win0 >> (16u - d4));
+        st[5] = static_cast<uint16_t>(win0 >> (16u - d5));
+        st[6] = static_cast<uint16_t>(win0 >> (16u - d6));
+        st[7] = static_cast<uint16_t>(win0 >> (16u - d7));
+    } else {
+        const uint32_t w2   = st_p[wi2];
+        const uint32_t win1 = __funnelshift_l(w2, w1, bit0);
+        const uint32_t win2 = (BITS2_SPEC > 12u) ? __funnelshift_l(st_p[wi3], w2, bit0) : 0u;
+        auto pick = [&](auto j_tag) -> uint16_t {
+            constexpr uint32_t j = decltype(j_tag)::value;
+            constexpr uint32_t d = (((j + 1u) * BITS2_SPEC) >> 1u) - (BITS2_SPEC >> 1u);
+            if constexpr (d <= 16u)      return static_cast<uint16_t>(win0 >> (16u - d));
+            else if constexpr (d < 32u)  return static_cast<uint16_t>(__funnelshift_l(win1, win0, d) >> 16u);
+            else if constexpr (d <= 48u) return static_cast<uint16_t>(win1 >> (48u - d));
+            else                         return static_cast<uint16_t>(__funnelshift_l(win2, win1, d - 32u) >> 16u);
+        };
+        st[0] = pick(std::integral_constant<uint32_t, 0u>{});
+        st[1] = pick(std::integral_constant<uint32_t, 1u>{});
+        st[2] = pick(std::integral_constant<uint32_t, 2u>{});
+        st[3] = pick(std::integral_constant<uint32_t, 3u>{});
+        st[4] = pick(std::integral_constant<uint32_t, 4u>{});
+        st[5] = pick(std::integral_constant<uint32_t, 5u>{});
+        st[6] = pick(std::integral_constant<uint32_t, 6u>{});
+        st[7] = pick(std::integral_constant<uint32_t, 7u>{});
+    }
+}
+
+static __device__ __forceinline__ void moe3d_exl3_decode_lane8_generic(
+    const uint16_t* __restrict__ tile_u16,
+    uint32_t*       __restrict__ s_ring,
+    uint32_t lane, uint32_t bits2, uint32_t variant, float (&w)[8])
+{
+    const uint32_t n_u32     = bits2 << 2u;
+    const uint32_t ring_bits = bits2 << 7u;
+    if ((reinterpret_cast<uintptr_t>(tile_u16) & 15ULL) == 0ULL) {
+        if (lane < bits2) {
+            const uint4 v = moe3d_exl3_ld_u4(reinterpret_cast<const uint4*>(tile_u16), lane);
+            const uint32_t o = lane << 2u;
+            s_ring[o + 0u] = v.x; s_ring[o + 1u] = v.y; s_ring[o + 2u] = v.z; s_ring[o + 3u] = v.w;
+        }
+    } else if ((reinterpret_cast<uintptr_t>(tile_u16) & 3ULL) == 0ULL) {
+        const uint32_t* p32 = reinterpret_cast<const uint32_t*>(tile_u16);
+        for (uint32_t i = lane; i < n_u32; i += 32u) s_ring[i] = load_u32_l1_noalloc(p32, i);
+    } else {
+        for (uint32_t i = lane; i < n_u32; i += 32u) {
+            const uint32_t lo = static_cast<uint32_t>(moe3d_exl3_ld_u16(tile_u16, (i << 1u) + 0u));
+            const uint32_t hi = static_cast<uint32_t>(moe3d_exl3_ld_u16(tile_u16, (i << 1u) + 1u));
+            s_ring[i] = lo | (hi << 16u);
+        }
+    }
+    __syncwarp();
+    if (lane == 0u) s_ring[n_u32] = s_ring[0];
+    __syncwarp();
+
+    const uint32_t i_base = lane << 3u;
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        const uint32_t end   = ((i_base + j + 1u) * bits2) >> 1u;
+        const uint32_t start = (end >= 16u) ? (end - 16u) : (end + ring_bits - 16u);
+        const uint32_t wi    = start >> 5u;
+        const uint32_t bit   = start & 31u;
+        const uint16_t st    = static_cast<uint16_t>(__funnelshift_l(s_ring[wi + 1u], s_ring[wi], bit) >> 16u);
+        w[j] = moe3d_exl3_decode_codebook(st, variant);
+    }
+    __syncwarp();
+}
+
+static __device__ __forceinline__ float moe3d_exl3_fwht128_warp(float v, uint32_t lane) {
+    #pragma unroll
+    for (uint32_t st = 1u; st < 32u; st <<= 1u) {
+        const float partner = __shfl_xor_sync(0xffffffffu, v, static_cast<int>(st));
+        v = ((lane & st) == 0u) ? (v + partner) : (partner - v);
+    }
+    return v;
+}
+
+static __device__ __forceinline__ float moe3d_exl3_fwht128_cross(const float* s_buf128, uint32_t ltid) {
+    const uint32_t lw   = ltid >> 5u;
+    const uint32_t lane = ltid & 31u;
+    const float x0 = s_buf128[lane];
+    const float x1 = s_buf128[32u + lane];
+    const float x2 = s_buf128[64u + lane];
+    const float x3 = s_buf128[96u + lane];
+    const float a  = ((lw & 1u) != 0u) ? (x0 - x1) : (x0 + x1);
+    const float b  = ((lw & 1u) != 0u) ? (x2 - x3) : (x2 + x3);
+    return ((lw & 2u) != 0u) ? (a - b) : (a + b);
+}
+
+/* Input 7-stage FWHT-128 + optional shared or per-expert su scale for MOE3D_EXL3 */
+static __global__ __launch_bounds__(128, 8) void k_moe3d_exl3_fwht128_in(
+    const float*   __restrict__ x_in,
+    const float*   __restrict__ d_su,
+    const int32_t* __restrict__ top_ids,
+    float*         __restrict__ x_rot,
+    uint32_t M, uint32_t top_k, uint32_t K_in, uint32_t K_pad,
+    uint32_t E_loc, uint32_t ep_start, uint32_t ep_end,
+    uint32_t per_slot_in, uint32_t su_per_expert)
+{
+    BE_PDL_ENTRY();
+    __shared__ float s_buf[128];
+    const uint32_t blk   = blockIdx.x;
+    const uint32_t row_y = blockIdx.y;
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t lane  = tid & 31u;
+    const uint32_t d     = (blk << 7u) + tid;
+    const uint32_t n_rows = (per_slot_in != 0u || su_per_expert != 0u) ? (M * top_k) : M;
+
+    if (row_y < n_rows && (blk << 7u) < K_pad) {
+        bool active = true;
+        uint32_t le = 0u;
+        if (su_per_expert != 0u) {
+            const int32_t gid = top_ids[row_y];
+            if (gid < static_cast<int32_t>(ep_start) || gid >= static_cast<int32_t>(ep_end)) {
+                active = false;
+            } else {
+                le = static_cast<uint32_t>(gid) - ep_start;
+                if (le >= E_loc) active = false;
+            }
+        }
+        float v = 0.0f;
+        if (active && d < K_in) {
+            const uint32_t src_row = (per_slot_in != 0u)
+                ? row_y
+                : ((su_per_expert != 0u) ? (row_y / top_k) : row_y);
+            v = __ldg(&x_in[static_cast<size_t>(src_row) * K_in + d]);
+            if (d_su != nullptr) {
+                const size_t su_idx = (su_per_expert != 0u)
+                    ? (static_cast<size_t>(le) * K_in + d)
+                    : static_cast<size_t>(d);
+                v *= __ldg(&d_su[su_idx]);
+            }
+        }
+        s_buf[tid] = moe3d_exl3_fwht128_warp(v, lane);
+        __syncthreads();
+        x_rot[static_cast<size_t>(row_y) * K_pad + d] = moe3d_exl3_fwht128_cross(s_buf, tid);
+    }
+    BE_PDL_TAIL();
+}
+
+/* M == 1 (Single-Slot per CTA) Fused Stacked 3D EXL3 Gate+Up+FWHT-128+SwiGLU(+optional fused Down su+FWHT-128!) */
+template <uint32_t BITS2_SPEC>
+static __global__ __launch_bounds__(256, (BITS2_SPEC == 0u || BITS2_SPEC >= 12u) ? 2 : 3)
+void k_moe3d_gu_coop_exl3_m1(
+    Moe3DProj gate, Moe3DProj up,
+    const int32_t* __restrict__ top_ids,
+    const float*   __restrict__ x_rot_g,
+    const float*   __restrict__ x_rot_u,
+    float*         __restrict__ act_out,
+    const float*   __restrict__ down_su,
+    uint32_t       down_su_per_expert,
+    float*         __restrict__ act_rot_out,
+    uint32_t top_k, uint32_t act_kind, float clamp_limit,
+    uint32_t ep_start, uint32_t ep_end)
+{
+    BE_PDL_ENTRY();
+    const uint32_t tn_base = blockIdx.x << 3u; /* 8 tn tiles = 128 cols = 1 FWHT-128 block */
+    const uint32_t ms      = blockIdx.y;
+    const uint32_t K_pad   = gate.eff_exl3_k_pad();
+    const uint32_t N_pad   = gate.eff_exl3_n_pad();
+    const uint32_t tk      = K_pad >> 4u;
+    const uint32_t tn      = N_pad >> 4u;
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t warp    = tid >> 5u;
+    const uint32_t tg      = warp >> 2u;
+    const uint32_t kw      = warp & 3u;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t k_off   = (lane & 3u) << 1u;
+    const uint32_t bits2   = gate.eff_exl3_bits2();
+    const uint32_t variant = gate.exl3_variant;
+
+    const bool valid_cta = (ms < top_k && tn_base < tn);
+    uint32_t local_e = 0u;
+    bool active_e = false;
+    if (valid_cta) {
+        const int32_t gid = top_ids[ms];
+        if (gid >= static_cast<int32_t>(ep_start) && gid < static_cast<int32_t>(ep_end)) {
+            local_e = static_cast<uint32_t>(gid) - ep_start;
+            active_e = (local_e < gate.E && local_e < up.E);
+        }
+    }
+
+    if constexpr (BITS2_SPEC == 0u) {
+        __shared__ __align__(16) union {
+            uint32_t ring[8][65];
+            struct { float red_g[8][4][17]; float red_u[8][4][17]; } r;
+            float fwht[2][128];
+        } s_mem;
+
+        if (valid_cta) {
+            const uint32_t d = (tn_base << 4u) + (tid & 127u);
+            if (!active_e) {
+                if ((tid >> 7u) == 0u) {
+                    if (d < gate.N && act_out != nullptr) act_out[static_cast<size_t>(ms) * gate.N + d] = 0.0f;
+                    if (act_rot_out != nullptr) act_rot_out[static_cast<size_t>(ms) * N_pad + d] = 0.0f;
+                }
+            } else {
+                const uint32_t words = bits2 << 3u;
+                const size_t exp_stride_u16 = gate.eff_exl3_expert_u16_stride();
+                const uint16_t* tg_base = reinterpret_cast<const uint16_t*>(gate.d_w) + static_cast<size_t>(local_e) * exp_stride_u16;
+                const uint16_t* tu_base = reinterpret_cast<const uint16_t*>(up.d_w)   + static_cast<size_t>(local_e) * exp_stride_u16;
+                const size_t tile_stride_u16 = static_cast<size_t>(tn) * words;
+                const float* xmg = x_rot_g + static_cast<size_t>(gate.exl3_su_per_expert ? ms : 0u) * K_pad;
+                const float* xmu = (x_rot_u ? x_rot_u : x_rot_g) + static_cast<size_t>(up.exl3_su_per_expert ? ms : 0u) * K_pad;
+
+                float ag0[4], ag1[4], au0[4], au1[4];
+                #pragma unroll
+                for (uint32_t t = 0u; t < 4u; ++t) { ag0[t] = 0.0f; ag1[t] = 0.0f; au0[t] = 0.0f; au1[t] = 0.0f; }
+
+                for (uint32_t tk_idx = kw; tk_idx < tk; tk_idx += 4u) {
+                    const uint32_t kb = (tk_idx << 4u) + k_off;
+                    const float2 xga = __ldg(reinterpret_cast<const float2*>(xmg + kb));
+                    const float2 xgb = __ldg(reinterpret_cast<const float2*>(xmg + kb + 8u));
+                    const float2 xua = (xmu == xmg) ? xga : __ldg(reinterpret_cast<const float2*>(xmu + kb));
+                    const float2 xub = (xmu == xmg) ? xgb : __ldg(reinterpret_cast<const float2*>(xmu + kb + 8u));
+                    const size_t row_off = static_cast<size_t>(tk_idx) * tile_stride_u16
+                                         + static_cast<size_t>(tn_base + (tg << 2u)) * words;
+                    #pragma unroll
+                    for (uint32_t t = 0u; t < 4u; ++t) {
+                        float wg[8], wu[8];
+                        moe3d_exl3_decode_lane8_generic(tg_base + row_off + static_cast<size_t>(t) * words, s_mem.ring[warp], lane, bits2, variant, wg);
+                        ag0[t] = fmaf(wg[0], xga.x, fmaf(wg[1], xga.y, fmaf(wg[2], xgb.x, fmaf(wg[3], xgb.y, ag0[t]))));
+                        ag1[t] = fmaf(wg[4], xga.x, fmaf(wg[5], xga.y, fmaf(wg[6], xgb.x, fmaf(wg[7], xgb.y, ag1[t]))));
+                        moe3d_exl3_decode_lane8_generic(tu_base + row_off + static_cast<size_t>(t) * words, s_mem.ring[warp], lane, bits2, variant, wu);
+                        au0[t] = fmaf(wu[0], xua.x, fmaf(wu[1], xua.y, fmaf(wu[2], xub.x, fmaf(wu[3], xub.y, au0[t]))));
+                        au1[t] = fmaf(wu[4], xua.x, fmaf(wu[5], xua.y, fmaf(wu[6], xub.x, fmaf(wu[7], xub.y, au1[t]))));
+                    }
+                }
+                __syncthreads();
+                const uint32_t tc0 = lane >> 2u;
+                #pragma unroll
+                for (uint32_t t = 0u; t < 4u; ++t) {
+                    const uint32_t tl = (tg << 2u) + t;
+                    ag0[t] += __shfl_xor_sync(0xffffffffu, ag0[t], 1); ag0[t] += __shfl_xor_sync(0xffffffffu, ag0[t], 2);
+                    ag1[t] += __shfl_xor_sync(0xffffffffu, ag1[t], 1); ag1[t] += __shfl_xor_sync(0xffffffffu, ag1[t], 2);
+                    au0[t] += __shfl_xor_sync(0xffffffffu, au0[t], 1); au0[t] += __shfl_xor_sync(0xffffffffu, au0[t], 2);
+                    au1[t] += __shfl_xor_sync(0xffffffffu, au1[t], 1); au1[t] += __shfl_xor_sync(0xffffffffu, au1[t], 2);
+                    if ((lane & 3u) == 0u) {
+                        s_mem.r.red_g[tl][kw][tc0]      = ag0[t];
+                        s_mem.r.red_g[tl][kw][tc0 + 8u] = ag1[t];
+                        s_mem.r.red_u[tl][kw][tc0]      = au0[t];
+                        s_mem.r.red_u[tl][kw][tc0 + 8u] = au1[t];
+                    }
+                }
+                __syncthreads();
+
+                const uint32_t grp  = tid >> 7u;
+                const uint32_t ltid = tid & 127u;
+                const uint32_t tl   = ltid >> 4u;
+                const uint32_t tc   = ltid & 15u;
+                float val = (grp == 0u)
+                    ? (((s_mem.r.red_g[tl][0][tc] + s_mem.r.red_g[tl][1][tc]) + s_mem.r.red_g[tl][2][tc]) + s_mem.r.red_g[tl][3][tc])
+                    : (((s_mem.r.red_u[tl][0][tc] + s_mem.r.red_u[tl][1][tc]) + s_mem.r.red_u[tl][2][tc]) + s_mem.r.red_u[tl][3][tc]);
+                __syncthreads();
+
+                s_mem.fwht[grp][ltid] = moe3d_exl3_fwht128_warp(val, lane);
+                __syncthreads();
+                val = moe3d_exl3_fwht128_cross(s_mem.fwht[grp], ltid);
+                __syncthreads();
+                if (grp == 1u) s_mem.fwht[1][ltid] = val;
+                __syncthreads();
+
+                float act = 0.0f;
+                if (grp == 0u) {
+                    const float* svg = reinterpret_cast<const float*>(gate.d_s);
+                    const float* svu = reinterpret_cast<const float*>(up.d_s);
+                    const float sc_g = (svg && d < gate.N) ? __ldg(&svg[static_cast<size_t>(local_e) * gate.eff_stride_n() + gate.row_offset + d]) : 1.0f;
+                    const float sc_u = (svu && d < up.N)   ? __ldg(&svu[static_cast<size_t>(local_e) * up.eff_stride_n()   + up.row_offset   + d]) : 1.0f;
+                    const float gv   = val * (sc_g * (1.0f / 128.0f));
+                    const float uv   = s_mem.fwht[1][ltid] * (sc_u * (1.0f / 128.0f));
+                    act = moe3d_apply_act(gv, uv, act_kind, clamp_limit);
+                    if (d < gate.N && act_out != nullptr) act_out[static_cast<size_t>(ms) * gate.N + d] = act;
+                }
+                if (act_rot_out != nullptr) {
+                    float rv = 0.0f;
+                    if (grp == 0u && d < gate.N) {
+                        const float su_v = down_su
+                            ? __ldg(&down_su[down_su_per_expert ? (static_cast<size_t>(local_e) * gate.N + d) : static_cast<size_t>(d)])
+                            : 1.0f;
+                        rv = act * su_v;
+                    }
+                    if (grp == 0u) s_mem.fwht[0][ltid] = moe3d_exl3_fwht128_warp(rv, lane);
+                    __syncthreads();
+                    if (grp == 0u) act_rot_out[static_cast<size_t>(ms) * N_pad + d] = moe3d_exl3_fwht128_cross(s_mem.fwht[0], ltid);
+                }
+            }
+        }
+    } else {
+        constexpr uint32_t n_u32     = BITS2_SPEC << 2u;
+        constexpr uint32_t ring_bits = BITS2_SPEC << 7u;
+        constexpr uint32_t slab_u32  = 4u * n_u32;
+        constexpr uint32_t max_u4    = 4u * BITS2_SPEC;
+        constexpr bool     USE_L256  = (BITS2_SPEC == 3u || BITS2_SPEC == 5u || BITS2_SPEC == 8u);
+        (void)bits2;
+
+        __shared__ __align__(16) union {
+            uint32_t tile[8][slab_u32];
+            struct { float red_g[8][4][17]; float red_u[8][4][17]; } r;
+            float fwht[2][128];
+        } s_mem;
+
+        if (valid_cta) {
+            const uint32_t d = (tn_base << 4u) + (tid & 127u);
+            if (!active_e) {
+                if ((tid >> 7u) == 0u) {
+                    if (d < gate.N && act_out != nullptr) act_out[static_cast<size_t>(ms) * gate.N + d] = 0.0f;
+                    if (act_rot_out != nullptr) act_rot_out[static_cast<size_t>(ms) * N_pad + d] = 0.0f;
+                }
+            } else {
+                const size_t exp_stride_u16 = gate.eff_exl3_expert_u16_stride();
+                const uint4* base_g = reinterpret_cast<const uint4*>(
+                    reinterpret_cast<const uint16_t*>(gate.d_w) + static_cast<size_t>(local_e) * exp_stride_u16
+                    + static_cast<size_t>(tn_base + (tg << 2u)) * (BITS2_SPEC << 3u));
+                const uint4* base_u = reinterpret_cast<const uint4*>(
+                    reinterpret_cast<const uint16_t*>(up.d_w) + static_cast<size_t>(local_e) * exp_stride_u16
+                    + static_cast<size_t>(tn_base + (tg << 2u)) * (BITS2_SPEC << 3u));
+                const size_t stride_u4 = static_cast<size_t>(tn) * BITS2_SPEC;
+                const float* xmg = x_rot_g + static_cast<size_t>(gate.exl3_su_per_expert ? ms : 0u) * K_pad;
+                const float* xmu = (x_rot_u ? x_rot_u : x_rot_g) + static_cast<size_t>(up.exl3_su_per_expert ? ms : 0u) * K_pad;
+
+                float ag0[4], ag1[4], au0[4], au1[4];
+                #pragma unroll
+                for (uint32_t t = 0u; t < 4u; ++t) { ag0[t] = 0.0f; ag1[t] = 0.0f; au0[t] = 0.0f; au1[t] = 0.0f; }
+
+                const uint32_t i_base = lane << 3u;
+                const uint32_t end0   = ((i_base + 1u) * BITS2_SPEC) >> 1u;
+                const uint32_t start0 = (end0 >= 16u) ? (end0 - 16u) : (end0 + ring_bits - 16u);
+                const uint32_t wi0    = start0 >> 5u;
+                const uint32_t bit0   = start0 & 31u;
+                const uint32_t wi1    = (wi0 + 1u < n_u32) ? (wi0 + 1u) : 0u;
+                const uint32_t wi2    = (wi1 + 1u < n_u32) ? (wi1 + 1u) : 0u;
+                const uint32_t wi3    = (wi2 + 1u < n_u32) ? (wi2 + 1u) : 0u;
+
+                auto ld_u4_sel = [&](const uint4* p, size_t idx) -> uint4 {
+                    if constexpr (USE_L256) return moe3d_exl3_ld_u4_l256(p, idx);
+                    else                    return moe3d_exl3_ld_u4(p, idx);
+                };
+                auto ld_slab = [&](const uint4* base_ptr, uint32_t tki, uint4& va, uint4& vb) {
+                    const uint4* p = base_ptr + static_cast<size_t>(tki) * stride_u4;
+                    if constexpr (max_u4 == 32u) {
+                        va = ld_u4_sel(p, lane);
+                    } else {
+                        va = (lane < max_u4) ? ld_u4_sel(p, lane) : make_uint4(0u, 0u, 0u, 0u);
+                    }
+                    if constexpr (max_u4 > 32u) {
+                        vb = (lane + 32u < max_u4) ? ld_u4_sel(p, lane + 32u) : make_uint4(0u, 0u, 0u, 0u);
+                    }
+                };
+                auto stage_and_dot = [&](uint4 va, uint4 vb, float2 xa, float2 xb, float (&a0)[4], float (&a1)[4]) {
+                    if constexpr (max_u4 == 32u) {
+                        *reinterpret_cast<uint4*>(&s_mem.tile[warp][lane << 2u]) = va;
+                    } else {
+                        if (lane < max_u4) *reinterpret_cast<uint4*>(&s_mem.tile[warp][lane << 2u]) = va;
+                    }
+                    if constexpr (max_u4 > 32u) {
+                        if (lane + 32u < max_u4) *reinterpret_cast<uint4*>(&s_mem.tile[warp][(lane + 32u) << 2u]) = vb;
+                    }
+                    __syncwarp();
+                    #pragma unroll
+                    for (uint32_t t = 0u; t < 4u; ++t) {
+                        float w[8];
+                        if constexpr (BITS2_SPEC == 8u) {
+                            if (variant == 2u) moe3d_exl3_decode_lane8_bits8_word_mul1(s_mem.tile[warp][(t << 5u) + lane], lane, w);
+                            else               moe3d_exl3_decode_lane8_bits8_word(s_mem.tile[warp][(t << 5u) + lane], lane, variant, w);
+                        } else {
+                            uint16_t st[8];
+                            moe3d_exl3_extract_states8_from_smem<BITS2_SPEC>(
+                                &s_mem.tile[warp][t * n_u32], wi0, wi1, wi2, wi3, bit0, st);
+                            if (variant == 2u) {
+                                #pragma unroll
+                                for (uint32_t j = 0u; j < 8u; j += 2u) {
+                                    moe3d_exl3_decode_mul1_pair(st[j], st[j + 1u], w[j], w[j + 1u]);
+                                }
+                            } else {
+                                #pragma unroll
+                                for (uint32_t j = 0u; j < 8u; ++j) {
+                                    w[j] = moe3d_exl3_decode_codebook(st[j], variant);
+                                }
+                            }
+                        }
+                        a0[t] = fmaf(w[0], xa.x, fmaf(w[1], xa.y, fmaf(w[2], xb.x, fmaf(w[3], xb.y, a0[t]))));
+                        a1[t] = fmaf(w[4], xa.x, fmaf(w[5], xa.y, fmaf(w[6], xb.x, fmaf(w[7], xb.y, a1[t]))));
+                    }
+                    __syncwarp();
+                };
+
+                if (kw < tk) {
+                    uint4 va_g{}, vb_g{};
+                    ld_slab(base_g, kw, va_g, vb_g);
+                    for (uint32_t tk_idx = kw; tk_idx < tk; tk_idx += 4u) {
+                        uint4 va_u{}, vb_u{};
+                        ld_slab(base_u, tk_idx, va_u, vb_u);
+                        const uint32_t kb = (tk_idx << 4u) + k_off;
+                        const float2 xga = __ldg(reinterpret_cast<const float2*>(xmg + kb));
+                        const float2 xgb = __ldg(reinterpret_cast<const float2*>(xmg + kb + 8u));
+                        const float2 xua = (xmu == xmg) ? xga : __ldg(reinterpret_cast<const float2*>(xmu + kb));
+                        const float2 xub = (xmu == xmg) ? xgb : __ldg(reinterpret_cast<const float2*>(xmu + kb + 8u));
+                        stage_and_dot(va_g, vb_g, xga, xgb, ag0, ag1);
+                        uint4 va_gn{}, vb_gn{};
+                        if (tk_idx + 4u < tk) ld_slab(base_g, tk_idx + 4u, va_gn, vb_gn);
+                        stage_and_dot(va_u, vb_u, xua, xub, au0, au1);
+                        va_g = va_gn; vb_g = vb_gn;
+                    }
+                }
+                __syncthreads();
+
+                const uint32_t tc0 = lane >> 2u;
+                #pragma unroll
+                for (uint32_t t = 0u; t < 4u; ++t) {
+                    const uint32_t tl = (tg << 2u) + t;
+                    ag0[t] += __shfl_xor_sync(0xffffffffu, ag0[t], 1); ag0[t] += __shfl_xor_sync(0xffffffffu, ag0[t], 2);
+                    ag1[t] += __shfl_xor_sync(0xffffffffu, ag1[t], 1); ag1[t] += __shfl_xor_sync(0xffffffffu, ag1[t], 2);
+                    au0[t] += __shfl_xor_sync(0xffffffffu, au0[t], 1); au0[t] += __shfl_xor_sync(0xffffffffu, au0[t], 2);
+                    au1[t] += __shfl_xor_sync(0xffffffffu, au1[t], 1); au1[t] += __shfl_xor_sync(0xffffffffu, au1[t], 2);
+                    if ((lane & 3u) == 0u) {
+                        s_mem.r.red_g[tl][kw][tc0]      = ag0[t];
+                        s_mem.r.red_g[tl][kw][tc0 + 8u] = ag1[t];
+                        s_mem.r.red_u[tl][kw][tc0]      = au0[t];
+                        s_mem.r.red_u[tl][kw][tc0 + 8u] = au1[t];
+                    }
+                }
+                __syncthreads();
+
+                const uint32_t grp  = tid >> 7u;
+                const uint32_t ltid = tid & 127u;
+                const uint32_t tl   = ltid >> 4u;
+                const uint32_t tc   = ltid & 15u;
+                float val = (grp == 0u)
+                    ? (((s_mem.r.red_g[tl][0][tc] + s_mem.r.red_g[tl][1][tc]) + s_mem.r.red_g[tl][2][tc]) + s_mem.r.red_g[tl][3][tc])
+                    : (((s_mem.r.red_u[tl][0][tc] + s_mem.r.red_u[tl][1][tc]) + s_mem.r.red_u[tl][2][tc]) + s_mem.r.red_u[tl][3][tc]);
+                __syncthreads();
+
+                s_mem.fwht[grp][ltid] = moe3d_exl3_fwht128_warp(val, lane);
+                __syncthreads();
+                val = moe3d_exl3_fwht128_cross(s_mem.fwht[grp], ltid);
+                __syncthreads();
+                if (grp == 1u) s_mem.fwht[1][ltid] = val;
+                __syncthreads();
+
+                float act = 0.0f;
+                if (grp == 0u) {
+                    const float* svg = reinterpret_cast<const float*>(gate.d_s);
+                    const float* svu = reinterpret_cast<const float*>(up.d_s);
+                    const float sc_g = (svg && d < gate.N) ? __ldg(&svg[static_cast<size_t>(local_e) * gate.eff_stride_n() + gate.row_offset + d]) : 1.0f;
+                    const float sc_u = (svu && d < up.N)   ? __ldg(&svu[static_cast<size_t>(local_e) * up.eff_stride_n()   + up.row_offset   + d]) : 1.0f;
+                    const float gv   = val * (sc_g * (1.0f / 128.0f));
+                    const float uv   = s_mem.fwht[1][ltid] * (sc_u * (1.0f / 128.0f));
+                    act = moe3d_apply_act(gv, uv, act_kind, clamp_limit);
+                    if (d < gate.N && act_out != nullptr) act_out[static_cast<size_t>(ms) * gate.N + d] = act;
+                }
+                if (act_rot_out != nullptr) {
+                    float rv = 0.0f;
+                    if (grp == 0u && d < gate.N) {
+                        const float su_v = down_su
+                            ? __ldg(&down_su[down_su_per_expert ? (static_cast<size_t>(local_e) * gate.N + d) : static_cast<size_t>(d)])
+                            : 1.0f;
+                        rv = act * su_v;
+                    }
+                    if (grp == 0u) s_mem.fwht[0][ltid] = moe3d_exl3_fwht128_warp(rv, lane);
+                    __syncthreads();
+                    if (grp == 0u) act_rot_out[static_cast<size_t>(ms) * N_pad + d] = moe3d_exl3_fwht128_cross(s_mem.fwht[0], ltid);
+                }
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+/* M = 2..16 Cooperative Weight-Sharing Stacked 3D EXL3 Gate+Up+SwiGLU (512t, chunk C=4, literal 0-ULP Law-7!) */
+template <uint32_t BITS2_SPEC>
+static __global__ __launch_bounds__(512, (BITS2_SPEC >= 4u && BITS2_SPEC <= 8u) ? 2 : 1)
+void k_moe3d_gu_coop_exl3_mb(
+    Moe3DProj gate, Moe3DProj up,
+    const Moe3DUniqueExp* __restrict__ uniq,
+    const uint32_t*       __restrict__ d_n_uniq,
+    const float*          __restrict__ x_rot_g,
+    const float*          __restrict__ x_rot_u,
+    float*                __restrict__ act_out,
+    const float*          __restrict__ down_su,
+    uint32_t              down_su_per_expert,
+    float*                __restrict__ act_rot_out,
+    uint32_t top_k, uint32_t act_kind, float clamp_limit)
+{
+    BE_PDL_ENTRY();
+    const uint32_t tn_base = blockIdx.x << 3u;
+    const uint32_t uid     = blockIdx.y;
+    const uint32_t K_pad   = gate.eff_exl3_k_pad();
+    const uint32_t N_pad   = gate.eff_exl3_n_pad();
+    const uint32_t tk      = K_pad >> 4u;
+    const uint32_t tn      = N_pad >> 4u;
+    const uint32_t bits2   = gate.eff_exl3_bits2();
+    const uint32_t variant = gate.exl3_variant;
+
+    __shared__ uint16_t s_slots[16];
+    __shared__ uint32_t s_le;
+    __shared__ uint32_t s_cnt;
+    __shared__ __align__(16) float s_yh_g[4][128];
+    __shared__ __align__(16) float s_yh_u[4][128];
+
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) {
+        const uint32_t nu = *d_n_uniq;
+        if (uid < nu && tn_base < tn) {
+            const Moe3DUniqueExp item = uniq[uid];
+            s_le  = item.local_e;
+            s_cnt = (item.local_e < gate.E && item.local_e < up.E) ? item.count : 0u;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 16u; ++j) s_slots[j] = item.slots[j];
+        } else {
+            s_le  = 0u;
+            s_cnt = 0u;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t local_e = s_le;
+    const uint32_t cnt     = s_cnt;
+    const uint32_t warp    = tid >> 5u;
+    const uint32_t tn_grp  = warp >> 2u;
+    const uint32_t kw      = warp & 3u;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t k_off   = (lane & 3u) << 1u;
+    const uint32_t f4_idx  = tid & 63u;
+    const uint32_t r_off   = tid >> 6u;
+    const uint32_t s_tk    = f4_idx >> 2u;
+    const uint32_t s_c4    = (f4_idx & 3u) << 2u;
+    const bool same_xr     = (x_rot_u == nullptr || x_rot_u == x_rot_g) && (gate.exl3_su_per_expert == up.exl3_su_per_expert);
+    const float* xru_base  = x_rot_u ? x_rot_u : x_rot_g;
+
+    if constexpr (BITS2_SPEC == 0u) {
+        __shared__ __align__(16) union {
+            struct { float x[4][16][16]; uint32_t ring[16][65]; } stage;
+            struct { float red_g[4][4][4][16]; float red_u[4][4][4][16]; } r;
+            float fwht[4][128];
+        } s_buf;
+
+        if (cnt > 0u) {
+            const uint32_t words = bits2 << 3u;
+            const size_t exp_stride_u16 = gate.eff_exl3_expert_u16_stride();
+            const uint16_t* tg_exp = reinterpret_cast<const uint16_t*>(gate.d_w) + static_cast<size_t>(local_e) * exp_stride_u16;
+            const uint16_t* tu_exp = reinterpret_cast<const uint16_t*>(up.d_w)   + static_cast<size_t>(local_e) * exp_stride_u16;
+            const size_t tile_stride_u16 = static_cast<size_t>(tn) * words;
+
+            for (uint32_t s0 = 0u; s0 < cnt; s0 += 4u) {
+                const uint32_t m_cnt = min(4u, cnt - s0);
+                for (uint32_t half = 0u; half < 2u; ++half) {
+                    const uint32_t tni = tn_base + (half << 2u) + tn_grp;
+                    const uint16_t* bg = tg_exp + static_cast<size_t>(tni) * words;
+                    const uint16_t* bu = tu_exp + static_cast<size_t>(tni) * words;
+                    float ag0[4] = {0,0,0,0}, ag1[4] = {0,0,0,0}, au0[4] = {0,0,0,0}, au1[4] = {0,0,0,0};
+
+                    for (uint32_t tk0 = 0u; tk0 < tk; tk0 += 16u) {
+                        const uint32_t g_k = (tk0 << 4u) + (f4_idx << 2u);
+                        const bool k_ok = (g_k < K_pad);
+                        if (r_off < 4u) {
+                            float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                            if (r_off < m_cnt && k_ok) {
+                                const uint32_t sl  = s_slots[s0 + r_off];
+                                const uint32_t xrow = gate.exl3_su_per_expert ? sl : (sl / top_k);
+                                v4 = __ldg(reinterpret_cast<const float4*>(x_rot_g + static_cast<size_t>(xrow) * K_pad + g_k));
+                            }
+                            *reinterpret_cast<float4*>(&s_buf.stage.x[r_off][s_tk][s_c4]) = v4;
+                        }
+                        __syncthreads();
+                        #pragma unroll 1
+                        for (uint32_t step = 0u; step < 4u; ++step) {
+                            const uint32_t loc_tk = (step << 2u) + kw;
+                            const uint32_t tk_idx = tk0 + loc_tk;
+                            if (tk_idx < tk) {
+                                float wg[8];
+                                moe3d_exl3_decode_lane8_generic(bg + static_cast<size_t>(tk_idx) * tile_stride_u16, s_buf.stage.ring[warp], lane, bits2, variant, wg);
+                                #pragma unroll
+                                for (uint32_t u = 0u; u < 4u; ++u) {
+                                    const float2 xa = *reinterpret_cast<const float2*>(&s_buf.stage.x[u][loc_tk][k_off]);
+                                    const float2 xb = *reinterpret_cast<const float2*>(&s_buf.stage.x[u][loc_tk][k_off + 8u]);
+                                    ag0[u] = fmaf(wg[0], xa.x, fmaf(wg[1], xa.y, fmaf(wg[2], xb.x, fmaf(wg[3], xb.y, ag0[u]))));
+                                    ag1[u] = fmaf(wg[4], xa.x, fmaf(wg[5], xa.y, fmaf(wg[6], xb.x, fmaf(wg[7], xb.y, ag1[u]))));
+                                }
+                                if (same_xr) {
+                                    float wu[8];
+                                    moe3d_exl3_decode_lane8_generic(bu + static_cast<size_t>(tk_idx) * tile_stride_u16, s_buf.stage.ring[warp], lane, bits2, variant, wu);
+                                    #pragma unroll
+                                    for (uint32_t u = 0u; u < 4u; ++u) {
+                                        const float2 xa = *reinterpret_cast<const float2*>(&s_buf.stage.x[u][loc_tk][k_off]);
+                                        const float2 xb = *reinterpret_cast<const float2*>(&s_buf.stage.x[u][loc_tk][k_off + 8u]);
+                                        au0[u] = fmaf(wu[0], xa.x, fmaf(wu[1], xa.y, fmaf(wu[2], xb.x, fmaf(wu[3], xb.y, au0[u]))));
+                                        au1[u] = fmaf(wu[4], xa.x, fmaf(wu[5], xa.y, fmaf(wu[6], xb.x, fmaf(wu[7], xb.y, au1[u]))));
+                                    }
+                                }
+                            }
+                        }
+                        __syncthreads();
+                        if (!same_xr) {
+                            if (r_off < 4u) {
+                                float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                if (r_off < m_cnt && k_ok) {
+                                    const uint32_t sl   = s_slots[s0 + r_off];
+                                    const uint32_t xrow = up.exl3_su_per_expert ? sl : (sl / top_k);
+                                    v4 = __ldg(reinterpret_cast<const float4*>(xru_base + static_cast<size_t>(xrow) * K_pad + g_k));
+                                }
+                                *reinterpret_cast<float4*>(&s_buf.stage.x[r_off][s_tk][s_c4]) = v4;
+                            }
+                            __syncthreads();
+                            #pragma unroll 1
+                            for (uint32_t step = 0u; step < 4u; ++step) {
+                                const uint32_t loc_tk = (step << 2u) + kw;
+                                const uint32_t tk_idx = tk0 + loc_tk;
+                                if (tk_idx < tk) {
+                                    float wu[8];
+                                    moe3d_exl3_decode_lane8_generic(bu + static_cast<size_t>(tk_idx) * tile_stride_u16, s_buf.stage.ring[warp], lane, bits2, variant, wu);
+                                    #pragma unroll
+                                    for (uint32_t u = 0u; u < 4u; ++u) {
+                                        const float2 xa = *reinterpret_cast<const float2*>(&s_buf.stage.x[u][loc_tk][k_off]);
+                                        const float2 xb = *reinterpret_cast<const float2*>(&s_buf.stage.x[u][loc_tk][k_off + 8u]);
+                                        au0[u] = fmaf(wu[0], xa.x, fmaf(wu[1], xa.y, fmaf(wu[2], xb.x, fmaf(wu[3], xb.y, au0[u]))));
+                                        au1[u] = fmaf(wu[4], xa.x, fmaf(wu[5], xa.y, fmaf(wu[6], xb.x, fmaf(wu[7], xb.y, au1[u]))));
+                                    }
+                                }
+                            }
+                            __syncthreads();
+                        }
+                    }
+
+                    const uint32_t tc0 = lane >> 2u;
+                    #pragma unroll
+                    for (uint32_t u = 0u; u < 4u; ++u) {
+                        ag0[u] += __shfl_xor_sync(0xffffffffu, ag0[u], 1); ag0[u] += __shfl_xor_sync(0xffffffffu, ag0[u], 2);
+                        ag1[u] += __shfl_xor_sync(0xffffffffu, ag1[u], 1); ag1[u] += __shfl_xor_sync(0xffffffffu, ag1[u], 2);
+                        au0[u] += __shfl_xor_sync(0xffffffffu, au0[u], 1); au0[u] += __shfl_xor_sync(0xffffffffu, au0[u], 2);
+                        au1[u] += __shfl_xor_sync(0xffffffffu, au1[u], 1); au1[u] += __shfl_xor_sync(0xffffffffu, au1[u], 2);
+                        if ((lane & 3u) == 0u) {
+                            s_buf.r.red_g[tn_grp][kw][u][tc0]      = ag0[u];
+                            s_buf.r.red_g[tn_grp][kw][u][tc0 + 8u] = ag1[u];
+                            s_buf.r.red_u[tn_grp][kw][u][tc0]      = au0[u];
+                            s_buf.r.red_u[tn_grp][kw][u][tc0 + 8u] = au1[u];
+                        }
+                    }
+                    __syncthreads();
+                    if (tid < 256u) {
+                        const uint32_t tc  = tid & 15u;
+                        const uint32_t tmp = tid >> 4u;
+                        const uint32_t u   = tmp & 3u;
+                        const uint32_t tl  = tmp >> 2u;
+                        const uint32_t col = ((half << 2u) + tl) * 16u + tc;
+                        s_yh_g[u][col] = ((s_buf.r.red_g[tl][0][u][tc] + s_buf.r.red_g[tl][1][u][tc])
+                                        + s_buf.r.red_g[tl][2][u][tc]) + s_buf.r.red_g[tl][3][u][tc];
+                        s_yh_u[u][col] = ((s_buf.r.red_u[tl][0][u][tc] + s_buf.r.red_u[tl][1][u][tc])
+                                        + s_buf.r.red_u[tl][2][u][tc]) + s_buf.r.red_u[tl][3][u][tc];
+                    }
+                    __syncthreads();
+                }
+
+                const uint32_t grp  = tid >> 7u;
+                const uint32_t ltid = tid & 127u;
+                const uint32_t d    = (tn_base << 4u) + ltid;
+                const float* svg    = reinterpret_cast<const float*>(gate.d_s);
+                const float* svu    = reinterpret_cast<const float*>(up.d_s);
+                const float sc_g    = (svg && d < gate.N) ? __ldg(&svg[static_cast<size_t>(local_e) * gate.eff_stride_n() + gate.row_offset + d]) : 1.0f;
+                const float sc_u    = (svu && d < up.N)   ? __ldg(&svu[static_cast<size_t>(local_e) * up.eff_stride_n()   + up.row_offset   + d]) : 1.0f;
+                const float su_v    = (act_rot_out != nullptr && down_su != nullptr && d < gate.N)
+                    ? __ldg(&down_su[down_su_per_expert ? (static_cast<size_t>(local_e) * gate.N + d) : static_cast<size_t>(d)])
+                    : 1.0f;
+
+                for (uint32_t ub = 0u; ub < 4u; ub += 2u) {
+                    const uint32_t u     = ub + (grp >> 1u);
+                    const bool     is_up = ((grp & 1u) != 0u);
+                    float val = is_up ? s_yh_u[u][ltid] : s_yh_g[u][ltid];
+                    s_buf.fwht[grp][ltid] = moe3d_exl3_fwht128_warp(val, lane);
+                    __syncthreads();
+                    val = moe3d_exl3_fwht128_cross(s_buf.fwht[grp], ltid);
+                    __syncthreads();
+                    if (is_up) s_buf.fwht[grp][ltid] = val;
+                    __syncthreads();
+
+                    float act = 0.0f;
+                    if (!is_up && u < m_cnt) {
+                        const uint32_t sl = s_slots[s0 + u];
+                        const float gv = val * (sc_g * (1.0f / 128.0f));
+                        const float uv = s_buf.fwht[grp + 1u][ltid] * (sc_u * (1.0f / 128.0f));
+                        act = moe3d_apply_act(gv, uv, act_kind, clamp_limit);
+                        if (d < gate.N && act_out != nullptr) act_out[static_cast<size_t>(sl) * gate.N + d] = act;
+                    }
+                    if (act_rot_out != nullptr) {
+                        const float rv = (!is_up && u < m_cnt && d < gate.N) ? (act * su_v) : 0.0f;
+                        if (!is_up) s_buf.fwht[grp][ltid] = moe3d_exl3_fwht128_warp(rv, lane);
+                        __syncthreads();
+                        if (!is_up && u < m_cnt) {
+                            const uint32_t sl = s_slots[s0 + u];
+                            act_rot_out[static_cast<size_t>(sl) * N_pad + d] = moe3d_exl3_fwht128_cross(s_buf.fwht[grp], ltid);
+                        }
+                        __syncthreads();
+                    } else {
+                        __syncthreads();
+                    }
+                }
+            }
+        }
+    } else {
+        constexpr uint32_t n_u32     = BITS2_SPEC << 2u;
+        constexpr uint32_t ring_bits = BITS2_SPEC << 7u;
+        constexpr uint32_t slab_u32  = 4u * n_u32;
+        constexpr uint32_t max_u4    = 4u * BITS2_SPEC;
+        constexpr bool     USE_L256  = (BITS2_SPEC == 3u || BITS2_SPEC == 5u || BITS2_SPEC == 8u);
+        (void)bits2;
+
+        __shared__ __align__(16) union {
+            struct { float x[4][16][16]; uint32_t t[4][4][slab_u32]; } stage;
+            struct { float red_g[4][4][4][16]; float red_u[4][4][4][16]; } r;
+            float fwht[4][128];
+        } s_buf;
+
+        if (cnt > 0u) {
+            const size_t exp_stride_u16 = gate.eff_exl3_expert_u16_stride();
+            const uint16_t* tg_exp = reinterpret_cast<const uint16_t*>(gate.d_w) + static_cast<size_t>(local_e) * exp_stride_u16;
+            const uint16_t* tu_exp = reinterpret_cast<const uint16_t*>(up.d_w)   + static_cast<size_t>(local_e) * exp_stride_u16;
+            const size_t stride_u4 = static_cast<size_t>(tn) * BITS2_SPEC;
+
+            const uint32_t i_base = lane << 3u;
+            const uint32_t end0   = ((i_base + 1u) * BITS2_SPEC) >> 1u;
+            const uint32_t start0 = (end0 >= 16u) ? (end0 - 16u) : (end0 + ring_bits - 16u);
+            const uint32_t wi0    = start0 >> 5u;
+            const uint32_t bit0   = start0 & 31u;
+            const uint32_t wi1    = (wi0 + 1u < n_u32) ? (wi0 + 1u) : 0u;
+            const uint32_t wi2    = (wi1 + 1u < n_u32) ? (wi1 + 1u) : 0u;
+            const uint32_t wi3    = (wi2 + 1u < n_u32) ? (wi2 + 1u) : 0u;
+
+            auto ld_u4_mb = [&](const uint4* p, size_t idx) -> uint4 {
+                if constexpr (USE_L256) return moe3d_exl3_ld_u4_l256(p, idx);
+                else                    return moe3d_exl3_ld_u4(p, idx);
+            };
+            auto stage_t16 = [&](const uint4* base_ptr, uint32_t tk0) {
+                const uint32_t ld_tk = tk0 + (tn_grp << 2u) + kw;
+                if (ld_tk < tk) {
+                    const uint4* p = base_ptr + static_cast<size_t>(ld_tk) * stride_u4;
+                    if constexpr (max_u4 == 32u) {
+                        *reinterpret_cast<uint4*>(&s_buf.stage.t[tn_grp][kw][lane << 2u]) = ld_u4_mb(p, lane);
+                    } else {
+                        if (lane < max_u4) *reinterpret_cast<uint4*>(&s_buf.stage.t[tn_grp][kw][lane << 2u]) = ld_u4_mb(p, lane);
+                    }
+                    if constexpr (max_u4 > 32u) {
+                        if (lane + 32u < max_u4) *reinterpret_cast<uint4*>(&s_buf.stage.t[tn_grp][kw][(lane + 32u) << 2u]) = ld_u4_mb(p, lane + 32u);
+                    }
+                }
+            };
+            auto accum_16 = [&](uint32_t tk0, float (&a0)[4], float (&a1)[4]) {
+                #pragma unroll 1
+                for (uint32_t step = 0u; step < 4u; ++step) {
+                    const uint32_t loc_tk = (step << 2u) + kw;
+                    if (tk0 + loc_tk < tk) {
+                        float w[8];
+                        if constexpr (BITS2_SPEC == 8u) {
+                            if (variant == 2u) moe3d_exl3_decode_lane8_bits8_word_mul1(s_buf.stage.t[step][kw][(tn_grp << 5u) + lane], lane, w);
+                            else               moe3d_exl3_decode_lane8_bits8_word(s_buf.stage.t[step][kw][(tn_grp << 5u) + lane], lane, variant, w);
+                        } else {
+                            uint16_t st[8];
+                            moe3d_exl3_extract_states8_from_smem<BITS2_SPEC>(
+                                &s_buf.stage.t[step][kw][tn_grp * n_u32], wi0, wi1, wi2, wi3, bit0, st);
+                            if (variant == 2u) {
+                                #pragma unroll
+                                for (uint32_t j = 0u; j < 8u; j += 2u) {
+                                    moe3d_exl3_decode_mul1_pair(st[j], st[j + 1u], w[j], w[j + 1u]);
+                                }
+                            } else {
+                                #pragma unroll
+                                for (uint32_t j = 0u; j < 8u; ++j) {
+                                    w[j] = moe3d_exl3_decode_codebook(st[j], variant);
+                                }
+                            }
+                        }
+                        #pragma unroll
+                        for (uint32_t u = 0u; u < 4u; ++u) {
+                            const float2 xa = *reinterpret_cast<const float2*>(&s_buf.stage.x[u][loc_tk][k_off]);
+                            const float2 xb = *reinterpret_cast<const float2*>(&s_buf.stage.x[u][loc_tk][k_off + 8u]);
+                            a0[u] = fmaf(w[0], xa.x, fmaf(w[1], xa.y, fmaf(w[2], xb.x, fmaf(w[3], xb.y, a0[u]))));
+                            a1[u] = fmaf(w[4], xa.x, fmaf(w[5], xa.y, fmaf(w[6], xb.x, fmaf(w[7], xb.y, a1[u]))));
+                        }
+                    }
+                }
+            };
+
+            for (uint32_t s0 = 0u; s0 < cnt; s0 += 4u) {
+                const uint32_t m_cnt = min(4u, cnt - s0);
+                for (uint32_t half = 0u; half < 2u; ++half) {
+                    const uint32_t h_tn = tn_base + (half << 2u);
+                    const uint4* base_g = reinterpret_cast<const uint4*>(tg_exp + static_cast<size_t>(h_tn) * (BITS2_SPEC << 3u));
+                    const uint4* base_u = reinterpret_cast<const uint4*>(tu_exp + static_cast<size_t>(h_tn) * (BITS2_SPEC << 3u));
+                    float ag0[4] = {0,0,0,0}, ag1[4] = {0,0,0,0}, au0[4] = {0,0,0,0}, au1[4] = {0,0,0,0};
+
+                    for (uint32_t tk0 = 0u; tk0 < tk; tk0 += 16u) {
+                        const uint32_t g_k = (tk0 << 4u) + (f4_idx << 2u);
+                        const bool k_ok = (g_k < K_pad);
+                        if (r_off < 4u) {
+                            float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                            if (r_off < m_cnt && k_ok) {
+                                const uint32_t sl   = s_slots[s0 + r_off];
+                                const uint32_t xrow = gate.exl3_su_per_expert ? sl : (sl / top_k);
+                                v4 = __ldg(reinterpret_cast<const float4*>(x_rot_g + static_cast<size_t>(xrow) * K_pad + g_k));
+                            }
+                            *reinterpret_cast<float4*>(&s_buf.stage.x[r_off][s_tk][s_c4]) = v4;
+                        }
+                        stage_t16(base_g, tk0);
+                        __syncthreads();
+                        accum_16(tk0, ag0, ag1);
+                        __syncthreads();
+                        if (!same_xr) {
+                            if (r_off < 4u) {
+                                float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                                if (r_off < m_cnt && k_ok) {
+                                    const uint32_t sl   = s_slots[s0 + r_off];
+                                    const uint32_t xrow = up.exl3_su_per_expert ? sl : (sl / top_k);
+                                    v4 = __ldg(reinterpret_cast<const float4*>(xru_base + static_cast<size_t>(xrow) * K_pad + g_k));
+                                }
+                                *reinterpret_cast<float4*>(&s_buf.stage.x[r_off][s_tk][s_c4]) = v4;
+                            }
+                        }
+                        stage_t16(base_u, tk0);
+                        __syncthreads();
+                        accum_16(tk0, au0, au1);
+                        __syncthreads();
+                    }
+
+                    const uint32_t tc0 = lane >> 2u;
+                    #pragma unroll
+                    for (uint32_t u = 0u; u < 4u; ++u) {
+                        ag0[u] += __shfl_xor_sync(0xffffffffu, ag0[u], 1); ag0[u] += __shfl_xor_sync(0xffffffffu, ag0[u], 2);
+                        ag1[u] += __shfl_xor_sync(0xffffffffu, ag1[u], 1); ag1[u] += __shfl_xor_sync(0xffffffffu, ag1[u], 2);
+                        au0[u] += __shfl_xor_sync(0xffffffffu, au0[u], 1); au0[u] += __shfl_xor_sync(0xffffffffu, au0[u], 2);
+                        au1[u] += __shfl_xor_sync(0xffffffffu, au1[u], 1); au1[u] += __shfl_xor_sync(0xffffffffu, au1[u], 2);
+                        if ((lane & 3u) == 0u) {
+                            s_buf.r.red_g[tn_grp][kw][u][tc0]      = ag0[u];
+                            s_buf.r.red_g[tn_grp][kw][u][tc0 + 8u] = ag1[u];
+                            s_buf.r.red_u[tn_grp][kw][u][tc0]      = au0[u];
+                            s_buf.r.red_u[tn_grp][kw][u][tc0 + 8u] = au1[u];
+                        }
+                    }
+                    __syncthreads();
+                    if (tid < 256u) {
+                        const uint32_t tc  = tid & 15u;
+                        const uint32_t tmp = tid >> 4u;
+                        const uint32_t u   = tmp & 3u;
+                        const uint32_t tl  = tmp >> 2u;
+                        const uint32_t col = ((half << 2u) + tl) * 16u + tc;
+                        s_yh_g[u][col] = ((s_buf.r.red_g[tl][0][u][tc] + s_buf.r.red_g[tl][1][u][tc])
+                                        + s_buf.r.red_g[tl][2][u][tc]) + s_buf.r.red_g[tl][3][u][tc];
+                        s_yh_u[u][col] = ((s_buf.r.red_u[tl][0][u][tc] + s_buf.r.red_u[tl][1][u][tc])
+                                        + s_buf.r.red_u[tl][2][u][tc]) + s_buf.r.red_u[tl][3][u][tc];
+                    }
+                    __syncthreads();
+                }
+
+                const uint32_t grp  = tid >> 7u;
+                const uint32_t ltid = tid & 127u;
+                const uint32_t d    = (tn_base << 4u) + ltid;
+                const float* svg    = reinterpret_cast<const float*>(gate.d_s);
+                const float* svu    = reinterpret_cast<const float*>(up.d_s);
+                const float sc_g    = (svg && d < gate.N) ? __ldg(&svg[static_cast<size_t>(local_e) * gate.eff_stride_n() + gate.row_offset + d]) : 1.0f;
+                const float sc_u    = (svu && d < up.N)   ? __ldg(&svu[static_cast<size_t>(local_e) * up.eff_stride_n()   + up.row_offset   + d]) : 1.0f;
+                const float su_v    = (act_rot_out != nullptr && down_su != nullptr && d < gate.N)
+                    ? __ldg(&down_su[down_su_per_expert ? (static_cast<size_t>(local_e) * gate.N + d) : static_cast<size_t>(d)])
+                    : 1.0f;
+
+                for (uint32_t ub = 0u; ub < 4u; ub += 2u) {
+                    const uint32_t u     = ub + (grp >> 1u);
+                    const bool     is_up = ((grp & 1u) != 0u);
+                    float val = is_up ? s_yh_u[u][ltid] : s_yh_g[u][ltid];
+                    s_buf.fwht[grp][ltid] = moe3d_exl3_fwht128_warp(val, lane);
+                    __syncthreads();
+                    val = moe3d_exl3_fwht128_cross(s_buf.fwht[grp], ltid);
+                    __syncthreads();
+                    if (is_up) s_buf.fwht[grp][ltid] = val;
+                    __syncthreads();
+
+                    float act = 0.0f;
+                    if (!is_up && u < m_cnt) {
+                        const uint32_t sl = s_slots[s0 + u];
+                        const float gv = val * (sc_g * (1.0f / 128.0f));
+                        const float uv = s_buf.fwht[grp + 1u][ltid] * (sc_u * (1.0f / 128.0f));
+                        act = moe3d_apply_act(gv, uv, act_kind, clamp_limit);
+                        if (d < gate.N && act_out != nullptr) act_out[static_cast<size_t>(sl) * gate.N + d] = act;
+                    }
+                    if (act_rot_out != nullptr) {
+                        const float rv = (!is_up && u < m_cnt && d < gate.N) ? (act * su_v) : 0.0f;
+                        if (!is_up) s_buf.fwht[grp][ltid] = moe3d_exl3_fwht128_warp(rv, lane);
+                        __syncthreads();
+                        if (!is_up && u < m_cnt) {
+                            const uint32_t sl = s_slots[s0 + u];
+                            act_rot_out[static_cast<size_t>(sl) * N_pad + d] = moe3d_exl3_fwht128_cross(s_buf.fwht[grp], ltid);
+                        }
+                        __syncthreads();
+                    } else {
+                        __syncthreads();
+                    }
+                }
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+/* M == 1 Stacked 3D EXL3 Down (256t, parallel grid.y=top_k -> down_slots OR direct ascending-k combine -> y_out!) */
+template <uint32_t BITS2_SPEC>
+static __global__ __launch_bounds__(256, (BITS2_SPEC == 0u || BITS2_SPEC >= 12u) ? 2 : 4)
+void k_moe3d_down_coop_exl3_m1(
+    Moe3DProj down,
+    const int32_t* __restrict__ top_ids,
+    const float*   __restrict__ top_w,
+    const float*   __restrict__ act_rot,
+    float*         __restrict__ dst_out,
+    uint32_t top_k, uint32_t ep_start, uint32_t ep_end,
+    uint32_t direct_combine)
+{
+    BE_PDL_ENTRY();
+    const uint32_t tn_base = blockIdx.x << 3u;
+    const uint32_t K_pad   = down.eff_exl3_k_pad();
+    const uint32_t N_pad   = down.eff_exl3_n_pad();
+    const uint32_t tk      = K_pad >> 4u;
+    const uint32_t tn      = N_pad >> 4u;
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t warp    = tid >> 5u;
+    const uint32_t tg      = warp >> 2u;
+    const uint32_t kw      = warp & 3u;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t k_off   = (lane & 3u) << 1u;
+    const uint32_t bits2   = down.eff_exl3_bits2();
+    const uint32_t variant = down.exl3_variant;
+    const uint32_t sl_beg  = (direct_combine != 0u) ? 0u : blockIdx.y;
+    const uint32_t sl_end  = (direct_combine != 0u) ? top_k : (blockIdx.y + 1u);
+
+    if constexpr (BITS2_SPEC == 0u) {
+        __shared__ __align__(16) union {
+            uint32_t ring[8][65];
+            float    red[8][4][17];
+            float    fwht[128];
+        } s_mem;
+
+        if (tn_base < tn && sl_beg < top_k) {
+            const uint32_t words = bits2 << 3u;
+            const size_t exp_stride_u16  = down.eff_exl3_expert_u16_stride();
+            const size_t tile_stride_u16 = static_cast<size_t>(tn) * words;
+            const float* svd = reinterpret_cast<const float*>(down.d_s);
+            const uint32_t d = (tn_base << 4u) + tid;
+            float tot = 0.0f;
+
+            for (uint32_t sl = sl_beg; sl < sl_end; ++sl) {
+                const int32_t gid = top_ids[sl];
+                bool active_e = false;
+                uint32_t local_e = 0u;
+                if (gid >= static_cast<int32_t>(ep_start) && gid < static_cast<int32_t>(ep_end)) {
+                    local_e = static_cast<uint32_t>(gid) - ep_start;
+                    active_e = (local_e < down.E);
+                }
+                if (!active_e) {
+                    if (direct_combine == 0u && tid < 128u && d < down.N) {
+                        dst_out[static_cast<size_t>(sl) * down.N + d] = 0.0f;
+                    }
+                    continue;
+                }
+                const uint16_t* td_base = reinterpret_cast<const uint16_t*>(down.d_w) + static_cast<size_t>(local_e) * exp_stride_u16;
+                const float* xm = act_rot + static_cast<size_t>(sl) * K_pad;
+                float a0[4] = {0,0,0,0}, a1[4] = {0,0,0,0};
+                for (uint32_t tk_idx = kw; tk_idx < tk; tk_idx += 4u) {
+                    const uint32_t kb = (tk_idx << 4u) + k_off;
+                    const float2 xa = __ldg(reinterpret_cast<const float2*>(xm + kb));
+                    const float2 xb = __ldg(reinterpret_cast<const float2*>(xm + kb + 8u));
+                    const size_t row_off = static_cast<size_t>(tk_idx) * tile_stride_u16
+                                         + static_cast<size_t>(tn_base + (tg << 2u)) * words;
+                    #pragma unroll
+                    for (uint32_t t = 0u; t < 4u; ++t) {
+                        float w[8];
+                        moe3d_exl3_decode_lane8_generic(td_base + row_off + static_cast<size_t>(t) * words, s_mem.ring[warp], lane, bits2, variant, w);
+                        a0[t] = fmaf(w[0], xa.x, fmaf(w[1], xa.y, fmaf(w[2], xb.x, fmaf(w[3], xb.y, a0[t]))));
+                        a1[t] = fmaf(w[4], xa.x, fmaf(w[5], xa.y, fmaf(w[6], xb.x, fmaf(w[7], xb.y, a1[t]))));
+                    }
+                }
+                __syncthreads();
+                const uint32_t tc0 = lane >> 2u;
+                #pragma unroll
+                for (uint32_t t = 0u; t < 4u; ++t) {
+                    const uint32_t tl = (tg << 2u) + t;
+                    a0[t] += __shfl_xor_sync(0xffffffffu, a0[t], 1); a0[t] += __shfl_xor_sync(0xffffffffu, a0[t], 2);
+                    a1[t] += __shfl_xor_sync(0xffffffffu, a1[t], 1); a1[t] += __shfl_xor_sync(0xffffffffu, a1[t], 2);
+                    if ((lane & 3u) == 0u) {
+                        s_mem.red[tl][kw][tc0]      = a0[t];
+                        s_mem.red[tl][kw][tc0 + 8u] = a1[t];
+                    }
+                }
+                __syncthreads();
+                float val = 0.0f;
+                if (tid < 128u) {
+                    const uint32_t tl = tid >> 4u;
+                    const uint32_t tc = tid & 15u;
+                    val = ((s_mem.red[tl][0][tc] + s_mem.red[tl][1][tc]) + s_mem.red[tl][2][tc]) + s_mem.red[tl][3][tc];
+                }
+                __syncthreads();
+                if (tid < 128u) s_mem.fwht[tid] = moe3d_exl3_fwht128_warp(val, lane);
+                __syncthreads();
+                if (tid < 128u && d < down.N) {
+                    const float sc = svd ? __ldg(&svd[static_cast<size_t>(local_e) * down.eff_stride_n() + down.row_offset + d]) : 1.0f;
+                    const float yv = moe3d_exl3_fwht128_cross(s_mem.fwht, tid) * (sc * (1.0f / 128.0f));
+                    if (direct_combine != 0u) tot = fmaf(yv, top_w[sl], tot);
+                    else                      dst_out[static_cast<size_t>(sl) * down.N + d] = yv;
+                }
+                __syncthreads();
+            }
+            if (direct_combine != 0u && tid < 128u && d < down.N) dst_out[d] = tot;
+        }
+    } else {
+        constexpr uint32_t n_u32     = BITS2_SPEC << 2u;
+        constexpr uint32_t ring_bits = BITS2_SPEC << 7u;
+        constexpr uint32_t slab_u32  = 4u * n_u32;
+        constexpr uint32_t max_u4    = 4u * BITS2_SPEC;
+        constexpr bool     USE_L256  = (BITS2_SPEC == 3u || BITS2_SPEC == 5u || BITS2_SPEC == 8u);
+        (void)bits2;
+
+        __shared__ __align__(16) union {
+            uint32_t tile[8][slab_u32];
+            float    red[8][4][17];
+            float    fwht[128];
+        } s_mem;
+
+        if (tn_base < tn && sl_beg < top_k) {
+            const size_t exp_stride_u16 = down.eff_exl3_expert_u16_stride();
+            const size_t stride_u4      = static_cast<size_t>(tn) * BITS2_SPEC;
+            const float* svd            = reinterpret_cast<const float*>(down.d_s);
+            const uint32_t d            = (tn_base << 4u) + tid;
+            float tot = 0.0f;
+
+            const uint32_t i_base = lane << 3u;
+            const uint32_t end0   = ((i_base + 1u) * BITS2_SPEC) >> 1u;
+            const uint32_t start0 = (end0 >= 16u) ? (end0 - 16u) : (end0 + ring_bits - 16u);
+            const uint32_t wi0    = start0 >> 5u;
+            const uint32_t bit0   = start0 & 31u;
+            const uint32_t wi1    = (wi0 + 1u < n_u32) ? (wi0 + 1u) : 0u;
+            const uint32_t wi2    = (wi1 + 1u < n_u32) ? (wi1 + 1u) : 0u;
+            const uint32_t wi3    = (wi2 + 1u < n_u32) ? (wi2 + 1u) : 0u;
+
+            auto ld_u4_sel = [&](const uint4* p, size_t idx) -> uint4 {
+                if constexpr (USE_L256) return moe3d_exl3_ld_u4_l256(p, idx);
+                else                    return moe3d_exl3_ld_u4(p, idx);
+            };
+            auto ld_slab = [&](const uint4* base_ptr, uint32_t tki, uint4& va, uint4& vb) {
+                const uint4* p = base_ptr + static_cast<size_t>(tki) * stride_u4;
+                if constexpr (max_u4 == 32u) {
+                    va = ld_u4_sel(p, lane);
+                } else {
+                    va = (lane < max_u4) ? ld_u4_sel(p, lane) : make_uint4(0u, 0u, 0u, 0u);
+                }
+                if constexpr (max_u4 > 32u) {
+                    vb = (lane + 32u < max_u4) ? ld_u4_sel(p, lane + 32u) : make_uint4(0u, 0u, 0u, 0u);
+                }
+            };
+
+            for (uint32_t sl = sl_beg; sl < sl_end; ++sl) {
+                const int32_t gid = top_ids[sl];
+                bool active_e = false;
+                uint32_t local_e = 0u;
+                if (gid >= static_cast<int32_t>(ep_start) && gid < static_cast<int32_t>(ep_end)) {
+                    local_e = static_cast<uint32_t>(gid) - ep_start;
+                    active_e = (local_e < down.E);
+                }
+                if (!active_e) {
+                    if (direct_combine == 0u && tid < 128u && d < down.N) {
+                        dst_out[static_cast<size_t>(sl) * down.N + d] = 0.0f;
+                    }
+                    continue;
+                }
+                const uint4* base_d = reinterpret_cast<const uint4*>(
+                    reinterpret_cast<const uint16_t*>(down.d_w) + static_cast<size_t>(local_e) * exp_stride_u16
+                    + static_cast<size_t>(tn_base + (tg << 2u)) * (BITS2_SPEC << 3u));
+                const float* xm = act_rot + static_cast<size_t>(sl) * K_pad;
+                float a0[4] = {0,0,0,0}, a1[4] = {0,0,0,0};
+
+                if (kw < tk) {
+                    uint4 va_c{}, vb_c{};
+                    ld_slab(base_d, kw, va_c, vb_c);
+                    for (uint32_t tk_idx = kw; tk_idx < tk; tk_idx += 4u) {
+                        uint4 va_n{}, vb_n{};
+                        if (tk_idx + 4u < tk) ld_slab(base_d, tk_idx + 4u, va_n, vb_n);
+                        if constexpr (max_u4 == 32u) {
+                            *reinterpret_cast<uint4*>(&s_mem.tile[warp][lane << 2u]) = va_c;
+                        } else {
+                            if (lane < max_u4) *reinterpret_cast<uint4*>(&s_mem.tile[warp][lane << 2u]) = va_c;
+                        }
+                        if constexpr (max_u4 > 32u) {
+                            if (lane + 32u < max_u4) *reinterpret_cast<uint4*>(&s_mem.tile[warp][(lane + 32u) << 2u]) = vb_c;
+                        }
+                        const uint32_t kb = (tk_idx << 4u) + k_off;
+                        const float2 xa = __ldg(reinterpret_cast<const float2*>(xm + kb));
+                        const float2 xb = __ldg(reinterpret_cast<const float2*>(xm + kb + 8u));
+                        __syncwarp();
+                        #pragma unroll
+                        for (uint32_t t = 0u; t < 4u; ++t) {
+                            float w[8];
+                            if constexpr (BITS2_SPEC == 8u) {
+                                if (variant == 2u) moe3d_exl3_decode_lane8_bits8_word_mul1(s_mem.tile[warp][(t << 5u) + lane], lane, w);
+                                else               moe3d_exl3_decode_lane8_bits8_word(s_mem.tile[warp][(t << 5u) + lane], lane, variant, w);
+                            } else {
+                                uint16_t st[8];
+                                moe3d_exl3_extract_states8_from_smem<BITS2_SPEC>(
+                                    &s_mem.tile[warp][t * n_u32], wi0, wi1, wi2, wi3, bit0, st);
+                                if (variant == 2u) {
+                                    #pragma unroll
+                                    for (uint32_t j = 0u; j < 8u; j += 2u) {
+                                        moe3d_exl3_decode_mul1_pair(st[j], st[j + 1u], w[j], w[j + 1u]);
+                                    }
+                                } else {
+                                    #pragma unroll
+                                    for (uint32_t j = 0u; j < 8u; ++j) {
+                                        w[j] = moe3d_exl3_decode_codebook(st[j], variant);
+                                    }
+                                }
+                            }
+                            a0[t] = fmaf(w[0], xa.x, fmaf(w[1], xa.y, fmaf(w[2], xb.x, fmaf(w[3], xb.y, a0[t]))));
+                            a1[t] = fmaf(w[4], xa.x, fmaf(w[5], xa.y, fmaf(w[6], xb.x, fmaf(w[7], xb.y, a1[t]))));
+                        }
+                        __syncwarp();
+                        va_c = va_n; vb_c = vb_n;
+                    }
+                }
+                __syncthreads();
+                const uint32_t tc0 = lane >> 2u;
+                #pragma unroll
+                for (uint32_t t = 0u; t < 4u; ++t) {
+                    const uint32_t tl = (tg << 2u) + t;
+                    a0[t] += __shfl_xor_sync(0xffffffffu, a0[t], 1); a0[t] += __shfl_xor_sync(0xffffffffu, a0[t], 2);
+                    a1[t] += __shfl_xor_sync(0xffffffffu, a1[t], 1); a1[t] += __shfl_xor_sync(0xffffffffu, a1[t], 2);
+                    if ((lane & 3u) == 0u) {
+                        s_mem.red[tl][kw][tc0]      = a0[t];
+                        s_mem.red[tl][kw][tc0 + 8u] = a1[t];
+                    }
+                }
+                __syncthreads();
+                float val = 0.0f;
+                if (tid < 128u) {
+                    const uint32_t tl = tid >> 4u;
+                    const uint32_t tc = tid & 15u;
+                    val = ((s_mem.red[tl][0][tc] + s_mem.red[tl][1][tc]) + s_mem.red[tl][2][tc]) + s_mem.red[tl][3][tc];
+                }
+                __syncthreads();
+                if (tid < 128u) s_mem.fwht[tid] = moe3d_exl3_fwht128_warp(val, lane);
+                __syncthreads();
+                if (tid < 128u && d < down.N) {
+                    const float sc = svd ? __ldg(&svd[static_cast<size_t>(local_e) * down.eff_stride_n() + down.row_offset + d]) : 1.0f;
+                    const float yv = moe3d_exl3_fwht128_cross(s_mem.fwht, tid) * (sc * (1.0f / 128.0f));
+                    if (direct_combine != 0u) tot = fmaf(yv, top_w[sl], tot);
+                    else                      dst_out[static_cast<size_t>(sl) * down.N + d] = yv;
+                }
+                __syncthreads();
+            }
+            if (direct_combine != 0u && tid < 128u && d < down.N) dst_out[d] = tot;
+        }
+    }
+    BE_PDL_TAIL();
+}
+
+/* M = 2..16 Cooperative Weight-Sharing Stacked 3D EXL3 Down (512t, chunk C=4, literal 0-ULP Law-7!) */
+template <uint32_t BITS2_SPEC>
+static __global__ __launch_bounds__(512, (BITS2_SPEC > 0u && BITS2_SPEC <= 8u) ? 2 : 1)
+void k_moe3d_down_coop_exl3_mb(
+    Moe3DProj down,
+    const Moe3DUniqueExp* __restrict__ uniq,
+    const uint32_t*       __restrict__ d_n_uniq,
+    const float*          __restrict__ act_rot,
+    float*                __restrict__ down_slots)
+{
+    BE_PDL_ENTRY();
+    const uint32_t tn_base = blockIdx.x << 3u;
+    const uint32_t uid     = blockIdx.y;
+    const uint32_t K_pad   = down.eff_exl3_k_pad();
+    const uint32_t N_pad   = down.eff_exl3_n_pad();
+    const uint32_t tk      = K_pad >> 4u;
+    const uint32_t tn      = N_pad >> 4u;
+    const uint32_t bits2   = down.eff_exl3_bits2();
+    const uint32_t variant = down.exl3_variant;
+
+    __shared__ uint16_t s_slots[16];
+    __shared__ uint32_t s_le;
+    __shared__ uint32_t s_cnt;
+    __shared__ __align__(16) float s_yh[4][128];
+
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) {
+        const uint32_t nu = *d_n_uniq;
+        if (uid < nu && tn_base < tn) {
+            const Moe3DUniqueExp item = uniq[uid];
+            s_le  = item.local_e;
+            s_cnt = (item.local_e < down.E) ? item.count : 0u;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 16u; ++j) s_slots[j] = item.slots[j];
+        } else {
+            s_le  = 0u;
+            s_cnt = 0u;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t local_e = s_le;
+    const uint32_t cnt     = s_cnt;
+    const uint32_t warp    = tid >> 5u;
+    const uint32_t tn_grp  = warp >> 2u;
+    const uint32_t kw      = warp & 3u;
+    const uint32_t lane    = tid & 31u;
+    const uint32_t k_off   = (lane & 3u) << 1u;
+    const uint32_t f4_idx  = tid & 63u;
+    const uint32_t r_off   = tid >> 6u;
+    const uint32_t s_tk    = f4_idx >> 2u;
+    const uint32_t s_c4    = (f4_idx & 3u) << 2u;
+
+    if constexpr (BITS2_SPEC == 0u) {
+        __shared__ __align__(16) union {
+            struct { float x[4][16][16]; uint32_t ring[16][65]; } stage;
+            float red[4][4][4][16];
+            float fwht[4][128];
+        } s_buf;
+
+        if (cnt > 0u) {
+            const uint32_t words = bits2 << 3u;
+            const size_t exp_stride_u16  = down.eff_exl3_expert_u16_stride();
+            const uint16_t* td_exp       = reinterpret_cast<const uint16_t*>(down.d_w) + static_cast<size_t>(local_e) * exp_stride_u16;
+            const size_t tile_stride_u16 = static_cast<size_t>(tn) * words;
+            const float* svd             = reinterpret_cast<const float*>(down.d_s);
+
+            for (uint32_t s0 = 0u; s0 < cnt; s0 += 4u) {
+                const uint32_t m_cnt = min(4u, cnt - s0);
+                for (uint32_t half = 0u; half < 2u; ++half) {
+                    const uint32_t tni = tn_base + (half << 2u) + tn_grp;
+                    const uint16_t* bd = td_exp + static_cast<size_t>(tni) * words;
+                    float a0[4] = {0,0,0,0}, a1[4] = {0,0,0,0};
+
+                    for (uint32_t tk0 = 0u; tk0 < tk; tk0 += 16u) {
+                        const uint32_t g_k = (tk0 << 4u) + (f4_idx << 2u);
+                        const bool k_ok = (g_k < K_pad);
+                        if (r_off < 4u) {
+                            float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                            if (r_off < m_cnt && k_ok) {
+                                const uint32_t sl = s_slots[s0 + r_off];
+                                v4 = __ldg(reinterpret_cast<const float4*>(act_rot + static_cast<size_t>(sl) * K_pad + g_k));
+                            }
+                            *reinterpret_cast<float4*>(&s_buf.stage.x[r_off][s_tk][s_c4]) = v4;
+                        }
+                        __syncthreads();
+                        #pragma unroll 1
+                        for (uint32_t step = 0u; step < 4u; ++step) {
+                            const uint32_t loc_tk = (step << 2u) + kw;
+                            const uint32_t tk_idx = tk0 + loc_tk;
+                            if (tk_idx < tk) {
+                                float w[8];
+                                moe3d_exl3_decode_lane8_generic(bd + static_cast<size_t>(tk_idx) * tile_stride_u16, s_buf.stage.ring[warp], lane, bits2, variant, w);
+                                #pragma unroll
+                                for (uint32_t u = 0u; u < 4u; ++u) {
+                                    const float2 xa = *reinterpret_cast<const float2*>(&s_buf.stage.x[u][loc_tk][k_off]);
+                                    const float2 xb = *reinterpret_cast<const float2*>(&s_buf.stage.x[u][loc_tk][k_off + 8u]);
+                                    a0[u] = fmaf(w[0], xa.x, fmaf(w[1], xa.y, fmaf(w[2], xb.x, fmaf(w[3], xb.y, a0[u]))));
+                                    a1[u] = fmaf(w[4], xa.x, fmaf(w[5], xa.y, fmaf(w[6], xb.x, fmaf(w[7], xb.y, a1[u]))));
+                                }
+                            }
+                        }
+                        __syncthreads();
+                    }
+
+                    const uint32_t tc0 = lane >> 2u;
+                    #pragma unroll
+                    for (uint32_t u = 0u; u < 4u; ++u) {
+                        a0[u] += __shfl_xor_sync(0xffffffffu, a0[u], 1); a0[u] += __shfl_xor_sync(0xffffffffu, a0[u], 2);
+                        a1[u] += __shfl_xor_sync(0xffffffffu, a1[u], 1); a1[u] += __shfl_xor_sync(0xffffffffu, a1[u], 2);
+                        if ((lane & 3u) == 0u) {
+                            s_buf.red[tn_grp][kw][u][tc0]      = a0[u];
+                            s_buf.red[tn_grp][kw][u][tc0 + 8u] = a1[u];
+                        }
+                    }
+                    __syncthreads();
+                    if (tid < 256u) {
+                        const uint32_t tc  = tid & 15u;
+                        const uint32_t tmp = tid >> 4u;
+                        const uint32_t u   = tmp & 3u;
+                        const uint32_t tl  = tmp >> 2u;
+                        const uint32_t col = ((half << 2u) + tl) * 16u + tc;
+                        s_yh[u][col] = ((s_buf.red[tl][0][u][tc] + s_buf.red[tl][1][u][tc])
+                                      + s_buf.red[tl][2][u][tc]) + s_buf.red[tl][3][u][tc];
+                    }
+                    __syncthreads();
+                }
+
+                const uint32_t u    = tid >> 7u; /* 0..3: all 4 tokens in parallel! */
+                const uint32_t ltid = tid & 127u;
+                const uint32_t d    = (tn_base << 4u) + ltid;
+                s_buf.fwht[u][ltid] = moe3d_exl3_fwht128_warp(s_yh[u][ltid], lane);
+                __syncthreads();
+                if (u < m_cnt && d < down.N) {
+                    const uint32_t sl = s_slots[s0 + u];
+                    const float sc    = svd ? __ldg(&svd[static_cast<size_t>(local_e) * down.eff_stride_n() + down.row_offset + d]) : 1.0f;
+                    down_slots[static_cast<size_t>(sl) * down.N + d] =
+                        moe3d_exl3_fwht128_cross(s_buf.fwht[u], ltid) * (sc * (1.0f / 128.0f));
+                }
+                __syncthreads();
+            }
+        }
+    } else {
+        constexpr uint32_t n_u32     = BITS2_SPEC << 2u;
+        constexpr uint32_t ring_bits = BITS2_SPEC << 7u;
+        constexpr uint32_t slab_u32  = 4u * n_u32;
+        constexpr uint32_t max_u4    = 4u * BITS2_SPEC;
+        constexpr bool     USE_L256  = (BITS2_SPEC == 3u || BITS2_SPEC == 5u || BITS2_SPEC == 8u);
+        (void)bits2;
+
+        __shared__ __align__(16) union {
+            struct { float x[4][16][16]; uint32_t t[4][4][slab_u32]; } stage;
+            float red[4][4][4][16];
+            float fwht[4][128];
+        } s_buf;
+
+        if (cnt > 0u) {
+            const size_t exp_stride_u16 = down.eff_exl3_expert_u16_stride();
+            const uint16_t* td_exp      = reinterpret_cast<const uint16_t*>(down.d_w) + static_cast<size_t>(local_e) * exp_stride_u16;
+            const size_t stride_u4      = static_cast<size_t>(tn) * BITS2_SPEC;
+            const float* svd            = reinterpret_cast<const float*>(down.d_s);
+
+            const uint32_t i_base = lane << 3u;
+            const uint32_t end0   = ((i_base + 1u) * BITS2_SPEC) >> 1u;
+            const uint32_t start0 = (end0 >= 16u) ? (end0 - 16u) : (end0 + ring_bits - 16u);
+            const uint32_t wi0    = start0 >> 5u;
+            const uint32_t bit0   = start0 & 31u;
+            const uint32_t wi1    = (wi0 + 1u < n_u32) ? (wi0 + 1u) : 0u;
+            const uint32_t wi2    = (wi1 + 1u < n_u32) ? (wi1 + 1u) : 0u;
+            const uint32_t wi3    = (wi2 + 1u < n_u32) ? (wi2 + 1u) : 0u;
+
+            auto ld_u4_mb = [&](const uint4* p, size_t idx) -> uint4 {
+                if constexpr (USE_L256) return moe3d_exl3_ld_u4_l256(p, idx);
+                else                    return moe3d_exl3_ld_u4(p, idx);
+            };
+
+            for (uint32_t s0 = 0u; s0 < cnt; s0 += 4u) {
+                const uint32_t m_cnt = min(4u, cnt - s0);
+                for (uint32_t half = 0u; half < 2u; ++half) {
+                    const uint32_t h_tn = tn_base + (half << 2u);
+                    const uint4* base_d = reinterpret_cast<const uint4*>(td_exp + static_cast<size_t>(h_tn) * (BITS2_SPEC << 3u));
+                    float a0[4] = {0,0,0,0}, a1[4] = {0,0,0,0};
+
+                    for (uint32_t tk0 = 0u; tk0 < tk; tk0 += 16u) {
+                        const uint32_t g_k = (tk0 << 4u) + (f4_idx << 2u);
+                        const bool k_ok = (g_k < K_pad);
+                        if (r_off < 4u) {
+                            float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                            if (r_off < m_cnt && k_ok) {
+                                const uint32_t sl = s_slots[s0 + r_off];
+                                v4 = __ldg(reinterpret_cast<const float4*>(act_rot + static_cast<size_t>(sl) * K_pad + g_k));
+                            }
+                            *reinterpret_cast<float4*>(&s_buf.stage.x[r_off][s_tk][s_c4]) = v4;
+                        }
+                        const uint32_t ld_tk = tk0 + (tn_grp << 2u) + kw;
+                        if (ld_tk < tk) {
+                            const uint4* p = base_d + static_cast<size_t>(ld_tk) * stride_u4;
+                            if constexpr (max_u4 == 32u) {
+                                *reinterpret_cast<uint4*>(&s_buf.stage.t[tn_grp][kw][lane << 2u]) = ld_u4_mb(p, lane);
+                            } else {
+                                if (lane < max_u4) *reinterpret_cast<uint4*>(&s_buf.stage.t[tn_grp][kw][lane << 2u]) = ld_u4_mb(p, lane);
+                            }
+                            if constexpr (max_u4 > 32u) {
+                                if (lane + 32u < max_u4) *reinterpret_cast<uint4*>(&s_buf.stage.t[tn_grp][kw][(lane + 32u) << 2u]) = ld_u4_mb(p, lane + 32u);
+                            }
+                        }
+                        __syncthreads();
+                        #pragma unroll 1
+                        for (uint32_t step = 0u; step < 4u; ++step) {
+                            const uint32_t loc_tk = (step << 2u) + kw;
+                            if (tk0 + loc_tk < tk) {
+                                float w[8];
+                                if constexpr (BITS2_SPEC == 8u) {
+                                    if (variant == 2u) moe3d_exl3_decode_lane8_bits8_word_mul1(s_buf.stage.t[step][kw][(tn_grp << 5u) + lane], lane, w);
+                                    else               moe3d_exl3_decode_lane8_bits8_word(s_buf.stage.t[step][kw][(tn_grp << 5u) + lane], lane, variant, w);
+                                } else {
+                                    uint16_t st[8];
+                                    moe3d_exl3_extract_states8_from_smem<BITS2_SPEC>(
+                                        &s_buf.stage.t[step][kw][tn_grp * n_u32], wi0, wi1, wi2, wi3, bit0, st);
+                                    if (variant == 2u) {
+                                        #pragma unroll
+                                        for (uint32_t j = 0u; j < 8u; j += 2u) {
+                                            moe3d_exl3_decode_mul1_pair(st[j], st[j + 1u], w[j], w[j + 1u]);
+                                        }
+                                    } else {
+                                        #pragma unroll
+                                        for (uint32_t j = 0u; j < 8u; ++j) {
+                                            w[j] = moe3d_exl3_decode_codebook(st[j], variant);
+                                        }
+                                    }
+                                }
+                                #pragma unroll
+                                for (uint32_t u = 0u; u < 4u; ++u) {
+                                    const float2 xa = *reinterpret_cast<const float2*>(&s_buf.stage.x[u][loc_tk][k_off]);
+                                    const float2 xb = *reinterpret_cast<const float2*>(&s_buf.stage.x[u][loc_tk][k_off + 8u]);
+                                    a0[u] = fmaf(w[0], xa.x, fmaf(w[1], xa.y, fmaf(w[2], xb.x, fmaf(w[3], xb.y, a0[u]))));
+                                    a1[u] = fmaf(w[4], xa.x, fmaf(w[5], xa.y, fmaf(w[6], xb.x, fmaf(w[7], xb.y, a1[u]))));
+                                }
+                            }
+                        }
+                        __syncthreads();
+                    }
+
+                    const uint32_t tc0 = lane >> 2u;
+                    #pragma unroll
+                    for (uint32_t u = 0u; u < 4u; ++u) {
+                        a0[u] += __shfl_xor_sync(0xffffffffu, a0[u], 1); a0[u] += __shfl_xor_sync(0xffffffffu, a0[u], 2);
+                        a1[u] += __shfl_xor_sync(0xffffffffu, a1[u], 1); a1[u] += __shfl_xor_sync(0xffffffffu, a1[u], 2);
+                        if ((lane & 3u) == 0u) {
+                            s_buf.red[tn_grp][kw][u][tc0]      = a0[u];
+                            s_buf.red[tn_grp][kw][u][tc0 + 8u] = a1[u];
+                        }
+                    }
+                    __syncthreads();
+                    if (tid < 256u) {
+                        const uint32_t tc  = tid & 15u;
+                        const uint32_t tmp = tid >> 4u;
+                        const uint32_t u   = tmp & 3u;
+                        const uint32_t tl  = tmp >> 2u;
+                        const uint32_t col = ((half << 2u) + tl) * 16u + tc;
+                        s_yh[u][col] = ((s_buf.red[tl][0][u][tc] + s_buf.red[tl][1][u][tc])
+                                      + s_buf.red[tl][2][u][tc]) + s_buf.red[tl][3][u][tc];
+                    }
+                    __syncthreads();
+                }
+
+                const uint32_t u    = tid >> 7u;
+                const uint32_t ltid = tid & 127u;
+                const uint32_t d    = (tn_base << 4u) + ltid;
+                s_buf.fwht[u][ltid] = moe3d_exl3_fwht128_warp(s_yh[u][ltid], lane);
+                __syncthreads();
+                if (u < m_cnt && d < down.N) {
+                    const uint32_t sl = s_slots[s0 + u];
+                    const float sc    = svd ? __ldg(&svd[static_cast<size_t>(local_e) * down.eff_stride_n() + down.row_offset + d]) : 1.0f;
+                    down_slots[static_cast<size_t>(sl) * down.N + d] =
+                        moe3d_exl3_fwht128_cross(s_buf.fwht[u], ltid) * (sc * (1.0f / 128.0f));
+                }
+                __syncthreads();
+            }
+        }
+    }
+    BE_PDL_TAIL();
+}
+
 static __global__ __launch_bounds__(256, 4) void k_moe3d_combine_slots_m16(
     const float*   __restrict__ down_slots, /* [M, top_k, H] */
     const int32_t* __restrict__ top_ids,    /* [M, top_k] */
@@ -6105,6 +7695,209 @@ inline bool moe3d_stream_is_capturing(cudaStream_t stream) {
     return (cudaStreamIsCapturing(stream, &cap) == cudaSuccess) && (cap != cudaStreamCaptureStatusNone);
 }
 
+inline cudaError_t launch_moe3d_exl3_fwht128_in(
+    const Moe3DProj& proj,
+    const float*     d_x_in,
+    const int32_t*   d_top_ids,
+    float*           d_x_rot,
+    uint32_t M, uint32_t top_k,
+    uint32_t ep_start, uint32_t ep_end,
+    bool per_slot_in,
+    bool enable_pdl,
+    cudaStream_t stream)
+{
+    if (M == 0u) return cudaSuccess;
+    if (proj.kind != MOE3D_EXL3 || !d_x_in || !d_x_rot || proj.K == 0u) return cudaErrorInvalidValue;
+    if (proj.exl3_su_per_expert != 0u && !d_top_ids) return cudaErrorInvalidValue;
+    const uint32_t eff_ep_end = (ep_start == 0u && ep_end == 0u) ? proj.E : ep_end;
+    const uint32_t E_loc      = (eff_ep_end > ep_start) ? (eff_ep_end - ep_start) : 0u;
+    const uint32_t K_pad      = proj.eff_exl3_k_pad();
+    const uint32_t n_rows     = (per_slot_in || proj.exl3_su_per_expert != 0u) ? (M * top_k) : M;
+    return be_launch_pdl(
+        stream, dim3(K_pad >> 7u, n_rows), dim3(128u), 0, enable_pdl,
+        k_moe3d_exl3_fwht128_in,
+        d_x_in, proj.d_su, d_top_ids, d_x_rot,
+        M, top_k, proj.K, K_pad, E_loc, ep_start, eff_ep_end,
+        per_slot_in ? 1u : 0u, proj.exl3_su_per_expert);
+}
+
+inline cudaError_t launch_moe3d_exl3_gu_swiglu(
+    const Moe3DProj&      gate,
+    const Moe3DProj&      up,
+    const int32_t*        d_top_ids,
+    const Moe3DUniqueExp* d_uniq,
+    const uint32_t*       d_n_uniq,
+    const float*          d_x_rot_g,
+    const float*          d_x_rot_u,
+    float*                d_act_out,
+    uint32_t M, uint32_t top_k,
+    Moe3DActKind act_kind, float clamp_limit,
+    uint32_t ep_start, uint32_t ep_end,
+    bool enable_pdl,
+    cudaStream_t stream,
+    const float* d_down_su = nullptr,
+    uint32_t down_su_per_expert = 0u,
+    float* d_act_rot_out = nullptr)
+{
+    if (M == 0u) return cudaSuccess;
+    if (gate.kind != MOE3D_EXL3 || up.kind != MOE3D_EXL3 || !d_x_rot_g || (!d_act_out && !d_act_rot_out)) {
+        return cudaErrorInvalidValue;
+    }
+    const uint32_t bits2 = gate.eff_exl3_bits2();
+    if (bits2 < 2u || bits2 > 16u || bits2 != up.eff_exl3_bits2() || gate.exl3_variant != up.exl3_variant) {
+        return cudaErrorInvalidValue;
+    }
+    if (gate.N != up.N || gate.K != up.K || gate.eff_exl3_n_pad() != up.eff_exl3_n_pad() || gate.eff_exl3_k_pad() != up.eff_exl3_k_pad()) {
+        return cudaErrorInvalidValue;
+    }
+    const uint32_t eff_ep_end = (ep_start == 0u && ep_end == 0u) ? gate.E : ep_end;
+    const uint32_t N_pad      = gate.eff_exl3_n_pad();
+    const uint32_t n_blk128   = N_pad >> 7u;
+    const bool aligned16      = ((reinterpret_cast<uintptr_t>(gate.d_w) & 15ULL) == 0ULL)
+                             && ((reinterpret_cast<uintptr_t>(up.d_w) & 15ULL) == 0ULL);
+
+    if (M == 1u) {
+        if (!d_top_ids) return cudaErrorInvalidValue;
+        auto run_m1 = [&](auto b2_tag) -> cudaError_t {
+            constexpr uint32_t B2 = decltype(b2_tag)::value;
+            return be_launch_pdl(
+                stream, dim3(n_blk128, top_k), dim3(256u), 0, enable_pdl,
+                k_moe3d_gu_coop_exl3_m1<B2>,
+                gate, up, d_top_ids, d_x_rot_g, d_x_rot_u, d_act_out,
+                d_down_su, down_su_per_expert, d_act_rot_out,
+                top_k, static_cast<uint32_t>(act_kind), clamp_limit, ep_start, eff_ep_end);
+        };
+        if (aligned16) {
+            if (bits2 == 8u)  return run_m1(std::integral_constant<uint32_t, 8u>{});
+            if (bits2 == 6u)  return run_m1(std::integral_constant<uint32_t, 6u>{});
+            if (bits2 == 7u)  return run_m1(std::integral_constant<uint32_t, 7u>{});
+            if (bits2 == 5u)  return run_m1(std::integral_constant<uint32_t, 5u>{});
+            if (bits2 == 4u)  return run_m1(std::integral_constant<uint32_t, 4u>{});
+            if (bits2 == 3u)  return run_m1(std::integral_constant<uint32_t, 3u>{});
+            if (bits2 == 12u) return run_m1(std::integral_constant<uint32_t, 12u>{});
+            if (bits2 == 16u) return run_m1(std::integral_constant<uint32_t, 16u>{});
+        }
+        return run_m1(std::integral_constant<uint32_t, 0u>{});
+    }
+
+    if (!d_uniq || !d_n_uniq) return cudaErrorInvalidValue;
+    const uint32_t n_mk = M * top_k;
+    auto run_mb = [&](auto b2_tag) -> cudaError_t {
+        constexpr uint32_t B2 = decltype(b2_tag)::value;
+        return be_launch_pdl(
+            stream, dim3(n_blk128, n_mk), dim3(512u), 0, enable_pdl,
+            k_moe3d_gu_coop_exl3_mb<B2>,
+            gate, up, d_uniq, d_n_uniq, d_x_rot_g, d_x_rot_u, d_act_out,
+            d_down_su, down_su_per_expert, d_act_rot_out,
+            top_k, static_cast<uint32_t>(act_kind), clamp_limit);
+    };
+    if (aligned16) {
+        if (bits2 == 8u)  return run_mb(std::integral_constant<uint32_t, 8u>{});
+        if (bits2 == 6u)  return run_mb(std::integral_constant<uint32_t, 6u>{});
+        if (bits2 == 7u)  return run_mb(std::integral_constant<uint32_t, 7u>{});
+        if (bits2 == 5u)  return run_mb(std::integral_constant<uint32_t, 5u>{});
+        if (bits2 == 4u)  return run_mb(std::integral_constant<uint32_t, 4u>{});
+        if (bits2 == 3u)  return run_mb(std::integral_constant<uint32_t, 3u>{});
+        if (bits2 == 12u) return run_mb(std::integral_constant<uint32_t, 12u>{});
+        if (bits2 == 16u) return run_mb(std::integral_constant<uint32_t, 16u>{});
+    }
+    return run_mb(std::integral_constant<uint32_t, 0u>{});
+}
+
+inline cudaError_t launch_moe3d_exl3_down_combine(
+    const Moe3DProj&      down,
+    const int32_t*        d_top_ids,
+    const float*          d_top_w,
+    const Moe3DUniqueExp* d_uniq,
+    const uint32_t*       d_n_uniq,
+    const float*          d_act_rot,
+    float*                d_down_slots,
+    float*                d_y_out,
+    uint32_t M, uint32_t top_k,
+    uint32_t ep_start, uint32_t ep_end,
+    bool enable_pdl,
+    cudaStream_t stream)
+{
+    if (M == 0u) return cudaSuccess;
+    if (down.kind != MOE3D_EXL3 || !d_top_ids || !d_top_w || !d_act_rot || !d_y_out) {
+        return cudaErrorInvalidValue;
+    }
+    const uint32_t bits2 = down.eff_exl3_bits2();
+    if (bits2 < 2u || bits2 > 16u) return cudaErrorInvalidValue;
+    const uint32_t eff_ep_end = (ep_start == 0u && ep_end == 0u) ? down.E : ep_end;
+    const uint32_t E_loc      = (eff_ep_end > ep_start) ? (eff_ep_end - ep_start) : 0u;
+    const uint32_t N_pad      = down.eff_exl3_n_pad();
+    const uint32_t n_blk128   = N_pad >> 7u;
+    const bool aligned16      = ((reinterpret_cast<uintptr_t>(down.d_w) & 15ULL) == 0ULL);
+
+    cudaError_t err = cudaSuccess;
+    if (M == 1u) {
+        const bool use_slots = (d_down_slots != nullptr);
+        const dim3 grid(n_blk128, use_slots ? top_k : 1u);
+        float* dst = use_slots ? d_down_slots : d_y_out;
+        const uint32_t direct_flag = use_slots ? 0u : 1u;
+        auto run_m1 = [&](auto b2_tag) -> cudaError_t {
+            constexpr uint32_t B2 = decltype(b2_tag)::value;
+            return be_launch_pdl(
+                stream, grid, dim3(256u), 0, enable_pdl,
+                k_moe3d_down_coop_exl3_m1<B2>,
+                down, d_top_ids, d_top_w, d_act_rot, dst,
+                top_k, ep_start, eff_ep_end, direct_flag);
+        };
+        if (aligned16) {
+            if (bits2 == 8u)       err = run_m1(std::integral_constant<uint32_t, 8u>{});
+            else if (bits2 == 6u)  err = run_m1(std::integral_constant<uint32_t, 6u>{});
+            else if (bits2 == 7u)  err = run_m1(std::integral_constant<uint32_t, 7u>{});
+            else if (bits2 == 5u)  err = run_m1(std::integral_constant<uint32_t, 5u>{});
+            else if (bits2 == 4u)  err = run_m1(std::integral_constant<uint32_t, 4u>{});
+            else if (bits2 == 3u)  err = run_m1(std::integral_constant<uint32_t, 3u>{});
+            else if (bits2 == 12u) err = run_m1(std::integral_constant<uint32_t, 12u>{});
+            else if (bits2 == 16u) err = run_m1(std::integral_constant<uint32_t, 16u>{});
+            else                   err = run_m1(std::integral_constant<uint32_t, 0u>{});
+        } else {
+            err = run_m1(std::integral_constant<uint32_t, 0u>{});
+        }
+        if (err != cudaSuccess) return err;
+        if (use_slots) {
+            err = be_launch_pdl(
+                stream, dim3((down.N + 255u) >> 8u, 1u), dim3(256u), 0, enable_pdl,
+                k_moe3d_combine_slots_m16,
+                d_down_slots, d_top_ids, d_top_w, d_y_out,
+                1u, top_k, down.N, ep_start, eff_ep_end, E_loc);
+        }
+        return err;
+    }
+
+    if (!d_uniq || !d_n_uniq || !d_down_slots) return cudaErrorInvalidValue;
+    const uint32_t n_mk = M * top_k;
+    auto run_mb = [&](auto b2_tag) -> cudaError_t {
+        constexpr uint32_t B2 = decltype(b2_tag)::value;
+        return be_launch_pdl(
+            stream, dim3(n_blk128, n_mk), dim3(512u), 0, enable_pdl,
+            k_moe3d_down_coop_exl3_mb<B2>,
+            down, d_uniq, d_n_uniq, d_act_rot, d_down_slots);
+    };
+    if (aligned16) {
+        if (bits2 == 8u)       err = run_mb(std::integral_constant<uint32_t, 8u>{});
+        else if (bits2 == 6u)  err = run_mb(std::integral_constant<uint32_t, 6u>{});
+        else if (bits2 == 7u)  err = run_mb(std::integral_constant<uint32_t, 7u>{});
+        else if (bits2 == 5u)  err = run_mb(std::integral_constant<uint32_t, 5u>{});
+        else if (bits2 == 4u)  err = run_mb(std::integral_constant<uint32_t, 4u>{});
+        else if (bits2 == 3u)  err = run_mb(std::integral_constant<uint32_t, 3u>{});
+        else if (bits2 == 12u) err = run_mb(std::integral_constant<uint32_t, 12u>{});
+        else if (bits2 == 16u) err = run_mb(std::integral_constant<uint32_t, 16u>{});
+        else                   err = run_mb(std::integral_constant<uint32_t, 0u>{});
+    } else {
+        err = run_mb(std::integral_constant<uint32_t, 0u>{});
+    }
+    if (err != cudaSuccess) return err;
+    return be_launch_pdl(
+        stream, dim3((down.N + 255u) >> 8u, M), dim3(256u), 0, enable_pdl,
+        k_moe3d_combine_slots_m16,
+        d_down_slots, d_top_ids, d_top_w, d_y_out,
+        M, top_k, down.N, ep_start, eff_ep_end, E_loc);
+}
+
 inline cudaError_t launch_moe3d_forward_m1_16(
     const Moe3DProj& gate,
     const Moe3DProj& up,
@@ -6218,6 +8011,30 @@ inline cudaError_t launch_moe3d_forward_m1_16(
         if (up.kind   == MOE3D_JANGH2) x_rot_u = h32_buf;
     }
 
+    if (gate.kind == MOE3D_EXL3) {
+        if (!sc.d_x_rot_g) return cudaErrorInvalidValue;
+        err = launch_moe3d_exl3_fwht128_in(
+            gate, d_x, sc.d_top_ids, sc.d_x_rot_g, M, top_k, ep_start, eff_ep_end, false, enable_pdl, stream);
+        if (err != cudaSuccess) return err;
+        x_rot_g = sc.d_x_rot_g;
+    }
+    if (up.kind == MOE3D_EXL3) {
+        const bool same_exl3_rot = (gate.kind == MOE3D_EXL3)
+                                && (up.d_su == gate.d_su)
+                                && (up.exl3_su_per_expert == gate.exl3_su_per_expert)
+                                && (up.eff_exl3_k_pad() == gate.eff_exl3_k_pad());
+        if (same_exl3_rot) {
+            x_rot_u = x_rot_g;
+        } else {
+            float* dst_u = sc.d_x_rot_u ? sc.d_x_rot_u : ((gate.kind != MOE3D_EXL3) ? sc.d_x_rot_g : nullptr);
+            if (!dst_u) return cudaErrorInvalidValue;
+            err = launch_moe3d_exl3_fwht128_in(
+                up, d_x, sc.d_top_ids, dst_u, M, top_k, ep_start, eff_ep_end, false, enable_pdl, stream);
+            if (err != cudaSuccess) return err;
+            x_rot_u = dst_u;
+        }
+    }
+
     const bool use_gu_dp4a = (gate.kind == MOE3D_AFFINE && up.kind == MOE3D_AFFINE)
                           && (gate.bits == up.bits)
                           && moe3d_can_affine_dp4a(gate) && moe3d_can_affine_dp4a(up)
@@ -6234,9 +8051,20 @@ inline cudaError_t launch_moe3d_forward_m1_16(
     /* Stage 3: Gate + Up + Activation (Cooperative C=1..8 Kernels!) */
     const Moe3DUniqueExp* uniq_ptr = can_coop ? sc.d_uniq   : nullptr;
     const uint32_t*       n_u_ptr  = can_coop ? sc.d_n_uniq : nullptr;
+    bool exl3_fused_down_rot = false;
     if (gate.kind == up.kind && (M == 1u || can_coop)) {
         const uint32_t y_grid = can_coop ? n_mk : top_k;
-        if (gate.kind == MOE3D_JANGT) {
+        if (gate.kind == MOE3D_EXL3) {
+            const bool fuse_dn_rot = (down.kind == MOE3D_EXL3) && (sc.d_act_rot != nullptr)
+                                  && (down.eff_exl3_k_pad() == gate.eff_exl3_n_pad());
+            err = launch_moe3d_exl3_gu_swiglu(
+                gate, up, sc.d_top_ids, uniq_ptr, n_u_ptr, x_rot_g, x_rot_u, sc.d_act,
+                M, top_k, act_kind, clamp_limit, ep_start, eff_ep_end, enable_pdl, stream,
+                fuse_dn_rot ? down.d_su : nullptr,
+                fuse_dn_rot ? down.exl3_su_per_expert : 0u,
+                fuse_dn_rot ? sc.d_act_rot : nullptr);
+            exl3_fused_down_rot = fuse_dn_rot;
+        } else if (gate.kind == MOE3D_JANGT) {
             err = be_launch_pdl(
                 stream, dim3((gate.N + 3u) >> 2u, y_grid), dim3(128u), 0, enable_pdl,
                 k_moe3d_gu_coop_jangt,
@@ -6335,6 +8163,14 @@ inline cudaError_t launch_moe3d_forward_m1_16(
             k_moe3d_fwht32_batch, sc.d_act, dst_h32, n_mk, down.K);
         if (err != cudaSuccess) return err;
         act_rot = dst_h32;
+    } else if (down.kind == MOE3D_EXL3) {
+        if (!sc.d_act_rot) return cudaErrorInvalidValue;
+        if (!exl3_fused_down_rot) {
+            err = launch_moe3d_exl3_fwht128_in(
+                down, sc.d_act, sc.d_top_ids, sc.d_act_rot, M, top_k, ep_start, eff_ep_end, true, enable_pdl, stream);
+            if (err != cudaSuccess) return err;
+        }
+        act_rot = sc.d_act_rot;
     }
 
     const bool use_dn_dp4a = moe3d_can_affine_dp4a(down)
@@ -6350,6 +8186,13 @@ inline cudaError_t launch_moe3d_forward_m1_16(
 
     /* Stage 5: Down Projection + Deterministic 0-ULP Weighted Combine */
     if (M == 1u || can_coop) {
+        if (down.kind == MOE3D_EXL3) {
+            float* exl3_slots = (sc.d_down_slots != nullptr && sc.cap_down_slots >= static_cast<size_t>(n_mk) * down.N)
+                ? sc.d_down_slots : nullptr;
+            return launch_moe3d_exl3_down_combine(
+                down, sc.d_top_ids, sc.d_top_w, uniq_ptr, n_u_ptr, act_rot, exl3_slots, d_y_out,
+                M, top_k, ep_start, eff_ep_end, enable_pdl, stream);
+        }
         float* dn_dst = can_coop ? sc.d_down_slots : d_y_out;
         const uint32_t dn_y = can_coop ? n_mk : 1u;
         if (down.kind == MOE3D_JANGT) {

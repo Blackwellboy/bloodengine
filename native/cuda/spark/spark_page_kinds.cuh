@@ -88,7 +88,7 @@ static constexpr uint32_t kVecsPerHalfSlab          = 65536u;                   
 static constexpr uint32_t kHalfSlabMask             = 65535u;
 static constexpr uint32_t kProbeStrideVecs          = 511u;                      /* 511 * 16 B = 8176 B */
 static constexpr uint32_t kProbeSlotStrideVecs      = 8u;                        /* 1 cache line per slot */
-static constexpr size_t   kL2FlushBytes             = 64u * 1024u * 1024u;       /* 64 MiB > GB10 24 MiB L2 */
+static constexpr size_t   kL2FlushBytes             = 128u * 1024u * 1024u;      /* 128 MiB > 5x GB10 24 MiB L2 */
 static constexpr size_t   kDefaultDisplayCarveout   = 4ull * 1024ull * 1024ull * 1024ull; /* 4 GiB advisory */
 static constexpr double   kDefaultMaxProbeMs        = 12000.0;
 static constexpr double   kDefaultSingleSlabCliffMs = 250.0;
@@ -192,8 +192,15 @@ struct BePageKindStats {
     size_t     clipped_cols       = 0u;
     double     kind_a_gbps        = 0.0;
     double     kind_b_gbps        = 0.0;
+    double     unsorted_gbps      = 0.0;
+    double     slow_kind_gbps     = 0.0;
+    size_t     fast_slab_count    = 0u;
+    size_t     slow_slab_count    = 0u;
+    double     fast_tlb_us        = 0.0;
+    double     slow_tlb_us        = 0.0;
     BePageKind chosen_kind        = BePageKind::AMBIGUOUS;
     bool       dual_rank_detected = false;
+    bool       page_sort_applied  = false;
     bool       cliff_stopped      = false;
 };
 
@@ -1374,10 +1381,24 @@ public:
 };
 
 /* ============================================================================
- * Component A: CUDA Device Kernels (0 Spills, 0 Stack, Non-PDL, Zero FP16x2)
+ * Component A: CUDA Device Kernels (0 Spills, 0 Stack, Strict PDL, Zero FP16x2)
  * ============================================================================ */
 
 #if BE_PK_HAS_CUDA
+
+static __device__ __forceinline__ void pk_pdl_entry()
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+}
+
+static __device__ __forceinline__ void pk_pdl_tail()
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+}
 
 /* Non-volatile streaming L1::no_allocate 128-bit load (matches decode GEMV path). */
 static __device__ __forceinline__ uint4 pk_load_u4_l1_noalloc(
@@ -1435,25 +1456,27 @@ static __global__ __launch_bounds__(256, 4) void k_pk_touch_slabs(
     uint32_t num_slabs,
     uint32_t blocks_per_slab)
 {
+    pk_pdl_entry();
     const uint32_t slab_idx = blockIdx.x / blocks_per_slab;
     const uint32_t sub_idx  = blockIdx.x % blocks_per_slab;
-    if (slab_idx >= num_slabs) return;
+    if (slab_idx < num_slabs) {
+        uint4* __restrict__ base = slabs[slab_idx];
+        const uint32_t chunk = kVecsPerSlab / blocks_per_slab;
+        const uint32_t beg   = sub_idx * chunk;
+        const uint32_t end   = (sub_idx + 1u == blocks_per_slab) ? kVecsPerSlab : (beg + chunk);
+        const uint32_t seed  = (slab_idx + 1u) * 0x9E3779B9u;
 
-    uint4* __restrict__ base = slabs[slab_idx];
-    const uint32_t chunk = kVecsPerSlab / blocks_per_slab;
-    const uint32_t beg   = sub_idx * chunk;
-    const uint32_t end   = (sub_idx + 1u == blocks_per_slab) ? kVecsPerSlab : (beg + chunk);
-    const uint32_t seed  = (slab_idx + 1u) * 0x9E3779B9u;
-
-    for (uint32_t i = beg + threadIdx.x; i < end; i += 256u) {
-        const uint32_t x = seed ^ (i * 0x85EBCA6Bu);
-        uint4 v;
-        v.x = x;
-        v.y = x ^ 0xC2B2AE35u;
-        v.z = x + 0x27D4EB2Fu;
-        v.w = (x << 13u) | (x >> 19u);
-        base[i] = v;
+        for (uint32_t i = beg + threadIdx.x; i < end; i += 256u) {
+            const uint32_t x = seed ^ (i * 0x85EBCA6Bu);
+            uint4 v;
+            v.x = x;
+            v.y = x ^ 0xC2B2AE35u;
+            v.z = x + 0x27D4EB2Fu;
+            v.w = (x << 13u) | (x >> 19u);
+            base[i] = v;
+        }
     }
+    pk_pdl_tail();
 }
 
 /* Touch a flat device buffer (e.g. 64 MiB L2 flush buffer) to commit physical pages. */
@@ -1461,6 +1484,7 @@ static __global__ __launch_bounds__(256, 4) void k_pk_touch_flat(
     uint4* __restrict__ buf,
     uint32_t num_vecs)
 {
+    pk_pdl_entry();
     const uint32_t stride = gridDim.x * 256u;
     for (uint32_t i = blockIdx.x * 256u + threadIdx.x; i < num_vecs; i += stride) {
         const uint32_t x = (i + 1u) * 0x9E3779B9u;
@@ -1471,6 +1495,7 @@ static __global__ __launch_bounds__(256, 4) void k_pk_touch_flat(
         v.w = ~x;
         buf[i] = v;
     }
+    pk_pdl_tail();
 }
 
 /*
@@ -1482,6 +1507,7 @@ static __global__ __launch_bounds__(256, 4) void k_pk_flush_l2(
     uint32_t num_vecs,
     uint32_t* __restrict__ sink)
 {
+    pk_pdl_entry();
     __shared__ uint32_t s_warp[8];
     const uint32_t tid    = threadIdx.x;
     const uint32_t lane   = tid & 31u;
@@ -1504,6 +1530,46 @@ static __global__ __launch_bounds__(256, 4) void k_pk_flush_l2(
                          s_warp[4] ^ s_warp[5] ^ s_warp[6] ^ s_warp[7];
         sink[blockIdx.x & 63u] = b_acc;
     }
+    pk_pdl_tail();
+}
+
+/*
+ * Per-Slab 4 KiB-Strided Dependent-Load TLB / Physical-Page Probe (`k_pk_probe_slabs_tlb_seq_2m`).
+ *
+ * Launches 1 CTA of 32 threads (lane 0 walks all 512 4 KiB pages of each 2 MiB slab with
+ * coprime stride 137 mod 512 using a true data-dependent cache-line offset inside each 4 KiB
+ * page). Runs strictly sequentially across slabs (~200 us/slab => ~32 ms for 160 slabs) with
+ * zero cross-CTA interference to cleanly separate contiguous fast physical 2 MiB slabs from
+ * fragmented/slower UMA slabs on Linux Kernel 7.0 / Driver 580+.
+ */
+static __global__ __launch_bounds__(32, 1) void k_pk_probe_slabs_tlb_seq_2m(
+    const uint4* const* __restrict__ slabs,
+    uint32_t num_slabs,
+    unsigned long long* __restrict__ out_ns,
+    uint32_t* __restrict__ sink)
+{
+    pk_pdl_entry();
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        uint32_t total_acc = 0u;
+        for (uint32_t s = 0u; s < num_slabs; ++s) {
+            const uint4* __restrict__ base = slabs[s];
+            uint32_t p = 0u;
+            uint32_t acc = 0u;
+            const uint64_t t0 = pk_read_globaltimer();
+            #pragma unroll 1
+            for (uint32_t step = 0u; step < 512u; ++step) {
+                p = (p + 137u) & 511u;
+                const uint32_t idx = (p << 8u) + (acc & 1u);
+                const uint4 v = pk_load_u4_l1_noalloc(base, idx);
+                acc ^= v.x ^ v.y ^ v.z ^ v.w;
+            }
+            const uint64_t t1 = pk_read_globaltimer_dep(acc);
+            out_ns[s] = static_cast<unsigned long long>((t1 >= t0) ? (t1 - t0) : 0ull);
+            total_acc ^= acc;
+        }
+        sink[0] = total_acc;
+    }
+    pk_pdl_tail();
 }
 
 /*
@@ -1528,65 +1594,67 @@ static __global__ __launch_bounds__(256, 2) void k_pk_pair_probe_2m(
     unsigned long long* __restrict__ out_ns_accum,
     uint32_t* __restrict__ sink)
 {
+    pk_pdl_entry();
     __shared__ uint64_t s_t0;
     __shared__ uint32_t s_warp[8];
 
     const uint32_t is_b      = blockIdx.x & 1u;
     const uint32_t half_bid  = blockIdx.x >> 1u;
     const uint32_t half_grid = gridDim.x >> 1u;
-    if (half_grid == 0u || half_bid >= half_grid) return;
+    if (half_grid > 0u && half_bid < half_grid) {
+        const uint4* __restrict__ ptr = (is_b == 0u) ? (p_i + base_a) : (p_j + base_b);
+        const uint32_t chunk = vecs_per_side / half_grid;
+        const uint32_t start = half_bid * chunk;
+        const uint32_t end   = (half_bid + 1u == half_grid) ? vecs_per_side : (start + chunk);
 
-    const uint4* __restrict__ ptr = (is_b == 0u) ? (p_i + base_a) : (p_j + base_b);
-    const uint32_t chunk = vecs_per_side / half_grid;
-    const uint32_t start = half_bid * chunk;
-    const uint32_t end   = (half_bid + 1u == half_grid) ? vecs_per_side : (start + chunk);
-
-    __syncthreads();
-    if (threadIdx.x == 0u) {
-        s_t0 = pk_read_globaltimer();
-    }
-    __syncthreads();
-
-    uint32_t acc0 = 0u;
-    uint32_t acc1 = 0u;
-    uint32_t acc2 = 0u;
-    uint32_t acc3 = 0u;
-    uint32_t idx  = start + threadIdx.x;
-    for (; idx + 768u < end; idx += 1024u) {
-        const uint4 v0 = pk_load_u4_l1_noalloc(ptr, idx);
-        const uint4 v1 = pk_load_u4_l1_noalloc(ptr, idx + 256u);
-        const uint4 v2 = pk_load_u4_l1_noalloc(ptr, idx + 512u);
-        const uint4 v3 = pk_load_u4_l1_noalloc(ptr, idx + 768u);
-        acc0 ^= v0.x ^ v0.y ^ v0.z ^ v0.w;
-        acc1 ^= v1.x ^ v1.y ^ v1.z ^ v1.w;
-        acc2 ^= v2.x ^ v2.y ^ v2.z ^ v2.w;
-        acc3 ^= v3.x ^ v3.y ^ v3.z ^ v3.w;
-    }
-    for (; idx < end; idx += 256u) {
-        const uint4 v = pk_load_u4_l1_noalloc(ptr, idx);
-        acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
-    }
-
-    uint32_t acc = acc0 ^ acc1 ^ acc2 ^ acc3;
-    #pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
-        acc ^= __shfl_xor_sync(0xffffffffu, acc, m);
-    }
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t wid  = threadIdx.x >> 5u;
-    if (lane == 0u) s_warp[wid] = acc;
-    __syncthreads();
-
-    if (threadIdx.x == 0u) {
-        const uint32_t b_acc = s_warp[0] ^ s_warp[1] ^ s_warp[2] ^ s_warp[3] ^
-                               s_warp[4] ^ s_warp[5] ^ s_warp[6] ^ s_warp[7];
-        const uint64_t t1 = pk_read_globaltimer_dep(b_acc);
-        const uint64_t dt = (t1 >= s_t0) ? (t1 - s_t0) : 0ull;
-        if (out_ns_accum) {
-            atomicAdd(out_ns_accum, static_cast<unsigned long long>(dt));
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            s_t0 = pk_read_globaltimer();
         }
-        sink[blockIdx.x & 63u] = b_acc;
+        __syncthreads();
+
+        uint32_t acc0 = 0u;
+        uint32_t acc1 = 0u;
+        uint32_t acc2 = 0u;
+        uint32_t acc3 = 0u;
+        uint32_t idx  = start + threadIdx.x;
+        for (; idx + 768u < end; idx += 1024u) {
+            const uint4 v0 = pk_load_u4_l1_noalloc(ptr, idx);
+            const uint4 v1 = pk_load_u4_l1_noalloc(ptr, idx + 256u);
+            const uint4 v2 = pk_load_u4_l1_noalloc(ptr, idx + 512u);
+            const uint4 v3 = pk_load_u4_l1_noalloc(ptr, idx + 768u);
+            acc0 ^= v0.x ^ v0.y ^ v0.z ^ v0.w;
+            acc1 ^= v1.x ^ v1.y ^ v1.z ^ v1.w;
+            acc2 ^= v2.x ^ v2.y ^ v2.z ^ v2.w;
+            acc3 ^= v3.x ^ v3.y ^ v3.z ^ v3.w;
+        }
+        for (; idx < end; idx += 256u) {
+            const uint4 v = pk_load_u4_l1_noalloc(ptr, idx);
+            acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
+        }
+
+        uint32_t acc = acc0 ^ acc1 ^ acc2 ^ acc3;
+        #pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            acc ^= __shfl_xor_sync(0xffffffffu, acc, m);
+        }
+        const uint32_t lane = threadIdx.x & 31u;
+        const uint32_t wid  = threadIdx.x >> 5u;
+        if (lane == 0u) s_warp[wid] = acc;
+        __syncthreads();
+
+        if (threadIdx.x == 0u) {
+            const uint32_t b_acc = s_warp[0] ^ s_warp[1] ^ s_warp[2] ^ s_warp[3] ^
+                                   s_warp[4] ^ s_warp[5] ^ s_warp[6] ^ s_warp[7];
+            const uint64_t t1 = pk_read_globaltimer_dep(b_acc);
+            const uint64_t dt = (t1 >= s_t0) ? (t1 - s_t0) : 0ull;
+            if (out_ns_accum) {
+                atomicAdd(out_ns_accum, static_cast<unsigned long long>(dt));
+            }
+            sink[blockIdx.x & 63u] = b_acc;
+        }
     }
+    pk_pdl_tail();
 }
 
 /*
@@ -1600,52 +1668,54 @@ static __global__ __launch_bounds__(256, 4) void k_pk_stream_bw_2m(
     uint32_t blocks_per_slab,
     uint32_t* __restrict__ sink)
 {
+    pk_pdl_entry();
     __shared__ uint32_t s_warp[8];
     const uint32_t bid      = blockIdx.x;
     const uint32_t slab_idx = bid % num_slabs;
     const uint32_t sub_idx  = bid / num_slabs;
-    if (sub_idx >= blocks_per_slab) return;
+    if (sub_idx < blocks_per_slab) {
+        const uint4* __restrict__ base = slabs[slab_idx];
+        const uint32_t vecs_per_block  = kVecsPerSlab / blocks_per_slab;
+        const uint32_t start           = sub_idx * vecs_per_block;
+        const uint32_t end             = (sub_idx + 1u == blocks_per_slab)
+                                             ? kVecsPerSlab
+                                             : (start + vecs_per_block);
 
-    const uint4* __restrict__ base = slabs[slab_idx];
-    const uint32_t vecs_per_block  = kVecsPerSlab / blocks_per_slab;
-    const uint32_t start           = sub_idx * vecs_per_block;
-    const uint32_t end             = (sub_idx + 1u == blocks_per_slab)
-                                         ? kVecsPerSlab
-                                         : (start + vecs_per_block);
+        uint32_t acc0 = 0u;
+        uint32_t acc1 = 0u;
+        uint32_t acc2 = 0u;
+        uint32_t acc3 = 0u;
+        uint32_t idx  = start + threadIdx.x;
+        for (; idx + 768u < end; idx += 1024u) {
+            const uint4 v0 = pk_load_u4_l1_noalloc(base, idx);
+            const uint4 v1 = pk_load_u4_l1_noalloc(base, idx + 256u);
+            const uint4 v2 = pk_load_u4_l1_noalloc(base, idx + 512u);
+            const uint4 v3 = pk_load_u4_l1_noalloc(base, idx + 768u);
+            acc0 ^= v0.x ^ v0.y ^ v0.z ^ v0.w;
+            acc1 ^= v1.x ^ v1.y ^ v1.z ^ v1.w;
+            acc2 ^= v2.x ^ v2.y ^ v2.z ^ v2.w;
+            acc3 ^= v3.x ^ v3.y ^ v3.z ^ v3.w;
+        }
+        for (; idx < end; idx += 256u) {
+            const uint4 v = pk_load_u4_l1_noalloc(base, idx);
+            acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
+        }
 
-    uint32_t acc0 = 0u;
-    uint32_t acc1 = 0u;
-    uint32_t acc2 = 0u;
-    uint32_t acc3 = 0u;
-    uint32_t idx  = start + threadIdx.x;
-    for (; idx + 768u < end; idx += 1024u) {
-        const uint4 v0 = pk_load_u4_l1_noalloc(base, idx);
-        const uint4 v1 = pk_load_u4_l1_noalloc(base, idx + 256u);
-        const uint4 v2 = pk_load_u4_l1_noalloc(base, idx + 512u);
-        const uint4 v3 = pk_load_u4_l1_noalloc(base, idx + 768u);
-        acc0 ^= v0.x ^ v0.y ^ v0.z ^ v0.w;
-        acc1 ^= v1.x ^ v1.y ^ v1.z ^ v1.w;
-        acc2 ^= v2.x ^ v2.y ^ v2.z ^ v2.w;
-        acc3 ^= v3.x ^ v3.y ^ v3.z ^ v3.w;
+        uint32_t acc = acc0 ^ acc1 ^ acc2 ^ acc3;
+        #pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            acc ^= __shfl_xor_sync(0xffffffffu, acc, m);
+        }
+        const uint32_t lane = threadIdx.x & 31u;
+        const uint32_t wid  = threadIdx.x >> 5u;
+        if (lane == 0u) s_warp[wid] = acc;
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            sink[bid & 63u] = s_warp[0] ^ s_warp[1] ^ s_warp[2] ^ s_warp[3] ^
+                              s_warp[4] ^ s_warp[5] ^ s_warp[6] ^ s_warp[7];
+        }
     }
-    for (; idx < end; idx += 256u) {
-        const uint4 v = pk_load_u4_l1_noalloc(base, idx);
-        acc0 ^= v.x ^ v.y ^ v.z ^ v.w;
-    }
-
-    uint32_t acc = acc0 ^ acc1 ^ acc2 ^ acc3;
-    #pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
-        acc ^= __shfl_xor_sync(0xffffffffu, acc, m);
-    }
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t wid  = threadIdx.x >> 5u;
-    if (lane == 0u) s_warp[wid] = acc;
-    __syncthreads();
-    if (threadIdx.x == 0u) {
-        sink[bid & 63u] = s_warp[0] ^ s_warp[1] ^ s_warp[2] ^ s_warp[3] ^
-                          s_warp[4] ^ s_warp[5] ^ s_warp[6] ^ s_warp[7];
-    }
+    pk_pdl_tail();
 }
 
 namespace detail {
@@ -1679,7 +1749,7 @@ struct ScopedCudaEvent {
 inline double benchmark_slab_subset_gbps_once(
     const uint4* const* d_slab_ptrs,
     uint32_t            num_slabs,
-    const uint4*        d_flush,
+    uint4*              d_flush,
     uint32_t            flush_vecs,
     uint32_t*           d_sink,
     cudaEvent_t         ev_start,
@@ -1688,8 +1758,9 @@ inline double benchmark_slab_subset_gbps_once(
 {
     if (!d_slab_ptrs || num_slabs == 0u) return 0.0;
     if (d_flush && flush_vecs > 0u) {
-        const uint32_t flush_blocks = 192u;
-        k_pk_flush_l2<<<flush_blocks, 256u, 0, stream>>>(d_flush, flush_vecs, d_sink);
+        /* Write-then-clean-read 128 MiB (>5x L2) guarantees 100% L2 eviction with zero dirty writeback. */
+        k_pk_touch_flat<<<256u, 256u, 0, stream>>>(d_flush, flush_vecs);
+        k_pk_flush_l2<<<192u, 256u, 0, stream>>>(d_flush, flush_vecs, d_sink);
     }
     const uint32_t blocks_per_slab = 4u;
     const uint32_t grid_blocks     = num_slabs * blocks_per_slab;
@@ -1715,7 +1786,7 @@ inline double benchmark_slab_subset_gbps_once(
 inline void benchmark_kinds_paired_gbps(
     const std::vector<void*>& slabs_a,
     const std::vector<void*>& slabs_b,
-    const uint4*              d_flush,
+    uint4*                    d_flush,
     uint32_t                  flush_vecs,
     uint32_t*                 d_sink,
     uint32_t                  warmup_iters,
@@ -1914,19 +1985,40 @@ public:
         /* Advisory display carveout & memory headroom check (never refuses to load) */
         const BeMemHeadroom headroom = be_gb10_probe_mem_headroom(cfg.display_carveout_bytes);
 
+        /* Provision >= 160 slabs (320 MiB) when headroom allows so Linux 7.0's initial
+         * fragmented ~100-slab UMA region is bypassed and contiguous fast 2 MiB slabs are captured. */
         const size_t min_probe_slabs = std::max<size_t>(
-            64u, static_cast<size_t>(std::max<uint32_t>(cfg.num_anchors, 8u)) * 2u);
+            160u, static_cast<size_t>(std::max<uint32_t>(cfg.num_anchors, 8u)) * 2u);
         size_t desired_slabs = min_probe_slabs;
         if (required_weight_slabs > 0u) {
-            /* Over-provision ~2.25x so single dominant kind covers required_weight_slabs */
-            const size_t over = (required_weight_slabs * 9u + 3u) / 4u + 8u;
+            const size_t over = (required_weight_slabs * 5u + 1u) / 2u + 16u;
             desired_slabs = std::max(min_probe_slabs, over);
         }
         if (headroom.advisory_max_slabs > 0u && desired_slabs > headroom.advisory_max_slabs) {
             desired_slabs = std::max(required_weight_slabs, headroom.advisory_max_slabs);
         }
 
-        /* 1. Allocate candidate 2 MiB slabs via cudaMalloc only (never host-registered memory) */
+        /* 0. Allocate & commit the 64 MiB L2 flush buffer FIRST so initial fragmented UMA
+         * pages are absorbed before candidate 2 MiB weight slabs are allocated. */
+        detail::ScopedCudaPtr d_flush;
+        size_t flush_bytes = kL2FlushBytes;
+        if (cudaMalloc(&d_flush.ptr, flush_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            flush_bytes = kL2FlushBytes / 2u;
+            if (cudaMalloc(&d_flush.ptr, flush_bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+                flush_bytes = 0u;
+                d_flush.ptr = nullptr;
+            }
+        }
+        const uint32_t flush_vecs = static_cast<uint32_t>(flush_bytes / sizeof(uint4));
+        if (d_flush.ptr && flush_vecs > 0u) {
+            k_pk_touch_flat<<<192u, 256u, 0, stream>>>(
+                static_cast<uint4*>(d_flush.ptr), flush_vecs);
+        }
+
+        /* 1. Allocate & commit candidate 2 MiB slabs sequentially via cudaMalloc only
+         * (never host-registered memory) so Linux 7.0 materializes contiguous 2 MiB physical pages. */
         std::vector<void*> candidates;
         candidates.reserve(desired_slabs);
 
@@ -1938,12 +2030,14 @@ public:
                 (void)cudaGetLastError();
                 break;
             }
+            k_pk_touch_flat<<<16u, 256u, 0, stream>>>(static_cast<uint4*>(ptr), kVecsPerSlab);
             candidates.push_back(ptr);
             if (!cliff.end_slab()) {
                 st.cliff_stopped = true;
                 break;
             }
         }
+        (void)cudaStreamSynchronize(stream);
 
         auto free_slab_list = [](const std::vector<void*>& list) {
             for (void* p : list) {
@@ -1964,10 +2058,13 @@ public:
         }
 
         /* 2. Allocate temporary GPU helpers (all automatically freed by ScopedCudaPtr) */
-        const uint32_t N = static_cast<uint32_t>(candidates.size());
+        const uint32_t N_all = static_cast<uint32_t>(candidates.size());
+        const uint32_t N_svd = std::min<uint32_t>(
+            N_all,
+            std::max<uint32_t>(80u, static_cast<uint32_t>(required_weight_slabs * 2u + 16u)));
         const uint32_t M = std::min<uint32_t>(
             std::max<uint32_t>(4u, cfg.num_anchors),
-            std::min<uint32_t>(32u, N / 2u));
+            std::min<uint32_t>(32u, N_svd / 2u));
 
         /* Pick single-wave even CTA count so p_i and p_j saturate LPDDR5X simultaneously */
         int cur_dev  = 0;
@@ -1987,22 +2084,10 @@ public:
         else if (sm_count >= 8)  probe_ctas = 8u;
         else                     probe_ctas = std::max<uint32_t>(2u, static_cast<uint32_t>(sm_count) & ~1u);
 
-        detail::ScopedCudaPtr d_flush;
-        size_t flush_bytes = kL2FlushBytes;
-        if (cudaMalloc(&d_flush.ptr, flush_bytes) != cudaSuccess) {
-            (void)cudaGetLastError();
-            flush_bytes = kL2FlushBytes / 2u;
-            if (cudaMalloc(&d_flush.ptr, flush_bytes) != cudaSuccess) {
-                (void)cudaGetLastError();
-                flush_bytes = 0u;
-                d_flush.ptr = nullptr;
-            }
-        }
-        const uint32_t flush_vecs = static_cast<uint32_t>(flush_bytes / sizeof(uint4));
-
-        const size_t total_pairs = static_cast<size_t>(M) * static_cast<size_t>(N);
-        detail::ScopedCudaPtr d_all_slabs, d_ns, d_sink;
-        if (cudaMalloc(&d_all_slabs.ptr, static_cast<size_t>(N) * sizeof(uint4*)) != cudaSuccess ||
+        const size_t total_pairs = static_cast<size_t>(M) * static_cast<size_t>(N_svd);
+        detail::ScopedCudaPtr d_all_slabs, d_tlb_ns, d_ns, d_sink;
+        if (cudaMalloc(&d_all_slabs.ptr, static_cast<size_t>(N_all) * sizeof(uint4*)) != cudaSuccess ||
+            cudaMalloc(&d_tlb_ns.ptr,    static_cast<size_t>(N_all) * sizeof(unsigned long long)) != cudaSuccess ||
             cudaMalloc(&d_ns.ptr,        total_pairs * sizeof(unsigned long long)) != cudaSuccess ||
             cudaMalloc(&d_sink.ptr,      64u * sizeof(uint32_t)) != cudaSuccess) {
             const cudaError_t err = cudaGetLastError();
@@ -2010,23 +2095,15 @@ public:
             return (err != cudaSuccess) ? err : cudaErrorMemoryAllocation;
         }
 
-        std::vector<uint4*> h_all(N);
-        for (uint32_t i = 0; i < N; ++i) h_all[i] = static_cast<uint4*>(candidates[i]);
+        std::vector<uint4*> h_all(N_all);
+        for (uint32_t i = 0; i < N_all; ++i) h_all[i] = static_cast<uint4*>(candidates[i]);
 
         cudaError_t err = cudaMemcpyAsync(
-            d_all_slabs.ptr, h_all.data(), static_cast<size_t>(N) * sizeof(uint4*),
+            d_all_slabs.ptr, h_all.data(), static_cast<size_t>(N_all) * sizeof(uint4*),
             cudaMemcpyHostToDevice, stream);
         if (err != cudaSuccess) {
             free_slab_list(candidates);
             return err;
-        }
-
-        /* 3. Materialize physical DRAM pages for all candidate slabs and L2 flush buffer */
-        k_pk_touch_slabs<<<N * 4u, 256u, 0, stream>>>(
-            static_cast<uint4* const*>(d_all_slabs.ptr), N, 4u);
-        if (d_flush.ptr && flush_vecs > 0u) {
-            k_pk_touch_flat<<<192u, 256u, 0, stream>>>(
-                static_cast<uint4*>(d_flush.ptr), flush_vecs);
         }
         err = cudaStreamSynchronize(stream);
         if (err != cudaSuccess) {
@@ -2034,13 +2111,73 @@ public:
             return err;
         }
 
-        /* 4. Brief warmup to stabilize LPDDR5X controller state before cold timed passes */
+        /* 4. Stage 1: Cold per-slab 4 KiB-strided dependent-load TLB/page-walk probe (~32 ms/160 slabs) */
+        std::vector<unsigned long long> h_tlb_p0(N_all, 0ull);
+        std::vector<unsigned long long> h_tlb_p1(N_all, 0ull);
+        for (uint32_t tp = 0u; tp < 2u; ++tp) {
+            if (d_flush.ptr && flush_vecs > 0u) {
+                k_pk_flush_l2<<<192u, 256u, 0, stream>>>(
+                    static_cast<const uint4*>(d_flush.ptr), flush_vecs, static_cast<uint32_t*>(d_sink.ptr));
+            }
+            k_pk_probe_slabs_tlb_seq_2m<<<1u, 32u, 0, stream>>>(
+                static_cast<const uint4* const*>(d_all_slabs.ptr), N_all,
+                static_cast<unsigned long long*>(d_tlb_ns.ptr),
+                static_cast<uint32_t*>(d_sink.ptr));
+            auto& dst_vec = (tp == 0u) ? h_tlb_p0 : h_tlb_p1;
+            err = cudaMemcpyAsync(
+                dst_vec.data(), d_tlb_ns.ptr,
+                static_cast<size_t>(N_all) * sizeof(unsigned long long),
+                cudaMemcpyDeviceToHost, stream);
+            if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+            if (err != cudaSuccess) {
+                free_slab_list(candidates);
+                return err;
+            }
+        }
+
+        std::vector<double> tlb_us(N_all, 0.0);
+        std::vector<uint32_t> order_tlb(N_all, 0u);
+        for (uint32_t i = 0u; i < N_all; ++i) {
+            const unsigned long long best_ns = (h_tlb_p0[i] < h_tlb_p1[i]) ? h_tlb_p0[i] : h_tlb_p1[i];
+            tlb_us[i]    = static_cast<double>(best_ns) * 1.0e-3;
+            order_tlb[i] = i;
+        }
+        std::stable_sort(order_tlb.begin(), order_tlb.end(), [&](uint32_t a, uint32_t b) {
+            return tlb_us[a] < tlb_us[b];
+        });
+
+        const size_t tlb_half = std::max<size_t>(1u, static_cast<size_t>(N_all) / 2u);
+        st.fast_slab_count = tlb_half;
+        st.slow_slab_count = static_cast<size_t>(N_all) - tlb_half;
         {
-            const uint32_t warm_pairs = std::min<uint32_t>(16u, N);
+            const size_t stat_k = std::min<size_t>(32u, tlb_half);
+            std::vector<double> f_lat, s_lat;
+            f_lat.reserve(stat_k);
+            s_lat.reserve(stat_k);
+            for (size_t i = 0u; i < stat_k; ++i) {
+                f_lat.push_back(tlb_us[order_tlb[i]]);
+                s_lat.push_back(tlb_us[order_tlb[N_all - 1u - i]]);
+            }
+            st.fast_tlb_us = detail::median_of_vector(std::move(f_lat));
+            st.slow_tlb_us = detail::median_of_vector(std::move(s_lat));
+        }
+
+        /* Build fast-sorted SVD subset (`N_svd` fastest slabs by TLB probe) so fragmented
+         * slow slabs cannot corrupt dual-rank SVD while keeping probe wall-time compact. */
+        std::vector<void*>  svd_cands(N_svd);
+        std::vector<uint4*> h_svd(N_svd);
+        for (uint32_t i = 0u; i < N_svd; ++i) {
+            svd_cands[i] = candidates[order_tlb[i]];
+            h_svd[i]     = static_cast<uint4*>(svd_cands[i]);
+        }
+
+        /* 5. Brief warmup + Stage 2: Stratified randomized L2-cold passes across M anchors x N_svd targets */
+        {
+            const uint32_t warm_pairs = std::min<uint32_t>(16u, N_svd);
             for (uint32_t w = 0u; w < warm_pairs; ++w) {
                 k_pk_pair_probe_2m<<<probe_ctas, 256u, 0, stream>>>(
-                    h_all[w % M],
-                    h_all[(w * 3u + 1u) % N],
+                    h_svd[w % M],
+                    h_svd[(w * 3u + 1u) % N_svd],
                     0u,
                     kVecsPerHalfSlab,
                     kVecsPerHalfSlab,
@@ -2054,13 +2191,12 @@ public:
             }
         }
 
-        /* 5. Stratified randomized L2-cold passes across M anchors x N targets */
         const uint32_t num_passes = std::max<uint32_t>(1u, cfg.probe_passes);
         std::vector<std::vector<double>> pass_mats;
         pass_mats.reserve(num_passes);
         std::vector<unsigned long long> h_ns(total_pairs, 0ull);
         std::vector<uint32_t> perm_i(M, 0u);
-        std::vector<uint32_t> perm_j(N, 0u);
+        std::vector<uint32_t> perm_j(N_svd, 0u);
         const double inv_ctas = 1.0 / static_cast<double>(probe_ctas);
 
         for (uint32_t pass = 0u; pass < num_passes; ++pass) {
@@ -2081,12 +2217,12 @@ public:
             /* Deterministic Fisher-Yates shuffle eliminates thermal/batch-step correlation */
             uint64_t rng_state = 0xB100D121ull ^ (static_cast<uint64_t>(pass) * 0x9E3779B97F4A7C15ull);
             for (uint32_t i = 0u; i < M; ++i) perm_i[i] = i;
-            for (uint32_t j = 0u; j < N; ++j) perm_j[j] = j;
+            for (uint32_t j = 0u; j < N_svd; ++j) perm_j[j] = j;
             for (uint32_t i = M; i > 1u; --i) {
                 const uint32_t k = static_cast<uint32_t>(detail::splitmix64_step(&rng_state) % i);
                 std::swap(perm_i[i - 1u], perm_i[k]);
             }
-            for (uint32_t j = N; j > 1u; --j) {
+            for (uint32_t j = N_svd; j > 1u; --j) {
                 const uint32_t k = static_cast<uint32_t>(detail::splitmix64_step(&rng_state) % j);
                 std::swap(perm_j[j - 1u], perm_j[k]);
             }
@@ -2095,12 +2231,7 @@ public:
             const uint32_t base_b = ((pass & 1u) != 0u) ? 0u : kVecsPerHalfSlab;
             auto* d_ns_ptr = static_cast<unsigned long long*>(d_ns.ptr);
 
-            /*
-             * Stratified round-robin: each anchor i repeats only every M pairs (= M * 2 MiB;
-             * 64 MiB for M=32 > 2.6x GB10 24 MiB L2) and each target j repeats only every >= M-1
-             * pairs, guaranteeing strictly L2-cold reads across the entire M x N matrix.
-             */
-            for (uint32_t r = 0u; r < N; ++r) {
+            for (uint32_t r = 0u; r < N_svd; ++r) {
                 if (M < 16u && r > 0u && d_flush.ptr && flush_vecs > 0u) {
                     k_pk_flush_l2<<<192u, 256u, 0, stream>>>(
                         static_cast<const uint4*>(d_flush.ptr),
@@ -2109,14 +2240,14 @@ public:
                 }
                 for (uint32_t k = 0u; k < M; ++k) {
                     const uint32_t i = perm_i[k];
-                    const uint32_t j = perm_j[(k + r) % N];
+                    const uint32_t j = perm_j[(k + r) % N_svd];
                     k_pk_pair_probe_2m<<<probe_ctas, 256u, 0, stream>>>(
-                        h_all[i],
-                        h_all[j],
+                        h_svd[i],
+                        h_svd[j],
                         base_a,
                         base_b,
                         kVecsPerHalfSlab,
-                        d_ns_ptr + (static_cast<size_t>(i) * N + j),
+                        d_ns_ptr + (static_cast<size_t>(i) * N_svd + j),
                         static_cast<uint32_t*>(d_sink.ptr));
                 }
             }
@@ -2164,7 +2295,7 @@ public:
 
         /* 6. Classify via Robust Top-2 SVD + Marchenko-Pastur + Trimmed TwoHumps EM */
         const BePageKindClassification cls =
-            BePageKindClassifier::classify(L.data(), M, N, required_weight_slabs, cfg);
+            BePageKindClassifier::classify(L.data(), M, N_svd, required_weight_slabs, cfg);
 
         st.kind_a_slabs       = cls.kind_a_count;
         st.kind_b_slabs       = cls.kind_b_count;
@@ -2190,97 +2321,122 @@ public:
 
         std::vector<void*> slabs_a;
         std::vector<void*> slabs_b;
-        std::vector<void*> slabs_ambig;
         slabs_a.reserve(cls.kind_a_count);
         slabs_b.reserve(cls.kind_b_count);
-        slabs_ambig.reserve(cls.ambig_count);
-
-        for (uint32_t j = 0u; j < N; ++j) {
+        for (uint32_t j = 0u; j < N_svd; ++j) {
             if (cls.labels[j] == BePageKind::KIND_A) {
-                slabs_a.push_back(candidates[j]);
+                slabs_a.push_back(svd_cands[j]);
             } else if (cls.labels[j] == BePageKind::KIND_B) {
-                slabs_b.push_back(candidates[j]);
-            } else {
-                slabs_ambig.push_back(candidates[j]);
+                slabs_b.push_back(svd_cands[j]);
             }
         }
 
-        /* 6. Optional paired streaming BW benchmark + dominant/higher-BW kind selection */
-        std::vector<void*> kept;
-        if (cls.dual_rank_detected) {
-            if (cfg.run_bw_check && slabs_a.size() >= 2u && slabs_b.size() >= 2u) {
-                detail::benchmark_kinds_paired_gbps(
-                    slabs_a,
-                    slabs_b,
-                    static_cast<const uint4*>(d_flush.ptr),
-                    flush_vecs,
-                    static_cast<uint32_t*>(d_sink.ptr),
-                    cfg.bw_bench_warmup,
-                    cfg.bw_bench_probes,
-                    stream,
-                    &st.kind_a_gbps,
-                    &st.kind_b_gbps,
-                    &st.mixed_kind_gbps);
-            }
+        /* 7. Stage 3: Paired streaming BW verification (fast-sorted vs slow vs mixed vs unsorted) */
+        std::vector<void*> tlb_fast_all(N_all);
+        for (uint32_t i = 0u; i < N_all; ++i) tlb_fast_all[i] = candidates[order_tlb[i]];
 
+        double fast_tlb_gbps  = 0.0;
+        double slow_tlb_gbps  = 0.0;
+        double mixed_tlb_gbps = 0.0;
+        double unsorted_gbps  = 0.0;
+
+        if (cfg.run_bw_check && N_all >= 4u) {
+            /* Use 64 slabs (128 MiB > 5.3x GB10 24 MiB L2) when available so streaming BW
+             * is strictly cold-DRAM (<= 273.1 GB/s) even when required_weight_slabs < 64. */
+            const size_t k_pair = std::min<size_t>(
+                64u, static_cast<size_t>(N_all) / 2u) & ~static_cast<size_t>(1u);
+            if (k_pair >= 2u) {
+                std::vector<void*> f_sub(tlb_fast_all.begin(), tlb_fast_all.begin() + static_cast<ptrdiff_t>(k_pair));
+                std::vector<void*> s_sub(k_pair);
+                for (size_t i = 0u; i < k_pair; ++i) s_sub[i] = tlb_fast_all[N_all - 1u - i];
+                std::vector<void*> u_sub(candidates.begin(), candidates.begin() + static_cast<ptrdiff_t>(k_pair));
+
+                detail::benchmark_kinds_paired_gbps(
+                    f_sub, s_sub,
+                    static_cast<uint4*>(d_flush.ptr), flush_vecs, static_cast<uint32_t*>(d_sink.ptr),
+                    cfg.bw_bench_warmup, cfg.bw_bench_probes, stream,
+                    &fast_tlb_gbps, &slow_tlb_gbps, &mixed_tlb_gbps);
+
+                double fast_recheck = 0.0, dummy_mix = 0.0;
+                detail::benchmark_kinds_paired_gbps(
+                    f_sub, u_sub,
+                    static_cast<uint4*>(d_flush.ptr), flush_vecs, static_cast<uint32_t*>(d_sink.ptr),
+                    cfg.bw_bench_warmup, cfg.bw_bench_probes, stream,
+                    &fast_recheck, &unsorted_gbps, &dummy_mix);
+                if (fast_recheck > 0.0 && fast_tlb_gbps > 0.0) {
+                    fast_tlb_gbps = 0.5 * (fast_tlb_gbps + fast_recheck);
+                }
+            }
+        }
+        st.unsorted_gbps  = unsorted_gbps;
+        st.slow_kind_gbps = slow_tlb_gbps;
+
+        double dual_best_gbps  = 0.0;
+        double dual_mixed_gbps = 0.0;
+        BePageKind dual_chosen = cls.dominant_kind;
+        /* Only compare dual-rank BW at equal cold-DRAM slab count (>= 64 slabs = 128 MiB > 5.3x L2)
+         * so small L2-resident subsets can never produce inflated BW readings! */
+        const size_t min_cold_dual = std::max<size_t>(64u, required_weight_slabs);
+        if (cls.dual_rank_detected) {
+            if (cfg.run_bw_check && slabs_a.size() >= min_cold_dual && slabs_b.size() >= min_cold_dual) {
+                detail::benchmark_kinds_paired_gbps(
+                    slabs_a, slabs_b,
+                    static_cast<uint4*>(d_flush.ptr), flush_vecs, static_cast<uint32_t*>(d_sink.ptr),
+                    cfg.bw_bench_warmup, cfg.bw_bench_probes, stream,
+                    &st.kind_a_gbps, &st.kind_b_gbps, &dual_mixed_gbps);
+            }
             const bool a_ok = (slabs_a.size() >= required_weight_slabs) && !slabs_a.empty();
             const bool b_ok = (slabs_b.size() >= required_weight_slabs) && !slabs_b.empty();
-            BePageKind chosen = cls.dominant_kind;
             if (a_ok && !b_ok) {
-                chosen = BePageKind::KIND_A;
+                dual_chosen = BePageKind::KIND_A;
             } else if (b_ok && !a_ok) {
-                chosen = BePageKind::KIND_B;
+                dual_chosen = BePageKind::KIND_B;
             } else if (a_ok && b_ok && cfg.run_bw_check &&
                        st.kind_a_gbps > 0.0 && st.kind_b_gbps > 0.0 &&
                        std::fabs(st.kind_a_gbps - st.kind_b_gbps) > 0.5) {
-                chosen = (st.kind_a_gbps >= st.kind_b_gbps)
-                             ? BePageKind::KIND_A
-                             : BePageKind::KIND_B;
+                dual_chosen = (st.kind_a_gbps >= st.kind_b_gbps)
+                                  ? BePageKind::KIND_A
+                                  : BePageKind::KIND_B;
             }
+            dual_best_gbps = (dual_chosen == BePageKind::KIND_A) ? st.kind_a_gbps : st.kind_b_gbps;
+        }
 
-            st.chosen_kind = chosen;
-            st.same_kind_gbps = (chosen == BePageKind::KIND_A) ? st.kind_a_gbps : st.kind_b_gbps;
+        /* Select winning homogeneous fast slab pool & release every unused slab immediately */
+        const bool tlb_gain = (fast_tlb_gbps > 0.0)
+                           && ((unsorted_gbps > 0.0 && fast_tlb_gbps > unsorted_gbps + 1.0) ||
+                               (slow_tlb_gbps > 0.0 && fast_tlb_gbps > slow_tlb_gbps + 1.0));
+        const bool use_dual = cls.dual_rank_detected
+                           && (dual_best_gbps > 0.0)
+                           && (!tlb_gain || (dual_best_gbps > fast_tlb_gbps + 0.5));
 
-            std::vector<void*>& primary   = (chosen == BePageKind::KIND_A) ? slabs_a : slabs_b;
-            std::vector<void*>& secondary = (chosen == BePageKind::KIND_A) ? slabs_b : slabs_a;
-
+        std::vector<void*> kept;
+        if (use_dual) {
+            std::vector<void*>& primary = (dual_chosen == BePageKind::KIND_A) ? slabs_a : slabs_b;
             const size_t keep_n = (required_weight_slabs > 0u)
                 ? std::min(required_weight_slabs, primary.size())
                 : primary.size();
             kept.assign(primary.begin(), primary.begin() + static_cast<ptrdiff_t>(keep_n));
-
-            /* Immediately release all unused probe slabs */
-            for (size_t k = keep_n; k < primary.size(); ++k) {
-                if (primary[k]) (void)cudaFree(primary[k]);
-            }
-            free_slab_list(secondary);
-            free_slab_list(slabs_ambig);
+            st.chosen_kind       = dual_chosen;
+            st.same_kind_gbps    = (dual_best_gbps > 0.0) ? dual_best_gbps : fast_tlb_gbps;
+            st.mixed_kind_gbps   = (dual_mixed_gbps > 0.0) ? dual_mixed_gbps : mixed_tlb_gbps;
+            st.page_sort_applied = true;
         } else {
-            /* Graceful uniform-channel fallback (zero error) */
-            if (cfg.run_bw_check && candidates.size() >= 4u) {
-                const size_t half = std::min<size_t>(candidates.size() / 2u, 64u);
-                std::vector<void*> p0(candidates.begin(), candidates.begin() + static_cast<ptrdiff_t>(half));
-                std::vector<void*> p1(candidates.begin() + static_cast<ptrdiff_t>(half),
-                                      candidates.begin() + static_cast<ptrdiff_t>(half * 2u));
-                double dummy_a = 0.0, dummy_b = 0.0;
-                detail::benchmark_kinds_paired_gbps(
-                    p0, p1,
-                    static_cast<const uint4*>(d_flush.ptr),
-                    flush_vecs,
-                    static_cast<uint32_t*>(d_sink.ptr),
-                    cfg.bw_bench_warmup,
-                    cfg.bw_bench_probes,
-                    stream,
-                    &dummy_a, &dummy_b, &st.mixed_kind_gbps);
-                st.same_kind_gbps = st.mixed_kind_gbps;
-            }
-            st.chosen_kind = BePageKind::AMBIGUOUS;
             const size_t keep_n = (required_weight_slabs > 0u)
-                ? std::min(required_weight_slabs, candidates.size())
-                : candidates.size();
-            kept.assign(candidates.begin(), candidates.begin() + static_cast<ptrdiff_t>(keep_n));
-            for (size_t k = keep_n; k < candidates.size(); ++k) {
-                if (candidates[k]) (void)cudaFree(candidates[k]);
+                ? std::min(required_weight_slabs, tlb_fast_all.size())
+                : std::min(tlb_half, tlb_fast_all.size());
+            kept.assign(tlb_fast_all.begin(), tlb_fast_all.begin() + static_cast<ptrdiff_t>(keep_n));
+            st.chosen_kind       = tlb_gain ? BePageKind::KIND_A : BePageKind::AMBIGUOUS;
+            st.same_kind_gbps    = fast_tlb_gbps;
+            st.mixed_kind_gbps   = mixed_tlb_gbps;
+            st.page_sort_applied = tlb_gain;
+        }
+
+        /* Release every candidate slab not in `kept` */
+        std::vector<void*> kept_sorted = kept;
+        std::sort(kept_sorted.begin(), kept_sorted.end());
+        for (void* p : candidates) {
+            if (p && !std::binary_search(kept_sorted.begin(), kept_sorted.end(), p)) {
+                (void)cudaFree(p);
             }
         }
 
