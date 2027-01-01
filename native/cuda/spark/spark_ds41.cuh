@@ -2248,6 +2248,57 @@ __device__ __forceinline__ float ds41_warp_score_one_ik(
     return total;
 }
 
+/* First half of the Layer-20 pre-filter, spread over the whole chip: writes the best score of every 8-entry
+ * block, in the same arithmetic as k_ds41_csa2_l20_cand_blocks, which then only picks the best 2048.
+ * Grid: dim3(n, M), Block: 256. */
+__global__ __launch_bounds__(256, 2) void k_ds41_csa2_l20_score_blocks(
+    const __nv_bfloat16* __restrict__ iq,              /* [M, 32, 128] */
+    const __nv_bfloat16* __restrict__ iw,              /* [M, 32] */
+    const __nv_bfloat16* __restrict__ ik_bf16,         /* nullable [c_len_max, 128] */
+    const uint8_t*       __restrict__ ik_fp4,          /* nullable [c_len_max, 68] */
+    float*               __restrict__ out_scores,      /* [M, stride] */
+    int stride, int start_pos, int M, int c_len_max,
+    const Ds41GraphStepMeta* __restrict__ d_meta = nullptr)
+{
+    DS41_PDL_ENTRY();
+    const int m         = static_cast<int>(blockIdx.y);
+    const int tid       = static_cast<int>(threadIdx.x);
+    const int lane      = tid & 31;
+    const int eff_sp    = (d_meta != nullptr) ? d_meta->start_pos   : start_pos;
+    const int eff_clen  = (d_meta != nullptr) ? d_meta->kv_c_len[3] : c_len_max;
+    const int valid_len = min(eff_clen, max(0, eff_sp + m + 1));
+    const int n_blocks  = (valid_len + kCandidateBlockSize - 1) / kCandidateBlockSize;
+    if (m < M && n_blocks > kCandidateTopKBlocks && n_blocks <= stride &&
+        (d_meta == nullptr || d_meta->l20_use_cands != 0)) {
+        __shared__ alignas(16) __nv_bfloat16 s_iq[kIndexHeads][136];
+        __shared__ float                     s_iw[kIndexHeads];
+        const __nv_bfloat16* iq_m = iq + static_cast<size_t>(m) * (kIndexHeads * kIndexHeadDim);
+        for (int idx = tid; idx < kIndexHeads * 16; idx += 256) {
+            const int h  = idx >> 4;
+            const int c8 = idx & 15;
+            *reinterpret_cast<uint4*>(&s_iq[h][c8 * 8]) =
+                __ldg(reinterpret_cast<const uint4*>(iq_m + h * kIndexHeadDim) + c8);
+        }
+        if (tid < kIndexHeads) {
+            s_iw[tid] = __bfloat162float(__ldg(iw + static_cast<size_t>(m) * kIndexHeads + tid)) * kIndexWeightScale;
+        }
+        __syncthreads();
+        float* out = out_scores + static_cast<size_t>(m) * stride;
+        const int step = static_cast<int>(gridDim.x) * 8;
+        for (int b = static_cast<int>(blockIdx.x) * 8 + (tid >> 5); b < n_blocks; b += step) {
+            float bmax = -3.4e38f;
+            for (int k = 0; k < kCandidateBlockSize; ++k) {
+                const int c = b * kCandidateBlockSize + k;
+                if (c >= valid_len) break;
+                const float sc = ds41_warp_score_one_ik(s_iq, s_iw, ik_bf16, ik_fp4, c, lane);
+                if (lane == 0) bmax = fmaxf(bmax, sc);
+            }
+            if (lane == 0) out[b] = bmax;
+        }
+    }
+    DS41_PDL_TAIL();
+}
+
 /* Layer-20 8-entry block candidate pre-filter (used when `c_len > 16384`):
  * Scores each 8-entry block `b` by `max_{k in 0..7, 8b+k < valid_len} score(q, 8b+k)`
  * and writes the exact Top-2048 block IDs (ascending) to `out_cand_blocks [M, 2048]`
@@ -2261,7 +2312,9 @@ __global__ __launch_bounds__(256, 2) void k_ds41_csa2_l20_cand_blocks(
     int32_t*             __restrict__ out_cand_blocks, /* [M, 2048] */
     int32_t*             __restrict__ out_cand_counts, /* [M] */
     int start_pos, int M, int c_len_max,
-    const Ds41GraphStepMeta* __restrict__ d_meta = nullptr)
+    const Ds41GraphStepMeta* __restrict__ d_meta = nullptr,
+    const float* __restrict__ pre_scores = nullptr, /* nullable [M, pre_stride] from k_ds41_csa2_l20_score_blocks */
+    int pre_stride = 0)
 {
     DS41_PDL_ENTRY();
     const int m = static_cast<int>(blockIdx.x);
@@ -2332,6 +2385,25 @@ __global__ __launch_bounds__(256, 2) void k_ds41_csa2_l20_cand_blocks(
         __syncthreads();
     };
 
+    if (pre_scores != nullptr) {
+        /* Scores are ready: each thread looks at one 8-entry block */
+        const float* ps = pre_scores + static_cast<size_t>(m) * pre_stride;
+        for (int b0 = 0; b0 < n_blocks; b0 += 256) {
+            const int b = b0 + tid;
+            if (b < n_blocks) {
+                const float sc = ps[b];
+                if (s_tau_id < 0 || ds41_score_better(sc, b, s_tau, s_tau_id)) {
+                    const int pos  = atomicAdd(&s_cnt, 1);
+                    s_cand_sc[pos] = sc;
+                    s_cand_id[pos] = b;
+                }
+            }
+            __syncthreads();
+            const bool full = s_cnt > 4096 - 256 || (s_tau_id < 0 && s_cnt >= kCandidateTopKBlocks);
+            __syncthreads();   /* everyone has read s_cnt before the next round adds to it */
+            if (full) compact_4096();
+        }
+    } else
     /* Process 32 blocks per outer tile (8 warps x 4 blocks/warp) */
     for (int b0 = 0; b0 < n_blocks; b0 += 32) {
         #pragma unroll
@@ -5428,7 +5500,10 @@ __device__ __forceinline__ void ds41_smem_bitonic_merge_512_desc_128(float* s_sc
 /* 426-TFLOPS Blackwell Hardware MXFP4 (`mma.m16n8k64.kind::mxf4`) CSA2 Top-512 Indexer!
  * Quantizes iq[m, 32, 128] in-SMEM once per CTA -> scores 64 FP4 keys/iter via 4 MXFP4 MMAs!
  * Supports linear scan AND L20 cand_blocks AND d_meta (CUDA Graph safe, 0 spills, 0 LDGSTS!).
- * Grid: dim3(M), Block: 128 (4 warps). */
+ * Grid: dim3(M, num_splits), Block: 128 (4 warps).
+ * num_splits > 1: block y scores every num_splits-th tile and writes its own sorted Top-512 to part_sc/part_id
+ * [M, num_splits, 512]; k_ds41_csa2_merge_split_topk512 then joins them. (score, id) is a strict order, so the
+ * joined 512 are the same as with one block. */
 __global__ __launch_bounds__(128, 4) void k_ds41_csa2_score_topk512_mxfp4(
     const __nv_bfloat16* __restrict__ iq,          /* [M, 32, 128] */
     const __nv_bfloat16* __restrict__ iw,          /* [M, 32] */
@@ -5439,7 +5514,10 @@ __global__ __launch_bounds__(128, 4) void k_ds41_csa2_score_topk512_mxfp4(
     int start_pos, int M, int ratio, int c_len_max,
     int cand_stride,
     const Ds41GraphStepMeta* __restrict__ d_meta = nullptr,
-    int kv_src_idx = -1)
+    int kv_src_idx = -1,
+    int num_splits = 1,
+    float*   __restrict__ part_sc = nullptr,       /* [M, num_splits, 512] when num_splits > 1 */
+    int32_t* __restrict__ part_id = nullptr)
 {
     DS41_PDL_ENTRY();
     const int m = static_cast<int>(blockIdx.x);
@@ -5457,8 +5535,10 @@ __global__ __launch_bounds__(128, 4) void k_ds41_csa2_score_topk512_mxfp4(
         const int valid_len = min(eff_clen, max(0, (q_pos + 1) / safe_rat));
         int32_t* dst        = topk_idx + static_cast<size_t>(m) * kIndexTopK;
 
+        const int sp        = static_cast<int>(blockIdx.y);
+
         if (valid_len <= kIndexTopK) {
-            for (int i = tid; i < kIndexTopK; i += 128) dst[i] = (i < valid_len) ? i : -1;
+            if (sp == 0) for (int i = tid; i < kIndexTopK; i += 128) dst[i] = (i < valid_len) ? i : -1;
         } else {
 
         __shared__ alignas(16) uint8_t s_iq_fp4[32][64];  /* 2,048 B */
@@ -5580,7 +5660,7 @@ __global__ __launch_bounds__(128, 4) void k_ds41_csa2_score_topk512_mxfp4(
         const int32_t* cb_m  = use_cands ? (cand_blocks + static_cast<size_t>(m) * cand_stride) : nullptr;
         const int  n_tiles   = use_cands ? ((n_cb + 7) >> 3) : ((valid_len + 63) >> 6);
 
-        for (int tile = n_tiles - 1; tile >= 0; --tile) {
+        for (int tile = n_tiles - 1 - sp; tile >= 0; tile -= num_splits) {
             /* Each warp scores 16 keys (2 groups of 8 = 2 L20 blocks or 16 linear keys) */
             const int32_t b0_id = use_cands ? ((tile * 8 + warp * 2 + 0 < n_cb) ? __ldg(cb_m + tile * 8 + warp * 2 + 0) : -1) : 0;
             const int32_t b1_id = use_cands ? ((tile * 8 + warp * 2 + 1 < n_cb) ? __ldg(cb_m + tile * 8 + warp * 2 + 1) : -1) : 0;
@@ -5658,13 +5738,74 @@ __global__ __launch_bounds__(128, 4) void k_ds41_csa2_score_topk512_mxfp4(
 
         compact_topk();
         const int final_cnt = s_cnt;
+        if (num_splits > 1) {
+            const size_t po = (static_cast<size_t>(m) * num_splits + sp) * kIndexTopK;
+            for (int i = tid; i < kIndexTopK; i += 128) {
+                part_sc[po + i] = s_cand_sc[i];
+                part_id[po + i] = (i < final_cnt) ? s_cand_id[i] : -1;
+            }
+        } else {
         for (int i = tid; i < kIndexTopK; i += 128) {
             if (i >= final_cnt) s_cand_id[i] = -1;
         }
         __syncthreads();
         ds41_smem_bitonic_sort_idx_asc<kIndexTopK, 128>(s_cand_id, tid);
         for (int i = tid; i < kIndexTopK; i += 128) dst[i] = s_cand_id[i];
+        }
         } /* else (valid_len > kIndexTopK) */
+    }
+    DS41_PDL_TAIL();
+}
+
+/* Blocks per word for the key search, by the number of keys (timed on a GB10, 1 Jan 2027). */
+inline int ds41_index_splits(int keys) noexcept {
+    if (keys <= kIndexTopK) return 1;
+    if (keys <= 2048)       return 4;
+    if (keys <= 24576)      return 8;
+    if (keys <= 131072)     return 16;
+    return 32;
+}
+
+/* Joins the num_splits sorted Top-512 lists of each row (k_ds41_csa2_score_topk512_mxfp4 with num_splits > 1)
+ * and writes the 512 ids in ascending order, as the one-block form does. Rows with at most 512 keys were
+ * already written by block y = 0. Grid: dim3(M), Block: 128. */
+__global__ __launch_bounds__(128, 4) void k_ds41_csa2_merge_split_topk512(
+    const float*   __restrict__ part_sc,           /* [M, num_splits, 512] */
+    const int32_t* __restrict__ part_id,
+    int32_t*       __restrict__ topk_idx,          /* [M, 512] */
+    int start_pos, int M, int ratio, int c_len_max, int num_splits,
+    const Ds41GraphStepMeta* __restrict__ d_meta = nullptr,
+    int kv_src_idx = -1)
+{
+    DS41_PDL_ENTRY();
+    const int m         = static_cast<int>(blockIdx.x);
+    const int tid       = static_cast<int>(threadIdx.x);
+    const int eff_sp    = (d_meta != nullptr) ? d_meta->start_pos : start_pos;
+    const int eff_clen  = (d_meta != nullptr && kv_src_idx >= 0) ? d_meta->kv_c_len[kv_src_idx] : c_len_max;
+    const int valid_len = min(eff_clen, max(0, (eff_sp + m + 1) / ((ratio > 0) ? ratio : 1)));
+    if (m < M && valid_len > kIndexTopK) {
+        __shared__ float   s_sc[kIndexTopK];
+        __shared__ int32_t s_id[kIndexTopK];
+        const size_t po = static_cast<size_t>(m) * num_splits * kIndexTopK;
+        for (int i = tid; i < kIndexTopK; i += 128) {
+            s_sc[i] = part_sc[po + i];
+            s_id[i] = part_id[po + i];
+        }
+        __syncthreads();
+        for (int sp = 1; sp < num_splits; ++sp) {
+            const size_t ps = po + static_cast<size_t>(sp) * kIndexTopK;
+            /* best half of two sorted lists: slot i against slot 511 - i of the other one */
+            for (int i = tid; i < kIndexTopK; i += 128) {
+                const int     j  = kIndexTopK - 1 - i;
+                const float   sc = part_sc[ps + j];
+                const int32_t id = part_id[ps + j];
+                if (ds41_score_better(sc, id, s_sc[i], s_id[i])) { s_sc[i] = sc; s_id[i] = id; }
+            }
+            __syncthreads();
+            ds41_smem_bitonic_merge_512_desc_128(s_sc, s_id, tid);
+        }
+        ds41_smem_bitonic_sort_idx_asc<kIndexTopK, 128>(s_id, tid);
+        for (int i = tid; i < kIndexTopK; i += 128) topk_idx[static_cast<size_t>(m) * kIndexTopK + i] = s_id[i];
     }
     DS41_PDL_TAIL();
 }
