@@ -4071,7 +4071,7 @@ static inline int be_mflash_elz2_pack_parallel(
     if (raw_bytes < 65536u || num_stripes == 1u) {
         num_stripes = 1u;
     }
-    const size_t align_unit = (elz2_mode == BE_SSD_ELZ2_MODE_INT8_KV && (raw_bytes % 34u) == 0u)
+    const size_t align_unit = (elz2_mode == BE_SSD_ELZ2_MODE_INT8_KV && be_ssd_looks_like_q8_blk34(src, raw_bytes))
         ? static_cast<size_t>(BE_SSD_ELZ2_Q8_PAGE_BYTES)
         : static_cast<size_t>(BE_SSD_ELZ2_PAGE_BYTES);
 

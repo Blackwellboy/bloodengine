@@ -4132,6 +4132,22 @@ static inline void be_ssd_elz2_i8_unpack_worker(void *arg, size_t s) {
 }
 #endif
 
+static inline int be_ssd_looks_like_q8_blk34(const uint8_t *src, size_t raw_bytes) {
+    if (!src || raw_bytes < 68u || (raw_bytes % 34u) != 0u) return 0;
+    const size_t n_blks = raw_bytes / 34u;
+    const size_t n_check = (n_blks < 32u) ? n_blks : 32u;
+    const size_t step = (n_blks > n_check) ? (n_blks / n_check) : 1u;
+    size_t ok = 0u;
+    for (size_t i = 0u; i < n_check; ++i) {
+        const size_t off = (i * step) * 34u;
+        const uint16_t h16 = (uint16_t)src[off] | ((uint16_t)src[off + 1u] << 8u);
+        const uint32_t exp = (uint32_t)((h16 >> 10u) & 0x1Fu);
+        /* Interleaved GGUF Q8_0 scales are positive, finite, normal FP16 magnitudes (exp 1..21). */
+        if ((h16 & 0x8000u) == 0u && exp >= 1u && exp <= 21u) ++ok;
+    }
+    return (ok * 8u >= n_check * 7u) ? 1 : 0;
+}
+
 static inline int be_ssd_elz2_pack_impl(
     const uint8_t *src, size_t raw_bytes, uint32_t elz2_mode,
     uint8_t *dst, size_t dst_cap, size_t *out_bytes)
@@ -4140,7 +4156,7 @@ static inline int be_ssd_elz2_pack_impl(
     if (raw_bytes > 0u && !src) return 0;
 
     const int q8_aligned = (elz2_mode == BE_SSD_ELZ2_MODE_INT8_KV &&
-                            raw_bytes >= 68u && (raw_bytes % 34u) == 0u) ? 1 : 0;
+                            be_ssd_looks_like_q8_blk34(src, raw_bytes)) ? 1 : 0;
     const size_t page_sz = q8_aligned ? BE_SSD_ELZ2_Q8_PAGE_BYTES : BE_SSD_ELZ2_PAGE_BYTES;
 
     uint8_t *cur = dst + 24u;
@@ -4213,10 +4229,11 @@ static inline int be_ssd_elz2_pack_impl(
     }
 
     uint32_t magic = BE_SSD_ELZ2_MAGIC;
+    uint32_t hdr_mode = elz2_mode | (q8_aligned ? 0x80000000u : 0u);
     uint64_t rbytes64 = (uint64_t)raw_bytes;
     uint64_t sbytes64 = (uint64_t)(cur - (dst + 24u));
     memcpy(dst + 0u,  &magic,     4u);
-    memcpy(dst + 4u,  &elz2_mode, 4u);
+    memcpy(dst + 4u,  &hdr_mode,  4u);
     memcpy(dst + 8u,  &rbytes64,  8u);
     memcpy(dst + 16u, &sbytes64,  8u);
     *out_bytes = (size_t)(cur - dst);
@@ -4236,20 +4253,22 @@ static inline int be_ssd_elz2_unpack_impl(
     memcpy(&mode,     src + 4u,  4u);
     memcpy(&rbytes64, src + 8u,  8u);
     memcpy(&sbytes64, src + 16u, 8u);
-    if (magic != BE_SSD_ELZ2_MAGIC || mode != expected_elz2_mode) return 0;
+    const uint32_t base_mode = mode & 0x7FFFFFFFu;
+    if (magic != BE_SSD_ELZ2_MAGIC || base_mode != expected_elz2_mode) return 0;
     if (rbytes64 != (uint64_t)expected_raw_bytes) return 0;
     if (sbytes64 > (uint64_t)(src_bytes - 24u)) return 0;
 
-    const int q8_aligned = (mode == BE_SSD_ELZ2_MODE_INT8_KV &&
-                            expected_raw_bytes >= 68u && (expected_raw_bytes % 34u) == 0u) ? 1 : 0;
-    const size_t page_sz = q8_aligned ? BE_SSD_ELZ2_Q8_PAGE_BYTES : BE_SSD_ELZ2_PAGE_BYTES;
-
     const uint8_t *cur = src + 24u;
     const uint8_t *const end = cur + (size_t)sbytes64;
+    const int q8_aligned = (base_mode == BE_SSD_ELZ2_MODE_INT8_KV &&
+                            (((mode & 0x80000000u) != 0u) ||
+                             (expected_raw_bytes >= 68u && (expected_raw_bytes % 34u) == 0u &&
+                              cur < end && cur[0] == BE_SSD_ELZ2_PG_Q8_BLK34))) ? 1 : 0;
+    const size_t page_sz = q8_aligned ? BE_SSD_ELZ2_Q8_PAGE_BYTES : BE_SSD_ELZ2_PAGE_BYTES;
     size_t pos = 0u;
 
 #if BE_SSD_HAS_GCD
-    if (mode == BE_SSD_ELZ2_MODE_INT8_KV && !q8_aligned && expected_raw_bytes >= 128u * 1024u) {
+    if (base_mode == BE_SSD_ELZ2_MODE_INT8_KV && !q8_aligned && expected_raw_bytes >= 128u * 1024u) {
         const size_t n_pages = (expected_raw_bytes + BE_SSD_ELZ2_PAGE_BYTES - 1u) / BE_SSD_ELZ2_PAGE_BYTES;
         if (n_pages >= 32u && n_pages <= 4096u) {
             const uint8_t *pg_ptrs[4096];
@@ -4305,13 +4324,13 @@ static inline int be_ssd_elz2_unpack_impl(
         size_t plen = expected_raw_bytes - pos;
         if (plen > page_sz) plen = page_sz;
         int ok = 0;
-        if (mode == BE_SSD_ELZ2_MODE_BF16 || mode == BE_SSD_ELZ2_MODE_F16) {
+        if (base_mode == BE_SSD_ELZ2_MODE_BF16 || mode == BE_SSD_ELZ2_MODE_F16) {
             ok = be_ssd_elz2_unpack_page_f16bf16(&cur, end, dst + pos, plen);
-        } else if (mode == BE_SSD_ELZ2_MODE_INT8_KV) {
+        } else if (base_mode == BE_SSD_ELZ2_MODE_INT8_KV) {
             ok = be_ssd_elz2_unpack_page_int8(&cur, end, dst + pos, plen);
-        } else if (mode == BE_SSD_ELZ2_MODE_FP8_KV) {
+        } else if (base_mode == BE_SSD_ELZ2_MODE_FP8_KV) {
             ok = be_ssd_elz2_unpack_page_fp8(&cur, end, dst + pos, plen);
-        } else if (mode == BE_SSD_ELZ2_MODE_TQ4_KV) {
+        } else if (base_mode == BE_SSD_ELZ2_MODE_TQ4_KV) {
             ok = be_ssd_elz2_unpack_page_tq4(&cur, end, dst + pos, plen);
         }
         if (!ok) return 0;

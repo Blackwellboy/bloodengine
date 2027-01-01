@@ -2304,3 +2304,138 @@ test "w25a_bug5a_streaming_long_prompt_full_ssd_probe_and_exact_replay" {
         assert t3.contains("\"cached_tokens\":511")
     }
 }
+
+test "w25d-ssd-exact-replay-probes-full-prompt-alias-before-turn-minus-1" {
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"<|im_start|>\":1,\"<|im_end|>\":2,\"user\":3,\"assistant\":4,\"\\n\":5,\"T1\":6,\"A1\":7,\"T2\":8,\"A2\":9,\"ok\":10},\"merges\":[]},\"added_tokens\":[{\"id\":1,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":2,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+    let st = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "qwen3-4b-instruct-2507",
+        model_arch: "qwen3",
+        prefix_cache_mode: "ssd",
+        max_batch_slots: 1u32,
+        engine_batch_slots: 1u32,
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2501u64)
+
+    let saved_keys: Vec<str> = []
+    let saved_toks: Vec<u32> = []
+    let loaded_keys: Vec<str> = []
+    let last_pf_len: u32 = 0u32
+
+    let bodies: Vec<str> = [
+        "{\"model\":\"qwen3-4b-instruct-2507\",\"messages\":[{\"role\":\"user\",\"content\":\"T1\"}],\"temperature\":0,\"max_tokens\":4}",
+        "{\"model\":\"qwen3-4b-instruct-2507\",\"messages\":[{\"role\":\"user\",\"content\":\"T1\"},{\"role\":\"assistant\",\"content\":\"ok\"},{\"role\":\"user\",\"content\":\"T2\"}],\"temperature\":0,\"max_tokens\":4}",
+        "{\"model\":\"qwen3-4b-instruct-2507\",\"messages\":[{\"role\":\"user\",\"content\":\"T1\"},{\"role\":\"assistant\",\"content\":\"ok\"},{\"role\":\"user\",\"content\":\"T2\"}],\"temperature\":0,\"max_tokens\":4}",
+    ]
+
+    let bi: u64 = 0u64
+    let prev_loads: u64 = 0u64
+    let t2_storage_key = ""
+    while bi < bodies.len() {
+        if bi == 2u64 {
+            assert saved_keys.len() == 2u64
+            t2_storage_key = saved_keys[1].clone()
+            prev_loads = loaded_keys.len()
+        }
+        let resp = dispatch_http_request_with(
+            mut st,
+            make_test_http_req(.Post, "/v1/chat/completions", bodies[bi].clone(), [], true),
+        ) { cmd =>
+            match cmd {
+                .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2501u64 },
+                .Prefill { prompt_ids, .. } => {
+                    last_pf_len = prompt_ids.len().to_u32()
+                    .Prefill { res: LivePrefillResult { ok: true, first_token: 10i32, stats: LiveStepTelemetry.zero() } }
+                },
+                .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [2i32], stats: LiveStepTelemetry.zero() } },
+                .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+                .SavePrefixSsd { cache_key_hex, .. } => {
+                    saved_keys.push(cache_key_hex.clone())
+                    saved_toks.push(if last_pf_len > 1u32 { last_pf_len - 1u32 } else { 1u32 })
+                    .SavePrefix { stats: LiveStepTelemetry { emitted_count: 0u32, specdec_accepted: 0u32, prefix_hit_tokens: 0u32, status_code: 0i32, ttft_or_step_us: 10.0, phys_footprint_bytes: 0u64, kv_bytes_resident: 0u64, ssd_read_bytes: 0u64, ssd_write_bytes: 4096u64, total_tokens_in_ctx: 0u64 } }
+                },
+                .LoadPrefixSsd { cache_key_hex, .. } => {
+                    loaded_keys.push(cache_key_hex.clone())
+                    let idx: u64 = 0u64
+                    let hit = false
+                    let rtoks: u32 = 0u32
+                    while idx < saved_keys.len() {
+                        if saved_keys[idx] == cache_key_hex {
+                            hit = true
+                            rtoks = saved_toks[idx]
+                        }
+                        idx += 1u64
+                    }
+                    .LoadPrefix { res: LivePrefixLoadResult { hit: hit, restored_tokens: rtoks, stats: LiveStepTelemetry.zero() } }
+                },
+                .ResetSession { .. } => .Reset { code: 0i32 },
+                .PhysFootprint => .Footprint { bytes: 0u64 },
+                .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+            }
+        }
+        assert resp.status == 200u16
+        bi += 1u64
+    }
+    // Exact Replay of Turn 2 MUST probe Turn 2's full_prompt alias (resolving to t2_storage_key) FIRST,
+    // NOT Turn 1's shorter pre_final_user_key_hex!
+    assert loaded_keys.len() == prev_loads + 1u64
+    assert loaded_keys[prev_loads] == t2_storage_key
+}
+
+test "w25d-split-utf8-emoji-logprobs-emit-raw-bpe-bytes-not-fffd" {
+    let tbl = build_byte_level_unicode_table()
+    let p0 = "${tbl[32u64]}${tbl[240u64]}${tbl[159u64]}"
+    let p1 = tbl[154u64].clone()
+    let p2 = tbl[128u64].clone()
+    let tok_json = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,${std.json.encode(p0)}:2,${std.json.encode(p1)}:3,${std.json.encode(p2)}:4},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let tok_bytes: [u8] = tok_json
+    let .Ok(tok) = parse_tokenizer_json(tok_bytes) else { assert false; return }
+    let st = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "qwen3-4b-instruct-2507",
+        model_arch: "qwen3",
+        prefix_cache_mode: "off",
+        prefer_fused_decode_logprobs: true,
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2502u64)
+
+    let step: u32 = 0u32
+    let resp = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"model\":\"qwen3-4b-instruct-2507\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":0,\"logprobs\":true,\"top_logprobs\":1,\"max_tokens\":4}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2502u64 },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => {
+                step += 1u32
+                let nt = if step == 1u32 { 2i32 } else if step == 2u32 { 3i32 } else if step == 3u32 { 4i32 } else { 99i32 }
+                let tops: Vec<LiveDecodeTopLogprob> = [LiveDecodeTopLogprob { token_id: nt, logprob: -0.1f32 }]
+                .Decode { res: LiveDecodeResult { ok: true, tokens: [nt], stats: LiveStepTelemetry.zero(), has_fused_logprobs: true, chosen_logprob: -0.1f32, top_logprobs: tops } }
+            },
+            .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+        }
+    }
+    assert resp.status == 200u16
+    let body_s = std.text.from_utf8_lossy(resp.body)
+    assert body_s.contains("\"bytes\":[32,240,159]")
+    assert body_s.contains("\"bytes\":[154]")
+    assert body_s.contains("\"bytes\":[128]")
+    assert !body_s.contains("[239,191,189]")
+}

@@ -315,6 +315,7 @@ pub layer LiveInferenceEngine.Disabled: LiveInferenceEngine {
 @derive(Eq, Show)
 pub struct SavedPrefixKeyMeta {
     pub cache_key_hex: str,
+    pub storage_key_hex: str = "",
     pub saved_token_count: u32,
     pub token_fingerprint_fnv: u64,
     pub saved_tokens: Vec<i32>,
@@ -3693,6 +3694,7 @@ priv fn apply_cache_headers_to_parsed(req: HttpRequest, mut parsed: ParsedInfere
 priv struct LiveTopLogprobEntry {
     token: str,
     logprob: f64,
+    raw_bytes: Vec<u8> = [],
 }
 
 priv struct LiveEmittedTokenLogprob {
@@ -3700,6 +3702,7 @@ priv struct LiveEmittedTokenLogprob {
     token_id: i32,
     logprob: f64,
     top_logprobs: Vec<LiveTopLogprobEntry>,
+    raw_bytes: Vec<u8> = [],
 }
 
 priv struct LiveTurnOutput {
@@ -3741,6 +3744,26 @@ priv fn decode_token_text_for_fsm(state: HttpServerState, tid: i32) -> str {
         return std.text.from_utf8_lossy(b)
     }
     decode_fallback_token_str(tid)
+}
+
+/// Recover exact raw token bytes for OpenAI `logprobs.content[].bytes`, preserving partial
+/// sub-UTF-8 BPE byte fragments (e.g. split 4-byte emojis) instead of UTF-8 `U+FFFD`.
+priv fn decode_token_raw_bytes_for_logprob(state: HttpServerState, tid: i32, fallback_text: str) -> Vec<u8> {
+    if !state.tokenizers.is_empty() {
+        let tok = state.tokenizers[0]
+        if tok.special_token_ids.lookup(tid).is_none() && tok.decoder == .ByteLevel {
+            if tok.id_to_token(tid) is .Some(piece) {
+                if ByteLevelDecodingPiece.from_byte_level_token(piece) is .Bytes { raw } {
+                    return raw
+                }
+            }
+        }
+    }
+    if tid >= 1i32 && tid <= 256i32 && state.tokenizers.is_empty() {
+        return [(tid - 1i32).to_u8()]
+    }
+    let fb: [u8] = fallback_text
+    fb.to_vec()
 }
 
 priv fn advance_compiled_fsm_str(
@@ -3929,18 +3952,24 @@ priv fn build_fused_emitted_logprob(
     while i < raw_tops.len() && i < lim.to_u64() {
         let t = raw_tops[i]
         if t.token_id >= 0i32 {
+            let t_txt = decode_token_text_for_fsm(state, t.token_id)
+            let t_raw = decode_token_raw_bytes_for_logprob(state, t.token_id, t_txt)
             top_entries.push(LiveTopLogprobEntry {
-                token: decode_token_text_for_fsm(state, t.token_id),
+                token: t_txt,
                 logprob: t.logprob.to_f64(),
+                raw_bytes: t_raw,
             })
         }
         i += 1u64
     }
+    let c_txt = decode_token_text_for_fsm(state, chosen)
+    let c_raw = decode_token_raw_bytes_for_logprob(state, chosen, c_txt)
     LiveEmittedTokenLogprob {
-        token: decode_token_text_for_fsm(state, chosen),
+        token: c_txt,
         token_id: chosen,
         logprob: chosen_lp.to_f64(),
         top_logprobs: top_entries,
+        raw_bytes: c_raw,
     }
 }
 
@@ -4143,18 +4172,24 @@ priv fn sample_from_live_logits_step(
             let k: u32 = 0u32
             while k < got {
                 let it = top_buf[k.to_u64()]
+                let t_txt = decode_token_text_for_fsm(state, it.token_id)
+                let t_raw = decode_token_raw_bytes_for_logprob(state, it.token_id, t_txt)
                 top_entries.push(LiveTopLogprobEntry {
-                    token: decode_token_text_for_fsm(state, it.token_id),
+                    token: t_txt,
                     logprob: it.logprob,
+                    raw_bytes: t_raw,
                 })
                 k += 1u32
             }
         }
+        let c_txt = decode_token_text_for_fsm(state, chosen)
+        let c_raw = decode_token_raw_bytes_for_logprob(state, chosen, c_txt)
         .Some(LiveEmittedTokenLogprob {
-            token: decode_token_text_for_fsm(state, chosen),
+            token: c_txt,
             token_id: chosen,
             logprob: sampled_lp,
             top_logprobs: top_entries,
+            raw_bytes: c_raw,
         })
     } else {
         .None
@@ -4305,8 +4340,7 @@ priv fn synthesize_schema_valid_json(schema: CompiledJsonSchema, variant_seed: u
     fallback
 }
 
-priv fn format_utf8_bytes_array_json(s: str) -> str {
-    let raw: [u8] = s
+priv fn format_raw_bytes_array_json(raw: [u8]) -> str {
     let out = "["
     let i: u64 = 0u64
     while i < raw.len() {
@@ -4316,6 +4350,19 @@ priv fn format_utf8_bytes_array_json(s: str) -> str {
     }
     out.push("]")
     out
+}
+
+priv fn format_utf8_bytes_array_json(s: str) -> str {
+    let raw: [u8] = s
+    format_raw_bytes_array_json(raw)
+}
+
+priv fn format_logprob_bytes_json(raw_bytes: [u8], token_text: str) -> str {
+    if !raw_bytes.is_empty() {
+        format_raw_bytes_array_json(raw_bytes)
+    } else {
+        format_utf8_bytes_array_json(token_text)
+    }
 }
 
 priv fn resolve_eval_logits_vocab_cap(state: HttpServerState) -> u32 {
@@ -4330,13 +4377,14 @@ priv fn resolve_eval_logits_vocab_cap(state: HttpServerState) -> u32 {
 priv fn clone_emitted_logprob(e: LiveEmittedTokenLogprob) -> LiveEmittedTokenLogprob {
     let tops: Vec<LiveTopLogprobEntry> = Vec.with_capacity(e.top_logprobs.len())
     for t in e.top_logprobs {
-        tops.push(LiveTopLogprobEntry { token: t.token.clone(), logprob: t.logprob })
+        tops.push(LiveTopLogprobEntry { token: t.token.clone(), logprob: t.logprob, raw_bytes: t.raw_bytes.view_of().to_vec() })
     }
     LiveEmittedTokenLogprob {
         token: e.token.clone(),
         token_id: e.token_id,
         logprob: e.logprob,
         top_logprobs: tops,
+        raw_bytes: e.raw_bytes.view_of().to_vec(),
     }
 }
 
@@ -4465,12 +4513,12 @@ priv fn format_openai_chat_logprobs_slice_json(
     while i < end && i < entries.len() {
         if i > start { out.push(",") }
         let e = entries[i]
-        out.push("{\"token\":${std.json.encode(e.token)},\"logprob\":${e.logprob},\"bytes\":${format_utf8_bytes_array_json(e.token)},\"top_logprobs\":[")
+        out.push("{\"token\":${std.json.encode(e.token)},\"logprob\":${e.logprob},\"bytes\":${format_logprob_bytes_json(e.raw_bytes, e.token)},\"top_logprobs\":[")
         let j: u64 = 0u64
         while j < e.top_logprobs.len() {
             if j > 0u64 { out.push(",") }
             let t = e.top_logprobs[j]
-            out.push("{\"token\":${std.json.encode(t.token)},\"logprob\":${t.logprob},\"bytes\":${format_utf8_bytes_array_json(t.token)}}")
+            out.push("{\"token\":${std.json.encode(t.token)},\"logprob\":${t.logprob},\"bytes\":${format_logprob_bytes_json(t.raw_bytes, t.token)}}")
             j += 1u64
         }
         out.push("]}")
@@ -4554,12 +4602,12 @@ priv fn format_openai_chat_logprobs_json(
     while i < entries.len() {
         if i > 0u64 { out.push(",") }
         let e = entries[i]
-        out.push("{\"token\":${std.json.encode(e.token)},\"logprob\":${e.logprob},\"bytes\":${format_utf8_bytes_array_json(e.token)},\"top_logprobs\":[")
+        out.push("{\"token\":${std.json.encode(e.token)},\"logprob\":${e.logprob},\"bytes\":${format_logprob_bytes_json(e.raw_bytes, e.token)},\"top_logprobs\":[")
         let j: u64 = 0u64
         while j < e.top_logprobs.len() {
             if j > 0u64 { out.push(",") }
             let t = e.top_logprobs[j]
-            out.push("{\"token\":${std.json.encode(t.token)},\"logprob\":${t.logprob},\"bytes\":${format_utf8_bytes_array_json(t.token)}}")
+            out.push("{\"token\":${std.json.encode(t.token)},\"logprob\":${t.logprob},\"bytes\":${format_logprob_bytes_json(t.raw_bytes, t.token)}}")
             j += 1u64
         }
         out.push("]}")
@@ -5096,6 +5144,7 @@ priv fn lookup_prefix_ring_meta(state: HttpServerState, key: str) -> Option<Save
         if state.prefix_key_ring[i].cache_key_hex == key {
             return .Some(SavedPrefixKeyMeta {
                 cache_key_hex: state.prefix_key_ring[i].cache_key_hex.clone(),
+                storage_key_hex: state.prefix_key_ring[i].storage_key_hex.clone(),
                 saved_token_count: state.prefix_key_ring[i].saved_token_count,
                 token_fingerprint_fnv: state.prefix_key_ring[i].token_fingerprint_fnv,
                 saved_tokens: state.prefix_key_ring[i].saved_tokens.view_of().to_vec(),
@@ -5105,9 +5154,10 @@ priv fn lookup_prefix_ring_meta(state: HttpServerState, key: str) -> Option<Save
     .None
 }
 
-priv fn record_prefix_ring_meta(
+priv fn record_prefix_ring_alias(
     mut state: HttpServerState,
     key: str,
+    storage_key: str,
     saved_tokens: [i32],
 ) {
     if key.is_empty() || saved_tokens.is_empty() {
@@ -5119,6 +5169,7 @@ priv fn record_prefix_ring_meta(
     let i: u64 = 0u64
     while i < state.prefix_key_ring.len() {
         if state.prefix_key_ring[i].cache_key_hex == key {
+            state.prefix_key_ring[i].storage_key_hex = storage_key.clone()
             state.prefix_key_ring[i].saved_token_count = count
             state.prefix_key_ring[i].token_fingerprint_fnv = fp
             state.prefix_key_ring[i].saved_tokens = saved_tokens.to_vec()
@@ -5131,6 +5182,7 @@ priv fn record_prefix_ring_meta(
         while k < state.prefix_key_ring.len() {
             state.prefix_key_ring[k - 1u64] = SavedPrefixKeyMeta {
                 cache_key_hex: state.prefix_key_ring[k].cache_key_hex.clone(),
+                storage_key_hex: state.prefix_key_ring[k].storage_key_hex.clone(),
                 saved_token_count: state.prefix_key_ring[k].saved_token_count,
                 token_fingerprint_fnv: state.prefix_key_ring[k].token_fingerprint_fnv,
                 saved_tokens: state.prefix_key_ring[k].saved_tokens.view_of().to_vec(),
@@ -5140,6 +5192,7 @@ priv fn record_prefix_ring_meta(
         let last = state.prefix_key_ring.len() - 1u64
         state.prefix_key_ring[last] = SavedPrefixKeyMeta {
             cache_key_hex: key.clone(),
+            storage_key_hex: storage_key.clone(),
             saved_token_count: count,
             token_fingerprint_fnv: fp,
             saved_tokens: saved_tokens.to_vec(),
@@ -5147,6 +5200,7 @@ priv fn record_prefix_ring_meta(
     } else {
         state.prefix_key_ring.push(SavedPrefixKeyMeta {
             cache_key_hex: key.clone(),
+            storage_key_hex: storage_key.clone(),
             saved_token_count: count,
             token_fingerprint_fnv: fp,
             saved_tokens: saved_tokens.to_vec(),
@@ -5154,9 +5208,17 @@ priv fn record_prefix_ring_meta(
     }
 }
 
+priv fn record_prefix_ring_meta(
+    mut state: HttpServerState,
+    key: str,
+    saved_tokens: [i32],
+) {
+    record_prefix_ring_alias(mut state, key, "", saved_tokens)
+}
+
 priv fn tokens_match_prefix(prompt_ids: [i32], saved_tokens: [i32], n: u32) -> bool {
     let nu = n.to_u64()
-    if nu == 0u64 || nu >= prompt_ids.len() || nu > saved_tokens.len() {
+    if nu == 0u64 || nu > prompt_ids.len() || nu > saved_tokens.len() {
         return false
     }
     let i: u64 = 0u64
@@ -5457,6 +5519,14 @@ priv fn probe_and_restore_verified_prefix(
     }
 
     let candidates: Vec<str> = []
+    let full_ring_valid = if !plan.full_prompt_key_hex.is_empty() {
+        match lookup_prefix_ring_meta(state, plan.full_prompt_key_hex) {
+            .Some(meta) => meta.saved_token_count <= prompt_tokens && tokens_match_prefix(prompt_ids, meta.saved_tokens, meta.saved_token_count),
+            .None => false,
+        }
+    } else {
+        false
+    }
     let pre_ring_valid = if !plan.pre_final_user_key_hex.is_empty() {
         match lookup_prefix_ring_meta(state, plan.pre_final_user_key_hex) {
             .Some(meta) => meta.saved_token_count <= prompt_tokens && tokens_match_prefix(prompt_ids, meta.saved_tokens, meta.saved_token_count),
@@ -5466,16 +5536,20 @@ priv fn probe_and_restore_verified_prefix(
         false
     }
 
-    if pre_ring_valid {
+    // Probe longest verified prefix first: exact full_prompt_key_hex BEFORE shorter pre_final_user_key_hex!
+    if full_ring_valid {
+        candidates.push(plan.full_prompt_key_hex.clone())
+    }
+    if pre_ring_valid && !candidates.contains(plan.pre_final_user_key_hex) {
         candidates.push(plan.pre_final_user_key_hex.clone())
     }
 
-    if !plan.full_prompt_key_hex.is_empty() {
+    if !plan.full_prompt_key_hex.is_empty() && !candidates.contains(plan.full_prompt_key_hex) {
         let allow_full = match lookup_prefix_ring_meta(state, plan.full_prompt_key_hex) {
             .Some(meta) => meta.saved_token_count <= prompt_tokens && tokens_match_prefix(prompt_ids, meta.saved_tokens, meta.saved_token_count),
             .None => !pre_ring_valid,
         }
-        if allow_full && !candidates.contains(plan.full_prompt_key_hex) {
+        if allow_full {
             candidates.push(plan.full_prompt_key_hex.clone())
         }
     }
@@ -5501,10 +5575,14 @@ priv fn probe_and_restore_verified_prefix(
     }
 
     for cand_key in candidates {
+        let load_key = match lookup_prefix_ring_meta(state, cand_key) {
+            .Some(meta) => if !meta.storage_key_hex.is_empty() { meta.storage_key_hex } else { cand_key.clone() },
+            .None => cand_key.clone(),
+        }
         let lres = match on_engine(.LoadPrefixSsd {
             engine_handle: state.engine_handle,
             session_id: session_id,
-            cache_key_hex: cand_key.clone(),
+            cache_key_hex: load_key,
         }) {
             .LoadPrefix { res } => res,
             _ => LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() },
@@ -6388,6 +6466,9 @@ priv fn execute_live_turn_seeded_with(
                 state.ssd_prefix_saves += 1u64
                 state.total_ssd_write_bytes += sstats.ssd_write_bytes
                 record_prefix_ring_meta(mut state, post_save_key, kv_tokens)
+                if !plan.full_prompt_key_hex.is_empty() && plan.full_prompt_key_hex != post_save_key {
+                    record_prefix_ring_alias(mut state, plan.full_prompt_key_hex, post_save_key, prompt_ids)
+                }
                 if sstats.phys_footprint_bytes > 0u64 {
                     state.last_phys_footprint_bytes = sstats.phys_footprint_bytes
                 }
@@ -10919,6 +11000,9 @@ priv fn try_stream_live_tcp_request(
                 state.ssd_prefix_saves += 1u64
                 state.total_ssd_write_bytes += sstats.ssd_write_bytes
                 record_prefix_ring_meta(mut state, post_save_key, kv_tokens)
+                if !plan.full_prompt_key_hex.is_empty() && plan.full_prompt_key_hex != post_save_key {
+                    record_prefix_ring_alias(mut state, plan.full_prompt_key_hex, post_save_key, prompt_ids)
+                }
                 if sstats.phys_footprint_bytes > 0u64 {
                     state.last_phys_footprint_bytes = sstats.phys_footprint_bytes
                 }
@@ -12088,6 +12172,9 @@ priv fn finalize_batch_stream_slot(
                         state.ssd_prefix_saves += 1u64
                         state.total_ssd_write_bytes += stats.ssd_write_bytes
                         record_prefix_ring_meta(mut state, post_save_key, rt.kv_tokens)
+                        if !rt.plan.full_prompt_key_hex.is_empty() && rt.plan.full_prompt_key_hex != post_save_key {
+                            record_prefix_ring_alias(mut state, rt.plan.full_prompt_key_hex, post_save_key, rt.prompt_ids)
+                        }
                     }
                 }
             }
