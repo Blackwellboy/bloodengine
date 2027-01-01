@@ -1,0 +1,1551 @@
+namespace bloodengine.serve
+
+/// Convert a GPT-2 / Qwen / Llama3 / DeepSeek ByteLevel Unicode codepoint back to its raw byte (`0..=255`).
+/// Maps direct printable Latin-1 bytes (`0x21..=0x7E`, `0xA1..=0xAC`, `0xAE..=0xFF`) to themselves and
+/// the 68 non-printable/whitespace bytes (`0x00..=0x20`, `0x7F..=0xA0`, `0xAD`) from `U+0100..=U+0143`.
+@inline
+pub fn byte_level_char_to_byte(cp: u32) -> Option<u8> {
+    if (cp >= 0x21u32 && cp <= 0x7Eu32)
+        || (cp >= 0xA1u32 && cp <= 0xACu32)
+        || (cp >= 0xAEu32 && cp <= 0xFFu32)
+    {
+        return .Some(cp.to_u8())
+    }
+    if cp >= 0x0100u32 && cp <= 0x0120u32 {
+        return .Some((cp - 0x0100u32).to_u8())
+    }
+    if cp >= 0x0121u32 && cp <= 0x0142u32 {
+        return .Some((0x7Fu32 + (cp - 0x0121u32)).to_u8())
+    }
+    if cp == 0x0143u32 {
+        return .Some(0xADu8)
+    }
+    .None
+}
+
+/// Convert a raw byte (`0..=255`) to its canonical GPT-2 ByteLevel Unicode codepoint.
+@inline
+pub fn byte_level_byte_to_char(b: u8) -> u32 {
+    let v = b.to_u32()
+    if (v >= 0x21u32 && v <= 0x7Eu32)
+        || (v >= 0xA1u32 && v <= 0xACu32)
+        || (v >= 0xAEu32 && v <= 0xFFu32)
+    {
+        return v
+    }
+    if v <= 0x20u32 {
+        return 0x0100u32 + v
+    }
+    if v >= 0x7Fu32 && v <= 0xA0u32 {
+        return 0x0121u32 + (v - 0x7Fu32)
+    }
+    0x0143u32
+}
+
+/// Decoded vocabulary piece for O(1)/token ByteLevel streaming detokenization.
+@derive(Eq, Show)
+pub enum ByteLevelDecodingPiece {
+    /// Raw UTF-8 byte fragment recovered from GPT-2 ByteLevel encoding.
+    Bytes { raw: Vec<u8> },
+    /// Added or special token text bypassing ByteLevel byte decoding.
+    Literal { text: str },
+}
+
+/// Decode a ByteLevel-encoded vocab string (e.g. `"Ġhello"`, `"Ċ"`) into raw UTF-8 bytes.
+pub fn ByteLevelDecodingPiece.from_byte_level_token(piece: str) -> ByteLevelDecodingPiece {
+    let out: Vec<u8> = Vec.with_capacity(piece.len())
+    let off: u64 = 0u64
+    let n = piece.len()
+    while off < n {
+        let dec = std.text.decode_char(piece, off)
+        let cp: u32 = dec.c
+        if byte_level_char_to_byte(cp) is .Some(b) {
+            out.push(b)
+        } else {
+            let s = piece[off..(off + dec.len)]
+            let sb: [u8] = s
+            let i: u64 = 0u64
+            while i < sb.len() {
+                out.push(sb[i])
+                i += 1u64
+            }
+        }
+        off += dec.len
+    }
+    .Bytes { raw: out }
+}
+
+pub fn ByteLevelDecodingPiece.from_raw_bytes(raw: [u8]) -> ByteLevelDecodingPiece {
+    .Bytes { raw: raw.to_vec() }
+}
+
+pub fn ByteLevelDecodingPiece.literal(text: str) -> ByteLevelDecodingPiece {
+    .Literal { text: text.clone() }
+}
+
+/// RFC-3629 expected UTF-8 sequence length for leading byte `lead` (`0` = invalid lead byte).
+@inline(always)
+pub fn utf8_expected_seq_len(lead: u8) -> u64 {
+    if lead <= 0x7Fu8 {
+        return 1u64
+    }
+    if lead >= 0xC2u8 && lead <= 0xDFu8 {
+        return 2u64
+    }
+    if lead >= 0xE0u8 && lead <= 0xEFu8 {
+        return 3u64
+    }
+    if lead >= 0xF0u8 && lead <= 0xF4u8 {
+        return 4u64
+    }
+    0u64
+}
+
+/// Strict RFC-3629 second-byte range validation:
+/// - `E0`: `A0..=BF` (`E0 >= A0`, rejects 3-byte overlongs)
+/// - `ED`: `80..=9F` (`ED <= 9F`, rejects UTF-16 surrogates `U+D800..=U+DFFF`)
+/// - `F0`: `90..=BF` (`F0 >= 90`, rejects 4-byte overlongs)
+/// - `F4`: `80..=8F` (`F4 <= 8F`, rejects scalars `> U+10FFFF`)
+@inline(always)
+pub fn utf8_valid_second_byte(lead: u8, b1: u8) -> bool {
+    if lead >= 0xC2u8 && lead <= 0xDFu8 {
+        return b1 >= 0x80u8 && b1 <= 0xBFu8
+    }
+    if lead == 0xE0u8 {
+        return b1 >= 0xA0u8 && b1 <= 0xBFu8
+    }
+    if (lead >= 0xE1u8 && lead <= 0xECu8) || (lead >= 0xEEu8 && lead <= 0xEFu8) {
+        return b1 >= 0x80u8 && b1 <= 0xBFu8
+    }
+    if lead == 0xEDu8 {
+        return b1 >= 0x80u8 && b1 <= 0x9Fu8
+    }
+    if lead == 0xF0u8 {
+        return b1 >= 0x90u8 && b1 <= 0xBFu8
+    }
+    if lead >= 0xF1u8 && lead <= 0xF3u8 {
+        return b1 >= 0x80u8 && b1 <= 0xBFu8
+    }
+    if lead == 0xF4u8 {
+        return b1 >= 0x80u8 && b1 <= 0x8Fu8
+    }
+    false
+}
+
+/// Returns `true` iff a trailing Unicode scalar MUST be deferred from immediate SSE emission:
+/// - `U+FFFD` replacement character
+/// - `U+200D` Zero-Width Joiner (ZWJ)
+/// - Unpaired Regional Indicator (`U+1F1E6..=U+1F1FF` with odd parity)
+/// - High surrogate (`U+D800..=U+DBFF`)
+@inline(always)
+pub fn should_defer_trailing_scalar(cp: u32, unpaired_regional_indicator: bool) -> bool {
+    if cp == 0xFFFDu32 || cp == 0x200Du32 {
+        return true
+    }
+    if cp >= 0xD800u32 && cp <= 0xDBFFu32 {
+        return true
+    }
+    if unpaired_regional_indicator && cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32 {
+        return true
+    }
+    false
+}
+
+@inline
+priv fn is_regional_indicator(cp: u32) -> bool {
+    cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32
+}
+
+@inline
+priv fn is_grapheme_extender(cp: u32) -> bool {
+    if cp == 0x200Du32 || cp == 0xFE0Eu32 || cp == 0xFE0Fu32 || cp == 0x20E3u32 {
+        return true
+    }
+    if cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32 {
+        return true
+    }
+    if (cp >= 0x0300u32 && cp <= 0x036Fu32)
+        || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32)
+        || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32)
+        || (cp >= 0x20D0u32 && cp <= 0x20FFu32)
+        || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+        || (cp >= 0xE0020u32 && cp <= 0xE007Fu32)
+    {
+        return true
+    }
+    false
+}
+
+@inline
+priv fn push_scalar_utf8(mut out: str, cp: u32) {
+    let safe_cp = if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        0xFFFDu32
+    } else {
+        cp
+    }
+    std.text.push_scalar(mut out, safe_cp)
+}
+
+@inline
+priv fn flush_held_scalars_to_str(mut held: Vec<u32>, mut out: str) {
+    let i: u64 = 0u64
+    while i < held.len() {
+        push_scalar_utf8(mut out, held[i])
+        i += 1u64
+    }
+    held.clear()
+}
+
+/// O(1)/token incremental streaming ByteLevel detokenizer (`osaurus#3610`):
+/// - Strict RFC-3629 UTF-8 byte range validation (`E0>=A0`, `ED<=9F`, `F0>=90`, `F4<=8F`)
+/// - **1-grapheme holdback** (eliminates the 24-char TTFT stall while keeping emoji/ZWJ/flags intact!)
+/// - Defers trailing `U+FFFD`, ZWJ (`0x200D`), unpaired regional indicators (`0x1F1E6..=0x1F1FF`),
+///   and high surrogates (`0xD800..=0xDBFF`), with clean `flush()` at EOS / token-cap.
+pub struct IncrementalByteLevelState {
+    pub pending_bytes: Vec<u8>,
+    pub held_scalars: Vec<u32>,
+    pub ri_odd: bool,
+    pub invalid_sequences_replaced: u64,
+    pub total_scalars_emitted: u64,
+}
+
+pub fn IncrementalByteLevelState.new() -> IncrementalByteLevelState {
+    IncrementalByteLevelState {
+        pending_bytes: Vec.with_capacity(16),
+        held_scalars: Vec.with_capacity(16),
+        ri_odd: false,
+        invalid_sequences_replaced: 0u64,
+        total_scalars_emitted: 0u64,
+    }
+}
+
+priv fn push_decoded_scalar(mut st: IncrementalByteLevelState, cp: u32, mut out: str) {
+    if st.held_scalars.is_empty() {
+        st.held_scalars.push(cp)
+        st.ri_odd = is_regional_indicator(cp)
+        return
+    }
+
+    let last = st.held_scalars[st.held_scalars.len() - 1u64]
+
+    // Pair high + low surrogate scalars if fed directly via `feed_scalar`.
+    if last >= 0xD800u32 && last <= 0xDBFFu32 && cp >= 0xDC00u32 && cp <= 0xDFFFu32 {
+        let combined = 0x10000u32 + ((last - 0xD800u32) << 10u32) + (cp - 0xDC00u32)
+        st.held_scalars[st.held_scalars.len() - 1u64] = combined
+        st.ri_odd = false
+        return
+    }
+
+    let extends = (last == 0x200Du32)
+        || (last == 0x000Du32 && cp == 0x000Au32)
+        || is_grapheme_extender(cp)
+        || (st.ri_odd && is_regional_indicator(cp))
+
+    if extends {
+        st.held_scalars.push(cp)
+        if is_regional_indicator(cp) {
+            st.ri_odd = !st.ri_odd
+        } else {
+            st.ri_odd = false
+        }
+        return
+    }
+
+    // Complete previous grapheme cluster and emit it immediately; hold ONLY the new 1-grapheme starter!
+    st.total_scalars_emitted += st.held_scalars.len()
+    flush_held_scalars_to_str(mut st.held_scalars, mut out)
+    st.held_scalars.push(cp)
+    st.ri_odd = is_regional_indicator(cp)
+}
+
+priv fn drain_pending_utf8(mut st: IncrementalByteLevelState, eof: bool, mut out: str) {
+    let n = st.pending_bytes.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let b0 = st.pending_bytes[pos]
+        let need = utf8_expected_seq_len(b0)
+        if need == 0u64 {
+            st.invalid_sequences_replaced += 1u64
+            push_decoded_scalar(mut st, 0xFFFDu32, mut out)
+            pos += 1u64
+            continue
+        }
+        if need == 1u64 {
+            push_decoded_scalar(mut st, b0.to_u32(), mut out)
+            pos += 1u64
+            continue
+        }
+
+        // Multi-byte UTF-8 sequence (2, 3, or 4 bytes)
+        if pos + 1u64 >= n {
+            if eof {
+                st.invalid_sequences_replaced += 1u64
+                push_decoded_scalar(mut st, 0xFFFDu32, mut out)
+                pos += 1u64
+                continue
+            }
+            break
+        }
+        let b1 = st.pending_bytes[pos + 1u64]
+        if !utf8_valid_second_byte(b0, b1) {
+            st.invalid_sequences_replaced += 1u64
+            push_decoded_scalar(mut st, 0xFFFDu32, mut out)
+            pos += 1u64
+            continue
+        }
+
+        if need == 2u64 {
+            let cp = ((b0.to_u32() & 0x1Fu32) << 6u32) | (b1.to_u32() & 0x3Fu32)
+            push_decoded_scalar(mut st, cp, mut out)
+            pos += 2u64
+            continue
+        }
+
+        if pos + 2u64 >= n {
+            if eof {
+                st.invalid_sequences_replaced += 1u64
+                push_decoded_scalar(mut st, 0xFFFDu32, mut out)
+                pos += 2u64
+                continue
+            }
+            break
+        }
+        let b2 = st.pending_bytes[pos + 2u64]
+        if (b2 & 0xC0u8) != 0x80u8 {
+            st.invalid_sequences_replaced += 1u64
+            push_decoded_scalar(mut st, 0xFFFDu32, mut out)
+            pos += 2u64
+            continue
+        }
+
+        if need == 3u64 {
+            let cp = ((b0.to_u32() & 0x0Fu32) << 12u32)
+                | ((b1.to_u32() & 0x3Fu32) << 6u32)
+                | (b2.to_u32() & 0x3Fu32)
+            push_decoded_scalar(mut st, cp, mut out)
+            pos += 3u64
+            continue
+        }
+
+        // need == 4
+        if pos + 3u64 >= n {
+            if eof {
+                st.invalid_sequences_replaced += 1u64
+                push_decoded_scalar(mut st, 0xFFFDu32, mut out)
+                pos += 3u64
+                continue
+            }
+            break
+        }
+        let b3 = st.pending_bytes[pos + 3u64]
+        if (b3 & 0xC0u8) != 0x80u8 {
+            st.invalid_sequences_replaced += 1u64
+            push_decoded_scalar(mut st, 0xFFFDu32, mut out)
+            pos += 3u64
+            continue
+        }
+        let cp = ((b0.to_u32() & 0x07u32) << 18u32)
+            | ((b1.to_u32() & 0x3Fu32) << 12u32)
+            | ((b2.to_u32() & 0x3Fu32) << 6u32)
+            | (b3.to_u32() & 0x3Fu32)
+        push_decoded_scalar(mut st, cp, mut out)
+        pos += 4u64
+    }
+
+    if pos > 0u64 {
+        let rem = n - pos
+        let i: u64 = 0u64
+        while i < rem {
+            st.pending_bytes[i] = st.pending_bytes[pos + i]
+            i += 1u64
+        }
+        while st.pending_bytes.len() > rem {
+            let _ = st.pending_bytes.pop() catch { NotFound { .. } => 0u8 }
+        }
+    }
+}
+
+/// True iff the currently held trailing grapheme ends in a deferred scalar (`U+FFFD`, ZWJ,
+/// unpaired regional indicator, or high surrogate) or incomplete pending UTF-8 bytes remain.
+pub fn IncrementalByteLevelState.has_deferred_tail(st: IncrementalByteLevelState) -> bool {
+    if !st.pending_bytes.is_empty() {
+        return true
+    }
+    if st.held_scalars.is_empty() {
+        return false
+    }
+    let last = st.held_scalars[st.held_scalars.len() - 1u64]
+    should_defer_trailing_scalar(last, st.ri_odd)
+}
+
+@inline
+priv fn push_scalar_utf8_bytes(mut out: Vec<u8>, cp: u32) {
+    let safe_cp = if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        0xFFFDu32
+    } else {
+        cp
+    }
+    if safe_cp <= 0x7Fu32 {
+        out.push(safe_cp.to_u8())
+    } else if safe_cp <= 0x7FFu32 {
+        out.push((0xC0u32 | (safe_cp >> 6u32)).to_u8())
+        out.push((0x80u32 | (safe_cp & 0x3Fu32)).to_u8())
+    } else if safe_cp <= 0xFFFFu32 {
+        out.push((0xE0u32 | (safe_cp >> 12u32)).to_u8())
+        out.push((0x80u32 | ((safe_cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (safe_cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (safe_cp >> 18u32)).to_u8())
+        out.push((0x80u32 | ((safe_cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((safe_cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (safe_cp & 0x3Fu32)).to_u8())
+    }
+}
+
+@inline
+priv fn flush_held_scalars_to_bytes(mut held: Vec<u32>, mut out: Vec<u8>) {
+    let i: u64 = 0u64
+    while i < held.len() {
+        push_scalar_utf8_bytes(mut out, held[i])
+        i += 1u64
+    }
+    held.clear()
+}
+
+priv fn push_decoded_scalar_into_bytes(mut st: IncrementalByteLevelState, cp: u32, mut out: Vec<u8>) {
+    if st.held_scalars.is_empty() {
+        st.held_scalars.push(cp)
+        st.ri_odd = is_regional_indicator(cp)
+        return
+    }
+    let last = st.held_scalars[st.held_scalars.len() - 1u64]
+    if last >= 0xD800u32 && last <= 0xDBFFu32 && cp >= 0xDC00u32 && cp <= 0xDFFFu32 {
+        let combined = 0x10000u32 + ((last - 0xD800u32) << 10u32) + (cp - 0xDC00u32)
+        st.held_scalars[st.held_scalars.len() - 1u64] = combined
+        st.ri_odd = false
+        return
+    }
+    let extends = (last == 0x200Du32)
+        || (last == 0x000Du32 && cp == 0x000Au32)
+        || is_grapheme_extender(cp)
+        || (st.ri_odd && is_regional_indicator(cp))
+    if extends {
+        st.held_scalars.push(cp)
+        if is_regional_indicator(cp) {
+            st.ri_odd = !st.ri_odd
+        } else {
+            st.ri_odd = false
+        }
+        return
+    }
+    st.total_scalars_emitted += st.held_scalars.len()
+    flush_held_scalars_to_bytes(mut st.held_scalars, mut out)
+    st.held_scalars.push(cp)
+    st.ri_odd = is_regional_indicator(cp)
+}
+
+priv fn drain_pending_utf8_into_bytes(mut st: IncrementalByteLevelState, eof: bool, mut out: Vec<u8>) {
+    let n = st.pending_bytes.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let b0 = st.pending_bytes[pos]
+        let need = utf8_expected_seq_len(b0)
+        if need == 0u64 {
+            st.invalid_sequences_replaced += 1u64
+            push_decoded_scalar_into_bytes(mut st, 0xFFFDu32, mut out)
+            pos += 1u64
+            continue
+        }
+        if need == 1u64 {
+            push_decoded_scalar_into_bytes(mut st, b0.to_u32(), mut out)
+            pos += 1u64
+            continue
+        }
+        if pos + 1u64 >= n {
+            if eof {
+                st.invalid_sequences_replaced += 1u64
+                push_decoded_scalar_into_bytes(mut st, 0xFFFDu32, mut out)
+                pos += 1u64
+                continue
+            }
+            break
+        }
+        let b1 = st.pending_bytes[pos + 1u64]
+        if !utf8_valid_second_byte(b0, b1) {
+            st.invalid_sequences_replaced += 1u64
+            push_decoded_scalar_into_bytes(mut st, 0xFFFDu32, mut out)
+            pos += 1u64
+            continue
+        }
+        if need == 2u64 {
+            let cp = ((b0.to_u32() & 0x1Fu32) << 6u32) | (b1.to_u32() & 0x3Fu32)
+            push_decoded_scalar_into_bytes(mut st, cp, mut out)
+            pos += 2u64
+            continue
+        }
+        if pos + 2u64 >= n {
+            if eof {
+                st.invalid_sequences_replaced += 1u64
+                push_decoded_scalar_into_bytes(mut st, 0xFFFDu32, mut out)
+                pos += 2u64
+                continue
+            }
+            break
+        }
+        let b2 = st.pending_bytes[pos + 2u64]
+        if (b2 & 0xC0u8) != 0x80u8 {
+            st.invalid_sequences_replaced += 1u64
+            push_decoded_scalar_into_bytes(mut st, 0xFFFDu32, mut out)
+            pos += 2u64
+            continue
+        }
+        if need == 3u64 {
+            let cp = ((b0.to_u32() & 0x0Fu32) << 12u32)
+                | ((b1.to_u32() & 0x3Fu32) << 6u32)
+                | (b2.to_u32() & 0x3Fu32)
+            push_decoded_scalar_into_bytes(mut st, cp, mut out)
+            pos += 3u64
+            continue
+        }
+        if pos + 3u64 >= n {
+            if eof {
+                st.invalid_sequences_replaced += 1u64
+                push_decoded_scalar_into_bytes(mut st, 0xFFFDu32, mut out)
+                pos += 3u64
+                continue
+            }
+            break
+        }
+        let b3 = st.pending_bytes[pos + 3u64]
+        if (b3 & 0xC0u8) != 0x80u8 {
+            st.invalid_sequences_replaced += 1u64
+            push_decoded_scalar_into_bytes(mut st, 0xFFFDu32, mut out)
+            pos += 3u64
+            continue
+        }
+        let cp = ((b0.to_u32() & 0x07u32) << 18u32)
+            | ((b1.to_u32() & 0x3Fu32) << 12u32)
+            | ((b2.to_u32() & 0x3Fu32) << 6u32)
+            | (b3.to_u32() & 0x3Fu32)
+        push_decoded_scalar_into_bytes(mut st, cp, mut out)
+        pos += 4u64
+    }
+    if pos > 0u64 {
+        let rem = n - pos
+        let i: u64 = 0u64
+        while i < rem {
+            st.pending_bytes[i] = st.pending_bytes[pos + i]
+            i += 1u64
+        }
+        while st.pending_bytes.len() > rem {
+            let _ = st.pending_bytes.pop() catch { NotFound { .. } => 0u8 }
+        }
+    }
+}
+
+/// Zero-allocation hot decode-token path (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)` when
+/// `out` has pre-reserved capacity!). Uses `std.simd.u8x16.in_range(v, 0x20, 0x7E)` 16-byte pure
+/// printable-ASCII fast path before falling back to incremental RFC-3629 UTF-8 decoding!
+@inline
+pub fn IncrementalByteLevelState.feed_bytes_into(
+    mut st: IncrementalByteLevelState,
+    raw: [u8],
+    mut out: Vec<u8>,
+) {
+    let n = raw.len()
+    if n == 0u64 {
+        return
+    }
+    // `std.simd.u8x16` pure printable-ASCII (`0x20..=0x7E`) bulk fast path (zero combining/ZWJ/CRLF):
+    if st.pending_bytes.is_empty() && n >= 16u64 {
+        let ascii_end: u64 = 0u64
+        while ascii_end + 16u64 <= n {
+            let v = std.simd.u8x16.load_slice(raw, ascii_end)
+            if !std.simd.boolx16.all(std.simd.u8x16.in_range(v, 0x20u8, 0x7Eu8)) {
+                break
+            }
+            ascii_end += 16u64
+        }
+        if ascii_end >= 16u64 {
+            // Printable ASCII never extends previous non-ZWJ grapheme (and after ZWJ we stay on scalar path)
+            let prev_is_zwj = !st.held_scalars.is_empty()
+                && st.held_scalars[st.held_scalars.len() - 1u64] == 0x200Du32
+            if !prev_is_zwj {
+                if !st.held_scalars.is_empty() {
+                    st.total_scalars_emitted += st.held_scalars.len()
+                    flush_held_scalars_to_bytes(mut st.held_scalars, mut out)
+                }
+                let emit_n = ascii_end - 1u64
+                let j: u64 = 0u64
+                while j < emit_n {
+                    out.push(raw[j])
+                    j += 1u64
+                }
+                st.total_scalars_emitted += emit_n
+                st.held_scalars.push(raw[emit_n].to_u32())
+                st.ri_odd = false
+                if ascii_end == n {
+                    return
+                }
+                let tail_i = ascii_end
+                while tail_i < n {
+                    st.pending_bytes.push(raw[tail_i])
+                    tail_i += 1u64
+                }
+                drain_pending_utf8_into_bytes(mut st, false, mut out)
+                return
+            }
+        }
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        st.pending_bytes.push(raw[i])
+        i += 1u64
+    }
+    drain_pending_utf8_into_bytes(mut st, false, mut out)
+}
+
+/// Zero-allocation flush path appending remaining tail bytes into caller's pre-reserved `out` scratch buffer.
+@inline
+pub fn IncrementalByteLevelState.flush_into(mut st: IncrementalByteLevelState, mut out: Vec<u8>) {
+    drain_pending_utf8_into_bytes(mut st, true, mut out)
+    if !st.held_scalars.is_empty() {
+        st.total_scalars_emitted += st.held_scalars.len()
+        flush_held_scalars_to_bytes(mut st.held_scalars, mut out)
+    }
+    st.ri_odd = false
+}
+
+/// Feed raw UTF-8 byte fragments from a ByteLevel token and return the safely committable UTF-8 delta.
+pub fn IncrementalByteLevelState.feed_bytes(mut st: IncrementalByteLevelState, raw: [u8]) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < raw.len() {
+        st.pending_bytes.push(raw[i])
+        i += 1u64
+    }
+    drain_pending_utf8(mut st, false, mut out)
+    out
+}
+
+/// Feed a single scalar value directly (supports UTF-16 surrogate deferral & pairing verification).
+pub fn IncrementalByteLevelState.feed_scalar(mut st: IncrementalByteLevelState, cp: u32) -> str {
+    let out = ""
+    if !st.pending_bytes.is_empty() {
+        drain_pending_utf8(mut st, true, mut out)
+    }
+    push_decoded_scalar(mut st, cp, mut out)
+    out
+}
+
+/// Feed a `ByteLevelDecodingPiece` (`Bytes` or `Literal`) into the incremental detokenizer.
+pub fn IncrementalByteLevelState.feed_piece(
+    mut st: IncrementalByteLevelState,
+    piece: ByteLevelDecodingPiece,
+) -> str {
+    match piece {
+        .Bytes { raw } => st.feed_bytes(raw),
+        .Literal { text } => {
+            let out = ""
+            if !st.pending_bytes.is_empty() {
+                drain_pending_utf8(mut st, true, mut out)
+            }
+            let off: u64 = 0u64
+            let n = text.len()
+            while off < n {
+                let dec = std.text.decode_char(text, off)
+                let cp: u32 = dec.c
+                push_decoded_scalar(mut st, cp, mut out)
+                off += dec.len
+            }
+            out
+        },
+    }
+}
+
+/// Flush all incomplete trailing bytes (as `U+FFFD`) and any held 1-grapheme tail at EOS / token-cap.
+pub fn IncrementalByteLevelState.flush(mut st: IncrementalByteLevelState) -> str {
+    let out = ""
+    drain_pending_utf8(mut st, true, mut out)
+    if !st.held_scalars.is_empty() {
+        st.total_scalars_emitted += st.held_scalars.len()
+        flush_held_scalars_to_str(mut st.held_scalars, mut out)
+    }
+    st.ri_odd = false
+    out
+}
+
+// ============================================================================
+// Generic BPE / SentencePiece Prefix-Diff Streaming Detokenizer
+// ============================================================================
+
+/// Returns `true` when `token_text` starts at a clean SentencePiece/BPE word boundary where
+/// `clean_up_tokenization_spaces` and cross-token merges cannot rewrite prior emitted text.
+@inline
+pub fn is_decoding_boundary(token_text: str) -> bool {
+    if token_text.is_empty() {
+        return false
+    }
+    // SentencePiece word-start marker `▁` (U+2581 = [0xE2, 0x96, 0x81])
+    if token_text.starts_with("▁") {
+        return true
+    }
+    // ByteLevel space `Ġ` (U+0120) or newline `Ċ` (U+010A)
+    if token_text.starts_with("Ġ") || token_text.starts_with("Ċ") {
+        return true
+    }
+    let b0 = token_text.byte(0u64)
+    b0 == 32u8 || b0 == 10u8 || b0 == 13u8 || b0 == 9u8
+}
+
+/// Compute the byte offset into `s` leaving at least `holdback_chars` UTF-8 Unicode scalars
+/// at the tail (`0` if `s` has `<= holdback_chars` scalars).
+@inline
+pub fn utf8_byte_offset_dropping_trailing_chars(s: str, holdback_chars: u64) -> u64 {
+    if holdback_chars == 0u64 {
+        return s.len()
+    }
+    let raw: [u8] = s
+    let pos = raw.len()
+    let dropped: u64 = 0u64
+    while pos > 0u64 && dropped < holdback_chars {
+        pos -= 1u64
+        // Skip UTF-8 continuation bytes `10xxxxxx`
+        while pos > 0u64 && (raw[pos] & 0xC0u8) == 0x80u8 {
+            pos -= 1u64
+        }
+        dropped += 1u64
+    }
+    if dropped < holdback_chars {
+        return 0u64
+    }
+    pos
+}
+
+/// Generic BPE / SentencePiece / `clean_up_tokenization_spaces=true` streaming detokenizer:
+/// - 24-char trailing holdback (configurable)
+/// - **Shrink guard**: if `new_len < prev_len` (e.g. space cleanup collapses `"foo ."` -> `"foo."`),
+///   updates baseline cleanly and emits `""` instead of underflowing or panicking!
+/// - **`is_decoding_boundary` compaction** into `held_prefix` so active decode window stays `O(1)`
+///   bounded and eliminates `O(N^2)` full-history re-decoding!
+pub struct PrefixDiffStreamingDetokenizer {
+    pub holdback_chars: u64,
+    pub compaction_threshold_tokens: u64,
+    pub active_tokens: Vec<i32>,
+    pub held_prefix: str,
+    pub prev_emitted_window_len: u64,
+    pub boundary_marks: Vec<(u64, u64)>,
+    pub shrink_guards_triggered: u64,
+    pub compactions: u64,
+}
+
+pub fn PrefixDiffStreamingDetokenizer.new() -> PrefixDiffStreamingDetokenizer {
+    PrefixDiffStreamingDetokenizer.with_options(24u64, 64u64)
+}
+
+pub fn PrefixDiffStreamingDetokenizer.with_options(
+    holdback_chars: u64,
+    compaction_threshold_tokens: u64,
+) -> PrefixDiffStreamingDetokenizer {
+    let thresh = if compaction_threshold_tokens < 4u64 { 4u64 } else { compaction_threshold_tokens }
+    PrefixDiffStreamingDetokenizer {
+        holdback_chars: holdback_chars,
+        compaction_threshold_tokens: thresh,
+        active_tokens: Vec.with_capacity(thresh + 16u64),
+        held_prefix: "",
+        prev_emitted_window_len: 0u64,
+        boundary_marks: Vec.with_capacity(32u64),
+        shrink_guards_triggered: 0u64,
+        compactions: 0u64,
+    }
+}
+
+priv fn shift_i32_left(mut v: Vec<i32>, drop_n: u64) {
+    if drop_n == 0u64 {
+        return
+    }
+    if drop_n >= v.len() {
+        v.clear()
+        return
+    }
+    let rem = v.len() - drop_n
+    let i: u64 = 0u64
+    while i < rem {
+        v[i] = v[drop_n + i]
+        i += 1u64
+    }
+    while v.len() > rem {
+        let _ = v.pop() catch { NotFound { .. } => 0i32 }
+    }
+}
+
+/// Record a newly generated token and diff against the caller-supplied `window_decoded` string
+/// (decoded over `detok.active_tokens` after pushing `token_id`).
+pub fn PrefixDiffStreamingDetokenizer.step_with_decoded(
+    mut detok: PrefixDiffStreamingDetokenizer,
+    token_id: i32,
+    token_text: str,
+    window_decoded: str,
+) -> str {
+    let boundary_idx = detok.active_tokens.len()
+    detok.active_tokens.push(token_id)
+
+    let safe_end = utf8_byte_offset_dropping_trailing_chars(window_decoded, detok.holdback_chars)
+
+    // Shrink guard (`new_len < prev_len`): update baseline safely and emit `""` (never underflow!).
+    if window_decoded.len() < detok.prev_emitted_window_len || safe_end < detok.prev_emitted_window_len {
+        detok.shrink_guards_triggered += 1u64
+        detok.prev_emitted_window_len = if safe_end < window_decoded.len() {
+            safe_end
+        } else {
+            window_decoded.len()
+        }
+        return ""
+    }
+
+    let delta = if safe_end > detok.prev_emitted_window_len {
+        let start = window_decoded.floor_char_boundary(detok.prev_emitted_window_len)
+        let end = window_decoded.floor_char_boundary(safe_end)
+        if end > start {
+            detok.prev_emitted_window_len = end
+            window_decoded[start..end].clone()
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+
+    // Record clean decoding boundary candidates so compaction freezes emitted prefix into `held_prefix` in O(1)
+    // even when `token_text.len() < holdback_chars`!
+    if is_decoding_boundary(token_text) && boundary_idx > 0u64 && window_decoded.len() >= token_text.len() {
+        let prefix_at_boundary = window_decoded.floor_char_boundary(window_decoded.len() - token_text.len())
+        if prefix_at_boundary > 0u64 {
+            detok.boundary_marks.push((boundary_idx, prefix_at_boundary))
+        }
+    }
+
+    if detok.active_tokens.len() >= detok.compaction_threshold_tokens && !detok.boundary_marks.is_empty() {
+        // Select the furthest recorded boundary that lies strictly inside the already-emitted safe prefix!
+        let chosen_tok: u64 = 0u64
+        let chosen_byte: u64 = 0u64
+        let bi: u64 = 0u64
+        while bi < detok.boundary_marks.len() {
+            let m = detok.boundary_marks[bi]
+            if m.1 <= detok.prev_emitted_window_len && m.1 <= window_decoded.len() && m.0 > chosen_tok {
+                chosen_tok = m.0
+                chosen_byte = m.1
+            }
+            bi += 1u64
+        }
+        if chosen_tok > 0u64 && chosen_byte > 0u64 {
+            let cut = window_decoded.floor_char_boundary(chosen_byte)
+            if cut > 0u64 {
+                detok.held_prefix.push(window_decoded[0u64..cut])
+                shift_i32_left(mut detok.active_tokens, chosen_tok)
+                detok.prev_emitted_window_len = if detok.prev_emitted_window_len >= cut {
+                    detok.prev_emitted_window_len - cut
+                } else {
+                    0u64
+                }
+                // Rebase remaining post-cut boundary marks to the shifted active window
+                let kept: Vec<(u64, u64)> = []
+                let rj: u64 = 0u64
+                while rj < detok.boundary_marks.len() {
+                    let m = detok.boundary_marks[rj]
+                    if m.0 > chosen_tok && m.1 > cut {
+                        kept.push((m.0 - chosen_tok, m.1 - cut))
+                    }
+                    rj += 1u64
+                }
+                detok.boundary_marks = kept
+                detok.compactions += 1u64
+            }
+        }
+    }
+
+    delta
+}
+
+/// Convenience helper invoking `decode_window(active_tokens)` directly after pushing `token_id`.
+pub fn PrefixDiffStreamingDetokenizer.step_with(
+    mut detok: PrefixDiffStreamingDetokenizer,
+    token_id: i32,
+    token_text: str,
+    decode_window: |[i32]| -> str,
+) -> str {
+    let preview: Vec<i32> = Vec.with_capacity(detok.active_tokens.len() + 1u64)
+    let i: u64 = 0u64
+    while i < detok.active_tokens.len() {
+        preview.push(detok.active_tokens[i])
+        i += 1u64
+    }
+    preview.push(token_id)
+    let decoded = decode_window(preview)
+    detok.step_with_decoded(token_id, token_text, decoded)
+}
+
+/// Flush remaining held-back window text at EOS / token-cap (also shrink-guarded!).
+pub fn PrefixDiffStreamingDetokenizer.flush_with_decoded(
+    mut detok: PrefixDiffStreamingDetokenizer,
+    window_decoded: str,
+) -> str {
+    if window_decoded.len() <= detok.prev_emitted_window_len {
+        if window_decoded.len() < detok.prev_emitted_window_len {
+            detok.shrink_guards_triggered += 1u64
+            detok.prev_emitted_window_len = window_decoded.len()
+        }
+        return ""
+    }
+    let start = window_decoded.floor_char_boundary(detok.prev_emitted_window_len)
+    detok.prev_emitted_window_len = window_decoded.len()
+    window_decoded[start..window_decoded.len()].clone()
+}
+
+pub fn PrefixDiffStreamingDetokenizer.flush_with(
+    mut detok: PrefixDiffStreamingDetokenizer,
+    decode_window: |[i32]| -> str,
+) -> str {
+    let decoded = decode_window(detok.active_tokens)
+    detok.flush_with_decoded(decoded)
+}
+
+// ============================================================================
+// Exact Vocabulary Presence Probe (`osaurus#3907`)
+// ============================================================================
+
+/// Exact vocabulary presence contract (`id != unk_id && id_to_token(id) == token`).
+/// Prevents SentencePiece/BPE tokenizers that map unknown strings to `unk_id` from falsely
+/// reporting that special markers (`<|channel|>`, `<|end|>`, `<|return|>`, etc.) exist!
+pub fn vocab_has_exact_token(
+    token: str,
+    token_to_id: |str| -> Option<i32>,
+    id_to_token: |i32| -> Option<str>,
+    unk_id: Option<i32>,
+) -> bool {
+    let .Some(id) = token_to_id(token) else {
+        return false
+    }
+    if unk_id is .Some(u) {
+        if id == u {
+            return false
+        }
+    }
+    let .Some(rt) = id_to_token(id) else {
+        return false
+    }
+    rt == token
+}
+
+/// Exact lookup returning `.Some(id)` iff `vocab_has_exact_token` holds, else `.None`.
+pub fn vocab_exact_token_id(
+    token: str,
+    token_to_id: |str| -> Option<i32>,
+    id_to_token: |i32| -> Option<str>,
+    unk_id: Option<i32>,
+) -> Option<i32> {
+    let .Some(id) = token_to_id(token) else {
+        return .None
+    }
+    if unk_id is .Some(u) {
+        if id == u {
+            return .None
+        }
+    }
+    let .Some(rt) = id_to_token(id) else {
+        return .None
+    }
+    if rt == token { .Some(id) } else { .None }
+}
+
+// ============================================================================
+// Standalone Post-Tool `StopStringMatcher` & `resolve_stop_sequences`
+// ============================================================================
+
+@inline
+priv fn stop_find_subslice(hay: [u8], needle: [u8], start_at: u64) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0u64 || hay.len() < start_at + nlen {
+        return .None
+    }
+    let first = needle[0]
+    let limit = hay.len() - nlen
+    let i = start_at
+    while i <= limit {
+        if hay[i] == first {
+            let ok = true
+            let j: u64 = 1u64
+            while j < nlen {
+                if hay[i + j] != needle[j] {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@inline
+priv fn stop_longest_suffix_prefix(hay: [u8], needle: [u8]) -> u64 {
+    let nlen = needle.len()
+    let hlen = hay.len()
+    if nlen <= 1u64 || hlen == 0u64 {
+        return 0u64
+    }
+    let max_l = if hlen < (nlen - 1u64) { hlen } else { nlen - 1u64 }
+    let l = max_l
+    while l > 0u64 {
+        let start = hlen - l
+        let ok = true
+        let i: u64 = 0u64
+        while i < l {
+            if hay[start + i] != needle[i] {
+                ok = false
+                break
+            }
+            i += 1u64
+        }
+        if ok {
+            return l
+        }
+        l -= 1u64
+    }
+    0u64
+}
+
+@inline
+priv fn stop_or_first_byte(mask: FirstByteMask256, b: u8) -> FirstByteMask256 {
+    let single = FirstByteMask256.with_single_byte(b)
+    FirstByteMask256 {
+        w0: mask.w0 | single.w0,
+        w1: mask.w1 | single.w1,
+        w2: mask.w2 | single.w2,
+        w3: mask.w3 | single.w3,
+    }
+}
+
+@inline
+priv fn stop_shift_left(mut v: Vec<u8>, drop_count: u64) {
+    if drop_count == 0u64 {
+        return
+    }
+    if drop_count >= v.len() {
+        v.clear()
+        return
+    }
+    let rem = v.len() - drop_count
+    let i: u64 = 0u64
+    while i < rem {
+        v[i] = v[drop_count + i]
+        i += 1u64
+    }
+    while v.len() > rem {
+        let _ = v.pop() catch { NotFound { .. } => 0u8 }
+    }
+}
+
+@inline
+priv fn stop_push_bytes(mut dst: Vec<u8>, src: [u8]) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        dst.push(src[i])
+        i += 1u64
+    }
+}
+
+/// Output delta emitted by `StopStringMatcher.feed` / `flush`.
+@derive(Eq, Show)
+pub struct StopMatchDelta {
+    pub emitted: str,
+    pub stopped: bool,
+    pub matched_stop: str,
+}
+
+/// Standalone post-tool `StopStringMatcher`:
+/// - `stop_first_bytes` zero-alloc O(chunk) fast bypass when no stop prefix is active
+/// - Minimal suffix holdback across all configured stops
+/// - Earliest-position match selection across multiple overlapping stops
+/// - Explicit `flush()` on `max_tokens` token-cap termination (`osaurus#3511`) so held prefixes are never lost!
+pub struct StopStringMatcher {
+    pub stops: Vec<str>,
+    pub stop_bytes: Vec<Vec<u8>>,
+    pub stop_first_bytes: FirstByteMask256,
+    pub stop_nibble_lut: NibbleStopLut,
+    pub holdback: Vec<u8>,
+    pub stopped: bool,
+    pub matched_stop: str,
+}
+
+pub fn StopStringMatcher.new(stops: [str]) -> StopStringMatcher {
+    let s_list: Vec<str> = []
+    let b_list: Vec<Vec<u8>> = []
+    let mask = FirstByteMask256.none()
+    let lut = NibbleStopLut.empty()
+    for s in stops {
+        if !s.is_empty() && !s_list.contains(s) {
+            let sb = std.bytes.of_str(s)
+            mask = stop_or_first_byte(mask, sb[0])
+            lut.add_byte(sb[0])
+            s_list.push(s.clone())
+            b_list.push(sb)
+        }
+    }
+    StopStringMatcher {
+        stops: s_list,
+        stop_bytes: b_list,
+        stop_first_bytes: mask,
+        stop_nibble_lut: lut,
+        holdback: Vec.with_capacity(128),
+        stopped: false,
+        matched_stop: "",
+    }
+}
+
+/// Zero-allocation byte-buffer feed path (`@budget(max_heap_allocs: 0)` when `out` has capacity
+/// and no stop string matches!). Uses 16 B/cycle ARM64 NEON `std.bytes.find_stop_nibble` bypass!
+pub fn StopStringMatcher.feed_bytes_into(
+    mut m: StopStringMatcher,
+    chunk: [u8],
+    mut out: Vec<u8>,
+) -> bool {
+    if m.stopped || chunk.is_empty() {
+        return m.stopped
+    }
+    if m.stop_bytes.is_empty() {
+        stop_push_bytes(mut out, chunk)
+        return false
+    }
+
+    // 16 B/cycle NEON `find_stop_nibble` fast bypass: empty holdback + clean UTF-8 + zero stop trigger bytes!
+    if m.holdback.is_empty() && valid_utf8_prefix_len(chunk) == chunk.len() {
+        let hit = false
+        let pos: u64 = 0u64
+        let clen = chunk.len()
+        while pos < clen {
+            pos = m.stop_nibble_lut.find_first(chunk, pos, clen)
+            if pos >= clen {
+                break
+            }
+            if m.stop_first_bytes.allows_byte(chunk[pos]) {
+                hit = true
+                break
+            }
+            pos += 1u64
+        }
+        if !hit {
+            stop_push_bytes(mut out, chunk)
+            return false
+        }
+    }
+
+    stop_push_bytes(mut m.holdback, chunk)
+
+    // Find earliest start position across all stop sequences (tie-break by earlier stop index).
+    let best_pos = std.u64.MAX
+    let best_idx: u64 = 0u64
+    let found = false
+    let si: u64 = 0u64
+    while si < m.stop_bytes.len() {
+        if stop_find_subslice(m.holdback, m.stop_bytes[si], 0u64) is .Some(pos) {
+            if !found || pos < best_pos {
+                best_pos = pos
+                best_idx = si
+                found = true
+            }
+        }
+        si += 1u64
+    }
+
+    if found {
+        if best_pos > 0u64 {
+            let safe = valid_utf8_prefix_len(m.holdback[0u64..best_pos])
+            stop_push_bytes(mut out, m.holdback[0u64..safe])
+        }
+        m.stopped = true
+        m.matched_stop = m.stops[best_idx].clone()
+        m.holdback.clear()
+        return true
+    }
+
+    // Minimal suffix holdback across all configured stops.
+    let max_hb: u64 = 0u64
+    let k: u64 = 0u64
+    while k < m.stop_bytes.len() {
+        let l = stop_longest_suffix_prefix(m.holdback, m.stop_bytes[k])
+        if l > max_hb {
+            max_hb = l
+        }
+        k += 1u64
+    }
+
+    let safe_raw = m.holdback.len() - max_hb
+    let safe_utf8 = valid_utf8_prefix_len(m.holdback[0u64..safe_raw])
+    if safe_utf8 > 0u64 {
+        stop_push_bytes(mut out, m.holdback[0u64..safe_utf8])
+        stop_shift_left(mut m.holdback, safe_utf8)
+    }
+    false
+}
+
+/// Feed a UTF-8 text delta into `StopStringMatcher`.
+pub fn StopStringMatcher.feed(mut m: StopStringMatcher, chunk: str) -> StopMatchDelta {
+    let out: Vec<u8> = []
+    let raw: [u8] = chunk
+    let _ = m.feed_bytes_into(raw, mut out)
+    let text = if out.is_empty() {
+        ""
+    } else {
+        std.text.from_utf8_lossy(out)
+    }
+    StopMatchDelta {
+        emitted: text,
+        stopped: m.stopped,
+        matched_stop: m.matched_stop.clone(),
+    }
+}
+
+/// Explicit flush on EOS or `max_tokens` token-cap termination (`osaurus#3511`):
+/// releases all non-matched held-back prefix bytes cleanly!
+pub fn StopStringMatcher.flush(mut m: StopStringMatcher) -> StopMatchDelta {
+    if m.stopped || m.holdback.is_empty() {
+        return StopMatchDelta {
+            emitted: "",
+            stopped: m.stopped,
+            matched_stop: m.matched_stop.clone(),
+        }
+    }
+    let text = std.text.from_utf8_lossy(m.holdback)
+    m.holdback.clear()
+    StopMatchDelta {
+        emitted: text,
+        stopped: false,
+        matched_stop: "",
+    }
+}
+
+/// Resolved EOS token IDs and stop strings computed by `resolve_stop_sequences`.
+@derive(Eq, Show)
+pub struct ResolvedStopConfig {
+    pub eos_token_ids: Vec<i32>,
+    pub stop_strings: Vec<str>,
+    pub suppressed_harmony_end: bool,
+    pub added_dsv4_partial_fallbacks: bool,
+}
+
+/// Resolve effective EOS token IDs and stop strings with:
+/// 1. **Harmony `<|end|>` EOS suppression**: suppresses `<|end|>` ONLY when vocab has ALL of
+///    `<|channel|>`, `<|message|>`, and `<|return|>` AND `declared_eos_ids` is non-empty and
+///    explicitly omits `<|end|>`!
+/// 2. **Under-declared EOS merge**: merges standard chat EOS tokens verified via exact vocab probe.
+/// 3. **DSV4 partial EOS text fallback**: appends `<｜end▁of▁sentence｜>`, `<｜end▁of▁sentence>`,
+///    and `<｜end▁of▁sent` when DeepSeek / DSV4 markers are present.
+pub fn resolve_stop_sequences(
+    user_stops: [str],
+    declared_eos_ids: [i32],
+    exact_vocab_id: |str| -> Option<i32>,
+    arch: str,
+    model_id: str,
+) -> ResolvedStopConfig {
+    let eos_ids: Vec<i32> = []
+    for eid in declared_eos_ids {
+        if !eos_ids.contains(eid) {
+            eos_ids.push(eid)
+        }
+    }
+
+    let stops: Vec<str> = []
+    for us in user_stops {
+        if !us.is_empty() && !stops.contains(us) {
+            stops.push(us.clone())
+        }
+    }
+
+    // 1. Check Harmony `<|end|>` suppression condition strictly!
+    let has_channel = exact_vocab_id("<|channel|>").is_some()
+    let has_message = exact_vocab_id("<|message|>").is_some()
+    let has_return = exact_vocab_id("<|return|>").is_some()
+    let end_id_opt = exact_vocab_id("<|end|>")
+    let declared_omits_end = match end_id_opt {
+        .Some(eid) => !eos_ids.contains(eid),
+        .None => true,
+    }
+    let suppress_harmony_end = has_channel
+        && has_message
+        && has_return
+        && !declared_eos_ids.is_empty()
+        && declared_omits_end
+
+    // 2. Under-declared EOS merge across canonical special turn terminators.
+    let standard_eos = [
+        "<|im_end|>",
+        "<|eot_id|>",
+        "<|endoftext|>",
+        "<|return|>",
+        "<|end|>",
+        "<end_of_turn>",
+        "<turn|>",
+        "</s>",
+        "<｜end▁of▁sentence｜>",
+        "<|eom_id|>",
+        "<|end_message|>",
+    ]
+    for tok in standard_eos {
+        if tok == "<|end|>" && suppress_harmony_end {
+            continue
+        }
+        if exact_vocab_id(tok) is .Some(tid) {
+            if !eos_ids.contains(tid) {
+                eos_ids.push(tid)
+            }
+            if !stops.contains(tok) {
+                stops.push(tok.clone())
+            }
+        }
+    }
+
+    // 3. DSV4 partial EOS text fallback.
+    let a = std.text.ascii_lower_str(arch)
+    let m = std.text.ascii_lower_str(model_id)
+    let is_dsv = a.contains("deepseek")
+        || m.contains("deepseek")
+        || m.contains("dsv4")
+        || exact_vocab_id("<｜end▁of▁sentence｜>").is_some()
+    let added_dsv4 = false
+    if is_dsv {
+        let partials = [
+            "<｜end▁of▁sentence｜>",
+            "<｜end▁of▁sentence>",
+            "<｜end▁of▁sent",
+        ]
+        for p in partials {
+            if !stops.contains(p) {
+                stops.push(p.clone())
+            }
+        }
+        added_dsv4 = true
+    }
+
+    ResolvedStopConfig {
+        eos_token_ids: eos_ids,
+        stop_strings: stops,
+        suppressed_harmony_end: suppress_harmony_end,
+        added_dsv4_partial_fallbacks: added_dsv4,
+    }
+}
+
+// ============================================================================
+// Fail-Closed `IncrementalBPEPrefixCache` (`osaurus#3610`)
+// ============================================================================
+
+pub const MAX_BPE_PREFIX_CACHE_ENTRIES: u64 = 8u64
+
+@derive(Eq, Show)
+pub struct BpePrefixCacheEntry {
+    pub prefix_text: str,
+    pub delimiter: str,
+    pub tokens: Vec<i32>,
+    pub byte_len: u64,
+    pub last_touch: u64,
+}
+
+/// Result of a verified incremental BPE prefix cache probe.
+@derive(Eq, Show)
+pub struct BpePrefixCacheHit {
+    pub prefix_tokens: Vec<i32>,
+    pub suffix_text: str,
+    pub matched_bytes: u64,
+}
+
+/// Fail-closed incremental BPE tokenization prefix cache (`max 8 entries`, bounded byte cap):
+/// - Verifies delimiter anchor self-consistency (`prefix_text.ends_with(delimiter)`)
+/// - Verifies exact 1:1 byte-count anchor parity (`decode(tokens).len() == prefix_text.len()`)
+/// - Verifies boundary non-merge (`reencode_boundary(anchor_tail + suffix_head)` splits identically!)
+/// Any check failure fails closed (rejects cache insert/hit and forces clean full tokenization).
+pub struct IncrementalBPEPrefixCache {
+    pub entries: Vec<BpePrefixCacheEntry>,
+    pub max_entries: u64,
+    pub max_total_bytes: u64,
+    pub total_bytes: u64,
+    pub tick: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub fail_closed_rejections: u64,
+}
+
+pub fn IncrementalBPEPrefixCache.new(max_total_bytes: u64) -> IncrementalBPEPrefixCache {
+    let cap = if max_total_bytes < 256u64 { 256u64 } else { max_total_bytes }
+    IncrementalBPEPrefixCache {
+        entries: Vec.with_capacity(MAX_BPE_PREFIX_CACHE_ENTRIES),
+        max_entries: MAX_BPE_PREFIX_CACHE_ENTRIES,
+        max_total_bytes: cap,
+        total_bytes: 0u64,
+        tick: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+        fail_closed_rejections: 0u64,
+    }
+}
+
+priv fn evict_lru_bpe_entry(mut cache: IncrementalBPEPrefixCache) -> bool {
+    if cache.entries.is_empty() {
+        return false
+    }
+    let victim: u64 = 0u64
+    let oldest = cache.entries[0].last_touch
+    let i: u64 = 1u64
+    while i < cache.entries.len() {
+        if cache.entries[i].last_touch < oldest {
+            oldest = cache.entries[i].last_touch
+            victim = i
+        }
+        i += 1u64
+    }
+    let freed = cache.entries[victim].byte_len
+    cache.total_bytes = if cache.total_bytes >= freed { cache.total_bytes - freed } else { 0u64 }
+    let last = cache.entries.len() - 1u64
+    if victim < last {
+        cache.entries[victim] = cache.entries[last].clone()
+    }
+    let _ = cache.entries.pop() catch {
+        NotFound { .. } => BpePrefixCacheEntry {
+            prefix_text: "",
+            delimiter: "",
+            tokens: [],
+            byte_len: 0u64,
+            last_touch: 0u64,
+        }
+    }
+    true
+}
+
+/// Insert a prefix entry ONLY after fail-closed delimiter self-verification and 1:1 byte-count
+/// anchor parity (`decode_tokens(tokens).len() == prefix_text.len()` and `decoded == prefix_text`).
+pub fn IncrementalBPEPrefixCache.insert_verified(
+    mut cache: IncrementalBPEPrefixCache,
+    prefix_text: str,
+    delimiter: str,
+    tokens: [i32],
+    decode_tokens: |[i32]| -> str,
+) -> bool {
+    let plen = prefix_text.len()
+    if plen == 0u64 || tokens.is_empty() || plen > cache.max_total_bytes {
+        cache.fail_closed_rejections += 1u64
+        return false
+    }
+    // Delimiter self-verification: non-empty delimiter must strictly terminate `prefix_text`.
+    if !delimiter.is_empty() && !prefix_text.ends_with(delimiter) {
+        cache.fail_closed_rejections += 1u64
+        return false
+    }
+    // 1:1 byte-count anchor parity check (fail-closed!).
+    let decoded = decode_tokens(tokens)
+    if decoded.len() != plen || decoded != prefix_text {
+        cache.fail_closed_rejections += 1u64
+        return false
+    }
+
+    // Update existing entry if identical `prefix_text` already cached.
+    let i: u64 = 0u64
+    while i < cache.entries.len() {
+        if cache.entries[i].prefix_text == prefix_text {
+            cache.tick += 1u64
+            cache.entries[i].delimiter = delimiter.clone()
+            cache.entries[i].tokens = tokens.to_vec()
+            cache.entries[i].last_touch = cache.tick
+            return true
+        }
+        i += 1u64
+    }
+
+    while cache.entries.len() >= cache.max_entries
+        || (cache.total_bytes + plen > cache.max_total_bytes && !cache.entries.is_empty())
+    {
+        if !evict_lru_bpe_entry(mut cache) {
+            break
+        }
+    }
+
+    if cache.total_bytes + plen > cache.max_total_bytes {
+        cache.fail_closed_rejections += 1u64
+        return false
+    }
+
+    cache.tick += 1u64
+    cache.entries.push(BpePrefixCacheEntry {
+        prefix_text: prefix_text.clone(),
+        delimiter: delimiter.clone(),
+        tokens: tokens.to_vec(),
+        byte_len: plen,
+        last_touch: cache.tick,
+    })
+    cache.total_bytes += plen
+    true
+}
+
+/// Probe for the longest cached prefix of `full_text`, failing closed if the delimiter boundary
+/// would merge with the suffix under `tokenize_str`!
+pub fn IncrementalBPEPrefixCache.lookup_verified(
+    mut cache: IncrementalBPEPrefixCache,
+    full_text: str,
+    tokenize_str: |str| -> Vec<i32>,
+) -> Option<BpePrefixCacheHit> {
+    let best_idx = std.u64.MAX
+    let best_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cache.entries.len() {
+        let p = cache.entries[i].prefix_text
+        if full_text.starts_with(p) && p.len() > best_len {
+            best_idx = i
+            best_len = p.len()
+        }
+        i += 1u64
+    }
+
+    if best_idx == std.u64.MAX {
+        cache.misses += 1u64
+        return .None
+    }
+
+    let entry = cache.entries[best_idx].clone()
+    let suffix = full_text[entry.byte_len..full_text.len()].clone()
+
+    // Fail-closed delimiter boundary self-verification:
+    // Re-tokenize `delimiter + suffix_head` and verify it begins cleanly with `tokenize(delimiter)`!
+    if !entry.delimiter.is_empty() && !suffix.is_empty() {
+        let delim_toks = tokenize_str(entry.delimiter)
+        let probe_len = if suffix.len() < 16u64 { suffix.len() } else { suffix.floor_char_boundary(16u64) }
+        let boundary_probe = entry.delimiter.clone()
+        boundary_probe.push(suffix[0u64..probe_len])
+        let combined_toks = tokenize_str(boundary_probe)
+        if delim_toks.is_empty() || combined_toks.len() < delim_toks.len() {
+            cache.fail_closed_rejections += 1u64
+            cache.misses += 1u64
+            return .None
+        }
+        let k: u64 = 0u64
+        while k < delim_toks.len() {
+            if combined_toks[k] != delim_toks[k] {
+                cache.fail_closed_rejections += 1u64
+                cache.misses += 1u64
+                return .None
+            }
+            k += 1u64
+        }
+    }
+
+    cache.tick += 1u64
+    cache.entries[best_idx].last_touch = cache.tick
+    cache.hits += 1u64
+    .Some(BpePrefixCacheHit {
+        prefix_tokens: entry.tokens,
+        suffix_text: suffix,
+        matched_bytes: entry.byte_len,
+    })
+}

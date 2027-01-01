@@ -1,0 +1,376 @@
+namespace bloodengine.runtime
+
+/// Multimodal input span modality (`Image2D`, `Audio16k`, `Video3D`).
+@derive(Copy, Eq, Show)
+pub enum MediaModality {
+    Image2D,
+    Audio16k,
+    Video3D,
+}
+
+/// Vision/audio normalization profile tag preventing cross-profile embedding collisions!
+@derive(Copy, Eq, Show)
+pub enum MediaNormProfile {
+    Gemma4RgbWhiteMatte,
+    QwenVl,
+    NaViT,
+    Mel128,
+}
+
+pub const MEDIA_SPAN_NONE: u32 = 4294967295u32
+pub const MEDIA_HASH_BUCKETS: u32 = 256u32
+
+/// Exact 64-byte Apple Silicon cache-line `@derive(std.SoA)` multimodal embedding span row
+/// (`2 rows / 128 B line`) for sub-microsecond chronological alternating VL/audio cache lookup!
+@derive(Copy, Eq, Show, std.SoA)
+pub struct MediaSpanRow {
+    pub content_hash_lo: u64,
+    pub content_hash_hi: u64,
+    pub embed_arena_offset: u64,
+    pub embed_bytes: u64,
+    pub last_touch_tick: u64,
+    pub span_start_tok: u32,
+    pub span_len_tok: u32,
+    pub next_hash: u32,
+    pub prev_lru: u32,
+    pub next_lru: u32,
+    pub modality: u8,
+    pub norm_profile: u8,
+    pub flags: u8,
+    pub alive: bool,
+}
+
+/// Input span descriptor for chronological alternating VL/audio deduplication.
+@derive(Copy, Eq, Show)
+pub struct MediaSpanRequest {
+    pub content_hash_lo: u64,
+    pub content_hash_hi: u64,
+    pub span_start_tok: u32,
+    pub span_len_tok: u32,
+    pub modality: MediaModality,
+    pub norm_profile: MediaNormProfile,
+    pub embed_bytes: u64,
+}
+
+/// Dedup decision per chronological media item (`hit == true` skips vision/audio tower forward pass!).
+@derive(Copy, Eq, Show)
+pub struct MediaDedupHit {
+    pub slot_idx: u32,
+    pub hit: bool,
+    pub embed_arena_offset: u64,
+    pub span_start_tok: u32,
+    pub span_len_tok: u32,
+}
+
+@inline(always)
+pub fn media_modality_code(m: MediaModality) -> u8 {
+    match m {
+        .Image2D => 0u8,
+        .Audio16k => 1u8,
+        .Video3D => 2u8,
+    }
+}
+
+@inline(always)
+pub fn media_norm_code(p: MediaNormProfile) -> u8 {
+    match p {
+        .Gemma4RgbWhiteMatte => 0u8,
+        .QwenVl => 1u8,
+        .NaViT => 2u8,
+        .Mel128 => 3u8,
+    }
+}
+
+/// Deterministic 128-bit content hash (`@overflow(wrap)` SplitMix64 + FNV-1a) for media payloads.
+@inline
+@overflow(wrap)
+pub fn compute_media_digest_128(bytes: [u8], profile: MediaNormProfile) -> (u64, u64) {
+    let p_tag = media_norm_code(profile).to_u64() * 0x9e3779b97f4a7c15u64
+    let h1: u64 = 14695981039346656037u64 ^ p_tag
+    let h2: u64 = 0x517cc1b727220a95u64 ^ (bytes.len() * 0xbf58476d1ce4e5b9u64)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i].to_u64()
+        h1 = (h1 ^ b) * 1099511628211u64
+        h2 = ((h2 ^ (b + i)) * 0x94d049bb133111ebu64) ^ (h2 >> 29)
+        i += 1u64
+    }
+    let lo = (h1 ^ (h1 >> 30)) * 0xbf58476d1ce4e5b9u64
+    let hi = (h2 ^ (h2 >> 27)) * 0x94d049bb133111ebu64
+    (lo ^ (lo >> 31), hi ^ (hi >> 31))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn media_bucket(lo: u64, hi: u64, modality: u8, norm: u8) -> u64 {
+    let x = lo ^ (hi * 0x9e3779b97f4a7c15u64) ^ ((modality.to_u64() << 8) | norm.to_u64())
+    ((x ^ (x >> 27)) & 255u64)
+}
+
+/// Zero-allocation O(1) `ItemEmbedCache` backed by 64 B `@derive(std.SoA)` `MediaSpanRow.SoA`
+/// for chronological alternating VL/audio embedding reuse with exact byte-budget LRU accounting!
+pub struct ItemEmbedCache {
+    pub rows: MediaSpanRow.SoA,
+    pub hash_heads: Vec<u32>,
+    pub lru_head: u32,
+    pub lru_tail: u32,
+    pub free_head: u32,
+    pub budget_bytes: u64,
+    pub used_bytes: u64,
+    pub next_arena_offset: u64,
+    pub tick: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+pub fn ItemEmbedCache.new(max_items: u32, budget_bytes: u64) -> ItemEmbedCache {
+    let cap = if max_items == 0u32 { 64u32 } else { max_items }
+    let rows = MediaSpanRow.SoA.new()
+    let i: u32 = 0u32
+    while i < cap {
+        let nxt = if i + 1u32 < cap { i + 1u32 } else { MEDIA_SPAN_NONE }
+        rows.push(MediaSpanRow {
+            content_hash_lo: 0u64,
+            content_hash_hi: 0u64,
+            embed_arena_offset: 0u64,
+            embed_bytes: 0u64,
+            last_touch_tick: 0u64,
+            span_start_tok: 0u32,
+            span_len_tok: 0u32,
+            next_hash: MEDIA_SPAN_NONE,
+            prev_lru: MEDIA_SPAN_NONE,
+            next_lru: nxt,
+            modality: 0u8,
+            norm_profile: 0u8,
+            flags: 0u8,
+            alive: false,
+        })
+        i += 1u32
+    }
+    ItemEmbedCache {
+        rows: rows,
+        hash_heads: Vec.filled(MEDIA_HASH_BUCKETS.to_u64(), MEDIA_SPAN_NONE),
+        lru_head: MEDIA_SPAN_NONE,
+        lru_tail: MEDIA_SPAN_NONE,
+        free_head: 0u32,
+        budget_bytes: if budget_bytes < 4096u64 { 4096u64 } else { budget_bytes },
+        used_bytes: 0u64,
+        next_arena_offset: 0u64,
+        tick: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+        evictions: 0u64,
+    }
+}
+
+@inline
+priv fn media_unlink_lru(mut cache: ItemEmbedCache, idx: u32) {
+    let u = idx.to_u64()
+    let p = cache.rows.prev_lru[u]
+    let n = cache.rows.next_lru[u]
+    if p != MEDIA_SPAN_NONE {
+        cache.rows.next_lru[p.to_u64()] = n
+    } else if cache.lru_head == idx {
+        cache.lru_head = n
+    }
+    if n != MEDIA_SPAN_NONE {
+        cache.rows.prev_lru[n.to_u64()] = p
+    } else if cache.lru_tail == idx {
+        cache.lru_tail = p
+    }
+    cache.rows.prev_lru[u] = MEDIA_SPAN_NONE
+    cache.rows.next_lru[u] = MEDIA_SPAN_NONE
+}
+
+@inline
+priv fn media_push_lru_head(mut cache: ItemEmbedCache, idx: u32) {
+    let u = idx.to_u64()
+    let old = cache.lru_head
+    cache.rows.prev_lru[u] = MEDIA_SPAN_NONE
+    cache.rows.next_lru[u] = old
+    if old != MEDIA_SPAN_NONE {
+        cache.rows.prev_lru[old.to_u64()] = idx
+    } else {
+        cache.lru_tail = idx
+    }
+    cache.lru_head = idx
+}
+
+@inline
+priv fn media_unlink_hash(mut cache: ItemEmbedCache, idx: u32) {
+    let u = idx.to_u64()
+    let b = media_bucket(
+        cache.rows.content_hash_lo[u],
+        cache.rows.content_hash_hi[u],
+        cache.rows.modality[u],
+        cache.rows.norm_profile[u],
+    )
+    let cur = cache.hash_heads[b]
+    let prev = MEDIA_SPAN_NONE
+    while cur != MEDIA_SPAN_NONE {
+        let cu = cur.to_u64()
+        let nxt = cache.rows.next_hash[cu]
+        if cur == idx {
+            if prev == MEDIA_SPAN_NONE {
+                cache.hash_heads[b] = nxt
+            } else {
+                cache.rows.next_hash[prev.to_u64()] = nxt
+            }
+            cache.rows.next_hash[cu] = MEDIA_SPAN_NONE
+            return
+        }
+        prev = cur
+        cur = nxt
+    }
+}
+
+@inline
+priv fn media_evict_tail(mut cache: ItemEmbedCache, keep_slot: bool) -> u32 {
+    let v = cache.lru_tail
+    if v == MEDIA_SPAN_NONE {
+        return MEDIA_SPAN_NONE
+    }
+    let vu = v.to_u64()
+    media_unlink_lru(mut cache, v)
+    media_unlink_hash(mut cache, v)
+    let eb = cache.rows.embed_bytes[vu]
+    cache.used_bytes = if cache.used_bytes >= eb { cache.used_bytes - eb } else { 0u64 }
+    cache.rows.alive[vu] = false
+    cache.rows.embed_bytes[vu] = 0u64
+    cache.evictions += 1u64
+    if keep_slot {
+        return v
+    }
+    cache.rows.next_lru[vu] = cache.free_head
+    cache.free_head = v
+    v
+}
+
+/// Lookup or insert a single media span in O(1) (`0` heap allocs!).
+/// Matches strictly on `(content_hash_lo, content_hash_hi, modality, norm_profile)` so cross-profile
+/// embeddings (e.g. Gemma4 RGB white-matte vs QwenVL) NEVER collide!
+@inline
+pub fn ItemEmbedCache.lookup_or_insert(
+    mut cache: ItemEmbedCache,
+    req: MediaSpanRequest,
+) -> MediaDedupHit {
+    let mc = media_modality_code(req.modality)
+    let nc = media_norm_code(req.norm_profile)
+    let b = media_bucket(req.content_hash_lo, req.content_hash_hi, mc, nc)
+    let cur = cache.hash_heads[b]
+    while cur != MEDIA_SPAN_NONE {
+        let cu = cur.to_u64()
+        if cache.rows.alive[cu]
+            && cache.rows.content_hash_lo[cu] == req.content_hash_lo
+            && cache.rows.content_hash_hi[cu] == req.content_hash_hi
+            && cache.rows.modality[cu] == mc
+            && cache.rows.norm_profile[cu] == nc
+        {
+            cache.tick += 1u64
+            cache.hits += 1u64
+            cache.rows.last_touch_tick[cu] = cache.tick
+            if cache.lru_head != cur {
+                media_unlink_lru(mut cache, cur)
+                media_push_lru_head(mut cache, cur)
+            }
+            return MediaDedupHit {
+                slot_idx: cur,
+                hit: true,
+                embed_arena_offset: cache.rows.embed_arena_offset[cu],
+                span_start_tok: req.span_start_tok,
+                span_len_tok: req.span_len_tok,
+            }
+        }
+        cur = cache.rows.next_hash[cu]
+    }
+
+    cache.misses += 1u64
+    if req.embed_bytes > cache.budget_bytes {
+        return MediaDedupHit {
+            slot_idx: MEDIA_SPAN_NONE,
+            hit: false,
+            embed_arena_offset: 0u64,
+            span_start_tok: req.span_start_tok,
+            span_len_tok: req.span_len_tok,
+        }
+    }
+
+    let slot = MEDIA_SPAN_NONE
+    while cache.used_bytes + req.embed_bytes > cache.budget_bytes {
+        let keep = slot == MEDIA_SPAN_NONE
+        let ev = media_evict_tail(mut cache, keep)
+        if ev == MEDIA_SPAN_NONE {
+            break
+        }
+        if keep {
+            slot = ev
+        }
+    }
+    if slot == MEDIA_SPAN_NONE {
+        if cache.free_head != MEDIA_SPAN_NONE {
+            slot = cache.free_head
+            cache.free_head = cache.rows.next_lru[slot.to_u64()]
+        } else {
+            slot = media_evict_tail(mut cache, true)
+        }
+    }
+    if slot == MEDIA_SPAN_NONE {
+        return MediaDedupHit {
+            slot_idx: MEDIA_SPAN_NONE,
+            hit: false,
+            embed_arena_offset: 0u64,
+            span_start_tok: req.span_start_tok,
+            span_len_tok: req.span_len_tok,
+        }
+    }
+
+    cache.tick += 1u64
+    let su = slot.to_u64()
+    let arena_off = cache.next_arena_offset
+    cache.next_arena_offset += req.embed_bytes
+    cache.rows.content_hash_lo[su] = req.content_hash_lo
+    cache.rows.content_hash_hi[su] = req.content_hash_hi
+    cache.rows.embed_arena_offset[su] = arena_off
+    cache.rows.embed_bytes[su] = req.embed_bytes
+    cache.rows.last_touch_tick[su] = cache.tick
+    cache.rows.span_start_tok[su] = req.span_start_tok
+    cache.rows.span_len_tok[su] = req.span_len_tok
+    cache.rows.modality[su] = mc
+    cache.rows.norm_profile[su] = nc
+    cache.rows.flags[su] = 0u8
+    cache.rows.alive[su] = true
+    cache.rows.next_hash[su] = cache.hash_heads[b]
+    cache.hash_heads[b] = slot
+    media_push_lru_head(mut cache, slot)
+    cache.used_bytes += req.embed_bytes
+
+    MediaDedupHit {
+        slot_idx: slot,
+        hit: false,
+        embed_arena_offset: arena_off,
+        span_start_tok: req.span_start_tok,
+        span_len_tok: req.span_len_tok,
+    }
+}
+
+/// Zero-allocation chronological alternating VL/audio span deduplicator writing decisions into `out_hits`.
+@inline
+pub fn ItemEmbedCache.dedup_chronological_into(
+    mut cache: ItemEmbedCache,
+    spans: [MediaSpanRequest],
+    mut out_hits: [MediaDedupHit],
+) -> u32 {
+    let limit = if spans.len() < out_hits.len() { spans.len() } else { out_hits.len() }
+    let cache_hits: u32 = 0u32
+    let i: u64 = 0u64
+    while i < limit {
+        let res = cache.lookup_or_insert(spans[i])
+        out_hits[i] = res
+        if res.hit {
+            cache_hits += 1u32
+        }
+        i += 1u64
+    }
+    cache_hits
+}

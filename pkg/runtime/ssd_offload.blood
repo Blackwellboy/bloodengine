@@ -53,20 +53,59 @@ pub fn LookaheadOffloadPolicy.extreme_default() -> LookaheadOffloadPolicy {
 pub enum ExpertTier {
     /// Resident in GPU VRAM / Metal GPU hot set (zero host sync via `gpu_resolve`).
     GpuHot,
-    /// Resident in pinned Host RAM tier (fast PCIe/C2C/UMA DMA promotion).
+    /// Resident in pinned Host RAM tier (fast PCIe/C2C/UMA DMA promotion; `0` budget on Apple Silicon UMA!).
     HostRam,
     /// Resident on NVMe SSD (`io_uring O_DIRECT` on Linux, `pread F_NOCACHE` on macOS).
     SsdCold,
 }
 
-/// Sentinel index for empty intrusive LRU / direct-map links (`u32::MAX`).
+/// Universal 15-codec quant format IDs supported by `ExpertSlotRow` & `LookaheadSlotRow`.
+pub const CODEC_AFFINE: u8 = 0u8
+pub const CODEC_JANGH: u8 = 1u8
+pub const CODEC_JANGT: u8 = 2u8
+pub const CODEC_JANGHT: u8 = 3u8
+pub const CODEC_EXL3: u8 = 4u8
+pub const CODEC_GGUF_Q4K: u8 = 5u8
+pub const CODEC_GGUF_Q6K: u8 = 6u8
+pub const CODEC_GGUF_Q8: u8 = 7u8
+pub const CODEC_GGUF_IQ: u8 = 8u8
+pub const CODEC_NVFP4: u8 = 9u8
+pub const CODEC_MXFP4: u8 = 10u8
+pub const CODEC_MXFP8: u8 = 11u8
+pub const CODEC_FP8: u8 = 12u8
+pub const CODEC_NF4: u8 = 13u8
+pub const CODEC_BONSAI: u8 = 14u8
+
 pub const SSD_SLOT_NONE: u32 = 4294967295u32
 pub const SSD_HASH_BUCKETS: u32 = 256u32
+pub const MERKLE_HASH_BUCKETS: u32 = 1024u32
 pub const EXPERT_DIRECT_STRIDE: u32 = 512u32
 
-/// Columnar Structure-of-Arrays (`@derive(std.SoA)`) expert slot metadata with W-TinyLFU + GDSF scoring.
-/// Eviction scans ONLY the `tier`, `pinned`, and `gdsf_priority` columns linearly in L1/L2 cache.
+/// Exact 64-byte Apple Silicon cache-line `@derive(std.SoA)` universal 15-codec MoE expert row
+/// (`2 rows / 128 B line`; GDSF eviction sweeps ONLY `tier`, `pinned`, and `gdsf_priority` = 11 B/expert!).
+/// Supports Apple Silicon UMA (`ram_arena_slot == 0`, `ram_slot_budget == 0`) seamlessly!
 @derive(Copy, Show, std.SoA)
+pub struct ExpertSlotRow {
+    pub byte_size: u64,
+    pub ssd_file_offset: u64,
+    pub last_tick: u64,
+    pub gdsf_priority: f64,
+    pub layer_id: u32,
+    pub expert_id: u32,
+    pub freq_count: u32,
+    pub gpu_arena_slot: u32,
+    pub ram_arena_slot: u32,
+    pub shard_fd_idx: u16,
+    pub quant_codec: u8,
+    pub bits: u8,
+    pub group_size_log2: u8,
+    pub tier: ExpertTier,
+    pub pinned: bool,
+    pub reserved: u8,
+}
+
+/// Backward-compatible alias struct name for single-row inspection.
+@derive(Copy, Show)
 pub struct ExpertSlot {
     pub layer_id: u32,
     pub expert_id: u32,
@@ -88,12 +127,234 @@ pub struct ExpertResolveStats {
     pub zero_host_sync: bool,
 }
 
-/// Strata-class 3-tier SSD MoE expert manager (GPU Hot Set <- Host RAM <- NVMe O_DIRECT/F_NOCACHE).
-///
-/// Upgraded with Blood `@derive(std.SoA)` columnar storage, direct O(1) `(layer_id, expert_id)` flat
-/// lookup (`direct_map`), and O(1) incremental tier occupancy counters (`gpu_hot_count`, `host_ram_count`).
+/// Exact 32-byte Apple Silicon cache-line `@derive(std.SoA)` L+1/L+2 eager-router lookahead row
+/// (`4 rows / 128 B line`) with `ticket_epoch` O(1) SpecDec stale invalidation!
+@derive(Copy, Show, std.SoA)
+pub struct LookaheadSlotRow {
+    pub ssd_offset: u64,
+    pub predicted_score: f32,
+    pub layer_id: u32,
+    pub expert_id: u32,
+    pub staging_buf_slot: u32,
+    pub ticket_epoch: u32,
+    pub lead_distance: u8,
+    pub state: u8,
+    pub codec_kind: u8,
+    pub priority_rank: u8,
+}
+
+pub const LOOKAHEAD_STATE_EMPTY: u8 = 0u8
+pub const LOOKAHEAD_STATE_QUEUED: u8 = 1u8
+pub const LOOKAHEAD_STATE_INFLIGHT: u8 = 2u8
+pub const LOOKAHEAD_STATE_READY: u8 = 3u8
+
+/// Zero-allocation L+1/L+2 eager-router lookahead scoreboard (`32 B` SoA rows, O(1) epoch invalidation).
+pub struct LookaheadScoreboard {
+    pub rows: LookaheadSlotRow.SoA,
+    pub current_epoch: u32,
+    pub active_count: u32,
+    pub capacity: u32,
+    pub total_scheduled: u64,
+    pub total_invalidated: u64,
+}
+
+pub fn LookaheadScoreboard.new(capacity: u32) -> LookaheadScoreboard {
+    let cap = if capacity == 0u32 { 32u32 } else { capacity }
+    let rows = LookaheadSlotRow.SoA.new()
+    let i: u32 = 0u32
+    while i < cap {
+        rows.push(LookaheadSlotRow {
+            ssd_offset: 0u64,
+            predicted_score: 0.0f32,
+            layer_id: 0u32,
+            expert_id: 0u32,
+            staging_buf_slot: i,
+            ticket_epoch: 0u32,
+            lead_distance: 1u8,
+            state: LOOKAHEAD_STATE_EMPTY,
+            codec_kind: CODEC_AFFINE,
+            priority_rank: 0u8,
+        })
+        i += 1u32
+    }
+    LookaheadScoreboard {
+        rows: rows,
+        current_epoch: 1u32,
+        active_count: 0u32,
+        capacity: cap,
+        total_scheduled: 0u64,
+        total_invalidated: 0u64,
+    }
+}
+
+/// Schedule an `L+1`/`L+2` cold expert into the lookahead scoreboard (`0` heap allocs!).
+@inline
+pub fn LookaheadScoreboard.schedule(
+    mut sb: LookaheadScoreboard,
+    layer_id: u32,
+    expert_id: u32,
+    ssd_offset: u64,
+    predicted_score: f32,
+    lead_distance: u8,
+    codec_kind: u8,
+) -> Option<u32> {
+    let cap = sb.capacity.to_u64()
+    let target = cap
+    let i: u64 = 0u64
+    while i < cap {
+        let st = sb.rows.state[i]
+        let ep = sb.rows.ticket_epoch[i]
+        if st == LOOKAHEAD_STATE_EMPTY || ep != sb.current_epoch {
+            target = i
+            break
+        }
+        i += 1u64
+    }
+    if target >= cap {
+        return .None
+    }
+    sb.rows.ssd_offset[target] = ssd_offset
+    sb.rows.predicted_score[target] = predicted_score
+    sb.rows.layer_id[target] = layer_id
+    sb.rows.expert_id[target] = expert_id
+    sb.rows.staging_buf_slot[target] = target.to_u32()
+    sb.rows.ticket_epoch[target] = sb.current_epoch
+    sb.rows.lead_distance[target] = lead_distance
+    sb.rows.state[target] = LOOKAHEAD_STATE_QUEUED
+    sb.rows.codec_kind[target] = codec_kind
+    sb.rows.priority_rank[target] = if lead_distance <= 1u8 { 0u8 } else { 1u8 }
+    sb.active_count += 1u32
+    sb.total_scheduled += 1u64
+    .Some(target.to_u32())
+}
+
+/// O(1) SpecDec rollback invalidation: bumps `current_epoch` so stale lookahead slots immediately
+/// become reusable without scanning!
+@inline
+pub fn LookaheadScoreboard.invalidate_epoch(mut sb: LookaheadScoreboard) -> u32 {
+    sb.total_invalidated += sb.active_count.to_u64()
+    sb.active_count = 0u32
+    sb.current_epoch += 1u32
+    sb.current_epoch
+}
+
+/// Count currently valid slots matching `current_epoch` (`0` allocs).
+@inline
+pub fn LookaheadScoreboard.live_in_epoch(sb: LookaheadScoreboard) -> u32 {
+    let cnt: u32 = 0u32
+    let i: u64 = 0u64
+    let cap = sb.capacity.to_u64()
+    while i < cap {
+        if sb.rows.state[i] != LOOKAHEAD_STATE_EMPTY && sb.rows.ticket_epoch[i] == sb.current_epoch {
+            cnt += 1u32
+        }
+        i += 1u64
+    }
+    cnt
+}
+
+/// Compile-time Blood `linear struct` flight handle for an in-flight SSD->GPU MoE expert DMA transfer!
+/// Stored in `Vec.new_linear<ExpertSsdDmaTicket>()` (`push_linear`/`pop_linear`) and MUST be retired
+/// via `retire_expert_dma(move ticket, commit_to_gpu)` — prevents staging UAF & leaked QD slots!
+pub linear struct ExpertSsdDmaTicket {
+    pub layer_id: u32,
+    pub expert_id: u32,
+    pub staging_slot: u32,
+    pub ticket_epoch: u32,
+    pub byte_size: u64,
+    pub codec_kind: u8,
+}
+
+/// Issue a linear SSD expert DMA ticket.
+@inline
+pub fn issue_expert_dma(
+    layer_id: u32,
+    expert_id: u32,
+    staging_slot: u32,
+    ticket_epoch: u32,
+    byte_size: u64,
+    codec_kind: u8,
+) -> ExpertSsdDmaTicket {
+    ExpertSsdDmaTicket {
+        layer_id: layer_id,
+        expert_id: expert_id,
+        staging_slot: staging_slot,
+        ticket_epoch: ticket_epoch,
+        byte_size: byte_size,
+        codec_kind: codec_kind,
+    }
+}
+
+/// Explicitly retire a linear `ExpertSsdDmaTicket` (`commit_to_gpu == false` drops stale SpecDec DMA).
+/// Returns `(committed, byte_size, staging_slot)`.
+@inline
+pub fn retire_expert_dma(
+    move ticket: ExpertSsdDmaTicket,
+    commit_to_gpu: bool,
+) -> (bool, u64, u32) {
+    let ExpertSsdDmaTicket {
+        layer_id: _,
+        expert_id: _,
+        staging_slot,
+        ticket_epoch: _,
+        byte_size,
+        codec_kind: _,
+    } = move ticket
+    (commit_to_gpu, byte_size, staging_slot)
+}
+
+/// Linear in-flight expert DMA queue backed by Blood's `Vec.new_linear<ExpertSsdDmaTicket>()`.
+pub struct ExpertDmaRing {
+    pub tickets: Vec<ExpertSsdDmaTicket>,
+    pub committed_bytes: u64,
+    pub cancelled_count: u64,
+}
+
+pub fn ExpertDmaRing.new() -> ExpertDmaRing {
+    ExpertDmaRing {
+        tickets: Vec.new_linear(),
+        committed_bytes: 0u64,
+        cancelled_count: 0u64,
+    }
+}
+
+pub fn ExpertDmaRing.submit(mut ring: ExpertDmaRing, move ticket: ExpertSsdDmaTicket) {
+    ring.tickets.push_linear(move ticket)
+}
+
+/// Drain all in-flight linear DMA tickets matching `live_epoch` (committing live tickets, cancelling stale!).
+pub fn ExpertDmaRing.drain_epoch(mut ring: ExpertDmaRing, live_epoch: u32) -> u32 {
+    let retired: u32 = 0u32
+    while !ring.tickets.is_empty_linear() {
+        let t = ring.tickets.pop_linear() catch { NotFound { .. } => { break } }
+        let is_live = t.ticket_epoch == live_epoch
+        let res = retire_expert_dma(move t, is_live)
+        if res.0 {
+            ring.committed_bytes += res.1
+        } else {
+            ring.cancelled_count += 1u64
+        }
+        retired += 1u32
+    }
+    retired
+}
+
+/// Explicitly consume `ExpertDmaRing` on shutdown, safely cancelling any remaining in-flight
+/// linear DMA tickets via `Vec.drain_with` (`0` leaked tickets possible at compile time!).
+pub fn ExpertDmaRing.close(move ring: ExpertDmaRing) -> (u64, u64) {
+    let ExpertDmaRing { tickets, committed_bytes, cancelled_count } = move ring
+    let extra_cancelled: u64 = 0u64
+    tickets.drain_with { move t =>
+        let _ = retire_expert_dma(move t, false)
+        extra_cancelled += 1u64
+    }
+    (committed_bytes, cancelled_count + extra_cancelled)
+}
+
+/// Strata-class 3-tier SSD MoE expert manager backed by 64 B `@derive(std.SoA)` `ExpertSlotRow.SoA`
+/// supporting all 15 quant codecs, Apple Silicon UMA (`ram_slot_budget == 0`), and O(1) direct lookup!
 pub struct SsdExpertManager {
-    pub soa: ExpertSlot.SoA,
+    pub soa: ExpertSlotRow.SoA,
     pub direct_map: Vec<u32>,
     pub gpu_slot_budget: u32,
     pub ram_slot_budget: u32,
@@ -108,7 +369,7 @@ pub struct SsdExpertManager {
 
 pub fn SsdExpertManager.new(gpu_slot_budget: u32, ram_slot_budget: u32) -> SsdExpertManager {
     SsdExpertManager {
-        soa: ExpertSlot.SoA.new(),
+        soa: ExpertSlotRow.SoA.new(),
         direct_map: [],
         gpu_slot_budget: gpu_slot_budget,
         ram_slot_budget: ram_slot_budget,
@@ -122,24 +383,36 @@ pub fn SsdExpertManager.new(gpu_slot_budget: u32, ram_slot_budget: u32) -> SsdEx
     }
 }
 
-/// Register an expert slice in its initial tier and populate the O(1) direct `(layer_id, expert_id)` table.
-pub fn SsdExpertManager.register_expert(
+/// Register an expert slice with full universal 15-codec & 4K-aligned SSD offset metadata.
+pub fn SsdExpertManager.register_expert_codec(
     mut mgr: SsdExpertManager,
     layer_id: u32,
     expert_id: u32,
     tier: ExpertTier,
     byte_size: u64,
+    ssd_file_offset: u64,
+    quant_codec: u8,
+    bits: u8,
+    shard_fd_idx: u16,
 ) {
     let slot_idx = mgr.soa.len().to_u32()
-    mgr.soa.push(ExpertSlot {
+    mgr.soa.push(ExpertSlotRow {
+        byte_size: byte_size,
+        ssd_file_offset: ssd_file_offset,
+        last_tick: 0u64,
+        gdsf_priority: 0.0,
         layer_id: layer_id,
         expert_id: expert_id,
+        freq_count: 0u32,
+        gpu_arena_slot: if tier == .GpuHot { slot_idx } else { SSD_SLOT_NONE },
+        ram_arena_slot: if tier == .HostRam && mgr.ram_slot_budget > 0u32 { slot_idx } else { 0u32 },
+        shard_fd_idx: shard_fd_idx,
+        quant_codec: quant_codec,
+        bits: bits,
+        group_size_log2: 6u8,
         tier: tier,
-        byte_size: byte_size,
-        freq_count: 0,
-        last_tick: 0,
-        gdsf_priority: 0.0,
         pinned: false,
+        reserved: 0u8,
     })
     match tier {
         .GpuHot => { mgr.gpu_hot_count += 1 },
@@ -159,6 +432,17 @@ pub fn SsdExpertManager.register_expert(
     }
 }
 
+/// Register an expert slice in its initial tier (default `CODEC_AFFINE`, 4-bit).
+pub fn SsdExpertManager.register_expert(
+    mut mgr: SsdExpertManager,
+    layer_id: u32,
+    expert_id: u32,
+    tier: ExpertTier,
+    byte_size: u64,
+) {
+    mgr.register_expert_codec(layer_id, expert_id, tier, byte_size, 0u64, CODEC_AFFINE, 4u8, 0u16)
+}
+
 @inline(always)
 priv fn lookup_expert_slot(mgr: SsdExpertManager, layer_id: u32, expert_id: u32) -> u32 {
     if expert_id < EXPERT_DIRECT_STRIDE {
@@ -176,8 +460,6 @@ priv fn lookup_expert_slot(mgr: SsdExpertManager, layer_id: u32, expert_id: u32)
     SSD_SLOT_NONE
 }
 
-/// GDSF priority = L + freq * (load_cost / size_mib), protecting frequently hit experts
-/// from cyclic layer eviction.
 @inline(always)
 priv fn compute_gdsf(clock_l: f64, freq: u32, byte_size: u64) -> f64 {
     let size_mib = if byte_size < 1_048_576 { 1.0 } else { byte_size.to_f64() / 1_048_576.0 }
@@ -210,7 +492,7 @@ priv fn has_unpinned(mgr: SsdExpertManager, tier: ExpertTier) -> bool {
     false
 }
 
-/// Columnar SoA eviction: sweeps ONLY `soa.tier`, `soa.pinned`, and `soa.gdsf_priority`!
+/// Columnar SoA eviction: sweeps ONLY `soa.tier`, `soa.pinned`, and `soa.gdsf_priority` (`11 B/expert`!)
 priv fn evict_one(mut mgr: SsdExpertManager, from_tier: ExpertTier, to_tier: ExpertTier) -> bool {
     let victim: u64 = 18446744073709551615u64
     let best_prio: f64 = std.f64.INFINITY
@@ -235,8 +517,7 @@ priv fn evict_one(mut mgr: SsdExpertManager, from_tier: ExpertTier, to_tier: Exp
     false
 }
 
-/// Resolve a layer's routed expert IDs in O(K) direct lookups (`@budget(0, 0)`), promoting RAM/SSD
-/// hits into `GpuHot` via W-TinyLFU + GDSF.
+/// Resolve a layer's routed expert IDs in O(K) direct lookups (`@budget(0, 0)`).
 @inline
 pub fn SsdExpertManager.resolve_layer_routes(
     mut mgr: SsdExpertManager,
@@ -320,8 +601,7 @@ pub fn SsdExpertManager.resolve_layer_routes(
     }
 }
 
-/// Zero-alloc `LookaheadRouter` layer `L+1` async NVMe prefetch planner (`@budget(0, 0)` when `out_cold`
-/// has pre-reserved capacity). Filters `predicted_experts` down to currently `.SsdCold` experts up to `max_qd`.
+/// Zero-alloc `LookaheadRouter` layer `L+1` async NVMe prefetch planner (`@budget(0, 0)`).
 @inline
 pub fn SsdExpertManager.plan_lookahead_prefetch(
     mgr: SsdExpertManager,
@@ -348,6 +628,10 @@ pub fn SsdExpertManager.plan_lookahead_prefetch(
     queued
 }
 
+// ============================================================================
+// 4K Merkle Block `@derive(std.SoA)` 64 B Table (1024-Bucket Zero-Alloc Hash!)
+// ============================================================================
+
 /// MFlashKV 4K-block delta SSD prefix cache descriptor.
 @derive(Copy, Eq, Show)
 pub struct SsdDeltaBlock {
@@ -357,7 +641,6 @@ pub struct SsdDeltaBlock {
     pub fnv1a_hash: u64,
 }
 
-/// Compute FNV-1a 64-bit checksum for atomic SSD cache block verification.
 @inline(always)
 @overflow(wrap)
 pub fn fnv1a_64(bytes: [u8]) -> u64 {
@@ -368,8 +651,6 @@ pub fn fnv1a_64(bytes: [u8]) -> u64 {
     h
 }
 
-/// Partition a serialized KV state payload into 4096-byte aligned delta blocks and count how many
-/// blocks changed relative to a prior parent checkpoint (`delta_blocks <= total_blocks`).
 pub fn plan_4k_delta_blocks(payload: [u8], parent_hashes: [u64]) -> (Vec<SsdDeltaBlock>, u32) {
     let block_size: u64 = 4096
     let blocks: Vec<SsdDeltaBlock> = []
@@ -396,13 +677,242 @@ pub fn plan_4k_delta_blocks(payload: [u8], parent_hashes: [u64]) -> (Vec<SsdDelt
     (blocks, dirty_count)
 }
 
-/// One fixed-size NVMe slab slot in the O(1) oldest-cache SSD evictor (`head = newest`, `tail = oldest`).
-/// Includes `next_hash` intrusive bucket link so key & parent-prefix lookups are strict O(1)!
-@derive(Copy, Eq, Show)
+/// Exact 64-byte Apple Silicon cache-line `@derive(std.SoA)` 4K Merkle KV block row
+/// (`2 rows / 128 B line`): replaces heap `Map<u64, u32>` with a 1024-bucket zero-alloc
+/// intrusive hash table (`21 B/probe`) + O(1) `.evict.rm` refcount purge!
+@derive(Copy, Eq, Show, std.SoA)
+pub struct MerkleBlock4kRow {
+    pub content_hash_lo: u64,
+    pub content_hash_hi: u64,
+    pub parent_merkle_lo: u64,
+    pub disk_slab_offset: u64,
+    pub last_touch_tick: u64,
+    pub ref_count: u32,
+    pub valid_bytes: u32,
+    pub next_hash: u32,
+    pub prev_lru: u32,
+    pub next_lru: u32,
+    pub tier: u8,
+    pub layer_group: u8,
+    pub flags: u16,
+}
+
+pub const MERKLE_FLAG_ALIVE: u16 = 1u16
+
+/// Zero-allocation 1024-bucket SoA 4K Merkle block refcount & dedup table (`@budget(0, 0)`!).
+pub struct MerkleBlock4kTable {
+    pub rows: MerkleBlock4kRow.SoA,
+    pub hash_heads: Vec<u32>,
+    pub lru_head: u32,
+    pub lru_tail: u32,
+    pub free_head: u32,
+    pub capacity: u32,
+    pub active_blocks: u32,
+    pub tick: u64,
+    pub hits: u64,
+    pub total_purged: u64,
+}
+
+pub fn MerkleBlock4kTable.new(capacity: u32) -> MerkleBlock4kTable {
+    let cap = if capacity == 0u32 { 256u32 } else { capacity }
+    let rows = MerkleBlock4kRow.SoA.new()
+    let i: u32 = 0u32
+    while i < cap {
+        let nxt = if i + 1u32 < cap { i + 1u32 } else { SSD_SLOT_NONE }
+        rows.push(MerkleBlock4kRow {
+            content_hash_lo: 0u64,
+            content_hash_hi: 0u64,
+            parent_merkle_lo: 0u64,
+            disk_slab_offset: 0u64,
+            last_touch_tick: 0u64,
+            ref_count: 0u32,
+            valid_bytes: 0u32,
+            next_hash: SSD_SLOT_NONE,
+            prev_lru: SSD_SLOT_NONE,
+            next_lru: nxt,
+            tier: 0u8,
+            layer_group: 0u8,
+            flags: 0u16,
+        })
+        i += 1u32
+    }
+    MerkleBlock4kTable {
+        rows: rows,
+        hash_heads: Vec.filled(MERKLE_HASH_BUCKETS.to_u64(), SSD_SLOT_NONE),
+        lru_head: SSD_SLOT_NONE,
+        lru_tail: SSD_SLOT_NONE,
+        free_head: 0u32,
+        capacity: cap,
+        active_blocks: 0u32,
+        tick: 0u64,
+        hits: 0u64,
+        total_purged: 0u64,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn merkle_bucket(hash_lo: u64) -> u64 {
+    let m: u64 = (hash_lo ^ (hash_lo >> 30)) * 0xbf58476d1ce4e5b9u64
+    (m ^ (m >> 27)) & 1023u64
+}
+
+@inline
+priv fn merkle_unlink_lru(mut tbl: MerkleBlock4kTable, idx: u32) {
+    let u = idx.to_u64()
+    let p = tbl.rows.prev_lru[u]
+    let n = tbl.rows.next_lru[u]
+    if p != SSD_SLOT_NONE {
+        tbl.rows.next_lru[p.to_u64()] = n
+    } else if tbl.lru_head == idx {
+        tbl.lru_head = n
+    }
+    if n != SSD_SLOT_NONE {
+        tbl.rows.prev_lru[n.to_u64()] = p
+    } else if tbl.lru_tail == idx {
+        tbl.lru_tail = p
+    }
+    tbl.rows.prev_lru[u] = SSD_SLOT_NONE
+    tbl.rows.next_lru[u] = SSD_SLOT_NONE
+}
+
+@inline
+priv fn merkle_push_head(mut tbl: MerkleBlock4kTable, idx: u32) {
+    let u = idx.to_u64()
+    let old = tbl.lru_head
+    tbl.rows.prev_lru[u] = SSD_SLOT_NONE
+    tbl.rows.next_lru[u] = old
+    if old != SSD_SLOT_NONE {
+        tbl.rows.prev_lru[old.to_u64()] = idx
+    } else {
+        tbl.lru_tail = idx
+    }
+    tbl.lru_head = idx
+}
+
+/// O(1) lookup by `(content_hash_lo, content_hash_hi)` (`0` allocs!).
+@inline
+pub fn MerkleBlock4kTable.lookup(tbl: MerkleBlock4kTable, hash_lo: u64, hash_hi: u64) -> Option<u32> {
+    let b = merkle_bucket(hash_lo)
+    let cur = tbl.hash_heads[b]
+    while cur != SSD_SLOT_NONE {
+        let cu = cur.to_u64()
+        if (tbl.rows.flags[cu] & MERKLE_FLAG_ALIVE) != 0u16
+            && tbl.rows.content_hash_lo[cu] == hash_lo
+            && tbl.rows.content_hash_hi[cu] == hash_hi
+        {
+            return .Some(cur)
+        }
+        cur = tbl.rows.next_hash[cu]
+    }
+    .None
+}
+
+/// O(1) retain/dedup a 4K Merkle block (`0` heap allocs!). Increments `ref_count` on hit or
+/// allocates from `free_head` on miss.
+@inline
+pub fn MerkleBlock4kTable.retain_block(
+    mut tbl: MerkleBlock4kTable,
+    hash_lo: u64,
+    hash_hi: u64,
+    parent_lo: u64,
+    disk_offset: u64,
+    valid_bytes: u32,
+) -> Option<u32> {
+    if tbl.lookup(hash_lo, hash_hi) is .Some(idx) {
+        let u = idx.to_u64()
+        tbl.tick += 1u64
+        tbl.hits += 1u64
+        tbl.rows.ref_count[u] = tbl.rows.ref_count[u] + 1u32
+        tbl.rows.last_touch_tick[u] = tbl.tick
+        if tbl.lru_head != idx {
+            merkle_unlink_lru(mut tbl, idx)
+            merkle_push_head(mut tbl, idx)
+        }
+        return .Some(idx)
+    }
+    if tbl.free_head == SSD_SLOT_NONE {
+        return .None
+    }
+    let idx = tbl.free_head
+    let u = idx.to_u64()
+    tbl.free_head = tbl.rows.next_lru[u]
+    tbl.tick += 1u64
+    let b = merkle_bucket(hash_lo)
+    tbl.rows.content_hash_lo[u] = hash_lo
+    tbl.rows.content_hash_hi[u] = hash_hi
+    tbl.rows.parent_merkle_lo[u] = parent_lo
+    tbl.rows.disk_slab_offset[u] = disk_offset
+    tbl.rows.last_touch_tick[u] = tbl.tick
+    tbl.rows.ref_count[u] = 1u32
+    tbl.rows.valid_bytes[u] = valid_bytes
+    tbl.rows.next_hash[u] = tbl.hash_heads[b]
+    tbl.rows.tier[u] = 2u8
+    tbl.rows.layer_group[u] = 0u8
+    tbl.rows.flags[u] = MERKLE_FLAG_ALIVE
+    tbl.hash_heads[b] = idx
+    merkle_push_head(mut tbl, idx)
+    tbl.active_blocks += 1u32
+    .Some(idx)
+}
+
+/// O(1) release a 4K Merkle block (`0` allocs!): returns `true` iff `ref_count` reached `0` and
+/// the block was unlinked for `.evict.rm` off-lock purge!
+@inline
+pub fn MerkleBlock4kTable.release_block(
+    mut tbl: MerkleBlock4kTable,
+    hash_lo: u64,
+    hash_hi: u64,
+) -> bool {
+    let b = merkle_bucket(hash_lo)
+    let cur = tbl.hash_heads[b]
+    let prev = SSD_SLOT_NONE
+    while cur != SSD_SLOT_NONE {
+        let cu = cur.to_u64()
+        let nxt = tbl.rows.next_hash[cu]
+        if (tbl.rows.flags[cu] & MERKLE_FLAG_ALIVE) != 0u16
+            && tbl.rows.content_hash_lo[cu] == hash_lo
+            && tbl.rows.content_hash_hi[cu] == hash_hi
+        {
+            let rc = tbl.rows.ref_count[cu]
+            if rc > 1u32 {
+                tbl.rows.ref_count[cu] = rc - 1u32
+                return false
+            }
+            if prev == SSD_SLOT_NONE {
+                tbl.hash_heads[b] = nxt
+            } else {
+                tbl.rows.next_hash[prev.to_u64()] = nxt
+            }
+            tbl.rows.next_hash[cu] = SSD_SLOT_NONE
+            merkle_unlink_lru(mut tbl, cur)
+            tbl.rows.flags[cu] = 0u16
+            tbl.rows.ref_count[cu] = 0u32
+            tbl.rows.next_lru[cu] = tbl.free_head
+            tbl.free_head = cur
+            if tbl.active_blocks > 0u32 {
+                tbl.active_blocks -= 1u32
+            }
+            tbl.total_purged += 1u64
+            return true
+        }
+        prev = cur
+        cur = nxt
+    }
+    false
+}
+
+// ============================================================================
+// `@derive(std.SoA)` O(1) Oldest-Cache SSD Evictor (`13 B/slot` Chain Scan!)
+// ============================================================================
+
+/// Columnar `@derive(std.SoA)` NVMe slab slot (`13 B/slot` chain-aware eviction scan vs `72 B` AoS!).
+@derive(Copy, Eq, Show, std.SoA)
 pub struct SsdOldestCacheSlot {
     pub slot_id: u32,
     pub key_hash: u64,
     pub parent_hash: u64,
+    pub chain_id: u64 = 0u64,
     pub aligned_bytes: u64,
     pub last_tick: u64,
     pub prev: u32,
@@ -412,7 +922,6 @@ pub struct SsdOldestCacheSlot {
     pub active: bool,
 }
 
-/// Outcome of inserting/updating an SSD prefix or expert cache entry under a bounded disk budget.
 @derive(Copy, Eq, Show)
 pub struct SsdPutOutcome {
     pub ok: bool,
@@ -422,13 +931,9 @@ pub struct SsdPutOutcome {
     pub used_bytes: u64,
 }
 
-/// High-efficiency O(1) Oldest-Cache SSD Evictor for macOS (`F_NOCACHE`) & Linux (`O_DIRECT` + `io_uring`).
-///
-/// Upgraded with a 256-bucket intrusive hash table (`hash_heads` + `next_hash`), making key lookup,
-/// parent-prefix promotion, oldest-unpinned eviction, and in-place NVMe slab recycling 100% O(1)
-/// under `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`.
+/// High-efficiency O(1) Oldest-Cache SSD Evictor backed by `@derive(std.SoA)` `SsdOldestCacheSlot.SoA`.
 pub struct SsdOldestCachePool {
-    pub slots: Vec<SsdOldestCacheSlot>,
+    pub slots: SsdOldestCacheSlot.SoA,
     pub hash_heads: Vec<u32>,
     pub budget_bytes: u64,
     pub low_watermark_bytes: u64,
@@ -448,13 +953,14 @@ pub fn SsdOldestCachePool.new(budget_bytes: u64, max_slots: u32) -> SsdOldestCac
     let cap = if max_slots == 0 { 64u32 } else { max_slots }
     let budget = if budget_bytes < 4096 { 4096u64 } else { budget_bytes }
     let low_wm = (budget * 85) / 100
-    let slots: Vec<SsdOldestCacheSlot> = Vec.with_capacity(cap.to_u64())
+    let slots = SsdOldestCacheSlot.SoA.new()
     for i in 0..cap {
         let nxt = if i + 1 < cap { i + 1 } else { SSD_SLOT_NONE }
         slots.push(SsdOldestCacheSlot {
             slot_id: i,
             key_hash: 0,
             parent_hash: 0,
+            chain_id: 0,
             aligned_bytes: 0,
             last_tick: 0,
             prev: SSD_SLOT_NONE,
@@ -497,7 +1003,7 @@ priv fn ssd_bucket_of(key_hash: u64) -> u64 {
 @inline
 priv fn ssd_link_hash(mut pool: SsdOldestCachePool, idx: u32, key_hash: u64) {
     let b = ssd_bucket_of(key_hash)
-    pool.slots[idx.to_u64()].next_hash = pool.hash_heads[b]
+    pool.slots.next_hash[idx.to_u64()] = pool.hash_heads[b]
     pool.hash_heads[b] = idx
 }
 
@@ -507,14 +1013,15 @@ priv fn ssd_unlink_hash(mut pool: SsdOldestCachePool, idx: u32, key_hash: u64) {
     let cur = pool.hash_heads[b]
     let prev = SSD_SLOT_NONE
     while cur != SSD_SLOT_NONE {
-        let nxt = pool.slots[cur.to_u64()].next_hash
+        let cu = cur.to_u64()
+        let nxt = pool.slots.next_hash[cu]
         if cur == idx {
             if prev == SSD_SLOT_NONE {
                 pool.hash_heads[b] = nxt
             } else {
-                pool.slots[prev.to_u64()].next_hash = nxt
+                pool.slots.next_hash[prev.to_u64()] = nxt
             }
-            pool.slots[cur.to_u64()].next_hash = SSD_SLOT_NONE
+            pool.slots.next_hash[cu] = SSD_SLOT_NONE
             return
         }
         prev = cur
@@ -524,29 +1031,31 @@ priv fn ssd_unlink_hash(mut pool: SsdOldestCachePool, idx: u32, key_hash: u64) {
 
 @inline
 priv fn unlink_lru(mut pool: SsdOldestCachePool, idx: u32) {
-    let prev = pool.slots[idx.to_u64()].prev
-    let next = pool.slots[idx.to_u64()].next
+    let u = idx.to_u64()
+    let prev = pool.slots.prev[u]
+    let next = pool.slots.next[u]
     if prev != SSD_SLOT_NONE {
-        pool.slots[prev.to_u64()].next = next
+        pool.slots.next[prev.to_u64()] = next
     } else if pool.head == idx {
         pool.head = next
     }
     if next != SSD_SLOT_NONE {
-        pool.slots[next.to_u64()].prev = prev
+        pool.slots.prev[next.to_u64()] = prev
     } else if pool.tail == idx {
         pool.tail = prev
     }
-    pool.slots[idx.to_u64()].prev = SSD_SLOT_NONE
-    pool.slots[idx.to_u64()].next = SSD_SLOT_NONE
+    pool.slots.prev[u] = SSD_SLOT_NONE
+    pool.slots.next[u] = SSD_SLOT_NONE
 }
 
 @inline
 priv fn push_head_lru(mut pool: SsdOldestCachePool, idx: u32) {
+    let u = idx.to_u64()
     let old_head = pool.head
-    pool.slots[idx.to_u64()].prev = SSD_SLOT_NONE
-    pool.slots[idx.to_u64()].next = old_head
+    pool.slots.prev[u] = SSD_SLOT_NONE
+    pool.slots.next[u] = old_head
     if old_head != SSD_SLOT_NONE {
-        pool.slots[old_head.to_u64()].prev = idx
+        pool.slots.prev[old_head.to_u64()] = idx
     }
     pool.head = idx
     if pool.tail == SSD_SLOT_NONE {
@@ -559,49 +1068,79 @@ priv fn find_slot_by_key(pool: SsdOldestCachePool, key_hash: u64) -> u32 {
     let b = ssd_bucket_of(key_hash)
     let cur = pool.hash_heads[b]
     while cur != SSD_SLOT_NONE {
-        let s = pool.slots[cur.to_u64()]
-        if s.active && s.key_hash == key_hash {
+        let cu = cur.to_u64()
+        if pool.slots.active[cu] && pool.slots.key_hash[cu] == key_hash {
             return cur
         }
-        cur = s.next_hash
+        cur = pool.slots.next_hash[cu]
     }
     SSD_SLOT_NONE
 }
 
-/// Evict the single oldest unpinned entry from `tail` in O(1).
-/// When `keep_for_reuse` is true, returns the slot index directly for in-place NVMe overwrite.
+/// Evict the single oldest unpinned entry from `tail` in O(1), scanning only `pinned`, `chain_id`,
+/// and `prev` columns (`13 B/slot` in SoA vs `72 B` AoS!).
+@inline
+pub fn SsdOldestCachePool.evict_one_oldest_excluding_chain(
+    mut pool: SsdOldestCachePool,
+    protected_chain_id: u64,
+    keep_for_reuse: bool,
+) -> u32 {
+    let victim = SSD_SLOT_NONE
+    if protected_chain_id != 0u64 {
+        let cur = pool.tail
+        while cur != SSD_SLOT_NONE {
+            let cu = cur.to_u64()
+            if !pool.slots.pinned[cu] && pool.slots.chain_id[cu] != protected_chain_id {
+                victim = cur
+                break
+            }
+            cur = pool.slots.prev[cu]
+        }
+    }
+    if victim == SSD_SLOT_NONE {
+        let cur = pool.tail
+        while cur != SSD_SLOT_NONE {
+            let cu = cur.to_u64()
+            if !pool.slots.pinned[cu] {
+                victim = cur
+                break
+            }
+            cur = pool.slots.prev[cu]
+        }
+    }
+    if victim == SSD_SLOT_NONE {
+        return SSD_SLOT_NONE
+    }
+
+    let vu = victim.to_u64()
+    let old_key = pool.slots.key_hash[vu]
+    unlink_lru(mut pool, victim)
+    ssd_unlink_hash(mut pool, victim, old_key)
+    let freed = pool.slots.aligned_bytes[vu]
+    pool.used_bytes = if pool.used_bytes >= freed { pool.used_bytes - freed } else { 0 }
+    pool.slots.active[vu] = false
+    pool.slots.key_hash[vu] = 0
+    pool.slots.parent_hash[vu] = 0
+    pool.slots.chain_id[vu] = 0
+    pool.slots.aligned_bytes[vu] = 0
+    if pool.active_entries > 0 {
+        pool.active_entries -= 1
+    }
+    pool.evictions += 1
+    if keep_for_reuse {
+        pool.recycled_slabs += 1
+        return victim
+    }
+    pool.slots.next[vu] = pool.free_head
+    pool.free_head = victim
+    victim
+}
+
 @inline
 pub fn SsdOldestCachePool.evict_one_oldest(mut pool: SsdOldestCachePool, keep_for_reuse: bool) -> u32 {
-    let cur = pool.tail
-    while cur != SSD_SLOT_NONE {
-        if !pool.slots[cur.to_u64()].pinned {
-            let old_key = pool.slots[cur.to_u64()].key_hash
-            unlink_lru(mut pool, cur)
-            ssd_unlink_hash(mut pool, cur, old_key)
-            let freed = pool.slots[cur.to_u64()].aligned_bytes
-            pool.used_bytes = if pool.used_bytes >= freed { pool.used_bytes - freed } else { 0 }
-            pool.slots[cur.to_u64()].active = false
-            pool.slots[cur.to_u64()].key_hash = 0
-            pool.slots[cur.to_u64()].parent_hash = 0
-            pool.slots[cur.to_u64()].aligned_bytes = 0
-            if pool.active_entries > 0 {
-                pool.active_entries -= 1
-            }
-            pool.evictions += 1
-            if keep_for_reuse {
-                pool.recycled_slabs += 1
-                return cur
-            }
-            pool.slots[cur.to_u64()].next = pool.free_head
-            pool.free_head = cur
-            return cur
-        }
-        cur = pool.slots[cur.to_u64()].prev
-    }
-    SSD_SLOT_NONE
+    pool.evict_one_oldest_excluding_chain(0u64, keep_for_reuse)
 }
 
-/// O(1) bucketed lookup & LRU touch of an SSD cache entry, automatically promoting its parent prefix slot.
 @inline
 pub fn SsdOldestCachePool.touch(mut pool: SsdOldestCachePool, key_hash: u64) -> Option<u32> {
     let idx = find_slot_by_key(pool, key_hash)
@@ -609,18 +1148,19 @@ pub fn SsdOldestCachePool.touch(mut pool: SsdOldestCachePool, key_hash: u64) -> 
         pool.misses += 1
         return .None
     }
+    let u = idx.to_u64()
     pool.tick += 1
     pool.hits += 1
-    pool.slots[idx.to_u64()].last_tick = pool.tick
+    pool.slots.last_tick[u] = pool.tick
     if pool.head != idx {
         unlink_lru(mut pool, idx)
         push_head_lru(mut pool, idx)
     }
-    let parent_h = pool.slots[idx.to_u64()].parent_hash
+    let parent_h = pool.slots.parent_hash[u]
     if parent_h != 0 && parent_h != key_hash {
         let pidx = find_slot_by_key(pool, parent_h)
         if pidx != SSD_SLOT_NONE && pool.head != pidx {
-            pool.slots[pidx.to_u64()].last_tick = pool.tick
+            pool.slots.last_tick[pidx.to_u64()] = pool.tick
             unlink_lru(mut pool, pidx)
             push_head_lru(mut pool, pidx)
         }
@@ -628,12 +1168,11 @@ pub fn SsdOldestCachePool.touch(mut pool: SsdOldestCachePool, key_hash: u64) -> 
     .Some(idx)
 }
 
-/// Reserve/insert a 4K-aligned SSD slab with automatic O(1) oldest-entry eviction to 85% watermark
-/// and in-place slab slot reuse (zero heap allocations).
-pub fn SsdOldestCachePool.insert_or_recycle(
+pub fn SsdOldestCachePool.insert_or_recycle_in_chain(
     mut pool: SsdOldestCachePool,
     key_hash: u64,
     parent_hash: u64,
+    chain_id: u64,
     raw_bytes: u64,
     pinned: bool,
 ) -> SsdPutOutcome {
@@ -653,14 +1192,15 @@ pub fn SsdOldestCachePool.insert_or_recycle(
     let evicted_cnt: u32 = 0
 
     if slot_idx != SSD_SLOT_NONE {
+        let su = slot_idx.to_u64()
         unlink_lru(mut pool, slot_idx)
         ssd_unlink_hash(mut pool, slot_idx, key_hash)
-        let old_b = pool.slots[slot_idx.to_u64()].aligned_bytes
+        let old_b = pool.slots.aligned_bytes[su]
         pool.used_bytes = if pool.used_bytes >= old_b { pool.used_bytes - old_b } else { 0 }
         if pool.active_entries > 0 {
             pool.active_entries -= 1
         }
-        pool.slots[slot_idx.to_u64()].active = false
+        pool.slots.active[su] = false
         pool.recycled_slabs += 1
         recycled = true
     }
@@ -670,7 +1210,7 @@ pub fn SsdOldestCachePool.insert_or_recycle(
             || (pool.used_bytes + aligned > pool.low_watermark_bytes && pool.active_entries > 0)
         {
             let keep = slot_idx == SSD_SLOT_NONE
-            let victim = pool.evict_one_oldest(keep)
+            let victim = pool.evict_one_oldest_excluding_chain(chain_id, keep)
             if victim == SSD_SLOT_NONE {
                 break
             }
@@ -698,9 +1238,9 @@ pub fn SsdOldestCachePool.insert_or_recycle(
     if slot_idx == SSD_SLOT_NONE {
         if pool.free_head != SSD_SLOT_NONE {
             slot_idx = pool.free_head
-            pool.free_head = pool.slots[slot_idx.to_u64()].next
+            pool.free_head = pool.slots.next[slot_idx.to_u64()]
         } else {
-            let victim = pool.evict_one_oldest(true)
+            let victim = pool.evict_one_oldest_excluding_chain(chain_id, true)
             if victim == SSD_SLOT_NONE {
                 return SsdPutOutcome {
                     ok: false,
@@ -717,12 +1257,14 @@ pub fn SsdOldestCachePool.insert_or_recycle(
     }
 
     pool.tick += 1
-    pool.slots[slot_idx.to_u64()].key_hash = key_hash
-    pool.slots[slot_idx.to_u64()].parent_hash = parent_hash
-    pool.slots[slot_idx.to_u64()].aligned_bytes = aligned
-    pool.slots[slot_idx.to_u64()].last_tick = pool.tick
-    pool.slots[slot_idx.to_u64()].pinned = pinned
-    pool.slots[slot_idx.to_u64()].active = true
+    let su = slot_idx.to_u64()
+    pool.slots.key_hash[su] = key_hash
+    pool.slots.parent_hash[su] = parent_hash
+    pool.slots.chain_id[su] = chain_id
+    pool.slots.aligned_bytes[su] = aligned
+    pool.slots.last_tick[su] = pool.tick
+    pool.slots.pinned[su] = pinned
+    pool.slots.active[su] = true
     push_head_lru(mut pool, slot_idx)
     ssd_link_hash(mut pool, slot_idx, key_hash)
     pool.used_bytes += aligned
@@ -734,5 +1276,486 @@ pub fn SsdOldestCachePool.insert_or_recycle(
         recycled_existing_slab: recycled,
         evicted_count: evicted_cnt,
         used_bytes: pool.used_bytes,
+    }
+}
+
+pub fn SsdOldestCachePool.insert_or_recycle(
+    mut pool: SsdOldestCachePool,
+    key_hash: u64,
+    parent_hash: u64,
+    raw_bytes: u64,
+    pinned: bool,
+) -> SsdPutOutcome {
+    pool.insert_or_recycle_in_chain(key_hash, parent_hash, 0u64, raw_bytes, pinned)
+}
+
+// ============================================================================
+// Conversation-Chain Derivation, Two-Phase `.evict.rm` Off-Lock Eviction +
+// 4K `kv_blocks` Purge, `PersistedChainDigest` & Pure-SSD Zero-RAM-Growth
+// ============================================================================
+
+@inline
+@overflow(wrap)
+pub fn derived_conversation_chain_id(cache_salt_hash: u64, root_tokens: [i32]) -> u64 {
+    let take = if root_tokens.len() < 32u64 { root_tokens.len() } else { 32u64 }
+    let h: u64 = 14695981039346656037u64 ^ cache_salt_hash
+    let i: u64 = 0u64
+    while i < take {
+        let t = root_tokens[i].to_u32().to_u64()
+        h = (h ^ (t + (i * 0x9e3779b97f4a7c15u64))) * 1099511628211u64
+        i += 1u64
+    }
+    let m: u64 = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9u64
+    let out: u64 = (m ^ (m >> 27)) * 0x94d049bb133111ebu64
+    let fin = out ^ (out >> 31)
+    if fin == 0u64 { 1u64 } else { fin }
+}
+
+pub struct KvBlock4kStore {
+    pub refcounts: Map<u64, u32>,
+    pub total_purged_blocks: u64,
+}
+
+pub fn KvBlock4kStore.new() -> KvBlock4kStore {
+    KvBlock4kStore {
+        refcounts: Map.new(),
+        total_purged_blocks: 0u64,
+    }
+}
+
+pub fn KvBlock4kStore.retain_blocks(mut store: KvBlock4kStore, block_hashes: [u64]) {
+    for h in block_hashes {
+        let cur = store.refcounts.lookup(h) ?? 0u32
+        store.refcounts.insert(h, cur + 1u32)
+    }
+}
+
+pub fn KvBlock4kStore.release_and_collect_purgeable(
+    mut store: KvBlock4kStore,
+    block_hashes: [u64],
+) -> Vec<u64> {
+    let purged: Vec<u64> = []
+    for h in block_hashes {
+        if store.refcounts.lookup(h) is .Some(cur) {
+            if cur <= 1u32 {
+                let _ = store.refcounts.remove(h)
+                purged.push(h)
+                store.total_purged_blocks += 1u64
+            } else {
+                store.refcounts.insert(h, cur - 1u32)
+            }
+        }
+    }
+    purged
+}
+
+@derive(Eq, Show)
+pub struct StagedEvictionItem {
+    pub slot_id: u32,
+    pub key_hash: u64,
+    pub chain_id: u64,
+    pub aligned_bytes: u64,
+    pub staged_path: str,
+}
+
+@derive(Eq, Show)
+pub struct OffLockEvictionPlan {
+    pub items: Vec<StagedEvictionItem>,
+    pub purged_kv_blocks: Vec<u64>,
+    pub total_reclaim_bytes: u64,
+}
+
+pub fn SsdOldestCachePool.stage_evictions_off_lock(
+    mut pool: SsdOldestCachePool,
+    cache_dir: str,
+    protected_chain_id: u64,
+    target_reclaim_bytes: u64,
+    mut block_store: KvBlock4kStore,
+    slot_block_hashes: Map<u64, Vec<u64>>,
+) -> OffLockEvictionPlan {
+    let items: Vec<StagedEvictionItem> = []
+    let purged: Vec<u64> = []
+    let reclaimed: u64 = 0u64
+
+    while reclaimed < target_reclaim_bytes {
+        let victim = SSD_SLOT_NONE
+        if protected_chain_id != 0u64 {
+            let cur = pool.tail
+            while cur != SSD_SLOT_NONE {
+                let cu = cur.to_u64()
+                if !pool.slots.pinned[cu] && pool.slots.chain_id[cu] != protected_chain_id {
+                    victim = cur
+                    break
+                }
+                cur = pool.slots.prev[cu]
+            }
+        }
+        if victim == SSD_SLOT_NONE {
+            let cur = pool.tail
+            while cur != SSD_SLOT_NONE {
+                let cu = cur.to_u64()
+                if !pool.slots.pinned[cu] {
+                    victim = cur
+                    break
+                }
+                cur = pool.slots.prev[cu]
+            }
+        }
+        if victim == SSD_SLOT_NONE {
+            break
+        }
+
+        let vu = victim.to_u64()
+        let v_key = pool.slots.key_hash[vu]
+        let v_chain = pool.slots.chain_id[vu]
+        let v_bytes = pool.slots.aligned_bytes[vu]
+        let evicted_id = pool.evict_one_oldest_excluding_chain(protected_chain_id, false)
+        if evicted_id == SSD_SLOT_NONE {
+            break
+        }
+        reclaimed += v_bytes
+        let staged_path = "${cache_dir}/${v_key}.evict.rm"
+        items.push(StagedEvictionItem {
+            slot_id: evicted_id,
+            key_hash: v_key,
+            chain_id: v_chain,
+            aligned_bytes: v_bytes,
+            staged_path: staged_path,
+        })
+        if slot_block_hashes.get_view(v_key) is .Some(hashes_view) {
+            let p_list = block_store.release_and_collect_purgeable(hashes_view.to_owned())
+            for bh in p_list {
+                purged.push(bh)
+            }
+        }
+    }
+
+    OffLockEvictionPlan {
+        items: items,
+        purged_kv_blocks: purged,
+        total_reclaim_bytes: reclaimed,
+    }
+}
+
+pub const CHAIN_DIGEST_MAX_DEPTH: u32 = 64u32
+
+@derive(Eq, Show)
+pub struct PersistedChainDigest {
+    pub chain_id: u64,
+    pub depth: u32,
+    pub ancestor_hashes: Vec<u64>,
+    pub cumulative_digest: u64,
+    pub truncated: bool,
+}
+
+@overflow(wrap)
+priv fn rolling_chain_digest(chain_id: u64, hashes: [u64]) -> u64 {
+    let h: u64 = 14695981039346656037u64 ^ chain_id
+    let i: u64 = 0u64
+    while i < hashes.len() {
+        h = (h ^ hashes[i]) * 1099511628211u64
+        i += 1u64
+    }
+    let m: u64 = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9u64
+    m ^ (m >> 27)
+}
+
+pub fn PersistedChainDigest.build(chain_id: u64, full_ancestors: [u64]) -> PersistedChainDigest {
+    let max_d = CHAIN_DIGEST_MAX_DEPTH.to_u64()
+    let trunc = full_ancestors.len() > max_d
+    let keep = if trunc { max_d } else { full_ancestors.len() }
+    let start = full_ancestors.len() - keep
+    let kept: Vec<u64> = Vec.with_capacity(keep)
+    let i = start
+    while i < full_ancestors.len() {
+        kept.push(full_ancestors[i])
+        i += 1u64
+    }
+    let digest = rolling_chain_digest(chain_id, kept)
+    PersistedChainDigest {
+        chain_id: chain_id,
+        depth: keep.to_u32(),
+        ancestor_hashes: kept,
+        cumulative_digest: digest,
+        truncated: trunc,
+    }
+}
+
+pub fn PersistedChainDigest.shared_ancestor_depth(
+    a: PersistedChainDigest,
+    b: PersistedChainDigest,
+) -> u32 {
+    if a.chain_id != b.chain_id {
+        return 0u32
+    }
+    let limit = if a.ancestor_hashes.len() < b.ancestor_hashes.len() {
+        a.ancestor_hashes.len()
+    } else {
+        b.ancestor_hashes.len()
+    }
+    let i: u64 = 0u64
+    while i < limit && a.ancestor_hashes[i] == b.ancestor_hashes[i] {
+        i += 1u64
+    }
+    i.to_u32()
+}
+
+pub linear struct SsdEvictionLease {
+    pub staged_items_count: u32,
+    pub purged_blocks_count: u32,
+    pub reclaim_bytes: u64,
+}
+
+pub fn SsdEvictionLease.acquire(plan: OffLockEvictionPlan) -> SsdEvictionLease {
+    SsdEvictionLease {
+        staged_items_count: plan.items.len().to_u32(),
+        purged_blocks_count: plan.purged_kv_blocks.len().to_u32(),
+        reclaim_bytes: plan.total_reclaim_bytes,
+    }
+}
+
+pub fn SsdEvictionLease.complete_off_lock(move lease: SsdEvictionLease) -> u64 {
+    let SsdEvictionLease { staged_items_count: _, purged_blocks_count: _, reclaim_bytes } = move lease
+    reclaim_bytes
+}
+
+@derive(Copy, Eq, Show)
+pub enum TerminalWaitTierMode {
+    PureSsdZeroRamGrowth,
+    RamCacheFastTier { max_ram_cache_bytes: u64 },
+}
+
+@derive(Copy, Eq, Show, std.SoA)
+pub struct RamFastTierSlot {
+    pub key_hash: u64,
+    pub parent_hash: u64,
+    pub chain_id: u64,
+    pub byte_size: u64,
+    pub last_tick: u64,
+    pub pinned: bool,
+    pub alive: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TerminalWaitTurnOutcome {
+    pub stored_in_ram: bool,
+    pub flushed_to_ssd: bool,
+    pub spilled_entries: u32,
+    pub resident_ram_bytes: u64,
+    pub active_ram_cache_bytes: u64,
+}
+
+pub struct TerminalWaitCacheController {
+    pub mode: TerminalWaitTierMode,
+    pub model_weight_bytes: u64,
+    pub ram_slots: RamFastTierSlot.SoA,
+    pub active_ram_cache_bytes: u64,
+    pub peak_ram_cache_bytes: u64,
+    pub tick: u64,
+    pub turn_count: u64,
+    pub ssd_flushes: u64,
+    pub spill_pass1_foreign: u64,
+    pub spill_pass2_fallback: u64,
+}
+
+pub fn TerminalWaitCacheController.new(
+    mode: TerminalWaitTierMode,
+    model_weight_bytes: u64,
+    max_ram_slots: u32,
+) -> TerminalWaitCacheController {
+    let cap = if max_ram_slots == 0u32 { 64u32 } else { max_ram_slots }
+    let slots = RamFastTierSlot.SoA.new()
+    let i: u32 = 0u32
+    while i < cap {
+        slots.push(RamFastTierSlot {
+            key_hash: 0u64,
+            parent_hash: 0u64,
+            chain_id: 0u64,
+            byte_size: 0u64,
+            last_tick: 0u64,
+            pinned: false,
+            alive: false,
+        })
+        i += 1u32
+    }
+    TerminalWaitCacheController {
+        mode: mode,
+        model_weight_bytes: model_weight_bytes,
+        ram_slots: slots,
+        active_ram_cache_bytes: 0u64,
+        peak_ram_cache_bytes: 0u64,
+        tick: 0u64,
+        turn_count: 0u64,
+        ssd_flushes: 0u64,
+        spill_pass1_foreign: 0u64,
+        spill_pass2_fallback: 0u64,
+    }
+}
+
+@inline(always)
+pub fn TerminalWaitCacheController.total_resident_ram_bytes(ctrl: TerminalWaitCacheController) -> u64 {
+    ctrl.model_weight_bytes + ctrl.active_ram_cache_bytes
+}
+
+@inline
+priv fn spill_one_ram_slot_to_ssd(
+    mut ctrl: TerminalWaitCacheController,
+    mut ssd_pool: SsdOldestCachePool,
+    protected_chain_id: u64,
+    only_foreign_chain: bool,
+) -> bool {
+    let n = ctrl.ram_slots.len()
+    let victim = n
+    let oldest = std.u64.MAX
+    let i: u64 = 0u64
+    while i < n {
+        if ctrl.ram_slots.alive[i] && !ctrl.ram_slots.pinned[i] {
+            let chain_ok = !only_foreign_chain || ctrl.ram_slots.chain_id[i] != protected_chain_id
+            if chain_ok && ctrl.ram_slots.last_tick[i] < oldest {
+                oldest = ctrl.ram_slots.last_tick[i]
+                victim = i
+            }
+        }
+        i += 1u64
+    }
+    if victim >= n {
+        return false
+    }
+
+    let kh = ctrl.ram_slots.key_hash[victim]
+    let ph = ctrl.ram_slots.parent_hash[victim]
+    let cid = ctrl.ram_slots.chain_id[victim]
+    let sz = ctrl.ram_slots.byte_size[victim]
+    let _ = ssd_pool.insert_or_recycle_in_chain(kh, ph, cid, sz, false)
+    ctrl.ram_slots.alive[victim] = false
+    ctrl.ram_slots.byte_size[victim] = 0u64
+    ctrl.active_ram_cache_bytes = if ctrl.active_ram_cache_bytes >= sz {
+        ctrl.active_ram_cache_bytes - sz
+    } else {
+        0u64
+    }
+    ctrl.ssd_flushes += 1u64
+    if only_foreign_chain {
+        ctrl.spill_pass1_foreign += 1u64
+    } else {
+        ctrl.spill_pass2_fallback += 1u64
+    }
+    true
+}
+
+@inline
+pub fn TerminalWaitCacheController.on_tool_call_pause(
+    mut ctrl: TerminalWaitCacheController,
+    mut ssd_pool: SsdOldestCachePool,
+    key_hash: u64,
+    parent_hash: u64,
+    chain_id: u64,
+    kv_bytes: u64,
+) -> TerminalWaitTurnOutcome {
+    ctrl.tick += 1u64
+    ctrl.turn_count += 1u64
+
+    match ctrl.mode {
+        .PureSsdZeroRamGrowth => {
+            let put = ssd_pool.insert_or_recycle_in_chain(key_hash, parent_hash, chain_id, kv_bytes, false)
+            if put.ok {
+                ctrl.ssd_flushes += 1u64
+            }
+            ctrl.active_ram_cache_bytes = 0u64
+            TerminalWaitTurnOutcome {
+                stored_in_ram: false,
+                flushed_to_ssd: put.ok,
+                spilled_entries: 0u32,
+                resident_ram_bytes: ctrl.model_weight_bytes,
+                active_ram_cache_bytes: 0u64,
+            }
+        }
+        .RamCacheFastTier { max_ram_cache_bytes } => {
+            if kv_bytes > max_ram_cache_bytes {
+                let put = ssd_pool.insert_or_recycle_in_chain(key_hash, parent_hash, chain_id, kv_bytes, false)
+                if put.ok {
+                    ctrl.ssd_flushes += 1u64
+                }
+                return TerminalWaitTurnOutcome {
+                    stored_in_ram: false,
+                    flushed_to_ssd: put.ok,
+                    spilled_entries: 0u32,
+                    resident_ram_bytes: ctrl.model_weight_bytes + ctrl.active_ram_cache_bytes,
+                    active_ram_cache_bytes: ctrl.active_ram_cache_bytes,
+                }
+            }
+
+            let spilled: u32 = 0u32
+            while ctrl.active_ram_cache_bytes + kv_bytes > max_ram_cache_bytes {
+                if !spill_one_ram_slot_to_ssd(mut ctrl, mut ssd_pool, chain_id, true) {
+                    break
+                }
+                spilled += 1u32
+            }
+            while ctrl.active_ram_cache_bytes + kv_bytes > max_ram_cache_bytes {
+                if !spill_one_ram_slot_to_ssd(mut ctrl, mut ssd_pool, chain_id, false) {
+                    break
+                }
+                spilled += 1u32
+            }
+
+            let target = ctrl.ram_slots.len()
+            let i: u64 = 0u64
+            while i < ctrl.ram_slots.len() {
+                if !ctrl.ram_slots.alive[i] {
+                    target = i
+                    break
+                }
+                i += 1u64
+            }
+            if target >= ctrl.ram_slots.len() {
+                if spill_one_ram_slot_to_ssd(mut ctrl, mut ssd_pool, chain_id, true)
+                    || spill_one_ram_slot_to_ssd(mut ctrl, mut ssd_pool, chain_id, false)
+                {
+                    spilled += 1u32
+                    let j: u64 = 0u64
+                    while j < ctrl.ram_slots.len() {
+                        if !ctrl.ram_slots.alive[j] {
+                            target = j
+                            break
+                        }
+                        j += 1u64
+                    }
+                }
+            }
+
+            if target < ctrl.ram_slots.len() && ctrl.active_ram_cache_bytes + kv_bytes <= max_ram_cache_bytes {
+                ctrl.ram_slots.key_hash[target] = key_hash
+                ctrl.ram_slots.parent_hash[target] = parent_hash
+                ctrl.ram_slots.chain_id[target] = chain_id
+                ctrl.ram_slots.byte_size[target] = kv_bytes
+                ctrl.ram_slots.last_tick[target] = ctrl.tick
+                ctrl.ram_slots.pinned[target] = false
+                ctrl.ram_slots.alive[target] = true
+                ctrl.active_ram_cache_bytes += kv_bytes
+                if ctrl.active_ram_cache_bytes > ctrl.peak_ram_cache_bytes {
+                    ctrl.peak_ram_cache_bytes = ctrl.active_ram_cache_bytes
+                }
+                return TerminalWaitTurnOutcome {
+                    stored_in_ram: true,
+                    flushed_to_ssd: spilled > 0u32,
+                    spilled_entries: spilled,
+                    resident_ram_bytes: ctrl.model_weight_bytes + ctrl.active_ram_cache_bytes,
+                    active_ram_cache_bytes: ctrl.active_ram_cache_bytes,
+                }
+            }
+
+            let put = ssd_pool.insert_or_recycle_in_chain(key_hash, parent_hash, chain_id, kv_bytes, false)
+            if put.ok {
+                ctrl.ssd_flushes += 1u64
+            }
+            TerminalWaitTurnOutcome {
+                stored_in_ram: false,
+                flushed_to_ssd: put.ok,
+                spilled_entries: spilled,
+                resident_ram_bytes: ctrl.model_weight_bytes + ctrl.active_ram_cache_bytes,
+                active_ram_cache_bytes: ctrl.active_ram_cache_bytes,
+            }
+        }
     }
 }

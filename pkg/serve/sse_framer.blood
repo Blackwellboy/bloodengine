@@ -1,0 +1,241 @@
+namespace bloodengine.serve
+
+/// Zero-allocation SSE wire framer writing directly into a reusable `std.bytes.Bytes` buffer
+/// using `Bytes.clear()`, `Bytes.write_spare`, `push_bytes`, `push_u64`, and 16 B/cycle ARM64 NEON
+/// `NibbleStopLut` JSON string escaping (zero per-token `std.json.encode` temporary `str` allocs!).
+pub struct SseFramer {
+    pub buf: std.bytes.Bytes,
+    pub json_escape_lut: NibbleStopLut,
+    pub frames_written: u64,
+}
+
+pub fn SseFramer.with_capacity(cap_bytes: u64) -> SseFramer {
+    let cap = if cap_bytes < 512u64 { 512u64 } else { cap_bytes }
+    SseFramer {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        json_escape_lut: NibbleStopLut.for_json_escape(),
+        frames_written: 0u64,
+    }
+}
+
+/// Expose the framed SSE wire bytes as a zero-copy `[u8]` view ready for `write_out` / socket send.
+@inline(always)
+pub fn SseFramer.frame_bytes(framer: SseFramer) -> [u8] {
+    framer.buf.view_of()
+}
+
+@inline
+priv fn hex_lower_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+/// Write a RFC-8259 JSON-escaped quoted string directly into `buf` at 16 B/cycle via `NibbleStopLut`
+/// (`0` heap allocations, `0` temporary `str` objects!).
+@inline
+pub fn push_json_escaped_bytes(
+    mut buf: std.bytes.Bytes,
+    lut: NibbleStopLut,
+    raw: [u8],
+) {
+    buf.push_byte(34u8) // '"'
+    let n = raw.len()
+    let pos: u64 = 0u64
+    let run_start: u64 = 0u64
+    while pos < n {
+        pos = lut.find_first(raw, pos, n)
+        if pos >= n {
+            break
+        }
+        let b = raw[pos]
+        if b == 34u8 || b == 92u8 || b < 32u8 {
+            if pos > run_start {
+                buf.push_bytes(raw[run_start..pos])
+            }
+            if b == 34u8 {
+                buf.push_str("\\\"")
+            } else if b == 92u8 {
+                buf.push_str("\\\\")
+            } else if b == 10u8 {
+                buf.push_str("\\n")
+            } else if b == 13u8 {
+                buf.push_str("\\r")
+            } else if b == 9u8 {
+                buf.push_str("\\t")
+            } else if b == 8u8 {
+                buf.push_str("\\b")
+            } else if b == 12u8 {
+                buf.push_str("\\f")
+            } else {
+                buf.push_str("\\u00")
+                buf.push_byte(hex_lower_digit(b >> 4u8))
+                buf.push_byte(hex_lower_digit(b & 15u8))
+            }
+            pos += 1u64
+            run_start = pos
+        } else {
+            pos += 1u64
+        }
+    }
+    if run_start < n {
+        buf.push_bytes(raw[run_start..n])
+    }
+    buf.push_byte(34u8) // '"'
+}
+
+/// Write an OpenAI `/v1/chat/completions` content delta SSE frame directly into `framer.buf` (`0` allocs!).
+@inline
+pub fn SseFramer.write_openai_content_delta(
+    mut framer: SseFramer,
+    id: [u8],
+    model: [u8],
+    content: [u8],
+) -> u64 {
+    framer.buf.clear()
+    framer.buf.push_str("data: {\"id\":")
+    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, id)
+    framer.buf.push_str(",\"object\":\"chat.completion.chunk\",\"model\":")
+    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, model)
+    framer.buf.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
+    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, content)
+    framer.buf.push_str("}}]}\n\n")
+    framer.frames_written += 1u64
+    framer.buf.len()
+}
+
+/// Write an OpenAI `/v1/chat/completions` reasoning delta SSE frame directly into `framer.buf` (`0` allocs!).
+@inline
+pub fn SseFramer.write_openai_reasoning_delta(
+    mut framer: SseFramer,
+    id: [u8],
+    model: [u8],
+    reasoning: [u8],
+) -> u64 {
+    framer.buf.clear()
+    framer.buf.push_str("data: {\"id\":")
+    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, id)
+    framer.buf.push_str(",\"object\":\"chat.completion.chunk\",\"model\":")
+    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, model)
+    framer.buf.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":")
+    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, reasoning)
+    framer.buf.push_str("}}]}\n\n")
+    framer.frames_written += 1u64
+    framer.buf.len()
+}
+
+/// Write an OpenAI tool-call argument continuation delta (omitting `id`/`type`/`name`) with `0` allocs!
+@inline
+pub fn SseFramer.write_openai_tool_args_delta(
+    mut framer: SseFramer,
+    id: [u8],
+    model: [u8],
+    call_index: u32,
+    args_delta: [u8],
+) -> u64 {
+    framer.buf.clear()
+    framer.buf.push_str("data: {\"id\":")
+    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, id)
+    framer.buf.push_str(",\"object\":\"chat.completion.chunk\",\"model\":")
+    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, model)
+    framer.buf.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":")
+    framer.buf.push_u64(call_index.to_u64())
+    framer.buf.push_str(",\"function\":{\"arguments\":")
+    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, args_delta)
+    framer.buf.push_str("}}]}}]}\n\n")
+    framer.frames_written += 1u64
+    framer.buf.len()
+}
+
+/// Write an Anthropic `/v1/messages` `text_delta` SSE event directly into `framer.buf` (`0` allocs!).
+@inline
+pub fn SseFramer.write_anthropic_text_delta(
+    mut framer: SseFramer,
+    block_index: u32,
+    text: [u8],
+) -> u64 {
+    framer.buf.clear()
+    framer.buf.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
+    framer.buf.push_u64(block_index.to_u64())
+    framer.buf.push_str(",\"delta\":{\"type\":\"text_delta\",\"text\":")
+    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, text)
+    framer.buf.push_str("}}\n\n")
+    framer.frames_written += 1u64
+    framer.buf.len()
+}
+
+/// Write an OpenAI `/v1/responses` `output_text.delta` SSE event with monotonic `seq` (`0` allocs!).
+@inline
+pub fn SseFramer.write_responses_text_delta(
+    mut framer: SseFramer,
+    seq: u64,
+    output_index: u32,
+    content_index: u32,
+    item_id: [u8],
+    delta: [u8],
+) -> u64 {
+    framer.buf.clear()
+    framer.buf.push_str("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":")
+    framer.buf.push_u64(seq)
+    framer.buf.push_str(",\"output_index\":")
+    framer.buf.push_u64(output_index.to_u64())
+    framer.buf.push_str(",\"content_index\":")
+    framer.buf.push_u64(content_index.to_u64())
+    framer.buf.push_str(",\"item_id\":")
+    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, item_id)
+    framer.buf.push_str(",\"delta\":")
+    push_json_escaped_bytes(mut framer.buf, framer.json_escape_lut, delta)
+    framer.buf.push_str("}\n\n")
+    framer.frames_written += 1u64
+    framer.buf.len()
+}
+
+/// Write SSE `: ping\n\n` keepalive frame directly via `std.bytes.Bytes.write_spare` (`0` allocs!).
+@inline
+pub fn SseFramer.write_ping_spare(mut framer: SseFramer) -> u64 {
+    framer.buf.clear()
+    let ping_bytes: [u8] = ": ping\n\n"
+    let written = framer.buf.write_spare(16u64) { mut w =>
+        w.push_bytes(ping_bytes)
+    }
+    framer.frames_written += 1u64
+    written
+}
+
+/// Zero-alloc request fast-path metadata parsed directly via `std.json.Cursor` (`0` heap allocs!).
+@derive(Copy, Eq, Show)
+pub struct RequestFastHeader {
+    pub model_len: u64,
+    pub max_tokens: u32,
+    pub stream: bool,
+}
+
+/// Zero-alloc request fast-path header inspection over raw UTF-8 JSON bytes (`0` heap allocs!).
+pub fn parse_request_fast_header(raw_json: [u8]) -> RequestFastHeader fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw_json)
+    let model_len: u64 = match cur.opt_str_raw("model")? {
+        .Some(raw) => raw.len(),
+        .None => 0u64,
+    }
+    let max_t: i64 = match cur.opt_i64("max_tokens")? {
+        .Some(v) => v,
+        .None => 1024i64,
+    }
+    let stream_flag: bool = match cur.opt_bool("stream")? {
+        .Some(b) => b,
+        .None => false,
+    }
+    let clamped = if max_t <= 0i64 { 1024u32 } else { max_t.to_u32() }
+    RequestFastHeader {
+        model_len: model_len,
+        max_tokens: clamped,
+        stream: stream_flag,
+    }
+}
+
+/// Parse `(model, max_tokens)` directly from raw request JSON via `std.json.Cursor` with clean error propagation.
+pub fn extract_request_model_and_max_tokens(raw_json: [u8]) -> (str, u32) fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw_json)
+    let model = cur.str_or("model", "")?
+    let max_t = cur.i64_or("max_tokens", 1024i64)?
+    let clamped = if max_t <= 0i64 { 1024u32 } else { max_t.to_u32() }
+    (model, clamped)
+}

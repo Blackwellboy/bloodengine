@@ -97,24 +97,110 @@ pub struct EngramShardMeta {
 /// the compiler guarantees at compile time that every async prefetch launched `lead_layers` ahead
 /// MUST be explicitly awaited/retired via `complete_engram_prefetch(move ticket)` — preventing
 /// dangling DMA buffers on SpecDec rollback or cancellation!
+/// Compile-time linear ownership handle for an in-flight async NVMe/DMA Engram gather (`io_uring` / `F_NOCACHE`).
+///
+/// Carries `dma_handle`, `staging_slot`, and `spec_epoch` with **dual linear consumers**:
+/// - `await_engram_prefetch(move ticket, mut ring_busy_mask)` on normal layer execution
+/// - `cancel_engram_prefetch(move ticket, mut ring_busy_mask)` on SpecDec rollback / cancellation
+/// making staging-buffer UAF and leaked DMA ring slots impossible at compile time!
 pub linear struct EngramPrefetchTicket {
     pub target_layer_id: u32,
     pub unique_rows: u32,
     pub byte_span: u64,
+    pub dma_handle: u64,
+    pub staging_slot: u32,
+    pub spec_epoch: u32,
 }
 
+/// Issue a ring-tracked linear Engram DMA prefetch ticket, marking `1 << staging_slot` busy.
+@inline
+pub fn issue_engram_prefetch_ring(
+    target_layer_id: u32,
+    unique_rows: u32,
+    row_bytes: u32,
+    dma_handle: u64,
+    staging_slot: u32,
+    spec_epoch: u32,
+    mut ring_busy_mask: u64,
+) -> EngramPrefetchTicket {
+    if staging_slot < 64u32 {
+        ring_busy_mask = ring_busy_mask | (1u64 << staging_slot.to_u64())
+    }
+    EngramPrefetchTicket {
+        target_layer_id: target_layer_id,
+        unique_rows: unique_rows,
+        byte_span: unique_rows.to_u64() * row_bytes.to_u64(),
+        dma_handle: dma_handle,
+        staging_slot: staging_slot,
+        spec_epoch: spec_epoch,
+    }
+}
+
+/// Issue a simple Engram prefetch ticket (legacy signature preserved).
 @inline
 pub fn issue_engram_prefetch(target_layer_id: u32, unique_rows: u32, row_bytes: u32) -> EngramPrefetchTicket {
     EngramPrefetchTicket {
         target_layer_id: target_layer_id,
         unique_rows: unique_rows,
         byte_span: unique_rows.to_u64() * row_bytes.to_u64(),
+        dma_handle: 0u64,
+        staging_slot: 0u32,
+        spec_epoch: 0u32,
     }
+}
+
+/// Linear consumer #1: await DMA completion, clear `staging_slot` bit in `ring_busy_mask`,
+/// and return `(target_layer_id, byte_span, spec_epoch)`.
+@inline
+pub fn await_engram_prefetch(
+    move ticket: EngramPrefetchTicket,
+    mut ring_busy_mask: u64,
+) -> (u32, u64, u32) {
+    let EngramPrefetchTicket {
+        target_layer_id,
+        unique_rows: _,
+        byte_span,
+        dma_handle: _,
+        staging_slot,
+        spec_epoch,
+    } = move ticket
+    if staging_slot < 64u32 {
+        ring_busy_mask = ring_busy_mask & ((1u64 << staging_slot.to_u64()) ^ std.u64.MAX)
+    }
+    (target_layer_id, byte_span, spec_epoch)
+}
+
+/// Linear consumer #2 (SpecDec rollback / cancellation safety): cancel an in-flight prefetch and
+/// release `staging_slot` in `ring_busy_mask` without committing stale rows, returning `staging_slot`.
+@inline
+pub fn cancel_engram_prefetch(
+    move ticket: EngramPrefetchTicket,
+    mut ring_busy_mask: u64,
+) -> u32 {
+    let EngramPrefetchTicket {
+        target_layer_id: _,
+        unique_rows: _,
+        byte_span: _,
+        dma_handle: _,
+        staging_slot,
+        spec_epoch: _,
+    } = move ticket
+    if staging_slot < 64u32 {
+        ring_busy_mask = ring_busy_mask & ((1u64 << staging_slot.to_u64()) ^ std.u64.MAX)
+    }
+    staging_slot
 }
 
 @inline
 pub fn complete_engram_prefetch(move ticket: EngramPrefetchTicket) -> (u32, u64) {
-    let EngramPrefetchTicket { target_layer_id, unique_rows: _, byte_span } = move ticket
+    let EngramPrefetchTicket {
+        target_layer_id,
+        unique_rows: _,
+        byte_span,
+        dma_handle: _,
+        staging_slot: _,
+        spec_epoch: _,
+    } = move ticket
     (target_layer_id, byte_span)
 }
 

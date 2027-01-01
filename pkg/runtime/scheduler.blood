@@ -9,7 +9,34 @@ pub enum SlotPhase {
     Cancelled,
 }
 
-/// Active continuous-batching request slot.
+/// Request slot flags isolating VL prefill (no HOL blocking) and greedy T==0 fast LM head.
+pub const SLOT_FLAG_IS_VL: u16 = 1u16
+pub const SLOT_FLAG_GREEDY_T0: u16 = 2u16
+pub const SLOT_FLAG_SPECDEC_ACTIVE: u16 = 4u16
+pub const SLOT_FLAG_HAS_FSM: u16 = 8u16
+pub const BATCH_NO_FSM: u32 = 4294967295u32
+
+/// Exact 64-byte Apple Silicon cache-line `@derive(std.SoA)` continuous-batching slot row
+/// (`2 rows / 128 B line`), directly exportable into C ABI v2 `BeBatchRaggedDescV2`!
+@derive(Copy, Eq, Show, std.SoA)
+pub struct BatchSlotRow {
+    pub request_id: u64,
+    pub rng_state: u64,
+    pub prompt_tokens: u32,
+    pub computed_tokens: u32,
+    pub generated_tokens: u32,
+    pub max_tokens: u32,
+    pub cached_tokens: u32,
+    pub kv_slot_id: u32,
+    pub kv_page_start: u32,
+    pub kv_page_count: u32,
+    pub active_fsm_idx: u32,
+    pub flags: u16,
+    pub phase_code: u8,
+    pub reserved: u8,
+}
+
+/// Backward-compatible struct alias for single-slot inspection.
 @derive(Copy, Show)
 pub struct RequestSlot {
     pub request_id: u64,
@@ -21,6 +48,21 @@ pub struct RequestSlot {
     pub phase: SlotPhase,
 }
 
+/// Extended continuous-batching admission parameters (VL isolation, T==0 greedy flag, per-slot RNG, KV/FSM handles).
+@derive(Copy, Eq, Show)
+pub struct BatchAdmitSpec {
+    pub request_id: u64,
+    pub prompt_tokens: u32,
+    pub cached_tokens: u32,
+    pub max_tokens: u32,
+    pub flags: u16 = 0u16,
+    pub rng_seed: u64 = 0u64,
+    pub kv_slot_id: u32 = 0u32,
+    pub kv_page_start: u32 = 0u32,
+    pub kv_page_count: u32 = 0u32,
+    pub active_fsm_idx: u32 = 4294967295u32,
+}
+
 /// One lockstep engine execution step planned by the continuous batcher.
 @derive(Copy, Eq, Show)
 pub struct StepPlan {
@@ -28,12 +70,25 @@ pub struct StepPlan {
     pub prefill_tokens: u32,
     pub decode_slots: u32,
     pub total_active_slots: u32,
+    pub greedy_t0_decode_slots: u32 = 0u32,
+    pub vl_prefill_slots: u32 = 0u32,
 }
 
-/// Continuous batching scheduler managing B=1..64 concurrent requests with chunked prefill,
-/// lifecycle advancement, and zero-allocation in-place compaction of completed/cancelled slots.
+@inline(always)
+priv fn phase_to_u8(p: SlotPhase) -> u8 {
+    match p {
+        .Prefill => 0u8,
+        .Decode => 1u8,
+        .Finished => 2u8,
+        .Cancelled => 3u8,
+    }
+}
+
+/// Columnar `@derive(std.SoA)` continuous batching scheduler managing B=1..64 concurrent requests
+/// with 64 B `BatchSlotRow.SoA`, VL/greedy-T0 flags, exact per-slot RNG preservation across
+/// solo↔batch transitions, and zero-allocation in-place compaction!
 pub struct BatchScheduler {
-    pub slots: Vec<RequestSlot>,
+    pub slots: BatchSlotRow.SoA,
     pub prefill_chunk_size: u32,
     pub steps_planned: u64,
     pub completed_slots: u64,
@@ -43,7 +98,7 @@ pub struct BatchScheduler {
 pub fn BatchScheduler.new(prefill_chunk_size: u32) -> BatchScheduler {
     let chunk = if prefill_chunk_size == 0 { 2048 } else { prefill_chunk_size }
     BatchScheduler {
-        slots: [],
+        slots: BatchSlotRow.SoA.new(),
         prefill_chunk_size: chunk,
         steps_planned: 0,
         completed_slots: 0,
@@ -51,8 +106,25 @@ pub fn BatchScheduler.new(prefill_chunk_size: u32) -> BatchScheduler {
     }
 }
 
-/// Remove all `.Finished` and `.Cancelled` slots in-place (preserving FIFO order, `0` heap allocs!).
-/// Returns the number of reclaimed slots.
+@inline
+priv fn copy_slot_row(mut s: BatchSlotRow.SoA, dst: u64, src: u64) {
+    s.request_id[dst] = s.request_id[src]
+    s.rng_state[dst] = s.rng_state[src]
+    s.prompt_tokens[dst] = s.prompt_tokens[src]
+    s.computed_tokens[dst] = s.computed_tokens[src]
+    s.generated_tokens[dst] = s.generated_tokens[src]
+    s.max_tokens[dst] = s.max_tokens[src]
+    s.cached_tokens[dst] = s.cached_tokens[src]
+    s.kv_slot_id[dst] = s.kv_slot_id[src]
+    s.kv_page_start[dst] = s.kv_page_start[src]
+    s.kv_page_count[dst] = s.kv_page_count[src]
+    s.active_fsm_idx[dst] = s.active_fsm_idx[src]
+    s.flags[dst] = s.flags[src]
+    s.phase_code[dst] = s.phase_code[src]
+    s.reserved[dst] = s.reserved[src]
+}
+
+/// Remove all `.Finished` and `.Cancelled` slots in-place across columnar `BatchSlotRow.SoA` (`0` allocs!).
 @inline
 pub fn BatchScheduler.compact(mut sched: BatchScheduler) -> u32 {
     let n = sched.slots.len()
@@ -60,37 +132,36 @@ pub fn BatchScheduler.compact(mut sched: BatchScheduler) -> u32 {
     let read_idx: u64 = 0u64
     let removed: u32 = 0u32
     while read_idx < n {
-        let ph = sched.slots[read_idx].phase
-        if ph == .Finished {
+        let ph = sched.slots.phase_code[read_idx]
+        if ph == 2u8 {
             sched.completed_slots += 1u64
             removed += 1u32
-        } else if ph == .Cancelled {
+        } else if ph == 3u8 {
             sched.cancelled_slots += 1u64
             removed += 1u32
         } else {
             if write_idx != read_idx {
-                sched.slots[write_idx] = sched.slots[read_idx]
+                copy_slot_row(mut sched.slots, write_idx, read_idx)
             }
             write_idx += 1u64
         }
         read_idx += 1u64
     }
     while sched.slots.len() > write_idx {
-        let _ = sched.slots.pop() catch {
-            std.NotFound { .. } => { break }
-        }
+        let _ = sched.slots.pop()
     }
     removed
 }
 
-/// Count currently live (`.Prefill` or `.Decode`) slots.
+/// Count currently live (`.Prefill` or `.Decode`) slots reading ONLY `slots.phase_code` (`1 B/slot`!).
 @inline
 pub fn BatchScheduler.active_count(sched: BatchScheduler) -> u32 {
     let active: u32 = 0u32
     let i: u64 = 0u64
-    while i < sched.slots.len() {
-        let ph = sched.slots[i].phase
-        if ph == .Prefill || ph == .Decode {
+    let n = sched.slots.len()
+    while i < n {
+        let ph = sched.slots.phase_code[i]
+        if ph == 0u8 || ph == 1u8 {
             active += 1u32
         }
         i += 1u64
@@ -98,8 +169,34 @@ pub fn BatchScheduler.active_count(sched: BatchScheduler) -> u32 {
     active
 }
 
+/// Admit a request with full 64 B `BatchSlotRow` metadata (VL isolation, greedy T==0 flag, RNG seed, KV/FSM).
+pub fn BatchScheduler.admit_spec(mut sched: BatchScheduler, spec: BatchAdmitSpec) {
+    let _ = sched.compact()
+    let clamped_cached = if spec.cached_tokens > spec.prompt_tokens { spec.prompt_tokens } else { spec.cached_tokens }
+    if clamped_cached >= spec.prompt_tokens && spec.max_tokens == 0u32 {
+        sched.completed_slots += 1u64
+        return
+    }
+    let init_ph = if clamped_cached >= spec.prompt_tokens { phase_to_u8(.Decode) } else { phase_to_u8(.Prefill) }
+    sched.slots.push(BatchSlotRow {
+        request_id: spec.request_id,
+        rng_state: spec.rng_seed,
+        prompt_tokens: spec.prompt_tokens,
+        computed_tokens: clamped_cached,
+        generated_tokens: 0u32,
+        max_tokens: spec.max_tokens,
+        cached_tokens: clamped_cached,
+        kv_slot_id: spec.kv_slot_id,
+        kv_page_start: spec.kv_page_start,
+        kv_page_count: spec.kv_page_count,
+        active_fsm_idx: spec.active_fsm_idx,
+        flags: spec.flags,
+        phase_code: init_ph,
+        reserved: 0u8,
+    })
+}
+
 /// Admit a new request into the batch scheduler (reusing `cached_tokens` from prefix cache).
-/// Compacts any completed/cancelled slots first so sustained multi-turn traffic never leaks slots.
 pub fn BatchScheduler.admit(
     mut sched: BatchScheduler,
     request_id: u64,
@@ -107,32 +204,23 @@ pub fn BatchScheduler.admit(
     cached_tokens: u32,
     max_tokens: u32,
 ) {
-    let _ = sched.compact()
-    let clamped_cached = if cached_tokens > prompt_tokens { prompt_tokens } else { cached_tokens }
-    if clamped_cached >= prompt_tokens && max_tokens == 0u32 {
-        sched.completed_slots += 1u64
-        return
-    }
-    let initial_phase: SlotPhase = if clamped_cached >= prompt_tokens { .Decode } else { .Prefill }
-    sched.slots.push(RequestSlot {
+    sched.admit_spec(BatchAdmitSpec {
         request_id: request_id,
         prompt_tokens: prompt_tokens,
-        computed_tokens: clamped_cached,
-        generated_tokens: 0,
+        cached_tokens: cached_tokens,
         max_tokens: max_tokens,
-        cached_tokens: clamped_cached,
-        phase: initial_phase,
     })
 }
 
 /// Mark an active request as finished (e.g. on EOS stop token) and compact immediately (`0` allocs).
 pub fn BatchScheduler.finish(mut sched: BatchScheduler, request_id: u64) -> bool {
     let i: u64 = 0u64
-    while i < sched.slots.len() {
-        if sched.slots[i].request_id == request_id {
-            let ph = sched.slots[i].phase
-            if ph == .Prefill || ph == .Decode {
-                sched.slots[i].phase = .Finished
+    let n = sched.slots.len()
+    while i < n {
+        if sched.slots.request_id[i] == request_id {
+            let ph = sched.slots.phase_code[i]
+            if ph == 0u8 || ph == 1u8 {
+                sched.slots.phase_code[i] = 2u8
                 let _ = sched.compact()
                 return true
             }
@@ -142,21 +230,20 @@ pub fn BatchScheduler.finish(mut sched: BatchScheduler, request_id: u64) -> bool
     false
 }
 
-/// Advance a `.Decode` slot by `emitted_tokens` (e.g. SpecDec multi-token verification commit),
-/// transitioning to `.Finished` and compacting if `generated_tokens >= max_tokens` (`0` allocs).
+/// Advance a `.Decode` slot by `emitted_tokens` (SpecDec multi-token verification commit, `0` allocs).
 pub fn BatchScheduler.advance_decode(mut sched: BatchScheduler, request_id: u64, emitted_tokens: u32) -> bool {
     let i: u64 = 0u64
-    while i < sched.slots.len() {
-        if sched.slots[i].request_id == request_id && sched.slots[i].phase == .Decode {
-            let rem = if sched.slots[i].max_tokens > sched.slots[i].generated_tokens {
-                sched.slots[i].max_tokens - sched.slots[i].generated_tokens
-            } else {
-                0u32
-            }
+    let n = sched.slots.len()
+    while i < n {
+        if sched.slots.request_id[i] == request_id && sched.slots.phase_code[i] == 1u8 {
+            let max_t = sched.slots.max_tokens[i]
+            let gen_t = sched.slots.generated_tokens[i]
+            let rem = if max_t > gen_t { max_t - gen_t } else { 0u32 }
             let add = if emitted_tokens < rem { emitted_tokens } else { rem }
-            sched.slots[i].generated_tokens = sched.slots[i].generated_tokens + add
-            if sched.slots[i].generated_tokens >= sched.slots[i].max_tokens {
-                sched.slots[i].phase = .Finished
+            let next_gen = gen_t + add
+            sched.slots.generated_tokens[i] = next_gen
+            if next_gen >= max_t {
+                sched.slots.phase_code[i] = 2u8
                 let _ = sched.compact()
             }
             return true
@@ -166,14 +253,15 @@ pub fn BatchScheduler.advance_decode(mut sched: BatchScheduler, request_id: u64,
     false
 }
 
-/// Cancel an active request by ID and compact immediately (returns true if found).
+/// Cancel an active request by ID and compact immediately (`0` allocs).
 pub fn BatchScheduler.cancel(mut sched: BatchScheduler, request_id: u64) -> bool {
     let i: u64 = 0u64
-    while i < sched.slots.len() {
-        if sched.slots[i].request_id == request_id {
-            let ph = sched.slots[i].phase
-            if ph != .Cancelled && ph != .Finished {
-                sched.slots[i].phase = .Cancelled
+    let n = sched.slots.len()
+    while i < n {
+        if sched.slots.request_id[i] == request_id {
+            let ph = sched.slots.phase_code[i]
+            if ph != 2u8 && ph != 3u8 {
+                sched.slots.phase_code[i] = 3u8
                 let _ = sched.compact()
                 return true
             }
@@ -183,67 +271,85 @@ pub fn BatchScheduler.cancel(mut sched: BatchScheduler, request_id: u64) -> bool
     false
 }
 
-/// Plan and advance the next chunked-prefill + concurrent-decode step, then compact all
-/// `.Finished` and `.Cancelled` slots in-place (`@budget(max_heap_allocs: 0, max_buffer_copies: 0)`!).
+/// Plan and advance the next chunked-prefill + concurrent-decode step over columnar `BatchSlotRow.SoA`,
+/// tracking `greedy_t0_decode_slots` and `vl_prefill_slots` with `0` heap allocs!
 pub fn BatchScheduler.plan_next_step(mut sched: BatchScheduler) -> StepPlan {
     sched.steps_planned += 1u64
     let prefill_slots: u32 = 0u32
     let prefill_tokens: u32 = 0u32
     let decode_slots: u32 = 0u32
+    let greedy_t0: u32 = 0u32
+    let vl_prefill: u32 = 0u32
     let active: u32 = 0u32
     let remaining_budget = sched.prefill_chunk_size
 
     let i: u64 = 0u64
     let n = sched.slots.len()
     while i < n {
-        match sched.slots[i].phase {
-            .Prefill => {
-                if sched.slots[i].computed_tokens >= sched.slots[i].prompt_tokens {
-                    if sched.slots[i].generated_tokens >= sched.slots[i].max_tokens {
-                        sched.slots[i].phase = .Finished
-                    } else {
-                        sched.slots[i].phase = .Decode
-                        active += 1u32
-                        decode_slots += 1u32
-                        sched.slots[i].generated_tokens += 1u32
-                        if sched.slots[i].generated_tokens >= sched.slots[i].max_tokens {
-                            sched.slots[i].phase = .Finished
-                        }
-                    }
+        let ph = sched.slots.phase_code[i]
+        let flags = sched.slots.flags[i]
+        if ph == 0u8 {
+            let comp = sched.slots.computed_tokens[i]
+            let ptok = sched.slots.prompt_tokens[i]
+            if comp >= ptok {
+                let gen = sched.slots.generated_tokens[i]
+                let max_t = sched.slots.max_tokens[i]
+                if gen >= max_t {
+                    sched.slots.phase_code[i] = 2u8
                 } else {
+                    sched.slots.phase_code[i] = 1u8
                     active += 1u32
-                    if remaining_budget > 0u32 {
-                        let rem = sched.slots[i].prompt_tokens - sched.slots[i].computed_tokens
-                        let take = if rem < remaining_budget { rem } else { remaining_budget }
-                        if take > 0u32 {
-                            prefill_slots += 1u32
-                            prefill_tokens += take
-                            remaining_budget -= take
-                            sched.slots[i].computed_tokens += take
-                            if sched.slots[i].computed_tokens >= sched.slots[i].prompt_tokens {
-                                sched.slots[i].phase = if sched.slots[i].generated_tokens >= sched.slots[i].max_tokens {
-                                    .Finished
-                                } else {
-                                    .Decode
-                                }
+                    decode_slots += 1u32
+                    if (flags & SLOT_FLAG_GREEDY_T0) != 0u16 {
+                        greedy_t0 += 1u32
+                    }
+                    let next_gen = gen + 1u32
+                    sched.slots.generated_tokens[i] = next_gen
+                    if next_gen >= max_t {
+                        sched.slots.phase_code[i] = 2u8
+                    }
+                }
+            } else {
+                active += 1u32
+                if remaining_budget > 0u32 {
+                    let rem = ptok - comp
+                    let take = if rem < remaining_budget { rem } else { remaining_budget }
+                    if take > 0u32 {
+                        prefill_slots += 1u32
+                        prefill_tokens += take
+                        if (flags & SLOT_FLAG_IS_VL) != 0u16 {
+                            vl_prefill += 1u32
+                        }
+                        remaining_budget -= take
+                        let next_comp = comp + take
+                        sched.slots.computed_tokens[i] = next_comp
+                        if next_comp >= ptok {
+                            sched.slots.phase_code[i] = if sched.slots.generated_tokens[i] >= sched.slots.max_tokens[i] {
+                                2u8
+                            } else {
+                                1u8
                             }
                         }
                     }
                 }
-            },
-            .Decode => {
-                if sched.slots[i].generated_tokens >= sched.slots[i].max_tokens {
-                    sched.slots[i].phase = .Finished
-                } else {
-                    active += 1u32
-                    decode_slots += 1u32
-                    sched.slots[i].generated_tokens += 1u32
-                    if sched.slots[i].generated_tokens >= sched.slots[i].max_tokens {
-                        sched.slots[i].phase = .Finished
-                    }
+            }
+        } else if ph == 1u8 {
+            let gen = sched.slots.generated_tokens[i]
+            let max_t = sched.slots.max_tokens[i]
+            if gen >= max_t {
+                sched.slots.phase_code[i] = 2u8
+            } else {
+                active += 1u32
+                decode_slots += 1u32
+                if (flags & SLOT_FLAG_GREEDY_T0) != 0u16 {
+                    greedy_t0 += 1u32
                 }
-            },
-            .Finished | .Cancelled => {},
+                let next_gen = gen + 1u32
+                sched.slots.generated_tokens[i] = next_gen
+                if next_gen >= max_t {
+                    sched.slots.phase_code[i] = 2u8
+                }
+            }
         }
         i += 1u64
     }
@@ -255,5 +361,7 @@ pub fn BatchScheduler.plan_next_step(mut sched: BatchScheduler) -> StepPlan {
         prefill_tokens: prefill_tokens,
         decode_slots: decode_slots,
         total_active_slots: active,
+        greedy_t0_decode_slots: greedy_t0,
+        vl_prefill_slots: vl_prefill,
     }
 }

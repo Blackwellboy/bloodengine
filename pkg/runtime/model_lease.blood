@@ -1,0 +1,109 @@
+namespace bloodengine.runtime
+
+/// macOS `vm_statistics64` page counters used to compute true reclaimable host unified RAM.
+@derive(Copy, Eq, Show)
+pub struct MacOsVmPageCounts {
+    pub free_pages: u64,
+    pub file_backed_pages: u64,
+    pub purgeable_pages: u64,
+    pub speculative_pages: u64,
+    pub internal_pages: u64,
+    pub page_size: u64 = 16384u64,
+}
+
+/// Exact macOS reclaimable host RAM formula:
+/// `(free + file_backed + purgeable - speculative) * page_size`!
+/// CRITICAL: NEVER subtract `internal_pages` (wired/anonymous process pages are already excluded from
+/// `free + file_backed + purgeable`, so subtracting `internal` would double-count and trigger false OOMs!).
+@inline
+pub fn macos_reclaimable_ram_bytes(stats: MacOsVmPageCounts) -> u64 {
+    let psize = if stats.page_size == 0u64 { 16384u64 } else { stats.page_size }
+    let gross = stats.free_pages + stats.file_backed_pages + stats.purgeable_pages
+    let net_pages = if gross > stats.speculative_pages {
+        gross - stats.speculative_pages
+    } else {
+        0u64
+    }
+    net_pages * psize
+}
+
+/// Host residency accounting tracker updated exclusively through `linear struct ModelLease`.
+@derive(Copy, Eq, Show)
+pub struct ModelResidencyTracker {
+    pub active_model_count: u32,
+    pub total_wired_bytes: u64,
+    pub active_residency_sets: u32,
+    pub total_acquires: u64,
+    pub total_releases: u64,
+}
+
+pub fn ModelResidencyTracker.new() -> ModelResidencyTracker {
+    ModelResidencyTracker {
+        active_model_count: 0u32,
+        total_wired_bytes: 0u64,
+        active_residency_sets: 0u32,
+        total_acquires: 0u64,
+        total_releases: 0u64,
+    }
+}
+
+/// Compile-time Blood `linear struct` model lease (`0` drop flags, `0` atomics):
+/// Tracks loaded model handle, gated `MTLResidencySet` ID, and wired weight bytes against
+/// `UnifiedMemoryPolicy` — guarantees clean residency teardown via `release_model_lease(move lease)`
+/// before any model swap or process exit!
+pub linear struct ModelLease {
+    pub model_handle: u64,
+    pub residency_set_id: u64,
+    pub wired_bytes: u64,
+    pub uses_residency_set: bool,
+}
+
+/// Acquire a `linear struct ModelLease`, automatically gating `MTLResidencySet` activation on
+/// `policy.safe_wired_bytes` so `<= 25 GiB` compact Macs never exceed Apple Silicon's wired ceiling!
+@inline
+pub fn acquire_model_lease(
+    model_handle: u64,
+    weight_bytes: u64,
+    residency_set_id: u64,
+    policy: UnifiedMemoryPolicy,
+    mut tracker: ModelResidencyTracker,
+) -> ModelLease {
+    let fits_wired = residency_set_id != 0u64
+        && (tracker.total_wired_bytes + weight_bytes) <= policy.safe_wired_bytes
+    let wired = if fits_wired { weight_bytes } else { 0u64 }
+    tracker.active_model_count += 1u32
+    tracker.total_wired_bytes += wired
+    if fits_wired {
+        tracker.active_residency_sets += 1u32
+    }
+    tracker.total_acquires += 1u64
+
+    ModelLease {
+        model_handle: model_handle,
+        residency_set_id: if fits_wired { residency_set_id } else { 0u64 },
+        wired_bytes: wired,
+        uses_residency_set: fits_wired,
+    }
+}
+
+/// Explicitly consume `ModelLease`, tearing down `MTLResidencySet` and releasing wired byte accounting.
+@inline
+pub fn release_model_lease(
+    move lease: ModelLease,
+    mut tracker: ModelResidencyTracker,
+) -> u64 {
+    let ModelLease { model_handle, residency_set_id: _, wired_bytes, uses_residency_set } = move lease
+    if tracker.active_model_count > 0u32 {
+        tracker.active_model_count -= 1u32
+    }
+    tracker.total_wired_bytes = if tracker.total_wired_bytes >= wired_bytes {
+        tracker.total_wired_bytes - wired_bytes
+    } else {
+        0u64
+    }
+    if uses_residency_set && tracker.active_residency_sets > 0u32 {
+        tracker.active_residency_sets -= 1u32
+    }
+    tracker.total_releases += 1u64
+    model_handle
+}

@@ -198,3 +198,109 @@ test "live metal 3 half8x8 m5 nax int8 hybrid ssm and macos f_nocache o1 ssd evi
         }
     }
 }
+
+// ============================================================================
+// Wave 12A-2: C ABI v2 64 B Descriptors, Linear 3-Slot Overlap Ring & AppNapLease
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_metal_overlap_cycle(mut ring: MetalOverlapRing) -> u64 fails { MetalError } {
+    let total: u64 = 0u64
+    let step: u32 = 0u32
+    while step < 9u32 {
+        let t = ring.submit_batch(4u32)?
+        let res = await_metal_batch(move t, mut ring)
+        total += res.1 + res.2.to_u64()
+        step += 1u32
+    }
+    total
+}
+
+priv fn try_submit_expect_full(mut ring: MetalOverlapRing) -> bool fails { MetalError } {
+    let extra = ring.submit_batch(4u32) catch {
+        MetalError.DispatchFailed => { return true },
+        _ => ?,
+    }
+    let _ = await_metal_batch(move extra, mut ring)
+    false
+}
+
+test "wave12a2: exact 64B C ABI v2 descriptors, 3-slot linear MetalOverlapRing, and AppNapLease" {
+    assert std.mem.size_of<BeBatchRaggedDescV2>() == 64u64
+    assert std.mem.size_of<BeStepPlanV2>() == 64u64
+
+    let desc = BeBatchRaggedDescV2 {
+        abi_version: 2u32,
+        active_slots: 8u32,
+        prefill_slots: 2u32,
+        decode_slots: 6u32,
+        total_prefill_tokens: 1024u32,
+        greedy_t0_slots: 4u32,
+        vl_prefill_slots: 1u32,
+        flags: 0u32,
+        request_ids_ptr: 0x1000u64,
+        kv_page_starts_ptr: 0x2000u64,
+        kv_page_counts_ptr: 0x3000u64,
+        rng_states_ptr: 0x4000u64,
+    }
+    assert desc.abi_version == 2u32 && desc.active_slots == 8u32
+
+    let plan = BeStepPlanV2 {
+        step_seq: 7u64,
+        gpu_elapsed_us: 142.5,
+        scratch_bytes_used: 65536u64,
+        kv_bytes_resident: 1048576u64,
+        ring_slot: 1u32,
+        emitted_tokens: 4u32,
+        argmax_token_id: 9912i32,
+        verify_accepted: 3u32,
+        status_code: 0i32,
+        flags: 0u32,
+        reserved0: 0u32,
+        reserved1: 0u32,
+    }
+    assert plan.step_seq == 7u64 && plan.emitted_tokens == 4u32
+
+    // Fill all 3 ring slots with compile-time linear tickets (consuming prior tickets on any error exit!)
+    let ring = MetalOverlapRing.new()
+    let t0 = ring.submit_batch(1u32)?
+    let t1 = ring.submit_batch(2u32) catch {
+        e => {
+            let _ = await_metal_batch(move t0, mut ring)
+            fail e
+        },
+    }
+    let t2 = ring.submit_batch(3u32) catch {
+        e => {
+            let _ = await_metal_batch(move t0, mut ring)
+            let _ = await_metal_batch(move t1, mut ring)
+            fail e
+        },
+    }
+    assert ring.busy_mask == 7u8
+    let fourth_failed = try_submit_expect_full(mut ring) catch {
+        e => {
+            let _ = await_metal_batch(move t0, mut ring)
+            let _ = await_metal_batch(move t1, mut ring)
+            let _ = await_metal_batch(move t2, mut ring)
+            fail e
+        },
+    }
+    assert fourth_failed
+
+    let r0 = await_metal_batch(move t0, mut ring)
+    let r1 = await_metal_batch(move t1, mut ring)
+    let r2 = await_metal_batch(move t2, mut ring)
+    assert r0.0 == 0u32 && r1.0 == 1u32 && r2.0 == 2u32
+    assert ring.busy_mask == 0u8 && ring.total_submitted == 3u64 && ring.total_awaited == 3u64
+
+    // Zero-alloc 9-step pipelined submit/await cycle (`@budget(0, 0)`)!
+    let sum = zero_alloc_metal_overlap_cycle(mut ring)?
+    assert sum > 0u64 && ring.busy_mask == 0u8 && ring.total_awaited == 12u64
+
+    // Linear AppNapLease guarantees clean release
+    let nap = acquire_app_nap_lease(0u64)
+    assert release_app_nap_lease(move nap) == 1u64
+    let nap2 = acquire_app_nap_lease(42u64)
+    assert release_app_nap_lease(move nap2) == 42u64
+}

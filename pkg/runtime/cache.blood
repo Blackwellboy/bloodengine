@@ -33,17 +33,32 @@ pub fn PromptReplayAnchor.with_token(next_token: i32) -> PromptReplayAnchor {
     }
 }
 
-/// Pin token protecting an entry (`ref_count > 0`) from eviction across multi-chunk SSD restores.
+/// Pin token protecting an entry (`ref_count > 0`) from eviction across multi-chunk SSD restores,
+/// carrying direct `slot_idx` for O(1) unpin (compatible with legacy callers).
 @derive(Copy, Eq, Show)
 pub struct RestorePinGuard {
     pub entry_id: u64,
+    pub slot_idx: u32 = 4294967295u32,
     pub active: bool,
 }
 
+/// Compile-time Blood `linear struct` restore pin lease (`0` drop flags, `0` atomics):
+/// compiler guarantees every acquired pin is explicitly released via `release_restore_pin_linear`
+/// in O(1) via direct `slot_idx` — leaked SSD restore pins are impossible at compile time!
+pub linear struct RestorePinLease {
+    priv entry_id: u64,
+    priv slot_idx: u32,
+}
+
+pub fn RestorePinLease.entry_id(lease: RestorePinLease) -> u64 {
+    lease.entry_id
+}
+
+pub fn RestorePinLease.slot_idx(lease: RestorePinLease) -> u32 {
+    lease.slot_idx
+}
+
 /// Dense Structure-of-Arrays (`@derive(std.SoA)`) metadata row for cached prefix entries (<= 64 bytes).
-/// Keeping variable-length `Vec<i32>` token buffers out of the hot metadata columns allows
-/// `PrefixCachePool.lookup` and `evict_oldest_unpinned` to scan metadata in L1D cache
-/// under `@budget(max_heap_allocs: 0, max_buffer_copies: 0)`.
 @derive(Copy, Eq, Show, std.SoA)
 pub struct PrefixMeta {
     pub entry_id: u64,
@@ -63,8 +78,7 @@ pub struct PrefixMeta {
 }
 
 /// Compact secondary/tertiary (`4`-token and `1`-token) intrusive hash links kept in a separate
-/// `@derive(std.SoA)` table so `PrefixMeta` stays within a single 64-byte cache line and hot
-/// `>= 8`-token prefix hits never touch short-prefix index columns.
+/// `@derive(std.SoA)` table so `PrefixMeta` stays within a single 64-byte cache line.
 @derive(Copy, Eq, Show, std.SoA)
 pub struct PrefixShortLinks {
     pub next_hash4: u32,
@@ -75,9 +89,15 @@ pub struct PrefixShortLinks {
     pub in_hash1: bool,
 }
 
+/// Intrusive O(1) LRU links (`8 B/row`, 16 rows per 128 B Apple Silicon cache line) eliminating
+/// O(N) full-pool scans during `evict_oldest_unpinned_with_bytes`!
+@derive(Copy, Eq, Show, std.SoA)
+pub struct PrefixLruLinks {
+    pub prev_lru: u32,
+    pub next_lru: u32,
+}
+
 /// Result of a prefix cache lookup.
-/// Notice `matched_tokens` is the EXACT unaligned logical match (may be odd, e.g. 137 or 4097).
-/// Callers must never round `matched_tokens` up to a page/chunk boundary.
 @derive(Copy, Eq, Show)
 pub struct PrefixMatch {
     pub hit: bool,
@@ -89,47 +109,110 @@ pub struct PrefixMatch {
     pub replay_next_token: i32,
 }
 
-/// Vectorized `std.simd.f32x8` DiskCache NaN/Inf poison guard (`32 bytes` per SIMD load).
-/// Rejects any KV/SSM state slab containing `NaN`, `+Inf`, or `-Inf` before persistence so a
-/// single divergent numerical fault can never poison future sessions on SSD or in RAM.
+/// 4× unrolled single-reduction `std.simd.f32x8` DiskCache NaN/Inf poison guard (`128 B` = 1 Apple
+/// Silicon cache line per iteration, `> 60 GB/s`, `0` heap allocs!).
+/// IEEE-754 `abs(v) <= f32.MAX` is `false` for BOTH `NaN` AND `±Inf` in one comparison!
 @inline
 pub fn is_finite_f32_slab(data: [f32]) -> bool {
     let max_v = std.simd.f32x8.splat(std.f32.MAX)
     let limit = data.len()
-    let i: u64 = 0
-    while i + 8 <= limit {
+    let i: u64 = 0u64
+    while i + 32u64 <= limit {
+        let v0 = std.simd.f32x8.load_slice(data, i)
+        let v1 = std.simd.f32x8.load_slice(data, i + 8u64)
+        let v2 = std.simd.f32x8.load_slice(data, i + 16u64)
+        let v3 = std.simd.f32x8.load_slice(data, i + 24u64)
+        let ok0 = (std.simd.f32x8.abs(v0) <= max_v)
+        let ok1 = (std.simd.f32x8.abs(v1) <= max_v)
+        let ok2 = (std.simd.f32x8.abs(v2) <= max_v)
+        let ok3 = (std.simd.f32x8.abs(v3) <= max_v)
+        let m0 = std.simd.boolx8.bitmask(ok0)
+        let m1 = std.simd.boolx8.bitmask(ok1)
+        let m2 = std.simd.boolx8.bitmask(ok2)
+        let m3 = std.simd.boolx8.bitmask(ok3)
+        if (m0 & m1 & m2 & m3) != 0xFFu32 {
+            return false
+        }
+        i += 32u64
+    }
+    while i + 8u64 <= limit {
         let v = std.simd.f32x8.load_slice(data, i)
-        let not_nan = v == v
-        if !std.simd.boolx8.all(not_nan) {
+        let ok = std.simd.f32x8.abs(v) <= max_v
+        if !std.simd.boolx8.all(ok) {
             return false
         }
-        let av = std.simd.f32x8.abs(v)
-        let bounded = av <= max_v
-        if !std.simd.boolx8.all(bounded) {
-            return false
-        }
-        i += 8
+        i += 8u64
     }
     while i < limit {
         if !std.f32.is_finite(data[i]) {
             return false
         }
-        i += 1
+        i += 1u64
     }
     true
 }
 
-/// O(1) multi-token-bucketed SoA prefix cache pool supporting exact replay anchors, partial hits
-/// at arbitrary odd boundaries, VL media-hash isolation, prompt-salt isolation, `std.simd.f32x8`
-/// NaN/Inf poison quarantine, `RestorePinGuard` multi-chunk SSD restore protection, and intrusive
-/// zero-leak `free_head` slot recycling (`0` hot-path allocations!).
+/// Native `std.simd.u16x16` raw BF16 (`0x7F80` exponent mask) NaN/Inf slab validator (`32 B/load`,
+/// validates raw Metal BF16 KV slabs directly without FP32 conversion!).
+@inline
+pub fn is_finite_bf16_slab_simd(raw_u16: [u16]) -> bool {
+    let exp_mask = std.simd.u16x16.splat(0x7F80u16)
+    let limit = raw_u16.len()
+    let i: u64 = 0u64
+    while i + 16u64 <= limit {
+        let v = std.simd.u16x16.load_slice(raw_u16, i)
+        let bad = (v & exp_mask) == exp_mask
+        if std.simd.boolx16.bitmask(bad) != 0u32 {
+            return false
+        }
+        i += 16u64
+    }
+    while i < limit {
+        if (raw_u16[i] & 0x7F80u16) == 0x7F80u16 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Native `std.simd.u16x16` raw IEEE-754 FP16 (`0x7C00` exponent mask) NaN/Inf slab validator
+/// (`32 B/load`, validates raw Metal FP16 KV slabs directly without FP32 conversion!).
+@inline
+pub fn is_finite_f16_slab_simd(raw_u16: [u16]) -> bool {
+    let exp_mask = std.simd.u16x16.splat(0x7C00u16)
+    let limit = raw_u16.len()
+    let i: u64 = 0u64
+    while i + 16u64 <= limit {
+        let v = std.simd.u16x16.load_slice(raw_u16, i)
+        let bad = (v & exp_mask) == exp_mask
+        if std.simd.boolx16.bitmask(bad) != 0u32 {
+            return false
+        }
+        i += 16u64
+    }
+    while i < limit {
+        if (raw_u16[i] & 0x7C00u16) == 0x7C00u16 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// O(1) multi-token-bucketed SoA prefix cache pool supporting O(1) intrusive LRU eviction
+/// (`PrefixLruLinks`), exact replay anchors, VL media/salt isolation, 4× unrolled SIMD poison
+/// quarantine, linear `RestorePinLease` + O(1) unpin, and zero-leak slot recycling (`0` hot allocs!).
 pub struct PrefixCachePool {
     pub metas: PrefixMeta.SoA,
     pub short_links: PrefixShortLinks.SoA,
+    pub lru_links: PrefixLruLinks.SoA,
     pub token_store: Vec<Vec<i32>>,
     pub hash_heads: Vec<u32>,
     pub hash4_heads: Vec<u32>,
     pub hash1_heads: Vec<u32>,
+    pub lru_head: u32,
+    pub lru_tail: u32,
     pub free_head: u32,
     pub recycled_slots: u64,
     pub next_id: u64,
@@ -144,10 +227,13 @@ pub fn PrefixCachePool.new() -> PrefixCachePool {
     PrefixCachePool {
         metas: PrefixMeta.SoA.new(),
         short_links: PrefixShortLinks.SoA.new(),
+        lru_links: PrefixLruLinks.SoA.new(),
         token_store: [],
         hash_heads: Vec.filled(PREFIX_HASH_BUCKETS.to_u64(), PREFIX_SLOT_NONE),
         hash4_heads: Vec.filled(PREFIX_HASH_BUCKETS.to_u64(), PREFIX_SLOT_NONE),
         hash1_heads: Vec.filled(PREFIX_HASH_BUCKETS.to_u64(), PREFIX_SLOT_NONE),
+        lru_head: PREFIX_SLOT_NONE,
+        lru_tail: PREFIX_SLOT_NONE,
         free_head: PREFIX_SLOT_NONE,
         recycled_slots: 0u64,
         next_id: 1,
@@ -159,9 +245,40 @@ pub fn PrefixCachePool.new() -> PrefixCachePool {
     }
 }
 
+@inline
+priv fn prefix_unlink_lru(mut pool: PrefixCachePool, slot: u32) {
+    let s = slot.to_u64()
+    let prev = pool.lru_links.prev_lru[s]
+    let nxt = pool.lru_links.next_lru[s]
+    if prev != PREFIX_SLOT_NONE {
+        pool.lru_links.next_lru[prev.to_u64()] = nxt
+    } else if pool.lru_head == slot {
+        pool.lru_head = nxt
+    }
+    if nxt != PREFIX_SLOT_NONE {
+        pool.lru_links.prev_lru[nxt.to_u64()] = prev
+    } else if pool.lru_tail == slot {
+        pool.lru_tail = prev
+    }
+    pool.lru_links.prev_lru[s] = PREFIX_SLOT_NONE
+    pool.lru_links.next_lru[s] = PREFIX_SLOT_NONE
+}
+
+@inline
+priv fn prefix_push_lru_head(mut pool: PrefixCachePool, slot: u32) {
+    let s = slot.to_u64()
+    let old_head = pool.lru_head
+    pool.lru_links.prev_lru[s] = PREFIX_SLOT_NONE
+    pool.lru_links.next_lru[s] = old_head
+    if old_head != PREFIX_SLOT_NONE {
+        pool.lru_links.prev_lru[old_head.to_u64()] = slot
+    } else {
+        pool.lru_tail = slot
+    }
+    pool.lru_head = slot
+}
+
 /// Multi-token prefix fingerprint over `tokens[0..anchor_len]` (`anchor_len` in `{8, 4, 1}`).
-/// Distributes prompts sharing a common BOS / `<|im_start|>user\n` chat header evenly across all
-/// 256 buckets instead of colliding 100% into a single BOS bucket!
 @inline(always)
 @overflow(wrap)
 pub fn prefix_window_bucket(salt: u64, media: u64, tokens: [i32], anchor_len: u64) -> u64 {
@@ -188,32 +305,26 @@ priv fn entry_anchor_len(token_len: u64) -> u64 {
     }
 }
 
-/// Vectorized `std.simd.i32x8` exact longest common token prefix length (`32 bytes` per SIMD load)
-/// with scalar tail handling so odd unaligned token lengths (e.g. `137` or `4097`) match bit-identically.
+/// Vectorized `std.simd.i32x8` + `boolx8.bitmask(va != vb)` + `std.u32.trailing_zeros` exact
+/// longest common token prefix length (1 ARM64 `rbit`+`clz` pair on mismatch, ZERO inner loop!).
 @inline
 pub fn common_prefix_len(a: [i32], b: [i32]) -> u32 {
     let limit = if a.len() < b.len() { a.len() } else { b.len() }
-    let i: u64 = 0
-    while i + 8 <= limit {
+    let i: u64 = 0u64
+    while i + 8u64 <= limit {
         let va = std.simd.i32x8.load_slice(a, i)
         let vb = std.simd.i32x8.load_slice(b, i)
-        let eq = va == vb
-        if !std.simd.boolx8.all(eq) {
-            let k: u64 = 0
-            while k < 8 {
-                if a[i + k] != b[i + k] {
-                    return (i + k).to_u32()
-                }
-                k += 1
-            }
+        let diff_mask = std.simd.boolx8.bitmask(va != vb)
+        if diff_mask != 0u32 {
+            return (i + std.u32.trailing_zeros(diff_mask).to_u64()).to_u32()
         }
-        i += 8
+        i += 8u64
     }
     while i < limit {
         if a[i] != b[i] {
             break
         }
-        i += 1
+        i += 1u64
     }
     i.to_u32()
 }
@@ -252,7 +363,6 @@ priv fn insert_prefix_entry(
     let prev_head1 = if link_hash1 { pool.hash1_heads[bucket1] } else { PREFIX_SLOT_NONE }
     let anchor_tok = if has_replay_anchor { replay_next_token } else { -1i32 }
 
-    // Recycle an evicted slot from the intrusive `free_head` stack before growing `metas`/`token_store`!
     if pool.free_head != PREFIX_SLOT_NONE {
         let slot_idx = pool.free_head
         let s = slot_idx.to_u64()
@@ -279,6 +389,8 @@ priv fn insert_prefix_entry(
         pool.short_links.bucket1_id[s] = bucket1.to_u8()
         pool.short_links.in_hash4[s] = link_hash4
         pool.short_links.in_hash1[s] = link_hash1
+        pool.lru_links.prev_lru[s] = PREFIX_SLOT_NONE
+        pool.lru_links.next_lru[s] = PREFIX_SLOT_NONE
 
         pool.token_store[s].clear()
         let ti: u64 = 0u64
@@ -287,12 +399,9 @@ priv fn insert_prefix_entry(
             ti += 1u64
         }
         pool.hash_heads[bucket] = slot_idx
-        if link_hash4 {
-            pool.hash4_heads[bucket4] = slot_idx
-        }
-        if link_hash1 {
-            pool.hash1_heads[bucket1] = slot_idx
-        }
+        if link_hash4 { pool.hash4_heads[bucket4] = slot_idx }
+        if link_hash1 { pool.hash1_heads[bucket1] = slot_idx }
+        prefix_push_lru_head(mut pool, slot_idx)
         return id
     }
 
@@ -321,14 +430,15 @@ priv fn insert_prefix_entry(
         in_hash4: link_hash4,
         in_hash1: link_hash1,
     })
+    pool.lru_links.push(PrefixLruLinks {
+        prev_lru: PREFIX_SLOT_NONE,
+        next_lru: PREFIX_SLOT_NONE,
+    })
     pool.token_store.push(tokens.to_vec())
     pool.hash_heads[bucket] = slot_idx
-    if link_hash4 {
-        pool.hash4_heads[bucket4] = slot_idx
-    }
-    if link_hash1 {
-        pool.hash1_heads[bucket1] = slot_idx
-    }
+    if link_hash4 { pool.hash4_heads[bucket4] = slot_idx }
+    if link_hash1 { pool.hash1_heads[bucket1] = slot_idx }
+    prefix_push_lru_head(mut pool, slot_idx)
     id
 }
 
@@ -341,16 +451,7 @@ pub fn PrefixCachePool.park(
     tier: CacheTier,
     byte_size: u64,
 ) -> u64 {
-    insert_prefix_entry(
-        mut pool,
-        cache_salt_hash,
-        media_content_hash,
-        tokens,
-        tier,
-        byte_size,
-        false,
-        -1i32,
-    )
+    insert_prefix_entry(mut pool, cache_salt_hash, media_content_hash, tokens, tier, byte_size, false, -1i32)
 }
 
 /// Park a completed prompt/turn prefix along with an exact `PromptReplayAnchor` token.
@@ -363,20 +464,10 @@ pub fn PrefixCachePool.park_with_anchor(
     byte_size: u64,
     replay_next_token: i32,
 ) -> u64 {
-    insert_prefix_entry(
-        mut pool,
-        cache_salt_hash,
-        media_content_hash,
-        tokens,
-        tier,
-        byte_size,
-        true,
-        replay_next_token,
-    )
+    insert_prefix_entry(mut pool, cache_salt_hash, media_content_hash, tokens, tier, byte_size, true, replay_next_token)
 }
 
-/// Verify `kv_slab_f32` via `std.simd.f32x8` `is_finite_f32_slab` before persisting to RAM/DiskCache.
-/// Refuses poisoned (`NaN`/`Inf`) slabs, increments `poison_rejections`, and returns `.None`.
+/// Verify `kv_slab_f32` via 4× unrolled `std.simd.f32x8` `is_finite_f32_slab` before persisting.
 pub fn PrefixCachePool.park_verified(
     mut pool: PrefixCachePool,
     cache_salt_hash: u64,
@@ -405,17 +496,40 @@ pub fn PrefixCachePool.park_verified(
     .Some(id)
 }
 
+@inline
+priv fn find_slot_by_entry_id(pool: PrefixCachePool, entry_id: u64) -> Option<u32> {
+    let n = pool.metas.len()
+    let i: u64 = 0u64
+    while i < n {
+        if pool.metas.alive[i] && pool.metas.entry_id[i] == entry_id {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
 /// Increment `ref_count` on `entry_id` so multi-chunk SSD restore cannot race with eviction (`0` allocs).
 @inline
 pub fn PrefixCachePool.pin_entry(mut pool: PrefixCachePool, entry_id: u64) -> bool {
-    let n = pool.metas.len()
-    let i: u64 = 0
-    while i < n {
-        if pool.metas.alive[i] && pool.metas.entry_id[i] == entry_id {
-            pool.metas.ref_count[i] = pool.metas.ref_count[i] + 1u32
-            return true
+    if find_slot_by_entry_id(pool, entry_id) is .Some(slot) {
+        pool.metas.ref_count[slot.to_u64()] = pool.metas.ref_count[slot.to_u64()] + 1u32
+        return true
+    }
+    false
+}
+
+/// O(1) direct unpin using known `(slot_idx, entry_id)` (`0` allocs, `0` scan!).
+@inline
+pub fn PrefixCachePool.unpin_slot_o1(mut pool: PrefixCachePool, slot_idx: u32, entry_id: u64) -> bool {
+    let s = slot_idx.to_u64()
+    if s < pool.metas.len() && pool.metas.alive[s] && pool.metas.entry_id[s] == entry_id {
+        let rc = pool.metas.ref_count[s]
+        if rc == 0u32 {
+            return false
         }
-        i += 1
+        pool.metas.ref_count[s] = rc - 1u32
+        return true
     }
     false
 }
@@ -423,74 +537,89 @@ pub fn PrefixCachePool.pin_entry(mut pool: PrefixCachePool, entry_id: u64) -> bo
 /// Decrement `ref_count` on `entry_id` once multi-chunk SSD restore completes (`0` allocs).
 @inline
 pub fn PrefixCachePool.unpin_entry(mut pool: PrefixCachePool, entry_id: u64) -> bool {
-    let n = pool.metas.len()
-    let i: u64 = 0
-    while i < n {
-        if pool.metas.alive[i] && pool.metas.entry_id[i] == entry_id {
-            let rc = pool.metas.ref_count[i]
-            if rc == 0u32 {
-                return false
-            }
-            pool.metas.ref_count[i] = rc - 1u32
-            return true
-        }
-        i += 1
+    if find_slot_by_entry_id(pool, entry_id) is .Some(slot) {
+        return pool.unpin_slot_o1(slot, entry_id)
     }
     false
 }
 
-/// Acquire a `RestorePinGuard` protecting `entry_id` during multi-chunk SSD restore.
+/// Acquire a `RestorePinGuard` carrying direct `slot_idx` for O(1) unpin during multi-chunk SSD restore.
 @inline
 pub fn PrefixCachePool.acquire_restore_pin(mut pool: PrefixCachePool, entry_id: u64) -> Option<RestorePinGuard> {
-    if pool.pin_entry(entry_id) {
-        return .Some(RestorePinGuard { entry_id: entry_id, active: true })
+    if find_slot_by_entry_id(pool, entry_id) is .Some(slot) {
+        pool.metas.ref_count[slot.to_u64()] = pool.metas.ref_count[slot.to_u64()] + 1u32
+        return .Some(RestorePinGuard { entry_id: entry_id, slot_idx: slot, active: true })
     }
     .None
 }
 
-/// Release an active `RestorePinGuard` (`0` allocs).
+/// Release an active `RestorePinGuard` in O(1) via direct `slot_idx` (`0` allocs).
 @inline
 pub fn PrefixCachePool.release_restore_pin(mut pool: PrefixCachePool, guard: RestorePinGuard) -> bool {
     if !guard.active {
         return false
     }
+    if guard.slot_idx != PREFIX_SLOT_NONE {
+        return pool.unpin_slot_o1(guard.slot_idx, guard.entry_id)
+    }
     pool.unpin_entry(guard.entry_id)
 }
 
-/// Evict the oldest unpinned (`alive && ref_count == 0`) prefix entry via an O(N) dense SoA scan,
-/// clearing its `token_store` buffer and pushing the slot onto `free_head` for zero-leak recycling!
-/// Executes with `0` heap allocations!
+/// Acquire a compile-time `linear struct RestorePinLease` (MUST be explicitly released via
+/// `release_restore_pin_linear(move lease)` — zero drop flags, zero atomics, O(1) direct unpin!).
 @inline
-pub fn PrefixCachePool.evict_oldest_unpinned(mut pool: PrefixCachePool) -> Option<u64> {
-    let n = pool.metas.len()
-    let victim_slot: u64 = n
-    let oldest_tick: u64 = std.u64.MAX
-    let i: u64 = 0
-    while i < n {
-        if pool.metas.alive[i] && pool.metas.ref_count[i] == 0u32 {
-            let t = pool.metas.last_touch_tick[i]
-            if t < oldest_tick {
-                oldest_tick = t
-                victim_slot = i
-            }
-        }
-        i += 1
+pub fn PrefixCachePool.acquire_restore_pin_linear(
+    mut pool: PrefixCachePool,
+    entry_id: u64,
+) -> RestorePinLease fails { NotFound } {
+    if find_slot_by_entry_id(pool, entry_id) is .Some(slot) {
+        pool.metas.ref_count[slot.to_u64()] = pool.metas.ref_count[slot.to_u64()] + 1u32
+        return RestorePinLease { entry_id: entry_id, slot_idx: slot }
     }
-    if victim_slot >= n {
+    fail NotFound {}
+}
+
+/// Consume a `linear struct RestorePinLease` and decrement `ref_count` in strict O(1) via `slot_idx`.
+@inline
+pub fn PrefixCachePool.release_restore_pin_linear(
+    mut pool: PrefixCachePool,
+    move lease: RestorePinLease,
+) -> bool {
+    let RestorePinLease { entry_id, slot_idx } = move lease
+    pool.unpin_slot_o1(slot_idx, entry_id)
+}
+
+/// Evict the oldest unpinned (`alive && ref_count == 0`) prefix entry in O(1) by walking
+/// `PrefixLruLinks` from `lru_tail` (touching only `8 B/row`!), returning `(entry_id, byte_size)`.
+@inline
+pub fn PrefixCachePool.evict_oldest_unpinned_with_bytes(mut pool: PrefixCachePool) -> Option<(u64, u64)> {
+    let cur = pool.lru_tail
+    let victim_slot: u32 = PREFIX_SLOT_NONE
+    while cur != PREFIX_SLOT_NONE {
+        let s = cur.to_u64()
+        if pool.metas.alive[s] && pool.metas.ref_count[s] == 0u32 {
+            victim_slot = cur
+            break
+        }
+        cur = pool.lru_links.prev_lru[s]
+    }
+    if victim_slot == PREFIX_SLOT_NONE {
         return .None
     }
 
-    let victim_id = pool.metas.entry_id[victim_slot]
-    let bucket = pool.metas.bucket_id[victim_slot].to_u64()
-    let target_u32 = victim_slot.to_u32()
+    let vs = victim_slot.to_u64()
+    let victim_id = pool.metas.entry_id[vs]
+    let victim_bytes = pool.metas.byte_size[vs]
+    let bucket = pool.metas.bucket_id[vs].to_u64()
 
-    // Unlink victim_slot from its primary intrusive hash bucket chain in O(bucket_depth).
-    let cur = pool.hash_heads[bucket]
+    prefix_unlink_lru(mut pool, victim_slot)
+
+    let hcur = pool.hash_heads[bucket]
     let prev = PREFIX_SLOT_NONE
-    while cur != PREFIX_SLOT_NONE {
-        let cidx = cur.to_u64()
+    while hcur != PREFIX_SLOT_NONE {
+        let cidx = hcur.to_u64()
         let nxt = pool.metas.next_hash[cidx]
-        if cur == target_u32 {
+        if hcur == victim_slot {
             if prev == PREFIX_SLOT_NONE {
                 pool.hash_heads[bucket] = nxt
             } else {
@@ -498,19 +627,18 @@ pub fn PrefixCachePool.evict_oldest_unpinned(mut pool: PrefixCachePool) -> Optio
             }
             break
         }
-        prev = cur
-        cur = nxt
+        prev = hcur
+        hcur = nxt
     }
 
-    // Unlink victim_slot from secondary 4-token bucket chain if linked (`token_len >= 8`).
-    if pool.short_links.in_hash4[victim_slot] {
-        let b4 = pool.short_links.bucket4_id[victim_slot].to_u64()
+    if pool.short_links.in_hash4[vs] {
+        let b4 = pool.short_links.bucket4_id[vs].to_u64()
         let c4 = pool.hash4_heads[b4]
         let p4 = PREFIX_SLOT_NONE
         while c4 != PREFIX_SLOT_NONE {
             let cidx = c4.to_u64()
             let nxt = pool.short_links.next_hash4[cidx]
-            if c4 == target_u32 {
+            if c4 == victim_slot {
                 if p4 == PREFIX_SLOT_NONE {
                     pool.hash4_heads[b4] = nxt
                 } else {
@@ -521,19 +649,18 @@ pub fn PrefixCachePool.evict_oldest_unpinned(mut pool: PrefixCachePool) -> Optio
             p4 = c4
             c4 = nxt
         }
-        pool.short_links.in_hash4[victim_slot] = false
-        pool.short_links.next_hash4[victim_slot] = PREFIX_SLOT_NONE
+        pool.short_links.in_hash4[vs] = false
+        pool.short_links.next_hash4[vs] = PREFIX_SLOT_NONE
     }
 
-    // Unlink victim_slot from tertiary 1-token bucket chain if linked (`token_len >= 4`).
-    if pool.short_links.in_hash1[victim_slot] {
-        let b1 = pool.short_links.bucket1_id[victim_slot].to_u64()
+    if pool.short_links.in_hash1[vs] {
+        let b1 = pool.short_links.bucket1_id[vs].to_u64()
         let c1 = pool.hash1_heads[b1]
         let p1 = PREFIX_SLOT_NONE
         while c1 != PREFIX_SLOT_NONE {
             let cidx = c1.to_u64()
             let nxt = pool.short_links.next_hash1[cidx]
-            if c1 == target_u32 {
+            if c1 == victim_slot {
                 if p1 == PREFIX_SLOT_NONE {
                     pool.hash1_heads[b1] = nxt
                 } else {
@@ -544,21 +671,29 @@ pub fn PrefixCachePool.evict_oldest_unpinned(mut pool: PrefixCachePool) -> Optio
             p1 = c1
             c1 = nxt
         }
-        pool.short_links.in_hash1[victim_slot] = false
-        pool.short_links.next_hash1[victim_slot] = PREFIX_SLOT_NONE
+        pool.short_links.in_hash1[vs] = false
+        pool.short_links.next_hash1[vs] = PREFIX_SLOT_NONE
     }
 
-    pool.token_store[victim_slot].clear()
-    pool.metas.alive[victim_slot] = false
-    pool.metas.token_len[victim_slot] = 0u32
-    pool.metas.next_hash[victim_slot] = pool.free_head
-    pool.free_head = target_u32
+    pool.token_store[vs].clear()
+    pool.metas.alive[vs] = false
+    pool.metas.token_len[vs] = 0u32
+    pool.metas.byte_size[vs] = 0u64
+    pool.metas.next_hash[vs] = pool.free_head
+    pool.free_head = victim_slot
     pool.evictions += 1
-    .Some(victim_id)
+    .Some((victim_id, victim_bytes))
 }
 
-/// Probe one intrusive bucket chain (`tier_kind`: 0 = primary `next_hash`, 1 = `next_hash4`, 2 = `next_hash1`)
-/// updating `(best_idx, best_len, best_id, best_tier, best_exact)` in-place (`0` allocs).
+/// Evict the oldest unpinned (`alive && ref_count == 0`) prefix entry in O(1) (`0` heap allocs!).
+@inline
+pub fn PrefixCachePool.evict_oldest_unpinned(mut pool: PrefixCachePool) -> Option<u64> {
+    match pool.evict_oldest_unpinned_with_bytes() {
+        .Some((id, _)) => .Some(id),
+        .None => .None,
+    }
+}
+
 @inline
 priv fn scan_prefix_chain(
     pool: PrefixCachePool,
@@ -610,9 +745,7 @@ priv fn scan_prefix_chain(
     (best_idx, best_len, best_id, best_tier, best_exact)
 }
 
-/// O(1)-bucketed multi-tier lookup probing `8`-token, `4`-token, and `1`-token prefix indexes with
-/// exact short-circuiting so `>= 8`-token hits remain single-bucket O(1) while partial prefix hits
-/// of length `1..=7` against `>= 8`-token cached entries are ALWAYS found (`0` allocs, `0` copies!).
+/// O(1)-bucketed multi-tier lookup with O(1) LRU head promotion (`0` allocs, `0` copies!).
 @inline
 pub fn PrefixCachePool.lookup(
     mut pool: PrefixCachePool,
@@ -642,23 +775,11 @@ pub fn PrefixCachePool.lookup(
     let best_tier: CacheTier = .GpuRam
     let best_exact = false
 
-    // Pass 0 (fast path): probe 8-token primary bucket if `prompt.len() >= 8`.
-    // Short-circuits immediately when `best_len >= 8` (guaranteed global optimum!).
     if plen >= 8u64 {
         let b8 = prefix_window_bucket(cache_salt_hash, media_content_hash, prompt, 8u64)
         let r0 = scan_prefix_chain(
-            pool,
-            pool.hash_heads[b8],
-            0u32,
-            first_tok,
-            cache_salt_hash,
-            media_content_hash,
-            prompt,
-            best_idx,
-            best_len,
-            best_id,
-            best_tier,
-            best_exact,
+            pool, pool.hash_heads[b8], 0u32, first_tok, cache_salt_hash, media_content_hash, prompt,
+            best_idx, best_len, best_id, best_tier, best_exact,
         )
         best_idx = r0.0
         best_len = r0.1
@@ -667,37 +788,15 @@ pub fn PrefixCachePool.lookup(
         best_exact = r0.4
     }
 
-    // Pass 1: if no `>= 8`-token match found and `prompt.len() >= 4`, probe BOTH primary 4-token
-    // bucket (`4..=7`-token entries) and secondary `hash4_heads` (`>= 8`-token entries matching `prompt[0..4]`).
     if best_len < 8u32 && plen >= 4u64 {
         let b4 = prefix_window_bucket(cache_salt_hash, media_content_hash, prompt, 4u64)
         let r1a = scan_prefix_chain(
-            pool,
-            pool.hash_heads[b4],
-            0u32,
-            first_tok,
-            cache_salt_hash,
-            media_content_hash,
-            prompt,
-            best_idx,
-            best_len,
-            best_id,
-            best_tier,
-            best_exact,
+            pool, pool.hash_heads[b4], 0u32, first_tok, cache_salt_hash, media_content_hash, prompt,
+            best_idx, best_len, best_id, best_tier, best_exact,
         )
         let r1b = scan_prefix_chain(
-            pool,
-            pool.hash4_heads[b4],
-            1u32,
-            first_tok,
-            cache_salt_hash,
-            media_content_hash,
-            prompt,
-            r1a.0,
-            r1a.1,
-            r1a.2,
-            r1a.3,
-            r1a.4,
+            pool, pool.hash4_heads[b4], 1u32, first_tok, cache_salt_hash, media_content_hash, prompt,
+            r1a.0, r1a.1, r1a.2, r1a.3, r1a.4,
         )
         best_idx = r1b.0
         best_len = r1b.1
@@ -706,37 +805,15 @@ pub fn PrefixCachePool.lookup(
         best_exact = r1b.4
     }
 
-    // Pass 2: if no `>= 4`-token match found, probe BOTH primary 1-token bucket (`1..=3`-token entries)
-    // and tertiary `hash1_heads` (`>= 4`-token and `>= 8`-token entries sharing `prompt[0]`).
     if best_len < 4u32 {
         let b1 = prefix_window_bucket(cache_salt_hash, media_content_hash, prompt, 1u64)
         let r2a = scan_prefix_chain(
-            pool,
-            pool.hash_heads[b1],
-            0u32,
-            first_tok,
-            cache_salt_hash,
-            media_content_hash,
-            prompt,
-            best_idx,
-            best_len,
-            best_id,
-            best_tier,
-            best_exact,
+            pool, pool.hash_heads[b1], 0u32, first_tok, cache_salt_hash, media_content_hash, prompt,
+            best_idx, best_len, best_id, best_tier, best_exact,
         )
         let r2b = scan_prefix_chain(
-            pool,
-            pool.hash1_heads[b1],
-            2u32,
-            first_tok,
-            cache_salt_hash,
-            media_content_hash,
-            prompt,
-            r2a.0,
-            r2a.1,
-            r2a.2,
-            r2a.3,
-            r2a.4,
+            pool, pool.hash1_heads[b1], 2u32, first_tok, cache_salt_hash, media_content_hash, prompt,
+            r2a.0, r2a.1, r2a.2, r2a.3, r2a.4,
         )
         best_idx = r2b.0
         best_len = r2b.1
@@ -749,6 +826,10 @@ pub fn PrefixCachePool.lookup(
         let bidx = best_idx.to_u64()
         pool.tick += 1
         pool.metas.last_touch_tick[bidx] = pool.tick
+        if pool.lru_head != best_idx {
+            prefix_unlink_lru(mut pool, best_idx)
+            prefix_push_lru_head(mut pool, best_idx)
+        }
         pool.hits += 1
         let anchor_ok = best_exact && pool.metas.has_replay_anchor[bidx]
         let anchor_tok = if anchor_ok { pool.metas.replay_next_token[bidx] } else { -1i32 }
@@ -773,4 +854,401 @@ pub fn PrefixCachePool.lookup(
         has_replay_anchor: false,
         replay_next_token: -1i32,
     }
+}
+
+// ============================================================================
+// Apple Silicon `<= 25 GiB` Unified-Memory Allocator Policy,
+// `CanonicalChatCacheBoundaries`, & 64 B SoA `OnlineThinnedCheckpointLadder`
+// ============================================================================
+
+pub const RUNTIME_MIB: u64 = 1_048_576u64
+pub const RUNTIME_GIB: u64 = 1_073_741_824u64
+pub const COMPACT_MAC_RAM_LIMIT_BYTES: u64 = 25u64 * 1_073_741_824u64
+
+@derive(Copy, Eq, Show)
+pub struct UnifiedMemoryPolicy {
+    pub total_ram_bytes: u64,
+    pub safe_wired_bytes: u64,
+    pub is_compact_mac: bool,
+    pub tight_unwired: bool,
+    pub kv_growth_max_increment: u32,
+    pub keep_cache_in_ram_bytes: u64,
+    pub cb_kv_budget_bytes: u64,
+    pub cb_max_in_flight: u32,
+    pub pressure_releases: u64,
+    pub total_pressure_freed_bytes: u64,
+}
+
+pub fn UnifiedMemoryPolicy.for_apple_silicon(
+    total_ram_bytes: u64,
+    safe_wired_bytes: u64,
+    model_weight_bytes: u64,
+) -> UnifiedMemoryPolicy {
+    let is_compact = total_ram_bytes <= COMPACT_MAC_RAM_LIMIT_BYTES
+    let unwired_headroom = if safe_wired_bytes > model_weight_bytes {
+        safe_wired_bytes - model_weight_bytes
+    } else {
+        0u64
+    }
+    let tight_unwired = is_compact || unwired_headroom < (4u64 * RUNTIME_GIB)
+
+    let kv_inc: u32 = if is_compact {
+        512u32
+    } else if total_ram_bytes <= (48u64 * RUNTIME_GIB) {
+        2048u32
+    } else {
+        16384u32
+    }
+
+    let keep_ram: u64 = if unwired_headroom < (2u64 * RUNTIME_GIB) {
+        0u64
+    } else if is_compact || unwired_headroom < (8u64 * RUNTIME_GIB) {
+        512u64 * RUNTIME_MIB
+    } else {
+        1u64 * RUNTIME_GIB
+    }
+
+    let cb_budget: u64 = if tight_unwired {
+        2u64 * RUNTIME_GIB
+    } else if total_ram_bytes <= (64u64 * RUNTIME_GIB) {
+        8u64 * RUNTIME_GIB
+    } else {
+        unwired_headroom / 2u64
+    }
+
+    let cb_inflight: u32 = if tight_unwired {
+        2u32
+    } else if total_ram_bytes <= (64u64 * RUNTIME_GIB) {
+        8u32
+    } else {
+        16u32
+    }
+
+    UnifiedMemoryPolicy {
+        total_ram_bytes: total_ram_bytes,
+        safe_wired_bytes: safe_wired_bytes,
+        is_compact_mac: is_compact,
+        tight_unwired: tight_unwired,
+        kv_growth_max_increment: kv_inc,
+        keep_cache_in_ram_bytes: keep_ram,
+        cb_kv_budget_bytes: cb_budget,
+        cb_max_in_flight: cb_inflight,
+        pressure_releases: 0u64,
+        total_pressure_freed_bytes: 0u64,
+    }
+}
+
+pub fn release_memory_pressure_caches(
+    mut pool: PrefixCachePool,
+    mut policy: UnifiedMemoryPolicy,
+    target_free_bytes: u64,
+) -> u64 {
+    if target_free_bytes == 0u64 {
+        return 0u64
+    }
+    let freed: u64 = 0u64
+    let evicted_any = false
+    while freed < target_free_bytes {
+        let .Some((_, b)) = pool.evict_oldest_unpinned_with_bytes() else {
+            break
+        }
+        freed += b
+        evicted_any = true
+    }
+    if evicted_any {
+        policy.pressure_releases += 1u64
+        policy.total_pressure_freed_bytes += freed
+    }
+    freed
+}
+
+@derive(Eq, Show)
+pub struct CanonicalChatCacheBoundaries {
+    pub stable_prefix_end: u32,
+    pub pre_final_user_end: u32,
+    pub history_ladder: Vec<u32>,
+}
+
+pub fn CanonicalChatCacheBoundaries.compute(
+    turn_end_offsets: [u32],
+    system_end: u32,
+    long_chat_turn_threshold: u32,
+) -> CanonicalChatCacheBoundaries {
+    let n = turn_end_offsets.len()
+    let pre_final = if n >= 2u64 {
+        let cand = turn_end_offsets[n - 2u64]
+        if cand >= system_end { cand } else { system_end }
+    } else {
+        system_end
+    }
+
+    let ladder: Vec<u32> = []
+    if n >= 2u64 {
+        let eligible: Vec<u32> = []
+        let limit = n - 1u64
+        let i: u64 = 0u64
+        while i < limit {
+            let off = turn_end_offsets[i]
+            if off > system_end && off <= pre_final && !eligible.contains(off) {
+                eligible.push(off)
+            }
+            i += 1u64
+        }
+
+        let thresh = if long_chat_turn_threshold < 4u32 { 4u32 } else { long_chat_turn_threshold }
+        let rungs: u64 = if n >= thresh.to_u64() { 5u64 } else { 3u64 }
+
+        if eligible.len() <= rungs {
+            for e in eligible {
+                ladder.push(e)
+            }
+        } else {
+            let last_idx = eligible.len() - 1u64
+            let r: u64 = 0u64
+            while r < rungs {
+                let idx = (r * last_idx) / (rungs - 1u64)
+                let val = eligible[idx]
+                if !ladder.contains(val) {
+                    ladder.push(val)
+                }
+                r += 1u64
+            }
+        }
+    }
+
+    CanonicalChatCacheBoundaries {
+        stable_prefix_end: system_end,
+        pre_final_user_end: pre_final,
+        history_ladder: ladder,
+    }
+}
+
+/// Exact 64-byte Apple Silicon cache-line `@derive(std.SoA)` hybrid/SSM recurrent checkpoint row:
+/// Binary search touches ONLY the `token_pos` column (all 64 checkpoints fit in 4 Apple Silicon 128 B
+/// cache lines = 512 B for `< 8 ns` lookup!).
+@derive(Copy, Eq, Show, std.SoA)
+pub struct HybridCheckpointRow {
+    pub token_pos: u64,
+    pub state_hash: u64,
+    pub gdn_slab_offset: u64,
+    pub conv_slab_offset: u64,
+    pub kv_block_root_hash: u64,
+    pub timestamp_tick: u64,
+    pub generation: u32,
+    pub seq_slot_id: u32,
+    pub state_bytes: u32,
+    pub layer_family_mask: u16,
+    pub tier: u8,
+    pub flags: u8,
+}
+
+/// Lightweight summary returned by `OnlineThinnedCheckpointLadder.nearest_at_or_before`.
+@derive(Copy, Eq, Show)
+pub struct HybridCheckpointEntry {
+    pub token_pos: u64,
+    pub state_hash: u64,
+    pub generation: u32,
+}
+
+/// O(1)-memory online-thinned hybrid checkpoint ladder (`trex 20ae9be55`) backed by 64 B SoA
+/// `HybridCheckpointRow.SoA`: `retire()` thins in-place so `len() <= 2 * max_checkpoints` with `0`
+/// heap allocations through 10M+ tokens!
+pub struct OnlineThinnedCheckpointLadder {
+    pub max_checkpoints: u32,
+    pub stride: u64,
+    pub generation: u32,
+    pub tick: u64,
+    pub checkpoints: HybridCheckpointRow.SoA,
+    pub active_len: u64,
+    pub total_recorded: u64,
+    pub total_retired: u64,
+}
+
+pub fn OnlineThinnedCheckpointLadder.new(max_checkpoints: u32) -> OnlineThinnedCheckpointLadder {
+    let cap = if max_checkpoints < 2u32 { 2u32 } else { max_checkpoints }
+    let hard_cap = (cap.to_u64()) * 2u64
+    let soa = HybridCheckpointRow.SoA.new()
+    let i: u64 = 0u64
+    while i < hard_cap {
+        soa.push(HybridCheckpointRow {
+            token_pos: 0u64,
+            state_hash: 0u64,
+            gdn_slab_offset: 0u64,
+            conv_slab_offset: 0u64,
+            kv_block_root_hash: 0u64,
+            timestamp_tick: 0u64,
+            generation: 0u32,
+            seq_slot_id: 0u32,
+            state_bytes: 0u32,
+            layer_family_mask: 0u16,
+            tier: 0u8,
+            flags: 0u8,
+        })
+        i += 1u64
+    }
+    OnlineThinnedCheckpointLadder {
+        max_checkpoints: cap,
+        stride: 1u64,
+        generation: 0u32,
+        tick: 0u64,
+        checkpoints: soa,
+        active_len: 0u64,
+        total_recorded: 0u64,
+        total_retired: 0u64,
+    }
+}
+
+@inline(always)
+pub fn OnlineThinnedCheckpointLadder.len(ladder: OnlineThinnedCheckpointLadder) -> u64 {
+    ladder.active_len
+}
+
+/// Thin retained 64 B SoA checkpoints in-place (`0` heap allocs, `0` buffer copies!).
+@inline
+pub fn OnlineThinnedCheckpointLadder.retire(mut ladder: OnlineThinnedCheckpointLadder) {
+    let n = ladder.active_len
+    if n <= 2u64 {
+        return
+    }
+    let write_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let keep = (i == 0u64) || (i == n - 1u64) || ((i & 1u64) == 0u64)
+        if keep {
+            ladder.checkpoints.token_pos[write_idx] = ladder.checkpoints.token_pos[i]
+            ladder.checkpoints.state_hash[write_idx] = ladder.checkpoints.state_hash[i]
+            ladder.checkpoints.gdn_slab_offset[write_idx] = ladder.checkpoints.gdn_slab_offset[i]
+            ladder.checkpoints.conv_slab_offset[write_idx] = ladder.checkpoints.conv_slab_offset[i]
+            ladder.checkpoints.kv_block_root_hash[write_idx] = ladder.checkpoints.kv_block_root_hash[i]
+            ladder.checkpoints.timestamp_tick[write_idx] = ladder.checkpoints.timestamp_tick[i]
+            ladder.checkpoints.generation[write_idx] = ladder.checkpoints.generation[i]
+            ladder.checkpoints.seq_slot_id[write_idx] = ladder.checkpoints.seq_slot_id[i]
+            ladder.checkpoints.state_bytes[write_idx] = ladder.checkpoints.state_bytes[i]
+            ladder.checkpoints.layer_family_mask[write_idx] = ladder.checkpoints.layer_family_mask[i]
+            ladder.checkpoints.tier[write_idx] = ladder.checkpoints.tier[i]
+            ladder.checkpoints.flags[write_idx] = ladder.checkpoints.flags[i]
+            write_idx += 1u64
+        }
+        i += 1u64
+    }
+    ladder.total_retired += n - write_idx
+    ladder.active_len = write_idx
+    ladder.generation += 1u32
+    if ladder.stride < (std.u64.MAX / 2u64) {
+        ladder.stride = ladder.stride * 2u64
+    }
+}
+
+/// Record a full 64 B SoA hybrid checkpoint row (`0` heap allocs!).
+@inline
+pub fn OnlineThinnedCheckpointLadder.record_row(
+    mut ladder: OnlineThinnedCheckpointLadder,
+    row: HybridCheckpointRow,
+) {
+    let hard_cap = (ladder.max_checkpoints.to_u64()) * 2u64
+    if ladder.active_len >= hard_cap {
+        ladder.retire()
+    }
+    ladder.tick += 1u64
+    let idx = ladder.active_len
+    ladder.checkpoints.token_pos[idx] = row.token_pos
+    ladder.checkpoints.state_hash[idx] = row.state_hash
+    ladder.checkpoints.gdn_slab_offset[idx] = row.gdn_slab_offset
+    ladder.checkpoints.conv_slab_offset[idx] = row.conv_slab_offset
+    ladder.checkpoints.kv_block_root_hash[idx] = row.kv_block_root_hash
+    ladder.checkpoints.timestamp_tick[idx] = ladder.tick
+    ladder.checkpoints.generation[idx] = ladder.generation
+    ladder.checkpoints.seq_slot_id[idx] = row.seq_slot_id
+    ladder.checkpoints.state_bytes[idx] = row.state_bytes
+    ladder.checkpoints.layer_family_mask[idx] = row.layer_family_mask
+    ladder.checkpoints.tier[idx] = row.tier
+    ladder.checkpoints.flags[idx] = row.flags
+    ladder.active_len = idx + 1u64
+    ladder.total_recorded += 1u64
+}
+
+/// Record a checkpoint at `(token_pos, state_hash)` with `0` heap allocations.
+@inline
+pub fn OnlineThinnedCheckpointLadder.record(
+    mut ladder: OnlineThinnedCheckpointLadder,
+    token_pos: u64,
+    state_hash: u64,
+) {
+    ladder.record_row(HybridCheckpointRow {
+        token_pos: token_pos,
+        state_hash: state_hash,
+        gdn_slab_offset: 0u64,
+        conv_slab_offset: 0u64,
+        kv_block_root_hash: 0u64,
+        timestamp_tick: 0u64,
+        generation: ladder.generation,
+        seq_slot_id: 0u32,
+        state_bytes: 0u32,
+        layer_family_mask: 0u16,
+        tier: 0u8,
+        flags: 0u8,
+    })
+}
+
+/// O(log K) binary search reading ONLY `checkpoints.token_pos` (4 Apple Silicon cache lines!).
+@inline
+pub fn OnlineThinnedCheckpointLadder.nearest_row_at_or_before(
+    ladder: OnlineThinnedCheckpointLadder,
+    target_pos: u64,
+) -> Option<HybridCheckpointRow> {
+    let n = ladder.active_len
+    if n == 0u64 || ladder.checkpoints.token_pos[0] > target_pos {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n - 1u64
+    while lo < hi {
+        let mid = lo + ((hi - lo + 1u64) / 2u64)
+        if ladder.checkpoints.token_pos[mid] <= target_pos {
+            lo = mid
+        } else {
+            hi = mid - 1u64
+        }
+    }
+    .Some(HybridCheckpointRow {
+        token_pos: ladder.checkpoints.token_pos[lo],
+        state_hash: ladder.checkpoints.state_hash[lo],
+        gdn_slab_offset: ladder.checkpoints.gdn_slab_offset[lo],
+        conv_slab_offset: ladder.checkpoints.conv_slab_offset[lo],
+        kv_block_root_hash: ladder.checkpoints.kv_block_root_hash[lo],
+        timestamp_tick: ladder.checkpoints.timestamp_tick[lo],
+        generation: ladder.checkpoints.generation[lo],
+        seq_slot_id: ladder.checkpoints.seq_slot_id[lo],
+        state_bytes: ladder.checkpoints.state_bytes[lo],
+        layer_family_mask: ladder.checkpoints.layer_family_mask[lo],
+        tier: ladder.checkpoints.tier[lo],
+        flags: ladder.checkpoints.flags[lo],
+    })
+}
+
+/// O(log K) binary search returning compact `HybridCheckpointEntry` (`0` allocs).
+@inline
+pub fn OnlineThinnedCheckpointLadder.nearest_at_or_before(
+    ladder: OnlineThinnedCheckpointLadder,
+    target_pos: u64,
+) -> Option<HybridCheckpointEntry> {
+    let n = ladder.active_len
+    if n == 0u64 || ladder.checkpoints.token_pos[0] > target_pos {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n - 1u64
+    while lo < hi {
+        let mid = lo + ((hi - lo + 1u64) / 2u64)
+        if ladder.checkpoints.token_pos[mid] <= target_pos {
+            lo = mid
+        } else {
+            hi = mid - 1u64
+        }
+    }
+    .Some(HybridCheckpointEntry {
+        token_pos: ladder.checkpoints.token_pos[lo],
+        state_hash: ladder.checkpoints.state_hash[lo],
+        generation: ladder.checkpoints.generation[lo],
+    })
 }

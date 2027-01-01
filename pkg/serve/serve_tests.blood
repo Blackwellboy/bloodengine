@@ -169,7 +169,7 @@ test "auto_detect_reasoning_syntax maps all 14 frontier model families accuratel
     assert auto_detect_reasoning_syntax("dots3_note", "rednote-hilab/dots.llm1") == .DotsThink
     assert auto_detect_reasoning_syntax("gemma4", "google/gemma-4-27b-it") == .Gemma4Thought
     assert auto_detect_reasoning_syntax("glm5_4", "THUDM/GLM-5.4") == .GlmThink
-    assert auto_detect_reasoning_syntax("minimax_m3", "MiniMaxAI/MiniMax-M3") == .MinimaxThink
+    assert auto_detect_reasoning_syntax("minimax_m3", "MiniMaxAI/MiniMax-M3") == .MiniMaxM3
     assert auto_detect_reasoning_syntax("kimi_k3", "moonshotai/Kimi-K3.1") == .KimiThink
     assert auto_detect_reasoning_syntax("step3p5", "stepfun-ai/Step-3.5") == .Step3Think
 }
@@ -222,10 +222,14 @@ test "seed think parses <seed:think>..</seed:think> across 1-byte splits" {
     assert out.1 == "Ready!"
 }
 
-test "gemma4 thought parses symmetric <|thought|> delimiters across 1-byte splits" {
-    let out = run_reasoning_1byte(.Gemma4Thought, .Medium, .Enabled, "", [], "<|thought|>\ncareful math<|thought|>Result = 9")
+test "gemma4 thought parses <|channel>thought and circle-emoji aliases across 1-byte splits" {
+    let out = run_reasoning_1byte(.Gemma4Thought, .Medium, .Enabled, "", [], "<|channel>thought\ncareful math<channel|>Result = 9")
     assert out.0 == "careful math"
     assert out.1 == "Result = 9"
+
+    let out_circle = run_reasoning_1byte(.Gemma4Thought, .Medium, .Enabled, "", [], "\u{2B55}thought\ncircle math<channel|>Ans = 42")
+    assert out_circle.0 == "circle math"
+    assert out_circle.1 == "Ans = 42"
 }
 
 test "kimi think parses multi-byte utf8 triangle delimiters and unicode body across 1-byte splits" {
@@ -1761,6 +1765,974 @@ pub fn bench_serve_streaming_reasoning_and_tool_fastpath(mut b: std.perf.Bencher
         rp.feed_bytes_into(tok, mut out_r, mut out_v)
         let _ = tp.feed_bytes_fast(tok, mut out_v)
         acc += out_r.len() + out_v.len()
+    }
+    acc
+}
+
+// ============================================================================
+// Wave 12A: Streaming Detokenizer, StopStringMatcher & IncrementalBPEPrefixCache
+// ============================================================================
+
+test "wave12a: incremental byte-level detokenizer validates RFC-3629 UTF-8 and uses 1-grapheme holdback" {
+    // 1. 1-grapheme holdback emits immediately on short 5-char token (NOT 24-char stall!)
+    let st = IncrementalByteLevelState.new()
+    let d1 = st.feed_piece(ByteLevelDecodingPiece.from_byte_level_token("ĠHello"))
+    assert d1 == " Hell"
+    let d2 = st.feed_piece(ByteLevelDecodingPiece.literal("!"))
+    assert d2 == "o"
+    assert st.flush() == "!"
+
+    // 2. 1-byte split of 4-byte emoji 😀 (F0 9F 98 80) emits intact without corruption
+    let st_e = IncrementalByteLevelState.new()
+    assert st_e.feed_bytes([0xF0u8]) == ""
+    assert st_e.has_deferred_tail()
+    assert st_e.feed_bytes([0x9Fu8]) == ""
+    assert st_e.feed_bytes([0x98u8]) == ""
+    assert st_e.feed_bytes([0x80u8]) == ""
+    assert st_e.feed_bytes([33u8]) == "😀"
+    assert st_e.flush() == "!"
+
+    // 3. Strict RFC-3629 UTF-8 range checks: E0>=A0, ED<=9F, F0>=90, F4<=8F
+    assert utf8_valid_second_byte(0xE0u8, 0xA0u8) && !utf8_valid_second_byte(0xE0u8, 0x9Fu8)
+    assert utf8_valid_second_byte(0xEDu8, 0x9Fu8) && !utf8_valid_second_byte(0xEDu8, 0xA0u8)
+    assert utf8_valid_second_byte(0xF0u8, 0x90u8) && !utf8_valid_second_byte(0xF0u8, 0x8Fu8)
+    assert utf8_valid_second_byte(0xF4u8, 0x8Fu8) && !utf8_valid_second_byte(0xF4u8, 0x90u8)
+
+    let st_bad = IncrementalByteLevelState.new()
+    let b_out = st_bad.feed_bytes([0xE0u8, 0x80u8, 0xAFu8, 0xEDu8, 0xA0u8, 0x80u8, 0xF0u8, 0x80u8, 0xF4u8, 0x90u8])
+    let b_all = b_out
+    b_all.push(st_bad.flush())
+    assert st_bad.invalid_sequences_replaced >= 4u64
+    assert !b_all.contains("/")
+    assert b_all.contains("\u{FFFD}")
+
+    // 4. ZWJ (0x200D), unpaired regional indicator (0x1F1E6..=0x1F1FF), U+FFFD, and high surrogate deferral
+    assert should_defer_trailing_scalar(0xFFFDu32, false)
+    assert should_defer_trailing_scalar(0x200Du32, false)
+    assert should_defer_trailing_scalar(0x1F1FAu32, true)
+    assert !should_defer_trailing_scalar(0x1F1FAu32, false)
+    assert should_defer_trailing_scalar(0xD83Du32, false)
+
+    let st_zwj = IncrementalByteLevelState.new()
+    let z1 = st_zwj.feed_piece(ByteLevelDecodingPiece.literal("hi 👨"))
+    assert z1 == "hi "
+    let z2 = st_zwj.feed_piece(ByteLevelDecodingPiece.literal("\u{200D}"))
+    assert z2 == "" && st_zwj.has_deferred_tail()
+    let z3 = st_zwj.feed_piece(ByteLevelDecodingPiece.literal("💻."))
+    assert z3 == "👨‍💻"
+    assert st_zwj.flush() == "."
+
+    let st_flag = IncrementalByteLevelState.new()
+    let f1 = st_flag.feed_piece(ByteLevelDecodingPiece.literal("go 🇺"))
+    assert f1 == "go " && st_flag.has_deferred_tail()
+    let f2 = st_flag.feed_piece(ByteLevelDecodingPiece.literal("🇸!"))
+    assert f2 == "🇺🇸" && !st_flag.has_deferred_tail()
+    assert st_flag.flush() == "!"
+
+    let st_sur = IncrementalByteLevelState.new()
+    assert st_sur.feed_scalar(0xD83Du32) == "" && st_sur.has_deferred_tail()
+    assert st_sur.feed_scalar(0xDE00u32) == "" && !st_sur.has_deferred_tail()
+    assert st_sur.flush() == "😀"
+}
+
+test "wave12a: prefix-diff streaming detokenizer handles shrink guard and boundary compaction" {
+    // 1. Shrink guard when clean_up_tokenization_spaces shrinks `"hello ... "` -> `"hello..."`
+    let detok = PrefixDiffStreamingDetokenizer.with_options(4u64, 64u64)
+    let e1 = detok.step_with_decoded(1i32, "hello", "hello world 123456")
+    assert e1 == "hello world 12"
+    // Next decoded string SHRINKS below previously emitted len (14 bytes -> 10 bytes): MUST NOT panic!
+    let e2 = detok.step_with_decoded(2i32, ".", "hello.1234")
+    assert e2 == ""
+    assert detok.shrink_guards_triggered == 1u64
+    let e3 = detok.flush_with_decoded("hello.1234")
+    assert e3 == "1234"
+
+    // 2. Boundary compaction bounds active_tokens in O(1) over 120 tokens
+    let comp = PrefixDiffStreamingDetokenizer.with_options(8u64, 16u64)
+    let full_emitted = ""
+    let running_window = ""
+    for i in 0..120i32 {
+        let tok_txt = " word"
+        let prev_comp = comp.compactions
+        running_window.push(tok_txt)
+        let d = comp.step_with_decoded(i, tok_txt, running_window)
+        full_emitted.push(d)
+        if comp.compactions > prev_comp {
+            // Re-sync simulated active window string after compaction
+            running_window = ""
+            let k: u64 = 0u64
+            while k < comp.active_tokens.len() {
+                running_window.push(" word")
+                k += 1u64
+            }
+        }
+    }
+    full_emitted.push(comp.flush_with_decoded(running_window))
+    assert comp.compactions >= 4u64
+    assert comp.active_tokens.len() < 32u64
+    assert full_emitted.len() == 600u64
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_stop_matcher_fast(mut m: StopStringMatcher, chunk: [u8], mut out: Vec<u8>) -> bool {
+    out.clear()
+    m.feed_bytes_into(chunk, mut out)
+}
+
+priv fn test_mock_t2i(tok: str) -> Option<i32> {
+    match tok {
+        "<unk>" => .Some(0i32),
+        "<|channel|>" => .Some(100i32),
+        "<|message|>" => .Some(101i32),
+        "<|return|>" => .Some(102i32),
+        "<|end|>" => .Some(103i32),
+        "ghost" => .Some(0i32),
+        "alias" => .Some(104i32),
+        _ => .None,
+    }
+}
+
+priv fn test_mock_i2t(id: i32) -> Option<str> {
+    match id {
+        0i32 => .Some("<unk>"),
+        100i32 => .Some("<|channel|>"),
+        101i32 => .Some("<|message|>"),
+        102i32 => .Some("<|return|>"),
+        103i32 => .Some("<|end|>"),
+        104i32 => .Some("different_token"),
+        _ => .None,
+    }
+}
+
+priv fn test_mock_exact_probe(tok: str) -> Option<i32> {
+    vocab_exact_token_id(tok, test_mock_t2i, test_mock_i2t, .Some(0i32))
+}
+
+priv fn test_mock_empty_probe(_tok: str) -> Option<i32> {
+    .None
+}
+
+test "wave12a: vocab_has_exact_token StopStringMatcher token-cap flush Harmony EOS suppression and DSV4 fallbacks" {
+    // 1. Exact vocab probe rejects unk_id mappings and non-roundtripping aliases
+    assert vocab_has_exact_token("<|return|>", test_mock_t2i, test_mock_i2t, .Some(0i32))
+    assert !vocab_has_exact_token("ghost", test_mock_t2i, test_mock_i2t, .Some(0i32))
+    assert !vocab_has_exact_token("alias", test_mock_t2i, test_mock_i2t, .Some(0i32))
+    assert !vocab_has_exact_token("<unk>", test_mock_t2i, test_mock_i2t, .Some(0i32))
+
+    // 2. Standalone StopStringMatcher: zero-alloc fast bypass, earliest match, and max_tokens flush!
+    let sm = StopStringMatcher.new(["USER:", "END_TURN"])
+    let fast_out: Vec<u8> = Vec.with_capacity(64u64)
+    let plain: [u8] = "hello clean output"
+    assert !zero_alloc_stop_matcher_fast(mut sm, plain, mut fast_out)
+    assert fast_out.len() == plain.len()
+
+    // Partial stop prefix held back, then max_tokens cap calls explicit flush() -> never dropped!
+    let d1 = sm.feed("done USE")
+    assert d1.emitted == "done " && !d1.stopped
+    let fl = sm.flush()
+    assert fl.emitted == "USE" && !fl.stopped
+
+    // Earliest-match selection across multiple stops
+    let sm2 = StopStringMatcher.new(["STOP_B", "STOP_A"])
+    let m2 = sm2.feed("prefix STOP_A middle STOP_B")
+    assert m2.stopped && m2.emitted == "prefix " && m2.matched_stop == "STOP_A"
+
+    // 3. Harmony `<|end|>` EOS suppression ONLY when channel+message+return exist & declared omits `<|end|>`
+    let harm_sup = resolve_stop_sequences(["STOP"], [102i32], test_mock_exact_probe, "gpt_oss", "gpt-oss-120b")
+    assert harm_sup.suppressed_harmony_end
+    assert !harm_sup.eos_token_ids.contains(103i32)
+    assert !harm_sup.stop_strings.contains("<|end|>")
+    assert harm_sup.eos_token_ids.contains(102i32)
+
+    // When declared_eos_ids is EMPTY -> do NOT suppress `<|end|>`!
+    let harm_nosup = resolve_stop_sequences([], [], test_mock_exact_probe, "gpt_oss", "gpt-oss-120b")
+    assert !harm_nosup.suppressed_harmony_end
+    assert harm_nosup.eos_token_ids.contains(103i32)
+
+    // 4. DSV4 partial EOS text fallbacks
+    let ds_cfg = resolve_stop_sequences([], [1i32], test_mock_empty_probe, "deepseek_v4", "deepseek-v4.1")
+    assert ds_cfg.added_dsv4_partial_fallbacks
+    assert ds_cfg.stop_strings.contains("<｜end▁of▁sentence｜>")
+    assert ds_cfg.stop_strings.contains("<｜end▁of▁sentence>")
+    assert ds_cfg.stop_strings.contains("<｜end▁of▁sent")
+}
+
+priv fn test_decode_byte_toks(toks: [i32]) -> str {
+    let bs: Vec<u8> = []
+    for t in toks { bs.push(t.to_u8()) }
+    std.text.from_utf8_lossy(bs)
+}
+
+priv fn test_encode_byte_toks(s: str) -> Vec<i32> {
+    let raw: [u8] = s
+    let out: Vec<i32> = []
+    for b in raw { out.push(b.to_i32()) }
+    out
+}
+
+priv fn test_merging_tok(s: str) -> Vec<i32> {
+    if s.starts_with("\nu") { [9999i32] } else { test_encode_byte_toks(s) }
+}
+
+test "wave12a: fail-closed IncrementalBPEPrefixCache enforces delimiter parity and 8-entry LRU cap" {
+    let cache = IncrementalBPEPrefixCache.new(1024u64)
+
+    // 1. Fail-closed on bad delimiter suffix & bad 1:1 byte-count anchor parity
+    assert !cache.insert_verified("hello world", "\n", test_encode_byte_toks("hello world"), test_decode_byte_toks)
+    assert !cache.insert_verified("hello\n", "\n", [104i32, 105i32], test_decode_byte_toks)
+    assert cache.fail_closed_rejections == 2u64
+
+    // 2. Valid insert & verified lookup hit
+    assert cache.insert_verified("sys\n", "\n", test_encode_byte_toks("sys\n"), test_decode_byte_toks)
+    let hit = cache.lookup_verified("sys\nuser: hi", test_encode_byte_toks)
+    assert hit is .Some(h) && h.suffix_text == "user: hi" && h.matched_bytes == 4u64
+
+    // 3. Cross-boundary merge simulation fails closed!
+    assert cache.lookup_verified("sys\nuser", test_merging_tok) is .None
+    assert cache.fail_closed_rejections >= 3u64
+
+    // 4. Evicts LRU strictly keeping `<= 8` entries
+    for i in 0..12u32 {
+        let p = "turn_${i}\n"
+        assert cache.insert_verified(p, "\n", test_encode_byte_toks(p), test_decode_byte_toks)
+    }
+    assert cache.entries.len() == 8u64
+}
+
+// ============================================================================
+// Wave 12A: 23 Reasoning Syntaxes, Allowlist, Backtick & Tool-Payload Guards
+// ============================================================================
+
+test "wave12a: explicit allowlist auto_detect_reasoning_syntax_opt excludes OCR/VL/Apertus1.0 and maps all new syntaxes" {
+    assert auto_detect_reasoning_syntax_opt("deepseekocr", "deepseek-ai/DeepSeek-OCR") is .None
+    assert auto_detect_reasoning_syntax_opt("deepseekvlv2", "deepseek-ai/deepseek-vl2") is .None
+    assert auto_detect_reasoning_syntax_opt("zaya1vl", "zyphra/ZAYA1-VL") is .None
+    assert auto_detect_reasoning_syntax_opt("apertus", "swiss-ai/Apertus-1.0-70B") is .None
+    assert auto_detect_reasoning_syntax_opt("llama", "meta-llama/Llama-3.1-8B") is .None
+
+    assert auto_detect_reasoning_syntax_opt("apertus1p5", "swiss-ai/Apertus-1.5-70B") == .Some(.Apertus1p5)
+    assert auto_detect_reasoning_syntax_opt("muse_glimmer", "muse/Muse-Glimmer") == .Some(.MuseGlimmer)
+    assert auto_detect_reasoning_syntax_opt("minimax_m3", "MiniMaxAI/MiniMax-M3.1") == .Some(.MiniMaxM3)
+    assert auto_detect_reasoning_syntax_opt("inkling2_loop", "inkling/Inkling-2-Mini") == .Some(.InklingChannels)
+    assert auto_detect_reasoning_syntax_opt("k2_horizon", "ifm/K2-Horizon") == .Some(.K2Horizon)
+    assert auto_detect_reasoning_syntax_opt("mistral4", "mistralai/Mistral-4-Reasoning") == .Some(.Mistral4)
+    assert auto_detect_reasoning_syntax_opt("ergo", "ergo/Ergo-MoE") == .Some(.Ergo)
+    assert auto_detect_reasoning_syntax_opt("ripple", "ripple/Ripple-8B") == .Some(.Ripple)
+    assert auto_detect_reasoning_syntax_opt("minicpm5", "openbmb/MiniCPM-o-5.5") == .Some(.MiniCPM5)
+}
+
+test "wave12a: fixed Ernie HunYuan prefix-growth MuseGlimmer MiniMaxM3 Inkling K2Horizon Mistral4 Apertus1p5 Ergo Ripple MiniCPM5" {
+    // 1. Ernie <ernie:think> & HunYuan <think:opensource> with `could_grow_into_longer_spelling` holdback!
+    let ern = run_reasoning_1byte(.ErnieThink, .Medium, .Enabled, "", [], "<ernie:think>plan</ernie:think>Answer")
+    assert ern.0 == "plan" && ern.1 == "Answer"
+
+    let hy = run_reasoning_1byte(.HunYuanThink, .Medium, .Enabled, "", [], "<think:opensource>hy thought</think:opensource>Done")
+    assert hy.0 == "hy thought" && hy.1 == "Done"
+
+    // Verify HunYuan holds back partial `</think` before ruling out `:opensource>`!
+    let hyp = StreamingReasoningParser.new(.HunYuanThink, .High, .Enabled, 1024u32, "", [])
+    let h1 = hyp.feed("<think:opensource>work</think")
+    assert h1.reasoning_delta == "work" && h1.visible_delta == "" && h1.in_reasoning
+    let h2 = hyp.feed(":opensource>final")
+    assert h2.visible_delta == "final" && !h2.in_reasoning
+
+    // 2. MuseGlimmer `to=self<|message|>`, `to=user<|message|>`, tool recipient holdback, and incomplete EOS drop!
+    let mg = run_reasoning_1byte(.MuseGlimmer, .High, .Enabled, "", [], "to=self<|message|>private thought<|eom|>to=user<|message|>Hello user!<|eom|>to=sel")
+    assert mg.0 == "private thought"
+    assert mg.1 == "Hello user!" // incomplete trailing `to=sel` dropped cleanly at EOS!
+
+    let mg_tool = StreamingTurnPipeline.new(.MuseGlimmer, .High, .Enabled, 1024u32, "", [], true)
+    let mt1 = mg_tool.feed("to=self<|message|>calling tool<|eom|>to=functions.weather<|message|>{\"city\":\"LA\"}<|eom|>")
+    let mt2 = mg_tool.finish()
+    assert mt1.reasoning_delta == "calling tool"
+    let all_mt = mt1.tool_calls
+    for c in move mt2.tool_calls { all_mt.push(move c) }
+    assert all_mt.len() == 1u64 && all_mt[0].name == "weather"
+
+    // 3. MiniMaxM3, K2Horizon, Mistral4, Apertus1p5, Ergo, Ripple, MiniCPM5
+    assert run_reasoning_1byte(.MiniMaxM3, .Medium, .Enabled, "", [], "<mm:think>m3</mm:think>ok").0 == "m3"
+    assert run_reasoning_1byte(.K2Horizon, .Medium, .Enabled, "", [], "<ifm|think_faster>fast</ifm|think_faster>go").0 == "fast"
+    assert run_reasoning_1byte(.Mistral4, .Medium, .Enabled, "", [], "[THINK]m4[/THINK]ans").0 == "m4"
+    assert run_reasoning_1byte(.Apertus1p5, .Medium, .Enabled, "", [], "<|inner_prefix|>ap<|inner_suffix|>out").0 == "ap"
+    assert run_reasoning_1byte(.Ergo, .Medium, .Enabled, "", [], "<ctrl1>eg<ctrl2>vis").0 == "eg"
+    assert run_reasoning_1byte(.Ripple, .Medium, .Enabled, "", [], "<ripple:think>rip</ripple:think>done").0 == "rip"
+    assert run_reasoning_1byte(.MiniCPM5, .Medium, .Enabled, "", [], "<think>cpm</think>ok").0 == "cpm"
+
+    // 4. InklingChannels 5-state router end-to-end with tool JSON invocation!
+    let ink = StreamingTurnPipeline.new(.InklingChannels, .High, .Enabled, 2048u32, "", [], true)
+    let ink_stream = "<|message_model|><|content_thinking|>step1<|content_text|>Hello <|content_invoke_tool_json|>{\"name\":\"search\",\"arguments\":{\"q\":\"rust\"}}<|end_message|>"
+    let raw_ink: [u8] = ink_stream
+    let ir = ""
+    let iv = ""
+    let icalls: Vec<ParsedToolCall> = []
+    for i in 0..raw_ink.len() {
+        let ev = ink.feed_bytes(raw_ink[i..(i + 1u64)])
+        ir.push(ev.reasoning_delta)
+        iv.push(ev.visible_delta)
+        for c in move ev.tool_calls { icalls.push(move c) }
+    }
+    let ifin = ink.finish()
+    ir.push(ifin.reasoning_delta)
+    iv.push(ifin.visible_delta)
+    for c in move ifin.tool_calls { icalls.push(move c) }
+    assert ir == "step1" && iv == "Hello "
+    assert icalls.len() == 1u64 && icalls[0].name == "search"
+}
+
+test "wave12a: backtick-quoted </think>, interleaved blocks, tool-<think> protection, EOS promotion & token counter" {
+    // 1. Backtick-quoted `</think>` across chunk boundary MUST NOT close reasoning (`jangq#126`)!
+    let bp = StreamingReasoningParser.new(.DeepSeekThink, .High, .Enabled, 1024u32, "", [])
+    let b1 = bp.feed("<think>Do not emit `</think>")
+    let b2 = bp.feed("` prematurely.</think>Final answer")
+    let b3 = bp.finish()
+    let br = b1.reasoning_delta
+    br.push(b2.reasoning_delta)
+    br.push(b3.reasoning_delta)
+    let bv = b1.visible_delta
+    bv.push(b2.visible_delta)
+    bv.push(b3.visible_delta)
+    assert br == "Do not emit `</think>` prematurely."
+    assert bv == "Final answer" && !b3.unclosed_reasoning
+
+    // 2. Interleaved multi-block reasoning + strip_stray_tags!
+    let inter = run_reasoning_1byte(.DeepSeekThink, .High, .Enabled, "", [], "<think>first</think>mid</think><think>second</think>end")
+    assert inter.0 == "firstsecond"
+    assert inter.1 == "midend"
+
+    // 3. Literal `<think>` inside active `<tool_call>` and `<function name>` payload MUST NOT hijack into reasoning!
+    let tp_guard = StreamingTurnPipeline.new(.DeepSeekThink, .High, .Enabled, 2048u32, "", [], true)
+    let g_ev = tp_guard.feed("<tool_call>{\"name\":\"write_file\",\"arguments\":{\"body\":\"<think>example</think>\"}}</tool_call>")
+    let g_fin = tp_guard.finish()
+    assert g_ev.reasoning_delta == "" && g_fin.reasoning_delta == ""
+    assert g_ev.tool_calls.len() == 1u64
+    assert g_ev.tool_calls[0].arguments_json.contains("<think>example</think>")
+
+    // 4. `prompt_has_implicit_think_open` compares `last_opener > last_closer` across aliases
+    assert prompt_has_implicit_think_open(.Qwen3Think, "<think>old</think>assistant: <think>\n")
+    assert !prompt_has_implicit_think_open(.Qwen3Think, "<think>old</think>\n")
+    assert prompt_has_implicit_think_open(.HunYuanThink, "<think:opensource>done</think:opensource><think>")
+
+    // 5. `finish_with_native_eos_promotion(true)` clears provisional reasoning & promotes (`vmlx#454`)!
+    let promo = StreamingReasoningParser.new(.Qwen3Think, .High, .Enabled, 1024u32, "<think>\n", [])
+    let _ = promo.feed("Direct unclosed answer")
+    let p_fin = promo.finish_with_native_eos_promotion(true)
+    assert p_fin.unclosed_reasoning && promo.provisional_reasoning_cleared
+    assert promo.provisional_reasoning_buf.is_empty()
+    assert p_fin.visible_delta == "Direct unclosed answer" && p_fin.reasoning_delta == ""
+
+    // Non-native EOS (max_tokens cap) does NOT promote and marks `unclosed_reasoning: true`!
+    let cap_p = StreamingReasoningParser.new(.Qwen3Think, .High, .Enabled, 1024u32, "<think>\n", [])
+    let _ = cap_p.feed("Still thinking...")
+    let c_fin = cap_p.finish_with_native_eos_promotion(false)
+    assert c_fin.unclosed_reasoning && !cap_p.provisional_reasoning_cleared && c_fin.visible_delta == ""
+
+    // 6. Exact per-token `reasoning_tokens_emitted` (1-byte `feed_bytes` does NOT inflate token count!)
+    let tok_p = StreamingReasoningParser.new(.DeepSeekThink, .High, .Enabled, 1024u32, "<think>", [])
+    let word: [u8] = "abcdef"
+    for i in 0..word.len() {
+        let _ = tok_p.feed_bytes(word[i..(i + 1u64)])
+    }
+    assert tok_p.reasoning_tokens_emitted == 0u32
+    tok_p.record_reasoning_token()
+    assert tok_p.reasoning_tokens_emitted == 1u32
+}
+
+// ============================================================================
+// Wave 12A: 21+ Tool Syntaxes, Nesting Scanner, Schema Coercion, NaN & Repair
+// ============================================================================
+
+test "wave12a: nesting-aware tool scanner, trailing-newline preservation, schema-first coercion & argument_order" {
+    // 1. Embedded `</parameter>` and `</tool_call>` inside write_file code NEVER truncates!
+    let nested_qwen = "<tool_call><function=write_file><parameter=path>\nsrc/test.ts\n</parameter><parameter=content>\nconst end = \"</parameter>\";\n  let x = 1;\n\n</parameter></function></tool_call>"
+    let tp = StreamingToolParser.new(true)
+    tp.set_tool_schemas([
+        ToolSchemaDef {
+            name: "write_file",
+            params: [
+                ToolParamSchema { name: "path", param_type: .String },
+                ToolParamSchema { name: "content", param_type: .String },
+            ],
+        },
+    ])
+    let d = tp.feed(nested_qwen)
+    let _ = tp.finish()
+    assert d.tool_calls.len() == 1u64
+    assert d.tool_calls[0].name == "write_file"
+    assert d.tool_calls[0].argument_order == ["path", "content"]
+    assert d.tool_calls[0].arguments_json.contains("</parameter>")
+    // Trailing `\n` and leading 2-space indent preserved (NOT trimmed!)
+    assert d.tool_calls[0].arguments_json.contains("\\n  let x = 1;\\n\"")
+
+    // 2. GLM4 / Spark2.5 trailing-newline preservation without leading framing newline (`vmlx#453`)
+    let glm_nl = "<tool_call>write_file\n<arg_key>content</arg_key><arg_value>line1\n</arg_value><arg_key>flag</arg_key><arg_value>true</arg_value></tool_call>"
+    let tp_glm = StreamingToolParser.new(true)
+    tp_glm.set_tool_schemas([
+        ToolSchemaDef {
+            name: "write_file",
+            params: [
+                ToolParamSchema { name: "content", param_type: .String },
+                ToolParamSchema { name: "flag", param_type: .String },
+            ],
+        },
+    ])
+    let gd = tp_glm.feed(glm_nl)
+    assert gd.tool_calls.len() == 1u64
+    // Declared `.String` keeps `"true"` as JSON string `"true"`, NOT boolean `true`, and preserves `line1\n`!
+    assert gd.tool_calls[0].arguments_json == "{\"content\":\"line1\\n\",\"flag\":\"true\"}"
+    assert gd.tool_calls[0].argument_order == ["content", "flag"]
+
+    // 3. Embedded `</tool_call>` inside JSON string value NEVER truncates JSON tool call!
+    let json_emb = "<tool_call>{\"name\":\"doc\",\"arguments\":{\"text\":\"tag is </tool_call> ok\"}}</tool_call>"
+    let je = feed_tool_1byte(true, json_emb)
+    assert je.1.len() == 1u64 && je.1[0].arguments_json == "{\"text\":\"tag is </tool_call> ok\"}"
+}
+
+test "wave12a: per-call NaN rejection, quote-safe JSON repair, strip_only, canonicalization & outside_open_json_object" {
+    // 1. Per-call NaN/Infinity rejection keeps valid sibling calls AND allows quoted `"NaN"` (`vmlx#455`)!
+    let batch = "<tool_calls:opensource>[{\"name\":\"bad1\",\"arguments\":{\"x\":NaN}},{\"name\":\"good1\",\"arguments\":{\"msg\":\"NaN\",\"v\":3}},{\"name\":\"bad2\",\"arguments\":{\"y\":-Infinity}}]</tool_calls:opensource>"
+    let br = feed_tool_1byte(true, batch)
+    assert br.1.len() == 1u64
+    assert br.1[0].name == "good1" && br.1[0].arguments_json == "{\"msg\":\"NaN\",\"v\":3}"
+    assert br.2 == 2u32
+
+    // 2. Quote-safe single-pass JSON repair (`vmlx#446/#447`): preserves `"is None allowed"` & top-level `[...]`!
+    let rep = repair_json_single_pass("[{'q': \"is None allowed\", 'ok': True, 'x': None,}]")
+    assert rep == "[{\"q\": \"is None allowed\", \"ok\": true, \"x\": null}]"
+
+    // 3. `strip_only`, `orphan_strip_tags`, and case-insensitive tool-name canonicalization
+    let tp_strip = StreamingToolParser.new(true)
+    tp_strip.set_strip_only(true)
+    let sd = tp_strip.feed("Hi <tool_call>{\"name\":\"x\",\"arguments\":{}}</tool_call>bye</tool_call>")
+    assert sd.visible_delta == "Hi bye" && sd.tool_calls.is_empty()
+
+    let tp_canon = StreamingToolParser.new(true)
+    tp_canon.set_allowed_tool_names(["get_weather"])
+    let cd = tp_canon.feed("<tool_call>{\"name\":\"Get_Weather\",\"arguments\":{\"city\":\"SF\"}}</tool_call>")
+    assert cd.tool_calls.len() == 1u64 && cd.tool_calls[0].name == "get_weather"
+
+    // 4. `outside_open_json_object` guard protects bare `to=functions.` inside visible JSON output
+    let vis_json = "{\"note\": \"to=functions.foo<|message|>{}\"}"
+    let vj = feed_tool_1byte(true, vis_json)
+    assert vj.1.is_empty() && vj.0 == vis_json
+}
+
+test "wave12a: all 15+ new tool syntaxes ATEM DSML DSMLv41 Gemma3 Gemma4 MiniMaxM3 KimiK2 Hunyuan Mistral Inkling LFM2 MiniCPM5 ZAYA ERNIE55 Ergo Harmony-code and Qwen3.6 doubled-wrapper" {
+    // ATEM
+    let atem = feed_tool_1byte(true, "<atem:function_calls><atem:invoke name=\"calc\"><atem:parameter name=\"expr\">2+2</atem:parameter></atem:invoke></atem:function_calls>")
+    assert atem.1.len() == 1u64 && atem.1[0].name == "calc" && atem.1[0].arguments_json == "{\"expr\":\"2+2\"}"
+
+    // DSML & DSMLv41 (valid canonical envelope + all-or-nothing rejection on malformed envelope!)
+    let dsml = feed_tool_1byte(true, "<｜DSML｜tool_calls><｜DSML｜invoke name=\"run\"><｜DSML｜parameter name=\"cmd\" string=\"true\">123</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>")
+    assert dsml.1.len() == 1u64 && dsml.1[0].name == "run" && dsml.1[0].arguments_json == "{\"cmd\":\"123\"}"
+
+    let v41_ok = feed_tool_1byte(true, "<｜DSML｜ calls><｜DSML｜invoke name=\"a\"><｜DSML｜parameter name=\"n\">7</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜ calls>")
+    assert v41_ok.1.len() == 1u64 && v41_ok.1[0].name == "a" && v41_ok.1[0].arguments_json == "{\"n\":7}"
+
+    let v41_bad = feed_tool_1byte(true, "<｜DSML｜ calls><｜DSML｜invoke name=\"ok\"></｜DSML｜invoke><｜DSML｜invoke name=\"broken\"><｜DSML｜parameter name=\"x\">unclosed</｜DSML｜invoke></｜DSML｜ calls>")
+    assert v41_bad.1.is_empty() && v41_bad.2 >= 1u32
+
+    // Gemma3 (`<escape>`) & Gemma4 (`<|"|>`)
+    let g3 = feed_tool_1byte(true, "<start_function_call>call:get_temp{city:<escape>Paris<escape>,days:3}<end_function_call>")
+    assert g3.1.len() == 1u64 && g3.1[0].name == "get_temp" && g3.1[0].arguments_json == "{\"city\":\"Paris\",\"days\":3}"
+
+    let g4 = feed_tool_1byte(true, "<|tool_call>call:read_file{path:<|\"|>a/b.txt<|\"|>,line:10}<tool_call|>")
+    assert g4.1.len() == 1u64 && g4.1[0].name == "read_file" && g4.1[0].arguments_json == "{\"path\":\"a/b.txt\",\"line\":10}"
+
+    // MiniMaxM3 `]<]minimax[>[`
+    let mm3 = feed_tool_1byte(true, "]<]minimax[>[<invoke name=\"ping\"><parameter name=\"host\">localhost</parameter></invoke>]<]/minimax[>[")
+    assert mm3.1.len() == 1u64 && mm3.1[0].name == "ping"
+
+    // KimiK2
+    let k2 = feed_tool_1byte(true, "<|tool_calls_section_begin|><|tool_call_begin|>functions.search:0<|tool_call_argument_begin|>{\"q\":\"metal\"}<|tool_call_end|><|tool_calls_section_end|>")
+    assert k2.1.len() == 1u64 && k2.1[0].name == "search" && k2.1[0].arguments_json == "{\"q\":\"metal\"}"
+
+    // Hunyuan
+    let hy = feed_tool_1byte(true, "<tool_calls:opensource>{\"name\":\"hy_fn\",\"arguments\":{\"k\":1}}</tool_calls:opensource>")
+    assert hy.1.len() == 1u64 && hy.1[0].name == "hy_fn"
+
+    // Mistral V7 JSON array & V11/V13 `[ARGS]`
+    let m_v7 = feed_tool_1byte(true, "[TOOL_CALLS][{\"name\":\"m1\",\"arguments\":{\"a\":1}},{\"name\":\"m2\",\"arguments\":{\"b\":2}}]")
+    assert m_v7.1.len() == 2u64 && m_v7.1[0].name == "m1" && m_v7.1[1].name == "m2"
+    let m_v13 = feed_tool_1byte(true, "[TOOL_CALLS]fetch[CALL_ID]c1[ARGS]{\"url\":\"https://x.test\"}")
+    assert m_v13.1.len() == 1u64 && m_v13.1[0].name == "fetch"
+
+    // Inkling, LFM2, MiniCPM5, ZAYA, ERNIE 5.5, Ergo, Harmony `code{}`
+    let ink = feed_tool_1byte(true, "<|content_invoke_tool_json|>{\"name\":\"ink_fn\",\"arguments\":{\"ok\":true}}<|end_message|>")
+    assert ink.1.len() == 1u64 && ink.1[0].name == "ink_fn"
+
+    let lfm = feed_tool_1byte(true, "<|tool_call_start|>[get_weather(city=\"Tokyo\", days=5)]<|tool_call_end|>")
+    assert lfm.1.len() == 1u64 && lfm.1[0].name == "get_weather" && lfm.1[0].arguments_json == "{\"city\":\"Tokyo\",\"days\":5}"
+
+    let cpm = feed_tool_1byte(true, "<function name=\"open\"><param name=\"file\">a.md</param></function>")
+    assert cpm.1.len() == 1u64 && cpm.1[0].name == "open" && cpm.1[0].arguments_json == "{\"file\":\"a.md\"}"
+
+    let zaya = feed_tool_1byte(true, "<zyphra_tool_call>{\"name\":\"z_fn\",\"arguments\":{}}</zyphra_tool_call>")
+    assert zaya.1.len() == 1u64 && zaya.1[0].name == "z_fn"
+
+    let ern = feed_tool_1byte(true, "<ernie:tool_call>{\"name\":\"e_fn\",\"arguments\":{\"x\":2}}</ernie:tool_call>")
+    assert ern.1.len() == 1u64 && ern.1[0].name == "e_fn"
+
+    let ergo = feed_tool_1byte(true, "<ctrl3>{\"name\":\"eg_fn\",\"arguments\":{\"y\":3}}<ctrl4>")
+    assert ergo.1.len() == 1u64 && ergo.1[0].name == "eg_fn"
+
+    let hcode = feed_tool_1byte(true, "to=functions.py_exec code{\"code\":\"print(42)\"}<|call|>")
+    assert hcode.1.len() == 1u64 && hcode.1[0].name == "py_exec" && hcode.1[0].arguments_json == "{\"code\":\"print(42)\"}"
+
+    // Qwen3.6/3.8 doubled-wrapper XML recovery (`unbalanced_fallback="outer"`):
+    let q38 = feed_tool_1byte(true, "<tool_call><tool_call><function=stat><parameter=p>/tmp</parameter></function></tool_call>")
+    assert q38.1.len() == 1u64 && q38.1[0].name == "stat" && q38.1[0].arguments_json == "{\"p\":\"/tmp\"}"
+}
+
+// ============================================================================
+// Wave 12A: 5-Door Protocol, Embeddings, Rerank, Errors, SSRF & Media Params
+// ============================================================================
+
+test "wave12a: OpenAI nested usage details, strict chunk-0 vs arg-delta, ping, Anthropic, Responses & Ollama builders" {
+    // 1. OpenAI nested `prompt_tokens_details` & `completion_tokens_details` omitted when 0!
+    let u_zero = format_openai_usage_sse_chunk("id1", "m", 100u32, 20u32, 0u32, 0u32)
+    assert !u_zero.contains("prompt_tokens_details") && !u_zero.contains("completion_tokens_details")
+    let u_nz = format_openai_usage_sse_chunk("id1", "m", 100u32, 20u32, 12u32, 64u32)
+    assert u_nz.contains("\"prompt_tokens_details\":{\"cached_tokens\":64}")
+    assert u_nz.contains("\"completion_tokens_details\":{\"reasoning_tokens\":12}")
+    assert openai_sse_ping() == ": ping\n\n"
+
+    // Strict chunk-0 rejects empty name (never emits `{"name":"","arguments":""}`!) & arg-delta omits type/name/id
+    assert build_openai_tool_call_chunk0("id1", "m", 0u32, "c1", "", "") is .None
+    let .Some(c0) = build_openai_tool_call_chunk0("id1", "m", 0u32, "c1", "weather", "{\"city\":") else { assert false; return }
+    let c0_wire = format_openai_tool_stream_chunk(c0)
+    assert c0_wire.contains("\"type\":\"function\"") && c0_wire.contains("\"name\":\"weather\"")
+    let .Some(cd) = build_openai_tool_call_args_delta_chunk("id1", "m", 0u32, "\"SF\"}") else { assert false; return }
+    let cd_wire = format_openai_tool_stream_chunk(cd)
+    assert !cd_wire.contains("\"name\"") && !cd_wire.contains("\"type\"") && !cd_wire.contains("\"id\":\"c1\"")
+    assert cd_wire.contains("\"arguments\":\"\\\"SF\\\"}\"")
+
+    // 2. Anthropic `/v1/messages` SSE builders
+    let au = AnthropicUsage.split(200u32, 150u32, 40u32)
+    assert au.input_tokens == 50u32 && au.cache_read_input_tokens == 150u32 && au.output_tokens == 40u32
+    assert map_anthropic_thinking_mode("adaptive", .None) == .Auto
+    assert resolve_anthropic_stop_reason(AnthropicStopOutcome { saw_tool_use: true, hit_max_tokens: true, matched_stop_seq: true }) == "tool_use"
+    assert format_anthropic_message_start("msg_1", "claude-compat", au).contains("\"cache_read_input_tokens\":150")
+    assert format_anthropic_thinking_delta(0u32, "think").contains("\"thinking_delta\"")
+    assert format_anthropic_signature_delta(0u32, "sig123").contains("\"signature_delta\"")
+    // `#3842` empty input_json_delta fallback -> "{}"!
+    assert format_anthropic_input_json_delta(1u32, "").contains("\"partial_json\":\"{}\"")
+
+    // 3. OpenAI `/v1/responses` SSE monotonic sequence_number & incomplete_details
+    let rs = ResponsesStreamState.new("resp_1", "qwen4")
+    let f0 = rs.emit_created()
+    let f1 = rs.emit_output_item_added(ResponsesItemSpec { output_index: 0u32, item_id: "rs_0", item_type: "reasoning" })
+    let f2 = rs.emit_reasoning_summary_delta(0u32, 0u32, "rs_0", "step")
+    let f3 = rs.emit_output_text_delta(1u32, 0u32, "msg_1", "hello")
+    let f4 = rs.emit_function_call_args_delta(2u32, "fc_1", "call_1", "{\"a\":1}")
+    let f5 = rs.emit_incomplete(
+        ResponsesIncompleteDetails { reason: "max_output_tokens", recoverable: true, recovery_action: "increase_max_output_tokens" },
+        OpenAiUsage { prompt_tokens: 10u32, completion_tokens: 5u32, total_tokens: 15u32 },
+    )
+    assert f0.contains("\"sequence_number\":0") && f1.contains("\"sequence_number\":1")
+    assert f2.contains("\"sequence_number\":2") && f3.contains("\"sequence_number\":3")
+    assert f4.contains("\"sequence_number\":4") && f5.contains("\"sequence_number\":5")
+    assert f5.contains("\"recoverable\":true") && f5.contains("\"recovery_action\":\"increase_max_output_tokens\"")
+
+    // 4. Ollama `/api/chat`, `/api/generate`, `/api/embed` (`truncate=false` 400) & legacy `/api/embeddings`
+    let timing = OllamaTimingNs { total_duration: 1_500_000_000u64, load_duration: 50_000_000u64, prompt_eval_count: 16u32, prompt_eval_duration: 100_000_000u64, eval_count: 32u32, eval_duration: 900_000_000u64 }
+    let ochat = format_ollama_chat_ndjson(OllamaChatLine { model: "qwen3", created_at: "2026-12-31T00:00:00Z", content: "hi", thinking: "plan", done: true, done_reason: "stop", timing: timing })
+    assert ochat.ends_with("\n") && ochat.contains("\"total_duration\":1500000000") && ochat.contains("\"thinking\":\"plan\"")
+    let ogen = format_ollama_generate_ndjson(OllamaGenerateLine { model: "qwen3", created_at: "2026-12-31T00:00:00Z", response: "ok", done: true, timing: timing })
+    assert ogen.contains("\"response\":\"ok\"")
+    assert validate_ollama_embed_truncate(9000u32, 8192u32, false).is_err()
+    assert validate_ollama_embed_truncate(9000u32, 8192u32, true) == .Ok(8192u32)
+    assert format_ollama_embed_json("nomic", [[1.0f32, 0.0f32]], timing).contains("\"embeddings\":[[1.0,0.0]]")
+    assert format_ollama_legacy_embeddings_json([0.5f32, 0.5f32]).contains("\"embedding\":[0.5,0.5]")
+}
+
+test "wave12a: embeddings base64/L2, rerank, 4-door typed errors, effort, tool_choice #3316, strictWire #3669, SSRF #3577 & media validators" {
+    // 1. `/v1/embeddings`: base64 LE f32 + dimensions L2 renormalization
+    let b64 = encode_embedding_base64_f32_le([1.0f32, -2.0f32])
+    // IEEE-754 1.0f32 = 00 00 80 3F; -2.0f32 = 00 00 00 C0 -> base64 "AACAPwAAAMA="
+    assert b64 == "AACAPwAAAMA="
+    let .Ok(renorm) = validate_and_renormalize_embedding_dimensions([3.0f32, 4.0f32, 99.0f32], .Some(2u32)) else { assert false; return }
+    assert renorm.len() == 2u64
+    assert std.f32.abs(renorm[0] - 0.6f32) < 1.0e-5f32 && std.f32.abs(renorm[1] - 0.8f32) < 1.0e-5f32
+    assert validate_and_renormalize_embedding_dimensions([1.0f32, 2.0f32], .Some(0u32)).is_err()
+    assert validate_and_renormalize_embedding_dimensions([1.0f32, 2.0f32], .Some(3u32)).is_err()
+    let emb_res = format_openai_embeddings_response("bge", [renorm], "base64", 12u32)
+    assert emb_res is .Ok(es) && es.contains("\"object\":\"list\"")
+
+    // 2. `/v1/rerank` strict 400 validation
+    assert validate_rerank_request(RerankRequest { model: "bge-reranker", query: "hi", documents: ["a", "b"], top_n: .Some(1u32) }) == .Ok(1u32)
+    assert validate_rerank_request(RerankRequest { model: "bge-reranker", query: "", documents: ["a"] }).is_err()
+    assert validate_rerank_request(RerankRequest { model: "bge-reranker", query: "hi", documents: [] }).is_err()
+    assert validate_rerank_request(RerankRequest { model: "bge-reranker", query: "hi", documents: ["a"], top_n: .Some(0u32) }).is_err()
+
+    // 3. 4-door typed error envelopes & exact HTTP status codes (`400`, `413`, `422`, `499`, `503`)
+    let e413 = TypedApiError.PromptTooLong { prompt_tokens: 9000u32, max_context: 8192u32 }
+    assert e413.http_status() == 413u16
+    assert format_error_envelope(.OpenAi, e413).contains("\"code\":\"prompt_too_long\"")
+    assert format_error_envelope(.Anthropic, e413).contains("\"type\":\"prompt_too_long\"")
+    assert format_error_envelope(.Responses, e413).contains("\"type\":\"error\"")
+    assert format_error_envelope(.Ollama, e413).contains("exceeds max_context")
+    assert (TypedApiError.ToolChoiceViolation { message: "bad" }).http_status() == 422u16
+    assert (TypedApiError.RequestCancelled { message: "abort" }).http_status() == 499u16
+    assert (TypedApiError.EmptyToolTask { message: "empty" }).http_status() == 503u16
+    assert (TypedApiError.Overloaded { message: "busy" }).http_status() == 503u16
+
+    // 4. `DeclaredReasoningEffort` bundle validator
+    let bundle = DeclaredReasoningEffort { supported_levels: ["low", "medium", "high"], default_level: "medium", allows_none: false }
+    assert validate_declared_reasoning_effort(bundle, .Some("high")) == .Ok(.High)
+    assert validate_declared_reasoning_effort(bundle, .None) == .Ok(.Medium)
+    assert validate_declared_reasoning_effort(bundle, .Some("none")).is_err()
+    assert validate_declared_reasoning_effort(bundle, .Some("ultra")).is_err()
+
+    // 5. `ToolChoiceContract` + `#3316` prefix-preserving `ToolChoiceConstraint`
+    assert validate_tool_choice_contract(.Required, []).is_err()
+    assert validate_tool_choice_contract(.Named { tool_name: "missing" }, ["weather"]).is_err()
+    assert validate_tool_choice_contract(.Named { tool_name: "weather" }, ["weather"]).is_ok()
+    assert verify_tool_choice_outcome(.Required, []).is_err()
+    assert verify_tool_choice_outcome(.Named { tool_name: "weather" }, [ParsedToolCall { name: "weather", arguments_json: "{}" }]).is_ok()
+
+    let tcc = ToolChoiceConstraint.for_named_tool("<tool_call>", "ping")
+    assert tcc.preserves_prompt_prefix
+    let forced_stream: [u8] = "<tool_call>{\"name\":\"ping\",\"arguments\":{\"n\":1}}"
+    let fi: u64 = 0u64
+    while fi < forced_stream.len() {
+        assert tcc.step_byte(forced_stream[fi])
+        fi += 1u64
+    }
+    assert tcc.is_complete()
+
+    // 6. Raw-byte JSON Schema preflight + `strictWire` (`osaurus#3669`)
+    let good_strict: [u8] = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\"],\"additionalProperties\":false}"
+    let bad_strict_ap: [u8] = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\"]}"
+    let bad_strict_ref: [u8] = "{\"$$ref\":\"https://evil.test/s.json\"}"
+    assert preflight_json_schema_raw_bytes(good_strict, JsonSchemaPreflightOptions { strict_wire: true }).is_ok()
+    assert preflight_json_schema_raw_bytes(bad_strict_ap, JsonSchemaPreflightOptions { strict_wire: true }).is_err()
+    assert preflight_json_schema_raw_bytes(bad_strict_ref, JsonSchemaPreflightOptions { strict_wire: true }).is_err()
+
+    // 7. `#3577` SSRF guard blocks `file://`, `http://`, `https://`, local paths; allows `data:` & bare base64
+    assert validate_local_media_url("file:///etc/passwd").is_err()
+    assert validate_local_media_url("http://169.254.169.254/latest/meta-data/").is_err()
+    assert validate_local_media_url("https://example.com/a.png").is_err()
+    assert validate_local_media_url("/etc/hosts").is_err()
+    assert validate_local_media_url("data:image/png;base64,iVBORw0KGgo=") == .Ok(.DataUriBase64)
+    assert validate_local_media_url("iVBORw0KGgo=") == .Ok(.BareBase64)
+
+    // 8. Extended param validators: `temperature <= 2.0`, `timeout > 0`, `speed ∈ (0, 4.0]`, `context_derived_output_tokens`, MiniMax H3 & Krea
+    let hot = RawSamplingParams.defaults()
+    hot.temperature = 2.5
+    assert validate_sampling_params(hot, 32000u32).err() == .Some(.InvalidTemperature)
+    assert validate_timeout_seconds(0.0).is_err() && validate_timeout_seconds(30.0) == .Ok(30.0)
+    assert validate_tts_speed(0.0).is_err() && validate_tts_speed(4.1).is_err() && validate_tts_speed(1.5) == .Ok(1.5)
+    assert context_derived_output_tokens(4096u32, 4096u32, .None, 1024u32).is_err()
+    assert context_derived_output_tokens(4096u32, 3500u32, .Some(1024u32), 512u32) == .Ok(596u32)
+
+    assert validate_minimax_h3_media_params(MiniMaxH3MediaParams {}).is_ok()
+    assert validate_minimax_h3_media_params(MiniMaxH3MediaParams { fps: 60u32 }).err() == .Some(.InvalidMediaFps)
+    assert validate_krea_media_params(KreaMediaParams {}).is_ok()
+    assert validate_krea_media_params(KreaMediaParams { strength: 0.0 }).err() == .Some(.InvalidMediaStrength)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_bytelevel_and_stop_hotpath(
+    mut detok: IncrementalByteLevelState,
+    mut stops: StopStringMatcher,
+    chunk: [u8],
+    mut mid_buf: Vec<u8>,
+    mut out_buf: Vec<u8>,
+) -> u64 {
+    mid_buf.clear()
+    out_buf.clear()
+    detok.feed_bytes_into(chunk, mut mid_buf)
+    let _ = stops.feed_bytes_into(mid_buf, mut out_buf)
+    out_buf.len()
+}
+
+test "wave12a: IncrementalByteLevelState.feed_bytes_into and StopStringMatcher hot path execute with zero heap allocations" {
+    let detok = IncrementalByteLevelState.new()
+    let stops = StopStringMatcher.new(["USER:", "STOP_HERE"])
+    let mid_buf: Vec<u8> = Vec.with_capacity(64u64)
+    let out_buf: Vec<u8> = Vec.with_capacity(64u64)
+
+    // Stream multi-byte UTF-8 + plain ASCII tokens across 16 steps with ZERO heap allocs & ZERO copies!
+    let t1: [u8] = "hello "
+    let t2: [u8] = "world "
+    let emoji_a: [u8] = [0xF0u8, 0x9Fu8]
+    let emoji_b: [u8] = [0x98u8, 0x80u8, 33u8]
+    let n1 = zero_alloc_bytelevel_and_stop_hotpath(mut detok, mut stops, t1, mut mid_buf, mut out_buf)
+    let n2 = zero_alloc_bytelevel_and_stop_hotpath(mut detok, mut stops, t2, mut mid_buf, mut out_buf)
+    let n3 = zero_alloc_bytelevel_and_stop_hotpath(mut detok, mut stops, emoji_a, mut mid_buf, mut out_buf)
+    let n4 = zero_alloc_bytelevel_and_stop_hotpath(mut detok, mut stops, emoji_b, mut mid_buf, mut out_buf)
+    assert n1 == 5u64 && n2 == 6u64 && n3 == 0u64 && n4 == 5u64
+    detok.flush_into(mut mid_buf)
+    assert mid_buf.len() > 0u64
+}
+
+// ============================================================================
+// Wave 12A-2: ARM64 NEON 16B/Cycle `find_stop_nibble`, `u8x16` ASCII Detok,
+// `f64x4` Top-Logprobs, `f32x8.select` Doob, Zero-Alloc `SseFramer` & 4-Way SIMD BPE
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_nibble_trie_and_ascii_detok(
+    trie: SpecialTokenTrie,
+    mut detok: IncrementalByteLevelState,
+    raw_special: [u8],
+    raw_ascii: [u8],
+    mut out_buf: Vec<u8>,
+) -> (u32, u64) {
+    out_buf.clear()
+    let hits = trie.count_specials_bytes(raw_special)
+    detok.feed_bytes_into(raw_ascii, mut out_buf)
+    (hits, out_buf.len())
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_top_logprobs_and_doob(
+    lps: [f64],
+    mut out_top: [TopLogprobItem],
+    trie: ChoiceTrie,
+    doob_lps: [f64],
+    mut et: [i32],
+    mut ed: [f64],
+    mut logits: [f32],
+) -> (u32, DoobStepResult) {
+    let k = select_top_logprobs(lps, 5u32, mut out_top)
+    let ds = apply_doob_choice_prior_in_place(trie, 0u32, doob_lps, [], true, 6.0, mut et, mut ed, mut logits)
+    (k, ds)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_sse_framer_hotpath(
+    mut framer: SseFramer,
+    id: [u8],
+    model: [u8],
+    delta: [u8],
+) -> u64 {
+    let n1 = framer.write_openai_content_delta(id, model, delta)
+    let n2 = framer.write_openai_reasoning_delta(id, model, delta)
+    let n3 = framer.write_openai_tool_args_delta(id, model, 0u32, delta)
+    let n4 = framer.write_anthropic_text_delta(0u32, delta)
+    let n5 = framer.write_responses_text_delta(7u64, 0u32, 0u32, id, delta)
+    let n6 = framer.write_ping_spare()
+    n1 + n2 + n3 + n4 + n5 + n6
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_bpe_encode_word(
+    tbl: BpeMergeTable,
+    word: [i32],
+    whole_id: Option<i32>,
+    mut out_toks: Vec<i32>,
+    mut sc_ranks: Vec<u32>,
+    mut sc_merged: Vec<i32>,
+) -> u32 {
+    tbl.encode_word_into(word, whole_id, mut out_toks, mut sc_ranks, mut sc_merged)
+}
+
+test "wave12a2: NibbleStopLut 16B/cycle exact & overflow modes, SpecialTokenTrie & u8x16 ASCII detok zero-alloc" {
+    // 1. NibbleStopLut exact <=8 byte mode (0 false positives, 0 false negatives!)
+    let lut = NibbleStopLut.empty()
+    lut.add_byte(60u8)  // '<'
+    lut.add_byte(91u8)  // '['
+    lut.add_byte(124u8) // '|'
+    assert !lut.overflow_mode && lut.exact_count == 3u8
+    let clean: [u8] = "The quick brown fox jumps over the lazy dog 0123456789!"
+    assert !lut.contains_any(clean)
+    let with_tag: [u8] = "Hello world <think> now"
+    assert lut.find_first(with_tag, 0u64, with_tag.len()) == 12u64
+
+    // 2. NibbleStopLut >8 byte overflow mode (ZERO false negatives across all 12 registered bytes!)
+    let lut_many = NibbleStopLut.empty()
+    let regs: Vec<u8> = [33u8, 35u8, 36u8, 37u8, 38u8, 42u8, 60u8, 64u8, 91u8, 94u8, 124u8, 126u8]
+    for rb in regs { lut_many.add_byte(rb) }
+    assert lut_many.overflow_mode
+    for rb in regs {
+        let one: [u8] = [65u8, 66u8, rb, 67u8]
+        assert lut_many.find_first(one, 0u64, 4u64) <= 2u64
+        assert lut_many.contains_any(one)
+    }
+
+    // 3. SpecialTokenTrie + u8x16 printable-ASCII fast path (`@budget(0, 0)`)
+    let trie = SpecialTokenTrie.new()
+    trie.insert("<|im_start|>", 151644i32)
+    trie.insert("<|im_end|>", 151645i32)
+    trie.insert("<think>", 151667i32)
+    let sp_text: [u8] = "<|im_start|>user hello world this is a long non-special span<|im_end|><think>ok"
+    let ascii_32: [u8] = "0123456789abcdef0123456789abcdef"
+    let detok = IncrementalByteLevelState.new()
+    let out_buf: Vec<u8> = Vec.with_capacity(64u64)
+    let res = zero_alloc_nibble_trie_and_ascii_detok(trie, mut detok, sp_text, ascii_32, mut out_buf)
+    assert res.0 == 3u32
+    // 1-grapheme holdback emits first 31 ASCII bytes and holds `'f'`!
+    assert res.1 == 31u64
+    detok.flush_into(mut out_buf)
+    assert out_buf.len() == 32u64 && out_buf[31] == 102u8
+
+    // Mixed 16B printable ASCII + UTF-8 emoji tail falls through cleanly without dropping anything!
+    let detok_mix = IncrementalByteLevelState.new()
+    let mix_in: [u8] = "0123456789abcdef😀!"
+    let mix_out: Vec<u8> = Vec.with_capacity(64u64)
+    detok_mix.feed_bytes_into(mix_in, mut mix_out)
+    detok_mix.flush_into(mut mix_out)
+    assert std.text.from_utf8_lossy(mix_out) == "0123456789abcdef😀!"
+}
+
+test "wave12a2: select_top_logprobs f64x4 threshold skip & apply_doob_choice_prior_in_place f32x8.select zero-alloc" {
+    let n: u64 = 16384u64
+    let lps: Vec<f64> = Vec.filled(n, -12.0)
+    lps[7] = -1.5
+    lps[4099] = -0.25
+    lps[8193] = -0.75
+    lps[12345] = -0.10
+    lps[16383] = -0.50
+
+    let out_top: Vec<TopLogprobItem> = Vec.filled(5u64, TopLogprobItem { token_id: -1i32, logprob: -1.0e9 })
+    let logits: Vec<f32> = Vec.filled(33u64, 1.0f32)
+    logits[0] = -1.0f32 / 0.0f32 // -Inf MUST remain -Inf after Doob shift!
+    logits[17] = 0.0f32 / 0.0f32 // NaN MUST remain NaN after Doob shift!
+    let doob_lps: Vec<f64> = Vec.filled(33u64, -3.5)
+    let choice_trie = ChoiceTrie.build([[2i32], [5i32]], [4.0, 2.0], 16.0)
+    let et: Vec<i32> = Vec.filled(8u64, 0i32)
+    let ed: Vec<f64> = Vec.filled(8u64, 0.0)
+
+    let res = zero_alloc_top_logprobs_and_doob(lps, mut out_top, choice_trie, doob_lps, mut et, mut ed, mut logits)
+    assert res.0 == 5u32 && res.1.edge_count == 2u32
+    assert out_top[0].token_id == 12345i32 && out_top[1].token_id == 4099i32
+    assert out_top[2].token_id == 16383i32 && out_top[3].token_id == 8193i32 && out_top[4].token_id == 7i32
+    assert !std.f32.is_finite(logits[0]) && !std.f32.is_finite(logits[17])
+    assert std.f32.is_finite(logits[1]) && logits[2] > logits[5] && logits[5] > logits[1]
+}
+
+test "wave12a2: zero-alloc SseFramer 16B/cycle JSON escaping, Bytes.write_spare ping & Cursor fast header" {
+    let framer = SseFramer.with_capacity(2048u64)
+    let id: [u8] = "chatcmpl-123"
+    let model: [u8] = "qwen3.5"
+    let delta: [u8] = "line1\n\"quoted\"\\tab\t\x01end"
+
+    let total = zero_alloc_sse_framer_hotpath(mut framer, id, model, delta)
+    assert total > 0u64 && framer.frames_written == 6u64
+    // Last call was `write_ping_spare` via `Bytes.write_spare`!
+    assert std.text.from_utf8_lossy(framer.frame_bytes()) == ": ping\n\n"
+
+    // Verify exact RFC-8259 JSON escaping on OpenAI content frame
+    let _ = framer.write_openai_content_delta(id, model, delta)
+    let wire = std.text.from_utf8_lossy(framer.frame_bytes())
+    assert wire.starts_with("data: {\"id\":\"chatcmpl-123\"")
+    assert wire.contains("\"content\":\"line1\\n\\\"quoted\\\"\\\\tab\\t\\u0001end\"")
+    assert wire.ends_with("}\n\n")
+
+    // Verify zero-alloc `parse_request_fast_header` & `extract_request_model_and_max_tokens`
+    let req_json: [u8] = "{\"model\":\"deepseek-v4.1\",\"max_tokens\":4096,\"stream\":true}"
+    let hdr = parse_request_fast_header(req_json) catch { std.json.Bad { .. } => { assert false; return } }
+    assert hdr.model_len == 13u64 && hdr.max_tokens == 4096u32 && hdr.stream
+    let meta = extract_request_model_and_max_tokens(req_json) catch { std.json.Bad { .. } => { assert false; return } }
+    assert meta.0 == "deepseek-v4.1" && meta.1 == 4096u32
+}
+
+test "wave12a2: BpeMergeTable 4-way u64x4 SIMD probe, u32x8 reduce_min encode & ignore_merges bypass zero-alloc" {
+    let tbl = BpeMergeTable.with_capacity(64u64, false)
+    // Merge rules: ('t','h')->256 (rank 0), (256,'e')->257 (rank 1), ('i','n')->258 (rank 2), (258,'g')->259 (rank 3)
+    assert tbl.insert(116i32, 104i32, 0u32, 256i32)
+    assert tbl.insert(256i32, 101i32, 1u32, 257i32)
+    assert tbl.insert(105i32, 110i32, 2u32, 258i32)
+    assert tbl.insert(258i32, 103i32, 3u32, 259i32)
+    assert tbl.lookup_simd4(116i32, 104i32) == (0u32, 256i32)
+    assert tbl.lookup_simd4(99i32, 100i32) == (BPE_RANK_NONE, -1i32)
+
+    // 10-byte word "thetesting" -> exercises `u32x8.reduce_min` 8-wide lane + scalar tail zero-alloc!
+    let word: Vec<i32> = [116, 104, 101, 116, 101, 115, 116, 105, 110, 103]
+    let out_toks: Vec<i32> = Vec.with_capacity(16u64)
+    let sc_ranks: Vec<u32> = Vec.with_capacity(16u64)
+    let sc_merged: Vec<i32> = Vec.with_capacity(16u64)
+    let count = zero_alloc_bpe_encode_word(tbl, word, .Some(9999i32), mut out_toks, mut sc_ranks, mut sc_merged)
+    assert count == 6u32
+    assert out_toks == [257i32, 116i32, 101i32, 115i32, 116i32, 259i32]
+
+    // `ignore_merges == true` (`vmlx-swift#686`) returns exact whole-word ID directly in O(1)!
+    let tbl_ig = BpeMergeTable.with_capacity(16u64, true)
+    assert tbl_ig.insert(116i32, 104i32, 0u32, 256i32)
+    let count_ig = zero_alloc_bpe_encode_word(tbl_ig, word, .Some(9999i32), mut out_toks, mut sc_ranks, mut sc_merged)
+    assert count_ig == 1u32 && out_toks == [9999i32]
+}
+
+// ============================================================================
+// Wave 12A-2 Serving Hot-Path Benchmarks (`blood bench --samples 5`)
+// ============================================================================
+
+/// Benchmark: 16 B/cycle ARM64 NEON `std.bytes.find_stop_nibble` `SpecialTokenTrie.count_specials_bytes` (`512 B`).
+pub fn bench_serve_nibble_trie_512b(mut b: std.perf.Bencher) -> u64 {
+    let trie = SpecialTokenTrie.new()
+    trie.insert("<|im_start|>", 151644i32)
+    trie.insert("<|im_end|>", 151645i32)
+    trie.insert("<think>", 151667i32)
+    let payload: Vec<u8> = Vec.with_capacity(512u64)
+    for i in 0..512u64 {
+        payload.push(97u8 + (i % 26u64).to_u8())
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        acc += trie.count_specials_bytes(payload).to_u64() + 1u64
+    }
+    acc
+}
+
+/// Benchmark: `std.simd.f64x4` threshold-skip `select_top_logprobs` (`K=5`) over 16,384 vocab logits (`0` allocs).
+pub fn bench_serve_top_logprobs_f64x4_16k(mut b: std.perf.Bencher) -> u64 {
+    let lps: Vec<f64> = Vec.filled(16384u64, -12.0)
+    lps[123] = -0.2
+    lps[4099] = -0.4
+    lps[9001] = -0.6
+    lps[12000] = -0.8
+    lps[16000] = -1.0
+    let out_top: Vec<TopLogprobItem> = Vec.filled(5u64, TopLogprobItem { token_id: 0i32, logprob: -1.0e9 })
+    let acc: u64 = 0u64
+    while b.step() {
+        let k = select_top_logprobs(lps, 5u32, mut out_top)
+        acc += k.to_u64() + out_top[0].token_id.to_u64()
+    }
+    acc
+}
+
+/// Benchmark: Zero-alloc `SseFramer.write_openai_content_delta` with 16 B/cycle NEON JSON escaping (`0` allocs).
+pub fn bench_serve_sse_framer_openai_delta(mut b: std.perf.Bencher) -> u64 {
+    let framer = SseFramer.with_capacity(1024u64)
+    let id: [u8] = "chatcmpl-987654321"
+    let model: [u8] = "qwen3.5-35b-a3b"
+    let delta: [u8] = " evaluating attention matrix block without escaping"
+    let acc: u64 = 0u64
+    while b.step() {
+        acc += framer.write_openai_content_delta(id, model, delta)
+    }
+    acc
+}
+
+/// Benchmark: Flat SoA 4-way `std.simd.u64x4` `BpeMergeTable.encode_word_into` (`u32x8.reduce_min`, `0` allocs).
+pub fn bench_serve_bpe_simd4_encode_word(mut b: std.perf.Bencher) -> u64 {
+    let tbl = BpeMergeTable.with_capacity(256u64, false)
+    let _ = tbl.insert(116i32, 104i32, 0u32, 256i32)
+    let _ = tbl.insert(256i32, 101i32, 1u32, 257i32)
+    let _ = tbl.insert(105i32, 110i32, 2u32, 258i32)
+    let _ = tbl.insert(258i32, 103i32, 3u32, 259i32)
+    let word: Vec<i32> = [116, 104, 101, 116, 101, 115, 116, 105, 110, 103]
+    let out_toks: Vec<i32> = Vec.with_capacity(16u64)
+    let sc_ranks: Vec<u32> = Vec.with_capacity(16u64)
+    let sc_merged: Vec<i32> = Vec.with_capacity(16u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        acc += tbl.encode_word_into(word, .None, mut out_toks, mut sc_ranks, mut sc_merged).to_u64()
+    }
+    acc
+}
+
+/// Benchmark: `std.simd.u8x16` printable-ASCII fast path in `IncrementalByteLevelState.feed_bytes_into` (`32 B`, `0` allocs).
+pub fn bench_serve_bytelevel_u8x16_ascii_32b(mut b: std.perf.Bencher) -> u64 {
+    let detok = IncrementalByteLevelState.new()
+    let chunk: [u8] = "The quick brown fox jumps over!!"
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        detok.feed_bytes_into(chunk, mut out)
+        acc += out.len()
     }
     acc
 }

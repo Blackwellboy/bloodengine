@@ -9,6 +9,15 @@ pub enum ApiDoor {
     AnthropicMessages,
 }
 
+/// 4-door typed error & streaming protocol selector (OpenAI, Anthropic, Responses, Ollama).
+@derive(Copy, Eq, Show)
+pub enum ErrorDoor {
+    OpenAi,
+    Anthropic,
+    Responses,
+    Ollama,
+}
+
 /// Reasoning / thinking mode toggle matching OpenAI & Anthropic contracts.
 @derive(Copy, Eq, Show)
 pub enum ThinkingMode {
@@ -25,7 +34,7 @@ pub enum ResponseFormatKind {
     JsonSchemaFsm,
 }
 
-/// Normalized inference request shared across all 4 API doors.
+/// Normalized inference request shared across all API doors.
 pub struct NormalizedRequest {
     pub request_id: u64,
     pub door: ApiDoor,
@@ -43,6 +52,19 @@ pub struct NormalizedRequest {
     pub stream: bool,
     pub cache_prompt: bool,
     pub cache_salt_hash: u64,
+}
+
+// ============================================================================
+// OpenAI `/v1/chat/completions` Streaming Protocol Types & Builders
+// ============================================================================
+
+/// Optional metadata fields shared across OpenAI streaming chunks.
+@derive(Eq, Show)
+pub struct OpenAiChunkMeta {
+    pub created: Option<i64> = .None,
+    pub system_fingerprint: str = "",
+    pub prefix_hash: str = "",
+    pub tokens_per_second: Option<f64> = .None,
 }
 
 /// JSON payload for an OpenAI `/v1/chat/completions` streaming SSE delta event.
@@ -70,6 +92,24 @@ pub struct OpenAiStreamChunk {
     pub object: str
     pub model: str
     pub choices: Vec<OpenAiChoiceDelta>
+    @std.Json(omit_empty)
+    pub created: Option<i64> = .None
+    @std.Json(omit_empty)
+    pub system_fingerprint: str = ""
+    @std.Json(omit_empty)
+    pub prefix_hash: str = ""
+}
+
+/// Nested OpenAI `usage.prompt_tokens_details` object (omitted when `cached_tokens == 0`).
+@derive(Copy, std.Json, Eq, Show)
+pub struct PromptTokensDetails {
+    pub cached_tokens: u32
+}
+
+/// Nested OpenAI `usage.completion_tokens_details` object (omitted when `reasoning_tokens == 0`).
+@derive(Copy, std.Json, Eq, Show)
+pub struct CompletionTokensDetails {
+    pub reasoning_tokens: u32
 }
 
 /// Token accounting payload emitted in final `stream_options.include_usage` chunk.
@@ -78,8 +118,10 @@ pub struct OpenAiUsage {
     pub prompt_tokens: u32
     pub completion_tokens: u32
     pub total_tokens: u32
-    pub reasoning_tokens: u32 = 0
-    pub cached_tokens: u32 = 0
+    @std.Json(omit_empty)
+    pub prompt_tokens_details: Option<PromptTokensDetails> = .None
+    @std.Json(omit_empty)
+    pub completion_tokens_details: Option<CompletionTokensDetails> = .None
 }
 
 /// Final OpenAI streaming usage chunk (`choices: []` per OpenAI `stream_options.include_usage` spec).
@@ -90,23 +132,35 @@ pub struct OpenAiUsageStreamChunk {
     pub model: str
     pub choices: Vec<OpenAiChoiceDelta>
     pub usage: OpenAiUsage
+    @std.Json(omit_empty)
+    pub created: Option<i64> = .None
+    @std.Json(omit_empty)
+    pub system_fingerprint: str = ""
+    @std.Json(omit_empty)
+    pub prefix_hash: str = ""
+    @std.Json(omit_empty)
+    pub tokens_per_second: Option<f64> = .None
 }
 
 /// Streaming function call payload inside an OpenAI tool-call delta chunk.
+/// `name` is `@std.Json(omit_empty)` so argument-delta chunks omit `"name"` cleanly!
 @derive(std.Json, Eq, Show)
 pub struct OpenAiToolFunctionDelta {
+    @std.Json(omit_empty)
     pub name: str = ""
     pub arguments: str = ""
 }
 
 /// Single indexed tool-call entry inside an OpenAI streaming delta.
+/// `id` and `call_type` (`"type"`) are `@std.Json(omit_empty)` so chunk-0 emits them and
+/// subsequent argument-delta chunks omit them per OpenAI streaming wire spec (`vmlx#434`)!
 @derive(std.Json, Eq, Show)
 pub struct OpenAiToolCallDeltaItem {
     pub index: u32
     @std.Json(omit_empty)
     pub id: str = ""
-    @std.Json(rename: "type")
-    pub call_type: str = "function"
+    @std.Json(rename: "type", omit_empty)
+    pub call_type: str = ""
     pub function: OpenAiToolFunctionDelta
 }
 
@@ -129,6 +183,12 @@ pub struct OpenAiToolStreamChunk {
     pub object: str
     pub model: str
     pub choices: Vec<OpenAiToolChoiceDelta>
+    @std.Json(omit_empty)
+    pub created: Option<i64> = .None
+    @std.Json(omit_empty)
+    pub system_fingerprint: str = ""
+    @std.Json(omit_empty)
+    pub prefix_hash: str = ""
 }
 
 /// Build OpenAI chunk-0 framing announcing `role: "assistant"` before content/reasoning/tool deltas.
@@ -171,15 +231,26 @@ pub fn build_openai_finish_chunk(id: str, model: str, finish_reason: str) -> Ope
     }
 }
 
-/// Build the final OpenAI `stream_options.include_usage` chunk (`choices: []` + `usage` totals).
-pub fn build_openai_usage_chunk(
+/// Build the final OpenAI `stream_options.include_usage` chunk (`choices: []` + nested usage details).
+pub fn build_openai_usage_chunk_with_meta(
     id: str,
     model: str,
     prompt_tokens: u32,
     completion_tokens: u32,
     reasoning_tokens: u32,
     cached_tokens: u32,
+    meta: OpenAiChunkMeta,
 ) -> OpenAiUsageStreamChunk {
+    let p_det: Option<PromptTokensDetails> = if cached_tokens > 0u32 {
+        .Some(PromptTokensDetails { cached_tokens: cached_tokens })
+    } else {
+        .None
+    }
+    let c_det: Option<CompletionTokensDetails> = if reasoning_tokens > 0u32 {
+        .Some(CompletionTokensDetails { reasoning_tokens: reasoning_tokens })
+    } else {
+        .None
+    }
     OpenAiUsageStreamChunk {
         id: id.clone(),
         object: "chat.completion.chunk",
@@ -189,10 +260,109 @@ pub fn build_openai_usage_chunk(
             prompt_tokens: prompt_tokens,
             completion_tokens: completion_tokens,
             total_tokens: prompt_tokens + completion_tokens,
-            reasoning_tokens: reasoning_tokens,
-            cached_tokens: cached_tokens,
+            prompt_tokens_details: p_det,
+            completion_tokens_details: c_det,
         },
+        created: meta.created,
+        system_fingerprint: meta.system_fingerprint.clone(),
+        prefix_hash: meta.prefix_hash.clone(),
+        tokens_per_second: meta.tokens_per_second,
     }
+}
+
+/// Build the final OpenAI `stream_options.include_usage` chunk with default empty metadata.
+pub fn build_openai_usage_chunk(
+    id: str,
+    model: str,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    reasoning_tokens: u32,
+    cached_tokens: u32,
+) -> OpenAiUsageStreamChunk {
+    build_openai_usage_chunk_with_meta(
+        id,
+        model,
+        prompt_tokens,
+        completion_tokens,
+        reasoning_tokens,
+        cached_tokens,
+        OpenAiChunkMeta {},
+    )
+}
+
+/// Strict chunk-0 OpenAI tool-call builder (`vmlx#434`):
+/// Requires a non-empty `fn_name` (returns `.None` instead of emitting broken `{"name":"","arguments":""}`!).
+pub fn build_openai_tool_call_chunk0(
+    id: str,
+    model: str,
+    call_index: u32,
+    call_id: str,
+    fn_name: str,
+    initial_arguments: str,
+) -> Option<OpenAiToolStreamChunk> {
+    if fn_name.trim().is_empty() {
+        return .None
+    }
+    .Some(OpenAiToolStreamChunk {
+        id: id.clone(),
+        object: "chat.completion.chunk",
+        model: model.clone(),
+        choices: [
+            OpenAiToolChoiceDelta {
+                index: 0u32,
+                delta: OpenAiToolDeltaBody {
+                    tool_calls: [
+                        OpenAiToolCallDeltaItem {
+                            index: call_index,
+                            id: call_id.clone(),
+                            call_type: "function",
+                            function: OpenAiToolFunctionDelta {
+                                name: fn_name.clone(),
+                                arguments: initial_arguments.clone(),
+                            },
+                        },
+                    ],
+                },
+                finish_reason: "",
+            },
+        ],
+    })
+}
+
+/// Argument-delta continuation chunk for an already-opened tool call (omits `id`, `type`, and `name`!).
+pub fn build_openai_tool_call_args_delta_chunk(
+    id: str,
+    model: str,
+    call_index: u32,
+    arguments_delta: str,
+) -> Option<OpenAiToolStreamChunk> {
+    if arguments_delta.is_empty() {
+        return .None
+    }
+    .Some(OpenAiToolStreamChunk {
+        id: id.clone(),
+        object: "chat.completion.chunk",
+        model: model.clone(),
+        choices: [
+            OpenAiToolChoiceDelta {
+                index: 0u32,
+                delta: OpenAiToolDeltaBody {
+                    tool_calls: [
+                        OpenAiToolCallDeltaItem {
+                            index: call_index,
+                            id: "",
+                            call_type: "",
+                            function: OpenAiToolFunctionDelta {
+                                name: "",
+                                arguments: arguments_delta.clone(),
+                            },
+                        },
+                    ],
+                },
+                finish_reason: "",
+            },
+        ],
+    })
 }
 
 /// Build an OpenAI streaming tool-call delta chunk for `tool_calls[call_index]`.
@@ -285,7 +455,26 @@ pub fn format_openai_tool_call_sse_chunk(
     out
 }
 
-/// Format an Anthropic SSE `event: <name>\ndata: <json>\n\n` frame.
+/// Format an OpenAI tool-call SSE frame from a pre-built `OpenAiToolStreamChunk`.
+pub fn format_openai_tool_stream_chunk(chunk: OpenAiToolStreamChunk) -> str {
+    let payload = std.json.encode(chunk)
+    let out = "data: "
+    out.push(payload)
+    out.push("\n\n")
+    out
+}
+
+/// OpenAI SSE comment keepalive ping frame (`: ping\n\n`).
+pub fn openai_sse_ping() -> str {
+    ": ping\n\n"
+}
+
+/// OpenAI SSE stream termination frame.
+pub fn openai_sse_done() -> str {
+    "data: [DONE]\n\n"
+}
+
+/// Format an Anthropic or Responses SSE `event: <name>\ndata: <json>\n\n` frame.
 pub fn format_anthropic_sse_event(event_name: str, json_body: str) -> str {
     let out = "event: "
     out.push(event_name)
@@ -295,9 +484,1271 @@ pub fn format_anthropic_sse_event(event_name: str, json_body: str) -> str {
     out
 }
 
-/// OpenAI SSE stream termination frame.
-pub fn openai_sse_done() -> str {
-    "data: [DONE]\n\n"
+// ============================================================================
+// Anthropic `/v1/messages` SSE Protocol Builders (`vmlx#428/#432`, `osaurus#3842`)
+// ============================================================================
+
+/// Anthropic `/v1/messages` token usage with prompt/cache-read split.
+@derive(Copy, std.Json, Eq, Show)
+pub struct AnthropicUsage {
+    pub input_tokens: u32
+    pub cache_read_input_tokens: u32
+    pub output_tokens: u32
+    @std.Json(omit_empty)
+    pub cache_creation_input_tokens: Option<u32> = .None
+}
+
+/// Split total `prompt_tokens` into non-cached `input_tokens` and `cache_read_input_tokens`.
+pub fn AnthropicUsage.split(prompt_tokens: u32, cache_read_tokens: u32, output_tokens: u32) -> AnthropicUsage {
+    let non_cached = if prompt_tokens > cache_read_tokens {
+        prompt_tokens - cache_read_tokens
+    } else {
+        0u32
+    }
+    AnthropicUsage {
+        input_tokens: non_cached,
+        cache_read_input_tokens: cache_read_tokens,
+        output_tokens: output_tokens,
+        cache_creation_input_tokens: .None,
+    }
+}
+
+/// Anthropic thinking mode contract mapping `"adaptive"` -> `.Auto`!
+@derive(Copy, Eq, Show)
+pub enum AnthropicThinkingMode {
+    Disabled,
+    Enabled { budget_tokens: u32 },
+    Auto,
+}
+
+/// Map Anthropic `thinking.type` string (`"disabled"`, `"enabled"`, `"adaptive"`) cleanly.
+pub fn map_anthropic_thinking_mode(mode_str: str, budget_tokens: Option<u32>) -> AnthropicThinkingMode {
+    let m = std.text.ascii_lower_str(mode_str.trim())
+    if m == "disabled" {
+        return .Disabled
+    }
+    if m == "adaptive" || m == "auto" {
+        return .Auto
+    }
+    if m == "enabled" {
+        let b = budget_tokens ?? 1024u32
+        return .Enabled { budget_tokens: if b == 0u32 { 1024u32 } else { b } }
+    }
+    .Disabled
+}
+
+/// Termination signals used to compute Anthropic `stop_reason` (sticky `"tool_use"`).
+@derive(Copy, Eq, Show)
+pub struct AnthropicStopOutcome {
+    pub saw_tool_use: bool = false,
+    pub hit_max_tokens: bool = false,
+    pub matched_stop_seq: bool = false,
+}
+
+/// Resolve Anthropic `stop_reason` with sticky `"tool_use"` whenever any tool call was emitted!
+pub fn resolve_anthropic_stop_reason(outcome: AnthropicStopOutcome) -> str {
+    if outcome.saw_tool_use {
+        return "tool_use"
+    }
+    if outcome.hit_max_tokens {
+        return "max_tokens"
+    }
+    if outcome.matched_stop_seq {
+        return "stop_sequence"
+    }
+    "end_turn"
+}
+
+pub fn format_anthropic_message_start(msg_id: str, model: str, usage: AnthropicUsage) -> str {
+    let body = "{\"type\":\"message_start\",\"message\":{\"id\":"
+    body.push(std.json.encode(msg_id))
+    body.push(",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":")
+    body.push(std.json.encode(model))
+    body.push(",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":")
+    body.push(std.json.encode(usage))
+    body.push("}}")
+    format_anthropic_sse_event("message_start", body)
+}
+
+pub fn format_anthropic_content_block_start_thinking(index: u32) -> str {
+    let body = "{\"type\":\"content_block_start\",\"index\":${index},\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}"
+    format_anthropic_sse_event("content_block_start", body)
+}
+
+pub fn format_anthropic_content_block_start_text(index: u32) -> str {
+    let body = "{\"type\":\"content_block_start\",\"index\":${index},\"content_block\":{\"type\":\"text\",\"text\":\"\"}}"
+    format_anthropic_sse_event("content_block_start", body)
+}
+
+pub fn format_anthropic_content_block_start_tool_use(index: u32, tool_id: str, name: str) -> str {
+    let body = "{\"type\":\"content_block_start\",\"index\":${index},\"content_block\":{\"type\":\"tool_use\",\"id\":"
+    body.push(std.json.encode(tool_id))
+    body.push(",\"name\":")
+    body.push(std.json.encode(name))
+    body.push(",\"input\":{}}}")
+    format_anthropic_sse_event("content_block_start", body)
+}
+
+pub fn format_anthropic_thinking_delta(index: u32, thinking: str) -> str {
+    let body = "{\"type\":\"content_block_delta\",\"index\":${index},\"delta\":{\"type\":\"thinking_delta\",\"thinking\":"
+    body.push(std.json.encode(thinking))
+    body.push("}}")
+    format_anthropic_sse_event("content_block_delta", body)
+}
+
+pub fn format_anthropic_signature_delta(index: u32, signature: str) -> str {
+    let body = "{\"type\":\"content_block_delta\",\"index\":${index},\"delta\":{\"type\":\"signature_delta\",\"signature\":"
+    body.push(std.json.encode(signature))
+    body.push("}}")
+    format_anthropic_sse_event("content_block_delta", body)
+}
+
+pub fn format_anthropic_text_delta(index: u32, text: str) -> str {
+    let body = "{\"type\":\"content_block_delta\",\"index\":${index},\"delta\":{\"type\":\"text_delta\",\"text\":"
+    body.push(std.json.encode(text))
+    body.push("}}")
+    format_anthropic_sse_event("content_block_delta", body)
+}
+
+/// Anthropic `input_json_delta` builder with `#3842` empty-JSON fallback (`""` -> `"{}"`)!
+pub fn format_anthropic_input_json_delta(index: u32, partial_json: str) -> str {
+    let eff = if partial_json.trim().is_empty() { "{}" } else { partial_json }
+    let body = "{\"type\":\"content_block_delta\",\"index\":${index},\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":"
+    body.push(std.json.encode(eff))
+    body.push("}}")
+    format_anthropic_sse_event("content_block_delta", body)
+}
+
+pub fn format_anthropic_content_block_stop(index: u32) -> str {
+    format_anthropic_sse_event("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":${index}}")
+}
+
+pub fn format_anthropic_message_delta(stop_reason: str, output_tokens: u32) -> str {
+    let body = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":"
+    body.push(std.json.encode(stop_reason))
+    body.push(",\"stop_sequence\":null},\"usage\":{\"output_tokens\":${output_tokens}}}")
+    format_anthropic_sse_event("message_delta", body)
+}
+
+pub fn format_anthropic_message_stop() -> str {
+    format_anthropic_sse_event("message_stop", "{\"type\":\"message_stop\"}")
+}
+
+// ============================================================================
+// OpenAI `/v1/responses` SSE Protocol Builders (`vmlx#435/#452`)
+// ============================================================================
+
+/// Structured `incomplete_details` payload emitted on `response.incomplete` events.
+@derive(std.Json, Eq, Show)
+pub struct ResponsesIncompleteDetails {
+    pub reason: str
+    pub recoverable: bool
+    pub recovery_action: str
+}
+
+/// Descriptor for an output item in `/v1/responses` (`message`, `reasoning`, `function_call`).
+@derive(Eq, Show)
+pub struct ResponsesItemSpec {
+    pub output_index: u32,
+    pub item_id: str,
+    pub item_type: str,
+    pub name: str = "",
+    pub call_id: str = "",
+    pub status: str = "in_progress",
+    pub final_payload: str = "",
+}
+
+/// Stateful `/v1/responses` SSE builder guaranteeing strictly monotonic `sequence_number` (`0, 1, 2, ...`).
+pub struct ResponsesStreamState {
+    pub response_id: str,
+    pub model: str,
+    pub next_sequence_number: u64,
+}
+
+pub fn ResponsesStreamState.new(response_id: str, model: str) -> ResponsesStreamState {
+    ResponsesStreamState {
+        response_id: response_id.clone(),
+        model: model.clone(),
+        next_sequence_number: 0u64,
+    }
+}
+
+priv fn responses_take_seq(mut st: ResponsesStreamState) -> u64 {
+    let s = st.next_sequence_number
+    st.next_sequence_number += 1u64
+    s
+}
+
+pub fn ResponsesStreamState.emit_created(mut st: ResponsesStreamState) -> str {
+    let seq = responses_take_seq(mut st)
+    let body = "{\"type\":\"response.created\",\"sequence_number\":${seq},\"response\":{\"id\":"
+    body.push(std.json.encode(st.response_id))
+    body.push(",\"object\":\"response\",\"status\":\"in_progress\",\"model\":")
+    body.push(std.json.encode(st.model))
+    body.push(",\"output\":[]}}")
+    format_anthropic_sse_event("response.created", body)
+}
+
+pub fn ResponsesStreamState.emit_output_item_added(mut st: ResponsesStreamState, spec: ResponsesItemSpec) -> str {
+    let seq = responses_take_seq(mut st)
+    let body = "{\"type\":\"response.output_item.added\",\"sequence_number\":${seq},\"output_index\":${spec.output_index},\"item\":{\"id\":"
+    body.push(std.json.encode(spec.item_id))
+    body.push(",\"type\":")
+    body.push(std.json.encode(spec.item_type))
+    body.push(",\"status\":")
+    body.push(std.json.encode(spec.status))
+    if !spec.name.is_empty() {
+        body.push(",\"name\":")
+        body.push(std.json.encode(spec.name))
+    }
+    if !spec.call_id.is_empty() {
+        body.push(",\"call_id\":")
+        body.push(std.json.encode(spec.call_id))
+    }
+    body.push("}}")
+    format_anthropic_sse_event("response.output_item.added", body)
+}
+
+pub fn ResponsesStreamState.emit_reasoning_summary_delta(
+    mut st: ResponsesStreamState,
+    output_index: u32,
+    summary_index: u32,
+    item_id: str,
+    delta: str,
+) -> str {
+    let seq = responses_take_seq(mut st)
+    let body = "{\"type\":\"response.reasoning_summary_text.delta\",\"sequence_number\":${seq},\"output_index\":${output_index},\"summary_index\":${summary_index},\"item_id\":"
+    body.push(std.json.encode(item_id))
+    body.push(",\"delta\":")
+    body.push(std.json.encode(delta))
+    body.push("}")
+    format_anthropic_sse_event("response.reasoning_summary_text.delta", body)
+}
+
+pub fn ResponsesStreamState.emit_output_text_delta(
+    mut st: ResponsesStreamState,
+    output_index: u32,
+    content_index: u32,
+    item_id: str,
+    delta: str,
+) -> str {
+    let seq = responses_take_seq(mut st)
+    let body = "{\"type\":\"response.output_text.delta\",\"sequence_number\":${seq},\"output_index\":${output_index},\"content_index\":${content_index},\"item_id\":"
+    body.push(std.json.encode(item_id))
+    body.push(",\"delta\":")
+    body.push(std.json.encode(delta))
+    body.push("}")
+    format_anthropic_sse_event("response.output_text.delta", body)
+}
+
+pub fn ResponsesStreamState.emit_function_call_args_delta(
+    mut st: ResponsesStreamState,
+    output_index: u32,
+    item_id: str,
+    call_id: str,
+    delta: str,
+) -> str {
+    let seq = responses_take_seq(mut st)
+    let body = "{\"type\":\"response.function_call_arguments.delta\",\"sequence_number\":${seq},\"output_index\":${output_index},\"item_id\":"
+    body.push(std.json.encode(item_id))
+    body.push(",\"call_id\":")
+    body.push(std.json.encode(call_id))
+    body.push(",\"delta\":")
+    body.push(std.json.encode(delta))
+    body.push("}")
+    format_anthropic_sse_event("response.function_call_arguments.delta", body)
+}
+
+pub fn ResponsesStreamState.emit_output_item_done(mut st: ResponsesStreamState, spec: ResponsesItemSpec) -> str {
+    let seq = responses_take_seq(mut st)
+    let body = "{\"type\":\"response.output_item.done\",\"sequence_number\":${seq},\"output_index\":${spec.output_index},\"item\":{\"id\":"
+    body.push(std.json.encode(spec.item_id))
+    body.push(",\"type\":")
+    body.push(std.json.encode(spec.item_type))
+    body.push(",\"status\":")
+    body.push(std.json.encode(spec.status))
+    if !spec.name.is_empty() {
+        body.push(",\"name\":")
+        body.push(std.json.encode(spec.name))
+    }
+    if !spec.call_id.is_empty() {
+        body.push(",\"call_id\":")
+        body.push(std.json.encode(spec.call_id))
+    }
+    if !spec.final_payload.is_empty() {
+        if spec.item_type == "function_call" {
+            body.push(",\"arguments\":")
+            body.push(std.json.encode(spec.final_payload))
+        } else {
+            body.push(",\"text\":")
+            body.push(std.json.encode(spec.final_payload))
+        }
+    }
+    body.push("}}")
+    format_anthropic_sse_event("response.output_item.done", body)
+}
+
+pub fn ResponsesStreamState.emit_completed(mut st: ResponsesStreamState, usage: OpenAiUsage) -> str {
+    let seq = responses_take_seq(mut st)
+    let body = "{\"type\":\"response.completed\",\"sequence_number\":${seq},\"response\":{\"id\":"
+    body.push(std.json.encode(st.response_id))
+    body.push(",\"object\":\"response\",\"status\":\"completed\",\"model\":")
+    body.push(std.json.encode(st.model))
+    body.push(",\"usage\":")
+    body.push(std.json.encode(usage))
+    body.push("}}")
+    format_anthropic_sse_event("response.completed", body)
+}
+
+pub fn ResponsesStreamState.emit_incomplete(
+    mut st: ResponsesStreamState,
+    details: ResponsesIncompleteDetails,
+    usage: OpenAiUsage,
+) -> str {
+    let seq = responses_take_seq(mut st)
+    let body = "{\"type\":\"response.incomplete\",\"sequence_number\":${seq},\"response\":{\"id\":"
+    body.push(std.json.encode(st.response_id))
+    body.push(",\"object\":\"response\",\"status\":\"incomplete\",\"model\":")
+    body.push(std.json.encode(st.model))
+    body.push(",\"incomplete_details\":")
+    body.push(std.json.encode(details))
+    body.push(",\"usage\":")
+    body.push(std.json.encode(usage))
+    body.push("}}")
+    format_anthropic_sse_event("response.incomplete", body)
+}
+
+// ============================================================================
+// 4-Door Typed Error Envelopes (`400`, `413`, `422`, `499`, `503`)
+// ============================================================================
+
+/// Strongly typed API error mapping cleanly to exact HTTP status codes across all 4 doors.
+@derive(Eq, Show)
+pub enum TypedApiError {
+    InvalidRequest { param: str, message: str },
+    PromptTooLong { prompt_tokens: u32, max_context: u32 },
+    ToolChoiceViolation { message: str },
+    RequestCancelled { message: str },
+    EmptyToolTask { message: str },
+    Overloaded { message: str },
+}
+
+pub fn TypedApiError.http_status(err: TypedApiError) -> u16 {
+    match err {
+        .InvalidRequest { .. } => 400u16,
+        .PromptTooLong { .. } => 413u16,
+        .ToolChoiceViolation { .. } => 422u16,
+        .RequestCancelled { .. } => 499u16,
+        .EmptyToolTask { .. } | .Overloaded { .. } => 503u16,
+    }
+}
+
+pub fn TypedApiError.error_code(err: TypedApiError) -> str {
+    match err {
+        .InvalidRequest { .. } => "invalid_request_error",
+        .PromptTooLong { .. } => "prompt_too_long",
+        .ToolChoiceViolation { .. } => "tool_choice_violation",
+        .RequestCancelled { .. } => "request_cancelled",
+        .EmptyToolTask { .. } => "empty_tool_task",
+        .Overloaded { .. } => "overloaded_error",
+    }
+}
+
+pub fn TypedApiError.message_text(err: TypedApiError) -> str {
+    match err {
+        .InvalidRequest { message, .. } => message.clone(),
+        .PromptTooLong { prompt_tokens, max_context } => {
+            "prompt length ${prompt_tokens} exceeds max_context ${max_context}"
+        },
+        .ToolChoiceViolation { message } => message.clone(),
+        .RequestCancelled { message } => message.clone(),
+        .EmptyToolTask { message } => message.clone(),
+        .Overloaded { message } => message.clone(),
+    }
+}
+
+/// Format a `TypedApiError` in the exact native wire envelope of `door` (`OpenAi`, `Anthropic`, `Responses`, `Ollama`).
+pub fn format_error_envelope(door: ErrorDoor, err: TypedApiError) -> str {
+    let code = err.error_code()
+    let msg = err.message_text()
+    let param = match err {
+        .InvalidRequest { param, .. } => param.clone(),
+        _ => "",
+    }
+    match door {
+        .OpenAi => {
+            let out = "{\"error\":{\"message\":"
+            out.push(std.json.encode(msg))
+            out.push(",\"type\":")
+            out.push(std.json.encode(code))
+            out.push(",\"param\":")
+            if param.is_empty() {
+                out.push("null")
+            } else {
+                out.push(std.json.encode(param))
+            }
+            out.push(",\"code\":")
+            out.push(std.json.encode(code))
+            out.push("}}")
+            out
+        }
+        .Anthropic => {
+            let out = "{\"type\":\"error\",\"error\":{\"type\":"
+            out.push(std.json.encode(code))
+            out.push(",\"message\":")
+            out.push(std.json.encode(msg))
+            out.push("}}")
+            out
+        }
+        .Responses => {
+            let out = "{\"type\":\"error\",\"error\":{\"type\":"
+            out.push(std.json.encode(code))
+            out.push(",\"code\":")
+            out.push(std.json.encode(code))
+            out.push(",\"message\":")
+            out.push(std.json.encode(msg))
+            out.push(",\"param\":")
+            if param.is_empty() {
+                out.push("null")
+            } else {
+                out.push(std.json.encode(param))
+            }
+            out.push("}}")
+            out
+        }
+        .Ollama => {
+            let out = "{\"error\":"
+            out.push(std.json.encode(msg))
+            out.push("}")
+            out
+        }
+    }
+}
+
+// ============================================================================
+// Ollama `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings` NDJSON
+// ============================================================================
+
+/// Ollama nanosecond timing counters (strictly nanoseconds per Ollama API spec).
+@derive(Copy, Eq, Show)
+pub struct OllamaTimingNs {
+    pub total_duration: u64 = 0u64,
+    pub load_duration: u64 = 0u64,
+    pub prompt_eval_count: u32 = 0u32,
+    pub prompt_eval_duration: u64 = 0u64,
+    pub eval_count: u32 = 0u32,
+    pub eval_duration: u64 = 0u64,
+}
+
+/// Payload descriptor for Ollama `/api/chat` NDJSON line.
+@derive(Eq, Show)
+pub struct OllamaChatLine {
+    pub model: str,
+    pub created_at: str,
+    pub role: str = "assistant",
+    pub content: str = "",
+    pub thinking: str = "",
+    pub done: bool = false,
+    pub done_reason: str = "",
+    pub timing: OllamaTimingNs = OllamaTimingNs {},
+}
+
+/// Format an Ollama `/api/chat` NDJSON streaming/final frame (newline-terminated).
+pub fn format_ollama_chat_ndjson(line: OllamaChatLine) -> str {
+    let out = "{\"model\":"
+    out.push(std.json.encode(line.model))
+    out.push(",\"created_at\":")
+    out.push(std.json.encode(line.created_at))
+    out.push(",\"message\":{\"role\":")
+    out.push(std.json.encode(line.role))
+    out.push(",\"content\":")
+    out.push(std.json.encode(line.content))
+    if !line.thinking.is_empty() {
+        out.push(",\"thinking\":")
+        out.push(std.json.encode(line.thinking))
+    }
+    out.push("},\"done\":")
+    out.push(if line.done { "true" } else { "false" })
+    if line.done {
+        if !line.done_reason.is_empty() {
+            out.push(",\"done_reason\":")
+            out.push(std.json.encode(line.done_reason))
+        }
+        out.push(",\"total_duration\":${line.timing.total_duration}")
+        out.push(",\"load_duration\":${line.timing.load_duration}")
+        out.push(",\"prompt_eval_count\":${line.timing.prompt_eval_count}")
+        out.push(",\"prompt_eval_duration\":${line.timing.prompt_eval_duration}")
+        out.push(",\"eval_count\":${line.timing.eval_count}")
+        out.push(",\"eval_duration\":${line.timing.eval_duration}")
+    }
+    out.push("}\n")
+    out
+}
+
+/// Payload descriptor for Ollama `/api/generate` NDJSON line.
+@derive(Eq, Show)
+pub struct OllamaGenerateLine {
+    pub model: str,
+    pub created_at: str,
+    pub response: str = "",
+    pub thinking: str = "",
+    pub done: bool = false,
+    pub done_reason: str = "",
+    pub timing: OllamaTimingNs = OllamaTimingNs {},
+}
+
+/// Format an Ollama `/api/generate` NDJSON streaming/final frame (newline-terminated).
+pub fn format_ollama_generate_ndjson(line: OllamaGenerateLine) -> str {
+    let out = "{\"model\":"
+    out.push(std.json.encode(line.model))
+    out.push(",\"created_at\":")
+    out.push(std.json.encode(line.created_at))
+    out.push(",\"response\":")
+    out.push(std.json.encode(line.response))
+    if !line.thinking.is_empty() {
+        out.push(",\"thinking\":")
+        out.push(std.json.encode(line.thinking))
+    }
+    out.push(",\"done\":")
+    out.push(if line.done { "true" } else { "false" })
+    if line.done {
+        if !line.done_reason.is_empty() {
+            out.push(",\"done_reason\":")
+            out.push(std.json.encode(line.done_reason))
+        }
+        out.push(",\"total_duration\":${line.timing.total_duration}")
+        out.push(",\"load_duration\":${line.timing.load_duration}")
+        out.push(",\"prompt_eval_count\":${line.timing.prompt_eval_count}")
+        out.push(",\"prompt_eval_duration\":${line.timing.prompt_eval_duration}")
+        out.push(",\"eval_count\":${line.timing.eval_count}")
+        out.push(",\"eval_duration\":${line.timing.eval_duration}")
+    }
+    out.push("}\n")
+    out
+}
+
+/// Validate Ollama `/api/embed` `truncate=false` contract (`vmlx#440`): returns HTTP 400 when
+/// `truncate == false` and `input_tokens > max_context`!
+pub fn validate_ollama_embed_truncate(
+    input_tokens: u32,
+    max_context: u32,
+    truncate: bool,
+) -> Result<u32, TypedApiError> {
+    if max_context == 0u32 {
+        return .Err(.InvalidRequest { param: "max_context", message: "max_context must be > 0" })
+    }
+    if input_tokens > max_context {
+        if !truncate {
+            return .Err(.InvalidRequest {
+                param: "truncate",
+                message: "input length ${input_tokens} exceeds context length ${max_context} with truncate=false",
+            })
+        }
+        return .Ok(max_context)
+    }
+    .Ok(input_tokens)
+}
+
+priv fn push_f32_json_array(mut out: str, vals: [f32]) {
+    out.push("[")
+    let i: u64 = 0u64
+    while i < vals.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(std.json.encode(vals[i].to_f64()))
+        i += 1u64
+    }
+    out.push("]")
+}
+
+/// Format Ollama `/api/embed` response (`"embeddings": [[...], ...]`) with nanosecond timings.
+pub fn format_ollama_embed_json(
+    model: str,
+    embeddings: [Vec<f32>],
+    timing: OllamaTimingNs,
+) -> str {
+    let out = "{\"model\":"
+    out.push(std.json.encode(model))
+    out.push(",\"embeddings\":[")
+    let i: u64 = 0u64
+    while i < embeddings.len() {
+        if i > 0u64 { out.push(",") }
+        push_f32_json_array(mut out, embeddings[i])
+        i += 1u64
+    }
+    out.push("],\"total_duration\":${timing.total_duration},\"load_duration\":${timing.load_duration},\"prompt_eval_count\":${timing.prompt_eval_count}}\n")
+    out
+}
+
+/// Format legacy Ollama `/api/embeddings` response (`"embedding": [...]`).
+pub fn format_ollama_legacy_embeddings_json(embedding: [f32]) -> str {
+    let out = "{\"embedding\":"
+    push_f32_json_array(mut out, embedding)
+    out.push("}\n")
+    out
+}
+
+// ============================================================================
+// `/v1/embeddings` (Base64 LE f32 + Dimensions L2 Renorm) & `/v1/rerank`
+// ============================================================================
+
+/// Encode an `f32` embedding vector as OpenAI standard Base64 little-endian IEEE-754 float32 bytes.
+pub fn encode_embedding_base64_f32_le(values: [f32]) -> str {
+    let raw = std.bytes.Bytes.with_capacity(values.len() * 4u64)
+    let i: u64 = 0u64
+    while i < values.len() {
+        let bits = std.f32.to_bits(values[i])
+        raw.push_u32_le(bits)
+        i += 1u64
+    }
+    std.enc.base64_str(raw.view_of(), .Standard)
+}
+
+/// Validate `dimensions` Matryoshka truncation and perform exact L2 renormalization!
+pub fn validate_and_renormalize_embedding_dimensions(
+    values: [f32],
+    requested_dimensions: Option<u32>,
+) -> Result<Vec<f32>, TypedApiError> {
+    if values.is_empty() {
+        return .Err(.InvalidRequest { param: "embedding", message: "empty embedding vector" })
+    }
+    let target_len = match requested_dimensions {
+        .Some(d) => {
+            if d == 0u32 || d.to_u64() > values.len() {
+                return .Err(.InvalidRequest {
+                    param: "dimensions",
+                    message: "dimensions must be in 1..=${values.len()}",
+                })
+            }
+            d.to_u64()
+        },
+        .None => values.len(),
+    }
+
+    let sum_sq: f64 = 0.0
+    let i: u64 = 0u64
+    while i < target_len {
+        let v = values[i]
+        if !std.f32.is_finite(v) {
+            return .Err(.InvalidRequest { param: "embedding", message: "non-finite embedding element" })
+        }
+        let d = v.to_f64()
+        sum_sq = sum_sq + (d * d)
+        i += 1u64
+    }
+
+    let norm = std.f64.sqrt(sum_sq)
+    let out: Vec<f32> = Vec.with_capacity(target_len)
+    let j: u64 = 0u64
+    while j < target_len {
+        let scaled = if norm > 0.0 {
+            (values[j].to_f64() / norm).to_f32()
+        } else {
+            values[j]
+        }
+        out.push(scaled)
+        j += 1u64
+    }
+    .Ok(out)
+}
+
+/// Format an OpenAI `/v1/embeddings` JSON response supporting `"float"` and `"base64"` formats.
+pub fn format_openai_embeddings_response(
+    model: str,
+    vectors: [Vec<f32>],
+    encoding_format: str,
+    prompt_tokens: u32,
+) -> Result<str, TypedApiError> {
+    let fmt = std.text.ascii_lower_str(encoding_format.trim())
+    if fmt != "float" && fmt != "base64" {
+        return .Err(.InvalidRequest {
+            param: "encoding_format",
+            message: "encoding_format must be \"float\" or \"base64\"",
+        })
+    }
+    let out = "{\"object\":\"list\",\"data\":["
+    let i: u64 = 0u64
+    while i < vectors.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("{\"object\":\"embedding\",\"index\":${i},\"embedding\":")
+        if fmt == "base64" {
+            out.push(std.json.encode(encode_embedding_base64_f32_le(vectors[i])))
+        } else {
+            push_f32_json_array(mut out, vectors[i])
+        }
+        out.push("}")
+        i += 1u64
+    }
+    out.push("],\"model\":")
+    out.push(std.json.encode(model))
+    out.push(",\"usage\":{\"prompt_tokens\":${prompt_tokens},\"total_tokens\":${prompt_tokens}}}")
+    .Ok(out)
+}
+
+/// Incoming `/v1/rerank` request payload.
+@derive(Eq, Show)
+pub struct RerankRequest {
+    pub model: str,
+    pub query: str,
+    pub documents: Vec<str>,
+    pub top_n: Option<u32> = .None,
+}
+
+/// Single ranked document score for `/v1/rerank`.
+@derive(Copy, std.Json, Show)
+pub struct RerankResultItem {
+    pub index: u32
+    pub relevance_score: f64
+}
+
+/// Strict HTTP 400 validator for `/v1/rerank` returning effective `top_n`.
+pub fn validate_rerank_request(req: RerankRequest) -> Result<u32, TypedApiError> {
+    if req.model.trim().is_empty() {
+        return .Err(.InvalidRequest { param: "model", message: "model must not be empty" })
+    }
+    if req.query.trim().is_empty() {
+        return .Err(.InvalidRequest { param: "query", message: "query must not be empty" })
+    }
+    if req.documents.is_empty() {
+        return .Err(.InvalidRequest { param: "documents", message: "documents must not be empty" })
+    }
+    let doc_cnt = req.documents.len().to_u32()
+    match req.top_n {
+        .Some(tn) => {
+            if tn == 0u32 {
+                return .Err(.InvalidRequest { param: "top_n", message: "top_n must be >= 1" })
+            }
+            .Ok(if tn < doc_cnt { tn } else { doc_cnt })
+        },
+        .None => .Ok(doc_cnt),
+    }
+}
+
+pub fn format_rerank_response(
+    id: str,
+    model: str,
+    results: [RerankResultItem],
+    total_tokens: u32,
+) -> str {
+    let out = "{\"id\":"
+    out.push(std.json.encode(id))
+    out.push(",\"model\":")
+    out.push(std.json.encode(model))
+    out.push(",\"results\":[")
+    let i: u64 = 0u64
+    while i < results.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(std.json.encode(results[i]))
+        i += 1u64
+    }
+    out.push("],\"meta\":{\"tokens\":{\"input_tokens\":${total_tokens}}}}")
+    out
+}
+
+// ============================================================================
+// `DeclaredReasoningEffort`, `ToolChoiceContract`, `#3316` `ToolChoiceConstraint`,
+// Raw-Byte JSON Schema Preflight + `strictWire`, & `#3577` SSRF Media Guard
+// ============================================================================
+
+/// Model-bundle declared reasoning effort capability specification.
+@derive(Eq, Show)
+pub struct DeclaredReasoningEffort {
+    pub supported_levels: Vec<str>,
+    pub default_level: str,
+    pub allows_none: bool,
+}
+
+/// Validate a client-requested `reasoning_effort` string against the loaded bundle's declared levels!
+pub fn validate_declared_reasoning_effort(
+    bundle: DeclaredReasoningEffort,
+    requested_opt: Option<str>,
+) -> Result<ReasoningEffort, TypedApiError> {
+    let raw = match requested_opt {
+        .Some(r) => std.text.ascii_lower_str(r.trim()),
+        .None => std.text.ascii_lower_str(bundle.default_level.trim()),
+    }
+    if raw == "none" && !bundle.allows_none {
+        return .Err(.InvalidRequest {
+            param: "reasoning_effort",
+            message: "reasoning_effort=\"none\" is not supported by this model bundle",
+        })
+    }
+    let allowed = for lvl in bundle.supported_levels {
+        if std.text.eq_ignore_ascii_case(lvl, raw) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !allowed {
+        return .Err(.InvalidRequest {
+            param: "reasoning_effort",
+            message: "unsupported reasoning_effort value: ${raw}",
+        })
+    }
+    match raw {
+        "none" => .Ok(.None),
+        "minimal" | "low" => .Ok(.Low),
+        "medium" => .Ok(.Medium),
+        "high" => .Ok(.High),
+        "xhigh" | "max" => .Ok(.XHigh),
+        _ => .Err(.InvalidRequest {
+            param: "reasoning_effort",
+            message: "unrecognized reasoning_effort level: ${raw}",
+        }),
+    }
+}
+
+/// Unified `tool_choice` contract across OpenAI, Anthropic, and Responses doors.
+@derive(Eq, Show)
+pub enum ToolChoiceContract {
+    Auto,
+    None,
+    Required,
+    Named { tool_name: str },
+}
+
+/// Validate incoming `tool_choice` against declared tool definitions (HTTP 400 on invalid choice).
+pub fn validate_tool_choice_contract(
+    choice: ToolChoiceContract,
+    declared_tools: [str],
+) -> Result<ToolChoiceContract, TypedApiError> {
+    match choice {
+        .Auto | .None => .Ok(choice.clone()),
+        .Required => {
+            if declared_tools.is_empty() {
+                return .Err(.InvalidRequest {
+                    param: "tool_choice",
+                    message: "tool_choice=\"required\" requires at least one declared tool",
+                })
+            }
+            .Ok(.Required)
+        }
+        .Named { tool_name } => {
+            if tool_name.trim().is_empty() {
+                return .Err(.InvalidRequest {
+                    param: "tool_choice",
+                    message: "named tool_choice requires non-empty tool name",
+                })
+            }
+            let found = for dt in declared_tools {
+                if std.text.eq_ignore_ascii_case(dt, tool_name) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                return .Err(.InvalidRequest {
+                    param: "tool_choice",
+                    message: "tool_choice tool \"${tool_name}\" is not declared in tools[]",
+                })
+            }
+            .Ok(.Named { tool_name: tool_name.clone() })
+        }
+    }
+}
+
+/// Verify completed generation satisfies `ToolChoiceContract` (HTTP 422 `ToolChoiceViolation` on mismatch).
+pub fn verify_tool_choice_outcome(
+    choice: ToolChoiceContract,
+    emitted_calls: [ParsedToolCall],
+) -> Result<(), TypedApiError> {
+    match choice {
+        .Auto => .Ok(()),
+        .None => {
+            if !emitted_calls.is_empty() {
+                return .Err(.ToolChoiceViolation {
+                    message: "tool_choice=\"none\" violated: model emitted tool call",
+                })
+            }
+            .Ok(())
+        }
+        .Required => {
+            if emitted_calls.is_empty() {
+                return .Err(.ToolChoiceViolation {
+                    message: "tool_choice=\"required\" violated: model emitted no tool calls",
+                })
+            }
+            .Ok(())
+        }
+        .Named { tool_name } => {
+            if emitted_calls.is_empty() {
+                return .Err(.ToolChoiceViolation {
+                    message: "named tool_choice=\"${tool_name}\" violated: model emitted no tool calls",
+                })
+            }
+            if !std.text.eq_ignore_ascii_case(emitted_calls[0].name, tool_name) {
+                return .Err(.ToolChoiceViolation {
+                    message: "named tool_choice=\"${tool_name}\" violated: got \"${emitted_calls[0].name}\"",
+                })
+            }
+            .Ok(())
+        }
+    }
+}
+
+/// `#3316` Prefix-preserving `ToolChoiceConstraint`:
+/// Enforces required tool-call prefix bytes + JSON arguments + closing envelope brace during
+/// decoding WITHOUT modifying the rendered prompt prefix (preserving 100% KV prefix-cache hit rate!).
+pub struct ToolChoiceConstraint {
+    pub required_prefix: Vec<u8>,
+    pub required_suffix: Vec<u8>,
+    pub matched_pos: u64,
+    pub suffix_matched: u64,
+    pub preserves_prompt_prefix: bool,
+    pub args_fsm: JsonSchemaFsm,
+}
+
+pub fn ToolChoiceConstraint.for_named_tool(open_tag: str, tool_name: str) -> ToolChoiceConstraint {
+    let pfx = open_tag.clone()
+    pfx.push("{\"name\":")
+    pfx.push(std.json.encode(tool_name))
+    pfx.push(",\"arguments\":")
+    ToolChoiceConstraint {
+        required_prefix: std.bytes.of_str(pfx),
+        required_suffix: std.bytes.of_str("}"),
+        matched_pos: 0u64,
+        suffix_matched: 0u64,
+        preserves_prompt_prefix: true,
+        args_fsm: JsonSchemaFsm.new_root_object(false),
+    }
+}
+
+/// Next required byte while forcing the tool header prefix or closing suffix (`None` inside JSON args).
+@inline
+pub fn ToolChoiceConstraint.required_next_byte(c: ToolChoiceConstraint) -> Option<u8> {
+    if c.matched_pos < c.required_prefix.len() {
+        return .Some(c.required_prefix[c.matched_pos])
+    }
+    if c.args_fsm.is_complete() && c.suffix_matched < c.required_suffix.len() {
+        return .Some(c.required_suffix[c.suffix_matched])
+    }
+    .None
+}
+
+/// Step one generated byte through the prefix-preserving tool constraint (`true` = allowed).
+pub fn ToolChoiceConstraint.step_byte(mut c: ToolChoiceConstraint, b: u8) -> bool {
+    if c.matched_pos < c.required_prefix.len() {
+        if b == c.required_prefix[c.matched_pos] {
+            c.matched_pos += 1u64
+            return true
+        }
+        return false
+    }
+    if !c.args_fsm.is_complete() {
+        return c.args_fsm.step_byte(b) != .Error
+    }
+    if c.suffix_matched < c.required_suffix.len() {
+        if b == c.required_suffix[c.suffix_matched] {
+            c.suffix_matched += 1u64
+            return true
+        }
+        return false
+    }
+    false
+}
+
+/// Returns `true` once the forced tool prefix, root JSON arguments object, and closing envelope brace are complete.
+pub fn ToolChoiceConstraint.is_complete(c: ToolChoiceConstraint) -> bool {
+    c.matched_pos >= c.required_prefix.len()
+        && c.args_fsm.is_complete()
+        && c.suffix_matched >= c.required_suffix.len()
+}
+
+/// Options for raw-byte JSON Schema preflight + `strictWire` validation (`osaurus#3669`).
+@derive(Copy, Eq, Show)
+pub struct JsonSchemaPreflightOptions {
+    pub max_bytes: u64 = 65536u64,
+    pub max_depth: u32 = 32u32,
+    pub strict_wire: bool = false,
+}
+
+priv fn validate_strict_wire_schema_node(cur: std.json.Cursor, depth: u32, max_depth: u32) -> Result<(), TypedApiError> {
+    if depth > max_depth {
+        return .Err(.InvalidRequest {
+            param: "response_format.json_schema",
+            message: "json schema nesting exceeds max_depth ${max_depth}",
+        })
+    }
+    // Reject external `$ref` URLs in strictWire mode.
+    let ref_opt = cur.get_field("$$ref") catch {
+        std.json.Bad { .. } => {
+            return .Err(.InvalidRequest { param: "response_format.json_schema", message: "invalid schema object" })
+        }
+    }
+    if ref_opt is .Some(rcur) {
+        let rstr = rcur.as_str() catch {
+            std.json.Bad { .. } => {
+                return .Err(.InvalidRequest {
+                    param: "response_format.json_schema",
+                    message: "strictWire requires string $$ref value",
+                })
+            }
+        }
+        if !rstr.starts_with("#/") {
+            return .Err(.InvalidRequest {
+                param: "response_format.json_schema",
+                message: "strictWire forbids external $$ref: ${rstr}",
+            })
+        }
+    }
+
+    let props_opt = cur.get_field("properties") catch {
+        std.json.Bad { .. } => {
+            return .Err(.InvalidRequest { param: "response_format.json_schema", message: "invalid properties" })
+        }
+    }
+    if props_opt is .Some(pcur) {
+        // Under strictWire (`osaurus#3669`), every object schema with `properties` MUST declare `additionalProperties: false`!
+        let ap_opt = cur.get_field("additionalProperties") catch {
+            std.json.Bad { .. } => {
+                return .Err(.InvalidRequest { param: "response_format.json_schema", message: "invalid additionalProperties" })
+            }
+        }
+        let ap_false = match ap_opt {
+            .Some(ac) => {
+                let b = ac.as_bool() catch { std.json.Bad { .. } => true }
+                !b
+            },
+            .None => false,
+        }
+        if !ap_false {
+            return .Err(.InvalidRequest {
+                param: "response_format.json_schema",
+                message: "strictWire requires additionalProperties: false on every object schema",
+            })
+        }
+
+        // Every declared property key MUST appear in `required` under strictWire!
+        let p_raw = pcur.raw() catch {
+            std.json.Bad { .. } => {
+                return .Err(.InvalidRequest { param: "response_format.json_schema", message: "malformed properties" })
+            }
+        }
+        let p_str = std.text.from_utf8_slice(p_raw) catch {
+            std.Malformed { .. } => {
+                return .Err(.InvalidRequest { param: "response_format.json_schema", message: "invalid utf8 in properties" })
+            }
+        }
+        let prop_keys = extract_json_object_key_order(p_str)
+        let req_keys: Vec<str> = []
+        let req_opt = cur.get_field("required") catch {
+            std.json.Bad { .. } => {
+                return .Err(.InvalidRequest { param: "response_format.json_schema", message: "invalid required" })
+            }
+        }
+        if req_opt is .Some(rqcur) {
+            let ri: u64 = 0u64
+            while true {
+                let item_opt: Option<std.json.Cursor> = try { .Some(rqcur.index(ri)?) } catch { std.json.Bad { .. } => .None }
+                let .Some(icur) = item_opt else { break }
+                let k = icur.as_str() catch {
+                    std.json.Bad { .. } => {
+                        return .Err(.InvalidRequest { param: "response_format.json_schema", message: "required[] entries must be strings" })
+                    }
+                }
+                req_keys.push(k)
+                ri += 1u64
+            }
+        }
+        for pk in prop_keys {
+            if !req_keys.contains(pk) {
+                return .Err(.InvalidRequest {
+                    param: "response_format.json_schema",
+                    message: "strictWire requires property \"${pk}\" in required[]",
+                })
+            }
+            let child_opt = pcur.get_field(pk) catch {
+                std.json.Bad { .. } => {
+                    return .Err(.InvalidRequest { param: "response_format.json_schema", message: "malformed property schema" })
+                }
+            }
+            if child_opt is .Some(ccur) {
+                validate_strict_wire_schema_node(ccur, depth + 1u32, max_depth)?
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Raw-byte JSON Schema preflight validator (`osaurus#3669`):
+/// Checks UTF-8, byte cap, non-finite rejection, balanced nesting `<= max_depth`, strict single
+/// JSON object root (no trailing garbage), and optional `strictWire` enforcement!
+pub fn preflight_json_schema_raw_bytes(
+    raw: [u8],
+    opts: JsonSchemaPreflightOptions,
+) -> Result<(), TypedApiError> {
+    if raw.is_empty() {
+        return .Err(.InvalidRequest { param: "response_format.json_schema", message: "schema must not be empty" })
+    }
+    if raw.len() > opts.max_bytes {
+        return .Err(.InvalidRequest {
+            param: "response_format.json_schema",
+            message: "schema size ${raw.len()} exceeds limit ${opts.max_bytes}",
+        })
+    }
+    let text = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => {
+            return .Err(.InvalidRequest { param: "response_format.json_schema", message: "schema is not valid UTF-8" })
+        }
+    }
+    if contains_unquoted_non_finite_json(text) {
+        return .Err(.InvalidRequest { param: "response_format.json_schema", message: "schema contains non-finite number" })
+    }
+    // Single-pass nesting depth pre-scan before touching Cursor!
+    let depth: u32 = 0u32
+    let in_str = false
+    let esc = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if in_str {
+            if esc { esc = false } else if b == 92u8 { esc = true } else if b == 34u8 { in_str = false }
+        } else {
+            if b == 34u8 {
+                in_str = true
+            } else if b == 123u8 || b == 91u8 {
+                depth += 1u32
+                if depth > opts.max_depth {
+                    return .Err(.InvalidRequest {
+                        param: "response_format.json_schema",
+                        message: "schema nesting depth exceeds ${opts.max_depth}",
+                    })
+                }
+            } else if b == 125u8 || b == 93u8 {
+                if depth == 0u32 {
+                    return .Err(.InvalidRequest { param: "response_format.json_schema", message: "unbalanced schema brackets" })
+                }
+                depth -= 1u32
+            }
+        }
+        i += 1u64
+    }
+    if !is_json_object_tool_args(text) {
+        return .Err(.InvalidRequest {
+            param: "response_format.json_schema",
+            message: "schema root must be a single valid JSON object",
+        })
+    }
+    if opts.strict_wire {
+        let root = std.json.Cursor.new(raw)
+        validate_strict_wire_schema_node(root, 0u32, opts.max_depth)?
+    }
+    .Ok(())
+}
+
+/// Validated media URL source kind allowed by the local SSRF guard (`osaurus#3577`).
+@derive(Copy, Eq, Show)
+pub enum LocalMediaUrlKind {
+    DataUriBase64,
+    BareBase64,
+}
+
+@inline
+priv fn is_base64_payload_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 43u8
+        || b == 47u8
+        || b == 61u8
+        || b == 45u8
+        || b == 95u8
+        || b == 10u8
+        || b == 13u8
+        || b == 32u8
+}
+
+priv fn is_valid_nonempty_base64(payload: str) -> bool {
+    let raw: [u8] = payload
+    let non_ws: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if !is_base64_payload_byte(b) {
+            return false
+        }
+        if b != 10u8 && b != 13u8 && b != 32u8 {
+            non_ws += 1u64
+        }
+        i += 1u64
+    }
+    non_ws >= 4u64
+}
+
+/// Strict SSRF & local-file-read guard (`osaurus#3577`):
+/// Rejects `file://`, `http://`, `https://`, `ftp://`, `gopher://`, and filesystem paths (`/etc/passwd`, `../...`).
+/// Allows ONLY inline `data:<image|audio|video>/...;base64,<payload>` URIs and valid bare base64 payloads!
+pub fn validate_local_media_url(url: str) -> Result<LocalMediaUrlKind, TypedApiError> {
+    let t = url.trim()
+    if t.is_empty() {
+        return .Err(.InvalidRequest { param: "image_url", message: "media url must not be empty" })
+    }
+    let lower = std.text.ascii_lower_str(t)
+
+    // Explicitly block remote & filesystem URL schemes!
+    if lower.starts_with("file:")
+        || lower.starts_with("http:")
+        || lower.starts_with("https:")
+        || lower.starts_with("ftp:")
+        || lower.starts_with("gopher:")
+        || lower.contains("://")
+    {
+        return .Err(.InvalidRequest {
+            param: "image_url",
+            message: "blocked media URL scheme (only inline data: or bare base64 permitted)",
+        })
+    }
+
+    // Block absolute/relative local filesystem paths
+    if t.starts_with("/") || t.starts_with("./") || t.starts_with("../") || t.starts_with("~") || t.contains("\\") {
+        return .Err(.InvalidRequest {
+            param: "image_url",
+            message: "local filesystem paths are not permitted for media URLs",
+        })
+    }
+
+    if lower.starts_with("data:") {
+        let valid_media = lower.starts_with("data:image/")
+            || lower.starts_with("data:audio/")
+            || lower.starts_with("data:video/")
+        if !valid_media {
+            return .Err(.InvalidRequest {
+                param: "image_url",
+                message: "data: URI must declare image/, audio/, or video/ MIME type",
+            })
+        }
+        let comma_opt: Option<u64> = try { .Some(t.find(",")?) } catch { NotFound { .. } => .None }
+        let .Some(cpos) = comma_opt else {
+            return .Err(.InvalidRequest { param: "image_url", message: "malformed data: URI missing comma" })
+        }
+        let header = lower[0u64..cpos]
+        if !header.contains(";base64") {
+            return .Err(.InvalidRequest { param: "image_url", message: "data: URI must be base64-encoded" })
+        }
+        let payload = t[(cpos + 1u64)..t.len()]
+        if !is_valid_nonempty_base64(payload) {
+            return .Err(.InvalidRequest { param: "image_url", message: "invalid base64 payload in data: URI" })
+        }
+        return .Ok(.DataUriBase64)
+    }
+
+    // Bare base64 payload (no colon schemes!)
+    if t.contains(":") {
+        return .Err(.InvalidRequest {
+            param: "image_url",
+            message: "unsupported URL scheme in media input",
+        })
+    }
+    if !is_valid_nonempty_base64(t) {
+        return .Err(.InvalidRequest {
+            param: "image_url",
+            message: "media payload is neither a valid data: URI nor bare base64",
+        })
+    }
+    .Ok(.BareBase64)
 }
 
 /// Reconcile any visible text suffix that arrived in the same streaming delta
@@ -314,7 +1765,7 @@ pub fn reconcile_visible_suffix_before_rejected_tool(emitted_prefix: str, cleane
 /// (never an array `[...]` or scalar or truncated fragment that could be coerced into `{}`).
 pub fn is_json_object_tool_args(raw_args: str) -> bool {
     let t = raw_args.trim()
-    if t.len() < 2 || !t.starts_with("{") || !t.ends_with("}") {
+    if t.len() < 2u64 || !t.starts_with("{") || !t.ends_with("}") {
         return false
     }
     let raw: [u8] = t
@@ -332,7 +1783,7 @@ pub fn is_json_object_tool_args(raw_args: str) -> bool {
         if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
             return false
         }
-        idx += 1
+        idx += 1u64
     }
     true
 }

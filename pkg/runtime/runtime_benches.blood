@@ -144,3 +144,107 @@ pub fn bench_engram_ngram_row_hash(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+/// Hardware microbenchmark (`blood bench`): Native `std.simd.u16x16` raw BF16 (`0x7F80`) KV slab poison guard (`4 KiB`).
+pub fn bench_kv_slab_simd_is_finite_bf16_4k(mut b: std.perf.Bencher) -> u64 {
+    let slab: Vec<u16> = Vec.filled(2048u64, 0x3F80u16)
+    let acc: u64 = 0u64
+    while b.step() {
+        if is_finite_bf16_slab_simd(slab) {
+            acc += 1u64
+        }
+    }
+    acc
+}
+
+/// Hardware microbenchmark (`blood bench`): Native `std.simd.u16x16` raw FP16 (`0x7C00`) KV slab poison guard (`4 KiB`).
+pub fn bench_kv_slab_simd_is_finite_f16_4k(mut b: std.perf.Bencher) -> u64 {
+    let slab: Vec<u16> = Vec.filled(2048u64, 0x3C00u16)
+    let acc: u64 = 0u64
+    while b.step() {
+        if is_finite_f16_slab_simd(slab) {
+            acc += 1u64
+        }
+    }
+    acc
+}
+
+/// Hardware microbenchmark (`blood bench`): Zero-alloc 1024-bucket 64 B SoA `MerkleBlock4kTable` lookup & retain/release.
+@overflow(wrap)
+pub fn bench_merkle_4k_soa_o1_lookup(mut b: std.perf.Bencher) -> u64 {
+    let tbl = MerkleBlock4kTable.new(512u32)
+    let i: u64 = 1u64
+    while i <= 256u64 {
+        let _ = tbl.retain_block(i * 0x9e3779b97f4a7c15u64, i * 17u64, 0u64, i * 4096u64, 4096u32)
+        i += 1u64
+    }
+    let acc: u64 = 0u64
+    let k: u64 = 1u64
+    while b.step() {
+        let id = (k & 255u64) + 1u64
+        if tbl.lookup(id * 0x9e3779b97f4a7c15u64, id * 17u64) is .Some(slot) {
+            acc += slot.to_u64() + 1u64
+        }
+        k += 1u64
+    }
+    acc
+}
+
+/// Hardware microbenchmark (`blood bench`): 64 B SoA `OnlineThinnedCheckpointLadder` binary search (`4 cache lines`).
+@overflow(wrap)
+pub fn bench_hybrid_checkpoint_soa_bsearch(mut b: std.perf.Bencher) -> u64 {
+    let ladder = OnlineThinnedCheckpointLadder.new(32u32)
+    let i: u64 = 0u64
+    while i < 64u64 {
+        ladder.record(i * 4096u64, i * 1009u64)
+        i += 1u64
+    }
+    let acc: u64 = 0u64
+    let q: u64 = 0u64
+    while b.step() {
+        let target = ((q * 7919u64) % 258048u64)
+        if ladder.nearest_at_or_before(target) is .Some(e) {
+            acc += e.token_pos
+        }
+        q += 1u64
+    }
+    acc
+}
+
+/// Hardware microbenchmark (`blood bench`): 64 B SoA `BatchScheduler.plan_next_step` across 16 concurrent slots.
+pub fn bench_batch_scheduler_soa_16_slots(mut b: std.perf.Bencher) -> u64 {
+    let sched = BatchScheduler.new(1024u32)
+    for i in 1..17u64 {
+        sched.admit_spec(BatchAdmitSpec {
+            request_id: i,
+            prompt_tokens: 4096u32,
+            cached_tokens: 4096u32,
+            max_tokens: 4_000_000_000u32,
+            flags: if (i & 1u64) == 0u64 { SLOT_FLAG_GREEDY_T0 } else { 0u16 },
+        })
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let sp = sched.plan_next_step()
+        acc += sp.decode_slots.to_u64() + sp.greedy_t0_decode_slots.to_u64()
+    }
+    acc
+}
+
+/// Hardware microbenchmark (`blood bench`): 64 B SoA `ItemEmbedCache` chronological VL/audio dedup (4 spans).
+pub fn bench_media_embed_cache_soa_dedup(mut b: std.perf.Bencher) -> u64 {
+    let cache = ItemEmbedCache.new(64u32, 1_048_576u64)
+    let spans: Vec<MediaSpanRequest> = [
+        MediaSpanRequest { content_hash_lo: 11u64, content_hash_hi: 22u64, span_start_tok: 0u32, span_len_tok: 256u32, modality: .Image2D, norm_profile: .Gemma4RgbWhiteMatte, embed_bytes: 8192u64 },
+        MediaSpanRequest { content_hash_lo: 33u64, content_hash_hi: 44u64, span_start_tok: 260u32, span_len_tok: 128u32, modality: .Audio16k, norm_profile: .Mel128, embed_bytes: 4096u64 },
+        MediaSpanRequest { content_hash_lo: 55u64, content_hash_hi: 66u64, span_start_tok: 400u32, span_len_tok: 256u32, modality: .Image2D, norm_profile: .QwenVl, embed_bytes: 8192u64 },
+        MediaSpanRequest { content_hash_lo: 11u64, content_hash_hi: 22u64, span_start_tok: 680u32, span_len_tok: 256u32, modality: .Image2D, norm_profile: .Gemma4RgbWhiteMatte, embed_bytes: 8192u64 },
+    ]
+    let out: Vec<MediaDedupHit> = Vec.filled(4u64, MediaDedupHit { slot_idx: 0u32, hit: false, embed_arena_offset: 0u64, span_start_tok: 0u32, span_len_tok: 0u32 })
+    let _ = cache.dedup_chronological_into(spans, mut out)
+    let acc: u64 = 0u64
+    while b.step() {
+        acc += cache.dedup_chronological_into(spans, mut out).to_u64()
+    }
+    acc
+}

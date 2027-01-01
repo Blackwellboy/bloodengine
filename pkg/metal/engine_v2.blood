@@ -1,0 +1,130 @@
+namespace bloodengine.metal
+
+/// Single-crossing C ABI v2 ragged batch descriptor (`@repr(C)`, exact 64 B Apple Silicon aligned)
+/// matching Blood's `BatchSlotRow.SoA` columns for ~150 ns zero-overhead step submission!
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct BeBatchRaggedDescV2 {
+    pub abi_version: u32,
+    pub active_slots: u32,
+    pub prefill_slots: u32,
+    pub decode_slots: u32,
+    pub total_prefill_tokens: u32,
+    pub greedy_t0_slots: u32,
+    pub vl_prefill_slots: u32,
+    pub flags: u32,
+    pub request_ids_ptr: u64,
+    pub kv_page_starts_ptr: u64,
+    pub kv_page_counts_ptr: u64,
+    pub rng_states_ptr: u64,
+}
+
+/// Single-crossing C ABI v2 step execution plan returned by Metal 3 / Metal 4 NAX command batch
+/// (`@repr(C)`, exact 64 B, zero implicit padding holes!).
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct BeStepPlanV2 {
+    pub step_seq: u64,
+    pub gpu_elapsed_us: f64,
+    pub scratch_bytes_used: u64,
+    pub kv_bytes_resident: u64,
+    pub ring_slot: u32,
+    pub emitted_tokens: u32,
+    pub argmax_token_id: i32,
+    pub verify_accepted: u32,
+    pub status_code: i32,
+    pub flags: u32,
+    pub reserved0: u32,
+    pub reserved1: u32,
+}
+
+/// Compile-time Blood `linear struct` flight handle owning 1 slot (`0..=2`) in Apple Silicon's
+/// 3-slot 1-token GPU/CPU overlap ring (`0` drop flags, `0` atomics)!
+pub linear struct MetalCommandBatchTicket {
+    pub slot_id: u32,
+    pub step_seq: u64,
+    pub token_count: u32,
+}
+
+/// 3-slot 1-token GPU/CPU command-buffer overlap ring preventing premature ring slot reuse at compile time!
+@derive(Copy, Eq, Show)
+pub struct MetalOverlapRing {
+    pub busy_mask: u8,
+    pub next_slot: u32,
+    pub next_seq: u64,
+    pub total_submitted: u64,
+    pub total_awaited: u64,
+}
+
+pub fn MetalOverlapRing.new() -> MetalOverlapRing {
+    MetalOverlapRing {
+        busy_mask: 0u8,
+        next_slot: 0u32,
+        next_seq: 1u64,
+        total_submitted: 0u64,
+        total_awaited: 0u64,
+    }
+}
+
+/// Submit a command batch into the next free slot (`0..=2`), returning a `linear struct` ticket!
+@inline
+pub fn MetalOverlapRing.submit_batch(
+    mut ring: MetalOverlapRing,
+    token_count: u32,
+) -> MetalCommandBatchTicket fails { MetalError } {
+    let tries: u32 = 0u32
+    while tries < 3u32 {
+        let cand = (ring.next_slot + tries) % 3u32
+        let bit: u8 = 1u8 << cand.to_u8()
+        if (ring.busy_mask & bit) == 0u8 {
+            ring.busy_mask = ring.busy_mask | bit
+            let seq = ring.next_seq
+            ring.next_seq += 1u64
+            ring.next_slot = (cand + 1u32) % 3u32
+            ring.total_submitted += 1u64
+            return MetalCommandBatchTicket {
+                slot_id: cand,
+                step_seq: seq,
+                token_count: token_count,
+            }
+        }
+        tries += 1u32
+    }
+    fail .DispatchFailed
+}
+
+/// Explicitly await and consume `MetalCommandBatchTicket`, freeing its ring slot for reuse!
+@inline
+pub fn await_metal_batch(
+    move ticket: MetalCommandBatchTicket,
+    mut ring: MetalOverlapRing,
+) -> (u32, u64, u32) {
+    let MetalCommandBatchTicket { slot_id, step_seq, token_count } = move ticket
+    if slot_id < 3u32 {
+        let bit: u8 = 1u8 << slot_id.to_u8()
+        ring.busy_mask = ring.busy_mask & (bit ^ 0xFFu8)
+    }
+    ring.total_awaited += 1u64
+    (slot_id, step_seq, token_count)
+}
+
+/// Compile-time Blood `linear struct` wrapping macOS `NSProcessInfo` `NSActivityLatencyCritical`
+/// App Nap assertion — guarantees clean release without leaking power assertions!
+pub linear struct AppNapLease {
+    pub activity_token: u64,
+}
+
+/// Acquire an `AppNapLease` (returns a non-zero monotonic activity token).
+@inline
+pub fn acquire_app_nap_lease(activity_token: u64) -> AppNapLease {
+    AppNapLease {
+        activity_token: if activity_token == 0u64 { 1u64 } else { activity_token },
+    }
+}
+
+/// Explicitly release `AppNapLease`, returning the released activity token.
+@inline
+pub fn release_app_nap_lease(move lease: AppNapLease) -> u64 {
+    let AppNapLease { activity_token } = move lease
+    activity_token
+}

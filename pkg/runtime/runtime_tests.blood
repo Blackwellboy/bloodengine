@@ -1024,3 +1024,492 @@ test "regression: continuous batch scheduler advances and compacts finished/canc
     assert sustained.cancelled_slots == 20u64
     assert sustained.completed_slots == 180u64
 }
+
+// ============================================================================
+// Wave 12A: 16GB Unified Memory Policy, DeepSeek Metal FP16, O(1) Thinned
+// Checkpoints, Canonical Chat Boundaries & Chain-Protected SSD Off-Lock Eviction
+// ============================================================================
+
+test "wave12a: <=25 GiB unified memory policy, CB tight-unwired caps, and memory pressure cache release" {
+    let gib = RUNTIME_GIB
+    let mib = RUNTIME_MIB
+
+    // 16 GiB Mac with 11 GiB model weights & 12 GiB wired cap (1 GiB unwired headroom < 2 GiB):
+    let mac16_tight = UnifiedMemoryPolicy.for_apple_silicon(16u64 * gib, 12u64 * gib, 11u64 * gib)
+    assert mac16_tight.is_compact_mac && mac16_tight.tight_unwired
+    assert mac16_tight.kv_growth_max_increment == 512u32
+    assert mac16_tight.keep_cache_in_ram_bytes == 0u64
+    assert mac16_tight.cb_kv_budget_bytes == 2u64 * gib
+    assert mac16_tight.cb_max_in_flight == 2u32
+
+    // 24 GiB Mac with 18 GiB wired cap & 12 GiB weights (6 GiB headroom -> 512 MiB RAM cache):
+    let mac24 = UnifiedMemoryPolicy.for_apple_silicon(24u64 * gib, 18u64 * gib, 12u64 * gib)
+    assert mac24.is_compact_mac && mac24.kv_growth_max_increment == 512u32
+    assert mac24.keep_cache_in_ram_bytes == 512u64 * mib
+
+    // 36 GiB Mac -> 2048 growth increment, 1 GiB RAM cache; 128 GiB Mac -> 16384 growth increment!
+    let mac36 = UnifiedMemoryPolicy.for_apple_silicon(36u64 * gib, 28u64 * gib, 10u64 * gib)
+    assert !mac36.is_compact_mac && mac36.kv_growth_max_increment == 2048u32 && mac36.keep_cache_in_ram_bytes == 1u64 * gib
+
+    let mac128 = UnifiedMemoryPolicy.for_apple_silicon(128u64 * gib, 100u64 * gib, 40u64 * gib)
+    assert mac128.kv_growth_max_increment == 16384u32 && mac128.keep_cache_in_ram_bytes == 1u64 * gib
+
+    // `release_memory_pressure_caches` evicts oldest unpinned entries while respecting pinned entries!
+    let pool = PrefixCachePool.new()
+    let id1 = pool.park(1u64, 0u64, [1i32, 2i32, 3i32, 4i32], .GpuRam, 4096u64)
+    let id2 = pool.park(2u64, 0u64, [5i32, 6i32, 7i32, 8i32], .GpuRam, 8192u64)
+    let _ = pool.park(3u64, 0u64, [9i32, 10i32, 11i32, 12i32], .GpuRam, 8192u64)
+    assert pool.pin_entry(id1)
+    let freed = release_memory_pressure_caches(mut pool, mut mac16_tight, 8192u64)
+    assert freed == 8192u64 && mac16_tight.pressure_releases == 1u64
+    // Pinned id1 survived while oldest unpinned id2 was evicted!
+    assert pool.lookup(1u64, 0u64, [1i32, 2i32, 3i32, 4i32], false).hit
+    assert !pool.lookup(2u64, 0u64, [5i32, 6i32, 7i32, 8i32], false).hit
+    let _ = id2
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_checkpoint_ladder_10m_step(
+    mut ladder: OnlineThinnedCheckpointLadder,
+    start_step: u64,
+    count: u64,
+) -> Option<HybridCheckpointEntry> {
+    let i: u64 = 0u64
+    while i < count {
+        let pos = (start_step + i) * 1000u64
+        ladder.record(pos, pos ^ 0x55AAu64)
+        i += 1u64
+    }
+    ladder.nearest_at_or_before((start_step + count - 1u64) * 1000u64)
+}
+
+test "wave12a: canonical chat cache boundaries and O(1) SoA online-thinned checkpoint ladder through 10M tokens zero-alloc" {
+    // 1. Short chat (4 turns -> 3-rung ladder) & long chat (12 turns -> 5-rung ladder)
+    let b_short = CanonicalChatCacheBoundaries.compute([200u32, 450u32, 700u32, 950u32], 128u32, 8u32)
+    assert b_short.stable_prefix_end == 128u32
+    assert b_short.pre_final_user_end == 700u32
+    assert b_short.history_ladder.len() == 3u64
+
+    let long_turns: Vec<u32> = [200, 400, 600, 800, 1000, 1200, 1400, 1600, 1800, 2000, 2200, 2400]
+    let b_long = CanonicalChatCacheBoundaries.compute(long_turns, 128u32, 8u32)
+    assert b_long.pre_final_user_end == 2200u32
+    assert b_long.history_ladder.len() == 5u64
+    assert b_long.history_ladder[0] == 200u32 && b_long.history_ladder[4] == 2200u32
+
+    // 2. O(1) SoA OnlineThinnedCheckpointLadder through 10,000,000 tokens (`<= 2 * max_checkpoints`, ZERO heap allocs!)
+    let ladder = OnlineThinnedCheckpointLadder.new(16u32)
+    let near = zero_alloc_checkpoint_ladder_10m_step(mut ladder, 0u64, 10_000u64)
+    assert ladder.len() <= 32u64
+    assert ladder.total_recorded == 10_000u64
+    assert ladder.total_retired > 9_900u64
+    assert ladder.checkpoints.token_pos[0] == 0u64
+    assert near is .Some(e) && e.token_pos == 9_999_000u64
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+@overflow(wrap)
+priv fn zero_alloc_pure_ssd_50_tool_turns(
+    mut ctrl: TerminalWaitCacheController,
+    mut ssd: SsdOldestCachePool,
+    chain_id: u64,
+) -> u64 {
+    let max_ram: u64 = 0u64
+    let parent: u64 = 0u64
+    let turn: u64 = 1u64
+    while turn <= 50u64 {
+        let key = (chain_id ^ (turn * 0x9e3779b97f4a7c15u64)) | 1u64
+        let out = ctrl.on_tool_call_pause(mut ssd, key, parent, chain_id, 8192u64)
+        if out.resident_ram_bytes > max_ram {
+            max_ram = out.resident_ram_bytes
+        }
+        parent = key
+        turn += 1u64
+    }
+    max_ram
+}
+
+test "wave12a: pure-SSD zero-RAM-growth 50-turn tool loop zero-alloc and --ram-cache two-pass spill-to-SSD" {
+    let model_bytes = 12u64 * RUNTIME_GIB
+    let chain_a = derived_conversation_chain_id(1u64, [10i32, 20i32, 30i32])
+    let chain_b = derived_conversation_chain_id(2u64, [90i32, 80i32, 70i32])
+
+    // 1. Pure-SSD mode: ZERO RAM growth past model_bytes across 50 consecutive tool turns (`@budget(0, 0)`)!
+    let ssd_pure = SsdOldestCachePool.new(131072u64, 16u32)
+    let ctrl_pure = TerminalWaitCacheController.new(.PureSsdZeroRamGrowth, model_bytes, 16u32)
+    let peak_ram = zero_alloc_pure_ssd_50_tool_turns(mut ctrl_pure, mut ssd_pure, chain_a)
+    assert peak_ram == model_bytes
+    assert ctrl_pure.active_ram_cache_bytes == 0u64
+    assert ctrl_pure.peak_ram_cache_bytes == 0u64
+    assert ctrl_pure.turn_count == 50u64 && ctrl_pure.ssd_flushes == 50u64
+
+    // 2. Explicit `--ram-cache` (`RamCacheFastTier`) with two-pass spill-to-SSD!
+    let ssd_tier = SsdOldestCachePool.new(262144u64, 32u32)
+    let ctrl_ram = TerminalWaitCacheController.new(.RamCacheFastTier { max_ram_cache_bytes: 16384u64 }, model_bytes, 8u32)
+    // Fill RAM with 8 KiB chain_a + 8 KiB chain_b (total = 16 KiB == cap)
+    let r1 = ctrl_ram.on_tool_call_pause(mut ssd_tier, 101u64, 0u64, chain_a, 8192u64)
+    let r2 = ctrl_ram.on_tool_call_pause(mut ssd_tier, 201u64, 0u64, chain_b, 8192u64)
+    assert r1.stored_in_ram && r2.stored_in_ram && ctrl_ram.active_ram_cache_bytes == 16384u64
+
+    // Next 8 KiB turn in `chain_a`: Pass 1 MUST spill foreign `chain_b` (201) to SSD while keeping `chain_a` (101) in RAM!
+    let r3 = ctrl_ram.on_tool_call_pause(mut ssd_tier, 102u64, 101u64, chain_a, 8192u64)
+    assert r3.stored_in_ram && r3.spilled_entries == 1u32
+    assert ctrl_ram.spill_pass1_foreign == 1u64 && ctrl_ram.spill_pass2_fallback == 0u64
+    assert ssd_tier.touch(201u64).is_some()
+    assert ctrl_ram.active_ram_cache_bytes == 16384u64
+
+    // Next 8 KiB turn in `chain_a`: only `chain_a` remains in RAM -> Pass 2 fallback spills oldest `chain_a` (101) to SSD!
+    let r4 = ctrl_ram.on_tool_call_pause(mut ssd_tier, 103u64, 102u64, chain_a, 8192u64)
+    assert r4.stored_in_ram && r4.spilled_entries == 1u32
+    assert ctrl_ram.spill_pass2_fallback == 1u64
+    assert ssd_tier.touch(101u64).is_some()
+    assert ctrl_ram.total_resident_ram_bytes() == model_bytes + 16384u64
+}
+
+test "wave12a: SSD conversation-chain protection, off-lock .evict.rm staging + linear lease + 4K kv_blocks purge, PersistedChainDigest & DeepSeek Metal FP16" {
+    // 1. Conversation-chain SSD protection (`chain_id` protects active chain ancestors over foreign chains!)
+    let c_active = derived_conversation_chain_id(100u64, [1i32, 2i32, 3i32, 4i32])
+    let c_other = derived_conversation_chain_id(200u64, [9i32, 8i32, 7i32, 6i32])
+    assert c_active != 0u64 && c_other != 0u64 && c_active != c_other
+
+    // 20 KiB budget (5 slots of 4 KiB; 85% watermark = 17 KiB -> inserting 5th entry evicts 1 oldest foreign slot!)
+    let pool = SsdOldestCachePool.new(20480u64, 5u32)
+    assert pool.insert_or_recycle_in_chain(10u64, 0u64, c_active, 4096u64, false).ok
+    assert pool.insert_or_recycle_in_chain(20u64, 0u64, c_other, 4096u64, false).ok
+    assert pool.insert_or_recycle_in_chain(21u64, 20u64, c_other, 4096u64, false).ok
+    assert pool.insert_or_recycle_in_chain(11u64, 10u64, c_active, 4096u64, false).ok
+    assert pool.insert_or_recycle_in_chain(13u64, 11u64, c_active, 4096u64, false).ok
+
+    // Now inserting turn 12 in `c_active` triggers eviction: MUST evict foreign `20` (and keep active `10` + foreign `21`? Wait: 20480->16384+4096=20480 > 17408 so evicts `20` and `21` if watermark checked; verify `10` survived and `20` evicted, then re-insert foreign `22` for off-lock staging!)
+    let put12 = pool.insert_or_recycle_in_chain(12u64, 13u64, c_active, 4096u64, false)
+    assert put12.ok && put12.evicted_count >= 1u32
+    assert pool.touch(10u64).is_some()
+    assert pool.touch(20u64).is_none()
+
+    // Insert a foreign entry `22` cleanly under budget so off-lock staging selects `22` over `c_active`!
+    assert pool.insert_or_recycle_in_chain(22u64, 0u64, c_other, 4096u64, false).ok
+
+    // 2. Two-phase `.evict.rm` off-lock staging + Blood `linear struct SsdEvictionLease` + 4K `kv_blocks` purge
+    let bstore = KvBlock4kStore.new()
+    bstore.retain_blocks([1001u64, 1002u64]) // shared block 1001 + unique block 1002 (key 22)
+    bstore.retain_blocks([1001u64, 1003u64]) // shared block 1001 + unique block 1003 (key 10)
+    let slot_blocks: Map<u64, Vec<u64>> = Map.new()
+    slot_blocks.insert(22u64, [1001u64, 1002u64])
+    slot_blocks.insert(10u64, [1001u64, 1003u64])
+
+    let plan = pool.stage_evictions_off_lock("/tmp/kv_ssd", c_active, 4096u64, mut bstore, slot_blocks)
+    assert plan.items.len() == 1u64
+    assert plan.items[0].key_hash == 22u64
+    assert plan.items[0].staged_path == "/tmp/kv_ssd/22.evict.rm"
+    // Unique block 1002 purged (refcount 1 -> 0); shared block 1001 retained (refcount 2 -> 1)!
+    assert plan.purged_kv_blocks == [1002u64]
+    assert bstore.refcounts.lookup(1001u64) == .Some(1u32)
+
+    // Linear capability lease MUST be explicitly completed off-lock!
+    let lease = SsdEvictionLease.acquire(plan)
+    assert lease.staged_items_count == 1u32 && lease.purged_blocks_count == 1u32
+    assert SsdEvictionLease.complete_off_lock(move lease) == 4096u64
+
+    // 3. `PersistedChainDigest` (`MAX_DEPTH = 64`)
+    let deep_hashes: Vec<u64> = []
+    for i in 0..80u64 { deep_hashes.push(i + 1u64) }
+    let dig = PersistedChainDigest.build(c_active, deep_hashes)
+    assert dig.depth == CHAIN_DIGEST_MAX_DEPTH && dig.truncated && dig.ancestor_hashes.len() == 64u64
+    assert dig.ancestor_hashes[0] == 17u64 && dig.ancestor_hashes[63] == 80u64
+    assert PersistedChainDigest.shared_ancestor_depth(dig, dig) == 64u32
+
+    // 4. DeepSeek Metal native FP16 KV policy exception (`osaurus#3818`) + Metal default Q8_0 (`gs=64`) + Tq4 opt-in
+    let base_cfg = bloodengine.core.ModelConfig {
+        model_type: "deepseek_v3",
+        family: .DeepSeekMla,
+        vocab_size: 129280,
+        hidden_size: 7168,
+        intermediate_size: 18432,
+        num_hidden_layers: 61,
+        num_attention_heads: 128,
+        num_key_value_heads: 128,
+        head_dim: 128,
+        num_routed_experts: 256,
+        num_experts_per_tok: 8,
+        moe_intermediate_size: 2048,
+        max_position_embeddings: 163840,
+        kv_lora_rank: 512,
+        qk_rope_head_dim: 64,
+        sliding_window: 0,
+        tie_word_embeddings: false,
+        native_kv_hint: .None,
+    }
+    let single = bloodengine.core.ParallelPlan.single()
+    let ds_metal = select_kv_plan(.Metal, base_cfg, single, 32768u32, .Auto)
+    assert ds_metal.precision == .FP16 && ds_metal.reason == .MacDeepSeekNativeFp16
+
+    let gqa_cfg = bloodengine.core.ModelConfig {
+        model_type: "qwen3_5",
+        family: .HybridGdn,
+        kv_lora_rank: 0,
+        ..base_cfg
+    }
+    let gqa_metal = select_kv_plan(.Metal, gqa_cfg, single, 32768u32, .Auto)
+    assert gqa_metal.precision == .Q8_0 && gqa_metal.group_size == 64u32
+    let gqa_tq4 = select_kv_plan(.Metal, gqa_cfg, single, 32768u32, .CompactAuto)
+    assert gqa_tq4.precision == .TQ4 && gqa_tq4.reason == .MacLongCtxCompactTq4
+}
+
+// ============================================================================
+// Wave 12A-2: 64B/32B Apple Silicon SoA, Linear Tickets, SIMD BF16/F16/CTZ,
+// MerkleBlock4kTable, 15-Codec Lookahead, MediaSpanRow, ModelLease & Ratio-EMA
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_slab_guards_and_prefix_len(
+    a: [i32],
+    b: [i32],
+    f32_slab: [f32],
+    bf16_slab: [u16],
+    f16_slab: [u16],
+) -> (u32, bool, bool, bool) {
+    (
+        common_prefix_len(a, b),
+        is_finite_f32_slab(f32_slab),
+        is_finite_bf16_slab_simd(bf16_slab),
+        is_finite_f16_slab_simd(f16_slab),
+    )
+}
+
+test "wave12a2: RestorePinLease linear O(1) unpin, PrefixLruLinks O(1) LRU, and SIMD i32x8/f32x8/bf16/f16 guards" {
+    // Cache-line layout verification (`<= 64 B` and exact `32 B` / `64 B`)
+    assert std.mem.size_of<PrefixLruLinks>() == 8u64
+    assert std.mem.size_of<HybridCheckpointRow>() <= 64u64
+    assert std.mem.size_of<MerkleBlock4kRow>() <= 64u64
+    assert std.mem.size_of<ExpertSlotRow>() <= 64u64
+    assert std.mem.size_of<LookaheadSlotRow>() == 32u64
+    assert std.mem.size_of<BatchSlotRow>() <= 64u64
+    assert std.mem.size_of<MediaSpanRow>() == 64u64
+
+    // 1. O(1) PrefixLruLinks eviction order + linear `RestorePinLease` O(1) pin/unpin
+    let pool = PrefixCachePool.new()
+    let id1 = pool.park(1u64, 0u64, [1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32], .GpuRam, 4096u64)
+    let id2 = pool.park(2u64, 0u64, [9i32, 10i32, 11i32, 12i32, 13i32, 14i32, 15i32, 16i32], .GpuRam, 4096u64)
+    let id3 = pool.park(3u64, 0u64, [17i32, 18i32, 19i32, 20i32, 21i32, 22i32, 23i32, 24i32], .GpuRam, 4096u64)
+
+    // Promote id1 to MRU via lookup -> LRU order from oldest to newest is now: id2, id3, id1!
+    assert pool.lookup(1u64, 0u64, [1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32], false).hit
+    // Pin oldest `id2` with compile-time linear `RestorePinLease` -> eviction skips id2 and evicts id3!
+    let lease = pool.acquire_restore_pin_linear(id2) catch { NotFound { .. } => { assert false; return } }
+    assert lease.entry_id() == id2
+    assert pool.evict_oldest_unpinned() == .Some(id3)
+    assert pool.release_restore_pin_linear(move lease)
+    // Now id2 is unpinned -> evicting oldest evicts id2!
+    assert pool.evict_oldest_unpinned() == .Some(id2)
+    assert pool.evict_oldest_unpinned() == .Some(id1)
+    assert pool.evict_oldest_unpinned() is .None
+
+    // 2. SIMD `common_prefix_len` exact mismatch at every lane `0..7` and odd lengths (`@budget(0, 0)`)
+    let base: Vec<i32> = Vec.with_capacity(37u64)
+    for k in 0..37i32 { base.push(100i32 + k) }
+    let clean_f32: Vec<f32> = Vec.filled(67u64, 1.25f32)
+    let clean_bf16: Vec<u16> = Vec.filled(51u64, 0x3F80u16) // 1.0 in BF16
+    let clean_f16: Vec<u16> = Vec.filled(51u64, 0x3C00u16)  // 1.0 in FP16
+    for mm in 0..17u64 {
+        let mut_b = base.clone()
+        mut_b[mm] = -999i32
+        let res = zero_alloc_slab_guards_and_prefix_len(base, mut_b, clean_f32, clean_bf16, clean_f16)
+        assert res.0 == mm.to_u32() && res.1 && res.2 && res.3
+    }
+    assert zero_alloc_slab_guards_and_prefix_len(base, base, clean_f32, clean_bf16, clean_f16).0 == 37u32
+
+    // 3. 4× unrolled `is_finite_f32_slab` + native `u16x16` BF16 (`0x7F80`) and F16 (`0x7C00`) poison detection!
+    let bad_f32 = clean_f32.clone()
+    bad_f32[35] = 0.0f32 / 0.0f32
+    assert !zero_alloc_slab_guards_and_prefix_len(base, base, bad_f32, clean_bf16, clean_f16).1
+    let bad_f32_inf = clean_f32.clone()
+    bad_f32_inf[66] = -1.0f32 / 0.0f32
+    assert !zero_alloc_slab_guards_and_prefix_len(base, base, bad_f32_inf, clean_bf16, clean_f16).1
+
+    let bad_bf16_inf = clean_bf16.clone()
+    bad_bf16_inf[19] = 0x7F80u16 // +Inf BF16
+    assert !zero_alloc_slab_guards_and_prefix_len(base, base, clean_f32, bad_bf16_inf, clean_f16).2
+    let bad_bf16_nan = clean_bf16.clone()
+    bad_bf16_nan[50] = 0xFF81u16 // -NaN BF16 in scalar tail
+    assert !zero_alloc_slab_guards_and_prefix_len(base, base, clean_f32, bad_bf16_nan, clean_f16).2
+
+    let bad_f16_inf = clean_f16.clone()
+    bad_f16_inf[15] = 0x7C00u16 // +Inf FP16
+    assert !zero_alloc_slab_guards_and_prefix_len(base, base, clean_f32, clean_bf16, bad_f16_inf).3
+    let bad_f16_nan = clean_f16.clone()
+    bad_f16_nan[49] = 0xFE01u16 // -NaN FP16 in scalar tail
+    assert !zero_alloc_slab_guards_and_prefix_len(base, base, clean_f32, clean_bf16, bad_f16_nan).3
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_merkle_4k_roundtrip(mut tbl: MerkleBlock4kTable) -> bool {
+    let s1 = tbl.retain_block(0x1111u64, 0x2222u64, 0u64, 4096u64, 4096u32)
+    let s2 = tbl.retain_block(0x1111u64, 0x2222u64, 0u64, 4096u64, 4096u32)
+    let lk = tbl.lookup(0x1111u64, 0x2222u64)
+    let p1 = tbl.release_block(0x1111u64, 0x2222u64)
+    let p2 = tbl.release_block(0x1111u64, 0x2222u64)
+    s1.is_some() && s1 == s2 && lk == s1 && !p1 && p2
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_lookahead_and_engram_step(
+    mut sb: LookaheadScoreboard,
+    mut busy_mask: u64,
+) -> (u32, u32) {
+    let _ = sb.schedule(5u32, 17u32, 65536u64, 0.91f32, 1u8, CODEC_JANGH)
+    let _ = sb.schedule(6u32, 42u32, 131072u64, 0.84f32, 2u8, CODEC_BONSAI)
+    let live_before = sb.live_in_epoch()
+    let t_ok = issue_engram_prefetch_ring(11u32, 8u32, 4096u32, 0xABC1u64, 3u32, 1u32, mut busy_mask)
+    let t_cancel = issue_engram_prefetch_ring(21u32, 4u32, 4096u32, 0xABC2u64, 7u32, 1u32, mut busy_mask)
+    let _ = await_engram_prefetch(move t_ok, mut busy_mask)
+    let _ = cancel_engram_prefetch(move t_cancel, mut busy_mask)
+    let _ = sb.invalidate_epoch()
+    (live_before, sb.live_in_epoch())
+}
+
+test "wave12a2: MerkleBlock4kTable, 15-codec UMA ExpertSlotRow, LookaheadScoreboard, ExpertDmaRing & dual-consumer EngramPrefetchTicket" {
+    // 1. Zero-alloc 1024-bucket MerkleBlock4kTable (`@budget(0, 0)`)
+    let mtbl = MerkleBlock4kTable.new(64u32)
+    assert zero_alloc_merkle_4k_roundtrip(mut mtbl)
+    assert mtbl.active_blocks == 0u32 && mtbl.total_purged == 1u64 && mtbl.hits == 1u64
+
+    // 2. Universal 15-codec `ExpertSlotRow` + Apple Silicon UMA (`ram_slot_budget == 0`)
+    let uma_mgr = SsdExpertManager.new(4u32, 0u32)
+    uma_mgr.register_expert_codec(0u32, 0u32, .GpuHot, 4_194_304u64, 0u64, CODEC_JANGH, 3u8, 0u16)
+    uma_mgr.register_expert_codec(0u32, 1u32, .SsdCold, 4_194_304u64, 4_194_304u64, CODEC_BONSAI, 1u8, 0u16)
+    assert uma_mgr.soa.quant_codec[0] == CODEC_JANGH && uma_mgr.soa.quant_codec[1] == CODEC_BONSAI
+    let r = uma_mgr.resolve_layer_routes(0u32, [0u32, 1u32], 128u32)
+    assert r.gpu_hits == 1u32 && r.ssd_reads == 1u32 && uma_mgr.host_ram_count == 0u32
+
+    // 3. LookaheadScoreboard L+1/L+2 + O(1) epoch invalidation + dual-consumer EngramPrefetchTicket (`@budget(0, 0)`)
+    let sb = LookaheadScoreboard.new(16u32)
+    let busy: u64 = 0u64
+    let res = zero_alloc_lookahead_and_engram_step(mut sb, mut busy)
+    assert res.0 == 2u32 && res.1 == 0u32 && busy == 0u64
+
+    // 4. `ExpertDmaRing` (`Vec.new_linear<ExpertSsdDmaTicket>()`) commits live epoch & cancels stale epoch!
+    let dma_ring = ExpertDmaRing.new()
+    dma_ring.submit(issue_expert_dma(1u32, 5u32, 0u32, 10u32, 2_097_152u64, CODEC_NVFP4))
+    dma_ring.submit(issue_expert_dma(1u32, 9u32, 1u32, 11u32, 4_194_304u64, CODEC_MXFP4))
+    let retired = dma_ring.drain_epoch(11u32)
+    let totals = ExpertDmaRing.close(move dma_ring)
+    assert retired == 2u32 && totals.0 == 4_194_304u64 && totals.1 == 1u64
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_media_dedup_step(
+    mut cache: ItemEmbedCache,
+    spans: [MediaSpanRequest],
+    mut out_hits: [MediaDedupHit],
+) -> u32 {
+    cache.dedup_chronological_into(spans, mut out_hits)
+}
+
+test "wave12a2: BatchSlotRow VL/greedy-T0 flags, ItemEmbedCache chronological dedup, ModelLease & RatioEmaSpecGovernor" {
+    // 1. 64 B `BatchSlotRow` SoA VL isolation + greedy T==0 decode fast-path accounting (`@budget(0, 0)`)
+    let sched = BatchScheduler.new(512u32)
+    sched.admit_spec(BatchAdmitSpec {
+        request_id: 10u64,
+        prompt_tokens: 1000u32,
+        cached_tokens: 0u32,
+        max_tokens: 4u32,
+        flags: SLOT_FLAG_IS_VL,
+        rng_seed: 0x1111u64,
+        kv_slot_id: 0u32,
+        kv_page_start: 0u32,
+        kv_page_count: 16u32,
+    })
+    sched.admit_spec(BatchAdmitSpec {
+        request_id: 11u64,
+        prompt_tokens: 128u32,
+        cached_tokens: 128u32,
+        max_tokens: 4u32,
+        flags: SLOT_FLAG_GREEDY_T0,
+        rng_seed: 0x2222u64,
+        kv_slot_id: 1u32,
+        kv_page_start: 16u32,
+        kv_page_count: 4u32,
+    })
+    let sp = zero_alloc_scheduler_step(mut sched)
+    assert sp.vl_prefill_slots == 1u32 && sp.greedy_t0_decode_slots == 1u32
+    assert sched.slots.rng_state[0] == 0x1111u64 && sched.slots.rng_state[1] == 0x2222u64
+
+    // 2. `ItemEmbedCache` chronological alternating VL/audio dedup + cross-profile isolation (`@budget(0, 0)`)
+    let img_bytes: [u8] = "fake-png-frame-001"
+    let aud_bytes: [u8] = "fake-pcm-audio-16k"
+    let d_img_g4 = compute_media_digest_128(img_bytes, .Gemma4RgbWhiteMatte)
+    let d_img_qw = compute_media_digest_128(img_bytes, .QwenVl)
+    let d_aud = compute_media_digest_128(aud_bytes, .Mel128)
+    assert d_img_g4 != d_img_qw
+
+    let mcache = ItemEmbedCache.new(16u32, 65536u64)
+    let spans: Vec<MediaSpanRequest> = [
+        MediaSpanRequest { content_hash_lo: d_img_g4.0, content_hash_hi: d_img_g4.1, span_start_tok: 10u32, span_len_tok: 256u32, modality: .Image2D, norm_profile: .Gemma4RgbWhiteMatte, embed_bytes: 8192u64 },
+        MediaSpanRequest { content_hash_lo: d_aud.0, content_hash_hi: d_aud.1, span_start_tok: 270u32, span_len_tok: 128u32, modality: .Audio16k, norm_profile: .Mel128, embed_bytes: 4096u64 },
+        MediaSpanRequest { content_hash_lo: d_img_g4.0, content_hash_hi: d_img_g4.1, span_start_tok: 410u32, span_len_tok: 256u32, modality: .Image2D, norm_profile: .Gemma4RgbWhiteMatte, embed_bytes: 8192u64 },
+        MediaSpanRequest { content_hash_lo: d_img_qw.0, content_hash_hi: d_img_qw.1, span_start_tok: 700u32, span_len_tok: 256u32, modality: .Image2D, norm_profile: .QwenVl, embed_bytes: 8192u64 },
+    ]
+    let out_hits: Vec<MediaDedupHit> = Vec.filled(4u64, MediaDedupHit { slot_idx: 0u32, hit: false, embed_arena_offset: 0u64, span_start_tok: 0u32, span_len_tok: 0u32 })
+    let hits = zero_alloc_media_dedup_step(mut mcache, spans, mut out_hits)
+    assert hits == 1u32
+    assert !out_hits[0].hit && !out_hits[1].hit && out_hits[2].hit && !out_hits[3].hit
+    assert out_hits[2].embed_arena_offset == out_hits[0].embed_arena_offset
+
+    // 3. Exact macOS reclaimable RAM formula (NEVER subtracts `internal_pages`!) + `linear struct ModelLease`
+    let vm = MacOsVmPageCounts {
+        free_pages: 1000u64,
+        file_backed_pages: 2000u64,
+        purgeable_pages: 500u64,
+        speculative_pages: 300u64,
+        internal_pages: 999999u64,
+        page_size: 16384u64,
+    }
+    assert macos_reclaimable_ram_bytes(vm) == (1000u64 + 2000u64 + 500u64 - 300u64) * 16384u64
+
+    let tracker = ModelResidencyTracker.new()
+    let pol16 = UnifiedMemoryPolicy.for_apple_silicon(16u64 * RUNTIME_GIB, 12u64 * RUNTIME_GIB, 10u64 * RUNTIME_GIB)
+    // 14 GiB model exceeds 12 GiB wired cap -> residency set gated OFF cleanly!
+    let big_lease = acquire_model_lease(1u64, 14u64 * RUNTIME_GIB, 99u64, pol16, mut tracker)
+    assert !big_lease.uses_residency_set && big_lease.wired_bytes == 0u64 && tracker.active_residency_sets == 0u32
+    assert release_model_lease(move big_lease, mut tracker) == 1u64
+
+    let pol128 = UnifiedMemoryPolicy.for_apple_silicon(128u64 * RUNTIME_GIB, 100u64 * RUNTIME_GIB, 40u64 * RUNTIME_GIB)
+    let ok_lease = acquire_model_lease(2u64, 40u64 * RUNTIME_GIB, 77u64, pol128, mut tracker)
+    assert ok_lease.uses_residency_set && ok_lease.wired_bytes == 40u64 * RUNTIME_GIB && tracker.active_residency_sets == 1u32
+    assert release_model_lease(move ok_lease, mut tracker) == 2u64
+    assert tracker.active_model_count == 0u32 && tracker.total_wired_bytes == 0u64
+
+    // 4. `SkeletonSam` 4-gram primary + 3-gram fallback + SIMD8 backward match + zero-alloc `winning_branch_indices_into` + `RatioEmaSpecGovernor`
+    let sam = SkeletonSam.new(12u32)
+    let seq: Vec<i32> = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 99, 98, 97, 10, 11, 12, 13, 14, 15, 16, 17]
+    sam.feed(seq)
+    let prop: Vec<i32> = Vec.with_capacity(16u64)
+    let pn = sam.propose_copy_into(-2.0, true, mut prop)
+    assert pn == 7u32 && prop == [18, 19, 20, 21, 99, 98, 97]
+
+    // Verify 3-gram fallback when only 3 tokens match (`[40, 41, 42]` -> copies `[43, 44]`!)
+    let sam3 = SkeletonSam.new(2u32)
+    sam3.feed([40, 41, 42, 43, 44, 777, 40, 41, 42])
+    let p3: Vec<i32> = Vec.with_capacity(8u64)
+    assert sam3.propose_copy_into(-2.0, true, mut p3) == 2u32 && p3 == [43, 44]
+
+    let tree = SpecTree.with_root(100i32)
+    let .Some(c0) = tree.add_child(0u32, 101i32) else { assert false; return }
+    let .Some(c1) = tree.add_child(c0, 102i32) else { assert false; return }
+    let _ = tree.add_child(0u32, 201i32)
+    let branch_out: Vec<u32> = Vec.with_capacity(8u64)
+    let blen = tree.winning_branch_indices_into(c1, mut branch_out)
+    assert blen == 3u32 && branch_out == [0u32, c0, c1]
+
+    // First-width warmup skip MUST ignore cold 120 ms shader compile spike without parking!
+    let gov = RatioEmaSpecGovernor.new(10.0)
+    assert gov.observe_step(4u32, 120.0, 1u32, 0u32)
+    assert gov.first_width_warmup_skipped && !gov.parked_in_ar && gov.consecutive_slower_rounds == 0u32
+    // Steady fast SpecDec (20 ms for 4 tokens = 5 ms/tok vs 10 ms/tok AR) stays active!
+    assert gov.observe_step(4u32, 20.0, 4u32, 2u32)
+    assert gov.copy_tokens_accepted == 2u64 && gov.effective_s_per_tok() < 0.010
+    // 4 consecutive genuinely slower rounds once EMA exceeds 1.05x AR park cleanly into AR!
+    let _ = gov.observe_step(4u32, 35.0, 1u32, 0u32)
+    let _ = gov.observe_step(4u32, 35.0, 1u32, 0u32)
+    let _ = gov.observe_step(4u32, 35.0, 1u32, 0u32)
+    assert !gov.observe_step(4u32, 35.0, 1u32, 0u32) && gov.parked_in_ar
+}

@@ -1,6 +1,6 @@
 namespace bloodengine.serve
 
-/// Strict HTTP 400 parameter validation error covering all 4 API doors.
+/// Strict HTTP 400 parameter validation error covering all API doors & media endpoints.
 @derive(Copy, Eq, Show)
 pub enum ApiParamError {
     InvalidTemperature,
@@ -16,6 +16,15 @@ pub enum ApiParamError {
     InvalidMaxTokens,
     LogitBiasTokenOutOfRange,
     LogitBiasValueOutOfRange,
+    InvalidTimeout,
+    InvalidSpeed,
+    InvalidMediaDimensions,
+    InvalidMediaSteps,
+    InvalidMediaGuidance,
+    InvalidMediaFps,
+    InvalidMediaDuration,
+    InvalidMediaStrength,
+    InvalidMediaCount,
 }
 
 /// Every `ApiParamError` maps strictly to HTTP `400 Bad Request`.
@@ -102,7 +111,7 @@ pub fn validate_sampling_params(
     raw: RawSamplingParams,
     vocab_size: u32,
 ) -> Result<ValidatedSamplingParams, ApiParamError> {
-    if !std.f64.is_finite(raw.temperature) || raw.temperature < 0.0 {
+    if !std.f64.is_finite(raw.temperature) || raw.temperature < 0.0 || raw.temperature > 2.0 {
         return .Err(.InvalidTemperature)
     }
     let temp_f32: f32 = if raw.temperature == 0.0 {
@@ -896,4 +905,126 @@ pub fn sample_token_seeded(
         s6 += 1u64
     }
     fallback_id
+}
+
+// ============================================================================
+// Extended Request Validators (`timeout > 0`, `speed ∈ (0, 4.0]`,
+// `context_derived_output_tokens`, MiniMax H3 & Krea Media Validators)
+// ============================================================================
+
+/// Validate request timeout (`finite && > 0.0` seconds).
+pub fn validate_timeout_seconds(timeout_s: f64) -> Result<f64, ApiParamError> {
+    if !std.f64.is_finite(timeout_s) || timeout_s <= 0.0 {
+        return .Err(.InvalidTimeout)
+    }
+    .Ok(timeout_s)
+}
+
+/// Validate TTS/audio playback speed (`finite && 0.0 < speed <= 4.0`).
+pub fn validate_tts_speed(speed: f64) -> Result<f64, ApiParamError> {
+    if !std.f64.is_finite(speed) || speed <= 0.0 || speed > 4.0 {
+        return .Err(.InvalidSpeed)
+    }
+    .Ok(speed)
+}
+
+/// Compute context-derived effective output token cap:
+/// - Returns HTTP `413 PromptTooLong` if `prompt_tokens >= max_context`
+/// - Returns HTTP `400 InvalidRequest` if `requested_max == .Some(0)`
+/// - Otherwise clamps `requested_max ?? default_cap` to `max_context - prompt_tokens`!
+pub fn context_derived_output_tokens(
+    max_context: u32,
+    prompt_tokens: u32,
+    requested_max: Option<u32>,
+    default_cap: u32,
+) -> Result<u32, TypedApiError> {
+    if max_context == 0u32 {
+        return .Err(.InvalidRequest { param: "max_context", message: "max_context must be > 0" })
+    }
+    if prompt_tokens >= max_context {
+        return .Err(.PromptTooLong { prompt_tokens: prompt_tokens, max_context: max_context })
+    }
+    let remaining = max_context - prompt_tokens
+    match requested_max {
+        .Some(req) => {
+            if req == 0u32 {
+                return .Err(.InvalidRequest { param: "max_tokens", message: "max_tokens must be >= 1" })
+            }
+            .Ok(if req < remaining { req } else { remaining })
+        },
+        .None => {
+            let eff_def = if default_cap == 0u32 { remaining } else { default_cap }
+            .Ok(if eff_def < remaining { eff_def } else { remaining })
+        },
+    }
+}
+
+/// MiniMax H3 video/image generation request parameter contract.
+@derive(Copy, Eq, Show)
+pub struct MiniMaxH3MediaParams {
+    pub width: u32 = 1280u32,
+    pub height: u32 = 720u32,
+    pub steps: u32 = 30u32,
+    pub guidance_scale: f64 = 6.0,
+    pub fps: u32 = 24u32,
+    pub duration_sec: f64 = 6.0,
+    pub seed: Option<u64> = .None,
+}
+
+/// Validate MiniMax H3 generation parameters strictly (HTTP 400 on violation).
+pub fn validate_minimax_h3_media_params(p: MiniMaxH3MediaParams) -> Result<MiniMaxH3MediaParams, ApiParamError> {
+    if p.width < 256u32 || p.width > 2048u32 || (p.width % 16u32) != 0u32 {
+        return .Err(.InvalidMediaDimensions)
+    }
+    if p.height < 256u32 || p.height > 2048u32 || (p.height % 16u32) != 0u32 {
+        return .Err(.InvalidMediaDimensions)
+    }
+    if p.steps == 0u32 || p.steps > 100u32 {
+        return .Err(.InvalidMediaSteps)
+    }
+    if !std.f64.is_finite(p.guidance_scale) || p.guidance_scale < 0.0 || p.guidance_scale > 20.0 {
+        return .Err(.InvalidMediaGuidance)
+    }
+    if p.fps != 16u32 && p.fps != 24u32 && p.fps != 25u32 && p.fps != 30u32 {
+        return .Err(.InvalidMediaFps)
+    }
+    if !std.f64.is_finite(p.duration_sec) || p.duration_sec < 1.0 || p.duration_sec > 10.0 {
+        return .Err(.InvalidMediaDuration)
+    }
+    .Ok(p)
+}
+
+/// Krea image generation/editing request parameter contract.
+@derive(Copy, Eq, Show)
+pub struct KreaMediaParams {
+    pub width: u32 = 1024u32,
+    pub height: u32 = 1024u32,
+    pub steps: u32 = 28u32,
+    pub cfg_scale: f64 = 3.5,
+    pub strength: f64 = 1.0,
+    pub num_images: u32 = 1u32,
+    pub seed: Option<u64> = .None,
+}
+
+/// Validate Krea image generation parameters strictly (HTTP 400 on violation).
+pub fn validate_krea_media_params(p: KreaMediaParams) -> Result<KreaMediaParams, ApiParamError> {
+    if p.width < 256u32 || p.width > 2048u32 || (p.width % 16u32) != 0u32 {
+        return .Err(.InvalidMediaDimensions)
+    }
+    if p.height < 256u32 || p.height > 2048u32 || (p.height % 16u32) != 0u32 {
+        return .Err(.InvalidMediaDimensions)
+    }
+    if p.steps == 0u32 || p.steps > 50u32 {
+        return .Err(.InvalidMediaSteps)
+    }
+    if !std.f64.is_finite(p.cfg_scale) || p.cfg_scale < 0.0 || p.cfg_scale > 15.0 {
+        return .Err(.InvalidMediaGuidance)
+    }
+    if !std.f64.is_finite(p.strength) || p.strength <= 0.0 || p.strength > 1.0 {
+        return .Err(.InvalidMediaStrength)
+    }
+    if p.num_images == 0u32 || p.num_images > 4u32 {
+        return .Err(.InvalidMediaCount)
+    }
+    .Ok(p)
 }

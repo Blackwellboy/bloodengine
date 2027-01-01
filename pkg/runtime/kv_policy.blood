@@ -4,12 +4,13 @@ namespace bloodengine.runtime
 @derive(Copy, Eq, Show)
 pub enum KvPolicyMode {
     /// Automatic backend-optimal default:
-    ///   - Apple Silicon Metal: Q8_0 (INT8 KV, zero-dequant NAX/Metal3 tile, faster than BF16)
+    ///   - Apple Silicon Metal: Q8_0 (`gs=64`, zero-dequant NAX/Metal3 tile, faster than BF16),
+    ///     with native FP16 exception for DeepSeek MLA (`osaurus#3818`) and FP4Paged for compressed MLA.
     ///   - NVIDIA CUDA (Spark / RTX PRO / DGX Station / B300): FP8 E4M3 (Direct-FP8 FlashMMA)
     ///     unless a faster/more-lossless option wins (e.g. FP4Paged MLA, exact BF16 DCP4 loop,
     ///     or native checkpoint-calibrated FP8).
     Auto,
-    /// Auto + opt-in compact word-packed TQ4 at >=16K on bandwidth-constrained GQA.
+    /// Auto + opt-in compact word-packed TQ4 at >=16K on bandwidth-constrained GQA (Metal & CUDA).
     CompactAuto,
     /// Explicit precision pin.
     Force { precision: bloodengine.core.KvPrecision },
@@ -20,6 +21,8 @@ pub enum KvPolicyMode {
 pub enum KvSelectionReason {
     ExplicitUserPin,
     MacMetalDefaultInt8,
+    MacDeepSeekNativeFp16,
+    MacLongCtxCompactTq4,
     CudaDefaultFp8,
     CudaCalibratedNativeFp8,
     CudaCompressedMlaFp4,
@@ -36,18 +39,21 @@ pub struct KvPlan {
     pub zero_dequant_tile: bool,
     pub uses_calibrated_scales: bool,
     pub page_tokens: u32,
+    pub group_size: u32 = 64u32,
 }
 
 /// Resolve the optimal KV cache precision for `(backend, model, parallel_plan, target_ctx, mode)`.
 ///
 /// Defaults:
-/// - **Metal (macOS / Apple Silicon)**: `Q8_0` (INT8 KV) by default — ~48% KV RAM savings and
-///   faster than BF16 decode via zero-dequant Q8 attention tiles.
+/// - **Metal (macOS / Apple Silicon)**:
+///   - `CompressedMlaFp4` -> `FP4Paged` (890 B/tok)
+///   - **DeepSeek MLA native FP16 exception (`osaurus#3818`)**: DeepSeek MLA models without
+///     compressed FP4 MLA default to native `FP16` KV cache on Metal to preserve latent RoPE/absorbed
+///     MLA numerical fidelity without Q8 dequant drift!
+///   - `CompactAuto` on Metal GQA at `>= 16_384` tokens -> opt-in `TQ4` (`gs=32`)
+///   - Default Metal GQA/Hybrid -> `Q8_0` (`gs=64`, ~48% KV RAM savings + faster than BF16 decode).
 /// - **CUDA (DGX Spark GB10 / DGX Station GB300 / B300 / RTX PRO 6000)**: `FP8E4M3` by default
-///   (Direct-FP8 FlashMMA, 0 B KV16 scratch) unless a faster or more lossless mode applies:
-///   - `DeepSeekMla` with compressed MLA -> `FP4Paged` (890 B/tok, ~906 MiB @ 1M ctx)
-///   - `LoopSparse` with `DCP >= 4` and `target_ctx <= 262_144` -> exact `BF16` (`ΔNLL = 0.0`)
-///   - `CompactAuto` on `CudaSpark` GQA at `>= 16_384` tokens -> word-packed `TQ4` (`1.38-1.56x` vs FP8)
+///   (Direct-FP8 FlashMMA, 0 B KV16 scratch) unless a faster or more lossless mode applies.
 pub fn select_kv_plan(
     backend: bloodengine.core.BackendKind,
     cfg: bloodengine.core.ModelConfig,
@@ -57,12 +63,18 @@ pub fn select_kv_plan(
 ) -> KvPlan {
     match mode {
         .Force { precision } => {
+            let gs: u32 = match precision {
+                .Q8_0 => 64u32,
+                .TQ4 | .TQ2 => 32u32,
+                _ => 0u32,
+            }
             return KvPlan {
                 precision: precision,
                 reason: .ExplicitUserPin,
                 zero_dequant_tile: precision == .Q8_0 || precision == .FP8E4M3 || precision == .TQ4 || precision == .TQ2,
                 uses_calibrated_scales: cfg.native_kv_hint == .CalibratedFp8Tensor || cfg.native_kv_hint == .CalibratedFp8Head,
                 page_tokens: 64,
+                group_size: gs,
             }
         },
         .Auto | .CompactAuto => {},
@@ -77,6 +89,32 @@ pub fn select_kv_plan(
                     zero_dequant_tile: true,
                     uses_calibrated_scales: true,
                     page_tokens: 64,
+                    group_size: 32u32,
+                }
+            }
+            // DeepSeek Metal native FP16 KV policy exception (`osaurus#3818`)
+            let mt_lower = std.text.ascii_lower_str(cfg.model_type)
+            let is_deepseek_mla = cfg.family == .DeepSeekMla
+                && (mt_lower.starts_with("deepseek") || cfg.is_mla())
+            if is_deepseek_mla {
+                return KvPlan {
+                    precision: .FP16,
+                    reason: .MacDeepSeekNativeFp16,
+                    zero_dequant_tile: false,
+                    uses_calibrated_scales: false,
+                    page_tokens: 64,
+                    group_size: 0u32,
+                }
+            }
+            // Opt-in Metal Tq4 KV cache under CompactAuto for long-context GQA
+            if mode == .CompactAuto && !cfg.is_mla() && target_ctx >= 16_384 {
+                return KvPlan {
+                    precision: .TQ4,
+                    reason: .MacLongCtxCompactTq4,
+                    zero_dequant_tile: true,
+                    uses_calibrated_scales: false,
+                    page_tokens: 64,
+                    group_size: 32u32,
                 }
             }
             KvPlan {
@@ -85,6 +123,7 @@ pub fn select_kv_plan(
                 zero_dequant_tile: true,
                 uses_calibrated_scales: false,
                 page_tokens: 64,
+                group_size: 64u32,
             }
         },
         .CudaSpark | .CudaBlackwell => {
@@ -96,6 +135,7 @@ pub fn select_kv_plan(
                     zero_dequant_tile: true,
                     uses_calibrated_scales: true,
                     page_tokens: 64,
+                    group_size: 32u32,
                 }
             }
             // 2. Checkpoint-calibrated native FP8 scales (ModelOpt / compressed-tensors)
@@ -106,6 +146,7 @@ pub fn select_kv_plan(
                     zero_dequant_tile: true,
                     uses_calibrated_scales: true,
                     page_tokens: 64,
+                    group_size: 0u32,
                 }
             }
             // 3. Exact zero-loss BF16 when DCP>=4 shards looped sparse KV to <6 GiB/GPU
@@ -116,6 +157,7 @@ pub fn select_kv_plan(
                     zero_dequant_tile: false,
                     uses_calibrated_scales: false,
                     page_tokens: 64,
+                    group_size: 0u32,
                 }
             }
             // 4. CompactAuto long-context GB10 GQA: word-packed TQ4 beats FP8 at >=16K
@@ -126,6 +168,7 @@ pub fn select_kv_plan(
                     zero_dequant_tile: true,
                     uses_calibrated_scales: false,
                     page_tokens: 64,
+                    group_size: 32u32,
                 }
             }
             // 5. Default CUDA KV cache: Direct-FP8 E4M3 FlashMMA (0 B KV16 scratch)
@@ -135,6 +178,7 @@ pub fn select_kv_plan(
                 zero_dequant_tile: true,
                 uses_calibrated_scales: false,
                 page_tokens: 64,
+                group_size: 0u32,
             }
         },
     }
