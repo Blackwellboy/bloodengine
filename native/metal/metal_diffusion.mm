@@ -1102,6 +1102,25 @@ kernel void be_diff_time_interleave_3d(
         out_vol[gid] = tc_vol[(ulong(tc_c) * T_rest + tr) * p.HW + s];
     }
 }
+
+/* Qwen-Image-2.1 VAE DupUp parameterless residual upsample shortcut: dst += dup_up(src) */
+struct Q21DupUpP { uint C_in; uint C_out; uint H; uint W; uint ft; uint repeats; };
+kernel void be_diff_qwen21_dup_up_add(
+    device const float *src [[buffer(0)]],
+    device float *dst [[buffer(1)]],
+    constant Q21DupUpP &p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint H2 = p.H * 2u, W2 = p.W * 2u;
+    if (gid >= p.C_out * H2 * W2) return;
+    uint ox = gid % W2, t = gid / W2;
+    uint oy = t % H2, oc = t / H2;
+    uint iy = oy >> 1u, dy = oy & 1u;
+    uint ix = ox >> 1u, dx = ox & 1u;
+    uint flat_slot = ((oc * p.ft + (p.ft - 1u)) * 2u + dy) * 2u + dx;
+    uint ic = flat_slot / p.repeats;
+    dst[gid] += src[(ulong(ic) * p.H + iy) * p.W + ix];
+}
 )MSL";
 
 /* ============================================================================
@@ -2434,7 +2453,7 @@ struct MtlDiffCtx {
     id<MTLComputePipelineState> p_act_pair, p_swiglu, p_uact, p_res_g, p_add_row, p_slice, p_concat;
     id<MTLComputePipelineState> p_lora_dn, p_lora_up;
     id<MTLComputePipelineState> p_gn2d, p_wrms, p_im2c2d, p_im2c3d, p_scat, p_trans, p_up2x;
-    id<MTLComputePipelineState> p_ext3d, p_ins3d, p_tint3d;
+    id<MTLComputePipelineState> p_ext3d, p_ins3d, p_tint3d, p_q21_dup;
     /* Metal 4.0 M5 NAX pipelines */
     id<MTLComputePipelineState> p_nax_qx = nil, p_nax_f2bf = nil, p_nax_f2f16 = nil;
     id<MTLComputePipelineState> p_nax_deq_i8 = nil, p_nax_deq_f16 = nil;
@@ -2495,6 +2514,7 @@ struct MtlDiffCtx {
         p_ext3d   = mk("be_diff_extract_frame_3d");
         p_ins3d   = mk("be_diff_insert_frame_3d");
         p_tint3d  = mk("be_diff_time_interleave_3d");
+        p_q21_dup = mk("be_diff_qwen21_dup_up_add");
         dummy = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
         std::memset([dummy contents], 0, 256);
         ensure_im2col(4096ULL * 10368ULL);
@@ -4745,7 +4765,8 @@ static int run_wan_pipeline_mtl(
     MtlDiffCtx& ctx, const std::string& dit_path, const std::string& t5_path,
     const std::string& vae_path, const std::vector<int32_t>& tok_ids, uint32_t L_txt,
     uint32_t num_frames, uint32_t H_vid, uint32_t W_vid, uint32_t steps, float flow_shift,
-    float cfg_scale, float teacache_thresh, uint64_t seed, const std::string& requant, const std::string& out_path)
+    float cfg_scale, float teacache_thresh, uint64_t seed, const std::string& requant,
+    const std::string& out_path, const std::string& psnr_ref = "")
 {
     uint32_t D = 1536u, NH = 12u, HD = 128u, FFN = 8960u, N_BLKS = 30u;
     const uint32_t T_lat = (num_frames > 1u) ? ((num_frames - 1u) / 4u + 1u) : 1u;
@@ -4768,29 +4789,35 @@ static int run_wan_pipeline_mtl(
         auto tl0 = std::chrono::steady_clock::now();
         SafetensorStore st;
         if (!st.index_path(dit_path)) return 1;
-        const bool is_diff_dit = st.has("blocks.0.attn1.to_q.weight") || st.has("blocks.0.attn1.to_q.scales");
+        std::string wp;
+        if (st.has("model.diffusion_model.blocks.0.self_attn.q.weight") ||
+            st.has("model.diffusion_model.blocks.0.attn1.to_q.weight") ||
+            st.has("model.diffusion_model.blocks.0.self_attn.q.scales")) {
+            wp = "model.diffusion_model.";
+        }
+        const bool is_diff_dit = st.has(wp + "blocks.0.attn1.to_q.weight") || st.has(wp + "blocks.0.attn1.to_q.scales");
         uint32_t det_d = 0, det_k = 0, det_ffn = 0;
-        if (linear_shape_from_st(st, is_diff_dit ? "blocks.0.attn1.to_q" : "blocks.0.self_attn.q", det_d, det_k) && det_d > 0) {
+        if (linear_shape_from_st(st, wp + (is_diff_dit ? "blocks.0.attn1.to_q" : "blocks.0.self_attn.q"), det_d, det_k) && det_d > 0) {
             D = det_d; NH = D / 128u; HD = 128u;
         }
-        if (linear_shape_from_st(st, is_diff_dit ? "blocks.0.ffn.net.0.proj" : "blocks.0.ffn.0", det_ffn, det_k) && det_ffn > 0) FFN = det_ffn;
-        N_BLKS = count_indexed_blocks(st, "blocks.", is_diff_dit ? ".attn1.to_q" : ".self_attn.q", 64u);
+        if (linear_shape_from_st(st, wp + (is_diff_dit ? "blocks.0.ffn.net.0.proj" : "blocks.0.ffn.0"), det_ffn, det_k) && det_ffn > 0) FFN = det_ffn;
+        N_BLKS = count_indexed_blocks(st, wp + "blocks.", is_diff_dit ? ".attn1.to_q" : ".self_attn.q", 64u);
         if (N_BLKS == 0u) N_BLKS = 30u;
 
         MtlLinear patch_emb, t_emb0, t_emb2, t_proj1, txt_emb0, txt_emb2, head_lin;
         id<MTLBuffer> head_mod = nil;
-        load_mtl_linear(ctx.dev, st, "patch_embedding", D, 64u, patch_emb, dit_bytes, "none");
-        load_mtl_linear_alias(ctx.dev, st, "time_embedding.0", "condition_embedder.time_embedder.linear_1", D, 256u, t_emb0, dit_bytes, "none");
-        load_mtl_linear_alias(ctx.dev, st, "time_embedding.2", "condition_embedder.time_embedder.linear_2", D, D,    t_emb2, dit_bytes, "none");
-        load_mtl_linear_alias(ctx.dev, st, "time_projection.1", "condition_embedder.time_proj", 6u * D, D, t_proj1, dit_bytes, "none");
-        load_mtl_linear_alias(ctx.dev, st, "text_embedding.0", "condition_embedder.text_embedder.linear_1", D, 4096u, txt_emb0, dit_bytes, requant);
-        load_mtl_linear_alias(ctx.dev, st, "text_embedding.2", "condition_embedder.text_embedder.linear_2", D, D,     txt_emb2, dit_bytes, requant);
-        load_mtl_linear_alias(ctx.dev, st, "head.head", "proj_out", 64u, D, head_lin, dit_bytes, "none");
-        head_mod = load_vec_f32_mtl(ctx.dev, st, is_diff_dit ? "scale_shift_table" : "head.modulation", dit_bytes);
+        load_mtl_linear(ctx.dev, st, wp + "patch_embedding", D, 64u, patch_emb, dit_bytes, "none");
+        load_mtl_linear_alias(ctx.dev, st, wp + "time_embedding.0", wp + "condition_embedder.time_embedder.linear_1", D, 256u, t_emb0, dit_bytes, "none");
+        load_mtl_linear_alias(ctx.dev, st, wp + "time_embedding.2", wp + "condition_embedder.time_embedder.linear_2", D, D,    t_emb2, dit_bytes, "none");
+        load_mtl_linear_alias(ctx.dev, st, wp + "time_projection.1", wp + "condition_embedder.time_proj", 6u * D, D, t_proj1, dit_bytes, "none");
+        load_mtl_linear_alias(ctx.dev, st, wp + "text_embedding.0", wp + "condition_embedder.text_embedder.linear_1", D, 4096u, txt_emb0, dit_bytes, requant);
+        load_mtl_linear_alias(ctx.dev, st, wp + "text_embedding.2", wp + "condition_embedder.text_embedder.linear_2", D, D,     txt_emb2, dit_bytes, requant);
+        load_mtl_linear_alias(ctx.dev, st, wp + "head.head", wp + "proj_out", 64u, D, head_lin, dit_bytes, "none");
+        head_mod = load_vec_f32_mtl(ctx.dev, st, wp + (is_diff_dit ? "scale_shift_table" : "head.modulation"), dit_bytes);
 
         std::vector<MtlWanBlock> blks(N_BLKS);
         for (uint32_t i = 0; i < N_BLKS; ++i) {
-            std::string bp = "blocks." + std::to_string(i);
+            std::string bp = wp + "blocks." + std::to_string(i);
             load_mtl_linear_alias(ctx.dev, st, bp + ".self_attn.q", bp + ".attn1.to_q", D, D, blks[i].sq, dit_bytes, requant);
             load_mtl_linear_alias(ctx.dev, st, bp + ".self_attn.k", bp + ".attn1.to_k", D, D, blks[i].sk, dit_bytes, requant);
             load_mtl_linear_alias(ctx.dev, st, bp + ".self_attn.v", bp + ".attn1.to_v", D, D, blks[i].sv, dit_bytes, requant);
@@ -5100,12 +5127,16 @@ static int run_wan_pipeline_mtl(
         FILE* f = std::fopen(out_path.c_str(), "wb");
         if (f) { std::fwrite(vid_thwc.data(), 4, vid_thwc.size(), f); std::fclose(f); }
     }
+    double psnr = 0.0, cos_sim = 0.0;
+    bool has_ref = compute_psnr_cosine(vid_thwc, psnr_ref, psnr, cos_sim);
 
-    std::printf("DIFF_RESULT engine=Metal backend=%s pipeline=wan2.1(%uL,D=%u) mode=txt2vid quant=%s video=%ux%ux%u steps=%u teacache_skips=%u wt=%.2fGB te_ms=%.1f dit_load_ms=%.1f dit_ms=%.1f (%.1fms/step) vae3d_ms=%.1f finite=%zu/%zu rgb_mean=%.4f rgb_std=%.4f temp_corr=%.4f motion_mae=%.4f\n",
+    std::printf("DIFF_RESULT engine=Metal backend=%s pipeline=wan2.1(%uL,D=%u) mode=txt2vid quant=%s video=%ux%ux%u steps=%u teacache_skips=%u wt=%.2fGB te_ms=%.1f dit_load_ms=%.1f dit_ms=%.1f (%.1fms/step) vae3d_ms=%.1f finite=%zu/%zu rgb_mean=%.4f rgb_std=%.4f temp_corr=%.4f motion_mae=%.4f",
                 ctx.has_m5_nax ? (ctx.force_nax_fp16 ? "M5-NAX-FP16" : "M5-NAX-INT8") : "Metal3",
                 N_BLKS, D, qlabel, F_out, W_vid, H_vid, steps, tea_skips, static_cast<double>(dit_bytes) / (1024.0 * 1024.0 * 1024.0),
                 te_ms, dit_load_ms, dit_ms, dit_ms / std::max(1u, steps), vae_ms,
                 finite_cnt, vid_thwc.size(), mean, stdv, temporal_corr, motion_mae);
+    if (has_ref) std::printf(" psnr=%.2fdB cos=%.6f", psnr, cos_sim);
+    std::printf("\n");
     return (finite_cnt == vid_thwc.size() && stdv > 0.01) ? 0 : 2;
 }
 
@@ -5381,7 +5412,7 @@ int main(int argc, char** argv) {
             auto nxt = [&]() -> const char* { return (i + 1 < argc) ? argv[++i] : ""; };
             if (a == "--help" || a == "-h") {
                 printf("BloodEngine Metal Multi-Family & Multi-Quant Diffusion Engine\n"
-                       "Families: auto | flux2 | zimage | flux1 | flux3 | ideogram4 | qwen_image | ernie_image | wan\n"
+                       "Families: auto | flux2 | zimage | flux1 | flux3 | ideogram4 | qwen_image | qwen_image21 | ernie_image | wan\n"
                        "Requant:  none | q2 | q3 | q4 | q5 | q6 | q8 | int8 | fp8 | fp8_blk128 | mxfp4 | nvfp4 | nf4 | f16 | bf16\n"
                        "Usage: %s [--selftest] --model <dir> [--arch auto] [--mode txt2img|edit|txt2vid]\n"
                        "  [--transformer <dir>] [--text-encoder <dir>] [--text-encoder-2 <dir>] [--uncond-transformer <dir>] [--vae <dir>]\n"
@@ -5477,6 +5508,10 @@ int main(int argc, char** argv) {
             if (ids.empty()) ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198, 151644, 77091, 198 };
             float g = (guidance < 0.0f) ? 4.5f : guidance;
             return run_ideogram4_pipeline_mtl(ctx, dit_path, uncond_path, te_path, vae_path, ids, txt_len, height, width, steps, g, seed, requant, out_path, psnr_ref);
+        } else if (pipeline == "qwen_image21") {
+            if (txt_len == 0u) txt_len = 64u;
+            if (ids.empty()) ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198, 151644, 77091, 198 };
+            return run_qwen_image21_pipeline_mtl(ctx, dit_path, te_path, vae_path, ids, txt_len, height, width, steps, seed, requant, out_path, psnr_ref);
         } else if (pipeline == "qwen_image") {
             if (txt_len == 0u) txt_len = 64u;
             if (ids.empty()) ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198, 151644, 77091, 198 };
@@ -5490,7 +5525,7 @@ int main(int argc, char** argv) {
             if (txt_len == 0u) txt_len = 128u;
             if (ids.empty()) ids = { 295, 14625, 1134, 4888, 259, 262, 5773, 47004, 281, 41580, 1 };
             float g = (guidance < 0.0f) ? 1.0f : guidance;
-            return run_wan_pipeline_mtl(ctx, dit_path, te_path, vae_path, ids, txt_len, frames, height, width, steps, shift, g, teacache, seed, requant, out_path);
+            return run_wan_pipeline_mtl(ctx, dit_path, te_path, vae_path, ids, txt_len, frames, height, width, steps, shift, g, teacache, seed, requant, out_path, psnr_ref);
         }
         std::fprintf(stderr, "Unknown --pipeline %s\n", pipeline.c_str());
         return 2;

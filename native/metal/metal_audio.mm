@@ -474,6 +474,80 @@ kernel void be_a_sdpa_general(
     if (lane + 96u  < p.Hd) oh[lane + 96u] = a3 * inv;
 }
 
+/* ---------- 8-Simdgroup Split-K Decode SDPA (Sq=1, long Sk like Whisper 1500 cross-attn; 4.16 KiB TG SRAM) ---------- */
+kernel void be_a_sdpa_decode(
+    device const float *q [[buffer(0)]],
+    device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant SdpaP &p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint h = tgid.x, tq = tgid.y;
+    if (h >= p.Hq || tq >= p.Sq) return;
+    uint kvh = h / (p.Hq / p.Hkv);
+    uint Dq = p.Hq * p.Hd, Dkv = p.Hkv * p.Hd;
+    device const float *qh = q + ulong(tq) * Dq + h * p.Hd;
+    float q0 = (lane        < p.Hd) ? qh[lane]        : 0.0f;
+    float q1 = (lane + 32u  < p.Hd) ? qh[lane + 32u]  : 0.0f;
+    float q2 = (lane + 64u  < p.Hd) ? qh[lane + 64u]  : 0.0f;
+    float q3 = (lane + 96u  < p.Hd) ? qh[lane + 96u]  : 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float m_max = -INFINITY, l_sum = 0.0f;
+    uint k_lim = p.causal ? min(p.Sk, p.q_pos_off + tq + 1u) : p.Sk;
+    for (uint tk = sg; tk < k_lim; tk += 8u) {
+        device const float *kh = k + ulong(tk) * Dkv + kvh * p.Hd;
+        float dot = 0.0f;
+        if (lane        < p.Hd) dot = fma(q0, kh[lane],       dot);
+        if (lane + 32u  < p.Hd) dot = fma(q1, kh[lane + 32u], dot);
+        if (lane + 64u  < p.Hd) dot = fma(q2, kh[lane + 64u], dot);
+        if (lane + 96u  < p.Hd) dot = fma(q3, kh[lane + 96u], dot);
+        float sc = simd_sum(dot) * p.scale;
+        float m_new = max(m_max, sc);
+        float alpha = (m_max == -INFINITY) ? 0.0f : metal::precise::exp(m_max - m_new);
+        float beta  = metal::precise::exp(sc - m_new);
+        l_sum = fma(l_sum, alpha, beta);
+        device const float *vh = v + ulong(tk) * Dkv + kvh * p.Hd;
+        if (lane        < p.Hd) a0 = fma(a0, alpha, beta * vh[lane]);
+        if (lane + 32u  < p.Hd) a1 = fma(a1, alpha, beta * vh[lane + 32u]);
+        if (lane + 64u  < p.Hd) a2 = fma(a2, alpha, beta * vh[lane + 64u]);
+        if (lane + 96u  < p.Hd) a3 = fma(a3, alpha, beta * vh[lane + 96u]);
+        m_max = m_new;
+    }
+    threadgroup float sm_m[8];
+    threadgroup float sm_l[8];
+    threadgroup float sm_o[8][128];
+    if (lane == 0u) { sm_m[sg] = m_max; sm_l[sg] = l_sum; }
+    if (lane        < p.Hd) sm_o[sg][lane]       = a0;
+    if (lane + 32u  < p.Hd) sm_o[sg][lane + 32u] = a1;
+    if (lane + 64u  < p.Hd) sm_o[sg][lane + 64u] = a2;
+    if (lane + 96u  < p.Hd) sm_o[sg][lane + 96u] = a3;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float gm = -INFINITY;
+        for (uint s = 0u; s < 8u; ++s) gm = max(gm, sm_m[s]);
+        float gl = 0.0f, o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) {
+            if (sm_l[s] > 0.0f && gm != -INFINITY) {
+                float w = metal::precise::exp(sm_m[s] - gm);
+                gl = fma(sm_l[s], w, gl);
+                if (lane        < p.Hd) o0 = fma(sm_o[s][lane],       w, o0);
+                if (lane + 32u  < p.Hd) o1 = fma(sm_o[s][lane + 32u], w, o1);
+                if (lane + 64u  < p.Hd) o2 = fma(sm_o[s][lane + 64u], w, o2);
+                if (lane + 96u  < p.Hd) o3 = fma(sm_o[s][lane + 96u], w, o3);
+            }
+        }
+        float inv = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+        device float *oh = out + ulong(tq) * Dq + h * p.Hd;
+        if (lane        < p.Hd) oh[lane]       = o0 * inv;
+        if (lane + 32u  < p.Hd) oh[lane + 32u] = o1 * inv;
+        if (lane + 64u  < p.Hd) oh[lane + 64u] = o2 * inv;
+        if (lane + 96u  < p.Hd) oh[lane + 96u] = o3 * inv;
+    }
+}
+
 /* ---------- Tiled Metal 3.2 simdgroup_half8x8 FlashAttention D=64 (BM=16, BN=32, 9.2 KiB TG SRAM) ----------
  * 4-6x faster Whisper/Moonshine encoder attention across M1-M5! */
 kernel void be_a_flash_sdpa_d64(
@@ -1068,7 +1142,7 @@ struct MtlAudioCtx {
     AudioQuantMode qmode = AQ_F16;
     id<MTLComputePipelineState> p_c2d, p_pw2, p_im2c1d, p_lin, p_gemv, p_gemv_i8, p_gemv_q4, p_deq_q4, p_deq_i8, p_ln;
     id<MTLComputePipelineState> p_gn1_st, p_gn1_ap, p_add, p_embp, p_rope, p_swiglu;
-    id<MTLComputePipelineState> p_sdpa, p_flash64, p_relatt, p_glu, p_dwbn;
+    id<MTLComputePipelineState> p_sdpa, p_sdpa_dec, p_flash64, p_relatt, p_glu, p_dwbn;
     id<MTLComputePipelineState> p_nax_f2h = nil, p_nax_qx = nil, p_nax_f16 = nil, p_nax_i8 = nil;
     id<MTLBuffer> dummy = nil;
     id<MTLBuffer> b_nax_xh = nil, b_nax_xi8 = nil, b_nax_xsc = nil, b_deq_w = nil;
@@ -1106,8 +1180,9 @@ struct MtlAudioCtx {
         p_embp    = mk("be_a_embed_pos");
         p_rope    = mk("be_a_partial_rope");
         p_swiglu  = mk("be_a_swiglu_val_gate");
-        p_sdpa    = mk("be_a_sdpa_general");
-        p_flash64 = mk("be_a_flash_sdpa_d64");
+        p_sdpa     = mk("be_a_sdpa_general");
+        p_sdpa_dec = mk("be_a_sdpa_decode");
+        p_flash64  = mk("be_a_flash_sdpa_d64");
         p_relatt  = mk("be_a_relpos_sdpa");
         p_glu     = mk("be_a_glu");
         p_dwbn    = mk("be_a_dwconv_bn_silu");
@@ -2212,10 +2287,10 @@ static int run_whisper(MtlAudioCtx& ctx, const std::string& model_dir, const std
             ctx.enc_ln(enc, b_dx, dl[i].ln2w, dl[i].ln2b, b_dn, 1u, D);
             ctx.enc_lin(enc, dl[i].cq, b_dn, 0, b_dq, 0, 1u);
             struct { uint32_t Sq, Sk, Hq, Hkv, Hd; float sc; uint32_t cm, qoff; } sp2 = { 1u, S_enc, H_dec, H_dec, Hd, 1.0f / sqrtf((float)Hd), 0u, 0u };
-            [enc setComputePipelineState:ctx.p_sdpa];
+            [enc setComputePipelineState:(ctx.p_sdpa_dec ? ctx.p_sdpa_dec : ctx.p_sdpa)];
             [enc setBuffer:b_dq offset:0 atIndex:0]; [enc setBuffer:cross_k[i] offset:0 atIndex:1];
             [enc setBuffer:cross_v[i] offset:0 atIndex:2]; [enc setBuffer:b_da offset:0 atIndex:3]; [enc setBytes:&sp2 length:sizeof(sp2) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(H_dec, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(H_dec, 1, 1) threadsPerThreadgroup:MTLSizeMake(ctx.p_sdpa_dec ? 256 : 32, 1, 1)];
             ctx.enc_lin(enc, dl[i].co, b_da, 0, b_dx, 0, 1u, 0u, 1.0f);
 
             ctx.enc_ln(enc, b_dx, dl[i].ln3w, dl[i].ln3b, b_dn, 1u, D);
@@ -2483,10 +2558,10 @@ static int run_moonshine(MtlAudioCtx& ctx, const std::string& model_dir, const s
             ctx.enc_ln(enc, b_dx, dl[i].ln2w, dl[i].ln2b, b_dn, 1u, D);
             ctx.enc_lin(enc, dl[i].cq, b_dn, 0, b_dq, 0, 1u);
             struct { uint32_t Sq, Sk, Hq, Hkv, Hd; float sc; uint32_t cm, qoff; } sp2 = { 1u, T3, H, H, Hd, 1.0f / sqrtf((float)Hd), 0u, 0u };
-            [enc setComputePipelineState:ctx.p_sdpa];
+            [enc setComputePipelineState:((T3 >= 64u && ctx.p_sdpa_dec) ? ctx.p_sdpa_dec : ctx.p_sdpa)];
             [enc setBuffer:b_dq offset:0 atIndex:0]; [enc setBuffer:cross_k[i] offset:0 atIndex:1];
             [enc setBuffer:cross_v[i] offset:0 atIndex:2]; [enc setBuffer:b_da offset:0 atIndex:3]; [enc setBytes:&sp2 length:sizeof(sp2) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake((T3 >= 64u && ctx.p_sdpa_dec) ? 256 : 32, 1, 1)];
             ctx.enc_lin(enc, dl[i].co, b_da, 0, b_dx, 0, 1u, 0u, 1.0f);
 
             ctx.enc_ln(enc, b_dx, dl[i].ln3w, dl[i].ln3b, b_dn, 1u, D);

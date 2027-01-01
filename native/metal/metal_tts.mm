@@ -2118,10 +2118,16 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
         return audio;
     };
 
-    auto run_all = [&](bool emit_stream) -> std::vector<float> {
+    auto run_all = [&](bool emit_stream, double* out_ttfa_ms) -> std::vector<float> {
         std::vector<float> stitched;
         TtsFrameStreamer streamer;
+        auto t_start = std::chrono::steady_clock::now();
+        bool got_first = false;
         auto on_frame = [&](uint32_t fidx, const float* pcm, uint32_t cnt) {
+            if (!got_first) {
+                got_first = true;
+                if (out_ttfa_ms) *out_ttfa_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+            }
             stitched.insert(stitched.end(), pcm, pcm + cnt);
             if (emit_stream) {
                 double sq = 0.0;
@@ -2140,9 +2146,10 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
         return stitched;
     };
 
-    if (profile_ms) (void)run_all(false); /* warmup */
+    if (profile_ms) (void)run_all(false, nullptr); /* warmup */
+    double ttfa_ms = 0.0;
     auto t0 = std::chrono::steady_clock::now();
-    auto audio = run_all(stream_frames);
+    auto audio = run_all(stream_frames, &ttfa_ms);
     double synth_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     double audio_sec = (double)audio.size() / 24000.0;
 
@@ -2155,11 +2162,13 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
     double rms = audio.empty() ? 0.0 : sqrt(sq / (double)audio.size());
     if (!out_wav.empty()) write_wav_24k_pcm16(out_wav, audio);
 
-    printf("METAL_KOKORO_TTS device=%s nax=%d voice=%s lang=%s stream=%d chunks=%zu wt=%.2fGB load=%.1fms phonemes=%u audio=%.2fs synth=%.2fms rtfx=%.1fx finite=%zu/%zu rms=%.4f peak=%.4f\n",
+    printf("METAL_KOKORO_TTS device=%s nax=%d voice=%s lang=%s stream=%d chunks=%zu wt=%.2fGB load=%.1fms phonemes=%u audio=%.2fs ttfa=%.2fms synth=%.2fms rtfx=%.1fx rtf=%.4f finite=%zu/%zu rms=%.4f peak=%.4f\n",
            [[ctx.dev name] UTF8String], ctx.has_nax ? 1 : 0, voice_name.c_str(), lang.c_str(),
            stream_frames ? 1 : 0, chunk_id_list.size(),
-           (double)wt / (1024.0 * 1024.0 * 1024.0), load_ms, total_phonemes, audio_sec, synth_ms,
-           (synth_ms > 0.0 ? audio_sec * 1000.0 / synth_ms : 0.0), fin, audio.size(), rms, peak);
+           (double)wt / (1024.0 * 1024.0 * 1024.0), load_ms, total_phonemes, audio_sec, ttfa_ms, synth_ms,
+           (synth_ms > 0.0 ? audio_sec * 1000.0 / synth_ms : 0.0),
+           (audio_sec > 0.0 ? (synth_ms / 1000.0) / audio_sec : 0.0),
+           fin, audio.size(), rms, peak);
     return (fin == audio.size() && rms > 0.005) ? 0 : 1;
 }
 

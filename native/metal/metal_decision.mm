@@ -1590,14 +1590,120 @@ static uint32_t parse_attn_mode_str(const std::string& s, uint32_t def_mode) {
     return def_mode;
 }
 
-/* Multi-shard safetensors bundle (supports model.safetensors, sharded index, and readout.safetensors) */
+/* Multi-shard safetensors bundle (supports model.safetensors, sharded index, MLX affine quant, and readout.safetensors) */
 struct DecTensorStore {
     std::vector<std::unique_ptr<BeAudioSafetensors>> shards;
     std::unordered_map<std::string, size_t> owner;
+    int quant_bits = 0;
+    int quant_group_size = 64;
 
     bool add_file(const std::string& path) {
         auto st = std::make_unique<BeAudioSafetensors>();
-        if (!st->open(path)) return false;
+        st->f = fopen(path.c_str(), "rb");
+        if (!st->f) return false;
+        uint64_t hl = 0;
+        if (fread(&hl, 8, 1, st->f) != 1 || hl == 0 || hl > 64ULL * 1024ULL * 1024ULL) return false;
+        std::string hdr((size_t)hl, '\0');
+        if (fread(hdr.data(), 1, (size_t)hl, st->f) != (size_t)hl) return false;
+        const uint64_t base = 8ULL + hl;
+
+        size_t pos = 0;
+        auto skip_ws = [&]() {
+            while (pos < hdr.size() && (hdr[pos] == ' ' || hdr[pos] == '\n' || hdr[pos] == '\r' || hdr[pos] == '\t' || hdr[pos] == ',')) ++pos;
+        };
+        auto read_str = [&](std::string& out) -> bool {
+            skip_ws();
+            if (pos >= hdr.size() || hdr[pos] != '"') return false;
+            ++pos; out.clear();
+            while (pos < hdr.size() && hdr[pos] != '"') {
+                if (hdr[pos] == '\\' && pos + 1 < hdr.size()) ++pos;
+                out.push_back(hdr[pos++]);
+            }
+            if (pos >= hdr.size()) return false;
+            ++pos; return true;
+        };
+        auto skip_val = [&]() {
+            skip_ws();
+            if (pos >= hdr.size()) return;
+            if (hdr[pos] == '{' || hdr[pos] == '[') {
+                char op = hdr[pos], cl = (op == '{') ? '}' : ']';
+                int depth = 1; ++pos;
+                while (pos < hdr.size() && depth > 0) {
+                    if (hdr[pos] == '"') {
+                        ++pos;
+                        while (pos < hdr.size() && hdr[pos] != '"') { if (hdr[pos] == '\\') ++pos; ++pos; }
+                    } else if (hdr[pos] == op) ++depth;
+                    else if (hdr[pos] == cl) --depth;
+                    ++pos;
+                }
+            } else if (hdr[pos] == '"') {
+                ++pos;
+                while (pos < hdr.size() && hdr[pos] != '"') { if (hdr[pos] == '\\') ++pos; ++pos; }
+                if (pos < hdr.size()) ++pos;
+            } else {
+                while (pos < hdr.size() && hdr[pos] != ',' && hdr[pos] != '}' && hdr[pos] != ']' &&
+                       hdr[pos] != ' ' && hdr[pos] != '\n' && hdr[pos] != '\r' && hdr[pos] != '\t') ++pos;
+            }
+        };
+        skip_ws();
+        if (pos >= hdr.size() || hdr[pos] != '{') return false;
+        ++pos;
+        while (pos < hdr.size()) {
+            skip_ws();
+            if (pos >= hdr.size() || hdr[pos] == '}') break;
+            std::string tname;
+            if (!read_str(tname)) break;
+            skip_ws();
+            if (pos >= hdr.size() || hdr[pos] != ':') break;
+            ++pos; skip_ws();
+            if (tname == "__metadata__" || pos >= hdr.size() || hdr[pos] != '{') {
+                skip_val();
+                continue;
+            }
+            int depth = 1;
+            size_t obj_start = ++pos;
+            while (pos < hdr.size() && depth > 0) {
+                if (hdr[pos] == '"') {
+                    ++pos;
+                    while (pos < hdr.size() && hdr[pos] != '"') { if (hdr[pos] == '\\') ++pos; ++pos; }
+                } else if (hdr[pos] == '{') ++depth;
+                else if (hdr[pos] == '}') --depth;
+                ++pos;
+            }
+            std::string sub = hdr.substr(obj_start, (pos - 1) - obj_start);
+            BeAudioTensor t;
+            size_t dp = sub.find("\"dtype\"");
+            if (dp != std::string::npos) {
+                size_t q1 = sub.find('"', dp + 7);
+                size_t q2 = (q1 != std::string::npos) ? sub.find('"', q1 + 1) : std::string::npos;
+                if (q1 != std::string::npos && q2 != std::string::npos) t.dtype = sub.substr(q1 + 1, q2 - q1 - 1);
+            }
+            size_t sp = sub.find("\"shape\"");
+            if (sp != std::string::npos) {
+                size_t b1 = sub.find('[', sp), b2 = sub.find(']', sp);
+                if (b1 != std::string::npos && b2 != std::string::npos && b2 > b1 + 1) {
+                    std::stringstream ss(sub.substr(b1 + 1, b2 - b1 - 1));
+                    std::string item;
+                    while (std::getline(ss, item, ',')) t.shape.push_back(strtoull(item.c_str(), nullptr, 10));
+                }
+            }
+            size_t op = sub.find("\"data_offsets\"");
+            if (op != std::string::npos) {
+                size_t b1 = sub.find('[', op), b2 = sub.find(']', op);
+                if (b1 != std::string::npos && b2 != std::string::npos) {
+                    std::string inner = sub.substr(b1 + 1, b2 - b1 - 1);
+                    size_t cm = inner.find(',');
+                    if (cm != std::string::npos) {
+                        uint64_t s0 = strtoull(inner.substr(0, cm).c_str(), nullptr, 10);
+                        uint64_t s1 = strtoull(inner.substr(cm + 1).c_str(), nullptr, 10);
+                        t.off = base + s0;
+                        t.len = s1 - s0;
+                    }
+                }
+            }
+            st->map[tname] = std::move(t);
+        }
+        if (st->map.empty()) return false;
         size_t idx = shards.size();
         for (const auto& kv : st->map) owner[kv.first] = idx;
         shards.push_back(std::move(st));
@@ -1630,15 +1736,129 @@ struct DecTensorStore {
 
     bool has(const std::string& name) const { return owner.count(name) > 0; }
 
+    bool resolve_mlx_quant(const std::string& name, size_t& wt_sh, size_t& sc_sh,
+                           bool& has_bi, size_t& bi_sh, std::string& sc_name, std::string& bi_name,
+                           uint64_t& rows, uint64_t& cols, uint64_t& packed_cols,
+                           uint64_t& n_groups, uint32_t& bits, uint32_t& gs) const
+    {
+        if (name.size() <= 7 || name.compare(name.size() - 7, 7, ".weight") != 0) return false;
+        auto it = owner.find(name);
+        if (it == owner.end()) return false;
+        const auto& wt = shards[it->second]->map.at(name);
+        if ((wt.dtype != "U32" && wt.dtype != "I32") || wt.shape.size() != 2) return false;
+        std::string pre = name.substr(0, name.size() - 7);
+        sc_name = pre + ".scales";
+        bi_name = pre + ".biases";
+        auto it_sc = owner.find(sc_name);
+        if (it_sc == owner.end()) return false;
+        const auto& sc = shards[it_sc->second]->map.at(sc_name);
+        if (sc.shape.size() != 2 || sc.shape[0] != wt.shape[0] || sc.shape[1] == 0) return false;
+
+        rows = wt.shape[0];
+        packed_cols = wt.shape[1];
+        n_groups = sc.shape[1];
+        uint64_t total_bits = packed_cols * 32ULL;
+
+        bits = 0; gs = 0;
+        if (quant_bits > 0 && quant_group_size > 0 &&
+            n_groups * (uint64_t)quant_group_size * (uint64_t)quant_bits == total_bits) {
+            bits = (uint32_t)quant_bits;
+            gs = (uint32_t)quant_group_size;
+        } else {
+            static const uint32_t kGs[] = { 64u, 32u, 128u };
+            static const uint32_t kBits[] = { 8u, 4u, 6u, 3u, 2u };
+            for (uint32_t g : kGs) {
+                for (uint32_t b : kBits) {
+                    if (n_groups * (uint64_t)g * (uint64_t)b == total_bits) {
+                        bits = b; gs = g; break;
+                    }
+                }
+                if (bits != 0u) break;
+            }
+        }
+        if (bits == 0u || gs == 0u) return false;
+        cols = n_groups * (uint64_t)gs;
+        wt_sh = it->second;
+        sc_sh = it_sc->second;
+        auto it_bi = owner.find(bi_name);
+        has_bi = (it_bi != owner.end());
+        bi_sh = has_bi ? it_bi->second : 0;
+        return true;
+    }
+
     bool read_f32(const std::string& name, std::vector<float>& out) const {
         auto it = owner.find(name);
         if (it == owner.end()) return false;
+        size_t wt_sh = 0, sc_sh = 0, bi_sh = 0;
+        bool has_bi = false;
+        std::string sc_name, bi_name;
+        uint64_t rows = 0, cols = 0, packed_cols = 0, n_groups = 0;
+        uint32_t bits = 0, gs = 0;
+        if (resolve_mlx_quant(name, wt_sh, sc_sh, has_bi, bi_sh, sc_name, bi_name,
+                              rows, cols, packed_cols, n_groups, bits, gs)) {
+            const auto& wt = shards[wt_sh]->map.at(name);
+            std::vector<uint32_t> qbuf((size_t)(rows * packed_cols));
+            fseek(shards[wt_sh]->f, (long)wt.off, SEEK_SET);
+            if (fread(qbuf.data(), 4, qbuf.size(), shards[wt_sh]->f) != qbuf.size()) return false;
+            std::vector<float> sc_v, bi_v;
+            if (!shards[sc_sh]->read_f32(sc_name, sc_v)) return false;
+            if (has_bi && !shards[bi_sh]->read_f32(bi_name, bi_v)) return false;
+
+            out.resize((size_t)(rows * cols));
+            const uint32_t mask = (1u << bits) - 1u;
+            for (uint64_t r = 0; r < rows; ++r) {
+                const uint32_t* qr = qbuf.data() + (size_t)(r * packed_cols);
+                const float* scr = sc_v.data() + (size_t)(r * n_groups);
+                const float* bir = has_bi ? (bi_v.data() + (size_t)(r * n_groups)) : nullptr;
+                float* dst = out.data() + (size_t)(r * cols);
+                if (bits == 8u) {
+                    const uint8_t* qb = (const uint8_t*)qr;
+                    for (uint64_t g = 0; g < n_groups; ++g) {
+                        float s = scr[g], b = bir ? bir[g] : 0.0f;
+                        uint64_t base = g * gs;
+                        for (uint32_t j = 0; j < gs; ++j) dst[base + j] = (float)qb[base + j] * s + b;
+                    }
+                } else if (bits == 4u) {
+                    const uint8_t* qb = (const uint8_t*)qr;
+                    for (uint64_t g = 0; g < n_groups; ++g) {
+                        float s = scr[g], b = bir ? bir[g] : 0.0f;
+                        uint64_t base = g * gs;
+                        for (uint32_t j = 0; j < gs; j += 2u) {
+                            uint8_t byte = qb[(base + j) >> 1u];
+                            dst[base + j]      = (float)(byte & 0x0Fu) * s + b;
+                            dst[base + j + 1u] = (float)(byte >> 4u) * s + b;
+                        }
+                    }
+                } else {
+                    for (uint64_t c = 0; c < cols; ++c) {
+                        uint64_t bp = c * (uint64_t)bits;
+                        uint64_t wi = bp >> 5u;
+                        uint32_t bo = (uint32_t)(bp & 31u);
+                        uint32_t qv = (bo + bits <= 32u)
+                            ? ((qr[wi] >> bo) & mask)
+                            : (((qr[wi] >> bo) | (qr[wi + 1u] << (32u - bo))) & mask);
+                        uint64_t g = c / (uint64_t)gs;
+                        dst[c] = (float)qv * scr[g] + (bir ? bir[g] : 0.0f);
+                    }
+                }
+            }
+            return true;
+        }
         return shards[it->second]->read_f32(name, out);
     }
 
     std::vector<uint64_t> shape(const std::string& name) const {
         auto it = owner.find(name);
         if (it == owner.end()) return {};
+        size_t wt_sh = 0, sc_sh = 0, bi_sh = 0;
+        bool has_bi = false;
+        std::string sc_name, bi_name;
+        uint64_t rows = 0, cols = 0, packed_cols = 0, n_groups = 0;
+        uint32_t bits = 0, gs = 0;
+        if (resolve_mlx_quant(name, wt_sh, sc_sh, has_bi, bi_sh, sc_name, bi_name,
+                              rows, cols, packed_cols, n_groups, bits, gs)) {
+            return { rows, cols };
+        }
         return shards[it->second]->map.at(name).shape;
     }
 };
@@ -2340,7 +2560,8 @@ struct EncLayer {
 
 static int run_decision_model(MtlDecCtx& ctx, const std::string& model_dir, const std::string& raw_mode,
                               const std::string& ids_spec, uint32_t batch_n, uint32_t seq_len, uint32_t iters,
-                              const std::string& attn_mode_cli, uint32_t prefix_len_cli, float max_unk_cli)
+                              const std::string& attn_mode_cli, uint32_t prefix_len_cli, float max_unk_cli,
+                              const std::string& dump_out_path)
 {
     auto t0 = std::chrono::steady_clock::now();
     std::string mode = (raw_mode == "token-classify") ? "token_classify" : raw_mode;
@@ -2348,6 +2569,7 @@ static int run_decision_model(MtlDecCtx& ctx, const std::string& model_dir, cons
     if (cfg.empty()) { fprintf(stderr, "Decision: cannot read %s/config.json\n", model_dir.c_str()); return 1; }
 
     /* Validate config.json quantization block cleanly before loading weights (vmlx-swift#776) */
+    int cfg_q_gs = 64, cfg_q_bits = 0;
     std::string qobj = j_obj_slice(cfg, "quantization");
     if (qobj.empty()) qobj = j_obj_slice(cfg, "quantization_config");
     if (!qobj.empty()) {
@@ -2359,6 +2581,8 @@ static int run_decision_model(MtlDecCtx& ctx, const std::string& model_dir, cons
             fprintf(stderr, "Decision config error: %s\n", qerr.c_str());
             return 2;
         }
+        cfg_q_gs = q_gs;
+        cfg_q_bits = q_bits;
     }
 
     DecisionConfig dcfg = load_decision_config(model_dir);
@@ -2385,6 +2609,8 @@ static int run_decision_model(MtlDecCtx& ctx, const std::string& model_dir, cons
                                mt == "llama" || mt == "nemotron" || mt == "nemotron_h" || mt == "mistral");
 
     DecTensorStore st;
+    st.quant_group_size = cfg_q_gs;
+    st.quant_bits = cfg_q_bits;
     if (!st.open_dir(model_dir)) { fprintf(stderr, "Decision: cannot open model safetensors in %s\n", model_dir.c_str()); return 1; }
     DecTensorStore ro_st;
     bool has_ro_file = ro_st.add_file(model_dir + "/readout.safetensors") ||
@@ -2762,6 +2988,10 @@ static int run_decision_model(MtlDecCtx& ctx, const std::string& model_dir, cons
     size_t n_check = (size_t)out_rows * out_cols;
     size_t fin = 0;
     for (size_t i = 0; i < n_check; ++i) if (std::isfinite(outp[i])) ++fin;
+    if (!dump_out_path.empty()) {
+        FILE* df = fopen(dump_out_path.c_str(), "wb");
+        if (df) { fwrite(outp, sizeof(float), n_check, df); fclose(df); }
+    }
 
     printf("METAL_DECISION arch=%s mode=%s attn=%u nax=%d q=%s B=%u S=%u D=%u L=%u wt=%.2fGB load=%.1fms lat=%.2fms thr=%.1f_seq/s tok_s=%.0f finite=%zu/%zu\n",
            mt.c_str(), mode.c_str(), attn_mode, ctx.has_nax ? 1 : 0, ctx.use_i8 ? "int8" : "f16",
@@ -3524,7 +3754,7 @@ static int run_selftest(MtlDecCtx& ctx) {
 
 int main(int argc, char** argv) {
     @autoreleasepool {
-        std::string model_dir, mode = "classify", quant = "f16", ids_spec, attn_mode = "auto", quant_mode;
+        std::string model_dir, mode = "classify", quant = "f16", ids_spec, attn_mode = "auto", quant_mode, dump_out;
         uint32_t batch = 1, seq_len = 128, iters = 10, prefix_len = 0;
         int cli_bits = -1, cli_gs = -1;
         float max_unk = -1.0f;
@@ -3536,7 +3766,7 @@ int main(int argc, char** argv) {
                        "Usage: %s [--selftest] --model <dir> [--mode classify|token_classify|rerank|embed|decision|box|packed|joint_schema]\n"
                        "          [--attn-mode auto|bidir|causal|prefix_bidir|prefix_bidir_full|packed] [--prefix-len N]\n"
                        "          [--max-unk-fraction F] [--quant f16|int8] [--quant-mode M --bits B --group-size G]\n"
-                       "          [--batch B] [--seq S] [--ids \"...\"]\n", argv[0]);
+                       "          [--batch B] [--seq S] [--ids \"...\"] [--dump-out <f32.bin>]\n", argv[0]);
                 return 0;
             }
             else if (a == "--selftest") selftest = true;
@@ -3553,6 +3783,7 @@ int main(int argc, char** argv) {
             else if (a == "--batch" && i + 1 < argc) batch = (uint32_t)atoi(argv[++i]);
             else if (a == "--seq" && i + 1 < argc) seq_len = (uint32_t)atoi(argv[++i]);
             else if (a == "--iters" && i + 1 < argc) iters = (uint32_t)atoi(argv[++i]);
+            else if (a == "--dump-out" && i + 1 < argc) dump_out = argv[++i];
         }
 
         /* Explicit CLI quantization validation (vmlx-swift#776) */
@@ -3571,6 +3802,6 @@ int main(int argc, char** argv) {
         if (!ctx.init(quant == "int8")) { fprintf(stderr, "Metal Decision init failed\n"); return 1; }
         if (selftest) return run_selftest(ctx);
         if (model_dir.empty()) { fprintf(stderr, "Missing --model <dir>\n"); return 2; }
-        return run_decision_model(ctx, model_dir, mode, ids_spec, batch, seq_len, iters, attn_mode, prefix_len, max_unk);
+        return run_decision_model(ctx, model_dir, mode, ids_spec, batch, seq_len, iters, attn_mode, prefix_len, max_unk, dump_out);
     }
 }
