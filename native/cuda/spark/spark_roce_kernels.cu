@@ -33,7 +33,11 @@ struct alignas(64) BeRoceGpuCtx {
     volatile uint32_t gpu_op;
     volatile uint32_t ring_slot[4];   /* explicit slab slot [0..3] for each ring entry (seq-1)&3 */
     volatile uint32_t ring_nbytes[4]; /* wire payload bytes for each ring entry (seq-1)&3 */
-    volatile uint32_t ring_op[4];     /* 0 = AllGather/Exchange, 1 = RS4 (TP=4 3-quarter Reduce-Scatter) */
+    volatile uint32_t ring_op[4];     /* 0 = AllGather/Exchange, 1 = RS4/RS3,
+                                       * 2 = Direct 1-Hop BiDir Same (CW+CCW, 0 relay),
+                                       * 3 = Direct 1-Hop Pair-Edge (0<->1, 2<->3),
+                                       * 4 = Direct 1-Hop Cross-Edge (1<->2, 3<->0),
+                                       * 5 = Direct 1-Hop BiDir Split-Half (lo CW, hi CCW) */
     uint32_t          pad_cl0[5];
 
     /* Cacheline 2: Host-Proxy -> GPU completion & fault status (isolated 64B cacheline!) */
@@ -58,6 +62,39 @@ namespace bloodengine::spark::roce {
 using namespace bloodengine::cuda_math;
 
 static constexpr uint32_t kRoceMaxSpinIters = 120000000u;
+
+/* Direct 1-hop zero-CPU-relay collective ring_op codes */
+static constexpr uint32_t kRoceOpDirectBidirSame  = 2u;
+static constexpr uint32_t kRoceOpDirectPairEdge   = 3u;
+static constexpr uint32_t kRoceOpDirectCrossEdge  = 4u;
+static constexpr uint32_t kRoceOpDirectBidirSplit = 5u;
+
+/* Global fail-closed fault latch mirrored on GPU timeout / peer loss */
+__device__ uint32_t g_roce_fault = 0u;
+
+__device__ __forceinline__ uint4 ld_peer_u4(const uint4* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    return __ldcg(ptr);
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint32_t ld_peer_u32(const uint32_t* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    return __ldcg(ptr);
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint16_t ld_peer_u16(const uint16_t* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    return __ldcg(ptr);
+#else
+    return *ptr;
+#endif
+}
 
 __device__ __forceinline__ void st_wt_u32(uint32_t* ptr, uint32_t v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -281,12 +318,16 @@ __device__ __forceinline__ uint32_t roce_signal_and_wait_thread0(
         }
         if ((spins & 63u) == 0u) {
             const uint32_t flt = ld_acq_sys_u32(&ctx->fault);
-            if (flt != 0u) return flt;
+            if (flt != 0u) {
+                atomicOr(&g_roce_fault, flt);
+                return flt;
+            }
         }
         if (++spins >= kRoceMaxSpinIters) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600
             atomicOr_system(const_cast<uint32_t*>(&ctx->fault), 1u);
 #endif
+            atomicOr(&g_roce_fault, 1u);
             __threadfence_system();
             return 1u;
         }
@@ -4178,7 +4219,519 @@ __global__ __launch_bounds__(256, 4) void k_spark_roce_allgather_bytes_zerosync(
     BE_PDL_TAIL();
 }
 
+/* =========================================================================================
+ * SWITCHLESS 4x RELAY-FREE BF16 ALLGATHER (3S WIRE = -25% vs 4S, ZERO CPU RELAY, 0-ULP)
+ *   Ring topology: 0 <-> 1 <-> 2 <-> 3 <-> 0 (direct cables ONLY to CW=(r+1)&3, CCW=(r+3)&3).
+ *   Round 1 (op=2, 1-hop bidir same): send X[r] (S bytes) CW & CCW -> recv X[CW], X[CCW] (2S).
+ *   Round 2 (op=5, 1-hop bidir split): forward ONLY X[CCW][0..lo) CW & X[CW][lo..S) CCW (1S)
+ *     -> each rank assembles X[OPP] = concat(from_CCW[0..lo), from_CW[lo..S)) with 0 redundant
+ *     4th copy! Total wire per rank = 3S (1.5S per port), strict single-exit PDL, __ldcg reads!
+ * ========================================================================================= */
+__global__ __launch_bounds__(256, 3) void k_spark_roce_allgather_bf16_relayfree_4(
+    BeRoceGpuCtx*        __restrict__ ctx,
+    const __nv_bfloat16* __restrict__ d_in_local,
+    __nv_bfloat16*       __restrict__ d_out_full,
+    size_t shard_elems)
+{
+    BE_PDL_ENTRY();
+    __shared__ RoceCtaCtx s0;
+    __shared__ RoceCtaCtx s1;
+
+    if (shard_elems > 0ULL) {
+        roce_cta_begin(ctx, s0);
+        const uint32_t rank     = s0.rank;
+        const uint32_t r_cw     = (rank + 1u) & 3u;
+        const uint32_t r_ccw    = (rank + 3u) & 3u;
+        const uint32_t r_opp    = (rank + 2u) & 3u;
+        const size_t   nbytes   = shard_elems * sizeof(uint16_t);
+        const size_t   lo_elems = shard_elems >> 1u;
+        const size_t   hi_elems = shard_elems - lo_elems;
+        const size_t   tid      = static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x;
+        const size_t   stride   = static_cast<size_t>(gridDim.x) * 256ULL;
+
+        const uint16_t* in16  = reinterpret_cast<const uint16_t*>(d_in_local);
+        uint16_t*       out16 = reinterpret_cast<uint16_t*>(d_out_full);
+        uint16_t*       self_dst = out16 + static_cast<size_t>(rank) * shard_elems;
+        const bool      do_self  = (self_dst != in16);
+
+        const bool vec8_full = ((shard_elems & 7ULL) == 0ULL) &&
+                               ((reinterpret_cast<uintptr_t>(in16) & 15ULL) == 0ULL) &&
+                               ((reinterpret_cast<uintptr_t>(out16) & 15ULL) == 0ULL);
+
+        /* Round 1 stage: local shard -> s0.d_send (and self-copy into d_out_full[rank]) */
+        if (vec8_full) {
+            const size_t n8 = shard_elems >> 3u;
+            const uint4* s4 = reinterpret_cast<const uint4*>(in16);
+            uint4* send4    = reinterpret_cast<uint4*>(s0.d_send);
+            uint4* sd4      = reinterpret_cast<uint4*>(self_dst);
+            for (size_t i = tid; i < n8; i += stride) {
+                const uint4 v = s4[i];
+                store_u4_nic_coherent(send4 + i, v);
+                if (do_self) sd4[i] = v;
+            }
+        } else {
+            uint16_t* send16 = reinterpret_cast<uint16_t*>(s0.d_send);
+            for (size_t e = tid; e < shard_elems; e += stride) {
+                const uint16_t v = in16[e];
+                st_wt_u16(send16 + e, v);
+                if (do_self) self_dst[e] = v;
+            }
+        }
+
+        __threadfence();
+        coop_barrier_and_roce_xchg(ctx, s0, gridDim.x, static_cast<uint32_t>(nbytes), kRoceOpDirectBidirSame);
+
+        if (s0.fault == 0u) {
+            roce_cta_begin(ctx, s1);
+
+            uint16_t* cw_dst  = out16 + static_cast<size_t>(r_cw)  * shard_elems;
+            uint16_t* ccw_dst = out16 + static_cast<size_t>(r_ccw) * shard_elems;
+
+            const bool vec8_half = vec8_full && ((lo_elems & 7ULL) == 0ULL) && ((hi_elems & 7ULL) == 0ULL);
+
+            /* Copy X[CW], X[CCW] to output AND stage half-split diagonal into s1.d_send:
+             *   s1.d_send[0 .. lo)       = X[CCW][0 .. lo)       (transmitted CW)
+             *   s1.d_send[lo .. shard)   = X[CW][lo .. shard)    (transmitted CCW) */
+            if (vec8_half) {
+                const size_t n8    = shard_elems >> 3u;
+                const size_t lo8   = lo_elems >> 3u;
+                const uint4* r_cw4  = reinterpret_cast<const uint4*>(s0.d_recv[0]);
+                const uint4* r_ccw4 = reinterpret_cast<const uint4*>(s0.d_recv[1]);
+                uint4*       d_cw4  = reinterpret_cast<uint4*>(cw_dst);
+                uint4*       d_ccw4 = reinterpret_cast<uint4*>(ccw_dst);
+                uint4*       send4  = reinterpret_cast<uint4*>(s1.d_send);
+                for (size_t i = tid; i < n8; i += stride) {
+                    const uint4 v_cw  = ld_peer_u4(r_cw4  + i);
+                    const uint4 v_ccw = ld_peer_u4(r_ccw4 + i);
+                    d_cw4[i]  = v_cw;
+                    d_ccw4[i] = v_ccw;
+                    if (i < lo8) {
+                        store_u4_nic_coherent(send4 + i, v_ccw);
+                    } else {
+                        store_u4_nic_coherent(send4 + i, v_cw);
+                    }
+                }
+            } else {
+                const uint16_t* r_cw16  = reinterpret_cast<const uint16_t*>(s0.d_recv[0]);
+                const uint16_t* r_ccw16 = reinterpret_cast<const uint16_t*>(s0.d_recv[1]);
+                uint16_t*       send16  = reinterpret_cast<uint16_t*>(s1.d_send);
+                for (size_t e = tid; e < shard_elems; e += stride) {
+                    const uint16_t v_cw  = ld_peer_u16(r_cw16  + e);
+                    const uint16_t v_ccw = ld_peer_u16(r_ccw16 + e);
+                    cw_dst[e]  = v_cw;
+                    ccw_dst[e] = v_ccw;
+                    if (e < lo_elems) {
+                        st_wt_u16(send16 + e, v_ccw);
+                    } else {
+                        st_wt_u16(send16 + e, v_cw);
+                    }
+                }
+            }
+
+            __threadfence();
+            coop_barrier_and_roce_xchg(ctx, s1, gridDim.x, static_cast<uint32_t>(nbytes), kRoceOpDirectBidirSplit);
+
+            if (s1.fault == 0u) {
+                /* Assemble opposite diagonal X[OPP] = concat(from_CCW[0..lo), from_CW[0..hi)) */
+                uint16_t* opp_dst = out16 + static_cast<size_t>(r_opp) * shard_elems;
+                if (vec8_half) {
+                    const size_t lo8    = lo_elems >> 3u;
+                    const size_t hi8    = hi_elems >> 3u;
+                    const uint4* opp_lo = reinterpret_cast<const uint4*>(s1.d_recv[1]); /* from CCW */
+                    const uint4* opp_hi = reinterpret_cast<const uint4*>(s1.d_recv[0]); /* from CW  */
+                    uint4*       d_opp4 = reinterpret_cast<uint4*>(opp_dst);
+                    for (size_t i = tid; i < lo8; i += stride) {
+                        d_opp4[i] = ld_peer_u4(opp_lo + i);
+                    }
+                    for (size_t i = tid; i < hi8; i += stride) {
+                        d_opp4[lo8 + i] = ld_peer_u4(opp_hi + i);
+                    }
+                } else {
+                    const uint16_t* opp_lo = reinterpret_cast<const uint16_t*>(s1.d_recv[1]);
+                    const uint16_t* opp_hi = reinterpret_cast<const uint16_t*>(s1.d_recv[0]);
+                    for (size_t e = tid; e < lo_elems; e += stride) {
+                        opp_dst[e] = ld_peer_u16(opp_lo + e);
+                    }
+                    for (size_t e = tid; e < hi_elems; e += stride) {
+                        opp_dst[lo_elems + e] = ld_peer_u16(opp_hi + e);
+                    }
+                }
+            }
+        }
+    }
+
+    __threadfence();
+    __syncthreads();
+    BE_PDL_TAIL();
+}
+
+/* =========================================================================================
+ * ORDER-INVARIANT PAIRED FP32 REDUCESCATTER (((r0+r1)+(r2+r3)), ZERO CPU RELAY, 0-ULP)
+ *   Round 1 (op=3, direct pair edges 0<->1 and 2<->3, 2S wire):
+ *     Each rank r exchanges {partner's own_shard, partner's cross_shard} and forms exact
+ *     canonical pair sums P01 = r0+r1 (ranks 0,1) and P23 = r2+r3 (ranks 2,3).
+ *   Round 2 (op=4, direct cross edges 0<->3 and 1<->2, 1S wire):
+ *     Exchanges cross pair sums across direct cables and computes exact __fadd_rn(P01, P23)
+ *     = ((r0+r1)+(r2+r3)) bit-identical (0-ULP) across all 4 ranks! Total wire = 3S optimal!
+ * ========================================================================================= */
+__global__ __launch_bounds__(256, 3) void k_spark_roce_reducescatter_fp32_paired_4(
+    BeRoceGpuCtx* __restrict__ ctx,
+    const float*  __restrict__ d_in_full,
+    float*        __restrict__ d_out_shard,
+    size_t shard_elems)
+{
+    BE_PDL_ENTRY();
+    __shared__ RoceCtaCtx s0;
+    __shared__ RoceCtaCtx s1;
+
+    if (shard_elems > 0ULL) {
+        roce_cta_begin(ctx, s0);
+        const uint32_t rank        = s0.rank;
+        const uint32_t own_shard   = rank;
+        const uint32_t cross_shard = rank ^ 3u; /* 0->3, 1->2, 2->1, 3->0 */
+        const uint32_t send_sh0    = rank ^ 1u; /* partner's own_shard */
+        const uint32_t send_sh1    = rank ^ 2u; /* partner's cross_shard */
+        const bool     is_even     = ((rank & 1u) == 0u);
+        const bool     is_lo_pair  = (rank < 2u);
+        const size_t   shard_bytes = shard_elems * sizeof(float);
+        const size_t   tid         = static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x;
+        const size_t   stride      = static_cast<size_t>(gridDim.x) * 256ULL;
+
+        const bool vec4_ok = ((shard_elems & 3ULL) == 0ULL) &&
+                             ((reinterpret_cast<uintptr_t>(d_in_full) & 15ULL) == 0ULL) &&
+                             ((reinterpret_cast<uintptr_t>(d_out_shard) & 15ULL) == 0ULL);
+
+        /* Round 1 stage: pack {send_sh0, send_sh1} into s0.d_send[0..2*shard_elems) */
+        const float* src_sh0 = d_in_full + static_cast<size_t>(send_sh0) * shard_elems;
+        const float* src_sh1 = d_in_full + static_cast<size_t>(send_sh1) * shard_elems;
+        if (vec4_ok) {
+            const size_t n4 = shard_elems >> 2u;
+            const uint4* s0_4  = reinterpret_cast<const uint4*>(src_sh0);
+            const uint4* s1_4  = reinterpret_cast<const uint4*>(src_sh1);
+            uint4*       dst4  = reinterpret_cast<uint4*>(s0.d_send);
+            for (size_t i = tid; i < n4; i += stride) {
+                store_u4_nic_coherent(dst4 + i,      s0_4[i]);
+                store_u4_nic_coherent(dst4 + n4 + i, s1_4[i]);
+            }
+        } else {
+            const uint32_t* s0_32 = reinterpret_cast<const uint32_t*>(src_sh0);
+            const uint32_t* s1_32 = reinterpret_cast<const uint32_t*>(src_sh1);
+            uint32_t*       dst32 = reinterpret_cast<uint32_t*>(s0.d_send);
+            for (size_t e = tid; e < shard_elems; e += stride) {
+                st_wt_u32(dst32 + e,               s0_32[e]);
+                st_wt_u32(dst32 + shard_elems + e, s1_32[e]);
+            }
+        }
+
+        __threadfence();
+        coop_barrier_and_roce_xchg(ctx, s0, gridDim.x, static_cast<uint32_t>(2ULL * shard_bytes), kRoceOpDirectPairEdge);
+
+        if (s0.fault == 0u) {
+            roce_cta_begin(ctx, s1);
+
+            const void*  r1_buf    = is_even ? s0.d_recv[0] : s0.d_recv[1];
+            const float* loc_own_p = d_in_full + static_cast<size_t>(own_shard)   * shard_elems;
+            const float* loc_crs_p = d_in_full + static_cast<size_t>(cross_shard) * shard_elems;
+
+            /* Exact canonical pair sums: P01 = r0+r1, P23 = r2+r3 */
+            if (vec4_ok) {
+                const size_t  n4     = shard_elems >> 2u;
+                const uint4*  r1_4   = reinterpret_cast<const uint4*>(r1_buf);
+                const float4* own_4  = reinterpret_cast<const float4*>(loc_own_p);
+                const float4* crs_4  = reinterpret_cast<const float4*>(loc_crs_p);
+                float4*       out_4  = reinterpret_cast<float4*>(d_out_shard);
+                uint4*        send4  = reinterpret_cast<uint4*>(s1.d_send);
+                for (size_t i = tid; i < n4; i += stride) {
+                    const uint4  ro = ld_peer_u4(r1_4 + i);
+                    const uint4  rc = ld_peer_u4(r1_4 + n4 + i);
+                    const float4 lo = own_4[i];
+                    const float4 lc = crs_4[i];
+                    const float  ro0 = __uint_as_float(ro.x), ro1 = __uint_as_float(ro.y);
+                    const float  ro2 = __uint_as_float(ro.z), ro3 = __uint_as_float(ro.w);
+                    const float  rc0 = __uint_as_float(rc.x), rc1 = __uint_as_float(rc.y);
+                    const float  rc2 = __uint_as_float(rc.z), rc3 = __uint_as_float(rc.w);
+
+                    const float4 po = is_even
+                        ? make_float4(__fadd_rn(lo.x, ro0), __fadd_rn(lo.y, ro1), __fadd_rn(lo.z, ro2), __fadd_rn(lo.w, ro3))
+                        : make_float4(__fadd_rn(ro0, lo.x), __fadd_rn(ro1, lo.y), __fadd_rn(ro2, lo.z), __fadd_rn(ro3, lo.w));
+                    const float4 pc = is_even
+                        ? make_float4(__fadd_rn(lc.x, rc0), __fadd_rn(lc.y, rc1), __fadd_rn(lc.z, rc2), __fadd_rn(lc.w, rc3))
+                        : make_float4(__fadd_rn(rc0, lc.x), __fadd_rn(rc1, lc.y), __fadd_rn(rc2, lc.z), __fadd_rn(rc3, lc.w));
+
+                    out_4[i] = po;
+                    store_u4_nic_coherent(send4 + i, make_uint4(
+                        __float_as_uint(pc.x), __float_as_uint(pc.y),
+                        __float_as_uint(pc.z), __float_as_uint(pc.w)));
+                }
+            } else {
+                const uint32_t* r1_32  = reinterpret_cast<const uint32_t*>(r1_buf);
+                uint32_t*       send32 = reinterpret_cast<uint32_t*>(s1.d_send);
+                for (size_t e = tid; e < shard_elems; e += stride) {
+                    const float ro = __uint_as_float(ld_peer_u32(r1_32 + e));
+                    const float rc = __uint_as_float(ld_peer_u32(r1_32 + shard_elems + e));
+                    const float lo = loc_own_p[e];
+                    const float lc = loc_crs_p[e];
+                    const float po = is_even ? __fadd_rn(lo, ro) : __fadd_rn(ro, lo);
+                    const float pc = is_even ? __fadd_rn(lc, rc) : __fadd_rn(rc, lc);
+                    d_out_shard[e] = po;
+                    st_wt_u32(send32 + e, __float_as_uint(pc));
+                }
+            }
+
+            __threadfence();
+            coop_barrier_and_roce_xchg(ctx, s1, gridDim.x, static_cast<uint32_t>(shard_bytes), kRoceOpDirectCrossEdge);
+
+            if (s1.fault == 0u) {
+                /* Final canonical sum: __fadd_rn(P01, P23) == ((r0+r1)+(r2+r3)) */
+                const void* r2_buf = is_even ? s1.d_recv[1] : s1.d_recv[0];
+                if (vec4_ok) {
+                    const size_t n4   = shard_elems >> 2u;
+                    const uint4* r2_4 = reinterpret_cast<const uint4*>(r2_buf);
+                    float4*      o4   = reinterpret_cast<float4*>(d_out_shard);
+                    for (size_t i = tid; i < n4; i += stride) {
+                        const float4 keep = o4[i];
+                        const uint4  pu   = ld_peer_u4(r2_4 + i);
+                        const float  p0 = __uint_as_float(pu.x), p1 = __uint_as_float(pu.y);
+                        const float  p2 = __uint_as_float(pu.z), p3 = __uint_as_float(pu.w);
+                        o4[i] = is_lo_pair
+                            ? make_float4(__fadd_rn(keep.x, p0), __fadd_rn(keep.y, p1), __fadd_rn(keep.z, p2), __fadd_rn(keep.w, p3))
+                            : make_float4(__fadd_rn(p0, keep.x), __fadd_rn(p1, keep.y), __fadd_rn(p2, keep.z), __fadd_rn(p3, keep.w));
+                    }
+                } else {
+                    const uint32_t* r2_32 = reinterpret_cast<const uint32_t*>(r2_buf);
+                    for (size_t e = tid; e < shard_elems; e += stride) {
+                        const float keep = d_out_shard[e];
+                        const float peer = __uint_as_float(ld_peer_u32(r2_32 + e));
+                        d_out_shard[e] = is_lo_pair ? __fadd_rn(keep, peer) : __fadd_rn(peer, keep);
+                    }
+                }
+            }
+        }
+    }
+
+    __threadfence();
+    __syncthreads();
+    BE_PDL_TAIL();
+}
+
+/* =========================================================================================
+ * 3x SWITCHLESS TRIANGLE RING (0 <-> 1 <-> 2 <-> 0): 1-HOP FULL-DUPLEX, ZERO RELAY!
+ *   - `k_spark_roce_allgather_bf16_triangle_3` : 1 round, 2S wire, 1-hop latency, 0-ULP
+ *   - `k_spark_roce_allreduce_bf16_triangle_3` : 1 round, 2S wire, canonical (r0+r1)+r2 0-ULP
+ * ========================================================================================= */
+__global__ __launch_bounds__(256, 3) void k_spark_roce_allgather_bf16_triangle_3(
+    BeRoceGpuCtx*        __restrict__ ctx,
+    const __nv_bfloat16* __restrict__ d_in_local,
+    __nv_bfloat16*       __restrict__ d_out_full,
+    size_t shard_elems)
+{
+    BE_PDL_ENTRY();
+    __shared__ RoceCtaCtx s0;
+
+    if (shard_elems > 0ULL) {
+        roce_cta_begin(ctx, s0);
+        const uint32_t rank   = s0.rank;
+        const uint32_t r_cw   = (rank + 1u) % 3u;
+        const uint32_t r_ccw  = (rank + 2u) % 3u;
+        const size_t   nbytes = shard_elems * sizeof(uint16_t);
+        const size_t   tid    = static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x;
+        const size_t   stride = static_cast<size_t>(gridDim.x) * 256ULL;
+
+        const uint16_t* in16     = reinterpret_cast<const uint16_t*>(d_in_local);
+        uint16_t*       out16    = reinterpret_cast<uint16_t*>(d_out_full);
+        uint16_t*       self_dst = out16 + static_cast<size_t>(rank) * shard_elems;
+        const bool      do_self  = (self_dst != in16);
+
+        const bool vec8_ok = ((shard_elems & 7ULL) == 0ULL) &&
+                             ((reinterpret_cast<uintptr_t>(in16) & 15ULL) == 0ULL) &&
+                             ((reinterpret_cast<uintptr_t>(out16) & 15ULL) == 0ULL);
+
+        if (vec8_ok) {
+            const size_t n8 = shard_elems >> 3u;
+            const uint4* s4 = reinterpret_cast<const uint4*>(in16);
+            uint4* send4    = reinterpret_cast<uint4*>(s0.d_send);
+            uint4* sd4      = reinterpret_cast<uint4*>(self_dst);
+            for (size_t i = tid; i < n8; i += stride) {
+                const uint4 v = s4[i];
+                store_u4_nic_coherent(send4 + i, v);
+                if (do_self) sd4[i] = v;
+            }
+        } else {
+            uint16_t* send16 = reinterpret_cast<uint16_t*>(s0.d_send);
+            for (size_t e = tid; e < shard_elems; e += stride) {
+                const uint16_t v = in16[e];
+                st_wt_u16(send16 + e, v);
+                if (do_self) self_dst[e] = v;
+            }
+        }
+
+        __threadfence();
+        coop_barrier_and_roce_xchg(ctx, s0, gridDim.x, static_cast<uint32_t>(nbytes), kRoceOpDirectBidirSame);
+
+        if (s0.fault == 0u) {
+            uint16_t* cw_dst  = out16 + static_cast<size_t>(r_cw)  * shard_elems;
+            uint16_t* ccw_dst = out16 + static_cast<size_t>(r_ccw) * shard_elems;
+            if (vec8_ok) {
+                const size_t n8     = shard_elems >> 3u;
+                const uint4* r_cw4  = reinterpret_cast<const uint4*>(s0.d_recv[0]);
+                const uint4* r_ccw4 = reinterpret_cast<const uint4*>(s0.d_recv[1]);
+                uint4*       d_cw4  = reinterpret_cast<uint4*>(cw_dst);
+                uint4*       d_ccw4 = reinterpret_cast<uint4*>(ccw_dst);
+                for (size_t i = tid; i < n8; i += stride) {
+                    d_cw4[i]  = ld_peer_u4(r_cw4  + i);
+                    d_ccw4[i] = ld_peer_u4(r_ccw4 + i);
+                }
+            } else {
+                const uint16_t* r_cw16  = reinterpret_cast<const uint16_t*>(s0.d_recv[0]);
+                const uint16_t* r_ccw16 = reinterpret_cast<const uint16_t*>(s0.d_recv[1]);
+                for (size_t e = tid; e < shard_elems; e += stride) {
+                    cw_dst[e]  = ld_peer_u16(r_cw16  + e);
+                    ccw_dst[e] = ld_peer_u16(r_ccw16 + e);
+                }
+            }
+        }
+    }
+
+    __threadfence();
+    __syncthreads();
+    BE_PDL_TAIL();
+}
+
+__global__ __launch_bounds__(256, 3) void k_spark_roce_allreduce_bf16_triangle_3(
+    BeRoceGpuCtx*  __restrict__ ctx,
+    __nv_bfloat16* __restrict__ d_buf,
+    size_t elems)
+{
+    BE_PDL_ENTRY();
+    __shared__ RoceCtaCtx s0;
+
+    if (elems > 0ULL) {
+        roce_cta_begin(ctx, s0);
+        const uint32_t rank   = s0.rank;
+        const size_t   nbytes = elems * sizeof(uint16_t);
+        const size_t   tid    = static_cast<size_t>(blockIdx.x) * 256ULL + threadIdx.x;
+        const size_t   stride = static_cast<size_t>(gridDim.x) * 256ULL;
+
+        const bool aligned16 = ((reinterpret_cast<uintptr_t>(d_buf) & 15ULL) == 0ULL);
+        const size_t n_u4    = aligned16 ? (elems >> 3u) : 0ULL;
+
+        if (aligned16) {
+            const uint4* src4 = reinterpret_cast<const uint4*>(d_buf);
+            uint4*       dst4 = reinterpret_cast<uint4*>(s0.d_send);
+            for (size_t i = tid; i < n_u4; i += stride) {
+                store_u4_nic_coherent(dst4 + i, src4[i]);
+            }
+            const uint16_t* src16 = reinterpret_cast<const uint16_t*>(d_buf);
+            uint16_t*       dst16 = reinterpret_cast<uint16_t*>(s0.d_send);
+            for (size_t e = (n_u4 << 3u) + tid; e < elems; e += stride) {
+                st_wt_u16(dst16 + e, src16[e]);
+            }
+        } else {
+            const uint16_t* src16 = reinterpret_cast<const uint16_t*>(d_buf);
+            uint16_t*       dst16 = reinterpret_cast<uint16_t*>(s0.d_send);
+            for (size_t e = tid; e < elems; e += stride) {
+                st_wt_u16(dst16 + e, src16[e]);
+            }
+        }
+
+        __threadfence();
+        coop_barrier_and_roce_xchg(ctx, s0, gridDim.x, static_cast<uint32_t>(nbytes), kRoceOpDirectBidirSame);
+
+        if (s0.fault == 0u) {
+            if (aligned16) {
+                uint4*       b4   = reinterpret_cast<uint4*>(d_buf);
+                const uint4* cw4  = reinterpret_cast<const uint4*>(s0.d_recv[0]);
+                const uint4* ccw4 = reinterpret_cast<const uint4*>(s0.d_recv[1]);
+                for (size_t i = tid; i < n_u4; i += stride) {
+                    const uint4 loc = b4[i];
+                    const uint4 cw  = ld_peer_u4(cw4  + i);
+                    const uint4 ccw = ld_peer_u4(ccw4 + i);
+                    uint4 r0, r1, r2;
+                    if (rank == 0u)      { r0 = loc; r1 = cw;  r2 = ccw; }
+                    else if (rank == 1u) { r0 = ccw; r1 = loc; r2 = cw;  }
+                    else                 { r0 = cw;  r1 = ccw; r2 = loc; }
+                    float f0[8], f1[8], f2[8], out[8];
+                    unpack_bf16x8_u4(r0, f0);
+                    unpack_bf16x8_u4(r1, f1);
+                    unpack_bf16x8_u4(r2, f2);
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        out[k] = __fadd_rn(__fadd_rn(f0[k], f1[k]), f2[k]);
+                    }
+                    b4[i] = pack_bf16x8_u4(out);
+                }
+            }
+
+            const size_t    tail0 = aligned16 ? (n_u4 << 3u) : 0ULL;
+            uint16_t*       b16   = reinterpret_cast<uint16_t*>(d_buf);
+            const uint16_t* cw16  = reinterpret_cast<const uint16_t*>(s0.d_recv[0]);
+            const uint16_t* ccw16 = reinterpret_cast<const uint16_t*>(s0.d_recv[1]);
+            for (size_t e = tail0 + tid; e < elems; e += stride) {
+                const float loc = __uint_as_float(static_cast<uint32_t>(b16[e]) << 16);
+                const float cw  = __uint_as_float(static_cast<uint32_t>(ld_peer_u16(cw16  + e)) << 16);
+                const float ccw = __uint_as_float(static_cast<uint32_t>(ld_peer_u16(ccw16 + e)) << 16);
+                const float r0  = (rank == 0u) ? loc : ((rank == 1u) ? ccw : cw);
+                const float r1  = (rank == 0u) ? cw  : ((rank == 1u) ? loc : ccw);
+                const float r2  = (rank == 0u) ? ccw : ((rank == 1u) ? cw  : loc);
+                b16[e] = f32_to_bf16_bits_rn(__fadd_rn(__fadd_rn(r0, r1), r2));
+            }
+        }
+    }
+
+    __threadfence();
+    __syncthreads();
+    BE_PDL_TAIL();
+}
+
 extern "C" {
+
+void be_roce_launch_allgather_bf16_relayfree_4(
+    BeRoceGpuCtx* ctx, const void* d_in_local, void* d_out_full, size_t shard_elems, cudaStream_t stream)
+{
+    if (!ctx || !d_in_local || !d_out_full || shard_elems == 0ULL) return;
+    const size_t   n_u4 = (shard_elems + 7ULL) >> 3u;
+    const uint32_t want = (shard_elems * 2ULL <= 16384ULL) ? 1u : static_cast<uint32_t>((n_u4 + 255ULL) >> 8u);
+    const uint32_t grid = safe_coop_grid_for(k_spark_roce_allgather_bf16_relayfree_4, want);
+    be_launch_pdl(stream, dim3(grid), dim3(256), 0, true,
+        k_spark_roce_allgather_bf16_relayfree_4, ctx,
+        reinterpret_cast<const __nv_bfloat16*>(d_in_local),
+        reinterpret_cast<__nv_bfloat16*>(d_out_full), shard_elems);
+}
+
+void be_roce_launch_reducescatter_fp32_paired_4(
+    BeRoceGpuCtx* ctx, const float* d_in_full, float* d_out_shard, size_t shard_elems, cudaStream_t stream)
+{
+    if (!ctx || !d_in_full || !d_out_shard || shard_elems == 0ULL) return;
+    const size_t   n_u4 = (shard_elems + 3ULL) >> 2u;
+    const uint32_t want = (shard_elems * 4ULL <= 16384ULL) ? 1u : static_cast<uint32_t>((n_u4 + 255ULL) >> 8u);
+    const uint32_t grid = safe_coop_grid_for(k_spark_roce_reducescatter_fp32_paired_4, want);
+    be_launch_pdl(stream, dim3(grid), dim3(256), 0, true,
+        k_spark_roce_reducescatter_fp32_paired_4, ctx, d_in_full, d_out_shard, shard_elems);
+}
+
+void be_roce_launch_allreduce_bf16_triangle_3(
+    BeRoceGpuCtx* ctx, void* d_buf, size_t elems, cudaStream_t stream)
+{
+    if (!ctx || !d_buf || elems == 0ULL) return;
+    const size_t   n_u4 = (elems + 7ULL) >> 3u;
+    const uint32_t want = (elems * 2ULL <= 16384ULL) ? 1u : static_cast<uint32_t>((n_u4 + 255ULL) >> 8u);
+    const uint32_t grid = safe_coop_grid_for(k_spark_roce_allreduce_bf16_triangle_3, want);
+    be_launch_pdl(stream, dim3(grid), dim3(256), 0, true,
+        k_spark_roce_allreduce_bf16_triangle_3, ctx, reinterpret_cast<__nv_bfloat16*>(d_buf), elems);
+}
+
+void be_roce_launch_allgather_bf16_triangle_3(
+    BeRoceGpuCtx* ctx, const void* d_in_local, void* d_out_full, size_t shard_elems, cudaStream_t stream)
+{
+    if (!ctx || !d_in_local || !d_out_full || shard_elems == 0ULL) return;
+    const size_t   n_u4 = (shard_elems + 7ULL) >> 3u;
+    const uint32_t want = (shard_elems * 2ULL <= 16384ULL) ? 1u : static_cast<uint32_t>((n_u4 + 255ULL) >> 8u);
+    const uint32_t grid = safe_coop_grid_for(k_spark_roce_allgather_bf16_triangle_3, want);
+    be_launch_pdl(stream, dim3(grid), dim3(256), 0, true,
+        k_spark_roce_allgather_bf16_triangle_3, ctx,
+        reinterpret_cast<const __nv_bfloat16*>(d_in_local),
+        reinterpret_cast<__nv_bfloat16*>(d_out_full), shard_elems);
+}
 
 void be_roce_launch_reduce_mxfp8_ws3(
     const void* local_bf16,

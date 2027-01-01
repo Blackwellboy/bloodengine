@@ -65,7 +65,11 @@ struct alignas(64) BeRoceGpuCtx {
     volatile uint32_t gpu_op;
     volatile uint32_t ring_slot[4];   /* explicit slab slot [0..3] for each ring entry (seq-1)&3 */
     volatile uint32_t ring_nbytes[4]; /* wire payload bytes for each ring entry (seq-1)&3 */
-    volatile uint32_t ring_op[4];     /* 0 = AllGather/Exchange, 1 = RS4 (TP=4 3-quarter Reduce-Scatter) */
+    volatile uint32_t ring_op[4];     /* 0 = AllGather/Exchange, 1 = RS4/RS3,
+                                       * 2 = Direct 1-Hop BiDir Same (CW+CCW, 0 relay),
+                                       * 3 = Direct 1-Hop Pair-Edge (0<->1, 2<->3),
+                                       * 4 = Direct 1-Hop Cross-Edge (1<->2, 3<->0),
+                                       * 5 = Direct 1-Hop BiDir Split-Half (lo CW, hi CCW) */
     uint32_t          pad_cl0[5];
 
     /* Cacheline 2: Host-Proxy -> GPU completion & fault status (isolated 64B cacheline!) */
@@ -153,6 +157,14 @@ void be_roce_launch_bcast_bytes_zerosync(
 void be_roce_launch_allgather_bytes_zerosync(
     BeRoceGpuCtx* ctx, const void* d_in_local, void* d_out_full,
     uint32_t chunk_bytes, uint64_t dst_off, uint64_t rank_stride, cudaStream_t stream);
+void be_roce_launch_allgather_bf16_relayfree_4(
+    BeRoceGpuCtx* ctx, const void* d_in_local, void* d_out_full, size_t shard_elems, cudaStream_t stream);
+void be_roce_launch_reducescatter_fp32_paired_4(
+    BeRoceGpuCtx* ctx, const float* d_in_full, float* d_out_shard, size_t shard_elems, cudaStream_t stream);
+void be_roce_launch_allreduce_bf16_triangle_3(
+    BeRoceGpuCtx* ctx, void* d_buf, size_t elems, cudaStream_t stream);
+void be_roce_launch_allgather_bf16_triangle_3(
+    BeRoceGpuCtx* ctx, const void* d_in_local, void* d_out_full, size_t shard_elems, cudaStream_t stream);
 }
 
 #if defined(BE_HAS_IBVERBS)
@@ -1921,6 +1933,102 @@ struct be_roce_comm {
         return true;
     }
 
+    /* Zero-CPU-Relay Direct 1-Hop Switchless Primitives (op in {2, 3, 4, 5}):
+     *   op == 2: Direct 1-Hop BiDir Same-Buffer (CW + CCW simultaneously; WS=3 triangle or WS=4 R1)
+     *   op == 3: Direct 1-Hop Pair-Edge (0<->1 and 2<->3 on WS=4)
+     *   op == 4: Direct 1-Hop Cross-Edge (0<->3 and 1<->2 on WS=4)
+     *   op == 5: Direct 1-Hop BiDir Split-Half (lo_bytes CW, hi_bytes CCW on WS=4 R2 -> 3S total!) */
+    bool execute_direct_1hop_step(int slot, size_t nbytes, uint64_t seq, uint32_t op) {
+        if (nbytes == 0ULL || nbytes > buf_bytes) return false;
+        slot_ever_used[slot] = true;
+        const bool is_wrap_slot = (slot == (kRingSlots - 1));
+        const bool force_sig = is_wrap_slot || (slot == 1 && nbytes >= 131072ULL);
+        const uint64_t tag = kRoceTrailerMagic | seq;
+        const auto t0 = std::chrono::steady_clock::now();
+        const int64_t timeout_ms = roce_collective_timeout_ms();
+
+        auto check_timeout = [&](uint64_t& spins) -> bool {
+            if (stop_proxy.load(std::memory_order_relaxed)) return false;
+            cpu_relax();
+            if ((++spins & 63ULL) == 0ULL) {
+                for (uint32_t r = 0; r < num_cw_rails;  ++r) if (!cw_rails[r].poll_send_cq()) return false;
+                for (uint32_t r = 0; r < num_ccw_rails; ++r) if (!ccw_rails[r].poll_send_cq()) return false;
+                if ((spins & 65535ULL) == 0ULL &&
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0).count() >= timeout_ms) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        auto finish_step = [&]() -> bool {
+            if (force_sig && !drain_all_sends()) return false;
+            dma_fence();
+            return true;
+        };
+
+        if (op == 2u) {
+            /* Direct 1-hop full-duplex neighbor exchange (requires both CW and CCW direct links) */
+            if (num_cw_rails == 0u || num_ccw_rails == 0u) return false;
+            const uint32_t cw_used  = active_rails_for_len(num_cw_rails,  nbytes);
+            const uint32_t ccw_used = active_rails_for_len(num_ccw_rails, nbytes);
+            if (!post_striped_2wr_off_n(cw_rails,  cw_used,  SrcSlab::Send, slot, 0ULL, 1, 0ULL, nbytes, buf_bytes, 0u, tag, force_sig)) return false;
+            if (!post_striped_2wr_off_n(ccw_rails, ccw_used, SrcSlab::Send, slot, 0ULL, 0, 0ULL, nbytes, buf_bytes, 0u, tag, force_sig)) return false;
+            bool got_cw = false, got_ccw = false;
+            uint64_t spins = 0;
+            while (!got_cw || !got_ccw) {
+                if (!got_cw  && trailers_ready_nonblocking(h_recv[slot][0], buf_bytes, 0u, cw_used,  tag)) got_cw  = true;
+                if (!got_ccw && trailers_ready_nonblocking(h_recv[slot][1], buf_bytes, 0u, ccw_used, tag)) got_ccw = true;
+                if (!got_cw || !got_ccw) { if (!check_timeout(spins)) return false; }
+            }
+            return finish_step();
+        }
+
+        if (op == 5u) {
+            /* Switchless 4-ring Round 2 half-split: [0..lo) -> CW, [lo..nbytes) -> CCW */
+            if (world_size != 4u || num_cw_rails == 0u || num_ccw_rails == 0u) return false;
+            const size_t   lo_bytes = (nbytes >> 1u) & ~1ULL;
+            const size_t   hi_bytes = nbytes - lo_bytes;
+            const uint32_t u_tx_cw  = active_rails_for_len(num_cw_rails,  lo_bytes);
+            const uint32_t u_tx_ccw = active_rails_for_len(num_ccw_rails, hi_bytes);
+            const uint32_t u_rx_ccw = active_rails_for_len(num_ccw_rails, lo_bytes);
+            const uint32_t u_rx_cw  = active_rails_for_len(num_cw_rails,  hi_bytes);
+            if (!post_striped_2wr_off_n(cw_rails,  u_tx_cw,  SrcSlab::Send, slot, 0ULL,     1, 0ULL, lo_bytes, buf_bytes, 0u, tag, force_sig)) return false;
+            if (!post_striped_2wr_off_n(ccw_rails, u_tx_ccw, SrcSlab::Send, slot, lo_bytes, 0, 0ULL, hi_bytes, buf_bytes, 0u, tag, force_sig)) return false;
+            bool got_cw = false, got_ccw = false;
+            uint64_t spins = 0;
+            while (!got_cw || !got_ccw) {
+                if (!got_ccw && trailers_ready_nonblocking(h_recv[slot][1], buf_bytes, 0u, u_rx_ccw, tag)) got_ccw = true;
+                if (!got_cw  && trailers_ready_nonblocking(h_recv[slot][0], buf_bytes, 0u, u_rx_cw,  tag)) got_cw  = true;
+                if (!got_cw || !got_ccw) { if (!check_timeout(spins)) return false; }
+            }
+            return finish_step();
+        }
+
+        if (op == 3u || op == 4u) {
+            /* Pair-edge (op=3: 0<->1, 2<->3) or Cross-edge (op=4: 0<->3, 1<->2) on WS=4 */
+            if (world_size != 4u || num_cw_rails == 0u || num_ccw_rails == 0u) return false;
+            const bool is_even = ((rank & 1u) == 0u);
+            const bool use_cw  = (op == 3u) ? is_even : !is_even;
+            Rail*          tx_rails = use_cw ? cw_rails      : ccw_rails;
+            const uint32_t tx_n     = use_cw ? num_cw_rails  : num_ccw_rails;
+            const int      dst_peer = use_cw ? 1             : 0;
+            const int      rx_slot  = use_cw ? 0             : 1;
+            const uint32_t used     = active_rails_for_len(tx_n, nbytes);
+            if (!post_striped_2wr_off_n(tx_rails, used, SrcSlab::Send, slot, 0ULL, dst_peer, 0ULL, nbytes, buf_bytes, 0u, tag, force_sig)) {
+                return false;
+            }
+            uint64_t spins = 0;
+            while (!trailers_ready_nonblocking(h_recv[slot][rx_slot], buf_bytes, 0u, used, tag)) {
+                if (!check_timeout(spins)) return false;
+            }
+            return finish_step();
+        }
+
+        return false;
+    }
+
     void proxy_loop() {
         pin_proxy_to_pcore();
         uint64_t cur_seq = 0ULL;
@@ -1937,6 +2045,7 @@ struct be_roce_comm {
                 bool ok = false;
                 if (op == 1u && world_size == 4u)      ok = execute_rs4_step(slot, nbytes, next_seq);
                 else if (op == 1u && world_size == 3u) ok = execute_rs3_step(slot, nbytes, next_seq);
+                else if (op >= 2u && op <= 5u)         ok = execute_direct_1hop_step(slot, nbytes, next_seq, op);
                 else                                   ok = execute_ring_step(slot, nbytes, next_seq);
                 if (!ok) {
                     if (__atomic_load_n(const_cast<const uint32_t*>(&h_ctx->fault), __ATOMIC_ACQUIRE) == 0u) {
@@ -3179,6 +3288,91 @@ extern "C" int32_t be_roce_allgather_fp8(
     return BE_OK;
 }
 
+extern "C" int32_t be_roce_allgather_bf16_relayfree_4(
+    be_roce_comm_t *c,
+    const void     *d_in_local_bf16,
+    void           *d_out_full_bf16,
+    size_t          shard_elems,
+    void           *cuda_stream)
+{
+    if (!c || !d_in_local_bf16 || !d_out_full_bf16 || c->world_size != 4u) return BE_ERR_INVALID_ARG;
+    if (shard_elems == 0ULL) return BE_OK;
+    if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
+        return BE_ERR_COMM_FAILED;
+    }
+    const size_t shard_bytes = shard_elems * sizeof(uint16_t);
+    if (shard_bytes > c->buf_bytes) return BE_ERR_INVALID_ARG;
+    be_roce_launch_allgather_bf16_relayfree_4(
+        c->d_ctx, d_in_local_bf16, d_out_full_bf16, shard_elems, static_cast<cudaStream_t>(cuda_stream));
+    return BE_OK;
+}
+
+extern "C" int32_t be_roce_reducescatter_fp32_paired_4(
+    be_roce_comm_t *c,
+    const float    *d_in_full_f32,
+    float          *d_out_shard_f32,
+    size_t          shard_elems,
+    void           *cuda_stream)
+{
+    if (!c || !d_in_full_f32 || !d_out_shard_f32 || c->world_size != 4u) return BE_ERR_INVALID_ARG;
+    if (shard_elems == 0ULL) return BE_OK;
+    if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
+        return BE_ERR_COMM_FAILED;
+    }
+    if (2ULL * shard_elems * sizeof(float) > c->buf_bytes) return BE_ERR_INVALID_ARG;
+    be_roce_launch_reducescatter_fp32_paired_4(
+        c->d_ctx, d_in_full_f32, d_out_shard_f32, shard_elems, static_cast<cudaStream_t>(cuda_stream));
+    return BE_OK;
+}
+
+extern "C" int32_t be_roce_allreduce_bf16_triangle_3(
+    be_roce_comm_t *c,
+    void           *d_buf_bf16,
+    size_t          elems,
+    void           *cuda_stream)
+{
+    if (!c || !d_buf_bf16 || c->world_size != 3u) return BE_ERR_INVALID_ARG;
+    if (elems == 0ULL) return BE_OK;
+    if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
+        return BE_ERR_COMM_FAILED;
+    }
+    if (c->tp3_topo != Tp3Topology::Ring) {
+        return be_roce_allreduce_bf16(c, d_buf_bf16, elems, cuda_stream);
+    }
+    const size_t max_elems = (c->buf_bytes / sizeof(uint16_t)) & ~7ULL;
+    if (max_elems == 0ULL) return BE_ERR_INVALID_ARG;
+    uint16_t* p = static_cast<uint16_t*>(d_buf_bf16);
+    size_t off = 0ULL;
+    while (off < elems) {
+        const size_t chunk = std::min(max_elems, elems - off);
+        be_roce_launch_allreduce_bf16_triangle_3(
+            c->d_ctx, p + off, chunk, static_cast<cudaStream_t>(cuda_stream));
+        off += chunk;
+    }
+    return BE_OK;
+}
+
+extern "C" int32_t be_roce_allgather_bf16_triangle_3(
+    be_roce_comm_t *c,
+    const void     *d_in_local_bf16,
+    void           *d_out_full_bf16,
+    size_t          shard_elems,
+    void           *cuda_stream)
+{
+    if (!c || !d_in_local_bf16 || !d_out_full_bf16 || c->world_size != 3u) return BE_ERR_INVALID_ARG;
+    if (shard_elems == 0ULL) return BE_OK;
+    if (__atomic_load_n(const_cast<const uint32_t*>(&c->h_ctx->fault), __ATOMIC_ACQUIRE) != 0u) {
+        return BE_ERR_COMM_FAILED;
+    }
+    if (c->tp3_topo != Tp3Topology::Ring) {
+        return be_roce_allgather_fp8(c, d_in_local_bf16, d_out_full_bf16, shard_elems * sizeof(uint16_t), cuda_stream);
+    }
+    if (shard_elems * sizeof(uint16_t) > c->buf_bytes) return BE_ERR_INVALID_ARG;
+    be_roce_launch_allgather_bf16_triangle_3(
+        c->d_ctx, d_in_local_bf16, d_out_full_bf16, shard_elems, static_cast<cudaStream_t>(cuda_stream));
+    return BE_OK;
+}
+
 static int32_t exchange_ctrl_64b(be_roce_comm_t *c, const void *msg_64b, int& done_slot) {
     /* Drain any asynchronous GPU collectives before accessing dev_seq or h_send[s]! */
     cudaError_t ce = cudaDeviceSynchronize();
@@ -3928,6 +4122,18 @@ extern "C" int32_t be_roce_reduce_scatter_mxfp8(be_roce_comm_t *c, const void *i
     (void)c; (void)in; (void)out; (void)n; (void)st; return BE_ERR_UNAVAILABLE;
 }
 extern "C" int32_t be_roce_allgather_fp8(be_roce_comm_t *c, const void *in, void *out, size_t n, void *st) {
+    (void)c; (void)in; (void)out; (void)n; (void)st; return BE_ERR_UNAVAILABLE;
+}
+extern "C" int32_t be_roce_allgather_bf16_relayfree_4(be_roce_comm_t *c, const void *in, void *out, size_t n, void *st) {
+    (void)c; (void)in; (void)out; (void)n; (void)st; return BE_ERR_UNAVAILABLE;
+}
+extern "C" int32_t be_roce_reducescatter_fp32_paired_4(be_roce_comm_t *c, const float *in, float *out, size_t n, void *st) {
+    (void)c; (void)in; (void)out; (void)n; (void)st; return BE_ERR_UNAVAILABLE;
+}
+extern "C" int32_t be_roce_allreduce_bf16_triangle_3(be_roce_comm_t *c, void *buf, size_t n, void *st) {
+    (void)c; (void)buf; (void)n; (void)st; return BE_ERR_UNAVAILABLE;
+}
+extern "C" int32_t be_roce_allgather_bf16_triangle_3(be_roce_comm_t *c, const void *in, void *out, size_t n, void *st) {
     (void)c; (void)in; (void)out; (void)n; (void)st; return BE_ERR_UNAVAILABLE;
 }
 extern "C" int32_t be_roce_broadcast_bytes(be_roce_comm_t *c, void *d_buf, size_t nbytes, uint32_t root_rank, void *st) {
