@@ -3297,14 +3297,40 @@ static inline uint8_t host_f32_to_fp8_e4m3(float v) {
     return static_cast<uint8_t>(sign | (static_cast<uint8_t>(e) << 3) | static_cast<uint8_t>(m));
 }
 
+enum HostDtypeCode : uint8_t {
+    HDT_NONE = 0,
+    HDT_BF16 = 1,
+    HDT_F16  = 2,
+    HDT_F32  = 3,
+    HDT_FP8  = 4,
+    HDT_U8   = 5,
+    HDT_I8   = 6,
+};
+
+static inline HostDtypeCode parse_host_dtype(const std::string& dt) {
+    if (dt == "BF16") return HDT_BF16;
+    if (dt == "F16") return HDT_F16;
+    if (dt == "F32") return HDT_F32;
+    if (dt == "F8_E4M3") return HDT_FP8;
+    if (dt == "U8") return HDT_U8;
+    if (dt == "I8") return HDT_I8;
+    return HDT_NONE;
+}
+
+static inline float host_elem_to_f32_code(const uint8_t* raw, HostDtypeCode dt, size_t i) {
+    switch (dt) {
+        case HDT_F32:  { float v = 0.0f; std::memcpy(&v, raw + i * 4u, 4u); return v; }
+        case HDT_BF16: { uint16_t b = 0; std::memcpy(&b, raw + i * 2u, 2u); return host_bf16_to_f32(b); }
+        case HDT_F16:  { uint16_t h = 0; std::memcpy(&h, raw + i * 2u, 2u); return host_fp16_to_f32(h); }
+        case HDT_FP8:  return host_fp8_e4m3_to_f32(raw[i]);
+        case HDT_U8:   return static_cast<float>(raw[i]);
+        case HDT_I8:   return static_cast<float>(reinterpret_cast<const int8_t*>(raw)[i]);
+        default:       return 0.0f;
+    }
+}
+
 static float host_elem_to_f32(const uint8_t* raw, const std::string& dt, size_t i) {
-    if (dt == "F32") { float v = 0.0f; std::memcpy(&v, raw + i * 4, 4); return v; }
-    if (dt == "BF16") { uint16_t b = 0; std::memcpy(&b, raw + i * 2, 2); return host_bf16_to_f32(b); }
-    if (dt == "F16") { uint16_t h = 0; std::memcpy(&h, raw + i * 2, 2); return host_fp16_to_f32(h); }
-    if (dt == "F8_E4M3") return host_fp8_e4m3_to_f32(raw[i]);
-    if (dt == "U8") return static_cast<float>(raw[i]);
-    if (dt == "I8") return static_cast<float>(reinterpret_cast<const int8_t*>(raw)[i]);
-    return 0.0f;
+    return host_elem_to_f32_code(raw, parse_host_dtype(dt), i);
 }
 
 /* ============================================================================
@@ -4565,6 +4591,159 @@ static void attach_loras_to_linear(id<MTLDevice> dev, const std::string& prefix,
     }
 }
 
+static void host_requant_wht256_rows_affine_q(
+    const uint32_t* pw, const uint8_t* rs, HostDtypeCode s_dt,
+    const uint8_t* rb, HostDtypeCode b_dt,
+    int8_t* qi, float* sc_out,
+    uint32_t r0, uint32_t r1, uint32_t K,
+    uint32_t bits, uint32_t gs, uint32_t wpr, uint32_t gpr)
+{
+    constexpr uint32_t kStackRowMax = 16384u; /* 64 KiB stack-local L1/L2 buffer */
+    alignas(64) float stack_row[kStackRowMax];
+    std::vector<float> heap_row;
+    float* row_rot = stack_row;
+    if (K > kStackRowMax) {
+        heap_row.resize(K);
+        row_rot = heap_row.data();
+    }
+    const uint32_t mask = (1u << bits) - 1u;
+    const bool chunk_fwht = (gs <= 256u && (256u % gs) == 0u);
+
+    for (uint32_t r = r0; r < r1; ++r) {
+        const uint32_t* wr = pw + static_cast<size_t>(r) * wpr;
+        const size_t row_gbase = static_cast<size_t>(r) * gpr;
+        uint32_t c0 = 0u;
+        for (uint32_t g = 0u; g < gpr; ++g, c0 += gs) {
+            const float sc = host_elem_to_f32_code(rs, s_dt, row_gbase + g);
+            const float bi = host_elem_to_f32_code(rb, b_dt, row_gbase + g);
+            float* dst = row_rot + c0;
+
+            if (bits == 4u && (gs & 7u) == 0u) {
+                float lut[16];
+                for (uint32_t q = 0u; q < 16u; ++q) lut[q] = static_cast<float>(q) * sc + bi;
+                const uint32_t* gw = wr + (c0 >> 3u);
+                const uint32_t nw = gs >> 3u;
+                for (uint32_t w = 0u; w < nw; ++w) {
+                    const uint32_t v = gw[w];
+                    float* d = dst + (w << 3u);
+                    d[0] = lut[ v         & 0xFu];
+                    d[1] = lut[(v >>  4u) & 0xFu];
+                    d[2] = lut[(v >>  8u) & 0xFu];
+                    d[3] = lut[(v >> 12u) & 0xFu];
+                    d[4] = lut[(v >> 16u) & 0xFu];
+                    d[5] = lut[(v >> 20u) & 0xFu];
+                    d[6] = lut[(v >> 24u) & 0xFu];
+                    d[7] = lut[(v >> 28u) & 0xFu];
+                }
+            } else if (bits == 8u && (gs & 3u) == 0u) {
+                const uint32_t* gw = wr + (c0 >> 2u);
+                const uint32_t nw = gs >> 2u;
+                for (uint32_t w = 0u; w < nw; ++w) {
+                    const uint32_t v = gw[w];
+                    float* d = dst + (w << 2u);
+                    d[0] = static_cast<float>( v         & 0xFFu) * sc + bi;
+                    d[1] = static_cast<float>((v >>  8u) & 0xFFu) * sc + bi;
+                    d[2] = static_cast<float>((v >> 16u) & 0xFFu) * sc + bi;
+                    d[3] = static_cast<float>((v >> 24u) & 0xFFu) * sc + bi;
+                }
+            } else if (bits == 2u && (gs & 15u) == 0u) {
+                float lut[4];
+                for (uint32_t q = 0u; q < 4u; ++q) lut[q] = static_cast<float>(q) * sc + bi;
+                const uint32_t* gw = wr + (c0 >> 4u);
+                const uint32_t nw = gs >> 4u;
+                for (uint32_t w = 0u; w < nw; ++w) {
+                    const uint32_t v = gw[w];
+                    float* d = dst + (w << 4u);
+                    d[ 0] = lut[ v         & 3u];
+                    d[ 1] = lut[(v >>  2u) & 3u];
+                    d[ 2] = lut[(v >>  4u) & 3u];
+                    d[ 3] = lut[(v >>  6u) & 3u];
+                    d[ 4] = lut[(v >>  8u) & 3u];
+                    d[ 5] = lut[(v >> 10u) & 3u];
+                    d[ 6] = lut[(v >> 12u) & 3u];
+                    d[ 7] = lut[(v >> 14u) & 3u];
+                    d[ 8] = lut[(v >> 16u) & 3u];
+                    d[ 9] = lut[(v >> 18u) & 3u];
+                    d[10] = lut[(v >> 20u) & 3u];
+                    d[11] = lut[(v >> 22u) & 3u];
+                    d[12] = lut[(v >> 24u) & 3u];
+                    d[13] = lut[(v >> 26u) & 3u];
+                    d[14] = lut[(v >> 28u) & 3u];
+                    d[15] = lut[(v >> 30u) & 3u];
+                }
+            } else {
+                for (uint32_t j = 0u; j < gs; ++j) {
+                    const uint32_t bit = (c0 + j) * bits;
+                    const uint32_t wi = bit >> 5u;
+                    const uint32_t sh = bit & 31u;
+                    uint32_t q = wr[wi] >> sh;
+                    if (sh + bits > 32u) q |= wr[wi + 1u] << (32u - sh);
+                    dst[j] = static_cast<float>(q & mask) * sc + bi;
+                }
+            }
+
+            if (chunk_fwht && ((c0 + gs) & 255u) == 0u) {
+                host_fwht256_inplace(row_rot + c0 + gs - 256u);
+            }
+        }
+        if (!chunk_fwht) {
+            for (uint32_t c = 0u; c < K; c += 256u) host_fwht256_inplace(row_rot + c);
+        }
+        host_quant_row_i8_from_rot(row_rot, qi + static_cast<size_t>(r) * K, sc_out[r], K);
+    }
+}
+
+static void host_requant_wht256_parallel_affine_q(
+    const uint32_t* pw, const uint8_t* rs, HostDtypeCode s_dt,
+    const uint8_t* rb, HostDtypeCode b_dt,
+    int8_t* qi, float* sc_out,
+    uint32_t N, uint32_t K, uint32_t bits, uint32_t gs, uint32_t wpr, uint32_t gpr)
+{
+    uint32_t hw = std::thread::hardware_concurrency();
+    if (hw == 0u) hw = 4u;
+    const size_t tot = static_cast<size_t>(N) * K;
+    if (hw <= 1u || N < 32u || tot < 65536u) {
+        host_requant_wht256_rows_affine_q(pw, rs, s_dt, rb, b_dt, qi, sc_out, 0u, N, K, bits, gs, wpr, gpr);
+        return;
+    }
+    const uint32_t rows_per_chunk = 32u;
+    const uint32_t n_chunks = (N + rows_per_chunk - 1u) / rows_per_chunk;
+    dispatch_apply(static_cast<size_t>(n_chunks), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ci) {
+        uint32_t r0 = static_cast<uint32_t>(ci) * rows_per_chunk;
+        if (r0 >= N) return;
+        uint32_t r1 = std::min(N, r0 + rows_per_chunk);
+        host_requant_wht256_rows_affine_q(pw, rs, s_dt, rb, b_dt, qi, sc_out, r0, r1, K, bits, gs, wpr, gpr);
+    });
+}
+
+static bool pack_host_requant_wht256_from_affine_q(
+    id<MTLDevice> dev, const uint32_t* pw,
+    const uint8_t* rs, const std::string& s_dtype,
+    const uint8_t* rb, const std::string& b_dtype,
+    uint32_t N, uint32_t K, uint32_t bits, uint32_t gs, uint32_t wpr, uint32_t gpr,
+    MtlLinear& out, size_t& tot_bytes)
+{
+    if (N == 0u || K < 256u || (K % 256u) != 0u) return false;
+    if (bits < 2u || bits > 8u || gs == 0u || gpr == 0u) return false;
+    if (static_cast<uint64_t>(gpr) * gs != K) return false;
+    if (static_cast<uint64_t>(wpr) * 32ULL < static_cast<uint64_t>(K) * bits) return false;
+    const HostDtypeCode s_dt = parse_host_dtype(s_dtype);
+    const HostDtypeCode b_dt = parse_host_dtype(b_dtype);
+    if (s_dt == HDT_NONE || b_dt == HDT_NONE) return false;
+
+    out.N = N; out.K = K;
+    out.kind = WK_WHT_I8;
+    const size_t tot = static_cast<size_t>(N) * K;
+    out.w = [dev newBufferWithLength:tot options:MTLResourceStorageModeShared];
+    out.s = [dev newBufferWithLength:static_cast<size_t>(N) * 4u options:MTLResourceStorageModeShared];
+    int8_t* qi = static_cast<int8_t*>([out.w contents]);
+    float* sc = static_cast<float*>([out.s contents]);
+    host_requant_wht256_parallel_affine_q(pw, rs, s_dt, rb, b_dt, qi, sc, N, K, bits, gs, wpr, gpr);
+    out.bytes = tot + static_cast<size_t>(N) * 4u;
+    tot_bytes += out.bytes;
+    return true;
+}
+
 static bool pack_host_requant_wht256_from_raw(
     id<MTLDevice> dev, const uint8_t* rw, const std::string& dtype,
     uint32_t N, uint32_t K, MtlLinear& out, size_t& tot_bytes)
@@ -4897,10 +5076,19 @@ static bool load_mtl_linear(
             attach_loras_to_linear(dev, prefix, out, g_active_lora_bank);
             return true;
         }
-        /* Universal --requant from MFLUX Affine source -> host F32 -> target quant! */
+        /* Universal --requant from MFLUX Affine source -> fused parallel WHT-256 or host F32 fallback! */
         std::vector<uint8_t> rw, rs, rb;
         if (!st.read_raw(*tw, rw) || !st.read_raw(*ts, rs) || !st.read_raw(*tb, rb)) return false;
         const uint32_t* pw = reinterpret_cast<const uint32_t*>(rw.data());
+        if (requant == "w8a8_wht" &&
+            pack_host_requant_wht256_from_affine_q(
+                dev, pw, rs.data(), ts->dtype, rb.data(), tb->dtype,
+                N, K, bits, gs, wpr, gpr, out, tot_bytes)) {
+            attach_loras_to_linear(dev, prefix, out, g_active_lora_bank);
+            return true;
+        }
+        const HostDtypeCode s_dt = parse_host_dtype(ts->dtype);
+        const HostDtypeCode b_dt = parse_host_dtype(tb->dtype);
         uint32_t mask = (1u << bits) - 1u;
         std::vector<float> wf(static_cast<size_t>(N) * K);
         for (uint32_t r = 0; r < N; ++r) {
@@ -4911,8 +5099,8 @@ static bool load_mtl_linear(
                 if (sh + bits > 32u) q |= wr[wi + 1u] << (32u - sh);
                 q &= mask;
                 size_t gi = static_cast<size_t>(r) * gpr + (c / gs);
-                float sc = host_elem_to_f32(rs.data(), ts->dtype, gi);
-                float bi = host_elem_to_f32(rb.data(), tb->dtype, gi);
+                float sc = host_elem_to_f32_code(rs.data(), s_dt, gi);
+                float bi = host_elem_to_f32_code(rb.data(), b_dt, gi);
                 wf[static_cast<size_t>(r) * K + c] = static_cast<float>(q) * sc + bi;
             }
         }
@@ -7598,20 +7786,165 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
         wht_mt_speedup = (wht_mt_ms > 0.0) ? (wht_st_ms / wht_mt_ms) : 0.0;
     }
 
+    /* 8. Verify zero-intermediate fused parallel MFLUX Affine (2/3/4/5/6/8-bit) -> WHT-256 INT8
+     *    matches previous serial Q4 -> float -> WHT-256 path bit-for-bit (0-ULP memcmp == 0)
+     *    and measure exact speedup on 3072x3072 4-bit gs=64 tensor */
+    bool wht_q4_mt_ok = true;
+    double wht_q4_st_ms = 0.0, wht_q4_mt_ms = 0.0, wht_q4_mt_speedup = 0.0;
+    @autoreleasepool {
+        auto run_serial_affine_ref = [](
+            const uint32_t* pw, const uint8_t* rs, const std::string& s_dt,
+            const uint8_t* rb, const std::string& b_dt,
+            uint32_t Nr, uint32_t Kr, uint32_t bits, uint32_t gs, uint32_t wpr, uint32_t gpr,
+            int8_t* qi_out, float* sc_out)
+        {
+            const uint32_t mask = (1u << bits) - 1u;
+            std::vector<float> wf(static_cast<size_t>(Nr) * Kr);
+            for (uint32_t r = 0u; r < Nr; ++r) {
+                const uint32_t* wr = pw + static_cast<size_t>(r) * wpr;
+                for (uint32_t c = 0u; c < Kr; ++c) {
+                    uint32_t bit = c * bits, wi = bit >> 5u, sh = bit & 31u;
+                    uint32_t q = wr[wi] >> sh;
+                    if (sh + bits > 32u) q |= wr[wi + 1u] << (32u - sh);
+                    q &= mask;
+                    size_t gi = static_cast<size_t>(r) * gpr + (c / gs);
+                    float sc = host_elem_to_f32(rs, s_dt, gi);
+                    float bi = host_elem_to_f32(rb, b_dt, gi);
+                    wf[static_cast<size_t>(r) * Kr + c] = static_cast<float>(q) * sc + bi;
+                }
+            }
+            host_requant_wht256_rows_f32(wf.data(), qi_out, sc_out, 0u, Nr, Kr);
+        };
+
+        /* 8a. Bit-identity matrix across all affine bit widths (2, 3, 4, 5, 6, 8) and scale/bias dtypes */
+        const uint32_t Ns = 64u, Ks = 512u, gss = 64u, gprs = Ks / gss;
+        const size_t tots = static_cast<size_t>(Ns) * Ks;
+        const char* dt_list[3] = { "BF16", "F16", "F32" };
+        const uint32_t bit_list[6] = { 2u, 3u, 4u, 5u, 6u, 8u };
+        for (uint32_t bi_idx = 0u; bi_idx < 6u; ++bi_idx) {
+            const uint32_t bits = bit_list[bi_idx];
+            const uint32_t wprs = (Ks * bits) / 32u;
+            const uint32_t mask = (1u << bits) - 1u;
+            std::vector<uint32_t> rw_s(static_cast<size_t>(Ns) * wprs, 0u);
+            for (uint32_t r = 0u; r < Ns; ++r) {
+                uint32_t* wr = rw_s.data() + static_cast<size_t>(r) * wprs;
+                for (uint32_t c = 0u; c < Ks; ++c) {
+                    uint32_t h = (r * 1315423911u + c * 2654435761u + bits * 97u) >> 13u;
+                    uint32_t q = h & mask;
+                    uint32_t bit = c * bits, wi = bit >> 5u, sh = bit & 31u;
+                    wr[wi] |= (q << sh);
+                    if (sh + bits > 32u) wr[wi + 1u] |= (q >> (32u - sh));
+                }
+            }
+            const std::string s_dt = dt_list[bi_idx % 3u];
+            const std::string b_dt = dt_list[(bi_idx + 1u) % 3u];
+            const size_t ng = static_cast<size_t>(Ns) * gprs;
+            auto make_dt_buf = [&](const std::string& dt, float base_off) -> std::vector<uint8_t> {
+                std::vector<uint8_t> buf(ng * (dt == "F32" ? 4u : 2u));
+                for (size_t i = 0u; i < ng; ++i) {
+                    float v = base_off + static_cast<float>((i * 37u + bi_idx * 13u) & 63u) * 0.0045f;
+                    if ((i & 15u) == 3u) v *= 4.0f;
+                    if (dt == "BF16") {
+                        uint16_t raw = host_f32_to_bf16(v);
+                        std::memcpy(buf.data() + i * 2u, &raw, 2u);
+                    } else if (dt == "F16") {
+                        uint16_t raw = host_f32_to_fp16(v);
+                        std::memcpy(buf.data() + i * 2u, &raw, 2u);
+                    } else {
+                        std::memcpy(buf.data() + i * 4u, &v, 4u);
+                    }
+                }
+                return buf;
+            };
+            std::vector<uint8_t> rs_s = make_dt_buf(s_dt, 0.02f);
+            std::vector<uint8_t> rb_s = make_dt_buf(b_dt, -0.35f);
+            std::vector<int8_t> qi_sref(tots);
+            std::vector<float> sc_sref(Ns);
+            run_serial_affine_ref(rw_s.data(), rs_s.data(), s_dt, rb_s.data(), b_dt,
+                                  Ns, Ks, bits, gss, wprs, gprs, qi_sref.data(), sc_sref.data());
+            MtlLinear wl_s;
+            size_t tb_s = 0u;
+            bool ok_s = pack_host_requant_wht256_from_affine_q(
+                ctx.dev, rw_s.data(), rs_s.data(), s_dt, rb_s.data(), b_dt,
+                Ns, Ks, bits, gss, wprs, gprs, wl_s, tb_s);
+            if (!ok_s || wl_s.kind != WK_WHT_I8 ||
+                std::memcmp([wl_s.w contents], qi_sref.data(), tots) != 0 ||
+                std::memcmp([wl_s.s contents], sc_sref.data(), Ns * sizeof(float)) != 0) {
+                wht_q4_mt_ok = false;
+            }
+        }
+
+        /* 8b. 3072x3072 4-bit gs=64 MFLUX affine 0-ULP bit-identity + ST vs MT speedup benchmark */
+        const uint32_t Nq = 3072u, Kq = 3072u, bits_q = 4u, gs_q = 64u;
+        const uint32_t wpr_q = (Kq * bits_q) / 32u, gpr_q = Kq / gs_q;
+        const size_t tot_q = static_cast<size_t>(Nq) * Kq;
+        const size_t ng_q = static_cast<size_t>(Nq) * gpr_q;
+        std::vector<uint32_t> rw_q(static_cast<size_t>(Nq) * wpr_q);
+        for (size_t i = 0u; i < rw_q.size(); ++i) {
+            rw_q[i] = static_cast<uint32_t>((i * 2654435761ULL) ^ (i * 40503ULL + 0x9E3779B9ULL));
+        }
+        std::vector<uint16_t> rs_q(ng_q), rb_q(ng_q);
+        for (size_t i = 0u; i < ng_q; ++i) {
+            float sv = 0.015f + static_cast<float>((i * 53u) & 127u) * 0.0012f;
+            if ((i & 31u) == 7u) sv *= 6.0f;
+            float bv = -0.25f + static_cast<float>((i * 29u) & 127u) * 0.0039f;
+            rs_q[i] = host_f32_to_bf16(sv);
+            rb_q[i] = host_f32_to_bf16(bv);
+        }
+        const uint8_t* rs_qb = reinterpret_cast<const uint8_t*>(rs_q.data());
+        const uint8_t* rb_qb = reinterpret_cast<const uint8_t*>(rb_q.data());
+        const std::string dt_bf16 = "BF16";
+
+        std::vector<int8_t> qi_qref(tot_q);
+        std::vector<float> sc_qref(Nq);
+        auto t_qst0 = std::chrono::steady_clock::now();
+        run_serial_affine_ref(rw_q.data(), rs_qb, dt_bf16, rb_qb, dt_bf16,
+                              Nq, Kq, bits_q, gs_q, wpr_q, gpr_q, qi_qref.data(), sc_qref.data());
+        wht_q4_st_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_qst0).count();
+
+        std::vector<int8_t> qi_qmt(tot_q);
+        std::vector<float> sc_qmt(Nq);
+        /* Warmup once, then measure fused parallel affine-Q4 -> WHT-256 INT8 */
+        host_requant_wht256_parallel_affine_q(
+            rw_q.data(), rs_qb, HDT_BF16, rb_qb, HDT_BF16,
+            qi_qmt.data(), sc_qmt.data(), Nq, Kq, bits_q, gs_q, wpr_q, gpr_q);
+        auto t_qmt0 = std::chrono::steady_clock::now();
+        host_requant_wht256_parallel_affine_q(
+            rw_q.data(), rs_qb, HDT_BF16, rb_qb, HDT_BF16,
+            qi_qmt.data(), sc_qmt.data(), Nq, Kq, bits_q, gs_q, wpr_q, gpr_q);
+        wht_q4_mt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_qmt0).count();
+
+        MtlLinear wl_q4;
+        size_t tb_q4 = 0u;
+        bool ok_q4 = pack_host_requant_wht256_from_affine_q(
+            ctx.dev, rw_q.data(), rs_qb, dt_bf16, rb_qb, dt_bf16,
+            Nq, Kq, bits_q, gs_q, wpr_q, gpr_q, wl_q4, tb_q4);
+        if (!ok_q4 || wl_q4.kind != WK_WHT_I8 ||
+            std::memcmp(qi_qmt.data(), qi_qref.data(), tot_q) != 0 ||
+            std::memcmp(sc_qmt.data(), sc_qref.data(), Nq * sizeof(float)) != 0 ||
+            std::memcmp([wl_q4.w contents], qi_qref.data(), tot_q) != 0 ||
+            std::memcmp([wl_q4.s contents], sc_qref.data(), Nq * sizeof(float)) != 0) {
+            wht_q4_mt_ok = false;
+        }
+        wht_q4_mt_speedup = (wht_q4_mt_ms > 0.0) ? (wht_q4_st_ms / wht_q4_mt_ms) : 0.0;
+    }
+
     bool all_pass = (all_q_ok && fa_err_d64 < 6e-3 && fa_err_d128 < 6e-3 && fa_err_d256 < 6e-3 &&
                      wht_cos_min > 0.999 && attn_i8_cos > 0.999 && attn_i8_err < 3e-2 &&
                      hdr_te_ok && lora_canon_ok && lora_splice_err < 1e-4 && wan_tchunk_ok &&
-                     wht_mt_ok && rope_half_err < 1e-5 && lora_err < 1e-4 && cos_pou_err < 1e-5);
+                     wht_mt_ok && wht_q4_mt_ok && rope_half_err < 1e-5 && lora_err < 1e-4 && cos_pou_err < 1e-5);
     std::printf("METAL_DIFF_SELFTEST backend=%s codecs=12 worst_q_rel=%.4f fa_d64=%.3e fa_d128=%.3e fa_d256=%.3e "
                 "wht_cos=%.5f(k256=%.5f,k512=%.5f,m3=%.5f) attn_i8_cos=%.5f attn_i8_err=%.3e "
                 "abba_4096x3072x3072_ms=bf16:%.2f/w8a8_wht:%.2f(%.2fx) "
-                "wht_mt_ok=%d wht_mt_3072x3072_ms=st:%.2f/mt:%.2f(%.2fx) wk_wht=%s "
+                "wht_mt_ok=%d wht_mt_3072x3072_ms=st:%.2f/mt:%.2f(%.2fx) "
+                "wht_q4_mt_ok=%d wht_q4_mt_3072x3072_ms=st:%.2f/mt:%.2f(%.2fx) wk_wht=%s "
                 "hdr_te_rel=%.4f lora_splice=%.3e rope_half=%.3e lora=%.3e cos_pou=%.3e PASS=%d\n",
                 ctx.has_m5_nax ? (ctx.force_nax_fp16 ? "M5-NAX-FP16" : "M5-NAX-INT8") : "Metal3",
                 worst_q_rel, fa_err_d64, fa_err_d128, fa_err_d256,
                 wht_cos_min, wht_cos_k256, wht_cos_k512, wht_cos_m3, attn_i8_cos, attn_i8_err,
                 abba_bf16_ms, abba_wht_ms, abba_speedup,
-                wht_mt_ok ? 1 : 0, wht_st_ms, wht_mt_ms, wht_mt_speedup, weight_kind_str(WK_WHT_I8, 8u),
+                wht_mt_ok ? 1 : 0, wht_st_ms, wht_mt_ms, wht_mt_speedup,
+                wht_q4_mt_ok ? 1 : 0, wht_q4_st_ms, wht_q4_mt_ms, wht_q4_mt_speedup, weight_kind_str(WK_WHT_I8, 8u),
                 hdr_te_rel, lora_splice_err, rope_half_err, lora_err, cos_pou_err,
                 all_pass ? 1 : 0);
     return all_pass ? 0 : 1;

@@ -1410,6 +1410,7 @@ static std::string simple_english_to_ipa(const std::string& text) {
             for (size_t i = 0; i < w.size(); ++i) {
                 char c = w[i];
                 if (c == 'c' && i + 1 < w.size() && w[i + 1] == 'h') { out += "\xCA\xA7"; ++i; }
+                else if (c == 'c' && i + 1 < w.size() && w[i + 1] == 'k') { out.push_back('k'); ++i; }
                 else if (c == 's' && i + 1 < w.size() && w[i + 1] == 'h') { out += "\xCA\x83"; ++i; }
                 else if (c == 't' && i + 1 < w.size() && w[i + 1] == 'h') { out += "\xCE\xB8"; ++i; }
                 else if (c == 'n' && i + 1 < w.size() && w[i + 1] == 'g') { out += "\xC5\x8B"; ++i; }
@@ -1424,6 +1425,10 @@ static std::string simple_english_to_ipa(const std::string& text) {
                 else if (c == 'i') out += "\xC9\xAA";
                 else if (c == 'o') out += "O";
                 else if (c == 'u') out += "\xCA\x8C";
+                else if (c == 'c') {
+                    char nxt = (i + 1 < w.size()) ? w[i + 1] : '\0';
+                    out.push_back((nxt == 'e' || nxt == 'i' || nxt == 'y') ? 's' : 'k');
+                }
                 else out.push_back(c);
             }
         }
@@ -2152,13 +2157,18 @@ static bool load_kokoro_vocab_checked(
 
 static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const std::string& text,
                           const std::string& voice_name, const std::string& lang, float speed,
-                          const std::string& out_wav, bool stream_frames, bool profile_ms)
+                          const std::string& out_wav, bool stream_frames, bool profile_ms,
+                          bool metal_aot_on = true)
 {
-    /* Fail fast before allocating/loading any Kokoro model weights if config.json is missing or has empty vocab */
+    /* Fail fast BEFORE Metal device / AOT metallib init or any weight allocation if config.json is missing/invalid */
     std::unordered_map<std::string, uint32_t> vocab;
     std::string cfg_err;
     if (!load_kokoro_vocab_checked(model_dir, vocab, cfg_err)) {
         fprintf(stderr, "%s\n", cfg_err.c_str());
+        return 1;
+    }
+    if (!ctx.dev && !ctx.init(metal_aot_on)) {
+        fprintf(stderr, "Metal TTS init failed\n");
         return 1;
     }
     auto t_ld0 = std::chrono::steady_clock::now();
@@ -2792,10 +2802,9 @@ int main(int argc, char** argv) {
             else if (a.rfind("--metal-aot=", 0) == 0) metal_aot_on = parse_bool_str(a.substr(12));
             else if (a == "--profile-ms" || a == "--profile") profile_ms = true;
         }
-        MtlTtsCtx ctx;
-        if (!ctx.init(metal_aot_on)) { fprintf(stderr, "Metal TTS init failed\n"); return 1; }
-
         if (selftest) {
+            MtlTtsCtx ctx;
+            if (!ctx.init(metal_aot_on)) { fprintf(stderr, "Metal TTS init failed\n"); return 1; }
             /* 1. Verify AdaIN1d + Snake1D vs FP64 CPU */
             const uint32_t T = 97u, C = 32u;
             std::vector<float> x(T * C), gb(2u * C), al(C);
@@ -3036,7 +3045,7 @@ int main(int argc, char** argv) {
                 }
             }
 
-            /* 7. Verify fail-fast on missing or invalid/empty-vocab config.json before weight loading */
+            /* 7. Verify fail-fast on missing or invalid/empty-vocab config.json BEFORE Metal init or weight loading */
             bool cfg_ok = true;
             {
                 char cdir_tpl[] = "/tmp/be_tts_cfg_XXXXXX";
@@ -3045,15 +3054,19 @@ int main(int argc, char** argv) {
                     std::string d(cdir);
                     std::unordered_map<std::string, uint32_t> tv;
                     std::string cerr;
-                    /* A: Missing config.json -> fail fast */
+                    /* A: Missing config.json -> fail fast without initializing Metal */
                     if (load_kokoro_vocab_checked(d, tv, cerr) ||
                         cerr.find("missing or invalid config.json / empty vocab") == std::string::npos) {
                         cfg_ok = false;
                     }
-                    if (run_kokoro_tts(ctx, d, "hello", "af_heart", "en", 1.0f, "", false, false) == 0) {
-                        cfg_ok = false;
+                    {
+                        MtlTtsCtx cold_ctx;
+                        if (run_kokoro_tts(cold_ctx, d, "hello", "af_heart", "en", 1.0f, "", false, false, metal_aot_on) == 0 ||
+                            cold_ctx.dev != nil) {
+                            cfg_ok = false;
+                        }
                     }
-                    /* B: Empty vocab config.json -> fail fast */
+                    /* B: Empty vocab config.json -> fail fast without initializing Metal */
                     {
                         FILE* fc = fopen((d + "/config.json").c_str(), "wb");
                         const char* empty_cfg = "{\"vocab\": {}}";
@@ -3064,8 +3077,12 @@ int main(int argc, char** argv) {
                         cerr.find("missing or invalid config.json / empty vocab") == std::string::npos) {
                         cfg_ok = false;
                     }
-                    if (run_kokoro_tts(ctx, d, "hello", "af_heart", "en", 1.0f, "", false, false) == 0) {
-                        cfg_ok = false;
+                    {
+                        MtlTtsCtx cold_ctx;
+                        if (run_kokoro_tts(cold_ctx, d, "hello", "af_heart", "en", 1.0f, "", false, false, metal_aot_on) == 0 ||
+                            cold_ctx.dev != nil) {
+                            cfg_ok = false;
+                        }
                     }
                     /* C: Valid non-empty vocab config.json -> passes */
                     {
@@ -3084,22 +3101,39 @@ int main(int argc, char** argv) {
                 }
             }
 
+            /* 8. Verify English orthographic 'c' G2P mapping (ck->k, ch->ʧ, ce/ci/cy->s, hard c->k, zero raw 'c') */
+            std::string ipa_c_main = simple_english_to_ipa("calm crossed city back");
+            std::string ipa_c_more = simple_english_to_ipa("center cycle cat church");
+            bool g2p_c_ok = (ipa_c_main.find('c') == std::string::npos &&
+                             ipa_c_more.find('c') == std::string::npos &&
+                             ipa_c_main.find("k\xC3\xA6lm") != std::string::npos &&
+                             ipa_c_main.find("k\xC9\xB9O") != std::string::npos &&
+                             ipa_c_main.find("s\xC9\xAAty") != std::string::npos &&
+                             ipa_c_main.find("b\xC3\xA6k") != std::string::npos &&
+                             ipa_c_main.find("b\xC3\xA6kk") == std::string::npos &&
+                             ipa_c_more.find("s\xC9\x9Bnt") == 0u &&
+                             ipa_c_more.find("sykl") != std::string::npos &&
+                             ipa_c_more.find("k\xC3\xA6t") != std::string::npos &&
+                             ipa_c_more.find("\xCA\xA7") != std::string::npos);
+
             bool g2p_ok = (warmed_n >= 100u && !ipa_en.empty() && !ipa_zh.empty() &&
-                           !ipa_ja.empty() && ko_ok && !ipa_es.empty() && !ipa_fr.empty());
+                           !ipa_ja.empty() && ko_ok && g2p_c_ok && !ipa_es.empty() && !ipa_fr.empty());
 
             bool ok = (adain_err < 1e-5 && ct_err < 2e-3 && xfade_err < 1e-6 &&
                        xfade_energy_err < 1e-6 && gpu_xf_max_err < 1e-5 && stream_ok &&
-                       chunk_ok && subchunk_ok && voice_ok && cfg_ok && g2p_ok);
+                       chunk_ok && subchunk_ok && voice_ok && cfg_ok && g2p_ok && g2p_c_ok);
             printf("METAL_TTS_SELFTEST nax=%d adain_snake_err=%.3e conv_t1d_err=%.3e xfade_err=%.3e "
                    "xfade_energy_err=%.3e gpu_xf_err=%.3e clause_w0=%zu/%zu stream_ok=%d chunk_ok=%d "
-                   "subchunk510_ok=%d ko_ok=%d voice_ok=%d cfg_ok=%d g2p_ok=%d warmed=%zu PASS=%d\n",
+                   "subchunk510_ok=%d ko_ok=%d voice_ok=%d cfg_ok=%d g2p_ok=%d g2p_c_ok=%d warmed=%zu PASS=%d\n",
                    ctx.has_nax ? 1 : 0, adain_err, ct_err, xfade_err,
                    xfade_energy_err, gpu_xf_max_err, w0_clause, w0_nopunct,
                    stream_ok ? 1 : 0, chunk_ok ? 1 : 0,
-                   subchunk_ok ? 1 : 0, ko_ok ? 1 : 0, voice_ok ? 1 : 0, cfg_ok ? 1 : 0, g2p_ok ? 1 : 0, warmed_n, ok ? 1 : 0);
+                   subchunk_ok ? 1 : 0, ko_ok ? 1 : 0, voice_ok ? 1 : 0, cfg_ok ? 1 : 0,
+                   g2p_ok ? 1 : 0, g2p_c_ok ? 1 : 0, warmed_n, ok ? 1 : 0);
             return ok ? 0 : 1;
         }
         if (model_dir.empty()) { fprintf(stderr, "Missing --model <kokoro-dir>\n"); return 2; }
-        return run_kokoro_tts(ctx, model_dir, text, voice, lang, speed, out_wav, stream_frames, profile_ms);
+        MtlTtsCtx ctx;
+        return run_kokoro_tts(ctx, model_dir, text, voice, lang, speed, out_wav, stream_frames, profile_ms, metal_aot_on);
     }
 }
