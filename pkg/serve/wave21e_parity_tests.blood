@@ -1338,3 +1338,73 @@ test "wave21e-parsers-multimodal-issue65: developer role, malformed tool fallbac
     assert r_oc.status == 503u16
     assert r_og.status == 503u16
 }
+
+/// Three chats at once. Returns (shared greedy steps, lone steps that were told a temperature above 0).
+priv fn w21e_three_chats(temperature: str) -> (u32, u32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let shared: u32 = 0u32
+    let warm: u32 = 0u32
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"hi\":1,\"A\":2,\"B\":3},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return (0u32, 0u32) }
+    let st = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "w21e-temperature",
+        model_arch: "qwen3",
+        prefix_cache_mode: "off",
+        max_batch_slots: 16u32,
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2107u64)
+    let srv = ConcurrentBatchServerLoop.bind(st.config)?
+    let client_fds = Vec.new_linear<std.os.Fd>()
+    let n: u32 = 0u32
+    while n < 3u32 {
+        let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch {
+            e => {
+                client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+                srv.close()
+                fail e
+            }
+        }
+        let body = "{\"model\":\"w21e-temperature\",\"prompt\":\"hi\",\"enable_thinking\":false,\"stream\":true,\"max_tokens\":6,\"temperature\":${temperature}}"
+        let wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+        let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
+        std.Vec.push_linear(mut client_fds, move c)
+        n += 1u32
+    }
+    let resets: u32 = 0u32
+    let spins: u32 = 0u32
+    while spins < 600u32 && (resets < 3u32 || srv.active_batch_slots() > 0u32) {
+        let _ = srv.poll_and_step(mut st, |cmd| match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 2107u64 },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 2i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { req, .. } => {
+                if req.temperature > 0.0 { warm += 1u32 }
+                .Decode { res: LiveDecodeResult { ok: true, tokens: [3i32], stats: LiveStepTelemetry.zero() } }
+            },
+            .DecodeBatch { last_tokens, .. } => {
+                shared += 1u32
+                .DecodeBatch { res: LiveDecodeBatchResult { supported: true, ok: true, tokens: Vec.filled(last_tokens.len(), 3i32), stats: LiveStepTelemetry.zero() } }
+            },
+            .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+            .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+            .ResetSession { .. } => { resets += 1u32; .Reset { code: 0i32 } },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+        }, |_| .Unavailable)
+        spins += 1u32
+    }
+    client_fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    srv.close()
+    (shared, warm)
+}
+
+test "chats with temperature do not take the shared greedy step" {
+    provide { std.sys.Net.Live } {
+        let (shared, _) = w21e_three_chats("0")?
+        assert shared >= 1u32
+        let (shared_warm, warm) = w21e_three_chats("0.7")?
+        assert shared_warm == 0u32
+        assert warm >= 15u32
+    }
+}

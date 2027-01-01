@@ -29502,6 +29502,9 @@ kernel void be_m5_qmm_nax_64x64(
                 int32_t rc = BE_OK;
                 @autoreleasepool {
                     auto t0 = std::chrono::steady_clock::now();
+                    /* Only DECODE carries sampling settings. A prompt or a shared step must not use the last chat's. */
+                    sample_temp = 0.0f;
+                    sample_top_p = 1.0f;
                     if (cur_op == BE_V2_OP_RESET) {
                         if (v2_bridge->session_id != 0ULL && max_batch > 1u) {
                             auto sit = v2_sessions.find(v2_bridge->session_id);

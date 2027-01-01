@@ -12508,7 +12508,9 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
         for didx in decode_peers {
             if didx < srv.peers.len() && !srv.peers[didx].stream_opt.is_empty() {
                 let rt = srv.peers[didx].stream_opt[0]
-                if rt.use_live_engine && !rt.try_logits_hook && rt.has_first_tok && !rt.stopped_early && rt.emitted_tokens < rt.eff_max_tokens {
+                // The shared step is greedy: a chat with temperature takes its own step, which is told about it.
+                let greedy = rt.parsed.temperature <= 0.0 || rt.parsed.top_k == 1u32
+                if rt.use_live_engine && !rt.try_logits_hook && greedy && rt.has_first_tok && !rt.stopped_early && rt.emitted_tokens < rt.eff_max_tokens {
                     batch_live_indices.push(didx)
                     batch_sids.push(rt.session_id)
                     batch_last_toks.push(rt.last_tok)
