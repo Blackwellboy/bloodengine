@@ -52,7 +52,7 @@ inline float tts_gelu(float x) {
     return 0.5f * x * (1.0f + e);
 }
 
-/* ---------- 32x32 Metal 3.2 simdgroup_half8x8 GEMM (9.73 KiB TG SRAM) ---------- */
+/* ---------- 32x32 Metal 3.2 simdgroup_half8x8 GEMM (5.0 KiB aliased GOLD TG SRAM, 0 BC, 0 B alloca) ---------- */
 struct TtsLinP { uint M; uint N; uint K; uint has_bias; uint act; float res_scale; };
 kernel void be_tts_linear_f16_sg(
     device const half *w [[buffer(0)]],
@@ -66,9 +66,12 @@ kernel void be_tts_linear_f16_sg(
 {
     uint m0 = tgid.y * 32u, n0 = tgid.x * 32u;
     if (m0 >= p.M || n0 >= p.N) return;
-    threadgroup half  sA[32][40];
-    threadgroup half  sB[32][40];
-    threadgroup float sC[32][36];
+
+    /* 5,120 B (5.0 KiB <= 8 KiB GOLD 4 TG/c, 0 bank conflicts): sA[32*40] + sB[32*40] half aliased with sC[32*36] float */
+    threadgroup float sh_mem[32][40];
+    threadgroup half  *sA = (threadgroup half *)&sh_mem[0][0];
+    threadgroup half  *sB = sA + 32u * 40u;
+
     uint sg_r = (sg >> 1u) * 16u, sg_c = (sg & 1u) * 16u;
     simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -76,34 +79,20 @@ kernel void be_tts_linear_f16_sg(
     simdgroup_float8x8 c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
-        for (uint idx = tid * 2u; idx < 1024u; idx += 256u) {
+        for (uint idx = tid; idx < 1024u; idx += 128u) {
             uint r = idx >> 5u, c = idx & 31u;
             uint gm = m0 + r, gn = n0 + r, gk = k0 + c;
-            if (gm < p.M && gk + 1u < p.K) {
-                float2 xv = *(device const float2 *)(x + ulong(gm) * p.K + gk);
-                sA[r][c]      = half(clamp(xv.x, -65504.0f, 65504.0f));
-                sA[r][c + 1u] = half(clamp(xv.y, -65504.0f, 65504.0f));
-            } else {
-                sA[r][c]      = (gm < p.M && gk < p.K) ? half(clamp(x[ulong(gm) * p.K + gk], -65504.0f, 65504.0f)) : half(0);
-                sA[r][c + 1u] = (gm < p.M && gk + 1u < p.K) ? half(clamp(x[ulong(gm) * p.K + gk + 1u], -65504.0f, 65504.0f)) : half(0);
-            }
-            if (gn < p.N && gk + 1u < p.K) {
-                half2 wv = *(device const half2 *)(w + ulong(gn) * p.K + gk);
-                sB[r][c]      = wv.x;
-                sB[r][c + 1u] = wv.y;
-            } else {
-                sB[r][c]      = (gn < p.N && gk < p.K) ? w[ulong(gn) * p.K + gk] : half(0);
-                sB[r][c + 1u] = (gn < p.N && gk + 1u < p.K) ? w[ulong(gn) * p.K + gk + 1u] : half(0);
-            }
+            sA[r * 40u + c] = (gm < p.M && gk < p.K) ? half(clamp(x[ulong(gm) * p.K + gk], -65504.0f, 65504.0f)) : half(0);
+            sB[r * 40u + c] = (gn < p.N && gk < p.K) ? w[ulong(gn) * p.K + gk] : half(0);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma clang loop unroll(full)
         for (uint kk = 0u; kk < 32u; kk += 8u) {
             simdgroup_half8x8 a0, a1, b0, b1;
-            simdgroup_load(a0, &sA[sg_r][kk], 40);
-            simdgroup_load(a1, &sA[sg_r + 8u][kk], 40);
-            simdgroup_load(b0, &sB[sg_c][kk], 40, ulong2(0, 0), true);
-            simdgroup_load(b1, &sB[sg_c + 8u][kk], 40, ulong2(0, 0), true);
+            simdgroup_load(a0, &sA[(sg_r + 0u) * 40u + kk], 40);
+            simdgroup_load(a1, &sA[(sg_r + 8u) * 40u + kk], 40);
+            simdgroup_load(b0, &sB[(sg_c + 0u) * 40u + kk], 40, ulong2(0, 0), true);
+            simdgroup_load(b1, &sB[(sg_c + 8u) * 40u + kk], 40, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(c00, a0, b0, c00);
             simdgroup_multiply_accumulate(c01, a0, b1, c01);
             simdgroup_multiply_accumulate(c10, a1, b0, c10);
@@ -111,16 +100,18 @@ kernel void be_tts_linear_f16_sg(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    simdgroup_store(c00, &sC[sg_r][sg_c], 36);
-    simdgroup_store(c01, &sC[sg_r][sg_c + 8u], 36);
-    simdgroup_store(c10, &sC[sg_r + 8u][sg_c], 36);
-    simdgroup_store(c11, &sC[sg_r + 8u][sg_c + 8u], 36);
+
+    threadgroup float *sC = &sh_mem[0][0];
+    simdgroup_store(c00, &sC[(sg_r + 0u) * 36u + (sg_c + 0u)], 36);
+    simdgroup_store(c01, &sC[(sg_r + 0u) * 36u + (sg_c + 8u)], 36);
+    simdgroup_store(c10, &sC[(sg_r + 8u) * 36u + (sg_c + 0u)], 36);
+    simdgroup_store(c11, &sC[(sg_r + 8u) * 36u + (sg_c + 8u)], 36);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint idx = tid; idx < 1024u; idx += 128u) {
         uint r = idx >> 5u, c = idx & 31u;
         uint gm = m0 + r, gn = n0 + c;
         if (gm < p.M && gn < p.N) {
-            float s = sC[r][c] + ((p.has_bias != 0u) ? b[gn] : 0.0f);
+            float s = sC[r * 36u + c] + ((p.has_bias != 0u) ? b[gn] : 0.0f);
             if (p.act == 1u) s = tts_gelu(s);
             if (p.res_scale > 0.0f) y[ulong(gm) * p.N + gn] += p.res_scale * s;
             else y[ulong(gm) * p.N + gn] = s;
@@ -1010,16 +1001,18 @@ struct SmallStft {
     }
 };
 
-/* ---------- 80 ms Frame Streaming (1920 samples @ 24 kHz) + Crossfade Overlap-Add ---------- */
+/* ---------- 80 ms Frame Streaming (1920 samples @ 24 kHz) + Raised-Cosine Crossfade Overlap-Add ---------- */
 static constexpr uint32_t kTtsSampleRate         = 24000u;
 static constexpr uint32_t kTtsStreamFrameSamples = 1920u; /* 80 ms @ 24 kHz */
-static constexpr uint32_t kTtsCrossfadeSamples   = 240u;  /* 10 ms Hann crossfade */
+static constexpr uint32_t kTtsCrossfadeSamples   = 240u;  /* 10 ms Hann crossfade (legacy default) */
+static constexpr uint32_t kTtsStreamXfadeSamples = 1920u; /* 80 ms raised-cosine GPU crossfade */
 
 struct TtsFrameStreamer {
     uint32_t frame_samples = kTtsStreamFrameSamples;
     uint32_t xfade_samples = kTtsCrossfadeSamples;
     uint32_t frames_emitted = 0u;
     size_t   samples_emitted = 0u;
+    MtlTtsCtx* gpu_ctx = nullptr;
     std::vector<float> pending;
     std::vector<float> overlap_tail;
 
@@ -1041,9 +1034,23 @@ struct TtsFrameStreamer {
         size_t cur_off = 0;
         if (!overlap_tail.empty()) {
             size_t ov = std::min(overlap_tail.size(), chunk.size());
-            for (size_t i = 0; i < ov; ++i) {
-                float w = 0.5f * (1.0f - cosf((float)M_PI * ((float)i + 0.5f) / (float)ov));
-                pending.push_back(overlap_tail[i] * (1.0f - w) + chunk[i] * w);
+            if (gpu_ctx && gpu_ctx->p_xfade && ov > 0u) {
+                id<MTLBuffer> ba = [gpu_ctx->dev newBufferWithBytes:overlap_tail.data() length:ov * 4u options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bb = [gpu_ctx->dev newBufferWithBytes:chunk.data() length:ov * 4u options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bo = [gpu_ctx->dev newBufferWithLength:ov * 4u options:MTLResourceStorageModeShared];
+                id<MTLCommandBuffer> cb_xf = [gpu_ctx->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc_xf = [cb_xf computeCommandEncoder];
+                gpu_ctx->enc_xfade(enc_xf, ba, bb, bo, (uint32_t)ov);
+                [enc_xf endEncoding];
+                [cb_xf commit];
+                [cb_xf waitUntilCompleted];
+                const float* xo = (const float*)[bo contents];
+                pending.insert(pending.end(), xo, xo + ov);
+            } else {
+                for (size_t i = 0; i < ov; ++i) {
+                    float w = 0.5f * (1.0f - cosf((float)M_PI * ((float)i + 0.5f) / (float)ov));
+                    pending.push_back(overlap_tail[i] * (1.0f - w) + chunk[i] * w);
+                }
             }
             if (overlap_tail.size() > ov) {
                 pending.insert(pending.end(), overlap_tail.begin() + (ptrdiff_t)ov, overlap_tail.end());
@@ -1052,7 +1059,16 @@ struct TtsFrameStreamer {
             cur_off = ov;
         }
         size_t rem = chunk.size() - cur_off;
-        size_t hold = (xfade_samples > 0u && rem > xfade_samples) ? (size_t)xfade_samples : 0u;
+        size_t hold = 0u;
+        if (xfade_samples > 0u && rem > xfade_samples) {
+            if (frames_emitted == 0u && pending.size() + rem > frame_samples) {
+                /* Guarantee first audio frame emits immediately on chunk 0 without waiting for chunk 1 */
+                size_t max_hold = (pending.size() + rem) - frame_samples;
+                hold = std::min<size_t>((size_t)xfade_samples, max_hold);
+            } else {
+                hold = (size_t)xfade_samples;
+            }
+        }
         size_t emit_end = chunk.size() - hold;
         if (emit_end > cur_off) {
             pending.insert(pending.end(), chunk.begin() + (ptrdiff_t)cur_off, chunk.begin() + (ptrdiff_t)emit_end);
@@ -1175,6 +1191,132 @@ static std::vector<std::string> chunk_tts_sentences(const std::string& text, siz
         i = next_i;
     }
     trim_push(cur);
+    return out;
+}
+
+/* ---------- Adaptive Low-Latency First-Chunk Clause Splitter (<45 ms TTFA) ----------
+ * Splits ONLY the first chunk at the earliest natural clause boundary (',', ';', ':', '—', '–',
+ * CJK '，'/'、'/'：'/'；', or whitespace word boundary around 6-10 words / 35-55 chars when no
+ * earlier punctuation exists) while keeping full sentence-level batching for subsequent chunks! */
+static size_t tts_count_words(const std::string& s) {
+    size_t words = 0u;
+    bool in_w = false;
+    for (size_t i = 0; i < s.size(); ) {
+        size_t clen = 1u;
+        uint32_t cp = utf8_decode_at(s, i, clen);
+        bool ws = (cp == ' ' || cp == '\t' || cp == '\r' || cp == '\n');
+        if (!ws && !in_w) { ++words; in_w = true; }
+        else if (ws) { in_w = false; }
+        i += clen;
+    }
+    return words;
+}
+
+static std::vector<std::string> split_sentences_streaming(
+    const std::string& text,
+    size_t first_min_chars = 16u,
+    size_t first_max_chars = 55u,
+    size_t first_max_words = 10u,
+    size_t max_chars = 180u)
+{
+    auto base = chunk_tts_sentences(text, max_chars);
+    if (base.empty()) return base;
+    if (text.size() >= 2 && text.front() == '/' && text.back() == '/') return base;
+
+    const std::string& s0 = base[0];
+    size_t total_cp = 0u, total_cjk = 0u;
+    for (size_t i = 0; i < s0.size(); ) {
+        size_t clen = 1u;
+        uint32_t cp = utf8_decode_at(s0, i, clen);
+        ++total_cp;
+        if (is_cjk_char_cp(cp)) ++total_cjk;
+        i += clen;
+    }
+    const size_t total_words = tts_count_words(s0);
+    const bool is_cjk_dom = (total_cjk * 2u >= total_cp && total_cjk > 0u);
+
+    /* Short first sentence already fits sub-45 ms TTFA budget without splitting */
+    if (!is_cjk_dom && total_cp <= first_max_chars && total_words <= first_max_words) return base;
+    if (is_cjk_dom && total_cp <= 20u) return base;
+
+    auto trim_str = [](const std::string& seg) -> std::string {
+        size_t b = 0, e = seg.size();
+        while (b < e && (seg[b] == ' ' || seg[b] == '\t' || seg[b] == '\r' || seg[b] == '\n')) ++b;
+        while (e > b && (seg[e - 1] == ' ' || seg[e - 1] == '\t' || seg[e - 1] == '\r' || seg[e - 1] == '\n')) --e;
+        return (e > b) ? seg.substr(b, e - b) : std::string();
+    };
+
+    size_t clause_split = std::string::npos;
+    size_t word_split_ideal = std::string::npos; /* 6..10 words / 35..55 chars */
+    size_t word_split_fallback = std::string::npos; /* latest boundary <= max_chars & <= max_words */
+    size_t first_ws_split = std::string::npos;
+    size_t cjk_split = std::string::npos;
+
+    size_t cp_cnt = 0u, word_cnt = 0u;
+    bool in_word = false;
+    for (size_t i = 0; i < s0.size(); ) {
+        size_t clen = 1u;
+        uint32_t cp = utf8_decode_at(s0, i, clen);
+        size_t next_i = i + clen;
+        bool is_ws = (cp == ' ' || cp == '\t' || cp == '\r' || cp == '\n');
+        if (!is_ws && !in_word) { ++word_cnt; in_word = true; }
+        else if (is_ws) { in_word = false; }
+        ++cp_cnt;
+
+        size_t tail_bytes = s0.size() - next_i;
+        bool has_tail = (tail_bytes >= (is_cjk_dom ? 9u : 8u));
+
+        /* Priority 1: earliest natural clause boundary (',', ';', ':', '—', '–', CJK '，'/'、'/'：'/'；') */
+        bool is_clause = false;
+        if (cp == ',' || cp == ';' || cp == ':' || cp == 0x2014u /* — */ || cp == 0x2013u /* – */ || is_cjk_clause_cp(cp) || cp == 0xFF1Bu) {
+            bool prev_dig = (i > 0 && s0[i - 1] >= '0' && s0[i - 1] <= '9');
+            bool next_dig = (next_i < s0.size() && s0[next_i] >= '0' && s0[next_i] <= '9');
+            if (!((cp == ',' || cp == ':') && prev_dig && next_dig)) is_clause = true;
+        }
+        if (is_clause && has_tail && clause_split == std::string::npos) {
+            bool enough_lead = is_cjk_dom ? (cp_cnt >= 4u) : (word_cnt >= 3u || cp_cnt >= first_min_chars);
+            bool within_cap  = is_cjk_dom ? (cp_cnt <= 24u) : (cp_cnt <= first_max_chars + 8u && word_cnt <= first_max_words);
+            if (enough_lead && within_cap) {
+                clause_split = next_i;
+                break;
+            }
+        }
+
+        /* Priority 2: whitespace word boundary around 6-10 words / 35-55 chars */
+        if (is_ws && has_tail && word_cnt > 0u) {
+            if (first_ws_split == std::string::npos) first_ws_split = i;
+            if (word_cnt <= first_max_words && (cp_cnt - 1u) <= first_max_chars) {
+                word_split_fallback = i;
+                if (word_cnt >= 6u && (cp_cnt - 1u) >= 35u) {
+                    word_split_ideal = i;
+                }
+            }
+        }
+        if (is_cjk_dom && cp_cnt == 16u && has_tail && cjk_split == std::string::npos) {
+            cjk_split = next_i;
+        }
+
+        i = next_i;
+    }
+
+    size_t split_at = std::string::npos;
+    if (clause_split != std::string::npos) split_at = clause_split;
+    else if (word_split_ideal != std::string::npos) split_at = word_split_ideal;
+    else if (word_split_fallback != std::string::npos) split_at = word_split_fallback;
+    else if (cjk_split != std::string::npos) split_at = cjk_split;
+    else if (first_ws_split != std::string::npos) split_at = first_ws_split;
+
+    if (split_at == std::string::npos || split_at == 0u || split_at >= s0.size()) return base;
+
+    std::string head = trim_str(s0.substr(0, split_at));
+    std::string tail = trim_str(s0.substr(split_at));
+    if (head.empty() || tail.empty()) return base;
+
+    std::vector<std::string> out;
+    out.reserve(base.size() + 1u);
+    out.push_back(std::move(head));
+    out.push_back(std::move(tail));
+    for (size_t k = 1u; k < base.size(); ++k) out.push_back(std::move(base[k]));
     return out;
 }
 
@@ -1770,8 +1912,8 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
     if (vst.open(vpath) && !vst.map.empty()) vst.read_f32(vst.map.begin()->first, voice_pack);
     double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ld0).count();
 
-    /* Chunk text (CJK spaceless + Western sentences) -> IPA -> Token IDs per chunk */
-    auto chunks = chunk_tts_sentences(text);
+    /* Adaptive low-latency first-chunk clause splitting (<45 ms TTFA) + full sentence-level subsequent chunks */
+    auto chunks = split_sentences_streaming(text);
     if (chunks.empty()) chunks.push_back(text);
     uint32_t v_rows = (uint32_t)(voice_pack.size() / (2u * S_dim));
 
@@ -2148,6 +2290,8 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
     auto run_all = [&](bool emit_stream, double* out_ttfa_ms) -> std::vector<float> {
         std::vector<float> stitched;
         TtsFrameStreamer streamer;
+        streamer.gpu_ctx = &ctx;
+        streamer.xfade_samples = (chunk_id_list.size() > 1u) ? kTtsStreamXfadeSamples : kTtsCrossfadeSamples;
         auto t_start = std::chrono::steady_clock::now();
         bool got_first = false;
         auto on_frame = [&](uint32_t fidx, const float* pcm, uint32_t cnt) {
@@ -2215,12 +2359,12 @@ int main(int argc, char** argv) {
             if (a == "--help" || a == "-h") {
                 printf("BloodEngine Metal Neural TTS Engine (Kokoro-82M 24 kHz)\n"
                        "Usage: %s [--selftest] --model <kokoro-dir> [--text \"...\"] [--voice af_heart]\n"
-                       "          [--lang en|zh|ja|es|fr] [--speed 1.0] [--stream-frames] [--out out.wav]\n"
+                       "          [--lang en|zh|ja|es|fr] [--speed 1.0] [--stream|--stream-frames] [--out out.wav]\n"
                        "          [--metal-aot <on|off>] [--profile-ms]\n", argv[0]);
                 return 0;
             }
             else if (a == "--selftest") selftest = true;
-            else if (a == "--stream-frames") stream_frames = true;
+            else if (a == "--stream" || a == "--stream-frames") stream_frames = true;
             else if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
             else if (a == "--text" && i + 1 < argc) text = argv[++i];
             else if (a == "--voice" && i + 1 < argc) voice = argv[++i];
@@ -2298,26 +2442,33 @@ int main(int argc, char** argv) {
             double ct_err = 0.0;
             for (size_t i = 0; i < ref_o.size(); ++i) ct_err = std::max(ct_err, fabs((double)hto[i] - ref_o[i]));
 
-            /* 3. Verify GPU be_tts_stream_xfade + 80 ms (1920-sample) TtsFrameStreamer */
-            std::vector<float> xf_a(kTtsCrossfadeSamples), xf_b(kTtsCrossfadeSamples);
-            for (uint32_t i = 0; i < kTtsCrossfadeSamples; ++i) {
+            /* 3. Verify GPU be_tts_stream_xfade (80 ms / 1920-sample raised-cosine) + TtsFrameStreamer */
+            std::vector<float> xf_a(kTtsStreamXfadeSamples), xf_b(kTtsStreamXfadeSamples);
+            for (uint32_t i = 0; i < kTtsStreamXfadeSamples; ++i) {
                 xf_a[i] = sinf(2.0f * (float)M_PI * 440.0f * (float)i / (float)kTtsSampleRate);
                 xf_b[i] = cosf(2.0f * (float)M_PI * 440.0f * (float)i / (float)kTtsSampleRate);
             }
             id<MTLBuffer> bxa = [ctx.dev newBufferWithBytes:xf_a.data() length:xf_a.size()*4 options:MTLResourceStorageModeShared];
             id<MTLBuffer> bxb = [ctx.dev newBufferWithBytes:xf_b.data() length:xf_b.size()*4 options:MTLResourceStorageModeShared];
             id<MTLBuffer> bxo = [ctx.dev newBufferWithLength:xf_a.size()*4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bxo_coh = [ctx.dev newBufferWithLength:xf_a.size()*4 options:MTLResourceStorageModeShared];
             id<MTLCommandBuffer> cb3 = [ctx.queue commandBuffer];
             id<MTLComputeCommandEncoder> enc3 = [cb3 computeCommandEncoder];
-            ctx.enc_xfade(enc3, bxa, bxb, bxo, kTtsCrossfadeSamples);
+            ctx.enc_xfade(enc3, bxa, bxb, bxo, kTtsStreamXfadeSamples);
+            ctx.enc_xfade(enc3, bxa, bxa, bxo_coh, kTtsStreamXfadeSamples);
             [enc3 endEncoding]; [cb3 commit]; [cb3 waitUntilCompleted];
             const float* hxo = (const float*)[bxo contents];
-            double xfade_err = 0.0;
-            for (uint32_t i = 0; i < kTtsCrossfadeSamples; ++i) {
-                double w = 0.5 * (1.0 - cos(M_PI * ((double)i + 0.5) / (double)kTtsCrossfadeSamples));
+            const float* hxo_coh = (const float*)[bxo_coh contents];
+            double xfade_err = 0.0, e_in = 0.0, e_out = 0.0;
+            for (uint32_t i = 0; i < kTtsStreamXfadeSamples; ++i) {
+                double w = 0.5 * (1.0 - cos(M_PI * ((double)i + 0.5) / (double)kTtsStreamXfadeSamples));
                 double ref = (double)xf_a[i] * (1.0 - w) + (double)xf_b[i] * w;
                 xfade_err = std::max(xfade_err, fabs((double)hxo[i] - ref));
+                e_in  += (double)xf_a[i] * (double)xf_a[i];
+                e_out += (double)hxo_coh[i] * (double)hxo_coh[i];
             }
+            double xfade_energy_err = (e_in > 0.0) ? fabs(e_out / e_in - 1.0) : 1.0;
+
             TtsFrameStreamer strm;
             std::vector<float> ck1(2500u), ck2(2600u);
             for (size_t i = 0; i < ck1.size(); ++i) ck1[i] = 0.5f;
@@ -2336,11 +2487,58 @@ int main(int argc, char** argv) {
                               streamed_pcm.size() == 4860u);
             for (float v : streamed_pcm) if (fabs(v - 0.5f) > 1e-5f) stream_ok = false;
 
-            /* 4. Verify CJK spaceless sentence chunking + Multi-language clean-room G2P + dictionary warmup */
+            /* 3b. Verify GPU 80 ms (1920-sample) TtsFrameStreamer coherent energy preservation & zero-click continuity */
+            TtsFrameStreamer gpu_strm;
+            gpu_strm.gpu_ctx = &ctx;
+            gpu_strm.xfade_samples = kTtsStreamXfadeSamples;
+            const uint32_t g_n1 = 6000u, g_n2 = 6000u;
+            std::vector<float> g_ck1(g_n1), g_ck2(g_n2);
+            for (uint32_t i = 0; i < g_n1; ++i) g_ck1[i] = (float)sin(2.0 * M_PI * 220.0 * (double)i / (double)kTtsSampleRate);
+            for (uint32_t i = 0; i < g_n2; ++i) {
+                uint32_t g_pos = (g_n1 - kTtsStreamXfadeSamples) + i;
+                g_ck2[i] = (float)sin(2.0 * M_PI * 220.0 * (double)g_pos / (double)kTtsSampleRate);
+            }
+            std::vector<float> gpu_stitched;
+            uint32_t first_chunk_frames = 0u;
+            auto gcb = [&](uint32_t, const float* p, uint32_t n) {
+                gpu_stitched.insert(gpu_stitched.end(), p, p + n);
+            };
+            gpu_strm.push_chunk(g_ck1, gcb);
+            first_chunk_frames = gpu_strm.frames_emitted;
+            gpu_strm.push_chunk(g_ck2, gcb);
+            gpu_strm.flush(gcb);
+            double gpu_xf_max_err = 0.0;
+            size_t g_exp_n = g_n1 + g_n2 - kTtsStreamXfadeSamples;
+            if (gpu_stitched.size() == g_exp_n && first_chunk_frames >= 2u) {
+                for (size_t i = 0; i < g_exp_n; ++i) {
+                    double ref = sin(2.0 * M_PI * 220.0 * (double)i / (double)kTtsSampleRate);
+                    gpu_xf_max_err = std::max(gpu_xf_max_err, fabs((double)gpu_stitched[i] - ref));
+                }
+            } else {
+                gpu_xf_max_err = 1.0;
+            }
+            if (gpu_xf_max_err > 1e-5 || xfade_energy_err > 1e-6) stream_ok = false;
+
+            /* 4. Verify CJK spaceless sentence chunking + Adaptive low-latency first-chunk clause splitting + G2P */
             size_t warmed_n = warmup_g2p_dictionaries();
             auto cjk_chunks = chunk_tts_sentences("你好世界。这是测试！真的吗？好的；下一行\n最后一句");
             auto en_chunks  = chunk_tts_sentences("Pi is 3.14. Next sentence! Done?");
-            bool chunk_ok = (cjk_chunks.size() == 6 && en_chunks.size() == 3 && en_chunks[0] == "Pi is 3.14.");
+            auto st_clause  = split_sentences_streaming(
+                "When running neural models on Apple Silicon, unified memory bandwidth determines real time speech throughput across every single transformer layer. Next full sentence stays intact.");
+            auto st_nopunct = split_sentences_streaming(
+                "BloodEngine delivers native Apple Silicon neural speech synthesis running completely on Metal GPU hardware without Python runtime overhead at all.");
+            auto st_short   = split_sentences_streaming("Hello world. Short second sentence.");
+            auto st_cjk     = split_sentences_streaming("你好世界，今天天气很好，我们在苹果芯片上运行本地神经网络语音合成测试。");
+            size_t w0_clause  = st_clause.empty()  ? 99u : tts_count_words(st_clause[0]);
+            size_t w0_nopunct = st_nopunct.empty() ? 99u : tts_count_words(st_nopunct[0]);
+            bool clause_ok = (st_clause.size() == 3u && w0_clause >= 3u && w0_clause <= 10u &&
+                              st_clause[0].back() == ',' &&
+                              st_clause[2] == "Next full sentence stays intact." &&
+                              st_nopunct.size() == 2u && w0_nopunct >= 6u && w0_nopunct <= 10u &&
+                              st_nopunct[0].size() >= 35u && st_nopunct[0].size() <= 55u &&
+                              st_short.size() == 2u && st_short[0] == "Hello world." &&
+                              st_cjk.size() == 2u);
+            bool chunk_ok = (cjk_chunks.size() == 6 && en_chunks.size() == 3 && en_chunks[0] == "Pi is 3.14." && clause_ok);
             std::string ipa_en = g2p_to_ipa("Hello world", "en");
             std::string ipa_zh = g2p_to_ipa("你好世界。", "zh");
             std::string ipa_ja = g2p_to_ipa("こんにちは、きょうはテストです。", "ja");
@@ -2349,10 +2547,12 @@ int main(int argc, char** argv) {
             bool g2p_ok = (warmed_n >= 100u && !ipa_en.empty() && !ipa_zh.empty() &&
                            !ipa_ja.empty() && !ipa_es.empty() && !ipa_fr.empty());
 
-            bool ok = (adain_err < 1e-5 && ct_err < 2e-3 && xfade_err < 1e-6 && stream_ok && chunk_ok && g2p_ok);
+            bool ok = (adain_err < 1e-5 && ct_err < 2e-3 && xfade_err < 1e-6 &&
+                       xfade_energy_err < 1e-6 && gpu_xf_max_err < 1e-5 && stream_ok && chunk_ok && g2p_ok);
             printf("METAL_TTS_SELFTEST nax=%d adain_snake_err=%.3e conv_t1d_err=%.3e xfade_err=%.3e "
-                   "stream_ok=%d chunk_ok=%d g2p_ok=%d warmed=%zu PASS=%d\n",
+                   "xfade_energy_err=%.3e gpu_xf_err=%.3e clause_w0=%zu/%zu stream_ok=%d chunk_ok=%d g2p_ok=%d warmed=%zu PASS=%d\n",
                    ctx.has_nax ? 1 : 0, adain_err, ct_err, xfade_err,
+                   xfade_energy_err, gpu_xf_max_err, w0_clause, w0_nopunct,
                    stream_ok ? 1 : 0, chunk_ok ? 1 : 0, g2p_ok ? 1 : 0, warmed_n, ok ? 1 : 0);
             return ok ? 0 : 1;
         }

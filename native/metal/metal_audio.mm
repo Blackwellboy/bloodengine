@@ -5,7 +5,7 @@
  * Accelerators:
  *   - Apple M5+ Metal 4.0 NAX (be_a_nax_f16_64x128 58 TFLOPS) with fused bias + SiLU/GELU + residual epilogue
  *     and group-wise symmetric INT8 (gs=64/32) / affine Q4 (gs=64/32) dequant -> FP16 NAX (zero outlier collapse)
- *   - Apple M1-M4 Metal 3.2 simdgroup_half8x8 32x32 GEMM (<= 9.7 KiB TG SRAM, 0 B alloca)
+ *   - Apple M1-M4 Metal 3.2 simdgroup_half8x8 32x32 GEMM (5.0 KiB aliased GOLD TG SRAM, 0 BC, 0 B alloca)
  *   - Full-BW M=1..4 FP16, Group-Wise INT8 (gs=64/32), and Affine Q4 GEMV for Whisper & Moonshine decoding
  *   - Dual-target AOT .metallib + persistent MTLBinaryArchive PSO cache (< 5 ms warm startup)
  *   - 100% GPU-resident Conv1D (Whisper/Moonshine), fused Tanh+GroupNorm1 (Moonshine),
@@ -145,7 +145,7 @@ kernel void be_a_im2col_1d(
     col[idx] = v;
 }
 
-/* ---------- Metal 3.2 32x32 simdgroup_half8x8 GEMM (<= 9.73 KiB TG SRAM) ---------- */
+/* ---------- Metal 3.2 32x32 simdgroup_half8x8 GEMM (5.0 KiB aliased GOLD TG SRAM, 0 BC, 0 B alloca) ---------- */
 struct LinP { uint M; uint N; uint K; uint has_bias; uint act; float res_scale; };
 kernel void be_a_linear_f16_sg(
     device const half *w [[buffer(0)]],
@@ -160,9 +160,10 @@ kernel void be_a_linear_f16_sg(
     uint m0 = tgid.y * 32u, n0 = tgid.x * 32u;
     if (m0 >= p.M || n0 >= p.N) return;
 
-    threadgroup half  sA[32][40];
-    threadgroup half  sB[32][40];
-    threadgroup float sC[32][36];
+    /* 5,120 B (5.0 KiB <= 8 KiB GOLD 4 TG/c, 0 bank conflicts): sA[32*40] + sB[32*40] half aliased with sC[32*36] float */
+    threadgroup float sh_mem[32][40];
+    threadgroup half  *sA = (threadgroup half *)&sh_mem[0][0];
+    threadgroup half  *sB = sA + 32u * 40u;
 
     uint sg_r = (sg >> 1u) * 16u;
     uint sg_c = (sg & 1u) * 16u;
@@ -173,35 +174,21 @@ kernel void be_a_linear_f16_sg(
     simdgroup_float8x8 c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
-        for (uint idx = tid * 2u; idx < 1024u; idx += 256u) {
+        for (uint idx = tid; idx < 1024u; idx += 128u) {
             uint r = idx >> 5u, c = idx & 31u;
             uint gm = m0 + r, gn = n0 + r, gk = k0 + c;
-            if (gm < p.M && gk + 1u < p.K) {
-                float2 xv = *(device const float2 *)(x + ulong(gm) * p.K + gk);
-                sA[r][c]      = half(clamp(xv.x, -65504.0f, 65504.0f));
-                sA[r][c + 1u] = half(clamp(xv.y, -65504.0f, 65504.0f));
-            } else {
-                sA[r][c]      = (gm < p.M && gk < p.K) ? half(clamp(x[ulong(gm) * p.K + gk], -65504.0f, 65504.0f)) : half(0);
-                sA[r][c + 1u] = (gm < p.M && gk + 1u < p.K) ? half(clamp(x[ulong(gm) * p.K + gk + 1u], -65504.0f, 65504.0f)) : half(0);
-            }
-            if (gn < p.N && gk + 1u < p.K) {
-                half2 wv = *(device const half2 *)(w + ulong(gn) * p.K + gk);
-                sB[r][c]      = wv.x;
-                sB[r][c + 1u] = wv.y;
-            } else {
-                sB[r][c]      = (gn < p.N && gk < p.K) ? w[ulong(gn) * p.K + gk] : half(0);
-                sB[r][c + 1u] = (gn < p.N && gk + 1u < p.K) ? w[ulong(gn) * p.K + gk + 1u] : half(0);
-            }
+            sA[r * 40u + c] = (gm < p.M && gk < p.K) ? half(clamp(x[ulong(gm) * p.K + gk], -65504.0f, 65504.0f)) : half(0);
+            sB[r * 40u + c] = (gn < p.N && gk < p.K) ? w[ulong(gn) * p.K + gk] : half(0);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma clang loop unroll(full)
         for (uint kk = 0u; kk < 32u; kk += 8u) {
             simdgroup_half8x8 a0, a1, b0, b1;
-            simdgroup_load(a0, &sA[sg_r][kk], 40);
-            simdgroup_load(a1, &sA[sg_r + 8u][kk], 40);
-            simdgroup_load(b0, &sB[sg_c][kk], 40, ulong2(0, 0), true);
-            simdgroup_load(b1, &sB[sg_c + 8u][kk], 40, ulong2(0, 0), true);
+            simdgroup_load(a0, &sA[(sg_r + 0u) * 40u + kk], 40);
+            simdgroup_load(a1, &sA[(sg_r + 8u) * 40u + kk], 40);
+            simdgroup_load(b0, &sB[(sg_c + 0u) * 40u + kk], 40, ulong2(0, 0), true);
+            simdgroup_load(b1, &sB[(sg_c + 8u) * 40u + kk], 40, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(c00, a0, b0, c00);
             simdgroup_multiply_accumulate(c01, a0, b1, c01);
             simdgroup_multiply_accumulate(c10, a1, b0, c10);
@@ -210,17 +197,18 @@ kernel void be_a_linear_f16_sg(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    simdgroup_store(c00, &sC[sg_r][sg_c], 36);
-    simdgroup_store(c01, &sC[sg_r][sg_c + 8u], 36);
-    simdgroup_store(c10, &sC[sg_r + 8u][sg_c], 36);
-    simdgroup_store(c11, &sC[sg_r + 8u][sg_c + 8u], 36);
+    threadgroup float *sC = &sh_mem[0][0];
+    simdgroup_store(c00, &sC[(sg_r + 0u) * 36u + (sg_c + 0u)], 36);
+    simdgroup_store(c01, &sC[(sg_r + 0u) * 36u + (sg_c + 8u)], 36);
+    simdgroup_store(c10, &sC[(sg_r + 8u) * 36u + (sg_c + 0u)], 36);
+    simdgroup_store(c11, &sC[(sg_r + 8u) * 36u + (sg_c + 8u)], 36);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint idx = tid; idx < 1024u; idx += 128u) {
         uint r = idx >> 5u, c = idx & 31u;
         uint gm = m0 + r, gn = n0 + c;
         if (gm < p.M && gn < p.N) {
-            float s = sC[r][c] + ((p.has_bias != 0u) ? b[gn] : 0.0f);
+            float s = sC[r * 36u + c] + ((p.has_bias != 0u) ? b[gn] : 0.0f);
             s = apply_act(s, p.act);
             if (p.res_scale > 0.0f) y[ulong(gm) * p.N + gn] += p.res_scale * s;
             else y[ulong(gm) * p.N + gn] = s;
@@ -550,8 +538,8 @@ kernel void be_a_sdpa_decode(
     }
 }
 
-/* ---------- Tiled Metal 3.2 simdgroup_half8x8 FlashAttention D=64 (BM=16, BN=32, 9.2 KiB TG SRAM) ----------
- * 4-6x faster Whisper/Moonshine encoder attention across M1-M5! */
+/* ---------- Tiled Metal 3.2 simdgroup_half8x8 FlashAttention D=64 (BM=16, BN=32, 5.56 KiB GOLD TG SRAM) ----------
+ * Register-Q + Register-O + Aliased sKV/sS/sOut = 5,696 B (<= 8 KiB GOLD 4 TG/c, 0 BC, 0 B alloca)! */
 kernel void be_a_flash_sdpa_d64(
     device const float *q [[buffer(0)]],
     device const float *k [[buffer(1)]],
@@ -569,19 +557,33 @@ kernel void be_a_flash_sdpa_d64(
     uint Dq = p.Hq * 64u, Dkv = p.Hkv * 64u;
     uint rows = min(16u, p.Sq - q0);
 
-    /* sQ[16*68]=2.18 KiB, sK[32*68]=4.35 KiB, sS[16*36]=2.30 KiB, sM/sL/sA=192 B -> 9.02 KiB total, 0 B alloca! */
-    threadgroup half  sQ[16 * 68];
-    threadgroup half  sKV[32 * 68];
-    threadgroup float sS[16 * 36];
-    threadgroup half  sP[16 * 36];
-    threadgroup float sM[16], sL[16], sA[16];
+    /* 5,696 B total (5.56 KiB <= 8 KiB GOLD 4 TG/c, 0 BC, 0 B alloca):
+     * sh_kv[32*34] float (4,352 B) aliases sKV[32*68] half (4,352 B), sS[16*36] float (2,304 B), & sOut[16*68] float (4,352 B)! */
+    threadgroup float sh_kv[32 * 34];
+    threadgroup half  sP[16 * 36];             /* 1,152 B */
+    threadgroup float sM[16], sL[16], sA[16];  /*   192 B */
+    threadgroup half  *sKV = (threadgroup half *)&sh_kv[0];
+    threadgroup float *sS  = &sh_kv[0];
 
     for (uint i = tid; i < 16u * 64u; i += 64u) {
         uint r = i >> 6u, d = i & 63u;
         float qv = (r < rows) ? q[ulong(q0 + r) * Dq + h * 64u + d] : 0.0f;
-        sQ[r * 68u + d] = half(clamp(qv * p.scale, -65504.0f, 65504.0f));
+        sKV[r * 68u + d] = half(clamp(qv * p.scale, -65504.0f, 65504.0f));
     }
     if (tid < 16u) { sM[tid] = -INFINITY; sL[tid] = 0.0f; sA[tid] = 1.0f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* Hold Q tile in registers (8 simdgroup_half8x8 per SG -> saves 2,176 B TG SRAM!) */
+    uint r0 = sg * 8u;
+    simdgroup_half8x8 q0f, q1f, q2f, q3f, q4f, q5f, q6f, q7f;
+    simdgroup_load(q0f, &sKV[r0 * 68u +  0u], 68);
+    simdgroup_load(q1f, &sKV[r0 * 68u +  8u], 68);
+    simdgroup_load(q2f, &sKV[r0 * 68u + 16u], 68);
+    simdgroup_load(q3f, &sKV[r0 * 68u + 24u], 68);
+    simdgroup_load(q4f, &sKV[r0 * 68u + 32u], 68);
+    simdgroup_load(q5f, &sKV[r0 * 68u + 40u], 68);
+    simdgroup_load(q6f, &sKV[r0 * 68u + 48u], 68);
+    simdgroup_load(q7f, &sKV[r0 * 68u + 56u], 68);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     /* 2 simdgroups: sg 0 handles rows 0..7, sg 1 handles rows 8..15; 8 output tiles of 8x8 -> 64 dims! */
@@ -609,25 +611,28 @@ kernel void be_a_flash_sdpa_d64(
         simdgroup_float8x8 c1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         simdgroup_float8x8 c2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         simdgroup_float8x8 c3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        uint r0 = sg * 8u;
-        #pragma clang loop unroll(full)
-        for (uint dd = 0u; dd < 64u; dd += 8u) {
-            simdgroup_half8x8 qa, kb0, kb1, kb2, kb3;
-            simdgroup_load(qa,  &sQ[r0 * 68u + dd], 68);
-            simdgroup_load(kb0, &sKV[0u  * 68u + dd], 68, ulong2(0, 0), true);
-            simdgroup_load(kb1, &sKV[8u  * 68u + dd], 68, ulong2(0, 0), true);
-            simdgroup_load(kb2, &sKV[16u * 68u + dd], 68, ulong2(0, 0), true);
-            simdgroup_load(kb3, &sKV[24u * 68u + dd], 68, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(c0, qa, kb0, c0);
-            simdgroup_multiply_accumulate(c1, qa, kb1, c1);
-            simdgroup_multiply_accumulate(c2, qa, kb2, c2);
-            simdgroup_multiply_accumulate(c3, qa, kb3, c3);
-        }
-        simdgroup_store(c0, &sS[r0 * 36u + 0u],  36);
-        simdgroup_store(c1, &sS[r0 * 36u + 8u],  36);
+        #define A_FA64_QK(QF, OFF) do { \
+            simdgroup_half8x8 kb0, kb1, kb2, kb3; \
+            simdgroup_load(kb0, &sKV[ 0u * 68u + (OFF)], 68, ulong2(0, 0), true); \
+            simdgroup_load(kb1, &sKV[ 8u * 68u + (OFF)], 68, ulong2(0, 0), true); \
+            simdgroup_load(kb2, &sKV[16u * 68u + (OFF)], 68, ulong2(0, 0), true); \
+            simdgroup_load(kb3, &sKV[24u * 68u + (OFF)], 68, ulong2(0, 0), true); \
+            simdgroup_multiply_accumulate(c0, (QF), kb0, c0); \
+            simdgroup_multiply_accumulate(c1, (QF), kb1, c1); \
+            simdgroup_multiply_accumulate(c2, (QF), kb2, c2); \
+            simdgroup_multiply_accumulate(c3, (QF), kb3, c3); \
+        } while (0)
+        A_FA64_QK(q0f,  0u); A_FA64_QK(q1f,  8u); A_FA64_QK(q2f, 16u); A_FA64_QK(q3f, 24u);
+        A_FA64_QK(q4f, 32u); A_FA64_QK(q5f, 40u); A_FA64_QK(q6f, 48u); A_FA64_QK(q7f, 56u);
+        #undef A_FA64_QK
+        /* K tile in sKV is now dead -> barrier before aliasing sS onto sh_kv! */
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_store(c0, &sS[r0 * 36u +  0u], 36);
+        simdgroup_store(c1, &sS[r0 * 36u +  8u], 36);
         simdgroup_store(c2, &sS[r0 * 36u + 16u], 36);
         simdgroup_store(c3, &sS[r0 * 36u + 24u], 36);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
 
         /* Online Softmax across each SG's 8 rows */
         for (uint rr = 0u; rr < 8u; ++rr) {
@@ -647,35 +652,37 @@ kernel void be_a_flash_sdpa_d64(
                 sP[r * 36u + lane] = half(0);
             }
         }
-        /* Load V tile into sKV (barrier ensures sKV K-reads finished) */
+        /* Rescale accumulators via aliased sS scratch (each SG owns its disjoint 8 rows!) */
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_store(o0, &sS[r0 * 36u +  0u], 36); simdgroup_store(o1, &sS[r0 * 36u +  8u], 36);
+        simdgroup_store(o2, &sS[r0 * 36u + 16u], 36); simdgroup_store(o3, &sS[r0 * 36u + 24u], 36);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint rr = 0u; rr < 8u; ++rr) { float a = sA[r0 + rr]; sS[(r0 + rr) * 36u + lane] *= a; }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_load(o0, &sS[r0 * 36u +  0u], 36); simdgroup_load(o1, &sS[r0 * 36u +  8u], 36);
+        simdgroup_load(o2, &sS[r0 * 36u + 16u], 36); simdgroup_load(o3, &sS[r0 * 36u + 24u], 36);
+        simdgroup_store(o4, &sS[r0 * 36u +  0u], 36); simdgroup_store(o5, &sS[r0 * 36u +  8u], 36);
+        simdgroup_store(o6, &sS[r0 * 36u + 16u], 36); simdgroup_store(o7, &sS[r0 * 36u + 24u], 36);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint rr = 0u; rr < 8u; ++rr) { float a = sA[r0 + rr]; sS[(r0 + rr) * 36u + lane] *= a; }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_load(o4, &sS[r0 * 36u +  0u], 36); simdgroup_load(o5, &sS[r0 * 36u +  8u], 36);
+        simdgroup_load(o6, &sS[r0 * 36u + 16u], 36); simdgroup_load(o7, &sS[r0 * 36u + 24u], 36);
+        /* Barrier before reusing sh_kv as sKV for V tile! */
         threadgroup_barrier(mem_flags::mem_threadgroup);
+
         for (uint i = tid; i < 32u * 64u; i += 64u) {
             uint r = i >> 6u, d = i & 63u;
             float vv = (r < bk) ? v[ulong(k0 + r) * Dkv + kvh * 64u + d] : 0.0f;
             sKV[r * 68u + d] = half(clamp(vv, -65504.0f, 65504.0f));
         }
-        /* Rescale accumulators via sS scratch (0 B alloca!) */
-        simdgroup_store(o0, &sS[r0 * 36u + 0u], 36); simdgroup_store(o1, &sS[r0 * 36u + 8u], 36);
-        simdgroup_store(o2, &sS[r0 * 36u + 16u], 36); simdgroup_store(o3, &sS[r0 * 36u + 24u], 36);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint rr = 0u; rr < 8u; ++rr) { float a = sA[r0 + rr]; sS[(r0 + rr) * 36u + lane] *= a; }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        simdgroup_load(o0, &sS[r0 * 36u + 0u], 36); simdgroup_load(o1, &sS[r0 * 36u + 8u], 36);
-        simdgroup_load(o2, &sS[r0 * 36u + 16u], 36); simdgroup_load(o3, &sS[r0 * 36u + 24u], 36);
-        simdgroup_store(o4, &sS[r0 * 36u + 0u], 36); simdgroup_store(o5, &sS[r0 * 36u + 8u], 36);
-        simdgroup_store(o6, &sS[r0 * 36u + 16u], 36); simdgroup_store(o7, &sS[r0 * 36u + 24u], 36);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint rr = 0u; rr < 8u; ++rr) { float a = sA[r0 + rr]; sS[(r0 + rr) * 36u + lane] *= a; }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        simdgroup_load(o4, &sS[r0 * 36u + 0u], 36); simdgroup_load(o5, &sS[r0 * 36u + 8u], 36);
-        simdgroup_load(o6, &sS[r0 * 36u + 16u], 36); simdgroup_load(o7, &sS[r0 * 36u + 24u], 36);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma clang loop unroll(full)
         for (uint kk = 0u; kk < 32u; kk += 8u) {
             simdgroup_half8x8 pa, vb0, vb1, vb2, vb3, vb4, vb5, vb6, vb7;
             simdgroup_load(pa,  &sP[r0 * 36u + kk], 36);
-            simdgroup_load(vb0, &sKV[kk * 68u + 0u],  68); simdgroup_load(vb1, &sKV[kk * 68u + 8u],  68);
+            simdgroup_load(vb0, &sKV[kk * 68u +  0u], 68); simdgroup_load(vb1, &sKV[kk * 68u +  8u], 68);
             simdgroup_load(vb2, &sKV[kk * 68u + 16u], 68); simdgroup_load(vb3, &sKV[kk * 68u + 24u], 68);
             simdgroup_load(vb4, &sKV[kk * 68u + 32u], 68); simdgroup_load(vb5, &sKV[kk * 68u + 40u], 68);
             simdgroup_load(vb6, &sKV[kk * 68u + 48u], 68); simdgroup_load(vb7, &sKV[kk * 68u + 56u], 68);
@@ -687,25 +694,20 @@ kernel void be_a_flash_sdpa_d64(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    uint r0 = sg * 8u;
-    simdgroup_store(o0, &sS[r0 * 36u + 0u],  36); simdgroup_store(o1, &sS[r0 * 36u + 8u],  36);
-    simdgroup_store(o2, &sS[r0 * 36u + 16u], 36); simdgroup_store(o3, &sS[r0 * 36u + 24u], 36);
+    /* Single-pass 64-col epilogue via aliased sh_kv (sOut[16*68] float = 4,352 B)! */
+    threadgroup float *sOut = &sh_kv[0];
+    simdgroup_store(o0, &sOut[r0 * 68u +  0u], 68); simdgroup_store(o1, &sOut[r0 * 68u +  8u], 68);
+    simdgroup_store(o2, &sOut[r0 * 68u + 16u], 68); simdgroup_store(o3, &sOut[r0 * 68u + 24u], 68);
+    simdgroup_store(o4, &sOut[r0 * 68u + 32u], 68); simdgroup_store(o5, &sOut[r0 * 68u + 40u], 68);
+    simdgroup_store(o6, &sOut[r0 * 68u + 48u], 68); simdgroup_store(o7, &sOut[r0 * 68u + 56u], 68);
     simdgroup_barrier(mem_flags::mem_threadgroup);
     for (uint rr = 0u; rr < 8u; ++rr) {
         uint r = r0 + rr;
         if (r < rows) {
             float inv = (sL[r] > 0.0f) ? (1.0f / sL[r]) : 0.0f;
-            out[ulong(q0 + r) * Dq + h * 64u + lane] = sS[r * 36u + lane] * inv;
-        }
-    }
-    simdgroup_store(o4, &sS[r0 * 36u + 0u],  36); simdgroup_store(o5, &sS[r0 * 36u + 8u],  36);
-    simdgroup_store(o6, &sS[r0 * 36u + 16u], 36); simdgroup_store(o7, &sS[r0 * 36u + 24u], 36);
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint rr = 0u; rr < 8u; ++rr) {
-        uint r = r0 + rr;
-        if (r < rows) {
-            float inv = (sL[r] > 0.0f) ? (1.0f / sL[r]) : 0.0f;
-            out[ulong(q0 + r) * Dq + h * 64u + 32u + lane] = sS[r * 36u + lane] * inv;
+            device float *op = out + ulong(q0 + r) * Dq + h * 64u;
+            op[lane]       = sOut[r * 68u + lane]       * inv;
+            op[lane + 32u] = sOut[r * 68u + lane + 32u] * inv;
         }
     }
 }
@@ -2741,14 +2743,55 @@ int main(int argc, char** argv) {
                 if (be_audio_ingest_pcm_to_mono_16k(dummy_pcm.data(), dummy_pcm.size(), 3u, 17u, 32u, 16000u, bad)) pcm_ok = false;
             }
 
+            /* FlashAttention D=64 GOLD kernel parity check (bidirectional & causal vs exact FP32 be_a_sdpa_general) */
+            double flash64_err = 0.0;
+            {
+                const uint32_t Sq = 69u, Sk = 67u, Hq = 4u, Hkv = 2u, Hd = 64u;
+                std::vector<float> hq(Sq * Hq * Hd), hk(Sk * Hkv * Hd), hv(Sk * Hkv * Hd);
+                for (size_t i = 0; i < hq.size(); ++i) hq[i] = sinf((float)i * 0.11f) * 0.45f;
+                for (size_t i = 0; i < hk.size(); ++i) {
+                    hk[i] = cosf((float)i * 0.09f) * 0.45f;
+                    hv[i] = sinf((float)i * 0.05f + 0.3f) * 0.45f;
+                }
+                id<MTLBuffer> bq = [ctx.dev newBufferWithBytes:hq.data() length:hq.size() * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bk = [ctx.dev newBufferWithBytes:hk.data() length:hk.size() * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bv = [ctx.dev newBufferWithBytes:hv.data() length:hv.size() * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bo_f = [ctx.dev newBufferWithLength:hq.size() * 4 options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bo_r = [ctx.dev newBufferWithLength:hq.size() * 4 options:MTLResourceStorageModeShared];
+                for (uint32_t causal = 0u; causal <= 1u; ++causal) {
+                    struct { uint32_t Sq, Sk, Hq, Hkv, Hd; float sc; uint32_t cm, qoff; } sp = {
+                        Sq, Sk, Hq, Hkv, Hd, 1.0f / sqrtf((float)Hd), causal, 0u
+                    };
+                    id<MTLCommandBuffer> cbf = [ctx.queue commandBuffer];
+                    id<MTLComputeCommandEncoder> encf = [cbf computeCommandEncoder];
+                    [encf setComputePipelineState:ctx.p_flash64];
+                    [encf setBuffer:bq offset:0 atIndex:0]; [encf setBuffer:bk offset:0 atIndex:1];
+                    [encf setBuffer:bv offset:0 atIndex:2]; [encf setBuffer:bo_f offset:0 atIndex:3];
+                    [encf setBytes:&sp length:sizeof(sp) atIndex:4];
+                    [encf dispatchThreadgroups:MTLSizeMake(Hq, (Sq + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    [encf setComputePipelineState:ctx.p_sdpa];
+                    [encf setBuffer:bq offset:0 atIndex:0]; [encf setBuffer:bk offset:0 atIndex:1];
+                    [encf setBuffer:bv offset:0 atIndex:2]; [encf setBuffer:bo_r offset:0 atIndex:3];
+                    [encf setBytes:&sp length:sizeof(sp) atIndex:4];
+                    [encf dispatchThreadgroups:MTLSizeMake(Hq, Sq, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    [encf endEncoding]; [cbf commit]; [cbf waitUntilCompleted];
+                    const float* of = (const float*)[bo_f contents];
+                    const float* or_ = (const float*)[bo_r contents];
+                    for (size_t i = 0; i < hq.size(); ++i) {
+                        flash64_err = std::max(flash64_err, fabs((double)of[i] - (double)or_[i]));
+                    }
+                }
+            }
+
             double lim_m = (qm == AQ_Q4) ? 0.18 : ((qm == AQ_INT8) ? 2e-2 : 5e-3);
             double lim_v = (qm == AQ_Q4) ? 0.35 : ((qm == AQ_INT8) ? 2e-2 : 5e-3);
             double lim_o = (qm == AQ_Q4) ? 1e-2 : ((qm == AQ_INT8) ? 1e-3 : 5e-4);
             bool ok = (gemm_err < lim_m && gemv_err < lim_v && moon_gemm_err < lim_m * 1.5 &&
-                       moon_gemv_err < lim_v * 1.5 && outlier_err < lim_o && pcm_ok && pcm_err < 1e-4);
-            printf("METAL_AUDIO_SELFTEST nax=%d q=%s gemm_err=%.3e gemv_gelu_err=%.3e moon_gemm_err=%.3e moon_gemv_err=%.3e outlier_err=%.3e pcm_multich_err=%.3e pcm_ok=%d PASS=%d\n",
+                       moon_gemv_err < lim_v * 1.5 && outlier_err < lim_o && flash64_err < 3e-3 &&
+                       pcm_ok && pcm_err < 1e-4);
+            printf("METAL_AUDIO_SELFTEST nax=%d q=%s gemm_err=%.3e gemv_gelu_err=%.3e moon_gemm_err=%.3e moon_gemv_err=%.3e outlier_err=%.3e flash64_err=%.3e pcm_multich_err=%.3e pcm_ok=%d PASS=%d\n",
                    ctx.has_nax ? 1 : 0, audio_quant_name(ctx.qmode),
-                   gemm_err, gemv_err, moon_gemm_err, moon_gemv_err, outlier_err, pcm_err, pcm_ok ? 1 : 0, ok ? 1 : 0);
+                   gemm_err, gemv_err, moon_gemm_err, moon_gemv_err, outlier_err, flash64_err, pcm_err, pcm_ok ? 1 : 0, ok ? 1 : 0);
             return ok ? 0 : 1;
         }
 

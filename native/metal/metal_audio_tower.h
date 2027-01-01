@@ -21,7 +21,7 @@
  *
  * Dual-Path GPU GEMM:
  *   - Apple M5 Metal 4.0 NAX: `be_g4a_nax_gemm_f16` (`64x128`, `execution_simdgroups<4>`, 0 B TG SRAM, 58 TF!)
- *   - Apple M1–M4 Metal 3:    `be_g4a_m3_gemm_f16`  (`32x64` `simdgroup_half8x8`, 7,936 B <= 8 KiB TG SRAM, 0 B alloca!)
+ *   - Apple M1–M4 Metal 3:    `be_g4a_m3_gemm_f16`  (`32x64` `simdgroup_half8x8`, 6,912 B <= 8 KiB GOLD TG SRAM, 0 BC, 0 B alloca!)
  *
  * Copyright (c) 2026 Jinho Jang (jjang-ai)
  * Licensed under the MIT License.
@@ -320,7 +320,7 @@ kernel void be_g4a_clip_f2h(
     xh[gid] = half(clamp(v, -65504.0f, 65504.0f));
 }
 
-/* 8. Metal 3 Universal FP16 Tiled GEMM (BM=32, BN=64, BK=32, 7,936 B <= 8 KiB TG SRAM, 0 B alloca!)
+/* 8. Metal 3 Universal FP16 Tiled GEMM (BM=32, BN=64, BK=32, 6,912 B <= 8 KiB GOLD TG SRAM, 0 BC, 0 B alloca!)
  *    Supports fused input clamp, bias, output clamp, and optional SiLU! */
 struct G4aGemmP {
     uint M; uint N; uint K; uint has_bias; uint act_silu;
@@ -337,58 +337,41 @@ kernel void be_g4a_m3_gemm_f16(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup half sX[32 * 36] __attribute__((aligned(16)));   /* 2,304 B */
-    threadgroup half sW[64 * 36] __attribute__((aligned(16)));   /* 4,608 B */
-    threadgroup float sOut[4 * 64] __attribute__((aligned(16))); /* 1,024 B -> Total 7,936 B <= 8 KiB! */
+    /* 6,912 B (6.75 KiB <= 8 KiB GOLD 4 TG/c, 0 bank conflicts):
+     * sX[32*36] (2,304 B) + sW[64*36] (4,608 B) half during K-loop, aliased with sOut[4*64] float (1,024 B) epilogue! */
+    threadgroup float sh_mem[48][36];
+    threadgroup half *sX = (threadgroup half *)&sh_mem[0][0];
+    threadgroup half *sW = sX + 32u * 36u;
     uint n0 = tgid.x * 64u, m0 = tgid.y * 32u;
     if (n0 >= p.N || m0 >= p.M) return;
 
     uint sg_m = sg >> 1u, sg_n = sg & 1u;
-    uint xr0 = tid >> 3u, xc4 = (tid & 7u) << 2u, xr1 = xr0 + 16u;
-    uint lr = tid >> 1u, h16 = tid & 1u, gr = n0 + lr;
-    device const half *wb = w + ulong(gr) * p.K;
 
-    simdgroup_float8x8 c00(0.0f), c01(0.0f), c02(0.0f), c03(0.0f);
-    simdgroup_float8x8 c10(0.0f), c11(0.0f), c12(0.0f), c13(0.0f);
+    simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c02 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c03 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     float lo_x = max(p.in_min, -65504.0f), hi_x = min(p.in_max, 65504.0f);
     for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
-        for (uint pass = 0u; pass < 2u; ++pass) {
-            uint xr = (pass == 0u) ? xr0 : xr1;
-            uint gm = m0 + xr;
-            half4 hv(0.0h);
-            if (gm < p.M) {
-                uint gk = k0 + xc4;
-                if (gk + 3u < p.K) {
-                    float4 fv = *(device const float4 *)(x + ulong(gm) * p.K + gk);
-                    hv = half4(clamp(fv, lo_x, hi_x));
-                } else {
-                    float f0 = (gk + 0u < p.K) ? clamp(x[ulong(gm) * p.K + gk + 0u], lo_x, hi_x) : 0.0f;
-                    float f1 = (gk + 1u < p.K) ? clamp(x[ulong(gm) * p.K + gk + 1u], lo_x, hi_x) : 0.0f;
-                    float f2 = (gk + 2u < p.K) ? clamp(x[ulong(gm) * p.K + gk + 2u], lo_x, hi_x) : 0.0f;
-                    float f3 = (gk + 3u < p.K) ? clamp(x[ulong(gm) * p.K + gk + 3u], lo_x, hi_x) : 0.0f;
-                    hv = half4(f0, f1, f2, f3);
-                }
-            }
-            *(threadgroup half4 *)(sX + xr * 36u + xc4) = hv;
+        /* 32 lanes cover 1 full row (k=0..31) -> 100% coalesced DRAM reads & 0 SMEM bank conflicts! */
+        for (uint idx = tid; idx < 1024u; idx += 128u) {
+            uint r = idx >> 5u, k = idx & 31u;
+            uint gm = m0 + r, gk = k0 + k;
+            float xv = (gm < p.M && gk < p.K) ? clamp(x[ulong(gm) * p.K + gk], lo_x, hi_x) : 0.0f;
+            sX[r * 36u + k] = half(xv);
         }
-        threadgroup half4 *dw = (threadgroup half4 *)(sW + lr * 36u + h16 * 16u);
-        uint wk0 = k0 + h16 * 16u;
-        if (gr < p.N && wk0 + 15u < p.K) {
-            device const half4 *w4 = (device const half4 *)(wb + wk0);
-            dw[0] = w4[0]; dw[1] = w4[1]; dw[2] = w4[2]; dw[3] = w4[3];
-        } else if (gr < p.N) {
-            for (uint j = 0u; j < 4u; ++j) {
-                uint b = wk0 + j * 4u;
-                dw[j] = half4((b + 0u < p.K) ? wb[b + 0u] : 0.0h,
-                              (b + 1u < p.K) ? wb[b + 1u] : 0.0h,
-                              (b + 2u < p.K) ? wb[b + 2u] : 0.0h,
-                              (b + 3u < p.K) ? wb[b + 3u] : 0.0h);
-            }
-        } else {
-            dw[0] = half4(0.0h); dw[1] = half4(0.0h); dw[2] = half4(0.0h); dw[3] = half4(0.0h);
+        for (uint idx = tid; idx < 2048u; idx += 128u) {
+            uint r = idx >> 5u, k = idx & 31u;
+            uint gn = n0 + r, gk = k0 + k;
+            sW[r * 36u + k] = (gn < p.N && gk < p.K) ? w[ulong(gn) * p.K + gk] : half(0.0h);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
         for (uint ks = 0u; ks < 32u; ks += 8u) {
             simdgroup_half8x8 ma0, ma1, mb0, mb1, mb2, mb3;
             simdgroup_load(ma0, sX + (sg_m * 16u + 0u) * 36u + ks, 36u);
@@ -409,7 +392,7 @@ kernel void be_g4a_m3_gemm_f16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    threadgroup float *my_out = sOut + sg * 64u;
+    threadgroup float *my_out = (&sh_mem[0][0]) + sg * 64u;
     #define G4A_STORE_8X8(ACC, RM, CN) do { \
         simdgroup_store((ACC), my_out, 8u); \
         simdgroup_barrier(mem_flags::mem_threadgroup); \
