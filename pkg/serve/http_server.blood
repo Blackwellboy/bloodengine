@@ -6018,10 +6018,11 @@ priv fn effective_tool_defs_and_directive(
     (filtered, directive)
 }
 
-/// Qwen4 and Stego keep the thinking of earlier turns unless the request says otherwise, Hy4.1's only when
-/// tools are offered. The others drop it.
+/// The own forms of Qwen4, Stego and Ling keep the thinking of earlier turns unless the request says otherwise, those
+/// of Hy4.1 and DeepSeek-V4.1 only when tools are offered. The others drop it.
 priv fn keeps_old_thinking(parsed: ParsedInferenceRequest, family: ChatTemplateFamily) -> bool {
-    parsed.preserve_thinking ?? (family == .Qwen4 || family == .Stego || (family == .Hy41 && !parsed.tool_defs.is_empty()))
+    parsed.preserve_thinking ?? (family == .Qwen4 || family == .Stego || family == .Ling33
+        || ((family == .Hy41 || family == .DeepSeekV41) && !parsed.tool_defs.is_empty()))
 }
 
 priv fn state_tokenizer_bos_eos_strings(state: HttpServerState) -> (str, str) {
@@ -6099,7 +6100,7 @@ priv fn apply_family_message_transforms(
     } else {
         messages.to_vec()
     }
-    if fam == .Ling33 {
+    if fam == .Bailing {
         let mode: BailingThinkingDirectiveMode = if bailing_template_reads_enable_thinking(tok_tpl) {
             .TemplateReadsKwarg
         } else {
