@@ -3377,7 +3377,7 @@ static inline int be_ssd_elz2_pack_page_int8(
         uint8_t delta_tag = 0u;
         uint8_t dbuf[4096];
         const uint8_t *enc_src = src;
-        if (page_len >= 1024u) {
+        if (page_len > 1024u) {
             uint32_t sum_raw = 0u, sum_d512 = 0u, sum_d1024 = 0u;
             for (size_t k = 0u; k < 32u; ++k) {
                 size_t idx = 1024u + ((k * 97u) % (page_len - 1024u));
