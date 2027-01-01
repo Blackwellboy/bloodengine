@@ -37,7 +37,7 @@
  *   - Non-volatile 128-bit streaming loads (`ld.global.nc.L1::no_allocate.v4.u32`)
  *   - Strictly valid Programmatic Dependent Launch (`BE_PDL_ENTRY()` before loads,
  *     `BE_PDL_TAIL()` strictly after final global stores)
- *   - Law-7 strict 0-ULP batch invariance (`M=1 == M=2..8`) across decode & verify kernels
+ *   - Law-7 strict 0-ULP batch invariance (`M=1 == M=2..16`) across decode & verify kernels
  *
  * Copyright (c) 2026 Jinho Jang (jjang-ai)
  * Licensed under the MIT License.
@@ -2483,6 +2483,468 @@ void k_k31_ragged_jangt_w2_slots(
         } else if (row < N_lat && lane == 0u) {
             down_slots[static_cast<size_t>(slot) * N_lat + row] = 0.0f;
         }
+    }
+    BE_PDL_TAIL();
+}
+
+/* 4H1. 1-CTA GPU Local-Expert Grouper (M_slots <= 256 -> groups of up to G=4 slots per local expert).
+ *      Filters ep_start <= gid < ep_end and packs matching local experts into G<=4 groups.
+ *      Grid: 1 block, Block: 256 threads. Zero host sync, 100% CUDA-Graph safe, PDL-clean! */
+__global__ __launch_bounds__(256, 1)
+void k_k31_group_local_slots_m16(
+    const int32_t* __restrict__ topk_ids,    /* [M_slots] (M_slots <= 256) */
+    int32_t*       __restrict__ grp_le,      /* [M_slots] local expert id (gid - ep_start) */
+    uint32_t*      __restrict__ grp_cnt,     /* [M_slots] slots in group (1..4) */
+    uint32_t*      __restrict__ grp_slots,   /* [M_slots * 4] slot indices (0..M_slots-1) */
+    uint32_t*      __restrict__ d_num_groups,/* [1] active local group count */
+    uint32_t M_slots, uint32_t ep_start, uint32_t ep_end)
+{
+    BE_PDL_ENTRY();
+    __shared__ uint16_t s_map[1024];
+    __shared__ int32_t  s_ids[256];
+    __shared__ int32_t  s_le[256];
+    __shared__ uint32_t s_cnt[256];
+    __shared__ uint32_t s_slots[256][4];
+    __shared__ uint32_t s_n_groups;
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t p_lim = (M_slots <= 256u) ? M_slots : 256u;
+
+    for (uint32_t i = tid; i < 1024u; i += 256u) {
+        s_map[i] = 0xFFFFu;
+    }
+    if (tid < p_lim) {
+        s_ids[tid] = topk_ids[tid];
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint32_t n_g = 0u;
+        for (uint32_t p = 0u; p < p_lim; ++p) {
+            const int32_t gid = s_ids[p];
+            if (gid < static_cast<int32_t>(ep_start) || gid >= static_cast<int32_t>(ep_end)) {
+                continue;
+            }
+            const uint32_t le = static_cast<uint32_t>(gid) - ep_start;
+            uint32_t g = 0xFFFFu;
+            if (le < 1024u) {
+                const uint16_t cur = s_map[le];
+                if (cur != 0xFFFFu && s_cnt[cur] < 4u) {
+                    g = cur;
+                }
+            } else {
+                for (uint32_t q = 0u; q < n_g; ++q) {
+                    if (static_cast<uint32_t>(s_le[q]) == le && s_cnt[q] < 4u) {
+                        g = q;
+                        break;
+                    }
+                }
+            }
+            if (g == 0xFFFFu) {
+                g = n_g++;
+                if (le < 1024u) {
+                    s_map[le] = static_cast<uint16_t>(g);
+                }
+                s_le[g]  = static_cast<int32_t>(le);
+                s_cnt[g] = 0u;
+            }
+            const uint32_t idx = s_cnt[g]++;
+            s_slots[g][idx] = p;
+        }
+        s_n_groups      = n_g;
+        d_num_groups[0] = n_g;
+    }
+    __syncthreads();
+
+    const uint32_t n_g = s_n_groups;
+    if (tid < n_g) {
+        const uint32_t c  = s_cnt[tid];
+        const uint32_t s0 = s_slots[tid][0];
+        grp_le[tid]  = s_le[tid];
+        grp_cnt[tid] = c;
+        grp_slots[tid * 4u + 0u] = s0;
+        grp_slots[tid * 4u + 1u] = (c > 1u) ? s_slots[tid][1] : s0;
+        grp_slots[tid * 4u + 2u] = (c > 2u) ? s_slots[tid][2] : s0;
+        grp_slots[tid * 4u + 3u] = (c > 3u) ? s_slots[tid][3] : s0;
+    }
+    __syncthreads();
+    BE_PDL_TAIL();
+}
+
+/* 4H2. Tiled-SMEM Expert-Deduplicated Ragged JANGT W1 + W3 + SiTU-GLU (G <= 4 slots/group).
+ *      Uses 4 KiB bank-conflict-free tiled SMEM (s_xt[4][64] float4) instead of 16 KiB s_x[4096],
+ *      decodes w1/w3 ONCE per q0 tile, and accumulates ag0..3 / au0..3 in the EXACT FP32 fmaf
+ *      order as k_k31_ragged_jangt_w13_situ -> 0-ULP Law-7 bit-identical!
+ *      Grid: dim3((N_ff + 7) / 8, max_groups), Block: 256 (8 warps = 8 rows/CTA). */
+__global__ __launch_bounds__(256, 4)
+void k_k31_ragged_jangt_w13_situ_grp4(
+    const float*    __restrict__ x_rot,       /* [M_slots, K_in] FP32 (K_in % 128 == 0) */
+    const int32_t*  __restrict__ grp_le,      /* [max_groups] local expert id */
+    const uint32_t* __restrict__ grp_cnt,     /* [max_groups] 1..4 */
+    const uint32_t* __restrict__ grp_slots,   /* [max_groups * 4] slot indices */
+    const uint32_t* __restrict__ d_num_groups,/* [1] active group count */
+    const uint64_t* __restrict__ w1_ptrs,     /* [E_loc] device ptrs to uint32_t[N_ff, W] */
+    const uint64_t* __restrict__ w3_ptrs,     /* [E_loc] device ptrs to uint32_t[N_ff, W] */
+    const int32_t*  __restrict__ w1_W,        /* [E_loc] words per row */
+    const int32_t*  __restrict__ p0_arr,      /* [E_loc] */
+    const int32_t*  __restrict__ p1_arr,      /* [E_loc] */
+    const __half*   __restrict__ w1_scale,    /* [E_loc, N_ff] */
+    const __half*   __restrict__ w3_scale,    /* [E_loc, N_ff] */
+    const __half*   __restrict__ w2_inv_su,   /* [E_loc, N_ff] optional pre-folded w2 inv_dpre*su */
+    float*          __restrict__ mid_out,     /* [M_slots, N_ff] FP32 */
+    uint32_t N_ff, uint32_t K_in,
+    float beta = kSituBeta, float lin_beta = kSituLinearBeta)
+{
+    BE_PDL_ENTRY();
+    const uint32_t g = blockIdx.y;
+    if (g < __ldg(d_num_groups) && (K_in & 127u) == 0u && K_in > 0u) {
+        const uint32_t tid      = threadIdx.x;
+        const uint32_t warp     = tid >> 5u;
+        const uint32_t lane     = tid & 31u;
+        const uint32_t row      = blockIdx.x * 8u + warp;
+        const bool     row_ok   = (row < N_ff);
+
+        const uint32_t le       = static_cast<uint32_t>(__ldg(&grp_le[g]));
+        const uint32_t cnt      = __ldg(&grp_cnt[g]);
+
+        /* 4 KiB bank-conflict-free tiled SMEM: 4 slots x 64 float4 (256 floats/tile) */
+        __shared__ float4 s_xt[4][64];
+
+        const uint32_t load_s   = tid >> 6u;
+        const uint32_t load_f4  = tid & 63u;
+        const uint32_t load_swz = load_f4 ^ ((load_f4 >> 3u) & 1u);
+        const float*   my_x     = (load_s < cnt)
+            ? (x_rot + static_cast<size_t>(__ldg(&grp_slots[g * 4u + load_s])) * K_in)
+            : nullptr;
+
+        const uint32_t f4_a     = (lane << 1u) ^ ((lane >> 2u) & 1u);
+        const uint32_t f4_b     = f4_a ^ 1u;
+
+        const uint32_t W        = static_cast<uint32_t>(__ldg(&w1_W[le]));
+        const uint32_t p0       = static_cast<uint32_t>(__ldg(&p0_arr[le]));
+        const uint32_t p1       = static_cast<uint32_t>(__ldg(&p1_arr[le]));
+        const uint32_t step_bits = 2u * (p0 + p1);
+        const uint32_t sh1      = p1;
+        const uint32_t sh2      = p0 + p1;
+        const uint32_t sh3      = p0 + 2u * p1;
+        const uint32_t Q_in     = K_in >> 3u;
+        const uint32_t max_span = ((31u * step_bits + 43u) >> 5u) + 1u;
+
+        const uint32_t* w1r = row_ok
+            ? (reinterpret_cast<const uint32_t*>(__ldg(&w1_ptrs[le])) + static_cast<size_t>(row) * W)
+            : nullptr;
+        const uint32_t* w3r = row_ok
+            ? (reinterpret_cast<const uint32_t*>(__ldg(&w3_ptrs[le])) + static_cast<size_t>(row) * W)
+            : nullptr;
+
+        float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+        float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+
+        for (uint32_t q0 = 0u; q0 < Q_in; q0 += 32u) {
+            if (load_s < cnt) {
+                const uint32_t col = (q0 << 3u) + (load_f4 << 2u);
+                if (col < K_in) {
+                    s_xt[load_s][load_swz] = *reinterpret_cast<const float4*>(my_x + col);
+                }
+            }
+            const uint32_t w_base = (q0 * step_bits) >> 5u;
+            uint32_t rw1 = 0u;
+            uint32_t rw3 = 0u;
+            if (row_ok) {
+                const uint32_t wi_load = w_base + lane;
+                if ((lane <= max_span) && (wi_load < W)) {
+                    rw1 = k31_ld_stream_u32(w1r + wi_load);
+                    rw3 = k31_ld_stream_u32(w3r + wi_load);
+                }
+            }
+            __syncthreads();
+
+            if (row_ok) {
+                const uint32_t q     = q0 + lane;
+                const uint32_t bit0  = q * step_bits;
+                const uint32_t w_rel = (bit0 >> 5u) - w_base;
+                const uint32_t sh    = bit0 & 31u;
+
+                const uint32_t lo1 = __shfl_sync(0xFFFFFFFFu, rw1, static_cast<int>(w_rel));
+                const uint32_t hi1 = __shfl_sync(0xFFFFFFFFu, rw1, static_cast<int>(w_rel + 1u));
+                const uint32_t lo3 = __shfl_sync(0xFFFFFFFFu, rw3, static_cast<int>(w_rel));
+                const uint32_t hi3 = __shfl_sync(0xFFFFFFFFu, rw3, static_cast<int>(w_rel + 1u));
+
+                if (q < Q_in) {
+                    const uint32_t k1 = static_cast<uint32_t>(((static_cast<uint64_t>(hi1) << 32) | lo1) >> sh);
+                    const uint32_t k3 = static_cast<uint32_t>(((static_cast<uint64_t>(hi3) << 32) | lo3) >> sh);
+
+                    /* Decode W1 quads once -> accumulate ag0..ag3 in exact baseline FP32 fmaf order */
+                    {
+                        const float2 g0 = k31_jangt_decode_norm_f2(k1);
+                        const float2 g1 = k31_jangt_decode_norm_f2(k1 >> sh1);
+                        const float4 xa0 = s_xt[0][f4_a];
+                        ag0 = fmaf(g0.x, xa0.x, fmaf(g0.y, xa0.y, fmaf(g1.x, xa0.z, fmaf(g1.y, xa0.w, ag0))));
+                        if (cnt > 1u) {
+                            const float4 xa1 = s_xt[1][f4_a];
+                            ag1 = fmaf(g0.x, xa1.x, fmaf(g0.y, xa1.y, fmaf(g1.x, xa1.z, fmaf(g1.y, xa1.w, ag1))));
+                        }
+                        if (cnt > 2u) {
+                            const float4 xa2 = s_xt[2][f4_a];
+                            ag2 = fmaf(g0.x, xa2.x, fmaf(g0.y, xa2.y, fmaf(g1.x, xa2.z, fmaf(g1.y, xa2.w, ag2))));
+                        }
+                        if (cnt > 3u) {
+                            const float4 xa3 = s_xt[3][f4_a];
+                            ag3 = fmaf(g0.x, xa3.x, fmaf(g0.y, xa3.y, fmaf(g1.x, xa3.z, fmaf(g1.y, xa3.w, ag3))));
+                        }
+                    }
+                    {
+                        const float2 g2 = k31_jangt_decode_norm_f2(k1 >> sh2);
+                        const float2 g3 = k31_jangt_decode_norm_f2(k1 >> sh3);
+                        const float4 xb0 = s_xt[0][f4_b];
+                        ag0 = fmaf(g2.x, xb0.x, fmaf(g2.y, xb0.y, fmaf(g3.x, xb0.z, fmaf(g3.y, xb0.w, ag0))));
+                        if (cnt > 1u) {
+                            const float4 xb1 = s_xt[1][f4_b];
+                            ag1 = fmaf(g2.x, xb1.x, fmaf(g2.y, xb1.y, fmaf(g3.x, xb1.z, fmaf(g3.y, xb1.w, ag1))));
+                        }
+                        if (cnt > 2u) {
+                            const float4 xb2 = s_xt[2][f4_b];
+                            ag2 = fmaf(g2.x, xb2.x, fmaf(g2.y, xb2.y, fmaf(g3.x, xb2.z, fmaf(g3.y, xb2.w, ag2))));
+                        }
+                        if (cnt > 3u) {
+                            const float4 xb3 = s_xt[3][f4_b];
+                            ag3 = fmaf(g2.x, xb3.x, fmaf(g2.y, xb3.y, fmaf(g3.x, xb3.z, fmaf(g3.y, xb3.w, ag3))));
+                        }
+                    }
+
+                    /* Decode W3 quads once -> accumulate au0..au3 in exact baseline FP32 fmaf order */
+                    {
+                        const float2 u0 = k31_jangt_decode_norm_f2(k3);
+                        const float2 u1 = k31_jangt_decode_norm_f2(k3 >> sh1);
+                        const float4 xa0 = s_xt[0][f4_a];
+                        au0 = fmaf(u0.x, xa0.x, fmaf(u0.y, xa0.y, fmaf(u1.x, xa0.z, fmaf(u1.y, xa0.w, au0))));
+                        if (cnt > 1u) {
+                            const float4 xa1 = s_xt[1][f4_a];
+                            au1 = fmaf(u0.x, xa1.x, fmaf(u0.y, xa1.y, fmaf(u1.x, xa1.z, fmaf(u1.y, xa1.w, au1))));
+                        }
+                        if (cnt > 2u) {
+                            const float4 xa2 = s_xt[2][f4_a];
+                            au2 = fmaf(u0.x, xa2.x, fmaf(u0.y, xa2.y, fmaf(u1.x, xa2.z, fmaf(u1.y, xa2.w, au2))));
+                        }
+                        if (cnt > 3u) {
+                            const float4 xa3 = s_xt[3][f4_a];
+                            au3 = fmaf(u0.x, xa3.x, fmaf(u0.y, xa3.y, fmaf(u1.x, xa3.z, fmaf(u1.y, xa3.w, au3))));
+                        }
+                    }
+                    {
+                        const float2 u2 = k31_jangt_decode_norm_f2(k3 >> sh2);
+                        const float2 u3 = k31_jangt_decode_norm_f2(k3 >> sh3);
+                        const float4 xb0 = s_xt[0][f4_b];
+                        au0 = fmaf(u2.x, xb0.x, fmaf(u2.y, xb0.y, fmaf(u3.x, xb0.z, fmaf(u3.y, xb0.w, au0))));
+                        if (cnt > 1u) {
+                            const float4 xb1 = s_xt[1][f4_b];
+                            au1 = fmaf(u2.x, xb1.x, fmaf(u2.y, xb1.y, fmaf(u3.x, xb1.z, fmaf(u3.y, xb1.w, au1))));
+                        }
+                        if (cnt > 2u) {
+                            const float4 xb2 = s_xt[2][f4_b];
+                            au2 = fmaf(u2.x, xb2.x, fmaf(u2.y, xb2.y, fmaf(u3.x, xb2.z, fmaf(u3.y, xb2.w, au2))));
+                        }
+                        if (cnt > 3u) {
+                            const float4 xb3 = s_xt[3][f4_b];
+                            au3 = fmaf(u2.x, xb3.x, fmaf(u2.y, xb3.y, fmaf(u3.x, xb3.z, fmaf(u3.y, xb3.w, au3))));
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (row_ok) {
+            const float gs0 = k31_warp_sum(ag0);
+            const float us0 = k31_warp_sum(au0);
+            const float gs1 = (cnt > 1u) ? k31_warp_sum(ag1) : 0.0f;
+            const float us1 = (cnt > 1u) ? k31_warp_sum(au1) : 0.0f;
+            const float gs2 = (cnt > 2u) ? k31_warp_sum(ag2) : 0.0f;
+            const float us2 = (cnt > 2u) ? k31_warp_sum(au2) : 0.0f;
+            const float gs3 = (cnt > 3u) ? k31_warp_sum(ag3) : 0.0f;
+            const float us3 = (cnt > 3u) ? k31_warp_sum(au3) : 0.0f;
+
+            if (lane == 0u) {
+                const size_t si     = static_cast<size_t>(le) * N_ff + row;
+                const float sc1     = __half2float(__ldg(&w1_scale[si]));
+                const float sc3     = __half2float(__ldg(&w3_scale[si]));
+                const float inv_b   = 1.0f / beta;
+                const float inv_lb  = (lin_beta > 0.0f) ? (1.0f / lin_beta) : 0.0f;
+                const bool  has_isu = (w2_inv_su != nullptr);
+                const float isu     = has_isu ? __half2float(__ldg(&w2_inv_su[si])) : 1.0f;
+
+#pragma unroll 1
+                for (uint32_t s = 0u; s < cnt; ++s) {
+                    const float gs = (s == 0u) ? gs0 : ((s == 1u) ? gs1 : ((s == 2u) ? gs2 : gs3));
+                    const float us = (s == 0u) ? us0 : ((s == 1u) ? us1 : ((s == 2u) ? us2 : us3));
+                    const uint32_t slot = __ldg(&grp_slots[g * 4u + s]);
+                    const float gv = gs * sc1;
+                    const float uv = us * sc3;
+                    float act = k31_situ_f32(gv, uv, beta, inv_b, lin_beta, inv_lb);
+                    if (has_isu) act *= isu;
+                    mid_out[static_cast<size_t>(slot) * N_ff + row] = act;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    BE_PDL_TAIL();
+}
+
+/* 4H3. Tiled-SMEM Expert-Deduplicated Ragged JANGT W2 Projection (G <= 4 slots/group).
+ *      Uses 4 KiB bank-conflict-free tiled SMEM (s_mt[4][64] float4), decodes w2 ONCE per q0
+ *      tile, and accumulates acc0..3 in exact baseline FP32 fmaf order -> 0-ULP Law-7 exact!
+ *      Remote slots are skipped directly in k_k31_moe_weighted_reduce (no zero-fill needed).
+ *      Grid: dim3((N_lat + 7) / 8, max_groups), Block: 256 (8 warps = 8 rows/CTA). */
+__global__ __launch_bounds__(256, 4)
+void k_k31_ragged_jangt_w2_grp4(
+    const float*    __restrict__ mid_rot,     /* [M_slots, K_ff] FP32 (K_ff % 128 == 0) */
+    const int32_t*  __restrict__ grp_le,      /* [max_groups] local expert id */
+    const uint32_t* __restrict__ grp_cnt,     /* [max_groups] 1..4 */
+    const uint32_t* __restrict__ grp_slots,   /* [max_groups * 4] slot indices */
+    const uint32_t* __restrict__ d_num_groups,/* [1] active group count */
+    const uint64_t* __restrict__ w2_ptrs,     /* [E_loc] */
+    const int32_t*  __restrict__ w2_W,        /* [E_loc] */
+    const int32_t*  __restrict__ p0_arr,      /* [E_loc] */
+    const int32_t*  __restrict__ p1_arr,      /* [E_loc] */
+    const __half*   __restrict__ w2_scale,    /* [E_loc, N_lat] */
+    float*          __restrict__ down_slots,  /* [M_slots, N_lat] FP32 */
+    uint32_t N_lat, uint32_t K_ff)
+{
+    BE_PDL_ENTRY();
+    const uint32_t g = blockIdx.y;
+    if (g < __ldg(d_num_groups) && (K_ff & 127u) == 0u && K_ff > 0u) {
+        const uint32_t tid      = threadIdx.x;
+        const uint32_t warp     = tid >> 5u;
+        const uint32_t lane     = tid & 31u;
+        const uint32_t row      = blockIdx.x * 8u + warp;
+        const bool     row_ok   = (row < N_lat);
+
+        const uint32_t le       = static_cast<uint32_t>(__ldg(&grp_le[g]));
+        const uint32_t cnt      = __ldg(&grp_cnt[g]);
+
+        /* 4 KiB bank-conflict-free tiled SMEM: 4 slots x 64 float4 (256 floats/tile) */
+        __shared__ float4 s_mt[4][64];
+
+        const uint32_t load_s   = tid >> 6u;
+        const uint32_t load_f4  = tid & 63u;
+        const uint32_t load_swz = load_f4 ^ ((load_f4 >> 3u) & 1u);
+        const float*   my_m     = (load_s < cnt)
+            ? (mid_rot + static_cast<size_t>(__ldg(&grp_slots[g * 4u + load_s])) * K_ff)
+            : nullptr;
+
+        const uint32_t f4_a     = (lane << 1u) ^ ((lane >> 2u) & 1u);
+        const uint32_t f4_b     = f4_a ^ 1u;
+
+        const uint32_t W        = static_cast<uint32_t>(__ldg(&w2_W[le]));
+        const uint32_t p0       = static_cast<uint32_t>(__ldg(&p0_arr[le]));
+        const uint32_t p1       = static_cast<uint32_t>(__ldg(&p1_arr[le]));
+        const uint32_t step_bits = 2u * (p0 + p1);
+        const uint32_t sh1      = p1;
+        const uint32_t sh2      = p0 + p1;
+        const uint32_t sh3      = p0 + 2u * p1;
+        const uint32_t Q_ff     = K_ff >> 3u;
+        const uint32_t max_span = ((31u * step_bits + 43u) >> 5u) + 1u;
+
+        const uint32_t* w2r = row_ok
+            ? (reinterpret_cast<const uint32_t*>(__ldg(&w2_ptrs[le])) + static_cast<size_t>(row) * W)
+            : nullptr;
+
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+        for (uint32_t q0 = 0u; q0 < Q_ff; q0 += 32u) {
+            if (load_s < cnt) {
+                const uint32_t col = (q0 << 3u) + (load_f4 << 2u);
+                if (col < K_ff) {
+                    s_mt[load_s][load_swz] = *reinterpret_cast<const float4*>(my_m + col);
+                }
+            }
+            const uint32_t w_base = (q0 * step_bits) >> 5u;
+            uint32_t rw2 = 0u;
+            if (row_ok) {
+                const uint32_t wi_load = w_base + lane;
+                if ((lane <= max_span) && (wi_load < W)) {
+                    rw2 = k31_ld_stream_u32(w2r + wi_load);
+                }
+            }
+            __syncthreads();
+
+            if (row_ok) {
+                const uint32_t q     = q0 + lane;
+                const uint32_t bit0  = q * step_bits;
+                const uint32_t w_rel = (bit0 >> 5u) - w_base;
+                const uint32_t sh    = bit0 & 31u;
+
+                const uint32_t lo2 = __shfl_sync(0xFFFFFFFFu, rw2, static_cast<int>(w_rel));
+                const uint32_t hi2 = __shfl_sync(0xFFFFFFFFu, rw2, static_cast<int>(w_rel + 1u));
+
+                if (q < Q_ff) {
+                    const uint32_t k2 = static_cast<uint32_t>(((static_cast<uint64_t>(hi2) << 32) | lo2) >> sh);
+                    {
+                        const float2 d0 = k31_jangt_decode_norm_f2(k2);
+                        const float2 d1 = k31_jangt_decode_norm_f2(k2 >> sh1);
+                        const float4 xa0 = s_mt[0][f4_a];
+                        acc0 = fmaf(d0.x, xa0.x, fmaf(d0.y, xa0.y, fmaf(d1.x, xa0.z, fmaf(d1.y, xa0.w, acc0))));
+                        if (cnt > 1u) {
+                            const float4 xa1 = s_mt[1][f4_a];
+                            acc1 = fmaf(d0.x, xa1.x, fmaf(d0.y, xa1.y, fmaf(d1.x, xa1.z, fmaf(d1.y, xa1.w, acc1))));
+                        }
+                        if (cnt > 2u) {
+                            const float4 xa2 = s_mt[2][f4_a];
+                            acc2 = fmaf(d0.x, xa2.x, fmaf(d0.y, xa2.y, fmaf(d1.x, xa2.z, fmaf(d1.y, xa2.w, acc2))));
+                        }
+                        if (cnt > 3u) {
+                            const float4 xa3 = s_mt[3][f4_a];
+                            acc3 = fmaf(d0.x, xa3.x, fmaf(d0.y, xa3.y, fmaf(d1.x, xa3.z, fmaf(d1.y, xa3.w, acc3))));
+                        }
+                    }
+                    {
+                        const float2 d2 = k31_jangt_decode_norm_f2(k2 >> sh2);
+                        const float2 d3 = k31_jangt_decode_norm_f2(k2 >> sh3);
+                        const float4 xb0 = s_mt[0][f4_b];
+                        acc0 = fmaf(d2.x, xb0.x, fmaf(d2.y, xb0.y, fmaf(d3.x, xb0.z, fmaf(d3.y, xb0.w, acc0))));
+                        if (cnt > 1u) {
+                            const float4 xb1 = s_mt[1][f4_b];
+                            acc1 = fmaf(d2.x, xb1.x, fmaf(d2.y, xb1.y, fmaf(d3.x, xb1.z, fmaf(d3.y, xb1.w, acc1))));
+                        }
+                        if (cnt > 2u) {
+                            const float4 xb2 = s_mt[2][f4_b];
+                            acc2 = fmaf(d2.x, xb2.x, fmaf(d2.y, xb2.y, fmaf(d3.x, xb2.z, fmaf(d3.y, xb2.w, acc2))));
+                        }
+                        if (cnt > 3u) {
+                            const float4 xb3 = s_mt[3][f4_b];
+                            acc3 = fmaf(d2.x, xb3.x, fmaf(d2.y, xb3.y, fmaf(d3.x, xb3.z, fmaf(d3.y, xb3.w, acc3))));
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (row_ok) {
+            const float dot0 = k31_warp_sum(acc0);
+            const float dot1 = (cnt > 1u) ? k31_warp_sum(acc1) : 0.0f;
+            const float dot2 = (cnt > 2u) ? k31_warp_sum(acc2) : 0.0f;
+            const float dot3 = (cnt > 3u) ? k31_warp_sum(acc3) : 0.0f;
+            if (lane == 0u) {
+                const float sc = __half2float(__ldg(&w2_scale[static_cast<size_t>(le) * N_lat + row]));
+                const uint32_t s0 = __ldg(&grp_slots[g * 4u + 0u]);
+                down_slots[static_cast<size_t>(s0) * N_lat + row] = dot0 * sc;
+                if (cnt > 1u) {
+                    const uint32_t s1 = __ldg(&grp_slots[g * 4u + 1u]);
+                    down_slots[static_cast<size_t>(s1) * N_lat + row] = dot1 * sc;
+                }
+                if (cnt > 2u) {
+                    const uint32_t s2 = __ldg(&grp_slots[g * 4u + 2u]);
+                    down_slots[static_cast<size_t>(s2) * N_lat + row] = dot2 * sc;
+                }
+                if (cnt > 3u) {
+                    const uint32_t s3 = __ldg(&grp_slots[g * 4u + 3u]);
+                    down_slots[static_cast<size_t>(s3) * N_lat + row] = dot3 * sc;
+                }
+            }
+        }
+        __syncthreads();
     }
     BE_PDL_TAIL();
 }

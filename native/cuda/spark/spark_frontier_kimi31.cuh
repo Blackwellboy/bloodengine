@@ -38,7 +38,8 @@
  *           - Routed experts E=896: EP whole-expert ownership ({896}, {448x2}, {299,299,298}, {224x4})
  *           - routed_expert_up_proj [7168, 3584]: col-sharded align 64 ({3584}, {1792x2}, {1216,1216,1152}, {896x4})
  *           - lm_head [163840, 7168] & DFlash2 successor_codebook: Block-16 cyclic sharding
- *       * Dynamic-Pos CUDA Graphs for M=1 AR & M=2..8 Verify + Zero-Replay Per-Step KDA Snapshot
+ *       * Dynamic-Pos CUDA Graphs for M=1 AR & M=2..16 Verify + Zero-Replay Per-Step KDA Snapshot
+ *         + Graphed DFlash2 Commit Taps (M=1..16)
  *   - Native Bundled DFlash2 Drafter (<mpath>/dflash2):
  *       * 5L MLA (96H, YaRN RoPE theta=50000 factor=32 orig=32768, SWA-1024 circular ring, B=5,
  *         mask_token_id=163824, target_layer_ids={7,23,51,67,83,91} via aux_hidden_stream="attn_res",
@@ -61,6 +62,41 @@ using namespace bloodengine::cuda_math;
 using namespace bloodengine::spark::eng;
 using namespace bloodengine::spark::kimi31;
 using namespace bloodengine::spark::moe3d;
+
+/* Graph-safe cached enable gate for Tiled-SMEM G<=4 Ragged JANGT MoE (disable via BE_K31_NO_GRP4=1). */
+static inline bool k31_grp4_enabled() {
+    static const bool enabled = []() {
+        const char* env = std::getenv("BE_K31_NO_GRP4");
+        return !(env && env[0] != '\0' && env[0] != '0');
+    }();
+    return enabled;
+}
+
+/* Minimum active rows per expert before paying BF16 DRAM dequant -> cuBLASLt TC bounce in prefill
+ * (default 24u, clamped >= 3u; override via BE_K31_TC_MIN_ROWS for instant A/B!). */
+static inline uint32_t k31_tc_min_rows() {
+    static const uint32_t thresh = []() -> uint32_t {
+        const char* env = std::getenv("BE_K31_TC_MIN_ROWS");
+        if (env && env[0] != '\0') {
+            const int v = std::atoi(env);
+            return (v < 3) ? 3u : static_cast<uint32_t>(v);
+        }
+        return 24u;
+    }();
+    return thresh;
+}
+
+template <typename KernelFn, typename... Args>
+static inline void k31_pdl_launch(
+    cudaStream_t stream, dim3 grid, dim3 block, bool enable_pdl,
+    KernelFn kernel, Args... args)
+{
+    if (enable_pdl) {
+        (void)bloodengine::cuda_math::be_launch_pdl(stream, grid, block, 0u, true, kernel, args...);
+    } else {
+        kernel<<<grid, block, 0, stream>>>(args...);
+    }
+}
 
 /* ============================================================================
  * 1. Lightweight Zero-Spill PDL-Clean Helper Kernels
@@ -1929,6 +1965,11 @@ struct Kimi31Runtime {
     int32_t*       d_rj_top_ids    = nullptr; /* [M_slots] */
     float*         d_rj_top_w      = nullptr; /* [M_slots] */
     size_t         rj_cap_slots    = 0u;
+    /* Persistent GPU Local-Expert Grouper Scratch (M <= 16, slots <= 256, CUDA-Graph safe) */
+    int32_t*       d_rj_grp_le     = nullptr; /* [256] local expert id per group */
+    uint32_t*      d_rj_grp_cnt    = nullptr; /* [256] slots per group (1..4) */
+    uint32_t*      d_rj_grp_slots  = nullptr; /* [1024] slot indices per group */
+    uint32_t*      d_rj_num_groups = nullptr; /* [1] active group count */
     /* Grouped TC Prefill + Small-Expert CSR Metadata Scratch */
     int32_t*       d_rj_exp_toks   = nullptr; /* [rj_exp_cap] grouped token row indices */
     float*         d_rj_exp_wts    = nullptr; /* [rj_exp_cap] grouped routing weights */
@@ -1957,19 +1998,29 @@ struct Kimi31Runtime {
     int32_t  step_snap_ids[17]{};
 
     /* Dynamic-Pos CUDA Graphs (M=1 AR + M=2..16 Verify, TP=1..4 safe!) */
-    uint32_t        embed_row_start = 0u;
-    uint32_t        embed_row_count = 0u;
-    bool            embed_sharded   = false;
+    uint32_t        embed_row_start  = 0u;
+    uint32_t        embed_row_count  = 0u;
+    bool            embed_sharded    = false;
     static constexpr uint32_t kK31MaxGraphM = 16u;
     static constexpr uint32_t kStepSnapMax  = 8u;
-    int32_t*        d_graph_pos = nullptr; /* [1] */
-    int32_t*        h_k31_pin   = nullptr; /* [32] pinned staging */
-    cudaGraph_t     bb_graphs[kK31MaxGraphM + 1u][2]{};
-    cudaGraphExec_t bb_execs[kK31MaxGraphM + 1u][2]{};
-    uint64_t        bb_graph_launches[kK31MaxGraphM + 1u][2]{};
-    const int32_t*  bb_graph_ids_ptr[kK31MaxGraphM + 1u][2]{};
-    uint32_t        bb_graph_hits[kK31MaxGraphM + 1u][2]{};
-    bool            bb_graph_ready[kK31MaxGraphM + 1u][2]{};
+    int32_t*        d_graph_pos      = nullptr; /* [1] */
+    int32_t*        d_df2_commit_pos = nullptr; /* [1] */
+    int32_t*        h_k31_pin        = nullptr; /* [36] pinned staging: [0]=bb_pos, [1..15]=df2_in, [16..31]=df2_out, [32]=df2_commit_pos */
+    /* Keyed by [M][lg][sn]: lg in {0=no_logits, 1=last_row_argmax}, sn in {0=no_snap, 1=rec_snap} */
+    cudaGraph_t     bb_graphs[kK31MaxGraphM + 1u][2][2]{};
+    cudaGraphExec_t bb_execs[kK31MaxGraphM + 1u][2][2]{};
+    uint64_t        bb_graph_launches[kK31MaxGraphM + 1u][2][2]{};
+    const int32_t*  bb_graph_ids_ptr[kK31MaxGraphM + 1u][2][2]{};
+    uint32_t        bb_graph_hits[kK31MaxGraphM + 1u][2][2]{};
+    bool            bb_graph_ready[kK31MaxGraphM + 1u][2][2]{};
+
+    /* Dynamic-Pos CUDA Graphs for DFlash2 Commit Taps (M=1..16) */
+    cudaGraph_t     df2_commit_graphs[kK31MaxGraphM + 1u]{};
+    cudaGraphExec_t df2_commit_execs[kK31MaxGraphM + 1u]{};
+    uint64_t        df2_commit_launches[kK31MaxGraphM + 1u]{};
+    const float*    df2_commit_taps_ptr[kK31MaxGraphM + 1u]{};
+    bool            df2_commit_warm[kK31MaxGraphM + 1u]{};
+    bool            df2_commit_ready[kK31MaxGraphM + 1u]{};
 
     /* Rule-0 Adaptive SpecDec Controller (seeds from df2_block_size-1=4; scales up to K=8 via 2-block chaining!) */
     struct AdaptiveCtrl {
@@ -2122,13 +2173,26 @@ struct Kimi31Runtime {
     void destroy_bb_graphs() {
         for (uint32_t m = 0u; m <= kK31MaxGraphM; ++m) {
             for (int lg = 0; lg < 2; ++lg) {
-                if (bb_execs[m][lg])  { cudaGraphExecDestroy(bb_execs[m][lg]); bb_execs[m][lg] = nullptr; }
-                if (bb_graphs[m][lg]) { cudaGraphDestroy(bb_graphs[m][lg]);    bb_graphs[m][lg] = nullptr; }
-                bb_graph_launches[m][lg] = 0u;
-                bb_graph_ids_ptr[m][lg]  = nullptr;
-                bb_graph_hits[m][lg]     = 0u;
-                bb_graph_ready[m][lg]    = false;
+                for (int sn = 0; sn < 2; ++sn) {
+                    if (bb_execs[m][lg][sn])  { cudaGraphExecDestroy(bb_execs[m][lg][sn]); bb_execs[m][lg][sn] = nullptr; }
+                    if (bb_graphs[m][lg][sn]) { cudaGraphDestroy(bb_graphs[m][lg][sn]);    bb_graphs[m][lg][sn] = nullptr; }
+                    bb_graph_launches[m][lg][sn] = 0u;
+                    bb_graph_ids_ptr[m][lg][sn]  = nullptr;
+                    bb_graph_hits[m][lg][sn]     = 0u;
+                    bb_graph_ready[m][lg][sn]    = false;
+                }
             }
+        }
+    }
+
+    void destroy_df2_commit_graphs() {
+        for (uint32_t m = 0u; m <= kK31MaxGraphM; ++m) {
+            if (df2_commit_execs[m])  { cudaGraphExecDestroy(df2_commit_execs[m]); df2_commit_execs[m] = nullptr; }
+            if (df2_commit_graphs[m]) { cudaGraphDestroy(df2_commit_graphs[m]);    df2_commit_graphs[m] = nullptr; }
+            df2_commit_launches[m] = 0u;
+            df2_commit_taps_ptr[m] = nullptr;
+            df2_commit_warm[m]     = false;
+            df2_commit_ready[m]    = false;
         }
     }
 
@@ -2251,6 +2315,17 @@ struct Kimi31Runtime {
             }
             rj_cap_slots = sn;
         }
+        if (!d_rj_grp_le) {
+            destroy_bb_graphs();
+            if (cudaMalloc(&d_rj_grp_le,     256ULL  * sizeof(int32_t))  != cudaSuccess ||
+                cudaMalloc(&d_rj_grp_cnt,    256ULL  * sizeof(uint32_t)) != cudaSuccess ||
+                cudaMalloc(&d_rj_grp_slots,  1024ULL * sizeof(uint32_t)) != cudaSuccess ||
+                cudaMalloc(&d_rj_num_groups, sizeof(uint32_t))           != cudaSuccess) {
+                auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+                cf(d_rj_grp_le); cf(d_rj_grp_cnt); cf(d_rj_grp_slots); cf(d_rj_num_groups);
+                return false;
+            }
+        }
         return true;
     }
 
@@ -2287,6 +2362,7 @@ struct Kimi31Runtime {
         if (!df2_loaded || M == 0u || df2_fc_k_loc == 0u) return true;
         if (M <= df2_tap_cap_rows && d_df2_taps != nullptr) return true;
         destroy_bb_graphs();
+        destroy_df2_commit_graphs();
         if (d_df2_taps) { cudaFree(d_df2_taps); d_df2_taps = nullptr; df2_tap_cap_rows = 0u; }
         const uint32_t want = std::max<uint32_t>(M, 64u);
         if (cudaMalloc(&d_df2_taps, static_cast<size_t>(want) * df2_fc_k_loc * sizeof(float)) != cudaSuccess) {
@@ -2402,9 +2478,11 @@ struct Kimi31Runtime {
      * ======================================================================== */
 
     void free_df2_gpu() {
+        destroy_df2_commit_graphs();
         df2_fc.free_gpu();
         df2_sel_proj.free_gpu();
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_df2_commit_pos);
         cf(d_df2_hidden_norm); cf(d_df2_final_norm); cf(d_df2_inv_freq);
         cf(d_df2_pred_cb); cf(d_df2_succ_cb);
         for (auto& dl : df2_layers) {
@@ -2663,9 +2741,10 @@ struct Kimi31Runtime {
             !ck(cudaMalloc(&d_df2_top32,     static_cast<size_t>(kDf2MaxB) * kDf2SelTopK * sizeof(K31TopKCand))) ||
             !ck(cudaMalloc(&d_df2_top32_all, 4ULL * static_cast<size_t>(kDf2MaxB) * kDf2SelTopK * sizeof(K31TopKCand))) ||
             !ck(cudaMalloc(&d_df2_top32_mrg, static_cast<size_t>(kDf2MaxB) * kDf2SelTopK * sizeof(K31TopKCand))) ||
-            !ck(cudaMalloc(&d_df2_ids,       kDf2MaxB * sizeof(int32_t))) ||
-            !ck(cudaMalloc(&d_df2_prev_tok, sizeof(int32_t))) ||
-            !ck(cudaMalloc(&d_df2_out_ids,  kDf2MaxB * sizeof(int32_t)))) {
+            !ck(cudaMalloc(&d_df2_ids,        kDf2MaxB * sizeof(int32_t))) ||
+            !ck(cudaMalloc(&d_df2_prev_tok,   sizeof(int32_t))) ||
+            !ck(cudaMalloc(&d_df2_out_ids,    kDf2MaxB * sizeof(int32_t))) ||
+            !ck(cudaMalloc(&d_df2_commit_pos, sizeof(int32_t)))) {
             free_df2_gpu();
             return false;
         }
@@ -2846,7 +2925,7 @@ struct Kimi31Runtime {
 
         /* Allocate Graph dynamic-pos + pinned staging */
         if (cudaMalloc(&d_graph_pos, sizeof(int32_t)) != cudaSuccess ||
-            cudaHostAlloc(&h_k31_pin, 32u * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+            cudaHostAlloc(&h_k31_pin, 36u * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
             free_gpu();
             return false;
         }
@@ -3183,10 +3262,13 @@ struct Kimi31Runtime {
 
     /* ========================================================================
      * Ragged JANGT MoE Forward:
-     *   - M <= 16: Law-7 0-ULP Per-Slot Ragged GEMV (CUDA-Graph capturable)
-     *   - M >= 17: Grouped Expert-Bucketing + Single-Dequant cuBLASLt BF16
-     *              Tensor-Core Prefill (cnt >= 3) + Deterministic Batched GEMV
-     *              CSR Fallback (cnt <= 2) -> eliminates the 36x prefill cliff!
+     *   - M <= 16: Law-7 0-ULP Tiled-SMEM G<=4 Expert-Deduplicated Ragged GEMV
+     *              (4 KiB SMEM, PDL-overlapped, CUDA-Graph capturable)
+     *   - M >= 17: Hybrid Grouped Prefill — Zero-DRAM-Dequant Tiled-SMEM G<=4
+     *              for sparse experts (1 <= cnt < tc_min_rows, default 24) +
+     *              Single-Dequant cuBLASLt BF16 Tensor-Core GEMM for hot
+     *              experts (cnt >= tc_min_rows) -> eliminates 14.2x BF16 DRAM
+     *              dequant bounce on PF2048!
      * ======================================================================== */
 
     void run_ragged_jangt_moe(
@@ -3286,7 +3368,9 @@ struct Kimi31Runtime {
             sm_toks.reserve(tot_local);
             sm_wts.reserve(tot_local);
 
-            /* 3. Grouped Single-Dequant BF16 Tensor-Core GEMM for every local expert with cnt >= 3 */
+            /* 3. Grouped Single-Dequant BF16 Tensor-Core GEMM only for hot experts with cnt >= tc_min_rows
+             *    (default 24u; avoids 14.2x BF16 DRAM write+read bounce on sparse prefill experts!) */
+            const uint32_t tc_min_rows = k31_tc_min_rows();
             const uint32_t dq_bx_13 = ((rm.K_lat >> 3u) + 255u) / 256u;
             const uint32_t dq_bx_2  = ((rm.I_ff  >> 3u) + 255u) / 256u;
             const uint32_t sc_bx    = (rm.K_lat + 255u) / 256u;
@@ -3295,7 +3379,7 @@ struct Kimi31Runtime {
                 const uint32_t beg = exp_offs[le];
                 const uint32_t cnt = exp_offs[le + 1u] - beg;
                 if (cnt == 0u) continue;
-                if (cnt <= 2u) {
+                if (cnt < tc_min_rows) {
                     const int32_t gid = static_cast<int32_t>(rm.ep_start + le);
                     for (uint32_t i = 0u; i < cnt; ++i) {
                         sm_gids.push_back(gid);
@@ -3388,24 +3472,43 @@ struct Kimi31Runtime {
                 }
             }
 
-            /* 4. Batched Deterministic GEMV + Atomic-Free CSR Combine for small experts (cnt <= 2) */
+            /* 4. Zero-DRAM-Dequant Tiled-SMEM G<=4 Ragged JANGT + Atomic-Free CSR Combine for 1 <= cnt < tc_min_rows */
             const uint32_t n_sm = static_cast<uint32_t>(sm_gids.size());
             if (n_sm > 0u) {
                 constexpr uint32_t kSmChunk = 256u;
-                std::vector<int32_t> tok_to_u(M, -1);
-                std::vector<int32_t> h_comb_toks;
-                std::vector<int32_t> h_comb_offs;
-                std::vector<int32_t> h_comb_slots;
-                std::vector<float>   h_comb_wts;
-                std::vector<int32_t> h_u_cnt;
+                const bool use_pdl  = frontier_pdl_enabled();
+                const bool use_grp4 = k31_grp4_enabled() &&
+                                      (d_rj_grp_le != nullptr) && (d_rj_grp_cnt != nullptr) &&
+                                      (d_rj_grp_slots != nullptr) && (d_rj_num_groups != nullptr);
+                std::vector<int32_t>  tok_to_u(M, -1);
+                std::vector<int32_t>  h_comb_toks;
+                std::vector<int32_t>  h_comb_offs;
+                std::vector<int32_t>  h_comb_slots;
+                std::vector<float>    h_comb_wts;
+                std::vector<int32_t>  h_u_cnt;
+                std::vector<int32_t>  h_grp_le;
+                std::vector<uint32_t> h_grp_cnt;
+                std::vector<uint32_t> h_grp_slots;
                 h_comb_toks.reserve(kSmChunk);
                 h_comb_offs.reserve(kSmChunk + 1u);
                 h_comb_slots.reserve(kSmChunk);
                 h_comb_wts.reserve(kSmChunk);
                 h_u_cnt.reserve(kSmChunk);
+                h_grp_le.reserve(kSmChunk);
+                h_grp_cnt.reserve(kSmChunk);
+                h_grp_slots.reserve(kSmChunk * 4u);
 
-                for (uint32_t s0 = 0u; s0 < n_sm; s0 += kSmChunk) {
-                    const uint32_t sc = std::min(kSmChunk, n_sm - s0);
+                for (uint32_t s0 = 0u; s0 < n_sm; ) {
+                    uint32_t sc = std::min(kSmChunk, n_sm - s0);
+                    if (use_grp4 && s0 + sc < n_sm && sc > 16u) {
+                        /* Keep an expert's contiguous run intact across chunk boundary when possible */
+                        const int32_t boundary_gid = sm_gids[s0 + sc];
+                        uint32_t back = sc;
+                        while (back > 16u && sm_gids[s0 + back - 1u] == boundary_gid) {
+                            --back;
+                        }
+                        if (back >= kSmChunk - 32u) sc = back;
+                    }
                     h_comb_toks.clear();
                     h_u_cnt.clear();
                     for (uint32_t i = 0u; i < sc; ++i) {
@@ -3442,30 +3545,87 @@ struct Kimi31Runtime {
                     cudaMemcpyAsync(d_rj_comb_toks,  h_comb_toks.data(),  static_cast<size_t>(U)  * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
                     cudaMemcpyAsync(d_rj_comb_offs,  h_comb_offs.data(),  static_cast<size_t>(U + 1u) * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
 
-                    /* Gather lat_x rows -> d_rj_down_slots (free before w2_slots!) -> FWHT128 -> w13_situ -> FWHT128 -> w2 -> CSR combine */
-                    k_k31rt_gather_rows_f32<<<dim3(sc_bx, sc), 256, 0, e->stream>>>(
-                        d_lat_x, d_rj_small_toks, d_rj_down_slots, sc, rm.K_lat);
-                    k_k31_ragged_jangt_prep_fwht128<<<sc, 256, 0, e->stream>>>(
-                        d_rj_down_slots, d_rj_top_ids, rm.d_w13_inv_su, d_rj_x_rot,
-                        sc, 1u, rm.K_lat, rm.ep_start, rm.ep_end, 1u);
-                    k_k31_ragged_jangt_w13_situ<<<dim3((rm.I_ff + 7u) / 8u, sc), 256, 0, e->stream>>>(
-                        d_rj_x_rot, d_rj_top_ids,
-                        rm.d_w1_ptrs, rm.d_w3_ptrs, rm.d_w1_W, rm.d_p0, rm.d_p1,
-                        rm.d_w1_scale, rm.d_w3_scale, rm.d_w2_inv_su, d_rj_mid,
-                        sc, rm.I_ff, rm.K_lat, rm.ep_start, rm.ep_end,
-                        situ_beta, situ_linear_beta);
-                    k_k31_ragged_jangt_prep_fwht128<<<sc, 256, 0, e->stream>>>(
-                        d_rj_mid, d_rj_top_ids, nullptr, d_rj_mid_rot,
-                        sc, 1u, rm.I_ff, rm.ep_start, rm.ep_end, 1u);
-                    k_k31_ragged_jangt_w2_slots<<<dim3((rm.K_lat + 7u) / 8u, sc), 256, 0, e->stream>>>(
-                        d_rj_mid_rot, d_rj_top_ids,
-                        rm.d_w2_ptrs, rm.d_w2_W, rm.d_p0, rm.d_p1,
-                        rm.d_w2_scale, d_rj_down_slots,
-                        sc, rm.K_lat, rm.I_ff, rm.ep_start, rm.ep_end);
-                    k_k31rt_small_combine_indexed<<<dim3(sc_bx, U), 256, 0, e->stream>>>(
-                        d_rj_down_slots, d_rj_comb_slots, d_rj_comb_wts,
-                        d_rj_comb_toks, d_rj_comb_offs, d_lat_y, U, rm.K_lat);
+                    if (use_grp4) {
+                        /* Pack already-sorted local expert runs into tight G <= 4 groups (0 wasted CTAs!) */
+                        h_grp_le.clear();
+                        h_grp_cnt.clear();
+                        h_grp_slots.clear();
+                        for (uint32_t i = 0u; i < sc; ) {
+                            const int32_t gid = sm_gids[s0 + i];
+                            const int32_t le  = gid - static_cast<int32_t>(rm.ep_start);
+                            uint32_t c = 1u;
+                            while (c < 4u && (i + c) < sc && sm_gids[s0 + i + c] == gid) {
+                                ++c;
+                            }
+                            h_grp_le.push_back(le);
+                            h_grp_cnt.push_back(c);
+                            h_grp_slots.push_back(i);
+                            h_grp_slots.push_back((c > 1u) ? (i + 1u) : i);
+                            h_grp_slots.push_back((c > 2u) ? (i + 2u) : i);
+                            h_grp_slots.push_back((c > 3u) ? (i + 3u) : i);
+                            i += c;
+                        }
+                        const uint32_t n_groups = static_cast<uint32_t>(h_grp_le.size());
+                        cudaMemcpyAsync(d_rj_grp_le,     h_grp_le.data(),    static_cast<size_t>(n_groups) * sizeof(int32_t),  cudaMemcpyHostToDevice, e->stream);
+                        cudaMemcpyAsync(d_rj_grp_cnt,    h_grp_cnt.data(),   static_cast<size_t>(n_groups) * sizeof(uint32_t), cudaMemcpyHostToDevice, e->stream);
+                        cudaMemcpyAsync(d_rj_grp_slots,  h_grp_slots.data(), static_cast<size_t>(n_groups) * 4ULL * sizeof(uint32_t), cudaMemcpyHostToDevice, e->stream);
+                        cudaMemcpyAsync(d_rj_num_groups, &n_groups,          sizeof(uint32_t),                                  cudaMemcpyHostToDevice, e->stream);
+
+                        /* Gather lat_x rows -> FWHT128 -> w13_situ_grp4 -> FWHT128 -> w2_grp4 -> CSR combine (0 BF16 bounce!) */
+                        k31_pdl_launch(e->stream, dim3(sc_bx, sc), dim3(256u), use_pdl,
+                                       k_k31rt_gather_rows_f32,
+                                       d_lat_x, d_rj_small_toks, d_rj_down_slots, sc, rm.K_lat);
+                        k31_pdl_launch(e->stream, dim3(sc), dim3(256u), use_pdl,
+                                       k_k31_ragged_jangt_prep_fwht128,
+                                       d_rj_down_slots, d_rj_top_ids, rm.d_w13_inv_su, d_rj_x_rot,
+                                       sc, 1u, rm.K_lat, rm.ep_start, rm.ep_end, 1u);
+                        k31_pdl_launch(e->stream, dim3((rm.I_ff + 7u) / 8u, n_groups), dim3(256u), use_pdl,
+                                       k_k31_ragged_jangt_w13_situ_grp4,
+                                       d_rj_x_rot, d_rj_grp_le, d_rj_grp_cnt, d_rj_grp_slots, d_rj_num_groups,
+                                       rm.d_w1_ptrs, rm.d_w3_ptrs, rm.d_w1_W, rm.d_p0, rm.d_p1,
+                                       rm.d_w1_scale, rm.d_w3_scale, rm.d_w2_inv_su, d_rj_mid,
+                                       rm.I_ff, rm.K_lat, situ_beta, situ_linear_beta);
+                        k31_pdl_launch(e->stream, dim3(sc), dim3(256u), use_pdl,
+                                       k_k31_ragged_jangt_prep_fwht128,
+                                       d_rj_mid, d_rj_top_ids, static_cast<const __half*>(nullptr), d_rj_mid_rot,
+                                       sc, 1u, rm.I_ff, rm.ep_start, rm.ep_end, 1u);
+                        k31_pdl_launch(e->stream, dim3((rm.K_lat + 7u) / 8u, n_groups), dim3(256u), use_pdl,
+                                       k_k31_ragged_jangt_w2_grp4,
+                                       d_rj_mid_rot, d_rj_grp_le, d_rj_grp_cnt, d_rj_grp_slots, d_rj_num_groups,
+                                       rm.d_w2_ptrs, rm.d_w2_W, rm.d_p0, rm.d_p1,
+                                       rm.d_w2_scale, d_rj_down_slots,
+                                       rm.K_lat, rm.I_ff);
+                        k31_pdl_launch(e->stream, dim3(sc_bx, U), dim3(256u), use_pdl,
+                                       k_k31rt_small_combine_indexed,
+                                       d_rj_down_slots, d_rj_comb_slots, d_rj_comb_wts,
+                                       d_rj_comb_toks, d_rj_comb_offs, d_lat_y, U, rm.K_lat);
+                    } else {
+                        /* Baseline per-slot fallback (BE_K31_NO_GRP4=1) */
+                        k_k31rt_gather_rows_f32<<<dim3(sc_bx, sc), 256, 0, e->stream>>>(
+                            d_lat_x, d_rj_small_toks, d_rj_down_slots, sc, rm.K_lat);
+                        k_k31_ragged_jangt_prep_fwht128<<<sc, 256, 0, e->stream>>>(
+                            d_rj_down_slots, d_rj_top_ids, rm.d_w13_inv_su, d_rj_x_rot,
+                            sc, 1u, rm.K_lat, rm.ep_start, rm.ep_end, 1u);
+                        k_k31_ragged_jangt_w13_situ<<<dim3((rm.I_ff + 7u) / 8u, sc), 256, 0, e->stream>>>(
+                            d_rj_x_rot, d_rj_top_ids,
+                            rm.d_w1_ptrs, rm.d_w3_ptrs, rm.d_w1_W, rm.d_p0, rm.d_p1,
+                            rm.d_w1_scale, rm.d_w3_scale, rm.d_w2_inv_su, d_rj_mid,
+                            sc, rm.I_ff, rm.K_lat, rm.ep_start, rm.ep_end,
+                            situ_beta, situ_linear_beta);
+                        k_k31_ragged_jangt_prep_fwht128<<<sc, 256, 0, e->stream>>>(
+                            d_rj_mid, d_rj_top_ids, nullptr, d_rj_mid_rot,
+                            sc, 1u, rm.I_ff, rm.ep_start, rm.ep_end, 1u);
+                        k_k31_ragged_jangt_w2_slots<<<dim3((rm.K_lat + 7u) / 8u, sc), 256, 0, e->stream>>>(
+                            d_rj_mid_rot, d_rj_top_ids,
+                            rm.d_w2_ptrs, rm.d_w2_W, rm.d_p0, rm.d_p1,
+                            rm.d_w2_scale, d_rj_down_slots,
+                            sc, rm.K_lat, rm.I_ff, rm.ep_start, rm.ep_end);
+                        k_k31rt_small_combine_indexed<<<dim3(sc_bx, U), 256, 0, e->stream>>>(
+                            d_rj_down_slots, d_rj_comb_slots, d_rj_comb_wts,
+                            d_rj_comb_toks, d_rj_comb_offs, d_lat_y, U, rm.K_lat);
+                    }
                     e->cur_launches += 6u;
+                    s0 += sc;
                 }
             }
             return;
@@ -3475,6 +3635,7 @@ struct Kimi31Runtime {
         /* Law-7 0-ULP Decode / Verify Path (M <= 16, CUDA-Graph safe) + fallback */
         const uint32_t chunk_m = (M <= 16u) ? M : 16u;
         if (!graph_mode) ensure_latent_moe_scratch((M + 15u) & ~15u, chunk_m * moe_top_k);
+        const bool use_pdl = frontier_pdl_enabled();
 
         for (uint32_t m0 = 0u; m0 < M; m0 += chunk_m) {
             const uint32_t mc = std::min(chunk_m, M - m0);
@@ -3483,47 +3644,96 @@ struct Kimi31Runtime {
             const float* x_c  = d_lat_x + static_cast<size_t>(m0) * rm.K_lat;
             float*       y_c  = d_lat_y + static_cast<size_t>(m0) * rm.K_lat;
 
-            /* 1. Exact Sigmoid + Bias Top-16 Renorm Router */
-            k_k31_moe_router_sigmoid_bias<<<mc, 256, 0, e->stream>>>(
-                lg_c, L.d_expert_bias, d_rj_top_ids, d_rj_top_w,
-                mc, moe_num_experts, moe_top_k, moe_route_scale, 1u);
+            const bool use_grp4 = k31_grp4_enabled() && (slots <= 256u) &&
+                                  (d_rj_grp_le != nullptr) && (d_rj_grp_cnt != nullptr) &&
+                                  (d_rj_grp_slots != nullptr) && (d_rj_num_groups != nullptr);
 
-            /* 2. FWHT-128 Pre-Rotation on x * (w13_inv_dpre * jt_su_gu) */
-            k_k31_ragged_jangt_prep_fwht128<<<slots, 256, 0, e->stream>>>(
-                x_c, d_rj_top_ids, rm.d_w13_inv_su, d_rj_x_rot,
-                slots, moe_top_k, rm.K_lat, rm.ep_start, rm.ep_end, 0u);
+            if (use_grp4) {
+                /* 1. Exact Sigmoid + Bias Top-16 Renorm Router */
+                k31_pdl_launch(e->stream, dim3(mc), dim3(256u), use_pdl,
+                               k_k31_moe_router_sigmoid_bias,
+                               lg_c, L.d_expert_bias, d_rj_top_ids, d_rj_top_w,
+                               mc, moe_num_experts, moe_top_k, moe_route_scale, 1u);
 
-            /* 3. Fused W1 + W3 + SiTU-GLU * (w2_inv_dpre * jt_su_dn) */
-            k_k31_ragged_jangt_w13_situ<<<dim3((rm.I_ff + 7u) / 8u, slots), 256, 0, e->stream>>>(
-                d_rj_x_rot, d_rj_top_ids,
-                rm.d_w1_ptrs, rm.d_w3_ptrs, rm.d_w1_W, rm.d_p0, rm.d_p1,
-                rm.d_w1_scale, rm.d_w3_scale, rm.d_w2_inv_su, d_rj_mid,
-                slots, rm.I_ff, rm.K_lat, rm.ep_start, rm.ep_end,
-                situ_beta, situ_linear_beta);
+                /* 2. 1-CTA GPU Local-Expert Grouper (filters EP + packs duplicates up to G=4) */
+                k31_pdl_launch(e->stream, dim3(1u), dim3(256u), use_pdl,
+                               k_k31_group_local_slots_m16,
+                               d_rj_top_ids, d_rj_grp_le, d_rj_grp_cnt, d_rj_grp_slots,
+                               d_rj_num_groups, slots, rm.ep_start, rm.ep_end);
 
-            /* 4. FWHT-128 Pre-Rotation on mid (inv_su already fused in step 3!) */
-            k_k31_ragged_jangt_prep_fwht128<<<slots, 256, 0, e->stream>>>(
-                d_rj_mid, d_rj_top_ids, nullptr, d_rj_mid_rot,
-                slots, moe_top_k, rm.I_ff, rm.ep_start, rm.ep_end, 1u);
+                /* 3. FWHT-128 Pre-Rotation on x * (w13_inv_dpre * jt_su_gu) */
+                k31_pdl_launch(e->stream, dim3(slots), dim3(256u), use_pdl,
+                               k_k31_ragged_jangt_prep_fwht128,
+                               x_c, d_rj_top_ids, rm.d_w13_inv_su, d_rj_x_rot,
+                               slots, moe_top_k, rm.K_lat, rm.ep_start, rm.ep_end, 0u);
 
-            /* 5. W2 Per-Slot Projection */
-            k_k31_ragged_jangt_w2_slots<<<dim3((rm.K_lat + 7u) / 8u, slots), 256, 0, e->stream>>>(
-                d_rj_mid_rot, d_rj_top_ids,
-                rm.d_w2_ptrs, rm.d_w2_W, rm.d_p0, rm.d_p1,
-                rm.d_w2_scale, d_rj_down_slots,
-                slots, rm.K_lat, rm.I_ff, rm.ep_start, rm.ep_end);
+                /* 4. Tiled-SMEM (4 KiB) Expert-Deduplicated W1 + W3 + SiTU-GLU * w2_inv_su */
+                k31_pdl_launch(e->stream, dim3((rm.I_ff + 7u) / 8u, slots), dim3(256u), use_pdl,
+                               k_k31_ragged_jangt_w13_situ_grp4,
+                               d_rj_x_rot, d_rj_grp_le, d_rj_grp_cnt, d_rj_grp_slots, d_rj_num_groups,
+                               rm.d_w1_ptrs, rm.d_w3_ptrs, rm.d_w1_W, rm.d_p0, rm.d_p1,
+                               rm.d_w1_scale, rm.d_w3_scale, rm.d_w2_inv_su, d_rj_mid,
+                               rm.I_ff, rm.K_lat, situ_beta, situ_linear_beta);
 
-            /* 6. Deterministic Fixed-Order Weighted Combine (ZERO atomics, 0-ULP Law-7!) */
-            k_k31_moe_weighted_reduce<<<dim3((rm.K_lat + 255u) / 256u, mc), 256, 0, e->stream>>>(
-                d_rj_down_slots, d_rj_top_ids, d_rj_top_w, y_c,
-                mc, moe_top_k, rm.K_lat, rm.ep_start, rm.ep_end);
+                /* 5. FWHT-128 Pre-Rotation on mid (inv_su already fused in step 4!) */
+                k31_pdl_launch(e->stream, dim3(slots), dim3(256u), use_pdl,
+                               k_k31_ragged_jangt_prep_fwht128,
+                               d_rj_mid, d_rj_top_ids, static_cast<const __half*>(nullptr), d_rj_mid_rot,
+                               slots, moe_top_k, rm.I_ff, rm.ep_start, rm.ep_end, 1u);
 
-            e->cur_launches += 6u;
+                /* 6. Tiled-SMEM (4 KiB) Expert-Deduplicated W2 Projection */
+                k31_pdl_launch(e->stream, dim3((rm.K_lat + 7u) / 8u, slots), dim3(256u), use_pdl,
+                               k_k31_ragged_jangt_w2_grp4,
+                               d_rj_mid_rot, d_rj_grp_le, d_rj_grp_cnt, d_rj_grp_slots, d_rj_num_groups,
+                               rm.d_w2_ptrs, rm.d_w2_W, rm.d_p0, rm.d_p1,
+                               rm.d_w2_scale, d_rj_down_slots,
+                               rm.K_lat, rm.I_ff);
+
+                /* 7. Deterministic Fixed-Order Weighted Combine (ZERO atomics, 0-ULP Law-7!) */
+                k31_pdl_launch(e->stream, dim3((rm.K_lat + 255u) / 256u, mc), dim3(256u), use_pdl,
+                               k_k31_moe_weighted_reduce,
+                               d_rj_down_slots, d_rj_top_ids, d_rj_top_w, y_c,
+                               mc, moe_top_k, rm.K_lat, rm.ep_start, rm.ep_end);
+
+                e->cur_launches += 7u;
+            } else {
+                /* Baseline per-slot fallback (BE_K31_NO_GRP4=1 escape hatch for instant A/B) */
+                k_k31_moe_router_sigmoid_bias<<<mc, 256, 0, e->stream>>>(
+                    lg_c, L.d_expert_bias, d_rj_top_ids, d_rj_top_w,
+                    mc, moe_num_experts, moe_top_k, moe_route_scale, 1u);
+
+                k_k31_ragged_jangt_prep_fwht128<<<slots, 256, 0, e->stream>>>(
+                    x_c, d_rj_top_ids, rm.d_w13_inv_su, d_rj_x_rot,
+                    slots, moe_top_k, rm.K_lat, rm.ep_start, rm.ep_end, 0u);
+
+                k_k31_ragged_jangt_w13_situ<<<dim3((rm.I_ff + 7u) / 8u, slots), 256, 0, e->stream>>>(
+                    d_rj_x_rot, d_rj_top_ids,
+                    rm.d_w1_ptrs, rm.d_w3_ptrs, rm.d_w1_W, rm.d_p0, rm.d_p1,
+                    rm.d_w1_scale, rm.d_w3_scale, rm.d_w2_inv_su, d_rj_mid,
+                    slots, rm.I_ff, rm.K_lat, rm.ep_start, rm.ep_end,
+                    situ_beta, situ_linear_beta);
+
+                k_k31_ragged_jangt_prep_fwht128<<<slots, 256, 0, e->stream>>>(
+                    d_rj_mid, d_rj_top_ids, nullptr, d_rj_mid_rot,
+                    slots, moe_top_k, rm.I_ff, rm.ep_start, rm.ep_end, 1u);
+
+                k_k31_ragged_jangt_w2_slots<<<dim3((rm.K_lat + 7u) / 8u, slots), 256, 0, e->stream>>>(
+                    d_rj_mid_rot, d_rj_top_ids,
+                    rm.d_w2_ptrs, rm.d_w2_W, rm.d_p0, rm.d_p1,
+                    rm.d_w2_scale, d_rj_down_slots,
+                    slots, rm.K_lat, rm.I_ff, rm.ep_start, rm.ep_end);
+
+                k_k31_moe_weighted_reduce<<<dim3((rm.K_lat + 255u) / 256u, mc), 256, 0, e->stream>>>(
+                    d_rj_down_slots, d_rj_top_ids, d_rj_top_w, y_c,
+                    mc, moe_top_k, rm.K_lat, rm.ep_start, rm.ep_end);
+
+                e->cur_launches += 6u;
+            }
         }
     }
 
     /* ========================================================================
-     * Backbone Forward Body + Dynamic-Pos CUDA Graph Wrapper (M=1..8, TP=1..4)
+     * Backbone Forward Body + Dynamic-Pos CUDA Graph Wrapper (M=1..16, TP=1..4)
      * ======================================================================== */
 
     bool forward_rows_body(be_engine* e, const int32_t* d_ids, uint32_t M,
@@ -3941,7 +4151,7 @@ struct Kimi31Runtime {
             }
         }
 
-        const bool rec_snap = (!compute_logits && d_start_pos == nullptr && M >= 2u &&
+        const bool rec_snap = (step_snap_armed && !compute_logits && d_start_pos == nullptr && M >= 2u &&
                                M <= kStepSnapMax + 1u && d_step_snap != nullptr);
         auto finish_snap = [&](bool ok) {
             if (ok && rec_snap && step_snap_armed && h_ids != nullptr) {
@@ -3965,25 +4175,26 @@ struct Kimi31Runtime {
 
         if (graph_allowed) {
             const int lg = compute_logits ? 1 : 0;
+            const int sn = rec_snap ? 1 : 0;
             const uint32_t min_hits = ((M == 1u && lg == 1) || (M >= 2u && lg == 0)) ? 1u : 5u;
-            if (bb_graph_ready[M][lg] && bb_graph_ids_ptr[M][lg] != d_ids) {
-                cudaGraphExecDestroy(bb_execs[M][lg]); bb_execs[M][lg] = nullptr;
-                cudaGraphDestroy(bb_graphs[M][lg]);    bb_graphs[M][lg] = nullptr;
-                bb_graph_ready[M][lg]   = false;
-                bb_graph_hits[M][lg]    = 0u;
-                bb_graph_ids_ptr[M][lg] = nullptr;
+            if (bb_graph_ready[M][lg][sn] && bb_graph_ids_ptr[M][lg][sn] != d_ids) {
+                cudaGraphExecDestroy(bb_execs[M][lg][sn]); bb_execs[M][lg][sn] = nullptr;
+                cudaGraphDestroy(bb_graphs[M][lg][sn]);    bb_graphs[M][lg][sn] = nullptr;
+                bb_graph_ready[M][lg][sn]   = false;
+                bb_graph_hits[M][lg][sn]    = 0u;
+                bb_graph_ids_ptr[M][lg][sn] = nullptr;
             }
-            if (!bb_graph_ready[M][lg] && bb_graph_hits[M][lg] < min_hits) {
+            if (!bb_graph_ready[M][lg][sn] && bb_graph_hits[M][lg][sn] < min_hits) {
                 if (!prealloc_bb_graph_scratch(e)) {
                     return finish_snap(forward_rows_body(e, d_ids, M, start_pos, nullptr, compute_logits, false, rec_snap));
                 }
                 h_k31_pin[0] = static_cast<int32_t>(start_pos);
                 cudaMemcpyAsync(d_graph_pos, h_k31_pin, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
                 const bool ok = forward_rows_body(e, d_ids, M, 0u, d_graph_pos, compute_logits, true, rec_snap);
-                if (ok) ++bb_graph_hits[M][lg];
+                if (ok) ++bb_graph_hits[M][lg][sn];
                 return finish_snap(ok);
             }
-            if (!bb_graph_ready[M][lg]) {
+            if (!bb_graph_ready[M][lg][sn]) {
                 if (!prealloc_bb_graph_scratch(e)) {
                     return finish_snap(forward_rows_body(e, d_ids, M, start_pos, nullptr, compute_logits, false, rec_snap));
                 }
@@ -3995,20 +4206,20 @@ struct Kimi31Runtime {
                     const bool cap_ok = forward_rows_body(e, d_ids, M, 0u, d_graph_pos, compute_logits, true, rec_snap);
                     cudaGraph_t g = nullptr;
                     if (cudaStreamEndCapture(e->stream, &g) == cudaSuccess && g != nullptr) {
-                        if (cap_ok && cudaGraphInstantiate(&bb_execs[M][lg], g, nullptr, nullptr, 0) == cudaSuccess) {
-                            bb_graphs[M][lg]         = g;
-                            bb_graph_launches[M][lg] = e->cur_launches - l0;
-                            bb_graph_ids_ptr[M][lg]  = d_ids;
-                            bb_graph_ready[M][lg]    = true;
+                        if (cap_ok && cudaGraphInstantiate(&bb_execs[M][lg][sn], g, nullptr, nullptr, 0) == cudaSuccess) {
+                            bb_graphs[M][lg][sn]         = g;
+                            bb_graph_launches[M][lg][sn] = e->cur_launches - l0;
+                            bb_graph_ids_ptr[M][lg][sn]  = d_ids;
+                            bb_graph_ready[M][lg][sn]    = true;
                         } else {
                             cudaGraphDestroy(g);
                         }
                     }
                 }
                 e->cur_launches = l0;
-                if (bb_graph_ready[M][lg]) {
-                    cudaGraphLaunch(bb_execs[M][lg], e->stream);
-                    e->cur_launches += bb_graph_launches[M][lg];
+                if (bb_graph_ready[M][lg][sn]) {
+                    cudaGraphLaunch(bb_execs[M][lg][sn], e->stream);
+                    e->cur_launches += bb_graph_launches[M][lg][sn];
                     if (df2_loaded) df2_last_tap_M = M;
                     k31_invalidate_fp8_x(e);
                     return finish_snap(true);
@@ -4017,8 +4228,8 @@ struct Kimi31Runtime {
             }
             h_k31_pin[0] = static_cast<int32_t>(start_pos);
             cudaMemcpyAsync(d_graph_pos, h_k31_pin, sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
-            cudaGraphLaunch(bb_execs[M][lg], e->stream);
-            e->cur_launches += bb_graph_launches[M][lg];
+            cudaGraphLaunch(bb_execs[M][lg][sn], e->stream);
+            e->cur_launches += bb_graph_launches[M][lg][sn];
             if (df2_loaded) df2_last_tap_M = M;
             k31_invalidate_fp8_x(e);
             return finish_snap(true);
@@ -4028,8 +4239,40 @@ struct Kimi31Runtime {
     }
 
     /* ========================================================================
-     * Native DFlash2 MLA Drafter: Commit Taps & Propose (B=5, SWA-1024, TP=1..4)
+     * Native DFlash2 MLA Drafter: Commit Taps (Graphed M=1..16) & Propose
      * ======================================================================== */
+
+    bool dflash_commit_taps_chunk(be_engine* e, uint32_t row_off, uint32_t cur_pos,
+                                  const int32_t* d_pos_p, uint32_t n)
+    {
+        using namespace bloodengine::spark::kimi31;
+        using namespace bloodengine::spark::kimi31_rt;
+        const float* src = d_df2_taps + static_cast<size_t>(row_off) * df2_fc_k_loc;
+
+        k31_invalidate_fp8_x(e);
+        k31_run_linear(e, df2_fc, src, d_df2_ctx, n, false);
+        if (df2_fc_sharded) {
+            if (!frontier_allreduce_f32(e, d_df2_ctx, static_cast<size_t>(n) * H, "k31_df2_fc_ar")) return false;
+        }
+        k_eng_rmsnorm_rows<<<n, 256, 0, e->stream>>>(d_df2_ctx, d_df2_hidden_norm, d_df2_ctx, n, H, df2_rms_eps, 0u);
+        e->cur_launches++;
+        k31_invalidate_fp8_x(e);
+
+        for (uint32_t li = 0u; li < df2_num_layers; ++li) {
+            Df2Layer& dl = df2_layers[li];
+            k31_run_linear(e, dl.kv_a_proj, d_df2_ctx, d_df2_kv_a, n, false);
+            k_eng_rmsnorm_strided<<<n, 256, 0, e->stream>>>(
+                d_df2_kv_a, dl.d_kv_a_norm, d_df2_c_kv, n, kMlaKvLora, kMlaKvLora + kMlaQkRope, df2_rms_eps);
+            k_k31_df2_rope_interleaved<<<dim3(1u, n), 128, 0, e->stream>>>(
+                d_df2_kv_a, d_df2_inv_freq, n, 1u, kMlaKvLora + kMlaQkRope, kMlaKvLora, kMlaQkRope, cur_pos, d_pos_p);
+            k_k31_mla_kv_write_bf16<<<dim3(1u, n), 256, 0, e->stream>>>(
+                d_df2_c_kv, d_df2_kv_a + kMlaKvLora,
+                dl.d_ring_c_kv, dl.d_ring_k_pe,
+                n, cur_pos, df2_swa_window, d_pos_p, kMlaKvLora, kMlaKvLora + kMlaQkRope);
+            e->cur_launches += 3u;
+        }
+        return true;
+    }
 
     void dflash_commit_taps(be_engine* e, uint32_t start_pos, uint32_t M) {
         using namespace bloodengine::spark::kimi31;
@@ -4046,33 +4289,63 @@ struct Kimi31Runtime {
             M          = df2_swa_window;
         }
 
+        const char* ng_env = std::getenv("BE_K31_NO_GRAPH");
+        const bool graph_allowed = (e->opts.use_cuda_graph != 0) && !e->prof_enabled &&
+                                   !(ng_env && ng_env[0] == '1') &&
+                                   (tap_off == 0u) && (M >= 1u && M <= kK31MaxGraphM) &&
+                                   (M <= kDf2CommitChunk) &&
+                                   (d_df2_commit_pos != nullptr) && (h_k31_pin != nullptr);
+
+        if (graph_allowed) {
+            if (df2_commit_ready[M] && df2_commit_taps_ptr[M] != d_df2_taps) {
+                cudaGraphExecDestroy(df2_commit_execs[M]); df2_commit_execs[M] = nullptr;
+                cudaGraphDestroy(df2_commit_graphs[M]);    df2_commit_graphs[M] = nullptr;
+                df2_commit_launches[M] = 0u;
+                df2_commit_taps_ptr[M] = nullptr;
+                df2_commit_warm[M]     = false;
+                df2_commit_ready[M]    = false;
+            }
+            h_k31_pin[32] = static_cast<int32_t>(start_pos);
+            cudaMemcpyAsync(d_df2_commit_pos, &h_k31_pin[32], sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+            if (!df2_commit_warm[M]) {
+                if (!dflash_commit_taps_chunk(e, 0u, 0u, d_df2_commit_pos, M)) return;
+                df2_commit_warm[M] = true;
+            } else if (!df2_commit_ready[M]) {
+                cudaStreamSynchronize(e->stream);
+                const uint64_t l0 = e->cur_launches;
+                if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    const bool cap_ok = dflash_commit_taps_chunk(e, 0u, 0u, d_df2_commit_pos, M);
+                    cudaGraph_t g = nullptr;
+                    if (cudaStreamEndCapture(e->stream, &g) == cudaSuccess && g != nullptr) {
+                        if (cap_ok && cudaGraphInstantiate(&df2_commit_execs[M], g, nullptr, nullptr, 0) == cudaSuccess) {
+                            df2_commit_graphs[M]   = g;
+                            df2_commit_launches[M] = e->cur_launches - l0;
+                            df2_commit_taps_ptr[M] = d_df2_taps;
+                            df2_commit_ready[M]    = true;
+                        } else {
+                            cudaGraphDestroy(g);
+                        }
+                    }
+                }
+                e->cur_launches = l0;
+                if (df2_commit_ready[M]) {
+                    cudaGraphLaunch(df2_commit_execs[M], e->stream);
+                    e->cur_launches += df2_commit_launches[M];
+                } else if (!dflash_commit_taps_chunk(e, 0u, 0u, d_df2_commit_pos, M)) {
+                    return;
+                }
+            } else {
+                cudaGraphLaunch(df2_commit_execs[M], e->stream);
+                e->cur_launches += df2_commit_launches[M];
+            }
+            df2_kv_len = start_pos + M;
+            k31_invalidate_fp8_x(e);
+            return;
+        }
+
         for (uint32_t off = 0u; off < M; off += kDf2CommitChunk) {
             const uint32_t n = std::min(kDf2CommitChunk, M - off);
-            const float* src = d_df2_taps + static_cast<size_t>(tap_off + off) * df2_fc_k_loc;
-            const uint32_t cur_pos = start_pos + off;
-
-            k31_invalidate_fp8_x(e);
-            k31_run_linear(e, df2_fc, src, d_df2_ctx, n, false);
-            if (df2_fc_sharded) {
-                if (!frontier_allreduce_f32(e, d_df2_ctx, static_cast<size_t>(n) * H, "k31_df2_fc_ar")) return;
-            }
-            k_eng_rmsnorm_rows<<<n, 256, 0, e->stream>>>(d_df2_ctx, d_df2_hidden_norm, d_df2_ctx, n, H, df2_rms_eps, 0u);
-            e->cur_launches++;
-            k31_invalidate_fp8_x(e);
-
-            for (uint32_t li = 0u; li < df2_num_layers; ++li) {
-                Df2Layer& dl = df2_layers[li];
-                k31_run_linear(e, dl.kv_a_proj, d_df2_ctx, d_df2_kv_a, n, false);
-                k_eng_rmsnorm_strided<<<n, 256, 0, e->stream>>>(
-                    d_df2_kv_a, dl.d_kv_a_norm, d_df2_c_kv, n, kMlaKvLora, kMlaKvLora + kMlaQkRope, df2_rms_eps);
-                k_k31_df2_rope_interleaved<<<dim3(1u, n), 128, 0, e->stream>>>(
-                    d_df2_kv_a, d_df2_inv_freq, n, 1u, kMlaKvLora + kMlaQkRope, kMlaKvLora, kMlaQkRope, cur_pos, nullptr);
-                k_k31_mla_kv_write_bf16<<<dim3(1u, n), 256, 0, e->stream>>>(
-                    d_df2_c_kv, d_df2_kv_a + kMlaKvLora,
-                    dl.d_ring_c_kv, dl.d_ring_k_pe,
-                    n, cur_pos, df2_swa_window, nullptr, kMlaKvLora, kMlaKvLora + kMlaQkRope);
-                e->cur_launches += 3u;
-            }
+            if (!dflash_commit_taps_chunk(e, tap_off + off, start_pos + off, nullptr, n)) return;
         }
         df2_kv_len = start_pos + M;
         k31_invalidate_fp8_x(e);
@@ -4393,6 +4666,7 @@ struct Kimi31Runtime {
         cf(d_lat_in); cf(d_lat_out); cf(d_lat_up_in); lat_cap_m = 0u;
         cf(d_rj_x_rot); cf(d_rj_mid); cf(d_rj_mid_rot); cf(d_rj_down_slots);
         cf(d_rj_top_ids); cf(d_rj_top_w); rj_cap_slots = 0u;
+        cf(d_rj_grp_le); cf(d_rj_grp_cnt); cf(d_rj_grp_slots); cf(d_rj_num_groups);
         cf(d_rj_exp_toks); cf(d_rj_exp_wts); rj_exp_cap = 0u;
         cf(d_rj_small_toks); cf(d_rj_comb_slots); cf(d_rj_comb_wts);
         cf(d_rj_comb_toks); cf(d_rj_comb_offs);
