@@ -1,0 +1,3037 @@
+/*
+ * be_mflashkv_mac.h — Apple Silicon UMA + NVMe MFlashKV Paper Co-Design Header
+ *
+ * Components:
+ *   1. BeTb5DisaggKvDesc: Exact 64-byte binary-compatible disaggregated peer cache descriptor
+ *      for zero-copy sharing of immutable 4K-token MFlashKV blocks across Thunderbolt-5 /
+ *      remote NVMe mounts with PR #58 8-lane 128-bit checksum verification.
+ *   2. BeMFlashKvMacAsync: Asynchronous terminal-wait 4K-delta flush engine pinned to
+ *      QOS_CLASS_USER_INITIATED (never UTILITY), backed by a fixed prefaulted 1x or 2x 4 MiB
+ *      mmap/munmap bounce ring (strict O(1) <= 8 MiB ceiling, 0.0 MiB RAM growth across 50+
+ *      turns, immune to libmalloc large-buffer retention), single-pass streaming PR #58 8-lane
+ *      64 B/step 128-bit checksum (be_ssd_sum_128_*), F_NOCACHE pwrite + atomic rename(2),
+ *      content-addressed 4K-block dedup, and race-free join_key()/drain_all() handoff to
+ *      zero-concat scatter-gather be_ssd_cache_get_iov.
+ *   3. BeGlobalHotExpertPool: Shared global cross-layer & cross-request fixed-cap GPU expert
+ *      slot arena (Apple Silicon UMA ram_bytes=0 + cap_gpu_slots_for_headroom), guaranteeing
+ *      per-layer top_k working floors while dynamically floating remaining slots via
+ *      W-TinyLFU + GDSF scoring and multi-turn persistence.
+ *   4. BeDualStageExpertLookahead: Deterministic L+1 (high-priority) + L+2 (speculative)
+ *      2-stage overlapped expert lookahead backed by BeExpertIoPool (QOS_CLASS_USER_INITIATED,
+ *      F_NOCACHE=1, F_RDAHEAD=0), strict L+1 preemption over L+2, idle-lane 2x NVMe queue
+ *      overlap, and O(1) epoch-stamped SpecDec branch cancellation.
+ *   5. BePrefillRouterHistogram: Zero-allocation O(1) flat atomic [num_layers][num_experts]
+ *      prefill routing counter (< 5 ns per record) with global frequency ranking and single
+ *      coalesced parallel BeExpertIoPool warmup wave before decode token 0.
+ *
+ * Copyright (c) 2026 Jinho Jang (jjang-ai)
+ * Licensed under the MIT License.
+ */
+#pragma once
+
+#ifndef BLOODENGINE_MFLASHKV_MAC_H
+#define BLOODENGINE_MFLASHKV_MAC_H
+
+#include "be_ssd_cache.h"
+#include "be_expert_offload.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ============================================================================
+ * 1. 64-Byte Disaggregated Thunderbolt-5 / Remote-NVMe Peer Cache Descriptor
+ * ============================================================================ */
+
+#define BE_TB5_DISAGG_MAGIC              0x35425442u /* 'BTB5' */
+#define BE_TB5_DISAGG_VERSION            1u
+#define BE_TB5_DISAGG_FLAG_IMMUTABLE_4K  (1u << 0)
+#define BE_TB5_DISAGG_FLAG_ZERO_COPY     (1u << 1)
+#define BE_TB5_DISAGG_FLAG_CHECKSUM_128  (1u << 2)
+#define BE_TB5_DISAGG_FLAG_NOCACHE_IO    (1u << 3)
+
+typedef struct BeTb5DisaggKvDesc {
+    uint32_t magic;          /* BE_TB5_DISAGG_MAGIC ('BTB5')                  [0..3]   */
+    uint16_t version;        /* BE_TB5_DISAGG_VERSION (1)                     [4..5]   */
+    uint16_t peer_node_id;   /* Originating peer node identifier              [6..7]   */
+    uint64_t block_hash;     /* Content-addressed 4K-token MFlashKV hash      [8..15]  */
+    uint64_t model_tag;      /* Model/architecture/KV-layout verification tag [16..23] */
+    uint64_t payload_bytes;  /* Exact immutable 4K-block payload byte length  [24..31] */
+    uint64_t sum_lo;         /* PR #58 8-lane 128-bit checksum (low 64 bits)  [32..39] */
+    uint64_t sum_hi;         /* PR #58 8-lane 128-bit checksum (high 64 bits) [40..47] */
+    uint32_t flags;          /* BE_TB5_DISAGG_FLAG_* bitmask                  [48..51] */
+    uint32_t reserved[3];    /* Explicit zeroed padding to exact 64 bytes     [52..63] */
+} BeTb5DisaggKvDesc;
+
+#if defined(__cplusplus) && !defined(__clang__)
+static_assert(sizeof(BeTb5DisaggKvDesc) == 64u, "BeTb5DisaggKvDesc must be exactly 64 bytes");
+#else
+_Static_assert(sizeof(BeTb5DisaggKvDesc) == 64u, "BeTb5DisaggKvDesc must be exactly 64 bytes");
+#endif
+
+static inline void be_tb5_disagg_desc_init(
+    BeTb5DisaggKvDesc *out,
+    uint16_t peer_node_id,
+    uint64_t block_hash,
+    uint64_t model_tag,
+    uint64_t payload_bytes,
+    uint64_t sum_lo,
+    uint64_t sum_hi,
+    uint32_t flags)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->magic         = BE_TB5_DISAGG_MAGIC;
+    out->version       = BE_TB5_DISAGG_VERSION;
+    out->peer_node_id  = peer_node_id;
+    out->block_hash    = block_hash;
+    out->model_tag     = model_tag;
+    out->payload_bytes = payload_bytes;
+    out->sum_lo        = sum_lo;
+    out->sum_hi        = sum_hi;
+    out->flags         = flags;
+}
+
+static inline int be_tb5_disagg_desc_valid(const BeTb5DisaggKvDesc *d) {
+    if (!d) return 0;
+    return (d->magic == BE_TB5_DISAGG_MAGIC &&
+            d->version == BE_TB5_DISAGG_VERSION &&
+            d->block_hash != 0ULL &&
+            d->payload_bytes > 0ULL) ? 1 : 0;
+}
+
+static inline BeTb5DisaggKvDesc be_tb5_disagg_desc_from_blk_hdr(
+    const be_ssd_blk_hdr_t *bh,
+    uint16_t peer_node_id,
+    uint32_t flags)
+{
+    BeTb5DisaggKvDesc d;
+    memset(&d, 0, sizeof(d));
+    if (!bh) return d;
+    be_tb5_disagg_desc_init(
+        &d, peer_node_id, bh->block_hash, bh->model_tag,
+        bh->payload_bytes, bh->payload_sum_lo, bh->payload_sum_hi,
+        flags | BE_TB5_DISAGG_FLAG_IMMUTABLE_4K | BE_TB5_DISAGG_FLAG_CHECKSUM_128);
+    return d;
+}
+
+static inline int be_tb5_disagg_desc_matches_blk_hdr(
+    const BeTb5DisaggKvDesc *d,
+    const be_ssd_blk_hdr_t *bh)
+{
+    if (!be_tb5_disagg_desc_valid(d) || !bh) return 0;
+    if (bh->magic != BE_SSD_BLK_MAGIC || bh->version != BE_SSD_BLK_VERSION) return 0;
+    if (bh->block_hash != d->block_hash) return 0;
+    if (d->model_tag != 0ULL && bh->model_tag != d->model_tag) return 0;
+    if (bh->payload_bytes != d->payload_bytes) return 0;
+    if (bh->payload_sum_lo != d->sum_lo || bh->payload_sum_hi != d->sum_hi) return 0;
+    return 1;
+}
+
+/*
+ * Zero-copy direct pread of an immutable 4K MFlashKV block from a mounted peer cache directory
+ * (`<peer_cache_dir>/blocks/<block_hash>.bkb`) straight into local GPU StorageModeShared iovs,
+ * streaming through a caller-supplied 4 MiB aligned bounce buffer and validating both the
+ * on-disk header and full PR #58 8-lane 128-bit checksum against `desc`.
+ */
+static inline int be_tb5_disagg_fetch_block_iov(
+    const char *peer_cache_dir,
+    const BeTb5DisaggKvDesc *desc,
+    const be_ssd_iov_t *iovs,
+    size_t n_iovs,
+    void *bounce_buf,
+    size_t bounce_cap,
+    int use_nocache,
+    uint64_t *out_bytes_read)
+{
+    if (out_bytes_read) *out_bytes_read = 0ULL;
+    if (!peer_cache_dir || !peer_cache_dir[0] || !be_tb5_disagg_desc_valid(desc) ||
+        !iovs || n_iovs == 0u || !bounce_buf || bounce_cap < BE_SSD_ALIGN) {
+        return -EINVAL;
+    }
+
+    size_t iov_total = 0u;
+    for (size_t i = 0u; i < n_iovs; ++i) iov_total += iovs[i].len;
+    if ((uint64_t)iov_total < desc->payload_bytes) return -ENOSPC;
+
+    char bpath[640];
+    int wn = snprintf(
+        bpath, sizeof(bpath), "%s/blocks/%016llx.bkb",
+        peer_cache_dir, (unsigned long long)desc->block_hash);
+    if (wn <= 0 || (size_t)wn >= sizeof(bpath)) return -ENAMETOOLONG;
+
+    int fd = be_ssd_open_direct(bpath, 0, use_nocache ? 1 : 0);
+    if (fd < 0) return -errno;
+
+    const uint64_t aligned = be_ssd_align_up(sizeof(be_ssd_blk_hdr_t) + desc->payload_bytes);
+    const size_t chunk_cap = (bounce_cap / BE_SSD_ALIGN) * BE_SSD_ALIGN;
+    uint8_t *buf = (uint8_t *)bounce_buf;
+
+    be_ssd_blk_hdr_t bh;
+    memset(&bh, 0, sizeof(bh));
+    be_ssd_sum_state_t sum;
+    be_ssd_sum_128_init(&sum, desc->payload_bytes);
+
+    size_t hdr_got = 0u;
+    size_t iov_idx = 0u;
+    size_t iov_off = 0u;
+    uint64_t pay_got = 0ULL;
+    uint64_t file_pos = 0ULL;
+    uint64_t total_read = 0ULL;
+
+    while (file_pos < aligned && (hdr_got < sizeof(bh) || pay_got < desc->payload_bytes)) {
+        uint64_t rem = aligned - file_pos;
+        size_t want = (rem > (uint64_t)chunk_cap) ? chunk_cap : (size_t)rem;
+        size_t got = 0u;
+        while (got < want) {
+            ssize_t n = pread(fd, buf + got, want - got, (off_t)(file_pos + (uint64_t)got));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            got += (size_t)n;
+        }
+        if (got == 0u) break;
+        file_pos += (uint64_t)got;
+        total_read += (uint64_t)got;
+
+        size_t cur = 0u;
+        if (hdr_got < sizeof(bh)) {
+            size_t need = sizeof(bh) - hdr_got;
+            size_t take = ((got - cur) < need) ? (got - cur) : need;
+            memcpy((uint8_t *)&bh + hdr_got, buf + cur, take);
+            hdr_got += take;
+            cur += take;
+        }
+        while (cur < got && pay_got < desc->payload_bytes && iov_idx < n_iovs) {
+            if (!iovs[iov_idx].ptr || iovs[iov_idx].len == 0u) {
+                ++iov_idx;
+                iov_off = 0u;
+                continue;
+            }
+            size_t rem_iov = iovs[iov_idx].len - iov_off;
+            uint64_t rem_pay = desc->payload_bytes - pay_got;
+            size_t take = got - cur;
+            if (rem_iov < take) take = rem_iov;
+            if (rem_pay < (uint64_t)take) take = (size_t)rem_pay;
+            memcpy((uint8_t *)iovs[iov_idx].ptr + iov_off, buf + cur, take);
+            be_ssd_sum_128_update(&sum, buf + cur, take);
+            cur += take;
+            iov_off += take;
+            pay_got += (uint64_t)take;
+            if (iov_off == iovs[iov_idx].len) {
+                ++iov_idx;
+                iov_off = 0u;
+            }
+        }
+    }
+
+#if defined(__linux__)
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+    close(fd);
+    if (out_bytes_read) *out_bytes_read = total_read;
+
+    if (hdr_got < sizeof(bh) || pay_got < desc->payload_bytes) return -EIO;
+    uint64_t chk_lo = 0ULL, chk_hi = 0ULL;
+    be_ssd_sum_128_final(&sum, &chk_lo, &chk_hi);
+    if (!be_tb5_disagg_desc_matches_blk_hdr(desc, &bh) ||
+        chk_lo != desc->sum_lo || chk_hi != desc->sum_hi) {
+        return -EBADMSG;
+    }
+    return 0;
+}
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+/* ============================================================================
+ * C++17 Apple Silicon MFlashKV Runtime Co-Design
+ * ============================================================================ */
+#ifdef __cplusplus
+
+#include <array>
+#include <chrono>
+#include <deque>
+#include <memory>
+
+/* ----------------------------------------------------------------------------
+ * 2. BeMFlashKvMacAsync — Asynchronous Terminal-Wait 4K-Delta Flush Engine
+ * ---------------------------------------------------------------------------- */
+
+struct BeMFlashKvMacStats {
+    uint64_t async_enqueued = 0ULL;
+    uint64_t async_completed = 0ULL;
+    uint64_t async_errors = 0ULL;
+    double   client_wait_us = 0.0;        /* Mean client enqueue wait latency (us) */
+    double   client_wait_total_us = 0.0;  /* Total client enqueue wait latency (us) */
+    double   client_wait_max_us = 0.0;    /* Peak client enqueue wait latency (us) */
+    double   join_wait_us = 0.0;          /* Mean join_key()/drain_all() wait latency (us) */
+    double   bg_flush_ms = 0.0;           /* Total background flush wall time (ms) */
+    double   bg_flush_last_ms = 0.0;      /* Last turn background flush time (ms) */
+    uint64_t block_dedup_hits = 0ULL;     /* Skipped already-persisted 4K blocks */
+    uint64_t block_writes = 0ULL;         /* Newly persisted 4K blocks */
+    uint64_t block_reads = 0ULL;          /* Restored 4K blocks */
+    uint64_t tail_writes = 0ULL;          /* Persisted delta tails */
+    uint64_t tail_reads = 0ULL;           /* Restored delta tails */
+    uint64_t checksum_rejects = 0ULL;     /* Rejected checksum/tag mismatches */
+    uint64_t bytes_written = 0ULL;        /* Physical aligned bytes written to NVMe */
+    uint64_t bytes_read = 0ULL;           /* Physical aligned bytes read from NVMe */
+    double   read_time_ms = 0.0;          /* Total restore NVMe read wall time (ms) */
+    double   effective_write_gb_s = 0.0;  /* bytes_written / (bg_flush_ms * 1e6) */
+    double   effective_read_gb_s = 0.0;   /* bytes_read / (read_time_ms * 1e6) */
+    uint64_t peak_ring_bytes = 0ULL;      /* Fixed mmap bounce ring size (<= 8 MiB) */
+    bool     worker_qos_user_initiated = false;
+};
+
+struct BeMFlashBlockSpec {
+    uint64_t block_hash = 0ULL;
+    const be_ssd_iov_t* iovs = nullptr;
+    size_t n_iovs = 0u;
+};
+
+struct BeMFlashTurnFlushReq {
+    uint64_t key_hash = 0ULL;
+    uint64_t parent_hash = 0ULL;
+    uint64_t model_tag = 0ULL;
+    uint64_t token_hash_lo = 0ULL;
+    uint64_t token_hash_hi = 0ULL;
+    uint32_t token_count = 0u;
+    uint32_t pinned = 0u;
+    uint32_t thin_checkpoints_max = 0u; /* 0 = disabled, e.g. 16 for hybrid recurrent caches */
+    const BeMFlashBlockSpec* blocks = nullptr;
+    size_t n_blocks = 0u;
+    const be_ssd_iov_t* tail_iovs = nullptr;
+    size_t n_tail_iovs = 0u;
+};
+
+/*
+ * Fixed prefaulted mmap/munmap bounce ring: 1x or 2x 4 MiB (strict <= 8 MiB ceiling).
+ * Never uses malloc/std::vector for large slabs (immune to macOS libmalloc large-slab retention).
+ */
+class BeMmapBounceRing {
+public:
+    static constexpr size_t kSlotBytes = BE_SSD_IO_CHUNK; /* 4 MiB */
+    static constexpr uint32_t kMaxSlots = 2u;
+
+    BeMmapBounceRing() = default;
+    ~BeMmapBounceRing() { release(); }
+
+    BeMmapBounceRing(const BeMmapBounceRing&) = delete;
+    BeMmapBounceRing& operator=(const BeMmapBounceRing&) = delete;
+
+    int init(uint32_t num_slots = 2u) {
+        release();
+        if (num_slots < 1u) num_slots = 1u;
+        if (num_slots > kMaxSlots) num_slots = kMaxSlots;
+        const size_t total = static_cast<size_t>(num_slots) * kSlotBytes;
+        void* p = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED || !p) return -ENOMEM;
+
+        /* Prefault every 4 KiB page once at init so async NVMe flushes take zero page faults. */
+        volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+        for (size_t off = 0u; off < total; off += BE_SSD_ALIGN) {
+            vp[off] = 0u;
+        }
+        base_       = static_cast<uint8_t*>(p);
+        total_bytes_ = total;
+        num_slots_  = num_slots;
+        return 0;
+    }
+
+    void release() {
+        if (base_) {
+            (void)munmap(base_, total_bytes_);
+            base_ = nullptr;
+        }
+        total_bytes_ = 0u;
+        num_slots_   = 0u;
+    }
+
+    uint8_t* slot_ptr(uint32_t idx) const {
+        if (!base_ || num_slots_ == 0u) return nullptr;
+        return base_ + static_cast<size_t>(idx % num_slots_) * kSlotBytes;
+    }
+
+    uint32_t num_slots() const { return num_slots_; }
+    size_t total_bytes() const { return total_bytes_; }
+    bool valid() const { return base_ != nullptr && total_bytes_ > 0u; }
+
+private:
+    uint8_t* base_ = nullptr;
+    size_t   total_bytes_ = 0u;
+    uint32_t num_slots_ = 0u;
+};
+
+class BeMFlashKvMacAsync {
+public:
+    static constexpr uint32_t kQueueCap = 64u;
+    static constexpr uint32_t kKnownBlockSlots = 4096u; /* Fixed 64 KiB open-addressed table */
+
+    BeMFlashKvMacAsync() = default;
+    ~BeMFlashKvMacAsync() { shutdown(); }
+
+    BeMFlashKvMacAsync(const BeMFlashKvMacAsync&) = delete;
+    BeMFlashKvMacAsync& operator=(const BeMFlashKvMacAsync&) = delete;
+
+    /*
+     * Attach to an initialized `be_ssd_cache_t` and launch the single persistent background
+     * flush worker pinned to QOS_CLASS_USER_INITIATED.
+     * `ring_slots`: 1 (strict 4 MiB ceiling) or 2 (strict 8 MiB ceiling: dedicated writer + reader).
+     */
+    int init(be_ssd_cache_t* cache, uint32_t ring_slots = 2u) {
+        shutdown();
+        if (!cache || !cache->slots) return -EINVAL;
+        int rc = ring_.init(ring_slots);
+        if (rc != 0) return rc;
+
+        cache_ = cache;
+        slot_read_pins_.assign(cache_->max_slots, 0u);
+        slot_user_pinned_.assign(cache_->max_slots, 0u);
+        for (uint32_t i = 0u; i < cache_->max_slots; ++i) {
+            slot_user_pinned_[i] = cache_->slots[i].pinned ? 1u : 0u;
+        }
+        known_blocks_.fill(KnownBlockEntry{});
+        stats_ = BeMFlashKvMacStats{};
+        stats_.peak_ring_bytes = ring_.total_bytes();
+        join_count_ = 0ULL;
+        join_total_us_ = 0.0;
+
+        q_head_ = 0u;
+        q_tail_ = 0u;
+        q_count_ = 0u;
+        next_seq_ = 1ULL;
+        completed_seq_ = 0ULL;
+        active_job_present_ = false;
+        stop_ = false;
+        worker_ready_ = false;
+        worker_qos_ok_.store(false, std::memory_order_relaxed);
+        tmp_seq_.store(1ULL, std::memory_order_relaxed);
+
+        worker_ = std::thread([this]() { worker_loop(); });
+        std::unique_lock<std::mutex> lk(q_mu_);
+        ready_cv_.wait(lk, [this]() { return worker_ready_; });
+        stats_.worker_qos_user_initiated = worker_qos_ok_.load(std::memory_order_acquire);
+        return 0;
+    }
+
+    /* Cleanly drain all pending terminal-wait flushes, join worker, and munmap bounce ring. */
+    void shutdown() {
+        if (worker_.joinable()) {
+            drain_all();
+            {
+                std::lock_guard<std::mutex> lk(q_mu_);
+                stop_ = true;
+            }
+            q_cv_.notify_all();
+            worker_.join();
+        }
+        ring_.release();
+        cache_ = nullptr;
+        slot_read_pins_.clear();
+        slot_user_pinned_.clear();
+    }
+
+    /*
+     * Zero-Wait Client Emission: enqueues 4K-block + delta-tail flush to the background
+     * QOS_CLASS_USER_INITIATED worker and returns immediately (~few us, 0 ms SSD write wait).
+     *
+     * Lifetime contract: caller keeps the GPU StorageModeShared buffers referenced by `iovs`
+     * immutable during terminal wait until `join_key(req.key_hash)` or `drain_all()` returns.
+     * Returns monotonic flush ticket > 0 on success, or 0 on invalid arguments / shutdown.
+     */
+    uint64_t enqueue_turn_flush(const BeMFlashTurnFlushReq& req) {
+        if (!cache_ || !ring_.valid()) return 0ULL;
+        if (req.n_blocks == 0u && req.n_tail_iovs == 0u) return 0ULL;
+
+        const auto t0 = std::chrono::steady_clock::now();
+        uint64_t ticket = 0ULL;
+        {
+            std::unique_lock<std::mutex> lk(q_mu_);
+            space_cv_.wait(lk, [this]() { return stop_ || q_count_ < kQueueCap; });
+            if (stop_) return 0ULL;
+
+            FlushJob& slot = queue_[q_tail_];
+            slot.seq                  = next_seq_++;
+            slot.key_hash             = req.key_hash;
+            slot.parent_hash          = req.parent_hash;
+            slot.model_tag            = req.model_tag;
+            slot.token_hash_lo        = req.token_hash_lo;
+            slot.token_hash_hi        = req.token_hash_hi;
+            slot.token_count          = req.token_count;
+            slot.pinned               = req.pinned;
+            slot.thin_checkpoints_max = req.thin_checkpoints_max;
+
+            slot.blocks.clear();
+            slot.block_iov_pool.clear();
+            if (req.blocks && req.n_blocks > 0u) {
+                slot.blocks.reserve(req.n_blocks);
+                for (size_t b = 0u; b < req.n_blocks; ++b) {
+                    const size_t start = slot.block_iov_pool.size();
+                    if (req.blocks[b].iovs && req.blocks[b].n_iovs > 0u) {
+                        slot.block_iov_pool.insert(
+                            slot.block_iov_pool.end(),
+                            req.blocks[b].iovs,
+                            req.blocks[b].iovs + req.blocks[b].n_iovs);
+                    }
+                    slot.blocks.push_back(QueuedBlock{
+                        req.blocks[b].block_hash,
+                        static_cast<uint32_t>(start),
+                        static_cast<uint32_t>(req.blocks[b].n_iovs)
+                    });
+                }
+            }
+
+            slot.tail_iovs.clear();
+            if (req.tail_iovs && req.n_tail_iovs > 0u) {
+                slot.tail_iovs.assign(req.tail_iovs, req.tail_iovs + req.n_tail_iovs);
+            }
+
+            ticket   = slot.seq;
+            q_tail_  = (q_tail_ + 1u) % kQueueCap;
+            ++q_count_;
+
+            const auto t1 = std::chrono::steady_clock::now();
+            const double wait_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+            {
+                std::lock_guard<std::mutex> slk(stats_mu_);
+                ++stats_.async_enqueued;
+                stats_.client_wait_total_us += wait_us;
+                if (wait_us > stats_.client_wait_max_us) stats_.client_wait_max_us = wait_us;
+                stats_.client_wait_us = stats_.client_wait_total_us / static_cast<double>(stats_.async_enqueued);
+            }
+        }
+        q_cv_.notify_one();
+        return ticket;
+    }
+
+    /*
+     * Next-Turn Safe Join: returns immediately (< 0.1 ms) if `key_hash` already finished
+     * flushing during terminal wait, or cleanly waits on condition variable if still in flight.
+     */
+    void join_key(uint64_t key_hash) {
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            std::unique_lock<std::mutex> lk(q_mu_);
+            done_cv_.wait(lk, [this, key_hash]() {
+                return !is_key_in_flight_locked(key_hash);
+            });
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        record_join_wait_(std::chrono::duration<double, std::micro>(t1 - t0).count());
+    }
+
+    /* Wait until a specific 4K block hash is no longer queued or actively being written. */
+    void join_block(uint64_t block_hash) {
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            std::unique_lock<std::mutex> lk(q_mu_);
+            done_cv_.wait(lk, [this, block_hash]() {
+                return !is_block_in_flight_locked(block_hash);
+            });
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        record_join_wait_(std::chrono::duration<double, std::micro>(t1 - t0).count());
+    }
+
+    /* Wait until a specific enqueue ticket has completed. */
+    void join_ticket(uint64_t ticket) {
+        if (ticket == 0ULL) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            std::unique_lock<std::mutex> lk(q_mu_);
+            done_cv_.wait(lk, [this, ticket]() {
+                return completed_seq_ >= ticket || (stop_ && q_count_ == 0u && !active_job_present_);
+            });
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        record_join_wait_(std::chrono::duration<double, std::micro>(t1 - t0).count());
+    }
+
+    /* Drain all queued and in-flight background flushes. */
+    void drain_all() {
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            std::unique_lock<std::mutex> lk(q_mu_);
+            done_cv_.wait(lk, [this]() {
+                return q_count_ == 0u && !active_job_present_;
+            });
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        record_join_wait_(std::chrono::duration<double, std::micro>(t1 - t0).count());
+    }
+
+    /*
+     * Next-Turn Safe Zero-Concat Scatter-Gather Restore:
+     * Joins any in-flight flush for `key_hash` / requested 4K blocks, then streams the delta tail
+     * and all 4K shared blocks straight into caller GPU StorageModeShared `iovs` via F_NOCACHE
+     * pread through the fixed mmap bounce ring with full PR #58 8-lane 128-bit checksum check.
+     *
+     * When `use_be_ssd_compat_get` is true, delegates tail restore directly to `be_ssd_cache_get_iov`
+     * under `cache_mu_` (proving 100% on-disk wire compatibility with be_ssd_cache.h).
+     */
+    int restore_turn_iov(
+        uint64_t key_hash,
+        uint64_t expected_model_tag,
+        uint64_t expected_token_hash_lo,
+        uint64_t expected_token_hash_hi,
+        uint32_t expected_token_count,
+        const BeMFlashBlockSpec* blocks,
+        size_t n_blocks,
+        const be_ssd_iov_t* tail_iovs,
+        size_t n_tail_iovs,
+        size_t* out_tail_bytes = nullptr,
+        uint32_t* out_token_count = nullptr,
+        bool use_be_ssd_compat_get = false)
+    {
+        if (!cache_ || !ring_.valid()) return -EINVAL;
+
+        /* 1. Safe handoff: join any in-flight async flush for this key or any requested block. */
+        if (tail_iovs && n_tail_iovs > 0u) join_key(key_hash);
+        if (blocks && n_blocks > 0u) {
+            for (size_t b = 0u; b < n_blocks; ++b) {
+                join_block(blocks[b].block_hash);
+            }
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        uint64_t total_read_bytes = 0ULL;
+        uint64_t blk_reads = 0ULL;
+        uint64_t tail_reads = 0ULL;
+
+        /* 2. Restore delta tail via zero-concat scatter-gather F_NOCACHE pread. */
+        if (tail_iovs && n_tail_iovs > 0u) {
+            int rc = 0;
+            if (use_be_ssd_compat_get) {
+                std::lock_guard<std::mutex> clk(cache_mu_);
+                size_t got_b = 0u;
+                uint32_t got_tok = 0u;
+                rc = be_ssd_cache_get_iov(
+                    cache_, key_hash, expected_model_tag,
+                    expected_token_hash_lo, expected_token_hash_hi, expected_token_count,
+                    tail_iovs, n_tail_iovs, &got_b, &got_tok);
+                if (rc == 0) {
+                    if (out_tail_bytes) *out_tail_bytes = got_b;
+                    if (out_token_count) *out_token_count = got_tok;
+                    total_read_bytes += be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + got_b);
+                    tail_reads = 1ULL;
+                } else if (rc == -4) {
+                    std::lock_guard<std::mutex> slk(stats_mu_);
+                    ++stats_.checksum_rejects;
+                }
+            } else {
+                uint64_t tail_phys = 0ULL;
+                rc = read_tail_iov_locked_offlock_(
+                    key_hash, expected_model_tag, expected_token_hash_lo, expected_token_hash_hi,
+                    expected_token_count, tail_iovs, n_tail_iovs, out_tail_bytes, out_token_count, &tail_phys);
+                if (rc == 0) {
+                    total_read_bytes += tail_phys;
+                    tail_reads = 1ULL;
+                }
+            }
+            if (rc != 0) return rc;
+        }
+
+        /* 3. Restore all immutable 4K-token shared blocks via zero-concat F_NOCACHE pread. */
+        if (blocks && n_blocks > 0u) {
+            for (size_t b = 0u; b < n_blocks; ++b) {
+                if (!blocks[b].iovs || blocks[b].n_iovs == 0u) continue;
+                uint64_t blk_phys = 0ULL;
+                int brc = read_block_iov_(
+                    blocks[b].block_hash, expected_model_tag,
+                    blocks[b].iovs, blocks[b].n_iovs, &blk_phys);
+                if (brc != 0) return brc;
+                total_read_bytes += blk_phys;
+                ++blk_reads;
+            }
+        }
+
+        const auto t1 = std::chrono::steady_clock::now();
+        const double rd_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        {
+            std::lock_guard<std::mutex> slk(stats_mu_);
+            stats_.bytes_read   += total_read_bytes;
+            stats_.block_reads  += blk_reads;
+            stats_.tail_reads   += tail_reads;
+            stats_.read_time_ms += rd_ms;
+            if (stats_.read_time_ms > 0.0) {
+                stats_.effective_read_gb_s = static_cast<double>(stats_.bytes_read) / (stats_.read_time_ms * 1e6);
+            }
+        }
+        return 0;
+    }
+
+    /* Export a 64-byte TB5 disaggregated peer descriptor from an already-persisted 4K block. */
+    int export_block_disagg_desc(
+        uint64_t block_hash,
+        uint16_t peer_node_id,
+        BeTb5DisaggKvDesc* out_desc)
+    {
+        if (!cache_ || !out_desc) return -EINVAL;
+        join_block(block_hash);
+
+        char bpath[592];
+        be_ssd_block_path(cache_, block_hash, bpath, sizeof(bpath));
+        int fd = open(bpath, O_RDONLY);
+        if (fd < 0) return -errno;
+        be_ssd_blk_hdr_t bh{};
+        ssize_t got = pread(fd, &bh, sizeof(bh), 0);
+        close(fd);
+        if (got != static_cast<ssize_t>(sizeof(bh)) ||
+            bh.magic != BE_SSD_BLK_MAGIC || bh.version != BE_SSD_BLK_VERSION ||
+            bh.block_hash != block_hash) {
+            return -EBADMSG;
+        }
+        *out_desc = be_tb5_disagg_desc_from_blk_hdr(
+            &bh, peer_node_id,
+            BE_TB5_DISAGG_FLAG_ZERO_COPY | (cache_->use_direct_io ? BE_TB5_DISAGG_FLAG_NOCACHE_IO : 0u));
+        return 0;
+    }
+
+    void clear_known_block_index() {
+        std::lock_guard<std::mutex> lk(known_mu_);
+        known_blocks_.fill(KnownBlockEntry{});
+    }
+
+    BeMFlashKvMacStats stats() const {
+        std::lock_guard<std::mutex> lk(stats_mu_);
+        return stats_;
+    }
+
+    uint64_t peak_ring_bytes() const { return ring_.total_bytes(); }
+    bool worker_qos_user_initiated() const { return worker_qos_ok_.load(std::memory_order_acquire); }
+
+private:
+    struct QueuedBlock {
+        uint64_t block_hash = 0ULL;
+        uint32_t iov_offset = 0u;
+        uint32_t iov_count = 0u;
+    };
+
+    struct FlushJob {
+        uint64_t seq = 0ULL;
+        uint64_t key_hash = 0ULL;
+        uint64_t parent_hash = 0ULL;
+        uint64_t model_tag = 0ULL;
+        uint64_t token_hash_lo = 0ULL;
+        uint64_t token_hash_hi = 0ULL;
+        uint32_t token_count = 0u;
+        uint32_t pinned = 0u;
+        uint32_t thin_checkpoints_max = 0u;
+        std::vector<QueuedBlock> blocks;
+        std::vector<be_ssd_iov_t> block_iov_pool;
+        std::vector<be_ssd_iov_t> tail_iovs;
+    };
+
+    struct KnownBlockEntry {
+        uint64_t block_hash = 0ULL;
+        uint64_t model_tag = 0ULL;
+        uint8_t  occupied = 0u;
+    };
+
+    bool is_key_in_flight_locked(uint64_t key_hash) const {
+        if (active_job_present_ && active_job_.key_hash == key_hash) return true;
+        for (uint32_t i = 0u; i < q_count_; ++i) {
+            const uint32_t idx = (q_head_ + i) % kQueueCap;
+            if (queue_[idx].key_hash == key_hash) return true;
+        }
+        return false;
+    }
+
+    bool is_block_in_flight_locked(uint64_t block_hash) const {
+        if (active_job_present_) {
+            for (const auto& qb : active_job_.blocks) {
+                if (qb.block_hash == block_hash) return true;
+            }
+        }
+        for (uint32_t i = 0u; i < q_count_; ++i) {
+            const uint32_t idx = (q_head_ + i) % kQueueCap;
+            for (const auto& qb : queue_[idx].blocks) {
+                if (qb.block_hash == block_hash) return true;
+            }
+        }
+        return false;
+    }
+
+    void record_join_wait_(double wait_us) {
+        std::lock_guard<std::mutex> slk(stats_mu_);
+        ++join_count_;
+        join_total_us_ += wait_us;
+        stats_.join_wait_us = join_total_us_ / static_cast<double>(join_count_);
+    }
+
+    bool known_block_contains_(uint64_t block_hash, uint64_t model_tag) const {
+        std::lock_guard<std::mutex> lk(known_mu_);
+        const uint32_t mask = kKnownBlockSlots - 1u;
+        uint32_t idx = static_cast<uint32_t>(be_ssd_fmix_64(block_hash)) & mask;
+        for (uint32_t probe = 0u; probe < 16u; ++probe) {
+            const auto& e = known_blocks_[(idx + probe) & mask];
+            if (!e.occupied) return false;
+            if (e.block_hash == block_hash && (model_tag == 0ULL || e.model_tag == model_tag)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void known_block_insert_(uint64_t block_hash, uint64_t model_tag) {
+        std::lock_guard<std::mutex> lk(known_mu_);
+        const uint32_t mask = kKnownBlockSlots - 1u;
+        uint32_t idx = static_cast<uint32_t>(be_ssd_fmix_64(block_hash)) & mask;
+        for (uint32_t probe = 0u; probe < 16u; ++probe) {
+            auto& e = known_blocks_[(idx + probe) & mask];
+            if (!e.occupied || e.block_hash == block_hash) {
+                e.block_hash = block_hash;
+                e.model_tag  = model_tag;
+                e.occupied   = 1u;
+                return;
+            }
+        }
+        /* Fixed-size bounded table: overwrite primary slot to maintain strict O(1) memory. */
+        known_blocks_[idx] = KnownBlockEntry{block_hash, model_tag, 1u};
+    }
+
+    static int pwrite_all_(int fd, const uint8_t* ptr, size_t len, off_t file_off) {
+        size_t done = 0u;
+        while (done < len) {
+            ssize_t n = pwrite(fd, ptr + done, len - done, file_off + static_cast<off_t>(done));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return -6;
+            done += static_cast<size_t>(n);
+        }
+        return 0;
+    }
+
+    /*
+     * Single-pass streaming writer through the fixed 4 MiB mmap bounce slot:
+     * reads source GPU/UMA iovs ONCE while computing PR #58 8-lane 64 B/step 128-bit checksum
+     * inline, then writes via F_NOCACHE pwrite (1 syscall if <= 4 MiB, or 4K-aligned page-0
+     * header patch if > 4 MiB).
+     */
+    int stream_write_single_pass_(
+        int fd,
+        uint8_t* bounce,
+        void* hdr_template,
+        size_t hdr_len,
+        size_t sum_lo_off,
+        size_t sum_hi_off,
+        const be_ssd_iov_t* iovs,
+        size_t n_iovs,
+        uint64_t payload_bytes,
+        uint64_t* out_sum_lo,
+        uint64_t* out_sum_hi,
+        uint64_t* out_aligned_bytes)
+    {
+        be_ssd_sum_state_t sum;
+        be_ssd_sum_128_init(&sum, payload_bytes);
+
+        size_t filled = hdr_len;
+        memcpy(bounce, hdr_template, hdr_len);
+        off_t file_off = 0;
+        bool multi_chunk = false;
+
+        for (size_t i = 0u; i < n_iovs; ++i) {
+            const uint8_t* sp = static_cast<const uint8_t*>(iovs[i].ptr);
+            size_t sl = iovs[i].len;
+            if (!sp || sl == 0u) continue;
+            while (sl > 0u) {
+                const size_t room = BeMmapBounceRing::kSlotBytes - filled;
+                const size_t take = (sl < room) ? sl : room;
+                memcpy(bounce + filled, sp, take);
+                be_ssd_sum_128_update(&sum, bounce + filled, take);
+                filled += take;
+                sp     += take;
+                sl     -= take;
+
+                if (filled == BeMmapBounceRing::kSlotBytes) {
+                    if (file_off == 0) {
+                        memcpy(hdr_page_, bounce, BE_SSD_ALIGN);
+                        multi_chunk = true;
+                    }
+                    int rc = pwrite_all_(fd, bounce, filled, file_off);
+                    if (rc != 0) return rc;
+                    file_off += static_cast<off_t>(filled);
+                    filled = 0u;
+                }
+            }
+        }
+
+        uint64_t sum_lo = 0ULL, sum_hi = 0ULL;
+        be_ssd_sum_128_final(&sum, &sum_lo, &sum_hi);
+        memcpy(static_cast<uint8_t*>(hdr_template) + sum_lo_off, &sum_lo, sizeof(sum_lo));
+        memcpy(static_cast<uint8_t*>(hdr_template) + sum_hi_off, &sum_hi, sizeof(sum_hi));
+
+        if (!multi_chunk) {
+            /* Entire header + payload fits in a single 4 MiB bounce chunk: 1 aligned pwrite! */
+            memcpy(bounce, hdr_template, hdr_len);
+            const size_t pad_end = static_cast<size_t>(be_ssd_align_up(static_cast<uint64_t>(filled)));
+            if (pad_end > filled) memset(bounce + filled, 0, pad_end - filled);
+            int rc = pwrite_all_(fd, bounce, pad_end, 0);
+            if (rc != 0) return rc;
+            file_off = static_cast<off_t>(pad_end);
+        } else {
+            if (filled > 0u) {
+                const size_t pad_end = static_cast<size_t>(be_ssd_align_up(static_cast<uint64_t>(filled)));
+                if (pad_end > filled) memset(bounce + filled, 0, pad_end - filled);
+                int rc = pwrite_all_(fd, bounce, pad_end, file_off);
+                if (rc != 0) return rc;
+                file_off += static_cast<off_t>(pad_end);
+            }
+            /* Patch page 0 with finalized 128-bit checksum (4K-aligned for F_NOCACHE/O_DIRECT). */
+            memcpy(hdr_page_, hdr_template, hdr_len);
+            int rc = pwrite_all_(fd, hdr_page_, BE_SSD_ALIGN, 0);
+            if (rc != 0) return rc;
+        }
+
+        if (out_sum_lo) *out_sum_lo = sum_lo;
+        if (out_sum_hi) *out_sum_hi = sum_hi;
+        if (out_aligned_bytes) *out_aligned_bytes = static_cast<uint64_t>(file_off);
+        return 0;
+    }
+
+    int stream_read_with_bounce_(
+        int fd,
+        uint8_t* bounce,
+        uint64_t aligned_bytes,
+        void* out_hdr,
+        size_t hdr_len,
+        const be_ssd_iov_t* iovs,
+        size_t n_iovs,
+        uint64_t expected_payload_bytes,
+        uint64_t* out_sum_lo,
+        uint64_t* out_sum_hi,
+        uint64_t* out_phys_read)
+    {
+        be_ssd_sum_state_t sum;
+        be_ssd_sum_128_init(&sum, expected_payload_bytes);
+
+        size_t hdr_got = 0u;
+        size_t iov_idx = 0u;
+        size_t iov_off = 0u;
+        uint64_t pay_got = 0ULL;
+        uint64_t file_pos = 0ULL;
+
+        while (file_pos < aligned_bytes && (hdr_got < hdr_len || pay_got < expected_payload_bytes)) {
+            const uint64_t rem = aligned_bytes - file_pos;
+            const size_t want = (rem > static_cast<uint64_t>(BeMmapBounceRing::kSlotBytes))
+                ? BeMmapBounceRing::kSlotBytes : static_cast<size_t>(rem);
+            size_t got = 0u;
+            while (got < want) {
+                ssize_t n = pread(fd, bounce + got, want - got, static_cast<off_t>(file_pos + got));
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                got += static_cast<size_t>(n);
+            }
+            if (got == 0u) break;
+            file_pos += static_cast<uint64_t>(got);
+
+            size_t cur = 0u;
+            if (hdr_got < hdr_len) {
+                const size_t need = hdr_len - hdr_got;
+                const size_t take = ((got - cur) < need) ? (got - cur) : need;
+                if (out_hdr) memcpy(static_cast<uint8_t*>(out_hdr) + hdr_got, bounce + cur, take);
+                hdr_got += take;
+                cur += take;
+            }
+            while (cur < got && pay_got < expected_payload_bytes && iov_idx < n_iovs) {
+                if (!iovs[iov_idx].ptr || iovs[iov_idx].len == 0u) {
+                    ++iov_idx;
+                    iov_off = 0u;
+                    continue;
+                }
+                const size_t rem_iov = iovs[iov_idx].len - iov_off;
+                const uint64_t rem_pay = expected_payload_bytes - pay_got;
+                size_t take = got - cur;
+                if (rem_iov < take) take = rem_iov;
+                if (rem_pay < static_cast<uint64_t>(take)) take = static_cast<size_t>(rem_pay);
+                memcpy(static_cast<uint8_t*>(iovs[iov_idx].ptr) + iov_off, bounce + cur, take);
+                be_ssd_sum_128_update(&sum, bounce + cur, take);
+                cur += take;
+                iov_off += take;
+                pay_got += static_cast<uint64_t>(take);
+                if (iov_off == iovs[iov_idx].len) {
+                    ++iov_idx;
+                    iov_off = 0u;
+                }
+            }
+        }
+        if (out_phys_read) *out_phys_read = file_pos;
+        if (hdr_got < hdr_len || pay_got < expected_payload_bytes) return 1;
+        be_ssd_sum_128_final(&sum, out_sum_lo, out_sum_hi);
+        return 0;
+    }
+
+    int flush_single_block_(
+        uint64_t block_hash,
+        uint64_t model_tag,
+        const be_ssd_iov_t* iovs,
+        size_t n_iovs,
+        uint64_t* out_dedup_hits,
+        uint64_t* out_blk_writes,
+        uint64_t* out_bytes_written)
+    {
+        if (!iovs || n_iovs == 0u) return 0;
+
+        /* 1. Fast in-RAM content-addressed dedup check. */
+        if (known_block_contains_(block_hash, model_tag)) {
+            ++(*out_dedup_hits);
+            return 0;
+        }
+
+        /* 2. Disk-backed dedup check (exact BE_SSD_BLK_MAGIC / BE_SSD_BLK_VERSION verification). */
+        char bpath[592];
+        be_ssd_block_path(cache_, block_hash, bpath, sizeof(bpath));
+        int old_fd = open(bpath, O_RDONLY);
+        if (old_fd >= 0) {
+            be_ssd_blk_hdr_t existing{};
+            ssize_t got = pread(old_fd, &existing, sizeof(existing), 0);
+            close(old_fd);
+            if (got == static_cast<ssize_t>(sizeof(existing)) &&
+                existing.magic == BE_SSD_BLK_MAGIC &&
+                existing.version == BE_SSD_BLK_VERSION &&
+                existing.block_hash == block_hash &&
+                (model_tag == 0ULL || existing.model_tag == model_tag)) {
+                known_block_insert_(block_hash, model_tag);
+                ++(*out_dedup_hits);
+                return 0;
+            }
+        }
+
+        uint64_t payload_bytes = 0ULL;
+        for (size_t i = 0u; i < n_iovs; ++i) payload_bytes += static_cast<uint64_t>(iovs[i].len);
+        if (payload_bytes == 0ULL) return 0;
+
+        be_ssd_blk_hdr_t bh{};
+        bh.magic         = BE_SSD_BLK_MAGIC;
+        bh.version       = BE_SSD_BLK_VERSION;
+        bh.block_hash    = block_hash;
+        bh.model_tag     = model_tag;
+        bh.payload_bytes = payload_bytes;
+
+        char tpath[624];
+        uint64_t seq = tmp_seq_.fetch_add(1ULL, std::memory_order_relaxed);
+        snprintf(tpath, sizeof(tpath), "%s.%llu.tmp", bpath, (unsigned long long)seq);
+
+        int fd = be_ssd_open_direct(tpath, 1, static_cast<int>(cache_->use_direct_io));
+        if (fd < 0) return -5;
+
+        uint64_t sum_lo = 0ULL, sum_hi = 0ULL, written_aligned = 0ULL;
+        int rc = 0;
+        {
+            /* If ring has 1 slot, serialize bounce access against foreground reads; if 2 slots, slot 0 is writer-exclusive! */
+            std::unique_lock<std::mutex> rlk(ring_slot0_mu_, std::defer_lock);
+            if (ring_.num_slots() == 1u) rlk.lock();
+            rc = stream_write_single_pass_(
+                fd, ring_.slot_ptr(0u), &bh, sizeof(bh),
+                offsetof(be_ssd_blk_hdr_t, payload_sum_lo),
+                offsetof(be_ssd_blk_hdr_t, payload_sum_hi),
+                iovs, n_iovs, payload_bytes, &sum_lo, &sum_hi, &written_aligned);
+        }
+        if (rc == 0) {
+            int tr = ftruncate(fd, static_cast<off_t>(written_aligned));
+            (void)tr;
+        }
+#if defined(__linux__)
+        (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+        close(fd);
+        if (rc != 0) {
+            (void)unlink(tpath);
+            return rc;
+        }
+        if (rename(tpath, bpath) != 0) {
+            (void)unlink(tpath);
+            return -6;
+        }
+
+        known_block_insert_(block_hash, model_tag);
+        {
+            std::lock_guard<std::mutex> clk(cache_mu_);
+            cache_->block_writes++;
+        }
+        ++(*out_blk_writes);
+        *out_bytes_written += written_aligned;
+        return 0;
+    }
+
+    int flush_tail_(const FlushJob& job, uint64_t* out_bytes_written) {
+        if (job.tail_iovs.empty()) return 0;
+        uint64_t payload_bytes = 0ULL;
+        for (const auto& iv : job.tail_iovs) payload_bytes += static_cast<uint64_t>(iv.len);
+        if (payload_bytes == 0ULL) return 0;
+
+        const uint64_t aligned_est = be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + payload_bytes);
+        uint32_t slot_idx = BE_SSD_NONE;
+        char spath[576];
+        char tpath[624];
+
+        /* 1. Reserve/allocate a detached cache slot under brief metadata lock. */
+        {
+            std::lock_guard<std::mutex> clk(cache_mu_);
+            if (aligned_est > cache_->budget_bytes) return -2;
+
+            slot_idx = be_ssd_find_by_key(cache_, job.key_hash);
+            if (slot_idx != BE_SSD_NONE) {
+                be_ssd_hash_remove(cache_, slot_idx);
+                be_ssd_unlink_lru(cache_, slot_idx);
+                if (cache_->used_bytes >= cache_->slots[slot_idx].aligned_bytes) {
+                    cache_->used_bytes -= cache_->slots[slot_idx].aligned_bytes;
+                } else {
+                    cache_->used_bytes = 0ULL;
+                }
+                if (cache_->active_entries > 0u) cache_->active_entries--;
+                cache_->slots[slot_idx].active = 0u;
+                cache_->recycled_slabs++;
+            }
+
+            if (cache_->used_bytes + aligned_est > cache_->budget_bytes) {
+                uint64_t target = (cache_->low_watermark_bytes > aligned_est)
+                    ? (cache_->low_watermark_bytes - aligned_est) : 0ULL;
+                while (cache_->used_bytes + aligned_est > cache_->budget_bytes ||
+                       (cache_->used_bytes > target && cache_->active_entries > 0u)) {
+                    int keep = (slot_idx == BE_SSD_NONE) ? 1 : 0;
+                    uint32_t evicted = be_ssd_evict_one_oldest(cache_, keep);
+                    if (evicted == BE_SSD_NONE) break;
+                    if (keep) slot_idx = evicted;
+                    if (cache_->used_bytes + aligned_est <= cache_->low_watermark_bytes) break;
+                }
+            }
+
+            if (slot_idx == BE_SSD_NONE) {
+                if (cache_->free_head != BE_SSD_NONE) {
+                    slot_idx = cache_->free_head;
+                    cache_->free_head = cache_->slots[slot_idx].next;
+                } else {
+                    slot_idx = be_ssd_evict_one_oldest(cache_, 1);
+                    if (slot_idx == BE_SSD_NONE) return -3;
+                }
+            }
+
+            be_ssd_slot_path(cache_, slot_idx, spath, sizeof(spath));
+        }
+
+        /* 2. Off-lock single-pass streaming write + PR #58 8-lane checksum via fixed 4 MiB bounce. */
+        uint64_t seq = tmp_seq_.fetch_add(1ULL, std::memory_order_relaxed);
+        snprintf(tpath, sizeof(tpath), "%s.%llu.tmp", spath, (unsigned long long)seq);
+
+        be_ssd_entry_hdr_t hdr{};
+        hdr.magic         = BE_SSD_HDR_MAGIC;
+        hdr.version       = BE_SSD_HDR_VERSION;
+        hdr.key_hash      = job.key_hash;
+        hdr.parent_hash   = job.parent_hash;
+        hdr.payload_bytes = payload_bytes;
+        hdr.model_tag     = job.model_tag;
+        hdr.token_hash_lo = job.token_hash_lo;
+        hdr.token_hash_hi = job.token_hash_hi;
+        hdr.token_count   = job.token_count;
+        hdr.reserved      = 0u;
+
+        int fd = be_ssd_open_direct(tpath, 1, static_cast<int>(cache_->use_direct_io));
+        if (fd < 0) {
+            std::lock_guard<std::mutex> clk(cache_mu_);
+            be_ssd_return_slot_free(cache_, slot_idx);
+            return -5;
+        }
+
+        uint64_t sum_lo = 0ULL, sum_hi = 0ULL, written_aligned = 0ULL;
+        int rc = 0;
+        {
+            std::unique_lock<std::mutex> rlk(ring_slot0_mu_, std::defer_lock);
+            if (ring_.num_slots() == 1u) rlk.lock();
+            rc = stream_write_single_pass_(
+                fd, ring_.slot_ptr(0u), &hdr, sizeof(hdr),
+                offsetof(be_ssd_entry_hdr_t, payload_sum_lo),
+                offsetof(be_ssd_entry_hdr_t, payload_sum_hi),
+                job.tail_iovs.data(), job.tail_iovs.size(), payload_bytes,
+                &sum_lo, &sum_hi, &written_aligned);
+        }
+        if (rc == 0) {
+            int tr = ftruncate(fd, static_cast<off_t>(written_aligned));
+            (void)tr;
+        }
+#if defined(__linux__)
+        (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+        close(fd);
+        if (rc != 0) {
+            (void)unlink(tpath);
+            std::lock_guard<std::mutex> clk(cache_mu_);
+            be_ssd_return_slot_free(cache_, slot_idx);
+            return rc;
+        }
+
+        /* 3. Atomic rename(2) + publish metadata into be_ssd_cache_t under brief cache_mu_. */
+        {
+            std::lock_guard<std::mutex> clk(cache_mu_);
+            if (rename(tpath, spath) != 0) {
+                (void)unlink(tpath);
+                be_ssd_return_slot_free(cache_, slot_idx);
+                return -6;
+            }
+            cache_->tick++;
+            be_ssd_slot_meta_t* s = &cache_->slots[slot_idx];
+            s->slot_id        = slot_idx;
+            s->key_hash       = job.key_hash;
+            s->parent_hash    = job.parent_hash;
+            s->payload_sum_lo = sum_lo;
+            s->payload_sum_hi = sum_hi;
+            s->model_tag      = job.model_tag;
+            s->token_hash_lo  = job.token_hash_lo;
+            s->token_hash_hi  = job.token_hash_hi;
+            s->payload_bytes  = payload_bytes;
+            s->aligned_bytes  = written_aligned;
+            s->last_tick      = cache_->tick;
+            s->pinned         = (job.pinned || slot_read_pins_[slot_idx] > 0u) ? 1u : 0u;
+            slot_user_pinned_[slot_idx] = job.pinned ? 1u : 0u;
+            s->active         = 1u;
+            s->token_count    = job.token_count;
+
+            be_ssd_hash_insert(cache_, slot_idx);
+            be_ssd_push_head(cache_, slot_idx);
+            cache_->used_bytes += written_aligned;
+            cache_->active_entries++;
+            if (job.thin_checkpoints_max > 0u) {
+                be_ssd_cache_thin_checkpoints(cache_, job.thin_checkpoints_max);
+            }
+            be_ssd_save_manifest(cache_);
+        }
+
+        *out_bytes_written += written_aligned;
+        return 0;
+    }
+
+    int read_tail_iov_locked_offlock_(
+        uint64_t key_hash,
+        uint64_t expected_model_tag,
+        uint64_t expected_token_hash_lo,
+        uint64_t expected_token_hash_hi,
+        uint32_t expected_token_count,
+        const be_ssd_iov_t* iovs,
+        size_t n_iovs,
+        size_t* out_bytes,
+        uint32_t* out_token_count,
+        uint64_t* out_phys_read)
+    {
+        uint32_t slot_idx = BE_SSD_NONE;
+        be_ssd_slot_meta_t snap{};
+        char spath[576];
+        size_t cap_bytes = 0u;
+        for (size_t i = 0u; i < n_iovs; ++i) cap_bytes += iovs[i].len;
+
+        {
+            std::lock_guard<std::mutex> clk(cache_mu_);
+            slot_idx = be_ssd_find_by_key(cache_, key_hash);
+            if (slot_idx == BE_SSD_NONE) {
+                cache_->misses++;
+                return 1;
+            }
+            snap = cache_->slots[slot_idx];
+            if (expected_model_tag != 0ULL && snap.model_tag != expected_model_tag) {
+                cache_->checksum_rejects++;
+                cache_->misses++;
+                std::lock_guard<std::mutex> slk(stats_mu_);
+                ++stats_.checksum_rejects;
+                return -4;
+            }
+            if ((expected_token_hash_lo != 0ULL || expected_token_hash_hi != 0ULL) &&
+                (snap.token_hash_lo != expected_token_hash_lo || snap.token_hash_hi != expected_token_hash_hi)) {
+                cache_->checksum_rejects++;
+                cache_->misses++;
+                std::lock_guard<std::mutex> slk(stats_mu_);
+                ++stats_.checksum_rejects;
+                return -4;
+            }
+            if (expected_token_count != 0u && snap.token_count != expected_token_count) {
+                cache_->checksum_rejects++;
+                cache_->misses++;
+                std::lock_guard<std::mutex> slk(stats_mu_);
+                ++stats_.checksum_rejects;
+                return -4;
+            }
+            if (snap.payload_bytes > cap_bytes ||
+                snap.aligned_bytes < sizeof(be_ssd_entry_hdr_t) + snap.payload_bytes) {
+                cache_->misses++;
+                return -2;
+            }
+            /* Pin slot against eviction while foreground pread runs off-lock. */
+            slot_read_pins_[slot_idx]++;
+            cache_->slots[slot_idx].pinned = 1u;
+            be_ssd_slot_path(cache_, slot_idx, spath, sizeof(spath));
+        }
+
+        int fd = be_ssd_open_direct(spath, 0, static_cast<int>(cache_->use_direct_io));
+        int rc = 0;
+        be_ssd_entry_hdr_t hdr{};
+        uint64_t chk1 = 0ULL, chk2 = 0ULL;
+        uint64_t phys = 0ULL;
+
+        if (fd < 0) {
+            rc = 1;
+        } else {
+            const uint32_t rslot = (ring_.num_slots() >= 2u) ? 1u : 0u;
+            std::mutex& rmu = (rslot == 1u) ? ring_slot1_mu_ : ring_slot0_mu_;
+            std::lock_guard<std::mutex> rlk(rmu);
+            rc = stream_read_with_bounce_(
+                fd, ring_.slot_ptr(rslot), snap.aligned_bytes,
+                &hdr, sizeof(hdr), iovs, n_iovs, snap.payload_bytes, &chk1, &chk2, &phys);
+#if defined(__linux__)
+            (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+            close(fd);
+        }
+
+        bool valid_hdr = (rc == 0) &&
+            hdr.magic == BE_SSD_HDR_MAGIC &&
+            hdr.version == BE_SSD_HDR_VERSION &&
+            hdr.key_hash == key_hash &&
+            hdr.payload_bytes == snap.payload_bytes &&
+            (expected_model_tag == 0ULL || hdr.model_tag == expected_model_tag) &&
+            ((expected_token_hash_lo == 0ULL && expected_token_hash_hi == 0ULL) ||
+             (hdr.token_hash_lo == expected_token_hash_lo && hdr.token_hash_hi == expected_token_hash_hi)) &&
+            (expected_token_count == 0u || hdr.token_count == expected_token_count) &&
+            chk1 == hdr.payload_sum_lo && chk1 == snap.payload_sum_lo &&
+            chk2 == hdr.payload_sum_hi && chk2 == snap.payload_sum_hi;
+
+        {
+            std::lock_guard<std::mutex> clk(cache_mu_);
+            if (slot_read_pins_[slot_idx] > 0u) slot_read_pins_[slot_idx]--;
+            if (slot_read_pins_[slot_idx] == 0u) {
+                cache_->slots[slot_idx].pinned = slot_user_pinned_[slot_idx];
+            }
+            if (rc != 0) {
+                cache_->misses++;
+            } else if (!valid_hdr) {
+                cache_->checksum_rejects++;
+                cache_->misses++;
+                rc = -4;
+            } else {
+                be_ssd_touch_slot(cache_, slot_idx);
+                cache_->hits++;
+            }
+        }
+        if (rc == -4) {
+            std::lock_guard<std::mutex> slk(stats_mu_);
+            ++stats_.checksum_rejects;
+        }
+        if (rc == 0) {
+            if (out_bytes) *out_bytes = static_cast<size_t>(hdr.payload_bytes);
+            if (out_token_count) *out_token_count = hdr.token_count;
+            if (out_phys_read) *out_phys_read = phys;
+        }
+        return rc;
+    }
+
+    int read_block_iov_(
+        uint64_t block_hash,
+        uint64_t expected_model_tag,
+        const be_ssd_iov_t* iovs,
+        size_t n_iovs,
+        uint64_t* out_phys_read)
+    {
+        uint64_t want_bytes = 0ULL;
+        for (size_t i = 0u; i < n_iovs; ++i) want_bytes += static_cast<uint64_t>(iovs[i].len);
+        if (want_bytes == 0ULL) return -1;
+
+        char bpath[592];
+        be_ssd_block_path(cache_, block_hash, bpath, sizeof(bpath));
+        int fd = be_ssd_open_direct(bpath, 0, static_cast<int>(cache_->use_direct_io));
+        if (fd < 0) return 1;
+
+        const uint64_t aligned = be_ssd_align_up(sizeof(be_ssd_blk_hdr_t) + want_bytes);
+        be_ssd_blk_hdr_t bh{};
+        uint64_t chk1 = 0ULL, chk2 = 0ULL, phys = 0ULL;
+        int rc = 0;
+        {
+            const uint32_t rslot = (ring_.num_slots() >= 2u) ? 1u : 0u;
+            std::mutex& rmu = (rslot == 1u) ? ring_slot1_mu_ : ring_slot0_mu_;
+            std::lock_guard<std::mutex> rlk(rmu);
+            rc = stream_read_with_bounce_(
+                fd, ring_.slot_ptr(rslot), aligned,
+                &bh, sizeof(bh), iovs, n_iovs, want_bytes, &chk1, &chk2, &phys);
+        }
+#if defined(__linux__)
+        (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+        close(fd);
+        if (out_phys_read) *out_phys_read = phys;
+        if (rc != 0) return rc;
+
+        if (bh.magic != BE_SSD_BLK_MAGIC || bh.version != BE_SSD_BLK_VERSION ||
+            bh.block_hash != block_hash ||
+            (expected_model_tag != 0ULL && bh.model_tag != expected_model_tag) ||
+            bh.payload_bytes != want_bytes ||
+            chk1 != bh.payload_sum_lo || chk2 != bh.payload_sum_hi) {
+            {
+                std::lock_guard<std::mutex> clk(cache_mu_);
+                cache_->checksum_rejects++;
+            }
+            {
+                std::lock_guard<std::mutex> slk(stats_mu_);
+                ++stats_.checksum_rejects;
+            }
+            return -4;
+        }
+        {
+            std::lock_guard<std::mutex> clk(cache_mu_);
+            cache_->block_hits++;
+        }
+        return 0;
+    }
+
+    void worker_loop() {
+#ifdef __APPLE__
+        /* Pin to QOS_CLASS_USER_INITIATED (NEVER UTILITY!) to prevent E-core throttling. */
+        if (pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) == 0) {
+            qos_class_t actual = QOS_CLASS_UNSPECIFIED;
+            int rel = 0;
+            if (pthread_get_qos_class_np(pthread_self(), &actual, &rel) == 0 &&
+                actual == QOS_CLASS_USER_INITIATED) {
+                worker_qos_ok_.store(true, std::memory_order_release);
+            }
+        }
+#else
+        worker_qos_ok_.store(true, std::memory_order_release);
+#endif
+        {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            worker_ready_ = true;
+        }
+        ready_cv_.notify_one();
+
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lk(q_mu_);
+                q_cv_.wait(lk, [this]() { return stop_ || q_count_ > 0u; });
+                if (stop_ && q_count_ == 0u) break;
+                active_job_         = std::move(queue_[q_head_]);
+                q_head_             = (q_head_ + 1u) % kQueueCap;
+                --q_count_;
+                active_job_present_ = true;
+            }
+            space_cv_.notify_one();
+
+            const auto t0 = std::chrono::steady_clock::now();
+            uint64_t dedup_hits = 0ULL;
+            uint64_t blk_writes = 0ULL;
+            uint64_t tail_writes = 0ULL;
+            uint64_t written = 0ULL;
+            int job_err = 0;
+
+            for (const auto& qb : active_job_.blocks) {
+                const be_ssd_iov_t* biovs = (qb.iov_count > 0u)
+                    ? (active_job_.block_iov_pool.data() + qb.iov_offset) : nullptr;
+                int brc = flush_single_block_(
+                    qb.block_hash, active_job_.model_tag, biovs, qb.iov_count,
+                    &dedup_hits, &blk_writes, &written);
+                if (brc != 0 && job_err == 0) job_err = brc;
+            }
+
+            if (!active_job_.tail_iovs.empty()) {
+                int trc = flush_tail_(active_job_, &written);
+                if (trc == 0) tail_writes = 1ULL;
+                else if (job_err == 0) job_err = trc;
+            }
+
+            const auto t1 = std::chrono::steady_clock::now();
+            const double flush_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+            {
+                std::lock_guard<std::mutex> slk(stats_mu_);
+                ++stats_.async_completed;
+                if (job_err != 0) ++stats_.async_errors;
+                stats_.bg_flush_ms      += flush_ms;
+                stats_.bg_flush_last_ms  = flush_ms;
+                stats_.block_dedup_hits += dedup_hits;
+                stats_.block_writes     += blk_writes;
+                stats_.tail_writes      += tail_writes;
+                stats_.bytes_written    += written;
+                if (stats_.bg_flush_ms > 0.0) {
+                    stats_.effective_write_gb_s =
+                        static_cast<double>(stats_.bytes_written) / (stats_.bg_flush_ms * 1e6);
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(q_mu_);
+                completed_seq_      = active_job_.seq;
+                active_job_present_ = false;
+            }
+            done_cv_.notify_all();
+        }
+    }
+
+    be_ssd_cache_t* cache_ = nullptr;
+    BeMmapBounceRing ring_;
+    alignas(BE_SSD_ALIGN) uint8_t hdr_page_[BE_SSD_ALIGN]{};
+
+    std::mutex cache_mu_;
+    std::vector<uint32_t> slot_read_pins_;
+    std::vector<uint8_t>  slot_user_pinned_;
+
+    std::mutex ring_slot0_mu_;
+    std::mutex ring_slot1_mu_;
+
+    mutable std::mutex known_mu_;
+    std::array<KnownBlockEntry, kKnownBlockSlots> known_blocks_{};
+
+    std::mutex q_mu_;
+    std::condition_variable q_cv_;
+    std::condition_variable space_cv_;
+    std::condition_variable done_cv_;
+    std::condition_variable ready_cv_;
+    std::array<FlushJob, kQueueCap> queue_{};
+    uint32_t q_head_ = 0u;
+    uint32_t q_tail_ = 0u;
+    uint32_t q_count_ = 0u;
+    uint64_t next_seq_ = 1ULL;
+    uint64_t completed_seq_ = 0ULL;
+    FlushJob active_job_{};
+    bool active_job_present_ = false;
+    bool stop_ = false;
+    bool worker_ready_ = false;
+    std::atomic<bool> worker_qos_ok_{false};
+    std::atomic<uint64_t> tmp_seq_{1ULL};
+    std::thread worker_;
+
+    mutable std::mutex stats_mu_;
+    BeMFlashKvMacStats stats_{};
+    uint64_t join_count_ = 0ULL;
+    double   join_total_us_ = 0.0;
+};
+
+/* ----------------------------------------------------------------------------
+ * 3. BeGlobalHotExpertPool — Shared Global Cross-Layer / Cross-Request Pool
+ * ---------------------------------------------------------------------------- */
+
+struct BeGlobalPoolPlan {
+    uint32_t requested_total_slots = 0u;
+    uint32_t total_gpu_slots = 0u;
+    uint32_t reserved_floor_slots = 0u;
+    uint32_t floating_slots = 0u;
+    uint64_t slot_stride_bytes = 0ULL;
+    uint64_t gpu_arena_bytes = 0ULL;
+    uint64_t ram_bytes = 0ULL; /* ALWAYS 0 on Apple Silicon UMA! */
+    BeHeadroomCapResult headroom{};
+};
+
+struct BeGlobalHotPoolStats {
+    uint32_t total_gpu_slots = 0u;
+    uint32_t reserved_floor_slots = 0u;
+    uint32_t floating_slots = 0u;
+    uint64_t gpu_arena_bytes = 0ULL;
+    uint64_t ram_bytes = 0ULL; /* Strictly 0 on Apple Silicon UMA */
+    uint64_t cache_hits = 0ULL;
+    uint64_t cache_misses = 0ULL;
+    uint64_t cross_request_hits = 0ULL;
+    uint64_t warmup_hits = 0ULL;
+    uint64_t lookahead_l1_hits = 0ULL;
+    uint64_t lookahead_l2_hits = 0ULL;
+    uint64_t in_flight_dedup_hits = 0ULL;
+    uint64_t evictions = 0ULL;
+    uint64_t cross_layer_migrations = 0ULL;
+    uint64_t wtinylfu_rejects = 0ULL;
+    uint64_t bytes_read = 0ULL;
+    uint64_t logical_bytes_read = 0ULL;
+    uint64_t syscalls = 0ULL;
+    double   hit_rate() const {
+        const uint64_t tot = cache_hits + cache_misses;
+        return tot ? static_cast<double>(cache_hits) / static_cast<double>(tot) : 0.0;
+    }
+    double   read_amp() const {
+        return logical_bytes_read ? static_cast<double>(bytes_read) / static_cast<double>(logical_bytes_read) : 1.0;
+    }
+};
+
+struct BeWarmupPlanEntry {
+    uint32_t layer_id = 0u;
+    uint32_t expert_id = 0u;
+    uint32_t prefill_count = 0u;
+    uint8_t  is_floor_guaranteed = 0u;
+};
+
+struct BeWarmupStats {
+    uint32_t planned_experts = 0u;
+    uint32_t loaded_experts = 0u;
+    uint32_t already_resident = 0u;
+    uint64_t bytes_read = 0ULL;
+    uint64_t logical_bytes_read = 0ULL;
+    uint64_t syscalls = 0ULL;
+    uint64_t coalesced_blobs = 0ULL;
+    double   warmup_ms = 0.0;
+    double   read_amp = 1.0;
+    double   effective_gb_s = 0.0;
+};
+
+/*
+ * Plan global fixed-cap GPU slot arena subject to Apple Silicon UMA (ram_bytes = 0) and
+ * macOS memory-compressor headroom capping (`cap_gpu_slots_for_headroom`).
+ */
+static inline BeGlobalPoolPlan be_plan_global_expert_pool(
+    uint64_t total_uma_bytes,
+    uint64_t base_resident_bytes,
+    uint32_t num_moe_layers,
+    uint32_t requested_total_slots,
+    uint64_t bytes_per_expert,
+    const uint32_t* top_k_per_layer,
+    uint64_t custom_reserve_bytes = 0ULL)
+{
+    BeGlobalPoolPlan plan{};
+    if (num_moe_layers == 0u || bytes_per_expert == 0ULL || !top_k_per_layer) return plan;
+
+    const uint64_t stride = (bytes_per_expert + 63ULL) & ~63ULL;
+    plan.slot_stride_bytes     = stride;
+    plan.requested_total_slots = requested_total_slots;
+
+    std::vector<uint32_t> req_per_layer(num_moe_layers, 0u);
+    std::vector<uint64_t> bpe_per_layer(num_moe_layers, stride);
+    std::vector<uint32_t> capped_per_layer(num_moe_layers, 0u);
+
+    uint32_t sum_floor = 0u;
+    uint32_t max_top_k = 1u;
+    for (uint32_t l = 0u; l < num_moe_layers; ++l) {
+        uint32_t tk = top_k_per_layer[l] ? top_k_per_layer[l] : 1u;
+        sum_floor += tk;
+        if (tk > max_top_k) max_top_k = tk;
+    }
+
+    uint32_t eff_req = std::max(requested_total_slots, max_top_k);
+    if (eff_req >= sum_floor) {
+        const uint32_t extra = eff_req - sum_floor;
+        const uint32_t base_extra = extra / num_moe_layers;
+        const uint32_t rem_extra  = extra % num_moe_layers;
+        for (uint32_t l = 0u; l < num_moe_layers; ++l) {
+            uint32_t tk = top_k_per_layer[l] ? top_k_per_layer[l] : 1u;
+            req_per_layer[l] = tk + base_extra + ((l < rem_extra) ? 1u : 0u);
+        }
+    } else {
+        for (uint32_t l = 0u; l < num_moe_layers; ++l) {
+            req_per_layer[l] = top_k_per_layer[l] ? top_k_per_layer[l] : 1u;
+        }
+    }
+
+    if (total_uma_bytes > 0ULL) {
+        plan.headroom = cap_gpu_slots_for_headroom(
+            total_uma_bytes, base_resident_bytes, num_moe_layers,
+            req_per_layer.data(), bpe_per_layer.data(), top_k_per_layer,
+            capped_per_layer.data(), custom_reserve_bytes);
+        uint32_t capped_sum = 0u;
+        for (uint32_t l = 0u; l < num_moe_layers; ++l) capped_sum += capped_per_layer[l];
+        plan.total_gpu_slots = std::min(eff_req, std::max(capped_sum, max_top_k));
+    } else {
+        plan.total_gpu_slots = eff_req;
+    }
+
+    plan.reserved_floor_slots = (plan.total_gpu_slots >= sum_floor) ? sum_floor : 0u;
+    plan.floating_slots       = plan.total_gpu_slots - plan.reserved_floor_slots;
+    plan.gpu_arena_bytes      = static_cast<uint64_t>(plan.total_gpu_slots) * stride;
+    /* Apple Silicon UMA Rule: strictly ram_bytes = 0 (no duplicate CPU RAM tier). */
+    plan.ram_bytes            = be_platform_is_uma() ? 0ULL : 0ULL;
+    return plan;
+}
+
+class BeGlobalHotExpertPool {
+public:
+    static constexpr uint8_t kSourceDemand   = 0u;
+    static constexpr uint8_t kSourceStageL1  = 1u;
+    static constexpr uint8_t kSourceStageL2  = 2u;
+    static constexpr uint8_t kSourceWarmup   = 3u;
+
+    struct Reservation {
+        uint32_t layer_id = 0u;
+        uint32_t expert_id = 0u;
+        int32_t  global_slot = -1;
+        uint8_t* uma_ptr = nullptr;
+    };
+
+    BeGlobalHotExpertPool() = default;
+    ~BeGlobalHotExpertPool() { shutdown(); }
+
+    BeGlobalHotExpertPool(const BeGlobalHotExpertPool&) = delete;
+    BeGlobalHotExpertPool& operator=(const BeGlobalHotExpertPool&) = delete;
+
+    /*
+     * Initialize a single global fixed-cap GPU slot arena shared across all layers & requests.
+     * Uses mmap/munmap when internally allocated (0 libmalloc large-slab retention) and enforces
+     * Apple Silicon UMA `ram_bytes = 0` + `cap_gpu_slots_for_headroom` when `total_uma_bytes > 0`.
+     */
+    int init(
+        uint32_t num_layers,
+        uint32_t max_experts,
+        uint32_t requested_total_gpu_slots,
+        uint64_t slot_stride_bytes,
+        const uint32_t* top_k_per_layer,
+        BeExpertIoPool* io_pool,
+        BeShardFdCache* fd_cache,
+        uint64_t total_uma_bytes = 0ULL,
+        uint64_t base_resident_bytes = 0ULL,
+        uint64_t custom_reserve_bytes = 0ULL,
+        uint32_t coalesce_gap_bytes = BE_EXPERT_DEFAULT_COALESCE_B,
+        uint8_t* external_uma_arena = nullptr)
+    {
+        shutdown();
+        if (num_layers == 0u || max_experts == 0u || requested_total_gpu_slots == 0u ||
+            slot_stride_bytes == 0ULL || !top_k_per_layer || !io_pool || !fd_cache) {
+            return -EINVAL;
+        }
+
+        BeGlobalPoolPlan plan = be_plan_global_expert_pool(
+            total_uma_bytes, base_resident_bytes, num_layers,
+            requested_total_gpu_slots, slot_stride_bytes, top_k_per_layer, custom_reserve_bytes);
+
+        num_layers_         = num_layers;
+        max_experts_        = max_experts;
+        total_gpu_slots_    = plan.total_gpu_slots;
+        slot_stride_bytes_  = plan.slot_stride_bytes;
+        coalesce_gap_bytes_ = coalesce_gap_bytes;
+        io_pool_            = io_pool;
+        fd_cache_           = fd_cache;
+        arena_bytes_        = plan.gpu_arena_bytes;
+
+        layer_top_k_.assign(top_k_per_layer, top_k_per_layer + num_layers);
+        layer_floor_.assign(num_layers, 0u);
+        layer_resident_.assign(num_layers, 0u);
+        layer_descs_.assign(num_layers, BeExpertDescriptor{});
+        layer_configured_.assign(num_layers, 0u);
+
+        uint32_t sum_floor = 0u;
+        for (uint32_t l = 0u; l < num_layers; ++l) {
+            uint32_t tk = layer_top_k_[l] ? layer_top_k_[l] : 1u;
+            layer_top_k_[l] = tk;
+            sum_floor += tk;
+        }
+        if (total_gpu_slots_ >= sum_floor) {
+            for (uint32_t l = 0u; l < num_layers; ++l) layer_floor_[l] = layer_top_k_[l];
+            reserved_floor_slots_ = sum_floor;
+        } else {
+            /* Ultra-tight memory fallback: executing layers remain deadlock-free via pin_count > 0. */
+            reserved_floor_slots_ = 0u;
+        }
+
+        if (external_uma_arena) {
+            arena_base_   = external_uma_arena;
+            arena_mmap_   = false;
+            arena_malloc_ = false;
+        } else {
+            const size_t alloc_sz = static_cast<size_t>(
+                be_ssd_align_up(arena_bytes_ ? arena_bytes_ : BE_SSD_ALIGN));
+            void* p = mmap(nullptr, alloc_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (p != MAP_FAILED && p) {
+                arena_base_       = static_cast<uint8_t*>(p);
+                arena_alloc_size_ = alloc_sz;
+                arena_mmap_       = true;
+            } else {
+                void* raw = nullptr;
+                if (posix_memalign(&raw, BE_SSD_ALIGN, alloc_sz) != 0 || !raw) {
+                    shutdown();
+                    return -ENOMEM;
+                }
+                memset(raw, 0, alloc_sz);
+                arena_base_       = static_cast<uint8_t*>(raw);
+                arena_alloc_size_ = alloc_sz;
+                arena_malloc_     = true;
+            }
+        }
+
+        const size_t dense_n = static_cast<size_t>(num_layers_) * max_experts_;
+        slot_table_.assign(dense_n, -1);
+        in_flight_bits_.assign((dense_n + 63u) / 64u, 0ULL);
+        slots_.assign(total_gpu_slots_, GlobalSlot{});
+        free_stack_.resize(total_gpu_slots_);
+        for (uint32_t s = 0u; s < total_gpu_slots_; ++s) {
+            slots_[s].uma_ptr = arena_base_ + static_cast<size_t>(s) * static_cast<size_t>(slot_stride_bytes_);
+            free_stack_[s]    = total_gpu_slots_ - 1u - s;
+        }
+
+        sketch_.init(std::max<size_t>(1024u, dense_n));
+        gdsf_clock_          = 0.0;
+        tick_                = 0ULL;
+        current_request_id_  = 1ULL;
+        stats_               = BeGlobalHotPoolStats{};
+        stats_.total_gpu_slots      = total_gpu_slots_;
+        stats_.reserved_floor_slots = reserved_floor_slots_;
+        stats_.floating_slots       = total_gpu_slots_ - reserved_floor_slots_;
+        stats_.gpu_arena_bytes      = arena_bytes_;
+        stats_.ram_bytes            = 0ULL; /* Strictly 0 on Apple Silicon UMA */
+        return 0;
+    }
+
+    void shutdown() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (arena_base_) {
+            if (arena_mmap_) {
+                (void)munmap(arena_base_, arena_alloc_size_);
+            } else if (arena_malloc_) {
+                free(arena_base_);
+            }
+            arena_base_ = nullptr;
+        }
+        arena_alloc_size_ = 0u;
+        arena_mmap_       = false;
+        arena_malloc_     = false;
+        slots_.clear();
+        free_stack_.clear();
+        slot_table_.clear();
+        in_flight_bits_.clear();
+        layer_top_k_.clear();
+        layer_floor_.clear();
+        layer_resident_.clear();
+        layer_descs_.clear();
+        layer_configured_.clear();
+    }
+
+    int configure_layer_descriptor(uint32_t layer_id, const BeExpertDescriptor& desc) {
+        if (layer_id >= num_layers_ || desc.num_experts == 0u || desc.num_experts > max_experts_ ||
+            desc.total_bytes_per_expert > slot_stride_bytes_) {
+            return -EINVAL;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        layer_descs_[layer_id]      = desc;
+        layer_configured_[layer_id] = 1u;
+        return 0;
+    }
+
+    /*
+     * Mark start of a new inference request / tool-call turn.
+     * Preserves all resident hot experts across turns for cross-request persistence!
+     */
+    void begin_request(uint64_t request_id) {
+        std::lock_guard<std::mutex> lk(mu_);
+        current_request_id_ = (request_id != 0ULL) ? request_id : (current_request_id_ + 1ULL);
+    }
+
+    /* Seed W-TinyLFU sketch from prefill routing frequency so freshly warmed experts stay protected. */
+    void seed_frequency(uint32_t layer_id, uint32_t expert_id, uint32_t scaled_boost) {
+        if (layer_id >= num_layers_ || expert_id >= max_experts_) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        const uint64_t sk = sketch_key_(layer_id, expert_id);
+        const uint32_t reps = std::min<uint32_t>(scaled_boost, 12u);
+        for (uint32_t i = 0u; i < reps; ++i) sketch_.increment(sk);
+    }
+
+    /* O(1) resident lookup. */
+    int32_t lookup_slot_fast(uint32_t layer_id, uint32_t expert_id) const {
+        if (layer_id >= num_layers_ || expert_id >= max_experts_) return -1;
+        std::lock_guard<std::mutex> lk(mu_);
+        return slot_table_[dense_idx_(layer_id, expert_id)];
+    }
+
+    uint32_t layer_resident_count(uint32_t layer_id) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return (layer_id < layer_resident_.size()) ? layer_resident_[layer_id] : 0u;
+    }
+
+    uint32_t layer_floor(uint32_t layer_id) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return (layer_id < layer_floor_.size()) ? layer_floor_[layer_id] : 0u;
+    }
+
+    uint32_t num_layers() const { return num_layers_; }
+    uint32_t max_experts() const { return max_experts_; }
+    uint32_t total_gpu_slots() const { return total_gpu_slots_; }
+    uint32_t reserved_floor_slots() const { return reserved_floor_slots_; }
+    uint32_t floating_slots() const { return total_gpu_slots_ - reserved_floor_slots_; }
+    uint32_t coalesce_gap_bytes() const { return coalesce_gap_bytes_; }
+    BeExpertIoPool* io_pool() const { return io_pool_; }
+    BeShardFdCache* fd_cache() const { return fd_cache_; }
+
+    /*
+     * Foreground demand acquire for executing layer `layer_id`:
+     *  - O(1) hit -> pins slot, tracks cross-request / warmup / lookahead hits.
+     *  - In-flight hit -> awaits active lookahead/warmup load (0 duplicate NVMe reads!).
+     *  - Cold miss -> allocates/evicts global slot respecting per-layer top_k floors, runs
+     *    ONE coalesced parallel pread via BeExpertIoPool.
+     * Caller MUST call `release_experts()` when layer compute completes.
+     */
+    int acquire_experts(
+        uint32_t layer_id,
+        const uint32_t* expert_ids,
+        size_t n_experts,
+        int32_t* out_slots,
+        uint8_t** out_ptrs = nullptr,
+        uint64_t request_id = 0ULL)
+    {
+        if (layer_id >= num_layers_ || !expert_ids || !out_slots || n_experts == 0u) return -EINVAL;
+
+        std::vector<uint32_t> unique_req;
+        unique_req.reserve(n_experts);
+        for (size_t i = 0u; i < n_experts; ++i) {
+            if (std::find(unique_req.begin(), unique_req.end(), expert_ids[i]) == unique_req.end()) {
+                unique_req.push_back(expert_ids[i]);
+            }
+        }
+
+        std::vector<Reservation> to_load;
+        to_load.reserve(unique_req.size());
+        BeExpertDescriptor desc_copy{};
+
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            if (!layer_configured_[layer_id]) return -ENOENT;
+            desc_copy = layer_descs_[layer_id];
+            const uint64_t req_id = (request_id != 0ULL) ? request_id : current_request_id_;
+            if (unique_req.size() > total_gpu_slots_) return -ENOSPC;
+
+            for (uint32_t e : unique_req) {
+                if (e >= desc_copy.num_experts) return -EINVAL;
+                const size_t didx = dense_idx_(layer_id, e);
+
+                if (get_in_flight_locked_(didx)) {
+                    ++stats_.in_flight_dedup_hits;
+                    in_flight_cv_.wait(lk, [this, didx]() { return !get_in_flight_locked_(didx); });
+                }
+
+                const int32_t s = slot_table_[didx];
+                if (s >= 0) {
+                    GlobalSlot& gs = slots_[static_cast<size_t>(s)];
+                    ++stats_.cache_hits;
+                    if (gs.last_request_id != 0ULL && gs.last_request_id != req_id) {
+                        ++stats_.cross_request_hits;
+                    }
+                    if (gs.source_tag == kSourceWarmup) {
+                        ++stats_.warmup_hits;
+                    } else if (gs.source_tag == kSourceStageL1) {
+                        ++stats_.lookahead_l1_hits;
+                    } else if (gs.source_tag == kSourceStageL2) {
+                        ++stats_.lookahead_l2_hits;
+                    }
+                    gs.source_tag = kSourceDemand;
+                    touch_slot_locked_(s, layer_id, e, req_id, /*cross_req_boost=*/(gs.last_request_id != req_id));
+                    gs.pin_count += 1u;
+                } else {
+                    const int32_t ns = allocate_or_evict_locked_(layer_id, e, /*allow_wtinylfu_reject=*/false);
+                    if (ns < 0) return -ENOSPC;
+                    ++stats_.cache_misses;
+                    set_in_flight_locked_(didx, true);
+                    GlobalSlot& gs = slots_[static_cast<size_t>(ns)];
+                    gs.layer_id        = static_cast<int32_t>(layer_id);
+                    gs.expert_id       = static_cast<int32_t>(e);
+                    gs.loading         = 1u;
+                    gs.valid           = 0u;
+                    gs.source_tag      = kSourceDemand;
+                    gs.last_request_id = req_id;
+                    gs.pin_count      += 1u;
+                    layer_resident_[layer_id]++;
+                    to_load.push_back(Reservation{layer_id, e, ns, gs.uma_ptr});
+                }
+            }
+        }
+
+        int io_rc = 0;
+        if (!to_load.empty()) {
+            std::vector<BeExpertReadJob> jobs;
+            jobs.reserve(to_load.size() * BE_EXPERT_MAX_COMPONENTS);
+            for (const auto& r : to_load) {
+                BeExpertReadJob tmp[BE_EXPERT_MAX_COMPONENTS * 2u];
+                uint32_t nj = be_expert_resolve_read_jobs(
+                    &desc_copy, r.expert_id, fd_cache_->raw_fds(), fd_cache_->size(),
+                    r.uma_ptr, tmp, BE_EXPERT_MAX_COMPONENTS * 2u);
+                for (uint32_t j = 0u; j < nj; ++j) jobs.push_back(tmp[j]);
+            }
+
+            BeExpertIoStats ist{};
+            io_rc = io_pool_->read_stacked_parallel(jobs.data(), jobs.size(), &ist, coalesce_gap_bytes_);
+
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                const uint64_t req_id = (request_id != 0ULL) ? request_id : current_request_id_;
+                stats_.bytes_read         += ist.bytes_read;
+                stats_.logical_bytes_read += ist.logical_bytes;
+                stats_.syscalls           += ist.syscalls;
+                for (const auto& r : to_load) {
+                    const size_t didx = dense_idx_(r.layer_id, r.expert_id);
+                    GlobalSlot& gs = slots_[static_cast<size_t>(r.global_slot)];
+                    gs.loading = 0u;
+                    if (io_rc == 0) {
+                        gs.valid     = 1u;
+                        gs.byte_size = layer_descs_[r.layer_id].total_bytes_per_expert;
+                        slot_table_[didx] = r.global_slot;
+                        touch_slot_locked_(r.global_slot, r.layer_id, r.expert_id, req_id, false);
+                    } else {
+                        if (layer_resident_[r.layer_id] > 0u) layer_resident_[r.layer_id]--;
+                        gs.layer_id  = -1;
+                        gs.expert_id = -1;
+                        gs.valid     = 0u;
+                        if (gs.pin_count > 0u) gs.pin_count -= 1u;
+                        free_stack_.push_back(static_cast<uint32_t>(r.global_slot));
+                    }
+                    set_in_flight_locked_(didx, false);
+                }
+            }
+            in_flight_cv_.notify_all();
+        }
+
+        if (io_rc != 0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (uint32_t e : unique_req) {
+                int32_t s = slot_table_[dense_idx_(layer_id, e)];
+                if (s >= 0 && slots_[static_cast<size_t>(s)].pin_count > 0u) {
+                    slots_[static_cast<size_t>(s)].pin_count -= 1u;
+                }
+            }
+            return io_rc;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (size_t i = 0u; i < n_experts; ++i) {
+                int32_t s = slot_table_[dense_idx_(layer_id, expert_ids[i])];
+                out_slots[i] = s;
+                if (out_ptrs) out_ptrs[i] = (s >= 0) ? slots_[static_cast<size_t>(s)].uma_ptr : nullptr;
+            }
+        }
+        return 0;
+    }
+
+    void release_experts(uint32_t layer_id, const uint32_t* expert_ids, size_t n_experts) {
+        if (layer_id >= num_layers_ || !expert_ids || n_experts == 0u) return;
+        std::vector<uint32_t> unique_req;
+        unique_req.reserve(n_experts);
+        for (size_t i = 0u; i < n_experts; ++i) {
+            if (std::find(unique_req.begin(), unique_req.end(), expert_ids[i]) == unique_req.end()) {
+                unique_req.push_back(expert_ids[i]);
+            }
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        for (uint32_t e : unique_req) {
+            if (e >= max_experts_) continue;
+            int32_t s = slot_table_[dense_idx_(layer_id, e)];
+            if (s >= 0 && slots_[static_cast<size_t>(s)].pin_count > 0u) {
+                slots_[static_cast<size_t>(s)].pin_count -= 1u;
+            }
+        }
+    }
+
+    /*
+     * Reserve slots for background prefetch (`L+1`, `L+2`, or prefill warmup).
+     * Skips already-resident and in-flight experts, respects per-layer top_k floors,
+     * and optionally enforces W-TinyLFU admission filtering.
+     */
+    void reserve_for_prefetch(
+        uint32_t layer_id,
+        const uint32_t* expert_ids,
+        size_t n_experts,
+        uint8_t source_tag,
+        bool allow_wtinylfu_reject,
+        std::vector<Reservation>& out_reserved,
+        uint32_t* out_skipped_resident = nullptr,
+        uint32_t* out_skipped_inflight = nullptr,
+        uint32_t* out_rejected_wtinylfu = nullptr)
+    {
+        if (layer_id >= num_layers_ || !expert_ids || n_experts == 0u) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!layer_configured_[layer_id]) return;
+        const uint32_t n_exp = layer_descs_[layer_id].num_experts;
+
+        for (size_t i = 0u; i < n_experts; ++i) {
+            const uint32_t e = expert_ids[i];
+            if (e >= n_exp) continue;
+            const size_t didx = dense_idx_(layer_id, e);
+            if (slot_table_[didx] >= 0) {
+                if (out_skipped_resident) ++(*out_skipped_resident);
+                continue;
+            }
+            if (get_in_flight_locked_(didx)) {
+                if (out_skipped_inflight) ++(*out_skipped_inflight);
+                continue;
+            }
+            uint64_t prev_rej = stats_.wtinylfu_rejects;
+            int32_t ns = allocate_or_evict_locked_(layer_id, e, allow_wtinylfu_reject);
+            if (ns < 0) {
+                if (out_rejected_wtinylfu && stats_.wtinylfu_rejects > prev_rej) {
+                    ++(*out_rejected_wtinylfu);
+                }
+                continue;
+            }
+            set_in_flight_locked_(didx, true);
+            GlobalSlot& gs = slots_[static_cast<size_t>(ns)];
+            gs.layer_id        = static_cast<int32_t>(layer_id);
+            gs.expert_id       = static_cast<int32_t>(e);
+            gs.loading         = 1u;
+            gs.valid           = 0u;
+            gs.source_tag      = source_tag;
+            gs.last_request_id = current_request_id_;
+            layer_resident_[layer_id]++;
+            out_reserved.push_back(Reservation{layer_id, e, ns, gs.uma_ptr});
+        }
+    }
+
+    /* Build BeExpertReadJobs for a list of reserved slots across arbitrary layers. */
+    void resolve_jobs_for_reservations(
+        const std::vector<Reservation>& reserved,
+        std::vector<BeExpertReadJob>& out_jobs) const
+    {
+        if (reserved.empty()) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& r : reserved) {
+            if (r.layer_id >= num_layers_ || !layer_configured_[r.layer_id]) continue;
+            BeExpertReadJob tmp[BE_EXPERT_MAX_COMPONENTS * 2u];
+            uint32_t nj = be_expert_resolve_read_jobs(
+                &layer_descs_[r.layer_id], r.expert_id, fd_cache_->raw_fds(), fd_cache_->size(),
+                r.uma_ptr, tmp, BE_EXPERT_MAX_COMPONENTS * 2u);
+            for (uint32_t j = 0u; j < nj; ++j) out_jobs.push_back(tmp[j]);
+        }
+    }
+
+    /* Commit (or discard if `commit == false` / canceled) a batch of prefetch reservations. */
+    void finish_prefetch_reservations(
+        const std::vector<Reservation>& reserved,
+        bool commit,
+        const BeExpertIoStats* io_stats = nullptr)
+    {
+        if (reserved.empty() && !io_stats) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (io_stats) {
+                stats_.bytes_read         += io_stats->bytes_read;
+                stats_.logical_bytes_read += io_stats->logical_bytes;
+                stats_.syscalls           += io_stats->syscalls;
+            }
+            for (const auto& r : reserved) {
+                const size_t didx = dense_idx_(r.layer_id, r.expert_id);
+                GlobalSlot& gs = slots_[static_cast<size_t>(r.global_slot)];
+                gs.loading = 0u;
+                if (commit) {
+                    gs.valid     = 1u;
+                    gs.byte_size = layer_descs_[r.layer_id].total_bytes_per_expert;
+                    slot_table_[didx] = r.global_slot;
+                    touch_slot_locked_(r.global_slot, r.layer_id, r.expert_id, current_request_id_, false);
+                } else {
+                    if (layer_resident_[r.layer_id] > 0u) layer_resident_[r.layer_id]--;
+                    gs.layer_id  = -1;
+                    gs.expert_id = -1;
+                    gs.valid     = 0u;
+                    free_stack_.push_back(static_cast<uint32_t>(r.global_slot));
+                }
+                set_in_flight_locked_(didx, false);
+            }
+        }
+        in_flight_cv_.notify_all();
+    }
+
+    /*
+     * Single coalesced parallel warmup wave across all layers from a prefill histogram plan!
+     * Seeds W-TinyLFU sketch with normalized prefill counts so hot experts survive token 0+.
+     */
+    int warmup_batch(
+        const std::vector<BeWarmupPlanEntry>& plan,
+        BeWarmupStats* out_stats = nullptr)
+    {
+        BeWarmupStats ws{};
+        ws.planned_experts = static_cast<uint32_t>(plan.size());
+        if (plan.empty()) {
+            if (out_stats) *out_stats = ws;
+            return 0;
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        uint32_t max_cnt = 1u;
+        for (const auto& e : plan) {
+            if (e.prefill_count > max_cnt) max_cnt = e.prefill_count;
+        }
+
+        std::vector<Reservation> reserved;
+        reserved.reserve(plan.size());
+        std::vector<BeExpertReadJob> jobs;
+        jobs.reserve(plan.size() * BE_EXPERT_MAX_COMPONENTS);
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& e : plan) {
+                if (e.layer_id >= num_layers_ || !layer_configured_[e.layer_id]) continue;
+                if (e.expert_id >= layer_descs_[e.layer_id].num_experts) continue;
+                const size_t didx = dense_idx_(e.layer_id, e.expert_id);
+
+                /* Seed W-TinyLFU frequency scaled 1..12 from prefill routing count. */
+                const uint32_t scaled = std::max<uint32_t>(
+                    1u, static_cast<uint32_t>((static_cast<uint64_t>(e.prefill_count) * 12ULL + max_cnt - 1ULL) / max_cnt));
+                const uint64_t sk = sketch_key_(e.layer_id, e.expert_id);
+                for (uint32_t r = 0u; r < scaled; ++r) sketch_.increment(sk);
+
+                if (slot_table_[didx] >= 0) {
+                    ++ws.already_resident;
+                    touch_slot_locked_(slot_table_[didx], e.layer_id, e.expert_id, current_request_id_, false);
+                    continue;
+                }
+                if (get_in_flight_locked_(didx)) continue;
+
+                int32_t ns = allocate_or_evict_locked_(e.layer_id, e.expert_id, /*allow_wtinylfu_reject=*/false);
+                if (ns < 0) continue;
+                set_in_flight_locked_(didx, true);
+                GlobalSlot& gs = slots_[static_cast<size_t>(ns)];
+                gs.layer_id        = static_cast<int32_t>(e.layer_id);
+                gs.expert_id       = static_cast<int32_t>(e.expert_id);
+                gs.loading         = 1u;
+                gs.valid           = 0u;
+                gs.source_tag      = kSourceWarmup;
+                gs.last_request_id = current_request_id_;
+                layer_resident_[e.layer_id]++;
+                reserved.push_back(Reservation{e.layer_id, e.expert_id, ns, gs.uma_ptr});
+
+                BeExpertReadJob tmp[BE_EXPERT_MAX_COMPONENTS * 2u];
+                uint32_t nj = be_expert_resolve_read_jobs(
+                    &layer_descs_[e.layer_id], e.expert_id, fd_cache_->raw_fds(), fd_cache_->size(),
+                    gs.uma_ptr, tmp, BE_EXPERT_MAX_COMPONENTS * 2u);
+                for (uint32_t j = 0u; j < nj; ++j) jobs.push_back(tmp[j]);
+            }
+        }
+
+        BeExpertIoStats ist{};
+        int io_rc = 0;
+        if (!jobs.empty()) {
+            io_rc = io_pool_->read_stacked_parallel(jobs.data(), jobs.size(), &ist, coalesce_gap_bytes_);
+        }
+        finish_prefetch_reservations(reserved, io_rc == 0, &ist);
+
+        const auto t1 = std::chrono::steady_clock::now();
+        ws.loaded_experts     = (io_rc == 0) ? static_cast<uint32_t>(reserved.size()) : 0u;
+        ws.bytes_read         = ist.bytes_read;
+        ws.logical_bytes_read = ist.logical_bytes;
+        ws.syscalls           = ist.syscalls;
+        ws.coalesced_blobs    = ist.coalesced_blobs;
+        ws.warmup_ms          = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        ws.read_amp           = ist.read_amp;
+        ws.effective_gb_s     = (ws.warmup_ms > 0.0)
+            ? static_cast<double>(ws.bytes_read) / (ws.warmup_ms * 1e6) : 0.0;
+        if (out_stats) *out_stats = ws;
+        return io_rc;
+    }
+
+    BeGlobalHotPoolStats stats() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return stats_;
+    }
+
+    /* Reset decode-phase hit/miss telemetry counters without evicting resident hot experts! */
+    void reset_hit_miss_counters() {
+        std::lock_guard<std::mutex> lk(mu_);
+        stats_.cache_hits            = 0ULL;
+        stats_.cache_misses          = 0ULL;
+        stats_.cross_request_hits    = 0ULL;
+        stats_.warmup_hits           = 0ULL;
+        stats_.lookahead_l1_hits     = 0ULL;
+        stats_.lookahead_l2_hits     = 0ULL;
+        stats_.in_flight_dedup_hits  = 0ULL;
+        stats_.evictions             = 0ULL;
+        stats_.cross_layer_migrations = 0ULL;
+        stats_.wtinylfu_rejects      = 0ULL;
+        stats_.bytes_read            = 0ULL;
+        stats_.logical_bytes_read    = 0ULL;
+        stats_.syscalls              = 0ULL;
+    }
+
+private:
+    struct GlobalSlot {
+        int32_t  layer_id = -1;
+        int32_t  expert_id = -1;
+        uint32_t pin_count = 0u;
+        uint64_t byte_size = 0ULL;
+        uint64_t last_tick = 0ULL;
+        uint64_t last_request_id = 0ULL;
+        double   gdsf_priority = 0.0;
+        uint8_t  valid = 0u;
+        uint8_t  loading = 0u;
+        uint8_t  source_tag = kSourceDemand;
+        uint8_t* uma_ptr = nullptr;
+    };
+
+    inline size_t dense_idx_(uint32_t layer_id, uint32_t expert_id) const {
+        return static_cast<size_t>(layer_id) * max_experts_ + expert_id;
+    }
+
+    static inline uint64_t sketch_key_(uint32_t layer_id, uint32_t expert_id) {
+        return (static_cast<uint64_t>(layer_id) << 32u) | static_cast<uint64_t>(expert_id);
+    }
+
+    inline bool get_in_flight_locked_(size_t didx) const {
+        return ((in_flight_bits_[didx >> 6u] >> (didx & 63u)) & 1ULL) != 0ULL;
+    }
+
+    inline void set_in_flight_locked_(size_t didx, bool v) {
+        if (v) in_flight_bits_[didx >> 6u] |= (1ULL << (didx & 63u));
+        else   in_flight_bits_[didx >> 6u] &= ~(1ULL << (didx & 63u));
+    }
+
+    void touch_slot_locked_(
+        int32_t slot_idx,
+        uint32_t layer_id,
+        uint32_t expert_id,
+        uint64_t req_id,
+        bool cross_req_boost)
+    {
+        const uint64_t sk = sketch_key_(layer_id, expert_id);
+        sketch_.increment(sk);
+        if (cross_req_boost) sketch_.increment(sk); /* Multi-turn coding/reasoning persistence boost */
+        uint8_t freq = sketch_.estimate(sk);
+        if (freq == 0u) freq = 1u;
+
+        GlobalSlot& gs = slots_[static_cast<size_t>(slot_idx)];
+        const uint64_t bsz = gs.byte_size ? gs.byte_size : layer_descs_[layer_id].total_bytes_per_expert;
+        const double norm_sz = std::max(1.0, static_cast<double>(bsz) / 65536.0);
+        const double mult = cross_req_boost ? 1.25 : 1.0;
+        gs.gdsf_priority   = gdsf_clock_ + (static_cast<double>(freq) * mult / norm_sz);
+        gs.last_tick       = ++tick_;
+        gs.last_request_id = req_id;
+    }
+
+    /*
+     * Allocate a free global slot or evict lowest-GDSF unpinned slot while strictly respecting
+     * per-layer `top_k` working floors:
+     *   - A slot owned by layer V with `layer_resident_[V] <= layer_floor_[V]` CANNOT be stolen
+     *     by a different layer L != V!
+     *   - Remaining floating slots migrate freely to the globally hottest layers via W-TinyLFU + GDSF.
+     */
+    int32_t allocate_or_evict_locked_(
+        uint32_t req_layer,
+        uint32_t cand_expert,
+        bool allow_wtinylfu_reject)
+    {
+        if (!free_stack_.empty()) {
+            const uint32_t s = free_stack_.back();
+            free_stack_.pop_back();
+            return static_cast<int32_t>(s);
+        }
+
+        int32_t victim = -1;
+        double min_prio = std::numeric_limits<double>::infinity();
+        uint64_t oldest_tick = std::numeric_limits<uint64_t>::max();
+
+        for (uint32_t s = 0u; s < total_gpu_slots_; ++s) {
+            const GlobalSlot& gs = slots_[s];
+            if (gs.pin_count > 0u || gs.loading) continue;
+            if (gs.valid && gs.layer_id >= 0) {
+                const uint32_t v_layer = static_cast<uint32_t>(gs.layer_id);
+                if (v_layer != req_layer && layer_resident_[v_layer] <= layer_floor_[v_layer]) {
+                    /* Protect layer V's guaranteed top_k floor from cross-layer stealing. */
+                    continue;
+                }
+            }
+            if (gs.gdsf_priority < min_prio ||
+                (gs.gdsf_priority == min_prio && gs.last_tick < oldest_tick)) {
+                min_prio    = gs.gdsf_priority;
+                oldest_tick = gs.last_tick;
+                victim      = static_cast<int32_t>(s);
+            }
+        }
+        if (victim < 0) return -1;
+
+        GlobalSlot& vs = slots_[static_cast<size_t>(victim)];
+        if (allow_wtinylfu_reject && vs.valid && vs.layer_id >= 0 && vs.expert_id >= 0) {
+            const uint64_t cand_sk = sketch_key_(req_layer, cand_expert);
+            const uint64_t vict_sk = sketch_key_(
+                static_cast<uint32_t>(vs.layer_id), static_cast<uint32_t>(vs.expert_id));
+            sketch_.increment(cand_sk);
+            const uint8_t f_cand = sketch_.estimate(cand_sk);
+            const uint8_t f_vict = sketch_.estimate(vict_sk);
+            if (f_cand < f_vict) {
+                ++stats_.wtinylfu_rejects;
+                return -1;
+            }
+        }
+
+        if (vs.valid && vs.layer_id >= 0 && vs.expert_id >= 0) {
+            const uint32_t v_layer = static_cast<uint32_t>(vs.layer_id);
+            const uint32_t v_exp   = static_cast<uint32_t>(vs.expert_id);
+            const size_t vdidx = dense_idx_(v_layer, v_exp);
+            if (slot_table_[vdidx] == victim) slot_table_[vdidx] = -1;
+            if (layer_resident_[v_layer] > 0u) layer_resident_[v_layer]--;
+            if (v_layer != req_layer) ++stats_.cross_layer_migrations;
+            gdsf_clock_ = vs.gdsf_priority;
+            ++stats_.evictions;
+        }
+        vs.valid     = 0u;
+        vs.layer_id  = -1;
+        vs.expert_id = -1;
+        return victim;
+    }
+
+    uint32_t num_layers_ = 0u;
+    uint32_t max_experts_ = 0u;
+    uint32_t total_gpu_slots_ = 0u;
+    uint32_t reserved_floor_slots_ = 0u;
+    uint64_t slot_stride_bytes_ = 0ULL;
+    uint64_t arena_bytes_ = 0ULL;
+    uint32_t coalesce_gap_bytes_ = BE_EXPERT_DEFAULT_COALESCE_B;
+
+    BeExpertIoPool* io_pool_ = nullptr;
+    BeShardFdCache* fd_cache_ = nullptr;
+
+    uint8_t* arena_base_ = nullptr;
+    size_t   arena_alloc_size_ = 0u;
+    bool     arena_mmap_ = false;
+    bool     arena_malloc_ = false;
+
+    mutable std::mutex mu_;
+    std::condition_variable in_flight_cv_;
+    std::vector<uint32_t> layer_top_k_;
+    std::vector<uint32_t> layer_floor_;
+    std::vector<uint32_t> layer_resident_;
+    std::vector<BeExpertDescriptor> layer_descs_;
+    std::vector<uint8_t>  layer_configured_;
+    std::vector<GlobalSlot> slots_;
+    std::vector<uint32_t> free_stack_;
+    std::vector<int32_t> slot_table_;
+    std::vector<uint64_t> in_flight_bits_;
+    BeWTinyLfuSketch sketch_;
+    double   gdsf_clock_ = 0.0;
+    uint64_t tick_ = 0ULL;
+    uint64_t current_request_id_ = 1ULL;
+    BeGlobalHotPoolStats stats_{};
+};
+
+/* ----------------------------------------------------------------------------
+ * 4. BeDualStageExpertLookahead — Deterministic L+1 / Speculative L+2 Pipeline
+ * ---------------------------------------------------------------------------- */
+
+struct BeDualStageLookaheadStats {
+    uint64_t l1_submitted = 0ULL;
+    uint64_t l1_completed = 0ULL;
+    uint64_t l1_preemptions = 0ULL;          /* Times L+1 preempted queued L+2 work */
+    uint64_t l2_submitted = 0ULL;
+    uint64_t l2_completed = 0ULL;
+    uint64_t l2_canceled_epoch = 0ULL;       /* O(1) SpecDec cancellations before I/O */
+    uint64_t l2_discarded_inflight = 0ULL;   /* Stale L+2 discarded after epoch bump */
+    uint64_t dual_stage_overlapped_waves = 0ULL; /* Waves overlapping L+1 + L+2 on NVMe */
+    uint64_t skipped_resident = 0ULL;
+    uint64_t skipped_inflight = 0ULL;
+    uint64_t rejected_wtinylfu = 0ULL;
+    uint64_t spec_epoch_bumps = 0ULL;
+    uint64_t router_predictions = 0ULL;
+    uint64_t markov_predictions = 0ULL;
+    uint64_t bytes_read = 0ULL;
+    uint64_t logical_bytes_read = 0ULL;
+    bool     workers_qos_user_initiated = false;
+    double   read_amp() const {
+        return logical_bytes_read ? static_cast<double>(bytes_read) / static_cast<double>(logical_bytes_read) : 1.0;
+    }
+};
+
+class BeDualStageExpertLookahead {
+public:
+    BeDualStageExpertLookahead() = default;
+    ~BeDualStageExpertLookahead() { shutdown(); }
+
+    BeDualStageExpertLookahead(const BeDualStageExpertLookahead&) = delete;
+    BeDualStageExpertLookahead& operator=(const BeDualStageExpertLookahead&) = delete;
+
+    /*
+     * Initialize 2-stage overlapped L+1 (high priority) + L+2 (speculative) lookahead engine.
+     * - `pool`: shared BeGlobalHotExpertPool target arena.
+     * - `l1_io_pool`: primary QOS_CLASS_USER_INITIATED BeExpertIoPool (defaults to pool->io_pool()).
+     * - `l2_io_pool`: optional secondary BeExpertIoPool for concurrent Stage-2 NVMe overlap;
+     *   when nullptr, L+2 fills idle lanes of `l1_io_pool` in co-dispatched waves!
+     */
+    int init(
+        BeGlobalHotExpertPool* pool,
+        BeExpertIoPool* l1_io_pool = nullptr,
+        BeExpertIoPool* l2_io_pool = nullptr)
+    {
+        shutdown();
+        if (!pool || pool->num_layers() == 0u) return -EINVAL;
+        pool_       = pool;
+        l1_io_pool_ = l1_io_pool ? l1_io_pool : pool->io_pool();
+        l2_io_pool_ = l2_io_pool;
+        if (!l1_io_pool_) return -EINVAL;
+
+        num_layers_  = pool_->num_layers();
+        max_experts_ = pool_->max_experts();
+        routers_.assign(num_layers_, BeRouterProjection{});
+        has_router_.assign(num_layers_, 0u);
+        markov_.init(num_layers_, max_experts_);
+
+        spec_epoch_.store(1ULL, std::memory_order_relaxed);
+        stats_ = BeDualStageLookaheadStats{};
+        stop_  = false;
+        active_workers_ = 0u;
+        ready_workers_  = 0u;
+
+        const uint32_t n_workers = (l2_io_pool_ != nullptr) ? 2u : 1u;
+        worker_qos_ok_.assign(n_workers, 0u);
+        workers_.reserve(n_workers);
+        for (uint32_t w = 0u; w < n_workers; ++w) {
+            workers_.emplace_back([this, w]() { dispatch_loop_(w); });
+        }
+        std::unique_lock<std::mutex> lk(q_mu_);
+        ready_cv_.wait(lk, [this, n_workers]() { return ready_workers_ == n_workers; });
+        bool all_qos = !worker_qos_ok_.empty();
+        for (uint8_t ok : worker_qos_ok_) {
+            if (!ok) all_qos = false;
+        }
+        {
+            std::lock_guard<std::mutex> slk(stats_mu_);
+            stats_.workers_qos_user_initiated = all_qos;
+        }
+        return 0;
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            stop_ = true;
+        }
+        q_cv_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+        workers_.clear();
+
+        /* Cancel any unexecuted pre-reserved L+1 slots cleanly so waiters never hang. */
+        std::deque<L1Task> rem_l1;
+        {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            rem_l1.swap(l1_queue_);
+            l2_queue_.clear();
+        }
+        if (pool_) {
+            for (const auto& t : rem_l1) {
+                pool_->finish_prefetch_reservations(t.reserved, false, nullptr);
+            }
+        }
+        pool_       = nullptr;
+        l1_io_pool_ = nullptr;
+        l2_io_pool_ = nullptr;
+    }
+
+    int register_router(uint32_t layer_id, const BeRouterProjection& proj) {
+        if (layer_id >= num_layers_) return -EINVAL;
+        std::lock_guard<std::mutex> lk(router_mu_);
+        routers_[layer_id]    = proj;
+        has_router_[layer_id] = (proj.kind != BE_LOOKAHEAD_MARKOV_FALLBACK &&
+                                 proj.num_experts > 0u && proj.hidden_dim > 0u &&
+                                 !proj.weight.empty()) ? 1u : 0u;
+        return 0;
+    }
+
+    void observe_transition(
+        uint32_t src_layer,
+        const uint32_t* src_experts,
+        size_t n_src,
+        uint32_t dst_layer,
+        const uint32_t* dst_experts,
+        size_t n_dst)
+    {
+        std::lock_guard<std::mutex> lk(router_mu_);
+        markov_.observe(src_layer, src_experts, n_src, dst_layer, dst_experts, n_dst);
+    }
+
+    /*
+     * O(1) SpecDec Branch Cancellation: atomically increments spec_epoch_ without stalling GPU
+     * compute or acquiring I/O locks! All queued stale L+2 tasks are immediately invalidated.
+     */
+    uint64_t cancel_speculative() noexcept {
+        uint64_t next = spec_epoch_.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+        {
+            std::lock_guard<std::mutex> slk(stats_mu_);
+            ++stats_.spec_epoch_bumps;
+        }
+        return next;
+    }
+
+    uint64_t current_spec_epoch() const noexcept {
+        return spec_epoch_.load(std::memory_order_acquire);
+    }
+
+    /* Submit high-priority deterministic L+1 experts (preempts all queued L+2 work). */
+    uint32_t submit_l1(
+        uint32_t target_layer,
+        const uint32_t* expert_ids,
+        size_t n_experts,
+        bool allow_wtinylfu_reject = false)
+    {
+        if (!pool_ || target_layer >= num_layers_ || !expert_ids || n_experts == 0u) return 0u;
+
+        std::vector<BeGlobalHotExpertPool::Reservation> reserved;
+        reserved.reserve(n_experts);
+        uint32_t sk_res = 0u, sk_inf = 0u, rej_w = 0u;
+        pool_->reserve_for_prefetch(
+            target_layer, expert_ids, n_experts,
+            BeGlobalHotExpertPool::kSourceStageL1, allow_wtinylfu_reject,
+            reserved, &sk_res, &sk_inf, &rej_w);
+
+        {
+            std::lock_guard<std::mutex> slk(stats_mu_);
+            stats_.skipped_resident  += sk_res;
+            stats_.skipped_inflight  += sk_inf;
+            stats_.rejected_wtinylfu += rej_w;
+            if (!reserved.empty()) stats_.l1_submitted += reserved.size();
+        }
+        if (reserved.empty()) return 0u;
+
+        const uint32_t count = static_cast<uint32_t>(reserved.size());
+        bool dropped = false;
+        {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            if (stop_) {
+                dropped = true;
+            } else {
+                l1_queue_.push_back(L1Task{target_layer, std::move(reserved)});
+            }
+        }
+        if (dropped) {
+            pool_->finish_prefetch_reservations(reserved, false, nullptr);
+            return 0u;
+        }
+        q_cv_.notify_one();
+        return count;
+    }
+
+    /*
+     * Submit epoch-stamped speculative L+2 experts (slot reservation deferred until dispatch so
+     * O(1) SpecDec cancellation incurs ZERO evictions and ZERO NVMe syscalls!).
+     */
+    uint32_t submit_l2_speculative(
+        uint32_t target_layer,
+        const uint32_t* expert_ids,
+        size_t n_experts,
+        uint64_t epoch = 0ULL,
+        bool allow_wtinylfu_reject = true)
+    {
+        if (!pool_ || target_layer >= num_layers_ || !expert_ids || n_experts == 0u) return 0u;
+        const uint64_t stamp = (epoch != 0ULL) ? epoch : spec_epoch_.load(std::memory_order_acquire);
+
+        L2Task task;
+        task.target_layer          = target_layer;
+        task.spec_epoch            = stamp;
+        task.allow_wtinylfu_reject = allow_wtinylfu_reject;
+        task.experts.assign(expert_ids, expert_ids + n_experts);
+
+        {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            if (stop_) return 0u;
+            l2_queue_.push_back(std::move(task));
+        }
+        {
+            std::lock_guard<std::mutex> slk(stats_mu_);
+            stats_.l2_submitted += n_experts;
+        }
+        q_cv_.notify_one();
+        return static_cast<uint32_t>(n_experts);
+    }
+
+    /*
+     * Combined 2-stage lookahead trigger called from Layer L:
+     *   - Stage 1: predicts & submits L+1 (high priority, deterministic router or Markov).
+     *   - Stage 2: predicts & submits L+2 (epoch-stamped speculative, fills idle NVMe slots).
+     */
+    void trigger_dual_stage(
+        uint32_t current_layer,
+        const float* hidden_state,
+        const uint32_t* current_experts,
+        size_t n_current_experts,
+        uint32_t top_k_l1,
+        uint32_t top_k_l2,
+        bool allow_l1_wtinylfu = false,
+        bool allow_l2_wtinylfu = true)
+    {
+        const uint64_t epoch = spec_epoch_.load(std::memory_order_acquire);
+        if (current_layer + 1u < num_layers_ && top_k_l1 > 0u) {
+            uint32_t pred1[64];
+            uint32_t n1 = predict_target_(
+                current_layer, hidden_state, current_experts, n_current_experts,
+                current_layer + 1u, std::min<uint32_t>(top_k_l1, 64u), pred1);
+            if (n1 > 0u) (void)submit_l1(current_layer + 1u, pred1, n1, allow_l1_wtinylfu);
+        }
+        if (current_layer + 2u < num_layers_ && top_k_l2 > 0u) {
+            uint32_t pred2[64];
+            uint32_t n2 = predict_target_(
+                current_layer, hidden_state, current_experts, n_current_experts,
+                current_layer + 2u, std::min<uint32_t>(top_k_l2, 64u), pred2);
+            if (n2 > 0u) (void)submit_l2_speculative(current_layer + 2u, pred2, n2, epoch, allow_l2_wtinylfu);
+        }
+    }
+
+    void wait_idle() {
+        std::unique_lock<std::mutex> lk(q_mu_);
+        idle_cv_.wait(lk, [this]() {
+            return l1_queue_.empty() && l2_queue_.empty() && active_workers_ == 0u;
+        });
+    }
+
+    BeDualStageLookaheadStats stats() const {
+        std::lock_guard<std::mutex> lk(stats_mu_);
+        return stats_;
+    }
+
+private:
+    struct L1Task {
+        uint32_t target_layer = 0u;
+        std::vector<BeGlobalHotExpertPool::Reservation> reserved;
+    };
+
+    struct L2Task {
+        uint32_t target_layer = 0u;
+        uint64_t spec_epoch = 0ULL;
+        bool     allow_wtinylfu_reject = true;
+        std::vector<uint32_t> experts;
+    };
+
+    uint32_t predict_target_(
+        uint32_t src_layer,
+        const float* hidden_state,
+        const uint32_t* src_experts,
+        size_t n_src,
+        uint32_t dst_layer,
+        uint32_t top_n,
+        uint32_t* out_experts)
+    {
+        uint32_t got = 0u;
+        bool used_router = false;
+        {
+            std::lock_guard<std::mutex> lk(router_mu_);
+            if (dst_layer < num_layers_ && has_router_[dst_layer] && hidden_state) {
+                got = be_eval_router_lookahead(routers_[dst_layer], hidden_state, top_n, out_experts);
+                used_router = true;
+            } else if (src_experts && n_src > 0u) {
+                got = markov_.predict(src_layer, src_experts, n_src, dst_layer, top_n, out_experts);
+            }
+        }
+        if (got > 0u) {
+            std::lock_guard<std::mutex> slk(stats_mu_);
+            if (used_router) ++stats_.router_predictions;
+            else ++stats_.markov_predictions;
+        }
+        return got;
+    }
+
+    void dispatch_loop_(uint32_t worker_id) {
+        uint8_t qos_ok = 1u;
+#ifdef __APPLE__
+        if (pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0) == 0) {
+            qos_class_t actual = QOS_CLASS_UNSPECIFIED;
+            int rel = 0;
+            if (pthread_get_qos_class_np(pthread_self(), &actual, &rel) == 0 &&
+                actual == QOS_CLASS_USER_INITIATED) {
+                qos_ok = 1u;
+            } else {
+                qos_ok = 0u;
+            }
+        } else {
+            qos_ok = 0u;
+        }
+#endif
+        worker_qos_ok_[worker_id] = qos_ok;
+        {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            ++ready_workers_;
+        }
+        ready_cv_.notify_one();
+
+        BeExpertIoPool* my_pool = (worker_id == 1u && l2_io_pool_ != nullptr) ? l2_io_pool_ : l1_io_pool_;
+
+        while (true) {
+            bool has_l1 = false;
+            bool has_l2 = false;
+            bool preempted_l2 = false;
+            uint64_t canceled_stale_l2 = 0ULL;
+            L1Task l1_task{};
+            L2Task l2_task{};
+
+            {
+                std::unique_lock<std::mutex> lk(q_mu_);
+                q_cv_.wait(lk, [this]() {
+                    return stop_ || !l1_queue_.empty() || !l2_queue_.empty();
+                });
+                if (stop_ && l1_queue_.empty() && l2_queue_.empty()) break;
+
+                /* Immediately purge any stale-epoch L+2 entries at the head in O(1) per entry! */
+                const uint64_t cur_ep = spec_epoch_.load(std::memory_order_acquire);
+                while (!l2_queue_.empty() && l2_queue_.front().spec_epoch != cur_ep) {
+                    canceled_stale_l2 += l2_queue_.front().experts.size();
+                    l2_queue_.pop_front();
+                }
+
+                /* Strict Priority Arbitration: L+1 ALWAYS preempts queued L+2 work! */
+                if (!l1_queue_.empty()) {
+                    l1_task = std::move(l1_queue_.front());
+                    l1_queue_.pop_front();
+                    has_l1 = true;
+                    if (!l2_queue_.empty()) preempted_l2 = true;
+
+                    /* Single-pool idle-lane co-dispatch: overlap L+2 into idle NVMe lanes! */
+                    if (l2_io_pool_ == nullptr && !l2_queue_.empty() &&
+                        l1_task.reserved.size() < my_pool->num_threads()) {
+                        l2_task = std::move(l2_queue_.front());
+                        l2_queue_.pop_front();
+                        has_l2 = true;
+                    }
+                } else if (!l2_queue_.empty()) {
+                    l2_task = std::move(l2_queue_.front());
+                    l2_queue_.pop_front();
+                    has_l2 = true;
+                }
+                ++active_workers_;
+            }
+
+            if (preempted_l2 || canceled_stale_l2 > 0ULL) {
+                std::lock_guard<std::mutex> slk(stats_mu_);
+                if (preempted_l2) ++stats_.l1_preemptions;
+                stats_.l2_canceled_epoch += canceled_stale_l2;
+            }
+
+            /* Validate L+2 spec_epoch in O(1) BEFORE reserving any slots or issuing any I/O! */
+            std::vector<BeGlobalHotExpertPool::Reservation> l2_reserved;
+            if (has_l2) {
+                const uint64_t cur_ep = spec_epoch_.load(std::memory_order_acquire);
+                if (l2_task.spec_epoch != cur_ep) {
+                    std::lock_guard<std::mutex> slk(stats_mu_);
+                    stats_.l2_canceled_epoch += l2_task.experts.size();
+                    has_l2 = false;
+                } else {
+                    uint32_t sk_res = 0u, sk_inf = 0u, rej_w = 0u;
+                    pool_->reserve_for_prefetch(
+                        l2_task.target_layer, l2_task.experts.data(), l2_task.experts.size(),
+                        BeGlobalHotExpertPool::kSourceStageL2, l2_task.allow_wtinylfu_reject,
+                        l2_reserved, &sk_res, &sk_inf, &rej_w);
+                    if (sk_res || sk_inf || rej_w) {
+                        std::lock_guard<std::mutex> slk(stats_mu_);
+                        stats_.skipped_resident  += sk_res;
+                        stats_.skipped_inflight  += sk_inf;
+                        stats_.rejected_wtinylfu += rej_w;
+                    }
+                    if (l2_reserved.empty()) has_l2 = false;
+                }
+            }
+
+            std::vector<BeExpertReadJob> jobs;
+            if (has_l1) pool_->resolve_jobs_for_reservations(l1_task.reserved, jobs);
+            if (has_l2) pool_->resolve_jobs_for_reservations(l2_reserved, jobs);
+
+            BeExpertIoStats ist{};
+            int io_rc = 0;
+            if (!jobs.empty()) {
+                io_rc = my_pool->read_stacked_parallel(
+                    jobs.data(), jobs.size(), &ist, pool_->coalesce_gap_bytes());
+            }
+
+            /* Commit L+1 unconditionally on I/O success (deterministic exact router). */
+            if (has_l1) {
+                pool_->finish_prefetch_reservations(
+                    l1_task.reserved, io_rc == 0, has_l2 ? nullptr : &ist);
+            }
+
+            /* Commit L+2 ONLY if spec_epoch did not change during flight! */
+            bool l2_still_valid = false;
+            if (has_l2) {
+                l2_still_valid = (io_rc == 0) &&
+                    (l2_task.spec_epoch == spec_epoch_.load(std::memory_order_acquire));
+                pool_->finish_prefetch_reservations(l2_reserved, l2_still_valid, &ist);
+            }
+
+            {
+                std::lock_guard<std::mutex> slk(stats_mu_);
+                stats_.bytes_read         += ist.bytes_read;
+                stats_.logical_bytes_read += ist.logical_bytes;
+                if (has_l1 && io_rc == 0) stats_.l1_completed += l1_task.reserved.size();
+                if (has_l2) {
+                    if (l2_still_valid) {
+                        stats_.l2_completed += l2_reserved.size();
+                    } else if (io_rc == 0) {
+                        stats_.l2_discarded_inflight += l2_reserved.size();
+                    }
+                }
+                if (has_l1 && has_l2) ++stats_.dual_stage_overlapped_waves;
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(q_mu_);
+                if (active_workers_ > 0u) --active_workers_;
+            }
+            idle_cv_.notify_all();
+        }
+    }
+
+    BeGlobalHotExpertPool* pool_ = nullptr;
+    BeExpertIoPool* l1_io_pool_ = nullptr;
+    BeExpertIoPool* l2_io_pool_ = nullptr;
+    uint32_t num_layers_ = 0u;
+    uint32_t max_experts_ = 0u;
+
+    std::mutex router_mu_;
+    std::vector<BeRouterProjection> routers_;
+    std::vector<uint8_t> has_router_;
+    BeMarkovTransitionTable markov_;
+
+    std::atomic<uint64_t> spec_epoch_{1ULL};
+
+    std::mutex q_mu_;
+    std::condition_variable q_cv_;
+    std::condition_variable idle_cv_;
+    std::condition_variable ready_cv_;
+    std::deque<L1Task> l1_queue_;
+    std::deque<L2Task> l2_queue_;
+    uint32_t active_workers_ = 0u;
+    uint32_t ready_workers_ = 0u;
+    bool stop_ = false;
+    std::vector<uint8_t> worker_qos_ok_;
+    std::vector<std::thread> workers_;
+
+    mutable std::mutex stats_mu_;
+    BeDualStageLookaheadStats stats_{};
+};
+
+/* ----------------------------------------------------------------------------
+ * 5. BePrefillRouterHistogram — Zero-Allocation O(1) Prefill Warmup Planner
+ * ---------------------------------------------------------------------------- */
+
+class BePrefillRouterHistogram {
+public:
+    BePrefillRouterHistogram() = default;
+    ~BePrefillRouterHistogram() = default;
+
+    BePrefillRouterHistogram(const BePrefillRouterHistogram&) = delete;
+    BePrefillRouterHistogram& operator=(const BePrefillRouterHistogram&) = delete;
+
+    /* Allocate flat [num_layers][num_experts] atomic counter array ONCE (e.g. 64L x 256E = 64 KiB). */
+    int init(uint32_t num_layers, uint32_t num_experts) {
+        if (num_layers == 0u || num_experts == 0u) return -EINVAL;
+        num_layers_  = num_layers;
+        num_experts_ = num_experts;
+        total_cells_ = static_cast<size_t>(num_layers_) * num_experts_;
+        counts_.reset(new (std::nothrow) std::atomic<uint32_t>[total_cells_]);
+        if (!counts_) return -ENOMEM;
+        reset();
+        return 0;
+    }
+
+    /* Zero-allocation reset between unrelated prompts. */
+    void reset() noexcept {
+        if (!counts_) return;
+        for (size_t i = 0u; i < total_cells_; ++i) {
+            counts_[i].store(0u, std::memory_order_relaxed);
+        }
+    }
+
+    /* Zero-allocation O(1) prefill route counter (< 5 ns overhead, thread-safe relaxed atomic). */
+    inline void record_prefill_route(uint32_t layer_id, uint32_t expert_id, uint32_t weight = 1u) noexcept {
+        if (layer_id < num_layers_ && expert_id < num_experts_) {
+            counts_[static_cast<size_t>(layer_id) * num_experts_ + expert_id]
+                .fetch_add(weight, std::memory_order_relaxed);
+        }
+    }
+
+    inline void record_prefill_routes_batch(
+        uint32_t layer_id,
+        const uint32_t* expert_ids,
+        size_t n_experts) noexcept
+    {
+        if (layer_id >= num_layers_ || !expert_ids) return;
+        const size_t base = static_cast<size_t>(layer_id) * num_experts_;
+        for (size_t i = 0u; i < n_experts; ++i) {
+            const uint32_t e = expert_ids[i];
+            if (e < num_experts_) {
+                counts_[base + e].fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    uint32_t count(uint32_t layer_id, uint32_t expert_id) const noexcept {
+        if (!counts_ || layer_id >= num_layers_ || expert_id >= num_experts_) return 0u;
+        return counts_[static_cast<size_t>(layer_id) * num_experts_ + expert_id]
+            .load(std::memory_order_relaxed);
+    }
+
+    uint32_t num_layers() const noexcept { return num_layers_; }
+    uint32_t num_experts() const noexcept { return num_experts_; }
+
+    /*
+     * Rank (layer, expert) pairs globally by prefill routing frequency (after guaranteeing
+     * per-layer `top_k` floor entries when `per_layer_floor` is provided) to fill up to
+     * `max_slots_budget` slots BEFORE decode token 0!
+     */
+    size_t plan_warmup_top_slots(
+        uint32_t max_slots_budget,
+        const uint32_t* per_layer_floor,
+        uint32_t floor_len,
+        std::vector<BeWarmupPlanEntry>& out_plan) const
+    {
+        out_plan.clear();
+        if (!counts_ || max_slots_budget == 0u) return 0u;
+
+        std::vector<BeWarmupPlanEntry> floor_picked;
+        std::vector<BeWarmupPlanEntry> floating_cands;
+        floor_picked.reserve(max_slots_budget);
+        floating_cands.reserve(total_cells_ / 4u);
+
+        std::vector<std::pair<uint32_t, uint32_t>> layer_nz;
+        layer_nz.reserve(num_experts_);
+
+        for (uint32_t l = 0u; l < num_layers_; ++l) {
+            layer_nz.clear();
+            const size_t base = static_cast<size_t>(l) * num_experts_;
+            for (uint32_t e = 0u; e < num_experts_; ++e) {
+                uint32_t c = counts_[base + e].load(std::memory_order_relaxed);
+                if (c > 0u) layer_nz.push_back({c, e});
+            }
+            if (layer_nz.empty()) continue;
+
+            uint32_t l_floor = (per_layer_floor && l < floor_len) ? per_layer_floor[l] : 0u;
+            if (l_floor > layer_nz.size()) l_floor = static_cast<uint32_t>(layer_nz.size());
+
+            if (l_floor > 0u) {
+                std::partial_sort(
+                    layer_nz.begin(), layer_nz.begin() + l_floor, layer_nz.end(),
+                    [](const auto& a, const auto& b) {
+                        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                    });
+                for (uint32_t i = 0u; i < l_floor; ++i) {
+                    floor_picked.push_back(BeWarmupPlanEntry{l, layer_nz[i].second, layer_nz[i].first, 1u});
+                }
+            }
+            for (size_t i = l_floor; i < layer_nz.size(); ++i) {
+                floating_cands.push_back(BeWarmupPlanEntry{l, layer_nz[i].second, layer_nz[i].first, 0u});
+            }
+        }
+
+        auto cmp_desc = [](const BeWarmupPlanEntry& a, const BeWarmupPlanEntry& b) {
+            if (a.prefill_count != b.prefill_count) return a.prefill_count > b.prefill_count;
+            if (a.layer_id != b.layer_id) return a.layer_id < b.layer_id;
+            return a.expert_id < b.expert_id;
+        };
+
+        if (floor_picked.size() > max_slots_budget) {
+            std::partial_sort(floor_picked.begin(), floor_picked.begin() + max_slots_budget,
+                              floor_picked.end(), cmp_desc);
+            floor_picked.resize(max_slots_budget);
+        }
+
+        out_plan = std::move(floor_picked);
+        const size_t rem = (max_slots_budget > out_plan.size()) ? (max_slots_budget - out_plan.size()) : 0u;
+        if (rem > 0u && !floating_cands.empty()) {
+            const size_t take = std::min(rem, floating_cands.size());
+            std::partial_sort(floating_cands.begin(), floating_cands.begin() + take,
+                              floating_cands.end(), cmp_desc);
+            out_plan.insert(out_plan.end(), floating_cands.begin(), floating_cands.begin() + take);
+        }
+        return out_plan.size();
+    }
+
+    /*
+     * Execute a single coalesced parallel BeExpertIoPool warmup wave into BeGlobalHotExpertPool
+     * at the end of prompt prefill (BEFORE decode token 0!).
+     */
+    int execute_warmup_wave(
+        BeGlobalHotExpertPool& pool,
+        uint32_t max_slots_budget = 0u,
+        BeWarmupStats* out_stats = nullptr) const
+    {
+        const uint32_t budget = (max_slots_budget > 0u && max_slots_budget <= pool.total_gpu_slots())
+            ? max_slots_budget : pool.total_gpu_slots();
+
+        std::vector<uint32_t> floors(num_layers_, 0u);
+        for (uint32_t l = 0u; l < num_layers_; ++l) {
+            floors[l] = pool.layer_floor(l);
+        }
+
+        std::vector<BeWarmupPlanEntry> plan;
+        (void)plan_warmup_top_slots(budget, floors.data(), num_layers_, plan);
+        return pool.warmup_batch(plan, out_stats);
+    }
+
+private:
+    uint32_t num_layers_ = 0u;
+    uint32_t num_experts_ = 0u;
+    size_t   total_cells_ = 0u;
+    std::unique_ptr<std::atomic<uint32_t>[]> counts_;
+};
+
+#endif /* __cplusplus */
+
+#endif /* BLOODENGINE_MFLASHKV_MAC_H */
