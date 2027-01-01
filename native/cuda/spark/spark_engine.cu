@@ -15601,7 +15601,8 @@ extern "C" int32_t be_engine_prefill_sampled_slot(
     const bool use_df2 = (slot_idx == 0u) && (enable_spec != 0u) && greedy_unconstrained && e->df2.loaded;
     if (slot_idx == 0u && e->df2.loaded) {
         if (use_df2) {
-            if (start_pos > 0u && e->df2_restored_pos == start_pos) {
+            /* kv_len == start_pos: the next part of a prompt this chat is still reading. */
+            if (start_pos > 0u && (e->df2_restored_pos == start_pos || e->df2.kv_len == start_pos)) {
                 e->df2.kv_len = start_pos;
             } else {
                 e->df2.reset_kv();
