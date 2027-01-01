@@ -1816,6 +1816,15 @@ struct Hy41Runtime {
             && grow(d_exl3_yh,   cap_exl3_yh,   need_yh);
     }
 
+    /* Prefill keeps the FP8 copy of its last input by address. Call this whenever a buffer got new values. */
+    static void invalidate_fp8_x(be_engine* e) {
+#ifdef BE_HAS_CUBLASLT
+        e->fp8_pf.invalidate_x_cache();
+#else
+        (void)e;
+#endif
+    }
+
     void hy41_run_linear(
         be_engine* e, const BeMatrix& w, const float* d_x, float* d_y, uint32_t M,
         bool add_bias = true, const BeMatrix* next_prefetch_w = nullptr)
@@ -7398,6 +7407,7 @@ struct Hy41Runtime {
 
             /* ---- 2B. Absorbed Gated Sandwich MLA (SWA-512 or DSA) ---- */
             mark(be_engine::PB_QKV);
+            invalidate_fp8_x(e); /* d_xnorm is new */
             const float* inv_freq = L.is_dsa ? d_inv_freq_dsa : d_inv_freq_swa;
             const bool need_sparse = graph_capturing
                 ? (L.is_dsa && L.has_indexer && graph_use_sparse)
@@ -7823,6 +7833,7 @@ struct Hy41Runtime {
 
             /* ---- 2D. MLP (L0 Dense 13824 or L1..41 512E Top-16 LatentMoE) ---- */
             mark(be_engine::PB_MOE_MLP);
+            invalidate_fp8_x(e); /* d_xnorm is new */
             if (!L.is_moe) {
                 if (L.l0_gu_dw.valid() && L.l0_dn_dw.valid()) {
                     run_dense_dw(e, L.l0_gu_dw, d_xnorm, d_work_a, M);
