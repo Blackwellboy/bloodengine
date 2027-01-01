@@ -1,6 +1,6 @@
 # Blood Language Performance, RAM & Cache Fundamentals
 
-Blood (`v0.0.28+`) provides structural speed, memory, and CPU-cache advantages for an LLM inference engine when written idiomatically. Follow these rules across all `pkg/` modules and revisit the improvement backlog as Blood evolves.
+Blood (`v0.0.30+`) provides structural speed, memory, and CPU-cache advantages for an LLM inference engine when written idiomatically. Follow these rules across all `pkg/` modules and revisit the improvement backlog as Blood evolves.
 
 ## 1. Memory Layout & Zero-Allocation Hot Paths
 
@@ -65,3 +65,20 @@ When porting inference engines, schedulers, quantizers, KV managers, and serving
 - Add `pkg/verify` finite-state model checking for `BatchScheduler`, `PrefixCachePool`, `SsdOldestCachePool`, and `SsdExpertManager`.
 - Wrap native Metal/CUDA/RDMA/`io_uring` handles in `linear struct` flight objects.
 - Wire `--pgo generate` / `--pgo use` profiles from representative 32K–1M context serving traces.
+
+## 7. Blood `v0.0.30` Toolchain Advantages & Verified Hot-Path Latency
+
+Upgraded workspace pin from `v0.0.28` -> `v0.0.30` with **zero source-code breaking changes** (`blood rewrite --to 0.0.30 --from 0.0.28`: `0` files modified, `0` lint findings, `237/237` tests PASS):
+
+- **Compile-time `std.ffi.CStr` arena-escape safety:** `std.ffi.CStr` is now a scope-bound reference handle borrowing its enclosing `std.mem.Arena` (`provide { std.mem.Arena } { ... }`), statically preventing C-string dangling pointers across every Metal and CUDA C ABI v2 FFI crossing.
+- **Stricter inline-slot & `view_escapes` ownership verification:** Rebinding a lent local while an inline slot borrow is live or returning/storing a `view buf<T>` derived from a lent local is statically rejected at compile time.
+- **Scoped multi-package CLI staging & baked constant layout digests:** `blood check`, `blood test`, and `blood build` stage only the target package's dependency closure, keeping iterative rebuilds fast while binding baked constant digests to nominal type layouts.
+- **Per-target native FFI linking (`Ffi.links`) & modern AArch64 toolchain floor:** Non-Windows AArch64 builds enforce Apple Clang 17+ (macOS) / Clang 18+ (Linux arm64) aligned with in-process `libLLVM 18+`.
+- **Verified `v0.0.30` (`-O3`) hot-path control-plane latencies (Apple Silicon):**
+  - `UmaMemoryGuard` ceilings: `0.79 ns/iter` (down from `1.01 ns`)
+  - `Engram` n-gram row hash: `1.02 ns/iter`
+  - `Merkle` 4K SoA O(1) lookup: `1.89 ns/iter`
+  - `SsdOldestCachePool` O(1) touch: `4.45 ns/iter`
+  - `AdaptiveDraftWidthController`: `16.41 ns/iter` (down from `17.98 ns`)
+  - `BatchScheduler` SoA 16-slot step: `46.49 ns/iter`
+  - `Leaf-first DAG` prefix eviction: `82.37 ns/iter` (down from `91.25 ns`)

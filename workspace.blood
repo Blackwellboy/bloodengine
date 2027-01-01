@@ -3,7 +3,7 @@
 ///   2. NVIDIA DGX Spark (GB10 sm_121a/sm_121f UMA + ConnectX-7 RoCEv2 + io_uring)
 ///   3. NVIDIA Blackwell Datacenter & Workstation (DGX Station GB300 / B300 sm_103a/sm_100a + RTX PRO 6000 sm_120a)
 Workspace {
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     members: [
         "pkg/core",
         "pkg/formats",
