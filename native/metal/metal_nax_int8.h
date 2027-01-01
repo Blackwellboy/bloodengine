@@ -2708,7 +2708,7 @@ kernel void be_m_qsa_index_prep(
 }
 
 /* One finished block: mean of its raw keys -> RMSNorm -> rotary at the block's first position. The result sits behind the
- * block's own raw keys (1/comp_ratio of it per token row), so saving, restoring and slot offsets need nothing extra. */
+ * block's own raw keys (1/comp_ratio of it per token row, rounded up to 4 values), so saving, restoring and slot offsets need nothing extra. */
 struct QsaPoolP {
     uint b0; uint n_blks; uint n_kh; uint hd; uint rdim; uint comp_ratio; uint k_stride;
     float eps; uint unit_off; float theta; float scale; float mscale;
