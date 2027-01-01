@@ -43,6 +43,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -228,6 +229,7 @@ struct BeDS41Config {
 
     /* DSpark Sidecar */
     uint32_t dspark_block_size = 5u;
+    uint32_t dspark_noise_token_id = 128799u;
     uint32_t dspark_n_routed_experts = 128u;
     uint32_t dspark_num_experts_per_tok = 3u;
     uint32_t dspark_markov_rank = 256u;
@@ -264,13 +266,23 @@ struct BeDS41Config {
                index_source_for_layer(layer) == int(layer);
     }
 
+    std::vector<float> build_std_inv_freq() const {
+        const uint32_t half_d = qk_rope_head_dim / 2u;
+        std::vector<float> inv(half_d, 0.0f);
+        for (uint32_t i = 0u; i < half_d; ++i) {
+            inv[i] = float(std::pow(rope_theta, -2.0 * double(i) / double(qk_rope_head_dim)));
+        }
+        return inv;
+    }
+
     std::vector<float> build_yarn_inv_freq() const {
         const uint32_t half_d = qk_rope_head_dim / 2u;
         std::vector<float> inv(half_d, 0.0f);
+        const double ytheta = (compress_rope_theta > 1.0) ? compress_rope_theta : rope_theta;
         auto find_correction_dim = [&](double num_rot) -> double {
             return (double(qk_rope_head_dim) *
                     std::log(double(yarn_orig_max_pos) / (num_rot * 2.0 * M_PI))) /
-                   (2.0 * std::log(rope_theta));
+                   (2.0 * std::log(ytheta));
         };
         double low = std::floor(find_correction_dim(yarn_beta_fast));
         double high = std::ceil(find_correction_dim(yarn_beta_slow));
@@ -278,7 +290,7 @@ struct BeDS41Config {
         high = std::min(high, double(half_d - 1u));
         if (low == high) high += 0.001;
         for (uint32_t i = 0u; i < half_d; ++i) {
-            double base_inv = std::pow(rope_theta, -2.0 * double(i) / double(qk_rope_head_dim));
+            double base_inv = std::pow(ytheta, -2.0 * double(i) / double(qk_rope_head_dim));
             double extra_inv = base_inv / yarn_factor;
             double linear = (double(i) - low) / (high - low);
             double ramp = std::clamp(linear, 0.0, 1.0);
@@ -1493,6 +1505,7 @@ kernel void be_ds41_jangtq2_moe_pair_swiglu_m8(
             DS_J_EMIT8(3u, ag.w, au.w, ri3);
             #undef DS_J_EMIT8
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -1623,6 +1636,7 @@ kernel void be_ds41_jangtq2_moe_down_combine_m1(
             DS_J_DN(3u, acc.w, ri3, total.w);
             #undef DS_J_DN
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (lane == 0u) {
         if (n0 + 0u < p.N) out[n0 + 0u] = total.x;
@@ -1762,6 +1776,7 @@ kernel void be_ds41_jangtq2_moe_down_combine_m8(
             DS_J_DN8(3u, acc.w, ri3, total.w);
             #undef DS_J_DN8
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (lane == 0u) {
         ulong base = ulong(m) * p.N;
@@ -3721,6 +3736,388 @@ kernel void be_ds41_dspark_proxy_rescore(
         prev = valid ? chosen : p.anchor;
     }
 }
+
+/* ============================================================================
+ * 3l. Wave 21A Glue Kernels for Full 40-Layer DS4.1 Forward Pass (ALL GOLD, 0 BC)
+ * ============================================================================ */
+
+kernel void be_ds41_init_h4_f32(
+    const device float *emb_f32 [[buffer(0)]],
+    device bfloat *h4_bf16 [[buffer(1)]],
+    device float *pre_init [[buffer(2)]],
+    constant uint2 &md [[buffer(3)]], /* (M, D) */
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint d = gid.x, m = gid.y;
+    if (d >= md.y || m >= md.x) return;
+    bfloat v = bfloat(emb_f32[ulong(m) * md.y + d]);
+    ulong base = ulong(m) * 4ul * md.y + d;
+    h4_bf16[base + 0ul * md.y] = v;
+    h4_bf16[base + 1ul * md.y] = v;
+    h4_bf16[base + 2ul * md.y] = v;
+    h4_bf16[base + 3ul * md.y] = v;
+    if (d < 4u) pre_init[ulong(m) * 4ul + d] = 0.25f;
+}
+
+kernel void be_ds41_f32_to_bf16(
+    const device float *src [[buffer(0)]],
+    device bfloat *dst [[buffer(1)]],
+    constant uint &n [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid < n) dst[gid] = bfloat(src[gid]);
+}
+
+kernel void be_ds41_bf16_to_f32(
+    const device bfloat *src [[buffer(0)]],
+    device float *dst [[buffer(1)]],
+    constant uint &n [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid < n) dst[gid] = float(src[gid]);
+}
+
+struct Ds41RmsP { uint rows; uint dim; float eps; uint out_f32; };
+
+kernel void be_ds41_rmsnorm_bf16(
+    const device bfloat *x [[buffer(0)]],
+    const device bfloat *w [[buffer(1)]],
+    device bfloat *out_bf16 [[buffer(2)]],
+    device float *out_f32 [[buffer(3)]],
+    constant Ds41RmsP &p [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    if (row >= p.rows) return;
+    threadgroup float sm[8];
+    const device bfloat *xr = x + ulong(row) * p.dim;
+    float sq = 0.0f;
+    for (uint i = tid; i < p.dim; i += 256u) { float v = float(xr[i]); sq = fma(v, v, sq); }
+    sq = simd_sum(sq);
+    if (lane == 0u) sm[sg] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sm[lane] : 0.0f);
+        if (lane == 0u) sm[0] = metal::precise::rsqrt(tot / float(p.dim) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = sm[0];
+    device bfloat *ob = out_bf16 + ulong(row) * p.dim;
+    device float *of = out_f32 + ulong(row) * p.dim;
+    for (uint i = tid; i < p.dim; i += 256u) {
+        bfloat nb = bfloat(float(xr[i]) * inv);
+        bfloat y = bfloat(float(w[i]) * float(nb));
+        ob[i] = y;
+        if (p.out_f32 != 0u) of[i] = float(y);
+    }
+}
+
+struct Ds41RopeTailP { uint rows; uint heads; uint dim; uint rotary; uint start_pos; uint inverse; uint pad0; uint pad1; };
+
+kernel void be_ds41_rope_tail64_bf16(
+    device bfloat *x [[buffer(0)]],
+    const device float *inv_freq [[buffer(1)]],
+    constant Ds41RopeTailP &p [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    uint pair = gid.x, h = gid.y, m = gid.z;
+    if (pair >= (p.rotary >> 1u) || h >= p.heads || m >= p.rows) return;
+    uint col = (p.dim - p.rotary) + pair * 2u;
+    ulong idx = (ulong(m) * p.heads + h) * p.dim + col;
+    float a = float(x[idx]), b = float(x[idx + 1ul]);
+    float ang = float(p.start_pos + m) * inv_freq[pair];
+    float cs = metal::precise::cos(ang);
+    float sn = (p.inverse != 0u) ? (-metal::precise::sin(ang)) : metal::precise::sin(ang);
+    x[idx]       = bfloat(a * cs - b * sn);
+    x[idx + 1ul] = bfloat(a * sn + b * cs);
+}
+
+kernel void be_ds41_hc_post_expand_only(
+    const device bfloat *x_in [[buffer(0)]],
+    const device bfloat *branch [[buffer(1)]],
+    const device float *post [[buffer(2)]],
+    const device float *comb [[buffer(3)]],
+    device bfloat *x_out [[buffer(4)]],
+    constant uint2 &md [[buffer(5)]], /* (M, D) */
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint d = gid.x, m = gid.y;
+    if (d >= md.y || m >= md.x) return;
+    float bv = float(branch[ulong(m) * md.y + d]);
+    float x0 = float(x_in[(ulong(m) * 4ul + 0ul) * md.y + d]);
+    float x1 = float(x_in[(ulong(m) * 4ul + 1ul) * md.y + d]);
+    float x2 = float(x_in[(ulong(m) * 4ul + 2ul) * md.y + d]);
+    float x3 = float(x_in[(ulong(m) * 4ul + 3ul) * md.y + d]);
+    const device float *cm = comb + ulong(m) * 16ul;
+    const device float *pm = post + ulong(m) * 4ul;
+    #pragma clang loop unroll(full)
+    for (uint h = 0u; h < 4u; ++h) {
+        float a = fma(cm[0u * 4u + h], x0, fma(cm[1u * 4u + h], x1, fma(cm[2u * 4u + h], x2, cm[3u * 4u + h] * x3)));
+        x_out[(ulong(m) * 4ul + h) * md.y + d] = bfloat(fma(pm[h], bv, a));
+    }
+}
+
+kernel void be_ds41_hc_final_collapse_norm(
+    const device bfloat *h4 [[buffer(0)]],
+    const device float *pre [[buffer(1)]],
+    const device bfloat *norm_w [[buffer(2)]],
+    device float *out_f32 [[buffer(3)]],
+    device bfloat *out_bf16 [[buffer(4)]],
+    constant Ds41RmsP &p [[buffer(5)]],
+    uint row [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    if (row >= p.rows) return;
+    threadgroup float sm[8];
+    const device float *pr = pre + ulong(row) * 4ul;
+    float p0 = pr[0], p1 = pr[1], p2 = pr[2], p3 = pr[3];
+    ulong hb = ulong(row) * 4ul * p.dim;
+    float sq = 0.0f;
+    for (uint i = tid; i < p.dim; i += 256u) {
+        float c = float(h4[hb + 0ul * p.dim + i]) * p0 + float(h4[hb + 1ul * p.dim + i]) * p1
+                + float(h4[hb + 2ul * p.dim + i]) * p2 + float(h4[hb + 3ul * p.dim + i]) * p3;
+        float cb = float(bfloat(c));
+        sq = fma(cb, cb, sq);
+    }
+    sq = simd_sum(sq);
+    if (lane == 0u) sm[sg] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sm[lane] : 0.0f);
+        if (lane == 0u) sm[0] = metal::precise::rsqrt(tot / float(p.dim) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = sm[0];
+    for (uint i = tid; i < p.dim; i += 256u) {
+        float c = float(h4[hb + 0ul * p.dim + i]) * p0 + float(h4[hb + 1ul * p.dim + i]) * p1
+                + float(h4[hb + 2ul * p.dim + i]) * p2 + float(h4[hb + 3ul * p.dim + i]) * p3;
+        bfloat nb = bfloat(float(bfloat(c)) * inv);
+        bfloat y = bfloat(float(norm_w[i]) * float(nb));
+        out_f32[ulong(row) * p.dim + i] = float(y);
+        if (p.out_f32 != 0u) out_bf16[ulong(row) * p.dim + i] = y;
+    }
+}
+
+/* Ratio-2 / Ratio-1 KV Compressor + comp_norm + idx_wk + idx_k_norm + YaRN RoPE (TG = 2,592 B, GOLD!) */
+struct Ds41CompFinP {
+    uint ratio; uint comp_start; uint has_carry; uint n_out;
+    uint do_ik; float rms_eps; uint pad0; uint pad1;
+};
+
+kernel void be_ds41_kv_compress_finalize(
+    const device bfloat *ckv_in [[buffer(0)]],
+    const device bfloat *cgate_in [[buffer(1)]],
+    const device float *carry_ckv [[buffer(2)]],
+    const device float *carry_cgate [[buffer(3)]],
+    const device bfloat *comp_norm [[buffer(4)]],
+    const device bfloat *idx_wk [[buffer(5)]],
+    const device bfloat *idx_k_norm [[buffer(6)]],
+    const device float *yarn_inv [[buffer(7)]],
+    device bfloat *kv_pool_bf16 [[buffer(8)]],
+    device bfloat *ik_pool_bf16 [[buffer(9)]],
+    constant Ds41CompFinP &p [[buffer(10)]],
+    uint o [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    if (o >= p.n_out) return;
+    threadgroup float s_kv[512]; /* 2,048 B */
+    threadgroup float s_ik[128]; /*   512 B */
+    threadgroup float s_w[8];    /*    32 B -> 2,592 B (GOLD!) */
+
+    float sq = 0.0f;
+    for (uint d = tid; d < 512u; d += 256u) {
+        float pooled = 0.0f;
+        if (p.ratio == 2u) {
+            float ka, sa, kb, sb;
+            if (p.has_carry != 0u && o == 0u) {
+                ka = float(bfloat(carry_ckv[d])); sa = float(bfloat(carry_cgate[d]));
+                kb = float(ckv_in[d]); sb = float(cgate_in[d]);
+            } else {
+                uint ma = (p.has_carry != 0u) ? (2u * o - 1u) : (2u * o);
+                uint mb = ma + 1u;
+                ka = float(ckv_in[ulong(ma) * 512ul + d]); sa = float(cgate_in[ulong(ma) * 512ul + d]);
+                kb = float(ckv_in[ulong(mb) * 512ul + d]); sb = float(cgate_in[ulong(mb) * 512ul + d]);
+            }
+            float mx = max(sa, sb);
+            float ea = metal::precise::exp(sa - mx), eb = metal::precise::exp(sb - mx);
+            pooled = float(bfloat((ka * ea + kb * eb) / (ea + eb)));
+        } else {
+            pooled = float(ckv_in[ulong(o) * 512ul + d]);
+        }
+        s_kv[d] = pooled;
+        sq = fma(pooled, pooled, sq);
+    }
+    sq = simd_sum(sq);
+    if (lane == 0u) s_w[sg] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? s_w[lane] : 0.0f);
+        if (lane == 0u) s_w[0] = metal::precise::rsqrt(tot / 512.0f + p.rms_eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_kv = s_w[0];
+    for (uint d = tid; d < 512u; d += 256u) {
+        s_kv[d] = float(bfloat(s_kv[d] * inv_kv * float(comp_norm[d])));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (p.do_ik != 0u) {
+        for (uint h = sg; h < 128u; h += 8u) {
+            const device bfloat *wr = idx_wk + ulong(h) * 512ul;
+            float acc = 0.0f;
+            for (uint d = lane; d < 512u; d += 32u) acc = fma(s_kv[d], float(wr[d]), acc);
+            acc = simd_sum(acc);
+            if (lane == 0u) s_ik[h] = float(bfloat(acc));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sq_ik = (tid < 128u) ? (s_ik[tid] * s_ik[tid]) : 0.0f;
+        sq_ik = simd_sum(sq_ik);
+        if (lane == 0u) s_w[sg] = sq_ik;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float tot = simd_sum((lane < 4u) ? s_w[lane] : 0.0f);
+            if (lane == 0u) s_w[0] = metal::precise::rsqrt(tot / 128.0f + p.rms_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 128u) s_ik[tid] = float(bfloat(s_ik[tid] * s_w[0] * float(idx_k_norm[tid])));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid < 32u) {
+        float rope_pos = float((p.comp_start + o) * p.ratio);
+        float ang = rope_pos * yarn_inv[tid];
+        float cs = metal::precise::cos(ang), sn = metal::precise::sin(ang);
+        uint jk = 448u + tid * 2u;
+        float a = s_kv[jk], b = s_kv[jk + 1u];
+        s_kv[jk] = a * cs - b * sn; s_kv[jk + 1u] = a * sn + b * cs;
+        if (p.do_ik != 0u) {
+            uint ji = 64u + tid * 2u;
+            float ia = s_ik[ji], ib = s_ik[ji + 1u];
+            s_ik[ji] = ia * cs - ib * sn; s_ik[ji + 1u] = ia * sn + ib * cs;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    ulong dst_o = ulong(p.comp_start + o);
+    for (uint d = tid; d < 512u; d += 256u) kv_pool_bf16[dst_o * 512ul + d] = bfloat(s_kv[d]);
+    if (p.do_ik != 0u && tid < 128u) ik_pool_bf16[dst_o * 128ul + tid] = bfloat(s_ik[tid]);
+}
+
+kernel void be_ds41_swiglu_clamp10_f32(
+    const device float *g [[buffer(0)]],
+    const device float *u [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    constant float &lim [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid < n) out[gid] = ds41_clamped_swiglu(g[gid], u[gid], lim);
+}
+
+kernel void be_ds41_add_f32_to_bf16(
+    const device float *a [[buffer(0)]],
+    const device float *b [[buffer(1)]],
+    device bfloat *out [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid < n) out[gid] = bfloat(a[gid] + b[gid]);
+}
+
+/* MXFP8 Grouped wo_a (o_groups=8, o_lora=1024, group_in=4096, 0 B TG, GOLD!) */
+kernel void be_ds41_mxfp8_o_group_proj(
+    const device bfloat *x [[buffer(0)]],
+    const device uint8_t *wo_a_w [[buffer(1)]],
+    const device uint8_t *wo_a_s [[buffer(2)]],
+    device float *out_f32 [[buffer(3)]],
+    constant Ds41OGroupP &p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint r_out = tgid.x * 4u + uint(sg);
+    uint grp = tgid.y;
+    uint row = tgid.z;
+    if (row >= p.rows || grp >= p.o_groups || r_out >= p.o_lora_rank) return;
+    const device bfloat *xr = x + (ulong(row) * p.o_groups + grp) * p.group_in;
+    ulong w_row = ulong(grp) * p.o_lora_rank + r_out;
+    const device uint8_t *wr = wo_a_w + w_row * p.group_in;
+    const device uint8_t *sr = wo_a_s + w_row * (p.group_in >> 5u);
+    float acc = 0.0f;
+    uint n_blk32 = p.group_in >> 5u;
+    for (uint b = uint(lane); b < n_blk32; b += 32u) {
+        float sc = ds41_ue8m0(sr[b]);
+        uint base = b << 5u;
+        float ba = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 32u; j += 4u) {
+            uint col = base + j;
+            ba = fma(float(xr[col + 0u]), ds41_fp8_e4m3(wr[col + 0u]),
+                 fma(float(xr[col + 1u]), ds41_fp8_e4m3(wr[col + 1u]),
+                 fma(float(xr[col + 2u]), ds41_fp8_e4m3(wr[col + 2u]),
+                 fma(float(xr[col + 3u]), ds41_fp8_e4m3(wr[col + 3u]), ba))));
+        }
+        acc = fma(ba, sc, acc);
+    }
+    float s = simd_sum(acc);
+    if (lane == 0u) out_f32[(ulong(row) * p.o_groups + grp) * p.o_lora_rank + r_out] = s;
+}
+
+/* Capture 4-stream mean tap into 128-slot circular ring for DSpark (0 B TG, GOLD!) */
+kernel void be_ds41_capture_mean_tap(
+    const device bfloat *h4 [[buffer(0)]],
+    device bfloat *taps_ring [[buffer(1)]], /* [128, 3, D] */
+    constant uint4 &p [[buffer(2)]],        /* (M, D, start_pos, tap_idx) */
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint d = gid.x, m = gid.y;
+    if (d >= p.y || m >= p.x) return;
+    ulong hb = ulong(m) * 4ul * p.y + d;
+    float mean = 0.25f * (float(h4[hb + 0ul * p.y]) + float(h4[hb + 1ul * p.y])
+                        + float(h4[hb + 2ul * p.y]) + float(h4[hb + 3ul * p.y]));
+    uint slot = (p.z + m) & 127u;
+    taps_ring[(ulong(slot) * 3ul + p.w) * p.y + d] = bfloat(mean);
+}
+
+/* Grouped MoE Prefill Helpers: gather sorted routes + scatter weighted down (0 B TG, GOLD!) */
+kernel void be_ds41_moe_prefill_scatter_add(
+    const device float *sorted_dn [[buffer(0)]], /* [routes, D] */
+    const device int *sorted_route [[buffer(1)]],/* [routes] -> original m*topk+slot */
+    const device float *route_w [[buffer(2)]],   /* [routes] */
+    const device float *shared_f32 [[buffer(3)]],/* [M, D] */
+    device bfloat *out_bf16 [[buffer(4)]],       /* [M, D] */
+    constant uint4 &p [[buffer(5)]],             /* (M, D, topk, has_shared) */
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint d = gid.x, m = gid.y;
+    if (d >= p.y || m >= p.x) return;
+    /* inverse map stored in sorted_route[m * topk + slot] = sorted_pos */
+    float acc = (p.w != 0u) ? shared_f32[ulong(m) * p.y + d] : 0.0f;
+    for (uint s = 0u; s < p.z; ++s) {
+        uint r = m * p.z + s;
+        int sp = sorted_route[r];
+        if (sp >= 0) acc = fma(route_w[r], sorted_dn[ulong(sp) * p.y + d], acc);
+    }
+    out_bf16[ulong(m) * p.y + d] = bfloat(acc);
+}
+
+kernel void be_ds41_moe_prefill_gather_bf16(
+    const device bfloat *x_in [[buffer(0)]],
+    const device int *sorted_tok [[buffer(1)]], /* [routes] -> token m */
+    device bfloat *x_sorted [[buffer(2)]],      /* [routes, K] */
+    constant uint2 &rk [[buffer(3)]],           /* (routes, K) */
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint k = gid.x, r = gid.y;
+    if (k >= rk.y || r >= rk.x) return;
+    x_sorted[ulong(r) * rk.y + k] = x_in[ulong(sorted_tok[r]) * rk.y + k];
+}
 )MSL";
 
 /* ============================================================================
@@ -5302,12 +5699,18 @@ public:
         while (total < aligned_len) {
             ssize_t r = ::pread(fd, static_cast<uint8_t *>(slab) + total,
                                 aligned_len - total, off_t(aligned_off + total));
-            if (r <= 0) {
-                if (r < 0 && errno == EINTR) continue;
+            if (r == 0) break; /* EOF before 512B tail padding */
+            if (r < 0) {
+                if (errno == EINTR) continue;
                 std::free(slab);
                 return false;
             }
             total += size_t(r);
+        }
+        const size_t need = size_t(offset - aligned_off) + len;
+        if (total < need) {
+            std::free(slab);
+            return false;
         }
         std::memcpy(dst, static_cast<const uint8_t *>(slab) + size_t(offset - aligned_off), len);
         std::free(slab);
@@ -5475,6 +5878,164 @@ public:
             }
         }
         return true;
+    }
+
+    /* Multi-file `engram/` directory loader (reads exact `engram_aux.safetensors` + per-layer shards!) */
+    bool init_from_dir(const std::string &engram_dir,
+                       const std::vector<uint32_t> &layer_ids,
+                       uint32_t n_heads,
+                       uint32_t head_dim,
+                       BeDS41EngramMode mode,
+                       uint64_t ram_tier_budget_bytes = 0) {
+        shutdown();
+        mode_ = mode;
+        n_heads_ = n_heads;
+        head_dim_ = head_dim;
+
+        /* 1. Read exact engram_aux.safetensors */
+        std::string aux_path = engram_dir + "/engram_aux.safetensors";
+        BeDS41SafeTensorsIndex aux_st;
+        if (!aux_st.open(aux_path)) return false;
+        int aux_fd = ::open(aux_path.c_str(), O_RDONLY);
+        if (aux_fd < 0) return false;
+        auto read_aux_i64 = [&](const char *name, std::vector<int64_t> &out) -> bool {
+            const BeDS41TensorInfo *ti = aux_st.find(name);
+            if (!ti || ti->byte_length == 0) return false;
+            if (ti->dtype == "I64") {
+                out.resize(size_t(ti->byte_length / 8u));
+                return pread_sector_aligned_512(aux_fd, ti->file_offset, size_t(ti->byte_length),
+                                                reinterpret_cast<uint8_t *>(out.data()));
+            }
+            if (ti->dtype == "I32") {
+                std::vector<int32_t> tmp(size_t(ti->byte_length / 4u));
+                if (!pread_sector_aligned_512(aux_fd, ti->file_offset, size_t(ti->byte_length),
+                                              reinterpret_cast<uint8_t *>(tmp.data()))) return false;
+                out.resize(tmp.size());
+                for (size_t i = 0; i < tmp.size(); ++i) out[i] = int64_t(tmp[i]);
+                return true;
+            }
+            return false;
+        };
+        std::vector<int64_t> aux_mult, aux_primes, aux_offsets, aux_pad;
+        bool ok_aux = read_aux_i64("token_map", token_map_) &&
+                      read_aux_i64("multipliers", aux_mult) &&
+                      read_aux_i64("primes", aux_primes) &&
+                      read_aux_i64("offsets", aux_offsets);
+        if (read_aux_i64("pad_id", aux_pad) && !aux_pad.empty()) pad_id_ = aux_pad[0];
+        else pad_id_ = (2u < token_map_.size()) ? token_map_[2u] : 2LL;
+        ::close(aux_fd);
+        if (!ok_aux || token_map_.empty()) return false;
+
+        /* 2. Scan engram directory safetensors for layers.{lid}.engram.embed.{weight,scale} */
+        std::vector<std::string> st_files;
+        DIR *dir = ::opendir(engram_dir.c_str());
+        if (!dir) return false;
+        while (struct dirent *ent = ::readdir(dir)) {
+            std::string fn = ent->d_name;
+            if (fn.size() > 12u && fn.substr(fn.size() - 12u) == ".safetensors" && fn != "engram_aux.safetensors") {
+                st_files.push_back(engram_dir + "/" + fn);
+            }
+        }
+        ::closedir(dir);
+        std::sort(st_files.begin(), st_files.end());
+
+        std::vector<BeDS41SafeTensorsIndex> shard_idxs(st_files.size());
+        for (size_t i = 0; i < st_files.size(); ++i) shard_idxs[i].open(st_files[i]);
+
+        uint64_t per_layer_budget = (!layer_ids.empty()) ? (ram_tier_budget_bytes / layer_ids.size()) : 0;
+        const size_t nh3 = size_t(3u * n_heads);
+        for (size_t li = 0; li < layer_ids.size(); ++li) {
+            uint32_t layer = layer_ids[li];
+            std::string wname = "layers." + std::to_string(layer) + ".engram.embed.weight";
+            std::string sname = "layers." + std::to_string(layer) + ".engram.embed.scale";
+            const BeDS41TensorInfo *wt = nullptr;
+            const BeDS41TensorInfo *sct = nullptr;
+            std::string wfile;
+            for (size_t fi = 0; fi < shard_idxs.size(); ++fi) {
+                if (const BeDS41TensorInfo *t = shard_idxs[fi].find(wname)) {
+                    wt = t;
+                    sct = shard_idxs[fi].find(sname);
+                    wfile = st_files[fi];
+                    break;
+                }
+            }
+            if (!wt || wt->shape.size() != 2) return false;
+
+            LayerTable tbl;
+            tbl.layer_id = layer;
+            tbl.num_rows = wt->shape[0];
+            tbl.head_dim = head_dim;
+            tbl.weight_off = wt->file_offset;
+            if (wt->dtype == "BF16") {
+                tbl.codec = BeDS41EngramTableCodec::BF16;
+                tbl.weight_row_bytes = head_dim * 2u;
+                tbl.scale_row_bytes = 0u;
+            } else if (wt->dtype == "U8" && sct) {
+                tbl.codec = BeDS41EngramTableCodec::MXFP4;
+                tbl.weight_row_bytes = head_dim / 2u;
+                tbl.scale_off = sct->file_offset;
+                tbl.scale_row_bytes = head_dim / 32u;
+            } else if (sct) {
+                tbl.codec = BeDS41EngramTableCodec::MXFP8;
+                tbl.weight_row_bytes = head_dim;
+                tbl.scale_off = sct->file_offset;
+                tbl.scale_row_bytes = head_dim / 32u;
+            } else {
+                return false;
+            }
+            if (aux_mult.size() >= (li + 1u) * 4u) {
+                for (size_t k = 0; k < 4u; ++k) tbl.multipliers[k] = aux_mult[li * 4u + k];
+            }
+            if (aux_primes.size() >= (li + 1u) * nh3 && aux_offsets.size() >= (li + 1u) * nh3) {
+                tbl.primes.assign(aux_primes.begin() + li * nh3, aux_primes.begin() + (li + 1u) * nh3);
+                tbl.offsets.assign(aux_offsets.begin() + li * nh3, aux_offsets.begin() + (li + 1u) * nh3);
+            } else {
+                return false;
+            }
+
+            int fd = ::open(wfile.c_str(), O_RDONLY);
+            if (fd < 0) return false;
+            if (mode_ == BeDS41EngramMode::SSD_NOCACHE) {
+                ::fcntl(fd, F_NOCACHE, 1);
+                tbl.fd = fd;
+                tbl.cached_rows = 0;
+            } else if (mode_ == BeDS41EngramMode::RAM_TIER) {
+                ::fcntl(fd, F_NOCACHE, 1);
+                tbl.fd = fd;
+                uint64_t row_total = uint64_t(tbl.weight_row_bytes) + uint64_t(tbl.scale_row_bytes);
+                uint64_t max_rows = (row_total > 0) ? std::min<uint64_t>(tbl.num_rows, per_layer_budget / row_total) : 0;
+                tbl.cached_rows = max_rows;
+                if (max_rows > 0) {
+                    tbl.weight_ram.resize(size_t(max_rows) * tbl.weight_row_bytes);
+                    if (!pread_sector_aligned_512(fd, tbl.weight_off, tbl.weight_ram.size(), tbl.weight_ram.data())) { ::close(fd); return false; }
+                    if (tbl.scale_row_bytes > 0u) {
+                        tbl.scale_ram.resize(size_t(max_rows) * tbl.scale_row_bytes);
+                        if (!pread_sector_aligned_512(fd, tbl.scale_off, tbl.scale_ram.size(), tbl.scale_ram.data())) { ::close(fd); return false; }
+                    }
+                }
+            } else {
+                tbl.cached_rows = tbl.num_rows;
+                tbl.weight_ram.resize(size_t(tbl.num_rows) * tbl.weight_row_bytes);
+                if (!pread_sector_aligned_512(fd, tbl.weight_off, tbl.weight_ram.size(), tbl.weight_ram.data())) { ::close(fd); return false; }
+                if (tbl.scale_row_bytes > 0u) {
+                    tbl.scale_ram.resize(size_t(tbl.num_rows) * tbl.scale_row_bytes);
+                    if (!pread_sector_aligned_512(fd, tbl.scale_off, tbl.scale_ram.size(), tbl.scale_ram.data())) { ::close(fd); return false; }
+                }
+                ::close(fd);
+                tbl.fd = -1;
+            }
+            layer_order_.push_back(layer);
+            tables_[layer] = std::move(tbl);
+        }
+
+        if (mode_ == BeDS41EngramMode::SSD_NOCACHE || mode_ == BeDS41EngramMode::RAM_TIER) {
+            stop_workers_ = false;
+            workers_.reserve(kNumWorkers);
+            for (size_t w = 0; w < kNumWorkers; ++w) {
+                workers_.emplace_back([this]() { worker_loop(); });
+            }
+        }
+        return !tables_.empty();
     }
 
     void shutdown() {
@@ -5876,6 +6437,20 @@ struct BeMetalDS41 {
     id<MTLComputePipelineState> p_dspark_markov_bf16 = nil;
     id<MTLComputePipelineState> p_dspark_proxy2 = nil;
     id<MTLComputePipelineState> p_dspark_rescore = nil;
+    id<MTLComputePipelineState> p_init_h4_f32 = nil;
+    id<MTLComputePipelineState> p_f32_to_bf16 = nil;
+    id<MTLComputePipelineState> p_bf16_to_f32 = nil;
+    id<MTLComputePipelineState> p_rmsnorm_bf16 = nil;
+    id<MTLComputePipelineState> p_rope_tail64 = nil;
+    id<MTLComputePipelineState> p_hc_post_expand = nil;
+    id<MTLComputePipelineState> p_hc_final_col = nil;
+    id<MTLComputePipelineState> p_kv_comp_fin = nil;
+    id<MTLComputePipelineState> p_swiglu_clamp10 = nil;
+    id<MTLComputePipelineState> p_add_f32_bf16 = nil;
+    id<MTLComputePipelineState> p_mxfp8_o_grp = nil;
+    id<MTLComputePipelineState> p_capture_tap = nil;
+    id<MTLComputePipelineState> p_moe_pf_scatter = nil;
+    id<MTLComputePipelineState> p_moe_pf_gather = nil;
 
     /* Metal 4.0 NAX pipelines (Apple10 M5) */
     id<MTLComputePipelineState> p_nax_jang_b2 = nil;
@@ -5920,7 +6495,7 @@ struct BeMetalDS41 {
         id<MTLLibrary> lib3 = nil;
         if constexpr (!std::is_void_v<AotCacheT>) {
             if (aot_cache) {
-                lib3 = aot_cache->load_library("deepseek_v41_m3", kMetalDS41M3MSL, false, false, true, nullptr, &err);
+                lib3 = aot_cache->load_library("deepseek_v41", kMetalDS41M3MSL, false, false, true, nullptr, &err);
             }
         }
         if (!lib3) {
@@ -5956,37 +6531,51 @@ struct BeMetalDS41 {
             return ps;
         };
 
-        p_jang_rot       = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_jangtq2_rot_h128", false);
-        p_m3_jang_moe    = mk_pso(lib3, "deepseek_v41_m3", "be_m3_ds41_jangtq2_moe_h8x8", false);
-        p_jang_pair_m1   = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_jangtq2_moe_pair_swiglu_m1", false);
-        p_jang_pair_m8   = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_jangtq2_moe_pair_swiglu_m8", false);
-        p_jang_down_m1   = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_jangtq2_moe_down_combine_m1", false);
-        p_jang_down_m8   = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_jangtq2_moe_down_combine_m8", false);
+        p_jang_rot       = mk_pso(lib3, "deepseek_v41", "be_ds41_jangtq2_rot_h128", false);
+        p_m3_jang_moe    = mk_pso(lib3, "deepseek_v41", "be_m3_ds41_jangtq2_moe_h8x8", false);
+        p_jang_pair_m1   = mk_pso(lib3, "deepseek_v41", "be_ds41_jangtq2_moe_pair_swiglu_m1", false);
+        p_jang_pair_m8   = mk_pso(lib3, "deepseek_v41", "be_ds41_jangtq2_moe_pair_swiglu_m8", false);
+        p_jang_down_m1   = mk_pso(lib3, "deepseek_v41", "be_ds41_jangtq2_moe_down_combine_m1", false);
+        p_jang_down_m8   = mk_pso(lib3, "deepseek_v41", "be_ds41_jangtq2_moe_down_combine_m8", false);
 
-        p_m3_fp4_moe     = mk_pso(lib3, "deepseek_v41_m3", "be_m3_ds41_fp4_moe_h8x8", false);
-        p_fp4_pair_m1    = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_fp4_moe_pair_swiglu_m1", false);
-        p_fp4_pair_m8    = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_fp4_moe_pair_swiglu_m8", false);
-        p_fp4_down_m1    = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_fp4_moe_down_combine_m1", false);
-        p_fp4_down_m8    = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_fp4_moe_down_combine_m8", false);
+        p_m3_fp4_moe     = mk_pso(lib3, "deepseek_v41", "be_m3_ds41_fp4_moe_h8x8", false);
+        p_fp4_pair_m1    = mk_pso(lib3, "deepseek_v41", "be_ds41_fp4_moe_pair_swiglu_m1", false);
+        p_fp4_pair_m8    = mk_pso(lib3, "deepseek_v41", "be_ds41_fp4_moe_pair_swiglu_m8", false);
+        p_fp4_down_m1    = mk_pso(lib3, "deepseek_v41", "be_ds41_fp4_moe_down_combine_m1", false);
+        p_fp4_down_m8    = mk_pso(lib3, "deepseek_v41", "be_ds41_fp4_moe_down_combine_m8", false);
 
-        p_router         = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_router_sqrtsoftplus_noaux_tc", false);
-        p_hc_up_mix      = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_hc_up_mix", false);
-        p_hc_down_sinkhorn = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_hc_down_sinkhorn", false);
-        p_compress_kv_r2 = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_compress_kv_r2", false);
-        p_dsa_cand_scores = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_dsa_candidate_scores", false);
-        p_dsa_cand_mask  = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_dsa_candidate_mask", false);
-        p_dsa_topk_512   = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_dsa_topk_512", false);
-        p_dsa_select_merge = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_dsa_select_merge", false);
-        p_m3_dsa_index   = mk_pso(lib3, "deepseek_v41_m3", "be_m3_ds41_dsa_index_h8x8", false);
-        p_attend_split_dec = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_attend_split_decode", false);
-        p_attend_split_mrg = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_attend_split_merge", false);
-        p_m3_attend      = mk_pso(lib3, "deepseek_v41_m3", "be_m3_ds41_attend_h8x8", false);
-        p_o_group_proj   = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_o_group_proj", false);
-        p_engram_gate    = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_engram_gate", false);
-        p_engram_gather_dequant = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_engram_gather_dequant", false);
-        p_dspark_markov_bf16 = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_dspark_markov_bf16", false);
-        p_dspark_proxy2  = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_dspark_proxy2_logits", false);
-        p_dspark_rescore = mk_pso(lib3, "deepseek_v41_m3", "be_ds41_dspark_proxy_rescore", false);
+        p_router         = mk_pso(lib3, "deepseek_v41", "be_ds41_router_sqrtsoftplus_noaux_tc", false);
+        p_hc_up_mix      = mk_pso(lib3, "deepseek_v41", "be_ds41_hc_up_mix", false);
+        p_hc_down_sinkhorn = mk_pso(lib3, "deepseek_v41", "be_ds41_hc_down_sinkhorn", false);
+        p_compress_kv_r2 = mk_pso(lib3, "deepseek_v41", "be_ds41_compress_kv_r2", false);
+        p_dsa_cand_scores = mk_pso(lib3, "deepseek_v41", "be_ds41_dsa_candidate_scores", false);
+        p_dsa_cand_mask  = mk_pso(lib3, "deepseek_v41", "be_ds41_dsa_candidate_mask", false);
+        p_dsa_topk_512   = mk_pso(lib3, "deepseek_v41", "be_ds41_dsa_topk_512", false);
+        p_dsa_select_merge = mk_pso(lib3, "deepseek_v41", "be_ds41_dsa_select_merge", false);
+        p_m3_dsa_index   = mk_pso(lib3, "deepseek_v41", "be_m3_ds41_dsa_index_h8x8", false);
+        p_attend_split_dec = mk_pso(lib3, "deepseek_v41", "be_ds41_attend_split_decode", false);
+        p_attend_split_mrg = mk_pso(lib3, "deepseek_v41", "be_ds41_attend_split_merge", false);
+        p_m3_attend      = mk_pso(lib3, "deepseek_v41", "be_m3_ds41_attend_h8x8", false);
+        p_o_group_proj   = mk_pso(lib3, "deepseek_v41", "be_ds41_o_group_proj", false);
+        p_engram_gate    = mk_pso(lib3, "deepseek_v41", "be_ds41_engram_gate", false);
+        p_engram_gather_dequant = mk_pso(lib3, "deepseek_v41", "be_ds41_engram_gather_dequant", false);
+        p_dspark_markov_bf16 = mk_pso(lib3, "deepseek_v41", "be_ds41_dspark_markov_bf16", false);
+        p_dspark_proxy2  = mk_pso(lib3, "deepseek_v41", "be_ds41_dspark_proxy2_logits", false);
+        p_dspark_rescore = mk_pso(lib3, "deepseek_v41", "be_ds41_dspark_proxy_rescore", false);
+        p_init_h4_f32    = mk_pso(lib3, "deepseek_v41", "be_ds41_init_h4_f32", false);
+        p_f32_to_bf16    = mk_pso(lib3, "deepseek_v41", "be_ds41_f32_to_bf16", false);
+        p_bf16_to_f32    = mk_pso(lib3, "deepseek_v41", "be_ds41_bf16_to_f32", false);
+        p_rmsnorm_bf16   = mk_pso(lib3, "deepseek_v41", "be_ds41_rmsnorm_bf16", false);
+        p_rope_tail64    = mk_pso(lib3, "deepseek_v41", "be_ds41_rope_tail64_bf16", false);
+        p_hc_post_expand = mk_pso(lib3, "deepseek_v41", "be_ds41_hc_post_expand_only", false);
+        p_hc_final_col   = mk_pso(lib3, "deepseek_v41", "be_ds41_hc_final_collapse_norm", false);
+        p_kv_comp_fin    = mk_pso(lib3, "deepseek_v41", "be_ds41_kv_compress_finalize", false);
+        p_swiglu_clamp10 = mk_pso(lib3, "deepseek_v41", "be_ds41_swiglu_clamp10_f32", false);
+        p_add_f32_bf16   = mk_pso(lib3, "deepseek_v41", "be_ds41_add_f32_to_bf16", false);
+        p_mxfp8_o_grp    = mk_pso(lib3, "deepseek_v41", "be_ds41_mxfp8_o_group_proj", false);
+        p_capture_tap    = mk_pso(lib3, "deepseek_v41", "be_ds41_capture_mean_tap", false);
+        p_moe_pf_scatter = mk_pso(lib3, "deepseek_v41", "be_ds41_moe_prefill_scatter_add", false);
+        p_moe_pf_gather  = mk_pso(lib3, "deepseek_v41", "be_ds41_moe_prefill_gather_bf16", false);
 
         /* 2. Compile Metal 4.0 NAX library on Apple10 M5 (unless BE_EMULATE_NO_NAX=1) */
         has_m5_nax = detect_m5_nax(dev);
@@ -5995,7 +6584,7 @@ struct BeMetalDS41 {
             id<MTLLibrary> lib4 = nil;
             if constexpr (!std::is_void_v<AotCacheT>) {
                 if (aot_cache) {
-                    lib4 = aot_cache->load_library("deepseek_v41_nax", kMetalDS41NaxMSL, true, false, true, nullptr, &e4);
+                    lib4 = aot_cache->load_library("deepseek_v41", kMetalDS41NaxMSL, true, false, true, nullptr, &e4);
                 }
             }
             if (!lib4) {
@@ -6009,19 +6598,19 @@ struct BeMetalDS41 {
                         e4 ? [[e4 localizedDescription] UTF8String] : "unknown");
                 has_m5_nax = false;
             } else {
-                p_nax_jang_b2     = mk_pso(lib4, "deepseek_v41_nax", "be_m5_ds41_jangtq2_moe_nax_b2", true);
-                p_nax_jang_b3     = mk_pso(lib4, "deepseek_v41_nax", "be_m5_ds41_jangtq2_moe_nax_b3", true);
-                p_nax_jang_b4     = mk_pso(lib4, "deepseek_v41_nax", "be_m5_ds41_jangtq2_moe_nax_b4", true);
-                p_nax_jang_b5     = mk_pso(lib4, "deepseek_v41_nax", "be_m5_ds41_jangtq2_moe_nax_b5", true);
-                p_nax_jang_b6     = mk_pso(lib4, "deepseek_v41_nax", "be_m5_ds41_jangtq2_moe_nax_b6", true);
-                p_nax_jang_jh2    = mk_pso(lib4, "deepseek_v41_nax", "be_m5_ds41_jangtq2_moe_nax_jh2", true);
-                p_nax_jang_jh4    = mk_pso(lib4, "deepseek_v41_nax", "be_m5_ds41_jangtq2_moe_nax_jh4", true);
-                p_nax_jang_cb2    = mk_pso(lib4, "deepseek_v41_nax", "be_m5_ds41_jangtq2_moe_nax_cb2", true);
-                p_nax_nvfp4_bm64  = mk_pso(lib4, "deepseek_v41_nax", "be_m5_ds41_nvfp4_moe_nax_bm64", true);
-                p_nax_mxfp4_bm64  = mk_pso(lib4, "deepseek_v41_nax", "be_m5_ds41_mxfp4_moe_nax_bm64", true);
-                p_nax_fp4_gu_bm64 = mk_pso(lib4, "deepseek_v41_nax", "be_m5_ds41_fp4_moe_gu_nax_bm64", true);
-                p_nax_dsa_index   = mk_pso(lib4, "deepseek_v41_nax", "be_ds41_dsa_index_nax", true);
-                p_nax_attend      = mk_pso(lib4, "deepseek_v41_nax", "be_ds41_attend_nax", true);
+                p_nax_jang_b2     = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_nax_b2", true);
+                p_nax_jang_b3     = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_nax_b3", true);
+                p_nax_jang_b4     = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_nax_b4", true);
+                p_nax_jang_b5     = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_nax_b5", true);
+                p_nax_jang_b6     = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_nax_b6", true);
+                p_nax_jang_jh2    = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_nax_jh2", true);
+                p_nax_jang_jh4    = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_nax_jh4", true);
+                p_nax_jang_cb2    = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_jangtq2_moe_nax_cb2", true);
+                p_nax_nvfp4_bm64  = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_nvfp4_moe_nax_bm64", true);
+                p_nax_mxfp4_bm64  = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_mxfp4_moe_nax_bm64", true);
+                p_nax_fp4_gu_bm64 = mk_pso(lib4, "deepseek_v41", "be_m5_ds41_fp4_moe_gu_nax_bm64", true);
+                p_nax_dsa_index   = mk_pso(lib4, "deepseek_v41", "be_ds41_dsa_index_nax", true);
+                p_nax_attend      = mk_pso(lib4, "deepseek_v41", "be_ds41_attend_nax", true);
             }
         }
         return (p_m3_jang_moe != nil && p_router != nil && p_hc_up_mix != nil && p_hc_down_sinkhorn != nil);

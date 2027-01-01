@@ -64,9 +64,10 @@ enum BePleFamilyMode : uint32_t {
 };
 
 enum BePleExecMode : uint32_t {
-    BE_PLE_EXEC_SEQ   = 0u, /* Sequential prefill / decode (`M = 1..2048`)            */
-    BE_PLE_EXEC_TREE  = 1u, /* SpecDec verification tree (`tree_parent[m]`)           */
-    BE_PLE_EXEC_BATCH = 2u  /* Continuous ragged batching (`slot_ids[m]` + slot_hist) */
+    BE_PLE_EXEC_SEQ        = 0u, /* Sequential prefill / decode (`M = 1..2048`)            */
+    BE_PLE_EXEC_TREE       = 1u, /* SpecDec verification tree (`tree_parent[m]`)           */
+    BE_PLE_EXEC_BATCH      = 2u, /* Continuous ragged batching (`slot_ids[m]` + slot_hist) */
+    BE_PLE_EXEC_ASYNC_HIST = 3u  /* Autonomous GPU token-history ring (`b_tok_hist[sp+m]`) */
 };
 
 enum BePleElemDType : uint32_t {
@@ -157,6 +158,24 @@ struct BePleGateConvInjectParams {
     float    eps = 1e-6f;
     uint32_t pad0 = 0u;
     uint32_t pad1 = 0u;
+};
+
+struct BeHy41EngramHeadNormParams {
+    uint32_t M = 1u;
+    uint32_t n_heads = 16u;
+    uint32_t head_dim = 96u;
+    float    eps = 1.1920929e-7f; /* FLT_EPSILON */
+};
+
+struct BeHy41EngramGateAddParams {
+    uint32_t M = 1u;
+    uint32_t H = 3072u;
+    uint32_t hc_count = 4u;
+    float    eps = 1.1920929e-7f; /* FLT_EPSILON */
+    uint32_t has_mask = 1u;       /* 0=none, 1=uint8 mask[M], 2=int32 tokens[M] checked vs excl_id0..2 */
+    int32_t  excl_id0 = -1;
+    int32_t  excl_id1 = -1;
+    int32_t  excl_id2 = -1;
 };
 
 /* ============================================================================
@@ -268,7 +287,8 @@ static inline __attribute__((always_inline)) PleTokHashOut ple_compute_token_has
     constant PleEngramVramP &p)
 {
     PleTokHashOut res = { 0UL, 0UL, 0UL, 0UL, 0u };
-    int raw0 = tokens[m];
+    const uint tok_idx = (p.exec_mode == 3u) ? (p.start_pos + m) : m;
+    int raw0 = tokens[tok_idx];
 
     /* Family 4: Gemma-4 direct per-token PLE lookup */
     if (p.family_mode == 4u) {
@@ -297,7 +317,18 @@ static inline __attribute__((always_inline)) PleTokHashOut ple_compute_token_has
     int p3 = p.eos_or_pad_id;
     uint eff_pos = p.start_pos + m;
 
-    if (p.exec_mode == 2u) {
+    if (p.exec_mode == 3u) {
+        /* Autonomous GPU token-history ring (`tokens` == `b_tok_hist`) */
+        if (tok_idx >= 1u) {
+            p1 = use_comp ? ple_compress_tok(tokens[tok_idx - 1u], tok_idx - 1u, vocab_lut, keep_mask, p) : tokens[tok_idx - 1u];
+        }
+        if (tok_idx >= 2u) {
+            p2 = use_comp ? ple_compress_tok(tokens[tok_idx - 2u], tok_idx - 2u, vocab_lut, keep_mask, p) : tokens[tok_idx - 2u];
+        }
+        if (tok_idx >= 3u) {
+            p3 = use_comp ? ple_compress_tok(tokens[tok_idx - 3u], tok_idx - 3u, vocab_lut, keep_mask, p) : tokens[tok_idx - 3u];
+        }
+    } else if (p.exec_mode == 2u) {
         /* Ragged continuous batching: per-slot history `{prev3, prev2, prev1, seq_pos}` */
         uint sl = slot_ids[m];
         ulong hb = ulong(sl) * 4UL;
@@ -846,6 +877,169 @@ kernel void be_m_ple_engram_gate_conv_inject(
         }
     }
 }
+
+/* ============================================================================
+ * Kernel 5: Hy4.1 Engram Per-Head RMSNorm (`[M, 16, 96]` -> `[M, 1536]`)
+ *   Grid = [n_heads, M, 1], Threads = [32, 1, 1], TG SRAM = 0 B (GOLD, 0 BC!)
+ * ============================================================================ */
+struct Hy41EngramHeadNormP {
+    uint M;
+    uint n_heads;
+    uint head_dim;
+    float eps;
+};
+
+kernel void be_m_hy41_engram_headnorm(
+    device const float *e_raw [[buffer(0)]],
+    device const float *head_norms [[buffer(1)]],
+    device float *e_norm [[buffer(2)]],
+    constant Hy41EngramHeadNormP &p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint h = tgid.x;
+    uint m = tgid.y;
+    if (m >= p.M || h >= p.n_heads) return;
+
+    ulong base = (ulong(m) * ulong(p.n_heads) + ulong(h)) * ulong(p.head_dim);
+    ulong woff = ulong(h) * ulong(p.head_dim);
+    float ss = 0.0f;
+    for (uint d = lane; d < p.head_dim; d += 32u) {
+        float v = e_raw[base + ulong(d)];
+        ss = fma(v, v, ss);
+    }
+    float inv_rms = rsqrt(simd_sum(ss) / float(p.head_dim) + p.eps);
+    for (uint d = lane; d < p.head_dim; d += 32u) {
+        e_norm[base + ulong(d)] = e_raw[base + ulong(d)] * inv_rms * head_norms[woff + ulong(d)];
+    }
+}
+
+/* ============================================================================
+ * Kernel 6: Hy4.1 Engram 4-Stream Signed-Sqrt Cosine Gate + Residual Add
+ *   mv = RMSNorm(val, eps) * pre_gamma
+ *   For each stream c in 0..3:
+ *     d = dot(RMSNorm(keys[c], norm_key[c]), RMSNorm(hc[c], norm_query[c])) / sqrt(H)
+ *     g = sigmoid(copysign(sqrt(max(|d|, 1e-6)), d))
+ *     hc[c] += mask[m] * (g + per_hc_scales[c]) * mv
+ *   Grid = [M, 1, 1], Threads = [256, 1, 1], TG SRAM = 128 B (GOLD, 0 BC!)
+ * ============================================================================ */
+struct Hy41EngramGateAddP {
+    uint M;
+    uint H;
+    uint hc_count;
+    float eps;
+    uint has_mask;
+    int excl_id0;
+    int excl_id1;
+    int excl_id2;
+};
+
+kernel void be_m_hy41_engram_gate_add_4stream(
+    device float *hc [[buffer(0)]],              /* [M, hc_count, H] in-place */
+    device const float *keys [[buffer(1)]],      /* [hc_count, M, H] (contiguous per-stream enc_lin output!) */
+    device const float *val [[buffer(2)]],       /* [M, H] */
+    device const float *norm_key [[buffer(3)]],  /* [hc_count, H] */
+    device const float *norm_query [[buffer(4)]],/* [hc_count, H] */
+    device const float *pre_gamma [[buffer(5)]], /* [H] */
+    device const float *per_hc_sc [[buffer(6)]], /* [hc_count, H] */
+    device const uint8_t *mask [[buffer(7)]],    /* [M] uint8 mask (has_mask==1) or int32 tokens (has_mask==2) */
+    constant Hy41EngramGateAddP &p [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint m = tgid;
+    if (m >= p.M) return;
+    if (p.has_mask == 1u && mask[m] == 0u) return;
+    if (p.has_mask == 2u) {
+        int raw_t = ((device const int *)mask)[m];
+        if (raw_t == p.excl_id0 || raw_t == p.excl_id1 || raw_t == p.excl_id2) return;
+    }
+
+    threadgroup float sm_a[8];
+    threadgroup float sm_b[8];
+    threadgroup float sm_c[8];
+    threadgroup float sm_out[4]; /* 112 B total TG SRAM -> GOLD! */
+
+    ulong vbase = ulong(m) * ulong(p.H);
+    float sv = 0.0f;
+    for (uint i = tid; i < p.H; i += 256u) {
+        float x = val[vbase + ulong(i)];
+        sv = fma(x, x, sv);
+    }
+    sv = simd_sum(sv);
+    if (lane == 0u) sm_a[sg] = sv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tv = simd_sum((lane < 8u) ? sm_a[lane] : 0.0f);
+        if (lane == 0u) sm_out[0] = rsqrt(tv / float(p.H) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_v = sm_out[0];
+    float inv_sqrt_h = rsqrt(float(p.H));
+
+    for (uint s = 0u; s < p.hc_count; ++s) {
+        ulong hbase = (ulong(m) * ulong(p.hc_count) + ulong(s)) * ulong(p.H);
+        ulong kbase = (ulong(s) * ulong(p.M) + ulong(m)) * ulong(p.H);
+        ulong woff = ulong(s) * ulong(p.H);
+
+        float sk = 0.0f, sq = 0.0f;
+        for (uint i = tid; i < p.H; i += 256u) {
+            float kv = keys[kbase + ulong(i)];
+            float qv = hc[hbase + ulong(i)];
+            sk = fma(kv, kv, sk);
+            sq = fma(qv, qv, sq);
+        }
+        sk = simd_sum(sk);
+        sq = simd_sum(sq);
+        if (lane == 0u) {
+            sm_a[sg] = sk;
+            sm_b[sg] = sq;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float tk = simd_sum((lane < 8u) ? sm_a[lane] : 0.0f);
+            float tq = simd_sum((lane < 8u) ? sm_b[lane] : 0.0f);
+            if (lane == 0u) {
+                sm_out[1] = rsqrt(tk / float(p.H) + p.eps);
+                sm_out[2] = rsqrt(tq / float(p.H) + p.eps);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float inv_k = sm_out[1];
+        float inv_q = sm_out[2];
+        float dp = 0.0f;
+        for (uint i = tid; i < p.H; i += 256u) {
+            float kn = keys[kbase + ulong(i)] * inv_k * norm_key[woff + ulong(i)];
+            float qn = hc[hbase + ulong(i)] * inv_q * norm_query[woff + ulong(i)];
+            dp = fma(kn, qn, dp);
+        }
+        dp = simd_sum(dp);
+        if (lane == 0u) sm_c[sg] = dp;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float td = simd_sum((lane < 8u) ? sm_c[lane] : 0.0f);
+            if (lane == 0u) {
+                float a = td * inv_sqrt_h;
+                float abs_a = fabs(a);
+                float sq_a = sqrt((abs_a < 1e-6f) ? 1e-6f : abs_a);
+                float signed_a = (a < 0.0f) ? -sq_a : sq_a;
+                sm_out[3] = ple_sigmoid(signed_a);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float gate = sm_out[3];
+        for (uint i = tid; i < p.H; i += 256u) {
+            float mv = val[vbase + ulong(i)] * inv_v * pre_gamma[i];
+            float sc = gate + per_hc_sc[woff + ulong(i)];
+            hc[hbase + ulong(i)] = fma(sc, mv, hc[hbase + ulong(i)]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
 )MSL";
 
 /* ============================================================================
@@ -926,6 +1120,8 @@ public:
     id<MTLComputePipelineState> p_engram_vram_gather_m = nil;
     id<MTLComputePipelineState> p_ssd_dequant_scatter = nil;
     id<MTLComputePipelineState> p_gate_conv_inject = nil;
+    id<MTLComputePipelineState> p_hy41_headnorm = nil;
+    id<MTLComputePipelineState> p_hy41_gate_add = nil;
     id<MTLBuffer> b_dummy = nil;
     bool using_metal4 = false;
     bool ready = false;
@@ -937,7 +1133,8 @@ public:
         if (!b_dummy) return false;
         memset([b_dummy contents], 0, 64u);
 
-        const bool want_m4 = !be_metal_emulate_no_nax() && [dev supportsFamily:MTLGPUFamilyApple10];
+        /* `ple_engram` is a universal Metal 3.2 GOLD unit (hits `ple_engram_base.metallib` AOT on M1-M5!). */
+        const bool want_m4 = false;
         id<MTLLibrary> lib = nil;
         NSError* aot_err = nil;
         if constexpr (!std::is_same_v<AotCacheT, void>) {
@@ -947,13 +1144,8 @@ public:
             }
         }
         if (!lib) {
-            lib = compile_library(dev, want_m4);
-            if (!lib && want_m4) {
-                lib = compile_library(dev, false);
-                using_metal4 = false;
-            } else {
-                using_metal4 = want_m4 && (lib != nil);
-            }
+            lib = compile_library(dev, false);
+            using_metal4 = false;
         }
         if (!lib) return false;
 
@@ -979,11 +1171,15 @@ public:
         p_engram_vram_gather_m = mk("be_m_engram_vram_gather_m");
         p_ssd_dequant_scatter  = mk("be_m_ple_ssd_dequant_scatter");
         p_gate_conv_inject     = mk("be_m_ple_engram_gate_conv_inject");
+        p_hy41_headnorm        = mk("be_m_hy41_engram_headnorm");
+        p_hy41_gate_add        = mk("be_m_hy41_engram_gate_add_4stream");
 
         ready = (p_vram_hash_gather_m != nil &&
                  p_engram_vram_gather_m != nil &&
                  p_ssd_dequant_scatter != nil &&
-                 p_gate_conv_inject != nil);
+                 p_gate_conv_inject != nil &&
+                 p_hy41_headnorm != nil &&
+                 p_hy41_gate_add != nil);
         return ready;
     }
 
@@ -1131,6 +1327,51 @@ public:
 
         const NSUInteger grid_y = (params.exec_mode != 0u) ? params.M : 1u;
         [enc dispatchThreadgroups:MTLSizeMake(params.hc_count, grid_y, 1u)
+            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+    }
+
+    void enc_hy41_headnorm(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> b_e_raw,
+        id<MTLBuffer> b_head_norms,
+        id<MTLBuffer> b_e_norm,
+        const BeHy41EngramHeadNormParams& params
+    ) const {
+        if (!ready || !enc || !p_hy41_headnorm || params.M == 0u || params.n_heads == 0u) return;
+        [enc setComputePipelineState:p_hy41_headnorm];
+        [enc setBuffer:b_e_raw offset:0 atIndex:0];
+        [enc setBuffer:b_head_norms offset:0 atIndex:1];
+        [enc setBuffer:b_e_norm offset:0 atIndex:2];
+        [enc setBytes:&params length:sizeof(params) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(params.n_heads, params.M, 1u)
+            threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+    }
+
+    void enc_hy41_gate_add_4stream(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> b_hc,
+        id<MTLBuffer> b_keys,
+        id<MTLBuffer> b_val,
+        id<MTLBuffer> b_norm_key,
+        id<MTLBuffer> b_norm_query,
+        id<MTLBuffer> b_pre_gamma,
+        id<MTLBuffer> b_per_hc_scales,
+        id<MTLBuffer> b_mask,
+        const BeHy41EngramGateAddParams& params,
+        NSUInteger mask_off = 0u
+    ) const {
+        if (!ready || !enc || !p_hy41_gate_add || params.M == 0u || params.H == 0u) return;
+        [enc setComputePipelineState:p_hy41_gate_add];
+        [enc setBuffer:b_hc offset:0 atIndex:0];
+        [enc setBuffer:b_keys offset:0 atIndex:1];
+        [enc setBuffer:b_val offset:0 atIndex:2];
+        [enc setBuffer:b_norm_key offset:0 atIndex:3];
+        [enc setBuffer:b_norm_query offset:0 atIndex:4];
+        [enc setBuffer:b_pre_gamma offset:0 atIndex:5];
+        [enc setBuffer:b_per_hc_scales offset:0 atIndex:6];
+        [enc setBuffer:(b_mask ? b_mask : b_dummy) offset:(b_mask ? mask_off : 0u) atIndex:7];
+        [enc setBytes:&params length:sizeof(params) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(params.M, 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
     }
 

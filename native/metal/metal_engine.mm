@@ -64,6 +64,7 @@ static void be_sample_mem_mb(id<MTLDevice> dev, double& phys_mb, double& rss_mb,
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <future>
 #include <list>
 #include <map>
 #include <mutex>
@@ -6064,6 +6065,117 @@ kernel void be_m_mamba2_split_xbc(
         C_out[ulong(m) * p.ng_ds + (c - p.d_inner - p.ng_ds)] = v;
     }
 }
+
+/* Task 4 (GPT-OSS-20B MXFP4 Per-Expert Biases): 0 B TG SRAM GOLD kernels */
+struct MoeFp4BiasGuP { uint tk, N, K, is_nv, gs, ak, has_gb, has_ub; };
+struct MoeAddDnBiasP { uint tk, H; float rsc; uint pad; };
+
+inline float be_e2m1_nib_f32(uint nib) {
+    float sign = (nib & 8u) ? -1.0f : 1.0f;
+    uint mag = nib & 7u;
+    float v = (mag == 0u) ? 0.0f : ((mag == 1u) ? 0.5f : ((mag == 2u) ? 1.0f : ((mag == 3u) ? 1.5f :
+              ((mag == 4u) ? 2.0f : ((mag == 5u) ? 3.0f : ((mag == 6u) ? 4.0f : 6.0f))))));
+    return sign * v;
+}
+inline float be_ue8m0_u8_f32(uint e) {
+    if (e == 255u) return 0.0f;
+    return (e == 0u) ? as_type<float>(0x00400000u) : as_type<float>(e << 23u);
+}
+inline float be_e4m3_u8_f32(uint b) {
+    uint s = (b >> 7u) << 31u, e = (b >> 3u) & 0xFu, m = b & 7u;
+    if (e == 0u) return (m == 0u) ? as_type<float>(s) : (as_type<float>(s | 0x3F800000u) * (float(m) * (1.0f / 512.0f)));
+    if (e == 15u && m == 7u) return 0.0f;
+    return as_type<float>(s | ((e + 120u) << 23u) | (m << 20u));
+}
+
+kernel void be_m_moe_fp4_gu_bias(
+    device const uint *gq [[buffer(0)]],
+    device const uint8_t *gs [[buffer(1)]],
+    device const float *ggm [[buffer(2)]],
+    device const uint *uq [[buffer(3)]],
+    device const uint8_t *us [[buffer(4)]],
+    device const float *ugm [[buffer(5)]],
+    device const float *gbias [[buffer(6)]],
+    device const float *ubias [[buffer(7)]],
+    device const uint *ids [[buffer(8)]],
+    device const float *x [[buffer(9)]],
+    device float *act_out [[buffer(10)]],
+    constant MoeFp4BiasGuP &p [[buffer(11)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint n = tgid.x * 4u + sg;
+    uint k_slot = tgid.y;
+    if (n >= p.N || k_slot >= p.tk) return;
+    uint ex = ids[k_slot];
+    uint wpr = p.K >> 3u;
+    uint gpr = p.K / p.gs;
+    ulong row_idx = ulong(ex) * p.N + n;
+    device const uint *gw = gq + row_idx * wpr;
+    device const uint *uw = uq + row_idx * wpr;
+    device const uint8_t *gsp = gs + row_idx * gpr;
+    device const uint8_t *usp = us + row_idx * gpr;
+    float gg = ggm[ex], ug = ugm[ex];
+    float ga = 0.0f, ua = 0.0f;
+    uint gs_sh = (p.gs == 16u) ? 4u : 5u;
+    for (uint wi = lane; wi < wpr; wi += 32u) {
+        uint k0 = wi << 3u;
+        uint grp = k0 >> gs_sh;
+        float scg = ((p.is_nv != 0u) ? be_e4m3_u8_f32(gsp[grp]) : be_ue8m0_u8_f32(gsp[grp])) * gg;
+        float scu = ((p.is_nv != 0u) ? be_e4m3_u8_f32(usp[grp]) : be_ue8m0_u8_f32(usp[grp])) * ug;
+        uint gwd = gw[wi], uwd = uw[wi];
+        float4 x0 = *(device const float4 *)(x + k0);
+        float4 x1 = *(device const float4 *)(x + k0 + 4u);
+        float4 gw0(be_e2m1_nib_f32(gwd & 0xFu), be_e2m1_nib_f32((gwd >> 4u) & 0xFu),
+                   be_e2m1_nib_f32((gwd >> 8u) & 0xFu), be_e2m1_nib_f32((gwd >> 12u) & 0xFu));
+        float4 gw1(be_e2m1_nib_f32((gwd >> 16u) & 0xFu), be_e2m1_nib_f32((gwd >> 20u) & 0xFu),
+                   be_e2m1_nib_f32((gwd >> 24u) & 0xFu), be_e2m1_nib_f32((gwd >> 28u) & 0xFu));
+        float4 uw0(be_e2m1_nib_f32(uwd & 0xFu), be_e2m1_nib_f32((uwd >> 4u) & 0xFu),
+                   be_e2m1_nib_f32((uwd >> 8u) & 0xFu), be_e2m1_nib_f32((uwd >> 12u) & 0xFu));
+        float4 uw1(be_e2m1_nib_f32((uwd >> 16u) & 0xFu), be_e2m1_nib_f32((uwd >> 20u) & 0xFu),
+                   be_e2m1_nib_f32((uwd >> 24u) & 0xFu), be_e2m1_nib_f32((uwd >> 28u) & 0xFu));
+        ga = fma(dot(x0, gw0) + dot(x1, gw1), scg, ga);
+        ua = fma(dot(x0, uw0) + dot(x1, uw1), scu, ua);
+    }
+    ga = simd_sum(ga);
+    ua = simd_sum(ua);
+    if (lane == 0u) {
+        if (p.has_gb != 0u) ga += gbias[row_idx];
+        if (p.has_ub != 0u) ua += ubias[row_idx];
+        float out_v;
+        if (p.ak == 5u) {
+            /* GPT-OSS SwiGLU: clamp(g, max=7) * sigmoid(1.702 * g_c) * (clamp(u, -7, 7) + 1) */
+            float gc = min(ga, 7.0f);
+            float uc = clamp(ua, -7.0f, 7.0f);
+            float sig = 1.0f / (1.0f + metal::precise::exp(-1.702f * gc));
+            out_v = gc * sig * (uc + 1.0f);
+        } else if (p.ak == 1u) {
+            float g3 = ga * ga * ga;
+            float ge = 0.5f * ga * (1.0f + metal::precise::tanh(0.7978845608f * (ga + 0.044715f * g3)));
+            out_v = ge * ua;
+        } else {
+            out_v = (ga / (1.0f + metal::precise::exp(-ga))) * ua;
+        }
+        act_out[ulong(k_slot) * p.N + n] = out_v;
+    }
+}
+
+kernel void be_m_moe_add_dn_bias(
+    device float *y [[buffer(0)]],
+    device const float *dbias [[buffer(1)]],
+    device const uint *ids [[buffer(2)]],
+    device const float *w [[buffer(3)]],
+    constant MoeAddDnBiasP &p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.H) return;
+    float acc = 0.0f;
+    for (uint k = 0u; k < p.tk; ++k) {
+        acc = fma(w[k], dbias[ulong(ids[k]) * p.H + gid], acc);
+    }
+    y[gid] = fma(p.rsc, acc, y[gid]);
+}
 )MSL";
 
 /* Minimal JSON parser */
@@ -7261,15 +7373,25 @@ struct MetalPleShard {
 struct MetalPleBlock {
     bool active = false;
     bool vram_all_ready = false;
+    bool is_hy41_engram = false;
+    bool use_unsigned_hash = false;
+    uint32_t family_mode = 0u; /* BePleFamilyMode: 0=Qwen4Signed, 1=Qwen4Unsigned, 2=DS4.1, 3=Hy4.1, 4=Gemma4 */
+    uint32_t hy41_layer_ord = 0u;
     uint32_t ngram_size = 3, heads_per_ngram = 8, ple_dim = 2048, conv_k = 4;
     float weight_scale = 1.0f;
     int32_t eos_id = 248044, hist_prev2 = 248044, hist_prev1 = 248044;
+    int32_t excl_id0 = -1, excl_id1 = -1, excl_id2 = -1;
+    BeEngramTail tail = BeEngramTail::initial(0);
+    std::vector<BeEngramTail> slot_tails;
     std::vector<int32_t> slot_h1, slot_h2;
     size_t conv_st_slot_bytes = 0;
     std::vector<int64_t> mults, offsets, sizes;
     std::vector<MetalPleShard> shards;
     MetalMatrix key_proj, val_proj;
+    MetalMatrix hy_key_projs[4];
     id<MTLBuffer> norm_key = nil, norm_query = nil, norm_conv = nil, conv_w = nil, conv_st = nil, b_emb = nil;
+    id<MTLBuffer> b_hy_head_norms = nil, b_hy_pre_gamma = nil, b_hy_per_hc_sc = nil, b_hy_e_norm = nil;
+    id<MTLBuffer> b_vocab_lut = nil, b_keep_mask = nil;
     id<MTLBuffer> b_sidx = nil, b_grow = nil, b_shard_table = nil;
     id<MTLBuffer> b_mults = nil, b_sizes = nil, b_offsets = nil, b_shard_rows = nil;
     std::vector<__unsafe_unretained id<MTLResource>> res_list;
@@ -7337,6 +7459,7 @@ struct MetalLayer {
     id<MTLBuffer> moe_uq = nil, moe_us_b = nil, moe_ub = nil, moe_ub_eff = nil, moe_u_su = nil, moe_u_ocol = nil, moe_u_gm = nil;
     id<MTLBuffer> moe_dq = nil, moe_ds_b = nil, moe_db = nil, moe_db_eff = nil, moe_d_gm = nil;
     id<MTLBuffer> moe_d_su = nil, moe_d_cs = nil, moe_d_ocol = nil, moe_d_wout = nil;
+    id<MTLBuffer> moe_g_bias = nil, moe_u_bias = nil, moe_d_bias = nil;
     /* Universal SSD MoE Expert Offload Slot Pool (0 duplicate CPU RAM on Apple Silicon UMA!) */
     bool moe_offloaded = false;
     uint32_t moe_offload_idx = UINT32_MAX;
@@ -7393,6 +7516,9 @@ struct MetalLayer {
 #include "metal_dfly2.h"
 #include "metal_omnimodal_towers.h"
 #include "metal_frontier_families.h"
+#include "metal_ple_engram.h"
+#include "metal_deepseek_v41.h"
+#include "metal_nemochonk.h"
 
 static inline uint32_t mtl_gguf_kind_to_gt(uint32_t kind, uint32_t bits) {
     switch (kind) {
@@ -8048,6 +8174,2856 @@ static uint64_t be_metal_phys_footprint_u64() {
     return (uint64_t)vm_info.phys_footprint;
 }
 
+static id<MTLBuffer> load_raw_mtl_buf(
+    id<MTLDevice> dev, const std::unordered_map<std::string, TensorInfo>& ts,
+    const std::string& name, uint64_t& tot_bytes, size_t* out_bytes = nullptr)
+{
+    auto it = ts.find(name);
+    if (it == ts.end() || it->second.len == 0u) return nil;
+    const auto& ti = it->second;
+    id<MTLBuffer> buf = [dev newBufferWithLength:(NSUInteger)ti.len options:MTLResourceStorageModeShared];
+    if (!buf) return nil;
+    if (!g_mtl_fds.read_at(ti.file, ti.off, [buf contents], (size_t)ti.len)) return nil;
+    tot_bytes += ti.len;
+    if (out_bytes) *out_bytes = (size_t)ti.len;
+    return buf;
+}
+
+static id<MTLBuffer> load_bf16_mtl_buf(
+    id<MTLDevice> dev, const std::unordered_map<std::string, TensorInfo>& ts,
+    const std::string& name, uint64_t& tot_bytes, uint32_t* out_elems = nullptr)
+{
+    auto it = ts.find(name);
+    if (it == ts.end() || it->second.len == 0u) return nil;
+    const auto& ti = it->second;
+    uint64_t ne = 1u;
+    for (uint64_t d : ti.shape) ne *= d;
+    if (out_elems) *out_elems = (uint32_t)ne;
+    if (ti.dtype == "BF16") {
+        id<MTLBuffer> buf = [dev newBufferWithLength:(NSUInteger)(ne * 2u) options:MTLResourceStorageModeShared];
+        if (!buf || !g_mtl_fds.read_at(ti.file, ti.off, [buf contents], (size_t)(ne * 2u))) return nil;
+        tot_bytes += ne * 2u;
+        return buf;
+    }
+    id<MTLBuffer> fb = load_vec_f32_mtl(dev, ts, name, tot_bytes);
+    if (!fb) return nil;
+    id<MTLBuffer> bf = [dev newBufferWithLength:(NSUInteger)(ne * 2u) options:MTLResourceStorageModeShared];
+    const float* src = (const float*)[fb contents];
+    uint16_t* dst = (uint16_t*)[bf contents];
+    for (uint64_t i = 0; i < ne; ++i) dst[i] = mtl_f32_to_bf16(src[i]);
+    return bf;
+}
+
+struct BeMetalFrontierLinCtx {
+    id<MTLDevice> dev = nil;
+    id<MTLCommandQueue> queue = nil;
+    BeMetalNaxEngine* nax_eng = nullptr;
+    MetalGgufFp4Engine gf_eng;
+    id<MTLBuffer> b_iq_grids = nil;
+    id<MTLBuffer> b_dummy = nil;
+    id<MTLBuffer> b_nax_xi8 = nil;
+    id<MTLBuffer> b_nax_w = nil;
+    id<MTLBuffer> b_x_row_sc = nil;
+    id<MTLBuffer> b_w_row_sc = nil;
+    uint32_t max_m = 2048u;
+    uint32_t max_k = 16384u;
+
+    id<MTLComputePipelineState> p_emb_d = nil, p_emb_a = nil, p_emb_fp4 = nil, p_emb_mxfp8 = nil, p_emb_gguf_any = nil;
+    id<MTLComputePipelineState> p_gbf = nil, p_gbf_2r = nil, p_gbf_bm8 = nil, p_gf16 = nil, p_gf32 = nil;
+    id<MTLComputePipelineState> p_gaff = nil, p_qmv4r = nil, p_qmv5_2r = nil;
+    id<MTLComputePipelineState> p_qaff16_bm8 = nil, p_qaff16_sx4 = nil, p_qaff32_bm8 = nil, p_qaff32_sx4 = nil;
+    id<MTLComputePipelineState> p_gmxfp8 = nil, p_qmxfp8_bm8 = nil, p_gfp8 = nil, p_gfp4 = nil;
+    id<MTLComputePipelineState> p_gq40 = nil, p_gq41 = nil, p_gq50 = nil, p_gq51 = nil, p_gq80 = nil;
+    id<MTLComputePipelineState> p_giq4 = nil, p_gq2k = nil, p_gq3k = nil, p_gq4k = nil, p_gq5k = nil, p_gq6k = nil, p_gguf_ext = nil;
+    id<MTLComputePipelineState> p_bias = nil, p_argmax = nil;
+
+    bool init(id<MTLDevice> d, id<MTLCommandQueue> q, id<MTLLibrary> eng_lib,
+              BeMetalNaxEngine* nax, BeMetalAotLibraryCache* aot, uint32_t mm, uint32_t mk_max) {
+        dev = d; queue = q; nax_eng = nax; max_m = mm; max_k = mk_max;
+        auto mkp = [&](const char* nm) -> id<MTLComputePipelineState> {
+            if (aot) {
+                id<MTLComputePipelineState> ps = aot->get_pso("engine", eng_lib, nm, false);
+                if (ps) return ps;
+            }
+            id<MTLFunction> fn = [eng_lib newFunctionWithName:[NSString stringWithUTF8String:nm]];
+            if (!fn) return nil;
+            NSError* pe = nil;
+            return [dev newComputePipelineStateWithFunction:fn error:&pe];
+        };
+        gf_eng.init(dev, nax_eng && nax_eng->has_m5_nax, aot);
+        b_iq_grids = [dev newBufferWithBytes:&kBeHostIqGrids length:sizeof(BeIqGrids) options:MTLResourceStorageModeShared];
+        b_dummy    = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        memset([b_dummy contents], 0, 256);
+        if (nax_eng && nax_eng->has_m5_nax) {
+            b_nax_xi8  = [dev newBufferWithLength:(size_t)max_m * max_k options:MTLResourceStorageModePrivate];
+            b_nax_w    = [dev newBufferWithLength:(size_t)4096u * max_k options:MTLResourceStorageModePrivate];
+            b_x_row_sc = [dev newBufferWithLength:(size_t)max_m * 4u options:MTLResourceStorageModePrivate];
+            b_w_row_sc = [dev newBufferWithLength:(size_t)4096u * 4u options:MTLResourceStorageModePrivate];
+        }
+        p_emb_d = mkp("be_m_embed_dense"); p_emb_a = mkp("be_m_embed_affine");
+        p_emb_fp4 = mkp("be_m_embed_fp4_micro"); p_emb_mxfp8 = mkp("be_m_embed_mxfp8");
+        p_emb_gguf_any = mkp("be_m_embed_gguf_any");
+        p_gbf = mkp("be_m_gemv_bf16"); p_gbf_2r = mkp("be_m_gemv_bf16_2r"); p_gbf_bm8 = mkp("be_m_gemm_bf16_bm8");
+        p_gf16 = mkp("be_m_gemv_f16"); p_gf32 = mkp("be_m_gemv_f32");
+        p_gaff = mkp("be_m_gemv_jang_affine"); p_qmv4r = mkp("be_m_qmv_fast_4r"); p_qmv5_2r = mkp("be_m_qmv_fast_5b_2r");
+        p_qaff16_bm8 = mkp("be_m_qmm_aff16_bm8"); p_qaff16_sx4 = mkp("be_m_qmm_aff16_sx4");
+        p_qaff32_bm8 = mkp("be_m_qmm_aff32_bm8"); p_qaff32_sx4 = mkp("be_m_qmm_aff32_sx4");
+        p_gmxfp8 = mkp("be_m_gemv_mxfp8"); p_qmxfp8_bm8 = mkp("be_m_qmm_mxfp8_bm8");
+        p_gfp8 = mkp("be_m_qmv_fp8_4r"); p_gfp4 = mkp("be_m_qmv_fp4_micro_4r");
+        p_gq40 = mkp("be_m_gemv_gguf_q4_0"); p_gq41 = mkp("be_m_gemv_gguf_q4_1");
+        p_gq50 = mkp("be_m_gemv_gguf_q5_0"); p_gq51 = mkp("be_m_gemv_gguf_q5_1"); p_gq80 = mkp("be_m_gemv_gguf_q8_0");
+        p_giq4 = mkp("be_m_gemv_gguf_iq4_nl"); p_gq2k = mkp("be_m_gemv_gguf_q2_k"); p_gq3k = mkp("be_m_gemv_gguf_q3_k");
+        p_gq4k = mkp("be_m_gemv_gguf_q4_k"); p_gq5k = mkp("be_m_gemv_gguf_q5_k"); p_gq6k = mkp("be_m_gemv_gguf_q6_k");
+        p_gguf_ext = mkp("be_m_gemv_gguf_ext"); p_bias = mkp("be_m_add_bias_rows"); p_argmax = mkp("be_m_argmax_f32");
+        return (p_emb_d != nil && p_gbf != nil && p_argmax != nil);
+    }
+
+    static uint32_t ctz_gs(uint32_t gs) { uint32_t s = 0; while ((gs >> s) > 1u) ++s; return s; }
+
+    void enc_embed(id<MTLComputeCommandEncoder> enc, const MetalMatrix& emb,
+                   id<MTLBuffer> ids_buf, NSUInteger ids_off, id<MTLBuffer> out_f32,
+                   uint32_t M, uint32_t H, float scale = 1.0f) const {
+        if (emb.kind == 4u) {
+            struct { uint32_t M, H, bits, gs, wpr; float scale; } ep = { M, H, emb.bits, emb.gs, emb.wpr, scale };
+            [enc setComputePipelineState:p_emb_a];
+            [enc setBuffer:emb.w offset:0 atIndex:0]; [enc setBuffer:emb.s offset:0 atIndex:1]; [enc setBuffer:emb.b offset:0 atIndex:2];
+            [enc setBuffer:ids_buf offset:ids_off atIndex:3]; [enc setBuffer:out_f32 offset:0 atIndex:4]; [enc setBytes:&ep length:sizeof(ep) atIndex:5];
+            [enc dispatchThreads:MTLSizeMake(H, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (emb.kind == 17u) {
+            struct { uint32_t M, H, nv; float gm, scale; } ep = { M, H, emb.bits, emb.global_mult, scale };
+            [enc setComputePipelineState:p_emb_fp4];
+            [enc setBuffer:emb.w offset:0 atIndex:0]; [enc setBuffer:emb.s offset:0 atIndex:1];
+            [enc setBuffer:ids_buf offset:ids_off atIndex:2]; [enc setBuffer:out_f32 offset:0 atIndex:3]; [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(H, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (emb.kind == 22u) {
+            struct { uint32_t M, H; float scale; } ep = { M, H, scale };
+            [enc setComputePipelineState:p_emb_mxfp8];
+            [enc setBuffer:emb.w offset:0 atIndex:0]; [enc setBuffer:emb.s offset:0 atIndex:1];
+            [enc setBuffer:ids_buf offset:ids_off atIndex:2]; [enc setBuffer:out_f32 offset:0 atIndex:3]; [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(H, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if ((emb.kind == 5u || emb.kind == 7u || emb.kind == 8u || emb.kind == 10u || emb.kind == 12u ||
+                    (emb.kind == 19u && (emb.bits == 16u || emb.bits == 23u))) && gf_eng.p_embed_gguf) {
+            struct { uint32_t M, H, kind, ext_gt; float scale; } ep = { M, H, emb.kind, emb.bits, scale };
+            [enc setComputePipelineState:gf_eng.p_embed_gguf];
+            [enc setBuffer:emb.w offset:0 atIndex:0]; [enc setBuffer:b_iq_grids offset:0 atIndex:1];
+            [enc setBuffer:ids_buf offset:ids_off atIndex:2]; [enc setBuffer:out_f32 offset:0 atIndex:3]; [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(H, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (emb.kind >= 5u && emb.kind <= 19u && emb.kind != 11u && emb.kind != 17u && emb.kind != 18u && p_emb_gguf_any) {
+            struct { uint32_t M, H, kind, bits, gs, bsz; float scale; uint32_t pad; } ep = {
+                M, H, emb.kind, emb.bits, emb.gs, emb.wpr, scale, 0u
+            };
+            [enc setComputePipelineState:p_emb_gguf_any];
+            [enc setBuffer:emb.w offset:0 atIndex:0]; [enc setBuffer:b_iq_grids offset:0 atIndex:1];
+            [enc setBuffer:ids_buf offset:ids_off atIndex:2]; [enc setBuffer:out_f32 offset:0 atIndex:3]; [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(H, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            uint32_t dt = (emb.kind == 1u) ? 0u : ((emb.kind == 2u) ? 1u : 2u);
+            struct { uint32_t M, H, dtype; float scale; } ep = { M, H, dt, scale };
+            [enc setComputePipelineState:p_emb_d];
+            [enc setBuffer:emb.w offset:0 atIndex:0]; [enc setBuffer:ids_buf offset:ids_off atIndex:1];
+            [enc setBuffer:out_f32 offset:0 atIndex:2]; [enc setBytes:&ep length:sizeof(ep) atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(H, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+    }
+
+    void enc_lin(id<MTLComputeCommandEncoder> enc, const MetalMatrix& w,
+                 id<MTLBuffer> x, NSUInteger x_off, id<MTLBuffer> y, NSUInteger y_off,
+                 uint32_t M, NSUInteger w_off = 0, NSUInteger s_off = 0, NSUInteger b_off = 0,
+                 bool strict_m1 = false) const {
+        if (M == 0u || w.N == 0u || w.K == 0u || w.kind == 0u || w.w == nil) return;
+        const uint32_t gsh = w.gs ? ctz_gs(w.gs) : 6u;
+        const uint32_t eff_bits = (w.kind == 11u) ? w.fp8_bits_param() : w.bits;
+        struct { uint32_t M, N, K, bits, gs, wpr, act_kind, gs_shift; } gp = { M, w.N, w.K, eff_bits, w.gs, w.wpr, 0u, gsh };
+        bool bias_done = false;
+
+        /* M5 NAX Full-K INT8xINT8 (119 TOPS) for Affine / MXFP8 / FP8 / FP4 / GGUF on M >= 16 */
+        const bool can_nax_i8 = (!strict_m1 && M >= 16u && M <= max_m && w.K <= max_k && w.N >= 128u && w.K >= 256u &&
+                                 nax_eng && nax_eng->has_m5_nax && b_nax_xi8 && b_nax_w &&
+                                 nax_eng->p_nax_quant_x_row_i8 && nax_eng->p_nax_i8_fullk_coop_2x &&
+                                 ((w.kind == 4u && w.gs >= 32u && (w.K & 63u) == 0u && nax_eng->p_nax_deq_aff_row_i8) ||
+                                  ((w.kind == 11u || w.kind == 22u) && (w.K & 31u) == 0u && gf_eng.p_deq_fp8_row_i8) ||
+                                  (w.kind == 17u && (w.K & 31u) == 0u && gf_eng.p_deq_fp4_row_i8) ||
+                                  ((w.kind == 5u || w.kind == 6u || w.kind == 7u || w.kind == 12u || w.kind == 13u || w.kind == 14u) &&
+                                   (w.K & 31u) == 0u && gf_eng.p_deq_gguf_row_i8[w.kind]) ||
+                                  ((w.kind == 8u || w.kind == 9u || w.kind == 10u || w.kind == 15u || w.kind == 16u) &&
+                                   (w.K & 255u) == 0u && gf_eng.p_deq_gguf_row_i8[w.kind])));
+
+        if (can_nax_i8) {
+            struct { uint32_t M, K, is_bf; } qp = { M, w.K, 0u };
+            [enc setComputePipelineState:nax_eng->p_nax_quant_x_row_i8];
+            [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_nax_xi8 offset:0 atIndex:1];
+            [enc setBuffer:b_x_row_sc offset:0 atIndex:2]; [enc setBytes:&qp length:sizeof(qp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            const uint32_t n_tile = (w.K <= 8192u) ? 4096u : 2048u;
+            for (uint32_t n0 = 0u; n0 < w.N; n0 += n_tile) {
+                uint32_t nc = std::min(n_tile, w.N - n0);
+                if (w.kind == 4u) {
+                    struct { uint32_t n0, nc, K, bits, gs, wpr, gsh; } dp = { n0, nc, w.K, w.bits, w.gs, w.wpr, gsh };
+                    [enc setComputePipelineState:nax_eng->p_nax_deq_aff_row_i8];
+                    [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:w.s offset:s_off atIndex:1]; [enc setBuffer:w.b offset:b_off atIndex:2];
+                    [enc setBuffer:b_nax_w offset:0 atIndex:3]; [enc setBuffer:b_w_row_sc offset:0 atIndex:4]; [enc setBytes:&dp length:sizeof(dp) atIndex:5];
+                } else if (w.kind == 11u || w.kind == 22u) {
+                    uint32_t fp8_m = (w.kind == 22u) ? 2u : (w.is_fp8_e5m2 ? 1u : 0u);
+                    struct { uint32_t n0, nc, K, bits, gs, wpr; float gm; uint32_t kind; } dp = { n0, nc, w.K, fp8_m, w.gs, w.wpr, 1.0f, w.kind };
+                    [enc setComputePipelineState:gf_eng.p_deq_fp8_row_i8];
+                    [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:w.s offset:s_off atIndex:1];
+                    [enc setBuffer:b_nax_w offset:0 atIndex:2]; [enc setBuffer:b_w_row_sc offset:0 atIndex:3]; [enc setBytes:&dp length:sizeof(dp) atIndex:4];
+                } else if (w.kind == 17u) {
+                    struct { uint32_t n0, nc, K, bits, gs, wpr; float gm; uint32_t kind; } dp = { n0, nc, w.K, w.bits, w.gs, w.wpr, w.global_mult, 17u };
+                    [enc setComputePipelineState:gf_eng.p_deq_fp4_row_i8];
+                    [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:w.s offset:s_off atIndex:1];
+                    [enc setBuffer:b_nax_w offset:0 atIndex:2]; [enc setBuffer:b_w_row_sc offset:0 atIndex:3]; [enc setBytes:&dp length:sizeof(dp) atIndex:4];
+                } else {
+                    struct { uint32_t n0, nc, K, bits, gs, wpr; float gm; uint32_t kind; } dp = { n0, nc, w.K, w.bits, w.gs, w.wpr, 1.0f, w.kind };
+                    [enc setComputePipelineState:gf_eng.p_deq_gguf_row_i8[w.kind]];
+                    [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:b_iq_grids offset:0 atIndex:1];
+                    [enc setBuffer:b_nax_w offset:0 atIndex:2]; [enc setBuffer:b_w_row_sc offset:0 atIndex:3]; [enc setBytes:&dp length:sizeof(dp) atIndex:4];
+                }
+                [enc dispatchThreadgroups:MTLSizeMake((nc + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                struct { uint32_t M, nc, N, n0, K, hb, ak; } cp = { M, nc, w.N, n0, w.K, w.bias ? 1u : 0u, 0u };
+                [enc setComputePipelineState:nax_eng->p_nax_i8_fullk_coop_2x];
+                [enc setBuffer:b_nax_xi8 offset:0 atIndex:0]; [enc setBuffer:b_x_row_sc offset:0 atIndex:1];
+                [enc setBuffer:b_nax_w offset:0 atIndex:2]; [enc setBuffer:b_w_row_sc offset:0 atIndex:3];
+                [enc setBuffer:(w.bias ? w.bias : b_dummy) offset:0 atIndex:4];
+                [enc setBuffer:y offset:y_off atIndex:5]; [enc setBytes:&cp length:sizeof(cp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((nc + 127u) / 128u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            bias_done = true;
+        } else if (!(nax_eng && nax_eng->has_m5_nax) && M >= 32u && w.kind == 4u && w.bits <= 8u &&
+                   (w.K & 31u) == 0u && (w.gs & ((w.bits == 3u || w.bits == 5u) ? 31u : 15u)) == 0u && gf_eng.p_m3_aff_h8x8[w.bits]) {
+            struct { uint32_t M, N, K, wpr, gsh; } h8p = { M, w.N, w.K, w.wpr, gsh };
+            [enc setComputePipelineState:gf_eng.p_m3_aff_h8x8[w.bits]];
+            [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:w.s offset:s_off atIndex:1]; [enc setBuffer:w.b offset:b_off atIndex:2];
+            [enc setBuffer:x offset:x_off atIndex:3]; [enc setBuffer:y offset:y_off atIndex:4]; [enc setBytes:&h8p length:sizeof(h8p) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((w.N + 63u) / 64u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (!(nax_eng && nax_eng->has_m5_nax) && M >= 32u && (w.kind == 11u || w.kind == 22u) && (w.K & 31u) == 0u && gf_eng.p_m3_fp8_h8x8) {
+            uint32_t fp8_m = (w.kind == 22u) ? 2u : (w.is_fp8_e5m2 ? 1u : 0u);
+            struct { uint32_t M, N, K, bits, gs, wpr; float gm; uint32_t ak; } fp = { M, w.N, w.K, fp8_m, w.gs, w.wpr, 1.0f, 0u };
+            [enc setComputePipelineState:gf_eng.p_m3_fp8_h8x8];
+            [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:w.s offset:s_off atIndex:1];
+            [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3]; [enc setBytes:&fp length:sizeof(fp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((w.N + 63u) / 64u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (!(nax_eng && nax_eng->has_m5_nax) && M >= 32u && w.kind == 2u && (w.K & 31u) == 0u && gf_eng.p_m3_bf16_h8x8) {
+            struct { uint32_t M, N, K, wpr, gsh; } h8p = { M, w.N, w.K, 0u, 0u };
+            [enc setComputePipelineState:gf_eng.p_m3_bf16_h8x8];
+            [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
+            [enc setBuffer:y offset:y_off atIndex:2]; [enc setBytes:&h8p length:sizeof(h8p) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((w.N + 63u) / 64u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (w.kind == 22u) {
+            if (!strict_m1 && M >= 2u && p_qmxfp8_bm8) {
+                [enc setComputePipelineState:p_qmxfp8_bm8];
+                [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:w.s offset:s_off atIndex:1];
+                [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3]; [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 3u) / 4u, (M + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:p_gmxfp8];
+                [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:w.s offset:s_off atIndex:1];
+                [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3]; [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        } else if (w.kind == 4u) {
+            if (!strict_m1 && M >= 2u && (w.bits == 2u || w.bits == 4u || w.bits == 6u || w.bits == 8u) && (w.K & 15u) == 0u && (w.gs & 15u) == 0u) {
+                [enc setComputePipelineState:(M <= 32u ? p_qaff16_bm8 : p_qaff16_sx4)];
+                [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:w.s offset:s_off atIndex:1]; [enc setBuffer:w.b offset:b_off atIndex:2];
+                [enc setBuffer:x offset:x_off atIndex:3]; [enc setBuffer:y offset:y_off atIndex:4]; [enc setBytes:&gp length:sizeof(gp) atIndex:5];
+                if (M <= 32u) [enc dispatchThreadgroups:MTLSizeMake((w.N + 3u) / 4u, (M + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                else [enc dispatchThreadgroups:MTLSizeMake((w.N + 15u) / 16u, (M + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else if (!strict_m1 && M >= 2u && (w.bits == 3u || w.bits == 5u) && (w.K & 31u) == 0u && (w.gs & 31u) == 0u) {
+                [enc setComputePipelineState:(M <= 32u ? p_qaff32_bm8 : p_qaff32_sx4)];
+                [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:w.s offset:s_off atIndex:1]; [enc setBuffer:w.b offset:b_off atIndex:2];
+                [enc setBuffer:x offset:x_off atIndex:3]; [enc setBuffer:y offset:y_off atIndex:4]; [enc setBytes:&gp length:sizeof(gp) atIndex:5];
+                if (M <= 32u) [enc dispatchThreadgroups:MTLSizeMake((w.N + 3u) / 4u, (M + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                else [enc dispatchThreadgroups:MTLSizeMake((w.N + 15u) / 16u, (M + 3u) / 4u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else if ((w.bits == 2u || w.bits == 4u || w.bits == 6u || w.bits == 8u) && (w.K & 15u) == 0u && (w.gs & 15u) == 0u) {
+                [enc setComputePipelineState:p_qmv4r];
+                [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:w.s offset:s_off atIndex:1]; [enc setBuffer:w.b offset:b_off atIndex:2];
+                [enc setBuffer:x offset:x_off atIndex:3]; [enc setBuffer:y offset:y_off atIndex:4]; [enc setBytes:&gp length:sizeof(gp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            } else if ((w.bits == 3u || w.bits == 5u) && (w.K & 31u) == 0u && (w.gs & 31u) == 0u) {
+                [enc setComputePipelineState:p_qmv5_2r];
+                [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:w.s offset:s_off atIndex:1]; [enc setBuffer:w.b offset:b_off atIndex:2];
+                [enc setBuffer:x offset:x_off atIndex:3]; [enc setBuffer:y offset:y_off atIndex:4]; [enc setBytes:&gp length:sizeof(gp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 3u) / 4u, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            } else {
+                [enc setComputePipelineState:p_gaff];
+                [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:w.s offset:s_off atIndex:1]; [enc setBuffer:w.b offset:b_off atIndex:2];
+                [enc setBuffer:x offset:x_off atIndex:3]; [enc setBuffer:y offset:y_off atIndex:4]; [enc setBytes:&gp length:sizeof(gp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        } else if (w.kind == 2u) {
+            if (!strict_m1 && M >= 16u && nax_eng && nax_eng->has_m5_nax && nax_eng->p_nax_bf16_bm16 && (w.K & 63u) == 0u) {
+                struct { uint32_t M, N, K, bits, wpr, gsh, sk, cs; } n16p = { M, w.N, w.K, 16u, 0u, 6u, 1u, 0u };
+                [enc setComputePipelineState:nax_eng->p_nax_bf16_bm16];
+                [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
+                [enc setBuffer:y offset:y_off atIndex:2]; [enc setBytes:&n16p length:sizeof(n16p) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 63u) / 64u, (M + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (!strict_m1 && M >= 2u) {
+                [enc setComputePipelineState:p_gbf_bm8];
+                [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1]; [enc setBuffer:y offset:y_off atIndex:2];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 3u) / 4u, (M + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (w.N <= 512u && (w.K & 7u) == 0u && p_gbf_2r) {
+                [enc setComputePipelineState:p_gbf_2r];
+                [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1]; [enc setBuffer:y offset:y_off atIndex:2];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 3u) / 4u, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            } else {
+                [enc setComputePipelineState:p_gbf];
+                [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1]; [enc setBuffer:y offset:y_off atIndex:2];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        } else if (w.kind == 11u) {
+            [enc setComputePipelineState:p_gfp8];
+            [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:w.s offset:s_off atIndex:1];
+            [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3]; [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((w.N + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else if (w.kind == 17u) {
+            struct { uint32_t M, N, K, nv, ak; float gm0, gm1; } fp4p = { M, w.N, w.K, w.bits, 0u, w.global_mult, 1.0f };
+            [enc setComputePipelineState:p_gfp4];
+            [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:w.s offset:s_off atIndex:1];
+            [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3]; [enc setBytes:&fp4p length:sizeof(fp4p) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((w.N + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else if (w.kind == 19u) {
+            [enc setComputePipelineState:p_gguf_ext];
+            [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:b_iq_grids offset:0 atIndex:1];
+            [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3]; [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((w.N + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            id<MTLComputePipelineState> pl =
+                (w.kind == 1u) ? p_gf32 : (w.kind == 3u) ? p_gf16 :
+                (w.kind == 5u) ? p_gq40 : (w.kind == 6u) ? p_gq50 : (w.kind == 7u) ? p_gq80 :
+                (w.kind == 8u) ? p_gq4k : (w.kind == 9u) ? p_gq5k : (w.kind == 10u) ? p_gq6k :
+                (w.kind == 12u) ? p_giq4 : (w.kind == 13u) ? p_gq41 : (w.kind == 14u) ? p_gq51 :
+                (w.kind == 15u) ? p_gq2k : (w.kind == 16u) ? p_gq3k : p_gbf;
+            [enc setComputePipelineState:pl];
+            [enc setBuffer:w.w offset:w_off atIndex:0]; [enc setBuffer:x offset:x_off atIndex:1];
+            [enc setBuffer:y offset:y_off atIndex:2]; [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((w.N + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        if (w.bias && !bias_done && p_bias) {
+            struct { uint32_t M, N; } bp = { M, w.N };
+            [enc setComputePipelineState:p_bias];
+            [enc setBuffer:y offset:y_off atIndex:0]; [enc setBuffer:w.bias offset:0 atIndex:1]; [enc setBytes:&bp length:sizeof(bp) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(w.N, M, 1) threadsPerThreadgroup:MTLSizeMake(std::min(256u, w.N), 1, 1)];
+        }
+    }
+
+    void enc_argmax(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> logits, NSUInteger log_off,
+                    id<MTLBuffer> out_id, uint32_t V) const {
+        struct { uint32_t n, kind; } ap = { V, 0u };
+        [enc setComputePipelineState:p_argmax];
+        [enc setBuffer:logits offset:log_off atIndex:0];
+        [enc setBuffer:out_id offset:0 atIndex:1];
+        [enc setBytes:&ap length:sizeof(ap) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+};
+
+struct BeFrontierRunOpts {
+    std::string model_dir, ids_str, engram_mode, engram_dir, spec_mode, draft_dir;
+    double engram_ram_gb = 0.0;
+    uint32_t gen_n = 16u, max_seq = 1024u, prompt_len_arg = 0u, prefill_chunk_arg = 0u;
+    bool engram_vram = false, spec_on = false, spec_parity = false, profile_ms = false, metal_aot_on = true;
+    std::chrono::steady_clock::time_point t_load0;
+};
+
+/* ============================================================================
+ * Wave 20B Integrated Runner: DeepSeek-V4.1-Flash-1214 (40L mHC + MLA/DSA +
+ *   384E JANGHT/NVFP4/MXFP4 MoE + L1/L14 Engram SSD/RAM/VRAM + Configless DSpark)
+ * ============================================================================ */
+static int be_metal_run_deepseek_v41(
+    id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> eng_lib,
+    BeMetalAotLibraryCache* aot_cache, BeMetalNaxEngine* nax_eng,
+    const std::unordered_map<std::string, TensorInfo>& ts,
+    const JVal* cfg_j, const JVal* rcfg_j,
+    const BeFrontierRunOpts& opts, BeV2ServiceBridge* v2_bridge)
+{
+    BeMetalDS41 ds41;
+    if (!ds41.init(dev, opts.metal_aot_on ? aot_cache : nullptr)) {
+        fprintf(stderr, "Failed to initialize BeMetalDS41 pipelines\n");
+        return 1;
+    }
+
+    /* 1. Parse BeDS41Config & optional jang_config.json */
+    BeDS41Config& c = ds41.cfg;
+    if (cfg_j) {
+        c.num_hidden_layers       = (uint32_t)cfg_j->i64("num_hidden_layers", c.num_hidden_layers);
+        c.hidden_size             = (uint32_t)cfg_j->i64("hidden_size", c.hidden_size);
+        c.moe_intermediate_size   = (uint32_t)cfg_j->i64("moe_intermediate_size", c.moe_intermediate_size);
+        c.n_routed_experts        = (uint32_t)cfg_j->i64("n_routed_experts", c.n_routed_experts);
+        c.n_shared_experts        = (uint32_t)cfg_j->i64("n_shared_experts", c.n_shared_experts);
+        c.num_experts_per_tok     = (uint32_t)cfg_j->i64("num_experts_per_tok", c.num_experts_per_tok);
+        c.norm_topk_prob          = cfg_j->boolean("norm_topk_prob", c.norm_topk_prob);
+        c.routed_scaling_factor   = (float)cfg_j->f64("routed_scaling_factor", c.routed_scaling_factor);
+        c.swiglu_limit            = (float)cfg_j->f64("swiglu_limit", c.swiglu_limit);
+        c.rms_norm_eps            = (float)cfg_j->f64("rms_norm_eps", c.rms_norm_eps);
+        c.vocab_size              = (uint32_t)cfg_j->i64("vocab_size", c.vocab_size);
+        c.num_attention_heads     = (uint32_t)cfg_j->i64("num_attention_heads", c.num_attention_heads);
+        c.head_dim                = (uint32_t)cfg_j->i64("head_dim", c.head_dim);
+        c.qk_rope_head_dim        = (uint32_t)cfg_j->i64("qk_rope_head_dim", c.qk_rope_head_dim);
+        c.q_lora_rank             = (uint32_t)cfg_j->i64("q_lora_rank", c.q_lora_rank);
+        c.o_lora_rank             = (uint32_t)cfg_j->i64("o_lora_rank", c.o_lora_rank);
+        c.o_groups                = (uint32_t)cfg_j->i64("o_groups", c.o_groups);
+        c.sliding_window          = (uint32_t)cfg_j->i64("sliding_window", c.sliding_window);
+        c.rope_theta              = cfg_j->f64("rope_theta", c.rope_theta);
+        c.compress_rope_theta     = cfg_j->f64("compress_rope_theta", c.compress_rope_theta);
+        c.index_n_heads           = (uint32_t)cfg_j->i64("index_n_heads", c.index_n_heads);
+        c.index_head_dim          = (uint32_t)cfg_j->i64("index_head_dim", c.index_head_dim);
+        c.index_topk              = (uint32_t)cfg_j->i64("index_topk", c.index_topk);
+        c.hc_mult                 = (uint32_t)cfg_j->i64("hc_mult", c.hc_mult);
+        c.hc_sinkhorn_iters       = (uint32_t)cfg_j->i64("hc_sinkhorn_iters", c.hc_sinkhorn_iters);
+        c.hc_eps                  = (float)cfg_j->f64("hc_eps", c.hc_eps);
+        c.engram_n_heads          = (uint32_t)cfg_j->i64("engram_n_heads", c.engram_n_heads);
+        c.engram_head_dim         = (uint32_t)cfg_j->i64("engram_head_dim", c.engram_head_dim);
+        c.dspark_block_size       = (uint32_t)cfg_j->i64("dspark_block_size", c.dspark_block_size);
+        c.dspark_noise_token_id   = (uint32_t)cfg_j->i64("dspark_noise_token_id", c.dspark_noise_token_id);
+        c.dspark_markov_rank      = (uint32_t)cfg_j->i64("dspark_markov_rank", c.dspark_markov_rank);
+        c.dspark_n_routed_experts = (uint32_t)cfg_j->i64("dspark_n_routed_experts", c.dspark_n_routed_experts);
+        c.dspark_num_experts_per_tok = (uint32_t)cfg_j->i64("dspark_num_experts_per_tok", c.dspark_num_experts_per_tok);
+        if (const JVal* rs = cfg_j->get("rope_scaling"); rs && rs->kind == JVal::Obj) {
+            c.yarn_factor       = rs->f64("factor", c.yarn_factor);
+            c.yarn_orig_max_pos = (uint32_t)rs->i64("original_max_position_embeddings", c.yarn_orig_max_pos);
+            c.yarn_beta_fast    = rs->f64("beta_fast", c.yarn_beta_fast);
+            c.yarn_beta_slow    = rs->f64("beta_slow", c.yarn_beta_slow);
+        }
+        if (const JVal* cr = cfg_j->get("compress_ratios"); cr && cr->kind == JVal::Arr) {
+            for (size_t i = 0; i < cr->arr.size() && i < 40u; ++i)
+                c.compress_ratios[i] = (uint32_t)llround(cr->arr[i].num);
+        }
+        auto read_u32_arr = [&](const char* k, std::vector<uint32_t>& dst) {
+            if (const JVal* a = cfg_j->get(k); a && a->kind == JVal::Arr && !a->arr.empty()) {
+                dst.clear();
+                for (const auto& el : a->arr) dst.push_back((uint32_t)llround(el.num));
+            }
+        };
+        read_u32_arr("kv_source_layer_ids", c.kv_source_layer_ids);
+        read_u32_arr("index_source_layer_ids", c.index_source_layer_ids);
+        read_u32_arr("engram_layer_ids", c.engram_layer_ids);
+        read_u32_arr("dspark_target_layer_ids", c.dspark_target_layer_ids);
+    }
+    (void)rcfg_j;
+    (void)ds41.jangtq2_cfg.load_file(opts.model_dir + "/jang_config.json");
+
+    const uint32_t L = c.num_hidden_layers, D = c.hidden_size, V = c.vocab_size;
+    const uint32_t QH = c.num_attention_heads, HD = c.head_dim, PE = c.qk_rope_head_dim;
+    const uint32_t q_lora = c.q_lora_rank, o_lora = c.o_lora_rank, o_grp = c.o_groups;
+    const uint32_t grp_in = (QH * HD) / o_grp;
+    const uint32_t E = c.n_routed_experts, top_k = c.num_experts_per_tok, I = c.moe_intermediate_size;
+    const uint32_t SWA = c.sliding_window;
+    const uint32_t idx_H = c.index_n_heads, idx_D = c.index_head_dim, idx_topk = c.index_topk;
+    const uint32_t max_seq = std::max<uint32_t>(opts.max_seq, 256u);
+    const uint32_t max_m = std::min<uint32_t>(opts.prefill_chunk_arg ? opts.prefill_chunk_arg : 512u, max_seq);
+
+    BeMetalFrontierLinCtx lin;
+    if (!lin.init(dev, queue, eng_lib, nax_eng, opts.metal_aot_on ? aot_cache : nullptr, max_m, std::max<uint32_t>(16384u, 3u * D))) {
+        fprintf(stderr, "Failed to initialize DS4.1 linear helper\n");
+        return 1;
+    }
+
+    uint64_t tot_bytes = 0ULL;
+    const std::string mpref = ts.count("embed.weight") ? "" : (ts.count("model.embed_tokens.weight") ? "model." : "");
+    MetalMatrix emb, head;
+    if (!load_mtl_matrix(dev, ts, mpref + (ts.count("embed.weight") ? "embed" : "embed_tokens"), V, D, emb, tot_bytes, 0u, false)) {
+        fprintf(stderr, "DS4.1: missing embed weight\n"); return 1;
+    }
+    if (!load_mtl_matrix(dev, ts, ts.count("head.weight") ? "head" : (mpref + "lm_head"), V, D, head, tot_bytes, 0u, false)) {
+        head = emb;
+    }
+    id<MTLBuffer> final_norm_bf = load_bf16_mtl_buf(dev, ts, ts.count("norm.weight") ? "norm.weight" : (mpref + "norm.weight"), tot_bytes);
+
+    auto infer_jang_codec = [&](uint32_t K, uint32_t words, const std::string& pfx) -> BeDS41ExpertCodec {
+        if (ts.count(pfx + ".cb_packed")) return BE_DS41_CODEC_CB2;
+        if (ts.count(pfx + ".jh_packed")) return (words == be_ds41_jangh_words_per_row(K, 4u)) ? BE_DS41_CODEC_JH4 : BE_DS41_CODEC_JH2;
+        for (uint32_t bx2 = 2u; bx2 <= 6u; ++bx2) {
+            if (words == be_ds41_jangt_words_per_row(K, bx2)) return (BeDS41ExpertCodec)bx2;
+        }
+        return BE_DS41_CODEC_JT1_5;
+    };
+
+    struct Ds41ExpertSet {
+        uint32_t mode = 0u; /* 1=jangtq2, 2=fp4 (nvfp4/mxfp4) */
+        BeDS41ExpertCodec gu_codec = BE_DS41_CODEC_JT1, dn_codec = BE_DS41_CODEC_JT1_5;
+        uint32_t gu_words = 0u, dn_words = 0u, gu_out = 0u, dn_out = 0u;
+        bool is_nvfp4 = false;
+        id<MTLBuffer> g_pk = nil, g_sc = nil, g_wo = nil, g_oc = nil, g_su = nil, g_cb = nil, g_gs = nil;
+        id<MTLBuffer> u_pk = nil, u_sc = nil, u_wo = nil, u_oc = nil, u_su = nil, u_cb = nil, u_gs = nil;
+        id<MTLBuffer> d_pk = nil, d_sc = nil, d_wo = nil, d_oc = nil, d_su = nil, d_cs = nil, d_cb = nil, d_gs = nil;
+    };
+    auto load_expert_set = [&](const std::string& ep, uint32_t l_idx, uint32_t n_exp, Ds41ExpertSet& ex, bool use_jcfg) -> bool {
+        (void)n_exp;
+        std::string gp = ep + ".gate_proj", up = ep + ".up_proj", dp = ep + ".down_proj";
+        if (ts.count(gp + ".jt_packed") || ts.count(gp + ".jh_packed") || ts.count(gp + ".cb_packed")) {
+            ex.mode = 1u;
+            const std::string tag = ts.count(gp + ".jt_packed") ? "jt" : (ts.count(gp + ".jh_packed") ? "jh" : "cb");
+            const auto& gti = ts.at(gp + "." + tag + "_packed");
+            const auto& dti = ts.at(dp + "." + tag + "_packed");
+            ex.gu_words = (uint32_t)gti.shape.back();
+            ex.dn_words = (uint32_t)dti.shape.back();
+            if (use_jcfg && ds41.jangtq2_cfg.expert_widths.count(l_idx)) {
+                auto lw = ds41.jangtq2_cfg.expert_widths.at(l_idx);
+                ex.gu_codec = lw.gu; ex.dn_codec = lw.dn;
+            } else {
+                ex.gu_codec = infer_jang_codec(D, ex.gu_words, gp);
+                ex.dn_codec = infer_jang_codec(I, ex.dn_words, dp);
+            }
+            /* Cross-verify inferred codec against actual packed word count */
+            if (ex.gu_codec >= 2u && ex.gu_codec <= 6u && ex.gu_words != be_ds41_jangt_words_per_row(D, (uint32_t)ex.gu_codec))
+                ex.gu_codec = infer_jang_codec(D, ex.gu_words, gp);
+            if (ex.dn_codec >= 2u && ex.dn_codec <= 6u && ex.dn_words != be_ds41_jangt_words_per_row(I, (uint32_t)ex.dn_codec))
+                ex.dn_codec = infer_jang_codec(I, ex.dn_words, dp);
+            ex.g_pk = load_raw_mtl_buf(dev, ts, gp + "." + tag + "_packed", tot_bytes);
+            ex.g_sc = load_raw_mtl_buf(dev, ts, gp + "." + tag + "_scale", tot_bytes);
+            ex.g_su = load_vec_f32_mtl(dev, ts, gp + "." + tag + "_su", tot_bytes);
+            ex.g_oc = load_raw_mtl_buf(dev, ts, gp + "." + tag + "_ocol", tot_bytes);
+            ex.g_wo = load_raw_mtl_buf(dev, ts, gp + "." + tag + "_wout", tot_bytes);
+            ex.g_cb = load_vec_f32_mtl(dev, ts, gp + ".cb_table", tot_bytes);
+            if (ts.count(gp + "." + tag + "_ocol")) ex.gu_out = (uint32_t)ts.at(gp + "." + tag + "_ocol").shape.back();
+
+            ex.u_pk = load_raw_mtl_buf(dev, ts, up + "." + tag + "_packed", tot_bytes);
+            ex.u_sc = load_raw_mtl_buf(dev, ts, up + "." + tag + "_scale", tot_bytes);
+            ex.u_su = load_vec_f32_mtl(dev, ts, up + "." + tag + "_su", tot_bytes);
+            ex.u_oc = load_raw_mtl_buf(dev, ts, up + "." + tag + "_ocol", tot_bytes);
+            ex.u_wo = load_raw_mtl_buf(dev, ts, up + "." + tag + "_wout", tot_bytes);
+            ex.u_cb = load_vec_f32_mtl(dev, ts, up + ".cb_table", tot_bytes);
+
+            ex.d_pk = load_raw_mtl_buf(dev, ts, dp + "." + tag + "_packed", tot_bytes);
+            ex.d_sc = load_raw_mtl_buf(dev, ts, dp + "." + tag + "_scale", tot_bytes);
+            ex.d_su = load_vec_f32_mtl(dev, ts, dp + "." + tag + "_su", tot_bytes);
+            ex.d_cs = load_vec_f32_mtl(dev, ts, dp + "." + tag + "_cs", tot_bytes);
+            ex.d_oc = load_raw_mtl_buf(dev, ts, dp + "." + tag + "_ocol", tot_bytes);
+            ex.d_wo = load_raw_mtl_buf(dev, ts, dp + "." + tag + "_wout", tot_bytes);
+            ex.d_cb = load_vec_f32_mtl(dev, ts, dp + ".cb_table", tot_bytes);
+            if (ts.count(dp + "." + tag + "_ocol")) ex.dn_out = (uint32_t)ts.at(dp + "." + tag + "_ocol").shape.back();
+            return (ex.g_pk && ex.u_pk && ex.d_pk);
+        } else if (ts.count(gp + ".weight") && ts.count(gp + ".scales")) {
+            ex.mode = 2u;
+            const auto& gsc = ts.at(gp + ".scales");
+            ex.is_nvfp4 = (gsc.shape.back() == (uint64_t)(D / 16u)) || ts.count(gp + ".global_scale");
+            ex.g_pk = load_raw_mtl_buf(dev, ts, gp + ".weight", tot_bytes);
+            ex.g_sc = load_raw_mtl_buf(dev, ts, gp + ".scales", tot_bytes);
+            ex.g_gs = load_vec_f32_mtl(dev, ts, gp + ".global_scale", tot_bytes);
+            ex.u_pk = load_raw_mtl_buf(dev, ts, up + ".weight", tot_bytes);
+            ex.u_sc = load_raw_mtl_buf(dev, ts, up + ".scales", tot_bytes);
+            ex.u_gs = load_vec_f32_mtl(dev, ts, up + ".global_scale", tot_bytes);
+            ex.d_pk = load_raw_mtl_buf(dev, ts, dp + ".weight", tot_bytes);
+            ex.d_sc = load_raw_mtl_buf(dev, ts, dp + ".scales", tot_bytes);
+            ex.d_gs = load_vec_f32_mtl(dev, ts, dp + ".global_scale", tot_bytes);
+            return (ex.g_pk && ex.u_pk && ex.d_pk);
+        }
+        return false;
+    };
+
+    struct Ds41KvPool {
+        uint32_t src_layer = 0u, ratio = 2u, pool_len = 0u, carry_valid = 0u;
+        id<MTLBuffer> comp_norm_bf = nil, idx_wk_bf = nil, idx_knorm_bf = nil;
+        MetalMatrix comp_wkv, comp_wgate;
+        id<MTLBuffer> kv_pool_bf = nil, ik_pool_bf = nil;
+        id<MTLBuffer> carry_ckv = nil, carry_cgate = nil;
+        id<MTLBuffer> stage_ckv = nil, stage_cgate = nil; /* [8, HD] F32 for O(1) SpecDec rollback */
+    };
+    std::vector<Ds41KvPool> kv_pools(c.kv_source_layer_ids.size());
+    std::unordered_map<uint32_t, int> kv_src_map;
+    for (size_t pi = 0; pi < c.kv_source_layer_ids.size(); ++pi) {
+        uint32_t sl = c.kv_source_layer_ids[pi];
+        kv_src_map[sl] = (int)pi;
+        kv_pools[pi].src_layer = sl;
+        kv_pools[pi].ratio = (sl < 40u && c.compress_ratios[sl] > 0u) ? c.compress_ratios[sl] : 2u;
+        uint32_t cap = (max_seq / std::max(1u, kv_pools[pi].ratio)) + 4u;
+        kv_pools[pi].kv_pool_bf = [dev newBufferWithLength:(size_t)cap * HD * 2u options:MTLResourceStorageModeShared];
+        kv_pools[pi].ik_pool_bf = [dev newBufferWithLength:(size_t)cap * idx_D * 2u options:MTLResourceStorageModeShared];
+        kv_pools[pi].carry_ckv  = [dev newBufferWithLength:(size_t)HD * 4u options:MTLResourceStorageModeShared];
+        kv_pools[pi].carry_cgate = [dev newBufferWithLength:(size_t)HD * 4u options:MTLResourceStorageModeShared];
+        kv_pools[pi].stage_ckv  = [dev newBufferWithLength:(size_t)8u * HD * 4u options:MTLResourceStorageModeShared];
+        kv_pools[pi].stage_cgate = [dev newBufferWithLength:(size_t)8u * HD * 4u options:MTLResourceStorageModeShared];
+    }
+
+    struct Ds41Layer {
+        bool is_kv_src = false, is_idx_src = false, is_engram = false, uses_yarn = false;
+        int kv_pool_idx = -1, idx_src_layer = -1;
+        uint32_t ratio = 0u;
+        id<MTLBuffer> hc_attn_fn = nil, hc_attn_sc = nil, hc_attn_bs = nil;
+        id<MTLBuffer> hc_ffn_fn = nil, hc_ffn_sc = nil, hc_ffn_bs = nil;
+        id<MTLBuffer> attn_norm_bf = nil, ffn_norm_bf = nil, q_norm_bf = nil, kv_norm_bf = nil, attn_sink = nil;
+        MetalMatrix wq_a, wq_b, wkv, wo_a, wo_b;
+        MetalMatrix idx_wq_b, idx_weights_proj;
+        MetalMatrix eng_wkv;
+        id<MTLBuffer> eng_qw_bf = nil, eng_kw_bf = nil;
+        MetalMatrix router, sh_w1, sh_w2, sh_w3;
+        id<MTLBuffer> router_bias = nil;
+        Ds41ExpertSet ex;
+        id<MTLBuffer> swa_ring = nil; /* [128, 512] BF16 */
+    };
+
+    std::vector<Ds41Layer> layers(L);
+    int cur_kv_pool = -1, cur_idx_src = -1;
+    uint64_t kv_bytes = 0ULL;
+    for (uint32_t l = 0u; l < L; ++l) {
+        Ds41Layer& ly = layers[l];
+        std::string lp = mpref + "layers." + std::to_string(l);
+        ly.ratio = (l < 40u) ? c.compress_ratios[l] : 0u;
+        ly.uses_yarn = (ly.ratio > 0u);
+        if (kv_src_map.count(l)) { ly.is_kv_src = true; cur_kv_pool = kv_src_map[l]; }
+        ly.kv_pool_idx = (ly.ratio > 0u) ? cur_kv_pool : -1;
+        for (uint32_t il : c.index_source_layer_ids) if (il == l) { ly.is_idx_src = true; cur_idx_src = (int)l; }
+        ly.idx_src_layer = (ly.ratio > 0u) ? cur_idx_src : -1;
+        for (uint32_t el : c.engram_layer_ids) if (el == l) ly.is_engram = true;
+
+        ly.hc_attn_fn = load_vec_f32_mtl(dev, ts, lp + ".hc_attn_fn", tot_bytes);
+        ly.hc_attn_sc = load_vec_f32_mtl(dev, ts, lp + ".hc_attn_scale", tot_bytes);
+        ly.hc_attn_bs = load_vec_f32_mtl(dev, ts, lp + ".hc_attn_base", tot_bytes);
+        ly.hc_ffn_fn  = load_vec_f32_mtl(dev, ts, lp + ".hc_ffn_fn", tot_bytes);
+        ly.hc_ffn_sc  = load_vec_f32_mtl(dev, ts, lp + ".hc_ffn_scale", tot_bytes);
+        ly.hc_ffn_bs  = load_vec_f32_mtl(dev, ts, lp + ".hc_ffn_base", tot_bytes);
+        ly.attn_norm_bf = load_bf16_mtl_buf(dev, ts, lp + ".attn_norm.weight", tot_bytes);
+        ly.ffn_norm_bf  = load_bf16_mtl_buf(dev, ts, lp + ".ffn_norm.weight", tot_bytes);
+        ly.q_norm_bf    = load_bf16_mtl_buf(dev, ts, lp + ".attn.q_norm.weight", tot_bytes);
+        ly.kv_norm_bf   = load_bf16_mtl_buf(dev, ts, lp + ".attn.kv_norm.weight", tot_bytes);
+        ly.attn_sink    = load_vec_f32_mtl(dev, ts, lp + ".attn.attn_sink", tot_bytes);
+        if (!ly.attn_sink) {
+            ly.attn_sink = [dev newBufferWithLength:(size_t)QH * 4u options:MTLResourceStorageModeShared];
+            float* sp = (float*)[ly.attn_sink contents];
+            for (uint32_t h = 0; h < QH; ++h) sp[h] = -INFINITY;
+        }
+        load_mtl_matrix(dev, ts, lp + ".attn.wq_a", q_lora, D, ly.wq_a, tot_bytes);
+        load_mtl_matrix(dev, ts, lp + ".attn.wq_b", QH * HD, q_lora, ly.wq_b, tot_bytes);
+        load_mtl_matrix(dev, ts, lp + ".attn.wkv",  HD, D, ly.wkv, tot_bytes);
+        load_mtl_matrix(dev, ts, lp + ".attn.wo_a", o_grp * o_lora, grp_in, ly.wo_a, tot_bytes);
+        load_mtl_matrix(dev, ts, lp + ".attn.wo_b", D, o_grp * o_lora, ly.wo_b, tot_bytes);
+
+        if (ly.is_kv_src && ly.kv_pool_idx >= 0) {
+            auto& kp = kv_pools[ly.kv_pool_idx];
+            kp.comp_norm_bf = load_bf16_mtl_buf(dev, ts, lp + ".attn.compressor.norm.weight", tot_bytes);
+            load_mtl_matrix(dev, ts, lp + ".attn.compressor.wkv", HD, D, kp.comp_wkv, tot_bytes);
+            if (kp.ratio == 2u) load_mtl_matrix(dev, ts, lp + ".attn.compressor.wgate", HD, D, kp.comp_wgate, tot_bytes);
+            kp.idx_wk_bf = load_bf16_mtl_buf(dev, ts, lp + ".attn.indexer.wk.weight", tot_bytes);
+            kp.idx_knorm_bf = load_bf16_mtl_buf(dev, ts, lp + ".attn.indexer.k_norm.weight", tot_bytes);
+        }
+        if (ly.is_idx_src) {
+            load_mtl_matrix(dev, ts, lp + ".attn.indexer.wq_b", idx_H * idx_D, q_lora, ly.idx_wq_b, tot_bytes);
+            load_mtl_matrix(dev, ts, lp + ".attn.indexer.weights_proj", idx_H, D, ly.idx_weights_proj, tot_bytes);
+        }
+        if (ly.is_engram) {
+            const uint32_t eng_in = 3u * c.engram_n_heads * c.engram_head_dim; /* 6144 */
+            load_mtl_matrix(dev, ts, lp + ".engram.wkv", (c.hc_mult + 1u) * D, eng_in, ly.eng_wkv, tot_bytes);
+            ly.eng_qw_bf = load_bf16_mtl_buf(dev, ts, lp + ".engram.q_weight", tot_bytes);
+            ly.eng_kw_bf = load_bf16_mtl_buf(dev, ts, lp + ".engram.k_weight", tot_bytes);
+        }
+        load_mtl_matrix(dev, ts, lp + ".ffn.gate", E, D, ly.router, tot_bytes, 0u, false);
+        ly.router_bias = load_vec_f32_mtl(dev, ts, lp + ".ffn.gate.bias", tot_bytes);
+        if (!ly.router_bias) {
+            ly.router_bias = [dev newBufferWithLength:(size_t)E * 4u options:MTLResourceStorageModeShared];
+            memset([ly.router_bias contents], 0, (size_t)E * 4u);
+        }
+        load_mtl_matrix(dev, ts, lp + ".ffn.shared_experts.w1", I, D, ly.sh_w1, tot_bytes);
+        load_mtl_matrix(dev, ts, lp + ".ffn.shared_experts.w2", D, I, ly.sh_w2, tot_bytes);
+        load_mtl_matrix(dev, ts, lp + ".ffn.shared_experts.w3", I, D, ly.sh_w3, tot_bytes);
+        if (!load_expert_set(lp + ".ffn.experts", l, E, ly.ex, true)) {
+            fprintf(stderr, "DS4.1: failed loading routed experts at layer %u\n", l);
+            return 1;
+        }
+        ly.swa_ring = [dev newBufferWithLength:(size_t)SWA * HD * 2u options:MTLResourceStorageModeShared];
+        memset([ly.swa_ring contents], 0, (size_t)SWA * HD * 2u);
+        kv_bytes += (uint64_t)SWA * HD * 2u;
+    }
+    for (const auto& kp : kv_pools) kv_bytes += [kp.kv_pool_bf length] + [kp.ik_pool_bf length];
+
+    /* 2. Init Engram Runtime (SSD_NOCACHE / RAM_TIER / VRAM) */
+    BeDS41EngramRuntime engram_rt;
+    bool engram_ready = false;
+    {
+        std::string edir = opts.engram_dir.empty() ? (opts.model_dir + "/engram") : opts.engram_dir;
+        struct stat est{};
+        if (opts.engram_mode != "off" && ::stat((edir + "/engram_aux.safetensors").c_str(), &est) == 0) {
+            BeDS41EngramMode emode = BeDS41EngramMode::SSD_NOCACHE;
+            uint64_t ram_budget = 0ULL;
+            if (opts.engram_vram || opts.engram_mode == "vram") emode = BeDS41EngramMode::VRAM;
+            else if (opts.engram_ram_gb > 0.0 || opts.engram_mode == "ram" || opts.engram_mode == "tier") {
+                emode = BeDS41EngramMode::RAM_TIER;
+                ram_budget = (opts.engram_ram_gb > 0.0) ? (uint64_t)(opts.engram_ram_gb * 1024.0 * 1024.0 * 1024.0) : (4ULL << 30);
+            }
+            engram_ready = engram_rt.init_from_dir(edir, c.engram_layer_ids, c.engram_n_heads, c.engram_head_dim, emode, ram_budget);
+            if (engram_ready) {
+                const char* mstr = (emode == BeDS41EngramMode::VRAM) ? "vram" : ((emode == BeDS41EngramMode::RAM_TIER) ? "tier" : "ssd");
+                printf("METAL_ENGRAM family=deepseek_v41 mode=%s layers=%zu heads=%u hd=%u ram_mb=%.1f dir=%s\n",
+                       mstr, c.engram_layer_ids.size(), c.engram_n_heads, c.engram_head_dim,
+                       (double)ram_budget / (1024.0 * 1024.0), edir.c_str());
+            }
+        }
+    }
+
+    /* 3. Configless Standalone DSpark Drafter (`dspark/dspark.safetensors`) */
+    BeDS41DSparkHelper dspark_h;
+    struct DsparkMtpLayer {
+        id<MTLBuffer> hc_attn_fn = nil, hc_attn_sc = nil, hc_attn_bs = nil;
+        id<MTLBuffer> hc_ffn_fn = nil, hc_ffn_sc = nil, hc_ffn_bs = nil;
+        id<MTLBuffer> attn_norm_bf = nil, ffn_norm_bf = nil, q_norm_bf = nil, kv_norm_bf = nil, attn_sink = nil;
+        MetalMatrix wq_a, wq_b, wkv, wo_a, wo_b, router, sh_w1, sh_w2, sh_w3;
+        id<MTLBuffer> router_bias = nil;
+        Ds41ExpertSet ex;
+        id<MTLBuffer> win_kv = nil; /* [128, 512] BF16 */
+    };
+    std::vector<DsparkMtpLayer> dsp_layers;
+    MetalMatrix dsp_main_proj;
+    id<MTLBuffer> dsp_main_norm_bf = nil, dsp_final_norm_bf = nil;
+    id<MTLBuffer> dsp_markov_emb_bf = nil, dsp_markov_head_bf = nil, dsp_conf_proj_bf = nil;
+    id<MTLBuffer> dsp_taps_ring = nil; /* [128, 3, D] BF16 */
+    int32_t dsp_win_last_pos = -1, dsp_win_valid = 0;
+    if (opts.spec_on && (opts.spec_mode == "dspark" || opts.spec_mode == "auto" || opts.spec_mode == "on" || opts.spec_mode == "1")) {
+        if (dspark_h.open_configless(opts.model_dir, c)) {
+            std::unordered_map<std::string, TensorInfo> dts;
+            for (const auto& kv : dspark_h.index.tensors) {
+                TensorInfo ti;
+                ti.file = dspark_h.sidecar_path;
+                ti.dtype = kv.second.dtype;
+                ti.shape = kv.second.shape;
+                ti.off = kv.second.file_offset;
+                ti.len = kv.second.byte_length;
+                dts[kv.first] = std::move(ti);
+            }
+            uint64_t dsp_bytes = 0ULL;
+            auto load_dsp_raw = [&](const std::string& nm) { return load_raw_mtl_buf(dev, dts, nm, dsp_bytes); };
+            auto load_dsp_f32 = [&](const std::string& nm) { return load_vec_f32_mtl(dev, dts, nm, dsp_bytes); };
+            auto load_dsp_bf  = [&](const std::string& nm) { return load_bf16_mtl_buf(dev, dts, nm, dsp_bytes); };
+            load_mtl_matrix(dev, dts, "mtp.0.main_proj", D, 3u * D, dsp_main_proj, dsp_bytes);
+            dsp_main_norm_bf  = load_dsp_bf("mtp.0.main_norm.weight");
+            dsp_final_norm_bf = load_dsp_bf("mtp.2.norm.weight");
+            dsp_markov_emb_bf = load_dsp_bf("mtp.2.markov_head.embed.weight");
+            dsp_markov_head_bf = load_dsp_bf("mtp.2.markov_head.head.weight");
+            dsp_conf_proj_bf  = load_dsp_bf("mtp.2.confidence_head.proj.weight");
+            (void)dsp_conf_proj_bf;
+            dsp_layers.resize(3u);
+            bool dsp_ok = (dsp_main_proj.w != nil && dsp_main_norm_bf && dsp_final_norm_bf && dsp_markov_emb_bf && dsp_markov_head_bf);
+            for (uint32_t m = 0u; m < 3u && dsp_ok; ++m) {
+                auto& dl = dsp_layers[m];
+                std::string mp = "mtp." + std::to_string(m);
+                dl.hc_attn_fn = load_dsp_f32(mp + ".hc_attn_fn");
+                dl.hc_attn_sc = load_dsp_f32(mp + ".hc_attn_scale");
+                dl.hc_attn_bs = load_dsp_f32(mp + ".hc_attn_base");
+                dl.hc_ffn_fn  = load_dsp_f32(mp + ".hc_ffn_fn");
+                dl.hc_ffn_sc  = load_dsp_f32(mp + ".hc_ffn_scale");
+                dl.hc_ffn_bs  = load_dsp_f32(mp + ".hc_ffn_base");
+                dl.attn_norm_bf = load_dsp_bf(mp + ".attn_norm.weight");
+                dl.ffn_norm_bf  = load_dsp_bf(mp + ".ffn_norm.weight");
+                dl.q_norm_bf    = load_dsp_bf(mp + ".attn.q_norm.weight");
+                dl.kv_norm_bf   = load_dsp_bf(mp + ".attn.kv_norm.weight");
+                dl.attn_sink    = load_dsp_f32(mp + ".attn.attn_sink");
+                load_mtl_matrix(dev, dts, mp + ".attn.wq_a", q_lora, D, dl.wq_a, dsp_bytes);
+                load_mtl_matrix(dev, dts, mp + ".attn.wq_b", QH * HD, q_lora, dl.wq_b, dsp_bytes);
+                load_mtl_matrix(dev, dts, mp + ".attn.wkv",  HD, D, dl.wkv, dsp_bytes);
+                load_mtl_matrix(dev, dts, mp + ".attn.wo_a", o_grp * o_lora, grp_in, dl.wo_a, dsp_bytes);
+                load_mtl_matrix(dev, dts, mp + ".attn.wo_b", D, o_grp * o_lora, dl.wo_b, dsp_bytes);
+                load_mtl_matrix(dev, dts, mp + ".ffn.gate", dspark_h.n_routed_experts, D, dl.router, dsp_bytes, 0u, false);
+                dl.router_bias = load_dsp_f32(mp + ".ffn.gate.bias");
+                if (dts.count(mp + ".ffn.shared_experts.w1.weight")) {
+                    load_mtl_matrix(dev, dts, mp + ".ffn.shared_experts.w1", I, D, dl.sh_w1, dsp_bytes);
+                    load_mtl_matrix(dev, dts, mp + ".ffn.shared_experts.w2", D, I, dl.sh_w2, dsp_bytes);
+                    load_mtl_matrix(dev, dts, mp + ".ffn.shared_experts.w3", I, D, dl.sh_w3, dsp_bytes);
+                }
+                std::string gp = mp + ".ffn.experts.gate_proj", up = mp + ".ffn.experts.up_proj", dp = mp + ".ffn.experts.down_proj";
+                dl.ex.mode = 1u;
+                dl.ex.gu_words = (uint32_t)dts.at(gp + ".jt_packed").shape.back();
+                dl.ex.dn_words = (uint32_t)dts.at(dp + ".jt_packed").shape.back();
+                dl.ex.gu_codec = (dl.ex.gu_words == be_ds41_jangt_words_per_row(D, 2u)) ? BE_DS41_CODEC_JT1 : BE_DS41_CODEC_JT1_5;
+                dl.ex.dn_codec = (dl.ex.dn_words == be_ds41_jangt_words_per_row(I, 3u)) ? BE_DS41_CODEC_JT1_5 : BE_DS41_CODEC_JT1;
+                dl.ex.g_pk = load_dsp_raw(gp + ".jt_packed"); dl.ex.g_sc = load_dsp_raw(gp + ".jt_scale");
+                dl.ex.g_su = load_dsp_f32(gp + ".jt_su"); dl.ex.g_oc = load_dsp_raw(gp + ".jt_ocol"); dl.ex.g_wo = load_dsp_raw(gp + ".jt_wout");
+                if (dts.count(gp + ".jt_ocol")) dl.ex.gu_out = (uint32_t)dts.at(gp + ".jt_ocol").shape.back();
+                dl.ex.u_pk = load_dsp_raw(up + ".jt_packed"); dl.ex.u_sc = load_dsp_raw(up + ".jt_scale");
+                dl.ex.u_su = load_dsp_f32(up + ".jt_su"); dl.ex.u_oc = load_dsp_raw(up + ".jt_ocol"); dl.ex.u_wo = load_dsp_raw(up + ".jt_wout");
+                dl.ex.d_pk = load_dsp_raw(dp + ".jt_packed"); dl.ex.d_sc = load_dsp_raw(dp + ".jt_scale");
+                dl.ex.d_su = load_dsp_f32(dp + ".jt_su"); dl.ex.d_cs = load_dsp_f32(dp + ".jt_cs");
+                dl.ex.d_oc = load_dsp_raw(dp + ".jt_ocol"); dl.ex.d_wo = load_dsp_raw(dp + ".jt_wout");
+                if (dts.count(dp + ".jt_ocol")) dl.ex.dn_out = (uint32_t)dts.at(dp + ".jt_ocol").shape.back();
+                dl.win_kv = [dev newBufferWithLength:(size_t)SWA * HD * 2u options:MTLResourceStorageModeShared];
+                memset([dl.win_kv contents], 0, (size_t)SWA * HD * 2u);
+                if (!dl.ex.g_pk || !dl.ex.u_pk || !dl.ex.d_pk) dsp_ok = false;
+            }
+            if (dsp_ok) {
+                tot_bytes += dsp_bytes;
+                dsp_taps_ring = [dev newBufferWithLength:(size_t)SWA * 3u * D * 2u options:MTLResourceStorageModeShared];
+                printf("METAL_DSPARK_READY path=%s layers=3 block=%u E=%u topk=%u wt=%.2fGB\n",
+                       dspark_h.sidecar_path.c_str(), dspark_h.block_size, dspark_h.n_routed_experts,
+                       dspark_h.num_experts_per_tok, (double)dsp_bytes / (1024.0 * 1024.0 * 1024.0));
+            } else {
+                dspark_h.loaded = false;
+                dsp_layers.clear();
+            }
+        }
+    }
+
+    /* 4. Allocate Scratch & RoPE Tables */
+    std::vector<float> rope_std_v = c.build_std_inv_freq();
+    std::vector<float> rope_yarn_v = c.build_yarn_inv_freq();
+    id<MTLBuffer> b_rope_std  = [dev newBufferWithBytes:rope_std_v.data() length:rope_std_v.size() * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_rope_yarn = [dev newBufferWithBytes:rope_yarn_v.data() length:rope_yarn_v.size() * 4u options:MTLResourceStorageModeShared];
+
+    const uint32_t max_routes = max_m * top_k;
+    const uint32_t max_pool = (max_seq / 1u) + 4u;
+    id<MTLBuffer> b_ids      = [dev newBufferWithLength:(size_t)max_m * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_pos      = [dev newBufferWithLength:(size_t)max_m * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_emb_f32  = [dev newBufferWithLength:(size_t)max_m * D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_h4_a     = [dev newBufferWithLength:(size_t)max_m * 4u * D * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_h4_b     = [dev newBufferWithLength:(size_t)max_m * 4u * D * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_pre_a    = [dev newBufferWithLength:(size_t)max_m * 4u * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_pre_b    = [dev newBufferWithLength:(size_t)max_m * 4u * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_pre_qtr  = [dev newBufferWithLength:(size_t)max_m * 4u * 4u options:MTLResourceStorageModeShared];
+    { float* pq = (float*)[b_pre_qtr contents]; for (size_t i = 0; i < (size_t)max_m * 4u; ++i) pq[i] = 0.25f; }
+    id<MTLBuffer> b_post     = [dev newBufferWithLength:(size_t)max_m * 4u * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_comb     = [dev newBufferWithLength:(size_t)max_m * 16u * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_mixes    = [dev newBufferWithLength:(size_t)max_m * 24u * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_coll     = [dev newBufferWithLength:(size_t)max_m * D * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_part     = [dev newBufferWithLength:(size_t)max_m * (D / 64u) * 26u * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_norm_bf  = [dev newBufferWithLength:(size_t)max_m * D * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_norm_f32 = [dev newBufferWithLength:(size_t)max_m * D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_branch   = [dev newBufferWithLength:(size_t)max_m * D * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_ql_f32   = [dev newBufferWithLength:(size_t)max_m * q_lora * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_ql_bf    = [dev newBufferWithLength:(size_t)max_m * q_lora * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_kv_f32   = [dev newBufferWithLength:(size_t)max_m * HD * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_kv_bf    = [dev newBufferWithLength:(size_t)max_m * HD * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_q_f32    = [dev newBufferWithLength:(size_t)max_m * QH * HD * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_q_bf     = [dev newBufferWithLength:(size_t)max_m * QH * HD * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_att_bf   = [dev newBufferWithLength:(size_t)max_m * QH * HD * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_oa_f32   = [dev newBufferWithLength:(size_t)max_m * o_grp * o_lora * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_ob_f32   = [dev newBufferWithLength:(size_t)max_m * D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_ckv_f32  = [dev newBufferWithLength:(size_t)max_m * HD * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_ckv_bf   = [dev newBufferWithLength:(size_t)max_m * HD * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_cg_f32   = [dev newBufferWithLength:(size_t)max_m * HD * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_cg_bf    = [dev newBufferWithLength:(size_t)max_m * HD * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_iq_f32   = [dev newBufferWithLength:(size_t)max_m * idx_H * idx_D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_iq_bf    = [dev newBufferWithLength:(size_t)max_m * idx_H * idx_D * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_iw_f32   = [dev newBufferWithLength:(size_t)max_m * idx_H * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_iw_bf    = [dev newBufferWithLength:(size_t)max_m * idx_H * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_idx_sc   = [dev newBufferWithLength:(size_t)max_m * max_pool * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_wi       = [dev newBufferWithLength:(size_t)max_m * SWA * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_ci       = [dev newBufferWithLength:(size_t)max_m * idx_topk * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_ci_tmp   = [dev newBufferWithLength:(size_t)max_m * ((max_pool + 1023u) / 1024u) * idx_topk * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_raw_cat  = [dev newBufferWithLength:(size_t)(SWA + max_m) * HD * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_sp_stats = [dev newBufferWithLength:(size_t)8u * QH * 32u * 8u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_sp_numer = [dev newBufferWithLength:(size_t)8u * QH * 32u * HD * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_eng_in   = [dev newBufferWithLength:(size_t)max_m * 3u * c.engram_n_heads * c.engram_head_dim * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_eng_kv_f = [dev newBufferWithLength:(size_t)max_m * (c.hc_mult + 1u) * D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_eng_kv_b = [dev newBufferWithLength:(size_t)max_m * (c.hc_mult + 1u) * D * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_rt_log   = [dev newBufferWithLength:(size_t)max_m * E * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_rt_ids   = [dev newBufferWithLength:(size_t)max_routes * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_rt_w     = [dev newBufferWithLength:(size_t)max_routes * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_sh_g     = [dev newBufferWithLength:(size_t)max_m * I * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_sh_u     = [dev newBufferWithLength:(size_t)max_m * I * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_sh_out   = [dev newBufferWithLength:(size_t)max_m * D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_moe_out  = [dev newBufferWithLength:(size_t)max_m * D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_moe_int  = [dev newBufferWithLength:(size_t)max_routes * I * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_moe_u    = [dev newBufferWithLength:(size_t)max_routes * I * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_moe_rot  = [dev newBufferWithLength:(size_t)max_routes * std::max(D, I) * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_moe_sdn  = [dev newBufferWithLength:(size_t)max_routes * D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_moe_off  = [dev newBufferWithLength:(size_t)(E + 1u) * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_moe_perm = [dev newBufferWithLength:(size_t)max_routes * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_moe_sids = [dev newBufferWithLength:(size_t)max_routes * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_moe_inv  = [dev newBufferWithLength:(size_t)max_routes * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_log      = [dev newBufferWithLength:(size_t)std::max<uint32_t>(8u, c.dspark_block_size) * V * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_log_bf   = [dev newBufferWithLength:(size_t)std::max<uint32_t>(8u, c.dspark_block_size) * V * 2u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_argm     = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_mkv_val  = [dev newBufferWithLength:256 * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_mkv_id   = [dev newBufferWithLength:256 * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_dsp_cat  = dspark_h.loaded ? [dev newBufferWithLength:(size_t)SWA * 3u * D * 4u options:MTLResourceStorageModeShared] : nil;
+
+    auto ds41_reset = [&]() {
+        for (auto& ly : layers) memset([ly.swa_ring contents], 0, [ly.swa_ring length]);
+        for (auto& kp : kv_pools) { kp.pool_len = 0u; kp.carry_valid = 0u; }
+        if (engram_ready) engram_rt.reset_history();
+        for (auto& dl : dsp_layers) memset([dl.win_kv contents], 0, [dl.win_kv length]);
+        dsp_win_last_pos = -1; dsp_win_valid = 0;
+    };
+
+    /* Helper: encode JANGHT or FP4 routed MoE for M tokens */
+    auto run_ds41_moe = [&](__strong id<MTLCommandBuffer>& cb, __strong id<MTLComputeCommandEncoder>& enc,
+                            const Ds41ExpertSet& ex, uint32_t n_exp, uint32_t tk,
+                            id<MTLBuffer> x_norm_f32, id<MTLBuffer> sh_out_opt, bool has_shared,
+                            id<MTLBuffer> out_bf16, uint32_t M) {
+        if (M <= 8u) {
+            if (ex.mode == 1u) {
+                auto mk_p = [&](BeDS41ExpertCodec cd, uint32_t K, uint32_t N, uint32_t words, uint32_t nout, bool hcs) {
+                    BeDS41JangDecP jp{};
+                    jp.M = M; jp.N = N; jp.K = K; jp.words = words;
+                    jp.experts = n_exp; jp.topk = tk; jp.codec = (uint32_t)cd;
+                    uint32_t bx2 = (jp.codec >= 2u && jp.codec <= 6u) ? jp.codec : 4u;
+                    jp.mult = be_ds41_jangt_mult(bx2);
+                    be_ds41_jangt_stats(bx2, jp.mean0, jp.mean1, jp.inv_std0, jp.inv_std1);
+                    jp.outliers = nout; jp.has_cs = hcs ? 1u : 0u;
+                    jp.has_outliers = (nout > 0u) ? 1u : 0u;
+                    jp.use_h32 = (jp.codec >= 12u) ? 1u : 0u;
+                    jp.swiglu_limit = c.swiglu_limit;
+                    return jp;
+                };
+                BeDS41JangDecP gup = mk_p(ex.gu_codec, D, I, ex.gu_words, ex.gu_out, false);
+                [enc setComputePipelineState:(M == 1u ? ds41.p_jang_pair_m1 : ds41.p_jang_pair_m8)];
+                [enc setBuffer:x_norm_f32 offset:0 atIndex:0];
+                [enc setBuffer:(ex.g_su ? ex.g_su : lin.b_dummy) offset:0 atIndex:1];
+                [enc setBuffer:lin.b_dummy offset:0 atIndex:2];
+                [enc setBuffer:(ex.g_oc ? ex.g_oc : lin.b_dummy) offset:0 atIndex:3];
+                [enc setBuffer:ex.g_pk offset:0 atIndex:4];
+                [enc setBuffer:ex.g_sc offset:0 atIndex:5];
+                [enc setBuffer:ex.g_sc offset:0 atIndex:6];
+                [enc setBuffer:(ex.g_wo ? ex.g_wo : lin.b_dummy) offset:0 atIndex:7];
+                [enc setBuffer:ex.u_pk offset:0 atIndex:8];
+                [enc setBuffer:ex.u_sc offset:0 atIndex:9];
+                [enc setBuffer:ex.u_sc offset:0 atIndex:10];
+                [enc setBuffer:(ex.u_wo ? ex.u_wo : lin.b_dummy) offset:0 atIndex:11];
+                [enc setBuffer:(ex.g_cb ? ex.g_cb : lin.b_dummy) offset:0 atIndex:12];
+                [enc setBuffer:(ex.u_cb ? ex.u_cb : lin.b_dummy) offset:0 atIndex:13];
+                [enc setBuffer:b_rt_ids offset:0 atIndex:14];
+                [enc setBuffer:b_moe_int offset:0 atIndex:15];
+                [enc setBytes:&gup length:sizeof(gup) atIndex:16];
+                [enc dispatchThreadgroups:MTLSizeMake((I + 15u) / 16u, tk, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                BeDS41JangDecP dnp = mk_p(ex.dn_codec, I, D, ex.dn_words, ex.dn_out, ex.d_cs != nil);
+                [enc setComputePipelineState:(M == 1u ? ds41.p_jang_down_m1 : ds41.p_jang_down_m8)];
+                [enc setBuffer:b_moe_int offset:0 atIndex:0];
+                [enc setBuffer:(ex.d_su ? ex.d_su : lin.b_dummy) offset:0 atIndex:1];
+                [enc setBuffer:(ex.d_cs ? ex.d_cs : lin.b_dummy) offset:0 atIndex:2];
+                [enc setBuffer:(ex.d_oc ? ex.d_oc : lin.b_dummy) offset:0 atIndex:3];
+                [enc setBuffer:ex.d_pk offset:0 atIndex:4];
+                [enc setBuffer:ex.d_sc offset:0 atIndex:5];
+                [enc setBuffer:ex.d_sc offset:0 atIndex:6];
+                [enc setBuffer:(ex.d_wo ? ex.d_wo : lin.b_dummy) offset:0 atIndex:7];
+                [enc setBuffer:(ex.d_cb ? ex.d_cb : lin.b_dummy) offset:0 atIndex:8];
+                [enc setBuffer:b_rt_ids offset:0 atIndex:9];
+                [enc setBuffer:b_rt_w offset:0 atIndex:10];
+                [enc setBuffer:b_moe_out offset:0 atIndex:11];
+                [enc setBytes:&dnp length:sizeof(dnp) atIndex:12];
+                if (M == 1u) [enc dispatchThreadgroups:MTLSizeMake((D + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                else [enc dispatchThreadgroups:MTLSizeMake((D + 15u) / 16u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                BeDS41Fp4MoeP fp{ M, I, D, n_exp, M * tk, tk, ex.is_nvfp4 ? 1u : 0u, c.swiglu_limit };
+                [enc setComputePipelineState:(M == 1u ? ds41.p_fp4_pair_m1 : ds41.p_fp4_pair_m8)];
+                [enc setBuffer:x_norm_f32 offset:0 atIndex:0];
+                [enc setBuffer:ex.g_pk offset:0 atIndex:1]; [enc setBuffer:ex.g_sc offset:0 atIndex:2];
+                [enc setBuffer:(ex.g_gs ? ex.g_gs : lin.b_dummy) offset:0 atIndex:3];
+                [enc setBuffer:ex.u_pk offset:0 atIndex:4]; [enc setBuffer:ex.u_sc offset:0 atIndex:5];
+                [enc setBuffer:(ex.u_gs ? ex.u_gs : lin.b_dummy) offset:0 atIndex:6];
+                [enc setBuffer:b_rt_ids offset:0 atIndex:7]; [enc setBuffer:b_moe_int offset:0 atIndex:8];
+                [enc setBytes:&fp length:sizeof(fp) atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake((I + 7u) / 8u, tk, M == 1u ? 1u : M) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                BeDS41Fp4MoeP fd{ M, D, I, n_exp, M * tk, tk, ex.is_nvfp4 ? 1u : 0u, c.swiglu_limit };
+                [enc setComputePipelineState:(M == 1u ? ds41.p_fp4_down_m1 : ds41.p_fp4_down_m8)];
+                [enc setBuffer:b_moe_int offset:0 atIndex:0];
+                [enc setBuffer:ex.d_pk offset:0 atIndex:1]; [enc setBuffer:ex.d_sc offset:0 atIndex:2];
+                [enc setBuffer:(ex.d_gs ? ex.d_gs : lin.b_dummy) offset:0 atIndex:3];
+                [enc setBuffer:b_rt_ids offset:0 atIndex:4]; [enc setBuffer:b_rt_w offset:0 atIndex:5];
+                [enc setBuffer:b_moe_out offset:0 atIndex:6]; [enc setBytes:&fd length:sizeof(fd) atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake((D + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+            uint32_t md = M * D;
+            if (has_shared) {
+                [enc setComputePipelineState:ds41.p_add_f32_bf16];
+                [enc setBuffer:b_moe_out offset:0 atIndex:0]; [enc setBuffer:sh_out_opt offset:0 atIndex:1];
+                [enc setBuffer:out_bf16 offset:0 atIndex:2]; [enc setBytes:&md length:4 atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(md, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:ds41.p_f32_to_bf16];
+                [enc setBuffer:b_moe_out offset:0 atIndex:0]; [enc setBuffer:out_bf16 offset:0 atIndex:1];
+                [enc setBytes:&md length:4 atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(md, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            return;
+        }
+
+        /* M > 8: Grouped Prefill MoE (M5 NAX / M3.2 GOLD h8x8) */
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        const uint32_t routes = M * tk;
+        const int32_t* rids = (const int32_t*)[b_rt_ids contents];
+        std::vector<uint32_t> cnt(n_exp, 0u);
+        for (uint32_t r = 0u; r < routes; ++r) {
+            int32_t e = rids[r];
+            if (e >= 0 && (uint32_t)e < n_exp) cnt[(uint32_t)e]++;
+        }
+        int32_t* off_p = (int32_t*)[b_moe_off contents];
+        std::vector<uint32_t> cur(n_exp, 0u);
+        uint32_t acc = 0u, tiles32 = 0u, tiles64 = 0u;
+        for (uint32_t e = 0u; e < n_exp; ++e) {
+            off_p[e] = (int32_t)acc;
+            cur[e] = acc;
+            tiles32 += (cnt[e] + 31u) / 32u;
+            tiles64 += (cnt[e] + 63u) / 64u;
+            acc += cnt[e];
+        }
+        off_p[n_exp] = (int32_t)acc;
+        int32_t* perm_p = (int32_t*)[b_moe_perm contents];
+        int32_t* sids_p = (int32_t*)[b_moe_sids contents];
+        int32_t* inv_p  = (int32_t*)[b_moe_inv contents];
+        for (uint32_t r = 0u; r < routes; ++r) {
+            int32_t e = rids[r];
+            if (e >= 0 && (uint32_t)e < n_exp) {
+                uint32_t dst = cur[(uint32_t)e]++;
+                perm_p[dst] = (int32_t)r;
+                sids_p[dst] = e;
+                inv_p[r] = (int32_t)dst;
+            } else {
+                inv_p[r] = -1;
+            }
+        }
+        cb = [queue commandBufferWithUnretainedReferences];
+        enc = [cb computeCommandEncoder];
+        if (ex.mode == 1u) {
+            auto mk_mp = [&](BeDS41ExpertCodec cd, uint32_t K, uint32_t N, uint32_t words, uint32_t nout, uint32_t use_ip, uint32_t idiv) {
+                BeDS41JangMoeP mp{};
+                mp.N = N; mp.K = K; mp.words = words; mp.experts = n_exp; mp.routes = routes;
+                mp.codec = (uint32_t)cd;
+                uint32_t bx2 = (mp.codec >= 2u && mp.codec <= 6u) ? mp.codec : 4u;
+                mp.mult = be_ds41_jangt_mult(bx2);
+                be_ds41_jangt_stats(bx2, mp.mean0, mp.mean1, mp.inv_std0, mp.inv_std1);
+                mp.outliers = nout; mp.has_outliers = (nout > 0u) ? 1u : 0u;
+                mp.in_div = idiv; mp.swiglu_limit = c.swiglu_limit; mp.use_in_perm = use_ip;
+                return mp;
+            };
+            BeDS41JangRotP rp0{ D, routes, M, tk, n_exp, ex.gu_out, 0u, (uint32_t)ex.gu_codec >= 12u ? 1u : 0u, 1u, 1u, 0u, 0u };
+            [enc setComputePipelineState:ds41.p_jang_rot];
+            [enc setBuffer:x_norm_f32 offset:0 atIndex:0]; [enc setBuffer:(ex.g_su ? ex.g_su : lin.b_dummy) offset:0 atIndex:1];
+            [enc setBuffer:lin.b_dummy offset:0 atIndex:2]; [enc setBuffer:(ex.g_oc ? ex.g_oc : lin.b_dummy) offset:0 atIndex:3];
+            [enc setBuffer:b_moe_perm offset:0 atIndex:4]; [enc setBuffer:b_moe_sids offset:0 atIndex:5];
+            [enc setBuffer:b_moe_rot offset:0 atIndex:6]; [enc setBytes:&rp0 length:sizeof(rp0) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(routes, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            BeDS41JangMoeP gp = mk_mp(ex.gu_codec, D, I, ex.gu_words, ex.gu_out, 1u, tk);
+            ds41.encode_jangtq2_moe_prefill(enc, b_moe_rot, ex.g_pk, ex.g_sc, ex.g_sc, (ex.g_cb ? ex.g_cb : lin.b_dummy),
+                                            b_moe_off, x_norm_f32, (ex.g_oc ? ex.g_oc : lin.b_dummy), (ex.g_wo ? ex.g_wo : lin.b_dummy),
+                                            b_moe_perm, b_moe_int, gp, tiles32);
+            ds41.encode_jangtq2_moe_prefill(enc, b_moe_rot, ex.u_pk, ex.u_sc, ex.u_sc, (ex.u_cb ? ex.u_cb : lin.b_dummy),
+                                            b_moe_off, x_norm_f32, (ex.u_oc ? ex.u_oc : lin.b_dummy), (ex.u_wo ? ex.u_wo : lin.b_dummy),
+                                            b_moe_perm, b_moe_u, gp, tiles32);
+            uint32_t ri = routes * I; float lim = c.swiglu_limit;
+            [enc setComputePipelineState:ds41.p_swiglu_clamp10];
+            [enc setBuffer:b_moe_int offset:0 atIndex:0]; [enc setBuffer:b_moe_u offset:0 atIndex:1];
+            [enc setBuffer:b_moe_int offset:0 atIndex:2]; [enc setBytes:&ri length:4 atIndex:3]; [enc setBytes:&lim length:4 atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(ri, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            BeDS41JangRotP rp1{ I, routes, routes, 1u, n_exp, ex.dn_out, ex.d_cs != nil ? 1u : 0u, (uint32_t)ex.dn_codec >= 12u ? 1u : 0u, 0u, 1u, 0u, 0u };
+            [enc setComputePipelineState:ds41.p_jang_rot];
+            [enc setBuffer:b_moe_int offset:0 atIndex:0]; [enc setBuffer:(ex.d_su ? ex.d_su : lin.b_dummy) offset:0 atIndex:1];
+            [enc setBuffer:(ex.d_cs ? ex.d_cs : lin.b_dummy) offset:0 atIndex:2]; [enc setBuffer:(ex.d_oc ? ex.d_oc : lin.b_dummy) offset:0 atIndex:3];
+            [enc setBuffer:b_moe_perm offset:0 atIndex:4]; [enc setBuffer:b_moe_sids offset:0 atIndex:5];
+            [enc setBuffer:b_moe_rot offset:0 atIndex:6]; [enc setBytes:&rp1 length:sizeof(rp1) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(routes, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            BeDS41JangMoeP dp = mk_mp(ex.dn_codec, I, D, ex.dn_words, ex.dn_out, 0u, 1u);
+            ds41.encode_jangtq2_moe_prefill(enc, b_moe_rot, ex.d_pk, ex.d_sc, ex.d_sc, (ex.d_cb ? ex.d_cb : lin.b_dummy),
+                                            b_moe_off, b_moe_int, (ex.d_oc ? ex.d_oc : lin.b_dummy), (ex.d_wo ? ex.d_wo : lin.b_dummy),
+                                            b_moe_perm, b_moe_sdn, dp, tiles32);
+        } else {
+            uint32_t fp4_tiles = ds41.has_m5_nax ? tiles64 : tiles32;
+            uint32_t gargs[4] = { routes, D, tk, 1u };
+            [enc setComputePipelineState:ds41.p_moe_pf_gather];
+            [enc setBuffer:x_norm_f32 offset:0 atIndex:0]; [enc setBuffer:b_moe_perm offset:0 atIndex:1];
+            [enc setBuffer:b_moe_rot offset:0 atIndex:2]; [enc setBytes:gargs length:16 atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(D, routes, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            BeDS41Fp4MoeP fp{ M, I, D, n_exp, routes, tk, ex.is_nvfp4 ? 1u : 0u, c.swiglu_limit };
+            ds41.encode_fp4_moe_prefill(enc, b_moe_rot, ex.g_pk, ex.g_sc, (ex.g_gs ? ex.g_gs : lin.b_dummy), b_moe_off, b_moe_int, fp, fp4_tiles);
+            ds41.encode_fp4_moe_prefill(enc, b_moe_rot, ex.u_pk, ex.u_sc, (ex.u_gs ? ex.u_gs : lin.b_dummy), b_moe_off, b_moe_u, fp, fp4_tiles);
+            uint32_t ri = routes * I; float lim = c.swiglu_limit;
+            [enc setComputePipelineState:ds41.p_swiglu_clamp10];
+            [enc setBuffer:b_moe_int offset:0 atIndex:0]; [enc setBuffer:b_moe_u offset:0 atIndex:1];
+            [enc setBuffer:b_moe_int offset:0 atIndex:2]; [enc setBytes:&ri length:4 atIndex:3]; [enc setBytes:&lim length:4 atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(ri, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc setComputePipelineState:ds41.p_f32_to_bf16];
+            [enc setBuffer:b_moe_int offset:0 atIndex:0]; [enc setBuffer:b_moe_rot offset:0 atIndex:1]; [enc setBytes:&ri length:4 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(ri, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            BeDS41Fp4MoeP fd{ M, D, I, n_exp, routes, tk, ex.is_nvfp4 ? 1u : 0u, c.swiglu_limit };
+            ds41.encode_fp4_moe_prefill(enc, b_moe_rot, ex.d_pk, ex.d_sc, (ex.d_gs ? ex.d_gs : lin.b_dummy), b_moe_off, b_moe_sdn, fd, fp4_tiles);
+        }
+        uint32_t sp_u4[4] = { M, D, tk, has_shared ? 1u : 0u };
+        [enc setComputePipelineState:ds41.p_moe_pf_scatter];
+        [enc setBuffer:b_moe_sdn offset:0 atIndex:0]; [enc setBuffer:b_moe_inv offset:0 atIndex:1];
+        [enc setBuffer:b_rt_w offset:0 atIndex:2]; [enc setBuffer:(has_shared ? sh_out_opt : lin.b_dummy) offset:0 atIndex:3];
+        [enc setBuffer:out_bf16 offset:0 atIndex:4]; [enc setBytes:sp_u4 length:16 atIndex:5];
+        [enc dispatchThreads:MTLSizeMake(D, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    };
+
+    /* 5. Main 40-Layer Forward Pass (`M = 1..max_m`, `need_logits_all` for verify / single-last for prefill) */
+    double eng_wait_ms_tot = 0.0;
+    auto ds41_forward = [&](const int32_t* toks, uint32_t M, uint32_t start_pos,
+                            bool compute_logits, bool all_logits, bool commit_engram = true) -> int32_t {
+        if (M == 0u) return -1;
+        const bool strict_m1 = (M <= 8u && dspark_h.loaded && opts.spec_on);
+        memcpy([b_ids contents], toks, (size_t)M * 4u);
+        int32_t* pos_p = (int32_t*)[b_pos contents];
+        for (uint32_t m = 0u; m < M; ++m) pos_p[m] = (int32_t)(start_pos + m);
+
+        /* Pre-build SWA-128 window indices wi[M, 128] referencing b_raw_cat ([prev_ring(0..127), cur_kv(128..128+M-1)]) */
+        int32_t* wi_p = (int32_t*)[b_wi contents];
+        for (uint32_t m = 0u; m < M; ++m) {
+            uint32_t qp = start_pos + m;
+            uint32_t win_lo = (qp >= SWA) ? (qp - SWA + 1u) : 0u;
+            uint32_t win_cnt = qp - win_lo + 1u;
+            for (uint32_t w = 0u; w < SWA; ++w) {
+                if (w < win_cnt) {
+                    uint32_t kp = win_lo + w;
+                    wi_p[(size_t)m * SWA + w] = (kp >= start_pos) ? (int32_t)(SWA + (kp - start_pos)) : (int32_t)(kp & (SWA - 1u));
+                } else {
+                    wi_p[(size_t)m * SWA + w] = -1;
+                }
+            }
+        }
+
+        /* Kick off async Engram L1+L14 prefetch BEFORE L0 so L14 overlaps L2..L13! */
+        std::vector<int32_t> tok_vec(toks, toks + M);
+        if (engram_ready) engram_rt.begin_prefetch_all(tok_vec, start_pos);
+
+        id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        /* Embed + broadcast to 4-stream h4_cur + pre_cur = 0.25 */
+        lin.enc_embed(enc, emb, b_ids, 0, b_emb_f32, M, D, 1.0f);
+        uint32_t md2[2] = { M, D };
+        [enc setComputePipelineState:ds41.p_init_h4_f32];
+        [enc setBuffer:b_emb_f32 offset:0 atIndex:0]; [enc setBuffer:b_h4_a offset:0 atIndex:1];
+        [enc setBuffer:b_pre_a offset:0 atIndex:2]; [enc setBytes:md2 length:8 atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(D, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        id<MTLBuffer> h4_cur = b_h4_a, h4_next = b_h4_b;
+        id<MTLBuffer> pre_cur = b_pre_a, pre_next = b_pre_b;
+
+        /* Entry boundary for L0.attn: compute L0.attn (pre, post, comb), then collapse h4_cur with NEW pre_cur! */
+        auto encode_hc_collapse = [&](id<MTLComputeCommandEncoder> e, id<MTLBuffer> h4, id<MTLBuffer> pre_buf, id<MTLBuffer> rms_w, uint32_t rows) {
+            struct { uint32_t rows, dim; float eps; uint32_t out_f32; } cp = { rows, D, c.rms_norm_eps, 1u };
+            [e setComputePipelineState:ds41.p_hc_final_col];
+            [e setBuffer:h4 offset:0 atIndex:0]; [e setBuffer:pre_buf offset:0 atIndex:1];
+            [e setBuffer:rms_w offset:0 atIndex:2]; [e setBuffer:b_norm_f32 offset:0 atIndex:3];
+            [e setBuffer:b_norm_bf offset:0 atIndex:4]; [e setBytes:&cp length:sizeof(cp) atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        };
+        ds41.encode_hc_boundary(enc, h4_cur, b_branch, b_post, b_comb, h4_next, pre_cur,
+                                layers[0].hc_attn_fn, b_coll, b_part, layers[0].hc_attn_sc, layers[0].hc_attn_bs,
+                                b_mixes, pre_next, b_post, b_comb, layers[0].attn_norm_bf, b_norm_bf,
+                                M, D, false, c.hc_sinkhorn_iters, c.rms_norm_eps, c.hc_eps);
+        std::swap(pre_cur, pre_next);
+        encode_hc_collapse(enc, h4_cur, pre_cur, layers[0].attn_norm_bf, M);
+
+        const float attn_scale = 1.0f / sqrtf((float)HD);
+        for (uint32_t l = 0u; l < L; ++l) {
+            Ds41Layer& ly = layers[l];
+
+            /* --- A. Attention Sublayer (b_norm_f32 & b_norm_bf already collapsed with ly.attn pre_cur!) --- */
+            uint32_t md = M * D;
+
+            /* A1. KV Compressor & Indexer projections */
+            if (ly.is_kv_src && ly.kv_pool_idx >= 0) {
+                auto& kp = kv_pools[ly.kv_pool_idx];
+                lin.enc_lin(enc, kp.comp_wkv, b_norm_f32, 0, b_ckv_f32, 0, M, 0, 0, 0, strict_m1);
+                uint32_t mhd = M * HD;
+                [enc setComputePipelineState:ds41.p_f32_to_bf16];
+                [enc setBuffer:b_ckv_f32 offset:0 atIndex:0]; [enc setBuffer:b_ckv_bf offset:0 atIndex:1]; [enc setBytes:&mhd length:4 atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(mhd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (kp.ratio == 2u) {
+                    lin.enc_lin(enc, kp.comp_wgate, b_norm_f32, 0, b_cg_f32, 0, M, 0, 0, 0, strict_m1);
+                    [enc setComputePipelineState:ds41.p_f32_to_bf16];
+                    [enc setBuffer:b_cg_f32 offset:0 atIndex:0]; [enc setBuffer:b_cg_bf offset:0 atIndex:1]; [enc setBytes:&mhd length:4 atIndex:2];
+                    [enc dispatchThreads:MTLSizeMake(mhd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            }
+            if (ly.is_idx_src) {
+                lin.enc_lin(enc, ly.idx_weights_proj, b_norm_f32, 0, b_iw_f32, 0, M, 0, 0, 0, strict_m1);
+                uint32_t miw = M * idx_H;
+                [enc setComputePipelineState:ds41.p_f32_to_bf16];
+                [enc setBuffer:b_iw_f32 offset:0 atIndex:0]; [enc setBuffer:b_iw_bf offset:0 atIndex:1]; [enc setBytes:&miw length:4 atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(miw, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            /* A2. wq_a, wkv -> q_norm, kv_norm -> wq_b, idx_wq_b -> Forward RoPE */
+            lin.enc_lin(enc, ly.wq_a, b_norm_f32, 0, b_ql_f32, 0, M, 0, 0, 0, strict_m1);
+            lin.enc_lin(enc, ly.wkv,  b_norm_f32, 0, b_kv_f32, 0, M, 0, 0, 0, strict_m1);
+            uint32_t mql = M * q_lora, mhd = M * HD;
+            [enc setComputePipelineState:ds41.p_f32_to_bf16];
+            [enc setBuffer:b_ql_f32 offset:0 atIndex:0]; [enc setBuffer:b_ql_bf offset:0 atIndex:1]; [enc setBytes:&mql length:4 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(mql, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setBuffer:b_kv_f32 offset:0 atIndex:0]; [enc setBuffer:b_kv_bf offset:0 atIndex:1]; [enc setBytes:&mhd length:4 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(mhd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            struct { uint32_t rows, dim; float eps; uint32_t out_f32; } rnq = { M, q_lora, c.rms_norm_eps, 1u };
+            [enc setComputePipelineState:ds41.p_rmsnorm_bf16];
+            [enc setBuffer:b_ql_bf offset:0 atIndex:0]; [enc setBuffer:ly.q_norm_bf offset:0 atIndex:1];
+            [enc setBuffer:b_ql_bf offset:0 atIndex:2]; [enc setBuffer:b_ql_f32 offset:0 atIndex:3]; [enc setBytes:&rnq length:sizeof(rnq) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            struct { uint32_t rows, dim; float eps; uint32_t out_f32; } rnkv = { M, HD, c.rms_norm_eps, 0u };
+            [enc setBuffer:b_kv_bf offset:0 atIndex:0]; [enc setBuffer:ly.kv_norm_bf offset:0 atIndex:1];
+            [enc setBuffer:b_kv_bf offset:0 atIndex:2]; [enc setBuffer:b_kv_f32 offset:0 atIndex:3]; [enc setBytes:&rnkv length:sizeof(rnkv) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            lin.enc_lin(enc, ly.wq_b, b_ql_f32, 0, b_q_f32, 0, M, 0, 0, 0, strict_m1);
+            uint32_t mq = M * QH * HD;
+            [enc setComputePipelineState:ds41.p_f32_to_bf16];
+            [enc setBuffer:b_q_f32 offset:0 atIndex:0]; [enc setBuffer:b_q_bf offset:0 atIndex:1]; [enc setBytes:&mq length:4 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(mq, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            id<MTLBuffer> layer_inv = ly.uses_yarn ? b_rope_yarn : b_rope_std;
+            struct { uint32_t rows, heads, dim, rotary, start_pos, inverse, p0, p1; } rpq = { M, QH, HD, PE, start_pos, 0u, 0u, 0u };
+            [enc setComputePipelineState:ds41.p_rope_tail64];
+            [enc setBuffer:b_q_bf offset:0 atIndex:0]; [enc setBuffer:layer_inv offset:0 atIndex:1]; [enc setBytes:&rpq length:sizeof(rpq) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(PE >> 1u, QH, M) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+            struct { uint32_t rows, heads, dim, rotary, start_pos, inverse, p0, p1; } rpkv = { M, 1u, HD, PE, start_pos, 0u, 0u, 0u };
+            [enc setBuffer:b_kv_bf offset:0 atIndex:0]; [enc setBuffer:layer_inv offset:0 atIndex:1]; [enc setBytes:&rpkv length:sizeof(rpkv) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(PE >> 1u, 1, M) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+            if (ly.is_idx_src) {
+                lin.enc_lin(enc, ly.idx_wq_b, b_ql_f32, 0, b_iq_f32, 0, M, 0, 0, 0, strict_m1);
+                uint32_t miq = M * idx_H * idx_D;
+                [enc setComputePipelineState:ds41.p_f32_to_bf16];
+                [enc setBuffer:b_iq_f32 offset:0 atIndex:0]; [enc setBuffer:b_iq_bf offset:0 atIndex:1]; [enc setBytes:&miq length:4 atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(miq, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                struct { uint32_t rows, heads, dim, rotary, start_pos, inverse, p0, p1; } rpiq = { M, idx_H, idx_D, PE, start_pos, 0u, 0u, 0u };
+                [enc setComputePipelineState:ds41.p_rope_tail64];
+                [enc setBuffer:b_iq_bf offset:0 atIndex:0]; [enc setBuffer:b_rope_yarn offset:0 atIndex:1]; [enc setBytes:&rpiq length:sizeof(rpiq) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(PE >> 1u, idx_H, M) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
+
+            /* A3. Ratio-2 / Ratio-1 KV Compression into Shared Pool + Indexer Key Pool */
+            if (ly.is_kv_src && ly.kv_pool_idx >= 0) {
+                auto& kp = kv_pools[ly.kv_pool_idx];
+                uint32_t has_carry = (kp.ratio == 2u) ? kp.carry_valid : 0u;
+                uint32_t tot_in = has_carry + M;
+                uint32_t n_out = (kp.ratio == 2u) ? (tot_in >> 1u) : M;
+                uint32_t comp_start = kp.pool_len;
+                if (n_out > 0u) {
+                    struct { uint32_t ratio, comp_start, has_carry, n_out, do_ik; float rms_eps; uint32_t p0, p1; } cp = {
+                        kp.ratio, comp_start, has_carry, n_out, (kp.idx_wk_bf != nil) ? 1u : 0u, c.rms_norm_eps, 0u, 0u
+                    };
+                    [enc setComputePipelineState:ds41.p_kv_comp_fin];
+                    [enc setBuffer:b_ckv_bf offset:0 atIndex:0];
+                    [enc setBuffer:(kp.ratio == 2u ? b_cg_bf : b_ckv_bf) offset:0 atIndex:1];
+                    [enc setBuffer:kp.carry_ckv offset:0 atIndex:2];
+                    [enc setBuffer:kp.carry_cgate offset:0 atIndex:3];
+                    [enc setBuffer:kp.comp_norm_bf offset:0 atIndex:4];
+                    [enc setBuffer:(kp.idx_wk_bf ? kp.idx_wk_bf : lin.b_dummy) offset:0 atIndex:5];
+                    [enc setBuffer:(kp.idx_knorm_bf ? kp.idx_knorm_bf : lin.b_dummy) offset:0 atIndex:6];
+                    [enc setBuffer:b_rope_yarn offset:0 atIndex:7];
+                    [enc setBuffer:kp.kv_pool_bf offset:0 atIndex:8];
+                    [enc setBuffer:kp.ik_pool_bf offset:0 atIndex:9];
+                    [enc setBytes:&cp length:sizeof(cp) atIndex:10];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_out, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                kp.pool_len = comp_start + n_out;
+                if (kp.ratio == 2u) {
+                    bool out_carry = ((tot_in & 1u) != 0u);
+                    kp.carry_valid = out_carry ? 1u : 0u;
+                    bool need_stage = (strict_m1 && M > 1u && M <= 8u);
+                    if (out_carry || need_stage) {
+                        [enc endEncoding];
+                        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                        if (out_carry) {
+                            [blit copyFromBuffer:b_ckv_f32 sourceOffset:(NSUInteger)(M - 1u) * HD * 4u toBuffer:kp.carry_ckv destinationOffset:0 size:(NSUInteger)HD * 4u];
+                            [blit copyFromBuffer:b_cg_f32  sourceOffset:(NSUInteger)(M - 1u) * HD * 4u toBuffer:kp.carry_cgate destinationOffset:0 size:(NSUInteger)HD * 4u];
+                        }
+                        if (need_stage) {
+                            [blit copyFromBuffer:b_ckv_f32 sourceOffset:0 toBuffer:kp.stage_ckv destinationOffset:0 size:(NSUInteger)M * HD * 4u];
+                            [blit copyFromBuffer:b_cg_f32  sourceOffset:0 toBuffer:kp.stage_cgate destinationOffset:0 size:(NSUInteger)M * HD * 4u];
+                        }
+                        [blit endEncoding];
+                        enc = [cb computeCommandEncoder];
+                    }
+                }
+            }
+
+            /* A4. DSA Sparse Indexer Top-512 Selection (for index source layers) */
+            uint32_t pool_rows = (ly.kv_pool_idx >= 0) ? kv_pools[ly.kv_pool_idx].pool_len : 0u;
+            uint32_t picks = 0u;
+            if (ly.kv_pool_idx >= 0 && pool_rows > 0u) {
+                picks = std::min<uint32_t>(idx_topk, pool_rows);
+                if (ly.is_idx_src) {
+                    if (pool_rows <= idx_topk) {
+                        /* Every compressed key fits in top-512: deterministic direct indices! */
+                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        int32_t* cip = (int32_t*)[b_ci contents];
+                        for (uint32_t m = 0u; m < M; ++m) {
+                            uint32_t vis = (start_pos + m + 1u) / std::max(1u, ly.ratio);
+                            uint32_t lim = std::min(vis, pool_rows);
+                            for (uint32_t k = 0u; k < picks; ++k) cip[(size_t)m * picks + k] = (k < lim) ? (int32_t)k : -1;
+                        }
+                        cb = [queue commandBufferWithUnretainedReferences];
+                        enc = [cb computeCommandEncoder];
+                    } else {
+                        auto& kp = kv_pools[ly.kv_pool_idx];
+                        BeDS41IndexP ip{ M, idx_H, idx_D, pool_rows, 1.0f / 64.0f, 0u, 0u, 8u };
+                        ds41.encode_dsa_index(enc, b_iq_bf, kp.ik_pool_bf, b_iw_bf, lin.b_dummy, b_idx_sc, ip);
+                        uint32_t tiles = (pool_rows + 1023u) >> 10u;
+                        BeDS41SelectP sp{ M, pool_rows, idx_topk, start_pos, ly.ratio, 8u, 0u, 0u };
+                        [enc setComputePipelineState:ds41.p_dsa_topk_512];
+                        [enc setBuffer:b_idx_sc offset:0 atIndex:0]; [enc setBuffer:lin.b_dummy offset:0 atIndex:1];
+                        [enc setBuffer:(tiles == 1u ? b_ci : b_ci_tmp) offset:0 atIndex:2]; [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(tiles, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        id<MTLBuffer> cur_in = b_ci_tmp, cur_out = b_ci;
+                        uint32_t cur_lists = tiles;
+                        while (cur_lists > 1u) {
+                            uint32_t next_lists = (cur_lists + 1u) >> 1u;
+                            id<MTLBuffer> dst = (next_lists == 1u) ? b_ci : ((cur_in == b_ci_tmp) ? b_ci : b_ci_tmp);
+                            BeDS41MergeP mp{ M, pool_rows, cur_lists, idx_topk, idx_topk };
+                            [enc setComputePipelineState:ds41.p_dsa_select_merge];
+                            [enc setBuffer:b_idx_sc offset:0 atIndex:0]; [enc setBuffer:cur_in offset:0 atIndex:1];
+                            [enc setBuffer:dst offset:0 atIndex:2]; [enc setBytes:&mp length:sizeof(mp) atIndex:3];
+                            [enc dispatchThreads:MTLSizeMake(next_lists * idx_topk, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            cur_in = dst; cur_lists = next_lists;
+                            (void)cur_out;
+                        }
+                    }
+                }
+            }
+
+            /* A5. Stage [swa_ring, cur_kv] -> b_raw_cat & run Fused SWA-128 + DSA Attention + InvRoPE */
+            [enc endEncoding];
+            {
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                [blit copyFromBuffer:ly.swa_ring sourceOffset:0 toBuffer:b_raw_cat destinationOffset:0 size:(NSUInteger)SWA * HD * 2u];
+                [blit copyFromBuffer:b_kv_bf sourceOffset:0 toBuffer:b_raw_cat destinationOffset:(NSUInteger)SWA * HD * 2u size:(NSUInteger)M * HD * 2u];
+                /* Also commit cur_kv into circular ly.swa_ring for subsequent steps */
+                uint32_t keep = std::min(M, SWA);
+                uint32_t src_m0 = M - keep;
+                for (uint32_t k = 0u; k < keep; ) {
+                    uint32_t p_abs = start_pos + src_m0 + k;
+                    uint32_t slot = p_abs & (SWA - 1u);
+                    uint32_t run = std::min(keep - k, SWA - slot);
+                    [blit copyFromBuffer:b_kv_bf sourceOffset:(NSUInteger)(src_m0 + k) * HD * 2u
+                                toBuffer:ly.swa_ring destinationOffset:(NSUInteger)slot * HD * 2u
+                                    size:(NSUInteger)run * HD * 2u];
+                    k += run;
+                }
+                [blit endEncoding];
+            }
+            enc = [cb computeCommandEncoder];
+
+            id<MTLBuffer> pool_bf = (ly.kv_pool_idx >= 0) ? kv_pools[ly.kv_pool_idx].kv_pool_bf : b_raw_cat;
+            if (M <= 8u && (SWA + picks) >= 64u) {
+                uint32_t slots_per_blk = 32u;
+                uint32_t wb = (SWA + slots_per_blk - 1u) / slots_per_blk;
+                uint32_t pb = (picks > 0u) ? ((picks + slots_per_blk - 1u) / slots_per_blk) : 0u;
+                BeDS41SplitAttnP sp{
+                    M, QH, HD, SWA + M, SWA, picks, std::max(1u, pool_rows), attn_scale,
+                    slots_per_blk, wb + pb, wb, std::max(1u, picks), start_pos, ly.ratio, idx_topk, 1u
+                };
+                BeDS41SplitMergeP mp{ 3u, PE }; /* write out_bf16 with inverse RoPE, skip out_f32 */
+                ds41.encode_attend_split_decode(enc, b_q_bf, b_raw_cat, pool_bf, lin.b_dummy, lin.b_dummy,
+                                                b_wi, b_ci, b_sp_stats, b_sp_numer, ly.attn_sink, b_pos, layer_inv,
+                                                b_q_f32, b_att_bf, sp, mp);
+            } else {
+                BeDS41AttendP ap{ M, QH, SWA + M, SWA, picks, std::max(1u, pool_rows), PE, 0u, attn_scale, 1u, 0u, 0u };
+                ds41.encode_attend(enc, b_q_bf, b_raw_cat, pool_bf, lin.b_dummy, lin.b_dummy,
+                                   b_wi, b_ci, ly.attn_sink, b_pos, layer_inv, b_q_f32, b_att_bf, ap);
+            }
+
+            /* A6. Grouped wo_a ([M, 8, 4096] -> [M, 8, 1024]) -> wo_b ([M, 8192] -> [M, 5120]) */
+            if (ly.wo_a.kind == 22u && ds41.p_mxfp8_o_grp && M <= 16u) {
+                BeDS41OGroupP ogp{ M, o_grp, o_lora, grp_in };
+                [enc setComputePipelineState:ds41.p_mxfp8_o_grp];
+                [enc setBuffer:b_att_bf offset:0 atIndex:0]; [enc setBuffer:ly.wo_a.w offset:0 atIndex:1];
+                [enc setBuffer:ly.wo_a.s offset:0 atIndex:2]; [enc setBuffer:b_oa_f32 offset:0 atIndex:3];
+                [enc setBytes:&ogp length:sizeof(ogp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((o_lora + 3u) / 4u, o_grp, M) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (ly.wo_a.kind == 2u && ds41.p_o_group_proj && M <= 16u) {
+                BeDS41OGroupP ogp{ M, o_grp, o_lora, grp_in };
+                [enc setComputePipelineState:ds41.p_o_group_proj];
+                [enc setBuffer:b_att_bf offset:0 atIndex:0]; [enc setBuffer:ly.wo_a.w offset:0 atIndex:1];
+                [enc setBuffer:b_q_bf offset:0 atIndex:2]; [enc setBytes:&ogp length:sizeof(ogp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((o_lora + 3u) / 4u, o_grp, M) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                uint32_t moa = M * o_grp * o_lora;
+                [enc setComputePipelineState:ds41.p_bf16_to_f32];
+                [enc setBuffer:b_q_bf offset:0 atIndex:0]; [enc setBuffer:b_oa_f32 offset:0 atIndex:1]; [enc setBytes:&moa length:4 atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(moa, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                /* High-M prefill: transpose [M, 8, 4096] -> per-group [M, 4096] & run M5 NAX / M3.2 h8x8 via enc_lin! */
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                const uint16_t* src_bf = (const uint16_t*)[b_att_bf contents];
+                float* tmp_x = (float*)[b_q_f32 contents];
+                for (uint32_t g = 0u; g < o_grp; ++g) {
+                    for (uint32_t m = 0u; m < M; ++m) {
+                        const uint16_t* sr = src_bf + ((size_t)m * o_grp + g) * grp_in;
+                        float* dr = tmp_x + ((size_t)g * M + m) * grp_in;
+                        for (uint32_t j = 0u; j < grp_in; ++j) dr[j] = be_ds41_bf16_to_f32(sr[j]);
+                    }
+                }
+                cb = [queue commandBufferWithUnretainedReferences];
+                enc = [cb computeCommandEncoder];
+                MetalMatrix wg = ly.wo_a; wg.N = o_lora; wg.K = grp_in;
+                const size_t w_rb = [ly.wo_a.w length] / (o_grp * o_lora);
+                const size_t s_rb = ly.wo_a.s ? ([ly.wo_a.s length] / (o_grp * o_lora)) : 0u;
+                const size_t b_rb = ly.wo_a.b ? ([ly.wo_a.b length] / (o_grp * o_lora)) : 0u;
+                for (uint32_t g = 0u; g < o_grp; ++g) {
+                    lin.enc_lin(enc, wg, b_q_f32, (NSUInteger)g * M * grp_in * 4u,
+                                b_moe_sdn, (NSUInteger)g * M * o_lora * 4u, M,
+                                (NSUInteger)g * o_lora * w_rb, (NSUInteger)g * o_lora * s_rb, (NSUInteger)g * o_lora * b_rb);
+                }
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                const float* sy = (const float*)[b_moe_sdn contents];
+                float* dy = (float*)[b_oa_f32 contents];
+                for (uint32_t m = 0u; m < M; ++m)
+                    for (uint32_t g = 0u; g < o_grp; ++g)
+                        memcpy(dy + ((size_t)m * o_grp + g) * o_lora, sy + ((size_t)g * M + m) * o_lora, (size_t)o_lora * 4u);
+                cb = [queue commandBufferWithUnretainedReferences];
+                enc = [cb computeCommandEncoder];
+            }
+            lin.enc_lin(enc, ly.wo_b, b_oa_f32, 0, b_ob_f32, 0, M, 0, 0, 0, strict_m1);
+            [enc setComputePipelineState:ds41.p_f32_to_bf16];
+            [enc setBuffer:b_ob_f32 offset:0 atIndex:0]; [enc setBuffer:b_branch offset:0 atIndex:1]; [enc setBytes:&md length:4 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(md, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            /* --- B. Transition Attn -> FFN (2-launch ping-pong Sinkhorn-20 mHC + exact NEW pre collapse!) --- */
+            ds41.encode_hc_boundary(enc, h4_cur, b_branch, b_post, b_comb, h4_next, pre_cur,
+                                    ly.hc_ffn_fn, b_coll, b_part, ly.hc_ffn_sc, ly.hc_ffn_bs,
+                                    b_mixes, pre_next, b_post, b_comb, ly.ffn_norm_bf, b_norm_bf,
+                                    M, D, true, c.hc_sinkhorn_iters, c.rms_norm_eps, c.hc_eps);
+            std::swap(h4_cur, h4_next);
+            std::swap(pre_cur, pre_next);
+            encode_hc_collapse(enc, h4_cur, pre_cur, ly.ffn_norm_bf, M);
+
+            /* --- C. FFN Sublayer (Shared Expert + 384E Top-6 MoE) --- */
+
+            /* Shared expert */
+            bool has_sh = (ly.sh_w1.w != nil && ly.sh_w2.w != nil && ly.sh_w3.w != nil);
+            if (has_sh) {
+                lin.enc_lin(enc, ly.sh_w1, b_norm_f32, 0, b_sh_g, 0, M, 0, 0, 0, strict_m1);
+                lin.enc_lin(enc, ly.sh_w3, b_norm_f32, 0, b_sh_u, 0, M, 0, 0, 0, strict_m1);
+                uint32_t mi = M * I; float lim = c.swiglu_limit;
+                [enc setComputePipelineState:ds41.p_swiglu_clamp10];
+                [enc setBuffer:b_sh_g offset:0 atIndex:0]; [enc setBuffer:b_sh_u offset:0 atIndex:1];
+                [enc setBuffer:b_sh_g offset:0 atIndex:2]; [enc setBytes:&mi length:4 atIndex:3]; [enc setBytes:&lim length:4 atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(mi, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                lin.enc_lin(enc, ly.sh_w2, b_sh_g, 0, b_sh_out, 0, M, 0, 0, 0, strict_m1);
+            }
+
+            /* Router + Routed 384E MoE */
+            lin.enc_lin(enc, ly.router, b_norm_f32, 0, b_rt_log, 0, M, 0, 0, 0, strict_m1);
+            ds41.encode_router(enc, b_rt_log, ly.router_bias, b_rt_ids, b_rt_w, M, E, top_k, c.norm_topk_prob, c.routed_scaling_factor);
+            run_ds41_moe(cb, enc, ly.ex, E, top_k, b_norm_f32, b_sh_out, has_sh, b_branch, M);
+
+            /* --- D. Layer Exit Boundary (+ Engram injection before L1 / L14!) --- */
+            if (l + 1u == L) {
+                [enc setComputePipelineState:ds41.p_hc_post_expand];
+                [enc setBuffer:h4_cur offset:0 atIndex:0]; [enc setBuffer:b_branch offset:0 atIndex:1];
+                [enc setBuffer:b_post offset:0 atIndex:2]; [enc setBuffer:b_comb offset:0 atIndex:3];
+                [enc setBuffer:h4_next offset:0 atIndex:4]; [enc setBytes:md2 length:8 atIndex:5];
+                [enc dispatchThreads:MTLSizeMake(D, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                std::swap(h4_cur, h4_next);
+            } else if (layers[l + 1u].is_engram && engram_ready && layers[l + 1u].eng_wkv.w != nil) {
+                [enc setComputePipelineState:ds41.p_hc_post_expand];
+                [enc setBuffer:h4_cur offset:0 atIndex:0]; [enc setBuffer:b_branch offset:0 atIndex:1];
+                [enc setBuffer:b_post offset:0 atIndex:2]; [enc setBuffer:b_comb offset:0 atIndex:3];
+                [enc setBuffer:h4_next offset:0 atIndex:4]; [enc setBytes:md2 length:8 atIndex:5];
+                [enc dispatchThreads:MTLSizeMake(D, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                std::swap(h4_cur, h4_next);
+                [enc endEncoding]; [cb commit];
+
+                auto tw0 = std::chrono::steady_clock::now();
+                auto eng_rows = engram_rt.wait_layer(l + 1u);
+                eng_wait_ms_tot += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+
+                const uint32_t eng_in = 3u * c.engram_n_heads * c.engram_head_dim;
+                float* ef = (float*)[b_eng_in contents];
+                if (eng_rows && eng_rows->size() >= (size_t)M * eng_in) {
+                    const uint16_t* src = eng_rows->data();
+                    for (size_t i = 0; i < (size_t)M * eng_in; ++i) ef[i] = be_ds41_bf16_to_f32(src[i]);
+                } else {
+                    memset(ef, 0, (size_t)M * eng_in * 4u);
+                }
+
+                cb = [queue commandBufferWithUnretainedReferences];
+                enc = [cb computeCommandEncoder];
+                Ds41Layer& nly = layers[l + 1u];
+                lin.enc_lin(enc, nly.eng_wkv, b_eng_in, 0, b_eng_kv_f, 0, M, 0, 0, 0, strict_m1);
+                uint32_t nekv = M * (c.hc_mult + 1u) * D;
+                [enc setComputePipelineState:ds41.p_f32_to_bf16];
+                [enc setBuffer:b_eng_kv_f offset:0 atIndex:0]; [enc setBuffer:b_eng_kv_b offset:0 atIndex:1]; [enc setBytes:&nekv length:4 atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(nekv, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                BeDS41EngramP ep{ M, D, c.hc_mult, c.rms_norm_eps, 1.0f / (float)D, 1.0f / sqrtf((float)D) };
+                [enc setComputePipelineState:ds41.p_engram_gate];
+                [enc setBuffer:h4_cur offset:0 atIndex:0]; [enc setBuffer:b_eng_kv_b offset:0 atIndex:1];
+                [enc setBuffer:nly.eng_qw_bf offset:0 atIndex:2]; [enc setBuffer:nly.eng_kw_bf offset:0 atIndex:3];
+                [enc setBuffer:h4_next offset:0 atIndex:4]; [enc setBytes:&ep length:sizeof(ep) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(M, c.hc_mult, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                std::swap(h4_cur, h4_next);
+
+                ds41.encode_hc_boundary(enc, h4_cur, b_branch, b_post, b_comb, h4_next, pre_cur,
+                                        nly.hc_attn_fn, b_coll, b_part, nly.hc_attn_sc, nly.hc_attn_bs,
+                                        b_mixes, pre_next, b_post, b_comb, nly.attn_norm_bf, b_norm_bf,
+                                        M, D, false, c.hc_sinkhorn_iters, c.rms_norm_eps, c.hc_eps);
+                std::swap(pre_cur, pre_next);
+                encode_hc_collapse(enc, h4_cur, pre_cur, nly.attn_norm_bf, M);
+            } else {
+                Ds41Layer& nly = layers[l + 1u];
+                ds41.encode_hc_boundary(enc, h4_cur, b_branch, b_post, b_comb, h4_next, pre_cur,
+                                        nly.hc_attn_fn, b_coll, b_part, nly.hc_attn_sc, nly.hc_attn_bs,
+                                        b_mixes, pre_next, b_post, b_comb, nly.attn_norm_bf, b_norm_bf,
+                                        M, D, true, c.hc_sinkhorn_iters, c.rms_norm_eps, c.hc_eps);
+                std::swap(h4_cur, h4_next);
+                std::swap(pre_cur, pre_next);
+                encode_hc_collapse(enc, h4_cur, pre_cur, nly.attn_norm_bf, M);
+            }
+
+            /* Capture DSpark target layer mean taps AFTER layers {37, 38, 39} finish */
+            if (dspark_h.loaded && dsp_taps_ring &&
+                (l == c.dspark_target_layer_ids[0] || l == c.dspark_target_layer_ids[1] || l == c.dspark_target_layer_ids[2])) {
+                uint32_t tap_idx = (l == c.dspark_target_layer_ids[0]) ? 0u : ((l == c.dspark_target_layer_ids[1]) ? 1u : 2u);
+                uint32_t u4[4] = { M, D, start_pos, tap_idx };
+                [enc setComputePipelineState:ds41.p_capture_tap];
+                [enc setBuffer:h4_cur offset:0 atIndex:0]; [enc setBuffer:dsp_taps_ring offset:0 atIndex:1];
+                [enc setBytes:u4 length:16 atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(D, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        }
+
+        int32_t next_tok = -1;
+        if (compute_logits) {
+            struct { uint32_t rows, dim; float eps; uint32_t out_f32; } fp = { M, D, c.rms_norm_eps, 0u };
+            [enc setComputePipelineState:ds41.p_hc_final_col];
+            [enc setBuffer:h4_cur offset:0 atIndex:0]; [enc setBuffer:b_pre_qtr offset:0 atIndex:1];
+            [enc setBuffer:final_norm_bf offset:0 atIndex:2]; [enc setBuffer:b_norm_f32 offset:0 atIndex:3];
+            [enc setBuffer:b_norm_bf offset:0 atIndex:4]; [enc setBytes:&fp length:sizeof(fp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            uint32_t lm_m = all_logits ? M : 1u;
+            NSUInteger x_off = all_logits ? 0u : (NSUInteger)(M - 1u) * D * 4u;
+            lin.enc_lin(enc, head, b_norm_f32, x_off, b_log, 0, lm_m, 0, 0, 0, strict_m1);
+            lin.enc_argmax(enc, b_log, all_logits ? (NSUInteger)(M - 1u) * V * 4u : 0u, b_argm, V);
+        }
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (engram_ready && commit_engram) engram_rt.commit_tokens(tok_vec, start_pos);
+        if (compute_logits) next_tok = *(const int32_t*)[b_argm contents];
+        return next_tok;
+    };
+
+    /* 6. DSpark Speculative Propose (3-Layer MTP + Markov-256) */
+    auto dspark_sync_and_propose = [&](int32_t anchor_tok, uint32_t pos, std::vector<int32_t>& out_draft) {
+        out_draft.clear();
+        if (!dspark_h.loaded || dsp_layers.size() != 3u || pos == 0u) return;
+        const int32_t want_last = (int32_t)pos - 1;
+        if (dsp_win_last_pos < want_last) {
+            int32_t min_p = std::max<int32_t>(0, (int32_t)pos - (int32_t)SWA);
+            int32_t from = std::max<int32_t>(min_p, dsp_win_last_pos + 1);
+            uint32_t cnt = (uint32_t)(want_last - from + 1);
+            const uint16_t* tr = (const uint16_t*)[dsp_taps_ring contents];
+            float* cat = (float*)[b_dsp_cat contents];
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                uint32_t slot = ((uint32_t)from + i) & (SWA - 1u);
+                const uint16_t* src = tr + (size_t)slot * 3u * D;
+                float* dst = cat + (size_t)i * 3u * D;
+                for (size_t j = 0; j < (size_t)3u * D; ++j) dst[j] = be_ds41_bf16_to_f32(src[j]);
+            }
+            id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            lin.enc_lin(enc, dsp_main_proj, b_dsp_cat, 0, b_norm_f32, 0, cnt);
+            uint32_t cd = cnt * D;
+            [enc setComputePipelineState:ds41.p_f32_to_bf16];
+            [enc setBuffer:b_norm_f32 offset:0 atIndex:0]; [enc setBuffer:b_norm_bf offset:0 atIndex:1]; [enc setBytes:&cd length:4 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(cd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            struct { uint32_t rows, dim; float eps; uint32_t out_f32; } rnp = { cnt, D, c.rms_norm_eps, 1u };
+            [enc setComputePipelineState:ds41.p_rmsnorm_bf16];
+            [enc setBuffer:b_norm_bf offset:0 atIndex:0]; [enc setBuffer:dsp_main_norm_bf offset:0 atIndex:1];
+            [enc setBuffer:b_norm_bf offset:0 atIndex:2]; [enc setBuffer:b_norm_f32 offset:0 atIndex:3]; [enc setBytes:&rnp length:sizeof(rnp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(cnt, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            for (uint32_t m = 0u; m < 3u; ++m) {
+                lin.enc_lin(enc, dsp_layers[m].wkv, b_norm_f32, 0, b_kv_f32, 0, cnt);
+                uint32_t chd = cnt * HD;
+                [enc setComputePipelineState:ds41.p_f32_to_bf16];
+                [enc setBuffer:b_kv_f32 offset:0 atIndex:0]; [enc setBuffer:b_kv_bf offset:0 atIndex:1]; [enc setBytes:&chd length:4 atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(chd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                struct { uint32_t rows, dim; float eps; uint32_t out_f32; } rnk = { cnt, HD, c.rms_norm_eps, 0u };
+                [enc setComputePipelineState:ds41.p_rmsnorm_bf16];
+                [enc setBuffer:b_kv_bf offset:0 atIndex:0]; [enc setBuffer:dsp_layers[m].kv_norm_bf offset:0 atIndex:1];
+                [enc setBuffer:b_kv_bf offset:0 atIndex:2]; [enc setBuffer:b_kv_f32 offset:0 atIndex:3]; [enc setBytes:&rnk length:sizeof(rnk) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(cnt, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                struct { uint32_t rows, heads, dim, rotary, start_pos, inverse, p0, p1; } rpk = { cnt, 1u, HD, PE, (uint32_t)from, 0u, 0u, 0u };
+                [enc setComputePipelineState:ds41.p_rope_tail64];
+                [enc setBuffer:b_kv_bf offset:0 atIndex:0]; [enc setBuffer:b_rope_std offset:0 atIndex:1]; [enc setBytes:&rpk length:sizeof(rpk) atIndex:2];
+                [enc dispatchThreads:MTLSizeMake(PE >> 1u, 1, cnt) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc endEncoding];
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                for (uint32_t i = 0u; i < cnt; ++i) {
+                    uint32_t sl = ((uint32_t)from + i) & (SWA - 1u);
+                    [blit copyFromBuffer:b_kv_bf sourceOffset:(NSUInteger)i * HD * 2u
+                                toBuffer:dsp_layers[m].win_kv destinationOffset:(NSUInteger)sl * HD * 2u size:(NSUInteger)HD * 2u];
+                }
+                [blit endEncoding];
+                enc = [cb computeCommandEncoder];
+            }
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            dsp_win_valid = std::min<int32_t>((int32_t)SWA, dsp_win_valid + (int32_t)cnt);
+            dsp_win_last_pos = want_last;
+        }
+
+        const uint32_t blk = dspark_h.block_size;
+        const uint32_t n_slots = blk - 1u;
+        int32_t* ids_p = (int32_t*)[b_ids contents];
+        int32_t* pos_p = (int32_t*)[b_pos contents];
+        ids_p[0] = anchor_tok;
+        for (uint32_t i = 1u; i < blk; ++i) ids_p[i] = (int32_t)c.dspark_noise_token_id;
+        for (uint32_t i = 0u; i < blk; ++i) pos_p[i] = (int32_t)(pos + i);
+
+        /* Bidirectional attention indices over [committed win (up to 128 - blk), blk draft tokens] */
+        int32_t* wi_p = (int32_t*)[b_wi contents];
+        uint32_t hist_keep = std::min<uint32_t>((uint32_t)dsp_win_valid, SWA - blk);
+        uint32_t hist_lo = pos - hist_keep;
+        for (uint32_t r = 0u; r < blk; ++r) {
+            uint32_t k = 0u;
+            for (uint32_t j = 0u; j < hist_keep && k < SWA; ++j) wi_p[(size_t)r * SWA + k++] = (int32_t)((hist_lo + j) & (SWA - 1u));
+            for (uint32_t j = 0u; j < blk && k < SWA; ++j)       wi_p[(size_t)r * SWA + k++] = (int32_t)(SWA + j);
+            while (k < SWA) wi_p[(size_t)r * SWA + k++] = -1;
+        }
+
+        id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        lin.enc_embed(enc, emb, b_ids, 0, b_emb_f32, blk, D, 1.0f);
+        uint32_t md2[2] = { blk, D };
+        [enc setComputePipelineState:ds41.p_init_h4_f32];
+        [enc setBuffer:b_emb_f32 offset:0 atIndex:0]; [enc setBuffer:b_h4_a offset:0 atIndex:1];
+        [enc setBuffer:b_pre_a offset:0 atIndex:2]; [enc setBytes:md2 length:8 atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(D, blk, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        id<MTLBuffer> h4_c = b_h4_a, h4_n = b_h4_b, pre_c = b_pre_a, pre_n = b_pre_b;
+
+        auto encode_dsp_col = [&](id<MTLComputeCommandEncoder> e, id<MTLBuffer> h4, id<MTLBuffer> pre_buf, id<MTLBuffer> rms_w) {
+            struct { uint32_t rows, dim; float eps; uint32_t out_f32; } cp = { blk, D, c.rms_norm_eps, 1u };
+            [e setComputePipelineState:ds41.p_hc_final_col];
+            [e setBuffer:h4 offset:0 atIndex:0]; [e setBuffer:pre_buf offset:0 atIndex:1];
+            [e setBuffer:rms_w offset:0 atIndex:2]; [e setBuffer:b_norm_f32 offset:0 atIndex:3];
+            [e setBuffer:b_norm_bf offset:0 atIndex:4]; [e setBytes:&cp length:sizeof(cp) atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake(blk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        };
+        ds41.encode_hc_boundary(enc, h4_c, b_branch, b_post, b_comb, h4_n, pre_c,
+                                dsp_layers[0].hc_attn_fn, b_coll, b_part, dsp_layers[0].hc_attn_sc, dsp_layers[0].hc_attn_bs,
+                                b_mixes, pre_n, b_post, b_comb, dsp_layers[0].attn_norm_bf, b_norm_bf,
+                                blk, D, false, c.hc_sinkhorn_iters, c.rms_norm_eps, c.hc_eps);
+        std::swap(pre_c, pre_n);
+        encode_dsp_col(enc, h4_c, pre_c, dsp_layers[0].attn_norm_bf);
+        const float attn_scale = 1.0f / sqrtf((float)HD);
+        for (uint32_t m = 0u; m < 3u; ++m) {
+            auto& dl = dsp_layers[m];
+            uint32_t bd = blk * D;
+            lin.enc_lin(enc, dl.wq_a, b_norm_f32, 0, b_ql_f32, 0, blk);
+            lin.enc_lin(enc, dl.wkv,  b_norm_f32, 0, b_kv_f32, 0, blk);
+            uint32_t bql = blk * q_lora, bhd = blk * HD;
+            [enc setComputePipelineState:ds41.p_f32_to_bf16];
+            [enc setBuffer:b_ql_f32 offset:0 atIndex:0]; [enc setBuffer:b_ql_bf offset:0 atIndex:1]; [enc setBytes:&bql length:4 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(bql, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setBuffer:b_kv_f32 offset:0 atIndex:0]; [enc setBuffer:b_kv_bf offset:0 atIndex:1]; [enc setBytes:&bhd length:4 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(bhd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            struct { uint32_t rows, dim; float eps; uint32_t out_f32; } rnq = { blk, q_lora, c.rms_norm_eps, 1u };
+            [enc setComputePipelineState:ds41.p_rmsnorm_bf16];
+            [enc setBuffer:b_ql_bf offset:0 atIndex:0]; [enc setBuffer:dl.q_norm_bf offset:0 atIndex:1];
+            [enc setBuffer:b_ql_bf offset:0 atIndex:2]; [enc setBuffer:b_ql_f32 offset:0 atIndex:3]; [enc setBytes:&rnq length:sizeof(rnq) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(blk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            struct { uint32_t rows, dim; float eps; uint32_t out_f32; } rnk = { blk, HD, c.rms_norm_eps, 0u };
+            [enc setBuffer:b_kv_bf offset:0 atIndex:0]; [enc setBuffer:dl.kv_norm_bf offset:0 atIndex:1];
+            [enc setBuffer:b_kv_bf offset:0 atIndex:2]; [enc setBuffer:b_kv_f32 offset:0 atIndex:3]; [enc setBytes:&rnk length:sizeof(rnk) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(blk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            lin.enc_lin(enc, dl.wq_b, b_ql_f32, 0, b_q_f32, 0, blk);
+            uint32_t bq = blk * QH * HD;
+            [enc setComputePipelineState:ds41.p_f32_to_bf16];
+            [enc setBuffer:b_q_f32 offset:0 atIndex:0]; [enc setBuffer:b_q_bf offset:0 atIndex:1]; [enc setBytes:&bq length:4 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(bq, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            struct { uint32_t rows, heads, dim, rotary, start_pos, inverse, p0, p1; } rpq = { blk, QH, HD, PE, pos, 0u, 0u, 0u };
+            [enc setComputePipelineState:ds41.p_rope_tail64];
+            [enc setBuffer:b_q_bf offset:0 atIndex:0]; [enc setBuffer:b_rope_std offset:0 atIndex:1]; [enc setBytes:&rpq length:sizeof(rpq) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(PE >> 1u, QH, blk) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            struct { uint32_t rows, heads, dim, rotary, start_pos, inverse, p0, p1; } rpkv = { blk, 1u, HD, PE, pos, 0u, 0u, 0u };
+            [enc setBuffer:b_kv_bf offset:0 atIndex:0]; [enc setBuffer:b_rope_std offset:0 atIndex:1]; [enc setBytes:&rpkv length:sizeof(rpkv) atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(PE >> 1u, 1, blk) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc endEncoding];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromBuffer:dl.win_kv sourceOffset:0 toBuffer:b_raw_cat destinationOffset:0 size:(NSUInteger)SWA * HD * 2u];
+            [blit copyFromBuffer:b_kv_bf sourceOffset:0 toBuffer:b_raw_cat destinationOffset:(NSUInteger)SWA * HD * 2u size:(NSUInteger)blk * HD * 2u];
+            [blit endEncoding];
+            enc = [cb computeCommandEncoder];
+            BeDS41AttendP ap{ blk, QH, SWA + blk, SWA, 0u, 1u, PE, 0u, attn_scale, 1u, 0u, 0u };
+            ds41.encode_attend(enc, b_q_bf, b_raw_cat, b_raw_cat, lin.b_dummy, lin.b_dummy,
+                               b_wi, b_ci, dl.attn_sink, b_pos, b_rope_std, b_q_f32, b_att_bf, ap);
+            BeDS41OGroupP ogp{ blk, o_grp, o_lora, grp_in };
+            [enc setComputePipelineState:ds41.p_mxfp8_o_grp];
+            [enc setBuffer:b_att_bf offset:0 atIndex:0]; [enc setBuffer:dl.wo_a.w offset:0 atIndex:1];
+            [enc setBuffer:dl.wo_a.s offset:0 atIndex:2]; [enc setBuffer:b_oa_f32 offset:0 atIndex:3];
+            [enc setBytes:&ogp length:sizeof(ogp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((o_lora + 3u) / 4u, o_grp, blk) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            lin.enc_lin(enc, dl.wo_b, b_oa_f32, 0, b_ob_f32, 0, blk);
+            [enc setComputePipelineState:ds41.p_f32_to_bf16];
+            [enc setBuffer:b_ob_f32 offset:0 atIndex:0]; [enc setBuffer:b_branch offset:0 atIndex:1]; [enc setBytes:&bd length:4 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(bd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            ds41.encode_hc_boundary(enc, h4_c, b_branch, b_post, b_comb, h4_n, pre_c,
+                                    dl.hc_ffn_fn, b_coll, b_part, dl.hc_ffn_sc, dl.hc_ffn_bs,
+                                    b_mixes, pre_n, b_post, b_comb, dl.ffn_norm_bf, b_norm_bf,
+                                    blk, D, true, c.hc_sinkhorn_iters, c.rms_norm_eps, c.hc_eps);
+            std::swap(h4_c, h4_n); std::swap(pre_c, pre_n);
+            encode_dsp_col(enc, h4_c, pre_c, dl.ffn_norm_bf);
+            lin.enc_lin(enc, dl.router, b_norm_f32, 0, b_rt_log, 0, blk);
+            ds41.encode_router(enc, b_rt_log, dl.router_bias, b_rt_ids, b_rt_w, blk, dspark_h.n_routed_experts, dspark_h.num_experts_per_tok, true, c.routed_scaling_factor);
+            bool has_dsp_sh = (dl.sh_w1.w != nil && dl.sh_w2.w != nil && dl.sh_w3.w != nil);
+            if (has_dsp_sh) {
+                lin.enc_lin(enc, dl.sh_w1, b_norm_f32, 0, b_sh_g, 0, blk);
+                lin.enc_lin(enc, dl.sh_w3, b_norm_f32, 0, b_sh_u, 0, blk);
+                uint32_t bi = blk * I; float lim = c.swiglu_limit;
+                [enc setComputePipelineState:ds41.p_swiglu_clamp10];
+                [enc setBuffer:b_sh_g offset:0 atIndex:0]; [enc setBuffer:b_sh_u offset:0 atIndex:1];
+                [enc setBuffer:b_sh_g offset:0 atIndex:2]; [enc setBytes:&bi length:4 atIndex:3]; [enc setBytes:&lim length:4 atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(bi, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                lin.enc_lin(enc, dl.sh_w2, b_sh_g, 0, b_sh_out, 0, blk);
+            }
+            run_ds41_moe(cb, enc, dl.ex, dspark_h.n_routed_experts, dspark_h.num_experts_per_tok, b_norm_f32, has_dsp_sh ? b_sh_out : nil, has_dsp_sh, b_branch, blk);
+            if (m + 1u == 3u) {
+                [enc setComputePipelineState:ds41.p_hc_post_expand];
+                [enc setBuffer:h4_c offset:0 atIndex:0]; [enc setBuffer:b_branch offset:0 atIndex:1];
+                [enc setBuffer:b_post offset:0 atIndex:2]; [enc setBuffer:b_comb offset:0 atIndex:3];
+                [enc setBuffer:h4_n offset:0 atIndex:4]; [enc setBytes:md2 length:8 atIndex:5];
+                [enc dispatchThreads:MTLSizeMake(D, blk, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                std::swap(h4_c, h4_n);
+            } else {
+                auto& ndl = dsp_layers[m + 1u];
+                ds41.encode_hc_boundary(enc, h4_c, b_branch, b_post, b_comb, h4_n, pre_c,
+                                        ndl.hc_attn_fn, b_coll, b_part, ndl.hc_attn_sc, ndl.hc_attn_bs,
+                                        b_mixes, pre_n, b_post, b_comb, ndl.attn_norm_bf, b_norm_bf,
+                                        blk, D, true, c.hc_sinkhorn_iters, c.rms_norm_eps, c.hc_eps);
+                std::swap(h4_c, h4_n); std::swap(pre_c, pre_n);
+                encode_dsp_col(enc, h4_c, pre_c, ndl.attn_norm_bf);
+            }
+        }
+
+        /* Final collapse + mtp.2.norm -> target LM head for slots [1..blk-1] -> Markov-256 greedy chain */
+        struct { uint32_t rows, dim; float eps; uint32_t out_f32; } fp = { blk, D, c.rms_norm_eps, 0u };
+        [enc setComputePipelineState:ds41.p_hc_final_col];
+        [enc setBuffer:h4_c offset:0 atIndex:0]; [enc setBuffer:b_pre_qtr offset:0 atIndex:1];
+        [enc setBuffer:dsp_final_norm_bf offset:0 atIndex:2]; [enc setBuffer:b_norm_f32 offset:0 atIndex:3];
+        [enc setBuffer:b_norm_bf offset:0 atIndex:4]; [enc setBytes:&fp length:sizeof(fp) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(blk, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        lin.enc_lin(enc, head, b_norm_f32, 0u, b_log, 0, n_slots);
+        uint32_t nv = n_slots * V;
+        [enc setComputePipelineState:ds41.p_f32_to_bf16];
+        [enc setBuffer:b_log offset:0 atIndex:0]; [enc setBuffer:b_log_bf offset:0 atIndex:1]; [enc setBytes:&nv length:4 atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(nv, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+        int32_t prev_tok = anchor_tok;
+        const uint32_t mkv_blks = 64u;
+        for (uint32_t s = 0u; s < n_slots; ++s) {
+            cb = [queue commandBufferWithUnretainedReferences];
+            enc = [cb computeCommandEncoder];
+            BeDS41MarkovP mp{ V, dspark_h.markov_rank, 1u, 1u };
+            [enc setComputePipelineState:ds41.p_dspark_markov_bf16];
+            [enc setBuffer:b_log_bf offset:(NSUInteger)s * V * 2u atIndex:0];
+            [enc setBuffer:dsp_markov_emb_bf offset:(NSUInteger)prev_tok * dspark_h.markov_rank * 2u atIndex:1];
+            [enc setBuffer:dsp_markov_head_bf offset:0 atIndex:2];
+            [enc setBuffer:b_mkv_val offset:0 atIndex:3];
+            [enc setBuffer:b_mkv_id offset:0 atIndex:4];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(mkv_blks, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            const float* mv = (const float*)[b_mkv_val contents];
+            const int32_t* mi = (const int32_t*)[b_mkv_id contents];
+            float best = -INFINITY; int32_t bid = 0;
+            for (uint32_t b = 0u; b < mkv_blks; ++b) {
+                if (mi[b] >= 0 && (mv[b] > best || (mv[b] == best && mi[b] < bid))) { best = mv[b]; bid = mi[b]; }
+            }
+            out_draft.push_back(bid);
+            prev_tok = bid;
+        }
+    };
+
+    if (opts.metal_aot_on && aot_cache) (void)aot_cache->save_archives();
+    double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - opts.t_load0).count();
+    printf("METAL_LOADED device=%s arch=deepseek_v41 L=%u H=%u I=%u Q/KV=%u/1 HD=%u V=%u hc=4 nax=%d engram=%d dspark=%d wt=%.2fGB kv=%.1fMB load=%.1fms\n",
+           [[dev name] UTF8String], L, D, I, QH, HD, V, ds41.has_m5_nax ? 1 : 0, engram_ready ? 1 : 0,
+           dspark_h.loaded ? 1 : 0, (double)tot_bytes / (1024.0 * 1024.0 * 1024.0),
+           (double)kv_bytes / (1024.0 * 1024.0), load_ms);
+    fflush(stdout);
+
+    /* 7. V2 Service Bridge Mode */
+    if (v2_bridge != nullptr) {
+        { std::lock_guard<std::mutex> lk(v2_bridge->mu); v2_bridge->ready = true; v2_bridge->init_rc = BE_OK; }
+        v2_bridge->cv_ready.notify_all();
+        uint32_t cur_pos = 0u;
+        int32_t last_pf_tok = -1;
+        bool just_pf = false;
+        while (true) {
+            std::unique_lock<std::mutex> lk(v2_bridge->mu);
+            v2_bridge->cv_req.wait(lk, [&]() { return v2_bridge->req_pending; });
+            BeV2Op op = v2_bridge->op;
+            v2_bridge->req_pending = false;
+            lk.unlock();
+            if (op == BE_V2_OP_SHUTDOWN) {
+                std::lock_guard<std::mutex> dlk(v2_bridge->mu);
+                v2_bridge->op = BE_V2_OP_NONE; v2_bridge->resp_ready = true; v2_bridge->resp_rc = BE_OK;
+                v2_bridge->cv_done.notify_all(); break;
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            int32_t rc = BE_OK;
+            if (op == BE_V2_OP_RESET) {
+                ds41_reset(); cur_pos = 0u; last_pf_tok = -1; just_pf = false;
+            } else if (op == BE_V2_OP_PREFILL && v2_bridge->prompt_ids && v2_bridge->prompt_len > 0u) {
+                ds41_reset(); cur_pos = 0u;
+                uint32_t rem = v2_bridge->prompt_len, off = 0u; int32_t tok = -1;
+                while (rem > 0u) {
+                    uint32_t ch = std::min(rem, max_m);
+                    tok = ds41_forward(v2_bridge->prompt_ids + off, ch, cur_pos, ch == rem, false, true);
+                    cur_pos += ch; off += ch; rem -= ch;
+                }
+                v2_bridge->out_first_token = tok;
+                last_pf_tok = v2_bridge->prompt_ids[v2_bridge->prompt_len - 1u];
+                just_pf = true;
+            } else if (op == BE_V2_OP_DECODE) {
+                int32_t tin = v2_bridge->last_token;
+                int32_t tok = ds41_forward(&tin, 1u, cur_pos, true, false, true);
+                cur_pos += 1u; just_pf = false;
+                if (v2_bridge->out_tokens && v2_bridge->max_out_tokens > 0u) v2_bridge->out_tokens[0] = tok;
+                v2_bridge->out_first_token = tok;
+                v2_bridge->out_stats.emitted_count = 1u;
+            } else if (op == BE_V2_OP_EVAL_LOGITS) {
+                int32_t tin = v2_bridge->last_token;
+                if (!(just_pf && tin == last_pf_tok) && tin >= 0) {
+                    (void)ds41_forward(&tin, 1u, cur_pos, true, false, true);
+                    cur_pos += 1u;
+                }
+                just_pf = false;
+                uint32_t cn = std::min(V, v2_bridge->vocab_cap);
+                if (cn > 0u && v2_bridge->out_logits_f32) memcpy(v2_bridge->out_logits_f32, [b_log contents], (size_t)cn * 4u);
+                v2_bridge->out_vocab_len = V;
+            } else if (op == BE_V2_OP_LOAD_PFX || op == BE_V2_OP_SAVE_PFX) {
+                v2_bridge->out_restored_tokens = 0u;
+            }
+            double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            v2_bridge->out_stats.status_code = rc;
+            v2_bridge->out_stats.ttft_or_step_us = us;
+            v2_bridge->out_stats.phys_footprint_bytes = be_metal_phys_footprint_u64();
+            v2_bridge->out_stats.kv_bytes_resident = kv_bytes;
+            v2_bridge->out_stats.total_tokens_in_ctx = cur_pos;
+            { std::lock_guard<std::mutex> dlk(v2_bridge->mu); v2_bridge->op = BE_V2_OP_NONE; v2_bridge->resp_ready = true; v2_bridge->resp_rc = rc; }
+            v2_bridge->cv_done.notify_all();
+        }
+        if (engram_ready) engram_rt.shutdown();
+        return 0;
+    }
+
+    /* 8. CLI Prefill + Decode (+ Optional DSpark SpecDec + --spec-parity 0-ULP!) */
+    std::vector<int32_t> prompt;
+    if (opts.prompt_len_arg > 0u) {
+        prompt.reserve(opts.prompt_len_arg);
+        for (uint32_t i = 0u; i < opts.prompt_len_arg; ++i) prompt.push_back((int32_t)(100u + (i * 17u) % (V - 200u)));
+    } else {
+        size_t s = 0u;
+        while (s < opts.ids_str.size()) {
+            size_t cm = opts.ids_str.find(',', s);
+            prompt.push_back(atoi(opts.ids_str.substr(s, cm == std::string::npos ? cm : cm - s).c_str()));
+            if (cm == std::string::npos) break;
+            s = cm + 1u;
+        }
+    }
+    if (prompt.empty()) prompt.push_back(0);
+
+    /* Optional --spec-parity reference AR baseline */
+    std::vector<int32_t> ar_ref_toks;
+    if (opts.spec_parity && dspark_h.loaded) {
+        ds41_reset();
+        uint32_t pos = 0u, rem = (uint32_t)prompt.size(), off = 0u; int32_t t = -1;
+        while (rem > 0u) {
+            uint32_t ch = std::min(rem, max_m);
+            t = ds41_forward(prompt.data() + off, ch, pos, ch == rem, false, true);
+            pos += ch; off += ch; rem -= ch;
+        }
+        ar_ref_toks.push_back(t);
+        for (uint32_t g = 1u; g < opts.gen_n; ++g) {
+            t = ds41_forward(&t, 1u, pos, true, false, true);
+            pos += 1u; ar_ref_toks.push_back(t);
+        }
+        ds41_reset();
+        eng_wait_ms_tot = 0.0;
+    }
+
+    auto tp0 = std::chrono::steady_clock::now();
+    uint32_t pos = 0u, rem = (uint32_t)prompt.size(), off = 0u; int32_t cur_tok = -1;
+    while (rem > 0u) {
+        uint32_t ch = std::min(rem, max_m);
+        cur_tok = ds41_forward(prompt.data() + off, ch, pos, ch == rem, false, true);
+        pos += ch; off += ch; rem -= ch;
+    }
+    double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+    double pf_eng_ms = eng_wait_ms_tot;
+    printf("METAL_PREFILL tokens=%zu ms=%.2f tok_s=%.2f ple_ssd_ms=%.2f\n",
+           prompt.size(), pf_ms, (pf_ms > 0.0) ? ((double)prompt.size() * 1000.0 / pf_ms) : 0.0, pf_eng_ms);
+
+    std::vector<int32_t> out_toks;
+    out_toks.push_back(cur_tok);
+    auto td0 = std::chrono::steady_clock::now();
+    uint32_t spec_steps = 0u, spec_accepted = 0u;
+    if (dspark_h.loaded && opts.spec_on && opts.gen_n > 1u) {
+        struct Ds41Snap {
+            std::vector<std::vector<uint16_t>> swa;
+            std::vector<uint32_t> pool_lens, carry_valids;
+            std::vector<std::vector<float>> carry_ckv, carry_cgate;
+        };
+        auto save_snap = [&]() -> Ds41Snap {
+            Ds41Snap sn;
+            sn.swa.resize(L);
+            for (uint32_t l = 0u; l < L; ++l) {
+                sn.swa[l].resize(SWA * HD);
+                memcpy(sn.swa[l].data(), [layers[l].swa_ring contents], SWA * HD * 2u);
+            }
+            for (const auto& kp : kv_pools) {
+                sn.pool_lens.push_back(kp.pool_len);
+                sn.carry_valids.push_back(kp.carry_valid);
+                std::vector<float> ck(HD), cg(HD);
+                memcpy(ck.data(), [kp.carry_ckv contents], HD * 4u);
+                memcpy(cg.data(), [kp.carry_cgate contents], HD * 4u);
+                sn.carry_ckv.push_back(std::move(ck));
+                sn.carry_cgate.push_back(std::move(cg));
+            }
+            return sn;
+        };
+        auto rollback_rejected = [&](const Ds41Snap& sn, uint32_t n_commit, uint32_t vm, uint32_t base_pos) {
+            /* Zero-GPU-replay O(1) rollback: only restore the (vm - n_commit) rejected SWA ring slots & ratio-2 carry! */
+            for (uint32_t l = 0u; l < L; ++l) {
+                uint16_t* dst = (uint16_t*)[layers[l].swa_ring contents];
+                for (uint32_t k = n_commit; k < vm; ++k) {
+                    uint32_t sl = (base_pos + k) & (SWA - 1u);
+                    memcpy(dst + (size_t)sl * HD, sn.swa[l].data() + (size_t)sl * HD, HD * 2u);
+                }
+            }
+            const uint32_t new_pos = base_pos + n_commit;
+            for (size_t pi = 0; pi < kv_pools.size(); ++pi) {
+                auto& kp = kv_pools[pi];
+                kp.pool_len = new_pos / std::max(1u, kp.ratio);
+                if (kp.ratio == 2u) {
+                    kp.carry_valid = (new_pos & 1u);
+                    if (kp.carry_valid != 0u) {
+                        const float* sc = (const float*)[kp.stage_ckv contents];
+                        const float* sg = (const float*)[kp.stage_cgate contents];
+                        memcpy([kp.carry_ckv contents],   sc + (size_t)(n_commit - 1u) * HD, HD * 4u);
+                        memcpy([kp.carry_cgate contents], sg + (size_t)(n_commit - 1u) * HD, HD * 4u);
+                    }
+                }
+            }
+        };
+        while (out_toks.size() < opts.gen_n && pos + dspark_h.block_size < max_seq) {
+            std::vector<int32_t> draft;
+            dspark_sync_and_propose(cur_tok, pos, draft);
+            if (draft.empty()) {
+                cur_tok = ds41_forward(&cur_tok, 1u, pos, true, false, true);
+                pos += 1u; out_toks.push_back(cur_tok); continue;
+            }
+            std::vector<int32_t> vseq;
+            vseq.push_back(cur_tok);
+            for (int32_t d : draft) vseq.push_back(d);
+            uint32_t vm = (uint32_t)vseq.size();
+            Ds41Snap snap = save_snap();
+            (void)ds41_forward(vseq.data(), vm, pos, true, true, false);
+            const float* lf = (const float*)[b_log contents];
+            std::vector<int32_t> verified(vm);
+            for (uint32_t r = 0u; r < vm; ++r) {
+                const float* row = lf + (size_t)r * V;
+                float best = -INFINITY; int32_t bi = 0;
+                for (uint32_t v = 0u; v < V; ++v) if (row[v] > best) { best = row[v]; bi = (int32_t)v; }
+                verified[r] = bi;
+            }
+            uint32_t n_match = 0u;
+            while (n_match < draft.size() && verified[n_match] == draft[n_match]) ++n_match;
+            uint32_t n_commit = n_match + 1u; /* anchor + n_match matched draft tokens */
+            int32_t bonus_tok = verified[n_match];
+            if (n_commit < vm) rollback_rejected(snap, n_commit, vm, pos);
+            if (engram_ready) {
+                std::vector<int32_t> comm(vseq.begin(), vseq.begin() + n_commit);
+                engram_rt.commit_tokens(comm, pos);
+            }
+            pos += n_commit;
+            for (uint32_t k = 0u; k < n_match && out_toks.size() < opts.gen_n; ++k) out_toks.push_back(draft[k]);
+            if (out_toks.size() < opts.gen_n) out_toks.push_back(bonus_tok);
+            cur_tok = bonus_tok;
+            spec_steps += 1u;
+            spec_accepted += n_commit;
+        }
+    } else {
+        for (uint32_t g = 1u; g < opts.gen_n && pos + 1u < max_seq; ++g) {
+            cur_tok = ds41_forward(&cur_tok, 1u, pos, true, false, true);
+            pos += 1u;
+            out_toks.push_back(cur_tok);
+        }
+    }
+    double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+    uint32_t dec_n = (out_toks.size() > 1u) ? (uint32_t)(out_toks.size() - 1u) : 0u;
+    printf("METAL_DECODE tokens=%u ms=%.2f tok_s=%.2f ple_ssd_ms=%.2f\n",
+           dec_n, dec_ms, (dec_ms > 0.0 && dec_n > 0u) ? ((double)dec_n * 1000.0 / dec_ms) : 0.0,
+           eng_wait_ms_tot - pf_eng_ms);
+    if (spec_steps > 0u) {
+        int parity_ok = 1;
+        if (opts.spec_parity && ar_ref_toks.size() == out_toks.size()) {
+            for (size_t i = 0; i < out_toks.size(); ++i) if (out_toks[i] != ar_ref_toks[i]) parity_ok = 0;
+        }
+        printf("METAL_SPEC drafter=dspark steps=%u accepted=%u avg_acc=%.2f parity=%s\n",
+               spec_steps, spec_accepted, (double)spec_accepted / (double)spec_steps,
+               opts.spec_parity ? (parity_ok ? "EXACT_0ULP" : "MISMATCH") : "N/A");
+    }
+    printf("METAL_TOKENS");
+    for (int32_t t : out_toks) printf(" %d", t);
+    printf("\n");
+    fflush(stdout);
+    if (engram_ready) engram_rt.shutdown();
+    return 0;
+}
+
+/* ============================================================================
+ * Wave 20C Integrated Runner: Mistral-5 ("nemochonk" Nano-95B & Flash-422B)
+ *   Supports BOTH:
+ *     1. `nemochonk_bg4_v3` MLX safetensors (`botdevhq/Mistral-5-Nano-95B-MLX-48GB`)
+ *     2. GGUF `nemochonk` / `mistral5` (`MXFP4_MOE`, `Q3_K_M`, `Q2_K`, `IQ2_M`, `IQ2_XXS`,
+ *        + automatic `MTP/mtp-*.gguf` sidecar discovery!)
+ * ============================================================================ */
+static int be_metal_run_nemochonk(
+    id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> eng_lib,
+    BeMetalAotLibraryCache* aot_cache, BeMetalNaxEngine* nax_eng,
+    const std::unordered_map<std::string, TensorInfo>& ts,
+    bool is_gguf, const std::string& cfg_json_str,
+    const std::unordered_map<std::string, std::string>* gguf_kv_str,
+    const BeFrontierRunOpts& opts, BeV2ServiceBridge* v2_bridge)
+{
+    BeNemoChonkConfig nc = BeNemoChonkConfig::nano_95b();
+    if (is_gguf && gguf_kv_str) {
+        (void)BeNemoChonkConfig::parse_from_gguf_kv(*gguf_kv_str, nc);
+        nc.is_bg4_v3 = false;
+        /* Reconstruct exact trunk blocks from GGUF tensor inventory (works for Nano-95B, Flash-422B, etc.) */
+        nc.blocks.clear();
+        for (uint32_t b = 0u; b < nc.trunk_blocks; ++b) {
+            std::string bp = "blk." + std::to_string(b);
+            BeNemoChonkTrunkBlock blk;
+            blk.trunk_idx = b;
+            blk.megatron_layer_idx = b;
+            bool is_gdp = ts.count(bp + ".ssm_conv1d.weight") || ts.count(bp + ".ssm_a.weight") || ts.count(bp + ".ssm_a");
+            blk.mixer_kind = is_gdp ? BeNcSublayerKind::GdpMixer : BeNcSublayerKind::DsaAttention;
+            blk.dsa_sharing = is_gdp ? BeNcDsaSharing::Off
+                : ((ts.count(bp + ".attn_k.weight") || ts.count(bp + ".attn_k_proj.weight")) ? BeNcDsaSharing::Full : BeNcDsaSharing::Shared);
+            if (ts.count(bp + ".ffn_up_exps.weight")) {
+                blk.has_ffn = true; blk.is_moe = true;
+                blk.shortcut_moe = ts.count(bp + ".hc_moe_read.weight") || ts.count(bp + ".ffn_pre_exp_norm.weight");
+                blk.expert_hidden_dim = nc.expert_hidden_dim;
+            } else if (ts.count(bp + ".ffn_up.weight")) {
+                blk.has_ffn = true; blk.is_moe = false;
+                blk.expert_hidden_dim = nc.hidden_dim;
+            }
+            nc.blocks.push_back(blk);
+        }
+    } else {
+        (void)BeNemoChonkConfig::parse_from_json(cfg_json_str, nc);
+    }
+
+    BeMetalNemoChonk nc_eng;
+    std::string nc_err;
+    if (!nc_eng.init(dev, !be_metal_emulate_no_nax(), &nc_err, opts.metal_aot_on ? aot_cache : nullptr)) {
+        fprintf(stderr, "Failed to initialize BeMetalNemoChonk: %s\n", nc_err.c_str());
+        return 1;
+    }
+
+    const uint32_t D = nc.dim, V = nc.vocab_size;
+    const uint32_t n_blocks = (uint32_t)nc.blocks.size();
+    const uint32_t QH = nc.n_heads, HD = nc.head_dim;
+    const uint32_t gH = nc.gdp_n_qk_heads, gDk = nc.gdp_qk_head_dim, gDv = nc.gdp_v_head_dim, gR = nc.gdp_num_householder;
+    const uint32_t dsa_H = nc.dsa_n_heads, dsa_D = nc.dsa_head_dim, dsa_topk = nc.dsa_topk;
+    const uint32_t E = nc.num_experts, top_k = nc.num_experts_per_tok;
+    const uint32_t lat_D = nc.expert_latent_dim, exp_H = nc.expert_hidden_dim, dense_H = nc.hidden_dim;
+    const uint32_t max_seq = std::max<uint32_t>(opts.max_seq, 256u);
+    const uint32_t max_m = std::min<uint32_t>(opts.prefill_chunk_arg ? opts.prefill_chunk_arg : 512u, max_seq);
+
+    BeMetalFrontierLinCtx lin;
+    if (!lin.init(dev, queue, eng_lib, nax_eng, opts.metal_aot_on ? aot_cache : nullptr, max_m,
+                  std::max<uint32_t>(16384u, std::max(dense_H, exp_H)))) {
+        fprintf(stderr, "Failed to initialize NemoChonk linear helper\n");
+        return 1;
+    }
+
+    uint64_t tot_bytes = 0ULL, kv_bytes = 0ULL;
+    MetalMatrix emb, head;
+    id<MTLBuffer> final_norm = nil, readout_w = nil;
+    if (is_gguf) {
+        if (!load_mtl_matrix(dev, ts, "token_embd", V, D, emb, tot_bytes, 0u, false)) {
+            fprintf(stderr, "NemoChonk GGUF: missing token_embd\n"); return 1;
+        }
+        if (!load_mtl_matrix(dev, ts, "output", V, D, head, tot_bytes, 0u, false)) head = emb;
+        final_norm = load_vec_f32_mtl(dev, ts, "output_norm.weight", tot_bytes);
+        readout_w  = load_vec_f32_mtl(dev, ts, "hc_head_read.weight", tot_bytes);
+        if (!readout_w) readout_w = load_vec_f32_mtl(dev, ts, "wide_residual_readout.read_logit", tot_bytes);
+    } else {
+        const std::string tp = ts.count("tok_embeddings.weight") ? "" : "model.";
+        if (!load_mtl_matrix(dev, ts, tp + (ts.count("tok_embeddings.weight") ? "tok_embeddings" : "embed_tokens"), V, D, emb, tot_bytes, 0u, false)) {
+            fprintf(stderr, "NemoChonk: missing tok_embeddings\n"); return 1;
+        }
+        if (!load_mtl_matrix(dev, ts, ts.count("output.weight") ? "output" : (tp + "lm_head"), V, D, head, tot_bytes, 0u, false)) {
+            head = emb;
+        }
+        final_norm = load_vec_f32_mtl(dev, ts, ts.count("norm.weight") ? "norm.weight" : (tp + "norm.weight"), tot_bytes);
+        readout_w  = load_vec_f32_mtl(dev, ts, "wide_residual_readout.read_logit", tot_bytes);
+    }
+    if (!readout_w) {
+        readout_w = [dev newBufferWithLength:12 options:MTLResourceStorageModeShared];
+        float* rp = (float*)[readout_w contents]; rp[0] = 0.0f; rp[1] = 0.0f; rp[2] = 0.0f;
+    }
+
+    /* Check optional GGUF MTP sidecar (`MTP/mtp-*.gguf`) */
+    std::string mtp_sidecar_found;
+    if (is_gguf) {
+        size_t sl = opts.model_dir.rfind('/');
+        std::string pdir = (sl != std::string::npos) ? opts.model_dir.substr(0, sl) : ".";
+        for (const std::string& mdir : { pdir + "/MTP", pdir + "/../MTP", pdir }) {
+            DIR* dp = ::opendir(mdir.c_str());
+            if (!dp) continue;
+            while (struct dirent* e = ::readdir(dp)) {
+                std::string fn = e->d_name;
+                if (fn.rfind("mtp-", 0) == 0 && fn.size() > 5u && fn.substr(fn.size() - 5u) == ".gguf") {
+                    mtp_sidecar_found = mdir + "/" + fn; break;
+                }
+            }
+            ::closedir(dp);
+            if (!mtp_sidecar_found.empty()) break;
+        }
+    }
+
+    /* Helper: extract diagonal [3] from GGUF [3, 3] hc_*_mix or load [3] retention_logit */
+    auto load_ret_vec = [&](const std::string& st_name, const std::string& gg_name) -> id<MTLBuffer> {
+        if (!is_gguf) return load_vec_f32_mtl(dev, ts, st_name, tot_bytes);
+        uint32_t len = 0u;
+        id<MTLBuffer> raw = load_vec_f32_mtl(dev, ts, gg_name, tot_bytes, &len);
+        if (!raw) return nil;
+        if (len >= 9u) {
+            id<MTLBuffer> diag = [dev newBufferWithLength:12 options:MTLResourceStorageModeShared];
+            const float* src = (const float*)[raw contents];
+            float* dst = (float*)[diag contents];
+            dst[0] = src[0]; dst[1] = src[4]; dst[2] = src[8];
+            return diag;
+        }
+        return raw;
+    };
+
+    struct NcBlock {
+        BeNemoChonkTrunkBlock spec;
+        bool pretransformed_wr = false;
+        /* Attention/Mixer wide residual & norm */
+        id<MTLBuffer> attn_read = nil, attn_write = nil, attn_ret = nil, attn_norm = nil;
+        /* GDP weights & state */
+        MetalMatrix gdp_wq, gdp_wk, gdp_wv, gdp_wo, gdp_wog, gdp_wbeta, gdp_wdec;
+        id<MTLBuffer> gdp_wq_c = nil, gdp_wk_c = nil, gdp_wv_c = nil;
+        id<MTLBuffer> gdp_alog = nil, gdp_dtb = nil, gdp_onorm = nil;
+        id<MTLBuffer> gdp_conv_st = nil, gdp_ssm_st = nil;
+        uint32_t gdp_conv_ring = 0u;
+        /* DSA weights & KV cache */
+        MetalMatrix dsa_wq, dsa_wk, dsa_wv, dsa_wo;
+        MetalMatrix idx_wk, idx_wqb, idx_wproj;
+        id<MTLBuffer> idx_kn_w = nil, idx_kn_b = nil, idx_qn_w = nil, idx_qn_b = nil;
+        id<MTLBuffer> k_fp8 = nil, k_sc = nil, v_fp8 = nil, v_sc = nil, ik_fp8 = nil, ik_sc = nil;
+        int kv_src_block = -1;
+        /* FFN / MoE wide residual & norm */
+        id<MTLBuffer> ffn_read = nil, ffn_write = nil, ffn_ret = nil, ffn_norm = nil;
+        id<MTLBuffer> sc_read = nil, sc_norm = nil;
+        /* Dense FFN or Shared Expert */
+        MetalMatrix ffn_w1, ffn_w2;
+        /* Shortcut Latent MoE */
+        MetalMatrix gate_w, lat_down, lat_up;
+        id<MTLBuffer> router_bias = nil, routed_norm = nil;
+        uint32_t moe_fmt = 0u; /* 1=bg4_v3, 2=mxfp4_gguf(17B), 3=mxfp4_split, 4=gguf_generic */
+        BeNemoChonkBg4Meta bg4_meta{};
+        id<MTLBuffer> bg4_map = nil, bg4_sign_w1 = nil, bg4_sign_w2 = nil;
+        id<MTLBuffer> bg4_hi_w1_s = nil, bg4_hi_w1_sc = nil, bg4_hi_w2_s = nil, bg4_hi_w2_sc = nil;
+        id<MTLBuffer> bg4_lo_w1_s = nil, bg4_lo_w1_sc = nil, bg4_lo_w2_s = nil, bg4_lo_w2_sc = nil;
+        id<MTLBuffer> mxfp4_w1 = nil, mxfp4_s1 = nil, mxfp4_w2 = nil, mxfp4_s2 = nil;
+        MetalMatrix gg_w1_exps, gg_w2_exps;
+    };
+
+    std::vector<NcBlock> blocks(n_blocks);
+    int last_full_dsa = -1;
+    for (uint32_t bi = 0u; bi < n_blocks; ++bi) {
+        NcBlock& bk = blocks[bi];
+        bk.spec = nc.blocks[bi];
+        bk.pretransformed_wr = is_gguf;
+        const uint32_t ml = bk.spec.megatron_layer_idx;
+        const std::string lp = is_gguf ? ("blk." + std::to_string(bi)) : ("layers." + std::to_string(ml));
+        /* Dense '-' FFN lives at layers.{ml+1} in safetensors; ShortcutMoE 'E' lives at layers.{ml} (or layers.{ml+1}) */
+        const std::string fp_st = (!is_gguf && bk.spec.has_ffn &&
+                                   (ts.count("layers." + std::to_string(ml + 1u) + ".ffn_norm.weight") ||
+                                    ts.count("layers." + std::to_string(ml + 1u) + ".ffn.ffn.w1.weight")))
+                                  ? ("layers." + std::to_string(ml + 1u)) : lp;
+        const std::string fp = is_gguf ? lp : fp_st;
+
+        if (is_gguf) {
+            bk.attn_read  = load_vec_f32_mtl(dev, ts, lp + ".hc_attn_read.weight", tot_bytes);
+            bk.attn_write = load_vec_f32_mtl(dev, ts, lp + ".hc_attn_write.weight", tot_bytes);
+            bk.attn_ret   = load_ret_vec("", lp + ".hc_attn_mix.weight");
+            bk.attn_norm  = load_vec_f32_mtl(dev, ts, lp + ".attn_norm.weight", tot_bytes);
+        } else {
+            bk.attn_read  = load_vec_f32_mtl(dev, ts, lp + ".attention_connection.reader.read_logit", tot_bytes);
+            bk.attn_write = load_vec_f32_mtl(dev, ts, lp + ".attention_connection.writer.write_logit", tot_bytes);
+            bk.attn_ret   = load_vec_f32_mtl(dev, ts, lp + ".attention_connection.writer.discount.retention_logit", tot_bytes);
+            bk.attn_norm  = load_vec_f32_mtl(dev, ts, lp + ".attention_norm.weight", tot_bytes);
+        }
+
+        if (bk.spec.mixer_kind == BeNcSublayerKind::GdpMixer) {
+            const uint32_t cq = gH * gDk, ck = gH * gR * gDk, cv = gH * gR * gDv;
+            if (is_gguf) {
+                load_mtl_matrix(dev, ts, lp + ".attn_q", cq, D, bk.gdp_wq, tot_bytes);
+                load_mtl_matrix(dev, ts, lp + ".attn_k", ck, D, bk.gdp_wk, tot_bytes);
+                load_mtl_matrix(dev, ts, lp + ".attn_v", cv, D, bk.gdp_wv, tot_bytes);
+                load_mtl_matrix(dev, ts, lp + ".attn_output", D, gH * gDv, bk.gdp_wo, tot_bytes);
+                load_mtl_matrix(dev, ts, lp + ".attn_gate", gH * gDv, D, bk.gdp_wog, tot_bytes);
+                load_mtl_matrix(dev, ts, lp + ".ssm_beta", gH * gR, D, bk.gdp_wbeta, tot_bytes);
+                load_mtl_matrix(dev, ts, lp + ".ssm_alpha", gH, D, bk.gdp_wdec, tot_bytes);
+                bk.gdp_dtb   = load_vec_f32_mtl(dev, ts, lp + ".ssm_dt.bias", tot_bytes);
+                bk.gdp_onorm = load_vec_f32_mtl(dev, ts, lp + ".ssm_norm.weight", tot_bytes);
+                /* GGUF ssm_a is pre-transformed -exp(A_log) (or raw A_log if positive): recover A_log cleanly! */
+                id<MTLBuffer> raw_a = load_vec_f32_mtl(dev, ts, ts.count(lp + ".ssm_a.weight") ? (lp + ".ssm_a.weight") : (lp + ".ssm_a"), tot_bytes);
+                bk.gdp_alog = [dev newBufferWithLength:(size_t)gH * 4u options:MTLResourceStorageModeShared];
+                const float* sa = (const float*)[raw_a contents];
+                float* da = (float*)[bk.gdp_alog contents];
+                bool all_neg = true;
+                for (uint32_t h = 0u; h < gH; ++h) if (sa[h] >= 0.0f) { all_neg = false; break; }
+                for (uint32_t h = 0u; h < gH; ++h) da[h] = all_neg ? logf(std::max(1e-20f, -sa[h])) : sa[h];
+                /* Split combined GGUF ssm_conv1d [cq+ck+cv, 4] and undo [R, H, dim] -> [H, R, dim] for k & v! */
+                id<MTLBuffer> c_all = load_vec_f32_mtl(dev, ts, lp + ".ssm_conv1d.weight", tot_bytes);
+                const float* cs = (const float*)[c_all contents];
+                bk.gdp_wq_c = [dev newBufferWithLength:(size_t)cq * 4u * 4u options:MTLResourceStorageModeShared];
+                bk.gdp_wk_c = [dev newBufferWithLength:(size_t)ck * 4u * 4u options:MTLResourceStorageModeShared];
+                bk.gdp_wv_c = [dev newBufferWithLength:(size_t)cv * 4u * 4u options:MTLResourceStorageModeShared];
+                memcpy([bk.gdp_wq_c contents], cs, (size_t)cq * 16u);
+                float* dkc = (float*)[bk.gdp_wk_c contents];
+                const float* skc = cs + (size_t)cq * 4u;
+                for (uint32_t h = 0u; h < gH; ++h)
+                    for (uint32_t r = 0u; r < gR; ++r)
+                        memcpy(dkc + ((size_t)h * gR + r) * gDk * 4u, skc + ((size_t)r * gH + h) * gDk * 4u, (size_t)gDk * 16u);
+                float* dvc = (float*)[bk.gdp_wv_c contents];
+                const float* svc = cs + (size_t)(cq + ck) * 4u;
+                for (uint32_t h = 0u; h < gH; ++h)
+                    for (uint32_t r = 0u; r < gR; ++r)
+                        memcpy(dvc + ((size_t)h * gR + r) * gDv * 4u, svc + ((size_t)r * gH + h) * gDv * 4u, (size_t)gDv * 16u);
+            } else {
+                std::string ap = lp + ".attention";
+                load_mtl_matrix(dev, ts, ap + ".wq", cq, D, bk.gdp_wq, tot_bytes);
+                load_mtl_matrix(dev, ts, ap + ".wk", ck, D, bk.gdp_wk, tot_bytes);
+                load_mtl_matrix(dev, ts, ap + ".wv", cv, D, bk.gdp_wv, tot_bytes);
+                load_mtl_matrix(dev, ts, ap + ".wo", D, gH * gDv, bk.gdp_wo, tot_bytes);
+                load_mtl_matrix(dev, ts, ap + ".wo_gate", gH * gDv, D, bk.gdp_wog, tot_bytes);
+                load_mtl_matrix(dev, ts, ap + ".w_beta", gH * gR, D, bk.gdp_wbeta, tot_bytes);
+                load_mtl_matrix(dev, ts, ap + ".w_decay", gH, D, bk.gdp_wdec, tot_bytes);
+                bk.gdp_wq_c  = load_vec_f32_mtl(dev, ts, ap + ".q_conv1d.weight", tot_bytes);
+                bk.gdp_wk_c  = load_vec_f32_mtl(dev, ts, ap + ".k_conv1d.weight", tot_bytes);
+                bk.gdp_wv_c  = load_vec_f32_mtl(dev, ts, ap + ".v_conv1d.weight", tot_bytes);
+                bk.gdp_alog  = load_vec_f32_mtl(dev, ts, ap + ".decay.A_log", tot_bytes);
+                bk.gdp_dtb   = load_vec_f32_mtl(dev, ts, ap + ".decay.dt_bias", tot_bytes);
+                bk.gdp_onorm = load_vec_f32_mtl(dev, ts, ap + ".o_norm.weight", tot_bytes);
+            }
+            bk.gdp_conv_st = [dev newBufferWithLength:(size_t)3u * (cq + ck + cv) * 4u options:MTLResourceStorageModeShared];
+            bk.gdp_ssm_st  = [dev newBufferWithLength:(size_t)gH * gDv * gDk * 4u options:MTLResourceStorageModeShared];
+            memset([bk.gdp_conv_st contents], 0, [bk.gdp_conv_st length]);
+            memset([bk.gdp_ssm_st contents], 0, [bk.gdp_ssm_st length]);
+            kv_bytes += [bk.gdp_conv_st length] + [bk.gdp_ssm_st length];
+        } else {
+            /* DSA MQA-16 Attention */
+            if (is_gguf) {
+                load_mtl_matrix(dev, ts, lp + ".attn_q", QH * HD, D, bk.dsa_wq, tot_bytes);
+                load_mtl_matrix(dev, ts, lp + ".attn_output", D, QH * HD, bk.dsa_wo, tot_bytes);
+                if (bk.spec.dsa_sharing != BeNcDsaSharing::Shared) {
+                    load_mtl_matrix(dev, ts, lp + ".attn_k", HD, D, bk.dsa_wk, tot_bytes);
+                    load_mtl_matrix(dev, ts, lp + ".attn_v", HD, D, bk.dsa_wv, tot_bytes);
+                    load_mtl_matrix(dev, ts, lp + ".indexer.attn_k", dsa_D, D, bk.idx_wk, tot_bytes);
+                    load_mtl_matrix(dev, ts, lp + ".indexer.attn_q_b", dsa_H * dsa_D, D, bk.idx_wqb, tot_bytes);
+                    load_mtl_matrix(dev, ts, lp + ".indexer.proj", dsa_H, D, bk.idx_wproj, tot_bytes);
+                    bk.idx_kn_w = load_vec_f32_mtl(dev, ts, lp + ".indexer.k_norm.weight", tot_bytes);
+                    bk.idx_kn_b = load_vec_f32_mtl(dev, ts, lp + ".indexer.k_norm.bias", tot_bytes);
+                    bk.idx_qn_w = load_vec_f32_mtl(dev, ts, lp + ".indexer.q_norm.weight", tot_bytes);
+                    bk.idx_qn_b = load_vec_f32_mtl(dev, ts, lp + ".indexer.q_norm.bias", tot_bytes);
+                }
+            } else {
+                std::string ap = lp + ".attention";
+                load_mtl_matrix(dev, ts, ap + ".wq", QH * HD, D, bk.dsa_wq, tot_bytes);
+                load_mtl_matrix(dev, ts, ap + ".wo", D, QH * HD, bk.dsa_wo, tot_bytes);
+                if (ts.count(ap + ".wk.weight")) {
+                    load_mtl_matrix(dev, ts, ap + ".wk", HD, D, bk.dsa_wk, tot_bytes);
+                    load_mtl_matrix(dev, ts, ap + ".wv", HD, D, bk.dsa_wv, tot_bytes);
+                }
+                if (ts.count(ap + ".indexer.wk.weight")) {
+                    load_mtl_matrix(dev, ts, ap + ".indexer.wk", dsa_D, D, bk.idx_wk, tot_bytes);
+                    load_mtl_matrix(dev, ts, ap + ".indexer.wq_b", dsa_H * dsa_D, D, bk.idx_wqb, tot_bytes);
+                    load_mtl_matrix(dev, ts, ap + ".indexer.weights_proj", dsa_H, D, bk.idx_wproj, tot_bytes);
+                    bk.idx_kn_w = load_vec_f32_mtl(dev, ts, ap + ".indexer.k_norm.weight", tot_bytes);
+                    bk.idx_kn_b = load_vec_f32_mtl(dev, ts, ap + ".indexer.k_norm.bias", tot_bytes);
+                    bk.idx_qn_w = load_vec_f32_mtl(dev, ts, ap + ".indexer.q_input_norm.weight", tot_bytes);
+                    bk.idx_qn_b = load_vec_f32_mtl(dev, ts, ap + ".indexer.q_input_norm.bias", tot_bytes);
+                }
+            }
+            if (bk.dsa_wk.w != nil) {
+                last_full_dsa = (int)bi;
+                bk.kv_src_block = (int)bi;
+                bk.k_fp8  = [dev newBufferWithLength:(size_t)max_seq * HD options:MTLResourceStorageModeShared];
+                bk.k_sc   = [dev newBufferWithLength:(size_t)max_seq * (HD >> 5u) options:MTLResourceStorageModeShared];
+                bk.v_fp8  = [dev newBufferWithLength:(size_t)max_seq * HD options:MTLResourceStorageModeShared];
+                bk.v_sc   = [dev newBufferWithLength:(size_t)max_seq * (HD >> 5u) options:MTLResourceStorageModeShared];
+                bk.ik_fp8 = [dev newBufferWithLength:(size_t)max_seq * dsa_D options:MTLResourceStorageModeShared];
+                bk.ik_sc  = [dev newBufferWithLength:(size_t)max_seq * (dsa_D >> 5u) options:MTLResourceStorageModeShared];
+                kv_bytes += [bk.k_fp8 length] + [bk.k_sc length] + [bk.v_fp8 length] + [bk.v_sc length] + [bk.ik_fp8 length] + [bk.ik_sc length];
+            } else {
+                bk.kv_src_block = last_full_dsa;
+            }
+        }
+
+        if (bk.spec.has_ffn) {
+            if (is_gguf) {
+                bk.ffn_read  = load_vec_f32_mtl(dev, ts, fp + ".hc_ffn_read.weight", tot_bytes);
+                bk.ffn_write = load_vec_f32_mtl(dev, ts, fp + ".hc_ffn_write.weight", tot_bytes);
+                bk.ffn_ret   = load_ret_vec("", fp + ".hc_ffn_mix.weight");
+                bk.ffn_norm  = load_vec_f32_mtl(dev, ts, fp + ".ffn_norm.weight", tot_bytes);
+            } else {
+                bk.ffn_read  = load_vec_f32_mtl(dev, ts, fp + ".ffn_connection.reader.read_logit", tot_bytes);
+                bk.ffn_write = load_vec_f32_mtl(dev, ts, fp + ".ffn_connection.writer.write_logit", tot_bytes);
+                bk.ffn_ret   = load_vec_f32_mtl(dev, ts, fp + ".ffn_connection.writer.discount.retention_logit", tot_bytes);
+                bk.ffn_norm  = load_vec_f32_mtl(dev, ts, fp + ".ffn_norm.weight", tot_bytes);
+            }
+
+            if (!bk.spec.is_moe) {
+                if (is_gguf) {
+                    load_mtl_matrix(dev, ts, fp + ".ffn_up",   dense_H, D, bk.ffn_w1, tot_bytes);
+                    load_mtl_matrix(dev, ts, fp + ".ffn_down", D, dense_H, bk.ffn_w2, tot_bytes);
+                } else {
+                    std::string fsub = ts.count(fp + ".ffn.ffn.w1.weight") ? (fp + ".ffn.ffn") : (fp + ".ffn");
+                    load_mtl_matrix(dev, ts, fsub + ".w1", dense_H, D, bk.ffn_w1, tot_bytes);
+                    load_mtl_matrix(dev, ts, fsub + ".w2", D, dense_H, bk.ffn_w2, tot_bytes);
+                }
+            } else {
+                if (is_gguf) {
+                    bk.sc_read     = load_vec_f32_mtl(dev, ts, fp + ".hc_moe_read.weight", tot_bytes);
+                    bk.sc_norm     = load_vec_f32_mtl(dev, ts, fp + ".ffn_pre_exp_norm.weight", tot_bytes);
+                    load_mtl_matrix(dev, ts, fp + ".ffn_gate_inp", E, D, bk.gate_w, tot_bytes, 0u, false);
+                    bk.router_bias = load_vec_f32_mtl(dev, ts, fp + ".exp_probs_b.bias", tot_bytes);
+                    load_mtl_matrix(dev, ts, fp + ".ffn_latent_down", lat_D, D, bk.lat_down, tot_bytes);
+                    load_mtl_matrix(dev, ts, fp + ".ffn_latent_up",   D, lat_D, bk.lat_up, tot_bytes);
+                    bk.routed_norm = load_vec_f32_mtl(dev, ts, fp + ".ffn_routed_norm.weight", tot_bytes);
+                    load_mtl_matrix(dev, ts, fp + ".ffn_up_shexp",   exp_H, D, bk.ffn_w1, tot_bytes);
+                    load_mtl_matrix(dev, ts, fp + ".ffn_down_shexp", D, exp_H, bk.ffn_w2, tot_bytes);
+
+                    const auto& tu = ts.at(fp + ".ffn_up_exps.weight");
+                    if (tu.dtype == "GGUF_EXT:39") {
+                        bk.moe_fmt = 2u; /* Native GGUF MXFP4_MOE 17B/32! */
+                        bk.mxfp4_w1 = load_raw_mtl_buf(dev, ts, fp + ".ffn_up_exps.weight", tot_bytes);
+                        bk.mxfp4_w2 = load_raw_mtl_buf(dev, ts, fp + ".ffn_down_exps.weight", tot_bytes);
+                    } else {
+                        bk.moe_fmt = 4u; /* Any GGUF quant: Q3_K_M, Q2_K, IQ2_M, IQ2_XXS, Q4_K, Q8_0! */
+                        load_mtl_matrix(dev, ts, fp + ".ffn_up_exps",   E * exp_H, lat_D, bk.gg_w1_exps, tot_bytes);
+                        load_mtl_matrix(dev, ts, fp + ".ffn_down_exps", E * lat_D, exp_H, bk.gg_w2_exps, tot_bytes);
+                    }
+                } else {
+                    bk.sc_read     = load_vec_f32_mtl(dev, ts, fp + ".shortcut_moe_reader.read_logit", tot_bytes);
+                    bk.sc_norm     = load_vec_f32_mtl(dev, ts, fp + ".shortcut_moe_pre_norm.weight", tot_bytes);
+                    load_mtl_matrix(dev, ts, fp + ".gate", E, D, bk.gate_w, tot_bytes, 0u, false);
+                    bk.router_bias = load_vec_f32_mtl(dev, ts, fp + ".router_biases", tot_bytes);
+                    load_mtl_matrix(dev, ts, fp + ".routed_expert_down_proj", lat_D, D, bk.lat_down, tot_bytes);
+                    load_mtl_matrix(dev, ts, fp + ".routed_expert_up_proj",   D, lat_D, bk.lat_up, tot_bytes);
+                    bk.routed_norm = load_vec_f32_mtl(dev, ts, fp + ".routed_expert_norm.weight", tot_bytes);
+                    load_mtl_matrix(dev, ts, fp + ".shared_experts.w1", exp_H, D, bk.ffn_w1, tot_bytes);
+                    load_mtl_matrix(dev, ts, fp + ".shared_experts.w2", D, exp_H, bk.ffn_w2, tot_bytes);
+
+                    if (ts.count(fp + ".experts.bg4_meta")) {
+                        bk.moe_fmt = 1u; /* nemochonk_bg4_v3! */
+                        id<MTLBuffer> mb = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_meta", tot_bytes);
+                        if (!mb || !BeNemoChonkBg4Meta::parse((const int32_t*)[mb contents], E, bk.bg4_meta)) {
+                            fprintf(stderr, "NemoChonk: invalid bg4_meta at block %u\n", bi); return 1;
+                        }
+                        bk.bg4_map     = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_map", tot_bytes);
+                        bk.bg4_sign_w1 = load_vec_f32_mtl(dev, ts, fp + ".experts.bg4_sign_w1", tot_bytes);
+                        bk.bg4_sign_w2 = load_vec_f32_mtl(dev, ts, fp + ".experts.bg4_sign_w2", tot_bytes);
+                        bk.bg4_hi_w1_s  = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_hi.w1.stream", tot_bytes);
+                        bk.bg4_hi_w1_sc = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_hi.w1.scale", tot_bytes);
+                        bk.bg4_hi_w2_s  = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_hi.w2.stream", tot_bytes);
+                        bk.bg4_hi_w2_sc = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_hi.w2.scale", tot_bytes);
+                        bk.bg4_lo_w1_s  = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_lo.w1.stream", tot_bytes);
+                        bk.bg4_lo_w1_sc = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_lo.w1.scale", tot_bytes);
+                        bk.bg4_lo_w2_s  = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_lo.w2.stream", tot_bytes);
+                        bk.bg4_lo_w2_sc = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_lo.w2.scale", tot_bytes);
+                    } else if (ts.count(fp + ".experts.w1.weight") && ts.count(fp + ".experts.w1.scales")) {
+                        bk.moe_fmt = 3u; /* Split PackMxfp4RoutedExperts U8+UE8M0 */
+                        bk.mxfp4_w1 = load_raw_mtl_buf(dev, ts, fp + ".experts.w1.weight", tot_bytes);
+                        bk.mxfp4_s1 = load_raw_mtl_buf(dev, ts, fp + ".experts.w1.scales", tot_bytes);
+                        bk.mxfp4_w2 = load_raw_mtl_buf(dev, ts, fp + ".experts.w2.weight", tot_bytes);
+                        bk.mxfp4_s2 = load_raw_mtl_buf(dev, ts, fp + ".experts.w2.scales", tot_bytes);
+                    } else {
+                        fprintf(stderr, "NemoChonk: unsupported expert layout at block %u\n", bi); return 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Allocate FP32 scratch buffers */
+    const uint32_t cq = gH * gDk, ck = gH * gR * gDk, cv = gH * gR * gDv;
+    const uint32_t max_chunks = (max_m + 7u) >> 3u;
+    const uint32_t max_routes = max_m * top_k;
+    id<MTLBuffer> b_ids     = [dev newBufferWithLength:(size_t)max_m * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_emb     = [dev newBufferWithLength:(size_t)max_m * D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_streams = [dev newBufferWithLength:(size_t)3u * max_m * D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_cur     = [dev newBufferWithLength:(size_t)max_m * D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_sc      = [dev newBufferWithLength:(size_t)max_m * D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_upd     = [dev newBufferWithLength:(size_t)max_m * D * 4u options:MTLResourceStorageModeShared];
+    /* GDP scratch */
+    id<MTLBuffer> b_gq0  = [dev newBufferWithLength:(size_t)max_m * cq * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_gk0  = [dev newBufferWithLength:(size_t)max_m * ck * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_gv0  = [dev newBufferWithLength:(size_t)max_m * cv * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_gq1  = [dev newBufferWithLength:(size_t)max_m * cq * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_gk1  = [dev newBufferWithLength:(size_t)max_m * ck * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_gv1  = [dev newBufferWithLength:(size_t)max_m * cv * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_gbt0 = [dev newBufferWithLength:(size_t)max_m * gH * gR * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_gbt1 = [dev newBufferWithLength:(size_t)max_m * gH * gR * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_gdec = [dev newBufferWithLength:(size_t)max_m * gH * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_gog  = [dev newBufferWithLength:(size_t)max_m * gH * gDv * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_gout = [dev newBufferWithLength:(size_t)max_m * gH * gDv * 4u options:MTLResourceStorageModeShared];
+    /* GDP WY prefill scratch */
+    id<MTLBuffer> b_wy_W  = [dev newBufferWithLength:(size_t)max_chunks * gH * 24u * gDk * 4u options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> b_wy_U  = [dev newBufferWithLength:(size_t)max_chunks * gH * 24u * gDv * 4u options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> b_wy_Kd = [dev newBufferWithLength:(size_t)max_chunks * gH * 24u * gDk * 4u options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> b_wy_Qs = [dev newBufferWithLength:(size_t)max_chunks * gH * 8u  * gDk * 4u options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> b_wy_QK = [dev newBufferWithLength:(size_t)max_chunks * gH * 8u  * 24u * 4u options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> b_wy_G  = [dev newBufferWithLength:(size_t)max_chunks * gH * 4u options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> b_wy_Kn = [dev newBufferWithLength:(size_t)max_chunks * gH * 24u * gDk * 4u options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> b_wy_T  = [dev newBufferWithLength:(size_t)max_chunks * gH * 24u * 24u * 4u options:MTLResourceStorageModePrivate];
+    /* DSA scratch */
+    id<MTLBuffer> b_dq     = [dev newBufferWithLength:(size_t)max_m * QH * HD * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_dq_h   = [dev newBufferWithLength:(size_t)max_m * QH * HD * 2u options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> b_dk     = [dev newBufferWithLength:(size_t)max_m * HD * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_dv     = [dev newBufferWithLength:(size_t)max_m * HD * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_datt   = [dev newBufferWithLength:(size_t)max_m * QH * HD * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_dpart  = [dev newBufferWithLength:(size_t)8u * 16u * QH * HD * 4u options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> b_dml    = [dev newBufferWithLength:(size_t)8u * 16u * QH * 8u options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> b_ik_tmp = [dev newBufferWithLength:(size_t)max_m * dsa_D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_iq_in  = [dev newBufferWithLength:(size_t)max_m * D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_iq_tmp = [dev newBufferWithLength:(size_t)max_m * dsa_H * dsa_D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_iw_tmp = [dev newBufferWithLength:(size_t)max_m * dsa_H * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_isc    = [dev newBufferWithLength:(size_t)max_m * max_seq * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_iidx   = [dev newBufferWithLength:(size_t)max_m * dsa_topk * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_icnt   = [dev newBufferWithLength:(size_t)max_m * 4u options:MTLResourceStorageModeShared];
+    /* FFN / MoE scratch */
+    id<MTLBuffer> b_ffn_h  = [dev newBufferWithLength:(size_t)max_m * std::max(dense_H, exp_H) * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_sh_out = [dev newBufferWithLength:(size_t)max_m * D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_rt_log = [dev newBufferWithLength:(size_t)max_m * E * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_rt_ids = [dev newBufferWithLength:(size_t)max_routes * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_rt_w   = [dev newBufferWithLength:(size_t)max_routes * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_lat    = [dev newBufferWithLength:(size_t)max_m * lat_D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_lat_r  = [dev newBufferWithLength:(size_t)max_m * lat_D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_moe_h  = [dev newBufferWithLength:(size_t)max_routes * exp_H * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_moe_y  = [dev newBufferWithLength:(size_t)max_routes * lat_D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_moe_x  = [dev newBufferWithLength:(size_t)max_routes * lat_D * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_t_exp  = [dev newBufferWithLength:(size_t)(max_routes + E) * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_t_beg  = [dev newBufferWithLength:(size_t)(max_routes + E) * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_t_cnt  = [dev newBufferWithLength:(size_t)(max_routes + E) * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_r_tok  = [dev newBufferWithLength:(size_t)max_routes * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_ts2r   = [dev newBufferWithLength:(size_t)max_routes * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_log    = [dev newBufferWithLength:(size_t)V * 4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> b_argm   = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+
+    auto nc_reset = [&]() {
+        for (auto& bk : blocks) {
+            if (bk.gdp_conv_st) memset([bk.gdp_conv_st contents], 0, [bk.gdp_conv_st length]);
+            if (bk.gdp_ssm_st)  memset([bk.gdp_ssm_st contents], 0, [bk.gdp_ssm_st length]);
+            bk.gdp_conv_ring = 0u;
+        }
+    };
+
+    auto nc_forward = [&](const int32_t* toks, uint32_t M, uint32_t start_pos, bool compute_logits) -> int32_t {
+        if (M == 0u) return -1;
+        memcpy([b_ids contents], toks, (size_t)M * 4u);
+        id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        lin.enc_embed(enc, emb, b_ids, 0, b_emb, M, D, 1.0f);
+        nc_eng.dispatch_init_streams_f32(enc, b_emb, b_streams, M * D);
+
+        const float dsa_scale = 1.0f / sqrtf((float)HD);
+        const float idx_w_scale = 1.0f / sqrtf((float)(dsa_H * dsa_D));
+        const uint32_t seq_len = start_pos + M;
+
+        for (uint32_t bi = 0u; bi < n_blocks; ++bi) {
+            NcBlock& bk = blocks[bi];
+            const uint32_t wr_flags = 1u | (bk.pretransformed_wr ? 2u : 0u);
+            const float wr_mf = bk.pretransformed_wr ? -1.0f : nc.wide_res_max_forget;
+
+            /* 1. Wide Residual Read (Mixer + optional Shortcut MoE in parallel BEFORE mixer writes!) */
+            nc_eng.dispatch_wide_res_read(enc, b_streams, bk.attn_read, bk.attn_norm, b_cur, { M, D, nc.norm_eps, wr_flags });
+            if (bk.spec.has_ffn && bk.spec.is_moe && bk.spec.shortcut_moe && bk.sc_read && bk.sc_norm) {
+                nc_eng.dispatch_wide_res_read(enc, b_streams, bk.sc_read, bk.sc_norm, b_sc, { M, D, nc.norm_eps, wr_flags });
+            }
+
+            /* 2. Mixer: Rank-3 Householder GDP OR FP8 DSA MQA-16 */
+            if (bk.spec.mixer_kind == BeNcSublayerKind::GdpMixer) {
+                lin.enc_lin(enc, bk.gdp_wq,    b_cur, 0, b_gq0,  0, M);
+                lin.enc_lin(enc, bk.gdp_wk,    b_cur, 0, b_gk0,  0, M);
+                lin.enc_lin(enc, bk.gdp_wv,    b_cur, 0, b_gv0,  0, M);
+                lin.enc_lin(enc, bk.gdp_wbeta, b_cur, 0, b_gbt0, 0, M);
+                lin.enc_lin(enc, bk.gdp_wdec,  b_cur, 0, b_gdec, 0, M);
+                lin.enc_lin(enc, bk.gdp_wog,   b_cur, 0, b_gog,  0, M);
+
+                id<MTLBuffer> k_in = b_gk0, v_in = b_gv0, beta_in = b_gbt0;
+                if (is_gguf) {
+                    /* Undo GGUF _reorder_updates [M, 3, H, dim] -> [M, H, 3, dim] on activations */
+                    nc_eng.dispatch_reorder_rh_to_hr_f32(enc, b_gk0,  b_gk1,  { M, gH, gR, gDk });
+                    nc_eng.dispatch_reorder_rh_to_hr_f32(enc, b_gv0,  b_gv1,  { M, gH, gR, gDv });
+                    nc_eng.dispatch_reorder_rh_to_hr_f32(enc, b_gbt0, b_gbt1, { M, gH, gR, 1u });
+                    k_in = b_gk1; v_in = b_gv1; beta_in = b_gbt1;
+                }
+                id<MTLBuffer> k_conv_out = (k_in == b_gk0) ? b_gk1 : b_gk0;
+                id<MTLBuffer> v_conv_out = (v_in == b_gv0) ? b_gv1 : b_gv0;
+                nc_eng.dispatch_gdp_conv1d_silu(enc, b_gq0, k_in, v_in, bk.gdp_wq_c, bk.gdp_wk_c, bk.gdp_wv_c,
+                                                bk.gdp_conv_st, b_gq1, k_conv_out, v_conv_out, { M, cq, ck, cv, bk.gdp_conv_ring });
+                bk.gdp_conv_ring = (bk.gdp_conv_ring + M) % 3u;
+
+                if (M <= 8u) {
+                    nc_eng.dispatch_gdp_decode_h3(enc, b_gq1, k_conv_out, v_conv_out, beta_in, b_gdec,
+                                                  bk.gdp_alog, bk.gdp_dtb, b_gog, bk.gdp_onorm, bk.gdp_ssm_st, b_gout,
+                                                  { M, gH, gDk, gDv, nc.gdp_has_decay_lb ? 1u : 0u, nc.gdp_decay_lb, nc.norm_eps, 1e-6f });
+                } else {
+                    nc_eng.dispatch_gdp_prefill_wy(enc, b_gq1, k_conv_out, v_conv_out, beta_in, b_gdec,
+                                                   bk.gdp_alog, bk.gdp_dtb, b_gog, bk.gdp_onorm, bk.gdp_ssm_st, b_gout,
+                                                   b_wy_W, b_wy_U, b_wy_Kd, b_wy_Qs, b_wy_QK, b_wy_G, b_wy_Kn, b_wy_T,
+                                                   { M, gH, gDk, gDv, nc.gdp_has_decay_lb ? 1u : 0u, nc.gdp_decay_lb, 1e-6f }, nc.norm_eps);
+                }
+                lin.enc_lin(enc, bk.gdp_wo, b_gout, 0, b_upd, 0, M);
+            } else {
+                /* FP8 DSA MQA-16 Attention */
+                lin.enc_lin(enc, bk.dsa_wq, b_cur, 0, b_dq, 0, M);
+                NcBlock& kvb = (bk.kv_src_block >= 0) ? blocks[(uint32_t)bk.kv_src_block] : bk;
+                if (bk.dsa_wk.w != nil) {
+                    lin.enc_lin(enc, bk.dsa_wk, b_cur, 0, b_dk, 0, M);
+                    lin.enc_lin(enc, bk.dsa_wv, b_cur, 0, b_dv, 0, M);
+                    nc_eng.dispatch_fp8_quant_append(enc, b_dk, bk.k_fp8, bk.k_sc, { M, HD, start_pos, 0u });
+                    nc_eng.dispatch_fp8_quant_append(enc, b_dv, bk.v_fp8, bk.v_sc, { M, HD, start_pos, 0u });
+                }
+                if (bk.idx_wk.w != nil && bk.idx_kn_w != nil) {
+                    lin.enc_lin(enc, bk.idx_wk, b_cur, 0, b_ik_tmp, 0, M);
+                    nc_eng.dispatch_layernorm_f32(enc, b_ik_tmp, bk.idx_kn_w, bk.idx_kn_b, b_ik_tmp, M, dsa_D, nc.dsa_norm_eps);
+                    nc_eng.dispatch_fp8_quant_append(enc, b_ik_tmp, bk.ik_fp8, bk.ik_sc, { M, dsa_D, start_pos, 0u });
+                }
+                bool use_sparse = (seq_len > dsa_topk) && (bk.idx_wqb.w != nil) && (kvb.ik_fp8 != nil);
+                if (use_sparse) {
+                    nc_eng.dispatch_layernorm_f32(enc, b_cur, bk.idx_qn_w, bk.idx_qn_b, b_iq_in, M, D, nc.dsa_norm_eps);
+                    lin.enc_lin(enc, bk.idx_wqb, b_iq_in, 0, b_iq_tmp, 0, M);
+                    lin.enc_lin(enc, bk.idx_wproj, b_cur, 0, b_iw_tmp, 0, M);
+                    nc_eng.dispatch_scale_f32(enc, b_iw_tmp, b_iw_tmp, M * dsa_H, idx_w_scale);
+                    nc_eng.dispatch_dsa_fp8_index_score(enc, b_iq_tmp, lin.b_dummy, b_iw_tmp, kvb.ik_fp8, kvb.ik_sc, b_isc,
+                                                        { M, seq_len, start_pos, dsa_H, dsa_D, 0u, 1u });
+                    nc_eng.dispatch_dsa_topk_2048(enc, b_isc, b_iidx, b_icnt, { M, seq_len, start_pos, dsa_topk });
+                }
+                uint32_t n_splits = (M == 1u && seq_len >= 512u) ? 8u : 1u;
+                BeMetalNemoChonk::DsaAttendP ap{
+                    M, seq_len, start_pos, QH, HD, dsa_topk,
+                    use_sparse ? 1u : 0u, 1u, 1u, n_splits, dsa_scale
+                };
+                nc_eng.dispatch_dsa_attend(enc, b_dq, kvb.k_fp8, kvb.k_sc, kvb.v_fp8, kvb.v_sc,
+                                           b_iidx, b_icnt, b_dq_h,
+                                           (n_splits > 1u ? b_dpart : b_datt), b_dml, b_datt, ap);
+                lin.enc_lin(enc, bk.dsa_wo, b_datt, 0, b_upd, 0, M);
+            }
+
+            /* 3. Wide Residual Write + Retention Discount */
+            nc_eng.dispatch_wide_res_write_discount(enc, b_streams, b_upd, bk.attn_write, bk.attn_ret, { M, D, wr_mf });
+
+            /* 4. Optional FFN / Latent-Bottleneck Shortcut MoE */
+            if (bk.spec.has_ffn) {
+                nc_eng.dispatch_wide_res_read(enc, b_streams, bk.ffn_read, bk.ffn_norm, b_cur, { M, D, nc.norm_eps, wr_flags });
+                if (!bk.spec.is_moe) {
+                    lin.enc_lin(enc, bk.ffn_w1, b_cur, 0, b_ffn_h, 0, M);
+                    nc_eng.dispatch_clamped_relu2_f32(enc, b_ffn_h, b_ffn_h, M * dense_H, nc.squared_relu_tanh_clamp_scale);
+                    lin.enc_lin(enc, bk.ffn_w2, b_ffn_h, 0, b_upd, 0, M);
+                } else {
+                    /* Shared expert on post-mixer b_cur */
+                    lin.enc_lin(enc, bk.ffn_w1, b_cur, 0, b_ffn_h, 0, M);
+                    nc_eng.dispatch_clamped_relu2_f32(enc, b_ffn_h, b_ffn_h, M * exp_H, nc.squared_relu_tanh_clamp_scale);
+                    lin.enc_lin(enc, bk.ffn_w2, b_ffn_h, 0, b_sh_out, 0, M);
+
+                    /* Routed 512E top-10 Latent MoE on pre-mixer shortcut b_sc (or b_cur if non-shortcut) */
+                    id<MTLBuffer> moe_in = (bk.spec.shortcut_moe && bk.sc_read && bk.sc_norm) ? b_sc : b_cur;
+                    lin.enc_lin(enc, bk.gate_w, moe_in, 0, b_rt_log, 0, M);
+                    nc_eng.dispatch_router_norm_sigmoid_topk10(enc, b_rt_log, (bk.router_bias ? bk.router_bias : lin.b_dummy),
+                                                               b_rt_ids, b_rt_w,
+                                                               { M, E, top_k, nc.router_bias_space_score ? 0u : 1u,
+                                                                 bk.router_bias ? 1u : 0u, nc.routed_scale, 1e-20f });
+                    lin.enc_lin(enc, bk.lat_down, moe_in, 0, b_lat, 0, M);
+
+                    id<MTLBuffer> x_exp = b_lat;
+                    if (bk.moe_fmt == 1u) {
+                        /* bg4_v3: NO RMSNorm before experts (routed_expert_norm is AFTER weighted reduce!); apply sign_w1 + FWHT-256! */
+                        nc_eng.dispatch_latent_rmsnorm_fwht256(enc, b_lat, lin.b_dummy, bk.bg4_sign_w1, b_lat_r,
+                                                               { M, lat_D, nc.norm_eps, 0u, bk.bg4_sign_w1 ? 1u : 0u, 1u });
+                        x_exp = b_lat_r;
+                    }
+
+                    if (bk.moe_fmt == 4u) {
+                        /* Universal GGUF quantized routed experts (Q3_K_M, Q2_K, IQ2_M, IQ2_XXS, etc.): exact per-route enc_lin! */
+                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        const uint32_t* rids = (const uint32_t*)[b_rt_ids contents];
+                        cb = [queue commandBufferWithUnretainedReferences];
+                        enc = [cb computeCommandEncoder];
+                        MetalMatrix ew1 = bk.gg_w1_exps; ew1.N = exp_H; ew1.K = lat_D;
+                        MetalMatrix ew2 = bk.gg_w2_exps; ew2.N = lat_D; ew2.K = exp_H;
+                        const size_t e1_b = [bk.gg_w1_exps.w length] / E;
+                        const size_t e2_b = [bk.gg_w2_exps.w length] / E;
+                        for (uint32_t m = 0u; m < M; ++m) {
+                            for (uint32_t k = 0u; k < top_k; ++k) {
+                                uint32_t ts_i = m * top_k + k;
+                                uint32_t eid = rids[ts_i];
+                                lin.enc_lin(enc, ew1, x_exp, (NSUInteger)m * lat_D * 4u, b_moe_h, (NSUInteger)ts_i * exp_H * 4u, 1u, (NSUInteger)eid * e1_b);
+                            }
+                        }
+                        nc_eng.dispatch_clamped_relu2_f32(enc, b_moe_h, b_moe_h, M * top_k * exp_H, nc.squared_relu_tanh_clamp_scale);
+                        for (uint32_t m = 0u; m < M; ++m) {
+                            for (uint32_t k = 0u; k < top_k; ++k) {
+                                uint32_t ts_i = m * top_k + k;
+                                uint32_t eid = rids[ts_i];
+                                lin.enc_lin(enc, ew2, b_moe_h, (NSUInteger)ts_i * exp_H * 4u, b_moe_y, (NSUInteger)ts_i * lat_D * 4u, 1u, (NSUInteger)eid * e2_b);
+                            }
+                        }
+                        nc_eng.dispatch_moe_weighted_reduce(enc, b_moe_y, b_rt_w, b_lat, { M, top_k, lat_D });
+                    } else if (M <= 8u) {
+                        if (bk.moe_fmt == 1u) {
+                            uint32_t hi_w1 = BeNemoChonkBg4Meta::words_per_row(lat_D, bk.bg4_meta.r_hi_w1);
+                            uint32_t lo_w1 = BeNemoChonkBg4Meta::words_per_row(lat_D, bk.bg4_meta.r_lo_w1);
+                            uint32_t hi_w2 = BeNemoChonkBg4Meta::words_per_row(exp_H, bk.bg4_meta.r_hi_w2);
+                            uint32_t lo_w2 = BeNemoChonkBg4Meta::words_per_row(exp_H, bk.bg4_meta.r_lo_w2);
+                            BeMetalNemoChonk::MoeBg4P p1{
+                                M, lat_D, exp_H, top_k, (uint32_t)bk.bg4_meta.n_hi, (uint32_t)bk.bg4_meta.r_hi_w1,
+                                (uint32_t)bk.bg4_meta.r_lo_w1, hi_w1, lo_w1, 0u, nc.squared_relu_tanh_clamp_scale, 0u, 1e-5f
+                            };
+                            nc_eng.dispatch_moe_bg4_v3_decode(enc, x_exp, bk.bg4_hi_w1_s, bk.bg4_hi_w1_sc, bk.bg4_lo_w1_s,
+                                                              bk.bg4_lo_w1_sc, bk.bg4_map, b_rt_ids, b_moe_h, p1);
+                            nc_eng.dispatch_clamped_relu2_fwht256(enc, b_moe_h, bk.bg4_sign_w2, b_moe_h,
+                                                                  { M * top_k, exp_H, nc.squared_relu_tanh_clamp_scale,
+                                                                    bk.bg4_sign_w2 ? 1u : 0u, 1u });
+                            BeMetalNemoChonk::MoeBg4P p2{
+                                M, exp_H, lat_D, top_k, (uint32_t)bk.bg4_meta.n_hi, (uint32_t)bk.bg4_meta.r_hi_w2,
+                                (uint32_t)bk.bg4_meta.r_lo_w2, hi_w2, lo_w2, 0u, nc.squared_relu_tanh_clamp_scale, 1u, 1e-5f
+                            };
+                            nc_eng.dispatch_moe_bg4_v3_decode(enc, b_moe_h, bk.bg4_hi_w2_s, bk.bg4_hi_w2_sc, bk.bg4_lo_w2_s,
+                                                              bk.bg4_lo_w2_sc, bk.bg4_map, b_rt_ids, b_moe_y, p2);
+                        } else {
+                            uint32_t lm = (bk.moe_fmt == 2u) ? 0u : 1u;
+                            BeMetalNemoChonk::MoeMxfp4P p1{ M, lat_D, exp_H, top_k, lm, 1u, nc.squared_relu_tanh_clamp_scale, 0u };
+                            nc_eng.dispatch_moe_mxfp4_decode(enc, x_exp, bk.mxfp4_w1, (bk.mxfp4_s1 ? bk.mxfp4_s1 : lin.b_dummy), b_rt_ids, b_moe_h, p1);
+                            BeMetalNemoChonk::MoeMxfp4P p2{ M, exp_H, lat_D, top_k, lm, 0u, nc.squared_relu_tanh_clamp_scale, 1u };
+                            nc_eng.dispatch_moe_mxfp4_decode(enc, b_moe_h, bk.mxfp4_w2, (bk.mxfp4_s2 ? bk.mxfp4_s2 : lin.b_dummy), b_rt_ids, b_moe_y, p2);
+                        }
+                        nc_eng.dispatch_moe_weighted_reduce(enc, b_moe_y, b_rt_w, b_lat, { M, top_k, lat_D });
+                    } else {
+                        /* M > 8: Grouped Prefill MoE (32-row expert tiles -> M5 NAX / M3.2 h8x8!) */
+                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        const uint32_t routes = M * top_k;
+                        const uint32_t* rids = (const uint32_t*)[b_rt_ids contents];
+                        std::vector<std::vector<uint32_t>> by_e(E);
+                        for (uint32_t r = 0u; r < routes; ++r) {
+                            uint32_t eid = rids[r];
+                            if (eid < E) by_e[eid].push_back(r);
+                        }
+                        uint32_t* te = (uint32_t*)[b_t_exp contents];
+                        uint32_t* tb = (uint32_t*)[b_t_beg contents];
+                        uint32_t* tc = (uint32_t*)[b_t_cnt contents];
+                        uint32_t* rt = (uint32_t*)[b_r_tok contents];
+                        uint32_t* m2r = (uint32_t*)[b_ts2r contents];
+                        uint32_t sr = 0u, n_tiles = 0u;
+                        for (uint32_t eid = 0u; eid < E; ++eid) {
+                            const auto& v = by_e[eid];
+                            if (v.empty()) continue;
+                            uint32_t base = sr;
+                            for (uint32_t r : v) {
+                                rt[sr] = r / top_k;
+                                m2r[r] = sr;
+                                ++sr;
+                            }
+                            for (uint32_t o = 0u; o < (uint32_t)v.size(); o += 32u) {
+                                te[n_tiles] = eid;
+                                tb[n_tiles] = base + o;
+                                tc[n_tiles] = std::min<uint32_t>(32u, (uint32_t)v.size() - o);
+                                ++n_tiles;
+                            }
+                        }
+                        cb = [queue commandBufferWithUnretainedReferences];
+                        enc = [cb computeCommandEncoder];
+                        nc_eng.dispatch_moe_prefill_gather_f32(enc, x_exp, b_r_tok, b_moe_x, sr, lat_D);
+                        if (bk.moe_fmt == 1u) {
+                            uint32_t hi_w1 = BeNemoChonkBg4Meta::words_per_row(lat_D, bk.bg4_meta.r_hi_w1);
+                            uint32_t lo_w1 = BeNemoChonkBg4Meta::words_per_row(lat_D, bk.bg4_meta.r_lo_w1);
+                            uint32_t hi_w2 = BeNemoChonkBg4Meta::words_per_row(exp_H, bk.bg4_meta.r_hi_w2);
+                            uint32_t lo_w2 = BeNemoChonkBg4Meta::words_per_row(exp_H, bk.bg4_meta.r_lo_w2);
+                            BeMetalNemoChonk::MoePrefillP p1{
+                                sr, lat_D, exp_H, (uint32_t)bk.bg4_meta.n_hi, (uint32_t)bk.bg4_meta.r_hi_w1,
+                                (uint32_t)bk.bg4_meta.r_lo_w1, hi_w1, lo_w1, 0u, nc.squared_relu_tanh_clamp_scale, 1e-5f, 0u
+                            };
+                            nc_eng.dispatch_moe_bg4_v3_prefill(enc, b_moe_x, bk.bg4_hi_w1_s, bk.bg4_hi_w1_sc, bk.bg4_lo_w1_s,
+                                                               bk.bg4_lo_w1_sc, bk.bg4_map, b_t_exp, b_t_beg, b_t_cnt, n_tiles, b_moe_h, p1);
+                            nc_eng.dispatch_clamped_relu2_fwht256(enc, b_moe_h, bk.bg4_sign_w2, b_moe_h,
+                                                                  { sr, exp_H, nc.squared_relu_tanh_clamp_scale,
+                                                                    bk.bg4_sign_w2 ? 1u : 0u, 1u });
+                            BeMetalNemoChonk::MoePrefillP p2{
+                                sr, exp_H, lat_D, (uint32_t)bk.bg4_meta.n_hi, (uint32_t)bk.bg4_meta.r_hi_w2,
+                                (uint32_t)bk.bg4_meta.r_lo_w2, hi_w2, lo_w2, 0u, nc.squared_relu_tanh_clamp_scale, 1e-5f, 0u
+                            };
+                            nc_eng.dispatch_moe_bg4_v3_prefill(enc, b_moe_h, bk.bg4_hi_w2_s, bk.bg4_hi_w2_sc, bk.bg4_lo_w2_s,
+                                                               bk.bg4_lo_w2_sc, bk.bg4_map, b_t_exp, b_t_beg, b_t_cnt, n_tiles, b_moe_y, p2);
+                        } else {
+                            uint32_t lm = (bk.moe_fmt == 2u) ? 0u : 1u;
+                            BeMetalNemoChonk::MoePrefillP p1{ sr, lat_D, exp_H, 0u, 0u, 0u, 0u, 0u, 1u, nc.squared_relu_tanh_clamp_scale, 0.0f, lm };
+                            nc_eng.dispatch_moe_mxfp4_prefill(enc, b_moe_x, bk.mxfp4_w1, (bk.mxfp4_s1 ? bk.mxfp4_s1 : lin.b_dummy),
+                                                              b_t_exp, b_t_beg, b_t_cnt, n_tiles, b_moe_h, p1);
+                            BeMetalNemoChonk::MoePrefillP p2{ sr, exp_H, lat_D, 0u, 0u, 0u, 0u, 0u, 0u, nc.squared_relu_tanh_clamp_scale, 0.0f, lm };
+                            nc_eng.dispatch_moe_mxfp4_prefill(enc, b_moe_h, bk.mxfp4_w2, (bk.mxfp4_s2 ? bk.mxfp4_s2 : lin.b_dummy),
+                                                              b_t_exp, b_t_beg, b_t_cnt, n_tiles, b_moe_y, p2);
+                        }
+                        nc_eng.dispatch_moe_prefill_scatter_reduce_f32(enc, b_moe_y, b_ts2r, b_rt_w, b_lat, M, top_k, lat_D);
+                    }
+
+                    /* Post-reduce routed_expert_norm -> routed_expert_up_proj -> + shared_out */
+                    if (bk.routed_norm) {
+                        nc_eng.dispatch_rmsnorm_f32(enc, b_lat, bk.routed_norm, b_lat, M, lat_D, nc.norm_eps);
+                    }
+                    lin.enc_lin(enc, bk.lat_up, b_lat, 0, b_upd, 0, M);
+                    nc_eng.dispatch_add_f32(enc, b_upd, b_sh_out, b_upd, M * D);
+                }
+                nc_eng.dispatch_wide_res_write_discount(enc, b_streams, b_upd, bk.ffn_write, bk.ffn_ret, { M, D, wr_mf });
+            }
+        }
+
+        int32_t next_tok = -1;
+        if (compute_logits) {
+            const uint32_t rd_flags = 1u | (is_gguf ? 2u : 0u);
+            nc_eng.dispatch_wide_res_read(enc, b_streams, readout_w, final_norm, b_cur, { M, D, nc.norm_eps, rd_flags });
+            NSUInteger x_off = (NSUInteger)(M - 1u) * D * 4u;
+            /* Strict FP32 unembedding logits (`unemb_logits_in_fp32 = true`, vocab=262144) */
+            if (head.kind == 2u || head.kind == 3u || head.kind == 7u || head.kind == 1u) {
+                uint32_t wk = (head.kind == 2u) ? 0u : ((head.kind == 3u) ? 1u : ((head.kind == 7u) ? 2u : 3u));
+                if (x_off == 0u) {
+                    nc_eng.dispatch_final_lmhead_fp32(enc, b_cur, head.w, b_log, { 1u, D, V, wk });
+                } else {
+                    lin.enc_lin(enc, head, b_cur, x_off, b_log, 0, 1u);
+                }
+            } else {
+                lin.enc_lin(enc, head, b_cur, x_off, b_log, 0, 1u);
+            }
+            lin.enc_argmax(enc, b_log, 0, b_argm, V);
+        }
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        if (compute_logits) next_tok = *(const int32_t*)[b_argm contents];
+        return next_tok;
+    };
+
+    if (opts.metal_aot_on && aot_cache) (void)aot_cache->save_archives();
+    double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - opts.t_load0).count();
+    printf("METAL_LOADED device=%s arch=%s blocks=%u H=%u Q/KV=%u/1 HD=%u V=%u E=%u topk=%u bg4=%d nax=%d mtp_sidecar=%s wt=%.2fGB kv=%.1fMB load=%.1fms\n",
+           [[dev name] UTF8String], is_gguf ? "gguf:nemochonk" : "nemochonk", n_blocks, D, QH, HD, V, E, top_k,
+           nc.is_bg4_v3 ? 1 : 0, nc_eng.has_nax() ? 1 : 0,
+           mtp_sidecar_found.empty() ? "none" : mtp_sidecar_found.c_str(),
+           (double)tot_bytes / (1024.0 * 1024.0 * 1024.0), (double)kv_bytes / (1024.0 * 1024.0), load_ms);
+    fflush(stdout);
+
+    /* V2 Service Bridge Mode */
+    if (v2_bridge != nullptr) {
+        { std::lock_guard<std::mutex> lk(v2_bridge->mu); v2_bridge->ready = true; v2_bridge->init_rc = BE_OK; }
+        v2_bridge->cv_ready.notify_all();
+        uint32_t cur_pos = 0u;
+        int32_t last_pf_tok = -1;
+        bool just_pf = false;
+        while (true) {
+            std::unique_lock<std::mutex> lk(v2_bridge->mu);
+            v2_bridge->cv_req.wait(lk, [&]() { return v2_bridge->req_pending; });
+            BeV2Op op = v2_bridge->op;
+            v2_bridge->req_pending = false;
+            lk.unlock();
+            if (op == BE_V2_OP_SHUTDOWN) {
+                std::lock_guard<std::mutex> dlk(v2_bridge->mu);
+                v2_bridge->op = BE_V2_OP_NONE; v2_bridge->resp_ready = true; v2_bridge->resp_rc = BE_OK;
+                v2_bridge->cv_done.notify_all(); break;
+            }
+            auto t0 = std::chrono::steady_clock::now();
+            if (op == BE_V2_OP_RESET) {
+                nc_reset(); cur_pos = 0u; last_pf_tok = -1; just_pf = false;
+            } else if (op == BE_V2_OP_PREFILL && v2_bridge->prompt_ids && v2_bridge->prompt_len > 0u) {
+                nc_reset(); cur_pos = 0u;
+                uint32_t rem = v2_bridge->prompt_len, off = 0u; int32_t tok = -1;
+                while (rem > 0u) {
+                    uint32_t ch = std::min(rem, max_m);
+                    tok = nc_forward(v2_bridge->prompt_ids + off, ch, cur_pos, ch == rem);
+                    cur_pos += ch; off += ch; rem -= ch;
+                }
+                v2_bridge->out_first_token = tok;
+                last_pf_tok = v2_bridge->prompt_ids[v2_bridge->prompt_len - 1u];
+                just_pf = true;
+            } else if (op == BE_V2_OP_DECODE) {
+                int32_t tin = v2_bridge->last_token;
+                int32_t tok = nc_forward(&tin, 1u, cur_pos, true);
+                cur_pos += 1u; just_pf = false;
+                if (v2_bridge->out_tokens && v2_bridge->max_out_tokens > 0u) v2_bridge->out_tokens[0] = tok;
+                v2_bridge->out_first_token = tok;
+                v2_bridge->out_stats.emitted_count = 1u;
+            } else if (op == BE_V2_OP_EVAL_LOGITS) {
+                int32_t tin = v2_bridge->last_token;
+                if (!(just_pf && tin == last_pf_tok) && tin >= 0) {
+                    (void)nc_forward(&tin, 1u, cur_pos, true);
+                    cur_pos += 1u;
+                }
+                just_pf = false;
+                uint32_t cn = std::min(V, v2_bridge->vocab_cap);
+                if (cn > 0u && v2_bridge->out_logits_f32) memcpy(v2_bridge->out_logits_f32, [b_log contents], (size_t)cn * 4u);
+                v2_bridge->out_vocab_len = V;
+            } else if (op == BE_V2_OP_LOAD_PFX || op == BE_V2_OP_SAVE_PFX) {
+                v2_bridge->out_restored_tokens = 0u;
+            }
+            double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            v2_bridge->out_stats.status_code = BE_OK;
+            v2_bridge->out_stats.ttft_or_step_us = us;
+            v2_bridge->out_stats.phys_footprint_bytes = be_metal_phys_footprint_u64();
+            v2_bridge->out_stats.kv_bytes_resident = kv_bytes;
+            v2_bridge->out_stats.total_tokens_in_ctx = cur_pos;
+            { std::lock_guard<std::mutex> dlk(v2_bridge->mu); v2_bridge->op = BE_V2_OP_NONE; v2_bridge->resp_ready = true; v2_bridge->resp_rc = BE_OK; }
+            v2_bridge->cv_done.notify_all();
+        }
+        return 0;
+    }
+
+    /* CLI Prefill + Decode */
+    std::vector<int32_t> prompt;
+    if (opts.prompt_len_arg > 0u) {
+        prompt.reserve(opts.prompt_len_arg);
+        for (uint32_t i = 0u; i < opts.prompt_len_arg; ++i) prompt.push_back((int32_t)(100u + (i * 17u) % (V - 200u)));
+    } else {
+        size_t s = 0u;
+        while (s < opts.ids_str.size()) {
+            size_t cm = opts.ids_str.find(',', s);
+            prompt.push_back(atoi(opts.ids_str.substr(s, cm == std::string::npos ? cm : cm - s).c_str()));
+            if (cm == std::string::npos) break;
+            s = cm + 1u;
+        }
+    }
+    if (prompt.empty()) prompt.push_back(1);
+
+    auto tp0 = std::chrono::steady_clock::now();
+    uint32_t pos = 0u, rem = (uint32_t)prompt.size(), off = 0u; int32_t cur_tok = -1;
+    while (rem > 0u) {
+        uint32_t ch = std::min(rem, max_m);
+        cur_tok = nc_forward(prompt.data() + off, ch, pos, ch == rem);
+        pos += ch; off += ch; rem -= ch;
+    }
+    double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+    printf("METAL_PREFILL tokens=%zu ms=%.2f tok_s=%.2f\n",
+           prompt.size(), pf_ms, (pf_ms > 0.0) ? ((double)prompt.size() * 1000.0 / pf_ms) : 0.0);
+
+    std::vector<int32_t> out_toks;
+    out_toks.push_back(cur_tok);
+    auto td0 = std::chrono::steady_clock::now();
+    for (uint32_t g = 1u; g < opts.gen_n && pos + 1u < max_seq; ++g) {
+        cur_tok = nc_forward(&cur_tok, 1u, pos, true);
+        pos += 1u;
+        out_toks.push_back(cur_tok);
+    }
+    double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+    uint32_t dec_n = (out_toks.size() > 1u) ? (uint32_t)(out_toks.size() - 1u) : 0u;
+    printf("METAL_DECODE tokens=%u ms=%.2f tok_s=%.2f\n",
+           dec_n, dec_ms, (dec_ms > 0.0 && dec_n > 0u) ? ((double)dec_n * 1000.0 / dec_ms) : 0.0);
+    printf("METAL_TOKENS");
+    for (int32_t t : out_toks) printf(" %d", t);
+    printf("\n");
+    fflush(stdout);
+    return 0;
+}
+
 static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_bridge) {
     @autoreleasepool {
         struct BeLatencyGuard {
@@ -8200,13 +11176,26 @@ static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_br
             else if (a == "--engram") {
                 engram_mode = nxt();
                 if (engram_mode == "vram") { engram_vram = true; ple_mode = "vram"; }
-                else if (engram_mode == "ssd" || engram_mode == "off") { engram_vram = false; }
+                else if (engram_mode == "ram" || engram_mode == "tier") {
+                    engram_vram = false; ple_mode = "tier";
+                    if (engram_ram_gb <= 0.0) engram_ram_gb = 4.0;
+                }
+                else if (engram_mode == "ssd" || engram_mode == "off") { engram_vram = false; ple_mode = engram_mode; }
             }
             else if (a == "--engram-dir") engram_dir = nxt();
-            else if (a == "--engram-ram-gb") engram_ram_gb = atof(nxt());
+            else if (a == "--engram-ram-gb") {
+                engram_ram_gb = atof(nxt());
+                if (engram_ram_gb > 0.0 && ple_mode != "vram") {
+                    engram_vram = false; ple_mode = "tier"; engram_mode = "tier";
+                }
+            }
             else if (a == "--ple") {
                 ple_mode = nxt();
                 if (ple_mode == "vram") engram_vram = true;
+                else if (ple_mode == "ram" || ple_mode == "tier") {
+                    engram_vram = false; engram_mode = "tier";
+                    if (engram_ram_gb <= 0.0) engram_ram_gb = 4.0;
+                }
                 else if (ple_mode == "ssd") engram_vram = false;
             }
             else if (a == "--engram-vram" || a == "--ple-vram") { engram_vram = true; ple_mode = "vram"; engram_mode = "vram"; }
@@ -8250,7 +11239,7 @@ static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_br
         if (expert_offload == "off") expert_offload_pct = 0u;
         if (be_metal_force_jit()) metal_aot_on = false;
         (void)kv_mode; (void)weights_mode; (void)vision_mode; (void)expert_ssd_dir;
-        (void)expert_ram_gb; (void)engram_ram_gb; (void)prefix_file;
+        (void)expert_ram_gb; (void)prefix_file;
         (void)draft_dir; (void)draft_k_arg; (void)spec_parity; (void)max_batch; (void)tp_world; (void)dcp_world;
         (void)local_rank; (void)peer_host; (void)port_arg; (void)fabric_mode;
         if (spec_mode == "auto" || spec_mode == "dflash2" || spec_mode == "dspark" || spec_mode == "dfly2" || spec_mode == "on" || spec_mode == "1") spec_on = true;
@@ -9983,7 +12972,15 @@ kernel void be_m5_nax_bf16_coop(
         uint64_t fast_ple_rows_fetched = 0ULL;
         BeFastEngramReader fast_ple_reader;
         bool fast_ple_active = false;
-        BeEngramStageRing fast_ple_ring;
+        BeMetalPleUmaRing ple_uma_ring;
+        BeEngramAsyncPrefetcher ple_async_prefetcher;
+        bool ple_async_active = false;
+        std::vector<uint32_t> ssd_ple_layers;
+        BeHy41EngramHasher hy41_engram_hasher;
+        BeQwen4PleHasher qwen4_ple_hasher;
+        BeDeepSeekV41EngramHasher ds41_engram_hasher;
+        bool hy41_engram_ready = false;
+        (void)qwen4_ple_hasher; (void)ds41_engram_hasher;
         BeShardFdCache exp_fd_cache(direct_io, 4096ULL);
         BeExpertIoPool exp_io_pool(0u, 4096ULL);
         BeGlobalHotExpertPool global_exp_pool;
@@ -10080,7 +13077,9 @@ kernel void be_m5_nax_bf16_coop(
                 uint64_t dbase = (cur + align - 1ULL) & ~(align - 1ULL);
                 for (const auto& r : raw) {
                     TensorInfo ti; ti.file = gguf_files[fi];
-                    for (int d = (int)r.dims.size() - 1; d >= 0; --d) ti.shape.push_back(r.dims[d]);
+                    int eff_nd = (int)r.dims.size();
+                    while (eff_nd > 1 && r.dims[eff_nd - 1] == 1ULL) --eff_nd;
+                    for (int d = eff_nd - 1; d >= 0; --d) ti.shape.push_back(r.dims[d]);
                     uint64_t ne = 1; for (auto x : ti.shape) ne *= x;
                     if (r.gt == 0) { ti.dtype = "F32"; ti.len = ne * 4; }
                     else if (r.gt == 1) { ti.dtype = "F16"; ti.len = ne * 2; }
@@ -10108,6 +13107,25 @@ kernel void be_m5_nax_bf16_coop(
                 }
             }
             std::string arch = gstr["general.architecture"];
+            if (arch == "nemochonk" || arch == "mistral5") {
+                std::unordered_map<std::string, std::string> all_kv = gstr;
+                for (const auto& kv : gu64) all_kv[kv.first] = std::to_string(kv.second);
+                for (const auto& kv : gf64) all_kv[kv.first] = std::to_string(kv.second);
+                BeFrontierRunOpts fopts{
+                    model_dir, ids_str, engram_mode, engram_dir, spec_mode, draft_dir,
+                    engram_ram_gb, gen_n, max_seq, prompt_len_arg, prefill_chunk_arg,
+                    engram_vram, spec_on, spec_parity, profile_ms, metal_aot_on, t_load0
+                };
+                return be_metal_run_nemochonk(dev, queue, lib, &aot_cache, &nax_eng, ts, true, "", &all_kv, fopts, v2_bridge);
+            }
+            if (arch == "deepseek_v41") {
+                BeFrontierRunOpts fopts{
+                    model_dir, ids_str, engram_mode, engram_dir, spec_mode, draft_dir,
+                    engram_ram_gb, gen_n, max_seq, prompt_len_arg, prefill_chunk_arg,
+                    engram_vram, spec_on, spec_parity, profile_ms, metal_aot_on, t_load0
+                };
+                return be_metal_run_deepseek_v41(dev, queue, lib, &aot_cache, &nax_eng, ts, nullptr, nullptr, fopts, v2_bridge);
+            }
             mt = "gguf:" + arch;
             L   = (uint32_t)gu64[arch + ".block_count"];
             H   = (uint32_t)gu64[arch + ".embedding_length"];
@@ -10307,9 +13325,10 @@ kernel void be_m5_nax_bf16_coop(
                 const uint32_t slot_cap = (max_batch >= 8u) ? 4096u : ((max_batch > 1u) ? 8192u : 32768u);
                 const uint32_t model_ctx = gu64[arch + ".context_length"] ? (uint32_t)gu64[arch + ".context_length"] : 8192u;
                 uint32_t auto_ctx = (uint32_t)std::min<uint64_t>((uint64_t)std::min(model_ctx, slot_cap), std::max<uint64_t>(2048ULL, max_tok_tot & ~255ULL));
-                if (max_seq_auto) max_seq = std::max<uint32_t>(max_seq, auto_ctx);
-                if (max_batch > 1u && (uint64_t)max_batch * max_seq * per_tok_kv > kv_budget && max_seq > auto_ctx) {
-                    if (max_seq_auto) max_seq = auto_ctx;
+                if (max_seq_auto) {
+                    max_seq = auto_ctx;
+                } else if (max_batch > 1u && (uint64_t)max_batch * max_seq * per_tok_kv > kv_budget && max_seq > auto_ctx) {
+                    max_seq = auto_ctx;
                 }
             }
             const bool is_gguf_gemma = (arch == "gemma2" || arch == "gemma3" || arch == "gemma3n");
@@ -10320,6 +13339,7 @@ kernel void be_m5_nax_bf16_coop(
             if (gf64.count(arch + ".attention.scale")) direct_attn_scale = (float)gf64[arch + ".attention.scale"];
             if (gf64.count(arch + ".logit_scale") && gf64[arch + ".logit_scale"] > 0.0) output_mult = (float)(1.0 / gf64[arch + ".logit_scale"]);
             id<MTLBuffer> gguf_rope_inv = nil;
+            float gguf_rope_mscale = 1.0f;
             if (is_gguf_gemma) {
                 emb_scale = sqrtf((float)H);
                 mlp_act = 1u; /* GeGLU tanh */
@@ -10330,8 +13350,42 @@ kernel void be_m5_nax_bf16_coop(
                     double qpas = gf64[arch + ".attention.query_pre_attn_scalar"];
                     if (qpas > 0.0) direct_attn_scale = (float)(1.0 / sqrt(qpas));
                 }
+            }
+            {
+                std::string g_rtype = gstr.count(arch + ".rope.scaling.type") ? gstr[arch + ".rope.scaling.type"] : "";
                 double g_rfac = gf64.count(arch + ".rope.scaling.factor") ? gf64[arch + ".rope.scaling.factor"] : 1.0;
-                if (g_rfac > 1.0001) {
+                if (g_rtype == "yarn" && g_rfac > 1.0001 && rope_dim >= 2u && (rope_dim & 1u) == 0u) {
+                    BeYarnConfig ycfg{};
+                    ycfg.rotary_dim = rope_dim;
+                    ycfg.rope_theta = (double)theta;
+                    ycfg.factor = g_rfac;
+                    ycfg.original_max_pos = gu64[arch + ".rope.scaling.original_context_length"]
+                        ? (uint32_t)gu64[arch + ".rope.scaling.original_context_length"] : 4096u;
+                    ycfg.beta_fast = gf64.count(arch + ".rope.scaling.beta_fast") ? gf64[arch + ".rope.scaling.beta_fast"] : 32.0;
+                    ycfg.beta_slow = gf64.count(arch + ".rope.scaling.beta_slow") ? gf64[arch + ".rope.scaling.beta_slow"] : 1.0;
+                    double ylm = gf64.count(arch + ".rope.scaling.yarn_log_multiplier") ? gf64[arch + ".rope.scaling.yarn_log_multiplier"] : 0.0;
+                    double yaf = gf64.count(arch + ".rope.scaling.attn_factor") ? gf64[arch + ".rope.scaling.attn_factor"] : 0.0;
+                    if (ylm > 0.0) {
+                        ycfg.mscale = ylm * 10.0;
+                        ycfg.mscale_all_dim = ylm * 10.0;
+                    } else {
+                        ycfg.mscale = 1.0;
+                        ycfg.mscale_all_dim = 0.0;
+                    }
+                    if (yaf > 0.0) ycfg.explicit_attn_factor = yaf;
+                    ycfg.truncate = true;
+                    uint32_t half_r = rope_dim >> 1u;
+                    std::vector<float> y_inv(half_r);
+                    float ymag = 1.0f;
+                    if (be_yarn_inv_freq(ycfg, y_inv.data(), &ymag)) {
+                        gguf_rope_inv = [dev newBufferWithBytes:y_inv.data() length:(size_t)half_r * 4u options:MTLResourceStorageModeShared];
+                        gguf_rope_mscale = ymag;
+                        if (ylm > 0.0 && direct_attn_scale == 0.0f) {
+                            double sa = ylm * log(g_rfac) + 1.0;
+                            direct_attn_scale = (float)((1.0 / sqrt((double)HD)) * sa * sa);
+                        }
+                    }
+                } else if (g_rfac > 1.0001 && (is_gguf_gemma || g_rtype == "linear")) {
                     uint32_t half_r = rope_dim >> 1u;
                     gguf_rope_inv = [dev newBufferWithLength:(size_t)half_r * 4u options:MTLResourceStorageModeShared];
                     float* rip = (float*)[gguf_rope_inv contents];
@@ -10373,8 +13427,11 @@ kernel void be_m5_nax_bf16_coop(
                     } else {
                         ly.window = 0u;
                         ly.rope_theta = theta;
-                        if (gguf_rope_inv) ly.rope_inv = gguf_rope_inv;
+                        if (gguf_rope_inv) { ly.rope_inv = gguf_rope_inv; ly.rope_mscale = gguf_rope_mscale; }
                     }
+                } else if (gguf_rope_inv) {
+                    ly.rope_inv = gguf_rope_inv;
+                    ly.rope_mscale = gguf_rope_mscale;
                 }
                 std::string lp = "blk." + std::to_string(li);
                 ly.in_norm   = load_vec_f32_mtl(dev, ts, lp + ".attn_norm.weight", tot_bytes);
@@ -10580,6 +13637,34 @@ kernel void be_m5_nax_bf16_coop(
                         tot_bytes += (size_t)num_experts * 2u * one_exp_b;
                         ly.moe_dq = load_mtl_buf_nocache(dev, de_t, tot_bytes);
                     }
+                    /* Task 4: Optional GGUF per-expert biases (gpt-oss-20b GGUF!) */
+                    if (ts.count(lp + ".ffn_gate_exps.bias")) ly.moe_g_bias = load_vec_f32_mtl(dev, ts, lp + ".ffn_gate_exps.bias", tot_bytes);
+                    if (ts.count(lp + ".ffn_up_exps.bias"))   ly.moe_u_bias = load_vec_f32_mtl(dev, ts, lp + ".ffn_up_exps.bias", tot_bytes);
+                    if (ts.count(lp + ".ffn_gate_up_exps.bias") && !ly.moe_g_bias) {
+                        const auto& tb = ts.at(lp + ".ffn_gate_up_exps.bias");
+                        std::vector<uint8_t> raw_b(tb.len);
+                        if (g_mtl_fds.read_at(tb.file, tb.off, raw_b.data(), tb.len)) {
+                            ly.moe_g_bias = [dev newBufferWithLength:(size_t)num_experts * ly.moe_inter * 4u options:MTLResourceStorageModeShared];
+                            ly.moe_u_bias = [dev newBufferWithLength:(size_t)num_experts * ly.moe_inter * 4u options:MTLResourceStorageModeShared];
+                            float* gbp = (float*)[ly.moe_g_bias contents];
+                            float* ubp = (float*)[ly.moe_u_bias contents];
+                            const bool is_go = (arch == "gpt-oss" || arch == "gptoss" || arch == "gpt_oss");
+                            for (uint32_t ex = 0u; ex < num_experts; ++ex) {
+                                for (uint32_t r = 0u; r < ly.moe_inter; ++r) {
+                                    size_t dst_i = (size_t)ex * ly.moe_inter + r;
+                                    if (is_go) {
+                                        gbp[dst_i] = mtl_elem_to_f32(raw_b.data(), tb.dtype, (size_t)ex * 2u * ly.moe_inter + 2u * r);
+                                        ubp[dst_i] = mtl_elem_to_f32(raw_b.data(), tb.dtype, (size_t)ex * 2u * ly.moe_inter + 2u * r + 1u);
+                                    } else {
+                                        gbp[dst_i] = mtl_elem_to_f32(raw_b.data(), tb.dtype, (size_t)ex * 2u * ly.moe_inter + r);
+                                        ubp[dst_i] = mtl_elem_to_f32(raw_b.data(), tb.dtype, (size_t)ex * 2u * ly.moe_inter + ly.moe_inter + r);
+                                    }
+                                }
+                            }
+                            tot_bytes += (size_t)num_experts * ly.moe_inter * 8u;
+                        }
+                    }
+                    if (ts.count(lp + ".ffn_down_exps.bias")) ly.moe_d_bias = load_vec_f32_mtl(dev, ts, lp + ".ffn_down_exps.bias", tot_bytes);
                     if (ts.count(lp + ".ffn_gate_shexp.weight")) {
                         uint32_t sh_i = g_sh_inter ? g_sh_inter : (uint32_t)ts.at(lp + ".ffn_gate_shexp.weight").shape[0];
                         ly.has_shared_expert = true;
@@ -10619,9 +13704,10 @@ kernel void be_m5_nax_bf16_coop(
                 }
             }
         } else {
-            /* Parse config.json */
+            /* Parse config.json (or Mistral-5 params.json fallback) */
             FILE* cf = fopen((model_dir + "/config.json").c_str(), "rb");
-            if (!cf) { fprintf(stderr, "Cannot open config.json\n"); return 1; }
+            if (!cf) cf = fopen((model_dir + "/params.json").c_str(), "rb");
+            if (!cf) { fprintf(stderr, "Cannot open config.json or params.json\n"); return 1; }
             fseek(cf, 0, SEEK_END); long csz = ftell(cf); fseek(cf, 0, SEEK_SET);
             std::string ctxt(csz, '\0'); fread(ctxt.data(), 1, csz, cf); fclose(cf);
             JVal rcfg; JParser jp{ ctxt.data(), ctxt.size(), 0 };
@@ -10937,6 +14023,25 @@ kernel void be_m5_nax_bf16_coop(
                 }
             }
 
+            if (is_ds41 || mt == "deepseek_v41_text") {
+                BeFrontierRunOpts fopts{
+                    model_dir, ids_str, engram_mode, engram_dir, spec_mode, draft_dir,
+                    engram_ram_gb, gen_n, max_seq, prompt_len_arg, prefill_chunk_arg,
+                    engram_vram, spec_on, spec_parity, profile_ms, metal_aot_on, t_load0
+                };
+                return be_metal_run_deepseek_v41(dev, queue, lib, &aot_cache, &nax_eng, ts, cfg, &rcfg, fopts, v2_bridge);
+            }
+            if (mt == "nemochonk" || mt == "mistral5" ||
+                rcfg.string("model_type", "") == "nemochonk" || rcfg.string("model_type", "") == "mistral5" ||
+                (rcfg.get("gdp") != nullptr && rcfg.get("hybrid_layer_pattern") != nullptr)) {
+                BeFrontierRunOpts fopts{
+                    model_dir, ids_str, engram_mode, engram_dir, spec_mode, draft_dir,
+                    engram_ram_gb, gen_n, max_seq, prompt_len_arg, prefill_chunk_arg,
+                    engram_vram, spec_on, spec_parity, profile_ms, metal_aot_on, t_load0
+                };
+                return be_metal_run_nemochonk(dev, queue, lib, &aot_cache, &nax_eng, ts, false, ctxt, nullptr, fopts, v2_bridge);
+            }
+
             std::string mpref = mtl_has_any(ts, "language_model.model.embed_tokens") ? "language_model.model."
                               : (mtl_has_any(ts, "model.language_model.embed_tokens") ? "model.language_model."
                               : (mtl_has_any(ts, "llm.model.embed_tokens") ? "llm.model."
@@ -10962,13 +14067,14 @@ kernel void be_m5_nax_bf16_coop(
             if (use_expert_offload) {
                 exp_store_ready = true;
             }
-            if (ple_mode == "auto" && hc_count > 0u) {
+            if (ple_mode == "auto" && engram_ram_gb <= 0.0 && (hc_count > 0u || is_hy41)) {
                 uint64_t est_tot = 0, est_ple = 0;
                 for (const auto& kv : ts) {
                     est_tot += kv.second.len;
                     const std::string& kn = kv.first;
                     if (be_ple_match_shard_key(kn.c_str(), nullptr) ||
                         kn.find(".ple.ngram_embedding.") != std::string::npos ||
+                        kn.find(".engram_layer.multi_head_embedding.") != std::string::npos ||
                         (kn.find(".ple.") != std::string::npos && kn.find(".shards.") != std::string::npos)) {
                         est_ple += kv.second.len;
                     }
@@ -10990,15 +14096,22 @@ kernel void be_m5_nax_bf16_coop(
                 const uint32_t slot_cap = (max_batch >= 8u) ? 4096u : ((max_batch > 1u) ? 8192u : 32768u);
                 const uint32_t model_ctx = (uint32_t)cfg->i64("max_position_embeddings", 8192);
                 uint32_t auto_ctx = (uint32_t)std::min<uint64_t>((uint64_t)std::min(model_ctx, slot_cap), std::max<uint64_t>(2048ULL, max_tok_tot & ~255ULL));
-                if (max_seq_auto) max_seq = std::max<uint32_t>(max_seq, auto_ctx);
-                if (max_batch > 1u && (uint64_t)max_batch * max_seq * per_tok_kv > kv_budget && max_seq > auto_ctx) {
-                    if (max_seq_auto) max_seq = auto_ctx;
+                if (max_seq_auto) {
+                    max_seq = auto_ctx;
+                } else if (max_batch > 1u && (uint64_t)max_batch * max_seq * per_tok_kv > kv_budget && max_seq > auto_ctx) {
+                    max_seq = auto_ctx;
                 }
             }
             {
                 BeFastEngramReader::Config fe_cfg;
-                fe_cfg.mode = engram_vram ? BE_ENGRAM_VRAM : BE_ENGRAM_SSD;
-                fe_cfg.coalesce_mode = BE_ENGRAM_COALESCE_EXACT_4K;
+                const uint64_t ram_budget_b = (engram_ram_gb > 0.0)
+                    ? (uint64_t)(engram_ram_gb * 1024.0 * 1024.0 * 1024.0) : 0ULL;
+                fe_cfg.ram_budget_bytes = ram_budget_b;
+                fe_cfg.mode = engram_vram ? BE_ENGRAM_VRAM
+                    : ((ram_budget_b > 0ULL || engram_mode == "ram" || engram_mode == "tier" || ple_mode == "tier")
+                        ? BE_ENGRAM_TIER : BE_ENGRAM_SSD);
+                /* 512 B sector alignment for small Engram rows (<= 1024 B: Hy4.1 192 B, DS4.1 480 B, Qwen4 affine 64-80 B)! */
+                fe_cfg.coalesce_mode = (is_hy41 || is_ds41) ? BE_ENGRAM_COALESCE_512B : BE_ENGRAM_COALESCE_ADAPTIVE;
                 fe_cfg.hot_cache_slots = BeEngramHotRowCache::kDefaultSlots64K;
                 fe_cfg.enable_shared_mmap = true;
                 fast_ple_reader.init(fe_cfg);
@@ -11302,9 +14415,10 @@ kernel void be_m5_nax_bf16_coop(
                     pl.conv_st = [dev newBufferWithLength:c_hist * max_batch options:MTLResourceStorageModeShared];
                     memset([pl.conv_st contents], 0, c_hist * max_batch);
                     const std::string li_s = std::to_string(li);
-                    const std::string ple_shard_prefs[5] = {
+                    const std::string ple_shard_prefs[6] = {
                         pp + ".ngram_embedding.shards.",
                         pp + ".ple_embedding.ngram_embedding.shards.",
+                        mpref + "ple_embedding.ngram_embedding.shards.",
                         "language_model.model.layers." + li_s + ".ple.ple_embedding.ngram_embedding.shards.",
                         "model.layers." + li_s + ".ple.ple_embedding.ngram_embedding.shards.",
                         "layers." + li_s + ".ple.ple_embedding.ngram_embedding.shards."
@@ -11312,6 +14426,18 @@ kernel void be_m5_nax_bf16_coop(
                     std::string matched_spref = ple_shard_prefs[0];
                     for (const auto& cand_p : ple_shard_prefs) {
                         if (ts.count(cand_p + "0.weight")) { matched_spref = cand_p; break; }
+                    }
+                    if (!ts.count(matched_spref + "0.weight")) {
+                        for (const auto& kv : ts) {
+                            BePleShardKeyMatch km{};
+                            if (be_ple_match_shard_key(kv.first.c_str(), &km) &&
+                                (km.is_shared || km.layer_id == li) &&
+                                km.shard_id == 0u && km.tensor_kind == BE_PLE_TENSOR_WEIGHT &&
+                                kv.first.size() > 8u && kv.first.substr(kv.first.size() - 8u) == "0.weight") {
+                                matched_spref = kv.first.substr(0, kv.first.size() - 8u);
+                                break;
+                            }
+                        }
                     }
                     const std::string ple_wsc_keys[4] = {
                         pp + ".ngram_embedding.weight_scale",
@@ -11331,6 +14457,8 @@ kernel void be_m5_nax_bf16_coop(
                             break;
                         }
                     }
+                    pl.use_unsigned_hash = cfg->boolean("ple_unsigned_hash", false);
+                    pl.family_mode = pl.use_unsigned_hash ? BE_PLE_FAMILY_QWEN4_UNSIGNED : BE_PLE_FAMILY_QWEN4_SIGNED;
                     for (uint32_t si = 0; ; ++si) {
                         std::string sp = matched_spref + std::to_string(si);
                         if (!ts.count(sp + ".weight")) break;
@@ -11366,6 +14494,146 @@ kernel void be_m5_nax_bf16_coop(
                     pl.active = (!pl.shards.empty() && !pl.mults.empty() && !pl.sizes.empty() && pl.conv_w != nil);
                     pl.vram_all_ready = pl.active;
                     for (const auto& psh : pl.shards) if (!psh.res_w) { pl.vram_all_ready = false; break; }
+                    if (pl.active && !pl.vram_all_ready) ssd_ple_layers.push_back(li);
+                }
+                /* Hy4.1 (`hy_v4_flash`) N-Gram Engram (16h x 96 = 1536, 4 layers {1,11,21,31}, SSD/RAM-Tier/VRAM 0-ULP!) */
+                std::string hy_ep = lp + ".engram_layer";
+                if (is_hy41 && hc_count > 0u && ts.count(hy_ep + ".lookup_table") &&
+                    ts.count(hy_ep + ".multi_head_embedding.embedding.weight")) {
+                    auto& pl = ly.ple;
+                    if (!hy41_engram_ready) {
+                        const auto& lt_ti = ts.at(hy_ep + ".lookup_table");
+                        std::vector<int32_t> raw_lut(lt_ti.len / 4u, 0);
+                        g_mtl_fds.read_at(lt_ti.file, lt_ti.off, raw_lut.data(), lt_ti.len);
+                        int32_t raw_pad = (int32_t)cfg->i64("engram_pad_id", cfg->i64("pad_token_id", 120002));
+                        int32_t img_tok = (int32_t)cfg->i64("image_token_id", rcfg.i64("image_token_id", 120120));
+                        int32_t vid_tok = (int32_t)cfg->i64("video_token_id", rcfg.i64("video_token_id", 120124));
+                        std::vector<uint32_t> ob_ids;
+                        std::vector<std::array<int64_t, BeHy41EngramHasher::kHeads>> h_vsizes;
+                        if (const JVal* ela = cfg->get("engram_layer_ids"); ela && ela->kind == JVal::Arr) {
+                            for (const auto& v : ela->arr) ob_ids.push_back((uint32_t)llround(v.num));
+                        }
+                        if (ob_ids.empty()) ob_ids = { 2u, 12u, 22u, 32u };
+                        const JVal* hv_map = cfg->get("engram_layer_head_vocab_sizes");
+                        h_vsizes.resize(ob_ids.size());
+                        for (size_t oi = 0; oi < ob_ids.size(); ++oi) {
+                            std::string ks = std::to_string(ob_ids[oi]);
+                            const JVal* entry = (hv_map && hv_map->kind == JVal::Obj) ? hv_map->get(ks) : nullptr;
+                            uint32_t idx_h = 0u;
+                            if (entry && entry->kind == JVal::Arr) {
+                                for (const auto& sub : entry->arr) {
+                                    if (sub.kind == JVal::Arr) {
+                                        for (const auto& pval : sub.arr) {
+                                            if (idx_h < BeHy41EngramHasher::kHeads) h_vsizes[oi][idx_h++] = (int64_t)llround(pval.num);
+                                        }
+                                    } else if (sub.kind == JVal::Num && idx_h < BeHy41EngramHasher::kHeads) {
+                                        h_vsizes[oi][idx_h++] = (int64_t)llround(sub.num);
+                                    }
+                                }
+                            }
+                            while (idx_h < BeHy41EngramHasher::kHeads) h_vsizes[oi][idx_h++] = 10000003LL;
+                        }
+                        if (hy41_engram_hasher.init(raw_lut, V, raw_pad, img_tok, vid_tok, ob_ids, h_vsizes) == 0) {
+                            hy41_engram_ready = true;
+                        }
+                    }
+                    if (hy41_engram_ready) {
+                        uint32_t l_ord = UINT32_MAX;
+                        for (uint32_t oi = 0u; oi < (uint32_t)hy41_engram_hasher.layers.size(); ++oi) {
+                            if (hy41_engram_hasher.layers[oi].layer_id == li) { l_ord = oi; break; }
+                        }
+                        if (l_ord != UINT32_MAX) {
+                            const auto& ls = hy41_engram_hasher.layers[l_ord];
+                            pl.is_hy41_engram = true;
+                            pl.family_mode = BE_PLE_FAMILY_HY41_ENGRAM;
+                            pl.hy41_layer_ord = l_ord;
+                            pl.ngram_size = 3u;
+                            pl.heads_per_ngram = 8u;
+                            pl.ple_dim = BeHy41EngramHasher::kTotalEmbedDim; /* 1536 */
+                            pl.conv_k = 0u;
+                            pl.weight_scale = 1.0f;
+                            pl.eos_id = hy41_engram_hasher.pad_compressed;
+                            pl.excl_id0 = hy41_engram_hasher.excluded_raw_ids[0];
+                            pl.excl_id1 = hy41_engram_hasher.excluded_raw_ids[1];
+                            pl.excl_id2 = hy41_engram_hasher.excluded_raw_ids[2];
+                            pl.tail = hy41_engram_hasher.initial_tail();
+                            pl.slot_tails.assign(max_batch, pl.tail);
+                            pl.hist_prev1 = (int32_t)pl.tail.prev[1];
+                            pl.hist_prev2 = (int32_t)pl.tail.prev[0];
+                            pl.slot_h1.assign(max_batch, pl.hist_prev1);
+                            pl.slot_h2.assign(max_batch, pl.hist_prev2);
+                            pl.mults.assign(ls.mult.begin(), ls.mult.end());
+                            pl.sizes.assign(ls.sizes.begin(), ls.sizes.end());
+                            pl.offsets.assign(ls.offsets.begin(), ls.offsets.end());
+                            pl.b_vocab_lut = [dev newBufferWithBytes:hy41_engram_hasher.lookup.data()
+                                                              length:hy41_engram_hasher.lookup.size() * 4u
+                                                             options:MTLResourceStorageModeShared];
+                            tot_bytes += hy41_engram_hasher.lookup.size() * 4u;
+                            /* Per-head norms [16, 96] -> contiguous F32 [1536] */
+                            pl.b_hy_head_norms = [dev newBufferWithLength:(size_t)pl.ple_dim * 4u options:MTLResourceStorageModeShared];
+                            float* hnp = (float*)[pl.b_hy_head_norms contents];
+                            for (uint32_t h = 0u; h < BeHy41EngramHasher::kHeads; ++h) {
+                                std::string hnk = hy_ep + ".lookup_per_head_norms." + std::to_string(h) + ".weight";
+                                auto it = ts.find(hnk);
+                                if (it != ts.end()) {
+                                    std::vector<uint8_t> raw(it->second.len);
+                                    g_mtl_fds.read_at(it->second.file, it->second.off, raw.data(), it->second.len);
+                                    for (uint32_t d = 0u; d < BeHy41EngramHasher::kHeadDim; ++d) {
+                                        hnp[h * BeHy41EngramHasher::kHeadDim + d] = mtl_elem_to_f32(raw.data(), it->second.dtype, d);
+                                    }
+                                } else {
+                                    for (uint32_t d = 0u; d < BeHy41EngramHasher::kHeadDim; ++d) hnp[h * BeHy41EngramHasher::kHeadDim + d] = 1.0f;
+                                }
+                            }
+                            tot_bytes += (size_t)pl.ple_dim * 4u;
+                            /* Value projection [H, 1536] (+ bias) and 4 per-stream key projections [H, 1536] (+ bias) */
+                            load_mtl_matrix(dev, ts, hy_ep + ".value_proj", H, pl.ple_dim, pl.val_proj, tot_bytes, 0u, true);
+                            for (uint32_t c = 0u; c < hc_count && c < 4u; ++c) {
+                                load_mtl_matrix(dev, ts, hy_ep + ".key_projs." + std::to_string(c), H, pl.ple_dim, pl.hy_key_projs[c], tot_bytes, 0u, true);
+                            }
+                            auto load_cat_4h = [&](const std::string& base_k, const std::string& suf) -> id<MTLBuffer> {
+                                id<MTLBuffer> buf = [dev newBufferWithLength:(size_t)hc_count * H * 4u options:MTLResourceStorageModeShared];
+                                float* dst = (float*)[buf contents];
+                                for (uint32_t c = 0u; c < hc_count; ++c) {
+                                    std::string k = base_k + "." + std::to_string(c) + suf;
+                                    auto it = ts.find(k);
+                                    if (it != ts.end()) {
+                                        std::vector<uint8_t> raw(it->second.len);
+                                        g_mtl_fds.read_at(it->second.file, it->second.off, raw.data(), it->second.len);
+                                        for (uint32_t d = 0u; d < H; ++d) dst[(size_t)c * H + d] = mtl_elem_to_f32(raw.data(), it->second.dtype, d);
+                                    } else {
+                                        for (uint32_t d = 0u; d < H; ++d) dst[(size_t)c * H + d] = 1.0f;
+                                    }
+                                }
+                                tot_bytes += (size_t)hc_count * H * 4u;
+                                return buf;
+                            };
+                            pl.norm_key       = load_cat_4h(hy_ep + ".norm_key", ".weight");
+                            pl.norm_query     = load_cat_4h(hy_ep + ".norm_query", ".weight");
+                            pl.b_hy_per_hc_sc = load_cat_4h(hy_ep + ".unified_per_hc_scales", "");
+                            pl.b_hy_pre_gamma = load_vec_f32_mtl(dev, ts, hy_ep + ".unified_pre_gamma", tot_bytes);
+                            /* Single BF16 embedding table [~165M, 96] -> 192 B/row (512B-aligned SSD / RAM-Tier / VRAM!) */
+                            MetalPleShard psh;
+                            psh.w = ts.at(hy_ep + ".multi_head_embedding.embedding.weight");
+                            psh.rows = psh.w.shape.empty() ? 0u : (uint32_t)psh.w.shape[0];
+                            if (engram_vram) {
+                                psh.res_w = load_mtl_buf_nocache(dev, psh.w, tot_bytes);
+                            } else {
+                                ple_ssd_bytes += psh.w.len;
+                                if (psh.rows > 0u) {
+                                    uint32_t w_rb = (uint32_t)(psh.w.len / psh.rows);
+                                    if (w_rb > 0u) {
+                                        fast_ple_reader.register_shard(li, 0u, psh.w.file, w_rb, psh.w.off, psh.w.len);
+                                        fast_ple_active = true;
+                                    }
+                                }
+                            }
+                            pl.shards.push_back(std::move(psh));
+                            pl.active = (!pl.shards.empty() && pl.val_proj.kind != 0u && pl.hy_key_projs[0].kind != 0u && pl.b_hy_pre_gamma != nil);
+                            pl.vram_all_ready = pl.active && (pl.shards[0].res_w != nil);
+                            if (pl.active && !pl.vram_all_ready) ssd_ple_layers.push_back(li);
+                        }
+                    }
                 }
                 if (ly.no_attn) {
                     /* Nemotron-H MoE-only layer: skip attention/mixer load */
@@ -12210,6 +15478,33 @@ kernel void be_m5_nax_bf16_coop(
                         ly.moe_gs = 32u; ly.moe_dn_gs = 32u;
                         ly.moe_gu_wpr = moe_k >> 3u; ly.moe_dn_wpr = moe_inter >> 3u;
                         tot_bytes += num_experts * (2u * e_wb + 2u * e_sb + 12u);
+                        /* Task 4: Load optional per-expert biases (gpt-oss-20b Harmony!) */
+                        if (ts.count(sw_pref + ".gate_up_proj_bias")) {
+                            const auto& tb = ts.at(sw_pref + ".gate_up_proj_bias");
+                            std::vector<uint8_t> raw_b(tb.len);
+                            if (g_mtl_fds.read_at(tb.file, tb.off, raw_b.data(), tb.len)) {
+                                ly.moe_g_bias = [dev newBufferWithLength:(size_t)num_experts * moe_inter * 4u options:MTLResourceStorageModeShared];
+                                ly.moe_u_bias = [dev newBufferWithLength:(size_t)num_experts * moe_inter * 4u options:MTLResourceStorageModeShared];
+                                float* gbp = (float*)[ly.moe_g_bias contents];
+                                float* ubp = (float*)[ly.moe_u_bias contents];
+                                for (uint32_t ex = 0u; ex < num_experts; ++ex) {
+                                    for (uint32_t r = 0u; r < moe_inter; ++r) {
+                                        size_t dst_i = (size_t)ex * moe_inter + r;
+                                        if (is_gpt_oss) {
+                                            gbp[dst_i] = mtl_elem_to_f32(raw_b.data(), tb.dtype, (size_t)ex * 2u * moe_inter + 2u * r);
+                                            ubp[dst_i] = mtl_elem_to_f32(raw_b.data(), tb.dtype, (size_t)ex * 2u * moe_inter + 2u * r + 1u);
+                                        } else {
+                                            gbp[dst_i] = mtl_elem_to_f32(raw_b.data(), tb.dtype, (size_t)ex * 2u * moe_inter + r);
+                                            ubp[dst_i] = mtl_elem_to_f32(raw_b.data(), tb.dtype, (size_t)ex * 2u * moe_inter + moe_inter + r);
+                                        }
+                                    }
+                                }
+                                tot_bytes += (size_t)num_experts * moe_inter * 8u;
+                            }
+                        }
+                        if (ts.count(sw_pref + ".down_proj_bias")) {
+                            ly.moe_d_bias = load_vec_f32_mtl(dev, ts, sw_pref + ".down_proj_bias", tot_bytes);
+                        }
                     } else if (!sw_pref.empty() && ts.count(sw_pref + ".gate_proj.weight") && ts.count(sw_pref + ".gate_proj.scales") && !ts.count(sw_pref + ".gate_proj.biases")) {
                         /* MLX Unfused 3D MXFP4 / NVFP4 / MXFP8 experts (Gemma-4-26B-A4B-MXFP4 / GPT-OSS-20B-MXFP4 / LFM2.5-MXFP8): zero-copy 3D load! */
                         const auto& twg = ts.at(sw_pref + ".gate_proj.weight");
@@ -12244,6 +15539,9 @@ kernel void be_m5_nax_bf16_coop(
                             ly.moe_gu_wpr = moe_k >> 3u; ly.moe_dn_wpr = moe_inter >> 3u;
                             tot_bytes += (size_t)num_experts * 12u;
                         }
+                        if (ts.count(sw_pref + ".gate_proj.bias")) ly.moe_g_bias = load_vec_f32_mtl(dev, ts, sw_pref + ".gate_proj.bias", tot_bytes);
+                        if (ts.count(sw_pref + ".up_proj.bias"))   ly.moe_u_bias = load_vec_f32_mtl(dev, ts, sw_pref + ".up_proj.bias", tot_bytes);
+                        if (ts.count(sw_pref + ".down_proj.bias")) ly.moe_d_bias = load_vec_f32_mtl(dev, ts, sw_pref + ".down_proj.bias", tot_bytes);
                     } else if (!sw_pref.empty() && ts.count(sw_pref + ".gate_up_proj.weight") && ts.count(sw_pref + ".gate_up_proj.scales") && !ts.count(sw_pref + ".gate_up_proj.biases")) {
                         /* Gemma-4-26B-A4B / Hy4 Fused 3D MXFP4/NVFP4 experts.gate_up_proj [E, 2*I, K/8] + down_proj -> contiguous 3D MXFP4! */
                         const auto& tw = ts.at(sw_pref + ".gate_up_proj.weight");
@@ -12368,6 +15666,10 @@ kernel void be_m5_nax_bf16_coop(
                             ly.moe_gs = gs_g; ly.moe_dn_gs = gs_d;
                             ly.moe_gu_wpr = moe_k >> 3u; ly.moe_dn_wpr = moe_inter >> 3u;
                         }
+                        /* Task 4: Load optional per-expert biases (mlx-community/gpt-oss-20b-MXFP4-Q4!) */
+                        if (ts.count(sw_pref + ".gate_proj.bias")) ly.moe_g_bias = load_vec_f32_mtl(dev, ts, sw_pref + ".gate_proj.bias", tot_bytes);
+                        if (ts.count(sw_pref + ".up_proj.bias"))   ly.moe_u_bias = load_vec_f32_mtl(dev, ts, sw_pref + ".up_proj.bias", tot_bytes);
+                        if (ts.count(sw_pref + ".down_proj.bias")) ly.moe_d_bias = load_vec_f32_mtl(dev, ts, sw_pref + ".down_proj.bias", tot_bytes);
                     } else if (!sw_pref.empty() && ts.count(sw_pref + ".gate_proj.weight") && ts.count(sw_pref + ".gate_proj.scales")) {
                         uint32_t bu = 0, gu = 0, wu = 0;
                         load_sw3d(sw_pref + ".gate_proj", moe_inter, H, ly.moe_gq, ly.moe_gs_b, ly.moe_gb, ly.moe_bits, ly.moe_gs, ly.moe_gu_wpr);
@@ -12861,12 +16163,14 @@ kernel void be_m5_nax_bf16_coop(
         double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
         printf("METAL_LOADED device=%s arch=%s L=%u H=%u I=%u Q/KV=%u/%u HD=%u V=%u hc=%u ple_mode=%s ple_ssd=%.2fGB kv=%s wt=%.2fGB kv=%.1fMB load=%.1fms\n",
                [[dev name] UTF8String], mt.c_str(), L, H, I, QH, KVH, HD, V, hc_count,
-               (engram_vram ? "VRAM_RESIDENT" : "SSD_FNOCACHE"), (double)ple_ssd_bytes / (1024.0 * 1024.0 * 1024.0),
+               (engram_vram ? "VRAM_RESIDENT" : ((engram_ram_gb > 0.0 || engram_mode == "tier" || ple_mode == "tier") ? "TIER_RAM_SSD" : "SSD_FNOCACHE")),
+               (double)ple_ssd_bytes / (1024.0 * 1024.0 * 1024.0),
                kv_mode_tag(),
                (double)tot_bytes / (1024.0 * 1024.0 * 1024.0), (double)kv_bytes / (1024.0 * 1024.0), load_ms);
 
         /* Pipelines */
         id<MTLComputePipelineState> p_emb_d = mk("be_m_embed_dense"), p_emb_a = mk("be_m_embed_affine"), p_emb_fp4 = mk("be_m_embed_fp4_micro"), p_emb_mxfp8 = mk("be_m_embed_mxfp8"), p_emb_t26 = mk("be_m_embed_ternary26"), p_emb_gguf_any = mk("be_m_embed_gguf_any");
+        id<MTLComputePipelineState> p_moe_fp4_gu_bias = mk("be_m_moe_fp4_gu_bias"), p_moe_add_dn_bias = mk("be_m_moe_add_dn_bias");
         id<MTLComputePipelineState> p_moe_off_gu_aff = mk("be_m_moe_offload_gu_affine"), p_moe_off_dn_aff = mk("be_m_moe_offload_dn_affine");
         id<MTLComputePipelineState> p_moe_off_gu_chunk_aff = mk("be_m_moe_offload_gu_chunk_affine"), p_moe_off_dn_chunk_aff = mk("be_m_moe_offload_dn_chunk_affine"), p_moe_off_comb = mk("be_m_moe_offload_combine_f32");
         id<MTLComputePipelineState> p_moe_off_gu_slot = mk("be_m_moe_offload_gu_slot"), p_moe_off_dn_slot = mk("be_m_moe_offload_dn_slot");
@@ -13381,22 +16685,29 @@ kernel void be_m5_qmm_nax_64x64(
         id<MTLBuffer> b_hc_low = [dev newBufferWithLength:(size_t)max_m * std::max(hc_lowrank, 1u) * 4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_hc_alp = [dev newBufferWithLength:(size_t)max_m * std::max(hc_count, 1u) * 4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_ple_emb = [dev newBufferWithLength:(size_t)max_m * max_ple_d * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_vram_tree_parent = [dev newBufferWithLength:(size_t)std::max(64u, max_m) * 4u options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_vram_slot_ids    = [dev newBufferWithLength:(size_t)std::max(64u, max_batch) * 4u options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_vram_slot_hist4  = [dev newBufferWithLength:(size_t)std::max(64u, max_batch) * 16u options:MTLResourceStorageModeShared];
+        size_t ple_ring_slot_bytes = 0u;
         for (auto& ly : layers) {
             if (ly.ple.active) {
                 ly.ple.b_emb = [dev newBufferWithLength:(size_t)max_m * ly.ple.ple_dim * 4 options:MTLResourceStorageModeShared];
+                if (ly.ple.is_hy41_engram) {
+                    ly.ple.b_hy_e_norm = [dev newBufferWithLength:(size_t)max_m * ly.ple.ple_dim * 4 options:MTLResourceStorageModeShared];
+                    ly.ple.b_keep_mask = [dev newBufferWithLength:(size_t)max_m options:MTLResourceStorageModeShared];
+                    memset([ly.ple.b_keep_mask contents], 1, max_m);
+                }
                 if (ly.ple.vram_all_ready) {
                     size_t n_slots = (size_t)max_m * std::max<size_t>(1u, ly.ple.sizes.size());
                     ly.ple.b_sidx = [dev newBufferWithLength:n_slots * 4 options:MTLResourceStorageModeShared];
                     ly.ple.b_grow = [dev newBufferWithLength:n_slots * 4 options:MTLResourceStorageModeShared];
-                    struct PleShardDescHost {
-                        uint64_t sh_w, sh_s, sh_b;
-                        uint32_t is_affine, bits, gs, wpr, gpr, w_dt, s_dt, b_dt, pad;
+                    auto dt_c = [](const std::string& dt) -> uint32_t {
+                        return (dt == "F32") ? BE_PLE_DT_F32 : ((dt == "BF16") ? BE_PLE_DT_BF16 : BE_PLE_DT_FP16);
                     };
-                    auto dt_c = [](const std::string& dt) -> uint32_t { return (dt == "F32") ? 0u : ((dt == "BF16") ? 1u : 2u); };
                     const uint32_t nh = (uint32_t)ly.ple.sizes.size();
                     const uint32_t hd = (nh > 0u) ? (ly.ple.ple_dim / nh) : 1u;
-                    ly.ple.b_shard_table = [dev newBufferWithLength:ly.ple.shards.size() * sizeof(PleShardDescHost) options:MTLResourceStorageModeShared];
-                    auto* tbl = (PleShardDescHost*)[ly.ple.b_shard_table contents];
+                    ly.ple.b_shard_table = [dev newBufferWithLength:ly.ple.shards.size() * sizeof(BePleShardDescGpu) options:MTLResourceStorageModeShared];
+                    auto* tbl = (BePleShardDescGpu*)[ly.ple.b_shard_table contents];
                     ly.ple.res_list.clear();
                     ly.ple.res_list.reserve(ly.ple.shards.size() * 3u);
                     for (size_t si = 0; si < ly.ple.shards.size(); ++si) {
@@ -13406,13 +16717,14 @@ kernel void be_m5_qmm_nax_64x64(
                         uint32_t gpr = is_aff ? (uint32_t)psh.s.shape[1] : 1u;
                         uint32_t bits = is_aff ? (uint32_t)(((uint64_t)wpr * 32ULL) / (uint64_t)hd) : 0u;
                         uint32_t gs = is_aff ? (hd / gpr) : 1u;
-                        tbl[si] = {
-                            [psh.res_w gpuAddress],
-                            psh.res_s ? [psh.res_s gpuAddress] : [b_dummy gpuAddress],
-                            psh.res_b ? [psh.res_b gpuAddress] : [b_dummy gpuAddress],
-                            is_aff ? 1u : 0u, bits, gs, wpr, gpr,
-                            dt_c(psh.w.dtype), dt_c(psh.s.dtype), dt_c(psh.b.dtype), 0u
-                        };
+                        BePleShardDescGpu sd{};
+                        sd.sh_w = [psh.res_w gpuAddress];
+                        sd.sh_s = psh.res_s ? [psh.res_s gpuAddress] : [b_dummy gpuAddress];
+                        sd.sh_b = psh.res_b ? [psh.res_b gpuAddress] : [b_dummy gpuAddress];
+                        sd.is_affine = is_aff ? 1u : 0u;
+                        sd.bits = bits; sd.gs = gs; sd.wpr = wpr; sd.gpr = gpr;
+                        sd.w_dt = dt_c(psh.w.dtype); sd.s_dt = dt_c(psh.s.dtype); sd.b_dt = dt_c(psh.b.dtype);
+                        tbl[si] = sd;
                         ly.ple.res_list.push_back(psh.res_w);
                         if (psh.res_s) ly.ple.res_list.push_back(psh.res_s);
                         if (psh.res_b) ly.ple.res_list.push_back(psh.res_b);
@@ -13426,6 +16738,29 @@ kernel void be_m5_qmm_nax_64x64(
                         std::vector<uint64_t> sh_rows(ly.ple.shards.size(), 0);
                         for (size_t si = 0; si < ly.ple.shards.size(); ++si) sh_rows[si] = ly.ple.shards[si].rows;
                         ly.ple.b_shard_rows = [dev newBufferWithBytes:sh_rows.data() length:sh_rows.size() * 8 options:MTLResourceStorageModeShared];
+                    }
+                } else if (!ly.ple.shards.empty()) {
+                    const auto& sh0 = ly.ple.shards[0];
+                    const size_t nh = std::max<size_t>(1u, ly.ple.sizes.size());
+                    const size_t nq = (size_t)max_m * nh;
+                    const size_t w_rb = (sh0.rows > 0u) ? (sh0.w.len / sh0.rows) : 256u;
+                    const size_t s_rb = (sh0.rows > 0u && sh0.s.len > 0u) ? (sh0.s.len / sh0.rows) : 0u;
+                    const size_t b_rb = (sh0.rows > 0u && sh0.b.len > 0u) ? (sh0.b.len / sh0.rows) : 0u;
+                    const size_t need = nq * (w_rb + s_rb + b_rb + 4u) + 4096u;
+                    ple_ring_slot_bytes = std::max(ple_ring_slot_bytes, need);
+                }
+            }
+        }
+        if (ple_ring_slot_bytes > 0u && !ssd_ple_layers.empty()) {
+            if (ple_uma_ring.init(dev, ple_ring_slot_bytes) == 0) {
+                bool all_single_shard = true;
+                for (uint32_t slid : ssd_ple_layers) {
+                    if (layers[slid].ple.shards.size() != 1u) { all_single_shard = false; break; }
+                }
+                if (all_single_shard) {
+                    if (ple_async_prefetcher.init(&fast_ple_reader, &ple_uma_ring.ring(),
+                                                  BE_ENGRAM_PREFETCH_CHAINED, ssd_ple_layers) == 0) {
+                        ple_async_active = true;
                     }
                 }
             }
@@ -13545,6 +16880,8 @@ kernel void be_m5_qmm_nax_64x64(
         }
         MetalFrontierEngine fr_eng;
         fr_eng.init(dev, metal_aot_on ? &aot_cache : nullptr);
+        BeMetalPleEngram ple_eng;
+        ple_eng.init_pipelines(dev, metal_aot_on ? &aot_cache : nullptr);
         MetalLongCtxTq4Engine longctx_tq4_eng;
         if (kv_cache_mode == BE_KV_TQ4) {
             (void)longctx_tq4_eng.init(dev);
@@ -13773,14 +17110,18 @@ kernel void be_m5_qmm_nax_64x64(
                     add_hc(ly.hc_attn); add_hc(ly.hc_mlp);
                     if (ly.ple.active) {
                         add_m(ly.ple.key_proj); add_m(ly.ple.val_proj);
+                        for (uint32_t hi = 0u; hi < 4u; ++hi) add_m(ly.ple.hy_key_projs[hi]);
                         add_b(ly.ple.norm_key); add_b(ly.ple.norm_query); add_b(ly.ple.norm_conv);
                         add_b(ly.ple.conv_w); add_b(ly.ple.conv_st); add_b(ly.ple.b_emb);
+                        add_b(ly.ple.b_hy_head_norms); add_b(ly.ple.b_hy_pre_gamma); add_b(ly.ple.b_hy_per_hc_sc); add_b(ly.ple.b_hy_e_norm);
+                        add_b(ly.ple.b_vocab_lut); add_b(ly.ple.b_keep_mask);
                         add_b(ly.ple.b_sidx); add_b(ly.ple.b_grow); add_b(ly.ple.b_shard_table);
                         add_b(ly.ple.b_mults); add_b(ly.ple.b_sizes); add_b(ly.ple.b_offsets); add_b(ly.ple.b_shard_rows);
                         for (const auto& psh : ly.ple.shards) {
                             add_b(psh.res_w); add_b(psh.res_s); add_b(psh.res_b);
                         }
                     }
+                    add_b(ly.moe_g_bias); add_b(ly.moe_u_bias); add_b(ly.moe_d_bias);
                     add_b(ly.in_norm); add_b(ly.post_norm); add_b(ly.pre_ff); add_b(ly.post_ff);
                     add_b(ly.q_norm); add_b(ly.k_norm); add_b(ly.q_a_norm); add_b(ly.kv_a_norm);
                     add_b(ly.rope_inv); add_b(ly.expert_bias);
@@ -13803,7 +17144,9 @@ kernel void be_m5_qmm_nax_64x64(
                     b_ids, b_argm, b_tok_hist, b_dummy, b_moe_ids, b_moe_w, b_x, b_norm, b_q, b_k, b_v, b_ag, b_attn,
                     b_o, b_gate, b_up, b_act, b_down, b_xhad, b_exl3_yh, b_x_row_sc, b_w_row_sc, b_wu_row_sc, b_jt_rg, b_jt_ru, b_sg,
                     b_hc, b_hc_u, b_hc_ub, b_hc_m, b_hc_low, b_hc_alp, b_hc_low_bf, b_hc_low_i8, b_hc_low_sb,
-                    b_ple_emb, b_ple_k, b_ple_v, b_log, b_sk_part, b_sdpa_split,
+                    b_ple_emb, b_ple_k, b_ple_v, b_vram_tree_parent, b_vram_slot_ids, b_vram_slot_hist4,
+                    ple_uma_ring.slot_buffer(0), ple_uma_ring.slot_buffer(1), ple_uma_ring.slot_buffer(2),
+                    b_log, b_sk_part, b_sdpa_split,
                     b_nax_x, b_nax_w, b_nax_xi8, b_nax_xsb, b_nax_act_i8, b_nax_act_sb, b_gdn_conv, b_gdn_qkn, b_gdn_yraw,
                     b_gdn_tinv, b_gdn_qkt, b_gdn_gam, b_gdn_beta, b_g4_pli, b_g4_pli_proj, b_g4_pli_tmp,
                     b_moe_ids_bat, b_moe_w_bat, b_moe_stoks, b_moe_inv, b_moe_tiles, b_moe_ntiles,
@@ -14810,6 +18153,7 @@ kernel void be_m5_qmm_nax_64x64(
                     [enc setBuffer:x offset:x_off atIndex:0]; [enc setBuffer:b_nax_xi8 offset:0 atIndex:1];
                     [enc setBuffer:b_nax_xsb offset:0 atIndex:2]; [enc setBytes:&qp length:sizeof(qp) atIndex:3];
                     [enc dispatchThreadgroups:MTLSizeMake(((w.K / 32u) + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    conc_barrier(enc);
                     inv_i8(b_nax_xi8);
                     struct {
                         uint32_t kind, M, N, K, bits, gs, wpr, gsh; float gm; uint32_t hb;
@@ -15103,105 +18447,128 @@ kernel void be_m5_qmm_nax_64x64(
             dfs(dfs, 0u, -1, true);
         };
 
-        auto gather_ple_rows = [&](uint32_t layer_id, MetalPleBlock& pl, const int32_t* toks, uint32_t M,
-                                   const BeTreeVerifyMetaHost* tm = nullptr,
-                                   const BeBatchRaggedMetaHost* bm = nullptr,
-                                   uint32_t single_slot = 0u) {
-            auto t_fe0 = std::chrono::steady_clock::now();
-            const uint32_t n_heads_tot = (uint32_t)pl.sizes.size();
-            const uint32_t head_dim = (n_heads_tot > 0u) ? (pl.ple_dim / n_heads_tot) : 0u;
-            fast_ple_rows_fetched += (uint64_t)M * n_heads_tot;
+        uint32_t ple_chunk_seq = 0u;
+        auto ple_dt_code = [](const std::string& dt) -> uint32_t {
+            return (dt == "F32") ? BE_PLE_DT_F32 : ((dt == "BF16") ? BE_PLE_DT_BF16 : BE_PLE_DT_FP16);
+        };
+        auto ple_build_ssd_params = [&](const MetalPleBlock& pl, uint32_t M, uint32_t n_unique) -> BePleSsdStageParams {
+            BePleSsdStageParams sp{};
+            const uint32_t nh = (uint32_t)pl.sizes.size();
+            const uint32_t hd = (nh > 0u) ? (pl.ple_dim / nh) : 1u;
+            sp.M = M; sp.n_heads_tot = nh; sp.head_dim = hd; sp.ple_dim = pl.ple_dim;
+            sp.n_unique = n_unique;
+            sp.has_weight_scale = (fabsf(pl.weight_scale - 1.0f) > 1e-7f) ? 1u : 0u;
+            sp.weight_scale = pl.weight_scale;
+            if (!pl.shards.empty()) {
+                const auto& psh = pl.shards[0];
+                bool is_aff = (psh.w.dtype == "U32" && psh.s.len > 0 && psh.b.len > 0);
+                sp.is_affine = is_aff ? 1u : 0u;
+                sp.wpr = is_aff ? (uint32_t)psh.w.shape[1] : 0u;
+                sp.gpr = is_aff ? (uint32_t)psh.s.shape[1] : 1u;
+                sp.bits = is_aff ? (uint32_t)(((uint64_t)sp.wpr * 32ULL) / (uint64_t)hd) : 0u;
+                sp.gs = is_aff ? (hd / sp.gpr) : 1u;
+                sp.w_dt = ple_dt_code(psh.w.dtype);
+                sp.s_dt = ple_dt_code(psh.s.dtype);
+                sp.b_dt = ple_dt_code(psh.b.dtype);
+            }
+            return sp;
+        };
+        auto ple_hash_layer_rows = [&](uint32_t li, const MetalPleBlock& pl, const int32_t* toks, uint32_t M,
+                                       uint32_t start_pos,
+                                       const BeTreeVerifyMetaHost* tm,
+                                       const BeBatchRaggedMetaHost* bm,
+                                       uint32_t single_slot,
+                                       std::vector<uint64_t>& out_rows) {
+            const uint32_t nh = (uint32_t)pl.sizes.size();
+            out_rows.assign((size_t)M * nh, UINT64_MAX);
             const bool is_tree = (tm != nullptr && tm->is_tree != 0u);
             const bool is_rag_b = (bm != nullptr && bm->is_batch != 0u);
-            std::vector<int32_t> hist;
-            if (!is_tree && !is_rag_b) {
-                int32_t p2 = (single_slot < pl.slot_h2.size()) ? pl.slot_h2[single_slot] : pl.hist_prev2;
-                int32_t p1 = (single_slot < pl.slot_h1.size()) ? pl.slot_h1[single_slot] : pl.hist_prev1;
-                hist.reserve(M + 2);
-                hist.push_back(p2);
-                hist.push_back(p1);
-                for (uint32_t m = 0; m < M; ++m) hist.push_back(toks[m]);
-            }
-            auto fill_ng_shifts = [&](uint32_t m, int32_t sh[4]) {
-                sh[0] = sh[1] = sh[2] = sh[3] = pl.eos_id;
+            if (pl.is_hy41_engram && !hy41_engram_hasher.layers.empty()) {
+                size_t l_ord = 0u;
+                for (size_t oi = 0u; oi < hy41_engram_hasher.layers.size(); ++oi) {
+                    if (hy41_engram_hasher.layers[oi].layer_id == li) { l_ord = oi; break; }
+                }
                 if (is_rag_b) {
-                    uint32_t sl = bm->slot_id[m];
-                    int32_t p1 = (sl < pl.slot_h1.size()) ? pl.slot_h1[sl] : pl.eos_id;
-                    int32_t p2 = (sl < pl.slot_h2.size()) ? pl.slot_h2[sl] : pl.eos_id;
-                    int32_t loc[3] = { p2, p1, toks[m] };
-                    sh[0] = loc[2];
-                    for (uint32_t shift = 1u; shift < pl.ngram_size && shift < 4u; ++shift) {
-                        if (shift <= 2u) {
-                            bool hit_eos = false;
-                            for (uint32_t k = 2u - shift; k < 2u; ++k) if (loc[k] == pl.eos_id) { hit_eos = true; break; }
-                            if (!hit_eos) sh[shift] = loc[2u - shift];
-                        }
+                    std::vector<int32_t> sh4((size_t)max_batch * 4u, hy41_engram_hasher.pad_compressed);
+                    for (uint32_t sl = 0u; sl < max_batch && sl < pl.slot_tails.size(); ++sl) {
+                        sh4[(size_t)sl * 4u + 1u] = (int32_t)pl.slot_tails[sl].prev[0];
+                        sh4[(size_t)sl * 4u + 2u] = (int32_t)pl.slot_tails[sl].prev[1];
                     }
+                    hy41_engram_hasher.hash_ragged_batch_layer(l_ord, toks, bm->slot_id, sh4.data(), M, out_rows.data());
                 } else if (is_tree) {
-                    sh[0] = toks[m];
-                    int32_t anc = tm->parent[m];
-                    uint32_t past = 0u;
-                    bool hit_eos = false;
-                    for (uint32_t shift = 1u; shift < pl.ngram_size && shift < 4u; ++shift) {
-                        int32_t tv = pl.eos_id;
-                        if (anc >= 0) {
-                            tv = toks[(uint32_t)anc];
-                            anc = tm->parent[(uint32_t)anc];
-                        } else {
-                            ++past;
-                            if (past == 1u) tv = pl.hist_prev1;
-                            else if (past == 2u) tv = pl.hist_prev2;
+                    const BeEngramTail& tl = (single_slot < pl.slot_tails.size()) ? pl.slot_tails[single_slot] : pl.tail;
+                    hy41_engram_hasher.hash_tree_layer(l_ord, toks, tm->parent, M, tl, out_rows.data());
+                } else {
+                    const BeEngramTail& tl = (single_slot < pl.slot_tails.size()) ? pl.slot_tails[single_slot] : pl.tail;
+                    BeEngramTail cur = tl;
+                    for (uint32_t m = 0u; m < M; ++m) {
+                        int64_t c = (int64_t)hy41_engram_hasher.compress(toks[m]);
+                        hy41_engram_hasher.hash_triple_into(hy41_engram_hasher.layers[l_ord], c, cur.prev[1], cur.prev[0],
+                                                            out_rows.data() + (size_t)m * nh);
+                        cur = cur.advance(c);
+                    }
+                }
+            } else if (pl.family_mode == BE_PLE_FAMILY_DSV41_ENGRAM && !ds41_engram_hasher.layers.empty()) {
+                size_t l_ord = 0u;
+                for (size_t oi = 0u; oi < ds41_engram_hasher.layers.size(); ++oi) {
+                    if (ds41_engram_hasher.layers[oi].layer_id == li) { l_ord = oi; break; }
+                }
+                if (is_tree) {
+                    ds41_engram_hasher.hash_tree_layer(l_ord, toks, tm->parent, M, start_pos,
+                                                       pl.eos_id, pl.hist_prev2, pl.hist_prev1, nullptr, out_rows.data());
+                } else {
+                    ds41_engram_hasher.hash_seq_layer(l_ord, toks, M, start_pos,
+                                                      pl.eos_id, pl.hist_prev2, pl.hist_prev1, nullptr, out_rows.data());
+                }
+            } else {
+                BeQwen4PleHasher qh{};
+                qh.ngram_size = pl.ngram_size;
+                qh.heads_per_ngram = pl.heads_per_ngram;
+                qh.eos_id = pl.eos_id;
+                qh.unsigned_mode = pl.use_unsigned_hash;
+                qh.multipliers = pl.mults;
+                qh.sizes = pl.sizes;
+                qh.offsets = pl.offsets;
+                if (is_rag_b) {
+                    std::vector<int32_t> sh4((size_t)max_batch * 4u, pl.eos_id);
+                    for (uint32_t sl = 0u; sl < max_batch && sl < pl.slot_h1.size(); ++sl) {
+                        sh4[(size_t)sl * 4u + 1u] = pl.slot_h2[sl];
+                        sh4[(size_t)sl * 4u + 2u] = pl.slot_h1[sl];
+                    }
+                    qh.hash_ragged_batch(toks, bm->slot_id, sh4.data(), M, out_rows.data());
+                } else if (is_tree) {
+                    qh.hash_tree(toks, tm->parent, M, pl.eos_id, pl.hist_prev2, pl.hist_prev1, out_rows.data());
+                } else {
+                    int32_t p2 = (single_slot < pl.slot_h2.size()) ? pl.slot_h2[single_slot] : pl.hist_prev2;
+                    int32_t p1 = (single_slot < pl.slot_h1.size()) ? pl.slot_h1[single_slot] : pl.hist_prev1;
+                    qh.hash_seq(toks, M, pl.eos_id, p2, p1, out_rows.data());
+                }
+            }
+        };
+        auto ple_advance_layer_history = [&](MetalPleBlock& pl, const int32_t* toks, uint32_t M,
+                                             const BeTreeVerifyMetaHost* tm,
+                                             const BeBatchRaggedMetaHost* bm,
+                                             uint32_t single_slot) {
+            if (!toks || M == 0u) return;
+            const bool is_tree = (tm != nullptr && tm->is_tree != 0u);
+            const bool is_rag_b = (bm != nullptr && bm->is_batch != 0u);
+            if (is_tree) return;
+            if (pl.is_hy41_engram) {
+                if (is_rag_b) {
+                    for (uint32_t b = 0u; b < M; ++b) {
+                        uint32_t sl = bm->slot_id[b];
+                        if (sl < pl.slot_tails.size()) {
+                            pl.slot_tails[sl] = pl.slot_tails[sl].advance((int64_t)hy41_engram_hasher.compress(toks[b]));
+                            if (sl == 0u) pl.tail = pl.slot_tails[0];
                         }
-                        if (tv == pl.eos_id) hit_eos = true;
-                        if (!hit_eos) sh[shift] = tv;
                     }
                 } else {
-                    uint32_t t = 2u + m;
-                    sh[0] = hist[t];
-                    for (uint32_t shift = 1u; shift < pl.ngram_size && shift < 4u; ++shift) {
-                        if (shift <= t) {
-                            bool hit_eos = false;
-                            for (uint32_t k = t - shift; k < t; ++k) if (hist[k] == pl.eos_id) { hit_eos = true; break; }
-                            if (!hit_eos) sh[shift] = hist[t - shift];
-                        }
-                    }
+                    BeEngramTail cur = (single_slot < pl.slot_tails.size()) ? pl.slot_tails[single_slot] : pl.tail;
+                    for (uint32_t m = 0u; m < M; ++m) cur = cur.advance((int64_t)hy41_engram_hasher.compress(toks[m]));
+                    if (single_slot < pl.slot_tails.size()) pl.slot_tails[single_slot] = cur;
+                    if (single_slot == 0u) pl.tail = cur;
                 }
-            };
-
-            const bool use_gpu_vram = pl.vram_all_ready && pl.b_sidx != nil && pl.b_grow != nil && pl.b_shard_table != nil && nax_eng.p_ple_vram_gather != nil;
-            if (use_gpu_vram) {
-                uint32_t* sidx_out = (uint32_t*)[pl.b_sidx contents];
-                uint32_t* grow_out = (uint32_t*)[pl.b_grow contents];
-                size_t tot_slots = (size_t)M * n_heads_tot;
-                memset(sidx_out, 0xFF, tot_slots * 4);
-                memset(grow_out, 0, tot_slots * 4);
-                for (uint32_t m = 0; m < M; ++m) {
-                    int32_t sh[4];
-                    fill_ng_shifts(m, sh);
-                    uint64_t umixed = (uint64_t)(int64_t)sh[0] * (uint64_t)pl.mults[0];
-                    for (uint32_t pos = 1u; pos < pl.ngram_size && pos < pl.mults.size(); ++pos) {
-                        umixed ^= (uint64_t)(int64_t)sh[pos] * (uint64_t)pl.mults[pos];
-                        int64_t smixed = (int64_t)umixed;
-                        for (uint32_t j = 0; j < pl.heads_per_ngram; ++j) {
-                            uint32_t h = (pos - 1u) * pl.heads_per_ngram + j;
-                            if (h >= n_heads_tot) break;
-                            int64_t sz = pl.sizes[h];
-                            int64_t rem = smixed % sz;
-                            if (rem < 0) rem += sz;
-                            uint64_t grow = (uint64_t)(rem + (h < pl.offsets.size() ? pl.offsets[h] : 0));
-                            uint32_t sidx = 0;
-                            while (sidx < pl.shards.size() && grow >= pl.shards[sidx].rows) {
-                                grow -= pl.shards[sidx].rows;
-                                ++sidx;
-                            }
-                            size_t slot = (size_t)m * n_heads_tot + h;
-                            if (sidx < pl.shards.size()) {
-                                sidx_out[slot] = sidx;
-                                grow_out[slot] = (uint32_t)grow;
-                            }
-                        }
-                    }
-                }
+            } else {
                 if (is_rag_b) {
                     for (uint32_t b = 0u; b < M; ++b) {
                         uint32_t sl = bm->slot_id[b];
@@ -15211,164 +18578,123 @@ kernel void be_m5_qmm_nax_64x64(
                             if (sl == 0u) { pl.hist_prev2 = pl.slot_h2[0]; pl.hist_prev1 = pl.slot_h1[0]; }
                         }
                     }
-                } else if (!is_tree) {
-                    int32_t np2 = hist[hist.size() - 2];
-                    int32_t np1 = hist[hist.size() - 1];
+                } else {
+                    int32_t p1 = (single_slot < pl.slot_h1.size()) ? pl.slot_h1[single_slot] : pl.hist_prev1;
+                    int32_t np2 = (M >= 2u) ? toks[M - 2u] : p1;
+                    int32_t np1 = toks[M - 1u];
                     if (single_slot < pl.slot_h1.size()) { pl.slot_h2[single_slot] = np2; pl.slot_h1[single_slot] = np1; }
                     if (single_slot == 0u) { pl.hist_prev2 = np2; pl.hist_prev1 = np1; }
                 }
-                fast_ple_read_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_fe0).count();
-                return;
             }
-
-            /* Fast Engram / PLE SSD path powered by BeFastEngramReader:
-             *   32-sample mincore() warm-mmap + <0.5us fstat guard + 64K hot-row cache + 32-lane F_RDAHEAD=0 pread! */
-            float* dst = (float*)[(pl.b_emb ? pl.b_emb : b_ple_emb) contents];
-            struct PleReq { uint64_t key; uint32_t m, h; };
-            std::vector<PleReq> reqs;
-            reqs.reserve((size_t)M * n_heads_tot);
-            for (uint32_t m = 0; m < M; ++m) {
-                int32_t sh[4];
-                fill_ng_shifts(m, sh);
-                uint64_t umixed = (uint64_t)(int64_t)sh[0] * (uint64_t)pl.mults[0];
-                for (uint32_t pos = 1u; pos < pl.ngram_size && pos < pl.mults.size(); ++pos) {
-                    umixed ^= (uint64_t)(int64_t)sh[pos] * (uint64_t)pl.mults[pos];
-                    int64_t smixed = (int64_t)umixed;
-                    for (uint32_t j = 0; j < pl.heads_per_ngram; ++j) {
-                        uint32_t h = (pos - 1u) * pl.heads_per_ngram + j;
-                        if (h >= n_heads_tot) break;
-                        int64_t sz = pl.sizes[h];
-                        int64_t rem = smixed % sz;
-                        if (rem < 0) rem += sz;
-                        uint64_t grow = (uint64_t)(rem + (h < pl.offsets.size() ? pl.offsets[h] : 0));
-                        uint32_t sidx = 0;
-                        while (sidx < pl.shards.size() && grow >= pl.shards[sidx].rows) {
-                            grow -= pl.shards[sidx].rows;
-                            ++sidx;
-                        }
-                        if (sidx >= pl.shards.size()) {
-                            memset(dst + (size_t)m * pl.ple_dim + (size_t)h * head_dim, 0, head_dim * 4);
-                        } else {
-                            reqs.push_back({ ((uint64_t)sidx << 32) | (uint64_t)(uint32_t)grow, m, h });
-                        }
+        };
+        /* Single-wave multi-shard SSD -> UMA staging into BeMetalPleUmaRing (ZERO CPU scalar dequant!) */
+        auto ple_stage_multishard_uma = [&](uint32_t layer_id, uint32_t chunk_id,
+                                            const std::vector<uint64_t>& global_rows) -> std::pair<uint32_t, int> {
+            const MetalPleBlock& pl = layers[layer_id].ple;
+            const size_t nq = global_rows.size();
+            const size_t nsh = pl.shards.size();
+            uint32_t slot_idx = ple_uma_ring.ring().acquire_writable_slot(layer_id, chunk_id);
+            BeEngramStageRing::Slot& s = ple_uma_ring.ring().slot(slot_idx);
+            if (nsh == 0u || nq == 0u) {
+                ple_uma_ring.ring().mark_io_ready(slot_idx, 0u, 0);
+                return { slot_idx, 0 };
+            }
+            const auto& sh0 = pl.shards[0];
+            const bool is_aff = (sh0.w.dtype == "U32" && sh0.s.len > 0 && sh0.b.len > 0);
+            const size_t w_rb = (sh0.rows > 0u) ? (sh0.w.len / sh0.rows) : 0u;
+            const size_t s_rb = (is_aff && sh0.rows > 0u) ? (sh0.s.len / sh0.rows) : 0u;
+            const size_t b_rb = (is_aff && sh0.rows > 0u) ? (sh0.b.len / sh0.rows) : 0u;
+            auto al64 = [](size_t v) -> size_t { return (v + 63u) & ~size_t(63u); };
+            size_t cursor = 0u;
+            s.comp_offset[0] = cursor; cursor += al64(nq * w_rb);
+            s.comp_offset[1] = cursor; cursor += is_aff ? al64(nq * s_rb) : 0u;
+            s.comp_offset[2] = cursor; cursor += is_aff ? al64(nq * b_rb) : 0u;
+            s.comp_offset[3] = cursor; cursor += al64(nq * sizeof(uint32_t));
+            if (cursor > s.capacity_bytes) {
+                ple_uma_ring.ring().mark_io_ready(slot_idx, 0u, -ENOSPC);
+                return { slot_idx, -ENOSPC };
+            }
+            uint32_t* cids_out = reinterpret_cast<uint32_t*>(s.ptr + s.comp_offset[3]);
+            memset(cids_out, 0xFF, nq * sizeof(uint32_t));
+            std::vector<std::vector<uint64_t>> sh_rows(nsh);
+            std::vector<std::vector<uint32_t>> sh_qpos(nsh);
+            for (size_t q = 0u; q < nq; ++q) {
+                uint64_t gr = global_rows[q];
+                if (gr == UINT64_MAX) continue;
+                uint32_t si = 0u;
+                while (si < nsh && gr >= pl.shards[si].rows) { gr -= pl.shards[si].rows; ++si; }
+                if (si < nsh) {
+                    sh_rows[si].push_back(gr);
+                    sh_qpos[si].push_back((uint32_t)q);
+                }
+            }
+            std::vector<std::vector<uint32_t>> local_cids(nsh);
+            std::vector<uint32_t> base_q(nsh, 0u);
+            std::vector<uint32_t> ucnt(nsh * 3u, 0u);
+            std::vector<BeEngramCompReq> creqs;
+            creqs.reserve(nsh * (is_aff ? 3u : 1u));
+            std::vector<uint64_t> sh_rows0_s, sh_rows0_b;
+            bool first_shard_pushed = false;
+            uint32_t run_q = 0u;
+            for (size_t si = 0u; si < nsh; ++si) {
+                if (sh_rows[si].empty()) continue;
+                base_q[si] = run_q;
+                local_cids[si].assign(sh_rows[si].size(), UINT32_MAX);
+                BeEngramCompReq rw{};
+                rw.layer_id = layer_id; rw.shard_idx = (uint32_t)si * 3u + 0u;
+                rw.row_indices = sh_rows[si].data(); rw.num_queries = sh_rows[si].size();
+                rw.out_unique_rows = s.ptr + s.comp_offset[0] + (size_t)run_q * w_rb;
+                rw.out_compact_ids = local_cids[si].data();
+                rw.out_unique_count = &ucnt[si * 3u + 0u];
+                creqs.push_back(rw);
+                if (is_aff) {
+                    const uint64_t* s_rows_ptr = sh_rows[si].data();
+                    const uint64_t* b_rows_ptr = sh_rows[si].data();
+                    if (!first_shard_pushed) {
+                        /* Keep distinct row_indices ptrs for shard-0 s/b so BeFastEngramReader
+                         * dedup indices stay strictly 1-to-1 with mc_uniques_ across multi-shard waves. */
+                        sh_rows0_s = sh_rows[si];
+                        sh_rows0_b = sh_rows[si];
+                        s_rows_ptr = sh_rows0_s.data();
+                        b_rows_ptr = sh_rows0_b.data();
+                    }
+                    BeEngramCompReq rs{};
+                    rs.layer_id = layer_id; rs.shard_idx = (uint32_t)si * 3u + 1u;
+                    rs.row_indices = s_rows_ptr; rs.num_queries = sh_rows[si].size();
+                    rs.out_unique_rows = s.ptr + s.comp_offset[1] + (size_t)run_q * s_rb;
+                    rs.out_unique_count = &ucnt[si * 3u + 1u];
+                    creqs.push_back(rs);
+                    BeEngramCompReq rb_req{};
+                    rb_req.layer_id = layer_id; rb_req.shard_idx = (uint32_t)si * 3u + 2u;
+                    rb_req.row_indices = b_rows_ptr; rb_req.num_queries = sh_rows[si].size();
+                    rb_req.out_unique_rows = s.ptr + s.comp_offset[2] + (size_t)run_q * b_rb;
+                    rb_req.out_unique_count = &ucnt[si * 3u + 2u];
+                    creqs.push_back(rb_req);
+                }
+                first_shard_pushed = true;
+                run_q += (uint32_t)sh_rows[si].size();
+            }
+            int rc = creqs.empty() ? 0 : fast_ple_reader.gather_multi_component_rows(creqs.data(), creqs.size());
+            if (rc == 0) {
+                for (size_t si = 0u; si < nsh; ++si) {
+                    for (size_t k = 0u; k < sh_qpos[si].size(); ++k) {
+                        uint32_t lu = local_cids[si][k];
+                        if (lu != UINT32_MAX) cids_out[sh_qpos[si][k]] = base_q[si] + lu;
                     }
                 }
             }
-            if (!reqs.empty()) {
-                std::sort(reqs.begin(), reqs.end(), [](const PleReq& a, const PleReq& b) { return a.key < b.key; });
-                struct PleUnique { uint32_t sidx, grow, first, count; };
-                std::vector<PleUnique> uniques;
-                uniques.reserve(reqs.size());
-                for (size_t i = 0; i < reqs.size(); ) {
-                    size_t j = i + 1;
-                    while (j < reqs.size() && reqs[j].key == reqs[i].key) ++j;
-                    uniques.push_back({ (uint32_t)(reqs[i].key >> 32), (uint32_t)(reqs[i].key & 0xFFFFFFFFu), (uint32_t)i, (uint32_t)(j - i) });
-                    i = j;
-                }
-                /* Process contiguous shard runs via BeFastEngramReader::gather_rows! */
-                std::vector<uint64_t> sh_rows;
-                std::vector<uint8_t> raw_w, raw_s, raw_b;
-                std::vector<float> tmp(head_dim);
-                for (size_t ui = 0; ui < uniques.size(); ) {
-                    uint32_t si = uniques[ui].sidx;
-                    size_t uj = ui + 1;
-                    while (uj < uniques.size() && uniques[uj].sidx == si) ++uj;
-                    size_t cnt = uj - ui;
-                    const auto& psh = pl.shards[si];
-                    const bool is_aff = (psh.w.dtype == "U32" && psh.s.len > 0 && psh.b.len > 0);
-                    uint32_t wpr = is_aff ? (uint32_t)psh.w.shape[1] : 0u;
-                    uint32_t gpr = is_aff ? (uint32_t)psh.s.shape[1] : 1u;
-                    uint32_t bits = is_aff ? (uint32_t)(((uint64_t)wpr * 32ULL) / (uint64_t)head_dim) : 0u;
-                    uint32_t gs = is_aff ? (head_dim / gpr) : 1u;
-                    uint32_t mask = (bits >= 32u) ? 0xFFFFFFFFu : ((1u << bits) - 1u);
-                    size_t sc_esz = (psh.s.dtype == "F32") ? 4u : 2u;
-                    size_t esz = (psh.w.dtype == "F32") ? 4u : 2u;
-                    size_t w_rb = is_aff ? ((size_t)wpr * 4u) : ((size_t)head_dim * esz);
-                    size_t s_rb = is_aff ? ((size_t)gpr * sc_esz) : 0u;
-
-                    if (!psh.res_w) {
-                        sh_rows.resize(cnt);
-                        for (size_t k = 0; k < cnt; ++k) sh_rows[k] = (uint64_t)uniques[ui + k].grow;
-                        raw_w.resize(cnt * w_rb);
-                        bool got_fast = (fast_ple_reader.gather_rows(layer_id, si * 3u + 0u, sh_rows.data(), cnt, raw_w.data()) == 0);
-                        if (is_aff) {
-                            raw_s.resize(cnt * s_rb);
-                            raw_b.resize(cnt * s_rb);
-                            if (got_fast) {
-                                got_fast = (fast_ple_reader.gather_rows(layer_id, si * 3u + 1u, sh_rows.data(), cnt, raw_s.data()) == 0) &&
-                                           (fast_ple_reader.gather_rows(layer_id, si * 3u + 2u, sh_rows.data(), cnt, raw_b.data()) == 0);
-                            }
-                        }
-                        if (!got_fast) {
-                            int fd_w = g_mtl_fds.get_fd(psh.w.file);
-                            int fd_s = is_aff ? g_mtl_fds.get_fd(psh.s.file) : -1;
-                            int fd_b = is_aff ? g_mtl_fds.get_fd(psh.b.file) : -1;
-                            for (size_t k = 0; k < cnt; ++k) {
-                                uint64_t gr = sh_rows[k];
-                                g_mtl_fds.read_at_fd(fd_w, psh.w.off + gr * w_rb, raw_w.data() + k * w_rb, w_rb);
-                                if (is_aff) {
-                                    g_mtl_fds.read_at_fd(fd_s, psh.s.off + gr * s_rb, raw_s.data() + k * s_rb, s_rb);
-                                    g_mtl_fds.read_at_fd(fd_b, psh.b.off + gr * s_rb, raw_b.data() + k * s_rb, s_rb);
-                                }
-                            }
-                        }
-                    }
-
-                    for (size_t k = 0; k < cnt; ++k) {
-                        const auto& u = uniques[ui + k];
-                        uint64_t grow = (uint64_t)u.grow;
-                        if (is_aff) {
-                            const uint32_t* wp = psh.res_w
-                                ? ((const uint32_t*)[psh.res_w contents] + grow * wpr)
-                                : (const uint32_t*)(raw_w.data() + k * w_rb);
-                            const uint8_t* sp_b = psh.res_s
-                                ? ((const uint8_t*)[psh.res_s contents] + grow * s_rb)
-                                : (raw_s.data() + k * s_rb);
-                            const uint8_t* bp_b = psh.res_b
-                                ? ((const uint8_t*)[psh.res_b contents] + grow * s_rb)
-                                : (raw_b.data() + k * s_rb);
-                            for (uint32_t d = 0; d < head_dim; ++d) {
-                                uint32_t bit = d * bits, wi = bit >> 5u, sft = bit & 31u;
-                                uint32_t q = wp[wi] >> sft;
-                                if (sft + bits > 32u) q |= wp[wi + 1u] << (32u - sft);
-                                uint32_t g = d / gs;
-                                float sc = mtl_elem_to_f32(sp_b, psh.s.dtype, g);
-                                float bi = mtl_elem_to_f32(bp_b, psh.b.dtype, g);
-                                tmp[d] = (float)(q & mask) * sc + bi;
-                            }
-                        } else {
-                            const uint8_t* rp = psh.res_w
-                                ? ((const uint8_t*)[psh.res_w contents] + grow * w_rb)
-                                : (raw_w.data() + k * w_rb);
-                            for (uint32_t d = 0; d < head_dim; ++d) tmp[d] = mtl_elem_to_f32(rp, psh.w.dtype, d);
-                        }
-                        if (pl.weight_scale != 1.0f) {
-                            for (uint32_t d = 0; d < head_dim; ++d) tmp[d] *= pl.weight_scale;
-                        }
-                        for (uint32_t qk = 0; qk < u.count; ++qk) {
-                            const auto& rq = reqs[u.first + qk];
-                            memcpy(dst + (size_t)rq.m * pl.ple_dim + (size_t)rq.h * head_dim, tmp.data(), (size_t)head_dim * 4);
-                        }
-                    }
-                    ui = uj;
-                }
-            }
-            if (is_rag_b) {
-                for (uint32_t b = 0u; b < M; ++b) {
-                    uint32_t sl = bm->slot_id[b];
-                    if (sl < pl.slot_h1.size()) {
-                        pl.slot_h2[sl] = pl.slot_h1[sl];
-                        pl.slot_h1[sl] = toks[b];
-                        if (sl == 0u) { pl.hist_prev2 = pl.slot_h2[0]; pl.hist_prev1 = pl.slot_h1[0]; }
-                    }
-                }
-            } else if (!is_tree) {
-                int32_t np2 = hist[hist.size() - 2];
-                int32_t np1 = hist[hist.size() - 1];
-                if (single_slot < pl.slot_h1.size()) { pl.slot_h2[single_slot] = np2; pl.slot_h1[single_slot] = np1; }
-                if (single_slot == 0u) { pl.hist_prev2 = np2; pl.hist_prev1 = np1; }
-            }
-            fast_ple_read_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_fe0).count();
+            s.unique_rows = (uint32_t)nq;
+            ple_uma_ring.ring().mark_io_ready(slot_idx, (rc == 0) ? cursor : 0u, rc);
+            return { slot_idx, rc };
+        };
+        struct PleStepCtx {
+            uint32_t chunk_id = 0u;
+            id<MTLBuffer> id_buf = nil;
+            NSUInteger id_off = 0u;
+            std::unordered_map<uint32_t, std::vector<uint64_t>> ssd_rows_by_layer;
+            std::future<std::pair<uint32_t, int>> ms_fut;
+            uint32_t ms_inflight_layer = UINT32_MAX;
+            size_t ssd_cursor = 0u;
         };
 
         auto enc_hc_inject = [&](id<MTLComputeCommandEncoder> enc, uint32_t M, id<MTLBuffer> y_buf) {
@@ -15977,12 +19303,13 @@ kernel void be_m5_qmm_nax_64x64(
                                  uint32_t single_slot = 0u,
                                  uint32_t loop_base = 0u,
                                  bool kv_cache_only = false,
-                                 bool last_row_only = false) {
+                                 bool last_row_only = false,
+                                 PleStepCtx* ple_ctx = nullptr) {
                 const uint32_t tap_li = loop_base + li;
                 const BeTreeVerifyMetaHost& tm_ref = tree_meta ? *tree_meta : kLinearTreeMeta;
                 const bool is_tree = (tm_ref.is_tree != 0u);
                 const bool is_batch = (batch_meta != nullptr && batch_meta->is_batch != 0u);
-                const NSUInteger ple_st_off = (is_batch || !ly.ple.active) ? 0u : (NSUInteger)single_slot * ly.ple.conv_st_slot_bytes;
+                const NSUInteger ple_st_off = (is_batch || !ly.ple.active || !ly.ple.conv_st) ? 0u : (NSUInteger)single_slot * ly.ple.conv_st_slot_bytes;
                 const size_t gdn_cdim_sz = (ly.kind == 1) ? ((size_t)(ly.gdn_hk * ly.gdn_dk * 2u + ly.gdn_hv * ly.gdn_dv) * (ly.gdn_ck - 1u) * 4u) : 0u;
                 const size_t gdn_ssm_sz  = (ly.kind == 1) ? ((size_t)ly.gdn_hv * ly.gdn_dk * ly.gdn_dv * 4u) : 0u;
                 const NSUInteger gdn_cst_off = is_batch ? 0u : (NSUInteger)single_slot * gdn_cdim_sz;
@@ -15997,43 +19324,152 @@ kernel void be_m5_qmm_nax_64x64(
                     }
                     set_pc(PC_PLE_GPU);
                     id<MTLBuffer> cur_ple_emb = ly.ple.b_emb ? ly.ple.b_emb : b_ple_emb;
-                    if (ly.ple.vram_all_ready && ly.ple.b_sidx != nil && ly.ple.b_grow != nil && ly.ple.b_shard_table != nil && nax_eng.p_ple_vram_gather != nil) {
-                        const uint32_t n_heads_tot = (uint32_t)ly.ple.sizes.size();
-                        const uint32_t head_dim = (n_heads_tot > 0u) ? (ly.ple.ple_dim / n_heads_tot) : 0u;
-                        if (gpu_ple_hash && M == 1u && ly.ple.b_mults != nil && nax_eng.p_ple_vram_hash_m1 != nil) {
-                            struct { uint32_t hp, ng, hpn, nht, nsh; int32_t eos; uint32_t p0, p1; } hp_ple = {
-                                start_pos, ly.ple.ngram_size, ly.ple.heads_per_ngram, n_heads_tot,
-                                (uint32_t)ly.ple.shards.size(), ly.ple.eos_id, 0u, 0u
+                    const uint32_t n_heads_tot = (uint32_t)ly.ple.sizes.size();
+                    const uint32_t head_dim = (n_heads_tot > 0u) ? (ly.ple.ple_dim / n_heads_tot) : 0u;
+                    fast_ple_rows_fetched += (uint64_t)M * n_heads_tot;
+                    if (ly.ple.vram_all_ready && ple_eng.ready && ly.ple.b_mults != nil && ly.ple.b_shard_table != nil) {
+                        /* Wave 20D: 1-Dispatch GPU-Direct VRAM Hash + Gather + Dequant for ALL M = 1..2048, Tree, Batch, Async-Hist! */
+                        BePleVramHashGatherParams vp{};
+                        vp.M = M;
+                        vp.family_mode = ly.ple.is_hy41_engram ? BE_PLE_FAMILY_HY41_ENGRAM
+                            : ((ly.ple.family_mode == BE_PLE_FAMILY_DSV41_ENGRAM) ? BE_PLE_FAMILY_DSV41_ENGRAM
+                            : (ly.ple.use_unsigned_hash ? BE_PLE_FAMILY_QWEN4_UNSIGNED : BE_PLE_FAMILY_QWEN4_SIGNED));
+                        vp.exec_mode = gpu_ple_hash ? BE_PLE_EXEC_ASYNC_HIST
+                            : (is_batch ? BE_PLE_EXEC_BATCH : (is_tree ? BE_PLE_EXEC_TREE : BE_PLE_EXEC_SEQ));
+                        vp.ngram_size = ly.ple.ngram_size;
+                        vp.heads_per_ngram = ly.ple.heads_per_ngram;
+                        vp.n_heads_tot = n_heads_tot;
+                        vp.head_dim = head_dim;
+                        vp.ple_dim = ly.ple.ple_dim;
+                        vp.n_shards = (uint32_t)ly.ple.shards.size();
+                        vp.vocab_size = V;
+                        vp.start_pos = start_pos;
+                        vp.has_vocab_lut = (ly.ple.b_vocab_lut != nil) ? 1u : 0u;
+                        vp.has_keep_mask = (ly.ple.b_keep_mask != nil) ? 1u : 0u;
+                        vp.apply_excl_mask = ly.ple.is_hy41_engram ? 1u : 0u;
+                        vp.has_weight_scale = (fabsf(ly.ple.weight_scale - 1.0f) > 1e-7f) ? 1u : 0u;
+                        vp.weight_scale = ly.ple.weight_scale;
+                        vp.eos_or_pad_id = ly.ple.eos_id;
+                        if (ly.ple.is_hy41_engram) {
+                            const BeEngramTail& tl = (single_slot < ly.ple.slot_tails.size()) ? ly.ple.slot_tails[single_slot] : ly.ple.tail;
+                            vp.hist_prev1 = (int32_t)tl.prev[1];
+                            vp.hist_prev2 = (int32_t)tl.prev[0];
+                            vp.hist_prev3 = ly.ple.eos_id;
+                            vp.excl_id0 = ly.ple.excl_id0;
+                            vp.excl_id1 = ly.ple.excl_id1;
+                            vp.excl_id2 = ly.ple.excl_id2;
+                        } else {
+                            vp.hist_prev1 = (single_slot < ly.ple.slot_h1.size()) ? ly.ple.slot_h1[single_slot] : ly.ple.hist_prev1;
+                            vp.hist_prev2 = (single_slot < ly.ple.slot_h2.size()) ? ly.ple.slot_h2[single_slot] : ly.ple.hist_prev2;
+                            vp.hist_prev3 = ly.ple.eos_id;
+                        }
+                        id<MTLBuffer> vram_tok_buf = gpu_ple_hash ? b_tok_hist : ((ple_ctx && ple_ctx->id_buf) ? ple_ctx->id_buf : b_ids);
+                        ple_eng.enc_vram_hash_gather(
+                            enc, vram_tok_buf,
+                            is_tree ? b_vram_tree_parent : nil,
+                            is_batch ? b_vram_slot_ids : nil,
+                            is_batch ? b_vram_slot_hist4 : nil,
+                            ly.ple.b_keep_mask, ly.ple.b_vocab_lut,
+                            ly.ple.b_mults, ly.ple.b_sizes, ly.ple.b_offsets, ly.ple.b_shard_rows, ly.ple.b_shard_table,
+                            cur_ple_emb, vp, rset_active ? nullptr : &ly.ple.res_list);
+                        cnt_disp();
+                        conc_barrier(enc);
+                        inv_i8(cur_ple_emb);
+                    } else if (ple_ctx != nullptr && ple_eng.ready && ple_uma_ring.slot_buffer(0) != nil) {
+                        /* Wave 20D: Chained Layer-Overlapped Async SSD/Tier Prefetch -> Zero-Copy UMA Ring -> GPU Dequant Scatter! */
+                        [enc endEncoding];
+                        [cb commit];
+                        if (profile_ms) prof_cbs.push_back({(int)cur_pc, cb});
+
+                        uint32_t slot_idx = 0u;
+                        double wait_ms = 0.0;
+                        if (ple_async_active) {
+                            auto mk_next_job = [&](uint32_t next_lid, uint32_t cid) -> BeEngramAsyncPrefetcher::StagedLayerJob {
+                                BeEngramAsyncPrefetcher::StagedLayerJob job{};
+                                job.layer_id = next_lid;
+                                job.chunk_id = cid;
+                                const auto& npl = layers[next_lid].ple;
+                                bool is_aff = (!npl.shards.empty() && npl.shards[0].w.dtype == "U32" && npl.shards[0].s.len > 0 && npl.shards[0].b.len > 0);
+                                job.num_components = is_aff ? 3u : 1u;
+                                job.shard_idx[0] = 0u; job.shard_idx[1] = 1u; job.shard_idx[2] = 2u;
+                                job.compact_gpu_stage = true;
+                                auto it = ple_ctx->ssd_rows_by_layer.find(next_lid);
+                                if (it != ple_ctx->ssd_rows_by_layer.end()) job.row_indices = it->second;
+                                return job;
                             };
-                            [enc setComputePipelineState:nax_eng.p_ple_vram_hash_m1];
-                            [enc setBuffer:b_tok_hist offset:0 atIndex:0];
-                            [enc setBuffer:ly.ple.b_mults offset:0 atIndex:1];
-                            [enc setBuffer:ly.ple.b_sizes offset:0 atIndex:2];
-                            [enc setBuffer:ly.ple.b_offsets offset:0 atIndex:3];
-                            [enc setBuffer:ly.ple.b_shard_rows offset:0 atIndex:4];
-                            [enc setBuffer:ly.ple.b_sidx offset:0 atIndex:5];
-                            [enc setBuffer:ly.ple.b_grow offset:0 atIndex:6];
-                            [enc setBytes:&hp_ple length:sizeof(hp_ple) atIndex:7];
-                            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)]; cnt_disp();
-                            conc_barrier(enc);
+                            (void)ple_async_prefetcher.acquire_layer(li, ple_ctx->chunk_id, &slot_idx, mk_next_job, &wait_ms);
+                        } else {
+                            auto tw0 = std::chrono::steady_clock::now();
+                            if (ple_ctx->ms_fut.valid() && ple_ctx->ms_inflight_layer == li) {
+                                auto res = ple_ctx->ms_fut.get();
+                                slot_idx = res.first;
+                                ple_ctx->ms_inflight_layer = UINT32_MAX;
+                            } else {
+                                auto it = ple_ctx->ssd_rows_by_layer.find(li);
+                                static const std::vector<uint64_t> kEmptyRows;
+                                auto res = ple_stage_multishard_uma(li, ple_ctx->chunk_id, (it != ple_ctx->ssd_rows_by_layer.end()) ? it->second : kEmptyRows);
+                                slot_idx = res.first;
+                            }
+                            wait_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                            /* Chain prefetch of next SSD PLE layer while GPU computes the next 10 layers! */
+                            for (size_t si = 0u; si + 1u < ssd_ple_layers.size(); ++si) {
+                                if (ssd_ple_layers[si] == li) {
+                                    uint32_t next_lid = ssd_ple_layers[si + 1u];
+                                    uint32_t cid = ple_ctx->chunk_id;
+                                    auto it_n = ple_ctx->ssd_rows_by_layer.find(next_lid);
+                                    if (it_n != ple_ctx->ssd_rows_by_layer.end()) {
+                                        std::vector<uint64_t> next_rows = it_n->second;
+                                        ple_ctx->ms_inflight_layer = next_lid;
+                                        ple_ctx->ms_fut = std::async(std::launch::async, [&, next_lid, cid, rows = std::move(next_rows)]() {
+                                            return ple_stage_multishard_uma(next_lid, cid, rows);
+                                        });
+                                    }
+                                    break;
+                                }
+                            }
                         }
-                        const uint32_t tot_slots = M * n_heads_tot;
-                        struct { uint32_t M, nh, hd, pd, nsh; float wsc; } gp_ple = {
-                            M, n_heads_tot, head_dim, ly.ple.ple_dim, (uint32_t)ly.ple.shards.size(), ly.ple.weight_scale
-                        };
-                        if (!rset_active) {
-                            [enc useResources:ly.ple.res_list.data() count:ly.ple.res_list.size() usage:MTLResourceUsageRead];
-                        }
-                        [enc setComputePipelineState:nax_eng.p_ple_vram_gather];
-                        [enc setBuffer:ly.ple.b_sidx offset:0 atIndex:0];
-                        [enc setBuffer:ly.ple.b_grow offset:0 atIndex:1];
-                        [enc setBuffer:ly.ple.b_shard_table offset:0 atIndex:2];
-                        [enc setBuffer:cur_ple_emb offset:0 atIndex:3];
-                        [enc setBytes:&gp_ple length:sizeof(gp_ple) atIndex:4];
-                        [enc dispatchThreadgroups:MTLSizeMake(tot_slots, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
+                        fast_ple_read_ms += wait_ms;
+                        if (cur_prof) cur_prof->ple_ssd_ms += wait_ms;
+
+                        cb = [queue commandBufferWithUnretainedReferences];
+                        ple_uma_ring.bind_gpu_fence(cb, slot_idx);
+                        enc = g_use_conc
+                            ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                            : [cb computeCommandEncoder];
+
+                        BePleSsdStageParams sp = ple_build_ssd_params(ly.ple, M, ple_uma_ring.ring().slot(slot_idx).unique_rows);
+                        ple_eng.enc_ssd_dequant_scatter_from_ring(enc, ple_uma_ring, slot_idx, cur_ple_emb, sp);
+                        cnt_disp();
                         conc_barrier(enc);
                         inv_i8(cur_ple_emb);
                     }
+                    if (ly.ple.is_hy41_engram && ple_eng.ready && ly.ple.b_hy_e_norm != nil) {
+                        /* Hy4.1 16h x 96 Engram: Head RMSNorm -> 4x key_proj + 1x val_proj -> Fused 4-stream gate+add! */
+                        BeHy41EngramHeadNormParams hnp = { M, n_heads_tot, head_dim, 1.1920929e-7f };
+                        ple_eng.enc_hy41_headnorm(enc, cur_ple_emb, ly.ple.b_hy_head_norms, ly.ple.b_hy_e_norm, hnp); cnt_disp();
+                        conc_barrier(enc);
+                        inv_i8(ly.ple.b_hy_e_norm);
+                        for (uint32_t s = 0u; s < hc_count && s < 4u; ++s) {
+                            enc_lin(enc, ly.ple.hy_key_projs[s], ly.ple.b_hy_e_norm, 0, b_ple_k, (size_t)s * M * H * 4u, M); cnt_disp();
+                            if (uses_xhad(ly.ple.hy_key_projs[s])) conc_barrier(enc);
+                        }
+                        if (uses_xhad(ly.ple.val_proj)) conc_barrier(enc);
+                        enc_lin(enc, ly.ple.val_proj, ly.ple.b_hy_e_norm, 0, b_ple_v, 0, M); cnt_disp();
+                        conc_barrier(enc);
+                        BeHy41EngramGateAddParams gap{};
+                        gap.M = M; gap.H = H; gap.hc_count = hc_count; gap.eps = 1.1920929e-7f;
+                        gap.has_mask = 2u;
+                        gap.excl_id0 = ly.ple.excl_id0; gap.excl_id1 = ly.ple.excl_id1; gap.excl_id2 = ly.ple.excl_id2;
+                        id<MTLBuffer> tmask_buf = gpu_ple_hash ? b_tok_hist : ((ple_ctx && ple_ctx->id_buf) ? ple_ctx->id_buf : b_ids);
+                        NSUInteger tmask_off = gpu_ple_hash ? ((NSUInteger)start_pos * 4u) : (ple_ctx ? ple_ctx->id_off : 0u);
+                        ple_eng.enc_hy41_gate_add_4stream(
+                            enc, b_hc, b_ple_k, b_ple_v,
+                            ly.ple.norm_key, ly.ple.norm_query, ly.ple.b_hy_pre_gamma, ly.ple.b_hy_per_hc_sc,
+                            tmask_buf, gap, tmask_off);
+                        cnt_disp();
+                        conc_barrier(enc);
+                        inv_i8(b_hc);
+                    } else {
                     enc_lin(enc, ly.ple.key_proj, cur_ple_emb, 0, b_ple_k, 0, M); cnt_disp();
                     if (uses_xhad(ly.ple.key_proj) || uses_xhad(ly.ple.val_proj)) conc_barrier(enc);
                     enc_lin(enc, ly.ple.val_proj, cur_ple_emb, 0, b_ple_v, 0, M); cnt_disp();
@@ -16119,6 +19555,7 @@ kernel void be_m5_qmm_nax_64x64(
                         conc_barrier(enc);
                         inv_i8(b_hc);
                     }
+                    } /* end !is_hy41_engram */
                 }
                 const uint32_t cur_act = ly.mlp_act_ly;
                 const bool strict_m1_parity = (spec_parity || batch_parity) && M <= 32u;
@@ -17783,8 +21220,9 @@ kernel void be_m5_qmm_nax_64x64(
                     gf_eng.get_m5_moe_gu_gguf(moe_gu_gt) != nil &&
                     gf_eng.get_m5_moe_dn_gguf(moe_dn_gt) != nil &&
                     gf_eng.p_moe_gguf_unsort_comb != nil;
+                const bool has_moe_bias = (ly.moe_g_bias != nil || ly.moe_u_bias != nil || ly.moe_d_bias != nil);
                 const bool can_grouped_nax =
-                    can_moe_gguf_nax_bm64 ||
+                    !has_moe_bias && (can_moe_gguf_nax_bm64 ||
                     (ly.is_moe && !ly.is_g4_parallel_moe && !ly.moe_offloaded && !ly.moe_non_gated_relu2 &&
                     (M >= 8u) && !strict_m1_parity && !is_tree && nax_eng.has_m5_nax &&
                     nax_eng.p_moe_rt_bat && nax_eng.p_moe_sort_plan &&
@@ -17792,7 +21230,7 @@ kernel void be_m5_qmm_nax_64x64(
                     b_moe_ids_bat && b_moe_act_i8 && b_moe_sdn &&
                     num_experts <= 512u && top_k <= 32u && (moe_k & 31u) == 0u && (ly.moe_inter & 31u) == 0u &&
                     (moe_nax_kind_ok(ly.moe_kind, moe_k) || (ly.moe_kind == 21u && nax_eng.p_nax_moe_jt_rot && (moe_k & 127u) == 0u)) &&
-                    moe_nax_kind_ok(ly.moe_dn_kind, ly.moe_inter));
+                    moe_nax_kind_ok(ly.moe_dn_kind, ly.moe_inter)));
 
                 const uint32_t moe_d_bits = ly.moe_dn_bits ? ly.moe_dn_bits : ly.moe_bits;
                 const uint32_t moe_d_gs   = ly.moe_dn_gs ? ly.moe_dn_gs : ly.moe_gs;
@@ -19417,6 +22855,19 @@ kernel void be_m5_qmm_nax_64x64(
                             [enc setBuffer:b_moe_ids offset:0 atIndex:4]; [enc setBuffer:moe_x_in offset:0 atIndex:5];
                             [enc setBuffer:b_act offset:0 atIndex:6]; [enc setBytes:&fmp length:sizeof(fmp) atIndex:7];
                             [enc dispatchThreadgroups:MTLSizeMake((ly.moe_inter + 3u) / 4u, top_k, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
+                        } else if (ly.moe_kind == 17 && (ly.moe_g_bias != nil || ly.moe_u_bias != nil) && p_moe_fp4_gu_bias) {
+                            struct { uint32_t tk, N, K, is_nv, gs, ak, has_gb, has_ub; } fbp = {
+                                top_k, ly.moe_inter, moe_k, ly.moe_bits, ly.moe_gs ? ly.moe_gs : 32u, cur_act,
+                                ly.moe_g_bias ? 1u : 0u, ly.moe_u_bias ? 1u : 0u
+                            };
+                            [enc setComputePipelineState:p_moe_fp4_gu_bias];
+                            [enc setBuffer:ly.moe_gq offset:0 atIndex:0]; [enc setBuffer:ly.moe_gs_b offset:0 atIndex:1]; [enc setBuffer:ly.moe_g_gm offset:0 atIndex:2];
+                            [enc setBuffer:ly.moe_uq offset:0 atIndex:3]; [enc setBuffer:ly.moe_us_b offset:0 atIndex:4]; [enc setBuffer:ly.moe_u_gm offset:0 atIndex:5];
+                            [enc setBuffer:(ly.moe_g_bias ? ly.moe_g_bias : b_dummy) offset:0 atIndex:6];
+                            [enc setBuffer:(ly.moe_u_bias ? ly.moe_u_bias : b_dummy) offset:0 atIndex:7];
+                            [enc setBuffer:b_moe_ids offset:0 atIndex:8]; [enc setBuffer:moe_x_in offset:0 atIndex:9];
+                            [enc setBuffer:b_act offset:0 atIndex:10]; [enc setBytes:&fbp length:sizeof(fbp) atIndex:11];
+                            [enc dispatchThreadgroups:MTLSizeMake((ly.moe_inter + 3u) / 4u, top_k, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
                         } else if (ly.moe_kind == 17 && gf_eng.p_moe_fp4_gu) {
                             struct { uint32_t tk, N, K, bits, gs, bsz, ak; float rsc; uint32_t hsh, hsg; } fmp = {
                                 top_k, ly.moe_inter, moe_k, ly.moe_bits, ly.moe_gs, 0u, cur_act, routed_scaling_factor, 0u, 0u
@@ -19589,6 +23040,17 @@ kernel void be_m5_qmm_nax_64x64(
                         }
                         } /* end !m1_gguf_ext */
                         conc_barrier(enc);
+                        if (ly.moe_d_bias != nil && p_moe_add_dn_bias != nil) {
+                            struct { uint32_t tk, H; float rsc; uint32_t pad; } dbp = { top_k, moe_k, routed_scaling_factor, 0u };
+                            [enc setComputePipelineState:p_moe_add_dn_bias];
+                            [enc setBuffer:moe_y_out offset:0 atIndex:0];
+                            [enc setBuffer:ly.moe_d_bias offset:0 atIndex:1];
+                            [enc setBuffer:b_moe_ids offset:0 atIndex:2];
+                            [enc setBuffer:b_moe_w offset:0 atIndex:3];
+                            [enc setBytes:&dbp length:sizeof(dbp) atIndex:4];
+                            [enc dispatchThreads:MTLSizeMake(moe_k, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                            conc_barrier(enc);
+                        }
                         if (ly.has_shared_expert && !can_sh_fgu) {
                             enc_lin(enc, ly.shared_gate, b_norm, 0, b_gate, 0, 1u); cnt_disp();
                             if (uses_xhad(ly.shared_gate) || uses_xhad(ly.shared_up)) conc_barrier(enc);
@@ -19618,7 +23080,7 @@ kernel void be_m5_qmm_nax_64x64(
                             }
                         }
                         inv_i8(b_act); inv_i8(b_xhad); inv_i8(moe_y_out);
-                    } else if (((!nax_eng.has_m5_nax && M >= 17u) ||
+                    } else if (!has_moe_bias && (((!nax_eng.has_m5_nax && M >= 17u) ||
                                 (M >= 2u && moe_gu_gt != 0u && moe_dn_gt != 0u &&
                                  (ly.moe_kind == 5u || ly.moe_kind == 6u || ly.moe_kind == 7u || ly.moe_kind == 8u ||
                                   ly.moe_kind == 9u || ly.moe_kind == 10u || ly.moe_kind == 12u || ly.moe_kind == 13u ||
@@ -19637,7 +23099,7 @@ kernel void be_m5_qmm_nax_64x64(
                                 (ly.moe_dn_kind == 17u && gf_eng.p_m3_moe_dn_fp4 != nil) ||
                                 (ly.moe_dn_kind == 20u && ((moe_d_bits == 2u && gf_eng.p_m3_moe_dn_jh2 != nil) || (moe_d_bits == 3u && gf_eng.p_m3_moe_dn_jh3 != nil))) ||
                                 (ly.moe_dn_kind == 2u && gf_eng.p_m3_moe_dn_bf16 != nil) ||
-                                (moe_dn_gt != 0u && b_moe_act_f32 != nil && gf_eng.get_m3_moe_dn_gguf(moe_dn_gt) != nil))) {
+                                (moe_dn_gt != 0u && b_moe_act_f32 != nil && gf_eng.get_m3_moe_dn_gguf(moe_dn_gt) != nil)))) {
                         /* Metal 3.2 (M1-M4 & GGUF fallback) <= 8 KiB, 0 B Alloca Sorted Grouped Half8x8 MoE (BM=32 -> 30-75x faster GGUF/M3 prefill!) */
                         used_grouped_moe = true;
                         const bool m3_use_gguf = (moe_gu_gt != 0u && moe_dn_gt != 0u && b_moe_act_f32 != nil &&
@@ -20319,6 +23781,21 @@ kernel void be_m5_qmm_nax_64x64(
                                 [enc setBuffer:b_jt_rg offset:0 atIndex:10]; [enc setBuffer:b_jt_ru offset:0 atIndex:11];
                                 [enc setBuffer:b_act offset:0 atIndex:12]; [enc setBytes:&jgp length:sizeof(jgp) atIndex:13];
                                 [enc dispatchThreadgroups:MTLSizeMake((ly.moe_inter + 3u) / 4u, top_k, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                            } else if (ly.moe_kind == 20u && nax_eng.p_moe_gu_jh != nil) {
+                                struct { uint32_t n, kind; } fp = { moe_k, 0u };
+                                [enc setComputePipelineState:p_fwht32];
+                                [enc setBuffer:moe_x_in offset:x_off_m atIndex:0]; [enc setBuffer:b_xhad offset:0 atIndex:1]; [enc setBytes:&fp length:sizeof(fp) atIndex:2];
+                                [enc dispatchThreadgroups:MTLSizeMake(moe_k >> 5u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)]; cnt_disp();
+                                conc_barrier(enc);
+                                struct { uint32_t tk, N, K, bits, wpr, ak; } jhp = {
+                                    top_k, ly.moe_inter, moe_k, ly.moe_bits, ly.moe_gu_wpr, cur_act
+                                };
+                                [enc setComputePipelineState:nax_eng.p_moe_gu_jh];
+                                [enc setBuffer:ly.moe_gq offset:0 atIndex:0]; [enc setBuffer:ly.moe_gs_b offset:0 atIndex:1];
+                                [enc setBuffer:ly.moe_uq offset:0 atIndex:2]; [enc setBuffer:ly.moe_us_b offset:0 atIndex:3];
+                                [enc setBuffer:b_moe_ids_bat offset:id_off_m atIndex:4]; [enc setBuffer:b_xhad offset:0 atIndex:5];
+                                [enc setBuffer:b_act offset:0 atIndex:6]; [enc setBytes:&jhp length:sizeof(jhp) atIndex:7];
+                                [enc dispatchThreadgroups:MTLSizeMake((ly.moe_inter + 3u) / 4u, top_k, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; cnt_disp();
                             } else if (ly.moe_kind == 4u) {
                                 uint32_t gsh = ly.moe_gs ? ctz_gs(ly.moe_gs) : 6u;
                                 struct { uint32_t M, N, K, bits, gs, wpr, ak, gsh; } mgp = {
@@ -20369,6 +23846,29 @@ kernel void be_m5_qmm_nax_64x64(
                                 [enc setBuffer:(hsg ? b_sg : b_dummy) offset:(hsg ? (NSUInteger)m_b * 4u : 0u) atIndex:10];
                                 [enc setBytes:&jdp length:sizeof(jdp) atIndex:11];
                                 [enc dispatchThreadgroups:MTLSizeMake((moe_k + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            } else if (ly.moe_dn_kind == 20u) {
+                                const bool inline_fwht = (ly.moe_inter <= 512u && (ly.moe_inter & 31u) == 0u);
+                                id<MTLBuffer> jh_act = b_act;
+                                if (!inline_fwht) {
+                                    struct { uint32_t n, kind; } fp = { ly.moe_inter, 0u };
+                                    [enc setComputePipelineState:p_fwht32];
+                                    [enc setBuffer:b_act offset:0 atIndex:0]; [enc setBuffer:b_xhad offset:0 atIndex:1]; [enc setBytes:&fp length:sizeof(fp) atIndex:2];
+                                    [enc dispatchThreadgroups:MTLSizeMake(ly.moe_inter >> 5u, top_k, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)]; cnt_disp();
+                                    conc_barrier(enc);
+                                    jh_act = b_xhad;
+                                }
+                                struct { uint32_t M, N, K, bits, wpr, dfw; float rsc; uint32_t hsh, hsg; } mdp = {
+                                    top_k, moe_k, ly.moe_inter, ly.moe_dn_bits, ly.moe_dn_wpr, inline_fwht ? 1u : 0u,
+                                    routed_scaling_factor, hsh, hsg
+                                };
+                                [enc setComputePipelineState:p_moe_dn_jh];
+                                [enc setBuffer:ly.moe_dq offset:0 atIndex:0]; [enc setBuffer:ly.moe_ds_b offset:0 atIndex:1];
+                                [enc setBuffer:b_moe_ids_bat offset:id_off_m atIndex:2]; [enc setBuffer:b_moe_w_bat offset:id_off_m atIndex:3];
+                                [enc setBuffer:jh_act offset:0 atIndex:4]; [enc setBuffer:moe_y_out offset:y_off_m atIndex:5];
+                                [enc setBuffer:(hsh ? b_o : b_dummy) offset:(hsh ? (NSUInteger)m_b * H * 4u : 0u) atIndex:6];
+                                [enc setBuffer:(hsg ? b_sg : b_dummy) offset:(hsg ? (NSUInteger)m_b * 4u : 0u) atIndex:7];
+                                [enc setBytes:&mdp length:sizeof(mdp) atIndex:8];
+                                [enc dispatchThreadgroups:MTLSizeMake((moe_k + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; cnt_disp();
                             } else if (ly.moe_dn_kind == 4u) {
                                 uint32_t d_bits = ly.moe_dn_bits ? ly.moe_dn_bits : ly.moe_bits;
                                 uint32_t d_gs   = ly.moe_dn_gs ? ly.moe_dn_gs : ly.moe_gs;
@@ -20583,6 +24083,19 @@ kernel void be_m5_qmm_nax_64x64(
                             [enc setBuffer:b_moe_ids offset:0 atIndex:6]; [enc setBuffer:b_norm offset:xm_off atIndex:7];
                             [enc setBuffer:b_act offset:0 atIndex:8]; [enc setBytes:&mgp length:sizeof(mgp) atIndex:9];
                             [enc dispatchThreadgroups:MTLSizeMake((ly.moe_inter + 3u) / 4u, top_k, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        } else if (ly.moe_kind == 17 && (ly.moe_g_bias != nil || ly.moe_u_bias != nil) && p_moe_fp4_gu_bias) {
+                            struct { uint32_t tk, N, K, is_nv, gs, ak, has_gb, has_ub; } fbp = {
+                                top_k, ly.moe_inter, H, ly.moe_bits, ly.moe_gs ? ly.moe_gs : 32u, cur_act,
+                                ly.moe_g_bias ? 1u : 0u, ly.moe_u_bias ? 1u : 0u
+                            };
+                            [enc setComputePipelineState:p_moe_fp4_gu_bias];
+                            [enc setBuffer:ly.moe_gq offset:0 atIndex:0]; [enc setBuffer:ly.moe_gs_b offset:0 atIndex:1]; [enc setBuffer:ly.moe_g_gm offset:0 atIndex:2];
+                            [enc setBuffer:ly.moe_uq offset:0 atIndex:3]; [enc setBuffer:ly.moe_us_b offset:0 atIndex:4]; [enc setBuffer:ly.moe_u_gm offset:0 atIndex:5];
+                            [enc setBuffer:(ly.moe_g_bias ? ly.moe_g_bias : b_dummy) offset:0 atIndex:6];
+                            [enc setBuffer:(ly.moe_u_bias ? ly.moe_u_bias : b_dummy) offset:0 atIndex:7];
+                            [enc setBuffer:b_moe_ids offset:0 atIndex:8]; [enc setBuffer:b_norm offset:xm_off atIndex:9];
+                            [enc setBuffer:b_act offset:0 atIndex:10]; [enc setBytes:&fbp length:sizeof(fbp) atIndex:11];
+                            [enc dispatchThreadgroups:MTLSizeMake((ly.moe_inter + 3u) / 4u, top_k, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                         } else if (ly.moe_kind == 17 && gf_eng.p_moe_fp4_gu) {
                             struct { uint32_t tk, N, K, bits, gs, bsz, ak; float rsc; uint32_t hsh, hsg; } fmp = {
                                 top_k, ly.moe_inter, H, ly.moe_bits, ly.moe_gs, 0u, cur_act, 1.0f, 0u, 0u
@@ -20721,6 +24234,17 @@ kernel void be_m5_qmm_nax_64x64(
                             [enc dispatchThreadgroups:MTLSizeMake((H + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                         }
                         conc_barrier(enc);
+                        if (ly.moe_d_bias != nil && p_moe_add_dn_bias != nil) {
+                            struct { uint32_t tk, H; float rsc; uint32_t pad; } dbp = { top_k, H, 1.0f, 0u };
+                            [enc setComputePipelineState:p_moe_add_dn_bias];
+                            [enc setBuffer:b_down offset:xm_off atIndex:0];
+                            [enc setBuffer:ly.moe_d_bias offset:0 atIndex:1];
+                            [enc setBuffer:b_moe_ids offset:0 atIndex:2];
+                            [enc setBuffer:b_moe_w offset:0 atIndex:3];
+                            [enc setBytes:&dbp length:sizeof(dbp) atIndex:4];
+                            [enc dispatchThreads:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            conc_barrier(enc);
+                        }
                     }
                     if (routed_scaling_factor != 1.0f) {
                         struct { uint32_t n; float sc, cap; } rscp = { M * H, routed_scaling_factor, 0.0f };
@@ -20967,6 +24491,7 @@ kernel void be_m5_qmm_nax_64x64(
                             [enc setBuffer:b_act offset:0 atIndex:10];
                             [enc setBytes:&fgp length:sizeof(fgp) atIndex:11];
                             [enc dispatchThreadgroups:MTLSizeMake((ly.gate.N + 63u) / 64u, (M + 127u) / 128u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            conc_barrier(enc);
                             inv_i8(b_act);
                             ac.set_i8(b_act, 0, M, ly.down.K, 2u, b_nax_act_i8, b_nax_act_sb);
                             used_fgu_nax = true;
@@ -20981,6 +24506,7 @@ kernel void be_m5_qmm_nax_64x64(
                                 [enc setBuffer:b_x_row_sc offset:0 atIndex:2];
                                 [enc setBytes:&qp length:sizeof(qp) atIndex:3];
                                 [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                conc_barrier(enc);
                                 ac.set_i8(b_norm, 0, M, ly.gate.K, fgu_tag, b_nax_xi8, b_x_row_sc);
                             }
                             id<MTLBuffer> xi8_in = ac.i8_data ? ac.i8_data : b_nax_xi8;
@@ -20997,22 +24523,27 @@ kernel void be_m5_qmm_nax_64x64(
                                 if (use_split_64x128) {
                                     /* 119 TOPS single-ct 64x128_sg4 gate -> SLC b_gate float tile -> 119 TOPS up + SiLU*u -> b_act! */
                                     enc_deq_row_i8(enc, ly.gate, n0, nc, b_nax_w, 0, b_w_row_sc);
+                                    conc_barrier(enc);
                                     [enc setComputePipelineState:nax_eng.p_nax_i8_fullk_gate_bf16];
                                     [enc setBuffer:xi8_in offset:0 atIndex:0]; [enc setBuffer:xsc_in offset:0 atIndex:1];
                                     [enc setBuffer:b_nax_w offset:0 atIndex:2]; [enc setBuffer:b_w_row_sc offset:0 atIndex:3];
                                     [enc setBuffer:b_gate offset:0 atIndex:4]; [enc setBytes:&cp length:sizeof(cp) atIndex:5];
                                     [enc dispatchThreadgroups:MTLSizeMake((nc + 127u) / 128u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                    conc_barrier(enc);
 
                                     enc_deq_row_i8(enc, ly.up, n0, nc, b_nax_w, 0, b_wu_row_sc);
+                                    conc_barrier(enc);
                                     [enc setComputePipelineState:nax_eng.p_nax_i8_fullk_up_act];
                                     [enc setBuffer:xi8_in offset:0 atIndex:0]; [enc setBuffer:xsc_in offset:0 atIndex:1];
                                     [enc setBuffer:b_nax_w offset:0 atIndex:2]; [enc setBuffer:b_wu_row_sc offset:0 atIndex:3];
                                     [enc setBuffer:b_gate offset:0 atIndex:4]; [enc setBuffer:b_act offset:0 atIndex:5];
                                     [enc setBytes:&cp length:sizeof(cp) atIndex:6];
                                     [enc dispatchThreadgroups:MTLSizeMake((nc + 127u) / 128u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                    conc_barrier(enc);
                                 } else {
                                     enc_deq_row_i8(enc, ly.gate, n0, nc, b_nax_w, 0, b_w_row_sc);
                                     enc_deq_row_i8(enc, ly.up,   n0, nc, b_nax_w, wu_off, b_wu_row_sc);
+                                    conc_barrier(enc);
 
                                     [enc setComputePipelineState:nax_eng.p_nax_i8_fullk_fgu_coop];
                                     [enc setBuffer:xi8_in offset:0 atIndex:0]; [enc setBuffer:xsc_in offset:0 atIndex:1];
@@ -21020,6 +24551,7 @@ kernel void be_m5_qmm_nax_64x64(
                                     [enc setBuffer:b_nax_w offset:wu_off atIndex:4]; [enc setBuffer:b_wu_row_sc offset:0 atIndex:5];
                                     [enc setBuffer:b_act offset:0 atIndex:6]; [enc setBytes:&cp length:sizeof(cp) atIndex:7];
                                     [enc dispatchThreadgroups:MTLSizeMake((nc + 127u) / 128u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                    conc_barrier(enc);
                                 }
                             }
                             const bool do_k256_dn = k256_dn_gf ||
@@ -21037,10 +24569,12 @@ kernel void be_m5_qmm_nax_64x64(
                                 [enc setBuffer:b_x_row_sc offset:0 atIndex:2];
                                 [enc setBytes:&qp length:sizeof(qp) atIndex:3];
                                 [enc dispatchThreadgroups:MTLSizeMake(((ly.down.K >> 8u) + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                conc_barrier(enc);
                                 const uint32_t dn_tile = 2048u;
                                 for (uint32_t n0 = 0u; n0 < ly.down.N; n0 += dn_tile) {
                                     uint32_t nc = std::min(dn_tile, ly.down.N - n0);
                                     enc_deq_row_i8(enc, ly.down, n0, nc, b_nax_w, 0, b_w_row_sc);
+                                    conc_barrier(enc);
 
                                     struct { uint32_t M, nc, N, n0, K, hb, ak; } dcp = { M, nc, ly.down.N, n0, ly.down.K, ly.down.bias ? 1u : 0u, 0u };
                                     [enc setComputePipelineState:nax_eng.p_nax_i8_k256_coop];
@@ -21049,6 +24583,7 @@ kernel void be_m5_qmm_nax_64x64(
                                     [enc setBuffer:(ly.down.bias ? ly.down.bias : b_dummy) offset:0 atIndex:4];
                                     [enc setBuffer:b_down offset:0 atIndex:5]; [enc setBytes:&dcp length:sizeof(dcp) atIndex:6];
                                     [enc dispatchThreadgroups:MTLSizeMake((nc + 127u) / 128u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                    conc_barrier(enc);
                                 }
                                 inv_i8(b_act); inv_i8(b_down);
                                 used_fgu_nax = true;
@@ -21062,11 +24597,13 @@ kernel void be_m5_qmm_nax_64x64(
                                 [enc setBuffer:b_x_row_sc offset:0 atIndex:2];
                                 [enc setBytes:&qp length:sizeof(qp) atIndex:3];
                                 [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                conc_barrier(enc);
                                 const uint32_t dn_tile = 2048u;
                                 const bool use_64x128 = (nax_eng.p_nax_i8_fullk_coop_2x != nil);
                                 for (uint32_t n0 = 0u; n0 < ly.down.N; n0 += dn_tile) {
                                     uint32_t nc = std::min(dn_tile, ly.down.N - n0);
                                     enc_deq_row_i8(enc, ly.down, n0, nc, b_nax_w, 0, b_w_row_sc);
+                                    conc_barrier(enc);
 
                                     struct { uint32_t M, nc, N, n0, K, hb, ak; } dcp = { M, nc, ly.down.N, n0, ly.down.K, ly.down.bias ? 1u : 0u, 0u };
                                     [enc setComputePipelineState:(use_64x128 ? nax_eng.p_nax_i8_fullk_coop_2x : nax_eng.p_nax_i8_fullk_coop)];
@@ -21079,6 +24616,7 @@ kernel void be_m5_qmm_nax_64x64(
                                     } else {
                                         [enc dispatchThreadgroups:MTLSizeMake((nc + 63u) / 64u, (M + 127u) / 128u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                                     }
+                                    conc_barrier(enc);
                                 }
                                 inv_i8(b_act); inv_i8(b_down);
                                 used_fgu_nax = true;
@@ -21100,12 +24638,14 @@ kernel void be_m5_qmm_nax_64x64(
                                     [enc setBuffer:b_nax_w offset:0 atIndex:3];
                                     [enc setBytes:&ddp length:sizeof(ddp) atIndex:4];
                                     [enc dispatchThreads:MTLSizeMake(tot16, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                    conc_barrier(enc);
 
                                     struct { uint32_t M, nc, N, n0, K; } dcp = { M, nc, ly.down.N, n0, ly.down.K };
                                     [enc setComputePipelineState:p_nax_coop];
                                     [enc setBuffer:b_act offset:0 atIndex:0]; [enc setBuffer:b_nax_w offset:0 atIndex:1];
                                     [enc setBuffer:b_down offset:0 atIndex:2]; [enc setBytes:&dcp length:sizeof(dcp) atIndex:3];
                                     [enc dispatchThreadgroups:MTLSizeMake((nc + 63u) / 64u, (M + 127u) / 128u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                    conc_barrier(enc);
                                 }
                                 inv_i8(b_act); inv_i8(b_down);
                                 used_fgu_nax = true;
@@ -21118,6 +24658,7 @@ kernel void be_m5_qmm_nax_64x64(
                                 [enc setBuffer:b_nax_xsb offset:0 atIndex:2];
                                 [enc setBytes:&sqp length:sizeof(sqp) atIndex:3];
                                 [enc dispatchThreadgroups:MTLSizeMake(((ly.down.K / 64u) + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                conc_barrier(enc);
                                 inv_i8(b_act); inv_i8(b_nax_xi8);
                                 ac.set_i8(b_act, 0, M, ly.down.K, 2u, b_nax_xi8, b_nax_xsb);
                                 used_fgu_nax = true;
@@ -21131,6 +24672,7 @@ kernel void be_m5_qmm_nax_64x64(
                                 [enc setBuffer:b_nax_xsb offset:0 atIndex:2];
                                 [enc setBytes:&qp length:sizeof(qp) atIndex:3];
                                 [enc dispatchThreadgroups:MTLSizeMake(((ly.gate.K / 64u) + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                conc_barrier(enc);
                                 ac.set_i8(b_norm, 0, M, ly.gate.K, 2u, b_nax_xi8, b_nax_xsb);
                             }
                             id<MTLBuffer> xi8_in = ac.i8_data ? ac.i8_data : b_nax_xi8;
@@ -21143,6 +24685,7 @@ kernel void be_m5_qmm_nax_64x64(
                             [enc setBuffer:b_act offset:0 atIndex:8];
                             [enc setBytes:&fgp length:sizeof(fgp) atIndex:9];
                             [enc dispatchThreadgroups:MTLSizeMake((ly.gate.N + 31u) / 32u, (M + 127u) / 128u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            conc_barrier(enc);
 
                             const bool use_bf16_down = false;
                             if (use_bf16_down) {
@@ -21428,14 +24971,77 @@ kernel void be_m5_qmm_nax_64x64(
                     }
                 }
             }
-            if (!gpu_ple_hash) {
-                auto t_ple0 = std::chrono::steady_clock::now();
-                for (uint32_t li = 0u; li < L; ++li) if (layers[li].ple.active) gather_ple_rows(li, layers[li].ple, toks, M, tree_meta, batch_meta, single_slot);
-                if (cur_prof) cur_prof->ple_ssd_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ple0).count();
-            }
             if (!id_in_buf) memcpy([b_ids contents], toks, M * 4);
             id<MTLBuffer> use_id_in = id_in_buf ? id_in_buf : b_ids;
             NSUInteger use_id_in_off = id_in_buf ? id_in_off : 0;
+            /* Wave 20D: Zero pre-CB serial PLE stall!
+             *   - VRAM layers: GPU-direct 1-dispatch hash+gather for ALL M=1..2048 (only upload tiny tree/batch meta)
+             *   - SSD/Tier layers: kick background chained async prefetch BEFORE Embed+L0! */
+            PleStepCtx ple_ctx{};
+            ple_ctx.id_buf = use_id_in;
+            ple_ctx.id_off = use_id_in_off;
+            if (!gpu_ple_hash) {
+                bool has_any_vram_ple = false;
+                uint32_t first_ple_li = UINT32_MAX;
+                for (uint32_t li = 0u; li < L; ++li) {
+                    if (layers[li].ple.active) {
+                        if (first_ple_li == UINT32_MAX) first_ple_li = li;
+                        if (layers[li].ple.vram_all_ready) has_any_vram_ple = true;
+                    }
+                }
+                if (has_any_vram_ple) {
+                    if (tree_meta != nullptr && tree_meta->is_tree != 0u && b_vram_tree_parent != nil) {
+                        memcpy([b_vram_tree_parent contents], tree_meta->parent, (size_t)M * 4u);
+                    }
+                    if (batch_meta != nullptr && batch_meta->is_batch != 0u && b_vram_slot_ids != nil && b_vram_slot_hist4 != nil && first_ple_li != UINT32_MAX) {
+                        memcpy([b_vram_slot_ids contents], batch_meta->slot_id, (size_t)M * 4u);
+                        int32_t* sh4 = (int32_t*)[b_vram_slot_hist4 contents];
+                        const auto& fpl = layers[first_ple_li].ple;
+                        for (uint32_t sl = 0u; sl < max_batch; ++sl) {
+                            if (fpl.is_hy41_engram) {
+                                const BeEngramTail& tl = (sl < fpl.slot_tails.size()) ? fpl.slot_tails[sl] : fpl.tail;
+                                sh4[(size_t)sl * 4u + 0u] = fpl.eos_id;
+                                sh4[(size_t)sl * 4u + 1u] = (int32_t)tl.prev[0];
+                                sh4[(size_t)sl * 4u + 2u] = (int32_t)tl.prev[1];
+                                sh4[(size_t)sl * 4u + 3u] = (int32_t)start_pos;
+                            } else {
+                                sh4[(size_t)sl * 4u + 0u] = fpl.eos_id;
+                                sh4[(size_t)sl * 4u + 1u] = (sl < fpl.slot_h2.size()) ? fpl.slot_h2[sl] : fpl.hist_prev2;
+                                sh4[(size_t)sl * 4u + 2u] = (sl < fpl.slot_h1.size()) ? fpl.slot_h1[sl] : fpl.hist_prev1;
+                                sh4[(size_t)sl * 4u + 3u] = (int32_t)start_pos;
+                            }
+                        }
+                    }
+                }
+                if (!ssd_ple_layers.empty()) {
+                    ple_ctx.chunk_id = ++ple_chunk_seq;
+                    for (uint32_t slid : ssd_ple_layers) {
+                        ple_hash_layer_rows(slid, layers[slid].ple, toks, M, start_pos, tree_meta, batch_meta, single_slot,
+                                            ple_ctx.ssd_rows_by_layer[slid]);
+                    }
+                    if (ple_async_active) {
+                        ple_async_prefetcher.begin_forward(ple_ctx.chunk_id, [&](uint32_t lid, uint32_t cid) {
+                            BeEngramAsyncPrefetcher::StagedLayerJob job{};
+                            job.layer_id = lid; job.chunk_id = cid;
+                            const auto& pl = layers[lid].ple;
+                            bool is_aff = (!pl.shards.empty() && pl.shards[0].w.dtype == "U32" && pl.shards[0].s.len > 0 && pl.shards[0].b.len > 0);
+                            job.num_components = is_aff ? 3u : 1u;
+                            job.shard_idx[0] = 0u; job.shard_idx[1] = 1u; job.shard_idx[2] = 2u;
+                            job.compact_gpu_stage = true;
+                            job.row_indices = ple_ctx.ssd_rows_by_layer[lid];
+                            return job;
+                        });
+                    } else if (ple_uma_ring.slot_buffer(0) != nil) {
+                        uint32_t first_ssd = ssd_ple_layers[0];
+                        uint32_t cid = ple_ctx.chunk_id;
+                        std::vector<uint64_t> rows0 = ple_ctx.ssd_rows_by_layer[first_ssd];
+                        ple_ctx.ms_inflight_layer = first_ssd;
+                        ple_ctx.ms_fut = std::async(std::launch::async, [&, first_ssd, cid, rows = std::move(rows0)]() {
+                            return ple_stage_multishard_uma(first_ssd, cid, rows);
+                        });
+                    }
+                }
+            }
             g_use_conc = allow_conc && (M <= 16u || (tree_meta != nullptr && tree_meta->is_tree != 0u && M <= 32u));
             id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
             if (pre_blits && !pre_blits->empty()) {
@@ -21672,7 +25278,12 @@ kernel void be_m5_qmm_nax_64x64(
                     enc_one_layer(enc, cb, layers[li], li, L, M, start_pos, kv_d_off, kv_s_off,
                                   pending_hc_y, pending_res_down, pending_post_ff, gpu_ple_hash, capture_df2, save_replay,
                                   set_pc, cnt_disp, prof_cbs, cur_pc, tree_meta, batch_meta, single_slot, loop_idx * L,
-                                  false, lro);
+                                  false, lro, &ple_ctx);
+                }
+                if (!gpu_ple_hash && loop_idx == 0u) {
+                    for (uint32_t li = 0u; li < L; ++li) {
+                        if (layers[li].ple.active) ple_advance_layer_history(layers[li].ple, toks, M, tree_meta, batch_meta, single_slot);
+                    }
                 }
                 if (num_loops > 1u && !skip_loop_final_norm) {
                     set_pc(PC_NORM_HC);
@@ -23656,11 +27267,15 @@ kernel void be_m5_qmm_nax_64x64(
                 if (ly.m2_sst)   memset([ly.m2_sst contents],   0, [ly.m2_sst length]);
                 if (ly.loop_cd_snap) memset([ly.loop_cd_snap contents], 0, [ly.loop_cd_snap length]);
                 if (ly.loopcd_state) memset([ly.loopcd_state contents], 0, [ly.loopcd_state length]);
-                if (ly.ple.conv_st) {
-                    memset([ly.ple.conv_st contents], 0, [ly.ple.conv_st length]);
+                if (ly.ple.active || ly.ple.conv_st) {
+                    if (ly.ple.conv_st) memset([ly.ple.conv_st contents], 0, [ly.ple.conv_st length]);
                     ly.ple.hist_prev2 = ly.ple.eos_id; ly.ple.hist_prev1 = ly.ple.eos_id;
                     std::fill(ly.ple.slot_h1.begin(), ly.ple.slot_h1.end(), ly.ple.eos_id);
                     std::fill(ly.ple.slot_h2.begin(), ly.ple.slot_h2.end(), ly.ple.eos_id);
+                    if (ly.ple.is_hy41_engram) {
+                        ly.ple.tail = hy41_engram_hasher.initial_tail();
+                        std::fill(ly.ple.slot_tails.begin(), ly.ple.slot_tails.end(), ly.ple.tail);
+                    }
                 }
                 if (zero_kv) {
                     if (ly.mla_lat_cache) memset([ly.mla_lat_cache contents], 0, [ly.mla_lat_cache length]);
@@ -23726,12 +27341,19 @@ kernel void be_m5_qmm_nax_64x64(
                 zero_slot_slice(ly.kda_sst);
                 zero_slot_slice(ly.m2_cst);
                 zero_slot_slice(ly.m2_sst);
-                if (ly.ple.conv_st) {
-                    const size_t per = ly.ple.conv_st_slot_bytes ? ly.ple.conv_st_slot_bytes : ([ly.ple.conv_st length] / mb_div);
-                    if (per > 0u) memset((uint8_t*)[ly.ple.conv_st contents] + (size_t)sl * per, 0, per);
+                if (ly.ple.active || ly.ple.conv_st) {
+                    if (ly.ple.conv_st) {
+                        const size_t per = ly.ple.conv_st_slot_bytes ? ly.ple.conv_st_slot_bytes : ([ly.ple.conv_st length] / mb_div);
+                        if (per > 0u) memset((uint8_t*)[ly.ple.conv_st contents] + (size_t)sl * per, 0, per);
+                    }
                     if (sl < ly.ple.slot_h1.size()) ly.ple.slot_h1[sl] = ly.ple.eos_id;
                     if (sl < ly.ple.slot_h2.size()) ly.ple.slot_h2[sl] = ly.ple.eos_id;
                     if (sl == 0u) { ly.ple.hist_prev2 = ly.ple.eos_id; ly.ple.hist_prev1 = ly.ple.eos_id; }
+                    if (ly.ple.is_hy41_engram) {
+                        BeEngramTail t0 = hy41_engram_hasher.initial_tail();
+                        if (sl < ly.ple.slot_tails.size()) ly.ple.slot_tails[sl] = t0;
+                        if (sl == 0u) ly.ple.tail = t0;
+                    }
                 }
                 if (zero_kv) {
                     for (uint32_t loop_idx = 0u; loop_idx < num_loops; ++loop_idx) {
@@ -24258,6 +27880,17 @@ kernel void be_m5_qmm_nax_64x64(
                             v2_staged_df_pfx.reset();
                         }
                     } else if (cur_op == BE_V2_OP_LOAD_PFX) {
+                        const bool slot0_busy_other = (max_batch > 1u) &&
+                            (v2_sessions.size() > 1u || (v2_slot_owner[0] != 0ULL && v2_slot_owner[0] != v2_bridge->session_id));
+                        if (slot0_busy_other) {
+                            double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                            v2_bridge->out_restored_tokens = 0u;
+                            memset(&v2_bridge->out_stats, 0, sizeof(v2_bridge->out_stats));
+                            v2_bridge->out_stats.status_code = BE_OK;
+                            v2_bridge->out_stats.ttft_or_step_us = us;
+                            v2_bridge->out_stats.phys_footprint_bytes = be_metal_phys_footprint_u64();
+                            v2_bridge->out_stats.kv_bytes_resident = kv_bytes;
+                        } else {
                         v2_flush_slot0_lcp_checkpoint();
                         if (max_batch > 1u) reset_slot_state(0u, true);
                         else reset_model_state(true);
@@ -24362,6 +27995,7 @@ kernel void be_m5_qmm_nax_64x64(
                         v2_bridge->out_stats.kv_bytes_resident = kv_bytes;
                         v2_bridge->out_stats.ssd_read_bytes = (uint64_t)read_bytes;
                         v2_bridge->out_stats.total_tokens_in_ctx = v2_sess_pos;
+                        } /* end !slot0_busy_other */
                     } else if (cur_op == BE_V2_OP_PREFILL) {
                         if (!v2_bridge->prompt_ids || v2_bridge->prompt_len == 0u) {
                             rc = BE_ERR_INVALID_ARG;
@@ -24430,7 +28064,7 @@ kernel void be_m5_qmm_nax_64x64(
                                     rc = BE_ERR_INVALID_ARG;
                                 } else {
                                     uint32_t vram_lcp = 0u;
-                                    if (sid == v2_active_sess && v2_sess_pos > 0u && v2_sess_tokens.size() == (size_t)v2_sess_pos) {
+                                    if ((sid == v2_active_sess || (max_batch > 1u && v2_slot_owner[0] == sid)) && v2_sess_pos > 0u && v2_sess_tokens.size() == (size_t)v2_sess_pos) {
                                         uint32_t lim = std::min<uint32_t>(v2_sess_pos, plen - 1u);
                                         while (vram_lcp < lim && v2_sess_tokens[vram_lcp] == pids[vram_lcp]) ++vram_lcp;
                                     }
@@ -25097,6 +28731,7 @@ kernel void be_m5_qmm_nax_64x64(
         struct RecSnap {
             std::vector<id<MTLBuffer>> gdn_c, gdn_s, sc, ple_c, kda_q, kda_k, kda_v, kda_s, m2_c, m2_s, lcd_sn, lcd_st;
             std::vector<int32_t> p1, p2;
+            std::vector<BeEngramTail> tails;
         } snap;
         /* PR #59 Metal Port: Guard recurrent rollback state allocations before speculating; cleanly fall back to AR on OOM! */
         const bool orig_spec_on = spec_on;
@@ -25108,6 +28743,7 @@ kernel void be_m5_qmm_nax_64x64(
             snap.m2_c.resize(L, nil);  snap.m2_s.resize(L, nil);
             snap.lcd_sn.resize(L, nil); snap.lcd_st.resize(L, nil);
             snap.p1.resize(L, 0); snap.p2.resize(L, 0);
+            snap.tails.resize(L);
             auto alloc_rb = [&](id<MTLBuffer> src, __strong id<MTLBuffer>& dst) {
                 if (!src || !rec_spec_ok) return;
                 if (test_rb_oom) { rec_spec_ok = false; return; }
@@ -25154,16 +28790,18 @@ kernel void be_m5_qmm_nax_64x64(
             }
         }
         auto save_rec_host_meta = [&]() {
-            if (!has_recurrent || snap.ple_c.empty()) return;
+            if (!has_recurrent || snap.p1.empty()) return;
             for (uint32_t li = 0; li < L; ++li) {
-                if (layers[li].ple.conv_st && snap.ple_c[li]) {
+                if (layers[li].ple.active) {
                     snap.p1[li] = layers[li].ple.hist_prev1; snap.p2[li] = layers[li].ple.hist_prev2;
+                    if (layers[li].ple.is_hy41_engram && li < snap.tails.size()) snap.tails[li] = layers[li].ple.tail;
                 }
             }
         };
         auto save_rec = [&]() {
-            if (!has_recurrent || rec_save_blits.empty()) return;
+            if (!has_recurrent) return;
             save_rec_host_meta();
+            if (rec_save_blits.empty()) return;
             id<MTLCommandBuffer> bcb = [queue commandBufferWithUnretainedReferences];
             id<MTLBlitCommandEncoder> bl = [bcb blitCommandEncoder];
             for (const auto& bp : rec_save_blits) {
@@ -25172,7 +28810,18 @@ kernel void be_m5_qmm_nax_64x64(
             [bl endEncoding]; [bcb commit]; [bcb waitUntilCompleted];
         };
         auto restore_rec = [&]() {
-            if (!has_recurrent || rec_save_blits.empty()) return;
+            if (!has_recurrent) return;
+            for (uint32_t li = 0; li < L; ++li) {
+                if (layers[li].ple.active) {
+                    layers[li].ple.hist_prev1 = snap.p1[li]; layers[li].ple.hist_prev2 = snap.p2[li];
+                    if (!layers[li].ple.slot_h1.empty()) { layers[li].ple.slot_h1[0] = snap.p1[li]; layers[li].ple.slot_h2[0] = snap.p2[li]; }
+                    if (layers[li].ple.is_hy41_engram && li < snap.tails.size()) {
+                        layers[li].ple.tail = snap.tails[li];
+                        if (!layers[li].ple.slot_tails.empty()) layers[li].ple.slot_tails[0] = snap.tails[li];
+                    }
+                }
+            }
+            if (rec_save_blits.empty()) return;
             id<MTLCommandBuffer> bcb = [queue commandBufferWithUnretainedReferences];
             id<MTLBlitCommandEncoder> bl = [bcb blitCommandEncoder];
             for (uint32_t li = 0; li < L; ++li) {
@@ -25189,8 +28838,6 @@ kernel void be_m5_qmm_nax_64x64(
                 if (layers[li].loopcd_state && snap.lcd_st[li]) [bl copyFromBuffer:snap.lcd_st[li] sourceOffset:0 toBuffer:layers[li].loopcd_state destinationOffset:0 size:[layers[li].loopcd_state length]];
                 if (layers[li].ple.conv_st && snap.ple_c[li]) {
                     [bl copyFromBuffer:snap.ple_c[li] sourceOffset:0 toBuffer:layers[li].ple.conv_st destinationOffset:0 size:[layers[li].ple.conv_st length]];
-                    layers[li].ple.hist_prev1 = snap.p1[li]; layers[li].ple.hist_prev2 = snap.p2[li];
-                    if (!layers[li].ple.slot_h1.empty()) { layers[li].ple.slot_h1[0] = snap.p1[li]; layers[li].ple.slot_h2[0] = snap.p2[li]; }
                 }
             }
             [bl endEncoding]; [bcb commit]; [bcb waitUntilCompleted];
@@ -25201,7 +28848,7 @@ kernel void be_m5_qmm_nax_64x64(
             if (ly.kind == 2 || ly.kind == 5) can_fast_rec_replay = false;
             if (ly.kind == 4 && (!fr_eng.p_kda_conv || !fr_eng.p_kda_recur || !ly.kda_r_q || !ly.kda_r_k || !ly.kda_r_v || !ly.kda_r_f || !ly.kda_r_b)) can_fast_rec_replay = false;
             if (ly.kind == 1 && (ly.gdn_dk != 128u || ly.gdn_dv != 128u || ly.gdn_ck > 8u || ly.gdn_r_qkv == nil)) can_fast_rec_replay = false;
-            if (ly.ple.active && (ly.ple_r_ub == nil || nax_eng.p_ple_up_st == nil || (ly.ple.conv_k - 1u) * ly.ple.ngram_size > 16u)) can_fast_rec_replay = false;
+            if (ly.ple.active && !ly.ple.is_hy41_engram && (ly.ple_r_ub == nil || nax_eng.p_ple_up_st == nil || (ly.ple.conv_k - 1u) * ly.ple.ngram_size > 16u)) can_fast_rec_replay = false;
         }
         /* Wave 8A + 12C: Concurrent All-Layer-Parallel Zero-Re-Forward Recurrent Replay (GDN + KDA stateOnly + PLE!) */
         auto replay_rec_fast_blit = [&](id<MTLCommandBuffer> rcb) {
@@ -25224,15 +28871,25 @@ kernel void be_m5_qmm_nax_64x64(
             for (uint32_t li = 0; li < L; ++li) {
                 auto& ly = layers[li];
                 if (ly.ple.active) {
-                    struct { uint32_t M, H, hc, ck, dil; float eps; uint32_t uo; } plp = {
-                        n_commit, H, hc_count, ly.ple.conv_k, ly.ple.ngram_size, eps, unit_off
-                    };
-                    [renc setComputePipelineState:nax_eng.p_ple_up_st];
-                    [renc setBuffer:ly.ple_r_ub offset:0 atIndex:0];
-                    [renc setBuffer:ly.ple.conv_st offset:0 atIndex:1];
-                    [renc setBytes:&plp length:sizeof(plp) atIndex:2];
-                    [renc setBytes:&rtm length:sizeof(rtm) atIndex:3];
-                    [renc dispatchThreads:MTLSizeMake(hc_count * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    if (!ly.ple.is_hy41_engram && ly.ple.conv_st != nil) {
+                        struct { uint32_t M, H, hc, ck, dil; float eps; uint32_t uo; } plp = {
+                            n_commit, H, hc_count, ly.ple.conv_k, ly.ple.ngram_size, eps, unit_off
+                        };
+                        [renc setComputePipelineState:nax_eng.p_ple_up_st];
+                        [renc setBuffer:ly.ple_r_ub offset:0 atIndex:0];
+                        [renc setBuffer:ly.ple.conv_st offset:0 atIndex:1];
+                        [renc setBytes:&plp length:sizeof(plp) atIndex:2];
+                        [renc setBytes:&rtm length:sizeof(rtm) atIndex:3];
+                        [renc dispatchThreads:MTLSizeMake(hc_count * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    if (ly.ple.is_hy41_engram) {
+                        BeEngramTail cur = (li < snap.tails.size()) ? snap.tails[li] : hy41_engram_hasher.initial_tail();
+                        for (uint32_t ci = 0u; ci < n_commit; ++ci) {
+                            cur = cur.advance((int64_t)hy41_engram_hasher.compress(batch_toks[ci]));
+                        }
+                        ly.ple.tail = cur;
+                        if (!ly.ple.slot_tails.empty()) ly.ple.slot_tails[0] = cur;
+                    }
                     if (n_commit >= 2u) {
                         ly.ple.hist_prev2 = batch_toks[n_commit - 2u];
                         ly.ple.hist_prev1 = batch_toks[n_commit - 1u];
@@ -25873,7 +29530,7 @@ kernel void be_m5_qmm_nax_64x64(
                              (prompt.size() + gen_n + 4u) <= (size_t)(max_seq + 32u));
         if (can_async_m1) {
             for (const auto& ly : layers) {
-                if (ly.ple.active && (!ly.ple.vram_all_ready || ly.ple.b_mults == nil || nax_eng.p_ple_vram_hash_m1 == nil)) {
+                if (ly.ple.active && (!ly.ple.vram_all_ready || ly.ple.b_mults == nil || !ple_eng.ready)) {
                     can_async_m1 = false;
                     break;
                 }
@@ -25918,6 +29575,13 @@ kernel void be_m5_qmm_nax_64x64(
                         if (!ly.ple.slot_h1.empty()) {
                             ly.ple.slot_h2[0] = ly.ple.hist_prev2;
                             ly.ple.slot_h1[0] = ly.ple.hist_prev1;
+                        }
+                        if (ly.ple.is_hy41_engram) {
+                            BeEngramTail tl = hy41_engram_hasher.initial_tail();
+                            if (full_hist.size() >= 3u) tl = tl.advance((int64_t)hy41_engram_hasher.compress(full_hist[full_hist.size() - 3u]));
+                            tl = tl.advance((int64_t)hy41_engram_hasher.compress(last_p1));
+                            ly.ple.tail = tl;
+                            if (!ly.ple.slot_tails.empty()) ly.ple.slot_tails[0] = tl;
                         }
                     }
                 }
@@ -26600,11 +30264,14 @@ kernel void be_m5_qmm_nax_64x64(
             for (const auto& ly : layers) if (ly.ple.active) { any_ple_act = true; break; }
             if (any_ple_act) {
                 BeFastEngramStats fs = fast_ple_reader.stats();
-                printf("METAL_ENGRAM mode=%s rows=%llu warm_mmap=%llu read_ms=%.2f phys_mb=%.1f read_amp=%.3f hot_hits=%llu\n",
-                       engram_vram ? "vram" : "ssd",
+                const char* em_str = engram_vram ? "vram" : ((engram_ram_gb > 0.0 || engram_mode == "ram" || engram_mode == "tier") ? "tier" : "ssd");
+                printf("METAL_ENGRAM mode=%s rows=%llu warm_mmap=%llu read_ms=%.2f phys_mb=%.1f ram_mb=%.1f read_amp=%.3f hot_hits=%llu zero_wait=%llu\n",
+                       em_str,
                        (unsigned long long)fast_ple_rows_fetched,
                        (unsigned long long)(fs.warm_mmap_inline_batches + fs.warm_mmap_parallel_batches),
-                       fast_ple_read_ms, pm, fs.read_amp(), (unsigned long long)fs.hot_cache_hits);
+                       fast_ple_read_ms, pm, fs.ram_cache_mb, fs.read_amp(),
+                       (unsigned long long)fs.hot_cache_hits,
+                       (unsigned long long)(ple_async_active ? ple_async_prefetcher.zero_wait_hits() : 0ULL));
             }
             if (use_ram_cache || has_scache) {
                 printf("METAL_PREFIX_CACHE mode=%s ram_mb=%.1f ram_budget_mb=%u ram_hits=%llu ram_evict=%llu ssd_hits=%llu ssd_evict=%llu\n",
