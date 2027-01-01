@@ -16492,6 +16492,7 @@ kernel void be_m5_nax_bf16_coop(
             }
             uint32_t g_sc_k = gu64[arch + ".shortconv.l_cache"] ? (uint32_t)gu64[arch + ".shortconv.l_cache"] : 3u;
             swa_win = (uint32_t)gu64[arch + ".attention.sliding_window"];
+            const bool rope_dim_given = gu64.count(arch + ".rope.dimension_count") > 0; /* reading it with [] adds a 0 */
             rope_dim = gu64[arch + ".rope.dimension_count"] ? (uint32_t)gu64[arch + ".rope.dimension_count"] : HD;
             gph = HD >> 5u;
             eps = gf64.count(arch + ".attention.layer_norm_rms_epsilon") ? (float)gf64[arch + ".attention.layer_norm_rms_epsilon"] : 1e-5f;
@@ -16746,7 +16747,7 @@ kernel void be_m5_nax_bf16_coop(
              * NoPE architectures (granitehybrid with rope.scaling.finetuned=false, rope_dim=0, nemotron_h) skip BOTH! */
             const bool gguf_nope =
                 (arch == "granitehybrid" && gu64.count(arch + ".rope.scaling.finetuned") && gu64[arch + ".rope.scaling.finetuned"] == 0ULL) ||
-                (gu64.count(arch + ".rope.dimension_count") && gu64[arch + ".rope.dimension_count"] == 0ULL) ||
+                (rope_dim_given && gu64[arch + ".rope.dimension_count"] == 0ULL) ||
                 arch == "nemotron_h" || arch == "nemotron_h_moe";
             if (gguf_nope) { theta = 0.0f; gguf_rope_inv = nil; }
             auto is_arch = [&](std::initializer_list<const char*> names) {
