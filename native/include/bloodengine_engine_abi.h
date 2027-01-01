@@ -538,8 +538,14 @@ int32_t be_engine_v2_decode_batch_sampled_v2(
  */
 uint32_t be_engine_v2_batch_slots(be_engine_v2_t *engine);
 
+/*
+ * Tokens (prompt + reply) one chat may hold. With max_context = 0, or when memory is short, the engine picks it itself.
+ */
+uint32_t be_engine_v2_context_tokens(be_engine_v2_t *engine);
+
 /* Dynamic-dispatch bridge wrappers exported by metal_bridge.m / metal_stub.c */
 uint32_t be_metal_v2_batch_slots(uint64_t handle);
+uint32_t be_metal_v2_context_tokens(uint64_t handle);
 
 int32_t be_metal_v2_eval_logits(
     uint64_t handle,

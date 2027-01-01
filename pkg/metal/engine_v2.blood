@@ -409,6 +409,7 @@ pub extern service MetalV2Sys {
         mut out_stats: BeSessionStepOutV2,
     ) -> i32 = "be_metal_v2_decode_batch_sampled_v2"
     fn v2_batch_slots(handle: u64) -> u32 = "be_metal_v2_batch_slots"
+    fn v2_context_tokens(handle: u64) -> u32 = "be_metal_v2_context_tokens"
 }
 
 /// Acquire a REAL macOS `NSProcessInfo` (`NSActivityUserInitiated | NSActivityLatencyCritical`)
@@ -711,6 +712,11 @@ pub fn MetalEngineV2Handle.eval_logits(
 /// How many chats the loaded engine keeps apart at once, `0` when the library doesn't say.
 pub fn MetalEngineV2Handle.batch_slots(h: MetalEngineV2Handle) -> u32 needs { MetalV2Sys } {
     if h.raw == 0u64 { 0u32 } else { MetalV2Sys.v2_batch_slots(h.raw) }
+}
+
+/// Tokens (prompt + reply) one chat may hold in the loaded engine, `0` when the library doesn't say.
+pub fn MetalEngineV2Handle.context_tokens(h: MetalEngineV2Handle) -> u32 needs { MetalV2Sys } {
+    if h.raw == 0u64 { 0u32 } else { MetalV2Sys.v2_context_tokens(h.raw) }
 }
 
 /// Run a single-crossing multi-slot batched decode step across the optional C ABI v2 extension

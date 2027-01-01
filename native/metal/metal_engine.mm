@@ -8388,6 +8388,7 @@ struct BeV2ServiceBridge {
     int32_t init_rc = 0;
     std::atomic<uint32_t> reported_batch_slots{1u};
     std::atomic<bool> supports_cert_sampler_ops{false};
+    uint32_t context_tokens = 0u; /* what one chat can really hold, set before `ready` */
 
     BeV2Op op = BE_V2_OP_NONE;
     bool req_pending = false;
@@ -10204,7 +10205,7 @@ static int be_metal_run_deepseek_v41(
 
     /* 7. V2 Service Bridge Mode */
     if (v2_bridge != nullptr) {
-        { std::lock_guard<std::mutex> lk(v2_bridge->mu); v2_bridge->ready = true; v2_bridge->init_rc = BE_OK; }
+        { std::lock_guard<std::mutex> lk(v2_bridge->mu); v2_bridge->context_tokens = max_seq; v2_bridge->ready = true; v2_bridge->init_rc = BE_OK; }
         v2_bridge->cv_ready.notify_all();
         uint32_t cur_pos = 0u;
         int32_t last_pf_tok = -1;
@@ -12254,7 +12255,7 @@ static int be_metal_run_nemochonk(
 
     /* V2 Service Bridge Mode */
     if (v2_bridge != nullptr) {
-        { std::lock_guard<std::mutex> lk(v2_bridge->mu); v2_bridge->ready = true; v2_bridge->init_rc = BE_OK; }
+        { std::lock_guard<std::mutex> lk(v2_bridge->mu); v2_bridge->context_tokens = max_seq; v2_bridge->ready = true; v2_bridge->init_rc = BE_OK; }
         v2_bridge->cv_ready.notify_all();
         uint32_t cur_pos = 0u;
         int32_t last_pf_tok = -1;
@@ -30770,6 +30771,7 @@ kernel void be_m5_qmm_nax_64x64(
             {
                 std::lock_guard<std::mutex> lk(v2_bridge->mu);
                 v2_bridge->init_rc = 0;
+                v2_bridge->context_tokens = max_seq;
                 v2_bridge->ready = true;
             }
             v2_bridge->cv_ready.notify_all();
@@ -34183,6 +34185,10 @@ BE_V2_EXPORT void be_engine_v2_destroy(be_engine_v2_t *engine) {
     }
     if (engine->worker.joinable()) engine->worker.join();
     delete engine;
+}
+
+BE_V2_EXPORT uint32_t be_engine_v2_context_tokens(be_engine_v2_t *engine) {
+    return engine ? engine->bridge.context_tokens : 0u;
 }
 
 BE_V2_EXPORT int32_t be_engine_v2_prefill_ids(

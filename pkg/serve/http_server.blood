@@ -463,6 +463,18 @@ pub fn HttpServerState.attach_live_engine(mut state: HttpServerState, engine_han
     state.engine_handle = engine_handle
 }
 
+/// Use the context the loaded engine really holds: for the "prompt too long" answer and for `/v1/models`.
+pub fn HttpServerState.set_max_context(mut state: HttpServerState, max_context: u32) {
+    state.config.max_context = max_context
+    let i: u64 = 0u64
+    while i < state.loaded_models.len() {
+        if state.loaded_models[i].id == state.config.model_id {
+            state.loaded_models[i].max_context = max_context
+        }
+        i += 1u64
+    }
+}
+
 /// Attach a parsed HuggingFace `tokenizer.json` runtime to `HttpServerState`.
 pub fn HttpServerState.attach_tokenizer(mut state: HttpServerState, move tok: LoadedTokenizer) {
     let eos_copy = state.bundle_sampling_defaults.eos_token_ids.view_of().to_vec()

@@ -2013,6 +2013,7 @@ typedef int32_t  (*fn_be_v2_decode_batch_v2)(be_engine_v2_t *, uint32_t, const u
 typedef int32_t  (*fn_be_v2_decode_batch_sampled_v2)(
     be_engine_v2_t *, uint32_t, const uint64_t *, const int32_t *, const BeSampleParams *, int32_t *, be_session_step_out_v2_t *);
 typedef uint32_t (*fn_be_v2_batch_slots)(be_engine_v2_t *);
+typedef uint32_t (*fn_be_v2_context_tokens)(be_engine_v2_t *);
 typedef BeStatus (*fn_be_v2_decode_next_logprobs)(
     BeEngineV2 *, int32_t, const BeSampleParams *, uint32_t, int32_t *, float *, BeTopLogprob *, uint32_t *);
 
@@ -2041,6 +2042,7 @@ typedef struct BeMetalV2Api {
     fn_be_v2_decode_batch_v2 decode_batch_v2;
     fn_be_v2_decode_batch_sampled_v2 decode_batch_sampled_v2;
     fn_be_v2_batch_slots batch_slots;
+    fn_be_v2_context_tokens context_tokens;
     fn_be_v2_decode_next_logprobs decode_next_logprobs;
 } BeMetalV2Api;
 
@@ -2094,6 +2096,7 @@ static int32_t try_bind_v2_dylib_locked(const char *path) {
     g_v2_api.decode_batch_sampled_v2 =
         (fn_be_v2_decode_batch_sampled_v2)dlsym(h, "be_engine_v2_decode_batch_sampled_v2");
     g_v2_api.batch_slots = (fn_be_v2_batch_slots)dlsym(h, "be_engine_v2_batch_slots");
+    g_v2_api.context_tokens = (fn_be_v2_context_tokens)dlsym(h, "be_engine_v2_context_tokens");
     g_v2_api.decode_next_logprobs =
         (fn_be_v2_decode_next_logprobs)dlsym(h, "be_engine_v2_decode_next_logprobs");
     return BE_OK;
@@ -2591,6 +2594,14 @@ uint32_t be_metal_v2_batch_slots(uint64_t handle) {
     pthread_mutex_lock(&g_v2_lock);
     be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
     fn_be_v2_batch_slots fn = g_v2_api.batch_slots;
+    pthread_mutex_unlock(&g_v2_lock);
+    return (eng && fn) ? fn(eng) : 0u;
+}
+
+uint32_t be_metal_v2_context_tokens(uint64_t handle) {
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_context_tokens fn = g_v2_api.context_tokens;
     pthread_mutex_unlock(&g_v2_lock);
     return (eng && fn) ? fn(eng) : 0u;
 }

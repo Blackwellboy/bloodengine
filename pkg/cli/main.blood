@@ -3004,6 +3004,11 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
                 if engine_places > 0u32 {
                     state.config.engine_batch_slots = engine_places
                 }
+                // Same for the context: the engine picks it itself when none is named, or when memory is short.
+                let engine_ctx = handle.context_tokens()
+                if engine_ctx > 0u32 {
+                    state.set_max_context(engine_ctx)
+                }
                 state.last_phys_footprint_bytes = fp
                 let banner_res = try write_line("BloodEngine 5-Door HTTP/1.1+SSE Server (LIVE ${label}) listening on http://${cfg.host}:${port} (${format_run_config_summary(cfg)} tokenizer=${state.has_tokenizer()} ${media_banner} app_nap=${nap.activity_token} phys_footprint=${fp})")
                 if banner_res is .Err(io_err) {

@@ -7021,6 +7021,29 @@ test "wave18c-p3: declared tool rendering + property order, $$ref schema coercio
     assert cutoff_s.contains("<tool_call>") && !cutoff_s.contains("\"tool_calls\"")
 }
 
+test "serve: the context the engine really holds replaces the configured one in the 400 answer and /v1/models" {
+    let state = HttpServerState.new(HttpServerConfig {
+        model_id: "ctx-live",
+        model_arch: "qwen3",
+        max_context: 32768u32,
+        prefix_cache_mode: "off",
+    })
+    state.attach_live_engine(1841u64)
+    state.set_max_context(12u32)
+    assert state.config.max_context == 12u32
+    assert state.loaded_models[0].max_context == 12u32
+    let r_over = dispatch_http_request_with(
+        mut state,
+        make_test_http_req(.Post, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":4}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            _ => .Reset { code: 0i32 },
+        }
+    }
+    assert r_over.status == 400u16 && std.text.from_utf8_lossy(r_over.body).contains("context_length_exceeded")
+}
+
 test "wave18c-p4: exact tokenized overlong-prompt 400 (buffered + TCP), zero 'ok' fallback on live engine error, >32-bit max_tokens clamp, empty messages 400 & silent-thinking TCP disconnect cancel" {
     // 1. Exact tokenized `prompt_ids.len() > max_context` returns HTTP 400 (`context_length_exceeded`)
     //    BEFORE sending HTTP 200 SSE headers, even when rough `est_tokens` (`len / 4`) is `< max_context`!

@@ -3022,6 +3022,12 @@ uint32_t be_engine_v2_batch_slots(be_engine_v2_t *engine) {
     return engine->num_batch_slots;
 }
 
+uint32_t be_engine_v2_context_tokens(be_engine_v2_t *engine) {
+    if (!engine) return 0u;
+    std::lock_guard<std::mutex> lock(engine->mu);
+    return engine->max_seq_len;
+}
+
 int32_t be_engine_v2_decode_batch_v2(
     be_engine_v2_t *engine,
     uint32_t slot_count,
