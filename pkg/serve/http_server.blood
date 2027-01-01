@@ -69,8 +69,12 @@ pub struct HttpServerConfig {
     pub has_image_gen: bool = true,
     pub has_video_gen: bool = true,
     pub has_decisions: bool = true,
-    pub max_request_body_bytes: u64 = 67_108_864u64,
+    pub max_request_body_bytes: u64 = 536_870_912u64,
+    pub reasoning_parser_stamp: Option<str> = .None,
 }
+
+/// Maximum accepted tokens requested per live `LiveEngineCmd.Decode` speculative burst.
+pub const LIVE_SPECDEC_MAX_BURST_TOKENS: u32 = 16u32
 
 /// Step-level telemetry returned by any live native backend implementing `LiveInferenceEngine`.
 @derive(Copy, Eq, Show)
@@ -111,6 +115,10 @@ pub struct LiveDecodeStepRequest {
     pub top_k: u32,
     pub rng_seed: u64,
     pub max_out_tokens: u32,
+    pub repetition_penalty: f32 = 1.0f32,
+    pub frequency_penalty: f32 = 0.0f32,
+    pub presence_penalty: f32 = 0.0f32,
+    pub response_format_kind: ResponseFormatKind = .Unconstrained,
 }
 
 /// Result of a live prefill call across C ABI v2.
@@ -1287,6 +1295,38 @@ priv fn extract_inference_request(
         }
     }
 
+    // OpenAI Responses `text: { format: { type: "text"|"json_object"|"json_schema", schema: ..., strict: ... } }`
+    if rf_kind == .Unconstrained {
+        if (cur.opt_field("text") catch { std.json.Bad { .. } => .None }) is .Some(txc) {
+            if (txc.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+                if (txc.opt_field("format") catch { std.json.Bad { .. } => .None }) is .Some(tfc) {
+                    if (tfc.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+                        let ttype = tfc.str_or("type", "text") catch { std.json.Bad { .. } => "text" }
+                        if ttype == "json_object" {
+                            rf_kind = .JsonObject
+                        } else if ttype == "json_schema" {
+                            rf_kind = .JsonSchemaFsm
+                            let strict_flag = tfc.bool_or("strict", false) catch { std.json.Bad { .. } => false }
+                            if (tfc.opt_field("schema") catch { std.json.Bad { .. } => .None }) is .Some(sc) {
+                                validate_and_parse_json_schema_cursor(sc, strict_flag)?
+                            } else if (tfc.opt_field("json_schema") catch { std.json.Bad { .. } => .None }) is .Some(jsc) {
+                                if (jsc.opt_field("schema") catch { std.json.Bad { .. } => .None }) is .Some(sc) {
+                                    validate_and_parse_json_schema_cursor(sc, strict_flag)?
+                                } else {
+                                    validate_and_parse_json_schema_cursor(jsc, strict_flag)?
+                                }
+                            } else {
+                                return .Err(.InvalidRequest { param: "text.format.schema", message: "schema field is required for text.format type 'json_schema'" })
+                            }
+                        } else if ttype != "text" {
+                            return .Err(.InvalidRequest { param: "text.format.type", message: "unsupported text.format type '${ttype}'" })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Ollama `format`: `"json"` or inline JSON Schema object
     if is_ollama {
         if (cur.opt_field("format") catch { std.json.Bad { .. } => .None }) is .Some(fc) {
@@ -1311,6 +1351,22 @@ priv fn extract_inference_request(
         .Some(ef) => parse_effort_validated(ef)?,
         .None => .Medium,
     }
+    // OpenAI Responses `reasoning: { effort: "none"|"low"|"medium"|"high"|"xhigh" }`
+    if (cur.opt_field("reasoning") catch { std.json.Bad { .. } => .None }) is .Some(rc) {
+        if (rc.kind() catch { std.json.Bad { .. } => .Null }) == .Object {
+            if (rc.opt_str("effort") catch { std.json.Bad { .. } => .None }) is .Some(ef) {
+                effort = parse_effort_validated(ef)?
+                if effort == .None {
+                    enable_thinking = false
+                }
+            }
+        }
+    }
+    if effort == .None {
+        enable_thinking = false
+    } else if !enable_thinking {
+        effort = .None
+    }
     let thinking_mode: AnthropicThinkingMode = if enable_thinking { .Auto } else { .Disabled }
 
     // Anthropic `thinking: { type: "enabled"|"disabled"|"adaptive", budget_tokens: N }`
@@ -1332,6 +1388,9 @@ priv fn extract_inference_request(
             }
             thinking_mode = map_anthropic_thinking_mode(ttype, budget_opt)
             enable_thinking = ttype != "disabled"
+            if !enable_thinking {
+                effort = .None
+            }
         }
     }
     // Ollama `think`: bool or effort string
@@ -1340,10 +1399,14 @@ priv fn extract_inference_request(
         if tkk == .Bool {
             enable_thinking = tkc.as_bool() catch { std.json.Bad { .. } => true }
             thinking_mode = if enable_thinking { .Auto } else { .Disabled }
+            if !enable_thinking {
+                effort = .None
+            }
         } else if tkk == .Str {
             let s = tkc.as_str() catch { std.json.Bad { .. } => "medium" }
             effort = parse_effort_validated(s)?
             enable_thinking = effort != .None
+            thinking_mode = if enable_thinking { .Auto } else { .Disabled }
         }
     }
 
@@ -1714,6 +1777,40 @@ priv fn append_turn_event(
     }
 }
 
+priv fn resolve_server_reasoning_syntax(
+    declared_stamp: Option<str>,
+    arch: str,
+    model_id: str,
+) -> ReasoningSyntax {
+    if declared_stamp is .Some(raw) {
+        if raw.trim().is_empty() {
+            return .Disabled
+        }
+        if parse_reasoning_parser_stamp(raw) is .Some(syn) {
+            return syn
+        }
+    }
+    auto_detect_reasoning_syntax(arch, model_id)
+}
+
+priv fn resolve_server_no_think_prefill_syntax(
+    declared_stamp: Option<str>,
+    arch: str,
+    model_id: str,
+) -> ReasoningSyntax {
+    resolve_reasoning_syntax_with_stamp(declared_stamp, arch, model_id)
+}
+
+priv fn current_repetition_context(pipe: StreamingTurnPipeline) -> RepetitionStreamContext {
+    if pipe.tools.active_kind != .None || !pipe.reasoning.active_visible_tool_close.is_empty() {
+        return .OpenToolCall
+    }
+    if pipe.reasoning.state == .InReasoning {
+        return .OpenReasoning
+    }
+    .VisibleAnswer
+}
+
 priv fn prepare_rendered_prompt_and_cache_key(
     mut state: HttpServerState,
     parsed: ParsedInferenceRequest,
@@ -1724,10 +1821,11 @@ priv fn prepare_rendered_prompt_and_cache_key(
     let prefix_fnv: u64 = 0u64
     if !parsed.messages.is_empty() {
         let fam = detect_chat_template_family(state.config.model_arch, model)
+        let eff_think = parsed.enable_thinking && parsed.reasoning_effort != .None
         let r_opts = ChatRenderOptions {
             add_generation_prompt: true,
-            enable_thinking: parsed.enable_thinking,
-            reasoning_effort: parsed.reasoning_effort,
+            enable_thinking: eff_think,
+            reasoning_effort: if eff_think { parsed.reasoning_effort } else { .None },
             utility_task: false,
             drop_thinking_with_context_count: 1u32,
         }
@@ -1735,6 +1833,23 @@ priv fn prepare_rendered_prompt_and_cache_key(
         rendered_prompt = r.prompt
         cache_key_hex = r.prefix_sha256_hex
         prefix_fnv = r.prefix_fnv64
+        // Append the model family's closed no-think assistant prefill automatically when
+        // `!enable_thinking` or `reasoning_effort == .None` so thinking models skip hidden
+        // reasoning immediately and emit visible tokens starting on token 1!
+        if !eff_think {
+            let nt_syn = resolve_server_no_think_prefill_syntax(
+                state.config.reasoning_parser_stamp,
+                state.config.model_arch,
+                model,
+            )
+            let updated = apply_no_think_assistant_prefill(rendered_prompt, nt_syn)
+            if updated.len() != rendered_prompt.len() {
+                rendered_prompt = updated
+                let raw_u = std.bytes.of_str(rendered_prompt)
+                cache_key_hex = sha256_hex_raw(raw_u)
+                prefix_fnv = bloodengine.runtime.fnv1a_64(raw_u)
+            }
+        }
     } else {
         rendered_prompt = parsed.prompt_text.clone()
         let raw_p = std.bytes.of_str(rendered_prompt)
@@ -1742,7 +1857,7 @@ priv fn prepare_rendered_prompt_and_cache_key(
         prefix_fnv = bloodengine.runtime.fnv1a_64(raw_p)
     }
 
-    // Partition cache key by explicit `X-Cache-Group`, `X-Session-Key`, AND multimodal media digest!
+    // Partition cache key by explicit `X-Cache-Group`, `X-Session-Key`, AND chronological multimodal digest!
     if !parsed.cache_group.is_empty() || !parsed.session_key.is_empty() || parsed.multimodal.combined_media_hash != 0u64 {
         let part_str = "${cache_key_hex}|grp=${parsed.cache_group}|sess=${parsed.session_key}|media=${parsed.multimodal.combined_media_hash}"
         let part_raw = std.bytes.of_str(part_str)
@@ -1845,17 +1960,19 @@ priv fn execute_live_turn_with(
         if fp_now > 0u64 { state.last_phys_footprint_bytes = fp_now }
     }
 
-    let syntax = auto_detect_reasoning_syntax(state.config.model_arch, model)
-    let think_mode: ThinkingMode = if parsed.enable_thinking { .Enabled } else { .Disabled }
+    let syntax = resolve_server_reasoning_syntax(state.config.reasoning_parser_stamp, state.config.model_arch, model)
+    let eff_think = parsed.enable_thinking && parsed.reasoning_effort != .None
+    let think_mode: ThinkingMode = if eff_think { .Enabled } else { .Disabled }
     let pipe = StreamingTurnPipeline.new(
         syntax,
-        parsed.reasoning_effort,
+        if eff_think { parsed.reasoning_effort } else { .None },
         think_mode,
         parsed.max_tokens,
         rendered_prompt,
         parsed.stop_sequences,
         parsed.parallel_tool_calls,
     )
+    let rep_det = RepetitionLoopDetector.new()
 
     let vis_chunks: Vec<str> = []
     let reason_chunks: Vec<str> = []
@@ -1879,19 +1996,31 @@ priv fn execute_live_turn_with(
         .None => false,
     }
     if !is_first_eos && parsed.max_tokens > 0u32 {
-        emitted_tokens += 1u32
-        let piece = if has_tok {
-            sdec_opt[0].decode_stream_delta(state.tokenizers[0], last_tok, true)
+        let rep0 = rep_det.observe_token(last_tok, current_repetition_context(pipe))
+        if rep0.action == .StopRepetitionLoop {
+            stopped_early = true
         } else {
-            decode_fallback_token_str(last_tok)
-        }
-        if !piece.is_empty() {
-            let ev = pipe.feed(piece)
-            if ev.stopped_by_sequence {
-                stopped_early = true
-                matched_stop = true
+            emitted_tokens += 1u32
+            let piece = if has_tok {
+                sdec_opt[0].decode_stream_delta(state.tokenizers[0], last_tok, true)
+            } else {
+                decode_fallback_token_str(last_tok)
             }
-            append_turn_event(ev, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+            if !piece.is_empty() {
+                let ev = pipe.feed(piece)
+                if ev.stopped_by_sequence {
+                    stopped_early = true
+                    matched_stop = true
+                }
+                append_turn_event(ev, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+            }
+            if !stopped_early && rep0.action == .EmitThinkRecoveryCloser {
+                let closer = reasoning_delimiters(syntax).1
+                if !closer.is_empty() {
+                    let ev_c = pipe.feed(closer)
+                    append_turn_event(ev_c, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                }
+            }
         }
     } else {
         stopped_early = true
@@ -1901,7 +2030,7 @@ priv fn execute_live_turn_with(
     let max_steps = parsed.max_tokens.to_u64() + 1u64
     while !stopped_early && emitted_tokens < parsed.max_tokens && step_idx < max_steps {
         let rem = parsed.max_tokens - emitted_tokens
-        let burst_cap = if rem < 8u32 { rem } else { 8u32 }
+        let burst_cap = if rem < LIVE_SPECDEC_MAX_BURST_TOKENS { rem } else { LIVE_SPECDEC_MAX_BURST_TOKENS }
         let dec = match on_engine(.Decode {
             engine_handle: state.engine_handle,
             session_id: session_id,
@@ -1912,6 +2041,10 @@ priv fn execute_live_turn_with(
                 top_k: parsed.top_k,
                 rng_seed: parsed.seed + step_idx,
                 max_out_tokens: burst_cap,
+                repetition_penalty: parsed.repetition_penalty.to_f32(),
+                frequency_penalty: parsed.frequency_penalty.to_f32(),
+                presence_penalty: parsed.presence_penalty.to_f32(),
+                response_format_kind: parsed.response_format_kind,
             },
         }) {
             .Decode { res } => res,
@@ -1940,6 +2073,11 @@ priv fn execute_live_turn_with(
                     break
                 }
             }
+            let rep_r = rep_det.observe_token(tok_id, current_repetition_context(pipe))
+            if rep_r.action == .StopRepetitionLoop {
+                stopped_early = true
+                break
+            }
             last_tok = tok_id
             emitted_tokens += 1u32
             let piece = if has_tok {
@@ -1954,6 +2092,13 @@ priv fn execute_live_turn_with(
                     matched_stop = true
                 }
                 append_turn_event(ev, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+            }
+            if !stopped_early && rep_r.action == .EmitThinkRecoveryCloser {
+                let closer = reasoning_delimiters(syntax).1
+                if !closer.is_empty() {
+                    let ev_c = pipe.feed(closer)
+                    append_turn_event(ev_c, mut vis_chunks, mut reason_chunks, mut vis_text, mut reason_text, mut tool_calls)
+                }
             }
             if stopped_early || emitted_tokens >= parsed.max_tokens {
                 break
@@ -3574,7 +3719,7 @@ priv fn parse_header_body_framing(raw: [u8], hdr_end: u64) -> Result<(Option<u64
 /// Multi-packet incremental HTTP/1.1 TCP request reader:
 /// - Loops `std.sys.Net.recv` until `\r\n\r\n` arrives (capped at 64 KiB header block)
 /// - Parses `Content-Length` OR `Transfer-Encoding: chunked`
-/// - Keeps reading until the complete body arrives (safe cap `max_body_bytes`, default 64 MiB -> HTTP `413`).
+/// - Keeps reading until the complete body arrives (safe cap `max_body_bytes`, default 512 MiB -> HTTP `413`).
 pub fn read_full_http1_request(
     peer: std.os.Fd,
     max_body_bytes: u64,
@@ -3600,7 +3745,7 @@ pub fn read_full_http1_request(
                     .Ok(false) => {},
                     .Err(msg) => {
                         let owned_msg = msg.clone()
-                        if owned_msg.contains("64 MiB") || owned_msg.contains("limit") {
+                        if owned_msg.contains("512 MiB") || owned_msg.contains("limit") {
                             return .Err(.PayloadTooLarge)
                         }
                         return .Err(.BadEncoding { message: owned_msg })
@@ -3881,17 +4026,19 @@ priv fn try_stream_live_tcp_request(
         }
     }
 
-    let syntax = auto_detect_reasoning_syntax(state.config.model_arch, model)
-    let think_mode: ThinkingMode = if parsed.enable_thinking { .Enabled } else { .Disabled }
+    let syntax = resolve_server_reasoning_syntax(state.config.reasoning_parser_stamp, state.config.model_arch, model)
+    let eff_think = parsed.enable_thinking && parsed.reasoning_effort != .None
+    let think_mode: ThinkingMode = if eff_think { .Enabled } else { .Disabled }
     let pipe = StreamingTurnPipeline.new(
         syntax,
-        parsed.reasoning_effort,
+        if eff_think { parsed.reasoning_effort } else { .None },
         think_mode,
         parsed.max_tokens,
         rendered_prompt,
         parsed.stop_sequences,
         parsed.parallel_tool_calls,
     )
+    let rep_det = RepetitionLoopDetector.new()
 
     let vis_text = ""
     let tool_calls: Vec<ParsedToolCall> = []
@@ -3910,6 +4057,12 @@ priv fn try_stream_live_tcp_request(
     let mod_b: [u8] = model
     let resp_item_b: [u8] = resp_item_id
 
+    if !disconnected && req.path == "/v1/completions" && parsed.echo && !parsed.prompt_text.is_empty() {
+        let ep_b: [u8] = parsed.prompt_text
+        let _ = state.framer.write_openai_completion_delta(cmpl_id_b, mod_b, ep_b)
+        if !try_send_bytes(peer, state.framer.frame_bytes()) { disconnected = true }
+    }
+
     // Helper loop body extracted via local event queue per token burst
     let pending_events: Vec<TurnStreamEvent> = []
 
@@ -3919,19 +4072,30 @@ priv fn try_stream_live_tcp_request(
         .None => false,
     }
     if !disconnected && !is_first_eos && parsed.max_tokens > 0u32 {
-        emitted_tokens += 1u32
-        let piece = if has_tok {
-            sdec_opt[0].decode_stream_delta(state.tokenizers[0], last_tok, true)
+        let rep0 = rep_det.observe_token(last_tok, current_repetition_context(pipe))
+        if rep0.action == .StopRepetitionLoop {
+            stopped_early = true
         } else {
-            decode_fallback_token_str(last_tok)
-        }
-        if !piece.is_empty() {
-            let ev = pipe.feed(piece)
-            if ev.stopped_by_sequence {
-                stopped_early = true
-                matched_stop = true
+            emitted_tokens += 1u32
+            let piece = if has_tok {
+                sdec_opt[0].decode_stream_delta(state.tokenizers[0], last_tok, true)
+            } else {
+                decode_fallback_token_str(last_tok)
             }
-            pending_events.push(ev)
+            if !piece.is_empty() {
+                let ev = pipe.feed(piece)
+                if ev.stopped_by_sequence {
+                    stopped_early = true
+                    matched_stop = true
+                }
+                pending_events.push(ev)
+            }
+            if !stopped_early && rep0.action == .EmitThinkRecoveryCloser {
+                let closer = reasoning_delimiters(syntax).1
+                if !closer.is_empty() {
+                    pending_events.push(pipe.feed(closer))
+                }
+            }
         }
     } else if is_first_eos || parsed.max_tokens == 0u32 {
         stopped_early = true
@@ -4045,7 +4209,7 @@ priv fn try_stream_live_tcp_request(
         }
 
         let rem = parsed.max_tokens - emitted_tokens
-        let burst_cap = if rem < 8u32 { rem } else { 8u32 }
+        let burst_cap = if rem < LIVE_SPECDEC_MAX_BURST_TOKENS { rem } else { LIVE_SPECDEC_MAX_BURST_TOKENS }
         let dec = match on_engine(.Decode {
             engine_handle: state.engine_handle,
             session_id: session_id,
@@ -4056,6 +4220,10 @@ priv fn try_stream_live_tcp_request(
                 top_k: parsed.top_k,
                 rng_seed: parsed.seed + step_idx,
                 max_out_tokens: burst_cap,
+                repetition_penalty: parsed.repetition_penalty.to_f32(),
+                frequency_penalty: parsed.frequency_penalty.to_f32(),
+                presence_penalty: parsed.presence_penalty.to_f32(),
+                response_format_kind: parsed.response_format_kind,
             },
         }) {
             .Decode { res } => res,
@@ -4084,6 +4252,11 @@ priv fn try_stream_live_tcp_request(
                     break
                 }
             }
+            let rep_r = rep_det.observe_token(tok_id, current_repetition_context(pipe))
+            if rep_r.action == .StopRepetitionLoop {
+                stopped_early = true
+                break
+            }
             last_tok = tok_id
             emitted_tokens += 1u32
             let piece = if has_tok {
@@ -4098,6 +4271,12 @@ priv fn try_stream_live_tcp_request(
                     matched_stop = true
                 }
                 pending_events.push(ev)
+            }
+            if !stopped_early && rep_r.action == .EmitThinkRecoveryCloser {
+                let closer = reasoning_delimiters(syntax).1
+                if !closer.is_empty() {
+                    pending_events.push(pipe.feed(closer))
+                }
             }
             if stopped_early || emitted_tokens >= parsed.max_tokens {
                 break
@@ -4209,6 +4388,11 @@ priv fn try_stream_live_tcp_request(
             }
             tail_wire.push_str(openai_sse_done())
         } else if req.path == "/v1/completions" {
+            if !parsed.suffix.is_empty() {
+                let suf_b: [u8] = parsed.suffix
+                let _ = state.framer.write_openai_completion_delta(cmpl_id_b, mod_b, suf_b)
+                tail_wire.push_bytes(state.framer.frame_bytes())
+            }
             tail_wire.push_str("data: {\"id\":${std.json.encode(cmpl_id)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":${std.json.encode(finish_reason)}}]}\n\n")
             if parsed.include_usage {
                 tail_wire.push_str("data: {\"id\":${std.json.encode(cmpl_id)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[],\"usage\":{\"prompt_tokens\":${prompt_tokens},\"completion_tokens\":${emitted_tokens},\"total_tokens\":${prompt_tokens + emitted_tokens}}}\n\n")
@@ -4337,7 +4521,7 @@ priv fn try_stream_live_tcp_request(
 }
 
 /// Serve a single accepted TCP connection via BOTH live LLM engine and native media-runner callbacks,
-/// with full multi-packet `read_full_http1_request` (Content-Length + chunked + 64 MiB cap) and
+/// with full multi-packet `read_full_http1_request` (Content-Length + chunked + 512 MiB cap) and
 /// true incremental token-by-token TCP SSE streaming (`linear struct std.os.Fd` guaranteed closed!).
 pub fn serve_single_tcp_connection_full(
     move peer: std.os.Fd,
@@ -4354,7 +4538,7 @@ pub fn serve_single_tcp_connection_full(
             fail err
         },
         .Err(.PayloadTooLarge) => {
-            let r = json_response(413u16, "{\"error\":{\"type\":\"payload_too_large\",\"code\":\"payload_too_large\",\"message\":\"request payload exceeds 64 MiB limit\"}}")
+            let r = json_response(413u16, "{\"error\":{\"type\":\"payload_too_large\",\"code\":\"payload_too_large\",\"message\":\"request payload exceeds 512 MiB limit\"}}")
             let tx = std.bytes.Bytes.with_capacity(256u64)
             let _ = r.encode_http1_into(mut tx)
             let _ = try_send_bytes(peer, tx.view_of())

@@ -806,3 +806,132 @@ test "wave14i3: live mock media runners execute safely with zero shell injection
         }
     }
 }
+
+test "wave17c: --kv-cache int4, --spark-so, --engram-cache-mb, --expert-lookahead 2, and --ssd-async off" {
+    provide { std.sys.Host } {
+        let parsed = parse_run_config(
+            [
+                "serve",
+                "--backend", "spark",
+                "--model", "/models/deepseek_v4_1",
+                "--spark-so", "/opt/libbloodengine_cuda_spark.so",
+                "--kv-cache", "int4",
+                "--expert-offload", "nvme",
+                "--expert-vram-mb", "32768",
+                "--expert-lookahead", "2",
+                "--engram", "fp8",
+                "--engram-cache-mb", "2048",
+                "--ssd-async", "off",
+            ],
+            true,
+        )
+        assert parsed.is_ok()
+        if parsed is .Ok(c) {
+            assert c.backend == "spark"
+            assert c.metal_dylib == "/opt/libbloodengine_cuda_spark.so"
+            assert c.kv_cache == "int4"
+            assert c.expert_offload == "nvme"
+            assert c.expert_vram_mb == 32768u32
+            assert c.expert_lookahead
+            assert c.expert_lookahead_depth == 2u32
+            assert c.engram == "fp8"
+            assert c.engram_ram_gb == 2.0
+            assert !c.ssd_async
+
+            // Verify C ABI v2 Spark opts lowering: int4 -> BE_KV_V2_Q4 (3u32)
+            let raw_v2 = build_spark_opts_v2_from_cli(c)
+            assert raw_v2.kv_mode == 3u32
+            assert raw_v2.expert_offload_mode == 2u32
+            assert raw_v2.expert_vram_mb == 32768u32
+            assert raw_v2.expert_lookahead == 2u32
+            assert raw_v2.engram_ram_mb == 2048u32
+            assert raw_v2.engram_in_ram == 0u32
+            let val = bloodengine.cuda.spark.validate_spark_opts_v2(move raw_v2) catch {
+                _ => { assert false; return },
+            }
+            assert !val.blocks_load
+            assert val.opts.kv_mode == 3u32
+            assert val.opts.engram_ram_mb == 2048u32
+            assert val.opts.expert_lookahead == 1u32
+
+            // Verify BeRuntimeConfigV2 lowering preserves TQ4/INT4, SSD offload, L+2 lookahead, and sync SSD flush
+            let rt = build_metal_runtime_config(c)
+            assert rt.kv_mode == bloodengine.metal.BE_KV_MODE_TQ4
+            assert rt.expert_offload_mode == bloodengine.metal.BE_EXPERT_OFFLOAD_SSD
+            assert rt.engram_mode == bloodengine.metal.BE_ENGRAM_MODE_SSD
+            assert (rt.flags & bloodengine.metal.BE_CFG_FLAG_EXPERT_LOOKAHEAD) != 0u32
+            assert (rt.flags & CLI_CFG_FLAG_EXPERT_LOOKAHEAD_L2) != 0u32
+            assert (rt.flags & CLI_CFG_FLAG_SSD_SYNC_FLUSH) != 0u32
+
+            let summ = format_run_config_summary(c)
+            assert summ.contains("kv=int4")
+            assert summ.contains("la_depth=2")
+            assert summ.contains("ssd_async=false")
+        }
+
+        // Short --kv int4 alias + odd --engram-cache-mb + default ssd_async=true
+        let short_kv = parse_run_config(
+            [
+                "run",
+                "--model", "/models/glm_5_4",
+                "--ids", "1,2,3",
+                "--kv", "int4",
+                "--engram-cache-mb", "317",
+            ],
+            false,
+        )
+        assert short_kv.is_ok()
+        if short_kv is .Ok(sk) {
+            assert sk.kv_cache == "int4"
+            assert sk.ssd_async
+            assert sk.expert_lookahead
+            assert sk.expert_lookahead_depth == 1u32
+            let raw_sk = build_spark_opts_v2_from_cli(sk)
+            assert raw_sk.kv_mode == 3u32
+            assert raw_sk.engram_ram_mb == 317u32
+            let rt_sk = build_metal_runtime_config(sk)
+            assert rt_sk.kv_mode == bloodengine.metal.BE_KV_MODE_TQ4
+            assert (rt_sk.flags & CLI_CFG_FLAG_SSD_SYNC_FLUSH) == 0u32
+            assert (rt_sk.flags & CLI_CFG_FLAG_EXPERT_LOOKAHEAD_L2) == 0u32
+        }
+
+        // --expert-lookahead full domain: on | off | 1 | 2 | true | false
+        let la_cases: Vec<(str, bool, u32)> = [
+            ("on", true, 1u32),
+            ("off", false, 0u32),
+            ("1", true, 1u32),
+            ("2", true, 2u32),
+            ("true", true, 1u32),
+            ("false", false, 0u32),
+        ]
+        for lc in la_cases {
+            let r = parse_run_config(
+                ["run", "--model", "/models/m", "--expert-lookahead", lc.0.clone()],
+                false,
+            )
+            assert r.is_ok()
+            if r is .Ok(c) {
+                assert c.expert_lookahead == lc.1
+                assert c.expert_lookahead_depth == lc.2
+            }
+        }
+
+        // --ssd-async on explicitly clears sync flush bit
+        let ssd_on = parse_run_config(
+            ["serve", "--model", "/models/m", "--ssd-async", "on"],
+            true,
+        )
+        assert ssd_on.is_ok()
+        if ssd_on is .Ok(so) {
+            assert so.ssd_async
+            let rt_so = build_metal_runtime_config(so)
+            assert (rt_so.flags & CLI_CFG_FLAG_SSD_SYNC_FLUSH) == 0u32
+        }
+
+        // Missing value fail-closed checks
+        assert parse_run_config(["serve", "--spark-so"], true).is_err()
+        assert parse_run_config(["serve", "--engram-cache-mb"], true).is_err()
+        assert parse_run_config(["serve", "--ssd-async"], true).is_err()
+        assert parse_run_config(["serve", "--expert-lookahead"], true).is_err()
+    }
+}

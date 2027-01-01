@@ -49,11 +49,15 @@ pub enum ReasoningSyntax {
     Ripple,
     /// MiniCPM-5 / MiniCPM-o 5.5 (`<think>..</think>`).
     MiniCPM5,
+    /// Explicitly disabled reasoning parser (empty / none / off / disabled capability stamp):
+    /// never auto-detects or strips `<think>` tags and passes all content directly to visible output.
+    Disabled,
 }
 
-/// Canonical `(open_tag, close_tag)` delimiter pair for each of the 23 reasoning syntaxes.
+/// Canonical `(open_tag, close_tag)` delimiter pair for each reasoning syntax.
 pub fn reasoning_delimiters(syntax: ReasoningSyntax) -> (str, str) {
     match syntax {
+        .Disabled => ("", ""),
         .DeepSeekThink | .Qwen3Think | .SolarThink | .MiMoThink | .DotsThink | .GlmThink | .MinimaxThink | .Step3Think | .Ripple | .MiniCPM5 => {
             ("<think>", "</think>")
         },
@@ -102,6 +106,7 @@ pub fn reasoning_delimiters(syntax: ReasoningSyntax) -> (str, str) {
 /// All recognized open-delimiter aliases for `syntax` (primary canonical delimiter first).
 pub fn reasoning_open_aliases(syntax: ReasoningSyntax) -> Vec<str> {
     match syntax {
+        .Disabled => [],
         .Gemma4Thought => [
             "<|channel>thought\n",
             "\u{2B55}thought\n",
@@ -123,6 +128,7 @@ pub fn reasoning_open_aliases(syntax: ReasoningSyntax) -> Vec<str> {
 /// All recognized close-delimiter aliases for `syntax` (primary canonical delimiter first).
 pub fn reasoning_close_aliases(syntax: ReasoningSyntax) -> Vec<str> {
     match syntax {
+        .Disabled => [],
         .Gemma4Thought => ["<channel|>"],
         .ErnieThink => ["</ernie:think>", "</think>"],
         .HunYuanThink => ["</think:opensource>", "</think>"],
@@ -241,6 +247,107 @@ pub fn auto_detect_reasoning_syntax_opt(arch: str, model_id: str) -> Option<Reas
 /// Auto-detect `ReasoningSyntax` with legacy `.DeepSeekThink` fallback for callers requiring a value.
 pub fn auto_detect_reasoning_syntax(arch: str, model_id: str) -> ReasoningSyntax {
     auto_detect_reasoning_syntax_opt(arch, model_id) ?? .DeepSeekThink
+}
+
+/// Render the closed empty-thinking assistant prefill appended when a caller disables thinking
+/// (`enable_thinking: false` or `reasoning_effort: "none"`), forcing thinking models to skip
+/// hidden reasoning immediately and emit visible content on token 1!
+pub fn render_no_think_assistant_prefill(syntax: ReasoningSyntax) -> str {
+    match syntax {
+        .Disabled => "",
+        .DeepSeekThink | .Qwen3Think | .SolarThink | .MiMoThink | .DotsThink
+        | .GlmThink | .MinimaxThink | .Step3Think | .Ripple | .MiniCPM5 => {
+            "<think>\n\n</think>\n"
+        },
+        .KimiThink => "◁think▷\n\n◁/think▷\n",
+        .Gemma4Thought => "<|channel>thought\n\n<channel|>\n",
+        .SeedThink => "<seed:think>\n\n</seed:think>\n",
+        .ErnieThink => "<ernie:think>\n\n</ernie:think>\n",
+        .HunYuanThink => "<think:opensource>\n\n</think:opensource>\n",
+        .MiniMaxM3 => "<mm:think>\n\n</mm:think>\n",
+        .K2Horizon => "<ifm|think>\n\n</ifm|think>\n",
+        .Mistral4 => "[THINK]\n\n[/THINK]\n",
+        .Apertus1p5 => "<|inner_prefix|>\n\n<|inner_suffix|>\n",
+        .Ergo => "<ctrl1>\n\n<ctrl2>\n",
+        .HarmonyChannels => "<|channel|>final<|message|>",
+        .MuseGlimmer => "to=user<|message|>",
+        .InklingChannels => "<|content_text|>",
+    }
+}
+
+/// Append `render_no_think_assistant_prefill(syntax)` to a rendered assistant prompt unless the
+/// prompt already terminates with that exact no-think suffix (prevents duplicate prefill tags!).
+pub fn apply_no_think_assistant_prefill(prompt: str, syntax: ReasoningSyntax) -> str {
+    let prefill = render_no_think_assistant_prefill(syntax)
+    if prefill.is_empty() || prompt.ends_with(prefill) {
+        return prompt.clone()
+    }
+    let out = prompt.clone()
+    out.push(prefill)
+    out
+}
+
+/// Parse an explicit model-bundle reasoning-parser capability stamp into a known `ReasoningSyntax`:
+/// - Recognized disable stamps (`none`, `off`, `disabled`, `false`, `plain`, `mistral`, `gemma`)
+///   return `.Some(.Disabled)`.
+/// - Recognized family stamps (including `glm_think_block`, `think_xml`, `muse_glimmer`, etc.)
+///   return `.Some(syntax)`.
+/// - Unrecognized vendor spellings return `.None` so callers can degrade gracefully to heuristics
+///   instead of misinterpreting an unknown name as "no reasoning".
+pub fn parse_reasoning_parser_stamp(stamp: str) -> Option<ReasoningSyntax> {
+    let n = std.text.ascii_lower_str(stamp.trim())
+    if n.is_empty() {
+        return .Some(.Disabled)
+    }
+    match n {
+        "none" | "off" | "disabled" | "false" | "plain" | "mistral" | "gemma" => .Some(.Disabled),
+        "glm_think_block" | "glm4_moe" | "glm5" | "glm_5" | "glm" | "glm_think" => .Some(.GlmThink),
+        "qwen3" | "qwen3_think" | "qwen35" | "qwen3_5" | "qwen4" | "qwq" => .Some(.Qwen3Think),
+        "deepseek" | "deepseek_r1" | "deepseek_think" | "think_xml" | "xml_think" => .Some(.DeepSeekThink),
+        "minicpm5" | "minicpm_5" | "minicpm_o_5" => .Some(.MiniCPM5),
+        "kimi" | "kimi_think" | "kimi_k2" => .Some(.KimiThink),
+        "gemma4" | "gemma4_thought" | "gemma_4" => .Some(.Gemma4Thought),
+        "harmony" | "gpt_oss" | "harmony_channels" => .Some(.HarmonyChannels),
+        "muse" | "muse_glimmer" | "glimmer" => .Some(.MuseGlimmer),
+        "seed" | "seed_oss" | "seed_think" => .Some(.SeedThink),
+        "ernie" | "ernie_think" => .Some(.ErnieThink),
+        "hunyuan" | "hunyuan_think" => .Some(.HunYuanThink),
+        "minimax_m3" | "minimaxm3" => .Some(.MiniMaxM3),
+        "minimax" | "minimax_think" => .Some(.MinimaxThink),
+        "inkling" | "inkling_channels" => .Some(.InklingChannels),
+        "k2_horizon" | "k2horizon" => .Some(.K2Horizon),
+        "mistral4" | "magistral" => .Some(.Mistral4),
+        "apertus1p5" | "apertus_1_5" => .Some(.Apertus1p5),
+        "ergo" => .Some(.Ergo),
+        "ripple" => .Some(.Ripple),
+        "solar" | "solar_think" => .Some(.SolarThink),
+        "mimo" | "mimo_think" => .Some(.MiMoThink),
+        "dots" | "dots_think" => .Some(.DotsThink),
+        "step3" | "step3_think" => .Some(.Step3Think),
+        _ => .None,
+    }
+}
+
+/// Resolve `ReasoningSyntax` honoring an explicit capability stamp when provided:
+/// - Explicit empty stamp (`.Some("")`) or disable stamp (`.Some("none"|"off"|"disabled")`)
+///   returns `.Disabled` and NEVER auto-detects or strips `<think>` tags!
+/// - Recognized stamp returns its exact `ReasoningSyntax`.
+/// - Unrecognized stamp or `.None` degrades to `auto_detect_reasoning_syntax_opt(arch, model_id)`
+///   (returning `.Disabled` when the model is not in the thinking allowlist).
+pub fn resolve_reasoning_syntax_with_stamp(
+    declared_stamp: Option<str>,
+    arch: str,
+    model_id: str,
+) -> ReasoningSyntax {
+    if declared_stamp is .Some(raw) {
+        if raw.trim().is_empty() {
+            return .Disabled
+        }
+        if parse_reasoning_parser_stamp(raw) is .Some(syn) {
+            return syn
+        }
+    }
+    auto_detect_reasoning_syntax_opt(arch, model_id) ?? .Disabled
 }
 
 /// Reasoning effort budget selector (`OpenAI` / `Anthropic` / `Responses` unified effort contract).
@@ -658,12 +765,14 @@ pub fn StreamingReasoningParser.new(
     let s_strs: Vec<str> = []
     let trig = FirstByteMask256.none()
     let lut = NibbleStopLut.empty()
-    // Backtick lookbehind trigger so inline `` `</think>` `` is caught even across chunk boundaries.
-    trig = make_single_bit_or(trig, 96u8)
-    lut.add_byte(96u8)
-    // `<` triggers visible tool-block protection (`<tool_call>`, `<function `, etc.).
-    trig = make_single_bit_or(trig, 60u8)
-    lut.add_byte(60u8)
+    if syntax != .Disabled {
+        // Backtick lookbehind trigger so inline `` `</think>` `` is caught even across chunk boundaries.
+        trig = make_single_bit_or(trig, 96u8)
+        lut.add_byte(96u8)
+        // `<` triggers visible tool-block protection (`<tool_call>`, `<function `, etc.).
+        trig = make_single_bit_or(trig, 60u8)
+        lut.add_byte(60u8)
+    }
 
     for ob in opens {
         if !ob.is_empty() {
@@ -680,6 +789,8 @@ pub fn StreamingReasoningParser.new(
     if syntax == .MuseGlimmer {
         trig = make_single_bit_or(trig, 116u8) // 't' for `to=<recipient><|message|>`
         lut.add_byte(116u8)
+        trig = make_single_bit_or(trig, 32u8)  // ' ' for optional leading space before `to=`
+        lut.add_byte(32u8)
     }
     for s in stop_sequences {
         if !s.is_empty() {
@@ -714,7 +825,7 @@ pub fn StreamingReasoningParser.new(
         std.bytes.of_str("</ernie:tool_call>"),
     ]
 
-    let implicit_open = prompt_has_implicit_think_open(syntax, prompt_tail)
+    let implicit_open = if syntax == .Disabled { false } else { prompt_has_implicit_think_open(syntax, prompt_tail) }
     let init_inkling: InklingChannelState = if syntax == .InklingChannels && implicit_open {
         .Thinking
     } else {
@@ -726,7 +837,7 @@ pub fn StreamingReasoningParser.new(
         effort: effort,
         thinking_mode: thinking_mode,
         token_budget: effort_token_budget(effort, max_tokens),
-        state: if implicit_open { .InReasoning } else { .PreThink },
+        state: if implicit_open { .InReasoning } else if syntax == .Disabled { .PostThink } else { .PreThink },
         open_tags: opens,
         close_tags: closes,
         alt_close_bytes: alt_cb,
@@ -742,10 +853,10 @@ pub fn StreamingReasoningParser.new(
         reasoning_tokens_emitted: 0u32,
         budget_exhausted: false,
         matched_stop: "",
-        allow_interleaved_blocks: true,
+        allow_interleaved_blocks: syntax != .Disabled,
         leading_thinking_only: false,
         saw_visible_non_ws: false,
-        strip_stray_tags: true,
+        strip_stray_tags: syntax != .Disabled,
         consumes_recipient_headers: syntax == .MuseGlimmer,
         started_implicit_open: implicit_open,
         last_emitted_reasoning_byte: 0u8,
@@ -886,12 +997,12 @@ priv fn is_muse_recipient_char(b: u8) -> bool {
         || b == 47u8
 }
 
-/// Inspect `hay` starting at `pos` for a MuseGlimmer `to=<recipient><|message|>` header:
+/// Inspect `hay` starting at `pos` for a MuseGlimmer `to=<recipient><|message|>` (or open `<|message|`) header:
 /// Returns:
 /// - `0`: definitely NOT a `to=` header at `pos`
-/// - `1`: incomplete partial `to=...` header reaching end of `hay` (HOLD BACK!)
+/// - `1`: incomplete partial `to=...` header (or `<|message|` sitting at `hay.end` while `allow_partial_end`) -> HOLD BACK!
 /// - `2`: complete header of length `total_len` with recipient slice `hay[(pos+3)..(pos+3+rec_len)]`
-priv fn inspect_muse_header_at(hay: [u8], pos: u64) -> (u8, u64, u64) {
+priv fn inspect_muse_header_at(hay: [u8], pos: u64, allow_partial_end: bool) -> (u8, u64, u64) {
     let n = hay.len()
     let rem = n - pos
     if rem == 0u64 {
@@ -899,45 +1010,58 @@ priv fn inspect_muse_header_at(hay: [u8], pos: u64) -> (u8, u64, u64) {
     }
     // Check prefix "to="
     if hay[pos] != 116u8 { return (0u8, 0u64, 0u64) }
-    if rem == 1u64 { return (1u8, 0u64, 0u64) }
+    if rem == 1u64 { return if allow_partial_end { (1u8, 0u64, 0u64) } else { (0u8, 0u64, 0u64) } }
     if hay[pos + 1u64] != 111u8 { return (0u8, 0u64, 0u64) }
-    if rem == 2u64 { return (1u8, 0u64, 0u64) }
+    if rem == 2u64 { return if allow_partial_end { (1u8, 0u64, 0u64) } else { (0u8, 0u64, 0u64) } }
     if hay[pos + 2u64] != 61u8 { return (0u8, 0u64, 0u64) }
 
-    // Scan recipient identifier characters up to `<|message|>` (max 64 bytes recipient name).
+    // Scan recipient identifier characters up to `<|message|` (max 64 bytes recipient name).
     let rstart = pos + 3u64
     let r = rstart
     while r < n && (r - rstart) < 64u64 && is_muse_recipient_char(hay[r]) {
         r += 1u64
     }
     if r == n {
-        // Still reading recipient name (incomplete header -> hold back!)
-        return (1u8, 0u64, 0u64)
+        // Still reading recipient name (incomplete header -> hold back while streaming!)
+        return if allow_partial_end { (1u8, 0u64, 0u64) } else { (0u8, 0u64, 0u64) }
     }
     if r == rstart {
         return (0u8, 0u64, 0u64)
     }
-    let msg_tag: [u8] = "<|message|>"
+    let open_term: [u8] = "<|message|"
     let after = n - r
-    if after < msg_tag.len() {
-        // Check if `hay[r..n]` is a prefix of `<|message|>`!
+    if after < open_term.len() {
+        // Check if `hay[r..n]` is a prefix of `<|message|`!
         let k: u64 = 0u64
         while k < after {
-            if hay[r + k] != msg_tag[k] {
+            if hay[r + k] != open_term[k] {
                 return (0u8, 0u64, 0u64)
             }
             k += 1u64
         }
-        return (1u8, 0u64, 0u64)
+        return if allow_partial_end { (1u8, 0u64, 0u64) } else { (0u8, 0u64, 0u64) }
     }
     let k: u64 = 0u64
-    while k < msg_tag.len() {
-        if hay[r + k] != msg_tag[k] {
+    while k < open_term.len() {
+        if hay[r + k] != open_term[k] {
             return (0u8, 0u64, 0u64)
         }
         k += 1u64
     }
-    (2u8, (r + msg_tag.len()) - pos, r - rstart)
+    let stop = r + open_term.len()
+    if stop < n {
+        if hay[stop] == 62u8 {
+            stop += 1u64
+        }
+        return (2u8, stop - pos, r - rstart)
+    }
+    // `<|message|` sits right at `hay.end`: while streaming (`allow_partial_end == true`),
+    // hold back so a trailing `>` arriving in the next 1-byte chunk is swallowed cleanly
+    // rather than leaked into visible content; at `finish()` consume the open form immediately!
+    if allow_partial_end {
+        return (1u8, 0u64, 0u64)
+    }
+    (2u8, stop - pos, r - rstart)
 }
 
 /// Dedicated 5-state Inkling channel router (`Idle`, `MessageModel`, `Thinking`, `Text`, `InvokeToolJson`).
@@ -1062,10 +1186,14 @@ priv fn feed_inkling_channels(
 }
 
 /// Dedicated MuseGlimmer recipient-header stream handler (`consumes_recipient_headers`).
+/// Absorbs an optional single leading space immediately before `to=<recipient><|message|>` so
+/// header stripping is 100% invariant across 1-byte, 7-byte, and 1000-byte chunks, and holds when
+/// `<|message|` sits at buffer end during streaming so a trailing `>` never leaks into output!
 priv fn feed_muse_glimmer(
     mut parser: StreamingReasoningParser,
     mut out_reasoning: Vec<u8>,
     mut out_visible: Vec<u8>,
+    allow_partial_end: bool,
 ) {
     let eom_tag: [u8] = "<|eom|>"
     let keep_looping = true
@@ -1073,18 +1201,25 @@ priv fn feed_muse_glimmer(
         keep_looping = false
         let n = parser.holdback.len()
 
-        // Find earliest `<|eom|>` and earliest `to=<recipient><|message|>` (complete or incomplete at tail).
+        // Find earliest `<|eom|>` and earliest `to=<recipient><|message|>` (complete or incomplete at tail),
+        // absorbing an optional single leading space immediately before `to=`.
         let eom_hit = find_subslice_from(parser.holdback, eom_tag, 0u64)
-        let hdr_pos = std.u64.MAX
+        let hdr_eff_pos = std.u64.MAX
+        let hdr_tok_pos = std.u64.MAX
         let hdr_status: u8 = 0u8
         let hdr_len: u64 = 0u64
         let hdr_rec_len: u64 = 0u64
         let scan: u64 = 0u64
         while scan < n {
             if parser.holdback[scan] == 116u8 {
-                let info = inspect_muse_header_at(parser.holdback, scan)
+                let info = inspect_muse_header_at(parser.holdback, scan, allow_partial_end)
                 if info.0 != 0u8 {
-                    hdr_pos = scan
+                    hdr_tok_pos = scan
+                    hdr_eff_pos = if scan > 0u64 && parser.holdback[scan - 1u64] == 32u8 {
+                        scan - 1u64
+                    } else {
+                        scan
+                    }
                     hdr_status = info.0
                     hdr_len = info.1
                     hdr_rec_len = info.2
@@ -1103,7 +1238,7 @@ priv fn feed_muse_glimmer(
         // Handle user stop if strictly earliest in visible mode.
         if stop_hit is .Some((sp, sidx)) {
             let before_eom = match eom_hit { .Some(ep) => sp < ep, .None => true }
-            let before_hdr = hdr_pos == std.u64.MAX || sp < hdr_pos
+            let before_hdr = hdr_eff_pos == std.u64.MAX || sp < hdr_eff_pos
             if before_eom && before_hdr {
                 push_slice_bytes(mut out_visible, parser.holdback[0u64..sp])
                 parser.matched_stop = parser.stop_strs[sidx].clone()
@@ -1115,7 +1250,7 @@ priv fn feed_muse_glimmer(
 
         // Decide whether `<|eom|>` comes before any `to=...` header.
         let take_eom = match eom_hit {
-            .Some(ep) => hdr_pos == std.u64.MAX || ep < hdr_pos,
+            .Some(ep) => hdr_eff_pos == std.u64.MAX || ep < hdr_eff_pos,
             .None => false,
         }
 
@@ -1139,23 +1274,26 @@ priv fn feed_muse_glimmer(
                 shift_left_in_place(mut parser.holdback, ep + eom_tag.len())
                 keep_looping = true
             }
-        } else if hdr_pos != std.u64.MAX {
-            if hdr_pos > 0u64 {
+        } else if hdr_eff_pos != std.u64.MAX {
+            if hdr_eff_pos > 0u64 {
                 if parser.state == .InReasoning {
-                    emit_reasoning_slice(mut parser, parser.holdback[0u64..hdr_pos], mut out_reasoning)
+                    emit_reasoning_slice(mut parser, parser.holdback[0u64..hdr_eff_pos], mut out_reasoning)
                 } else {
-                    push_slice_bytes(mut out_visible, parser.holdback[0u64..hdr_pos])
+                    push_slice_bytes(mut out_visible, parser.holdback[0u64..hdr_eff_pos])
                 }
-                shift_left_in_place(mut parser.holdback, hdr_pos)
+                shift_left_in_place(mut parser.holdback, hdr_eff_pos)
                 keep_looping = true
             } else if hdr_status == 1u8 {
-                // Incomplete `to=<tool><|message|>` right at buffer head -> wait for more bytes!
+                // Incomplete `[ ]to=<recipient><|message|` right at buffer head -> wait for more bytes!
                 return
             } else {
-                // Complete `to=<recipient><|message|>` at index 0!
-                let rec = bytes_to_str_lossless(parser.holdback[3u64..(3u64 + hdr_rec_len)])
+                // Complete `[ ]to=<recipient><|message|[>]` at index 0!
+                let leading_ws = hdr_tok_pos - hdr_eff_pos
+                let rec_start = leading_ws + 3u64
+                let total_consume = leading_ws + hdr_len
+                let rec = bytes_to_str_lossless(parser.holdback[rec_start..(rec_start + hdr_rec_len)])
                 if rec == "self" {
-                    shift_left_in_place(mut parser.holdback, hdr_len)
+                    shift_left_in_place(mut parser.holdback, total_consume)
                     parser.pending_think_ws.clear()
                     parser.saw_non_ws_reasoning = false
                     parser.state = .InReasoning
@@ -1167,24 +1305,32 @@ priv fn feed_muse_glimmer(
                         parser.pending_think_ws.clear()
                         parser.provisional_reasoning_buf.clear()
                     }
-                    shift_left_in_place(mut parser.holdback, hdr_len)
+                    shift_left_in_place(mut parser.holdback, total_consume)
                     parser.state = .PostThink
                 } else {
-                    // Tool recipient header (e.g. `to=functions.weather<|message|>`): emit complete header to visible!
+                    // Tool recipient header (e.g. `to=functions.weather<|message|>`): emit header to visible without stray leading space!
                     if parser.state == .InReasoning {
                         parser.pending_think_ws.clear()
                         parser.provisional_reasoning_buf.clear()
                     }
-                    push_slice_bytes(mut out_visible, parser.holdback[0u64..hdr_len])
-                    shift_left_in_place(mut parser.holdback, hdr_len)
+                    push_slice_bytes(mut out_visible, parser.holdback[leading_ws..total_consume])
+                    shift_left_in_place(mut parser.holdback, total_consume)
                     parser.state = .PostThink
                 }
                 keep_looping = true
             }
         } else {
-            let hb_eom = longest_suffix_matching_prefix(parser.holdback, eom_tag)
-            let hb_stop = if parser.state != .InReasoning { max_stop_holdback(parser, parser.holdback) } else { 0u64 }
-            let hb = if hb_eom > hb_stop { hb_eom } else { hb_stop }
+            let hb: u64 = if allow_partial_end {
+                let hb_eom = longest_suffix_matching_prefix(parser.holdback, eom_tag)
+                let hb_stop = if parser.state != .InReasoning { max_stop_holdback(parser, parser.holdback) } else { 0u64 }
+                // Hold a single trailing `' '` while streaming so `" to=self<|message|>"` / `" to=user<|message|>"`
+                // stays 100% invariant across 1-byte, 7-byte, and 1000-byte chunks!
+                let hb_space: u64 = if parser.holdback[n - 1u64] == 32u8 { 1u64 } else { 0u64 }
+                let m = if hb_eom > hb_stop { hb_eom } else { hb_stop }
+                if hb_space > m { hb_space } else { m }
+            } else {
+                0u64
+            }
             let safe_raw = parser.holdback.len() - hb
             let safe_utf8 = valid_utf8_prefix_len(parser.holdback[0u64..safe_raw])
             if safe_utf8 > 0u64 {
@@ -1195,6 +1341,24 @@ priv fn feed_muse_glimmer(
                 }
                 shift_left_in_place(mut parser.holdback, safe_utf8)
             }
+        }
+    }
+}
+
+/// Drop an incomplete trailing `[ ]to=...` header at EOS without disturbing normal text.
+priv fn drop_incomplete_trailing_muse_header(mut holdback: Vec<u8>) {
+    if holdback.is_empty() {
+        return
+    }
+    let info0 = inspect_muse_header_at(holdback, 0u64, true)
+    if info0.0 == 1u8 {
+        holdback.clear()
+        return
+    }
+    if holdback.len() > 1u64 && holdback[0u64] == 32u8 {
+        let info1 = inspect_muse_header_at(holdback, 1u64, true)
+        if info1.0 == 1u8 {
+            holdback.clear()
         }
     }
 }
@@ -1244,12 +1408,32 @@ pub fn StreamingReasoningParser.feed_bytes_into(
 
     push_slice_bytes(mut parser.holdback, chunk)
 
+    if parser.syntax == .Disabled {
+        // Explicit disabled reasoning parser: NEVER parse or strip `<think>` tags;
+        // enforce user `stop_sequences` and UTF-8 boundaries while emitting all text verbatim!
+        if find_earliest_stop(parser, parser.holdback) is .Some((sp, sidx)) {
+            emit_visible_tracking_non_ws(mut parser, parser.holdback[0u64..sp], mut out_visible)
+            parser.matched_stop = parser.stop_strs[sidx].clone()
+            parser.state = .StoppedBySequence
+            parser.holdback.clear()
+            return
+        }
+        let hb_stop = max_stop_holdback(parser, parser.holdback)
+        let safe_raw = parser.holdback.len() - hb_stop
+        let safe_utf8 = valid_utf8_prefix_len(parser.holdback[0u64..safe_raw])
+        if safe_utf8 > 0u64 {
+            emit_visible_tracking_non_ws(mut parser, parser.holdback[0u64..safe_utf8], mut out_visible)
+            shift_left_in_place(mut parser.holdback, safe_utf8)
+        }
+        return
+    }
+
     if parser.syntax == .InklingChannels {
         feed_inkling_channels(mut parser, mut out_reasoning, mut out_visible)
         return
     }
     if parser.consumes_recipient_headers {
-        feed_muse_glimmer(mut parser, mut out_reasoning, mut out_visible)
+        feed_muse_glimmer(mut parser, mut out_reasoning, mut out_visible, true)
         return
     }
 
@@ -1612,17 +1796,18 @@ pub fn StreamingReasoningParser.finish_with_native_eos_promotion(
         }
     }
 
-    let is_unclosed = parser.state == .InReasoning
-
     if parser.state != .StoppedBySequence && !parser.holdback.is_empty() {
-        // MuseGlimmer: drop incomplete trailing `to=...` recipient header at EOS!
+        // MuseGlimmer: drop incomplete trailing `[ ]to=...` header, then consume any open `<|message|`
+        // sitting right at buffer end before flushing remaining bytes!
         if parser.consumes_recipient_headers {
-            let info = inspect_muse_header_at(parser.holdback, 0u64)
-            if info.0 == 1u8 {
-                parser.holdback.clear()
+            drop_incomplete_trailing_muse_header(mut parser.holdback)
+            if !parser.holdback.is_empty() {
+                feed_muse_glimmer(mut parser, mut r_buf, mut v_buf, false)
             }
         }
     }
+
+    let is_unclosed = parser.state == .InReasoning
 
     if is_unclosed && native_eos && parser.started_implicit_open {
         // Clear provisional reasoning summary buffer and promote unclosed text to visible output!
@@ -1699,6 +1884,13 @@ pub fn StreamingReasoningParser.finish_with_stop_reason(
             parser.provisional_reasoning_buf.clear()
             shift_left_in_place(mut parser.holdback, cp + clen)
             parser.state = .PostThink
+        }
+    }
+
+    if parser.state != .StoppedBySequence && !parser.holdback.is_empty() && parser.consumes_recipient_headers {
+        drop_incomplete_trailing_muse_header(mut parser.holdback)
+        if !parser.holdback.is_empty() {
+            feed_muse_glimmer(mut parser, mut r_buf, mut v_buf, false)
         }
     }
 

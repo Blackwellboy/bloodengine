@@ -4074,19 +4074,13 @@ static __device__ __forceinline__ void moe3d_tc96_single_epilogue(
             }
         }
         __syncthreads();
+        (void)s_tok;
+        (void)det_slot_write;
         const uint32_t loc_bn = bn_sub - n_start;
-        if (det_slot_write) {
-            for (uint32_t mr = warp; mr < m_len; mr += 8u) {
-                float* dst = d_out + static_cast<size_t>(slot_start + mr) * out_stride;
-                if (bn_sub + lane < col_lim)       dst[loc_bn + lane]       = s_out[mr][lane];
-                if (bn_sub + 32u + lane < col_lim) dst[loc_bn + 32u + lane] = s_out[mr][32u + lane];
-            }
-        } else {
-            for (uint32_t mr = warp; mr < m_len; mr += 8u) {
-                float* dst = d_out + static_cast<size_t>(s_tok[mr]) * out_stride;
-                if (bn_sub + lane < col_lim)       atomicAdd(&dst[loc_bn + lane],       s_out[mr][lane]);
-                if (bn_sub + 32u + lane < col_lim) atomicAdd(&dst[loc_bn + 32u + lane], s_out[mr][32u + lane]);
-            }
+        for (uint32_t mr = warp; mr < m_len; mr += 8u) {
+            float* dst = d_out + static_cast<size_t>(slot_start + mr) * out_stride;
+            if (bn_sub + lane < col_lim)       dst[loc_bn + lane]       = s_out[mr][lane];
+            if (bn_sub + 32u + lane < col_lim) dst[loc_bn + 32u + lane] = s_out[mr][32u + lane];
         }
     } else {
         if (!active_w) return;
@@ -6529,6 +6523,7 @@ inline cudaError_t launch_moe3d_prefill_tc(
     const bool det_down = (sc.d_pf_down_f32 != nullptr) &&
                           (sc.cap_pf_down >= static_cast<size_t>(n_mk) * H_out) &&
                           (sc.d_pf_pair_to_slot != nullptr);
+    if (!det_down) return cudaErrorMemoryAllocation;
 
     const bool is_capturing = moe3d_stream_is_capturing(stream);
     const auto l2_cfg       = moe3d_l2_slab_config();

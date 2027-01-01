@@ -13,9 +13,29 @@
  */
 #include "../common/be_parakeet_common.h"
 #include <cuda_runtime.h>
+#include "be_quant_math.cuh"
 #include <chrono>
 
 namespace bloodengine::spark::audio {
+
+using bloodengine::cuda_math::be_launch_pdl;
+using bloodengine::cuda_math::load_u4_l1_noalloc;
+
+static inline bool audio_pdl_enabled(const cudaDeviceProp& prop) {
+    if (const char* no_pdl = std::getenv("BE_NO_PDL"); no_pdl != nullptr && no_pdl[0] != '\0' && no_pdl[0] != '0') {
+        return false;
+    }
+    if (const char* env = std::getenv("BE_AUDIO_PDL"); env != nullptr && env[0] != '\0') {
+        return (env[0] != '0') && (prop.major >= 9);
+    }
+    return prop.major >= 12;
+}
+
+__device__ __forceinline__ float4 audio_ld_f4_stream(const float* base, size_t idx4) {
+    const uint4 u = load_u4_l1_noalloc(reinterpret_cast<const uint4*>(base), idx4);
+    return make_float4(__uint_as_float(u.x), __uint_as_float(u.y),
+                       __uint_as_float(u.z), __uint_as_float(u.w));
+}
 
 __device__ __forceinline__ float warp_sum(float v) {
     #pragma unroll
@@ -32,40 +52,43 @@ static __global__ __launch_bounds__(128, 4) void k_a_conv2d_k3s2(
     uint32_t T_out, uint32_t W_out, uint32_t C_out,
     uint32_t dw, uint32_t do_relu)
 {
+    BE_PDL_ENTRY();
     const uint32_t co = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t wo = blockIdx.y * blockDim.y + threadIdx.y;
     const uint32_t to = blockIdx.z;
-    if (co >= C_out || wo >= W_out || to >= T_out) return;
-    const int ti0 = static_cast<int>(to * 2u) - 1;
-    const int wi0 = static_cast<int>(wo * 2u) - 1;
-    float acc = b[co];
-    if (dw != 0u) {
-        const float* wc = w + static_cast<size_t>(co) * 9u;
-        for (int kt = 0; kt < 3; ++kt) {
-            int ti = ti0 + kt;
-            if (ti < 0 || static_cast<uint32_t>(ti) >= T_in) continue;
-            for (int kw = 0; kw < 3; ++kw) {
-                int wi = wi0 + kw;
-                if (wi < 0 || static_cast<uint32_t>(wi) >= W_in) continue;
-                acc = fmaf(inp[(static_cast<size_t>(ti) * W_in + static_cast<uint32_t>(wi)) * C_in + co], wc[kt * 3 + kw], acc);
+    if (co < C_out && wo < W_out && to < T_out) {
+        const int ti0 = static_cast<int>(to * 2u) - 1;
+        const int wi0 = static_cast<int>(wo * 2u) - 1;
+        float acc = b[co];
+        if (dw != 0u) {
+            const float* wc = w + static_cast<size_t>(co) * 9u;
+            for (int kt = 0; kt < 3; ++kt) {
+                int ti = ti0 + kt;
+                if (ti < 0 || static_cast<uint32_t>(ti) >= T_in) continue;
+                for (int kw = 0; kw < 3; ++kw) {
+                    int wi = wi0 + kw;
+                    if (wi < 0 || static_cast<uint32_t>(wi) >= W_in) continue;
+                    acc = fmaf(inp[(static_cast<size_t>(ti) * W_in + static_cast<uint32_t>(wi)) * C_in + co], wc[kt * 3 + kw], acc);
+                }
+            }
+        } else {
+            const float* wc = w + static_cast<size_t>(co) * 9u * C_in;
+            for (int kt = 0; kt < 3; ++kt) {
+                int ti = ti0 + kt;
+                if (ti < 0 || static_cast<uint32_t>(ti) >= T_in) continue;
+                for (int kw = 0; kw < 3; ++kw) {
+                    int wi = wi0 + kw;
+                    if (wi < 0 || static_cast<uint32_t>(wi) >= W_in) continue;
+                    const float* in_px = inp + (static_cast<size_t>(ti) * W_in + static_cast<uint32_t>(wi)) * C_in;
+                    const float* w_px  = wc + static_cast<size_t>(kt * 3 + kw) * C_in;
+                    for (uint32_t ci = 0; ci < C_in; ++ci) acc = fmaf(in_px[ci], w_px[ci], acc);
+                }
             }
         }
-    } else {
-        const float* wc = w + static_cast<size_t>(co) * 9u * C_in;
-        for (int kt = 0; kt < 3; ++kt) {
-            int ti = ti0 + kt;
-            if (ti < 0 || static_cast<uint32_t>(ti) >= T_in) continue;
-            for (int kw = 0; kw < 3; ++kw) {
-                int wi = wi0 + kw;
-                if (wi < 0 || static_cast<uint32_t>(wi) >= W_in) continue;
-                const float* in_px = inp + (static_cast<size_t>(ti) * W_in + static_cast<uint32_t>(wi)) * C_in;
-                const float* w_px  = wc + static_cast<size_t>(kt * 3 + kw) * C_in;
-                for (uint32_t ci = 0; ci < C_in; ++ci) acc = fmaf(in_px[ci], w_px[ci], acc);
-            }
-        }
+        if (do_relu != 0u && acc < 0.0f) acc = 0.0f;
+        out[(static_cast<size_t>(to) * W_out + wo) * C_out + co] = acc;
     }
-    if (do_relu != 0u && acc < 0.0f) acc = 0.0f;
-    out[(static_cast<size_t>(to) * W_out + wo) * C_out + co] = acc;
+    BE_PDL_TAIL();
 }
 
 static __global__ __launch_bounds__(128, 4) void k_a_pw2d_relu(
@@ -73,17 +96,32 @@ static __global__ __launch_bounds__(128, 4) void k_a_pw2d_relu(
     float* __restrict__ out,
     uint32_t T, uint32_t W, uint32_t C, uint32_t transpose_cm)
 {
+    BE_PDL_ENTRY();
     const uint32_t co = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t wi = blockIdx.y * blockDim.y + threadIdx.y;
     const uint32_t ti = blockIdx.z;
-    if (co >= C || wi >= W || ti >= T) return;
-    const float* in_px = inp + (static_cast<size_t>(ti) * W + wi) * C;
-    const float* wr = w + static_cast<size_t>(co) * C;
-    float acc = b[co];
-    for (uint32_t ci = 0; ci < C; ++ci) acc = fmaf(in_px[ci], wr[ci], acc);
-    if (acc < 0.0f) acc = 0.0f;
-    if (transpose_cm != 0u) out[static_cast<size_t>(ti) * (C * W) + static_cast<size_t>(co) * W + wi] = acc;
-    else out[(static_cast<size_t>(ti) * W + wi) * C + co] = acc;
+    if (co < C && wi < W && ti < T) {
+        const float* in_px = inp + (static_cast<size_t>(ti) * W + wi) * C;
+        const float* wr = w + static_cast<size_t>(co) * C;
+        float acc = b[co];
+        const bool vec4 = ((C & 3u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(in_px) & 15ULL) == 0ULL) &&
+                          ((reinterpret_cast<uintptr_t>(wr) & 15ULL) == 0ULL);
+        if (vec4) {
+            const uint32_t c4_end = C >> 2u;
+            for (uint32_t c4 = 0u; c4 < c4_end; ++c4) {
+                const float4 iv = audio_ld_f4_stream(in_px, c4);
+                const float4 wv = audio_ld_f4_stream(wr, c4);
+                acc = fmaf(iv.x, wv.x, fmaf(iv.y, wv.y, fmaf(iv.z, wv.z, fmaf(iv.w, wv.w, acc))));
+            }
+        } else {
+            for (uint32_t ci = 0; ci < C; ++ci) acc = fmaf(in_px[ci], wr[ci], acc);
+        }
+        if (acc < 0.0f) acc = 0.0f;
+        if (transpose_cm != 0u) out[static_cast<size_t>(ti) * (C * W) + static_cast<size_t>(co) * W + wi] = acc;
+        else out[(static_cast<size_t>(ti) * W + wi) * C + co] = acc;
+    }
+    BE_PDL_TAIL();
 }
 
 static __global__ __launch_bounds__(128, 4) void k_a_linear_f32(
@@ -91,80 +129,121 @@ static __global__ __launch_bounds__(128, 4) void k_a_linear_f32(
     const float* __restrict__ x, float* __restrict__ y,
     uint32_t M, uint32_t N, uint32_t K, uint32_t act, float res_scale)
 {
+    BE_PDL_ENTRY();
     const uint32_t warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     const uint32_t row = blockIdx.x * 4u + warp, m0 = blockIdx.y * 8u;
-    if (row >= N || m0 >= M) return;
-    const uint32_t m_max = M - 1u, K4 = K >> 2u;
-    const float4* __restrict__ w4 = reinterpret_cast<const float4*>(w + static_cast<size_t>(row) * K);
-    const float4* __restrict__ x0 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m0 + 0u < m_max ? m0 + 0u : m_max) * K);
-    const float4* __restrict__ x1 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m0 + 1u < m_max ? m0 + 1u : m_max) * K);
-    const float4* __restrict__ x2 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m0 + 2u < m_max ? m0 + 2u : m_max) * K);
-    const float4* __restrict__ x3 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m0 + 3u < m_max ? m0 + 3u : m_max) * K);
-    const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m0 + 4u < m_max ? m0 + 4u : m_max) * K);
-    const float4* __restrict__ x5 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m0 + 5u < m_max ? m0 + 5u : m_max) * K);
-    const float4* __restrict__ x6 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m0 + 6u < m_max ? m0 + 6u : m_max) * K);
-    const float4* __restrict__ x7 = reinterpret_cast<const float4*>(x + static_cast<size_t>(m0 + 7u < m_max ? m0 + 7u : m_max) * K);
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-    for (uint32_t c4 = lane; c4 < K4; c4 += 32u) {
-        const float4 wv = w4[c4];
-        const float4 v0 = x0[c4]; a0 = fmaf(wv.x, v0.x, fmaf(wv.y, v0.y, fmaf(wv.z, v0.z, fmaf(wv.w, v0.w, a0))));
-        const float4 v1 = x1[c4]; a1 = fmaf(wv.x, v1.x, fmaf(wv.y, v1.y, fmaf(wv.z, v1.z, fmaf(wv.w, v1.w, a1))));
-        const float4 v2 = x2[c4]; a2 = fmaf(wv.x, v2.x, fmaf(wv.y, v2.y, fmaf(wv.z, v2.z, fmaf(wv.w, v2.w, a2))));
-        const float4 v3 = x3[c4]; a3 = fmaf(wv.x, v3.x, fmaf(wv.y, v3.y, fmaf(wv.z, v3.z, fmaf(wv.w, v3.w, a3))));
-        const float4 v4 = x4[c4]; a4 = fmaf(wv.x, v4.x, fmaf(wv.y, v4.y, fmaf(wv.z, v4.z, fmaf(wv.w, v4.w, a4))));
-        const float4 v5 = x5[c4]; a5 = fmaf(wv.x, v5.x, fmaf(wv.y, v5.y, fmaf(wv.z, v5.z, fmaf(wv.w, v5.w, a5))));
-        const float4 v6 = x6[c4]; a6 = fmaf(wv.x, v6.x, fmaf(wv.y, v6.y, fmaf(wv.z, v6.z, fmaf(wv.w, v6.w, a6))));
-        const float4 v7 = x7[c4]; a7 = fmaf(wv.x, v7.x, fmaf(wv.y, v7.y, fmaf(wv.z, v7.z, fmaf(wv.w, v7.w, a7))));
+    if (row < N && m0 < M) {
+        const uint32_t m_max = M - 1u, K4 = K >> 2u;
+        const float* __restrict__ w_row = w + static_cast<size_t>(row) * K;
+        const float* __restrict__ x0 = x + static_cast<size_t>(m0 + 0u < m_max ? m0 + 0u : m_max) * K;
+        const float* __restrict__ x1 = x + static_cast<size_t>(m0 + 1u < m_max ? m0 + 1u : m_max) * K;
+        const float* __restrict__ x2 = x + static_cast<size_t>(m0 + 2u < m_max ? m0 + 2u : m_max) * K;
+        const float* __restrict__ x3 = x + static_cast<size_t>(m0 + 3u < m_max ? m0 + 3u : m_max) * K;
+        const float* __restrict__ x4 = x + static_cast<size_t>(m0 + 4u < m_max ? m0 + 4u : m_max) * K;
+        const float* __restrict__ x5 = x + static_cast<size_t>(m0 + 5u < m_max ? m0 + 5u : m_max) * K;
+        const float* __restrict__ x6 = x + static_cast<size_t>(m0 + 6u < m_max ? m0 + 6u : m_max) * K;
+        const float* __restrict__ x7 = x + static_cast<size_t>(m0 + 7u < m_max ? m0 + 7u : m_max) * K;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        for (uint32_t c4 = lane; c4 < K4; c4 += 32u) {
+            const float4 wv = audio_ld_f4_stream(w_row, c4);
+            const float4 v0 = audio_ld_f4_stream(x0, c4); a0 = fmaf(wv.x, v0.x, fmaf(wv.y, v0.y, fmaf(wv.z, v0.z, fmaf(wv.w, v0.w, a0))));
+            const float4 v1 = audio_ld_f4_stream(x1, c4); a1 = fmaf(wv.x, v1.x, fmaf(wv.y, v1.y, fmaf(wv.z, v1.z, fmaf(wv.w, v1.w, a1))));
+            const float4 v2 = audio_ld_f4_stream(x2, c4); a2 = fmaf(wv.x, v2.x, fmaf(wv.y, v2.y, fmaf(wv.z, v2.z, fmaf(wv.w, v2.w, a2))));
+            const float4 v3 = audio_ld_f4_stream(x3, c4); a3 = fmaf(wv.x, v3.x, fmaf(wv.y, v3.y, fmaf(wv.z, v3.z, fmaf(wv.w, v3.w, a3))));
+            const float4 v4 = audio_ld_f4_stream(x4, c4); a4 = fmaf(wv.x, v4.x, fmaf(wv.y, v4.y, fmaf(wv.z, v4.z, fmaf(wv.w, v4.w, a4))));
+            const float4 v5 = audio_ld_f4_stream(x5, c4); a5 = fmaf(wv.x, v5.x, fmaf(wv.y, v5.y, fmaf(wv.z, v5.z, fmaf(wv.w, v5.w, a5))));
+            const float4 v6 = audio_ld_f4_stream(x6, c4); a6 = fmaf(wv.x, v6.x, fmaf(wv.y, v6.y, fmaf(wv.z, v6.z, fmaf(wv.w, v6.w, a6))));
+            const float4 v7 = audio_ld_f4_stream(x7, c4); a7 = fmaf(wv.x, v7.x, fmaf(wv.y, v7.y, fmaf(wv.z, v7.z, fmaf(wv.w, v7.w, a7))));
+        }
+        a0 = warp_sum(a0); a1 = warp_sum(a1); a2 = warp_sum(a2); a3 = warp_sum(a3);
+        a4 = warp_sum(a4); a5 = warp_sum(a5); a6 = warp_sum(a6); a7 = warp_sum(a7);
+        if (lane == 0u) {
+            const float bias = b ? b[row] : 0.0f;
+            auto emit = [&](uint32_t u, float s_in) {
+                if (m0 + u < M) {
+                    float s = s_in + bias;
+                    if (act == 1u) s = silu_d(s);
+                    if (res_scale > 0.0f) y[static_cast<size_t>(m0 + u) * N + row] += res_scale * s;
+                    else y[static_cast<size_t>(m0 + u) * N + row] = s;
+                }
+            };
+            emit(0u, a0); emit(1u, a1); emit(2u, a2); emit(3u, a3);
+            emit(4u, a4); emit(5u, a5); emit(6u, a6); emit(7u, a7);
+        }
     }
-    a0 = warp_sum(a0); a1 = warp_sum(a1); a2 = warp_sum(a2); a3 = warp_sum(a3);
-    a4 = warp_sum(a4); a5 = warp_sum(a5); a6 = warp_sum(a6); a7 = warp_sum(a7);
-    if (lane == 0u) {
-        const float bias = b ? b[row] : 0.0f;
-        auto emit = [&](uint32_t u, float s_in) {
-            if (m0 + u < M) {
-                float s = s_in + bias;
-                if (act == 1u) s = silu_d(s);
-                if (res_scale > 0.0f) y[static_cast<size_t>(m0 + u) * N + row] += res_scale * s;
-                else y[static_cast<size_t>(m0 + u) * N + row] = s;
-            }
-        };
-        emit(0u, a0); emit(1u, a1); emit(2u, a2); emit(3u, a3);
-        emit(4u, a4); emit(5u, a5); emit(6u, a6); emit(7u, a7);
-    }
+    BE_PDL_TAIL();
 }
 
 static __global__ __launch_bounds__(256, 4) void k_a_layernorm(
     const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b,
     float* __restrict__ y, uint32_t M, uint32_t D, float eps)
 {
+    BE_PDL_ENTRY();
     const uint32_t m = blockIdx.x, tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5u;
-    if (m >= M) return;
     __shared__ float sm0[8], sm1[8];
-    const float* xm = x + static_cast<size_t>(m) * D;
-    float* ym = y + static_cast<size_t>(m) * D;
-    float s1 = 0.0f;
-    for (uint32_t i = tid; i < D; i += 256u) s1 += xm[i];
-    s1 = warp_sum(s1);
-    if (lane == 0u) sm0[warp] = s1;
-    __syncthreads();
-    if (warp == 0u) {
-        float t = warp_sum((lane < 8u) ? sm0[lane] : 0.0f);
-        if (lane == 0u) sm0[0] = t / static_cast<float>(D);
+    if (m < M) {
+        const float* xm = x + static_cast<size_t>(m) * D;
+        float* ym = y + static_cast<size_t>(m) * D;
+        const bool vec4 = (x != y) && ((D & 3u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(xm) & 15ULL) == 0ULL) &&
+                          ((reinterpret_cast<uintptr_t>(w) & 15ULL) == 0ULL) &&
+                          ((reinterpret_cast<uintptr_t>(b) & 15ULL) == 0ULL) &&
+                          ((reinterpret_cast<uintptr_t>(ym) & 15ULL) == 0ULL);
+        const uint32_t d4 = D >> 2u;
+        float s1 = 0.0f;
+        if (vec4) {
+            for (uint32_t i = tid; i < d4; i += 256u) {
+                const float4 v = audio_ld_f4_stream(xm, i);
+                s1 += (v.x + v.y) + (v.z + v.w);
+            }
+        } else {
+            for (uint32_t i = tid; i < D; i += 256u) s1 += xm[i];
+        }
+        s1 = warp_sum(s1);
+        if (lane == 0u) sm0[warp] = s1;
+        __syncthreads();
+        if (warp == 0u) {
+            float t = warp_sum((lane < 8u) ? sm0[lane] : 0.0f);
+            if (lane == 0u) sm0[0] = t / static_cast<float>(D);
+        }
+        __syncthreads();
+        const float mean = sm0[0];
+        float s2 = 0.0f;
+        if (vec4) {
+            for (uint32_t i = tid; i < d4; i += 256u) {
+                const float4 v = audio_ld_f4_stream(xm, i);
+                const float r0 = v.x - mean, r1 = v.y - mean, r2 = v.z - mean, r3 = v.w - mean;
+                s2 = fmaf(r0, r0, fmaf(r1, r1, fmaf(r2, r2, fmaf(r3, r3, s2))));
+            }
+        } else {
+            for (uint32_t i = tid; i < D; i += 256u) { float d = xm[i] - mean; s2 = fmaf(d, d, s2); }
+        }
+        s2 = warp_sum(s2);
+        if (lane == 0u) sm1[warp] = s2;
+        __syncthreads();
+        if (warp == 0u) {
+            float t = warp_sum((lane < 8u) ? sm1[lane] : 0.0f);
+            if (lane == 0u) sm1[0] = rsqrtf(t / static_cast<float>(D) + eps);
+        }
+        __syncthreads();
+        const float inv = sm1[0];
+        if (vec4) {
+            float4* ym4 = reinterpret_cast<float4*>(ym);
+            for (uint32_t i = tid; i < d4; i += 256u) {
+                const float4 xv = audio_ld_f4_stream(xm, i);
+                const float4 wv = audio_ld_f4_stream(w, i);
+                const float4 bv = audio_ld_f4_stream(b, i);
+                ym4[i] = make_float4(
+                    fmaf((xv.x - mean) * inv, wv.x, bv.x),
+                    fmaf((xv.y - mean) * inv, wv.y, bv.y),
+                    fmaf((xv.z - mean) * inv, wv.z, bv.z),
+                    fmaf((xv.w - mean) * inv, wv.w, bv.w));
+            }
+        } else {
+            for (uint32_t i = tid; i < D; i += 256u) ym[i] = fmaf((xm[i] - mean) * inv, w[i], b[i]);
+        }
     }
-    __syncthreads();
-    const float mean = sm0[0];
-    float s2 = 0.0f;
-    for (uint32_t i = tid; i < D; i += 256u) { float d = xm[i] - mean; s2 = fmaf(d, d, s2); }
-    s2 = warp_sum(s2);
-    if (lane == 0u) sm1[warp] = s2;
-    __syncthreads();
-    if (warp == 0u) {
-        float t = warp_sum((lane < 8u) ? sm1[lane] : 0.0f);
-        if (lane == 0u) sm1[0] = rsqrtf(t / static_cast<float>(D) + eps);
-    }
-    __syncthreads();
-    const float inv = sm1[0];
-    for (uint32_t i = tid; i < D; i += 256u) ym[i] = fmaf((xm[i] - mean) * inv, w[i], b[i]);
+    BE_PDL_TAIL();
 }
 
 static __global__ __launch_bounds__(32, 8) void k_a_relpos_sdpa(
@@ -174,50 +253,58 @@ static __global__ __launch_bounds__(32, 8) void k_a_relpos_sdpa(
     float* __restrict__ out,
     uint32_t T, uint32_t H, uint32_t Hd, float scale)
 {
+    BE_PDL_ENTRY();
     const uint32_t h = blockIdx.x, tq = blockIdx.y, lane = threadIdx.x & 31u;
-    if (h >= H || tq >= T) return;
-    const uint32_t D = H * Hd;
-    const float* qh = q + static_cast<size_t>(tq) * D + h * Hd;
-    const float* buh = bu + h * Hd, *bvh = bv + h * Hd;
-    const float qu0 = qh[lane] + buh[lane],             qu1 = qh[32u + lane] + buh[32u + lane];
-    const float qu2 = qh[64u + lane] + buh[64u + lane], qu3 = qh[96u + lane] + buh[96u + lane];
-    const float qv0 = qh[lane] + bvh[lane],             qv1 = qh[32u + lane] + bvh[32u + lane];
-    const float qv2 = qh[64u + lane] + bvh[64u + lane], qv3 = qh[96u + lane] + bvh[96u + lane];
+    if (h < H && tq < T) {
+        const uint32_t D = H * Hd;
+        const float* qh = q + static_cast<size_t>(tq) * D + h * Hd;
+        const float* buh = bu + h * Hd, *bvh = bv + h * Hd;
+        const float qu0 = qh[lane] + buh[lane],             qu1 = qh[32u + lane] + buh[32u + lane];
+        const float qu2 = qh[64u + lane] + buh[64u + lane], qu3 = qh[96u + lane] + buh[96u + lane];
+        const float qv0 = qh[lane] + bvh[lane],             qv1 = qh[32u + lane] + bvh[32u + lane];
+        const float qv2 = qh[64u + lane] + bvh[64u + lane], qv3 = qh[96u + lane] + bvh[96u + lane];
 
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    float m_max = -1e30f, l_sum = 0.0f;
-    for (uint32_t tk = 0; tk < T; ++tk) {
-        const uint32_t irel = (T - 1u) - tq + tk;
-        const float* kh = k + static_cast<size_t>(tk) * D + h * Hd;
-        const float* rh = r + static_cast<size_t>(irel) * D + h * Hd;
-        float dot = qu0 * kh[lane] + qu1 * kh[32u + lane] + qu2 * kh[64u + lane] + qu3 * kh[96u + lane]
-                  + qv0 * rh[lane] + qv1 * rh[32u + lane] + qv2 * rh[64u + lane] + qv3 * rh[96u + lane];
-        float sc = warp_sum(dot) * scale;
-        float m_new = fmaxf(m_max, sc);
-        float alpha = (tk == 0u) ? 0.0f : expf(m_max - m_new);
-        float beta  = expf(sc - m_new);
-        l_sum = fmaf(l_sum, alpha, beta);
-        const float* vh = v + static_cast<size_t>(tk) * D + h * Hd;
-        a0 = fmaf(a0, alpha, beta * vh[lane]);
-        a1 = fmaf(a1, alpha, beta * vh[32u + lane]);
-        a2 = fmaf(a2, alpha, beta * vh[64u + lane]);
-        a3 = fmaf(a3, alpha, beta * vh[96u + lane]);
-        m_max = m_new;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float m_max = -1e30f, l_sum = 0.0f;
+        for (uint32_t tk = 0; tk < T; ++tk) {
+            const uint32_t irel = (T - 1u) - tq + tk;
+            const float* kh = k + static_cast<size_t>(tk) * D + h * Hd;
+            const float* rh = r + static_cast<size_t>(irel) * D + h * Hd;
+            float dot = qu0 * kh[lane] + qu1 * kh[32u + lane] + qu2 * kh[64u + lane] + qu3 * kh[96u + lane]
+                      + qv0 * rh[lane] + qv1 * rh[32u + lane] + qv2 * rh[64u + lane] + qv3 * rh[96u + lane];
+            float sc = warp_sum(dot) * scale;
+            float m_new = fmaxf(m_max, sc);
+            float alpha = (tk == 0u) ? 0.0f : expf(m_max - m_new);
+            float beta  = expf(sc - m_new);
+            l_sum = fmaf(l_sum, alpha, beta);
+            const float* vh = v + static_cast<size_t>(tk) * D + h * Hd;
+            a0 = fmaf(a0, alpha, beta * vh[lane]);
+            a1 = fmaf(a1, alpha, beta * vh[32u + lane]);
+            a2 = fmaf(a2, alpha, beta * vh[64u + lane]);
+            a3 = fmaf(a3, alpha, beta * vh[96u + lane]);
+            m_max = m_new;
+        }
+        const float inv = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        float* oh = out + static_cast<size_t>(tq) * D + h * Hd;
+        oh[lane] = a0 * inv;        oh[32u + lane] = a1 * inv;
+        oh[64u + lane] = a2 * inv;  oh[96u + lane] = a3 * inv;
     }
-    const float inv = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    float* oh = out + static_cast<size_t>(tq) * D + h * Hd;
-    oh[lane] = a0 * inv;        oh[32u + lane] = a1 * inv;
-    oh[64u + lane] = a2 * inv;  oh[96u + lane] = a3 * inv;
+    BE_PDL_TAIL();
 }
 
 static __global__ __launch_bounds__(256, 4) void k_a_glu(
     const float* __restrict__ pw1, float* __restrict__ out, uint32_t T, uint32_t D)
 {
-    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= T * D) return;
-    const uint32_t t = idx / D, d = idx % D;
-    const size_t base = static_cast<size_t>(t) * (2u * D);
-    out[idx] = pw1[base + d] * sig_d(pw1[base + D + d]);
+    BE_PDL_ENTRY();
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t tot = static_cast<size_t>(T) * D;
+    if (idx < tot) {
+        const uint32_t t = static_cast<uint32_t>(idx / D);
+        const uint32_t d = static_cast<uint32_t>(idx - static_cast<size_t>(t) * D);
+        const size_t base = static_cast<size_t>(t) * (2u * D);
+        out[idx] = pw1[base + d] * sig_d(pw1[base + D + d]);
+    }
+    BE_PDL_TAIL();
 }
 
 static __global__ __launch_bounds__(256, 4) void k_a_dwconv_bn_silu(
@@ -225,17 +312,20 @@ static __global__ __launch_bounds__(256, 4) void k_a_dwconv_bn_silu(
     const float* __restrict__ bn_sc, const float* __restrict__ bn_sh,
     float* __restrict__ out, uint32_t T, uint32_t D, uint32_t K)
 {
+    BE_PDL_ENTRY();
     const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t t = blockIdx.y;
-    if (d >= D || t >= T) return;
-    const int pad = static_cast<int>(K >> 1u);
-    const float* wd = dw_w + static_cast<size_t>(d) * K;
-    float acc = 0.0f;
-    for (uint32_t k = 0; k < K; ++k) {
-        int ti = static_cast<int>(t) + static_cast<int>(k) - pad;
-        if (ti >= 0 && static_cast<uint32_t>(ti) < T) acc = fmaf(inp[static_cast<size_t>(ti) * D + d], wd[k], acc);
+    if (d < D && t < T) {
+        const int pad = static_cast<int>(K >> 1u);
+        const float* wd = dw_w + static_cast<size_t>(d) * K;
+        float acc = 0.0f;
+        for (uint32_t k = 0; k < K; ++k) {
+            int ti = static_cast<int>(t) + static_cast<int>(k) - pad;
+            if (ti >= 0 && static_cast<uint32_t>(ti) < T) acc = fmaf(inp[static_cast<size_t>(ti) * D + d], wd[k], acc);
+        }
+        out[static_cast<size_t>(t) * D + d] = silu_d(fmaf(acc, bn_sc[d], bn_sh[d]));
     }
-    out[static_cast<size_t>(t) * D + d] = silu_d(fmaf(acc, bn_sc[d], bn_sh[d]));
+    BE_PDL_TAIL();
 }
 
 } // namespace bloodengine::spark::audio
@@ -263,6 +353,8 @@ int main(int argc, char** argv) {
 
     cudaDeviceProp prop{};
     cudaGetDeviceProperties(&prop, 0);
+    const bool audio_pdl_on = audio_pdl_enabled(prop);
+    const cudaStream_t stream = nullptr;
 
     auto t_ld0 = std::chrono::steady_clock::now();
     BeAudioSafetensors st;
@@ -365,21 +457,25 @@ int main(int argc, char** argv) {
 
     auto run_c2d = [&](const float* inb, const float* wb, const float* bb, float* outb,
                        uint32_t ti, uint32_t wi, uint32_t ci, uint32_t to, uint32_t wo, uint32_t co, uint32_t dw, uint32_t rl) {
-        dim3 blk(32, 4, 1);
+        dim3 blk(32u, 4u, 1u);
         dim3 grd((co + 31u) / 32u, (wo + 3u) / 4u, to);
-        k_a_conv2d_k3s2<<<grd, blk>>>(inb, wb, bb, outb, ti, wi, ci, to, wo, co, dw, rl);
+        be_launch_pdl(stream, grd, blk, 0, audio_pdl_on, k_a_conv2d_k3s2,
+                      inb, wb, bb, outb, ti, wi, ci, to, wo, co, dw, rl);
     };
     auto run_pw2 = [&](const float* inb, const float* wb, const float* bb, float* outb, uint32_t T, uint32_t W, uint32_t tr) {
-        dim3 blk(32, 4, 1);
+        dim3 blk(32u, 4u, 1u);
         dim3 grd(256u / 32u, (W + 3u) / 4u, T);
-        k_a_pw2d_relu<<<grd, blk>>>(inb, wb, bb, outb, T, W, 256u, tr);
+        be_launch_pdl(stream, grd, blk, 0, audio_pdl_on, k_a_pw2d_relu,
+                      inb, wb, bb, outb, T, W, 256u, tr);
     };
     auto run_lin = [&](const float* wb, const float* bb, const float* xb, float* yb,
                        uint32_t M, uint32_t N, uint32_t K, uint32_t act, float rsc) {
-        k_a_linear_f32<<<dim3((N + 3u) / 4u, (M + 7u) / 8u, 1u), 128>>>(wb, bb, xb, yb, M, N, K, act, rsc);
+        be_launch_pdl(stream, dim3((N + 3u) / 4u, (M + 7u) / 8u, 1u), dim3(128u), 0, audio_pdl_on,
+                      k_a_linear_f32, wb, bb, xb, yb, M, N, K, act, rsc);
     };
     auto run_ln = [&](const float* xb, const float* wb, const float* bb, float* yb, uint32_t M) {
-        k_a_layernorm<<<M, 256>>>(xb, wb, bb, yb, M, D, 1e-5f);
+        be_launch_pdl(stream, dim3(M), dim3(256u), 0, audio_pdl_on,
+                      k_a_layernorm, xb, wb, bb, yb, M, D, 1e-5f);
     };
 
     run_c2d(d_mel, c0_w, c0_b, d_s1, T_mel, 128u, 1u, T1, 64u, 256u, 0u, 1u);
@@ -400,13 +496,22 @@ int main(int argc, char** argv) {
         run_lin(ly.k_w,   nullptr, d_norm, d_k, valid_sub, D, D, 0u, 0.0f);
         run_lin(ly.v_w,   nullptr, d_norm, d_v, valid_sub, D, D, 0u, 0.0f);
         run_lin(ly.pos_w, nullptr, d_pos,  d_r, T_rel,     D, D, 0u, 0.0f);
-        k_a_relpos_sdpa<<<dim3(H, valid_sub, 1u), 32>>>(d_q, d_k, d_v, d_r, ly.bu, ly.bv, d_att, valid_sub, H, Hd, 1.0f / sqrtf(static_cast<float>(Hd)));
+        be_launch_pdl(stream, dim3(H, valid_sub, 1u), dim3(32u), 0, audio_pdl_on, k_a_relpos_sdpa,
+                      static_cast<const float*>(d_q), static_cast<const float*>(d_k),
+                      static_cast<const float*>(d_v), static_cast<const float*>(d_r),
+                      static_cast<const float*>(ly.bu), static_cast<const float*>(ly.bv),
+                      d_att, valid_sub, H, Hd, 1.0f / sqrtf(static_cast<float>(Hd)));
         run_lin(ly.o_w, nullptr, d_att, d_x, valid_sub, D, D, 0u, 1.0f);
 
         run_ln(d_x, ly.nconv_w, ly.nconv_b, d_norm, valid_sub);
         run_lin(ly.pw1_w, nullptr, d_norm, d_ff, valid_sub, 2u * D, D, 0u, 0.0f);
-        k_a_glu<<<(valid_sub * D + 255u) / 256u, 256>>>(d_ff, d_q, valid_sub, D);
-        k_a_dwconv_bn_silu<<<dim3((D + 255u) / 256u, valid_sub, 1u), 256>>>(d_q, ly.dw_w, ly.bn_sc, ly.bn_sh, d_att, valid_sub, D, K_conv);
+        be_launch_pdl(stream, dim3(static_cast<uint32_t>((static_cast<size_t>(valid_sub) * D + 255ULL) / 256ULL)),
+                      dim3(256u), 0, audio_pdl_on, k_a_glu,
+                      static_cast<const float*>(d_ff), d_q, valid_sub, D);
+        be_launch_pdl(stream, dim3((D + 255u) / 256u, valid_sub, 1u), dim3(256u), 0, audio_pdl_on,
+                      k_a_dwconv_bn_silu, static_cast<const float*>(d_q),
+                      static_cast<const float*>(ly.dw_w), static_cast<const float*>(ly.bn_sc),
+                      static_cast<const float*>(ly.bn_sh), d_att, valid_sub, D, K_conv);
         run_lin(ly.pw2_w, nullptr, d_att, d_x, valid_sub, D, D, 0u, 1.0f);
 
         run_ln(d_x, ly.nff2_w, ly.nff2_b, d_norm, valid_sub);

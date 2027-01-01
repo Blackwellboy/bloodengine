@@ -163,6 +163,34 @@ static inline int be_tb5_disagg_fetch_block_iov(
     int fd = be_ssd_open_direct(bpath, 0, use_nocache ? 1 : 0);
     if (fd < 0) return -errno;
 
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(be_ssd_blk_hdr_t)) {
+        close(fd);
+        return -EIO;
+    }
+    if (bounce_cap >= BE_SSD_IO_CHUNK) {
+        be_ssd_blk_hdr_t bh;
+        memset(&bh, 0, sizeof(bh));
+        uint32_t cflags = BE_SSD_FLAG_NONE;
+        uint64_t chk_lo = 0ULL, chk_hi = 0ULL, phys = 0ULL;
+        int rc = be_ssd_stream_read_single_pass_auto(
+            fd, (uint8_t *)bounce_buf, (uint64_t)st.st_size, &bh, sizeof(bh),
+            offsetof(be_ssd_blk_hdr_t, reserved), sizeof(bh.reserved),
+            iovs, n_iovs, desc->payload_bytes, &cflags, &chk_lo, &chk_hi, &phys);
+#if defined(__linux__)
+        (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+        close(fd);
+        if (out_bytes_read) *out_bytes_read = phys;
+        if (rc == -4) return -EBADMSG;
+        if (rc != 0) return -EIO;
+        if (!be_tb5_disagg_desc_matches_blk_hdr(desc, &bh) ||
+            chk_lo != desc->sum_lo || chk_hi != desc->sum_hi) {
+            return -EBADMSG;
+        }
+        return 0;
+    }
+
     const uint64_t aligned = be_ssd_align_up(sizeof(be_ssd_blk_hdr_t) + desc->payload_bytes);
     const size_t chunk_cap = (bounce_cap / BE_SSD_ALIGN) * BE_SSD_ALIGN;
     uint8_t *buf = (uint8_t *)bounce_buf;
@@ -234,6 +262,7 @@ static inline int be_tb5_disagg_fetch_block_iov(
     uint64_t chk_lo = 0ULL, chk_hi = 0ULL;
     be_ssd_sum_128_final(&sum, &chk_lo, &chk_hi);
     if (!be_tb5_disagg_desc_matches_blk_hdr(desc, &bh) ||
+        (bh.reserved & BE_SSD_FLAG_CODEC_MASK) != 0ULL ||
         chk_lo != desc->sum_lo || chk_hi != desc->sum_hi) {
         return -EBADMSG;
     }
@@ -281,12 +310,15 @@ struct BeMFlashKvMacStats {
     double   effective_read_gb_s = 0.0;   /* bytes_read / (read_time_ms * 1e6) */
     uint64_t peak_ring_bytes = 0ULL;      /* Fixed mmap bounce ring size (<= 8 MiB) */
     bool     worker_qos_user_initiated = false;
+    uint64_t logical_bytes_written = 0ULL; /* Uncompressed logical bytes flushed */
+    uint64_t compressed_flushes = 0ULL;    /* Block + tail flushes using NEON expsplit */
 };
 
 struct BeMFlashBlockSpec {
     uint64_t block_hash = 0ULL;
     const be_ssd_iov_t* iovs = nullptr;
     size_t n_iovs = 0u;
+    uint32_t ssd_flags = BE_SSD_FLAG_NONE; /* 0 = inherit req.ssd_flags / uncompressed */
 };
 
 struct BeMFlashTurnFlushReq {
@@ -302,6 +334,7 @@ struct BeMFlashTurnFlushReq {
     size_t n_blocks = 0u;
     const be_ssd_iov_t* tail_iovs = nullptr;
     size_t n_tail_iovs = 0u;
+    uint32_t ssd_flags = BE_SSD_FLAG_NONE; /* BE_SSD_FLAG_NONE / BE_SSD_FLAG_EXPSPLIT_{BF16,F16} */
 };
 
 /*
@@ -405,6 +438,7 @@ public:
         stop_ = false;
         worker_ready_ = false;
         worker_qos_ok_.store(false, std::memory_order_relaxed);
+        default_ssd_flags_.store(BE_SSD_FLAG_NONE, std::memory_order_relaxed);
         tmp_seq_.store(1ULL, std::memory_order_relaxed);
 
         worker_ = std::thread([this]() { worker_loop(); });
@@ -431,6 +465,18 @@ public:
         slot_user_pinned_.clear();
     }
 
+    /* Optional default codec flags (e.g. BE_SSD_FLAG_EXPSPLIT_BF16 / BE_SSD_FLAG_EXPSPLIT_F16).
+     * Defaults to BE_SSD_FLAG_NONE (0 = uncompressed, 100% backward-compatible). */
+    int set_default_ssd_flags(uint32_t flags) noexcept {
+        if (!be_ssd_valid_codec_flags(flags)) return -EINVAL;
+        default_ssd_flags_.store(flags, std::memory_order_release);
+        return 0;
+    }
+
+    uint32_t default_ssd_flags() const noexcept {
+        return default_ssd_flags_.load(std::memory_order_acquire);
+    }
+
     /*
      * Zero-Wait Client Emission: enqueues 4K-block + delta-tail flush to the background
      * QOS_CLASS_USER_INITIATED worker and returns immediately (~few us, 0 ms SSD write wait).
@@ -442,6 +488,14 @@ public:
     uint64_t enqueue_turn_flush(const BeMFlashTurnFlushReq& req) {
         if (!cache_ || !ring_.valid()) return 0ULL;
         if (req.n_blocks == 0u && req.n_tail_iovs == 0u) return 0ULL;
+        const uint32_t def_flags = default_ssd_flags_.load(std::memory_order_acquire);
+        const uint32_t eff_req_flags = (req.ssd_flags != BE_SSD_FLAG_NONE) ? req.ssd_flags : def_flags;
+        if (!be_ssd_valid_codec_flags(eff_req_flags)) return 0ULL;
+        if (req.blocks && req.n_blocks > 0u) {
+            for (size_t b = 0u; b < req.n_blocks; ++b) {
+                if (!be_ssd_valid_codec_flags(req.blocks[b].ssd_flags)) return 0ULL;
+            }
+        }
 
         const auto t0 = std::chrono::steady_clock::now();
         uint64_t ticket = 0ULL;
@@ -460,6 +514,7 @@ public:
             slot.token_count          = req.token_count;
             slot.pinned               = req.pinned;
             slot.thin_checkpoints_max = req.thin_checkpoints_max;
+            slot.ssd_flags            = eff_req_flags;
 
             slot.blocks.clear();
             slot.block_iov_pool.clear();
@@ -473,10 +528,13 @@ public:
                             req.blocks[b].iovs,
                             req.blocks[b].iovs + req.blocks[b].n_iovs);
                     }
+                    const uint32_t bflags = (req.blocks[b].ssd_flags != BE_SSD_FLAG_NONE)
+                        ? req.blocks[b].ssd_flags : eff_req_flags;
                     slot.blocks.push_back(QueuedBlock{
                         req.blocks[b].block_hash,
                         static_cast<uint32_t>(start),
-                        static_cast<uint32_t>(req.blocks[b].n_iovs)
+                        static_cast<uint32_t>(req.blocks[b].n_iovs),
+                        bflags
                     });
                 }
             }
@@ -612,7 +670,10 @@ public:
                 if (rc == 0) {
                     if (out_tail_bytes) *out_tail_bytes = got_b;
                     if (out_token_count) *out_token_count = got_tok;
-                    total_read_bytes += be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + got_b);
+                    uint32_t sidx = be_ssd_find_by_key(cache_, key_hash);
+                    total_read_bytes += (sidx != BE_SSD_NONE)
+                        ? cache_->slots[sidx].aligned_bytes
+                        : be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + got_b);
                     tail_reads = 1ULL;
                 } else if (rc == -4) {
                     std::lock_guard<std::mutex> slk(stats_mu_);
@@ -705,6 +766,7 @@ private:
         uint64_t block_hash = 0ULL;
         uint32_t iov_offset = 0u;
         uint32_t iov_count = 0u;
+        uint32_t ssd_flags = BE_SSD_FLAG_NONE;
     };
 
     struct FlushJob {
@@ -717,6 +779,7 @@ private:
         uint32_t token_count = 0u;
         uint32_t pinned = 0u;
         uint32_t thin_checkpoints_max = 0u;
+        uint32_t ssd_flags = BE_SSD_FLAG_NONE;
         std::vector<QueuedBlock> blocks;
         std::vector<be_ssd_iov_t> block_iov_pool;
         std::vector<be_ssd_iov_t> tail_iovs;
@@ -790,186 +853,20 @@ private:
         known_blocks_[idx] = KnownBlockEntry{block_hash, model_tag, 1u};
     }
 
-    static int pwrite_all_(int fd, const uint8_t* ptr, size_t len, off_t file_off) {
-        size_t done = 0u;
-        while (done < len) {
-            ssize_t n = pwrite(fd, ptr + done, len - done, file_off + static_cast<off_t>(done));
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) return -6;
-            done += static_cast<size_t>(n);
-        }
-        return 0;
-    }
-
-    /*
-     * Single-pass streaming writer through the fixed 4 MiB mmap bounce slot:
-     * reads source GPU/UMA iovs ONCE while computing PR #58 8-lane 64 B/step 128-bit checksum
-     * inline, then writes via F_NOCACHE pwrite (1 syscall if <= 4 MiB, or 4K-aligned page-0
-     * header patch if > 4 MiB).
-     */
-    int stream_write_single_pass_(
-        int fd,
-        uint8_t* bounce,
-        void* hdr_template,
-        size_t hdr_len,
-        size_t sum_lo_off,
-        size_t sum_hi_off,
-        const be_ssd_iov_t* iovs,
-        size_t n_iovs,
-        uint64_t payload_bytes,
-        uint64_t* out_sum_lo,
-        uint64_t* out_sum_hi,
-        uint64_t* out_aligned_bytes)
-    {
-        be_ssd_sum_state_t sum;
-        be_ssd_sum_128_init(&sum, payload_bytes);
-
-        size_t filled = hdr_len;
-        memcpy(bounce, hdr_template, hdr_len);
-        off_t file_off = 0;
-        bool multi_chunk = false;
-
-        for (size_t i = 0u; i < n_iovs; ++i) {
-            const uint8_t* sp = static_cast<const uint8_t*>(iovs[i].ptr);
-            size_t sl = iovs[i].len;
-            if (!sp || sl == 0u) continue;
-            while (sl > 0u) {
-                const size_t room = BeMmapBounceRing::kSlotBytes - filled;
-                const size_t take = (sl < room) ? sl : room;
-                memcpy(bounce + filled, sp, take);
-                be_ssd_sum_128_update(&sum, bounce + filled, take);
-                filled += take;
-                sp     += take;
-                sl     -= take;
-
-                if (filled == BeMmapBounceRing::kSlotBytes) {
-                    if (file_off == 0) {
-                        memcpy(hdr_page_, bounce, BE_SSD_ALIGN);
-                        multi_chunk = true;
-                    }
-                    int rc = pwrite_all_(fd, bounce, filled, file_off);
-                    if (rc != 0) return rc;
-                    file_off += static_cast<off_t>(filled);
-                    filled = 0u;
-                }
-            }
-        }
-
-        uint64_t sum_lo = 0ULL, sum_hi = 0ULL;
-        be_ssd_sum_128_final(&sum, &sum_lo, &sum_hi);
-        memcpy(static_cast<uint8_t*>(hdr_template) + sum_lo_off, &sum_lo, sizeof(sum_lo));
-        memcpy(static_cast<uint8_t*>(hdr_template) + sum_hi_off, &sum_hi, sizeof(sum_hi));
-
-        if (!multi_chunk) {
-            /* Entire header + payload fits in a single 4 MiB bounce chunk: 1 aligned pwrite! */
-            memcpy(bounce, hdr_template, hdr_len);
-            const size_t pad_end = static_cast<size_t>(be_ssd_align_up(static_cast<uint64_t>(filled)));
-            if (pad_end > filled) memset(bounce + filled, 0, pad_end - filled);
-            int rc = pwrite_all_(fd, bounce, pad_end, 0);
-            if (rc != 0) return rc;
-            file_off = static_cast<off_t>(pad_end);
-        } else {
-            if (filled > 0u) {
-                const size_t pad_end = static_cast<size_t>(be_ssd_align_up(static_cast<uint64_t>(filled)));
-                if (pad_end > filled) memset(bounce + filled, 0, pad_end - filled);
-                int rc = pwrite_all_(fd, bounce, pad_end, file_off);
-                if (rc != 0) return rc;
-                file_off += static_cast<off_t>(pad_end);
-            }
-            /* Patch page 0 with finalized 128-bit checksum (4K-aligned for F_NOCACHE/O_DIRECT). */
-            memcpy(hdr_page_, hdr_template, hdr_len);
-            int rc = pwrite_all_(fd, hdr_page_, BE_SSD_ALIGN, 0);
-            if (rc != 0) return rc;
-        }
-
-        if (out_sum_lo) *out_sum_lo = sum_lo;
-        if (out_sum_hi) *out_sum_hi = sum_hi;
-        if (out_aligned_bytes) *out_aligned_bytes = static_cast<uint64_t>(file_off);
-        return 0;
-    }
-
-    int stream_read_with_bounce_(
-        int fd,
-        uint8_t* bounce,
-        uint64_t aligned_bytes,
-        void* out_hdr,
-        size_t hdr_len,
-        const be_ssd_iov_t* iovs,
-        size_t n_iovs,
-        uint64_t expected_payload_bytes,
-        uint64_t* out_sum_lo,
-        uint64_t* out_sum_hi,
-        uint64_t* out_phys_read)
-    {
-        be_ssd_sum_state_t sum;
-        be_ssd_sum_128_init(&sum, expected_payload_bytes);
-
-        size_t hdr_got = 0u;
-        size_t iov_idx = 0u;
-        size_t iov_off = 0u;
-        uint64_t pay_got = 0ULL;
-        uint64_t file_pos = 0ULL;
-
-        while (file_pos < aligned_bytes && (hdr_got < hdr_len || pay_got < expected_payload_bytes)) {
-            const uint64_t rem = aligned_bytes - file_pos;
-            const size_t want = (rem > static_cast<uint64_t>(BeMmapBounceRing::kSlotBytes))
-                ? BeMmapBounceRing::kSlotBytes : static_cast<size_t>(rem);
-            size_t got = 0u;
-            while (got < want) {
-                ssize_t n = pread(fd, bounce + got, want - got, static_cast<off_t>(file_pos + got));
-                if (n < 0 && errno == EINTR) continue;
-                if (n <= 0) break;
-                got += static_cast<size_t>(n);
-            }
-            if (got == 0u) break;
-            file_pos += static_cast<uint64_t>(got);
-
-            size_t cur = 0u;
-            if (hdr_got < hdr_len) {
-                const size_t need = hdr_len - hdr_got;
-                const size_t take = ((got - cur) < need) ? (got - cur) : need;
-                if (out_hdr) memcpy(static_cast<uint8_t*>(out_hdr) + hdr_got, bounce + cur, take);
-                hdr_got += take;
-                cur += take;
-            }
-            while (cur < got && pay_got < expected_payload_bytes && iov_idx < n_iovs) {
-                if (!iovs[iov_idx].ptr || iovs[iov_idx].len == 0u) {
-                    ++iov_idx;
-                    iov_off = 0u;
-                    continue;
-                }
-                const size_t rem_iov = iovs[iov_idx].len - iov_off;
-                const uint64_t rem_pay = expected_payload_bytes - pay_got;
-                size_t take = got - cur;
-                if (rem_iov < take) take = rem_iov;
-                if (rem_pay < static_cast<uint64_t>(take)) take = static_cast<size_t>(rem_pay);
-                memcpy(static_cast<uint8_t*>(iovs[iov_idx].ptr) + iov_off, bounce + cur, take);
-                be_ssd_sum_128_update(&sum, bounce + cur, take);
-                cur += take;
-                iov_off += take;
-                pay_got += static_cast<uint64_t>(take);
-                if (iov_off == iovs[iov_idx].len) {
-                    ++iov_idx;
-                    iov_off = 0u;
-                }
-            }
-        }
-        if (out_phys_read) *out_phys_read = file_pos;
-        if (hdr_got < hdr_len || pay_got < expected_payload_bytes) return 1;
-        be_ssd_sum_128_final(&sum, out_sum_lo, out_sum_hi);
-        return 0;
-    }
-
     int flush_single_block_(
         uint64_t block_hash,
         uint64_t model_tag,
         const be_ssd_iov_t* iovs,
         size_t n_iovs,
+        uint32_t ssd_flags,
         uint64_t* out_dedup_hits,
         uint64_t* out_blk_writes,
-        uint64_t* out_bytes_written)
+        uint64_t* out_bytes_written,
+        uint64_t* out_logical_written,
+        uint64_t* out_compressed_flushes)
     {
         if (!iovs || n_iovs == 0u) return 0;
+        if (!be_ssd_valid_codec_flags(ssd_flags)) return -EINVAL;
 
         /* 1. Fast in-RAM content-addressed dedup check. */
         if (known_block_contains_(block_hash, model_tag)) {
@@ -1006,6 +903,7 @@ private:
         bh.block_hash    = block_hash;
         bh.model_tag     = model_tag;
         bh.payload_bytes = payload_bytes;
+        bh.reserved      = static_cast<uint64_t>(ssd_flags);
 
         char tpath[624];
         uint64_t seq = tmp_seq_.fetch_add(1ULL, std::memory_order_relaxed);
@@ -1020,11 +918,12 @@ private:
             /* If ring has 1 slot, serialize bounce access against foreground reads; if 2 slots, slot 0 is writer-exclusive! */
             std::unique_lock<std::mutex> rlk(ring_slot0_mu_, std::defer_lock);
             if (ring_.num_slots() == 1u) rlk.lock();
-            rc = stream_write_single_pass_(
+            rc = be_ssd_stream_write_single_pass_flags(
                 fd, ring_.slot_ptr(0u), &bh, sizeof(bh),
                 offsetof(be_ssd_blk_hdr_t, payload_sum_lo),
                 offsetof(be_ssd_blk_hdr_t, payload_sum_hi),
-                iovs, n_iovs, payload_bytes, &sum_lo, &sum_hi, &written_aligned);
+                iovs, n_iovs, payload_bytes, ssd_flags,
+                &sum_lo, &sum_hi, &written_aligned);
         }
         if (rc == 0) {
             int tr = ftruncate(fd, static_cast<off_t>(written_aligned));
@@ -1050,11 +949,19 @@ private:
         }
         ++(*out_blk_writes);
         *out_bytes_written += written_aligned;
+        *out_logical_written += payload_bytes;
+        if (ssd_flags != BE_SSD_FLAG_NONE) ++(*out_compressed_flushes);
         return 0;
     }
 
-    int flush_tail_(const FlushJob& job, uint64_t* out_bytes_written) {
+    int flush_tail_(
+        const FlushJob& job,
+        uint64_t* out_bytes_written,
+        uint64_t* out_logical_written,
+        uint64_t* out_compressed_flushes)
+    {
         if (job.tail_iovs.empty()) return 0;
+        if (!be_ssd_valid_codec_flags(job.ssd_flags)) return -EINVAL;
         uint64_t payload_bytes = 0ULL;
         for (const auto& iv : job.tail_iovs) payload_bytes += static_cast<uint64_t>(iv.len);
         if (payload_bytes == 0ULL) return 0;
@@ -1067,7 +974,7 @@ private:
         /* 1. Reserve/allocate a detached cache slot under brief metadata lock. */
         {
             std::lock_guard<std::mutex> clk(cache_mu_);
-            if (aligned_est > cache_->budget_bytes) return -2;
+            if (job.ssd_flags == BE_SSD_FLAG_NONE && aligned_est > cache_->budget_bytes) return -2;
 
             slot_idx = be_ssd_find_by_key(cache_, job.key_hash);
             if (slot_idx != BE_SSD_NONE) {
@@ -1080,19 +987,21 @@ private:
                 }
                 if (cache_->active_entries > 0u) cache_->active_entries--;
                 cache_->slots[slot_idx].active = 0u;
+                cache_->slots[slot_idx].reserved_pad = 0u;
                 cache_->recycled_slabs++;
             }
 
-            if (cache_->used_bytes + aligned_est > cache_->budget_bytes) {
-                uint64_t target = (cache_->low_watermark_bytes > aligned_est)
-                    ? (cache_->low_watermark_bytes - aligned_est) : 0ULL;
-                while (cache_->used_bytes + aligned_est > cache_->budget_bytes ||
+            const uint64_t pre_need = (aligned_est <= cache_->budget_bytes) ? aligned_est : BE_SSD_ALIGN;
+            if (cache_->used_bytes + pre_need > cache_->budget_bytes) {
+                uint64_t target = (cache_->low_watermark_bytes > pre_need)
+                    ? (cache_->low_watermark_bytes - pre_need) : 0ULL;
+                while (cache_->used_bytes + pre_need > cache_->budget_bytes ||
                        (cache_->used_bytes > target && cache_->active_entries > 0u)) {
                     int keep = (slot_idx == BE_SSD_NONE) ? 1 : 0;
                     uint32_t evicted = be_ssd_evict_one_oldest(cache_, keep);
                     if (evicted == BE_SSD_NONE) break;
                     if (keep) slot_idx = evicted;
-                    if (cache_->used_bytes + aligned_est <= cache_->low_watermark_bytes) break;
+                    if (cache_->used_bytes + pre_need <= cache_->low_watermark_bytes) break;
                 }
             }
 
@@ -1109,7 +1018,7 @@ private:
             be_ssd_slot_path(cache_, slot_idx, spath, sizeof(spath));
         }
 
-        /* 2. Off-lock single-pass streaming write + PR #58 8-lane checksum via fixed 4 MiB bounce. */
+        /* 2. Off-lock single-pass streaming write + PR #58 8-lane checksum (+ optional NEON expsplit) via fixed 4 MiB bounce. */
         uint64_t seq = tmp_seq_.fetch_add(1ULL, std::memory_order_relaxed);
         snprintf(tpath, sizeof(tpath), "%s.%llu.tmp", spath, (unsigned long long)seq);
 
@@ -1123,7 +1032,7 @@ private:
         hdr.token_hash_lo = job.token_hash_lo;
         hdr.token_hash_hi = job.token_hash_hi;
         hdr.token_count   = job.token_count;
-        hdr.reserved      = 0u;
+        hdr.reserved      = job.ssd_flags;
 
         int fd = be_ssd_open_direct(tpath, 1, static_cast<int>(cache_->use_direct_io));
         if (fd < 0) {
@@ -1137,12 +1046,12 @@ private:
         {
             std::unique_lock<std::mutex> rlk(ring_slot0_mu_, std::defer_lock);
             if (ring_.num_slots() == 1u) rlk.lock();
-            rc = stream_write_single_pass_(
+            rc = be_ssd_stream_write_single_pass_flags(
                 fd, ring_.slot_ptr(0u), &hdr, sizeof(hdr),
                 offsetof(be_ssd_entry_hdr_t, payload_sum_lo),
                 offsetof(be_ssd_entry_hdr_t, payload_sum_hi),
                 job.tail_iovs.data(), job.tail_iovs.size(), payload_bytes,
-                &sum_lo, &sum_hi, &written_aligned);
+                job.ssd_flags, &sum_lo, &sum_hi, &written_aligned);
         }
         if (rc == 0) {
             int tr = ftruncate(fd, static_cast<off_t>(written_aligned));
@@ -1162,6 +1071,18 @@ private:
         /* 3. Atomic rename(2) + publish metadata into be_ssd_cache_t under brief cache_mu_. */
         {
             std::lock_guard<std::mutex> clk(cache_mu_);
+            if (written_aligned > cache_->budget_bytes) {
+                (void)unlink(tpath);
+                be_ssd_return_slot_free(cache_, slot_idx);
+                return -2;
+            }
+            while (cache_->used_bytes + written_aligned > cache_->budget_bytes) {
+                if (be_ssd_evict_one_oldest(cache_, 0) == BE_SSD_NONE) {
+                    (void)unlink(tpath);
+                    be_ssd_return_slot_free(cache_, slot_idx);
+                    return -3;
+                }
+            }
             if (rename(tpath, spath) != 0) {
                 (void)unlink(tpath);
                 be_ssd_return_slot_free(cache_, slot_idx);
@@ -1184,6 +1105,7 @@ private:
             slot_user_pinned_[slot_idx] = job.pinned ? 1u : 0u;
             s->active         = 1u;
             s->token_count    = job.token_count;
+            s->reserved_pad   = job.ssd_flags;
 
             be_ssd_hash_insert(cache_, slot_idx);
             be_ssd_push_head(cache_, slot_idx);
@@ -1196,6 +1118,8 @@ private:
         }
 
         *out_bytes_written += written_aligned;
+        *out_logical_written += payload_bytes;
+        if (job.ssd_flags != BE_SSD_FLAG_NONE) ++(*out_compressed_flushes);
         return 0;
     }
 
@@ -1247,8 +1171,17 @@ private:
                 ++stats_.checksum_rejects;
                 return -4;
             }
-            if (snap.payload_bytes > cap_bytes ||
-                snap.aligned_bytes < sizeof(be_ssd_entry_hdr_t) + snap.payload_bytes) {
+            if (!be_ssd_valid_codec_flags(snap.reserved_pad)) {
+                cache_->checksum_rejects++;
+                cache_->misses++;
+                std::lock_guard<std::mutex> slk(stats_mu_);
+                ++stats_.checksum_rejects;
+                return -4;
+            }
+            const uint64_t min_aligned = (snap.reserved_pad == BE_SSD_FLAG_NONE)
+                ? (sizeof(be_ssd_entry_hdr_t) + snap.payload_bytes)
+                : static_cast<uint64_t>(BE_SSD_ALIGN);
+            if (snap.payload_bytes > cap_bytes || snap.aligned_bytes < min_aligned) {
                 cache_->misses++;
                 return -2;
             }
@@ -1261,6 +1194,7 @@ private:
         int fd = be_ssd_open_direct(spath, 0, static_cast<int>(cache_->use_direct_io));
         int rc = 0;
         be_ssd_entry_hdr_t hdr{};
+        uint32_t cflags = BE_SSD_FLAG_NONE;
         uint64_t chk1 = 0ULL, chk2 = 0ULL;
         uint64_t phys = 0ULL;
 
@@ -1270,9 +1204,10 @@ private:
             const uint32_t rslot = (ring_.num_slots() >= 2u) ? 1u : 0u;
             std::mutex& rmu = (rslot == 1u) ? ring_slot1_mu_ : ring_slot0_mu_;
             std::lock_guard<std::mutex> rlk(rmu);
-            rc = stream_read_with_bounce_(
+            rc = be_ssd_stream_read_single_pass_auto(
                 fd, ring_.slot_ptr(rslot), snap.aligned_bytes,
-                &hdr, sizeof(hdr), iovs, n_iovs, snap.payload_bytes, &chk1, &chk2, &phys);
+                &hdr, sizeof(hdr), offsetof(be_ssd_entry_hdr_t, reserved), sizeof(hdr.reserved),
+                iovs, n_iovs, snap.payload_bytes, &cflags, &chk1, &chk2, &phys);
 #if defined(__linux__)
             (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif
@@ -1284,6 +1219,7 @@ private:
             hdr.version == BE_SSD_HDR_VERSION &&
             hdr.key_hash == key_hash &&
             hdr.payload_bytes == snap.payload_bytes &&
+            hdr.reserved == snap.reserved_pad &&
             (expected_model_tag == 0ULL || hdr.model_tag == expected_model_tag) &&
             ((expected_token_hash_lo == 0ULL && expected_token_hash_hi == 0ULL) ||
              (hdr.token_hash_lo == expected_token_hash_lo && hdr.token_hash_hi == expected_token_hash_hi)) &&
@@ -1297,7 +1233,10 @@ private:
             if (slot_read_pins_[slot_idx] == 0u) {
                 cache_->slots[slot_idx].pinned = slot_user_pinned_[slot_idx];
             }
-            if (rc != 0) {
+            if (rc == -4) {
+                cache_->checksum_rejects++;
+                cache_->misses++;
+            } else if (rc != 0) {
                 cache_->misses++;
             } else if (!valid_hdr) {
                 cache_->checksum_rejects++;
@@ -1335,24 +1274,41 @@ private:
         be_ssd_block_path(cache_, block_hash, bpath, sizeof(bpath));
         int fd = be_ssd_open_direct(bpath, 0, static_cast<int>(cache_->use_direct_io));
         if (fd < 0) return 1;
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(be_ssd_blk_hdr_t))) {
+            close(fd);
+            return 1;
+        }
 
-        const uint64_t aligned = be_ssd_align_up(sizeof(be_ssd_blk_hdr_t) + want_bytes);
         be_ssd_blk_hdr_t bh{};
+        uint32_t cflags = BE_SSD_FLAG_NONE;
         uint64_t chk1 = 0ULL, chk2 = 0ULL, phys = 0ULL;
         int rc = 0;
         {
             const uint32_t rslot = (ring_.num_slots() >= 2u) ? 1u : 0u;
             std::mutex& rmu = (rslot == 1u) ? ring_slot1_mu_ : ring_slot0_mu_;
             std::lock_guard<std::mutex> rlk(rmu);
-            rc = stream_read_with_bounce_(
-                fd, ring_.slot_ptr(rslot), aligned,
-                &bh, sizeof(bh), iovs, n_iovs, want_bytes, &chk1, &chk2, &phys);
+            rc = be_ssd_stream_read_single_pass_auto(
+                fd, ring_.slot_ptr(rslot), static_cast<uint64_t>(st.st_size),
+                &bh, sizeof(bh), offsetof(be_ssd_blk_hdr_t, reserved), sizeof(bh.reserved),
+                iovs, n_iovs, want_bytes, &cflags, &chk1, &chk2, &phys);
         }
 #if defined(__linux__)
         (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif
         close(fd);
         if (out_phys_read) *out_phys_read = phys;
+        if (rc == -4) {
+            {
+                std::lock_guard<std::mutex> clk(cache_mu_);
+                cache_->checksum_rejects++;
+            }
+            {
+                std::lock_guard<std::mutex> slk(stats_mu_);
+                ++stats_.checksum_rejects;
+            }
+            return -4;
+        }
         if (rc != 0) return rc;
 
         if (bh.magic != BE_SSD_BLK_MAGIC || bh.version != BE_SSD_BLK_VERSION ||
@@ -1414,19 +1370,21 @@ private:
             uint64_t blk_writes = 0ULL;
             uint64_t tail_writes = 0ULL;
             uint64_t written = 0ULL;
+            uint64_t logical_written = 0ULL;
+            uint64_t comp_flushes = 0ULL;
             int job_err = 0;
 
             for (const auto& qb : active_job_.blocks) {
                 const be_ssd_iov_t* biovs = (qb.iov_count > 0u)
                     ? (active_job_.block_iov_pool.data() + qb.iov_offset) : nullptr;
                 int brc = flush_single_block_(
-                    qb.block_hash, active_job_.model_tag, biovs, qb.iov_count,
-                    &dedup_hits, &blk_writes, &written);
+                    qb.block_hash, active_job_.model_tag, biovs, qb.iov_count, qb.ssd_flags,
+                    &dedup_hits, &blk_writes, &written, &logical_written, &comp_flushes);
                 if (brc != 0 && job_err == 0) job_err = brc;
             }
 
             if (!active_job_.tail_iovs.empty()) {
-                int trc = flush_tail_(active_job_, &written);
+                int trc = flush_tail_(active_job_, &written, &logical_written, &comp_flushes);
                 if (trc == 0) tail_writes = 1ULL;
                 else if (job_err == 0) job_err = trc;
             }
@@ -1438,12 +1396,14 @@ private:
                 std::lock_guard<std::mutex> slk(stats_mu_);
                 ++stats_.async_completed;
                 if (job_err != 0) ++stats_.async_errors;
-                stats_.bg_flush_ms      += flush_ms;
-                stats_.bg_flush_last_ms  = flush_ms;
-                stats_.block_dedup_hits += dedup_hits;
-                stats_.block_writes     += blk_writes;
-                stats_.tail_writes      += tail_writes;
-                stats_.bytes_written    += written;
+                stats_.bg_flush_ms           += flush_ms;
+                stats_.bg_flush_last_ms       = flush_ms;
+                stats_.block_dedup_hits      += dedup_hits;
+                stats_.block_writes          += blk_writes;
+                stats_.tail_writes           += tail_writes;
+                stats_.bytes_written         += written;
+                stats_.logical_bytes_written += logical_written;
+                stats_.compressed_flushes    += comp_flushes;
                 if (stats_.bg_flush_ms > 0.0) {
                     stats_.effective_write_gb_s =
                         static_cast<double>(stats_.bytes_written) / (stats_.bg_flush_ms * 1e6);
@@ -1461,7 +1421,7 @@ private:
 
     be_ssd_cache_t* cache_ = nullptr;
     BeMmapBounceRing ring_;
-    alignas(BE_SSD_ALIGN) uint8_t hdr_page_[BE_SSD_ALIGN]{};
+    std::atomic<uint32_t> default_ssd_flags_{BE_SSD_FLAG_NONE};
 
     std::mutex cache_mu_;
     std::vector<uint32_t> slot_read_pins_;
@@ -1744,6 +1704,7 @@ public:
         sketch_.init(std::max<size_t>(1024u, dense_n));
         gdsf_clock_          = 0.0;
         tick_                = 0ULL;
+        in_flight_done_epoch_ = 0ULL;
         current_request_id_  = 1ULL;
         stats_               = BeGlobalHotPoolStats{};
         stats_.total_gpu_slots      = total_gpu_slots_;
@@ -1833,12 +1794,42 @@ public:
     BeExpertIoPool* io_pool() const { return io_pool_; }
     BeShardFdCache* fd_cache() const { return fd_cache_; }
 
+    uint32_t total_pinned_slots() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        uint32_t sum = 0u;
+        for (const auto& gs : slots_) sum += gs.pin_count;
+        return sum;
+    }
+
+    uint32_t total_loading_slots() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return count_loading_slots_locked_();
+    }
+
+    uint32_t total_in_flight_bits() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        uint32_t sum = 0u;
+        for (uint64_t w : in_flight_bits_) {
+            sum += static_cast<uint32_t>(__builtin_popcountll(w));
+        }
+        return sum;
+    }
+
+    uint32_t free_slot_count() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return static_cast<uint32_t>(free_stack_.size());
+    }
+
     /*
      * Foreground demand acquire for executing layer `layer_id`:
      *  - O(1) hit -> pins slot, tracks cross-request / warmup / lookahead hits.
      *  - In-flight hit -> awaits active lookahead/warmup load (0 duplicate NVMe reads!).
      *  - Cold miss -> allocates/evicts global slot respecting per-layer top_k floors, runs
      *    ONE coalesced parallel pread via BeExpertIoPool.
+     *  - P0-22 All-or-Nothing Atomic Reservation: waits on `in_flight_cv_` without holding
+     *    partial pins/reservations when `loading` slots exist, and on `-ENOSPC` rolls back
+     *    100% of earlier `pin_count`s, `in_flight_bits_`, `loading`, `layer_resident_`, and
+     *    `free_stack_` entries cleanly (ZERO leaked pins or in-flight bits!).
      * Caller MUST call `release_experts()` when layer compute completes.
      */
     int acquire_experts(
@@ -1851,14 +1842,18 @@ public:
     {
         if (layer_id >= num_layers_ || !expert_ids || !out_slots || n_experts == 0u) return -EINVAL;
 
-        std::vector<uint32_t> unique_req;
-        unique_req.reserve(n_experts);
-        for (size_t i = 0u; i < n_experts; ++i) {
-            if (std::find(unique_req.begin(), unique_req.end(), expert_ids[i]) == unique_req.end()) {
-                unique_req.push_back(expert_ids[i]);
-            }
-        }
+        std::vector<uint32_t> unique_req(expert_ids, expert_ids + n_experts);
+        std::sort(unique_req.begin(), unique_req.end());
+        unique_req.erase(std::unique(unique_req.begin(), unique_req.end()), unique_req.end());
 
+        struct HitPinRecord {
+            int32_t slot_idx;
+            uint32_t expert_id;
+            uint8_t prev_source_tag;
+            uint64_t prev_request_id;
+        };
+        std::vector<HitPinRecord> hit_pins;
+        hit_pins.reserve(unique_req.size());
         std::vector<Reservation> to_load;
         to_load.reserve(unique_req.size());
         BeExpertDescriptor desc_copy{};
@@ -1867,51 +1862,110 @@ public:
             std::unique_lock<std::mutex> lk(mu_);
             if (!layer_configured_[layer_id]) return -ENOENT;
             desc_copy = layer_descs_[layer_id];
-            const uint64_t req_id = (request_id != 0ULL) ? request_id : current_request_id_;
             if (unique_req.size() > total_gpu_slots_) return -ENOSPC;
-
             for (uint32_t e : unique_req) {
                 if (e >= desc_copy.num_experts) return -EINVAL;
-                const size_t didx = dense_idx_(layer_id, e);
+            }
 
-                if (get_in_flight_locked_(didx)) {
-                    ++stats_.in_flight_dedup_hits;
-                    in_flight_cv_.wait(lk, [this, didx]() { return !get_in_flight_locked_(didx); });
+            auto rollback_partial_locked = [&]() {
+                for (const auto& hp : hit_pins) {
+                    GlobalSlot& hgs = slots_[static_cast<size_t>(hp.slot_idx)];
+                    if (hgs.pin_count > 0u) hgs.pin_count -= 1u;
+                    hgs.source_tag = hp.prev_source_tag;
                 }
+                hit_pins.clear();
 
-                const int32_t s = slot_table_[didx];
-                if (s >= 0) {
-                    GlobalSlot& gs = slots_[static_cast<size_t>(s)];
-                    ++stats_.cache_hits;
-                    if (gs.last_request_id != 0ULL && gs.last_request_id != req_id) {
+                if (!to_load.empty()) {
+                    for (const auto& r : to_load) {
+                        const size_t rdidx = dense_idx_(r.layer_id, r.expert_id);
+                        set_in_flight_locked_(rdidx, false);
+                        GlobalSlot& rgs = slots_[static_cast<size_t>(r.global_slot)];
+                        rgs.loading   = 0u;
+                        rgs.valid     = 0u;
+                        rgs.layer_id  = -1;
+                        rgs.expert_id = -1;
+                        if (rgs.pin_count > 0u) rgs.pin_count -= 1u;
+                        if (layer_resident_[r.layer_id] > 0u) layer_resident_[r.layer_id]--;
+                        free_stack_.push_back(static_cast<uint32_t>(r.global_slot));
+                    }
+                    to_load.clear();
+                    ++in_flight_done_epoch_;
+                    in_flight_cv_.notify_all();
+                }
+            };
+
+            for (;;) {
+                /* Wait for any in-flight target expert BEFORE holding any partial pins/slots
+                 * (eliminates AB-BA in-flight wait deadlocks across concurrent threads). */
+                bool waited_inflight = false;
+                for (uint32_t e : unique_req) {
+                    const size_t didx = dense_idx_(layer_id, e);
+                    if (get_in_flight_locked_(didx)) {
+                        ++stats_.in_flight_dedup_hits;
+                        in_flight_cv_.wait(lk, [this, didx]() { return !get_in_flight_locked_(didx); });
+                        waited_inflight = true;
+                        break;
+                    }
+                }
+                if (waited_inflight) continue;
+
+                const uint64_t req_id = (request_id != 0ULL) ? request_id : current_request_id_;
+                bool need_retry = false;
+                for (uint32_t e : unique_req) {
+                    const size_t didx = dense_idx_(layer_id, e);
+                    const int32_t s = slot_table_[didx];
+                    if (s >= 0) {
+                        GlobalSlot& gs = slots_[static_cast<size_t>(s)];
+                        hit_pins.push_back(HitPinRecord{s, e, gs.source_tag, gs.last_request_id});
+                        gs.source_tag = kSourceDemand;
+                        gs.pin_count += 1u;
+                    } else {
+                        const int32_t ns = allocate_or_evict_locked_(layer_id, e, /*allow_wtinylfu_reject=*/false);
+                        if (ns < 0) {
+                            rollback_partial_locked();
+                            if (count_loading_slots_locked_() > 0u) {
+                                const uint64_t seen_ep = in_flight_done_epoch_;
+                                in_flight_cv_.wait(lk, [this, seen_ep]() {
+                                    return in_flight_done_epoch_ != seen_ep || count_loading_slots_locked_() == 0u;
+                                });
+                                need_retry = true;
+                                break;
+                            }
+                            return -ENOSPC;
+                        }
+                        set_in_flight_locked_(didx, true);
+                        GlobalSlot& gs = slots_[static_cast<size_t>(ns)];
+                        gs.layer_id        = static_cast<int32_t>(layer_id);
+                        gs.expert_id       = static_cast<int32_t>(e);
+                        gs.loading         = 1u;
+                        gs.valid           = 0u;
+                        gs.source_tag      = kSourceDemand;
+                        gs.last_request_id = req_id;
+                        gs.pin_count      += 1u;
+                        layer_resident_[layer_id]++;
+                        to_load.push_back(Reservation{layer_id, e, ns, gs.uma_ptr});
+                    }
+                }
+                if (need_retry) continue;
+
+                /* All requested experts succeeded atomically: commit hit/miss telemetry & GDSF updates! */
+                stats_.cache_hits   += hit_pins.size();
+                stats_.cache_misses += to_load.size();
+                for (const auto& hp : hit_pins) {
+                    if (hp.prev_request_id != 0ULL && hp.prev_request_id != req_id) {
                         ++stats_.cross_request_hits;
                     }
-                    if (gs.source_tag == kSourceWarmup) {
+                    if (hp.prev_source_tag == kSourceWarmup) {
                         ++stats_.warmup_hits;
-                    } else if (gs.source_tag == kSourceStageL1) {
+                    } else if (hp.prev_source_tag == kSourceStageL1) {
                         ++stats_.lookahead_l1_hits;
-                    } else if (gs.source_tag == kSourceStageL2) {
+                    } else if (hp.prev_source_tag == kSourceStageL2) {
                         ++stats_.lookahead_l2_hits;
                     }
-                    gs.source_tag = kSourceDemand;
-                    touch_slot_locked_(s, layer_id, e, req_id, /*cross_req_boost=*/(gs.last_request_id != req_id));
-                    gs.pin_count += 1u;
-                } else {
-                    const int32_t ns = allocate_or_evict_locked_(layer_id, e, /*allow_wtinylfu_reject=*/false);
-                    if (ns < 0) return -ENOSPC;
-                    ++stats_.cache_misses;
-                    set_in_flight_locked_(didx, true);
-                    GlobalSlot& gs = slots_[static_cast<size_t>(ns)];
-                    gs.layer_id        = static_cast<int32_t>(layer_id);
-                    gs.expert_id       = static_cast<int32_t>(e);
-                    gs.loading         = 1u;
-                    gs.valid           = 0u;
-                    gs.source_tag      = kSourceDemand;
-                    gs.last_request_id = req_id;
-                    gs.pin_count      += 1u;
-                    layer_resident_[layer_id]++;
-                    to_load.push_back(Reservation{layer_id, e, ns, gs.uma_ptr});
+                    touch_slot_locked_(hp.slot_idx, layer_id, hp.expert_id, req_id,
+                                       /*cross_req_boost=*/(hp.prev_request_id != req_id));
                 }
+                break;
             }
         }
 
@@ -1955,17 +2009,16 @@ public:
                     }
                     set_in_flight_locked_(didx, false);
                 }
+                ++in_flight_done_epoch_;
             }
             in_flight_cv_.notify_all();
         }
 
         if (io_rc != 0) {
             std::lock_guard<std::mutex> lk(mu_);
-            for (uint32_t e : unique_req) {
-                int32_t s = slot_table_[dense_idx_(layer_id, e)];
-                if (s >= 0 && slots_[static_cast<size_t>(s)].pin_count > 0u) {
-                    slots_[static_cast<size_t>(s)].pin_count -= 1u;
-                }
+            for (const auto& hp : hit_pins) {
+                GlobalSlot& hgs = slots_[static_cast<size_t>(hp.slot_idx)];
+                if (hgs.pin_count > 0u) hgs.pin_count -= 1u;
             }
             return io_rc;
         }
@@ -2103,6 +2156,7 @@ public:
                 }
                 set_in_flight_locked_(didx, false);
             }
+            if (!reserved.empty()) ++in_flight_done_epoch_;
         }
         in_flight_cv_.notify_all();
     }
@@ -2250,6 +2304,14 @@ private:
         else   in_flight_bits_[didx >> 6u] &= ~(1ULL << (didx & 63u));
     }
 
+    inline uint32_t count_loading_slots_locked_() const {
+        uint32_t cnt = 0u;
+        for (const auto& gs : slots_) {
+            if (gs.loading != 0u) ++cnt;
+        }
+        return cnt;
+    }
+
     void touch_slot_locked_(
         int32_t slot_idx,
         uint32_t layer_id,
@@ -2373,6 +2435,7 @@ private:
     BeWTinyLfuSketch sketch_;
     double   gdsf_clock_ = 0.0;
     uint64_t tick_ = 0ULL;
+    uint64_t in_flight_done_epoch_ = 0ULL;
     uint64_t current_request_id_ = 1ULL;
     BeGlobalHotPoolStats stats_{};
 };

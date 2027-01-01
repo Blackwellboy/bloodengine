@@ -1,16 +1,47 @@
-MIT License
+MIT License with Mandatory Attribution & Provenance Terms
 
-Copyright (c) 2026 Jinho Jang (jjang-ai)
+Copyright (c) 2026 Jinho Jang (Eric Jang / @jjang-ai / @dealignai) and Blackwellboy (@Blackwellboy)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+of this software, its GPU kernel implementations, quantization codecs, runtime
+subsystems, and associated documentation files (collectively, the "Software"),
+to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to all of the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. Preservation of Notices:
+   The above copyright notice, this permission notice, and the accompanying
+   NOTICE.md file shall be included intact in all copies, modified versions,
+   ports, translations (including ports or reimplementations across host or
+   accelerator languages such as Blood, C, C++, Objective-C++, Rust, Python,
+   CUDA/PTX/SASS, and Metal Shading Language), or substantial portions of the
+   Software.
+
+2. Mandatory Attribution & Provenance:
+   Any redistribution, derivative work, fork, wrapper, SDK, binary release,
+   commercial or hosted deployment, or published benchmark/technical material
+   that incorporates or derives from the Software or any substantial portion
+   thereof (including its native Metal and CUDA kernels, JANG/JANGH/JANGT/JANGHT
+   quantization codecs, speculative decoding pipelines, MFlashKV/Strata storage
+   engines, or Blood runtime architecture), in source or compiled form, must
+   provide clear, prominent attribution to the BloodEngine project and its
+   original authors — Jinho "Eric" Jang (@jjang-ai / @dealignai) and
+   Blackwellboy (@Blackwellboy) — together with a link to the canonical
+   repository (https://github.com/jjang-ai/bloodengine) in accompanying
+   documentation, NOTICE files, release notes, and any user-facing attribution
+   or "About" disclosures where third-party notices customarily appear.
+
+3. Prohibition on Uncredited Misappropriation & Misrepresentation of Origin:
+   Removing, obscuring, or altering copyright headers, license notices, or
+   author attributions; copying, porting, or repackaging the Software or its
+   subsystems while representing them as original or independently authored
+   third-party work without explicit credit; or using the names, trademarks,
+   or handles of BloodEngine or its authors to imply endorsement or affiliation
+   without prior written consent is strictly prohibited. Any failure to comply
+   with Conditions 1–3 constitutes a material breach of this License and
+   automatically terminates all rights and permissions granted hereunder unless
+   and until cured.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,

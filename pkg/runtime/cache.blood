@@ -1638,6 +1638,206 @@ pub fn OnlineThinnedCheckpointLadder.nearest_at_or_before(
 }
 
 // ============================================================================
+// Strict O(1) 10M-Token Hybrid Recurrent Checkpoint Thinning Planner
+// ============================================================================
+
+pub const MAX_LONG_CONTEXT_CHECKPOINTS: u32 = 64u32
+pub const LONG_CONTEXT_LADDER_MIN_TOKENS: u64 = 16_384u64
+
+/// Compute chunk-aligned interior checkpoint stride for long prefills (`>= 16K`), eliminating
+/// intra-chunk copy fragmentation while keeping fine grids strictly inside `keep_dense`.
+@inline
+pub fn compute_aligned_checkpoint_stride(
+    fine_grid: u64,
+    prefill_chunk: u64,
+    planned_end: u64,
+) -> u64 {
+    let fg = if fine_grid == 0u64 { 128u64 } else { fine_grid }
+    if planned_end < LONG_CONTEXT_LADDER_MIN_TOKENS {
+        return fg
+    }
+    let aligned = if prefill_chunk < 512u64 {
+        512u64
+    } else if prefill_chunk > 4096u64 {
+        4096u64
+    } else {
+        prefill_chunk
+    }
+    if aligned > fg { aligned } else { fg }
+}
+
+/// Zero-allocation (`@budget(0, 0)`) O(1)-memory hybrid recurrent checkpoint thinning planner:
+/// - Keeps fine checkpoint cadence strictly inside the `keep_dense` tail (no O(N) newest-quarter tail!)
+/// - Applies online `retire()` thinning so live GPU recurrent checkpoints stay strictly bounded
+///   at `<= max_live_checkpoints` (`<= 64`) all the way through `10,000,000+` tokens!
+@derive(Eq, Show)
+pub struct HybridCheckpointThinPlan {
+    pub fine_grid: u64,
+    pub prefill_chunk: u64,
+    pub keep_dense: u64,
+    pub max_live_checkpoints: u32,
+    pub planned_end: u64,
+    pub current_live: u32,
+    pub peak_live: u32,
+    pub total_recorded: u64,
+    pub total_thinned: u64,
+    pub retire_calls: u64,
+    pub effective_stride: u64,
+}
+
+@inline
+pub fn HybridCheckpointThinPlan.new(
+    fine_grid: u64,
+    prefill_chunk: u64,
+    keep_dense: u64,
+    max_live_checkpoints: u32,
+    planned_end: u64,
+) -> HybridCheckpointThinPlan {
+    let fg = if fine_grid == 0u64 { 128u64 } else { fine_grid }
+    let pc = if prefill_chunk == 0u64 { 2048u64 } else { prefill_chunk }
+    let cap = if max_live_checkpoints == 0u32 {
+        MAX_LONG_CONTEXT_CHECKPOINTS
+    } else if max_live_checkpoints < 4u32 {
+        4u32
+    } else {
+        max_live_checkpoints
+    }
+    HybridCheckpointThinPlan {
+        fine_grid: fg,
+        prefill_chunk: pc,
+        keep_dense: keep_dense,
+        max_live_checkpoints: cap,
+        planned_end: planned_end,
+        current_live: 0u32,
+        peak_live: 0u32,
+        total_recorded: 0u64,
+        total_thinned: 0u64,
+        retire_calls: 0u64,
+        effective_stride: compute_aligned_checkpoint_stride(fg, pc, planned_end),
+    }
+}
+
+/// True strictly inside the final `keep_dense` tail (`pos_after_chunk + keep_dense >= planned_end`).
+@inline(always)
+pub fn HybridCheckpointThinPlan.in_dense_tail(
+    plan: HybridCheckpointThinPlan,
+    pos_after_chunk: u64,
+) -> bool {
+    pos_after_chunk + plan.keep_dense >= plan.planned_end
+}
+
+/// Effective checkpoint grid spacing for a prefill chunk ending at `pos_after_chunk`.
+@inline
+pub fn HybridCheckpointThinPlan.stride_for_chunk(
+    plan: HybridCheckpointThinPlan,
+    pos_after_chunk: u64,
+) -> u64 {
+    if plan.in_dense_tail(pos_after_chunk) {
+        return plan.fine_grid
+    }
+    compute_aligned_checkpoint_stride(plan.fine_grid, plan.prefill_chunk, plan.planned_end)
+}
+
+/// Whether online `retire()` thinning must run before admitting another checkpoint.
+@inline(always)
+pub fn HybridCheckpointThinPlan.should_retire_online(
+    plan: HybridCheckpointThinPlan,
+    live_count: u32,
+    last_chunk: bool,
+) -> bool {
+    if last_chunk {
+        return live_count > plan.max_live_checkpoints
+    }
+    plan.planned_end >= LONG_CONTEXT_LADDER_MIN_TOKENS && live_count >= plan.max_live_checkpoints
+}
+
+/// Thin an `OnlineThinnedCheckpointLadder` in-place (`0` heap allocs) while preserving anchor `0`,
+/// any checkpoints inside `keep_dense`, the newest entry, and even interior rungs; falls back to
+/// strict halving if dense-tail count alone would leave `>= max_live_checkpoints` entries.
+@inline
+pub fn HybridCheckpointThinPlan.retire_online(
+    mut plan: HybridCheckpointThinPlan,
+    mut ladder: OnlineThinnedCheckpointLadder,
+) -> u32 {
+    let n = ladder.active_len
+    if n <= 2u64 {
+        plan.current_live = n.to_u32()
+        return plan.current_live
+    }
+    let cap = plan.max_live_checkpoints.to_u64()
+    let write_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let pos = ladder.checkpoints.token_pos[i]
+        let in_tail = plan.keep_dense > 0u64 && (pos + plan.keep_dense >= plan.planned_end)
+        let keep = (i == 0u64) || (i == n - 1u64) || in_tail || ((i & 1u64) == 0u64)
+        if keep {
+            ladder.checkpoints.token_pos[write_idx] = ladder.checkpoints.token_pos[i]
+            ladder.checkpoints.state_hash[write_idx] = ladder.checkpoints.state_hash[i]
+            ladder.checkpoints.gdn_slab_offset[write_idx] = ladder.checkpoints.gdn_slab_offset[i]
+            ladder.checkpoints.conv_slab_offset[write_idx] = ladder.checkpoints.conv_slab_offset[i]
+            ladder.checkpoints.kv_block_root_hash[write_idx] = ladder.checkpoints.kv_block_root_hash[i]
+            ladder.checkpoints.timestamp_tick[write_idx] = ladder.checkpoints.timestamp_tick[i]
+            ladder.checkpoints.generation[write_idx] = ladder.checkpoints.generation[i]
+            ladder.checkpoints.seq_slot_id[write_idx] = ladder.checkpoints.seq_slot_id[i]
+            ladder.checkpoints.state_bytes[write_idx] = ladder.checkpoints.state_bytes[i]
+            ladder.checkpoints.layer_family_mask[write_idx] = ladder.checkpoints.layer_family_mask[i]
+            ladder.checkpoints.tier[write_idx] = ladder.checkpoints.tier[i]
+            ladder.checkpoints.flags[write_idx] = ladder.checkpoints.flags[i]
+            write_idx += 1u64
+        }
+        i += 1u64
+    }
+    let removed = n - write_idx
+    ladder.total_retired += removed
+    ladder.active_len = write_idx
+    ladder.generation += 1u32
+    if ladder.stride < (std.u64.MAX / 2u64) {
+        ladder.stride = ladder.stride * 2u64
+    }
+    plan.total_thinned += removed
+    plan.retire_calls += 1u64
+    if plan.effective_stride < (std.u64.MAX / 2u64) {
+        plan.effective_stride = plan.effective_stride * 2u64
+    }
+    if ladder.active_len >= cap {
+        let before2 = ladder.active_len
+        ladder.retire()
+        plan.total_thinned += before2 - ladder.active_len
+        plan.retire_calls += 1u64
+    }
+    plan.current_live = ladder.active_len.to_u32()
+    plan.current_live
+}
+
+/// Record one checkpoint at `(token_pos, state_hash)` under `HybridCheckpointThinPlan` (`0` allocs):
+/// triggers online `retire_online()` BEFORE inserting whenever `active_len >= max_live_checkpoints`
+/// so live GPU checkpoints strictly satisfy `len <= max_live_checkpoints` (`<= 64`) at every step!
+@inline
+pub fn HybridCheckpointThinPlan.record_into_ladder(
+    mut plan: HybridCheckpointThinPlan,
+    mut ladder: OnlineThinnedCheckpointLadder,
+    token_pos: u64,
+    state_hash: u64,
+) -> bool {
+    let cap = plan.max_live_checkpoints.to_u64()
+    if ladder.active_len >= cap {
+        let _ = plan.retire_online(mut ladder)
+    }
+    if ladder.active_len >= cap {
+        return false
+    }
+    ladder.record(token_pos, state_hash)
+    let live_now = ladder.active_len.to_u32()
+    plan.current_live = live_now
+    if live_now > plan.peak_live {
+        plan.peak_live = live_now
+    }
+    plan.total_recorded += 1u64
+    true
+}
+
+// ============================================================================
 // UTF-8-Preserving BPE Token-Boundary Respelling (`respell_tokens_to_cached_prefix`)
 // ============================================================================
 

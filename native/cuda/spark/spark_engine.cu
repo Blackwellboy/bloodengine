@@ -45,12 +45,15 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <map>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <string>
 #include <unordered_map>
@@ -2356,6 +2359,392 @@ struct Ds41Runtime;
 struct Glm54Runtime;
 struct Kimi31Runtime;
 
+/* ============================================================================
+ * Dedicated Background Async Terminal-Wait SSD Prefix Flusher + Bounded
+ * Reusable Ping-Pong Staging Buffer (Zero-Heap-Explosion & Full Coherence!)
+ * ============================================================================ */
+struct BeAsyncSsdFlusher {
+    /* Zero-init-free bounded staging buffer (avoids multi-ms CPU memset of 100-400 MiB before D2H DMA!) */
+    struct StagingBuf {
+        std::unique_ptr<uint8_t[]> ptr;
+        size_t cap = 0u;
+        size_t len = 0u;
+
+        uint8_t* data() noexcept { return ptr.get(); }
+        const uint8_t* data() const noexcept { return ptr.get(); }
+        size_t size() const noexcept { return len; }
+        size_t capacity() const noexcept { return cap; }
+        void clear() noexcept { len = 0u; }
+        void reset() noexcept { ptr.reset(); cap = 0u; len = 0u; }
+        void swap(StagingBuf& o) noexcept {
+            ptr.swap(o.ptr);
+            std::swap(cap, o.cap);
+            std::swap(len, o.len);
+        }
+        bool allocate_exact(size_t new_cap, size_t new_len) noexcept {
+            reset();
+            if (new_cap == 0u) return true;
+            std::unique_ptr<uint8_t[]> nb(new (std::nothrow) uint8_t[new_cap]);
+            if (!nb) return false;
+            ptr = std::move(nb);
+            cap = new_cap;
+            len = new_len;
+            return true;
+        }
+    };
+
+    struct FlushJob {
+        /* Main KV prefix entry */
+        uint64_t pfx_key = 0;
+        uint64_t save_parent = 0;
+        uint32_t seq = 0;
+        uint64_t model_tag = 0;
+        uint64_t tok_lo = 0;
+        uint64_t tok_hi = 0;
+        size_t   main_bytes = 0;
+        StagingBuf main_buf;
+
+        /* Optional 4K / 256-token aligned checkpoint sliced zero-copy via scatter-gather iov */
+        bool     has_ckpt = false;
+        uint32_t ckpt_n = 0;
+        uint64_t ckpt_key = 0;
+        uint64_t ckpt_parent = 0;
+        uint64_t ckpt_lo = 0;
+        uint64_t ckpt_hi = 0;
+        size_t   ckpt_pay = 0;
+        uint64_t ckpt_need_2x = 0;
+        uint32_t slice_blocks = 0;
+        size_t   slice_data_stride = 0;
+        size_t   slice_scale_stride = 0;
+
+        /* Optional companion DFlash2 circular-ring KV entry */
+        bool     has_df2 = false;
+        uint64_t df2_key = 0;
+        uint64_t df2_parent = 0;
+        uint64_t df2_model = 0;
+        size_t   df2_bytes = 0;
+        uint64_t df2_both_bytes = 0;
+        StagingBuf df2_buf;
+    };
+
+    BeAsyncSsdFlusher() = default;
+    ~BeAsyncSsdFlusher() { stop_and_drain(); }
+    BeAsyncSsdFlusher(const BeAsyncSsdFlusher&) = delete;
+    BeAsyncSsdFlusher& operator=(const BeAsyncSsdFlusher&) = delete;
+
+    using TestIoHook = void (*)(void* ctx);
+
+    void set_test_io_hook(TestIoHook fn, void* ctx) {
+        drain();
+        std::lock_guard<std::mutex> lk(mu_);
+        test_io_hook_ = fn;
+        test_io_ctx_  = ctx;
+    }
+
+    uint64_t jobs_submitted() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return jobs_submitted_;
+    }
+
+    uint64_t jobs_completed() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return jobs_completed_;
+    }
+
+    size_t staging_main_capacity() const { return fg_main_buf_.capacity(); }
+    size_t staging_df2_capacity() const  { return fg_df2_buf_.capacity(); }
+
+    static bool async_flush_enabled() {
+        const char* v = std::getenv("BE_SSD_ASYNC_FLUSH");
+        if (!v || v[0] == '\0') return true;
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 &&
+               std::strcmp(v, "false") != 0 && std::strcmp(v, "no") != 0;
+    }
+
+    static void drain_cb(void* ctx) {
+        if (ctx) static_cast<BeAsyncSsdFlusher*>(ctx)->drain();
+    }
+
+    void attach(be_ssd_cache_t* cache) {
+        stop_and_drain();
+        if (!cache) return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cache_ = cache;
+            const uint64_t b = cache->budget_bytes;
+            retain_main_cap_ = static_cast<size_t>(std::min<uint64_t>(512ULL << 20, std::max<uint64_t>(64ULL << 20, b)));
+            retain_df2_cap_  = static_cast<size_t>(std::min<uint64_t>(64ULL << 20, std::max<uint64_t>(16ULL << 20, b / 4ULL)));
+            be_ssd_cache_get_stats_nodrain(cache_, &last_stats_);
+            cache_->pre_read_drain = &BeAsyncSsdFlusher::drain_cb;
+            cache_->pre_read_ctx   = this;
+        }
+        if (async_flush_enabled()) {
+            ensure_worker_started();
+        }
+    }
+
+    void ensure_worker_started() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!started_ && cache_) {
+            stop_ = false;
+            worker_ = std::thread(&BeAsyncSsdFlusher::worker_loop, this);
+            started_ = true;
+        }
+    }
+
+    void drain() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&]() { return !has_pending_ && !busy_; });
+    }
+
+    void stop_and_drain() {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (started_) {
+                stop_ = true;
+                cv_work_.notify_all();
+                to_join = std::move(worker_);
+                started_ = false;
+            }
+        }
+        if (to_join.joinable()) {
+            to_join.join();
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (cache_ && cache_->pre_read_ctx == this) {
+                cache_->pre_read_drain = nullptr;
+                cache_->pre_read_ctx   = nullptr;
+            }
+            stop_ = false;
+            has_pending_ = false;
+            busy_ = false;
+            job_.main_buf.reset();
+            job_.df2_buf.reset();
+            std::vector<be_ssd_iov_t>().swap(worker_iovs_);
+            cache_ = nullptr;
+        }
+        fg_main_buf_.reset();
+        fg_df2_buf_.reset();
+    }
+
+    uint8_t* acquire_main_staging(size_t need_bytes) {
+        drain();
+        return prepare_buf(fg_main_buf_, job_.main_buf, need_bytes, retain_main_cap_);
+    }
+
+    uint8_t* acquire_df2_staging(size_t need_bytes) {
+        drain();
+        return prepare_buf(fg_df2_buf_, job_.df2_buf, need_bytes, retain_df2_cap_);
+    }
+
+    void refresh_stats_after_fg_op() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (cache_ && !has_pending_ && !busy_) {
+            be_ssd_cache_get_stats_nodrain(cache_, &last_stats_);
+        }
+    }
+
+    void get_stats_snapshot(be_ssd_cache_stats_t* out) const {
+        if (!out) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (cache_ && !has_pending_ && !busy_) {
+            be_ssd_cache_get_stats_nodrain(cache_, out);
+        } else {
+            *out = last_stats_;
+        }
+    }
+
+    void submit_async(FlushJob& meta) {
+        drain();
+        ensure_worker_started();
+        meta.main_buf.swap(fg_main_buf_);
+        if (meta.has_df2) {
+            meta.df2_buf.swap(fg_df2_buf_);
+        } else {
+            meta.df2_buf.clear();
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!cache_ || !started_) {
+                fg_main_buf_.swap(meta.main_buf);
+                if (meta.has_df2) fg_df2_buf_.swap(meta.df2_buf);
+                return;
+            }
+            be_ssd_cache_get_stats_nodrain(cache_, &last_stats_);
+            job_ = std::move(meta);
+            has_pending_ = true;
+            ++jobs_submitted_;
+        }
+        cv_work_.notify_one();
+    }
+
+    void execute_sync(FlushJob& meta) {
+        drain();
+        if (!cache_) return;
+        meta.main_buf.swap(fg_main_buf_);
+        if (meta.has_df2) {
+            meta.df2_buf.swap(fg_df2_buf_);
+        } else {
+            meta.df2_buf.clear();
+        }
+        execute_job(meta);
+        if (meta.main_buf.capacity() <= retain_main_cap_) {
+            fg_main_buf_.swap(meta.main_buf);
+        }
+        if (meta.has_df2 && meta.df2_buf.capacity() <= retain_df2_cap_) {
+            fg_df2_buf_.swap(meta.df2_buf);
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            be_ssd_cache_get_stats_nodrain(cache_, &last_stats_);
+            ++jobs_submitted_;
+            ++jobs_completed_;
+        }
+    }
+
+private:
+    static uint8_t* prepare_buf(StagingBuf& fg, StagingBuf& recycled,
+                                size_t need_bytes, size_t retain_cap) {
+        if (recycled.capacity() > fg.capacity()) {
+            fg.swap(recycled);
+        }
+        if (recycled.capacity() > 0u) {
+            recycled.reset();
+        }
+        if (need_bytes == 0u) {
+            fg.clear();
+            return nullptr;
+        }
+        if (need_bytes > fg.capacity()) {
+            /* Free old smaller allocation first to prevent 2x peak RAM spike during growth */
+            size_t alloc_cap = need_bytes;
+            if (need_bytes >= (4ULL << 20) && need_bytes < retain_cap) {
+                const size_t rounded = (need_bytes + (4ULL << 20) - 1u) & ~((4ULL << 20) - 1u);
+                alloc_cap = std::min(rounded, retain_cap);
+            }
+            if (!fg.allocate_exact(alloc_cap, need_bytes)) return nullptr;
+        } else if ((fg.capacity() > retain_cap && need_bytes * 2u <= fg.capacity()) ||
+                   (fg.capacity() > (32ULL << 20) && need_bytes * 4u <= fg.capacity())) {
+            /* Shrink cleanly after an unusually large turn so spike RAM is never pinned */
+            if (!fg.allocate_exact(need_bytes, need_bytes)) return nullptr;
+        } else {
+            /* Fast path: 0 heap allocations and 0 CPU zero-fill bytes */
+            fg.len = need_bytes;
+        }
+        return fg.data();
+    }
+
+    void execute_job(const FlushJob& job) {
+        if (!cache_ || job.main_bytes == 0u || job.main_buf.size() < job.main_bytes) return;
+        if (test_io_hook_) test_io_hook_(test_io_ctx_);
+
+        const bool saved = be_ssd_cache_put_tagged(
+            cache_, job.pfx_key, job.save_parent, job.seq,
+            job.model_tag, job.tok_lo, job.tok_hi,
+            job.main_buf.data(), job.main_bytes, 0u) == 0;
+
+        if (job.has_ckpt && job.ckpt_n > 0u && job.ckpt_n < job.seq && job.ckpt_pay > 0u &&
+            cache_->budget_bytes >= job.ckpt_need_2x &&
+            be_ssd_find_by_key(cache_, job.ckpt_key) == BE_SSD_NONE) {
+            worker_iovs_.clear();
+            worker_iovs_.reserve(static_cast<size_t>(job.slice_blocks) * 4u);
+            const uint8_t* src = job.main_buf.data();
+            size_t src_off = 0u;
+            size_t dst_tot = 0u;
+            bool ok = (job.slice_blocks > 0u);
+            for (uint32_t blk = 0u; ok && blk < job.slice_blocks; ++blk) {
+                auto push_part = [&](size_t stride) {
+                    if (!stride) return;
+                    const size_t src_len = static_cast<size_t>(job.seq) * stride;
+                    const size_t dst_len = static_cast<size_t>(job.ckpt_n) * stride;
+                    if (src_off + src_len > job.main_bytes) { ok = false; return; }
+                    be_ssd_iov_t iv{};
+                    iv.ptr = const_cast<uint8_t*>(src + src_off);
+                    iv.len = dst_len;
+                    worker_iovs_.push_back(iv);
+                    src_off += src_len;
+                    dst_tot += dst_len;
+                };
+                push_part(job.slice_data_stride);
+                push_part(job.slice_data_stride);
+                push_part(job.slice_scale_stride);
+                push_part(job.slice_scale_stride);
+            }
+            if (ok && dst_tot == job.ckpt_pay && !worker_iovs_.empty()) {
+                (void)be_ssd_cache_put_iov(
+                    cache_, job.ckpt_key, job.ckpt_parent, job.ckpt_n,
+                    job.model_tag, job.ckpt_lo, job.ckpt_hi,
+                    worker_iovs_.data(), worker_iovs_.size(), 0u);
+            }
+        }
+
+        if (saved && job.has_df2 && job.df2_bytes > 0u &&
+            job.df2_buf.size() >= job.df2_bytes &&
+            job.df2_both_bytes <= cache_->low_watermark_bytes) {
+            (void)be_ssd_cache_put_tagged(
+                cache_, job.df2_key, job.df2_parent, job.seq,
+                job.df2_model, job.tok_lo, job.tok_hi,
+                job.df2_buf.data(), job.df2_bytes, 0u);
+        }
+    }
+
+    void worker_loop() {
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_work_.wait(lk, [&]() { return stop_ || has_pending_; });
+                if (stop_ && !has_pending_) break;
+                has_pending_ = false;
+                busy_ = true;
+            }
+
+            execute_job(job_);
+
+            if (job_.main_buf.capacity() > retain_main_cap_) {
+                job_.main_buf.reset();
+            }
+            if (job_.df2_buf.capacity() > retain_df2_cap_) {
+                job_.df2_buf.reset();
+            }
+
+            be_ssd_cache_stats_t snap{};
+            if (cache_) be_ssd_cache_get_stats_nodrain(cache_, &snap);
+
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                last_stats_ = snap;
+                ++jobs_completed_;
+                busy_ = false;
+            }
+            cv_done_.notify_all();
+        }
+    }
+
+    be_ssd_cache_t* cache_ = nullptr;
+    size_t retain_main_cap_ = 512ULL << 20;
+    size_t retain_df2_cap_  = 64ULL << 20;
+    StagingBuf fg_main_buf_;
+    StagingBuf fg_df2_buf_;
+    std::vector<be_ssd_iov_t> worker_iovs_;
+
+    mutable std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::thread worker_;
+    bool started_ = false;
+    bool stop_ = false;
+    bool has_pending_ = false;
+    bool busy_ = false;
+    FlushJob job_{};
+    be_ssd_cache_stats_t last_stats_{};
+    uint64_t jobs_submitted_ = 0;
+    uint64_t jobs_completed_ = 0;
+    TestIoHook test_io_hook_ = nullptr;
+    void* test_io_ctx_ = nullptr;
+};
+
 struct be_engine {
     be_engine_opts_t opts{};
     be_engine_info_t info{};
@@ -2505,10 +2894,17 @@ struct be_engine {
     cudaGraphExec_t verify_execs[17]{};
     uint64_t verify_graph_launches[17]{};
 
-    /* Bounded O(1) Oldest-Cache Evicting SSD Prefix Cache (O_DIRECT + slab recycling) */
+    /* Persistent single-step SpecDec state (be_engine_prefill_greedy / be_engine_decode_step_greedy) */
+    uint8_t* d_step_rec_snap = nullptr;
+    size_t   step_rec_snap_bytes = 0u;
+    bool     step_rec_snap_failed = false;
+    std::vector<int32_t> step_history;
+
+    /* Bounded O(1) Oldest-Cache Evicting SSD Prefix Cache (O_DIRECT + slab recycling + async flush) */
     uint64_t prefix_model = 0;
     bool has_ssd_cache = false;
     be_ssd_cache_t ssd_cache{};
+    BeAsyncSsdFlusher ssd_flusher;
 
     /* Per-Component GPU Event Profiler (--profile-ms) & Exact Kernel Launch Counter */
     enum ProfBucket : uint8_t {
@@ -7390,6 +7786,7 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         uint64_t b_bytes = static_cast<uint64_t>(opts->ssd_cache_mb ? opts->ssd_cache_mb : 512u) << 20;
         if (be_ssd_cache_init(&e->ssd_cache, opts->ssd_cache_dir, b_bytes, 256u, opts->use_direct_io) == 0) {
             e->has_ssd_cache = true;
+            e->ssd_flusher.attach(&e->ssd_cache);
         }
     }
 
@@ -7522,6 +7919,7 @@ extern "C" void be_engine_free(be_engine_t *e) {
 #ifdef BE_HAS_BLACKWELL
     if (e->bw_ctx) { be_bw_ctx_destroy(e->bw_ctx); e->bw_ctx = nullptr; }
 #endif
+    e->ssd_flusher.stop_and_drain();
     if (e->has_ssd_cache) be_ssd_cache_free(&e->ssd_cache);
     for (int w = 0; w <= 16; ++w) {
         if (e->verify_graph_ready[w]) {
@@ -7529,6 +7927,11 @@ extern "C" void be_engine_free(be_engine_t *e) {
             cudaGraphDestroy(e->verify_graphs[w]);
             e->verify_graph_ready[w] = false;
         }
+    }
+    if (e->d_step_rec_snap) {
+        cudaFree(e->d_step_rec_snap);
+        e->d_step_rec_snap = nullptr;
+        e->step_rec_snap_bytes = 0u;
     }
     if (e->h_tok_pin) cudaFreeHost(e->h_tok_pin);
     if (e->h_pos_pin) cudaFreeHost(e->h_pos_pin);
@@ -7567,6 +7970,8 @@ extern "C" int32_t be_engine_reset_state(be_engine_t *e) {
     if (e->ds41_rt)   e->ds41_rt->reset_state(e);
     if (e->glm54_rt)  e->glm54_rt->reset_state(e);
     if (e->kimi31_rt) e->kimi31_rt->reset_state(e);
+    e->step_rec_snap_failed = false;
+    e->step_history.clear();
     cudaStreamSynchronize(e->stream);
     return BE_OK;
 }
@@ -7718,11 +8123,20 @@ static size_t prefix_bytes(const be_engine* e, uint32_t seq) {
     return e->info.kv_bytes / e->opts.max_batch_size / e->opts.max_seq_len * seq;
 }
 
-static bool copy_prefix(be_engine* e, uint32_t seq, uint8_t* host, bool restore) {
+static void prefix_slice_layout(const be_engine* e, uint32_t* out_blocks, size_t* out_data, size_t* out_scales) {
     const size_t kvh = e->kv_heads_loc, hd = e->info.head_dim, gph = hd >> 5u;
     const size_t data = kvh * (e->opts.kv_mode == BE_KV_FP8_DEFAULT ? hd :
                               e->opts.kv_mode == BE_KV_BF16 ? hd * 2 : gph * 16);
     const size_t scales = e->opts.kv_mode == BE_KV_BF16 ? 0 : kvh * gph * 4;
+    if (out_blocks) *out_blocks = static_cast<uint32_t>(e->layers.size()) * e->num_loops;
+    if (out_data)   *out_data   = data;
+    if (out_scales) *out_scales = scales;
+}
+
+static bool copy_prefix(be_engine* e, uint32_t seq, uint8_t* host, bool restore) {
+    if (!e || !host) return false;
+    size_t data = 0u, scales = 0u;
+    prefix_slice_layout(e, nullptr, &data, &scales);
     if (restore && scales > 0u) {
         /* Guard restored FP32 KV scales against NaN/Inf corruption before uploading to GPU. */
         const uint8_t* scan = host;
@@ -7743,8 +8157,8 @@ static bool copy_prefix(be_engine* e, uint32_t seq, uint8_t* host, bool restore)
                 if (!stride) return true;
                 uint8_t* dev = static_cast<uint8_t*>(base) + offset * stride;
                 size_t bytes = seq * stride;
-                auto rc = restore ? cudaMemcpy(dev, host, bytes, cudaMemcpyHostToDevice)
-                                  : cudaMemcpy(host, dev, bytes, cudaMemcpyDeviceToHost);
+                auto rc = restore ? cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, e->stream)
+                                  : cudaMemcpyAsync(host, dev, bytes, cudaMemcpyDeviceToHost, e->stream);
                 host += bytes;
                 return rc == cudaSuccess;
             };
@@ -7752,33 +8166,7 @@ static bool copy_prefix(be_engine* e, uint32_t seq, uint8_t* host, bool restore)
                 !copy(L.d_k_scale, scales) || !copy(L.d_v_scale, scales)) return false;
         }
     }
-    return true;
-}
-
-/* Slice a shorter dst_seq prefix directly from an already-downloaded src_seq host KV buffer (0 extra GPU D2H!). */
-static bool slice_prefix(const be_engine* e, uint32_t src_seq, const uint8_t* src_host,
-                         uint32_t dst_seq, uint8_t* dst_host)
-{
-    if (!e || !src_host || !dst_host || dst_seq == 0u || dst_seq > src_seq) return false;
-    const size_t kvh = e->kv_heads_loc, hd = e->info.head_dim, gph = hd >> 5u;
-    const size_t data = kvh * (e->opts.kv_mode == BE_KV_FP8_DEFAULT ? hd :
-                              e->opts.kv_mode == BE_KV_BF16 ? hd * 2 : gph * 16);
-    const size_t scales = e->opts.kv_mode == BE_KV_BF16 ? 0 : kvh * gph * 4;
-    for (size_t li = 0u; li < e->layers.size(); ++li) {
-        for (uint32_t loop = 0u; loop < e->num_loops; ++loop) {
-            auto copy_part = [&](size_t stride) {
-                if (!stride) return;
-                memcpy(dst_host, src_host, static_cast<size_t>(dst_seq) * stride);
-                src_host += static_cast<size_t>(src_seq) * stride;
-                dst_host += static_cast<size_t>(dst_seq) * stride;
-            };
-            copy_part(data);
-            copy_part(data);
-            copy_part(scales);
-            copy_part(scales);
-        }
-    }
-    return true;
+    return cudaStreamSynchronize(e->stream) == cudaSuccess;
 }
 
 static int32_t save_prefix(be_engine* e, const char* path, uint32_t seq_len, double* out_ms,
@@ -7959,8 +8347,8 @@ static bool copy_df2_prefix(be_engine* e, uint32_t seq, uint8_t* host, bool rest
                     if (!part[i]) continue;
                     uint8_t* at = dev + static_cast<size_t>(kh) * head_stride + (i ? 0u : first * row_bytes);
                     const size_t n = part[i] * row_bytes;
-                    if ((restore ? cudaMemcpy(at, host, n, cudaMemcpyHostToDevice)
-                                 : cudaMemcpy(host, at, n, cudaMemcpyDeviceToHost)) != cudaSuccess) return false;
+                    if ((restore ? cudaMemcpyAsync(at, host, n, cudaMemcpyHostToDevice, e->stream)
+                                 : cudaMemcpyAsync(host, at, n, cudaMemcpyDeviceToHost, e->stream)) != cudaSuccess) return false;
                     host += n;
                 }
             }
@@ -7968,7 +8356,7 @@ static bool copy_df2_prefix(be_engine* e, uint32_t seq, uint8_t* host, bool rest
         };
         if (!xfer(L.d_k_cache) || !xfer(L.d_v_cache)) return false;
     }
-    return true;
+    return cudaStreamSynchronize(e->stream) == cudaSuccess;
 }
 
 static int32_t save_df2_prefix_file(be_engine* e, const char* path, uint32_t seq_len, double* out_ms,
@@ -8102,6 +8490,10 @@ extern "C" int32_t be_engine_generate(
     bool df2_restored = false;
     uint64_t pfx_key = 0, parent_key = 0, hit_key = 0, pfx_tok_lo = 0, pfx_tok_hi = 0;
     if (pay && e->has_ssd_cache) {
+        /* Coherence barrier: ensure any prior turn's async SSD prefix flush has completed
+         * before inspecting slots, probing keys, or reading payloads from e->ssd_cache. */
+        e->ssd_flusher.drain();
+
         std::vector<uint32_t> cand_lens;
         cand_lens.reserve(64u + e->ssd_cache.active_entries);
         cand_lens.push_back(seq);
@@ -8162,26 +8554,28 @@ extern "C" int32_t be_engine_generate(
             if (cand_n != seq) {
                 be_ssd_hash_tokens_128(prompt_ids, cand_n, e->prefix_model, &c_lo, &c_hi);
             }
-            std::vector<uint8_t> buf(cand_pay);
+            uint8_t* load_buf = e->ssd_flusher.acquire_main_staging(cand_pay);
+            if (!load_buf) continue;
             size_t bytes = 0;
             uint32_t tokens = 0;
             if (be_ssd_cache_get_tagged(&e->ssd_cache, cand_k, e->prefix_model, c_lo, c_hi, cand_n,
-                                        buf.data(), cand_pay, &bytes, &tokens) == 0 &&
-                bytes == cand_pay && tokens == cand_n && copy_prefix(e, cand_n, buf.data(), true)) {
+                                        load_buf, cand_pay, &bytes, &tokens) == 0 &&
+                bytes == cand_pay && tokens == cand_n && copy_prefix(e, cand_n, load_buf, true)) {
                 start_pos = st.prefix_hit_tokens = cand_n;
                 hit_key = cand_k;
                 if (df2_prefix_on && enable_ngram_spec != 0u && e->df2.loaded) {
                     const size_t df2_pay = df2_prefix_bytes(e, cand_n);
                     if (df2_pay > 0u) {
-                        std::vector<uint8_t> df2_buf(df2_pay);
+                        uint8_t* df2_load_buf = e->ssd_flusher.acquire_df2_staging(df2_pay);
                         size_t dbytes = 0;
                         uint32_t dtokens = 0;
                         constexpr uint64_t kDf2Salt = 0x4446324B56504658ULL;
                         const uint64_t df2_key = cand_k ^ kDf2Salt;
                         const uint64_t df2_model = e->prefix_model ^ df2_prefix_sig(e->df2) ^ kDf2Salt;
-                        if (be_ssd_cache_get_tagged(&e->ssd_cache, df2_key, df2_model, c_lo, c_hi, cand_n,
-                                                    df2_buf.data(), df2_pay, &dbytes, &dtokens) == 0 &&
-                            dbytes == df2_pay && dtokens == cand_n && copy_df2_prefix(e, cand_n, df2_buf.data(), true)) {
+                        if (df2_load_buf &&
+                            be_ssd_cache_get_tagged(&e->ssd_cache, df2_key, df2_model, c_lo, c_hi, cand_n,
+                                                    df2_load_buf, df2_pay, &dbytes, &dtokens) == 0 &&
+                            dbytes == df2_pay && dtokens == cand_n && copy_df2_prefix(e, cand_n, df2_load_buf, true)) {
                             df2_restored = true;
                         }
                     }
@@ -8191,6 +8585,7 @@ extern "C" int32_t be_engine_generate(
             }
         }
         if (!any_in_index && start_pos == 0u) e->ssd_cache.misses++;
+        e->ssd_flusher.refresh_stats_after_fg_op();
     } else if (use_file) {
         if (load_prefix(e, ssd_prefix_path, &start_pos, &st.ssd_load_ms, prompt_ids, prompt_len) == BE_OK) {
             st.prefix_hit_tokens = start_pos;
@@ -8288,44 +8683,65 @@ extern "C" int32_t be_engine_generate(
     const bool df2_window_exact = use_df2 && (start_pos == 0u || df2_restored) && (e->df2.kv_len == prompt_len);
     if (start_pos < seq && pay && e->has_ssd_cache) {
         auto t0 = std::chrono::steady_clock::now();
-        std::vector<uint8_t> buf(pay);
-        if (copy_prefix(e, seq, buf.data(), false)) {
-            const uint64_t save_parent = hit_key ? hit_key : parent_key;
-            const bool saved = be_ssd_cache_put_tagged(&e->ssd_cache, pfx_key, save_parent, seq,
-                                          e->prefix_model, pfx_tok_lo, pfx_tok_hi, buf.data(), pay, 0u) == 0;
-            const uint32_t ckpt_n = (seq >= 4096u) ? (seq & ~4095u) : (seq & ~255u);
-            if (ckpt_n > 0u && ckpt_n < seq && ckpt_n != start_pos) {
-                const uint64_t ckpt_key = e->prefix_model ^ be_ssd_fnv1a_64(prompt_ids, static_cast<size_t>(ckpt_n) * sizeof(*prompt_ids));
-                const size_t   ckpt_pay = prefix_bytes(e, ckpt_n);
-                const uint64_t need_2x  = be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + pay) +
-                                          be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + ckpt_pay);
-                if (ckpt_pay > 0u && e->ssd_cache.budget_bytes >= need_2x &&
-                    be_ssd_find_by_key(&e->ssd_cache, ckpt_key) == BE_SSD_NONE) {
-                    std::vector<uint8_t> cbuf(ckpt_pay);
-                    if (slice_prefix(e, seq, buf.data(), ckpt_n, cbuf.data())) {
-                        uint64_t c_lo = 0u, c_hi = 0u;
-                        be_ssd_hash_tokens_128(prompt_ids, ckpt_n, e->prefix_model, &c_lo, &c_hi);
-                        (void)be_ssd_cache_put_tagged(&e->ssd_cache, ckpt_key,
-                                                      (hit_key && start_pos < ckpt_n) ? hit_key : 0u,
-                                                      ckpt_n, e->prefix_model, c_lo, c_hi, cbuf.data(), ckpt_pay, 0u);
+        /* Drain any in-flight flush before reading cache watermarks or reclaiming staging buffers. */
+        e->ssd_flusher.drain();
+        const uint64_t main_aligned = be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + pay);
+        if (main_aligned <= e->ssd_cache.budget_bytes) {
+            uint8_t* stage_main = e->ssd_flusher.acquire_main_staging(pay);
+            if (stage_main && copy_prefix(e, seq, stage_main, false)) {
+                BeAsyncSsdFlusher::FlushJob job{};
+                const uint64_t save_parent = hit_key ? hit_key : parent_key;
+                job.pfx_key     = pfx_key;
+                job.save_parent = save_parent;
+                job.seq         = seq;
+                job.model_tag   = e->prefix_model;
+                job.tok_lo      = pfx_tok_lo;
+                job.tok_hi      = pfx_tok_hi;
+                job.main_bytes  = pay;
+
+                /* Compute 4K/256-token checkpoint hashes while prompt_ids is live; zero-copy iov
+                 * slicing & NVMe pwrite run off the foreground inference thread in BeAsyncSsdFlusher. */
+                const uint32_t ckpt_n = (seq >= 4096u) ? (seq & ~4095u) : (seq & ~255u);
+                if (ckpt_n > 0u && ckpt_n < seq && ckpt_n != start_pos) {
+                    const size_t ckpt_pay = prefix_bytes(e, ckpt_n);
+                    const uint64_t need_2x = main_aligned +
+                                             be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + ckpt_pay);
+                    if (ckpt_pay > 0u && e->ssd_cache.budget_bytes >= need_2x) {
+                        job.has_ckpt     = true;
+                        job.ckpt_n       = ckpt_n;
+                        job.ckpt_key     = e->prefix_model ^ be_ssd_fnv1a_64(prompt_ids, static_cast<size_t>(ckpt_n) * sizeof(*prompt_ids));
+                        job.ckpt_parent  = (hit_key && start_pos < ckpt_n) ? hit_key : 0u;
+                        be_ssd_hash_tokens_128(prompt_ids, ckpt_n, e->prefix_model, &job.ckpt_lo, &job.ckpt_hi);
+                        job.ckpt_pay     = ckpt_pay;
+                        job.ckpt_need_2x = need_2x;
+                        prefix_slice_layout(e, &job.slice_blocks, &job.slice_data_stride, &job.slice_scale_stride);
                     }
                 }
-            }
-            if (saved && df2_window_exact && df2_prefix_on) {
-                const size_t df2_pay = df2_prefix_bytes(e, seq);
-                // The second entry must not push out the prompt it belongs to.
-                const uint64_t both = be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + pay) +
-                                      be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + df2_pay);
-                if (df2_pay > 0u && both <= e->ssd_cache.low_watermark_bytes) {
-                    std::vector<uint8_t> df2_buf(df2_pay);
-                    if (copy_df2_prefix(e, seq, df2_buf.data(), false)) {
-                        constexpr uint64_t kDf2Salt = 0x4446324B56504658ULL;
-                        const uint64_t df2_key = pfx_key ^ kDf2Salt;
-                        const uint64_t df2_parent = save_parent ? (save_parent ^ kDf2Salt) : 0ULL;
-                        const uint64_t df2_model = e->prefix_model ^ df2_prefix_sig(e->df2) ^ kDf2Salt;
-                        (void)be_ssd_cache_put_tagged(&e->ssd_cache, df2_key, df2_parent, seq,
-                                                      df2_model, pfx_tok_lo, pfx_tok_hi, df2_buf.data(), df2_pay, 0u);
+
+                /* Snapshot companion DFlash2 circular-ring KV before decode mutates the ring. */
+                if (df2_window_exact && df2_prefix_on) {
+                    const size_t df2_pay = df2_prefix_bytes(e, seq);
+                    // The second entry must not push out the prompt it belongs to.
+                    const uint64_t both = main_aligned +
+                                          be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + df2_pay);
+                    if (df2_pay > 0u && both <= e->ssd_cache.low_watermark_bytes) {
+                        uint8_t* stage_df2 = e->ssd_flusher.acquire_df2_staging(df2_pay);
+                        if (stage_df2 && copy_df2_prefix(e, seq, stage_df2, false)) {
+                            constexpr uint64_t kDf2Salt = 0x4446324B56504658ULL;
+                            job.has_df2        = true;
+                            job.df2_key        = pfx_key ^ kDf2Salt;
+                            job.df2_parent     = save_parent ? (save_parent ^ kDf2Salt) : 0ULL;
+                            job.df2_model      = e->prefix_model ^ df2_prefix_sig(e->df2) ^ kDf2Salt;
+                            job.df2_bytes      = df2_pay;
+                            job.df2_both_bytes = both;
+                        }
                     }
+                }
+
+                if (BeAsyncSsdFlusher::async_flush_enabled()) {
+                    e->ssd_flusher.submit_async(job);
+                } else {
+                    e->ssd_flusher.execute_sync(job);
                 }
             }
         }
@@ -8343,16 +8759,19 @@ extern "C" int32_t be_engine_generate(
             }
         }
     }
-    if (e->has_ssd_cache) {
-        be_ssd_cache_stats_t cs{};
-        be_ssd_cache_get_stats(&e->ssd_cache, &cs);
-        st.ssd_evictions = cs.evictions;
-        st.ssd_recycled_slabs = cs.recycled_slabs;
-        st.ssd_used_mb = static_cast<double>(cs.used_bytes) / (1024.0 * 1024.0);
-    }
+    auto fill_ssd_stats = [&]() {
+        if (e->has_ssd_cache) {
+            be_ssd_cache_stats_t cs{};
+            e->ssd_flusher.get_stats_snapshot(&cs);
+            st.ssd_evictions = cs.evictions;
+            st.ssd_recycled_slabs = cs.recycled_slabs;
+            st.ssd_used_mb = static_cast<double>(cs.used_bytes) / (1024.0 * 1024.0);
+        }
+    };
 
     // Keep prefill and prefix-cache timing for a zero-token request.
     if (max_new_tokens == 0) {
+        fill_ssd_stats();
         *out_len = 0;
         if (out_stats) *out_stats = st;
         return BE_OK;
@@ -9143,6 +9562,7 @@ extern "C" int32_t be_engine_generate(
     st.decode_tok_s = (dec_s > 0.0) ? (static_cast<double>(dec_toks) / dec_s) : 0.0;
     e->prof_print("decode", dec_s * 1000.0, dec_steps > 0 ? dec_steps : dec_toks);
 
+    fill_ssd_stats();
     *out_len = gen;
     if (out_stats) *out_stats = st;
     if (e->roce_fault) return BE_ERR_COMM_FAILED;
@@ -9323,6 +9743,715 @@ extern "C" int32_t be_engine_bench_batch(
     auto t1 = std::chrono::steady_clock::now();
     double sec = std::chrono::duration<double>(t1 - t0).count();
     if (out_agg_tok_s) *out_agg_tok_s = (sec > 0.0) ? (static_cast<double>(B * gen_steps) / sec) : 0.0;
+    return BE_OK;
+}
+
+static size_t calc_step_rec_bytes(const be_engine* e, bool* out_has_rec_layers) {
+    bool has_rec = false;
+    size_t rec_bytes = 0u;
+    for (const auto& L : e->layers) {
+        if (L.kind == LAYER_SHORTCONV && L.d_sc_state && L.sc_k > 1u) {
+            has_rec = true;
+            rec_bytes += static_cast<size_t>(e->info.hidden_size) * (L.sc_k - 1u) * 4u;
+        } else if (L.kind == LAYER_GDN && L.d_gdn_ssm_st) {
+            has_rec = true;
+            const uint32_t cdim = L.gdn_hk * L.gdn_dk * 2u + L.gdn_hv * L.gdn_dv;
+            if (L.d_gdn_conv_st && L.gdn_conv_k > 1u) {
+                rec_bytes += static_cast<size_t>(cdim) * (L.gdn_conv_k - 1u) * 4u;
+            }
+            rec_bytes += static_cast<size_t>(L.gdn_hv) * L.gdn_dk * L.gdn_dv * 4u;
+        }
+    }
+    if (out_has_rec_layers) *out_has_rec_layers = has_rec;
+    return rec_bytes;
+}
+
+static bool prepare_step_rec_snap(be_engine* e, bool* out_has_rec, bool* out_rec_spec_ok) {
+    *out_has_rec = false;
+    *out_rec_spec_ok = true;
+    bool has_rec_layers = false;
+    const size_t rec_bytes = calc_step_rec_bytes(e, &has_rec_layers);
+    if (!has_rec_layers || rec_bytes == 0u) return true;
+
+    if (!e->d_step_rec_snap && !e->step_rec_snap_failed) {
+        if (cudaMalloc(&e->d_step_rec_snap, rec_bytes) != cudaSuccess || !e->d_step_rec_snap) {
+            e->d_step_rec_snap = nullptr;
+            e->step_rec_snap_bytes = 0u;
+            e->step_rec_snap_failed = true;
+            fprintf(stderr, "Spark: warning: not enough memory for recurrent rollback snapshot; disabling speculation\n");
+        } else {
+            e->step_rec_snap_bytes = rec_bytes;
+        }
+    }
+
+    bool rec_ok = (e->d_step_rec_snap != nullptr) && (e->step_rec_snap_bytes >= rec_bytes);
+    if (e->roce && e->opts.tp_world_size > 1u) {
+        const uint64_t vote[8] = { rec_ok ? 1ULL : 0ULL };
+        int agree = 0;
+        if (be_roce_agree_ctrl_64b(e->roce, vote, &agree) != BE_OK) {
+            return false;
+        }
+        if (!agree) rec_ok = false;
+    }
+    *out_rec_spec_ok = rec_ok;
+    *out_has_rec = rec_ok;
+    return true;
+}
+
+static bool copy_step_rec_snap(be_engine* e, bool to_snap) {
+    if (!e->d_step_rec_snap) return false;
+    bool copied = true;
+    size_t off = 0u;
+    for (auto& L : e->layers) {
+        if (L.kind == LAYER_SHORTCONV && L.d_sc_state && L.sc_k > 1u) {
+            const size_t nb = static_cast<size_t>(e->info.hidden_size) * (L.sc_k - 1u) * 4u;
+            if (to_snap) copied &= (cudaMemcpyAsync(e->d_step_rec_snap + off, L.d_sc_state, nb, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess);
+            else         copied &= (cudaMemcpyAsync(L.d_sc_state, e->d_step_rec_snap + off, nb, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess);
+            off += nb;
+        } else if (L.kind == LAYER_GDN && L.d_gdn_ssm_st) {
+            const uint32_t cdim = L.gdn_hk * L.gdn_dk * 2u + L.gdn_hv * L.gdn_dv;
+            if (L.d_gdn_conv_st && L.gdn_conv_k > 1u) {
+                const size_t nb = static_cast<size_t>(cdim) * (L.gdn_conv_k - 1u) * 4u;
+                if (to_snap) copied &= (cudaMemcpyAsync(e->d_step_rec_snap + off, L.d_gdn_conv_st, nb, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess);
+                else         copied &= (cudaMemcpyAsync(L.d_gdn_conv_st, e->d_step_rec_snap + off, nb, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess);
+                off += nb;
+            }
+            const size_t sb = static_cast<size_t>(L.gdn_hv) * L.gdn_dk * L.gdn_dv * 4u;
+            if (to_snap) copied &= (cudaMemcpyAsync(e->d_step_rec_snap + off, L.d_gdn_ssm_st, sb, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess);
+            else         copied &= (cudaMemcpyAsync(L.d_gdn_ssm_st, e->d_step_rec_snap + off, sb, cudaMemcpyDeviceToDevice, e->stream) == cudaSuccess);
+            off += sb;
+        }
+    }
+    return copied;
+}
+
+extern "C" int32_t be_engine_prefill_greedy(
+    be_engine_t *e,
+    const int32_t *token_ids,
+    uint32_t seq_len,
+    uint32_t start_pos,
+    uint32_t enable_spec,
+    int32_t *out_first_token,
+    double *out_prefill_ms)
+{
+    if (out_first_token) *out_first_token = -1;
+    if (out_prefill_ms) *out_prefill_ms = 0.0;
+    if (!e || e->is_bert || !token_ids || seq_len == 0u ||
+        start_pos >= e->opts.max_seq_len || seq_len > e->opts.max_seq_len - start_pos ||
+        !out_first_token) {
+        return BE_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0u; i < seq_len; ++i) {
+        if (token_ids[i] < 0 || static_cast<uint32_t>(token_ids[i]) >= e->info.vocab_size) {
+            return BE_ERR_INVALID_ARG;
+        }
+    }
+
+    e->roce_fault = false;
+    if (!check_roce_synced(e, "prefill_greedy_entry")) return BE_ERR_COMM_FAILED;
+    e->step_rec_snap_failed = false;
+
+    const bool use_df2 = (enable_spec != 0u) && e->df2.loaded;
+    if (use_df2) {
+        /* Re-anchor drafter ring-KV cleanly at start_pos (kv_len=0 for cold prefill or suffix after prefix restore). */
+        e->df2.reset_kv();
+        e->df2.reset_active_vocab();
+        const uint32_t df_max_k = std::min(15u, e->df2.block_size > 1u ? (e->df2.block_size - 1u) : 15u);
+        e->df2.ctrl.reset(e->opts.draft_k > 0u ? std::min(e->opts.draft_k, df_max_k) : df_max_k);
+        e->df2.note_tokens(token_ids, seq_len);
+    }
+
+    if (start_pos == 0u) {
+        e->step_history.assign(token_ids, token_ids + seq_len);
+    } else {
+        if (e->step_history.size() > start_pos) e->step_history.resize(start_pos);
+        e->step_history.insert(e->step_history.end(), token_ids, token_ids + seq_len);
+    }
+
+    e->prof_reset_phase();
+    const auto t_pf0 = std::chrono::steady_clock::now();
+    uint32_t rem = seq_len;
+    uint32_t off = 0u;
+    while (rem > 0u) {
+        const uint32_t chunk = std::min(rem, e->max_m);
+        const bool is_last = (rem == chunk);
+        const uint32_t cur_pos = start_pos + off;
+        const bool need_df_chunk = use_df2 && (off + chunk + e->df2.sliding_window > seq_len);
+        if (!put_tokens(e, token_ids + off, chunk)) return BE_ERR_DISPATCH_FAILED;
+        if (!forward_causal_internal(e, e->d_tok_in, chunk, cur_pos, nullptr, 0u, is_last, need_df_chunk, token_ids + off)) {
+            return BE_ERR_COMM_FAILED;
+        }
+        if (e->frontier_kind == 3u && e->ling33_rt && enable_spec != 0u && e->ling33_rt->has_native_spec()) {
+            e->ling33_rt->dspark_commit_taps(e, cur_pos, chunk);
+        } else if (e->frontier_kind == 5u && e->glm54_rt && enable_spec != 0u && e->glm54_rt->has_native_spec()) {
+            e->glm54_rt->commit_taps(e, cur_pos, chunk);
+        } else if (e->frontier_kind == 6u && e->kimi31_rt && enable_spec != 0u && e->kimi31_rt->has_native_spec()) {
+            e->kimi31_rt->dflash_commit_taps(e, cur_pos, chunk);
+        }
+        if (need_df_chunk) {
+            df2_commit_taps(e, chunk);
+            if (e->roce_fault) return BE_ERR_COMM_FAILED;
+        } else if (use_df2) {
+            e->df2.kv_len += chunk;
+        }
+        off += chunk;
+        rem -= chunk;
+    }
+
+    int32_t first_tok = 0;
+    if (!get_tokens(e, &first_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+    e->prof_flush_synced();
+    if (!check_roce_synced(e, "prefill_greedy_sync")) return BE_ERR_COMM_FAILED;
+    if (use_df2) e->df2.note_token(first_tok);
+    e->step_history.push_back(first_tok);
+
+    *out_first_token = first_tok;
+    if (out_prefill_ms) {
+        *out_prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
+    }
+    return BE_OK;
+}
+
+extern "C" int32_t be_engine_decode_step_greedy(
+    be_engine_t *e,
+    int32_t cur_token,
+    uint32_t pos,
+    uint32_t enable_spec,
+    uint32_t max_burst,
+    int32_t *out_tokens,
+    uint32_t *out_count,
+    uint32_t *out_drafted,
+    uint32_t *out_accepted)
+{
+    if (out_count) *out_count = 0u;
+    if (out_drafted) *out_drafted = 0u;
+    if (out_accepted) *out_accepted = 0u;
+    if (!e || e->is_bert || !out_tokens || !out_count || max_burst == 0u ||
+        cur_token < 0 || static_cast<uint32_t>(cur_token) >= e->info.vocab_size ||
+        pos >= e->opts.max_seq_len) {
+        return BE_ERR_INVALID_ARG;
+    }
+
+    e->roce_fault = false;
+    if (!check_roce_synced(e, "decode_step_greedy_entry")) return BE_ERR_COMM_FAILED;
+
+    const uint32_t max_b = std::min<uint32_t>(max_burst, 16u);
+    const bool spec_room = (enable_spec != 0u) && (max_b >= 2u) && (pos + 2u < e->opts.max_seq_len);
+    const uint32_t ctx_rem = (e->opts.max_seq_len > pos + 1u) ? (e->opts.max_seq_len - 1u - pos) : 0u;
+    const uint32_t budget = std::min<uint32_t>(max_b, ctx_rem);
+
+    /* 1. Native 5-Layer DFlash2 Block-Diffusion + Prompt-Lookup Hybrid SpecDec */
+    if (enable_spec != 0u && e->df2.loaded) {
+        bool has_rec = false;
+        bool rec_spec_ok = true;
+        if (!prepare_step_rec_snap(e, &has_rec, &rec_spec_ok)) return BE_ERR_COMM_FAILED;
+
+        if (rec_spec_ok) {
+            uint32_t K = 0u;
+            if (spec_room && budget >= 2u) {
+                K = e->df2.ctrl.choose_depth(budget, e->opts.draft_k);
+                if (K >= budget) K = budget - 1u;
+                if (e->roce && e->opts.tp_world_size > 1u && e->opts.draft_k == 0u) {
+                    uint32_t ctrl_k[16]{};
+                    ctrl_k[0] = K;
+                    check_roce_rc(e, be_roce_bcast_ctrl_64b(e->roce, ctrl_k), "df2_step_k_sync");
+                    if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                    K = ctrl_k[0];
+                    if (K >= budget) K = budget - 1u;
+                }
+            }
+
+            bool used_lookup = false;
+            double draft_ms = 0.0;
+            std::vector<int32_t> draft;
+            e->graph_record_ms = 0.0;
+
+            if (K > 0u && e->opts.draft_k == 0u && budget > 1u && !e->step_history.empty()) {
+                const uint32_t lk_cap = std::min<uint32_t>(15u, budget - 1u);
+                const uint32_t lk = e->df2.ctrl.try_prompt_lookup(e->step_history, lk_cap, draft);
+                if (lk >= 4u) {
+                    K = lk;
+                    used_lookup = true;
+                }
+            }
+            if (K > 0u && !used_lookup) {
+                const auto td0 = std::chrono::steady_clock::now();
+                e->prof_mark(be_engine::PB_DRAFT);
+                df2_propose(e, cur_token, K, draft);
+                e->prof_mark(be_engine::PB_NONE);
+                if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                draft_ms -= e->graph_record_ms;
+                K = static_cast<uint32_t>(draft.size());
+                if (K >= budget) {
+                    K = (budget > 1u) ? (budget - 1u) : 0u;
+                    draft.resize(K);
+                }
+            }
+
+            if (K > 0u) {
+                const auto tv0 = std::chrono::steady_clock::now();
+                const double draft_record_ms = e->graph_record_ms;
+                const uint32_t W = K + 1u;
+                e->h_tok_pin[0] = cur_token;
+                for (uint32_t j = 0u; j < K; ++j) e->h_tok_pin[j + 1u] = draft[j];
+                e->h_pos_pin[0] = static_cast<int32_t>(pos);
+
+                if (has_rec && !copy_step_rec_snap(e, true)) return BE_ERR_DISPATCH_FAILED;
+
+                const bool can_vgraph = (e->opts.use_cuda_graph != 0u) && !e->prof_enabled &&
+                                        (e->info.num_experts == 0u) && (W >= 2u && W <= 16u);
+                if (can_vgraph && !e->verify_graph_ready[W]) {
+                    (void)e->df2.ensure_taps(W);
+                    if (!put_position(e, e->h_pos_pin) || !put_tokens(e, e->h_tok_pin, W) ||
+                        cudaStreamSynchronize(e->stream) != cudaSuccess) {
+                        return BE_ERR_DISPATCH_FAILED;
+                    }
+                    const auto tg0 = std::chrono::steady_clock::now();
+                    const uint64_t l0 = e->cur_launches;
+                    if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+                        if (!forward_causal_internal(e, e->d_tok_in, W, 0u, e->d_pos_dev, 0u, false, true)) {
+                            cudaGraph_t bad_g = nullptr;
+                            cudaStreamEndCapture(e->stream, &bad_g);
+                            if (bad_g) cudaGraphDestroy(bad_g);
+                            return BE_ERR_COMM_FAILED;
+                        }
+                        const uint32_t nloops = std::max(e->num_loops, 1u);
+                        const float* head_in = e->d_x;
+                        if (nloops == 1u || e->skip_loop_final_norm) {
+                            k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
+                                e->d_x, e->d_final_norm, e->d_norm, W, e->info.hidden_size, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
+                            e->cur_launches++;
+                            head_in = e->d_norm;
+                        }
+                        run_lm_head_argmax(e, head_in, W);
+                        if (e->roce_fault) {
+                            cudaGraph_t bad_g = nullptr;
+                            cudaStreamEndCapture(e->stream, &bad_g);
+                            if (bad_g) cudaGraphDestroy(bad_g);
+                            return BE_ERR_COMM_FAILED;
+                        }
+                        if (cudaStreamEndCapture(e->stream, &e->verify_graphs[W]) == cudaSuccess &&
+                            cudaGraphInstantiate(&e->verify_execs[W], e->verify_graphs[W], nullptr, nullptr, 0) == cudaSuccess) {
+                            e->verify_graph_launches[W] = e->cur_launches - l0;
+                            e->verify_graph_ready[W] = true;
+                        }
+                    }
+                    e->cur_launches = l0;
+                    e->graph_record_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+                }
+
+                if (can_vgraph && e->verify_graph_ready[W]) {
+                    if (!put_position(e, e->h_pos_pin) ||
+                        !put_tokens(e, e->h_tok_pin, W) ||
+                        cudaGraphLaunch(e->verify_execs[W], e->stream) != cudaSuccess) {
+                        return BE_ERR_DISPATCH_FAILED;
+                    }
+                    e->cur_launches += e->verify_graph_launches[W];
+                } else {
+                    if (!put_tokens(e, e->h_tok_pin, W)) return BE_ERR_DISPATCH_FAILED;
+                    e->prof_in_verify = true;
+                    if (!forward_causal_internal(e, e->d_tok_in, W, pos, nullptr, 0u, false, true)) {
+                        e->prof_in_verify = false;
+                        return BE_ERR_COMM_FAILED;
+                    }
+                    e->prof_mark(be_engine::PB_VERIFY);
+                    const uint32_t nloops = std::max(e->num_loops, 1u);
+                    const float* head_in = e->d_x;
+                    if (nloops == 1u || e->skip_loop_final_norm) {
+                        k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
+                            e->d_x, e->d_final_norm, e->d_norm, W, e->info.hidden_size, e->rms_eps, e->rmsnorm_unit_offset ? 1u : 0u);
+                        e->cur_launches++;
+                        head_in = e->d_norm;
+                    }
+                    run_lm_head_argmax(e, head_in, W);
+                    e->prof_mark(be_engine::PB_NONE);
+                    e->prof_in_verify = false;
+                    if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                }
+
+                if (!get_tokens(e, e->h_out_pin, W)) return BE_ERR_DISPATCH_FAILED;
+                e->prof_flush_synced();
+                if (!check_roce_synced(e, "decode_step_verify_sync")) return BE_ERR_COMM_FAILED;
+
+                const int32_t* preds = e->h_out_pin;
+                const double verify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count()
+                                       - (e->graph_record_ms - draft_record_ms);
+                uint32_t accepted = 0u;
+                uint32_t n_emit = 0u;
+                for (uint32_t j = 0u; j <= K; ++j) {
+                    const int32_t pred = preds[j];
+                    if (j < K && pred == draft[j]) {
+                        ++accepted;
+                        e->df2.note_token(pred);
+                        out_tokens[n_emit++] = pred;
+                        e->step_history.push_back(pred);
+                    } else {
+                        e->df2.note_token(pred);
+                        out_tokens[n_emit++] = pred;
+                        e->step_history.push_back(pred);
+                        break;
+                    }
+                }
+                if (accepted < K && has_rec) {
+                    if (!copy_step_rec_snap(e, false) || !put_tokens(e, e->h_tok_pin, accepted + 1u)) {
+                        return BE_ERR_DISPATCH_FAILED;
+                    }
+                    if (!forward_causal_internal(e, e->d_tok_in, accepted + 1u, pos, nullptr, 0u, false, true)) {
+                        return BE_ERR_COMM_FAILED;
+                    }
+                }
+                df2_commit_taps(e, accepted + 1u);
+                if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                e->df2.ctrl.observe_spec(K, accepted, draft_ms, verify_ms, used_lookup);
+
+                *out_count = n_emit;
+                if (out_drafted) *out_drafted = K;
+                if (out_accepted) *out_accepted = accepted;
+                return BE_OK;
+            }
+
+            /* Parked / 1-token DFlash2 AR step: still commit 1 tap so ring-KV stays synchronized. */
+            const auto ta0 = std::chrono::steady_clock::now();
+            if (!put_tokens(e, &cur_token, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (!forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true, true, &cur_token)) {
+                return BE_ERR_COMM_FAILED;
+            }
+            df2_commit_taps(e, 1u);
+            if (e->roce_fault) return BE_ERR_COMM_FAILED;
+            int32_t next_tok = 0;
+            if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+            e->prof_flush_synced();
+            if (!check_roce_synced(e, "decode_step_df2_ar_sync")) return BE_ERR_COMM_FAILED;
+            const double ar_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
+            e->df2.ctrl.observe_ar(ar_ms);
+            e->df2.note_token(next_tok);
+            e->step_history.push_back(next_tok);
+            out_tokens[0] = next_tok;
+            *out_count = 1u;
+            return BE_OK;
+        }
+        /* Recurrent snapshot OOM: fall through cleanly to CUDA-graphed M=1 AR below. */
+    }
+
+    /* 2. Frontier 6-Family Native SpecDec (Qwen4 MTP, Hy4.1 DFly2.1, Ling-3.3 DSpark, DS4.1 DSpark, GLM-5.4 DFlash2, Kimi-K3.1 DFlash2) */
+    if (enable_spec != 0u && e->frontier_kind != 0u) {
+        if (e->frontier_kind == 1u && e->qwen4_rt && e->qwen4_rt->has_native_spec() && spec_room) {
+            int32_t emitted[2] = { 0, 0 };
+            uint32_t n_emit = 0u;
+            bool accepted = false;
+            if (!e->qwen4_rt->generate_mtp_spec(e, cur_token, pos, emitted, n_emit, accepted)) {
+                return BE_ERR_COMM_FAILED;
+            }
+            if (n_emit > max_b) n_emit = max_b;
+            if (n_emit > 0u) {
+                for (uint32_t k = 0u; k < n_emit; ++k) {
+                    out_tokens[k] = emitted[k];
+                    e->step_history.push_back(emitted[k]);
+                }
+                *out_count = n_emit;
+                if (out_drafted) *out_drafted = 1u;
+                if (out_accepted) *out_accepted = accepted ? 1u : 0u;
+                return BE_OK;
+            }
+        } else if (e->frontier_kind == 2u && e->hy41_rt && e->hy41_rt->has_native_spec()) {
+            std::vector<int32_t> draft, verify_in;
+            const uint32_t max_k = (e->opts.draft_k > 0u) ? std::min<uint32_t>(e->opts.draft_k, 7u) : 5u;
+            const uint32_t K = (spec_room && budget > 1u) ? std::min(max_k, budget - 1u) : 0u;
+            if (K > 0u && e->hy41_rt->dfly_propose(e, cur_token, pos, K, draft) && !draft.empty()) {
+                const uint32_t kd = std::min<uint32_t>(static_cast<uint32_t>(draft.size()), budget - 1u);
+                const uint32_t W = kd + 1u;
+                verify_in.reserve(W);
+                verify_in.push_back(cur_token);
+                for (uint32_t j = 0u; j < kd; ++j) verify_in.push_back(draft[j]);
+                if (!put_tokens(e, verify_in.data(), W)) return BE_ERR_DISPATCH_FAILED;
+                if (!e->hy41_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false)) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                run_lm_head_argmax(e, e->d_x, W);
+                if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                int32_t preds[17]{};
+                if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
+                uint32_t acc = 0u;
+                uint32_t n_emit = 0u;
+                for (uint32_t j = 0u; j <= kd; ++j) {
+                    const int32_t p = preds[j];
+                    if (j < kd && p == draft[j]) {
+                        ++acc;
+                        out_tokens[n_emit++] = p;
+                        e->step_history.push_back(p);
+                    } else {
+                        out_tokens[n_emit++] = p;
+                        e->step_history.push_back(p);
+                        break;
+                    }
+                }
+                *out_count = n_emit;
+                if (out_drafted) *out_drafted = kd;
+                if (out_accepted) *out_accepted = acc;
+                return BE_OK;
+            }
+            if (!put_tokens(e, &cur_token, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (!e->hy41_rt->forward_rows(e, e->d_tok_in, &cur_token, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
+            int32_t next_tok = 0;
+            if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+            e->step_history.push_back(next_tok);
+            out_tokens[0] = next_tok;
+            *out_count = 1u;
+            return BE_OK;
+        } else if (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->has_native_spec()) {
+            std::vector<int32_t> draft, verify_in;
+            uint32_t K = (spec_room && budget > 1u) ? e->ling33_rt->choose_spec_depth(budget, e->opts.draft_k) : 0u;
+            if (K >= budget) K = (budget > 1u) ? (budget - 1u) : 0u;
+            if (spec_room && e->roce && e->opts.tp_world_size > 1u && e->opts.draft_k == 0u) {
+                uint32_t ctrl_k[16]{};
+                ctrl_k[0] = K;
+                check_roce_rc(e, be_roce_bcast_ctrl_64b(e->roce, ctrl_k), "l33_step_k_sync");
+                if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                K = ctrl_k[0];
+                if (K >= budget) K = (budget > 1u) ? (budget - 1u) : 0u;
+            }
+            if (K > 0u && e->ling33_rt->dspark_propose(e, cur_token, pos, K, draft) && !draft.empty()) {
+                const uint32_t kd = std::min<uint32_t>(static_cast<uint32_t>(draft.size()), budget - 1u);
+                const uint32_t W = kd + 1u;
+                verify_in.reserve(W);
+                verify_in.push_back(cur_token);
+                for (uint32_t j = 0u; j < kd; ++j) verify_in.push_back(draft[j]);
+                e->ling33_rt->save_recurrent_state(e, W);
+                if (!put_tokens(e, verify_in.data(), W)) return BE_ERR_DISPATCH_FAILED;
+                if (!e->ling33_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false, /*all_rows_argmax=*/true)) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                int32_t preds[17]{};
+                if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
+                uint32_t acc = 0u;
+                uint32_t n_emit = 0u;
+                for (uint32_t j = 0u; j <= kd; ++j) {
+                    const int32_t p = preds[j];
+                    if (j < kd && p == draft[j]) {
+                        ++acc;
+                        out_tokens[n_emit++] = p;
+                        e->step_history.push_back(p);
+                    } else {
+                        out_tokens[n_emit++] = p;
+                        e->step_history.push_back(p);
+                        break;
+                    }
+                }
+                if (acc < kd) {
+                    e->ling33_rt->restore_recurrent_state(e);
+                    if (!put_tokens(e, verify_in.data(), acc + 1u)) return BE_ERR_DISPATCH_FAILED;
+                    if (!e->ling33_rt->forward_rows(e, e->d_tok_in, verify_in.data(), acc + 1u, pos, nullptr, false)) {
+                        return BE_ERR_COMM_FAILED;
+                    }
+                }
+                e->ling33_rt->dspark_commit_taps(e, pos, acc + 1u);
+                e->ling33_rt->observe_spec(kd, acc);
+                *out_count = n_emit;
+                if (out_drafted) *out_drafted = kd;
+                if (out_accepted) *out_accepted = acc;
+                return BE_OK;
+            }
+            if (e->roce_fault) return BE_ERR_COMM_FAILED;
+            if (!put_tokens(e, &cur_token, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (!e->ling33_rt->forward_rows(e, e->d_tok_in, &cur_token, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
+            e->ling33_rt->dspark_commit_taps(e, pos, 1u);
+            int32_t next_tok = 0;
+            if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+            e->step_history.push_back(next_tok);
+            out_tokens[0] = next_tok;
+            *out_count = 1u;
+            return BE_OK;
+        } else if (e->frontier_kind == 4u && e->ds41_rt && e->ds41_rt->has_native_spec() && spec_room) {
+            int32_t emitted[16]{};
+            uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
+            int32_t bonus = cur_token;
+            if (!e->ds41_rt->dspark_step(e, cur_token, pos, budget, -1, emitted, n_emit, n_draft, n_acc, bonus)) {
+                return BE_ERR_COMM_FAILED;
+            }
+            if (n_emit > max_b) n_emit = max_b;
+            if (n_emit > 0u) {
+                for (uint32_t k = 0u; k < n_emit; ++k) {
+                    out_tokens[k] = emitted[k];
+                    e->step_history.push_back(emitted[k]);
+                }
+                *out_count = n_emit;
+                if (out_drafted) *out_drafted = n_draft;
+                if (out_accepted) *out_accepted = n_acc;
+                return BE_OK;
+            }
+        } else if (e->frontier_kind == 5u && e->glm54_rt && e->glm54_rt->has_native_spec()) {
+            std::vector<int32_t> draft;
+            uint32_t K = (spec_room && budget > 1u) ? e->glm54_rt->choose_spec_depth(budget, e->opts.draft_k) : 0u;
+            if (K >= budget) K = (budget > 1u) ? (budget - 1u) : 0u;
+            if (spec_room && e->roce && e->opts.tp_world_size > 1u && e->opts.draft_k == 0u) {
+                uint32_t ctrl_k[16]{};
+                ctrl_k[0] = K;
+                check_roce_rc(e, be_roce_bcast_ctrl_64b(e->roce, ctrl_k), "glm54_step_k_sync");
+                if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                K = ctrl_k[0];
+                if (K >= budget) K = (budget > 1u) ? (budget - 1u) : 0u;
+            }
+            if (K > 0u && e->glm54_rt->propose_spec(e, cur_token, pos, K, draft) && !draft.empty()) {
+                if (draft.size() >= budget) draft.resize(budget - 1u);
+                int32_t emitted[17]{};
+                uint32_t n_emit = 0u, acc = 0u;
+                int32_t bonus = cur_token;
+                if (!e->glm54_rt->verify_and_commit(e, cur_token, pos, draft, -1, budget, emitted, n_emit, acc, bonus)) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                if (n_emit > max_b) n_emit = max_b;
+                for (uint32_t j = 0u; j < n_emit; ++j) {
+                    out_tokens[j] = emitted[j];
+                    e->step_history.push_back(emitted[j]);
+                }
+                *out_count = n_emit;
+                if (out_drafted) *out_drafted = static_cast<uint32_t>(draft.size());
+                if (out_accepted) *out_accepted = acc;
+                return BE_OK;
+            }
+            if (!put_tokens(e, &cur_token, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (!e->glm54_rt->forward_rows(e, e->d_tok_in, &cur_token, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
+            e->glm54_rt->commit_taps(e, pos, 1u);
+            int32_t next_tok = 0;
+            if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+            e->step_history.push_back(next_tok);
+            out_tokens[0] = next_tok;
+            *out_count = 1u;
+            return BE_OK;
+        } else if (e->frontier_kind == 6u && e->kimi31_rt && e->kimi31_rt->has_native_spec()) {
+            std::vector<int32_t> draft, verify_in;
+            uint32_t K = (spec_room && budget > 1u) ? e->kimi31_rt->choose_spec_depth(budget, e->opts.draft_k) : 0u;
+            if (K >= budget) K = (budget > 1u) ? (budget - 1u) : 0u;
+            if (spec_room && e->roce && e->opts.tp_world_size > 1u && e->opts.draft_k == 0u) {
+                uint32_t ctrl_k[16]{};
+                ctrl_k[0] = K;
+                check_roce_rc(e, be_roce_bcast_ctrl_64b(e->roce, ctrl_k), "k31_step_k_sync");
+                if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                K = ctrl_k[0];
+                if (K >= budget) K = (budget > 1u) ? (budget - 1u) : 0u;
+            }
+            if (K > 0u && e->kimi31_rt->dflash_propose(e, cur_token, pos, K, draft) && !draft.empty()) {
+                const uint32_t kd = std::min<uint32_t>(static_cast<uint32_t>(draft.size()), budget - 1u);
+                const uint32_t W = kd + 1u;
+                verify_in.reserve(W);
+                verify_in.push_back(cur_token);
+                for (uint32_t j = 0u; j < kd; ++j) verify_in.push_back(draft[j]);
+                e->kimi31_rt->save_recurrent_state(e, W);
+                if (!put_tokens(e, verify_in.data(), W)) return BE_ERR_DISPATCH_FAILED;
+                if (!e->kimi31_rt->forward_rows(e, e->d_tok_in, verify_in.data(), W, pos, nullptr, false)) {
+                    return BE_ERR_COMM_FAILED;
+                }
+                k_eng_rmsnorm_rows<<<W, 256, 0, e->stream>>>(
+                    e->d_x, e->d_final_norm, e->d_norm, W, e->info.hidden_size, e->rms_eps, 0u);
+                run_lm_head_argmax(e, e->d_norm, W);
+                if (e->roce_fault) return BE_ERR_COMM_FAILED;
+                int32_t preds[17]{};
+                if (!get_tokens(e, preds, W)) return BE_ERR_DISPATCH_FAILED;
+                uint32_t acc = 0u;
+                uint32_t n_emit = 0u;
+                for (uint32_t j = 0u; j <= kd; ++j) {
+                    const int32_t p = preds[j];
+                    if (j < kd && p == draft[j]) {
+                        ++acc;
+                        out_tokens[n_emit++] = p;
+                        e->step_history.push_back(p);
+                    } else {
+                        out_tokens[n_emit++] = p;
+                        e->step_history.push_back(p);
+                        break;
+                    }
+                }
+                if (acc < kd) {
+                    e->kimi31_rt->restore_recurrent_state(e);
+                    if (!put_tokens(e, verify_in.data(), acc + 1u)) return BE_ERR_DISPATCH_FAILED;
+                    if (!e->kimi31_rt->forward_rows(e, e->d_tok_in, verify_in.data(), acc + 1u, pos, nullptr, false)) {
+                        return BE_ERR_COMM_FAILED;
+                    }
+                }
+                e->kimi31_rt->dflash_commit_taps(e, pos, acc + 1u);
+                e->kimi31_rt->observe_spec(kd, acc);
+                *out_count = n_emit;
+                if (out_drafted) *out_drafted = kd;
+                if (out_accepted) *out_accepted = acc;
+                return BE_OK;
+            }
+            if (e->roce_fault) return BE_ERR_COMM_FAILED;
+            if (!put_tokens(e, &cur_token, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (!e->kimi31_rt->forward_rows(e, e->d_tok_in, &cur_token, 1u, pos, nullptr, true)) return BE_ERR_COMM_FAILED;
+            e->kimi31_rt->dflash_commit_taps(e, pos, 1u);
+            int32_t next_tok = 0;
+            if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+            e->step_history.push_back(next_tok);
+            out_tokens[0] = next_tok;
+            *out_count = 1u;
+            return BE_OK;
+        }
+    }
+
+    /* 3. CUDA-Graphed M=1 Greedy AR Decode (4 B D2H GPU argmax, zero logits transfer) */
+    const bool use_m1_graph = (e->opts.use_cuda_graph != 0u) && e->can_graph_decode && !e->prof_enabled &&
+                              (e->info.num_experts == 0u || e->opts.tp_world_size <= 1u);
+    e->h_pos_pin[0] = static_cast<int32_t>(pos);
+    e->h_tok_pin[0] = cur_token;
+
+    if (use_m1_graph) {
+        if (!e->graph_ready) {
+            if (!put_position(e, e->h_pos_pin) || !put_tokens(e, e->h_tok_pin, 1u) ||
+                cudaStreamSynchronize(e->stream) != cudaSuccess) {
+                return BE_ERR_DISPATCH_FAILED;
+            }
+            const uint64_t l0 = e->cur_launches;
+            if (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+                if (!forward_causal_internal(e, e->d_tok_in, 1u, 0u, e->d_pos_dev, 0u, true)) {
+                    cudaGraph_t bad_g = nullptr;
+                    cudaStreamEndCapture(e->stream, &bad_g);
+                    if (bad_g) cudaGraphDestroy(bad_g);
+                    return BE_ERR_COMM_FAILED;
+                }
+                k_eng_step_pos<<<1, 1, 0, e->stream>>>(e->d_pos_dev);
+                if (cudaMemcpyAsync(e->d_tok_in, e->d_argmax, 4, cudaMemcpyDeviceToDevice, e->stream) != cudaSuccess) {
+                    cudaGraph_t bad_g = nullptr;
+                    cudaStreamEndCapture(e->stream, &bad_g);
+                    if (bad_g) cudaGraphDestroy(bad_g);
+                    return BE_ERR_DISPATCH_FAILED;
+                }
+                if (cudaStreamEndCapture(e->stream, &e->decode_graph) == cudaSuccess &&
+                    cudaGraphInstantiate(&e->decode_exec, e->decode_graph, nullptr, nullptr, 0) == cudaSuccess) {
+                    e->graph_node_launches = (e->cur_launches - l0) + 1u;
+                    e->graph_ready = true;
+                }
+            }
+            e->cur_launches = l0;
+        }
+        if (e->graph_ready) {
+            if (!put_position(e, e->h_pos_pin) ||
+                !put_tokens(e, e->h_tok_pin, 1u) ||
+                cudaGraphLaunch(e->decode_exec, e->stream) != cudaSuccess) {
+                return BE_ERR_DISPATCH_FAILED;
+            }
+            e->cur_launches += e->graph_node_launches;
+        } else {
+            if (!put_tokens(e, e->h_tok_pin, 1u)) return BE_ERR_DISPATCH_FAILED;
+            if (!forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true, false, &cur_token)) {
+                return BE_ERR_COMM_FAILED;
+            }
+        }
+    } else {
+        if (!put_tokens(e, e->h_tok_pin, 1u)) return BE_ERR_DISPATCH_FAILED;
+        if (!forward_causal_internal(e, e->d_tok_in, 1u, pos, nullptr, 0u, true, false, &cur_token)) {
+            return BE_ERR_COMM_FAILED;
+        }
+    }
+
+    int32_t next_tok = 0;
+    if (!get_tokens(e, &next_tok, 1u)) return BE_ERR_DISPATCH_FAILED;
+    e->prof_flush_synced();
+    if (!check_roce_synced(e, "decode_step_ar_sync")) return BE_ERR_COMM_FAILED;
+    e->step_history.push_back(next_tok);
+    out_tokens[0] = next_tok;
+    *out_count = 1u;
     return BE_OK;
 }
 

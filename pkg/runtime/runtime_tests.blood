@@ -1926,3 +1926,200 @@ test "wave14g-p3: AdaptiveDraftWidthController, sanitized SkeletonSam escalation
     let sg_clean = verify_spec_block_with_stop_guard([10i32, 20i32, 30i32], 2i32, [999i32])
     assert !sg_clean.hit_stop && sg_clean.valid_count == 3u32 && sg_clean.truncated_trailing_tokens == 0u32
 }
+
+// ============================================================================
+// Wave 16D: O(1) 10M Hybrid Checkpoints, 10M YaRN RoPE + <=256 Split-K Guard,
+// Chronological Alternating Multimodal Digests & MediaPrepCacheTracker
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_10m_hybrid_thin_loop(
+    mut plan: HybridCheckpointThinPlan,
+    mut ladder: OnlineThinnedCheckpointLadder,
+) -> u32 {
+    let end = plan.planned_end
+    let pos: u64 = 0u64
+    let step_idx: u64 = 0u64
+    while pos < end {
+        let stride = plan.stride_for_chunk(pos + plan.prefill_chunk)
+        let next_pos = pos + stride
+        if next_pos > end {
+            next_pos = end
+        }
+        let _ = plan.record_into_ladder(mut ladder, next_pos, 0x16D00000u64 ^ next_pos ^ step_idx)
+        pos = next_pos
+        step_idx += 1u64
+    }
+    plan.peak_live
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_yarn_and_split_k(
+    cfg: YarnRopeConfig,
+    kv_len: u32,
+    q_heads: u32,
+    head_dim: u32,
+) -> (YarnRopePlan, LongCtxSplitKPlan) {
+    (plan_yarn_rope(cfg), plan_longctx_split_k_blocks(kv_len, q_heads, head_dim))
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_chronological_digests(
+    spans: [ChronologicalMediaSpan],
+    mut out_digests: [u64],
+) -> u64 {
+    compute_chronological_media_prefix_digests_into(spans, mut out_digests)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn zero_alloc_media_prep_tracker_step(
+    mut tracker: MediaPrepCacheTracker,
+    img_req: MediaSpanRequest,
+    aud_req: MediaSpanRequest,
+) -> (bool, bool) {
+    let h1 = tracker.lookup_or_insert_embed(img_req)
+    let h2 = tracker.lookup_or_insert_audio(aud_req)
+    (h1.hit, h2.hit)
+}
+
+test "wave16d-runtime: 10M O(1) HybridCheckpointThinPlan, 10M YaRN RoPE, <=256 Split-K guard & chronological multimodal cache" {
+    // 1. `HybridCheckpointThinPlan`: 10,000,000+ token strict O(1) live checkpoint proof (`<= 64`, `@budget(0, 0)`)!
+    let end_10m: u64 = 10_485_760u64
+    let plan = HybridCheckpointThinPlan.new(128u64, 2048u64, 512u64, 64u32, end_10m)
+    // Interior stride stays chunk-aligned (`2048`) even across the newest quarter (NO O(N) quarter blowup!)
+    assert !plan.in_dense_tail(end_10m - (end_10m / 4u64))
+    assert plan.stride_for_chunk(end_10m - (end_10m / 4u64)) == 2048u64
+    // Fine `128`-token grid activates strictly inside `keep_dense` (`512` tokens before `end_10m`)!
+    assert plan.in_dense_tail(end_10m - 512u64)
+    assert plan.stride_for_chunk(end_10m - 512u64) == 128u64
+
+    let ladder = OnlineThinnedCheckpointLadder.new(32u32) // hard_cap = 64 rows preallocated
+    let peak = zero_alloc_10m_hybrid_thin_loop(mut plan, mut ladder)
+    assert peak > 0u32 && peak <= 64u32
+    assert plan.peak_live <= 64u32 && plan.current_live <= 64u32
+    assert ladder.len() <= 64u64
+    assert plan.retire_calls > 10u64 && plan.total_recorded > 5000u64 && plan.total_thinned > 4900u64
+    // Anchor 0 (`2048`) and dense tail near `end_10m` remain searchable in O(log K)!
+    assert ladder.checkpoints.token_pos[0] == 2048u64
+    let .Some(near_end) = ladder.nearest_at_or_before(end_10m) else { assert false; return }
+    assert near_end.token_pos == end_10m
+
+    // 2. Exact 10M YaRN RoPE scaling planner + `apply_rotary_magnitude_axis0_once` 3D M-RoPE guard (`@budget(0, 0)`)!
+    let yarn_10m_cfg = YarnRopeConfig {
+        factor: 40.0,
+        original_max_position_embeddings: 262_144u32,
+        target_max_position_embeddings: 10_485_760u32,
+        mscale: 1.0,
+        mscale_all_dim: 0.0,
+        has_mrope_3d: true,
+        rope_theta: 10_000_000.0,
+        rotary_dim: 64u32,
+    }
+    let (yp_10m, sk_10m) = zero_alloc_yarn_and_split_k(yarn_10m_cfg, 10_485_760u32, 32u32, 256u32)
+    assert yp_10m.enabled && yp_10m.valid
+    assert yp_10m.effective_max_context == 10_485_760u32
+    assert yp_10m.apply_rotary_magnitude_axis0_once
+    // Expected `1.0 + 0.1 * ln(40.0) ≈ 1.3688879`
+    let expected_mag = (1.0 + 0.1 * std.f64.ln(40.0)).to_f32()
+    assert std.f64.abs(yp_10m.rotary_magnitude.to_f64() - expected_mag.to_f64()) < 1.0e-5
+    assert yp_10m.low_freq_wavelength_dim < yp_10m.high_freq_wavelength_dim
+
+    // Equal `mscale == mscale_all_dim` cancels to `1.0`; explicit `attention_factor` overrides!
+    let yp_ratio = plan_yarn_rope(YarnRopeConfig {
+        factor: 4.0,
+        original_max_position_embeddings: 32_768u32,
+        target_max_position_embeddings: 131_072u32,
+        mscale: 1.0,
+        mscale_all_dim: 1.0,
+        has_mrope_3d: false,
+    })
+    assert yp_ratio.valid && std.f64.abs(yp_ratio.rotary_magnitude.to_f64() - 1.0) < 1.0e-6
+    assert !yp_ratio.apply_rotary_magnitude_axis0_once
+
+    let yp_explicit = plan_yarn_rope(YarnRopeConfig {
+        factor: 8.0,
+        original_max_position_embeddings: 32_768u32,
+        target_max_position_embeddings: 262_144u32,
+        explicit_attention_factor: 1.25,
+        has_mrope_3d: true,
+    })
+    assert yp_explicit.valid && std.f64.abs(yp_explicit.rotary_magnitude.to_f64() - 1.25) < 1.0e-6
+    assert yp_explicit.apply_rotary_magnitude_axis0_once
+
+    // 3. `> 16K` Split-K block cap `<= 256` across short, boundary, 1M, and 10M contexts!
+    assert sk_10m.capped_longctx && sk_10m.split_k_blocks == 160u32 && sk_10m.keys_per_block == 65_536u32
+    assert sk_10m.split_k_blocks <= 256u32 && sk_10m.grid_overflow_safe
+    assert sk_10m.scratch_bytes_per_head <= 270_000u64
+
+    let test_lens: Vec<u32> = [512u32, 4096u32, 16_384u32, 16_385u32, 65_536u32, 65_537u32, 262_144u32, 1_048_576u32, 10_485_760u32]
+    for kl in test_lens {
+        let sk = plan_longctx_split_k_blocks(kl, 32u32, 128u32)
+        assert sk.split_k_blocks >= 1u32 && sk.split_k_blocks <= 256u32 && sk.grid_overflow_safe
+        assert sk.capped_longctx == (kl > 16_384u32)
+    }
+
+    // 4. Chronological alternating `[image, audio, image, audio, video]` vs bucket-grouped `[image, image, audio, audio, video]`!
+    let turn1_spans: Vec<ChronologicalMediaSpan> = [
+        ChronologicalMediaSpan { modality: .Image2D, position_idx: 0u32, payload_digest: 0x1111u64 },
+        ChronologicalMediaSpan { modality: .Audio16k, position_idx: 1u32, payload_digest: 0x2222u64 },
+    ]
+    let turn2_alt: Vec<ChronologicalMediaSpan> = [
+        ChronologicalMediaSpan { modality: .Image2D, position_idx: 0u32, payload_digest: 0x1111u64 },
+        ChronologicalMediaSpan { modality: .Audio16k, position_idx: 1u32, payload_digest: 0x2222u64 },
+        ChronologicalMediaSpan { modality: .Image2D, position_idx: 2u32, payload_digest: 0x3333u64 },
+        ChronologicalMediaSpan { modality: .Audio16k, position_idx: 3u32, payload_digest: 0x4444u64 },
+        ChronologicalMediaSpan { modality: .Video3D, position_idx: 4u32, payload_digest: 0x5555u64 },
+    ]
+    let turn2_bucketed: Vec<ChronologicalMediaSpan> = [
+        ChronologicalMediaSpan { modality: .Image2D, position_idx: 0u32, payload_digest: 0x1111u64 },
+        ChronologicalMediaSpan { modality: .Image2D, position_idx: 1u32, payload_digest: 0x3333u64 },
+        ChronologicalMediaSpan { modality: .Audio16k, position_idx: 2u32, payload_digest: 0x2222u64 },
+        ChronologicalMediaSpan { modality: .Audio16k, position_idx: 3u32, payload_digest: 0x4444u64 },
+        ChronologicalMediaSpan { modality: .Video3D, position_idx: 4u32, payload_digest: 0x5555u64 },
+    ]
+    let d1: Vec<u64> = Vec.filled(2u64, 0u64)
+    let d2_alt: Vec<u64> = Vec.filled(5u64, 0u64)
+    let d2_bkt: Vec<u64> = Vec.filled(5u64, 0u64)
+    let _ = zero_alloc_chronological_digests(turn1_spans, mut d1)
+    let f_alt = zero_alloc_chronological_digests(turn2_alt, mut d2_alt)
+    let f_bkt = zero_alloc_chronological_digests(turn2_bucketed, mut d2_bkt)
+    // Multi-turn prefix invariance: Turn 1 `[img0, aud0]` matches Turn 2 `[img0, aud0, ...]` at indices 0 & 1!
+    assert d1[0] == d2_alt[0] && d1[1] == d2_alt[1]
+    // Alternating vs bucket-grouped MUST NOT collide!
+    assert d2_alt[1] != d2_bkt[1] && f_alt != f_bkt
+    // Modality tag isolation (`1=image, 2=audio, 3=video`) on identical payload digest!
+    let same_img = extend_chronological_media_digest(0u64, media_chronological_tag(.Image2D), 0u32, 0xAAAAu64)
+    let same_aud = extend_chronological_media_digest(0u64, media_chronological_tag(.Audio16k), 0u32, 0xAAAAu64)
+    let same_vid = extend_chronological_media_digest(0u64, media_chronological_tag(.Video3D), 0u32, 0xAAAAu64)
+    assert same_img != same_aud && same_img != same_vid && same_aud != same_vid
+
+    // 5. Bounded `MediaPrepCacheTracker` (`512 MiB` item-embed, `256 MiB` prepared-audio, `2048` entries, `@budget(0, 0)`)!
+    let tracker = MediaPrepCacheTracker.new()
+    assert tracker.item_embed_budget_bytes == 536_870_912u64
+    assert tracker.prepared_audio_budget_bytes == 268_435_456u64
+    assert tracker.max_entries == 2048u32
+    let img_req = MediaSpanRequest {
+        content_hash_lo: 101u64,
+        content_hash_hi: 202u64,
+        span_start_tok: 0u32,
+        span_len_tok: 256u32,
+        modality: .Image2D,
+        norm_profile: .QwenVl,
+        embed_bytes: 16u64 * 1_048_576u64,
+    }
+    let aud_req = MediaSpanRequest {
+        content_hash_lo: 303u64,
+        content_hash_hi: 404u64,
+        span_start_tok: 256u32,
+        span_len_tok: 128u32,
+        modality: .Audio16k,
+        norm_profile: .Mel128,
+        embed_bytes: 8u64 * 1_048_576u64,
+    }
+    let (m1, m2) = zero_alloc_media_prep_tracker_step(mut tracker, img_req, aud_req)
+    assert !m1 && !m2 && tracker.total_used_bytes() == 24u64 * 1_048_576u64
+    let (h1, h2) = zero_alloc_media_prep_tracker_step(mut tracker, img_req, aud_req)
+    assert h1 && h2
+    let freed = tracker.clear_all()
+    assert freed == 24u64 * 1_048_576u64 && tracker.total_used_bytes() == 0u64 && tracker.total_clears == 1u64
+}

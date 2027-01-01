@@ -98,3 +98,37 @@ Across **10–50 multi-turn tool calls** (e.g., `4K → 16K → 32K → 64K → 
    - NO `Tile` / `dsplit` `bd256` `steel_attention_dsplit` (accuracy bug `KL=0.154`).
    - NO `mmap` cold-weight streaming (`vmlx-swift#632/#637`) or memory limit below resident weights (`32 → 6.6 tok/s`).
    - NO missing `_Pragma("clang loop unroll(full)")` in `MultiRowDecodeAttention` (`5×` slower stack spill).
+
+
+---
+
+## 4. Waves 12–15 Live Apple Silicon M5 Max & Metal 3.2 Verification Scorecard
+
+Verified on Apple M5 Max (40-core GPU, 128 GiB UMA) across both Metal 4.0 NAX and `BE_EMULATE_NO_NAX=1` Metal 3.2 (`583/583` dual-target AOT kernels `0` warnings / `0` errors / `100% MaxT=1024`, `0` `AGX_G17S` hazards, `15/15` Non-M5 Metal 3.2 capability families covered, `211/211` Blood workspace tests PASS, `0` lint findings):
+
+### A. Quantization, Prefill, Decode & FP8 KV Speedups (`Wave 13F` + `Wave 14H-Mac` + `Wave 15A-Core`)
+| Model / Codec | Mode | Metric | Baseline | Current (`af92499`) | Speedup / Parity |
+|---|---|---|---:|---:|---|
+| `Qwen3-4B-IQ4_XS.gguf` | M5 NAX | Prefill / Decode | `582.2` / `27.3 tok/s` | **`5,549.7` / `135.8 tok/s`** | **`9.53×` PF / `4.98×` Dec** |
+| `Qwen3-4B-IQ4_XS.gguf` | Metal 3.2 | Prefill / Decode | `32.7` / `27.3 tok/s` | **`1,419.7` / `137.3 tok/s`** | **`43.47×` PF / `5.03×` Dec** (`32/32` exact) |
+| `Gemma-4-E2B-it-MXFP4` | M5 NAX | Prefill (`E2M1 -> half2`) | `3,154.1 tok/s` | **`7,300.7 tok/s`** | **`2.31×`** |
+| `Qwen3.5-4B-nvfp4` | M5 NAX | Prefill (`E2M1 -> half2`) | `2,203.7 tok/s` | **`3,968.2 tok/s`** | **`1.80×`** |
+| `Qwen3-4B-FP8` | M5 NAX | Prefill / Decode | `2,169.3` / `55.2 tok/s` | **`5,404.3` / `93.0 tok/s`** | **`2.49×` PF / `1.68×` Dec** (`0 B` alloca) |
+| `Qwen3-4B-FP8` (`32K` `FP8` KV) | M5 NAX | 32K Decode | `18.90 tok/s` | **`32.63 tok/s`** | **`+72.6%`** (`+6.8%` faster than INT8 KV!) |
+| `MiniCPM5-2B` + `DSpark` (`4K/8K`) | M5 NAX / M3.2 | Verify4 SDPA (`0 B` TG) | `55.5 / 82.5 / 39.6` | **`59.7 / 92.0 / 55.5 tok/s`** | **`+7.7%` / `+11.5%` NAX / `+40.0%` M3.2** |
+| `MiniCPM5-2B` + `DSpark` (Warm SSD) | M5 NAX | `BE_DF2_PREFIX` Decode | `141.6 tok/s` (AR) | **`295.8 tok/s`** (`449.9` Blood CLI) | **`2.09×`**, `64/64` 0-ULP |
+| `Qwen4-35B-JANGHT2.3` + `DFlash2` | M5 NAX | Warm SSD TTFT / Decode | `147.7 ms` / `95.2 tok/s` | **`23.5 ms` / `148.6 tok/s`** | **`6.3×` TTFT / `1.56×` Dec**, `64/64` 0-ULP |
+| `Qwen3-VL-2B-4bit` (`SAM`) | NAX / M3.2 | SpecDec Parity + VL | `diff=15 FAIL` | **`388.2 / 390.9 tok/s`** | **`64/64` 0-ULP PASS**, `vl_cache_test` PASS |
+
+### B. Pure-SSD Terminal-Wait Caching, Universal SSD MoE Offload & Live `bloodengine serve`
+- **16-Turn Pure-SSD Terminal-Wait (`MiniCPM-o-5.5-JANG_6M`, `2K -> 10.4K`, 4K+8K MFlashKV + PR #58 checksum):** `phys_mb -4.3 MB`, `mtl_mb +0.0 MB`, `ram_mb = 0.0`, peak effective prefill **`56,258 tok/s`**, `16/16` 0-ULP parity.
+- **Async `BeMFlashKvMacAsync` 4K-Delta Flush (`Raptor-0.6-4B`, `4160` ctx):** Client `tw_save` **`10.53 -> 0.04 ms` (`263×`)**, `delta_med` **`5.54 -> 0.06 ms` (`92×`)**, `phys_mb Δ = +0.0 MB`, `6/6` gates PASS.
+- **Universal SSD MoE Offload + Expert-Major Prefill (`Qwen4-35B-JANG_6M`, 50% offload):** SSD reads **`-3.91 GB (-24.3%)`**, GPU compute **`-30.9%`**, `nvme_gbps=17.70`, `qos=USER_INITIATED`, `read_amp=1.0000`, **`32/32` bit-exact** (NAX & Metal 3.2), `6/6` gates PASS.
+- **Live 35B MoE `bloodengine serve` (`MiniCPM-o-5.5-JANG_4M`, `libbloodengine_metal.dylib`, `--prefix-cache ssd`):** `16/16` live HTTP/1.1+SSE requests PASS across OpenAI `/v1/chat/completions`, stateful `/v1/responses` (`GET`/`DELETE`), Anthropic `/v1/messages` + `count_tokens`, Ollama `/api/chat` + `/api/ps` + `/api/version`, `/tokenize`/`/detokenize` (UTF-8 CJK/Korean/Emoji), `/metrics`, `/health`; Warm SSD hit TTFT **`455.6 -> 159.4 ms` (`2.86×`)**, **`-11.5 MB` net `phys_footprint`** across `5.30 GB` of `.bkv` slabs.
+
+### C. Zero-CLIFF Diffusion, Video & Omnimodal (`Wave 14J-Diff`, `63/63 CLEAN`, `0 CLIFF`)
+- **M5 NAX FlashAttention:** **`3.47×` (`d64`) / `2.83×` (`d128`) / `3.27×` (`d256`)**; **Metal 3.2 FlashAttention:** **`1.62×`** (`15.1 -> 5.2 KB GOLD`); **`95.4 TOPS`** INT8 NAX.
+- **`FLUX.2-klein-4B-Q4`:** **`57.6 ms/step` (`256²`) / `143.7 ms/step` (`512²`, `85.5 TF` = `71.8%` roofline, FA `2.0%`, `10.55×` NAX vs M3.2)**.
+- **`Z-Image-Turbo-Q4`:** **`82.0 ms/step` (`256²`) / `221.9 ms/step` (`512²`, `83.0 TF` = `69.7%` roofline, FA `1.9%`, `12.61×` NAX vs M3.2)**.
+- **`Wan 2.1 T2V 1.3B` (`5×640×384`, 30L):** **`129.2 ms/step` (`INT8_W8A16`, `48.8 TF`, FA `0.9%`) / `163.1 ms/step` (`BF16`, `67.0%` roofline)**, `1.96×` 3D VAE NAX speedup.
+- **Omnimodal (`< 1.0 ms` AOT startup):** `Kokoro-82M` **`63.7×` RT**, `moonshine-tiny` **`323.7×` RT** (`25/25` 0-ULP), `whisper-small` **`49.4×` RT** (`1.72×` NAX encoder, `24/24` 0-ULP), `ModernBERT-base` **`39,962 tok/s`** (`2.00×` NAX INT8 vs M3.2 F16), `AIguard-PII-8bit` **`22,175 tok/s`** (`3.27×`).

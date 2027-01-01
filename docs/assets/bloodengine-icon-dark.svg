@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <linearGradient id="m512_512_1600_icon_dark_bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#161823"/>
+      <stop offset="100%" stop-color="#07080d"/>
+    </linearGradient>
+    <linearGradient id="m512_512_1600_icon_dark_cr" x1="18" y1="14" x2="46" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ff6b81"/>
+      <stop offset="48%" stop-color="#ff1e42"/>
+      <stop offset="100%" stop-color="#9f0b27"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(0.00,0.00) scale(16.0000)"><rect x="2" y="2" width="60" height="60" rx="13" fill="url(#m512_512_1600_icon_dark_bg)" stroke="#ff1e42" stroke-opacity="0.48" stroke-width="2"/><path d="M32 9 L52 20.5 V43.5 L32 55 L12 43.5 V20.5 Z" fill="#ff1e42" fill-opacity="0.08" stroke="#ff1e42" stroke-opacity="0.42" stroke-width="1.65"/><path d="M32 9 V18 M52 43.5 L44 39 M12 43.5 L20 39" stroke="#ff5573" stroke-width="2.2" stroke-linecap="square"/><path d="M32 16 C32 16 44 28.5 44 37 C44 43.8 38.6 48.5 32 48.5 C25.4 48.5 20 43.8 20 37 C20 28.5 32 16 32 16 Z" fill="url(#m512_512_1600_icon_dark_cr)"/><path d="M32 25 L38 36 L32 42 L26 36 Z" fill="#050508"/><circle cx="32" cy="35.5" r="2.2" fill="#fda4af"/></g>
+</svg>
