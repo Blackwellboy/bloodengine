@@ -210,6 +210,14 @@ int32_t be_metal_v2_decode_next_logprobs(
     be_session_step_out_v2_t *out_stats
 );
 
+int32_t be_metal_v2_set_prefix_controls(
+    uint64_t handle,
+    uint64_t cache_salt_hash,
+    uint32_t bypass_cache_read
+);
+
+int32_t be_metal_v2_unload(uint64_t handle);
+
 #ifdef __cplusplus
 }
 #endif

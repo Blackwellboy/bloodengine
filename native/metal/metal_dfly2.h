@@ -325,8 +325,8 @@ kernel void be_m_dfly2_coupled_verify(
             if (did >= 0 && uint(did) < p.V) {
                 float pt = metal::precise::exp(tl[did] * inv_t - max_t) * inv_zt;
                 float pd = metal::precise::exp(dl[did] * inv_t - max_d) * inv_zd;
-                float ratio = (pd > 0.0f) ? min(1.0f, pt / pd) : 1.0f;
-                if (u_acc <= ratio) {
+                float ratio = (pt <= 0.0f) ? 0.0f : ((pd > 0.0f) ? min(1.0f, pt / pd) : 1.0f);
+                if (u_acc < ratio) {
                     if (tid == 0u) { out_picks[k] = did; s_accepted = k + 1u; }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     continue;

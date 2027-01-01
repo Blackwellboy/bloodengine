@@ -569,6 +569,11 @@ inline float ds41_ue8m0(uint8_t s) {
     return as_type<float>((s == 0u) ? 0x00400000u : (uint(s) << 23u));
 }
 
+/* Clamp float/bfloat -> half casts to finite FP16 range [-65504, 65504] to avoid +/-inf -> NaN */
+inline half ds41_clamp_half(float v) {
+    return half(clamp(v, -65504.0f, 65504.0f));
+}
+
 /* Exact JANGT 12-bit trellis state decode -> raw half2 */
 inline half2 ds41_jangt_raw_code(uint state, uint mult) {
     return as_type<half2>((((state & 4095u) * mult) & 0x8fff8fffu) | 0x30003000u);
@@ -1860,10 +1865,10 @@ kernel void be_m3_ds41_fp4_moe_h8x8(
         half2 h0(0.0h), h1(0.0h), h2(0.0h), h3(0.0h);
         if (int(x_row_local) < int(tgp_bm)) {
             const device bfloat *xp = x + ulong(y_row + int(x_row_local)) * ulong(p.K) + k_base + x_lane4 * 2u;
-            h0 = half2(half(float(xp[0])),  half(float(xp[1])));
-            h1 = half2(half(float(xp[8])),  half(float(xp[9])));
-            h2 = half2(half(float(xp[16])), half(float(xp[17])));
-            h3 = half2(half(float(xp[24])), half(float(xp[25])));
+            h0 = half2(ds41_clamp_half(float(xp[0])),  ds41_clamp_half(float(xp[1])));
+            h1 = half2(ds41_clamp_half(float(xp[8])),  ds41_clamp_half(float(xp[9])));
+            h2 = half2(ds41_clamp_half(float(xp[16])), ds41_clamp_half(float(xp[17])));
+            h3 = half2(ds41_clamp_half(float(xp[24])), ds41_clamp_half(float(xp[25])));
         }
         *(threadgroup half2 *)(&Xs[x_row_local][0u  + x_lane4 * 2u]) = h0;
         *(threadgroup half2 *)(&Xs[x_row_local][8u  + x_lane4 * 2u]) = h1;
@@ -1877,11 +1882,11 @@ kernel void be_m3_ds41_fp4_moe_h8x8(
             float sc = (p.is_nvfp4 != 0u)
                 ? ds41_fp8_e4m3(s_rp[st * 2u + w_half])
                 : ds41_ue8m0(s_rp[st]);
-            half4 hsc = half4(half(sc));
-            half4 d0 = ds41_e2m1x4_to_half4(q0) * hsc;
-            half4 d1 = ds41_e2m1x4_to_half4(q0 >> 16u) * hsc;
-            half4 d2 = ds41_e2m1x4_to_half4(q1) * hsc;
-            half4 d3 = ds41_e2m1x4_to_half4(q1 >> 16u) * hsc;
+            half4 hsc = half4(ds41_clamp_half(sc));
+            half4 d0 = clamp(ds41_e2m1x4_to_half4(q0) * hsc, half4(-65504.0h), half4(65504.0h));
+            half4 d1 = clamp(ds41_e2m1x4_to_half4(q0 >> 16u) * hsc, half4(-65504.0h), half4(65504.0h));
+            half4 d2 = clamp(ds41_e2m1x4_to_half4(q1) * hsc, half4(-65504.0h), half4(65504.0h));
+            half4 d3 = clamp(ds41_e2m1x4_to_half4(q1 >> 16u) * hsc, half4(-65504.0h), half4(65504.0h));
             wp_h2[0] = d0.xy; wp_h2[1] = d0.zw;
             wp_h2[2] = d1.xy; wp_h2[3] = d1.zw;
             wp_h2[4] = d2.xy; wp_h2[5] = d2.zw;
@@ -2809,24 +2814,24 @@ kernel void be_m3_ds41_dsa_index_h8x8(
             half4 q0(0.0h), q1(0.0h), k0a(0.0h), k0b(0.0h), k1a(0.0h), k1b(0.0h);
             if (r32 < h_lim) {
                 const device bfloat *qp = q_row + ulong(base + r32) * p.dim + k + c8;
-                q0 = half4(half(float(qp[0])), half(float(qp[1])), half(float(qp[2])), half(float(qp[3])));
-                q1 = half4(half(float(qp[4])), half(float(qp[5])), half(float(qp[6])), half(float(qp[7])));
+                q0 = half4(ds41_clamp_half(float(qp[0])), ds41_clamp_half(float(qp[1])), ds41_clamp_half(float(qp[2])), ds41_clamp_half(float(qp[3])));
+                q1 = half4(ds41_clamp_half(float(qp[4])), ds41_clamp_half(float(qp[5])), ds41_clamp_half(float(qp[6])), ds41_clamp_half(float(qp[7])));
             }
             *(threadgroup half4 *)(sm.qk.Qs + r32 * 40u + c8 + 0u) = q0;
             *(threadgroup half4 *)(sm.qk.Qs + r32 * 40u + c8 + 4u) = q1;
 
             if (k_idx0 >= 0) {
                 const device bfloat *kp = k_dense + ulong(k_idx0) * p.dim + k + c8;
-                k0a = half4(half(float(kp[0])), half(float(kp[1])), half(float(kp[2])), half(float(kp[3])));
-                k0b = half4(half(float(kp[4])), half(float(kp[5])), half(float(kp[6])), half(float(kp[7])));
+                k0a = half4(ds41_clamp_half(float(kp[0])), ds41_clamp_half(float(kp[1])), ds41_clamp_half(float(kp[2])), ds41_clamp_half(float(kp[3])));
+                k0b = half4(ds41_clamp_half(float(kp[4])), ds41_clamp_half(float(kp[5])), ds41_clamp_half(float(kp[6])), ds41_clamp_half(float(kp[7])));
             }
             *(threadgroup half4 *)(sm.qk.Ks + r32 * 40u + c8 + 0u) = k0a;
             *(threadgroup half4 *)(sm.qk.Ks + r32 * 40u + c8 + 4u) = k0b;
 
             if (k_idx1 >= 0) {
                 const device bfloat *kp = k_dense + ulong(k_idx1) * p.dim + k + c8;
-                k1a = half4(half(float(kp[0])), half(float(kp[1])), half(float(kp[2])), half(float(kp[3])));
-                k1b = half4(half(float(kp[4])), half(float(kp[5])), half(float(kp[6])), half(float(kp[7])));
+                k1a = half4(ds41_clamp_half(float(kp[0])), ds41_clamp_half(float(kp[1])), ds41_clamp_half(float(kp[2])), ds41_clamp_half(float(kp[3])));
+                k1b = half4(ds41_clamp_half(float(kp[4])), ds41_clamp_half(float(kp[5])), ds41_clamp_half(float(kp[6])), ds41_clamp_half(float(kp[7])));
             }
             *(threadgroup half4 *)(sm.qk.Ks + (r32 + 32u) * 40u + c8 + 0u) = k1a;
             *(threadgroup half4 *)(sm.qk.Ks + (r32 + 32u) * 40u + c8 + 4u) = k1b;
@@ -5584,7 +5589,7 @@ kernel void be_ds41_jangtq2_rot_dec(
         uint nblk = p.K >> 5u;
         for (uint b = uint(sg); b < nblk; b += 4u) {
             uint col = b * 32u + uint(lane);
-            half hv = half(ds41_fwht32_fp32(xr[col] * inv_sc, lane));
+            half hv = ds41_clamp_half(ds41_fwht32_fp32(xr[col] * inv_sc, lane));
             dst[col] = hv;
             if ((col & 1u) == 0u) se += float(hv);
             else                  so += float(hv);
@@ -5609,7 +5614,7 @@ kernel void be_ds41_jangtq2_rot_dec(
                 }
             }
             ds41_fwht128_fp32(v0, v1, v2, v3, lane);
-            half4 hv = half4(half(v0), half(v1), half(v2), half(v3));
+            half4 hv = half4(ds41_clamp_half(v0), ds41_clamp_half(v1), ds41_clamp_half(v2), ds41_clamp_half(v3));
             *(device half4 *)(dst + col4) = hv;
             se += float(hv.x) + float(hv.z);
             so += float(hv.y) + float(hv.w);
@@ -5737,7 +5742,7 @@ kernel void be_ds41_jangtq2_rot_h128_f16(
         uint nblk = p.K >> 5u;
         for (uint b = uint(sg); b < nblk; b += 4u) {
             uint col = b * 32u + uint(lane);
-            dst[col] = half(ds41_fwht32_fp32(xr[col] * inv_sc, lane));
+            dst[col] = ds41_clamp_half(ds41_fwht32_fp32(xr[col] * inv_sc, lane));
         }
         return;
     }
@@ -5759,7 +5764,7 @@ kernel void be_ds41_jangtq2_rot_h128_f16(
             }
         }
         ds41_fwht128_fp32(v0, v1, v2, v3, lane);
-        *(device half4 *)(dst + base) = half4(half(v0), half(v1), half(v2), half(v3));
+        *(device half4 *)(dst + base) = half4(ds41_clamp_half(v0), ds41_clamp_half(v1), ds41_clamp_half(v2), ds41_clamp_half(v3));
     }
 }
 

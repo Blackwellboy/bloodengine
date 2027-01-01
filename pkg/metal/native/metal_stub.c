@@ -196,6 +196,8 @@ typedef uint32_t (*fn_be_v2_batch_slots)(be_engine_v2_t *);
 typedef uint32_t (*fn_be_v2_context_tokens)(be_engine_v2_t *);
 typedef BeStatus (*fn_be_v2_decode_next_logprobs)(
     BeEngineV2 *, int32_t, const BeSampleParams *, uint32_t, int32_t *, float *, BeTopLogprob *, uint32_t *);
+typedef int32_t (*fn_be_v2_set_prefix_controls)(be_engine_v2_t *, uint64_t, uint32_t);
+typedef int32_t (*fn_be_v2_unload)(be_engine_v2_t *);
 
 /* Spark v1 function pointer types (native/cuda/spark/spark_engine.h) */
 typedef int32_t (*fn_be_v1_load)(const be_engine_opts_t *, be_engine_t **, be_engine_info_t *);
@@ -230,6 +232,8 @@ typedef struct BeStubApi {
     fn_be_v2_batch_slots v2_batch_slots;
     fn_be_v2_context_tokens v2_context_tokens;
     fn_be_v2_decode_next_logprobs v2_decode_next_logprobs;
+    fn_be_v2_set_prefix_controls v2_set_prefix_controls;
+    fn_be_v2_unload v2_unload;
     /* Mode 2: Spark v1 adapter */
     fn_be_v1_load v1_load;
     fn_be_v1_free v1_free;
@@ -260,6 +264,8 @@ typedef struct BeStubHandleSlot {
     fn_be_v2_batch_slots v2_batch_slots;
     fn_be_v2_context_tokens v2_context_tokens;
     fn_be_v2_decode_next_logprobs v2_decode_next_logprobs;
+    fn_be_v2_set_prefix_controls v2_set_prefix_controls;
+    fn_be_v2_unload v2_unload;
     /* Mode 2 state */
     be_engine_t *v1_eng;
     fn_be_v1_free v1_free;
@@ -694,6 +700,8 @@ static int32_t try_bind_stub_lib_locked(const char *path) {
         BE_LOAD_SYM(next_api.v2_batch_slots, h, "be_engine_v2_batch_slots");
         BE_LOAD_SYM(next_api.v2_context_tokens, h, "be_engine_v2_context_tokens");
         BE_LOAD_SYM(next_api.v2_decode_next_logprobs, h, "be_engine_v2_decode_next_logprobs");
+        BE_LOAD_SYM(next_api.v2_set_prefix_controls, h, "be_engine_v2_set_prefix_controls");
+        BE_LOAD_SYM(next_api.v2_unload, h, "be_engine_v2_unload");
         g_stub_api = next_api;
         return BE_OK;
     }
@@ -995,6 +1003,8 @@ uint64_t be_metal_v2_create(
         slot->v2_batch_slots = api.v2_batch_slots;
         slot->v2_context_tokens = api.v2_context_tokens;
         slot->v2_decode_next_logprobs = api.v2_decode_next_logprobs;
+        slot->v2_set_prefix_controls = api.v2_set_prefix_controls;
+        slot->v2_unload = api.v2_unload;
     } else if (api.mode == BE_STUB_MODE_V1_ADAPTER) {
         be_engine_opts_t opts;
         memset(&opts, 0, sizeof(opts));
@@ -1762,6 +1772,32 @@ int32_t be_metal_v2_decode_next_logprobs(
     return rc;
 }
 
+int32_t be_metal_v2_set_prefix_controls(
+    uint64_t handle,
+    uint64_t cache_salt_hash,
+    uint32_t bypass_cache_read
+) {
+    BeStubHandleSlot *slot = acquire_slot(handle);
+    if (!slot) return BE_ERR_INVALID_ARG;
+    int32_t rc = BE_ERR_UNSUPPORTED;
+    if (slot->mode == BE_STUB_MODE_V2 && slot->v2_set_prefix_controls) {
+        rc = slot->v2_set_prefix_controls(slot->v2_eng, cache_salt_hash, bypass_cache_read);
+    }
+    release_slot(slot);
+    return rc;
+}
+
+int32_t be_metal_v2_unload(uint64_t handle) {
+    BeStubHandleSlot *slot = acquire_slot(handle);
+    if (!slot) return BE_ERR_INVALID_ARG;
+    int32_t rc = BE_ERR_UNSUPPORTED;
+    if (slot->mode == BE_STUB_MODE_V2 && slot->v2_unload) {
+        rc = slot->v2_unload(slot->v2_eng);
+    }
+    release_slot(slot);
+    return rc;
+}
+
 #else /* Non-Linux / Windows clean fail-closed stubs */
 
 uint64_t be_metal_phys_footprint_bytes(void) {
@@ -1957,6 +1993,20 @@ int32_t be_metal_v2_decode_next_logprobs(
     if (out_chosen_logprob) *out_chosen_logprob = -1000.0f;
     if (out_top_count) *out_top_count = 0u;
     if (out_stats) { memset(out_stats, 0, sizeof(*out_stats)); out_stats->status_code = BE_ERR_UNSUPPORTED; }
+    return BE_ERR_UNSUPPORTED;
+}
+
+int32_t be_metal_v2_set_prefix_controls(
+    uint64_t handle,
+    uint64_t cache_salt_hash,
+    uint32_t bypass_cache_read
+) {
+    (void)handle; (void)cache_salt_hash; (void)bypass_cache_read;
+    return BE_ERR_UNSUPPORTED;
+}
+
+int32_t be_metal_v2_unload(uint64_t handle) {
+    (void)handle;
     return BE_ERR_UNSUPPORTED;
 }
 

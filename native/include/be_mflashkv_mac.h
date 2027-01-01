@@ -898,18 +898,31 @@ public:
                     }
                 }
                 close(fd);
-                if (brc == 0 &&
-                    (bh.magic != BE_SSD_BLK_MAGIC || bh.version != BE_SSD_BLK_VERSION ||
-                     bh.block_hash != blocks[b].block_hash ||
-                     (expected_model_tag != 0ULL && bh.model_tag != expected_model_tag) ||
-                     bh.payload_bytes != want_bytes ||
-                     chk1 != bh.payload_sum_lo || chk2 != bh.payload_sum_hi)) {
-                    brc = -4;
+                bool blk_corrupt = (brc == -4);
+                if (brc == 0) {
+                    blk_corrupt =
+                        (bh.magic != BE_SSD_BLK_MAGIC || bh.version != BE_SSD_BLK_VERSION ||
+                         bh.block_hash != blocks[b].block_hash ||
+                         bh.payload_bytes != want_bytes ||
+                         chk1 != bh.payload_sum_lo || chk2 != bh.payload_sum_hi);
+                    if (blk_corrupt || (expected_model_tag != 0ULL && bh.model_tag != expected_model_tag)) {
+                        brc = -4;
+                    }
                 }
                 if (brc != 0) {
                     if (brc == -4) {
-                        std::lock_guard<std::mutex> clk(cache_mu_);
-                        cache_->checksum_rejects++;
+                        if (blk_corrupt) {
+                            (void)unlink(bpath);
+                            known_block_remove_(blocks[b].block_hash);
+                        }
+                        {
+                            std::lock_guard<std::mutex> clk(cache_mu_);
+                            cache_->checksum_rejects++;
+                            if (blk_corrupt) {
+                                const uint64_t fsz = (st.st_size > 0) ? static_cast<uint64_t>(st.st_size) : 0ULL;
+                                cache_->blocks_bytes = (cache_->blocks_bytes >= fsz) ? (cache_->blocks_bytes - fsz) : 0ULL;
+                            }
+                        }
                         std::lock_guard<std::mutex> slk(stats_mu_);
                         ++stats_.checksum_rejects;
                     }
@@ -1053,6 +1066,19 @@ private:
         return false;
     }
 
+    void known_block_remove_(uint64_t block_hash) {
+        std::lock_guard<std::mutex> lk(known_mu_);
+        const uint32_t mask = kKnownBlockSlots - 1u;
+        uint32_t idx = static_cast<uint32_t>(be_ssd_fmix_64(block_hash)) & mask;
+        for (uint32_t probe = 0u; probe < 16u; ++probe) {
+            auto& e = known_blocks_[(idx + probe) & mask];
+            if (e.occupied && e.block_hash == block_hash) {
+                e.occupied = 0u;
+                e.block_hash = 0ULL;
+            }
+        }
+    }
+
     void known_block_insert_(uint64_t block_hash, uint64_t model_tag, uint32_t ssd_flags = BE_SSD_FLAG_NONE) {
         std::lock_guard<std::mutex> lk(known_mu_);
         const uint32_t mask = kKnownBlockSlots - 1u;
@@ -1192,9 +1218,11 @@ private:
         char tpath[624];
 
         /* 1. Reserve/allocate a detached cache slot under brief metadata lock. */
+        uint64_t hard_cap = 0ULL;
         {
             std::lock_guard<std::mutex> clk(cache_mu_);
-            if (job.ssd_flags == BE_SSD_FLAG_NONE && aligned_est > cache_->budget_bytes) return -2;
+            hard_cap = be_ssd_exclusive_hard_cap_bytes(cache_);
+            if (job.ssd_flags == BE_SSD_FLAG_NONE && aligned_est > hard_cap) return -2;
 
             slot_idx = be_ssd_find_by_key(cache_, job.key_hash);
             if (slot_idx != BE_SSD_NONE) {
@@ -1211,17 +1239,25 @@ private:
                 cache_->recycled_slabs++;
             }
 
-            const uint64_t pre_need = (aligned_est <= cache_->budget_bytes) ? aligned_est : BE_SSD_ALIGN;
-            if (cache_->used_bytes + pre_need > cache_->budget_bytes) {
-                uint64_t target = (cache_->low_watermark_bytes > pre_need)
-                    ? (cache_->low_watermark_bytes - pre_need) : 0ULL;
-                while (cache_->used_bytes + pre_need > cache_->budget_bytes ||
-                       (cache_->used_bytes > target && cache_->active_entries > 0u)) {
-                    int keep = (slot_idx == BE_SSD_NONE) ? 1 : 0;
-                    uint32_t evicted = be_ssd_evict_one_oldest(cache_, keep);
-                    if (evicted == BE_SSD_NONE) break;
-                    if (keep) slot_idx = evicted;
-                    if (cache_->used_bytes + pre_need <= cache_->low_watermark_bytes) break;
+            if (aligned_est > cache_->budget_bytes) {
+                /* Exclusive single-entry admission: evict all older unpinned records up front. */
+                if (slot_idx == BE_SSD_NONE && cache_->active_entries > 0u) {
+                    slot_idx = be_ssd_evict_one_oldest(cache_, 1);
+                }
+                be_ssd_evict_all_unpinned(cache_, nullptr, 1);
+            } else {
+                const uint64_t pre_need = aligned_est;
+                if (cache_->used_bytes + pre_need > cache_->budget_bytes) {
+                    uint64_t target = (cache_->low_watermark_bytes > pre_need)
+                        ? (cache_->low_watermark_bytes - pre_need) : 0ULL;
+                    while (cache_->used_bytes + pre_need > cache_->budget_bytes ||
+                           (cache_->used_bytes > target && cache_->active_entries > 0u)) {
+                        int keep = (slot_idx == BE_SSD_NONE) ? 1 : 0;
+                        uint32_t evicted = be_ssd_evict_one_oldest(cache_, keep);
+                        if (evicted == BE_SSD_NONE) break;
+                        if (keep) slot_idx = evicted;
+                        if (cache_->used_bytes + pre_need <= cache_->low_watermark_bytes) break;
+                    }
                 }
             }
 
@@ -1292,15 +1328,24 @@ private:
         {
             std::lock_guard<std::mutex> clk(cache_mu_);
             if (written_aligned > cache_->budget_bytes) {
-                (void)unlink(tpath);
-                be_ssd_return_slot_free(cache_, slot_idx);
-                return -2;
-            }
-            while (cache_->used_bytes + written_aligned > cache_->budget_bytes) {
-                if (be_ssd_evict_one_oldest(cache_, 0) == BE_SSD_NONE) {
+                if (written_aligned > hard_cap) {
+                    (void)unlink(tpath);
+                    be_ssd_return_slot_free(cache_, slot_idx);
+                    return -2;
+                }
+                be_ssd_evict_all_unpinned(cache_, nullptr, 1);
+                if (be_ssd_total_used_bytes(cache_) > 0ULL) {
                     (void)unlink(tpath);
                     be_ssd_return_slot_free(cache_, slot_idx);
                     return -3;
+                }
+            } else {
+                while (cache_->used_bytes + written_aligned > cache_->budget_bytes) {
+                    if (be_ssd_evict_one_oldest(cache_, 0) == BE_SSD_NONE) {
+                        (void)unlink(tpath);
+                        be_ssd_return_slot_free(cache_, slot_idx);
+                        return -3;
+                    }
                 }
             }
             if (rename(tpath, spath) != 0) {
@@ -1394,6 +1439,9 @@ private:
             if (!be_ssd_valid_codec_flags(snap.reserved_pad)) {
                 cache_->checksum_rejects++;
                 cache_->misses++;
+                if (slot_read_pins_[slot_idx] == 0u) {
+                    be_ssd_purge_corrupt_slot(cache_, slot_idx);
+                }
                 std::lock_guard<std::mutex> slk(stats_mu_);
                 ++stats_.checksum_rejects;
                 return -4;
@@ -1434,18 +1482,19 @@ private:
             close(fd);
         }
 
-        bool valid_hdr = (rc == 0) &&
-            hdr.magic == BE_SSD_HDR_MAGIC &&
-            hdr.version == BE_SSD_HDR_VERSION &&
-            hdr.key_hash == key_hash &&
-            hdr.payload_bytes == snap.payload_bytes &&
-            hdr.reserved == snap.reserved_pad &&
+        const bool disk_corrupt = (rc == -4) || (rc == 0 && (
+            hdr.magic != BE_SSD_HDR_MAGIC ||
+            hdr.version != BE_SSD_HDR_VERSION ||
+            hdr.key_hash != key_hash ||
+            hdr.payload_bytes != snap.payload_bytes ||
+            hdr.reserved != snap.reserved_pad ||
+            chk1 != hdr.payload_sum_lo || chk1 != snap.payload_sum_lo ||
+            chk2 != hdr.payload_sum_hi || chk2 != snap.payload_sum_hi));
+        const bool valid_hdr = (rc == 0) && !disk_corrupt &&
             (expected_model_tag == 0ULL || hdr.model_tag == expected_model_tag) &&
             ((expected_token_hash_lo == 0ULL && expected_token_hash_hi == 0ULL) ||
              (hdr.token_hash_lo == expected_token_hash_lo && hdr.token_hash_hi == expected_token_hash_hi)) &&
-            (expected_token_count == 0u || hdr.token_count == expected_token_count) &&
-            chk1 == hdr.payload_sum_lo && chk1 == snap.payload_sum_lo &&
-            chk2 == hdr.payload_sum_hi && chk2 == snap.payload_sum_hi;
+            (expected_token_count == 0u || hdr.token_count == expected_token_count);
 
         {
             std::lock_guard<std::mutex> clk(cache_mu_);
@@ -1465,6 +1514,10 @@ private:
             } else {
                 be_ssd_touch_slot(cache_, slot_idx);
                 cache_->hits++;
+            }
+            if (disk_corrupt && slot_read_pins_[slot_idx] == 0u &&
+                cache_->slots[slot_idx].active && cache_->slots[slot_idx].key_hash == key_hash) {
+                be_ssd_purge_corrupt_slot(cache_, slot_idx);
             }
         }
         if (rc == -4) {
@@ -1519,9 +1572,13 @@ private:
         close(fd);
         if (out_phys_read) *out_phys_read = phys;
         if (rc == -4) {
+            (void)unlink(bpath);
+            known_block_remove_(block_hash);
             {
                 std::lock_guard<std::mutex> clk(cache_mu_);
                 cache_->checksum_rejects++;
+                const uint64_t fsz = (st.st_size > 0) ? static_cast<uint64_t>(st.st_size) : 0ULL;
+                cache_->blocks_bytes = (cache_->blocks_bytes >= fsz) ? (cache_->blocks_bytes - fsz) : 0ULL;
             }
             {
                 std::lock_guard<std::mutex> slk(stats_mu_);
@@ -1531,14 +1588,23 @@ private:
         }
         if (rc != 0) return rc;
 
-        if (bh.magic != BE_SSD_BLK_MAGIC || bh.version != BE_SSD_BLK_VERSION ||
-            bh.block_hash != block_hash ||
-            (expected_model_tag != 0ULL && bh.model_tag != expected_model_tag) ||
-            bh.payload_bytes != want_bytes ||
-            chk1 != bh.payload_sum_lo || chk2 != bh.payload_sum_hi) {
+        const bool blk_corrupt =
+            (bh.magic != BE_SSD_BLK_MAGIC || bh.version != BE_SSD_BLK_VERSION ||
+             bh.block_hash != block_hash ||
+             bh.payload_bytes != want_bytes ||
+             chk1 != bh.payload_sum_lo || chk2 != bh.payload_sum_hi);
+        if (blk_corrupt || (expected_model_tag != 0ULL && bh.model_tag != expected_model_tag)) {
+            if (blk_corrupt) {
+                (void)unlink(bpath);
+                known_block_remove_(block_hash);
+            }
             {
                 std::lock_guard<std::mutex> clk(cache_mu_);
                 cache_->checksum_rejects++;
+                if (blk_corrupt) {
+                    const uint64_t fsz = (st.st_size > 0) ? static_cast<uint64_t>(st.st_size) : 0ULL;
+                    cache_->blocks_bytes = (cache_->blocks_bytes >= fsz) ? (cache_->blocks_bytes - fsz) : 0ULL;
+                }
             }
             {
                 std::lock_guard<std::mutex> slk(stats_mu_);
@@ -3629,23 +3695,30 @@ public:
             scalls = 1ULL;
         }
 
-        const bool valid = (rc == 0) &&
-            hdr.magic == BE_SSD_HDR_MAGIC &&
-            hdr.version == BE_SSD_HDR_VERSION &&
-            hdr.key_hash == req.key_hash &&
-            hdr.payload_bytes == snap.payload_bytes &&
-            hdr.reserved == snap.codec_flags &&
+        const bool slab_corrupt = (rc == -4) || (rc == 0 && (
+            hdr.magic != BE_SSD_HDR_MAGIC ||
+            hdr.version != BE_SSD_HDR_VERSION ||
+            hdr.key_hash != req.key_hash ||
+            hdr.payload_bytes != snap.payload_bytes ||
+            hdr.reserved != snap.codec_flags ||
+            chk1 != hdr.payload_sum_lo || chk1 != snap.payload_sum_lo ||
+            chk2 != hdr.payload_sum_hi || chk2 != snap.payload_sum_hi));
+        const bool valid = (rc == 0) && !slab_corrupt &&
             (req.expected_model_tag == 0ULL || hdr.model_tag == req.expected_model_tag) &&
             ((req.expected_token_hash_lo == 0ULL && req.expected_token_hash_hi == 0ULL) ||
              (hdr.token_hash_lo == req.expected_token_hash_lo && hdr.token_hash_hi == req.expected_token_hash_hi)) &&
-            (req.expected_token_count == 0u || hdr.token_count == req.expected_token_count) &&
-            chk1 == hdr.payload_sum_lo && chk1 == snap.payload_sum_lo &&
-            chk2 == hdr.payload_sum_hi && chk2 == snap.payload_sum_hi;
+            (req.expected_token_count == 0u || hdr.token_count == req.expected_token_count);
 
         {
             std::lock_guard<std::mutex> lk(meta_mu_);
             if (slabs_[slot_idx].read_pins > 0u) slabs_[slot_idx].read_pins--;
-            if (valid) touch_slot_locked_(slot_idx);
+            if (valid) {
+                touch_slot_locked_(slot_idx);
+            } else if (slab_corrupt && slabs_[slot_idx].read_pins == 0u &&
+                       slabs_[slot_idx].active && slabs_[slot_idx].key_hash == req.key_hash) {
+                detach_slot_meta_locked_(slot_idx);
+                free_stack_.push_back(slot_idx);
+            }
         }
 
         if (!valid) {

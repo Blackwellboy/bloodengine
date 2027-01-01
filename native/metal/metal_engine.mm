@@ -32,8 +32,10 @@
 #include "metal_cleanroom_speedups.h"
 #include "metal_longctx_tq4.h"
 #include "metal_certified_sampler.h"
+#include <csignal>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/task_info.h>
@@ -43,9 +45,138 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+static std::atomic<bool> g_mtl_gpu_faulted{false};
+
+static inline void be_metal_install_process_guards() {
+    static std::once_flag s_guard_once;
+    std::call_once(s_guard_once, []() {
+        std::signal(SIGPIPE, SIG_IGN);
+        struct rlimit rl{};
+        if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+            rlim_t target = 65536;
+            if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < target) target = rl.rlim_max;
+            if (rl.rlim_cur < target) {
+                rl.rlim_cur = target;
+                if (setrlimit(RLIMIT_NOFILE, &rl) != 0) {
+#ifdef OPEN_MAX
+                    rlim_t fb = (rlim_t)OPEN_MAX;
+#else
+                    rlim_t fb = 10240;
+#endif
+                    if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < fb) fb = rl.rlim_max;
+                    if (fb > 0) {
+                        rl.rlim_cur = fb;
+                        (void)setrlimit(RLIMIT_NOFILE, &rl);
+                    }
+                }
+            }
+        }
+    });
+}
+
+static inline bool be_mtl_wait_checked(id<MTLCommandBuffer> cb, const char* tag) {
+    if (cb == nil) {
+        g_mtl_gpu_faulted.store(true, std::memory_order_release);
+        return false;
+    }
+    [cb waitUntilCompleted];
+    if ([cb status] != MTLCommandBufferStatusCompleted) {
+        NSError* err = [cb error];
+        fprintf(stderr, "METAL_GPU_FAULT [%s]: status=%ld err=%s\n",
+                tag ? tag : "cb", (long)[cb status],
+                err ? [[err localizedDescription] UTF8String] : "unknown");
+        g_mtl_gpu_faulted.store(true, std::memory_order_release);
+        return false;
+    }
+    return true;
+}
+
+/* Fast NEON/SIMD NaN/Inf slab validators (P0-8: prevent corrupt KV/SSM/MLA state from poisoning SSD/RAM cache). */
+static inline bool be_slab_is_finite_f32(const void* ptr, size_t bytes) {
+    if (!ptr || bytes < 4u) return true;
+    const uint32_t* p = (const uint32_t*)ptr;
+    const size_t n = bytes >> 2u;
+    size_t i = 0u;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
+    for (; i + 16u <= n; i += 16u) {
+        uint32x4_t c0 = vceqq_u32(vandq_u32(vld1q_u32(p + i + 0u),  exp_mask), exp_mask);
+        uint32x4_t c1 = vceqq_u32(vandq_u32(vld1q_u32(p + i + 4u),  exp_mask), exp_mask);
+        uint32x4_t c2 = vceqq_u32(vandq_u32(vld1q_u32(p + i + 8u),  exp_mask), exp_mask);
+        uint32x4_t c3 = vceqq_u32(vandq_u32(vld1q_u32(p + i + 12u), exp_mask), exp_mask);
+        uint32x4_t any = vorrq_u32(vorrq_u32(c0, c1), vorrq_u32(c2, c3));
+        if (vmaxvq_u32(any) != 0u) return false;
+    }
+    for (; i + 4u <= n; i += 4u) {
+        uint32x4_t c0 = vceqq_u32(vandq_u32(vld1q_u32(p + i), exp_mask), exp_mask);
+        if (vmaxvq_u32(c0) != 0u) return false;
+    }
+#endif
+    for (; i < n; ++i) {
+        if ((p[i] & 0x7F800000u) == 0x7F800000u) return false;
+    }
+    return true;
+}
+
+static inline bool be_slab_is_finite_bf16(const void* ptr, size_t bytes) {
+    if (!ptr || bytes < 2u) return true;
+    const uint16_t* p = (const uint16_t*)ptr;
+    const size_t n = bytes >> 1u;
+    size_t i = 0u;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const uint16x8_t exp_mask = vdupq_n_u16(0x7F80u);
+    for (; i + 32u <= n; i += 32u) {
+        uint16x8_t c0 = vceqq_u16(vandq_u16(vld1q_u16(p + i + 0u),  exp_mask), exp_mask);
+        uint16x8_t c1 = vceqq_u16(vandq_u16(vld1q_u16(p + i + 8u),  exp_mask), exp_mask);
+        uint16x8_t c2 = vceqq_u16(vandq_u16(vld1q_u16(p + i + 16u), exp_mask), exp_mask);
+        uint16x8_t c3 = vceqq_u16(vandq_u16(vld1q_u16(p + i + 24u), exp_mask), exp_mask);
+        uint16x8_t any = vorrq_u16(vorrq_u16(c0, c1), vorrq_u16(c2, c3));
+        if (vmaxvq_u16(any) != 0u) return false;
+    }
+    for (; i + 8u <= n; i += 8u) {
+        uint16x8_t c0 = vceqq_u16(vandq_u16(vld1q_u16(p + i), exp_mask), exp_mask);
+        if (vmaxvq_u16(c0) != 0u) return false;
+    }
+#endif
+    for (; i < n; ++i) {
+        if ((p[i] & 0x7F80u) == 0x7F80u) return false;
+    }
+    return true;
+}
+
+static inline bool be_slab_is_finite_f16(const void* ptr, size_t bytes) {
+    if (!ptr || bytes < 2u) return true;
+    const uint16_t* p = (const uint16_t*)ptr;
+    const size_t n = bytes >> 1u;
+    size_t i = 0u;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const uint16x8_t exp_mask = vdupq_n_u16(0x7C00u);
+    for (; i + 32u <= n; i += 32u) {
+        uint16x8_t c0 = vceqq_u16(vandq_u16(vld1q_u16(p + i + 0u),  exp_mask), exp_mask);
+        uint16x8_t c1 = vceqq_u16(vandq_u16(vld1q_u16(p + i + 8u),  exp_mask), exp_mask);
+        uint16x8_t c2 = vceqq_u16(vandq_u16(vld1q_u16(p + i + 16u), exp_mask), exp_mask);
+        uint16x8_t c3 = vceqq_u16(vandq_u16(vld1q_u16(p + i + 24u), exp_mask), exp_mask);
+        uint16x8_t any = vorrq_u16(vorrq_u16(c0, c1), vorrq_u16(c2, c3));
+        if (vmaxvq_u16(any) != 0u) return false;
+    }
+    for (; i + 8u <= n; i += 8u) {
+        uint16x8_t c0 = vceqq_u16(vandq_u16(vld1q_u16(p + i), exp_mask), exp_mask);
+        if (vmaxvq_u16(c0) != 0u) return false;
+    }
+#endif
+    for (; i < n; ++i) {
+        if ((p[i] & 0x7C00u) == 0x7C00u) return false;
+    }
+    return true;
+}
 
 static void be_sample_mem_mb(id<MTLDevice> dev, double& phys_mb, double& rss_mb, double& mtl_mb) {
     phys_mb = 0.0; rss_mb = 0.0;
@@ -182,7 +313,8 @@ inline float sigmoid_f(float x) {
 inline float silu_f(float x) { return x * sigmoid_f(x); }
 
 inline float gelu_tanh_f(float x) {
-    float inner = clamp(0.7978845608028654f * (x + 0.044715f * x * x * x), -15.0f, 15.0f);
+    float xc = clamp(x, -15.0f, 15.0f);
+    float inner = clamp(0.7978845608028654f * (xc + 0.044715f * xc * xc * xc), -15.0f, 15.0f);
     return 0.5f * x * (1.0f + metal::precise::tanh(inner));
 }
 inline float be_act_mul(float g, float u, uint ak) {
@@ -199,6 +331,7 @@ inline float be_act_mul(float g, float u, uint ak) {
         float r = max(g, 0.0f);
         return (r * r) * u;
     }
+    if (ak == 7u) return min(silu_f(g), 4.0f) * clamp(u, -4.0f, 4.0f);
     return silu_f(g) * u;
 }
 
@@ -2673,7 +2806,7 @@ kernel void be_m_sdpa_q8(
         if (gph > 14u) dotv = fma(q14, float(k_cache[kb + 14u * 32u + lane]) * k_scale[sb + 14u], dotv);
         if (gph > 15u) dotv = fma(q15, float(k_cache[kb + 15u * 32u + lane]) * k_scale[sb + 15u], dotv);
         float score = simd_sum(dotv) * p.scale;
-        if (p.softcap > 0.0f) score = p.softcap * tanh(score / p.softcap);
+        if (p.softcap > 0.0f) score = p.softcap * metal::precise::tanh(clamp(score / p.softcap, -15.0f, 15.0f));
         float m_new = max(m_max, score);
         float alpha = (m_max == -INFINITY) ? 0.0f : metal::precise::exp(m_max - m_new);
         float beta  = metal::precise::exp(score - m_new);
@@ -2747,7 +2880,7 @@ kernel void be_m_sdpa_q8_tree_exact(
     uint qh = tgid.x, m = tgid.y;
     if (qh >= p.qh || m >= p.M) return;
     threadgroup float sm_m[4], sm_l[4];
-    threadgroup float sm_o[4][256];
+    alignas(16) threadgroup float sm_o[4][256];
     threadgroup uint  sAncPhys[32];
 
     if (tid == 0u) {
@@ -2791,7 +2924,7 @@ kernel void be_m_sdpa_q8_tree_exact(
         if (has2) d += dot(q2, float4(kp4[c4_2]) * ksp[g2]);
         if (has3) d += dot(q3, float4(kp4[c4_3]) * ksp[g3]);
         float score = simd_sum(d) * p.scale;
-        if (p.softcap > 0.0f) score = p.softcap * metal::precise::tanh(score / p.softcap);
+        if (p.softcap > 0.0f) score = p.softcap * metal::precise::tanh(clamp(score / p.softcap, -15.0f, 15.0f));
         float m_new = max(m_max, score);
         float alpha = (m_max == -INFINITY) ? 0.0f : metal::precise::exp(m_max - m_new);
         float beta  = metal::precise::exp(score - m_new);
@@ -2882,7 +3015,7 @@ kernel void be_m_sdpa_q8_tree_split_part(
     uint sp = tgid.x, qh = tgid.y, m = tgid.z;
     if (sp >= p.num_splits || qh >= p.qh || m >= p.M) return;
     threadgroup float sm_m[4], sm_l[4];
-    threadgroup float sm_o[4][256];
+    alignas(16) threadgroup float sm_o[4][256];
     threadgroup uint  sAncPhys[32];
 
     if (tid == 0u) {
@@ -2932,7 +3065,7 @@ kernel void be_m_sdpa_q8_tree_split_part(
         if (has2) d += dot(q2, float4(kp4[c4_2]) * ksp[g2]);
         if (has3) d += dot(q3, float4(kp4[c4_3]) * ksp[g3]);
         float score = simd_sum(d) * p.scale;
-        if (p.softcap > 0.0f) score = p.softcap * metal::precise::tanh(score / p.softcap);
+        if (p.softcap > 0.0f) score = p.softcap * metal::precise::tanh(clamp(score / p.softcap, -15.0f, 15.0f));
         float m_new = max(m_max, score);
         float alpha = (m_max == -INFINITY) ? 0.0f : metal::precise::exp(m_max - m_new);
         float beta  = metal::precise::exp(score - m_new);
@@ -3162,7 +3295,7 @@ kernel void be_m_add_scaled_f32(device float *dst [[buffer(0)]], device const fl
 kernel void be_m_logits_post(device float *logits [[buffer(0)]], constant ScaleAddP &p [[buffer(1)]], uint i [[thread_position_in_grid]]) {
     if (i >= p.n) return;
     float v = logits[i] * p.scale;
-    if (p.softcap > 0.0f) v = p.softcap * tanh(v / p.softcap);
+    if (p.softcap > 0.0f) v = p.softcap * metal::precise::tanh(clamp(v / p.softcap, -15.0f, 15.0f));
     logits[i] = v;
 }
 
@@ -3184,8 +3317,8 @@ kernel void be_m3_half8x8_gemm(
 {
     uint tid = tid2.x;
     /* Tile BM=16, BN=16, BK=16 with 4 simdgroups (16x16 per TG, 1024 B TG SRAM!) */
-    threadgroup half sA[16][24]; /* padded +8 for zero bank conflicts! */
-    threadgroup half sB[16][24];
+    alignas(16) threadgroup half sA[16][24]; /* padded +8 for zero bank conflicts! */
+    alignas(16) threadgroup half sB[16][24];
     uint bm = tgid.y * 16u, bn = tgid.x * 16u;
     uint sg_r = (sg >> 1u) * 8u, sg_c = (sg & 1u) * 8u;
 
@@ -5502,8 +5635,8 @@ kernel void be_m_qmm_simd_32x32(
 {
     uint n0 = tgid.x * 64u, m0 = tgid.y * 64u;
     if (m0 >= p.M || n0 >= p.N) return;
-    threadgroup half sA[64][40];
-    threadgroup half sB[64][40];
+    alignas(16) threadgroup half sA[64][40];
+    alignas(16) threadgroup half sB[64][40];
     threadgroup float s_edge[4][64];
 
     uint sg_m = sg >> 1u, sg_n = sg & 1u;
@@ -6549,8 +6682,9 @@ kernel void be_m_moe_fp4_gu_bias(
             float sig = 1.0f / (1.0f + metal::precise::exp(-1.702f * gc));
             out_v = gc * sig * (uc + 1.0f);
         } else if (p.ak == 1u) {
-            float g3 = ga * ga * ga;
-            float ge = 0.5f * ga * (1.0f + metal::precise::tanh(0.7978845608f * (ga + 0.044715f * g3)));
+            float gac = clamp(ga, -15.0f, 15.0f);
+            float g3 = gac * gac * gac;
+            float ge = 0.5f * ga * (1.0f + metal::precise::tanh(clamp(0.7978845608f * (gac + 0.044715f * g3), -15.0f, 15.0f)));
             out_v = ge * ua;
         } else {
             out_v = (ga / (1.0f + metal::precise::exp(-ga))) * ua;
@@ -6879,7 +7013,11 @@ struct MetalFdCache {
         size_t done = 0;
         while (done < len) {
             ssize_t n = pread(fd, p + done, len - done, (off_t)(off + done));
-            if (n <= 0) return false;
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (n == 0) return false;
             done += (size_t)n;
         }
         return true;
@@ -6943,10 +7081,12 @@ struct MetalDf2PrefixHeader {
 };
 static_assert(sizeof(MetalDf2PrefixHeader) == 4096u, "MetalDf2PrefixHeader must be 4096 bytes");
 
+static id<MTLBuffer> mtl_new_buffer_checked(id<MTLDevice> dev, size_t len, MTLResourceOptions opts, const char* tag = "buf") __attribute__((ns_returns_retained));
+
 /* Zero-copy pread + F_NOCACHE directly into MTLBuffer(StorageModeShared)! */
 static id<MTLBuffer> load_mtl_buf_nocache(id<MTLDevice> dev, const TensorInfo& t, uint64_t& tot_bytes) {
     if (t.len == 0) return nil;
-    id<MTLBuffer> buf = [dev newBufferWithLength:t.len options:MTLResourceStorageModeShared];
+    id<MTLBuffer> buf = mtl_new_buffer_checked(dev, t.len, MTLResourceStorageModeShared, "nocache_wt");
     if (!buf) return nil;
     if (!g_mtl_fds.read_at(t.file, t.off, [buf contents], t.len)) return nil;
     tot_bytes += t.len;
@@ -6960,7 +7100,8 @@ static id<MTLBuffer> load_vec_f32_mtl(id<MTLDevice> dev, const std::unordered_ma
     uint64_t n = 1; for (auto d : t.shape) n *= d;
     std::vector<uint8_t> raw(t.len);
     if (!g_mtl_fds.read_at(t.file, t.off, raw.data(), t.len)) return nil;
-    id<MTLBuffer> buf = [dev newBufferWithLength:n * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> buf = mtl_new_buffer_checked(dev, (size_t)n * 4u, MTLResourceStorageModeShared, "vec_f32");
+    if (!buf) return nil;
     float* dst = (float*)[buf contents];
     if (t.dtype == "F32") memcpy(dst, raw.data(), n * 4);
     else if (t.dtype == "BF16") {
@@ -7062,24 +7203,19 @@ struct BeAdaptivePrefillChunker {
     void init(uint32_t scratch_max_m, uint32_t num_layers, bool has_nax, uint64_t host_ram, bool user_forced) {
         max_chunk = std::max<uint32_t>(64u, scratch_max_m);
         fixed = user_forced;
-        const uint64_t eff_ram = (host_ram == 0ULL) ? (64ULL << 30) : host_ram;
-        const bool big_host = (eff_ram >= (48ULL << 30));
-        const bool big_m3_host = !has_nax && big_host;
-        min_chunk = (host_ram >= (48ULL << 30)) ? 512u : 64u;
-        if (big_m3_host && min_chunk < 512u) min_chunk = 512u;
-        if (has_nax) min_chunk = big_host ? 256u : 64u;
-        if (min_chunk > max_chunk) min_chunk = max_chunk;
-        target_s = has_nax ? (big_host ? 3.50 : 1.60) : (big_m3_host ? 6.00 : 0.75);
+        /* macOS IOGPU ~2s watchdog does NOT scale with host RAM: keep min_chunk=64 and safe targets universally. */
+        min_chunk = std::min<uint32_t>(64u, max_chunk);
+        target_s = has_nax ? 1.60 : 0.75;
         if (user_forced) { cur_chunk = max_chunk; return; }
         uint32_t cap = max_chunk;
         if (host_ram > 0 && host_ram <= (25ULL << 30)) cap = std::min<uint32_t>(cap, 512u);
         if (!has_nax) {
-            if (host_ram == 0ULL || host_ram >= (48ULL << 30)) {
-                cap = std::min<uint32_t>(cap, 1024u);
-            } else if (num_layers >= 48u) {
+            if (num_layers >= 48u) {
                 cap = std::min<uint32_t>(cap, 256u);
             } else if (num_layers >= 28u) {
                 cap = std::min<uint32_t>(cap, 512u);
+            } else {
+                cap = std::min<uint32_t>(cap, 1024u);
             }
         } else if (num_layers >= 64u && host_ram > 0 && host_ram <= (36ULL << 30)) {
             cap = std::min<uint32_t>(cap, 1024u);
@@ -7106,7 +7242,6 @@ struct BeAdaptivePrefillChunker {
 static std::function<void()> g_mtl_cache_purge_hook;
 static uint32_t g_cfg_fp8_blk_n = 0u, g_cfg_fp8_blk_k = 0u;
 
-static id<MTLBuffer> mtl_new_buffer_checked(id<MTLDevice> dev, size_t len, MTLResourceOptions opts, const char* tag = "buf") __attribute__((ns_returns_retained));
 static id<MTLBuffer> mtl_new_buffer_checked(id<MTLDevice> dev, size_t len, MTLResourceOptions opts, const char* tag) {
     size_t eff_len = (len == 0u) ? 64u : len;
     id<MTLBuffer> b = [dev newBufferWithLength:eff_len options:opts];
@@ -7168,7 +7303,8 @@ static id<MTLBuffer> mtl_build_beff_bf16(
     id<MTLDevice> dev, id<MTLBuffer> s_buf, id<MTLBuffer> b_buf, size_t cnt, uint32_t bits, uint64_t& tot)
 {
     if (!s_buf || !b_buf || cnt == 0u || bits < 2u || bits > 8u) return nil;
-    id<MTLBuffer> out = [dev newBufferWithLength:cnt * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out = mtl_new_buffer_checked(dev, cnt * 2, MTLResourceStorageModeShared, "beff_bf16");
+    if (!out) return nil;
     const uint16_t* sp = (const uint16_t*)[s_buf contents];
     const uint16_t* bp = (const uint16_t*)[b_buf contents];
     uint16_t* dp = (uint16_t*)[out contents];
@@ -7223,8 +7359,9 @@ static bool load_mtl_matrix(
             if (t26_direct) {
                 size_t wb = (size_t)N * bpr;
                 size_t sb = (size_t)N * gpr128 * 2u;
-                out.w = [dev newBufferWithLength:wb options:MTLResourceStorageModeShared];
-                out.s = [dev newBufferWithLength:sb options:MTLResourceStorageModeShared];
+                out.w = mtl_new_buffer_checked(dev, wb, MTLResourceStorageModeShared, "t26_w");
+                out.s = mtl_new_buffer_checked(dev, sb, MTLResourceStorageModeShared, "t26_s");
+                if (!out.w || !out.s) return false;
                 if (!g_mtl_fds.read_at(tw.file, tw.off + (uint64_t)sub_r0 * bpr, [out.w contents], wb)) return false;
                 if (!g_mtl_fds.read_at(ts_.file, ts_.off + (uint64_t)sub_r0 * gpr128 * 2u, [out.s contents], sb)) return false;
                 out.kind = 25u; out.gs = 128u; out.wpr = 26u; out.bits = (ts_.dtype == "BF16") ? 1u : 0u;
@@ -7316,8 +7453,9 @@ static bool load_mtl_matrix(
         out.kind = 20; out.wpr = (uint32_t)tw.shape.back();
         out.bits = (uint32_t)(((uint64_t)out.wpr * 32ULL) / (uint64_t)K); out.gs = 32u; out.had_block = 32u;
         size_t wb = (size_t)N * out.wpr * 4, sb = (size_t)N * 2;
-        out.w = [dev newBufferWithLength:wb options:MTLResourceStorageModeShared];
-        out.s = [dev newBufferWithLength:sb options:MTLResourceStorageModeShared];
+        out.w = mtl_new_buffer_checked(dev, wb, MTLResourceStorageModeShared, "jangh_w");
+        out.s = mtl_new_buffer_checked(dev, sb, MTLResourceStorageModeShared, "jangh_s");
+        if (!out.w || !out.s) return false;
         if (!g_mtl_fds.read_at(tw.file, tw.off + (uint64_t)sub_r0 * out.wpr * 4, [out.w contents], wb)) return false;
         if (!g_mtl_fds.read_at(ts_.file, ts_.off + (uint64_t)sub_r0 * 2, [out.s contents], sb)) return false;
         tot += wb + sb; attach_bias(); return true;
@@ -7330,11 +7468,13 @@ static bool load_mtl_matrix(
         uint32_t W = (uint32_t)tw.shape.back();
         if ((K % 128u) != 0u || !be_jangt_resolve_rate(K, W, &out.jangt_p)) return false;
         size_t wb = (size_t)N * W * 4;
-        out.w = [dev newBufferWithLength:wb options:MTLResourceStorageModeShared];
+        out.w = mtl_new_buffer_checked(dev, wb, MTLResourceStorageModeShared, "jangt_w");
+        if (!out.w) return false;
         if (!g_mtl_fds.read_at(tw.file, tw.off + (uint64_t)sub_r0 * W * 4, [out.w contents], wb)) return false;
         std::vector<uint8_t> rs(ts_.len);
         if (!g_mtl_fds.read_at(ts_.file, ts_.off, rs.data(), ts_.len)) return false;
-        out.s = [dev newBufferWithLength:(size_t)N * 4 options:MTLResourceStorageModeShared];
+        out.s = mtl_new_buffer_checked(dev, (size_t)N * 4, MTLResourceStorageModeShared, "jangt_s");
+        if (!out.s) return false;
         float* ds = (float*)[out.s contents];
         for (uint32_t r = 0; r < N; ++r) ds[r] = mtl_elem_to_f32(rs.data(), ts_.dtype, sub_r0 + r);
         out.signs = load_vec_f32_mtl(dev, ts, pref + ".jt_su", tot);
@@ -7361,20 +7501,26 @@ static bool load_mtl_matrix(
         const auto& tw = ts.at(pref + ".weight");
         const auto& ts_ = ts.at(pref + ".scales");
         const auto& tb = ts.at(pref + ".biases");
-        if (tw.dtype != "U32") return false;
+        if (tw.dtype != "U32" || K == 0u || tw.shape.empty() || ts_.shape.empty()) return false;
+        const uint32_t wpr_c = (uint32_t)tw.shape.back();
+        const uint32_t gpr = (uint32_t)ts_.shape.back();
+        if (wpr_c == 0u || gpr == 0u || (K % gpr) != 0u || (((uint64_t)wpr_c * 32ULL) % (uint64_t)K) != 0ULL) return false;
+        const uint32_t bits_c = (uint32_t)(((uint64_t)wpr_c * 32ULL) / (uint64_t)K);
+        if (bits_c < 1u || bits_c > 8u) return false;
         out.kind = 4;
-        out.wpr = (uint32_t)tw.shape.back();
-        out.bits = (uint32_t)(((uint64_t)out.wpr * 32ULL) / (uint64_t)K);
-        uint32_t gpr = (uint32_t)ts_.shape.back();
+        out.wpr = wpr_c;
+        out.bits = bits_c;
         out.gs = K / gpr;
 
         size_t wb = (size_t)N * out.wpr * 4;
-        out.w = [dev newBufferWithLength:wb options:MTLResourceStorageModeShared];
+        out.w = mtl_new_buffer_checked(dev, wb, MTLResourceStorageModeShared, "aff_w");
+        if (!out.w) return false;
         if (!g_mtl_fds.read_at(tw.file, tw.off + (uint64_t)sub_r0 * out.wpr * 4, [out.w contents], wb)) return false;
 
         size_t sc_cnt = (size_t)N * gpr;
-        out.s = [dev newBufferWithLength:sc_cnt * 2 options:MTLResourceStorageModeShared];
-        out.b = [dev newBufferWithLength:sc_cnt * 2 options:MTLResourceStorageModeShared];
+        out.s = mtl_new_buffer_checked(dev, sc_cnt * 2, MTLResourceStorageModeShared, "aff_s");
+        out.b = mtl_new_buffer_checked(dev, sc_cnt * 2, MTLResourceStorageModeShared, "aff_b");
+        if (!out.s || !out.b) return false;
         if (ts_.dtype == "BF16" && tb.dtype == "BF16") {
             if (!g_mtl_fds.read_at(ts_.file, ts_.off + (uint64_t)sub_r0 * gpr * 2, [out.s contents], sc_cnt * 2)) return false;
             if (!g_mtl_fds.read_at(tb.file,  tb.off  + (uint64_t)sub_r0 * gpr * 2, [out.b contents], sc_cnt * 2)) return false;
@@ -7402,27 +7548,48 @@ static bool load_mtl_matrix(
     if (ts.count(pref + ".scales") && !ts.count(pref + ".biases") && ts.count(pref + ".weight")) {
         const auto& tw = ts.at(pref + ".weight");
         const auto& ts_ = ts.at(pref + ".scales");
-        uint32_t gpr = (uint32_t)ts_.shape.back();
-        uint32_t gs = (gpr > 0u) ? (K / gpr) : 0u;
-        bool is_fp4_width = (tw.dtype == "U32" && tw.shape.back() * 8ULL == K) ||
-                            (tw.dtype == "U8"  && tw.shape.back() * 2ULL == K);
-        bool is_fp8_width = (tw.dtype == "F8_E4M3") ||
+        uint32_t gpr = (!ts_.shape.empty()) ? (uint32_t)ts_.shape.back() : 0u;
+        uint32_t gs = (gpr > 0u && K > 0u && (K % gpr) == 0u) ? (K / gpr) : 0u;
+        bool is_fp4_width = !tw.shape.empty() && ((tw.dtype == "U32" && tw.shape.back() * 8ULL == K) ||
+                            (tw.dtype == "U8"  && tw.shape.back() * 2ULL == K));
+        bool is_fp8_width = !tw.shape.empty() && ((tw.dtype == "F8_E4M3") ||
                             (tw.dtype == "U32" && tw.shape.back() * 4ULL == K) ||
-                            (tw.dtype == "U8"  && tw.shape.back() == K);
+                            (tw.dtype == "U8"  && tw.shape.back() == K));
         if (is_fp4_width && (ts_.dtype == "U8" || ts_.dtype == "F8_E4M3") && (gs == 16u || gs == 32u)) {
-            bool is_nvfp4 = (gs == 16u || ts_.dtype == "F8_E4M3");
+            bool is_nvfp4 = (gs == 16u || ts_.dtype == "F8_E4M3" ||
+                             ts.count(pref + ".global_scale") || ts.count(pref + ".weight_scale_2") || ts.count(pref + ".weight_global_scale"));
+            float gmult = 1.0f;
+            auto rd_opt_scalar = [&](const std::string& tkey, bool reciprocal) -> bool {
+                auto itg = ts.find(tkey);
+                if (itg == ts.end() || itg->second.len < 2u) return false;
+                std::vector<uint8_t> raw(itg->second.len);
+                if (!g_mtl_fds.read_at(itg->second.file, itg->second.off, raw.data(), raw.size())) return false;
+                float gv = mtl_elem_to_f32(raw.data(), itg->second.dtype, 0u);
+                if (std::isfinite(gv) && gv != 0.0f) {
+                    gmult = reciprocal ? (1.0f / gv) : gv;
+                    return true;
+                }
+                return false;
+            };
+            if (!rd_opt_scalar(pref + ".global_scale", false)) {
+                if (!rd_opt_scalar(pref + ".weight_scale_2", false)) {
+                    (void)rd_opt_scalar(pref + ".weight_global_scale", true);
+                }
+            }
             size_t wb = (size_t)N * (K / 2u), sb = (size_t)N * gpr;
-            out.w = [dev newBufferWithLength:wb options:MTLResourceStorageModeShared];
-            out.s = [dev newBufferWithLength:sb options:MTLResourceStorageModeShared];
+            out.w = mtl_new_buffer_checked(dev, wb, MTLResourceStorageModeShared, "fp4_w");
+            out.s = mtl_new_buffer_checked(dev, sb, MTLResourceStorageModeShared, "fp4_s");
+            if (!out.w || !out.s) return false;
             if (!g_mtl_fds.read_at(tw.file, tw.off + (uint64_t)sub_r0 * (K / 2u), [out.w contents], wb)) return false;
             if (!g_mtl_fds.read_at(ts_.file, ts_.off + (uint64_t)sub_r0 * gpr, [out.s contents], sb)) return false;
-            out.kind = 17; out.bits = is_nvfp4 ? 1u : 0u; out.gs = gs; out.wpr = K / 8u; out.global_mult = 1.0f;
+            out.kind = 17; out.bits = is_nvfp4 ? 1u : 0u; out.gs = gs; out.wpr = K / 8u; out.global_mult = gmult;
             tot += wb + sb; attach_bias(); return true;
         }
         if (is_fp8_width && (ts_.dtype == "U8" || ts_.dtype == "F8_E8M0") && gs == 32u) {
             size_t wb = (size_t)N * K, sb = (size_t)N * gpr;
-            out.w = [dev newBufferWithLength:wb options:MTLResourceStorageModeShared];
-            out.s = [dev newBufferWithLength:sb options:MTLResourceStorageModeShared];
+            out.w = mtl_new_buffer_checked(dev, wb, MTLResourceStorageModeShared, "mxfp8_w");
+            out.s = mtl_new_buffer_checked(dev, sb, MTLResourceStorageModeShared, "mxfp8_s");
+            if (!out.w || !out.s) return false;
             if (!g_mtl_fds.read_at(tw.file, tw.off + (uint64_t)sub_r0 * K, [out.w contents], wb)) return false;
             if (!g_mtl_fds.read_at(ts_.file, ts_.off + (uint64_t)sub_r0 * gpr, [out.s contents], sb)) return false;
             out.kind = 22; out.gs = 32u; tot += wb + sb; attach_bias(); return true;
@@ -7953,7 +8120,8 @@ static bool load_mtl_matrix(
     } else {
         size_t row_b = tw.len / tw.shape[0];
         size_t slice_b = (size_t)N * row_b;
-        out.w = [dev newBufferWithLength:slice_b options:MTLResourceStorageModeShared];
+        out.w = mtl_new_buffer_checked(dev, slice_b, MTLResourceStorageModeShared, "dense_slice");
+        if (!out.w) return false;
         if (!g_mtl_fds.read_at(tw.file, tw.off + (uint64_t)sub_r0 * row_b, [out.w contents], slice_b)) return false;
         tot += slice_b;
     }
@@ -8187,7 +8355,10 @@ struct MetalLayer {
     MetalMatrix gla_g, gla_o;
     id<MTLBuffer> gla_gn = nil, gla_slopes = nil, gla_sst = nil;
     uint32_t gla_nh = 0, gla_dk = 0, gla_dv = 0;
+    float expert_swiglu_limit = 0.0f;
     float share_swiglu_limit = 0.0f;
+    bool has_exp_swiglu_list = false;
+    bool has_sh_swiglu_list = false;
 
     /* Qwen4 QSA Sparse Block Attention Indexer */
     MetalMatrix qsa_qk;
@@ -8793,13 +8964,19 @@ static bool mtl_load_image_rgb(const std::string& path, std::vector<uint8_t>& ou
     fn_rel(ctx);
     fn_rel(img);
     out_w = (uint32_t)w; out_h = (uint32_t)h;
-    out_rgb.resize(w * h * 3u);
+    /* Unpremultiply CoreGraphics premultiplied RGBA8 -> straight RGBA8, then wire
+     * metal_omnimodal_towers.h white-matte alpha flattening (`out = rgb * a + 255 * (1 - a)`). */
     for (size_t i = 0u; i < w * h; ++i) {
-        out_rgb[i * 3u + 0u] = rgba[i * 4u + 0u];
-        out_rgb[i * 3u + 1u] = rgba[i * 4u + 1u];
-        out_rgb[i * 3u + 2u] = rgba[i * 4u + 2u];
+        uint32_t a = rgba[i * 4u + 3u];
+        if (a > 0u && a < 255u) {
+            for (uint32_t c = 0u; c < 3u; ++c) {
+                uint32_t v = ((uint32_t)rgba[i * 4u + c] * 255u + (a >> 1u)) / a;
+                rgba[i * 4u + c] = (uint8_t)std::min<uint32_t>(255u, v);
+            }
+        }
     }
-    return true;
+    out_rgb = be_omni_gemma4_vis_preprocess_rgba8(rgba.data(), (uint32_t)w, (uint32_t)h, 4u, (uint32_t)w, (uint32_t)h);
+    return out_rgb.size() == (w * h * 3u);
 }
 
 /* ============================================================================
@@ -8819,6 +8996,7 @@ enum BeV2Op : uint32_t {
     BE_V2_OP_DECODE_BATCH         = 10u,
     BE_V2_OP_DECODE_LOGPROBS      = 11u,
     BE_V2_OP_DECODE_BATCH_SAMPLED = 12u,
+    BE_V2_OP_UNLOAD               = 13u,
 };
 
 struct BeV2ServiceBridge {
@@ -8831,6 +9009,9 @@ struct BeV2ServiceBridge {
     int32_t init_rc = 0;
     std::atomic<uint32_t> reported_batch_slots{1u};
     std::atomic<bool> supports_cert_sampler_ops{false};
+    std::atomic<bool> unloaded{false};
+    std::atomic<uint64_t> prefix_cache_salt_hash{0ULL};
+    std::atomic<uint32_t> prefix_bypass_cache_read{0u};
     uint32_t context_tokens = 0u; /* what one chat can really hold, set before `ready` */
 
     BeV2Op op = BE_V2_OP_NONE;
@@ -8892,7 +9073,7 @@ static id<MTLBuffer> load_raw_mtl_buf(
     auto it = ts.find(name);
     if (it == ts.end() || it->second.len == 0u) return nil;
     const auto& ti = it->second;
-    id<MTLBuffer> buf = [dev newBufferWithLength:(NSUInteger)ti.len options:MTLResourceStorageModeShared];
+    id<MTLBuffer> buf = mtl_new_buffer_checked(dev, (size_t)ti.len, MTLResourceStorageModeShared, name.c_str());
     if (!buf) return nil;
     if (!g_mtl_fds.read_at(ti.file, ti.off, [buf contents], (size_t)ti.len)) return nil;
     tot_bytes += ti.len;
@@ -9232,6 +9413,25 @@ struct BeMetalFrontierLinCtx {
     }
 };
 
+struct BeScopedLatencyActivity {
+    id<NSObject> act = nil;
+    explicit BeScopedLatencyActivity(bool active = true) {
+        if (active) {
+            act = [[NSProcessInfo processInfo]
+                beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                reason:@"BloodEngine Metal inference"];
+        }
+    }
+    ~BeScopedLatencyActivity() {
+        if (act != nil) {
+            [[NSProcessInfo processInfo] endActivity:act];
+            act = nil;
+        }
+    }
+    BeScopedLatencyActivity(const BeScopedLatencyActivity&) = delete;
+    BeScopedLatencyActivity& operator=(const BeScopedLatencyActivity&) = delete;
+};
+
 struct BeFrontierRunOpts {
     std::string model_dir, ids_str, engram_mode, engram_dir, spec_mode, draft_dir;
     double engram_ram_gb = 0.0;
@@ -9239,23 +9439,27 @@ struct BeFrontierRunOpts {
     bool engram_vram = false, spec_on = false, spec_parity = false, profile_ms = false, metal_aot_on = true;
     std::chrono::steady_clock::time_point t_load0;
     std::string ssd_cache_dir;
-    uint32_t ssd_cache_mb = 512u, ram_cache_mb = 2048u;
+    uint32_t ssd_cache_mb = 0u, ram_cache_mb = 2048u;
     bool direct_io = true;
+    std::string expert_offload = "auto";
+    uint32_t expert_offload_pct = 0u;
 
     BeFrontierRunOpts(std::string model_dir_, std::string ids_str_, std::string engram_mode_, std::string engram_dir_,
                       std::string spec_mode_, std::string draft_dir_, double engram_ram_gb_,
                       uint32_t gen_n_, uint32_t max_seq_, uint32_t prompt_len_arg_, uint32_t prefill_chunk_arg_,
                       bool engram_vram_, bool spec_on_, bool spec_parity_, bool profile_ms_, bool metal_aot_on_,
                       std::chrono::steady_clock::time_point t_load0_,
-                      std::string ssd_cache_dir_ = {}, uint32_t ssd_cache_mb_ = 512u,
-                      uint32_t ram_cache_mb_ = 2048u, bool direct_io_ = true)
+                      std::string ssd_cache_dir_ = {}, uint32_t ssd_cache_mb_ = 0u,
+                      uint32_t ram_cache_mb_ = 2048u, bool direct_io_ = true,
+                      std::string expert_offload_ = "auto", uint32_t expert_offload_pct_ = 0u)
         : model_dir(std::move(model_dir_)), ids_str(std::move(ids_str_)), engram_mode(std::move(engram_mode_)),
           engram_dir(std::move(engram_dir_)), spec_mode(std::move(spec_mode_)), draft_dir(std::move(draft_dir_)),
           engram_ram_gb(engram_ram_gb_), gen_n(gen_n_), max_seq(max_seq_), prompt_len_arg(prompt_len_arg_),
           prefill_chunk_arg(prefill_chunk_arg_), engram_vram(engram_vram_), spec_on(spec_on_),
           spec_parity(spec_parity_), profile_ms(profile_ms_), metal_aot_on(metal_aot_on_), t_load0(t_load0_),
           ssd_cache_dir(std::move(ssd_cache_dir_)), ssd_cache_mb(ssd_cache_mb_),
-          ram_cache_mb(ram_cache_mb_), direct_io(direct_io_) {}
+          ram_cache_mb(ram_cache_mb_), direct_io(direct_io_),
+          expert_offload(std::move(expert_offload_)), expert_offload_pct(expert_offload_pct_) {}
 };
 
 /* ============================================================================
@@ -9642,7 +9846,11 @@ static int be_metal_run_deepseek_v41(
                     size_t done = 0u;
                     while (done < len) {
                         ssize_t r = ::pread(nc_fd, out_p + done, len - done, (off_t)(off + done));
-                        if (r <= 0) return false;
+                        if (r < 0) {
+                            if (errno == EINTR) continue;
+                            return false;
+                        }
+                        if (r == 0) return false;
                         done += (size_t)r;
                     }
                     return true;
@@ -9849,7 +10057,8 @@ static int be_metal_run_deepseek_v41(
                     exl3.encode_prefill_dense(e_wk, wk_m.w, 0, b_eye, 0, wk_m.s, wk_m.b, lin.b_dummy,
                                               b_s1, b_s2, b_s3, b_wt, 0, HD, HD, idx_D, wk_m.had_block,
                                               wk_m.bits, wk_m.gs, false, true, false);
-                    [e_wk endEncoding]; [cb_wk commit]; [cb_wk waitUntilCompleted];
+                    [e_wk endEncoding]; [cb_wk commit];
+                    if (!be_mtl_wait_checked(cb_wk, "ds41_idx_wk_init")) return 1;
                     kp.idx_wk_bf = [dev newBufferWithLength:(size_t)idx_D * HD * 2u options:MTLResourceStorageModeShared];
                     const float* wf = (const float*)[b_wt contents];
                     uint16_t* dst_bf = (uint16_t*)[kp.idx_wk_bf contents];
@@ -9994,7 +10203,8 @@ static int be_metal_run_deepseek_v41(
                     [e0 setBuffer:b_dsp_mk_l2 offset:0 atIndex:1];
                     [e0 setBytes:vr2 length:8 atIndex:2];
                     [e0 dispatchThreadgroups:MTLSizeMake((V + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    [e0 endEncoding]; [cb0 commit]; [cb0 waitUntilCompleted];
+                    [e0 endEncoding]; [cb0 commit];
+                    if (!be_mtl_wait_checked(cb0, "ds41_dspark_mk_l2")) return 1;
                 }
                 printf("METAL_DSPARK_READY path=%s layers=3 block=%u E=%u topk=%u wt=%.2fGB\n",
                        dspark_h.sidecar_path.c_str(), dspark_h.block_size, dspark_h.n_routed_experts,
@@ -10180,7 +10390,7 @@ static int be_metal_run_deepseek_v41(
         if (cur_pc >= 0 && cur_pc != next_pc) {
             [enc endEncoding]; [cb commit];
             /* Drain each CB synchronously during --profile-ms for exact non-overlapping GPU timings (0 overhead when off!) */
-            [cb waitUntilCompleted];
+            (void)be_mtl_wait_checked(cb, "ds41_prof_switch");
             double dt = ([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0;
             if (dt > 0.0 && cur_pc < DPC_COUNT) {
                 cur_prof->comp[cur_pc] += dt;
@@ -10199,7 +10409,7 @@ static int be_metal_run_deepseek_v41(
             cur_prof->barriers++;
         }
         auto tw0 = std::chrono::steady_clock::now();
-        [cb waitUntilCompleted];
+        bool wait_ok = be_mtl_wait_checked(cb, "ds41_forward");
         if (opts.profile_ms && cur_prof) {
             cur_prof->cpu_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
             prof_drain();
@@ -10208,6 +10418,7 @@ static int be_metal_run_deepseek_v41(
             cb = [queue commandBufferWithUnretainedReferences];
             enc = conc ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : [cb computeCommandEncoder];
         }
+        return wait_ok;
     };
     auto prof_disp = [&](uint64_t n = 1ULL) {
         if (opts.profile_ms && cur_prof) cur_prof->dispatches += n;
@@ -11550,8 +11761,9 @@ static int be_metal_run_deepseek_v41(
                 }
             }
         }
-        prof_commit_wait(cb, enc, false);
+        const bool cb_ok = prof_commit_wait(cb, enc, false);
         cur_pc = -1;
+        if (!cb_ok) return -1;
         if (engram_ready && commit_engram) engram_rt.commit_tokens(tok_vec, start_pos);
         if (compute_logits) next_tok = ((const int32_t*)[b_argm contents])[all_logits ? (M - 1u) : 0u];
         return next_tok;
@@ -11804,7 +12016,8 @@ static int be_metal_run_deepseek_v41(
             [enc setBytes:&mp length:sizeof(mp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
-        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        [enc endEncoding]; [cb commit];
+        if (!be_mtl_wait_checked(cb, "ds41_dspark_propose")) return;
 
         const int32_t* drafted = (const int32_t*)[b_mkv_out contents];
         for (uint32_t s = 0u; s < n_slots; ++s) out_draft.push_back(drafted[s]);
@@ -11819,13 +12032,16 @@ static int be_metal_run_deepseek_v41(
            (double)kv_bytes / (1024.0 * 1024.0), load_ms);
     fflush(stdout);
 
+    BeAdaptivePrefillChunker ds_pf_chunker;
+    ds_pf_chunker.init(max_m, L, ds41.has_m5_nax, be_platform_total_ram_bytes(), opts.prefill_chunk_arg > 0u);
+
     /* 7. V2 Service Bridge Mode (with real Terminal-Wait SSD + RAM Prefix Cache!) */
     if (v2_bridge != nullptr) {
         be_ssd_cache_t ds_scache{};
         bool ds_has_scache = false;
         if (!opts.ssd_cache_dir.empty()) {
             (void)mkdir(opts.ssd_cache_dir.c_str(), 0755);
-            const uint64_t b_bytes = (uint64_t)std::max<uint32_t>(opts.ssd_cache_mb, 64u) << 20u;
+            const uint64_t b_bytes = opts.ssd_cache_mb ? ((uint64_t)opts.ssd_cache_mb << 20u) : 0ULL;
             if (be_ssd_cache_init(&ds_scache, opts.ssd_cache_dir.c_str(), b_bytes, 256u, opts.direct_io ? 1u : 0u) == 0) {
                 ds_has_scache = true;
             }
@@ -11850,11 +12066,34 @@ static int be_metal_run_deepseek_v41(
         bool just_pf = false;
         std::vector<int32_t> v2_toks;
 
-        auto ds_hash_key = [&](const char* key_hex, uint64_t& out_lo, uint64_t& out_hi, uint64_t& out_kh) {
+        auto ds_eff_tag = [&]() -> uint64_t {
+            const uint64_t salt = v2_bridge->prefix_cache_salt_hash.load(std::memory_order_acquire);
+            return ds_model_tag ^ (salt ? (salt * 0x94D049BB133111EBULL) : 0ULL);
+        };
+        auto ds_hash_key = [&](const char* key_hex, uint64_t eff_tag, uint64_t& out_lo, uint64_t& out_hi, uint64_t& out_kh) {
             const size_t klen = key_hex ? strlen(key_hex) : 0u;
-            out_lo = be_ssd_fnv1a_64(key_hex, klen) ^ ds_model_tag;
-            out_hi = be_ssd_mix_64(key_hex, klen) ^ (ds_model_tag * 0x9E3779B97F4A7C15ULL);
+            out_lo = be_ssd_fnv1a_64(key_hex, klen) ^ eff_tag;
+            out_hi = be_ssd_mix_64(key_hex, klen) ^ (eff_tag * 0x9E3779B97F4A7C15ULL);
             out_kh = out_lo ^ out_hi;
+        };
+        auto ds41_state_is_finite = [&]() -> bool {
+            const size_t swa_n16 = (size_t)SWA * HD;
+            for (uint32_t l = 0u; l < L; ++l) {
+                if (layers[l].swa_ring && !be_slab_is_finite_bf16((const uint16_t*)[layers[l].swa_ring contents], swa_n16)) return false;
+            }
+            for (const auto& kp : kv_pools) {
+                if (kp.kv_pool_bf && !be_slab_is_finite_bf16((const uint16_t*)[kp.kv_pool_bf contents], (size_t)kp.pool_len * HD)) return false;
+                if (kp.ik_pool_bf && !be_slab_is_finite_bf16((const uint16_t*)[kp.ik_pool_bf contents], (size_t)kp.pool_len * idx_D)) return false;
+                if (kp.carry_ckv && !be_slab_is_finite_f32((const float*)[kp.carry_ckv contents], HD)) return false;
+                if (kp.carry_cgate && !be_slab_is_finite_f32((const float*)[kp.carry_cgate contents], HD)) return false;
+            }
+            if (dspark_h.loaded && dsp_taps_ring && dsp_layers.size() == 3u) {
+                if (!be_slab_is_finite_bf16((const uint16_t*)[dsp_taps_ring contents], (size_t)SWA * 3u * D)) return false;
+                for (uint32_t m = 0u; m < 3u; ++m) {
+                    if (dsp_layers[m].win_kv && !be_slab_is_finite_bf16((const uint16_t*)[dsp_layers[m].win_kv contents], swa_n16)) return false;
+                }
+            }
+            return true;
         };
         auto pack_ds41_pfx = [&](BeHostBytes& out) -> bool {
             if (cur_pos == 0u || cur_pos >= max_seq) return false;
@@ -11961,81 +12200,125 @@ static int be_metal_run_deepseek_v41(
             auto t0 = std::chrono::steady_clock::now();
             int32_t rc = BE_OK;
             uint64_t ssd_rd_b = 0ULL, ssd_wr_b = 0ULL;
-            if (op == BE_V2_OP_RESET) {
+            const bool is_active_op = (op == BE_V2_OP_PREFILL || op == BE_V2_OP_DECODE || op == BE_V2_OP_EVAL_LOGITS);
+            BeScopedLatencyActivity lat_guard(is_active_op);
+            if (op == BE_V2_OP_UNLOAD) {
+                ds_ram_cache.purge_all();
+                layers.clear();
+                kv_pools.clear();
+                dsp_layers.clear();
+                emb = MetalMatrix{}; head = MetalMatrix{}; dsp_main_proj = MetalMatrix{};
+                b_log = nil; b_q_f32 = nil; b_q_bf = nil; b_att_bf = nil; b_moe_sdn = nil;
+                b_idx_sc = nil; b_raw_cat = nil; b_dsp_cat = nil; dsp_taps_ring = nil;
+                b_e3_xi8 = nil; b_e3_xh_m3 = nil; b_e3_xsc = nil; b_e3_yh = nil;
+                if (engram_ready) { engram_rt.shutdown(); engram_ready = false; }
+                kv_bytes = 0ULL; cur_pos = 0u; last_pf_tok = -1; just_pf = false; v2_toks.clear();
+                v2_bridge->unloaded.store(true, std::memory_order_release);
+            } else if (v2_bridge->unloaded.load(std::memory_order_acquire)) {
+                rc = BE_ERR_UNAVAILABLE;
+                v2_bridge->out_restored_tokens = 0u;
+                v2_bridge->out_first_token = -1;
+            } else if (op == BE_V2_OP_RESET) {
+                g_mtl_gpu_faulted.store(false, std::memory_order_release);
                 ds41_reset(); cur_pos = 0u; last_pf_tok = -1; just_pf = false; v2_toks.clear();
             } else if (op == BE_V2_OP_PREFILL && v2_bridge->prompt_ids && v2_bridge->prompt_len > 0u) {
+                g_mtl_gpu_faulted.store(false, std::memory_order_release);
                 ds41_reset(); cur_pos = 0u; v2_toks.assign(v2_bridge->prompt_ids, v2_bridge->prompt_ids + v2_bridge->prompt_len);
                 uint32_t rem = v2_bridge->prompt_len, off = 0u; int32_t tok = -1;
                 while (rem > 0u) {
-                    uint32_t ch = std::min(rem, max_m);
+                    uint32_t ch = ds_pf_chunker.next(rem);
+                    auto tc0 = std::chrono::steady_clock::now();
                     tok = ds41_forward(v2_bridge->prompt_ids + off, ch, cur_pos, ch == rem, false, true);
+                    double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+                    ds_pf_chunker.observe(ch, dt_s);
+                    if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
+                        rc = BE_ERR_DISPATCH_FAILED; tok = -1; break;
+                    }
                     cur_pos += ch; off += ch; rem -= ch;
                 }
                 v2_bridge->out_first_token = tok;
                 last_pf_tok = v2_bridge->prompt_ids[v2_bridge->prompt_len - 1u];
-                just_pf = true;
+                just_pf = (rc == BE_OK);
             } else if (op == BE_V2_OP_DECODE) {
                 int32_t tin = v2_bridge->last_token;
                 int32_t tok = ds41_forward(&tin, 1u, cur_pos, true, false, true);
-                cur_pos += 1u; just_pf = false; v2_toks.push_back(tin);
-                if (v2_bridge->out_tokens && v2_bridge->max_out_tokens > 0u) v2_bridge->out_tokens[0] = tok;
-                v2_bridge->out_first_token = tok;
-                v2_bridge->out_stats.emitted_count = 1u;
+                if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
+                    rc = BE_ERR_DISPATCH_FAILED; tok = -1;
+                } else {
+                    cur_pos += 1u; just_pf = false; v2_toks.push_back(tin);
+                    if (v2_bridge->out_tokens && v2_bridge->max_out_tokens > 0u) v2_bridge->out_tokens[0] = tok;
+                    v2_bridge->out_first_token = tok;
+                    v2_bridge->out_stats.emitted_count = 1u;
+                }
             } else if (op == BE_V2_OP_EVAL_LOGITS) {
                 int32_t tin = v2_bridge->last_token;
                 if (!(just_pf && tin == last_pf_tok) && tin >= 0) {
                     (void)ds41_forward(&tin, 1u, cur_pos, true, false, true);
-                    cur_pos += 1u; v2_toks.push_back(tin);
+                    if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) rc = BE_ERR_DISPATCH_FAILED;
+                    else { cur_pos += 1u; v2_toks.push_back(tin); }
                 }
                 just_pf = false;
                 uint32_t cn = std::min(V, v2_bridge->vocab_cap);
-                if (cn > 0u && v2_bridge->out_logits_f32) memcpy(v2_bridge->out_logits_f32, [b_log contents], (size_t)cn * 4u);
-                v2_bridge->out_vocab_len = V;
+                if (rc == BE_OK && cn > 0u && v2_bridge->out_logits_f32) memcpy(v2_bridge->out_logits_f32, [b_log contents], (size_t)cn * 4u);
+                v2_bridge->out_vocab_len = (rc == BE_OK) ? V : 0u;
             } else if (op == BE_V2_OP_SAVE_PFX) {
-                BeHostBytes pay;
-                if (pack_ds41_pfx(pay) && !pay.empty()) {
-                    uint64_t k_lo = 0, k_hi = 0, k_hash = 0;
-                    ds_hash_key(v2_bridge->cache_key_hex, k_lo, k_hi, k_hash);
-                    bool ssd_ok = false;
-                    if (ds_has_scache) {
-                        ssd_ok = (be_ssd_cache_put_tagged_flags(&ds_scache, k_hash, 0ULL, cur_pos, ds_model_tag, k_lo, k_hi,
-                                                                pay.data(), pay.size(), 0u, BE_SSD_FLAG_NONE) == 0);
-                        if (ssd_ok) ssd_wr_b = pay.size();
+                if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
+                    rc = BE_ERR_DISPATCH_FAILED;
+                    v2_bridge->out_restored_tokens = 0u;
+                } else if (!ds41_state_is_finite()) {
+                    fprintf(stderr, "METAL_PFX_GUARD: aborting DS4.1 SSD/RAM prefix save due to non-finite KV/carry state\n");
+                    rc = BE_ERR_NON_FINITE_STATE;
+                    v2_bridge->out_restored_tokens = 0u;
+                } else {
+                    BeHostBytes pay;
+                    if (pack_ds41_pfx(pay) && !pay.empty()) {
+                        const uint64_t eff_tag = ds_eff_tag();
+                        uint64_t k_lo = 0, k_hi = 0, k_hash = 0;
+                        ds_hash_key(v2_bridge->cache_key_hex, eff_tag, k_lo, k_hi, k_hash);
+                        bool ssd_ok = false;
+                        if (ds_has_scache) {
+                            ssd_ok = (be_ssd_cache_put_tagged_flags(&ds_scache, k_hash, 0ULL, cur_pos, eff_tag, k_lo, k_hi,
+                                                                    pay.data(), pay.size(), 0u, BE_SSD_FLAG_NONE) == 0);
+                            if (ssd_ok) ssd_wr_b = pay.size();
+                        }
+                        if (ds_use_ram_cache) {
+                            std::vector<int32_t> ktoks(cur_pos, 0);
+                            ds_ram_cache.put(k_hash, eff_tag, k_lo, k_hi, ktoks.data(), cur_pos, std::move(pay));
+                        }
+                        if (!ssd_ok) ssd_wr_b = 0ULL;
                     }
-                    if (ds_use_ram_cache) {
-                        std::vector<int32_t> ktoks(cur_pos, 0);
-                        ds_ram_cache.put(k_hash, ds_model_tag, k_lo, k_hi, ktoks.data(), cur_pos, std::move(pay));
-                    }
-                    if (!ssd_ok) ssd_wr_b = 0ULL;
+                    v2_bridge->out_restored_tokens = cur_pos;
                 }
-                v2_bridge->out_restored_tokens = cur_pos;
             } else if (op == BE_V2_OP_LOAD_PFX) {
                 ds41_reset(); cur_pos = 0u; last_pf_tok = -1; just_pf = false; v2_toks.clear();
-                uint64_t k_lo = 0, k_hi = 0, k_hash = 0;
-                ds_hash_key(v2_bridge->cache_key_hex, k_lo, k_hi, k_hash);
                 bool loaded = false;
-                auto it = ds_ram_cache.by_key.find(k_hash);
-                if (it != ds_ram_cache.by_key.end()) {
-                    const auto& e = *(it->second);
-                    if (e.model_tag == ds_model_tag && e.tok_lo == k_lo && e.tok_hi == k_hi &&
-                        unpack_ds41_pfx(e.payload.data(), e.payload.size())) {
-                        ds_ram_cache.hits++;
-                        loaded = true;
+                if (v2_bridge->prefix_bypass_cache_read.load(std::memory_order_acquire) == 0u) {
+                    const uint64_t eff_tag = ds_eff_tag();
+                    uint64_t k_lo = 0, k_hi = 0, k_hash = 0;
+                    ds_hash_key(v2_bridge->cache_key_hex, eff_tag, k_lo, k_hi, k_hash);
+                    auto it = ds_ram_cache.by_key.find(k_hash);
+                    if (it != ds_ram_cache.by_key.end()) {
+                        const auto& e = *(it->second);
+                        if (e.model_tag == eff_tag && e.tok_lo == k_lo && e.tok_hi == k_hi &&
+                            unpack_ds41_pfx(e.payload.data(), e.payload.size())) {
+                            ds_ram_cache.hits++;
+                            loaded = true;
+                        }
                     }
-                }
-                if (!loaded && ds_has_scache && ds_scache.slots) {
-                    uint32_t si = be_ssd_find_by_key(&ds_scache, k_hash);
-                    if (si != BE_SSD_NONE) {
-                        const uint32_t ck = ds_scache.slots[si].token_count;
-                        const size_t pb = (size_t)ds_scache.slots[si].payload_bytes;
-                        if (ck > 0u && ck < max_seq && pb >= sizeof(Ds41PfxHdr)) {
-                            BeHostBytes buf(pb);
-                            size_t got_b = 0u; uint32_t got_t = 0u;
-                            if (be_ssd_cache_get_tagged(&ds_scache, k_hash, ds_model_tag, k_lo, k_hi, ck,
-                                                        buf.data(), buf.size(), &got_b, &got_t) == 0 &&
-                                got_b == pb && got_t == ck && unpack_ds41_pfx(buf.data(), got_b)) {
-                                ssd_rd_b = got_b;
-                                loaded = true;
+                    if (!loaded && ds_has_scache && ds_scache.slots) {
+                        uint32_t si = be_ssd_find_by_key(&ds_scache, k_hash);
+                        if (si != BE_SSD_NONE) {
+                            const uint32_t ck = ds_scache.slots[si].token_count;
+                            const size_t pb = (size_t)ds_scache.slots[si].payload_bytes;
+                            if (ck > 0u && ck < max_seq && pb >= sizeof(Ds41PfxHdr)) {
+                                BeHostBytes buf(pb);
+                                size_t got_b = 0u; uint32_t got_t = 0u;
+                                if (be_ssd_cache_get_tagged(&ds_scache, k_hash, eff_tag, k_lo, k_hi, ck,
+                                                            buf.data(), buf.size(), &got_b, &got_t) == 0 &&
+                                    got_b == pb && got_t == ck && unpack_ds41_pfx(buf.data(), got_b)) {
+                                    ssd_rd_b = got_b;
+                                    loaded = true;
+                                }
                             }
                         }
                     }
@@ -12098,8 +12381,12 @@ static int be_metal_run_deepseek_v41(
     auto tp0 = std::chrono::steady_clock::now();
     uint32_t pos = 0u, rem = (uint32_t)prompt.size(), off = 0u; int32_t cur_tok = -1;
     while (rem > 0u) {
-        uint32_t ch = std::min(rem, max_m);
+        uint32_t ch = ds_pf_chunker.next(rem);
+        auto tc0 = std::chrono::steady_clock::now();
         cur_tok = ds41_forward(prompt.data() + off, ch, pos, ch == rem, false, true);
+        double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+        ds_pf_chunker.observe(ch, dt_s);
+        if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) return 1;
         pos += ch; off += ch; rem -= ch;
     }
     double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
@@ -12127,7 +12414,8 @@ static int be_metal_run_deepseek_v41(
                     [renc setBytes:&up length:sizeof(up) atIndex:2];
                     [renc dispatchThreads:MTLSizeMake(HD >> 3u, n_rej, 1) threadsPerThreadgroup:MTLSizeMake(64, std::min<uint32_t>(4u, n_rej), 1)];
                 }
-                [renc endEncoding]; [rcb commit]; [rcb waitUntilCompleted];
+                [renc endEncoding]; [rcb commit];
+                (void)be_mtl_wait_checked(rcb, "ds41_swa_rollback");
             }
             const uint32_t new_pos = base_pos + n_commit;
             for (size_t pi = 0; pi < kv_pools.size(); ++pi) {
@@ -12472,6 +12760,111 @@ static int be_metal_run_nemochonk(
         id<MTLBuffer> bg4_lo_w1_s = nil, bg4_lo_w1_sc = nil, bg4_lo_w2_s = nil, bg4_lo_w2_sc = nil;
         id<MTLBuffer> mxfp4_w1 = nil, mxfp4_s1 = nil, mxfp4_w2 = nil, mxfp4_s2 = nil;
         MetalMatrix gg_w1_exps, gg_w2_exps;
+        uint64_t gg_w1_bytes = 0ULL, gg_w2_bytes = 0ULL;
+        bool moe_offloaded = false;
+        struct OffloadComp {
+            int shard_id = -1;
+            uint64_t file_off = 0ULL;
+            uint64_t byte_len = 0ULL;
+            uint64_t slab_off = 0ULL;
+            uint64_t aligned_len = 0ULL;
+            int slot_role = 0;
+        };
+        std::vector<OffloadComp> offload_comps;
+        id<MTLBuffer> off_bufs[3][8]{};
+    };
+
+    /* Gap #6 / Wave 26A: Auto-plan Mistral-5-Flash-422B SSD Expert Offload (F_NOCACHE + 3-slot L+2 lookahead slab reuse) */
+    uint64_t est_nc_bytes = 0ULL;
+    for (const auto& kv : ts) est_nc_bytes += kv.second.len;
+    std::vector<uint64_t> blk_moe_bytes(n_blocks, 0ULL);
+    std::vector<uint32_t> moe_blk_ids;
+    for (uint32_t bi = 0u; bi < n_blocks; ++bi) {
+        if (!nc.blocks[bi].has_ffn || !nc.blocks[bi].is_moe) continue;
+        const uint32_t ml = nc.blocks[bi].megatron_layer_idx;
+        const std::string lp = is_gguf ? ("blk." + std::to_string(bi)) : ("layers." + std::to_string(ml));
+        const std::string fp = (!is_gguf &&
+                                (ts.count("layers." + std::to_string(ml + 1u) + ".ffn_norm.weight") ||
+                                 ts.count("layers." + std::to_string(ml + 1u) + ".ffn.ffn.w1.weight")))
+                               ? ("layers." + std::to_string(ml + 1u)) : lp;
+        auto add_tlen = [&](const std::string& nm) {
+            auto it = ts.find(nm);
+            if (it != ts.end()) blk_moe_bytes[bi] += it->second.len;
+        };
+        if (is_gguf) {
+            add_tlen(fp + ".ffn_up_exps.weight");
+            add_tlen(fp + ".ffn_down_exps.weight");
+        } else {
+            add_tlen(fp + ".experts.bg4_hi.w1.stream"); add_tlen(fp + ".experts.bg4_hi.w1.scale");
+            add_tlen(fp + ".experts.bg4_hi.w2.stream"); add_tlen(fp + ".experts.bg4_hi.w2.scale");
+            add_tlen(fp + ".experts.bg4_lo.w1.stream"); add_tlen(fp + ".experts.bg4_lo.w1.scale");
+            add_tlen(fp + ".experts.bg4_lo.w2.stream"); add_tlen(fp + ".experts.bg4_lo.w2.scale");
+            add_tlen(fp + ".experts.w1.weight"); add_tlen(fp + ".experts.w1.scales");
+            add_tlen(fp + ".experts.w2.weight"); add_tlen(fp + ".experts.w2.scales");
+        }
+        if (blk_moe_bytes[bi] > 0ULL) moe_blk_ids.push_back(bi);
+    }
+    std::vector<bool> offload_blk(n_blocks, false);
+    {
+        const uint64_t tot_uma = be_platform_total_ram_bytes();
+        const uint64_t ws_lim = (uint64_t)[dev recommendedMaxWorkingSetSize];
+        const uint64_t reserve = be_uma_headroom_reserve_bytes(tot_uma);
+        const uint64_t usable_uma = (tot_uma > reserve) ? (tot_uma - reserve) : 0ULL;
+        const uint64_t usable_ws  = (ws_lim > (10ULL << 30)) ? (ws_lim - (10ULL << 30)) : usable_uma;
+        const uint64_t usable = std::min(usable_uma, usable_ws);
+        if (opts.expert_offload != "off" && !moe_blk_ids.empty()) {
+            if (opts.expert_offload_pct > 0u || opts.expert_offload == "ssd") {
+                const uint32_t pct = (opts.expert_offload_pct > 0u) ? std::min<uint32_t>(100u, opts.expert_offload_pct) : 50u;
+                const uint32_t n_off = (pct >= 100u)
+                    ? (uint32_t)moe_blk_ids.size()
+                    : std::max<uint32_t>(1u, ((uint32_t)moe_blk_ids.size() * pct + 99u) / 100u);
+                for (uint32_t k = 0u; k < n_off && k < moe_blk_ids.size(); ++k) {
+                    offload_blk[moe_blk_ids[moe_blk_ids.size() - 1u - k]] = true;
+                }
+            } else if (usable > 0ULL && est_nc_bytes > usable) {
+                uint64_t max_blk_b = 0ULL;
+                for (uint32_t bi : moe_blk_ids) max_blk_b = std::max(max_blk_b, blk_moe_bytes[bi]);
+                const uint64_t slab_ovh = 3ULL * ((max_blk_b + 131071ULL) & ~131071ULL);
+                uint64_t est_res = est_nc_bytes;
+                for (size_t k = moe_blk_ids.size(); k > 0u && (est_res + slab_ovh > usable); --k) {
+                    uint32_t bi = moe_blk_ids[k - 1u];
+                    offload_blk[bi] = true;
+                    est_res = (est_res > blk_moe_bytes[bi]) ? (est_res - blk_moe_bytes[bi]) : 0ULL;
+                }
+            }
+        }
+    }
+    std::unique_ptr<BeShardFdCache> nc_fd_cache;
+    std::unique_ptr<BeExpertIoPool> nc_io_pool;
+    BePrefillAheadRing nc_offload_ring;
+    uint8_t* nc_slab_raw[3] = { nullptr, nullptr, nullptr };
+    size_t nc_slab_cap = 0u;
+    std::vector<uint32_t> offloaded_order;
+    std::vector<int32_t> blk_to_off_idx(n_blocks, -1);
+    auto free_nc_offload_resources = [&]() {
+        nc_offload_ring.shutdown();
+        nc_io_pool.reset();
+        nc_fd_cache.reset();
+        for (int s = 0; s < 3; ++s) {
+            if (nc_slab_raw[s]) { free(nc_slab_raw[s]); nc_slab_raw[s] = nullptr; }
+        }
+        nc_slab_cap = 0u;
+    };
+    struct NcOffloadAutoClean {
+        std::function<void()> fn;
+        ~NcOffloadAutoClean() { if (fn) fn(); }
+    } nc_offload_guard{ free_nc_offload_resources };
+
+    auto reg_nc_offload_comp = [&](NcBlock& bk, const std::string& tname, int slot_role, uint64_t& cur_off) -> bool {
+        auto it = ts.find(tname);
+        if (it == ts.end() || it->second.len == 0u) return false;
+        if (!nc_fd_cache) nc_fd_cache = std::make_unique<BeShardFdCache>(true);
+        int sid = nc_fd_cache->register_shard(it->second.file);
+        if (sid < 0) return false;
+        const uint64_t al = (it->second.len + 16383ULL) & ~16383ULL;
+        bk.offload_comps.push_back(NcBlock::OffloadComp{ sid, it->second.off, it->second.len, cur_off, al, slot_role });
+        cur_off += al;
+        return true;
     };
 
     std::vector<NcBlock> blocks(n_blocks);
@@ -12762,13 +13155,23 @@ static int be_metal_run_nemochonk(
                     const auto& tu = ts.at(fp + ".ffn_up_exps.weight");
                     if (tu.dtype == "GGUF_EXT:39") {
                         bk.moe_fmt = 2u; /* Native GGUF MXFP4_MOE 17B/32! */
-                        bk.mxfp4_w1 = load_raw_mtl_buf(dev, ts, fp + ".ffn_up_exps.weight", tot_bytes);
-                        bk.mxfp4_w2 = load_raw_mtl_buf(dev, ts, fp + ".ffn_down_exps.weight", tot_bytes);
+                        if (offload_blk[bi]) {
+                            uint64_t coff = 0ULL;
+                            if (reg_nc_offload_comp(bk, fp + ".ffn_up_exps.weight", 0, coff) &&
+                                reg_nc_offload_comp(bk, fp + ".ffn_down_exps.weight", 1, coff)) {
+                                bk.moe_offloaded = true;
+                                nc_slab_cap = std::max<size_t>(nc_slab_cap, (size_t)coff);
+                            }
+                        }
+                        if (!bk.moe_offloaded) {
+                            bk.mxfp4_w1 = load_raw_mtl_buf(dev, ts, fp + ".ffn_up_exps.weight", tot_bytes);
+                            bk.mxfp4_w2 = load_raw_mtl_buf(dev, ts, fp + ".ffn_down_exps.weight", tot_bytes);
+                        }
                     } else {
                         bk.moe_fmt = 4u; /* Any 3D GGUF quant: Q3_K_M, Q2_K, IQ2_M (IQ2_S/IQ3_S), IQ2_XXS, Q4_K, Q8_0! */
-                        auto load_gguf_3d_exp = [&](const std::string& tname, uint32_t N_rows, uint32_t K_cols, MetalMatrix& dst) {
+                        auto setup_gguf_3d_exp = [&](const std::string& tname, uint32_t N_rows, uint32_t K_cols, MetalMatrix& dst, uint64_t& out_bytes, int slot_role, uint64_t& coff, bool do_offload) -> bool {
                             auto it = ts.find(tname);
-                            if (it == ts.end()) return;
+                            if (it == ts.end()) return false;
                             const auto& ti = it->second;
                             dst.N = N_rows; dst.K = K_cols;
                             if (ti.dtype == "GGUF_Q4_0") { dst.kind = 5u; dst.gs = 32u; }
@@ -12785,13 +13188,25 @@ static int be_metal_run_nemochonk(
                             else if (ti.dtype.rfind("GGUF_EXT:", 0) == 0) {
                                 uint32_t gt = (uint32_t)atoi(ti.dtype.c_str() + 9);
                                 uint32_t qk = 0u, bsz = 0u;
-                                if (!be_gguf_ext_geom(gt, &qk, &bsz)) return;
+                                if (!be_gguf_ext_geom(gt, &qk, &bsz)) return false;
                                 dst.kind = 19u; dst.bits = gt; dst.gs = qk; dst.wpr = bsz;
-                            } else return;
+                            } else return false;
+                            out_bytes = ti.len;
+                            if (do_offload) return reg_nc_offload_comp(bk, tname, slot_role, coff);
                             dst.w = load_raw_mtl_buf(dev, ts, tname, tot_bytes);
+                            return dst.w != nil;
                         };
-                        load_gguf_3d_exp(fp + ".ffn_up_exps.weight",   E * exp_H, lat_D, bk.gg_w1_exps);
-                        load_gguf_3d_exp(fp + ".ffn_down_exps.weight", E * lat_D, exp_H, bk.gg_w2_exps);
+                        uint64_t coff = 0ULL;
+                        if (offload_blk[bi] &&
+                            setup_gguf_3d_exp(fp + ".ffn_up_exps.weight",   E * exp_H, lat_D, bk.gg_w1_exps, bk.gg_w1_bytes, 0, coff, true) &&
+                            setup_gguf_3d_exp(fp + ".ffn_down_exps.weight", E * lat_D, exp_H, bk.gg_w2_exps, bk.gg_w2_bytes, 1, coff, true)) {
+                            bk.moe_offloaded = true;
+                            nc_slab_cap = std::max<size_t>(nc_slab_cap, (size_t)coff);
+                        } else {
+                            bk.offload_comps.clear();
+                            (void)setup_gguf_3d_exp(fp + ".ffn_up_exps.weight",   E * exp_H, lat_D, bk.gg_w1_exps, bk.gg_w1_bytes, 0, coff, false);
+                            (void)setup_gguf_3d_exp(fp + ".ffn_down_exps.weight", E * lat_D, exp_H, bk.gg_w2_exps, bk.gg_w2_bytes, 1, coff, false);
+                        }
                     }
                 } else {
                     bk.sc_read     = load_vec_f32_mtl(dev, ts, fp + ".shortcut_moe_reader.read_logit", tot_bytes);
@@ -12813,26 +13228,97 @@ static int be_metal_run_nemochonk(
                         bk.bg4_map     = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_map", tot_bytes);
                         bk.bg4_sign_w1 = load_vec_f32_mtl(dev, ts, fp + ".experts.bg4_sign_w1", tot_bytes);
                         bk.bg4_sign_w2 = load_vec_f32_mtl(dev, ts, fp + ".experts.bg4_sign_w2", tot_bytes);
-                        bk.bg4_hi_w1_s  = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_hi.w1.stream", tot_bytes);
-                        bk.bg4_hi_w1_sc = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_hi.w1.scale", tot_bytes);
-                        bk.bg4_hi_w2_s  = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_hi.w2.stream", tot_bytes);
-                        bk.bg4_hi_w2_sc = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_hi.w2.scale", tot_bytes);
-                        bk.bg4_lo_w1_s  = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_lo.w1.stream", tot_bytes);
-                        bk.bg4_lo_w1_sc = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_lo.w1.scale", tot_bytes);
-                        bk.bg4_lo_w2_s  = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_lo.w2.stream", tot_bytes);
-                        bk.bg4_lo_w2_sc = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_lo.w2.scale", tot_bytes);
+                        if (offload_blk[bi]) {
+                            uint64_t coff = 0ULL;
+                            if (reg_nc_offload_comp(bk, fp + ".experts.bg4_hi.w1.stream", 0, coff) &&
+                                reg_nc_offload_comp(bk, fp + ".experts.bg4_hi.w1.scale",  1, coff) &&
+                                reg_nc_offload_comp(bk, fp + ".experts.bg4_hi.w2.stream", 2, coff) &&
+                                reg_nc_offload_comp(bk, fp + ".experts.bg4_hi.w2.scale",  3, coff) &&
+                                reg_nc_offload_comp(bk, fp + ".experts.bg4_lo.w1.stream", 4, coff) &&
+                                reg_nc_offload_comp(bk, fp + ".experts.bg4_lo.w1.scale",  5, coff) &&
+                                reg_nc_offload_comp(bk, fp + ".experts.bg4_lo.w2.stream", 6, coff) &&
+                                reg_nc_offload_comp(bk, fp + ".experts.bg4_lo.w2.scale",  7, coff)) {
+                                bk.moe_offloaded = true;
+                                nc_slab_cap = std::max<size_t>(nc_slab_cap, (size_t)coff);
+                            } else {
+                                bk.offload_comps.clear();
+                            }
+                        }
+                        if (!bk.moe_offloaded) {
+                            bk.bg4_hi_w1_s  = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_hi.w1.stream", tot_bytes);
+                            bk.bg4_hi_w1_sc = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_hi.w1.scale", tot_bytes);
+                            bk.bg4_hi_w2_s  = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_hi.w2.stream", tot_bytes);
+                            bk.bg4_hi_w2_sc = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_hi.w2.scale", tot_bytes);
+                            bk.bg4_lo_w1_s  = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_lo.w1.stream", tot_bytes);
+                            bk.bg4_lo_w1_sc = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_lo.w1.scale", tot_bytes);
+                            bk.bg4_lo_w2_s  = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_lo.w2.stream", tot_bytes);
+                            bk.bg4_lo_w2_sc = load_raw_mtl_buf(dev, ts, fp + ".experts.bg4_lo.w2.scale", tot_bytes);
+                        }
                     } else if (ts.count(fp + ".experts.w1.weight") && ts.count(fp + ".experts.w1.scales")) {
                         bk.moe_fmt = 3u; /* Split PackMxfp4RoutedExperts U8+UE8M0 */
-                        bk.mxfp4_w1 = load_raw_mtl_buf(dev, ts, fp + ".experts.w1.weight", tot_bytes);
-                        bk.mxfp4_s1 = load_raw_mtl_buf(dev, ts, fp + ".experts.w1.scales", tot_bytes);
-                        bk.mxfp4_w2 = load_raw_mtl_buf(dev, ts, fp + ".experts.w2.weight", tot_bytes);
-                        bk.mxfp4_s2 = load_raw_mtl_buf(dev, ts, fp + ".experts.w2.scales", tot_bytes);
+                        if (offload_blk[bi]) {
+                            uint64_t coff = 0ULL;
+                            if (reg_nc_offload_comp(bk, fp + ".experts.w1.weight", 0, coff) &&
+                                reg_nc_offload_comp(bk, fp + ".experts.w1.scales", 1, coff) &&
+                                reg_nc_offload_comp(bk, fp + ".experts.w2.weight", 2, coff) &&
+                                reg_nc_offload_comp(bk, fp + ".experts.w2.scales", 3, coff)) {
+                                bk.moe_offloaded = true;
+                                nc_slab_cap = std::max<size_t>(nc_slab_cap, (size_t)coff);
+                            } else {
+                                bk.offload_comps.clear();
+                            }
+                        }
+                        if (!bk.moe_offloaded) {
+                            bk.mxfp4_w1 = load_raw_mtl_buf(dev, ts, fp + ".experts.w1.weight", tot_bytes);
+                            bk.mxfp4_s1 = load_raw_mtl_buf(dev, ts, fp + ".experts.w1.scales", tot_bytes);
+                            bk.mxfp4_w2 = load_raw_mtl_buf(dev, ts, fp + ".experts.w2.weight", tot_bytes);
+                            bk.mxfp4_s2 = load_raw_mtl_buf(dev, ts, fp + ".experts.w2.scales", tot_bytes);
+                        }
                     } else {
                         fprintf(stderr, "NemoChonk: unsupported expert layout at block %u\n", bi); return 1;
                     }
                 }
+                if (bk.moe_offloaded) {
+                    blk_to_off_idx[bi] = (int32_t)offloaded_order.size();
+                    offloaded_order.push_back(bi);
+                }
             }
         }
+    }
+
+    if (!offloaded_order.empty() && nc_slab_cap > 0u) {
+        nc_slab_cap = (nc_slab_cap + 16383u) & ~size_t(16383u);
+        bool slab_ok = true;
+        for (int s = 0; s < 3; ++s) {
+            void* raw = nullptr;
+            if (posix_memalign(&raw, 16384u, nc_slab_cap) != 0 || !raw) { slab_ok = false; break; }
+            nc_slab_raw[s] = (uint8_t*)raw;
+        }
+        if (slab_ok) {
+            nc_io_pool = std::make_unique<BeExpertIoPool>(0u);
+            if (nc_offload_ring.init_depth(nc_slab_cap, nc_io_pool.get(), 3u, nc_slab_raw) != 0) slab_ok = false;
+        }
+        if (slab_ok) {
+            for (uint32_t bi : offloaded_order) {
+                NcBlock& bk = blocks[bi];
+                for (int s = 0; s < 3 && slab_ok; ++s) {
+                    for (const auto& c : bk.offload_comps) {
+                        id<MTLBuffer> v = [dev newBufferWithBytesNoCopy:(nc_slab_raw[s] + c.slab_off)
+                                                                 length:(NSUInteger)c.aligned_len
+                                                                options:MTLResourceStorageModeShared
+                                                            deallocator:nil];
+                        if (!v) { slab_ok = false; break; }
+                        bk.off_bufs[s][c.slot_role] = v;
+                    }
+                }
+            }
+        }
+        if (!slab_ok) {
+            fprintf(stderr, "NemoChonk: failed to initialize 3-slot SSD expert offload ring (slab=%.1f MB)\n",
+                    (double)nc_slab_cap / (1024.0 * 1024.0));
+            return 1;
+        }
+        tot_bytes += 3ULL * (uint64_t)nc_slab_cap;
     }
 
     /* Optional Native MTP-3 Stage (`blk.40.*` / `blk.60.*` GGUF sidecar OR embedded `mtp_layers.0.*` safetensors!) */
@@ -13431,6 +13917,40 @@ static int be_metal_run_nemochonk(
         const float idx_w_scale = 1.0f / sqrtf((float)(dsa_H * dsa_D));
         const uint32_t seq_len = start_pos + M;
 
+        /* Prime L / L+1 lookahead SSD reads into 3-slot BePrefillAheadRing before trunk loop */
+        size_t off_submitted = 0u, off_acquired = 0u;
+        auto submit_offload_idx = [&](size_t oi) -> bool {
+            if (oi >= offloaded_order.size() || !nc_fd_cache) return false;
+            const uint32_t obi = offloaded_order[oi];
+            uint8_t* dst = nc_offload_ring.staging_next_ptr();
+            if (!dst) return false;
+            std::vector<BeExpertReadJob> jobs;
+            jobs.reserve(blocks[obi].offload_comps.size());
+            for (const auto& c : blocks[obi].offload_comps) {
+                BeExpertReadJob j{};
+                j.fd = nc_fd_cache->fd_for((uint32_t)c.shard_id);
+                j.shard_id = (uint32_t)c.shard_id;
+                j.file_offset = c.file_off;
+                j.byte_len = c.byte_len;
+                j.dst_ptr = dst + c.slab_off;
+                jobs.push_back(j);
+            }
+            if (nc_offload_ring.submit_next(obi, (uint64_t)obi, {}, {}, std::move(jobs)) != 0) return false;
+            ++off_submitted;
+            return true;
+        };
+        auto drain_pending_offloads = [&]() {
+            while (off_acquired < off_submitted) {
+                int derr = 0;
+                (void)nc_offload_ring.acquire_ready(offloaded_order[off_acquired], &derr);
+                nc_offload_ring.release_active();
+                ++off_acquired;
+            }
+        };
+        for (size_t k = 0u; k < std::min<size_t>(2u, offloaded_order.size()); ++k) {
+            (void)submit_offload_idx(k);
+        }
+
         for (uint32_t bi = 0u; bi < n_blocks; ++bi) {
             NcBlock& bk = blocks[bi];
             const uint32_t wr_flags = 1u | (bk.pretransformed_wr ? 2u : 0u);
@@ -13650,13 +14170,56 @@ static int be_metal_run_nemochonk(
                         x_exp = b_lat_r;
                     }
 
+                    int active_off_slot = -1;
+                    if (bk.moe_offloaded) {
+                        int io_err = 0;
+                        const auto* sb = nc_offload_ring.acquire_ready(bi, &io_err);
+                        ++off_acquired;
+                        if (!sb || io_err != 0) {
+                            fprintf(stderr, "METAL_OFFLOAD_ERR: NemoChonk block %u SSD read failed (err=%d)\n", bi, io_err);
+                            if (sb) nc_offload_ring.release_active();
+                            drain_pending_offloads();
+                            [enc endEncoding]; [cb commit]; (void)be_mtl_wait_checked(cb, "nc_offload_err");
+                            g_mtl_gpu_faulted.store(true, std::memory_order_release);
+                            return -1;
+                        }
+                        active_off_slot = nc_offload_ring.active_slot_index();
+                        const int32_t oi = blk_to_off_idx[bi];
+                        if (oi >= 0 && (size_t)(oi + 2) < offloaded_order.size()) {
+                            (void)submit_offload_idx((size_t)(oi + 2));
+                        }
+                        if (bk.moe_fmt == 1u) {
+                            bk.bg4_hi_w1_s  = bk.off_bufs[active_off_slot][0];
+                            bk.bg4_hi_w1_sc = bk.off_bufs[active_off_slot][1];
+                            bk.bg4_hi_w2_s  = bk.off_bufs[active_off_slot][2];
+                            bk.bg4_hi_w2_sc = bk.off_bufs[active_off_slot][3];
+                            bk.bg4_lo_w1_s  = bk.off_bufs[active_off_slot][4];
+                            bk.bg4_lo_w1_sc = bk.off_bufs[active_off_slot][5];
+                            bk.bg4_lo_w2_s  = bk.off_bufs[active_off_slot][6];
+                            bk.bg4_lo_w2_sc = bk.off_bufs[active_off_slot][7];
+                        } else if (bk.moe_fmt == 2u) {
+                            bk.mxfp4_w1 = bk.off_bufs[active_off_slot][0];
+                            bk.mxfp4_w2 = bk.off_bufs[active_off_slot][1];
+                        } else if (bk.moe_fmt == 3u) {
+                            bk.mxfp4_w1 = bk.off_bufs[active_off_slot][0];
+                            bk.mxfp4_s1 = bk.off_bufs[active_off_slot][1];
+                            bk.mxfp4_w2 = bk.off_bufs[active_off_slot][2];
+                            bk.mxfp4_s2 = bk.off_bufs[active_off_slot][3];
+                        } else if (bk.moe_fmt == 4u) {
+                            bk.gg_w1_exps.w = bk.off_bufs[active_off_slot][0];
+                            bk.gg_w2_exps.w = bk.off_bufs[active_off_slot][1];
+                        }
+                    }
+
                     if (M <= 8u) {
                         if (bk.moe_fmt == 4u) {
                             /* Zero-Sync Universal GGUF MoE Decode (exact 0-ULP M=1 == M=2..8 across Q2_K/Q3_K/IQ2_M/etc.!) */
                             const uint32_t g1 = be_gguf_kind_to_gt(bk.gg_w1_exps.kind, bk.gg_w1_exps.bits);
                             const uint32_t g2 = be_gguf_kind_to_gt(bk.gg_w2_exps.kind, bk.gg_w2_exps.bits);
-                            const uint32_t rb1 = (uint32_t)([bk.gg_w1_exps.w length] / ((size_t)E * exp_H));
-                            const uint32_t rb2 = (uint32_t)([bk.gg_w2_exps.w length] / ((size_t)E * lat_D));
+                            const uint64_t b1 = bk.gg_w1_bytes ? bk.gg_w1_bytes : (uint64_t)[bk.gg_w1_exps.w length];
+                            const uint64_t b2 = bk.gg_w2_bytes ? bk.gg_w2_bytes : (uint64_t)[bk.gg_w2_exps.w length];
+                            const uint32_t rb1 = (uint32_t)(b1 / ((size_t)E * exp_H));
+                            const uint32_t rb2 = (uint32_t)(b2 / ((size_t)E * lat_D));
                             set_pc(NCP_MOE_W1);
                             nc_eng.dispatch_moe_prefill_gather_f32(enc, x_exp, b_dec_rtok, b_moe_x, M * top_k, lat_D); cnt_disp();
                             conc_bar(enc);
@@ -13739,8 +14302,10 @@ static int be_metal_run_nemochonk(
                         if (bk.moe_fmt == 4u) {
                             const uint32_t g1 = be_gguf_kind_to_gt(bk.gg_w1_exps.kind, bk.gg_w1_exps.bits);
                             const uint32_t g2 = be_gguf_kind_to_gt(bk.gg_w2_exps.kind, bk.gg_w2_exps.bits);
-                            const uint32_t rb1 = (uint32_t)([bk.gg_w1_exps.w length] / ((size_t)E * exp_H));
-                            const uint32_t rb2 = (uint32_t)([bk.gg_w2_exps.w length] / ((size_t)E * lat_D));
+                            const uint64_t b1 = bk.gg_w1_bytes ? bk.gg_w1_bytes : (uint64_t)[bk.gg_w1_exps.w length];
+                            const uint64_t b2 = bk.gg_w2_bytes ? bk.gg_w2_bytes : (uint64_t)[bk.gg_w2_exps.w length];
+                            const uint32_t rb1 = (uint32_t)(b1 / ((size_t)E * exp_H));
+                            const uint32_t rb2 = (uint32_t)(b2 / ((size_t)E * lat_D));
                             nc_eng.dispatch_moe_prefill_gather_f32(enc, x_exp, b_r_tok, b_moe_x, routes, lat_D); cnt_disp();
                             BeGfMoeGrpP gp1 = { top_k, exp_H, lat_D, g1, rb1, 0u };
                             id<MTLComputePipelineState> pso1 = has_m5_nax ? lin.gf_eng.get_m5_moe_dn_gguf(g1) : lin.gf_eng.get_m3_moe_dn_gguf(g1);
@@ -13794,6 +14359,29 @@ static int be_metal_run_nemochonk(
                                                                        b_tile_tbl, b_tot_tiles, b_ind_args, 12, b_moe_y, nil, p2, use_bm64); cnt_disp();
                         }
                         nc_eng.dispatch_moe_prefill_scatter_reduce_f32(enc, b_moe_y, b_ts2r, b_rt_w, b_lat, M, top_k, lat_D); cnt_disp();
+                    }
+
+                    if (active_off_slot >= 0) {
+                        /* Ensure GPU finishes reading staged slab BEFORE BePrefillAheadRing reuses it for L+3! */
+                        [enc endEncoding]; [cb commit];
+                        const bool off_ok = be_mtl_wait_checked(cb, "nc_offload_blk");
+                        if (bk.moe_fmt == 1u) {
+                            bk.bg4_hi_w1_s = nil; bk.bg4_hi_w1_sc = nil; bk.bg4_hi_w2_s = nil; bk.bg4_hi_w2_sc = nil;
+                            bk.bg4_lo_w1_s = nil; bk.bg4_lo_w1_sc = nil; bk.bg4_lo_w2_s = nil; bk.bg4_lo_w2_sc = nil;
+                        } else if (bk.moe_fmt == 2u) {
+                            bk.mxfp4_w1 = nil; bk.mxfp4_w2 = nil;
+                        } else if (bk.moe_fmt == 3u) {
+                            bk.mxfp4_w1 = nil; bk.mxfp4_s1 = nil; bk.mxfp4_w2 = nil; bk.mxfp4_s2 = nil;
+                        } else if (bk.moe_fmt == 4u) {
+                            bk.gg_w1_exps.w = nil; bk.gg_w2_exps.w = nil;
+                        }
+                        nc_offload_ring.release_active();
+                        if (!off_ok) {
+                            drain_pending_offloads();
+                            return -1;
+                        }
+                        cb = [queue commandBufferWithUnretainedReferences];
+                        enc = [cb computeCommandEncoder];
                     }
 
                     /* Post-reduce routed_expert_norm -> routed_expert_up_proj -> CB_2->CB_3 flush -> + shared_out */
@@ -13855,7 +14443,11 @@ static int be_metal_run_nemochonk(
         }
         [enc endEncoding]; [cb commit];
         if (do_prof) prof_cbs.push_back({(int)cur_pc, cb});
-        [cb waitUntilCompleted];
+        if (!be_mtl_wait_checked(cb, "nc_forward_batch")) {
+            drain_pending_offloads();
+            return -1;
+        }
+        drain_pending_offloads();
         flush_prof_cbs();
         if (cur_prof) cur_prof->total_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count();
         if (need_h_raw) {
@@ -13897,7 +14489,8 @@ static int be_metal_run_nemochonk(
             [bl copyFromBuffer:bk.snap_ssm  sourceOffset:(NSUInteger)slot * slen toBuffer:bk.gdp_ssm_st  destinationOffset:0 size:slen];
             bk.gdp_conv_ring = (ring_before[bi] + slot + 1u) % 3u;
         }
-        [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        [bl endEncoding]; [cb commit];
+        if (!be_mtl_wait_checked(cb, "nc_rollback_gdp")) return;
         if (b_mtp_last && b_h_raw) {
             memcpy([b_mtp_last contents], (const float*)[b_h_raw contents] + (size_t)slot * D, (size_t)D * 4u);
             mtp_has_last_h = true;
@@ -14112,21 +14705,192 @@ static int be_metal_run_nemochonk(
     if (opts.metal_aot_on && aot_cache) (void)aot_cache->save_archives();
     double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - opts.t_load0).count();
     if (g_mtl_refused) return 1; // load_mtl_matrix has said why.
-    printf("METAL_LOADED device=%s arch=%s blocks=%u H=%u Q/KV=%u/1 HD=%u V=%u E=%u topk=%u bg4=%d nax=%d mtp=%d proxy2=%d mtp_sidecar=%s wt=%.2fGB kv=%.1fMB load=%.1fms\n",
+    printf("METAL_LOADED device=%s arch=%s blocks=%u H=%u Q/KV=%u/1 HD=%u V=%u E=%u topk=%u bg4=%d nax=%d mtp=%d proxy2=%d offload_blks=%zu slab_mb=%.1f mtp_sidecar=%s wt=%.2fGB kv=%.1fMB load=%.1fms\n",
            [[dev name] UTF8String], is_gguf ? "gguf:nemochonk" : "nemochonk", n_blocks, D, QH, HD, V, E, top_k,
            nc.is_bg4_v3 ? 1 : 0, nc_eng.has_nax() ? 1 : 0, mtp.loaded ? 1 : 0, proxy2_head.ready ? 1 : 0,
+           offloaded_order.size(), (double)(3ULL * nc_slab_cap) / (1024.0 * 1024.0),
            mtp_sidecar_found.empty() ? "none" : mtp_sidecar_found.c_str(),
            (double)tot_bytes / (1024.0 * 1024.0 * 1024.0), (double)kv_bytes / (1024.0 * 1024.0), load_ms);
     fflush(stdout);
 
-    /* V2 Service Bridge Mode */
+    BeAdaptivePrefillChunker nc_pf_chunker;
+    nc_pf_chunker.init(max_m, n_blocks, nc_eng.has_nax(), be_platform_total_ram_bytes(), opts.prefill_chunk_arg > 0u);
+
+    /* V2 Service Bridge Mode (with real SSD + RAM Prefix Cache & Unload!) */
     if (v2_bridge != nullptr) {
-        { std::lock_guard<std::mutex> lk(v2_bridge->mu); v2_bridge->context_tokens = max_seq; v2_bridge->ready = true; v2_bridge->init_rc = BE_OK; }
-        v2_bridge->cv_ready.notify_all();
+        be_ssd_cache_t nc_scache{};
+        bool nc_has_scache = false;
+        if (!opts.ssd_cache_dir.empty()) {
+            (void)mkdir(opts.ssd_cache_dir.c_str(), 0755);
+            const uint64_t b_bytes = opts.ssd_cache_mb ? ((uint64_t)opts.ssd_cache_mb << 20u) : 0ULL;
+            if (be_ssd_cache_init(&nc_scache, opts.ssd_cache_dir.c_str(), b_bytes, 256u, opts.direct_io ? 1u : 0u) == 0) {
+                nc_has_scache = true;
+            }
+        }
+        BeMetalRamPrefixCache nc_ram_cache;
+        const bool nc_use_ram_cache = (opts.ram_cache_mb > 0u);
+        if (nc_use_ram_cache) nc_ram_cache.init(opts.ram_cache_mb);
+        const uint64_t nc_model_tag = be_ssd_fnv1a_64(opts.model_dir.c_str(), opts.model_dir.size())
+            ^ ((uint64_t)n_blocks << 32u) ^ ((uint64_t)D << 16u) ^ (uint64_t)V ^ 0x4E43484BULL;
+
+        struct NcPfxHdr {
+            uint64_t magic;
+            uint32_t ver, cur_pos, n_blocks_v, D_v, HD_v, dsa_D_v;
+            uint32_t mtp_loaded_v, mtp_hist_len_v, mtp_kv_pos_v, mtp_has_last_v;
+            int32_t  last_pf_tok_v;
+            uint32_t just_pf_v;
+        };
+        static constexpr uint64_t kNcPfxMagic = 0x4E43484B50465831ULL;
+
         uint32_t cur_pos = 0u;
         int32_t last_pf_tok = -1;
         NSUInteger last_pf_x_off = 0u;
         bool just_pf = false;
+
+        auto nc_eff_tag = [&]() -> uint64_t {
+            const uint64_t salt = v2_bridge->prefix_cache_salt_hash.load(std::memory_order_acquire);
+            return nc_model_tag ^ (salt ? (salt * 0x94D049BB133111EBULL) : 0ULL);
+        };
+        auto nc_hash_key = [&](const char* key_hex, uint64_t eff_tag, uint64_t& out_lo, uint64_t& out_hi, uint64_t& out_kh) {
+            const size_t klen = key_hex ? strlen(key_hex) : 0u;
+            out_lo = be_ssd_fnv1a_64(key_hex, klen) ^ eff_tag;
+            out_hi = be_ssd_mix_64(key_hex, klen) ^ (eff_tag * 0x9E3779B97F4A7C15ULL);
+            out_kh = out_lo ^ out_hi;
+        };
+        auto nc_state_is_finite = [&]() -> bool {
+            for (const auto& bk : blocks) {
+                if (bk.spec.mixer_kind == BeNcSublayerKind::GdpMixer) {
+                    if (bk.gdp_conv_st && !be_slab_is_finite_f32((const float*)[bk.gdp_conv_st contents], [bk.gdp_conv_st length] / 4u)) return false;
+                    if (bk.gdp_ssm_st && !be_slab_is_finite_f32((const float*)[bk.gdp_ssm_st contents], [bk.gdp_ssm_st length] / 4u)) return false;
+                }
+            }
+            if (mtp.loaded && mtp_has_last_h && b_mtp_last) {
+                if (!be_slab_is_finite_f32((const float*)[b_mtp_last contents], D)) return false;
+            }
+            return true;
+        };
+        auto pack_nc_pfx = [&](BeHostBytes& out) -> bool {
+            if (cur_pos == 0u || cur_pos >= max_seq) return false;
+            const size_t k_b = (size_t)cur_pos * HD, ks_b = (size_t)cur_pos * (HD >> 5u);
+            const size_t ik_b = (size_t)cur_pos * dsa_D, iks_b = (size_t)cur_pos * (dsa_D >> 5u);
+            size_t total = sizeof(NcPfxHdr);
+            for (const auto& bk : blocks) {
+                if (bk.spec.mixer_kind == BeNcSublayerKind::GdpMixer) {
+                    total += 4u + [bk.gdp_conv_st length] + [bk.gdp_ssm_st length];
+                } else if (bk.k_fp8 != nil) {
+                    total += 2u * (k_b + ks_b) + ((bk.ik_fp8 != nil) ? (ik_b + iks_b) : 0u);
+                }
+            }
+            if (mtp.loaded) {
+                total += (size_t)D * 4u + (size_t)mtp_hist_len * D * 4u + (size_t)mtp_hist_len * 4u;
+                if (mtp.blk.k_fp8 != nil) {
+                    const size_t mk_b = (size_t)mtp_kv_pos * HD, mks_b = (size_t)mtp_kv_pos * (HD >> 5u);
+                    const size_t mik_b = (size_t)mtp_kv_pos * dsa_D, miks_b = (size_t)mtp_kv_pos * (dsa_D >> 5u);
+                    total += 2u * (mk_b + mks_b) + ((mtp.blk.ik_fp8 != nil) ? (mik_b + miks_b) : 0u);
+                }
+            }
+            out.resize(total);
+            uint8_t* p = out.data();
+            auto wr = [&](const void* src, size_t n) { if (n > 0u) { memcpy(p, src, n); p += n; } };
+            NcPfxHdr h{};
+            h.magic = kNcPfxMagic; h.ver = 1u; h.cur_pos = cur_pos;
+            h.n_blocks_v = n_blocks; h.D_v = D; h.HD_v = HD; h.dsa_D_v = dsa_D;
+            h.mtp_loaded_v = mtp.loaded ? 1u : 0u;
+            h.mtp_hist_len_v = mtp_hist_len; h.mtp_kv_pos_v = mtp_kv_pos;
+            h.mtp_has_last_v = mtp_has_last_h ? 1u : 0u;
+            h.last_pf_tok_v = last_pf_tok; h.just_pf_v = just_pf ? 1u : 0u;
+            wr(&h, sizeof(h));
+            for (const auto& bk : blocks) {
+                if (bk.spec.mixer_kind == BeNcSublayerKind::GdpMixer) {
+                    wr(&bk.gdp_conv_ring, 4u);
+                    wr([bk.gdp_conv_st contents], [bk.gdp_conv_st length]);
+                    wr([bk.gdp_ssm_st contents], [bk.gdp_ssm_st length]);
+                } else if (bk.k_fp8 != nil) {
+                    wr([bk.k_fp8 contents], k_b); wr([bk.k_sc contents], ks_b);
+                    wr([bk.v_fp8 contents], k_b); wr([bk.v_sc contents], ks_b);
+                    if (bk.ik_fp8 != nil) { wr([bk.ik_fp8 contents], ik_b); wr([bk.ik_sc contents], iks_b); }
+                }
+            }
+            if (mtp.loaded) {
+                wr([b_mtp_last contents], (size_t)D * 4u);
+                if (mtp_hist_len > 0u) {
+                    wr([b_mtp_hist contents], (size_t)mtp_hist_len * D * 4u);
+                    wr(mtp_hist_ids.data(), (size_t)mtp_hist_len * 4u);
+                }
+                if (mtp.blk.k_fp8 != nil && mtp_kv_pos > 0u) {
+                    const size_t mk_b = (size_t)mtp_kv_pos * HD, mks_b = (size_t)mtp_kv_pos * (HD >> 5u);
+                    const size_t mik_b = (size_t)mtp_kv_pos * dsa_D, miks_b = (size_t)mtp_kv_pos * (dsa_D >> 5u);
+                    wr([mtp.blk.k_fp8 contents], mk_b); wr([mtp.blk.k_sc contents], mks_b);
+                    wr([mtp.blk.v_fp8 contents], mk_b); wr([mtp.blk.v_sc contents], mks_b);
+                    if (mtp.blk.ik_fp8 != nil) { wr([mtp.blk.ik_fp8 contents], mik_b); wr([mtp.blk.ik_sc contents], miks_b); }
+                }
+            }
+            return true;
+        };
+        auto unpack_nc_pfx = [&](const uint8_t* data, size_t len) -> bool {
+            if (!data || len < sizeof(NcPfxHdr)) return false;
+            NcPfxHdr h{};
+            memcpy(&h, data, sizeof(h));
+            if (h.magic != kNcPfxMagic || h.ver != 1u || h.n_blocks_v != n_blocks ||
+                h.D_v != D || h.HD_v != HD || h.dsa_D_v != dsa_D || h.cur_pos == 0u || h.cur_pos >= max_seq) {
+                return false;
+            }
+            const uint8_t* p = data + sizeof(h);
+            const uint8_t* end = data + len;
+            auto rd = [&](void* dst, size_t n) -> bool {
+                if ((size_t)(end - p) < n) return false;
+                if (n > 0u && dst) memcpy(dst, p, n);
+                p += n;
+                return true;
+            };
+            const size_t k_b = (size_t)h.cur_pos * HD, ks_b = (size_t)h.cur_pos * (HD >> 5u);
+            const size_t ik_b = (size_t)h.cur_pos * dsa_D, iks_b = (size_t)h.cur_pos * (dsa_D >> 5u);
+            for (auto& bk : blocks) {
+                if (bk.spec.mixer_kind == BeNcSublayerKind::GdpMixer) {
+                    if (!rd(&bk.gdp_conv_ring, 4u)) return false;
+                    bk.gdp_conv_ring %= 3u;
+                    if (!rd([bk.gdp_conv_st contents], [bk.gdp_conv_st length])) return false;
+                    if (!rd([bk.gdp_ssm_st contents], [bk.gdp_ssm_st length])) return false;
+                } else if (bk.k_fp8 != nil) {
+                    if (!rd([bk.k_fp8 contents], k_b) || !rd([bk.k_sc contents], ks_b) ||
+                        !rd([bk.v_fp8 contents], k_b) || !rd([bk.v_sc contents], ks_b)) return false;
+                    if (bk.ik_fp8 != nil) {
+                        if (!rd([bk.ik_fp8 contents], ik_b) || !rd([bk.ik_sc contents], iks_b)) return false;
+                    }
+                }
+            }
+            if (h.mtp_loaded_v) {
+                if (h.mtp_hist_len_v > max_seq || h.mtp_kv_pos_v > max_seq) return false;
+                if (mtp.loaded) {
+                    if (!rd([b_mtp_last contents], (size_t)D * 4u)) return false;
+                    if (h.mtp_hist_len_v > 0u) {
+                        if (!rd([b_mtp_hist contents], (size_t)h.mtp_hist_len_v * D * 4u)) return false;
+                        if (!rd(mtp_hist_ids.data(), (size_t)h.mtp_hist_len_v * 4u)) return false;
+                    }
+                    if (mtp.blk.k_fp8 != nil && h.mtp_kv_pos_v > 0u) {
+                        const size_t mk_b = (size_t)h.mtp_kv_pos_v * HD, mks_b = (size_t)h.mtp_kv_pos_v * (HD >> 5u);
+                        const size_t mik_b = (size_t)h.mtp_kv_pos_v * dsa_D, miks_b = (size_t)h.mtp_kv_pos_v * (dsa_D >> 5u);
+                        if (!rd([mtp.blk.k_fp8 contents], mk_b) || !rd([mtp.blk.k_sc contents], mks_b) ||
+                            !rd([mtp.blk.v_fp8 contents], mk_b) || !rd([mtp.blk.v_sc contents], mks_b)) return false;
+                        if (mtp.blk.ik_fp8 != nil && (!rd([mtp.blk.ik_fp8 contents], mik_b) || !rd([mtp.blk.ik_sc contents], miks_b))) return false;
+                    }
+                    mtp_hist_len = h.mtp_hist_len_v;
+                    mtp_kv_pos = h.mtp_kv_pos_v;
+                    mtp_has_last_h = (h.mtp_has_last_v != 0u);
+                } else {
+                    size_t skip = (size_t)D * 4u + (size_t)h.mtp_hist_len_v * ((size_t)D * 4u + 4u);
+                    if (!rd(nullptr, skip)) return false;
+                }
+            }
+            cur_pos = h.cur_pos;
+            last_pf_tok = h.last_pf_tok_v;
+            last_pf_x_off = 0u;
+            just_pf = false; /* force clean eval on next EVAL_LOGITS since b_cur was not serialized */
+            return true;
+        };
+
+        { std::lock_guard<std::mutex> lk(v2_bridge->mu); v2_bridge->context_tokens = max_seq; v2_bridge->ready = true; v2_bridge->init_rc = BE_OK; }
+        v2_bridge->cv_ready.notify_all();
         while (true) {
             std::unique_lock<std::mutex> lk(v2_bridge->mu);
             v2_bridge->cv_req.wait(lk, [&]() { return v2_bridge->req_pending; });
@@ -14139,57 +14903,154 @@ static int be_metal_run_nemochonk(
                 v2_bridge->cv_done.notify_all(); break;
             }
             auto t0 = std::chrono::steady_clock::now();
-            if (op == BE_V2_OP_RESET) {
+            int32_t rc = BE_OK;
+            uint64_t ssd_rd_b = 0ULL, ssd_wr_b = 0ULL;
+            const bool is_active_op = (op == BE_V2_OP_PREFILL || op == BE_V2_OP_DECODE || op == BE_V2_OP_EVAL_LOGITS);
+            BeScopedLatencyActivity lat_guard(is_active_op);
+            if (op == BE_V2_OP_UNLOAD) {
+                nc_ram_cache.purge_all();
+                free_nc_offload_resources();
+                offloaded_order.clear();
+                blocks.clear();
+                mtp = NcMtpLayer{};
+                emb = MetalMatrix{}; head = MetalMatrix{};
+                b_streams = nil; b_gdp_cat = nil; b_dsa_cat = nil; b_isc = nil; b_log = nil;
+                b_h_raw = nil; b_mtp_hist = nil; b_mtp_last = nil; b_mtp_h = nil; b_mtp_cat = nil;
+                kv_bytes = 0ULL; cur_pos = 0u; last_pf_tok = -1; last_pf_x_off = 0u; just_pf = false;
+                v2_bridge->unloaded.store(true, std::memory_order_release);
+            } else if (v2_bridge->unloaded.load(std::memory_order_acquire)) {
+                rc = BE_ERR_UNAVAILABLE;
+                v2_bridge->out_restored_tokens = 0u;
+                v2_bridge->out_first_token = -1;
+            } else if (op == BE_V2_OP_RESET) {
+                g_mtl_gpu_faulted.store(false, std::memory_order_release);
                 nc_reset(); cur_pos = 0u; last_pf_tok = -1; last_pf_x_off = 0u; just_pf = false;
             } else if (op == BE_V2_OP_PREFILL && v2_bridge->prompt_ids && v2_bridge->prompt_len > 0u) {
+                g_mtl_gpu_faulted.store(false, std::memory_order_release);
                 nc_reset(); cur_pos = 0u;
                 uint32_t rem = v2_bridge->prompt_len, off = 0u; int32_t tok = -1;
                 while (rem > 0u) {
-                    uint32_t ch = std::min(rem, max_m);
+                    uint32_t ch = nc_pf_chunker.next(rem);
+                    auto tc0 = std::chrono::steady_clock::now();
                     tok = nc_forward(v2_bridge->prompt_ids + off, ch, cur_pos, ch == rem);
+                    double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+                    nc_pf_chunker.observe(ch, dt_s);
+                    if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
+                        rc = BE_ERR_DISPATCH_FAILED; tok = -1; break;
+                    }
                     last_pf_x_off = (NSUInteger)(ch - 1u) * D * 4u;
                     cur_pos += ch; off += ch; rem -= ch;
                 }
                 v2_bridge->out_first_token = tok;
                 last_pf_tok = v2_bridge->prompt_ids[v2_bridge->prompt_len - 1u];
-                just_pf = true;
+                just_pf = (rc == BE_OK);
             } else if (op == BE_V2_OP_DECODE) {
                 int32_t tin = v2_bridge->last_token;
                 int32_t tok = nc_forward(&tin, 1u, cur_pos, true);
-                cur_pos += 1u; just_pf = false;
-                if (v2_bridge->out_tokens && v2_bridge->max_out_tokens > 0u) v2_bridge->out_tokens[0] = tok;
-                v2_bridge->out_first_token = tok;
-                v2_bridge->out_stats.emitted_count = 1u;
+                if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
+                    rc = BE_ERR_DISPATCH_FAILED; tok = -1;
+                } else {
+                    cur_pos += 1u; just_pf = false;
+                    if (v2_bridge->out_tokens && v2_bridge->max_out_tokens > 0u) v2_bridge->out_tokens[0] = tok;
+                    v2_bridge->out_first_token = tok;
+                    v2_bridge->out_stats.emitted_count = 1u;
+                }
             } else if (op == BE_V2_OP_EVAL_LOGITS) {
                 int32_t tin = v2_bridge->last_token;
                 if (tin >= 0) {
                     if (!(just_pf && tin == last_pf_tok)) {
                         (void)nc_forward(&tin, 1u, cur_pos, true, true);
-                        cur_pos += 1u;
+                        if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) rc = BE_ERR_DISPATCH_FAILED;
+                        else cur_pos += 1u;
                     } else if (head.kind == 2u || head.kind == 3u || head.kind == 7u || head.kind == 1u) {
                         id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
                         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                         uint32_t wk = (head.kind == 2u) ? 0u : ((head.kind == 3u) ? 1u : ((head.kind == 7u) ? 2u : 3u));
                         nc_eng.dispatch_final_lmhead_fp32(enc, b_cur, last_pf_x_off, head.w, b_log, { 1u, D, V, wk });
-                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        [enc endEncoding]; [cb commit];
+                        if (!be_mtl_wait_checked(cb, "nc_eval_logits")) rc = BE_ERR_DISPATCH_FAILED;
                     }
                 }
                 just_pf = false;
                 uint32_t cn = std::min(V, v2_bridge->vocab_cap);
-                if (cn > 0u && v2_bridge->out_logits_f32) memcpy(v2_bridge->out_logits_f32, [b_log contents], (size_t)cn * 4u);
-                v2_bridge->out_vocab_len = V;
-            } else if (op == BE_V2_OP_LOAD_PFX || op == BE_V2_OP_SAVE_PFX) {
-                v2_bridge->out_restored_tokens = 0u;
+                if (rc == BE_OK && cn > 0u && v2_bridge->out_logits_f32) memcpy(v2_bridge->out_logits_f32, [b_log contents], (size_t)cn * 4u);
+                v2_bridge->out_vocab_len = (rc == BE_OK) ? V : 0u;
+            } else if (op == BE_V2_OP_SAVE_PFX) {
+                if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
+                    rc = BE_ERR_DISPATCH_FAILED;
+                    v2_bridge->out_restored_tokens = 0u;
+                } else if (!nc_state_is_finite()) {
+                    fprintf(stderr, "METAL_PFX_GUARD: aborting NemoChonk SSD/RAM prefix save due to non-finite GDP/MTP state\n");
+                    rc = BE_ERR_NON_FINITE_STATE;
+                    v2_bridge->out_restored_tokens = 0u;
+                } else {
+                    BeHostBytes pay;
+                    if (pack_nc_pfx(pay) && !pay.empty()) {
+                        const uint64_t eff_tag = nc_eff_tag();
+                        uint64_t k_lo = 0, k_hi = 0, k_hash = 0;
+                        nc_hash_key(v2_bridge->cache_key_hex, eff_tag, k_lo, k_hi, k_hash);
+                        bool ssd_ok = false;
+                        if (nc_has_scache) {
+                            ssd_ok = (be_ssd_cache_put_tagged_flags(&nc_scache, k_hash, 0ULL, cur_pos, eff_tag, k_lo, k_hi,
+                                                                    pay.data(), pay.size(), 0u, BE_SSD_FLAG_NONE) == 0);
+                            if (ssd_ok) ssd_wr_b = pay.size();
+                        }
+                        if (nc_use_ram_cache) {
+                            std::vector<int32_t> ktoks(cur_pos, 0);
+                            nc_ram_cache.put(k_hash, eff_tag, k_lo, k_hi, ktoks.data(), cur_pos, std::move(pay));
+                        }
+                        if (!ssd_ok) ssd_wr_b = 0ULL;
+                    }
+                    v2_bridge->out_restored_tokens = cur_pos;
+                }
+            } else if (op == BE_V2_OP_LOAD_PFX) {
+                nc_reset(); cur_pos = 0u; last_pf_tok = -1; last_pf_x_off = 0u; just_pf = false;
+                bool loaded = false;
+                if (v2_bridge->prefix_bypass_cache_read.load(std::memory_order_acquire) == 0u) {
+                    const uint64_t eff_tag = nc_eff_tag();
+                    uint64_t k_lo = 0, k_hi = 0, k_hash = 0;
+                    nc_hash_key(v2_bridge->cache_key_hex, eff_tag, k_lo, k_hi, k_hash);
+                    auto it = nc_ram_cache.by_key.find(k_hash);
+                    if (it != nc_ram_cache.by_key.end()) {
+                        const auto& e = *(it->second);
+                        if (e.model_tag == eff_tag && e.tok_lo == k_lo && e.tok_hi == k_hi &&
+                            unpack_nc_pfx(e.payload.data(), e.payload.size())) {
+                            nc_ram_cache.hits++;
+                            loaded = true;
+                        }
+                    }
+                    if (!loaded && nc_has_scache && nc_scache.slots) {
+                        uint32_t si = be_ssd_find_by_key(&nc_scache, k_hash);
+                        if (si != BE_SSD_NONE) {
+                            const uint32_t ck = nc_scache.slots[si].token_count;
+                            const size_t pb = (size_t)nc_scache.slots[si].payload_bytes;
+                            if (ck > 0u && ck < max_seq && pb >= sizeof(NcPfxHdr)) {
+                                BeHostBytes buf(pb);
+                                size_t got_b = 0u; uint32_t got_t = 0u;
+                                if (be_ssd_cache_get_tagged(&nc_scache, k_hash, eff_tag, k_lo, k_hi, ck,
+                                                            buf.data(), buf.size(), &got_b, &got_t) == 0 &&
+                                    got_b == pb && got_t == ck && unpack_nc_pfx(buf.data(), got_b)) {
+                                    ssd_rd_b = got_b;
+                                    loaded = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                v2_bridge->out_restored_tokens = loaded ? cur_pos : 0u;
             }
             double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-            v2_bridge->out_stats.status_code = BE_OK;
+            v2_bridge->out_stats.status_code = rc;
             v2_bridge->out_stats.ttft_or_step_us = us;
             v2_bridge->out_stats.phys_footprint_bytes = be_metal_phys_footprint_u64();
             v2_bridge->out_stats.kv_bytes_resident = kv_bytes;
+            v2_bridge->out_stats.ssd_read_bytes = ssd_rd_b;
+            v2_bridge->out_stats.ssd_write_bytes = ssd_wr_b;
             v2_bridge->out_stats.total_tokens_in_ctx = cur_pos;
-            { std::lock_guard<std::mutex> dlk(v2_bridge->mu); v2_bridge->op = BE_V2_OP_NONE; v2_bridge->resp_ready = true; v2_bridge->resp_rc = BE_OK; }
+            { std::lock_guard<std::mutex> dlk(v2_bridge->mu); v2_bridge->op = BE_V2_OP_NONE; v2_bridge->resp_ready = true; v2_bridge->resp_rc = rc; }
             v2_bridge->cv_done.notify_all();
         }
+        if (nc_has_scache) be_ssd_cache_free(&nc_scache);
         return 0;
     }
 
@@ -14213,8 +15074,12 @@ static int be_metal_run_nemochonk(
     cur_prof = opts.profile_ms ? &prof_pf : nullptr;
     uint32_t pos = 0u, rem = (uint32_t)prompt.size(), off = 0u; int32_t cur_tok = -1;
     while (rem > 0u) {
-        uint32_t ch = std::min(rem, max_m);
+        uint32_t ch = nc_pf_chunker.next(rem);
+        auto tc0 = std::chrono::steady_clock::now();
         cur_tok = nc_forward(prompt.data() + off, ch, pos, ch == rem);
+        double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+        nc_pf_chunker.observe(ch, dt_s);
+        if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) return 1;
         pos += ch; off += ch; rem -= ch;
     }
     double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
@@ -14261,7 +15126,8 @@ static int be_metal_run_nemochonk(
                     nc_mtp_encode_step(denc, b_mtp_tok, 0, b_mtp_hist, (NSUInteger)mtp_kv_pos * D * 4u, ch, mtp_kv_pos, b_mtp_h, false, nil, 0);
                     mtp_kv_pos += ch;
                     if (mtp_kv_pos + 1u < pos) {
-                        [denc endEncoding]; [dcb commit]; [dcb waitUntilCompleted];
+                        [denc endEncoding]; [dcb commit];
+                        if (!be_mtl_wait_checked(dcb, "nc_mtp_sync")) return 1;
                         dcb = [queue commandBufferWithUnretainedReferences];
                         denc = [dcb computeCommandEncoder];
                     }
@@ -14281,7 +15147,8 @@ static int be_metal_run_nemochonk(
                 nc_mtp_encode_step(denc, in_id_b, 0, in_h_b, 0, 1u, base_mtp_pos + d, b_mtp_h, true, b_draft_out[d], 0);
                 ++kd;
             }
-            [denc endEncoding]; [dcb commit]; [dcb waitUntilCompleted];
+            [denc endEncoding]; [dcb commit];
+            if (!be_mtl_wait_checked(dcb, "nc_mtp_draft")) return 1;
             double draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tm0).count();
             if (cur_prof) cur_prof->comp[NCP_MTP_DRAFT] += draft_ms;
 
@@ -14404,19 +15271,11 @@ static int be_metal_run_nemochonk(
 
 static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_bridge) {
     g_mtl_refused = false;
+    be_metal_install_process_guards();
     @autoreleasepool {
-        struct BeLatencyGuard {
-            id<NSObject> tok = nil;
-            BeLatencyGuard() {
-                tok = [[NSProcessInfo processInfo]
-                    beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
-                                      reason:@"BloodEngine Metal Inference"];
-            }
-            ~BeLatencyGuard() {
-                if (tok) [[NSProcessInfo processInfo] endActivity:tok];
-            }
-        } latency_guard;
-        (void)latency_guard;
+        /* Gap #5: Hold NSActivityLatencyCritical for CLI runs only; V2 serve mode scopes it per active op! */
+        BeScopedLatencyActivity cli_latency_guard(v2_bridge == nullptr);
+        (void)cli_latency_guard;
         std::string model_dir, ids_str = "166100,954,7963,323,11698,373", ssd_cache_dir, engram_bench_path, image_path, audio_path;
         std::string run_mode = "generate";
         int32_t yes_tok_id = 9693, no_tok_id = 2152;
@@ -14432,7 +15291,9 @@ static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_br
         uint32_t expert_offload_pct = getenv("BE_EXPERT_OFFLOAD_PCT") ? (uint32_t)std::max(0, std::min(100, atoi(getenv("BE_EXPERT_OFFLOAD_PCT")))) : 0u;
         bool metal_aot_on = !be_metal_force_jit();
         bool direct_io = true, spec_parity = false, replay_on = false, multiturn_parity = false, batch_parity = false;
-        uint32_t gen_n = 16, max_seq = 1024, ssd_cache_mb = 512, ram_cache_mb = 2048, prompt_len_arg = 0, prefill_chunk_arg = 0;
+        /* P0-11: default ssd_cache_mb = 0 -> smart statvfs budget min(25% free, 64 GiB) clamped >= 4 GiB! */
+        uint32_t gen_n = 16, max_seq = 1024, ssd_cache_mb = 0, ram_cache_mb = 2048, prompt_len_arg = 0, prefill_chunk_arg = 0;
+        bool ram_cache_mb_explicit = false;
         bool max_seq_auto = false;
         uint32_t multiturn_n = 1, tool_tokens_n = 137, turn_gen_n = 0;
         uint32_t draft_k_arg = 0, max_batch = 1, tp_world = 1, dcp_world = 1, local_rank = 0, port_arg = 29520;
@@ -14540,7 +15401,7 @@ static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_br
             else if (a == "--expert-lookahead") expert_lookahead = parse_bool_str(nxt(), true);
             else if (a == "--metal-aot") metal_aot_on = parse_bool_str(nxt(), true);
             else if (a == "--prefix-cache") prefix_cache_mode = nxt();
-            else if (a == "--ram-cache-mb" || a == "--ram-cache") ram_cache_mb = (uint32_t)std::max(1, atoi(nxt()));
+            else if (a == "--ram-cache-mb" || a == "--ram-cache") { ram_cache_mb = (uint32_t)std::max(0, atoi(nxt())); ram_cache_mb_explicit = true; }
             else if (a == "--prefix-cache-dir" || a == "--ssd-cache-dir") ssd_cache_dir = nxt();
             else if (a == "--prefix-cache-gb") {
                 const char* v = nxt();
@@ -14614,6 +15475,12 @@ static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_br
             return 2;
         }
         if (prefix_cache_mode == "off") ssd_cache_dir.clear();
+        if (prefix_cache_mode == "ssd" || prefix_cache_mode == "off") ram_cache_mb = 0u;
+        /* Gap #1: On <= 24 GiB Macs, cap default in-RAM prefix cache at <= 256 MiB (0 when pure SSD). */
+        const uint64_t early_host_ram = be_host_physical_ram_bytes();
+        if (!ram_cache_mb_explicit && early_host_ram > 0ULL && early_host_ram <= (24ULL << 30)) {
+            ram_cache_mb = std::min<uint32_t>(ram_cache_mb, 256u);
+        }
         if (expert_offload == "ssd" && expert_offload_pct == 0u) expert_offload_pct = 50u;
         if (expert_offload == "off") expert_offload_pct = 0u;
         if (be_metal_force_jit()) metal_aot_on = false;
@@ -14659,6 +15526,11 @@ static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_br
 
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) { fprintf(stderr, "No Metal device\n"); return 1; }
+        /* P0-M03: Declare RAM prefix cache & install OOM purge hook BEFORE model weight/KV/scratch allocations! */
+        BeMetalRamPrefixCache ram_cache;
+        g_mtl_cache_purge_hook = [&]() { ram_cache.purge_all(); };
+        struct PurgeHookReset { ~PurgeHookReset() { g_mtl_cache_purge_hook = nullptr; } } purge_hook_reset;
+        (void)purge_hook_reset;
         id<MTLCommandQueue> queue = [dev newCommandQueueWithMaxCommandBufferCount:512];
         if (!queue) queue = [dev newCommandQueue];
         NSError* err = nil;
@@ -16518,7 +17390,8 @@ kernel void be_m5_nax_bf16_coop(
                                 [e0 setBuffer:bcsg offset:(NSUInteger)m*4 atIndex:9]; [e0 setBytes:&odp length:sizeof(odp) atIndex:10];
                                 [e0 dispatchThreadgroups:MTLSizeMake((cH+7u)/8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                             }
-                            [e0 endEncoding]; [cb0 commit]; [cb0 waitUntilCompleted];
+                            [e0 endEncoding]; [cb0 commit];
+                    if (!be_mtl_wait_checked(cb0, "ds41_dspark_mk_l2")) return 1;
                         }
                         /* Candidate: expert-major multi-chunk gu_chunk + dn_chunk + combine_f32 */
                         for (const auto& ch : plan.chunks) {
@@ -16887,10 +17760,13 @@ kernel void be_m5_nax_bf16_coop(
                 std::unordered_map<std::string, std::string> all_kv = gstr;
                 for (const auto& kv : gu64) all_kv[kv.first] = std::to_string(kv.second);
                 for (const auto& kv : gf64) all_kv[kv.first] = std::to_string(kv.second);
+                const std::string nc_ssd_dir = (prefix_cache_mode == "ram" || prefix_cache_mode == "off") ? std::string() : ssd_cache_dir;
+                const uint32_t nc_ram_mb = (prefix_cache_mode == "ssd" || prefix_cache_mode == "off") ? 0u : ram_cache_mb;
                 BeFrontierRunOpts fopts{
                     model_dir, ids_str, engram_mode, engram_dir, spec_mode, draft_dir,
                     engram_ram_gb, gen_n, max_seq, prompt_len_arg, prefill_chunk_arg,
-                    engram_vram, spec_on, spec_parity, profile_ms, metal_aot_on, t_load0
+                    engram_vram, spec_on, spec_parity, profile_ms, metal_aot_on, t_load0,
+                    nc_ssd_dir, ssd_cache_mb, nc_ram_mb, direct_io, expert_offload, expert_offload_pct
                 };
                 return be_metal_run_nemochonk(dev, queue, lib, &aot_cache, &nax_eng, ts, true, "", &all_kv, fopts, v2_bridge);
             }
@@ -16901,7 +17777,7 @@ kernel void be_m5_nax_bf16_coop(
                     model_dir, ids_str, engram_mode, engram_dir, spec_mode, draft_dir,
                     engram_ram_gb, gen_n, max_seq, prompt_len_arg, prefill_chunk_arg,
                     engram_vram, spec_on, spec_parity, profile_ms, metal_aot_on, t_load0,
-                    ds_ssd_dir, ssd_cache_mb, ds_ram_mb, direct_io
+                    ds_ssd_dir, ssd_cache_mb, ds_ram_mb, direct_io, expert_offload, expert_offload_pct
                 };
                 return be_metal_run_deepseek_v41(dev, queue, lib, &aot_cache, &nax_eng, ts, nullptr, nullptr, fopts, v2_bridge);
             }
@@ -17112,7 +17988,17 @@ kernel void be_m5_nax_bf16_coop(
             }
             if ((max_seq_auto || (v2_bridge != nullptr && max_batch > 1u)) && L > 0u && KVH > 0u && HD > 0u) {
                 const uint64_t ws_lim_kv = (uint64_t)[dev recommendedMaxWorkingSetSize];
-                const uint64_t kv_budget = (uint64_t)((double)ws_lim_kv * 0.20);
+                uint64_t kv_budget = (uint64_t)((double)ws_lim_kv * 0.20);
+                /* Gap #1: On <= 24 GiB Macs, bound KV budget against remaining RAM AFTER model weights! */
+                if (early_host_ram > 0ULL && early_host_ram <= (24ULL << 30)) {
+                    uint64_t est_gguf_wt = 0ULL;
+                    for (const auto& kv : ts) est_gguf_wt += kv.second.len;
+                    const uint64_t res_uma = be_uma_headroom_reserve_bytes(early_host_ram);
+                    const uint64_t usable_uma = (early_host_ram > res_uma) ? (early_host_ram - res_uma) : 0ULL;
+                    const uint64_t rem_ram = (usable_uma > est_gguf_wt) ? (usable_uma - est_gguf_wt) : (256ULL << 20);
+                    const uint64_t cap_kv = std::max<uint64_t>(128ULL << 20, (uint64_t)((double)rem_ram * 0.60));
+                    kv_budget = std::min(kv_budget, cap_kv);
+                }
                 const size_t per_tok_kv = (mla_kv_lora > 0u)
                     ? ((size_t)L * (size_t)(mla_kv_lora + mla_pe_dim) * 2u)
                     : ((size_t)L * 2u * KVH * (kv_d_bph(HD) + kv_s_bph(HD)));
@@ -17904,11 +18790,12 @@ kernel void be_m5_nax_bf16_coop(
             gdn_z_sig = (is_qwen4 || cfg->string("output_gate_type", "") == "sigmoid") ? 1u : 0u;
             std::string hact = cfg->string("hidden_act", cfg->string("hidden_activation", ""));
             bool is_gelu_act = (hact == "gelu" || hact == "gelu_pytorch_tanh" || hact == "gelu_new" || hact == "gelu_approx");
+            const bool has_exp_sw_list = (exp_sw_lim_arr && exp_sw_lim_arr->kind == JVal::Arr && !exp_sw_lim_arr->arr.empty());
             mlp_act = is_gpt_oss ? 5u
                     : ((is_ergo || hact == "relu2") ? 6u
                     : ((is_gemma || is_gemma4 || is_gelu_act) ? 1u
                     : ((ffn_clamp_thr >= 19.5) ? 4u
-                    : (is_ling33 ? 3u
+                    : ((is_ling33 && !has_exp_sw_list) ? ((cfg_swiglu_limit > 0.0f && fabsf(cfg_swiglu_limit - 4.0f) < 0.01f) ? 7u : 3u)
                     : ((cfg_swiglu_limit > 0.0f && (is_hy41 || is_ds41)) ? 2u : 0u)))));
 
             /* Parse FP8 block dimensions from quantization_config.weight_block_size ([bn, bk]). */
@@ -17929,8 +18816,12 @@ kernel void be_m5_nax_bf16_coop(
                 }
             }
 
-            /* Index safetensors shards */
+            /* Index safetensors shards (P0-M16: NULL-check opendir/fopen & cap header <= 256 MiB!) */
             DIR* dp = opendir(model_dir.c_str());
+            if (!dp) {
+                fprintf(stderr, "METAL_LOAD_ERR: cannot open model directory '%s' (%s)\n", model_dir.c_str(), strerror(errno));
+                return 1;
+            }
             std::vector<std::string> shards;
             while (struct dirent* e = readdir(dp)) {
                 std::string n = e->d_name;
@@ -17938,17 +18829,39 @@ kernel void be_m5_nax_bf16_coop(
             }
             closedir(dp);
             std::sort(shards.begin(), shards.end());
+            static constexpr uint64_t kMaxSafetensorsHdrBytes = 256ULL << 20;
             for (const auto& sp : shards) {
-                FILE* f = fopen(sp.c_str(), "rb"); uint64_t hl = 0; fread(&hl, 8, 1, f);
-                std::string ht(hl, '\0'); fread(ht.data(), 1, hl, f); fclose(f);
-                JVal hv; JParser hp{ ht.data(), ht.size(), 0 }; hp.pval(hv);
+                FILE* f = fopen(sp.c_str(), "rb");
+                if (!f) {
+                    fprintf(stderr, "METAL_LOAD_ERR: cannot open shard '%s' (%s)\n", sp.c_str(), strerror(errno));
+                    return 1;
+                }
+                uint64_t hl = 0;
+                if (fread(&hl, 8, 1, f) != 1 || hl == 0ULL || hl > kMaxSafetensorsHdrBytes) {
+                    fprintf(stderr, "METAL_LOAD_ERR: invalid safetensors header length %llu in '%s'\n",
+                            (unsigned long long)hl, sp.c_str());
+                    fclose(f);
+                    return 1;
+                }
+                std::string ht((size_t)hl, '\0');
+                if (fread(ht.data(), 1, (size_t)hl, f) != (size_t)hl) {
+                    fprintf(stderr, "METAL_LOAD_ERR: truncated safetensors header in '%s'\n", sp.c_str());
+                    fclose(f);
+                    return 1;
+                }
+                fclose(f);
+                JVal hv; JParser hp{ ht.data(), ht.size(), 0 };
+                if (!hp.pval(hv) || hv.kind != JVal::Obj) {
+                    fprintf(stderr, "METAL_LOAD_ERR: malformed JSON header in '%s'\n", sp.c_str());
+                    return 1;
+                }
                 for (const auto& kv : hv.obj) {
                     if (kv.first == "__metadata__" || kv.second.kind != JVal::Obj) continue;
                     TensorInfo ti; ti.file = sp; ti.dtype = kv.second.string("dtype");
                     if (auto sh = kv.second.get("shape")) for (auto& x : sh->arr) ti.shape.push_back((uint64_t)llround(x.num));
                     if (auto of = kv.second.get("data_offsets")) {
                         uint64_t s0 = (uint64_t)llround(of->arr[0].num), s1 = (uint64_t)llround(of->arr[1].num);
-                        ti.off = 8 + hl + s0; ti.len = s1 - s0;
+                        ti.off = 8 + hl + s0; ti.len = (s1 >= s0) ? (s1 - s0) : 0ULL;
                     }
                     ts[kv.first] = std::move(ti);
                 }
@@ -17961,17 +18874,20 @@ kernel void be_m5_nax_bf16_coop(
                     model_dir, ids_str, engram_mode, engram_dir, spec_mode, draft_dir,
                     engram_ram_gb, gen_n, max_seq, prompt_len_arg, prefill_chunk_arg,
                     engram_vram, spec_on, spec_parity, profile_ms, metal_aot_on, t_load0,
-                    ds_ssd_dir, ssd_cache_mb, ds_ram_mb, direct_io
+                    ds_ssd_dir, ssd_cache_mb, ds_ram_mb, direct_io, expert_offload, expert_offload_pct
                 };
                 return be_metal_run_deepseek_v41(dev, queue, lib, &aot_cache, &nax_eng, ts, cfg, &rcfg, fopts, v2_bridge);
             }
             if (mt == "nemochonk" || mt == "mistral5" ||
                 rcfg.string("model_type", "") == "nemochonk" || rcfg.string("model_type", "") == "mistral5" ||
                 (rcfg.get("gdp") != nullptr && rcfg.get("hybrid_layer_pattern") != nullptr)) {
+                const std::string nc_ssd_dir = (prefix_cache_mode == "ram" || prefix_cache_mode == "off") ? std::string() : ssd_cache_dir;
+                const uint32_t nc_ram_mb = (prefix_cache_mode == "ssd" || prefix_cache_mode == "off") ? 0u : ram_cache_mb;
                 BeFrontierRunOpts fopts{
                     model_dir, ids_str, engram_mode, engram_dir, spec_mode, draft_dir,
                     engram_ram_gb, gen_n, max_seq, prompt_len_arg, prefill_chunk_arg,
-                    engram_vram, spec_on, spec_parity, profile_ms, metal_aot_on, t_load0
+                    engram_vram, spec_on, spec_parity, profile_ms, metal_aot_on, t_load0,
+                    nc_ssd_dir, ssd_cache_mb, nc_ram_mb, direct_io, expert_offload, expert_offload_pct
                 };
                 return be_metal_run_nemochonk(dev, queue, lib, &aot_cache, &nax_eng, ts, false, ctxt, nullptr, fopts, v2_bridge);
             }
@@ -17985,31 +18901,30 @@ kernel void be_m5_nax_bf16_coop(
             std::string hpref = mtl_has_any(ts, "language_model.lm_head") ? "language_model."
                               : (mtl_has_any(ts, "llm.lm_head") ? "llm."
                               : (mtl_has_any(ts, "lm_head") ? "" : mpref));
+            /* Gap #1 + Gap #3: Always compute total & SSD-resident PLE/Engram bytes BEFORE UMA offload & KV sizing! */
             uint64_t est_tot_all = 0ULL, est_ple_all = 0ULL;
-            if (hc_count > 0u || is_hy41 || num_experts > 0u) {
-                for (const auto& kv : ts) {
-                    est_tot_all += kv.second.len;
-                    const std::string& kn = kv.first;
-                    if (be_ple_match_shard_key(kn.c_str(), nullptr) ||
-                        kn.find(".ple.ngram_embedding.") != std::string::npos ||
-                        kn.find(".engram_layer.multi_head_embedding.") != std::string::npos ||
-                        (kn.find(".ple.") != std::string::npos && (kn.find(".shards.") != std::string::npos || kn.find(".shard_") != std::string::npos))) {
-                        est_ple_all += kv.second.len;
-                    }
+            for (const auto& kv : ts) {
+                est_tot_all += kv.second.len;
+                const std::string& kn = kv.first;
+                if (be_ple_match_shard_key(kn.c_str(), nullptr) ||
+                    kn.find(".ple.ngram_embedding.") != std::string::npos ||
+                    kn.find(".engram_layer.multi_head_embedding.") != std::string::npos ||
+                    (kn.find(".ple.") != std::string::npos && (kn.find(".shards.") != std::string::npos || kn.find(".shard_") != std::string::npos))) {
+                    est_ple_all += kv.second.len;
                 }
             }
-            if (ple_mode == "auto" && engram_ram_gb <= 0.0 && (hc_count > 0u || is_hy41)) {
+            if (ple_mode == "auto" && engram_ram_gb <= 0.0 && (hc_count > 0u || is_hy41 || est_ple_all > 0ULL)) {
                 uint64_t ws_lim = (uint64_t)((double)[dev recommendedMaxWorkingSetSize] * 0.80);
-                if (est_ple_all > 0u) {
-                    engram_vram = (est_tot_all <= ws_lim);
-                } else if (est_tot_all > 0u) {
-                    engram_vram = (est_tot_all <= ws_lim);
-                }
+                if (est_tot_all > 0u) engram_vram = (est_tot_all <= ws_lim);
             }
             /* Auto-plan Universal SSD MoE Offload when --expert-offload ssd (or auto exceeding UMA/IOGPU working set!) */
             if (expert_offload == "auto" && expert_offload_pct == 0u && num_experts > 0u) {
                 uint64_t bun_b = be_sum_bundle_safetensors_bytes(model_dir.c_str());
-                if (!engram_vram && est_ple_all > 0ULL && bun_b > est_ple_all) bun_b -= est_ple_all;
+                if (bun_b == 0ULL) bun_b = est_tot_all;
+                /* Gap #3: Subtract SSD-resident PLE/Engram bytes BEFORE comparing against UMA budget! */
+                if (!engram_vram && est_ple_all > 0ULL) {
+                    bun_b = (bun_b > est_ple_all) ? (bun_b - est_ple_all) : 0ULL;
+                }
                 uint64_t tot_uma = be_platform_total_ram_bytes();
                 uint64_t ws_lim_auto = (uint64_t)[dev recommendedMaxWorkingSetSize];
                 uint64_t reserve = be_uma_headroom_reserve_bytes(tot_uma);
@@ -18028,7 +18943,19 @@ kernel void be_m5_nax_bf16_coop(
             }
             if ((max_seq_auto || (v2_bridge != nullptr && max_batch > 1u)) && L > 0u && KVH > 0u && HD > 0u) {
                 const uint64_t ws_lim_kv = (uint64_t)[dev recommendedMaxWorkingSetSize];
-                const uint64_t kv_budget = (uint64_t)((double)ws_lim_kv * 0.20);
+                uint64_t kv_budget = (uint64_t)((double)ws_lim_kv * 0.20);
+                /* Gap #1: On <= 24 GiB Macs, bound KV budget against remaining RAM AFTER resident weight bytes! */
+                if (early_host_ram > 0ULL && early_host_ram <= (24ULL << 30)) {
+                    uint64_t est_res_wt = (!engram_vram && est_tot_all > est_ple_all) ? (est_tot_all - est_ple_all) : est_tot_all;
+                    if (use_expert_offload && expert_offload_pct > 0u) {
+                        est_res_wt = (uint64_t)((double)est_res_wt * (1.0 - 0.65 * ((double)expert_offload_pct / 100.0)));
+                    }
+                    const uint64_t res_uma = be_uma_headroom_reserve_bytes(early_host_ram);
+                    const uint64_t usable_uma = (early_host_ram > res_uma) ? (early_host_ram - res_uma) : 0ULL;
+                    const uint64_t rem_ram = (usable_uma > est_res_wt) ? (usable_uma - est_res_wt) : (256ULL << 20);
+                    const uint64_t cap_kv = std::max<uint64_t>(128ULL << 20, (uint64_t)((double)rem_ram * 0.60));
+                    kv_budget = std::min(kv_budget, cap_kv);
+                }
                 const size_t per_tok_kv = (mla_kv_lora > 0u)
                     ? ((size_t)L * (size_t)(mla_kv_lora + mla_pe_dim) * 2u)
                     : ((size_t)L * 2u * KVH * (kv_d_bph(HD) + kv_s_bph(HD)));
@@ -18173,10 +19100,22 @@ kernel void be_m5_nax_bf16_coop(
                 ly.qh_ly = QH;
                 ly.mlp_act_ly = mlp_act;
                 if (!is_mtp_ly && exp_sw_lim_arr && exp_sw_lim_arr->kind == JVal::Arr && li < exp_sw_lim_arr->arr.size()) {
-                    if (exp_sw_lim_arr->arr[li].num > 0.0) ly.mlp_act_ly = 3u;
+                    ly.has_exp_swiglu_list = true;
+                    if (exp_sw_lim_arr->arr[li].kind == JVal::Num && exp_sw_lim_arr->arr[li].num > 0.0) {
+                        ly.expert_swiglu_limit = (float)exp_sw_lim_arr->arr[li].num;
+                        ly.mlp_act_ly = (fabsf(ly.expert_swiglu_limit - 4.0f) < 0.01f) ? 7u : 3u;
+                    } else {
+                        ly.expert_swiglu_limit = 0.0f;
+                        ly.mlp_act_ly = 0u;
+                    }
                 }
                 if (!is_mtp_ly && sh_sw_lim_arr && sh_sw_lim_arr->kind == JVal::Arr && li < sh_sw_lim_arr->arr.size()) {
-                    if (sh_sw_lim_arr->arr[li].num > 0.0) ly.share_swiglu_limit = (float)sh_sw_lim_arr->arr[li].num;
+                    ly.has_sh_swiglu_list = true;
+                    if (sh_sw_lim_arr->arr[li].kind == JVal::Num && sh_sw_lim_arr->arr[li].num > 0.0) {
+                        ly.share_swiglu_limit = (float)sh_sw_lim_arr->arr[li].num;
+                    } else {
+                        ly.share_swiglu_limit = 0.0f;
+                    }
                 }
                 if (is_hy41 && !is_mtp_ly && swa_pat_arr && swa_pat_arr->kind == JVal::Arr && li < swa_pat_arr->arr.size()) {
                     bool is_swa_ly = (swa_pat_arr->arr[li].num > 0.5);
@@ -20639,6 +21578,53 @@ kernel void be_m5_nax_bf16_coop(
                     auto it = ts.find(nm);
                     if (it == ts.end()) return;
                     const TensorInfo& t = it->second;
+                    /* P0-M11: Dequantize affine U32 (+ .scales/.biases) into FP32 so quantized pos_embed is never zeroed! */
+                    if (t.dtype == "U32" && t.shape.size() == 2 && nm.size() > 7u && nm.substr(nm.size() - 7u) == ".weight") {
+                        std::string base = nm.substr(0, nm.size() - 7u);
+                        auto sit = ts.find(base + ".scales");
+                        auto bit = ts.find(base + ".biases");
+                        if (sit != ts.end() && bit != ts.end() && sit->second.shape.size() == 2) {
+                            uint32_t rN = (uint32_t)t.shape[0], wpr = (uint32_t)t.shape[1], gpr = (uint32_t)sit->second.shape[1];
+                            uint32_t bits = 4u, gs = 64u;
+                            if (gpr > 0u) {
+                                for (uint32_t cg : { 64u, 32u, 128u }) {
+                                    uint32_t rK = gpr * cg;
+                                    if (rK > 0u && ((wpr * 32u) % rK) == 0u) {
+                                        uint32_t cb = (wpr * 32u) / rK;
+                                        if (cb >= 2u && cb <= 8u) { bits = cb; gs = cg; break; }
+                                    }
+                                }
+                            }
+                            uint32_t rK = gpr * gs;
+                            if (rN > 0u && rK > 0u && wpr > 0u) {
+                                std::vector<uint8_t> wraw(t.len);
+                                const TensorInfo& st = sit->second;
+                                const TensorInfo& bt = bit->second;
+                                std::vector<uint8_t> sraw(st.len), braw(bt.len);
+                                if (g_mtl_fds.read_at(t.file, t.off, wraw.data(), t.len) &&
+                                    g_mtl_fds.read_at(st.file, st.off, sraw.data(), st.len) &&
+                                    g_mtl_fds.read_at(bt.file, bt.off, braw.data(), bt.len)) {
+                                    out.resize((size_t)rN * rK);
+                                    const uint32_t* wp = (const uint32_t*)wraw.data();
+                                    const uint32_t mask = (1u << bits) - 1u;
+                                    for (uint32_t r = 0u; r < rN; ++r) {
+                                        const uint32_t* rw = wp + (size_t)r * wpr;
+                                        for (uint32_t c = 0u; c < rK; ++c) {
+                                            uint32_t bo = c * bits, wi = bo >> 5u, sh = bo & 31u;
+                                            uint32_t q = (rw[wi] >> sh) & mask;
+                                            if (sh + bits > 32u && wi + 1u < wpr) q |= (rw[wi + 1u] << (32u - sh)) & mask;
+                                            uint32_t g = c / gs;
+                                            size_t gi = (size_t)r * gpr + g;
+                                            float scv = mtl_elem_to_f32(sraw.data(), st.dtype, gi);
+                                            float biv = mtl_elem_to_f32(braw.data(), bt.dtype, gi);
+                                            out[(size_t)r * rK + c] = (float)q * scv + biv;
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     uint64_t ne = 1; for (auto d : t.shape) ne *= d;
                     std::vector<uint8_t> raw(t.len);
                     if (!g_mtl_fds.read_at(t.file, t.off, raw.data(), t.len)) return;
@@ -20706,8 +21692,10 @@ kernel void be_m5_nax_bf16_coop(
                 auto v_load_f32 = [&](const std::string& nm) -> id<MTLBuffer> {
                     return load_vec_f32_mtl(dev, ts, nm, tot_bytes);
                 };
+                float v_ln_eps = vcfg ? (float)vcfg->f64("layer_norm_eps", 0.0) : 0.0f;
+                if (v_ln_eps <= 0.0f && is_gemma4) v_ln_eps = 1e-5f;
                 if (vit.load_qwen35_vit(dev, ts, vd, vh, vi, vnh, vps, vtp, vms, voh, vnp, vitok,
-                                        v_load_bf16, v_load_f32, v_read_f32, tot_bytes)) {
+                                        v_load_bf16, v_load_f32, v_read_f32, tot_bytes, v_ln_eps)) {
                     printf("METAL_VIT_LOADED depth=%u hidden=%u inter=%u heads=%u ps=%u merge=%u out_h=%u img_tok=%d\n",
                            vit.depth, vit.hidden, vit.inter, vit.num_heads, vit.patch_size, vit.merge_size, vit.out_hidden, vit.image_token_id);
                 }
@@ -21150,8 +22138,8 @@ kernel void be_m5_qmm_nax_64x64(
 {
     uint n0 = tgid.x * 64u, m0 = tgid.y * 64u;
     if (m0 >= p.M || n0 >= p.N) return;
-    threadgroup half Ws[64][64];
-    threadgroup half Xs[64][64];
+    alignas(16) threadgroup half Ws[64][64];
+    alignas(16) threadgroup half Xs[64][64];
 
     uint gpr = (p.kind == 4u) ? (p.K >> p.gs_shift) : ((p.kind == 22u) ? (p.K >> 5u) : ((p.kind == 11u && p.gs > 0u) ? ((p.K + p.gs - 1u) / p.gs) : 1u));
     const uint wr_row = tid >> 1u, wr_kc = (tid & 1u) << 5u;
@@ -21301,19 +22289,23 @@ kernel void be_m5_qmm_nax_64x64(
         id<MTLBuffer> b_m2_C    = [dev newBufferWithLength:(max_m2_ngds > 0u ? ((size_t)max_m * max_m2_ngds * 4u) : 64u) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_m2_dt   = [dev newBufferWithLength:(max_m2_nh > 0u ? ((size_t)max_m * max_m2_nh * 4u) : 64u) options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_m2_out  = [dev newBufferWithLength:(max_m2_din > 0u ? ((size_t)max_m * max_m2_din * 4u) : 64u) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_x    = [dev newBufferWithLength:(size_t)max_m * H * 4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_x_seed = has_any_valres ? [dev newBufferWithLength:(size_t)max_m * H * 4 options:MTLResourceStorageModeShared] : nil;
-        id<MTLBuffer> b_norm = [dev newBufferWithLength:(size_t)max_m * H * 4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_q    = [dev newBufferWithLength:(size_t)max_m * max_q * 4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_k    = [dev newBufferWithLength:(size_t)max_m * max_kv * 4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_v    = [dev newBufferWithLength:(size_t)max_m * max_kv * 4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_ag   = [dev newBufferWithLength:(size_t)max_m * max_ag * 4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_attn = [dev newBufferWithLength:(size_t)max_m * max_q * 4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_o    = [dev newBufferWithLength:(size_t)max_m * H * 4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_gate = [dev newBufferWithLength:(size_t)max_m * eff_I * 4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_up   = [dev newBufferWithLength:(size_t)max_m * eff_I * 4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_act  = [dev newBufferWithLength:(size_t)max_m * eff_I * 4 options:MTLResourceStorageModeShared];
-        id<MTLBuffer> b_down = [dev newBufferWithLength:(size_t)max_m * H * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_x    = mtl_new_buffer_checked(dev, (size_t)max_m * H * 4, MTLResourceStorageModeShared, "b_x");
+        id<MTLBuffer> b_x_seed = has_any_valres ? mtl_new_buffer_checked(dev, (size_t)max_m * H * 4, MTLResourceStorageModeShared, "b_x_seed") : nil;
+        id<MTLBuffer> b_norm = mtl_new_buffer_checked(dev, (size_t)max_m * H * 4, MTLResourceStorageModeShared, "b_norm");
+        id<MTLBuffer> b_q    = mtl_new_buffer_checked(dev, (size_t)max_m * max_q * 4, MTLResourceStorageModeShared, "b_q");
+        id<MTLBuffer> b_k    = mtl_new_buffer_checked(dev, (size_t)max_m * max_kv * 4, MTLResourceStorageModeShared, "b_k");
+        id<MTLBuffer> b_v    = mtl_new_buffer_checked(dev, (size_t)max_m * max_kv * 4, MTLResourceStorageModeShared, "b_v");
+        id<MTLBuffer> b_ag   = mtl_new_buffer_checked(dev, (size_t)max_m * max_ag * 4, MTLResourceStorageModeShared, "b_ag");
+        id<MTLBuffer> b_attn = mtl_new_buffer_checked(dev, (size_t)max_m * max_q * 4, MTLResourceStorageModeShared, "b_attn");
+        id<MTLBuffer> b_o    = mtl_new_buffer_checked(dev, (size_t)max_m * H * 4, MTLResourceStorageModeShared, "b_o");
+        id<MTLBuffer> b_gate = mtl_new_buffer_checked(dev, (size_t)max_m * eff_I * 4, MTLResourceStorageModeShared, "b_gate");
+        id<MTLBuffer> b_up   = mtl_new_buffer_checked(dev, (size_t)max_m * eff_I * 4, MTLResourceStorageModeShared, "b_up");
+        id<MTLBuffer> b_act  = mtl_new_buffer_checked(dev, (size_t)max_m * eff_I * 4, MTLResourceStorageModeShared, "b_act");
+        id<MTLBuffer> b_down = mtl_new_buffer_checked(dev, (size_t)max_m * H * 4, MTLResourceStorageModeShared, "b_down");
+        if (!b_x || !b_norm || !b_q || !b_k || !b_v || !b_ag || !b_attn || !b_o || !b_gate || !b_up || !b_act || !b_down) {
+            fprintf(stderr, "METAL_OOM: core activation scratch allocation failed (max_m=%u)\n", max_m);
+            return 1;
+        }
         bool has_any_had = false, has_any_jt = false, has_i8_dense = false;
         auto scan_mat_flags = [&](const MetalMatrix& m) {
             if (m.kind == 20u || m.kind == 21u || m.kind == 23u || m.had_block > 0u) has_any_had = true;
@@ -23221,29 +24213,34 @@ kernel void be_m5_qmm_nax_64x64(
                 [enc setBytes:&fp length:sizeof(fp) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake((w.N + 7u) / 8u, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             } else if (w.kind == 25u && ff_ctx.p_t26_gemv_m3 != nil) {
-                uint32_t pm = BE_FF_T26_MODE_T5B;
-                uint32_t bpg = w.wpr ? w.wpr : be_ff_ternary26_bytes_per_group(w.gs, pm);
-                struct { uint32_t M, N, K, gs, pm, bpg, bf16; } tp = {
-                    M, w.N, w.K, w.gs, pm, bpg, (w.bits == 1u) ? 1u : 0u
-                };
-                if (M == 1u) {
-                    [enc setComputePipelineState:ff_ctx.p_t26_gemv_m3];
-                    [enc setBuffer:w.w offset:0 atIndex:0]; [enc setBuffer:w.s offset:0 atIndex:1];
-                    [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3];
-                    [enc setBytes:&tp length:sizeof(tp) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake((w.N + 15u) / 16u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                } else if (ff_ctx.has_nax && ff_ctx.p_t26_gemm_nax != nil) {
-                    [enc setComputePipelineState:ff_ctx.p_t26_gemm_nax];
-                    [enc setBuffer:w.w offset:0 atIndex:0]; [enc setBuffer:w.s offset:0 atIndex:1];
-                    [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3];
-                    [enc setBytes:&tp length:sizeof(tp) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake((w.N + 63u) / 64u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                /* Bonsai-2.5 Ternary26 live wiring: engage Wave 27B INT8 NAX (1.77x, 63.07 TOPS!) via ff_ctx.enc_ternary26! */
+                if (x_off == 0u && y_off == 0u && !strict_m1_parity) {
+                    ff_ctx.enc_ternary26(enc, w.w, w.s, x, y, M, w.N, w.K, w.gs, BE_FF_T26_MODE_T5B, w.bits == 1u);
                 } else {
-                    [enc setComputePipelineState:ff_ctx.p_t26_gemm_m3];
-                    [enc setBuffer:w.w offset:0 atIndex:0]; [enc setBuffer:w.s offset:0 atIndex:1];
-                    [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3];
-                    [enc setBytes:&tp length:sizeof(tp) atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake((w.N + 63u) / 64u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    uint32_t pm = BE_FF_T26_MODE_T5B;
+                    uint32_t bpg = w.wpr ? w.wpr : be_ff_ternary26_bytes_per_group(w.gs, pm);
+                    struct { uint32_t M, N, K, gs, pm, bpg, bf16; } tp = {
+                        M, w.N, w.K, w.gs, pm, bpg, (w.bits == 1u) ? 1u : 0u
+                    };
+                    if (M == 1u) {
+                        [enc setComputePipelineState:ff_ctx.p_t26_gemv_m3];
+                        [enc setBuffer:w.w offset:0 atIndex:0]; [enc setBuffer:w.s offset:0 atIndex:1];
+                        [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3];
+                        [enc setBytes:&tp length:sizeof(tp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake((w.N + 15u) / 16u, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else if (ff_ctx.has_nax && ff_ctx.p_t26_gemm_nax != nil) {
+                        [enc setComputePipelineState:ff_ctx.p_t26_gemm_nax];
+                        [enc setBuffer:w.w offset:0 atIndex:0]; [enc setBuffer:w.s offset:0 atIndex:1];
+                        [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3];
+                        [enc setBytes:&tp length:sizeof(tp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake((w.N + 63u) / 64u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        [enc setComputePipelineState:ff_ctx.p_t26_gemm_m3];
+                        [enc setBuffer:w.w offset:0 atIndex:0]; [enc setBuffer:w.s offset:0 atIndex:1];
+                        [enc setBuffer:x offset:x_off atIndex:2]; [enc setBuffer:y offset:y_off atIndex:3];
+                        [enc setBytes:&tp length:sizeof(tp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake((w.N + 63u) / 64u, (M + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
                 }
             } else if (w.kind == 26u && ff_ctx.p_jangtq_gemv_m3 != nil) {
                 struct { uint32_t M, N, K; } jp = { M, w.N, w.K };
@@ -24547,6 +25544,34 @@ kernel void be_m5_qmm_nax_64x64(
                     } /* end !is_hy41_engram */
                 }
                 const uint32_t cur_act = ly.mlp_act_ly;
+                const uint32_t sh_act = ly.has_sh_swiglu_list
+                    ? ((ly.share_swiglu_limit > 0.0f) ? ((fabsf(ly.share_swiglu_limit - 4.0f) < 0.01f) ? 7u : 3u) : 0u)
+                    : cur_act;
+                auto enc_shared_act = [&](id<MTLBuffer> dst_buf) {
+                    const uint32_t n = M * ly.shared_gate.N;
+                    if (ly.share_swiglu_limit > 0.0f && ff_ctx.p_ling_post_silu != nil) {
+                        ff_ctx.enc_ling_post_silu_clamp(enc, b_gate, b_up, dst_buf, n, ly.share_swiglu_limit);
+                    } else {
+                        struct { uint32_t n, kind; } sep = { n, sh_act };
+                        [enc setComputePipelineState:p_act];
+                        [enc setBuffer:b_gate offset:0 atIndex:0]; [enc setBuffer:b_up offset:0 atIndex:1];
+                        [enc setBuffer:dst_buf offset:0 atIndex:2]; [enc setBytes:&sep length:sizeof(sep) atIndex:3];
+                        [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                };
+                auto enc_dense_act = [&](id<MTLBuffer> dst_buf) {
+                    const uint32_t n = M * ly.gate.N;
+                    if (ly.expert_swiglu_limit > 0.0f && ff_ctx.p_ling_post_silu != nil) {
+                        ff_ctx.enc_ling_post_silu_clamp(enc, b_gate, b_up, dst_buf, n, ly.expert_swiglu_limit);
+                    } else {
+                        struct { uint32_t n, kind; } ep_i = { n, cur_act };
+                        [enc setComputePipelineState:p_act];
+                        [enc setBuffer:b_gate offset:0 atIndex:0]; [enc setBuffer:b_up offset:0 atIndex:1];
+                        [enc setBuffer:dst_buf offset:0 atIndex:2]; [enc setBytes:&ep_i length:sizeof(ep_i) atIndex:3];
+                        [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                };
+                (void)enc_shared_act; (void)enc_dense_act;
                 const bool strict_m1_parity = (spec_parity || batch_parity) && M <= 32u;
                 set_pc(PC_NORM_HC);
                 const MetalMatrix& attn_first_w = ly.no_attn ? ly.moe_router
@@ -26919,11 +27944,7 @@ kernel void be_m5_qmm_nax_64x64(
                             [enc dispatchThreadgroups:MTLSizeMake((M + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)]; cnt_disp();
                         }
                         if (ly.has_shared_expert) {
-                            struct { uint32_t n, kind; } sep = { M * ly.shared_gate.N, cur_act };
-                            [enc setComputePipelineState:p_act];
-                            [enc setBuffer:b_gate offset:0 atIndex:0]; [enc setBuffer:b_up offset:0 atIndex:1];
-                            [enc setBuffer:b_act offset:0 atIndex:2]; [enc setBytes:&sep length:sizeof(sep) atIndex:3];
-                            [enc dispatchThreads:MTLSizeMake(M * ly.shared_gate.N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                            enc_shared_act(b_act); cnt_disp();
                         }
                         conc_barrier(enc);
                         inv_i8(b_act);
@@ -27059,9 +28080,7 @@ kernel void be_m5_qmm_nax_64x64(
                                 } else {
                                     enc_lin(enc, ly.shared_gate, b_norm, 0, b_gate, 0, M); cnt_disp();
                                     conc_barrier(enc);
-                                    struct { uint32_t n, kind; } sep = { M * ly.shared_gate.N, cur_act };
-                                    [enc setComputePipelineState:p_act]; [enc setBuffer:b_gate offset:0 atIndex:0]; [enc setBuffer:b_up offset:0 atIndex:1]; [enc setBuffer:b_act offset:0 atIndex:2]; [enc setBytes:&sep length:sizeof(sep) atIndex:3];
-                                    [enc dispatchThreads:MTLSizeMake(M * ly.shared_gate.N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                                    enc_shared_act(b_act); cnt_disp();
                                 }
                                 conc_barrier(enc); inv_i8(b_act);
                                 enc_lin(enc, ly.shared_down, b_act, 0, b_o, 0, M, false); cnt_disp();
@@ -27162,9 +28181,7 @@ kernel void be_m5_qmm_nax_64x64(
                             enc_lin(enc, ly.shared_up, b_norm, 0, b_up, 0, M); cnt_disp();
                             if (ly.has_shared_expert_gate) { enc_lin(enc, ly.shared_expert_gate, b_norm, 0, b_sg, 0, M); cnt_disp(); }
                             conc_barrier(enc);
-                            struct { uint32_t n, kind; } sep = { M * ly.shared_gate.N, cur_act };
-                            [enc setComputePipelineState:p_act]; [enc setBuffer:b_gate offset:0 atIndex:0]; [enc setBuffer:b_up offset:0 atIndex:1]; [enc setBuffer:b_act offset:0 atIndex:2]; [enc setBytes:&sep length:sizeof(sep) atIndex:3];
-                            [enc dispatchThreads:MTLSizeMake(M * ly.shared_gate.N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                            enc_shared_act(b_act); cnt_disp();
                             conc_barrier(enc); inv_i8(b_act);
                             enc_lin(enc, ly.shared_down, b_act, 0, b_o, 0, M, false); cnt_disp();
                             conc_barrier(enc);
@@ -27397,9 +28414,7 @@ kernel void be_m5_qmm_nax_64x64(
                             enc_lin(enc, ly.shared_up, b_norm, 0, b_up, 0, M); cnt_disp();
                             if (ly.has_shared_expert_gate) { enc_lin(enc, ly.shared_expert_gate, b_norm, 0, b_sg, 0, M); cnt_disp(); }
                             conc_barrier(enc);
-                            struct { uint32_t n, kind; } sep = { M * ly.shared_gate.N, cur_act };
-                            [enc setComputePipelineState:p_act]; [enc setBuffer:b_gate offset:0 atIndex:0]; [enc setBuffer:b_up offset:0 atIndex:1]; [enc setBuffer:b_act offset:0 atIndex:2]; [enc setBytes:&sep length:sizeof(sep) atIndex:3];
-                            [enc dispatchThreads:MTLSizeMake(M * ly.shared_gate.N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                            enc_shared_act(b_act); cnt_disp();
                             conc_barrier(enc); inv_i8(b_act);
                             enc_lin(enc, ly.shared_down, b_act, 0, b_o, 0, M, false); cnt_disp();
                         }
@@ -27928,9 +28943,7 @@ kernel void be_m5_qmm_nax_64x64(
                         enc_lin(enc, ly.shared_gate, b_norm, 0, b_gate, 0, M); cnt_disp();
                         enc_lin(enc, ly.shared_up,   b_norm, 0, b_up,   0, M); cnt_disp();
                         conc_barrier(enc);
-                        struct { uint32_t n, kind; } sep = { M * ly.shared_gate.N, cur_act };
-                        [enc setComputePipelineState:p_act]; [enc setBuffer:b_gate offset:0 atIndex:0]; [enc setBuffer:b_up offset:0 atIndex:1]; [enc setBuffer:b_gate offset:0 atIndex:2]; [enc setBytes:&sep length:sizeof(sep) atIndex:3];
-                        [enc dispatchThreads:MTLSizeMake(M * ly.shared_gate.N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                        enc_shared_act(b_gate); cnt_disp();
                         conc_barrier(enc);
                         enc_lin(enc, ly.shared_down, b_gate, 0, b_o, 0, M, false); cnt_disp();
                         conc_barrier(enc);
@@ -29261,9 +30274,7 @@ kernel void be_m5_qmm_nax_64x64(
                             enc_lin(enc, ly.shared_up, b_norm, 0, b_up, 0, M); cnt_disp();
                             if (ly.has_shared_expert_gate) { enc_lin(enc, ly.shared_expert_gate, b_norm, 0, b_sg, 0, M); cnt_disp(); }
                             conc_barrier(enc);
-                            struct { uint32_t n, kind; } sep = { M * ly.shared_gate.N, cur_act };
-                            [enc setComputePipelineState:p_act]; [enc setBuffer:b_gate offset:0 atIndex:0]; [enc setBuffer:b_up offset:0 atIndex:1]; [enc setBuffer:b_act offset:0 atIndex:2]; [enc setBytes:&sep length:sizeof(sep) atIndex:3];
-                            [enc dispatchThreads:MTLSizeMake(M * ly.shared_gate.N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                            enc_shared_act(b_act); cnt_disp();
                             conc_barrier(enc);
                             enc_lin(enc, ly.shared_down, b_act, 0, b_o, 0, M, false); cnt_disp();
                             conc_barrier(enc);
@@ -29385,11 +30396,7 @@ kernel void be_m5_qmm_nax_64x64(
                             }
                         }
                         if (conc_shared && !fused_conc_sh_gu) {
-                            struct { uint32_t n, kind; } sep = { M * ly.shared_gate.N, cur_act };
-                            [enc setComputePipelineState:p_act];
-                            [enc setBuffer:b_gate offset:0 atIndex:0]; [enc setBuffer:b_up offset:0 atIndex:1];
-                            [enc setBuffer:b_gate offset:0 atIndex:2]; [enc setBytes:&sep length:sizeof(sep) atIndex:3];
-                            [enc dispatchThreads:MTLSizeMake(M * ly.shared_gate.N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                            enc_shared_act(b_gate); cnt_disp();
                         }
                         if (use_fast_rt || (conc_shared && !fused_conc_sh_gu)) conc_barrier(enc);
 
@@ -29398,8 +30405,10 @@ kernel void be_m5_qmm_nax_64x64(
                                                     nax_eng.p_moe_r1_gu_aff != nil && nax_eng.p_moe_r1_dn_aff != nil &&
                                                     nax_eng.p_moe_r1_gu_jt != nil && nax_eng.p_moe_r1_dn_jh != nil &&
                                                     (ly.moe_kind != 20u || (use_nax_jh_gu && nax_eng.p_moe_r1_gu_jh != nil)));
-                        const bool fuse_jt_fwht32 = use_split_ind && use_nax_jt_dedup && ly.moe_dn_kind == 20u && (ly.moe_inter & 31u) == 0u;
-                        const bool fuse_jh_fwht32 = use_split_ind && use_nax_jh_gu && ly.moe_dn_kind == 20u && (ly.moe_inter & 31u) == 0u;
+                        const bool fuse_jt_fwht32 = use_split_ind && use_nax_jt_dedup && ly.moe_dn_kind == 20u && (ly.moe_inter & 31u) == 0u &&
+                                                    ([nax_eng.p_moe_r1_gu_jt maxTotalThreadsPerThreadgroup] >= 512u);
+                        const bool fuse_jh_fwht32 = use_split_ind && use_nax_jh_gu && ly.moe_dn_kind == 20u && (ly.moe_inter & 31u) == 0u &&
+                                                    ([nax_eng.p_moe_r1_gu_jh maxTotalThreadsPerThreadgroup] >= 512u);
                         const bool use_jh3_dedup_dn = !use_nax_jh_dedup && ly.moe_dn_kind == 20u && ly.moe_dn_bits == 3u &&
                                                       (ly.moe_inter & 511u) == 0u && nax_eng.p_moe_dedup_dn_jh3 != nil;
                         if (use_split_ind) {
@@ -29591,9 +30600,7 @@ kernel void be_m5_qmm_nax_64x64(
                             enc_lin(enc, ly.shared_up,   b_norm, 0, b_up, 0, M); cnt_disp();
                             if (ly.has_shared_expert_gate) { enc_lin(enc, ly.shared_expert_gate, b_norm, 0, b_sg, 0, M); cnt_disp(); }
                             conc_barrier(enc);
-                            struct { uint32_t n, kind; } sep = { M * ly.shared_gate.N, cur_act };
-                            [enc setComputePipelineState:p_act]; [enc setBuffer:b_gate offset:0 atIndex:0]; [enc setBuffer:b_up offset:0 atIndex:1]; [enc setBuffer:b_act offset:0 atIndex:2]; [enc setBytes:&sep length:sizeof(sep) atIndex:3];
-                            [enc dispatchThreads:MTLSizeMake(M * ly.shared_gate.N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                            enc_shared_act(b_act); cnt_disp();
                             conc_barrier(enc);
                             enc_lin(enc, ly.shared_down, b_act, 0, b_o, 0, M, false); cnt_disp();
                         }
@@ -29661,9 +30668,7 @@ kernel void be_m5_qmm_nax_64x64(
                             enc_lin(enc, ly.shared_up,   b_norm, 0, b_up,   0, M); cnt_disp();
                             if (ly.has_shared_expert_gate) { enc_lin(enc, ly.shared_expert_gate, b_norm, 0, b_sg, 0, M); cnt_disp(); }
                             conc_barrier(enc);
-                            struct { uint32_t n, kind; } sep = { M * ly.shared_gate.N, cur_act };
-                            [enc setComputePipelineState:p_act]; [enc setBuffer:b_gate offset:0 atIndex:0]; [enc setBuffer:b_up offset:0 atIndex:1]; [enc setBuffer:b_gate offset:0 atIndex:2]; [enc setBytes:&sep length:sizeof(sep) atIndex:3];
-                            [enc dispatchThreads:MTLSizeMake(M * ly.shared_gate.N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                            enc_shared_act(b_gate); cnt_disp();
                             conc_barrier(enc);
                             enc_lin(enc, ly.shared_down, b_gate, 0, b_o, 0, M, false); cnt_disp();
                         }
@@ -29762,9 +30767,7 @@ kernel void be_m5_qmm_nax_64x64(
                             enc_lin(enc, ly.shared_up,   b_norm, 0, b_up,   0, M); cnt_disp();
                             if (ly.has_shared_expert_gate) { enc_lin(enc, ly.shared_expert_gate, b_norm, 0, b_sg, 0, M); cnt_disp(); }
                             conc_barrier(enc);
-                            struct { uint32_t n, kind; } sep = { M * ly.shared_gate.N, cur_act };
-                            [enc setComputePipelineState:p_act]; [enc setBuffer:b_gate offset:0 atIndex:0]; [enc setBuffer:b_up offset:0 atIndex:1]; [enc setBuffer:b_gate offset:0 atIndex:2]; [enc setBytes:&sep length:sizeof(sep) atIndex:3];
-                            [enc dispatchThreads:MTLSizeMake(M * ly.shared_gate.N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                            enc_shared_act(b_gate); cnt_disp();
                             conc_barrier(enc);
                             enc_lin(enc, ly.shared_down, b_gate, 0, b_o, 0, M, false); cnt_disp();
                         }
@@ -30002,9 +31005,7 @@ kernel void be_m5_qmm_nax_64x64(
                             enc_lin(enc, ly.shared_up, b_norm, 0, b_up, 0, M); cnt_disp();
                             if (ly.has_shared_expert_gate) { enc_lin(enc, ly.shared_expert_gate, b_norm, 0, b_sg, 0, M); cnt_disp(); }
                             conc_barrier(enc);
-                            struct { uint32_t n, kind; } sep = { M * ly.shared_gate.N, cur_act };
-                            [enc setComputePipelineState:p_act]; [enc setBuffer:b_gate offset:0 atIndex:0]; [enc setBuffer:b_up offset:0 atIndex:1]; [enc setBuffer:b_act offset:0 atIndex:2]; [enc setBytes:&sep length:sizeof(sep) atIndex:3];
-                            [enc dispatchThreads:MTLSizeMake(M * ly.shared_gate.N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)]; cnt_disp();
+                            enc_shared_act(b_act); cnt_disp();
                             conc_barrier(enc);
                             enc_lin(enc, ly.shared_down, b_act, 0, b_o, 0, M, false); cnt_disp();
                             conc_barrier(enc);
@@ -30279,9 +31280,7 @@ kernel void be_m5_qmm_nax_64x64(
                         if (uses_xhad(ly.shared_gate) || uses_xhad(ly.shared_up)) conc_barrier(enc);
                         enc_lin(enc, ly.shared_up,   b_norm, 0, b_up, 0, M);
                         conc_barrier(enc);
-                        struct { uint32_t n, kind; } sep = { M * ly.shared_gate.N, cur_act };
-                        [enc setComputePipelineState:p_act]; [enc setBuffer:b_gate offset:0 atIndex:0]; [enc setBuffer:b_up offset:0 atIndex:1]; [enc setBuffer:b_act offset:0 atIndex:2]; [enc setBytes:&sep length:sizeof(sep) atIndex:3];
-                        [enc dispatchThreads:MTLSizeMake(M * ly.shared_gate.N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        enc_shared_act(b_act);
                         conc_barrier(enc);
                         inv_i8(b_act);
                         enc_lin(enc, ly.shared_down, b_act, 0, b_o, 0, M, false);
@@ -30839,9 +31838,7 @@ kernel void be_m5_qmm_nax_64x64(
                                 inv_i8(b_act);
                                 ac.set_i8(b_act, 0, M, ly.down.K, dn_mode, b_nax_xi8, b_nax_xsb);
                             } else {
-                                struct { uint32_t n, kind; } ep_i = { M * ly.gate.N, cur_act };
-                                [enc setComputePipelineState:p_act]; [enc setBuffer:b_gate offset:0 atIndex:0]; [enc setBuffer:b_up offset:0 atIndex:1]; [enc setBuffer:b_act offset:0 atIndex:2]; [enc setBytes:&ep_i length:sizeof(ep_i) atIndex:3];
-                                [enc dispatchThreads:MTLSizeMake(M * ly.gate.N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                enc_dense_act(b_act);
                                 inv_i8(b_act);
                             }
                         }
@@ -31070,7 +32067,7 @@ kernel void be_m5_qmm_nax_64x64(
                     prof_cbs.push_back({(int)cur_pc, cb});
                     const uint32_t drain_every = (!nax_eng.has_m5_nax || (host_ram_bytes > 0 && host_ram_bytes <= (25ULL << 30))) ? 4u : 0u;
                     if (drain_every > 0u && M >= 128u && prof_cbs.size() >= drain_every) {
-                        [prof_cbs.front().second waitUntilCompleted];
+                        (void)be_mtl_wait_checked(prof_cbs.front().second, "enc_layer_drain");
                         prof_cbs.erase(prof_cbs.begin());
                     }
                     cb = [queue commandBufferWithUnretainedReferences];
@@ -31195,7 +32192,7 @@ kernel void be_m5_qmm_nax_64x64(
                     [cb commit];
                     prof_cbs.push_back({(int)cur_pc, cb});
                     if (prof_cbs.size() >= 64u) {
-                        [prof_cbs.front().second waitUntilCompleted];
+                        (void)be_mtl_wait_checked(prof_cbs.front().second, "step_multi_prof");
                         if (cur_prof) {
                             double gs = [prof_cbs.front().second GPUStartTime], ge = [prof_cbs.front().second GPUEndTime];
                             if (ge > gs && gs > 0.0) {
@@ -31748,6 +32745,19 @@ kernel void be_m5_qmm_nax_64x64(
                                   pending_hc_y, pending_res_down, pending_post_ff, gpu_ple_hash, capture_df2, save_replay,
                                   set_pc, cnt_disp, prof_cbs, cur_pc, tree_meta, batch_meta, single_slot, loop_idx * L,
                                   false, lro, &ple_ctx);
+                    /* P0-M01: On M1-M4 (!has_m5_nax), flush & check CB every 8 layers on deep models (L > 16, M >= 64)
+                     * so macOS ~2s IOGPU watchdog NEVER terminates long prefills! */
+                    if (!nax_eng.has_m5_nax && L > 16u && M >= 64u && !profile_ms && !out_async_cb &&
+                        ((li + 1u) % 8u) == 0u && (li + 1u) < L) {
+                        [enc endEncoding];
+                        [cb commit];
+                        if (!be_mtl_wait_checked(cb, "step_multi_8l")) return -1;
+                        cb = [queue commandBufferWithUnretainedReferences];
+                        enc = g_use_conc
+                            ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                            : [cb computeCommandEncoder];
+                        ac.reset();
+                    }
                 }
                 if (!gpu_ple_hash && loop_idx == 0u) {
                     for (uint32_t li = 0u; li < L; ++li) {
@@ -32082,7 +33092,7 @@ kernel void be_m5_qmm_nax_64x64(
                 return 0;
             }
             prof_cbs.push_back({(int)cur_pc, cb});
-            [cb waitUntilCompleted];
+            if (!be_mtl_wait_checked(cb, "step_multi")) return -1;
             if (cur_prof) {
                 cur_prof->steps++;
                 cur_prof->total_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count();
@@ -32144,7 +33154,8 @@ kernel void be_m5_qmm_nax_64x64(
                 exact_spec_sampler.encode_exact_reject_verify(
                     senc, b_log, draft_logits_buf, b_spec_draft_ids, k_draft, V,
                     sample_temp, top_k_samp, sample_top_p, sample_min_p, sample_seed, (uint64_t)start_pos);
-                [senc endEncoding]; [scb commit]; [scb waitUntilCompleted];
+                [senc endEncoding]; [scb commit];
+                if (!be_mtl_wait_checked(scb, "spec_reject_verify")) { out_acc = 0u; out_bonus = -1; return; }
                 const uint32_t* meta = (const uint32_t*)[exact_spec_sampler.b_out_meta contents];
                 const int32_t*  etok = (const int32_t*)[exact_spec_sampler.b_out_toks contents];
                 out_acc = std::min<uint32_t>(meta[0], k_draft);
@@ -33248,7 +34259,8 @@ kernel void be_m5_qmm_nax_64x64(
                 }
                 conc_barrier(enc);
             }
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!be_mtl_wait_checked(cb, "mtp_propose")) { out_draft.clear(); ac.reset(); g_use_conc = saved_conc; return; }
             ac.reset();
             g_use_conc = saved_conc;
             const int32_t* dp = (const int32_t*)[mtp.b_out contents];
@@ -33282,8 +34294,10 @@ kernel void be_m5_qmm_nax_64x64(
         be_ssd_cache_t scache{};
         BeMFlashKvMacAsync mflash_async;
         BeMFlashSlabRecycler mflash_recycler;
-        BeMetalRamPrefixCache ram_cache;
-        const bool use_ram_cache = (prefix_cache_mode == "ram") || (prefix_cache_mode == "auto" && (multiturn_n > 1u || replay_on || vl_cache_test || audio_cache_test || !ssd_cache_dir.empty() || v2_bridge != nullptr));
+        /* PARTIAL-6: Strictly disable RAM prefix cache when ram_cache_mb == 0 (e.g. BE_CFG_FLAG_PURE_SSD_ZERO_RAM)! */
+        const bool use_ram_cache = (ram_cache_mb > 0u) &&
+            ((prefix_cache_mode == "ram") ||
+             (prefix_cache_mode == "auto" && (multiturn_n > 1u || replay_on || vl_cache_test || audio_cache_test || !ssd_cache_dir.empty() || v2_bridge != nullptr)));
         const bool want_ssd_cache = !ssd_cache_dir.empty() && (prefix_cache_mode != "off") && (prefix_cache_mode != "ram");
         const bool want_async_ssd = (getenv("BE_ASYNC_SSD_SAVE") == nullptr || atoi(getenv("BE_ASYNC_SSD_SAVE")) != 0);
         bool any_abs_mla_bf16 = false;
@@ -33328,22 +34342,23 @@ kernel void be_m5_qmm_nax_64x64(
             ~ScacheGuard() { close(); }
         } scache_guard{ &mflash_recycler, &mflash_async, &scache, &has_mflash_recycler, &has_mflash_async, &has_scache };
         if (use_ram_cache) ram_cache.init(ram_cache_mb);
-        g_mtl_cache_purge_hook = [&]() { ram_cache.purge_all(); };
         uint64_t rslab_budget_cap = 0ULL;
         if (want_ssd_cache) {
             (void)mkdir(ssd_cache_dir.c_str(), 0755);
+            /* P0-11: When ssd_cache_mb == 0, pass 0ULL so be_ssd_cache_init computes smart statvfs budget! */
             uint64_t b_bytes = (uint64_t)ssd_cache_mb << 20;
             if (be_ssd_cache_init(&scache, ssd_cache_dir.c_str(), b_bytes, 256u, direct_io ? 1u : 0u) == 0) {
                 has_scache = true;
+                const uint64_t eff_b_bytes = scache.budget_bytes;
                 if (want_async_ssd && mflash_async.init(&scache, 1u) == 0) {
                     has_mflash_async = true;
                     (void)mflash_async.set_default_ssd_flags(ssd_put_flags);
                 }
                 if ((getenv("BE_SSD_NO_RECYCLER") == nullptr || atoi(getenv("BE_SSD_NO_RECYCLER")) == 0) &&
-                    b_bytes >= (64ULL << 20)) {
+                    eff_b_bytes >= (64ULL << 20)) {
                     std::string rdir = ssd_cache_dir + "/rslabs";
-                    rslab_budget_cap = b_bytes / 4u;
-                    const uint32_t r_ring = (b_bytes >= (512ULL << 20)) ? 8u : 4u;
+                    rslab_budget_cap = eff_b_bytes / 4u;
+                    const uint32_t r_ring = (eff_b_bytes >= (512ULL << 20)) ? 8u : 4u;
                     if (mflash_recycler.init(rdir.c_str(), r_ring, 65536ULL, direct_io, 4u) == 0) {
                         has_mflash_recycler = true;
                         scache.external_rslabs_pinned = 1;
@@ -33607,10 +34622,11 @@ kernel void be_m5_qmm_nax_64x64(
                 }
             }
         };
-        auto build_prefix_iovs = [&](uint32_t n_tok, uint32_t full_lo, PrefixScalarBag& bag, std::vector<be_ssd_iov_t>& iovs) {
+        auto build_prefix_iovs = [&](uint32_t n_tok, uint32_t full_lo, PrefixScalarBag& bag, std::vector<be_ssd_iov_t>& iovs, uint32_t slot_id = 0u) {
             iovs.clear();
-            bag.dkvl = df2.kv_len;
-            bag.mkvl = mtp.kv_len;
+            const uint32_t sl = (slot_id < max_batch) ? slot_id : 0u;
+            bag.dkvl = (sl == 0u) ? df2.kv_len : 0u;
+            bag.mkvl = (sl == 0u) ? mtp.kv_len : 0u;
             bag.ple_hh.clear();
             bag.hy_tails.clear();
             uint32_t n_ple = 0u, n_hy_engram = 0u;
@@ -33623,13 +34639,14 @@ kernel void be_m5_qmm_nax_64x64(
             uint32_t ple_i = 0u, hy_i = 0u;
             for (uint32_t li = 0; li < L; ++li) {
                 if (layers[li].ple.conv_st) {
-                    bag.ple_hh[(size_t)ple_i * 2u + 0u] = layers[li].ple.hist_prev1;
-                    bag.ple_hh[(size_t)ple_i * 2u + 1u] = layers[li].ple.hist_prev2;
+                    bag.ple_hh[(size_t)ple_i * 2u + 0u] = (sl < layers[li].ple.slot_h1.size()) ? layers[li].ple.slot_h1[sl] : layers[li].ple.hist_prev1;
+                    bag.ple_hh[(size_t)ple_i * 2u + 1u] = (sl < layers[li].ple.slot_h2.size()) ? layers[li].ple.slot_h2[sl] : layers[li].ple.hist_prev2;
                     ++ple_i;
                 }
                 if (layers[li].ple.active && layers[li].ple.is_hy41_engram) {
-                    bag.hy_tails[(size_t)hy_i * 2u + 0u] = layers[li].ple.tail.prev[0];
-                    bag.hy_tails[(size_t)hy_i * 2u + 1u] = layers[li].ple.tail.prev[1];
+                    const BeEngramTail& tl = (sl < layers[li].ple.slot_tails.size()) ? layers[li].ple.slot_tails[sl] : layers[li].ple.tail;
+                    bag.hy_tails[(size_t)hy_i * 2u + 0u] = tl.prev[0];
+                    bag.hy_tails[(size_t)hy_i * 2u + 1u] = tl.prev[1];
                     ++hy_i;
                 }
             }
@@ -33639,11 +34656,11 @@ kernel void be_m5_qmm_nax_64x64(
                     uint32_t t_lo = (ly.window > 0u) ? ((n_tok > ly.window - 1u + 64u) ? (n_tok - (ly.window - 1u + 64u)) : 0u) : full_lo;
                     uint32_t t_cnt = (n_tok > t_lo) ? (n_tok - t_lo) : 0u;
                     if (t_cnt == 0u) continue;
+                    const size_t base_tok = ((size_t)loop_idx * max_batch + sl) * max_seq + t_lo;
                     if (ly.kind == 3 && ly.mla_absorbed && ly.mla_lat_cache) {
                         const size_t row_b = (ly.mla_lat_mode == 0u)
                             ? ((size_t)(mla_kv_lora + mla_pe_dim) * 2u)
                             : ((size_t)mla_kv_lora + (size_t)mla_pe_dim * 2u);
-                        const size_t base_tok = (size_t)loop_idx * max_batch * max_seq + t_lo;
                         iovs.push_back({ (uint8_t*)[ly.mla_lat_cache contents] + base_tok * row_b, (size_t)t_cnt * row_b });
                         if (ly.mla_lat_mode != 0u && ly.mla_lat_scale != nil) {
                             const size_t sc_row_b = (size_t)(mla_kv_lora >> 5u) * 4u;
@@ -33673,8 +34690,8 @@ kernel void be_m5_qmm_nax_64x64(
                         const uint32_t l_kvh = ly.kvh_ly ? ly.kvh_ly : KVH;
                         const size_t db = (ly.kind == 3) ? (size_t)l_hd : kv_d_bph(l_hd);
                         const size_t sb = (ly.kind == 3) ? (size_t)(l_hd >> 5u) * 4u : kv_s_bph(l_hd);
-                        const size_t d_off = ((size_t)loop_idx * max_batch * max_seq + t_lo) * l_kvh * db;
-                        const size_t s_off = ((size_t)loop_idx * max_batch * max_seq + t_lo) * l_kvh * sb;
+                        const size_t d_off = base_tok * l_kvh * db;
+                        const size_t s_off = base_tok * l_kvh * sb;
                         const size_t per_d = (size_t)t_cnt * l_kvh * db;
                         const size_t per_s = (size_t)t_cnt * l_kvh * sb;
                         iovs.push_back({ (uint8_t*)[ly.k_cache contents] + d_off, per_d });
@@ -33688,37 +34705,46 @@ kernel void be_m5_qmm_nax_64x64(
             }
             ple_i = 0u;
             const size_t mb_div = std::max<size_t>(1u, max_batch);
+            auto push_slot_buf = [&](id<MTLBuffer> buf) {
+                if (!buf) return;
+                const size_t per = [buf length] / mb_div;
+                if (per > 0u) iovs.push_back({ (uint8_t*)[buf contents] + (size_t)sl * per, per });
+            };
             for (uint32_t li = 0; li < L; ++li) {
                 const auto& ly = layers[li];
-                if (ly.gdn_cst) iovs.push_back({ [ly.gdn_cst contents], [ly.gdn_cst length] / mb_div });
-                if (ly.gdn_sst) iovs.push_back({ [ly.gdn_sst contents], [ly.gdn_sst length] / mb_div });
-                if (ly.sc_st)   iovs.push_back({ [ly.sc_st contents], (size_t)H * (ly.sc_k - 1u) * 4u });
-                if (ly.kda_q_st) iovs.push_back({ [ly.kda_q_st contents], [ly.kda_q_st length] / mb_div });
-                if (ly.kda_k_st) iovs.push_back({ [ly.kda_k_st contents], [ly.kda_k_st length] / mb_div });
-                if (ly.kda_v_st) iovs.push_back({ [ly.kda_v_st contents], [ly.kda_v_st length] / mb_div });
-                if (ly.kda_sst)  iovs.push_back({ [ly.kda_sst contents],  [ly.kda_sst length] / mb_div });
-                if (ly.gla_sst)  iovs.push_back({ [ly.gla_sst contents],  [ly.gla_sst length] / mb_div });
-                if (ly.m2_cst)   iovs.push_back({ [ly.m2_cst contents],   [ly.m2_cst length] / mb_div });
-                if (ly.m2_sst)   iovs.push_back({ [ly.m2_sst contents],   [ly.m2_sst length] / mb_div });
+                push_slot_buf(ly.gdn_cst);
+                push_slot_buf(ly.gdn_sst);
+                if (ly.sc_st) {
+                    const size_t per = (size_t)H * (ly.sc_k - 1u) * 4u;
+                    const size_t off = ((size_t)sl * per + per <= [ly.sc_st length]) ? ((size_t)sl * per) : 0u;
+                    iovs.push_back({ (uint8_t*)[ly.sc_st contents] + off, per });
+                }
+                push_slot_buf(ly.kda_q_st);
+                push_slot_buf(ly.kda_k_st);
+                push_slot_buf(ly.kda_v_st);
+                push_slot_buf(ly.kda_sst);
+                push_slot_buf(ly.gla_sst);
+                push_slot_buf(ly.m2_cst);
+                push_slot_buf(ly.m2_sst);
                 if (ly.loop_cd_snap) iovs.push_back({ [ly.loop_cd_snap contents], [ly.loop_cd_snap length] });
                 if (ly.loopcd_state) iovs.push_back({ [ly.loopcd_state contents], [ly.loopcd_state length] });
-                if (ly.ink_post_attn_st) iovs.push_back({ [ly.ink_post_attn_st contents], [ly.ink_post_attn_st length] / mb_div });
-                if (ly.ink_post_mlp_st)  iovs.push_back({ [ly.ink_post_mlp_st contents],  [ly.ink_post_mlp_st length] / mb_div });
-                if (ly.ink_loop_states)  iovs.push_back({ [ly.ink_loop_states contents],  [ly.ink_loop_states length] / mb_div });
+                push_slot_buf(ly.ink_post_attn_st);
+                push_slot_buf(ly.ink_post_mlp_st);
+                push_slot_buf(ly.ink_loop_states);
                 if (ly.qsa_k_cache) {
                     uint32_t t_lo = (ly.window > 0u) ? ((n_tok > ly.window - 1u + 64u) ? (n_tok - (ly.window - 1u + 64u)) : 0u) : full_lo;
                     uint32_t t_cnt = (n_tok > t_lo) ? (n_tok - t_lo) : 0u;
                     if (t_cnt > 0u) {
                         const size_t row_b = ly.qsa_row_bytes();
                         for (uint32_t loop_idx = 0u; loop_idx < num_loops; ++loop_idx) {
-                            const size_t base_tok = (size_t)loop_idx * max_batch * max_seq + t_lo;
+                            const size_t base_tok = ((size_t)loop_idx * max_batch + sl) * max_seq + t_lo;
                             iovs.push_back({ (uint8_t*)[ly.qsa_k_cache contents] + base_tok * row_b, (size_t)t_cnt * row_b });
                         }
                     }
                 }
                 if (ly.ple.conv_st) {
                     const size_t ple_per_slot = ly.ple.conv_st_slot_bytes ? ly.ple.conv_st_slot_bytes : ([ly.ple.conv_st length] / mb_div);
-                    iovs.push_back({ [ly.ple.conv_st contents], ple_per_slot });
+                    iovs.push_back({ (uint8_t*)[ly.ple.conv_st contents] + (size_t)sl * ple_per_slot, ple_per_slot });
                     iovs.push_back({ &bag.ple_hh[(size_t)ple_i * 2u], 8u });
                     ++ple_i;
                 }
@@ -33768,10 +34794,98 @@ kernel void be_m5_qmm_nax_64x64(
             }
             if (mtp.loaded) mtp.kv_len = bag.mkvl;
         };
-        auto pack_prefix_state = [&](uint32_t n_tok, BeHostBytes& pay) {
+        /* P0-8: Native NEON/SIMD NaN/Inf guard over KV scales/BF16, recurrent states, and MTP before SSD/RAM save! */
+        auto prefix_state_is_finite = [&](uint32_t slot_id, uint32_t n_tok) -> bool {
+            if (n_tok == 0u) return true;
+            const uint32_t sl = (slot_id < max_batch) ? slot_id : 0u;
+            const size_t mb_div = std::max<size_t>(1u, max_batch);
+            auto chk_slot_f32 = [&](id<MTLBuffer> buf) -> bool {
+                if (!buf) return true;
+                const size_t per = [buf length] / mb_div;
+                if (per < 4u) return true;
+                return be_slab_is_finite_f32((const float*)((const uint8_t*)[buf contents] + (size_t)sl * per), per / 4u);
+            };
+            for (uint32_t loop_idx = 0u; loop_idx < num_loops; ++loop_idx) {
+                for (uint32_t li = 0u; li < L; ++li) {
+                    const auto& ly = layers[li];
+                    uint32_t t_lo = (ly.window > 0u) ? ((n_tok > ly.window - 1u + 64u) ? (n_tok - (ly.window - 1u + 64u)) : 0u) : 0u;
+                    uint32_t t_cnt = (n_tok > t_lo) ? (n_tok - t_lo) : 0u;
+                    if (t_cnt == 0u) continue;
+                    const size_t base_tok = ((size_t)loop_idx * max_batch + sl) * max_seq + t_lo;
+                    if (ly.kind == 3 && ly.mla_absorbed && ly.mla_lat_cache) {
+                        if (ly.mla_lat_mode == 0u) {
+                            const size_t row_n16 = (size_t)(mla_kv_lora + mla_pe_dim);
+                            if (!be_slab_is_finite_bf16((const uint16_t*)[ly.mla_lat_cache contents] + base_tok * row_n16, (size_t)t_cnt * row_n16)) return false;
+                        } else if (ly.mla_lat_scale != nil) {
+                            const size_t sc_n = (size_t)(mla_kv_lora >> 5u);
+                            if (!be_slab_is_finite_f32((const float*)[ly.mla_lat_scale contents] + base_tok * sc_n, (size_t)t_cnt * sc_n)) return false;
+                        }
+                        if (loop_idx == 0u && ly.has_hy41_dsa_idx && ly.dsa_k_tok_cache) {
+                            if (!be_slab_is_finite_f32((const float*)[ly.dsa_k_tok_cache contents] + (size_t)t_lo * 128u, (size_t)t_cnt * 128u)) return false;
+                        }
+                    } else if ((ly.kind == 0 || ly.kind == 3) && ly.cla_kv_src < 0 && !ly.tq4_hm_active && ly.k_cache && ly.v_cache) {
+                        const uint32_t l_hd = ly.hd_ly ? ly.hd_ly : HD;
+                        const uint32_t l_kvh = ly.kvh_ly ? ly.kvh_ly : KVH;
+                        if (ly.kind != 3 && kv_cache_mode == BE_KV_BF16) {
+                            const size_t off16 = base_tok * l_kvh * l_hd;
+                            const size_t n16 = (size_t)t_cnt * l_kvh * l_hd;
+                            if (!be_slab_is_finite_bf16((const uint16_t*)[ly.k_cache contents] + off16, n16)) return false;
+                            if (!be_slab_is_finite_bf16((const uint16_t*)[ly.v_cache contents] + off16, n16)) return false;
+                        } else if (ly.k_scale && ly.v_scale) {
+                            const size_t sb = (ly.kind == 3) ? (size_t)(l_hd >> 5u) * 4u : kv_s_bph(l_hd);
+                            if (sb > 0u) {
+                                const size_t s_off = base_tok * l_kvh * sb;
+                                const size_t per_s = (size_t)t_cnt * l_kvh * sb;
+                                if (ly.kind == 3 || kv_cache_mode == BE_KV_INT8) {
+                                    if (!be_slab_is_finite_f32((const float*)((const uint8_t*)[ly.k_scale contents] + s_off), per_s / 4u)) return false;
+                                    if (!be_slab_is_finite_f32((const float*)((const uint8_t*)[ly.v_scale contents] + s_off), per_s / 4u)) return false;
+                                } else {
+                                    if (!be_slab_is_finite_f16((const uint16_t*)((const uint8_t*)[ly.k_scale contents] + s_off), per_s / 2u)) return false;
+                                    if (!be_slab_is_finite_f16((const uint16_t*)((const uint8_t*)[ly.v_scale contents] + s_off), per_s / 2u)) return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (uint32_t li = 0u; li < L; ++li) {
+                const auto& ly = layers[li];
+                if (!chk_slot_f32(ly.gdn_cst) || !chk_slot_f32(ly.gdn_sst) || !chk_slot_f32(ly.kda_q_st) ||
+                    !chk_slot_f32(ly.kda_k_st) || !chk_slot_f32(ly.kda_v_st) || !chk_slot_f32(ly.kda_sst) ||
+                    !chk_slot_f32(ly.gla_sst) || !chk_slot_f32(ly.m2_cst) || !chk_slot_f32(ly.m2_sst) ||
+                    !chk_slot_f32(ly.ink_post_attn_st) || !chk_slot_f32(ly.ink_post_mlp_st) || !chk_slot_f32(ly.ink_loop_states)) {
+                    return false;
+                }
+                if (ly.sc_st) {
+                    const size_t per = (size_t)H * (ly.sc_k - 1u) * 4u;
+                    const size_t off = ((size_t)sl * per + per <= [ly.sc_st length]) ? ((size_t)sl * per) : 0u;
+                    if (!be_slab_is_finite_f32((const float*)((const uint8_t*)[ly.sc_st contents] + off), per / 4u)) return false;
+                }
+                if (ly.loop_cd_snap && !be_slab_is_finite_f32((const float*)[ly.loop_cd_snap contents], [ly.loop_cd_snap length] / 4u)) return false;
+                if (ly.loopcd_state && !be_slab_is_finite_f32((const float*)[ly.loopcd_state contents], [ly.loopcd_state length] / 4u)) return false;
+                if (ly.ple.conv_st) {
+                    const size_t ple_per = ly.ple.conv_st_slot_bytes ? ly.ple.conv_st_slot_bytes : ([ly.ple.conv_st length] / mb_div);
+                    if (ple_per >= 4u && !be_slab_is_finite_f32((const float*)((const uint8_t*)[ly.ple.conv_st contents] + (size_t)sl * ple_per), ple_per / 4u)) return false;
+                }
+            }
+            if (sl == 0u && mtp.loaded && mtp.kv_len > 0u) {
+                if (mtp.b_h_last && !be_slab_is_finite_f32((const float*)[mtp.b_h_last contents], [mtp.b_h_last length] / 4u)) return false;
+                for (const auto& ml : mtp.layers) {
+                    if (ml.k_scale && ml.v_scale) {
+                        const uint32_t m_hd = ml.hd_ly ? ml.hd_ly : HD;
+                        const uint32_t m_kvh = ml.kvh_ly ? ml.kvh_ly : KVH;
+                        const size_t n_sc = (size_t)std::min(n_tok, mtp.kv_len) * m_kvh * (m_hd >> 5u);
+                        if (!be_slab_is_finite_f32((const float*)[ml.k_scale contents], n_sc)) return false;
+                        if (!be_slab_is_finite_f32((const float*)[ml.v_scale contents], n_sc)) return false;
+                    }
+                }
+            }
+            return true;
+        };
+        auto pack_prefix_state = [&](uint32_t n_tok, BeHostBytes& pay, uint32_t slot_id = 0u) {
             PrefixScalarBag bag;
             std::vector<be_ssd_iov_t> iovs;
-            build_prefix_iovs(n_tok, 0u, bag, iovs);
+            build_prefix_iovs(n_tok, 0u, bag, iovs, slot_id);
             size_t tot = 0u;
             for (const auto& v : iovs) tot += v.len;
             pay.resize(tot);
@@ -34038,12 +35152,19 @@ kernel void be_m5_qmm_nax_64x64(
             }
         };
 
+        auto v2_eff_salt_mix = [&]() -> uint64_t {
+            const uint64_t s = v2_bridge ? v2_bridge->prefix_cache_salt_hash.load(std::memory_order_acquire) : 0ULL;
+            return s ? (s * 0x94D049BB133111EBULL) : 0ULL;
+        };
+
         auto lookup_prefix_lcp = [&](const std::vector<int32_t>& seq, uint32_t& out_hit, double& out_load_ms, const char*& out_tier,
-                                     bool* out_df_restored = nullptr) {
+                                     bool* out_df_restored = nullptr, size_t* out_ssd_read_bytes = nullptr) {
             out_hit = 0u; out_load_ms = 0.0; out_tier = "COLD";
             if (out_df_restored) *out_df_restored = false;
+            if (out_ssd_read_bytes) *out_ssd_read_bytes = 0u;
             if (seq.size() <= 1u || (!use_ram_cache && !has_scache)) return;
-            const uint64_t eff_tag = model_tag ^ (vit.cur_media_hash * 0x9E3779B97F4A7C15ULL) ^ (audio_tower.cur_media_hash * 0xBF58476D1CE4E5B9ULL);
+            /* Wave 27F Bug #3: Mix V2 cache_salt_hash into eff_tag to isolate salted prefix caches 100%! */
+            const uint64_t eff_tag = model_tag ^ v2_eff_salt_mix() ^ (vit.cur_media_hash * 0x9E3779B97F4A7C15ULL) ^ (audio_tower.cur_media_hash * 0xBF58476D1CE4E5B9ULL);
             auto try_restore_drafter = [&](uint32_t ck, uint64_t k_hash, uint64_t lo, uint64_t hi, bool from_ssd) -> bool {
                 if (!df2_prefix_on || !spec_on || (!df2.loaded && !dspark.loaded)) return false;
                 const bool is_dsp = dspark.loaded && !df2.loaded;
@@ -34059,6 +35180,7 @@ kernel void be_m5_qmm_nax_64x64(
                     size_t dgot_b = 0; uint32_t dgot_tok = 0;
                     if (be_ssd_cache_get_iov(&scache, df_key, df_model, lo, hi, ck, diovs.data(), diovs.size(), &dgot_b, &dgot_tok) == 0 &&
                         dgot_b == dpay && dgot_tok == ck) {
+                        if (out_ssd_read_bytes) *out_ssd_read_bytes += dgot_b;
                         if (is_dsp) dspark.kv_len = ck; else df2.kv_len = ck;
                         if (use_ram_cache) {
                             BeHostBytes d_ram(dpay);
@@ -34191,6 +35313,14 @@ kernel void be_m5_qmm_nax_64x64(
                                 }
                             }
                             if (blocks_ok) {
+                                size_t blk_bytes = 0u;
+                                if (n_4k > 0u) {
+                                    std::vector<be_ssd_iov_t> bi_tmp;
+                                    build_4k_block_iovs(0u, kMFlashBlkTok, bi_tmp);
+                                    for (const auto& v : bi_tmp) blk_bytes += v.len;
+                                    blk_bytes *= (size_t)n_4k;
+                                }
+                                if (out_ssd_read_bytes) *out_ssd_read_bytes += got_b + blk_bytes;
                                 apply_prefix_bag(bag);
                                 const bool is_exact_trim = (ck == seq.size());
                                 const uint32_t eff_hit = is_exact_trim ? (ck - 1u) : ck;
@@ -34204,6 +35334,52 @@ kernel void be_m5_qmm_nax_64x64(
                                 out_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
                                 return;
                             }
+                        }
+                    }
+                }
+                /* Wave 27F Bug #1: When exact-turn slots miss (e.g. <think> stripped between turns), probe 4096-token
+                 * aligned immutable blocks (blocks/<hash>.bkb) on pure full-attention models with zero wasted reads! */
+                bool has_any_swa_layer = false;
+                for (const auto& ly : layers) if (ly.window > 0u) { has_any_swa_layer = true; break; }
+                if (!has_recurrent_pfx && !has_any_swa_layer && seq.size() > kMFlashBlkTok) {
+                    const uint32_t max_b = (uint32_t)((seq.size() - 1u) / kMFlashBlkTok);
+                    uint32_t match_b = 0u;
+                    std::vector<uint64_t> blk_hashes;
+                    blk_hashes.reserve(max_b);
+                    for (uint32_t b = 0u; b < max_b; ++b) {
+                        uint64_t blo = 0, bhi = 0;
+                        be_ssd_hash_tokens_128(seq.data(), (size_t)(b + 1u) * kMFlashBlkTok, eff_tag, &blo, &bhi);
+                        const uint64_t bh = blo ^ bhi;
+                        if (has_mflash_async) mflash_async.join_block(bh);
+                        char bpath[1024];
+                        be_ssd_block_path(&scache, bh, bpath, sizeof(bpath));
+                        struct stat bst{};
+                        if (::stat(bpath, &bst) != 0 || bst.st_size < (off_t)sizeof(be_ssd_entry_hdr_t)) break;
+                        blk_hashes.push_back(bh);
+                        match_b = b + 1u;
+                    }
+                    if (match_b > 0u && match_b * kMFlashBlkTok > ram_k) {
+                        std::vector<std::vector<be_ssd_iov_t>> blk_iov_vecs(match_b);
+                        std::vector<const be_ssd_iov_t*> blk_ptrs;
+                        std::vector<size_t> blk_cnts;
+                        size_t blk_tot_b = 0u;
+                        for (uint32_t b = 0u; b < match_b; ++b) {
+                            build_4k_block_iovs(b * kMFlashBlkTok, kMFlashBlkTok, blk_iov_vecs[b]);
+                            for (const auto& v : blk_iov_vecs[b]) blk_tot_b += v.len;
+                            blk_ptrs.push_back(blk_iov_vecs[b].data());
+                            blk_cnts.push_back(blk_iov_vecs[b].size());
+                        }
+                        if (blk_tot_b > 0u &&
+                            be_ssd_block_get_iov_parallel(&scache, blk_hashes.data(), eff_tag,
+                                                          blk_ptrs.data(), blk_cnts.data(), match_b) == 0) {
+                            for (auto& ly : layers) { ly.kv_deq_valid_len = 0u; ly.kv_deq_slot = UINT32_MAX; }
+                            if (mtp.loaded) mtp.kv_len = 0u;
+                            if (out_ssd_read_bytes) *out_ssd_read_bytes += blk_tot_b;
+                            if (out_df_restored) *out_df_restored = false;
+                            out_hit = match_b * kMFlashBlkTok;
+                            out_tier = "SSD";
+                            out_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
+                            return;
                         }
                     }
                 }
@@ -34228,6 +35404,14 @@ kernel void be_m5_qmm_nax_64x64(
                                           bool save_drafter = false, bool async_ok = false) -> uint64_t {
             out_save_ms = 0.0;
             if (n_tok == 0u || (!use_ram_cache && !has_scache)) return 0ULL;
+            if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
+                fprintf(stderr, "METAL_PFX_GUARD: refusing prefix save after GPU command buffer fault\n");
+                return 0ULL;
+            }
+            if (!prefix_state_is_finite(0u, n_tok)) {
+                fprintf(stderr, "METAL_PFX_GUARD: refusing prefix save due to non-finite KV/recurrent state (n_tok=%u)\n", n_tok);
+                return 0ULL;
+            }
             if (has_mflash_async) mflash_async.drain_all();
             if (has_mflash_recycler) mflash_recycler.drain_all();
             if (nax_eng.p_qsa_pool_blocks != nil) {
@@ -34240,9 +35424,12 @@ kernel void be_m5_qmm_nax_64x64(
                     if (penc == nil) { pcb = [queue commandBuffer]; penc = [pcb computeCommandEncoder]; }
                     (void)enc_qsa_pool(penc, ly, 0u, n_tok, n_tok);
                 }
-                if (penc != nil) { [penc endEncoding]; [pcb commit]; [pcb waitUntilCompleted]; }
+                if (penc != nil) {
+                    [penc endEncoding]; [pcb commit];
+                    if (!be_mtl_wait_checked(pcb, "qsa_pool_save")) return 0ULL;
+                }
             }
-            const uint64_t eff_tag = model_tag ^ (vit.cur_media_hash * 0x9E3779B97F4A7C15ULL) ^ (audio_tower.cur_media_hash * 0xBF58476D1CE4E5B9ULL);
+            const uint64_t eff_tag = model_tag ^ v2_eff_salt_mix() ^ (vit.cur_media_hash * 0x9E3779B97F4A7C15ULL) ^ (audio_tower.cur_media_hash * 0xBF58476D1CE4E5B9ULL);
             auto ts0 = std::chrono::steady_clock::now();
             uint64_t lo = 0, hi = 0;
             be_ssd_hash_tokens_128(toks, n_tok, eff_tag, &lo, &hi);
@@ -34474,7 +35661,8 @@ kernel void be_m5_qmm_nax_64x64(
                         if (!layers[li].ple.slot_h1.empty()) { layers[li].ple.slot_h1[0] = v2_snap.p1[li]; layers[li].ple.slot_h2[0] = v2_snap.p2[li]; }
                     }
                 }
-                [bl endEncoding]; [bcb commit]; [bcb waitUntilCompleted];
+                [bl endEncoding]; [bcb commit];
+                (void)be_mtl_wait_checked(bcb, "v2_restore_rec");
             };
 
             struct V2SlotState {
@@ -34509,17 +35697,24 @@ kernel void be_m5_qmm_nax_64x64(
             uint32_t v2_last_lcp_saved_pos = 0u;
             bool v2_loaded_pfx_explicit = false;
             bool v2_df_ready = true;
+            bool v2_mtp_ready = true;
             std::vector<int32_t> v2_sess_tokens;
             BeHostBytes v2_staged_pfx;
             BeHostBytes v2_staged_df_pfx;
+            BeAdaptivePrefillChunker v2_pf_chunker;
+            v2_pf_chunker.init(max_m, L, nax_eng.has_m5_nax, host_ram_bytes,
+                               prefill_chunk_arg >= 64u || getenv("BE_MAX_M") != nullptr);
             uint64_t v2_next_ticket = 1ULL;
             struct V2RingSlot { uint64_t ticket = 0ULL; uint32_t slot = 0u; uint32_t active = 0u; double us = 0.0; };
             V2RingSlot v2_ring[3];
 
-            auto v2_hash_key = [&](const char* key_hex, uint64_t& out_lo, uint64_t& out_hi, uint64_t& out_kh) {
+            auto v2_eff_model_tag = [&]() -> uint64_t {
+                return model_tag ^ v2_eff_salt_mix();
+            };
+            auto v2_hash_key = [&](const char* key_hex, uint64_t eff_tag, uint64_t& out_lo, uint64_t& out_hi, uint64_t& out_kh) {
                 const size_t klen = key_hex ? strlen(key_hex) : 0u;
-                out_lo = be_ssd_fnv1a_64(key_hex, klen) ^ model_tag;
-                out_hi = be_ssd_mix_64(key_hex, klen) ^ (model_tag * 0x9E3779B97F4A7C15ULL);
+                out_lo = be_ssd_fnv1a_64(key_hex, klen) ^ eff_tag;
+                out_hi = be_ssd_mix_64(key_hex, klen) ^ (eff_tag * 0x9E3779B97F4A7C15ULL);
                 out_kh = out_lo ^ out_hi;
             };
             auto v2_stage_prompt_snapshot = [&](uint32_t n_tok) {
@@ -34527,7 +35722,8 @@ kernel void be_m5_qmm_nax_64x64(
                 v2_staged_pfx.reset();
                 v2_staged_df_pfx.reset();
                 if (n_tok == 0u || (!has_scache && !use_ram_cache)) return;
-                pack_prefix_state(n_tok, v2_staged_pfx);
+                if (g_mtl_gpu_faulted.load(std::memory_order_acquire) || !prefix_state_is_finite(0u, n_tok)) return;
+                pack_prefix_state(n_tok, v2_staged_pfx, 0u);
                 if (df2_prefix_on && spec_on && v2_df_ready && (df2.loaded || dspark.loaded)) {
                     const bool is_dsp = dspark.loaded && !df2.loaded;
                     const uint32_t dkvl = is_dsp ? dspark.kv_len : df2.kv_len;
@@ -34589,10 +35785,44 @@ kernel void be_m5_qmm_nax_64x64(
                 int32_t rc = BE_OK;
                 @autoreleasepool {
                     auto t0 = std::chrono::steady_clock::now();
+                    /* Gap #5: Scope NSActivityLatencyCritical strictly around active V2 inference ops! */
+                    const bool v2_is_active_op = (cur_op == BE_V2_OP_PREFILL || cur_op == BE_V2_OP_DECODE ||
+                                                  cur_op == BE_V2_OP_EVAL_LOGITS || cur_op == BE_V2_OP_DECODE_BATCH ||
+                                                  cur_op == BE_V2_OP_DECODE_LOGPROBS || cur_op == BE_V2_OP_DECODE_BATCH_SAMPLED);
+                    BeScopedLatencyActivity v2_lat_guard(v2_is_active_op);
                     /* Only DECODE carries sampling settings. A prompt or a shared step must not use the last chat's. */
                     sample_temp = 0.0f;
                     sample_top_p = 1.0f;
-                    if (cur_op == BE_V2_OP_RESET) {
+                    if (cur_op == BE_V2_OP_UNLOAD) {
+                        /* P0-9: Real GPU unload (keep_alive=0) — drain async I/O and release Metal buffers cleanly! */
+                        if (has_mflash_async) mflash_async.drain_all();
+                        if (has_mflash_recycler) mflash_recycler.drain_all();
+                        ram_cache.purge_all();
+                        v2_staged_pfx.reset();
+                        v2_staged_df_pfx.reset();
+                        v2_sessions.clear();
+                        std::fill(v2_slot_owner.begin(), v2_slot_owner.end(), 0ULL);
+                        v2_logits_row_map.clear();
+                        v2_sess_tokens.clear();
+                        v2_active_sess = 0ULL; v2_sess_pos = 0u; v2_save_pos = 0u; v2_last_lcp_saved_pos = 0u;
+                        v2_loaded_pfx_explicit = false; v2_df_ready = false; v2_mtp_ready = false;
+                        layers.clear();
+                        emb = MetalMatrix{}; head = MetalMatrix{};
+                        df2 = BeMetalDFlash2Drafter{}; dspark = BeMetalDSpark{}; mtp = BeMetalNativeMtp{};
+                        vit = BeMetalVitEncoder{}; audio_tower = BeMetalAudioTower{};
+                        b_x = nil; b_norm = nil; b_q = nil; b_k = nil; b_v = nil; b_ag = nil;
+                        b_attn = nil; b_o = nil; b_gate = nil; b_up = nil; b_act = nil; b_down = nil; b_log = nil;
+                        kv_bytes = 0ULL;
+                        v2_bridge->unloaded.store(true, std::memory_order_release);
+                        memset(&v2_bridge->out_stats, 0, sizeof(v2_bridge->out_stats));
+                        v2_bridge->out_stats.status_code = BE_OK;
+                        v2_bridge->out_stats.phys_footprint_bytes = be_metal_phys_footprint_u64();
+                    } else if (v2_bridge->unloaded.load(std::memory_order_acquire)) {
+                        rc = BE_ERR_UNAVAILABLE;
+                        v2_bridge->out_restored_tokens = 0u;
+                        v2_bridge->out_first_token = -1;
+                    } else if (cur_op == BE_V2_OP_RESET) {
+                        g_mtl_gpu_faulted.store(false, std::memory_order_release);
                         if (v2_bridge->session_id != 0ULL && max_batch > 1u) {
                             auto sit = v2_sessions.find(v2_bridge->session_id);
                             if (sit != v2_sessions.end()) {
@@ -34651,15 +35881,18 @@ kernel void be_m5_qmm_nax_64x64(
                         v2_last_lcp_saved_pos = 0u;
                         v2_loaded_pfx_explicit = false;
                         v2_df_ready = true;
+                        v2_mtp_ready = true;
                         v2_sess_tokens.clear();
                         v2_staged_pfx.reset();
                         v2_staged_df_pfx.reset();
                         uint32_t restored = 0u;
                         size_t read_bytes = 0u;
+                        const bool bypass_rd = (v2_bridge->prefix_bypass_cache_read.load(std::memory_order_acquire) != 0u);
+                        const uint64_t eff_v2_tag = v2_eff_model_tag();
                         uint64_t k_lo = 0, k_hi = 0, k_hash = 0;
-                        v2_hash_key(v2_bridge->cache_key_hex, k_lo, k_hi, k_hash);
+                        v2_hash_key(v2_bridge->cache_key_hex, eff_v2_tag, k_lo, k_hi, k_hash);
                         bool loaded_ok = false;
-                        if (has_scache && scache.slots) {
+                        if (!bypass_rd && has_scache && scache.slots) {
                             if (has_mflash_async && mflash_async.has_key_in_flight(k_hash)) mflash_async.join_key(k_hash);
                             uint32_t si = be_ssd_find_by_key(&scache, k_hash);
                             if (si != BE_SSD_NONE) {
@@ -34667,14 +35900,15 @@ kernel void be_m5_qmm_nax_64x64(
                                 if (ck > 0u && ck < max_seq) {
                                     PrefixScalarBag bag;
                                     std::vector<be_ssd_iov_t> iovs;
-                                    build_prefix_iovs(ck, 0u, bag, iovs);
+                                    build_prefix_iovs(ck, 0u, bag, iovs, 0u);
                                     size_t want_b = 0u;
                                     for (const auto& v : iovs) want_b += v.len;
                                     size_t got_b = 0u; uint32_t got_tok = 0u;
                                     if (want_b > 0u &&
-                                        be_ssd_cache_get_iov(&scache, k_hash, model_tag, k_lo, k_hi, ck, iovs.data(), iovs.size(), &got_b, &got_tok) == 0 &&
+                                        be_ssd_cache_get_iov(&scache, k_hash, eff_v2_tag, k_lo, k_hi, ck, iovs.data(), iovs.size(), &got_b, &got_tok) == 0 &&
                                         got_b == want_b && got_tok == ck) {
                                         apply_prefix_bag(bag);
+                                        if (mtp.loaded && bag.mkvl == 0u) v2_mtp_ready = false;
                                         restored = ck;
                                         read_bytes = got_b;
                                         loaded_ok = true;
@@ -34686,7 +35920,7 @@ kernel void be_m5_qmm_nax_64x64(
                                             const size_t dpay = dsig ? build_drafter_pfx_iovs(is_dsp, ck, diovs) : 0u;
                                             size_t dg_b = 0u; uint32_t dg_t = 0u;
                                             if (dpay > 0u &&
-                                                be_ssd_cache_get_iov(&scache, k_hash ^ salt, model_tag ^ dsig ^ salt, k_lo, k_hi, ck,
+                                                be_ssd_cache_get_iov(&scache, k_hash ^ salt, eff_v2_tag ^ dsig ^ salt, k_lo, k_hi, ck,
                                                                      diovs.data(), diovs.size(), &dg_b, &dg_t) == 0 &&
                                                 dg_b == dpay && dg_t == ck) {
                                                 if (is_dsp) dspark.kv_len = ck; else df2.kv_len = ck;
@@ -34700,13 +35934,14 @@ kernel void be_m5_qmm_nax_64x64(
                                 }
                             }
                         }
-                        if (!loaded_ok && use_ram_cache) {
+                        if (!bypass_rd && !loaded_ok && use_ram_cache) {
                             auto it = ram_cache.by_key.find(k_hash);
                             if (it != ram_cache.by_key.end()) {
                                 const auto& e = *(it->second);
                                 const uint32_t ck = (uint32_t)e.tokens.size();
-                                if (e.model_tag == model_tag && e.tok_lo == k_lo && e.tok_hi == k_hi && ck > 0u && ck < max_seq) {
+                                if (e.model_tag == eff_v2_tag && e.tok_lo == k_lo && e.tok_hi == k_hi && ck > 0u && ck < max_seq) {
                                     restore_ram_entry(ck, e);
+                                    if (mtp.loaded && mtp.kv_len == 0u) v2_mtp_ready = false;
                                     restored = ck;
                                     read_bytes = e.payload.size();
                                     ram_cache.hits++;
@@ -34717,7 +35952,7 @@ kernel void be_m5_qmm_nax_64x64(
                                         const uint64_t dsig = drafter_pfx_sig(is_dsp);
                                         std::vector<be_ssd_iov_t> diovs;
                                         const size_t dpay = dsig ? build_drafter_pfx_iovs(is_dsp, ck, diovs) : 0u;
-                                        const BeMetalRamPfxEntry* de = dpay ? ram_cache.find_exact(k_hash ^ salt, model_tag ^ dsig ^ salt, k_lo, k_hi, ck) : nullptr;
+                                        const BeMetalRamPfxEntry* de = dpay ? ram_cache.find_exact(k_hash ^ salt, eff_v2_tag ^ dsig ^ salt, k_lo, k_hi, ck) : nullptr;
                                         if (de && de->payload.size() == dpay) {
                                             const uint8_t* rp = de->payload.data();
                                             for (const auto& v : diovs) { memcpy(v.ptr, rp, v.len); rp += v.len; }
@@ -34755,18 +35990,22 @@ kernel void be_m5_qmm_nax_64x64(
                             const int32_t* pids = v2_bridge->prompt_ids;
                             const uint32_t plen = v2_bridge->prompt_len;
                             const uint64_t sid = v2_bridge->session_id;
+                            const bool bypass_rd = (v2_bridge->prefix_bypass_cache_read.load(std::memory_order_acquire) != 0u);
+                            g_mtl_gpu_faulted.store(false, std::memory_order_release);
                             bool is_new_slot = false;
                             uint32_t sl = (max_batch > 1u && sid != 0ULL) ? v2_get_or_alloc_slot(sid, is_new_slot) : 0u;
                             if (sl > 0u) {
                                 /* Multi-slot concurrent session prefill on dedicated KV slot sl in [1..max_batch-1] */
                                 auto& st = v2_sessions[sid];
                                 uint32_t lcp = 0u;
-                                if (!v2_has_rec && !st.tokens.empty() && st.pos == (uint32_t)st.tokens.size()) {
-                                    uint32_t lim = std::min<uint32_t>((uint32_t)st.tokens.size(), plen - 1u);
-                                    while (lcp < lim && st.tokens[lcp] == pids[lcp]) ++lcp;
-                                } else if (v2_has_rec && st.pos == (uint32_t)st.tokens.size() && st.pos > 0u && st.pos < plen &&
-                                           memcmp(st.tokens.data(), pids, (size_t)st.pos * sizeof(int32_t)) == 0) {
-                                    lcp = st.pos;
+                                if (!bypass_rd) {
+                                    if (!v2_has_rec && !st.tokens.empty() && st.pos == (uint32_t)st.tokens.size()) {
+                                        uint32_t lim = std::min<uint32_t>((uint32_t)st.tokens.size(), plen - 1u);
+                                        while (lcp < lim && st.tokens[lcp] == pids[lcp]) ++lcp;
+                                    } else if (v2_has_rec && st.pos == (uint32_t)st.tokens.size() && st.pos > 0u && st.pos < plen &&
+                                               memcmp(st.tokens.data(), pids, (size_t)st.pos * sizeof(int32_t)) == 0) {
+                                        lcp = st.pos;
+                                    }
                                 }
                                 if (plen >= max_seq) {
                                     rc = BE_ERR_INVALID_ARG;
@@ -34777,37 +36016,43 @@ kernel void be_m5_qmm_nax_64x64(
                                     uint32_t rem = plen - hit_before;
                                     int32_t first_tok = 0;
                                     while (rem > 0u) {
-                                        uint32_t ch = std::min(rem, max_m);
+                                        uint32_t ch = v2_pf_chunker.next(rem);
                                         bool is_last = (ch == rem);
+                                        auto tc0 = std::chrono::steady_clock::now();
                                         first_tok = step_multi(pids + cur, ch, cur, false, nullptr, is_last,
                                                                nullptr, nil, 0, nil, 0, false, false, false, false,
                                                                nullptr, nullptr, nullptr, sl);
+                                        v2_pf_chunker.observe(ch, std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count());
+                                        if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) { rc = BE_ERR_DISPATCH_FAILED; break; }
                                         cur += ch; rem -= ch;
                                     }
-                                    st.pos = plen;
-                                    st.tokens.assign(pids, pids + plen);
-                                    st.last_prefill_token = pids[plen - 1u];
-                                    st.just_prefilled = true;
-                                    v2_logits_row_map.clear();
-                                    v2_logits_row_map[sid] = 0u;
-                                    double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-                                    v2_bridge->out_first_token = first_tok;
-                                    memset(&v2_bridge->out_stats, 0, sizeof(v2_bridge->out_stats));
-                                    v2_bridge->out_stats.emitted_count = 1u;
-                                    v2_bridge->out_stats.prefix_hit_tokens = hit_before;
-                                    v2_bridge->out_stats.status_code = BE_OK;
-                                    v2_bridge->out_stats.ttft_or_step_us = us;
-                                    v2_bridge->out_stats.phys_footprint_bytes = be_metal_phys_footprint_u64();
-                                    v2_bridge->out_stats.kv_bytes_resident = kv_bytes;
-                                    v2_bridge->out_stats.total_tokens_in_ctx = st.pos;
+                                    if (rc == BE_OK) {
+                                        st.pos = plen;
+                                        st.tokens.assign(pids, pids + plen);
+                                        st.last_prefill_token = pids[plen - 1u];
+                                        st.just_prefilled = true;
+                                        v2_logits_row_map.clear();
+                                        v2_logits_row_map[sid] = 0u;
+                                        double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                                        v2_bridge->out_first_token = first_tok;
+                                        memset(&v2_bridge->out_stats, 0, sizeof(v2_bridge->out_stats));
+                                        v2_bridge->out_stats.emitted_count = 1u;
+                                        v2_bridge->out_stats.prefix_hit_tokens = hit_before;
+                                        v2_bridge->out_stats.status_code = BE_OK;
+                                        v2_bridge->out_stats.ttft_or_step_us = us;
+                                        v2_bridge->out_stats.phys_footprint_bytes = be_metal_phys_footprint_u64();
+                                        v2_bridge->out_stats.kv_bytes_resident = kv_bytes;
+                                        v2_bridge->out_stats.total_tokens_in_ctx = st.pos;
+                                    }
                                 }
                             } else {
-                                /* Slot-0 Token-LCP Multi-Turn Prefix Cache (P0-14):
+                                /* Slot-0 Token-LCP Multi-Turn Prefix Cache (P0-14 + Wave 27F Bugs #1/#2/#3):
                                  *   1) Backwards-compatible explicit LOAD_PFX + delta PREFILL
                                  *   2) Instant in-VRAM token-LCP reuse for same-session multi-turn chats
-                                 *   3) Automatic L1 4K-slab RAM + L2 Direct-IO SSD token-LCP hit across sessions! */
+                                 *   3) Automatic L1 4K-slab RAM + L2 Direct-IO SSD token-LCP + 4K block hit across sessions! */
                                 uint32_t hit_before = 0u;
-                                bool explicit_delta = (v2_loaded_pfx_explicit && sid == v2_active_sess);
+                                size_t lcp_ssd_rd_bytes = 0u;
+                                bool explicit_delta = (!bypass_rd && v2_loaded_pfx_explicit && sid == v2_active_sess);
                                 if (explicit_delta) {
                                     hit_before = v2_sess_pos;
                                     v2_loaded_pfx_explicit = false;
@@ -34816,17 +36061,18 @@ kernel void be_m5_qmm_nax_64x64(
                                     rc = BE_ERR_INVALID_ARG;
                                 } else {
                                     uint32_t vram_lcp = 0u;
-                                    if ((sid == v2_active_sess || (max_batch > 1u && v2_slot_owner[0] == sid)) && v2_sess_pos > 0u && v2_sess_tokens.size() == (size_t)v2_sess_pos) {
+                                    if (!bypass_rd && (sid == v2_active_sess || (max_batch > 1u && v2_slot_owner[0] == sid)) && v2_sess_pos > 0u && v2_sess_tokens.size() == (size_t)v2_sess_pos) {
                                         uint32_t lim = std::min<uint32_t>(v2_sess_pos, plen - 1u);
                                         while (vram_lcp < lim && v2_sess_tokens[vram_lcp] == pids[vram_lcp]) ++vram_lcp;
                                     }
-                                    const bool can_reuse_vram = (vram_lcp > 0u) && (!v2_has_rec || vram_lcp == v2_sess_pos);
+                                    const bool can_reuse_vram = !bypass_rd && (vram_lcp > 0u) && (!v2_has_rec || vram_lcp == v2_sess_pos);
                                     if (can_reuse_vram) {
                                         hit_before = vram_lcp;
                                         v2_sess_pos = vram_lcp;
                                         v2_sess_tokens.resize(vram_lcp);
                                         if (df2.loaded && df2.kv_len != vram_lcp) v2_df_ready = false;
                                         if (dspark.loaded && dspark.kv_len != vram_lcp) v2_df_ready = false;
+                                        if (mtp.loaded && mtp.kv_len < vram_lcp) v2_mtp_ready = false;
                                     } else {
                                         v2_flush_slot0_lcp_checkpoint();
                                         if (max_batch > 1u) reset_slot_state(0u, true);
@@ -34836,16 +36082,17 @@ kernel void be_m5_qmm_nax_64x64(
                                         v2_save_pos = 0u;
                                         v2_last_lcp_saved_pos = 0u;
                                         v2_df_ready = true;
+                                        v2_mtp_ready = true;
                                         v2_sess_tokens.clear();
                                         v2_staged_pfx.reset();
                                         v2_staged_df_pfx.reset();
-                                        if ((use_ram_cache || has_scache) && plen > 1u) {
+                                        if (!bypass_rd && (use_ram_cache || has_scache) && plen > 1u) {
                                             std::vector<int32_t> pvec(pids, pids + plen);
                                             uint32_t lcp_hit = 0u;
                                             double lcp_load_ms = 0.0;
                                             const char* lcp_tier = "COLD";
                                             bool lcp_df_ok = false;
-                                            lookup_prefix_lcp(pvec, lcp_hit, lcp_load_ms, lcp_tier, &lcp_df_ok);
+                                            lookup_prefix_lcp(pvec, lcp_hit, lcp_load_ms, lcp_tier, &lcp_df_ok, &lcp_ssd_rd_bytes);
                                             if (lcp_hit > 0u && lcp_hit < plen) {
                                                 hit_before = lcp_hit;
                                                 v2_sess_pos = lcp_hit;
@@ -34856,6 +36103,7 @@ kernel void be_m5_qmm_nax_64x64(
                                                     if (lcp_df_ok && df2.loaded) df2.kv_len = lcp_hit;
                                                     if (lcp_df_ok && dspark.loaded) dspark.kv_len = lcp_hit;
                                                 }
+                                                if (mtp.loaded && mtp.kv_len < lcp_hit) v2_mtp_ready = false;
                                             }
                                         }
                                     }
@@ -34866,70 +36114,107 @@ kernel void be_m5_qmm_nax_64x64(
                                     const uint32_t total_end = explicit_delta ? (hit_before + plen) : plen;
                                     const bool use_df2_s = spec_on && df2.loaded && v2_df_ready;
                                     const bool use_dsp_s = spec_on && dspark.loaded && v2_df_ready;
+                                    const bool use_mtp_pf = mtp.loaded && v2_mtp_ready;
                                     int32_t first_tok = 0;
                                     if (delta_len > 1u && (has_scache || use_ram_cache)) {
                                         uint32_t rem = delta_len - 1u, cur = delta_off;
                                         while (rem > 0u) {
-                                            uint32_t ch = std::min(rem, max_m);
+                                            uint32_t ch = v2_pf_chunker.next(rem);
                                             bool need_df = (use_df2_s && (v2_sess_pos + ch + df2.sliding_window > total_end)) ||
                                                            (use_dsp_s && (dspark.sliding_window == 0u || (v2_sess_pos + ch + dspark.sliding_window > total_end)));
-                                            (void)step_multi(pids + cur, ch, v2_sess_pos, false, nullptr, false, nullptr, nil, 0, nil, 0, false, need_df, false, mtp.loaded);
+                                            auto tc0 = std::chrono::steady_clock::now();
+                                            (void)step_multi(pids + cur, ch, v2_sess_pos, false, nullptr, false, nullptr, nil, 0, nil, 0, false, need_df, false, use_mtp_pf);
+                                            v2_pf_chunker.observe(ch, std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count());
+                                            if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) { rc = BE_ERR_DISPATCH_FAILED; break; }
                                             if (use_df2_s) { if (need_df) df2_commit_taps(ch); else df2.kv_len += ch; }
                                             if (use_dsp_s) { if (need_df) dspark_commit_taps(ch); else dspark.kv_len += ch; }
+                                            /* P0-M10: Populate Native MTP KV & b_h_last in V2 server prefill BEFORE checkpoint & first decode! */
+                                            if (use_mtp_pf) {
+                                                if (v2_sess_pos > 0u && mtp.kv_len >= v2_sess_pos - 1u) {
+                                                    mtp_commit(1u, mtp.b_h_last, 0, pids + cur, v2_sess_pos - 1u);
+                                                }
+                                                if (ch > 1u) mtp_commit(ch - 1u, mtp.b_h_cap, 0, pids + cur + 1u, v2_sess_pos);
+                                                mtp_copy_row_to_last(mtp.b_h_cap, ch - 1u);
+                                            }
                                             v2_sess_pos += ch; cur += ch; rem -= ch;
                                         }
-                                        if (!explicit_delta && v2_sess_pos > v2_last_lcp_saved_pos) {
-                                            double sms = 0.0;
-                                            (void)save_prefix_checkpoint(pids, v2_sess_pos, 0ULL, sms, use_df2_s || use_dsp_s, false);
-                                            v2_last_lcp_saved_pos = v2_sess_pos;
+                                        if (rc == BE_OK) {
+                                            if (!explicit_delta && v2_sess_pos > v2_last_lcp_saved_pos) {
+                                                double sms = 0.0;
+                                                (void)save_prefix_checkpoint(pids, v2_sess_pos, 0ULL, sms, use_df2_s || use_dsp_s, false);
+                                                v2_last_lcp_saved_pos = v2_sess_pos;
+                                            }
+                                            v2_stage_prompt_snapshot(v2_sess_pos);
+                                            first_tok = step_multi(pids + (delta_off + delta_len - 1u), 1u, v2_sess_pos, false, nullptr, true, nullptr, nil, 0, nil, 0, false, use_df2_s || use_dsp_s, false, use_mtp_pf);
+                                            if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
+                                                rc = BE_ERR_DISPATCH_FAILED;
+                                            } else {
+                                                if (use_df2_s) df2_commit_taps(1u);
+                                                if (use_dsp_s) dspark_commit_taps(1u);
+                                                if (use_mtp_pf) {
+                                                    if (v2_sess_pos > 0u && mtp.kv_len >= v2_sess_pos - 1u) {
+                                                        mtp_commit(1u, mtp.b_h_last, 0, pids + (delta_off + delta_len - 1u), v2_sess_pos - 1u);
+                                                    }
+                                                    mtp_copy_row_to_last(mtp.b_h_cap, 0u);
+                                                }
+                                                v2_sess_pos += 1u;
+                                            }
                                         }
-                                        v2_stage_prompt_snapshot(v2_sess_pos);
-                                        first_tok = step_multi(pids + (delta_off + delta_len - 1u), 1u, v2_sess_pos, false, nullptr, true, nullptr, nil, 0, nil, 0, false, use_df2_s || use_dsp_s, false, mtp.loaded);
-                                        if (use_df2_s) df2_commit_taps(1u);
-                                        if (use_dsp_s) dspark_commit_taps(1u);
-                                        v2_sess_pos += 1u;
                                     } else {
                                         uint32_t rem = delta_len, cur = delta_off;
                                         while (rem > 0u) {
-                                            uint32_t ch = std::min(rem, max_m);
+                                            uint32_t ch = v2_pf_chunker.next(rem);
                                             bool is_last = (ch == rem);
                                             bool need_df = (use_df2_s && (v2_sess_pos + ch + df2.sliding_window > total_end)) ||
                                                            (use_dsp_s && (dspark.sliding_window == 0u || (v2_sess_pos + ch + dspark.sliding_window > total_end)));
-                                            first_tok = step_multi(pids + cur, ch, v2_sess_pos, false, nullptr, is_last, nullptr, nil, 0, nil, 0, false, need_df, false, mtp.loaded);
+                                            auto tc0 = std::chrono::steady_clock::now();
+                                            first_tok = step_multi(pids + cur, ch, v2_sess_pos, false, nullptr, is_last, nullptr, nil, 0, nil, 0, false, need_df, false, use_mtp_pf);
+                                            v2_pf_chunker.observe(ch, std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count());
+                                            if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) { rc = BE_ERR_DISPATCH_FAILED; break; }
                                             if (use_df2_s) { if (need_df) df2_commit_taps(ch); else df2.kv_len += ch; }
                                             if (use_dsp_s) { if (need_df) dspark_commit_taps(ch); else dspark.kv_len += ch; }
+                                            if (use_mtp_pf) {
+                                                if (v2_sess_pos > 0u && mtp.kv_len >= v2_sess_pos - 1u) {
+                                                    mtp_commit(1u, mtp.b_h_last, 0, pids + cur, v2_sess_pos - 1u);
+                                                }
+                                                if (ch > 1u) mtp_commit(ch - 1u, mtp.b_h_cap, 0, pids + cur + 1u, v2_sess_pos);
+                                                mtp_copy_row_to_last(mtp.b_h_cap, ch - 1u);
+                                            }
                                             v2_sess_pos += ch; cur += ch; rem -= ch;
                                         }
-                                        if (v2_save_pos == 0u && v2_sess_pos > 0u) {
+                                        if (rc == BE_OK && v2_save_pos == 0u && v2_sess_pos > 0u) {
                                             uint32_t stg_n = (!v2_has_rec && v2_sess_pos >= 2u) ? (v2_sess_pos - 1u) : v2_sess_pos;
                                             v2_stage_prompt_snapshot(stg_n);
                                         }
                                     }
-                                    if (!explicit_delta) {
-                                        v2_sess_tokens.assign(pids, pids + plen);
+                                    if (rc == BE_OK) {
+                                        if (!explicit_delta) {
+                                            v2_sess_tokens.assign(pids, pids + plen);
+                                        }
+                                        v2_slot_owner[0] = sid;
+                                        v2_sessions[sid] = V2SlotState{ 0u, v2_sess_pos, v2_sess_tokens, pids[plen - 1u], true };
+                                        v2_logits_row_map.clear();
+                                        v2_logits_row_map[sid] = 0u;
+                                        if (df2.loaded) { df2.note_tokens(pids, plen); df2.note_token(first_tok); }
+                                        if (dspark.loaded) { dspark.note_tokens(pids, plen); dspark.note_token(first_tok); }
+                                        if (mtp.loaded) { mtp.note_tokens(pids, plen); mtp.note_token(first_tok); mtp_depth_ctrl.restored_prefix = (hit_before > 0u); }
+                                        if (spec_on) {
+                                            suffix_copy.reset();
+                                            suffix_copy.push_tokens(pids, plen, false);
+                                            if (first_tok >= 0) suffix_copy.push((uint32_t)first_tok, false);
+                                        }
+                                        double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                                        v2_bridge->out_first_token = first_tok;
+                                        memset(&v2_bridge->out_stats, 0, sizeof(v2_bridge->out_stats));
+                                        v2_bridge->out_stats.emitted_count = 1u;
+                                        v2_bridge->out_stats.prefix_hit_tokens = hit_before;
+                                        v2_bridge->out_stats.ssd_read_bytes = (uint64_t)lcp_ssd_rd_bytes;
+                                        v2_bridge->out_stats.status_code = BE_OK;
+                                        v2_bridge->out_stats.ttft_or_step_us = us;
+                                        v2_bridge->out_stats.phys_footprint_bytes = be_metal_phys_footprint_u64();
+                                        v2_bridge->out_stats.kv_bytes_resident = kv_bytes;
+                                        v2_bridge->out_stats.total_tokens_in_ctx = v2_sess_pos;
                                     }
-                                    v2_slot_owner[0] = sid;
-                                    v2_sessions[sid] = V2SlotState{ 0u, v2_sess_pos, v2_sess_tokens, pids[plen - 1u], true };
-                                    v2_logits_row_map.clear();
-                                    v2_logits_row_map[sid] = 0u;
-                                    if (df2.loaded) { df2.note_tokens(pids, plen); df2.note_token(first_tok); }
-                                    if (dspark.loaded) { dspark.note_tokens(pids, plen); dspark.note_token(first_tok); }
-                                    if (mtp.loaded) { mtp.note_tokens(pids, plen); mtp.note_token(first_tok); mtp_depth_ctrl.restored_prefix = (hit_before > 0u); }
-                                    if (spec_on) {
-                                        suffix_copy.reset();
-                                        suffix_copy.push_tokens(pids, plen, false);
-                                        if (first_tok >= 0) suffix_copy.push((uint32_t)first_tok, false);
-                                    }
-                                    double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-                                    v2_bridge->out_first_token = first_tok;
-                                    memset(&v2_bridge->out_stats, 0, sizeof(v2_bridge->out_stats));
-                                    v2_bridge->out_stats.emitted_count = 1u;
-                                    v2_bridge->out_stats.prefix_hit_tokens = hit_before;
-                                    v2_bridge->out_stats.status_code = BE_OK;
-                                    v2_bridge->out_stats.ttft_or_step_us = us;
-                                    v2_bridge->out_stats.phys_footprint_bytes = be_metal_phys_footprint_u64();
-                                    v2_bridge->out_stats.kv_bytes_resident = kv_bytes;
-                                    v2_bridge->out_stats.total_tokens_in_ctx = v2_sess_pos;
                                 }
                             }
                         }
@@ -34974,7 +36259,7 @@ kernel void be_m5_qmm_nax_64x64(
                             const bool spec_temp_ok = (sample_temp <= 1e-6f) || exact_spec_sampler.ready;
                             const bool use_df2_s = spec_on && df2.loaded && v2_df_ready && spec_temp_ok;
                             const bool use_dsp_s = spec_on && dspark.loaded && v2_df_ready && spec_temp_ok;
-                            const bool use_mtp_s = spec_on && mtp.loaded && !use_df2_s && !use_dsp_s && spec_temp_ok;
+                            const bool use_mtp_s = spec_on && mtp.loaded && v2_mtp_ready && !use_df2_s && !use_dsp_s && spec_temp_ok;
                             uint32_t emitted = 0u, acc_cnt = 0u;
                             const uint32_t cap_out = std::min<uint32_t>(v2_bridge->max_out_tokens, (max_seq > v2_sess_pos + 2u) ? (max_seq - v2_sess_pos - 2u) : 1u);
                             int32_t cur_tok = v2_bridge->last_token;
@@ -34995,7 +36280,8 @@ kernel void be_m5_qmm_nax_64x64(
                                             ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
                                             : [cb computeCommandEncoder];
                                         dspark_enc_propose(enc, cur_tok, k_prop, v2_sess_pos);
-                                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                                        [enc endEncoding]; [cb commit];
+                                        (void)be_mtl_wait_checked(cb, "v2_dspark_propose");
                                         ac.reset(); g_use_conc = saved_conc;
                                         const int32_t* dp = (const int32_t*)[dspark.b_out_ids contents];
                                         uint32_t eff_k = ((const uint32_t*)[dspark.b_eff_k contents])[0];
@@ -35585,61 +36871,90 @@ kernel void be_m5_qmm_nax_64x64(
                                 v2_bridge->out_stats.total_tokens_in_ctx = total_ctx;
                             }
                         }
-                    } else if (cur_op == BE_V2_OP_SAVE_PFX && v2_slot_owner[0] != v2_bridge->session_id) {
-                        /* Only slot 0's state can be packed. A chat in another slot would store somebody else's under its own key. */
-                        rc = BE_ERR_UNSUPPORTED;
                     } else if (cur_op == BE_V2_OP_SAVE_PFX) {
-                        uint32_t n_tok = (v2_save_pos > 0u) ? v2_save_pos : v2_sess_pos;
-                        size_t written_b = 0u;
-                        if (n_tok > 0u && (has_scache || use_ram_cache)) {
-                            if (v2_staged_pfx.empty()) pack_prefix_state(n_tok, v2_staged_pfx);
-                            uint64_t k_lo = 0, k_hi = 0, k_hash = 0;
-                            v2_hash_key(v2_bridge->cache_key_hex, k_lo, k_hi, k_hash);
-                            bool ssd_ok = false;
-                            if (has_scache && !v2_staged_pfx.empty()) {
-                                ssd_ok = (be_ssd_cache_put_tagged_flags(&scache, k_hash, 0ULL, n_tok, model_tag, k_lo, k_hi,
-                                                                        v2_staged_pfx.data(), v2_staged_pfx.size(), 0u, ssd_put_flags) == 0);
-                                if (ssd_ok) written_b += v2_staged_pfx.size();
+                        /* P1-8 + P0-8: Multi-slot BE_V2_OP_SAVE_PFX with NaN/Inf & GPU-fault guard + cache_salt_hash isolation! */
+                        uint32_t save_sl = 0u;
+                        uint32_t n_tok = 0u;
+                        bool has_slot_sess = false;
+                        if (v2_slot_owner[0] == v2_bridge->session_id || (v2_bridge->session_id == 0ULL && v2_sess_pos > 0u)) {
+                            save_sl = 0u;
+                            n_tok = (v2_save_pos > 0u) ? v2_save_pos : v2_sess_pos;
+                            has_slot_sess = true;
+                        } else {
+                            auto sit = v2_sessions.find(v2_bridge->session_id);
+                            if (sit != v2_sessions.end() && sit->second.slot_id < max_batch) {
+                                save_sl = sit->second.slot_id;
+                                n_tok = (!v2_has_rec && sit->second.pos >= 2u) ? (sit->second.pos - 1u) : sit->second.pos;
+                                has_slot_sess = true;
                             }
-                            if (use_ram_cache && !v2_staged_pfx.empty()) {
-                                std::vector<int32_t> dummy_t(n_tok, 0);
-                                BeHostBytes copy_p(v2_staged_pfx.size());
-                                memcpy(copy_p.data(), v2_staged_pfx.data(), v2_staged_pfx.size());
-                                ram_cache.put(k_hash, model_tag, k_lo, k_hi, dummy_t.data(), n_tok, std::move(copy_p));
-                                if (!ssd_ok) written_b += v2_staged_pfx.size();
-                            }
-                            if (df2_prefix_on && !v2_staged_df_pfx.empty() && (df2.loaded || dspark.loaded)) {
-                                const bool is_dsp = dspark.loaded && !df2.loaded;
-                                const uint64_t salt = is_dsp ? kDspkPfxSalt : kDf2PfxSalt;
-                                const uint64_t dsig = drafter_pfx_sig(is_dsp);
-                                if (dsig) {
-                                    if (ssd_ok && has_scache) {
-                                        const uint64_t both = be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + v2_staged_pfx.size()) +
-                                                              be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + v2_staged_df_pfx.size());
-                                        if (both <= scache.low_watermark_bytes &&
-                                            be_ssd_cache_put_tagged_flags(&scache, k_hash ^ salt, 0ULL, n_tok, model_tag ^ dsig ^ salt,
-                                                                          k_lo, k_hi, v2_staged_df_pfx.data(), v2_staged_df_pfx.size(), 0u,
-                                                                          allow_expsplit ? BE_SSD_FLAG_EXPSPLIT_BF16 : BE_SSD_FLAG_NONE) == 0) {
-                                            written_b += v2_staged_df_pfx.size();
+                        }
+                        if (!has_slot_sess) {
+                            rc = BE_ERR_INVALID_ARG;
+                        } else if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
+                            rc = BE_ERR_DISPATCH_FAILED;
+                        } else if (n_tok > 0u && !prefix_state_is_finite(save_sl, n_tok)) {
+                            fprintf(stderr, "METAL_PFX_GUARD: aborting BE_V2_OP_SAVE_PFX (slot=%u, n_tok=%u) due to non-finite KV/recurrent state\n", save_sl, n_tok);
+                            rc = BE_ERR_NON_FINITE_STATE;
+                        } else {
+                            size_t written_b = 0u;
+                            if (n_tok > 0u && (has_scache || use_ram_cache)) {
+                                BeHostBytes local_slot_pfx;
+                                BeHostBytes* pay_ptr = &v2_staged_pfx;
+                                if (save_sl != 0u) {
+                                    pack_prefix_state(n_tok, local_slot_pfx, save_sl);
+                                    pay_ptr = &local_slot_pfx;
+                                } else if (v2_staged_pfx.empty()) {
+                                    pack_prefix_state(n_tok, v2_staged_pfx, 0u);
+                                }
+                                const uint64_t eff_v2_tag = v2_eff_model_tag();
+                                uint64_t k_lo = 0, k_hi = 0, k_hash = 0;
+                                v2_hash_key(v2_bridge->cache_key_hex, eff_v2_tag, k_lo, k_hi, k_hash);
+                                bool ssd_ok = false;
+                                if (has_scache && !pay_ptr->empty()) {
+                                    ssd_ok = (be_ssd_cache_put_tagged_flags(&scache, k_hash, 0ULL, n_tok, eff_v2_tag, k_lo, k_hi,
+                                                                            pay_ptr->data(), pay_ptr->size(), 0u, ssd_put_flags) == 0);
+                                    if (ssd_ok) written_b += pay_ptr->size();
+                                }
+                                if (use_ram_cache && !pay_ptr->empty()) {
+                                    std::vector<int32_t> dummy_t(n_tok, 0);
+                                    BeHostBytes copy_p(pay_ptr->size());
+                                    memcpy(copy_p.data(), pay_ptr->data(), pay_ptr->size());
+                                    ram_cache.put(k_hash, eff_v2_tag, k_lo, k_hi, dummy_t.data(), n_tok, std::move(copy_p));
+                                    if (!ssd_ok) written_b += pay_ptr->size();
+                                }
+                                if (save_sl == 0u && df2_prefix_on && !v2_staged_df_pfx.empty() && (df2.loaded || dspark.loaded)) {
+                                    const bool is_dsp = dspark.loaded && !df2.loaded;
+                                    const uint64_t salt = is_dsp ? kDspkPfxSalt : kDf2PfxSalt;
+                                    const uint64_t dsig = drafter_pfx_sig(is_dsp);
+                                    if (dsig) {
+                                        if (ssd_ok && has_scache) {
+                                            const uint64_t both = be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + pay_ptr->size()) +
+                                                                  be_ssd_align_up(sizeof(be_ssd_entry_hdr_t) + v2_staged_df_pfx.size());
+                                            if (both <= scache.low_watermark_bytes &&
+                                                be_ssd_cache_put_tagged_flags(&scache, k_hash ^ salt, 0ULL, n_tok, eff_v2_tag ^ dsig ^ salt,
+                                                                              k_lo, k_hi, v2_staged_df_pfx.data(), v2_staged_df_pfx.size(), 0u,
+                                                                              allow_expsplit ? BE_SSD_FLAG_EXPSPLIT_BF16 : BE_SSD_FLAG_NONE) == 0) {
+                                                written_b += v2_staged_df_pfx.size();
+                                            }
                                         }
-                                    }
-                                    if (use_ram_cache) {
-                                        std::vector<int32_t> dummy_t(n_tok, 0);
-                                        BeHostBytes copy_d(v2_staged_df_pfx.size());
-                                        memcpy(copy_d.data(), v2_staged_df_pfx.data(), v2_staged_df_pfx.size());
-                                        ram_cache.put(k_hash ^ salt, model_tag ^ dsig ^ salt, k_lo, k_hi, dummy_t.data(), n_tok, std::move(copy_d));
+                                        if (use_ram_cache) {
+                                            std::vector<int32_t> dummy_t(n_tok, 0);
+                                            BeHostBytes copy_d(v2_staged_df_pfx.size());
+                                            memcpy(copy_d.data(), v2_staged_df_pfx.data(), v2_staged_df_pfx.size());
+                                            ram_cache.put(k_hash ^ salt, eff_v2_tag ^ dsig ^ salt, k_lo, k_hi, dummy_t.data(), n_tok, std::move(copy_d));
+                                        }
                                     }
                                 }
                             }
+                            double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                            memset(&v2_bridge->out_stats, 0, sizeof(v2_bridge->out_stats));
+                            v2_bridge->out_stats.status_code = BE_OK;
+                            v2_bridge->out_stats.ttft_or_step_us = us;
+                            v2_bridge->out_stats.phys_footprint_bytes = be_metal_phys_footprint_u64();
+                            v2_bridge->out_stats.kv_bytes_resident = kv_bytes;
+                            v2_bridge->out_stats.ssd_write_bytes = (uint64_t)written_b;
+                            v2_bridge->out_stats.total_tokens_in_ctx = n_tok;
                         }
-                        double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-                        memset(&v2_bridge->out_stats, 0, sizeof(v2_bridge->out_stats));
-                        v2_bridge->out_stats.status_code = BE_OK;
-                        v2_bridge->out_stats.ttft_or_step_us = us;
-                        v2_bridge->out_stats.phys_footprint_bytes = be_metal_phys_footprint_u64();
-                        v2_bridge->out_stats.kv_bytes_resident = kv_bytes;
-                        v2_bridge->out_stats.ssd_write_bytes = (uint64_t)written_b;
-                        v2_bridge->out_stats.total_tokens_in_ctx = n_tok;
                     } else if (cur_op == BE_V2_OP_SUBMIT_STEP) {
                         uint32_t rs = v2_bridge->ring_slot;
                         if (rs >= 3u) {
@@ -35880,7 +37195,7 @@ kernel void be_m5_qmm_nax_64x64(
             for (const auto& bp : rec_save_blits) {
                 [bl copyFromBuffer:bp.first sourceOffset:0 toBuffer:bp.second destinationOffset:0 size:[bp.first length]];
             }
-            [bl endEncoding]; [bcb commit]; [bcb waitUntilCompleted];
+            [bl endEncoding]; [bcb commit]; (void)be_mtl_wait_checked(bcb, "save_rec_blit");
         };
         auto restore_rec = [&]() {
             if (!has_recurrent) return;
@@ -35913,7 +37228,7 @@ kernel void be_m5_qmm_nax_64x64(
                     [bl copyFromBuffer:snap.ple_c[li] sourceOffset:0 toBuffer:layers[li].ple.conv_st destinationOffset:0 size:[layers[li].ple.conv_st length]];
                 }
             }
-            [bl endEncoding]; [bcb commit]; [bcb waitUntilCompleted];
+            [bl endEncoding]; [bcb commit]; (void)be_mtl_wait_checked(bcb, "save_rec_blit");
         };
 
         bool can_fast_rec_replay = spec_on && has_recurrent && nax_eng.p_gdn_m1_conv_qk && nax_eng.p_gdn_m1_recur_vrow;
@@ -36068,7 +37383,7 @@ kernel void be_m5_qmm_nax_64x64(
                 ? [rcb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
                 : [rcb computeCommandEncoder];
             replay_rec_fast_enc(renc, n_commit, batch_toks);
-            [renc endEncoding]; [rcb commit]; [rcb waitUntilCompleted];
+            [renc endEncoding]; [rcb commit]; (void)be_mtl_wait_checked(rcb, "replay_rec_fast");
             g_use_conc = saved_conc;
         };
 
@@ -36185,16 +37500,16 @@ kernel void be_m5_qmm_nax_64x64(
                 vit.cur_vis_cursor = seen_v;
                 if (df2.loaded) df2.kv_len = sp_hit;
                 if (dspark.loaded) dspark.kv_len = sp_hit;
-                if (mtp.loaded) mtp.kv_len = sp_hit;
+                const bool vl_mtp_ok = mtp.loaded && (sp_hit == 0u || mtp.kv_len >= sp_hit);
                 uint32_t srem = (uint32_t)(vl_b_t1.size() - sp_hit), scur = sp_hit;
                 int32_t st0 = 0;
                 while (srem > 0u) {
                     uint32_t ch = std::min(srem, max_m);
-                    st0 = step_multi(vl_b_t1.data() + scur, ch, scur, false, nullptr, ch == srem, nullptr, nil, 0, nil, 0, false, df2.loaded || dspark.loaded, false, mtp.loaded);
+                    st0 = step_multi(vl_b_t1.data() + scur, ch, scur, false, nullptr, ch == srem, nullptr, nil, 0, nil, 0, false, df2.loaded || dspark.loaded, false, vl_mtp_ok);
                     if (df2.loaded) df2_commit_taps(ch);
                     if (dspark.loaded) dspark_commit_taps(ch);
-                    if (mtp.loaded) {
-                        if (scur > sp_hit) mtp_commit(1u, mtp.b_h_last, 0, vl_b_t1.data() + scur, scur - 1u);
+                    if (vl_mtp_ok) {
+                        if (scur > 0u && mtp.kv_len >= scur - 1u) mtp_commit(1u, mtp.b_h_last, 0, vl_b_t1.data() + scur, scur - 1u);
                         if (ch > 1u) mtp_commit(ch - 1u, mtp.b_h_cap, 0, vl_b_t1.data() + scur + 1u, scur);
                         mtp_copy_row_to_last(mtp.b_h_cap, ch - 1u);
                     }
@@ -36506,6 +37821,7 @@ kernel void be_m5_qmm_nax_64x64(
         uint32_t pf_cur = pfx_hit;
         int32_t tok = 0;
         const bool want_save_pfx = (use_ram_cache || has_scache) && (pfx_hit + 1u < prompt.size()) && (prompt.size() > 1u) && (multiturn_n <= 1u);
+        const bool cli_mtp_t0_ok = mtp.loaded && (pfx_hit == 0u || mtp.kv_len >= pfx_hit);
         if (want_save_pfx) {
             /* Prefill prompt[pfx_hit .. N-2] first so saved hybrid recurrent state matches exact N-1 prefix boundary! */
             uint32_t p_rem = (uint32_t)(prompt.size() - 1u - pfx_hit);
@@ -36515,12 +37831,13 @@ kernel void be_m5_qmm_nax_64x64(
                 bool need_df = (use_df2_t0 && (p_cur + chunk + df2.sliding_window > prompt.size())) ||
                                (use_dspark_t0 && (dspark.sliding_window == 0u || (p_cur + chunk + dspark.sliding_window > prompt.size())));
                 auto tc0 = std::chrono::steady_clock::now();
-                (void)step_multi(prompt.data() + p_cur, chunk, p_cur, false, nullptr, false, nullptr, nil, 0, nil, 0, false, need_df, false, mtp.loaded);
+                (void)step_multi(prompt.data() + p_cur, chunk, p_cur, false, nullptr, false, nullptr, nil, 0, nil, 0, false, need_df, false, cli_mtp_t0_ok);
                 pf_chunker.observe(chunk, std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count());
+                if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) { scache_guard.close(); return 1; }
                 if (use_df2_t0) { if (need_df) df2_commit_taps(chunk); else df2.kv_len += chunk; }
                 if (use_dspark_t0) { if (need_df) dspark_commit_taps(chunk); else dspark.kv_len += chunk; }
-                if (mtp.loaded) {
-                    if (p_cur > pfx_hit) mtp_commit(1u, mtp.b_h_last, 0, prompt.data() + p_cur, p_cur - 1u);
+                if (cli_mtp_t0_ok) {
+                    if (p_cur > 0u && mtp.kv_len >= p_cur - 1u) mtp_commit(1u, mtp.b_h_last, 0, prompt.data() + p_cur, p_cur - 1u);
                     if (chunk > 1u) mtp_commit(chunk - 1u, mtp.b_h_cap, 0, prompt.data() + p_cur + 1u, p_cur);
                     mtp_copy_row_to_last(mtp.b_h_cap, chunk - 1u);
                 }
@@ -36528,27 +37845,31 @@ kernel void be_m5_qmm_nax_64x64(
             }
             last_pfx_key = save_prefix_checkpoint(prompt.data(), (uint32_t)(prompt.size() - 1u), 0ULL, ssd_save_ms,
                                                   use_df2_t0 || use_dspark_t0);
-            tok = step_multi(prompt.data() + prompt.size() - 1u, 1u, (uint32_t)(prompt.size() - 1u), false, nullptr, true, nullptr, nil, 0, nil, 0, false, use_df2_t0 || use_dspark_t0, false, mtp.loaded);
+            tok = step_multi(prompt.data() + prompt.size() - 1u, 1u, (uint32_t)(prompt.size() - 1u), false, nullptr, true, nullptr, nil, 0, nil, 0, false, use_df2_t0 || use_dspark_t0, false, cli_mtp_t0_ok);
+            if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) { scache_guard.close(); return 1; }
             if (use_df2_t0) df2_commit_taps(1u);
             if (use_dspark_t0) dspark_commit_taps(1u);
-            if (mtp.loaded) {
-                mtp_commit(1u, mtp.b_h_last, 0, prompt.data() + prompt.size() - 1u, (uint32_t)(prompt.size() - 2u));
+            if (cli_mtp_t0_ok) {
+                if (prompt.size() >= 2u && mtp.kv_len >= (uint32_t)(prompt.size() - 2u)) {
+                    mtp_commit(1u, mtp.b_h_last, 0, prompt.data() + prompt.size() - 1u, (uint32_t)(prompt.size() - 2u));
+                }
                 mtp_copy_row_to_last(mtp.b_h_cap, 0u);
             }
         } else {
-            if (mtp.loaded && pfx_hit > 0u && mtp.kv_len == 0u) mtp.kv_len = pfx_hit;
+            /* P0-M10: Never advance mtp.kv_len = pfx_hit over zeroed KV if restored prefix had bag.mkvl == 0! */
             while (pf_rem > 0u) {
                 uint32_t chunk = pf_chunker.next(pf_rem);
                 bool is_last_chunk = (chunk == pf_rem);
                 bool need_df = (use_df2_t0 && (pf_cur + chunk + df2.sliding_window > prompt.size())) ||
                                (use_dspark_t0 && (dspark.sliding_window == 0u || (pf_cur + chunk + dspark.sliding_window > prompt.size())));
                 auto tc0 = std::chrono::steady_clock::now();
-                tok = step_multi(prompt.data() + pf_cur, chunk, pf_cur, false, nullptr, is_last_chunk, nullptr, nil, 0, nil, 0, false, need_df, false, mtp.loaded);
+                tok = step_multi(prompt.data() + pf_cur, chunk, pf_cur, false, nullptr, is_last_chunk, nullptr, nil, 0, nil, 0, false, need_df, false, cli_mtp_t0_ok);
                 pf_chunker.observe(chunk, std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count());
+                if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) { scache_guard.close(); return 1; }
                 if (use_df2_t0) { if (need_df) df2_commit_taps(chunk); else df2.kv_len += chunk; }
                 if (use_dspark_t0) { if (need_df) dspark_commit_taps(chunk); else dspark.kv_len += chunk; }
-                if (mtp.loaded) {
-                    if (pf_cur > pfx_hit) mtp_commit(1u, mtp.b_h_last, 0, prompt.data() + pf_cur, pf_cur - 1u);
+                if (cli_mtp_t0_ok) {
+                    if (pf_cur > 0u && mtp.kv_len >= pf_cur - 1u) mtp_commit(1u, mtp.b_h_last, 0, prompt.data() + pf_cur, pf_cur - 1u);
                     if (chunk > 1u) mtp_commit(chunk - 1u, mtp.b_h_cap, 0, prompt.data() + pf_cur + 1u, pf_cur);
                     mtp_copy_row_to_last(mtp.b_h_cap, chunk - 1u);
                 }
@@ -36656,12 +37977,12 @@ kernel void be_m5_qmm_nax_64x64(
                            b_tok_hist, (size_t)(cur_pos + 1u) * 4, true);
                 cb_ring[s & 3u] = cb_s;
                 if (s >= 2u && cb_ring[(s - 2u) & 3u] != nil) {
-                    [cb_ring[(s - 2u) & 3u] waitUntilCompleted];
+                    if (!be_mtl_wait_checked(cb_ring[(s - 2u) & 3u], "async_decode_ring")) { scache_guard.close(); return 1; }
                     cb_ring[(s - 2u) & 3u] = nil;
                 }
             }
             id<MTLCommandBuffer> last_cb = cb_ring[(n_dec - 1u) & 3u];
-            if (last_cb != nil) [last_cb waitUntilCompleted];
+            if (last_cb != nil && !be_mtl_wait_checked(last_cb, "async_decode_last")) { scache_guard.close(); return 1; }
             for (uint32_t s = 0u; s < n_dec; ++s) {
                 int32_t nt = th[pos + 1u + s];
                 out_ids.push_back(nt);
@@ -37946,17 +39267,20 @@ kernel void be_m5_qmm_nax_64x64(
                 uint32_t t_rem = (uint32_t)(turn_prompt.size() - t_hit);
                 uint32_t t_cur = t_hit;
                 int32_t t_tok = 0;
-                if (mtp.loaded && t_hit > 0u && mtp.kv_len == 0u) mtp.kv_len = t_hit;
+                const bool t_mtp_ok = mtp.loaded && (t_hit == 0u || mtp.kv_len >= t_hit);
                 while (t_rem > 0u) {
-                    uint32_t chunk = std::min(t_rem, max_m);
+                    uint32_t chunk = pf_chunker.next(t_rem);
                     bool is_last = (chunk == t_rem);
                     bool need_df = (t_use_df2 && (t_cur + chunk + df2.sliding_window > turn_prompt.size())) ||
                                    (t_use_dspark && (dspark.sliding_window == 0u || (t_cur + chunk + dspark.sliding_window > turn_prompt.size())));
-                    t_tok = step_multi(turn_prompt.data() + t_cur, chunk, t_cur, false, nullptr, is_last, nullptr, nil, 0, nil, 0, false, need_df, false, mtp.loaded);
+                    auto tc0 = std::chrono::steady_clock::now();
+                    t_tok = step_multi(turn_prompt.data() + t_cur, chunk, t_cur, false, nullptr, is_last, nullptr, nil, 0, nil, 0, false, need_df, false, t_mtp_ok);
+                    pf_chunker.observe(chunk, std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count());
+                    if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) { scache_guard.close(); return 1; }
                     if (t_use_df2) { if (need_df) df2_commit_taps(chunk); else df2.kv_len += chunk; }
                     if (t_use_dspark) { if (need_df) dspark_commit_taps(chunk); else dspark.kv_len += chunk; }
-                    if (mtp.loaded) {
-                        if (t_cur > t_hit) mtp_commit(1u, mtp.b_h_last, 0, turn_prompt.data() + t_cur, t_cur - 1u);
+                    if (t_mtp_ok) {
+                        if (t_cur > 0u && mtp.kv_len >= t_cur - 1u) mtp_commit(1u, mtp.b_h_last, 0, turn_prompt.data() + t_cur, t_cur - 1u);
                         if (chunk > 1u) mtp_commit(chunk - 1u, mtp.b_h_cap, 0, turn_prompt.data() + t_cur + 1u, t_cur);
                         mtp_copy_row_to_last(mtp.b_h_cap, chunk - 1u);
                     }
@@ -38213,6 +39537,7 @@ BE_V2_EXPORT int32_t be_engine_v2_create_configured(
     be_engine_v2_t **out_engine)
 {
     if (!out_engine) return BE_ERR_INVALID_ARG;
+    be_metal_install_process_guards();
     *out_engine = nullptr;
     if (backend_kind != (uint32_t)BE_BACKEND_METAL && backend_kind != 0u) return BE_ERR_UNAVAILABLE;
     if (!cfg) return BE_ERR_INVALID_ARG;
@@ -38259,6 +39584,7 @@ BE_V2_EXPORT int32_t be_engine_v2_create_configured(
     const bool pure_ssd = (cfg->flags & BE_CFG_FLAG_PURE_SSD_ZERO_RAM) != 0u;
     if (pure_ssd) {
         push_arg("--prefix-cache", "ssd");
+        push_arg("--ram-cache-mb", "0");
     } else {
         switch (cfg->prefix_cache_mode) {
             case BE_PREFIX_CACHE_OFF: push_arg("--prefix-cache", "off");  break;
@@ -38266,8 +39592,8 @@ BE_V2_EXPORT int32_t be_engine_v2_create_configured(
             case BE_PREFIX_CACHE_SSD: push_arg("--prefix-cache", "ssd");  break;
             default:                  push_arg("--prefix-cache", "auto"); break;
         }
+        if (cfg->ram_cache_mb > 0u) push_arg("--ram-cache-mb", std::to_string(cfg->ram_cache_mb));
     }
-    if (cfg->ram_cache_mb > 0u && !pure_ssd) push_arg("--ram-cache-mb", std::to_string(cfg->ram_cache_mb));
     if (cfg->ssd_cache_mb > 0u) push_arg("--ssd-cache-mb", std::to_string(cfg->ssd_cache_mb));
     const char* pfx_dir = (cfg->prefix_cache_dir_ptr != 0ULL) ? (const char*)(uintptr_t)cfg->prefix_cache_dir_ptr : "";
     if (pfx_dir && pfx_dir[0]) push_arg("--prefix-cache-dir", pfx_dir);
@@ -38683,6 +40009,23 @@ BE_V2_EXPORT int32_t be_engine_v2_decode_batch_sampled_v2(
     int32_t rc = be_v2_dispatch_sync(engine, BE_V2_OP_DECODE_BATCH_SAMPLED);
     if (rc == BE_OK && out_stats) *out_stats = engine->bridge.out_stats;
     return rc;
+}
+
+BE_V2_EXPORT int32_t be_engine_v2_set_prefix_controls(
+    be_engine_v2_t *engine,
+    uint64_t cache_salt_hash,
+    uint32_t bypass_cache_read)
+{
+    if (!engine) return BE_ERR_INVALID_ARG;
+    engine->bridge.prefix_cache_salt_hash.store(cache_salt_hash, std::memory_order_release);
+    engine->bridge.prefix_bypass_cache_read.store(bypass_cache_read ? 1u : 0u, std::memory_order_release);
+    return BE_OK;
+}
+
+BE_V2_EXPORT int32_t be_engine_v2_unload(be_engine_v2_t *engine) {
+    if (!engine) return BE_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> clk(engine->call_mu);
+    return be_v2_dispatch_sync(engine, BE_V2_OP_UNLOAD);
 }
 
 BE_V2_EXPORT void be_app_nap_end_v2(be_app_nap_token_t token) {

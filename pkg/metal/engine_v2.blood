@@ -410,6 +410,8 @@ pub extern service MetalV2Sys {
     ) -> i32 = "be_metal_v2_decode_batch_sampled_v2"
     fn v2_batch_slots(handle: u64) -> u32 = "be_metal_v2_batch_slots"
     fn v2_context_tokens(handle: u64) -> u32 = "be_metal_v2_context_tokens"
+    fn v2_set_prefix_controls(handle: u64, cache_salt_hash: u64, bypass_cache_read: u32) -> i32 = "be_metal_v2_set_prefix_controls"
+    fn v2_unload(handle: u64) -> i32 = "be_metal_v2_unload"
 }
 
 /// Acquire a REAL macOS `NSProcessInfo` (`NSActivityUserInitiated | NSActivityLatencyCritical`)
@@ -792,6 +794,45 @@ pub fn MetalEngineV2Handle.decode_batch_sampled_v2(
         fail map_status(rc)
     }
     .Some(stats)
+}
+
+/// Configure native per-request prefix cache isolation salt and read bypass.
+/// Returns `false` gracefully when the loaded native library does not export this symbol.
+pub fn MetalEngineV2Handle.set_prefix_controls(
+    h: MetalEngineV2Handle,
+    cache_salt_hash: u64,
+    bypass_cache_read: bool,
+) -> bool needs { MetalV2Sys } fails { MetalError } {
+    if h.raw == 0u64 {
+        fail .InvalidArg
+    }
+    let bypass_u32: u32 = if bypass_cache_read { 1u32 } else { 0u32 }
+    let rc = MetalV2Sys.v2_set_prefix_controls(h.raw, cache_salt_hash, bypass_u32)
+    if rc == BE_ERR_UNSUPPORTED {
+        return false
+    }
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+    true
+}
+
+/// Drain active work and release GPU model weights, KV/SSM/drafter buffers, and RAM cache.
+/// Returns `false` gracefully when the loaded native library does not export this symbol.
+pub fn MetalEngineV2Handle.unload(
+    h: MetalEngineV2Handle,
+) -> bool needs { MetalV2Sys } fails { MetalError } {
+    if h.raw == 0u64 {
+        fail .InvalidArg
+    }
+    let rc = MetalV2Sys.v2_unload(h.raw)
+    if rc == BE_ERR_UNSUPPORTED {
+        return false
+    }
+    if rc != 0i32 {
+        fail map_status(rc)
+    }
+    true
 }
 
 /// Destroy the native C ABI v2 Metal engine instance.

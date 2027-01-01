@@ -488,6 +488,10 @@ int32_t be_engine_v2_bind_batch_slot_io(
 #define BE_ERR_UNSUPPORTED (-10)
 #endif
 
+#ifndef BE_ERR_NON_FINITE_STATE
+#define BE_ERR_NON_FINITE_STATE (-11)
+#endif
+
 /*
  * Evaluate raw next-token FP32 logits for `session_id` after feeding `token_id`
  * without running native-side sampling, enabling Blood's full composable sampler
@@ -575,6 +579,32 @@ int32_t be_metal_v2_decode_batch_sampled_v2(
     int32_t *out_tokens,
     be_session_step_out_v2_t *out_stats
 );
+
+/*
+ * Configure per-request native prefix cache isolation salt (`cache_salt_hash`, 0 = unsalted)
+ * and cache read bypass (`bypass_cache_read != 0` skips native lookup_prefix_lcp completely).
+ * Backwards-compatible via dlsym (returns BE_ERR_UNSUPPORTED on older dylibs).
+ */
+int32_t be_engine_v2_set_prefix_controls(
+    be_engine_v2_t *engine,
+    uint64_t cache_salt_hash,
+    uint32_t bypass_cache_read
+);
+
+/*
+ * Drain active work and release GPU model weights, KV/SSM/drafter buffers, and RAM prefix
+ * cache cleanly (e.g. keep_alive=0 unload) without tearing down the engine handle.
+ * Backwards-compatible via dlsym (returns BE_ERR_UNSUPPORTED on older dylibs).
+ */
+int32_t be_engine_v2_unload(be_engine_v2_t *engine);
+
+int32_t be_metal_v2_set_prefix_controls(
+    uint64_t handle,
+    uint64_t cache_salt_hash,
+    uint32_t bypass_cache_read
+);
+
+int32_t be_metal_v2_unload(uint64_t handle);
 
 #ifdef __cplusplus
 }

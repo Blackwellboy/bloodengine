@@ -1858,8 +1858,9 @@ kernel void be_m_hy41_ihc_inject(
 struct FrJh2P { uint M; uint N; uint K; uint wpr; uint ak; };
 inline float fr_act_mul(float g, float u, uint ak) {
     if (ak == 1u) {
-        float c = 0.7978845608f * (g + 0.044715f * g * g * g);
-        return (0.5f * g * (1.0f + tanh(c))) * u;
+        float gc = clamp(g, -15.0f, 15.0f);
+        float c = clamp(0.7978845608f * (gc + 0.044715f * gc * gc * gc), -15.0f, 15.0f);
+        return (0.5f * g * (1.0f + metal::precise::tanh(c))) * u;
     }
     if (ak == 2u) {
         float gc = min(g, 10.0f);

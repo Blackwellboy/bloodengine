@@ -2052,6 +2052,8 @@ typedef uint32_t (*fn_be_v2_batch_slots)(be_engine_v2_t *);
 typedef uint32_t (*fn_be_v2_context_tokens)(be_engine_v2_t *);
 typedef BeStatus (*fn_be_v2_decode_next_logprobs)(
     BeEngineV2 *, int32_t, const BeSampleParams *, uint32_t, int32_t *, float *, BeTopLogprob *, uint32_t *);
+typedef int32_t (*fn_be_v2_set_prefix_controls)(be_engine_v2_t *, uint64_t, uint32_t);
+typedef int32_t (*fn_be_v2_unload)(be_engine_v2_t *);
 
 _Static_assert(sizeof(BeTopLogprob) == 8u, "BeTopLogprob must be 8 bytes");
 _Static_assert(sizeof(BeSampleParams) == 64u, "BeSampleParams must be 64 bytes");
@@ -2080,6 +2082,8 @@ typedef struct BeMetalV2Api {
     fn_be_v2_batch_slots batch_slots;
     fn_be_v2_context_tokens context_tokens;
     fn_be_v2_decode_next_logprobs decode_next_logprobs;
+    fn_be_v2_set_prefix_controls set_prefix_controls;
+    fn_be_v2_unload unload;
 } BeMetalV2Api;
 
 #define BE_V2_MAX_HANDLES 64u
@@ -2135,6 +2139,9 @@ static int32_t try_bind_v2_dylib_locked(const char *path) {
     g_v2_api.context_tokens = (fn_be_v2_context_tokens)dlsym(h, "be_engine_v2_context_tokens");
     g_v2_api.decode_next_logprobs =
         (fn_be_v2_decode_next_logprobs)dlsym(h, "be_engine_v2_decode_next_logprobs");
+    g_v2_api.set_prefix_controls =
+        (fn_be_v2_set_prefix_controls)dlsym(h, "be_engine_v2_set_prefix_controls");
+    g_v2_api.unload = (fn_be_v2_unload)dlsym(h, "be_engine_v2_unload");
     return BE_OK;
 }
 
@@ -2723,4 +2730,30 @@ int32_t be_metal_v2_decode_next_logprobs(
         out_stats->phys_footprint_bytes = be_metal_phys_footprint_bytes();
     }
     return rc;
+}
+
+int32_t be_metal_v2_set_prefix_controls(
+    uint64_t handle,
+    uint64_t cache_salt_hash,
+    uint32_t bypass_cache_read
+) {
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_set_prefix_controls fn = g_v2_api.set_prefix_controls;
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) return BE_ERR_UNSUPPORTED;
+    return fn(eng, cache_salt_hash, bypass_cache_read);
+}
+
+int32_t be_metal_v2_unload(uint64_t handle) {
+    pthread_mutex_lock(&g_v2_lock);
+    be_engine_v2_t *eng = lookup_v2_handle_locked(handle);
+    fn_be_v2_unload fn = g_v2_api.unload;
+    pthread_mutex_unlock(&g_v2_lock);
+
+    if (!eng) return BE_ERR_INVALID_ARG;
+    if (!fn) return BE_ERR_UNSUPPORTED;
+    return fn(eng);
 }

@@ -29,6 +29,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -5017,6 +5018,81 @@ static inline uint64_t be_ssd_total_used_bytes(const be_ssd_cache_t *c) {
     return c->used_bytes + c->blocks_bytes + c->external_bytes;
 }
 
+static inline uint64_t be_ssd_default_budget_bytes(const char *dir_path) {
+    const uint64_t kMinFloor = (4ULL << 30);   /* 4 GiB floor when free space permits */
+    const uint64_t kMaxCap   = (64ULL << 30);  /* 64 GiB upper cap */
+    struct statvfs vfs;
+    if (!dir_path || !dir_path[0] || statvfs(dir_path, &vfs) != 0) return kMinFloor;
+    const uint64_t fr = (vfs.f_frsize > 0u) ? (uint64_t)vfs.f_frsize : (uint64_t)vfs.f_bsize;
+    const uint64_t avail = (uint64_t)vfs.f_bavail;
+    if (fr == 0ULL || avail == 0ULL) return kMinFloor;
+    const uint64_t free_bytes = (avail > (UINT64_MAX / fr)) ? UINT64_MAX : (avail * fr);
+    uint64_t budget = free_bytes / 4ULL; /* 25% of free volume */
+    if (budget > kMaxCap) budget = kMaxCap;
+    if (budget < kMinFloor) {
+        if (free_bytes >= kMinFloor + (1ULL << 30)) {
+            budget = kMinFloor;
+        } else if (free_bytes >= (512ULL << 20)) {
+            budget = free_bytes / 2ULL;
+        } else {
+            budget = (free_bytes > BE_SSD_ALIGN) ? free_bytes : (512ULL << 20);
+        }
+    }
+    return budget;
+}
+
+static inline uint64_t be_ssd_exclusive_hard_cap_bytes(const be_ssd_cache_t *c) {
+    uint64_t cap = c ? c->budget_bytes : (4ULL << 30);
+    if (!c || !c->dir_path[0]) return cap;
+    struct statvfs vfs;
+    if (statvfs(c->dir_path, &vfs) == 0) {
+        const uint64_t fr = (vfs.f_frsize > 0u) ? (uint64_t)vfs.f_frsize : (uint64_t)vfs.f_bsize;
+        const uint64_t avail = (uint64_t)vfs.f_bavail;
+        if (fr > 0ULL && avail > 0ULL) {
+            const uint64_t free_bytes = (avail > (UINT64_MAX / fr)) ? UINT64_MAX : (avail * fr);
+            uint64_t half_free = free_bytes / 2ULL;
+            const uint64_t kMaxExcl = (128ULL << 30);
+            if (half_free > kMaxExcl) half_free = kMaxExcl;
+            if (half_free > cap) cap = half_free;
+        }
+    }
+    return cap;
+}
+
+static inline void be_ssd_evict_all_unpinned(
+    be_ssd_cache_t *c,
+    const char *protect_block_name,
+    int allow_rslab_evict)
+{
+    if (!c) return;
+    be_ssd_refresh_external_bytes(c);
+    char bdir[560], rdir[560];
+    snprintf(bdir, sizeof(bdir), "%s/blocks", c->dir_path);
+    snprintf(rdir, sizeof(rdir), "%s/rslabs", c->dir_path);
+    int did_evict = 0;
+    while (c->slots && c->active_entries > 0u) {
+        if (be_ssd_evict_one_oldest(c, 0) == BE_SSD_NONE) break;
+        did_evict = 1;
+    }
+    while (c->blocks_bytes > 0ULL) {
+        uint64_t freed = 0ULL;
+        if (!be_ssd_evict_oldest_file_in_dir(bdir, ".bkb", protect_block_name, &freed)) break;
+        c->blocks_bytes = (c->blocks_bytes >= freed) ? (c->blocks_bytes - freed) : 0ULL;
+        c->evictions++;
+        did_evict = 1;
+    }
+    if (allow_rslab_evict && !c->external_rslabs_pinned) {
+        while (c->external_bytes > 0ULL) {
+            uint64_t freed = 0ULL;
+            if (!be_ssd_evict_oldest_file_in_dir(rdir, ".bkv", NULL, &freed)) break;
+            c->external_bytes = (c->external_bytes >= freed) ? (c->external_bytes - freed) : 0ULL;
+            c->evictions++;
+            did_evict = 1;
+        }
+    }
+    if (did_evict) be_ssd_drain_unlinks(c);
+}
+
 static inline int be_ssd_enforce_unified_quota(
     be_ssd_cache_t *c,
     uint64_t reserve_bytes,
@@ -5122,7 +5198,7 @@ static inline int be_ssd_cache_init(
         snprintf(bdir, sizeof(bdir), "%s/blocks", c->dir_path);
         (void)mkdir(bdir, 0755);
     }
-    c->budget_bytes = budget_bytes ? budget_bytes : (512ULL << 20);
+    c->budget_bytes = budget_bytes ? budget_bytes : be_ssd_default_budget_bytes(c->dir_path);
     c->low_watermark_bytes = (c->budget_bytes * 85ULL) / 100ULL;
     c->max_slots = max_slots ? max_slots : 256u;
     c->use_direct_io = use_direct_io;
@@ -6751,7 +6827,8 @@ static inline int be_ssd_cache_put_iov_flags(
 
     uint64_t total_raw = sizeof(be_ssd_entry_hdr_t) + payload_bytes;
     uint64_t aligned_est = be_ssd_align_up(total_raw);
-    if (flags == BE_SSD_FLAG_NONE && aligned_est > c->budget_bytes) return -2;
+    const uint64_t hard_cap = be_ssd_exclusive_hard_cap_bytes(c);
+    if (flags == BE_SSD_FLAG_NONE && aligned_est > hard_cap) return -2;
 
     uint8_t *bounce = (uint8_t *)be_ssd_get_bounce(c);
     if (!bounce) return -4;
@@ -6769,19 +6846,27 @@ static inline int be_ssd_cache_put_iov_flags(
     }
 
     be_ssd_refresh_external_bytes(c);
-    uint64_t pre_need = (aligned_est <= c->budget_bytes) ? aligned_est : BE_SSD_ALIGN;
-    if (be_ssd_total_used_bytes(c) + pre_need > c->budget_bytes) {
-        uint64_t target = (c->low_watermark_bytes > pre_need) ? (c->low_watermark_bytes - pre_need) : 0ULL;
-        while (be_ssd_total_used_bytes(c) + pre_need > c->budget_bytes ||
-               (be_ssd_total_used_bytes(c) > target && c->active_entries > 0)) {
-            int keep = (slot_idx == BE_SSD_NONE);
-            uint32_t evicted = be_ssd_evict_one_oldest(c, keep);
-            if (evicted == BE_SSD_NONE) break;
-            if (keep) slot_idx = evicted;
-            if (be_ssd_total_used_bytes(c) + pre_need <= c->low_watermark_bytes) break;
+    if (aligned_est > c->budget_bytes) {
+        /* Exclusive single-entry pre-eviction: clear all older unpinned records to make room. */
+        if (slot_idx == BE_SSD_NONE && c->active_entries > 0u) {
+            slot_idx = be_ssd_evict_one_oldest(c, 1);
         }
+        be_ssd_evict_all_unpinned(c, NULL, 1);
+    } else {
+        uint64_t pre_need = aligned_est;
         if (be_ssd_total_used_bytes(c) + pre_need > c->budget_bytes) {
-            (void)be_ssd_enforce_unified_quota(c, pre_need, NULL, 1, 1);
+            uint64_t target = (c->low_watermark_bytes > pre_need) ? (c->low_watermark_bytes - pre_need) : 0ULL;
+            while (be_ssd_total_used_bytes(c) + pre_need > c->budget_bytes ||
+                   (be_ssd_total_used_bytes(c) > target && c->active_entries > 0)) {
+                int keep = (slot_idx == BE_SSD_NONE);
+                uint32_t evicted = be_ssd_evict_one_oldest(c, keep);
+                if (evicted == BE_SSD_NONE) break;
+                if (keep) slot_idx = evicted;
+                if (be_ssd_total_used_bytes(c) + pre_need <= c->low_watermark_bytes) break;
+            }
+            if (be_ssd_total_used_bytes(c) + pre_need > c->budget_bytes) {
+                (void)be_ssd_enforce_unified_quota(c, pre_need, NULL, 1, 1);
+            }
         }
     }
 
@@ -6828,11 +6913,19 @@ static inline int be_ssd_cache_put_iov_flags(
     close(fd);
 
     if (written_aligned > c->budget_bytes) {
-        (void)unlink(spath);
-        be_ssd_return_slot_free(c, slot_idx);
-        return -2;
-    }
-    if (be_ssd_enforce_unified_quota(c, written_aligned, NULL, 0, 1) != 0) {
+        /* Exclusive single-entry admission: allow sole entry up to volume hard cap after evicting older unpinned records. */
+        if (written_aligned > hard_cap) {
+            (void)unlink(spath);
+            be_ssd_return_slot_free(c, slot_idx);
+            return -2;
+        }
+        be_ssd_evict_all_unpinned(c, NULL, 1);
+        if (be_ssd_total_used_bytes(c) > 0ULL) {
+            (void)unlink(spath);
+            be_ssd_return_slot_free(c, slot_idx);
+            return -3;
+        }
+    } else if (be_ssd_enforce_unified_quota(c, written_aligned, NULL, 0, 1) != 0) {
         (void)unlink(spath);
         be_ssd_return_slot_free(c, slot_idx);
         return -3;
@@ -6881,6 +6974,23 @@ static inline int be_ssd_cache_put_iov(
         token_hash_lo, token_hash_hi, iovs, n_iovs, pinned, BE_SSD_FLAG_NONE);
 }
 
+/* Purge a corrupt slot file and remove it from the in-memory index so the next write heals cleanly. */
+static inline void be_ssd_purge_corrupt_slot(be_ssd_cache_t *c, uint32_t idx) {
+    if (!c || !c->slots || idx >= c->max_slots) return;
+    be_ssd_slot_meta_t *s = &c->slots[idx];
+    if (!s->active) return;
+    char spath[576];
+    be_ssd_slot_path(c, idx, spath, sizeof(spath));
+    be_ssd_hash_remove(c, idx);
+    be_ssd_unlink_lru(c, idx);
+    if (c->used_bytes >= s->aligned_bytes) c->used_bytes -= s->aligned_bytes;
+    else c->used_bytes = 0ULL;
+    if (c->active_entries > 0u) c->active_entries--;
+    (void)unlink(spath);
+    be_ssd_return_slot_free(c, idx);
+    be_ssd_save_manifest(c);
+}
+
 /* Zero-Concat Scatter/Gather Direct-I/O Get (auto-detects uncompressed vs NEON exponent-split slabs!) */
 static inline int be_ssd_cache_get_iov(
     be_ssd_cache_t *c,
@@ -6910,7 +7020,9 @@ static inline int be_ssd_cache_get_iov(
         c->checksum_rejects++; c->misses++; return -4;
     }
     if (!be_ssd_valid_codec_flags(s->reserved_pad)) {
-        c->checksum_rejects++; c->misses++; return -4;
+        c->checksum_rejects++; c->misses++;
+        be_ssd_purge_corrupt_slot(c, idx);
+        return -4;
     }
     size_t cap_bytes = 0u;
     for (size_t i = 0u; i < n_iovs; ++i) cap_bytes += iovs[i].len;
@@ -6941,20 +7053,28 @@ static inline int be_ssd_cache_get_iov(
     (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif
     close(fd);
-    if (rc == -4) { c->checksum_rejects++; c->misses++; return -4; }
+    if (rc == -4) {
+        c->checksum_rejects++; c->misses++;
+        be_ssd_purge_corrupt_slot(c, idx);
+        return -4;
+    }
     if (rc != 0) { c->misses++; return rc; }
 
-    if (hdr.magic != BE_SSD_HDR_MAGIC || hdr.version != BE_SSD_HDR_VERSION ||
-        hdr.key_hash != key_hash || hdr.payload_bytes != s->payload_bytes ||
-        hdr.reserved != s->reserved_pad ||
-        (expected_model_tag != 0ULL && hdr.model_tag != expected_model_tag) ||
-        ((expected_token_hash_lo != 0ULL || expected_token_hash_hi != 0ULL) &&
-         (hdr.token_hash_lo != expected_token_hash_lo || hdr.token_hash_hi != expected_token_hash_hi)) ||
-        (expected_token_count != 0u && hdr.token_count != expected_token_count) ||
-        chk1 != hdr.payload_sum_lo || chk1 != s->payload_sum_lo ||
-        chk2 != hdr.payload_sum_hi || chk2 != s->payload_sum_hi) {
+    const int disk_corrupt =
+        (hdr.magic != BE_SSD_HDR_MAGIC || hdr.version != BE_SSD_HDR_VERSION ||
+         hdr.key_hash != key_hash || hdr.payload_bytes != s->payload_bytes ||
+         hdr.reserved != s->reserved_pad ||
+         chk1 != hdr.payload_sum_lo || chk1 != s->payload_sum_lo ||
+         chk2 != hdr.payload_sum_hi || chk2 != s->payload_sum_hi);
+    const int tag_mismatch =
+        ((expected_model_tag != 0ULL && hdr.model_tag != expected_model_tag) ||
+         ((expected_token_hash_lo != 0ULL || expected_token_hash_hi != 0ULL) &&
+          (hdr.token_hash_lo != expected_token_hash_lo || hdr.token_hash_hi != expected_token_hash_hi)) ||
+         (expected_token_count != 0u && hdr.token_count != expected_token_count));
+    if (disk_corrupt || tag_mismatch) {
         c->checksum_rejects++;
         c->misses++;
+        if (disk_corrupt) be_ssd_purge_corrupt_slot(c, idx);
         return -4;
     }
 
@@ -7039,18 +7159,32 @@ static inline int be_ssd_block_put_iov_flags(
 #endif
     close(fd);
     if (rc != 0) { (void)unlink(tpath); return rc; }
-    if (written_aligned > c->budget_bytes) { (void)unlink(tpath); return -2; }
     {
         char bname[64];
         snprintf(bname, sizeof(bname), "%016llx.bkb", (unsigned long long)block_hash);
         if (old_blk_size > 0ULL) {
             c->blocks_bytes = (c->blocks_bytes >= old_blk_size) ? (c->blocks_bytes - old_blk_size) : 0ULL;
         }
-        int prefer_blk = (c->blocks_bytes * 2ULL > c->budget_bytes) ? 1 : 0;
-        if (be_ssd_enforce_unified_quota(c, written_aligned, bname, prefer_blk, 1) != 0) {
-            if (old_blk_size > 0ULL) c->blocks_bytes += old_blk_size;
-            (void)unlink(tpath);
-            return -3;
+        if (written_aligned > c->budget_bytes) {
+            const uint64_t hard_cap = be_ssd_exclusive_hard_cap_bytes(c);
+            if (written_aligned > hard_cap) {
+                if (old_blk_size > 0ULL) c->blocks_bytes += old_blk_size;
+                (void)unlink(tpath);
+                return -2;
+            }
+            be_ssd_evict_all_unpinned(c, bname, 1);
+            if (be_ssd_total_used_bytes(c) > 0ULL) {
+                if (old_blk_size > 0ULL) c->blocks_bytes += old_blk_size;
+                (void)unlink(tpath);
+                return -3;
+            }
+        } else {
+            int prefer_blk = (c->blocks_bytes * 2ULL > c->budget_bytes) ? 1 : 0;
+            if (be_ssd_enforce_unified_quota(c, written_aligned, bname, prefer_blk, 1) != 0) {
+                if (old_blk_size > 0ULL) c->blocks_bytes += old_blk_size;
+                (void)unlink(tpath);
+                return -3;
+            }
         }
     }
     if (rename(tpath, bpath) != 0) {
@@ -7104,14 +7238,26 @@ static inline int be_ssd_block_get_iov(
     (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
 #endif
     close(fd);
-    if (rc == -4) { c->checksum_rejects++; return -4; }
-    if (rc != 0) return rc;
-    if (bh.magic != BE_SSD_BLK_MAGIC || bh.version != BE_SSD_BLK_VERSION ||
-        bh.block_hash != block_hash ||
-        (expected_model_tag != 0ULL && bh.model_tag != expected_model_tag) ||
-        bh.payload_bytes != (uint64_t)want_bytes ||
-        chk1 != bh.payload_sum_lo || chk2 != bh.payload_sum_hi) {
+    if (rc == -4) {
         c->checksum_rejects++;
+        (void)unlink(bpath);
+        const uint64_t fsz = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
+        c->blocks_bytes = (c->blocks_bytes >= fsz) ? (c->blocks_bytes - fsz) : 0ULL;
+        return -4;
+    }
+    if (rc != 0) return rc;
+    const int blk_corrupt =
+        (bh.magic != BE_SSD_BLK_MAGIC || bh.version != BE_SSD_BLK_VERSION ||
+         bh.block_hash != block_hash ||
+         bh.payload_bytes != (uint64_t)want_bytes ||
+         chk1 != bh.payload_sum_lo || chk2 != bh.payload_sum_hi);
+    if (blk_corrupt || (expected_model_tag != 0ULL && bh.model_tag != expected_model_tag)) {
+        c->checksum_rejects++;
+        if (blk_corrupt) {
+            (void)unlink(bpath);
+            const uint64_t fsz = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
+            c->blocks_bytes = (c->blocks_bytes >= fsz) ? (c->blocks_bytes - fsz) : 0ULL;
+        }
         return -4;
     }
     /* Skip synchronous utimes() metadata write on read path to prevent APFS journal contention! */
@@ -7131,6 +7277,7 @@ typedef struct be_ssd_blk_par_ctx {
     int first_err;
     uint64_t ok_hits;
     uint64_t bad_chk;
+    uint64_t corrupt_freed_bytes;
 } be_ssd_blk_par_ctx_t;
 
 static void be_ssd_blk_par_work(void *vctx, size_t bi) {
@@ -7188,16 +7335,26 @@ static void be_ssd_blk_par_work(void *vctx, size_t bi) {
     close(fd);
     if (local_bounce) (void)munmap(local_bounce, BE_SSD_IO_CHUNK);
 
-    if (rc == 0 &&
-        (bh.magic != BE_SSD_BLK_MAGIC || bh.version != BE_SSD_BLK_VERSION ||
-         bh.block_hash != ctx->block_hashes[bi] ||
-         (ctx->expected_model_tag != 0ULL && bh.model_tag != ctx->expected_model_tag) ||
-         bh.payload_bytes != (uint64_t)want_bytes ||
-         chk1 != bh.payload_sum_lo || chk2 != bh.payload_sum_hi)) {
-        rc = -4;
+    int blk_corrupt = (rc == -4);
+    if (rc == 0) {
+        blk_corrupt =
+            (bh.magic != BE_SSD_BLK_MAGIC || bh.version != BE_SSD_BLK_VERSION ||
+             bh.block_hash != ctx->block_hashes[bi] ||
+             bh.payload_bytes != (uint64_t)want_bytes ||
+             chk1 != bh.payload_sum_lo || chk2 != bh.payload_sum_hi);
+        if (blk_corrupt || (ctx->expected_model_tag != 0ULL && bh.model_tag != ctx->expected_model_tag)) {
+            rc = -4;
+        }
     }
     if (rc != 0) {
-        if (rc == -4) __atomic_fetch_add(&ctx->bad_chk, 1ULL, __ATOMIC_RELAXED);
+        if (rc == -4) {
+            __atomic_fetch_add(&ctx->bad_chk, 1ULL, __ATOMIC_RELAXED);
+            if (blk_corrupt) {
+                (void)unlink(bpath);
+                const uint64_t fsz = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
+                __atomic_fetch_add(&ctx->corrupt_freed_bytes, fsz, __ATOMIC_RELAXED);
+            }
+        }
         int exp = 0;
         __atomic_compare_exchange_n(&ctx->first_err, &exp, rc, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         return;
@@ -7234,6 +7391,8 @@ static inline int be_ssd_block_get_iov_parallel(
     dispatch_apply_f(n_blocks, q, &ctx, be_ssd_blk_par_work);
     c->block_hits += ctx.ok_hits;
     c->checksum_rejects += ctx.bad_chk;
+    c->blocks_bytes = (c->blocks_bytes >= ctx.corrupt_freed_bytes)
+        ? (c->blocks_bytes - ctx.corrupt_freed_bytes) : 0ULL;
     return ctx.first_err;
 #else
     for (size_t i = 0u; i < n_blocks; ++i) {
