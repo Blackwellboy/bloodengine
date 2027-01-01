@@ -29,6 +29,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -2800,10 +2801,14 @@ inline cudaError_t launch_q4_gdn_rows(
     if (M == 0u || H_v == 0u) return cudaSuccess;
     const size_t smem_bytes = static_cast<size_t>(D_k) * D_v * sizeof(float);
     if (smem_bytes > 49152u) {
-        const cudaError_t ae = cudaFuncSetAttribute(
-            k_q4_gdn_rows, cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(smem_bytes));
-        if (ae != cudaSuccess) return ae;
+        static std::atomic<size_t> s_gdn_rows_smem{49152u};
+        if (s_gdn_rows_smem.load(std::memory_order_relaxed) < smem_bytes) {
+            const cudaError_t ae = cudaFuncSetAttribute(
+                k_q4_gdn_rows, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                static_cast<int>(smem_bytes));
+            if (ae != cudaSuccess) return ae;
+            s_gdn_rows_smem.store(smem_bytes, std::memory_order_relaxed);
+        }
     }
     k_q4_gdn_rows<<<H_v, D_v, smem_bytes, stream>>>(
         qkv, a_proj, b_proj, z_gate, A_log, dt_bias, norm_w, state, out,
@@ -3862,6 +3867,237 @@ inline cudaError_t launch_q4_gdn_conv_step_m1(
     return cudaGetLastError();
 }
 
+/* Fused Small-M (M = 1..8) GDN Decode/Verify (`conv1d_silu` + state update + GDN + gated RMSNorm):
+ *   - Loads GDN state g_S ONCE into registers (rS0[32], rS1[32]) and writes it back ONCE after M rows,
+ *     cutting 60 MiB/layer-stack GDN state DRAM traffic by M× (2× at M=2 SpecDec Verify)!
+ *   - Exact 0-ULP bit-for-bit operation order of `k_q4_gdn_conv_step_m1` repeated M times (Law-7!).
+ *   - Static 3.1 KiB SMEM, zero `cudaFuncSetAttribute`, 100% CUDA-Graph safe, 0 register spills! */
+__global__ __launch_bounds__(512, 1) void k_q4_gdn_conv_step_small_m(
+    const float* __restrict__ qkv_raw, /* [M, 2*H_k*D_k + H_v*D_v] PRE-conv */
+    const float* __restrict__ conv_w,  /* [conv_dim, conv_k] */
+    float* __restrict__ conv_st,       /* [conv_dim, conv_k - 1] updated in-place */
+    const float* __restrict__ a_proj,  /* [M, H_v] */
+    const float* __restrict__ b_proj,  /* [M, H_v] */
+    const float* __restrict__ z_gate,  /* [M, H_v * D_v] */
+    const float* __restrict__ A_log,   /* [H_v] */
+    const float* __restrict__ dt_bias, /* [H_v] */
+    const float* __restrict__ norm_w,  /* [D_v], nullable */
+    float* __restrict__ state,         /* [H_v, D_k, D_v] updated in-place */
+    float* __restrict__ out,           /* [M, H_v * D_v] */
+    uint32_t M,
+    uint32_t H_k,
+    uint32_t H_v,
+    uint32_t D_k,
+    uint32_t D_v,
+    uint32_t conv_k,
+    float norm_eps,
+    uint32_t z_sigmoid,
+    uint32_t tiled_v)
+{
+    BE_PDL_ENTRY();
+    __shared__ float s_q[128];
+    __shared__ float s_k[128];
+    __shared__ float s_v[2][128];
+    __shared__ float s_red[2][128];
+    __shared__ float s_wsum[4][4];
+
+    const uint32_t hk = blockIdx.x;
+    if (hk >= H_k || M == 0u || H_v != 2u * H_k || D_k != 128u || D_v != 128u || conv_k < 2u || conv_k > 8u) {
+        BE_PDL_TAIL();
+        return;
+    }
+
+    const uint32_t tid   = threadIdx.x;
+    const uint32_t grp   = tid >> 7u;
+    const uint32_t col   = tid & 127u;
+    const uint32_t warp  = col >> 5u;
+    const uint32_t lane  = col & 31u;
+    const uint32_t q_dim = H_k * 128u;
+    const uint32_t km1   = conv_k - 1u;
+    const uint32_t hv0   = (tiled_v != 0u) ? hk         : (2u * hk);
+    const uint32_t hv1   = (tiled_v != 0u) ? (hk + H_k) : (2u * hk + 1u);
+
+    uint32_t ch = 0u;
+    if (grp == 0u)      ch = hk * 128u + col;
+    else if (grp == 1u) ch = q_dim + hk * 128u + col;
+    else if (grp == 2u) ch = 2u * q_dim + hv0 * 128u + col;
+    else                ch = 2u * q_dim + hv1 * 128u + col;
+
+    const uint32_t vi = grp >> 1u;
+    const uint32_t hi = grp & 1u;
+    const uint32_t hv = (vi == 0u) ? hv0 : hv1;
+    const uint32_t j0 = hi << 6u;
+
+    float* g_S = state + static_cast<size_t>(hv) * (128u * 128u);
+    float rS0[32];
+    float rS1[32];
+    #pragma unroll
+    for (uint32_t u = 0u; u < 32u; ++u) {
+        rS0[u] = g_S[(j0 + u) * 128u + col];
+    }
+    #pragma unroll
+    for (uint32_t u = 0u; u < 32u; ++u) {
+        rS1[u] = g_S[(j0 + 32u + u) * 128u + col];
+    }
+
+    const size_t conv_dim = static_cast<size_t>(2u * q_dim + H_v * 128u);
+    const size_t v_dim    = static_cast<size_t>(H_v) * 128u;
+
+    #pragma unroll 1
+    for (uint32_t m = 0u; m < M; ++m) {
+        /* Step 1: In-place depthwise conv1d + SiLU (exact order of k_q4_gdn_conv_step_m1) */
+        const float  x_cur = __ldg(&qkv_raw[static_cast<size_t>(m) * conv_dim + ch]);
+        const float* cw    = conv_w + static_cast<size_t>(ch) * conv_k;
+        float*       cs    = conv_st + static_cast<size_t>(ch) * km1;
+        float cacc = 0.0f;
+        for (uint32_t k = 0u; k < km1; ++k) {
+            const float sv = cs[k];
+            cacc = fmaf(sv, __ldg(&cw[k]), cacc);
+            if (k + 1u < km1) cs[k] = cs[k + 1u];
+        }
+        cacc = fmaf(x_cur, __ldg(&cw[km1]), cacc);
+        cs[km1 - 1u] = x_cur;
+        const float act_v = detail::silu_f32(cacc);
+
+        if (grp == 0u) {
+            s_q[col] = act_v;
+            const float ws = detail::warp_sum_f32(act_v * act_v);
+            if (lane == 0u) s_wsum[0][warp] = ws;
+        } else if (grp == 1u) {
+            s_k[col] = act_v;
+            const float ws = detail::warp_sum_f32(act_v * act_v);
+            if (lane == 0u) s_wsum[1][warp] = ws;
+        } else if (grp == 2u) {
+            s_v[0][col] = act_v;
+        } else {
+            s_v[1][col] = act_v;
+        }
+        __syncthreads();
+
+        if (grp == 0u) {
+            const float q_tot = (s_wsum[0][0] + s_wsum[0][1]) + (s_wsum[0][2] + s_wsum[0][3]);
+            s_q[col] *= rsqrtf(q_tot + 1e-6f) * 0.08838834764831845f;
+        } else if (grp == 1u) {
+            const float k_tot = (s_wsum[1][0] + s_wsum[1][1]) + (s_wsum[1][2] + s_wsum[1][3]);
+            s_k[col] *= rsqrtf(k_tot + 1e-6f);
+        }
+        __syncthreads();
+
+        /* Step 2: Register-resident GDN decay + rank-1 update + readout */
+        const float a_val = __ldg(&a_proj[static_cast<size_t>(m) * H_v + hv]) + __ldg(&dt_bias[hv]);
+        const float sp    = (a_val > 20.0f) ? a_val : log1pf(expf(a_val));
+        const float dec   = expf(-expf(__ldg(&A_log[hv])) * sp);
+        const float beta  = detail::sigmoid_f32(__ldg(&b_proj[static_cast<size_t>(m) * H_v + hv]));
+
+        float pred_h = 0.0f;
+        #pragma unroll
+        for (uint32_t u = 0u; u < 32u; ++u) {
+            const float sv = rS0[u] * dec;
+            rS0[u] = sv;
+            pred_h = fmaf(s_k[j0 + u], sv, pred_h);
+        }
+        #pragma unroll
+        for (uint32_t u = 0u; u < 32u; ++u) {
+            const float sv = rS1[u] * dec;
+            rS1[u] = sv;
+            pred_h = fmaf(s_k[j0 + 32u + u], sv, pred_h);
+        }
+
+        if (hi == 1u) s_red[vi][col] = pred_h;
+        __syncthreads();
+        if (hi == 0u) s_red[vi][col] = beta * (s_v[vi][col] - (pred_h + s_red[vi][col]));
+        __syncthreads();
+        const float bdel = s_red[vi][col];
+        __syncthreads();
+
+        float y_h = 0.0f;
+        #pragma unroll
+        for (uint32_t u = 0u; u < 32u; ++u) {
+            const float sv = fmaf(s_k[j0 + u], bdel, rS0[u]);
+            rS0[u] = sv;
+            y_h = fmaf(s_q[j0 + u], sv, y_h);
+        }
+        #pragma unroll
+        for (uint32_t u = 0u; u < 32u; ++u) {
+            const float sv = fmaf(s_k[j0 + 32u + u], bdel, rS1[u]);
+            rS1[u] = sv;
+            y_h = fmaf(s_q[j0 + 32u + u], sv, y_h);
+        }
+
+        if (hi == 1u) s_red[vi][col] = y_h;
+        __syncthreads();
+
+        /* Step 3: Gated RMSNorm on hi == 0 */
+        if (hi == 0u) {
+            const float y  = y_h + s_red[vi][col];
+            const float ws = detail::warp_sum_f32(y * y);
+            if (lane == 0u) s_wsum[2u + vi][warp] = ws;
+            s_v[vi][col] = y;
+        }
+        __syncthreads();
+
+        if (hi == 0u) {
+            const float y_tot   = (s_wsum[2u + vi][0] + s_wsum[2u + vi][1]) +
+                                  (s_wsum[2u + vi][2] + s_wsum[2u + vi][3]);
+            const float inv_rms = rsqrtf(y_tot * (1.0f / 128.0f) + norm_eps);
+            const float nw      = norm_w ? __ldg(&norm_w[col]) : 1.0f;
+            const size_t oidx   = static_cast<size_t>(m) * v_dim + static_cast<size_t>(hv) * 128u + col;
+            const float zv      = __ldg(&z_gate[oidx]);
+            const float gv      = (z_sigmoid != 0u) ? detail::sigmoid_f32(zv) : detail::silu_f32(zv);
+            out[oidx] = (s_v[vi][col] * inv_rms * nw) * gv;
+        }
+        if (m + 1u < M) __syncthreads();
+    }
+
+    #pragma unroll
+    for (uint32_t u = 0u; u < 32u; ++u) {
+        g_S[(j0 + u) * 128u + col] = rS0[u];
+    }
+    #pragma unroll
+    for (uint32_t u = 0u; u < 32u; ++u) {
+        g_S[(j0 + 32u + u) * 128u + col] = rS1[u];
+    }
+    BE_PDL_TAIL();
+}
+
+inline cudaError_t launch_q4_gdn_conv_step_small_m(
+    const float* qkv_raw,
+    const float* conv_w,
+    float* conv_st,
+    const float* a_proj,
+    const float* b_proj,
+    const float* z_gate,
+    const float* A_log,
+    const float* dt_bias,
+    const float* norm_w,
+    float* state,
+    float* out,
+    uint32_t M,
+    uint32_t H_k = kQwen4GdnHk,
+    uint32_t H_v = kQwen4GdnHv,
+    uint32_t D_k = kQwen4GdnDk,
+    uint32_t D_v = kQwen4GdnDv,
+    uint32_t conv_k = kQwen4GdnConvK,
+    float norm_eps = kQwen4RmsEps,
+    uint32_t z_sigmoid = 1u,
+    uint32_t tiled_v = 0u,
+    cudaStream_t stream = nullptr)
+{
+    if (M == 0u) return cudaSuccess;
+    if (M == 1u) {
+        return launch_q4_gdn_conv_step_m1(
+            qkv_raw, conv_w, conv_st, a_proj, b_proj, z_gate, A_log, dt_bias, norm_w, state, out,
+            H_k, H_v, D_k, D_v, conv_k, norm_eps, z_sigmoid, tiled_v, stream);
+    }
+    if (H_k == 0u || H_v != 2u * H_k || D_k != 128u || D_v != 128u || conv_k < 2u || conv_k > 8u) {
+        return cudaErrorInvalidValue;
+    }
+    k_q4_gdn_conv_step_small_m<<<H_k, 512u, 0, stream>>>(
+        qkv_raw, conv_w, conv_st, a_proj, b_proj, z_gate, A_log, dt_bias, norm_w, state, out,
+        M, H_k, H_v, D_k, D_v, conv_k, norm_eps, z_sigmoid, tiled_v);
+    return cudaGetLastError();
+}
+
 /* Fused `in_proj_a` + `in_proj_b` (BF16 or F16, M=1..16 multi-row weight reuse, 64 rows -> 64 CTAs).
  * Grid: [2 * H_v, ceil(M / 16)], Block: 128 (4 warps per row). */
 template <bool IS_F16, int M_MAX>
@@ -4423,6 +4659,126 @@ inline cudaError_t launch_q4_indexer_pool_step_graph(
     if (d_start_pos == nullptr || idx_hd == 0u) return cudaSuccess;
     k_q4_indexer_pool_step_graph<<<1u, idx_hd, 0, stream>>>(
         idx_k_cache_f32, idx_k_cache_bf16, k_norm_w, inv_freqs, k_pool, d_start_pos,
+        block_size, idx_hd, rotary_dim, max_seq, max_blocks, slot, logf(theta), eps, unit_offset);
+    return cudaGetLastError();
+}
+
+/* CUDA-Graph-Safe Multi-Row Indexer Block Pooler for M = 1..16 (reads *d_start_pos on GPU).
+ * Pools every newly completed block b in [start / block_size, (start + M) / block_size).
+ * Grid: (ceil((M + block_size - 1) / block_size)), Block: idx_hd (128). */
+__global__ __launch_bounds__(128, 2) void k_q4_indexer_pool_step_graph_m(
+    const float* __restrict__ idx_k_cache_f32,
+    const __nv_bfloat16* __restrict__ idx_k_cache_bf16,
+    const float* __restrict__ k_norm_w,
+    const float* __restrict__ inv_freqs,
+    float* __restrict__ k_pool,
+    const int32_t* __restrict__ d_start_pos,
+    uint32_t M,
+    uint32_t block_size,
+    uint32_t idx_hd,
+    uint32_t rotary_dim,
+    uint32_t max_seq,
+    uint32_t max_blocks,
+    uint32_t slot,
+    float log_theta,
+    float eps,
+    uint32_t unit_offset)
+{
+    BE_PDL_ENTRY();
+    __shared__ float s_k[128];
+    __shared__ float s_w[4];
+
+    const uint32_t tid = threadIdx.x;
+    if (d_start_pos == nullptr || M == 0u || block_size == 0u || idx_hd == 0u || idx_hd > 128u || tid >= idx_hd) {
+        BE_PDL_TAIL();
+        return;
+    }
+    const uint32_t start   = static_cast<uint32_t>(*d_start_pos);
+    const uint32_t b_start = start / block_size;
+    const uint32_t b_end   = (start + M) / block_size;
+    const uint32_t b       = b_start + blockIdx.x;
+    if (b >= b_end || b >= max_blocks) {
+        BE_PDL_TAIL();
+        return;
+    }
+    const uint32_t t0 = b * block_size;
+    float acc = 0.0f;
+    if (idx_k_cache_f32 != nullptr) {
+        for (uint32_t j = 0u; j < block_size; ++j) {
+            const size_t src = (static_cast<size_t>(slot) * max_seq + (t0 + j)) * idx_hd + tid;
+            acc += idx_k_cache_f32[src];
+        }
+    } else if (idx_k_cache_bf16 != nullptr) {
+        for (uint32_t j = 0u; j < block_size; ++j) {
+            const size_t src = (static_cast<size_t>(slot) * max_seq + (t0 + j)) * idx_hd + tid;
+            acc += __bfloat162float(idx_k_cache_bf16[src]);
+        }
+    }
+    const float km      = acc * (1.0f / static_cast<float>(block_size));
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t nw   = (idx_hd + 31u) >> 5u;
+    const float ws = detail::warp_sum_f32(km * km);
+    if (lane == 0u) s_w[warp] = ws;
+    __syncthreads();
+    if (tid == 0u) {
+        float tot = 0.0f;
+        for (uint32_t w = 0u; w < nw; ++w) tot += s_w[w];
+        s_w[0] = rsqrtf(tot / static_cast<float>(idx_hd) + eps);
+    }
+    __syncthreads();
+
+    const float inv  = s_w[0];
+    const float bias = (unit_offset != 0u) ? 1.0f : 0.0f;
+    const float wt   = k_norm_w ? (__ldg(&k_norm_w[tid]) + bias) : 1.0f;
+    s_k[tid] = km * inv * wt;
+    __syncthreads();
+
+    const uint32_t half_r = rotary_dim >> 1u;
+    const size_t dst_base = (static_cast<size_t>(slot) * max_blocks + b) * idx_hd;
+    if (tid < half_r) {
+        const float inv_f = detail::rope_inv_freq(tid, rotary_dim, log_theta, inv_freqs);
+        const float ang   = static_cast<float>(t0) * inv_f;
+        float s_ang = 0.0f, c_ang = 1.0f;
+        detail::sincosf_zerostack(ang, &s_ang, &c_ang);
+        const float x0 = s_k[tid];
+        const float x1 = s_k[tid + half_r];
+        k_pool[dst_base + tid]          = fmaf(x0, c_ang, -x1 * s_ang);
+        k_pool[dst_base + tid + half_r] = fmaf(x0, s_ang,  x1 * c_ang);
+    } else if (tid >= rotary_dim) {
+        k_pool[dst_base + tid] = s_k[tid];
+    }
+    BE_PDL_TAIL();
+}
+
+inline cudaError_t launch_q4_indexer_pool_step_graph_m(
+    const float* idx_k_cache_f32,
+    const __nv_bfloat16* idx_k_cache_bf16,
+    const float* k_norm_w,
+    const float* inv_freqs,
+    float* k_pool,
+    const int32_t* d_start_pos,
+    uint32_t M,
+    uint32_t max_seq,
+    uint32_t max_blocks,
+    uint32_t slot = 0u,
+    uint32_t block_size = kQwen4IdxBlockSize,
+    uint32_t idx_hd = kQwen4IdxHeadDim,
+    uint32_t rotary_dim = kQwen4RotaryDim,
+    float theta = kQwen4RopeTheta,
+    float eps = kQwen4RmsEps,
+    uint32_t unit_offset = 0u,
+    cudaStream_t stream = nullptr)
+{
+    if (d_start_pos == nullptr || M == 0u || block_size == 0u || idx_hd == 0u) return cudaSuccess;
+    if (M == 1u) {
+        return launch_q4_indexer_pool_step_graph(
+            idx_k_cache_f32, idx_k_cache_bf16, k_norm_w, inv_freqs, k_pool, d_start_pos,
+            max_seq, max_blocks, slot, block_size, idx_hd, rotary_dim, theta, eps, unit_offset, stream);
+    }
+    const uint32_t max_new_blocks = (M + block_size - 1u) / block_size;
+    k_q4_indexer_pool_step_graph_m<<<max_new_blocks, idx_hd, 0, stream>>>(
+        idx_k_cache_f32, idx_k_cache_bf16, k_norm_w, inv_freqs, k_pool, d_start_pos, M,
         block_size, idx_hd, rotary_dim, max_seq, max_blocks, slot, logf(theta), eps, unit_offset);
     return cudaGetLastError();
 }
@@ -6047,6 +6403,109 @@ inline cudaError_t launch_q4_ple_hash_step_m1(
     k_q4_ple_hash_step_m1<<<1u, 32u, 0, stream>>>(
         d_tok_in, d_hist, d_mults, d_primes, d_offsets, d_shard_rows,
         out_sidx, out_lrow, n_heads, heads_per_ngram, n_shards, eos_id, is_unsigned);
+    return cudaGetLastError();
+}
+
+/* Pure-GPU CUDA-Graph-Safe Multi-Row PLE Hash Step for M = 1..16 (1 warp, 0 host syncs!). */
+__global__ __launch_bounds__(32, 1) void k_q4_ple_hash_step_m(
+    const int32_t* __restrict__ d_tok_in,
+    int32_t* __restrict__ d_hist,
+    const int64_t* __restrict__ d_mults,
+    const int64_t* __restrict__ d_primes,
+    const int64_t* __restrict__ d_offsets,
+    const uint64_t* __restrict__ d_shard_rows,
+    uint32_t* __restrict__ out_sidx,
+    uint32_t* __restrict__ out_lrow,
+    uint32_t M,
+    uint32_t n_heads,
+    uint32_t heads_per_ngram,
+    uint32_t n_shards,
+    int32_t eos_id,
+    uint32_t is_unsigned)
+{
+    BE_PDL_ENTRY();
+    const uint32_t h = threadIdx.x;
+    int32_t p2 = d_hist[0];
+    int32_t p1 = d_hist[1];
+    const int64_t m0 = d_mults[0];
+    const int64_t m1 = d_mults[1];
+    const int64_t m2 = d_mults[2];
+    const int64_t prime = (h < n_heads) ? d_primes[h] : 1;
+    const int64_t hoff  = (h < n_heads && d_offsets != nullptr) ? d_offsets[h] : 0;
+
+    #pragma unroll 1
+    for (uint32_t m = 0u; m < M; ++m) {
+        const int32_t s0 = d_tok_in[m];
+        if (h < n_heads) {
+            const int32_t s1 = (p1 == eos_id) ? eos_id : p1;
+            const int32_t s2 = (p1 == eos_id || p2 == eos_id) ? eos_id : p2;
+            const uint64_t u0 = static_cast<uint64_t>(static_cast<int64_t>(s0)) * static_cast<uint64_t>(m0);
+            const uint64_t u1 = static_cast<uint64_t>(static_cast<int64_t>(s1)) * static_cast<uint64_t>(m1);
+            const uint64_t u2 = static_cast<uint64_t>(static_cast<int64_t>(s2)) * static_cast<uint64_t>(m2);
+            const uint64_t mix2  = u0 ^ u1;
+            const uint64_t mixed = (h < heads_per_ngram) ? mix2 : (mix2 ^ u2);
+            int64_t slot = 0;
+            if (is_unsigned != 0u) {
+                slot = static_cast<int64_t>(mixed % static_cast<uint64_t>(prime));
+            } else {
+                const int64_t sm  = static_cast<int64_t>(mixed);
+                const int64_t rem = sm % prime;
+                slot = (rem < 0) ? (rem + prime) : rem;
+            }
+            const uint64_t grow = static_cast<uint64_t>(slot + hoff);
+            const uint32_t dst  = m * n_heads + h;
+            if (d_shard_rows != nullptr && n_shards > 0u) {
+                uint64_t rem_r = grow;
+                uint32_t sidx  = 0u;
+                while (sidx < n_shards && rem_r >= d_shard_rows[sidx]) {
+                    rem_r -= d_shard_rows[sidx];
+                    ++sidx;
+                }
+                out_sidx[dst] = (sidx < n_shards) ? sidx : 0xFFFFFFFFu;
+                out_lrow[dst] = (sidx < n_shards) ? static_cast<uint32_t>(rem_r) : 0u;
+            } else {
+                out_sidx[dst] = 0u;
+                out_lrow[dst] = static_cast<uint32_t>(grow);
+            }
+        }
+        p2 = p1;
+        p1 = s0;
+    }
+    __syncwarp();
+    if (h == 0u) {
+        d_hist[0] = p2;
+        d_hist[1] = p1;
+    }
+    BE_PDL_TAIL();
+}
+
+inline cudaError_t launch_q4_ple_hash_step_m(
+    const int32_t* d_tok_in,
+    int32_t* d_hist,
+    const int64_t* d_mults,
+    const int64_t* d_primes,
+    const int64_t* d_offsets,
+    const uint64_t* d_shard_rows,
+    uint32_t* out_sidx,
+    uint32_t* out_lrow,
+    uint32_t M,
+    uint32_t n_heads,
+    uint32_t heads_per_ngram,
+    uint32_t n_shards,
+    int32_t eos_id,
+    uint32_t is_unsigned,
+    cudaStream_t stream = nullptr)
+{
+    if (M == 0u) return cudaSuccess;
+    if (M == 1u) {
+        return launch_q4_ple_hash_step_m1(
+            d_tok_in, d_hist, d_mults, d_primes, d_offsets, d_shard_rows,
+            out_sidx, out_lrow, n_heads, heads_per_ngram, n_shards, eos_id, is_unsigned, stream);
+    }
+    if (n_heads == 0u || n_heads > 32u) return cudaErrorInvalidValue;
+    k_q4_ple_hash_step_m<<<1u, 32u, 0, stream>>>(
+        d_tok_in, d_hist, d_mults, d_primes, d_offsets, d_shard_rows,
+        out_sidx, out_lrow, M, n_heads, heads_per_ngram, n_shards, eos_id, is_unsigned);
     return cudaGetLastError();
 }
 

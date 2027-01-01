@@ -3029,10 +3029,6 @@ __global__ __launch_bounds__(256, 2) void k_hy41_mla_prefill_dense_fp8_tc(
                 hy41_mma_fp8_m16n8k32(r0a, r1a, r2a, r3a, a0, a1, a2, a3, b0, b1);
             }
 #endif
-            const float qsn0 = DN32_F(0)[r0],    qsn8 = DN32_F(0)[r8];
-            const float qsr0 = DN32_F(32)[r0],   qsr8 = DN32_F(32)[r8];
-            const float ksn0 = DN32_F(192)[col0], ksn1 = DN32_F(192)[col1];
-            const float ksr0 = DN32_F(224)[col0], ksr1 = DN32_F(224)[col1];
             const uint32_t kpos0 = kv_base_pos + kb + col0;
             const uint32_t kpos1 = kv_base_pos + kb + col1;
             const uint32_t qpos0 = start_pos + m0 + r0;
@@ -3042,10 +3038,10 @@ __global__ __launch_bounds__(256, 2) void k_hy41_mla_prefill_dense_fp8_tc(
                 if (window > 0u && qp + 1u > window && kp < qp + 1u - window) return false;
                 return true;
             };
-            sp[r0 * 32u + col0] = valid_qk(r0, qpos0, col0, kpos0) ? fmaf(r0a, qsr0 * ksr0, s0 * (qsn0 * ksn0)) : -1e38f;
-            sp[r0 * 32u + col1] = valid_qk(r0, qpos0, col1, kpos1) ? fmaf(r1a, qsr0 * ksr1, s1 * (qsn0 * ksn1)) : -1e38f;
-            sp[r8 * 32u + col0] = valid_qk(r8, qpos8, col0, kpos0) ? fmaf(r2a, qsr8 * ksr0, s2 * (qsn8 * ksn0)) : -1e38f;
-            sp[r8 * 32u + col1] = valid_qk(r8, qpos8, col1, kpos1) ? fmaf(r3a, qsr8 * ksr1, s3 * (qsn8 * ksn1)) : -1e38f;
+            sp[r0 * 32u + col0] = valid_qk(r0, qpos0, col0, kpos0) ? fmaf(r0a, DN32_F(32)[r0] * DN32_F(224)[col0], s0 * (DN32_F(0)[r0] * DN32_F(192)[col0])) : -1e38f;
+            sp[r0 * 32u + col1] = valid_qk(r0, qpos0, col1, kpos1) ? fmaf(r1a, DN32_F(32)[r0] * DN32_F(224)[col1], s1 * (DN32_F(0)[r0] * DN32_F(192)[col1])) : -1e38f;
+            sp[r8 * 32u + col0] = valid_qk(r8, qpos8, col0, kpos0) ? fmaf(r2a, DN32_F(32)[r8] * DN32_F(224)[col0], s2 * (DN32_F(0)[r8] * DN32_F(192)[col0])) : -1e38f;
+            sp[r8 * 32u + col1] = valid_qk(r8, qpos8, col1, kpos1) ? fmaf(r3a, DN32_F(32)[r8] * DN32_F(224)[col1], s3 * (DN32_F(0)[r8] * DN32_F(192)[col1])) : -1e38f;
         }
         __syncthreads();
 
@@ -3103,18 +3099,18 @@ __global__ __launch_bounds__(256, 2) void k_hy41_mla_prefill_dense_fp8_tc(
                     *reinterpret_cast<uint32_t*>(sm + kOffSc + (dl + 3u) * 32u + hy41_swz_vt32(dl + 3u, vc16) * 16u + vcin) = __byte_perm(t01_hi, t23_hi, 0x7632u);
                 }
             };
-            const uint32_t p_hg       = wid >> 2u;
-            const uint32_t d_loc_base = (wid & 3u) * 64u;
-            const uint32_t lkh        = (lane >> 3u) & 1u;
-            const float al0           = DN32_F(128)[p_hg * 16u + g];
-            const float al8           = DN32_F(128)[p_hg * 16u + g + 8u];
-            const float ps0           = DN32_F(160)[p_hg * 16u + g];
-            const float ps8           = DN32_F(160)[p_hg * 16u + g + 8u];
 
             transpose_half(0u, 0u);
             __syncthreads();
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
             {
+                const uint32_t p_hg       = wid >> 2u;
+                const uint32_t d_loc_base = (wid & 3u) * 64u;
+                const uint32_t lkh        = (lane >> 3u) & 1u;
+                const float al0           = DN32_F(128)[p_hg * 16u + g];
+                const float al8           = DN32_F(128)[p_hg * 16u + g + 8u];
+                const float ps0           = DN32_F(160)[p_hg * 16u + g];
+                const float ps8           = DN32_F(160)[p_hg * 16u + g + 8u];
                 uint32_t pa0, pa1, pa2, pa3;
                 hy41_ldmatrix_x4(pa0, pa1, pa2, pa3, sm + kOffP + (p_hg * 16u + (lane & 15u)) * 32u + (lane >> 4u) * 16u);
                 #pragma unroll
@@ -3130,14 +3126,19 @@ __global__ __launch_bounds__(256, 2) void k_hy41_mla_prefill_dense_fp8_tc(
                     o3[0][nt] = fmaf(t3, ps8, o3[0][nt] * al8);
                 }
             }
-#else
-            (void)al0; (void)al8; (void)ps0; (void)ps8; (void)d_loc_base; (void)lkh;
 #endif
             __syncthreads();
             transpose_half(2u, 256u);
             __syncthreads();
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
             {
+                const uint32_t p_hg       = wid >> 2u;
+                const uint32_t d_loc_base = (wid & 3u) * 64u;
+                const uint32_t lkh        = (lane >> 3u) & 1u;
+                const float al0           = DN32_F(128)[p_hg * 16u + g];
+                const float al8           = DN32_F(128)[p_hg * 16u + g + 8u];
+                const float ps0           = DN32_F(160)[p_hg * 16u + g];
+                const float ps8           = DN32_F(160)[p_hg * 16u + g + 8u];
                 uint32_t pa0, pa1, pa2, pa3;
                 hy41_ldmatrix_x4(pa0, pa1, pa2, pa3, sm + kOffP + (p_hg * 16u + (lane & 15u)) * 32u + (lane >> 4u) * 16u);
                 #pragma unroll
@@ -9464,38 +9465,46 @@ __global__ __launch_bounds__(128, 4) void k_hy41_mxfp8_gemm_small_m(
     for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
 
     for (uint32_t b = lane; b < k_blk; b += 32u) {
-        const uint4 w_lo = hy41_ld_cs_u4(&wp[b * 2u]);
-        const uint4 w_hi = hy41_ld_cs_u4(&wp[b * 2u + 1u]);
-        const float sc   = hy41_ue8m0_to_f32(__ldg(&sp[b]));
+        const float sc = hy41_ue8m0_to_f32(__ldg(&sp[b]));
 
         float bsum[MT];
         #pragma unroll
         for (int m = 0; m < MT; ++m) bsum[m] = 0.0f;
 
-        #pragma unroll
-        for (int ch = 0; ch < 4; ++ch) {
-            const uint2 w8 = (ch == 0) ? make_uint2(w_lo.x, w_lo.y)
-                           : (ch == 1) ? make_uint2(w_lo.z, w_lo.w)
-                           : (ch == 2) ? make_uint2(w_hi.x, w_hi.y)
-                                       : make_uint2(w_hi.z, w_hi.w);
-            const float2 p0 = hy41_e4m3x2_to_f32x2(w8.x & 0xFFFFu);
-            const float2 p1 = hy41_e4m3x2_to_f32x2(w8.x >> 16);
-            const float2 p2 = hy41_e4m3x2_to_f32x2(w8.y & 0xFFFFu);
-            const float2 p3 = hy41_e4m3x2_to_f32x2(w8.y >> 16);
-            #pragma unroll
-            for (int m = 0; m < MT; ++m) {
-                if (m0 + static_cast<uint32_t>(m) < M) {
-                    const size_t xoff = static_cast<size_t>(m0 + static_cast<uint32_t>(m)) * k4 + b * 8u + static_cast<uint32_t>(ch) * 2u;
-                    const float4 xa = __ldg(&x4[xoff]);
-                    const float4 xb = __ldg(&x4[xoff + 1u]);
-                    float d = 0.0f;
-                    d = fmaf(p0.x, xa.x, d); d = fmaf(p0.y, xa.y, d);
-                    d = fmaf(p1.x, xa.z, d); d = fmaf(p1.y, xa.w, d);
-                    d = fmaf(p2.x, xb.x, d); d = fmaf(p2.y, xb.y, d);
-                    d = fmaf(p3.x, xb.z, d); d = fmaf(p3.y, xb.w, d);
-                    bsum[m] = (ch == 0) ? d : __fadd_rn(bsum[m], d);
+        auto run_half = [&](int half_idx, const uint4& wv) {
+            auto run_chunk = [&](int sub, uint2 w8) {
+                const int ch = half_idx * 2 + sub;
+                const float2 p0 = hy41_e4m3x2_to_f32x2(w8.x & 0xFFFFu);
+                const float2 p1 = hy41_e4m3x2_to_f32x2(w8.x >> 16);
+                const float2 p2 = hy41_e4m3x2_to_f32x2(w8.y & 0xFFFFu);
+                const float2 p3 = hy41_e4m3x2_to_f32x2(w8.y >> 16);
+                #pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    if (m0 + static_cast<uint32_t>(m) < M) {
+                        const size_t xoff = static_cast<size_t>(m0 + static_cast<uint32_t>(m)) * k4 + b * 8u + static_cast<uint32_t>(ch) * 2u;
+                        const float4 xa = __ldg(&x4[xoff]);
+                        const float4 xb = __ldg(&x4[xoff + 1u]);
+                        float d = 0.0f;
+                        d = fmaf(p0.x, xa.x, d); d = fmaf(p0.y, xa.y, d);
+                        d = fmaf(p1.x, xa.z, d); d = fmaf(p1.y, xa.w, d);
+                        d = fmaf(p2.x, xb.x, d); d = fmaf(p2.y, xb.y, d);
+                        d = fmaf(p3.x, xb.z, d); d = fmaf(p3.y, xb.w, d);
+                        bsum[m] = (ch == 0) ? d : __fadd_rn(bsum[m], d);
+                    }
                 }
+            };
+            run_chunk(0, make_uint2(wv.x, wv.y));
+            run_chunk(1, make_uint2(wv.z, wv.w));
+        };
+        if constexpr (MT >= 5) {
+            #pragma unroll 1
+            for (int half_idx = 0; half_idx < 2; ++half_idx) {
+                const uint4 wv = hy41_ld_cs_u4(&wp[b * 2u + static_cast<uint32_t>(half_idx)]);
+                run_half(half_idx, wv);
             }
+        } else {
+            run_half(0, hy41_ld_cs_u4(&wp[b * 2u]));
+            run_half(1, hy41_ld_cs_u4(&wp[b * 2u + 1u]));
         }
         #pragma unroll
         for (int m = 0; m < MT; ++m) {

@@ -1627,8 +1627,6 @@ __global__ __launch_bounds__(THREADS, (THREADS == 256) ? 2 : 1) void k_dp4a_affi
     }
 
     const uint32_t tid     = threadIdx.x;
-    const uint32_t warp    = tid >> 5u;
-    const uint32_t lane    = tid & 31u;
     const uint32_t hw      = tid >> 4u;
     const uint32_t hlane   = tid & 15u;
     const uint32_t hw_base = tid & 16u;
@@ -1638,7 +1636,6 @@ __global__ __launch_bounds__(THREADS, (THREADS == 256) ? 2 : 1) void k_dp4a_affi
     const uint32_t n_g64_f = K >> 6u;
     const uint32_t gsh     = static_cast<uint32_t>(__ffs(static_cast<int>(gs)) - 1);
     const uint32_t gpr     = (K + gs - 1u) >> gsh;
-    const int32_t* x_i32   = reinterpret_cast<const int32_t*>(x_q8);
     const bool     vec_g   = dp4a_is_vec_aligned<BITS_G>(wg, wpr_g);
     const bool     vec_u   = dp4a_is_vec_aligned<BITS_U>(wu, wpr_u);
 
@@ -1662,6 +1659,7 @@ __global__ __launch_bounds__(THREADS, (THREADS == 256) ? 2 : 1) void k_dp4a_affi
         }
 
         if constexpr (MB == 1) {
+            const int32_t* x_i32 = reinterpret_cast<const int32_t*>(x_q8);
             const uint32_t g_full_end = (vec_g && vec_u) ? ((n_g64_f / 16u) * 16u) : 0u;
             auto step_gu_m1_fast = [&](uint32_t g0) {
                 const uint32_t g  = g0 + g_loc;
@@ -1782,7 +1780,7 @@ __global__ __launch_bounds__(THREADS, (THREADS == 256) ? 2 : 1) void k_dp4a_affi
 
             #pragma unroll 1
             for (uint32_t g0 = 0u; g0 < n_g64; g0 += 16u) {
-                dp4a_hw_load_smem<BITS_G, MB, true, static_cast<uint32_t>(THREADS)>(smem, x_i32, x_sc, x_sum, m_cnt, n_g64, g0, tid, kSmemEO);
+                dp4a_hw_load_smem<BITS_G, MB, true, static_cast<uint32_t>(THREADS)>(smem, reinterpret_cast<const int32_t*>(x_q8), x_sc, x_sum, m_cnt, n_g64, g0, tid, kSmemEO);
                 __syncthreads();
 
                 const uint32_t g     = g0 + g_loc;
@@ -1793,7 +1791,6 @@ __global__ __launch_bounds__(THREADS, (THREADS == 256) ? 2 : 1) void k_dp4a_affi
 
                 #pragma unroll
                 for (int r = 0; r < RPW_HW; ++r) {
-                    const size_t sbi = static_cast<size_t>(w_rows[r]) * gpr + gw;
                     if constexpr (THREADS == 256) {
                         {
                             int32_t qg[16];
@@ -1805,6 +1802,7 @@ __global__ __launch_bounds__(THREADS, (THREADS == 256) ? 2 : 1) void k_dp4a_affi
                                 load_unpack_hw16_g64_i8<BITS_G, 0>(wg + static_cast<size_t>(w_rows[r]) * wpr_g, g0, g, n_g64_f, wpr_g, hlane, hw_base, qg);
                             }
                             if (g_ok) {
+                                const size_t sbi = static_cast<size_t>(w_rows[r]) * gpr + gw;
                                 const float scg = __bfloat162float(__ldg(&sg[sbi]));
                                 const float big = fmaf(kZeroG, scg, __bfloat162float(__ldg(&bg[sbi])));
                                 #pragma unroll
@@ -1835,6 +1833,7 @@ __global__ __launch_bounds__(THREADS, (THREADS == 256) ? 2 : 1) void k_dp4a_affi
                                 load_unpack_hw16_g64_i8<BITS_U, 0>(wu + static_cast<size_t>(w_rows[r]) * wpr_u, g0, g, n_g64_f, wpr_u, hlane, hw_base, qu);
                             }
                             if (g_ok) {
+                                const size_t sbi = static_cast<size_t>(w_rows[r]) * gpr + gw;
                                 const float scu = __bfloat162float(__ldg(&su[sbi]));
                                 const float biu = fmaf(kZeroU, scu, __bfloat162float(__ldg(&bu[sbi])));
                                 #pragma unroll
@@ -1856,6 +1855,7 @@ __global__ __launch_bounds__(THREADS, (THREADS == 256) ? 2 : 1) void k_dp4a_affi
                             }
                         }
                     } else {
+                        const size_t sbi = static_cast<size_t>(w_rows[r]) * gpr + gw;
                         int32_t qg[16], qu[16];
                         if (pvg) {
                             load_unpack_hw16_g64_i8<BITS_G, 2>(wg + static_cast<size_t>(w_rows[r]) * wpr_g, g0, g, n_g64_f, wpr_g, hlane, hw_base, qg);
@@ -1904,7 +1904,7 @@ __global__ __launch_bounds__(THREADS, (THREADS == 256) ? 2 : 1) void k_dp4a_affi
 
         #pragma unroll
         for (int r = 0; r < RPW_HW; ++r) {
-            const uint32_t out_col   = row0 + static_cast<uint32_t>(r);
+            const uint32_t out_col   = bn + sub * kSubC + hw * static_cast<uint32_t>(RPW_HW) + static_cast<uint32_t>(r);
             const uint32_t local_col = out_col - bn;
             const bool     col_ok    = (out_col < N);
             #pragma unroll
@@ -1928,6 +1928,8 @@ __global__ __launch_bounds__(THREADS, (THREADS == 256) ? 2 : 1) void k_dp4a_affi
 
     if (act_q8 != nullptr) {
         __syncthreads();
+        const uint32_t warp      = tid >> 5u;
+        const uint32_t lane      = tid & 31u;
         const uint32_t out_g     = blockIdx.x;
         const uint32_t n_out_g64 = (N + 63u) >> 6u;
         int32_t* act_q8_i32      = reinterpret_cast<int32_t*>(act_q8);
@@ -1981,8 +1983,9 @@ inline cudaError_t launch_dp4a_affine_fused_gu_swiglu_g64(
                              wg, sg, bg, wu, su, bu, x_q8, x_sc, x_sum,
                              act_f32, act_q8, act_sc, act_sum, M, N, K, gs, wpr_g, wpr_u, act_kind, clamp_limit);
     } else {
-        return be_launch_pdl(stream, grid, dim3(static_cast<uint32_t>(kThHi)), 0, enable_pdl,
-                             k_dp4a_affine_fused_gu_swiglu_g64<BITS_G, BITS_U, 16, 1, kThHi>,
+        /* MB=16 uses 512 threads (same 16 warps/SM, 2x fewer kSubs x_q8 reloads, shared G+U SMEM reads, 0 spills across all 4 Blackwell arches!) */
+        return be_launch_pdl(stream, grid, dim3(512u), 0, enable_pdl,
+                             k_dp4a_affine_fused_gu_swiglu_g64<BITS_G, BITS_U, 16, 1, 512>,
                              wg, sg, bg, wu, su, bu, x_q8, x_sc, x_sum,
                              act_f32, act_q8, act_sc, act_sum, M, N, K, gs, wpr_g, wpr_u, act_kind, clamp_limit);
     }
@@ -2325,7 +2328,7 @@ __global__ __launch_bounds__(THREADS, (THREADS == 256 ? 2 : 1)) void k_dp4a_jang
         const bool need_smem = do_out_fwht32 || (act_q8 != nullptr);
         #pragma unroll
         for (int r = 0; r < RPW_HW; ++r) {
-            const uint32_t out_col   = row0 + static_cast<uint32_t>(r);
+            const uint32_t out_col   = bn + sub * kSubC + hw * static_cast<uint32_t>(RPW_HW) + static_cast<uint32_t>(r);
             const uint32_t local_col = out_col - bn;
             const bool     col_ok    = (out_col < N);
             const float    rsc_g     = col_ok ? (__half2float(__ldg(&sg[out_col])) * kJangh2I8Scale) : 0.0f;

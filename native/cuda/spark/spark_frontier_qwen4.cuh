@@ -29,6 +29,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #if defined(__linux__)
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -1626,6 +1627,68 @@ struct Qwen4Runtime {
     std::vector<uint32_t> snap_idx_pooled;
     std::vector<uint32_t> snap_mtp_idx_pooled;
 
+    /* Internal Pure-GPU CUDA Graphs for M=1..16 Backbone (AR & SpecDec Verify) and 1-Step MTP Propose.
+     * Works even in default SSD PLE mode by hoisting host io_uring PLE gather + H2D upload ahead of
+     * graph replay (Layer-1 PLE inputs depend only on token IDs + history, never on Layer 0). */
+    struct Q4GraphSlot {
+        cudaGraph_t     graph             = nullptr;
+        cudaGraphExec_t exec              = nullptr;
+        uint64_t        launches          = 0u;
+        uint32_t        warmup            = 0u;
+        bool            ready             = false;
+        bool            failed            = false;
+        const int32_t*  sig_d_ids         = nullptr;
+        uint32_t        sig_ple_preloaded = 0u;
+        uint32_t        sig_kv_mode       = 0u;
+        uint32_t        sig_cert_head     = 0u;
+    };
+    /* [M: 1..16][compute_logits: 0..1][sparse: 0..1][mtp_prime: 0=none, 1=intra, 2=prev+intra] */
+    Q4GraphSlot bb_graphs[17][2][2][3]{};
+    /* [sparse: 0..1][cert_head: 0..1] */
+    Q4GraphSlot mtp_graphs[2][2]{};
+    int32_t*    d_graph_pos            = nullptr; /* [2]: [0]=trunk_start_pos, [1]=mtp_prev_pos */
+    int32_t*    h_graph_pos_pin        = nullptr; /* [4] pinned staging: [0]=pos, [1]=mtp_pos, [2]=mtp_tok, [3]=draft_out */
+    bool        q4_graph_eligible      = false;
+    bool        q4_mtp_graph_eligible  = false;
+    bool        q4_graph_prealloc_done = false;
+
+    static bool q4_internal_graph_disabled() {
+        static const bool dis = []() {
+            const char* v = getenv("BE_QWEN4_NO_GRAPH");
+            return (v != nullptr && v[0] == '1');
+        }();
+        return dis;
+    }
+
+    static void destroy_q4_graph_slot(Q4GraphSlot& g) {
+        if (g.exec)  { cudaGraphExecDestroy(g.exec); g.exec  = nullptr; }
+        if (g.graph) { cudaGraphDestroy(g.graph);    g.graph = nullptr; }
+        g.launches          = 0u;
+        g.warmup            = 0u;
+        g.ready             = false;
+        g.failed            = false;
+        g.sig_d_ids         = nullptr;
+        g.sig_ple_preloaded = 0u;
+        g.sig_kv_mode       = 0u;
+        g.sig_cert_head     = 0u;
+    }
+
+    void destroy_q4_graphs() {
+        for (uint32_t m = 0u; m < 17u; ++m)
+            for (uint32_t lg = 0u; lg < 2u; ++lg)
+                for (uint32_t sp = 0u; sp < 2u; ++sp)
+                    for (uint32_t mp = 0u; mp < 3u; ++mp)
+                        destroy_q4_graph_slot(bb_graphs[m][lg][sp][mp]);
+        for (uint32_t sp = 0u; sp < 2u; ++sp)
+            for (uint32_t ch = 0u; ch < 2u; ++ch)
+                destroy_q4_graph_slot(mtp_graphs[sp][ch]);
+        if (d_graph_pos)     { cudaFree(d_graph_pos);         d_graph_pos     = nullptr; }
+        if (h_graph_pos_pin) { cudaFreeHost(h_graph_pos_pin); h_graph_pos_pin = nullptr; }
+        q4_graph_eligible      = false;
+        q4_mtp_graph_eligible  = false;
+        q4_graph_prealloc_done = false;
+    }
+
     ~Qwen4Runtime() { free_gpu(); }
 
     bool has_native_spec() const { return loaded && mtp.loaded; }
@@ -1965,26 +2028,72 @@ struct Qwen4Runtime {
         run_hc_collapse(e, hc, d_h_cur, d_x_out, d_inj_out, M);
     }
 
+    /* Hoist SSD PLE hash + batched io_uring O_DIRECT gather + async H2D upload into d_ple_emb
+     * ahead of CUDA Graph replay (d_ple_emb is exclusive to PLE and independent of Layer 0). */
+    bool prepare_ple_ssd_emb(be_engine* e, const int32_t* d_ids, const int32_t* h_ids, uint32_t M) {
+        using namespace bloodengine::spark::qwen4;
+        if (!ple.active || ple.vram_mode || M == 0u) return true;
+        ple.sync_hist_from_gpu(e->stream);
+        std::vector<int32_t> tmp_ids;
+        const int32_t* ids = h_ids;
+        if (ids == nullptr) {
+            tmp_ids.resize(M);
+            cudaStreamSynchronize(e->stream);
+            cudaMemcpy(tmp_ids.data(), d_ids, static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost);
+            ids = tmp_ids.data();
+        }
+        const uint32_t n_shards = static_cast<uint32_t>(ple.shard_rows.size());
+        const size_t n_slots = static_cast<size_t>(M) * ple.num_heads;
+        if (ple.h_sidx.size() < n_slots) ple.h_sidx.resize(n_slots);
+        if (ple.h_lrow.size() < n_slots) ple.h_lrow.resize(n_slots);
+
+        q4_ple_compute_rows(
+            ids, M, &ple.hist,
+            ple.mults.data(), ple.sizes.data(),
+            ple.offsets.empty() ? nullptr : ple.offsets.data(),
+            ple.num_heads, ple.heads_per_ngram, ple.eos_id, ple.is_unsigned,
+            nullptr, ple.shard_rows.data(), n_shards,
+            ple.h_sidx.data(), ple.h_lrow.data());
+
+        const size_t emb_elems = static_cast<size_t>(M) * ple.ple_dim;
+        if (ple.h_emb.size() < emb_elems) ple.h_emb.resize(emb_elems);
+        const bool ok = qwen4_rt_detail::q4_ple_uring_gather_rows(
+            ple.raw_uring, ple.fd_sizes, ple.dio_slab, ple.dio_slab_cap,
+            ple.h_sidx.data(), ple.h_lrow.data(),
+            ple.file_shards.data(), ple.extra_gguf_dtypes, n_shards,
+            ple.h_emb.data(), M,
+            ple.num_heads, ple.head_dim, ple.ple_dim);
+        if (!ok) {
+            fprintf(stderr, "[qwen4] PLE io_uring O_DIRECT gather failed\n");
+            return false;
+        }
+        cudaMemcpyAsync(d_ple_emb, ple.h_emb.data(), emb_elems * sizeof(float), cudaMemcpyHostToDevice, e->stream);
+        return true;
+    }
+
     /* Layer-1 PLE gather + projections + dilated causal conv1d + residual add onto d_h_cur */
     bool run_ple(be_engine* e, const int32_t* d_ids, const int32_t* h_ids,
-                 float* d_h_cur, uint32_t M, const int32_t* d_start_pos = nullptr) {
+                 float* d_h_cur, uint32_t M, const int32_t* d_start_pos = nullptr,
+                 bool ple_emb_preloaded = false) {
         using namespace bloodengine::spark::qwen4;
         if (!ple.active || M == 0u) return true;
         e->prof_mark(be_engine::PB_ENGRAM_PLE);
 
         const uint32_t n_shards = static_cast<uint32_t>(ple.shard_rows.size());
-        if (d_start_pos != nullptr && M == 1u && ple.vram_mode &&
-            ple.d_vram_shards != nullptr && ple.d_ple_hist != nullptr) {
-            /* 100% Pure-GPU CUDA-Graph-Safe M=1 PLE Hash + VRAM Gather! */
-            launch_q4_ple_hash_step_m1(
+        if (ple_emb_preloaded) {
+            /* d_ple_emb already uploaded before graph launch: 100% pure-GPU from here! */
+        } else if (d_start_pos != nullptr && M >= 1u && M <= 16u && ple.vram_mode &&
+                   ple.d_vram_shards != nullptr && ple.d_ple_hist != nullptr) {
+            /* 100% Pure-GPU CUDA-Graph-Safe M=1..16 PLE Hash + VRAM Gather! */
+            launch_q4_ple_hash_step_m(
                 d_ids, ple.d_ple_hist, ple.d_ple_mults, ple.d_ple_sizes,
                 ple.d_ple_offsets, ple.d_ple_shard_rows,
                 d_ple_sidx, d_ple_lrow,
-                ple.num_heads, ple.heads_per_ngram, n_shards,
+                M, ple.num_heads, ple.heads_per_ngram, n_shards,
                 ple.eos_id, ple.is_unsigned, e->stream);
             launch_q4_ple_gather_affine_vram(
                 d_ple_sidx, d_ple_lrow, ple.d_vram_shards, d_ple_emb,
-                1u, ple.num_heads, ple.head_dim, ple.ple_dim, n_shards, e->stream);
+                M, ple.num_heads, ple.head_dim, ple.ple_dim, n_shards, e->stream);
             e->cur_launches += 2u;
             ple.hist_gpu_dirty = true;
             ple.graph_may_mutate_hist = true;
@@ -2093,7 +2202,8 @@ struct Qwen4Runtime {
         uint32_t M,
         uint32_t start_pos,
         const int32_t* d_start_pos,
-        bool is_mtp_layer)
+        bool is_mtp_layer,
+        int force_sparse = -1)
     {
         using namespace bloodengine::spark::qwen4;
         const bool norm_p1 = is_mtp_layer ? mtp.layer_plus1 : trunk_plus1;
@@ -2145,15 +2255,17 @@ struct Qwen4Runtime {
                 run_linear_safe(e, L.gdn_b, d_x_blk, d_gdn_b, M, true);
             }
 
-            if (M == 1u && gdn_hv == 2u * gdn_hk && gdn_dk == 128u && gdn_dv == 128u &&
+            if (M >= 1u && M <= 8u && gdn_hv == 2u * gdn_hk && gdn_dk == 128u && gdn_dv == 128u &&
                 gdn_conv_k >= 2u && gdn_conv_k <= 8u) {
-                /* Fused M=1 Conv1D + SiLU + GDN State Update + Gated RMSNorm (saves 30 launches + d_bank1 roundtrip!) */
-                launch_q4_gdn_conv_step_m1(
+                /* Fused M=1..8 Conv1D + SiLU + Register-Resident GDN State Update + Gated RMSNorm!
+                 * Eliminates 30x conv1d launches + 30x cudaFuncSetAttribute + 64 KiB SMEM copy,
+                 * halves 60 MiB GDN state DRAM traffic at M=2, 100% CUDA-Graph safe & 0-ULP Law-7 exact! */
+                launch_q4_gdn_conv_step_small_m(
                     d_bank0, L.d_gdn_conv_w, L.d_gdn_conv_st,
                     d_gdn_a, d_gdn_b, d_bank2,
                     L.d_gdn_a_log, L.d_gdn_dt_bias, L.d_gdn_norm_w,
                     L.d_gdn_ssm_st, d_bank3,
-                    gdn_hk, gdn_hv, gdn_dk, gdn_dv, gdn_conv_k, eps,
+                    M, gdn_hk, gdn_hv, gdn_dk, gdn_dv, gdn_conv_k, eps,
                     /*z_sigmoid=*/1u, gdn_tiled_v, e->stream);
                 e->cur_launches++;
             } else {
@@ -2311,9 +2423,9 @@ struct Qwen4Runtime {
                         e->cur_launches++;
                     }
                 } else {
-                    launch_q4_indexer_pool_step_graph(
+                    launch_q4_indexer_pool_step_graph_m(
                         L.d_idx_k_cache_f32, nullptr, L.d_idx_k_norm, nullptr, L.d_idx_k_pool,
-                        d_start_pos, max_seq, max_idx_blocks, 0u,
+                        d_start_pos, M, max_seq, max_idx_blocks, 0u,
                         idx_block_size, idx_hd, rotary_dim, rope_theta, eps,
                         norm_p1 ? 1u : 0u, e->stream);
                     e->cur_launches++;
@@ -2323,7 +2435,8 @@ struct Qwen4Runtime {
             const float* gate_ptr = L.fused_q_gate ? d_bank2 : nullptr;
             const bool kv_fp8_or_bf16 = (e->opts.kv_mode == BE_KV_FP8_DEFAULT || e->opts.kv_mode == BE_KV_BF16);
             const bool need_sparse_score = L.has_indexer && kv_fp8_or_bf16 &&
-                                           (d_start_pos != nullptr || (start_pos + M > 2051u));
+                                           ((force_sparse >= 0) ? (force_sparse != 0)
+                                                                : (d_start_pos != nullptr || (start_pos + M > 2051u)));
             if (need_sparse_score) {
                 /* Multi-CTA Vectorized Indexer for M<=16 (4.5-5.6x faster!), 1-CTA/row for M>=17 */
                 float* sc_buf = (M <= 16u) ? d_idx_scores : nullptr;
@@ -2917,6 +3030,94 @@ struct Qwen4Runtime {
             }
         }
         mtp.kv_len = mtp_start_pos + max_rows;
+        return true;
+    }
+
+    /* Pure-GPU CUDA-Graph-safe MTP step for rows in [1..16] reading token IDs directly from GPU d_toks
+     * and start position from GPU d_mtp_pos (zero H2D memcpy, zero host stack pointers, zero cudaMalloc!). */
+    bool run_mtp_rows_dev(
+        be_engine* e,
+        const float* d_h_src,
+        const int32_t* d_toks,
+        uint32_t rows,
+        uint32_t mtp_start_pos,
+        const int32_t* d_mtp_pos,
+        int force_sparse,
+        bool compute_head_out)
+    {
+        using namespace bloodengine::spark::qwen4;
+        if (!mtp.loaded || rows == 0u || rows > 16u || exl3_emb.active) return false;
+        if (scratch_m_cap < rows || mtp_m_cap < rows) return false;
+
+        if (!embed_rows(e, d_toks, nullptr, rows, d_mtp_emb)) return false;
+
+        if (mtp.pre_emb_plus1 == mtp.pre_hid_plus1) {
+            launch_q4_mtp_fuse_eh(
+                d_mtp_emb, d_h_src,
+                mtp.d_pre_norm_emb, mtp.d_pre_norm_hid,
+                d_mtp_en, d_mtp_hn, rows, H, hc_count, eps,
+                mtp.pre_emb_plus1 ? 1u : 0u,
+                mtp.grouped_hnorm ? 1u : 0u, e->stream);
+            e->cur_launches++;
+        } else {
+            launch_q4_mtp_fuse_eh(
+                d_mtp_emb, nullptr, mtp.d_pre_norm_emb, nullptr,
+                d_mtp_en, nullptr, rows, H, hc_count, eps,
+                mtp.pre_emb_plus1 ? 1u : 0u, 0u, e->stream);
+            launch_q4_mtp_fuse_eh(
+                nullptr, d_h_src, nullptr, mtp.d_pre_norm_hid,
+                nullptr, d_mtp_hn, rows, H, hc_count, eps,
+                mtp.pre_hid_plus1 ? 1u : 0u,
+                mtp.grouped_hnorm ? 1u : 0u, e->stream);
+            e->cur_launches += 2u;
+        }
+
+        qwen4_rt_detail::q4_invalidate_fp8_x(e);
+        if (mtp.fc_hid_is_flat) {
+            run_linear_safe(e, mtp.fc_hid, d_mtp_hn, d_mtp_h, rows, false);
+        } else {
+            run_linear_safe(e, mtp.fc_hid, d_mtp_hn, d_mtp_h, rows * hc_count, false);
+        }
+        qwen4_rt_detail::q4_invalidate_fp8_x(e);
+        run_linear_safe(e, mtp.fc_emb, d_mtp_en, d_mtp_ep, rows, false);
+        if (mtp.fc_emb_is_flat) {
+            const size_t tot = static_cast<size_t>(rows) * hc_flat;
+            k_eng_add_f32<<<static_cast<unsigned>((tot + 255ULL) / 256ULL), 256, 0, e->stream>>>(
+                d_mtp_h, d_mtp_ep, tot);
+        } else {
+            launch_q4_mtp_add_eproj(d_mtp_h, d_mtp_ep, d_mtp_h, rows, H, hc_count, e->stream);
+        }
+        e->cur_launches++;
+
+        float* mh_cur  = d_mtp_h;
+        float* mh_alt  = d_mtp_ep;
+        float* minj_c  = d_inj_pre;
+        float* minj_a  = d_inj_alt;
+        bool   mpend   = false;
+        for (auto& ML : mtp.layers) {
+            if (!run_layer(e, ML, mh_cur, mh_alt, minj_c, minj_a, mpend, rows, mtp_start_pos, d_mtp_pos, true, force_sparse)) return false;
+        }
+
+        if (compute_head_out) {
+            const HcBlock& mf = mtp.share_trunk_hc_final ? hc_final : mtp.hc_final;
+            if (rows == 1u) {
+                run_hc_collapse_ex(e, mf, mh_cur, mh_alt, d_o_buf, minj_c, mpend, e->d_norm, nullptr, 1u);
+            } else {
+                if (mpend) {
+                    launch_q4_mhc_inject_add(mh_cur, minj_c, d_o_buf, rows, H, hc_count, e->stream);
+                    e->cur_launches++;
+                    mpend = false;
+                }
+                float* last_row = mh_cur + static_cast<size_t>(rows - 1u) * hc_flat;
+                float* last_alt = mh_alt + static_cast<size_t>(rows - 1u) * hc_flat;
+                run_hc_collapse_ex(e, mf, last_row, last_alt, nullptr, nullptr, mpend, e->d_norm, nullptr, 1u);
+            }
+            if (mtp.d_final_norm != nullptr) {
+                k_eng_rmsnorm_rows<<<1, 256, 0, e->stream>>>(
+                    e->d_norm, mtp.d_final_norm, e->d_norm, 1u, H, eps, mtp.layer_plus1 ? 1u : 0u);
+                e->cur_launches++;
+            }
+        }
         return true;
     }
 
@@ -4534,7 +4735,7 @@ struct Qwen4Runtime {
         e->post_norm_eps          = eps;
         e->rmsnorm_unit_offset    = trunk_plus1;
 
-        /* Enable Safe Pure-GPU M=1 Decode CUDA Graph when 100% zero-host-sync & zero-alloc! */
+        /* Enable Safe Pure-GPU Decode & SpecDec Verify CUDA Graphs (including default SSD PLE via hoisted gather!) */
         bool all_moe3d = !layers.empty();
         bool need_rg = false, need_ru = false, need_ar = false, need_ut = false;
         for (const auto& L : layers) {
@@ -4544,34 +4745,144 @@ struct Qwen4Runtime {
             if (L.moe_down3d.kind == bloodengine::spark::moe3d::MOE3D_JANGH2 || L.moe_down3d.kind == bloodengine::spark::moe3d::MOE3D_JANGT) need_ar = true;
             if (L.moe_up3d.kind   != L.moe_gate3d.kind) need_ut = true;
         }
+        bool all_mtp_moe3d = mtp.loaded && !mtp.layers.empty();
+        if (all_mtp_moe3d) {
+            for (const auto& ML : mtp.layers) {
+                if (!ML.use_moe3d) { all_mtp_moe3d = false; break; }
+                if (ML.moe_gate3d.kind == bloodengine::spark::moe3d::MOE3D_JANGH2 || ML.moe_gate3d.kind == bloodengine::spark::moe3d::MOE3D_JANGT) need_rg = true;
+                if (ML.moe_up3d.kind   == bloodengine::spark::moe3d::MOE3D_JANGH2 || ML.moe_up3d.kind   == bloodengine::spark::moe3d::MOE3D_JANGT) need_ru = true;
+                if (ML.moe_down3d.kind == bloodengine::spark::moe3d::MOE3D_JANGH2 || ML.moe_down3d.kind == bloodengine::spark::moe3d::MOE3D_JANGT) need_ar = true;
+                if (ML.moe_up3d.kind   != ML.moe_gate3d.kind) need_ut = true;
+            }
+        }
         const bool ple_graph_ok = !ple.active || (ple.vram_mode && ple.d_vram_shards != nullptr && ple.d_ple_hist != nullptr);
         const bool kv_graph_ok  = (e->opts.kv_mode == BE_KV_FP8_DEFAULT || e->opts.kv_mode == BE_KV_BF16);
-        e->can_graph_decode = (ws == 1u) && !e->roce && !exl3_emb.active && ple_graph_ok && all_moe3d && kv_graph_ok;
+        e->can_graph_decode   = (ws == 1u) && !e->roce && !exl3_emb.active && ple_graph_ok && all_moe3d && kv_graph_ok;
+        q4_graph_eligible     = (ws == 1u) && !e->roce && !exl3_emb.active && all_moe3d && kv_graph_ok;
+        q4_mtp_graph_eligible = q4_graph_eligible && all_mtp_moe3d;
 
-        if (e->can_graph_decode) {
-            /* Pre-allocate ALL M<=16 scratch & MoE buffers upfront so ZERO cudaMalloc runs inside Graph Capture! */
-            if (!ensure_scratch(16u)) {
-                e->can_graph_decode = false;
-            } else {
+        if (e->can_graph_decode || q4_graph_eligible) {
+            /* Pre-allocate ALL M<=16 scratch, MTP scratch, MoE buffers & graph pos staging upfront
+             * so ZERO cudaMalloc ever runs inside CUDA Graph Capture! */
+            bool pre_ok = ensure_scratch(16u);
+            if (pre_ok && mtp.loaded) pre_ok = ensure_mtp_scratch(16u);
+            if (pre_ok) {
                 const size_t need_lg = static_cast<size_t>(std::max<uint32_t>(16u, e->alloc_m_rows)) * E;
                 if (need_lg > e->moe_grp_logits_cap) {
                     if (e->d_moe_grp_logits) cudaFree(e->d_moe_grp_logits);
                     if (cudaMalloc(&e->d_moe_grp_logits, need_lg * sizeof(float)) == cudaSuccess) {
                         e->moe_grp_logits_cap = need_lg;
                     } else {
-                        e->can_graph_decode = false;
+                        pre_ok = false;
                     }
                 }
-                if (e->can_graph_decode) {
-                    frontier_ensure_moe3d_scratch(
-                        e, moe_sc, moe_cap_rg, moe_cap_ru, moe_cap_act, moe_cap_ar, moe_cap_ut, moe_cap_ids,
-                        16u, top_k, H, moe_inter, need_rg, need_ru, need_ar, need_ut);
-                    bloodengine::spark::moe3d::moe3d_ensure_coop_scratch(moe_sc, 16u, top_k, H, moe_inter, H);
+            }
+            if (pre_ok) {
+                frontier_ensure_moe3d_scratch(
+                    e, moe_sc, moe_cap_rg, moe_cap_ru, moe_cap_act, moe_cap_ar, moe_cap_ut, moe_cap_ids,
+                    16u, top_k, H, moe_inter, need_rg, need_ru, need_ar, need_ut);
+                bloodengine::spark::moe3d::moe3d_ensure_coop_scratch(moe_sc, 16u, top_k, H, moe_inter, H);
+                if (!d_graph_pos && cudaMalloc(&d_graph_pos, 2u * sizeof(int32_t)) != cudaSuccess) pre_ok = false;
+                if (pre_ok && !h_graph_pos_pin &&
+                    cudaHostAlloc(&h_graph_pos_pin, 4u * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+                    pre_ok = false;
                 }
             }
+            q4_graph_prealloc_done = pre_ok;
+            if (!pre_ok) e->can_graph_decode = false;
         }
 
         loaded = true;
+        return true;
+    }
+
+    bool forward_rows_graph_body(
+        be_engine* e,
+        const int32_t* d_ids,
+        uint32_t M,
+        uint32_t start_pos,
+        const int32_t* d_start_pos,
+        const int32_t* d_mtp_prev_pos,
+        bool compute_logits,
+        int force_sparse,
+        bool ple_preloaded,
+        uint32_t mtp_mode)
+    {
+        using namespace bloodengine::spark::qwen4;
+        if (!embed_rows(e, d_ids, nullptr, M, d_x_blk)) return false;
+
+        launch_q4_tile_embed_4stream(d_x_blk, d_h, M, H, hc_count, e->stream);
+        e->cur_launches++;
+
+        float* d_h_cur     = d_h;
+        float* d_h_alt_ptr = d_h_alt;
+        float* d_inj_cur   = d_inj_pre;
+        float* d_inj_alt_p = d_inj_alt;
+        bool   pending_inj = false;
+        for (uint32_t li = 0u; li < L_num; ++li) {
+            if (ple.active && li == ple.layer_idx) {
+                if (pending_inj) {
+                    launch_q4_mhc_inject_add(d_h_cur, d_inj_cur, d_o_buf, M, H, hc_count, e->stream);
+                    e->cur_launches++;
+                    pending_inj = false;
+                }
+                if (!run_ple(e, d_ids, nullptr, d_h_cur, M, d_start_pos, ple_preloaded)) return false;
+            }
+            if (!run_layer(e, layers[li], d_h_cur, d_h_alt_ptr, d_inj_cur, d_inj_alt_p,
+                           pending_inj, M, start_pos, d_start_pos, false, force_sparse)) return false;
+        }
+
+        const bool fuse_final_m1 = compute_logits && (M == 1u) && hc_block_mega_ok(hc_final, false);
+        if (fuse_final_m1) {
+            run_hc_collapse_ex(e, hc_final, d_h_cur, d_h_alt_ptr, d_o_buf, d_inj_cur, pending_inj,
+                               e->d_norm, nullptr, 1u);
+            if (d_final_norm != nullptr) {
+                k_eng_rmsnorm_rows<<<1, 256, 0, e->stream>>>(
+                    e->d_norm, d_final_norm, e->d_norm, 1u, H, eps, trunk_plus1 ? 1u : 0u);
+                e->cur_launches++;
+            }
+        } else if (pending_inj) {
+            launch_q4_mhc_inject_add(d_h_cur, d_inj_cur, d_o_buf, M, H, hc_count, e->stream);
+            e->cur_launches++;
+            pending_inj = false;
+        }
+
+        if (mtp_mode == 2u) {
+            if (!run_mtp_rows_dev(e, d_last_h4, d_ids, 1u, start_pos, d_mtp_prev_pos, force_sparse, false)) return false;
+        }
+        if ((mtp_mode == 1u || mtp_mode == 2u) && M > 1u) {
+            if (!run_mtp_rows_dev(e, d_h_cur, d_ids + 1u, M - 1u, start_pos, d_start_pos, force_sparse, false)) return false;
+        }
+
+        cudaMemcpyAsync(d_last_h4, d_h_cur + static_cast<size_t>(M - 1u) * hc_flat,
+                        static_cast<size_t>(hc_flat) * sizeof(float), cudaMemcpyDeviceToDevice, e->stream);
+
+        if (compute_logits) {
+            if (!fuse_final_m1) {
+                float* last_h   = d_h_cur + static_cast<size_t>(M - 1u) * hc_flat;
+                float* last_alt = d_h_alt_ptr + static_cast<size_t>(M - 1u) * hc_flat;
+                run_hc_collapse_ex(e, hc_final, last_h, last_alt, nullptr, nullptr, pending_inj,
+                                   e->d_norm, nullptr, 1u);
+                if (d_final_norm != nullptr) {
+                    k_eng_rmsnorm_rows<<<1, 256, 0, e->stream>>>(
+                        e->d_norm, d_final_norm, e->d_norm, 1u, H, eps, trunk_plus1 ? 1u : 0u);
+                    e->cur_launches++;
+                }
+            }
+            run_lm_head_argmax(e, e->d_norm, 1u);
+        } else {
+            run_hc_collapse_ex(e, hc_final, d_h_cur, d_h_alt_ptr, nullptr, nullptr, pending_inj,
+                               e->d_norm, nullptr, M);
+            if (d_final_norm != nullptr) {
+                k_eng_rmsnorm_rows<<<M, 256, 0, e->stream>>>(
+                    e->d_norm, d_final_norm, e->d_norm, M, H, eps, trunk_plus1 ? 1u : 0u);
+                e->cur_launches++;
+            }
+            if (e->d_x != nullptr) {
+                cudaMemcpyAsync(e->d_x, e->d_norm, static_cast<size_t>(M) * H * sizeof(float),
+                                cudaMemcpyDeviceToDevice, e->stream);
+            }
+        }
         return true;
     }
 
@@ -4587,6 +4898,181 @@ struct Qwen4Runtime {
         using namespace bloodengine::spark::qwen4;
         if (!loaded || !e || M == 0u) return false;
         if (!ensure_scratch(M)) return false;
+
+        /* Fast Internal CUDA Graph Path for M=1..16 (AR Decode & SpecDec Verify — works for BOTH SSD & VRAM PLE!) */
+        if (d_start_pos == nullptr && d_ids != nullptr &&
+            q4_graph_eligible && q4_graph_prealloc_done &&
+            (e->opts.use_cuda_graph != 0) && !e->prof_enabled && !q4_internal_graph_disabled() &&
+            M >= 1u && M <= 16u && M <= e->alloc_m_rows)
+        {
+            const uint32_t sp = (start_pos + M > 2051u) ? 1u : 0u;
+            const uint32_t lg = compute_logits ? 1u : 0u;
+            const bool ple_pre = ple.active && !ple.vram_mode;
+            const bool ple_vram_ok = !ple.active || ple_pre ||
+                (ple.vram_mode && ple.d_vram_shards != nullptr && ple.d_ple_hist != nullptr);
+
+            const bool reset_mtp = (start_pos == 0u);
+            const uint32_t eff_mtp_kv = reset_mtp ? 0u : std::min<uint32_t>(mtp.kv_len, start_pos);
+            const bool eff_has_prev = reset_mtp ? false : has_prev_h4;
+            const bool eff_prev_chunk = reset_mtp ? false : mtp.prev_was_chunk;
+            const int32_t eff_last_anchor = reset_mtp ? -1 : mtp.last_anchor;
+            const uint32_t eff_last_pos = reset_mtp ? 0xFFFFFFFFu : mtp.last_pos;
+
+            const bool need_mtp_prime = mtp.loaded && (
+                (M > 1u) || !compute_logits ||
+                ((mtp.engaged || eff_prev_chunk) && eff_has_prev && last_h4_pos + 1u == start_pos));
+            const bool need_prev_check = need_mtp_prime && eff_has_prev && (last_h4_pos + 1u == start_pos);
+            bool need_prev_prime = false;
+            bool mtp_ids_ok = true;
+            if (need_prev_check) {
+                if (h_ids == nullptr) {
+                    mtp_ids_ok = false;
+                } else {
+                    const bool already_done = (eff_last_pos == last_h4_pos &&
+                                               eff_last_anchor == h_ids[0] &&
+                                               eff_mtp_kv > last_h4_pos);
+                    need_prev_prime = !already_done && (last_h4_pos < max_seq);
+                }
+            }
+            const bool need_intra_prime = need_mtp_prime && (M > 1u) && (start_pos < max_seq);
+            const uint32_t mp = need_prev_prime ? 2u : (need_intra_prime ? 1u : 0u);
+
+            bool graph_ok = ple_vram_ok && mtp_ids_ok;
+            if (graph_ok && mp > 0u) {
+                if (!q4_mtp_graph_eligible) graph_ok = false;
+                if (need_prev_prime && ((last_h4_pos + 1u > 2051u) != (sp != 0u))) graph_ok = false;
+                if (need_intra_prime && ((start_pos + (M - 1u) > 2051u) != (sp != 0u))) graph_ok = false;
+                if (need_intra_prime && (start_pos + (M - 1u) > max_seq)) graph_ok = false;
+                if (graph_ok) {
+                    const uint32_t mtp_req_blk = (need_prev_prime ? last_h4_pos : start_pos) / idx_block_size;
+                    for (const auto& ML : mtp.layers) {
+                        if (ML.is_qsa && ML.has_indexer && ML.idx_pooled_done < mtp_req_blk) {
+                            graph_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (graph_ok) {
+                const uint32_t req_blk = start_pos / idx_block_size;
+                for (const auto& L : layers) {
+                    if (L.is_qsa && L.has_indexer && L.idx_pooled_done < req_blk) {
+                        graph_ok = false;
+                        break;
+                    }
+                }
+            }
+
+            if (graph_ok && !bb_graphs[M][lg][sp][mp].failed) {
+                Q4GraphSlot& g = bb_graphs[M][lg][sp][mp];
+                const uint32_t sig_ple = ple_pre ? 1u : 0u;
+                const uint32_t sig_kv  = e->opts.kv_mode;
+                const uint32_t sig_ch  = (compute_logits && e->cert_head_ready) ? 1u : 0u;
+                if (g.ready && (g.sig_d_ids != d_ids || g.sig_ple_preloaded != sig_ple ||
+                                g.sig_kv_mode != sig_kv || g.sig_cert_head != sig_ch)) {
+                    destroy_q4_graph_slot(g);
+                }
+
+                if (ple_pre && !prepare_ple_ssd_emb(e, d_ids, h_ids, M)) return false;
+
+                h_graph_pos_pin[0] = static_cast<int32_t>(start_pos);
+                h_graph_pos_pin[1] = static_cast<int32_t>(need_prev_prime ? last_h4_pos : start_pos);
+                cudaMemcpyAsync(d_graph_pos, h_graph_pos_pin, 2u * sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+
+                bool ran_ok = true;
+                if (g.warmup == 0u) {
+                    ran_ok = forward_rows_graph_body(
+                        e, d_ids, M, start_pos, &d_graph_pos[0], &d_graph_pos[1],
+                        compute_logits, static_cast<int>(sp), ple_pre, mp);
+                    if (ran_ok) g.warmup = 1u;
+                } else if (!g.ready) {
+                    const auto tg0 = std::chrono::steady_clock::now();
+                    const uint64_t l0 = e->cur_launches;
+                    bool cap_ok = (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+                    if (cap_ok) {
+                        cap_ok = forward_rows_graph_body(
+                            e, d_ids, M, start_pos, &d_graph_pos[0], &d_graph_pos[1],
+                            compute_logits, static_cast<int>(sp), ple_pre, mp);
+                        cudaGraph_t gr = nullptr;
+                        const cudaError_t e_end = cudaStreamEndCapture(e->stream, &gr);
+                        if (cap_ok && e_end == cudaSuccess && gr != nullptr) {
+                            cudaGraphExec_t ex = nullptr;
+                            if (cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0) == cudaSuccess && ex != nullptr) {
+                                g.graph             = gr;
+                                g.exec              = ex;
+                                g.launches          = e->cur_launches - l0;
+                                g.sig_d_ids         = d_ids;
+                                g.sig_ple_preloaded = sig_ple;
+                                g.sig_kv_mode       = sig_kv;
+                                g.sig_cert_head     = sig_ch;
+                                g.ready             = true;
+                            } else {
+                                cudaGraphDestroy(gr);
+                                cap_ok = false;
+                            }
+                        } else {
+                            if (gr) cudaGraphDestroy(gr);
+                            cap_ok = false;
+                        }
+                    }
+                    e->cur_launches = l0;
+                    e->graph_record_ms += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tg0).count();
+                    if (g.ready) {
+                        ran_ok = (cudaGraphLaunch(g.exec, e->stream) == cudaSuccess);
+                        e->cur_launches += g.launches;
+                    } else {
+                        g.failed = true;
+                        ran_ok = forward_rows_graph_body(
+                            e, d_ids, M, start_pos, &d_graph_pos[0], &d_graph_pos[1],
+                            compute_logits, static_cast<int>(sp), ple_pre, mp);
+                    }
+                } else {
+                    ran_ok = (cudaGraphLaunch(g.exec, e->stream) == cudaSuccess);
+                    e->cur_launches += g.launches;
+                }
+                if (!ran_ok) return false;
+
+                /* Mirror exact host-side recurrent & indexer-pool metadata */
+                const uint32_t new_blk_end = (start_pos + M) / idx_block_size;
+                for (auto& L : layers) {
+                    if (L.is_qsa && L.has_indexer) L.idx_pooled_done = new_blk_end;
+                }
+                if (ple.active && !ple_pre && ple.vram_mode && ple.d_vram_shards != nullptr && ple.d_ple_hist != nullptr) {
+                    ple.hist_gpu_dirty = true;
+                    ple.graph_may_mutate_hist = true;
+                }
+                if (mtp.loaded) {
+                    if (reset_mtp) {
+                        mtp.kv_len         = 0u;
+                        mtp.last_anchor    = -1;
+                        mtp.last_pos       = 0xFFFFFFFFu;
+                        mtp.prev_was_chunk = false;
+                        has_prev_h4        = false;
+                    } else if (start_pos < mtp.kv_len) {
+                        mtp.kv_len = start_pos;
+                    }
+                    if (need_prev_prime) {
+                        const uint32_t pv_end = last_h4_pos + 1u;
+                        mtp.kv_len = pv_end;
+                        for (auto& ML : mtp.layers) {
+                            if (ML.is_qsa && ML.has_indexer) ML.idx_pooled_done = pv_end / idx_block_size;
+                        }
+                    }
+                    if (need_intra_prime) {
+                        const uint32_t in_end = start_pos + (M - 1u);
+                        mtp.kv_len = in_end;
+                        for (auto& ML : mtp.layers) {
+                            if (ML.is_qsa && ML.has_indexer) ML.idx_pooled_done = in_end / idx_block_size;
+                        }
+                    }
+                    mtp.prev_was_chunk = (M > 1u || !compute_logits);
+                }
+                last_h4_pos = start_pos + M - 1u;
+                has_prev_h4 = true;
+                return true;
+            }
+        }
 
         /* 1. Embedding lookup -> tile to 4-stream h [M, 4, 2048] */
         e->prof_mark(be_engine::PB_EMBED);
@@ -4724,6 +5210,99 @@ struct Qwen4Runtime {
 
         e->prof_mark(be_engine::PB_DRAFT);
         mtp.engaged = true;
+
+        const uint32_t sp = (mtp_pos + 1u > 2051u) ? 1u : 0u;
+        const uint32_t ch = e->cert_head_ready ? 1u : 0u;
+        bool idx_pool_cont = true;
+        const uint32_t req_blk = mtp_pos / idx_block_size;
+        for (const auto& ML : mtp.layers) {
+            if (ML.is_qsa && ML.has_indexer && ML.idx_pooled_done < req_blk) {
+                idx_pool_cont = false;
+                break;
+            }
+        }
+        const bool use_graph = q4_mtp_graph_eligible && q4_graph_prealloc_done &&
+                               (e->opts.use_cuda_graph != 0) && !e->prof_enabled &&
+                               !q4_internal_graph_disabled() && idx_pool_cont &&
+                               !mtp_graphs[sp][ch].failed;
+
+        if (use_graph) {
+            Q4GraphSlot& g = mtp_graphs[sp][ch];
+            if (g.ready && g.sig_kv_mode != e->opts.kv_mode) {
+                destroy_q4_graph_slot(g);
+            }
+            h_graph_pos_pin[1] = static_cast<int32_t>(mtp_pos);
+            h_graph_pos_pin[2] = anchor_tok;
+            cudaMemcpyAsync(&d_graph_pos[1], &h_graph_pos_pin[1], sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+            cudaMemcpyAsync(d_mtp_ids,       &h_graph_pos_pin[2], sizeof(int32_t), cudaMemcpyHostToDevice, e->stream);
+
+            auto emit_mtp = [&]() -> bool {
+                if (!run_mtp_rows_dev(e, d_last_h4, d_mtp_ids, 1u, mtp_pos, &d_graph_pos[1], static_cast<int>(sp), true)) {
+                    return false;
+                }
+                run_lm_head_argmax(e, e->d_norm, 1u);
+                return true;
+            };
+
+            bool ran_ok = true;
+            if (g.warmup == 0u) {
+                ran_ok = emit_mtp();
+                if (ran_ok) g.warmup = 1u;
+            } else if (!g.ready) {
+                const auto tg0 = std::chrono::steady_clock::now();
+                const uint64_t l0 = e->cur_launches;
+                bool cap_ok = (cudaStreamBeginCapture(e->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+                if (cap_ok) {
+                    cap_ok = emit_mtp();
+                    cudaGraph_t gr = nullptr;
+                    const cudaError_t e_end = cudaStreamEndCapture(e->stream, &gr);
+                    if (cap_ok && e_end == cudaSuccess && gr != nullptr) {
+                        cudaGraphExec_t ex = nullptr;
+                        if (cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0) == cudaSuccess && ex != nullptr) {
+                            g.graph       = gr;
+                            g.exec        = ex;
+                            g.launches    = e->cur_launches - l0;
+                            g.sig_kv_mode = e->opts.kv_mode;
+                            g.ready       = true;
+                        } else {
+                            cudaGraphDestroy(gr);
+                            cap_ok = false;
+                        }
+                    } else {
+                        if (gr) cudaGraphDestroy(gr);
+                        cap_ok = false;
+                    }
+                }
+                e->cur_launches = l0;
+                e->graph_record_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tg0).count();
+                if (g.ready) {
+                    ran_ok = (cudaGraphLaunch(g.exec, e->stream) == cudaSuccess);
+                    e->cur_launches += g.launches;
+                } else {
+                    g.failed = true;
+                    ran_ok = emit_mtp();
+                }
+            } else {
+                ran_ok = (cudaGraphLaunch(g.exec, e->stream) == cudaSuccess);
+                e->cur_launches += g.launches;
+            }
+            if (!ran_ok) return false;
+
+            mtp.kv_len = mtp_pos + 1u;
+            const uint32_t new_blk = (mtp_pos + 1u) / idx_block_size;
+            for (auto& ML : mtp.layers) {
+                if (ML.is_qsa && ML.has_indexer) ML.idx_pooled_done = new_blk;
+            }
+            e->prof_mark(be_engine::PB_NONE);
+            cudaMemcpyAsync(&h_graph_pos_pin[3], e->d_argmax, sizeof(int32_t), cudaMemcpyDeviceToHost, e->stream);
+            cudaStreamSynchronize(e->stream);
+            out_draft_tok   = h_graph_pos_pin[3];
+            mtp.last_anchor = anchor_tok;
+            mtp.last_pos    = mtp_pos;
+            return !e->roce_fault;
+        }
+
         if (!run_mtp_rows(e, d_last_h4, &anchor_tok, 1u, mtp_pos, true)) return false;
 
         run_lm_head_argmax(e, e->d_norm, 1u);
@@ -4996,6 +5575,7 @@ struct Qwen4Runtime {
     }
 
     void free_gpu() {
+        destroy_q4_graphs();
         for (auto& L : layers) L.free_gpu();
         layers.clear();
         hc_final.free_gpu();

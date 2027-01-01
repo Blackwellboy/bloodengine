@@ -3535,7 +3535,7 @@ struct Ds41Mxfp8MultiParams {
 
 template <int MB>
 __global__ __launch_bounds__(256, (MB >= 8 ? 2 : 4)) void k_ds41_mxfp8_multi_gemv(
-    Ds41Mxfp8MultiParams P,
+    const __grid_constant__ Ds41Mxfp8MultiParams P,
     const float* __restrict__ x, /* [M, K] F32 */
     int M, int K)
 {
@@ -3584,8 +3584,7 @@ __global__ __launch_bounds__(256, (MB >= 8 ? 2 : 4)) void k_ds41_mxfp8_multi_gem
             const int n_u4 = cur_k >> 4; /* 16 FP8 bytes/uint4 = half of a UE8M0 group-32 */
             const uint4*   w16 = reinterpret_cast<const uint4*>(wr + k0);
             const uint8_t* s8  = scr + (k0 >> 5);
-            #pragma unroll 2
-            for (int i = lane; i < n_u4; i += 32) {
+            auto mxfp8_step = [&](int i) {
                 const uint4 wv = ds41_ld_stream_u4(w16 + i);
                 const float sc = ds41_ue8m0_to_f32(__ldg(s8 + (i >> 1)));
 
@@ -3607,6 +3606,13 @@ __global__ __launch_bounds__(256, (MB >= 8 ? 2 : 4)) void k_ds41_mxfp8_multi_gem
                 }
                 #pragma unroll
                 for (int b = 0; b < MB; ++b) acc[b] = fmaf(bd[b], sc, acc[b]);
+            };
+            if constexpr (MB >= 4) {
+                #pragma unroll 1
+                for (int i = lane; i < n_u4; i += 32) mxfp8_step(i);
+            } else {
+                #pragma unroll 2
+                for (int i = lane; i < n_u4; i += 32) mxfp8_step(i);
             }
         }
         __syncthreads();
@@ -8436,36 +8442,11 @@ __global__ __launch_bounds__(256, 2) void k_ds41_jangt_pf_e4m3_tc(
     __shared__ int     s_has_oc1;
     __shared__ int4    s_meta;
 
-    const int ntiles = d_num_tiles[bucket];
-    if (ntiles > 0) {
-        const int tile_off = d_num_tiles[2 + bucket];
-        int32_t* ctr_ptr   = d_tile_ctr + bucket;
-
+    {
         const int tid  = static_cast<int>(threadIdx.x);
         const int warp = tid >> 5;
-        const int lane = tid & 31;
         const int wm   = (WM_WARPS == 2) ? (warp >> 2) : (warp >> 1);
         const int wn   = (WM_WARPS == 2) ? (warp & 3)  : (warp & 1);
-        const int g    = lane >> 2;
-        const int t    = lane & 3;
-        const int la_row  = lane & 15;
-        const int la_half = lane >> 4;
-        const int lb_row  = lane & 7;
-        const int lb_half = (lane >> 3) & 1;
-        const int lb_pair = lane >> 4;
-
-        const int wg      = tid >> 3;
-        const int gl      = tid & 7;
-        const int rel_bit = gl * STEP_BITS;
-        const int rel_wi  = rel_bit >> 5;
-        const int sh      = rel_bit & 31;
-        const int c16_gl  = gl >> 1;
-        const int sub_gl  = gl & 1;
-
-        const float f_inv0  = inv_sd0 * kFp8WeightScale;
-        const float f_inv1  = inv_sd1 * kFp8WeightScale;
-        const float f_bias0 = neg_mu_inv0 * kFp8WeightScale;
-        const float f_bias1 = neg_mu_inv1 * kFp8WeightScale;
         const bool even_w = ((W & 1) == 0);
 
         auto load_x_tile = [&](int k0, int cnt) {
@@ -8514,10 +8495,20 @@ __global__ __launch_bounds__(256, 2) void k_ds41_jangt_pf_e4m3_tc(
         };
 
         auto decode_w_sub = [&](int slot, int col0, int sub_idx) {
+            const int wg      = tid >> 3;
+            const int gl      = tid & 7;
+            const int rel_bit = gl * STEP_BITS;
+            const int rel_wi  = rel_bit >> 5;
+            const int sh      = rel_bit & 31;
+            const int c16_gl  = gl >> 1;
+            const int sub_gl  = gl & 1;
+            const float f_inv0  = inv_sd0 * kFp8WeightScale;
+            const float f_inv1  = inv_sd1 * kFp8WeightScale;
+            const float f_bias0 = neg_mu_inv0 * kFp8WeightScale;
+            const float f_bias1 = neg_mu_inv1 * kFp8WeightScale;
             const int sw_base = sub_idx * SUB_W_STEP + rel_wi;
             const bool need_hi = (sh + SH3 + 12 > 32);
-            #pragma unroll
-            for (int j = 0; j < W_ROWS; ++j) {
+            auto dec_one_row = [&](int j) {
                 const int rr = wg * W_ROWS + j;
                 if (col0 + rr < N) {
                     const uint32_t p0   = s_wraw[slot][rr][sw_base];
@@ -8535,14 +8526,26 @@ __global__ __launch_bounds__(256, 2) void k_ds41_jangt_pf_e4m3_tc(
                 } else {
                     *reinterpret_cast<uint2*>(&s_w[rr][ds41_swz64_u4(rr, c16_gl) * 16 + sub_gl * 8]) = make_uint2(0u, 0u);
                 }
+            };
+            if constexpr (W_ROWS >= 4) {
+                #pragma unroll 1
+                for (int j = 0; j < W_ROWS; ++j) dec_one_row(j);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < W_ROWS; ++j) dec_one_row(j);
             }
         };
 
         auto mma_both_ks = [&](float acc[WN_N8][4]) {
+            const int lane    = tid & 31;
+            const int la_row  = lane & 15;
+            const int la_half = lane >> 4;
+            const int lb_row  = lane & 7;
+            const int lb_half = (lane >> 3) & 1;
+            const int lb_pair = lane >> 4;
             const int ar0 = wm * WM_ROWS + la_row;
             constexpr int N_PAIRS = WN_N8 / 2;
-            #pragma unroll
-            for (int ks = 0; ks < 2; ++ks) {
+            auto mma_one_k = [&](int ks) {
                 uint32_t a0, a1, a2, a3;
                 ds41_ldmatrix_x4(a0, a1, a2, a3, ds41_smem_u32(&s_x[ar0][ds41_swz64_u4(ar0, ks * 2 + la_half) * 16]));
                 #pragma unroll
@@ -8553,16 +8556,28 @@ __global__ __launch_bounds__(256, 2) void k_ds41_jangt_pf_e4m3_tc(
                     ds41_mma_m16n8k32_e4m3(acc[np * 2 + 0][0], acc[np * 2 + 0][1], acc[np * 2 + 0][2], acc[np * 2 + 0][3], a0, a1, a2, a3, b0, b1);
                     ds41_mma_m16n8k32_e4m3(acc[np * 2 + 1][0], acc[np * 2 + 1][1], acc[np * 2 + 1][2], acc[np * 2 + 1][3], a0, a1, a2, a3, b2, b3);
                 }
+            };
+            if constexpr (PairMode && WN_N8 >= 8) {
+                #pragma unroll 1
+                for (int ks = 0; ks < 2; ++ks) mma_one_k(ks);
+            } else {
+                #pragma unroll
+                for (int ks = 0; ks < 2; ++ks) mma_one_k(ks);
             }
         };
 
         while (true) {
             if (tid == 0) {
-                const int ti = atomicAdd(ctr_ptr, 1);
-                if (ti < ntiles) {
-                    const int idx4 = (tile_off + ti) * 4;
-                    s_meta = make_int4(tile_meta[idx4 + 0], tile_meta[idx4 + 1],
-                                       tile_meta[idx4 + 2], tile_meta[idx4 + 3]);
+                const int ntiles_loc = reinterpret_cast<const volatile int32_t*>(d_num_tiles)[bucket];
+                if (ntiles_loc > 0) {
+                    const int ti = atomicAdd(d_tile_ctr + bucket, 1);
+                    if (ti < ntiles_loc) {
+                        const int idx4 = (d_num_tiles[2 + bucket] + ti) * 4;
+                        s_meta = make_int4(tile_meta[idx4 + 0], tile_meta[idx4 + 1],
+                                           tile_meta[idx4 + 2], tile_meta[idx4 + 3]);
+                    } else {
+                        s_meta.x = -1;
+                    }
                 } else {
                     s_meta.x = -1;
                 }
@@ -8570,15 +8585,14 @@ __global__ __launch_bounds__(256, 2) void k_ds41_jangt_pf_e4m3_tc(
             __syncthreads();
             const int le = s_meta.x;
             if (le < 0) break;
-            const int start = s_meta.y;
-            const int cnt   = s_meta.z;
-            const int col0  = s_meta.w * BN;
+            const int cnt = s_meta.z;
 
             if (tid < BM) {
-                const int sl = (tid < cnt) ? sorted_slots[start + tid] : 0;
-                const int xr = x_is_sorted_route ? (start + tid) : (sl / topk);
-                s_xrow[tid]  = xr;
-                s_xsc[tid]   = (tid < cnt) ? x_sc[xr] : 1.0f;
+                const int st0 = s_meta.y;
+                const int sl  = (tid < cnt) ? sorted_slots[st0 + tid] : 0;
+                const int xr  = x_is_sorted_route ? (st0 + tid) : (sl / topk);
+                s_xrow[tid]   = xr;
+                s_xsc[tid]    = (tid < cnt) ? x_sc[xr] : 1.0f;
             }
             if (tid == 0) {
                 int h0 = 0, h1 = 0;
@@ -8611,6 +8625,7 @@ __global__ __launch_bounds__(256, 2) void k_ds41_jangt_pf_e4m3_tc(
                 }
             }
 
+            const int col0   = s_meta.w * BN;
             const bool do_wm = (wm * WM_ROWS < cnt);
             for (int k0_super = 0; k0_super < K; k0_super += 256) {
                 load_wraw_256(0, w0_packed, le, col0, k0_super);
@@ -8633,6 +8648,10 @@ __global__ __launch_bounds__(256, 2) void k_ds41_jangt_pf_e4m3_tc(
             }
 
             if (do_wm) {
+                const int start = s_meta.y;
+                const int lane  = tid & 31;
+                const int g    = lane >> 2;
+                const int t    = lane & 3;
                 const float* sc0_e = w0_scale + static_cast<size_t>(le) * N;
                 const float* sc1_e = PairMode ? (w1_scale + static_cast<size_t>(le) * N) : nullptr;
                 const bool has_oc0 = (s_has_oc0 != 0);
@@ -8652,6 +8671,7 @@ __global__ __launch_bounds__(256, 2) void k_ds41_jangt_pf_e4m3_tc(
                         if (has_oc0) {
                             const int raw_r = PairMode ? (sorted_slots[start + rm] / topk) : (start + rm);
                             const size_t er0 = static_cast<size_t>(le) * N + c_base;
+                            #pragma unroll 1
                             for (int oj = 0; oj < n_out; ++oj) {
                                 const int oc = s_oc0[oj];
                                 if (oc >= 0) {
@@ -8668,6 +8688,7 @@ __global__ __launch_bounds__(256, 2) void k_ds41_jangt_pf_e4m3_tc(
                             if (has_oc1) {
                                 const int raw_r = sorted_slots[start + rm] / topk;
                                 const size_t er0 = static_cast<size_t>(le) * N + c_base;
+                                #pragma unroll 1
                                 for (int oj = 0; oj < n_out; ++oj) {
                                     const int oc = s_oc1[oj];
                                     if (oc >= 0) {
