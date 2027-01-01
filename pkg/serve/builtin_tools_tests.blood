@@ -1,0 +1,108 @@
+namespace bloodengine.serve
+
+test "tools without a name that a server runs itself are left out" {
+    let st = HttpServerState.new(HttpServerConfig { model_id: "local", model_arch: "qwen4_moe" })
+    for asked in ["\"input\":\"Hi\"", "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]"] {
+        for builtin in ["{\"type\":\"web_search\"}", "{\"type\":\"local_shell\"}", "{\"type\":\"file_search\",\"vector_store_ids\":[\"v1\"]}"] {
+            let body = "{${asked},\"tools\":[${builtin},{\"type\":\"function\",\"name\":\"shell\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}]}"
+            let .Ok(parsed) = extract_inference_request(st, std.bytes.of_str(body), false) else {
+                assert body == "accepted"
+                return
+            }
+            assert parsed.declared_tools.len() == 1u64
+            assert parsed.declared_tools[0] == "shell"
+        }
+    }
+    // A function without a name is still refused.
+    for bad in ["{\"type\":\"function\"}", "{\"type\":\"function\",\"function\":{\"description\":\"x\"}}", "{\"description\":\"x\"}"] {
+        let body = "{\"input\":\"Hi\",\"tools\":[${bad}]}"
+        assert extract_inference_request(st, std.bytes.of_str(body), false).is_err()
+    }
+}
+
+/// The arguments the client gets when the model writes `reply`, or an empty text when the call is dropped. `f` takes the
+/// given properties and needs `x`.
+priv fn arguments_from(properties: str, reply: str) -> str {
+    let st = HttpServerState.new(HttpServerConfig { model_id: "local", model_arch: "qwen4_moe" })
+    let body = "{\"input\":\"Hi\",\"tools\":[{\"type\":\"function\",\"name\":\"f\",\"parameters\":{\"type\":\"object\",\"properties\":${properties},\"required\":[\"x\"]}}]}"
+    let .Ok(parsed) = extract_inference_request(st, std.bytes.of_str(body), false) else { return "refused" }
+    let tp = StreamingToolParser.new(true)
+    tp.set_tool_schemas(parsed.tool_schemas.view_of().to_vec())
+    let a = tp.feed(reply)
+    let b = tp.finish()
+    let out = ""
+    for c in a.tool_calls { out.push(c.arguments_json) }
+    for c in b.tool_calls { out.push(c.arguments_json) }
+    out
+}
+
+priv fn json_call(value: str) -> str {
+    "<tool_call>{\"name\":\"f\",\"arguments\":{\"x\":${value}}}</tool_call>"
+}
+
+/// The arguments the client gets for a call of `f` written as JSON.
+priv fn arguments_of_call(schema: str, value: str) -> str {
+    arguments_from("{\"x\":${schema}}", json_call(value))
+}
+
+test "an argument may have any of the types its schema lists" {
+    let text = "{\"type\":\"string\"}"
+    let list = "{\"type\":\"array\",\"items\":{\"type\":\"string\"}}"
+    for schema in [
+        "{\"type\":[\"string\",\"array\",\"null\"]}",
+        "{\"anyOf\":[${text},${list},{\"type\":\"null\"}]}",
+        "{\"oneOf\":[{\"anyOf\":[${text},${list}]},{\"type\":\"null\"}]}",
+    ] {
+        for v in ["\"a\"", "[\"a\",\"b\"]", "null"] {
+            assert arguments_of_call(schema, v).contains(v)
+        }
+    }
+    // One type, with or without null, is still checked.
+    assert arguments_of_call(text, "\"a\"").contains("a")
+    assert arguments_of_call(text, "[\"a\"]") == ""
+    assert arguments_of_call("{\"anyOf\":[${text},{\"type\":\"null\"}]}", "[\"a\"]") == ""
+    assert arguments_of_call("{\"type\":[\"string\",\"null\"]}", "7") == ""
+}
+
+/// The arguments the client gets for a call of `f` written with tags, as Qwen does.
+priv fn arguments_of_tag_call(schema: str, value: str) -> str {
+    arguments_from("{\"x\":${schema}}", "<tool_call>\n<function=f>\n<parameter=x>\n${value}\n</parameter>\n</function>\n</tool_call>")
+}
+
+test "a value written with tags becomes one of the types its schema lists" {
+    let list = "{\"type\":\"array\",\"items\":{\"type\":\"string\"}}"
+    assert arguments_of_tag_call("{\"type\":[\"integer\",\"boolean\"]}", "true") == "{\"x\":true}"
+    assert arguments_of_tag_call("{\"type\":[\"integer\",\"boolean\"]}", "7") == "{\"x\":7}"
+    assert arguments_of_tag_call("{\"type\":[\"integer\",\"boolean\"]}", "maybe") == ""
+    for schema in ["{\"type\":[\"string\",\"array\",\"null\"]}", "{\"anyOf\":[{\"type\":\"string\"},${list},{\"type\":\"null\"}]}"] {
+        assert arguments_of_tag_call(schema, "[\"a\"]") == "{\"x\":[\"a\"]}"
+        assert arguments_of_tag_call(schema, "42") == "{\"x\":\"42\"}"
+        assert arguments_of_tag_call(schema, "[draft] notes") == "{\"x\":\"[draft] notes\"}"
+        assert arguments_of_tag_call(schema, "NaN") == "{\"x\":\"NaN\"}"
+        assert arguments_of_tag_call(schema, "null") == "{\"x\":null}"
+    }
+    // Next to a type that can't be read, the text stays what the first type makes of it.
+    assert arguments_of_tag_call("{\"anyOf\":[{\"type\":\"string\"},{\"description\":\"anything\"}]}", "1.0") == "{\"x\":\"1.0\"}"
+    assert arguments_of_tag_call("{\"type\":\"string\"}", "[\"a\"]") == "{\"x\":\"[\\\"a\\\"]\"}"
+}
+
+test "only different types count as several" {
+    let two_texts = "{\"anyOf\":[{\"type\":\"string\",\"enum\":[\"a\"]},{\"type\":\"string\",\"enum\":[\"b\"]}]}"
+    assert arguments_of_call(two_texts, "7") == ""
+    assert arguments_of_call(two_texts, "\"a\"").contains("a")
+    let text_or_list = "{\"type\":[\"string\",\"array\"]}"
+    assert arguments_of_call(text_or_list, "7") == ""
+    assert arguments_of_call("{\"anyOf\":[{\"type\":\"string\"},{\"description\":\"anything\"}]}", "7").contains("7")
+}
+
+test "a type named by a reference is checked like one written in place" {
+    let one = "{\"x\":{\"$$ref\":\"#/properties/y\"},\"y\":{\"type\":\"string\"}}"
+    assert arguments_from(one, json_call("\"a\"")).contains("a")
+    assert arguments_from(one, json_call("7")) == ""
+    let two = "{\"x\":{\"$$ref\":\"#/properties/y\"},\"y\":{\"type\":[\"string\",\"integer\"]}}"
+    assert arguments_from(two, json_call("7")).contains("7")
+    assert arguments_from(two, json_call("[7]")) == ""
+    // One that leads back to itself ends, and allows anything.
+    let circle = "{\"x\":{\"anyOf\":[{\"$$ref\":\"#/properties/x\"},{\"type\":\"string\"}]}}"
+    assert arguments_from(circle, json_call("7")).contains("7")
+}

@@ -2533,6 +2533,9 @@ pub struct ToolParamSchema {
     pub name: str,
     pub param_type: ParamSchemaType,
     pub nullable: bool = false,
+    /// Every type the schema lists, when it lists more than one besides null. `param_type` is the first of them.
+    /// Just `.Any` when one of them couldn't be read.
+    pub several_types: Vec<ParamSchemaType> = [],
 }
 
 /// Declared tool definition used for schema-first XML coercion, runtime arg validation, and canonicalization.
@@ -2941,6 +2944,20 @@ priv fn lookup_param_schema_entry(schemas: [ToolSchemaDef], tool_name: str, para
     (.Any, false)
 }
 
+/// Every type the schema lists for a parameter, empty when it has one type only or one that couldn't be read.
+priv fn lookup_param_several_types(schemas: [ToolSchemaDef], tool_name: str, param_name: str) -> Vec<ParamSchemaType> {
+    for sc in schemas {
+        if std.text.eq_ignore_ascii_case(sc.name, tool_name) {
+            for p in sc.params {
+                if p.name == param_name && !p.several_types.contains(.Any) {
+                    return p.several_types.view_of().to_vec()
+                }
+            }
+        }
+    }
+    []
+}
+
 priv fn lookup_param_schema_type(schemas: [ToolSchemaDef], tool_name: str, param_name: str) -> ParamSchemaType {
     lookup_param_schema_entry(schemas, tool_name, param_name).0
 }
@@ -3077,6 +3094,26 @@ pub fn encode_xml_param_value_with_schema(val_raw: str, schema_type: ParamSchema
     }
 }
 
+/// Encode a value whose schema lists several types: the first listed type the text fits wins, a string comes last
+/// because every text fits it.
+priv fn encode_xml_param_value_with_types(val_raw: str, types: [ParamSchemaType]) -> str {
+    let has_string = false
+    for ty in types {
+        if ty == .String { has_string = true }
+    }
+    if has_string && is_unquoted_non_finite_xml_value(val_raw) {
+        return std.json.encode(val_raw)
+    }
+    for ty in types {
+        if ty == .String { continue }
+        // Text in brackets is only repaired into a list or an object when it can't be meant as a string.
+        if has_string && (ty == .Array || ty == .Object) && !is_valid_strict_json_value(val_raw.trim()) { continue }
+        let enc = encode_xml_param_value_with_schema(val_raw, ty)
+        if !enc.starts_with("\"") { return enc }
+    }
+    std.json.encode(val_raw)
+}
+
 /// Options controlling XML/KV parameter JSON encoding.
 @derive(Copy, Eq, Show)
 pub struct XmlParamEncodeOpts {
@@ -3126,13 +3163,19 @@ priv fn build_json_object_with_schema_mode(
         let explicit_ty = pairs[i].2
         let (sc_ty, sc_nullable) = lookup_param_schema_entry(schemas, tool_name, key)
         let eff_ty = if explicit_ty != .Any { explicit_ty } else { sc_ty }
+        let several = lookup_param_several_types(schemas, tool_name, key)
+        let is_null = sc_nullable && (raw_val.trim() == "None" || std.text.ascii_lower_str(raw_val.trim()) == "null")
         order.push(key.clone())
         out.push(std.json.encode(key))
         out.push(":")
-        out.push(encode_xml_param_value_with_nullability(raw_val, eff_ty, XmlParamEncodeOpts {
-            nullable: sc_nullable,
-            literal_mode: literal_mode,
-        }))
+        if explicit_ty == .Any && !several.is_empty() && !is_null {
+            out.push(encode_xml_param_value_with_types(raw_val, several))
+        } else {
+            out.push(encode_xml_param_value_with_nullability(raw_val, eff_ty, XmlParamEncodeOpts {
+                nullable: sc_nullable,
+                literal_mode: literal_mode,
+            }))
+        }
         i += 1u64
     }
     out.push("}")
@@ -4044,14 +4087,15 @@ priv fn parse_arg_tag_body(t: str, suffix: str, schemas: [ToolSchemaDef]) -> Opt
         let .Some(vc) = find_structural_xml_param_close(t, val_open, val_close, vs, [key_open.clone(), "</tool_call${suffix}>"]) else {
             return .None
         }
+        let several = lookup_param_several_types(schemas, fn_name, key)
         let declared_ty = lookup_param_schema_type(schemas, fn_name, key)
         // GLM-4 `<arg_value>{{ v }}</arg_value>` has NO template framing newlines: preserve `.String` values 100% verbatim!
-        let val = if declared_ty == .String {
+        let val = if declared_ty == .String || !several.is_empty() {
             t[vs..vc].clone()
         } else {
             strip_single_framing_newlines(t[vs..vc])
         }
-        pairs.push((key, val, declared_ty))
+        pairs.push((key, val, if several.is_empty() { declared_ty } else { .Any }))
         cur = vc + val_close.len()
     }
     let built = build_json_object_with_schema(fn_name, pairs, schemas)
@@ -5826,6 +5870,23 @@ priv fn split_top_level_semicolons(s: str) -> Vec<str> {
     out
 }
 
+priv fn json_value_has_type(value: std.json.Cursor, vk: std.json.Kind, ty: ParamSchemaType) -> bool {
+    match ty {
+        .String => vk == .Str,
+        .Boolean => vk == .Bool,
+        .Integer => {
+            if vk != .Number { return false }
+            let empty_b: [u8] = ""
+            let rv = value.raw() catch { std.json.Bad { .. } => empty_b }
+            is_valid_integer_literal(bytes_to_str_lossless(rv).trim())
+        },
+        .Number => vk == .Number,
+        .Array => vk == .Array,
+        .Object => vk == .Object,
+        .Any => true,
+    }
+}
+
 /// Validate emitted tool call arguments against its declared `ToolSchemaDef` (when present):
 /// - Arguments must be a valid finite JSON object `{...}`.
 /// - Every `required` key must be present (treating explicit JSON `null` as present iff `nullable == true`).
@@ -5873,27 +5934,13 @@ priv fn validate_tool_call_against_schema(
         for p in sc.params {
             if p.name == k {
                 if vk == .Null {
-                    if !p.nullable && p.param_type != .Any {
+                    if !p.nullable && p.param_type != .Any && !p.several_types.contains(.Any) {
                         return false
                     }
                 } else {
-                    let ty_ok = match p.param_type {
-                        .String => vk == .Str,
-                        .Boolean => vk == .Bool,
-                        .Integer => {
-                            if vk != .Number {
-                                false
-                            } else {
-                                let empty_b: [u8] = ""
-                                let rv = f.value.raw() catch { std.json.Bad { .. } => empty_b }
-                                let rs = bytes_to_str_lossless(rv).trim()
-                                is_valid_integer_literal(rs)
-                            }
-                        },
-                        .Number => vk == .Number,
-                        .Array => vk == .Array,
-                        .Object => vk == .Object,
-                        .Any => true,
+                    let ty_ok = p.several_types.is_empty() && json_value_has_type(f.value, vk, p.param_type)
+                    for ty in p.several_types {
+                        if json_value_has_type(f.value, vk, ty) { ty_ok = true }
                     }
                     if !ty_ok {
                         return false

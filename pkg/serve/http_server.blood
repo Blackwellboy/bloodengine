@@ -2545,14 +2545,8 @@ priv fn unescape_json_pointer_segment(seg: str) -> str {
     seg.replace("~1", "/").replace("~0", "~")
 }
 
-priv fn resolve_local_schema_ref_type(
-    root_schema: std.json.Cursor,
-    ref_path: str,
-    depth: u32,
-) -> (str, ParamSchemaType, bool) {
-    if !ref_path.starts_with("#/") {
-        return ("any", .Any, false)
-    }
+/// The names a `#/a/b` reference leads through.
+priv fn schema_ref_keys(ref_path: str) -> Vec<str> {
     let raw: [u8] = ref_path
     let pos: u64 = 2u64
     let n = raw.len()
@@ -2569,6 +2563,18 @@ priv fn resolve_local_schema_ref_type(
         }
         pos = slash + 1u64
     }
+    keys
+}
+
+priv fn resolve_local_schema_ref_type(
+    root_schema: std.json.Cursor,
+    ref_path: str,
+    depth: u32,
+) -> (str, ParamSchemaType, bool) {
+    if !ref_path.starts_with("#/") {
+        return ("any", .Any, false)
+    }
+    let keys = schema_ref_keys(ref_path)
     if keys.len() == 1u64 {
         let .Some(c1) = (root_schema.opt_field(keys[0u64]) catch { std.json.Bad { .. } => .None }) else { return ("any", .Any, false) }
         return infer_param_schema_type_from_cursor(c1, root_schema, depth)
@@ -2667,6 +2673,61 @@ priv fn infer_param_schema_type_from_cursor(
     ("any", .Any, nullable)
 }
 
+priv fn schema_types_below(
+    cur: std.json.Cursor,
+    keys: [str],
+    at: u64,
+    root_schema: std.json.Cursor,
+    depth: u32,
+) -> Vec<ParamSchemaType> {
+    if at == keys.len() { return schema_types(cur, root_schema, depth) }
+    let .Some(next) = (cur.opt_field(keys[at]) catch { std.json.Bad { .. } => .None }) else { return [.Any] }
+    schema_types_below(next, keys, at + 1u64, root_schema, depth)
+}
+
+/// Every type besides null that a schema allows, each once. A part whose type can't be read counts as `.Any`, and
+/// then the list is just that.
+priv fn schema_types(prop_cur: std.json.Cursor, root_schema: std.json.Cursor, depth: u32) -> Vec<ParamSchemaType> {
+    if depth > 8u32 || (prop_cur.kind() catch { std.json.Bad { .. } => .Null }) != .Object { return [.Any] }
+    if (prop_cur.opt_str("$$ref") catch { std.json.Bad { .. } => .None }) is .Some(ref_s) {
+        if !ref_s.starts_with("#/") { return [.Any] }
+        return schema_types_below(root_schema, schema_ref_keys(ref_s), 0u64, root_schema, depth + 1u32)
+    }
+    let types: Vec<ParamSchemaType> = []
+    if (prop_cur.opt_field("type") catch { std.json.Bad { .. } => .None }) is .Some(tc) {
+        if (tc.kind() catch { std.json.Bad { .. } => .Null }) == .Array {
+            let it = tc
+            while true {
+                let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+                let ts = json_as_str_or_empty(el)
+                if ts == "null" { continue }
+                let ty = map_json_type_to_param_schema(ts)
+                if ty == .Any { return [.Any] }
+                if !types.contains(ty) { types.push(ty) }
+            }
+            return types
+        }
+        let ts = json_as_str_or_empty(tc)
+        if ts != "null" { types.push(map_json_type_to_param_schema(ts)) }
+        return types
+    }
+    for key in ["anyOf", "oneOf"] {
+        let .Some(arr) = (prop_cur.opt_field(key) catch { std.json.Bad { .. } => .None }) else { continue }
+        if (arr.kind() catch { std.json.Bad { .. } => .Null }) != .Array { continue }
+        let it = arr
+        while true {
+            let .Some(el) = (it.next_elem() catch { std.json.Bad { .. } => .None }) else { break }
+            for ty in schema_types(el, root_schema, depth + 1u32) {
+                if ty == .Any { return [.Any] }
+                if !types.contains(ty) { types.push(ty) }
+            }
+        }
+        return types
+    }
+    let (_, ty, _) = infer_param_schema_type_from_cursor(prop_cur, root_schema, depth)
+    [ty]
+}
+
 priv fn parse_declared_tools_array(
     tarr: std.json.Cursor,
     mut declared_tools: Vec<str>,
@@ -2694,6 +2755,12 @@ priv fn parse_declared_tools_array(
             tc
         }
         let fn_name_opt = fn_cur.opt_field("name") catch { std.json.Bad { .. } => .None }
+        // `web_search`, `local_shell` and the like run on OpenAI's side and have no name. Codex sends them along with
+        // its own functions, so they are left out and the request goes on.
+        let tool_type = json_str_or_empty(tc, "type")
+        if fn_name_opt.is_none() && !tool_type.is_empty() && tool_type != "function" {
+            continue
+        }
         let .Some(fn_nc) = fn_name_opt else {
             return .Err(.InvalidRequest { param: "tools.name", message: "each tool definition must include a non-empty string name" })
         }
@@ -2776,10 +2843,13 @@ priv fn parse_declared_tools_array(
                             description: pdesc,
                             raw_schema_json: praw,
                         })
+                        let types = schema_types(pcur, sc, 0u32)
+                        let one_type = types.len() == 0u64 || (types.len() == 1u64 && types[0] == p_schema_ty)
                         param_schemas.push(ToolParamSchema {
                             name: pname,
                             param_type: p_schema_ty,
                             nullable: p_nullable,
+                            several_types: if one_type { [] } else { types },
                         })
                     }
                 }
