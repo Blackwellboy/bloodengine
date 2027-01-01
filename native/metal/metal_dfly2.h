@@ -20,9 +20,13 @@
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "../include/be_ssd_cache.h"
 
 static const char *kMetalDFly2MSL = R"MSL(
 #include <metal_stdlib>
@@ -360,12 +364,408 @@ kernel void be_m_dfly2_coupled_verify(
     }
     if (tid == 0u) out_accept[0] = s_accepted;
 }
+
+/* ============================================================================
+ * Wave 22C: LiLiCorr Lattice Scorer & Best-First Rooted Tree Pruner
+ *   - 8 simdgroups compute pairwise L2-normalized lattice transition affinity
+ *     <outv[parent[u]], inv[u]> in parallel (0 B alloca, 0 BC, 1.05 KiB TG, GOLD!)
+ *   - Exact sibling-group softmax + root Shannon entropy + cumulative path
+ *     probability propagation + optimal rooted subtree pruning (max_keep <= 32)
+ *   - Emits compacted topological tree + 32-bit causal anc_mask + recommended K!
+ * ============================================================================ */
+struct BeLiLiCorrPruneP {
+    uint  num_nodes;     /* <= 32 (node 0 = root anchor) */
+    uint  emb_dim;       /* lattice feature dim (0 if no embeddings) */
+    uint  max_keep;      /* max nodes kept including root (2..32) */
+    uint  has_emb;       /* 1 if outv/inv buffers provided */
+    float corr_scale;    /* weight on cosine transition affinity */
+    float min_path_prob; /* prune nodes below this cumulative path prob */
+    float depth_penalty; /* per-depth score regularization */
+    float temperature;   /* calibrated softmax temperature (>0) */
+};
+
+struct BeLiLiCorrPrunedTreeM {
+    uint  kept_count;
+    float expected_accepts;
+    float root_entropy;
+    uint  recommended_k;
+    uint  keep_orig_idx[32];
+    int   kept_toks[32];
+    int   kept_parent[32];
+    uint  kept_depth[32];
+    uint  kept_anc_mask[32];
+    float kept_path_prob[32];
+};
+
+kernel void be_dfly_lilicorr_prune_tree(
+    device const float *node_logp [[buffer(0)]],   /* [num_nodes] */
+    device const int   *node_tok [[buffer(1)]],    /* [num_nodes] */
+    device const int   *node_parent [[buffer(2)]], /* [num_nodes] */
+    device const uint  *node_depth [[buffer(3)]],  /* [num_nodes] */
+    device const float *outv [[buffer(4)]],        /* [num_nodes, emb_dim] optional */
+    device const float *inv [[buffer(5)]],         /* [num_nodes, emb_dim] optional */
+    device BeLiLiCorrPrunedTreeM *out_tree [[buffer(6)]],
+    constant BeLiLiCorrPruneP &p [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float s_score[33];
+    threadgroup float s_cprob[33];
+    threadgroup float s_pprob[33];
+    threadgroup int   s_par[33];
+    threadgroup uint  s_dep[33];
+    threadgroup int   s_tok[33];
+    threadgroup int   s_rmap[33];
+    threadgroup uint  s_kept[33];
+
+    uint N = min(p.num_nodes, 32u);
+    if (tid < N) {
+        s_par[tid]   = node_parent[tid];
+        s_dep[tid]   = node_depth[tid];
+        s_tok[tid]   = node_tok[tid];
+        s_score[tid] = node_logp[tid];
+        s_cprob[tid] = (tid == 0u) ? 1.0f : 0.0f;
+        s_pprob[tid] = (tid == 0u) ? 1.0f : 0.0f;
+        s_rmap[tid]  = -1;
+        s_kept[tid]  = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* Phase 1: Parallel LiLiCorr pairwise transition cosine correlation across 8 simdgroups */
+    for (uint u = 1u + sg; u < N; u += 8u) {
+        int par = s_par[u];
+        float sim = 0.0f;
+        if (p.has_emb != 0u && p.emb_dim > 0u && par >= 0 && uint(par) < N) {
+            device const float *a = outv + ulong(uint(par)) * p.emb_dim;
+            device const float *b = inv + ulong(u) * p.emb_dim;
+            float dot_ab = 0.0f, na = 0.0f, nb = 0.0f;
+            for (uint d = lane; d < p.emb_dim; d += 32u) {
+                float av = a[d], bv = b[d];
+                dot_ab = fma(av, bv, dot_ab);
+                na = fma(av, av, na);
+                nb = fma(bv, bv, nb);
+            }
+            dot_ab = simd_sum(dot_ab);
+            na = simd_sum(na);
+            nb = simd_sum(nb);
+            float denom = sqrt(max(na * nb, 1e-12f));
+            sim = dot_ab / denom;
+        }
+        if (lane == 0u) {
+            s_score[u] = node_logp[u] + p.corr_scale * sim - p.depth_penalty * float(s_dep[u]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* Phase 2: Exact topological sibling softmax, root entropy, path-prob propagation & best-first prune */
+    if (tid == 0u) {
+        if (N == 0u) {
+            out_tree->kept_count = 0u;
+            out_tree->expected_accepts = 0.0f;
+            out_tree->root_entropy = 0.0f;
+            out_tree->recommended_k = 2u;
+            return;
+        }
+        float inv_t = (p.temperature > 1e-4f) ? (1.0f / p.temperature) : 1.0f;
+        float root_ent = 0.0f;
+
+        for (uint par = 0u; par < N; ++par) {
+            float smax = -1e30f;
+            uint nch = 0u;
+            for (uint u = par + 1u; u < N; ++u) {
+                if (s_par[u] == int(par)) {
+                    smax = max(smax, s_score[u]);
+                    nch++;
+                }
+            }
+            if (nch == 0u) continue;
+            float esum = 0.0f;
+            for (uint u = par + 1u; u < N; ++u) {
+                if (s_par[u] == int(par)) {
+                    float e = metal::precise::exp((s_score[u] - smax) * inv_t);
+                    s_cprob[u] = e;
+                    esum += e;
+                }
+            }
+            float inv_e = (esum > 0.0f) ? (1.0f / esum) : 0.0f;
+            for (uint u = par + 1u; u < N; ++u) {
+                if (s_par[u] == int(par)) {
+                    float pr = s_cprob[u] * inv_e;
+                    s_cprob[u] = pr;
+                    if (par == 0u && pr > 1e-12f) root_ent -= pr * metal::precise::log(pr);
+                }
+            }
+        }
+
+        /* Propagate cumulative root-to-node path acceptance probability */
+        s_pprob[0] = 1.0f;
+        for (uint u = 1u; u < N; ++u) {
+            int par = s_par[u];
+            s_pprob[u] = (par >= 0 && uint(par) < u) ? (s_pprob[uint(par)] * s_cprob[u]) : 0.0f;
+        }
+
+        /* Best-first rooted subtree selection maximizing sum_{kept u > 0} path_prob[u] */
+        uint max_k = max(1u, min(p.max_keep, N));
+        s_kept[0] = 1u;
+        uint kept_n = 1u;
+        for (uint step = 1u; step < max_k; ++step) {
+            float best_p = -1.0f;
+            int best_u = -1;
+            for (uint u = 1u; u < N; ++u) {
+                if (s_kept[u] != 0u) continue;
+                int par = s_par[u];
+                if (par < 0 || s_kept[uint(par)] == 0u) continue;
+                float pr = s_pprob[u];
+                if (pr < p.min_path_prob) continue;
+                if (pr > best_p || (pr == best_p && (best_u < 0 || s_dep[u] < s_dep[uint(best_u)]))) {
+                    best_p = pr;
+                    best_u = int(u);
+                }
+            }
+            if (best_u < 0) break;
+            s_kept[uint(best_u)] = 1u;
+            kept_n++;
+        }
+
+        /* Compact kept nodes in topological order & build 32-bit causal anc_mask */
+        uint out_i = 0u;
+        float exp_acc = 0.0f;
+        uint max_d = 0u;
+        for (uint u = 0u; u < N; ++u) {
+            if (s_kept[u] == 0u) continue;
+            s_rmap[u] = int(out_i);
+            int rpar = (u == 0u) ? -1 : s_rmap[uint(s_par[u])];
+            uint amask = (rpar < 0) ? 1u : (out_tree->kept_anc_mask[uint(rpar)] | (1u << out_i));
+            out_tree->keep_orig_idx[out_i]  = u;
+            out_tree->kept_toks[out_i]      = s_tok[u];
+            out_tree->kept_parent[out_i]    = rpar;
+            out_tree->kept_depth[out_i]     = s_dep[u];
+            out_tree->kept_anc_mask[out_i]  = amask;
+            out_tree->kept_path_prob[out_i] = s_pprob[u];
+            if (u > 0u) {
+                exp_acc += s_pprob[u];
+                max_d = max(max_d, s_dep[u]);
+            }
+            out_i++;
+        }
+        out_tree->kept_count = out_i;
+        out_tree->expected_accepts = exp_acc;
+        out_tree->root_entropy = root_ent;
+
+        /* Recommended adaptive K in [2, 16] from live entropy & expected accepts */
+        float rec_f = 16.0f * metal::precise::exp(-0.55f * root_ent);
+        uint rec_k = uint(clamp(rint(rec_f), 2.0f, 16.0f));
+        if (exp_acc < 0.75f && rec_k > 4u) rec_k = 4u;
+        out_tree->recommended_k = rec_k;
+    }
+}
 )MSL";
 
-/* AR-Thrash-Fixed Rule-0 Adaptive Depth Controller for DFly2.1 */
+/* Wave 22C: 4096 B Direct-File .dflykv Drafter Prefix Persistence Header (matching .df2kv BED1!) */
+struct BeMetalDFly2PrefixHeader {
+    uint32_t magic;          /* 0x42454631u = "BEF1" */
+    uint32_t version;        /* 1u */
+    uint32_t num_layers;
+    uint32_t kv_heads;
+    uint32_t head_dim;
+    uint32_t kv_cap;
+    uint32_t hidden_size;
+    uint32_t zero_kv_reuse;
+    uint32_t seq_len;
+    uint32_t state_rows;     /* saved Zero-KV conditioning rows (or ring KV rows) */
+    uint64_t payload_bytes;
+    uint64_t model;
+    uint64_t df_sig;
+    uint64_t tokens;         /* 128-bit prefix token hash lo */
+    uint64_t tokens_hi;      /* 128-bit prefix token hash hi */
+    uint64_t checksum;       /* 128-bit be_ssd_sum_128 lo */
+    uint64_t checksum2;      /* 128-bit be_ssd_sum_128 hi */
+    double   ewma_accept_rate;
+    double   ewma_entropy;
+    double   ar_ms;
+    uint32_t last_depth;
+    uint32_t pad_u32;
+    uint8_t  pad[4096u - 128u];
+};
+static_assert(sizeof(BeMetalDFly2PrefixHeader) == 4096u, "BeMetalDFly2PrefixHeader must be 4096 bytes");
+
+struct BeLiLiCorrPrunedTreeHost {
+    uint32_t kept_count;
+    float    expected_accepts;
+    float    root_entropy;
+    uint32_t recommended_k;
+    uint32_t keep_orig_idx[32];
+    int32_t  kept_toks[32];
+    int32_t  kept_parent[32];
+    uint32_t kept_depth[32];
+    uint32_t kept_anc_mask[32];
+    float    kept_path_prob[32];
+};
+
+/* Wave 22C: Suffix Automaton (SAM) Exact Span Matcher for DFly2.1 + SAM Zero-Cost Drafting */
+struct BeDFlySamMatcher {
+    struct State {
+        int32_t link = -1;
+        uint32_t len = 0u;
+        uint32_t end_pos = 0u;
+        std::unordered_map<int32_t, int32_t> next;
+    };
+    std::vector<State> st;
+    std::vector<int32_t> seq;
+    int32_t last = 0;
+
+    BeDFlySamMatcher() { reset(); }
+    void reset() {
+        st.clear();
+        seq.clear();
+        st.push_back(State{});
+        last = 0;
+    }
+    void extend(int32_t tok) {
+        int32_t cur = (int32_t)st.size();
+        st.push_back(State{});
+        st[(size_t)cur].len = st[(size_t)last].len + 1u;
+        st[(size_t)cur].end_pos = (uint32_t)seq.size();
+        seq.push_back(tok);
+        int32_t p = last;
+        while (p != -1 && st[(size_t)p].next.find(tok) == st[(size_t)p].next.end()) {
+            st[(size_t)p].next[tok] = cur;
+            p = st[(size_t)p].link;
+        }
+        if (p == -1) {
+            st[(size_t)cur].link = 0;
+        } else {
+            int32_t q = st[(size_t)p].next[tok];
+            if (st[(size_t)p].len + 1u == st[(size_t)q].len) {
+                st[(size_t)cur].link = q;
+            } else {
+                int32_t clone = (int32_t)st.size();
+                st.push_back(st[(size_t)q]);
+                st[(size_t)clone].len = st[(size_t)p].len + 1u;
+                while (p != -1) {
+                    auto it = st[(size_t)p].next.find(tok);
+                    if (it == st[(size_t)p].next.end() || it->second != q) break;
+                    it->second = clone;
+                    p = st[(size_t)p].link;
+                }
+                st[(size_t)q].link = st[(size_t)cur].link = clone;
+            }
+        }
+        last = cur;
+    }
+    void extend_batch(const int32_t* toks, uint32_t n) {
+        for (uint32_t i = 0u; i < n; ++i) extend(toks[i]);
+    }
+    /* Match longest suffix of query[0..qlen-1] and return up to max_k continuation tokens */
+    uint32_t draft_continuation(const int32_t* query, uint32_t qlen, uint32_t max_k,
+                                std::vector<int32_t>& out_draft, uint32_t min_match = 3u) const {
+        out_draft.clear();
+        if (!query || qlen < min_match || max_k == 0u || seq.empty()) return 0u;
+        int32_t v = 0;
+        uint32_t l = 0u;
+        uint32_t start = (qlen > 64u) ? (qlen - 64u) : 0u;
+        for (uint32_t i = start; i < qlen; ++i) {
+            int32_t t = query[i];
+            while (v != 0 && st[(size_t)v].next.find(t) == st[(size_t)v].next.end()) {
+                v = st[(size_t)v].link;
+                l = st[(size_t)v].len;
+            }
+            auto it = st[(size_t)v].next.find(t);
+            if (it != st[(size_t)v].next.end()) { v = it->second; ++l; }
+        }
+        if (l < min_match) return 0u;
+        uint32_t pos = st[(size_t)v].end_pos + 1u;
+        if (pos >= seq.size()) return 0u;
+        uint32_t avail = std::min<uint32_t>(max_k, (uint32_t)(seq.size() - pos));
+        out_draft.assign(seq.begin() + (ptrdiff_t)pos, seq.begin() + (ptrdiff_t)(pos + avail));
+        return avail;
+    }
+};
+
+/* Wave 22C: LiLiCorr Lattice Scorer + SAM Matcher + GPU Tree Pruner */
+struct BeLiLiCorrScorer {
+    id<MTLComputePipelineState> p_prune = nil;
+    id<MTLBuffer> b_out_tree = nil;
+    id<MTLBuffer> b_dummy = nil;
+    float corr_scale = 0.5f;
+    float min_path_prob = 0.05f;
+    float depth_penalty = 0.02f;
+    float temperature = 1.0f;
+    uint32_t max_keep = 16u;
+    bool ready = false;
+    BeDFlySamMatcher sam;
+
+    template <typename AotCacheT = void>
+    bool init(id<MTLDevice> dev, AotCacheT* aot_cache = nullptr) {
+        if (ready) return true;
+        if (!dev) return false;
+        NSError* err = nil;
+        id<MTLLibrary> lib = nil;
+        if constexpr (!std::is_same_v<AotCacheT, void>) {
+            if (aot_cache) lib = aot_cache->load_library("dfly2", kMetalDFly2MSL, false, true, true, nullptr, &err);
+        }
+        if (!lib) {
+            lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalDFly2MSL]
+                                    options:[[MTLCompileOptions alloc] init]
+                                      error:&err];
+        }
+        if (!lib) return false;
+        if constexpr (!std::is_same_v<AotCacheT, void>) {
+            if (aot_cache) p_prune = aot_cache->get_pso("dfly2", lib, "be_dfly_lilicorr_prune_tree", false);
+        }
+        if (!p_prune) {
+            id<MTLFunction> fn = [lib newFunctionWithName:@"be_dfly_lilicorr_prune_tree"];
+            p_prune = fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
+        }
+        b_out_tree = [dev newBufferWithLength:sizeof(BeLiLiCorrPrunedTreeHost) options:MTLResourceStorageModeShared];
+        b_dummy    = [dev newBufferWithLength:64u options:MTLResourceStorageModeShared];
+        memset([b_dummy contents], 0, 64u);
+        ready = (p_prune && b_out_tree && b_dummy);
+        return ready;
+    }
+
+    void encode_prune_tree(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> node_logp,
+        id<MTLBuffer> node_tok,
+        id<MTLBuffer> node_parent,
+        id<MTLBuffer> node_depth,
+        id<MTLBuffer> outv,
+        id<MTLBuffer> inv,
+        uint32_t num_nodes,
+        uint32_t emb_dim = 0u) const
+    {
+        if (!ready || num_nodes == 0u) return;
+        struct {
+            uint32_t num_nodes, emb_dim, max_keep, has_emb;
+            float corr_scale, min_path_prob, depth_penalty, temperature;
+        } lp = {
+            std::min<uint32_t>(num_nodes, 32u), emb_dim, std::min<uint32_t>(max_keep, 32u),
+            (outv != nil && inv != nil && emb_dim > 0u) ? 1u : 0u,
+            corr_scale, min_path_prob, depth_penalty, temperature
+        };
+        [enc setComputePipelineState:p_prune];
+        [enc setBuffer:node_logp offset:0 atIndex:0];
+        [enc setBuffer:node_tok offset:0 atIndex:1];
+        [enc setBuffer:node_parent offset:0 atIndex:2];
+        [enc setBuffer:node_depth offset:0 atIndex:3];
+        [enc setBuffer:(outv ? outv : b_dummy) offset:0 atIndex:4];
+        [enc setBuffer:(inv ? inv : b_dummy) offset:0 atIndex:5];
+        [enc setBuffer:b_out_tree offset:0 atIndex:6];
+        [enc setBytes:&lp length:sizeof(lp) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+};
+
+/* AR-Thrash-Fixed Rule-0 + Wave 22C Entropy-Priced Adaptive Draft-Length Controller (K = 2..16!) */
 struct BeMetalDFly2Ctrl {
     uint32_t max_depth = 8u, start_depth = 5u, last_depth = 5u;
+    uint32_t min_k = 2u, max_k = 16u;
     double ar_ms = 0.0;
+    double ewma_accept_rate = 0.65;
+    double ewma_entropy = 1.20;
+    double verify_slope = 0.045;
     double draft_ms[17]{}, verify_ms[34]{};
     double pos_acc[16]{}, pos_obs[16]{};
     int parked_ar_left = 0, sub_ar_streak = 0, reprobe_span = 8;
@@ -373,6 +773,58 @@ struct BeMetalDFly2Ctrl {
 
     BeMetalDFly2Ctrl() {
         for (uint32_t j = 0u; j < 16u; ++j) { pos_acc[j] = 0.72; pos_obs[j] = 1.0; }
+    }
+
+    void observe_entropy(double entropy_nats) {
+        if (entropy_nats < 0.0 || !std::isfinite(entropy_nats)) return;
+        ewma_entropy = 0.75 * ewma_entropy + 0.25 * entropy_nats;
+    }
+
+    /* Wave 22C Adaptive K = 2..16 Draft-Length Pricing Controller:
+     *   - Scales down to K=2..4 on hard high-entropy prose (saving target verify compute!)
+     *   - Scales up to K=12..16 on high-acceptance low-entropy code/structured text! */
+    uint32_t choose_adaptive_k(uint32_t rem_gen, uint32_t fixed_k = 0u) const {
+        if (rem_gen <= 1u) return 0u;
+        if (fixed_k > 0u) return std::min({ fixed_k, 16u, rem_gen - 1u });
+        if (parked_ar_left > 0) return 0u;
+        const uint32_t lo_k = std::max<uint32_t>(2u, min_k);
+        const uint32_t cap  = std::min<uint32_t>(std::min<uint32_t>(max_k, 16u), rem_gen - 1u);
+        if (cap < lo_k) return cap;
+        const double est_ar = (ar_ms > 0.0) ? ar_ms : 10.0;
+        /* Entropy penalty contracts marginal survival on uncertain prose, leaves code untouched */
+        const double ent_pen = std::exp(-0.22 * std::max(0.0, ewma_entropy - 0.85));
+        const double base_p  = std::clamp(ewma_accept_rate * ent_pen, 0.10, 0.985);
+        uint32_t best_k = lo_k;
+        double best_rate = (1.0 / est_ar) * 0.85;
+        double exp_tok = 1.0, reach = 1.0;
+        for (uint32_t kc = 1u; kc <= cap; ++kc) {
+            double pos_p = (kc <= 16u && pos_obs[kc - 1u] > 1.5)
+                ? (pos_acc[kc - 1u] / pos_obs[kc - 1u]) : base_p;
+            double pj = std::clamp(0.55 * base_p + 0.45 * (pos_p * ent_pen), 0.05, 0.985);
+            reach *= pj;
+            exp_tok += reach;
+            if (kc < lo_k) continue;
+            double v_ms = (kc + 1u < 34u && verify_ms[kc + 1u] > 0.0)
+                ? verify_ms[kc + 1u] : (est_ar * (1.0 + verify_slope * (double)kc));
+            double d_ms = (kc <= 16u && draft_ms[kc] > 0.0)
+                ? draft_ms[kc] : (est_ar * (0.06 + 0.012 * (double)kc));
+            double rate = exp_tok / std::max(d_ms + v_ms, 1e-4);
+            if (rate > best_rate) { best_rate = rate; best_k = kc; }
+        }
+        return best_k;
+    }
+
+    void observe_spec_adaptive(uint32_t depth, uint32_t accepted, double d_ms, double v_ms, double entropy_nats = -1.0) {
+        if (depth > 0u) {
+            double frac = std::clamp((double)accepted / (double)depth, 0.0, 1.0);
+            ewma_accept_rate = 0.78 * ewma_accept_rate + 0.22 * frac;
+        }
+        if (entropy_nats >= 0.0) observe_entropy(entropy_nats);
+        if (ar_ms > 0.0 && depth >= 2u && v_ms > ar_ms) {
+            double obs_slope = std::clamp((v_ms / ar_ms - 1.0) / (double)depth, 0.01, 0.20);
+            verify_slope = 0.80 * verify_slope + 0.20 * obs_slope;
+        }
+        observe_spec(depth, accepted, d_ms, v_ms);
     }
 
     uint32_t choose_depth(uint32_t rem_gen, uint32_t fixed_k) const {
@@ -453,6 +905,8 @@ struct BeMetalDFly2 {
     float output_mult = 1.0f, final_softcap = 0.0f;
     int32_t mask_token_id = 0;
     uint64_t weight_bytes = 0ULL;
+    uint64_t checkpoint = 0ULL;
+    uint32_t kv_len = 0u, kv_cap = 2048u, kv_heads = 0u, head_dim = 0u;
 
     std::vector<MetalLayer> layers;
     MetalMatrix fc_proj, corr_u_proj;
@@ -477,8 +931,10 @@ struct BeMetalDFly2 {
     id<MTLComputePipelineState> p_conf_stop    = nil;
     id<MTLComputePipelineState> p_argmax_rows  = nil;
     id<MTLComputePipelineState> p_coupled_ver  = nil;
+    id<MTLComputePipelineState> p_lilicorr_prune = nil;
 
     BeMetalDFly2Ctrl ctrl;
+    BeLiLiCorrScorer lilicorr;
 
     uint32_t count_inline_layers(const std::unordered_map<std::string, TensorInfo>& ts) const {
         uint32_t n = 0u;
@@ -513,14 +969,165 @@ struct BeMetalDFly2 {
             id<MTLFunction> f = [lib newFunctionWithName:[NSString stringWithUTF8String:fn]];
             return f ? [dev newComputePipelineStateWithFunction:f error:nil] : nil;
         };
-        p_zero_kv_fuse = mk_pso("be_m_dfly2_zero_kv_fuse");
-        p_rank128_corr = mk_pso("be_m_dfly2_rank128_corr");
-        p_conf_stop    = mk_pso("be_m_dfly2_conf_stop");
-        p_argmax_rows  = mk_pso("be_m_dfly2_argmax_rows");
-        p_coupled_ver  = mk_pso("be_m_dfly2_coupled_verify");
+        p_zero_kv_fuse   = mk_pso("be_m_dfly2_zero_kv_fuse");
+        p_rank128_corr   = mk_pso("be_m_dfly2_rank128_corr");
+        p_conf_stop      = mk_pso("be_m_dfly2_conf_stop");
+        p_argmax_rows    = mk_pso("be_m_dfly2_argmax_rows");
+        p_coupled_ver    = mk_pso("be_m_dfly2_coupled_verify");
+        p_lilicorr_prune = mk_pso("be_dfly_lilicorr_prune_tree");
         b_dummy = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
         memset([b_dummy contents], 0, 64);
-        return (p_zero_kv_fuse && p_rank128_corr && p_conf_stop && p_argmax_rows && p_coupled_ver);
+        (void)lilicorr.init(dev, aot_cache);
+        return (p_zero_kv_fuse && p_rank128_corr && p_conf_stop && p_argmax_rows && p_coupled_ver && p_lilicorr_prune);
+    }
+
+    /* Wave 22C: .dflykv Drafter Prefix Persistence (matching .df2kv BED1 contract!) */
+    static std::string dflykv_sidecar_path(const std::string& prefix_path) {
+        return prefix_path + ".dflykv";
+    }
+
+    uint64_t prefix_sig() const {
+        if (!loaded || checkpoint == 0ULL) return 0ULL;
+        const uint64_t meta[] = {
+            checkpoint, weight_bytes, num_inline_layers, H, V,
+            kv_heads, head_dim, kv_cap, block_size, corr_rank,
+            zero_kv_reuse ? 1ULL : 0ULL, 0x44464C59ULL
+        };
+        return be_ssd_fnv1a_64(meta, sizeof(meta));
+    }
+
+    size_t build_dflykv_iovs(uint32_t seq, uint32_t state_rows, std::vector<be_ssd_iov_t>& iovs) const {
+        iovs.clear();
+        if (!loaded || checkpoint == 0ULL || seq == 0u || H == 0u) return 0u;
+        size_t tot = 0u;
+        /* 1. Inline layer KV caches when populated */
+        if (!layers.empty() && kv_heads > 0u && head_dim > 0u && kv_cap > 0u) {
+            const uint32_t rows = std::min(seq, kv_cap);
+            const uint32_t first = (seq - rows) % kv_cap;
+            const uint32_t p0 = std::min(rows, kv_cap - first);
+            const uint32_t p1 = rows - p0;
+            const size_t row_b = (size_t)head_dim * 2u;
+            const size_t h_stride = (size_t)kv_cap * row_b;
+            for (const auto& L : layers) {
+                if (!L.k_cache || !L.v_cache) continue;
+                for (id<MTLBuffer> b : { L.k_cache, L.v_cache }) {
+                    uint8_t* base = (uint8_t*)[b contents];
+                    for (uint32_t kh = 0u; kh < kv_heads; ++kh) {
+                        uint8_t* hb = base + (size_t)kh * h_stride;
+                        if (p0 > 0u) { iovs.push_back({ hb + (size_t)first * row_b, (size_t)p0 * row_b }); tot += (size_t)p0 * row_b; }
+                        if (p1 > 0u) { iovs.push_back({ hb, (size_t)p1 * row_b }); tot += (size_t)p1 * row_b; }
+                    }
+                }
+            }
+        }
+        /* 2. Zero-KV conditioning state anchor rows (b_h[0..state_rows-1]) */
+        if (b_h && state_rows > 0u) {
+            size_t hb = std::min<size_t>((size_t)state_rows * H * 4u, [b_h length]);
+            if (hb > 0u) { iovs.push_back({ [b_h contents], hb }); tot += hb; }
+        }
+        return tot;
+    }
+
+    bool save_dflykv(const std::string& path, uint32_t seq, uint64_t model_tag,
+                     const int32_t* prompt_toks, uint32_t state_rows = 1u, bool direct_io = true) const
+    {
+        if (path.empty() || !prompt_toks || seq == 0u) return false;
+        std::vector<be_ssd_iov_t> iovs;
+        const size_t pay = build_dflykv_iovs(seq, state_rows, iovs);
+        const uint64_t dsig = prefix_sig();
+        if (!pay || !dsig) return false;
+        const size_t tot_aligned = 4096u + ((pay + 4095u) & ~(size_t)4095u);
+        void* buf = nullptr;
+        if (posix_memalign(&buf, 4096u, tot_aligned) != 0) return false;
+        memset(buf, 0, tot_aligned);
+        BeMetalDFly2PrefixHeader* hdr = (BeMetalDFly2PrefixHeader*)buf;
+        hdr->magic = 0x42454631u; /* BEF1 */
+        hdr->version = 1u;
+        hdr->num_layers = (uint32_t)layers.size();
+        hdr->kv_heads = kv_heads;
+        hdr->head_dim = head_dim;
+        hdr->kv_cap = kv_cap;
+        hdr->hidden_size = H;
+        hdr->zero_kv_reuse = zero_kv_reuse ? 1u : 0u;
+        hdr->seq_len = seq;
+        hdr->state_rows = state_rows;
+        hdr->payload_bytes = pay;
+        hdr->model = model_tag;
+        hdr->df_sig = dsig;
+        hdr->ewma_accept_rate = ctrl.ewma_accept_rate;
+        hdr->ewma_entropy = ctrl.ewma_entropy;
+        hdr->ar_ms = ctrl.ar_ms;
+        hdr->last_depth = ctrl.last_depth;
+        be_ssd_hash_tokens_128(prompt_toks, seq, model_tag, &hdr->tokens, &hdr->tokens_hi);
+        uint8_t* payload = (uint8_t*)buf + sizeof(*hdr);
+        uint8_t* wp = payload;
+        for (const auto& v : iovs) { memcpy(wp, v.ptr, v.len); wp += v.len; }
+        be_ssd_sum_128(payload, pay, &hdr->checksum, &hdr->checksum2);
+        int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) { free(buf); return false; }
+        if (direct_io) (void)fcntl(fd, F_NOCACHE, 1);
+        size_t done = 0u;
+        bool ok = true;
+        while (done < tot_aligned) {
+            ssize_t n = write(fd, (const uint8_t*)buf + done, tot_aligned - done);
+            if (n <= 0) { ok = false; break; }
+            done += (size_t)n;
+        }
+        close(fd);
+        free(buf);
+        if (!ok) ::unlink(path.c_str());
+        return ok;
+    }
+
+    bool load_dflykv(const std::string& path, uint32_t expected_seq, uint64_t model_tag,
+                     const int32_t* prompt_toks, uint32_t state_rows = 1u, bool direct_io = true)
+    {
+        if (path.empty() || !prompt_toks || expected_seq == 0u) return false;
+        std::vector<be_ssd_iov_t> iovs;
+        const size_t pay = build_dflykv_iovs(expected_seq, state_rows, iovs);
+        const uint64_t dsig = prefix_sig();
+        if (!pay || !dsig) return false;
+        const size_t want_sz = 4096u + ((pay + 4095u) & ~(size_t)4095u);
+        struct stat st{};
+        if (stat(path.c_str(), &st) != 0 || (size_t)st.st_size != want_sz) return false;
+        void* buf = nullptr;
+        if (posix_memalign(&buf, 4096u, want_sz) != 0) return false;
+        int fd = open(path.c_str(), O_RDONLY);
+        if (fd < 0) { free(buf); return false; }
+        if (direct_io) (void)fcntl(fd, F_NOCACHE, 1);
+        size_t done = 0u;
+        bool rd_ok = true;
+        while (done < want_sz) {
+            ssize_t n = read(fd, (uint8_t*)buf + done, want_sz - done);
+            if (n <= 0) { rd_ok = false; break; }
+            done += (size_t)n;
+        }
+        close(fd);
+        if (!rd_ok) { free(buf); return false; }
+        const BeMetalDFly2PrefixHeader* hdr = (const BeMetalDFly2PrefixHeader*)buf;
+        uint64_t exp_lo = 0u, exp_hi = 0u;
+        be_ssd_hash_tokens_128(prompt_toks, expected_seq, model_tag, &exp_lo, &exp_hi);
+        if (hdr->magic != 0x42454631u || hdr->version != 1u || hdr->model != model_tag ||
+            hdr->df_sig != dsig || hdr->num_layers != (uint32_t)layers.size() ||
+            hdr->hidden_size != H || hdr->seq_len != expected_seq ||
+            hdr->state_rows != state_rows || hdr->payload_bytes != pay ||
+            hdr->tokens != exp_lo || hdr->tokens_hi != exp_hi) {
+            free(buf);
+            return false;
+        }
+        const uint8_t* payload = (const uint8_t*)buf + sizeof(*hdr);
+        uint64_t c_lo = 0u, c_hi = 0u;
+        be_ssd_sum_128(payload, pay, &c_lo, &c_hi);
+        if (c_lo != hdr->checksum || c_hi != hdr->checksum2) { free(buf); return false; }
+        const uint8_t* rp = payload;
+        for (const auto& v : iovs) { memcpy(v.ptr, rp, v.len); rp += v.len; }
+        ctrl.ewma_accept_rate = hdr->ewma_accept_rate;
+        ctrl.ewma_entropy = hdr->ewma_entropy;
+        ctrl.ar_ms = hdr->ar_ms;
+        ctrl.last_depth = hdr->last_depth;
+        kv_len = expected_seq;
+        free(buf);
+        return true;
     }
 
     bool allocate_scratch(id<MTLDevice> dev, uint32_t max_k = 16u) {
@@ -664,6 +1271,12 @@ struct BeMetalDFly2 {
         if (!allocate_scratch(dev, std::max(16u, block_size))) return false;
         ctrl.max_depth = std::min<uint32_t>(15u, std::max<uint32_t>(2u, block_size));
         ctrl.start_depth = std::min<uint32_t>(ctrl.max_depth, 5u);
+        {
+            std::string cid = "DFLY2|" + draft_dir + "|" + std::to_string(num_inline_layers) + "|" +
+                              std::to_string(H) + "|" + std::to_string(V) + "|" + std::to_string(block_size) +
+                              "|" + std::to_string(corr_rank) + "|" + std::to_string(weight_bytes);
+            checkpoint = be_ssd_fnv1a_64(cid.data(), cid.size());
+        }
         loaded = true;
         printf("METAL_DFLY2_LOADED layers=%u block=%u zero_kv=%d rank_corr=%u(%s) conf=%d wt=%.1fMB\n",
                num_inline_layers, block_size, zero_kv_reuse ? 1 : 0, corr_rank,
