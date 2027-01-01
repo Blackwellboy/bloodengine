@@ -7306,6 +7306,180 @@ extern "C" int32_t be_engine_load_kv_ssd(be_engine_t *e, const char *path, uint3
     return load_prefix(e, path, out_seq_len, out_ms, nullptr, 0);
 }
 
+static bool spark_df2_prefix_enabled() {
+    const char* v = std::getenv("BE_DF2_PREFIX");
+    return v && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
+/* Companion DFlash2 circular-ring KV prefix cache (gated off by default behind BE_DF2_PREFIX=1).
+ * Preserves full DFlash2 speculative decoding after SSD prefix restore (start_pos > 0). */
+struct Df2PrefixHeader {
+    uint32_t magic;          /* 0x42454431u = "BED1" */
+    uint32_t num_layers;
+    uint32_t kv_heads_loc;
+    uint32_t head_dim;
+    uint32_t kv_cap;
+    uint32_t sliding_window;
+    uint32_t seq_len;        /* logical kv_len restored (matches target start_pos) */
+    uint32_t rows_saved;     /* min(seq_len, kv_cap) */
+    uint64_t payload_bytes;
+    uint64_t model;          /* target prefix_model (checkpoint + TP rank/world_size) */
+    uint64_t df2_sig;        /* drafter geometry + weight_bytes + TP signature */
+    uint64_t tokens;         /* 128-bit prefix token hash matching SsdKvHeader */
+    uint64_t tokens_hi;
+    uint64_t checksum;
+    uint64_t checksum2;
+    uint8_t  pad[4096 - 88];
+};
+static_assert(sizeof(Df2PrefixHeader) == 4096);
+
+static uint64_t df2_prefix_sig(const bloodengine::spark::dflash2::SparkDFlash2Drafter& df2) {
+    uint32_t rope_bits = 0u;
+    memcpy(&rope_bits, &df2.rope_theta, sizeof(rope_bits));
+    const uint64_t meta[] = {
+        df2.weight_bytes,
+        df2.num_layers,
+        df2.hidden_size,
+        df2.kv_heads_loc,
+        df2.head_dim,
+        df2.kv_cap,
+        df2.sliding_window,
+        df2.tp_rank,
+        df2.tp_ws,
+        static_cast<uint64_t>(static_cast<uint32_t>(df2.mask_token_id)),
+        rope_bits,
+    };
+    return be_ssd_fnv1a_64(meta, sizeof(meta));
+}
+
+static size_t df2_prefix_bytes(const be_engine* e, uint32_t seq) {
+    if (!e || !e->prefix_model || !e->df2.loaded || seq == 0u || seq > e->opts.max_seq_len) return 0;
+    const auto& df2 = e->df2;
+    if (df2.num_layers == 0u || df2.kv_heads_loc == 0u || df2.head_dim == 0u ||
+        df2.kv_cap == 0u || df2.kv_cap < df2.sliding_window || df2.layers.size() != df2.num_layers) {
+        return 0;
+    }
+    const uint32_t rows = std::min(seq, df2.kv_cap);
+    return static_cast<size_t>(df2.num_layers) * 2u * static_cast<size_t>(df2.kv_heads_loc)
+         * static_cast<size_t>(rows) * static_cast<size_t>(df2.head_dim) * sizeof(__nv_bfloat16);
+}
+
+static bool copy_df2_prefix(be_engine* e, uint32_t seq, uint8_t* host, bool restore) {
+    if (!e || !host || !e->df2.loaded || seq == 0u) return false;
+    auto& df2 = e->df2;
+    if (df2.layers.size() != df2.num_layers || df2.kv_heads_loc == 0u || df2.head_dim == 0u || df2.kv_cap == 0u) {
+        return false;
+    }
+    const uint32_t rows = std::min(seq, df2.kv_cap);
+    const size_t row_bytes = static_cast<size_t>(df2.head_dim) * sizeof(__nv_bfloat16);
+    const size_t head_stride = static_cast<size_t>(df2.kv_cap) * row_bytes;
+    const size_t copy_bytes = static_cast<size_t>(rows) * row_bytes;
+    for (auto& L : df2.layers) {
+        if (!L.d_k_cache || !L.d_v_cache) return false;
+        auto xfer = [&](void* base) {
+            uint8_t* dev = static_cast<uint8_t*>(base);
+            if (rows == df2.kv_cap) {
+                const size_t total = static_cast<size_t>(df2.kv_heads_loc) * head_stride;
+                auto rc = restore ? cudaMemcpy(dev, host, total, cudaMemcpyHostToDevice)
+                                  : cudaMemcpy(host, dev, total, cudaMemcpyDeviceToHost);
+                host += total;
+                return rc == cudaSuccess;
+            }
+            for (uint32_t kh = 0u; kh < df2.kv_heads_loc; ++kh) {
+                uint8_t* hdev = dev + static_cast<size_t>(kh) * head_stride;
+                auto rc = restore ? cudaMemcpy(hdev, host, copy_bytes, cudaMemcpyHostToDevice)
+                                  : cudaMemcpy(host, hdev, copy_bytes, cudaMemcpyDeviceToHost);
+                host += copy_bytes;
+                if (rc != cudaSuccess) return false;
+            }
+            return true;
+        };
+        if (!xfer(L.d_k_cache) || !xfer(L.d_v_cache)) return false;
+    }
+    return true;
+}
+
+static int32_t save_df2_prefix_file(be_engine* e, const char* path, uint32_t seq_len, double* out_ms,
+                                    const int32_t* prompt) {
+    if (!e || !path || !prompt || seq_len == 0u || seq_len > e->opts.max_seq_len) return BE_ERR_INVALID_ARG;
+    auto t0 = std::chrono::steady_clock::now();
+    const size_t pay = df2_prefix_bytes(e, seq_len);
+    if (!pay) return BE_ERR_UNAVAILABLE;
+    const size_t tot_aligned = 4096 + be_ssd_align_up(pay);
+    void* buf = nullptr;
+    if (posix_memalign(&buf, 4096, tot_aligned) != 0) return BE_ERR_ALLOC_FAILED;
+    memset(buf, 0, tot_aligned);
+    Df2PrefixHeader* hdr = static_cast<Df2PrefixHeader*>(buf);
+    hdr->magic = 0x42454431u; /* BED1 */
+    hdr->num_layers = e->df2.num_layers;
+    hdr->kv_heads_loc = e->df2.kv_heads_loc;
+    hdr->head_dim = e->df2.head_dim;
+    hdr->kv_cap = e->df2.kv_cap;
+    hdr->sliding_window = e->df2.sliding_window;
+    hdr->seq_len = seq_len;
+    hdr->rows_saved = std::min(seq_len, e->df2.kv_cap);
+    hdr->payload_bytes = pay;
+    hdr->model = e->prefix_model;
+    hdr->df2_sig = df2_prefix_sig(e->df2);
+    be_ssd_hash_tokens_128(prompt, seq_len, e->prefix_model, &hdr->tokens, &hdr->tokens_hi);
+    uint8_t* payload = static_cast<uint8_t*>(buf) + sizeof(*hdr);
+    if (!copy_df2_prefix(e, seq_len, payload, false)) { free(buf); return BE_ERR_IO_FAILED; }
+    hdr->checksum  = be_ssd_fnv1a_64(payload, pay);
+    hdr->checksum2 = be_ssd_mix_64(payload, pay);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT, 0644);
+    if (fd < 0) fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) { free(buf); return BE_ERR_IO_FAILED; }
+    size_t done = 0;
+    while (done < tot_aligned) {
+        ssize_t n = write(fd, static_cast<uint8_t*>(buf) + done, tot_aligned - done);
+        if (n <= 0) { close(fd); free(buf); ::unlink(path); return BE_ERR_IO_FAILED; }
+        done += static_cast<size_t>(n);
+    }
+    close(fd);
+    free(buf);
+    if (out_ms) *out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return BE_OK;
+}
+
+static int32_t load_df2_prefix_file(be_engine* e, const char* path, uint32_t expected_seq, double* out_ms,
+                                    const int32_t* prompt) {
+    if (!e || !path || !prompt || expected_seq == 0u) return BE_ERR_INVALID_ARG;
+    const size_t pay = df2_prefix_bytes(e, expected_seq);
+    if (!pay) return BE_ERR_UNAVAILABLE;
+    auto t0 = std::chrono::steady_clock::now();
+    struct stat st{};
+    const size_t want_sz = 4096 + be_ssd_align_up(pay);
+    if (stat(path, &st) != 0 || static_cast<size_t>(st.st_size) != want_sz) return BE_ERR_IO_FAILED;
+    void* buf = nullptr;
+    if (posix_memalign(&buf, 4096, want_sz) != 0) return BE_ERR_ALLOC_FAILED;
+    if (!read_file_slice_dio(path, 0, buf, want_sz, true)) { free(buf); return BE_ERR_IO_FAILED; }
+    const Df2PrefixHeader* hdr = static_cast<const Df2PrefixHeader*>(buf);
+    uint64_t exp_tok_lo = 0, exp_tok_hi = 0;
+    be_ssd_hash_tokens_128(prompt, expected_seq, e->prefix_model, &exp_tok_lo, &exp_tok_hi);
+    const uint32_t want_rows = std::min(expected_seq, e->df2.kv_cap);
+    if (hdr->magic != 0x42454431u || hdr->model != e->prefix_model ||
+        hdr->df2_sig != df2_prefix_sig(e->df2) ||
+        hdr->num_layers != e->df2.num_layers || hdr->kv_heads_loc != e->df2.kv_heads_loc ||
+        hdr->head_dim != e->df2.head_dim || hdr->kv_cap != e->df2.kv_cap ||
+        hdr->sliding_window != e->df2.sliding_window ||
+        hdr->seq_len != expected_seq || hdr->rows_saved != want_rows ||
+        hdr->payload_bytes != pay ||
+        hdr->tokens != exp_tok_lo || hdr->tokens_hi != exp_tok_hi) {
+        free(buf);
+        return BE_ERR_ABI_MISMATCH;
+    }
+    uint8_t* payload = static_cast<uint8_t*>(buf) + sizeof(*hdr);
+    if (hdr->checksum != be_ssd_fnv1a_64(payload, pay) ||
+        hdr->checksum2 != be_ssd_mix_64(payload, pay) ||
+        !copy_df2_prefix(e, expected_seq, payload, true)) {
+        free(buf);
+        return BE_ERR_IO_FAILED;
+    }
+    free(buf);
+    if (out_ms) *out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return BE_OK;
+}
+
 // Every token and position copy of a generation loop goes through these. The wait also reports
 // a kernel that failed since the last one, so stale predictions never reach the reply.
 static bool put_tokens(be_engine* e, const int32_t* tokens, uint32_t n) {
@@ -7349,6 +7523,8 @@ extern "C" int32_t be_engine_generate(
     const uint32_t seq = prompt_len - 1u;
     const size_t pay = (e->opts.tp_world_size == 1 || e->roce) ? prefix_bytes(e, seq) : 0;
     const bool use_file = pay && !e->has_ssd_cache && ssd_prefix_path && ssd_prefix_path[0];
+    const bool df2_prefix_on = spark_df2_prefix_enabled();
+    bool df2_restored = false;
     uint64_t pfx_key = 0, parent_key = 0, pfx_tok_lo = 0, pfx_tok_hi = 0;
     if (pay && e->has_ssd_cache) {
         auto key = [&](uint32_t n) {
@@ -7365,11 +7541,36 @@ extern "C" int32_t be_engine_generate(
                                     buf.data(), pay, &bytes, &tokens) == 0 &&
             bytes == pay && tokens == seq && copy_prefix(e, seq, buf.data(), true)) {
             start_pos = st.prefix_hit_tokens = seq;
+            if (df2_prefix_on && enable_ngram_spec != 0u && e->df2.loaded) {
+                const size_t df2_pay = df2_prefix_bytes(e, seq);
+                if (df2_pay > 0u) {
+                    std::vector<uint8_t> df2_buf(df2_pay);
+                    size_t dbytes = 0;
+                    uint32_t dtokens = 0;
+                    constexpr uint64_t kDf2Salt = 0x4446324B56504658ULL;
+                    const uint64_t df2_key = pfx_key ^ kDf2Salt;
+                    const uint64_t df2_model = e->prefix_model ^ df2_prefix_sig(e->df2) ^ kDf2Salt;
+                    if (be_ssd_cache_get_tagged(&e->ssd_cache, df2_key, df2_model, pfx_tok_lo, pfx_tok_hi, seq,
+                                                df2_buf.data(), df2_pay, &dbytes, &dtokens) == 0 &&
+                        dbytes == df2_pay && dtokens == seq && copy_df2_prefix(e, seq, df2_buf.data(), true)) {
+                        df2_restored = true;
+                    }
+                }
+            }
             st.ssd_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         }
     } else if (use_file) {
-        if (load_prefix(e, ssd_prefix_path, &start_pos, &st.ssd_load_ms, prompt_ids, prompt_len) == BE_OK)
+        if (load_prefix(e, ssd_prefix_path, &start_pos, &st.ssd_load_ms, prompt_ids, prompt_len) == BE_OK) {
             st.prefix_hit_tokens = start_pos;
+            if (df2_prefix_on && enable_ngram_spec != 0u && e->df2.loaded && start_pos > 0u) {
+                const std::string df2_path = std::string(ssd_prefix_path) + ".df2kv";
+                double df2_ms = 0.0;
+                if (load_df2_prefix_file(e, df2_path.c_str(), start_pos, &df2_ms, prompt_ids) == BE_OK) {
+                    df2_restored = true;
+                    st.ssd_load_ms += df2_ms;
+                }
+            }
+        }
     }
 
     // Even a rank with no usable cache must participate. Never skip prefill
@@ -7377,20 +7578,28 @@ extern "C" int32_t be_engine_generate(
     const auto t_vote = std::chrono::steady_clock::now();
     if (e->roce) {
         const uint64_t vote[8] = {start_pos, prompt_len,
-            start_pos ? be_ssd_fnv1a_64(prompt_ids, size_t(prompt_len) * sizeof(*prompt_ids)) : 0};
+            start_pos ? be_ssd_fnv1a_64(prompt_ids, size_t(prompt_len) * sizeof(*prompt_ids)) : 0,
+            df2_restored ? 1ULL : 0ULL};
         int agree = 0;
         if (be_roce_agree_ctrl_64b(e->roce, vote, &agree) != BE_OK) {
             *out_len = 0;
             return BE_ERR_COMM_FAILED;
         }
-        if (!agree) start_pos = st.prefix_hit_tokens = 0;
+        if (!agree) {
+            start_pos = st.prefix_hit_tokens = 0;
+            df2_restored = false;
+        }
     }
     const auto vote_time = std::chrono::steady_clock::now() - t_vote;
 
     /* 1. Prefill */
-    const bool use_df2 = (enable_ngram_spec != 0u) && e->df2.loaded && (start_pos == 0u);
+    const bool use_df2 = (enable_ngram_spec != 0u) && e->df2.loaded && (start_pos == 0u || df2_restored);
     if (use_df2) {
-        e->df2.reset_kv();
+        if (df2_restored) {
+            e->df2.kv_len = start_pos;
+        } else {
+            e->df2.reset_kv();
+        }
         e->df2.reset_active_vocab();
         const uint32_t df_max_k = std::min(15u, e->df2.block_size > 1u ? (e->df2.block_size - 1u) : 15u);
         /* Full K=15 (W=16) unlocked by unified 0-ULP HMMA.16816 verify + Certified LM Head! */
@@ -7438,12 +7647,37 @@ extern "C" int32_t be_engine_generate(
     if (!start_pos && pay && e->has_ssd_cache) {
         auto t0 = std::chrono::steady_clock::now();
         std::vector<uint8_t> buf(pay);
-        if (copy_prefix(e, seq, buf.data(), false))
+        if (copy_prefix(e, seq, buf.data(), false)) {
             (void)be_ssd_cache_put_tagged(&e->ssd_cache, pfx_key, parent_key, seq,
                                           e->prefix_model, pfx_tok_lo, pfx_tok_hi, buf.data(), pay, 0u);
+            if (use_df2 && df2_prefix_on) {
+                const size_t df2_pay = df2_prefix_bytes(e, seq);
+                if (df2_pay > 0u) {
+                    std::vector<uint8_t> df2_buf(df2_pay);
+                    if (copy_df2_prefix(e, seq, df2_buf.data(), false)) {
+                        constexpr uint64_t kDf2Salt = 0x4446324B56504658ULL;
+                        const uint64_t df2_key = pfx_key ^ kDf2Salt;
+                        const uint64_t df2_parent = parent_key ? (parent_key ^ kDf2Salt) : 0ULL;
+                        const uint64_t df2_model = e->prefix_model ^ df2_prefix_sig(e->df2) ^ kDf2Salt;
+                        (void)be_ssd_cache_put_tagged(&e->ssd_cache, df2_key, df2_parent, seq,
+                                                      df2_model, pfx_tok_lo, pfx_tok_hi, df2_buf.data(), df2_pay, 0u);
+                    }
+                }
+            }
+        }
         st.ssd_save_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     } else if (!start_pos && use_file) {
-        save_prefix(e, ssd_prefix_path, seq, &st.ssd_save_ms, prompt_ids);
+        if (save_prefix(e, ssd_prefix_path, seq, &st.ssd_save_ms, prompt_ids) == BE_OK && df2_prefix_on) {
+            const std::string df2_path = std::string(ssd_prefix_path) + ".df2kv";
+            if (use_df2) {
+                double df2_ms = 0.0;
+                if (save_df2_prefix_file(e, df2_path.c_str(), seq, &df2_ms, prompt_ids) == BE_OK) {
+                    st.ssd_save_ms += df2_ms;
+                }
+            } else {
+                ::unlink(df2_path.c_str());
+            }
+        }
     }
     if (e->has_ssd_cache) {
         be_ssd_cache_stats_t cs{};
