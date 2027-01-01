@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from host_loader import build_loader
 
 
-def model(tmp, h=512, width=512, inter=12, kv=2, formats=None, experts=0, norm=0, signs=False):
+def model(tmp, h=512, width=512, inter=12, kv=2, formats=None, experts=0, norm=0, signs=False, down=(8, 32)):
     formats = formats or ["jt", "nv", "mx", "ct4", "ctnv", "mx8", "mx8u32", "ao8", "aoi", "cti"]
     cfg = dict(model_type="llama", vocab_size=137, hidden_size=h, intermediate_size=inter,
                num_hidden_layers=len(formats), num_attention_heads=4, head_dim=width // 4,
@@ -92,9 +92,10 @@ def model(tmp, h=512, width=512, inter=12, kv=2, formats=None, experts=0, norm=0
                         quant(f"{p}mlp.experts.{ex}.{name}_proj", n, k, fmt)
                     continue
                 q = p+"mlp.switch_mlp."+name+"_proj."
-                put(q+"weight", [experts, n, k//8], "U32")
-                put(q+"scales", [experts, n, k//32])
-                put(q+"biases", [experts, n, k//32])
+                word, group = down if name == "down" else (8, 32)
+                put(q+"weight", [experts, n, k//word], "U32")
+                put(q+"scales", [experts, n, k//group])
+                put(q+"biases", [experts, n, k//group])
             continue
         if h == 512:
             quant(p+"mlp.gate_proj", inter, h, fmt)
@@ -277,3 +278,9 @@ with TemporaryDirectory() as directory:
         p = subprocess.run([tmp/"loader", tmp, "buffered"], env={"BAD_SPLIT":"1"},
                            capture_output=True, text=True)
         assert p.returncode == 0 and "cannot split" in p.stderr, (args, p.returncode, p.stderr)
+    # Packed experts whose down projection has other bits or groups, on one Spark and on more.
+    for down in ((4, 32), (8, 64)):
+        model(tmp, h=128, inter=384, experts=3, formats=["nv"], down=down)
+        for env in ({}, {"BAD_SPLIT": "1"}):
+            p = subprocess.run([tmp/"loader", tmp, "buffered"], env=env, capture_output=True, text=True)
+            assert p.returncode == (0 if env else 1) and "switch_mlp mixes bits/groups" in p.stderr, (down, env, p.returncode, p.stderr)

@@ -7307,11 +7307,16 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                         uint32_t b_u = 0, g_u = 0, w_u = 0, b_d = 0, g_d = 0;
                         if (load_switch_proj_3d(mp + ".switch_mlp.gate_proj", moe_inter, H, Rows, &L.d_moe_gate_q, &L.d_moe_gate_s, &L.d_moe_gate_b, L.moe_bits, L.moe_gs, L.moe_gu_wpr) &&
                             load_switch_proj_3d(mp + ".switch_mlp.up_proj",   moe_inter, H, Rows, &L.d_moe_up_q,   &L.d_moe_up_s,   &L.d_moe_up_b,   b_u, g_u, w_u) &&
-                            load_switch_proj_3d(mp + ".switch_mlp.down_proj", H, moe_inter, Columns, &L.d_moe_down_q, &L.d_moe_down_s, &L.d_moe_down_b, b_d, g_d, L.moe_dn_wpr) &&
-                            (ws == 1u || (b_u == L.moe_bits && b_d == L.moe_bits && g_u == L.moe_gs && g_d == L.moe_gs))) {
+                            load_switch_proj_3d(mp + ".switch_mlp.down_proj", H, moe_inter, Columns, &L.d_moe_down_q, &L.d_moe_down_s, &L.d_moe_down_b, b_d, g_d, L.moe_dn_wpr)) {
+                            // The expert kernels take one bit width and group size for all three projections.
+                            if (b_u != L.moe_bits || b_d != L.moe_bits || g_u != L.moe_gs || g_d != L.moe_gs) {
+                                fprintf(stderr, "Spark: %s.switch_mlp mixes bits/groups (gate %u/%u, up %u/%u, down %u/%u), which is not supported\n",
+                                        mp.c_str(), L.moe_bits, L.moe_gs, b_u, g_u, b_d, g_d);
+                                return BE_ERR_IO_FAILED;
+                            }
                             L.moe_exp_kind = MAT_JANG_AFFINE;
                             L.moe_inter_loc = moe_inter / ws;
-                        } else if (ws > 1u) {
+                        } else {
                             fprintf(stderr, "Spark TP%u cannot split %s.switch_mlp width %u: check packed words and groups\n",
                                     ws, mp.c_str(), moe_inter);
                             return BE_ERR_IO_FAILED;
