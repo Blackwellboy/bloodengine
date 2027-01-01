@@ -464,7 +464,8 @@ static bool load_moe3d_fused_gu(
 }
 
 /* Pack per-expert NVFP4 safetensors (experts.{0..E-1}.{proj_name}.{weight_packed,weight_scale,weight_global_scale})
- * into ONE contiguous 3D MOE3D_NVFP4 buffer! */
+ * into ONE contiguous 3D MOE3D_NVFP4 buffer!
+ * ModelOpt files name the same bytes ".weight" and carry a scalar .weight_scale_2, which multiplies directly. */
 static bool load_moe3d_nvfp4_experts(
     const TensorStore& ts,
     const std::string& experts_prefix, /* e.g. "model.layers.1.mlp.experts" */
@@ -477,7 +478,9 @@ static bool load_moe3d_nvfp4_experts(
 {
     out = Moe3DProj{};
     const std::string p0 = experts_prefix + "." + std::to_string(e_start) + "." + proj_name;
-    if (!ts.has(p0 + ".weight_packed") || !ts.has(p0 + ".weight_scale")) return false;
+    const bool modelopt = !ts.has(p0 + ".weight_packed");
+    const std::string wname = modelopt ? ".weight" : ".weight_packed";
+    if (!ts.has(p0 + wname) || !ts.has(p0 + ".weight_scale")) return false;
     if ((c_start % 16u) != 0u || (c_count % 16u) != 0u) return false;
     const uint32_t k_bytes_full = k_full / 2u, k_bytes_loc = c_count / 2u, c_byte_off = c_start / 2u;
     const uint32_t g_full = k_full / 16u, g_loc = c_count / 16u, g_off = c_start / 16u;
@@ -493,23 +496,30 @@ static bool load_moe3d_nvfp4_experts(
 
     for (uint32_t ei = 0; ei < e_count; ++ei) {
         const std::string ep = experts_prefix + "." + std::to_string(e_start + ei) + "." + proj_name;
-        const TensorEntry* pw = ts.get(ep + ".weight_packed");
+        const TensorEntry* pw = ts.get(ep + wname);
         const TensorEntry* ps = ts.get(ep + ".weight_scale");
         if (!pw || !ps) return false;
+        if (modelopt && (pw->dtype != "U8" || ps->dtype != "F8_E4M3" ||
+                         pw->shape != std::vector<uint64_t>{ n_full, k_bytes_full } ||
+                         ps->shape != std::vector<uint64_t>{ n_full, g_full })) return false;
         if (const TensorEntry* pgs = ts.get(ep + ".weight_global_scale")) {
             std::vector<uint8_t> rgs;
             if (ts.read_tensor_host(ep + ".weight_global_scale", rgs) && !rgs.empty()) {
                 float gs_val = host_elem_to_f32(rgs.data(), pgs->dtype, 0);
                 hinv[ei] = (gs_val != 0.0f && std::isfinite(gs_val)) ? (1.0f / gs_val) : 1.0f;
             }
+        } else if (const TensorEntry* ps2 = ts.get(ep + ".weight_scale_2")) {
+            std::vector<uint8_t> rs2;
+            if (!ts.read_tensor_host(ep + ".weight_scale_2", rs2) || rs2.empty()) return false;
+            hinv[ei] = host_elem_to_f32(rs2.data(), ps2->dtype, 0);
         }
         if (c_byte_off == 0u && k_bytes_loc == k_bytes_full) {
-            ts.read_named(ep + ".weight_packed", static_cast<uint64_t>(r_start) * k_bytes_full,
+            ts.read_named(ep + wname, static_cast<uint64_t>(r_start) * k_bytes_full,
                           hw.data() + static_cast<size_t>(ei) * r_count * k_bytes_loc, static_cast<size_t>(r_count) * k_bytes_loc);
             ts.read_named(ep + ".weight_scale", static_cast<uint64_t>(r_start) * g_full,
                           hs.data() + static_cast<size_t>(ei) * r_count * g_loc, static_cast<size_t>(r_count) * g_loc);
         } else {
-            ts.read_named(ep + ".weight_packed", static_cast<uint64_t>(r_start) * k_bytes_full,
+            ts.read_named(ep + wname, static_cast<uint64_t>(r_start) * k_bytes_full,
                           exp_w.data(), exp_w.size());
             ts.read_named(ep + ".weight_scale", static_cast<uint64_t>(r_start) * g_full,
                           exp_s.data(), exp_s.size());

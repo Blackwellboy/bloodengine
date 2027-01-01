@@ -230,6 +230,13 @@ static inline uint32_t q4_dtype_code(const std::string& dt) {
     return 2u; /* F16 */
 }
 
+/* Dense word-table rows may also be 8-bit floats. UINT32_MAX = a dtype we can't read. */
+static inline uint32_t q4_dense_table_dtype_code(const std::string& dt) {
+    if (dt == "F8_E4M3") return 3u;
+    if (dt == "F32" || dt == "BF16" || dt == "F16") return q4_dtype_code(dt);
+    return UINT32_MAX;
+}
+
 static inline bool q4_file_exists(const std::string& path) {
     struct stat st{};
     return (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode));
@@ -923,8 +930,7 @@ static inline bool q4_ple_uring_gather_rows(
         const uint64_t row = local_row[slot];
         SlotPlan sp{ m, h, sidx, row, 0u, 0u, 0u, 0u, 0u, 0u };
         if (sd.format == 0u) {
-            const size_t esz = (sd.w_dt == 0u) ? 4u : 2u;
-            sp.nb_w  = static_cast<size_t>(head_dim) * esz;
+            sp.nb_w  = static_cast<size_t>(head_dim) * bloodengine::spark::qwen4::detail::dense_dt_bytes(sd.w_dt);
             sp.off_w = sd.off_w + row * sp.nb_w;
             add_range(sd.fd_w, sp.off_w, sp.nb_w);
         } else if (sd.format == 1u) {
@@ -1106,8 +1112,9 @@ static inline bool q4_ple_uring_gather_rows(
         if (!read_from_slab(sd.fd_w, sp.off_w, sp.nb_w, rw.data())) return false;
 
         if (sd.format == 0u) {
+            const float fsc = sd.fp8_scales ? sd.fp8_scales[sd.fp8_per_row ? sp.row : 0u] : 1.0f;
             for (uint32_t d = 0u; d < head_dim; ++d) {
-                dst[d] = bloodengine::spark::qwen4::detail::host_read_elem_dt(rw.data(), sd.w_dt, d);
+                dst[d] = bloodengine::spark::qwen4::detail::host_read_elem_dt(rw.data(), sd.w_dt, d) * fsc;
             }
             return true;
         }
@@ -1281,6 +1288,7 @@ struct Qwen4Runtime {
         std::vector<uint32_t> h_sidx;
         std::vector<uint32_t> h_lrow;
         std::vector<float>    h_emb;
+        std::vector<std::vector<float>> fp8_scales; /* per shard: empty, [1] or [rows] (dense F8_E4M3 tables) */
 
         void sync_hist_to_gpu(cudaStream_t stream) {
             if (d_ple_hist != nullptr) {
@@ -1332,7 +1340,7 @@ struct Qwen4Runtime {
             file_shards.clear();
             extra_gguf_dtypes.clear();
             mults.clear(); offsets.clear(); sizes.clear(); shard_rows.clear(); head_biases.clear();
-            h_sidx.clear(); h_lrow.clear(); h_emb.clear();
+            h_sidx.clear(); h_lrow.clear(); h_emb.clear(); fp8_scales.clear();
             active = false;
             vram_mode = false;
             hist_gpu_dirty = false;
@@ -3041,7 +3049,9 @@ struct Qwen4Runtime {
             if (e->eos_ids.empty()) e->eos_ids = read_eos_ids(*c, V);
             if (e->eos_ids.empty()) e->eos_ids = read_eos_ids(root_cfg, V);
             if (e->eos_ids.empty()) e->eos_ids.push_back(kQwen4EosId);
-            ple.eos_id = static_cast<int32_t>(c->get_i64("ple_eos_token_id", e->eos_ids[0]));
+            /* The word-table hash uses the text config's own (first) end token, not generation_config.json's stop list */
+            const std::vector<int32_t> cfg_eos = read_eos_ids(*c, V);
+            ple.eos_id = static_cast<int32_t>(c->get_i64("ple_eos_token_id", cfg_eos.empty() ? e->eos_ids[0] : cfg_eos[0]));
             ple.ngram_size = static_cast<uint32_t>(c->get_i64("ngram_size", kQwen4PleNgramSize));
             ple.heads_per_ngram = static_cast<uint32_t>(c->get_i64("heads_per_ngram", kQwen4PleHeadsPerN));
             ple.ple_dim = static_cast<uint32_t>(c->get_i64("ple_embed_dim", H));
@@ -3735,18 +3745,48 @@ struct Qwen4Runtime {
                     ly.moe_gate3d.free_gpu(); ly.moe_up3d.free_gpu(); ly.moe_down3d.free_gpu();
                     /* Fallback: Per-expert MoE (EXL3 / HF non-stacked) */
                     const TensorStore* ex_ts = nullptr; std::string probe_ep;
-                    if (!q4_find_matrix(m_ts, s_ts, { mp + ".experts.0.gate_proj", mp + ".experts.0.w1" }, &ex_ts, probe_ep)) {
+                    /* Original HF layout: all experts stacked in one dense tensor,
+                     * gate_up_proj [E, 2*I, H] (gate rows first) and down_proj [E, H, I]. */
+                    bool stacked = false;
+                    if (q4_find_matrix(m_ts, s_ts, { mp + ".experts.gate_up_proj" }, &ex_ts, probe_ep)) {
+                        const TensorEntry* gu = ex_ts->get(mp + ".experts.gate_up_proj");
+                        const TensorEntry* dn = ex_ts->get(mp + ".experts.down_proj");
+                        stacked = gu && dn && gu->shape == std::vector<uint64_t>{ E, 2ull * moe_inter, H } &&
+                                  dn->shape == std::vector<uint64_t>{ E, H, moe_inter } &&
+                                  gu->dtype == dn->dtype && (gu->dtype == "BF16" || gu->dtype == "F16" || gu->dtype == "F32");
+                    }
+                    if (!stacked && !q4_find_matrix(m_ts, s_ts, { mp + ".experts.0.gate_proj", mp + ".experts.0.w1" }, &ex_ts, probe_ep)) {
                         fprintf(stderr, "[qwen4] missing MoE experts in %s\n", mp.c_str());
                         return false;
                     }
                     const bool w123 = (probe_ep.size() >= 3u && probe_ep.substr(probe_ep.size() - 3u) == ".w1");
-                    ly.use_moe3d = false;
-                    ly.exp_gate.resize(ep_count);
-                    ly.exp_up.resize(ep_count);
-                    ly.exp_down.resize(ep_count);
-                    for (uint32_t le = 0u; le < ep_count; ++le) {
+                    /* NVFP4 experts go into one 3D buffer, so the batched expert kernels serve them
+                     * (BE_Q4_MOE3D=0 keeps them one by one, for comparison). */
+                    const char* m3 = getenv("BE_Q4_MOE3D");
+                    const std::string xp = mp + ".experts";
+                    ly.use_moe3d = !stacked && !w123 && !(m3 && m3[0] == '0') &&
+                        load_moe3d_nvfp4_experts(*ex_ts, xp, "gate_proj", ep_start, ep_count, moe_inter, 0u, moe_inter, H, 0u, H, ly.moe_gate3d, tot_bytes) &&
+                        load_moe3d_nvfp4_experts(*ex_ts, xp, "up_proj",   ep_start, ep_count, moe_inter, 0u, moe_inter, H, 0u, H, ly.moe_up3d,   tot_bytes) &&
+                        load_moe3d_nvfp4_experts(*ex_ts, xp, "down_proj", ep_start, ep_count, H, 0u, H, moe_inter, 0u, moe_inter, ly.moe_down3d, tot_bytes);
+                    if (!ly.use_moe3d) {
+                        ly.moe_gate3d.free_gpu(); ly.moe_up3d.free_gpu(); ly.moe_down3d.free_gpu();
+                        ly.exp_gate.resize(ep_count);
+                        ly.exp_up.resize(ep_count);
+                        ly.exp_down.resize(ep_count);
+                    }
+                    for (uint32_t le = 0u; !ly.use_moe3d && le < ep_count; ++le) {
                         const uint32_t eg = ep_start + le;
                         const std::string ep = mp + ".experts." + std::to_string(eg);
+                        if (stacked) {
+                            const std::string gu = mp + ".experts.gate_up_proj", dn = mp + ".experts.down_proj";
+                            if (!load_matrix(*ex_ts, gu, moe_inter, H, 0, 0, 1, 0, ly.exp_gate[le], tot_bytes, false, eg * 2u * moe_inter) ||
+                                !load_matrix(*ex_ts, gu, moe_inter, H, 0, 0, 1, 0, ly.exp_up[le],   tot_bytes, false, eg * 2u * moe_inter + moe_inter) ||
+                                !load_matrix(*ex_ts, dn, H, moe_inter, 0, 0, 1, 0, ly.exp_down[le], tot_bytes, false, eg * H)) {
+                                fprintf(stderr, "[qwen4] failed to load stacked expert %u in %s\n", eg, mp.c_str());
+                                return false;
+                            }
+                            continue;
+                        }
                         if (!load_matrix(*ex_ts, ep + (w123 ? ".w1" : ".gate_proj"), moe_inter, H, 0, 0, 1, 0, ly.exp_gate[le], tot_bytes, false) ||
                             !load_matrix(*ex_ts, ep + (w123 ? ".w3" : ".up_proj"),   moe_inter, H, 0, 0, 1, 0, ly.exp_up[le],   tot_bytes, false) ||
                             !load_matrix(*ex_ts, ep + (w123 ? ".w2" : ".down_proj"), H, moe_inter, 0, 0, 1, 0, ly.exp_down[le], tot_bytes, false)) {
@@ -3841,7 +3881,7 @@ struct Qwen4Runtime {
                     }
                 };
                 load_meta_i64(
-                    { pp + ".layer_multipliers",
+                    { pp + ".layer_multipliers", pp + ".ple_embedding.layer_multipliers",
                       pp + ".ple_embedding.ngram_embedding.layer_multipliers",
                       pp + ".ngram_embedding.layer_multipliers",
                       "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.layer_multipliers",
@@ -3852,7 +3892,7 @@ struct Qwen4Runtime {
                     { "ple.layer_multipliers", "ple.multipliers", "ngram.multipliers" },
                     ple.mults);
                 load_meta_i64(
-                    { pp + ".ngram_heads_offsets", pp + ".head_offsets",
+                    { pp + ".ngram_heads_offsets", pp + ".ple_embedding.ngram_heads_offsets", pp + ".head_offsets",
                       pp + ".ple_embedding.ngram_embedding.head_offsets",
                       pp + ".ngram_embedding.head_offsets",
                       "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.head_offsets",
@@ -3863,7 +3903,7 @@ struct Qwen4Runtime {
                     { "ple.ngram_heads_offsets", "ple.head_offsets" },
                     ple.offsets);
                 load_meta_i64(
-                    { pp + ".ngram_heads_vocab_sizes", pp + ".head_vocab_sizes",
+                    { pp + ".ngram_heads_vocab_sizes", pp + ".ple_embedding.ngram_heads_vocab_sizes", pp + ".head_vocab_sizes",
                       pp + ".ple_embedding.ngram_embedding.head_vocab_sizes",
                       pp + ".ngram_embedding.head_vocab_sizes",
                       "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.head_vocab_sizes",
@@ -3965,10 +4005,15 @@ struct Qwen4Runtime {
                     const std::string sp = pp + ".ngram_embedding.shards." + std::to_string(si);
                     const std::string snum = std::to_string(si);
                     const TensorStore* st_ptr = nullptr; std::string hit;
-                    if (q4_find_tensor(ts, side_ts, { sp + ".weight" }, &st_ptr, hit)) {
+                    if (q4_find_tensor(ts, side_ts,
+                            { sp + ".weight",
+                              pp + ".ple_embedding.ngram_embedding.shards." + snum + ".weight",
+                              pp + ".ple_embedding.ngram_embedding.shard_" + snum + ".weight",
+                              pp + ".ngram_embedding.shard_" + snum + ".weight" }, &st_ptr, hit)) {
                         RawPleShard rs; rs.store = st_ptr; rs.w_name = hit;
-                        if (st_ptr->has(sp + ".scales") && st_ptr->has(sp + ".biases")) {
-                            rs.s_name = sp + ".scales"; rs.b_name = sp + ".biases"; rs.fmt = 1u;
+                        const std::string base = hit.substr(0, hit.size() - strlen(".weight"));
+                        if (st_ptr->has(base + ".scales") && st_ptr->has(base + ".biases")) {
+                            rs.s_name = base + ".scales"; rs.b_name = base + ".biases"; rs.fmt = 1u;
                         } else {
                             rs.fmt = 0u;
                         }
@@ -4016,6 +4061,7 @@ struct Qwen4Runtime {
                             { bp + ".ple.ngram_embd.weight", bp + ".ple_ngram_embd.weight",
                               bp + ".ple.ngram_embedding.weight", bp + ".ple_embd.weight",
                               "ple.ngram_embd.weight", "per_layer_token_embd.weight",
+                              pp + ".ple_embedding.ngram_embedding.weight",
                               pp + ".ngram_embedding.weight", "ngram_embedding.weight" }, &st_ptr, hit)) {
                         const TensorEntry* te = st_ptr->get(hit);
                         if (te) {
@@ -4038,10 +4084,75 @@ struct Qwen4Runtime {
                     }
                 }
 
-                /* Build VRAM or O_DIRECT SSD descriptors */
+                /* Dense F8_E4M3 tables need their scale: next to the shard, or one tensor for the whole table */
+                ple.fp8_scales.clear();
+                ple.fp8_scales.resize(raw_shards.size());
+                uint64_t rows_before = 0u;
+                for (size_t si = 0u; si < raw_shards.size(); ++si) {
+                    const auto& rs = raw_shards[si];
+                    const TensorEntry* pw = rs.store->get(rs.w_name);
+                    if (!pw || pw->shape.empty()) {
+                        fprintf(stderr, "[qwen4] PLE table %s is unreadable\n", rs.w_name.c_str());
+                        return false;
+                    }
+                    const uint64_t rows = pw->shape[0];
+                    if (rs.fmt == 0u) {
+                        const uint32_t code = q4_dense_table_dtype_code(pw->dtype);
+                        if (code == UINT32_MAX || pw->shape.size() != 2u || pw->shape[1] != ple.head_dim) {
+                            fprintf(stderr, "[qwen4] PLE table %s: dtype %s or its shape is not supported\n",
+                                    rs.w_name.c_str(), pw->dtype.c_str());
+                            return false;
+                        }
+                        if (code == 3u) {
+                            const std::string own = rs.w_name + "_scale";
+                            const size_t cut = own.rfind(".shard");
+                            const std::string whole = (cut == std::string::npos) ? own : (own.substr(0, cut) + ".weight_scale");
+                            const TensorStore* sc_ts = nullptr; std::string sn;
+                            std::vector<uint8_t> raw;
+                            std::vector<float>& sc = ple.fp8_scales[si];
+                            if (q4_find_tensor(ts, side_ts, { own, whole }, &sc_ts, sn) && sc_ts->read_tensor_host(sn, raw)) {
+                                const TensorEntry* se = sc_ts->get(sn);
+                                uint64_t ne = 1u;
+                                for (uint64_t d : se->shape) ne *= d;
+                                const bool plain = (se->dtype == "F32" || se->dtype == "BF16" || se->dtype == "F16");
+                                const uint64_t from = (sn == own) ? 0u : rows_before;
+                                if (plain && ne == 1u) {
+                                    sc.assign(1u, host_elem_to_f32(raw.data(), se->dtype, 0u));
+                                } else if (plain && (sn == own ? ne == rows : ne >= rows_before + rows)) {
+                                    sc.resize(static_cast<size_t>(rows));
+                                    for (uint64_t r = 0u; r < rows; ++r) {
+                                        sc[static_cast<size_t>(r)] = host_elem_to_f32(raw.data(), se->dtype, static_cast<size_t>(from + r));
+                                    }
+                                }
+                            }
+                            if (sc.empty()) {
+                                fprintf(stderr, "[qwen4] PLE table %s is F8_E4M3, but its weight_scale is missing or has an unknown shape\n",
+                                        rs.w_name.c_str());
+                                return false;
+                            }
+                        }
+                    }
+                    rows_before += rows;
+                }
+                /* The hash must never point past the table: a short table means shards were missed */
+                if (!raw_shards.empty() && !ple.sizes.empty()) {
+                    uint64_t need = 0u;
+                    for (size_t h = 0u; h < ple.sizes.size(); ++h) {
+                        const int64_t off = (h < ple.offsets.size()) ? ple.offsets[h] : 0;
+                        need = std::max<uint64_t>(need, static_cast<uint64_t>(off + ple.sizes[h]));
+                    }
+                    if (rows_before < need) {
+                        fprintf(stderr, "[qwen4] PLE table has %llu rows, %llu needed\n",
+                                static_cast<unsigned long long>(rows_before), static_cast<unsigned long long>(need));
+                        return false;
+                    }
+                }
+
+                /* Build VRAM or O_DIRECT SSD descriptors (F8_E4M3 tables are always gathered from the SSD) */
                 bool vram_eligible = want_vram && !raw_shards.empty();
-                for (const auto& rs : raw_shards) {
-                    if (rs.fmt != 0u && rs.fmt != 1u) { vram_eligible = false; break; }
+                for (size_t si = 0u; si < raw_shards.size(); ++si) {
+                    const auto& rs = raw_shards[si];
+                    if ((rs.fmt != 0u && rs.fmt != 1u) || !ple.fp8_scales[si].empty()) { vram_eligible = false; break; }
                 }
 
                 if (ok_pk && ok_pv && ok_nk && ok_nq && ok_nc && ok_cw &&
@@ -4138,7 +4249,11 @@ struct Qwen4Runtime {
                             sd.off_w  = pw->data_off;
                             sd.format = rs.fmt;
                             if (rs.fmt == 0u) {
-                                sd.w_dt = q4_dtype_code(pw->dtype);
+                                sd.w_dt = q4_dense_table_dtype_code(pw->dtype);
+                                if (!ple.fp8_scales[si].empty()) {
+                                    sd.fp8_scales  = ple.fp8_scales[si].data();
+                                    sd.fp8_per_row = (ple.fp8_scales[si].size() > 1u) ? 1u : 0u;
+                                }
                             } else if (rs.fmt == 1u) {
                                 const TensorEntry* ps = rs.store->get(rs.s_name);
                                 const TensorEntry* pb = rs.store->get(rs.b_name);
@@ -4189,6 +4304,13 @@ struct Qwen4Runtime {
                     cudaMemset(ple.d_conv_st, 0, cst_b);
                     kv_tot += cst_b;
                     ple.active = true;
+                } else {
+                    /* The model was trained with this table. Running without it gives half-sensible text, so say what is missing. */
+                    fprintf(stderr, "[qwen4] PLE incomplete in %s: table shards=%zu multipliers=%zu heads=%zu key=%d value=%d "
+                                    "norm_key=%d norm_query=%d norm_conv=%d conv=%d\n",
+                            pp.c_str(), raw_shards.size(), ple.mults.size(), ple.sizes.size(),
+                            ok_pk, ok_pv, ok_nk, ok_nq, ok_nc, ok_cw);
+                    return false;
                 }
             }
         }

@@ -1939,10 +1939,15 @@ static bool read_matrix(
         return true;
     }
 
-    /* 2b-0. Compressed-Tensors NVFP4 / MXFP4 (.weight_packed U8 [N, K/2] + .weight_scale F8_E4M3/U8) */
-    if (ts.has(prefix + ".weight_packed") && ts.has(prefix + ".weight_scale") &&
-        ts.get(prefix + ".weight_packed")->dtype == "U8") {
-        const TensorEntry* pw = ts.get(prefix + ".weight_packed");
+    /* 2b-0. Compressed-Tensors NVFP4 / MXFP4 (.weight_packed U8 [N, K/2] + .weight_scale F8_E4M3/U8).
+     * ModelOpt files name the same packed bytes ".weight" and add a scalar .weight_scale_2. */
+    const TensorEntry* p_mo = ts.has(prefix + ".weight_packed") ? nullptr : ts.get(prefix + ".weight");
+    const bool modelopt_nvfp4 = p_mo && p_mo->dtype == "U8" && p_mo->shape.size() == 2 &&
+        static_cast<uint64_t>(p_mo->shape[1]) * 2u == full_K &&
+        ts.has(prefix + ".weight_scale") && ts.get(prefix + ".weight_scale")->dtype == "F8_E4M3";
+    if (modelopt_nvfp4 || (ts.has(prefix + ".weight_packed") && ts.has(prefix + ".weight_scale") &&
+        ts.get(prefix + ".weight_packed")->dtype == "U8")) {
+        const TensorEntry* pw = modelopt_nvfp4 ? p_mo : ts.get(prefix + ".weight_packed");
         const TensorEntry* ps = ts.get(prefix + ".weight_scale");
         if (!pw || !ps || pw->shape.size() < 2) return false;
         const bool is_nvfp4 = (ps->dtype == "F8_E4M3" || ts.has(prefix + ".weight_global_scale") || ts.has(prefix + ".weight_scale_2"));
@@ -2200,8 +2205,17 @@ static bool read_matrix(
     const bool expert_stack = pw->shape.size() == 3 && prefix.size() > 5u &&
                               prefix.compare(prefix.size() - 5u, 5u, "_exps") == 0 &&
                               pw->shape[1] == full_N && pw->shape[2] == full_K;
+    // Qwen4's original layout does the same: experts.gate_up_proj [E, 2*I, H] (gate rows, then up rows) and experts.down_proj [E, H, I].
+    const auto named = [&](const char* tail) {
+        const size_t n = strlen(tail);
+        return prefix.size() > n && prefix.compare(prefix.size() - n, n, tail) == 0;
+    };
+    const bool qwen4_expert_stack = pw->shape.size() == 3 && pw->shape[2] == full_K &&
+                                 ((named(".experts.gate_up_proj") && pw->shape[1] == 2ull * full_N) ||
+                                  (named(".experts.down_proj") && pw->shape[1] == full_N)) &&
+                                 static_cast<uint64_t>(sub_r0) + full_N <= pw->shape[0] * pw->shape[1];
     const bool single_row = pw->shape.size() == 1 && full_N == 1u && pw->shape[0] == full_K;
-    if (pw->shape.size() != 2 && !expert_stack && !single_row) {
+    if (pw->shape.size() != 2 && !expert_stack && !qwen4_expert_stack && !single_row) {
         fprintf(stderr, "Spark: matrix %s has %zu axes, expected 2\n", wname.c_str(), pw->shape.size());
         throw TensorLoadError{wname};
     }

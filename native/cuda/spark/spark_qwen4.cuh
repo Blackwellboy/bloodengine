@@ -761,7 +761,18 @@ inline uint16_t host_f32_to_f16_bits_rn(float f) {
     return static_cast<uint16_t>(sign | res);
 }
 
+inline float host_fp8_e4m3_to_f32(uint8_t v) {
+    const int ex = (v >> 3) & 0xF, ma = v & 7;
+    if (ex == 15 && ma == 7) return std::numeric_limits<float>::quiet_NaN();
+    const float a = ex ? std::ldexp(8.0f + static_cast<float>(ma), ex - 10) : std::ldexp(static_cast<float>(ma), -9);
+    return (v & 0x80u) ? -a : a;
+}
+
+/* Bytes of one element of a dense dtype code: 0=F32, 1=BF16, 2=F16, 3=F8_E4M3 */
+inline size_t dense_dt_bytes(uint32_t dt) { return dt == 0u ? 4u : (dt == 3u ? 1u : 2u); }
+
 inline float host_read_elem_dt(const uint8_t* buf, uint32_t dt, size_t idx) {
+    if (dt == 3u) return host_fp8_e4m3_to_f32(buf[idx]);
     if (dt == 0u) {
         float v = 0.0f;
         memcpy(&v, buf + idx * 4u, 4u);
@@ -6101,12 +6112,14 @@ struct PleFileShardDesc {
     uint32_t gs          = 64u;
     uint32_t wpr         = 16u; /* uint32 words/row (affine) or uint16 words/row (EXL3) */
     uint32_t gpr         = 2u;  /* groups/row (affine) */
-    uint32_t w_dt        = 1u;  /* 0=F32, 1=BF16, 2=F16 */
+    uint32_t w_dt        = 1u;  /* 0=F32, 1=BF16, 2=F16, 3=F8_E4M3 (dense only) */
     uint32_t s_dt        = 1u;  /* 0=F32, 1=BF16, 2=F16 (also scale dt for EXL3 row_scale) */
     uint32_t b_dt        = 1u;  /* 0=F32, 1=BF16, 2=F16 */
     uint32_t exl3_var    = 2u;  /* 2 = MUL1 */
     uint32_t exl3_bitord = 0u;  /* 0 = EXL3 MSB-first 32b ring, 1 = LSB-first 16b ring */
     const float* head_biases = nullptr; /* optional [n_heads, head_dim] for EXL3 ngram head_bias */
+    const float* fp8_scales  = nullptr; /* dense F8_E4M3: one scale, or one per row (fp8_per_row) */
+    uint32_t     fp8_per_row = 0u;
 };
 
 /* Host O_DIRECT gather helper: reads ONLY the exact unique (shard_idx, local_row) rows
@@ -6172,13 +6185,13 @@ inline bool q4_ple_odirect_gather_rows(
         const PleFileShardDesc& sd = shards[sidx];
 
         if (sd.format == 0u) {
-            const size_t esz = (sd.w_dt == 0u) ? 4u : 2u;
-            const size_t nb  = static_cast<size_t>(head_dim) * esz;
+            const size_t nb  = static_cast<size_t>(head_dim) * detail::dense_dt_bytes(sd.w_dt);
             if (raw_w.size() < nb) raw_w.resize(nb);
             ok = q4_pread_odirect(sd.fd_w, sd.off_w + row * nb, raw_w.data(), nb, stage, kStageCap, align_bytes);
             if (ok) {
+                const float fsc = sd.fp8_scales ? sd.fp8_scales[sd.fp8_per_row ? row : 0u] : 1.0f;
                 for (uint32_t d = 0u; d < head_dim; ++d) {
-                    decoded[d] = detail::host_read_elem_dt(raw_w.data(), sd.w_dt, d);
+                    decoded[d] = detail::host_read_elem_dt(raw_w.data(), sd.w_dt, d) * fsc;
                 }
             }
         } else if (sd.format == 1u) {
