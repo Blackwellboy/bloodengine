@@ -9656,3 +9656,205 @@ test "wave27a_g12_api_inputs_choice_probe_rerank_embeddings_and_media" {
     )
     assert r_eok.status == 200u16 && embed_dispatches == 1u32
 }
+
+// ============================================================================
+// Wave 29C: Pre-<think> Qwen3 Turn-2 (<4096) SSD Hit + Linear Async Overlap Ring
+// ============================================================================
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn bench_async_overlap_ring_zero_alloc_step(mut ring: LiveDecodeOverlapRing, step: u64) -> u64 {
+    let .Some(tkt) = ring.acquire_ticket(step + 1u64, step.to_i32(), 1u32) else { return 0u64 }
+    let (eng_tkt, in_t, cap_t) = release_live_decode_overlap_ticket(move tkt, mut ring)
+    eng_tkt + in_t.to_u64() + cap_t.to_u64()
+}
+
+test "wave 29c qwen3 pre-think cutoff turn-2 short-prompt ssd hit and linear overlap ring" {
+    // 1. Verify zero-alloc `LiveDecodeOverlapRing` + `linear struct LiveDecodeOverlapTicket`
+    //    across 3-slot saturation, release, and re-acquire (`@budget(0, 0)` enforced!).
+    let ring = LiveDecodeOverlapRing.new()
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 128u64 {
+        acc += bench_async_overlap_ring_zero_alloc_step(mut ring, i)
+        i += 1u64
+    }
+    assert acc > 0u64 && ring.busy_mask == 0u8 && ring.total_submitted == 128u64 && ring.total_awaited == 128u64
+
+    // Fill all 3 slots simultaneously, verify 4th returns .None, then release all 3 linearly.
+    let .Some(t0) = ring.acquire_ticket(101u64, 10i32, 1u32) else { assert false; return }
+    let .Some(t1) = ring.acquire_ticket(102u64, 11i32, 2u32) else { assert false; return }
+    let .Some(t2) = ring.acquire_ticket(103u64, 12i32, 4u32) else { assert false; return }
+    assert ring.busy_mask == 7u8
+    let full_probe = ring.acquire_ticket(104u64, 13i32, 1u32)
+    let was_full = match move full_probe {
+        .Some(leak_t) => {
+            let _ = release_live_decode_overlap_ticket(move leak_t, mut ring)
+            false
+        }
+        .None => true,
+    }
+    assert was_full
+    let (e0, _, _) = release_live_decode_overlap_ticket(move t0, mut ring)
+    let (e1, _, _) = release_live_decode_overlap_ticket(move t1, mut ring)
+    let (e2, _, _) = release_live_decode_overlap_ticket(move t2, mut ring)
+    assert e0 == 101u64 && e1 == 102u64 && e2 == 103u64 && ring.busy_mask == 0u8
+
+    // 2. Wave 28A fix: Qwen3 Turn-1 (<4096 tokens ending in `<think>\n`) MUST pass
+    //    `prefix_save_cutoff_tokens < prompt_ids.len()`, save the pre-`<think>` checkpoint,
+    //    and Turn-2 (with Turn-1 `<think>` stripped) MUST hit SSD immediately!
+    let st = HttpServerState.new(HttpServerConfig {
+        model_id: "Qwen/Qwen3-8B",
+        model_arch: "qwen3",
+        max_context: 4096u32,
+        prefix_cache_mode: "pure-ssd",
+        pure_ssd_zero_ram: true,
+        ssd_cache_mb: 512u32,
+    })
+    st.attach_live_engine(2901u64)
+
+    let saved_store: Map<str, u32> = Map.new()
+    let staged_save_tokens: u32 = 0u32
+    let seen_cutoff_turn1: u32 = 0u32
+    let seen_prompt_len_turn1: u32 = 0u32
+    let decode_n: u32 = 0u32
+    // Turn 1 emits: `<think>plan</think>Hi` byte-by-byte via fallback ASCII tokenizer.
+    let reply_bytes: [u8] = "<think>plan</think>Hi"
+
+    let r1 = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"model\":\"Qwen/Qwen3-8B\",\"messages\":[{\"role\":\"user\",\"content\":\"hello world\"}],\"max_tokens\":32,\"temperature\":0}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .LoadPrefixSsd { cache_key_hex, .. } => {
+                if saved_store.lookup(cache_key_hex) is .Some(n) {
+                    .LoadPrefix {
+                        res: LivePrefixLoadResult {
+                            hit: true,
+                            restored_tokens: n,
+                            stats: LiveStepTelemetry {
+                                emitted_count: 0u32,
+                                specdec_accepted: 0u32,
+                                prefix_hit_tokens: n,
+                                status_code: 0i32,
+                                ttft_or_step_us: 120.0,
+                                phys_footprint_bytes: 0u64,
+                                kv_bytes_resident: 0u64,
+                                ssd_read_bytes: 65_536u64,
+                                ssd_write_bytes: 0u64,
+                                total_tokens_in_ctx: n.to_u64(),
+                            },
+                        },
+                    }
+                } else {
+                    .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } }
+                }
+            },
+            .Prefill { prompt_ids, prefix_save_cutoff_tokens, .. } => {
+                seen_prompt_len_turn1 = prompt_ids.len().to_u32()
+                seen_cutoff_turn1 = prefix_save_cutoff_tokens
+                staged_save_tokens = if prefix_save_cutoff_tokens > 0u32 && prefix_save_cutoff_tokens < seen_prompt_len_turn1 {
+                    prefix_save_cutoff_tokens
+                } else if seen_prompt_len_turn1 > 1u32 {
+                    seen_prompt_len_turn1 - 1u32
+                } else {
+                    seen_prompt_len_turn1
+                }
+                decode_n = 1u32
+                .Prefill { res: LivePrefillResult { ok: true, first_token: reply_bytes[0u64].to_i32(), stats: LiveStepTelemetry.zero() } }
+            },
+            .Decode { .. } => {
+                if decode_n.to_u64() < reply_bytes.len() {
+                    let t = reply_bytes[decode_n.to_u64()].to_i32()
+                    decode_n += 1u32
+                    .Decode { res: LiveDecodeResult { ok: true, tokens: [t], stats: LiveStepTelemetry.zero() } }
+                } else {
+                    .Decode { res: LiveDecodeResult { ok: true, tokens: [], stats: LiveStepTelemetry.zero() } }
+                }
+            },
+            .SavePrefixSsd { cache_key_hex, .. } => {
+                saved_store.insert(cache_key_hex.clone(), staged_save_tokens)
+                .SavePrefix {
+                    stats: LiveStepTelemetry {
+                        emitted_count: 0u32,
+                        specdec_accepted: 0u32,
+                        prefix_hit_tokens: 0u32,
+                        status_code: 0i32,
+                        ttft_or_step_us: 80.0,
+                        phys_footprint_bytes: 0u64,
+                        kv_bytes_resident: 0u64,
+                        ssd_read_bytes: 0u64,
+                        ssd_write_bytes: 65_536u64,
+                        total_tokens_in_ctx: staged_save_tokens.to_u64(),
+                    },
+                }
+            },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            _ => .Avail { ok: false },
+        }
+    }
+    assert r1.status == 200u16
+    // Pre-<think> cutoff MUST be strictly positive and strictly smaller than full Turn-1 prompt!
+    assert seen_cutoff_turn1 > 0u32 && seen_cutoff_turn1 < seen_prompt_len_turn1
+    assert st.ssd_prefix_saves >= 2u64
+
+    // Turn 2: conversation history includes Turn 1 assistant visible reply `"Hi"` (thinking stripped!)
+    // plus a new user follow-up — MUST hit the pre-`<think>` SSD checkpoint immediately!
+    let turn2_hit_loads_before = st.ssd_prefix_loads
+    let r2 = dispatch_http_request_with(
+        mut st,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"model\":\"Qwen/Qwen3-8B\",\"messages\":[{\"role\":\"user\",\"content\":\"hello world\"},{\"role\":\"assistant\",\"content\":\"Hi\"},{\"role\":\"user\",\"content\":\"follow up\"}],\"max_tokens\":8,\"temperature\":0}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .LoadPrefixSsd { cache_key_hex, .. } => {
+                if saved_store.lookup(cache_key_hex) is .Some(n) {
+                    .LoadPrefix {
+                        res: LivePrefixLoadResult {
+                            hit: true,
+                            restored_tokens: n,
+                            stats: LiveStepTelemetry {
+                                emitted_count: 0u32,
+                                specdec_accepted: 0u32,
+                                prefix_hit_tokens: n,
+                                status_code: 0i32,
+                                ttft_or_step_us: 90.0,
+                                phys_footprint_bytes: 0u64,
+                                kv_bytes_resident: 0u64,
+                                ssd_read_bytes: 65_536u64,
+                                ssd_write_bytes: 0u64,
+                                total_tokens_in_ctx: n.to_u64(),
+                            },
+                        },
+                    }
+                } else {
+                    .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } }
+                }
+            },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 79i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => .Decode { res: LiveDecodeResult { ok: true, tokens: [], stats: LiveStepTelemetry.zero() } },
+            .SavePrefixSsd { cache_key_hex, .. } => {
+                saved_store.insert(cache_key_hex.clone(), seen_cutoff_turn1)
+                .SavePrefix { stats: LiveStepTelemetry.zero() }
+            },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            _ => .Avail { ok: false },
+        }
+    }
+    assert r2.status == 200u16
+    assert st.ssd_prefix_loads == turn2_hit_loads_before + 1u64
+    let r2_s = std.text.from_utf8_lossy(r2.body)
+    assert r2_s.contains("\"cached_tokens\":${seen_cutoff_turn1}")
+}

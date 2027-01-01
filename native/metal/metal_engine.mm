@@ -20,12 +20,14 @@
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#define BE_HOST_BYTES_NO_CXX_STRUCT 1
 #include "../include/be_ssd_cache.h"
 #include "../include/be_engram_fast.h"
 #include "../include/be_expert_offload.h"
 #include "../include/be_mflashkv_mac.h"
 #include "../include/be_metal_aot.h"
 #include "../include/bloodengine_engine_abi.h"
+#include "be_metal_imp_exec.h"
 #include "../common/be_ct_scales.h"
 #include "../common/be_gguf_iq_grids.h"
 #include "metal_nax_int8.h"
@@ -9012,6 +9014,9 @@ struct BeV2ServiceBridge {
     std::atomic<bool> unloaded{false};
     std::atomic<uint64_t> prefix_cache_salt_hash{0ULL};
     std::atomic<uint32_t> prefix_bypass_cache_read{0u};
+    std::atomic<uint32_t> prefix_save_cutoff_tokens{0u};
+    std::atomic<bool> spsc_enabled{false};
+    BeV2SpscRing spsc;
     uint32_t context_tokens = 0u; /* what one chat can really hold, set before `ready` */
 
     BeV2Op op = BE_V2_OP_NONE;
@@ -35806,6 +35811,7 @@ kernel void be_m5_qmm_nax_64x64(
             const uint32_t v2_eff_batch_slots = v2_has_single_slot_state ? 1u : std::max<uint32_t>(1u, max_batch);
             v2_bridge->reported_batch_slots.store(v2_eff_batch_slots, std::memory_order_release);
             v2_bridge->supports_cert_sampler_ops.store(true, std::memory_order_release);
+            v2_bridge->spsc_enabled.store(true, std::memory_order_release);
 
             {
                 std::lock_guard<std::mutex> lk(v2_bridge->mu);
@@ -35815,19 +35821,13 @@ kernel void be_m5_qmm_nax_64x64(
             }
             v2_bridge->cv_ready.notify_all();
 
+            uint64_t v2_spsc_last_seq = 0ULL;
             for (;;) {
-                BeV2Op cur_op = BE_V2_OP_NONE;
-                {
-                    std::unique_lock<std::mutex> lk(v2_bridge->mu);
-                    v2_bridge->cv_req.wait(lk, [&]() { return v2_bridge->req_pending; });
-                    cur_op = v2_bridge->op;
-                }
+                uint64_t v2_cur_seq = 0ULL;
+                const BeV2Op cur_op = (BeV2Op)v2_bridge->spsc.worker_wait_op(v2_spsc_last_seq, v2_cur_seq);
+                v2_spsc_last_seq = v2_cur_seq;
                 if (cur_op == BE_V2_OP_SHUTDOWN) {
-                    std::lock_guard<std::mutex> lk(v2_bridge->mu);
-                    v2_bridge->req_pending = false;
-                    v2_bridge->resp_rc = BE_OK;
-                    v2_bridge->resp_ready = true;
-                    v2_bridge->cv_done.notify_all();
+                    v2_bridge->spsc.worker_complete(v2_cur_seq, BE_OK);
                     break;
                 }
                 int32_t rc = BE_OK;
@@ -36204,12 +36204,21 @@ kernel void be_m5_qmm_nax_64x64(
                                     const uint32_t delta_off = explicit_delta ? 0u : hit_before;
                                     const uint32_t delta_len = explicit_delta ? plen : (plen - hit_before);
                                     const uint32_t total_end = explicit_delta ? (hit_before + plen) : plen;
+                                    const uint32_t req_save_cut = v2_bridge->prefix_save_cutoff_tokens.exchange(0u, std::memory_order_acq_rel);
                                     const bool use_df2_s = spec_on && df2.loaded && v2_df_ready;
                                     const bool use_dsp_s = spec_on && dspark.loaded && v2_df_ready;
                                     const bool use_mtp_pf = mtp.loaded && v2_mtp_ready;
                                     int32_t first_tok = 0;
                                     if (delta_len > 1u && (has_scache || use_ram_cache)) {
-                                        uint32_t rem = delta_len - 1u, cur = delta_off;
+                                        /* Wave 28A fix: if caller requested a pre-<think> save cutoff strictly
+                                         * inside `(hit_before, total_end)`, stop chunking cleanly at `save_stop`
+                                         * so `v2_staged_pfx` & LCP snapshot exclude trailing `<think>\n`! */
+                                        const uint32_t default_stop = total_end - 1u;
+                                        const uint32_t save_stop = (req_save_cut > hit_before && req_save_cut < total_end)
+                                            ? req_save_cut : default_stop;
+                                        const uint32_t first_leg_len = (save_stop > hit_before) ? (save_stop - hit_before) : 0u;
+                                        const uint32_t tail_leg_len  = delta_len - first_leg_len;
+                                        uint32_t rem = first_leg_len, cur = delta_off;
                                         while (rem > 0u) {
                                             uint32_t ch = v2_pf_chunker.next(rem);
                                             bool need_df = (use_df2_s && (v2_sess_pos + ch + df2.sliding_window > total_end)) ||
@@ -36237,19 +36246,29 @@ kernel void be_m5_qmm_nax_64x64(
                                                 v2_last_lcp_saved_pos = v2_sess_pos;
                                             }
                                             v2_stage_prompt_snapshot(v2_sess_pos);
-                                            first_tok = step_multi(pids + (delta_off + delta_len - 1u), 1u, v2_sess_pos, false, nullptr, true, nullptr, nil, 0, nil, 0, false, use_df2_s || use_dsp_s, false, use_mtp_pf);
-                                            if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
-                                                rc = BE_ERR_DISPATCH_FAILED;
-                                            } else {
-                                                if (use_df2_s) df2_commit_taps(1u);
-                                                if (use_dsp_s) dspark_commit_taps(1u);
-                                                if (use_mtp_pf) {
-                                                    if (v2_sess_pos > 0u && mtp.kv_len >= v2_sess_pos - 1u) {
-                                                        mtp_commit(1u, mtp.b_h_last, 0, pids + (delta_off + delta_len - 1u), v2_sess_pos - 1u);
+                                            uint32_t trem = tail_leg_len;
+                                            while (trem > 0u && rc == BE_OK) {
+                                                uint32_t ch = v2_pf_chunker.next(trem);
+                                                bool is_last = (ch == trem);
+                                                bool need_df = (use_df2_s && (v2_sess_pos + ch + df2.sliding_window > total_end)) ||
+                                                               (use_dsp_s && (dspark.sliding_window == 0u || (v2_sess_pos + ch + dspark.sliding_window > total_end)));
+                                                auto tc0 = std::chrono::steady_clock::now();
+                                                first_tok = step_multi(pids + cur, ch, v2_sess_pos, false, nullptr, is_last, nullptr, nil, 0, nil, 0, false, need_df, false, use_mtp_pf);
+                                                v2_pf_chunker.observe(ch, std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count());
+                                                if (g_mtl_gpu_faulted.load(std::memory_order_acquire)) {
+                                                    rc = BE_ERR_DISPATCH_FAILED;
+                                                } else {
+                                                    if (use_df2_s) { if (need_df) df2_commit_taps(ch); else df2.kv_len += ch; }
+                                                    if (use_dsp_s) { if (need_df) dspark_commit_taps(ch); else dspark.kv_len += ch; }
+                                                    if (use_mtp_pf) {
+                                                        if (v2_sess_pos > 0u && mtp.kv_len >= v2_sess_pos - 1u) {
+                                                            mtp_commit(1u, mtp.b_h_last, 0, pids + cur, v2_sess_pos - 1u);
+                                                        }
+                                                        if (ch > 1u) mtp_commit(ch - 1u, mtp.b_h_cap, 0, pids + cur + 1u, v2_sess_pos);
+                                                        mtp_copy_row_to_last(mtp.b_h_cap, ch - 1u);
                                                     }
-                                                    mtp_copy_row_to_last(mtp.b_h_cap, 0u);
+                                                    v2_sess_pos += ch; cur += ch; trem -= ch;
                                                 }
-                                                v2_sess_pos += 1u;
                                             }
                                         }
                                     } else {
@@ -37085,13 +37104,7 @@ kernel void be_m5_qmm_nax_64x64(
                         }
                     }
                 }
-                {
-                    std::lock_guard<std::mutex> lk(v2_bridge->mu);
-                    v2_bridge->req_pending = false;
-                    v2_bridge->resp_rc = rc;
-                    v2_bridge->resp_ready = true;
-                }
-                v2_bridge->cv_done.notify_all();
+                v2_bridge->spsc.worker_complete(v2_cur_seq, rc);
             }
             scache_guard.close();
             return 0;
@@ -39600,10 +39613,23 @@ struct be_engine_v2_s {
     std::vector<std::string> arg_storage;
     std::thread worker;
     std::mutex call_mu;
+    BeV2AsyncDecodeState async_decode;
+    uint64_t next_async_ticket = 1ULL;
 };
+
+static inline void be_v2_drain_inflight_async_locked(be_engine_v2_t* engine) {
+    if (engine && engine->async_decode.has_inflight()) {
+        (void)engine->bridge.spsc.await_seq(engine->async_decode.active_seq);
+        engine->async_decode.clear();
+    }
+}
 
 static int32_t be_v2_dispatch_sync(be_engine_v2_t* engine, BeV2Op op) {
     if (!engine) return BE_ERR_INVALID_ARG;
+    if (__builtin_expect(engine->bridge.spsc_enabled.load(std::memory_order_acquire), 1)) {
+        be_v2_drain_inflight_async_locked(engine);
+        return engine->bridge.spsc.dispatch_sync((uint32_t)op);
+    }
     {
         std::lock_guard<std::mutex> lk(engine->bridge.mu);
         engine->bridge.op = op;
@@ -40121,6 +40147,88 @@ BE_V2_EXPORT int32_t be_engine_v2_unload(be_engine_v2_t *engine) {
     if (!engine) return BE_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> clk(engine->call_mu);
     return be_v2_dispatch_sync(engine, BE_V2_OP_UNLOAD);
+}
+
+BE_V2_EXPORT int32_t be_engine_v2_submit_decode_async(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    int32_t last_token,
+    float temperature,
+    float top_p,
+    uint32_t top_k,
+    uint64_t rng_seed,
+    uint32_t max_out_tokens,
+    be_flight_ticket_v2_t *out_ticket)
+{
+    if (!engine || !out_ticket || max_out_tokens == 0u) return BE_ERR_INVALID_ARG;
+    *out_ticket = 0ULL;
+    if (!engine->bridge.spsc_enabled.load(std::memory_order_acquire)) {
+        return BE_ERR_UNSUPPORTED;
+    }
+    std::lock_guard<std::mutex> clk(engine->call_mu);
+    if (engine->async_decode.has_inflight()) {
+        return BE_ERR_INVALID_ARG;
+    }
+    const uint32_t clamped = (max_out_tokens > BeV2AsyncDecodeState::kMaxTokens)
+        ? BeV2AsyncDecodeState::kMaxTokens : max_out_tokens;
+    engine->bridge.session_id = session_id;
+    engine->bridge.last_token = last_token;
+    engine->bridge.temperature = temperature;
+    engine->bridge.top_p = top_p;
+    engine->bridge.top_k = top_k;
+    engine->bridge.rng_seed = rng_seed;
+    engine->bridge.out_tokens = engine->async_decode.out_tokens;
+    engine->bridge.max_out_tokens = clamped;
+
+    const uint64_t seq = engine->bridge.spsc.submit_op((uint32_t)BE_V2_OP_DECODE);
+    uint64_t tkt = engine->next_async_ticket++;
+    if (tkt == 0ULL) tkt = engine->next_async_ticket++;
+    engine->async_decode.active_ticket = tkt;
+    engine->async_decode.active_seq = seq;
+    engine->async_decode.max_out_tokens = clamped;
+    *out_ticket = tkt;
+    return BE_OK;
+}
+
+BE_V2_EXPORT int32_t be_engine_v2_await_decode_async(
+    be_engine_v2_t *engine,
+    be_flight_ticket_v2_t ticket,
+    int32_t *out_tokens,
+    uint32_t max_out_tokens,
+    be_session_step_out_v2_t *out_stats)
+{
+    if (!engine || ticket == 0ULL || !out_tokens || max_out_tokens == 0u) return BE_ERR_INVALID_ARG;
+    if (!engine->bridge.spsc_enabled.load(std::memory_order_acquire)) {
+        return BE_ERR_UNSUPPORTED;
+    }
+    std::lock_guard<std::mutex> clk(engine->call_mu);
+    if (!engine->async_decode.has_inflight() || engine->async_decode.active_ticket != ticket) {
+        return BE_ERR_INVALID_ARG;
+    }
+    const int32_t rc = engine->bridge.spsc.await_seq(engine->async_decode.active_seq);
+    const uint32_t staged_cap = engine->async_decode.max_out_tokens;
+    engine->async_decode.clear();
+    if (rc == BE_OK) {
+        uint32_t n_copy = engine->bridge.out_stats.emitted_count;
+        if (n_copy > staged_cap) n_copy = staged_cap;
+        if (n_copy > max_out_tokens) n_copy = max_out_tokens;
+        if (n_copy > 0u) {
+            memcpy(out_tokens, engine->async_decode.out_tokens, (size_t)n_copy * sizeof(int32_t));
+        }
+        if (out_stats) *out_stats = engine->bridge.out_stats;
+    }
+    return rc;
+}
+
+BE_V2_EXPORT int32_t be_engine_v2_set_prefix_save_cutoff(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    uint32_t save_token_count)
+{
+    (void)session_id;
+    if (!engine) return BE_ERR_INVALID_ARG;
+    engine->bridge.prefix_save_cutoff_tokens.store(save_token_count, std::memory_order_release);
+    return BE_OK;
 }
 
 BE_V2_EXPORT void be_app_nap_end_v2(be_app_nap_token_t token) {
