@@ -698,6 +698,38 @@ static void run_vae_sdpa(const float* d_q, const float* d_k, const float* d_v, f
     }
 }
 
+/* Chunked DiT helpers capping gridDim.y <= 65535 for 2048x2048+ image gen/edit and 720p+ 3D video. */
+static void run_head_rmsnorm(float* d_x, const float* d_w, uint32_t M, uint32_t nh, uint32_t hd, float eps) {
+    const size_t row_el = static_cast<size_t>(nh) * hd;
+    for (uint32_t m0 = 0; m0 < M; m0 += 65535u) {
+        const uint32_t n = std::min(M - m0, 65535u);
+        k_head_rmsnorm<<<dim3(nh, n), 32u>>>(d_x + static_cast<size_t>(m0) * row_el, d_w, n, nh, hd, eps);
+    }
+}
+static void run_rope_pairs(float* d_x, const float* d_cos, const float* d_sin, uint32_t S, uint32_t nh, uint32_t hd) {
+    const size_t row_el = static_cast<size_t>(nh) * hd;
+    const size_t pairs = hd >> 1u;
+    for (uint32_t s0 = 0; s0 < S; s0 += 65535u) {
+        const uint32_t n = std::min(S - s0, 65535u);
+        k_apply_rope_pairs<<<dim3(nh, n), 64u>>>(
+            d_x + static_cast<size_t>(s0) * row_el,
+            d_cos + static_cast<size_t>(s0) * pairs,
+            d_sin + static_cast<size_t>(s0) * pairs, n, nh, hd);
+    }
+}
+static void run_sdpa_general(
+    const float* d_q, const float* d_k, const float* d_v, float* d_o,
+    uint32_t Sq, uint32_t Sk, uint32_t valid_k, uint32_t qh, uint32_t kvh, uint32_t hd, float scale, uint32_t causal)
+{
+    const size_t q_row_el = static_cast<size_t>(qh) * hd;
+    for (uint32_t q0 = 0; q0 < Sq; q0 += 65535u) {
+        const uint32_t n = std::min(Sq - q0, 65535u);
+        k_sdpa_general<<<dim3(qh, n), 32u>>>(
+            d_q + static_cast<size_t>(q0) * q_row_el, d_k, d_v, nullptr,
+            d_o + static_cast<size_t>(q0) * q_row_el, n, Sk, valid_k, qh, kvh, hd, scale, causal);
+    }
+}
+
 /* Elementwise ops: SwiGLU, GeGLU, Flux2SwiGLU (split [M, 2*I]), gated residual add, Unary act */
 static __global__ __launch_bounds__(256, 4) void k_elem_act_pair(
     const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ out,
@@ -2065,12 +2097,12 @@ static int run_flux2_pipeline(
             ctx.linear(b.to_q, d_norm_img, d_qi, N_img);
             ctx.linear(b.to_k, d_norm_img, d_ki, N_img);
             ctx.linear(b.to_v, d_norm_img, d_vi, N_img);
-            k_head_rmsnorm<<<dim3(NH, N_img), 32u>>>(d_qi, b.nq, N_img, NH, HD, 1e-6f);
-            k_head_rmsnorm<<<dim3(NH, N_img), 32u>>>(d_ki, b.nk, N_img, NH, HD, 1e-6f);
+            run_head_rmsnorm(d_qi, b.nq, N_img, NH, HD, 1e-6f);
+            run_head_rmsnorm(d_ki, b.nk, N_img, NH, HD, 1e-6f);
 
-            k_apply_rope_pairs<<<dim3(NH, S_tot), 64u>>>(d_q, d_cos, d_sin, S_tot, NH, HD);
-            k_apply_rope_pairs<<<dim3(NH, S_tot), 64u>>>(d_k, d_cos, d_sin, S_tot, NH, HD);
-            k_sdpa_general<<<dim3(NH, S_tot), 32u>>>(d_q, d_k, d_v, nullptr, d_att, S_tot, S_tot, S_tot, NH, NH, HD, 1.0f / std::sqrt(128.0f), 0u);
+            run_rope_pairs(d_q, d_cos, d_sin, S_tot, NH, HD);
+            run_rope_pairs(d_k, d_cos, d_sin, S_tot, NH, HD);
+            run_sdpa_general(d_q, d_k, d_v, d_att, S_tot, S_tot, S_tot, NH, NH, HD, 1.0f / std::sqrt(128.0f), 0u);
 
             ctx.linear(b.to_add_out, d_att, d_proj, L_txt);
             k_residual_gated<<<(L_txt * D + 255u) / 256u, 256u>>>(d_txt, d_proj, d_mt + 2u * D, L_txt, D);
@@ -2105,11 +2137,11 @@ static int run_flux2_pipeline(
             k_slice_cols<<<(S_tot * D + 255u) / 256u, 256u>>>(d_sng_proj, d_v, S_tot, SNG_STRIDE, 2u * D, D);
             k_slice_cols<<<(S_tot * 2u * MLP + 255u) / 256u, 256u>>>(d_sng_proj, d_ff2, S_tot, SNG_STRIDE, 3u * D, 2u * MLP);
 
-            k_head_rmsnorm<<<dim3(NH, S_tot), 32u>>>(d_q, b.nq, S_tot, NH, HD, 1e-6f);
-            k_head_rmsnorm<<<dim3(NH, S_tot), 32u>>>(d_k, b.nk, S_tot, NH, HD, 1e-6f);
-            k_apply_rope_pairs<<<dim3(NH, S_tot), 64u>>>(d_q, d_cos, d_sin, S_tot, NH, HD);
-            k_apply_rope_pairs<<<dim3(NH, S_tot), 64u>>>(d_k, d_cos, d_sin, S_tot, NH, HD);
-            k_sdpa_general<<<dim3(NH, S_tot), 32u>>>(d_q, d_k, d_v, nullptr, d_att, S_tot, S_tot, S_tot, NH, NH, HD, 1.0f / std::sqrt(128.0f), 0u);
+            run_head_rmsnorm(d_q, b.nq, S_tot, NH, HD, 1e-6f);
+            run_head_rmsnorm(d_k, b.nk, S_tot, NH, HD, 1e-6f);
+            run_rope_pairs(d_q, d_cos, d_sin, S_tot, NH, HD);
+            run_rope_pairs(d_k, d_cos, d_sin, S_tot, NH, HD);
+            run_sdpa_general(d_q, d_k, d_v, d_att, S_tot, S_tot, S_tot, NH, NH, HD, 1.0f / std::sqrt(128.0f), 0u);
             k_flux2_swiglu_split<<<(S_tot * MLP + 255u) / 256u, 256u>>>(d_ff2, d_ff1, S_tot, MLP);
 
             k_concat_cols<<<(S_tot * (D + MLP) + 255u) / 256u, 256u>>>(d_att, D, d_ff1, MLP, d_cat, S_tot);
@@ -2698,9 +2730,9 @@ static int run_wan_pipeline(
             ctx.linear(b.sv, d_n, d_v, N_vid);
             k_rmsnorm_rows<<<N_vid, 256u>>>(d_q, b.snq, d_q, N_vid, D, 1e-6f);
             k_rmsnorm_rows<<<N_vid, 256u>>>(d_k, b.snk, d_k, N_vid, D, 1e-6f);
-            k_apply_rope_pairs<<<dim3(NH, N_vid), 64u>>>(d_q, d_cos, d_sin, N_vid, NH, HD);
-            k_apply_rope_pairs<<<dim3(NH, N_vid), 64u>>>(d_k, d_cos, d_sin, N_vid, NH, HD);
-            k_sdpa_general<<<dim3(NH, N_vid), 32u>>>(d_q, d_k, d_v, nullptr, d_att, N_vid, N_vid, N_vid, NH, NH, HD, 1.0f / std::sqrt(128.0f), 0u);
+            run_rope_pairs(d_q, d_cos, d_sin, N_vid, NH, HD);
+            run_rope_pairs(d_k, d_cos, d_sin, N_vid, NH, HD);
+            run_sdpa_general(d_q, d_k, d_v, d_att, N_vid, N_vid, N_vid, NH, NH, HD, 1.0f / std::sqrt(128.0f), 0u);
             ctx.linear(b.so, d_att, d_o, N_vid);
             k_residual_gated<<<(N_vid * D + 255u) / 256u, 256u>>>(d_x, d_o, d_bmod + 2u * D, N_vid, D);
 
@@ -2711,7 +2743,7 @@ static int run_wan_pipeline(
             ctx.linear(b.cv, d_ctx, d_cv, L_txt);
             k_rmsnorm_rows<<<N_vid, 256u>>>(d_q,  b.cnq, d_q,  N_vid, D, 1e-6f);
             k_rmsnorm_rows<<<L_txt, 256u>>>(d_ck, b.cnk, d_ck, L_txt, D, 1e-6f);
-            k_sdpa_general<<<dim3(NH, N_vid), 32u>>>(d_q, d_ck, d_cv, nullptr, d_att, N_vid, L_txt, L_txt, NH, NH, HD, 1.0f / std::sqrt(128.0f), 0u);
+            run_sdpa_general(d_q, d_ck, d_cv, d_att, N_vid, L_txt, L_txt, NH, NH, HD, 1.0f / std::sqrt(128.0f), 0u);
             ctx.linear(b.co, d_att, d_o, N_vid);
             k_residual_gated<<<(N_vid * D + 255u) / 256u, 256u>>>(d_x, d_o, nullptr, N_vid, D);
 
