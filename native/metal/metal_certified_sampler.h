@@ -1345,68 +1345,78 @@ kernel void be_m_cert_shortlist_resolve(
     device CertDeviceState      *d_state     [[buffer(3)]],
     device CertSampleResult     *d_out       [[buffer(4)]],
     constant CertSampleConfig   &cfg         [[buffer(5)]],
-    uint tid  [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint sg   [[simdgroup_index_in_threadgroup]])
+    uint tid     [[thread_index_in_threadgroup]],
+    uint lane    [[thread_index_in_simdgroup]],
+    uint sg      [[simdgroup_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
 {
     threadgroup uint s_ord_lo[kCertSplitLo]; /* 2,032 B */
     threadgroup uint s_ord_hi[kCertSplitHi]; /* 2,064 B */
     threadgroup int  s_id_lo[kCertSplitLo];  /* 2,032 B */
     threadgroup int  s_id_hi[kCertSplitHi];  /* 2,064 B -> exact 8,192 B GOLD, 0 BC */
 
+    uint  num_sgs  = tg_size >> 5u;
     uint  n_cta    = cfg.num_ctas;
     uint  raw_len  = n_cta * kCertTopPerCta;
     uint  load_len = (raw_len <= kCertShortlistCap) ? raw_len : kCertShortlistCap;
     float neg_inf  = cert_neg_inf();
 
-    /* Step A: Load 2 x 32-element blocks as bijective uint order keys & sort k=2..32 in registers. */
-    uint idx_a = sg * 64u + lane;
-    uint idx_b = idx_a + 32u;
-    int  ia = (idx_a < load_len) ? d_short_id[idx_a] : -1;
-    uint oa = (ia >= 0) ? cert_u32_to_ord(as_type<uint>(d_short_val[idx_a])) : 0u;
-    int  ib = (idx_b < load_len) ? d_short_id[idx_b] : -1;
-    uint ob = (ib >= 0) ? cert_u32_to_ord(as_type<uint>(d_short_val[idx_b])) : 0u;
+    /* Step A: Load 16 x (2 x 32-element) blocks as bijective uint order keys & sort k=2..32 in registers. */
+    for (uint blk = sg; blk < 16u; blk += num_sgs) {
+        uint idx_a = blk * 64u + lane;
+        uint idx_b = idx_a + 32u;
+        int  ia = (idx_a < load_len) ? d_short_id[idx_a] : -1;
+        uint oa = (ia >= 0) ? cert_u32_to_ord(as_type<uint>(d_short_val[idx_a])) : 0u;
+        int  ib = (idx_b < load_len) ? d_short_id[idx_b] : -1;
+        uint ob = (ib >= 0) ? cert_u32_to_ord(as_type<uint>(d_short_val[idx_b])) : 0u;
 
-    cert_simd_bitonic_sort32_ord(oa, ia, lane, true);
-    cert_simd_bitonic_sort32_ord(ob, ib, lane, false);
-    cert_split_wr_u(s_ord_lo, s_ord_hi, idx_a, oa);
-    cert_split_wr_i(s_id_lo,  s_id_hi,  idx_a, ia);
-    cert_split_wr_u(s_ord_lo, s_ord_hi, idx_b, ob);
-    cert_split_wr_i(s_id_lo,  s_id_hi,  idx_b, ib);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    /* Step B: k = 64..1024 — 1 active pair per thread for j >= 32 (15 barriers) + in-reg j=16..1! */
-    for (uint k = 64u; k <= kCertShortlistCap; k <<= 1u) {
-        for (uint j = k >> 1u; j >= 32u; j >>= 1u) {
-            uint mask = j - 1u;
-            uint i    = ((tid & ~mask) << 1u) | (tid & mask);
-            uint ixj  = i + j;
-            bool want_desc = ((i & k) == 0u);
-            uint poa = cert_split_rd_u(s_ord_lo, s_ord_hi, i);
-            int  pia = cert_split_rd_i(s_id_lo,  s_id_hi,  i);
-            uint pob = cert_split_rd_u(s_ord_lo, s_ord_hi, ixj);
-            int  pib = cert_split_rd_i(s_id_lo,  s_id_hi,  ixj);
-            bool b_better = cert_better_ord(pob, pib, poa, pia);
-            bool a_better = cert_better_ord(poa, pia, pob, pib);
-            if (want_desc ? b_better : a_better) {
-                cert_split_wr_u(s_ord_lo, s_ord_hi, i,   pob);
-                cert_split_wr_i(s_id_lo,  s_id_hi,  i,   pib);
-                cert_split_wr_u(s_ord_lo, s_ord_hi, ixj, poa);
-                cert_split_wr_i(s_id_lo,  s_id_hi,  ixj, pia);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        bool dir_sg = ((idx_a & k) == 0u);
-        oa = cert_split_rd_u(s_ord_lo, s_ord_hi, idx_a);
-        ia = cert_split_rd_i(s_id_lo,  s_id_hi,  idx_a);
-        ob = cert_split_rd_u(s_ord_lo, s_ord_hi, idx_b);
-        ib = cert_split_rd_i(s_id_lo,  s_id_hi,  idx_b);
-        cert_simd_bitonic_merge32_ord(oa, ia, lane, dir_sg);
-        cert_simd_bitonic_merge32_ord(ob, ib, lane, dir_sg);
+        cert_simd_bitonic_sort32_ord(oa, ia, lane, true);
+        cert_simd_bitonic_sort32_ord(ob, ib, lane, false);
         cert_split_wr_u(s_ord_lo, s_ord_hi, idx_a, oa);
         cert_split_wr_i(s_id_lo,  s_id_hi,  idx_a, ia);
         cert_split_wr_u(s_ord_lo, s_ord_hi, idx_b, ob);
         cert_split_wr_i(s_id_lo,  s_id_hi,  idx_b, ib);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* Step B: k = 64..1024 — dynamic tg_size bitonic compare-exchange for j >= 32 + in-reg j=16..1! */
+    for (uint k = 64u; k <= kCertShortlistCap; k <<= 1u) {
+        for (uint j = k >> 1u; j >= 32u; j >>= 1u) {
+            uint mask = j - 1u;
+            for (uint p = tid; p < 512u; p += tg_size) {
+                uint i    = ((p & ~mask) << 1u) | (p & mask);
+                uint ixj  = i + j;
+                bool want_desc = ((i & k) == 0u);
+                uint poa = cert_split_rd_u(s_ord_lo, s_ord_hi, i);
+                int  pia = cert_split_rd_i(s_id_lo,  s_id_hi,  i);
+                uint pob = cert_split_rd_u(s_ord_lo, s_ord_hi, ixj);
+                int  pib = cert_split_rd_i(s_id_lo,  s_id_hi,  ixj);
+                bool b_better = cert_better_ord(pob, pib, poa, pia);
+                bool a_better = cert_better_ord(poa, pia, pob, pib);
+                if (want_desc ? b_better : a_better) {
+                    cert_split_wr_u(s_ord_lo, s_ord_hi, i,   pob);
+                    cert_split_wr_i(s_id_lo,  s_id_hi,  i,   pib);
+                    cert_split_wr_u(s_ord_lo, s_ord_hi, ixj, poa);
+                    cert_split_wr_i(s_id_lo,  s_id_hi,  ixj, pia);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint blk = sg; blk < 16u; blk += num_sgs) {
+            uint idx_a = blk * 64u + lane;
+            uint idx_b = idx_a + 32u;
+            bool dir_sg = ((idx_a & k) == 0u);
+            uint oa = cert_split_rd_u(s_ord_lo, s_ord_hi, idx_a);
+            int  ia = cert_split_rd_i(s_id_lo,  s_id_hi,  idx_a);
+            uint ob = cert_split_rd_u(s_ord_lo, s_ord_hi, idx_b);
+            int  ib = cert_split_rd_i(s_id_lo,  s_id_hi,  idx_b);
+            cert_simd_bitonic_merge32_ord(oa, ia, lane, dir_sg);
+            cert_simd_bitonic_merge32_ord(ob, ib, lane, dir_sg);
+            cert_split_wr_u(s_ord_lo, s_ord_hi, idx_a, oa);
+            cert_split_wr_i(s_id_lo,  s_id_hi,  idx_a, ia);
+            cert_split_wr_u(s_ord_lo, s_ord_hi, idx_b, ob);
+            cert_split_wr_i(s_id_lo,  s_id_hi,  idx_b, ib);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
@@ -1513,7 +1523,7 @@ kernel void be_m_cert_shortlist_resolve(
         return;
     }
 
-    /* Step D: Parallel 512-thread computation of exact `l_cert` and `cert_minp`! */
+    /* Step D: Parallel tg_size-thread computation of exact `l_cert` and `cert_minp`! */
     uint  b_ord      = s_ord_hi[500];
     int   b_id       = s_id_hi[500];
     float gmax       = as_type<float>(s_ord_hi[501]);
@@ -1522,7 +1532,7 @@ kernel void be_m_cert_shortlist_resolve(
 
     uint fail_cert = load_len;
     uint fail_minp = load_len;
-    for (uint r = tid; r < load_len; r += 512u) {
+    for (uint r = tid; r < load_len; r += tg_size) {
         uint so = cert_split_rd_u(s_ord_lo, s_ord_hi, r);
         int  si = cert_split_rd_i(s_id_lo,  s_id_hi,  r);
         if (si < 0 || (b_id >= 0 && cert_better_ord(b_ord, b_id, so, si))) {
@@ -1543,8 +1553,7 @@ kernel void be_m_cert_shortlist_resolve(
     if (tid == 0u) {
         uint l_cert = load_len;
         uint c_minp = load_len;
-        #pragma clang loop unroll(full)
-        for (uint w = 0u; w < 16u; ++w) {
+        for (uint w = 0u; w < num_sgs; ++w) {
             uint fc = s_ord_hi[468u + w];
             uint fm = uint(s_id_hi[468u + w]);
             if (fc < l_cert) l_cert = fc;
@@ -1621,7 +1630,7 @@ kernel void be_m_cert_shortlist_resolve(
         /* Parallel O(1) shortlist lookup for unconstrained Stage 1 Gumbel winner logprob. */
         int chosen = s_id_hi[511];
         float2 log_z = float2(as_type<float>(s_ord_hi[502]), as_type<float>(s_ord_hi[503]));
-        for (uint r = tid; r < load_len; r += 512u) {
+        for (uint r = tid; r < load_len; r += tg_size) {
             if (cert_split_rd_i(s_id_lo, s_id_hi, r) == chosen) {
                 float sv = cert_ord_to_float(cert_split_rd_u(s_ord_lo, s_ord_hi, r));
                 d_out->sampled_logprob = cert_compute_logprob(sv, gmax, log_z);
@@ -1629,111 +1638,86 @@ kernel void be_m_cert_shortlist_resolve(
             }
         }
     } else if (mode == 1 || mode == 2) {
-        /* Parallel 512-thread Q19.45 exp + exact associative prefix scan for top_p (0 serial exp!). */
+        /* Parallel tg_size-thread Q19.45 exp + exact associative prefix scan for top_p (0 serial exp!). */
         uint  lim           = s_ord_hi[512];
         float inv_temp_f    = cfg.inv_temperature;
         bool  same_temp_one = (cfg.temperature == 1.0f);
 
-        ulong q0 = 0ul;
-        ulong q1 = 0ul;
-        if (tid < lim) {
-            float df0 = cert_ord_to_float(cert_split_rd_u(s_ord_lo, s_ord_hi, tid)) - gmax;
-            q0 = cert_exp_q45_f32(same_temp_one ? df0 : (df0 * inv_temp_f));
-        }
-        uint r1 = tid + 512u;
-        if (r1 < lim) {
-            float df1 = cert_ord_to_float(cert_split_rd_u(s_ord_lo, s_ord_hi, r1)) - gmax;
-            q1 = cert_exp_q45_f32(same_temp_one ? df1 : (df1 * inv_temp_f));
-        }
-
-        /* Pass 1: inclusive prefix scan over indices [0..min(lim, 512)-1]. */
-        ulong sc0 = cert_simd_inclusive_scan_u64(q0, lane);
-        if (lane == 31u) {
-            s_ord_hi[452u + sg] = uint(sc0 & 0xFFFFFFFFul);
-            s_id_hi[452u + sg]  = int(uint(sc0 >> 32ul));
-        }
-        /* Also compute total sum of q1 across threads for mode == 1 (z_k_q45). */
-        ulong sum1_sg = cert_simd_sum_u64(q1);
-        if (lane == 0u) {
-            s_ord_hi[484u + sg] = uint(sum1_sg & 0xFFFFFFFFul);
-            s_id_hi[484u + sg]  = int(uint(sum1_sg >> 32ul));
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (tid == 0u) {
-            ulong run0 = 0ul;
-            ulong tot1 = 0ul;
-            #pragma clang loop unroll(full)
-            for (uint w = 0u; w < 16u; ++w) {
-                ulong sg_tot0 = (ulong(uint(s_id_hi[452u + w])) << 32ul) | ulong(s_ord_hi[452u + w]);
-                s_ord_hi[452u + w] = uint(run0 & 0xFFFFFFFFul);
-                s_id_hi[452u + w]  = int(uint(run0 >> 32ul));
-                run0 += sg_tot0;
-                tot1 += (ulong(uint(s_id_hi[484u + w])) << 32ul) | ulong(s_ord_hi[484u + w]);
+        if (mode == 1) {
+            ulong loc_sum = 0ul;
+            for (uint r = tid; r < lim; r += tg_size) {
+                float df = cert_ord_to_float(cert_split_rd_u(s_ord_lo, s_ord_hi, r)) - gmax;
+                loc_sum += cert_exp_q45_f32(same_temp_one ? df : (df * inv_temp_f));
             }
-            s_ord_hi[506] = uint(run0 & 0xFFFFFFFFul);
-            s_ord_hi[507] = uint(run0 >> 32ul);
-            if (mode == 1) {
-                ulong target = cert_top_p_target_q45(cfg.top_p, run0 + tot1);
-                s_ord_hi[513] = uint(target & 0xFFFFFFFFul);
-                s_ord_hi[514] = uint(target >> 32ul);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        ulong target  = (ulong(s_ord_hi[514]) << 32ul) | ulong(s_ord_hi[513]);
-        ulong sg_off0 = (ulong(uint(s_id_hi[452u + sg])) << 32ul) | ulong(s_ord_hi[452u + sg]);
-        ulong acc0    = sg_off0 + sc0;
-        uint  hit0    = (tid < lim && acc0 >= target) ? (tid + 1u) : 0xFFFFFFFFu;
-        hit0 = simd_min(hit0);
-        if (lane == 0u) s_ord_hi[468u + sg] = hit0;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (tid == 0u) {
-            uint best_hit = 0xFFFFFFFFu;
-            #pragma clang loop unroll(full)
-            for (uint w = 0u; w < 16u; ++w) {
-                uint h = s_ord_hi[468u + w];
-                if (h < best_hit) best_hit = h;
-            }
-            s_id_hi[510] = (best_hit != 0xFFFFFFFFu) ? int(best_hit) : -1;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        /* Pass 2 (only if target not yet reached in first 512 AND lim > 512). */
-        if (s_id_hi[510] < 0 && lim > 512u) {
-            ulong base0 = (ulong(s_ord_hi[507]) << 32ul) | ulong(s_ord_hi[506]);
-            ulong sc1 = cert_simd_inclusive_scan_u64(q1, lane);
-            if (lane == 31u) {
-                s_ord_hi[452u + sg] = uint(sc1 & 0xFFFFFFFFul);
-                s_id_hi[452u + sg]  = int(uint(sc1 >> 32ul));
+            ulong sg_sum = cert_simd_sum_u64(loc_sum);
+            if (lane == 0u) {
+                s_ord_hi[484u + sg] = uint(sg_sum & 0xFFFFFFFFul);
+                s_id_hi[484u + sg]  = int(uint(sg_sum >> 32ul));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (tid == 0u) {
-                ulong run1 = base0;
-                #pragma clang loop unroll(full)
-                for (uint w = 0u; w < 16u; ++w) {
-                    ulong sg_tot1 = (ulong(uint(s_id_hi[452u + w])) << 32ul) | ulong(s_ord_hi[452u + w]);
-                    s_ord_hi[452u + w] = uint(run1 & 0xFFFFFFFFul);
-                    s_id_hi[452u + w]  = int(uint(run1 >> 32ul));
-                    run1 += sg_tot1;
+                ulong z_k = 0ul;
+                for (uint w = 0u; w < num_sgs; ++w) {
+                    z_k += (ulong(uint(s_id_hi[484u + w])) << 32ul) | ulong(s_ord_hi[484u + w]);
                 }
+                ulong target_k = cert_top_p_target_q45(cfg.top_p, z_k);
+                s_ord_hi[513] = uint(target_k & 0xFFFFFFFFul);
+                s_ord_hi[514] = uint(target_k >> 32ul);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            ulong sg_off1 = (ulong(uint(s_id_hi[452u + sg])) << 32ul) | ulong(s_ord_hi[452u + sg]);
-            ulong acc1    = sg_off1 + sc1;
-            uint  hit1    = (r1 < lim && acc1 >= target) ? (r1 + 1u) : 0xFFFFFFFFu;
-            hit1 = simd_min(hit1);
-            if (lane == 0u) s_ord_hi[468u + sg] = hit1;
+        }
+
+        ulong target = (ulong(s_ord_hi[514]) << 32ul) | ulong(s_ord_hi[513]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            s_id_hi[510]  = -1;
+            s_ord_hi[506] = 0u;
+            s_ord_hi[507] = 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint base = 0u; base < lim; base += tg_size) {
+            if (s_id_hi[510] >= 0) break;
+            uint r = base + tid;
+            ulong qv = 0ul;
+            if (r < lim) {
+                float df = cert_ord_to_float(cert_split_rd_u(s_ord_lo, s_ord_hi, r)) - gmax;
+                qv = cert_exp_q45_f32(same_temp_one ? df : (df * inv_temp_f));
+            }
+            ulong sc_i = cert_simd_inclusive_scan_u64(qv, lane);
+            if (lane == 31u) {
+                s_ord_hi[452u + sg] = uint(sc_i & 0xFFFFFFFFul);
+                s_id_hi[452u + sg]  = int(uint(sc_i >> 32ul));
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tid == 0u) {
+                ulong run = (ulong(s_ord_hi[507]) << 32ul) | ulong(s_ord_hi[506]);
+                for (uint w = 0u; w < num_sgs; ++w) {
+                    ulong sg_tot = (ulong(uint(s_id_hi[452u + w])) << 32ul) | ulong(s_ord_hi[452u + w]);
+                    s_ord_hi[452u + w] = uint(run & 0xFFFFFFFFul);
+                    s_id_hi[452u + w]  = int(uint(run >> 32ul));
+                    run += sg_tot;
+                }
+                s_ord_hi[506] = uint(run & 0xFFFFFFFFul);
+                s_ord_hi[507] = uint(run >> 32ul);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            ulong sg_off = (ulong(uint(s_id_hi[452u + sg])) << 32ul) | ulong(s_ord_hi[452u + sg]);
+            ulong acc    = sg_off + sc_i;
+            uint  hit    = (r < lim && acc >= target) ? (r + 1u) : 0xFFFFFFFFu;
+            hit = simd_min(hit);
+            if (lane == 0u) s_ord_hi[468u + sg] = hit;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
             if (tid == 0u) {
                 uint best_hit = 0xFFFFFFFFu;
-                #pragma clang loop unroll(full)
-                for (uint w = 0u; w < 16u; ++w) {
+                for (uint w = 0u; w < num_sgs; ++w) {
                     uint h = s_ord_hi[468u + w];
                     if (h < best_hit) best_hit = h;
                 }
-                s_id_hi[510] = (best_hit != 0xFFFFFFFFu) ? int(best_hit) : -1;
+                if (best_hit != 0xFFFFFFFFu) s_id_hi[510] = int(best_hit);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -1762,13 +1746,13 @@ kernel void be_m_cert_shortlist_resolve(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    /* Step E: Parallel 512-thread Philox-4x32-10 Gumbel-Max over the certified nucleus [0..par_len-1]! */
+    /* Step E: Parallel tg_size-thread Philox-4x32-10 Gumbel-Max over the certified nucleus [0..par_len-1]! */
     uint par_len = uint(s_id_hi[515]);
     if (par_len > 0u) {
         float inv_temp_f = cfg.inv_temperature;
         float bg = neg_inf;
         int   bi = -1;
-        for (uint r = tid; r < par_len; r += 512u) {
+        for (uint r = tid; r < par_len; r += tg_size) {
             float sv = cert_ord_to_float(cert_split_rd_u(s_ord_lo, s_ord_hi, r));
             int   si = cert_split_rd_i(s_id_lo,  s_id_hi,  r);
             float sc = (sv - gmax) * inv_temp_f +
@@ -1788,8 +1772,7 @@ kernel void be_m_cert_shortlist_resolve(
         if (tid == 0u) {
             float gg = neg_inf;
             int   gi = -1;
-            #pragma clang loop unroll(full)
-            for (uint w = 0u; w < 16u; ++w) {
+            for (uint w = 0u; w < num_sgs; ++w) {
                 float wg = as_type<float>(s_ord_hi[484u + w]);
                 int   wi = s_id_hi[484u + w];
                 if (cert_better_gumbel(wg, wi, gg, gi)) {
@@ -1805,7 +1788,7 @@ kernel void be_m_cert_shortlist_resolve(
         /* Parallel O(1) lookup of chosen token's exact logprob! */
         int chosen = s_id_hi[511];
         float2 log_z = float2(as_type<float>(s_ord_hi[502]), as_type<float>(s_ord_hi[503]));
-        for (uint r = tid; r < par_len; r += 512u) {
+        for (uint r = tid; r < par_len; r += tg_size) {
             if (cert_split_rd_i(s_id_lo, s_id_hi, r) == chosen) {
                 float sv = cert_ord_to_float(cert_split_rd_u(s_ord_lo, s_ord_hi, r));
                 d_out->sampled_logprob = cert_compute_logprob(sv, gmax, log_z);
@@ -2521,8 +2504,13 @@ public:
         [enc setBuffer:b_state       offset:0           atIndex:3];
         [enc setBuffer:b_result      offset:0           atIndex:4];
         [enc setBytes:&cfg           length:sizeof(cfg) atIndex:5];
+        NSUInteger max_resolve_tg = p_shortlist_resolve.maxTotalThreadsPerThreadgroup;
+        uint32_t resolve_tg = 512u;
+        while (resolve_tg > 32u && (NSUInteger)resolve_tg > max_resolve_tg) {
+            resolve_tg >>= 1u;
+        }
         [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(512u, 1u, 1u)];
+            threadsPerThreadgroup:MTLSizeMake(resolve_tg, 1u, 1u)];
 
         [enc setComputePipelineState:p_fallback_resolve];
         [enc setBuffer:b_logits    offset:logits_offset atIndex:0];

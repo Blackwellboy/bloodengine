@@ -1277,8 +1277,10 @@ kernel void be_m_spec_sample_s2(
             float acc = 0.0f;
             int chosen = c_id[0];
             for (uint i = 0u; i < keep; ++i) {
+                if (s_p[i] <= 0.0f) continue;
                 acc += s_p[i];
-                if (u <= acc || i + 1u == keep) { chosen = c_id[i]; break; }
+                chosen = c_id[i];
+                if (u < acc) break;
             }
             out_tok[row] = chosen;
             out_accept[row] = 0u;
@@ -1296,7 +1298,7 @@ kernel void be_m_spec_sample_s2(
                 if (qd <= 0.0f) qd = 1e-7f;
             }
             float u_acc = spec_sm64_u01(seed, step_id * 2ul);
-            bool accepted = (dtok >= 0) && (u_acc * qd <= pd);
+            bool accepted = (dtok >= 0) && (pd > 0.0f) && (u_acc * qd < pd);
             out_accept[row] = accepted ? 1u : 0u;
 
             /* Coupled lossless residual norm(max(0, p(x) - q(x))) (or full p(x) if dtok < 0 bonus slot!) */
@@ -1322,14 +1324,18 @@ kernel void be_m_spec_sample_s2(
             if (rsum > 1e-12f) {
                 float inv_r = 1.0f / rsum, acc = 0.0f;
                 for (uint i = 0u; i < keep; ++i) {
+                    if (s_r[i] <= 0.0f) continue;
                     acc += s_r[i] * inv_r;
-                    if (u_res <= acc || i + 1u == keep) { chosen = c_id[i]; break; }
+                    chosen = c_id[i];
+                    if (u_res < acc) break;
                 }
             } else {
                 float acc = 0.0f;
                 for (uint i = 0u; i < keep; ++i) {
+                    if (s_p[i] <= 0.0f) continue;
                     acc += s_p[i];
-                    if (u_res <= acc || i + 1u == keep) { chosen = c_id[i]; break; }
+                    chosen = c_id[i];
+                    if (u_res < acc) break;
                 }
             }
             out_tok[row] = chosen;
@@ -2151,8 +2157,10 @@ kernel void be_spec_exact_reject_sample(
                     float cdf = 0.0f;
                     int chosen = (np > 0u) ? target_dists[pos].ids[0] : target_dists[pos].sampled_id;
                     for (uint i = 0u; i < np; ++i) {
+                        if (target_dists[pos].probs[i] <= 0.0f) continue;
                         cdf += target_dists[pos].probs[i];
-                        if (u_res <= cdf || i + 1u == np) { chosen = target_dists[pos].ids[i]; break; }
+                        chosen = target_dists[pos].ids[i];
+                        if (u_res < cdf) break;
                     }
                     out_tokens[pos] = chosen;
                     s_ctrl[1] = pos + 1u;
@@ -2234,13 +2242,13 @@ kernel void be_spec_exact_reject_sample(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            /* Parallel exact lookup of p(x) and q(x) + acceptance test u_acc * q(x) <= p(x) */
+            /* Parallel exact lookup of p(x) and q(x) + strict acceptance test p(x) > 0 && u_acc * q(x) < p(x) */
             float px_loc = (tid < np && s_pid[tid] == x) ? s_pp[tid] : 0.0f;
             float qx_loc = (tid < nq && s_qid[tid] == x) ? s_qp[tid] : 0.0f;
             float px = be_spec_tg256_sum(px_loc, sh_f, lane, sg);
             float qx = be_spec_tg256_sum(qx_loc, sh_f, lane, sg);
 
-            bool accepted = (x >= 0 && uint(x) < p.V) && (u_acc * qx <= px);
+            bool accepted = (x >= 0 && uint(x) < p.V) && (px > 0.0f) && (u_acc * qx < px);
             if (accepted) {
                 if (tid == 0u) {
                     out_tokens[pos] = x;
@@ -2272,14 +2280,15 @@ kernel void be_spec_exact_reject_sample(
                         if (s_rv[i] <= 0.0f) continue;
                         cdf += s_rv[i];
                         chosen = s_pid[i];
-                        if (cdf >= target_r) break;
+                        if (target_r < cdf) break;
                     }
                 } else {
                     float cdf = 0.0f;
                     for (uint i = 0u; i < np; ++i) {
+                        if (s_pp[i] <= 0.0f) continue;
                         cdf += s_pp[i];
                         chosen = s_pid[i];
-                        if (cdf >= u_res) break;
+                        if (u_res < cdf) break;
                     }
                 }
                 out_tokens[pos] = chosen;
@@ -2351,7 +2360,7 @@ kernel void be_spec_exact_reject_sample(
             float qx = be_spec_tg256_sum(qx_l, sh_f, lane, sg);
             float z_r = be_spec_tg256_sum(zr_l, sh_f, lane, sg);
 
-            if (x >= 0 && uint(x) < p.V && u_acc * qx <= px) {
+            if (x >= 0 && uint(x) < p.V && px > 0.0f && u_acc * qx < px) {
                 if (tid == 0u) { out_tokens[pos] = x; s_ctrl[0] = pos + 1u; s_ctrl[stop_nxt] = 0u; }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 continue;

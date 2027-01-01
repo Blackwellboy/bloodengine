@@ -19,6 +19,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <libgen.h>
 #include <limits.h>
@@ -28,9 +29,11 @@
 #include <mach-o/dyld.h>
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "metal_bridge.h"
@@ -550,10 +553,42 @@ static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> li
     return [dev newComputePipelineStateWithFunction:fn error:&err];
 }
 
+static void be_metal_install_process_guards(void) {
+    static dispatch_once_t guard_once;
+    dispatch_once(&guard_once, ^{
+        signal(SIGPIPE, SIG_IGN);
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+            rlim_t target = 65536;
+            if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < target) {
+                target = rl.rlim_max;
+            }
+            if (rl.rlim_cur < target) {
+                struct rlimit next = rl;
+                next.rlim_cur = target;
+                if (setrlimit(RLIMIT_NOFILE, &next) != 0) {
+                    rlim_t fallback = (rlim_t)10240;
+#ifdef OPEN_MAX
+                    if ((rlim_t)OPEN_MAX > fallback) fallback = (rlim_t)OPEN_MAX;
+#endif
+                    if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < fallback) {
+                        fallback = rl.rlim_max;
+                    }
+                    if (rl.rlim_cur < fallback) {
+                        next.rlim_cur = fallback;
+                        (void)setrlimit(RLIMIT_NOFILE, &next);
+                    }
+                }
+            }
+        }
+    });
+}
+
 static MetalSingleton *be_metal_ctx(void) {
     static MetalSingleton ctx;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        be_metal_install_process_guards();
         ctx.init_status = BE_ERR_UNAVAILABLE;
         @autoreleasepool {
             id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -1484,6 +1519,7 @@ int32_t be_metal_arena_pread_verify(
         size_t done = 0;
         while (done < fsize) {
             ssize_t r = pread(fd, dst + done, fsize - done, (off_t)done);
+            if (r < 0 && errno == EINTR) continue;
             if (r <= 0) { close(fd); out_probe->status = BE_ERR_IO_FAILED; return BE_ERR_IO_FAILED; }
             done += (size_t)r;
         }
@@ -2103,6 +2139,7 @@ static int32_t try_bind_v2_dylib_locked(const char *path) {
 }
 
 int32_t be_metal_v2_load_dylib(const char *explicit_path) {
+    be_metal_install_process_guards();
     pthread_mutex_lock(&g_v2_lock);
 
     /* 1. Explicit path override (if non-empty) */

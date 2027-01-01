@@ -195,9 +195,14 @@ kernel void be_m5_deq_fp4_row_i8(
         float sc = is_nv ? fabs(gf_fp8_e4m3(sb)) : gf_ue8m0(sb);
         am = max(am, sc);
     }
-    am = simd_max(am) * 6.0f * fabs(p.gm);
-    float sc_r = (am > 0.0f) ? (am * (1.0f / 127.0f)) : 0.0f;
-    float inv_r = (am > 0.0f) ? ((127.0f / am) * p.gm) : 0.0f;
+    float am_sc = simd_max(am);
+    float g_abs = fabs(p.gm);
+    float g_sgn = (p.gm < 0.0f) ? -1.0f : 1.0f;
+    float sc_base = am_sc * (6.0f / 127.0f);
+    float sc_r = (am_sc > 0.0f && g_abs > 0.0f)
+        ? ((g_abs > 1.0f && sc_base > 3.4028234e38f / g_abs) ? 3.4028234e38f : (sc_base * g_abs))
+        : 0.0f;
+    float q_mul = (am_sc > 0.0f && g_abs > 0.0f) ? ((127.0f / 6.0f) * g_sgn) : 0.0f;
     if (lane == 0u) w_sc[lr] = sc_r;
 
     device const uint4 *w16 = (device const uint4 *)(w + ulong(gn) * (p.K >> 3u));
@@ -207,10 +212,10 @@ kernel void be_m5_deq_fp4_row_i8(
         uint4 q = w16[i];
         float sc0, sc1;
         if (is_nv) {
-            sc0 = gf_fp8_e4m3(sr[i * 2u])      * inv_r;
-            sc1 = gf_fp8_e4m3(sr[i * 2u + 1u]) * inv_r;
+            sc0 = (am_sc > 0.0f) ? ((gf_fp8_e4m3(sr[i * 2u])      / am_sc) * q_mul) : 0.0f;
+            sc1 = (am_sc > 0.0f) ? ((gf_fp8_e4m3(sr[i * 2u + 1u]) / am_sc) * q_mul) : 0.0f;
         } else {
-            sc0 = gf_ue8m0(sr[i]) * inv_r;
+            sc0 = (am_sc > 0.0f) ? ((gf_ue8m0(sr[i]) / am_sc) * q_mul) : 0.0f;
             sc1 = sc0;
         }
         #define GF_FP4_ST8(U, SC, DST) do { \
@@ -269,14 +274,22 @@ kernel void be_m5_deq_fp8_row_i8(
     } else if (is_mx) {
         device const uint8_t *sr = s + ulong(gn) * gpr;
         for (uint g = lane; g < gpr; g += 32u) am = max(am, gf_ue8m0(sr[g]));
-        am = simd_max(am) * 448.0f;
+        am = simd_max(am);
     } else {
         device const float *sr = ((device const float *)s) + ulong(gn / bn) * gpr;
         for (uint g = lane; g < gpr; g += 32u) am = max(am, fabs(sr[g]));
-        am = simd_max(am) * 448.0f;
+        am = simd_max(am);
     }
-    float sc_r = (am > 0.0f) ? (am * (1.0f / 127.0f)) : 0.0f;
-    float inv_r = (am > 0.0f) ? (127.0f / am) : 0.0f;
+    float sc_r = 0.0f;
+    if (am > 0.0f) {
+        if (is_e5m2) {
+            sc_r = am * (1.0f / 127.0f);
+        } else {
+            constexpr float kFp8ScLim = 3.4028234e38f * (127.0f / 448.0f);
+            sc_r = (am > kFp8ScLim) ? 3.4028234e38f : (am * (448.0f / 127.0f));
+        }
+    }
+    float q_mul = (am > 0.0f) ? (is_e5m2 ? 127.0f : (127.0f / 448.0f)) : 0.0f;
     if (lane == 0u) w_sc[lr] = sc_r;
 
     device char4 *d4 = (device char4 *)(w_i8 + ulong(lr) * p.K);
@@ -284,7 +297,8 @@ kernel void be_m5_deq_fp8_row_i8(
     device const uint8_t *sr_m = s + ulong(gn) * gpr;
     for (uint i = lane; i < n16; i += 32u) {
         uint g = bk_p2 ? ((i << 4u) >> bk_sh) : ((i << 4u) / bk);
-        float sc = is_mx ? (gf_ue8m0(sr_m[g]) * inv_r) : (sr_f[g] * inv_r);
+        float raw_sc = is_mx ? gf_ue8m0(sr_m[g]) : sr_f[g];
+        float sc = (am > 0.0f) ? ((raw_sc / am) * q_mul) : 0.0f;
         uint4 q = w16[i];
         #define GF_FP8_ST4(U, DST) do { \
             float4 v = rint(gf_fp8_dec4((U), is_e5m2) * sc); \
@@ -997,12 +1011,11 @@ kernel void be_m5_deq_gguf_row_i8(
         for (uint b = lane; b < bpr; b += 32u) {
             am = max(am, gf_ue8m0(row_b[ulong(b) * 17ul]));
         }
-        am = simd_max(am) * 6.0f;
-        float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
-        if (lane == 0u) w_sc[lr] = (am > 0.0f) ? (am * (1.0f / 127.0f)) : 0.0f;
+        float am_sc = simd_max(am);
+        if (lane == 0u) w_sc[lr] = (am_sc > 0.0f) ? (am_sc * (6.0f / 127.0f)) : 0.0f;
         for (uint b = lane; b < bpr; b += 32u) {
             device const uint8_t *bp = row_b + ulong(b) * 17ul;
-            float sc = gf_ue8m0(bp[0]) * inv;
+            float sc = (am_sc > 0.0f) ? ((gf_ue8m0(bp[0]) / am_sc) * (127.0f / 6.0f)) : 0.0f;
             uint qx = as_type<uint>(*(device const packed_uchar4 *)(bp + 1u));
             uint qy = as_type<uint>(*(device const packed_uchar4 *)(bp + 5u));
             uint qz = as_type<uint>(*(device const packed_uchar4 *)(bp + 9u));

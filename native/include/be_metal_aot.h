@@ -789,7 +789,7 @@ static inline bool be_metal_wait_background_aot(uint32_t timeout_ms = 30000u) {
 
 static inline bool be_metal_device_supports_nax(id<MTLDevice> dev) {
     if (!dev || be_metal_emulate_no_nax()) return false;
-    if (@available(macOS 26.0, *)) {
+    if (@available(macOS 26.2, *)) {
         NSString *arch_name = nil;
         if ([dev respondsToSelector:@selector(architecture)]) {
             id aobj = [dev performSelector:@selector(architecture)];

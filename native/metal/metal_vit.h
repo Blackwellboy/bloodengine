@@ -528,6 +528,8 @@ struct BeMetalVitEncoder {
     uint32_t depth = 0, hidden = 0, inter = 0, num_heads = 0, head_dim = 0;
     uint32_t patch_size = 16, temp_patch = 2, merge_size = 2, out_hidden = 0;
     uint32_t num_pos_emb = 2304, grid_side = 48;
+    float ln_eps = 1e-6f;
+    float rms_eps = 1e-6f;
     int32_t image_token_id = 248056;
     uint32_t cur_vis_tokens = 0;
     uint32_t cur_vis_cursor = 0;
@@ -586,7 +588,8 @@ struct BeMetalVitEncoder {
         uint32_t v_ps, uint32_t v_tp, uint32_t v_merge, uint32_t v_out_h,
         uint32_t v_npos, int32_t v_img_tok,
         LoadBufFn&& load_bf16_raw, LoadVecFn&& load_f32_vec, ElemFn&& read_f32_host,
-        uint64_t& tot_bytes)
+        uint64_t& tot_bytes,
+        float v_ln_eps = 0.0f)
     {
         std::string vp;
         std::string patch_w_key;
@@ -619,6 +622,8 @@ struct BeMetalVitEncoder {
 
         is_siglip = siglip_arch;
         use_rope2d = !is_siglip;
+        ln_eps  = (v_ln_eps > 0.0f) ? v_ln_eps : (is_siglip ? 1e-5f : 1e-6f);
+        rms_eps = (v_ln_eps > 0.0f) ? v_ln_eps : 1e-6f;
         depth = v_depth; hidden = v_hidden; inter = v_inter; num_heads = v_heads;
         head_dim = hidden / num_heads;
         patch_size = v_ps;
@@ -937,13 +942,13 @@ struct BeMetalVitEncoder {
         auto enc_norm = [&](id<MTLBuffer> xbuf, id<MTLBuffer> wbuf, id<MTLBuffer> bbuf, id<MTLBuffer> ybuf,
                             uint32_t M, uint32_t D, bool is_rms) {
             if (is_rms) {
-                struct { uint32_t M, D; float eps; } rmp = { M, D, 1e-6f };
+                struct { uint32_t M, D; float eps; } rmp = { M, D, rms_eps };
                 [enc setComputePipelineState:p_rms];
                 [enc setBuffer:xbuf offset:0 atIndex:0]; [enc setBuffer:wbuf offset:0 atIndex:1];
                 [enc setBuffer:ybuf offset:0 atIndex:2]; [enc setBytes:&rmp length:sizeof(rmp) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
-                struct { uint32_t M, D; float eps; uint32_t hb; } lnp = { M, D, 1e-6f, bbuf ? 1u : 0u };
+                struct { uint32_t M, D; float eps; uint32_t hb; } lnp = { M, D, ln_eps, bbuf ? 1u : 0u };
                 [enc setComputePipelineState:p_ln];
                 [enc setBuffer:xbuf offset:0 atIndex:0]; [enc setBuffer:wbuf offset:0 atIndex:1];
                 [enc setBuffer:(bbuf ? bbuf : b_dum) offset:0 atIndex:2]; [enc setBuffer:ybuf offset:0 atIndex:3];

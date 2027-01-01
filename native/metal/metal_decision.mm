@@ -42,6 +42,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -69,9 +70,13 @@ inline float dec_erf(float x) {
 }
 inline float dec_act(float x, uint act) {
     if (act == 1u) return 0.5f * x * (1.0f + dec_erf(x * 0.7071067811865475f)); /* exact GELU */
-    if (act == 2u) return 0.5f * x * (1.0f + tanh(0.7978845608028654f * (x + 0.044715f * x * x * x))); /* GELU tanh */
+    if (act == 2u) {
+        float xc = clamp(x, -15.0f, 15.0f);
+        float inner = clamp(0.7978845608028654f * (xc + 0.044715f * xc * xc * xc), -15.0f, 15.0f);
+        return 0.5f * x * (1.0f + metal::precise::tanh(inner)); /* GELU tanh (fast-math NaN-safe) */
+    }
     if (act == 3u) return x / (1.0f + metal::precise::exp(-x)); /* SiLU */
-    if (act == 4u) return tanh(x);
+    if (act == 4u) return metal::precise::tanh(clamp(x, -15.0f, 15.0f));
     if (act == 5u) return (x > 0.0f) ? x : 0.0f; /* ReLU */
     if (act == 6u) { float r = (x > 0.0f) ? x : 0.0f; return r * r; } /* ReLU^2 */
     return x;
@@ -1359,9 +1364,13 @@ inline float nax_erf(float x) {
 }
 inline float nax_act(float x, uint act) {
     if (act == 1u) return 0.5f * x * (1.0f + nax_erf(x * 0.7071067811865475f));
-    if (act == 2u) return 0.5f * x * (1.0f + tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+    if (act == 2u) {
+        float xc = clamp(x, -15.0f, 15.0f);
+        float inner = clamp(0.7978845608028654f * (xc + 0.044715f * xc * xc * xc), -15.0f, 15.0f);
+        return 0.5f * x * (1.0f + metal::precise::tanh(inner));
+    }
     if (act == 3u) return x / (1.0f + metal::precise::exp(-x));
-    if (act == 4u) return tanh(x);
+    if (act == 4u) return metal::precise::tanh(clamp(x, -15.0f, 15.0f));
     if (act == 5u) return (x > 0.0f) ? x : 0.0f;
     if (act == 6u) { float r = (x > 0.0f) ? x : 0.0f; return r * r; }
     return x;
@@ -5370,6 +5379,7 @@ static int run_selftest(MtlDecCtx& ctx) {
 }
 
 int main(int argc, char** argv) {
+    std::signal(SIGPIPE, SIG_IGN);
     @autoreleasepool {
         std::string model_dir, mode = "classify", quant = "f16", ids_spec, batch_lens_spec, attn_mode = "auto", quant_mode, dump_out;
         uint32_t batch = 1, seq_len = 128, iters = 10, prefix_len = 0, matryoshka_dim = 0;

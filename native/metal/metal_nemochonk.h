@@ -1328,8 +1328,8 @@ kernel void be_nc_dsa_attend_m3(
                         ? nc_ue8m0(v_scale[ulong(kt) * 8ul + g])
                         : ((device const float *)v_scale)[ulong(kt) * 8ul + g];
                     uint d = g * 32u + lane;
-                    s_k[tb + d] = half(nc_fp8_e4m3x4_to_f4(uint(kp[d])).x * ks);
-                    s_v[tb + d] = half(nc_fp8_e4m3x4_to_f4(uint(vp[d])).x * vs);
+                    s_k[tb + d] = half(clamp(nc_fp8_e4m3x4_to_f4(uint(kp[d])).x * ks, -65504.0f, 65504.0f));
+                    s_v[tb + d] = half(clamp(nc_fp8_e4m3x4_to_f4(uint(vp[d])).x * vs, -65504.0f, 65504.0f));
                 }
             } else {
                 device const uint16_t *kp = ((device const uint16_t *)k_cache) + ulong(kt) * 256ul;
@@ -1337,8 +1337,8 @@ kernel void be_nc_dsa_attend_m3(
                 #pragma clang loop unroll(full)
                 for (uint g = 0u; g < 8u; ++g) {
                     uint d = g * 32u + lane;
-                    s_k[tb + d] = half(nc_bf16(kp[d]));
-                    s_v[tb + d] = half(nc_bf16(vp[d]));
+                    s_k[tb + d] = half(clamp(nc_bf16(kp[d]), -65504.0f, 65504.0f));
+                    s_v[tb + d] = half(clamp(nc_bf16(vp[d]), -65504.0f, 65504.0f));
                 }
             }
         }
@@ -3250,7 +3250,7 @@ kernel void be_nc_proxy2_pack(
             wp[g * 8u + (lane >> 2u)] = c8 | (c1 << 8u) | (c2 << 16u) | (c3 << 24u);
         }
         if (lane == 0u) {
-            sp[g] = as_type<uint>(half2(half(sc), half(bi)));
+            sp[g] = as_type<uint>(half2(half(clamp(sc, -65504.0f, 65504.0f)), half(clamp(bi, -65504.0f, 65504.0f))));
         }
     }
 }
@@ -4089,7 +4089,7 @@ kernel void be_nc_dsa_attend_nax(
     device half *Qh = q_half_tmp + (ulong(m) * p.n_heads + h0) * 256ul;
     for (uint idx = tid; idx < 16u * 256u; idx += 128u) {
         uint lh = idx >> 8u, d = idx & 255u;
-        Qh[idx] = (lh < h_cnt) ? half(q_in[(ulong(m) * p.n_heads + h0 + lh) * 256ul + d] * p.scale) : half(0.0h);
+        Qh[idx] = (lh < h_cnt) ? half(clamp(q_in[(ulong(m) * p.n_heads + h0 + lh) * 256ul + d] * p.scale, -65504.0f, 65504.0f)) : half(0.0h);
     }
     if (tid < 16u) { s_m[tid] = -INFINITY; s_l[tid] = 0.0f; s_alpha[tid] = 0.0f; }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
@@ -4138,14 +4138,14 @@ kernel void be_nc_dsa_attend_nax(
                                 ? nax_nc_ue8m0(k_scale[ulong(kt) * 8ul + g_off + g])
                                 : ((device const float *)k_scale)[ulong(kt) * 8ul + g_off + g];
                             uint d = g * 32u + lane;
-                            s_kv[b * 128u + d] = half(nax_nc_fp8_e4m3x4_to_f4(uint(kp[d])).x * ks);
+                            s_kv[b * 128u + d] = half(clamp(nax_nc_fp8_e4m3x4_to_f4(uint(kp[d])).x * ks, -65504.0f, 65504.0f));
                         }
                     } else {
                         device const uint16_t *kp = ((device const uint16_t *)k_cache) + ulong(kt) * 256ul + d_off;
                         #pragma clang loop unroll(full)
                         for (uint g = 0u; g < 4u; ++g) {
                             uint d = g * 32u + lane;
-                            s_kv[b * 128u + d] = half(nax_nc_bf16(kp[d]));
+                            s_kv[b * 128u + d] = half(clamp(nax_nc_bf16(kp[d]), -65504.0f, 65504.0f));
                         }
                     }
                 } else {
@@ -4201,14 +4201,14 @@ kernel void be_nc_dsa_attend_nax(
                                 ? nax_nc_ue8m0(v_scale[ulong(kt) * 8ul + g_off + g])
                                 : ((device const float *)v_scale)[ulong(kt) * 8ul + g_off + g];
                             uint d = g * 32u + lane;
-                            s_kv[b * 128u + d] = half(nax_nc_fp8_e4m3x4_to_f4(uint(vp[d])).x * vs);
+                            s_kv[b * 128u + d] = half(clamp(nax_nc_fp8_e4m3x4_to_f4(uint(vp[d])).x * vs, -65504.0f, 65504.0f));
                         }
                     } else {
                         device const uint16_t *vp = ((device const uint16_t *)v_cache) + ulong(kt) * 256ul + d_off;
                         #pragma clang loop unroll(full)
                         for (uint g = 0u; g < 4u; ++g) {
                             uint d = g * 32u + lane;
-                            s_kv[b * 128u + d] = half(nax_nc_bf16(vp[d]));
+                            s_kv[b * 128u + d] = half(clamp(nax_nc_bf16(vp[d]), -65504.0f, 65504.0f));
                         }
                     }
                 } else {
@@ -5394,9 +5394,9 @@ public:
             return false;
         }
 
-        /* 2. Compile Metal 4.0 NAX library when supported (Apple10 / M5+, unless BE_EMULATE_NO_NAX=1) */
+        /* 2. Compile Metal 4.0 NAX library when supported (Apple10 / M5+ & macOS 26.2+, excludes g17p & BE_EMULATE_NO_NAX=1) */
         has_nax_ = false;
-        if (enable_nax && !be_metal_emulate_no_nax() && [dev_ supportsFamily:MTLGPUFamilyApple10]) {
+        if (enable_nax && be_metal_device_supports_nax(dev_)) {
             NSError *err4 = nil;
             lib_nax_ = nil;
             if constexpr (!std::is_void_v<AotCacheT>) {

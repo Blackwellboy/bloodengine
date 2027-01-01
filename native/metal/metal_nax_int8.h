@@ -898,7 +898,7 @@ kernel void be_m_sdpa_q8_fast4sg(
     uint qh = tgid.x, m = tgid.y;
     if (qh >= p.qh || m >= p.M) return;
     threadgroup float sm_m[4], sm_l[4];
-    threadgroup float sm_o[4][256];
+    alignas(16) threadgroup float sm_o[4][256];
 
     uint seq = p.start_pos + m + 1u;
     uint eff_seq = p.start_pos + ((tm.is_tree != 0u) ? tm.depth[m] : m) + 1u;
@@ -1035,7 +1035,7 @@ kernel void be_m_sdpa_q8_splitkv_part(
     uint sp = tgid.x, qh = tgid.y, m = tgid.z;
     if (sp >= p.num_splits || qh >= p.qh || m >= p.M) return;
     threadgroup float sm_m[4], sm_l[4];
-    threadgroup float sm_o[4][256];
+    alignas(16) threadgroup float sm_o[4][256];
 
     ulong seq64 = ulong(p.start_pos) + ulong(m) + 1ul;
     ulong eff64 = ulong(p.start_pos) + ulong((tm.is_tree != 0u) ? tm.depth[m] : m) + 1ul;
@@ -1155,7 +1155,7 @@ kernel void be_m_sdpa_q8_splitkv_merge(
     if (qh >= p.qh || m >= p.M) return;
     threadgroup float sw[256];       /* 1,024 B */
     threadgroup float sm_m[4], sm_l[4];
-    threadgroup float sm_o[4][256];  /* 4,096 B -> Total = 5,152 B <= 8 KiB! */
+    alignas(16) threadgroup float sm_o[4][256];  /* 4,096 B -> Total = 5,152 B <= 8 KiB! */
 
     uint stride = p.hd + 4u;
     ulong base_idx = (ulong(m) * p.qh + qh) * p.num_splits;
@@ -1267,10 +1267,10 @@ kernel void be_m_sdpa_q8_splitkv_gqa_part(
     uint sp = tgid.x, kvh = tgid.y, m = tgid.z;
     if (sp >= p.num_splits || kvh >= p.kvh || m >= p.M) return;
 
-    threadgroup int8_t sK[8][256]; /* 2,048 B */
-    threadgroup int8_t sV[8][256]; /* 2,048 B */
-    threadgroup float  sKs[8][8];  /*   256 B */
-    threadgroup float  sVs[8][8];  /*   256 B -> Total = 4,608 B <= 8 KiB! */
+    alignas(16) threadgroup int8_t sK[8][256]; /* 2,048 B */
+    alignas(16) threadgroup int8_t sV[8][256]; /* 2,048 B */
+    alignas(16) threadgroup float  sKs[8][8];  /*   256 B */
+    alignas(16) threadgroup float  sVs[8][8];  /*   256 B -> Total = 4,608 B <= 8 KiB! */
 
     uint gqa = p.qh / p.kvh;
     uint nthreads = gqa * 32u;
@@ -1615,7 +1615,7 @@ kernel void be_m_sdpa_tq4_splitkv_part(
     uint sp = tgid.x, qh = tgid.y, m = tgid.z;
     if (sp >= p.num_splits || qh >= p.qh || m >= p.M) return;
     threadgroup float sm_m[4], sm_l[4];
-    threadgroup float sm_o[4][256];
+    alignas(16) threadgroup float sm_o[4][256];
 
     ulong seq64 = ulong(p.start_pos) + ulong(m) + 1ul;
     ulong eff64 = ulong(p.start_pos) + ulong((tm.is_tree != 0u) ? tm.depth[m] : m) + 1ul;
@@ -1722,10 +1722,10 @@ kernel void be_m_sdpa_tq4_splitkv_gqa_part(
     uint sp = tgid.x, kvh = tgid.y, m = tgid.z;
     if (sp >= p.num_splits || kvh >= p.kvh || m >= p.M) return;
 
-    threadgroup uint8_t sK[8][128] __attribute__((aligned(4))); /* 1,024 B */
-    threadgroup uint8_t sV[8][128] __attribute__((aligned(4))); /* 1,024 B */
-    threadgroup float   sKs[8][8];                              /*   256 B */
-    threadgroup float   sVs[8][8];                              /*   256 B -> Total = 2,560 B! */
+    alignas(16) threadgroup uint8_t sK[8][128]; /* 1,024 B */
+    alignas(16) threadgroup uint8_t sV[8][128]; /* 1,024 B */
+    alignas(16) threadgroup float   sKs[8][8];  /*   256 B */
+    alignas(16) threadgroup float   sVs[8][8];  /*   256 B -> Total = 2,560 B! */
 
     uint gqa = p.qh / p.kvh;
     uint nthreads = gqa * 32u;
@@ -1890,7 +1890,7 @@ kernel void be_m_sdpa_fp8_splitkv_part(
     uint sp = tgid.x, qh = tgid.y, m = tgid.z;
     if (sp >= p.num_splits || qh >= p.qh || m >= p.M) return;
     threadgroup float sm_m[4], sm_l[4];
-    threadgroup float sm_o[4][256];
+    alignas(16) threadgroup float sm_o[4][256];
 
     ulong seq64 = ulong(p.start_pos) + ulong(m) + 1ul;
     ulong eff64 = ulong(p.start_pos) + ulong((tm.is_tree != 0u) ? tm.depth[m] : m) + 1ul;
@@ -1997,8 +1997,8 @@ kernel void be_m_sdpa_fp8_splitkv_gqa_part(
     if (sp >= p.num_splits || kvh >= p.kvh || m >= p.M) return;
 
     /* Cooperative pre-scaled half4 KV tile: bk=8 when hd<=128, bk=4 when hd<=256 -> 4,096 B total (GOLD!) */
-    threadgroup half sK[1024] __attribute__((aligned(8))); /* 2,048 B */
-    threadgroup half sV[1024] __attribute__((aligned(8))); /* 2,048 B */
+    alignas(16) threadgroup half sK[1024]; /* 2,048 B */
+    alignas(16) threadgroup half sV[1024]; /* 2,048 B */
 
     uint gqa = p.qh / p.kvh;
     uint nthreads = gqa * 32u;
@@ -2142,7 +2142,7 @@ kernel void be_m_sdpa_bf16_splitkv_part(
     uint sp = tgid.x, qh = tgid.y, m = tgid.z;
     if (sp >= p.num_splits || qh >= p.qh || m >= p.M) return;
     threadgroup float sm_m[4], sm_l[4];
-    threadgroup float sm_o[4][256];
+    alignas(16) threadgroup float sm_o[4][256];
 
     ulong seq64 = ulong(p.start_pos) + ulong(m) + 1ul;
     ulong eff64 = ulong(p.start_pos) + ulong((tm.is_tree != 0u) ? tm.depth[m] : m) + 1ul;
@@ -2920,7 +2920,7 @@ kernel void be_m_sdpa_q8_qsa_sparse(
     uint qh = tgid.x, m = tgid.y;
     if (qh >= p.qh || m >= p.M) return;
     threadgroup float sm_m[4], sm_l[4];
-    threadgroup float sm_o[4][256];
+    alignas(16) threadgroup float sm_o[4][256];
 
     uint kvh = qh / (p.qh / p.kvh);
     uint gph = p.hd >> 5u;
@@ -3131,7 +3131,7 @@ kernel void be_m_sdpa_q8_qsa_split_part(
     uint sp = tgid.x, qh = tgid.y, m = tgid.z;
     if (sp >= p.num_splits || qh >= p.qh || m >= p.M) return;
     threadgroup float sm_m[4], sm_l[4];
-    threadgroup float sm_o[4][256];
+    alignas(16) threadgroup float sm_o[4][256];
 
     uint n_sel = sel_cnt[m];
     uint b_lo = sp * p.blks_per_split;
@@ -3427,7 +3427,7 @@ kernel void be_m_sdpa_q8_fast4sg_ragged(
     uint qh = tgid.x, b = tgid.y;
     if (qh >= p.qh || b >= bm.B) return;
     threadgroup float sm_m[4], sm_l[4];
-    threadgroup float sm_o[4][256];
+    alignas(16) threadgroup float sm_o[4][256];
 
     uint seq = bm.pos[b] + 1u;
     uint base_t = bm.slot_id[b] * bm.slot_stride;
@@ -3552,10 +3552,10 @@ kernel void be_m_sdpa_q8_splitkv_gqa_ragged(
     uint sp = tgid.x, kvh = tgid.y, b = tgid.z;
     if (sp >= p.num_splits || kvh >= p.kvh || b >= bm.B) return;
 
-    threadgroup int8_t sK[8][256]; /* 2,048 B */
-    threadgroup int8_t sV[8][256]; /* 2,048 B */
-    threadgroup float  sKs[8][8];  /*   256 B */
-    threadgroup float  sVs[8][8];  /*   256 B -> Total = 4,608 B <= 8 KiB! */
+    alignas(16) threadgroup int8_t sK[8][256]; /* 2,048 B */
+    alignas(16) threadgroup int8_t sV[8][256]; /* 2,048 B */
+    alignas(16) threadgroup float  sKs[8][8];  /*   256 B */
+    alignas(16) threadgroup float  sVs[8][8];  /*   256 B -> Total = 4,608 B <= 8 KiB! */
 
     uint gqa = p.qh / p.kvh;
     uint nthreads = gqa * 32u;
@@ -3646,7 +3646,7 @@ kernel void be_m_sdpa_fp8_fast4sg_ragged(
     uint qh = tgid.x, b = tgid.y;
     if (qh >= p.qh || b >= bm.B) return;
     threadgroup float sm_m[4], sm_l[4];
-    threadgroup float sm_o[4][256];
+    alignas(16) threadgroup float sm_o[4][256];
 
     uint seq = bm.pos[b] + 1u;
     uint base_t = bm.slot_id[b] * bm.slot_stride;
@@ -3771,10 +3771,10 @@ kernel void be_m_sdpa_fp8_splitkv_gqa_ragged(
     uint sp = tgid.x, kvh = tgid.y, b = tgid.z;
     if (sp >= p.num_splits || kvh >= p.kvh || b >= bm.B) return;
 
-    threadgroup uint8_t sK[8][256] __attribute__((aligned(4))); /* 2,048 B */
-    threadgroup uint8_t sV[8][256] __attribute__((aligned(4))); /* 2,048 B */
-    threadgroup float   sKs[8][8];                              /*   256 B */
-    threadgroup float   sVs[8][8];                              /*   256 B -> Total = 4,608 B GOLD, 0 BC! */
+    alignas(16) threadgroup uint8_t sK[8][256]; /* 2,048 B */
+    alignas(16) threadgroup uint8_t sV[8][256]; /* 2,048 B */
+    alignas(16) threadgroup float   sKs[8][8];  /*   256 B */
+    alignas(16) threadgroup float   sVs[8][8];  /*   256 B -> Total = 4,608 B GOLD, 0 BC! */
 
     uint gqa = p.qh / p.kvh;
     uint nthreads = gqa * 32u;
@@ -3865,7 +3865,7 @@ kernel void be_m_sdpa_tq4_fast4sg_ragged(
     uint qh = tgid.x, b = tgid.y;
     if (qh >= p.qh || b >= bm.B) return;
     threadgroup float sm_m[4], sm_l[4];
-    threadgroup float sm_o[4][256];
+    alignas(16) threadgroup float sm_o[4][256];
 
     uint seq = bm.pos[b] + 1u;
     uint base_t = bm.slot_id[b] * bm.slot_stride;
@@ -3995,10 +3995,10 @@ kernel void be_m_sdpa_tq4_splitkv_gqa_ragged(
     uint sp = tgid.x, kvh = tgid.y, b = tgid.z;
     if (sp >= p.num_splits || kvh >= p.kvh || b >= bm.B) return;
 
-    threadgroup uint8_t sK[8][128] __attribute__((aligned(4))); /* 1,024 B */
-    threadgroup uint8_t sV[8][128] __attribute__((aligned(4))); /* 1,024 B */
-    threadgroup float   sKs[8][8];                              /*   256 B */
-    threadgroup float   sVs[8][8];                              /*   256 B -> Total = 2,560 B GOLD! */
+    alignas(16) threadgroup uint8_t sK[8][128]; /* 1,024 B */
+    alignas(16) threadgroup uint8_t sV[8][128]; /* 1,024 B */
+    alignas(16) threadgroup float   sKs[8][8];  /*   256 B */
+    alignas(16) threadgroup float   sVs[8][8];  /*   256 B -> Total = 2,560 B GOLD! */
 
     uint gqa = p.qh / p.kvh;
     uint nthreads = gqa * 32u;
@@ -6027,9 +6027,9 @@ kernel void be_m_moe_dedup_gu_aff(
                          (p.K & 31u) == 0u && (p.gs & 15u) == 0u;
     if (fast_sg) {
         constexpr uint WST = 34u; /* 34 floats = 136 B = 34 banks -> gcd(34,32)=2, 0 >=4-way BC, 8B-aligned! */
-        threadgroup float sX[8 * 34];
-        threadgroup float sWg[32 * WST];
-        threadgroup float sWu[32 * WST];
+        alignas(16) threadgroup float sX[8 * 34];
+        alignas(16) threadgroup float sWg[32 * WST];
+        alignas(16) threadgroup float sWu[32 * WST];
         threadgroup uint sTok[8];
         if (tid < rc) sTok[tid] = sorted_tok_ids[rstart + tid] / p.top_k;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -6178,8 +6178,8 @@ kernel void be_m_moe_dedup_dn_aff(
                          (p.K & 31u) == 0u && (p.gs & 15u) == 0u;
     if (fast_sg) {
         constexpr uint WST = 34u;
-        threadgroup float sX[8 * WST];
-        threadgroup float sW[32 * WST];
+        alignas(16) threadgroup float sX[8 * WST];
+        alignas(16) threadgroup float sW[32 * WST];
         simdgroup_float8x8 acc0(0.0f), acc1(0.0f);
         auto st4_tg = [](threadgroup float *dst, float4 v) {
             *(threadgroup float2 *)(dst + 0u) = v.xy;
@@ -7912,8 +7912,8 @@ kernel void be_m_qmm_aff_sg32_sk(
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float sX[8 * 32];   /* 1 KiB */
-    threadgroup float sW[32 * 32];  /* 4 KiB -> Total 5 KiB <= 16 KiB! */
+    alignas(16) threadgroup float sX[8 * 32];   /* 1 KiB */
+    alignas(16) threadgroup float sW[32 * 32];  /* 4 KiB -> Total 5 KiB <= 16 KiB! */
     uint n0 = tgid.x * 32u, m0 = tgid.y * 8u, ki = tgid.z;
     if (n0 >= p.N || m0 >= p.M) return;
     uint mc = min(8u, p.M - m0), gpr = p.K >> p.gsh;
@@ -8022,8 +8022,8 @@ kernel void be_m_gemm_bf16_sg32_sk(
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float sX[8 * 32];
-    threadgroup float sW[32 * 32];
+    alignas(16) threadgroup float sX[8 * 32];
+    alignas(16) threadgroup float sW[32 * 32];
     uint n0 = tgid.x * 32u, m0 = tgid.y * 8u, ki = tgid.z;
     if (n0 >= p.N || m0 >= p.M) return;
     uint mc = min(8u, p.M - m0);
@@ -8095,8 +8095,8 @@ kernel void be_m_qmm_aff_sg32_bm16(
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float sX[16 * 32];  /* 2 KiB */
-    threadgroup float sW[32 * 36];  /* 4.5 KiB (padded stride 36 -> 0 bank conflicts!) -> 6.5 KiB total */
+    alignas(16) threadgroup float sX[16 * 32];  /* 2 KiB */
+    alignas(16) threadgroup float sW[32 * 36];  /* 4.5 KiB (padded stride 36 -> 0 bank conflicts!) -> 6.5 KiB total */
     uint n0 = tgid.x * 32u, m0 = tgid.y * 16u, ki = tgid.z;
     if (n0 >= p.N || m0 >= p.M) return;
     uint mc = min(16u, p.M - m0), gpr = p.K >> p.gsh;
@@ -8215,8 +8215,8 @@ kernel void be_m_hc_bm8_down_silu_inj_bf16(
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float sX[8 * 32];
-    threadgroup float sW[32 * 32];
+    alignas(16) threadgroup float sX[8 * 32];
+    alignas(16) threadgroup float sW[32 * 32];
     uint n0 = tgid.x * 32u, m0 = tgid.y * 8u, ki = tgid.z;
     uint tot_r = p.lowrank + (p.do_inj != 0u ? p.hc_count : 0u);
     if (n0 >= tot_r || m0 >= p.M) return;
@@ -8276,8 +8276,8 @@ kernel void be_m_hc_bm8_down_silu_inj_aff8(
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float sX[8 * 32];
-    threadgroup float sW[32 * 32];
+    alignas(16) threadgroup float sX[8 * 32];
+    alignas(16) threadgroup float sW[32 * 32];
     uint n0 = tgid.x * 32u, m0 = tgid.y * 8u, ki = tgid.z;
     uint tot_r = p.lowrank + (p.do_inj != 0u ? p.hc_count : 0u);
     if (n0 >= tot_r || m0 >= p.M) return;
@@ -8363,9 +8363,9 @@ kernel void be_m_hc_bm8_up_col_bf16(
     uint d0 = tgid.x * 32u, m0 = tgid.y * 8u;
     if (d0 >= p.H || m0 >= p.M) return;
     uint m_rem = min(8u, p.M - m0);
-    threadgroup float sX[8 * 256];   /* 8.0 KiB: loaded ONCE for all hc streams! */
-    threadgroup float sW[32 * 32];   /* 4.0 KiB */
-    threadgroup float sCol[8 * 32];  /* 1.0 KiB -> Total 13.0 KiB <= 16 KiB! */
+    alignas(16) threadgroup float sX[8 * 256];   /* 8.0 KiB: loaded ONCE for all hc streams! */
+    alignas(16) threadgroup float sW[32 * 32];   /* 4.0 KiB */
+    alignas(16) threadgroup float sCol[8 * 32];  /* 1.0 KiB -> Total 13.0 KiB <= 16 KiB! */
 
     uint lr4 = p.lr >> 2u;
     for (uint r = 0u; r < m_rem; ++r) {
@@ -8446,9 +8446,9 @@ kernel void be_m_hc_bm8_up_col_aff8(
     if (d0 >= p.H || m0 >= p.M) return;
     uint m_rem = min(8u, p.M - m0);
     uint gpr = p.lr >> p.gsh;
-    threadgroup float sX[8 * 256];   /* 8.0 KiB */
-    threadgroup float sW[32 * 32];   /* 4.0 KiB */
-    threadgroup float sCol[8 * 32];  /* 1.0 KiB -> Total 13.0 KiB <= 16 KiB! */
+    alignas(16) threadgroup float sX[8 * 256];   /* 8.0 KiB */
+    alignas(16) threadgroup float sW[32 * 32];   /* 4.0 KiB */
+    alignas(16) threadgroup float sCol[8 * 32];  /* 1.0 KiB -> Total 13.0 KiB <= 16 KiB! */
 
     uint lr4 = p.lr >> 2u;
     for (uint r = 0u; r < m_rem; ++r) {
@@ -12364,8 +12364,8 @@ kernel void be_m5_sdpa_nax_bdv_d64(
     uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup half KVsh[32][72];
-    threadgroup float Ssh[2][16][32];
+    alignas(16) threadgroup half KVsh[32][72];
+    alignas(16) threadgroup float Ssh[2][16][32];
     nax_sdpa_bdv_core<64u, 72u>(q_half, k_cache, k_scale, v_cache, v_scale, gate, out, p, sinks, KVsh, Ssh, tgid, tid, lane, sg);
 }
 
@@ -12379,8 +12379,8 @@ kernel void be_m5_sdpa_nax_bdv_d128(
     uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup half KVsh[32][136];
-    threadgroup float Ssh[2][16][32];
+    alignas(16) threadgroup half KVsh[32][136];
+    alignas(16) threadgroup float Ssh[2][16][32];
     nax_sdpa_bdv_core<128u, 136u>(q_half, k_cache, k_scale, v_cache, v_scale, gate, out, p, sinks, KVsh, Ssh, tgid, tid, lane, sg);
 }
 
@@ -12397,8 +12397,8 @@ kernel void be_m5_sdpa_nax_bdv_d256(
     /* BK=16 Head-Dim-Split D=256: KVsh[16][264] (8,448 B) + Ssh[2][16][16] (2,048 B) = 10,496 B <= 16 KiB! */
     const uint q0 = tgid.x * 32u, qh = tgid.y;
     if (q0 >= p.M || qh >= p.qh) return;
-    threadgroup half KVsh[16][264];
-    threadgroup float Ssh[2][16][16];
+    alignas(16) threadgroup half KVsh[16][264];
+    alignas(16) threadgroup float Ssh[2][16][16];
 
     const uint sg_m = sg >> 1u, sg_n = sg & 1u, d_off = sg_n * 128u, sm = sg_m * 16u;
     const uint r_base = q0 + sm;
@@ -12612,9 +12612,9 @@ kernel void be_m5_flash_attn_q8_nax_d64(
 {
     const uint q0 = tgid.x * 64u, qh = tgid.y;
     if (q0 >= p.M || qh >= p.qh) return;
-    threadgroup half Qsh[64][64];
-    threadgroup half KVsh[16][64];
-    threadgroup half Psh[64][20];
+    alignas(16) threadgroup half Qsh[64][64];
+    alignas(16) threadgroup half KVsh[16][64];
+    alignas(16) threadgroup half Psh[64][20];
 
     const uint kvh = qh / (p.qh / p.kvh);
     const short2 fc = nax_frag_coord(lane);
@@ -12770,9 +12770,9 @@ kernel void be_m5_flash_attn_q8_nax_d128(
 {
     const uint q0 = tgid.x * 32u, qh = tgid.y;
     if (q0 >= p.M || qh >= p.qh) return;
-    threadgroup half Qsh[2][32][64];
-    threadgroup half KVsh[2][16][64];
-    threadgroup float Ssh[2][16][16];
+    alignas(16) threadgroup half Qsh[2][32][64];
+    alignas(16) threadgroup half KVsh[2][16][64];
+    alignas(16) threadgroup float Ssh[2][16][16];
 
     const uint kvh = qh / (p.qh / p.kvh);
     const short2 fc = nax_frag_coord(lane);
@@ -13678,9 +13678,9 @@ kernel void be_m5_flash_attn_q8_nax_d128_v2(
     /* Zero-Spill Half-Q NAX FlashAttention D=128: BQ=64 (qsub=0..1), 14.0 KiB TG SRAM <= 16 KiB, 0 BC, 0 spills! */
     const uint q0 = tgid.x * 32u, qh = tgid.y;
     if (q0 >= p.M || qh >= p.qh) return;
-    threadgroup half Qsh[2][32][64];
-    threadgroup half KVsh[2][16][64];
-    threadgroup float Ssh[2][16][16];
+    alignas(16) threadgroup half Qsh[2][32][64];
+    alignas(16) threadgroup half KVsh[2][16][64];
+    alignas(16) threadgroup float Ssh[2][16][16];
 
     const uint kvh = qh / (p.qh / p.kvh);
     const short2 fc = nax_frag_coord(lane);
@@ -13932,10 +13932,10 @@ kernel void be_m5_gdn_chunk16_nax(
     const uint hv = tgid.y;
     if (hv >= p.hv || dv_base >= p.dv) return;
 
-    threadgroup float sS[16][128];
-    threadgroup float sQ[16][36];
-    threadgroup float sK[16][36];
-    threadgroup float sT[16][36];
+    alignas(16) threadgroup float sS[16][128];
+    alignas(16) threadgroup float sQ[16][36];
+    alignas(16) threadgroup float sK[16][36];
+    alignas(16) threadgroup float sT[16][36];
     threadgroup float sGam[16], sBeta[16];
 
     const uint hk = (p.v_tiled != 0u) ? (hv % p.hk) : (hv / (p.hv / p.hk));
@@ -14145,9 +14145,9 @@ kernel void be_m5_gdn_wy32_prep_nax(
     const ulong gb_off = (ulong(hv) * n_chunks + cidx) * 32u;
     const ulong blk_base = (ulong(hv) * n_chunks + cidx) * 1024u;
 
-    threadgroup float sQ[32][32];
-    threadgroup float sK[32][32];
-    threadgroup float sM[32][32];
+    alignas(16) threadgroup float sQ[32][32];
+    alignas(16) threadgroup float sK[32][32];
+    alignas(16) threadgroup float sM[32][32];
     threadgroup float sGam[32], sBeta[32];
 
     if (sg == 0u) {
@@ -14247,9 +14247,9 @@ kernel void be_m5_gdn_wy32_recur_nax(
     const uint hk = (p.v_tiled != 0u) ? (hv % p.hk) : (hv / (p.hv / p.hk));
     const uint qd = p.hk * p.dk, conv_dim = 2u * qd + p.hv * p.dv;
 
-    threadgroup float sS[16][128];
-    threadgroup float sQK[32][32];
-    threadgroup float sMat[32][32];
+    alignas(16) threadgroup float sS[16][128];
+    alignas(16) threadgroup float sQK[32][32];
+    alignas(16) threadgroup float sMat[32][32];
 
     device float *S_hbm = ssm_st + ulong(hv) * p.dv * p.dk + ulong(dv_base) * p.dk;
     for (uint i = tid; i < 16u * 32u; i += 128u) {
@@ -17673,7 +17673,7 @@ kernel void be_m5_nax_i8_fullk_exl3_rot128(
     if (y_row >= p.M || y_col >= p.nc) return;
     uint rows = min(64u, p.M - y_row);
     uint cols = min(128u, p.nc - y_col);
-    threadgroup float s_h[16][128]; /* 8,192 B <= 8 KiB! */
+    alignas(16) threadgroup float s_h[16][128]; /* 8,192 B <= 8 KiB! */
     constexpr auto desc = matmul2d_descriptor(
         64, 128, static_cast<int>(dynamic_extent), false, true, true,
         matmul2d_descriptor::mode::multiply);
