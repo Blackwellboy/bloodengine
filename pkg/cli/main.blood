@@ -596,11 +596,13 @@ pub struct CliRunConfig {
     pub expert_ram_gb: f64,
     pub expert_ssd_dir: str,
     pub expert_lookahead: bool,
+    pub expert_lookahead_depth: u32,
     pub prefix_cache: str,
     pub prefix_cache_dir: str,
     pub prefix_cache_gb: f64,
     pub ram_cache_mb: u32,
     pub prefix_file: str,
+    pub ssd_async: bool,
     pub engram: str,
     pub engram_dir: str,
     pub engram_ram_gb: f64,
@@ -659,6 +661,15 @@ priv fn parse_bool_flag(raw: str, fallback: bool) -> bool {
     }
 }
 
+priv fn parse_lookahead_depth(raw: str, fallback: u32) -> u32 {
+    match raw {
+        "0" | "off" | "false" | "no" => 0u32,
+        "1" | "on" | "true" | "yes" => 1u32,
+        "2" => 2u32,
+        _ => fallback,
+    }
+}
+
 priv fn parse_u32_or(raw: str, fallback: u32) -> u32 {
     let v = std.num.parse_u64(raw) catch {
         std.Malformed { .. } | std.Overflow { .. } => return fallback,
@@ -694,16 +705,31 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
     let env_exp_offload = std.sys.Env.var("BE_EXPERT_OFFLOAD") ?? "auto"
     let env_exp_ram = match std.sys.Env.var("BE_EXPERT_RAM_GB") {
         .Some(v) => parse_f64_or(v, 0.0),
-        .None => 0.0,
+        .None => match std.sys.Env.var("BE_EXPERT_RAM_MB") {
+            .Some(v) => parse_f64_or(v, 0.0) / 1024.0,
+            .None => 0.0,
+        },
+    }
+    let env_exp_vram_mb = match std.sys.Env.var("BE_EXPERT_VRAM_MB") {
+        .Some(v) => parse_u32_or(v, 0u32),
+        .None => 0u32,
     }
     let env_exp_ssd = std.sys.Env.var("BE_EXPERT_SSD_DIR") ?? ""
-    let env_exp_la = match std.sys.Env.var("BE_EXPERT_LOOKAHEAD") {
+    let env_exp_la_depth = match std.sys.Env.var("BE_EXPERT_LOOKAHEAD") {
+        .Some(v) => parse_lookahead_depth(v, 1u32),
+        .None => 1u32,
+    }
+    let env_exp_la = env_exp_la_depth > 0u32
+    let env_ssd_async = match std.sys.Env.var("BE_SSD_ASYNC_FLUSH") {
         .Some(v) => parse_bool_flag(v, true),
         .None => true,
     }
     let env_eng_ram = match std.sys.Env.var("BE_ENGRAM_RAM_GB") {
         .Some(v) => parse_f64_or(v, 0.0),
-        .None => 0.0,
+        .None => match std.sys.Env.var("BE_ENGRAM_FP8_CACHE_MB") {
+            .Some(v) => parse_f64_or(v, 0.0) / 1024.0,
+            .None => 0.0,
+        },
     }
     let env_fp = std.sys.Env.var("BE_FAST_PAGES") ?? "auto"
     let env_engine_lib = first_non_empty_env([
@@ -733,11 +759,13 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
         expert_ram_gb: env_exp_ram,
         expert_ssd_dir: env_exp_ssd,
         expert_lookahead: env_exp_la,
+        expert_lookahead_depth: env_exp_la_depth,
         prefix_cache: "auto",
         prefix_cache_dir: "",
         prefix_cache_gb: 0.0,
         ram_cache_mb: 0u32,
         prefix_file: "",
+        ssd_async: env_ssd_async,
         engram: "auto",
         engram_dir: "",
         engram_ram_gb: env_eng_ram,
@@ -774,7 +802,7 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
         max_requests: 0u64,
         prefix_delta_4k: true,
         engram_dio_align: 512u32,
-        expert_vram_mb: 0u32,
+        expert_vram_mb: env_exp_vram_mb,
         verify_tree_width: 1u32,
         temperature: 0.0,
         top_p: 1.0,
@@ -892,7 +920,8 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
             "--expert-lookahead" => {
                 if !has_next { return .Err("missing value for --expert-lookahead") }
                 i += 1u64
-                cfg.expert_lookahead = parse_bool_flag(args[i], true)
+                cfg.expert_lookahead_depth = parse_lookahead_depth(args[i], 1u32)
+                cfg.expert_lookahead = cfg.expert_lookahead_depth > 0u32
             },
             "--prefix-cache" => {
                 if !has_next { return .Err("missing value for --prefix-cache") }
@@ -934,6 +963,11 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 i += 1u64
                 cfg.prefix_file = args[i].clone()
             },
+            "--ssd-async" => {
+                if !has_next { return .Err("missing value for --ssd-async") }
+                i += 1u64
+                cfg.ssd_async = parse_bool_flag(args[i], true)
+            },
             "--engram" => {
                 if !has_next { return .Err("missing value for --engram") }
                 i += 1u64
@@ -958,8 +992,8 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
                 i += 1u64
                 if args[i] != "auto" { cfg.engram_ram_gb = parse_f64_or(args[i], 0.0) }
             },
-            "--engram-ram-mb" => {
-                if !has_next { return .Err("missing value for --engram-ram-mb") }
+            "--engram-ram-mb" | "--engram-cache-mb" => {
+                if !has_next { return .Err("missing value for ${a}") }
                 i += 1u64
                 if args[i] != "auto" { cfg.engram_ram_gb = parse_f64_or(args[i], 0.0) / 1024.0 }
             },
@@ -1217,9 +1251,13 @@ pub fn parse_run_config(args: Vec<str>, is_serve: bool) -> Result<CliRunConfig, 
     .Ok(cfg)
 }
 
+// Extension flag bits in `BeRuntimeConfigV2.flags` (bits 7..8; additive, backward-compatible).
+const CLI_CFG_FLAG_SSD_SYNC_FLUSH: u32 = 128u32
+const CLI_CFG_FLAG_EXPERT_LOOKAHEAD_L2: u32 = 256u32
+
 /// Format resolved cross-backend CLI settings for logging or diagnostics.
 pub fn format_run_config_summary(cfg: CliRunConfig) -> str {
-    "model=${cfg.model} kv=${cfg.kv_cache} wt=${cfg.weights} vision=${cfg.vision} expert=${cfg.expert_offload}(pct=${cfg.expert_offload_pct},la=${cfg.expert_lookahead}) pfx=${cfg.prefix_cache}(ram=${cfg.ram_cache_mb}MB) engram=${cfg.engram} ple=${cfg.ple} spec=${cfg.spec}(k=${cfg.draft_k}) batch=${cfg.max_batch} tp=${cfg.tp} dcp=${cfg.dcp} dio=${cfg.direct_io} aot=${cfg.metal_aot} no_nax=${cfg.emulate_no_nax} graph=${cfg.cuda_graph}"
+    "model=${cfg.model} kv=${cfg.kv_cache} wt=${cfg.weights} vision=${cfg.vision} expert=${cfg.expert_offload}(pct=${cfg.expert_offload_pct},la=${cfg.expert_lookahead},la_depth=${cfg.expert_lookahead_depth}) pfx=${cfg.prefix_cache}(ram=${cfg.ram_cache_mb}MB,ssd_async=${cfg.ssd_async}) engram=${cfg.engram} ple=${cfg.ple} spec=${cfg.spec}(k=${cfg.draft_k}) batch=${cfg.max_batch} tp=${cfg.tp} dcp=${cfg.dcp} dio=${cfg.direct_io} aot=${cfg.metal_aot} no_nax=${cfg.emulate_no_nax} graph=${cfg.cuda_graph}"
 }
 
 /// Map standardized `CliRunConfig` fields into the exact 128 B C ABI v2 `BeRuntimeConfigV2` struct.
@@ -1228,14 +1266,14 @@ pub fn build_metal_runtime_config(cfg: CliRunConfig) -> bloodengine.metal.BeRunt
         "int8" | "q8" | "q8_0" => bloodengine.metal.BE_KV_MODE_INT8,
         "fp8" => bloodengine.metal.BE_KV_MODE_FP8,
         "bf16" => bloodengine.metal.BE_KV_MODE_BF16,
-        "tq4" => bloodengine.metal.BE_KV_MODE_TQ4,
+        "tq4" | "int4" | "q4" => bloodengine.metal.BE_KV_MODE_TQ4,
         "fp4" => bloodengine.metal.BE_KV_MODE_FP4,
         _ => bloodengine.metal.BE_KV_MODE_AUTO,
     }
     let exp_mode: u32 = match cfg.expert_offload {
         "off" => bloodengine.metal.BE_EXPERT_OFFLOAD_OFF,
         "ram" => bloodengine.metal.BE_EXPERT_OFFLOAD_RAM,
-        "ssd" => bloodengine.metal.BE_EXPERT_OFFLOAD_SSD,
+        "ssd" | "nvme" | "strata_ssd" => bloodengine.metal.BE_EXPERT_OFFLOAD_SSD,
         _ => bloodengine.metal.BE_EXPERT_OFFLOAD_AUTO,
     }
     let pure_ssd = cfg.prefix_cache == "pure-ssd"
@@ -1247,7 +1285,7 @@ pub fn build_metal_runtime_config(cfg: CliRunConfig) -> bloodengine.metal.BeRunt
     }
     let eng_mode: u32 = match cfg.engram {
         "off" => bloodengine.metal.BE_ENGRAM_MODE_OFF,
-        "ssd" => bloodengine.metal.BE_ENGRAM_MODE_SSD,
+        "ssd" | "fp8" => bloodengine.metal.BE_ENGRAM_MODE_SSD,
         "vram" => bloodengine.metal.BE_ENGRAM_MODE_VRAM,
         _ => bloodengine.metal.BE_ENGRAM_MODE_AUTO,
     }
@@ -1275,6 +1313,10 @@ pub fn build_metal_runtime_config(cfg: CliRunConfig) -> bloodengine.metal.BeRunt
     if cfg.vision == "on" { flags = flags | bloodengine.metal.BE_CFG_FLAG_VISION_ON }
     if cfg.spec_parity { flags = flags | bloodengine.metal.BE_CFG_FLAG_SPEC_PARITY }
     if pure_ssd { flags = flags | bloodengine.metal.BE_CFG_FLAG_PURE_SSD_ZERO_RAM }
+    if !cfg.ssd_async { flags = flags | CLI_CFG_FLAG_SSD_SYNC_FLUSH }
+    if cfg.expert_lookahead && cfg.expert_lookahead_depth >= 2u32 {
+        flags = flags | CLI_CFG_FLAG_EXPERT_LOOKAHEAD_L2
+    }
 
     let ssd_mb: u32 = if cfg.prefix_cache == "off" {
         0u32
@@ -1436,12 +1478,16 @@ pub fn build_spark_opts_v2_from_cli(cfg: CliRunConfig) -> bloodengine.cuda.spark
     opts.engram_dio_align = cfg.engram_dio_align
     opts.expert_offload_mode = match cfg.expert_offload {
         "off" | "vram" => 1u32,
-        "ssd" | "strata_ssd" => 2u32,
+        "ssd" | "nvme" | "strata_ssd" => 2u32,
         _ => 0u32,
     }
     opts.expert_vram_mb = cfg.expert_vram_mb
     opts.expert_ram_mb = if cfg.expert_ram_gb > 0.0 { (cfg.expert_ram_gb * 1024.0).to_u32() } else { 0u32 }
-    opts.expert_lookahead = if cfg.expert_lookahead { 1u32 } else { 0u32 }
+    opts.expert_lookahead = if cfg.expert_lookahead {
+        if cfg.expert_lookahead_depth >= 2u32 { 2u32 } else { 1u32 }
+    } else {
+        0u32
+    }
     opts.spec_mode = match cfg.spec {
         "off" | "0" | "none" => 0u32,
         "dflash2" => 2u32,
@@ -1456,7 +1502,7 @@ pub fn build_spark_opts_v2_from_cli(cfg: CliRunConfig) -> bloodengine.cuda.spark
     opts.kv_mode = match cfg.kv_cache {
         "bf16" => 1u32,
         "int8" | "q8" => 2u32,
-        "q4" | "tq4" | "fp4" => 3u32,
+        "q4" | "int4" | "tq4" | "fp4" => 3u32,
         _ => 0u32,
     }
     opts.weight_mode = if cfg.weights == "bf12" { 1u32 } else { 0u32 }
@@ -1510,7 +1556,7 @@ priv fn run_native_generate(args: Vec<str>) -> u8 needs {
         .Ok(c) => c,
         .Err(e) => {
             write_line("Error: ${e}")?
-            write_line("usage: bloodengine run --model <path> [--ids <csv>] [--gen <N>] [--kv-cache auto|int8|fp8|bf16|tq4|fp4] [--spec auto|off|dflash2|mtp] [--ple auto|vram|ssd] [--expert-offload auto|off|ram|ssd] [--prefix-cache-dir <dir>]")?
+            write_line("usage: bloodengine run --model <path> [--ids <csv>] [--gen <N>] [--kv-cache auto|int8|fp8|bf16|int4|tq4|fp4] [--spec auto|off|dflash2|mtp] [--ple auto|vram|ssd] [--expert-offload auto|off|ram|ssd|nvme] [--prefix-cache-dir <dir>]")?
             return 2u8
         },
     }
@@ -2523,6 +2569,7 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
         "int8" | "q8" | "q8_0" => "Q8_0",
         "fp8" => "FP8_E4M3",
         "bf16" => "BF16",
+        "int4" | "q4" => "INT4",
         "tq4" => "TQ4",
         "fp4" => "FP4",
         _ => if prefer_cuda_kv { "FP8_E4M3" } else { "Q8_0" },
@@ -2700,23 +2747,25 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("Standardized Runtime Flags (Shared Across Metal, CUDA Spark, and CUDA Blackwell):")?
     write_line("  --model <path>                  Model directory or .gguf file")?
     write_line("  --max-context <N> (--max-seq)   Maximum KV context window (default auto)")?
-    write_line("  --kv-cache <mode> (--kv)        auto|int8|fp8|bf16|tq4|fp4 (Metal auto=int8, CUDA auto=fp8)")?
+    write_line("  --kv-cache <mode> (--kv)        auto|int8|fp8|bf16|int4|tq4|fp4 (Metal auto=int8, CUDA auto=fp8)")?
     write_line("  --weights <mode> (--bf12)       auto|native|bf12|mxfp8|nvfp4")?
     write_line("  --vision <auto|on|off>          Multimodal vision tower control")?
     write_line("  --prefill-chunk <auto|N>        SLC/L2-tiled prefill chunk size")?
-    write_line("  --expert-offload <mode>         auto|off|ram|ssd (advisory, BE_EXPERT_OFFLOAD)")?
+    write_line("  --expert-offload <mode>         auto|off|ram|ssd|nvme (advisory, BE_EXPERT_OFFLOAD)")?
     write_line("  --expert-offload-pct <0..100>   Target percentage of cold experts offloaded")?
-    write_line("  --expert-ram-gb <G>             Host RAM budget for expert cache (BE_EXPERT_RAM_GB)")?
+    write_line("  --expert-vram-mb <N>            Advisory GPU hot-set MiB for Strata MoE (BE_EXPERT_VRAM_MB)")?
+    write_line("  --expert-ram-gb <G>             Host RAM budget for expert cache (--expert-ram-mb, BE_EXPERT_RAM_GB)")?
     write_line("  --expert-ssd-dir <dir>          Direct-I/O NVMe directory for cold experts")?
-    write_line("  --expert-lookahead <on|off>     Enable LookaheadRouter layer-ahead prefetch")?
+    write_line("  --expert-lookahead <mode>       on|off|1|2|true|false (2 = MFlashKV L+2 dual-stage lookahead)")?
     write_line("  --prefix-cache <mode>           auto|ram|ssd|pure-ssd|off")?
     write_line("  --prefix-cache-dir <dir>        (--ssd-cache-dir) Bounded O(1) oldest-evicting SSD cache")?
     write_line("  --prefix-cache-gb <G>           (--ssd-cache-mb) Disk quota for SSD prefix cache")?
+    write_line("  --ssd-async <on|off>            Async background SSD prefix flush (default on, BE_SSD_ASYNC_FLUSH)")?
     write_line("  --ram-cache <mb>                Host RAM prefix cache tier budget in MiB")?
     write_line("  --prefix-file <path>            (--ssd-prefix) Single-session prefix checkpoint file")?
-    write_line("  --engram <mode>                 auto|vram|ram|ssd|off (--engram-vram / --engram-ssd)")?
+    write_line("  --engram <mode>                 auto|vram|ram|ssd|fp8|off (--engram-vram / --engram-ssd)")?
     write_line("  --engram-dir <dir>              Directory containing Engram SSD shards")?
-    write_line("  --engram-ram-gb <G>             Chunked LRU RAM cache budget (BE_ENGRAM_RAM_GB)")?
+    write_line("  --engram-cache-mb <N>           (--engram-ram-mb / --engram-ram-gb) FP8 LRU cache MiB (BE_ENGRAM_FP8_CACHE_MB)")?
     write_line("  --ple <auto|vram|ssd>           Per-Layer Embeddings placement (--ple-vram)")?
     write_line("  --spec <mode>                   auto|off|on|dflash2|dfly2|dspark|mtp|ngram|sam")?
     write_line("  --draft-dir <dir>               Explicit drafter directory")?
@@ -2728,7 +2777,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_line("  --cuda-graph <on|off> (--graph) CUDA Graph capture & replay")?
     write_line("  --metal-aot <on|off>            Apple Silicon Metal AOT metallib cache (default on)")?
     write_line("  --emulate-no-nax                Force Metal 3 simdgroup_half8x8 path on M5 hardware")?
-    write_line("  --engine-lib <path>             Explicit native engine lib (alias --metal-dylib; env BLOODENGINE_ENGINE_LIB)")?
+    write_line("  --engine-lib <path>             Explicit native engine lib (--metal-dylib / --spark-so; env BLOODENGINE_ENGINE_LIB)")?
     write_line("  --backend <mode>                auto|metal|spark|cuda|blackwell")?
     write_line("  --diffusion-bin <path>          Optional native image diffusion binary (BE_DIFFUSION_BIN)")?
     write_line("  --audio-bin <path>              Optional native audio transcription binary (BE_AUDIO_BIN)")?

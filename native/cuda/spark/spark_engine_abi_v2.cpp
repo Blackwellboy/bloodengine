@@ -55,6 +55,9 @@ constexpr uint32_t kSparkMaxSpecBurst = 16u;
 constexpr uint32_t kSparkKnownStepFlags =
     BE_STEP_FLAG_OVERLAP_RING | BE_STEP_FLAG_ENABLE_NAX |
     BE_STEP_FLAG_CAPTURE_GRAPH | BE_STEP_FLAG_RETURN_LOGPROBS;
+/* Additive `be_runtime_config_v2_t.flags` bits (backward-compatible with callers setting bits 0..6). */
+constexpr uint32_t kSparkCfgFlagSsdSyncFlush      = (1u << 7);
+constexpr uint32_t kSparkCfgFlagExpertLookaheadL2 = (1u << 8);
 
 struct RingFlightSlot {
     bool in_flight = false;
@@ -468,8 +471,71 @@ int32_t be_engine_v2_create_configured(
         opts.kv_mode = static_cast<uint32_t>(BE_KV_BF16);
     } else if (cfg->kv_mode == BE_KV_MODE_TQ4 || cfg->kv_mode == BE_KV_MODE_FP4) {
         opts.kv_mode = static_cast<uint32_t>(BE_KV_TQ4);
+        /* Activate Wave 15A WHT-H128 MSE INT4 MLA KV on GLM-5.4 & DeepSeek-V4.1 unless explicitly overridden. */
+        if (!std::getenv("BE_MLA_KV_INT4")) {
+            setenv("BE_MLA_KV_INT4", "1", 0);
+        }
     } else {
         opts.kv_mode = static_cast<uint32_t>(BE_KV_FP8_DEFAULT);
+    }
+
+    /* Propagate clean env defaults from BeRuntimeConfigV2 without clobbering explicit user overrides. */
+    if (cfg->expert_offload_mode == BE_EXPERT_OFFLOAD_OFF) {
+        setenv("BE_EXPERT_OFFLOAD", "off", 0);
+    } else if (cfg->expert_offload_mode == BE_EXPERT_OFFLOAD_RAM) {
+        setenv("BE_EXPERT_OFFLOAD", "ram", 0);
+    } else if (cfg->expert_offload_mode == BE_EXPERT_OFFLOAD_SSD) {
+        setenv("BE_EXPERT_OFFLOAD", "ssd", 0);
+    }
+    if (!st->expert_ssd_dir.empty()) {
+        setenv("BE_EXPERT_SSD_DIR", st->expert_ssd_dir.c_str(), 0);
+    }
+    if ((cfg->flags & kSparkCfgFlagExpertLookaheadL2) != 0u) {
+        setenv("BE_EXPERT_LOOKAHEAD", "2", 0);
+    } else if (cfg->expert_offload_mode != BE_EXPERT_OFFLOAD_AUTO) {
+        setenv("BE_EXPERT_LOOKAHEAD", ((cfg->flags & BE_CFG_FLAG_EXPERT_LOOKAHEAD) != 0u) ? "1" : "0", 0);
+    }
+    if ((cfg->flags & kSparkCfgFlagSsdSyncFlush) != 0u) {
+        setenv("BE_SSD_ASYNC_FLUSH", "0", 0);
+    }
+
+    if (cfg->engram_mode == BE_ENGRAM_MODE_OFF) {
+        setenv("BE_ENGRAM_MODE", "off", 0);
+    } else if (cfg->engram_mode == BE_ENGRAM_MODE_VRAM) {
+        setenv("BE_ENGRAM_MODE", "vram", 0);
+    } else if (cfg->engram_mode == BE_ENGRAM_MODE_SSD) {
+        setenv("BE_ENGRAM_MODE", "ssd", 0);
+        if (!std::getenv("BE_ENGRAM_FP8_CACHE_MB")) {
+            const char *ram_gb_env = std::getenv("BE_ENGRAM_RAM_GB");
+            if (ram_gb_env && ram_gb_env[0] != '\0') {
+                const double gb = std::atof(ram_gb_env);
+                if (gb >= 0.0) {
+                    char mb_buf[32];
+                    std::snprintf(mb_buf, sizeof(mb_buf), "%u", static_cast<unsigned>(gb * 1024.0));
+                    setenv("BE_ENGRAM_FP8_CACHE_MB", mb_buf, 0);
+                }
+            } else {
+                setenv("BE_ENGRAM_FP8_CACHE_MB", "2048", 0);
+            }
+        }
+    } else if (!std::getenv("BE_ENGRAM_FP8_CACHE_MB")) {
+        const char *ram_gb_env = std::getenv("BE_ENGRAM_RAM_GB");
+        if (ram_gb_env && ram_gb_env[0] != '\0') {
+            const double gb = std::atof(ram_gb_env);
+            if (gb >= 0.0) {
+                char mb_buf[32];
+                std::snprintf(mb_buf, sizeof(mb_buf), "%u", static_cast<unsigned>(gb * 1024.0));
+                setenv("BE_ENGRAM_FP8_CACHE_MB", mb_buf, 0);
+            }
+        } else if (!st->engram_dir.empty()) {
+            setenv("BE_ENGRAM_FP8_CACHE_MB", "2048", 0);
+        }
+    }
+
+    if (cfg->ple_mode == BE_PLE_MODE_VRAM) {
+        setenv("BE_PLE_MODE", "vram", 0);
+    } else if (cfg->ple_mode == BE_PLE_MODE_SSD) {
+        setenv("BE_PLE_MODE", "ssd", 0);
     }
 
     opts.weight_mode = static_cast<uint32_t>(BE_WEIGHT_NATIVE);
