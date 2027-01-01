@@ -2846,18 +2846,20 @@ struct Hy41Runtime {
         bloodengine::spark::hy41::Hy41DenseWeight& out,
         cudaStream_t stream,
         bool allow_bias = false,
-        float** saved_biases = nullptr)
+        float** saved_biases = nullptr,
+        bool keep_aff8 = false)
     {
         namespace hy = bloodengine::spark::hy41;
         if (dense_kind == hy::HY41_DENSE_NONE || num_parts == 0u || num_parts > 5u) return false;
         const uint32_t K = mats[0]->K;
         if (K == 0u || (K & 31u) != 0u) return false;
-        bool any_aff8 = false;
+        bool any_aff8 = false, all_aff8 = true;
         for (uint32_t i = 0u; i < num_parts; ++i) {
             if (!mats[i] || mats[i]->K != K || !dense_part_eligible(*mats[i], dense_kind, allow_bias)) {
                 return false;
             }
             if (mats[i]->kind == MAT_JANG_AFFINE) any_aff8 = true;
+            else                                  all_aff8 = false;
         }
         bool ok = false;
         if (any_aff8) {
@@ -2888,6 +2890,7 @@ struct Hy41Runtime {
         }
         if (!ok) return false;
         cudaStreamSynchronize(stream);
+        if (keep_aff8 && all_aff8) return true; /* the 8-bit parts stay for short rows, see free_short_row_aff8 */
         for (uint32_t i = 0u; i < num_parts; ++i) {
             if (saved_biases && mats[i]->d_bias) {
                 saved_biases[i] = mats[i]->d_bias;
@@ -2896,6 +2899,16 @@ struct Hy41Runtime {
             mats[i]->free_gpu();
         }
         return true;
+    }
+
+    /* Writing (up to 16 rows) is faster on the 8-bit qkvl and o_proj, reading on their MXFP8 form, so one Spark keeps
+     * both where memory allows. This drops the 8-bit ones again. */
+    void free_short_row_aff8() {
+        auto drop = [&](BeMatrix& m) { hy41_detach_pool_mat(m); m.free_gpu(); };
+        for (auto& L : layers) {
+            if (L.qkvl_dw.valid()) { drop(L.q_a_proj); drop(L.kv_a_proj); drop(L.linear_gate); }
+            if (L.o_proj_dw.valid()) drop(L.o_proj);
+        }
     }
 
     bool run_dense_dw(
@@ -3508,12 +3521,14 @@ struct Hy41Runtime {
             }
             /* Pack BF16 MLA projections into fused `Hy41DenseWeight` & free BF16 originals immediately! */
             {
+                const char* short_env = std::getenv("BE_HY41_SHORT_ROW_AFF8");
+                const bool keep_short_row_aff8 = tp_ws == 1u && !(short_env && short_env[0] == '0');
                 BeMatrix* qkvl_parts[3] = {&L.q_a_proj, &L.kv_a_proj, &L.linear_gate};
-                pack_dense_from_bf16(qkvl_parts, 3u, L.qkvl_dw, e->stream);
+                pack_dense_from_bf16(qkvl_parts, 3u, L.qkvl_dw, e->stream, false, nullptr, keep_short_row_aff8);
                 BeMatrix* qb_p[1] = {&L.q_b_proj};
                 pack_dense_from_bf16(qb_p, 1u, L.q_b_dw, e->stream);
                 BeMatrix* op_p[1] = {&L.o_proj};
-                pack_dense_from_bf16(op_p, 1u, L.o_proj_dw, e->stream);
+                pack_dense_from_bf16(op_p, 1u, L.o_proj_dw, e->stream, false, nullptr, keep_short_row_aff8);
             }
             (void)load_vec_f32(ts, ap + ".learnable_sink_param", &L.d_sinks, nullptr, &tot_bytes,
                                L.h_start, L.h_loc);
@@ -4012,6 +4027,7 @@ struct Hy41Runtime {
                 }
             }
             use_bf16_act = ok_bf16;
+            if (use_bf16_act || parse_meminfo_avail_gib() < 10.0) free_short_row_aff8();
             if (use_bf16_act) {
                 snprintf(e->info.quant_summary, sizeof(e->info.quant_summary), "Hy4.1 NVFP4 + MXFP8-BF16Act (Wave10E)");
                 if (tp_rank == 0u) {
@@ -7583,7 +7599,10 @@ struct Hy41Runtime {
                 : nullptr;
             bool ix_tok_fused = false;
 
-            const bool use_fused_qkvl = L.qkvl_dw.valid();
+            const bool qkva_fused = (M <= 16u) && e->d_xq8 && (D <= e->xq8_max_k) &&
+                aff_ok_468(L.q_a_proj) && aff_ok_468(L.kv_a_proj) && aff_ok_468(L.linear_gate) &&
+                L.kv_a_proj.gs == L.q_a_proj.gs && L.linear_gate.gs == L.q_a_proj.gs;
+            const bool use_fused_qkvl = L.qkvl_dw.valid() && !qkva_fused;
             const uint32_t qkvl_n     = use_fused_qkvl ? L.qkvl_dw.N : (L.h_loc * hy::kVHeadDim);
             const float*   gate_ptr   = use_fused_qkvl ? (d_attn_buf1 + 1600u) : d_attn_gate;
             const uint32_t gate_str   = use_fused_qkvl ? qkvl_n : (L.h_loc * hy::kVHeadDim);
@@ -7607,9 +7626,6 @@ struct Hy41Runtime {
                     kv_already_cached = true;
                 }
             } else {
-                const bool qkva_fused = (M <= 16u) && e->d_xq8 && (D <= e->xq8_max_k) &&
-                    aff_ok_468(L.q_a_proj) && aff_ok_468(L.kv_a_proj) && aff_ok_468(L.linear_gate) &&
-                    L.kv_a_proj.gs == L.q_a_proj.gs && L.linear_gate.gs == L.q_a_proj.gs;
                 if (qkva_fused) {
                     ix_tok_fused = do_ix_tok && aff_ok_468(L.ix_tok_k_proj) && (L.ix_tok_k_proj.gs == L.q_a_proj.gs);
                     bloodengine::spark::dp4a::launch_dp4a_quant_f32_to_q8_g64(
@@ -7983,7 +7999,7 @@ struct Hy41Runtime {
             }
 
             /* `o_proj` -> TP AllReduce -> `post_proj_norm` */
-            if (L.o_proj_dw.valid()) run_dense_dw(e, L.o_proj_dw, d_attn_out, d_branch, M);
+            if (L.o_proj_dw.valid() && (M > 16u || !aff_ok_468(L.o_proj))) run_dense_dw(e, L.o_proj_dw, d_attn_out, d_branch, M);
             else                     hy41_run_linear(e, L.o_proj, d_attn_out, d_branch, M, true);
             if (!hy41_allreduce_f32(e, d_branch, static_cast<size_t>(M) * D, "hy41_o_ar")) return false;
             if (L.d_post_proj_norm) {
