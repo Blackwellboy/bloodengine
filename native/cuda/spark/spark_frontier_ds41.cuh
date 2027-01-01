@@ -41,6 +41,7 @@
 #include "spark_int4_mla_kv.cuh"
 #include "spark_weight_pool.cuh"
 #include "spark_edit_copy.cuh"
+#include "spark_copy_draft.h"
 
 #include <array>
 #include <atomic>
@@ -4287,6 +4288,7 @@ struct Ds41Runtime {
     /* Native 3-Layer DSpark SpecDec Drafter & <0.1ms Zero-Replay Target Rollback State */
     static constexpr uint32_t kDsparkCommitCap = 8u;
     static constexpr uint32_t kDsparkMaxBlk    = 8u;
+    static constexpr uint32_t kVerifyMaxRows   = 16u; /* widest check: a copy draft plus the newest token */
     bool     dspark_loaded     = false;
     bool     dsp_use_graphs    = true;
     bool     dsp_has_markov    = false;
@@ -4348,10 +4350,14 @@ struct Ds41Runtime {
     std::map<DsparkGraphKey, cudaGraphExec_t> dsp_graphs{};
 
     /* Zero-Replay Target Rollback Buffers (< 0.1 ms restore across 40 SWA rings + 3 ratio=2 carries!) */
-    __nv_bfloat16* d_swa_snap         = nullptr; /* [40, 8, 512] BF16 (320 KiB) */
-    __nv_bfloat16* d_verify_ckv_save[3]{nullptr, nullptr, nullptr};   /* [8, 512] BF16 each */
-    __nv_bfloat16* d_verify_cgate_save[3]{nullptr, nullptr, nullptr}; /* [8, 512] BF16 each */
+    __nv_bfloat16* d_swa_snap         = nullptr; /* [40, 16, 512] BF16 (640 KiB) */
+    __nv_bfloat16* d_verify_ckv_save[3]{nullptr, nullptr, nullptr};   /* [16, 512] BF16 each */
+    __nv_bfloat16* d_verify_cgate_save[3]{nullptr, nullptr, nullptr}; /* [16, 512] BF16 each */
     int32_t        verify_saved_prev3[3]{0, 0, 0};
+
+    /* Copy drafts from the chat itself (BE_DS41_COPY_ROWS=8..16 rows a check, unset or 0 = off) */
+    uint32_t  copy_rows = 0u;
+    CopyDraft copy_draft;
 
     /* Rule-0 Adaptive SpecDec State (owns draft depth when opts.draft_k == 0; NEVER hard-capped!) */
     float    dsp_q_ema[8]{ 1.0f, 0.78f, 0.68f, 0.58f, 0.48f, 0.38f, 0.28f, 0.22f };
@@ -6653,7 +6659,7 @@ struct Ds41Runtime {
                 emit_ctrl_proj(e, kp.comp_wgate, kp.d_comp_wgate_sc_swz,
                                d_x_norm_bf16, d_x_fp8, d_x_sc_eff,
                                d_cgate_bf16, nullptr, false, M, true);
-                if (dspark_loaded && M <= kDsparkMaxBlk && L.kv_src < 3 &&
+                if (dspark_loaded && M <= ((copy_rows > 0u) ? kVerifyMaxRows : kDsparkMaxBlk) && L.kv_src < 3 &&
                     d_verify_ckv_save[L.kv_src] != nullptr && d_verify_cgate_save[L.kv_src] != nullptr) {
                     bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(M), dim3(64), 0, k_ds41_save_verify_ckv_cgate, 
                         d_ckv_bf16, d_cgate_bf16,
@@ -10852,7 +10858,7 @@ struct Ds41Runtime {
             alloc_d(&d_dsp_mk_part_id,  static_cast<size_t>(kDsparkMkParts) * sizeof(int32_t), false) &&
             alloc_d(&d_dsp_meta,        sizeof(Ds41DsparkMeta), false) &&
             alloc_d(&d_dsp_step_meta,   sizeof(Ds41GraphStepMeta), false) &&
-            alloc_d(&d_swa_snap,        static_cast<size_t>(num_layers) * kDsparkMaxBlk * head_dim * sizeof(__nv_bfloat16), true) &&
+            alloc_d(&d_swa_snap,        static_cast<size_t>(num_layers) * kVerifyMaxRows * head_dim * sizeof(__nv_bfloat16), true) &&
             alloc_h(&h_dsp_meta_pin,      sizeof(Ds41DsparkMeta)) &&
             alloc_h(&h_dsp_step_meta_pin, sizeof(Ds41GraphStepMeta)) &&
             alloc_h(&h_dsp_ids_pin,       static_cast<size_t>(kDsparkMaxBlk) * sizeof(int32_t)) &&
@@ -10860,7 +10866,7 @@ struct Ds41Runtime {
             alloc_h(&h_dsp_out_confs_pin, static_cast<size_t>(kDsparkMaxBlk) * sizeof(float));
 
         for (int s = 0; ok_buf && s < 3; ++s) {
-            const size_t sb = static_cast<size_t>(kDsparkMaxBlk) * head_dim * sizeof(__nv_bfloat16);
+            const size_t sb = static_cast<size_t>(kVerifyMaxRows) * head_dim * sizeof(__nv_bfloat16);
             ok_buf = alloc_d(&d_verify_ckv_save[s], sb, true) && alloc_d(&d_verify_cgate_save[s], sb, true);
         }
         if (!ok_buf) {
@@ -10872,6 +10878,10 @@ struct Ds41Runtime {
         dsp_use_graphs = (!dg_env || std::atoi(dg_env) != 0);
         const char* cf_env = std::getenv("BE_DS41_DSPARK_CONF");
         dsp_conf_explicit  = (cf_env != nullptr);
+        const char* cp_env = std::getenv("BE_DS41_COPY_ROWS");
+        const int   cp     = cp_env ? std::atoi(cp_env) : 0;
+        copy_rows = (cp <= 0) ? 0u : std::min<uint32_t>(std::max<uint32_t>(static_cast<uint32_t>(cp), 8u), kVerifyMaxRows);
+        copy_draft.reset();
         dsp_conf_thresh    = cf_env ? static_cast<float>(std::atof(cf_env)) : 0.30f;
 
         tot_bytes += dsp_bytes;
@@ -11677,13 +11687,13 @@ struct Ds41Runtime {
     /* Save 40-layer SWA-128 slots [pos .. pos+W-1] & Engram 3-token history before verify (< 2 us!). */
     void save_verify_snapshot(be_engine* e, uint32_t pos, uint32_t W) {
         using namespace bloodengine::spark::ds41;
-        if (!e || !d_swa_snap || W == 0u || W > kDsparkMaxBlk) return;
+        if (!e || !d_swa_snap || W == 0u || W > kVerifyMaxRows) return;
         Ds41SwaRingPtrs ptrs{};
         const uint32_t nl = std::min<uint32_t>(num_layers, static_cast<uint32_t>(kNumLayers));
         for (uint32_t li = 0u; li < nl; ++li) ptrs.ring[li] = layers[li].d_swa_ring;
         bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(nl, W), dim3(64), 0, k_ds41_swa_ring_snapshot_batch, 
             ptrs, d_swa_snap, static_cast<int>(nl), static_cast<int>(pos), 0, static_cast<int>(W),
-            static_cast<int>(kDsparkMaxBlk), /*restore=*/0);
+            static_cast<int>(kVerifyMaxRows), /*restore=*/0);
         e->cur_launches++;
         verify_saved_prev3[0] = engram_hist_prev3[0];
         verify_saved_prev3[1] = engram_hist_prev3[1];
@@ -11709,7 +11719,7 @@ struct Ds41Runtime {
             bloodengine::spark::ds41_rt::ds41_rt_pdl(e->stream, dim3(nl, n_rej), dim3(64), 0, k_ds41_swa_ring_snapshot_batch, 
                 ptrs, d_swa_snap, static_cast<int>(nl), static_cast<int>(pos),
                 static_cast<int>(n_acc), static_cast<int>(n_rej),
-                static_cast<int>(kDsparkMaxBlk), /*restore=*/1);
+                static_cast<int>(kVerifyMaxRows), /*restore=*/1);
             e->cur_launches++;
         }
 
@@ -11771,9 +11781,9 @@ struct Ds41Runtime {
 
         const uint32_t kd = static_cast<uint32_t>(draft.size());
         const uint32_t W  = kd + 1u;
-        if (W > kDsparkMaxBlk) return false;
+        if (W > kVerifyMaxRows) return false;
 
-        int32_t verify_in[kDsparkMaxBlk]{};
+        int32_t verify_in[kVerifyMaxRows]{};
         verify_in[0] = anchor_tok;
         for (uint32_t j = 0u; j < kd; ++j) verify_in[j + 1u] = draft[j];
 
@@ -11799,7 +11809,7 @@ struct Ds41Runtime {
         e->prof_mark(be_engine::PB_LM_HEAD);
         run_lm_head_argmax(e, head_in, W);
 
-        int32_t preds[kDsparkMaxBlk]{};
+        int32_t preds[kVerifyMaxRows]{};
         cudaMemcpyAsync(preds, e->d_argmax, static_cast<size_t>(W) * sizeof(int32_t),
                         cudaMemcpyDeviceToHost, e->stream);
         cudaStreamSynchronize(e->stream);
@@ -11920,7 +11930,8 @@ struct Ds41Runtime {
     /* Complete single-call SpecDec step for spark_engine.cu (15-line hook, 0-ULP greedy AR parity!). */
     bool dspark_step(
         be_engine* e, int32_t anchor_tok, uint32_t pos, uint32_t max_emit, int32_t eos_token_id,
-        int32_t* out_emitted, uint32_t& out_n_emit, uint32_t& out_drafted, uint32_t& out_accepted, int32_t& out_bonus)
+        int32_t* out_emitted, uint32_t& out_n_emit, uint32_t& out_drafted, uint32_t& out_accepted, int32_t& out_bonus,
+        const std::vector<int32_t>* history = nullptr)
     {
         out_n_emit   = 0u;
         out_drafted  = 0u;
@@ -11929,6 +11940,27 @@ struct Ds41Runtime {
         if (!e || !dspark_loaded || max_emit == 0u) return false;
 
         const uint32_t k_avail = (max_emit > 1u) ? (max_emit - 1u) : 0u;
+
+        /* Text the chat already holds is checked as it stands, without running the drafter. The choice
+         * depends on tokens alone, so all ranks agree. `history` must end with the anchor token. */
+        if (copy_rows > 0u && history != nullptr && history->size() == static_cast<size_t>(pos) + 1u &&
+            history->back() == anchor_tok) {
+            std::vector<int32_t> copied;
+            if (copy_draft.propose(*history, copy_rows, k_avail, copied)) {
+                /* The drafter reads its window of the last rows here; without it that window starts empty. */
+                dspark_sync_win_from_taps(e, pos);
+                e->prof_mark(be_engine::PB_VERIFY);
+                const bool ok = dspark_verify_and_commit(
+                    e, anchor_tok, pos, copied, eos_token_id,
+                    out_emitted, max_emit, out_n_emit, out_accepted, out_bonus);
+                e->prof_mark(be_engine::PB_NONE);
+                if (!ok) return false;
+                out_drafted = static_cast<uint32_t>(copied.size());
+                copy_draft.observe(out_accepted);
+                return true;
+            }
+        }
+
         const uint32_t K       = dspark_choose_k(e, k_avail);
 
         std::vector<int32_t> draft;

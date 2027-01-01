@@ -1,0 +1,158 @@
+/*
+ * Copy drafts: guess the next tokens by following text that is already in the chat.
+ *
+ * Rewriting a file repeats long stretches of the prompt. The neural drafter guesses a few tokens at
+ * a time. This reads them straight from the prompt and uses no GPU time. Every token is still checked
+ * by the model, so a wrong copy is thrown away and only costs time.
+ *
+ * Host only, no CUDA. Choices depend on token history and earlier results alone, never on timings,
+ * so every rank of a split model picks the same draft.
+ */
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+namespace bloodengine::spark {
+
+class CopyDraft {
+public:
+    static constexpr uint32_t kKey      = 8u;  /* tokens in an index key */
+    static constexpr uint32_t kMinNew   = 12u; /* match length before copying from a new place */
+    static constexpr uint32_t kMinMax   = 32u;
+    static constexpr uint32_t kResume   = 3u;  /* match length to go on near the last place */
+    static constexpr uint32_t kGap      = 8u;  /* tokens an edit may add or drop before going on */
+    static constexpr uint32_t kResumeIn = 48u; /* give up on the last place after this many tokens */
+
+    void reset() {
+        last_.clear();
+        tail_.clear();
+        indexed_ = 0u;
+        src_ = at_ = 0u;
+        following_ = false;
+        min_new_ = kMinNew;
+        rows_ = kStartRows;
+        sent_ = misses_ = 0u;
+    }
+
+    /* `hist` is the whole chat including the newest token. Fills `out` with up to
+     * `min(max_rows - 1, room)` tokens; returns false when there is nothing worth copying. */
+    bool propose(const std::vector<int32_t>& hist, uint32_t max_rows, uint32_t room, std::vector<int32_t>& out) {
+        out.clear();
+        sent_ = 0u;
+        const size_t n = hist.size();
+        if (max_rows < 2u || room == 0u || n <= kKey) return false;
+        if (!same_chat(hist)) reset(); /* another chat, or this one was cut back */
+        index(hist);
+
+        size_t from = 0u;
+        if (!resume(hist, from) && !find(hist, from)) return false;
+
+        const uint32_t rows = std::min(max_rows, rows_);
+        const size_t take = std::min<size_t>({ rows - 1u, room, n - from });
+        if (take == 0u) return false;
+        out.assign(hist.begin() + static_cast<std::ptrdiff_t>(from),
+                   hist.begin() + static_cast<std::ptrdiff_t>(from + take));
+        src_  = from;
+        at_   = n;
+        following_ = true;
+        sent_ = static_cast<uint32_t>(take);
+        return true;
+    }
+
+    /* Report how many tokens of the last copy the model agreed with. */
+    void observe(uint32_t accepted) {
+        if (sent_ == 0u) return;
+        if (accepted >= sent_) {
+            rows_ = std::min(rows_ * 2u, 1024u);
+            min_new_ = kMinNew;
+            misses_ = 0u;
+        } else {
+            rows_ = kStartRows;
+            misses_ = (accepted == 0u) ? misses_ + 1u : 0u;
+            if (misses_ >= 2u) following_ = false; /* the text has moved on from this place */
+            if (accepted >= 4u) min_new_ = kMinNew;
+            else min_new_ = std::min(min_new_ + 4u, kMinMax);
+        }
+        sent_ = 0u;
+    }
+
+private:
+    static constexpr uint32_t kStartRows = 8u;
+    static constexpr uint32_t kTail = 64u;
+
+    static uint64_t key(const int32_t* t) {
+        uint64_t h = 0x9E3779B97F4A7C15ULL;
+        for (uint32_t i = 0u; i < kKey; ++i) {
+            h ^= static_cast<uint32_t>(t[i]);
+            h *= 0xBF58476D1CE4E5B9ULL;
+            h ^= h >> 29;
+        }
+        return h;
+    }
+
+    /* Index every key that ends before the newest token, so a lookup never finds itself. */
+    void index(const std::vector<int32_t>& hist) {
+        const size_t end = hist.size() - 1u;
+        for (size_t e = std::max<size_t>(indexed_, kKey); e <= end; ++e) last_[key(hist.data() + e - kKey)] = e;
+        indexed_ = end + 1u;
+        const size_t keep = std::min<size_t>(kTail, indexed_);
+        tail_.assign(hist.begin() + static_cast<std::ptrdiff_t>(indexed_ - keep),
+                     hist.begin() + static_cast<std::ptrdiff_t>(indexed_));
+    }
+
+    /* The indexed part still ends the way it did. If an older part changed, the worst case is a missed
+     * copy: `match` always compares the tokens that are there now. */
+    bool same_chat(const std::vector<int32_t>& hist) const {
+        return indexed_ <= hist.size() &&
+               std::equal(tail_.begin(), tail_.end(),
+                          hist.begin() + static_cast<std::ptrdiff_t>(indexed_ - tail_.size()));
+    }
+
+    /* Count equal tokens going back from `from` and from the end of the chat. */
+    static uint32_t match(const std::vector<int32_t>& hist, size_t from, uint32_t limit) {
+        const size_t n = hist.size();
+        uint32_t m = 0u;
+        while (m < limit && m < from && hist[from - 1u - m] == hist[n - 1u - m]) ++m;
+        return m;
+    }
+
+    /* Go on from the last place: straight on, or a few tokens away when the edit changed the length. */
+    bool resume(const std::vector<int32_t>& hist, size_t& from) {
+        const size_t n = hist.size();
+        if (!following_) return false;
+        if (n < at_ || n - at_ > kResumeIn) { following_ = false; return false; }
+        const size_t straight = src_ + (n - at_);
+        for (uint32_t d = 0u; d <= kGap; ++d) {
+            for (int side = 0; side < (d == 0u ? 1 : 2); ++side) {
+                if (side == 1 && straight < d) continue;
+                const size_t p = (side == 0) ? straight + d : straight - d;
+                if (p == 0u || p >= n) continue;
+                if (match(hist, p, kResume) >= kResume) { from = p; return true; }
+            }
+        }
+        return false;
+    }
+
+    bool find(const std::vector<int32_t>& hist, size_t& from) const {
+        const auto it = last_.find(key(hist.data() + hist.size() - kKey));
+        if (it == last_.end() || it->second >= hist.size()) return false;
+        from = it->second;
+        return match(hist, from, min_new_) >= min_new_;
+    }
+
+    std::unordered_map<uint64_t, size_t> last_; /* key -> position of the token after it */
+    std::vector<int32_t> tail_; /* the last indexed tokens, to notice another chat */
+    size_t   indexed_ = 0u; /* next key end to index */
+    size_t   src_ = 0u;     /* place the last copy started from ... */
+    size_t   at_  = 0u;     /* ... when the chat was this long */
+    bool     following_ = false;
+    uint32_t min_new_ = kMinNew;
+    uint32_t rows_ = kStartRows;
+    uint32_t sent_ = 0u;
+    uint32_t misses_ = 0u;
+};
+
+} // namespace bloodengine::spark
