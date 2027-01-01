@@ -864,9 +864,9 @@ struct Hy41Runtime {
     std::vector<int32_t>  h_ids_fallback;
 
     /* 3D MoE scratch (owned and freed via `frontier_free_moe3d_scratch`) */
-    float*   d_moe3d_det_slots = nullptr; /* [<=512 * 16, 1536] zero-atomic deterministic prefill down buffer */
-    int32_t* d_moe3d_tok_slots = nullptr; /* [<=512 * 16] per-token active slot list */
-    int32_t* d_moe3d_tok_cnt   = nullptr; /* [<=512] per-token active slot counter */
+    float*   d_moe3d_det_slots = nullptr; /* [<=2048 * 16, 1536] zero-atomic deterministic prefill down buffer */
+    int32_t* d_moe3d_tok_slots = nullptr; /* [<=2048 * 16] per-token active slot list */
+    int32_t* d_moe3d_tok_cnt   = nullptr; /* [<=2048] per-token active slot counter */
     size_t   cap_moe3d_det_slots = 0u;
     uint32_t cap_moe3d_det_m     = 0u;
     Moe3DScratch moe_sc{};
@@ -4914,8 +4914,9 @@ struct Hy41Runtime {
             }
         }
 
-        /* Chunk into <= 512-row sub-chunks so zero-atomic down buffer stays <= 48 MiB! */
-        constexpr uint32_t kDetChunk = 512u;
+        /* Group a whole 2,048-row pass at once: each sub-chunk reads every active expert again.
+         * The zero-atomic down buffer grows with the rows, up to 192 MiB here. */
+        constexpr uint32_t kDetChunk = 2048u;
         const uint32_t max_mc   = std::min<uint32_t>(M, kDetChunk);
         const uint32_t K_in     = gate.K;
         const uint32_t I_loc    = gate.N;
