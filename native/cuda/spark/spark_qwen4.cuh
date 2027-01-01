@@ -4907,7 +4907,9 @@ __global__ __launch_bounds__(256, 3) void k_q4_indexer_pool_score_topk512(
             }
         }
         __syncthreads();
-        if (s_cand_cnt >= 448u) {
+        const bool full = s_cand_cnt >= 448u;
+        __syncthreads(); // Every thread reads the count before the next wave adds to it.
+        if (full) {
             flush_candidates();
         }
     }
@@ -5066,7 +5068,9 @@ __global__ __launch_bounds__(256, 3) void k_q4_indexer_select_topk512_scores(
             }
         }
         __syncthreads();
-        if (s_cand_cnt >= 256u) {
+        const bool full = s_cand_cnt >= 256u;
+        __syncthreads(); // Every thread reads the count before the next wave adds to it.
+        if (full) {
             flush_candidates();
         }
     }
