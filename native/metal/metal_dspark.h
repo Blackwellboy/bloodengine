@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
+#include <sys/stat.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -684,59 +685,86 @@ kernel void be_m_dspark_full_markov_reduce(
 }
 )MSL";
 
-/* AR-Thrash-Fixed Adaptive Governor for DSpark (0.85 hysteresis, capped reprobe <= 16, no AR collapse!) */
+/* Empirical Adaptive Draft-Length Controller for DSpark (PR #55 port: reply-wide prior, 3%/row initial pricing, 16-AR retry!) */
 struct BeMetalDSparkCtrl {
     uint32_t max_depth = 6u, start_depth = 6u, last_depth = 6u;
     double ar_ms = 0.0;
     double draft_ms[17]{}, verify_ms[34]{};
     double pos_acc[16]{}, pos_obs[16]{};
+    double all_acc = 1.68, all_obs = 2.0;
+    double any_draft_ms = 0.0;
+    uint32_t last_w = 0u;
+    int ar_steps = 0;
     int parked_ar_left = 0, sub_ar_streak = 0, reprobe_span = 8;
     uint64_t spec_cycles = 0;
 
-    BeMetalDSparkCtrl() {
-        for (uint32_t j = 0u; j < 16u; ++j) { pos_acc[j] = 0.78; pos_obs[j] = 1.0; }
+    BeMetalDSparkCtrl() { reset(6u); }
+
+    void reset(uint32_t max_d) {
+        max_depth = std::max(1u, std::min(15u, max_d));
+        start_depth = max_depth;
+        last_depth = max_depth;
+        ar_ms = 0.0;
+        memset(draft_ms, 0, sizeof(draft_ms));
+        memset(verify_ms, 0, sizeof(verify_ms));
+        memset(pos_acc, 0, sizeof(pos_acc));
+        memset(pos_obs, 0, sizeof(pos_obs));
+        all_acc = 2.0 * 0.84;
+        all_obs = 2.0;
+        any_draft_ms = 0.0;
+        last_w = 0u;
+        ar_steps = 0;
+        parked_ar_left = 0;
+        sub_ar_streak = 0;
+        reprobe_span = 8;
+        spec_cycles = 0;
     }
+
+    double accept_rate(uint32_t j) const {
+        constexpr double kLean = 4.0;
+        return (pos_acc[j] + kLean * all_acc / all_obs) / (pos_obs[j] + kLean);
+    }
+    static double width_cost(uint32_t W) { return 1.0 + 0.03 * (double)(W - 1u); }
 
     uint32_t choose_depth(uint32_t rem_gen, uint32_t fixed_k) const {
         if (rem_gen <= 1u) return 0u;
         if (fixed_k > 0u) return std::min({ fixed_k, 15u, rem_gen - 1u });
         if (parked_ar_left > 0) return 0u;
         const uint32_t cap = std::min(max_depth, rem_gen - 1u);
-        if (spec_cycles < 3u) return std::min(start_depth, cap);
-        double est_ar = ar_ms;
-        if (est_ar <= 0.0) {
-            for (int w = 16; w >= 2; --w) {
-                if (verify_ms[w] > 0.0) { est_ar = verify_ms[w] / (1.0 + 0.06 * (double)(w - 1)); break; }
-            }
-        }
-        if (est_ar <= 0.0) return std::min(last_depth, cap);
+        const double est_ar = (ar_ms > 0.0) ? ar_ms : ((last_w > 0u && verify_ms[last_w] > 0.0) ? (verify_ms[last_w] / width_cost(last_w)) : 0.0);
+        if (est_ar <= 0.0) return std::min(start_depth, cap);
 
         uint32_t best_k = 0u;
-        double best_rate = (1.0 / est_ar) * 0.85; /* 0.85 hysteresis prevents AR thrash */
-        for (uint32_t kc = 2u; kc <= cap; ++kc) {
-            double expected = 1.0, reach = 1.0;
-            for (uint32_t j = 0u; j < kc; ++j) {
-                double pj = (pos_obs[j] > 0.0) ? (pos_acc[j] / pos_obs[j]) : 0.72;
-                reach *= pj;
-                expected += reach;
-            }
-            double v_ms = (verify_ms[kc + 1u] > 0.0) ? verify_ms[kc + 1u] : (est_ar * (1.0 + 0.05 * (double)kc));
-            double d_ms = (draft_ms[kc] > 0.0) ? draft_ms[kc] : (0.18 * est_ar);
-            double rate = expected / std::max(d_ms + v_ms, 1e-4);
+        double best_rate = (1.0 / est_ar) * 0.90;
+        double expected = 1.0, reach = 1.0;
+        for (uint32_t kc = 1u; kc <= cap; ++kc) {
+            reach *= accept_rate(kc - 1u);
+            expected += reach;
+            if (kc < 2u && cap >= 2u) continue;
+            const double v_ms = (verify_ms[kc + 1u] > 0.0) ? verify_ms[kc + 1u] : (est_ar * width_cost(kc + 1u));
+            const double d_ms = (draft_ms[kc] > 0.0) ? draft_ms[kc] : ((any_draft_ms > 0.0) ? any_draft_ms : (0.13 * est_ar));
+            const double rate = expected / std::max(d_ms + v_ms, 1e-4);
             if (rate > best_rate) { best_rate = rate; best_k = kc; }
         }
+        if (best_k == 0u && ar_steps >= 16) best_k = std::min(3u, cap);
         return best_k;
     }
 
     void observe_ar(double ms) {
         if (ms <= 0.0) return;
         ar_ms = (ar_ms <= 0.0) ? ms : (0.75 * ar_ms + 0.25 * ms);
+        ++ar_steps;
         if (parked_ar_left > 0) --parked_ar_left;
     }
 
     void observe_spec(uint32_t depth, uint32_t accepted, double d_ms, double v_ms) {
         ++spec_cycles;
         last_depth = depth;
+        ar_steps = 0;
+        const uint32_t seen = std::min(accepted + 1u, depth);
+        const double keep = std::pow(0.97, (double)seen);
+        all_acc = all_acc * keep + (double)std::min(accepted, depth);
+        all_obs = all_obs * keep + (double)seen;
         for (uint32_t j = 0u; j < depth && j < 16u; ++j) {
             if (j < accepted) {
                 pos_acc[j] = pos_acc[j] * 0.90 + 1.0;
@@ -747,16 +775,13 @@ struct BeMetalDSparkCtrl {
                 break;
             }
         }
-        if (accepted >= depth && depth < max_depth) {
-            for (uint32_t j = depth; j < std::min(max_depth, depth + 3u); ++j) {
-                pos_acc[j] = std::max(pos_acc[j], 0.80 * pos_obs[j]);
-            }
-        }
         if (depth >= 1u && depth <= 15u && d_ms > 0.0) {
             draft_ms[depth] = (draft_ms[depth] <= 0.0) ? d_ms : (0.75 * draft_ms[depth] + 0.25 * d_ms);
+            any_draft_ms = draft_ms[depth];
         }
         if (depth + 1u <= 16u && v_ms > 0.0) {
             verify_ms[depth + 1u] = (verify_ms[depth + 1u] <= 0.0) ? v_ms : (0.75 * verify_ms[depth + 1u] + 0.25 * v_ms);
+            last_w = depth + 1u;
         }
         if (ar_ms > 0.0) {
             double spec_rate = (double)(accepted + 1u) / std::max(d_ms + v_ms, 1e-4);
@@ -795,6 +820,7 @@ struct BeMetalDSpark {
     bool     has_markov = false, has_conf_head = false, conf_with_markov = false;
     bool     is_causal = false; /* DSpark block-diffusion is non-causal across the draft block */
     uint64_t weight_bytes = 0ULL;
+    uint64_t checkpoint = 0ULL; /* PR #49: config + shard file identity for saved KV windows */
     uint64_t media_hash = 0ULL; /* VL/Audio SpecTarget cache isolation tag */
 
     std::vector<uint32_t> target_layer_ids;
@@ -975,6 +1001,7 @@ struct BeMetalDSpark {
         H = target_H;
         V = target_V;
         bool parsed_cfg = false;
+        std::string cfg_blob;
         for (const char* cfg_fn : { "/config.json", "/dspark_config.json", "/draft-manifest.json" }) {
             FILE* cf = fopen((dd + cfg_fn).c_str(), "rb");
             if (!cf) continue;
@@ -985,6 +1012,7 @@ struct BeMetalDSpark {
                     JVal rcfg; JParser jp{ ct.data(), ct.size(), 0 };
                     if (jp.pval(rcfg)) {
                         parsed_cfg = true;
+                        cfg_blob = ct;
                         const JVal* tcfg = (rcfg.get("text_config") && rcfg.get("text_config")->kind == JVal::Obj) ? rcfg.get("text_config") : &rcfg;
                         uint32_t cfg_h = (uint32_t)tcfg->i64("hidden_size", rcfg.i64("hidden_size", target_H));
                         if (cfg_h != target_H) { fclose(cf); return false; }
@@ -1034,15 +1062,15 @@ struct BeMetalDSpark {
 
         /* Index all safetensors files in dd */
         std::unordered_map<std::string, TensorInfo> dts;
+        std::vector<std::string> dspark_shards;
         if (DIR* dp = opendir(dd.c_str())) {
-            std::vector<std::string> shards;
             while (struct dirent* e = readdir(dp)) {
                 std::string n = e->d_name;
-                if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors") shards.push_back(dd + "/" + n);
+                if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors") dspark_shards.push_back(dd + "/" + n);
             }
             closedir(dp);
-            std::sort(shards.begin(), shards.end());
-            for (const auto& sp : shards) {
+            std::sort(dspark_shards.begin(), dspark_shards.end());
+            for (const auto& sp : dspark_shards) {
                 FILE* f = fopen(sp.c_str(), "rb");
                 if (!f) continue;
                 uint64_t hl = 0;
@@ -1246,9 +1274,21 @@ struct BeMetalDSpark {
         b_active_rows = [dev newBufferWithLength:(size_t)V * 4u options:MTLResourceStorageModeShared];
         reset_active_vocab();
 
-        ctrl.max_depth   = std::min<uint32_t>(15u, std::max<uint32_t>(1u, block_size));
-        ctrl.start_depth = ctrl.max_depth;
-        ctrl.last_depth  = ctrl.max_depth;
+        ctrl.reset(std::min<uint32_t>(15u, std::max<uint32_t>(1u, block_size)));
+        /* PR #49: Tie saved DSpark KV windows to exact drafter config + shard files. */
+        {
+            std::string cid = "DSP|" + cfg_blob;
+            bool ok_ck = !dspark_shards.empty();
+            for (const auto& sp : dspark_shards) {
+                struct stat st{};
+                if (stat(sp.c_str(), &st) != 0) { ok_ck = false; break; }
+                cid += "|" + sp + "|" + std::to_string((long long)st.st_size) + "|" +
+                       std::to_string((long long)st.st_mtimespec.tv_sec) + "." +
+                       std::to_string((long long)st.st_mtimespec.tv_nsec) + "|" +
+                       std::to_string((unsigned long long)st.st_ino);
+            }
+            checkpoint = ok_ck ? be_ssd_fnv1a_64(cid.data(), cid.size()) : 0ULL;
+        }
         loaded = true;
         printf("METAL_DSPARK_LOADED dir=%s layers=%u H=%u I=%u Q/KV=%u/%u HD=%u block=%u mask=%d taps=%zu markov=%u(%s) conf=%d kv_cap=%u wt=%.1fMB\n",
                dd.c_str(), num_layers, H, inter_size, q_heads, kv_heads, head_dim, block_size,

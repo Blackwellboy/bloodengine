@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
+#include <sys/stat.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -1291,17 +1292,19 @@ struct Df2TreeOutHost {
     float    prefix_exp[33];
 };
 
-/* Rule-0 Adaptive Speculative Controller + Verbatim N-Gram Lookup (zero hard depth caps!) */
+/* Rule-0 Empirical Adaptive Speculative Controller + Verbatim N-Gram Lookup (PR #55 port!) */
 class BeMetalAdaptiveSpecCtrl {
 public:
     void reset(uint32_t max_depth = 15u, uint32_t trained_block = 8u) {
         max_depth_ = std::max(2u, std::min(15u, max_depth));
         start_depth_ = std::max(2u, std::min(max_depth_, (trained_block > 1u) ? (trained_block - 1u) : 7u));
         for (int i = 0; i < 16; ++i) {
-            double p0 = std::pow(0.84, (double)(i + 1));
-            pos_acc_[i] = 2.0 * p0;
-            pos_obs_[i] = 2.0;
+            pos_acc_[i] = 0.0;
+            pos_obs_[i] = 0.0;
         }
+        all_acc_ = 2.0 * 0.84;
+        all_obs_ = 2.0;
+        ar_steps_ = 0;
         ar_ms_ = 0.0;
         memset(draft_ms_, 0, sizeof(draft_ms_));
         memset(verify_ms_, 0, sizeof(verify_ms_));
@@ -1313,6 +1316,8 @@ public:
         indexed_len_ = 0;
         spec_cycles_ = 0;
         last_depth_ = start_depth_;
+        any_draft_ms_ = 0.0;
+        last_w_ = 0u;
         tree_calib_ = 1.0;
         tree_draft_ms_ = 0.0;
     }
@@ -1366,9 +1371,11 @@ public:
 
     void observe_tree(uint32_t W, double pred_exp, uint32_t accepted, double draft_ms, double verify_ms, bool hit_leaf) {
         ++spec_cycles_;
+        ar_steps_ = 0;
         if (draft_ms > 0.0) tree_draft_ms_ = (tree_draft_ms_ <= 0.0) ? draft_ms : (0.75 * tree_draft_ms_ + 0.25 * draft_ms);
         if (W >= 2u && W <= 32u && verify_ms > 0.0) {
             verify_ms_[W] = (verify_ms_[W] <= 0.0) ? verify_ms : (0.75 * verify_ms_[W] + 0.25 * verify_ms);
+            last_w_ = W;
         }
         double obs_ratio = (double)accepted / std::max(0.25, pred_exp);
         if (obs_ratio > 1.6) obs_ratio = 1.6;
@@ -1443,42 +1450,35 @@ public:
         if (fixed_k > 0u) return std::min({ fixed_k, 15u, remaining_budget - 1u });
         if (parked_ar_left_ > 0) return 0u;
         const uint32_t cap = std::min(max_depth_, remaining_budget - 1u);
-        if (spec_cycles_ < 2u) return std::min(start_depth_, cap);
+        const double est_ar = (ar_ms_ > 0.0) ? ar_ms_ : ((last_w_ > 0u && verify_ms_[last_w_] > 0.0) ? (verify_ms_[last_w_] / width_cost(last_w_)) : 0.0);
+        if (est_ar <= 0.0) return std::min(start_depth_, cap);
 
-        double est_ar = ar_ms_;
-        if (est_ar <= 0.0) {
-            for (int w = 16; w >= 2; --w) {
-                if (verify_ms_[w] > 0.0) {
-                    est_ar = verify_ms_[w] / (1.0 + 0.06 * (double)(w - 1));
-                    break;
-                }
-            }
-        }
-        if (est_ar <= 0.0) return std::min(last_depth_, cap);
-
-        static constexpr uint32_t kLadder[] = { 2u, 3u, 4u, 5u, 7u, 10u, 12u, 15u };
+        static constexpr uint32_t kLadder[] = { 3u, 5u, 7u, 9u, 11u, 13u, 15u };
         uint32_t best_k = 0u;
-        double best_rate = (1.0 / est_ar) * 0.85; /* Wave 14 0.85 hysteresis */
+        double best_rate = (1.0 / est_ar) * 0.90;
+        double expected = 1.0, reach = 1.0;
+        uint32_t j = 0u, last = 0u;
         for (uint32_t k : kLadder) {
-            uint32_t kc = std::min(k, cap);
-            if (kc < 2u) continue;
-            double expected = 1.0, reach = 1.0;
-            for (uint32_t j = 0; j < kc; ++j) {
-                double pj = (pos_obs_[j] > 0.0) ? (pos_acc_[j] / pos_obs_[j]) : 0.65;
-                reach *= pj;
+            const uint32_t kc = std::min(k, cap);
+            if (kc == last) break;
+            last = kc;
+            for (; j < kc; ++j) {
+                reach *= accept_rate(j);
                 expected += reach;
             }
-            double v_ms = (verify_ms_[kc + 1u] > 0.0) ? verify_ms_[kc + 1u] : (est_ar * (1.0 + 0.06 * (double)kc));
-            double d_ms = (draft_ms_[kc] > 0.0) ? draft_ms_[kc] : (0.12 * est_ar);
-            double rate = expected / std::max(d_ms + v_ms, 1e-4);
+            const double v_ms = (verify_ms_[kc + 1u] > 0.0) ? verify_ms_[kc + 1u] : (est_ar * width_cost(kc + 1u));
+            const double d_ms = (draft_ms_[kc] > 0.0) ? draft_ms_[kc] : ((any_draft_ms_ > 0.0) ? any_draft_ms_ : (0.13 * est_ar));
+            const double rate = expected / std::max(d_ms + v_ms, 1e-4);
             if (rate > best_rate) { best_rate = rate; best_k = kc; }
         }
+        if (best_k == 0u && ar_steps_ >= 16) best_k = std::min(3u, cap);
         return best_k;
     }
 
     void observe_ar(double ar_ms) {
         if (ar_ms <= 0.0) return;
         ar_ms_ = (ar_ms_ <= 0.0) ? ar_ms : (0.75 * ar_ms_ + 0.25 * ar_ms);
+        ++ar_steps_;
         if (parked_ar_left_ > 0) --parked_ar_left_;
     }
 
@@ -1489,7 +1489,12 @@ public:
             double frac = (double)accepted / std::max(1u, depth);
             lookup_acc_ema_ = 0.8 * lookup_acc_ema_ + 0.2 * frac;
         } else {
+            ar_steps_ = 0;
             constexpr double kDecay = 0.90;
+            const uint32_t seen = std::min(accepted + 1u, depth);
+            const double keep = std::pow(0.97, (double)seen);
+            all_acc_ = all_acc_ * keep + (double)std::min(accepted, depth);
+            all_obs_ = all_obs_ * keep + (double)seen;
             for (uint32_t j = 0; j < depth && j < 16u; ++j) {
                 if (j < accepted) {
                     pos_acc_[j] = pos_acc_[j] * kDecay + 1.0;
@@ -1500,19 +1505,15 @@ public:
                     break;
                 }
             }
-            if (accepted >= depth && depth < max_depth_) {
-                /* saturatesStepUp: lift tail priors smoothly when full block accepted! */
-                for (uint32_t j = depth; j < std::min(max_depth_, depth + 4u); ++j) {
-                    pos_acc_[j] = std::max(pos_acc_[j], 0.78 * pos_obs_[j]);
-                }
-            }
             if (depth >= 1u && depth <= 15u && draft_ms > 0.0) {
                 draft_ms_[depth] = (draft_ms_[depth] <= 0.0) ? draft_ms : (0.75 * draft_ms_[depth] + 0.25 * draft_ms);
+                any_draft_ms_ = draft_ms_[depth];
             }
         }
         const uint32_t W = depth + 1u;
         if (W >= 2u && W <= 16u && verify_ms > 0.0) {
             verify_ms_[W] = (verify_ms_[W] <= 0.0) ? verify_ms : (0.75 * verify_ms_[W] + 0.25 * verify_ms);
+            last_w_ = W;
         }
         if (ar_ms_ > 0.0) {
             double spec_rate = (double)(accepted + 1u) / std::max(draft_ms + verify_ms, 1e-4);
@@ -1530,9 +1531,17 @@ public:
     }
 
 private:
+    double accept_rate(uint32_t j) const {
+        constexpr double kLean = 4.0;
+        return (pos_acc_[j] + kLean * all_acc_ / all_obs_) / (pos_obs_[j] + kLean);
+    }
+    static double width_cost(uint32_t W) { return 1.0 + 0.03 * (double)(W - 1u); }
+
     struct PosBucket { int32_t pos[4] = { -1, -1, -1, -1 }; int8_t cnt = 0; };
     uint32_t max_depth_ = 15u, start_depth_ = 7u, last_depth_ = 7u;
     double   pos_acc_[16]{}, pos_obs_[16]{};
+    double   all_acc_ = 1.68, all_obs_ = 2.0;
+    int      ar_steps_ = 0;
     double   ar_ms_ = 0.0;
     double   draft_ms_[17]{}, verify_ms_[34]{};
     int      parked_ar_left_ = 0, sub_ar_streak_ = 0, reprobe_span_ = 8;
@@ -1540,6 +1549,8 @@ private:
     std::unordered_map<uint64_t, PosBucket> ngram_index_;
     int      indexed_len_ = 0;
     uint64_t spec_cycles_ = 0;
+    double   any_draft_ms_ = 0.0;
+    uint32_t last_w_ = 0u;
     double   tree_calib_ = 1.0, tree_draft_ms_ = 0.0;
 };
 
@@ -1578,6 +1589,7 @@ struct BeMetalDFlash2Drafter {
     id<MTLBuffer> pred_cb = nil, succ_cb = nil;
     std::vector<MetalDFlash2Layer> layers;
     uint64_t weight_bytes = 0;
+    uint64_t checkpoint = 0ULL; /* PR #49: config + shard file identity for saved KV windows */
 
     /* Runtime state & GPU buffers */
     uint32_t kv_len = 0, commit_chunk = 2048, max_rows = 16, tap_cap_rows = 0;
@@ -2021,6 +2033,20 @@ struct BeMetalDFlash2Drafter {
             L.v_cache = [dev newBufferWithLength:kv_bytes options:MTLResourceStorageModeShared];
         }
         weight_bytes = wt;
+        /* PR #49: Tie saved DFlash2 KV windows to exact drafter config + shard files. */
+        {
+            std::string cid = "DF2|" + ctxt;
+            bool ok_ck = !shards.empty();
+            for (const auto& sp : shards) {
+                struct stat st{};
+                if (stat(sp.c_str(), &st) != 0) { ok_ck = false; break; }
+                cid += "|" + sp + "|" + std::to_string((long long)st.st_size) + "|" +
+                       std::to_string((long long)st.st_mtimespec.tv_sec) + "." +
+                       std::to_string((long long)st.st_mtimespec.tv_nsec) + "|" +
+                       std::to_string((unsigned long long)st.st_ino);
+            }
+            checkpoint = ok_ck ? be_ssd_fnv1a_64(cid.data(), cid.size()) : 0ULL;
+        }
 
         /* Precompute RoPE inverse frequencies */
         std::vector<float> inv(head_dim / 2u);
