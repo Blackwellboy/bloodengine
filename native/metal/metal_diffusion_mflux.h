@@ -114,13 +114,354 @@ static bool compute_psnr_cosine(const std::vector<float>& rgb, const std::string
     return true;
 }
 
+static std::string diff_ascii_lower(const std::string& s) {
+    std::string out = s;
+    for (char& ch : out) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return out;
+}
+
+/* Normalize output format aliases: supports "jpg" -> "jpeg", "jpeg", "png", "f32"/"raw"/"bin".
+ * Returns empty string on unrecognized format. */
+static std::string normalize_diff_output_format(const std::string& fmt) {
+    std::string low = diff_ascii_lower(fmt);
+    if (low.empty()) return "";
+    if (low == "png") return "png";
+    if (low == "jpeg" || low == "jpg") return "jpeg";
+    if (low == "f32" || low == "raw" || low == "bin") return "f32";
+    return "";
+}
+
+static std::string resolve_diff_output_format(const std::string& out_path, const std::string& explicit_fmt) {
+    if (!explicit_fmt.empty()) {
+        std::string norm = normalize_diff_output_format(explicit_fmt);
+        if (!norm.empty()) return norm;
+    }
+    std::string low = diff_ascii_lower(out_path);
+    if (low.size() >= 4u && low.compare(low.size() - 4u, 4u, ".png") == 0) return "png";
+    if ((low.size() >= 4u && low.compare(low.size() - 4u, 4u, ".jpg") == 0) ||
+        (low.size() >= 5u && low.compare(low.size() - 5u, 5u, ".jpeg") == 0)) return "jpeg";
+    return "f32";
+}
+
+/* Wave 27A/27D Edit Strength:
+ * - Omitted (!has_strength || strength < 0.0f): use pure reference-conditioning path (start_step=0, unmixed noise).
+ * - Explicit strength in (0, 1]: partial-noise flow-matching edit starting at floor((1 - strength) * steps). */
+static uint32_t resolve_edit_start_step(bool has_strength, float strength, uint32_t steps) {
+    if (!has_strength || strength < 0.0f || steps <= 1u) return 0u;
+    float s = std::max(0.0f, std::min(1.0f, strength));
+    uint32_t st = static_cast<uint32_t>(std::floor((1.0f - s) * static_cast<float>(steps)));
+    return (st >= steps) ? (steps - 1u) : st;
+}
+
+static void mix_edit_latent_for_strength(std::vector<float>& lat_noise, const std::vector<float>& ref_lat, float sigma_start) {
+    if (ref_lat.size() != lat_noise.size()) return;
+    float a = 1.0f - sigma_start;
+    for (size_t i = 0; i < lat_noise.size(); ++i) {
+        lat_noise[i] = a * ref_lat[i] + sigma_start * lat_noise[i];
+    }
+}
+
+/* Zero-dependency standard 8-bit RGB PNG encoder (RFC 1950 zlib uncompressed stored blocks + IEEE CRC-32) */
+static bool write_rgb_f32_as_png(const std::string& path, const std::vector<float>& rgb, uint32_t W, uint32_t H) {
+    if (W == 0u || H == 0u || rgb.size() < static_cast<size_t>(W) * H * 3u) return false;
+    auto put_be32 = [](std::vector<uint8_t>& buf, uint32_t v) {
+        buf.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+        buf.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+        buf.push_back(static_cast<uint8_t>((v >>  8u) & 0xFFu));
+        buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+    };
+    auto crc32_png = [](const uint8_t* data, size_t len) -> uint32_t {
+        uint32_t c = 0xFFFFFFFFu;
+        for (size_t i = 0; i < len; ++i) {
+            c ^= static_cast<uint32_t>(data[i]);
+            for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1u)) : (c >> 1u);
+        }
+        return c ^ 0xFFFFFFFFu;
+    };
+    auto append_chunk = [&](std::vector<uint8_t>& out, const char type[4], const uint8_t* payload, size_t len) {
+        put_be32(out, static_cast<uint32_t>(len));
+        size_t type_pos = out.size();
+        out.insert(out.end(), type, type + 4);
+        if (len > 0u && payload) out.insert(out.end(), payload, payload + len);
+        uint32_t crc = crc32_png(out.data() + type_pos, 4u + len);
+        put_be32(out, crc);
+    };
+
+    const size_t row_bytes = 1u + static_cast<size_t>(W) * 3u;
+    std::vector<uint8_t> raw(static_cast<size_t>(H) * row_bytes, 0u);
+    for (uint32_t y = 0u; y < H; ++y) {
+        uint8_t* dst = raw.data() + static_cast<size_t>(y) * row_bytes;
+        dst[0] = 0u; /* PNG filter: None */
+        for (uint32_t x = 0u; x < W; ++x) {
+            const float* sp = rgb.data() + (static_cast<size_t>(y) * W + x) * 3u;
+            for (uint32_t c = 0u; c < 3u; ++c) {
+                float v = std::isfinite(sp[c]) ? std::max(0.0f, std::min(1.0f, sp[c])) : 0.0f;
+                dst[1u + static_cast<size_t>(x) * 3u + c] = static_cast<uint8_t>(std::lround(v * 255.0f));
+            }
+        }
+    }
+
+    uint32_t s1 = 1u, s2 = 0u;
+    for (uint8_t b : raw) {
+        s1 = (s1 + b) % 65521u;
+        s2 = (s2 + s1) % 65521u;
+    }
+    std::vector<uint8_t> zstream;
+    zstream.reserve(raw.size() + (raw.size() / 65535u + 2u) * 5u + 6u);
+    zstream.push_back(0x78u);
+    zstream.push_back(0x01u);
+    size_t pos = 0u;
+    while (pos < raw.size()) {
+        size_t blk = std::min<size_t>(65535u, raw.size() - pos);
+        uint8_t bfinal = (pos + blk == raw.size()) ? 1u : 0u;
+        uint16_t len16 = static_cast<uint16_t>(blk);
+        uint16_t nlen16 = static_cast<uint16_t>(~len16);
+        zstream.push_back(bfinal);
+        zstream.push_back(static_cast<uint8_t>(len16 & 0xFFu));
+        zstream.push_back(static_cast<uint8_t>(len16 >> 8u));
+        zstream.push_back(static_cast<uint8_t>(nlen16 & 0xFFu));
+        zstream.push_back(static_cast<uint8_t>(nlen16 >> 8u));
+        zstream.insert(zstream.end(), raw.begin() + static_cast<ptrdiff_t>(pos), raw.begin() + static_cast<ptrdiff_t>(pos + blk));
+        pos += blk;
+    }
+    put_be32(zstream, (s2 << 16u) | s1);
+
+    std::vector<uint8_t> png;
+    static const uint8_t kPngSig[8] = { 0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au };
+    png.insert(png.end(), kPngSig, kPngSig + 8);
+    std::vector<uint8_t> ihdr;
+    put_be32(ihdr, W);
+    put_be32(ihdr, H);
+    ihdr.push_back(8u); ihdr.push_back(2u); ihdr.push_back(0u); ihdr.push_back(0u); ihdr.push_back(0u);
+    append_chunk(png, "IHDR", ihdr.data(), ihdr.size());
+    append_chunk(png, "IDAT", zstream.data(), zstream.size());
+    append_chunk(png, "IEND", nullptr, 0u);
+
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    bool ok = (std::fwrite(png.data(), 1, png.size(), f) == png.size());
+    std::fclose(f);
+    return ok;
+}
+
+/* Zero-dependency standard Baseline JFIF JPEG encoder (4:4:4 YCbCr, ITU-T T.81 Annex K Huffman tables) */
+static bool write_rgb_f32_as_jpeg(const std::string& path, const std::vector<float>& rgb, uint32_t W, uint32_t H, int quality = 92) {
+    if (W == 0u || H == 0u || W > 65535u || H > 65535u || rgb.size() < static_cast<size_t>(W) * H * 3u) return false;
+    static const uint8_t kZigZag[64] = {
+         0, 1, 5, 6,14,15,27,28,  2, 4, 7,13,16,26,29,42,  3, 8,12,17,25,30,41,43,  9,11,18,24,31,40,44,53,
+        10,19,23,32,39,45,52,54, 20,22,33,38,46,51,55,60, 21,34,37,47,50,56,59,61, 35,36,48,49,57,58,62,63
+    };
+    static const uint8_t kStdLumQ[64] = {
+        16,11,10,16,24,40,51,61, 12,12,14,19,26,58,60,55, 14,13,16,24,40,57,69,56, 14,17,22,29,51,87,80,62,
+        18,22,37,56,68,109,103,77, 24,35,55,64,81,104,113,92, 49,64,78,87,103,121,120,101, 72,92,95,98,112,100,103,99
+    };
+    static const uint8_t kStdChrQ[64] = {
+        17,18,24,47,99,99,99,99, 18,21,26,66,99,99,99,99, 24,26,56,99,99,99,99,99, 47,66,99,99,99,99,99,99,
+        99,99,99,99,99,99,99,99, 99,99,99,99,99,99,99,99, 99,99,99,99,99,99,99,99, 99,99,99,99,99,99,99,99
+    };
+    static const uint8_t kDcLumBits[16] = { 0,1,5,1,1,1,1,1,1,0,0,0,0,0,0,0 };
+    static const uint8_t kDcLumVals[12] = { 0,1,2,3,4,5,6,7,8,9,10,11 };
+    static const uint8_t kDcChrBits[16] = { 0,3,1,1,1,1,1,1,1,1,1,0,0,0,0,0 };
+    static const uint8_t kDcChrVals[12] = { 0,1,2,3,4,5,6,7,8,9,10,11 };
+    static const uint8_t kAcLumBits[16] = { 0,2,1,3,3,2,4,3,5,5,4,4,0,0,1,125 };
+    static const uint8_t kAcLumVals[162] = {
+        0x01,0x02,0x03,0x00,0x04,0x11,0x05,0x12,0x21,0x31,0x41,0x06,0x13,0x51,0x61,0x07,
+        0x22,0x71,0x14,0x32,0x81,0x91,0xa1,0x08,0x23,0x42,0xb1,0xc1,0x15,0x52,0xd1,0xf0,
+        0x24,0x33,0x62,0x72,0x82,0x09,0x0a,0x16,0x17,0x18,0x19,0x1a,0x25,0x26,0x27,0x28,
+        0x29,0x2a,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x43,0x44,0x45,0x46,0x47,0x48,0x49,
+        0x4a,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x63,0x64,0x65,0x66,0x67,0x68,0x69,
+        0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x83,0x84,0x85,0x86,0x87,0x88,0x89,
+        0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,
+        0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xc2,0xc3,0xc4,0xc5,
+        0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xe1,0xe2,
+        0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9,0xfa
+    };
+    static const uint8_t kAcChrBits[16] = { 0,2,1,2,4,4,3,4,7,5,4,4,0,1,2,119 };
+    static const uint8_t kAcChrVals[162] = {
+        0x00,0x01,0x02,0x03,0x11,0x04,0x05,0x21,0x31,0x06,0x12,0x41,0x51,0x07,0x61,0x71,
+        0x13,0x22,0x32,0x81,0x08,0x14,0x42,0x91,0xa1,0xb1,0xc1,0x09,0x23,0x33,0x52,0xf0,
+        0x15,0x62,0x72,0xd1,0x0a,0x16,0x24,0x34,0xe1,0x25,0xf1,0x17,0x18,0x19,0x1a,0x26,
+        0x27,0x28,0x29,0x2a,0x35,0x36,0x37,0x38,0x39,0x3a,0x43,0x44,0x45,0x46,0x47,0x48,
+        0x49,0x4a,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x63,0x64,0x65,0x66,0x67,0x68,
+        0x69,0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x82,0x83,0x84,0x85,0x86,0x87,
+        0x88,0x89,0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0xa2,0xa3,0xa4,0xa5,
+        0xa6,0xa7,0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xc2,0xc3,
+        0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,
+        0xe2,0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9,0xfa
+    };
+
+    int q = std::max(1, std::min(100, quality));
+    int scale = (q < 50) ? (5000 / q) : (200 - q * 2);
+    uint8_t qy[64], qc[64];
+    for (int i = 0; i < 64; ++i) {
+        int vy = (static_cast<int>(kStdLumQ[i]) * scale + 50) / 100;
+        int vc = (static_cast<int>(kStdChrQ[i]) * scale + 50) / 100;
+        qy[kZigZag[i]] = static_cast<uint8_t>(std::max(1, std::min(255, vy)));
+        qc[kZigZag[i]] = static_cast<uint8_t>(std::max(1, std::min(255, vc)));
+    }
+    struct HuffTab { uint16_t code[256]{}; uint8_t bits[256]{}; };
+    auto build_huff = [](const uint8_t counts[16], const uint8_t* vals) -> HuffTab {
+        HuffTab t{};
+        uint16_t code = 0u;
+        int p = 0;
+        for (int len = 1; len <= 16; ++len) {
+            for (int i = 0; i < counts[len - 1]; ++i) {
+                uint8_t sym = vals[p++];
+                t.code[sym] = code++;
+                t.bits[sym] = static_cast<uint8_t>(len);
+            }
+            code <<= 1u;
+        }
+        return t;
+    };
+    HuffTab h_dc_y = build_huff(kDcLumBits, kDcLumVals);
+    HuffTab h_dc_c = build_huff(kDcChrBits, kDcChrVals);
+    HuffTab h_ac_y = build_huff(kAcLumBits, kAcLumVals);
+    HuffTab h_ac_c = build_huff(kAcChrBits, kAcChrVals);
+
+    float cos_t[8][8];
+    for (int u = 0; u < 8; ++u)
+        for (int x = 0; x < 8; ++x)
+            cos_t[u][x] = static_cast<float>(std::cos((2.0 * x + 1.0) * u * M_PI / 16.0));
+    const float inv_s2 = 0.7071067811865475f;
+
+    std::vector<uint8_t> out;
+    out.reserve(static_cast<size_t>(W) * H + 1024u);
+    auto put16 = [&](uint16_t v) { out.push_back(static_cast<uint8_t>(v >> 8u)); out.push_back(static_cast<uint8_t>(v & 0xFFu)); };
+    auto put_marker = [&](uint8_t m) { out.push_back(0xFFu); out.push_back(m); };
+
+    put_marker(0xD8u); /* SOI */
+    put_marker(0xE0u); put16(16u);
+    static const uint8_t kJfif[14] = { 'J','F','I','F',0, 1,1, 0, 0,1, 0,1, 0,0 };
+    out.insert(out.end(), kJfif, kJfif + 14);
+    put_marker(0xDBu); put16(67u); out.push_back(0u); out.insert(out.end(), qy, qy + 64);
+    put_marker(0xDBu); put16(67u); out.push_back(1u); out.insert(out.end(), qc, qc + 64);
+    put_marker(0xC0u); put16(17u); out.push_back(8u); put16(static_cast<uint16_t>(H)); put16(static_cast<uint16_t>(W));
+    out.push_back(3u);
+    out.push_back(1u); out.push_back(0x11u); out.push_back(0u);
+    out.push_back(2u); out.push_back(0x11u); out.push_back(1u);
+    out.push_back(3u); out.push_back(0x11u); out.push_back(1u);
+    auto write_dht = [&](uint8_t cls_id, const uint8_t bits[16], const uint8_t* vals, size_t nvals) {
+        put_marker(0xC4u); put16(static_cast<uint16_t>(19u + nvals));
+        out.push_back(cls_id);
+        out.insert(out.end(), bits, bits + 16);
+        out.insert(out.end(), vals, vals + nvals);
+    };
+    write_dht(0x00u, kDcLumBits, kDcLumVals, 12u);
+    write_dht(0x10u, kAcLumBits, kAcLumVals, 162u);
+    write_dht(0x01u, kDcChrBits, kDcChrVals, 12u);
+    write_dht(0x11u, kAcChrBits, kAcChrVals, 162u);
+    put_marker(0xDAu); put16(12u); out.push_back(3u);
+    out.push_back(1u); out.push_back(0x00u);
+    out.push_back(2u); out.push_back(0x11u);
+    out.push_back(3u); out.push_back(0x11u);
+    out.push_back(0u); out.push_back(63u); out.push_back(0u);
+
+    uint32_t bitbuf = 0u;
+    int bitcnt = 0;
+    auto emit_bits = [&](uint32_t val, int nbits) {
+        bitbuf = (bitbuf << nbits) | (val & ((1u << nbits) - 1u));
+        bitcnt += nbits;
+        while (bitcnt >= 8) {
+            bitcnt -= 8;
+            uint8_t byte = static_cast<uint8_t>((bitbuf >> bitcnt) & 0xFFu);
+            out.push_back(byte);
+            if (byte == 0xFFu) out.push_back(0x00u);
+        }
+    };
+    auto encode_block = [&](const float blk[64], const uint8_t qtab[64], const HuffTab& hdc, const HuffTab& hac, int& prev_dc) {
+        float tmp[64];
+        for (int r = 0; r < 8; ++r) {
+            for (int u = 0; u < 8; ++u) {
+                float s = 0.0f;
+                for (int x = 0; x < 8; ++x) s += blk[r * 8 + x] * cos_t[u][x];
+                tmp[r * 8 + u] = s * ((u == 0) ? inv_s2 : 1.0f) * 0.5f;
+            }
+        }
+        int zz[64];
+        for (int v = 0; v < 8; ++v) {
+            float cv = (v == 0) ? inv_s2 : 1.0f;
+            for (int u = 0; u < 8; ++u) {
+                float s = 0.0f;
+                for (int r = 0; r < 8; ++r) s += tmp[r * 8 + u] * cos_t[v][r];
+                float val = s * cv * 0.5f;
+                uint8_t zi = kZigZag[v * 8 + u];
+                zz[zi] = static_cast<int>(std::lround(val / static_cast<float>(qtab[zi])));
+            }
+        }
+        auto bit_len_and_code = [](int v, int& nbits, uint32_t& bits) {
+            int av = (v < 0) ? -v : v;
+            nbits = 0;
+            while (av > 0) { ++nbits; av >>= 1; }
+            bits = (v < 0) ? static_cast<uint32_t>(v + ((1 << nbits) - 1)) : static_cast<uint32_t>(v);
+        };
+        int diff = zz[0] - prev_dc;
+        prev_dc = zz[0];
+        int nb = 0; uint32_t bc = 0u;
+        bit_len_and_code(diff, nb, bc);
+        emit_bits(hdc.code[nb], hdc.bits[nb]);
+        if (nb > 0) emit_bits(bc, nb);
+
+        int last_nz = 63;
+        while (last_nz > 0 && zz[last_nz] == 0) --last_nz;
+        int run = 0;
+        for (int i = 1; i <= last_nz; ++i) {
+            if (zz[i] == 0) {
+                ++run;
+                if (run == 16) { emit_bits(hac.code[0xF0u], hac.bits[0xF0u]); run = 0; }
+            } else {
+                bit_len_and_code(zz[i], nb, bc);
+                uint8_t sym = static_cast<uint8_t>((run << 4) | nb);
+                emit_bits(hac.code[sym], hac.bits[sym]);
+                emit_bits(bc, nb);
+                run = 0;
+            }
+        }
+        if (last_nz < 63) emit_bits(hac.code[0x00u], hac.bits[0x00u]);
+    };
+
+    int dc_y = 0, dc_cb = 0, dc_cr = 0;
+    float by_b[64], bcb_b[64], bcr_b[64];
+    for (uint32_t y0 = 0u; y0 < H; y0 += 8u) {
+        for (uint32_t x0 = 0u; x0 < W; x0 += 8u) {
+            for (uint32_t dy = 0u; dy < 8u; ++dy) {
+                uint32_t sy = std::min(H - 1u, y0 + dy);
+                for (uint32_t dx = 0u; dx < 8u; ++dx) {
+                    uint32_t sx = std::min(W - 1u, x0 + dx);
+                    const float* sp = rgb.data() + (static_cast<size_t>(sy) * W + sx) * 3u;
+                    float r = (std::isfinite(sp[0]) ? std::max(0.0f, std::min(1.0f, sp[0])) : 0.0f) * 255.0f;
+                    float g = (std::isfinite(sp[1]) ? std::max(0.0f, std::min(1.0f, sp[1])) : 0.0f) * 255.0f;
+                    float b = (std::isfinite(sp[2]) ? std::max(0.0f, std::min(1.0f, sp[2])) : 0.0f) * 255.0f;
+                    by_b[dy * 8u + dx]  =  0.2990f * r + 0.5870f * g + 0.1140f * b - 128.0f;
+                    bcb_b[dy * 8u + dx] = -0.168736f * r - 0.331264f * g + 0.5000f * b;
+                    bcr_b[dy * 8u + dx] =  0.5000f * r - 0.418688f * g - 0.081312f * b;
+                }
+            }
+            encode_block(by_b,  qy, h_dc_y, h_ac_y, dc_y);
+            encode_block(bcb_b, qc, h_dc_c, h_ac_c, dc_cb);
+            encode_block(bcr_b, qc, h_dc_c, h_ac_c, dc_cr);
+        }
+    }
+    if (bitcnt > 0) emit_bits((1u << (8 - bitcnt)) - 1u, 8 - bitcnt);
+    put_marker(0xD9u); /* EOI */
+
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    bool ok = (std::fwrite(out.data(), 1, out.size(), f) == out.size());
+    std::fclose(f);
+    return ok;
+}
+
 static void print_image_stats_and_save(
     const char* pipeline, const char* mode, const char* qlabel,
     uint32_t W_img, uint32_t H_img, uint32_t steps, size_t dit_bytes,
     double te_ms, double dit_load_ms, double dit_ms, double vae_enc_ms, double vae_dec_ms,
     const std::vector<float>& out_rgb, const std::string& out_path, const std::string& psnr_ref,
     double edit_mae, bool nax_on, bool fp16_nax, bool& ok_out,
-    uint32_t teacache_skips = 0u, float teacache_thresh = 0.0f)
+    uint32_t teacache_skips = 0u, float teacache_thresh = 0.0f,
+    const std::string& explicit_fmt = "")
 {
     double sum = 0.0, sq = 0.0;
     size_t finite_cnt = 0;
@@ -130,9 +471,25 @@ static void print_image_stats_and_save(
     }
     double mean = sum / static_cast<double>(out_rgb.size());
     double stdv = std::sqrt(std::max(0.0, sq / static_cast<double>(out_rgb.size()) - mean * mean));
+    bool save_ok = true;
     if (!out_path.empty()) {
-        FILE* f = std::fopen(out_path.c_str(), "wb");
-        if (f) { std::fwrite(out_rgb.data(), 4, out_rgb.size(), f); std::fclose(f); }
+        std::string fmt = resolve_diff_output_format(out_path, explicit_fmt);
+        if (fmt == "png") {
+            save_ok = write_rgb_f32_as_png(out_path, out_rgb, W_img, H_img);
+        } else if (fmt == "jpeg") {
+            save_ok = write_rgb_f32_as_jpeg(out_path, out_rgb, W_img, H_img, 92);
+        } else {
+            FILE* f = std::fopen(out_path.c_str(), "wb");
+            if (f) {
+                save_ok = (std::fwrite(out_rgb.data(), 4, out_rgb.size(), f) == out_rgb.size());
+                std::fclose(f);
+            } else {
+                save_ok = false;
+            }
+        }
+        if (!save_ok) {
+            std::fprintf(stderr, "[DIFF-IO] failed writing %s output to '%s'\n", fmt.c_str(), out_path.c_str());
+        }
     }
     double psnr = 0.0, cos_sim = 0.0;
     bool has_ref = compute_psnr_cosine(out_rgb, psnr_ref, psnr, cos_sim);
@@ -145,7 +502,7 @@ static void print_image_stats_and_save(
     if (teacache_thresh > 0.0f) std::printf(" teacache_skipped=%u/%u", teacache_skips, steps);
     if (has_ref) std::printf(" psnr=%.2fdB cos=%.6f", psnr, cos_sim);
     std::printf("\n");
-    ok_out = (finite_cnt == out_rgb.size() && stdv > 0.005);
+    ok_out = (save_ok && finite_cnt == out_rgb.size() && stdv > 0.005);
 }
 
 /* ============================================================================
@@ -289,7 +646,8 @@ static bool run_causal_decoder_te_mtl(
         [enc setBuffer:b_x offset:0 atIndex:4];
         [enc setBytes:&ep length:sizeof(ep) atIndex:5];
         [enc dispatchThreads:MTLSizeMake(cfg.H, L_txt, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        [enc endEncoding]; [cb commit];
+        if (!ctx.wait_cb(cb, "causal_te_emb")) return false;
     }
 
     for (uint32_t li = 0; li < max_layer; ++li) {
@@ -362,7 +720,8 @@ static bool run_causal_decoder_te_mtl(
             [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:b_o offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2]; [enc setBytes:&rg length:sizeof(rg) atIndex:3];
             [enc dispatchThreads:MTLSizeMake(L_txt * cfg.H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "causal_te_layer")) return false;
 
             for (size_t ti = 0; ti < cfg.tap_layers.size(); ++ti) {
                 if (cfg.tap_layers[ti] == li) {
@@ -391,7 +750,8 @@ static bool run_causal_decoder_te_mtl(
             [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:fn offset:0 atIndex:1]; [enc setBuffer:b_out offset:0 atIndex:2];
             [enc setBytes:&rp length:sizeof(rp) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(L_txt, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "causal_te_final_norm")) return false;
         } else {
             std::memcpy([b_out contents], [b_x contents], static_cast<size_t>(L_txt) * cfg.H * 4);
         }
@@ -443,7 +803,8 @@ static bool run_t5_xxl_mtl(
         [enc setBuffer:(emb.b ? emb.b : ctx.dummy) offset:0 atIndex:2]; [enc setBuffer:b_ids offset:0 atIndex:3];
         [enc setBuffer:b_x offset:0 atIndex:4]; [enc setBytes:&ep length:sizeof(ep) atIndex:5];
         [enc dispatchThreads:MTLSizeMake(H, L_txt, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        [enc endEncoding]; [cb commit];
+        if (!ctx.wait_cb(cb, "t5_emb")) return false;
     }
 
     /* Block-0 shared relative attention bias [32, 64] (supports quantized MFLUX-Q8 too!) */
@@ -465,7 +826,8 @@ static bool run_t5_xxl_mtl(
             [enc setBuffer:(rb_emb.b ? rb_emb.b : ctx.dummy) offset:0 atIndex:2]; [enc setBuffer:b_bidx offset:0 atIndex:3];
             [enc setBuffer:b_pe offset:0 atIndex:4]; [enc setBytes:&ep length:sizeof(ep) atIndex:5];
             [enc dispatchThreads:MTLSizeMake(NH, 32u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "t5_rel_bias")) return false;
             const float* h_pe = static_cast<const float*>([b_pe contents]);
             float* h_rb = static_cast<float*>([b_rb contents]);
             for (uint32_t q = 0; q < L_txt; ++q)
@@ -529,7 +891,8 @@ static bool run_t5_xxl_mtl(
             [enc setComputePipelineState:ctx.p_res_g];
             [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:b_o offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2]; [enc setBytes:&rg length:sizeof(rg) atIndex:3];
             [enc dispatchThreads:MTLSizeMake(L_txt * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "t5_layer")) return false;
         }
     }
     id<MTLBuffer> fn = load_vec_f32_alias_mtl(ctx.dev, st, "final_layer_norm.weight", "encoder.final_layer_norm.weight", tb);
@@ -538,7 +901,8 @@ static bool run_t5_xxl_mtl(
     [enc setComputePipelineState:ctx.p_rms];
     [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:fn offset:0 atIndex:1]; [enc setBuffer:b_out_4096 offset:0 atIndex:2]; [enc setBytes:&rp length:sizeof(rp) atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake(L_txt, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    [enc endEncoding]; [cb commit];
+    if (!ctx.wait_cb(cb, "t5_final_norm")) return false;
     te_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return true;
 }
@@ -598,7 +962,8 @@ static bool run_clip_l_mtl(
         [enc setComputePipelineState:ctx.p_add_row];
         [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:b_pe offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2]; [enc setBytes:&arp length:sizeof(arp) atIndex:3];
         [enc dispatchThreads:MTLSizeMake(S * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        [enc endEncoding]; [cb commit];
+        if (!ctx.wait_cb(cb, "clip_emb")) return false;
     }
 
     for (uint32_t li = 0; li < 12u; ++li) {
@@ -648,7 +1013,8 @@ static bool run_clip_l_mtl(
             [enc setComputePipelineState:ctx.p_res_g];
             [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:b_o offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2]; [enc setBytes:&rg length:sizeof(rg) atIndex:3];
             [enc dispatchThreads:MTLSizeMake(S * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "clip_layer")) return false;
         }
     }
     id<MTLBuffer> fnw = load_vec_f32_mtl(ctx.dev, st, "text_model.final_layer_norm.weight", tb);
@@ -659,7 +1025,8 @@ static bool run_clip_l_mtl(
     [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:fnw offset:0 atIndex:1]; [enc setBuffer:fnb offset:0 atIndex:2];
     [enc setBuffer:ctx.dummy offset:0 atIndex:3]; [enc setBuffer:b_n offset:0 atIndex:4]; [enc setBytes:&ln length:sizeof(ln) atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    [enc endEncoding]; [cb commit];
+    if (!ctx.wait_cb(cb, "clip_final_norm")) return false;
 
     const float* hn = static_cast<const float*>([b_n contents]);
     std::memcpy([b_pooled_768 contents], hn + static_cast<size_t>(argmax_idx) * H, H * 4);
@@ -852,19 +1219,25 @@ static int run_flux2_pipeline_mtl(
             }
         }
 
+        uint32_t start_step = 0u;
         if (is_edit) {
             std::memcpy(static_cast<float*>([b_lat_in contents]) + static_cast<size_t>(N_tgt) * 128u, ref_lat_n128.data(), ref_lat_n128.size() * 4);
+            if (ctx.has_edit_strength) {
+                start_step = resolve_edit_start_step(true, ctx.edit_strength, steps);
+                mix_edit_latent_for_strength(lat, ref_lat_n128, sigmas[start_step]);
+            }
         }
+        tea.reset(teacache_thresh, (steps > start_step) ? (steps - start_step) : 1u);
 
         auto td0 = std::chrono::steady_clock::now();
-        for (uint32_t st_i = 0; st_i < steps; ++st_i) {
+        for (uint32_t st_i = start_step; st_i < steps; ++st_i) {
             float sig = sigmas[st_i], sig_nxt = sigmas[st_i + 1u];
             host_timestep_sinusoidal(sig * 1000.0f, 256u, static_cast<float*>([b_t256 contents]));
             if (has_guid) host_timestep_sinusoidal((guidance > 0.0f ? guidance : 4.0f) * 1000.0f, 256u, static_cast<float*>([b_g256 contents]));
             std::memcpy([b_lat_in contents], lat.data(), lat.size() * 4);
 
-            const bool cache_fill = use_kv_cache && (st_i == 0u);
-            const bool cache_read = use_kv_cache && (st_i > 0u);
+            const bool cache_fill = use_kv_cache && (st_i == start_step);
+            const bool cache_read = use_kv_cache && (st_i > start_step);
             const uint32_t cur_img = cache_read ? N_tgt : N_img;
             const uint32_t cur_sq  = L_txt + cur_img;
             const uint32_t cur_sk  = S_tot;
@@ -907,8 +1280,9 @@ static int run_flux2_pipeline_mtl(
                 [enc setBuffer:b_img offset:0 atIndex:0]; [enc setBuffer:ctx.dummy offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2];
                 [enc setBuffer:b_mi offset:0 atIndex:3]; [enc setBuffer:b_tea_mod0 offset:0 atIndex:4]; [enc setBytes:&lnm0 length:sizeof(lnm0) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(N_tgt, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-                reuse_tea = tea.should_skip(st_i, static_cast<const float*>([b_tea_mod0 contents]), static_cast<size_t>(N_tgt) * D);
+                [enc endEncoding]; [cb commit];
+                if (!ctx.wait_cb(cb, "flux2_teacache")) return 1;
+                reuse_tea = tea.should_skip(st_i - start_step, static_cast<const float*>([b_tea_mod0 contents]), static_cast<size_t>(N_tgt) * D);
                 cb = [ctx.queue commandBuffer];
                 enc = [cb computeCommandEncoder];
             }
@@ -1112,7 +1486,8 @@ static int run_flux2_pipeline_mtl(
             ctx.encode_adaln_linears(enc, b_all, txt_byte_off, nil, nil, b_mo, b_n_img,
                                      N_tgt, D, 1e-6f, false, false, false, true, true, 0u, D, 0u, &out_p, 1u);
 
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "flux2_step")) return 1;
             const float* v_pred = static_cast<const float*>([b_vout contents]);
             float dt = sig_nxt - sig;
             for (size_t i = 0; i < lat.size(); ++i) lat[i] += dt * v_pred[i];
@@ -1134,7 +1509,7 @@ static int run_flux2_pipeline_mtl(
     print_image_stats_and_save("flux2", mode.c_str(), qlabel, W_img, H_img, steps, dit_bytes,
                                te_ms, dit_load_ms, dit_ms, vae_enc_ms, vae_dec_ms,
                                out_rgb, out_path, psnr_ref, edit_mae, ctx.has_m5_nax, ctx.force_nax_fp16, ok,
-                               tea_skips, teacache_thresh);
+                               tea_skips, teacache_thresh, ctx.out_format);
     return ok ? 0 : 2;
 }
 
@@ -1361,7 +1736,8 @@ static int run_zimage_pipeline_mtl(
             [enc setBuffer:b_cap_pad_in offset:0 atIndex:0]; [enc setBuffer:cap_norm0 offset:0 atIndex:1]; [enc setBuffer:b_cap_n offset:0 atIndex:2]; [enc setBytes:&rp length:sizeof(rp) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(L_cap_pad, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             ctx.encode_linear(enc, cap_emb1, b_cap_n, 0, b_cap, 0, L_cap_pad);
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "zimage_ctx_proj")) return 1;
             if (c_pad_tok && L_cap_pad > L_cap_ori) {
                 const float* pt = static_cast<const float*>([c_pad_tok contents]);
                 float* cd = static_cast<float*>([b_cap contents]);
@@ -1371,7 +1747,8 @@ static int run_zimage_pipeline_mtl(
             id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
             for (uint32_t i = 0; i < n_ref; ++i)
                 encode_zimage_block(ctx, enc2, ctx_ref[i], b_cap, b_n, b_q, b_k, b_v, b_att, b_o, b_w1, b_w3, b_mod, b_temb, b_ccos, b_csin, L_cap_pad, D, NH, HD, FFN);
-            [enc2 endEncoding]; [cb2 commit]; [cb2 waitUntilCompleted];
+            [enc2 endEncoding]; [cb2 commit];
+            if (!ctx.wait_cb(cb2, "zimage_ctx_ref")) return 1;
         }
 
         /* Linear shifted schedule (shift=3.0 default for Z-Image-Turbo) */
@@ -1412,7 +1789,8 @@ static int run_zimage_pipeline_mtl(
                 [enc0 dispatchThreads:MTLSizeMake(1024u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 ctx.encode_linear(enc0, t_lin2, b_t1024, 0, b_temb, 0, 1u);
                 ctx.encode_linear(enc0, x_emb, b_img_p, 0, b_img, 0, N_img_pad);
-                [enc0 endEncoding]; [cb0 commit]; [cb0 waitUntilCompleted];
+                [enc0 endEncoding]; [cb0 commit];
+                if (!ctx.wait_cb(cb0, "zimage_step_emb")) return 1;
                 if (x_pad_tok && N_img_pad > N_img_ori) {
                     const float* pt = static_cast<const float*>([x_pad_tok contents]);
                     float* xd = static_cast<float*>([b_img contents]);
@@ -1433,7 +1811,8 @@ static int run_zimage_pipeline_mtl(
                 [enct setBuffer:(noise_ref[0].has_mod ? b_mod : ctx.dummy) offset:0 atIndex:2]; [enct setBuffer:b_tea_mod0 offset:0 atIndex:3];
                 [enct setBytes:&rmm0 length:sizeof(rmm0) atIndex:4];
                 [enct dispatchThreadgroups:MTLSizeMake(N_img_ori, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enct endEncoding]; [cbt commit]; [cbt waitUntilCompleted];
+                [enct endEncoding]; [cbt commit];
+                if (!ctx.wait_cb(cbt, "zimage_teacache")) return 1;
                 reuse_tea = tea.should_skip(st_i, static_cast<const float*>([b_tea_mod0 contents]), static_cast<size_t>(N_img_ori) * D);
             }
 
@@ -1498,7 +1877,8 @@ static int run_zimage_pipeline_mtl(
                                      N_img_ori, D, 1e-6f, false, false, false, true, false, 0u, D, 0u, &fin_p, 1u);
 
             [enc endEncoding];
-            [cb commit]; [cb waitUntilCompleted];
+            [cb commit];
+            if (!ctx.wait_cb(cb, "zimage_step")) return 1;
 
             /* Unpatchify & NEGATE FinalLayer output! */
             const float* fout = static_cast<const float*>([b_fout contents]);
@@ -1523,7 +1903,7 @@ static int run_zimage_pipeline_mtl(
     print_image_stats_and_save("zimage", "txt2img", qlabel, W_img, H_img, steps, dit_bytes,
                                te_ms, dit_load_ms, dit_ms, 0.0, vae_dec_ms,
                                out_rgb, out_path, psnr_ref, 0.0, ctx.has_m5_nax, ctx.force_nax_fp16, ok,
-                               tea_skips, teacache_thresh);
+                               tea_skips, teacache_thresh, ctx.out_format);
     return ok ? 0 : 2;
 }
 
@@ -1681,10 +2061,18 @@ static int run_flux1_pipeline_mtl(
         tea.reset(teacache_thresh, steps);
         bool has_tea_res = false;
 
-        if (is_edit) std::memcpy(static_cast<float*>([b_lat_in contents]) + static_cast<size_t>(N_tgt) * 64u, ref_lat_n64.data(), ref_lat_n64.size() * 4);
+        uint32_t start_step = 0u;
+        if (is_edit) {
+            std::memcpy(static_cast<float*>([b_lat_in contents]) + static_cast<size_t>(N_tgt) * 64u, ref_lat_n64.data(), ref_lat_n64.size() * 4);
+            if (ctx.has_edit_strength) {
+                start_step = resolve_edit_start_step(true, ctx.edit_strength, steps);
+                mix_edit_latent_for_strength(lat_n64, ref_lat_n64, sigmas[start_step]);
+            }
+        }
+        tea.reset(teacache_thresh, (steps > start_step) ? (steps - start_step) : 1u);
 
         auto td0 = std::chrono::steady_clock::now();
-        for (uint32_t st_i = 0; st_i < steps; ++st_i) {
+        for (uint32_t st_i = start_step; st_i < steps; ++st_i) {
             float sig = sigmas[st_i], sig_nxt = sigmas[st_i + 1u];
             host_timestep_sinusoidal(sig * 1000.0f, 256u, static_cast<float*>([b_t256 contents]));
             if (has_guid) host_timestep_sinusoidal((guidance > 0.0f ? guidance : 3.5f) * 1000.0f, 256u, static_cast<float*>([b_g256 contents]));
@@ -1739,8 +2127,9 @@ static int run_flux1_pipeline_mtl(
                 [enc setBuffer:b_img offset:0 atIndex:0]; [enc setBuffer:ctx.dummy offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2];
                 [enc setBuffer:b_mi offset:0 atIndex:3]; [enc setBuffer:b_tea_mod0 offset:0 atIndex:4]; [enc setBytes:&lnm0 length:sizeof(lnm0) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(N_tgt, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-                reuse_tea = tea.should_skip(st_i, static_cast<const float*>([b_tea_mod0 contents]), static_cast<size_t>(N_tgt) * D);
+                [enc endEncoding]; [cb commit];
+                if (!ctx.wait_cb(cb, "flux1_teacache")) return 1;
+                reuse_tea = tea.should_skip(st_i - start_step, static_cast<const float*>([b_tea_mod0 contents]), static_cast<size_t>(N_tgt) * D);
                 cb = [ctx.queue commandBuffer];
                 enc = [cb computeCommandEncoder];
             }
@@ -1901,7 +2290,8 @@ static int run_flux1_pipeline_mtl(
             MtlDiffCtx::PreQuantProj out_p = { &proj_out, b_vout, 0u };
             ctx.encode_adaln_linears(enc, b_all, txt_byte_off, nil, nil, b_mo, b_ni,
                                      N_tgt, D, 1e-6f, false, false, false, true, true, 0u, D, 0u, &out_p, 1u);
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "flux1_step")) return 1;
 
             const float* vp = static_cast<const float*>([b_vout contents]);
             float dt = sig_nxt - sig;
@@ -1927,7 +2317,7 @@ static int run_flux1_pipeline_mtl(
     print_image_stats_and_save("flux1", mode.c_str(), qlabel, W_img, H_img, steps, dit_bytes,
                                te1_ms + te2_ms, dit_load_ms, dit_ms, vae_enc_ms, vae_dec_ms,
                                out_rgb, out_path, psnr_ref, 0.0, ctx.has_m5_nax, ctx.force_nax_fp16, ok,
-                               tea_skips, teacache_thresh);
+                               tea_skips, teacache_thresh, ctx.out_format);
     return ok ? 0 : 2;
 }
 
@@ -2162,7 +2552,8 @@ static int run_flux3_pipeline_mtl(
                 ctx.encode_linear(enc, smod_img, b_img_v, 0, b_smi, 0, 1u);
                 ctx.encode_linear(enc, smod_txt, b_ctx_v, 0, b_smt, 0, 1u);
                 ctx.encode_linear(enc, norm_out_lin, b_img_v, 0, b_mo, 0, 1u);
-                [enc endEncoding]; [cb0 commit]; [cb0 waitUntilCompleted];
+                [enc endEncoding]; [cb0 commit];
+                if (!ctx.wait_cb(cb0, "flux3_time_mod")) return 1;
                 /* Broadcast per-mode single-stream modulations into b_smod[S_tot, 3*D] */
                 const float* hsmi = static_cast<const float*>([b_smi contents]);
                 const float* hsmt = static_cast<const float*>([b_smt contents]);
@@ -2184,7 +2575,8 @@ static int run_flux3_pipeline_mtl(
                 [enc setBuffer:b_img offset:0 atIndex:0]; [enc setBuffer:ctx.dummy offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2];
                 [enc setBuffer:b_emi offset:0 atIndex:3]; [enc setBuffer:b_tea_mod0 offset:0 atIndex:4]; [enc setBytes:&lnm0 length:sizeof(lnm0) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(N_img, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                [enc endEncoding]; [cb commit];
+                if (!ctx.wait_cb(cb, "flux3_teacache")) return 1;
                 reuse_tea = tea.should_skip(st_i, static_cast<const float*>([b_tea_mod0 contents]), static_cast<size_t>(N_img) * D);
                 cb = [ctx.queue commandBuffer];
                 enc = [cb computeCommandEncoder];
@@ -2245,7 +2637,8 @@ static int run_flux3_pipeline_mtl(
             MtlDiffCtx::PreQuantProj out_p = { &proj_out, b_vout, 0u };
             ctx.encode_adaln_linears(enc, b_all, 0u, nil, nil, b_mo, b_n,
                                      N_img, D, 1e-6f, false, false, false, true, true, 0u, D, 0u, &out_p, 1u);
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "flux3_step")) return 1;
 
             const float* vp = static_cast<const float*>([b_vout contents]);
             float dt = tn_v - tc_v;
@@ -2262,7 +2655,7 @@ static int run_flux3_pipeline_mtl(
     print_image_stats_and_save("flux3", mode.c_str(), qlabel, W_img, H_img, steps, dit_bytes,
                                te_ms, dit_load_ms, dit_ms, 0.0, vae_dec_ms,
                                out_rgb, out_path, psnr_ref, 0.0, ctx.has_m5_nax, ctx.force_nax_fp16, ok,
-                               tea_skips, teacache_thresh);
+                               tea_skips, teacache_thresh, ctx.out_format);
     return ok ? 0 : 2;
 }
 
@@ -2488,7 +2881,7 @@ static int run_ideogram4_pipeline_mtl(
 
         auto run_pass = [&](const MtlIdeo4Net& net, bool is_cond, uint32_t st_i, float t_val,
                             id<MTLBuffer> b_vout, id<MTLBuffer> b_tea_snap, id<MTLBuffer> b_tea_res,
-                            bool& has_tea_res, bool& skip_step_io) {
+                            bool& has_tea_res, bool& skip_step_io) -> bool {
             uint32_t S = is_cond ? S_cond : N_img;
             uint32_t img_off_tok = is_cond ? L_txt : 0u;
             size_t img_off_b = static_cast<size_t>(img_off_tok) * D * 4;
@@ -2535,7 +2928,8 @@ static int run_ideogram4_pipeline_mtl(
                     [enc setBuffer:b_h offset:img_off_b atIndex:0]; [enc setBuffer:net.layers[0].an1 offset:0 atIndex:1];
                     [enc setBuffer:b_mod offset:0 atIndex:2]; [enc setBuffer:b_n offset:0 atIndex:3]; [enc setBytes:&rmp length:sizeof(rmp) atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake(N_img, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    [enc endEncoding]; [cb commit];
+                    if (!ctx.wait_cb(cb, "ideo4_teacache")) return false;
                     skip_step_io = tea.should_skip(st_i, static_cast<const float*>([b_n contents]), static_cast<size_t>(N_img) * D);
                     skip_blocks = skip_step_io && has_tea_res;
                     cb = [ctx.queue commandBuffer];
@@ -2653,7 +3047,8 @@ static int run_ideogram4_pipeline_mtl(
             ctx.encode_adaln_linears(enc, b_h, img_off_b, nil, nil, b_fmod, b_n,
                                      N_img, D, 1e-6f, false, false, false, true, false, 0u, D, 0u, &fin_p, 1u);
             [enc endEncoding];
-            [cb commit]; [cb waitUntilCompleted];
+            [cb commit];
+            return ctx.wait_cb(cb, is_cond ? "ideo4_cond" : "ideo4_uncond");
         };
 
         auto td0 = std::chrono::steady_clock::now();
@@ -2662,11 +3057,11 @@ static int run_ideogram4_pipeline_mtl(
             float tv = t_vals[si], sv = s_vals[si];
             std::memcpy([b_z contents], z.data(), z.size() * 4);
             bool skip_step = false;
-            run_pass(cond_net, true, st_i, tv, b_vpos, b_tea_snap_c, b_tea_res_c, has_tea_res_c, skip_step);
+            if (!run_pass(cond_net, true, st_i, tv, b_vpos, b_tea_snap_c, b_tea_res_c, has_tea_res_c, skip_step)) return 1;
             const float* vp = static_cast<const float*>([b_vpos contents]);
             float dt = sv - tv;
             if (use_uncond) {
-                run_pass(uncond_net, false, st_i, tv, b_vneg, b_tea_snap_u, b_tea_res_u, has_tea_res_u, skip_step);
+                if (!run_pass(uncond_net, false, st_i, tv, b_vneg, b_tea_snap_u, b_tea_res_u, has_tea_res_u, skip_step)) return 1;
                 const float* vn = static_cast<const float*>([b_vneg contents]);
                 float g = (guidance > 0.0f) ? guidance : 7.0f;
                 for (size_t i = 0; i < z.size(); ++i) z[i] += dt * (g * vp[i] + (1.0f - g) * vn[i]);
@@ -2698,7 +3093,7 @@ static int run_ideogram4_pipeline_mtl(
     print_image_stats_and_save("ideogram4", "txt2img", qlabel, W_img, H_img, steps, dit_bytes,
                                te_ms, dit_load_ms, dit_ms, 0.0, vae_dec_ms,
                                out_rgb, out_path, psnr_ref, 0.0, ctx.has_m5_nax, ctx.force_nax_fp16, ok,
-                               tea_skips, teacache_thresh);
+                               tea_skips, teacache_thresh, ctx.out_format);
     return ok ? 0 : 2;
 }
 
@@ -2902,8 +3297,24 @@ static int run_qwen_image_pipeline_mtl(
         const size_t img_bat_bytes  = static_cast<size_t>(N_img_b) * D * 4u;
         const size_t vout_half_bytes = static_cast<size_t>(N_img) * 64u * 4u;
 
+        uint32_t start_step = 0u;
+        if (mode == "edit" && ctx.has_edit_strength && !ref_lat_c16.empty()) {
+            start_step = resolve_edit_start_step(true, ctx.edit_strength, steps);
+            std::vector<float> ref_lat_n64(static_cast<size_t>(N_img) * 64u);
+            for (uint32_t py = 0; py < Hp; ++py)
+                for (uint32_t px = 0; px < Wp; ++px) {
+                    float* dst = ref_lat_n64.data() + static_cast<size_t>(py * Wp + px) * 64u;
+                    for (uint32_t c = 0; c < 16u; ++c)
+                        for (uint32_t dy = 0; dy < 2u; ++dy)
+                            for (uint32_t dx = 0; dx < 2u; ++dx)
+                                dst[c * 4u + dy * 2u + dx] = ref_lat_c16[(static_cast<size_t>(c) * H_lat + (py * 2u + dy)) * W_lat + (px * 2u + dx)];
+                }
+            mix_edit_latent_for_strength(lat_n64, ref_lat_n64, sigmas[start_step]);
+        }
+        tea.reset(teacache_thresh, (steps > start_step) ? (steps - start_step) : 1u);
+
         auto td0 = std::chrono::steady_clock::now();
-        for (uint32_t st_i = 0; st_i < steps; ++st_i) {
+        for (uint32_t st_i = start_step; st_i < steps; ++st_i) {
             float sig = sigmas[st_i], sig_nxt = sigmas[st_i + 1u];
             host_timestep_sinusoidal(sig * 1000.0f, 256u, static_cast<float*>([b_t256 contents]));
             {
@@ -2939,8 +3350,9 @@ static int run_qwen_image_pipeline_mtl(
                 [enc setBuffer:b_img offset:cond_img_off atIndex:0]; [enc setBuffer:ctx.dummy offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2];
                 [enc setBuffer:b_mi offset:0 atIndex:3]; [enc setBuffer:b_ni offset:0 atIndex:4]; [enc setBytes:&lnp length:sizeof(lnp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(N_img, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-                skip_blocks = tea.should_skip(st_i, static_cast<const float*>([b_ni contents]), static_cast<size_t>(N_img) * D) && has_tea_res;
+                [enc endEncoding]; [cb commit];
+                if (!ctx.wait_cb(cb, "qwen_image_teacache")) return 1;
+                skip_blocks = tea.should_skip(st_i - start_step, static_cast<const float*>([b_ni contents]), static_cast<size_t>(N_img) * D) && has_tea_res;
                 cb = [ctx.queue commandBuffer];
                 enc = [cb computeCommandEncoder];
             }
@@ -3139,7 +3551,8 @@ static int run_qwen_image_pipeline_mtl(
             if (use_cfg) {
                 ctx.encode_cfg_combine_norm(enc, b_vout_bat, 0u, b_vout_bat, vout_half_bytes, b_vout_cfg, 0u, N_img, 64u, guidance);
             }
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "qwen_image_step")) return 1;
 
             const float* vp = static_cast<const float*>([(use_cfg ? b_vout_cfg : b_vout_bat) contents]);
             float dt = sig_nxt - sig;
@@ -3164,9 +3577,9 @@ static int run_qwen_image_pipeline_mtl(
     if (!run_mtl_wan_vae3d_decode(ctx, vae_path, lat_cthw, 1u, H_lat, W_lat, out_rgb, vae_dec_ms)) return 1;
     bool ok = false;
     print_image_stats_and_save("qwen_image", mode.c_str(), qlabel, W_img, H_img, steps, dit_bytes,
-                               te_ms, dit_load_ms, dit_ms, 0.0, vae_dec_ms,
+                               te_ms, dit_load_ms, dit_ms, vae_enc_ms, vae_dec_ms,
                                out_rgb, out_path, psnr_ref, 0.0, ctx.has_m5_nax, ctx.force_nax_fp16, ok,
-                               tea_skips, teacache_thresh);
+                               tea_skips, teacache_thresh, ctx.out_format);
     return ok ? 0 : 2;
 }
 
@@ -3318,7 +3731,8 @@ static int run_ernie_image_pipeline_mtl(
                 [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:blks[0].sa_ln offset:0 atIndex:1];
                 [enc setBuffer:b_mod offset:0 atIndex:2]; [enc setBuffer:b_n offset:0 atIndex:3]; [enc setBytes:&rmp length:sizeof(rmp) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(N_img, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                [enc endEncoding]; [cb commit];
+                if (!ctx.wait_cb(cb, "ernie_teacache")) return 1;
                 skip_blocks = tea.should_skip(st_i, static_cast<const float*>([b_n contents]), static_cast<size_t>(N_img) * D) && has_tea_res;
                 cb = [ctx.queue commandBuffer];
                 enc = [cb computeCommandEncoder];
@@ -3399,7 +3813,8 @@ static int run_ernie_image_pipeline_mtl(
             MtlDiffCtx::PreQuantProj out_p = { &fin_lin, b_vout, 0u };
             ctx.encode_adaln_linears(enc, b_x, 0u, nil, nil, b_mo, b_n,
                                      N_img, D, 1e-6f, false, false, false, true, true, 0u, D, 0u, &out_p, 1u);
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "ernie_step")) return 1;
 
             const float* vp = static_cast<const float*>([b_vout contents]);
             float dt = sig_nxt - sig;
@@ -3416,7 +3831,7 @@ static int run_ernie_image_pipeline_mtl(
     print_image_stats_and_save("ernie_image", "txt2img", qlabel, W_img, H_img, steps, dit_bytes,
                                te_ms, dit_load_ms, dit_ms, 0.0, vae_dec_ms,
                                out_rgb, out_path, psnr_ref, 0.0, ctx.has_m5_nax, ctx.force_nax_fp16, ok,
-                               tea_skips, teacache_thresh);
+                               tea_skips, teacache_thresh, ctx.out_format);
     return ok ? 0 : 2;
 }
 
@@ -3477,7 +3892,7 @@ static bool run_mtl_qwen21_vae_decode(
             }
 
         auto run_res2d = [&](const std::string& p, id<MTLBuffer> bx, id<MTLBuffer> by,
-                             id<MTLBuffer> bt1, id<MTLBuffer> bt2, uint32_t& C_cur, uint32_t h, uint32_t w) {
+                             id<MTLBuffer> bt1, id<MTLBuffer> bt2, uint32_t& C_cur, uint32_t h, uint32_t w) -> bool {
             @autoreleasepool {
                 id<MTLBuffer> g1 = load_vec_f32_alias_mtl(ctx.dev, st, p + ".norm1.gamma", p + ".norm1.weight", tb);
                 id<MTLBuffer> g2 = load_vec_f32_alias_mtl(ctx.dev, st, p + ".norm2.gamma", p + ".norm2.weight", tb);
@@ -3514,18 +3929,21 @@ static bool run_mtl_qwen21_vae_decode(
                 [enc setComputePipelineState:ctx.p_res_g];
                 [enc setBuffer:by offset:0 atIndex:0]; [enc setBuffer:bt2 offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2]; [enc setBytes:&rg length:sizeof(rg) atIndex:3];
                 [enc dispatchThreads:MTLSizeMake(c2.C_out * hw, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                [enc endEncoding]; [cb commit];
+                if (!ctx.wait_cb(cb, "qwen21_vae_res2d")) return false;
                 C_cur = c2.C_out;
+                return true;
             }
         };
 
-        auto decode_tile_2d = [&](const float* z_in, uint32_t th, uint32_t tw, std::vector<float>& tile_rgb) {
+        auto decode_tile_2d = [&](const float* z_in, uint32_t th, uint32_t tw, std::vector<float>& tile_rgb) -> bool {
             uint32_t H_t = th * 16u, W_t = tw * 16u;
             /* Max activation size across stages: 288 * H_t * W_t (up_blocks.3 out -> up_blocks.4 in) */
             size_t max_act = std::max<size_t>(static_cast<size_t>(288u) * H_t * W_t, static_cast<size_t>(1152u) * (th * 4u) * (tw * 4u));
             id<MTLBuffer> b_a = ctx.alloc_f32(max_act), b_b = ctx.alloc_f32(max_act);
             id<MTLBuffer> b_t1 = ctx.alloc_f32(max_act), b_t2 = ctx.alloc_f32(max_act);
             id<MTLBuffer> b_orig = ctx.alloc_f32(max_act);
+            if (!b_a || !b_b || !b_t1 || !b_t2 || !b_orig) return false;
             std::memcpy([b_a contents], z_in, static_cast<size_t>(64u) * th * tw * 4u);
 
             uint32_t h = th, w = tw, C = 1152u;
@@ -3537,13 +3955,15 @@ static bool run_mtl_qwen21_vae_decode(
                 id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 encode_conv2d(ctx, enc, pqc, b_a, b_b, h, w, 0, 0, 0, 0, 1u);
                 encode_conv2d(ctx, enc, cin, b_b, b_a, h, w, 1, 1, 1, 1, 1u);
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                [enc endEncoding]; [cb commit];
+                if (!ctx.wait_cb(cb, "qwen21_vae_in")) return false;
             }
             /* Mid block: resnet0 -> single-head ChannelNorm+QKV attention -> resnet1 */
-            run_res2d("decoder.mid_block.resnets.0", b_a, b_b, b_t1, b_t2, C, h, w);
+            if (!run_res2d("decoder.mid_block.resnets.0", b_a, b_b, b_t1, b_t2, C, h, w)) return false;
             std::swap(b_a, b_b);
             run_mtl_wan_mid_attn3d(ctx, st, "decoder.mid_block.attentions.0", b_a, C, 1u, h, w, tb);
-            run_res2d("decoder.mid_block.resnets.1", b_a, b_b, b_t1, b_t2, C, h, w);
+            if (ctx.gpu_faulted) return false;
+            if (!run_res2d("decoder.mid_block.resnets.1", b_a, b_b, b_t1, b_t2, C, h, w)) return false;
             std::swap(b_a, b_b);
 
             /* 5 Residual UpBlocks: temporal_upsample = [true, true, true, false, false] */
@@ -3556,10 +3976,11 @@ static bool run_mtl_qwen21_vae_decode(
                     id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
                     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
                     [bl copyFromBuffer:b_a sourceOffset:0 toBuffer:b_orig destinationOffset:0 size:static_cast<size_t>(C_in_blk) * h * w * 4u];
-                    [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    [bl endEncoding]; [cb commit];
+                    if (!ctx.wait_cb(cb, "qwen21_vae_copy")) return false;
                 }
                 for (uint32_t ri = 0; ri < 3u; ++ri) {
-                    run_res2d(bp + ".resnets." + std::to_string(ri), b_a, b_b, b_t1, b_t2, C, h, w);
+                    if (!run_res2d(bp + ".resnets." + std::to_string(ri), b_a, b_b, b_t1, b_t2, C, h, w)) return false;
                     std::swap(b_a, b_b);
                 }
                 if (has_up) {
@@ -3579,7 +4000,8 @@ static bool run_mtl_qwen21_vae_decode(
                     [enc setComputePipelineState:ctx.p_q21_dup];
                     [enc setBuffer:b_orig offset:0 atIndex:0]; [enc setBuffer:b_a offset:0 atIndex:1]; [enc setBytes:&dp length:sizeof(dp) atIndex:2];
                     [enc dispatchThreads:MTLSizeMake(us.C_out * h2 * w2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    [enc endEncoding]; [cb commit];
+                    if (!ctx.wait_cb(cb, "qwen21_vae_up")) return false;
                     C = us.C_out; h = h2; w = w2;
                 }
             }
@@ -3593,7 +4015,8 @@ static bool run_mtl_qwen21_vae_decode(
                 [enc setBuffer:b_a offset:0 atIndex:0]; [enc setBuffer:ng offset:0 atIndex:1]; [enc setBuffer:b_b offset:0 atIndex:2]; [enc setBytes:&wp length:sizeof(wp) atIndex:3];
                 [enc dispatchThreads:MTLSizeMake(hw, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 encode_conv2d(ctx, enc, cout, b_b, b_a, h, w, 1, 1, 1, 1, 1u);
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                [enc endEncoding]; [cb commit];
+                if (!ctx.wait_cb(cb, "qwen21_vae_out")) return false;
             }
             const float* chw = static_cast<const float*>([b_a contents]);
             size_t hw = static_cast<size_t>(h) * w;
@@ -3601,10 +4024,11 @@ static bool run_mtl_qwen21_vae_decode(
             for (size_t i = 0; i < hw; ++i)
                 for (uint32_t c = 0; c < 3u; ++c)
                     tile_rgb[i * 3u + c] = std::max(-1.0f, std::min(1.0f, chw[static_cast<size_t>(c) * hw + i])) * 0.5f + 0.5f;
+            return true;
         };
 
         if (H_img <= 512u && W_img <= 512u) {
-            decode_tile_2d(z_full.data(), H_lat, W_lat, out_rgb_hwc);
+            if (!decode_tile_2d(z_full.data(), H_lat, W_lat, out_rgb_hwc)) return false;
         } else {
             const uint32_t tile_lat = 32u, ov_lat = 4u, step_lat = tile_lat - ov_lat;
             out_rgb_hwc.assign(static_cast<size_t>(H_img) * W_img * 3u, 0.0f);
@@ -3623,7 +4047,7 @@ static bool run_mtl_qwen21_vae_decode(
                             std::memcpy(&z_tile[(static_cast<size_t>(c) * th + y) * tw],
                                         &z_full[(static_cast<size_t>(c) * H_lat + (ty0 + y)) * W_lat + tx0], tw * 4u);
                     std::vector<float> t_rgb;
-                    decode_tile_2d(z_tile.data(), th, tw, t_rgb);
+                    if (!decode_tile_2d(z_tile.data(), th, tw, t_rgb)) return false;
                     uint32_t py0 = ty0 * 16u, px0 = tx0 * 16u, pH = th * 16u, pW = tw * 16u, blend = ov_lat * 16u;
                     for (uint32_t y = 0u; y < pH; ++y) {
                         float wy = 1.0f;
@@ -3867,8 +4291,10 @@ static int run_qwen_image21_pipeline_mtl(
                 [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:b_o offset:0 atIndex:1]; [enc setBuffer:b_mod offset:0 atIndex:2]; [enc setBytes:&rg2 length:sizeof(rg2) atIndex:3];
                 [enc dispatchThreads:MTLSizeMake(L_txt * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            const bool pref_ok = ctx.wait_cb(cb, "qwen21_txt_prefix");
             ctx.force_nax_fp16 = prev_fp16;
+            if (!pref_ok) return 1;
         }
 
         /* 2. Denoising Loop over Image Tokens Only (reusing cached Text K/V + DiffTeaCache!) */
@@ -3905,7 +4331,8 @@ static int run_qwen_image21_pipeline_mtl(
                 [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:ctx.dummy offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2];
                 [enc setBuffer:b_mod offset:0 atIndex:3]; [enc setBuffer:b_n offset:0 atIndex:4]; [enc setBytes:&lnp length:sizeof(lnp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(N_img, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                [enc endEncoding]; [cb commit];
+                if (!ctx.wait_cb(cb, "qwen21_teacache")) return 1;
                 skip_blocks = tea.should_skip(st_i, static_cast<const float*>([b_n contents]), static_cast<size_t>(N_img) * D) && has_tea_res;
                 cb = [ctx.queue commandBuffer];
                 enc = [cb computeCommandEncoder];
@@ -3996,7 +4423,8 @@ static int run_qwen_image21_pipeline_mtl(
             MtlDiffCtx::PreQuantProj out_p = { &proj_out, b_vout, 0u };
             ctx.encode_adaln_linears(enc, b_x, 0u, nil, nil, b_mo, b_n,
                                      N_img, D, 1e-6f, false, false, false, true, false, 0u, D, 0u, &out_p, 1u);
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "qwen21_step")) return 1;
 
             const float* vp = static_cast<const float*>([b_vout contents]);
             float dt = sig_nxt - sig;
@@ -4013,6 +4441,6 @@ static int run_qwen_image21_pipeline_mtl(
     print_image_stats_and_save("qwen_image21", "txt2img", qlabel, W_img, H_img, steps, dit_bytes,
                                te_ms, dit_load_ms, dit_ms, 0.0, vae_dec_ms,
                                out_rgb, out_path, psnr_ref, 0.0, ctx.has_m5_nax, ctx.force_nax_fp16, ok,
-                               tea_skips, teacache_thresh);
+                               tea_skips, teacache_thresh, ctx.out_format);
     return ok ? 0 : 2;
 }

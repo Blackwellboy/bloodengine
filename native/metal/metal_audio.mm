@@ -26,10 +26,15 @@
 #include "../include/be_metal_aot.h"
 #include "../common/be_parakeet_common.h"
 
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
+#include <sys/resource.h>
+#include <unistd.h>
 #include <unordered_set>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -56,7 +61,7 @@ inline float gelu_f(float x) {
 inline float apply_act(float x, uint act) {
     if (act == 1u) return silu_f(x);
     if (act == 2u) return gelu_f(x);
-    if (act == 3u) return tanh(x);
+    if (act == 3u) return metal::precise::tanh(clamp(x, -15.0f, 15.0f));
     return x;
 }
 
@@ -164,7 +169,7 @@ kernel void be_a_linear_f16_sg(
     if (m0 >= p.M || n0 >= p.N) return;
 
     /* 5,120 B (5.0 KiB <= 8 KiB GOLD 4 TG/c, 0 bank conflicts): sA[32*40] + sB[32*40] half aliased with sC[32*36] float */
-    threadgroup float sh_mem[32][40];
+    alignas(16) threadgroup float sh_mem[32][40];
     threadgroup half  *sA = (threadgroup half *)&sh_mem[0][0];
     threadgroup half  *sB = sA + 32u * 40u;
 
@@ -563,8 +568,8 @@ kernel void be_a_flash_sdpa_d64(
 
     /* 5,696 B total (5.56 KiB <= 8 KiB GOLD 4 TG/c, 0 BC, 0 B alloca):
      * sh_kv[32*34] float (4,352 B) aliases sKV[32*68] half (4,352 B), sS[16*36] float (2,304 B), & sOut[16*68] float (4,352 B)! */
-    threadgroup float sh_kv[32 * 34];
-    threadgroup half  sP[16 * 36];             /* 1,152 B */
+    alignas(16) threadgroup float sh_kv[32 * 34];
+    alignas(16) threadgroup half  sP[16 * 36];             /* 1,152 B */
     threadgroup float sM[16], sL[16], sA[16];  /*   192 B */
     threadgroup half  *sKV = (threadgroup half *)&sh_kv[0];
     threadgroup float *sS  = &sh_kv[0];
@@ -931,14 +936,14 @@ kernel void be_a_dequant_q4_to_f16(
     float b  = float(bi[ulong(row) * ng + g]);
     uint pk  = w_q4[idx];
     device half *out = dst + ulong(row) * p.K + k;
-    out[0] = half(fma(float(pk & 15u), s, b));
-    out[1] = half(fma(float((pk >> 4u) & 15u), s, b));
-    out[2] = half(fma(float((pk >> 8u) & 15u), s, b));
-    out[3] = half(fma(float((pk >> 12u) & 15u), s, b));
-    out[4] = half(fma(float((pk >> 16u) & 15u), s, b));
-    out[5] = half(fma(float((pk >> 20u) & 15u), s, b));
-    out[6] = half(fma(float((pk >> 24u) & 15u), s, b));
-    out[7] = half(fma(float((pk >> 28u) & 15u), s, b));
+    out[0] = half(clamp(fma(float(pk & 15u), s, b), -65504.0f, 65504.0f));
+    out[1] = half(clamp(fma(float((pk >> 4u) & 15u), s, b), -65504.0f, 65504.0f));
+    out[2] = half(clamp(fma(float((pk >> 8u) & 15u), s, b), -65504.0f, 65504.0f));
+    out[3] = half(clamp(fma(float((pk >> 12u) & 15u), s, b), -65504.0f, 65504.0f));
+    out[4] = half(clamp(fma(float((pk >> 16u) & 15u), s, b), -65504.0f, 65504.0f));
+    out[5] = half(clamp(fma(float((pk >> 20u) & 15u), s, b), -65504.0f, 65504.0f));
+    out[6] = half(clamp(fma(float((pk >> 24u) & 15u), s, b), -65504.0f, 65504.0f));
+    out[7] = half(clamp(fma(float((pk >> 28u) & 15u), s, b), -65504.0f, 65504.0f));
 }
 
 kernel void be_a_dequant_i8_to_f16(
@@ -1073,8 +1078,8 @@ kernel void be_a_flash_sdpa_d64_batched(
     device const float *v_b = v + ulong(bi) * p.Sk * Dkv;
     device float *o_b       = out + ulong(bi) * p.Sq * Dq;
 
-    threadgroup float sh_kv[32 * 34];
-    threadgroup half  sP[16 * 36];
+    alignas(16) threadgroup float sh_kv[32 * 34];
+    alignas(16) threadgroup half  sP[16 * 36];
     threadgroup float sM[16], sL[16], sA[16];
     threadgroup half  *sKV = (threadgroup half *)&sh_kv[0];
     threadgroup float *sS  = &sh_kv[0];
@@ -1438,7 +1443,7 @@ inline float nax_gelu(float x) {
 inline float nax_act(float x, uint act) {
     if (act == 1u) return nax_silu(x);
     if (act == 2u) return nax_gelu(x);
-    if (act == 3u) return tanh(x);
+    if (act == 3u) return metal::precise::tanh(clamp(x, -15.0f, 15.0f));
     return x;
 }
 
@@ -1499,6 +1504,60 @@ kernel void be_a_nax_f16_64x128(
 /* ============================================================================
  * 3. Unified Metal Audio Context (M5 NAX + M1-M4 Metal 3.2 + GEMV + AOT)
  * ============================================================================ */
+static void be_audio_install_process_guards() {
+    std::signal(SIGPIPE, SIG_IGN);
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+        rlim_t target = 65536;
+        if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < target) target = rl.rlim_max;
+        if (rl.rlim_cur < target) {
+            struct rlimit next = rl;
+            next.rlim_cur = target;
+            if (setrlimit(RLIMIT_NOFILE, &next) != 0) {
+                rlim_t fallback = (rlim_t)10240;
+#ifdef OPEN_MAX
+                if ((rlim_t)OPEN_MAX > fallback) fallback = (rlim_t)OPEN_MAX;
+#endif
+                if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < fallback) fallback = rl.rlim_max;
+                if (rl.rlim_cur < fallback) {
+                    next.rlim_cur = fallback;
+                    (void)setrlimit(RLIMIT_NOFILE, &next);
+                }
+            }
+        }
+    }
+}
+
+struct BeAudioLatencyGuard {
+    id<NSObject> tok = nil;
+    BeAudioLatencyGuard() {
+        tok = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                              reason:@"BloodEngine Metal Audio Inference"];
+    }
+    ~BeAudioLatencyGuard() {
+        if (tok) [[NSProcessInfo processInfo] endActivity:tok];
+    }
+    BeAudioLatencyGuard(const BeAudioLatencyGuard&) = delete;
+    BeAudioLatencyGuard& operator=(const BeAudioLatencyGuard&) = delete;
+};
+
+static inline bool be_audio_wait_cb(id<MTLCommandBuffer> cb, const char* tag = "audio") {
+    if (!cb) {
+        fprintf(stderr, "[AUDIO-METAL] nil command buffer for '%s'\n", tag ? tag : "cb");
+        return false;
+    }
+    [cb waitUntilCompleted];
+    if ([cb status] != MTLCommandBufferStatusCompleted) {
+        NSError* err = [cb error];
+        fprintf(stderr, "[AUDIO-METAL] command buffer '%s' failed (status=%ld): %s\n",
+                tag ? tag : "cb", (long)[cb status],
+                err ? [[err localizedDescription] UTF8String] : "unknown GPU/watchdog error");
+        return false;
+    }
+    return true;
+}
+
 enum AudioQuantMode : uint32_t { AQ_F16 = 0u, AQ_INT8 = 1u, AQ_Q4 = 2u };
 
 static const char* audio_quant_name(AudioQuantMode qm) {
@@ -1561,6 +1620,7 @@ struct MtlAudioCtx {
         dev = MTLCreateSystemDefaultDevice();
         if (!dev) return false;
         queue = [dev newCommandQueue];
+        if (!queue) return false;
         aot_cache = std::make_unique<BeMetalAotLibraryCache>(dev);
 
         auto t_sh0 = std::chrono::steady_clock::now();
@@ -1611,6 +1671,8 @@ struct MtlAudioCtx {
         p_relatt_b  = mk("be_a_relpos_sdpa_batched");
         p_dwbn_b    = mk("be_a_dwconv_bn_silu_batched");
         dummy       = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        if (!dummy) return false;
+        memset([dummy contents], 0, 64);
 
         has_nax = be_metal_device_supports_nax(dev);
         if (has_nax) {
@@ -1642,18 +1704,24 @@ struct MtlAudioCtx {
         return ok;
     }
 
-    void ensure_nax_x(size_t elems) {
+    bool ensure_nax_x(size_t elems) {
         if (elems > nax_x_cap) {
+            id<MTLBuffer> nb = [dev newBufferWithLength:elems * 2 options:MTLResourceStorageModeShared];
+            if (!nb) return false;
+            b_nax_xh = nb;
             nax_x_cap = elems;
-            b_nax_xh  = [dev newBufferWithLength:nax_x_cap * 2 options:MTLResourceStorageModeShared];
         }
+        return (b_nax_xh != nil);
     }
 
-    void ensure_deq_w(size_t elems) {
+    bool ensure_deq_w(size_t elems) {
         if (elems > deq_w_cap) {
+            id<MTLBuffer> nb = [dev newBufferWithLength:elems * 2 options:MTLResourceStorageModeShared];
+            if (!nb) return false;
+            b_deq_w = nb;
             deq_w_cap = elems;
-            b_deq_w = [dev newBufferWithLength:deq_w_cap * 2 options:MTLResourceStorageModeShared];
         }
+        return (b_deq_w != nil);
     }
 
     AudioLin make_lin(const std::vector<float>& w, const std::vector<float>* bias, uint32_t N, uint32_t K,
@@ -1661,6 +1729,7 @@ struct MtlAudioCtx {
     {
         AudioLin L;
         L.N = N; L.K = K;
+        if (N == 0u || K == 0u || w.size() < (size_t)N * K) return L;
         bool quantized = false;
         if (qmode == AQ_Q4 && !keep_f16_for_emb && K >= 32u && (K & 31u) == 0u) {
             uint32_t gs = ((K & 63u) == 0u) ? 64u : 32u;
@@ -1669,6 +1738,10 @@ struct MtlAudioCtx {
             L.w_q4  = [dev newBufferWithLength:(size_t)N * kw * 4 options:MTLResourceStorageModeShared];
             L.q4_sc = [dev newBufferWithLength:(size_t)N * ng * 2 options:MTLResourceStorageModeShared];
             L.q4_bi = [dev newBufferWithLength:(size_t)N * ng * 2 options:MTLResourceStorageModeShared];
+            if (!L.w_q4 || !L.q4_sc || !L.q4_bi) {
+                L.w_q4 = nil; L.q4_sc = nil; L.q4_bi = nil;
+                return L;
+            }
             uint32_t* qp = (uint32_t*)[L.w_q4 contents];
             __fp16* sp = (__fp16*)[L.q4_sc contents];
             __fp16* bp = (__fp16*)[L.q4_bi contents];
@@ -1704,6 +1777,10 @@ struct MtlAudioCtx {
             L.i8_gs = gs;
             L.w_i8 = [dev newBufferWithLength:(size_t)N * K options:MTLResourceStorageModeShared];
             L.w_sc = [dev newBufferWithLength:(size_t)N * ng * 4 options:MTLResourceStorageModeShared];
+            if (!L.w_i8 || !L.w_sc) {
+                L.w_i8 = nil; L.w_sc = nil;
+                return L;
+            }
             int8_t* qi = (int8_t*)[L.w_i8 contents];
             float* sc = (float*)[L.w_sc contents];
             for (uint32_t r = 0; r < N; ++r) {
@@ -1727,6 +1804,7 @@ struct MtlAudioCtx {
         }
         if (!quantized || keep_f16_for_emb) {
             L.w_f16 = [dev newBufferWithLength:(size_t)N * K * 2 options:MTLResourceStorageModeShared];
+            if (!L.w_f16) return L;
             __fp16* dh = (__fp16*)[L.w_f16 contents];
             for (size_t i = 0; i < (size_t)N * K; ++i) {
                 float v = w[i];
@@ -1779,7 +1857,7 @@ struct MtlAudioCtx {
         /* Unpack group-wise Q4 or INT8 (gs=64/32) weights to FP16 scratch for M5 NAX FP16 (58 TFLOPS) or Metal 3 SG GEMM */
         id<MTLBuffer> w_half = L.w_f16;
         if (!w_half && L.w_q4) {
-            ensure_deq_w((size_t)L.N * L.K);
+            if (!ensure_deq_w((size_t)L.N * L.K)) return;
             struct { uint32_t N, K, gs; } dp = { L.N, L.K, L.q4_gs };
             [enc setComputePipelineState:p_deq_q4];
             [enc setBuffer:L.w_q4 offset:0 atIndex:0]; [enc setBuffer:L.q4_sc offset:0 atIndex:1];
@@ -1788,7 +1866,7 @@ struct MtlAudioCtx {
             [enc dispatchThreads:MTLSizeMake((size_t)L.N * (L.K >> 3u), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             w_half = b_deq_w;
         } else if (!w_half && L.w_i8) {
-            ensure_deq_w((size_t)L.N * L.K);
+            if (!ensure_deq_w((size_t)L.N * L.K)) return;
             struct { uint32_t N, K, gs; } dp = { L.N, L.K, L.i8_gs };
             [enc setComputePipelineState:p_deq_i8];
             [enc setBuffer:L.w_i8 offset:0 atIndex:0]; [enc setBuffer:L.w_sc offset:0 atIndex:1];
@@ -1796,8 +1874,8 @@ struct MtlAudioCtx {
             [enc dispatchThreads:MTLSizeMake((size_t)L.N * (L.K >> 2u), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             w_half = b_deq_w;
         }
-        if (has_nax && M >= 32u && L.N >= 32u && L.K >= 64u && (L.K & 15u) == 0u) {
-            ensure_nax_x((size_t)M * L.K);
+        if (!w_half) return;
+        if (has_nax && M >= 32u && L.N >= 32u && L.K >= 64u && (L.K & 15u) == 0u && ensure_nax_x((size_t)M * L.K)) {
             uint32_t nx = M * L.K;
             [enc setComputePipelineState:p_nax_f2h];
             [enc setBuffer:xb offset:xoff atIndex:0];
@@ -3087,12 +3165,13 @@ static int run_parakeet(MtlAudioCtx& ctx, const std::string& model_dir, const st
                     std::swap(cur_x, cur_n);
                 }
                 ctx.enc_lin(enc, jenc_l, cur_x, 0, b_jenc, 0, B_valid);
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                [enc endEncoding]; [cb commit];
+                return be_audio_wait_cb(cb, "parakeet_enc");
             };
 
-            if (opts.profile_ms && batch[0].win_idx == 0u) run_gpu_enc(); /* warm up GPU clocks & caches */
+            if (opts.profile_ms && batch[0].win_idx == 0u && !run_gpu_enc()) return 1; /* warm up GPU clocks & caches */
             auto t_enc0 = std::chrono::steady_clock::now();
-            run_gpu_enc();
+            if (!run_gpu_enc()) return 1;
             gpu_enc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enc0).count();
 
             auto t_dec0 = std::chrono::steady_clock::now();
@@ -3297,7 +3376,8 @@ static int run_whisper(MtlAudioCtx& ctx, const std::string& model_dir, const std
             ctx.enc_lin(enc, dl[i].ck, b_en, 0, cross_k[i], 0, M_enc);
             ctx.enc_lin(enc, dl[i].cv, b_en, 0, cross_v[i], 0, M_enc);
         }
-        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        [enc endEncoding]; [cb commit];
+        return be_audio_wait_cb(cb, "whisper_enc");
     };
 
     bool multi = (V >= 51865u);
@@ -3317,6 +3397,11 @@ static int run_whisper(MtlAudioCtx& ctx, const std::string& model_dir, const std
     id<MTLBuffer> b_da  = [ctx.dev newBufferWithLength:D * 4 options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_dff = [ctx.dev newBufferWithLength:FF_dec * 4 options:MTLResourceStorageModeShared];
     id<MTLBuffer> b_log = [ctx.dev newBufferWithLength:V * 4 options:MTLResourceStorageModeShared];
+
+    if (!b_dx || !b_dn || !b_dq || !b_da || !b_dff || !b_log) {
+        fprintf(stderr, "[AUDIO-METAL] failed to allocate Whisper decoder buffers\n");
+        return 1;
+    }
 
     double mel_ms = 0.0, enc_ms = 0.0, dec_ms = 0.0;
     std::vector<uint32_t> gen_toks;
@@ -3343,9 +3428,9 @@ static int run_whisper(MtlAudioCtx& ctx, const std::string& model_dir, const std
             }
             mel_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_mel0).count();
 
-            if (opts.profile_ms && wi0 == 0u) run_enc_batch(bw);
+            if (opts.profile_ms && wi0 == 0u && !run_enc_batch(bw)) return 1;
             auto t_enc0 = std::chrono::steady_clock::now();
-            run_enc_batch(bw);
+            if (!run_enc_batch(bw)) return 1;
             enc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enc0).count();
 
             /* Autoregressive Decoder per window using its batched cross-KV slice, preserving exact seam deduplication */
@@ -3396,7 +3481,8 @@ static int run_whisper(MtlAudioCtx& ctx, const std::string& model_dir, const std
                         ctx.enc_ln(enc, b_dx, dec_lnw, dec_lnb, b_dn, 1u, D);
                         ctx.enc_lin(enc, out_l, b_dn, 0, b_log, 0, 1u);
                     }
-                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    [enc endEncoding]; [cb commit];
+                    if (!be_audio_wait_cb(cb, "whisper_dec")) return 1;
                     ++pos;
                     if (need_logit) {
                         const float* lg = (const float*)[b_log contents];
@@ -3689,12 +3775,13 @@ static int run_moonshine(MtlAudioCtx& ctx, const std::string& model_dir, const s
                     ctx.enc_lin(enc, dl[i].ck, b_en, 0, cross_k[i], 0, bw * T3);
                     ctx.enc_lin(enc, dl[i].cv, b_en, 0, cross_v[i], 0, bw * T3);
                 }
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                [enc endEncoding]; [cb commit];
+                return be_audio_wait_cb(cb, "moonshine_enc");
             };
 
-            if (opts.profile_ms && wi == 0u) run_enc_batch();
+            if (opts.profile_ms && wi == 0u && !run_enc_batch()) return 1;
             auto t_enc0 = std::chrono::steady_clock::now();
-            run_enc_batch();
+            if (!run_enc_batch()) return 1;
             enc_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enc0).count();
 
             for (uint32_t b = 0; b < bw; ++b) {
@@ -3750,7 +3837,8 @@ static int run_moonshine(MtlAudioCtx& ctx, const std::string& model_dir, const s
                     }
                     ctx.enc_ln(enc, b_dx, dec_lnw, dec_lnb, b_dn, 1u, D);
                     ctx.enc_lin(enc, out_l, b_dn, 0, b_log, 0, 1u);
-                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    [enc endEncoding]; [cb commit];
+                    if (!be_audio_wait_cb(cb, "moonshine_dec")) return 1;
 
                     const float* lg = (const float*)[b_log contents];
                     uint32_t best = 0; float bv = -1e30f;
@@ -3794,6 +3882,7 @@ static int run_moonshine(MtlAudioCtx& ctx, const std::string& model_dir, const s
  * 8. Main + Comprehensive M5 NAX / Metal 3 Selftest
  * ============================================================================ */
 int main(int argc, char** argv) {
+    be_audio_install_process_guards();
     @autoreleasepool {
         std::string model_dir, wav_path, arch = "auto", quant = "f16";
         AudioRunOpts run_opts;
@@ -3848,10 +3937,14 @@ int main(int argc, char** argv) {
         else if (quant == "q4") qm = AQ_Q4;
         else { fprintf(stderr, "Unsupported --quant '%s' (expected f16|int8|q4)\n", quant.c_str()); return 2; }
 
+        BeAudioLatencyGuard latency_guard;
+        (void)latency_guard;
+
         MtlAudioCtx ctx;
         if (!ctx.init(qm, metal_aot_on)) { fprintf(stderr, "Metal Audio init failed\n"); return 1; }
 
         if (selftest) {
+            bool cb_ok = true;
             auto run_lin_check = [&](uint32_t M, uint32_t N, uint32_t K, double& gemm_e, double& gemv_e) {
                 std::vector<float> hw(N * K), hb(N), hx(M * K);
                 for (uint32_t i = 0; i < N * K; ++i) hw[i] = sinf((float)i * 0.13f) * 0.5f;
@@ -3861,12 +3954,14 @@ int main(int argc, char** argv) {
                 AudioLin L = ctx.make_lin(hw, &hb, N, K, wb);
                 id<MTLBuffer> bx = [ctx.dev newBufferWithBytes:hx.data() length:M * K * 4 options:MTLResourceStorageModeShared];
                 id<MTLBuffer> by = [ctx.dev newBufferWithLength:M * N * 4 options:MTLResourceStorageModeShared];
+                if (!bx || !by) { cb_ok = false; gemm_e = 1.0; gemv_e = 1.0; return; }
                 float* hy = (float*)[by contents];
                 for (uint32_t i = 0; i < M * N; ++i) hy[i] = 0.2f;
                 id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 ctx.enc_lin(enc, L, bx, 0, by, 0, M, 1u, 0.5f);
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                [enc endEncoding]; [cb commit];
+                if (!be_audio_wait_cb(cb, "selftest_gemm")) { cb_ok = false; gemm_e = 1.0; gemv_e = 1.0; return; }
                 gemm_e = 0.0;
                 for (uint32_t m = 0; m < M; ++m) for (uint32_t n = 0; n < N; ++n) {
                     double acc = hb[n];
@@ -3875,12 +3970,14 @@ int main(int argc, char** argv) {
                     gemm_e = std::max(gemm_e, fabs((double)hy[m * N + n] - ref));
                 }
                 id<MTLBuffer> by1 = [ctx.dev newBufferWithLength:N * 4 options:MTLResourceStorageModeShared];
+                if (!by1) { cb_ok = false; gemv_e = 1.0; return; }
                 float* hy1 = (float*)[by1 contents];
                 for (uint32_t i = 0; i < N; ++i) hy1[i] = 0.0f;
                 id<MTLCommandBuffer> cb2 = [ctx.queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
                 ctx.enc_lin(enc2, L, bx, 0, by1, 0, 1u, 2u /* GELU */, 0.0f);
-                [enc2 endEncoding]; [cb2 commit]; [cb2 waitUntilCompleted];
+                [enc2 endEncoding]; [cb2 commit];
+                if (!be_audio_wait_cb(cb2, "selftest_gemv")) { cb_ok = false; gemv_e = 1.0; return; }
                 gemv_e = 0.0;
                 for (uint32_t n = 0; n < N; ++n) {
                     double acc = hb[n];
@@ -3913,7 +4010,8 @@ int main(int argc, char** argv) {
                 id<MTLComputeCommandEncoder> enco = [cbo computeCommandEncoder];
                 ctx.enc_lin(enco, Lo, bx, 0, by, 0, Mo, 0u, 0.0f);
                 ctx.enc_lin(enco, Lo, bx, 0, by1, 0, 1u, 0u, 0.0f);
-                [enco endEncoding]; [cbo commit]; [cbo waitUntilCompleted];
+                [enco endEncoding]; [cbo commit];
+                if (!be_audio_wait_cb(cbo, "selftest_outlier")) cb_ok = false;
                 const float* hy = (const float*)[by contents];
                 const float* hy1 = (const float*)[by1 contents];
                 for (uint32_t m = 0; m < Mo; ++m) for (uint32_t n = 0; n < No; ++n) {
@@ -4045,7 +4143,8 @@ int main(int argc, char** argv) {
                     [encf setBuffer:bv offset:0 atIndex:2]; [encf setBuffer:bo_r offset:0 atIndex:3];
                     [encf setBytes:&sp length:sizeof(sp) atIndex:4];
                     [encf dispatchThreadgroups:MTLSizeMake(Hq, Sq, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                    [encf endEncoding]; [cbf commit]; [cbf waitUntilCompleted];
+                    [encf endEncoding]; [cbf commit];
+                    if (!be_audio_wait_cb(cbf, "selftest_flash64")) cb_ok = false;
                     const float* of = (const float*)[bo_f contents];
                     const float* or_ = (const float*)[bo_r contents];
                     for (size_t i = 0; i < hq.size(); ++i) {
@@ -4085,7 +4184,8 @@ int main(int argc, char** argv) {
                     [encf setBuffer:bv offset:0 atIndex:2]; [encf setBuffer:bo_r offset:0 atIndex:3];
                     [encf setBytes:&sp length:sizeof(sp) atIndex:4];
                     [encf dispatchThreadgroups:MTLSizeMake(Hq, Sq, B52) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                    [encf endEncoding]; [cbf commit]; [cbf waitUntilCompleted];
+                    [encf endEncoding]; [cbf commit];
+                    if (!be_audio_wait_cb(cbf, "selftest_flash52")) cb_ok = false;
                     const float* of = (const float*)[bo_f contents];
                     const float* or_ = (const float*)[bo_r contents];
                     double& dst_err = (causal == 0u) ? flash52_err : flash52_causal_err;
@@ -4126,7 +4226,8 @@ int main(int argc, char** argv) {
                     [encd setBuffer:bv offset:0 atIndex:2]; [encd setBuffer:bo_r offset:0 atIndex:3];
                     [encd setBytes:&sp length:sizeof(sp) atIndex:4];
                     [encd dispatchThreadgroups:MTLSizeMake(Hq, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                    [encd endEncoding]; [cbd commit]; [cbd waitUntilCompleted];
+                    [encd endEncoding]; [cbd commit];
+                    if (!be_audio_wait_cb(cbd, "selftest_sdpa_dec")) cb_ok = false;
                     const float* od = (const float*)[bo_d contents];
                     const float* or_ = (const float*)[bo_r contents];
                     for (size_t i = 0; i < hq.size(); ++i) sdpa_dec_err = std::max(sdpa_dec_err, fabs((double)od[i] - (double)or_[i]));
@@ -4314,7 +4415,8 @@ int main(int argc, char** argv) {
                             ctx.enc_lin(enc, mls[l].f1, ben, 0, bff, 0, Se, 2u, 0.0f);
                             ctx.enc_lin(enc, mls[l].f2, bff, 0, benc, 0, Se, 0u, 1.0f);
                         }
-                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        [enc endEncoding]; [cb commit];
+                        if (!be_audio_wait_cb(cb, "selftest_serial4")) cb_ok = false;
                         if (out_save) {
                             const float* p = (const float*)[benc contents];
                             memcpy(out_save->data() + (size_t)b * Se * De, p, (size_t)Se * De * 4u);
@@ -4356,7 +4458,8 @@ int main(int argc, char** argv) {
                         ctx.enc_lin(enc, mls[l].f1, ben, 0, bff, 0, Bw * Se, 2u, 0.0f);
                         ctx.enc_lin(enc, mls[l].f2, bff, 0, benc, 0, Bw * Se, 0u, 1.0f);
                     }
-                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    [enc endEncoding]; [cb commit];
+                    if (!be_audio_wait_cb(cb, "selftest_batched4")) cb_ok = false;
                     if (out_save) {
                         const float* p = (const float*)[benc contents];
                         memcpy(out_save->data(), p, (size_t)Bw * Se * De * 4u);
@@ -4411,7 +4514,8 @@ int main(int argc, char** argv) {
                     [em setComputePipelineState:ctx.p_rope_b];
                     [em setBuffer:bmx_b offset:0 atIndex:0]; [em setBytes:&rpb length:sizeof(rpb) atIndex:1];
                     [em dispatchThreads:MTLSizeMake(rotm >> 1u, Hm2, Bw * Tm2) threadsPerThreadgroup:MTLSizeMake(16, 4, 1)];
-                    [em endEncoding]; [cbm commit]; [cbm waitUntilCompleted];
+                    [em endEncoding]; [cbm commit];
+                    if (!be_audio_wait_cb(cbm, "selftest_moon_batch")) cb_ok = false;
                     const float* ps = (const float*)[bmx_s contents];
                     const float* pb = (const float*)[bmx_b contents];
                     for (size_t i = 0; i < mx.size(); ++i) batch4_err = std::max(batch4_err, fabs((double)ps[i] - (double)pb[i]));
@@ -4508,7 +4612,8 @@ int main(int argc, char** argv) {
                         [ep setBuffer:brv offset:0 atIndex:2]; [ep setBuffer:bsdb offset:0 atIndex:3]; [ep setBytes:&spb length:sizeof(spb) atIndex:4];
                         [ep dispatchThreadgroups:MTLSizeMake(Hr, Tr, Bw) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     }
-                    [ep endEncoding]; [cbp commit]; [cbp waitUntilCompleted];
+                    [ep endEncoding]; [cbp commit];
+                    if (!be_audio_wait_cb(cbp, "selftest_para_batch")) cb_ok = false;
                     const float *p_c2s = (const float*)[bc2s contents], *p_c2b = (const float*)[bc2o contents];
                     for (size_t i = 0; i < (size_t)Bw * To_p * Wo_p * Cop; ++i) batch4_err = std::max(batch4_err, fabs((double)p_c2s[i] - (double)p_c2b[i]));
                     const float *p_ros = (const float*)[bros contents], *p_rob = (const float*)[brob contents];
@@ -4594,7 +4699,7 @@ int main(int argc, char** argv) {
             double lim_m = (qm == AQ_Q4) ? 0.18 : ((qm == AQ_INT8) ? 2e-2 : 5e-3);
             double lim_v = (qm == AQ_Q4) ? 0.35 : ((qm == AQ_INT8) ? 2e-2 : 5e-3);
             double lim_o = (qm == AQ_Q4) ? 1e-2 : ((qm == AQ_INT8) ? 1e-3 : 5e-4);
-            bool ok = (gemm_err < lim_m && gemv_err < lim_v && moon_gemm_err < lim_m * 1.5 &&
+            bool ok = (cb_ok && gemm_err < lim_m && gemv_err < lim_v && moon_gemm_err < lim_m * 1.5 &&
                        moon_gemv_err < lim_v * 1.5 && outlier_err < lim_o && flash64_err < 3e-3 &&
                        flash52_err < 1e-4 && flash52_causal_err < 3e-3 && sdpa_dec_err < 1e-5 &&
                        win_ok && pcm_ok && pcm_err < 1e-4 && batch4_ok && vad_ok && ts_ok);

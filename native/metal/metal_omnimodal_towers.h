@@ -90,7 +90,7 @@ kernel void be_omni_safe_gelu_tanh_f16(
 {
     if (idx >= n) return;
     float v = float(x[idx]);
-    y[idx] = half(omni_safe_gelu_tanh_f32(v));
+    y[idx] = half(clamp(omni_safe_gelu_tanh_f32(v), -65504.0f, 65504.0f));
 }
 
 kernel void be_omni_safe_gelu_tanh_bf16(
@@ -318,7 +318,7 @@ kernel void be_omni_gemma4_vis_layernorm(
     uint sg [[simdgroup_index_in_threadgroup]])
 {
     if (m >= p.M) return;
-    threadgroup float sm0[8], sm1[8];
+    alignas(16) threadgroup float sm0[8], sm1[8];
     device const float *xm = x + ulong(m) * p.D;
     device float *ym = y + ulong(m) * p.D;
     float s1 = 0.0f;
@@ -382,7 +382,7 @@ kernel void be_omni_linear_f16_sg(
 {
     uint m0 = tgid.y * 32u, n0 = tgid.x * 32u;
     if (m0 >= p.M || n0 >= p.N) return;
-    threadgroup float sBuf[1024] __attribute__((aligned(16))); /* 4,096 B: aliases sA[32*32]+sB[32*32] and sC[32*32] */
+    alignas(16) threadgroup float sBuf[1024]; /* 4,096 B: aliases sA[32*32]+sB[32*32] and sC[32*32] */
     threadgroup half *sA = (threadgroup half *)sBuf;
     threadgroup half *sB = sA + 1024u;
     uint sg_r = (sg >> 1u) * 16u, sg_c = (sg & 1u) * 16u;
@@ -1002,6 +1002,7 @@ struct BeOmniTowerCtx {
         dev = existing_dev ? existing_dev : MTLCreateSystemDefaultDevice();
         if (!dev) return false;
         queue = existing_q ? existing_q : [dev newCommandQueue];
+        if (!queue) return false;
 
         const bool force_jit = be_metal_force_jit();
         const char* alt_aot = (!std::getenv("BLOODENGINE_AOT_DIR")) ? std::getenv("BE_METAL_AOT_DIR") : nullptr;
@@ -1046,6 +1047,7 @@ struct BeOmniTowerCtx {
         p_scatter    = mk("be_omni_scatter_rows");
         p_lin        = mk("be_omni_linear_f16_sg");
         dummy        = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        if (!dummy) return false;
         memset([dummy contents], 0, 64);
 
         has_nax = be_metal_device_supports_nax(dev);
@@ -1071,8 +1073,10 @@ struct BeOmniTowerCtx {
                     p_nax_f2h = eff_aot->get_pso("omnimodal", lib4, "be_omni_nax_f32_to_f16", true);
                     p_nax_f16 = eff_aot->get_pso("omnimodal", lib4, "be_omni_nax_f16_64x128", true);
                 } else {
-                    p_nax_f2h = [dev newComputePipelineStateWithFunction:[lib4 newFunctionWithName:@"be_omni_nax_f32_to_f16"] error:nil];
-                    p_nax_f16 = [dev newComputePipelineStateWithFunction:[lib4 newFunctionWithName:@"be_omni_nax_f16_64x128"] error:nil];
+                    id<MTLFunction> fn_f2h = [lib4 newFunctionWithName:@"be_omni_nax_f32_to_f16"];
+                    id<MTLFunction> fn_f16 = [lib4 newFunctionWithName:@"be_omni_nax_f16_64x128"];
+                    p_nax_f2h = fn_f2h ? [dev newComputePipelineStateWithFunction:fn_f2h error:nil] : nil;
+                    p_nax_f16 = fn_f16 ? [dev newComputePipelineStateWithFunction:fn_f16 error:nil] : nil;
                 }
                 if (!p_nax_f2h || !p_nax_f16) has_nax = false;
             } else {
@@ -1082,19 +1086,24 @@ struct BeOmniTowerCtx {
         if (local_aot && !force_jit) (void)local_aot->save_archives();
         return (p_gelu_f16 != nil && p_gelu_bf16 != nil && p_im2c != nil && p_chunk_sdpa != nil &&
                 p_avgpool != nil && p_wingath != nil && p_mrope != nil && p_g4ln != nil &&
-                p_scatter != nil && p_lin != nil);
+                p_scatter != nil && p_lin != nil && dummy != nil);
     }
 
-    void ensure_x(size_t elems) {
+    bool ensure_x(size_t elems) {
         if (elems > x_cap) {
+            id<MTLBuffer> nb = [dev newBufferWithLength:elems * 2 options:MTLResourceStorageModeShared];
+            if (!nb) return false;
+            b_xh = nb;
             x_cap = elems;
-            b_xh = [dev newBufferWithLength:x_cap * 2 options:MTLResourceStorageModeShared];
         }
+        return (b_xh != nil);
     }
 
     BeOmniLin make_lin(const std::vector<float>& w, const std::vector<float>* bias, uint32_t N, uint32_t K) {
         BeOmniLin L; L.N = N; L.K = K;
+        if (N == 0u || K == 0u || w.size() < (size_t)N * K) return L;
         L.w_f16 = [dev newBufferWithLength:(size_t)N * K * 2 options:MTLResourceStorageModeShared];
+        if (!L.w_f16) return L;
         __fp16* d = (__fp16*)[L.w_f16 contents];
         for (size_t i = 0; i < (size_t)N * K; ++i) d[i] = (__fp16)std::max(-65504.0f, std::min(65504.0f, w[i]));
         if (bias && !bias->empty()) {
@@ -1106,10 +1115,9 @@ struct BeOmniTowerCtx {
     void enc_lin(id<MTLComputeCommandEncoder> enc, const BeOmniLin& L, id<MTLBuffer> xb, id<MTLBuffer> yb,
                  uint32_t M, uint32_t act = 0u, float rsc = 0.0f)
     {
-        if (M == 0u || L.N == 0u || L.K == 0u) return;
+        if (M == 0u || L.N == 0u || L.K == 0u || !L.w_f16) return;
         struct { uint32_t M, N, K, hb, act; float rsc; } lp = { M, L.N, L.K, L.bias ? 1u : 0u, act, rsc };
-        if (has_nax && L.N >= 32u && L.K >= 64u && (L.K & 15u) == 0u) {
-            ensure_x((size_t)M * L.K);
+        if (has_nax && L.N >= 32u && L.K >= 64u && (L.K & 15u) == 0u && ensure_x((size_t)M * L.K)) {
             uint32_t nx = M * L.K;
             [enc setComputePipelineState:p_nax_f2h];
             [enc setBuffer:xb offset:0 atIndex:0]; [enc setBuffer:b_xh offset:0 atIndex:1]; [enc setBytes:&nx length:4 atIndex:2];

@@ -25,14 +25,19 @@
 #include "../common/be_parakeet_common.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
 #include <fstream>
 #include <functional>
 #include <sstream>
+#include <sys/resource.h>
+#include <unistd.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -69,7 +74,7 @@ kernel void be_tts_linear_f16_sg(
     if (m0 >= p.M || n0 >= p.N) return;
 
     /* 5,120 B (5.0 KiB <= 8 KiB GOLD 4 TG/c, 0 bank conflicts): sA[32*40] + sB[32*40] half aliased with sC[32*36] float */
-    threadgroup float sh_mem[32][40];
+    alignas(16) threadgroup float sh_mem[32][40];
     threadgroup half  *sA = (threadgroup half *)&sh_mem[0][0];
     threadgroup half  *sB = sA + 32u * 40u;
 
@@ -544,7 +549,7 @@ kernel void be_tts_sinegen(
         float val = sin(ph) * 0.1f * uv + g * namp;
         acc = fma(val, lin_w[h], acc);
     }
-    out[s] = tanh(acc);
+    out[s] = metal::precise::tanh(clamp(acc, -15.0f, 15.0f));
 }
 
 /* ---------- GPU Row Concatenation (up to 4 channel groups) ---------- */
@@ -657,6 +662,60 @@ kernel void be_tts_nax_f16_64x128(
 /* ============================================================================
  * 3. Metal TTS Context & GPU Helpers
  * ============================================================================ */
+static void be_tts_install_process_guards() {
+    std::signal(SIGPIPE, SIG_IGN);
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+        rlim_t target = 65536;
+        if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < target) target = rl.rlim_max;
+        if (rl.rlim_cur < target) {
+            struct rlimit next = rl;
+            next.rlim_cur = target;
+            if (setrlimit(RLIMIT_NOFILE, &next) != 0) {
+                rlim_t fallback = (rlim_t)10240;
+#ifdef OPEN_MAX
+                if ((rlim_t)OPEN_MAX > fallback) fallback = (rlim_t)OPEN_MAX;
+#endif
+                if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < fallback) fallback = rl.rlim_max;
+                if (rl.rlim_cur < fallback) {
+                    next.rlim_cur = fallback;
+                    (void)setrlimit(RLIMIT_NOFILE, &next);
+                }
+            }
+        }
+    }
+}
+
+struct BeTtsLatencyGuard {
+    id<NSObject> tok = nil;
+    BeTtsLatencyGuard() {
+        tok = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                              reason:@"BloodEngine Metal TTS Synthesis"];
+    }
+    ~BeTtsLatencyGuard() {
+        if (tok) [[NSProcessInfo processInfo] endActivity:tok];
+    }
+    BeTtsLatencyGuard(const BeTtsLatencyGuard&) = delete;
+    BeTtsLatencyGuard& operator=(const BeTtsLatencyGuard&) = delete;
+};
+
+static inline bool be_tts_wait_cb(id<MTLCommandBuffer> cb, const char* tag = "tts") {
+    if (!cb) {
+        fprintf(stderr, "[TTS-METAL] nil command buffer for '%s'\n", tag ? tag : "cb");
+        return false;
+    }
+    [cb waitUntilCompleted];
+    if ([cb status] != MTLCommandBufferStatusCompleted) {
+        NSError* err = [cb error];
+        fprintf(stderr, "[TTS-METAL] command buffer '%s' failed (status=%ld): %s\n",
+                tag ? tag : "cb", (long)[cb status],
+                err ? [[err localizedDescription] UTF8String] : "unknown GPU/watchdog error");
+        return false;
+    }
+    return true;
+}
+
 struct TtsLin { id<MTLBuffer> w = nil, b = nil; uint32_t N = 0, K = 0; };
 struct TtsConv1d { TtsLin lin; uint32_t c_in = 0, c_out = 0, K = 1, stride = 1, pad = 0, dil = 1; };
 struct TtsConvT1d { TtsLin lin; id<MTLBuffer> bias = nil; uint32_t c_in = 0, c_out = 0, K = 1, stride = 1, pad = 0; };
@@ -757,6 +816,7 @@ struct MtlTtsCtx {
         dev = MTLCreateSystemDefaultDevice();
         if (!dev) return false;
         queue = [dev newCommandQueue];
+        if (!queue) return false;
         aot_cache = std::make_unique<BeMetalAotLibraryCache>(dev);
 
         auto t_sh0 = std::chrono::steady_clock::now();
@@ -785,6 +845,8 @@ struct MtlTtsCtx {
         p_sine  = mk("be_tts_sinegen");
         p_xfade = mk("be_tts_stream_xfade");
         dummy   = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        if (!dummy) return false;
+        memset([dummy contents], 0, 64);
 
         has_nax = be_metal_device_supports_nax(dev);
         if (has_nax) {
@@ -814,16 +876,21 @@ struct MtlTtsCtx {
         return ok;
     }
 
-    void ensure_x(size_t elems) {
+    bool ensure_x(size_t elems) {
         if (elems > x_cap) {
+            id<MTLBuffer> nb = [dev newBufferWithLength:elems * 2 options:MTLResourceStorageModeShared];
+            if (!nb) return false;
+            b_xh = nb;
             x_cap = elems;
-            b_xh = [dev newBufferWithLength:x_cap * 2 options:MTLResourceStorageModeShared];
         }
+        return (b_xh != nil);
     }
 
     TtsLin make_lin(const std::vector<float>& w, const std::vector<float>* b, uint32_t N, uint32_t K, uint64_t& wt) {
         TtsLin L; L.N = N; L.K = K;
+        if (N == 0u || K == 0u || w.size() < (size_t)N * K) return L;
         L.w = [dev newBufferWithLength:(size_t)N * K * 2 options:MTLResourceStorageModeShared];
+        if (!L.w) return L;
         __fp16* d = (__fp16*)[L.w contents];
         for (size_t i = 0; i < (size_t)N * K; ++i) d[i] = (__fp16)std::max(-65504.0f, std::min(65504.0f, w[i]));
         wt += (size_t)N * K * 2;
@@ -837,9 +904,9 @@ struct MtlTtsCtx {
     void enc_lin(id<MTLComputeCommandEncoder> enc, const TtsLin& L, id<MTLBuffer> xb, id<MTLBuffer> yb,
                  uint32_t M, uint32_t act = 0u, float rsc = 0.0f)
     {
+        if (M == 0u || L.N == 0u || L.K == 0u || !L.w) return;
         struct { uint32_t M, N, K, hb, act; float rsc; } lp = { M, L.N, L.K, L.b ? 1u : 0u, act, rsc };
-        if (has_nax && M >= 32u && L.N >= 32u && L.K >= 64u && (L.K & 15u) == 0u) {
-            ensure_x((size_t)M * L.K);
+        if (has_nax && M >= 32u && L.N >= 32u && L.K >= 64u && (L.K & 15u) == 0u && ensure_x((size_t)M * L.K)) {
             uint32_t nx = M * L.K;
             [enc setComputePipelineState:p_nax_f2h];
             [enc setBuffer:xb offset:0 atIndex:0]; [enc setBuffer:b_xh offset:0 atIndex:1]; [enc setBytes:&nx length:4 atIndex:2];
@@ -1115,19 +1182,25 @@ struct TtsFrameStreamer {
         size_t cur_off = 0;
         if (!overlap_tail.empty()) {
             size_t ov = std::min(overlap_tail.size(), chunk.size());
+            bool gpu_xf_ok = false;
             if (gpu_ctx && gpu_ctx->p_xfade && ov > 0u) {
                 id<MTLBuffer> ba = [gpu_ctx->dev newBufferWithBytes:overlap_tail.data() length:ov * 4u options:MTLResourceStorageModeShared];
                 id<MTLBuffer> bb = [gpu_ctx->dev newBufferWithBytes:chunk.data() length:ov * 4u options:MTLResourceStorageModeShared];
                 id<MTLBuffer> bo = [gpu_ctx->dev newBufferWithLength:ov * 4u options:MTLResourceStorageModeShared];
-                id<MTLCommandBuffer> cb_xf = [gpu_ctx->queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc_xf = [cb_xf computeCommandEncoder];
-                gpu_ctx->enc_xfade(enc_xf, ba, bb, bo, (uint32_t)ov);
-                [enc_xf endEncoding];
-                [cb_xf commit];
-                [cb_xf waitUntilCompleted];
-                const float* xo = (const float*)[bo contents];
-                pending.insert(pending.end(), xo, xo + ov);
-            } else {
+                id<MTLCommandBuffer> cb_xf = (ba && bb && bo) ? [gpu_ctx->queue commandBuffer] : nil;
+                if (cb_xf) {
+                    id<MTLComputeCommandEncoder> enc_xf = [cb_xf computeCommandEncoder];
+                    gpu_ctx->enc_xfade(enc_xf, ba, bb, bo, (uint32_t)ov);
+                    [enc_xf endEncoding];
+                    [cb_xf commit];
+                    if (be_tts_wait_cb(cb_xf, "tts_xfade")) {
+                        const float* xo = (const float*)[bo contents];
+                        pending.insert(pending.end(), xo, xo + ov);
+                        gpu_xf_ok = true;
+                    }
+                }
+            }
+            if (!gpu_xf_ok) {
                 for (size_t i = 0; i < ov; ++i) {
                     float w = 0.5f * (1.0f - cosf((float)M_PI * ((float)i + 0.5f) / (float)ov));
                     pending.push_back(overlap_tail[i] * (1.0f - w) + chunk[i] * w);
@@ -2861,6 +2934,10 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
         id<MTLBuffer> b_aa  = [ctx.dev newBufferWithLength:(size_t)seq_len * H_al * 4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_aff = [ctx.dev newBufferWithLength:(size_t)seq_len * I_al * 4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_den = [ctx.dev newBufferWithLength:(size_t)seq_len * D_hid * 4 options:MTLResourceStorageModeShared];
+        if (!b_emb || !b_eln || !b_ax || !b_ay || !b_aq || !b_ak || !b_av || !b_aa || !b_aff || !b_den) {
+            fprintf(stderr, "[TTS-METAL] failed to allocate ALBERT buffers\n");
+            return {};
+        }
 
         {
             id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
@@ -2899,7 +2976,8 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
                 [enc dispatchThreadgroups:MTLSizeMake(seq_len, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
             ctx.enc_lin(enc, bert_enc, b_ax, b_den, seq_len);
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!be_tts_wait_cb(cb, "kokoro_albert")) return {};
         }
 
         /* 2. ProsodyPredictor Duration BiLSTM + AdaLayerNorm (AMX BLAS!) */
@@ -2973,6 +3051,10 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
         for (uint32_t t = 0; t < seq_len; ++t) memcpy(&te_in[(size_t)t * D_hid], &te_emb[(size_t)ids[t] * D_hid], D_hid * 4);
         id<MTLBuffer> b_tea = [ctx.dev newBufferWithBytes:te_in.data() length:te_in.size() * 4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_teb = [ctx.dev newBufferWithLength:te_in.size() * 4 options:MTLResourceStorageModeShared];
+        if (!b_gbp || !b_sh || !b_fa || !b_fb || !b_f0c || !b_nc || !b_tA || !b_tB || !b_tC || !b_res || !b_sc || !b_col || !b_tea || !b_teb) {
+            fprintf(stderr, "[TTS-METAL] failed to allocate Stage A buffers\n");
+            return {};
+        }
 
         uint32_t f0_len = tot_fr, n_len = tot_fr;
         {
@@ -3001,7 +3083,8 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
                 [enc setBuffer:b_tea offset:0 atIndex:4]; [enc setBytes:&lp length:sizeof(lp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(seq_len, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!be_tts_wait_cb(cb, "kokoro_stage_a")) return {};
         }
 
         auto t_en = te_lstm.forward((const float*)[b_tea contents], seq_len);
@@ -3073,6 +3156,12 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
         id<MTLBuffer> b_xsb  = [ctx.dev newBufferWithLength:max_act * 4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_post = [ctx.dev newBufferWithLength:(size_t)max_gT * 2u * stft.n_bins * 4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_wav  = [ctx.dev newBufferWithLength:(size_t)max_gT * stft.hop * 4 options:MTLResourceStorageModeShared];
+        if (!b_gbd || !b_phl || !b_msw || !b_hsrc || !b_asr || !b_har || !b_f0d || !b_nd || !b_ares ||
+            !b_xa || !b_xb || !b_gcol || !b_gtA || !b_gtB || !b_gtC || !b_gres || !b_gsc ||
+            !b_sa || !b_sb || !b_sc2 || !b_up || !b_rba || !b_rbb || !b_xsa || !b_xsb || !b_post || !b_wav) {
+            fprintf(stderr, "[TTS-METAL] failed to allocate Stage B vocoder buffers\n");
+            return {};
+        }
 
         uint32_t post_len = 0, out_n = 0;
         {
@@ -3168,7 +3257,8 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
             /* GPU-Fused Exp/Sin + Tiled iSTFT + Hann Overlap-Add -> 24 kHz PCM directly from conv_post! */
             out_n = (post_len >= 2u) ? ((post_len - 1u) * stft.hop) : 0u;
             ctx.enc_istft(enc, b_post, b_wav, out_n, post_len, stft.n_fft, stft.hop, stft.n_bins, 1u);
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!be_tts_wait_cb(cb, "kokoro_stage_b")) return {};
         }
         std::vector<float> audio(out_n);
         if (out_n > 0u) memcpy(audio.data(), [b_wav contents], (size_t)out_n * 4);
@@ -3235,6 +3325,7 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
  * 5. Main + Exact FP64 Oracle Selftest (NAX + AdaIN1d + ConvT1d + Streaming + CJK + G2P)
  * ============================================================================ */
 int main(int argc, char** argv) {
+    be_tts_install_process_guards();
     @autoreleasepool {
         std::string model_dir, text = "Hello world. BloodEngine delivers native Apple Silicon neural speech synthesis.", voice = "af_heart", lang = "en", out_wav;
         float speed = 1.0f;
@@ -3264,8 +3355,11 @@ int main(int argc, char** argv) {
             else if (a == "--profile-ms" || a == "--profile") profile_ms = true;
         }
         if (selftest) {
+            BeTtsLatencyGuard latency_guard;
+            (void)latency_guard;
             MtlTtsCtx ctx;
             if (!ctx.init(metal_aot_on)) { fprintf(stderr, "Metal TTS init failed\n"); return 1; }
+            bool cb_ok = true;
             /* 1. Verify AdaIN1d + Snake1D vs FP64 CPU */
             const uint32_t T = 97u, C = 32u;
             std::vector<float> x(T * C), gb(2u * C), al(C);
@@ -3275,10 +3369,12 @@ int main(int argc, char** argv) {
             id<MTLBuffer> bg = [ctx.dev newBufferWithBytes:gb.data() length:gb.size()*4 options:MTLResourceStorageModeShared];
             id<MTLBuffer> ba = [ctx.dev newBufferWithBytes:al.data() length:al.size()*4 options:MTLResourceStorageModeShared];
             id<MTLBuffer> bo = [ctx.dev newBufferWithLength:x.size()*4 options:MTLResourceStorageModeShared];
+            if (!bx || !bg || !ba || !bo) { fprintf(stderr, "[TTS-METAL] selftest buffer alloc failed\n"); return 1; }
             id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             ctx.enc_adain(enc, bx, bg, 0u, ba, bo, T, C, 2u, 0.0f);
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!be_tts_wait_cb(cb, "selftest_adain")) cb_ok = false;
             const float* ho = (const float*)[bo contents];
             double adain_err = 0.0;
             for (uint32_t c = 0; c < C; ++c) {
@@ -3313,7 +3409,8 @@ int main(int argc, char** argv) {
             id<MTLCommandBuffer> cb2 = [ctx.queue commandBuffer];
             id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
             ctx.enc_conv_t1d(enc2, ct, btx, byc, bto, Ti);
-            [enc2 endEncoding]; [cb2 commit]; [cb2 waitUntilCompleted];
+            [enc2 endEncoding]; [cb2 commit];
+            if (!be_tts_wait_cb(cb2, "selftest_conv_t1d")) cb_ok = false;
             const float* hto = (const float*)[bto contents];
             std::vector<double> ref_o((size_t)To * Co, 0.0);
             for (uint32_t t = 0; t < To; ++t) for (uint32_t c = 0; c < Co; ++c) ref_o[t * Co + c] = tb[c];
@@ -3343,7 +3440,8 @@ int main(int argc, char** argv) {
             id<MTLComputeCommandEncoder> enc3 = [cb3 computeCommandEncoder];
             ctx.enc_xfade(enc3, bxa, bxb, bxo, kTtsStreamXfadeSamples);
             ctx.enc_xfade(enc3, bxa, bxa, bxo_coh, kTtsStreamXfadeSamples);
-            [enc3 endEncoding]; [cb3 commit]; [cb3 waitUntilCompleted];
+            [enc3 endEncoding]; [cb3 commit];
+            if (!be_tts_wait_cb(cb3, "selftest_xfade")) cb_ok = false;
             const float* hxo = (const float*)[bxo contents];
             const float* hxo_coh = (const float*)[bxo_coh contents];
             double xfade_err = 0.0, e_in = 0.0, e_out = 0.0;
@@ -3684,7 +3782,8 @@ int main(int argc, char** argv) {
                     id<MTLCommandBuffer> cbi = [ctx.queue commandBuffer];
                     id<MTLComputeCommandEncoder> enci = [cbi computeCommandEncoder];
                     ctx.enc_istft(enci, inb, b_out, out_n, t_stft, st_ref.n_fft, st_ref.hop, st_ref.n_bins, apply_post);
-                    [enci endEncoding]; [cbi commit]; [cbi waitUntilCompleted];
+                    [enci endEncoding]; [cbi commit];
+                    if (!be_tts_wait_cb(cbi, "selftest_istft")) { cb_ok = false; istft_ok = false; }
                     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 };
 
@@ -3743,7 +3842,7 @@ int main(int argc, char** argv) {
             bool g2p_ok = (warmed_n >= 100u && !ipa_en.empty() && !ipa_zh.empty() &&
                            !ipa_ja.empty() && ko_ok && g2p_c_ok && !ipa_es.empty() && !ipa_fr.empty() && lang7_ok);
 
-            bool ok = (adain_err < 1e-5 && ct_err < 2e-3 && xfade_err < 1e-6 &&
+            bool ok = (cb_ok && adain_err < 1e-5 && ct_err < 2e-3 && xfade_err < 1e-6 &&
                        xfade_energy_err < 1e-6 && gpu_xf_max_err < 1e-5 && stream_ok &&
                        chunk_ok && subchunk_ok && voice_ok && vblend_ok && cfg_ok &&
                        g2p_ok && g2p_c_ok && lang7_ok && istft_ok);
@@ -3762,6 +3861,8 @@ int main(int argc, char** argv) {
             return ok ? 0 : 1;
         }
         if (model_dir.empty()) { fprintf(stderr, "Missing --model <kokoro-dir>\n"); return 2; }
+        BeTtsLatencyGuard latency_guard;
+        (void)latency_guard;
         MtlTtsCtx ctx;
         return run_kokoro_tts(ctx, model_dir, text, voice, lang, speed, out_wav, stream_frames, profile_ms, metal_aot_on);
     }

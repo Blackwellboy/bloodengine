@@ -803,7 +803,10 @@ static inline int be_expert_pread_all(
 /* Open a shard FD configured for direct/non-cached random NVMe reads (F_NOCACHE=1, F_RDAHEAD=0 on macOS). */
 static inline int be_expert_open_shard_fd(const char* path, int use_nocache) {
     if (!path || !path[0]) return -1;
-    int fd = open(path, O_RDONLY);
+    int fd = -1;
+    do {
+        fd = open(path, O_RDONLY);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) return -1;
 #ifdef __APPLE__
     if (use_nocache) {
@@ -2009,6 +2012,12 @@ public:
         return (shard_id < entries_.size()) ? entries_[shard_id].file_size : 0ULL;
     }
 
+    bool default_nocache() const { return default_nocache_; }
+
+    bool is_nocache(uint32_t shard_id) const {
+        return (shard_id < entries_.size()) && entries_[shard_id].nocache;
+    }
+
     void close_all() {
         std::lock_guard<std::mutex> lk(mu_);
         for (auto& e : entries_) {
@@ -2589,11 +2598,12 @@ static inline int be_expert_read_stacked_parallel(
 }
 
 /* ----------------------------------------------------------------------------
- * 5. Double-Buffered BePrefillAheadRing (Layer L+1 / SpecDec Verify Overlap)
+ * 5. Multi-Buffered BePrefillAheadRing (Layer L / L+1 / L+2 Slab Reuse & Verify Overlap)
  * ---------------------------------------------------------------------------- */
 
 class BePrefillAheadRing {
 public:
+    static constexpr uint32_t kMaxSlots = 4u;
     enum class SlotState : uint8_t { IDLE = 0, LOADING = 1, READY = 2, IN_USE = 3 };
 
     struct StageBuffer {
@@ -2616,13 +2626,19 @@ public:
     BePrefillAheadRing(const BePrefillAheadRing&) = delete;
     BePrefillAheadRing& operator=(const BePrefillAheadRing&) = delete;
 
-    /* Initialize double-buffered 4K-aligned UMA/host staging buffers (`slot[0]`, `slot[1]`). */
-    int init(size_t bytes_per_buffer, BeExpertIoPool* io_pool, uint8_t* ext_buf0 = nullptr, uint8_t* ext_buf1 = nullptr) {
+    /* Initialize N-slot (2..4, default 3 for L / L+1 / L+2 lookahead slab reuse) 4K-aligned UMA/host ring. */
+    int init_depth(
+        size_t bytes_per_buffer,
+        BeExpertIoPool* io_pool,
+        uint32_t depth = 3u,
+        uint8_t* const* ext_bufs = nullptr
+    ) {
         shutdown();
-        if (bytes_per_buffer == 0u || !io_pool) return -EINVAL;
-        io_pool_ = io_pool;
-        for (int s = 0; s < 2; ++s) {
-            uint8_t* ext = (s == 0) ? ext_buf0 : ext_buf1;
+        if (bytes_per_buffer == 0u || !io_pool || depth < 2u || depth > kMaxSlots) return -EINVAL;
+        io_pool_    = io_pool;
+        ring_depth_ = depth;
+        for (uint32_t s = 0u; s < ring_depth_; ++s) {
+            uint8_t* ext = ext_bufs ? ext_bufs[s] : nullptr;
             if (ext) {
                 slots_[s].ptr = ext;
                 slots_[s].owns_mem = false;
@@ -2639,10 +2655,19 @@ public:
             slots_[s].capacity_bytes = bytes_per_buffer;
             slots_[s].state = SlotState::IDLE;
         }
-        stop_ = false;
-        active_idx_ = 0;
-        bg_thread_ = std::thread([this]() { bg_loop(); });
+        stop_          = false;
+        active_idx_    = 0;
+        submit_cursor_ = (ring_depth_ == 2u) ? 1u : 0u;
+        ready_cursor_  = submit_cursor_;
+        slab_reuses_   = 0ULL;
+        bg_thread_     = std::thread([this]() { bg_loop(); });
         return 0;
+    }
+
+    /* Initialize double-buffered 4K-aligned UMA/host staging buffers (`slot[0]`, `slot[1]`). */
+    int init(size_t bytes_per_buffer, BeExpertIoPool* io_pool, uint8_t* ext_buf0 = nullptr, uint8_t* ext_buf1 = nullptr) {
+        uint8_t* bufs[2] = { ext_buf0, ext_buf1 };
+        return init_depth(bytes_per_buffer, io_pool, 2u, bufs);
     }
 
     void shutdown() {
@@ -2652,29 +2677,33 @@ public:
         }
         cv_.notify_all();
         if (bg_thread_.joinable()) bg_thread_.join();
-        for (int s = 0; s < 2; ++s) {
+        for (uint32_t s = 0u; s < kMaxSlots; ++s) {
             if (slots_[s].owns_mem && slots_[s].ptr) {
                 free(slots_[s].ptr);
             }
             slots_[s] = StageBuffer{};
         }
-        pending_jobs_.clear();
-        has_pending_ = false;
+        while (!pending_q_.empty()) pending_q_.pop();
+        ring_depth_    = 2u;
+        active_idx_    = 0;
+        submit_cursor_ = 1u;
+        ready_cursor_  = 1u;
     }
 
-    /* Return pointer to the inactive (`staging_next`) buffer for building jobs into it. */
+    /* Return pointer to the next available (`IDLE`) slab in the rotating ring for building jobs into it. */
     uint8_t* staging_next_ptr() {
         std::unique_lock<std::mutex> lk(mu_);
-        int next_idx = 1 - active_idx_;
+        uint32_t next_idx = submit_cursor_;
         cv_.wait(lk, [this, next_idx]() {
             return stop_ || slots_[next_idx].state == SlotState::IDLE;
         });
+        if (stop_) return nullptr;
         return slots_[next_idx].ptr;
     }
 
     /*
-     * Submit async NVMe read into `staging_next` to overlap Layer L+1 reads (or SpecDec verify
-     * overflow reads) with Layer L GPU compute on `staging_cur`.
+     * Submit async NVMe read into the next rotating slab to overlap Layer L+1 / L+2 reads
+     * (or SpecDec verify overflow reads) with Layer L GPU compute on `active_idx_`.
      */
     int submit_next(
         uint32_t layer_id,
@@ -2686,7 +2715,7 @@ public:
         uint32_t coalesce_gap_bytes = BE_EXPERT_DEFAULT_COALESCE_B
     ) {
         std::unique_lock<std::mutex> lk(mu_);
-        int next_idx = 1 - active_idx_;
+        uint32_t next_idx = submit_cursor_;
         cv_.wait(lk, [this, next_idx]() {
             return stop_ || slots_[next_idx].state == SlotState::IDLE;
         });
@@ -2701,22 +2730,24 @@ public:
         sb.state              = SlotState::LOADING;
         sb.last_err           = 0;
 
-        pending_slot_     = next_idx;
-        pending_coalesce_ = coalesce_gap_bytes;
-        pending_jobs_     = std::move(jobs);
-        has_pending_      = true;
+        PendingItem pi{};
+        pi.slot_idx     = static_cast<int>(next_idx);
+        pi.coalesce_gap = coalesce_gap_bytes;
+        pi.jobs         = std::move(jobs);
+        pending_q_.push(std::move(pi));
+        submit_cursor_ = (submit_cursor_ + 1u) % ring_depth_;
         lk.unlock();
         cv_.notify_all();
         return 0;
     }
 
     /*
-     * Wait for `staging_next` async I/O to complete, flip `active_idx`, and mark it `IN_USE`.
-     * Caller MUST call `release_active()` when Layer compute completes.
+     * Wait for the next FIFO staged slab (`ready_cursor_`) to complete async I/O, mark it `IN_USE`,
+     * and advance `ready_cursor_`. Caller MUST call `release_active()` when Layer compute completes.
      */
     const StageBuffer* acquire_ready(uint32_t expected_layer_id, int* out_err = nullptr) {
         std::unique_lock<std::mutex> lk(mu_);
-        int next_idx = 1 - active_idx_;
+        uint32_t next_idx = ready_cursor_;
         cv_.wait(lk, [this, next_idx]() {
             return stop_ || slots_[next_idx].state == SlotState::READY;
         });
@@ -2728,7 +2759,8 @@ public:
             if (out_err) *out_err = -ENOENT;
             return nullptr;
         }
-        active_idx_ = next_idx;
+        active_idx_   = static_cast<int>(next_idx);
+        ready_cursor_ = (ready_cursor_ + 1u) % ring_depth_;
         slots_[active_idx_].state = SlotState::IN_USE;
         if (out_err) *out_err = slots_[active_idx_].last_err;
         return &slots_[active_idx_];
@@ -2737,56 +2769,66 @@ public:
     void release_active() {
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (slots_[active_idx_].state == SlotState::IN_USE) {
+            if (active_idx_ >= 0 && static_cast<uint32_t>(active_idx_) < ring_depth_ &&
+                slots_[active_idx_].state == SlotState::IN_USE) {
                 slots_[active_idx_].state = SlotState::IDLE;
+                ++slab_reuses_;
             }
         }
         cv_.notify_all();
     }
 
     int active_slot_index() const { return active_idx_; }
+    uint32_t ring_depth() const { return ring_depth_; }
+    uint64_t slab_reuses() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return slab_reuses_;
+    }
 
 private:
+    struct PendingItem {
+        int slot_idx = 0;
+        uint32_t coalesce_gap = BE_EXPERT_DEFAULT_COALESCE_B;
+        std::vector<BeExpertReadJob> jobs;
+    };
+
     void bg_loop() {
 #ifdef __APPLE__
         (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
         while (true) {
-            int slot_idx = -1;
-            uint32_t gap = BE_EXPERT_DEFAULT_COALESCE_B;
-            std::vector<BeExpertReadJob> jobs;
+            PendingItem pi{};
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [this]() { return stop_ || has_pending_; });
-                if (stop_) break;
-                slot_idx = pending_slot_;
-                gap      = pending_coalesce_;
-                jobs     = std::move(pending_jobs_);
-                has_pending_ = false;
+                cv_.wait(lk, [this]() { return stop_ || !pending_q_.empty(); });
+                if (stop_ && pending_q_.empty()) break;
+                pi = std::move(pending_q_.front());
+                pending_q_.pop();
             }
             BeExpertIoStats st{};
-            int rc = io_pool_->read_stacked_parallel(jobs.data(), jobs.size(), &st, gap);
+            int rc = io_pool_->read_stacked_parallel(pi.jobs.data(), pi.jobs.size(), &st, pi.coalesce_gap);
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                slots_[slot_idx].last_err = rc;
-                slots_[slot_idx].last_io  = st;
-                slots_[slot_idx].state    = SlotState::READY;
+                slots_[pi.slot_idx].last_err = rc;
+                slots_[pi.slot_idx].last_io  = st;
+                slots_[pi.slot_idx].state    = SlotState::READY;
             }
             cv_.notify_all();
         }
     }
 
     BeExpertIoPool* io_pool_ = nullptr;
-    StageBuffer slots_[2];
+    StageBuffer slots_[kMaxSlots];
+    uint32_t ring_depth_ = 2u;
     int active_idx_ = 0;
+    uint32_t submit_cursor_ = 1u;
+    uint32_t ready_cursor_ = 1u;
+    uint64_t slab_reuses_ = 0ULL;
 
-    std::mutex mu_;
+    mutable std::mutex mu_;
     std::condition_variable cv_;
     bool stop_ = false;
-    bool has_pending_ = false;
-    int pending_slot_ = 1;
-    uint32_t pending_coalesce_ = BE_EXPERT_DEFAULT_COALESCE_B;
-    std::vector<BeExpertReadJob> pending_jobs_;
+    std::queue<PendingItem> pending_q_;
     std::thread bg_thread_;
 };
 
@@ -3421,15 +3463,18 @@ public:
 
         struct LoadItem { uint32_t expert_id; int32_t slot_idx; uint8_t* dst_ptr; };
         std::vector<LoadItem> to_load;
+        std::vector<int32_t> pinned_hit_slots;
         to_load.reserve(unique_req.size());
+        pinned_hit_slots.reserve(unique_req.size());
 
+        int prep_err = 0;
         {
             std::unique_lock<std::mutex> lk(mu_);
             LayerPool& lp = layers_[layer_id];
             if (lp.num_slots < unique_req.size()) return -ENOSPC;
 
             for (uint32_t e : unique_req) {
-                if (e >= lp.num_experts) return -EINVAL;
+                if (e >= lp.num_experts) { prep_err = -EINVAL; break; }
                 size_t didx = dense_idx(layer_id, e);
 
                 /* If an async prefetch is already loading this expert, await it instead of re-reading! */
@@ -3443,10 +3488,11 @@ public:
                     ++stats_.cache_hits;
                     touch_slot_locked(lp, s, e);
                     lp.slots[static_cast<size_t>(s)].pin_count += 1u;
+                    pinned_hit_slots.push_back(s);
                 } else {
                     /* Cold miss: allocate/evict slot, pin immediately, mark in_flight */
                     int32_t ns = allocate_or_evict_locked(lp, e, /*allow_wtinylfu_reject=*/false);
-                    if (ns < 0) return -ENOSPC;
+                    if (ns < 0) { prep_err = -ENOSPC; break; }
                     ++stats_.cache_misses;
                     set_in_flight_locked(didx, true);
                     HotSlot& hs = lp.slots[static_cast<size_t>(ns)];
@@ -3457,6 +3503,26 @@ public:
                     to_load.push_back(LoadItem{e, ns, hs.uma_ptr});
                 }
             }
+            if (prep_err != 0) {
+                for (int32_t hs_idx : pinned_hit_slots) {
+                    if (hs_idx >= 0 && lp.slots[static_cast<size_t>(hs_idx)].pin_count > 0u) {
+                        lp.slots[static_cast<size_t>(hs_idx)].pin_count -= 1u;
+                    }
+                }
+                for (const auto& kv : to_load) {
+                    size_t didx = dense_idx(layer_id, kv.expert_id);
+                    HotSlot& hs = lp.slots[static_cast<size_t>(kv.slot_idx)];
+                    hs.loading = false;
+                    hs.valid = false;
+                    hs.expert_id = -1;
+                    if (hs.pin_count > 0u) hs.pin_count -= 1u;
+                    set_in_flight_locked(didx, false);
+                }
+            }
+        }
+        if (prep_err != 0) {
+            if (!to_load.empty()) in_flight_cv_.notify_all();
+            return prep_err;
         }
 
         /* Execute all foreground cold misses in ONE coalesced parallel NVMe batch */

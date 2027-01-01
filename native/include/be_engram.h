@@ -736,7 +736,10 @@ struct BeEngramStore {
                 const size_t palign = (sh.dio_align > 4096u) ? sh.dio_align : 4096u;
                 bool dio_ok = false;
                 if (posix_memalign(&probe, palign, sh.dio_align) == 0 && probe) {
-                    const ssize_t pr = ::pread(sh.fd, probe, sh.dio_align, 0);
+                    ssize_t pr = -1;
+                    do {
+                        pr = ::pread(sh.fd, probe, sh.dio_align, 0);
+                    } while (pr < 0 && errno == EINTR);
                     dio_ok = (pr > 0);
                     free(probe);
                 }
@@ -952,17 +955,23 @@ struct BeEngramStore {
                 }
             }
             const size_t sp_len = static_cast<size_t>(sp_end - sp_off);
-            ssize_t got = 0;
-            do {
-                got = ::pread(sh->fd, aligned_slab, sp_len, static_cast<off_t>(sp_off));
-            } while (got < 0 && errno == EINTR);
-            if (got <= 0) return -2;
+            size_t done = 0u;
+            while (done < sp_len) {
+                ssize_t r = ::pread(
+                    sh->fd, aligned_slab + done, sp_len - done,
+                    static_cast<off_t>(sp_off + static_cast<uint64_t>(done)));
+                if (r < 0 && errno == EINTR) continue;
+                if (r < 0) return -2;
+                if (r == 0) break; /* EOF on end-of-file aligned span */
+                done += static_cast<size_t>(r);
+            }
+            if (done == 0u) return -2;
             ++stats.ssd_reads_issued;
-            stats.ssd_bytes_read += static_cast<uint64_t>(got);
+            stats.ssd_bytes_read += static_cast<uint64_t>(done);
             for (size_t k = i; k < j; ++k) {
                 const Req& r = reqs[k];
                 const uint64_t rel = r.byte_off - sp_off;
-                if (rel + BE_ENGRAM_ROW_BYTES > static_cast<uint64_t>(got)) return -2;
+                if (rel + BE_ENGRAM_ROW_BYTES > static_cast<uint64_t>(done)) return -2;
                 uint16_t* dst = out_bf16 + static_cast<size_t>(r.dst_slot) * BE_ENGRAM_HEAD_DIM;
                 memcpy(dst, aligned_slab + rel, BE_ENGRAM_ROW_BYTES);
             }

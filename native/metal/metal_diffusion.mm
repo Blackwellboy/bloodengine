@@ -29,6 +29,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #if defined(__aarch64__)
@@ -36,8 +37,11 @@
 #endif
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -84,7 +88,8 @@ inline float silu_f(float x) {
 }
 
 inline float gelu_tanh_f(float x) {
-    float inner = clamp(0.7978845608f * (x + 0.044715f * x * x * x), -15.0f, 15.0f);
+    float xc = clamp(x, -15.0f, 15.0f);
+    float inner = clamp(0.7978845608f * (xc + 0.044715f * xc * xc * xc), -15.0f, 15.0f);
     return 0.5f * x * (1.0f + metal::precise::tanh(inner));
 }
 
@@ -210,7 +215,7 @@ kernel void be_diff_qsgemm_f16(
 
     /* 6,912 B (6.75 KiB <= 8 KiB GOLD 4 TG/c): holds sA[64][36] + sB[32][36] (6,912 B) during K-loop,
      * then aliases 2-phase epilogue sC[32][36] (4,608 B <= 6,912 B) with 0 B alloca & 0 bank conflicts! */
-    threadgroup float sh_mem[48][36];
+    alignas(16) threadgroup float sh_mem[48][36];
     threadgroup half *sA = (threadgroup half *)&sh_mem[0][0];
     threadgroup half *sB = sA + 64u * 36u;
 
@@ -796,8 +801,8 @@ kernel void be_diff_flash_attn_f16(
     /* 5,248 B total (5.125 KiB <= 8 KiB GOLD 4 TG/c, 0 B alloca, 0 bank conflicts!):
      * sh_kv[16][68] floats = 4,352 B -> aliases sKV[16 * 136] half (4,352 B),
      *   sP[16 * 24] float (1,536 B) + sDiag[2 * 64] float (512 B), and epilogue sOut[16 * 68] float (4,352 B)! */
-    threadgroup float sh_kv[16][68];
-    threadgroup half  sPh[16 * 24];   /* 768 B */
+    alignas(16) threadgroup float sh_kv[16][68];
+    alignas(16) threadgroup half  sPh[16 * 24];   /* 768 B */
     threadgroup float sM[16];         /*  64 B */
     threadgroup float sL[16];         /*  64 B */
     threadgroup half  *sKV   = (threadgroup half *)&sh_kv[0][0];
@@ -1961,7 +1966,7 @@ kernel void be_diff_m3_w8a8_gemm(
     if (m0 >= p.M || n0 >= p.N) return;
 
     /* 5,120 B (5.0 KiB <= 8 KiB GOLD 4 TG/c, 0 BC): sA[32*40]+sB[32*40] half aliased w/ sC[32*36] float */
-    threadgroup float sh_mem[32][40];
+    alignas(16) threadgroup float sh_mem[32][40];
     threadgroup half  *sA = (threadgroup half *)&sh_mem[0][0];
     threadgroup half  *sB = sA + 32u * 40u;
 
@@ -2924,8 +2929,8 @@ kernel void be_diff_nax_fa_d64(
     const uint gq0 = r_base + lr0, gq1 = r_base + lr1;
 
     /* 6,656 B total (6.5 KiB <= 8 KiB GOLD 4 TG/c, 0 bank conflicts): sQ[2][16][68] + sP[2][16][36] */
-    threadgroup bfloat sQ[2][16][68];
-    threadgroup bfloat sP[2][16][36];
+    alignas(16) threadgroup bfloat sQ[2][16][68];
+    alignas(16) threadgroup bfloat sP[2][16][36];
 
     for (uint i = lane; i < 16u * 64u; i += 32u) {
         uint r = i >> 6u, c = i & 63u;
@@ -3089,8 +3094,8 @@ kernel void be_diff_nax_fa_d128(
     const uint gq0 = r_base + lr0, gq1 = r_base + lr1;
 
     /* 5,376 B total (5.25 KiB <= 8 KiB GOLD 4 TG/c, 0 bank conflicts): sQ[16][132] + sP[16][36] */
-    threadgroup bfloat sQ[16][132];
-    threadgroup bfloat sP[16][36];
+    alignas(16) threadgroup bfloat sQ[16][132];
+    alignas(16) threadgroup bfloat sP[16][36];
 
     for (uint i = lane; i < 16u * 128u; i += 32u) {
         uint r = i >> 7u, c = i & 127u;
@@ -3258,8 +3263,8 @@ kernel void be_diff_nax_fa_d256(
     const uint gq0 = r_base + lr0, gq1 = r_base + lr1;
 
     /* 10,624 B total: sQ[2][16][132] (8,448 B) + sBuf[32][17] (2,176 B, aliases sS_xchg and sP[16*36]+sA[16]+sL[16]) */
-    threadgroup bfloat sQ[2][16][132];
-    threadgroup float  sBuf[32][17];
+    alignas(16) threadgroup bfloat sQ[2][16][132];
+    alignas(16) threadgroup float  sBuf[32][17];
     threadgroup bfloat *sP = (threadgroup bfloat *)&sBuf[0][0];
     threadgroup float  *sA = (&sBuf[0][0]) + 288u;
     threadgroup float  *sL = (&sBuf[0][0]) + 304u;
@@ -3460,8 +3465,8 @@ kernel void be_diff_nax_fa_i8_d128(
     /* 4,352 B total (4.25 KiB <= 8 KiB GOLD 4 TG/c, 0 bank conflicts):
      * sQ[2][16][68] int8 (2,176 B) + sBuf[32][17] float (2,176 B: aliases sS_xchg[32][17] int32,
      * then sP[16*48] int8 (768 B, 12-bank stride -> exact 32/32 0-conflict bijection!) + sA/sPsc/sL (192 B))! */
-    threadgroup int8_t sQ[2][16][68];
-    threadgroup float  sBuf[32][17];
+    alignas(16) threadgroup int8_t sQ[2][16][68];
+    alignas(16) threadgroup float  sBuf[32][17];
     threadgroup int8_t *sP     = (threadgroup int8_t *)&sBuf[0][0];
     threadgroup float  *sA     = (&sBuf[0][0]) + 192u;
     threadgroup float  *sPsc   = (&sBuf[0][0]) + 208u;
@@ -3995,23 +4000,30 @@ struct SafetensorStore {
         return (it == map.end()) ? nullptr : &it->second;
     }
 
-    bool read_into(const TensorEntry& te, void* dst) const {
-        if (te.len == 0) return true;
-        auto it = fds.find(te.file);
-        if (it == fds.end()) {
-            int fd = open(te.file.c_str(), O_RDONLY);
-            if (fd < 0) return false;
-            (void)fcntl(fd, F_NOCACHE, 1);
-            it = fds.emplace(te.file, fd).first;
-        }
-        int fd = it->second;
+    static bool pread_all(int fd, void* dst, size_t len, uint64_t off) {
         size_t done = 0;
-        while (done < te.len) {
-            ssize_t n = pread(fd, static_cast<uint8_t*>(dst) + done, te.len - done, static_cast<off_t>(te.off + done));
+        while (done < len) {
+            ssize_t n = pread(fd, static_cast<uint8_t*>(dst) + done, len - done, static_cast<off_t>(off + done));
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return false;
             done += static_cast<size_t>(n);
         }
         return true;
+    }
+
+    bool read_into(const TensorEntry& te, void* dst) const {
+        if (te.len == 0) return true;
+        auto it = fds.find(te.file);
+        if (it == fds.end()) {
+            int fd = -1;
+            do {
+                fd = open(te.file.c_str(), O_RDONLY);
+            } while (fd < 0 && errno == EINTR);
+            if (fd < 0) return false;
+            (void)fcntl(fd, F_NOCACHE, 1);
+            it = fds.emplace(te.file, fd).first;
+        }
+        return pread_all(it->second, dst, static_cast<size_t>(te.len), te.off);
     }
 
     bool read_raw(const TensorEntry& te, std::vector<uint8_t>& out) const {
@@ -4376,10 +4388,12 @@ struct MtlDiffCtx {
     }
 
     bool init(bool metal_aot_on = true) {
+        gpu_faulted = false;
         metal_aot_enabled = metal_aot_on && !be_metal_force_jit();
         dev = MTLCreateSystemDefaultDevice();
         if (!dev) return false;
         queue = [dev newCommandQueue];
+        if (!queue) return false;
         aot_cache = std::make_unique<BeMetalAotLibraryCache>(dev);
 
         auto t_sh0 = std::chrono::steady_clock::now();
@@ -4443,6 +4457,7 @@ struct MtlDiffCtx {
         p_fa_i8_qv         = mk("be_diff_fa_i8_quant_v_d128");
         p_m3_fa_i8_d128    = mk("be_diff_m3_fa_i8_d128");
         dummy = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        if (!dummy) return false;
         std::memset([dummy contents], 0, 256);
 
         const char* env_fp16 = std::getenv("BE_DIFF_NAX_FP16");
@@ -4489,55 +4504,103 @@ struct MtlDiffCtx {
         return true;
     }
 
+    bool gpu_faulted = false;
+    std::string out_format;
+    bool has_edit_strength = false;
+    float edit_strength = -1.0f;
+
+    bool wait_cb(id<MTLCommandBuffer> cb, const char* tag = "diffusion") {
+        if (!cb) {
+            gpu_faulted = true;
+            std::fprintf(stderr, "[DIFF-METAL] nil command buffer for '%s'\n", tag ? tag : "cb");
+            return false;
+        }
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            gpu_faulted = true;
+            NSError* err = [cb error];
+            std::fprintf(stderr, "[DIFF-METAL] command buffer '%s' failed (status=%ld): %s\n",
+                         tag ? tag : "cb", (long)[cb status],
+                         err ? [[err localizedDescription] UTF8String] : "unknown GPU/watchdog error");
+            return false;
+        }
+        return true;
+    }
+
     id<MTLBuffer> alloc_f32(size_t elems) {
-        return [dev newBufferWithLength:std::max<size_t>(elems, 16) * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(elems, 16) * 4 options:MTLResourceStorageModeShared];
+        if (!b) {
+            gpu_faulted = true;
+            std::fprintf(stderr, "[DIFF-METAL] OOM allocating f32 buffer (%zu elems)\n", elems);
+        }
+        return b;
     }
     void ensure_im2col(size_t elems) {
         if (elems > im2col_cap) {
+            id<MTLBuffer> b = [dev newBufferWithLength:elems * 4 options:MTLResourceStorageModeShared];
+            if (!b) { gpu_faulted = true; return; }
+            im2col = b;
             im2col_cap = elems;
-            im2col = [dev newBufferWithLength:im2col_cap * 4 options:MTLResourceStorageModeShared];
         }
     }
     void ensure_conv_tile(size_t elems) {
         if (elems > conv_tile_cap) {
+            id<MTLBuffer> b = [dev newBufferWithLength:elems * 4 options:MTLResourceStorageModeShared];
+            if (!b) { gpu_faulted = true; return; }
+            conv_tile = b;
             conv_tile_cap = elems;
-            conv_tile = [dev newBufferWithLength:conv_tile_cap * 4 options:MTLResourceStorageModeShared];
         }
     }
     void ensure_lora_tmp(size_t elems) {
         if (elems > lora_tmp_cap) {
+            id<MTLBuffer> b = [dev newBufferWithLength:elems * 4 options:MTLResourceStorageModeShared];
+            if (!b) { gpu_faulted = true; return; }
+            b_lora_tmp = b;
             lora_tmp_cap = elems;
-            b_lora_tmp = [dev newBufferWithLength:lora_tmp_cap * 4 options:MTLResourceStorageModeShared];
         }
     }
     void ensure_nax_x(size_t elems, size_t rows) {
         if (elems > nax_x_cap) {
+            id<MTLBuffer> bi = [dev newBufferWithLength:elems options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bf = [dev newBufferWithLength:elems * 2 options:MTLResourceStorageModeShared];
+            if (!bi || !bf) { gpu_faulted = true; return; }
+            b_nax_xi8 = bi;
+            b_nax_xbf = bf;
             nax_x_cap = elems;
-            b_nax_xi8 = [dev newBufferWithLength:nax_x_cap options:MTLResourceStorageModeShared];
-            b_nax_xbf = [dev newBufferWithLength:nax_x_cap * 2 options:MTLResourceStorageModeShared];
         }
         if (rows > nax_xrow_cap) {
+            id<MTLBuffer> bs = [dev newBufferWithLength:rows * 4 options:MTLResourceStorageModeShared];
+            if (!bs) { gpu_faulted = true; return; }
+            b_nax_xsc = bs;
             nax_xrow_cap = rows;
-            b_nax_xsc = [dev newBufferWithLength:nax_xrow_cap * 4 options:MTLResourceStorageModeShared];
         }
     }
     void ensure_nax_w(size_t elems, size_t rows) {
         if (elems > nax_w_cap) {
+            id<MTLBuffer> bi = [dev newBufferWithLength:elems options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bf = [dev newBufferWithLength:elems * 2 options:MTLResourceStorageModeShared];
+            if (!bi || !bf) { gpu_faulted = true; return; }
+            b_nax_wi8 = bi;
+            b_nax_wbf = bf;
             nax_w_cap = elems;
-            b_nax_wi8 = [dev newBufferWithLength:nax_w_cap options:MTLResourceStorageModeShared];
-            b_nax_wbf = [dev newBufferWithLength:nax_w_cap * 2 options:MTLResourceStorageModeShared];
         }
         if (rows > nax_wrow_cap) {
+            id<MTLBuffer> bs = [dev newBufferWithLength:rows * 4 options:MTLResourceStorageModeShared];
+            if (!bs) { gpu_faulted = true; return; }
+            b_nax_wsc = bs;
             nax_wrow_cap = rows;
-            b_nax_wsc = [dev newBufferWithLength:nax_wrow_cap * 4 options:MTLResourceStorageModeShared];
         }
     }
     void ensure_fa_qkv(size_t elems) {
         if (elems > fa_qkv_cap) {
+            id<MTLBuffer> bq = [dev newBufferWithLength:elems * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bk = [dev newBufferWithLength:elems * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bv = [dev newBufferWithLength:elems * 2 options:MTLResourceStorageModeShared];
+            if (!bq || !bk || !bv) { gpu_faulted = true; return; }
+            b_fa_qbf = bq;
+            b_fa_kbf = bk;
+            b_fa_vbf = bv;
             fa_qkv_cap = elems;
-            b_fa_qbf = [dev newBufferWithLength:fa_qkv_cap * 2 options:MTLResourceStorageModeShared];
-            b_fa_kbf = [dev newBufferWithLength:fa_qkv_cap * 2 options:MTLResourceStorageModeShared];
-            b_fa_vbf = [dev newBufferWithLength:fa_qkv_cap * 2 options:MTLResourceStorageModeShared];
         }
     }
     void ensure_fa_i8(uint32_t Sq, uint32_t Sk, uint32_t qh, uint32_t kvh) {
@@ -4549,32 +4612,48 @@ struct MtlDiffCtx {
         size_t n_tiles = static_cast<size_t>((Sk + 63u) / 64u);
         size_t part_tiles = std::max<size_t>(n_tiles * kvh, 16u);
         if (q_elems > fa_i8_q_cap) {
+            id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(q_elems, 16) options:MTLResourceStorageModeShared];
+            if (!b) { gpu_faulted = true; return; }
+            b_fa_qi8 = b;
             fa_i8_q_cap = q_elems;
-            b_fa_qi8 = [dev newBufferWithLength:std::max<size_t>(fa_i8_q_cap, 16) options:MTLResourceStorageModeShared];
         }
         if (qsc_n > fa_i8_qsc_cap) {
+            id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(qsc_n, 16) * 4 options:MTLResourceStorageModeShared];
+            if (!b) { gpu_faulted = true; return; }
+            b_fa_qsc = b;
             fa_i8_qsc_cap = qsc_n;
-            b_fa_qsc = [dev newBufferWithLength:std::max<size_t>(fa_i8_qsc_cap, 16) * 4 options:MTLResourceStorageModeShared];
         }
         if (kv_elems > fa_i8_kv_cap) {
+            id<MTLBuffer> bk = [dev newBufferWithLength:std::max<size_t>(kv_elems, 16) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bv = [dev newBufferWithLength:std::max<size_t>(kv_elems, 16) options:MTLResourceStorageModeShared];
+            if (!bk || !bv) { gpu_faulted = true; return; }
+            b_fa_ki8 = bk;
+            b_fa_vi8 = bv;
             fa_i8_kv_cap = kv_elems;
-            b_fa_ki8 = [dev newBufferWithLength:std::max<size_t>(fa_i8_kv_cap, 16) options:MTLResourceStorageModeShared];
-            b_fa_vi8 = [dev newBufferWithLength:std::max<size_t>(fa_i8_kv_cap, 16) options:MTLResourceStorageModeShared];
         }
         if (ksc_n > fa_i8_ksc_cap) {
+            id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(ksc_n, 16) * 4 options:MTLResourceStorageModeShared];
+            if (!b) { gpu_faulted = true; return; }
+            b_fa_ksc = b;
             fa_i8_ksc_cap = ksc_n;
-            b_fa_ksc = [dev newBufferWithLength:std::max<size_t>(fa_i8_ksc_cap, 16) * 4 options:MTLResourceStorageModeShared];
         }
         if (h_elems > fa_i8_h_cap) {
+            id<MTLBuffer> bm = [dev newBufferWithLength:std::max<size_t>(h_elems, 16) * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bs = [dev newBufferWithLength:std::max<size_t>(h_elems, 16) * 4 options:MTLResourceStorageModeShared];
+            if (!bm || !bs) { gpu_faulted = true; return; }
+            b_fa_km = bm;
+            b_fa_vsc = bs;
             fa_i8_h_cap = h_elems;
-            b_fa_km  = [dev newBufferWithLength:std::max<size_t>(fa_i8_h_cap, 16) * 4 options:MTLResourceStorageModeShared];
-            b_fa_vsc = [dev newBufferWithLength:std::max<size_t>(fa_i8_h_cap, 16) * 4 options:MTLResourceStorageModeShared];
         }
         if (part_tiles > fa_i8_part_cap) {
+            id<MTLBuffer> bkp = [dev newBufferWithLength:part_tiles * 128u * 4u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bvp = [dev newBufferWithLength:part_tiles * 128u * 4u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bct = [dev newBufferWithLength:part_tiles * 4u options:MTLResourceStorageModeShared];
+            if (!bkp || !bvp || !bct) { gpu_faulted = true; return; }
+            b_fa_kp = bkp;
+            b_fa_vp = bvp;
+            b_fa_cnt = bct;
             fa_i8_part_cap = part_tiles;
-            b_fa_kp  = [dev newBufferWithLength:fa_i8_part_cap * 128u * 4u options:MTLResourceStorageModeShared];
-            b_fa_vp  = [dev newBufferWithLength:fa_i8_part_cap * 128u * 4u options:MTLResourceStorageModeShared];
-            b_fa_cnt = [dev newBufferWithLength:fa_i8_part_cap * 4u options:MTLResourceStorageModeShared];
         }
     }
 
@@ -6834,7 +6913,7 @@ static void run_mtl_flux2_resblock(MtlDiffCtx& ctx, const MtlFlux2ResBlock& rb, 
     [enc setComputePipelineState:ctx.p_res_g];
     [enc setBuffer:b_y offset:0 atIndex:0]; [enc setBuffer:b_t2 offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2]; [enc setBytes:&rg length:sizeof(rg) atIndex:3];
     [enc dispatchThreads:MTLSizeMake(rb.c_out * HW, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    [enc endEncoding]; [cb commit]; (void)ctx.wait_cb(cb, "flux2_resblock");
 }
 
 static void run_mtl_flux2_vae_mid_attn(MtlDiffCtx& ctx, const SafetensorStore& st, const std::string& p, id<MTLBuffer> b_x, uint32_t H, uint32_t W, size_t& tb) {
@@ -6883,7 +6962,7 @@ static void run_mtl_flux2_vae_mid_attn(MtlDiffCtx& ctx, const SafetensorStore& s
         [enc setComputePipelineState:ctx.p_res_g];
         [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:b_gn offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2]; [enc setBytes:&rg length:sizeof(rg) atIndex:3];
         [enc dispatchThreads:MTLSizeMake(C * S, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        [enc endEncoding]; [cb commit]; (void)ctx.wait_cb(cb, "flux2_vae_mid_attn");
     }
 }
 
@@ -6908,7 +6987,8 @@ static bool run_mtl_kl2d_vae_encode_raw(
             MtlConv2d conv_in; load_mtl_conv2d(ctx.dev, st, "encoder.conv_in", conv_in, tb);
             id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             encode_conv2d(ctx, enc, conv_in, b_a, b_b, h, w, 1, 1, 1, 1, 1u);
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "kl2d_enc_in")) return;
             std::swap(b_a, b_b);
         }
         for (uint32_t bi = 0; bi < 4u; ++bi) {
@@ -6916,6 +6996,7 @@ static bool run_mtl_kl2d_vae_encode_raw(
                 MtlFlux2ResBlock rb;
                 load_mtl_flux2_resblock(ctx.dev, st, "encoder.down_blocks." + std::to_string(bi) + ".resnets." + std::to_string(ri), rb, tb);
                 run_mtl_flux2_resblock(ctx, rb, b_a, b_b, b_t1, b_t2, h, w);
+                if (ctx.gpu_faulted) return;
                 std::swap(b_a, b_b);
             }
             std::string dsp = "encoder.down_blocks." + std::to_string(bi) + ".downsamplers.0.conv";
@@ -6923,7 +7004,8 @@ static bool run_mtl_kl2d_vae_encode_raw(
                 MtlConv2d ds; load_mtl_conv2d(ctx.dev, st, dsp, ds, tb);
                 id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 encode_conv2d(ctx, enc, ds, b_a, b_b, h, w, 0, 1, 0, 1, 2u);
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                [enc endEncoding]; [cb commit];
+                if (!ctx.wait_cb(cb, "kl2d_enc_ds")) return;
                 h /= 2u; w /= 2u;
                 std::swap(b_a, b_b);
             }
@@ -6932,9 +7014,12 @@ static bool run_mtl_kl2d_vae_encode_raw(
             MtlFlux2ResBlock rb0, rb1;
             load_mtl_flux2_resblock(ctx.dev, st, "encoder.mid_block.resnets.0", rb0, tb);
             run_mtl_flux2_resblock(ctx, rb0, b_a, b_b, b_t1, b_t2, h, w); std::swap(b_a, b_b);
+            if (ctx.gpu_faulted) return;
             run_mtl_flux2_vae_mid_attn(ctx, st, "encoder.mid_block.attentions.0", b_a, h, w, tb);
+            if (ctx.gpu_faulted) return;
             load_mtl_flux2_resblock(ctx.dev, st, "encoder.mid_block.resnets.1", rb1, tb);
             run_mtl_flux2_resblock(ctx, rb1, b_a, b_b, b_t1, b_t2, h, w); std::swap(b_a, b_b);
+            if (ctx.gpu_faulted) return;
         }
         id<MTLBuffer> b_out = b_a;
         {
@@ -6953,7 +7038,8 @@ static bool run_mtl_kl2d_vae_encode_raw(
             encode_conv2d(ctx, enc, conv_out, b_b, b_a, h, w, 1, 1, 1, 1, 1u);
             if (has_qc) { encode_conv2d(ctx, enc, q_conv, b_a, b_b, h, w, 0, 0, 0, 0, 1u); b_out = b_b; }
             else b_out = b_a;
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "kl2d_enc_out")) return;
         }
         z_tile.resize(static_cast<size_t>(z_ch) * h * w);
         std::memcpy(z_tile.data(), [b_out contents], z_tile.size() * 4u);
@@ -6961,6 +7047,7 @@ static bool run_mtl_kl2d_vae_encode_raw(
 
     if (H_img <= 512u && W_img <= 512u) {
         encode_tile(rgb_hwc.data(), H_img, W_img, out_z_chw);
+        if (ctx.gpu_faulted) return false;
     } else {
         /* Raised-Cosine 512x512 Tiled VAE Encode (64px overlap = 8 latent cells -> <512 MiB @ 1024^2!) */
         const uint32_t tile_px = 512u, ov_px = 64u, step_px = tile_px - ov_px;
@@ -6980,6 +7067,7 @@ static bool run_mtl_kl2d_vae_encode_raw(
                                 &rgb_hwc[(static_cast<size_t>(py0 + y) * W_img + px0) * 3u], pW * 12u);
                 std::vector<float> z_tile;
                 encode_tile(tile_rgb.data(), pH, pW, z_tile);
+                if (ctx.gpu_faulted) return false;
                 uint32_t ty0 = py0 / 8u, tx0 = px0 / 8u, ty1 = py1 / 8u, tx1 = px1 / 8u;
                 uint32_t th = ty1 - ty0, tw = tx1 - tx0, blend = ov_px / 8u;
                 for (uint32_t y = 0u; y < th; ++y) {
@@ -7037,21 +7125,26 @@ static bool run_mtl_kl2d_vae_decode_raw(
                 encode_conv2d(ctx, enc, conv_in, b_a, b_b, ch, cw, 1, 1, 1, 1, 1u);
                 std::swap(b_a, b_b);
             }
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "kl2d_dec_in")) return;
         }
         {
             MtlFlux2ResBlock rb0, rb1;
             load_mtl_flux2_resblock(ctx.dev, st, "decoder.mid_block.resnets.0", rb0, tb);
             run_mtl_flux2_resblock(ctx, rb0, b_a, b_b, b_t1, b_t2, ch, cw); std::swap(b_a, b_b);
+            if (ctx.gpu_faulted) return;
             run_mtl_flux2_vae_mid_attn(ctx, st, "decoder.mid_block.attentions.0", b_a, ch, cw, tb);
+            if (ctx.gpu_faulted) return;
             load_mtl_flux2_resblock(ctx.dev, st, "decoder.mid_block.resnets.1", rb1, tb);
             run_mtl_flux2_resblock(ctx, rb1, b_a, b_b, b_t1, b_t2, ch, cw); std::swap(b_a, b_b);
+            if (ctx.gpu_faulted) return;
         }
         for (uint32_t bi = 0; bi < 4u; ++bi) {
             for (uint32_t ri = 0; ri < 3u; ++ri) {
                 MtlFlux2ResBlock rb;
                 load_mtl_flux2_resblock(ctx.dev, st, "decoder.up_blocks." + std::to_string(bi) + ".resnets." + std::to_string(ri), rb, tb);
                 run_mtl_flux2_resblock(ctx, rb, b_a, b_b, b_t1, b_t2, ch, cw);
+                if (ctx.gpu_faulted) return;
                 std::swap(b_a, b_b);
             }
             std::string usp = "decoder.up_blocks." + std::to_string(bi) + ".upsamplers.0.conv";
@@ -7064,7 +7157,8 @@ static bool run_mtl_kl2d_vae_decode_raw(
                 [enc dispatchThreads:MTLSizeMake(us.C_in * (ch * 2u) * (cw * 2u), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 ch *= 2u; cw *= 2u;
                 encode_conv2d(ctx, enc, us, b_b, b_a, ch, cw, 1, 1, 1, 1, 1u);
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                [enc endEncoding]; [cb commit];
+                if (!ctx.wait_cb(cb, "kl2d_dec_up")) return;
             }
         }
         {
@@ -7078,7 +7172,8 @@ static bool run_mtl_kl2d_vae_decode_raw(
             [enc setBytes:&gp length:sizeof(gp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             encode_conv2d(ctx, enc, conv_out, b_b, b_a, ch, cw, 1, 1, 1, 1, 1u);
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "kl2d_dec_out")) return;
         }
         const float* chw = static_cast<const float*>([b_a contents]);
         tile_rgb_hwc.resize(static_cast<size_t>(ch * cw) * 3u);
@@ -7092,6 +7187,7 @@ static bool run_mtl_kl2d_vae_decode_raw(
 
     if (H_img <= 512u && W_img <= 512u) {
         decode_tile_latent(z_full, h, w, out_rgb_hwc);
+        if (ctx.gpu_faulted) return false;
     } else {
         /* Seamless Raised-Cosine 512x512 Tiled VAE Decode (64x64 latent tiles, 8-latent=64px overlap) */
         const uint32_t tile_lat = 64u, ov_lat = 8u, step_lat = tile_lat - ov_lat;
@@ -7314,7 +7410,7 @@ static void run_mtl_wan_resblock3d(
         [enc setComputePipelineState:ctx.p_res_g];
         [enc setBuffer:b_y offset:0 atIndex:0]; [enc setBuffer:b_t2 offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2]; [enc setBytes:&rg length:sizeof(rg) atIndex:3];
         [enc dispatchThreads:MTLSizeMake(c2.C_out * S, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        [enc endEncoding]; [cb commit]; (void)ctx.wait_cb(cb, "wan_resblock3d");
         C_cur = c2.C_out;
     }
 }
@@ -7379,7 +7475,7 @@ static void run_mtl_wan_mid_attn3d(
             [enc setBuffer:b_fr offset:0 atIndex:0]; [enc setBuffer:b_a offset:0 atIndex:1]; [enc setBytes:&fp length:sizeof(fp) atIndex:2];
             [enc dispatchThreads:MTLSizeMake(C * HW, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
-        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        [enc endEncoding]; [cb commit]; (void)ctx.wait_cb(cb, "wan_mid_attn3d");
     }
 }
 
@@ -7428,14 +7524,18 @@ static bool run_mtl_wan_vae3d_decode(
                 id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 encode_causal_conv3d(ctx, enc, conv2, b_a, b_b, T, H, W, 0, 0, 0u);
                 encode_causal_conv3d(ctx, enc, dec_conv1, b_b, b_a, T, H, W, 1, 1, 0u);
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                [enc endEncoding]; [cb commit];
+                if (!ctx.wait_cb(cb, "wan_vae3d_dec_in")) return;
             }
             uint32_t C = 384u;
             run_mtl_wan_resblock3d(ctx, st, is_diff_vae ? "decoder.mid_block.resnets.0" : "decoder.middle.0", b_a, b_b, b_t1, b_t2, C, T, H, W, tb);
             std::swap(b_a, b_b);
+            if (ctx.gpu_faulted) return;
             run_mtl_wan_mid_attn3d(ctx, st, is_diff_vae ? "decoder.mid_block.attentions.0" : "decoder.middle.1", b_a, C, T, H, W, tb);
+            if (ctx.gpu_faulted) return;
             run_mtl_wan_resblock3d(ctx, st, is_diff_vae ? "decoder.mid_block.resnets.1" : "decoder.middle.2", b_a, b_b, b_t1, b_t2, C, T, H, W, tb);
             std::swap(b_a, b_b);
+            if (ctx.gpu_faulted) return;
 
             std::vector<std::string> up_stages;
             if (is_diff_vae) {
@@ -7466,7 +7566,8 @@ static bool run_mtl_wan_vae3d_decode(
                         [enc setBuffer:b_a offset:0 atIndex:0]; [enc setBuffer:b_t1 offset:0 atIndex:1];
                         [enc setBuffer:b_b offset:0 atIndex:2]; [enc setBytes:&tip length:sizeof(tip) atIndex:3];
                         [enc dispatchThreads:MTLSizeMake(C * T_new * HW, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        [enc endEncoding]; [cb commit];
+                        if (!ctx.wait_cb(cb, "wan_vae3d_time_up")) return;
                         T = T_new;
                         std::swap(b_a, b_b);
                     }
@@ -7489,7 +7590,8 @@ static bool run_mtl_wan_vae3d_decode(
                         [enc setBuffer:b_t1 offset:0 atIndex:0]; [enc setBuffer:b_b offset:0 atIndex:1]; [enc setBytes:&inf length:sizeof(inf) atIndex:2];
                         [enc dispatchThreads:MTLSizeMake(C_out * HW2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     }
-                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    [enc endEncoding]; [cb commit];
+                    if (!ctx.wait_cb(cb, "wan_vae3d_sp_up")) return;
                     C = C_out; H = H2; W = W2;
                     std::swap(b_a, b_b);
                 }
@@ -7506,7 +7608,8 @@ static bool run_mtl_wan_vae3d_decode(
                 [enc setBuffer:b_a offset:0 atIndex:0]; [enc setBuffer:hg offset:0 atIndex:1]; [enc setBuffer:b_b offset:0 atIndex:2]; [enc setBytes:&wp length:sizeof(wp) atIndex:3];
                 [enc dispatchThreads:MTLSizeMake(S_fin, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 encode_causal_conv3d(ctx, enc, head_c, b_b, b_a, T, H, W, 1, 1, 0u);
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                [enc endEncoding]; [cb commit];
+                if (!ctx.wait_cb(cb, "wan_vae3d_dec_out")) return;
             }
             const float* cthw = static_cast<const float*>([b_a contents]);
             tile_thwc.resize(static_cast<size_t>(S_fin) * 3u);
@@ -7629,7 +7732,7 @@ static bool run_mtl_wan_vae3d_decode(
                 }
         }
         vae_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        return true;
+        return !ctx.gpu_faulted;
     }
 }
 
@@ -7664,7 +7767,8 @@ static bool run_mtl_wan_vae3d_encode(
                 C = cin.C_out;
                 id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 encode_causal_conv3d(ctx, enc, cin, b_a, b_b, T, H, W, 1, 1, 0u);
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                [enc endEncoding]; [cb commit];
+                if (!ctx.wait_cb(cb, "wan_vae3d_enc_in")) return;
                 std::swap(b_a, b_b);
             }
             if (is_diff_vae) {
@@ -7672,6 +7776,7 @@ static bool run_mtl_wan_vae3d_encode(
                     std::string bp = "encoder.down_blocks." + std::to_string(db);
                     for (uint32_t ri = 0; ri < 2u; ++ri) {
                         run_mtl_wan_resblock3d(ctx, st, bp + ".resnets." + std::to_string(ri), b_a, b_b, b_t1, b_t2, C, T, H, W, tb);
+                        if (ctx.gpu_faulted) return;
                         std::swap(b_a, b_b);
                     }
                     std::string ds_key = has_conv2d_key(st, bp + ".downsamplers.0.resample_conv")
@@ -7681,7 +7786,8 @@ static bool run_mtl_wan_vae3d_encode(
                         MtlConv2d ds2d; load_mtl_conv2d(ctx.dev, st, ds_key, ds2d, tb);
                         id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                         encode_conv2d(ctx, enc, ds2d, b_a, b_b, H, W, 0, 1, 0, 1, 2u);
-                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        [enc endEncoding]; [cb commit];
+                        if (!ctx.wait_cb(cb, "wan_vae3d_enc_ds")) return;
                         C = ds2d.C_out; H /= 2u; W /= 2u;
                         std::swap(b_a, b_b);
                     }
@@ -7691,12 +7797,14 @@ static bool run_mtl_wan_vae3d_encode(
                     std::string dp = "encoder.downsamples." + std::to_string(di);
                     if (has_conv3d_key(st, dp + ".residual.2")) {
                         run_mtl_wan_resblock3d(ctx, st, dp, b_a, b_b, b_t1, b_t2, C, T, H, W, tb);
+                        if (ctx.gpu_faulted) return;
                         std::swap(b_a, b_b);
                     } else if (has_conv2d_key(st, dp + ".resample.1")) {
                         MtlConv2d ds2d; load_mtl_conv2d(ctx.dev, st, dp + ".resample.1", ds2d, tb);
                         id<MTLCommandBuffer> cb = [ctx.queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                         encode_conv2d(ctx, enc, ds2d, b_a, b_b, H, W, 0, 1, 0, 1, 2u);
-                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        [enc endEncoding]; [cb commit];
+                        if (!ctx.wait_cb(cb, "wan_vae3d_enc_ds")) return;
                         C = ds2d.C_out; H /= 2u; W /= 2u;
                         std::swap(b_a, b_b);
                     }
@@ -7704,9 +7812,12 @@ static bool run_mtl_wan_vae3d_encode(
             }
             run_mtl_wan_resblock3d(ctx, st, is_diff_vae ? "encoder.mid_block.resnets.0" : "encoder.middle.0", b_a, b_b, b_t1, b_t2, C, T, H, W, tb);
             std::swap(b_a, b_b);
+            if (ctx.gpu_faulted) return;
             run_mtl_wan_mid_attn3d(ctx, st, is_diff_vae ? "encoder.mid_block.attentions.0" : "encoder.middle.1", b_a, C, T, H, W, tb);
+            if (ctx.gpu_faulted) return;
             run_mtl_wan_resblock3d(ctx, st, is_diff_vae ? "encoder.mid_block.resnets.1" : "encoder.middle.2", b_a, b_b, b_t1, b_t2, C, T, H, W, tb);
             std::swap(b_a, b_b);
+            if (ctx.gpu_faulted) return;
 
             uint32_t S_fin = H * W;
             {
@@ -7722,7 +7833,8 @@ static bool run_mtl_wan_vae3d_encode(
                 [enc dispatchThreads:MTLSizeMake(S_fin, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 encode_causal_conv3d(ctx, enc, cout, b_b, b_a, T, H, W, 1, 1, 0u);
                 encode_causal_conv3d(ctx, enc, qc,   b_a, b_b, T, H, W, 0, 0, 0u);
-                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                [enc endEncoding]; [cb commit];
+                if (!ctx.wait_cb(cb, "wan_vae3d_enc_out")) return;
             }
             const float* mu = static_cast<const float*>([b_b contents]);
             z_tile.resize(static_cast<size_t>(16u) * S_fin);
@@ -7865,7 +7977,10 @@ static bool run_umt5_xxl_mtl(
     if (!te_emb) return false;
     id<MTLBuffer> b_x = ctx.alloc_f32(static_cast<size_t>(S) * H);
     {
-        int fd = open(te_emb->file.c_str(), O_RDONLY);
+        int fd = -1;
+        do {
+            fd = open(te_emb->file.c_str(), O_RDONLY);
+        } while (fd < 0 && errno == EINTR);
         if (fd < 0) return false;
         (void)fcntl(fd, F_NOCACHE, 1);
         size_t elem_sz = (te_emb->dtype == "F32") ? 4u : 2u;
@@ -7874,7 +7989,7 @@ static bool run_umt5_xxl_mtl(
         for (uint32_t m = 0; m < S; ++m) {
             uint32_t id = static_cast<uint32_t>(std::max(0, std::min<int32_t>(static_cast<int32_t>(V - 1u), valid_ids[m])));
             uint64_t roff = te_emb->off + static_cast<uint64_t>(id) * H * elem_sz;
-            if (pread(fd, row_raw.data(), row_raw.size(), static_cast<off_t>(roff)) != static_cast<ssize_t>(row_raw.size())) { close(fd); return false; }
+            if (!SafetensorStore::pread_all(fd, row_raw.data(), row_raw.size(), roff)) { close(fd); return false; }
             for (uint32_t c = 0; c < H; ++c) hx[static_cast<size_t>(m) * H + c] = host_elem_to_f32(row_raw.data(), te_emb->dtype, c);
         }
         close(fd);
@@ -7944,7 +8059,8 @@ static bool run_umt5_xxl_mtl(
             [enc setComputePipelineState:ctx.p_res_g];
             [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:b_o offset:0 atIndex:1]; [enc setBuffer:ctx.dummy offset:0 atIndex:2]; [enc setBytes:&rg length:sizeof(rg) atIndex:3];
             [enc dispatchThreads:MTLSizeMake(S * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "umt5_layer")) return false;
         }
     }
     id<MTLBuffer> fn = load_vec_f32_mtl(ctx.dev, st, "norm.weight", tb);
@@ -7953,7 +8069,8 @@ static bool run_umt5_xxl_mtl(
     [enc setComputePipelineState:ctx.p_rms];
     [enc setBuffer:b_x offset:0 atIndex:0]; [enc setBuffer:fn offset:0 atIndex:1]; [enc setBuffer:b_ctx_4096 offset:0 atIndex:2]; [enc setBytes:&rp length:sizeof(rp) atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake(S, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    [enc endEncoding]; [cb commit];
+    if (!ctx.wait_cb(cb, "umt5_final_norm")) return false;
     te_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return true;
 }
@@ -8172,7 +8289,8 @@ static int run_wan_pipeline_mtl(
                 [enc dispatchThreads:MTLSizeMake(L_txt * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 ctx.encode_linear(enc, txt_emb2, b_ctx_t, 0, b_ctx_bat, 0, L_txt);
             }
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "wan_txt_emb")) return 1;
         }
 
         std::vector<float> sigmas(steps + 1);
@@ -8268,7 +8386,8 @@ static int run_wan_pipeline_mtl(
                 [encm0 setBuffer:b_tea_mod0 offset:0 atIndex:4]; [encm0 setBytes:&lnm0 length:sizeof(lnm0) atIndex:5];
                 [encm0 dispatchThreadgroups:MTLSizeMake(N_vid, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 [encm0 endEncoding];
-                [cb commit]; [cb waitUntilCompleted];
+                [cb commit];
+                if (!ctx.wait_cb(cb, "wan_teacache_probe")) return 1;
                 reuse_tea = tea.should_skip(st_i, static_cast<const float*>([b_tea_mod0 contents]), static_cast<size_t>(N_vid) * D);
                 cb = [ctx.queue commandBuffer];
             }
@@ -8502,7 +8621,8 @@ static int run_wan_pipeline_mtl(
                 ctx.encode_cfg_combine(ench, b_out64, 0u, b_out64, out_row_bytes, b_cfg_out, 0u, N_vid * head_out_dim, cfg_scale);
             }
             [ench endEncoding];
-            [cb commit]; [cb waitUntilCompleted];
+            [cb commit];
+            if (!ctx.wait_cb(cb, "wan_step")) return 1;
 
             const float* v_pred = static_cast<const float*>([(do_cfg ? b_cfg_out : b_out64) contents]);
             float dt = sig_nxt - sig;
@@ -8554,7 +8674,13 @@ static int run_wan_pipeline_mtl(
 
     if (!out_path.empty()) {
         FILE* f = std::fopen(out_path.c_str(), "wb");
-        if (f) { std::fwrite(vid_thwc.data(), 4, vid_thwc.size(), f); std::fclose(f); }
+        if (f) {
+            std::fwrite(vid_thwc.data(), 4, vid_thwc.size(), f);
+            std::fclose(f);
+        } else {
+            std::fprintf(stderr, "[DIFF-IO] failed to open video output '%s' for writing\n", out_path.c_str());
+            return 1;
+        }
     }
     double psnr = 0.0, cos_sim = 0.0;
     bool has_ref = compute_psnr_cosine(vid_thwc, psnr_ref, psnr, cos_sim);
@@ -8673,7 +8799,8 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
         id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         ctx.encode_linear(enc, wl, bx, 0, by, 0, M);
-        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        [enc endEncoding]; [cb commit];
+        if (!ctx.wait_cb(cb, "selftest_quant")) return 1;
         const float* hy = static_cast<const float*>([by contents]);
         double max_e = 0.0, max_v = 1e-6;
         for (size_t i = 0; i < ref_y.size(); ++i) {
@@ -8714,7 +8841,8 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
         [enc2 setBuffer:(b_rb ? b_rb : ctx.dummy) offset:0 atIndex:3]; [enc2 setBuffer:bo_r offset:0 atIndex:4];
         [enc2 setBytes:&sp length:sizeof(sp) atIndex:5]; [enc2 setBuffer:(b_km ? b_km : ctx.dummy) offset:0 atIndex:6];
         [enc2 dispatchThreadgroups:MTLSizeMake(qh, Sq, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        [enc2 endEncoding]; [cb2 commit]; [cb2 waitUntilCompleted];
+        [enc2 endEncoding]; [cb2 commit];
+        if (!ctx.wait_cb(cb2, "selftest_fa")) return 1.0;
         const float* of = static_cast<const float*>([bo_f contents]);
         const float* or_ = static_cast<const float*>([bo_r contents]);
         double me = 0.0;
@@ -8741,7 +8869,8 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
         [enc setComputePipelineState:ctx.p_rhalf];
         [enc setBuffer:bq offset:0 atIndex:0]; [enc setBuffer:bc offset:0 atIndex:1]; [enc setBuffer:bs offset:0 atIndex:2]; [enc setBytes:&rpp length:sizeof(rpp) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(nh, S, 1) threadsPerThreadgroup:MTLSizeMake(half, 1, 1)];
-        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        [enc endEncoding]; [cb commit];
+        if (!ctx.wait_cb(cb, "selftest_rhalf")) return 1;
         const float* oq = static_cast<const float*>([bq contents]);
         const float* hc = static_cast<const float*>([bc contents]);
         const float* hs = static_cast<const float*>([bs contents]);
@@ -8765,7 +8894,8 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
         [enc2 setComputePipelineState:ctx.p_rhalf];
         [enc2 setBuffer:bq2 offset:0 atIndex:0]; [enc2 setBuffer:bcf offset:0 atIndex:1]; [enc2 setBuffer:bsf offset:0 atIndex:2]; [enc2 setBytes:&rpp2 length:sizeof(rpp2) atIndex:3];
         [enc2 dispatchThreadgroups:MTLSizeMake(nh, S, 1) threadsPerThreadgroup:MTLSizeMake(half, 1, 1)];
-        [enc2 endEncoding]; [cb2 commit]; [cb2 waitUntilCompleted];
+        [enc2 endEncoding]; [cb2 commit];
+        if (!ctx.wait_cb(cb2, "selftest_rhalf_full")) return 1;
         const float* oq2 = static_cast<const float*>([bq2 contents]);
         const float* hcf = static_cast<const float*>([bcf contents]);
         const float* hsf = static_cast<const float*>([bsf contents]);
@@ -8795,7 +8925,8 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
             ctx.encode_linear(enc, wl, bx, 0, by_base, 0, M);
             wl.loras.push_back(la);
             ctx.encode_linear(enc, wl, bx, 0, by_lora, 0, M);
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "selftest_lora")) return 1;
         }
         const float* yb = static_cast<const float*>([by_base contents]);
         const float* yl = static_cast<const float*>([by_lora contents]);
@@ -8846,7 +8977,8 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
             id<MTLCommandBuffer> cbw = [ctx.queue commandBuffer];
             id<MTLComputeCommandEncoder> encw = [cbw computeCommandEncoder];
             ctx.encode_linear(encw, wl, bxw, 0, byw, 0, Mw);
-            [encw endEncoding]; [cbw commit]; [cbw waitUntilCompleted];
+            [encw endEncoding]; [cbw commit];
+            if (!ctx.wait_cb(cbw, "selftest_wht")) return 0.0;
             const float* gy = static_cast<const float*>([byw contents]);
             double dot = 0.0, ng = 0.0, nr = 0.0;
             for (uint32_t m = 0; m < Mw; ++m)
@@ -8904,7 +9036,8 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
                 [enca setBuffer:ctx.dummy offset:0 atIndex:3]; [enca setBuffer:bo_ref offset:0 atIndex:4];
                 [enca setBytes:&sp length:sizeof(sp) atIndex:5]; [enca setBuffer:(hmask ? b_km : ctx.dummy) offset:0 atIndex:6];
                 [enca dispatchThreadgroups:MTLSizeMake(qh, Sq, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                [enca endEncoding]; [cba commit]; [cba waitUntilCompleted];
+                [enca endEncoding]; [cba commit];
+                if (!ctx.wait_cb(cba, "selftest_attn_i8")) return 1;
                 const float* oi8 = static_cast<const float*>([bo_i8 contents]);
                 const float* orf = static_cast<const float*>([bo_ref contents]);
                 double dot = 0.0, n1 = 0.0, n2 = 0.0;
@@ -8949,7 +9082,7 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
             [enc endEncoding];
             auto t0 = std::chrono::steady_clock::now();
             [cb commit];
-            [cb waitUntilCompleted];
+            if (!ctx.wait_cb(cb, "selftest_abba_lin")) return 0.0;
             double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             double gpu_ms = ([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0;
             return (gpu_ms > 0.0 && std::isfinite(gpu_ms)) ? gpu_ms : wall_ms;
@@ -9001,7 +9134,8 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
             id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             ctx.encode_linear(enc, wl_h, bx_h, 0, by_h, 0, Mh);
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "selftest_hdr_te")) { hdr_te_ok = false; continue; }
 
             /* Reference using exact dequantized weights + unclipped FP64 activations */
             const float* yh = static_cast<const float*>([by_h contents]);
@@ -9063,7 +9197,8 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             ctx.encode_linear(enc, w_nolora, bx, 0, by_b, 0, M);
             ctx.encode_linear(enc, w_qkv,    bx, 0, by_s, 0, M);
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "selftest_lora_splice")) return 1;
             const float* yb = static_cast<const float*>([by_b contents]);
             const float* ys = static_cast<const float*>([by_s contents]);
             for (uint32_t m = 0; m < M; ++m) {
@@ -9415,7 +9550,8 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
                                       (has_scale || has_shift) ? bm_c : nil, bi8_f, bsc_f,
                                       Mc, Hc, 1e-6f, is_rms, has_w, has_b, has_scale, has_shift,
                                       sc_off, sh_off, mod_stride, test_wht);
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "selftest_adaln")) { adaln_q8_ok = false; return; }
 
             const int8_t* qf = static_cast<const int8_t*>([bi8_f contents]);
             const float*  sf = static_cast<const float*>([bsc_f contents]);
@@ -9491,7 +9627,8 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
             ctx.encode_linear(enc, wq_d, bn_d, 0u, yq_u, 0u, Md);
             ctx.encode_linear(enc, wk_d, bn_d, 0u, yk_u, 0u, Md);
             ctx.encode_linear(enc, wv_d, bn_d, 0u, yv_u, 0u, Md);
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "selftest_adaln_qkv")) { adaln_q8_ok = false; break; }
             double me = 0.0;
             double cs = cos_and_max_diff(static_cast<const float*>([yq_f contents]), static_cast<const float*>([yq_u contents]), Md * Nd, me);
             adaln_q8_cos = std::min(adaln_q8_cos, cs);
@@ -9514,7 +9651,8 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
             record_fn(enc);
             [enc endEncoding];
             auto t0 = std::chrono::steady_clock::now();
-            [cb commit]; [cb waitUntilCompleted];
+            [cb commit];
+            if (!ctx.wait_cb(cb, "selftest_adaln_abba")) return 0.0;
             double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             double gpu_ms = ([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0;
             return (gpu_ms > 0.0 && std::isfinite(gpu_ms)) ? gpu_ms : wall_ms;
@@ -9598,7 +9736,8 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
                     ctx.encode_adaln_quant_i8(encd, bx_b, 0u, nil, nil, bm_b,
                                               (rep == 0) ? bi8_d1 : bi8_d2, (rep == 0) ? bsc_d1 : bsc_d2,
                                               Mb, Hb, 1e-6f, false, false, false, true, true, Hb, 0u, 0u, use_w != 0);
-                    [encd endEncoding]; [cbd commit]; [cbd waitUntilCompleted];
+                    [encd endEncoding]; [cbd commit];
+                    if (!ctx.wait_cb(cbd, "selftest_adaln_det")) { adaln_q8_ok = false; break; }
                 }
                 if (std::memcmp([bi8_d1 contents], [bi8_d2 contents], static_cast<size_t>(Mb) * Hb) != 0 ||
                     std::memcmp([bsc_d1 contents], [bsc_d2 contents], static_cast<size_t>(Mb) * sizeof(float)) != 0) {
@@ -9657,7 +9796,8 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
                 [enc0 setBuffer:ctx.dummy offset:0 atIndex:2]; [enc0 setBuffer:bm_t offset:0 atIndex:3];
                 [enc0 setBuffer:bn_t offset:0 atIndex:4]; [enc0 setBytes:&lp length:sizeof(lp) atIndex:5];
                 [enc0 dispatchThreadgroups:MTLSizeMake(Mt, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [enc0 endEncoding]; [cb0 commit]; [cb0 waitUntilCompleted];
+                [enc0 endEncoding]; [cb0 commit];
+                if (!ctx.wait_cb(cb0, "selftest_tea_mod")) { teacache_ok = false; return; }
 
                 bool skip = tc.should_skip(s, static_cast<const float*>([bn_t contents]), static_cast<size_t>(Mt) * Dt);
                 step_skips[s] = skip;
@@ -9709,7 +9849,8 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
                         has_res = true;
                     }
                 }
-                [cb commit]; [cb waitUntilCompleted];
+                [cb commit];
+                if (!ctx.wait_cb(cb, "selftest_tea_step")) { teacache_ok = false; return; }
             }
             const float* hx_t = static_cast<const float*>([bx_t contents]);
             out_x.assign(hx_t, hx_t + static_cast<size_t>(Mt) * Dt);
@@ -9766,7 +9907,8 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
             ctx.encode_linear(enc, wc, bx_c, 0u, by_c, 0u, Mc);
             ctx.encode_linear(enc, wc, bx_2, 0u, by_2, 0u, 2u * Mc);
             ctx.encode_cfg_combine(enc, by_2, 0u, by_2, static_cast<size_t>(Mc) * Nc * 4u, by_cfg, 0u, Mc * Nc, cfg_s);
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "selftest_cfg_bat")) { cfg_bat_ok = false; break; }
             const float* yu = static_cast<const float*>([by_u contents]);
             const float* yc = static_cast<const float*>([by_c contents]);
             const float* yg = static_cast<const float*>([by_cfg contents]);
@@ -9788,7 +9930,8 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
             id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             ctx.encode_cfg_combine_norm(enc, bu_n, 0u, bc_n, 0u, bo_n, 0u, Mn, Cn, 4.0f);
-            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            [enc endEncoding]; [cb commit];
+            if (!ctx.wait_cb(cb, "selftest_cfg_norm")) cfg_bat_ok = false;
             const float* ho = static_cast<const float*>([bo_n contents]);
             for (uint32_t m = 0u; m < Mn; ++m) {
                 double pn = 1e-12, cn = 1e-12;
@@ -9834,7 +9977,8 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
             ctx.encode_cfg_combine(enc, by_cf2, 0u, by_cf2, y_half_bytes, by_cfo, 0u, M_cfg * N_cfg, cfg_s);
             [enc endEncoding];
             auto t0 = std::chrono::steady_clock::now();
-            [cb commit]; [cb waitUntilCompleted];
+            [cb commit];
+            if (!ctx.wait_cb(cb, "selftest_cfg_abba")) return 0.0;
             double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             double gpu_ms = ([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0;
             return (gpu_ms > 0.0 && std::isfinite(gpu_ms)) ? gpu_ms : wall_ms;
@@ -9949,11 +10093,75 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
     double i8_mt_sp   = (i8_mt_ms > 0.0) ? (i8_st_ms / i8_mt_ms) : 0.0;
     double bf16_mt_sp = (bf16_mt_ms > 0.0) ? (bf16_st_ms / bf16_mt_ms) : 0.0;
 
+    /* 13. Wave 27E CLI/Media Parity Self-Check:
+     *     - "jpg" output format alias alongside "jpeg"/"png"/"f32" + real PNG & JPEG encoding verification
+     *     - Optional --strength: omitted stays at start_step=0 (reference-conditioning, NOT 0.75!) */
+    bool media_parity_ok = true;
+    {
+        if (normalize_diff_output_format("jpg") != "jpeg" ||
+            normalize_diff_output_format("JPEG") != "jpeg" ||
+            normalize_diff_output_format("png") != "png" ||
+            normalize_diff_output_format("f32") != "f32" ||
+            !normalize_diff_output_format("invalid_fmt").empty() ||
+            resolve_diff_output_format("out.jpg", "") != "jpeg" ||
+            resolve_diff_output_format("out.jpeg", "") != "jpeg" ||
+            resolve_diff_output_format("out.png", "") != "png" ||
+            resolve_diff_output_format("out.bin", "jpg") != "jpeg" ||
+            resolve_edit_start_step(false, -1.0f, 8u) != 0u ||
+            resolve_edit_start_step(true, 1.0f, 8u) != 0u ||
+            resolve_edit_start_step(true, 0.5f, 8u) != 4u) {
+            media_parity_ok = false;
+        }
+        std::vector<float> lat_t = { 2.0f, -2.0f }, ref_t = { 0.5f, 1.5f };
+        mix_edit_latent_for_strength(lat_t, ref_t, 0.25f);
+        if (std::fabs(lat_t[0] - (0.75f * 0.5f + 0.25f * 2.0f)) > 1e-6f ||
+            std::fabs(lat_t[1] - (0.75f * 1.5f + 0.25f * (-2.0f))) > 1e-6f) {
+            media_parity_ok = false;
+        }
+        const uint32_t tw = 16u, th = 16u;
+        std::vector<float> synth_rgb(static_cast<size_t>(tw) * th * 3u);
+        for (uint32_t y = 0u; y < th; ++y)
+            for (uint32_t x = 0u; x < tw; ++x) {
+                size_t idx = (static_cast<size_t>(y) * tw + x) * 3u;
+                synth_rgb[idx + 0u] = static_cast<float>(x) / 15.0f;
+                synth_rgb[idx + 1u] = static_cast<float>(y) / 15.0f;
+                synth_rgb[idx + 2u] = 0.5f;
+            }
+        std::string tmp_png = "/tmp/be_diff_st_" + std::to_string(static_cast<long>(getpid())) + ".png";
+        std::string tmp_jpg = "/tmp/be_diff_st_" + std::to_string(static_cast<long>(getpid())) + ".jpg";
+        auto read_bytes = [](const std::string& p, std::vector<uint8_t>& out) -> bool {
+            FILE* f = std::fopen(p.c_str(), "rb");
+            if (!f) return false;
+            std::fseek(f, 0, SEEK_END);
+            long sz = std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            if (sz <= 0) { std::fclose(f); return false; }
+            out.resize(static_cast<size_t>(sz));
+            bool ok = (std::fread(out.data(), 1, out.size(), f) == out.size());
+            std::fclose(f);
+            return ok;
+        };
+        std::vector<uint8_t> png_b, jpg_b;
+        static const uint8_t kPngSig[8] = { 137u, 80u, 78u, 71u, 13u, 10u, 26u, 10u };
+        if (!write_rgb_f32_as_png(tmp_png, synth_rgb, tw, th) || !read_bytes(tmp_png, png_b) ||
+            png_b.size() < 48u || std::memcmp(png_b.data(), kPngSig, 8) != 0) {
+            media_parity_ok = false;
+        }
+        if (!write_rgb_f32_as_jpeg(tmp_jpg, synth_rgb, tw, th, 90) || !read_bytes(tmp_jpg, jpg_b) ||
+            jpg_b.size() < 64u || jpg_b[0] != 0xFFu || jpg_b[1] != 0xD8u ||
+            jpg_b[jpg_b.size() - 2u] != 0xFFu || jpg_b[jpg_b.size() - 1u] != 0xD9u) {
+            media_parity_ok = false;
+        }
+        unlink(tmp_png.c_str());
+        unlink(tmp_jpg.c_str());
+    }
+
     double adaln_i8_sp  = (adaln_fused_ms > 0.0) ? (adaln_unfused_ms / adaln_fused_ms) : 0.0;
     double adaln_wht_sp = (adaln_wht_fused_ms > 0.0) ? (adaln_wht_unfused_ms / adaln_wht_fused_ms) : 0.0;
     double cfg_bat_sp   = (cfg_bat_ms > 0.0) ? (cfg_sep_ms / cfg_bat_ms) : 0.0;
 
-    bool all_pass = (all_q_ok && fa_err_d64 < 6e-3 && fa_err_d128 < 6e-3 && fa_err_d256 < 6e-3 &&
+    bool all_pass = (!ctx.gpu_faulted && media_parity_ok &&
+                     all_q_ok && fa_err_d64 < 6e-3 && fa_err_d128 < 6e-3 && fa_err_d256 < 6e-3 &&
                      wht_cos_min > 0.999 && attn_i8_cos > 0.999 && attn_i8_err < 3e-2 &&
                      hdr_te_ok && lora_canon_ok && lora_splice_err < 1e-4 && wan_tchunk_ok &&
                      wht_mt_ok && wht_q4_mt_ok && i8_bf16_mt_ok && adaln_q8_ok && teacache_ok && cfg_bat_ok &&
@@ -9968,6 +10176,7 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
                 "adaln_i8_ms=unfused:%.3f/fused:%.3f(%.2fx) adaln_wht_ms=unfused:%.3f/fused:%.3f(%.2fx) "
                 "teacache_ok=%d teacache_skipped=%u/10 teacache_cos=%.5f "
                 "cfg_bat_ok=%d cfg_bat_err=%.3e cfg_bat_ms=sep:%.2f/bat:%.2f(%.2fx) "
+                "media_parity_ok=%d gpu_faulted=%d "
                 "hdr_te_rel=%.4f lora_splice=%.3e rope_half=%.3e lora=%.3e cos_pou=%.3e PASS=%d\n",
                 ctx.has_m5_nax ? (ctx.force_nax_fp16 ? "M5-NAX-FP16" : "M5-NAX-INT8") : "Metal3",
                 worst_q_rel, fa_err_d64, fa_err_d128, fa_err_d256,
@@ -9980,20 +10189,93 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
                 adaln_unfused_ms, adaln_fused_ms, adaln_i8_sp, adaln_wht_unfused_ms, adaln_wht_fused_ms, adaln_wht_sp,
                 teacache_ok ? 1 : 0, teacache_test_skips, teacache_cos,
                 cfg_bat_ok ? 1 : 0, cfg_bat_err, cfg_sep_ms, cfg_bat_ms, cfg_bat_sp,
+                media_parity_ok ? 1 : 0, ctx.gpu_faulted ? 1 : 0,
                 hdr_te_rel, lora_splice_err, rope_half_err, lora_err, cos_pou_err,
                 all_pass ? 1 : 0);
     return all_pass ? 0 : 1;
+}
+
+static void be_diff_install_process_guards() {
+    std::signal(SIGPIPE, SIG_IGN);
+    struct rlimit rl{};
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+        rlim_t target = 65536;
+        if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < target) target = rl.rlim_max;
+        if (rl.rlim_cur < target) {
+            rl.rlim_cur = target;
+            if (setrlimit(RLIMIT_NOFILE, &rl) != 0) {
+#ifdef OPEN_MAX
+                rlim_t fb = static_cast<rlim_t>(OPEN_MAX);
+#else
+                rlim_t fb = 10240;
+#endif
+                if (rl.rlim_max != RLIM_INFINITY && rl.rlim_max < fb) fb = rl.rlim_max;
+                rl.rlim_cur = fb;
+                (void)setrlimit(RLIMIT_NOFILE, &rl);
+            }
+        }
+    }
+}
+
+struct BeDiffLatencyGuard {
+    id<NSObject> token = nil;
+    explicit BeDiffLatencyGuard(const char* reason) {
+        NSString* rs = [NSString stringWithUTF8String:(reason ? reason : "BloodEngine diffusion generation")];
+        token = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                              reason:rs];
+    }
+    ~BeDiffLatencyGuard() {
+        if (token != nil) {
+            [[NSProcessInfo processInfo] endActivity:token];
+            token = nil;
+        }
+    }
+    BeDiffLatencyGuard(const BeDiffLatencyGuard&) = delete;
+    BeDiffLatencyGuard& operator=(const BeDiffLatencyGuard&) = delete;
+};
+
+static bool parse_u32_strict(const char* s, uint32_t& out) {
+    if (!s || !*s || s[0] == '-') return false;
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long v = std::strtoull(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v > UINT32_MAX) return false;
+    out = static_cast<uint32_t>(v);
+    return true;
+}
+
+static bool parse_u64_strict(const char* s, uint64_t& out) {
+    if (!s || !*s || s[0] == '-') return false;
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long v = std::strtoull(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') return false;
+    out = static_cast<uint64_t>(v);
+    return true;
+}
+
+static bool parse_f32_strict(const char* s, float& out) {
+    if (!s || !*s) return false;
+    errno = 0;
+    char* end = nullptr;
+    double v = std::strtod(s, &end);
+    if (errno != 0 || end == s || *end != '\0' || !std::isfinite(v)) return false;
+    out = static_cast<float>(v);
+    return true;
 }
 
 } /* namespace */
 
 int main(int argc, char** argv) {
     @autoreleasepool {
+        be_diff_install_process_guards();
         std::string pipeline = "auto", mode = "txt2img", dit_path, te_path, te2_path, uncond_path, vae_path;
-        std::string ids_str, ids2_str, neg_ids_str, requant = "none", ref_in, out_path, psnr_ref;
+        std::string ids_str, ids2_str, neg_ids_str, requant = "none", ref_in, out_path, out_format, psnr_ref;
         std::vector<std::string> lora_specs;
         uint32_t txt_len = 0, height = 0, width = 0, frames = 5, steps = 4;
-        float shift = 3.0f, guidance = -1.0f, teacache = 0.0f;
+        bool has_height = false, has_width = false, has_strength = false;
+        float shift = 3.0f, guidance = -1.0f, teacache = 0.0f, strength = -1.0f;
         uint64_t seed = 42ULL;
         bool selftest = false, direct_io = true, profile_ms = false, kv_edit = false, metal_aot_on = true, w8a8_wht = false, attn_i8 = false;
         auto parse_bool_str = [](const std::string& v) -> bool {
@@ -10007,11 +10289,13 @@ int main(int argc, char** argv) {
                 printf("BloodEngine Metal Multi-Family & Multi-Quant Diffusion Engine\n"
                        "Families: auto | flux2 | zimage | flux1 | flux3 | ideogram4 | qwen_image | qwen_image21 | ernie_image | wan\n"
                        "Requant:  none | w8a8_wht | q2 | q3 | q4 | q5 | q6 | q8 | int8 | fp8 | fp8_blk128 | mxfp4 | nvfp4 | nf4 | f16 | bf16\n"
+                       "Formats:  png | jpeg | jpg | f32 (auto-detected from --out extension when omitted)\n"
                        "Usage: %s [--selftest] --model <dir> [--arch auto] [--mode txt2img|edit|txt2vid]\n"
                        "  [--transformer <dir>] [--text-encoder <dir>] [--text-encoder-2 <dir>] [--uncond-transformer <dir>] [--vae <dir>]\n"
                        "  [--lora <path[:scale]>] [--requant <fmt>] [--w8a8-wht] [--attn-i8] [--guidance <f>] [--teacache <f>] [--kv-edit]\n"
-                       "  [--tokens <csv>] [--neg-ids <csv>] [--ref-in <rgb.f32>] [--metal-aot <on|off>] [--profile-ms]\n"
-                       "  [--steps <N>] [--height <H>] [--width <W>] [--frames <F>] [--seed <S>] [--psnr-ref <rgb.f32>] [--out <path>]\n", argv[0]);
+                       "  [--strength <0..1>] [--format <png|jpeg|jpg|f32>] [--tokens <csv>] [--neg-ids <csv>] [--ref-in <rgb.f32>]\n"
+                       "  [--metal-aot <on|off>] [--profile-ms] [--steps <N>] [--height <H>] [--width <W>] [--frames <F>] [--seed <S>]\n"
+                       "  [--psnr-ref <rgb.f32>] [--out <path>]\n", argv[0]);
                 return 0;
             }
             else if (a == "--selftest") selftest = true;
@@ -10035,29 +10319,80 @@ int main(int argc, char** argv) {
             else if (a == "--tokens") ids_str = nxt();
             else if (a == "--tokens-2") ids2_str = nxt();
             else if (a == "--neg-ids" || a == "--neg-tokens") neg_ids_str = nxt();
-            else if (a == "--txt-len") txt_len = static_cast<uint32_t>(std::atoi(nxt()));
-            else if (a == "--height") height = static_cast<uint32_t>(std::atoi(nxt()));
-            else if (a == "--width") width = static_cast<uint32_t>(std::atoi(nxt()));
-            else if (a == "--frames") frames = static_cast<uint32_t>(std::atoi(nxt()));
-            else if (a == "--steps") steps = static_cast<uint32_t>(std::atoi(nxt()));
-            else if (a == "--shift") shift = static_cast<float>(std::atof(nxt()));
-            else if (a == "--guidance" || a == "--cfg") guidance = static_cast<float>(std::atof(nxt()));
-            else if (a == "--teacache") teacache = static_cast<float>(std::atof(nxt()));
+            else if (a == "--txt-len") {
+                const char* v = nxt();
+                if (!parse_u32_strict(v, txt_len)) { std::fprintf(stderr, "Invalid --txt-len '%s'\n", v); return 2; }
+            }
+            else if (a == "--height") {
+                const char* v = nxt();
+                if (!parse_u32_strict(v, height) || height == 0u) { std::fprintf(stderr, "Invalid --height '%s'\n", v); return 2; }
+                has_height = true;
+            }
+            else if (a == "--width") {
+                const char* v = nxt();
+                if (!parse_u32_strict(v, width) || width == 0u) { std::fprintf(stderr, "Invalid --width '%s'\n", v); return 2; }
+                has_width = true;
+            }
+            else if (a == "--frames") {
+                const char* v = nxt();
+                if (!parse_u32_strict(v, frames) || frames == 0u) { std::fprintf(stderr, "Invalid --frames '%s'\n", v); return 2; }
+            }
+            else if (a == "--steps") {
+                const char* v = nxt();
+                if (!parse_u32_strict(v, steps) || steps == 0u) { std::fprintf(stderr, "Invalid --steps '%s'\n", v); return 2; }
+            }
+            else if (a == "--shift") {
+                const char* v = nxt();
+                if (!parse_f32_strict(v, shift)) { std::fprintf(stderr, "Invalid --shift '%s'\n", v); return 2; }
+            }
+            else if (a == "--guidance" || a == "--cfg") {
+                const char* v = nxt();
+                if (!parse_f32_strict(v, guidance)) { std::fprintf(stderr, "Invalid --guidance '%s'\n", v); return 2; }
+            }
+            else if (a == "--teacache") {
+                const char* v = nxt();
+                if (!parse_f32_strict(v, teacache) || teacache < 0.0f) { std::fprintf(stderr, "Invalid --teacache '%s'\n", v); return 2; }
+            }
+            else if (a == "--strength") {
+                const char* v = nxt();
+                if (!parse_f32_strict(v, strength) || strength <= 0.0f || strength > 1.0f) {
+                    std::fprintf(stderr, "Invalid --strength '%s' (expected 0 < strength <= 1.0)\n", v);
+                    return 2;
+                }
+                has_strength = true;
+            }
+            else if (a == "--format" || a == "--output-format") {
+                const char* v = nxt();
+                out_format = normalize_diff_output_format(v);
+                if (out_format.empty()) {
+                    std::fprintf(stderr, "Invalid --format '%s' (supported: png, jpeg, jpg, f32)\n", v);
+                    return 2;
+                }
+            }
             else if (a == "--kv-edit") kv_edit = true;
-            else if (a == "--seed") seed = static_cast<uint64_t>(std::strtoull(nxt(), nullptr, 10));
+            else if (a == "--seed") {
+                const char* v = nxt();
+                if (!parse_u64_strict(v, seed)) { std::fprintf(stderr, "Invalid --seed '%s'\n", v); return 2; }
+            }
             else if (a == "--requant") requant = nxt();
             else if (a == "--ref-in") ref_in = nxt();
             else if (a == "--out") out_path = nxt();
             else if (a == "--psnr-ref") psnr_ref = nxt();
             else if (a == "--lora") lora_specs.push_back(nxt());
+            else if (a == "--prompt" || a == "--negative-prompt" || a == "--mask" || a == "--n" || a == "--fps") {
+                (void)nxt(); /* accepted for Blood CLI parity; tokenized via --tokens / --neg-ids */
+            }
             else if (a == "--direct-io" || a == "--dio") direct_io = parse_bool_str(nxt());
             else if (a == "--metal-aot") metal_aot_on = parse_bool_str(nxt());
             else if (a.rfind("--metal-aot=", 0) == 0) metal_aot_on = parse_bool_str(a.substr(12));
             else if (a == "--profile-ms" || a == "--profile") profile_ms = true;
         }
-        (void)direct_io; (void)profile_ms;
+        (void)direct_io; (void)profile_ms; (void)has_height; (void)has_width;
 
-        if (selftest) return run_metal_diff_selftest(metal_aot_on);
+        if (selftest) {
+            BeDiffLatencyGuard latency_guard("BloodEngine Metal diffusion selftest");
+            return run_metal_diff_selftest(metal_aot_on);
+        }
 
         if (dit_path.empty() || vae_path.empty()) {
             std::fprintf(stderr, "Usage: be_metal_diffusion --model <dir> [--arch auto] [--requant <fmt>] [--lora <path[:scale]>]\n");
@@ -10066,8 +10401,12 @@ int main(int argc, char** argv) {
 
         if (pipeline == "auto") pipeline = detect_diffusion_pipeline(dit_path);
 
+        BeDiffLatencyGuard latency_guard("BloodEngine Metal diffusion generation");
         MtlDiffCtx ctx;
         if (!ctx.init(metal_aot_on)) return 1;
+        ctx.out_format = out_format;
+        ctx.has_edit_strength = has_strength;
+        ctx.edit_strength = strength;
         if (w8a8_wht || requant == "w8a8_wht") {
             ctx.use_w8a8_wht = true;
             if (requant == "none") requant = "w8a8_wht";
