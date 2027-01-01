@@ -1,30 +1,40 @@
 /*
- * be_engram_fast.h — Extreme Disk-Backed & In-RAM Engram / PLE Streaming Engine
+ * be_engram_fast.h — Extreme Disk-Backed, Tiered-RAM & GPU-Direct VRAM Engram / PLE Engine
  *                    for Apple Silicon UMA & Linux.
  *
  * Design highlights:
  *   1. Exact NumPy SeedSequence (128-bit mixpool -> generate_state(4)) + PCG64 (XSL-RR & DXSM)
- *      + Lemire bounded uint64/uint32 hashing (`be_engram_pcg64_*`) matching Python
- *      `numpy.random.default_rng(SeedSequence(seed))` bit-for-bit (`Hy4.1` Engram parity).
- *   2. All 5 Qwen4 PLE shard key prefixes (`be_ple_match_shard_key`), single-file `ngram_table.bin`
- *      support, and multimodal placeholder masking to pad ID `0`.
+ *      + Lemire bounded uint64/uint32 hashing (`be_engram_pcg64_*`) matching NumPy bit-for-bit.
+ *   2. Cross-Family Deterministic Hashers & Transactional SpecDec State:
+ *      - Qwen4 PLE (`BeQwen4PleHasher`): EOS-segmented 64-bit hashing in BOTH signed
+ *        (safetensors Euclidean remainder) and unsigned (GGUF) modes + ALL per-layer and
+ *        shared `ple_embedding` shard prefixes (`be_ple_match_shard_key`).
+ *      - DeepSeek-V4.1 Engram (`BeDeepSeekV41EngramHasher`): `ngram=4`, `8h x 3 = 24` heads,
+ *        `pad_token_id=2`, precomputed `vocab -> compressed_id` LUT (`99,092`), verified L1/L14
+ *        PCG64 multipliers, DEAD `-1` keep-mask blocking, and `BeEngramHistoryMirror`.
+ *      - Hy4.1 (`hy_v4_flash`) Engram (`BeHy41EngramHasher` + `BeEngramTail`): exact `HEADS=16`,
+ *        `HEAD_DIM=96`, 4 verified layers (`L1/L11/L21/L31`, 1-based `{2,12,22,32}`), verified
+ *        PCG64 multipliers, `92,620` vocab normalization LUT, `[pad,img,vid]` exclusion mask,
+ *        and transactional `BeEngramTail` + `tail_after(retained)` for `0-ULP` SpecDec rollback.
+ *      - Gemma-4 PLE (`BeGemma4PleHasher`): direct per-token ID lookup (`E2B`/`E4B`) across
+ *        SSD, Tiered RAM, and VRAM.
  *   3. Adaptive `BeFastEngramReader`:
- *      - Optional read-only `SharedMmap` per shard + `< 0.5 us` `fstat` live-size fail-closed
- *        guard (`part_file_intact`) preventing SIGBUS on truncated/replaced shards.
- *      - 32-sample zero-page-fault `mincore()` probe:
- *        * Warm hit: `<= 256` unique rows copy inline from `SharedMmap`; `> 256` rows run parallel
- *          memcpy across up to 16 threads.
- *        * Cold miss: lock-free `StaticLanding` (`std::atomic<size_t> remaining`, only final lane
- *          wakes CV) across up to 32 worker lanes pinned to `QOS_CLASS_USER_INITIATED` +
- *          `F_RDAHEAD=0` `pread` + configurable 4 KiB (exact `1.000x` read amp) / 16 KiB (cold
- *          APFS syscall reduction) coalescing.
- *   4. Bounded Direct-Mapped Host Hot-Row Cache (`65,536` / `131,072` slots, `0 B` GPU RAM) +
- *      O(1)-clear Generation-Stamped Fibonacci-Hash `BeRowDedup` (zero per-chunk allocations).
- *   5. 3-Slot Rotating `BeEngramStageRing` with `is_idle()` refcount/fence check (eliminates
- *      multi-chunk GPU/CPU overwrite NaN race) + Chained (`L1->L11->L21->L31`) & Parallel
- *      (`L1+L14`) async prefetch.
- *   6. Dual Mode (`BE_ENGRAM_SSD` vs `BE_ENGRAM_VRAM`): single-allocation UMA preload under
- *      `BE_ENGRAM_VRAM` guaranteeing 0 bit diffs against `BE_ENGRAM_SSD`.
+ *      - Four modes: `BE_ENGRAM_SSD` (`F_NOCACHE=1` + `F_RDAHEAD=0` cold `pread` + optional
+ *        `SharedMmap` warm probe), `BE_ENGRAM_VRAM` (single contiguous UMA preload),
+ *        `BE_ENGRAM_TIER` (dynamic `--engram-ram-gb` hot-row slab cache + SSD backing), and
+ *        `BE_ENGRAM_RAM` (explicit host RAM pin bounded by `ram_budget_bytes`).
+ *      - `512 B` NVMe sector alignment (`BE_ENGRAM_COALESCE_512B`), `4 KiB` exact (`1.000x`),
+ *        `16 KiB` cold-APFS coalescing, and `BE_ENGRAM_COALESCE_ADAPTIVE`.
+ *      - Reusable `BeEngramScratchPool` (zero per-step heap reallocations, 4 KiB-aligned per-lane
+ *        bounce buffers for all 32 `QOS_CLASS_USER_INITIATED` `StaticLanding` worker lanes).
+ *      - Single-wave multi-component `(w, s, b)` & multi-layer batch gather
+ *        (`gather_multi_component_rows`) with O(1)-clear `BeRowDedup` and direct compact
+ *        unique-row staging for GPU dequant+scatter.
+ *   4. Dynamic 2-Way Clock `BeEngramHotRowCache` (`64K` slots up to multi-GB power-of-2 slabs,
+ *      `0 B` GPU RAM, heterogeneous `(w, s, b)` row lengths, O(1) lookup/eviction).
+ *   5. 3-Slot Rotating `BeEngramStageRing` (race-free `is_idle()` refcount+GPU fence) +
+ *      `BeEngramAsyncPrefetcher` for chained (`L1->L11->L21->L31`) and parallel (`L1+L14`)
+ *      SSD-to-UMA overlap with lock-free atomic readiness checks (`wait_ms -> ~0.00 ms`).
  *
  * Copyright (c) 2026 Jinho Jang (jjang-ai)
  * Licensed under the MIT License.
@@ -54,9 +64,17 @@
 #include <sys/sysctl.h>
 #endif
 
+#if defined(__linux__) && defined(__has_include)
+#if __has_include(<sys/syscall.h>)
+#include <sys/syscall.h>
+#endif
+#endif
+
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -69,8 +87,52 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
+
+/* ============================================================================
+ * 0. Common Helpers (Euclidean Remainder, Environment Budget Parsing)
+ * ============================================================================ */
+
+static inline int64_t be_engram_fast_rem_euclid(int64_t val, int64_t modulus) {
+    if (modulus <= 0) return 0;
+    const int64_t r = val % modulus;
+    return (r < 0) ? (r + modulus) : r;
+}
+
+static inline uint64_t be_engram_ram_budget_from_env() {
+    if (const char* gb_str = std::getenv("BE_ENGRAM_RAM_GB")) {
+        const double gb = std::atof(gb_str);
+        if (std::isfinite(gb) && gb > 0.0) {
+            return static_cast<uint64_t>(gb * 1024.0 * 1024.0 * 1024.0);
+        }
+    }
+    if (const char* mb_str = std::getenv("BE_ENGRAM_RAM_MB")) {
+        const double mb = std::atof(mb_str);
+        if (std::isfinite(mb) && mb > 0.0) {
+            return static_cast<uint64_t>(mb * 1024.0 * 1024.0);
+        }
+    }
+    return 0ULL;
+}
+
+static inline uint32_t be_engram_fast_query_dio_align(int fd) {
+#if defined(__linux__) && defined(STATX_DIOALIGN) && defined(__NR_statx) && defined(AT_EMPTY_PATH)
+    if (fd >= 0) {
+        struct statx stx{};
+        if (::syscall(__NR_statx, fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx) == 0 &&
+            (stx.stx_mask & STATX_DIOALIGN) != 0u &&
+            stx.stx_dio_offset_align > 0u && stx.stx_dio_mem_align > 0u) {
+            uint32_t a = std::max<uint32_t>(stx.stx_dio_offset_align, stx.stx_dio_mem_align);
+            if (a >= 512u && a <= 65536u && (a & (a - 1u)) == 0u) return a;
+        }
+    }
+#else
+    (void)fd;
+#endif
+    return 512u;
+}
 
 /* ============================================================================
  * 1. Exact NumPy SeedSequence + PCG64 (XSL-RR / DXSM) + Lemire Bounded uint64
@@ -331,7 +393,8 @@ static inline uint64_t be_engram_pcg64_integers_u64(
 }
 
 /* ============================================================================
- * 2. Multimodal Placeholder Masking + Hy4.1 Engram N-Gram Hasher
+ * 2. Multimodal Placeholder Masking, Transactional Tail & Cross-Family Hashers
+ *    (Qwen4 PLE, DeepSeek-V4.1 Engram, Hy4.1 Engram, Gemma-4 PLE)
  * ============================================================================ */
 
 struct BeEngramPlaceholderMask {
@@ -378,7 +441,188 @@ static inline void be_engram_mask_tokens(
 }
 
 /*
- * Deterministic Hy4.1-parity Engram N-gram Hasher initialized from NumPy SeedSequence + PCG64.
+ * Transactional 2-token predecessor tail (`[t-2, t-1]`) for SpecDec rollback
+ * (`DFly2.1+SAM` / `DFlash2` / `DSpark`). Clone at transaction boundaries and restore
+ * via `tail_after(retained)` on rejected draft branches for 0-ULP parity.
+ */
+struct BeEngramTail {
+    int64_t prev[2] = {0, 0}; /* chronological: prev[0] = t-2, prev[1] = t-1 */
+
+    static inline BeEngramTail initial(int64_t pad_id) {
+        return BeEngramTail{{pad_id, pad_id}};
+    }
+
+    inline BeEngramTail advance(int64_t next_id) const {
+        return BeEngramTail{{prev[1], next_id}};
+    }
+
+    inline bool operator==(const BeEngramTail& o) const {
+        return prev[0] == o.prev[0] && prev[1] == o.prev[1];
+    }
+
+    inline bool operator!=(const BeEngramTail& o) const {
+        return !(*this == o);
+    }
+};
+
+/*
+ * Bounded Host-Mirrored Token History (`<= 4096` entries per sequence slot/buffer tag).
+ * Eliminates GPU->CPU history readbacks during decode, prefill, and SpecDec verification rollbacks.
+ */
+class BeEngramHistoryMirror {
+public:
+    static constexpr size_t kMaxWindow = 4096u;
+    static constexpr size_t kMaxMirrors = 64u;
+
+    struct MirrorEntry {
+        uint64_t tag = 0ULL;
+        size_t base = 0u;
+        size_t last_start = 0u;
+        std::vector<int64_t> entries;
+    };
+
+    /*
+     * Look up the last `min(start, max_past)` history IDs for `tag` without GPU readback.
+     * Returns true on mirror hit (filling `out_past`), false on miss (new/evicted sequence).
+     */
+    bool cached_past(
+        uint64_t tag,
+        size_t start,
+        size_t max_past,
+        std::vector<int64_t>* out_past
+    ) const {
+        if (!out_past) return false;
+        out_past->clear();
+        if (start == 0u || max_past == 0u) return true;
+        const size_t need = std::min(start, max_past);
+        const size_t need_from = start - need;
+
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& m : mirrors_) {
+            if (m.tag != tag) continue;
+            const size_t end = m.base + m.entries.size();
+            if (start >= m.last_start && start <= end && need_from >= m.base) {
+                const size_t rel0 = need_from - m.base;
+                const size_t rel1 = start - m.base;
+                out_past->assign(m.entries.begin() + static_cast<ptrdiff_t>(rel0),
+                                 m.entries.begin() + static_cast<ptrdiff_t>(rel1));
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    /* Record committed history IDs after a forward step (supports SpecDec truncation rollbacks). */
+    void record_history(
+        uint64_t tag,
+        size_t start,
+        const int64_t* past,
+        size_t past_len,
+        const int64_t* appended,
+        size_t appended_len
+    ) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = std::find_if(mirrors_.begin(), mirrors_.end(),
+                               [tag](const MirrorEntry& e) { return e.tag == tag; });
+        if (it != mirrors_.end()) {
+            MirrorEntry m = std::move(*it);
+            mirrors_.erase(it);
+            const size_t end = m.base + m.entries.size();
+            if (start >= m.base && start <= end) {
+                m.entries.resize(start - m.base);
+                if (appended && appended_len > 0u) {
+                    m.entries.insert(m.entries.end(), appended, appended + appended_len);
+                }
+            } else {
+                m.base = (start >= past_len) ? (start - past_len) : 0u;
+                m.entries.clear();
+                if (past && past_len > 0u) {
+                    m.entries.insert(m.entries.end(), past, past + past_len);
+                }
+                if (appended && appended_len > 0u) {
+                    m.entries.insert(m.entries.end(), appended, appended + appended_len);
+                }
+            }
+            if (m.entries.size() > kMaxWindow) {
+                const size_t drop = m.entries.size() - kMaxWindow;
+                m.entries.erase(m.entries.begin(), m.entries.begin() + static_cast<ptrdiff_t>(drop));
+                m.base += drop;
+            }
+            m.last_start = start;
+            mirrors_.push_back(std::move(m));
+            return;
+        }
+
+        MirrorEntry m{};
+        m.tag = tag;
+        m.base = (start >= past_len) ? (start - past_len) : 0u;
+        m.last_start = start;
+        m.entries.reserve(past_len + appended_len);
+        if (past && past_len > 0u) {
+            m.entries.insert(m.entries.end(), past, past + past_len);
+        }
+        if (appended && appended_len > 0u) {
+            m.entries.insert(m.entries.end(), appended, appended + appended_len);
+        }
+        if (m.entries.size() > kMaxWindow) {
+            const size_t drop = m.entries.size() - kMaxWindow;
+            m.entries.erase(m.entries.begin(), m.entries.begin() + static_cast<ptrdiff_t>(drop));
+            m.base += drop;
+        }
+        if (mirrors_.size() >= kMaxMirrors) {
+            mirrors_.erase(mirrors_.begin());
+        }
+        mirrors_.push_back(std::move(m));
+    }
+
+    /* Roll back sequence `tag` to absolute position `retained_pos` after SpecDec verify rejection. */
+    bool rollback(uint64_t tag, size_t retained_pos) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& m : mirrors_) {
+            if (m.tag != tag) continue;
+            const size_t end = m.base + m.entries.size();
+            if (retained_pos >= m.base && retained_pos <= end) {
+                m.entries.resize(retained_pos - m.base);
+                m.last_start = retained_pos;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    /* Extract exact `BeEngramTail` at `pos` (padding missing prefix slots with `pad_id`). */
+    bool tail_at(uint64_t tag, size_t pos, int64_t pad_id, BeEngramTail* out_tail) const {
+        if (!out_tail) return false;
+        std::vector<int64_t> past;
+        if (!cached_past(tag, pos, 2u, &past)) return false;
+        BeEngramTail t = BeEngramTail::initial(pad_id);
+        for (int64_t v : past) t = t.advance(v);
+        *out_tail = t;
+        return true;
+    }
+
+    void erase(uint64_t tag) {
+        std::lock_guard<std::mutex> lk(mu_);
+        mirrors_.erase(
+            std::remove_if(mirrors_.begin(), mirrors_.end(),
+                           [tag](const MirrorEntry& e) { return e.tag == tag; }),
+            mirrors_.end());
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mu_);
+        mirrors_.clear();
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::vector<MirrorEntry> mirrors_;
+};
+
+/*
+ * Legacy-compatible deterministic Engram N-gram Hasher initialized from NumPy SeedSequence + PCG64.
  */
 struct BeEngramNgramHasher {
     uint32_t layer_id = 1u;
@@ -454,8 +698,610 @@ struct BeEngramNgramHasher {
     }
 };
 
+/*
+ * Qwen4 PLE EOS-Segmented 64-Bit Hasher (BOTH signed safetensors AND unsigned GGUF modes).
+ * Supports sequential prefill/decode, SpecDec tree parent links, and ragged continuous batching.
+ */
+struct BeQwen4PleHasher {
+    uint32_t ngram_size = 3u;       /* 2..4 */
+    uint32_t heads_per_ngram = 8u;
+    int32_t  eos_id = 248044;
+    bool     unsigned_mode = false; /* false = safetensors signed rem_euclid; true = GGUF unsigned % */
+    std::vector<int64_t> multipliers; /* [ngram_size] */
+    std::vector<int64_t> sizes;       /* [(ngram_size - 1) * heads_per_ngram] */
+    std::vector<int64_t> offsets;     /* [(ngram_size - 1) * heads_per_ngram] */
+
+    inline uint32_t n_heads_tot() const {
+        return static_cast<uint32_t>(sizes.size());
+    }
+
+    inline void hash_shifted_into(const int32_t sh[4], uint64_t* out_heads) const {
+        const uint32_t n_h = n_heads_tot();
+        uint64_t mixed = static_cast<uint64_t>(static_cast<int64_t>(sh[0])) *
+                         static_cast<uint64_t>(multipliers[0]);
+        for (uint32_t pos = 1u; pos < ngram_size && pos < 4u && pos < multipliers.size(); ++pos) {
+            mixed ^= static_cast<uint64_t>(static_cast<int64_t>(sh[pos])) *
+                     static_cast<uint64_t>(multipliers[pos]);
+            for (uint32_t j = 0u; j < heads_per_ngram; ++j) {
+                const uint32_t h = (pos - 1u) * heads_per_ngram + j;
+                if (h >= n_h) break;
+                uint64_t slot = 0ULL;
+                if (unsigned_mode) {
+                    slot = mixed % static_cast<uint64_t>(sizes[h]);
+                } else {
+                    slot = static_cast<uint64_t>(
+                        be_engram_fast_rem_euclid(static_cast<int64_t>(mixed), sizes[h]));
+                }
+                const uint64_t off = (h < offsets.size()) ? static_cast<uint64_t>(offsets[h]) : 0ULL;
+                out_heads[h] = slot + off;
+            }
+        }
+    }
+
+    inline void apply_eos_segment(int32_t t0, int32_t p1, int32_t p2, int32_t p3, int32_t sh[4]) const {
+        sh[0] = t0;
+        bool hit_eos = false;
+        if (p1 == eos_id) hit_eos = true;
+        sh[1] = hit_eos ? eos_id : p1;
+        if (p2 == eos_id) hit_eos = true;
+        sh[2] = hit_eos ? eos_id : p2;
+        if (p3 == eos_id) hit_eos = true;
+        sh[3] = hit_eos ? eos_id : p3;
+    }
+
+    /* Sequential prefill / decode (`M = 1..2048`) with prefix `(prev3, prev2, prev1)`. */
+    void hash_seq(
+        const int32_t* tokens,
+        size_t M,
+        int32_t hist_prev3,
+        int32_t hist_prev2,
+        int32_t hist_prev1,
+        uint64_t* out_rows /* [M * n_heads_tot()] */
+    ) const {
+        const uint32_t n_h = n_heads_tot();
+        for (size_t m = 0u; m < M; ++m) {
+            const int32_t t0 = tokens[m];
+            const int32_t p1 = (m >= 1u) ? tokens[m - 1u] : hist_prev1;
+            const int32_t p2 = (m >= 2u) ? tokens[m - 2u] : ((m == 1u) ? hist_prev1 : hist_prev2);
+            const int32_t p3 = (m >= 3u) ? tokens[m - 3u] : ((m == 2u) ? hist_prev1 : ((m == 1u) ? hist_prev2 : hist_prev3));
+            int32_t sh[4];
+            apply_eos_segment(t0, p1, p2, p3, sh);
+            hash_shifted_into(sh, out_rows + m * n_h);
+        }
+    }
+
+    /* SpecDec tree verification (`tree_parent[m] < 0` falls back to `(hist_prev1, hist_prev2, hist_prev3)`). */
+    void hash_tree(
+        const int32_t* tokens,
+        const int32_t* tree_parent,
+        size_t M,
+        int32_t hist_prev3,
+        int32_t hist_prev2,
+        int32_t hist_prev1,
+        uint64_t* out_rows /* [M * n_heads_tot()] */
+    ) const {
+        const uint32_t n_h = n_heads_tot();
+        for (size_t m = 0u; m < M; ++m) {
+            int32_t anc = tree_parent[m];
+            uint32_t past = 0u;
+            auto step_back = [&]() -> int32_t {
+                if (anc >= 0 && static_cast<size_t>(anc) < M) {
+                    int32_t tv = tokens[static_cast<size_t>(anc)];
+                    anc = tree_parent[static_cast<size_t>(anc)];
+                    return tv;
+                }
+                ++past;
+                if (past == 1u) return hist_prev1;
+                if (past == 2u) return hist_prev2;
+                if (past == 3u) return hist_prev3;
+                return eos_id;
+            };
+            const int32_t p1 = step_back();
+            const int32_t p2 = step_back();
+            const int32_t p3 = step_back();
+            int32_t sh[4];
+            apply_eos_segment(tokens[m], p1, p2, p3, sh);
+            hash_shifted_into(sh, out_rows + m * n_h);
+        }
+    }
+
+    /* Continuous ragged batching (`slot_hist[slot * 4 + {0=prev3, 1=prev2, 2=prev1}]`). */
+    void hash_ragged_batch(
+        const int32_t* tokens,
+        const uint32_t* slot_ids,
+        const int32_t* slot_hist4, /* [num_slots * 4] */
+        size_t M,
+        uint64_t* out_rows /* [M * n_heads_tot()] */
+    ) const {
+        const uint32_t n_h = n_heads_tot();
+        for (size_t m = 0u; m < M; ++m) {
+            const uint32_t sl = slot_ids[m];
+            const int32_t* h = slot_hist4 + static_cast<size_t>(sl) * 4u;
+            int32_t sh[4];
+            apply_eos_segment(tokens[m], h[2], h[1], h[0], sh);
+            hash_shifted_into(sh, out_rows + m * n_h);
+        }
+    }
+};
+
+/*
+ * DeepSeek-V4.1-1214 Engram Hasher (`ngram=4`, `8h x 3 = 24` heads, `pad_token_id=2`,
+ * `compressed_vocab_size=99,092`, layers `{1, 14}`, verified PCG64 multipliers,
+ * DEAD `-1` keep-mask blocking, and `BeEngramHistoryMirror`).
+ */
+struct BeDeepSeekV41EngramHasher {
+    static constexpr uint32_t kMaxNgram = 4u;
+    static constexpr uint32_t kHeadsPerOrder = 8u;
+    static constexpr uint32_t kTotalHeads = 24u;
+    static constexpr uint32_t kDefaultPadTokenId = 2u;
+    static constexpr uint32_t kDefaultCompressedVocab = 99092u;
+    static constexpr std::array<int64_t, 4> kVerifiedMultL1  = {76632096046245LL, 4839876093313LL, 35959672319349LL, 73987337458391LL};
+    static constexpr std::array<int64_t, 4> kVerifiedMultL14 = {67716810739261LL, 51510806800915LL, 30921347202721LL, 82619226485591LL};
+
+    struct LayerSpec {
+        uint32_t layer_id = 1u;
+        std::array<int64_t, 4> mult = kVerifiedMultL1;
+        std::vector<int64_t> primes;  /* [3 * heads_per_order] */
+        std::vector<int64_t> offsets; /* [3 * heads_per_order] */
+        uint64_t total_rows = 0ULL;
+    };
+
+    uint32_t heads_per_order = kHeadsPerOrder;
+    int32_t  pad_compressed = 0;
+    std::vector<int32_t> token_map; /* [vocab_size] -> compressed ID in [0, compressed_vocab_size) */
+    std::vector<LayerSpec> layers;
+    BeEngramHistoryMirror history_mirror;
+
+    static inline bool is_prime_i64(int64_t n) {
+        if (n < 2) return false;
+        if ((n & 1LL) == 0LL) return n == 2;
+        for (int64_t d = 3; d * d <= n; d += 2) {
+            if ((n % d) == 0) return false;
+        }
+        return true;
+    }
+
+    /* Initialize verified prime buckets tiling `engram_vocab_size` across layers `[1, 14]`. */
+    int init_verified(
+        std::vector<int32_t> compressed_lut,
+        uint32_t pad_token_id,
+        uint64_t base_engram_vocab_size,
+        const std::vector<uint32_t>& layer_ids = {1u, 14u},
+        uint32_t heads = kHeadsPerOrder
+    ) {
+        if (compressed_lut.empty() || pad_token_id >= compressed_lut.size() || heads == 0u) return -EINVAL;
+        token_map = std::move(compressed_lut);
+        pad_compressed = token_map[pad_token_id];
+        heads_per_order = heads;
+        layers.clear();
+
+        std::unordered_set<int64_t> seen;
+        for (size_t li = 0u; li < layer_ids.size(); ++li) {
+            LayerSpec ls{};
+            ls.layer_id = layer_ids[li];
+            if (ls.layer_id == 1u)       ls.mult = kVerifiedMultL1;
+            else if (ls.layer_id == 14u) ls.mult = kVerifiedMultL14;
+            else {
+                BePcg64 rng;
+                be_engram_pcg64_seed(&rng, 10007ULL * static_cast<uint64_t>(ls.layer_id));
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    ls.mult[k] = static_cast<int64_t>((be_engram_pcg64_integers_u64(&rng, 0ULL, (1ULL << 46)) << 1u) | 1ULL);
+                }
+            }
+            ls.primes.reserve(3u * heads);
+            ls.offsets.reserve(3u * heads);
+            for (uint32_t ord = 0u; ord < 3u; ++ord) {
+                int64_t cur = static_cast<int64_t>(base_engram_vocab_size) - 1LL;
+                for (uint32_t h = 0u; h < heads; ++h) {
+                    ++cur;
+                    while (!is_prime_i64(cur) || seen.count(cur)) ++cur;
+                    seen.insert(cur);
+                    ls.primes.push_back(cur);
+                }
+            }
+            int64_t sum = 0;
+            for (int64_t p : ls.primes) {
+                ls.offsets.push_back(sum);
+                sum += p;
+            }
+            ls.total_rows = static_cast<uint64_t>(sum);
+            layers.push_back(std::move(ls));
+        }
+        return 0;
+    }
+
+    inline int32_t compress_token(int32_t raw_id, bool keep = true) const {
+        if (!keep) return -1;
+        if (raw_id < 0 || static_cast<size_t>(raw_id) >= token_map.size()) return pad_compressed;
+        return token_map[static_cast<size_t>(raw_id)];
+    }
+
+    inline uint32_t rows_per_token() const { return 3u * heads_per_order; }
+
+    inline void hash_blocked_4_into(
+        const LayerSpec& ls,
+        size_t eff_pos,
+        int32_t c0,
+        int32_t c1,
+        int32_t c2,
+        int32_t c3,
+        uint64_t* out_heads
+    ) const {
+        bool blocked = (c0 == -1);
+        const int64_t sh0 = blocked ? pad_compressed : c0;
+        if (eff_pos < 1u || c1 == -1) blocked = true;
+        const int64_t sh1 = blocked ? pad_compressed : c1;
+        if (eff_pos < 2u || c2 == -1) blocked = true;
+        const int64_t sh2 = blocked ? pad_compressed : c2;
+        if (eff_pos < 3u || c3 == -1) blocked = true;
+        const int64_t sh3 = blocked ? pad_compressed : c3;
+
+        const uint64_t z2 = (static_cast<uint64_t>(sh0) * static_cast<uint64_t>(ls.mult[0])) ^
+                            (static_cast<uint64_t>(sh1) * static_cast<uint64_t>(ls.mult[1]));
+        const uint64_t z3 = z2 ^ (static_cast<uint64_t>(sh2) * static_cast<uint64_t>(ls.mult[2]));
+        const uint64_t z4 = z3 ^ (static_cast<uint64_t>(sh3) * static_cast<uint64_t>(ls.mult[3]));
+        const uint64_t zs[3] = {z2, z3, z4};
+
+        for (uint32_t ord = 0u; ord < 3u; ++ord) {
+            const int64_t signed_h = static_cast<int64_t>(zs[ord]);
+            for (uint32_t h = 0u; h < heads_per_order; ++h) {
+                const uint32_t col = ord * heads_per_order + h;
+                const int64_t rem = be_engram_fast_rem_euclid(signed_h, ls.primes[col]);
+                out_heads[col] = static_cast<uint64_t>(rem + ls.offsets[col]);
+            }
+        }
+    }
+
+    /* Sequential prefill / decode (`M = 1..2048`), matching `deepseek_v41/engram.rs::hash` bit-for-bit. */
+    void hash_seq_layer(
+        size_t layer_idx,
+        const int32_t* raw_tokens,
+        size_t M,
+        size_t start_pos,
+        int32_t prev3_comp,
+        int32_t prev2_comp,
+        int32_t prev1_comp,
+        const uint8_t* keep_mask, /* optional [M]: 1=keep, 0=DEAD */
+        uint64_t* out_rows        /* [M * 3 * heads_per_order] */
+    ) const {
+        const LayerSpec& ls = layers[layer_idx];
+        const uint32_t rpt = rows_per_token();
+        std::vector<int32_t> comp(M);
+        for (size_t m = 0u; m < M; ++m) {
+            comp[m] = compress_token(raw_tokens[m], !keep_mask || keep_mask[m] != 0u);
+        }
+        for (size_t m = 0u; m < M; ++m) {
+            const int32_t c0 = comp[m];
+            const int32_t c1 = (m >= 1u) ? comp[m - 1u] : prev1_comp;
+            const int32_t c2 = (m >= 2u) ? comp[m - 2u] : ((m == 1u) ? prev1_comp : prev2_comp);
+            const int32_t c3 = (m >= 3u) ? comp[m - 3u] : ((m == 2u) ? prev1_comp : ((m == 1u) ? prev2_comp : prev3_comp));
+            hash_blocked_4_into(ls, start_pos + m, c0, c1, c2, c3, out_rows + m * rpt);
+        }
+    }
+
+    /* SpecDec tree verification (`tree_parent[m] < 0` falls back to `(prev1_comp, prev2_comp, prev3_comp)`). */
+    void hash_tree_layer(
+        size_t layer_idx,
+        const int32_t* raw_tokens,
+        const int32_t* tree_parent,
+        size_t M,
+        size_t start_pos,
+        int32_t prev3_comp,
+        int32_t prev2_comp,
+        int32_t prev1_comp,
+        const uint8_t* keep_mask,
+        uint64_t* out_rows
+    ) const {
+        const LayerSpec& ls = layers[layer_idx];
+        const uint32_t rpt = rows_per_token();
+        std::vector<int32_t> comp(M);
+        for (size_t m = 0u; m < M; ++m) {
+            comp[m] = compress_token(raw_tokens[m], !keep_mask || keep_mask[m] != 0u);
+        }
+        for (size_t m = 0u; m < M; ++m) {
+            size_t depth = 0u;
+            int32_t walk = tree_parent[m];
+            while (walk >= 0 && static_cast<size_t>(walk) < M && depth < M) {
+                ++depth;
+                walk = tree_parent[static_cast<size_t>(walk)];
+            }
+            int32_t anc = tree_parent[m];
+            uint32_t past = 0u;
+            auto step_back = [&]() -> int32_t {
+                if (anc >= 0 && static_cast<size_t>(anc) < M) {
+                    int32_t cv = comp[static_cast<size_t>(anc)];
+                    anc = tree_parent[static_cast<size_t>(anc)];
+                    return cv;
+                }
+                ++past;
+                if (past == 1u) return prev1_comp;
+                if (past == 2u) return prev2_comp;
+                if (past == 3u) return prev3_comp;
+                return pad_compressed;
+            };
+            const int32_t c1 = step_back();
+            const int32_t c2 = step_back();
+            const int32_t c3 = step_back();
+            hash_blocked_4_into(ls, start_pos + depth, comp[m], c1, c2, c3, out_rows + m * rpt);
+        }
+    }
+
+    /* Ragged continuous batching (`slot_hist4[slot * 4 + {0=prev3_comp, 1=prev2_comp, 2=prev1_comp, 3=seq_pos}]`). */
+    void hash_ragged_batch_layer(
+        size_t layer_idx,
+        const int32_t* raw_tokens,
+        const uint32_t* slot_ids,
+        const int32_t* slot_hist4,
+        size_t M,
+        const uint8_t* keep_mask,
+        uint64_t* out_rows
+    ) const {
+        const LayerSpec& ls = layers[layer_idx];
+        const uint32_t rpt = rows_per_token();
+        for (size_t m = 0u; m < M; ++m) {
+            const uint32_t sl = slot_ids[m];
+            const int32_t* h = slot_hist4 + static_cast<size_t>(sl) * 4u;
+            const int32_t c0 = compress_token(raw_tokens[m], !keep_mask || keep_mask[m] != 0u);
+            const size_t pos = (h[3] > 0) ? static_cast<size_t>(h[3]) : 0u;
+            hash_blocked_4_into(ls, pos, c0, h[2], h[1], h[0], out_rows + m * rpt);
+        }
+    }
+};
+
+/*
+ * Hy4.1 (`hy_v4_flash`) First-Class Engram Hasher:
+ *   - Exact `HEADS = 16` (`8` bigram + `8` trigram), `HEAD_DIM = 96`
+ *   - 4 verified layers (`1-based {2, 12, 22, 32}` -> `0-based {1, 11, 21, 31}`) with exact
+ *     verified PCG64 multipliers
+ *   - `92,620` compressed vocabulary normalization lookup table + `[pad, img, vid]` exclusion mask
+ *   - Transactional `BeHy41HashSpan` storing `tails[0..M]` with `tail_after(retained)` for
+ *     exact `0-ULP` SpecDec rollback (`DFly2.1+SAM` / `DFlash2` / `DSpark`)!
+ */
+struct BeHy41EngramHasher {
+    static constexpr uint32_t kHeads = 16u;
+    static constexpr uint32_t kHeadsPerOrder = 8u;
+    static constexpr uint32_t kHeadDim = 96u;
+    static constexpr uint32_t kEmbedPerNgram = 768u;
+    static constexpr uint32_t kTotalEmbedDim = kHeads * kHeadDim; /* 1536 */
+    static constexpr uint32_t kCompressedVocab = 92620u;
+
+    struct VerifiedLayerMult {
+        uint32_t one_based_layer;
+        uint32_t zero_based_layer;
+        std::array<int64_t, 3> mult;
+    };
+
+    static constexpr std::array<VerifiedLayerMult, 4> kVerifiedMultipliers = {{
+        {2u,  1u,  {81853575799317LL, 39690085502883LL, 24229915018165LL}},
+        {12u, 11u, {19457948045719LL, 44729556510419LL, 84779352922315LL}},
+        {22u, 21u, {72974230057307LL, 21530602121221LL, 55998057243097LL}},
+        {32u, 31u, {29128509562787LL, 16745155128523LL, 22474588302733LL}}
+    }};
+
+    struct LayerSpec {
+        uint32_t layer_id = 1u; /* 0-based: 1, 11, 21, 31 */
+        std::array<int64_t, 3> mult = kVerifiedMultipliers[0].mult;
+        std::array<int64_t, kHeads> sizes{};
+        std::array<int64_t, kHeads> offsets{};
+        uint64_t total_rows = 0ULL;
+    };
+
+    struct HashSpan {
+        /* One flat `[M * 16]` vector per configured layer in `layers` order. */
+        std::vector<std::vector<uint64_t>> layer_rows;
+        std::vector<uint8_t> mask;         /* [M]: 1 = active token, 0 = excluded (pad/img/vid) */
+        std::vector<BeEngramTail> tails;   /* [M + 1]: tails[k] is exact tail after k retained tokens */
+
+        bool tail_after(size_t retained, BeEngramTail* out_tail) const {
+            if (!out_tail || retained >= tails.size()) return false;
+            *out_tail = tails[retained];
+            return true;
+        }
+    };
+
+    std::vector<int32_t> lookup; /* [vocab_size] -> compressed ID in [0, 92620) */
+    int32_t pad_compressed = 0;
+    std::array<int32_t, 3> excluded_raw_ids = {0, 120120, 120124}; /* pad, image, video */
+    std::vector<LayerSpec> layers;
+
+    static inline bool find_verified_mult(uint32_t one_based_layer, std::array<int64_t, 3>* out_mult) {
+        for (const auto& entry : kVerifiedMultipliers) {
+            if (entry.one_based_layer == one_based_layer) {
+                if (out_mult) *out_mult = entry.mult;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static inline uint64_t bucket(int64_t z, int64_t prime, int64_t offset) {
+        return static_cast<uint64_t>(be_engram_fast_rem_euclid(z, prime) + offset);
+    }
+
+    int init(
+        const std::vector<int32_t>& raw_lookup,
+        size_t vocab_size,
+        int32_t raw_pad_id,
+        int32_t image_token_id,
+        int32_t video_token_id,
+        const std::vector<uint32_t>& one_based_layer_ids,
+        const std::vector<std::array<int64_t, kHeads>>& head_vocab_sizes
+    ) {
+        if (raw_lookup.empty() || raw_pad_id < 0 ||
+            static_cast<size_t>(raw_pad_id) >= raw_lookup.size() ||
+            one_based_layer_ids.empty() ||
+            one_based_layer_ids.size() != head_vocab_sizes.size()) {
+            return -EINVAL;
+        }
+        pad_compressed = raw_lookup[static_cast<size_t>(raw_pad_id)];
+        lookup = raw_lookup;
+        if (vocab_size > lookup.size()) {
+            lookup.resize(vocab_size, pad_compressed);
+        }
+        excluded_raw_ids = {raw_pad_id, image_token_id, video_token_id};
+
+        layers.clear();
+        layers.reserve(one_based_layer_ids.size());
+        for (size_t i = 0u; i < one_based_layer_ids.size(); ++i) {
+            const uint32_t ob = one_based_layer_ids[i];
+            if (ob == 0u) return -EINVAL;
+            LayerSpec ls{};
+            ls.layer_id = ob - 1u;
+            if (!find_verified_mult(ob, &ls.mult)) {
+                BePcg64 rng;
+                be_engram_pcg64_seed(&rng, 10007ULL * static_cast<uint64_t>(ob));
+                for (uint32_t k = 0u; k < 3u; ++k) {
+                    ls.mult[k] = static_cast<int64_t>((be_engram_pcg64_integers_u64(&rng, 0ULL, (1ULL << 46)) << 1u) | 1ULL);
+                }
+            }
+            int64_t total = 0;
+            for (uint32_t h = 0u; h < kHeads; ++h) {
+                if (head_vocab_sizes[i][h] <= 0) return -EINVAL;
+                ls.sizes[h]   = head_vocab_sizes[i][h];
+                ls.offsets[h] = total;
+                total += ls.sizes[h];
+            }
+            ls.total_rows = static_cast<uint64_t>(total);
+            layers.push_back(ls);
+        }
+        return 0;
+    }
+
+    inline BeEngramTail initial_tail() const {
+        return BeEngramTail::initial(pad_compressed);
+    }
+
+    inline int32_t compress(int32_t raw_id) const {
+        if (raw_id < 0 || static_cast<size_t>(raw_id) >= lookup.size()) return pad_compressed;
+        return lookup[static_cast<size_t>(raw_id)];
+    }
+
+    inline bool is_excluded(int32_t raw_id) const {
+        return raw_id == excluded_raw_ids[0] ||
+               raw_id == excluded_raw_ids[1] ||
+               raw_id == excluded_raw_ids[2];
+    }
+
+    inline void hash_triple_into(
+        const LayerSpec& ls,
+        int64_t c0,
+        int64_t c1,
+        int64_t c2,
+        uint64_t* out_heads16
+    ) const {
+        const uint64_t z2 = (static_cast<uint64_t>(c0) * static_cast<uint64_t>(ls.mult[0])) ^
+                            (static_cast<uint64_t>(c1) * static_cast<uint64_t>(ls.mult[1]));
+        const uint64_t z3 = z2 ^ (static_cast<uint64_t>(c2) * static_cast<uint64_t>(ls.mult[2]));
+        const int64_t sz2 = static_cast<int64_t>(z2);
+        const int64_t sz3 = static_cast<int64_t>(z3);
+        for (uint32_t h = 0u; h < kHeads; ++h) {
+            out_heads16[h] = bucket((h < kHeadsPerOrder) ? sz2 : sz3, ls.sizes[h], ls.offsets[h]);
+        }
+    }
+
+    /* Sequential prefill / decode producing transactional `HashSpan` with `tail_after(retained)`. */
+    HashSpan hash_seq(const int32_t* raw_tokens, size_t M, BeEngramTail previous) const {
+        HashSpan span{};
+        span.layer_rows.resize(layers.size());
+        for (size_t li = 0u; li < layers.size(); ++li) {
+            span.layer_rows[li].resize(M * kHeads);
+        }
+        span.mask.resize(M, 1u);
+        span.tails.reserve(M + 1u);
+
+        BeEngramTail tail = previous;
+        span.tails.push_back(tail);
+        for (size_t m = 0u; m < M; ++m) {
+            const int32_t id = raw_tokens[m];
+            const int64_t c = static_cast<int64_t>(compress(id));
+            for (size_t li = 0u; li < layers.size(); ++li) {
+                hash_triple_into(layers[li], c, tail.prev[1], tail.prev[0],
+                                 span.layer_rows[li].data() + m * kHeads);
+            }
+            span.mask[m] = is_excluded(id) ? 0u : 1u;
+            tail = tail.advance(c);
+            span.tails.push_back(tail);
+        }
+        return span;
+    }
+
+    /* SpecDec tree verification (`tree_parent[m] < 0` falls back to `previous.prev[1]` then `previous.prev[0]`). */
+    void hash_tree_layer(
+        size_t layer_idx,
+        const int32_t* raw_tokens,
+        const int32_t* tree_parent,
+        size_t M,
+        BeEngramTail previous,
+        uint64_t* out_rows,   /* [M * 16] */
+        uint8_t* out_mask = nullptr
+    ) const {
+        const LayerSpec& ls = layers[layer_idx];
+        for (size_t m = 0u; m < M; ++m) {
+            const int64_t c0 = static_cast<int64_t>(compress(raw_tokens[m]));
+            int32_t anc = tree_parent[m];
+            uint32_t past = 0u;
+            auto step_back = [&]() -> int64_t {
+                if (anc >= 0 && static_cast<size_t>(anc) < M) {
+                    int64_t cv = static_cast<int64_t>(compress(raw_tokens[static_cast<size_t>(anc)]));
+                    anc = tree_parent[static_cast<size_t>(anc)];
+                    return cv;
+                }
+                ++past;
+                return (past == 1u) ? previous.prev[1] : previous.prev[0];
+            };
+            const int64_t c1 = step_back();
+            const int64_t c2 = step_back();
+            hash_triple_into(ls, c0, c1, c2, out_rows + m * kHeads);
+            if (out_mask) out_mask[m] = is_excluded(raw_tokens[m]) ? 0u : 1u;
+        }
+    }
+
+    /* Ragged continuous batching (`slot_hist4[slot * 4 + {1=prev2_comp, 2=prev1_comp}]`). */
+    void hash_ragged_batch_layer(
+        size_t layer_idx,
+        const int32_t* raw_tokens,
+        const uint32_t* slot_ids,
+        const int32_t* slot_hist4,
+        size_t M,
+        uint64_t* out_rows,   /* [M * 16] */
+        uint8_t* out_mask = nullptr
+    ) const {
+        const LayerSpec& ls = layers[layer_idx];
+        for (size_t m = 0u; m < M; ++m) {
+            const uint32_t sl = slot_ids[m];
+            const int32_t* h = slot_hist4 + static_cast<size_t>(sl) * 4u;
+            const int64_t c0 = static_cast<int64_t>(compress(raw_tokens[m]));
+            hash_triple_into(ls, c0, static_cast<int64_t>(h[2]), static_cast<int64_t>(h[1]),
+                             out_rows + m * kHeads);
+            if (out_mask) out_mask[m] = is_excluded(raw_tokens[m]) ? 0u : 1u;
+        }
+    }
+};
+
+/*
+ * Gemma-4 PLE Direct Per-Token ID Lookup Hasher (`E2B` / `E4B`) across SSD, Tiered RAM, and VRAM.
+ */
+struct BeGemma4PleHasher {
+    uint32_t vocab_size = 262144u;
+    int32_t  pad_id = 0;
+    uint64_t layer_row_offset = 0ULL; /* 0 for per-layer tables, or layer_idx * vocab_size for stacked tables */
+
+    inline uint64_t lookup_row(int32_t raw_tok) const {
+        const uint32_t id = (raw_tok >= 0 && static_cast<uint32_t>(raw_tok) < vocab_size)
+            ? static_cast<uint32_t>(raw_tok)
+            : static_cast<uint32_t>(std::max<int32_t>(0, pad_id));
+        return layer_row_offset + static_cast<uint64_t>(id);
+    }
+
+    inline void lookup_batch(const int32_t* tokens, size_t M, uint64_t* out_rows) const {
+        for (size_t m = 0u; m < M; ++m) {
+            out_rows[m] = lookup_row(tokens[m]);
+        }
+    }
+};
+
 /* ============================================================================
- * 3. All 5 Qwen4 PLE Shard Key Prefixes + Single-File ngram_table.bin Matcher
+ * 3. All Qwen4 PLE Per-Layer + Shared Top-Level Shard Key Matchers
  * ============================================================================ */
 
 enum BePlePrefixKind : uint32_t {
@@ -464,14 +1310,17 @@ enum BePlePrefixKind : uint32_t {
     BE_PLE_PREFIX_LANG_MODEL       = 2u, /* language_model.model.layers.<L>.ple.[ple_embedding.]ngram_embedding.shards. */
     BE_PLE_PREFIX_MODEL_LANG_MODEL = 3u, /* model.language_model.layers.<L>.ple.[ple_embedding.]ngram_embedding.shards. */
     BE_PLE_PREFIX_LAYERS_BARE      = 4u, /* layers.<L>.ple.[ple_embedding.]ngram_embedding.shards. */
-    BE_PLE_PREFIX_COUNT            = 5u
+    BE_PLE_PREFIX_SHARED_PLE       = 5u, /* [language_model.][model.][ple.]ple_embedding.ngram_embedding.{shards.,shard_} */
+    BE_PLE_PREFIX_COUNT            = 6u
 };
 
 enum BePleTensorKind : uint32_t {
     BE_PLE_TENSOR_WEIGHT       = 0u,
     BE_PLE_TENSOR_SCALES       = 1u,
     BE_PLE_TENSOR_BIASES       = 2u,
-    BE_PLE_TENSOR_WEIGHT_SCALE = 3u
+    BE_PLE_TENSOR_WEIGHT_SCALE = 3u,
+    BE_PLE_TENSOR_QWEIGHT      = 4u,
+    BE_PLE_TENSOR_TRELLIS      = 5u
 };
 
 struct BePleShardKeyMatch {
@@ -480,6 +1329,7 @@ struct BePleShardKeyMatch {
     uint32_t layer_id = 0u;
     uint32_t shard_id = 0u;
     bool is_sharded = true;
+    bool is_shared  = false;
 };
 
 static inline bool be_ple_parse_u32(const char* s, uint32_t* out_val, const char** out_next) {
@@ -495,14 +1345,42 @@ static inline bool be_ple_parse_u32(const char* s, uint32_t* out_val, const char
     return true;
 }
 
+static inline bool be_ple_match_tensor_suffix(const char* p, BePleTensorKind* out_kind) {
+    if (strcmp(p, ".weight") == 0) {
+        *out_kind = BE_PLE_TENSOR_WEIGHT;
+        return true;
+    }
+    if (strcmp(p, ".scales") == 0) {
+        *out_kind = BE_PLE_TENSOR_SCALES;
+        return true;
+    }
+    if (strcmp(p, ".biases") == 0) {
+        *out_kind = BE_PLE_TENSOR_BIASES;
+        return true;
+    }
+    if (strcmp(p, ".qweight") == 0) {
+        *out_kind = BE_PLE_TENSOR_QWEIGHT;
+        return true;
+    }
+    if (strcmp(p, ".trellis") == 0) {
+        *out_kind = BE_PLE_TENSOR_TRELLIS;
+        return true;
+    }
+    return false;
+}
+
 /*
- * Match ALL 5 Qwen4 PLE shard key prefixes:
- *   0: model.layers.<L>.ple.ngram_embedding.shards.<S>.{weight,scales,biases}
- *   1: model.layers.<L>.ple.ple_embedding.ngram_embedding.shards.<S>.{weight,scales,biases}
- *   2: language_model.model.layers.<L>.ple.[ple_embedding.]ngram_embedding.shards.<S>.{weight,scales,biases}
- *   3: model.language_model.layers.<L>.ple.[ple_embedding.]ngram_embedding.shards.<S>.{weight,scales,biases}
- *   4: layers.<L>.ple.[ple_embedding.]ngram_embedding.shards.<S>.{weight,scales,biases}
- * Also accepts unsharded `*.ngram_embedding.weight_scale` across all 5 prefixes.
+ * Match ALL Qwen4 PLE shard key prefixes (all 5 per-layer prefixes + all shared top-level
+ * `ple_embedding` roots, both `shards.<S>` and `shard_<S>`, plus unsharded `weight_scale` /
+ * `model.ple_embedding.weight` / `.qweight` / `.trellis`):
+ *   0: model.layers.<L>.ple.ngram_embedding.{shards.<S>|shard_<S>}.{weight,scales,biases,qweight,trellis}
+ *   1: model.layers.<L>.ple.ple_embedding.ngram_embedding.{shards.<S>|shard_<S>}.*
+ *   2: language_model.model.layers.<L>.ple.[ple_embedding.]ngram_embedding.*
+ *   3: model.language_model.layers.<L>.ple.[ple_embedding.]ngram_embedding.*
+ *   4: layers.<L>.ple.[ple_embedding.]ngram_embedding.*
+ *   5: {ple.ple_embedding.ngram_embedding|ple.ngram_embedding|model.ple_embedding.ngram_embedding|
+ *       model.ple.ple_embedding.ngram_embedding|language_model.model.ple_embedding.ngram_embedding|
+ *       language_model.model.ple.ple_embedding.ngram_embedding|model.ple_embedding}.*
  */
 static inline bool be_ple_match_shard_key(const char* key, BePleShardKeyMatch* out) {
     if (!key || !key[0]) return false;
@@ -510,6 +1388,8 @@ static inline bool be_ple_match_shard_key(const char* key, BePleShardKeyMatch* o
     const char* p = key;
     BePlePrefixKind base_kind = BE_PLE_PREFIX_MODEL_DIRECT;
     bool is_model_layers = false;
+    bool is_shared_root = false;
+    uint32_t lid = 0u;
 
     if (strncmp(p, "model.language_model.layers.", 28u) == 0) {
         p += 28u;
@@ -524,30 +1404,89 @@ static inline bool be_ple_match_shard_key(const char* key, BePleShardKeyMatch* o
         p += 7u;
         base_kind = BE_PLE_PREFIX_LAYERS_BARE;
     } else {
-        return false;
+        /* Check all shared top-level PLE roots */
+        static constexpr const char* kSharedRoots[] = {
+            "language_model.model.ple.ple_embedding.ngram_embedding.",
+            "language_model.model.ple_embedding.ngram_embedding.",
+            "model.language_model.ple.ple_embedding.ngram_embedding.",
+            "model.language_model.ple_embedding.ngram_embedding.",
+            "model.ple.ple_embedding.ngram_embedding.",
+            "model.ple_embedding.ngram_embedding.",
+            "ple.ple_embedding.ngram_embedding.",
+            "ple.ngram_embedding."
+        };
+        for (const char* root : kSharedRoots) {
+            const size_t rlen = strlen(root);
+            if (strncmp(p, root, rlen) == 0) {
+                p += rlen;
+                base_kind = BE_PLE_PREFIX_SHARED_PLE;
+                is_shared_root = true;
+                break;
+            }
+        }
+        if (!is_shared_root) {
+            /* Unsharded GGUF / shared `model.ple_embedding.{weight,scales,biases,qweight}` */
+            static constexpr const char* kSharedUnsharded[] = {
+                "language_model.model.ple_embedding",
+                "model.ple_embedding",
+                "ple.ple_embedding"
+            };
+            for (const char* root : kSharedUnsharded) {
+                const size_t rlen = strlen(root);
+                if (strncmp(p, root, rlen) == 0) {
+                    const char* suf = p + rlen;
+                    BePleTensorKind tk = BE_PLE_TENSOR_WEIGHT;
+                    if (be_ple_match_tensor_suffix(suf, &tk)) {
+                        BePleShardKeyMatch m{};
+                        m.prefix_kind = BE_PLE_PREFIX_SHARED_PLE;
+                        m.tensor_kind = tk;
+                        m.layer_id    = 0u;
+                        m.shard_id    = 0u;
+                        m.is_sharded  = false;
+                        m.is_shared   = true;
+                        if (out) *out = m;
+                        return true;
+                    }
+                    if (strcmp(suf, ".weight_scale") == 0) {
+                        BePleShardKeyMatch m{};
+                        m.prefix_kind = BE_PLE_PREFIX_SHARED_PLE;
+                        m.tensor_kind = BE_PLE_TENSOR_WEIGHT_SCALE;
+                        m.layer_id    = 0u;
+                        m.shard_id    = 0u;
+                        m.is_sharded  = false;
+                        m.is_shared   = true;
+                        if (out) *out = m;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
     }
 
-    uint32_t lid = 0u;
-    if (!be_ple_parse_u32(p, &lid, &p)) return false;
+    if (!is_shared_root) {
+        if (!be_ple_parse_u32(p, &lid, &p)) return false;
 
-    bool has_nested_ple_emb = false;
-    if (strncmp(p, ".ple.ple_embedding.ngram_embedding.", 35u) == 0) {
-        p += 35u;
-        has_nested_ple_emb = true;
-    } else if (strncmp(p, ".ple.ngram_embedding.", 21u) == 0) {
-        p += 21u;
-        has_nested_ple_emb = false;
-    } else {
-        return false;
-    }
+        bool has_nested_ple_emb = false;
+        if (strncmp(p, ".ple.ple_embedding.ngram_embedding.", 35u) == 0) {
+            p += 35u;
+            has_nested_ple_emb = true;
+        } else if (strncmp(p, ".ple.ngram_embedding.", 21u) == 0) {
+            p += 21u;
+            has_nested_ple_emb = false;
+        } else {
+            return false;
+        }
 
-    if (is_model_layers) {
-        base_kind = has_nested_ple_emb ? BE_PLE_PREFIX_MODEL_NESTED : BE_PLE_PREFIX_MODEL_DIRECT;
+        if (is_model_layers) {
+            base_kind = has_nested_ple_emb ? BE_PLE_PREFIX_MODEL_NESTED : BE_PLE_PREFIX_MODEL_DIRECT;
+        }
     }
 
     BePleShardKeyMatch m{};
     m.prefix_kind = base_kind;
     m.layer_id    = lid;
+    m.is_shared   = is_shared_root;
 
     if (strcmp(p, "weight_scale") == 0) {
         m.tensor_kind = BE_PLE_TENSOR_WEIGHT_SCALE;
@@ -557,23 +1496,36 @@ static inline bool be_ple_match_shard_key(const char* key, BePleShardKeyMatch* o
         return true;
     }
 
-    if (strncmp(p, "shards.", 7u) != 0) return false;
-    p += 7u;
+    /* Direct unsharded `*.ngram_embedding.{weight,scales,biases,qweight,trellis}` */
+    if (strcmp(p, "weight") == 0 || strcmp(p, "scales") == 0 || strcmp(p, "biases") == 0 ||
+        strcmp(p, "qweight") == 0 || strcmp(p, "trellis") == 0) {
+        if (strcmp(p, "weight") == 0)       m.tensor_kind = BE_PLE_TENSOR_WEIGHT;
+        else if (strcmp(p, "scales") == 0)  m.tensor_kind = BE_PLE_TENSOR_SCALES;
+        else if (strcmp(p, "biases") == 0)  m.tensor_kind = BE_PLE_TENSOR_BIASES;
+        else if (strcmp(p, "qweight") == 0) m.tensor_kind = BE_PLE_TENSOR_QWEIGHT;
+        else                                m.tensor_kind = BE_PLE_TENSOR_TRELLIS;
+        m.shard_id   = 0u;
+        m.is_sharded = false;
+        if (out) *out = m;
+        return true;
+    }
+
+    if (strncmp(p, "shards.", 7u) == 0) {
+        p += 7u;
+    } else if (strncmp(p, "shard_", 6u) == 0) {
+        p += 6u;
+    } else {
+        return false;
+    }
 
     uint32_t sid = 0u;
     if (!be_ple_parse_u32(p, &sid, &p)) return false;
     m.shard_id   = sid;
     m.is_sharded = true;
 
-    if (strcmp(p, ".weight") == 0) {
-        m.tensor_kind = BE_PLE_TENSOR_WEIGHT;
-    } else if (strcmp(p, ".scales") == 0) {
-        m.tensor_kind = BE_PLE_TENSOR_SCALES;
-    } else if (strcmp(p, ".biases") == 0) {
-        m.tensor_kind = BE_PLE_TENSOR_BIASES;
-    } else {
-        return false;
-    }
+    BePleTensorKind tk = BE_PLE_TENSOR_WEIGHT;
+    if (!be_ple_match_tensor_suffix(p, &tk)) return false;
+    m.tensor_kind = tk;
 
     if (out) *out = m;
     return true;
@@ -592,6 +1544,8 @@ static inline std::string be_ple_format_shard_prefix(BePlePrefixKind kind, uint3
             return "model.language_model.layers." + ls + ".ple.ple_embedding.ngram_embedding.shards.";
         case BE_PLE_PREFIX_LAYERS_BARE:
             return "layers." + ls + ".ple.ple_embedding.ngram_embedding.shards.";
+        case BE_PLE_PREFIX_SHARED_PLE:
+            return "model.ple_embedding.ngram_embedding.shards.";
         default:
             return "model.layers." + ls + ".ple.ngram_embedding.shards.";
     }
@@ -675,7 +1629,7 @@ private:
 };
 
 /* ============================================================================
- * 5. Bounded Direct-Mapped Host Hot-Row Cache (65,536 / 131,072 slots, 0 B GPU)
+ * 5. Dynamic Tiered 2-Way Clock Host Hot-Row Cache (`64K` -> Multi-GB, 0 B GPU)
  * ============================================================================ */
 
 class BeEngramHotRowCache {
@@ -688,30 +1642,78 @@ public:
     BeEngramHotRowCache() = default;
 
     int init(uint32_t num_slots_pow2, uint32_t row_bytes) {
+        return init_slots_u64(static_cast<uint64_t>(num_slots_pow2), row_bytes);
+    }
+
+    /*
+     * Dynamically scale slab from `min_slots` up to multi-GB power-of-2 slots fitting cleanly
+     * inside `ram_budget_bytes` (e.g. `--engram-ram-gb` / `BE_ENGRAM_RAM_GB`), zero heap churn!
+     */
+    int init_for_budget(
+        uint64_t ram_budget_bytes,
+        uint32_t max_row_bytes,
+        uint32_t min_slots = kDefaultSlots64K
+    ) {
+        if (max_row_bytes == 0u) return -EINVAL;
+        if (ram_budget_bytes == 0ULL) {
+            return init_slots_u64(static_cast<uint64_t>(min_slots), max_row_bytes);
+        }
+        const uint64_t per_slot = static_cast<uint64_t>(max_row_bytes) +
+                                  sizeof(uint64_t) + sizeof(uint32_t) + 1ULL;
+        const uint64_t raw_slots = ram_budget_bytes / per_slot;
+        if (raw_slots < 2048ULL) {
+            return init_slots_u64(2048ULL, max_row_bytes);
+        }
+        uint64_t pow2_slots = 2048ULL;
+        while ((pow2_slots << 1u) <= raw_slots && pow2_slots < (1ULL << 28u)) {
+            pow2_slots <<= 1u;
+        }
+        return init_slots_u64(pow2_slots, max_row_bytes);
+    }
+
+    int init_slots_u64(uint64_t num_slots_pow2, uint32_t row_bytes) {
         if (row_bytes == 0u) return -EINVAL;
-        uint32_t cap = 1024u;
+        uint64_t cap = 1024ULL;
         uint32_t log2_c = 10u;
-        while (cap < num_slots_pow2 && log2_c < 22u) {
+        while (cap < num_slots_pow2 && log2_c < 28u) {
             cap <<= 1u;
             ++log2_c;
         }
-        num_slots_ = cap;
-        row_bytes_ = row_bytes;
-        shift_     = 64u - log2_c;
-        tags_.assign(num_slots_, kEmptyTag);
-        data_.assign(static_cast<size_t>(num_slots_) * row_bytes_, 0u);
+        num_slots_  = cap;
+        num_sets_   = cap >> 1u; /* 2-way set-associative O(1) clock eviction */
+        row_bytes_  = row_bytes;
+        set_shift_  = 64u - (log2_c - 1u);
+        tags_.assign(static_cast<size_t>(num_slots_), kEmptyTag);
+        lens_.assign(static_cast<size_t>(num_slots_), 0u);
+        clock_ref_.assign(static_cast<size_t>(num_slots_), 0u);
+        set_hand_.assign(static_cast<size_t>(num_sets_), 0u);
+        data_.assign(static_cast<size_t>(num_slots_) * static_cast<size_t>(row_bytes_), 0u);
         hits_ = misses_ = inserts_ = evictions_ = 0ULL;
         return 0;
     }
 
+    /* Fixed-size lookup (backward-compatible with original API). */
     inline bool lookup(uint64_t key, uint8_t* dst) {
-        if (num_slots_ == 0u || key == kEmptyTag) {
+        return lookup_sized(key, dst, row_bytes_);
+    }
+
+    /* Heterogeneous row-size lookup (supports `(w, s, b)` components in one unified slab!). */
+    inline bool lookup_sized(uint64_t key, uint8_t* dst, uint32_t len) {
+        if (num_sets_ == 0ULL || key == kEmptyTag || len == 0u || len > row_bytes_) {
             ++misses_;
             return false;
         }
-        const size_t idx = static_cast<size_t>((key * kFibMult) >> shift_);
-        if (tags_[idx] == key) {
-            memcpy(dst, data_.data() + idx * row_bytes_, row_bytes_);
+        const size_t set = static_cast<size_t>((key * kFibMult) >> set_shift_);
+        const size_t base = set << 1u;
+        if (tags_[base] == key && lens_[base] == len) {
+            clock_ref_[base] = 1u;
+            memcpy(dst, data_.data() + base * row_bytes_, len);
+            ++hits_;
+            return true;
+        }
+        if (tags_[base + 1u] == key && lens_[base + 1u] == len) {
+            clock_ref_[base + 1u] = 1u;
+            memcpy(dst, data_.data() + (base + 1u) * row_bytes_, len);
             ++hits_;
             return true;
         }
@@ -719,38 +1721,211 @@ public:
         return false;
     }
 
+    /* Fixed-size insert (backward-compatible with original API). */
     inline void insert(uint64_t key, const uint8_t* src) {
-        if (num_slots_ == 0u || key == kEmptyTag) return;
-        const size_t idx = static_cast<size_t>((key * kFibMult) >> shift_);
-        if (tags_[idx] != kEmptyTag && tags_[idx] != key) ++evictions_;
-        tags_[idx] = key;
-        memcpy(data_.data() + idx * row_bytes_, src, row_bytes_);
+        insert_sized(key, src, row_bytes_);
+    }
+
+    /* Heterogeneous row-size O(1) 2-way clock insert (zero heap allocations!). */
+    inline void insert_sized(uint64_t key, const uint8_t* src, uint32_t len) {
+        if (num_sets_ == 0ULL || key == kEmptyTag || len == 0u || len > row_bytes_) return;
+        const size_t set  = static_cast<size_t>((key * kFibMult) >> set_shift_);
+        const size_t base = set << 1u;
+
+        size_t target = base;
+        if (tags_[base] == key) {
+            target = base;
+        } else if (tags_[base + 1u] == key) {
+            target = base + 1u;
+        } else if (tags_[base] == kEmptyTag) {
+            target = base;
+        } else if (tags_[base + 1u] == kEmptyTag) {
+            target = base + 1u;
+        } else {
+            /* Strictly O(1) 2-way clock second-chance eviction */
+            uint8_t hand = set_hand_[set] & 1u;
+            size_t cand0 = base + hand;
+            size_t cand1 = base + (hand ^ 1u);
+            if (clock_ref_[cand0] == 0u) {
+                target = cand0;
+                set_hand_[set] = hand ^ 1u;
+            } else {
+                clock_ref_[cand0] = 0u;
+                if (clock_ref_[cand1] == 0u) {
+                    target = cand1;
+                    set_hand_[set] = hand;
+                } else {
+                    clock_ref_[cand1] = 0u;
+                    target = cand0;
+                    set_hand_[set] = hand ^ 1u;
+                }
+            }
+            ++evictions_;
+        }
+
+        tags_[target]      = key;
+        lens_[target]      = len;
+        clock_ref_[target] = 1u;
+        memcpy(data_.data() + target * row_bytes_, src, len);
         ++inserts_;
     }
 
     void clear() {
         std::fill(tags_.begin(), tags_.end(), kEmptyTag);
+        std::fill(lens_.begin(), lens_.end(), 0u);
+        std::fill(clock_ref_.begin(), clock_ref_.end(), 0u);
+        std::fill(set_hand_.begin(), set_hand_.end(), 0u);
     }
 
-    uint32_t num_slots() const { return num_slots_; }
+    uint64_t num_slots() const { return num_slots_; }
     uint32_t row_bytes() const { return row_bytes_; }
-    uint64_t host_bytes() const { return static_cast<uint64_t>(data_.size()) + static_cast<uint64_t>(tags_.size()) * sizeof(uint64_t); }
+    uint64_t host_bytes() const {
+        return static_cast<uint64_t>(data_.size()) +
+               static_cast<uint64_t>(tags_.size()) * sizeof(uint64_t) +
+               static_cast<uint64_t>(lens_.size()) * sizeof(uint32_t) +
+               static_cast<uint64_t>(clock_ref_.size()) +
+               static_cast<uint64_t>(set_hand_.size());
+    }
+    double   ram_cache_mb() const { return static_cast<double>(host_bytes()) / (1024.0 * 1024.0); }
     uint64_t gpu_bytes() const { return 0ULL; } /* Strictly 0 B GPU RAM! */
     uint64_t hits() const { return hits_; }
     uint64_t misses() const { return misses_; }
     uint64_t inserts() const { return inserts_; }
     uint64_t evictions() const { return evictions_; }
+    double   hit_rate() const {
+        const uint64_t tot = hits_ + misses_;
+        return tot ? static_cast<double>(hits_) / static_cast<double>(tot) : 0.0;
+    }
 
 private:
-    uint32_t num_slots_ = 0u;
+    uint64_t num_slots_ = 0ULL;
+    uint64_t num_sets_  = 0ULL;
     uint32_t row_bytes_ = 0u;
-    uint32_t shift_     = 48u;
+    uint32_t set_shift_ = 49u;
     std::vector<uint64_t> tags_;
+    std::vector<uint32_t> lens_;
+    std::vector<uint8_t>  clock_ref_;
+    std::vector<uint8_t>  set_hand_;
     std::vector<uint8_t>  data_;
     uint64_t hits_      = 0ULL;
     uint64_t misses_    = 0ULL;
     uint64_t inserts_   = 0ULL;
     uint64_t evictions_ = 0ULL;
+};
+
+/* ============================================================================
+ * 5b. Reusable Aligned Host Scratch Pool (`BeEngramScratchPool` — 0 Churn!)
+ * ============================================================================ */
+
+class BeEngramScratchPool {
+public:
+    static constexpr uint32_t kMaxLanes = 32u;
+    static constexpr size_t   kAlignBytes = 4096u;
+    static constexpr size_t   kDefaultLaneBytes = 64u * 1024u;
+
+    struct AlignedLaneBuf {
+        uint8_t* ptr = nullptr;
+        size_t   cap = 0u;
+
+        void release() {
+            if (ptr) {
+                free(ptr);
+                ptr = nullptr;
+                cap = 0u;
+            }
+        }
+
+        uint8_t* ensure(size_t need) {
+            if (need <= cap && ptr) return ptr;
+            size_t new_cap = std::max<size_t>(kDefaultLaneBytes, cap);
+            while (new_cap < need) new_cap <<= 1u;
+            new_cap = (new_cap + (kAlignBytes - 1u)) & ~(kAlignBytes - 1u);
+            void* raw = nullptr;
+            if (posix_memalign(&raw, kAlignBytes, new_cap) != 0 || !raw) return nullptr;
+            if (ptr) free(ptr);
+            ptr = static_cast<uint8_t*>(raw);
+            cap = new_cap;
+            return ptr;
+        }
+    };
+
+    BeEngramScratchPool() = default;
+    ~BeEngramScratchPool() { destroy(); }
+
+    BeEngramScratchPool(const BeEngramScratchPool&) = delete;
+    BeEngramScratchPool& operator=(const BeEngramScratchPool&) = delete;
+
+    void prewarm_lanes(uint32_t lanes, size_t bytes_per_lane = kDefaultLaneBytes) {
+        const uint32_t n = std::min<uint32_t>(kMaxLanes, lanes);
+        for (uint32_t i = 0u; i < n; ++i) {
+            (void)lanes_[i].ensure(bytes_per_lane);
+        }
+    }
+
+    inline uint8_t* lane_bounce(uint32_t lane_idx, size_t need_bytes) {
+        return lanes_[lane_idx % kMaxLanes].ensure(need_bytes);
+    }
+
+    std::vector<uint8_t> take_bytes(size_t min_size) {
+        std::vector<uint8_t> v;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!byte_pool_.empty()) {
+                v = std::move(byte_pool_.back());
+                byte_pool_.pop_back();
+            }
+        }
+        if (v.size() < min_size) v.resize(min_size);
+        return v;
+    }
+
+    void put_bytes(std::vector<uint8_t>&& v) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (byte_pool_.size() < 64u) {
+            byte_pool_.push_back(std::move(v));
+        }
+    }
+
+    std::vector<uint64_t> take_u64(size_t min_size) {
+        std::vector<uint64_t> v;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!u64_pool_.empty()) {
+                v = std::move(u64_pool_.back());
+                u64_pool_.pop_back();
+            }
+        }
+        if (v.size() < min_size) v.resize(min_size);
+        return v;
+    }
+
+    void put_u64(std::vector<uint64_t>&& v) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (u64_pool_.size() < 64u) {
+            u64_pool_.push_back(std::move(v));
+        }
+    }
+
+    void destroy() {
+        for (uint32_t i = 0u; i < kMaxLanes; ++i) {
+            lanes_[i].release();
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        byte_pool_.clear();
+        u64_pool_.clear();
+    }
+
+    uint64_t total_lane_bytes() const {
+        uint64_t s = 0ULL;
+        for (uint32_t i = 0u; i < kMaxLanes; ++i) s += lanes_[i].cap;
+        return s;
+    }
+
+private:
+    AlignedLaneBuf lanes_[kMaxLanes];
+    std::mutex mu_;
+    std::vector<std::vector<uint8_t>>  byte_pool_;
+    std::vector<std::vector<uint64_t>> u64_pool_;
 };
 
 /* ============================================================================
@@ -905,22 +2080,30 @@ private:
 
 /* ============================================================================
  * 7. SharedMmap + < 0.5 us fstat Guard + 32-Sample mincore + BeFastEngramReader
+ *    (SSD F_NOCACHE + 512B Align + Tiered RAM Cache + Single-Wave Multi-Comp)
  * ============================================================================ */
 
 enum BeFastEngramMode : uint32_t {
-    BE_ENGRAM_SSD  = 0u, /* 0 B GPU RAM: adaptive mincore warm-mmap + 32-lane StaticLanding pread */
-    BE_ENGRAM_VRAM = 1u  /* Single contiguous UMA allocation preload, 0-bit-diff parity vs SSD    */
+    BE_ENGRAM_SSD  = 0u, /* 0 B GPU RAM: adaptive mincore warm-mmap + F_NOCACHE 32-lane pread     */
+    BE_ENGRAM_VRAM = 1u, /* Single contiguous UMA allocation preload, 0-bit-diff parity vs SSD    */
+    BE_ENGRAM_TIER = 2u, /* Dynamic --engram-ram-gb hot-row slab cache + F_NOCACHE SSD backing    */
+    BE_ENGRAM_RAM  = 3u  /* Whole-table host RAM pin (bounded by ram_budget_bytes; overflow->SSD) */
 };
 
 enum BeEngramCoalesceMode : uint32_t {
     BE_ENGRAM_COALESCE_EXACT_4K = 0u, /* Merge contiguous runs only => exact 1.000x read_amp */
     BE_ENGRAM_COALESCE_GAP_4K   = 1u, /* Merge gaps <= 4 KiB                                 */
-    BE_ENGRAM_COALESCE_GAP_16K  = 2u  /* Merge gaps <= 16 KiB (cold APFS syscall reduction)  */
+    BE_ENGRAM_COALESCE_GAP_16K  = 2u, /* Merge gaps <= 16 KiB (cold APFS syscall reduction)  */
+    BE_ENGRAM_COALESCE_512B     = 3u, /* Exact 512 B NVMe sector alignment (~1.07x on 480B!) */
+    BE_ENGRAM_COALESCE_ADAPTIVE = 4u, /* Auto-pick 512B / EXACT_4K / GAP_16K by row geometry */
+    BE_ENGRAM_COALESCE_PAGE_4K  = 5u  /* Explicit 4 KiB page-aligned window (baseline A/B)   */
 };
 
 struct BeSharedMmap {
     std::string path;
-    int fd = -1;
+    int fd = -1;       /* Warm mmap / buffered descriptor (F_RDAHEAD=0)          */
+    int cold_fd = -1;  /* Cold uncached descriptor (F_NOCACHE=1 + F_RDAHEAD=0)   */
+    uint32_t dio_align = 512u;
     uint8_t* map_ptr = nullptr;
     size_t map_len = 0u;
     uint64_t expected_file_size = 0ULL;
@@ -933,6 +2116,10 @@ struct BeSharedMmap {
         }
         map_ptr = nullptr;
         map_len = 0u;
+        if (cold_fd >= 0 && cold_fd != fd) {
+            ::close(cold_fd);
+        }
+        cold_fd = -1;
         if (fd >= 0) {
             ::close(fd);
             fd = -1;
@@ -940,6 +2127,10 @@ struct BeSharedMmap {
         expected_file_size = 0ULL;
         expected_dev = 0;
         expected_ino = 0;
+    }
+
+    inline int effective_cold_fd() const {
+        return (cold_fd >= 0) ? cold_fd : fd;
     }
 
     /* < 0.5 us fstat live-size fail-closed guard preventing SIGBUS on truncated/replaced shards. */
@@ -961,8 +2152,22 @@ struct BeFastEngramShard {
     uint64_t region_offset = 0ULL;
     uint64_t region_bytes = 0ULL;
     uint64_t total_rows = 0ULL;
-    uint64_t uma_offset = 0ULL; /* Offset inside single contiguous UMA preload buffer (BE_ENGRAM_VRAM) */
+    uint64_t uma_offset = 0ULL; /* Offset inside contiguous resident buffer (VRAM or pinned RAM) */
+    bool     resident_in_mem = false;
     BeSharedMmap mmap_file;
+};
+
+struct BeEngramCompReq {
+    uint32_t layer_id = 0u;
+    uint32_t shard_idx = 0u;
+    const uint64_t* row_indices = nullptr;
+    size_t num_queries = 0u;
+    /* Standard host scatter output (`[num_queries * row_bytes]`, optional if compact GPU stage used). */
+    uint8_t* out_rows = nullptr;
+    /* Optional zero-copy GPU staging output (unique rows + compact scatter indices, skips CPU scatter!). */
+    uint8_t* out_unique_rows = nullptr;
+    uint32_t* out_compact_ids = nullptr;
+    uint32_t* out_unique_count = nullptr;
 };
 
 struct BeFastEngramStats {
@@ -980,17 +2185,35 @@ struct BeFastEngramStats {
     uint64_t warm_mmap_parallel_batches = 0ULL;
     uint64_t cold_pread_batches = 0ULL;
     uint64_t vram_gather_batches = 0ULL;
+    uint64_t multi_comp_waves = 0ULL;
     uint64_t intact_guard_failures = 0ULL;
     uint64_t pread_syscalls = 0ULL;
     uint64_t pread_bytes = 0ULL;
     uint64_t pread_logical_bytes = 0ULL;
+    uint64_t pread_aligned_bytes = 0ULL;
     double   preload_ms = 0.0;
-    double   read_amp() const {
-        return pread_logical_bytes ? static_cast<double>(pread_bytes) / static_cast<double>(pread_logical_bytes) : 1.0;
+    double   ram_cache_mb = 0.0;
+    double   async_wait_ms = 0.0;
+
+    double read_amp() const {
+        return pread_logical_bytes
+            ? static_cast<double>(pread_bytes) / static_cast<double>(pread_logical_bytes)
+            : 1.0;
+    }
+
+    double aligned_read_amp() const {
+        return pread_logical_bytes
+            ? static_cast<double>(pread_aligned_bytes) / static_cast<double>(pread_logical_bytes)
+            : 1.0;
+    }
+
+    double hot_cache_hit_rate() const {
+        const uint64_t tot = hot_cache_hits + hot_cache_misses;
+        return tot ? static_cast<double>(hot_cache_hits) / static_cast<double>(tot) : 0.0;
     }
 };
 
-static inline uint64_t be_engram_raise_nofile(uint64_t desired_soft = 4096ULL) {
+static inline uint64_t be_engram_raise_nofile(uint64_t desired_soft = 8192ULL) {
     struct rlimit rl{};
     if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return 0ULL;
     uint64_t cap = desired_soft;
@@ -1053,11 +2276,13 @@ public:
         uint32_t warm_inline_threshold = 256u;
         uint32_t mincore_samples = 32u;
         uint32_t warm_resident_pct = 90u;
-        uint32_t hot_cache_slots = BeEngramHotRowCache::kDefaultSlots64K; /* 65,536 or 131,072, 0=disable */
+        uint32_t hot_cache_slots = BeEngramHotRowCache::kDefaultSlots64K; /* 65,536+, 0=disable unless ram_budget_bytes > 0 */
+        uint64_t ram_budget_bytes = 0ULL; /* Dynamic --engram-ram-gb / BE_ENGRAM_RAM_GB budget! */
         uint32_t default_row_bytes = 192u;
         uint32_t max_coalesce_blob_bytes = 256u * 1024u;
         bool enable_shared_mmap = true;
-        bool force_cold_for_test = false; /* Optional deterministic cold-path test hook */
+        bool enable_nocache_cold = true;  /* F_NOCACHE=1 + F_RDAHEAD=0 on cold SSD descriptors */
+        bool force_cold_for_test = false; /* Deterministic cold-path verification hook */
     };
 
     BeFastEngramReader() = default;
@@ -1069,16 +2294,20 @@ public:
     int init(const Config& cfg) {
         close_all();
         cfg_ = cfg;
-        (void)be_engram_raise_nofile(4096ULL);
+        if (cfg_.ram_budget_bytes == 0ULL && cfg_.mode == BE_ENGRAM_TIER) {
+            cfg_.ram_budget_bytes = be_engram_ram_budget_from_env();
+        }
+        (void)be_engram_raise_nofile(8192ULL);
         page_size_ = static_cast<size_t>(sysconf(_SC_PAGESIZE));
         if (page_size_ == 0u) page_size_ = 4096u;
         pool_ = std::make_unique<BeStaticLandingPool>(cfg_.cold_lanes);
-        if (cfg_.hot_cache_slots > 0u && cfg_.default_row_bytes > 0u) {
-            hot_cache_.init(cfg_.hot_cache_slots, cfg_.default_row_bytes);
-        }
+        scratch_pool_.prewarm_lanes(cfg_.cold_lanes);
+        max_registered_row_bytes_ = std::max<uint32_t>(16u, cfg_.default_row_bytes);
+        init_hot_cache_locked(max_registered_row_bytes_);
         stats_ = BeFastEngramStats{};
         stats_.mode = cfg_.mode;
         stats_.host_cache_bytes = hot_cache_.host_bytes();
+        stats_.ram_cache_mb     = hot_cache_.ram_cache_mb();
         return 0;
     }
 
@@ -1094,11 +2323,13 @@ public:
             uma_single_alloc_bytes_ = 0u;
         }
         pool_.reset();
+        scratch_pool_.destroy();
     }
 
     /*
-     * Register a shard (either raw .bin file, single-file `ngram_table.bin`, or byte region inside
-     * a `.safetensors` file). Opens shared FD with `F_RDAHEAD=0` + optional read-only `SharedMmap`.
+     * Register a shard (raw .bin file, single-file `ngram_table.bin`, or byte region inside
+     * `.safetensors`). Configures `F_RDAHEAD=0` + `F_NOCACHE=1` on cold descriptor and optional
+     * read-only `SharedMmap` for zero-fault `mincore()` warm probing.
      */
     int register_shard(
         uint32_t layer_id,
@@ -1126,6 +2357,29 @@ public:
 #elif defined(__linux__)
         (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
 #endif
+        int cold_fd = fd;
+        const bool want_mmap = cfg_.enable_shared_mmap &&
+                               (cfg_.mode == BE_ENGRAM_SSD || cfg_.mode == BE_ENGRAM_TIER);
+        if (cfg_.enable_nocache_cold) {
+            if (want_mmap) {
+                int cfd = ::open(path.c_str(), O_RDONLY);
+                if (cfd >= 0) {
+#ifdef __APPLE__
+                    (void)::fcntl(cfd, F_NOCACHE, 1);
+                    (void)::fcntl(cfd, F_RDAHEAD, 0);
+#elif defined(__linux__)
+                    (void)::posix_fadvise(cfd, 0, 0, POSIX_FADV_RANDOM);
+#endif
+                    cold_fd = cfd;
+                }
+            } else {
+#ifdef __APPLE__
+                (void)::fcntl(fd, F_NOCACHE, 1);
+#endif
+                cold_fd = fd;
+            }
+        }
+
         BeFastEngramShard sh{};
         sh.layer_id      = layer_id;
         sh.shard_idx     = shard_idx;
@@ -1136,15 +2390,18 @@ public:
 
         sh.mmap_file.path               = path;
         sh.mmap_file.fd                 = fd;
+        sh.mmap_file.cold_fd            = cold_fd;
+        sh.mmap_file.dio_align          = be_engram_fast_query_dio_align(cold_fd);
         sh.mmap_file.expected_file_size = fsz;
         sh.mmap_file.expected_dev       = st.st_dev;
         sh.mmap_file.expected_ino       = st.st_ino;
 
-        if (cfg_.enable_shared_mmap && cfg_.mode == BE_ENGRAM_SSD) {
+        if (want_mmap) {
             void* mp = ::mmap(nullptr, static_cast<size_t>(fsz), PROT_READ, MAP_SHARED, fd, 0);
             if (mp != MAP_FAILED) {
                 sh.mmap_file.map_ptr = static_cast<uint8_t*>(mp);
                 sh.mmap_file.map_len = static_cast<size_t>(fsz);
+                (void)::madvise(mp, static_cast<size_t>(fsz), MADV_RANDOM);
             }
         }
 
@@ -1154,10 +2411,15 @@ public:
         stats_.num_shards = static_cast<uint32_t>(shards_.size());
         stats_.total_disk_bytes += rbytes;
 
-        /* Resize hot cache row size if first shard defines a different row_bytes */
-        if (shards_.size() == 1u && cfg_.hot_cache_slots > 0u && hot_cache_.row_bytes() != row_bytes) {
-            hot_cache_.init(cfg_.hot_cache_slots, row_bytes);
+        /* Resize hot cache slot stride whenever a larger component row_bytes is registered */
+        if (row_bytes > max_registered_row_bytes_ ||
+            (shards_.size() == 1u && row_bytes != max_registered_row_bytes_)) {
+            max_registered_row_bytes_ = (shards_.size() == 1u)
+                ? row_bytes
+                : std::max(max_registered_row_bytes_, row_bytes);
+            init_hot_cache_locked(max_registered_row_bytes_);
             stats_.host_cache_bytes = hot_cache_.host_bytes();
+            stats_.ram_cache_mb     = hot_cache_.ram_cache_mb();
         }
         return static_cast<int>(idx);
     }
@@ -1180,11 +2442,11 @@ public:
                 sscanf(base, "engram_table_L%u.bin", &parsed) == 1) {
                 lid = parsed;
             } else if (strcmp(base, "ngram_table.bin") == 0) {
-                lid = 0u; /* Single-file monolithic ngram_table.bin */
+                lid = 0u;
             }
             int rc = register_shard(lid, 0u, path, row_bytes);
             if (rc < 0) return rc;
-            return (cfg_.mode == BE_ENGRAM_VRAM) ? finalize_vram_preload() : 0;
+            return finalize_resident_if_needed();
         }
         if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
 
@@ -1211,23 +2473,48 @@ public:
             int rc = register_shard(kv.first, 0u, kv.second, row_bytes);
             if (rc < 0) return rc;
         }
-        return (cfg_.mode == BE_ENGRAM_VRAM) ? finalize_vram_preload() : 0;
+        return finalize_resident_if_needed();
+    }
+
+    int finalize_resident_if_needed() {
+        if (cfg_.mode == BE_ENGRAM_VRAM || cfg_.mode == BE_ENGRAM_RAM) {
+            return finalize_vram_preload();
+        }
+        return 0;
     }
 
     /*
-     * Single-allocation UMA preload under BE_ENGRAM_VRAM (1 contiguous 4K-aligned allocation
-     * across ALL registered shards, zero CPU/GPU duplication, 0-bit-diff parity vs BE_ENGRAM_SSD).
+     * Single-allocation UMA/RAM preload under `BE_ENGRAM_VRAM` or `BE_ENGRAM_RAM`.
+     * Under `BE_ENGRAM_RAM` with `ram_budget_bytes > 0`, pins all shards that fit within
+     * `ram_budget_bytes` while leaving overflow shards on `BE_ENGRAM_TIER`/SSD cleanly!
      */
     int finalize_vram_preload() {
-        if (cfg_.mode != BE_ENGRAM_VRAM) return 0;
+        if (cfg_.mode != BE_ENGRAM_VRAM && cfg_.mode != BE_ENGRAM_RAM) return 0;
         if (shards_.empty()) return -ENOENT;
 
         const auto t0 = std::chrono::steady_clock::now();
+        const uint64_t budget = (cfg_.mode == BE_ENGRAM_RAM && cfg_.ram_budget_bytes > 0ULL)
+            ? cfg_.ram_budget_bytes
+            : UINT64_MAX;
+
         uint64_t total_sz = 0ULL;
         for (auto& s : shards_) {
-            s.uma_offset = total_sz;
-            total_sz += (s.region_bytes + 63ULL) & ~63ULL;
+            const uint64_t padded = (s.region_bytes + 63ULL) & ~63ULL;
+            if (total_sz + padded <= budget) {
+                s.uma_offset      = total_sz;
+                s.resident_in_mem = true;
+                total_sz += padded;
+            } else {
+                s.uma_offset      = 0ULL;
+                s.resident_in_mem = false;
+            }
         }
+        if (total_sz == 0ULL) {
+            stats_.uma_alloc_count = 0u;
+            stats_.resident_uma_bytes = 0ULL;
+            return 0;
+        }
+
         const size_t alloc_sz = static_cast<size_t>((total_sz + 4095ULL) & ~4095ULL);
         if (uma_single_alloc_) {
             free(uma_single_alloc_);
@@ -1238,16 +2525,16 @@ public:
         uma_single_alloc_       = static_cast<uint8_t*>(raw);
         uma_single_alloc_bytes_ = alloc_sz;
 
-        /* Parallel chunked preload across StaticLanding lanes */
         struct Chunk { int fd; uint64_t file_off; uint8_t* dst; size_t len; };
         std::vector<Chunk> chunks;
         constexpr size_t kChunk = 2u * 1024u * 1024u;
         for (const auto& s : shards_) {
+            if (!s.resident_in_mem) continue;
             uint64_t off = 0ULL;
             while (off < s.region_bytes) {
                 size_t len = static_cast<size_t>(std::min<uint64_t>(kChunk, s.region_bytes - off));
                 chunks.push_back(Chunk{
-                    s.mmap_file.fd,
+                    s.mmap_file.effective_cold_fd(),
                     s.region_offset + off,
                     uma_single_alloc_ + s.uma_offset + off,
                     len
@@ -1275,6 +2562,7 @@ public:
             free(uma_single_alloc_);
             uma_single_alloc_ = nullptr;
             uma_single_alloc_bytes_ = 0u;
+            for (auto& s : shards_) s.resident_in_mem = false;
             return rc;
         }
         stats_.uma_alloc_count    = 1u;
@@ -1286,7 +2574,6 @@ public:
 
     /*
      * 32-sample zero-page-fault mincore() probe on `sorted_file_offsets[0..n)`.
-     * Returns true iff `part_file_intact()` passes AND resident sample fraction >= warm_resident_pct.
      */
     bool probe_warm_mincore(
         const BeFastEngramShard& sh,
@@ -1316,7 +2603,7 @@ public:
             }
 #else
             unsigned char vec = 0u;
-            if (::mincore(reinterpret_cast<void*>(base), page_size_, &vec) == 0) {
+            if (::mincore(reinterpret_cast<const void*>(base), page_size_, &vec) == 0) {
                 if ((vec & 1u) != 0u) ++resident;
             }
 #endif
@@ -1327,20 +2614,8 @@ public:
     }
 
     /*
-     * Gather `num_queries` rows (`row_indices[0..num_queries)`) from `(layer_id, shard_idx)` into
-     * contiguous output buffer `out_rows` (`num_queries * row_bytes` bytes).
-     *
-     * Execution path:
-     *  - BE_ENGRAM_VRAM: direct zero-I/O gather from single contiguous UMA allocation.
-     *  - BE_ENGRAM_SSD:
-     *    1. O(1)-clear Fibonacci-hash `BeRowDedup` collapses duplicate row queries in chunk.
-     *    2. Bounded direct-mapped host hot-row cache serves hot rows with 0 disk I/O (0 B GPU).
-     *    3. Remaining misses are sorted by file offset and probed with 32-sample `mincore()`:
-     *       - Warm hit: `<= 256` unique rows inline memcpy from `SharedMmap`; `> 256` parallel
-     *         memcpy across up to 16 threads (guarded by `< 0.5 us` `fstat` `part_file_intact`!).
-     *       - Cold miss: lock-free 32-lane `StaticLanding` `F_RDAHEAD=0` `pread` with configured
-     *         4 KiB exact (`1.000x` read amp) / 16 KiB coalescing!
-     *    4. Scatter unique rows to all query slots & populate host hot-row cache.
+     * Gather `num_queries` rows from `(layer_id, shard_idx)` into contiguous `out_rows`.
+     * Zero per-step heap allocations after warmup (uses `BeRowDedup` + `BeEngramScratchPool`).
      */
     int gather_rows(
         uint32_t layer_id,
@@ -1357,8 +2632,8 @@ public:
         std::lock_guard<std::mutex> glk(gather_mu_);
         stats_.total_row_queries += num_queries;
 
-        /* Fast Path 0: Resident Single-Allocation UMA VRAM Mode (0 bit diffs vs SSD!) */
-        if (cfg_.mode == BE_ENGRAM_VRAM && uma_single_alloc_) {
+        /* Fast Path 0: Resident Single-Allocation UMA / Pinned RAM (0-bit-diff parity vs SSD!) */
+        if (sh->resident_in_mem && uma_single_alloc_) {
             const uint8_t* base = uma_single_alloc_ + sh->uma_offset;
             const uint64_t max_r = sh->total_rows;
             if (num_queries <= cfg_.warm_inline_threshold) {
@@ -1407,12 +2682,12 @@ public:
         const size_t unique_buf_bytes = n_unique * rb;
         if (unique_scratch_.size() < unique_buf_bytes) unique_scratch_.resize(unique_buf_bytes);
 
-        /* Step 2: Check Bounded Direct-Mapped Host Hot-Row Cache (0 B GPU RAM) */
+        /* Step 2: Check Tiered 2-Way Clock Host Hot-Row Cache (0 B GPU RAM) */
         misses_.clear();
-        const bool use_cache = (cfg_.hot_cache_slots > 0u && hot_cache_.row_bytes() == rb);
+        const bool use_cache = hot_cache_enabled_for(rb);
         for (size_t u = 0u; u < n_unique; ++u) {
             uint8_t* dst = unique_scratch_.data() + u * rb;
-            if (use_cache && hot_cache_.lookup(unique_rows_[u].cache_key, dst)) {
+            if (use_cache && hot_cache_.lookup_sized(unique_rows_[u].cache_key, dst, rb)) {
                 unique_rows_[u].from_cache = true;
                 ++stats_.hot_cache_hits;
             } else {
@@ -1421,7 +2696,7 @@ public:
             }
         }
 
-        /* Step 3: Fetch remaining misses via Adaptive mincore Warm-Mmap OR 32-Lane StaticLanding pread */
+        /* Step 3: Adaptive mincore Warm-Mmap OR 32-Lane F_NOCACHE StaticLanding pread */
         if (!misses_.empty()) {
             std::sort(misses_.begin(), misses_.end(), [&](size_t a, size_t b) {
                 return unique_rows_[a].file_off < unique_rows_[b].file_off;
@@ -1465,16 +2740,15 @@ public:
                     ++stats_.warm_mmap_parallel_batches;
                 }
             } else {
-                /* Cold Miss: Coalesced Lock-Free 32-Lane StaticLanding F_RDAHEAD=0 pread */
                 int rc = execute_cold_pread_locked(*sh);
                 if (rc != 0) return rc;
                 ++stats_.cold_pread_batches;
             }
 
-            /* Insert freshly fetched misses into bounded host hot-row cache */
             if (use_cache) {
                 for (size_t idx : misses_) {
-                    hot_cache_.insert(unique_rows_[idx].cache_key, unique_scratch_.data() + idx * rb);
+                    hot_cache_.insert_sized(unique_rows_[idx].cache_key,
+                                            unique_scratch_.data() + idx * rb, rb);
                 }
             }
         }
@@ -1487,10 +2761,355 @@ public:
         return 0;
     }
 
+    /*
+     * Single-Wave Multi-Component `(w, s, b)` & Multi-Layer Batch Gather:
+     *   - Uses O(1)-clear `BeRowDedup` across ALL components in ONE pass (no `std::vector<PleReq>` sort!)
+     *   - Serves resident UMA/RAM & Tiered hot-row cache hits immediately
+     *   - Dispatches ALL remaining SSD misses across ALL `(w, s, b)` shards & layers in ONE
+     *     parallel 32-lane `StaticLanding` worker wave (eliminating 3x sequential gather barriers!)
+     *   - Supports direct compact unique-row output (`out_unique_rows` + `out_compact_ids`) for
+     *     zero-copy GPU `be_m_ple_ssd_dequant_scatter`!
+     */
+    int gather_multi_component_rows(const BeEngramCompReq* reqs, size_t num_reqs) {
+        if (!reqs || num_reqs == 0u) return 0;
+
+        std::lock_guard<std::mutex> glk(gather_mu_);
+        ++stats_.multi_comp_waves;
+
+        size_t total_queries = 0u;
+        for (size_t ci = 0u; ci < num_reqs; ++ci) {
+            total_queries += reqs[ci].num_queries;
+        }
+        if (total_queries == 0u) return 0;
+        stats_.total_row_queries += total_queries;
+
+        mc_comp_meta_.resize(num_reqs);
+        mc_uniques_.clear();
+        mc_q2u_.resize(total_queries);
+        mc_misses_.clear();
+        mc_spans_.clear();
+
+        dedup_.reserve(total_queries);
+        dedup_.clear();
+
+        /* Pass 1: O(1)-clear deduplication + scratch layout planning across ALL components */
+        size_t q_cursor = 0u;
+        size_t scratch_cursor = 0u;
+        for (size_t ci = 0u; ci < num_reqs; ++ci) {
+            const BeEngramCompReq& r = reqs[ci];
+            CompMeta& cm = mc_comp_meta_[ci];
+            cm.shard = find_shard(r.layer_id, r.shard_idx);
+            cm.q_base = q_cursor;
+            cm.u_base = mc_uniques_.size();
+            cm.u_count = 0u;
+            cm.use_ext_unique = (r.out_unique_rows != nullptr);
+            if (!cm.shard) return -ENOENT;
+            const uint32_t rb = cm.shard->row_bytes;
+            const uint64_t max_r = cm.shard->total_rows;
+            const uint64_t shard_tag = (pack_layer_shard(r.layer_id, r.shard_idx) + 1ULL) << 38u;
+            const uint64_t dedup_tag = (static_cast<uint64_t>(ci) + 1ULL) << 40u;
+
+            const bool share_dedup_with_0 =
+                (ci > 0u &&
+                 r.row_indices == reqs[0].row_indices &&
+                 r.num_queries == reqs[0].num_queries &&
+                 cm.shard->total_rows == mc_comp_meta_[0].shard->total_rows);
+
+            if (share_dedup_with_0) {
+                const CompMeta& c0 = mc_comp_meta_[0];
+                cm.u_count = c0.u_count;
+                for (uint32_t lu = 0u; lu < c0.u_count; ++lu) {
+                    const uint64_t row = mc_uniques_[c0.u_base + lu].row_idx;
+                    const uint64_t ckey = shard_tag | (row & ((1ULL << 38u) - 1ULL));
+                    McUniqueRow ur{};
+                    ur.comp_idx    = static_cast<uint32_t>(ci);
+                    ur.local_uid   = lu;
+                    ur.row_idx     = row;
+                    ur.cache_key   = ckey;
+                    ur.file_off    = cm.shard->region_offset + row * rb;
+                    ur.scratch_off = cm.use_ext_unique ? (static_cast<size_t>(lu) * rb) : scratch_cursor;
+                    ur.row_bytes   = rb;
+                    ur.use_ext_dst = cm.use_ext_unique;
+                    ur.hit         = false;
+                    if (!cm.use_ext_unique) scratch_cursor += rb;
+                    mc_uniques_.push_back(ur);
+                }
+                const uint32_t u_base_ci = static_cast<uint32_t>(cm.u_base);
+                const uint32_t u_base_0  = static_cast<uint32_t>(c0.u_base);
+                for (size_t q = 0u; q < r.num_queries; ++q) {
+                    const uint32_t g0 = mc_q2u_[c0.q_base + q];
+                    if (g0 == UINT32_MAX) {
+                        mc_q2u_[q_cursor + q] = UINT32_MAX;
+                        if (r.out_compact_ids) r.out_compact_ids[q] = UINT32_MAX;
+                    } else {
+                        const uint32_t lu = g0 - u_base_0;
+                        mc_q2u_[q_cursor + q] = u_base_ci + lu;
+                        if (r.out_compact_ids) r.out_compact_ids[q] = lu;
+                    }
+                }
+                stats_.dedup_hits += (r.num_queries >= c0.u_count) ? (r.num_queries - c0.u_count) : 0u;
+            } else {
+                for (size_t q = 0u; q < r.num_queries; ++q) {
+                    if (r.row_indices[q] == UINT64_MAX) {
+                        mc_q2u_[q_cursor + q] = UINT32_MAX;
+                        if (r.out_compact_ids) r.out_compact_ids[q] = UINT32_MAX;
+                        continue;
+                    }
+                    const uint64_t row = r.row_indices[q] % max_r;
+                    const uint64_t dkey = dedup_tag | (row & ((1ULL << 40u) - 1ULL));
+                    const uint64_t ckey = shard_tag | (row & ((1ULL << 38u) - 1ULL));
+                    uint32_t global_uid = 0u;
+                    if (dedup_.find_or_insert(dkey, &global_uid)) {
+                        const uint32_t local_uid = cm.u_count++;
+                        McUniqueRow ur{};
+                        ur.comp_idx    = static_cast<uint32_t>(ci);
+                        ur.local_uid   = local_uid;
+                        ur.row_idx     = row;
+                        ur.cache_key   = ckey;
+                        ur.file_off    = cm.shard->region_offset + row * rb;
+                        ur.scratch_off = cm.use_ext_unique ? (static_cast<size_t>(local_uid) * rb) : scratch_cursor;
+                        ur.row_bytes   = rb;
+                        ur.use_ext_dst = cm.use_ext_unique;
+                        ur.hit         = false;
+                        if (!cm.use_ext_unique) scratch_cursor += rb;
+                        mc_uniques_.push_back(ur);
+                    } else {
+                        ++stats_.dedup_hits;
+                    }
+                    const uint32_t local_uid = mc_uniques_[global_uid].local_uid;
+                    mc_q2u_[q_cursor + q] = global_uid;
+                    if (r.out_compact_ids) {
+                        r.out_compact_ids[q] = local_uid;
+                    }
+                }
+            }
+            if (r.out_unique_count) *r.out_unique_count = cm.u_count;
+            q_cursor += r.num_queries;
+        }
+
+        if (mc_scratch_.size() < scratch_cursor) mc_scratch_.resize(scratch_cursor);
+
+        auto dst_ptr_for = [&](const McUniqueRow& ur) -> uint8_t* {
+            if (ur.use_ext_dst) {
+                return reqs[ur.comp_idx].out_unique_rows + ur.scratch_off;
+            }
+            return mc_scratch_.data() + ur.scratch_off;
+        };
+
+        /* Pass 2: Serve resident UMA/RAM & Tiered hot-row cache hits, collect ALL SSD misses */
+        for (size_t u = 0u; u < mc_uniques_.size(); ++u) {
+            McUniqueRow& ur = mc_uniques_[u];
+            const BeFastEngramShard* sh = mc_comp_meta_[ur.comp_idx].shard;
+            uint8_t* dst = dst_ptr_for(ur);
+            if (sh->resident_in_mem && uma_single_alloc_) {
+                memcpy(dst, uma_single_alloc_ + sh->uma_offset + ur.row_idx * ur.row_bytes, ur.row_bytes);
+                ur.hit = true;
+                continue;
+            }
+            if (hot_cache_enabled_for(ur.row_bytes) &&
+                hot_cache_.lookup_sized(ur.cache_key, dst, ur.row_bytes)) {
+                ur.hit = true;
+                ++stats_.hot_cache_hits;
+                continue;
+            }
+            if (hot_cache_enabled_for(ur.row_bytes)) ++stats_.hot_cache_misses;
+            mc_misses_.push_back(u);
+        }
+
+        if (mc_misses_.empty()) {
+            ++stats_.vram_gather_batches;
+        } else {
+            /* Pass 3: Group misses by shard & file offset and build ONE unified job list */
+            std::sort(mc_misses_.begin(), mc_misses_.end(), [&](size_t a, size_t b) {
+                const auto& ua = mc_uniques_[a];
+                const auto& ub = mc_uniques_[b];
+                if (ua.comp_idx != ub.comp_idx) return ua.comp_idx < ub.comp_idx;
+                return ua.file_off < ub.file_off;
+            });
+
+            size_t mi = 0u;
+            uint64_t total_logical_miss_bytes = 0ULL;
+            while (mi < mc_misses_.size()) {
+                const uint32_t ci = mc_uniques_[mc_misses_[mi]].comp_idx;
+                size_t mj = mi + 1u;
+                while (mj < mc_misses_.size() && mc_uniques_[mc_misses_[mj]].comp_idx == ci) ++mj;
+
+                const BeFastEngramShard& sh = *mc_comp_meta_[ci].shard;
+                const uint32_t rb = sh.row_bytes;
+                const size_t comp_miss_cnt = mj - mi;
+                total_logical_miss_bytes += static_cast<uint64_t>(comp_miss_cnt) * rb;
+
+                sorted_offs_.resize(comp_miss_cnt);
+                for (size_t k = 0u; k < comp_miss_cnt; ++k) {
+                    sorted_offs_[k] = mc_uniques_[mc_misses_[mi + k]].file_off;
+                }
+                bool intact = (sh.mmap_file.map_ptr != nullptr);
+                if (intact && !sh.mmap_file.part_file_intact()) {
+                    intact = false;
+                    ++stats_.intact_guard_failures;
+                }
+                const bool warm_hit = intact && probe_warm_mincore(sh, sorted_offs_.data(), comp_miss_cnt);
+
+                if (warm_hit) {
+                    /* Split warm memcpy into chunked jobs in the same single worker wave */
+                    const size_t chunk = std::max<size_t>(64u, comp_miss_cnt / std::max<uint32_t>(1u, cfg_.warm_parallel_lanes));
+                    for (size_t k = mi; k < mj; k += chunk) {
+                        const size_t cnt = std::min(chunk, mj - k);
+                        mc_spans_.push_back(McSpan{
+                            &sh, 0ULL, 0ULL, k, cnt, true, false
+                        });
+                    }
+                    ++stats_.warm_mmap_parallel_batches;
+                } else {
+                    build_cold_spans_for_range(sh, mc_misses_, mc_uniques_, mi, mj, mc_spans_);
+                    ++stats_.cold_pread_batches;
+                }
+                mi = mj;
+            }
+
+            /* Pass 4: Dispatch ONE parallel 32-lane worker wave across ALL components! */
+            const uint32_t active_lanes = static_cast<uint32_t>(
+                std::min<size_t>(cfg_.cold_lanes, mc_spans_.size()));
+            if (lane_stats_.size() < active_lanes) lane_stats_.resize(active_lanes);
+            for (uint32_t l = 0u; l < active_lanes; ++l) lane_stats_[l] = LaneStats{};
+
+            pool_->dispatch(active_lanes, [&](uint32_t lane, uint32_t active) {
+                const size_t begin = (static_cast<size_t>(lane) * mc_spans_.size()) / active;
+                const size_t end   = (static_cast<size_t>(lane + 1u) * mc_spans_.size()) / active;
+                LaneStats& ls = lane_stats_[lane];
+
+                for (size_t si = begin; si < end; ++si) {
+                    const McSpan& sp = mc_spans_[si];
+                    const BeFastEngramShard& sh = *sp.shard;
+                    const uint32_t rb = sh.row_bytes;
+
+                    if (sp.is_warm_mmap) {
+                        const uint8_t* base = sh.mmap_file.map_ptr;
+                        for (size_t k = 0u; k < sp.miss_count; ++k) {
+                            const McUniqueRow& ur = mc_uniques_[mc_misses_[sp.first_miss_idx + k]];
+                            memcpy(dst_ptr_for(ur), base + ur.file_off, rb);
+                        }
+                        continue;
+                    }
+
+                    const int rfd = sh.mmap_file.effective_cold_fd();
+                    if (sp.single_direct) {
+                        const McUniqueRow& ur = mc_uniques_[mc_misses_[sp.first_miss_idx]];
+                        uint64_t b_read = 0ULL;
+                        int rc = be_engram_pread_all(rfd, dst_ptr_for(ur),
+                                                     static_cast<size_t>(sp.byte_len),
+                                                     sp.file_off, &b_read, &ls.calls);
+                        ls.bytes += b_read;
+                        ls.aligned_bytes += b_read;
+                        if (rc != 0 && ls.err == 0) ls.err = rc;
+                    } else {
+                        uint8_t* bounce = scratch_pool_.lane_bounce(lane, static_cast<size_t>(sp.byte_len));
+                        if (!bounce) {
+                            if (ls.err == 0) ls.err = -ENOMEM;
+                            continue;
+                        }
+                        uint64_t b_read = 0ULL;
+                        int rc = be_engram_pread_all(rfd, bounce,
+                                                     static_cast<size_t>(sp.byte_len),
+                                                     sp.file_off, &b_read, &ls.calls);
+                        ls.bytes += b_read;
+                        ls.aligned_bytes += b_read;
+                        if (rc != 0) {
+                            if (ls.err == 0) ls.err = rc;
+                            continue;
+                        }
+                        for (size_t k = 0u; k < sp.miss_count; ++k) {
+                            const McUniqueRow& ur = mc_uniques_[mc_misses_[sp.first_miss_idx + k]];
+                            const size_t rel = static_cast<size_t>(ur.file_off - sp.file_off);
+                            memcpy(dst_ptr_for(ur), bounce + rel, rb);
+                        }
+                    }
+                }
+            });
+
+            int first_err = 0;
+            for (uint32_t l = 0u; l < active_lanes; ++l) {
+                stats_.pread_bytes         += lane_stats_[l].bytes;
+                stats_.pread_aligned_bytes += lane_stats_[l].aligned_bytes;
+                stats_.pread_syscalls      += lane_stats_[l].calls;
+                if (first_err == 0 && lane_stats_[l].err != 0) first_err = lane_stats_[l].err;
+            }
+            stats_.pread_logical_bytes += total_logical_miss_bytes;
+            if (first_err != 0) return first_err;
+
+            /* Pass 5: Populate Tiered hot-row cache with freshly read misses */
+            for (size_t u : mc_misses_) {
+                const McUniqueRow& ur = mc_uniques_[u];
+                if (hot_cache_enabled_for(ur.row_bytes)) {
+                    hot_cache_.insert_sized(ur.cache_key, dst_ptr_for(ur), ur.row_bytes);
+                }
+            }
+        }
+
+        /* Pass 6: Optional host scatter for components requesting `out_rows` */
+        for (size_t ci = 0u; ci < num_reqs; ++ci) {
+            const BeEngramCompReq& r = reqs[ci];
+            if (!r.out_rows || r.num_queries == 0u) continue;
+            const CompMeta& cm = mc_comp_meta_[ci];
+            const uint32_t rb = cm.shard->row_bytes;
+            for (size_t q = 0u; q < r.num_queries; ++q) {
+                const uint32_t guid = mc_q2u_[cm.q_base + q];
+                if (guid == UINT32_MAX) {
+                    memset(r.out_rows + q * rb, 0, rb);
+                } else {
+                    memcpy(r.out_rows + q * rb, dst_ptr_for(mc_uniques_[guid]), rb);
+                }
+            }
+        }
+        return 0;
+    }
+
+    /* Convenience single-wave helper for affine `(w, s, b)` triplet gather in 1 worker wave! */
+    int gather_affine_triplet(
+        uint32_t layer_id,
+        uint32_t shard_w,
+        uint32_t shard_s,
+        uint32_t shard_b,
+        const uint64_t* row_indices,
+        size_t num_queries,
+        uint8_t* out_w,
+        uint8_t* out_s,
+        uint8_t* out_b
+    ) {
+        BeEngramCompReq reqs[3];
+        reqs[0] = BeEngramCompReq{layer_id, shard_w, row_indices, num_queries, out_w, nullptr, nullptr, nullptr};
+        reqs[1] = BeEngramCompReq{layer_id, shard_s, row_indices, num_queries, out_s, nullptr, nullptr, nullptr};
+        reqs[2] = BeEngramCompReq{layer_id, shard_b, row_indices, num_queries, out_b, nullptr, nullptr, nullptr};
+        return gather_multi_component_rows(reqs, 3u);
+    }
+
+    /* Convenience single-wave helper writing compact unique `(w, s, b)` directly to UMA GPU stage! */
+    int gather_affine_triplet_gpu_stage(
+        uint32_t layer_id,
+        uint32_t shard_w,
+        uint32_t shard_s,
+        uint32_t shard_b,
+        const uint64_t* row_indices,
+        size_t num_queries,
+        uint8_t* uma_unique_w,
+        uint8_t* uma_unique_s,
+        uint8_t* uma_unique_b,
+        uint32_t* uma_compact_ids,
+        uint32_t* out_unique_count
+    ) {
+        uint32_t cnt_w = 0u, cnt_s = 0u, cnt_b = 0u;
+        BeEngramCompReq reqs[3];
+        reqs[0] = BeEngramCompReq{layer_id, shard_w, row_indices, num_queries, nullptr, uma_unique_w, uma_compact_ids, &cnt_w};
+        reqs[1] = BeEngramCompReq{layer_id, shard_s, row_indices, num_queries, nullptr, uma_unique_s, nullptr, &cnt_s};
+        reqs[2] = BeEngramCompReq{layer_id, shard_b, row_indices, num_queries, nullptr, uma_unique_b, nullptr, &cnt_b};
+        int rc = gather_multi_component_rows(reqs, 3u);
+        if (rc == 0 && out_unique_count) *out_unique_count = cnt_w;
+        return rc;
+    }
+
     const BeFastEngramShard* find_shard(uint32_t layer_id, uint32_t shard_idx = 0u) const {
         auto it = layer_to_shard_idx_.find(pack_layer_shard(layer_id, shard_idx));
         if (it != layer_to_shard_idx_.end()) return &shards_[it->second];
-        /* Fallback to monolithic ngram_table.bin registered at layer_id=0 */
         auto it0 = layer_to_shard_idx_.find(pack_layer_shard(0u, shard_idx));
         if (it0 != layer_to_shard_idx_.end()) return &shards_[it0->second];
         return nullptr;
@@ -1502,15 +3121,38 @@ public:
 
     void set_coalesce_mode(BeEngramCoalesceMode m) { cfg_.coalesce_mode = m; }
     void set_force_cold_for_test(bool v) { cfg_.force_cold_for_test = v; }
-    void clear_hot_cache() { hot_cache_.clear(); }
+    void clear_hot_cache() {
+        std::lock_guard<std::mutex> lk(gather_mu_);
+        hot_cache_.clear();
+    }
+    void reset_io_stats() {
+        std::lock_guard<std::mutex> lk(gather_mu_);
+        stats_.pread_syscalls = 0ULL;
+        stats_.pread_bytes = 0ULL;
+        stats_.pread_logical_bytes = 0ULL;
+        stats_.pread_aligned_bytes = 0ULL;
+        stats_.hot_cache_hits = 0ULL;
+        stats_.hot_cache_misses = 0ULL;
+        stats_.dedup_hits = 0ULL;
+        stats_.cold_pread_batches = 0ULL;
+        stats_.warm_mmap_inline_batches = 0ULL;
+        stats_.warm_mmap_parallel_batches = 0ULL;
+        stats_.vram_gather_batches = 0ULL;
+        stats_.multi_comp_waves = 0ULL;
+        stats_.total_row_queries = 0ULL;
+    }
 
     BeFastEngramStats stats() const {
         std::lock_guard<std::mutex> lk(gather_mu_);
-        return stats_;
+        BeFastEngramStats s = stats_;
+        s.host_cache_bytes = hot_cache_.host_bytes();
+        s.ram_cache_mb     = hot_cache_.ram_cache_mb();
+        return s;
     }
 
     const BeEngramHotRowCache& hot_cache() const { return hot_cache_; }
     const BeRowDedup& dedup() const { return dedup_; }
+    BeEngramScratchPool& scratch_pool() { return scratch_pool_; }
     const uint8_t* uma_base_ptr() const { return uma_single_alloc_; }
 
 private:
@@ -1530,30 +3172,126 @@ private:
         bool     single_direct = false;
     };
 
+    struct CompMeta {
+        const BeFastEngramShard* shard = nullptr;
+        size_t q_base = 0u;
+        size_t u_base = 0u;
+        uint32_t u_count = 0u;
+        bool use_ext_unique = false;
+    };
+
+    struct McUniqueRow {
+        uint32_t comp_idx = 0u;
+        uint32_t local_uid = 0u;
+        uint64_t row_idx = 0ULL;
+        uint64_t cache_key = 0ULL;
+        uint64_t file_off = 0ULL;
+        size_t   scratch_off = 0u;
+        uint32_t row_bytes = 0u;
+        bool     use_ext_dst = false;
+        bool     hit = false;
+    };
+
+    struct McSpan {
+        const BeFastEngramShard* shard = nullptr;
+        uint64_t file_off = 0ULL;
+        uint64_t byte_len = 0ULL;
+        size_t   first_miss_idx = 0u;
+        size_t   miss_count = 0u;
+        bool     is_warm_mmap = false;
+        bool     single_direct = false;
+    };
+
+    struct LaneStats {
+        uint64_t bytes = 0ULL;
+        uint64_t aligned_bytes = 0ULL;
+        uint64_t calls = 0ULL;
+        int      err = 0;
+    };
+
     static inline uint64_t pack_layer_shard(uint32_t layer_id, uint32_t shard_idx) {
         return (static_cast<uint64_t>(layer_id) << 16u) | static_cast<uint64_t>(shard_idx & 0xFFFFu);
     }
 
-    int execute_cold_pread_locked(const BeFastEngramShard& sh) {
+    inline bool hot_cache_enabled_for(uint32_t rb) const {
+        return (cfg_.hot_cache_slots > 0u || cfg_.ram_budget_bytes > 0ULL) &&
+               hot_cache_.num_slots() > 0ULL && rb <= hot_cache_.row_bytes();
+    }
+
+    void init_hot_cache_locked(uint32_t max_rb) {
+        if (cfg_.ram_budget_bytes > 0ULL) {
+            hot_cache_.init_for_budget(cfg_.ram_budget_bytes, max_rb,
+                                       std::max<uint32_t>(2048u, cfg_.hot_cache_slots));
+        } else if (cfg_.hot_cache_slots > 0u && max_rb > 0u) {
+            hot_cache_.init(cfg_.hot_cache_slots, max_rb);
+        }
+    }
+
+    inline BeEngramCoalesceMode resolve_coalesce_mode(uint32_t rb, size_t n_misses) const {
+        if (cfg_.coalesce_mode != BE_ENGRAM_COALESCE_ADAPTIVE) return cfg_.coalesce_mode;
+        if (rb <= 2048u && (rb & 4095u) != 0u) return BE_ENGRAM_COALESCE_512B;
+        if ((rb & 4095u) == 0u) return BE_ENGRAM_COALESCE_EXACT_4K;
+        return (n_misses >= 64u) ? BE_ENGRAM_COALESCE_GAP_16K : BE_ENGRAM_COALESCE_EXACT_4K;
+    }
+
+    template <typename RowVecT, typename SpanOutT>
+    void build_cold_spans_for_range(
+        const BeFastEngramShard& sh,
+        const std::vector<size_t>& miss_indices,
+        const RowVecT& rows_vec,
+        size_t range_begin,
+        size_t range_end,
+        SpanOutT& out_spans
+    ) const {
         const uint32_t rb = sh.row_bytes;
-        uint64_t max_gap = 0ULL;
-        if (cfg_.coalesce_mode == BE_ENGRAM_COALESCE_GAP_4K)       max_gap = 4096ULL;
-        else if (cfg_.coalesce_mode == BE_ENGRAM_COALESCE_GAP_16K) max_gap = 16384ULL;
-        else                                                       max_gap = 0ULL; /* exact 1.000x read amp */
-
+        const size_t n_misses = range_end - range_begin;
+        const BeEngramCoalesceMode eff = resolve_coalesce_mode(rb, n_misses);
         const uint64_t max_blob = std::max<uint64_t>(rb, cfg_.max_coalesce_blob_bytes);
+        const uint64_t fsz = sh.mmap_file.expected_file_size;
 
-        cold_spans_.clear();
-        size_t i = 0u;
-        while (i < misses_.size()) {
-            const uint64_t f0 = unique_rows_[misses_[i]].file_off;
+        if (eff == BE_ENGRAM_COALESCE_512B || eff == BE_ENGRAM_COALESCE_PAGE_4K) {
+            const uint64_t align = (eff == BE_ENGRAM_COALESCE_512B) ? 512ULL : 4096ULL;
+            const uint64_t amask = align - 1ULL;
+            size_t i = range_begin;
+            while (i < range_end) {
+                const uint64_t f0 = rows_vec[miss_indices[i]].file_off;
+                const uint64_t a_start = f0 & ~amask;
+                uint64_t a_end = std::min<uint64_t>(fsz, (f0 + rb + amask) & ~amask);
+                size_t first_idx = i;
+                size_t cnt = 1u;
+                ++i;
+                while (i < range_end) {
+                    const uint64_t fn = rows_vec[miss_indices[i]].file_off;
+                    const uint64_t fn_a_start = fn & ~amask;
+                    if (fn_a_start > a_end) break;
+                    const uint64_t new_a_end = std::min<uint64_t>(
+                        fsz, std::max<uint64_t>(a_end, (fn + rb + amask) & ~amask));
+                    if (new_a_end - a_start > max_blob) break;
+                    a_end = new_a_end;
+                    ++cnt;
+                    ++i;
+                }
+                const bool exact_direct = (cnt == 1u && a_start == f0 && (a_end - a_start) == rb);
+                push_span(out_spans, sh, a_start, a_end - a_start, first_idx, cnt, exact_direct);
+            }
+            return;
+        }
+
+        uint64_t max_gap = 0ULL;
+        if (eff == BE_ENGRAM_COALESCE_GAP_4K)       max_gap = 4096ULL;
+        else if (eff == BE_ENGRAM_COALESCE_GAP_16K) max_gap = 16384ULL;
+        else                                        max_gap = 0ULL; /* EXACT_4K: 1.000x exact */
+
+        size_t i = range_begin;
+        while (i < range_end) {
+            const uint64_t f0 = rows_vec[miss_indices[i]].file_off;
             uint64_t span_start = f0;
             uint64_t span_end   = f0 + rb;
             size_t first_idx = i;
             size_t cnt = 1u;
             ++i;
-            while (i < misses_.size()) {
-                const uint64_t fn = unique_rows_[misses_[i]].file_off;
+            while (i < range_end) {
+                const uint64_t fn = rows_vec[miss_indices[i]].file_off;
                 const uint64_t gap = (fn > span_end) ? (fn - span_end) : 0ULL;
                 if (gap > max_gap) break;
                 const uint64_t new_end = std::max(span_end, fn + rb);
@@ -1562,36 +3300,64 @@ private:
                 ++cnt;
                 ++i;
             }
-            cold_spans_.push_back(ColdSpan{
-                span_start, span_end - span_start, first_idx, cnt, (cnt == 1u)
-            });
+            push_span(out_spans, sh, span_start, span_end - span_start, first_idx, cnt, (cnt == 1u));
         }
+    }
+
+    static inline void push_span(
+        std::vector<ColdSpan>& out, const BeFastEngramShard&,
+        uint64_t off, uint64_t len, size_t first, size_t cnt, bool direct
+    ) {
+        out.push_back(ColdSpan{off, len, first, cnt, direct});
+    }
+
+    static inline void push_span(
+        std::vector<McSpan>& out, const BeFastEngramShard& sh,
+        uint64_t off, uint64_t len, size_t first, size_t cnt, bool direct
+    ) {
+        out.push_back(McSpan{&sh, off, len, first, cnt, false, direct});
+    }
+
+    int execute_cold_pread_locked(const BeFastEngramShard& sh) {
+        const uint32_t rb = sh.row_bytes;
+        cold_spans_.clear();
+        build_cold_spans_for_range(sh, misses_, unique_rows_, 0u, misses_.size(), cold_spans_);
 
         const uint32_t active_lanes = static_cast<uint32_t>(
             std::min<size_t>(cfg_.cold_lanes, cold_spans_.size()));
-        struct LaneStats { uint64_t bytes = 0ULL; uint64_t calls = 0ULL; int err = 0; };
-        std::vector<LaneStats> lstats(active_lanes);
+        if (lane_stats_.size() < active_lanes) lane_stats_.resize(active_lanes);
+        for (uint32_t l = 0u; l < active_lanes; ++l) lane_stats_[l] = LaneStats{};
+
+        const int rfd = sh.mmap_file.effective_cold_fd();
 
         pool_->dispatch(active_lanes, [&](uint32_t lane, uint32_t active) {
             const size_t begin = (static_cast<size_t>(lane) * cold_spans_.size()) / active;
             const size_t end   = (static_cast<size_t>(lane + 1u) * cold_spans_.size()) / active;
-            LaneStats& ls = lstats[lane];
-            std::vector<uint8_t> bounce;
+            LaneStats& ls = lane_stats_[lane];
+
             for (size_t si = begin; si < end; ++si) {
                 const ColdSpan& sp = cold_spans_[si];
                 if (sp.single_direct) {
                     const size_t u_idx = misses_[sp.first_miss_idx];
+                    uint64_t b_read = 0ULL;
                     int rc = be_engram_pread_all(
-                        sh.mmap_file.fd, unique_scratch_.data() + u_idx * rb,
-                        static_cast<size_t>(sp.byte_len), sp.file_off, &ls.bytes, &ls.calls);
+                        rfd, unique_scratch_.data() + u_idx * rb,
+                        static_cast<size_t>(sp.byte_len), sp.file_off, &b_read, &ls.calls);
+                    ls.bytes += b_read;
+                    ls.aligned_bytes += b_read;
                     if (rc != 0 && ls.err == 0) ls.err = rc;
                 } else {
-                    if (bounce.size() < static_cast<size_t>(sp.byte_len)) {
-                        bounce.resize(static_cast<size_t>(sp.byte_len));
+                    uint8_t* bounce = scratch_pool_.lane_bounce(lane, static_cast<size_t>(sp.byte_len));
+                    if (!bounce) {
+                        if (ls.err == 0) ls.err = -ENOMEM;
+                        continue;
                     }
+                    uint64_t b_read = 0ULL;
                     int rc = be_engram_pread_all(
-                        sh.mmap_file.fd, bounce.data(),
-                        static_cast<size_t>(sp.byte_len), sp.file_off, &ls.bytes, &ls.calls);
+                        rfd, bounce,
+                        static_cast<size_t>(sp.byte_len), sp.file_off, &b_read, &ls.calls);
+                    ls.bytes += b_read;
+                    ls.aligned_bytes += b_read;
                     if (rc != 0) {
                         if (ls.err == 0) ls.err = rc;
                         continue;
@@ -1599,17 +3365,18 @@ private:
                     for (size_t k = 0u; k < sp.miss_count; ++k) {
                         const size_t u_idx = misses_[sp.first_miss_idx + k];
                         const size_t rel = static_cast<size_t>(unique_rows_[u_idx].file_off - sp.file_off);
-                        memcpy(unique_scratch_.data() + u_idx * rb, bounce.data() + rel, rb);
+                        memcpy(unique_scratch_.data() + u_idx * rb, bounce + rel, rb);
                     }
                 }
             }
         });
 
         int first_err = 0;
-        for (const auto& ls : lstats) {
-            stats_.pread_bytes    += ls.bytes;
-            stats_.pread_syscalls += ls.calls;
-            if (first_err == 0 && ls.err != 0) first_err = ls.err;
+        for (uint32_t l = 0u; l < active_lanes; ++l) {
+            stats_.pread_bytes         += lane_stats_[l].bytes;
+            stats_.pread_aligned_bytes += lane_stats_[l].aligned_bytes;
+            stats_.pread_syscalls      += lane_stats_[l].calls;
+            if (first_err == 0 && lane_stats_[l].err != 0) first_err = lane_stats_[l].err;
         }
         stats_.pread_logical_bytes += static_cast<uint64_t>(misses_.size()) * rb;
         return first_err;
@@ -1617,7 +3384,9 @@ private:
 
     Config cfg_{};
     size_t page_size_ = 4096u;
+    uint32_t max_registered_row_bytes_ = 192u;
     std::unique_ptr<BeStaticLandingPool> pool_;
+    BeEngramScratchPool scratch_pool_;
     std::vector<BeFastEngramShard> shards_;
     std::unordered_map<uint64_t, uint32_t> layer_to_shard_idx_;
 
@@ -1633,12 +3402,22 @@ private:
     std::vector<size_t> misses_;
     std::vector<uint64_t> sorted_offs_;
     std::vector<ColdSpan> cold_spans_;
+    std::vector<LaneStats> lane_stats_;
+
+    /* Persistent scratch for zero-alloc multi-component single-wave gathers */
+    std::vector<CompMeta> mc_comp_meta_;
+    std::vector<McUniqueRow> mc_uniques_;
+    std::vector<uint32_t> mc_q2u_;
+    std::vector<size_t> mc_misses_;
+    std::vector<McSpan> mc_spans_;
+    std::vector<uint8_t> mc_scratch_;
+
     BeFastEngramStats stats_{};
 };
 
 /* ============================================================================
  * 8. 3-Slot Rotating BeEngramStageRing (is_idle() Refcount/Fence Race Fix)
- *    & Chained (L1->L11->L21->L31) / Parallel (L1+L14) Async Prefetch
+ *    + BeEngramPrefetchScheduler (legacy) + BeEngramAsyncPrefetcher (chained/parallel)
  * ============================================================================ */
 
 class BeEngramStageRing {
@@ -1652,6 +3431,8 @@ public:
         uint32_t layer_id = 0u;
         uint32_t chunk_id = 0u;
         size_t   valid_bytes = 0u;
+        uint32_t unique_rows = 0u;
+        size_t   comp_offset[4] = {0u, 0u, 0u, 0u}; /* w, s, b, compact_ids byte offsets inside slot */
         int      last_err = 0;
         std::atomic<uint32_t> refcount{0u};
         std::atomic<bool>     io_in_flight{false};
@@ -1692,6 +3473,8 @@ public:
                 slots_[i].owns_mem = true;
             }
             slots_[i].capacity_bytes = bytes_per_slot;
+            slots_[i].unique_rows = 0u;
+            for (int c = 0; c < 4; ++c) slots_[i].comp_offset[c] = 0u;
             slots_[i].refcount.store(0u, std::memory_order_relaxed);
             slots_[i].io_in_flight.store(false, std::memory_order_relaxed);
             slots_[i].ready.store(false, std::memory_order_relaxed);
@@ -1714,10 +3497,6 @@ public:
         }
     }
 
-    /*
-     * Acquire the next rotating idle slot for CPU prefetch writing.
-     * NEVER overwrites a slot whose `is_idle()` is false (blocks cleanly until GPU finishes!).
-     */
     uint32_t acquire_writable_slot(uint32_t layer_id, uint32_t chunk_id) {
         std::unique_lock<std::mutex> lk(mu_);
         while (true) {
@@ -1730,6 +3509,7 @@ public:
                     slots_[cand].layer_id    = layer_id;
                     slots_[cand].chunk_id    = chunk_id;
                     slots_[cand].valid_bytes = 0u;
+                    slots_[cand].unique_rows = 0u;
                     slots_[cand].last_err    = 0;
                     cursor_ = (cand + 1u) % kNumSlots;
                     return cand;
@@ -1752,8 +3532,26 @@ public:
         cv_.notify_all();
     }
 
-    /* Wait until a slot containing `(layer_id, chunk_id)` finishes I/O; retains ref for GPU consumer. */
+    /* Lock-free atomic check whether `(layer_id, chunk_id)` has already landed in any slot. */
+    inline bool is_ready_lockfree(uint32_t layer_id, uint32_t chunk_id, uint32_t* out_slot_idx = nullptr) const {
+        for (uint32_t i = 0u; i < kNumSlots; ++i) {
+            if (slots_[i].ready.load(std::memory_order_acquire) &&
+                slots_[i].refcount.load(std::memory_order_acquire) > 0u &&
+                slots_[i].layer_id == layer_id &&
+                slots_[i].chunk_id == chunk_id) {
+                if (out_slot_idx) *out_slot_idx = i;
+                return true;
+            }
+        }
+        return false;
+    }
+
     int wait_ready_slot(uint32_t layer_id, uint32_t chunk_id, uint32_t* out_slot_idx) {
+        uint32_t lf_slot = kNumSlots;
+        if (is_ready_lockfree(layer_id, chunk_id, &lf_slot)) {
+            if (out_slot_idx) *out_slot_idx = lf_slot;
+            return slots_[lf_slot].last_err;
+        }
         std::unique_lock<std::mutex> lk(mu_);
         uint32_t found = kNumSlots;
         cv_.wait(lk, [&]() {
@@ -1772,14 +3570,12 @@ public:
         return slots_[found].last_err;
     }
 
-    /* Retain slot with a GPU fence value (e.g. Metal command buffer serial) before releasing CPU ref. */
     void attach_gpu_fence(uint32_t slot_idx, uint64_t fence_val) {
         std::lock_guard<std::mutex> lk(mu_);
         slots_[slot_idx].refcount.fetch_add(1u, std::memory_order_acq_rel);
         slots_[slot_idx].required_fence.store(fence_val, std::memory_order_release);
     }
 
-    /* Called by GPU completion handler (or synchronous consumer) when GPU is done reading slot. */
     void release_slot(uint32_t slot_idx, uint64_t completed_fence_val = 0ULL) {
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -1814,13 +3610,12 @@ private:
 };
 
 enum BeEngramPrefetchTopology : uint32_t {
-    BE_ENGRAM_PREFETCH_CHAINED  = 0u, /* e.g., L1 -> L11 -> L21 -> L31 -> nextChunk */
-    BE_ENGRAM_PREFETCH_PARALLEL = 1u  /* e.g., L1 + L14 launched concurrently       */
+    BE_ENGRAM_PREFETCH_CHAINED  = 0u, /* e.g., Qwen4/Hy4.1: L1 -> L11 -> L21 -> L31 */
+    BE_ENGRAM_PREFETCH_PARALLEL = 1u  /* e.g., DeepSeek-V4.1: L1 + L14 concurrently */
 };
 
 /*
- * Async Prefetch Scheduler supporting Chained (L1->L11->L21->L31) & Parallel (L1+L14)
- * topologies writing into the 3-slot race-free `BeEngramStageRing`.
+ * Legacy-compatible single-component async prefetch scheduler.
  */
 class BeEngramPrefetchScheduler {
 public:
@@ -1860,7 +3655,6 @@ public:
         queue_.clear();
     }
 
-    /* Enqueue one prefetch job directly. */
     void enqueue(Job job) {
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -1869,12 +3663,6 @@ public:
         cv_.notify_one();
     }
 
-    /*
-     * Start a chunk according to the configured topology:
-     *  - CHAINED (`L1 -> L11 -> L21 -> L31`): starts `layers_[0]` (`L1`) immediately; subsequent
-     *    layers are chained automatically when `acquire_and_advance()` is called!
-     *  - PARALLEL (`L1 + L14`): enqueues ALL layers in `layers_` immediately into separate slots!
-     */
     void start_chunk(
         uint32_t chunk_id,
         const std::function<std::vector<uint64_t>(uint32_t /*layer_id*/)>& build_rows_fn
@@ -1888,10 +3676,6 @@ public:
         }
     }
 
-    /*
-     * Wait for `(layer_id, chunk_id)` to land in the 3-slot ring, AND if in CHAINED mode,
-     * immediately trigger async prefetch of the next layer in the chain (`L1->L11->L21->L31`)!
-     */
     int acquire_and_advance(
         uint32_t layer_id,
         uint32_t chunk_id,
@@ -1958,6 +3742,237 @@ private:
     std::deque<Job> queue_;
     bool stop_ = false;
     std::atomic<uint64_t> completed_jobs_{0u};
+    std::thread worker_;
+};
+
+/*
+ * True Multi-Component Async Chained / Parallel Layer Prefetcher (`BeEngramAsyncPrefetcher`):
+ *   - Writes compact unique `(w, s, b)` + `compact_ids` (or dense raw rows) straight into
+ *     the 3-slot UMA `MTLBuffer`-backed `BeEngramStageRing` in ONE single-wave gather!
+ *   - Chained mode (`L1->L11->L21->L31` on Qwen4/Hy4.1): L1 prefetches during L0; L11 during
+ *     L1..L10; L21 during L11..L20; L31 during L21..L30 -> hides ~100% of SSD latency after L1!
+ *   - Parallel mode (`L1+L14` on DeepSeek-V4.1): launches L1 & L14 concurrently upfront so L14
+ *     overlaps L0..L13 completely (`wait_ms -> ~0.00 ms`)!
+ *   - Lock-free atomic readiness check (`is_layer_ready`) + exact critical-path wait telemetry.
+ */
+class BeEngramAsyncPrefetcher {
+public:
+    struct StagedLayerJob {
+        uint32_t layer_id = 0u;
+        uint32_t chunk_id = 0u;
+        uint32_t num_components = 1u; /* 1 = dense (w), 3 = affine triplet (w, s, b) */
+        uint32_t shard_idx[3] = {0u, 1u, 2u};
+        bool     compact_gpu_stage = true;
+        std::vector<uint64_t> row_indices;
+    };
+
+    BeEngramAsyncPrefetcher() = default;
+    ~BeEngramAsyncPrefetcher() { shutdown(); }
+
+    BeEngramAsyncPrefetcher(const BeEngramAsyncPrefetcher&) = delete;
+    BeEngramAsyncPrefetcher& operator=(const BeEngramAsyncPrefetcher&) = delete;
+
+    int init(
+        BeFastEngramReader* reader,
+        BeEngramStageRing* ring,
+        BeEngramPrefetchTopology topology,
+        std::vector<uint32_t> layers
+    ) {
+        shutdown();
+        if (!reader || !ring || layers.empty()) return -EINVAL;
+        reader_   = reader;
+        ring_     = ring;
+        topology_ = topology;
+        layers_   = std::move(layers);
+        stop_     = false;
+        completed_jobs_.store(0ULL, std::memory_order_relaxed);
+        zero_wait_hits_.store(0ULL, std::memory_order_relaxed);
+        total_acquires_.store(0ULL, std::memory_order_relaxed);
+        total_wait_ns_.store(0ULL, std::memory_order_relaxed);
+        worker_ = std::thread([this]() { run_loop(); });
+        return 0;
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+        queue_.clear();
+    }
+
+    void enqueue(StagedLayerJob job) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            queue_.push_back(std::move(job));
+        }
+        cv_.notify_one();
+    }
+
+    /*
+     * Kick off a forward pass / prefill chunk before GPU begins Layer 0:
+     *  - CHAINED: enqueues `layers_[0]` (`L1`) immediately.
+     *  - PARALLEL: enqueues ALL active layers (`L1`, `L14`, ...) immediately.
+     */
+    void begin_forward(
+        uint32_t chunk_id,
+        const std::function<StagedLayerJob(uint32_t /*layer_id*/, uint32_t /*chunk_id*/)>& build_job_fn
+    ) {
+        if (topology_ == BE_ENGRAM_PREFETCH_PARALLEL) {
+            for (uint32_t lid : layers_) {
+                enqueue(build_job_fn(lid, chunk_id));
+            }
+        } else {
+            enqueue(build_job_fn(layers_[0], chunk_id));
+        }
+    }
+
+    inline bool is_layer_ready(uint32_t layer_id, uint32_t chunk_id, uint32_t* out_slot = nullptr) const {
+        return ring_ && ring_->is_ready_lockfree(layer_id, chunk_id, out_slot);
+    }
+
+    /*
+     * Acquire `(layer_id, chunk_id)` from the 3-slot UMA ring (tracking exact critical-path
+     * wait time) AND immediately chain the next layer (`L1->L11->L21->L31`) in CHAINED mode!
+     */
+    int acquire_layer(
+        uint32_t layer_id,
+        uint32_t chunk_id,
+        uint32_t* out_slot_idx,
+        const std::function<StagedLayerJob(uint32_t /*next_layer_id*/, uint32_t /*chunk_id*/)>& next_job_fn = nullptr,
+        double* out_wait_ms = nullptr
+    ) {
+        total_acquires_.fetch_add(1ULL, std::memory_order_relaxed);
+        uint32_t slot = BeEngramStageRing::kNumSlots;
+        int rc = 0;
+
+        if (ring_->is_ready_lockfree(layer_id, chunk_id, &slot)) {
+            zero_wait_hits_.fetch_add(1ULL, std::memory_order_relaxed);
+            rc = ring_->slot(slot).last_err;
+            if (out_slot_idx) *out_slot_idx = slot;
+            if (out_wait_ms) *out_wait_ms = 0.0;
+        } else {
+            const auto t0 = std::chrono::steady_clock::now();
+            rc = ring_->wait_ready_slot(layer_id, chunk_id, &slot);
+            const auto ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t0).count());
+            total_wait_ns_.fetch_add(ns, std::memory_order_relaxed);
+            if (out_slot_idx) *out_slot_idx = slot;
+            if (out_wait_ms) *out_wait_ms = static_cast<double>(ns) * 1e-6;
+        }
+
+        if (topology_ == BE_ENGRAM_PREFETCH_CHAINED && next_job_fn) {
+            for (size_t i = 0u; i + 1u < layers_.size(); ++i) {
+                if (layers_[i] == layer_id) {
+                    enqueue(next_job_fn(layers_[i + 1u], chunk_id));
+                    break;
+                }
+            }
+        }
+        return rc;
+    }
+
+    uint64_t completed_jobs() const { return completed_jobs_.load(std::memory_order_acquire); }
+    uint64_t zero_wait_hits() const { return zero_wait_hits_.load(std::memory_order_acquire); }
+    uint64_t total_acquires() const { return total_acquires_.load(std::memory_order_acquire); }
+    double   total_wait_ms() const { return static_cast<double>(total_wait_ns_.load(std::memory_order_acquire)) * 1e-6; }
+
+    void reset_telemetry() {
+        zero_wait_hits_.store(0ULL, std::memory_order_relaxed);
+        total_acquires_.store(0ULL, std::memory_order_relaxed);
+        total_wait_ns_.store(0ULL, std::memory_order_relaxed);
+    }
+
+private:
+    static inline size_t align64(size_t v) { return (v + 63u) & ~size_t(63u); }
+
+    void run_loop() {
+#ifdef __APPLE__
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+        while (true) {
+            StagedLayerJob job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this]() { return stop_ || !queue_.empty(); });
+                if (stop_ && queue_.empty()) break;
+                job = std::move(queue_.front());
+                queue_.pop_front();
+            }
+
+            const uint32_t ncomp = std::min<uint32_t>(3u, std::max<uint32_t>(1u, job.num_components));
+            const size_t nq = job.row_indices.size();
+            uint32_t slot_idx = ring_->acquire_writable_slot(job.layer_id, job.chunk_id);
+            BeEngramStageRing::Slot& s = ring_->slot(slot_idx);
+
+            int rc = 0;
+            size_t cursor = 0u;
+            BeEngramCompReq creqs[3];
+            uint32_t ucnt[3] = {0u, 0u, 0u};
+
+            for (uint32_t c = 0u; c < ncomp; ++c) {
+                const BeFastEngramShard* sh = reader_->find_shard(job.layer_id, job.shard_idx[c]);
+                if (!sh) {
+                    rc = -ENOENT;
+                    break;
+                }
+                s.comp_offset[c] = cursor;
+                const size_t bytes_c = align64(nq * sh->row_bytes);
+                cursor += bytes_c;
+            }
+            const size_t ids_off = cursor;
+            s.comp_offset[3] = ids_off;
+            if (job.compact_gpu_stage) {
+                cursor += align64(nq * sizeof(uint32_t));
+            }
+
+            if (rc == 0 && cursor > s.capacity_bytes) {
+                rc = -ENOSPC;
+            }
+
+            if (rc == 0 && nq > 0u) {
+                uint32_t* compact_ids = job.compact_gpu_stage
+                    ? reinterpret_cast<uint32_t*>(s.ptr + ids_off)
+                    : nullptr;
+                for (uint32_t c = 0u; c < ncomp; ++c) {
+                    creqs[c] = BeEngramCompReq{};
+                    creqs[c].layer_id    = job.layer_id;
+                    creqs[c].shard_idx   = job.shard_idx[c];
+                    creqs[c].row_indices = job.row_indices.data();
+                    creqs[c].num_queries = nq;
+                    if (job.compact_gpu_stage) {
+                        creqs[c].out_unique_rows  = s.ptr + s.comp_offset[c];
+                        creqs[c].out_compact_ids  = (c == 0u) ? compact_ids : nullptr;
+                        creqs[c].out_unique_count = &ucnt[c];
+                    } else {
+                        creqs[c].out_rows = s.ptr + s.comp_offset[c];
+                    }
+                }
+                rc = reader_->gather_multi_component_rows(creqs, ncomp);
+                s.unique_rows = job.compact_gpu_stage ? ucnt[0] : static_cast<uint32_t>(nq);
+            }
+
+            ring_->mark_io_ready(slot_idx, (rc == 0) ? cursor : 0u, rc);
+            completed_jobs_.fetch_add(1ULL, std::memory_order_release);
+        }
+    }
+
+    BeFastEngramReader* reader_ = nullptr;
+    BeEngramStageRing* ring_ = nullptr;
+    BeEngramPrefetchTopology topology_ = BE_ENGRAM_PREFETCH_CHAINED;
+    std::vector<uint32_t> layers_;
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<StagedLayerJob> queue_;
+    bool stop_ = false;
+    std::atomic<uint64_t> completed_jobs_{0ULL};
+    std::atomic<uint64_t> zero_wait_hits_{0ULL};
+    std::atomic<uint64_t> total_acquires_{0ULL};
+    std::atomic<uint64_t> total_wait_ns_{0ULL};
     std::thread worker_;
 };
 

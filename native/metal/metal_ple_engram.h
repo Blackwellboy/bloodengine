@@ -1,0 +1,1159 @@
+#pragma once
+/* ============================================================================
+ * BloodEngine Apple Silicon Extreme PLE & N-Gram Engram GPU Engine
+ *   (Metal 4.0 Apple10 M5 NAX & Metal 3.2 Apple7-9 — ALL GOLD / 0 CLIFF / 0 BC / 0 Alloca)
+ *
+ * Kernels:
+ *   1. `be_m_ple_vram_hash_gather_m`:
+ *        Universal 1-dispatch GPU-direct VRAM hash + multi-shard gather + dequant
+ *        (`F32`, `BF16`, `FP16`, `Affine 2/3/4/5/6/8-bit U32+scale+bias`) across ALL:
+ *          - Families: Qwen4 PLE (signed & GGUF unsigned), DeepSeek-V4.1 Engram (`ngram=4`,
+ *            `24h`, compressed-vocab LUT, DEAD `-1` keep mask), Hy4.1 Engram (`HEADS=16`,
+ *            `HEAD_DIM=96`, compressed-vocab LUT, exclusion mask), and Gemma-4 direct PLE.
+ *          - Shapes & Modes: `M = 1..2048` prefill/decode, SpecDec tree (`tree_parent[m]`),
+ *            and continuous ragged batching (`B = 1..16`, `slot_ids[m]`, per-slot history).
+ *   2. `be_m_engram_vram_gather_m`:
+ *        Token-coalesced multi-head GPU-direct VRAM hash + gather + dequant (1 TG = 1 token;
+ *        computes token history & `z2/z3/z4` once per token and all head modulos in parallel
+ *        across warp lanes — optimal for large `M` prefill!).
+ *   3. `be_m_ple_ssd_dequant_scatter`:
+ *        GPU-side SSD staged raw-row dequant + `weight_scale` + scatter directly from the
+ *        3-slot UMA `MTLBuffer` staging ring written by `BeFastEngramReader` (eliminates 100%
+ *        of CPU scalar dequant and cuts CPU->UMA memory traffic by 4-8x!).
+ *   4. `be_m_ple_engram_gate_conv_inject`:
+ *        Fused key/value RMSNorm gating (Qwen4 signed-sqrt & DeepSeek/Hy4.1 cosine-RMS) +
+ *        depthwise `conv_k=4` dilated causal conv + in-place state update + residual injection
+ *        with 0 B private alloca, 0 BC, 136 B TG SRAM, and zero intermediate DRAM buffers!
+ *
+ * Host Dispatcher:
+ *   - `BeMetalPleUmaRing`: 3-slot zero-copy `MTLResourceStorageModeShared` ring wired to
+ *     `BeEngramStageRing` with `addCompletedHandler:` GPU completion fences.
+ *   - `BeMetalPleEngram`: AOT/BinaryArchive-ready Metal 4.0 + Metal 3.2 pipeline & encoder
+ *     dispatcher ready for 1-line wiring into `metal_engine.mm`.
+ *
+ * Copyright (c) 2026 Jinho Jang (jjang-ai)
+ * Licensed under the MIT License.
+ * ============================================================================ */
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+#include "../include/be_engram_fast.h"
+#include "../include/be_metal_aot.h"
+
+/* ============================================================================
+ * Host / Device Shared ABI Constants & Parameter Structs
+ * ============================================================================ */
+
+enum BePleFamilyMode : uint32_t {
+    BE_PLE_FAMILY_QWEN4_SIGNED   = 0u, /* EOS-segmented 64-bit hash, signed rem_euclid        */
+    BE_PLE_FAMILY_QWEN4_UNSIGNED = 1u, /* EOS-segmented 64-bit hash, GGUF unsigned %          */
+    BE_PLE_FAMILY_DSV41_ENGRAM   = 2u, /* DeepSeek-V4.1 ngram=4, 24h, vocab_lut, keep_mask    */
+    BE_PLE_FAMILY_HY41_ENGRAM    = 3u, /* Hy4.1 ngram=3, 16h x 96, vocab_lut, excl mask       */
+    BE_PLE_FAMILY_GEMMA4_PLE     = 4u  /* Gemma-4 direct per-token ID lookup (E2B/E4B)        */
+};
+
+enum BePleExecMode : uint32_t {
+    BE_PLE_EXEC_SEQ   = 0u, /* Sequential prefill / decode (`M = 1..2048`)            */
+    BE_PLE_EXEC_TREE  = 1u, /* SpecDec verification tree (`tree_parent[m]`)           */
+    BE_PLE_EXEC_BATCH = 2u  /* Continuous ragged batching (`slot_ids[m]` + slot_hist) */
+};
+
+enum BePleElemDType : uint32_t {
+    BE_PLE_DT_F32  = 0u,
+    BE_PLE_DT_BF16 = 1u,
+    BE_PLE_DT_FP16 = 2u
+};
+
+enum BePleGateMode : uint32_t {
+    BE_PLE_GATE_QWEN4_SQRT   = 0u, /* sigmoid(sign(a) * sqrt(max(|a|, 1e-6))) */
+    BE_PLE_GATE_ENGRAM_COS   = 1u  /* sigmoid(a)                              */
+};
+
+/* Exact 64-byte ABI match with `PleEngramShardDesc` in MSL and `PleShardDescHost` in metal_engine.mm */
+struct BePleShardDescGpu {
+    uint64_t sh_w = 0ULL;
+    uint64_t sh_s = 0ULL;
+    uint64_t sh_b = 0ULL;
+    uint32_t is_affine = 0u;
+    uint32_t bits = 0u;
+    uint32_t gs = 1u;
+    uint32_t wpr = 0u;
+    uint32_t gpr = 1u;
+    uint32_t w_dt = BE_PLE_DT_BF16;
+    uint32_t s_dt = BE_PLE_DT_BF16;
+    uint32_t b_dt = BE_PLE_DT_BF16;
+    uint32_t pad0 = 0u;
+    uint32_t pad1 = 0u;
+};
+static_assert(sizeof(BePleShardDescGpu) == 64u, "BePleShardDescGpu must be 64 bytes");
+
+struct BePleVramHashGatherParams {
+    uint32_t M = 1u;
+    uint32_t family_mode = BE_PLE_FAMILY_QWEN4_SIGNED;
+    uint32_t exec_mode = BE_PLE_EXEC_SEQ;
+    uint32_t ngram_size = 3u;
+    uint32_t heads_per_ngram = 8u;
+    uint32_t n_heads_tot = 16u;
+    uint32_t head_dim = 128u;
+    uint32_t ple_dim = 2048u;
+    uint32_t n_shards = 1u;
+    uint32_t vocab_size = 0u;
+    uint32_t start_pos = 0u;
+    uint32_t has_vocab_lut = 0u;
+    uint32_t has_keep_mask = 0u;
+    uint32_t apply_excl_mask = 0u;
+    uint32_t has_weight_scale = 0u;
+    float    weight_scale = 1.0f;
+    int32_t  eos_or_pad_id = 0; /* Qwen4 eos_id, DS4.1/Hy4.1 compressed pad_id, Gemma-4 pad_id */
+    int32_t  hist_prev1 = 0;    /* t-1 (raw for Qwen4; compressed for DS4.1/Hy4.1)             */
+    int32_t  hist_prev2 = 0;    /* t-2                                                         */
+    int32_t  hist_prev3 = 0;    /* t-3                                                         */
+    int32_t  excl_id0 = -1;     /* Hy4.1 raw pad_id                                            */
+    int32_t  excl_id1 = -1;     /* Hy4.1 image_token_id                                        */
+    int32_t  excl_id2 = -1;     /* Hy4.1 video_token_id                                        */
+    uint32_t gemma_layer_row_offset = 0u;
+};
+
+struct BePleSsdStageParams {
+    uint32_t M = 1u;
+    uint32_t n_heads_tot = 16u;
+    uint32_t head_dim = 128u;
+    uint32_t ple_dim = 2048u;
+    uint32_t n_unique = 0u;
+    uint32_t is_affine = 0u;
+    uint32_t bits = 4u;
+    uint32_t gs = 64u;
+    uint32_t wpr = 16u;
+    uint32_t gpr = 2u;
+    uint32_t w_dt = BE_PLE_DT_BF16;
+    uint32_t s_dt = BE_PLE_DT_BF16;
+    uint32_t b_dt = BE_PLE_DT_BF16;
+    uint32_t has_weight_scale = 0u;
+    float    weight_scale = 1.0f;
+    uint32_t pad0 = 0u;
+};
+
+struct BePleGateConvInjectParams {
+    uint32_t M = 1u;          /* Sequence tokens (exec_mode==0) or batch size B (exec_mode==1) */
+    uint32_t H = 2048u;       /* Hidden size per stream                                        */
+    uint32_t hc_count = 4u;   /* Number of hyper-connection streams (1 for DS4.1/Hy4.1, 4 Q4)  */
+    uint32_t conv_k = 4u;     /* Depthwise causal conv kernel width (typically 4)              */
+    uint32_t dilation = 1u;   /* Causal dilation (typically 1 or ngram_size)                   */
+    uint32_t exec_mode = 0u;  /* 0 = sequential M on single_slot; 1 = parallel ragged batch B  */
+    uint32_t single_slot = 0u;
+    uint32_t gate_mode = BE_PLE_GATE_QWEN4_SQRT;
+    uint32_t unit_off = 0u;   /* 1 = Gemma/Qwen unit-offset RMSNorm (w + 1.0f), 0 = standard   */
+    float    eps = 1e-6f;
+    uint32_t pad0 = 0u;
+    uint32_t pad1 = 0u;
+};
+
+/* ============================================================================
+ * Embedded Metal MSL Shaders (Valid Metal 3.2 & Metal 4.0, 0 Alloca, 0 BC, GOLD)
+ * ============================================================================ */
+
+static const char *kMetalPleEngramMSL = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+static inline __attribute__((always_inline)) float ple_bf16_to_f32(uint16_t u) {
+    return as_type<float>(uint(u) << 16u);
+}
+
+static inline __attribute__((always_inline)) float ple_fp16_to_f32(uint16_t u) {
+    return float(as_type<half>(u));
+}
+
+static inline __attribute__((always_inline)) float ple_rd_elem(device const uint8_t *buf, uint dt, ulong idx) {
+    if (dt == 0u) return ((device const float *)buf)[idx];
+    if (dt == 1u) return ple_bf16_to_f32(((device const uint16_t *)buf)[idx]);
+    return ple_fp16_to_f32(((device const uint16_t *)buf)[idx]);
+}
+
+static inline __attribute__((always_inline)) float ple_sigmoid(float x) {
+    return (x >= 0.0f)
+        ? (1.0f / (1.0f + metal::precise::exp(-x)))
+        : (metal::precise::exp(x) / (1.0f + metal::precise::exp(x)));
+}
+
+static inline __attribute__((always_inline)) float ple_silu(float x) {
+    return x * ple_sigmoid(x);
+}
+
+struct PleEngramShardDesc {
+    device const uint8_t *sh_w;
+    device const uint8_t *sh_s;
+    device const uint8_t *sh_b;
+    uint is_affine;
+    uint bits;
+    uint gs;
+    uint wpr;
+    uint gpr;
+    uint w_dt;
+    uint s_dt;
+    uint b_dt;
+    uint pad0;
+    uint pad1;
+};
+
+struct PleEngramVramP {
+    uint M;
+    uint family_mode;
+    uint exec_mode;
+    uint ngram_size;
+    uint heads_per_ngram;
+    uint n_heads_tot;
+    uint head_dim;
+    uint ple_dim;
+    uint n_shards;
+    uint vocab_size;
+    uint start_pos;
+    uint has_vocab_lut;
+    uint has_keep_mask;
+    uint apply_excl_mask;
+    uint has_weight_scale;
+    float weight_scale;
+    int eos_or_pad_id;
+    int hist_prev1;
+    int hist_prev2;
+    int hist_prev3;
+    int excl_id0;
+    int excl_id1;
+    int excl_id2;
+    uint gemma_layer_row_offset;
+};
+
+static inline __attribute__((always_inline)) int ple_compress_tok(
+    int raw_tok,
+    uint m_idx,
+    device const int *vocab_lut,
+    device const uint8_t *keep_mask,
+    constant PleEngramVramP &p)
+{
+    if (p.has_keep_mask != 0u && keep_mask[m_idx] == 0u) return -1;
+    if (p.has_vocab_lut == 0u) return raw_tok;
+    if (raw_tok < 0 || uint(raw_tok) >= p.vocab_size) return p.eos_or_pad_id;
+    return vocab_lut[uint(raw_tok)];
+}
+
+struct PleTokHashOut {
+    ulong z2;
+    ulong z3;
+    ulong z4;
+    ulong direct_row;
+    uint zero_mask;
+};
+
+/* Scalar-register (0 B private alloca!) history fetch + rolling-XOR hash builder for token `m`. */
+static inline __attribute__((always_inline)) PleTokHashOut ple_compute_token_hashes(
+    uint m,
+    device const int *tokens,
+    device const int *tree_parent,
+    device const uint *slot_ids,
+    device const int *slot_hist4,
+    device const uint8_t *keep_mask,
+    device const int *vocab_lut,
+    device const long *mults,
+    constant PleEngramVramP &p)
+{
+    PleTokHashOut res = { 0UL, 0UL, 0UL, 0UL, 0u };
+    int raw0 = tokens[m];
+
+    /* Family 4: Gemma-4 direct per-token PLE lookup */
+    if (p.family_mode == 4u) {
+        uint tid_c = (raw0 >= 0 && uint(raw0) < p.vocab_size)
+            ? uint(raw0)
+            : uint((p.eos_or_pad_id >= 0) ? p.eos_or_pad_id : 0);
+        res.direct_row = ulong(p.gemma_layer_row_offset) + ulong(tid_c);
+        return res;
+    }
+
+    /* Hy4.1 exclusion mask check on raw token ID */
+    if (p.family_mode == 3u && p.apply_excl_mask != 0u) {
+        if (raw0 == p.excl_id0 || raw0 == p.excl_id1 || raw0 == p.excl_id2) {
+            res.zero_mask = 1u;
+            return res;
+        }
+    }
+
+    const bool is_dsv41 = (p.family_mode == 2u);
+    const bool is_hy41  = (p.family_mode == 3u);
+    const bool use_comp = is_dsv41 || is_hy41;
+
+    int t0 = use_comp ? ple_compress_tok(raw0, m, vocab_lut, keep_mask, p) : raw0;
+    int p1 = p.eos_or_pad_id;
+    int p2 = p.eos_or_pad_id;
+    int p3 = p.eos_or_pad_id;
+    uint eff_pos = p.start_pos + m;
+
+    if (p.exec_mode == 2u) {
+        /* Ragged continuous batching: per-slot history `{prev3, prev2, prev1, seq_pos}` */
+        uint sl = slot_ids[m];
+        ulong hb = ulong(sl) * 4UL;
+        p3 = slot_hist4[hb + 0UL];
+        p2 = slot_hist4[hb + 1UL];
+        p1 = slot_hist4[hb + 2UL];
+        int sp_i = slot_hist4[hb + 3UL];
+        eff_pos = (sp_i > 0) ? uint(sp_i) : 0u;
+    } else if (p.exec_mode == 1u) {
+        /* SpecDec verification tree: walk `tree_parent` up to 3 steps + compute depth */
+        int anc = tree_parent[m];
+        uint past = 0u;
+
+        /* Step 1 */
+        if (anc >= 0 && uint(anc) < p.M) {
+            uint ua = uint(anc);
+            p1 = use_comp ? ple_compress_tok(tokens[ua], ua, vocab_lut, keep_mask, p) : tokens[ua];
+            anc = tree_parent[ua];
+        } else {
+            past += 1u;
+            p1 = p.hist_prev1;
+        }
+
+        /* Step 2 */
+        if (anc >= 0 && uint(anc) < p.M) {
+            uint ua = uint(anc);
+            p2 = use_comp ? ple_compress_tok(tokens[ua], ua, vocab_lut, keep_mask, p) : tokens[ua];
+            anc = tree_parent[ua];
+        } else {
+            past += 1u;
+            p2 = (past == 1u) ? p.hist_prev1 : p.hist_prev2;
+        }
+
+        /* Step 3 */
+        if (anc >= 0 && uint(anc) < p.M) {
+            uint ua = uint(anc);
+            p3 = use_comp ? ple_compress_tok(tokens[ua], ua, vocab_lut, keep_mask, p) : tokens[ua];
+        } else {
+            past += 1u;
+            p3 = (past == 1u) ? p.hist_prev1 : ((past == 2u) ? p.hist_prev2 : p.hist_prev3);
+        }
+
+        if (is_dsv41) {
+            uint depth = 0u;
+            int w = tree_parent[m];
+            while (w >= 0 && uint(w) < p.M && depth < p.M) {
+                depth += 1u;
+                w = tree_parent[uint(w)];
+            }
+            eff_pos = p.start_pos + depth;
+        }
+    } else {
+        /* Sequential prefill / decode */
+        if (m >= 1u) {
+            p1 = use_comp ? ple_compress_tok(tokens[m - 1u], m - 1u, vocab_lut, keep_mask, p) : tokens[m - 1u];
+        } else {
+            p1 = p.hist_prev1;
+        }
+        if (m >= 2u) {
+            p2 = use_comp ? ple_compress_tok(tokens[m - 2u], m - 2u, vocab_lut, keep_mask, p) : tokens[m - 2u];
+        } else {
+            p2 = (m == 1u) ? p.hist_prev1 : p.hist_prev2;
+        }
+        if (m >= 3u) {
+            p3 = use_comp ? ple_compress_tok(tokens[m - 3u], m - 3u, vocab_lut, keep_mask, p) : tokens[m - 3u];
+        } else {
+            p3 = (m == 2u) ? p.hist_prev1 : ((m == 1u) ? p.hist_prev2 : p.hist_prev3);
+        }
+    }
+
+    int sh0 = t0;
+    int sh1 = p1;
+    int sh2 = p2;
+    int sh3 = p3;
+
+    if (is_dsv41) {
+        /* DeepSeek-V4.1 exact DEAD (-1) and start_pos < shift blocking */
+        int pad_c = p.eos_or_pad_id;
+        bool blk = (t0 == -1);
+        sh0 = blk ? pad_c : t0;
+        if (eff_pos < 1u || p1 == -1) blk = true;
+        sh1 = blk ? pad_c : p1;
+        if (eff_pos < 2u || p2 == -1) blk = true;
+        sh2 = blk ? pad_c : p2;
+        if (eff_pos < 3u || p3 == -1) blk = true;
+        sh3 = blk ? pad_c : p3;
+    } else if (!is_hy41) {
+        /* Qwen4 EOS segmentation */
+        int eos = p.eos_or_pad_id;
+        bool hit_eos = false;
+        sh0 = t0;
+        if (p1 == eos) hit_eos = true;
+        sh1 = hit_eos ? eos : p1;
+        if (p2 == eos) hit_eos = true;
+        sh2 = hit_eos ? eos : p2;
+        if (p3 == eos) hit_eos = true;
+        sh3 = hit_eos ? eos : p3;
+    }
+
+    ulong m0 = ulong(mults[0]);
+    ulong m1 = ulong(mults[1]);
+    ulong z2 = (ulong(long(sh0)) * m0) ^ (ulong(long(sh1)) * m1);
+    ulong z3 = (p.ngram_size >= 3u) ? (z2 ^ (ulong(long(sh2)) * ulong(mults[2]))) : z2;
+    ulong z4 = (p.ngram_size >= 4u) ? (z3 ^ (ulong(long(sh3)) * ulong(mults[3]))) : z3;
+    res.z2 = z2;
+    res.z3 = z3;
+    res.z4 = z4;
+    return res;
+}
+
+static inline __attribute__((always_inline)) uint2 ple_route_head_to_shard(
+    uint h,
+    ulong z2,
+    ulong z3,
+    ulong z4,
+    ulong direct_row,
+    device const long *sizes,
+    device const long *offsets,
+    device const ulong *shard_rows,
+    constant PleEngramVramP &p)
+{
+    ulong grow = direct_row;
+    if (p.family_mode != 4u) {
+        uint ord_idx = (p.heads_per_ngram > 0u) ? (h / p.heads_per_ngram) : 0u;
+        ulong mixed = (ord_idx == 0u) ? z2 : ((ord_idx == 1u) ? z3 : z4);
+        long sz = sizes[h];
+        ulong slot = 0UL;
+        if (p.family_mode == 1u) {
+            /* Qwen4 GGUF unsigned remainder */
+            slot = mixed % ulong(sz);
+        } else {
+            /* Qwen4 signed / DeepSeek-V4.1 / Hy4.1 exact Euclidean remainder */
+            long rem = long(mixed) % sz;
+            if (rem < 0L) rem += sz;
+            slot = ulong(rem);
+        }
+        grow = slot + ulong(offsets[h]);
+    }
+
+    uint sidx = 0u;
+    while (sidx < p.n_shards && grow >= shard_rows[sidx]) {
+        grow -= shard_rows[sidx];
+        sidx += 1u;
+    }
+    if (sidx < p.n_shards) {
+        return uint2(sidx, uint(grow));
+    }
+    return uint2(0xFFFFFFFFu, 0u);
+}
+
+static inline __attribute__((always_inline)) float ple_dequant_elem(
+    device const PleEngramShardDesc &sd,
+    ulong grow,
+    uint d,
+    uint head_dim,
+    uint has_wsc,
+    float wsc)
+{
+    float val;
+    if (sd.is_affine != 0u) {
+        device const uint *wp = ((device const uint *)sd.sh_w) + grow * ulong(sd.wpr);
+        uint mask = (sd.bits >= 32u) ? 0xFFFFFFFFu : ((1u << sd.bits) - 1u);
+        uint bit = d * sd.bits;
+        uint wi  = bit >> 5u;
+        uint sft = bit & 31u;
+        uint q   = wp[wi] >> sft;
+        if (sft + sd.bits > 32u) {
+            q |= wp[wi + 1u] << (32u - sft);
+        }
+        uint g = d / sd.gs;
+        float sc = ple_rd_elem(sd.sh_s, sd.s_dt, grow * ulong(sd.gpr) + ulong(g));
+        float bi = ple_rd_elem(sd.sh_b, sd.b_dt, grow * ulong(sd.gpr) + ulong(g));
+        val = fma(float(q & mask), sc, bi);
+    } else {
+        val = ple_rd_elem(sd.sh_w, sd.w_dt, grow * ulong(head_dim) + ulong(d));
+    }
+    return (has_wsc != 0u) ? (val * wsc) : val;
+}
+
+/* ============================================================================
+ * Kernel 1: Universal GPU-Direct VRAM Hash + Gather + Dequant
+ *   Grid = [n_heads_tot, M, 1], Threads = [128, 1, 1]
+ *   TG SRAM = 16 B (0 BC), Private Alloca = 0 B, Occupancy = GOLD (Apple7-10)
+ * ============================================================================ */
+kernel void be_m_ple_vram_hash_gather_m(
+    device const int *tokens [[buffer(0)]],
+    device const int *tree_parent [[buffer(1)]],
+    device const uint *slot_ids [[buffer(2)]],
+    device const int *slot_hist4 [[buffer(3)]],
+    device const uint8_t *keep_mask [[buffer(4)]],
+    device const int *vocab_lut [[buffer(5)]],
+    device const long *mults [[buffer(6)]],
+    device const long *sizes [[buffer(7)]],
+    device const long *offsets [[buffer(8)]],
+    device const ulong *shard_rows [[buffer(9)]],
+    device const PleEngramShardDesc *shards [[buffer(10)]],
+    device float *out_emb [[buffer(11)]],
+    constant PleEngramVramP &p [[buffer(12)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tpg_v [[threads_per_threadgroup]])
+{
+    uint h = tgid.x;
+    uint m = tgid.y;
+    uint tpg = tpg_v.x;
+    if (m >= p.M || h >= p.n_heads_tot) return;
+
+    threadgroup uint s_meta[4]; /* [0]=sidx, [1]=grow, [2]=zero_mask */
+    if (tid == 0u) {
+        PleTokHashOut ho = ple_compute_token_hashes(
+            m, tokens, tree_parent, slot_ids, slot_hist4, keep_mask, vocab_lut, mults, p);
+        uint2 sg_pair = uint2(0xFFFFFFFFu, 0u);
+        if (ho.zero_mask == 0u) {
+            sg_pair = ple_route_head_to_shard(
+                h, ho.z2, ho.z3, ho.z4, ho.direct_row, sizes, offsets, shard_rows, p);
+        }
+        s_meta[0] = sg_pair.x;
+        s_meta[1] = sg_pair.y;
+        s_meta[2] = ho.zero_mask;
+        s_meta[3] = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sidx = s_meta[0];
+    uint grow = s_meta[1];
+    uint zero_mask = s_meta[2];
+    ulong out_base = ulong(m) * ulong(p.ple_dim) + ulong(h) * ulong(p.head_dim);
+
+    if (zero_mask != 0u || sidx >= p.n_shards) {
+        for (uint d = tid; d < p.head_dim; d += tpg) {
+            out_emb[out_base + ulong(d)] = 0.0f;
+        }
+        return;
+    }
+
+    device const PleEngramShardDesc &sd = shards[sidx];
+    ulong grow_u64 = ulong(grow);
+    for (uint d = tid; d < p.head_dim; d += tpg) {
+        out_emb[out_base + ulong(d)] = ple_dequant_elem(
+            sd, grow_u64, d, p.head_dim, p.has_weight_scale, p.weight_scale);
+    }
+}
+
+/* ============================================================================
+ * Kernel 2: Token-Coalesced Multi-Head GPU-Direct VRAM Engram Hash+Gather+Dequant
+ *   Grid = [M, 1, 1], Threads = [256, 1, 1] (supports up to 32 heads per token!)
+ *   Computes token history & z2/z3/z4 ONCE per token + all head modulos in 1 warp!
+ *   TG SRAM = 304 B (0 BC), Private Alloca = 0 B, Occupancy = GOLD (Apple7-10)
+ * ============================================================================ */
+kernel void be_m_engram_vram_gather_m(
+    device const int *tokens [[buffer(0)]],
+    device const int *tree_parent [[buffer(1)]],
+    device const uint *slot_ids [[buffer(2)]],
+    device const int *slot_hist4 [[buffer(3)]],
+    device const uint8_t *keep_mask [[buffer(4)]],
+    device const int *vocab_lut [[buffer(5)]],
+    device const long *mults [[buffer(6)]],
+    device const long *sizes [[buffer(7)]],
+    device const long *offsets [[buffer(8)]],
+    device const ulong *shard_rows [[buffer(9)]],
+    device const PleEngramShardDesc *shards [[buffer(10)]],
+    device float *out_emb [[buffer(11)]],
+    constant PleEngramVramP &p [[buffer(12)]],
+    uint m [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]])
+{
+    if (m >= p.M) return;
+
+    threadgroup ulong s_z[4];      /* [0]=z2, [1]=z3, [2]=z4, [3]=direct_row */
+    threadgroup uint  s_flag[4];   /* [0]=zero_mask                          */
+    threadgroup uint  s_sidx[32];  /* 1 per head, up to 32 heads             */
+    threadgroup uint  s_grow[32];
+
+    if (tid == 0u) {
+        PleTokHashOut ho = ple_compute_token_hashes(
+            m, tokens, tree_parent, slot_ids, slot_hist4, keep_mask, vocab_lut, mults, p);
+        s_z[0] = ho.z2;
+        s_z[1] = ho.z3;
+        s_z[2] = ho.z4;
+        s_z[3] = ho.direct_row;
+        s_flag[0] = ho.zero_mask;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint zero_mask = s_flag[0];
+    uint n_h = min(p.n_heads_tot, 32u);
+    if (tid < n_h) {
+        if (zero_mask != 0u) {
+            s_sidx[tid] = 0xFFFFFFFFu;
+            s_grow[tid] = 0u;
+        } else {
+            uint2 sg_pair = ple_route_head_to_shard(
+                tid, s_z[0], s_z[1], s_z[2], s_z[3], sizes, offsets, shard_rows, p);
+            s_sidx[tid] = sg_pair.x;
+            s_grow[tid] = sg_pair.y;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    ulong tok_base = ulong(m) * ulong(p.ple_dim);
+    uint total_elems = n_h * p.head_dim;
+
+    for (uint idx = tid; idx < total_elems; idx += tpg) {
+        uint h = idx / p.head_dim;
+        uint d = idx - h * p.head_dim;
+        uint sidx = s_sidx[h];
+        float val = 0.0f;
+        if (zero_mask == 0u && sidx < p.n_shards) {
+            device const PleEngramShardDesc &sd = shards[sidx];
+            val = ple_dequant_elem(
+                sd, ulong(s_grow[h]), d, p.head_dim, p.has_weight_scale, p.weight_scale);
+        }
+        out_emb[tok_base + ulong(idx)] = val;
+    }
+}
+
+/* ============================================================================
+ * Kernel 3: GPU-Side SSD Staged Raw-Row Dequant + Scatter (Token-Coalesced)
+ *   Grid = [M, 1, 1], Threads = [256, 1, 1]
+ *   TG SRAM = 128 B (0 BC), Private Alloca = 0 B, Occupancy = GOLD (Apple7-10)
+ * ============================================================================ */
+struct PleEngramSsdStageP {
+    uint M;
+    uint n_heads_tot;
+    uint head_dim;
+    uint ple_dim;
+    uint n_unique;
+    uint is_affine;
+    uint bits;
+    uint gs;
+    uint wpr;
+    uint gpr;
+    uint w_dt;
+    uint s_dt;
+    uint b_dt;
+    uint has_weight_scale;
+    float weight_scale;
+    uint pad0;
+};
+
+kernel void be_m_ple_ssd_dequant_scatter(
+    device const uint8_t *raw_w [[buffer(0)]],
+    device const uint8_t *raw_s [[buffer(1)]],
+    device const uint8_t *raw_b [[buffer(2)]],
+    device const uint *compact_ids [[buffer(3)]],
+    device float *out_emb [[buffer(4)]],
+    constant PleEngramSsdStageP &p [[buffer(5)]],
+    uint m [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tpg [[threads_per_threadgroup]])
+{
+    if (m >= p.M) return;
+
+    threadgroup uint s_uid[32];
+    const uint n_h = p.n_heads_tot;
+    const bool use_tg = (n_h <= 32u);
+    const ulong slot_base = ulong(m) * ulong(n_h);
+
+    if (use_tg) {
+        if (tid < n_h) {
+            s_uid[tid] = compact_ids[slot_base + ulong(tid)];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const ulong tok_base = ulong(m) * ulong(p.ple_dim);
+    const uint total_elems = n_h * p.head_dim;
+    const uint mask = (p.bits >= 32u) ? 0xFFFFFFFFu : ((1u << p.bits) - 1u);
+
+    for (uint idx = tid; idx < total_elems; idx += tpg) {
+        uint h = idx / p.head_dim;
+        uint d = idx - h * p.head_dim;
+        uint uid = use_tg ? s_uid[h] : compact_ids[slot_base + ulong(h)];
+        if (uid == 0xFFFFFFFFu || uid >= p.n_unique) {
+            out_emb[tok_base + ulong(idx)] = 0.0f;
+            continue;
+        }
+        ulong uid64 = ulong(uid);
+        float val;
+        if (p.is_affine != 0u) {
+            device const uint *wp = ((device const uint *)raw_w) + uid64 * ulong(p.wpr);
+            uint bit = d * p.bits;
+            uint wi  = bit >> 5u;
+            uint sft = bit & 31u;
+            uint q   = wp[wi] >> sft;
+            if (sft + p.bits > 32u) {
+                q |= wp[wi + 1u] << (32u - sft);
+            }
+            uint g = d / p.gs;
+            float sc = ple_rd_elem(raw_s, p.s_dt, uid64 * ulong(p.gpr) + ulong(g));
+            float bi = ple_rd_elem(raw_b, p.b_dt, uid64 * ulong(p.gpr) + ulong(g));
+            val = fma(float(q & mask), sc, bi);
+        } else {
+            val = ple_rd_elem(raw_w, p.w_dt, uid64 * ulong(p.head_dim) + ulong(d));
+        }
+        out_emb[tok_base + ulong(idx)] = (p.has_weight_scale != 0u) ? (val * p.weight_scale) : val;
+    }
+}
+
+/* ============================================================================
+ * Kernel 4: Fused PLE/Engram Gate + Depthwise conv_k=4 State Update + Inject
+ *   exec_mode == 0: Grid = [hc_count, 1, 1], Threads = [256, 1, 1] (sequential M)
+ *   exec_mode == 1: Grid = [hc_count, B, 1], Threads = [256, 1, 1] (parallel ragged batch)
+ *   TG SRAM = 136 B (0 BC), Private Alloca = 0 B, Occupancy = GOLD (Apple7-10)
+ * ============================================================================ */
+struct PleEngramInjectP {
+    uint M;
+    uint H;
+    uint hc_count;
+    uint conv_k;
+    uint dilation;
+    uint exec_mode;
+    uint single_slot;
+    uint gate_mode;
+    uint unit_off;
+    float eps;
+    uint pad0;
+    uint pad1;
+};
+
+kernel void be_m_ple_engram_gate_conv_inject(
+    device float *hc [[buffer(0)]],
+    device const float *k_raw [[buffer(1)]],
+    device const float *v_base [[buffer(2)]],
+    device const float *nk_w [[buffer(3)]],
+    device const float *nq_w [[buffer(4)]],
+    device const float *nc_w [[buffer(5)]],
+    device const float *conv_w [[buffer(6)]],
+    device float *conv_st [[buffer(7)]],
+    device const uint *slot_ids [[buffer(8)]],
+    constant PleEngramInjectP &p [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    uint s = tgid.x;
+    uint b = tgid.y;
+    if (s >= p.hc_count) return;
+    if (p.exec_mode != 0u && b >= p.M) return;
+
+    threadgroup float sm0[8];
+    threadgroup float sm1[8];
+    threadgroup float sm2[8];
+    threadgroup float sm_dot[8];
+    threadgroup float sm_out[2];
+
+    uint hist_len = (p.conv_k > 1u) ? ((p.conv_k - 1u) * p.dilation) : 0u;
+    uint hd_tot = p.hc_count * p.H;
+    ulong woff = ulong(s) * ulong(p.H);
+    float uo = (p.unit_off != 0u) ? 1.0f : 0.0f;
+
+    uint m_begin = (p.exec_mode != 0u) ? b : 0u;
+    uint m_end   = (p.exec_mode != 0u) ? (b + 1u) : p.M;
+    uint slot    = (p.exec_mode != 0u) ? slot_ids[b] : p.single_slot;
+    ulong slot_ch_base = ulong(slot) * ulong(hd_tot);
+
+    for (uint m = m_begin; m < m_end; ++m) {
+        ulong hbase = (ulong(m) * ulong(p.hc_count) + ulong(s)) * ulong(p.H);
+        ulong vbase = ulong(m) * ulong(p.H);
+
+        float sk = 0.0f, sq = 0.0f, sv = 0.0f;
+        for (uint i = tid; i < p.H; i += 256u) {
+            float kv = k_raw[hbase + ulong(i)];
+            float qv = hc[hbase + ulong(i)];
+            float vv = v_base[vbase + ulong(i)];
+            sk = fma(kv, kv, sk);
+            sq = fma(qv, qv, sq);
+            sv = fma(vv, vv, sv);
+        }
+        sk = simd_sum(sk);
+        sq = simd_sum(sq);
+        sv = simd_sum(sv);
+        if (lane == 0u) {
+            sm0[sg] = sk;
+            sm1[sg] = sq;
+            sm2[sg] = sv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float tk = simd_sum((lane < 8u) ? sm0[lane] : 0.0f);
+            float tq = simd_sum((lane < 8u) ? sm1[lane] : 0.0f);
+            float tv = simd_sum((lane < 8u) ? sm2[lane] : 0.0f);
+            if (lane == 0u) {
+                sm0[0] = rsqrt(tk / float(p.H) + p.eps);
+                sm1[0] = rsqrt(tq / float(p.H) + p.eps);
+                sm2[0] = tv / float(p.H);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float inv_k = sm0[0];
+        float inv_q = sm1[0];
+        float mean_v2 = sm2[0];
+
+        float dot_acc = 0.0f;
+        for (uint i = tid; i < p.H; i += 256u) {
+            float kn = k_raw[hbase + ulong(i)] * inv_k * (nk_w[woff + ulong(i)] + uo);
+            float qn = hc[hbase + ulong(i)] * inv_q * (nq_w[woff + ulong(i)] + uo);
+            dot_acc = fma(kn, qn, dot_acc);
+        }
+        dot_acc = simd_sum(dot_acc);
+        if (lane == 0u) sm_dot[sg] = dot_acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float td = simd_sum((lane < 8u) ? sm_dot[lane] : 0.0f);
+            if (lane == 0u) {
+                float a = td * rsqrt(float(p.H));
+                float gate_in = a;
+                if (p.gate_mode == 0u) {
+                    float abs_a = fabs(a);
+                    float clamped_a = (abs_a < 1e-6f) ? 1e-6f : abs_a;
+                    gate_in = (a == 0.0f) ? 0.0f : ((a > 0.0f ? 1.0f : -1.0f) * sqrt(clamped_a));
+                }
+                float gamma = ple_sigmoid(gate_in);
+                sm_out[0] = gamma;
+                sm_out[1] = rsqrt(gamma * gamma * mean_v2 + p.eps);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float gamma = sm_out[0];
+        float inv_vc = sm_out[1];
+        for (uint i = tid; i < p.H; i += 256u) {
+            uint ch = s * p.H + i;
+            float vs = gamma * v_base[vbase + ulong(i)];
+            float uc = vs * inv_vc * (nc_w[woff + ulong(i)] + uo);
+            device const float *cw = conv_w + ulong(ch) * ulong(p.conv_k);
+            float cacc = uc * cw[p.conv_k - 1u];
+            if (hist_len > 0u) {
+                device float *cst = conv_st + (slot_ch_base + ulong(ch)) * ulong(hist_len);
+                for (uint k = 0u; k + 1u < p.conv_k; ++k) {
+                    uint tap = k * p.dilation;
+                    cacc = fma(cst[tap], cw[k], cacc);
+                }
+                for (uint hidx = 0u; hidx + 1u < hist_len; ++hidx) {
+                    cst[hidx] = cst[hidx + 1u];
+                }
+                cst[hist_len - 1u] = uc;
+            }
+            hc[hbase + ulong(i)] += vs + ple_silu(cacc);
+        }
+        if (m + 1u < m_end) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+)MSL";
+
+/* ============================================================================
+ * Zero-Copy 3-Slot Metal UMA Staging Ring (`BeMetalPleUmaRing`)
+ *   Binds 3 `MTLResourceStorageModeShared` buffers directly into `BeEngramStageRing`
+ *   so `BeFastEngramReader` & `BeEngramAsyncPrefetcher` land SSD bytes directly in
+ *   GPU-visible unified memory with automatic Metal `addCompletedHandler:` fences!
+ * ============================================================================ */
+
+class BeMetalPleUmaRing {
+public:
+    BeMetalPleUmaRing() = default;
+    ~BeMetalPleUmaRing() { destroy(); }
+
+    BeMetalPleUmaRing(const BeMetalPleUmaRing&) = delete;
+    BeMetalPleUmaRing& operator=(const BeMetalPleUmaRing&) = delete;
+
+    int init(id<MTLDevice> dev, size_t bytes_per_slot) {
+        destroy();
+        if (!dev || bytes_per_slot == 0u) return -EINVAL;
+        const size_t aligned = (bytes_per_slot + 4095u) & ~size_t(4095u);
+        uint8_t* ptrs[3] = {nullptr, nullptr, nullptr};
+        for (uint32_t i = 0u; i < BeEngramStageRing::kNumSlots; ++i) {
+            slot_bufs_[i] = [dev newBufferWithLength:aligned options:MTLResourceStorageModeShared];
+            if (!slot_bufs_[i]) {
+                destroy();
+                return -ENOMEM;
+            }
+            memset([slot_bufs_[i] contents], 0, aligned);
+            ptrs[i] = static_cast<uint8_t*>([slot_bufs_[i] contents]);
+        }
+        return ring_.init(aligned, ptrs);
+    }
+
+    void destroy() {
+        ring_.destroy();
+        for (uint32_t i = 0u; i < BeEngramStageRing::kNumSlots; ++i) {
+            slot_bufs_[i] = nil;
+        }
+    }
+
+    /*
+     * Bind a slot to an in-flight Metal command buffer so `BeEngramStageRing::is_idle()`
+     * blocks slot reuse until the GPU finishes reading it, then drops the caller's CPU ref.
+     */
+    uint64_t bind_gpu_fence(id<MTLCommandBuffer> cb, uint32_t slot_idx) {
+        const uint64_t fence_val = next_fence_.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+        ring_.attach_gpu_fence(slot_idx, fence_val);
+        BeEngramStageRing* rptr = &ring_;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull) {
+            rptr->release_slot(slot_idx, fence_val);
+        }];
+        /* Release CPU acquisition reference; GPU fence holds refcount until completion handler runs. */
+        ring_.release_slot(slot_idx, 0ULL);
+        return fence_val;
+    }
+
+    id<MTLBuffer> slot_buffer(uint32_t slot_idx) const {
+        return (slot_idx < BeEngramStageRing::kNumSlots) ? slot_bufs_[slot_idx] : nil;
+    }
+
+    BeEngramStageRing& ring() { return ring_; }
+    const BeEngramStageRing& ring() const { return ring_; }
+
+private:
+    id<MTLBuffer> slot_bufs_[BeEngramStageRing::kNumSlots] = {nil, nil, nil};
+    BeEngramStageRing ring_;
+    std::atomic<uint64_t> next_fence_{0ULL};
+};
+
+/* ============================================================================
+ * C++ / Obj-C++ Metal 4.0 + Metal 3.2 Dispatcher (`BeMetalPleEngram`)
+ * ============================================================================ */
+
+class BeMetalPleEngram {
+public:
+    id<MTLComputePipelineState> p_vram_hash_gather_m = nil;
+    id<MTLComputePipelineState> p_engram_vram_gather_m = nil;
+    id<MTLComputePipelineState> p_ssd_dequant_scatter = nil;
+    id<MTLComputePipelineState> p_gate_conv_inject = nil;
+    id<MTLBuffer> b_dummy = nil;
+    bool using_metal4 = false;
+    bool ready = false;
+
+    template <typename AotCacheT = void>
+    bool init_pipelines(id<MTLDevice> dev, AotCacheT* aot_cache = nullptr) {
+        if (!dev) return false;
+        b_dummy = [dev newBufferWithLength:64u options:MTLResourceStorageModeShared];
+        if (!b_dummy) return false;
+        memset([b_dummy contents], 0, 64u);
+
+        const bool want_m4 = !be_metal_emulate_no_nax() && [dev supportsFamily:MTLGPUFamilyApple10];
+        id<MTLLibrary> lib = nil;
+        NSError* aot_err = nil;
+        if constexpr (!std::is_same_v<AotCacheT, void>) {
+            if (aot_cache) {
+                lib = aot_cache->load_library("ple_engram", kMetalPleEngramMSL, want_m4, true, true, nullptr, &aot_err);
+                if (lib) using_metal4 = want_m4;
+            }
+        }
+        if (!lib) {
+            lib = compile_library(dev, want_m4);
+            if (!lib && want_m4) {
+                lib = compile_library(dev, false);
+                using_metal4 = false;
+            } else {
+                using_metal4 = want_m4 && (lib != nil);
+            }
+        }
+        if (!lib) return false;
+
+        auto mk = [&](const char* fn_name) -> id<MTLComputePipelineState> {
+            if constexpr (!std::is_same_v<AotCacheT, void>) {
+                if (aot_cache) {
+                    id<MTLComputePipelineState> cached = aot_cache->get_pso("ple_engram", lib, fn_name, using_metal4);
+                    if (cached) return cached;
+                }
+            }
+            id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:fn_name]];
+            if (!fn) return nil;
+            NSError* err = nil;
+            id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+            if (!pso && err) {
+                fprintf(stderr, "[BeMetalPleEngram] PSO build failed for %s: %s\n",
+                        fn_name, [[err localizedDescription] UTF8String]);
+            }
+            return pso;
+        };
+
+        p_vram_hash_gather_m   = mk("be_m_ple_vram_hash_gather_m");
+        p_engram_vram_gather_m = mk("be_m_engram_vram_gather_m");
+        p_ssd_dequant_scatter  = mk("be_m_ple_ssd_dequant_scatter");
+        p_gate_conv_inject     = mk("be_m_ple_engram_gate_conv_inject");
+
+        ready = (p_vram_hash_gather_m != nil &&
+                 p_engram_vram_gather_m != nil &&
+                 p_ssd_dequant_scatter != nil &&
+                 p_gate_conv_inject != nil);
+        return ready;
+    }
+
+    /*
+     * Encode 1-dispatch GPU-Direct VRAM Hash + Gather + Dequant (`M = 1..2048` + SpecDec Tree + Batch).
+     *   - `force_kernel`: 0 = auto (`be_m_engram_vram_gather_m` for `M >= 32 && n_heads <= 32`,
+     *     else `be_m_ple_vram_hash_gather_m`), 1 = force per-(m,h), 2 = force token-coalesced.
+     */
+    void enc_vram_hash_gather(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> b_tokens,
+        id<MTLBuffer> b_tree_parent,
+        id<MTLBuffer> b_slot_ids,
+        id<MTLBuffer> b_slot_hist4,
+        id<MTLBuffer> b_keep_mask,
+        id<MTLBuffer> b_vocab_lut,
+        id<MTLBuffer> b_mults,
+        id<MTLBuffer> b_sizes,
+        id<MTLBuffer> b_offsets,
+        id<MTLBuffer> b_shard_rows,
+        id<MTLBuffer> b_shard_table,
+        id<MTLBuffer> b_out_emb,
+        const BePleVramHashGatherParams& params,
+        const std::vector<__unsafe_unretained id<MTLResource>>* resident_shard_bufs = nullptr,
+        uint32_t force_kernel = 0u
+    ) const {
+        if (!ready || !enc || params.M == 0u || params.n_heads_tot == 0u) return;
+
+        if (resident_shard_bufs && !resident_shard_bufs->empty()) {
+            [enc useResources:resident_shard_bufs->data()
+                        count:resident_shard_bufs->size()
+                        usage:MTLResourceUsageRead];
+        }
+
+        const bool use_coalesced =
+            (force_kernel == 2u) ||
+            (force_kernel == 0u && params.M >= 32u && params.n_heads_tot <= 32u && params.family_mode != BE_PLE_FAMILY_GEMMA4_PLE);
+
+        [enc setComputePipelineState:(use_coalesced ? p_engram_vram_gather_m : p_vram_hash_gather_m)];
+        [enc setBuffer:(b_tokens      ? b_tokens      : b_dummy) offset:0 atIndex:0];
+        [enc setBuffer:(b_tree_parent ? b_tree_parent : b_dummy) offset:0 atIndex:1];
+        [enc setBuffer:(b_slot_ids    ? b_slot_ids    : b_dummy) offset:0 atIndex:2];
+        [enc setBuffer:(b_slot_hist4  ? b_slot_hist4  : b_dummy) offset:0 atIndex:3];
+        [enc setBuffer:(b_keep_mask   ? b_keep_mask   : b_dummy) offset:0 atIndex:4];
+        [enc setBuffer:(b_vocab_lut   ? b_vocab_lut   : b_dummy) offset:0 atIndex:5];
+        [enc setBuffer:(b_mults       ? b_mults       : b_dummy) offset:0 atIndex:6];
+        [enc setBuffer:(b_sizes       ? b_sizes       : b_dummy) offset:0 atIndex:7];
+        [enc setBuffer:(b_offsets     ? b_offsets     : b_dummy) offset:0 atIndex:8];
+        [enc setBuffer:(b_shard_rows  ? b_shard_rows  : b_dummy) offset:0 atIndex:9];
+        [enc setBuffer:(b_shard_table ? b_shard_table : b_dummy) offset:0 atIndex:10];
+        [enc setBuffer:b_out_emb offset:0 atIndex:11];
+        [enc setBytes:&params length:sizeof(params) atIndex:12];
+
+        if (use_coalesced) {
+            [enc dispatchThreadgroups:MTLSizeMake(params.M, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        } else {
+            const NSUInteger tpg = (params.head_dim <= 64u) ? 64u : ((params.head_dim <= 128u) ? 128u : 256u);
+            [enc dispatchThreadgroups:MTLSizeMake(params.n_heads_tot, params.M, 1u)
+                threadsPerThreadgroup:MTLSizeMake(tpg, 1u, 1u)];
+        }
+    }
+
+    /*
+     * Encode GPU-side SSD staged raw-row dequant + scatter from UMA staging buffer(s) straight
+     * into `b_out_emb` (`[M, ple_dim]` FP32).
+     */
+    void enc_ssd_dequant_scatter(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> b_raw_w,
+        NSUInteger off_w,
+        id<MTLBuffer> b_raw_s,
+        NSUInteger off_s,
+        id<MTLBuffer> b_raw_b,
+        NSUInteger off_b,
+        id<MTLBuffer> b_compact_ids,
+        NSUInteger off_ids,
+        id<MTLBuffer> b_out_emb,
+        const BePleSsdStageParams& params
+    ) const {
+        if (!ready || !enc || params.M == 0u || params.n_heads_tot == 0u) return;
+
+        [enc setComputePipelineState:p_ssd_dequant_scatter];
+        [enc setBuffer:(b_raw_w       ? b_raw_w       : b_dummy) offset:(b_raw_w ? off_w : 0u) atIndex:0];
+        [enc setBuffer:(b_raw_s       ? b_raw_s       : b_dummy) offset:(b_raw_s ? off_s : 0u) atIndex:1];
+        [enc setBuffer:(b_raw_b       ? b_raw_b       : b_dummy) offset:(b_raw_b ? off_b : 0u) atIndex:2];
+        [enc setBuffer:(b_compact_ids ? b_compact_ids : b_dummy) offset:(b_compact_ids ? off_ids : 0u) atIndex:3];
+        [enc setBuffer:b_out_emb offset:0 atIndex:4];
+        [enc setBytes:&params length:sizeof(params) atIndex:5];
+
+        [enc dispatchThreadgroups:MTLSizeMake(params.M, 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+    }
+
+    /* Convenience overload dispatching directly from an active `BeMetalPleUmaRing` slot! */
+    void enc_ssd_dequant_scatter_from_ring(
+        id<MTLComputeCommandEncoder> enc,
+        const BeMetalPleUmaRing& uma_ring,
+        uint32_t slot_idx,
+        id<MTLBuffer> b_out_emb,
+        const BePleSsdStageParams& params
+    ) const {
+        id<MTLBuffer> sbuf = uma_ring.slot_buffer(slot_idx);
+        const BeEngramStageRing::Slot& s = uma_ring.ring().slot(slot_idx);
+        BePleSsdStageParams p = params;
+        if (p.n_unique == 0u) p.n_unique = s.unique_rows;
+        enc_ssd_dequant_scatter(
+            enc,
+            sbuf, s.comp_offset[0],
+            p.is_affine ? sbuf : nil, p.is_affine ? s.comp_offset[1] : 0u,
+            p.is_affine ? sbuf : nil, p.is_affine ? s.comp_offset[2] : 0u,
+            sbuf, s.comp_offset[3],
+            b_out_emb, p);
+    }
+
+    /*
+     * Encode Fused PLE/Engram Key/Value RMSNorm Gating + Depthwise `conv_k=4` State Update + Inject.
+     */
+    void enc_gate_conv_inject(
+        id<MTLComputeCommandEncoder> enc,
+        id<MTLBuffer> b_hc,
+        id<MTLBuffer> b_k_raw,
+        id<MTLBuffer> b_v_base,
+        id<MTLBuffer> b_nk_w,
+        id<MTLBuffer> b_nq_w,
+        id<MTLBuffer> b_nc_w,
+        id<MTLBuffer> b_conv_w,
+        id<MTLBuffer> b_conv_st,
+        id<MTLBuffer> b_slot_ids,
+        const BePleGateConvInjectParams& params
+    ) const {
+        if (!ready || !enc || params.M == 0u || params.hc_count == 0u || params.H == 0u) return;
+
+        [enc setComputePipelineState:p_gate_conv_inject];
+        [enc setBuffer:b_hc      offset:0 atIndex:0];
+        [enc setBuffer:b_k_raw   offset:0 atIndex:1];
+        [enc setBuffer:b_v_base  offset:0 atIndex:2];
+        [enc setBuffer:b_nk_w    offset:0 atIndex:3];
+        [enc setBuffer:b_nq_w    offset:0 atIndex:4];
+        [enc setBuffer:b_nc_w    offset:0 atIndex:5];
+        [enc setBuffer:b_conv_w  offset:0 atIndex:6];
+        [enc setBuffer:b_conv_st offset:0 atIndex:7];
+        [enc setBuffer:(b_slot_ids ? b_slot_ids : b_dummy) offset:0 atIndex:8];
+        [enc setBytes:&params length:sizeof(params) atIndex:9];
+
+        const NSUInteger grid_y = (params.exec_mode != 0u) ? params.M : 1u;
+        [enc dispatchThreadgroups:MTLSizeMake(params.hc_count, grid_y, 1u)
+            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+    }
+
+private:
+    static id<MTLLibrary> compile_library(id<MTLDevice> dev, bool use_metal4) {
+        MTLCompileOptions* opts = [MTLCompileOptions new];
+#if defined(__MAC_26_0) || defined(MTL_LANGUAGE_VERSION_4_0)
+        if (use_metal4) {
+            opts.languageVersion = MTLLanguageVersion4_0;
+        } else {
+            opts.languageVersion = MTLLanguageVersion3_2;
+        }
+#else
+        (void)use_metal4;
+        opts.languageVersion = MTLLanguageVersion3_2;
+#endif
+        NSError* err = nil;
+        NSString* src = [NSString stringWithUTF8String:kMetalPleEngramMSL];
+        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
+        if (!lib && err) {
+            fprintf(stderr, "[BeMetalPleEngram] MSL compile failed (m4=%d): %s\n",
+                    use_metal4 ? 1 : 0, [[err localizedDescription] UTF8String]);
+        }
+        return lib;
+    }
+};
