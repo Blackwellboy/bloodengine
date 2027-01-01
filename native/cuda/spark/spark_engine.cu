@@ -13716,7 +13716,9 @@ extern "C" int32_t be_engine_generate(
             }
         }
     } else {
-        const bool use_graph = (e->opts.use_cuda_graph != 0) && e->can_graph_decode && !e->prof_enabled;
+        // Qwen4's forward_rows has graphs of its own, and keeps the save position and the drafter's place right.
+        const bool use_graph = (e->opts.use_cuda_graph != 0) && e->can_graph_decode && !e->prof_enabled &&
+                               e->frontier_kind != 1u;
         if (use_graph) {
             int32_t p0 = static_cast<int32_t>(pos);
             if (!put_position(e, &p0)) return BE_ERR_DISPATCH_FAILED;
@@ -14989,7 +14991,9 @@ extern "C" int32_t be_engine_decode_step_greedy(
     }
 
     /* 3. CUDA-Graphed M=1 Greedy AR Decode (4 B D2H GPU argmax, zero logits transfer) */
+    // Not for Qwen4, see be_engine_generate: this graph would leave its save position behind.
     const bool use_m1_graph = (e->opts.use_cuda_graph != 0u) && e->can_graph_decode && !e->prof_enabled &&
+                              e->frontier_kind != 1u &&
                               (e->info.num_experts == 0u || e->opts.tp_world_size <= 1u);
     e->h_pos_pin[0] = static_cast<int32_t>(pos);
     e->h_tok_pin[0] = cur_token;

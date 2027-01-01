@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 
@@ -67,6 +68,8 @@ struct Qwen4Runtime {
         ple.d_conv_st=&tail;
         zero_replay_supported=true;
         mtp.loaded=!getenv("PLAIN");
+        e->info.num_experts=2;
+        e->can_graph_decode=true;  // as the real load sets it when everything is in GPU memory
         return true;
     }
     void reset_state(...) {
@@ -92,8 +95,16 @@ struct Qwen4Runtime {
         mtp.layers[0].idx_pooled_done=pos/idx_block_size;
         return true;
     }
+    // The engine's own one-word graph: it moves the state on the GPU and knows nothing of the places kept here.
+    bool launch_graph(be_engine* e) {
+        const unsigned place=last_h4_pos;
+        const bool ok=forward_rows(e,e->d_tok_in,nullptr,1,(*e->d_pos_dev)++,nullptr,true);
+        last_h4_pos=place;
+        return ok;
+    }
     bool forward_rows(be_engine* e, const int* ids, const int*, unsigned n,
-                      unsigned pos, const int*, bool logits) {
+                      unsigned pos, const int* d_pos, bool logits) {
+        if (d_pos) return true;  // only recorded
         auto& done=layers[1].idx_pooled_done;
         for (unsigned i=0; i<n; ++i) {
             unsigned p=pos+i;
@@ -147,6 +158,23 @@ def instrument(source):
         other = source.index("} else if (e->frontier_kind == 2u", guard)
         end = source.rindex("}", other, source.index("#else", other))
         source = source[:guard] + "#if 1" + source[source.index("\n", guard):other] + source[end:]
+    return source
+
+
+# The engine's own one-word graph, recorded and launched as on the GPU.
+GRAPH = {
+    "cudaStreamBeginCapture": "cudaSuccess",
+    "cudaStreamEndCapture": "cudaSuccess",
+    "cudaGraphInstantiate": "cudaSuccess",
+    "cudaGraphLaunch": "(e->qwen4_rt->launch_graph(e)?cudaSuccess:cudaErrorUnknown)",
+}
+
+
+def forward():
+    source = forward_source()
+    for name, value in GRAPH.items():
+        source, n = re.subn(rf"#define {name}\(.*", f"#define {name}(...) {value}", source)
+        assert n == 1, name
     return source
 
 
@@ -244,9 +272,9 @@ CHECK = r"""
 
 with TemporaryDirectory() as directory:
     tmp = Path(directory)
-    build_loader(tmp, CHECK, extra=forward_source(), instrument=instrument, setup="""
+    build_loader(tmp, CHECK, extra=forward(), instrument=instrument, setup="""
     opts.max_seq_len = 2112;
-    opts.use_cuda_graph = 0;
+    opts.use_cuda_graph = 1;
     opts.ssd_cache_dir = getenv("POOL");
     """)
     cfg, weights = dense(2)
