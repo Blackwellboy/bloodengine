@@ -57,6 +57,11 @@ static inline void launch_gguf_dp4a_q6_k(...) {}
 static inline void launch_gguf_dp4a_q4_0(...) {}
 static inline void launch_gguf_dp4a_q8_0(...) {}
 static inline void launch_gguf_dp4a_iq4_nl(...) {}
+static inline void launch_gguf_dp4a_q2_k(...) {}
+static inline void launch_gguf_dp4a_q3_k(...) {}
+static inline void launch_gguf_dp4a_q4_1(...) {}
+static inline void launch_gguf_dp4a_q5_0(...) {}
+static inline void launch_gguf_dp4a_q5_1(...) {}
 static inline void launch_gguf_dp4a_fused_gu_swiglu_q4_k(...) {}
 static inline void launch_gguf_dp4a_fused_gu_swiglu_q6_k(...) {}
 }
