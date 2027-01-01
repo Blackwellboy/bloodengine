@@ -2453,6 +2453,20 @@ struct Ling33Runtime;
 struct Ds41Runtime;
 struct Glm54Runtime;
 struct Kimi31Runtime;
+#if defined(__CUDACC__)
+struct Mistral5Runtime;
+#else
+struct Mistral5Runtime {
+    bool loaded = false;
+    template <class... A> bool load(A&&...) { return false; }
+    template <class... A> bool forward_rows(A&&...) { return false; }
+    template <class... A> void reset_state(A&&...) {}
+    void free_gpu() {}
+    bool has_native_spec() const { return false; }
+    template <class... A> bool prepare_spec_rollback(A&&...) { return true; }
+    template <class... A> bool generate_mtp_spec(A&&...) { return false; }
+};
+#endif
 
 /* ============================================================================
  * Dedicated Background Async Terminal-Wait SSD Prefix Flusher + Bounded
@@ -3154,14 +3168,15 @@ struct be_engine {
     /* Native 5-Layer DFlash2 Block-Diffusion Speculative Drafter */
     bloodengine::spark::dflash2::SparkDFlash2Drafter df2;
 
-    /* Frontier 6-Family Modular Runtimes (1=Qwen4-35B, 2=Hy4.1-Flash, 3=Ling-3.3-Flash, 4=DeepSeek-V4.1-1214, 5=GLM-5.4, 6=Kimi-K3.1) */
-    uint32_t       frontier_kind = 0u;
-    Qwen4Runtime*  qwen4_rt      = nullptr;
-    Hy41Runtime*   hy41_rt       = nullptr;
-    Ling33Runtime* ling33_rt     = nullptr;
-    Ds41Runtime*   ds41_rt       = nullptr;
-    Glm54Runtime*  glm54_rt      = nullptr;
-    Kimi31Runtime* kimi31_rt     = nullptr;
+    /* Frontier Modular Runtimes (1=Qwen4-35B, 2=Hy4.1-Flash, 3=Ling-3.3-Flash, 4=DeepSeek-V4.1-1214, 5=GLM-5.4, 6=Kimi-K3.1, 7=Mistral-5) */
+    uint32_t         frontier_kind = 0u;
+    Qwen4Runtime*    qwen4_rt      = nullptr;
+    Hy41Runtime*     hy41_rt       = nullptr;
+    Ling33Runtime*   ling33_rt     = nullptr;
+    Ds41Runtime*     ds41_rt       = nullptr;
+    Glm54Runtime*    glm54_rt      = nullptr;
+    Kimi31Runtime*   kimi31_rt     = nullptr;
+    Mistral5Runtime* mistral5_rt   = nullptr;
 
     /* 0-ULP 8-Band Cauchy-Schwarz Certified Shortlist LM Head (TP=1 & TP=2/3/4 Block-16!) */
     bloodengine::spark::fast::SparkCertifiedLmHead cert_head;
@@ -4725,6 +4740,7 @@ static inline bool launch_gguf_dp4a_linear(
 #include "spark_frontier_ds41.cuh"
 #include "spark_frontier_glm54.cuh"
 #include "spark_frontier_kimi31.cuh"
+#include "spark_frontier_mistral5.cuh"
 
 #if defined(__CUDACC__)
 /* Zero-Spill Single-Exit PDL Strata Slot-Indirect MoE & TP Block-16 Logits Unshuffle Kernels */
@@ -5110,6 +5126,8 @@ static bool forward_causal_internal(
             ok_f = e->glm54_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         } else if (e->frontier_kind == 6u && e->kimi31_rt) {
             ok_f = e->kimi31_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
+        } else if (e->frontier_kind == 7u && e->mistral5_rt) {
+            ok_f = e->mistral5_rt->forward_rows(e, d_ids, h_ids, M, start_pos, d_start_pos, compute_logits);
         }
         if (ok_f && !d_start_pos && slot < be_engine::kMaxSparkBatchSlots) {
             e->slot_recurrent_pos[slot] = start_pos + M;
@@ -7540,13 +7558,20 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
                 config_hash |= arch == "gemma2" && rope_scale != 1.0f ? 12u : 4u; // Do not reuse KV computed with the old norms, scores or rotations.
         } /* end non-frontier GGUF */
     } else {
-        /* Safetensors directory */
-        const std::string cfg_path = mpath + "/config.json";
+        /* Safetensors directory (config.json or Mistral Megatron params.json) */
+        std::string cfg_path = mpath + "/config.json";
         std::string cfg_txt;
         JVal root_cfg;
+        bool is_params_json = false;
         if (!read_file_text(cfg_path, cfg_txt)) {
-            fprintf(stderr, "Spark: cannot read %s\n", cfg_path.c_str());
-            return BE_ERR_IO_FAILED;
+            const std::string params_path = mpath + "/params.json";
+            if (read_file_text(params_path, cfg_txt)) {
+                cfg_path = params_path;
+                is_params_json = true;
+            } else {
+                fprintf(stderr, "Spark: cannot read %s\n", cfg_path.c_str());
+                return BE_ERR_IO_FAILED;
+            }
         }
         if (!parse_json(cfg_txt, root_cfg) || root_cfg.kind != JVal::JObj) {
             fprintf(stderr, "Spark: %s is not a valid JSON object\n", cfg_path.c_str());
@@ -7560,8 +7585,17 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             fprintf(stderr, "Spark: invalid %s (%lld) in %s\n", field, static_cast<long long>(val), cfg_path.c_str());
             return BE_ERR_INVALID_ARG;
         };
-        std::string mt = cfg->get_str("model_type", root_cfg.get_str("model_type", "llama"));
+        std::string mt = cfg->get_str("model_type", root_cfg.get_str("model_type", is_params_json ? "mistral5" : "llama"));
         snprintf(e->info.arch_name, sizeof(e->info.arch_name), "%s", mt.c_str());
+        const bool is_mistral5_cfg =
+            (mt == "nemochonk" || mt == "mistral5" || mt == "mistral_5" ||
+             root_cfg.get_str("model_type", "") == "nemochonk" ||
+             root_cfg.get_str("model_type", "") == "mistral5" ||
+             (cfg->has("hybrid_layer_pattern") &&
+              (cfg->has("wide_residual") || cfg->has("residual") || cfg->has("dsa") ||
+               cfg->has("expert_latent_dim") ||
+               (cfg->has("moe") && cfg->get("moe") && cfg->get("moe")->has("expert_latent_dim")) ||
+               is_params_json)));
 
         if (mt == "qwen4_moe" || mt == "qwen4_moe_text") {
             e->frontier_kind = 1u;
@@ -7593,6 +7627,11 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
             e->can_graph_decode = false;
             e->kimi31_rt = new Kimi31Runtime();
             if (!e->kimi31_rt->load(e, ts, cfg, root_cfg, mpath, false, tot_bytes, kv_tot)) return BE_ERR_IO_FAILED;
+        } else if (is_mistral5_cfg) {
+            e->frontier_kind = 7u;
+            e->can_graph_decode = false;
+            e->mistral5_rt = new Mistral5Runtime();
+            if (!e->mistral5_rt->load(e, ts, cfg, root_cfg, mpath, is_params_json, tot_bytes, kv_tot)) return BE_ERR_IO_FAILED;
         } else if (mt == "bert") {
             e->is_bert = true;
             ts.find_left_out_files("");
@@ -9468,7 +9507,8 @@ extern "C" void be_engine_free(be_engine_t *e) {
     if (e->ling33_rt) { e->ling33_rt->free_gpu(); delete e->ling33_rt; e->ling33_rt = nullptr; }
     if (e->ds41_rt)   { e->ds41_rt->free_gpu();   delete e->ds41_rt;   e->ds41_rt   = nullptr; }
     if (e->glm54_rt)  { e->glm54_rt->free_gpu();  delete e->glm54_rt;  e->glm54_rt  = nullptr; }
-    if (e->kimi31_rt) { e->kimi31_rt->free_gpu(); delete e->kimi31_rt; e->kimi31_rt = nullptr; }
+    if (e->kimi31_rt)   { e->kimi31_rt->free_gpu();   delete e->kimi31_rt;   e->kimi31_rt   = nullptr; }
+    if (e->mistral5_rt) { e->mistral5_rt->free_gpu(); delete e->mistral5_rt; e->mistral5_rt = nullptr; }
     if (e->roce) be_roce_close(e->roce);
     e->prof_destroy();
     cudaStreamDestroy(e->stream);
@@ -9500,7 +9540,8 @@ extern "C" int32_t be_engine_reset_state(be_engine_t *e) {
     if (e->ling33_rt) e->ling33_rt->reset_state(e);
     if (e->ds41_rt)   e->ds41_rt->reset_state(e);
     if (e->glm54_rt)  e->glm54_rt->reset_state(e);
-    if (e->kimi31_rt) e->kimi31_rt->reset_state(e);
+    if (e->kimi31_rt)   e->kimi31_rt->reset_state(e);
+    if (e->mistral5_rt) e->mistral5_rt->reset_state(e);
     std::memset(e->slot_recurrent_pos, 0, sizeof(e->slot_recurrent_pos));
     e->df2_restored_pos = 0u;
     e->step_rec_snap_failed = false;
@@ -10051,6 +10092,33 @@ static size_t spark_state_tail_bytes(const be_engine* e, uint32_t seq_len) {
                 if (L.d_idx_k_fp8_sc) total += static_cast<size_t>(seq_len) * sizeof(float);
             }
         }
+    } else if (e->frontier_kind == 7u && e->mistral5_rt && e->mistral5_rt->loaded) {
+        const auto* rt = e->mistral5_rt;
+        const uint32_t n_grp = (rt->head_dim + 31u) >> 5u;
+        for (const auto& nd : rt->nodes) {
+            if (nd.kind == bloodengine::spark::mistral5_rt::M5_NODE_LINEAR_ATTN) {
+                const uint32_t km1 = (nd.lin_conv_k > 1u) ? (nd.lin_conv_k - 1u) : 1u;
+                const size_t q_cb = static_cast<size_t>(nd.lin_hk_loc) * nd.lin_dk * km1 * sizeof(float);
+                const size_t v_cb = static_cast<size_t>(nd.lin_hv_loc) * nd.lin_dv * km1 * sizeof(float);
+                const size_t sb   = static_cast<size_t>(nd.lin_hv_loc) * nd.lin_dk * nd.lin_dv * sizeof(float);
+                if (nd.d_q_conv_st) total += q_cb;
+                if (nd.d_k_conv_st) total += q_cb;
+                if (nd.d_v_conv_st) total += v_cb;
+                if (nd.d_ssm_st)    total += sb;
+            } else if (nd.kind == bloodengine::spark::mistral5_rt::M5_NODE_SPARSE_ATTN) {
+                if (rt->use_bf16_kv) {
+                    if (nd.d_k_bf16) total += static_cast<size_t>(seq_len) * rt->n_kv_heads * rt->head_dim * sizeof(__nv_bfloat16);
+                    if (nd.d_v_bf16) total += static_cast<size_t>(seq_len) * rt->n_kv_heads * rt->head_dim * sizeof(__nv_bfloat16);
+                } else {
+                    if (nd.d_k_fp8) total += static_cast<size_t>(seq_len) * rt->n_kv_heads * rt->head_dim;
+                    if (nd.d_k_sc)  total += static_cast<size_t>(seq_len) * rt->n_kv_heads * n_grp * sizeof(float);
+                    if (nd.d_v_fp8) total += static_cast<size_t>(seq_len) * rt->n_kv_heads * rt->head_dim;
+                    if (nd.d_v_sc)  total += static_cast<size_t>(seq_len) * rt->n_kv_heads * n_grp * sizeof(float);
+                }
+                if (nd.d_idx_k_fp8) total += static_cast<size_t>(seq_len) * rt->dsa_head_dim;
+                if (nd.d_idx_k_sc)  total += static_cast<size_t>(seq_len) * sizeof(float);
+            }
+        }
     }
     return total;
 #else
@@ -10279,6 +10347,37 @@ static bool spark_copy_state_tail(
                 }
             }
             if (restore) { rt->df2_kv_len = 0u; rt->df2_last_tap_M = 0u; }
+        } else if (e->frontier_kind == 7u && e->mistral5_rt && e->mistral5_rt->loaded) {
+            auto* rt = e->mistral5_rt;
+            const uint32_t n_grp = (rt->head_dim + 31u) >> 5u;
+            for (auto& nd : rt->nodes) {
+                if (nd.kind == bloodengine::spark::mistral5_rt::M5_NODE_LINEAR_ATTN) {
+                    const uint32_t km1 = (nd.lin_conv_k > 1u) ? (nd.lin_conv_k - 1u) : 1u;
+                    const size_t q_cb = static_cast<size_t>(nd.lin_hk_loc) * nd.lin_dk * km1 * sizeof(float);
+                    const size_t v_cb = static_cast<size_t>(nd.lin_hv_loc) * nd.lin_dv * km1 * sizeof(float);
+                    const size_t sb   = static_cast<size_t>(nd.lin_hv_loc) * nd.lin_dk * nd.lin_dv * sizeof(float);
+                    if (nd.d_q_conv_st && !xfer_dev(nd.d_q_conv_st, q_cb, true, false)) return false;
+                    if (nd.d_k_conv_st && !xfer_dev(nd.d_k_conv_st, q_cb, true, false)) return false;
+                    if (nd.d_v_conv_st && !xfer_dev(nd.d_v_conv_st, v_cb, true, false)) return false;
+                    if (nd.d_ssm_st    && !xfer_dev(nd.d_ssm_st,    sb,   true, false)) return false;
+                } else if (nd.kind == bloodengine::spark::mistral5_rt::M5_NODE_SPARSE_ATTN) {
+                    if (rt->use_bf16_kv) {
+                        const size_t kb = static_cast<size_t>(seq_len) * rt->n_kv_heads * rt->head_dim * sizeof(__nv_bfloat16);
+                        if (nd.d_k_bf16 && !xfer_dev(nd.d_k_bf16, kb, false, true)) return false;
+                        if (nd.d_v_bf16 && !xfer_dev(nd.d_v_bf16, kb, false, true)) return false;
+                    } else {
+                        const size_t kb = static_cast<size_t>(seq_len) * rt->n_kv_heads * rt->head_dim;
+                        const size_t sb = static_cast<size_t>(seq_len) * rt->n_kv_heads * n_grp * sizeof(float);
+                        if (nd.d_k_fp8 && !xfer_dev(nd.d_k_fp8, kb, false, false)) return false;
+                        if (nd.d_k_sc  && !xfer_dev(nd.d_k_sc,  sb, true,  false)) return false;
+                        if (nd.d_v_fp8 && !xfer_dev(nd.d_v_fp8, kb, false, false)) return false;
+                        if (nd.d_v_sc  && !xfer_dev(nd.d_v_sc,  sb, true,  false)) return false;
+                    }
+                    if (nd.d_idx_k_fp8 && !xfer_dev(nd.d_idx_k_fp8, static_cast<size_t>(seq_len) * rt->dsa_head_dim, false, false)) return false;
+                    if (nd.d_idx_k_sc  && !xfer_dev(nd.d_idx_k_sc,  static_cast<size_t>(seq_len) * sizeof(float),    true,  false)) return false;
+                }
+            }
+            if (restore) { rt->has_last_h = false; }
         }
 #else
         return false;
@@ -10668,6 +10767,7 @@ static bool prepare_frontier_rollback(be_engine* e, bool* ok) {
     if (e->frontier_kind == 1u && e->qwen4_rt && e->qwen4_rt->has_native_spec())        *ok = e->qwen4_rt->prepare_spec_rollback(e);
     else if (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->has_native_spec()) *ok = e->ling33_rt->prepare_spec_rollback(e);
     else if (e->frontier_kind == 6u && e->kimi31_rt && e->kimi31_rt->has_native_spec()) *ok = e->kimi31_rt->prepare_spec_rollback(e);
+    else if (e->frontier_kind == 7u && e->mistral5_rt && e->mistral5_rt->has_native_spec()) *ok = e->mistral5_rt->prepare_spec_rollback(e);
     else return true;
     if (!*ok) fprintf(stderr, "Spark: warning: not enough memory for recurrent rollback snapshot; disabling speculation\n");
     if (e->roce && e->opts.tp_world_size > 1u) {
@@ -11919,8 +12019,9 @@ extern "C" int32_t be_engine_generate(
         (e->frontier_kind == 2u && e->hy41_rt   && e->hy41_rt->has_native_spec()) ||
         (e->frontier_kind == 3u && e->ling33_rt && e->ling33_rt->has_native_spec()) ||
         (e->frontier_kind == 4u && e->ds41_rt   && e->ds41_rt->has_native_spec()) ||
-        (e->frontier_kind == 5u && e->glm54_rt  && e->glm54_rt->has_native_spec()) ||
-        (e->frontier_kind == 6u && e->kimi31_rt && e->kimi31_rt->has_native_spec()))) {
+        (e->frontier_kind == 5u && e->glm54_rt    && e->glm54_rt->has_native_spec()) ||
+        (e->frontier_kind == 6u && e->kimi31_rt   && e->kimi31_rt->has_native_spec()) ||
+        (e->frontier_kind == 7u && e->mistral5_rt && e->mistral5_rt->has_native_spec()))) {
         if (e->frontier_kind == 1u && e->qwen4_rt) {
             /* Qwen4 Native 1-Step MTP Speculative Decoding (0-ULP Greedy AR Parity!) */
             while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
@@ -12198,6 +12299,27 @@ extern "C" int32_t be_engine_generate(
                     out_tokens[gen++] = next_tok;
                     history.push_back(next_tok);
                     ++pos;
+                }
+            }
+        } else if (e->frontier_kind == 7u && e->mistral5_rt) {
+            /* Mistral-5 Native depth=3 MoE-MTP Speculative Decoding (0-ULP Greedy AR Parity + Recurrent Rollback!) */
+            while (gen < max_new_tokens && pos + 1u < e->opts.max_seq_len) {
+                if (e->is_eos(next_tok, eos_token_id)) break;
+                int32_t emitted[4]{};
+                uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
+                const uint32_t max_em = std::min<uint32_t>(4u, max_new_tokens - gen);
+                if (!e->mistral5_rt->generate_mtp_spec(e, next_tok, pos, max_em, eos_token_id, emitted, n_emit, n_draft, n_acc)) {
+                    return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
+                }
+                ++dec_steps;
+                st.spec_draft_tokens += n_draft;
+                st.spec_accepted_tokens += n_acc;
+                for (uint32_t k = 0u; k < n_emit && gen < max_new_tokens; ++k) {
+                    out_tokens[gen++] = emitted[k];
+                    history.push_back(emitted[k]);
+                    next_tok = emitted[k];
+                    ++pos;
+                    if (e->is_eos(next_tok, eos_token_id)) break;
                 }
             }
         }
@@ -13546,6 +13668,23 @@ extern "C" int32_t be_engine_decode_step_greedy(
             out_tokens[0] = next_tok;
             *out_count = 1u;
             return BE_OK;
+        } else if (e->frontier_kind == 7u && e->mistral5_rt && e->mistral5_rt->has_native_spec() && spec_room && e->step_frontier_ok) {
+            int32_t emitted[4]{};
+            uint32_t n_emit = 0u, n_draft = 0u, n_acc = 0u;
+            const uint32_t max_em = std::min<uint32_t>(4u, std::min<uint32_t>(max_b, budget));
+            if (!e->mistral5_rt->generate_mtp_spec(e, cur_token, pos, max_em, -1, emitted, n_emit, n_draft, n_acc)) {
+                return e->roce_fault ? BE_ERR_COMM_FAILED : BE_ERR_DISPATCH_FAILED;
+            }
+            if (n_emit > 0u) {
+                for (uint32_t k = 0u; k < n_emit; ++k) {
+                    out_tokens[k] = emitted[k];
+                    e->step_history.push_back(emitted[k]);
+                }
+                *out_count = n_emit;
+                if (out_drafted) *out_drafted = n_draft;
+                if (out_accepted) *out_accepted = n_acc;
+                return BE_OK;
+            }
         }
     }
 
