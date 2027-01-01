@@ -7182,6 +7182,10 @@ static id<MTLBuffer> mtl_build_beff_bf16(
     return out;
 }
 
+/* Set when a matrix is in the files but can't be read rightly. Many callers ignore the result of load_mtl_matrix,
+ * so the load is stopped once all matrices are read. */
+static std::atomic<bool> g_mtl_refused{false};
+
 static bool load_mtl_matrix(
     id<MTLDevice> dev, const std::unordered_map<std::string, TensorInfo>& ts,
     const std::string& pref, uint32_t N, uint32_t K, MetalMatrix& out, uint64_t& tot,
@@ -7728,11 +7732,13 @@ static bool load_mtl_matrix(
         BeCtScales sc;
         const char* why = be_ct_scales(ts.at(pref + ".weight_scale").shape, file_rows, K, bits, dz_type, std::move(rz), do_type, ro, sc);
         if (!why && sc.rows > 1u && (uint64_t)sub_r0 + N > sc.rows) why = "the scales don't fit the weight";
+        out.gs = sc.kept_group(K);
+        if (!why && out.gs < 16u) why = "the rows aren't a multiple of 16 weights";
         if (why) {
             fprintf(stderr, "Metal: %s.weight_scale: %s\n", pref.c_str(), why);
+            g_mtl_refused = true;
             return false;
         }
-        out.gs = sc.kept_group(K);
         const uint32_t gpr = K / out.gs;
         const size_t cnt = (size_t)N * gpr;
         out.s = [dev newBufferWithLength:cnt * 2 options:MTLResourceStorageModeShared];
@@ -7758,7 +7764,11 @@ static bool load_mtl_matrix(
         out.kind = 4;
         out.wpr = (uint32_t)tw.shape.back();
         out.bits = (uint32_t)(((uint64_t)out.wpr * 32ULL) / (uint64_t)K);
-        if (out.bits < 2u || out.bits > 8u || (uint64_t)out.wpr * 32ULL != (uint64_t)K * out.bits) return false;
+        if (out.bits < 2u || out.bits > 8u || (uint64_t)out.wpr * 32ULL != (uint64_t)K * out.bits) {
+            fprintf(stderr, "Metal: %s.weight_packed: unexpected size\n", pref.c_str());
+            g_mtl_refused = true;
+            return false;
+        }
         size_t wb = (size_t)N * out.wpr * 4;
         out.w = [dev newBufferWithLength:wb options:MTLResourceStorageModeShared];
         if (!g_mtl_fds.read_at(tw.file, tw.off + (uint64_t)sub_r0 * out.wpr * 4, [out.w contents], wb)) return false;
@@ -7841,7 +7851,11 @@ static bool load_mtl_matrix(
 
     /* 3b. Compressed-Tensors int-quantized W8A8 / W8A16 (.weight I8 [N, K] + .weight_scale) */
     if (tw.dtype == "I8" && ts.count(pref + ".weight_scale")) {
-        if (K % 4u) return false;
+        if (K % 4u) {
+            fprintf(stderr, "Metal: %s.weight: unexpected size\n", pref.c_str());
+            g_mtl_refused = true;
+            return false;
+        }
         std::vector<int8_t> ri8((size_t)N * K);
         if (!g_mtl_fds.read_at(tw.file, tw.off + (uint64_t)sub_r0 * K, ri8.data(), ri8.size())) return false;
         out.kind = 4; out.bits = 8u; out.wpr = K / 4u;
@@ -11632,6 +11646,7 @@ static int be_metal_run_deepseek_v41(
 
     if (opts.metal_aot_on && aot_cache) (void)aot_cache->save_archives();
     double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - opts.t_load0).count();
+    if (g_mtl_refused) return 1; // load_mtl_matrix has said why.
     printf("METAL_LOADED device=%s arch=deepseek_v41 L=%u H=%u I=%u Q/KV=%u/1 HD=%u V=%u hc=4 nax=%d engram=%d dspark=%d wt=%.2fGB kv=%.1fMB load=%.1fms\n",
            [[dev name] UTF8String], L, D, I, QH, HD, V, ds41.has_m5_nax ? 1 : 0, engram_ready ? 1 : 0,
            dspark_h.loaded ? 1 : 0, (double)tot_bytes / (1024.0 * 1024.0 * 1024.0),
@@ -13694,6 +13709,7 @@ static int be_metal_run_nemochonk(
 
     if (opts.metal_aot_on && aot_cache) (void)aot_cache->save_archives();
     double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - opts.t_load0).count();
+    if (g_mtl_refused) return 1; // load_mtl_matrix has said why.
     printf("METAL_LOADED device=%s arch=%s blocks=%u H=%u Q/KV=%u/1 HD=%u V=%u E=%u topk=%u bg4=%d nax=%d mtp=%d proxy2=%d mtp_sidecar=%s wt=%.2fGB kv=%.1fMB load=%.1fms\n",
            [[dev name] UTF8String], is_gguf ? "gguf:nemochonk" : "nemochonk", n_blocks, D, QH, HD, V, E, top_k,
            nc.is_bg4_v3 ? 1 : 0, nc_eng.has_nax() ? 1 : 0, mtp.loaded ? 1 : 0, proxy2_head.ready ? 1 : 0,
@@ -13985,6 +14001,7 @@ static int be_metal_run_nemochonk(
 }
 
 static int be_metal_engine_entry(int argc, char** argv, BeV2ServiceBridge* v2_bridge) {
+    g_mtl_refused = false;
     @autoreleasepool {
         struct BeLatencyGuard {
             id<NSObject> tok = nil;
@@ -20098,6 +20115,7 @@ kernel void be_m5_nax_bf16_coop(
                 fprintf(stderr, "Unsupported or mixed expert weight formats in %s\n", bad_experts.c_str());
                 return 1;
             }
+            if (g_mtl_refused) return 1; // load_mtl_matrix has said why.
             {
                 uint64_t loaded_expert_bytes = 0ULL;
                 for (const auto& ly : layers) {

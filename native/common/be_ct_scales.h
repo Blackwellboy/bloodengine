@@ -1,6 +1,6 @@
 /* Compressed-Tensors integer weights: how .weight_scale and .weight_zero_point cover a matrix.
  *
- * There is one scale for the tensor ([1]), one per row ([N, 1]) or one per group ([N, K/group]).
+ * There is one scale for the tensor ([1]), one per row ([N, 1]) or one per group ([N, K/group], rounded up).
  * Stored codes are value + 2^(bits-1), and weight = (value - zero point) * scale. Zero points are
  * int8 in the shape of the scales, or packed down the rows the way the weights are packed along them. */
 #ifndef BE_CT_SCALES_H
@@ -19,10 +19,11 @@ struct BeCtScales {
     bool packed = false;
     std::vector<uint8_t> zero;   // Raw .weight_zero_point, empty if there is none.
 
-    /* The group size to keep for a part of `width` columns. The fast kernels stop at 128, so larger groups are
-     * split, and so are those that don't fit the part. */
-    uint32_t kept_group(uint32_t width) const {
-        return std::min(std::min(gs ? gs : 128u, 128u), width & (~width + 1u));
+    /* The group size to keep for `width` columns from column `first` on. The fast kernels stop at 128, so larger groups
+     * are split, and so are those that don't fit the part. */
+    uint32_t kept_group(uint32_t width, uint32_t first = 0) const {
+        const uint32_t both = width | first;
+        return std::min(std::min(gs ? gs : 128u, 128u), both & (~both + 1u));
     }
     uint64_t index(uint64_t row, uint64_t column) const {
         return (rows > 1u ? row : 0u) * cols + (gs ? column / gs : 0u);
@@ -61,10 +62,11 @@ inline const char* be_ct_scales(const std::vector<uint64_t>& shape, uint64_t fil
     if (!count || !K || !out.rows || count % out.rows || (out.rows > 1u && shape[0] != out.rows))
         return "the scales don't fit the weight";
     out.cols = count / out.rows;
-    if (out.cols > K || K % out.cols) return "the scales don't fit the weight";
     if (out.cols > 1u) {
-        out.gs = K / static_cast<uint32_t>(out.cols);
-        if (out.gs & (out.gs - 1u)) return "the group size isn't a power of two";
+        // The last group may be shorter, so only one power of two gives this many groups.
+        out.gs = 1u;
+        while (out.gs < K && (K - 1u) / out.gs + 1u > out.cols) out.gs *= 2u;
+        if ((K - 1u) / out.gs + 1u != out.cols) return "the number of scales fits no group size that is a power of two";
         // Activation ordering can spread a group over the row. -1 means it didn't.
         const size_t elem = (order_dtype == "I64") ? 8u : 4u;
         if (!order.empty() && order.size() != K * elem) return "unexpected group order";

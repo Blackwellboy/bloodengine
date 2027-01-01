@@ -29,6 +29,7 @@ PROGRAM = r"""
 #include <cstdlib>
 #include <map>
 struct TensorInfo { std::string file, dtype; std::vector<uint64_t> shape; uint64_t off = 0, len = 0; };
+static bool g_mtl_refused = false;
 struct Fds { bool read_at(const std::string& path, uint64_t off, void* dst, size_t len) {
     FILE* f = fopen(path.c_str(), "rb");
     bool ok = f && !fseek(f, long(off), SEEK_SET) && fread(dst, 1, len, f) == len;
@@ -57,7 +58,7 @@ int main(int argc, char** argv) {
     }
     Matrix m;
     uint64_t tot = 0;
-    if (!load(ts, "m", N - skip, K, skip, m, tot)) return 3;
+    if (!load(ts, "m", N - skip, K, skip, m, tot)) return g_mtl_refused ? 3 : 5;
     if (m.bits != bits || !m.gs || m.gs > 128 || K % m.gs) return 4;
     for (uint32_t r = 0; r < N - skip; ++r) for (uint32_t k = 0; k < K; ++k) {
         uint64_t pair = 0;
@@ -75,7 +76,7 @@ with TemporaryDirectory() as directory:
     (tmp / "ct.cpp").write_text(PROGRAM.replace("BODY", body))
     subprocess.run(["c++", "-std=c++17", "-Wall", "-I" + str(ROOT / "native/common"), tmp / "ct.cpp", "-o", tmp / "ct"], check=True)
 
-    def run(bits, group, zp, is_packed, order=None):
+    def run(bits, group, zp, is_packed, order=None, K=K):
         args = [bits, N, K, SKIP]
         for key, (dtype, shape, values) in tensors(N, K, bits, group, zp, is_packed, order).items():
             raw = struct.pack(f"<{len(values)}" + dict(F32="f", I32="i", I8="b")[dtype], *values)
@@ -83,23 +84,27 @@ with TemporaryDirectory() as directory:
             args += ["." + key, tmp / key, dtype, ",".join(map(str, [len(raw), *shape]))]
         return subprocess.run([tmp / "ct", *map(str, args)], capture_output=True, text=True)
 
-    bad = []
+    bad, cases = [], []
     for is_packed, widths in ((True, (4, 8, 2, 3, 6)), (False, (8,))):
         for bits in widths:
             for group in (-1, 0, 32, 64, 128, 256) if bits in (4, 8) else (0, 32):
-                for zp in (None, "i8", "i32") if is_packed else (None, "i8"):
-                    p = run(bits, group, zp, is_packed)
-                    got = [float(x) for x in p.stdout.split()]
-                    want = []
-                    for r in range(SKIP, N):
-                        sr = 0 if group < 0 else r
-                        for k in range(K):
-                            g = k // group if group > 0 else 0
-                            want.append((value(r, k, bits) - (zero(sr, g, bits) if zp else 0)) * scale(sr, g))
-                    # The bias is rounded to BF16, so allow 1/256 of it.
-                    far = [i for i, (a, b) in enumerate(zip(got, want)) if abs(a - b) > (1 << bits)]
-                    if p.returncode or len(got) != len(want) or far:
-                        bad.append((bits, group, zp, is_packed, p.returncode, len(far)))
+                cases += [(bits, group, zp, is_packed, K) for zp in ((None, "i8", "i32") if is_packed else (None, "i8"))]
+    # Rows that end in a short group.
+    cases += [(bits, group, zp, True, k) for k, group in ((240, 128), (176, 64), (4000, 128))
+              for bits in (4, 8) for zp in (None, "i8", "i32")]
+    for bits, group, zp, is_packed, k in cases:
+        p = run(bits, group, zp, is_packed, K=k)
+        got = [float(x) for x in p.stdout.split()]
+        want = []
+        for r in range(SKIP, N):
+            sr = 0 if group < 0 else r
+            for c in range(k):
+                g = c // group if group > 0 else 0
+                want.append((value(r, c, bits) - (zero(sr, g, bits) if zp else 0)) * scale(sr, g))
+        # The bias is rounded to BF16, so allow 1/256 of it.
+        far = [i for i, (a, b) in enumerate(zip(got, want)) if abs(a - b) > (1 << bits)]
+        if p.returncode or len(got) != len(want) or far:
+            bad.append((bits, group, zp, is_packed, k, p.returncode, len(far)))
     p = run(4, 32, None, True, [k % 16 for k in range(K)])
     if p.returncode != 3 or "reordered by activation" not in p.stderr:
         bad.append(("order", p.returncode, p.stderr))

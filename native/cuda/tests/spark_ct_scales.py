@@ -40,7 +40,7 @@ def pack(rows, bits):
 
 def tensors(n, k, bits, group, zp, packed, order=None):
     """group: 0 is one scale per row, -1 one for the tensor. zp: None, 'i8' or 'i32'."""
-    cols = k // group if group > 0 else 1
+    cols = -(-k // group) if group > 0 else 1
     rows = 1 if group < 0 else n
     q = [[value(r, c, bits) for c in range(k)] for r in range(n)]
     out = {"weight_scale": ("F32", [1] if group < 0 else [n, cols],
@@ -62,7 +62,9 @@ def tensors(n, k, bits, group, zp, packed, order=None):
     return out
 
 
-def model(tmp, *fmt, **more):
+def model(tmp, *fmt, inter=0, **more):
+    """inter: pack only down_proj, with rows of that many weights."""
+    INTER = inter or globals()["INTER"]
     cfg = dict(model_type="llama", vocab_size=137, hidden_size=H, intermediate_size=INTER, num_hidden_layers=1,
                num_attention_heads=4, head_dim=H // 4, num_key_value_heads=4, tie_word_embeddings=True)
     (tmp / "config.json").write_text(json.dumps(cfg))
@@ -84,9 +86,11 @@ def model(tmp, *fmt, **more):
     for name in "qkv":
         put(p + f"self_attn.{name}_proj.weight", [H, H])
     put(p + "mlp.up_proj.weight", [INTER, H])
-    put(p + "mlp.down_proj.weight", [H, INTER])
-    for name, n in (("mlp.gate_proj", INTER), ("self_attn.o_proj", H)):
-        for key, (dtype, shape, values) in tensors(n, H, *fmt, **more).items():
+    names = (("mlp.gate_proj", INTER, H), ("self_attn.o_proj", H, H), ("mlp.down_proj", H, INTER))
+    for name, n, k in names[:2] if inter else names[2:]:
+        put(p + name + ".weight", [n, k])
+    for name, n, k in names[2:] if inter else names[:2]:
+        for key, (dtype, shape, values) in tensors(n, k, *fmt, **more).items():
             put(p + name + "." + key, shape, dtype, values)
     text = json.dumps(header).encode()
     text += b" " * (-len(text) % 8)
@@ -118,7 +122,7 @@ static void check(const BeMatrix& w, uint32_t r0, uint32_t c0) {
 """
 
 INSPECT = r"""
-    for (uint32_t ws : {1u,2u,4u}) for (uint32_t rank=0; rank<ws; ++rank) {
+    for (uint32_t ws : {1u,2u,4u}) for (uint32_t rank=0; rank<ws && (ws == 1u || !getenv("SHORT")); ++rank) {
         opts.tp_world_size = ws;
         opts.tp_rank = rank;
         opts.max_seq_len = 137;
@@ -126,6 +130,11 @@ INSPECT = r"""
         int status = be_engine_load(&opts, &local, nullptr);
         assert(status == BE_OK && local);
         const auto& L = local->layers[0];
+        if (getenv("SHORT")) {
+            check(L.down_proj, 0, 0);
+            be_engine_free(local);
+            continue;
+        }
         check(L.gate_proj, rank*L.gate_proj.N, 0);
         check(L.o_proj, 0, rank*L.o_proj.K);
         be_engine_free(local);
@@ -141,6 +150,8 @@ def main():
         def run(*fmt, **more):
             model(tmp, *fmt, **more)
             env = dict(BITS=str(fmt[0]), GROUP=str(fmt[1]), ZP=str(int(fmt[2] is not None)))
+            if more.get("inter"):
+                env["SHORT"] = "1"
             return subprocess.run([tmp / "loader", tmp, "buffered"], env=env, capture_output=True, text=True)
 
         bad = []
@@ -151,11 +162,18 @@ def main():
                         p = run(bits, group, zp, packed)
                         if p.returncode:
                             bad.append((bits, group, zp, packed, p.returncode, p.stderr[-160:]))
+        # Rows that end in a short group.
+        for k, group in ((240, 128), (176, 64), (4000, 128)):
+            for bits in (4, 8):
+                for zp in (None, "i8", "i32"):
+                    p = run(bits, group, zp, True, inter=k)
+                    if p.returncode:
+                        bad.append((bits, group, zp, k, p.returncode, p.stderr[-160:]))
         # Groups of 32 with an order that changes nothing, one that wasn't used, and a real one.
         plain = [k // 32 for k in range(H)]
         for order, ok in ((plain, True), ([-1] * H, True), ([k % 16 for k in range(H)], False)):
-            p = run(4, 32, None, True, order=order)
-            if (p.returncode == 0) != ok or (not ok and "reordered by activation" not in p.stderr):
+            p = run(4, 32, None, True, order=order)  # 1: the load itself fails.
+            if p.returncode != (0 if ok else 1) or (not ok and "reordered by activation" not in p.stderr):
                 bad.append(("order", ok, p.returncode, p.stderr[-160:]))
         for line in bad:
             print(line)
