@@ -18,6 +18,7 @@
  * Licensed under the MIT License.
  */
 #include "spark_engine.h"
+#include "../../common/be_ct_scales.h"
 #include "bloodengine_abi.h"
 #include "be_ssd_cache.h"
 #include "be_engram.h"
@@ -2044,35 +2045,56 @@ static bool read_matrix(
         return true;
     }
 
-    /* 2b. Compressed-Tensors W8A16 pack-quantized (.weight_packed I32 [N, K/4] + .weight_scale [N, 1]) */
+    /* Compressed-Tensors integer scales and zero points, as affine scales and biases. Tables that can't be used end
+     * the load: many callers treat a matrix that returns false as absent. */
+    auto ct_scales = [&](const TensorEntry* ps, uint64_t file_rows, uint32_t bits, uint32_t& gs,
+                         std::vector<uint16_t>& hs, std::vector<uint16_t>& hb) {
+        const TensorEntry* pz = ts.get(prefix + ".weight_zero_point");
+        const TensorEntry* po = ts.get(prefix + ".weight_g_idx");
+        std::vector<uint8_t> rs, rz, ro;
+        if (!ts.read_tensor_host(prefix + ".weight_scale", rs) ||
+            (pz && !ts.read_tensor_host(prefix + ".weight_zero_point", rz)) ||
+            (po && !ts.read_tensor_host(prefix + ".weight_g_idx", ro))) throw TensorLoadError{prefix + ".weight_scale"};
+        BeCtScales sc;
+        const char* why = be_ct_scales(ps->shape, file_rows, full_K, bits, pz ? pz->dtype : "", std::move(rz),
+                                       po ? po->dtype : "", ro, sc);
+        if (!why && sc.rows > 1u && src_row_for(n_loc - 1u) >= sc.rows) why = "the scales don't fit the weight";
+        gs = sc.kept_group(k_loc, c0);
+        if (why) {
+            fprintf(stderr, "Spark: %s.weight_scale: %s\n", prefix.c_str(), why);
+            throw TensorLoadError{prefix + ".weight_scale"};
+        }
+        const uint32_t loc_g = k_loc / gs;
+        hs.resize(static_cast<size_t>(n_loc) * loc_g);
+        hb.resize(static_cast<size_t>(n_loc) * loc_g);
+        for (uint32_t r = 0; r < n_loc; ++r) {
+            for (uint32_t g = 0; g < loc_g; ++g) {
+                const uint64_t sr = src_row_for(r), sk = static_cast<uint64_t>(c0) + static_cast<uint64_t>(g) * gs;
+                const float v = host_elem_to_f32(rs.data(), ps->dtype, sc.index(sr, sk));
+                const uint16_t s = host_f32_to_bf16(v);
+                hs[static_cast<size_t>(r) * loc_g + g] = s;
+                hb[static_cast<size_t>(r) * loc_g + g] = host_f32_to_bf16(sc.bias(sr, sk, s));
+            }
+        }
+    };
+
+    /* 2b. Compressed-Tensors pack-quantized (.weight_packed I32 [N, K*bits/32] + .weight_scale) */
     if (ts.has(prefix + ".weight_packed") && ts.has(prefix + ".weight_scale")) {
         const TensorEntry* pw = ts.get(prefix + ".weight_packed");
         const TensorEntry* ps = ts.get(prefix + ".weight_scale");
         if (!pw || !ps || pw->shape.size() < 2) return false;
-        uint32_t full_words = static_cast<uint32_t>(pw->shape[1]);
-        uint32_t bits = (full_words * 32u) / full_K; /* 8-bit symmetric (+128) or 4-bit symmetric (+8) */
-        uint32_t loc_words = (k_loc * bits) / 32u;
-        uint32_t word_off  = (c0 * bits) / 32u;
-        uint32_t gs = ((k_loc % 128u) == 0u) ? 128u : (((k_loc % 64u) == 0u) ? 64u : (((k_loc % 32u) == 0u) ? 32u : 16u));
-        if (split_k && (k_loc % gs || (k_loc * bits) % 32u)) return false;
-        uint32_t loc_g = k_loc / gs;
-        float zp = (bits == 8u) ? 128.0f : 8.0f;
-
+        const uint32_t full_words = static_cast<uint32_t>(pw->shape[1]);
+        const uint32_t bits = static_cast<uint32_t>(static_cast<uint64_t>(full_words) * 32u / full_K);
+        if (bits < 2u || bits > 8u || static_cast<uint64_t>(full_words) * 32u != static_cast<uint64_t>(full_K) * bits)
+            throw TensorLoadError{prefix + ".weight_packed"};
+        if (split_k && ((k_loc | c0) % 16u || (k_loc * bits) % 32u || (c0 * bits) % 32u)) return false;
+        if (k_loc % 16u) throw TensorLoadError{prefix + ".weight_packed"};
+        const uint32_t loc_words = (k_loc * bits) / 32u, word_off = (c0 * bits) / 32u;
+        uint32_t gs = 0;
         std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * loc_words);
+        std::vector<uint16_t> hs, hb;
         if (!read_rows(pw, full_words * 4, word_off * 4, loc_words * 4, hw.data())) return false;
-        std::vector<uint8_t> rs;
-        if (!ts.read_tensor_host(prefix + ".weight_scale", rs)) return false;
-        uint32_t s_cols = (ps->shape.size() >= 2) ? static_cast<uint32_t>(ps->shape[1]) : 1u;
-        std::vector<uint16_t> hs(static_cast<size_t>(n_loc) * loc_g), hb(static_cast<size_t>(n_loc) * loc_g);
-        for (uint32_t r = 0; r < n_loc; ++r) {
-            const uint32_t sr = src_row_for(r);
-            for (uint32_t g = 0; g < loc_g; ++g) {
-                uint32_t sc_col = (s_cols > 1u) ? ((c0 + g * gs) * s_cols / full_K) : 0u;
-                float sc = host_elem_to_f32(rs.data(), ps->dtype, static_cast<size_t>(sr) * s_cols + sc_col);
-                hs[static_cast<size_t>(r) * loc_g + g] = host_f32_to_bf16(sc);
-                hb[static_cast<size_t>(r) * loc_g + g] = host_f32_to_bf16(-zp * sc);
-            }
-        }
+        ct_scales(ps, static_cast<uint64_t>(pw->shape[0]), bits, gs, hs, hb);
         out.kind = MAT_JANG_AFFINE; out.N = n_loc; out.K = k_loc; out.bits = bits; out.gs = gs; out.wpr = loc_words;
         cudaMalloc(&out.d_w, hw.size() * 4); cudaMemcpy(out.d_w, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice);
         cudaMalloc(&out.d_s, hs.size() * 2); cudaMemcpy(out.d_s, hs.data(), hs.size() * 2, cudaMemcpyHostToDevice);
@@ -2193,27 +2215,21 @@ static bool read_matrix(
         return true;
     }
 
-    /* Compressed-Tensors int-quantized W8A8 / W8A16 (.weight I8 [N, K] + .weight_scale [N, 1] or [1]) */
+    /* Compressed-Tensors int-quantized W8A8 / W8A16 (.weight I8 [N, K] + .weight_scale) */
     if (pw->dtype == "I8" && ts.has(prefix + ".weight_scale")) {
         const TensorEntry* ps = ts.get(prefix + ".weight_scale");
         if (!ps) return false;
+        if (split_k && (k_loc | c0) % 16u) return false;
+        if (k_loc % 16u) throw TensorLoadError{prefix + ".weight"};
         std::vector<int8_t> ri8(static_cast<size_t>(n_loc) * k_loc);
-        if ((split_k && k_loc % 16u) || !read_rows(pw, full_K, c0, k_loc, ri8.data())) return false;
-        std::vector<uint8_t> rsc;
-        if (!ts.read_tensor_host(prefix + ".weight_scale", rsc)) return false;
-        size_t sc_len = 1; for (auto d : ps->shape) sc_len *= d;
-        uint32_t gs = ((k_loc % 128u) == 0u) ? 128u : (((k_loc % 64u) == 0u) ? 64u : 16u);
-        uint32_t loc_g = k_loc / gs, loc_words = k_loc / 4u;
+        if (!read_rows(pw, full_K, c0, k_loc, ri8.data())) return false;
+        const uint32_t loc_words = k_loc / 4u;
+        uint32_t gs = 0;
         std::vector<uint32_t> hw(static_cast<size_t>(n_loc) * loc_words);
         uint8_t* du8 = reinterpret_cast<uint8_t*>(hw.data());
         for (size_t i = 0; i < ri8.size(); ++i) du8[i] = static_cast<uint8_t>(static_cast<int>(ri8[i]) + 128);
-        std::vector<uint16_t> hs(static_cast<size_t>(n_loc) * loc_g), hb(static_cast<size_t>(n_loc) * loc_g);
-        for (uint32_t r = 0; r < n_loc; ++r) {
-            size_t si = (sc_len > 1u) ? std::min<size_t>(src_row_for(r), sc_len - 1u) : 0u;
-            float sc = host_elem_to_f32(rsc.data(), ps->dtype, si);
-            uint16_t bs = host_f32_to_bf16(sc), bb = host_f32_to_bf16(-128.0f * sc);
-            for (uint32_t g = 0; g < loc_g; ++g) { hs[(size_t)r * loc_g + g] = bs; hb[(size_t)r * loc_g + g] = bb; }
-        }
+        std::vector<uint16_t> hs, hb;
+        ct_scales(ps, static_cast<uint64_t>(pw->shape[0]), 8u, gs, hs, hb);
         out.kind = MAT_JANG_AFFINE; out.N = n_loc; out.K = k_loc; out.bits = 8u; out.gs = gs; out.wpr = loc_words;
         cudaMalloc(&out.d_w, hw.size() * 4); cudaMemcpy(out.d_w, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice);
         cudaMalloc(&out.d_s, hs.size() * 2); cudaMemcpy(out.d_s, hs.data(), hs.size() * 2, cudaMemcpyHostToDevice);
