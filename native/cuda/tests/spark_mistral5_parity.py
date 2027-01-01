@@ -341,6 +341,118 @@ def run_live(model_dir: Path, cli: str, probes: int, gen_tokens: int):
     print("\nALL LIVE MISTRAL-5-NANO-95B-A7B SILICON CHECKS PASSED 100%!")
 
 
+class M5AdaptiveMtpState:
+    """Reference mirror of C++ M5AdaptiveMtpState / m5_mtp_choose_k / m5_mtp_observe (Rule-0, ZERO hard cap)."""
+
+    def __init__(self):
+        self.cur_k = 0
+        self.full_streak = 0
+        self.low_streak = 0
+        self.ema_rate = 0.5
+        self.total_steps = 0
+        self.total_drafted = 0
+        self.total_accepted = 0
+
+    def reset(self):
+        self.__init__()
+
+
+def m5_mtp_choose_k(st: M5AdaptiveMtpState, max_depth: int, env_override_k: int = 0, seed_k: int = 0) -> int:
+    if max_depth <= 0:
+        return 0
+    if env_override_k > 0:
+        k = min(env_override_k, max_depth)
+        st.cur_k = k
+        return k
+    if st.cur_k == 0:
+        def_seed = seed_k if seed_k > 0 else (2 if max_depth >= 2 else 1)
+        st.cur_k = min(def_seed, max_depth)
+    st.cur_k = max(1, min(st.cur_k, max_depth))
+    return st.cur_k
+
+
+def m5_mtp_observe(st: M5AdaptiveMtpState, k_used: int, n_accepted: int, max_depth: int) -> None:
+    if k_used <= 0 or max_depth <= 0:
+        return
+    n_accepted = max(0, min(n_accepted, k_used))
+    st.total_steps += 1
+    st.total_drafted += k_used
+    st.total_accepted += n_accepted
+    rate = float(n_accepted) / float(k_used)
+    st.ema_rate = rate if st.total_steps == 1 else (0.65 * st.ema_rate + 0.35 * rate)
+
+    if n_accepted == k_used:
+        st.full_streak += 1
+        st.low_streak = 0
+        if st.full_streak >= 2 and st.cur_k < max_depth:
+            st.cur_k += 1
+            st.full_streak = 0
+    elif n_accepted == 0:
+        st.full_streak = 0
+        st.low_streak += 1
+        if st.cur_k > 1:
+            st.cur_k = 1 if (st.cur_k > 2 and st.ema_rate < 0.35) else (st.cur_k - 1)
+    elif rate < 0.45:
+        st.full_streak = 0
+        st.low_streak += 1
+        if st.low_streak >= 2 and st.cur_k > 1:
+            st.cur_k -= 1
+            st.low_streak = 0
+    else:
+        st.full_streak = 0
+        st.low_streak = 0
+    st.cur_k = max(1, min(st.cur_k, max_depth))
+
+
+def _check_adaptive_mtp_units():
+    # 1. Seed at 2 when max_depth >= 2, seed at 1 when max_depth == 1
+    st1 = M5AdaptiveMtpState()
+    assert m5_mtp_choose_k(st1, 1) == 1
+    st = M5AdaptiveMtpState()
+    assert m5_mtp_choose_k(st, 3) == 2
+
+    # 2. Hard prose: immediate step-down to K=1 on 0 accepted (avoids K=3 latency dip!)
+    m5_mtp_observe(st, 2, 0, 3)
+    assert m5_mtp_choose_k(st, 3) == 1
+
+    # 3. Code regime: climbs dynamically 1 -> 2 -> 3 on sustained full accepts
+    m5_mtp_observe(st, 1, 1, 3)
+    assert m5_mtp_choose_k(st, 3) == 1
+    m5_mtp_observe(st, 1, 1, 3)
+    assert m5_mtp_choose_k(st, 3) == 2
+    m5_mtp_observe(st, 2, 2, 3)
+    m5_mtp_observe(st, 2, 2, 3)
+    assert m5_mtp_choose_k(st, 3) == 3
+
+    # 4. Sustained low partial acceptance (1/3 < 0.45) steps back down 3 -> 2
+    m5_mtp_observe(st, 3, 1, 3)
+    assert m5_mtp_choose_k(st, 3) == 3
+    m5_mtp_observe(st, 3, 1, 3)
+    assert m5_mtp_choose_k(st, 3) == 2
+
+    # 5. Rule-0 ZERO hard cap: when mtp_depth > 3 (e.g. 8), ladder climbs freely up to 8!
+    st_uncapped = M5AdaptiveMtpState()
+    assert m5_mtp_choose_k(st_uncapped, 8) == 2
+    for target_k in range(3, 9):
+        cur = m5_mtp_choose_k(st_uncapped, 8)
+        m5_mtp_observe(st_uncapped, cur, cur, 8)
+        m5_mtp_observe(st_uncapped, cur, cur, 8)
+        assert m5_mtp_choose_k(st_uncapped, 8) == target_k
+
+    # 6. Explicit BE_M5_MTP_K override respected and bounded only by max_depth
+    assert m5_mtp_choose_k(st_uncapped, 8, env_override_k=3) == 3
+    assert m5_mtp_choose_k(st_uncapped, 3, env_override_k=5) == 3
+
+    # 7. Seed hint only seeds starting depth, never hard-caps climb
+    st_seed = M5AdaptiveMtpState()
+    assert m5_mtp_choose_k(st_seed, 5, seed_k=1) == 1
+    for expected in (2, 3, 4, 5):
+        cur = m5_mtp_choose_k(st_seed, 5, seed_k=1)
+        m5_mtp_observe(st_seed, cur, cur, 5)
+        m5_mtp_observe(st_seed, cur, cur, 5)
+        assert m5_mtp_choose_k(st_seed, 5, seed_k=1) == expected
+
+
 def main():
     parser = argparse.ArgumentParser(description="Mistral-5 (NemoChonk) schema & live parity test.")
     parser.add_argument("--live", action="store_true", help="Run live checkpoint verification via be_infer_cli.")
@@ -351,6 +463,7 @@ def main():
     args = parser.parse_args()
 
     _check_schema_units()
+    _check_adaptive_mtp_units()
     if args.live:
         run_live(Path(args.model), args.cli, args.probes, args.gen)
     else:
