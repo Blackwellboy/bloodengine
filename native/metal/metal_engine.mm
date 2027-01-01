@@ -17755,7 +17755,8 @@ kernel void be_m5_nax_bf16_coop(
                         ly.qsa_hd     = cfg_qsa_hd;
                         ly.qsa_nh     = cfg_qsa_nh;
                         ly.qsa_kvh    = cfg_qsa_kvh;
-                        ly.qsa_rdim   = std::max<uint32_t>(2u, std::min(ly.qsa_hd, (uint32_t)llround((double)ly.qsa_hd * (double)prf)));
+                        /* The index keys turn with the attention's own cos/sin, so the count comes from its head width */
+                        ly.qsa_rdim   = std::max<uint32_t>(2u, std::min(ly.qsa_hd, (uint32_t)llround((double)HD * (double)prf)));
                         load_mtl_matrix(dev, ts, lp + ".self_attn.indexer.index_qk_proj", (ly.qsa_nh + ly.qsa_kvh) * ly.qsa_hd, H, ly.qsa_qk, tot_bytes);
                         ly.qsa_qn = load_vec_f32_mtl(dev, ts, lp + ".self_attn.indexer.q_layernorm.weight", tot_bytes);
                         ly.qsa_kn = load_vec_f32_mtl(dev, ts, lp + ".self_attn.indexer.k_layernorm.weight", tot_bytes);
@@ -30787,7 +30788,7 @@ kernel void be_m5_qmm_nax_64x64(
         {
             /* Sparse attention's index keys are saved with the prompt: a new layout must not read files of an older one */
             uint64_t qsa_layout = 0ULL;
-            for (const auto& ly : layers) if (ly.qsa_k_cache) qsa_layout = 2ULL;
+            for (const auto& ly : layers) if (ly.qsa_k_cache) qsa_layout = 3ULL;
             uint64_t sig[12] = { L, H, QH, KVH, HD, V, num_loops, qsa_layout,
                                  (uint64_t)(mtp.loaded ? 1u : 0u), (uint64_t)(mla_kv_lora + mla_pe_dim),
                                  (uint64_t)kv_cache_mode, 0x5731324353574134ULL };
