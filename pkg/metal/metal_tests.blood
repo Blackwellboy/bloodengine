@@ -304,3 +304,52 @@ test "wave12a2: exact 64B C ABI v2 descriptors, 3-slot linear MetalOverlapRing, 
     let nap2 = acquire_app_nap_lease(42u64)
     assert release_app_nap_lease(move nap2) == 42u64
 }
+
+// ============================================================================
+// Wave 13C-1: 128B/64B C ABI v2 Structs, Live macOS App Nap & Phys Footprint
+// ============================================================================
+
+test "wave13c1: C ABI v2 runtime config is exact 128B and step telemetry is exact 64B" {
+    assert std.mem.size_of<BeRuntimeConfigV2>() == 128u64
+    assert std.mem.size_of<BeSessionStepOutV2>() == 64u64
+    assert std.mem.size_of<BeStepResultV2>() == 64u64
+    assert std.mem.size_of<BeBatchRaggedDescV2>() == 64u64
+    assert std.mem.size_of<BeStepPlanV2>() == 64u64
+
+    let cfg = BeRuntimeConfigV2.defaults()
+    assert cfg.abi_version == BLOODENGINE_ABI_V2
+    assert cfg.max_context == 32768u32
+    assert (cfg.flags & BE_CFG_FLAG_DIRECT_IO) != 0u32
+    assert (cfg.flags & BE_CFG_FLAG_EXPERT_LOOKAHEAD) != 0u32
+    assert (cfg.flags & BE_CFG_FLAG_METAL_AOT) != 0u32
+
+    let st = BeSessionStepOutV2.zero()
+    assert st.emitted_count == 0u32 && st.status_code == 0i32
+}
+
+@target(os: "macos")
+test "wave13c1: live macOS AppNapLease, task_vm_info phys_footprint, and fail-closed dylib loader" {
+    provide { MetalV2Sys } {
+        // Real macOS NSProcessInfo latency-critical activity lease (linearly consumed!)
+        let lease1 = acquire_live_app_nap_lease("wave13c1 unit test lease 1")
+        assert lease1.activity_token > 0u64
+        let lease2 = acquire_live_app_nap_lease("wave13c1 unit test lease 2")
+        assert lease2.activity_token > lease1.activity_token
+        let t1 = release_live_app_nap_lease(move lease1)
+        let t2 = release_live_app_nap_lease(move lease2)
+        assert t1 > 0u64 && t2 > t1
+
+        // Real macOS task_info(TASK_VM_INFO).phys_footprint must be non-zero (> 1 MiB)
+        let fp = query_phys_footprint_bytes()
+        assert fp > 1_048_576u64
+
+        // Non-existent explicit dylib fails closed without crashing
+        assert !load_metal_v2_dylib("/nonexistent/wave13c1_libbloodengine_metal.dylib")
+
+        // Null handle fails closed with InvalidArg
+        let bad_h = MetalEngineV2Handle.from_raw(0u64)
+        assert !bad_h.is_valid()
+        let bad_rc = try bad_h.prefill_ids(1u64, [1i32, 2i32])
+        assert bad_rc is .Err(.InvalidArg)
+    }
+}

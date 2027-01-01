@@ -56,6 +56,56 @@ extern "C" {
 #define BE_CODEC_NF4       13u
 #define BE_CODEC_BONSAI    14u
 
+/* Standardized cross-backend KV cache modes (be_runtime_config_v2_t.kv_mode) */
+#define BE_KV_MODE_AUTO 0u
+#define BE_KV_MODE_INT8 1u
+#define BE_KV_MODE_FP8  2u
+#define BE_KV_MODE_BF16 3u
+#define BE_KV_MODE_TQ4  4u
+#define BE_KV_MODE_FP4  5u
+
+/* Standardized MoE expert offload modes (be_runtime_config_v2_t.expert_offload_mode) */
+#define BE_EXPERT_OFFLOAD_AUTO 0u
+#define BE_EXPERT_OFFLOAD_OFF  1u
+#define BE_EXPERT_OFFLOAD_RAM  2u
+#define BE_EXPERT_OFFLOAD_SSD  3u
+
+/* Standardized prefix cache modes (be_runtime_config_v2_t.prefix_cache_mode) */
+#define BE_PREFIX_CACHE_AUTO 0u
+#define BE_PREFIX_CACHE_OFF  1u
+#define BE_PREFIX_CACHE_RAM  2u
+#define BE_PREFIX_CACHE_SSD  3u
+
+/* Standardized Engram placement modes (be_runtime_config_v2_t.engram_mode) */
+#define BE_ENGRAM_MODE_AUTO 0u
+#define BE_ENGRAM_MODE_OFF  1u
+#define BE_ENGRAM_MODE_SSD  2u
+#define BE_ENGRAM_MODE_VRAM 3u
+
+/* Standardized PLE placement modes (be_runtime_config_v2_t.ple_mode) */
+#define BE_PLE_MODE_AUTO 0u
+#define BE_PLE_MODE_SSD  1u
+#define BE_PLE_MODE_VRAM 2u
+
+/* Standardized speculative decoding modes (be_runtime_config_v2_t.spec_mode) */
+#define BE_SPEC_MODE_AUTO    0u
+#define BE_SPEC_MODE_OFF     1u
+#define BE_SPEC_MODE_DFLASH2 2u
+#define BE_SPEC_MODE_DFLY2   3u
+#define BE_SPEC_MODE_DSPARK  4u
+#define BE_SPEC_MODE_MTP     5u
+#define BE_SPEC_MODE_NGRAM   6u
+#define BE_SPEC_MODE_SAM     7u
+
+/* Runtime configuration bitmask flags (be_runtime_config_v2_t.flags) */
+#define BE_CFG_FLAG_DIRECT_IO         (1u << 0)
+#define BE_CFG_FLAG_EXPERT_LOOKAHEAD  (1u << 1)
+#define BE_CFG_FLAG_METAL_AOT         (1u << 2)
+#define BE_CFG_FLAG_EMULATE_NO_NAX    (1u << 3)
+#define BE_CFG_FLAG_VISION_ON         (1u << 4)
+#define BE_CFG_FLAG_SPEC_PARITY       (1u << 5)
+#define BE_CFG_FLAG_PURE_SSD_ZERO_RAM (1u << 6)
+
 /* Opaque native engine handle and linear flight/activity tokens */
 typedef struct be_engine_v2_s be_engine_v2_t;
 typedef uint64_t be_flight_ticket_v2_t;
@@ -132,11 +182,60 @@ typedef struct be_expert_dma_desc_v2_t {
     uint8_t  shard_fd_idx;
 } be_expert_dma_desc_v2_t;
 
+/*
+ * Standardized cross-backend runtime configuration (exact 128 B, zero padding holes).
+ * Binary-identical to `bloodengine.metal.BeRuntimeConfigV2`.
+ */
+typedef struct be_runtime_config_v2_t {
+    uint32_t abi_version;
+    uint32_t max_context;
+    uint32_t max_batch;
+    uint32_t kv_mode;
+    uint32_t expert_offload_mode;
+    uint32_t expert_offload_pct;
+    uint32_t prefix_cache_mode;
+    uint32_t ram_cache_mb;
+    uint32_t ssd_cache_mb;
+    uint32_t engram_mode;
+    uint32_t ple_mode;
+    uint32_t spec_mode;
+    uint32_t draft_k;
+    uint32_t flags;
+    uint32_t reserved0;
+    uint32_t reserved1;
+    uint64_t model_dir_ptr;
+    uint64_t draft_dir_ptr;
+    uint64_t prefix_cache_dir_ptr;
+    uint64_t expert_ssd_dir_ptr;
+    uint64_t engram_dir_ptr;
+    uint64_t reserved_ptrs[3];
+} be_runtime_config_v2_t;
+
+/*
+ * Per-step session telemetry returned by prefill, decode, and SSD prefix save/load
+ * (exact 64 B, zero padding holes).
+ * Binary-identical to `bloodengine.metal.BeSessionStepOutV2`.
+ */
+typedef struct be_session_step_out_v2_t {
+    uint32_t emitted_count;
+    uint32_t specdec_accepted;
+    uint32_t prefix_hit_tokens;
+    int32_t  status_code;
+    double   ttft_or_step_us;
+    uint64_t phys_footprint_bytes;
+    uint64_t kv_bytes_resident;
+    uint64_t ssd_read_bytes;
+    uint64_t ssd_write_bytes;
+    uint64_t total_tokens_in_ctx;
+} be_session_step_out_v2_t;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(be_batch_ragged_desc_v2_t) == 64u, "be_batch_ragged_desc_v2_t must be 64 B");
 _Static_assert(sizeof(be_step_plan_v2_t) == 64u, "be_step_plan_v2_t must be 64 B");
 _Static_assert(sizeof(be_step_result_v2_t) == 64u, "be_step_result_v2_t must be 64 B");
 _Static_assert(sizeof(be_expert_dma_desc_v2_t) == 32u, "be_expert_dma_desc_v2_t must be 32 B");
+_Static_assert(sizeof(be_runtime_config_v2_t) == 128u, "be_runtime_config_v2_t must be 128 B");
+_Static_assert(sizeof(be_session_step_out_v2_t) == 64u, "be_session_step_out_v2_t must be 64 B");
 #endif
 
 /* Query compiled native engine ABI version (must equal BLOODENGINE_ABI_V2). */
@@ -193,6 +292,60 @@ int32_t be_engine_v2_retire_expert_dma(
  */
 be_app_nap_token_t be_app_nap_begin_v2(const char *reason_utf8);
 void be_app_nap_end_v2(be_app_nap_token_t token);
+
+/*
+ * Dynamic-dispatch C ABI v2 session lifecycle, inference, SSD prefix cache, and footprint APIs.
+ */
+int32_t be_engine_v2_create_configured(
+    uint32_t backend_kind,
+    const be_runtime_config_v2_t *cfg,
+    be_engine_v2_t **out_engine
+);
+
+int32_t be_engine_v2_prefill_ids(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    const int32_t *prompt_ids,
+    uint32_t prompt_len,
+    int32_t *out_first_token,
+    be_session_step_out_v2_t *out_stats
+);
+
+int32_t be_engine_v2_decode_next(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    int32_t last_token,
+    float temperature,
+    float top_p,
+    uint32_t top_k,
+    uint64_t rng_seed,
+    int32_t *out_tokens,
+    uint32_t max_out_tokens,
+    be_session_step_out_v2_t *out_stats
+);
+
+int32_t be_engine_v2_save_prefix_ssd(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    const char *cache_key_hex,
+    be_session_step_out_v2_t *out_stats
+);
+
+int32_t be_engine_v2_load_prefix_ssd(
+    be_engine_v2_t *engine,
+    uint64_t session_id,
+    const char *cache_key_hex,
+    uint32_t *out_restored_tokens,
+    be_session_step_out_v2_t *out_stats
+);
+
+int32_t be_engine_v2_reset_session(
+    be_engine_v2_t *engine,
+    uint64_t session_id
+);
+
+/* Exact macOS `task_vm_info.phys_footprint` (bytes) for unified-memory telemetry. */
+uint64_t be_process_phys_footprint_bytes(void);
 
 #ifdef __cplusplus
 }
