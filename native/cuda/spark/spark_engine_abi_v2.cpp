@@ -985,126 +985,33 @@ static int32_t prefill_session_locked(
                 final_ctx_pos = saved_pos + prompt_len;
             }
         } else if (engine->has_verified_pool) {
-            /* Deferred `be_engine_v2_load_prefix_ssd` on live `spark_engine.cu`: enforce token verification
-             * AND strict `restored_tokens <= full_prompt_len - 1` clamping (`+completion_len` RoPE fix!). */
-            auto kit = !pending_key.empty() ? engine->key_token_index.find(pending_key) : engine->key_token_index.end();
-            const std::vector<int32_t> *known_saved =
-                (kit != engine->key_token_index.end() && kit->second.size() == saved_pos) ? &kit->second : nullptr;
-
-            const bool is_repeated_or_shorter_full_prompt =
-                (prompt_len >= 2u) &&
-                (known_saved != nullptr) &&
-                (prompt_len <= saved_pos) &&
-                (std::memcmp(prompt_ids, known_saved->data(), static_cast<size_t>(prompt_len) * sizeof(int32_t)) == 0);
-
-            if (prompt_len >= saved_pos || is_repeated_or_shorter_full_prompt || known_saved == nullptr) {
-                /* Caller passed full prompt (either `prompt_len >= saved_pos` OR repeated shorter prompt!):
-                 * `be_engine_match_and_restore_prefix_slot` verifies tokens and clamps strictly `< prompt_len`! */
-                const int32_t rrc = (engine->num_batch_slots <= 1u)
-                    ? be_engine_reset_state(engine->eng)
-                    : be_engine_reset_slot_state(engine->eng, rec.slot_idx);
-                if (rrc != BE_OK) {
-                    if (out_stats) out_stats->status_code = rrc;
-                    return rrc;
-                }
-                uint32_t got = 0u;
-                if (prompt_len >= 2u) {
-                    double lms = 0.0;
-                    const int32_t mrc = be_engine_match_and_restore_prefix_slot(
-                        engine->eng, rec.slot_idx, prompt_ids, prompt_len,
-                        pending_key.empty() ? nullptr : pending_key.c_str(),
-                        &got, &step_ssd_read, &lms);
-                    if (mrc != BE_OK) {
-                        if (out_stats) out_stats->status_code = mrc;
-                        return mrc;
-                    }
-                }
-                engine->total_ssd_read_bytes += step_ssd_read;
-                input_off = got;
-                kv_start_pos = got;
-                prefix_hit_tokens = got;
-                final_ctx_pos = prompt_len;
-            } else if (prompt_len == 1u && known_saved != nullptr && saved_pos >= 2u &&
-                       known_saved->back() == prompt_ids[0]) {
-                /* Verified 1-token final-prompt replay where final token matches `known_saved[saved_pos - 1]`. */
-                const int32_t rrc = (engine->num_batch_slots <= 1u)
-                    ? be_engine_reset_state(engine->eng)
-                    : be_engine_reset_slot_state(engine->eng, rec.slot_idx);
-                if (rrc != BE_OK) {
-                    if (out_stats) out_stats->status_code = rrc;
-                    return rrc;
-                }
-                reconstructed_full = *known_saved;
-                uint32_t got = 0u;
+            /* Deferred `be_engine_v2_load_prefix_ssd` on live `spark_engine.cu`: it reports 0 tokens, so `prompt_ids` is
+             * the whole prompt. `be_engine_match_and_restore_prefix_slot` verifies its tokens against the pool and
+             * clamps strictly to `<= prompt_len - 1`. */
+            const int32_t rrc = (engine->num_batch_slots <= 1u)
+                ? be_engine_reset_state(engine->eng)
+                : be_engine_reset_slot_state(engine->eng, rec.slot_idx);
+            if (rrc != BE_OK) {
+                if (out_stats) out_stats->status_code = rrc;
+                return rrc;
+            }
+            uint32_t got = 0u;
+            if (prompt_len >= 2u) {
                 double lms = 0.0;
                 const int32_t mrc = be_engine_match_and_restore_prefix_slot(
-                    engine->eng, rec.slot_idx, reconstructed_full.data(), saved_pos,
+                    engine->eng, rec.slot_idx, prompt_ids, prompt_len,
                     pending_key.empty() ? nullptr : pending_key.c_str(),
                     &got, &step_ssd_read, &lms);
                 if (mrc != BE_OK) {
                     if (out_stats) out_stats->status_code = mrc;
                     return mrc;
-                }
-                engine->total_ssd_read_bytes += step_ssd_read;
-                full_prompt_for_cache = reconstructed_full.data();
-                full_prompt_len_for_cache = saved_pos;
-                if (got == saved_pos - 1u) {
-                    input_off = 0u;
-                    kv_start_pos = saved_pos - 1u;
-                    prefix_hit_tokens = saved_pos - 1u;
-                    final_ctx_pos = saved_pos;
-                } else {
-                    /* Fail-closed replay of full reconstructed prompt from verified `got`! */
-                    prompt_ids = reconstructed_full.data();
-                    prompt_len = saved_pos;
-                    input_off = got;
-                    kv_start_pos = got;
-                    prefix_hit_tokens = got;
-                    final_ctx_pos = saved_pos;
-                }
-            } else if (prompt_len < saved_pos && known_saved != nullptr) {
-                /* Pre-sliced uncached suffix (`prompt_len` tokens appended after `saved_pos` cached tokens). */
-                if (saved_pos + prompt_len > engine->max_seq_len) {
-                    if (out_stats) out_stats->status_code = BE_ERR_INVALID_ARG;
-                    return BE_ERR_INVALID_ARG;
-                }
-                const int32_t rrc = (engine->num_batch_slots <= 1u)
-                    ? be_engine_reset_state(engine->eng)
-                    : be_engine_reset_slot_state(engine->eng, rec.slot_idx);
-                if (rrc != BE_OK) {
-                    if (out_stats) out_stats->status_code = rrc;
-                    return rrc;
-                }
-                reconstructed_full = *known_saved;
-                reconstructed_full.insert(reconstructed_full.end(), prompt_ids, prompt_ids + prompt_len);
-                uint32_t got = 0u;
-                double lms = 0.0;
-                const int32_t mrc = be_engine_match_and_restore_prefix_slot(
-                    engine->eng, rec.slot_idx, reconstructed_full.data(),
-                    static_cast<uint32_t>(reconstructed_full.size()),
-                    pending_key.empty() ? nullptr : pending_key.c_str(),
-                    &got, &step_ssd_read, &lms);
-                if (mrc != BE_OK) {
-                    if (out_stats) out_stats->status_code = mrc;
-                    return mrc;
-                }
-                engine->total_ssd_read_bytes += step_ssd_read;
-                full_prompt_for_cache = reconstructed_full.data();
-                full_prompt_len_for_cache = static_cast<uint32_t>(reconstructed_full.size());
-                if (got == saved_pos) {
-                    input_off = 0u;
-                    kv_start_pos = saved_pos;
-                    prefix_hit_tokens = saved_pos;
-                    final_ctx_pos = saved_pos + prompt_len;
-                } else {
-                    prompt_ids = reconstructed_full.data();
-                    prompt_len = static_cast<uint32_t>(reconstructed_full.size());
-                    input_off = got;
-                    kv_start_pos = got;
-                    prefix_hit_tokens = got;
-                    final_ctx_pos = prompt_len;
                 }
             }
+            engine->total_ssd_read_bytes += step_ssd_read;
+            input_off = got;
+            kv_start_pos = got;
+            prefix_hit_tokens = got;
+            final_ctx_pos = prompt_len;
         } else {
             /* Legacy mock harness (`!has_verified_pool`, e.g. `test_spark_v2_spec_serve.cpp`). */
             auto kit = !pending_key.empty() ? engine->key_token_index.find(pending_key) : engine->key_token_index.end();
@@ -2778,6 +2685,10 @@ int32_t be_engine_v2_load_prefix_ssd(
             return rrc;
         }
     }
+    /* A caller may ask for several keys before it sends its prompt: the longest one counts. */
+    const std::string earlier_key = rec->pending_restore_key;
+    const uint32_t earlier_len =
+        (rec->restored_prefix_pending && !rec->restored_verified_on_gpu) ? rec->pending_restore_len : 0u;
     rec->reset_inference_state();
 
     uint32_t restored = 0u;
@@ -2790,18 +2701,24 @@ int32_t be_engine_v2_load_prefix_ssd(
          * clamping are strictly enforced before touching GPU KV! */
         const auto tp0 = std::chrono::steady_clock::now();
         const int32_t prc = be_engine_peek_prefix_key_tokens(engine->eng, cache_key_hex, &restored);
+        load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        const bool keep_earlier = earlier_len > 0u && (prc != BE_OK || restored <= earlier_len);
+        const uint32_t pending_len = keep_earlier ? earlier_len : (prc == BE_OK ? restored : 0u);
+        rec->restored_prefix_pending = (pending_len > 0u);
+        rec->restored_verified_on_gpu = false;
+        rec->pending_restore_len = pending_len;
+        rec->pending_restore_key = keep_earlier ? earlier_key : std::string(cache_key_hex);
+        rec->emitted_pos = pending_len;
+        rec->kv_pos = pending_len;
+        rec->burst_base_pos = pending_len;
         if (prc != BE_OK) {
             if (out_stats) out_stats->status_code = prc;
             return prc;
         }
-        load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
-        rec->restored_prefix_pending = (restored > 0u);
-        rec->restored_verified_on_gpu = false;
-        rec->pending_restore_len = restored;
-        rec->pending_restore_key = cache_key_hex;
-        rec->emitted_pos = restored;
-        rec->kv_pos = restored;
-        rec->burst_base_pos = restored;
+        /* Nothing is restored yet, and the next prompt alone can't show whether it holds everything or only what follows
+         * the saved tokens: the same question asked twice looks like both. Report 0, so the caller sends everything;
+         * `prefill_ids` reports how much was reused. */
+        restored = 0u;
     } else {
         const std::string path = make_prefix_ssd_path(*engine, cache_key_hex);
         const int32_t rc = be_engine_load_kv_ssd(engine->eng, path.c_str(), &restored, &load_ms);

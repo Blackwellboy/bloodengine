@@ -10058,6 +10058,17 @@ priv fn try_stream_live_tcp_request(
         return true
     }
 
+    if cached_tokens == 0u32 && pf.stats.prefix_hit_tokens > 0u32 && prompt_tokens >= 2u32 {
+        cached_tokens = if pf.stats.prefix_hit_tokens < prompt_tokens {
+            pf.stats.prefix_hit_tokens
+        } else {
+            prompt_tokens - 1u32
+        }
+        state.prefix_cache_hits += 1u64
+        if state.prefix_cache_misses > 0u64 {
+            state.prefix_cache_misses -= 1u64
+        }
+    }
     let kv_tokens: Vec<i32> = prompt_ids.view_of().to_vec()
     let kv_bytes = if pf.stats.kv_bytes_resident > 0u64 { pf.stats.kv_bytes_resident } else { prompt_tokens.to_u64() * 256u64 }
     if pf.stats.phys_footprint_bytes > 0u64 {
