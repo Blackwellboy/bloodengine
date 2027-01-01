@@ -47,7 +47,7 @@ Running `bloodengine run --model <path>` or `bloodengine serve --model <path>` w
 |---|---|---|---|
 | `--prefix-cache <mode>` | — | `auto\|ram\|ssd\|off` | Prefix cache residency mode |
 | `--prefix-cache-dir <dir>` | `--ssd-cache-dir` | path | Bounded O(1) oldest-entry evicting SSD prefix cache directory |
-| `--prefix-cache-gb <G>` | `--ssd-cache-mb` (`MiB`) | float (`auto`) | Disk quota for SSD prefix cache (`O_DIRECT` + slab recycling) |
+| `--prefix-cache-gb <G>` | `--ssd-cache-mb` (`MiB`) | float (`4.0` GiB default) | Disk quota for SSD prefix cache (`O_DIRECT` / `F_NOCACHE` + 4K-delta slab recycling) |
 | `--prefix-file <path>` | `--ssd-prefix` | path | Explicit single-session prefix checkpoint save/restore file |
 
 ### Engram & PLE Conditional Memory
@@ -85,6 +85,13 @@ Running `bloodengine run --model <path>` or `bloodengine serve --model <path>` w
 | `--fast-pages <auto\|on\|off>` | `BE_FAST_PAGES` | `auto` (`on` on GB10 UMA) | Zero-root buddy-allocator fast-page decoy drain before weight load |
 | `--profile-ms` | — | bool | Print exact per-component GPU event `ms` breakdown & kernel launches |
 | `--replay` | — | bool | Run immediate second turn to verify prefix-cache TTFT & `0-ULP` replay parity |
+| `--engine-lib <path>` | `--metal-dylib`, `--spark-so` | path (`$BLOODENGINE_ENGINE_LIB`) | Explicit shared engine library (`libbloodengine_metal.dylib`, `libbloodengine_cuda_spark.so`, `libbloodengine_cuda_blackwell.so`) |
+| `--metal-aot <on\|off>` | — | `on` | Dual-target Metal 3.2 / Metal 4.0 AOT `.metallib` + `MTLBinaryArchive` cache (`< 2.5 ms` startup) |
+| `--emulate-no-nax` | `BE_EMULATE_NO_NAX=1` | `off` | Force M1–M4 Metal 3.2 (`simdgroup_half8x8`) fallback path on M5 silicon |
+| `--diffusion-bin <path>` | `BE_DIFFUSION_BIN` | path (auto-discovered) | Native GPU diffusion/video binary for `/v1/images/{generations,edits}` and `/v1/video/generations` |
+| `--audio-bin <path>` | `BE_AUDIO_BIN` | path (auto-discovered) | Native GPU STT binary for `/v1/audio/{transcriptions,translations}` |
+| `--tts-bin <path>` | `BE_TTS_BIN` | path (auto-discovered) | Native GPU TTS binary for `/v1/audio/{speech,voice/turn}` |
+| `--decision-bin <path>` | `BE_DECISION_BIN` | path (auto-discovered) | Native GPU encoder/classifier binary for `/v1/decisions` |
 
 ---
 
