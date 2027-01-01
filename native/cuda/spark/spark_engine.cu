@@ -7979,6 +7979,15 @@ extern "C" int32_t be_engine_load(const be_engine_opts_t *opts, be_engine_t **ou
         return BE_ERR_ABI_MISMATCH;
     }
     *out_eng = nullptr;
+    // A named Engram folder that isn't there is an error: loading on would quietly run the model without its tables.
+    if (const char* dir = opts->engram_dir; dir && dir[0] && strcmp(dir, "auto") != 0 && strcmp(dir, "off") != 0 &&
+        strcmp(dir, "none") != 0 && strcmp(dir, "0") != 0) {
+        struct stat st{};
+        if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            fprintf(stderr, "Engram folder not found: %s\n", dir);
+            return BE_ERR_INVALID_ARG;
+        }
+    }
     auto t0 = std::chrono::steady_clock::now();
 
     std::unique_ptr<be_engine, decltype(&be_engine_free)> owner(new be_engine(), be_engine_free);
