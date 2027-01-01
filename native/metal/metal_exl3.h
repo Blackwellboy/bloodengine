@@ -17,6 +17,9 @@
 #import <Metal/Metal.h>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
+#include <memory>
+#include "../include/be_metal_aot.h"
 
 static const char *kMetalExl3MSL = R"MSL(
 #include <metal_stdlib>
@@ -288,14 +291,18 @@ kernel void be_m_exl3_fused_gemv_m1(
     a0 += simd_shuffle_xor(a0, 1); a0 += simd_shuffle_xor(a0, 2);
     a1 += simd_shuffle_xor(a1, 1); a1 += simd_shuffle_xor(a1, 2);
     if ((lane & 3u) == 0u) {
-        s_y[sg * 16u + tc0]      = a0;
-        s_y[sg * 16u + tc0 + 8u] = a1;
+        uint i0 = sg * 16u + tc0;
+        uint i1 = i0 + 8u;
+        s_y[i0 ^ (i0 >> 5u)] = a0;
+        s_y[i1 ^ (i1 >> 5u)] = a1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    /* SG 0 executes fused in-register 128-point FWHT * sv_sc + bias directly to y! */
+    /* SG 0 executes fused in-register 128-point FWHT * sv_sc + bias directly to y (0-BC XOR swizzled)! */
     if (sg == 0u) {
         uint off = lane * 4u;
-        float v0 = s_y[off + 0u], v1 = s_y[off + 1u], v2 = s_y[off + 2u], v3 = s_y[off + 3u];
+        uint qtr = lane >> 3u;
+        float v0 = s_y[(off + 0u) ^ qtr], v1 = s_y[(off + 1u) ^ qtr];
+        float v2 = s_y[(off + 2u) ^ qtr], v3 = s_y[(off + 3u) ^ qtr];
         float t0 = v0 + v1, t1 = v0 - v1, t2 = v2 + v3, t3 = v2 - v3;
         v0 = t0 + t2; v1 = t1 + t3; v2 = t0 - t2; v3 = t1 - t3;
         #pragma clang loop unroll(full)
@@ -712,7 +719,7 @@ kernel void be_m5_qmm_exl3_i8_nax(
     bool tn_ok = (tn_tile < p.tn);
     uint cols = min(64u, (p.tn - tn_base) * 16u);
 
-    threadgroup int8_t sW[64][64] __attribute__((aligned(16))); /* 4,096 B = 4.0 KiB! */
+    threadgroup int8_t sW[4096] __attribute__((aligned(16))); /* 2 x [64 x 32] = 4.0 KiB! */
 
     const uint bits2   = (FC_BITS2 != 0u) ? FC_BITS2 : p.bits2;
     const uint variant = (FC_VARIANT != 255u) ? FC_VARIANT : p.variant;
@@ -742,11 +749,10 @@ kernel void be_m5_qmm_exl3_i8_nax(
     const uint _d7   = ((8u * bits2) >> 1u) - (bits2 >> 1u);
 
     constexpr auto desc = matmul2d_descriptor(
-        64, 64, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+        64, 64, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> op;
     using ta_t = tensor<device int8_t, dextents<int, 2>, tensor_inline>;
-    using tw_t = tensor<threadgroup int8_t, extents<int, 64, 64>, tensor_inline>;
-    tw_t tW(&sW[0][0], extents<int, 64, 64>(), array<int, 2>{1, 64});
+    using tw_t = tensor<threadgroup int8_t, extents<int, 32, 64>, tensor_inline>;
     auto ct = op.template get_destination_cooperative_tensor<ta_t, tw_t, int32_t>();
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < ct.get_capacity(); ++i) ct[i] = 0;
@@ -756,7 +762,10 @@ kernel void be_m5_qmm_exl3_i8_nax(
         #pragma clang loop unroll(full)
         for (uint kt = 0u; kt < 4u; ++kt) {
             uint t = tk0 + kt;
-            uint cbase = kt * 16u + k_off;
+            uint half_off = (kt >> 1u) * 2048u;
+            uint cbase = (kt & 1u) * 16u + k_off;
+            threadgroup int8_t *w0_row = sW + half_off + r0 * 32u + cbase;
+            threadgroup int8_t *w1_row = sW + half_off + r1 * 32u + cbase;
             if (tn_ok && t < p.tk) {
                 device const uint *pk = trellis_u32 + (ulong(tn_tile) * p.tk + t) * n_u32;
                 int8_t q0, q1, q2, q3, q4, q5, q6, q7;
@@ -771,7 +780,14 @@ kernel void be_m5_qmm_exl3_i8_nax(
                     q6 = int8_t(clamp(int(rint(exl3_nax_decode_code((wc >> 4u)  & 0xFFFFu, variant) * kInv)), -127, 127));
                     q7 = int8_t(clamp(int(rint(exl3_nax_decode_code(wc & 0xFFFFu, variant) * kInv)), -127, 127));
                 } else {
-                    uint u0 = pk[_w0], u1 = pk[_w1], u2 = pk[_w2];
+                    uint u0, u1;
+                    if (_w1 == _w0 + 1u && ((uintptr_t(pk + _w0) & 7UL) == 0UL)) {
+                        uint2 u01 = *(device const uint2 *)(pk + _w0);
+                        u0 = u01.x; u1 = u01.y;
+                    } else {
+                        u0 = pk[_w0]; u1 = pk[_w1];
+                    }
+                    uint u2 = pk[_w2];
                     uint u3 = (bits2 > 12u) ? pk[_w3] : 0u;
                     q0 = int8_t(clamp(int(rint(exl3_nax_decode_code(exl3_nax_win_state(u0, u1, u2, u3, _b0 + _d0, bits2), variant) * kInv)), -127, 127));
                     q1 = int8_t(clamp(int(rint(exl3_nax_decode_code(exl3_nax_win_state(u0, u1, u2, u3, _b0 + _d1, bits2), variant) * kInv)), -127, 127));
@@ -782,20 +798,23 @@ kernel void be_m5_qmm_exl3_i8_nax(
                     q6 = int8_t(clamp(int(rint(exl3_nax_decode_code(exl3_nax_win_state(u0, u1, u2, u3, _b0 + _d6, bits2), variant) * kInv)), -127, 127));
                     q7 = int8_t(clamp(int(rint(exl3_nax_decode_code(exl3_nax_win_state(u0, u1, u2, u3, _b0 + _d7, bits2), variant) * kInv)), -127, 127));
                 }
-                sW[r0][cbase + 0u] = q0; sW[r0][cbase + 1u] = q1;
-                sW[r0][cbase + 8u] = q2; sW[r0][cbase + 9u] = q3;
-                sW[r1][cbase + 0u] = q4; sW[r1][cbase + 1u] = q5;
-                sW[r1][cbase + 8u] = q6; sW[r1][cbase + 9u] = q7;
+                w0_row[0u] = q0; w0_row[1u] = q1; w0_row[8u] = q2; w0_row[9u] = q3;
+                w1_row[0u] = q4; w1_row[1u] = q5; w1_row[8u] = q6; w1_row[9u] = q7;
             } else {
-                sW[r0][cbase + 0u] = 0; sW[r0][cbase + 1u] = 0;
-                sW[r0][cbase + 8u] = 0; sW[r0][cbase + 9u] = 0;
-                sW[r1][cbase + 0u] = 0; sW[r1][cbase + 1u] = 0;
-                sW[r1][cbase + 8u] = 0; sW[r1][cbase + 9u] = 0;
+                w0_row[0u] = 0; w0_row[1u] = 0; w0_row[8u] = 0; w0_row[9u] = 0;
+                w1_row[0u] = 0; w1_row[1u] = 0; w1_row[8u] = 0; w1_row[9u] = 0;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        ta_t tA(x_i8 + ulong(y_row) * p.K + tk0 * 16u, dextents<int, 2>(64, int(rows)), array<int, 2>{1, int(p.K)});
-        op.run(tA, tW, ct);
+        for (int sub = 0; sub < 2; ++sub) {
+            uint k_sub = tk0 * 16u + uint(sub) * 32u;
+            if (k_sub < p.K) {
+                uint k_cnt = min(32u, p.K - k_sub);
+                ta_t tA(x_i8 + ulong(y_row) * p.K + k_sub, dextents<int, 2>(int(k_cnt), int(rows)), array<int, 2>{1, int(p.K)});
+                tw_t tW(sW + uint(sub) * 2048u, extents<int, 32, 64>());
+                op.run(tA, tW, ct);
+            }
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
@@ -836,9 +855,17 @@ struct MetalExl3Engine {
     id<MTLComputePipelineState> c_deq_bf16[17][3] = {};
     id<MTLComputePipelineState> c_deq_i8[17][3]   = {};
     id<MTLComputePipelineState> c_nax_i8[17][3]   = {};
+    BeMetalAotLibraryCache *aot_cache_ = nullptr;
+    std::unique_ptr<BeMetalAotLibraryCache> owned_aot_;
 
     id<MTLComputePipelineState> mk_fc_lib(id<MTLLibrary> L, const char *nm, uint32_t b2, uint32_t var) {
         if (!dev || !L) return nil;
+        if (aot_cache_) {
+            BeMetalFuncConstants fc;
+            fc.set_u32(0, b2);
+            fc.set_u32(1, var);
+            return aot_cache_->get_pso("exl3", L, nm, (L == lib_nax), fc.values, fc.hash);
+        }
         MTLFunctionConstantValues *fcv = [MTLFunctionConstantValues new];
         [fcv setConstantValue:&b2  type:MTLDataTypeUInt atIndex:0];
         [fcv setConstantValue:&var type:MTLDataTypeUInt atIndex:1];
@@ -895,17 +922,39 @@ struct MetalExl3Engine {
         return p_nax_i8;
     }
 
-    bool init(id<MTLDevice> d, bool has_m5_nax = false) {
+    bool init(id<MTLDevice> d, bool has_m5_nax = false, BeMetalAotLibraryCache *aot_cache = nullptr) {
         dev = d;
+        if (!dev) return false;
+        const bool force_jit = be_metal_force_jit();
+        const char *alt_aot = (!std::getenv("BLOODENGINE_AOT_DIR")) ? std::getenv("BE_METAL_AOT_DIR") : nullptr;
+        owned_aot_.reset();
+        if (!aot_cache && !force_jit) {
+            owned_aot_ = std::make_unique<BeMetalAotLibraryCache>(dev, alt_aot);
+        }
+        aot_cache_ = aot_cache ? aot_cache : owned_aot_.get();
+
         NSError *err = nil;
-        lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalExl3MSL]
-                                options:[[MTLCompileOptions alloc] init]
-                                  error:&err];
+        lib = nil;
+        if (aot_cache_) {
+            BeMetalLoadOptions lo;
+            lo.want_nax = false;
+            lo.fast_math = true;
+            lo.force_jit = force_jit;
+            lo.background_aot_compile = !force_jit;
+            if (alt_aot && alt_aot[0]) lo.aot_dir = alt_aot;
+            lib = aot_cache_->load_library("exl3", kMetalExl3MSL, std::strlen(kMetalExl3MSL), lo, nullptr, &err);
+        }
         if (!lib) {
-            fprintf(stderr, "kMetalExl3MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
+            lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalExl3MSL]
+                                    options:[[MTLCompileOptions alloc] init]
+                                      error:&err];
+        }
+        if (!lib) {
+            fprintf(stderr, "kMetalExl3MSL compile error: %s\n", err ? [[err localizedDescription] UTF8String] : "unknown");
             return false;
         }
         auto mk = [&](const char *nm) -> id<MTLComputePipelineState> {
+            if (aot_cache_) return aot_cache_->get_pso("exl3", lib, nm, false);
             id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:nm]];
             if (!fn) { fprintf(stderr, "Missing EXL3 fn: %s\n", nm); return nil; }
             return [dev newComputePipelineStateWithFunction:fn error:nil];
@@ -922,13 +971,25 @@ struct MetalExl3Engine {
             p_gemv_m1_b8[v]  = c_gemv_m1[8][v]  = mk_fc("be_m_exl3_trellis_gemv_m1", 8u, v);
         }
         p_emb_1d       = mk("be_m_embed_exl3_1d");
-        if (has_m5_nax) {
-            MTLCompileOptions *opts4 = [[MTLCompileOptions alloc] init];
-            opts4.languageVersion = (MTLLanguageVersion)((4u << 16u) | 0u);
+        lib_nax = nil;
+        if (has_m5_nax && be_metal_device_supports_nax(dev)) {
             NSError *err4 = nil;
-            lib_nax = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalExl3NaxMSL]
-                                        options:opts4
-                                          error:&err4];
+            if (aot_cache_) {
+                BeMetalLoadOptions lo4;
+                lo4.want_nax = true;
+                lo4.fast_math = true;
+                lo4.force_jit = force_jit;
+                lo4.background_aot_compile = !force_jit;
+                if (alt_aot && alt_aot[0]) lo4.aot_dir = alt_aot;
+                lib_nax = aot_cache_->load_library("exl3", kMetalExl3NaxMSL, std::strlen(kMetalExl3NaxMSL), lo4, nullptr, &err4);
+            }
+            if (!lib_nax) {
+                MTLCompileOptions *opts4 = [[MTLCompileOptions alloc] init];
+                opts4.languageVersion = (MTLLanguageVersion)((4u << 16u) | 0u);
+                lib_nax = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalExl3NaxMSL]
+                                            options:opts4
+                                              error:&err4];
+            }
             if (lib_nax) {
                 p_nax_i8 = mk_fc_lib(lib_nax, "be_m5_qmm_exl3_i8_nax", 0u, 255u);
                 for (uint32_t v = 0u; v < 3u; ++v) {
@@ -938,6 +999,7 @@ struct MetalExl3Engine {
                 fprintf(stderr, "kMetalExl3NaxMSL compile warning: %s\n", [[err4 localizedDescription] UTF8String]);
             }
         }
+        if (owned_aot_ && !force_jit) (void)owned_aot_->save_archives();
         return (p_rot128 && p_fused_m1_gen && p_gemv_m1 && p_gemv_bm8 && p_deq_bf16 && p_deq_i8 && p_emb_1d);
     }
 };

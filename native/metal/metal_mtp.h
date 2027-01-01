@@ -21,9 +21,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
+#include "../include/be_metal_aot.h"
 
 static const char* kMetalMtpMSL = R"(
 #include <metal_stdlib>
@@ -459,15 +461,37 @@ struct BeMetalNativeMtp {
 
     BeMtpAdaptiveCtrl ctrl;
 
-    bool init_pipelines(id<MTLDevice> dev) {
+    bool init_pipelines(id<MTLDevice> dev, BeMetalAotLibraryCache *aot_cache = nullptr) {
+        if (!dev) return false;
+        const bool force_jit = be_metal_force_jit();
+        const char *alt_aot = (!std::getenv("BLOODENGINE_AOT_DIR")) ? std::getenv("BE_METAL_AOT_DIR") : nullptr;
+        std::unique_ptr<BeMetalAotLibraryCache> local_aot;
+        if (!aot_cache && !force_jit) {
+            local_aot = std::make_unique<BeMetalAotLibraryCache>(dev, alt_aot);
+        }
+        BeMetalAotLibraryCache *eff_aot = aot_cache ? aot_cache : local_aot.get();
+
         NSError* err = nil;
-        id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalMtpMSL]
-                                               options:[[MTLCompileOptions alloc] init] error:&err];
+        id<MTLLibrary> lib = nil;
+        if (eff_aot) {
+            BeMetalLoadOptions lo;
+            lo.want_nax = false;
+            lo.fast_math = true;
+            lo.force_jit = force_jit;
+            lo.background_aot_compile = !force_jit;
+            if (alt_aot && alt_aot[0]) lo.aot_dir = alt_aot;
+            lib = eff_aot->load_library("mtp", kMetalMtpMSL, std::strlen(kMetalMtpMSL), lo, nullptr, &err);
+        }
         if (!lib) {
-            fprintf(stderr, "Metal MTP MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
+            lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalMtpMSL]
+                                    options:[[MTLCompileOptions alloc] init] error:&err];
+        }
+        if (!lib) {
+            fprintf(stderr, "Metal MTP MSL compile error: %s\n", err ? [[err localizedDescription] UTF8String] : "unknown");
             return false;
         }
         auto mk = [&](const char* name) -> id<MTLComputePipelineState> {
+            if (eff_aot) return eff_aot->get_pso("mtp", lib, name, false);
             id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
             return fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
         };
@@ -480,6 +504,7 @@ struct BeMetalNativeMtp {
         p_idx_lm_fp4   = mk("be_m_mtp_idx_lm_fp4");
         p_idx_lm_jh2   = mk("be_m_mtp_idx_lm_jangh2");
         p_argmax_chain = mk("be_m_mtp_argmax_chain");
+        if (local_aot && !force_jit) (void)local_aot->save_archives();
         return p_rms_grp && p_add_bcast && p_cat2 && p_copy_f32 && p_idx_lm_aff && p_idx_lm_bf16 && p_argmax_chain;
     }
 

@@ -34,7 +34,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "metal_bridge.h"
-#include "be_ssd_cache.h"
+#include "../../../native/include/be_ssd_cache.h"
 
 static const char *kBloodEngineMSL =
     "#include <metal_stdlib>\n"
@@ -1673,10 +1673,22 @@ int32_t be_metal_ext_op_verify(uint32_t op_id, be_kernel_probe_t *out_probe)
         ok = ok && (be_ssd_cache_get(&c, 150, out, sizeof(out), &got, &toks) == 1); /* cold oldest evicted */
         ok = ok && (be_ssd_cache_get(&c, 100, out, sizeof(out), &got, &toks) == 0 && out[0] == 0x11); /* parent kept */
         ok = ok && (be_ssd_cache_get(&c, 400, out, sizeof(out), &got, &toks) == 0 && out[0] == 0x44);
+        uint8_t blk_in[4096], blk_out[4096];
+        memset(blk_in, 0x5A, sizeof(blk_in));
+        memset(blk_out, 0, sizeof(blk_out));
+        be_ssd_iov_t w_iov = { blk_in, sizeof(blk_in) };
+        be_ssd_iov_t r_iov = { blk_out, sizeof(blk_out) };
+        const uint64_t blk_hash = 0x4B56344B00000001ULL;
+        const uint64_t mdl_tag  = 0x4D464C4153484B56ULL;
+        ok = ok && (be_ssd_block_put_iov(&c, blk_hash, mdl_tag, &w_iov, 1u) == 0);
+        ok = ok && (be_ssd_block_get_iov(&c, blk_hash, mdl_tag, &r_iov, 1u) == 0 && blk_out[0] == 0x5A && blk_out[4095] == 0x5A);
         be_ssd_cache_stats_t st; be_ssd_cache_get_stats(&c, &st);
-        ok = ok && (st.evictions >= 1 && st.recycled_slabs >= 1 && st.checksum_rejects == 0 && st.used_bytes <= st.budget_bytes);
+        ok = ok && (st.evictions >= 1 && st.recycled_slabs >= 1 && st.checksum_rejects == 0 &&
+                    st.block_writes == 1 && st.block_hits == 1 && st.used_bytes <= st.budget_bytes);
         be_ssd_cache_free(&c);
-        char rm_buf[160];
+        char rm_buf[192];
+        snprintf(rm_buf, sizeof(rm_buf), "%s/blocks/%016llx.bkb", dir, (unsigned long long)blk_hash); (void)unlink(rm_buf);
+        snprintf(rm_buf, sizeof(rm_buf), "%s/blocks", dir); (void)rmdir(rm_buf);
         for (uint32_t s = 0; s < 8; ++s) { snprintf(rm_buf, sizeof(rm_buf), "%s/slab_%05u.bkv", dir, s); (void)unlink(rm_buf); }
         snprintf(rm_buf, sizeof(rm_buf), "%s/manifest.bin", dir); (void)unlink(rm_buf);
         (void)rmdir(dir);

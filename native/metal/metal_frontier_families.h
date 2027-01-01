@@ -47,8 +47,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <utility>
 #include <vector>
+#include "../include/be_metal_aot.h"
 
 /* ============================================================================
  * 1. Metal 3.2 Frontier Model Families Shaders (Apple7–Apple10, 0 B alloca,
@@ -178,7 +180,13 @@ inline float be_ff_t26_decode_one(
         uint ui = col_in_grp / 26u;
         uint rem = col_in_grp - ui * 26u;
         device const uint16_t *p16 = (device const uint16_t *)(grp_ptr + ui * 6u);
-        ulong w48 = ulong(p16[0]) | (ulong(p16[1]) << 16u) | (ulong(p16[2]) << 32u);
+        ulong w48;
+        if ((uintptr_t(p16) & 3UL) == 0UL) {
+            uint lo32 = *(device const uint *)p16;
+            w48 = ulong(lo32) | (ulong(p16[2]) << 32u);
+        } else {
+            w48 = ulong(p16[0]) | (ulong(p16[1]) << 16u) | (ulong(p16[2]) << 32u);
+        }
         ulong hi13 = be_ff_div3p13_u64(w48);
         uint lo13 = uint(w48 - hi13 * 1594323UL);
         return (rem < 13u) ? be_ff_trit_from_u13(lo13, rem)
@@ -186,7 +194,10 @@ inline float be_ff_t26_decode_one(
     } else {
         uint ui = col_in_grp / 20u;
         uint rem = col_in_grp - ui * 20u;
-        uint w32 = ((device const uint *)grp_ptr)[ui];
+        device const uint *pu = (device const uint *)grp_ptr;
+        uint w32 = (((ui & 1u) == 0u) && ((uintptr_t(pu + ui) & 7UL) == 0UL))
+                 ? (*(device const uint2 *)(pu + ui)).x
+                 : pu[ui];
         uint hi10 = be_ff_div59049_u32(w32);
         uint lo10 = w32 - hi10 * 59049u;
         uint half10 = (rem < 10u) ? lo10 : hi10;
@@ -1372,7 +1383,7 @@ struct BeFfMinimaxMsaP {
     uint o_w_per_head;
 };
 
-/* 4a. M=1 Recurrent Step (1 TG = 128 threads per KV group g; 4.1 KiB TG SRAM, 0 B alloca) */
+/* 4a. M=1 Recurrent Step (1 TG = 128 threads per KV group g; 3.0 KiB 0-BC TG SRAM, 0 B alloca) */
 kernel void be_ff_minimax_msa_decay_step(
     device const float *q [[buffer(0)]],       /* [1, H_q, dk] */
     device const float *k [[buffer(1)]],       /* [1, G, dk] */
@@ -1392,10 +1403,9 @@ kernel void be_ff_minimax_msa_decay_step(
     if (g >= p.G || p.dk > 256u || p.dv > 256u) return;
 
     threadgroup float sK[256]; /* 1 KiB */
-    threadgroup float sV[256]; /* 1 KiB */
     threadgroup float sQ[256]; /* 1 KiB */
     threadgroup float sO[256]; /* 1 KiB */
-    threadgroup float sRed[4]; /* 16 B -> total 4,112 B */
+    threadgroup float sRed[4]; /* 16 B -> total 3,088 B (0 BC!) */
 
     float lam = metal::precise::exp(-slopes[g]);
     device const float *kg = k + ulong(g) * p.dk;
@@ -1408,7 +1418,6 @@ kernel void be_ff_minimax_msa_decay_step(
         sK[i] = kv;
         kss = fma(kv, kv, kss);
     }
-    for (uint j = tid; j < p.dv; j += 128u) sV[j] = vg[j];
     kss = simd_sum(kss);
     if (lane == 0u) sRed[sg] = kss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1423,13 +1432,14 @@ kernel void be_ff_minimax_msa_decay_step(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    /* 2. State update: S[g, i, j] = lam * S[g, i, j] + k_norm[i] * v[j] */
+    /* 2. Coalesced state update: S[g, i, j] = lam * S[g, i, j] + k_norm[i] * v[j] (uniform broadcast sK[i] -> 0 BC!) */
     device float *Sg = state + ulong(g) * (ulong(p.dk) * p.dv);
-    uint n_st = p.dk * p.dv;
-    for (uint idx = tid; idx < n_st; idx += 128u) {
-        uint i = idx / p.dv;
-        uint j = idx - i * p.dv;
-        Sg[idx] = fma(sK[i], sV[j], lam * Sg[idx]);
+    for (uint j = tid; j < p.dv; j += 128u) {
+        float vj = vg[j];
+        for (uint i = 0u; i < p.dk; ++i) {
+            ulong off = ulong(i) * p.dv + j;
+            Sg[off] = fma(sK[i], vj, lam * Sg[off]);
+        }
     }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
@@ -1489,8 +1499,8 @@ kernel void be_ff_minimax_msa_decay_step(
     }
 }
 
-/* 4b. M>1 Chunked Prefill (chunk = 16, exact algebraic duality matching token-by-token M=1 recurrence!)
- * 1 TG (128 threads) per KV group g; TG SRAM = 12,112 B (< 12 KiB < 16 KiB), 0 B private alloca. */
+/* 4b. M>1 Chunked Prefill (chunk = 12, exact algebraic duality matching token-by-token M=1 recurrence!)
+ * 1 TG (128 threads) per KV group g; TG SRAM = 6,992 B (<= 8 KiB GOLD, 0 BC!), 0 B private alloca. */
 kernel void be_ff_minimax_msa_chunk_prefill(
     device const float *q [[buffer(0)]],       /* [M, H_q, dk] */
     device const float *k [[buffer(1)]],       /* [M, G, dk] */
@@ -1509,24 +1519,24 @@ kernel void be_ff_minimax_msa_chunk_prefill(
 {
     if (g >= p.G || p.M == 0u || p.dk > 128u || p.dv > 256u) return;
 
-    /* Chunk C = 16: sK[16*132] (8,448 B) + sAtt[16*20] (1,280 B) + sVec[256] (1,024 B) + sPow[32] (128 B)
-     * Total = 10,880 B (< 11 KiB < 16 KiB)! */
-    threadgroup float sK[16 * 132];
-    threadgroup float sAtt[16 * 20];
-    threadgroup float sVec[256];
-    threadgroup float sPow[32]; /* sPow[u] = lam^u for u = 0..16 */
+    /* Chunk C = 12: sK[12*132] (6,336 B) + sVec[128] (512 B) + sAtt[16] (64 B) + sPow[16] (64 B) + sRed[4] (16 B)
+     * Total = 6,992 B (<= 8,192 B GOLD, 0 bank conflicts)! */
+    threadgroup float sK[12 * 132];
+    threadgroup float sVec[128];
+    threadgroup float sAtt[16];
+    threadgroup float sPow[16]; /* sPow[u] = lam^u for u = 0..12 */
     threadgroup float sRed[4];
 
     float slope = slopes[g];
-    if (tid <= 16u) sPow[tid] = metal::precise::exp(-slope * float(tid));
+    if (tid <= 12u) sPow[tid] = metal::precise::exp(-slope * float(tid));
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     device float *Sg = state + ulong(g) * (ulong(p.dk) * p.dv);
     uint hpg = p.H_q / p.G;
     uint h_beg = g * hpg;
 
-    for (uint t0 = 0u; t0 < p.M; t0 += 16u) {
-        uint clen = min(16u, p.M - t0);
+    for (uint t0 = 0u; t0 < p.M; t0 += 12u) {
+        uint clen = min(12u, p.M - t0);
 
         /* 1. Load & RMSNorm all clen keys of this chunk into sK[u, i] */
         for (uint u = 0u; u < clen; ++u) {
@@ -1584,7 +1594,7 @@ kernel void be_ff_minimax_msa_chunk_prefill(
                         dp = fma(sVec[i], sK[r * 132u + i], dp);
                     }
                     dp = simd_sum(dp);
-                    if (lane == 0u) sAtt[u * 20u + r] = dp * sPow[u - r];
+                    if (lane == 0u) sAtt[r] = dp * sPow[u - r];
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1599,7 +1609,7 @@ kernel void be_ff_minimax_msa_chunk_prefill(
                     }
                     float acc = lam_u1 * inter;
                     for (uint r = 0u; r <= u; ++r) {
-                        acc = fma(sAtt[u * 20u + r], v[(ulong(t0 + r) * p.G + g) * p.dv + j], acc);
+                        acc = fma(sAtt[r], v[(ulong(t0 + r) * p.G + g) * p.dv + j], acc);
                     }
                     oh[j] = acc;
                     oss = fma(acc, acc, oss);
@@ -1624,19 +1634,19 @@ kernel void be_ff_minimax_msa_chunk_prefill(
             }
         }
 
-        /* 3. Exact end-of-chunk state update:
+        /* 3. Coalesced end-of-chunk state update (uniform broadcast sK[r, i] -> 0 bank conflicts!):
          * S_next[i, j] = lam^clen * S_prev[i, j] + sum_{r=0}^{clen-1} lam^{clen-1-r} * k_norm[r, i] * v[r, j] */
         float lam_clen = sPow[clen];
-        uint n_st = p.dk * p.dv;
-        for (uint idx = tid; idx < n_st; idx += 128u) {
-            uint i = idx / p.dv;
-            uint j = idx - i * p.dv;
-            float acc = lam_clen * Sg[idx];
-            for (uint r = 0u; r < clen; ++r) {
-                float dk_r = sPow[clen - 1u - r] * sK[r * 132u + i];
-                acc = fma(dk_r, v[(ulong(t0 + r) * p.G + g) * p.dv + j], acc);
+        for (uint j = tid; j < p.dv; j += 128u) {
+            for (uint i = 0u; i < p.dk; ++i) {
+                ulong off = ulong(i) * p.dv + j;
+                float acc = lam_clen * Sg[off];
+                for (uint r = 0u; r < clen; ++r) {
+                    float dk_r = sPow[clen - 1u - r] * sK[r * 132u + i];
+                    acc = fma(dk_r, v[(ulong(t0 + r) * p.G + g) * p.dv + j], acc);
+                }
+                Sg[off] = acc;
             }
-            Sg[idx] = acc;
         }
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
@@ -2510,7 +2520,7 @@ kernel void be_ff_ternary26_gemv_m3(
 }
 
 /* 8b. Metal 3.2 Ternary26 Simdgroup Float8x8->Float8x8 GEMM (M>1, FP32 TG tiles — 0 FP16 loss!)
- * 32x32 output tile, BK=16, 4 SGs (128 threads); sAB aliased with sC -> 5,120 B TG SRAM, 0 B alloca! */
+ * 32x32 output tile, BK=16, 4 SGs (128 threads); sAB aliased with sC -> 4,096 B 0-BC TG SRAM, 0 B alloca! */
 kernel void be_ff_ternary26_gemm_m3(
     device const uint8_t *w_packed [[buffer(0)]], /* [N, K/gs, bytes_per_grp] */
     device const ushort *scales [[buffer(1)]],    /* [N, K/gs] FP16 or BF16 bits */
@@ -2525,10 +2535,10 @@ kernel void be_ff_ternary26_gemm_m3(
     uint n0 = tgid.x * 32u;
     if (m0 >= p.M || n0 >= p.N) return;
 
-    /* Aliased TG SRAM: sA[32*20] (2,560 B) + sB[32*20] (2,560 B) = 5,120 B (hosts sC[32*36] = 4,608 B!) */
-    threadgroup float sAB[2 * 32 * 20] __attribute__((aligned(16)));
+    /* Aliased 0-BC TG SRAM: sA[32*16] (2,048 B) + sB[32*16] (2,048 B) = 4,096 B (hosts sC[32*32] = 4,096 B!) */
+    threadgroup float sAB[1024] __attribute__((aligned(16)));
     threadgroup float *sA = sAB;
-    threadgroup float *sB = sAB + 32 * 20;
+    threadgroup float *sB = sAB + 512u;
 
     uint n_grps = (p.K + p.gs - 1u) / p.gs;
     ulong row_bytes = ulong(n_grps) * p.bytes_per_grp;
@@ -2543,14 +2553,14 @@ kernel void be_ff_ternary26_gemm_m3(
     for (uint k0 = 0u; k0 < p.K; k0 += 16u) {
         uint g = k0 / p.gs;
         uint in_g = k0 - g * p.gs;
-        /* 128 threads load 32x16 = 512 elements -> 4 elements/thread */
+        /* 128 threads load 32x16 = 512 elements -> 4 unit-stride 128-wide passes (1-way 0 BC!) */
         for (uint idx = tid; idx < 512u; idx += 128u) {
             uint r = idx >> 4u;
             uint c = idx & 15u;
             uint gm = m0 + r;
             uint gn = n0 + r;
             uint gk = k0 + c;
-            sA[r * 20u + c] = (gm < p.M && gk < p.K) ? x[ulong(gm) * p.K + gk] : 0.0f;
+            sA[idx] = (gm < p.M && gk < p.K) ? x[ulong(gm) * p.K + gk] : 0.0f;
 
             float wv = 0.0f;
             if (gn < p.N && gk < p.K) {
@@ -2559,17 +2569,17 @@ kernel void be_ff_ternary26_gemm_m3(
                 float sc = (p.scale_is_bf16 != 0u) ? be_ff_bf16_bits_to_f32(raw_s) : float(as_type<half>(raw_s));
                 wv = be_ff_t26_decode_one(gp, in_g + c, p.pack_mode) * sc;
             }
-            sB[r * 20u + c] = wv;
+            sB[idx] = wv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma clang loop unroll(full)
         for (uint kk = 0u; kk < 16u; kk += 8u) {
             simdgroup_float8x8 a0, a1, b0, b1;
-            simdgroup_load(a0, sA + sg_r * 20u + kk, 20u);
-            simdgroup_load(a1, sA + (sg_r + 8u) * 20u + kk, 20u);
-            simdgroup_load(b0, sB + sg_c * 20u + kk, 20u, ulong2(0, 0), true);
-            simdgroup_load(b1, sB + (sg_c + 8u) * 20u + kk, 20u, ulong2(0, 0), true);
+            simdgroup_load(a0, sA + sg_r * 16u + kk, 16u);
+            simdgroup_load(a1, sA + (sg_r + 8u) * 16u + kk, 16u);
+            simdgroup_load(b0, sB + sg_c * 16u + kk, 16u, ulong2(0, 0), true);
+            simdgroup_load(b1, sB + (sg_c + 8u) * 16u + kk, 16u, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(c00, a0, b0, c00);
             simdgroup_multiply_accumulate(c01, a0, b1, c01);
             simdgroup_multiply_accumulate(c10, a1, b0, c10);
@@ -2578,11 +2588,11 @@ kernel void be_ff_ternary26_gemm_m3(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    threadgroup float *sC = sAB; /* 32 * 36 * 4 = 4,608 B fits inside 5,120 B */
-    simdgroup_store(c00, sC + sg_r * 36u + sg_c, 36u);
-    simdgroup_store(c01, sC + sg_r * 36u + sg_c + 8u, 36u);
-    simdgroup_store(c10, sC + (sg_r + 8u) * 36u + sg_c, 36u);
-    simdgroup_store(c11, sC + (sg_r + 8u) * 36u + sg_c + 8u, 36u);
+    threadgroup float *sC = sAB;
+    simdgroup_store(c00, sC + sg_r * 32u + sg_c, 32u);
+    simdgroup_store(c01, sC + sg_r * 32u + sg_c + 8u, 32u);
+    simdgroup_store(c10, sC + (sg_r + 8u) * 32u + sg_c, 32u);
+    simdgroup_store(c11, sC + (sg_r + 8u) * 32u + sg_c + 8u, 32u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint idx = tid; idx < 1024u; idx += 128u) {
@@ -2590,7 +2600,7 @@ kernel void be_ff_ternary26_gemm_m3(
         uint c = idx & 31u;
         uint gm = m0 + r;
         uint gn = n0 + c;
-        if (gm < p.M && gn < p.N) y[ulong(gm) * p.N + gn] = sC[r * 36u + c];
+        if (gm < p.M && gn < p.N) y[ulong(gm) * p.N + gn] = sC[idx];
     }
 }
 
@@ -2609,6 +2619,12 @@ inline uint be_ff_read_bits_u32(device const uint *qdata, uint bit_pos, uint bit
     uint wi = bit_pos >> 5u;
     uint sh = bit_pos & 31u;
     uint mask = (1u << bits) - 1u;
+    if ((uintptr_t(qdata + wi) & 7UL) == 0UL) {
+        uint2 w01 = *(device const uint2 *)(qdata + wi);
+        uint v = w01.x >> sh;
+        if (sh + bits > 32u) v |= w01.y << (32u - sh);
+        return v & mask;
+    }
     uint v = qdata[wi] >> sh;
     if (sh + bits > 32u) v |= qdata[wi + 1u] << (32u - sh);
     return v & mask;
@@ -2651,13 +2667,16 @@ kernel void be_ff_jangtq_gemv_m3(
         uint k_base = g * 64u;
         uint c0 = lane * 2u;
         uint c1 = c0 + 1u;
-        if (k_base + c0 < p.K) {
+        if (k_base + c1 < p.K) {
+            device const float *xp = xr + k_base + c0;
+            float2 xv = ((uintptr_t(xp) & 7UL) == 0UL) ? *(device const float2 *)xp : float2(xp[0], xp[1]);
+            uint q0 = be_ff_read_bits_u32(qdata, boff + c0 * bits, bits);
+            uint q1 = be_ff_read_bits_u32(qdata, boff + c1 * bits, bits);
+            total = fma(fma(float(q0), sc, zp), xv.x, total);
+            total = fma(fma(float(q1), sc, zp), xv.y, total);
+        } else if (k_base + c0 < p.K) {
             uint q0 = be_ff_read_bits_u32(qdata, boff + c0 * bits, bits);
             total = fma(fma(float(q0), sc, zp), xr[k_base + c0], total);
-        }
-        if (k_base + c1 < p.K) {
-            uint q1 = be_ff_read_bits_u32(qdata, boff + c1 * bits, bits);
-            total = fma(fma(float(q1), sc, zp), xr[k_base + c1], total);
         }
     }
     total = simd_sum(total);
@@ -2665,7 +2684,7 @@ kernel void be_ff_jangtq_gemv_m3(
 }
 
 /* 9b. Metal 3.2 JANGTQ `.qbits` Simdgroup Float8x8 GEMM (32x32 tile, BK=16 sub-tiles of 64-elem block!)
- * Aliased TG SRAM: sA[32*20] + sB[32*20] = 5,120 B (0 FP16 loss -> ~1e-6 accuracy!), 0 B private alloca! */
+ * Aliased 0-BC TG SRAM: sA[32*16] + sB[32*16] = 4,096 B (0 FP16 loss -> ~1e-6 accuracy!), 0 B private alloca! */
 kernel void be_ff_jangtq_gemm_m3(
     device const uint *qdata [[buffer(0)]],
     device const uint8_t *qbits [[buffer(1)]],
@@ -2683,9 +2702,9 @@ kernel void be_ff_jangtq_gemm_m3(
     uint n0 = tgid.x * 32u;
     if (m0 >= p.M || n0 >= p.N) return;
 
-    threadgroup float sAB[2 * 32 * 20] __attribute__((aligned(16))); /* 5,120 B */
+    threadgroup float sAB[1024] __attribute__((aligned(16))); /* 4,096 B (0 BC!) */
     threadgroup float *sA = sAB;
-    threadgroup float *sB = sAB + 32 * 20;
+    threadgroup float *sB = sAB + 512u;
 
     uint n_blk = (p.K + 63u) >> 6u;
     uint sg_r = (sg >> 1u) * 16u;
@@ -2696,48 +2715,60 @@ kernel void be_ff_jangtq_gemm_m3(
     simdgroup_float8x8 c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    /* 128 threads over 32 rows x 16 cols: 4 threads per row, each thread handles 4 consecutive cols! */
-    uint lr = tid >> 2u;     /* 0..31 */
-    uint chunk4 = tid & 3u;  /* 0..3 */
-    uint c_beg = chunk4 * 4u;
-    uint gm = m0 + lr;
-    uint gn = n0 + lr;
+    /* 128 threads over 32 rows x 16 cols in 4 unit-stride 128-wide passes (r0..r3 = r_base + 0/8/16/24, lc = tid & 15) */
+    uint r_base = tid >> 4u; /* 0..7 */
+    uint lc = tid & 15u;     /* 0..15 */
 
     for (uint g = 0u; g < n_blk; ++g) {
         uint blk_k0 = g * 64u;
-        uint bits = 4u, boff = 0u;
-        float sc = 0.0f, zp = 0.0f;
-        if (gn < p.N) {
-            ulong b_idx = ulong(gn) * n_blk + g;
-            bits = be_ff_qbits_for_block(qbits, b_idx);
-            boff = bit_offsets[b_idx];
-            sc = float(scales[b_idx]);
-            zp = float(zeros[b_idx]);
-        }
+        uint bits0 = 4u, bits1 = 4u, bits2 = 4u, bits3 = 4u;
+        uint boff0 = 0u, boff1 = 0u, boff2 = 0u, boff3 = 0u;
+        float sc0 = 0.0f, sc1 = 0.0f, sc2 = 0.0f, sc3 = 0.0f;
+        float zp0 = 0.0f, zp1 = 0.0f, zp2 = 0.0f, zp3 = 0.0f;
+        #define JANGTQ_LD_META(ROFF, BITS, BOFF, SC, ZP) do { \
+            uint gn_t = n0 + r_base + (ROFF); \
+            if (gn_t < p.N) { \
+                ulong b_idx = ulong(gn_t) * n_blk + g; \
+                (BITS) = be_ff_qbits_for_block(qbits, b_idx); \
+                (BOFF) = bit_offsets[b_idx]; \
+                (SC)   = float(scales[b_idx]); \
+                (ZP)   = float(zeros[b_idx]); \
+            } \
+        } while (0)
+        JANGTQ_LD_META( 0u, bits0, boff0, sc0, zp0);
+        JANGTQ_LD_META( 8u, bits1, boff1, sc1, zp1);
+        JANGTQ_LD_META(16u, bits2, boff2, sc2, zp2);
+        JANGTQ_LD_META(24u, bits3, boff3, sc3, zp3);
+        #undef JANGTQ_LD_META
 
         for (uint sub = 0u; sub < 64u; sub += 16u) {
-            uint k0 = blk_k0 + sub;
-            for (uint i = 0u; i < 4u; ++i) {
-                uint lc = c_beg + i;
-                uint gk = k0 + lc;
-                sA[lr * 20u + lc] = (gm < p.M && gk < p.K) ? x[ulong(gm) * p.K + gk] : 0.0f;
-
-                float wv = 0.0f;
-                if (gn < p.N && gk < p.K) {
-                    uint q = be_ff_read_bits_u32(qdata, boff + (sub + lc) * bits, bits);
-                    wv = fma(float(q), sc, zp);
-                }
-                sB[lr * 20u + lc] = wv;
-            }
+            uint gk = blk_k0 + sub + lc;
+            #define JANGTQ_STAGE_PASS(PASS, ROFF, BITS, BOFF, SC, ZP) do { \
+                uint idx = tid + (PASS) * 128u; \
+                uint gm_t = m0 + r_base + (ROFF); \
+                uint gn_t = n0 + r_base + (ROFF); \
+                sA[idx] = (gm_t < p.M && gk < p.K) ? x[ulong(gm_t) * p.K + gk] : 0.0f; \
+                float wv = 0.0f; \
+                if (gn_t < p.N && gk < p.K) { \
+                    uint q = be_ff_read_bits_u32(qdata, (BOFF) + (sub + lc) * (BITS), (BITS)); \
+                    wv = fma(float(q), (SC), (ZP)); \
+                } \
+                sB[idx] = wv; \
+            } while (0)
+            JANGTQ_STAGE_PASS(0u,  0u, bits0, boff0, sc0, zp0);
+            JANGTQ_STAGE_PASS(1u,  8u, bits1, boff1, sc1, zp1);
+            JANGTQ_STAGE_PASS(2u, 16u, bits2, boff2, sc2, zp2);
+            JANGTQ_STAGE_PASS(3u, 24u, bits3, boff3, sc3, zp3);
+            #undef JANGTQ_STAGE_PASS
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             #pragma clang loop unroll(full)
             for (uint kk = 0u; kk < 16u; kk += 8u) {
                 simdgroup_float8x8 a0, a1, b0, b1;
-                simdgroup_load(a0, sA + sg_r * 20u + kk, 20u);
-                simdgroup_load(a1, sA + (sg_r + 8u) * 20u + kk, 20u);
-                simdgroup_load(b0, sB + sg_c * 20u + kk, 20u, ulong2(0, 0), true);
-                simdgroup_load(b1, sB + (sg_c + 8u) * 20u + kk, 20u, ulong2(0, 0), true);
+                simdgroup_load(a0, sA + sg_r * 16u + kk, 16u);
+                simdgroup_load(a1, sA + (sg_r + 8u) * 16u + kk, 16u);
+                simdgroup_load(b0, sB + sg_c * 16u + kk, 16u, ulong2(0, 0), true);
+                simdgroup_load(b1, sB + (sg_c + 8u) * 16u + kk, 16u, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(c00, a0, b0, c00);
                 simdgroup_multiply_accumulate(c01, a0, b1, c01);
                 simdgroup_multiply_accumulate(c10, a1, b0, c10);
@@ -2747,11 +2778,11 @@ kernel void be_ff_jangtq_gemm_m3(
         }
     }
 
-    threadgroup float *sC = sAB; /* 32 * 36 * 4 = 4,608 B fits inside 5,120 B */
-    simdgroup_store(c00, sC + sg_r * 36u + sg_c, 36u);
-    simdgroup_store(c01, sC + sg_r * 36u + sg_c + 8u, 36u);
-    simdgroup_store(c10, sC + (sg_r + 8u) * 36u + sg_c, 36u);
-    simdgroup_store(c11, sC + (sg_r + 8u) * 36u + sg_c + 8u, 36u);
+    threadgroup float *sC = sAB;
+    simdgroup_store(c00, sC + sg_r * 32u + sg_c, 32u);
+    simdgroup_store(c01, sC + sg_r * 32u + sg_c + 8u, 32u);
+    simdgroup_store(c10, sC + (sg_r + 8u) * 32u + sg_c, 32u);
+    simdgroup_store(c11, sC + (sg_r + 8u) * 32u + sg_c + 8u, 32u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint idx = tid; idx < 1024u; idx += 128u) {
@@ -2759,7 +2790,7 @@ kernel void be_ff_jangtq_gemm_m3(
         uint c = idx & 31u;
         uint ogm = m0 + r;
         uint ogn = n0 + c;
-        if (ogm < p.M && ogn < p.N) y[ulong(ogm) * p.N + ogn] = sC[r * 36u + c];
+        if (ogm < p.M && ogn < p.N) y[ulong(ogm) * p.N + ogn] = sC[idx];
     }
 }
 
@@ -2825,16 +2856,35 @@ kernel void be_ff_moe3d_nvfp4_m3(
             uint kb = g * 16u;
             uint b_off = g * 8u;
             float gacc = 0.0f;
-            #pragma clang loop unroll(full)
-            for (uint j = 0u; j < 8u; ++j) {
-                uint k0 = kb + j * 2u;
-                if (k0 + 1u < p.K) {
-                    uint8_t pk = wr[b_off + j];
-                    gacc = fma(be_ff_e2m1(uint(pk & 0x0Fu)), xr[k0], gacc);
-                    gacc = fma(be_ff_e2m1(uint(pk >> 4u)),   xr[k0 + 1u], gacc);
-                } else if (k0 < p.K) {
-                    uint8_t pk = wr[b_off + j];
-                    gacc = fma(be_ff_e2m1(uint(pk & 0x0Fu)), xr[k0], gacc);
+            if (kb + 15u < p.K && ((uintptr_t(wr + b_off) & 7UL) == 0UL) && ((uintptr_t(xr + kb) & 7UL) == 0UL)) {
+                uint2 pk2 = *(device const uint2 *)(wr + b_off);
+                device const float2 *x2 = (device const float2 *)(xr + kb);
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint pk = (pk2.x >> (j * 8u)) & 0xFFu;
+                    float2 xv = x2[j];
+                    gacc = fma(be_ff_e2m1(pk & 0x0Fu), xv.x, gacc);
+                    gacc = fma(be_ff_e2m1(pk >> 4u),   xv.y, gacc);
+                }
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint pk = (pk2.y >> (j * 8u)) & 0xFFu;
+                    float2 xv = x2[4u + j];
+                    gacc = fma(be_ff_e2m1(pk & 0x0Fu), xv.x, gacc);
+                    gacc = fma(be_ff_e2m1(pk >> 4u),   xv.y, gacc);
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 8u; ++j) {
+                    uint k0 = kb + j * 2u;
+                    if (k0 + 1u < p.K) {
+                        uint8_t pk = wr[b_off + j];
+                        gacc = fma(be_ff_e2m1(uint(pk & 0x0Fu)), xr[k0], gacc);
+                        gacc = fma(be_ff_e2m1(uint(pk >> 4u)),   xr[k0 + 1u], gacc);
+                    } else if (k0 < p.K) {
+                        uint8_t pk = wr[b_off + j];
+                        gacc = fma(be_ff_e2m1(uint(pk & 0x0Fu)), xr[k0], gacc);
+                    }
                 }
             }
             acc = fma(gacc, bsc, acc);
@@ -3058,7 +3108,13 @@ inline float be_ff_nax_t26_decode_one(
         uint ui = col_in_grp / 26u;
         uint rem = col_in_grp - ui * 26u;
         device const uint16_t *p16 = (device const uint16_t *)(grp_ptr + ui * 6u);
-        ulong w48 = ulong(p16[0]) | (ulong(p16[1]) << 16u) | (ulong(p16[2]) << 32u);
+        ulong w48;
+        if ((uintptr_t(p16) & 3UL) == 0UL) {
+            uint lo32 = *(device const uint *)p16;
+            w48 = ulong(lo32) | (ulong(p16[2]) << 32u);
+        } else {
+            w48 = ulong(p16[0]) | (ulong(p16[1]) << 16u) | (ulong(p16[2]) << 32u);
+        }
         ulong hi13 = be_ff_nax_div3p13_u64(w48);
         uint lo13 = uint(w48 - hi13 * 1594323UL);
         return (rem < 13u) ? be_ff_nax_trit_from_u13(lo13, rem)
@@ -3066,7 +3122,10 @@ inline float be_ff_nax_t26_decode_one(
     } else {
         uint ui = col_in_grp / 20u;
         uint rem = col_in_grp - ui * 20u;
-        uint w32 = ((device const uint *)grp_ptr)[ui];
+        device const uint *pu = (device const uint *)grp_ptr;
+        uint w32 = (((ui & 1u) == 0u) && ((uintptr_t(pu + ui) & 7UL) == 0UL))
+                 ? (*(device const uint2 *)(pu + ui)).x
+                 : pu[ui];
         uint hi10 = be_ff_nax_div59049_u32(w32);
         uint lo10 = w32 - hi10 * 59049u;
         uint half10 = (rem < 10u) ? lo10 : hi10;
@@ -3101,7 +3160,7 @@ kernel void be_ff_ternary26_gemm_nax(
 {
     uint n0 = tgid.x * 64u;
     uint m0 = tgid.y * 64u;
-    if (m0 >= p.M || n0 >= p.N) return;
+    if (m0 >= p.M || n0 >= p.N || p.K == 0u) return;
 
     threadgroup half sA[64 * 36] __attribute__((aligned(16))); /* 4,608 B */
     threadgroup half sB[64 * 36] __attribute__((aligned(16))); /* 4,608 B */
@@ -3109,6 +3168,8 @@ kernel void be_ff_ternary26_gemm_nax(
 
     uint n_grps = (p.K + p.gs - 1u) / p.gs;
     ulong row_bytes = ulong(n_grps) * p.bytes_per_grp;
+    uint rows = min(64u, p.M - m0);
+    uint cols = min(64u, p.N - n0);
 
     constexpr auto desc = matmul2d_descriptor(
         64, 64, 32, false, true, true,
@@ -3117,10 +3178,6 @@ kernel void be_ff_ternary26_gemm_nax(
     using tg_t = tensor<threadgroup half, extents<int, 32, 64>, tensor_inline>;
     auto ct_k = op.get_destination_cooperative_tensor<tg_t, tg_t, float>();
     auto ct_acc = op.get_destination_cooperative_tensor<tg_t, tg_t, float>();
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < ct_acc.get_capacity(); ++i) {
-        if (ct_acc.is_valid_element(i)) ct_acc[i] = 0.0f;
-    }
 
     for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
         uint g = k0 / p.gs;
@@ -3157,28 +3214,26 @@ kernel void be_ff_ternary26_gemm_nax(
         tg_t tA(sA, extents<int, 32, 64>(), array<int, 2>{1, 36});
         tg_t tB(sB, extents<int, 32, 64>(), array<int, 2>{1, 36});
         op.run(tA, tB, ct_k);
+        const bool is_first = (k0 == 0u);
+        const bool is_last  = (k0 + 32u >= p.K);
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < ct_k.get_capacity(); ++i) {
             if (ct_k.is_valid_element(i)) {
                 auto idx = ct_k.get_multidimensional_index(i);
-                ct_acc[i] = fma(ct_k[i], sRowSc[uint(idx[0])], ct_acc[i]);
+                uint lc = uint(idx[0]);
+                float prev = is_first ? 0.0f : ct_acc[i];
+                float v = fma(ct_k[i], sRowSc[lc], prev);
+                if (is_last) {
+                    uint lr = uint(idx[1]);
+                    if (lr < rows && lc < cols) {
+                        y[ulong(m0 + lr) * p.N + (n0 + lc)] = v;
+                    }
+                } else {
+                    ct_acc[i] = v;
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    uint rows = min(64u, p.M - m0);
-    uint cols = min(64u, p.N - n0);
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < ct_acc.get_capacity(); ++i) {
-        if (ct_acc.is_valid_element(i)) {
-            auto idx = ct_acc.get_multidimensional_index(i);
-            uint lr = uint(idx[1]);
-            uint lc = uint(idx[0]);
-            if (lr < rows && lc < cols) {
-                y[ulong(m0 + lr) * p.N + (n0 + lc)] = ct_acc[i];
-            }
-        }
     }
 }
 
@@ -3202,14 +3257,14 @@ struct BeFfMoe3dNaxP {
     uint apply_weights;
 };
 
-/* Helper: collect next batch of up to 64 routes matching expert `ex` into sRoutes/sWts */
-inline uint be_ff_nax_collect_routes(
+/* Helper: collect next batch of up to 64 routes matching expert `ex` into sRoutes/sWts (value-returned index = 0 B alloca!) */
+inline uint2 be_ff_nax_collect_routes(
     device const int32_t *expert_ids,
     device const float *expert_w,
     uint total_routes,
     uint ex,
     uint apply_weights,
-    thread uint &r_cursor,
+    uint r_cursor,
     threadgroup uint *sRoutes,
     threadgroup float *sWts,
     threadgroup uint *sSgCnt,
@@ -3252,7 +3307,7 @@ inline uint be_ff_nax_collect_routes(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    return cnt;
+    return uint2(cnt, r_cursor);
 }
 
 /* 10d. M5 NAX 3D MoE NVFP4 (E2M1 * E4M3FN is 0-ULP exact in half; global_sc applied in FP32 epilogue!) */
@@ -3272,7 +3327,7 @@ kernel void be_ff_moe3d_nvfp4_nax(
 {
     uint n0 = tgid.x * 64u;
     uint ex = tgid.y;
-    if (n0 >= p.N || ex >= p.E) return;
+    if (n0 >= p.N || ex >= p.E || p.K == 0u) return;
 
     threadgroup half sA[64 * 36] __attribute__((aligned(16))); /* 4,608 B */
     threadgroup half sB[64 * 36] __attribute__((aligned(16))); /* 4,608 B */
@@ -3294,8 +3349,10 @@ kernel void be_ff_moe3d_nvfp4_nax(
 
     uint r_cursor = 0u;
     while (r_cursor < total_routes) {
-        uint cnt = be_ff_nax_collect_routes(expert_ids, expert_w, total_routes, ex, p.apply_weights,
+        uint2 rc = be_ff_nax_collect_routes(expert_ids, expert_w, total_routes, ex, p.apply_weights,
                                             r_cursor, sRoutes, sWts, sSgCnt, tid, lane, sg);
+        uint cnt = rc.x;
+        r_cursor = rc.y;
         if (cnt == 0u) break;
 
         auto ct = op.get_destination_cooperative_tensor<tg_t, tg_t, float>();
@@ -3314,7 +3371,10 @@ kernel void be_ff_moe3d_nvfp4_nax(
                 if (r < cnt && gk < p.K) {
                     uint route = sRoutes[r];
                     uint x_row = (p.x_per_route != 0u) ? route : (route / p.top_k);
-                    xv = x[ulong(x_row) * p.K + gk];
+                    device const float *xp = x + ulong(x_row) * p.K + gk;
+                    xv = (((c & 1u) == 0u) && (gk + 1u < p.K) && ((uintptr_t(xp) & 7UL) == 0UL))
+                       ? (*(device const float2 *)xp).x
+                       : (*xp);
                 }
                 sA[r * 36u + c] = half(clamp(xv, -65504.0f, 65504.0f));
 
@@ -3376,7 +3436,7 @@ kernel void be_ff_moe3d_blockfp8_nax(
 {
     uint n0 = tgid.x * 64u;
     uint ex = tgid.y;
-    if (n0 >= p.N || ex >= p.E) return;
+    if (n0 >= p.N || ex >= p.E || p.K == 0u) return;
 
     threadgroup half sA[64 * 36] __attribute__((aligned(16)));
     threadgroup half sB[64 * 36] __attribute__((aligned(16)));
@@ -3401,16 +3461,14 @@ kernel void be_ff_moe3d_blockfp8_nax(
 
     uint r_cursor = 0u;
     while (r_cursor < total_routes) {
-        uint cnt = be_ff_nax_collect_routes(expert_ids, expert_w, total_routes, ex, p.apply_weights,
+        uint2 rc = be_ff_nax_collect_routes(expert_ids, expert_w, total_routes, ex, p.apply_weights,
                                             r_cursor, sRoutes, sWts, sSgCnt, tid, lane, sg);
+        uint cnt = rc.x;
+        r_cursor = rc.y;
         if (cnt == 0u) break;
 
         auto ct_k = op.get_destination_cooperative_tensor<tg_t, tg_t, float>();
         auto ct_acc = op.get_destination_cooperative_tensor<tg_t, tg_t, float>();
-        #pragma clang loop unroll(full)
-        for (uint16_t i = 0; i < ct_acc.get_capacity(); ++i) {
-            if (ct_acc.is_valid_element(i)) ct_acc[i] = 0.0f;
-        }
 
         for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
             if (tid < 64u) {
@@ -3445,33 +3503,33 @@ kernel void be_ff_moe3d_blockfp8_nax(
             tg_t tA(sA, extents<int, 32, 64>(), array<int, 2>{1, 36});
             tg_t tB(sB, extents<int, 32, 64>(), array<int, 2>{1, 36});
             op.run(tA, tB, ct_k);
+            const bool is_first = (k0 == 0u);
+            const bool is_last  = (k0 + 32u >= p.K);
             #pragma clang loop unroll(full)
             for (uint16_t i = 0; i < ct_k.get_capacity(); ++i) {
                 if (ct_k.is_valid_element(i)) {
                     auto idx = ct_k.get_multidimensional_index(i);
-                    ct_acc[i] = fma(ct_k[i], sRowSc[uint(idx[0])], ct_acc[i]);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
-        #pragma clang loop unroll(full)
-        for (uint16_t i = 0; i < ct_acc.get_capacity(); ++i) {
-            if (ct_acc.is_valid_element(i)) {
-                auto idx = ct_acc.get_multidimensional_index(i);
-                uint lr = uint(idx[1]);
-                uint lc = uint(idx[0]);
-                if (lr < cnt && lc < cols) {
-                    uint route = sRoutes[lr];
-                    float val = ct_acc[i] * sWts[lr];
-                    if (p.reduce_topk != 0u) {
-                        uint tok = route / p.top_k;
-                        atomic_fetch_add_explicit(out + ulong(tok) * p.N + (n0 + lc), val, memory_order_relaxed);
+                    uint lc = uint(idx[0]);
+                    float prev = is_first ? 0.0f : ct_acc[i];
+                    float acc_v = fma(ct_k[i], sRowSc[lc], prev);
+                    if (is_last) {
+                        uint lr = uint(idx[1]);
+                        if (lr < cnt && lc < cols) {
+                            uint route = sRoutes[lr];
+                            float val = acc_v * sWts[lr];
+                            if (p.reduce_topk != 0u) {
+                                uint tok = route / p.top_k;
+                                atomic_fetch_add_explicit(out + ulong(tok) * p.N + (n0 + lc), val, memory_order_relaxed);
+                            } else {
+                                atomic_store_explicit(out + ulong(route) * p.N + (n0 + lc), val, memory_order_relaxed);
+                            }
+                        }
                     } else {
-                        atomic_store_explicit(out + ulong(route) * p.N + (n0 + lc), val, memory_order_relaxed);
+                        ct_acc[i] = acc_v;
                     }
                 }
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -3494,7 +3552,7 @@ kernel void be_ff_moe3d_mxfp8_nax(
 {
     uint n0 = tgid.x * 64u;
     uint ex = tgid.y;
-    if (n0 >= p.N || ex >= p.E) return;
+    if (n0 >= p.N || ex >= p.E || p.K == 0u) return;
 
     threadgroup half sA[64 * 36] __attribute__((aligned(16)));
     threadgroup half sB[64 * 36] __attribute__((aligned(16)));
@@ -3515,16 +3573,14 @@ kernel void be_ff_moe3d_mxfp8_nax(
 
     uint r_cursor = 0u;
     while (r_cursor < total_routes) {
-        uint cnt = be_ff_nax_collect_routes(expert_ids, expert_w, total_routes, ex, p.apply_weights,
+        uint2 rc = be_ff_nax_collect_routes(expert_ids, expert_w, total_routes, ex, p.apply_weights,
                                             r_cursor, sRoutes, sWts, sSgCnt, tid, lane, sg);
+        uint cnt = rc.x;
+        r_cursor = rc.y;
         if (cnt == 0u) break;
 
         auto ct_k = op.get_destination_cooperative_tensor<tg_t, tg_t, float>();
         auto ct_acc = op.get_destination_cooperative_tensor<tg_t, tg_t, float>();
-        #pragma clang loop unroll(full)
-        for (uint16_t i = 0; i < ct_acc.get_capacity(); ++i) {
-            if (ct_acc.is_valid_element(i)) ct_acc[i] = 0.0f;
-        }
 
         for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
             uint g = k0 >> 5u;
@@ -3557,33 +3613,33 @@ kernel void be_ff_moe3d_mxfp8_nax(
             tg_t tA(sA, extents<int, 32, 64>(), array<int, 2>{1, 36});
             tg_t tB(sB, extents<int, 32, 64>(), array<int, 2>{1, 36});
             op.run(tA, tB, ct_k);
+            const bool is_first = (k0 == 0u);
+            const bool is_last  = (k0 + 32u >= p.K);
             #pragma clang loop unroll(full)
             for (uint16_t i = 0; i < ct_k.get_capacity(); ++i) {
                 if (ct_k.is_valid_element(i)) {
                     auto idx = ct_k.get_multidimensional_index(i);
-                    ct_acc[i] = fma(ct_k[i], sRowSc[uint(idx[0])], ct_acc[i]);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
-        #pragma clang loop unroll(full)
-        for (uint16_t i = 0; i < ct_acc.get_capacity(); ++i) {
-            if (ct_acc.is_valid_element(i)) {
-                auto idx = ct_acc.get_multidimensional_index(i);
-                uint lr = uint(idx[1]);
-                uint lc = uint(idx[0]);
-                if (lr < cnt && lc < cols) {
-                    uint route = sRoutes[lr];
-                    float val = ct_acc[i] * sWts[lr];
-                    if (p.reduce_topk != 0u) {
-                        uint tok = route / p.top_k;
-                        atomic_fetch_add_explicit(out + ulong(tok) * p.N + (n0 + lc), val, memory_order_relaxed);
+                    uint lc = uint(idx[0]);
+                    float prev = is_first ? 0.0f : ct_acc[i];
+                    float acc_v = fma(ct_k[i], sRowSc[lc], prev);
+                    if (is_last) {
+                        uint lr = uint(idx[1]);
+                        if (lr < cnt && lc < cols) {
+                            uint route = sRoutes[lr];
+                            float val = acc_v * sWts[lr];
+                            if (p.reduce_topk != 0u) {
+                                uint tok = route / p.top_k;
+                                atomic_fetch_add_explicit(out + ulong(tok) * p.N + (n0 + lc), val, memory_order_relaxed);
+                            } else {
+                                atomic_store_explicit(out + ulong(route) * p.N + (n0 + lc), val, memory_order_relaxed);
+                            }
+                        }
                     } else {
-                        atomic_store_explicit(out + ulong(route) * p.N + (n0 + lc), val, memory_order_relaxed);
+                        ct_acc[i] = acc_v;
                     }
                 }
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -4053,18 +4109,40 @@ struct BeFrontierFamiliesCtx {
 
     id<MTLBuffer> dummy = nil;
 
-    bool init(id<MTLDevice> existing_dev = nil, id<MTLCommandQueue> existing_q = nil) {
+    bool init(id<MTLDevice> existing_dev = nil, id<MTLCommandQueue> existing_q = nil, BeMetalAotLibraryCache *aot_cache = nullptr) {
         dev = existing_dev ? existing_dev : MTLCreateSystemDefaultDevice();
         if (!dev) return false;
         queue = existing_q ? existing_q : [dev newCommandQueue];
         if (!queue) return false;
 
+        const bool force_jit = be_metal_force_jit();
+        const char *alt_aot = (!std::getenv("BLOODENGINE_AOT_DIR")) ? std::getenv("BE_METAL_AOT_DIR") : nullptr;
+        std::unique_ptr<BeMetalAotLibraryCache> local_aot;
+        if (!aot_cache && !force_jit) {
+            local_aot = std::make_unique<BeMetalAotLibraryCache>(dev, alt_aot);
+        }
+        BeMetalAotLibraryCache *eff_aot = aot_cache ? aot_cache : local_aot.get();
+
         NSError *err = nil;
-        MTLCompileOptions *opt3 = [[MTLCompileOptions alloc] init];
-        opt3.languageVersion = (MTLLanguageVersion)0x30002; /* Metal 3.2 for coherent(device) */
-        lib_m3 = [dev newLibraryWithSource:[NSString stringWithUTF8String:be_ff::kMetalFrontierMSL]
-                                   options:opt3
-                                     error:&err];
+        lib_m3 = nil;
+        if (eff_aot) {
+            BeMetalLoadOptions lo3;
+            lo3.want_nax = false;
+            lo3.fast_math = true;
+            lo3.force_jit = force_jit;
+            lo3.background_aot_compile = !force_jit;
+            lo3.metal_lang_version = BE_METAL_LANG_3_2;
+            if (alt_aot && alt_aot[0]) lo3.aot_dir = alt_aot;
+            lib_m3 = eff_aot->load_library("frontier_families", be_ff::kMetalFrontierMSL,
+                                           std::strlen(be_ff::kMetalFrontierMSL), lo3, nullptr, &err);
+        }
+        if (!lib_m3) {
+            MTLCompileOptions *opt3 = [[MTLCompileOptions alloc] init];
+            opt3.languageVersion = (MTLLanguageVersion)0x30002; /* Metal 3.2 for coherent(device) */
+            lib_m3 = [dev newLibraryWithSource:[NSString stringWithUTF8String:be_ff::kMetalFrontierMSL]
+                                       options:opt3
+                                         error:&err];
+        }
         if (!lib_m3) {
             fprintf(stderr, "[BE_FF] Metal 3.2 compile error: %s\n",
                     err ? [[err localizedDescription] UTF8String] : "unknown");
@@ -4072,6 +4150,7 @@ struct BeFrontierFamiliesCtx {
         }
 
         auto mk3 = [&](const char *name) -> id<MTLComputePipelineState> {
+            if (eff_aot) return eff_aot->get_pso("frontier_families", lib_m3, name, false);
             id<MTLFunction> fn = [lib_m3 newFunctionWithName:[NSString stringWithUTF8String:name]];
             if (!fn) { fprintf(stderr, "[BE_FF] Missing M3 fn: %s\n", name); return nil; }
             NSError *pe = nil;
@@ -4118,46 +4197,48 @@ struct BeFrontierFamiliesCtx {
         if (dummy) memset([dummy contents], 0, 64);
 
         /* Gate Metal 4.0 NAX strictly on real Apple10 (g17+ non-'p', or g18p+) AND !BE_EMULATE_NO_NAX */
-        has_nax = false;
-        const char *no_nax = getenv("BE_EMULATE_NO_NAX");
-        if (!no_nax || atoi(no_nax) == 0) {
-            NSString *arch = nil;
-            if ([dev respondsToSelector:@selector(architecture)]) {
-                id aobj = [dev performSelector:@selector(architecture)];
-                if ([aobj respondsToSelector:@selector(name)]) {
-                    arch = [aobj performSelector:@selector(name)];
-                }
+        has_nax = be_metal_device_supports_nax(dev);
+        lib_nax = nil;
+        if (has_nax) {
+            NSError *e4 = nil;
+            if (eff_aot) {
+                BeMetalLoadOptions lo4;
+                lo4.want_nax = true;
+                lo4.fast_math = true;
+                lo4.force_jit = force_jit;
+                lo4.background_aot_compile = !force_jit;
+                lo4.metal_lang_version = BE_METAL_LANG_4_0;
+                if (alt_aot && alt_aot[0]) lo4.aot_dir = alt_aot;
+                lib_nax = eff_aot->load_library("frontier_families", be_ff::kMetalFrontierNaxMSL,
+                                                std::strlen(be_ff::kMetalFrontierNaxMSL), lo4, nullptr, &e4);
             }
-            if (arch && [arch hasPrefix:@"applegpu_g"]) {
-                int gen = atoi([arch UTF8String] + 10);
-                has_nax = (gen >= ([arch hasSuffix:@"p"] ? 18 : 17));
-            }
-            if (has_nax) {
+            if (!lib_nax) {
                 MTLCompileOptions *opt4 = [[MTLCompileOptions alloc] init];
                 opt4.languageVersion = (MTLLanguageVersion)0x40000;
-                NSError *e4 = nil;
                 lib_nax = [dev newLibraryWithSource:[NSString stringWithUTF8String:be_ff::kMetalFrontierNaxMSL]
                                             options:opt4
                                               error:&e4];
-                if (lib_nax) {
-                    auto mk4 = [&](const char *name) -> id<MTLComputePipelineState> {
-                        id<MTLFunction> fn = [lib_nax newFunctionWithName:[NSString stringWithUTF8String:name]];
-                        return fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
-                    };
-                    p_t26_gemm_nax    = mk4("be_ff_ternary26_gemm_nax");
-                    p_moe3d_nvfp4_nax = mk4("be_ff_moe3d_nvfp4_nax");
-                    p_moe3d_bfp8_nax  = mk4("be_ff_moe3d_blockfp8_nax");
-                    p_moe3d_mxfp8_nax = mk4("be_ff_moe3d_mxfp8_nax");
-                    if (!p_t26_gemm_nax || !p_moe3d_nvfp4_nax || !p_moe3d_bfp8_nax || !p_moe3d_mxfp8_nax) {
-                        has_nax = false;
-                    }
-                } else {
-                    fprintf(stderr, "[BE_FF] Metal 4.0 NAX fallback: %s\n",
-                            e4 ? [[e4 localizedDescription] UTF8String] : "unknown");
+            }
+            if (lib_nax) {
+                auto mk4 = [&](const char *name) -> id<MTLComputePipelineState> {
+                    if (eff_aot) return eff_aot->get_pso("frontier_families", lib_nax, name, true);
+                    id<MTLFunction> fn = [lib_nax newFunctionWithName:[NSString stringWithUTF8String:name]];
+                    return fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
+                };
+                p_t26_gemm_nax    = mk4("be_ff_ternary26_gemm_nax");
+                p_moe3d_nvfp4_nax = mk4("be_ff_moe3d_nvfp4_nax");
+                p_moe3d_bfp8_nax  = mk4("be_ff_moe3d_blockfp8_nax");
+                p_moe3d_mxfp8_nax = mk4("be_ff_moe3d_mxfp8_nax");
+                if (!p_t26_gemm_nax || !p_moe3d_nvfp4_nax || !p_moe3d_bfp8_nax || !p_moe3d_mxfp8_nax) {
                     has_nax = false;
                 }
+            } else {
+                fprintf(stderr, "[BE_FF] Metal 4.0 NAX fallback: %s\n",
+                        e4 ? [[e4 localizedDescription] UTF8String] : "unknown");
+                has_nax = false;
             }
         }
+        if (local_aot && !force_jit) (void)local_aot->save_archives();
 
         return (p_mhc_sinkhorn20 && p_mhc_fused_mix && p_dsa_knorm_f32 && p_dsa_q4_score &&
                 p_dsa_topk_prune && p_ink_inject && p_ink_blend && p_tw_write && p_tw_sdpa &&

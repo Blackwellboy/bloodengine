@@ -22,10 +22,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "../include/be_metal_aot.h"
 
 static constexpr float BE_OMNI_GEMMA4_VIS_LN_EPS = 1e-5f; /* Distinct from RMSNorm 1e-6 */
 
@@ -366,7 +368,7 @@ kernel void be_omni_scatter_rows(
     if (dp < p.S_dst) dst[ulong(dp) * p.D + d] = src[ulong(r) * p.D + d];
 }
 
-/* ---------- 9. Metal 3.2 32x32 simdgroup_half8x8 GEMM (9.73 KiB TG SRAM, 0 B alloca) ---------- */
+/* ---------- 9. Metal 3.2 32x32 simdgroup_half8x8 GEMM (4.0 KiB Aliased 0-BC TG SRAM, 0 B alloca) ---------- */
 struct OmniLinP { uint M; uint N; uint K; uint has_bias; uint act; float res_scale; };
 kernel void be_omni_linear_f16_sg(
     device const half *w [[buffer(0)]],
@@ -380,9 +382,9 @@ kernel void be_omni_linear_f16_sg(
 {
     uint m0 = tgid.y * 32u, n0 = tgid.x * 32u;
     if (m0 >= p.M || n0 >= p.N) return;
-    threadgroup half  sA[32][40];
-    threadgroup half  sB[32][40];
-    threadgroup float sC[32][36];
+    threadgroup float sBuf[1024] __attribute__((aligned(16))); /* 4,096 B: aliases sA[32*32]+sB[32*32] and sC[32*32] */
+    threadgroup half *sA = (threadgroup half *)sBuf;
+    threadgroup half *sB = sA + 1024u;
     uint sg_r = (sg >> 1u) * 16u, sg_c = (sg & 1u) * 16u;
     simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -393,31 +395,33 @@ kernel void be_omni_linear_f16_sg(
         for (uint idx = tid * 2u; idx < 1024u; idx += 256u) {
             uint r = idx >> 5u, c = idx & 31u;
             uint gm = m0 + r, gn = n0 + r, gk = k0 + c;
+            half2 av;
             if (gm < p.M && gk + 1u < p.K) {
                 float2 xv = *(device const float2 *)(x + ulong(gm) * p.K + gk);
-                sA[r][c]      = half(clamp(xv.x, -65504.0f, 65504.0f));
-                sA[r][c + 1u] = half(clamp(xv.y, -65504.0f, 65504.0f));
+                av = half2(half(clamp(xv.x, -65504.0f, 65504.0f)), half(clamp(xv.y, -65504.0f, 65504.0f)));
             } else {
-                sA[r][c]      = (gm < p.M && gk < p.K) ? half(clamp(x[ulong(gm) * p.K + gk], -65504.0f, 65504.0f)) : half(0);
-                sA[r][c + 1u] = (gm < p.M && gk + 1u < p.K) ? half(clamp(x[ulong(gm) * p.K + gk + 1u], -65504.0f, 65504.0f)) : half(0);
+                av = half2((gm < p.M && gk < p.K) ? half(clamp(x[ulong(gm) * p.K + gk], -65504.0f, 65504.0f)) : half(0),
+                           (gm < p.M && gk + 1u < p.K) ? half(clamp(x[ulong(gm) * p.K + gk + 1u], -65504.0f, 65504.0f)) : half(0));
             }
+            *(threadgroup half2 *)(sA + idx) = av;
+
+            half2 bv;
             if (gn < p.N && gk + 1u < p.K) {
-                half2 wv = *(device const half2 *)(w + ulong(gn) * p.K + gk);
-                sB[r][c]      = wv.x;
-                sB[r][c + 1u] = wv.y;
+                bv = *(device const half2 *)(w + ulong(gn) * p.K + gk);
             } else {
-                sB[r][c]      = (gn < p.N && gk < p.K) ? w[ulong(gn) * p.K + gk] : half(0);
-                sB[r][c + 1u] = (gn < p.N && gk + 1u < p.K) ? w[ulong(gn) * p.K + gk + 1u] : half(0);
+                bv = half2((gn < p.N && gk < p.K) ? w[ulong(gn) * p.K + gk] : half(0),
+                           (gn < p.N && gk + 1u < p.K) ? w[ulong(gn) * p.K + gk + 1u] : half(0));
             }
+            *(threadgroup half2 *)(sB + idx) = bv;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma clang loop unroll(full)
         for (uint kk = 0u; kk < 32u; kk += 8u) {
             simdgroup_half8x8 a0, a1, b0, b1;
-            simdgroup_load(a0, &sA[sg_r][kk], 40);
-            simdgroup_load(a1, &sA[sg_r + 8u][kk], 40);
-            simdgroup_load(b0, &sB[sg_c][kk], 40, ulong2(0, 0), true);
-            simdgroup_load(b1, &sB[sg_c + 8u][kk], 40, ulong2(0, 0), true);
+            simdgroup_load(a0, sA + sg_r * 32u + kk, 32u);
+            simdgroup_load(a1, sA + (sg_r + 8u) * 32u + kk, 32u);
+            simdgroup_load(b0, sB + sg_c * 32u + kk, 32u, ulong2(0, 0), true);
+            simdgroup_load(b1, sB + (sg_c + 8u) * 32u + kk, 32u, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(c00, a0, b0, c00);
             simdgroup_multiply_accumulate(c01, a0, b1, c01);
             simdgroup_multiply_accumulate(c10, a1, b0, c10);
@@ -425,16 +429,17 @@ kernel void be_omni_linear_f16_sg(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    simdgroup_store(c00, &sC[sg_r][sg_c], 36);
-    simdgroup_store(c01, &sC[sg_r][sg_c + 8u], 36);
-    simdgroup_store(c10, &sC[sg_r + 8u][sg_c], 36);
-    simdgroup_store(c11, &sC[sg_r + 8u][sg_c + 8u], 36);
+    threadgroup float *sC = sBuf;
+    simdgroup_store(c00, sC + sg_r * 32u + sg_c, 32u);
+    simdgroup_store(c01, sC + sg_r * 32u + sg_c + 8u, 32u);
+    simdgroup_store(c10, sC + (sg_r + 8u) * 32u + sg_c, 32u);
+    simdgroup_store(c11, sC + (sg_r + 8u) * 32u + sg_c + 8u, 32u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint idx = tid; idx < 1024u; idx += 128u) {
         uint r = idx >> 5u, c = idx & 31u;
         uint gm = m0 + r, gn = n0 + c;
         if (gm < p.M && gn < p.N) {
-            float s = sC[r][c] + ((p.has_bias != 0u) ? b[gn] : 0.0f);
+            float s = sC[idx] + ((p.has_bias != 0u) ? b[gn] : 0.0f);
             s = omni_act(s, p.act);
             if (p.res_scale > 0.0f) y[ulong(gm) * p.N + gn] += p.res_scale * s;
             else y[ulong(gm) * p.N + gn] = s;
@@ -993,18 +998,40 @@ struct BeOmniTowerCtx {
     id<MTLBuffer> dummy = nil, b_xh = nil;
     size_t x_cap = 0;
 
-    bool init(id<MTLDevice> existing_dev = nil, id<MTLCommandQueue> existing_q = nil) {
+    bool init(id<MTLDevice> existing_dev = nil, id<MTLCommandQueue> existing_q = nil, BeMetalAotLibraryCache *aot_cache = nullptr) {
         dev = existing_dev ? existing_dev : MTLCreateSystemDefaultDevice();
         if (!dev) return false;
         queue = existing_q ? existing_q : [dev newCommandQueue];
+
+        const bool force_jit = be_metal_force_jit();
+        const char* alt_aot = (!std::getenv("BLOODENGINE_AOT_DIR")) ? std::getenv("BE_METAL_AOT_DIR") : nullptr;
+        std::unique_ptr<BeMetalAotLibraryCache> local_aot;
+        if (!aot_cache && !force_jit) {
+            local_aot = std::make_unique<BeMetalAotLibraryCache>(dev, alt_aot);
+        }
+        BeMetalAotLibraryCache* eff_aot = aot_cache ? aot_cache : local_aot.get();
+
         NSError* err = nil;
-        lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalOmniTowersMSL]
-                                options:[[MTLCompileOptions alloc] init] error:&err];
+        lib = nil;
+        if (eff_aot) {
+            BeMetalLoadOptions lo;
+            lo.want_nax = false;
+            lo.fast_math = true;
+            lo.force_jit = force_jit;
+            lo.background_aot_compile = !force_jit;
+            if (alt_aot && alt_aot[0]) lo.aot_dir = alt_aot;
+            lib = eff_aot->load_library("omnimodal", kMetalOmniTowersMSL, std::strlen(kMetalOmniTowersMSL), lo, nullptr, &err);
+        }
+        if (!lib) {
+            lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalOmniTowersMSL]
+                                    options:[[MTLCompileOptions alloc] init] error:&err];
+        }
         if (!lib) {
             fprintf(stderr, "[OMNI] Metal 3 MSL error: %s\n", err ? [[err localizedDescription] UTF8String] : "unknown");
             return false;
         }
-        auto mk = [&](const char* n) {
+        auto mk = [&](const char* n) -> id<MTLComputePipelineState> {
+            if (eff_aot) return eff_aot->get_pso("omnimodal", lib, n, false);
             id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:n]];
             return fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
         };
@@ -1021,31 +1048,38 @@ struct BeOmniTowerCtx {
         dummy        = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
         memset([dummy contents], 0, 64);
 
-        const char* no_nax = getenv("BE_EMULATE_NO_NAX");
-        if (!no_nax || atoi(no_nax) == 0) {
-            NSString* arch = nil;
-            if ([dev respondsToSelector:@selector(architecture)]) {
-                id aobj = [dev performSelector:@selector(architecture)];
-                if ([aobj respondsToSelector:@selector(name)]) arch = [aobj performSelector:@selector(name)];
+        has_nax = be_metal_device_supports_nax(dev);
+        if (has_nax) {
+            NSError* e4 = nil;
+            lib4 = nil;
+            if (eff_aot) {
+                BeMetalLoadOptions lo4;
+                lo4.want_nax = true;
+                lo4.fast_math = true;
+                lo4.force_jit = force_jit;
+                lo4.background_aot_compile = !force_jit;
+                if (alt_aot && alt_aot[0]) lo4.aot_dir = alt_aot;
+                lib4 = eff_aot->load_library("omnimodal", kMetalOmniTowersNaxMSL, std::strlen(kMetalOmniTowersNaxMSL), lo4, nullptr, &e4);
             }
-            if (arch && [arch hasPrefix:@"applegpu_g"]) {
-                int gen = atoi([arch UTF8String] + 10);
-                has_nax = (gen >= ([arch hasSuffix:@"p"] ? 18 : 17));
-            }
-            if (has_nax) {
+            if (!lib4) {
                 MTLCompileOptions* o4 = [[MTLCompileOptions alloc] init];
                 o4.languageVersion = (MTLLanguageVersion)0x40000;
-                NSError* e4 = nil;
                 lib4 = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalOmniTowersNaxMSL] options:o4 error:&e4];
-                if (lib4) {
+            }
+            if (lib4) {
+                if (eff_aot) {
+                    p_nax_f2h = eff_aot->get_pso("omnimodal", lib4, "be_omni_nax_f32_to_f16", true);
+                    p_nax_f16 = eff_aot->get_pso("omnimodal", lib4, "be_omni_nax_f16_64x128", true);
+                } else {
                     p_nax_f2h = [dev newComputePipelineStateWithFunction:[lib4 newFunctionWithName:@"be_omni_nax_f32_to_f16"] error:nil];
                     p_nax_f16 = [dev newComputePipelineStateWithFunction:[lib4 newFunctionWithName:@"be_omni_nax_f16_64x128"] error:nil];
-                    if (!p_nax_f16) has_nax = false;
-                } else {
-                    has_nax = false;
                 }
+                if (!p_nax_f2h || !p_nax_f16) has_nax = false;
+            } else {
+                has_nax = false;
             }
         }
+        if (local_aot && !force_jit) (void)local_aot->save_archives();
         return (p_gelu_f16 != nil && p_gelu_bf16 != nil && p_im2c != nil && p_chunk_sdpa != nil &&
                 p_avgpool != nil && p_wingath != nil && p_mrope != nil && p_g4ln != nil &&
                 p_scatter != nil && p_lin != nil);
