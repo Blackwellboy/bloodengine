@@ -4434,15 +4434,21 @@ static inline bool dp4a_mlp_block_mode(const CausalLayer& L, bool& out_h32) {
 
 static inline bool gguf_dp4a_ok(const BeMatrix& m) {
     if (m.d_signs != nullptr) return false;
-    if (m.kind == MAT_GGUF_Q4_K || m.kind == MAT_GGUF_Q5_K || m.kind == MAT_GGUF_Q6_K) {
+    if (m.kind == MAT_GGUF_Q2_K || m.kind == MAT_GGUF_Q3_K ||
+        m.kind == MAT_GGUF_Q4_K || m.kind == MAT_GGUF_Q5_K || m.kind == MAT_GGUF_Q6_K) {
         return (m.K & 255u) == 0u;
     }
-    if (m.kind == MAT_GGUF_Q4_0 || m.kind == MAT_GGUF_Q8_0 || m.kind == MAT_GGUF_IQ4_NL) {
+    if (m.kind == MAT_GGUF_Q4_0 || m.kind == MAT_GGUF_Q4_1 ||
+        m.kind == MAT_GGUF_Q5_0 || m.kind == MAT_GGUF_Q5_1 ||
+        m.kind == MAT_GGUF_Q8_0 || m.kind == MAT_GGUF_IQ4_NL) {
         return (m.K & 31u) == 0u;
     }
 #if defined(__CUDACC__)
-    if (m.kind == MAT_GGUF_EXT && m.bits == 23u) {
+    if (m.kind == MAT_GGUF_EXT && (m.bits == 21u || m.bits == 23u)) {
         return (m.K & 255u) == 0u;
+    }
+    if (m.kind == MAT_GGUF_EXT && m.bits == 39u) {
+        return (m.K & 31u) == 0u;
     }
 #endif
     return false;
@@ -4809,9 +4815,17 @@ static void run_linear(
             break;
         case MAT_GGUF_EXT:
 #if defined(__CUDACC__)
-            if (w.bits == 23u && M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 255u) == 0u) {
+            if (w.bits == 21u && M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 255u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_iq3_s(w.d_w, e->d_xq8, e->d_xsc, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else if (w.bits == 23u && M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 255u) == 0u) {
                 bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
                 bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_iq4_xs(w.d_w, e->d_xq8, e->d_xsc, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else if (w.bits == 39u && M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 31u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_mxfp4(w.d_w, e->d_xq8, e->d_xsc, d_y, M, w.N, w.K, e->stream, true);
                 e->cur_launches++;
             } else
 #endif
@@ -4831,13 +4845,31 @@ static void run_linear(
             }
             break;
         case MAT_GGUF_Q4_1:
-            k_eng_gemv_gguf_q4_1<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ41*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 31u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q4_1(w.d_w, e->d_xq8, e->d_xsc, e->d_xsum, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else {
+                k_eng_gemv_gguf_q4_1<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ41*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            }
             break;
         case MAT_GGUF_Q5_0:
-            k_eng_gemv_gguf_q5_0<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ50*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 31u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q5_0(w.d_w, e->d_xq8, e->d_xsc, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else {
+                k_eng_gemv_gguf_q5_0<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ50*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            }
             break;
         case MAT_GGUF_Q5_1:
-            k_eng_gemv_gguf_q5_1<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ51*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 31u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q5_1(w.d_w, e->d_xq8, e->d_xsc, e->d_xsum, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else {
+                k_eng_gemv_gguf_q5_1<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ51*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            }
             break;
         case MAT_GGUF_Q8_0:
             if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 31u) == 0u) {
@@ -4858,10 +4890,22 @@ static void run_linear(
             }
             break;
         case MAT_GGUF_Q2_K:
-            k_eng_gemv_gguf_q2_k<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ2K*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 255u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q2_k(w.d_w, e->d_xq8, e->d_xsc, e->d_xsum, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else {
+                k_eng_gemv_gguf_q2_k<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ2K*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            }
             break;
         case MAT_GGUF_Q3_K:
-            k_eng_gemv_gguf_q3_k<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ3K*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 255u) == 0u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_quant_x_q8_g32(d_x, e->d_xq8, e->d_xsc, e->d_xsum, M, w.K, e->stream, true);
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q3_k(w.d_w, e->d_xq8, e->d_xsc, d_y, M, w.N, w.K, e->stream, true);
+                e->cur_launches++;
+            } else {
+                k_eng_gemv_gguf_q3_k<<<grid, 128, 0, e->stream>>>(reinterpret_cast<const EngGgufQ3K*>(w.d_w), d_x, d_y, M, w.N, w.K);
+            }
             break;
         case MAT_GGUF_Q4_K:
             if (M <= 16u && e->d_xq8 && w.K <= e->xq8_max_k && (w.K & 255u) == 0u) {
@@ -5910,6 +5954,12 @@ static inline bool launch_gguf_dp4a_linear(
 {
     if (!gguf_dp4a_ok(w)) return false;
     switch (w.kind) {
+        case MAT_GGUF_Q2_K:
+            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q2_k(w.d_w, x_q8, x_sc, x_sum, d_y, M, w.N, w.K, e->stream, true);
+            break;
+        case MAT_GGUF_Q3_K:
+            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q3_k(w.d_w, x_q8, x_sc, d_y, M, w.N, w.K, e->stream, true);
+            break;
         case MAT_GGUF_Q4_K:
             bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q4_k(w.d_w, x_q8, x_sc, x_sum, d_y, M, w.N, w.K, e->stream, true);
             break;
@@ -5922,6 +5972,15 @@ static inline bool launch_gguf_dp4a_linear(
         case MAT_GGUF_Q4_0:
             bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q4_0(w.d_w, x_q8, x_sc, x_sum, d_y, M, w.N, w.K, e->stream, true);
             break;
+        case MAT_GGUF_Q4_1:
+            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q4_1(w.d_w, x_q8, x_sc, x_sum, d_y, M, w.N, w.K, e->stream, true);
+            break;
+        case MAT_GGUF_Q5_0:
+            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q5_0(w.d_w, x_q8, x_sc, d_y, M, w.N, w.K, e->stream, true);
+            break;
+        case MAT_GGUF_Q5_1:
+            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q5_1(w.d_w, x_q8, x_sc, x_sum, d_y, M, w.N, w.K, e->stream, true);
+            break;
         case MAT_GGUF_Q8_0:
             bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_q8_0(w.d_w, x_q8, x_sc, d_y, M, w.N, w.K, e->stream, true);
             break;
@@ -5930,8 +5989,15 @@ static inline bool launch_gguf_dp4a_linear(
             break;
 #if defined(__CUDACC__)
         case MAT_GGUF_EXT:
-            if (w.bits != 23u) return false;
-            bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_iq4_xs(w.d_w, x_q8, x_sc, d_y, M, w.N, w.K, e->stream, true);
+            if (w.bits == 21u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_iq3_s(w.d_w, x_q8, x_sc, d_y, M, w.N, w.K, e->stream, true);
+            } else if (w.bits == 23u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_iq4_xs(w.d_w, x_q8, x_sc, d_y, M, w.N, w.K, e->stream, true);
+            } else if (w.bits == 39u) {
+                bloodengine::spark::gguf_dp4a::launch_gguf_dp4a_mxfp4(w.d_w, x_q8, x_sc, d_y, M, w.N, w.K, e->stream, true);
+            } else {
+                return false;
+            }
             break;
 #endif
         default: return false;
