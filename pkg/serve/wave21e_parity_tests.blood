@@ -1772,6 +1772,103 @@ test "w24b_metal_fused_decode_next_logprobs_streams_sse_without_eval_logits_and_
     assert fb_body.contains("data: [DONE]")
 }
 
+/// A stand-in engine with room for 40 tokens. Like the real one it refuses to read a token once the context is full,
+/// and its burst never goes past the end.
+priv fn w25_small_context_engine(cmd: LiveEngineCmd, mut pos: u32) -> LiveEngineReply {
+    let full: u32 = 40u32
+    match cmd {
+        .IsAvailable { .. } => .Avail { ok: true },
+        .Prefill { prompt_ids, .. } => {
+            pos = prompt_ids.len().to_u32()
+            .Prefill { res: LivePrefillResult { ok: pos <= full, first_token: 3i32, stats: LiveStepTelemetry.zero() } }
+        },
+        .Decode { req, .. } => {
+            let toks: Vec<i32> = []
+            while pos < full && toks.len() < 3u64 && toks.len() < req.max_out_tokens.to_u64() {
+                toks.push(3i32)
+                pos += 1u32
+            }
+            .Decode { res: LiveDecodeResult { ok: !toks.is_empty(), tokens: toks, stats: LiveStepTelemetry.zero() } }
+        },
+        .SavePrefixSsd { .. } => .SavePrefix { stats: LiveStepTelemetry.zero() },
+        .LoadPrefixSsd { .. } => .LoadPrefix { res: LivePrefixLoadResult { hit: false, restored_tokens: 0u32, stats: LiveStepTelemetry.zero() } },
+        .ResetSession { .. } => .Reset { code: 0i32 },
+        .PhysFootprint => .Footprint { bytes: 0u64 },
+        .EvalLogits { .. } => .Logits { res: LiveLogitsResult.unsupported() },
+        .DecodeBatch { .. } => .DecodeBatch { res: LiveDecodeBatchResult.unsupported() },
+    }
+}
+
+test "a reply that reaches the end of the context stops with length on every path" {
+    assert fit_reply_tokens(4096u32, 32768u32, 30000u32) == 2768u32
+    assert fit_reply_tokens(100u32, 32768u32, 30000u32) == 100u32
+    assert fit_reply_tokens(100u32, 64u32, 64u32) == 1u32
+    assert fit_reply_tokens(0u32, 64u32, 64u32) == 0u32
+
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"ignore_merges\":false,\"vocab\":{\"<unk>\":0,\"h\":1,\"i\":2,\"B\":3},\"merges\":[]},\"added_tokens\":[{\"id\":99,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":{\"type\":\"ByteLevel\"}}"
+    let .Ok(tok) = parse_tokenizer_json(tok_json) else { assert false; return }
+    let st = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "w25-full",
+        model_arch: "qwen3",
+        max_context: 40u32,
+        prefix_cache_mode: "off",
+    })
+    st.attach_tokenizer(move tok)
+    st.attach_live_engine(2501u64)
+    let pos: u32 = 0u32
+
+    // 1. The whole reply in one piece.
+    let ask = "{\"model\":\"w25-full\",\"prompt\":\"hihihihihi\",\"temperature\":0,\"max_tokens\":4096"
+    let whole = dispatch_http_request_with(mut st, make_test_http_req(.Post, "/v1/completions", "${ask}}", [], true)) { cmd =>
+        w25_small_context_engine(cmd, mut pos)
+    }
+    let whole_s = std.text.from_utf8_lossy(whole.body)
+    assert whole.status == 200u16
+    assert whole_s.contains("\"finish_reason\":\"length\"")
+    assert pos < 40u32 // stopped by the server, not by the engine
+
+    provide { std.sys.Net.Live } {
+        let wire_body = "${ask},\"stream\":true}"
+        let wire = "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${wire_body.len()}\r\n\r\n${wire_body}"
+
+        // 2. Streamed by the one-connection server.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.send(cli, std.bytes.of_str(wire)) catch { e => { std.sys.Net.close_quiet(move cli); std.sys.Net.close_quiet(move listener); fail e } }
+        let peer = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move cli); std.sys.Net.close_quiet(move listener); fail e } }
+        serve_single_tcp_connection_with(move peer, mut st, true) { cmd =>
+            w25_small_context_engine(cmd, mut pos)
+        } catch { e => { std.sys.Net.close_quiet(move cli); std.sys.Net.close_quiet(move listener); fail e } }
+        let raw = recv_all_loopback(cli) catch { e => { std.sys.Net.close_quiet(move cli); std.sys.Net.close_quiet(move listener); fail e } }
+        std.sys.Net.close_quiet(move cli)
+        std.sys.Net.close_quiet(move listener)
+        let one_s = std.text.from_utf8_lossy(raw)
+        assert one_s.contains("\"finish_reason\":\"length\"")
+        assert !one_s.contains("\"error\"")
+
+        // 3. Streamed by the server for several chats.
+        let srv = ConcurrentBatchServerLoop.bind(st.config)?
+        let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(srv.bound_port), .None) catch { e => { srv.close(); fail e } }
+        let _ = try std.sys.Net.set_nonblocking(c, true)
+        let _ = try std.sys.Net.send(c, std.bytes.of_str(wire))
+        let rx = std.bytes.Bytes.with_capacity(4096u64)
+        let spins: u32 = 0u32
+        while spins < 400u32 && !std.text.from_utf8_lossy(rx.view_of()).contains("[DONE]") {
+            let _ = srv.poll_and_step(mut st, |cmd| w25_small_context_engine(cmd, mut pos), |_| .Unavailable)
+            let _ = w21e_recv_nb(c, mut rx)
+            spins += 1u32
+        }
+        std.sys.Net.close_quiet(move c)
+        srv.close()
+        let many_s = std.text.from_utf8_lossy(rx.view_of())
+        assert many_s.contains("\"finish_reason\":\"length\"")
+        assert !many_s.contains("\"error\"")
+    }
+}
+
 // ============================================================================
 // Wave 25A — Live Silicon-Caught Serving Bug Regression Tests (Bugs #1, #3, #4, #5A)
 // ============================================================================

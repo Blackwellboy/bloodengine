@@ -8799,6 +8799,7 @@ struct BeV2ServiceBridge {
     int32_t init_rc = 0;
     std::atomic<uint32_t> reported_batch_slots{1u};
     std::atomic<bool> supports_cert_sampler_ops{false};
+    uint32_t context_tokens = 0u; /* what one chat can really hold, set before `ready` */
 
     BeV2Op op = BE_V2_OP_NONE;
     bool req_pending = false;
@@ -11621,7 +11622,7 @@ static int be_metal_run_deepseek_v41(
 
     /* 7. V2 Service Bridge Mode */
     if (v2_bridge != nullptr) {
-        { std::lock_guard<std::mutex> lk(v2_bridge->mu); v2_bridge->ready = true; v2_bridge->init_rc = BE_OK; }
+        { std::lock_guard<std::mutex> lk(v2_bridge->mu); v2_bridge->context_tokens = max_seq; v2_bridge->ready = true; v2_bridge->init_rc = BE_OK; }
         v2_bridge->cv_ready.notify_all();
         uint32_t cur_pos = 0u;
         int32_t last_pf_tok = -1;
@@ -13684,7 +13685,7 @@ static int be_metal_run_nemochonk(
 
     /* V2 Service Bridge Mode */
     if (v2_bridge != nullptr) {
-        { std::lock_guard<std::mutex> lk(v2_bridge->mu); v2_bridge->ready = true; v2_bridge->init_rc = BE_OK; }
+        { std::lock_guard<std::mutex> lk(v2_bridge->mu); v2_bridge->context_tokens = max_seq; v2_bridge->ready = true; v2_bridge->init_rc = BE_OK; }
         v2_bridge->cv_ready.notify_all();
         uint32_t cur_pos = 0u;
         int32_t last_pf_tok = -1;
@@ -16678,7 +16679,13 @@ kernel void be_m5_nax_bf16_coop(
                 if (max_seq_auto) {
                     max_seq = auto_ctx;
                 } else if (max_batch > 1u && (uint64_t)max_batch * max_seq * per_tok_kv > kv_budget && max_seq > auto_ctx) {
-                    max_seq = auto_ctx;
+                    /* The context was asked for by name: keep it and hold fewer chats at once (the server queues the rest). */
+                    const uint32_t fit = (uint32_t)std::max<uint64_t>(1ULL, kv_budget / ((uint64_t)max_seq * per_tok_kv));
+                    if (fit < max_batch) {
+                        fprintf(stderr, "METAL_KV_BUDGET: --max-context %u for %u chats at once needs %.1f GB of KV cache, the budget is %.1f GB: keeping the context, %u chat%s at once\n",
+                                max_seq, max_batch, (double)max_batch * max_seq * per_tok_kv / 1e9, (double)kv_budget / 1e9, fit, fit == 1u ? "" : "s");
+                        max_batch = fit;
+                    }
                 }
             }
             const bool is_gguf_gemma = (arch == "gemma2" || arch == "gemma3" || arch == "gemma3n");
@@ -17564,7 +17571,13 @@ kernel void be_m5_nax_bf16_coop(
                 if (max_seq_auto) {
                     max_seq = auto_ctx;
                 } else if (max_batch > 1u && (uint64_t)max_batch * max_seq * per_tok_kv > kv_budget && max_seq > auto_ctx) {
-                    max_seq = auto_ctx;
+                    /* The context was asked for by name: keep it and hold fewer chats at once (the server queues the rest). */
+                    const uint32_t fit = (uint32_t)std::max<uint64_t>(1ULL, kv_budget / ((uint64_t)max_seq * per_tok_kv));
+                    if (fit < max_batch) {
+                        fprintf(stderr, "METAL_KV_BUDGET: --max-context %u for %u chats at once needs %.1f GB of KV cache, the budget is %.1f GB: keeping the context, %u chat%s at once\n",
+                                max_seq, max_batch, (double)max_batch * max_seq * per_tok_kv / 1e9, (double)kv_budget / 1e9, fit, fit == 1u ? "" : "s");
+                        max_batch = fit;
+                    }
                 }
             }
             {
@@ -33136,6 +33149,7 @@ kernel void be_m5_qmm_nax_64x64(
             {
                 std::lock_guard<std::mutex> lk(v2_bridge->mu);
                 v2_bridge->init_rc = 0;
+                v2_bridge->context_tokens = max_seq;
                 v2_bridge->ready = true;
             }
             v2_bridge->cv_ready.notify_all();
@@ -33506,7 +33520,7 @@ kernel void be_m5_qmm_nax_64x64(
                         auto sit = (max_batch > 1u && sid != 0ULL) ? v2_sessions.find(sid) : v2_sessions.end();
                         if (sit != v2_sessions.end() && sit->second.slot_id > 0u) {
                             auto& st = sit->second;
-                            if (!v2_bridge->out_tokens || v2_bridge->max_out_tokens == 0u || st.pos + 2u >= max_seq) {
+                            if (!v2_bridge->out_tokens || v2_bridge->max_out_tokens == 0u || st.pos + 1u >= max_seq) {
                                 rc = BE_ERR_INVALID_ARG;
                             } else {
                                 sample_temp = v2_bridge->temperature;
@@ -33531,7 +33545,7 @@ kernel void be_m5_qmm_nax_64x64(
                                 v2_bridge->out_stats.kv_bytes_resident = kv_bytes;
                                 v2_bridge->out_stats.total_tokens_in_ctx = st.pos;
                             }
-                        } else if (!v2_bridge->out_tokens || v2_bridge->max_out_tokens == 0u || v2_sess_pos + 2u >= max_seq) {
+                        } else if (!v2_bridge->out_tokens || v2_bridge->max_out_tokens == 0u || v2_sess_pos + 1u >= max_seq) {
                             rc = BE_ERR_INVALID_ARG;
                         } else {
                             sample_temp = v2_bridge->temperature;
@@ -36555,6 +36569,10 @@ BE_V2_EXPORT void be_engine_v2_destroy(be_engine_v2_t *engine) {
     }
     if (engine->worker.joinable()) engine->worker.join();
     delete engine;
+}
+
+BE_V2_EXPORT uint32_t be_engine_v2_context_tokens(be_engine_v2_t *engine) {
+    return engine ? engine->bridge.context_tokens : 0u;
 }
 
 BE_V2_EXPORT int32_t be_engine_v2_prefill_ids(

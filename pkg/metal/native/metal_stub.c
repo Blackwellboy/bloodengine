@@ -193,6 +193,7 @@ typedef int32_t  (*fn_be_v2_decode_batch_v2)(be_engine_v2_t *, uint32_t, const u
 typedef int32_t  (*fn_be_v2_decode_batch_sampled_v2)(
     be_engine_v2_t *, uint32_t, const uint64_t *, const int32_t *, const BeSampleParams *, int32_t *, be_session_step_out_v2_t *);
 typedef uint32_t (*fn_be_v2_batch_slots)(be_engine_v2_t *);
+typedef uint32_t (*fn_be_v2_context_tokens)(be_engine_v2_t *);
 typedef BeStatus (*fn_be_v2_decode_next_logprobs)(
     BeEngineV2 *, int32_t, const BeSampleParams *, uint32_t, int32_t *, float *, BeTopLogprob *, uint32_t *);
 
@@ -227,6 +228,7 @@ typedef struct BeStubApi {
     fn_be_v2_decode_batch_v2 v2_decode_batch_v2;
     fn_be_v2_decode_batch_sampled_v2 v2_decode_batch_sampled_v2;
     fn_be_v2_batch_slots v2_batch_slots;
+    fn_be_v2_context_tokens v2_context_tokens;
     fn_be_v2_decode_next_logprobs v2_decode_next_logprobs;
     /* Mode 2: Spark v1 adapter */
     fn_be_v1_load v1_load;
@@ -256,6 +258,7 @@ typedef struct BeStubHandleSlot {
     fn_be_v2_decode_batch_v2 v2_decode_batch_v2;
     fn_be_v2_decode_batch_sampled_v2 v2_decode_batch_sampled_v2;
     fn_be_v2_batch_slots v2_batch_slots;
+    fn_be_v2_context_tokens v2_context_tokens;
     fn_be_v2_decode_next_logprobs v2_decode_next_logprobs;
     /* Mode 2 state */
     be_engine_t *v1_eng;
@@ -689,6 +692,7 @@ static int32_t try_bind_stub_lib_locked(const char *path) {
         BE_LOAD_SYM(next_api.v2_decode_batch_v2, h, "be_engine_v2_decode_batch_v2");
         BE_LOAD_SYM(next_api.v2_decode_batch_sampled_v2, h, "be_engine_v2_decode_batch_sampled_v2");
         BE_LOAD_SYM(next_api.v2_batch_slots, h, "be_engine_v2_batch_slots");
+        BE_LOAD_SYM(next_api.v2_context_tokens, h, "be_engine_v2_context_tokens");
         BE_LOAD_SYM(next_api.v2_decode_next_logprobs, h, "be_engine_v2_decode_next_logprobs");
         g_stub_api = next_api;
         return BE_OK;
@@ -989,6 +993,7 @@ uint64_t be_metal_v2_create(
         slot->v2_decode_batch_v2 = api.v2_decode_batch_v2;
         slot->v2_decode_batch_sampled_v2 = api.v2_decode_batch_sampled_v2;
         slot->v2_batch_slots = api.v2_batch_slots;
+        slot->v2_context_tokens = api.v2_context_tokens;
         slot->v2_decode_next_logprobs = api.v2_decode_next_logprobs;
     } else if (api.mode == BE_STUB_MODE_V1_ADAPTER) {
         be_engine_opts_t opts;
@@ -1668,6 +1673,14 @@ uint32_t be_metal_v2_batch_slots(uint64_t handle) {
     return n;
 }
 
+uint32_t be_metal_v2_context_tokens(uint64_t handle) {
+    BeStubHandleSlot *slot = acquire_slot(handle);
+    if (!slot) return 0u;
+    const uint32_t n = (slot->mode == BE_STUB_MODE_V2 && slot->v2_context_tokens) ? slot->v2_context_tokens(slot->v2_eng) : 0u;
+    release_slot(slot);
+    return n;
+}
+
 int32_t be_metal_v2_decode_next_logprobs(
     uint64_t handle,
     uint64_t session_id,
@@ -1917,6 +1930,11 @@ int32_t be_metal_v2_decode_batch_sampled_v2(
 }
 
 uint32_t be_metal_v2_batch_slots(uint64_t handle) {
+    (void)handle;
+    return 0u;
+}
+
+uint32_t be_metal_v2_context_tokens(uint64_t handle) {
     (void)handle;
     return 0u;
 }

@@ -2857,6 +2857,12 @@ priv fn disabled_live_engine_cmd(
     }
 }
 
+/// The context a chat gets, 0 when neither side knows it. The Metal engine makes room for its own extra tokens and can
+/// hold more than was named, so a named context stays the limit.
+priv fn context_to_serve(named: u32, engine: u32) -> u32 {
+    if engine == 0u32 || (named > 0u32 && named < engine) { named } else { engine }
+}
+
 priv fn run_serve_command(args: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -3052,6 +3058,11 @@ priv fn run_serve_command(args: Vec<str>) -> u8 needs {
                 let engine_places = handle.batch_slots()
                 if engine_places > 0u32 {
                     state.config.engine_batch_slots = engine_places
+                }
+                // Same for the context: the engine picks it itself when none is named, or when memory is short.
+                let served_ctx = context_to_serve(cfg.max_context, handle.context_tokens())
+                if served_ctx > 0u32 {
+                    state.set_max_context(served_ctx)
                 }
                 state.last_phys_footprint_bytes = fp
                 let banner_res = try write_line("BloodEngine 5-Door HTTP/1.1+SSE Server (LIVE ${label}) listening on http://${cfg.host}:${port} (${format_run_config_summary(cfg)} tokenizer=${state.has_tokenizer()} ${media_banner} app_nap=${nap.activity_token} phys_footprint=${fp})")
