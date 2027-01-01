@@ -234,15 +234,18 @@ kernel void be_m_df2_noncausal_attn(
     threadgroup float sm_l[4];
     threadgroup float sm_o[4][256];
 
-    float qv[8];
     ulong qbase = (ulong(row) * p.qh + qh) * hd;
-    uint chunks = (hd + 31u) >> 5u;
-    for (uint c = 0u; c < chunks; ++c) {
-        uint d = c * 32u + lane;
-        qv[c] = (d < hd) ? (q[qbase + d] * p.scale) : 0.0f;
-    }
+    float qv0 = (lane +   0u < hd) ? (q[qbase + lane +   0u] * p.scale) : 0.0f;
+    float qv1 = (lane +  32u < hd) ? (q[qbase + lane +  32u] * p.scale) : 0.0f;
+    float qv2 = (lane +  64u < hd) ? (q[qbase + lane +  64u] * p.scale) : 0.0f;
+    float qv3 = (lane +  96u < hd) ? (q[qbase + lane +  96u] * p.scale) : 0.0f;
+    float qv4 = (lane + 128u < hd) ? (q[qbase + lane + 128u] * p.scale) : 0.0f;
+    float qv5 = (lane + 160u < hd) ? (q[qbase + lane + 160u] * p.scale) : 0.0f;
+    float qv6 = (lane + 192u < hd) ? (q[qbase + lane + 192u] * p.scale) : 0.0f;
+    float qv7 = (lane + 224u < hd) ? (q[qbase + lane + 224u] * p.scale) : 0.0f;
 
-    float acc[8] = {0,0,0,0,0,0,0,0};
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
     float m_max = -1e30f, l_sum = 0.0f;
     ulong kh_base = ulong(kh) * p.kv_cap * hd;
 
@@ -250,28 +253,39 @@ kernel void be_m_df2_noncausal_attn(
         uint slot = uint(ulong(kp) % ulong(p.kv_cap));
         ulong kbase = kh_base + ulong(slot) * hd;
         float dot = 0.0f;
-        for (uint c = 0u; c < chunks; ++c) {
-            uint d = c * 32u + lane;
-            if (d < hd) dot = fma(qv[c], float(k_cache[kbase + d]), dot);
-        }
+        if (lane +   0u < hd) dot = fma(qv0, float(k_cache[kbase + lane +   0u]), dot);
+        if (lane +  32u < hd) dot = fma(qv1, float(k_cache[kbase + lane +  32u]), dot);
+        if (lane +  64u < hd) dot = fma(qv2, float(k_cache[kbase + lane +  64u]), dot);
+        if (lane +  96u < hd) dot = fma(qv3, float(k_cache[kbase + lane +  96u]), dot);
+        if (lane + 128u < hd) dot = fma(qv4, float(k_cache[kbase + lane + 128u]), dot);
+        if (lane + 160u < hd) dot = fma(qv5, float(k_cache[kbase + lane + 160u]), dot);
+        if (lane + 192u < hd) dot = fma(qv6, float(k_cache[kbase + lane + 192u]), dot);
+        if (lane + 224u < hd) dot = fma(qv7, float(k_cache[kbase + lane + 224u]), dot);
         float sc = simd_sum(dot);
         float nm = max(m_max, sc);
         float al = (m_max <= -1e29f) ? 0.0f : metal::precise::exp(m_max - nm);
         float be = metal::precise::exp(sc - nm);
         l_sum = l_sum * al + be;
-        for (uint c = 0u; c < chunks; ++c) {
-            uint d = c * 32u + lane;
-            float vv = (d < hd) ? float(v_cache[kbase + d]) : 0.0f;
-            acc[c] = fma(be, vv, acc[c] * al);
-        }
+        if (lane +   0u < hd) a0 = fma(be, float(v_cache[kbase + lane +   0u]), a0 * al);
+        if (lane +  32u < hd) a1 = fma(be, float(v_cache[kbase + lane +  32u]), a1 * al);
+        if (lane +  64u < hd) a2 = fma(be, float(v_cache[kbase + lane +  64u]), a2 * al);
+        if (lane +  96u < hd) a3 = fma(be, float(v_cache[kbase + lane +  96u]), a3 * al);
+        if (lane + 128u < hd) a4 = fma(be, float(v_cache[kbase + lane + 128u]), a4 * al);
+        if (lane + 160u < hd) a5 = fma(be, float(v_cache[kbase + lane + 160u]), a5 * al);
+        if (lane + 192u < hd) a6 = fma(be, float(v_cache[kbase + lane + 192u]), a6 * al);
+        if (lane + 224u < hd) a7 = fma(be, float(v_cache[kbase + lane + 224u]), a7 * al);
         m_max = nm;
     }
 
     if (lane == 0u) { sm_m[sg] = m_max; sm_l[sg] = l_sum; }
-    for (uint c = 0u; c < chunks; ++c) {
-        uint d = c * 32u + lane;
-        if (d < hd) sm_o[sg][d] = acc[c];
-    }
+    if (lane +   0u < hd) sm_o[sg][lane +   0u] = a0;
+    if (lane +  32u < hd) sm_o[sg][lane +  32u] = a1;
+    if (lane +  64u < hd) sm_o[sg][lane +  64u] = a2;
+    if (lane +  96u < hd) sm_o[sg][lane +  96u] = a3;
+    if (lane + 128u < hd) sm_o[sg][lane + 128u] = a4;
+    if (lane + 160u < hd) sm_o[sg][lane + 160u] = a5;
+    if (lane + 192u < hd) sm_o[sg][lane + 192u] = a6;
+    if (lane + 224u < hd) sm_o[sg][lane + 224u] = a7;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sg == 0u) {
@@ -1681,17 +1695,32 @@ struct BeMetalDFlash2Drafter {
         active_dirty = false;
     }
 
-    bool init_pipelines(id<MTLDevice> dev) {
+    template <typename AotCacheT = void>
+    bool init_pipelines(id<MTLDevice> dev, AotCacheT* aot_cache = nullptr) {
         if (p_cap_tap && p_spec_sample_s1 && p_spec_sample_s2 && p_lattice_edges) return true;
         NSError* err = nil;
-        id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalDFlash2MSL]
-                                               options:[[MTLCompileOptions alloc] init]
-                                                 error:&err];
+        id<MTLLibrary> lib = nil;
+        if constexpr (!std::is_void_v<AotCacheT>) {
+            if (aot_cache) {
+                lib = aot_cache->load_library("dflash2", kMetalDFlash2MSL, false, true, true, nullptr, &err);
+            }
+        }
+        if (!lib) {
+            lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalDFlash2MSL]
+                                    options:[[MTLCompileOptions alloc] init]
+                                      error:&err];
+        }
         if (!lib) {
             fprintf(stderr, "kMetalDFlash2MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
             return false;
         }
         auto mk = [&](const char* nm) -> id<MTLComputePipelineState> {
+            if constexpr (!std::is_void_v<AotCacheT>) {
+                if (aot_cache) {
+                    id<MTLComputePipelineState> pso = aot_cache->get_pso("dflash2", lib, nm, false);
+                    if (pso) return pso;
+                }
+            }
             id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:nm]];
             return fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
         };
@@ -1717,9 +1746,10 @@ struct BeMetalDFlash2Drafter {
                 p_spec_sample_s1 && p_spec_sample_s2);
     }
 
-    bool init_sampler(id<MTLDevice> dev, uint32_t max_samp_m = 36u) {
+    template <typename AotCacheT = void>
+    bool init_sampler(id<MTLDevice> dev, uint32_t max_samp_m = 36u, AotCacheT* aot_cache = nullptr) {
         if (sampler_ready) return true;
-        if (!init_pipelines(dev)) return false;
+        if (!init_pipelines(dev, aot_cache)) return false;
         b_samp_cands = [dev newBufferWithLength:(size_t)max_samp_m * 256u * 8u options:MTLResourceStorageModePrivate];
         b_samp_stats = [dev newBufferWithLength:(size_t)max_samp_m * 32u * 8u options:MTLResourceStorageModePrivate];
         b_samp_draft = [dev newBufferWithLength:(size_t)max_samp_m * 4u options:MTLResourceStorageModeShared];
@@ -1791,7 +1821,8 @@ struct BeMetalDFlash2Drafter {
         weight_bytes += [bw length] + [bs length] + [bb length];
     }
 
-    bool load(id<MTLDevice> dev, const std::string& ddir, uint32_t target_H, uint32_t target_V, uint32_t target_L, uint32_t max_m_in) {
+    template <typename AotCacheT = void>
+    bool load(id<MTLDevice> dev, const std::string& ddir, uint32_t target_H, uint32_t target_V, uint32_t target_L, uint32_t max_m_in, AotCacheT* aot_cache = nullptr) {
         std::string cfg_path = ddir + "/config.json";
         FILE* cf = fopen(cfg_path.c_str(), "rb");
         if (!cf) return false;
@@ -1799,7 +1830,7 @@ struct BeMetalDFlash2Drafter {
         std::string ctxt(csz, '\0'); fread(ctxt.data(), 1, csz, cf); fclose(cf);
         JVal rcfg; JParser jp{ ctxt.data(), ctxt.size(), 0 };
         if (!jp.pval(rcfg)) return false;
-        if (!init_pipelines(dev)) return false;
+        if (!init_pipelines(dev, aot_cache)) return false;
 
         const JVal* tcfg = (rcfg.get("text_config") && rcfg.get("text_config")->kind == JVal::Obj) ? rcfg.get("text_config") : &rcfg;
         hidden_size    = (uint32_t)tcfg->i64("hidden_size", rcfg.i64("hidden_size", target_H));

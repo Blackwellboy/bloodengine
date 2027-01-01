@@ -26,6 +26,7 @@
  *
  * Environment Controls:
  *   BLOODENGINE_AOT_DIR      — Directory containing prebuilt AOT .metallib + .sha256 manifests.
+ *   BE_METAL_AOT_DIR         — Alias for BLOODENGINE_AOT_DIR.
  *   BLOODENGINE_METALLIB_DIR — Override directory for content-addressed .metallib & .binarchive caches.
  *   BE_EMULATE_NO_NAX=1      — Disables Apple10 M5 NAX path and isolates cache keys under apple_m3.
  *   BE_METAL_FORCE_JIT=1     — Bypasses AOT .metallib and MTLBinaryArchive caches (forces runtime JIT).
@@ -359,6 +360,9 @@ static inline std::vector<std::string> be_metal_resolve_aot_dirs(const char *ove
     }
     if (const char *env_aot = std::getenv("BLOODENGINE_AOT_DIR"); env_aot && env_aot[0]) {
         push_unique(std::string(env_aot));
+    }
+    if (const char *env_aot_alias = std::getenv("BE_METAL_AOT_DIR"); env_aot_alias && env_aot_alias[0]) {
+        push_unique(std::string(env_aot_alias));
     }
     const std::string exe_dir = be_metal_executable_dir();
     if (!exe_dir.empty()) {
