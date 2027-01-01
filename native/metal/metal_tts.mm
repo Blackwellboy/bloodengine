@@ -1624,13 +1624,418 @@ static std::string g2p_fr_to_ipa(const std::string& text) {
     return out;
 }
 
+static bool has_hangul_codepoint(const std::string& text) {
+    for (size_t i = 0; i < text.size(); ) {
+        size_t len = 1u;
+        uint32_t cp = utf8_decode_at(text, i, len);
+        if ((cp >= 0xAC00u && cp <= 0xD7A3u) || (cp >= 0x3131u && cp <= 0x318Eu) || (cp >= 0x1100u && cp <= 0x11FFu)) {
+            return true;
+        }
+        i += len;
+    }
+    return false;
+}
+
+static std::string g2p_ko_to_ipa(const std::string& text) {
+    /* Clean-room Hangul Syllable (U+AC00..U+D7A3 -> Choseong/Jungseong/Jongseong) + Liaison to IPA */
+    static const char* kJungIpa[21] = {
+        "a",            /* 0: ㅏ */
+        "\xC9\x9B",     /* 1: ㅐ (ɛ) */
+        "ja",           /* 2: ㅑ */
+        "j\xC9\x9B",    /* 3: ㅒ (jɛ) */
+        "\xCA\x8C",     /* 4: ㅓ (ʌ) */
+        "e",            /* 5: ㅔ */
+        "j\xCA\x8C",    /* 6: ㅕ (jʌ) */
+        "je",           /* 7: ㅖ */
+        "o",            /* 8: ㅗ */
+        "wa",           /* 9: ㅘ */
+        "w\xC9\x9B",    /* 10: ㅙ (wɛ) */
+        "we",           /* 11: ㅚ */
+        "jo",           /* 12: ㅛ */
+        "u",            /* 13: ㅜ */
+        "w\xCA\x8C",    /* 14: ㅝ (wʌ) */
+        "we",           /* 15: ㅞ */
+        "wi",           /* 16: ㅟ */
+        "ju",           /* 17: ㅠ */
+        "\xC9\xAF",     /* 18: ㅡ (ɯ) */
+        "\xC9\xAFi",    /* 19: ㅢ (ɯi) */
+        "i"             /* 20: ㅣ */
+    };
+    /* Neutralized coda IPA (when not resyllabified into following silent onset ㅇ) */
+    static const char* kJongCodaIpa[28] = {
+        "",   "k", "k", "k", "n", "n", "n", "t",
+        "l",  "k", "m", "l", "l", "l", "p", "l",
+        "m",  "p", "p", "t", "t", "\xC5\x8B", "t", "t",
+        "k",  "t", "p", "t"
+    };
+    /* Liaison residual coda + resyllabified onset (0..18 choseong index) when followed by silent onset ㅇ (cho == 11) */
+    struct KoLiaison { const char* rem_coda; int next_cho; };
+    static const KoLiaison kJongLiaison[28] = {
+        {"", 11},  {"", 0},   {"", 1},   {"k", 9},  {"", 2},   {"n", 12}, {"", 2},   {"", 3},
+        {"", 5},   {"l", 0},  {"l", 6},  {"l", 7},  {"l", 9},  {"l", 16}, {"l", 17}, {"", 5},
+        {"", 6},   {"", 7},   {"p", 9},  {"", 9},   {"", 10},  {"\xC5\x8B", 11}, {"", 12}, {"", 14},
+        {"", 15},  {"", 16},  {"", 17},  {"", 11}
+    };
+    auto emit_cho = [](uint32_t cho, uint32_t jung, bool voiced_ctx) -> const char* {
+        bool palatal = (jung == 2u || jung == 6u || jung == 12u || jung == 17u || jung == 20u);
+        switch (cho) {
+            case 0:  return voiced_ctx ? "\xC9\xA1" : "k";      /* ㄱ: k / ɡ */
+            case 1:  return "kk";                               /* ㄲ */
+            case 2:  return "n";                                /* ㄴ */
+            case 3:  return voiced_ctx ? "d" : "t";             /* ㄷ */
+            case 4:  return "tt";                               /* ㄸ */
+            case 5:  return voiced_ctx ? "\xC9\xBE" : "l";      /* ㄹ: l / ɾ */
+            case 6:  return "m";                                /* ㅁ */
+            case 7:  return voiced_ctx ? "b" : "p";             /* ㅂ */
+            case 8:  return "pp";                               /* ㅃ */
+            case 9:  return palatal ? "\xC9\x95" : "s";         /* ㅅ: s / ɕ */
+            case 10: return palatal ? "\xC9\x95\xC9\x95" : "ss";/* ㅆ */
+            case 11: return "";                                 /* ㅇ (silent onset) */
+            case 12: return voiced_ctx ? "d\xCA\x91" : "t\xC9\x95"; /* ㅈ: tɕ / dʑ */
+            case 13: return "tt\xC9\x95";                       /* ㅉ */
+            case 14: return "t\xC9\x95h";                       /* ㅊ */
+            case 15: return "kh";                               /* ㅋ */
+            case 16: return "th";                               /* ㅌ */
+            case 17: return "ph";                               /* ㅍ */
+            case 18: return "h";                                /* ㅎ */
+            default: return "";
+        }
+    };
+
+    std::vector<uint32_t> cps;
+    for (size_t i = 0; i < text.size(); ) {
+        size_t len = 1u;
+        cps.push_back(utf8_decode_at(text, i, len));
+        i += len;
+    }
+
+    std::string out, ascii_buf;
+    auto flush_ascii = [&]() {
+        if (ascii_buf.empty()) return;
+        std::string en = simple_english_to_ipa(ascii_buf);
+        if (!en.empty()) {
+            if (!out.empty() && out.back() != ' ') out.push_back(' ');
+            out += en;
+        }
+        ascii_buf.clear();
+    };
+
+    int carry_cho = -1;
+    bool prev_voiced = false;
+    for (size_t i = 0; i < cps.size(); ++i) {
+        uint32_t cp = cps[i];
+        if (cp >= 0xAC00u && cp <= 0xD7A3u) {
+            flush_ascii();
+            uint32_t s = cp - 0xAC00u;
+            uint32_t cho  = s / 588u;
+            uint32_t jung = (s % 588u) / 28u;
+            uint32_t jong = s % 28u;
+            if (carry_cho >= 0 && cho == 11u) {
+                cho = (uint32_t)carry_cho;
+            }
+            carry_cho = -1;
+
+            out += emit_cho(cho, jung, prev_voiced);
+            out += kJungIpa[jung];
+
+            bool next_is_silent_onset = false;
+            if (i + 1u < cps.size() && cps[i + 1u] >= 0xAC00u && cps[i + 1u] <= 0xD7A3u) {
+                uint32_t ns = cps[i + 1u] - 0xAC00u;
+                if ((ns / 588u) == 11u) next_is_silent_onset = true;
+            }
+            if (jong > 0u) {
+                if (next_is_silent_onset && kJongLiaison[jong].next_cho != 11) {
+                    out += kJongLiaison[jong].rem_coda;
+                    carry_cho = kJongLiaison[jong].next_cho;
+                    prev_voiced = true;
+                } else {
+                    out += kJongCodaIpa[jong];
+                    /* Voiced codas (n, l, m, ŋ) voice the following lax stop */
+                    const char* cd = kJongCodaIpa[jong];
+                    prev_voiced = (cd[0] == 'n' || cd[0] == 'l' || cd[0] == 'm' || (uint8_t)cd[0] == 0xC5u);
+                }
+            } else {
+                prev_voiced = true;
+            }
+        } else if (cp >= 0x3131u && cp <= 0x3163u) {
+            flush_ascii();
+            carry_cho = -1;
+            /* Standalone Hangul compatibility jamo fallback */
+            if (cp == 0x3131u) out += "k";
+            else if (cp == 0x3134u) out += "n";
+            else if (cp == 0x3137u) out += "t";
+            else if (cp == 0x3139u) out += "l";
+            else if (cp == 0x3141u) out += "m";
+            else if (cp == 0x3142u) out += "p";
+            else if (cp == 0x3145u) out += "s";
+            else if (cp == 0x3147u) out += "\xC5\x8B";
+            else if (cp == 0x3148u) out += "t\xC9\x95";
+            else if (cp == 0x314Bu) out += "kh";
+            else if (cp == 0x314Cu) out += "th";
+            else if (cp == 0x314Du) out += "ph";
+            else if (cp == 0x314Eu) out += "h";
+            else if (cp == 0x314Fu) out += "a";
+            else if (cp == 0x3153u) out += "\xCA\x8C";
+            else if (cp == 0x3157u) out += "o";
+            else if (cp == 0x315Cu) out += "u";
+            else if (cp == 0x3161u) out += "\xC9\xAF";
+            else if (cp == 0x3163u) out += "i";
+            prev_voiced = false;
+        } else if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || (cp >= '0' && cp <= '9')) {
+            carry_cho = -1;
+            prev_voiced = false;
+            ascii_buf.push_back((char)cp);
+        } else {
+            flush_ascii();
+            carry_cho = -1;
+            prev_voiced = false;
+            if (cp == ' ' || cp == '\t' || cp == '\n') {
+                if (!out.empty() && out.back() != ' ') out.push_back(' ');
+            } else if (cp == '.' || cp == ',' || cp == '!' || cp == '?' || cp == ';' || cp == ':') {
+                out.push_back((char)cp);
+            } else if (cp == 0x3002u) out.push_back('.');
+            else if (cp == 0xFF01u) out.push_back('!');
+            else if (cp == 0xFF1Fu) out.push_back('?');
+            else if (cp == 0xFF0Cu || cp == 0x3001u) out.push_back(',');
+        }
+    }
+    flush_ascii();
+    return out;
+}
+
 static std::string g2p_to_ipa(const std::string& text, const std::string& lang) {
     if (text.size() >= 2 && text.front() == '/' && text.back() == '/') return text.substr(1, text.size() - 2);
+    if (lang == "ko" || lang == "kr" || lang == "ko-kr" || has_hangul_codepoint(text)) return g2p_ko_to_ipa(text);
     if (lang == "zh" || lang == "zh-cn" || lang == "cmn") return g2p_zh_to_ipa(text);
     if (lang == "ja" || lang == "jp") return g2p_ja_to_ipa(text);
     if (lang == "es") return g2p_es_to_ipa(text);
     if (lang == "fr") return g2p_fr_to_ipa(text);
     return simple_english_to_ipa(text);
+}
+
+/* Strict <= 510 phoneme sub-chunking (seq_len <= 512, matching ALBERT position_embeddings 512 rows!) */
+static std::vector<std::vector<uint32_t>> encode_and_subchunk_ids(
+    const std::vector<std::string>& raw_chunks,
+    const std::string& lang,
+    const std::unordered_map<std::string, uint32_t>& vocab,
+    uint32_t max_phonemes = 510u)
+{
+    max_phonemes = std::max(1u, std::min(510u, max_phonemes));
+    std::vector<std::vector<uint32_t>> out;
+    struct PhonTok { uint32_t id; uint8_t brk; }; /* brk: 1=ipa, 2=space, 3=clause */
+
+    auto char_brk_tier = [](const std::string& ch) -> uint8_t {
+        if (ch == "." || ch == "!" || ch == "?" || ch == ";" || ch == ":" || ch == "," ||
+            ch == "\xE3\x80\x82" || ch == "\xEF\xBC\x81" || ch == "\xEF\xBC\x9F" ||
+            ch == "\xEF\xBC\x9B" || ch == "\xEF\xBC\x8C" || ch == "\xE3\x80\x81") return 3u;
+        if (ch == " " || ch == "\t" || ch == "\n") return 2u;
+        return 1u;
+    };
+
+    for (const auto& ck : raw_chunks) {
+        std::string ipa = g2p_to_ipa(ck, lang);
+        std::vector<PhonTok> toks;
+        for (size_t i = 0; i < ipa.size(); ) {
+            uint8_t c0 = (uint8_t)ipa[i];
+            size_t len = utf8_char_len(c0);
+            if (i + len > ipa.size()) break;
+            std::string ch = ipa.substr(i, len);
+            uint8_t tier = char_brk_tier(ch);
+            auto it = vocab.find(ch);
+            if (it != vocab.end()) {
+                toks.push_back({ it->second, tier });
+            } else if (tier > 1u && !toks.empty()) {
+                toks.back().brk = std::max(toks.back().brk, tier);
+            }
+            i += len;
+        }
+        size_t pos = 0u;
+        while (pos < toks.size()) {
+            size_t rem = toks.size() - pos;
+            size_t take = rem;
+            if (rem > max_phonemes) {
+                take = max_phonemes;
+                size_t search_lo = pos + std::min<size_t>(max_phonemes / 2u, max_phonemes - 1u);
+                size_t best_clause = 0u, best_space = 0u;
+                for (size_t j = pos + max_phonemes; j > search_lo; --j) {
+                    uint8_t b = toks[j - 1u].brk;
+                    if (b == 3u && best_clause == 0u) best_clause = j;
+                    else if (b == 2u && best_space == 0u) best_space = j;
+                }
+                if (best_clause == 0u && best_space == 0u) {
+                    for (size_t j = search_lo; j > pos; --j) {
+                        uint8_t b = toks[j - 1u].brk;
+                        if (b == 3u && best_clause == 0u) best_clause = j;
+                        else if (b == 2u && best_space == 0u) best_space = j;
+                    }
+                }
+                if (best_clause > pos) take = best_clause - pos;
+                else if (best_space > pos) take = best_space - pos;
+            }
+            std::vector<uint32_t> cids;
+            cids.reserve(take + 2u);
+            cids.push_back(0u);
+            for (size_t j = 0; j < take; ++j) cids.push_back(toks[pos + j].id);
+            cids.push_back(0u);
+            if (cids.size() >= 3u) out.push_back(std::move(cids));
+            pos += take;
+        }
+    }
+    return out;
+}
+
+/* Load Kokoro voice pack (.safetensors, .npy, or raw float32 .bin; supports 'v1+v2' blending) with fail-fast validation */
+static bool load_single_kokoro_voice_file(const std::string& path, uint32_t S_dim, std::vector<float>& out, std::string& err) {
+    out.clear();
+    const size_t row_floats = 2u * (size_t)S_dim;
+    auto ends_with = [](const std::string& s, const char* sfx) {
+        size_t l = strlen(sfx);
+        return s.size() >= l && s.compare(s.size() - l, l, sfx) == 0;
+    };
+    if (ends_with(path, ".safetensors")) {
+        BeAudioSafetensors vst;
+        if (!vst.open(path) || vst.map.empty() || !vst.read_f32(vst.map.begin()->first, out)) {
+            err = "Kokoro: failed reading safetensors voice pack '" + path + "'";
+            return false;
+        }
+    } else if (ends_with(path, ".npy")) {
+        FILE* fp = fopen(path.c_str(), "rb");
+        if (!fp) { err = "Kokoro: cannot open npy voice pack '" + path + "'"; return false; }
+        uint8_t pre[10];
+        if (fread(pre, 1, 10, fp) != 10 || memcmp(pre, "\x93NUMPY", 6) != 0) {
+            fclose(fp);
+            err = "Kokoro: invalid .npy header in '" + path + "'";
+            return false;
+        }
+        uint8_t major = pre[6];
+        uint32_t hlen = 0u;
+        if (major == 1u) {
+            hlen = (uint32_t)pre[8] | ((uint32_t)pre[9] << 8);
+        } else {
+            uint8_t h2[2];
+            if (fread(h2, 1, 2, fp) != 2) { fclose(fp); err = "Kokoro: truncated .npy v2 header in '" + path + "'"; return false; }
+            hlen = (uint32_t)pre[8] | ((uint32_t)pre[9] << 8) | ((uint32_t)h2[0] << 16) | ((uint32_t)h2[1] << 24);
+        }
+        std::string hdr(hlen, '\0');
+        if (hlen == 0u || hlen > 65536u || fread(&hdr[0], 1, hlen, fp) != hlen) {
+            fclose(fp);
+            err = "Kokoro: malformed .npy metadata in '" + path + "'";
+            return false;
+        }
+        bool is_f32 = (hdr.find("<f4") != std::string::npos || hdr.find("|f4") != std::string::npos || hdr.find("'f4'") != std::string::npos);
+        bool is_f16 = (!is_f32 && (hdr.find("<f2") != std::string::npos || hdr.find("'f2'") != std::string::npos));
+        if (!is_f32 && !is_f16) {
+            fclose(fp);
+            err = "Kokoro: unsupported .npy dtype in '" + path + "' (expected float32 '<f4' or float16 '<f2')";
+            return false;
+        }
+        long data_off = ftell(fp);
+        fseek(fp, 0, SEEK_END);
+        long end_off = ftell(fp);
+        fseek(fp, data_off, SEEK_SET);
+        if (end_off <= data_off) { fclose(fp); err = "Kokoro: empty .npy payload in '" + path + "'"; return false; }
+        size_t nbytes = (size_t)(end_off - data_off);
+        if (is_f32) {
+            if ((nbytes % 4u) != 0u) { fclose(fp); err = "Kokoro: unaligned float32 .npy payload in '" + path + "'"; return false; }
+            out.resize(nbytes / 4u);
+            if (fread(out.data(), 4, out.size(), fp) != out.size()) { fclose(fp); return false; }
+        } else {
+            if ((nbytes % 2u) != 0u) { fclose(fp); err = "Kokoro: unaligned float16 .npy payload in '" + path + "'"; return false; }
+            std::vector<uint16_t> h16(nbytes / 2u);
+            if (fread(h16.data(), 2, h16.size(), fp) != h16.size()) { fclose(fp); return false; }
+            out.resize(h16.size());
+            for (size_t i = 0; i < h16.size(); ++i) { __fp16 hv; memcpy(&hv, &h16[i], 2); out[i] = (float)hv; }
+        }
+        fclose(fp);
+    } else {
+        /* Raw float32 .bin voice pack */
+        FILE* fp = fopen(path.c_str(), "rb");
+        if (!fp) { err = "Kokoro: cannot open bin voice pack '" + path + "'"; return false; }
+        fseek(fp, 0, SEEK_END);
+        long fsz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        if (fsz <= 0 || ((size_t)fsz % 4u) != 0u) {
+            fclose(fp);
+            err = "Kokoro: invalid float32 .bin voice pack size in '" + path + "'";
+            return false;
+        }
+        out.resize((size_t)fsz / 4u);
+        if (fread(out.data(), 4, out.size(), fp) != out.size()) { fclose(fp); return false; }
+        fclose(fp);
+    }
+    if (out.size() < row_floats || (out.size() % row_floats) != 0u) {
+        err = "Kokoro: voice pack '" + path + "' has " + std::to_string(out.size()) +
+              " floats (expected non-zero multiple of " + std::to_string(row_floats) + ")";
+        return false;
+    }
+    return true;
+}
+
+static bool load_kokoro_voice_pack(const std::string& model_dir, const std::string& voice_spec, uint32_t S_dim,
+                                   std::vector<float>& out_pack, std::string& err_out)
+{
+    out_pack.clear();
+    err_out.clear();
+    if (voice_spec.empty()) {
+        err_out = "Kokoro: empty --voice name";
+        return false;
+    }
+    auto file_exists = [](const std::string& p) -> bool {
+        FILE* f = fopen(p.c_str(), "rb");
+        if (f) { fclose(f); return true; }
+        return false;
+    };
+    std::vector<std::string> parts;
+    size_t p = 0u;
+    while (p < voice_spec.size()) {
+        size_t plus = voice_spec.find('+', p);
+        std::string sub = (plus == std::string::npos) ? voice_spec.substr(p) : voice_spec.substr(p, plus - p);
+        if (!sub.empty()) parts.push_back(sub);
+        if (plus == std::string::npos) break;
+        p = plus + 1u;
+    }
+    if (parts.empty()) {
+        err_out = "Kokoro: invalid --voice specification '" + voice_spec + "'";
+        return false;
+    }
+    std::vector<std::vector<float>> loaded_packs;
+    for (const auto& vn : parts) {
+        std::vector<std::string> cands;
+        bool has_ext = (vn.size() > 4u && (vn.substr(vn.size() - 4u) == ".bin" || vn.substr(vn.size() - 4u) == ".npy")) ||
+                       (vn.size() > 12u && vn.substr(vn.size() - 12u) == ".safetensors");
+        if (has_ext) {
+            cands.push_back(vn);
+            cands.push_back(model_dir + "/voices/" + vn);
+            cands.push_back(model_dir + "/" + vn);
+        } else {
+            for (const char* ext : { ".safetensors", ".npy", ".bin" }) {
+                cands.push_back(model_dir + "/voices/" + vn + ext);
+            }
+            for (const char* ext : { ".safetensors", ".npy", ".bin" }) {
+                cands.push_back(model_dir + "/" + vn + ext);
+            }
+        }
+        std::string found;
+        for (const auto& c : cands) {
+            if (file_exists(c)) { found = c; break; }
+        }
+        if (found.empty()) {
+            err_out = "Kokoro: requested voice pack '" + vn + "' could not be opened (checked " +
+                      model_dir + "/voices/" + vn + ".{safetensors,npy,bin})";
+            return false;
+        }
+        std::vector<float> cur;
+        if (!load_single_kokoro_voice_file(found, S_dim, cur, err_out)) return false;
+        loaded_packs.push_back(std::move(cur));
+    }
+    size_t min_sz = loaded_packs[0].size();
+    for (const auto& pk : loaded_packs) min_sz = std::min(min_sz, pk.size());
+    out_pack.assign(min_sz, 0.0f);
+    float inv_n = 1.0f / (float)loaded_packs.size();
+    for (const auto& pk : loaded_packs) {
+        for (size_t i = 0; i < min_sz; ++i) out_pack[i] += pk[i] * inv_n;
+    }
+    return true;
 }
 
 static bool write_wav_24k_pcm16(const std::string& path, const std::vector<float>& pcm) {
@@ -1905,45 +2310,28 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
     TtsConv1d conv_post = ld_conv1d("decoder.generator.conv_post", 1u, 3u, 1u);
     SmallStft stft; stft.init(20u, 5u);
 
-    /* Load Voice Style Pack */
-    std::string vpath = model_dir + "/voices/" + voice_name + ".safetensors";
-    std::vector<float> voice_pack(2u * S_dim, 0.0f);
-    BeAudioSafetensors vst;
-    if (vst.open(vpath) && !vst.map.empty()) vst.read_f32(vst.map.begin()->first, voice_pack);
+    /* Load Voice Style Pack (.safetensors, .npy, or .bin) — fail fast on missing/corrupt voice! */
+    std::vector<float> voice_pack;
+    std::string verr;
+    if (!load_kokoro_voice_pack(model_dir, voice_name, S_dim, voice_pack, verr)) {
+        fprintf(stderr, "%s\n", verr.c_str());
+        return 1;
+    }
     double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ld0).count();
 
-    /* Adaptive low-latency first-chunk clause splitting (<45 ms TTFA) + full sentence-level subsequent chunks */
+    /* Adaptive low-latency first-chunk clause splitting (<45 ms TTFA) + strict <= 510 phoneme sub-chunking */
     auto chunks = split_sentences_streaming(text);
     if (chunks.empty()) chunks.push_back(text);
     uint32_t v_rows = (uint32_t)(voice_pack.size() / (2u * S_dim));
+    const uint32_t al_pos_rows = (E_dim > 0u) ? (uint32_t)(al_pos.size() / E_dim) : 512u;
+    const uint32_t max_inner_phonemes = (al_pos_rows > 2u) ? std::min(510u, al_pos_rows - 2u) : 510u;
 
-    auto encode_chunk_ids = [&](const std::string& chunk) -> std::vector<uint32_t> {
-        std::string ipa = g2p_to_ipa(chunk, lang);
-        std::vector<uint32_t> out_ids = { 0u };
-        for (size_t i = 0; i < ipa.size(); ) {
-            uint8_t c0 = (uint8_t)ipa[i];
-            size_t len = utf8_char_len(c0);
-            if (i + len > ipa.size()) break;
-            std::string ch = ipa.substr(i, len);
-            auto it = vocab.find(ch);
-            if (it != vocab.end()) out_ids.push_back(it->second);
-            i += len;
-        }
-        out_ids.push_back(0u);
-        return out_ids;
-    };
-
-    std::vector<std::vector<uint32_t>> chunk_id_list;
+    auto chunk_id_list = encode_and_subchunk_ids(chunks, lang, vocab, max_inner_phonemes);
     uint32_t total_phonemes = 0u;
-    for (const auto& ck : chunks) {
-        auto cids = encode_chunk_ids(ck);
-        if (cids.size() >= 3u) {
-            total_phonemes += (uint32_t)cids.size();
-            chunk_id_list.push_back(std::move(cids));
-        }
-    }
+    for (const auto& cids : chunk_id_list) total_phonemes += (uint32_t)cids.size();
     if (chunk_id_list.empty()) { fprintf(stderr, "Kokoro: empty phoneme sequence for '%s'\n", text.c_str()); return 1; }
 
+    const uint32_t al_word_rows = (E_dim > 0u) ? (uint32_t)(al_word.size() / E_dim) : 1u;
     auto run_synth_chunk = [&](const std::vector<uint32_t>& ids) -> std::vector<float> {
         uint32_t seq_len = (uint32_t)ids.size();
         uint32_t v_idx = std::min(seq_len - 2u, v_rows ? v_rows - 1u : 0u);
@@ -1952,9 +2340,10 @@ static int run_kokoro_tts(MtlTtsCtx& ctx, const std::string& model_dir, const st
         /* 1. GPU ALBERT + bert_encoder in 1 CB */
         std::vector<float> h_emb((size_t)seq_len * E_dim);
         for (uint32_t t = 0; t < seq_len; ++t) {
-            uint32_t id = ids[t];
+            uint32_t id = std::min(ids[t], al_word_rows ? al_word_rows - 1u : 0u);
+            uint32_t pt = std::min(t, al_pos_rows ? al_pos_rows - 1u : 0u);
             for (uint32_t j = 0; j < E_dim; ++j)
-                h_emb[(size_t)t * E_dim + j] = al_word[(size_t)id * E_dim + j] + al_pos[(size_t)t * E_dim + j] + al_tt[j];
+                h_emb[(size_t)t * E_dim + j] = al_word[(size_t)id * E_dim + j] + al_pos[(size_t)pt * E_dim + j] + al_tt[j];
         }
         id<MTLBuffer> b_emb = [ctx.dev newBufferWithBytes:h_emb.data() length:h_emb.size() * 4 options:MTLResourceStorageModeShared];
         id<MTLBuffer> b_eln = [ctx.dev newBufferWithLength:h_emb.size() * 4 options:MTLResourceStorageModeShared];
@@ -2359,7 +2748,7 @@ int main(int argc, char** argv) {
             if (a == "--help" || a == "-h") {
                 printf("BloodEngine Metal Neural TTS Engine (Kokoro-82M 24 kHz)\n"
                        "Usage: %s [--selftest] --model <kokoro-dir> [--text \"...\"] [--voice af_heart]\n"
-                       "          [--lang en|zh|ja|es|fr] [--speed 1.0] [--stream|--stream-frames] [--out out.wav]\n"
+                       "          [--lang en|zh|ja|ko|es|fr] [--speed 1.0] [--stream|--stream-frames] [--out out.wav]\n"
                        "          [--metal-aot <on|off>] [--profile-ms]\n", argv[0]);
                 return 0;
             }
@@ -2542,18 +2931,96 @@ int main(int argc, char** argv) {
             std::string ipa_en = g2p_to_ipa("Hello world", "en");
             std::string ipa_zh = g2p_to_ipa("你好世界。", "zh");
             std::string ipa_ja = g2p_to_ipa("こんにちは、きょうはテストです。", "ja");
+            std::string ipa_ko = g2p_to_ipa("안녕하세요", "ko");
+            std::string ipa_ko_auto = g2p_to_ipa("안녕하세요, 한국어!", "en");
             std::string ipa_es = g2p_to_ipa("Hola mundo, español!", "es");
             std::string ipa_fr = g2p_to_ipa("Bonjour monde, français!", "fr");
+            bool ko_ok = (ipa_ko == "annj\xCA\x8C\xC5\x8Bhasejo" &&
+                          ipa_ko_auto.find("annj\xCA\x8C\xC5\x8Bhasejo") == 0u &&
+                          ipa_ko_auto.find("han\xC9\xA1u\xC9\xA1\xCA\x8C") != std::string::npos);
+
+            /* 5. Verify >510 phoneme sub-chunking (seq_len <= 512) on both clause/space text & unspaced raw IPA */
+            bool subchunk_ok = true;
+            {
+                std::unordered_map<std::string, uint32_t> svocab = {
+                    {"a", 1u}, {"n", 2u}, {"j", 3u}, {"\xCA\x8C", 4u}, {"\xC5\x8B", 5u},
+                    {"h", 6u}, {"s", 7u}, {"e", 8u}, {"o", 9u}, {"k", 10u}, {" ", 11u}, {",", 12u}
+                };
+                std::string long_clause_ipa = "/";
+                for (int r = 0; r < 110; ++r) long_clause_ipa += "annj\xCA\x8C\xC5\x8Bhasejo, ";
+                long_clause_ipa += "/";
+                auto sc1 = encode_and_subchunk_ids({ long_clause_ipa }, "ko", svocab, 510u);
+                size_t inner1 = 0u;
+                if (sc1.size() < 3u) subchunk_ok = false;
+                for (const auto& c : sc1) {
+                    if (c.size() < 3u || c.size() > 512u || c.front() != 0u || c.back() != 0u) subchunk_ok = false;
+                    inner1 += (c.size() - 2u);
+                }
+                if (inner1 != 110u * 14u) subchunk_ok = false;
+
+                /* Unspaced continuous IPA (>1200 phonemes) falls back cleanly to IPA boundary at 510 */
+                std::string unspaced_ipa = "/" + std::string(1250u, 'a') + "/";
+                auto sc2 = encode_and_subchunk_ids({ unspaced_ipa }, "en", svocab, 510u);
+                if (sc2.size() != 3u || sc2[0].size() != 512u || sc2[1].size() != 512u || sc2[2].size() != 232u) {
+                    subchunk_ok = false;
+                }
+            }
+
+            /* 6. Verify .bin & .npy voice pack loading + fast error on missing voice pack */
+            bool voice_ok = true;
+            {
+                char tdir_tpl[] = "/tmp/be_tts_vp_XXXXXX";
+                char* tdir = mkdtemp(tdir_tpl);
+                if (tdir) {
+                    std::string d(tdir);
+                    mkdir((d + "/voices").c_str(), 0700);
+                    const uint32_t S_t = 128u;
+                    std::vector<float> ref_vp(2u * 2u * S_t);
+                    for (size_t i = 0; i < ref_vp.size(); ++i) ref_vp[i] = 0.01f * (float)(i + 1u);
+
+                    /* Write .bin voice pack */
+                    {
+                        FILE* fb = fopen((d + "/voices/test_bin.bin").c_str(), "wb");
+                        if (fb) { fwrite(ref_vp.data(), 4, ref_vp.size(), fb); fclose(fb); }
+                    }
+                    /* Write .npy v1.0 float32 voice pack */
+                    {
+                        std::string hdr = "{'descr': '<f4', 'fortran_order': False, 'shape': (2, 1, 256), }";
+                        while ((10u + hdr.size() + 1u) % 64u != 0u) hdr.push_back(' ');
+                        hdr.push_back('\n');
+                        uint16_t hlen = (uint16_t)hdr.size();
+                        uint8_t pre[10] = { 0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0, (uint8_t)(hlen & 0xFFu), (uint8_t)(hlen >> 8u) };
+                        FILE* fn = fopen((d + "/voices/test_npy.npy").c_str(), "wb");
+                        if (fn) { fwrite(pre, 1, 10, fn); fwrite(hdr.data(), 1, hdr.size(), fn); fwrite(ref_vp.data(), 4, ref_vp.size(), fn); fclose(fn); }
+                    }
+                    std::vector<float> got_bin, got_npy, got_miss;
+                    std::string err_bin, err_npy, err_miss;
+                    if (!load_kokoro_voice_pack(d, "test_bin", S_t, got_bin, err_bin) || got_bin != ref_vp) voice_ok = false;
+                    if (!load_kokoro_voice_pack(d, "test_npy", S_t, got_npy, err_npy) || got_npy != ref_vp) voice_ok = false;
+                    if (load_kokoro_voice_pack(d, "missing_voice_xyz", S_t, got_miss, err_miss) || err_miss.empty()) voice_ok = false;
+
+                    unlink((d + "/voices/test_bin.bin").c_str());
+                    unlink((d + "/voices/test_npy.npy").c_str());
+                    rmdir((d + "/voices").c_str());
+                    rmdir(d.c_str());
+                } else {
+                    voice_ok = false;
+                }
+            }
+
             bool g2p_ok = (warmed_n >= 100u && !ipa_en.empty() && !ipa_zh.empty() &&
-                           !ipa_ja.empty() && !ipa_es.empty() && !ipa_fr.empty());
+                           !ipa_ja.empty() && ko_ok && !ipa_es.empty() && !ipa_fr.empty());
 
             bool ok = (adain_err < 1e-5 && ct_err < 2e-3 && xfade_err < 1e-6 &&
-                       xfade_energy_err < 1e-6 && gpu_xf_max_err < 1e-5 && stream_ok && chunk_ok && g2p_ok);
+                       xfade_energy_err < 1e-6 && gpu_xf_max_err < 1e-5 && stream_ok &&
+                       chunk_ok && subchunk_ok && voice_ok && g2p_ok);
             printf("METAL_TTS_SELFTEST nax=%d adain_snake_err=%.3e conv_t1d_err=%.3e xfade_err=%.3e "
-                   "xfade_energy_err=%.3e gpu_xf_err=%.3e clause_w0=%zu/%zu stream_ok=%d chunk_ok=%d g2p_ok=%d warmed=%zu PASS=%d\n",
+                   "xfade_energy_err=%.3e gpu_xf_err=%.3e clause_w0=%zu/%zu stream_ok=%d chunk_ok=%d "
+                   "subchunk510_ok=%d ko_ok=%d voice_ok=%d g2p_ok=%d warmed=%zu PASS=%d\n",
                    ctx.has_nax ? 1 : 0, adain_err, ct_err, xfade_err,
                    xfade_energy_err, gpu_xf_max_err, w0_clause, w0_nopunct,
-                   stream_ok ? 1 : 0, chunk_ok ? 1 : 0, g2p_ok ? 1 : 0, warmed_n, ok ? 1 : 0);
+                   stream_ok ? 1 : 0, chunk_ok ? 1 : 0,
+                   subchunk_ok ? 1 : 0, ko_ok ? 1 : 0, voice_ok ? 1 : 0, g2p_ok ? 1 : 0, warmed_n, ok ? 1 : 0);
             return ok ? 0 : 1;
         }
         if (model_dir.empty()) { fprintf(stderr, "Missing --model <kokoro-dir>\n"); return 2; }

@@ -169,6 +169,15 @@ static bool run_causal_decoder_te_mtl(
     auto t0 = std::chrono::steady_clock::now();
     MtlCausalTeCfg cfg = default_cfg;
 
+    /* P0-15: Enable non-clamping HDR BF16 NAX (M5) / power-of-two scaled-FP16 (M1-M4) across ALL causal-LLM TEs! */
+    struct TeHdrScope {
+        MtlDiffCtx& c;
+        bool prev;
+        explicit TeHdrScope(MtlDiffCtx& ctx_) : c(ctx_), prev(ctx_.in_causal_te_hdr) { c.in_causal_te_hdr = true; }
+        ~TeHdrScope() { c.in_causal_te_hdr = prev; }
+    } hdr_scope(ctx);
+    const std::string te_requant = (requant == "w8a8_wht") ? "none" : requant;
+
     if (te_path.empty()) {
         uint32_t n_taps = cfg.tap_layers.empty() ? 1u : static_cast<uint32_t>(cfg.tap_layers.size());
         out_dim = cfg.H * n_taps;
@@ -289,13 +298,13 @@ static bool run_causal_decoder_te_mtl(
             id<MTLBuffer> q_nw = load_vec_f32_mtl(ctx.dev, st, lp + ".self_attn.q_norm.weight", tb);
             id<MTLBuffer> k_nw = load_vec_f32_mtl(ctx.dev, st, lp + ".self_attn.k_norm.weight", tb);
             MtlLinear q_p, k_p, v_p, o_p, g_p, u_p, d_p;
-            load_mtl_linear(ctx.dev, st, lp + ".self_attn.q_proj", cfg.QH * cfg.HD, cfg.H, q_p, tb, requant);
-            load_mtl_linear(ctx.dev, st, lp + ".self_attn.k_proj", cfg.KVH * cfg.HD, cfg.H, k_p, tb, requant);
-            load_mtl_linear(ctx.dev, st, lp + ".self_attn.v_proj", cfg.KVH * cfg.HD, cfg.H, v_p, tb, requant);
-            load_mtl_linear(ctx.dev, st, lp + ".self_attn.o_proj", cfg.H, cfg.QH * cfg.HD, o_p, tb, requant);
-            load_mtl_linear(ctx.dev, st, lp + ".mlp.gate_proj", cfg.I, cfg.H, g_p, tb, requant);
-            load_mtl_linear(ctx.dev, st, lp + ".mlp.up_proj",   cfg.I, cfg.H, u_p, tb, requant);
-            load_mtl_linear(ctx.dev, st, lp + ".mlp.down_proj", cfg.H, cfg.I, d_p, tb, requant);
+            load_mtl_linear(ctx.dev, st, lp + ".self_attn.q_proj", cfg.QH * cfg.HD, cfg.H, q_p, tb, te_requant);
+            load_mtl_linear(ctx.dev, st, lp + ".self_attn.k_proj", cfg.KVH * cfg.HD, cfg.H, k_p, tb, te_requant);
+            load_mtl_linear(ctx.dev, st, lp + ".self_attn.v_proj", cfg.KVH * cfg.HD, cfg.H, v_p, tb, te_requant);
+            load_mtl_linear(ctx.dev, st, lp + ".self_attn.o_proj", cfg.H, cfg.QH * cfg.HD, o_p, tb, te_requant);
+            load_mtl_linear(ctx.dev, st, lp + ".mlp.gate_proj", cfg.I, cfg.H, g_p, tb, te_requant);
+            load_mtl_linear(ctx.dev, st, lp + ".mlp.up_proj",   cfg.I, cfg.H, u_p, tb, te_requant);
+            load_mtl_linear(ctx.dev, st, lp + ".mlp.down_proj", cfg.H, cfg.I, d_p, tb, te_requant);
 
             id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -2480,7 +2489,8 @@ struct MtlQwenImgBlock {
 static int run_qwen_image_pipeline_mtl(
     MtlDiffCtx& ctx, const std::string& mode, const std::string& dit_path,
     const std::string& te_path, const std::string& vae_path,
-    const std::vector<int32_t>& tok_ids, uint32_t L_txt, uint32_t H_img, uint32_t W_img,
+    const std::vector<int32_t>& tok_ids, const std::vector<int32_t>& cli_neg_ids,
+    uint32_t L_txt, uint32_t H_img, uint32_t W_img,
     uint32_t steps, float guidance, uint64_t seed, const std::string& requant,
     const std::string& ref_in, const std::string& out_path, const std::string& psnr_ref)
 {
@@ -2510,7 +2520,9 @@ static int run_qwen_image_pipeline_mtl(
     if (!run_causal_decoder_te_mtl(ctx, te_path, te_cfg, tok_ids, L_txt, b_txt_pos, te_dim, te_ms)) return 1;
     const bool use_cfg = (guidance > 1.0f);
     if (use_cfg) {
-        std::vector<int32_t> neg_ids = { 151644, 872, 198, 220, 151645, 198, 151644, 77091, 198 };
+        std::vector<int32_t> neg_ids = cli_neg_ids.empty()
+            ? std::vector<int32_t>{ 151644, 872, 198, 220, 151645, 198, 151644, 77091, 198 }
+            : cli_neg_ids;
         if (!run_causal_decoder_te_mtl(ctx, te_path, te_cfg, neg_ids, L_txt, b_txt_neg, te_dim, te_neg_ms)) return 1;
         te_ms += te_neg_ms;
     }
@@ -3232,20 +3244,14 @@ static int run_qwen_image21_pipeline_mtl(
     const uint32_t Hp = H_img / 16u, Wp = W_img / 16u, N_img = Hp * Wp, S_tot = L_txt + N_img;
 
     /* Qwen3-VL-8B text stack (36L, H=4096, I=12288, QH=32, KVH=8, HD=128, rope_theta=5e6, final norm).
-     * Keep causal LLM text encoder on NAX-FP16 to preserve massive-activation outlier precision (<15 ms delta). */
+     * run_causal_decoder_te_mtl runs non-clamping HDR BF16 NAX (M5) / scaled-FP16 (M1-M4) automatically. */
     MtlCausalTeCfg te_cfg;
     te_cfg.V = 151936u; te_cfg.H = TXT_D; te_cfg.I = 12288u; te_cfg.QH = 32u; te_cfg.KVH = 8u; te_cfg.HD = 128u; te_cfg.L = 36u;
     te_cfg.rope_theta = 5000000.0f; te_cfg.rms_eps = 1e-6f; te_cfg.apply_final_norm = true;
     id<MTLBuffer> b_txt_raw = ctx.alloc_f32(static_cast<size_t>(L_txt) * TXT_D);
     uint32_t te_dim = TXT_D;
     double te_ms = 0.0;
-    {
-        bool prev_fp16 = ctx.force_nax_fp16;
-        ctx.force_nax_fp16 = true;
-        bool ok_te = run_causal_decoder_te_mtl(ctx, te_path, te_cfg, tok_ids, L_txt, b_txt_raw, te_dim, te_ms);
-        ctx.force_nax_fp16 = prev_fp16;
-        if (!ok_te) return 1;
-    }
+    if (!run_causal_decoder_te_mtl(ctx, te_path, te_cfg, tok_ids, L_txt, b_txt_raw, te_dim, te_ms)) return 1;
 
     DetRng rng(seed);
     std::vector<float> lat_n64(static_cast<size_t>(N_img) * 64u);

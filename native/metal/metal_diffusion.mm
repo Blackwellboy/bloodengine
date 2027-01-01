@@ -106,7 +106,7 @@ inline float quick_gelu_f(float x) {
 /* Zero-DRAM-Weight-Staging Direct-Dequant Tiled simdgroup_half8x8 -> float8x8 GEMM
  * (BM=64, BN=32, BK=32, 4 SGs = 128 threads/TG, union-aliased 9.0 KiB <= 16 KiB TG SRAM!).
  * Supports ALL 10 WeightKinds: BF16, F32, AFFINE(2..8b), FP8, INT8, F16, FP8_BLK128, MXFP4, NVFP4, NF4! */
-struct QSGemmP { uint kind; uint M; uint N; uint K; uint bits; uint gs; uint wpr; uint has_bias; };
+struct QSGemmP { uint kind; uint M; uint N; uint K; uint bits; uint gs; uint wpr; uint has_bias; uint hdr_scale; };
 inline float diff_deq_elem(
     device const uint8_t *w, device const uint8_t *s, device const uint8_t *b,
     const QSGemmP p, uint gn, uint gk)
@@ -156,6 +156,38 @@ inline float diff_deq_elem(
     return 0.0f;
 }
 
+/* Lossless power-of-two per-row dynamic range scaler for M1-M4 causal LLM text encoders (>65504 outliers!) */
+struct DiffHdrScaleP { uint M; uint K; };
+kernel void be_diff_row_hdr_scale(
+    device const float *x [[buffer(0)]],
+    device float *x_sc [[buffer(1)]],
+    constant DiffHdrScaleP &p [[buffer(2)]],
+    uint m [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    if (m >= p.M) return;
+    threadgroup float sm[8];
+    device const float *xm = x + ulong(m) * p.K;
+    float am = 0.0f;
+    for (uint k = tid; k < p.K; k += 256u) {
+        float v = fabs(xm[k]);
+        if (isfinite(v)) am = max(am, v);
+    }
+    am = simd_max(am);
+    if (lane == 0u) sm[sg] = am;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float g = simd_max((lane < 8u) ? sm[lane] : 0.0f);
+        if (lane == 0u) {
+            uint e = (as_type<uint>(g) >> 23u) & 0xFFu;
+            /* Power-of-two scale brings |x / s_m| into <= 1024 (well below 65504) with 0-ULP mantissa loss */
+            x_sc[m] = (e > 136u && e < 255u) ? as_type<float>((e - 9u) << 23u) : 1.0f;
+        }
+    }
+}
+
 kernel void be_diff_qsgemm_f16(
     device const uint8_t *w [[buffer(0)]],
     device const uint8_t *s [[buffer(1)]],
@@ -164,6 +196,7 @@ kernel void be_diff_qsgemm_f16(
     device const float *x [[buffer(4)]],
     device float *C [[buffer(5)]],
     constant QSGemmP &p [[buffer(6)]],
+    device const float *x_sc [[buffer(7)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]])
@@ -195,6 +228,7 @@ kernel void be_diff_qsgemm_f16(
             uint r = idx >> 5u, k = idx & 31u;
             uint gm = m0 + r, gk = k0 + k;
             float xv = (gm < p.M && gk < p.K) ? x[ulong(gm) * p.K + gk] : 0.0f;
+            if (p.hdr_scale != 0u && gm < p.M) xv *= (1.0f / x_sc[gm]);
             sA[r * 36u + k] = half(clamp(xv, -65504.0f, 65504.0f));
         }
         /* 128 threads direct-dequant sB[32][32] = 1024 elements (8/thread) into TG SRAM */
@@ -244,7 +278,8 @@ kernel void be_diff_qsgemm_f16(
         uint rm = idx >> 5u, rn = idx & 31u;
         uint gm = m0 + rm, gn = n0 + rn;
         if (gm < p.M && gn < p.N) {
-            C[ulong(gm) * p.N + gn] = sC[rm * 36u + rn] + (p.has_bias ? bias[gn] : 0.0f);
+            float rs = (p.hdr_scale != 0u) ? x_sc[gm] : 1.0f;
+            C[ulong(gm) * p.N + gn] = sC[rm * 36u + rn] * rs + (p.has_bias ? bias[gn] : 0.0f);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -263,7 +298,8 @@ kernel void be_diff_qsgemm_f16(
         uint rm = idx >> 5u, rn = idx & 31u;
         uint gm = m0 + 32u + rm, gn = n0 + rn;
         if (gm < p.M && gn < p.N) {
-            C[ulong(gm) * p.N + gn] = sC[rm * 36u + rn] + (p.has_bias ? bias[gn] : 0.0f);
+            float rs = (p.hdr_scale != 0u) ? x_sc[gm] : 1.0f;
+            C[ulong(gm) * p.N + gn] = sC[rm * 36u + rn] * rs + (p.has_bias ? bias[gn] : 0.0f);
         }
     }
 }
@@ -1924,6 +1960,92 @@ kernel void be_diff_nax_deq_f16(
     }
 }
 
+/* Non-clamping High-Dynamic-Range IEEE-RNE BF16 weight dequantizer for M5 NAX Causal LLM Text Encoders (>65504 outliers!) */
+inline uint16_t nax_f32_to_bf16_rne(float v) {
+    uint u = as_type<uint>(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    return uint16_t((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
+}
+
+kernel void be_diff_nax_deq_bf16(
+    device const uint8_t *w [[buffer(0)]],
+    device const uint8_t *s [[buffer(1)]],
+    device const uint8_t *b [[buffer(2)]],
+    device uint16_t *wbf16 [[buffer(3)]],
+    constant DiffDeqRowI8P &p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint k4 = p.K >> 2u;
+    uint tot4 = p.nc * k4;
+    if (gid >= tot4) return;
+    uint lr = gid / k4, c4 = gid - lr * k4;
+    uint c0 = c4 << 2u;
+    uint gn = p.n0 + lr;
+    device uint16_t *dst = wbf16 + ulong(lr) * p.K + c0;
+    float4 fv(0.0f);
+
+    if (p.kind == 4u) {
+        uchar4 qb = *(device const uchar4 *)(w + ulong(gn) * p.K + c0);
+        float sc = ((device const float *)s)[gn];
+        fv = float4(nax_fp8_e4m3(qb.x), nax_fp8_e4m3(qb.y), nax_fp8_e4m3(qb.z), nax_fp8_e4m3(qb.w)) * sc;
+    } else if (p.kind == 5u) {
+        char4 qi = *(device const char4 *)(((device const int8_t *)w) + ulong(gn) * p.K + c0);
+        float sc = ((device const float *)s)[gn];
+        fv = float4(float(qi.x), float(qi.y), float(qi.z), float(qi.w)) * sc;
+    } else if (p.kind == 6u) {
+        half4 hv = *(device const half4 *)(((device const half *)w) + ulong(gn) * p.K + c0);
+        fv = float4(hv);
+    } else if (p.kind == 7u) {
+        uchar4 qb = *(device const uchar4 *)(w + ulong(gn) * p.K + c0);
+        float sc = ((device const float *)s)[ulong(gn >> 7u) * p.wpr + (c0 >> 7u)];
+        fv = float4(nax_fp8_e4m3(qb.x), nax_fp8_e4m3(qb.y), nax_fp8_e4m3(qb.z), nax_fp8_e4m3(qb.w)) * sc;
+    } else if (p.kind == 8u) {
+        device const uint8_t *wr = w + ulong(gn) * p.wpr;
+        uint b0 = wr[c0 >> 1u], b1 = wr[(c0 >> 1u) + 1u];
+        float sc = nax_ue8m0(s[ulong(gn) * (p.K >> 5u) + (c0 >> 5u)]);
+        fv = float4(nax_e2m1(b0 & 15u), nax_e2m1(b0 >> 4u), nax_e2m1(b1 & 15u), nax_e2m1(b1 >> 4u)) * sc;
+    } else if (p.kind == 9u) {
+        device const uint8_t *wr = w + ulong(gn) * p.wpr;
+        uint b0 = wr[c0 >> 1u], b1 = wr[(c0 >> 1u) + 1u];
+        float sc = nax_fp8_e4m3(s[ulong(gn) * (p.K >> 4u) + (c0 >> 4u)]) * ((device const float *)b)[0];
+        fv = float4(nax_e2m1(b0 & 15u), nax_e2m1(b0 >> 4u), nax_e2m1(b1 & 15u), nax_e2m1(b1 >> 4u)) * sc;
+    } else if (p.kind == 10u) {
+        device const uint8_t *wr = w + ulong(gn) * p.wpr;
+        uint b0 = wr[c0 >> 1u], b1 = wr[(c0 >> 1u) + 1u];
+        float sc = ((device const float *)s)[ulong(gn) * (p.K / p.gs) + (c0 / p.gs)];
+        device const float *qm = (device const float *)b;
+        fv = float4(qm[b0 & 15u], qm[b0 >> 4u], qm[b1 & 15u], qm[b1 >> 4u]) * sc;
+    } else if (p.kind == 3u) {
+        uint gpr = p.K / p.gs;
+        uint g = c0 / p.gs;
+        float sc = nax_bf16(((device const uint16_t *)s)[ulong(gn) * gpr + g]);
+        float bi = nax_bf16(((device const uint16_t *)b)[ulong(gn) * gpr + g]);
+        device const uint *wr = ((device const uint *)w) + ulong(gn) * p.wpr;
+        if (p.bits == 4u) {
+            uint word = wr[c0 >> 3u];
+            uint sh0 = (c0 & 7u) << 2u;
+            uint v16 = (word >> sh0) & 0xFFFFu;
+            float4 qv = float4(float(v16 & 15u), float((v16 >> 4u) & 15u), float((v16 >> 8u) & 15u), float((v16 >> 12u) & 15u));
+            fv = fma(qv, float4(sc), float4(bi));
+        } else {
+            uint mask = (1u << p.bits) - 1u;
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) {
+                uint c = c0 + j;
+                uint bit = c * p.bits, wi = bit >> 5u, sh = bit & 31u;
+                uint q = wr[wi] >> sh;
+                if (sh + p.bits > 32u) q |= wr[wi + 1u] << (32u - sh);
+                q &= mask;
+                fv[j] = fma(float(q), sc, bi);
+            }
+        }
+    } else if (p.kind == 2u) {
+        fv = *(device const float4 *)(((device const float *)w) + ulong(gn) * p.K + c0);
+    }
+    *(device ushort4 *)dst = ushort4(nax_f32_to_bf16_rne(fv.x), nax_f32_to_bf16_rne(fv.y),
+                                     nax_f32_to_bf16_rne(fv.z), nax_f32_to_bf16_rne(fv.w));
+}
+
 struct DiffNaxGemmP { uint M; uint nc; uint N; uint n0; uint K; uint has_bias; };
 kernel void be_diff_nax_f16_64x128(
     device half *A [[buffer(0)]],
@@ -3411,14 +3533,90 @@ struct LoraBank {
     };
     std::unordered_map<std::string, std::vector<Entry>> by_key;
 
+    static std::string kohya_segment_to_dots(const std::string& seg) {
+        /* Structural Kohya underscore-to-dot mapper preserving DiT/Transformer multi-word identifiers */
+        static const char* kKnownTokens[] = {
+            "single_transformer_blocks", "condition_embedder", "timestep_embedder", "context_embedder",
+            "patch_embedding", "time_projection", "time_text_embed", "time_embedding", "text_embedding",
+            "transformer_blocks", "context_refiner", "adaLN_modulation", "adaln_modulation",
+            "to_qkv_mlp_proj", "norm_added_q", "norm_added_k", "txt_mode_blocks", "double_blocks",
+            "single_blocks", "noise_refiner", "time_embedder", "text_embedder", "self_attention",
+            "img_mod_linear", "txt_mod_linear", "llm_cond_norm", "llm_cond_proj", "pos_embedding",
+            "mode_blocks", "final_layer", "feed_forward", "cross_attn", "self_attn",
+            "x_embedder", "t_embedder", "y_embedder", "input_proj", "adaln_proj", "gate_layer",
+            "linear_fc1", "linear_fc2", "add_q_proj", "add_k_proj", "add_v_proj", "to_add_out",
+            "gate_proj", "down_proj", "qkv_proj", "out_proj", "proj_mlp", "proj_out", "linear_1",
+            "linear_2", "linear_in", "linear_out", "text_norm", "in_layer", "out_layer", "img_attn",
+            "txt_attn", "img_mlp", "txt_mlp", "img_mod", "txt_mod", "img_ff", "txt_ff", "mlp_in",
+            "mlp_out", "to_qkv", "to_out", "norm_q", "norm_k", "norm1", "norm2", "norm3", "q_proj",
+            "k_proj", "v_proj", "o_proj", "up_proj", "q_norm", "k_norm", "img_in", "txt_in", "t_in",
+            "t_out", "to_q", "to_k", "to_v", "attn1", "attn2", "ff_in"
+        };
+        if (seg.find('_') == std::string::npos) return seg;
+        std::string out;
+        size_t pos = 0u;
+        while (pos < seg.size()) {
+            if (seg[pos] == '_') { ++pos; continue; }
+            bool matched = false;
+            for (const char* tok : kKnownTokens) {
+                size_t tl = std::strlen(tok);
+                if (pos + tl <= seg.size() && seg.compare(pos, tl, tok) == 0 &&
+                    (pos + tl == seg.size() || seg[pos + tl] == '_')) {
+                    if (!out.empty()) out.push_back('.');
+                    out.append(tok, tl);
+                    pos += tl;
+                    if (pos < seg.size() && seg[pos] == '_') ++pos;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                size_t nxt = seg.find('_', pos);
+                if (!out.empty()) out.push_back('.');
+                if (nxt == std::string::npos) {
+                    out.append(seg, pos, seg.size() - pos);
+                    break;
+                }
+                out.append(seg, pos, nxt - pos);
+                pos = nxt + 1u;
+            }
+        }
+        return out;
+    }
+
     static std::string canonicalize(const std::string& raw) {
         std::string s = raw;
-        const char* strips[] = { "transformer.", "diffusion_model.", "base_model.model.", "model.", "lora_unet_", "lora_transformer_" };
-        for (const char* p : strips) {
-            size_t pl = std::strlen(p);
-            if (s.size() > pl && s.compare(0, pl, p) == 0) { s = s.substr(pl); break; }
+        static const char* strips[] = {
+            "base_model.model.", "model.diffusion_model.", "diffusion_model.",
+            "transformer.", "model.", "unet.",
+            "lora_unet_", "lora_transformer_", "lora_te1_", "lora_te2_", "lora_te_", "lycoris_"
+        };
+        /* Loop prefix stripping until fixed point */
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (const char* p : strips) {
+                size_t pl = std::strlen(p);
+                if (s.size() > pl && s.compare(0, pl, p) == 0) {
+                    s = s.substr(pl);
+                    changed = true;
+                    break;
+                }
+            }
         }
-        return s;
+        /* Apply structural Kohya mapping across any underscore-delimited segments */
+        if (s.find('.') == std::string::npos) return kohya_segment_to_dots(s);
+        std::string out;
+        size_t p = 0u;
+        while (p < s.size()) {
+            size_t dot = s.find('.', p);
+            std::string seg = (dot == std::string::npos) ? s.substr(p) : s.substr(p, dot - p);
+            if (!out.empty()) out.push_back('.');
+            out += kohya_segment_to_dots(seg);
+            if (dot == std::string::npos) break;
+            p = dot + 1u;
+        }
+        return out;
     }
 
     bool load_spec(const std::string& spec) {
@@ -3465,10 +3663,6 @@ struct LoraBank {
             for (size_t i = 0; i < e.B.size(); ++i) e.B[i] = host_elem_to_f32(rb.data(), tb->dtype, i);
             std::string ck = canonicalize(p);
             by_key[ck].push_back(std::move(e));
-            /* Also register underscore-normalized Kohya alias */
-            std::string ck_dot = ck;
-            for (char& ch : ck_dot) if (ch == '_') ch = '.';
-            if (ck_dot != ck) by_key[ck_dot].push_back(by_key[ck].back());
             ++loaded;
         }
         std::fprintf(stderr, "[DIFF-LORA] Loaded %zu LoRA adapters from %s (scale=%.3f)\n", loaded, path.c_str(), user_scale);
@@ -3498,8 +3692,9 @@ struct MtlDiffCtx {
     bool metal_aot_enabled = true;
     bool has_m5_nax = false;
     bool force_nax_fp16 = false;
+    bool in_causal_te_hdr = false;
     bool use_w8a8_wht = false;
-    id<MTLComputePipelineState> p_qsgemm, p_qgemv, p_embed;
+    id<MTLComputePipelineState> p_qsgemm, p_qgemv, p_embed, p_hdr_scale = nil;
     id<MTLComputePipelineState> p_rms, p_rms_mod, p_hrms, p_ln_mod, p_qrope, p_rpair, p_rhalf, p_sdpa, p_flash_sdpa;
     id<MTLComputePipelineState> p_act_pair, p_swiglu, p_uact, p_res_g, p_add_row, p_slice, p_concat;
     id<MTLComputePipelineState> p_lora_dn, p_lora_up;
@@ -3510,7 +3705,7 @@ struct MtlDiffCtx {
     id<MTLComputePipelineState> p_fa_i8_qq = nil, p_fa_i8_km = nil, p_fa_i8_qk = nil, p_fa_i8_qv = nil, p_m3_fa_i8_d128 = nil;
     /* Metal 4.0 M5 NAX pipelines */
     id<MTLComputePipelineState> p_nax_qx = nil, p_nax_f2bf = nil, p_nax_f2f16 = nil;
-    id<MTLComputePipelineState> p_nax_deq_i8 = nil, p_nax_deq_f16 = nil;
+    id<MTLComputePipelineState> p_nax_deq_i8 = nil, p_nax_deq_f16 = nil, p_nax_deq_bf16 = nil;
     id<MTLComputePipelineState> p_nax_i8_64x128 = nil, p_nax_bf16_64x128 = nil, p_nax_f16_64x128 = nil;
     id<MTLComputePipelineState> p_nax_fa_d64 = nil, p_nax_fa_d128 = nil, p_nax_fa_d256 = nil, p_nax_fa_i8_d128 = nil;
     id<MTLBuffer> dummy = nil;
@@ -3561,6 +3756,7 @@ struct MtlDiffCtx {
             return aot_cache->get_pso("diffusion", lib, name, false);
         };
         p_qsgemm  = mk("be_diff_qsgemm_f16");
+        p_hdr_scale = mk("be_diff_row_hdr_scale");
         p_qgemv   = mk("be_diff_qgemm_direct");
         p_embed   = mk("be_diff_embed");
         p_rms     = mk("be_diff_rmsnorm");
@@ -3624,6 +3820,7 @@ struct MtlDiffCtx {
                 p_nax_f2f16       = mk4("be_diff_nax_f32_to_f16");
                 p_nax_deq_i8      = mk4("be_diff_nax_deq_row_i8");
                 p_nax_deq_f16     = mk4("be_diff_nax_deq_f16");
+                p_nax_deq_bf16    = mk4("be_diff_nax_deq_bf16");
                 p_nax_i8_64x128   = mk4("be_diff_nax_i8_fullk_64x128");
                 p_nax_bf16_64x128 = mk4("be_diff_nax_bf16_64x128");
                 p_nax_f16_64x128  = mk4("be_diff_nax_f16_64x128");
@@ -3753,6 +3950,57 @@ struct MtlDiffCtx {
     void encode_linear(id<MTLComputeCommandEncoder> enc, const MtlLinear& w, id<MTLBuffer> x, size_t x_off, id<MTLBuffer> y, size_t y_off, uint32_t M) {
         if (M == 0 || w.N == 0 || w.K == 0) return;
         bool dispatched = false;
+        /* P0-15: High-dynamic-range non-clamping BF16 NAX path for ALL causal-LLM text encoders on M5! */
+        if (in_causal_te_hdr && has_m5_nax && p_nax_bf16_64x128 != nil && p_nax_f2bf != nil &&
+            w.kind != WK_WHT_I8 && w.K >= 16u && (w.K & 15u) == 0u)
+        {
+            ensure_nax_x(static_cast<size_t>(M) * w.K, M);
+            uint32_t nx = M * w.K, nx4 = (nx + 3u) >> 2u;
+            [enc setComputePipelineState:p_nax_f2bf];
+            [enc setBuffer:x offset:x_off atIndex:0];
+            [enc setBuffer:b_nax_xbf offset:0 atIndex:1];
+            [enc setBytes:&nx length:4 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(nx4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            if (w.kind == WK_BF16) {
+                struct { uint32_t M, nc, N, n0, K, hb; } gp = { M, w.N, w.N, 0u, w.K, w.bias ? 1u : 0u };
+                [enc setComputePipelineState:p_nax_bf16_64x128];
+                [enc setBuffer:b_nax_xbf offset:0 atIndex:0];
+                [enc setBuffer:w.w offset:0 atIndex:1];
+                [enc setBuffer:(w.bias ? w.bias : dummy) offset:0 atIndex:2];
+                [enc setBuffer:y offset:y_off atIndex:3];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((w.N + 127u) / 128u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (!w.loras.empty()) encode_lora_adapters(enc, w, x, x_off, y, y_off, M);
+                return;
+            } else if (p_nax_deq_bf16 != nil) {
+                uint32_t raw_t = static_cast<uint32_t>((16ULL << 20) / std::max<uint32_t>(w.K * 2u, 1u));
+                uint32_t n_tile = std::max(128u, std::min(w.N, raw_t & ~127u));
+                ensure_nax_w(static_cast<size_t>(std::min(n_tile, w.N)) * w.K, std::min(n_tile, w.N));
+                for (uint32_t n0 = 0u; n0 < w.N; n0 += n_tile) {
+                    uint32_t nc = std::min(n_tile, w.N - n0);
+                    struct { uint32_t kind, n0, nc, K, bits, gs, wpr; } dp = { w.kind, n0, nc, w.K, w.bits, w.gs, w.wpr };
+                    [enc setComputePipelineState:p_nax_deq_bf16];
+                    [enc setBuffer:w.w offset:0 atIndex:0];
+                    [enc setBuffer:(w.s ? w.s : dummy) offset:0 atIndex:1];
+                    [enc setBuffer:(w.b ? w.b : dummy) offset:0 atIndex:2];
+                    [enc setBuffer:b_nax_wbf offset:0 atIndex:3];
+                    [enc setBytes:&dp length:sizeof(dp) atIndex:4];
+                    [enc dispatchThreads:MTLSizeMake(nc * (w.K >> 2u), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                    struct { uint32_t M, nc, N, n0, K, hb; } gp = { M, nc, w.N, n0, w.K, w.bias ? 1u : 0u };
+                    [enc setComputePipelineState:p_nax_bf16_64x128];
+                    [enc setBuffer:b_nax_xbf offset:0 atIndex:0];
+                    [enc setBuffer:b_nax_wbf offset:0 atIndex:1];
+                    [enc setBuffer:(w.bias ? w.bias : dummy) offset:0 atIndex:2];
+                    [enc setBuffer:y offset:y_off atIndex:3];
+                    [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((nc + 127u) / 128u, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                if (!w.loras.empty()) encode_lora_adapters(enc, w, x, x_off, y, y_off, M);
+                return;
+            }
+        }
         if (w.kind == WK_WHT_I8 && (w.K & 255u) == 0u && p_wht256_qi8 != nil) {
             ensure_nax_x(static_cast<size_t>(M) * w.K, M);
             struct { uint32_t M, K; } wp = { M, w.K };
@@ -3922,8 +4170,20 @@ struct MtlDiffCtx {
             }
         }
         if (!dispatched) {
-            struct { uint32_t kind, M, N, K, bits, gs, wpr, hb; } qp = { w.kind, M, w.N, w.K, w.bits, w.gs, w.wpr, w.bias ? 1u : 0u };
             if (M >= 4u) {
+                uint32_t use_hdr = (in_causal_te_hdr && p_hdr_scale != nil) ? 1u : 0u;
+                if (use_hdr != 0u) {
+                    ensure_nax_x(0u, M);
+                    struct { uint32_t M, K; } hp = { M, w.K };
+                    [enc setComputePipelineState:p_hdr_scale];
+                    [enc setBuffer:x offset:x_off atIndex:0];
+                    [enc setBuffer:b_nax_xsc offset:0 atIndex:1];
+                    [enc setBytes:&hp length:sizeof(hp) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+                struct { uint32_t kind, M, N, K, bits, gs, wpr, hb, hdr; } qp = {
+                    w.kind, M, w.N, w.K, w.bits, w.gs, w.wpr, w.bias ? 1u : 0u, use_hdr
+                };
                 [enc setComputePipelineState:p_qsgemm];
                 [enc setBuffer:w.w offset:0 atIndex:0];
                 [enc setBuffer:(w.s ? w.s : dummy) offset:0 atIndex:1];
@@ -3932,9 +4192,11 @@ struct MtlDiffCtx {
                 [enc setBuffer:x offset:x_off atIndex:4];
                 [enc setBuffer:y offset:y_off atIndex:5];
                 [enc setBytes:&qp length:sizeof(qp) atIndex:6];
+                [enc setBuffer:(use_hdr ? b_nax_xsc : dummy) offset:0 atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake((w.N + 31u) / 32u, (M + 63u) / 64u, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
+                struct { uint32_t kind, M, N, K, bits, gs, wpr, hb; } qp = { w.kind, M, w.N, w.K, w.bits, w.gs, w.wpr, w.bias ? 1u : 0u };
                 [enc setComputePipelineState:p_qgemv];
                 [enc setBuffer:w.w offset:0 atIndex:0];
                 [enc setBuffer:(w.s ? w.s : dummy) offset:0 atIndex:1];
@@ -3958,8 +4220,8 @@ struct MtlDiffCtx {
         float sc, uint32_t causal, uint32_t has_rb,
         id<MTLBuffer> b_kmask = nil, uint32_t has_mask = 0u)
     {
-        /* Full INT8 HD=128 DiT Attention path (--w8a8-wht): M5 NAX Split-2 INT8xINT8->INT32 + M3 fallback! */
-        if (use_w8a8_wht && hd == 128u && has_rb == 0u && Sq >= 16u && vk >= 32u &&
+        /* Full INT8 HD=128 DiT Attention path (--w8a8-wht): M5 NAX Split-2 INT8xINT8->INT32 + M3 fallback! (disabled inside HDR causal TE) */
+        if (!in_causal_te_hdr && use_w8a8_wht && hd == 128u && has_rb == 0u && Sq >= 16u && vk >= 32u &&
             p_fa_i8_qq && p_fa_i8_km && p_fa_i8_qk && p_fa_i8_qv &&
             ((has_m5_nax && p_nax_fa_i8_d128) || p_m3_fa_i8_d128))
         {
@@ -4060,7 +4322,8 @@ struct MtlDiffCtx {
             return;
         }
         struct { uint32_t Sq, Sk, vk, qh, kvh, hd; float sc; uint32_t cm, rb, hm; } sp = { Sq, Sk, vk, qh, kvh, hd, sc, causal, has_rb, has_mask };
-        const bool use_flash = (has_rb == 0u) && (hd == 64u || hd == 128u) && (Sq >= 8u) && (p_flash_sdpa != nil);
+        /* On M1-M4 inside HDR causal TE, use exact FP32 p_sdpa so V outliers >65504 never clip to half! */
+        const bool use_flash = !in_causal_te_hdr && (has_rb == 0u) && (hd == 64u || hd == 128u) && (Sq >= 8u) && (p_flash_sdpa != nil);
         [enc setComputePipelineState:(use_flash ? p_flash_sdpa : p_sdpa)];
         [enc setBuffer:b_q offset:q_off atIndex:0];
         [enc setBuffer:b_k offset:k_off atIndex:1];
@@ -4133,20 +4396,78 @@ static void attach_loras_to_linear(id<MTLDevice> dev, const std::string& prefix,
     if (!lbank || lbank->by_key.empty()) return;
     std::string ck = LoraBank::canonicalize(prefix);
     auto it = lbank->by_key.find(ck);
-    if (it == lbank->by_key.end()) {
-        std::string ck_dot = ck;
-        for (char& ch : ck_dot) if (ch == '_') ch = '.';
-        it = lbank->by_key.find(ck_dot);
+    if (it != lbank->by_key.end()) {
+        for (const auto& e : it->second) {
+            if (e.N != out.N || e.K != out.K || e.R == 0u) continue;
+            MtlLoraAdapter ad;
+            ad.R = e.R;
+            ad.scale = e.scale;
+            ad.A = [dev newBufferWithBytes:e.A.data() length:e.A.size() * 4 options:MTLResourceStorageModeShared];
+            ad.B = [dev newBufferWithBytes:e.B.data() length:e.B.size() * 4 options:MTLResourceStorageModeShared];
+            out.loras.push_back(ad);
+        }
+        if (!out.loras.empty()) return;
     }
-    if (it == lbank->by_key.end()) return;
-    for (const auto& e : it->second) {
-        if (e.N != out.N || e.K != out.K || e.R == 0u) continue;
-        MtlLoraAdapter ad;
-        ad.R = e.R;
-        ad.scale = e.scale;
-        ad.A = [dev newBufferWithBytes:e.A.data() length:e.A.size() * 4 options:MTLResourceStorageModeShared];
-        ad.B = [dev newBufferWithBytes:e.B.data() length:e.B.size() * 4 options:MTLResourceStorageModeShared];
-        out.loras.push_back(ad);
+
+    /* P1-6: Splice unfused to_q / to_k / to_v (or q_proj / k_proj / v_proj, q / k / v) LoRAs into fused QKV projections! */
+    static const char* kFusedSuffixes[] = {
+        ".to_qkv_mlp_proj", ".qkv_proj", ".to_qkv", ".Wqkv", ".qkv", ".linear1"
+    };
+    std::string base;
+    for (const char* sfx : kFusedSuffixes) {
+        size_t sl = std::strlen(sfx);
+        if (ck.size() > sl && ck.compare(ck.size() - sl, sl, sfx) == 0) {
+            base = ck.substr(0u, ck.size() - sl);
+            break;
+        }
+    }
+    if (base.empty()) return;
+
+    struct QkvCand { std::string q, k, v; };
+    std::vector<QkvCand> cands = {
+        { base + ".to_q",   base + ".to_k",   base + ".to_v" },
+        { base + ".q_proj", base + ".k_proj", base + ".v_proj" },
+        { base + ".q",      base + ".k",      base + ".v" },
+        { base + ".query",  base + ".key",    base + ".value" },
+        { base + ".attn.to_q", base + ".attn.to_k", base + ".attn.to_v" }
+    };
+    for (const auto& c : cands) {
+        auto iq = lbank->by_key.find(c.q);
+        auto ik = lbank->by_key.find(c.k);
+        auto iv = lbank->by_key.find(c.v);
+        if (iq == lbank->by_key.end() && ik == lbank->by_key.end() && iv == lbank->by_key.end()) continue;
+
+        auto first_valid_n = [&](decltype(iq) iter) -> uint32_t {
+            if (iter == lbank->by_key.end()) return 0u;
+            for (const auto& e : iter->second) if (e.K == out.K && e.N > 0u && e.R > 0u) return e.N;
+            return 0u;
+        };
+        uint32_t nq = first_valid_n(iq), nk = first_valid_n(ik), nv = first_valid_n(iv);
+        if (nq == 0u && nk == 0u && nv == 0u) continue;
+        if (nq == 0u) nq = (nk > 0u && out.N == 3u * nk) ? nk : out.K;
+        if (nk == 0u) nk = (nv > 0u) ? nv : ((out.N >= 3u * nq) ? nq : ((out.N > nq) ? ((out.N - nq) / 2u) : 0u));
+        if (nv == 0u) nv = nk;
+        if (nq + nk + nv > out.N) continue;
+
+        auto splice_entries = [&](decltype(iq) iter, uint32_t row_off, uint32_t exp_n) {
+            if (iter == lbank->by_key.end() || exp_n == 0u) return;
+            for (const auto& e : iter->second) {
+                if (e.K != out.K || e.N != exp_n || e.R == 0u || row_off + e.N > out.N) continue;
+                std::vector<float> b_pad(static_cast<size_t>(out.N) * e.R, 0.0f);
+                std::memcpy(b_pad.data() + static_cast<size_t>(row_off) * e.R,
+                            e.B.data(), static_cast<size_t>(e.N) * e.R * sizeof(float));
+                MtlLoraAdapter ad;
+                ad.R = e.R;
+                ad.scale = e.scale;
+                ad.A = [dev newBufferWithBytes:e.A.data() length:e.A.size() * 4 options:MTLResourceStorageModeShared];
+                ad.B = [dev newBufferWithBytes:b_pad.data() length:b_pad.size() * 4 options:MTLResourceStorageModeShared];
+                out.loras.push_back(ad);
+            }
+        };
+        splice_entries(iq, 0u, nq);
+        splice_entries(ik, nq, nk);
+        splice_entries(iv, nq + nk, nv);
+        if (!out.loras.empty()) return;
     }
 }
 
@@ -5541,11 +5862,12 @@ static bool run_mtl_wan_vae3d_decode(
         const bool is_mflux_up = has_conv3d_key(st, "decoder.up_block0.resnets.0.conv1");
         uint32_t T_out = 1u + 4u * (T_lat - 1u), H_max = H_lat * 8u, W_max = W_lat * 8u;
 
-        auto decode_tile_3d = [&](const float* tile_lat, uint32_t th, uint32_t tw, std::vector<float>& tile_thwc) {
-            uint32_t T = T_lat, H = th, W = tw;
+        auto decode_subvol_3d = [&](const float* tile_lat, uint32_t t_sub_lat, uint32_t th, uint32_t tw, std::vector<float>& tile_thwc) {
+            uint32_t T = t_sub_lat, H = th, W = tw;
+            uint32_t t_sub_out = 1u + 4u * (t_sub_lat - 1u);
             uint32_t H_t = th * 8u, W_t = tw * 8u;
-            size_t max_el = std::max(static_cast<size_t>(384u) * T_out * (th * 4u) * (tw * 4u),
-                                     static_cast<size_t>(192u) * T_out * H_t * W_t);
+            size_t max_el = std::max(static_cast<size_t>(384u) * t_sub_out * (th * 4u) * (tw * 4u),
+                                     static_cast<size_t>(192u) * t_sub_out * H_t * W_t);
             id<MTLBuffer> b_a = ctx.alloc_f32(max_el), b_b = ctx.alloc_f32(max_el);
             id<MTLBuffer> b_t1 = ctx.alloc_f32(max_el), b_t2 = ctx.alloc_f32(max_el);
 
@@ -5651,6 +5973,63 @@ static bool run_mtl_wan_vae3d_decode(
                         for (uint32_t c = 0; c < 3u; ++c)
                             tile_thwc[si * 3u + c] = std::max(-1.0f, std::min(1.0f, cthw[c * S_fin + si])) * 0.5f + 0.5f;
                     }
+        };
+
+        /* P1-7: Temporal-chunked WanVAE3D decode (with 2-latent-frame causal overlap) when F > 17 (T_out > 17)! */
+        auto decode_tile_3d = [&](const float* tile_lat, uint32_t th, uint32_t tw, std::vector<float>& tile_thwc) {
+            if (T_out <= 17u || T_lat <= 5u) {
+                decode_subvol_3d(tile_lat, T_lat, th, tw, tile_thwc);
+                return;
+            }
+            const size_t hw_lat = static_cast<size_t>(th) * tw;
+            const size_t f_elems = static_cast<size_t>(th * 8u) * (tw * 8u) * 3u;
+            tile_thwc.assign(static_cast<size_t>(T_out) * f_elems, 0.0f);
+
+            uint32_t emitted_frames = 0u;
+            uint32_t t0 = 0u;
+            while (t0 < T_lat) {
+                uint32_t step_lat_t = (t0 == 0u) ? 5u : 4u;
+                uint32_t t1 = std::min(T_lat, t0 + step_lat_t);
+                uint32_t t_ctx = (t0 == 0u) ? 0u : ((t0 >= 2u) ? (t0 - 2u) : 0u);
+                uint32_t ov_lat_n = t0 - t_ctx;
+                uint32_t t_sub = t1 - t_ctx;
+
+                std::vector<float> sub_lat(static_cast<size_t>(16u) * t_sub * hw_lat);
+                for (uint32_t c = 0u; c < 16u; ++c) {
+                    std::memcpy(&sub_lat[static_cast<size_t>(c) * t_sub * hw_lat],
+                                &tile_lat[(static_cast<size_t>(c) * T_lat + t_ctx) * hw_lat],
+                                static_cast<size_t>(t_sub) * hw_lat * sizeof(float));
+                }
+                std::vector<float> sub_thwc;
+                @autoreleasepool {
+                    decode_subvol_3d(sub_lat.data(), t_sub, th, tw, sub_thwc);
+                }
+                uint32_t t_sub_out = 1u + 4u * (t_sub - 1u);
+                if (t0 == 0u) {
+                    std::memcpy(tile_thwc.data(), sub_thwc.data(), static_cast<size_t>(t_sub_out) * f_elems * sizeof(float));
+                    emitted_frames = t_sub_out;
+                } else {
+                    uint32_t skip_f = 1u + 4u * (ov_lat_n - 1u);
+                    /* Smoothly crossfade the 4 causal overlap frames before appending new frames */
+                    if (skip_f >= 5u && emitted_frames >= 4u) {
+                        for (uint32_t k = 0u; k < 4u; ++k) {
+                            float w_new = static_cast<float>(k + 1u) / 5.0f;
+                            float w_old = 1.0f - w_new;
+                            float* dst_f = tile_thwc.data() + static_cast<size_t>(emitted_frames - 4u + k) * f_elems;
+                            const float* src_f = sub_thwc.data() + static_cast<size_t>(skip_f - 4u + k) * f_elems;
+                            for (size_t i = 0u; i < f_elems; ++i) dst_f[i] = w_old * dst_f[i] + w_new * src_f[i];
+                        }
+                    }
+                    uint32_t new_f = (t_sub_out > skip_f) ? (t_sub_out - skip_f) : 0u;
+                    if (new_f > 0u && emitted_frames + new_f <= T_out) {
+                        std::memcpy(tile_thwc.data() + static_cast<size_t>(emitted_frames) * f_elems,
+                                    sub_thwc.data() + static_cast<size_t>(skip_f) * f_elems,
+                                    static_cast<size_t>(new_f) * f_elems * sizeof(float));
+                        emitted_frames += new_f;
+                    }
+                }
+                t0 = t1;
+            }
         };
 
         if (H_max <= 512u && W_max <= 512u) {
@@ -5996,27 +6375,42 @@ struct MtlWanBlock {
 
 static int run_wan_pipeline_mtl(
     MtlDiffCtx& ctx, const std::string& dit_path, const std::string& t5_path,
-    const std::string& vae_path, const std::vector<int32_t>& tok_ids, uint32_t L_txt,
+    const std::string& vae_path, const std::vector<int32_t>& tok_ids,
+    const std::vector<int32_t>& neg_ids, uint32_t L_txt,
     uint32_t num_frames, uint32_t H_vid, uint32_t W_vid, uint32_t steps, float flow_shift,
     float cfg_scale, float teacache_thresh, uint64_t seed, const std::string& requant,
-    const std::string& out_path, const std::string& psnr_ref = "")
+    const std::string& ref_in, const std::string& out_path, const std::string& psnr_ref = "")
 {
     uint32_t D = 1536u, NH = 12u, HD = 128u, FFN = 8960u, N_BLKS = 30u;
+    if (num_frames == 0u) num_frames = 1u;
     const uint32_t T_lat = (num_frames > 1u) ? ((num_frames - 1u) / 4u + 1u) : 1u;
+    const uint32_t rounded_frames = 1u + 4u * (T_lat - 1u);
+    if (rounded_frames != num_frames) {
+        std::fprintf(stderr, "Video frames %u rounded down to %u (4k+1 Wan temporal grid)\n", num_frames, rounded_frames);
+        num_frames = rounded_frames;
+    }
     const uint32_t H_lat = H_vid / 8u, W_lat = W_vid / 8u, Hp = H_lat / 2u, Wp = W_lat / 2u, N_vid = T_lat * Hp * Wp;
+    const bool do_cfg = (cfg_scale > 1.001f);
 
     id<MTLBuffer> b_txt_4096 = ctx.alloc_f32(static_cast<size_t>(L_txt) * 4096u);
+    id<MTLBuffer> b_neg_4096 = nil;
     double te_ms = 0.0;
     if (!run_umt5_xxl_mtl(ctx, t5_path, tok_ids, L_txt, b_txt_4096, te_ms)) return 1;
+    if (do_cfg) {
+        b_neg_4096 = ctx.alloc_f32(static_cast<size_t>(L_txt) * 4096u);
+        /* P1-7: Default empty Wan uncond CFG to T5 EOS token {1} instead of all-zero b_z4096! */
+        std::vector<int32_t> eff_neg = neg_ids.empty() ? std::vector<int32_t>{ 1 } : neg_ids;
+        double te_neg_ms = 0.0;
+        if (!run_umt5_xxl_mtl(ctx, t5_path, eff_neg, L_txt, b_neg_4096, te_neg_ms)) return 1;
+        te_ms += te_neg_ms;
+    }
 
-    DetRng rng(seed);
-    std::vector<float> lat_cthw(16ULL * T_lat * H_lat * W_lat);
-    rng.fill_randn(lat_cthw.data(), lat_cthw.size());
-
-    double dit_load_ms = 0.0, dit_ms = 0.0;
+    double dit_load_ms = 0.0, dit_ms = 0.0, vae_enc_ms = 0.0;
     size_t dit_bytes = 0;
     const char* qlabel = "BF16";
     uint32_t tea_skips = 0u;
+    uint32_t in_channels = 16u, lat_channels = 16u;
+    std::vector<float> lat_cthw;
 
     @autoreleasepool {
         auto tl0 = std::chrono::steady_clock::now();
@@ -6037,15 +6431,89 @@ static int run_wan_pipeline_mtl(
         N_BLKS = count_indexed_blocks(st, wp + "blocks.", is_diff_dit ? ".attn1.to_q" : ".self_attn.q", 64u);
         if (N_BLKS == 0u) N_BLKS = 30u;
 
+        /* P0-14: Detect in_channels (16 T2V vs 36 I2V vs 48 Wan2.2-5B) from patch_embedding.weight! */
+        uint32_t patch_d = 0u, patch_k = 64u;
+        bool patch_c_inner = false;
+        if (const TensorEntry* tpe = st.get(wp + "patch_embedding.weight")) {
+            if (tpe->shape.size() == 5u) {
+                /* OITWH [D, in_ch, 1, 2, 2] vs OHWTC [D, 1, 2, 2, in_ch] */
+                if (tpe->shape[2] == 2u && tpe->shape[3] == 2u && tpe->shape[4] >= 16u && tpe->shape[1] == 1u) {
+                    in_channels = static_cast<uint32_t>(tpe->shape[4]);
+                    patch_c_inner = true;
+                } else if (tpe->shape[1] >= 16u) {
+                    in_channels = static_cast<uint32_t>(tpe->shape[1]);
+                }
+                patch_k = in_channels * 4u;
+            } else if (linear_shape_from_st(st, wp + "patch_embedding", patch_d, patch_k) && patch_k >= 64u && (patch_k % 4u) == 0u) {
+                in_channels = patch_k / 4u;
+            }
+        } else if (linear_shape_from_st(st, wp + "patch_embedding", patch_d, patch_k) && patch_k >= 64u && (patch_k % 4u) == 0u) {
+            in_channels = patch_k / 4u;
+        }
+        uint32_t head_out_dim = (in_channels == 48u) ? 192u : 64u, head_in_k = D;
+        if (linear_shape_from_st(st, wp + "head.head", head_out_dim, head_in_k) ||
+            linear_shape_from_st(st, wp + "proj_out", head_out_dim, head_in_k)) {
+            if (head_out_dim >= 64u && (head_out_dim % 4u) == 0u) lat_channels = head_out_dim / 4u;
+        } else {
+            lat_channels = (in_channels == 48u) ? 48u : 16u;
+        }
+        const uint32_t patch_in_dim = in_channels * 4u;
+
+        DetRng rng(seed);
+        lat_cthw.resize(static_cast<size_t>(lat_channels) * T_lat * H_lat * W_lat);
+        rng.fill_randn(lat_cthw.data(), lat_cthw.size());
+
+        /* P0-14: Build 20-channel I2V condition volume (4 mask channels + 16 VAE-encoded reference latent channels) when in_channels == 36 */
+        std::vector<float> i2v_cond_cthw;
+        if (in_channels == 36u) {
+            const size_t thw = static_cast<size_t>(T_lat) * H_lat * W_lat;
+            const size_t hw = static_cast<size_t>(H_lat) * W_lat;
+            i2v_cond_cthw.assign(20u * thw, 0.0f);
+            if (!ref_in.empty()) {
+                std::vector<float> ref_rgb(static_cast<size_t>(H_vid) * W_vid * 3u, 0.5f);
+                if (ref_in != "synthetic") {
+                    FILE* rf = std::fopen(ref_in.c_str(), "rb");
+                    if (!rf) {
+                        std::fprintf(stderr, "Wan I2V: cannot open --ref-in '%s'\n", ref_in.c_str());
+                        return 1;
+                    }
+                    size_t got = std::fread(ref_rgb.data(), sizeof(float), ref_rgb.size(), rf);
+                    std::fclose(rf);
+                    if (got != ref_rgb.size()) {
+                        std::fprintf(stderr, "Wan I2V: --ref-in '%s' has %zu floats (expected %zu for %ux%ux3 f32 RGB)\n",
+                                     ref_in.c_str(), got, ref_rgb.size(), W_vid, H_vid);
+                        return 1;
+                    }
+                }
+                std::vector<float> ref_lat_c16;
+                if (!run_mtl_wan_vae3d_encode(ctx, vae_path, ref_rgb, H_vid, W_vid, ref_lat_c16, vae_enc_ms) ||
+                    ref_lat_c16.size() < 16u * hw) {
+                    std::fprintf(stderr, "Wan I2V: failed encoding reference frame via WanVAE3D\n");
+                    return 1;
+                }
+                /* Channels 0..3 of i2v_cond_cthw (channels 16..19 overall): first-frame temporal mask = 1.0 at t=0, 0.0 for t>0 */
+                for (uint32_t mc = 0u; mc < 4u; ++mc) {
+                    float* mrow = i2v_cond_cthw.data() + static_cast<size_t>(mc) * thw;
+                    for (size_t i = 0u; i < hw; ++i) mrow[i] = 1.0f;
+                }
+                /* Channels 4..19 of i2v_cond_cthw (channels 20..35 overall): VAE-encoded reference frame at t=0 */
+                for (uint32_t rc = 0u; rc < 16u; ++rc) {
+                    std::memcpy(i2v_cond_cthw.data() + static_cast<size_t>(4u + rc) * thw,
+                                ref_lat_c16.data() + static_cast<size_t>(rc) * hw,
+                                hw * sizeof(float));
+                }
+            }
+        }
+
         MtlLinear patch_emb, t_emb0, t_emb2, t_proj1, txt_emb0, txt_emb2, head_lin;
         id<MTLBuffer> head_mod = nil;
-        load_mtl_linear(ctx.dev, st, wp + "patch_embedding", D, 64u, patch_emb, dit_bytes, "none");
+        load_mtl_linear(ctx.dev, st, wp + "patch_embedding", D, patch_in_dim, patch_emb, dit_bytes, "none");
         load_mtl_linear_alias(ctx.dev, st, wp + "time_embedding.0", wp + "condition_embedder.time_embedder.linear_1", D, 256u, t_emb0, dit_bytes, "none");
         load_mtl_linear_alias(ctx.dev, st, wp + "time_embedding.2", wp + "condition_embedder.time_embedder.linear_2", D, D,    t_emb2, dit_bytes, "none");
         load_mtl_linear_alias(ctx.dev, st, wp + "time_projection.1", wp + "condition_embedder.time_proj", 6u * D, D, t_proj1, dit_bytes, "none");
         load_mtl_linear_alias(ctx.dev, st, wp + "text_embedding.0", wp + "condition_embedder.text_embedder.linear_1", D, 4096u, txt_emb0, dit_bytes, requant);
         load_mtl_linear_alias(ctx.dev, st, wp + "text_embedding.2", wp + "condition_embedder.text_embedder.linear_2", D, D,     txt_emb2, dit_bytes, requant);
-        load_mtl_linear_alias(ctx.dev, st, wp + "head.head", wp + "proj_out", 64u, D, head_lin, dit_bytes, "none");
+        load_mtl_linear_alias(ctx.dev, st, wp + "head.head", wp + "proj_out", head_out_dim, D, head_lin, dit_bytes, "none");
         head_mod = load_vec_f32_mtl(ctx.dev, st, wp + (is_diff_dit ? "scale_shift_table" : "head.modulation"), dit_bytes);
 
         std::vector<MtlWanBlock> blks(N_BLKS);
@@ -6091,12 +6559,12 @@ static int run_wan_pipeline_mtl(
             [enc setComputePipelineState:ctx.p_uact]; [enc setBuffer:b_ctx_t offset:0 atIndex:0]; [enc setBytes:&ua length:sizeof(ua) atIndex:1];
             [enc dispatchThreads:MTLSizeMake(L_txt * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             ctx.encode_linear(enc, txt_emb2, b_ctx_t, 0, b_ctx, 0, L_txt);
-            id<MTLBuffer> b_z4096 = ctx.alloc_f32(static_cast<size_t>(L_txt) * 4096u);
-            std::memset([b_z4096 contents], 0, static_cast<size_t>(L_txt) * 4096u * 4u);
-            ctx.encode_linear(enc, txt_emb0, b_z4096, 0, b_ctx_t, 0, L_txt);
-            [enc setComputePipelineState:ctx.p_uact]; [enc setBuffer:b_ctx_t offset:0 atIndex:0]; [enc setBytes:&ua length:sizeof(ua) atIndex:1];
-            [enc dispatchThreads:MTLSizeMake(L_txt * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            ctx.encode_linear(enc, txt_emb2, b_ctx_t, 0, b_ctx_u, 0, L_txt);
+            if (do_cfg && b_neg_4096) {
+                ctx.encode_linear(enc, txt_emb0, b_neg_4096, 0, b_ctx_t, 0, L_txt);
+                [enc setComputePipelineState:ctx.p_uact]; [enc setBuffer:b_ctx_t offset:0 atIndex:0]; [enc setBytes:&ua length:sizeof(ua) atIndex:1];
+                [enc dispatchThreads:MTLSizeMake(L_txt * D, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                ctx.encode_linear(enc, txt_emb2, b_ctx_t, 0, b_ctx_u, 0, L_txt);
+            }
             [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
         }
 
@@ -6107,7 +6575,7 @@ static int run_wan_pipeline_mtl(
         }
         sigmas[steps] = 0.0f;
 
-        id<MTLBuffer> b_p64 = ctx.alloc_f32(static_cast<size_t>(N_vid) * 64u);
+        id<MTLBuffer> b_p64 = ctx.alloc_f32(static_cast<size_t>(N_vid) * patch_in_dim);
         id<MTLBuffer> b_x = ctx.alloc_f32(static_cast<size_t>(N_vid) * D), b_n = ctx.alloc_f32(static_cast<size_t>(N_vid) * D);
         id<MTLBuffer> b_q = ctx.alloc_f32(static_cast<size_t>(N_vid) * D), b_k = ctx.alloc_f32(static_cast<size_t>(N_vid) * D), b_v = ctx.alloc_f32(static_cast<size_t>(N_vid) * D);
         id<MTLBuffer> b_ck = ctx.alloc_f32(static_cast<size_t>(L_txt) * D), b_cv = ctx.alloc_f32(static_cast<size_t>(L_txt) * D);
@@ -6115,9 +6583,8 @@ static int run_wan_pipeline_mtl(
         id<MTLBuffer> b_ff = ctx.alloc_f32(static_cast<size_t>(N_vid) * FFN);
         id<MTLBuffer> b_t256 = ctx.alloc_f32(256), b_temb = ctx.alloc_f32(D), b_tsilu = ctx.alloc_f32(D);
         id<MTLBuffer> b_tproj = ctx.alloc_f32(6u * D), b_bmod = ctx.alloc_f32(6u * D), b_hmod = ctx.alloc_f32(2u * D);
-        id<MTLBuffer> b_out64 = ctx.alloc_f32(static_cast<size_t>(N_vid) * 64u);
+        id<MTLBuffer> b_out64 = ctx.alloc_f32(static_cast<size_t>(N_vid) * head_out_dim);
 
-        bool do_cfg = (cfg_scale > 1.001f);
         std::vector<float> prev_mod_in, cached_res_c, cached_res_u;
         float acc_rel_l1 = 0.0f;
 
@@ -6253,21 +6720,27 @@ static int run_wan_pipeline_mtl(
             ctx.encode_linear(ench, head_lin, b_n, 0, b_out64, 0, N_vid);
             [ench endEncoding];
             [cb commit]; [cb waitUntilCompleted];
-            v_out.assign(static_cast<const float*>([b_out64 contents]), static_cast<const float*>([b_out64 contents]) + static_cast<size_t>(N_vid) * 64u);
+            v_out.assign(static_cast<const float*>([b_out64 contents]), static_cast<const float*>([b_out64 contents]) + static_cast<size_t>(N_vid) * head_out_dim);
         };
 
         auto td0 = std::chrono::steady_clock::now();
         for (uint32_t st_i = 0; st_i < steps; ++st_i) {
             float sig = sigmas[st_i], sig_nxt = sigmas[st_i + 1u];
-            float* hp64 = static_cast<float*>([b_p64 contents]);
+            float* hp_in = static_cast<float*>([b_p64 contents]);
             for (uint32_t t = 0; t < T_lat; ++t)
                 for (uint32_t py = 0; py < Hp; ++py)
                     for (uint32_t px = 0; px < Wp; ++px) {
-                        float* dst = hp64 + static_cast<size_t>((t * Hp + py) * Wp + px) * 64u;
-                        for (uint32_t c = 0; c < 16u; ++c)
+                        float* dst = hp_in + static_cast<size_t>((t * Hp + py) * Wp + px) * patch_in_dim;
+                        for (uint32_t c = 0; c < in_channels; ++c) {
+                            const float* src_vol = (c < lat_channels) ? lat_cthw.data() : i2v_cond_cthw.data();
+                            const uint32_t sc = (c < lat_channels) ? c : (c - lat_channels);
                             for (uint32_t dy = 0; dy < 2u; ++dy)
-                                for (uint32_t dx = 0; dx < 2u; ++dx)
-                                    dst[c * 4u + dy * 2u + dx] = lat_cthw[((static_cast<size_t>(c) * T_lat + t) * H_lat + (py * 2u + dy)) * W_lat + (px * 2u + dx)];
+                                for (uint32_t dx = 0; dx < 2u; ++dx) {
+                                    float v = src_vol[((static_cast<size_t>(sc) * T_lat + t) * H_lat + (py * 2u + dy)) * W_lat + (px * 2u + dx)];
+                                    uint32_t pidx = patch_c_inner ? ((dy * 2u + dx) * in_channels + c) : (c * 4u + dy * 2u + dx);
+                                    dst[pidx] = v;
+                                }
+                        }
                     }
             host_timestep_sinusoidal_256(sig * 1000.0f, static_cast<float*>([b_t256 contents]));
             {
@@ -6314,11 +6787,11 @@ static int run_wan_pipeline_mtl(
             for (uint32_t t = 0; t < T_lat; ++t)
                 for (uint32_t py = 0; py < Hp; ++py)
                     for (uint32_t px = 0; px < Wp; ++px) {
-                        const float* src = vc.data() + static_cast<size_t>((t * Hp + py) * Wp + px) * 64u;
+                        const float* src = vc.data() + static_cast<size_t>((t * Hp + py) * Wp + px) * head_out_dim;
                         for (uint32_t dy = 0; dy < 2u; ++dy)
                             for (uint32_t dx = 0; dx < 2u; ++dx)
-                                for (uint32_t c = 0; c < 16u; ++c)
-                                    lat_cthw[((static_cast<size_t>(c) * T_lat + t) * H_lat + (py * 2u + dy)) * W_lat + (px * 2u + dx)] += dt * src[(dy * 2u + dx) * 16u + c];
+                                for (uint32_t c = 0; c < lat_channels; ++c)
+                                    lat_cthw[((static_cast<size_t>(c) * T_lat + t) * H_lat + (py * 2u + dy)) * W_lat + (px * 2u + dx)] += dt * src[(dy * 2u + dx) * lat_channels + c];
                     }
         }
         dit_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
@@ -6363,10 +6836,11 @@ static int run_wan_pipeline_mtl(
     double psnr = 0.0, cos_sim = 0.0;
     bool has_ref = compute_psnr_cosine(vid_thwc, psnr_ref, psnr, cos_sim);
 
-    std::printf("DIFF_RESULT engine=Metal backend=%s pipeline=wan2.1(%uL,D=%u) mode=txt2vid quant=%s video=%ux%ux%u steps=%u teacache_skips=%u wt=%.2fGB te_ms=%.1f dit_load_ms=%.1f dit_ms=%.1f (%.1fms/step) vae3d_ms=%.1f finite=%zu/%zu rgb_mean=%.4f rgb_std=%.4f temp_corr=%.4f motion_mae=%.4f",
+    const char* wan_mode = (in_channels == 36u && !ref_in.empty()) ? "img2vid" : "txt2vid";
+    std::printf("DIFF_RESULT engine=Metal backend=%s pipeline=wan2.1(%uL,D=%u,in=%u) mode=%s quant=%s video=%ux%ux%u steps=%u teacache_skips=%u wt=%.2fGB te_ms=%.1f dit_load_ms=%.1f dit_ms=%.1f (%.1fms/step) vae_enc_ms=%.1f vae3d_ms=%.1f finite=%zu/%zu rgb_mean=%.4f rgb_std=%.4f temp_corr=%.4f motion_mae=%.4f",
                 ctx.has_m5_nax ? (ctx.force_nax_fp16 ? "M5-NAX-FP16" : "M5-NAX-INT8") : "Metal3",
-                N_BLKS, D, qlabel, F_out, W_vid, H_vid, steps, tea_skips, static_cast<double>(dit_bytes) / (1024.0 * 1024.0 * 1024.0),
-                te_ms, dit_load_ms, dit_ms, dit_ms / std::max(1u, steps), vae_ms,
+                N_BLKS, D, in_channels, wan_mode, qlabel, F_out, W_vid, H_vid, steps, tea_skips, static_cast<double>(dit_bytes) / (1024.0 * 1024.0 * 1024.0),
+                te_ms, dit_load_ms, dit_ms, dit_ms / std::max(1u, steps), vae_enc_ms, vae_ms,
                 finite_cnt, vid_thwc.size(), mean, stdv, temporal_corr, motion_mae);
     if (has_ref) std::printf(" psnr=%.2fdB cos=%.6f", psnr, cos_sim);
     std::printf("\n");
@@ -6771,16 +7245,151 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
     double abba_speedup = (abba_wht_ms > 0.0) ? (abba_bf16_ms / abba_wht_ms) : 0.0;
     double wht_cos_min = std::min({ wht_cos_k256, wht_cos_k512, wht_cos_m3 });
 
+    /* 6. Verify P0-15 (>65504 HDR causal-TE non-clamping on M5 BF16 NAX & M1-M4 scaled-FP16),
+     *    P1-6 (Fixed-point Kohya LoRA canonicalization + unfused Q/K/V -> fused QKV splice),
+     *    and P1-7 (81-frame temporal WanVAE3D chunk planner with 2-frame causal overlap) */
+    double hdr_te_rel = 0.0, lora_splice_err = 0.0;
+    bool hdr_te_ok = true, lora_canon_ok = true, wan_tchunk_ok = true;
+    {
+        /* P0-15: Inject +1.8e5f and -2.2e5f (>65504!) massive-activation outliers into x [64, 256] */
+        const uint32_t Mh = 64u, Nh = 128u, Kh = 256u;
+        id<MTLBuffer> bx_h = ctx.alloc_f32(Mh * Kh), by_h = ctx.alloc_f32(Mh * Nh);
+        float* xh = static_cast<float*>([bx_h contents]);
+        for (uint32_t m = 0; m < Mh; ++m)
+            for (uint32_t k = 0; k < Kh; ++k) {
+                float v = std::sin(static_cast<float>(m * 11u + k * 3u) * 0.05f) * 2.5f;
+                if (k == 7u && (m % 3u) == 0u) v = 180000.0f;
+                if (k == 41u && (m % 5u) == 1u) v = -220000.0f;
+                xh[m * Kh + k] = v;
+            }
+        std::vector<float> wh(static_cast<size_t>(Nh) * Kh);
+        for (size_t i = 0; i < wh.size(); ++i) wh[i] = std::cos(static_cast<float>(i) * 0.031f) * 0.35f;
+
+        bool prev_hdr = ctx.in_causal_te_hdr;
+        ctx.in_causal_te_hdr = true;
+        for (const char* qm : { "bf16", "q4", "fp8" }) {
+            MtlLinear wl_h; size_t tb = 0;
+            if (!pack_host_requant(ctx.dev, wh, Nh, Kh, qm, wl_h, tb)) { hdr_te_ok = false; continue; }
+            id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            ctx.encode_linear(enc, wl_h, bx_h, 0, by_h, 0, Mh);
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+
+            /* Reference using exact dequantized weights + unclipped FP64 activations */
+            const float* yh = static_cast<const float*>([by_h contents]);
+            double max_e = 0.0, max_v = 1e-6;
+            for (uint32_t m = 0; m < Mh; ++m) {
+                for (uint32_t n = 0; n < Nh; ++n) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0; k < Kh; ++k) {
+                        float wv = 0.0f;
+                        if (wl_h.kind == WK_BF16) wv = host_elem_to_f32(static_cast<const uint8_t*>([wl_h.w contents]), "BF16", static_cast<size_t>(n) * Kh + k);
+                        else if (wl_h.kind == WK_FP8) wv = host_fp8_e4m3_to_f32(static_cast<const uint8_t*>([wl_h.w contents])[static_cast<size_t>(n) * Kh + k]) * static_cast<const float*>([wl_h.s contents])[n];
+                        else if (wl_h.kind == WK_AFFINE) {
+                            uint32_t bit = k * wl_h.bits, wi = bit >> 5u, sh = bit & 31u, mask = (1u << wl_h.bits) - 1u;
+                            const uint32_t* wrow = static_cast<const uint32_t*>([wl_h.w contents]) + static_cast<size_t>(n) * wl_h.wpr;
+                            uint32_t q = (wrow[wi] >> sh) & mask;
+                            size_t gidx = static_cast<size_t>(n) * (Kh / wl_h.gs) + (k / wl_h.gs);
+                            wv = static_cast<float>(q) * host_elem_to_f32(static_cast<const uint8_t*>([wl_h.s contents]), "BF16", gidx) +
+                                 host_elem_to_f32(static_cast<const uint8_t*>([wl_h.b contents]), "BF16", gidx);
+                        }
+                        acc += static_cast<double>(xh[m * Kh + k]) * static_cast<double>(wv);
+                    }
+                    max_e = std::max(max_e, std::fabs(static_cast<double>(yh[m * Nh + n]) - acc));
+                    max_v = std::max(max_v, std::fabs(acc));
+                }
+            }
+            double rel = max_e / max_v;
+            hdr_te_rel = std::max(hdr_te_rel, rel);
+            if (rel > 0.015) hdr_te_ok = false; /* clipped 65504 would have rel > 0.60! */
+        }
+        ctx.in_causal_te_hdr = prev_hdr;
+
+        /* P1-6: Fixed-point prefix stripping + structural Kohya mapping + unfused Q/K/V -> fused QKV splice */
+        if (LoraBank::canonicalize("base_model.model.transformer.lora_unet_double_blocks_12_img_attn_qkv") != "double_blocks.12.img_attn.qkv" ||
+            LoraBank::canonicalize("lora_transformer_single_transformer_blocks_3_attn_to_out_0") != "single_transformer_blocks.3.attn.to_out.0" ||
+            LoraBank::canonicalize("model.diffusion_model.blocks_7_self_attn_q") != "blocks.7.self_attn.q") {
+            lora_canon_ok = false;
+        }
+        {
+            const uint32_t Dq = 64u, Rl = 4u; /* N = 3*64 = 192, K = 256 */
+            LoraBank lb;
+            const char* unames[3] = { "layers.0.attention.to_q", "layers.0.attention.to_k", "layers.0.attention.to_v" };
+            LoraBank::Entry ents[3];
+            for (int ci = 0; ci < 3; ++ci) {
+                auto& e = ents[ci];
+                e.N = Dq; e.K = K; e.R = Rl; e.scale = 0.5f + 0.25f * static_cast<float>(ci);
+                e.A.resize(static_cast<size_t>(Rl) * K);
+                e.B.resize(static_cast<size_t>(Dq) * Rl);
+                for (size_t i = 0; i < e.A.size(); ++i) e.A[i] = std::sin(static_cast<float>(i + ci * 19) * 0.13f) * 0.15f;
+                for (size_t i = 0; i < e.B.size(); ++i) e.B[i] = std::cos(static_cast<float>(i + ci * 23) * 0.11f) * 0.15f;
+                lb.by_key[unames[ci]].push_back(e);
+            }
+            MtlLinear w_qkv; size_t tb = 0;
+            pack_host_requant(ctx.dev, base_w, N /* 192 */, K /* 256 */, "bf16", w_qkv, tb);
+            id<MTLBuffer> by_b = ctx.alloc_f32(M * N), by_s = ctx.alloc_f32(M * N);
+            attach_loras_to_linear(ctx.dev, "transformer.layers.0.attention.qkv", w_qkv, &lb);
+            if (w_qkv.loras.size() != 3u) lora_canon_ok = false;
+            MtlLinear w_nolora = w_qkv; w_nolora.loras.clear();
+            id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            ctx.encode_linear(enc, w_nolora, bx, 0, by_b, 0, M);
+            ctx.encode_linear(enc, w_qkv,    bx, 0, by_s, 0, M);
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            const float* yb = static_cast<const float*>([by_b contents]);
+            const float* ys = static_cast<const float*>([by_s contents]);
+            for (uint32_t m = 0; m < M; ++m) {
+                for (int ci = 0; ci < 3; ++ci) {
+                    const auto& e = ents[ci];
+                    float tmp[4] = {};
+                    for (uint32_t r = 0; r < Rl; ++r) {
+                        double s = 0.0;
+                        for (uint32_t k = 0; k < K; ++k) s += double(hx[m * K + k]) * double(e.A[r * K + k]);
+                        tmp[r] = static_cast<float>(s);
+                    }
+                    for (uint32_t d = 0; d < Dq; ++d) {
+                        double dl = 0.0;
+                        for (uint32_t r = 0; r < Rl; ++r) dl += double(tmp[r]) * double(e.B[d * Rl + r]);
+                        uint32_t gn = static_cast<uint32_t>(ci) * Dq + d;
+                        double got = double(ys[m * N + gn]) - double(yb[m * N + gn]);
+                        lora_splice_err = std::max(lora_splice_err, std::fabs(got - double(e.scale) * dl));
+                    }
+                }
+            }
+        }
+
+        /* P1-7: Verify 81-frame (T_lat=21) temporal WanVAE3D chunk schedule emits exact 81 frames with <=6 latent frames/chunk */
+        {
+            const uint32_t T_lat81 = 21u, T_out81 = 81u;
+            uint32_t emitted = 0u, t0 = 0u, max_sub = 0u;
+            while (t0 < T_lat81) {
+                uint32_t t1 = std::min(T_lat81, t0 + ((t0 == 0u) ? 5u : 4u));
+                uint32_t t_ctx = (t0 == 0u) ? 0u : (t0 - 2u);
+                uint32_t ov = t0 - t_ctx;
+                uint32_t t_sub = t1 - t_ctx;
+                max_sub = std::max(max_sub, t_sub);
+                uint32_t sub_out = 1u + 4u * (t_sub - 1u);
+                if (t0 == 0u) emitted = sub_out;
+                else emitted += sub_out - (1u + 4u * (ov - 1u));
+                t0 = t1;
+            }
+            if (emitted != T_out81 || max_sub > 6u) wan_tchunk_ok = false;
+        }
+    }
+
+    bool all_pass = (all_q_ok && fa_err_d64 < 6e-3 && fa_err_d128 < 6e-3 && fa_err_d256 < 6e-3 &&
+                     wht_cos_min > 0.999 && attn_i8_cos > 0.999 && attn_i8_err < 3e-2 &&
+                     hdr_te_ok && lora_canon_ok && lora_splice_err < 1e-4 && wan_tchunk_ok &&
+                     rope_half_err < 1e-5 && lora_err < 1e-4 && cos_pou_err < 1e-5);
     std::printf("METAL_DIFF_SELFTEST backend=%s codecs=12 worst_q_rel=%.4f fa_d64=%.3e fa_d128=%.3e fa_d256=%.3e "
                 "wht_cos=%.5f(k256=%.5f,k512=%.5f,m3=%.5f) attn_i8_cos=%.5f attn_i8_err=%.3e "
-                "abba_4096x3072x3072_ms=bf16:%.2f/w8a8_wht:%.2f(%.2fx) rope_half=%.3e lora=%.3e cos_pou=%.3e\n",
+                "abba_4096x3072x3072_ms=bf16:%.2f/w8a8_wht:%.2f(%.2fx) hdr_te_rel=%.4f lora_splice=%.3e rope_half=%.3e lora=%.3e cos_pou=%.3e PASS=%d\n",
                 ctx.has_m5_nax ? (ctx.force_nax_fp16 ? "M5-NAX-FP16" : "M5-NAX-INT8") : "Metal3",
                 worst_q_rel, fa_err_d64, fa_err_d128, fa_err_d256,
                 wht_cos_min, wht_cos_k256, wht_cos_k512, wht_cos_m3, attn_i8_cos, attn_i8_err,
-                abba_bf16_ms, abba_wht_ms, abba_speedup, rope_half_err, lora_err, cos_pou_err);
-    return (all_q_ok && fa_err_d64 < 6e-3 && fa_err_d128 < 6e-3 && fa_err_d256 < 6e-3 &&
-            wht_cos_min > 0.999 && attn_i8_cos > 0.999 && attn_i8_err < 3e-2 &&
-            rope_half_err < 1e-5 && lora_err < 1e-4 && cos_pou_err < 1e-5) ? 0 : 1;
+                abba_bf16_ms, abba_wht_ms, abba_speedup, hdr_te_rel, lora_splice_err, rope_half_err, lora_err, cos_pou_err,
+                all_pass ? 1 : 0);
+    return all_pass ? 0 : 1;
 }
 
 } /* namespace */
@@ -6788,7 +7397,7 @@ static int run_metal_diff_selftest(bool metal_aot_on = true) {
 int main(int argc, char** argv) {
     @autoreleasepool {
         std::string pipeline = "auto", mode = "txt2img", dit_path, te_path, te2_path, uncond_path, vae_path;
-        std::string ids_str, ids2_str, requant = "none", ref_in, out_path, psnr_ref;
+        std::string ids_str, ids2_str, neg_ids_str, requant = "none", ref_in, out_path, psnr_ref;
         std::vector<std::string> lora_specs;
         uint32_t txt_len = 0, height = 0, width = 0, frames = 5, steps = 4;
         float shift = 3.0f, guidance = -1.0f, teacache = 0.0f;
@@ -6808,7 +7417,7 @@ int main(int argc, char** argv) {
                        "Usage: %s [--selftest] --model <dir> [--arch auto] [--mode txt2img|edit|txt2vid]\n"
                        "  [--transformer <dir>] [--text-encoder <dir>] [--text-encoder-2 <dir>] [--uncond-transformer <dir>] [--vae <dir>]\n"
                        "  [--lora <path[:scale]>] [--requant <fmt>] [--w8a8-wht] [--guidance <f>] [--teacache <f>] [--kv-edit]\n"
-                       "  [--metal-aot <on|off>] [--profile-ms]\n"
+                       "  [--tokens <csv>] [--neg-ids <csv>] [--ref-in <rgb.f32>] [--metal-aot <on|off>] [--profile-ms]\n"
                        "  [--steps <N>] [--height <H>] [--width <W>] [--frames <F>] [--seed <S>] [--psnr-ref <rgb.f32>] [--out <path>]\n", argv[0]);
                 return 0;
             }
@@ -6831,6 +7440,7 @@ int main(int argc, char** argv) {
             else if (a == "--vae") vae_path = nxt();
             else if (a == "--tokens") ids_str = nxt();
             else if (a == "--tokens-2") ids2_str = nxt();
+            else if (a == "--neg-ids" || a == "--neg-tokens") neg_ids_str = nxt();
             else if (a == "--txt-len") txt_len = static_cast<uint32_t>(std::atoi(nxt()));
             else if (a == "--height") height = static_cast<uint32_t>(std::atoi(nxt()));
             else if (a == "--width") width = static_cast<uint32_t>(std::atoi(nxt()));
@@ -6880,6 +7490,7 @@ int main(int argc, char** argv) {
 
         std::vector<int32_t> ids = parse_csv_ids(ids_str);
         std::vector<int32_t> ids2 = parse_csv_ids(ids2_str);
+        std::vector<int32_t> neg_ids = parse_csv_ids(neg_ids_str);
         if (height == 0u) height = (pipeline == "wan") ? 128u : 512u;
         if (width == 0u)  width  = (pipeline == "wan") ? 128u : 512u;
         {
@@ -6927,7 +7538,7 @@ int main(int argc, char** argv) {
             if (txt_len == 0u) txt_len = 64u;
             if (ids.empty()) ids = { 151644, 872, 198, 32, 43990, 17912, 7007, 916, 16127, 36004, 151645, 198, 151644, 77091, 198 };
             float g = (guidance < 0.0f) ? 1.0f : guidance;
-            return run_qwen_image_pipeline_mtl(ctx, mode, dit_path, te_path, vae_path, ids, txt_len, height, width, steps, g, seed, requant, ref_in, out_path, psnr_ref);
+            return run_qwen_image_pipeline_mtl(ctx, mode, dit_path, te_path, vae_path, ids, neg_ids, txt_len, height, width, steps, g, seed, requant, ref_in, out_path, psnr_ref);
         } else if (pipeline == "ernie_image") {
             if (txt_len == 0u) txt_len = 64u;
             if (ids.empty()) ids = { 1, 1014, 4923, 1280, 1278, 3557, 2 };
@@ -6936,7 +7547,7 @@ int main(int argc, char** argv) {
             if (txt_len == 0u) txt_len = 128u;
             if (ids.empty()) ids = { 295, 14625, 1134, 4888, 259, 262, 5773, 47004, 281, 41580, 1 };
             float g = (guidance < 0.0f) ? 1.0f : guidance;
-            return run_wan_pipeline_mtl(ctx, dit_path, te_path, vae_path, ids, txt_len, frames, height, width, steps, shift, g, teacache, seed, requant, out_path, psnr_ref);
+            return run_wan_pipeline_mtl(ctx, dit_path, te_path, vae_path, ids, neg_ids, txt_len, frames, height, width, steps, shift, g, teacache, seed, requant, ref_in, out_path, psnr_ref);
         }
         std::fprintf(stderr, "Unknown --pipeline %s\n", pipeline.c_str());
         return 2;

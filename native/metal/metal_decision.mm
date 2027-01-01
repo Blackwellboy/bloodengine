@@ -1294,7 +1294,7 @@ struct MtlDecCtx {
         }
     }
 
-    DecLin make_lin(const std::vector<float>& w, const std::vector<float>* bias, uint32_t N, uint32_t K, uint64_t& wt_bytes) {
+    DecLin make_lin(const std::vector<float>& w, const std::vector<float>* bias, uint32_t N, uint32_t K, uint64_t& wt_bytes, bool keep_fp16 = false) {
         DecLin L; L.N = N; L.K = K;
         L.w_f16 = [dev newBufferWithLength:(size_t)N * K * 2 options:MTLResourceStorageModeShared];
         __fp16* dh = (__fp16*)[L.w_f16 contents];
@@ -1303,7 +1303,7 @@ struct MtlDecCtx {
             dh[i] = (__fp16)v;
         }
         wt_bytes += (size_t)N * K * 2;
-        if (use_i8 && has_nax && K >= 64u && (K & 15u) == 0u) {
+        if (!keep_fp16 && use_i8 && has_nax && K >= 64u && (K & 15u) == 0u) {
             L.w_i8 = [dev newBufferWithLength:(size_t)N * K options:MTLResourceStorageModeShared];
             L.w_sc = [dev newBufferWithLength:(size_t)N * 4 options:MTLResourceStorageModeShared];
             int8_t* qi = (int8_t*)[L.w_i8 contents];
@@ -2660,6 +2660,18 @@ static int run_decision_model(MtlDecCtx& ctx, const std::string& model_dir, cons
         wt_bytes += v.size() * 2;
         return b;
     };
+    auto is_fp16_guarded_proj = [](const std::string& pre) -> bool {
+        static const char* guards[] = {
+            "classifier", "score", "lm_head", "pooler", "head.", "readout",
+            ".o_proj", ".down_proj", ".attn.Wo", ".mlp.Wo",
+            ".attention.output.dense"
+        };
+        for (const char* g : guards) {
+            if (pre.find(g) != std::string::npos) return true;
+        }
+        if (pre.size() >= 13u && pre.compare(pre.size() - 13u, 13u, ".output.dense") == 0) return true;
+        return false;
+    };
     auto up_lin = [&](const std::string& pre, uint32_t N, uint32_t K, bool req = true) -> DecLin {
         std::vector<float> w, b;
         if (!st.read_f32(pre + ".weight", w)) {
@@ -2671,7 +2683,7 @@ static int run_decision_model(MtlDecCtx& ctx, const std::string& model_dir, cons
             auto sh = st.shape(pre + ".weight");
             if (sh.size() == 2) { N = (uint32_t)sh[0]; K = (uint32_t)sh[1]; }
         }
-        return ctx.make_lin(w, hb ? &b : nullptr, N, K, wt_bytes);
+        return ctx.make_lin(w, hb ? &b : nullptr, N, K, wt_bytes, is_fp16_guarded_proj(pre));
     };
     auto joinp = [](const std::string& p, const std::string& s) { return p.empty() ? s : (p + "." + s); };
 
@@ -2832,6 +2844,29 @@ static int run_decision_model(MtlDecCtx& ctx, const std::string& model_dir, cons
     auto id2label = parse_id2label(cfg);
 
     auto batch = parse_batch_ids(ids_spec, batch_n, seq_len, cls_id, sep_id);
+    const uint32_t poff = is_roberta ? (pad_id + 1u) : 0u;
+    int64_t def_max_pos = is_causal_bb ? 32768 : (is_modern ? 8192 : (is_roberta ? 514 : 512));
+    uint32_t max_pos = (uint32_t)std::max<int64_t>(1, j_int(cfg, "max_position_embeddings", def_max_pos));
+    if (pos_emb != nil) {
+        auto psh = st.shape(joinp(pfx, "embeddings.position_embeddings.weight"));
+        if (!psh.empty() && psh[0] > 0u) max_pos = std::min<uint32_t>(max_pos, (uint32_t)psh[0]);
+    }
+    {
+        const uint32_t max_seq = (max_pos > poff) ? (max_pos - poff) : 1u;
+        uint32_t trunc_cnt = 0u;
+        size_t max_orig = 0u;
+        for (auto& r : batch) {
+            if (r.size() > max_seq) {
+                max_orig = std::max(max_orig, r.size());
+                r.resize(max_seq);
+                ++trunc_cnt;
+            }
+        }
+        if (trunc_cnt > 0u) {
+            fprintf(stderr, "Warning: %u input sequence(s) (max len %zu) exceeded max_position_embeddings - poff (%u - %u = %u); clamped to %u tokens.\n",
+                    trunc_cnt, max_orig, max_pos, poff, max_seq, max_seq);
+        }
+    }
     uint32_t B = (uint32_t)batch.size();
     uint32_t S = 0;
     for (const auto& r : batch) S = std::max<uint32_t>(S, (uint32_t)r.size());
@@ -2872,7 +2907,7 @@ static int run_decision_model(MtlDecCtx& ctx, const std::string& model_dir, cons
         id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
-        struct { uint32_t B, S, E, hp, ht, poff; } ep = { B, S, D, pos_emb ? 1u : 0u, tt_emb ? 1u : 0u, is_roberta ? (pad_id + 1u) : 0u };
+        struct { uint32_t B, S, E, hp, ht, poff; } ep = { B, S, D, pos_emb ? 1u : 0u, tt_emb ? 1u : 0u, poff };
         [enc setComputePipelineState:ctx.p_emb];
         [enc setBuffer:b_ids offset:0 atIndex:0]; [enc setBuffer:b_tt offset:0 atIndex:1];
         [enc setBuffer:w_emb offset:0 atIndex:2]; [enc setBuffer:(pos_emb ? pos_emb : ctx.dummy) offset:0 atIndex:3];
@@ -3757,6 +3792,45 @@ static int run_selftest(MtlDecCtx& ctx) {
         if (validate_quant_config(64, 5, "affine", qe) || qe.empty()) quant_ok = false;
         if (validate_quant_config(48, 4, "affine", qe) || qe.empty()) quant_ok = false;
         if (validate_quant_config(64, 4, "bogus", qe)  || qe.empty()) quant_ok = false;
+        /* Sequence clamping to max_position_embeddings - poff (S=600 -> 512-poff) & INT8 outlier FP16 guard */
+        bool clamp_ok = true;
+        {
+            auto clamp_fn = [](std::vector<std::vector<uint32_t>>& b, uint32_t mp, uint32_t po) -> uint32_t {
+                uint32_t ms = (mp > po) ? (mp - po) : 1u, tc = 0u;
+                for (auto& r : b) if (r.size() > ms) { r.resize(ms); ++tc; }
+                return tc;
+            };
+            std::vector<std::vector<uint32_t>> b_bert = { std::vector<uint32_t>(600u, 42u), std::vector<uint32_t>(128u, 7u) };
+            uint32_t tc_bert = clamp_fn(b_bert, 512u, 0u);
+            if (tc_bert != 1u || b_bert[0].size() != 512u || b_bert[1].size() != 128u) clamp_ok = false;
+
+            std::vector<std::vector<uint32_t>> b_rob = { std::vector<uint32_t>(600u, 42u) };
+            uint32_t tc_rob = clamp_fn(b_rob, 512u, 2u); /* 512 - poff(2) = 510 */
+            if (tc_rob != 1u || b_rob[0].size() != 510u) clamp_ok = false;
+
+            std::vector<std::vector<uint32_t>> b_rob514 = { std::vector<uint32_t>(600u, 42u) };
+            uint32_t tc_rob514 = clamp_fn(b_rob514, 514u, 2u); /* 514 - poff(2) = 512 */
+            if (tc_rob514 != 1u || b_rob514[0].size() != 512u) clamp_ok = false;
+
+            /* Verify INT8 readout/outlier FP16 guard keeps w_i8 == nil even when use_i8 == true */
+            uint64_t gwb = 0;
+            DecLin L_guard = ctx.make_lin(hw, &hb, N0, K0, gwb, true);
+            if (L_guard.w_i8 != nil || L_guard.w_f16 == nil) clamp_ok = false;
+            id<MTLBuffer> byg = [ctx.dev newBufferWithLength:M0 * N0 * 4 options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cbg = [ctx.queue commandBuffer];
+            id<MTLComputeCommandEncoder> encg = [cbg computeCommandEncoder];
+            ctx.enc_lin(encg, L_guard, bx0, byg, M0, 0u, 0.0f);
+            [encg endEncoding]; [cbg commit]; [cbg waitUntilCompleted];
+            const float* hyg = (const float*)[byg contents];
+            double guard_err = 0.0;
+            for (uint32_t m = 0; m < M0; ++m) for (uint32_t n = 0; n < N0; ++n) {
+                double acc = hb[n];
+                for (uint32_t k = 0; k < K0; ++k) acc += (double)(__fp16)hw[n * K0 + k] * (double)hx[m * K0 + k];
+                guard_err = std::max(guard_err, fabs((double)hyg[m * N0 + n] - acc));
+            }
+            if (!(guard_err < 5e-3)) clamp_ok = false;
+        }
+        if (!clamp_ok) quant_ok = false;
     }
     if (!pii_ok || !quant_ok || !(tokcls_err <= 1e-6)) all_ok = false;
 

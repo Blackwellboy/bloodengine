@@ -560,6 +560,7 @@ struct BeMetalAudioTower {
     }
 
     static bool read_wav_16k(const char* path, std::vector<float>& out_pcm) {
+        out_pcm.clear();
         FILE* fp = fopen(path, "rb");
         if (!fp) return false;
         uint8_t hdr[12];
@@ -579,6 +580,10 @@ struct BeMetalAudioTower {
                 num_ch      = (uint16_t)(fb[2] | (fb[3] << 8));
                 sample_rate = (uint32_t)fb[4] | ((uint32_t)fb[5] << 8) | ((uint32_t)fb[6] << 16) | ((uint32_t)fb[7] << 24);
                 bits_ps     = (uint16_t)(fb[14] | (fb[15] << 8));
+                if (audio_fmt == 0xFFFEu) {
+                    if (csz >= 40u) audio_fmt = (uint16_t)(fb[24] | (fb[25] << 8));
+                    else audio_fmt = 0u;
+                }
             } else if (memcmp(ch_hdr, "data", 4) == 0) {
                 data_bytes.resize(csz);
                 if (fread(data_bytes.data(), 1, csz, fp) != csz) { fclose(fp); return false; }
@@ -588,25 +593,75 @@ struct BeMetalAudioTower {
             if (csz & 1u) fseek(fp, 1, SEEK_CUR);
         }
         fclose(fp);
-        if (num_ch == 0 || sample_rate == 0 || data_bytes.empty()) return false;
-        std::vector<float> mono;
-        if (audio_fmt == 1 && bits_ps == 16) {
-            size_t nf = data_bytes.size() / (2u * num_ch);
-            mono.resize(nf);
-            const int16_t* sp = (const int16_t*)data_bytes.data();
+        if (num_ch == 0 || num_ch > 16u || sample_rate == 0 || data_bytes.empty()) return false;
+
+        const size_t bps = (size_t)(bits_ps / 8u);
+        if (bps == 0u || (bits_ps & 7u) != 0u) return false;
+        const size_t frame_bytes = bps * (size_t)num_ch;
+        const size_t nf = data_bytes.size() / frame_bytes;
+        if (nf == 0u) return false;
+
+        std::vector<float> mono(nf);
+        const double inv_ch = 1.0 / (double)num_ch;
+        const uint8_t* raw = data_bytes.data();
+        if (audio_fmt == 1u && bits_ps == 8u) {
             for (size_t i = 0; i < nf; ++i) {
-                float s = 0.0f;
-                for (uint16_t c = 0; c < num_ch; ++c) s += (float)sp[i * num_ch + c] / 32768.0f;
-                mono[i] = s / (float)num_ch;
+                double s = 0.0;
+                for (uint16_t c = 0; c < num_ch; ++c) {
+                    s += ((double)(int)raw[i * num_ch + c] - 128.0) / 128.0;
+                }
+                mono[i] = (float)(s * inv_ch);
             }
-        } else if (audio_fmt == 3 && bits_ps == 32) {
-            size_t nf = data_bytes.size() / (4u * num_ch);
-            mono.resize(nf);
-            const float* sp = (const float*)data_bytes.data();
+        } else if (audio_fmt == 1u && bits_ps == 16u) {
             for (size_t i = 0; i < nf; ++i) {
-                float s = 0.0f;
-                for (uint16_t c = 0; c < num_ch; ++c) s += sp[i * num_ch + c];
-                mono[i] = s / (float)num_ch;
+                double s = 0.0;
+                for (uint16_t c = 0; c < num_ch; ++c) {
+                    int16_t v = 0;
+                    memcpy(&v, raw + (i * num_ch + c) * 2u, 2u);
+                    s += (double)v / 32768.0;
+                }
+                mono[i] = (float)(s * inv_ch);
+            }
+        } else if (audio_fmt == 1u && bits_ps == 24u) {
+            for (size_t i = 0; i < nf; ++i) {
+                double s = 0.0;
+                for (uint16_t c = 0; c < num_ch; ++c) {
+                    const uint8_t* p = raw + (i * num_ch + c) * 3u;
+                    int32_t v = (int32_t)p[0] | ((int32_t)p[1] << 8) | ((int32_t)p[2] << 16);
+                    if (v & 0x00800000) v |= ~0x00FFFFFF;
+                    s += (double)v / 8388608.0;
+                }
+                mono[i] = (float)(s * inv_ch);
+            }
+        } else if (audio_fmt == 1u && bits_ps == 32u) {
+            for (size_t i = 0; i < nf; ++i) {
+                double s = 0.0;
+                for (uint16_t c = 0; c < num_ch; ++c) {
+                    int32_t v = 0;
+                    memcpy(&v, raw + (i * num_ch + c) * 4u, 4u);
+                    s += (double)v / 2147483648.0;
+                }
+                mono[i] = (float)(s * inv_ch);
+            }
+        } else if (audio_fmt == 3u && bits_ps == 32u) {
+            for (size_t i = 0; i < nf; ++i) {
+                double s = 0.0;
+                for (uint16_t c = 0; c < num_ch; ++c) {
+                    float v = 0.0f;
+                    memcpy(&v, raw + (i * num_ch + c) * 4u, 4u);
+                    if (std::isfinite(v)) s += (double)v;
+                }
+                mono[i] = (float)(s * inv_ch);
+            }
+        } else if (audio_fmt == 3u && bits_ps == 64u) {
+            for (size_t i = 0; i < nf; ++i) {
+                double s = 0.0;
+                for (uint16_t c = 0; c < num_ch; ++c) {
+                    double v = 0.0;
+                    memcpy(&v, raw + (i * num_ch + c) * 8u, 8u);
+                    if (std::isfinite(v)) s += v;
+                }
+                mono[i] = (float)(s * inv_ch);
             }
         } else {
             return false;
@@ -615,15 +670,20 @@ struct BeMetalAudioTower {
             out_pcm.swap(mono);
         } else {
             size_t out_n = (size_t)((double)mono.size() * 16000.0 / (double)sample_rate);
+            if (out_n == 0u) return false;
             out_pcm.resize(out_n);
             double ratio = (double)sample_rate / 16000.0;
             for (size_t i = 0; i < out_n; ++i) {
                 double pos = (double)i * ratio;
                 size_t i0 = (size_t)pos;
                 size_t i1 = std::min(i0 + 1u, mono.size() - 1u);
-                float frac = (float)(pos - (double)i0);
-                out_pcm[i] = mono[i0] * (1.0f - frac) + mono[i1] * frac;
+                double frac = pos - (double)i0;
+                out_pcm[i] = (float)((double)mono[i0] * (1.0 - frac) + (double)mono[i1] * frac);
             }
+        }
+        if (out_pcm.size() > 480000u) {
+            fprintf(stderr, "Warning: WAV audio duration %.2fs (%zu samples at 16 kHz) exceeds 30s (480000 samples); audio tower will clamp to 30s.\n",
+                    (double)out_pcm.size() / 16000.0, out_pcm.size());
         }
         return !out_pcm.empty();
     }
