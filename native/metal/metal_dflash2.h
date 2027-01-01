@@ -1802,7 +1802,8 @@ kernel void be_spec_residual_sample_s2(
             uint keep = lim;
             float z_fin = z_mp;
             if (p.top_p > 0.0f && p.top_p < 1.0f && z_mp > 0.0f) {
-                float target_m = p.top_p * z_mp;
+                /* z_mp is the weight of these 128 only; without top_k and min_p the cut is a share of all */
+                float target_m = p.top_p * ((p.top_k == 0u && p.min_p <= 0.0f) ? total_w : z_mp);
                 float cum = 0.0f;
                 keep = 0u;
                 for (uint i = 0u; i < lim; ++i) {
