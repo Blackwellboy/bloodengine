@@ -22798,6 +22798,8 @@ kernel void be_m5_qmm_nax_64x64(
                 uint32_t slot_id = 0u;
                 uint32_t pos = 0u;
                 std::vector<int32_t> tokens;
+                int32_t last_prefill_token = -1;
+                bool just_prefilled = false;
             };
             std::unordered_map<uint64_t, V2SlotState> v2_sessions;
             std::vector<uint64_t> v2_slot_owner(std::max<uint32_t>(1u, max_batch), 0ULL);
@@ -22814,7 +22816,7 @@ kernel void be_m5_qmm_nax_64x64(
                     v2_sessions.erase(v2_slot_owner[pick]);
                 }
                 v2_slot_owner[pick] = sid;
-                v2_sessions[sid] = V2SlotState{ pick, 0u, {} };
+                v2_sessions[sid] = V2SlotState{ pick, 0u, {}, -1, false };
                 return pick;
             };
 
@@ -23019,7 +23021,7 @@ kernel void be_m5_qmm_nax_64x64(
                             v2_save_pos = restored;
                             v2_loaded_pfx_explicit = true;
                             v2_slot_owner[0] = v2_active_sess;
-                            v2_sessions[v2_active_sess] = V2SlotState{ 0u, restored, {} };
+                            v2_sessions[v2_active_sess] = V2SlotState{ 0u, restored, {}, -1, false };
                         }
                         double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
                         v2_bridge->out_restored_tokens = restored;
@@ -23068,6 +23070,8 @@ kernel void be_m5_qmm_nax_64x64(
                                     }
                                     st.pos = plen;
                                     st.tokens.assign(pids, pids + plen);
+                                    st.last_prefill_token = pids[plen - 1u];
+                                    st.just_prefilled = true;
                                     v2_logits_row_map.clear();
                                     v2_logits_row_map[sid] = 0u;
                                     double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
@@ -23185,7 +23189,7 @@ kernel void be_m5_qmm_nax_64x64(
                                         v2_sess_tokens.assign(pids, pids + plen);
                                     }
                                     v2_slot_owner[0] = sid;
-                                    v2_sessions[sid] = V2SlotState{ 0u, v2_sess_pos, v2_sess_tokens };
+                                    v2_sessions[sid] = V2SlotState{ 0u, v2_sess_pos, v2_sess_tokens, pids[plen - 1u], true };
                                     v2_logits_row_map.clear();
                                     v2_logits_row_map[sid] = 0u;
                                     if (df2.loaded) { df2.note_tokens(pids, plen); df2.note_token(first_tok); }
@@ -23220,6 +23224,7 @@ kernel void be_m5_qmm_nax_64x64(
                                                         nullptr, nullptr, nullptr, st.slot_id);
                                 st.tokens.push_back(cur_tok);
                                 st.pos += 1u;
+                                st.just_prefilled = false;
                                 v2_bridge->out_tokens[0] = nt;
                                 v2_logits_row_map.clear();
                                 v2_logits_row_map[sid] = 0u;
@@ -23334,6 +23339,7 @@ kernel void be_m5_qmm_nax_64x64(
                             if (v2_sessions.find(v2_active_sess) != v2_sessions.end()) {
                                 v2_sessions[v2_active_sess].pos = v2_sess_pos;
                                 v2_sessions[v2_active_sess].tokens = v2_sess_tokens;
+                                v2_sessions[v2_active_sess].just_prefilled = false;
                             }
                             v2_logits_row_map.clear();
                             v2_logits_row_map[v2_active_sess] = 0u;
@@ -23356,15 +23362,54 @@ kernel void be_m5_qmm_nax_64x64(
                             uint32_t sl = 0u;
                             uint32_t cur_pos = v2_sess_pos;
                             auto sit = v2_sessions.find(sid);
+                            bool was_just_prefilled = false;
+                            int32_t last_pf_tok = -1;
                             if (sit != v2_sessions.end()) {
                                 sl = sit->second.slot_id;
                                 cur_pos = sit->second.pos;
+                                was_just_prefilled = sit->second.just_prefilled;
+                                last_pf_tok = sit->second.last_prefill_token;
+                                sit->second.just_prefilled = false;
                             }
+                            const bool reuse_prefill_logits =
+                                was_just_prefilled && (tok_in >= 0) && (last_pf_tok == tok_in);
                             uint32_t logits_row = 0u;
-                            if (tok_in < 0) {
-                                /* Return already-computed next-token logits without advancing KV pos */
+                            if (tok_in < 0 || reuse_prefill_logits) {
+                                /* Return already-computed post-prefill logits without duplicating `tok_in` or advancing KV pos! */
                                 auto lit = v2_logits_row_map.find(sid);
-                                if (lit != v2_logits_row_map.end()) logits_row = lit->second;
+                                if (lit != v2_logits_row_map.end()) {
+                                    logits_row = lit->second;
+                                } else if (reuse_prefill_logits) {
+                                    if ((uint32_t)tok_in >= V || cur_pos == 0u) {
+                                        rc = BE_ERR_INVALID_ARG;
+                                    } else if (!v2_has_rec) {
+                                        int32_t tok_v = tok_in;
+                                        (void)step_multi(&tok_v, 1u, cur_pos - 1u, false, nullptr, true,
+                                                         nullptr, nil, 0, nil, 0, false, false, false, false,
+                                                         nullptr, nullptr, nullptr, sl);
+                                        v2_logits_row_map.clear();
+                                        v2_logits_row_map[sid] = 0u;
+                                        logits_row = 0u;
+                                    } else if (sl == 0u && sit != v2_sessions.end() && !sit->second.tokens.empty()) {
+                                        reset_model_state(true);
+                                        const int32_t* rp = sit->second.tokens.data();
+                                        const uint32_t rn = (uint32_t)sit->second.tokens.size();
+                                        uint32_t rcur = 0u, rrem = rn;
+                                        while (rrem > 0u) {
+                                            uint32_t rch = std::min(rrem, max_m);
+                                            bool rlast = (rch == rrem);
+                                            (void)step_multi(rp + rcur, rch, rcur, false, nullptr, rlast,
+                                                             nullptr, nil, 0, nil, 0, false, false, false, false,
+                                                             nullptr, nullptr, nullptr, 0u);
+                                            rcur += rch; rrem -= rch;
+                                        }
+                                        v2_logits_row_map.clear();
+                                        v2_logits_row_map[sid] = 0u;
+                                        logits_row = 0u;
+                                    } else {
+                                        rc = BE_ERR_UNAVAILABLE;
+                                    }
+                                }
                             } else if ((uint32_t)tok_in >= V || cur_pos + 1u >= max_seq) {
                                 rc = BE_ERR_INVALID_ARG;
                             } else {
@@ -23411,7 +23456,14 @@ kernel void be_m5_qmm_nax_64x64(
                             rc = BE_ERR_INVALID_ARG;
                         } else {
                             uint32_t total_ctx = 0u;
-                            bool can_ragged = (sc > 1u && max_batch >= sc && sc <= 32u);
+                            for (uint32_t i = 0u; i < sc; ++i) {
+                                const int32_t tv = v2_bridge->batch_last_tokens[i];
+                                if (tv < 0 || (uint32_t)tv >= V) {
+                                    rc = BE_ERR_INVALID_ARG;
+                                    break;
+                                }
+                            }
+                            bool can_ragged = (rc == BE_OK && sc > 1u && max_batch >= sc && sc <= 32u);
                             if (can_ragged) {
                                 for (uint32_t i = 0u; i < sc; ++i) {
                                     auto it = v2_sessions.find(v2_bridge->batch_session_ids[i]);
@@ -23428,8 +23480,10 @@ kernel void be_m5_qmm_nax_64x64(
                                     if (!can_ragged) break;
                                 }
                             }
-                            v2_logits_row_map.clear();
-                            if (can_ragged) {
+                            if (rc == BE_OK) {
+                                v2_logits_row_map.clear();
+                            }
+                            if (rc == BE_OK && can_ragged) {
                                 BeBatchRaggedMetaHost bm{};
                                 bm.is_batch = 1u;
                                 bm.B = sc;
@@ -23447,6 +23501,7 @@ kernel void be_m5_qmm_nax_64x64(
                                     auto& st = v2_sessions[sid];
                                     st.tokens.push_back(v2_bridge->batch_last_tokens[i]);
                                     st.pos += 1u;
+                                    st.just_prefilled = false;
                                     if (st.slot_id == 0u) {
                                         v2_sess_pos = st.pos;
                                         v2_sess_tokens = st.tokens;
@@ -23454,7 +23509,7 @@ kernel void be_m5_qmm_nax_64x64(
                                     v2_logits_row_map[sid] = i;
                                     total_ctx += st.pos;
                                 }
-                            } else {
+                            } else if (rc == BE_OK) {
                                 for (uint32_t i = 0u; i < sc; ++i) {
                                     uint64_t sid = v2_bridge->batch_session_ids[i];
                                     int32_t tok_v = v2_bridge->batch_last_tokens[i];
@@ -23473,6 +23528,7 @@ kernel void be_m5_qmm_nax_64x64(
                                     if (sit != v2_sessions.end()) {
                                         sit->second.tokens.push_back(tok_v);
                                         sit->second.pos = cur_pos;
+                                        sit->second.just_prefilled = false;
                                     }
                                     if (sl == 0u) {
                                         if (v2_sess_tokens.size() == (size_t)v2_sess_pos) v2_sess_tokens.push_back(tok_v);

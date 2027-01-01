@@ -1879,7 +1879,7 @@ priv fn dispatch_metal_v2_serve_cmd(
         .PhysFootprint => .Footprint { bytes: bloodengine.metal.query_phys_footprint_bytes() },
         .EvalLogits { engine_handle, session_id, token_id, vocab_cap } => {
             let h = bloodengine.metal.MetalEngineV2Handle.from_raw(engine_handle)
-            let cap = if vocab_cap == 0u32 { 65536u32 } else if vocab_cap > 524288u32 { 524288u32 } else { vocab_cap }
+            let cap = if vocab_cap == 0u32 { 262144u32 } else if vocab_cap > 524288u32 { 524288u32 } else { vocab_cap }
             let buf: Vec<f32> = Vec.filled(cap.to_u64(), 0.0f32)
             match try h.eval_logits(session_id, token_id, mut buf) {
                 .Ok(.Some((vlen, st))) => .Logits {

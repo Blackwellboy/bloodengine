@@ -7743,3 +7743,372 @@ test "serve: O(ln V) greedy JSON Schema FSM argmax matches full mask scan across
     let got_fast3 = greedy_argmax_with_compiled_fsm(logits3, schema, mut fsm_fast, st, eos)
     assert got_fast3 == 6i32
 }
+
+test "wave19b_mac_issue65_audit: real EvalLogits HTTP 200 (chat/completions stream+non-stream, probes, rerank, embed) vs strict 501/503/400/500" {
+    let tok_json: [u8] = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"<bos>\":0,\"A\":1,\"B\":2,\"yes\":3,\"no\":4,\"<eos>\":5},\"merges\":[]},\"added_tokens\":[{\"id\":0,\"content\":\"<bos>\",\"special\":true},{\"id\":5,\"content\":\"<eos>\",\"special\":true}]}"
+    let .Ok(tok_live) = parse_tokenizer_json(tok_json) else { assert false; return }
+
+    // Default `allow_stub_placeholders` MUST be `false` (Issue #65)!
+    let st_live = HttpServerState.new(HttpServerConfig {
+        model_id: "mac-metal-v2-live",
+        model_arch: "qwen3",
+        max_context: 10u32,
+        has_embedder: true,
+        has_reranker: true,
+        prefix_cache_mode: "off",
+    })
+    assert !st_live.config.allow_stub_placeholders
+    st_live.attach_tokenizer(move tok_live)
+    st_live.attach_live_engine(19001u64)
+
+    // (a) Chat + Completions (BOTH non-stream AND stream) with real GPU `EvalLogits` under `allow_stub_placeholders: false`:
+    //     Simulate Metal V2 `just_prefilled` contract: `Prefill(prompt_ids)` -> `EvalLogits(prompt_ids.last())` returns
+    //     post-prefill logits WITHOUT advancing KV pos, then `EvalLogits(chosen0)` advances pos by +1!
+    let sim_pos: u32 = 0u32
+    let sim_just_pf = false
+    let sim_last_pf_tok: i32 = -1i32
+    let sim_eval_calls: u32 = 0u32
+    let r_chat = dispatch_http_request_with(
+        mut st_live,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"prompt\":\"AB\",\"temperature\":0.0,\"max_tokens\":2,\"logprobs\":true,\"top_logprobs\":2}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 19001u64 },
+            .Prefill { prompt_ids, .. } => {
+                sim_pos = prompt_ids.len().to_u32()
+                sim_just_pf = true
+                sim_last_pf_tok = prompt_ids[prompt_ids.len() - 1u64]
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .EvalLogits { token_id, vocab_cap, .. } => {
+                assert vocab_cap >= 6u32
+                sim_eval_calls += 1u32
+                let lg: Vec<f32> = Vec.filled(6u64, -10.0f32)
+                if sim_just_pf && token_id == sim_last_pf_tok {
+                    // Post-prefill Token-#0 hook: must NOT duplicate `sim_last_pf_tok` or advance `sim_pos`!
+                    sim_just_pf = false
+                    lg[1] = 4.0f32 // "A"
+                    lg[2] = 2.0f32 // "B"
+                } else {
+                    sim_just_pf = false
+                    assert token_id == 1i32
+                    sim_pos += 1u32
+                    lg[2] = 5.0f32 // "B"
+                    lg[1] = 1.0f32 // "A"
+                }
+                let st_tel = LiveStepTelemetry.zero()
+                st_tel.total_tokens_in_ctx = sim_pos.to_u64()
+                .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: st_tel } }
+            },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            _ => .Decode { res: LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() } },
+        }
+    }
+    let b_chat = std.text.from_utf8_lossy(r_chat.body)
+    assert r_chat.status == 200u16 && sim_eval_calls == 2u32 && sim_pos == 3u32
+    assert b_chat.contains("\"content\":\"AB\"")
+    assert b_chat.contains("\"logprobs\":{\"content\":[{\"token\":\"A\",\"logprob\":-0.1269")
+    assert b_chat.contains("\"top_logprobs\":[{\"token\":\"A\"") && b_chat.contains("{\"token\":\"B\"")
+    assert !b_chat.contains("-0.12,")
+
+    // Streaming `/v1/chat/completions` with `logprobs: true, top_logprobs: 2` MUST return HTTP 200 SSE WITH real logprobs!
+    let r_chat_s = dispatch_http_request_with(
+        mut st_live,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"prompt\":\"AB\",\"temperature\":0.0,\"max_tokens\":2,\"stream\":true,\"logprobs\":true,\"top_logprobs\":2}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 19001u64 },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+            .EvalLogits { token_id, .. } => {
+                let lg: Vec<f32> = Vec.filled(6u64, -10.0f32)
+                if token_id == 2i32 { lg[1] = 4.0f32; lg[2] = 2.0f32 } else { lg[2] = 5.0f32; lg[1] = 1.0f32 }
+                .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: LiveStepTelemetry.zero() } }
+            },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            _ => .Decode { res: LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() } },
+        }
+    }
+    let b_chat_s = std.text.from_utf8_lossy(r_chat_s.body)
+    assert r_chat_s.status == 200u16 && r_chat_s.is_sse
+    assert b_chat_s.contains("\"logprobs\":{\"content\":[")
+    assert b_chat_s.contains("{\"token\":\"A\",\"logprob\":-0.1269")
+    assert b_chat_s.contains("{\"token\":\"B\",\"logprob\":-0.0181")
+    assert b_chat_s.contains("data: [DONE]")
+
+    // `/v1/completions` (BOTH non-stream AND stream) with `logprobs: 2` -> HTTP 200 with real GPU logprobs!
+    let r_comp = dispatch_http_request_with(
+        mut st_live,
+        make_test_http_req(
+            .Post,
+            "/v1/completions",
+            "{\"prompt\":\"AB\",\"temperature\":0.0,\"max_tokens\":2,\"logprobs\":2}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 19001u64 },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+            .EvalLogits { token_id, .. } => {
+                let lg: Vec<f32> = Vec.filled(6u64, -10.0f32)
+                if token_id == 2i32 { lg[1] = 4.0f32; lg[2] = 2.0f32 } else { lg[2] = 5.0f32; lg[1] = 1.0f32 }
+                .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: LiveStepTelemetry.zero() } }
+            },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            _ => .Decode { res: LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() } },
+        }
+    }
+    let b_comp = std.text.from_utf8_lossy(r_comp.body)
+    assert r_comp.status == 200u16 && b_comp.contains("\"text\":\"AB\"")
+    assert b_comp.contains("\"tokens\":[\"A\",\"B\"]") && b_comp.contains("-0.1269") && !b_comp.contains("-0.1]")
+
+    let r_comp_s = dispatch_http_request_with(
+        mut st_live,
+        make_test_http_req(
+            .Post,
+            "/v1/completions",
+            "{\"prompt\":\"AB\",\"temperature\":0.0,\"max_tokens\":2,\"stream\":true,\"logprobs\":2}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 19001u64 },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+            .EvalLogits { token_id, .. } => {
+                let lg: Vec<f32> = Vec.filled(6u64, -10.0f32)
+                if token_id == 2i32 { lg[1] = 4.0f32; lg[2] = 2.0f32 } else { lg[2] = 5.0f32; lg[1] = 1.0f32 }
+                .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: LiveStepTelemetry.zero() } }
+            },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            .PhysFootprint => .Footprint { bytes: 0u64 },
+            _ => .Decode { res: LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() } },
+        }
+    }
+    let b_comp_s = std.text.from_utf8_lossy(r_comp_s.body)
+    assert r_comp_s.status == 200u16 && r_comp_s.is_sse
+    assert b_comp_s.contains("\"logprobs\":{\"tokens\":[")
+    assert b_comp_s.contains("\"A\"") && b_comp_s.contains("\"B\"")
+    assert b_comp_s.contains("-0.1269") && b_comp_s.contains("-0.0181")
+
+    // (b) `/v1/probes/next-token`, `/v1/probes/choice`, `/v1/rerank` with real GPU `EvalLogits` -> HTTP 200 (`"source":"live_engine"`),
+    //     explicitly proving repeated-tail prompt `"AA"` (`[1, 1]`) prefills FULL `[1, 1]` before `EvalLogits(1)`!
+    let saw_full_aa_prefill = false
+    let r_pnt = dispatch_http_request_with(
+        mut st_live,
+        make_test_http_req(
+            .Post,
+            "/v1/probes/next-token",
+            "{\"prompt\":\"AA\",\"target_token_ids\":[3],\"top_logprobs\":2}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 19001u64 },
+            .Prefill { prompt_ids, .. } => {
+                if prompt_ids.len() == 2u64 && prompt_ids[0] == 1i32 && prompt_ids[1] == 1i32 {
+                    saw_full_aa_prefill = true
+                }
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 3i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .EvalLogits { token_id, .. } => {
+                assert token_id == 1i32
+                let lg: Vec<f32> = Vec.filled(6u64, -8.0f32)
+                lg[3] = 5.0f32
+                lg[4] = 1.0f32
+                .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: LiveStepTelemetry.zero() } }
+            },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            _ => .Avail { ok: false },
+        }
+    }
+    assert r_pnt.status == 200u16 && saw_full_aa_prefill
+    assert std.text.from_utf8_lossy(r_pnt.body).contains("\"source\":\"live_engine\"")
+
+    let r_pch = dispatch_http_request_with(
+        mut st_live,
+        make_test_http_req(
+            .Post,
+            "/v1/probes/choice",
+            "{\"prompt\":\"A\",\"choices\":[\"yes\",\"no\"],\"priors\":[0.5,0.5]}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 19001u64 },
+            .Prefill { prompt_ids, .. } => {
+                assert prompt_ids.len() == 1u64 && prompt_ids[0] == 1i32
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 3i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .EvalLogits { token_id, .. } => {
+                assert token_id == 1i32
+                let lg: Vec<f32> = Vec.filled(6u64, -6.0f32)
+                lg[3] = 4.0f32
+                lg[4] = 0.0f32
+                .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: LiveStepTelemetry.zero() } }
+            },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            _ => .Avail { ok: false },
+        }
+    }
+    assert r_pch.status == 200u16 && std.text.from_utf8_lossy(r_pch.body).contains("\"source\":\"live_engine\"")
+
+    let rr_call: u32 = 0u32
+    let r_rr_live = dispatch_http_request_with(
+        mut st_live,
+        make_test_http_req(.Post, "/v1/rerank", "{\"query\":\"A\",\"documents\":[\"A\",\"B\"]}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { engine_handle } => .Avail { ok: engine_handle == 19001u64 },
+            .Prefill { .. } => {
+                rr_call += 1u32
+                .Prefill { res: LivePrefillResult { ok: true, first_token: 3i32, stats: LiveStepTelemetry.zero() } }
+            },
+            .EvalLogits { .. } => {
+                let lg: Vec<f32> = Vec.filled(6u64, -4.0f32)
+                if rr_call == 1u32 { lg[3] = -2.0f32; lg[4] = 4.0f32 } else { lg[3] = 5.0f32; lg[4] = -1.0f32 }
+                .Logits { res: LiveLogitsResult { supported: true, ok: true, logits: lg, stats: LiveStepTelemetry.zero() } }
+            },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            _ => .Avail { ok: false },
+        }
+    }
+    let b_rr_live = std.text.from_utf8_lossy(r_rr_live.body)
+    assert r_rr_live.status == 200u16 && b_rr_live.contains("\"source\":\"live_engine\"")
+
+    // (c) `/v1/embeddings`, `/api/embed`, `/api/embeddings`: real `on_media(.RunEmbed)` -> HTTP 200; unattached -> strict HTTP 501!
+    for (epath, ebody) in [
+        ("/v1/embeddings", "{\"input\":\"hi\"}"),
+        ("/api/embed", "{\"input\":\"hi\"}"),
+        ("/api/embeddings", "{\"prompt\":\"hi\"}"),
+    ] {
+        let r_ok = dispatch_http_request_full(
+            mut st_live,
+            make_test_http_req(.Post, epath, ebody, [], true),
+            |_| .Avail { ok: false },
+            |mcmd| match mcmd {
+                .RunEmbed { .. } => .OkJson { json: "{\"embeddings\":[[0.5,-0.5]]}" },
+                _ => .Unavailable,
+            },
+        )
+        assert r_ok.status == 200u16 && std.text.from_utf8_lossy(r_ok.body).contains("0.5,-0.5")
+
+        let r_501 = dispatch_http_request_full(
+            mut st_live,
+            make_test_http_req(.Post, epath, ebody, [], true),
+            |_| .Avail { ok: false },
+            |_| .Unavailable,
+        )
+        assert r_501.status == 501u16
+    }
+
+    // (d) Live `EvalLogits` runtime failure (`supported: true, ok: false`) -> HTTP 500 (never 200 "ok" or false 501)!
+    let r_eval_500 = dispatch_http_request_with(
+        mut st_live,
+        make_test_http_req(
+            .Post,
+            "/v1/chat/completions",
+            "{\"prompt\":\"AB\",\"max_tokens\":2,\"logprobs\":true}",
+            [],
+            true,
+        ),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+            .EvalLogits { .. } => {
+                let st_err = LiveStepTelemetry.zero()
+                st_err.status_code = -4i32
+                .Logits { res: LiveLogitsResult { supported: true, ok: false, logits: [], stats: st_err } }
+            },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            _ => .Decode { res: LiveDecodeResult { ok: false, tokens: [], stats: LiveStepTelemetry.zero() } },
+        }
+    }
+    let b_eval_500 = std.text.from_utf8_lossy(r_eval_500.body)
+    assert r_eval_500.status == 500u16 && b_eval_500.contains("eval_logits failed") && !b_eval_500.contains("\"ok\"")
+
+    // Live decode failure -> HTTP 500 (never 200 "ok")!
+    let r_dec_500 = dispatch_http_request_with(
+        mut st_live,
+        make_test_http_req(.Post, "/v1/completions", "{\"prompt\":\"AB\",\"max_tokens\":3}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            .Prefill { .. } => .Prefill { res: LivePrefillResult { ok: true, first_token: 1i32, stats: LiveStepTelemetry.zero() } },
+            .Decode { .. } => {
+                let st_err = LiveStepTelemetry.zero()
+                st_err.status_code = -5i32
+                .Decode { res: LiveDecodeResult { ok: false, tokens: [], stats: st_err } }
+            },
+            .ResetSession { .. } => .Reset { code: 0i32 },
+            _ => .Logits { res: LiveLogitsResult.unsupported() },
+        }
+    }
+    assert r_dec_500.status == 500u16 && !std.text.from_utf8_lossy(r_dec_500.body).contains("\"ok\"")
+
+    // Tokenized prompt > `max_context` (10) -> HTTP 400 `context_length_exceeded`!
+    let r_ctx_400 = dispatch_http_request_with(
+        mut st_live,
+        make_test_http_req(.Post, "/v1/completions", "{\"prompt\":\"ABABABABABAB\",\"max_tokens\":2}", [], true),
+    ) { cmd =>
+        match cmd {
+            .IsAvailable { .. } => .Avail { ok: true },
+            _ => .Reset { code: 0i32 },
+        }
+    }
+    assert r_ctx_400.status == 400u16 && std.text.from_utf8_lossy(r_ctx_400.body).contains("context_length_exceeded")
+
+    // Unattached probes/rerank -> HTTP 501; unattached streaming over `ConcurrentBatchServerLoop` -> HTTP 503 (never SSE "ok")!
+    let st_unatt = HttpServerState.new(HttpServerConfig {
+        host: "127.0.0.1",
+        port: 0u16,
+        model_id: "unattached-prod",
+        has_embedder: true,
+        has_reranker: true,
+    })
+    assert dispatch_http_request(mut st_unatt, make_test_http_req(.Post, "/v1/probes/next-token", "{\"prompt\":\"A\"}", [], true)).status == 501u16
+    assert dispatch_http_request(mut st_unatt, make_test_http_req(.Post, "/v1/probes/choice", "{\"prompt\":\"A\",\"choices\":[\"yes\",\"no\"]}", [], true)).status == 501u16
+    assert dispatch_http_request(mut st_unatt, make_test_http_req(.Post, "/v1/rerank", "{\"query\":\"A\",\"documents\":[\"A\"]}", [], true)).status == 501u16
+
+    provide { std.sys.Host } {
+        let srv = ConcurrentBatchServerLoop.bind(st_unatt.config) catch { _ => { assert false; return } }
+        let port = srv.bound_port
+        let cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+            _ => { srv.close(); assert false; return }
+        }
+        let _ = try std.sys.Net.set_nonblocking(cli, true)
+        let req_s = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
+        let wire = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ${req_s.len()}\r\nConnection: close\r\n\r\n${req_s}"
+        let _ = try std.sys.Net.send(cli, std.bytes.of_str(wire))
+        let rx = std.bytes.Bytes.with_capacity(2048u64)
+        let ticks: u32 = 0u32
+        while ticks < 200u32 {
+            let _ = srv.poll_and_step(mut st_unatt, |_| .Avail { ok: false }, |_| .Unavailable)
+            if recv_nb_into_buf(cli, mut rx) { break }
+            ticks += 1u32
+        }
+        std.sys.Net.close_quiet(move cli)
+        srv.close()
+        let resp_txt = std.text.from_utf8_lossy(rx.view_of())
+        assert resp_txt.starts_with("HTTP/1.1 503 Service Unavailable\r\n")
+        assert resp_txt.contains("no inference engine loaded") && !resp_txt.contains("\"content\":\"ok\"")
+    }
+}

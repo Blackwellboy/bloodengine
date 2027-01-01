@@ -4149,6 +4149,115 @@ priv fn format_utf8_bytes_array_json(s: str) -> str {
     out
 }
 
+priv fn resolve_eval_logits_vocab_cap(state: HttpServerState) -> u32 {
+    if !state.tokenizers.is_empty() && !state.tokenizers[0].id_to_vocab.is_empty() {
+        let v = state.tokenizers[0].id_to_vocab.len().to_u32()
+        let padded = if v <= 524288u32 - 512u32 { v + 512u32 } else { 524288u32 }
+        return padded
+    }
+    262144u32
+}
+
+priv fn take_logprob_span_for_delta(
+    entries: [LiveEmittedTokenLogprob],
+    start: u64,
+    delta_bytes: u64,
+) -> u64 {
+    if start >= entries.len() {
+        return start
+    }
+    let end = start + 1u64
+    let covered = entries[start].token.len()
+    while end < entries.len() && covered < delta_bytes {
+        covered += entries[end].token.len()
+        end += 1u64
+    }
+    end
+}
+
+priv fn format_openai_chat_logprobs_slice_json(
+    entries: [LiveEmittedTokenLogprob],
+    start: u64,
+    end: u64,
+) -> str {
+    let out = ",\"logprobs\":{\"content\":["
+    let i = start
+    while i < end && i < entries.len() {
+        if i > start { out.push(",") }
+        let e = entries[i]
+        out.push("{\"token\":${std.json.encode(e.token)},\"logprob\":${e.logprob},\"bytes\":${format_utf8_bytes_array_json(e.token)},\"top_logprobs\":[")
+        let j: u64 = 0u64
+        while j < e.top_logprobs.len() {
+            if j > 0u64 { out.push(",") }
+            let t = e.top_logprobs[j]
+            out.push("{\"token\":${std.json.encode(t.token)},\"logprob\":${t.logprob},\"bytes\":${format_utf8_bytes_array_json(t.token)}}")
+            j += 1u64
+        }
+        out.push("]}")
+        i += 1u64
+    }
+    out.push("]}")
+    out
+}
+
+priv fn format_openai_completion_logprobs_slice_json(
+    entries: [LiveEmittedTokenLogprob],
+    start: u64,
+    end: u64,
+    base_offset: u64,
+    top_k: u32,
+) -> str {
+    let lim = if end < entries.len() { end } else { entries.len() }
+    let out = ",\"logprobs\":{\"tokens\":["
+    let i = start
+    while i < lim {
+        if i > start { out.push(",") }
+        out.push(std.json.encode(entries[i].token))
+        i += 1u64
+    }
+    out.push("],\"token_logprobs\":[")
+    let j = start
+    while j < lim {
+        if j > start { out.push(",") }
+        out.push("${entries[j].logprob}")
+        j += 1u64
+    }
+    out.push("],\"text_offset\":[")
+    let off = base_offset
+    let k = start
+    while k < lim {
+        if k > start { out.push(",") }
+        out.push("${off}")
+        off += entries[k].token.len()
+        k += 1u64
+    }
+    out.push("]")
+    if top_k > 0u32 {
+        out.push(",\"top_logprobs\":[")
+        let m = start
+        while m < lim {
+            if m > start { out.push(",") }
+            out.push("{")
+            let e = entries[m]
+            if e.top_logprobs.is_empty() {
+                out.push("${std.json.encode(e.token)}:${e.logprob}")
+            } else {
+                let t: u64 = 0u64
+                while t < e.top_logprobs.len() {
+                    if t > 0u64 { out.push(",") }
+                    out.push("${std.json.encode(e.top_logprobs[t].token)}:${e.top_logprobs[t].logprob}")
+                    t += 1u64
+                }
+            }
+            out.push("}")
+            m += 1u64
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
 priv fn format_openai_chat_logprobs_json(
     entries: [LiveEmittedTokenLogprob],
     fallback_text: str,
@@ -5185,11 +5294,7 @@ priv fn execute_live_turn_seeded_with(
     let rng = SplitMix64.new(eff_seed)
     let want_top_k = if parsed.top_logprobs > parsed.completion_logprobs { parsed.top_logprobs } else { parsed.completion_logprobs }
     let try_logits_hook = should_prefer_eval_logits(parsed)
-    let logits_vocab_cap: u32 = if has_tok && !state.tokenizers[0].id_to_vocab.is_empty() {
-        state.tokenizers[0].id_to_vocab.len().to_u32()
-    } else {
-        65536u32
-    }
+    let logits_vocab_cap: u32 = resolve_eval_logits_vocab_cap(state)
 
     let sdec_opt: Vec<TokenizerStreamDecoder> = []
     if has_tok {
@@ -5222,10 +5327,16 @@ priv fn execute_live_turn_seeded_with(
                     want_top_k,
                 )
                 last_tok = chosen0
-                cumulative_logprob = cumulative_logprob + lp0
-                if entry0 is .Some(e0) {
-                    token_logprobs.push(e0)
+                if parsed.ignore_eos || !resolved_stops.eos_token_ids.contains(chosen0) {
+                    cumulative_logprob = cumulative_logprob + lp0
+                    if entry0 is .Some(e0) {
+                        token_logprobs.push(e0)
+                    }
                 }
+            },
+            .Logits { res } if res.supported && !res.ok => {
+                let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
+                return .Err(.InternalError { message: "live inference engine eval_logits failed (status=${res.stats.status_code})" })
             },
             _ => {
                 try_logits_hook = false
@@ -5385,6 +5496,11 @@ priv fn execute_live_turn_seeded_with(
                             }
                         }
                     }
+                },
+                .Logits { res } if res.supported && !res.ok => {
+                    decode_failed = true
+                    decode_err_code = res.stats.status_code
+                    break
                 },
                 _ => {
                     try_logits_hook = false
@@ -6126,16 +6242,33 @@ priv fn handle_chat_completions(
                 if ci == 0u32 {
                     for b in std.bytes.of_str(format_openai_role_sse_chunk(req_id, model)) { out.push(b) }
                     let tci: u32 = 0u32
+                    let lp_idx: u64 = 0u64
                     for ev in tr.events {
                         if !ev.reasoning_delta.is_empty() {
-                            let rc_b: [u8] = ev.reasoning_delta
-                            let _ = state.framer.write_openai_reasoning_delta(id_b, mod_b, rc_b)
-                            for b in state.framer.frame_bytes() { out.push(b) }
+                            if wants_logprobs && ev.visible_delta.is_empty() && lp_idx < tr.token_logprobs.len() {
+                                let lp_end = take_logprob_span_for_delta(tr.token_logprobs, lp_idx, ev.reasoning_delta.len())
+                                let lp_f = format_openai_chat_logprobs_slice_json(tr.token_logprobs, lp_idx, lp_end)
+                                lp_idx = lp_end
+                                let rc_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":${std.json.encode(ev.reasoning_delta)}}${lp_f},\"finish_reason\":null}]}\n\n"
+                                for b in std.bytes.of_str(rc_c) { out.push(b) }
+                            } else {
+                                let rc_b: [u8] = ev.reasoning_delta
+                                let _ = state.framer.write_openai_reasoning_delta(id_b, mod_b, rc_b)
+                                for b in state.framer.frame_bytes() { out.push(b) }
+                            }
                         }
                         if !ev.visible_delta.is_empty() {
-                            let vc_b: [u8] = ev.visible_delta
-                            let _ = state.framer.write_openai_content_delta(id_b, mod_b, vc_b)
-                            for b in state.framer.frame_bytes() { out.push(b) }
+                            if wants_logprobs && lp_idx < tr.token_logprobs.len() {
+                                let lp_end = take_logprob_span_for_delta(tr.token_logprobs, lp_idx, ev.visible_delta.len())
+                                let lp_f = format_openai_chat_logprobs_slice_json(tr.token_logprobs, lp_idx, lp_end)
+                                lp_idx = lp_end
+                                let vc_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"delta\":{\"content\":${std.json.encode(ev.visible_delta)}}${lp_f},\"finish_reason\":null}]}\n\n"
+                                for b in std.bytes.of_str(vc_c) { out.push(b) }
+                            } else {
+                                let vc_b: [u8] = ev.visible_delta
+                                let _ = state.framer.write_openai_content_delta(id_b, mod_b, vc_b)
+                                for b in state.framer.frame_bytes() { out.push(b) }
+                            }
                         }
                         for tc in ev.tool_calls {
                             let cid = if tc.id.is_empty() { "call_${nonce_hex}_${seq_tag}_${tci}" } else { tc.id.clone() }
@@ -6156,8 +6289,17 @@ priv fn handle_chat_completions(
                 } else {
                     let role_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n"
                     for b in std.bytes.of_str(role_c) { out.push(b) }
+                    let lp_ci: u64 = 0u64
                     for vc in tr.visible_chunks {
-                        let delta_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"delta\":{\"content\":${std.json.encode(vc)}},\"finish_reason\":null}]}\n\n"
+                        let lp_f = if wants_logprobs && lp_ci < tr.token_logprobs.len() {
+                            let lp_end = take_logprob_span_for_delta(tr.token_logprobs, lp_ci, vc.len())
+                            let s = format_openai_chat_logprobs_slice_json(tr.token_logprobs, lp_ci, lp_end)
+                            lp_ci = lp_end
+                            s
+                        } else {
+                            ""
+                        }
+                        let delta_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"delta\":{\"content\":${std.json.encode(vc)}}${lp_f},\"finish_reason\":null}]}\n\n"
                         for b in std.bytes.of_str(delta_c) { out.push(b) }
                     }
                     let fin_c = "data: {\"id\":${std.json.encode(req_id)},\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"delta\":{},\"finish_reason\":${std.json.encode(tr.finish_reason)}}]}\n\n"
@@ -6672,14 +6814,26 @@ priv fn handle_completions(
                 let tr = rollouts[winners[ci.to_u64()].to_u64()]
                 total_comp += tr.completion_tokens
                 if ci == 0u32 {
+                    let txt_off: u64 = 0u64
                     if echo && !orig_prompt.is_empty() {
                         let _ = state.framer.write_openai_completion_delta(cid_b, mod_b, orig_prompt)
                         for b in state.framer.frame_bytes() { out.push(b) }
+                        txt_off = orig_prompt.len()
                     }
+                    let lp_idx: u64 = 0u64
                     for vc in tr.visible_chunks {
-                        let vc_b: [u8] = vc
-                        let _ = state.framer.write_openai_completion_delta(cid_b, mod_b, vc_b)
-                        for b in state.framer.frame_bytes() { out.push(b) }
+                        if comp_lp > 0u32 && lp_idx < tr.token_logprobs.len() {
+                            let lp_end = take_logprob_span_for_delta(tr.token_logprobs, lp_idx, vc.len())
+                            let lp_f = format_openai_completion_logprobs_slice_json(tr.token_logprobs, lp_idx, lp_end, txt_off, comp_lp)
+                            lp_idx = lp_end
+                            let c_tok = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":0,\"text\":${std.json.encode(vc)}${lp_f},\"finish_reason\":null}]}\n\n"
+                            for b in std.bytes.of_str(c_tok) { out.push(b) }
+                        } else {
+                            let vc_b: [u8] = vc
+                            let _ = state.framer.write_openai_completion_delta(cid_b, mod_b, vc_b)
+                            for b in state.framer.frame_bytes() { out.push(b) }
+                        }
+                        txt_off += vc.len()
                     }
                     if !suffix.is_empty() {
                         let suf_b: [u8] = suffix
@@ -6693,7 +6847,12 @@ priv fn handle_completions(
                     if echo { final_t.push(orig_prompt) }
                     final_t.push(tr.visible_text)
                     if !suffix.is_empty() { final_t.push(suffix) }
-                    let c_ev = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"text\":${std.json.encode(final_t)},\"finish_reason\":${std.json.encode(tr.finish_reason)}}]}\n\n"
+                    let lp_f = if comp_lp > 0u32 {
+                        format_openai_completion_logprobs_entries_json(tr.token_logprobs, final_t, comp_lp, allow_stub)
+                    } else {
+                        ""
+                    }
+                    let c_ev = "data: {\"id\":${std.json.encode(cid)},\"object\":\"text_completion\",\"model\":${std.json.encode(model)},\"choices\":[{\"index\":${ci},\"text\":${std.json.encode(final_t)}${lp_f},\"finish_reason\":${std.json.encode(tr.finish_reason)}}]}\n\n"
                     for b in std.bytes.of_str(c_ev) { out.push(b) }
                 }
                 ci += 1u32
@@ -7625,12 +7784,11 @@ priv fn eval_live_prompt_logits(
     }
     let session_id = state.next_session_id
     state.next_session_id += 1u64
-    let prefill_ids = if ids.len() > 1u64 { ids.slice(0u64, ids.len() - 1u64) } else { ids.view_of().to_vec() }
     let last_tok = ids[ids.len() - 1u64]
     let pf_ok = match on_engine(.Prefill {
         engine_handle: state.engine_handle,
         session_id: session_id,
-        prompt_ids: prefill_ids,
+        prompt_ids: ids,
     }) {
         .Prefill { res } => res.ok,
         _ => false,
@@ -7639,11 +7797,7 @@ priv fn eval_live_prompt_logits(
         let _ = on_engine(.ResetSession { engine_handle: state.engine_handle, session_id: session_id })
         return .None
     }
-    let vcap: u32 = if !state.tokenizers.is_empty() && !state.tokenizers[0].id_to_vocab.is_empty() {
-        state.tokenizers[0].id_to_vocab.len().to_u32()
-    } else {
-        65536u32
-    }
+    let vcap: u32 = resolve_eval_logits_vocab_cap(state)
     let out: Option<Vec<f32>> = match on_engine(.EvalLogits {
         engine_handle: state.engine_handle,
         session_id: session_id,
@@ -11804,11 +11958,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 let first_tok = pf.first_token
                 if srv.peers[pidx].stream_opt[0].try_logits_hook && srv.peers[pidx].stream_opt[0].eff_max_tokens > 0u32 {
                     let seed_t = srv.peers[pidx].stream_opt[0].prompt_ids[srv.peers[pidx].stream_opt[0].prompt_ids.len() - 1u64]
-                    let vcap: u32 = if !state.tokenizers.is_empty() && !state.tokenizers[0].id_to_vocab.is_empty() {
-                        state.tokenizers[0].id_to_vocab.len().to_u32()
-                    } else {
-                        65536u32
-                    }
+                    let vcap: u32 = resolve_eval_logits_vocab_cap(state)
                     match on_engine(.EvalLogits {
                         engine_handle: state.engine_handle,
                         session_id: sess_id,
@@ -11817,6 +11967,12 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                     }) {
                         .Logits { res } if res.supported && res.ok && !res.logits.is_empty() => {
                             first_tok = sample_batch_slot_from_logits(state, res.logits, mut srv.peers[pidx].stream_opt[0])
+                        },
+                        .Logits { res } if res.supported && !res.ok => {
+                            srv.peers[pidx].stream_opt[0].stopped_early = true
+                            srv.peers[pidx].stream_opt[0].prefill_or_decode_failed = true
+                            finalize_batch_stream_slot(mut srv, pidx, mut state, on_engine)
+                            continue
                         },
                         _ => {
                             srv.peers[pidx].stream_opt[0].try_logits_hook = false
@@ -11901,11 +12057,7 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                 let did_logits = false
                 let step_in = srv.peers[didx].stream_opt[0].last_tok
                 if srv.peers[didx].stream_opt[0].try_logits_hook {
-                    let vcap: u32 = if !state.tokenizers.is_empty() && !state.tokenizers[0].id_to_vocab.is_empty() {
-                        state.tokenizers[0].id_to_vocab.len().to_u32()
-                    } else {
-                        65536u32
-                    }
+                    let vcap: u32 = resolve_eval_logits_vocab_cap(state)
                     match on_engine(.EvalLogits {
                         engine_handle: state.engine_handle,
                         session_id: sess_id,
@@ -11917,6 +12069,11 @@ pub fn ConcurrentBatchServerLoop.poll_and_step(
                             srv.peers[didx].stream_opt[0].kv_tokens.push(step_in)
                             let chosen = sample_batch_slot_from_logits(state, res.logits, mut srv.peers[didx].stream_opt[0])
                             if chosen >= 0i32 { step_toks.push(chosen) }
+                        },
+                        .Logits { res } if res.supported && !res.ok => {
+                            did_logits = true
+                            srv.peers[didx].stream_opt[0].stopped_early = true
+                            srv.peers[didx].stream_opt[0].prefill_or_decode_failed = true
                         },
                         _ => {
                             srv.peers[didx].stream_opt[0].try_logits_hook = false
