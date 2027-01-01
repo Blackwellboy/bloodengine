@@ -9204,6 +9204,7 @@ kernel void be_m5_nax_bf16_coop(
                 b_unit_hd = [dev newBufferWithBytes:uvec.data() length:uvec.size() * 4 options:MTLResourceStorageModeShared];
                 tot_bytes += uvec.size() * 4;
             }
+            std::string bad_experts;
             auto load_one_layer = [&](const std::string& lp, uint32_t li, MetalLayer& ly, bool is_mtp_ly) {
                 ly.rope_theta = theta; ly.rope_scale = base_rope_scale; ly.rope_mscale = base_rope_mscale;
                 ly.rope_interleaved = cfg_rope_inter;
@@ -9729,7 +9730,9 @@ kernel void be_m5_nax_bf16_coop(
                                  ? (lp + ".mixer")
                                  : ((mtl_has_any(ts, lp + ".feed_forward.w1") || mtl_has_any(ts, lp + ".feed_forward.gate_proj") || mtl_has_any(ts, lp + ".feed_forward.gate"))
                                  ? (lp + ".feed_forward")
-                                 : (mtl_has_any(ts, lp + ".ffn.gate") || mtl_has_any(ts, lp + ".ffn.gate_proj") ? (lp + ".ffn") : (lp + ".mlp")));
+                                 : (mtl_has_any(ts, lp + ".ffn.gate") || mtl_has_any(ts, lp + ".ffn.gate_proj") ? (lp + ".ffn")
+                                 : (!mtl_has_any(ts, lp + ".mlp.gate") && mtl_has_any(ts, lp + ".block_sparse_moe.gate"))
+                                 ? (lp + ".block_sparse_moe") : (lp + ".mlp"))); /* Mixtral's own names, unless converted experts are there too */
                 const bool g4_has_sw = mtl_has_any(ts, lp + ".switch_mlp.gate_proj");
                 const bool g4_has_sw_glu = mtl_has_any(ts, lp + ".experts.switch_glu.gate_proj");
                 const bool is_g4_pmoe = is_gemma4 && num_experts > 0u &&
@@ -10426,8 +10429,28 @@ kernel void be_m5_nax_bf16_coop(
                             load_mtl_matrix(dev, ts, ep + (w123 ? ".w1" : ".gate_proj"), moe_inter, H, eg[ex], dummy_b, 0u, false);
                             load_mtl_matrix(dev, ts, ep + (w123 ? ".w3" : ".up_proj"),   moe_inter, H, eu[ex], dummy_b, 0u, false);
                             load_mtl_matrix(dev, ts, ep + (w123 ? ".w2" : ".down_proj"), H, moe_inter, ed[ex], dummy_b, 0u, false);
+                            /* The expert kernels read BF16: convert F16 and F32 files here, as the router above does. */
+                            for (MetalMatrix* mm : { &eg[ex], &eu[ex], &ed[ex] }) {
+                                if (mm->kind != 1u && mm->kind != 3u) continue;
+                                const size_t cnt = (size_t)moe_inter * H;
+                                id<MTLBuffer> bf = [dev newBufferWithLength:cnt * 2 options:MTLResourceStorageModeShared];
+                                const uint8_t* src = (const uint8_t*)[mm->w contents];
+                                const char* dt = (mm->kind == 1u) ? "F32" : "F16";
+                                uint16_t* dst = (uint16_t*)[bf contents];
+                                for (size_t i = 0; i < cnt; ++i) dst[i] = mtl_f32_to_bf16(mtl_elem_to_f32(src, dt, i));
+                                mm->w = bf; mm->kind = 2u;
+                            }
                         }
-                        if (eg[0].kind == 4) {
+                        /* All experts are packed into one buffer by the format of the first, so they must be alike. */
+                        bool alike = (eg[0].kind == 4 || eg[0].kind == 17 || eg[0].kind == 2) && ed[0].kind == eg[0].kind;
+                        for (uint32_t ex = 0; ex < num_experts; ++ex) {
+                            for (const MetalMatrix* mm : { &eg[ex], &eu[ex] })
+                                alike = alike && mm->w && mm->kind == eg[0].kind && mm->bits == eg[0].bits && mm->gs == eg[0].gs;
+                            alike = alike && ed[ex].w && ed[ex].kind == ed[0].kind && ed[ex].bits == ed[0].bits && ed[ex].gs == ed[0].gs;
+                        }
+                        if (!alike) {
+                            if (bad_experts.empty()) bad_experts = mp;
+                        } else if (eg[0].kind == 4) {
                             ly.moe_kind = 4; ly.moe_dn_kind = 4;
                             ly.moe_bits = eg[0].bits; ly.moe_gs = eg[0].gs;
                             ly.moe_dn_bits = ed[0].bits; ly.moe_dn_gs = ed[0].gs;
@@ -10594,6 +10617,10 @@ kernel void be_m5_nax_bf16_coop(
                                          : (mtp.fc_cat.kind != 0);
                     mtp.loaded = ok_fc && !mtp.layers.empty() && mtp.pre_norm_emb && mtp.pre_norm_hid;
                 }
+            }
+            if (!bad_experts.empty()) {
+                fprintf(stderr, "Unsupported or mixed expert weight formats in %s\n", bad_experts.c_str());
+                return 1;
             }
             auto fix_had = [&](MetalMatrix& m) { if (m.signs && m.kind != 21) m.had_block = prism_had_blk; };
             fix_had(emb); fix_had(head);
